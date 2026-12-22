@@ -138,7 +138,7 @@ pub fn equivalent(q: anytype, lhs: ty.Term, rhs: ty.Term) Error!bool {
     const y = q.types.get(rhs).ct_unevaluated;
     if (x.args != ty.Term.no_args or y.args != ty.Term.no_args) return false;
     if (q.kind(x.def) != .anon_const or q.kind(y.def) != .anon_const) return false;
-    return sameExpr(q, x.def, q.row(x.def).place.node, y.def, q.row(y.def).place.node, 0);
+    return sameExpr(q, x.def, q.column(x.def, .place).node, y.def, q.column(y.def, .place).node, 0);
 }
 
 fn sameExpr(q: anytype, a: Def, left: Index, b: Def, right: Index, depth: usize) Error!bool {
@@ -212,7 +212,7 @@ fn groundArgs(q: anytype, d: Def, def: Def, path: Index) Error!?ty.List {
 
 // Only forms whose type is fixed without contextual body inference.
 pub fn inlineConstant(q: anytype, d: Def) Error!?ty.Ty {
-    return blockType(q, d, q.row(d).place.node, 0);
+    return blockType(q, d, q.column(d, .place).node, 0);
 }
 
 fn expandedType(q: anytype, d: Def, n: Index, depth: u32) Error!?ty.Ty {

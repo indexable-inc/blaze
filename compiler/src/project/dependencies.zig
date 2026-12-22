@@ -63,27 +63,35 @@ pub const Dependencies = struct {
             count += @intFromBool(in.*);
         }
         if (count == 0) return null;
-        const contents = try a.alloc(?verdicts.Key, part.len);
-        @memset(contents, null);
         place.kind = .dependencies;
         place.key = key(place.key, plan, keys, part);
+        // An earlier package of this process had the same ones. Their address is taken, so no image opens again.
+        // Those that it built itself were in its own memory.
+        if (l.dependencies) |d| if (d.image != null and std.mem.eql(u8, &d.place.key, &place.key)) {
+            try give(d.db, a, l, plan, front, part);
+            var again = d;
+            again.team = .{ .pool = pool };
+            return again;
+        };
+        // An image lives as long as the library, and so does what it learns.
+        const long = l.front.a;
+        const contents = try long.alloc(?verdicts.Key, part.len);
+        @memset(contents, null);
         var refused: ?anyerror = null;
-        if (load(a, backing, l, place, count) catch |err| none: {
+        if (load(long, backing, l, place, count) catch |err| none: {
             refused = err;
             break :none null;
         }) |image| {
-            const db = image.root.db;
-            const mapped = db.crates[l.db.?.crates.len..];
             var at: usize = 0;
-            for (part, plan.built, contents) |in, *built, *content| if (in) {
-                try front.crates.append(a, mapped[at]);
-                built.* = mapped[at];
+            for (part, contents) |in, *content| if (in) {
                 content.* = image.root.contents[at];
                 at += 1;
             };
-            front.base = db;
             const team: Team = .{ .pool = pool };
-            return .{ .db = db, .place = place, .image = image, .whole = true, .contents = contents, .bodies = try shelf(a, l, plan, keys, part, contents, db, team), .team = team };
+            const db = image.root.db;
+            try give(db, a, l, plan, front, part);
+            // The keys need the crates that `plan` has by now.
+            return .{ .db = db, .place = place, .image = image, .whole = true, .contents = contents, .bodies = try shelf(long, l, plan, keys, part, contents, db, team), .team = team };
         }
         try files.some(plan, front, reader, pool, part);
         const db = try a.create(session.Database);
@@ -132,6 +140,17 @@ pub const Dependencies = struct {
         };
         std.debug.assert(at == own.len);
         return .open(a, place.io, place.home, db, first, place.key, own, team);
+    }
+
+    fn give(db: *session.Database, a: A, l: *const Library, plan: *session.Plan, front: *session.Session, part: []const bool) !void {
+        const mapped = db.crates[l.db.?.crates.len..];
+        var at: usize = 0;
+        for (part, plan.built) |in, *built| if (in) {
+            try front.crates.append(a, mapped[at]);
+            built.* = mapped[at];
+            at += 1;
+        };
+        front.base = db;
     }
 
     fn load(a: A, backing: A, l: *const Library, place: Place, count: usize) !?Image {
@@ -274,7 +293,15 @@ test "rust.mono an image of the dependencies answers as they do" {
             var l: Library = try .on(mem, mem, place, Maker{ .dir = dir }, 2);
             defer l.close();
             var cache: graph.Cache = .{ .a = mem, .io = t.io, .src_dir = try std.fs.path.join(mem, &.{ root, "src" }), .index_dir = root };
-            var p = try project.Package.open(mem, &l, &cache, null, .{ .dir = try std.fs.path.join(mem, &.{ root, "app" }), .goal = .targets, .backing = t.allocator, .pool = pool, .kept = if (kept_apart) .{ .library = &l, .published = cache.src_dir } else null });
+            const options: project.Options = .{ .dir = try std.fs.path.join(mem, &.{ root, "app" }), .goal = .targets, .backing = t.allocator, .pool = pool, .kept = if (kept_apart) .{ .library = &l, .published = cache.src_dir } else null };
+            {
+                // A package whose memory is gone when the next one opens.
+                var short = std.heap.ArenaAllocator.init(t.allocator);
+                defer short.deinit();
+                var first = try project.Package.open(short.allocator(), &l, &cache, null, options);
+                first.release();
+            }
+            var p = try project.Package.open(mem, &l, &cache, null, options);
             defer p.release();
             var db = try p.front.queries(2);
             const team: Team = .{ .pool = pool };

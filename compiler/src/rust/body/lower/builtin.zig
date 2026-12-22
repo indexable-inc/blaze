@@ -203,7 +203,7 @@ fn Operands(comptime B: type) type {
                 }
                 const p = try b.lookup(i);
                 if (p.res == .def and p.unresolved == 0) {
-                    const kind = b.names.row(p.res.def).kind;
+                    const kind = b.names.column(p.res.def, .kind);
                     if (kind == .const_ or kind == .param_const) return p.res.def;
                 }
             }
@@ -211,7 +211,7 @@ fn Operands(comptime B: type) type {
                 error.MissingDefinition => return error.AssemblyConstant,
                 else => return err,
             };
-            if (b.names.row(d).kind != .anon_const) return error.AssemblyConstant;
+            if (b.names.column(d, .kind) != .anon_const) return error.AssemblyConstant;
             return d;
         }
         pub fn symbol(self: *Self, range: assembly.Range) Error!*const h.Path {

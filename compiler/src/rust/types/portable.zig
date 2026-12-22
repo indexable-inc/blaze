@@ -147,8 +147,9 @@ pub const Writer = struct {
         try w.term_ends.append(w.a, std.math.cast(u32, w.term_bytes.items.len) orelse return error.OutOfMemory);
         const n: u32 = @intCast(ty.known_terms + w.term_ends.items.len - 1);
         try w.term_of.put(w.a, t, n);
-        if (n >= ty.local_bit) return error.OutOfMemory;
-        return @fromBackingInt(n);
+        const mine: Term = @fromBackingInt(n);
+        if (mine.isLocal()) return error.OutOfMemory;
+        return mine;
     }
 
     /// `a` is where the bytes grow.

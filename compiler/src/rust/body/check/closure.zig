@@ -85,6 +85,8 @@ pub const Scope = struct {
     chain: std.ArrayList(E) = .empty,
     changes: Changes,
     given: std.ArrayList(Use) = .empty,
+    /// The first use that asks for more than a shared call may do, and how rustc names it.
+    exceeds: ?struct { at: E, code: t.Code } = null,
 
     /// Whether this scope, inside `outer`, uses a local from outside `outer`.
     fn reaches(s: *const Scope, outer: *const Scope) bool {
@@ -136,7 +138,13 @@ fn capture(c: anytype, e: E, s: *Scope, changes: *Changes, x: *const h.Closure, 
         if (!c.lambda.ended) return error.UnresolvedCapture;
         try uses.appendSlice(c.a, inner.given.items);
     } else try uses.append(c.a, use);
+    const started = out.kind;
     for (uses.items) |use| {
+        defer if (out.kind != started and s.exceeds == null) {
+            s.exceeds = .{ .at = if (use.nested == null) s.chain.items[use.end - 1] else e, .code = if (out.kind == .fn_once)
+                (if (x.kind == .async_closure) .closure_kind else .moved_capture)
+            else if (use.nested == null and assigns(c, use, s.chain.items[use.start])) .fixed_assignment else .fixed_borrow };
+        };
         var base = c.table.shallow(c.local_ty[@backingInt(use.local)]);
         var id = try places.intern(c.a, .{ .local = use.local, .parent = null, .field = null }, base);
         var precise = edition == .rust2021 or edition == .rust2024 or edition == .blaze;
@@ -453,12 +461,30 @@ pub fn infer(c: anytype, e: E, x: *const h.Closure, hint: ?T) anyerror!T {
         try c.lambda.waiting.put(c.a, x.def, c.lambda.open.items.len);
         try c.lambda.open.append(c.a, .{ .scope = scope, .at = e, .x = x, .index = c.lambda.closures.items.len, .asked = asked });
     };
+    if (out.known == .all) try permitted(c, scope, asked, &out);
     const result = try @import("coroutine.zig").resultType(c, x, &out);
     if (out.known == .all) try suspend_(c, e, scope, &scope.changes, x, &out);
     try c.lambda.index.put(c.a, x.def, c.lambda.closures.items.len);
     try c.lambda.closures.append(c.a, out);
     try out.record(&c.table);
     return result;
+}
+
+/// What the closure's place asked for decides its kind, so the use that needs more is wrong, not the closure.
+fn permitted(c: anytype, s: *const Scope, asked: ?ty.ClosureKind, out: *const t.Closure) !void {
+    if (@backingInt(out.kind) <= @backingInt(asked orelse return)) return;
+    const use = s.exceeds orelse return error.UnresolvedCapture;
+    return c.fault(use.at, use.code, c.expr_ty[@backingInt(use.at)], .err);
+}
+
+/// Whether the use writes to the place `last` by an assignment that no impl defines.
+fn assigns(c: anytype, use: Use, last: E) bool {
+    const parent = use.parent orelse return false;
+    return switch (c.b.exprs[@backingInt(parent)]) {
+        .assign => |op| op.lhs == last,
+        .assign_op => |op| op.lhs == last and c.resolution[@backingInt(parent)] != .item,
+        else => false,
+    };
 }
 
 /// A call of a closure whose kind is not known yet.
@@ -476,7 +502,7 @@ pub fn close(c: anytype) anyerror!void {
     for (s.open.items) |*o| {
         var out = s.closures.items[o.index];
         try capture(c, o.at, o.scope, &changes, o.x, &out, &o.scope.given);
-        if (o.asked) |kind| if (@backingInt(out.kind) > @backingInt(kind)) return c.fault(o.at, .closure_kind, c.expr_ty[@backingInt(o.at)], .err);
+        try permitted(c, o.scope, o.asked, &out);
         out.known = .all;
         try suspend_(c, o.at, o.scope, &changes, o.x, &out);
         s.closures.items[o.index] = out;

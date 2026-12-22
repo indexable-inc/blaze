@@ -145,6 +145,22 @@ pub const Code = enum {
     syntax,
     unresolved_import,
     unresolved_path,
+    /// The name is a parameter, or `Self`, of an item around this one.
+    outer_parameter,
+    /// The label is outside the closure or block that would jump to it.
+    outer_label,
+    /// The name is a local of a function around this item.
+    outer_local,
+    /// A constant names a local, which has a value only when the program runs.
+    constant_local,
+    /// A binding has the name of a static, a constant or a constructor, which the pattern would mean instead.
+    shadowed,
+    /// `pub(in path)` names something else than a module.
+    no_module,
+    /// `pub(in path)` names a module that is not around the item.
+    unrelated_module,
+    /// E0770: the type of a constant parameter names another parameter.
+    dependent_parameter,
     unresolved_macro,
     no_rule_matched,
     ambiguous,
@@ -164,7 +180,7 @@ pub const Code = enum {
     pub fn state(code: Code) @import("../state.zig").State {
         return switch (code) {
             .gap, .missing_library => .gap,
-            .syntax, .unresolved_import, .unresolved_path, .unresolved_macro, .no_rule_matched, .ambiguous, .private, .duplicate, .missing_file, .recursion_limit, .invalid_attribute, .compile_error, .feature_gate => .wrong,
+            .syntax, .unresolved_import, .unresolved_path, .outer_parameter, .outer_label, .outer_local, .constant_local, .shadowed, .no_module, .unrelated_module, .dependent_parameter, .unresolved_macro, .no_rule_matched, .ambiguous, .private, .duplicate, .missing_file, .recursion_limit, .invalid_attribute, .compile_error, .feature_gate => .wrong,
         };
     }
 };
@@ -195,7 +211,7 @@ pub fn constPath(c: anytype, owner: Def, p: Place) ?tree.Index {
     if (c.candidate(owner, name, .types) != null) return null;
     const value = c.candidate(owner, name, .values) orelse return null;
     if (value != .def) return null;
-    const kind = c.row(value.def).kind;
+    const kind = c.column(value.def, .kind);
     return if (kind == .param_const or kind == .const_ or kind == .assoc_const) i else null;
 }
 
@@ -210,7 +226,7 @@ pub fn constArguments(c: anytype, p: Place, seg: tree.Index, target: Def) void {
         if (t.tag(a) == .arg_const) break;
     } else return;
     const h = c.home(target);
-    const at = h.row(target).place;
+    const at = h.column(target, .place);
     const decl = h.ast(at.buffer);
     const generics = switch (decl.get(at.node)) {
         inline .item_fn, .item_struct, .item_enum, .item_union, .item_type, .item_trait, .item_trait_alias, .item_const => |x| x.generics,
@@ -229,7 +245,7 @@ pub fn constArguments(c: anytype, p: Place, seg: tree.Index, target: Def) void {
         const param_def = h.params.get(.{ .owner = target, .name = name }) orelse continue;
         const value = t.as(.arg_const, arg).value;
         const d = c.owners.get(.{ .buffer = p.buffer, .node = value }) orelse continue;
-        if (c.row(d).kind == .anon_const) c.rows.items(.const_context)[d.index] = .{ .parameter = param_def };
+        if (c.column(d, .kind) == .anon_const) c.rows.items(.const_context)[d.index] = .{ .parameter = param_def };
     }
 }
 

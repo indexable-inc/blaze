@@ -42,7 +42,7 @@ pub fn registered(a: A, c: *const names.Crate) ![]const Registered {
 pub fn listed(a: A, c: *const names.Crate) ![]const Macro {
     const list = try registered(a, c);
     const out = try a.alloc(Macro, list.len);
-    for (out, list) |*m, found| m.* = .{ .name = c.text(c.row(found.def).name), .kind = found.kind };
+    for (out, list) |*m, found| m.* = .{ .name = c.text(c.column(found.def, .name)), .kind = found.kind };
     return out;
 }
 

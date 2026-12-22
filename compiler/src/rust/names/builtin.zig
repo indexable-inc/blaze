@@ -405,8 +405,8 @@ fn lang(c: *const Crate, word: []const u8) ?ids.Def {
 pub fn moduleName(c: *const Crate, scope: ids.Def) ![]const u8 {
     var parts: std.ArrayList([]const u8) = .empty;
     var d = scope;
-    while (d != ids.Def.none) : (d = c.row(d).parent) if (c.row(d).kind == .module) {
-        try parts.append(c.a, c.text(c.row(d).name));
+    while (d != ids.Def.none) : (d = c.column(d, .parent)) if (c.column(d, .kind) == .module) {
+        try parts.append(c.a, c.text(c.column(d, .name)));
     };
     std.mem.reverse([]const u8, parts.items);
     return std.mem.join(c.a, "::", parts.items);
@@ -485,7 +485,7 @@ fn expandInner(c: *Crate, h: *const Crate, scope: ids.Def, name: []const u8, p: 
         if (h.table.resolve(row.parent, .values, &.{row.name}, .scope)) |res| {
             if (res.unresolved != 0 or res.res != .def) return error.MissingConstructor;
             const child = res.res.def;
-            if (h.row(child).kind != .constructor) return error.MissingConstructor;
+            if (h.column(child, .kind) != .constructor) return error.MissingConstructor;
             try c.direct.put(c.a, .{ .buffer = target, .token = 0 }, child);
             return result;
         }

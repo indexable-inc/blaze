@@ -214,6 +214,7 @@ pub fn validateFuncWithScratch(scratch: Allocator, func: *const Function, module
                         if (inc.value >= n_insts) return error.OperandOutOfBounds;
                         if (!ops[inc.value].producesValue()) return error.OperandProducesNoValue;
                         if (reachable and dom.rpo_num[inc.block] != NONE) {
+                            if (!tys[inc.value].sameRegister(ty)) return error.TypeMismatch;
                             const d_blk = def_block[inc.value];
                             if (!dom.dominates(d_blk, inc.block)) return error.UseNotDominatedByDef;
                             if (d_blk != inc.block) {

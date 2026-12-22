@@ -77,6 +77,8 @@ lie in one file for each crate, in `~/.blaze/store/bodies-1`:
   other found is made again. A build that made bodies which the file lacks writes it again with both.
 - The header has the key and a sum over the tables, and each body a sum of its own, checked when it is looked up. What
   does not match counts as absent, and the next writer writes the file whole.
+- A program on a layer that others share (`db.common`) cannot open the store: its graphs of dependencies may be
+  unproved.
 - Faults, refusals and bodies that name a function which the compiler made are not stored.
 - After a build wrote files, `prune` deletes those that were not mapped for longest, until at most 8 GiB are left and
   the disk has 10 GiB free. Mapping a file that is older than a day marks it used. What a killed writer left goes
@@ -99,9 +101,11 @@ rows, and the data. The optimiser that sees more than one function runs later, s
 
 `rust/tests/portable.zig` and `project/bodies.zig`: one crate has the same bytes below two programs that number it
 differently, and below one with a type that must be used up. A flipped byte or a short file costs only the check. Two
-writers and a killed one, in each order of their steps, leave a whole file.
+writers and a killed one, in each order of their steps, leave a whole file. After a power loss a file can have its name
+and none, some or zeros of its bytes: it is refused as `TornRecord` and written again. A mapped file can be replaced and
+removed, and who mapped it keeps the old bytes; on Windows only CI runs that test.
 
-Not tested: one crate's instances below two programs, Windows, loss of power between write and rename.
+Not tested: one crate's instances below two programs.
 
 ## Is the crate's key too coarse
 

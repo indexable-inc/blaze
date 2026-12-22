@@ -385,7 +385,7 @@ test "rust.builtin packed copies and enum dispatch match expansion oracle" {
         const r = c.lookup(c.table.root, .types, try c.intern(case[0])) orelse return error.MissingTarget;
         var out: std.ArrayList(u8) = .empty;
         var spans: SourceMap = .empty;
-        if (case[1] == .debug) try writeDebug(&c, c.row(r.def).place, &out, &spans, case[2], "named", "positional") else try write(&c, c.row(r.def).place, &out, &spans, case[1], case[2], "call");
+        if (case[1] == .debug) try writeDebug(&c, c.column(r.def, .place), &out, &spans, case[2], "named", "positional") else try write(&c, c.column(r.def, .place), &out, &spans, case[1], case[2], "call");
         try t.expectEqualStrings(case[3], out.items);
     }
 }

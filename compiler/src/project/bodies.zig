@@ -34,6 +34,8 @@ pub const Bodies = struct {
     /// Puts the files of the crates of `db` in their place. `keys` are those of the crates from `first` on, by
     /// their number, and `base` names the library. `a` lives as long as the database.
     pub fn open(a: A, io: Io, home: []const u8, db: *session.Database, first: usize, base: Key, own: []const ?Key, team: Team) !Bodies {
+        // There a graph of a crate below the program is not proved, and nothing in the key says so.
+        if (db.common != null) return error.StoreOnSharedLayer;
         const parent = try Io.Dir.openDirAbsolute(io, home, .{});
         defer parent.close(io);
         const n = db.crates.len;
@@ -311,7 +313,7 @@ test "rust.portable a file on disk gives the bodies back, and a flipped byte cos
     defer arena.deinit();
     const a = arena.allocator();
     const home = try tmp.dir.realPathFileAlloc(t.io, ".", a);
-    const Once = struct { bytes: []const u8, made: u32, wrote: Bodies.Kept, refused: bool, name: [32]u8 };
+    const Once = struct { bytes: []const u8, made: u32, wrote: Bodies.Kept, refused: ?anyerror, name: [32]u8 };
     const once = struct {
         fn run(x: A, at: []const u8, before: ?[]const u8) !Once {
             const p: *Program = try .init(x, before, plain);
@@ -320,7 +322,7 @@ test "rust.portable a file on disk gives the bodies back, and a flipped byte cos
             const i = @backingInt(p.middle.options.id);
             const bytes = try p.file(x);
             const made = p.db.memo.bodies.load(.monotonic);
-            return .{ .bytes = bytes, .made = made, .wrote = try b.keep(t.allocator, .{}), .refused = b.refused[i] != null, .name = name(b.named(i).?) };
+            return .{ .bytes = bytes, .made = made, .wrote = try b.keep(t.allocator, .{}), .refused = b.refused[i], .name = name(b.named(i).?) };
         }
     }.run;
     const first = try once(a, home, null);
@@ -346,20 +348,110 @@ test "rust.portable a file on disk gives the bodies back, and a flipped byte cos
         try t.expectEqualSlices(u8, first.bytes, got.bytes);
         // Whoever finds the damage makes what it hit, and writes the file whole again.
         try t.expect(got.made != 0 and got.wrote.files == 1);
-        try t.expect(got.refused or got.made < first.made);
-        if (got.refused) tables += 1 else inside += 1;
+        try t.expect(got.refused != null or got.made < first.made);
+        if (got.refused != null) tables += 1 else inside += 1;
         const healed = try once(a, home, null);
         try t.expectEqual(0, healed.made);
         try t.expectEqualSlices(u8, first.bytes, healed.bytes);
     }
     try t.expect(tables != 0 and inside != 0);
-    // A file that ends early, as after a writer that died without the rename.
-    for ([_]usize{ 0, 7, sound.len / 2, sound.len - 1 }) |len| {
-        try dir.writeFile(t.io, .{ .sub_path = &first.name, .data = sound[0..len] });
-        const got = try once(a, home, null);
-        try t.expect(got.refused);
+}
+
+test "rust.portable a file whose bytes did not reach the disk before its name is refused and made again" {
+    const t = std.testing;
+    const fixture = @import("../rust/tests/portable.zig");
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const home = try tmp.dir.realPathFileAlloc(t.io, ".", a);
+    const Once = struct { refused: ?anyerror, made: u32, files: usize, name: [32]u8, bytes: []const u8 };
+    const once = struct {
+        fn run(x: A, at: []const u8) !Once {
+            const p: *fixture.Program = try .init(x, null, fixture.plain);
+            var b = try shelf(x, p, at);
+            defer b.close();
+            const i = @backingInt(p.middle.options.id);
+            const bytes = try p.file(x);
+            const made = p.db.memo.bodies.load(.monotonic);
+            return .{ .refused = b.refused[i], .made = made, .files = (try b.keep(t.allocator, .{})).files, .name = name(b.named(i).?), .bytes = bytes };
+        }
+    }.run;
+    const first = try once(a, home);
+    const dir = try tmp.dir.openDir(t.io, ".blaze/store/bodies-1", .{});
+    defer dir.close(t.io);
+    const sound = try dir.readFileAlloc(t.io, &first.name, a, .unlimited);
+    // After the power comes back the rename can be there with none of the bytes, with the first ones, or with the
+    // whole length and zeros where blocks were not written.
+    const Lost = struct { len: usize, zeros: usize };
+    const n = sound.len;
+    for ([_]Lost{ .{ .len = 0, .zeros = 0 }, .{ .len = 7, .zeros = 7 }, .{ .len = n / 2, .zeros = n / 2 }, .{ .len = n - 1, .zeros = n - 1 }, .{ .len = n, .zeros = 0 }, .{ .len = n, .zeros = n / 2 }, .{ .len = n, .zeros = n - 64 } }) |lost| {
+        errdefer std.debug.print("{d} bytes, zeros from {d}, of {d}\n", .{ lost.len, lost.zeros, n });
+        const torn = try a.dupe(u8, sound[0..lost.len]);
+        @memset(torn[lost.zeros..], 0);
+        try dir.writeFile(t.io, .{ .sub_path = &first.name, .data = torn });
+        const got = try once(a, home);
+        // Zeros after the tables cost only the bodies that they hit.
+        if (lost.zeros < n / 4 or lost.len < n) {
+            try t.expectEqual(error.TornRecord, got.refused orelse error.NotRefused);
+            try t.expectEqual(first.made, got.made);
+        } else try t.expect(got.made != 0);
+        try t.expectEqual(1, got.files);
         try t.expectEqualSlices(u8, first.bytes, got.bytes);
+        const healed = try once(a, home);
+        try t.expect(healed.refused == null and healed.made == 0 and healed.files == 0);
+        try t.expectEqualSlices(u8, first.bytes, healed.bytes);
     }
+}
+
+test "rust.portable a mapped file can be replaced and removed, and its reader keeps the old bytes" {
+    const t = std.testing;
+    const fixture = @import("../rust/tests/portable.zig");
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const home = try tmp.dir.realPathFileAlloc(t.io, ".", a);
+    // A file with half of the bodies.
+    const one: *fixture.Program = try .init(a, null, fixture.plain);
+    var first = try shelf(a, one, home);
+    defer first.close();
+    try one.check(a, 0);
+    try t.expectEqual(1, (try first.keep(t.allocator, .{})).files);
+    const i = @backingInt(one.middle.options.id);
+    const path = name(first.named(i).?);
+    // Two programs map it. One finds the rest and writes over the file that both have open.
+    const reader: *fixture.Program = try .init(a, null, fixture.plain);
+    var old = try shelf(a, reader, home);
+    defer old.close();
+    const mapped = old.maps[i].?.memory;
+    const before = try a.dupe(u8, mapped);
+    const writer: *fixture.Program = try .init(a, null, fixture.plain);
+    {
+        var b = try shelf(a, writer, home);
+        defer b.close();
+        try t.expect(b.maps[i] != null);
+        _ = try writer.file(a);
+        try t.expectEqual(1, (try b.keep(t.allocator, .{})).files);
+    }
+    const after = try old.dir.readFileAlloc(t.io, &path, a, .unlimited);
+    try t.expect(!std.mem.eql(u8, before, after));
+    try t.expectEqualSlices(u8, before, mapped);
+    // The new one goes while a third program has it mapped.
+    const last: *fixture.Program = try .init(a, null, fixture.plain);
+    var new = try shelf(a, last, home);
+    defer new.close();
+    try Bodies.remove(t.io, new.dir, &path);
+    // Windows may keep it until nobody maps it.
+    if (@import("builtin").os.tag != .windows) try t.expectError(error.FileNotFound, new.dir.access(t.io, &path, .{}));
+    try t.expectEqualSlices(u8, after, new.maps[i].?.memory);
+    // Both still give what they had.
+    const whole = try (try fixture.Program.init(a, null, fixture.plain)).file(a);
+    try t.expectEqualSlices(u8, whole, try reader.file(a));
+    try t.expectEqualSlices(u8, whole, try last.file(a));
+    try t.expectEqual(0, last.db.memo.bodies.load(.monotonic));
 }
 
 test "rust.portable two writers and a killed one leave a whole file at every step" {

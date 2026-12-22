@@ -109,7 +109,7 @@ fn select(target: ?Target, op: Op, size: u32, width: u32, elem: Kind) ?Native {
             } };
         },
         .bitmask => if (size == 16 and width == 1 and elem != .float) .{ .direct = .vmask_u8x16 } else return null,
-        .fused, .neg, .abs, .round, .number, .sqrt, .cast, .shuffle, .extract, .insert, .select, .memory, .fold => return null,
+        .fused, .funnel, .neg, .abs, .round, .number, .sqrt, .cast, .shuffle, .extract, .insert, .select, .memory, .fold => return null,
     };
     return .{ .size = size, .lane = width, .kind = kind };
 }
@@ -261,6 +261,21 @@ fn Lanes(comptime R: type) type {
             return l.cast(d, s.elem, try l.same(d, try l.bin(w, .add, word, change)));
         }
 
+        /// Of the lane that is shifted out of, one step is separate: a shift by the whole width has no meaning.
+        fn funnel(l: L, left: bool, s: Shape, high: V, low: V, by: V) !V {
+            const kind = kindOf(l.r.ts, s.elem);
+            if (kind != .signed and kind != .unsigned) return error.InvalidVector;
+            const w = try l.integer(s.width, false);
+            const n = try l.same(w, by);
+            const rest = try l.bin(w, .sub, try l.lit(w, s.width * 8 - 1), n);
+            const one_ = try l.lit(w, 1);
+            const a = try l.same(w, high);
+            const b = try l.same(w, low);
+            const top = if (left) try l.bin(w, .shl, a, n) else try l.bin(w, .shl, try l.bin(w, .shl, a, one_), rest);
+            const bottom = if (left) try l.bin(w, .shr, try l.bin(w, .shr, b, one_), rest) else try l.bin(w, .shr, b, n);
+            return l.same(s.elem, try l.bin(w, .bit_or, top, bottom));
+        }
+
         fn one(l: L, op: Op, s: Shape, out: Shape, x: V, y: ?V) !V {
             const kind = kindOf(l.r.ts, s.elem);
             switch (op) {
@@ -287,7 +302,7 @@ fn Lanes(comptime R: type) type {
                 },
                 .sqrt => return error.GapVectorSqrt,
                 .cast => return l.cast(s.elem, out.elem, x),
-                .shuffle, .splat, .extract, .insert, .select, .bitmask, .memory, .fold, .fused => unreachable,
+                .shuffle, .splat, .extract, .insert, .select, .bitmask, .memory, .fold, .fused, .funnel => unreachable,
             }
         }
 
@@ -434,6 +449,8 @@ pub fn lower(r: anytype, queue: anytype, block: *g.BlockInfo, op: Op, args: []co
             try l.choose(out.elem, out.width, try l.bin(T.bool, .ne, first, try l.lit(s.elem, 0)), second.?, try l.lane(out, z, i))
         else if (op == .fused)
             try l.fused(op.fused == .exact, s, first, second.?, try l.lane(s, z, i))
+        else if (op == .funnel)
+            try l.funnel(op.funnel == .left, s, first, second.?, try l.lane(s, z, i))
         else
             try l.one(op, s, out, first, second);
     }

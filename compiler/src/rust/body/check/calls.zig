@@ -138,7 +138,7 @@ pub fn owed(c: anytype) ![]const typed.Outlives {
                     .index, .unary => if (c.resolution[@backingInt(at)] == .item) c.resolution[@backingInt(at)].item.def else o.def,
                     else => o.def,
                 } else o.def;
-                for (try outlives.formed(c.ts, c.q, def, comptime @hasDecl(@TypeOf(c.q.*), "adt"))) |b| {
+                for (if (comptime @hasDecl(@TypeOf(c.q.*), "resultOutlives")) try c.q.resultOutlives(def) else try outlives.formed(c.ts, c.q, def, false)) |b| {
                     if (try outlives.judge(c.ts, c.q, env, &c.table.closures, try fold.subst(c.ts, b.subject, args), b.bound) == .proved) continue;
                     try out.put(c.a, .{ .at = o.at orelse return error.OutlivesUnplaced, .def = def, .need = .result, .args = args, .subject = .err, .bound = .re_erased }, {});
                     break;
@@ -398,7 +398,7 @@ pub const Waits = struct {
         seen: IdMap(T, void) = .empty,
 
         pub fn visit(v: *Watch, t: T) anyerror!T {
-            if (v.table.ts.flags(t).has_infer) if (v.table.root(t)) |id| {
+            if (t.isLocal()) if (v.table.root(t)) |id| {
                 const head = try v.w.heads.getOrPut(v.table.a, id);
                 if (!head.found_existing) head.value_ptr.* = end;
                 if (head.value_ptr.* != end and v.w.links.items[head.value_ptr.*].slot == v.slot) return t;
@@ -406,7 +406,7 @@ pub const Waits = struct {
                 head.value_ptr.* = @intCast(v.w.links.items.len - 1);
                 return t;
             };
-            if (!v.bodies) return if (v.table.ts.flags(t).has_infer) fold.mapChildren(v.table.ts, t, v) else t;
+            if (!v.bodies) return if (t.isLocal()) fold.mapChildren(v.table.ts, t, v) else t;
             if ((try v.seen.getOrPut(v.table.a, t)).found_existing) return t;
             switch (v.table.ts.get(t)) {
                 inline .closure, .coroutine_closure => |x| if (v.table.closures.get(x.def)) |own| {
@@ -570,6 +570,11 @@ fn expand(c: anytype, s: anytype) !void {
 }
 
 pub fn freshArgs(c: anytype, def: Def) !T {
+    return openArgs(c, def, &.{});
+}
+
+/// The arguments that are `known`, and a variable for each other parameter.
+pub fn openArgs(c: anytype, def: Def, known_args: []const ?ty.Arg) !T {
     const g = try c.q.generics(def);
     if (g.count() == 0) return .no_args;
     var small: [16]ty.Arg = undefined;
@@ -577,7 +582,7 @@ pub fn freshArgs(c: anytype, def: Def) !T {
     defer if (args.len > small.len) c.a.free(args);
     for (args, 0..) |*a, i| {
         const p = g.at(@intCast(i));
-        a.* = .of(p.sort, if (p.sort == .region) .re_erased else try c.table.fresh(p.sort, .general));
+        a.* = if (i < known_args.len and known_args[i] != null) known_args[i].? else .of(p.sort, if (p.sort == .region) .re_erased else try c.table.fresh(p.sort, .general));
     }
     return c.ts.list(args);
 }
@@ -598,7 +603,7 @@ fn calledConst(c: anytype, at: Expr, def: Def, args: T) !void {
         var k = c.ts.get(pred);
         if (k != .is_trait or k.is_trait.constness != .maybe) continue;
         k.is_trait.constness = c.const_context;
-        try c.pending.append(c.a, .{ .at = at, .pred = try fold.eraseFree(c.ts, try fold.subst(c.ts, try c.ts.make(k), args)) });
+        try c.pending.append(c.a, .{ .at = at, .pred = try fold.substEraseFree(c.ts, try c.ts.make(k), args) });
     }
 }
 
@@ -608,7 +613,7 @@ fn demands(c: anytype, at: Expr, def: Def, args: T, called: bool) !void {
             try c.table.owed.append(c.table.a, .{ .at = at, .def = def, .need = .{ .predicate = @intCast(i) }, .args = args });
             continue;
         }
-        var goal = try fold.eraseFree(c.ts, try fold.subst(c.ts, pred, args));
+        var goal = try fold.substEraseFree(c.ts, pred, args);
         if (comptime @hasField(@TypeOf(c.*), "const_context")) {
             var k = c.ts.get(goal);
             if (k == .is_trait and k.is_trait.constness == .maybe) {
@@ -618,8 +623,8 @@ fn demands(c: anytype, at: Expr, def: Def, args: T, called: bool) !void {
         }
         try c.pending.append(c.a, .{ .at = at, .pred = goal });
     }
-    if (comptime @hasDecl(@TypeOf(c.q.*), "adt")) switch (c.q.kind(def)) {
-        .fn_, .assoc_fn => if ((try outlives.formed(c.ts, c.q, def, true)).len != 0)
+    if (comptime @hasDecl(@TypeOf(c.q.*), "resultOutlives")) switch (c.q.kind(def)) {
+        .fn_, .assoc_fn => if ((try c.q.resultOutlives(def)).len != 0)
             try c.table.owed.append(c.table.a, .{ .at = at, .def = def, .need = .result, .args = args }),
         else => {},
     };
@@ -630,7 +635,7 @@ pub const path = assoc.path;
 
 pub fn signature(c: anytype, def: Def, args: T) !T {
     const s = try c.q.signature(def);
-    return fold.erase(c.ts, try fold.subst(c.ts, s.sig, args));
+    return fold.substErase(c.ts, s.sig, args);
 }
 
 /// The pointer that a function item becomes. It keeps the function's own binder.
@@ -644,12 +649,19 @@ pub fn deferProjections(c: anytype, at: Expr, term: T) !T {
     const relate = @import("../../types/relate.zig");
     var obligations: std.ArrayList(relate.Deferred) = .empty;
     defer obligations.deinit(c.a);
+    // A goal about a value that lost the lifetimes of its binder can say nothing of them. `flow` relates the declared types.
+    var owes = true;
     const result = relate.generalize(&c.table, term, &obligations, .refuse) catch |err| blk: {
         if (err != error.EscapingAliasBinder) return err;
         var value = term;
         var s = solver.Solver(@TypeOf(c.q)).init(c.q, &c.table, c.cache, try environment(c));
-        // A value that still waits for a variable has no place to go to: this stays a named gap.
-        if ((try s.normalize(&value)).status != .yes) return err;
+        const mark = c.table.owed.items.len;
+        defer place(c, mark, at);
+        // `for<'a> fn(&'a mut ?T) -> ?D::Of<'a>`: the value comes with `?D`.
+        if ((try s.normalize(&value)).status != .yes) {
+            owes = false;
+            break :blk try relate.generalize(&c.table, term, &obligations, .erase);
+        }
         break :blk try relate.generalize(&c.table, value, &obligations, .keep);
     };
     for (obligations.items) |o| {
@@ -668,7 +680,7 @@ pub fn deferProjections(c: anytype, at: Expr, term: T) !T {
         }
         if (alias.kind != .projection) return error.UnnormalizedSignature;
         const pred = try c.ts.make(.{ .is_projection = .{ .regions = 0, .def = alias.def, .args = alias.args, .term = .of(.ty, o.target) } });
-        try c.pending.append(c.a, .{ .at = at, .pred = pred });
+        try c.pending.append(c.a, .{ .at = at, .pred = pred, .owes = owes });
     }
     return result;
 }
@@ -985,7 +997,7 @@ const Chain = struct {
     /// its own, so what the goals already say about the inside counts too.
     fn settled(c: anytype, t: T) !T {
         const v = try known(c, t);
-        if (!c.ts.flags(v).has_infer) return v;
+        if (!v.isLocal()) return v;
         try solve(c, false);
         return c.table.resolve(v);
     }

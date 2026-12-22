@@ -113,7 +113,7 @@ pub fn run(a: A, io: Io, roots: []const S, opts: ladder.Options, w: *Io.Writer) 
     var chosen: std.ArrayList(packages.Program) = .empty;
     for (programs.whole) |p| if (wanted(opts.only, p.name)) try chosen.append(a, .{ .name = p.name, .source = p.body });
     for (programs.all) |p| if (wanted(opts.only, p.name)) try chosen.append(a, .{ .name = p.name, .source = p.body, .entry = .run });
-    for (packages.all) |p| if (wanted(opts.only, p.name)) try chosen.append(a, p);
+    for (try packages.all(a, io, roots[0])) |p| if (wanted(opts.only, p.name)) try chosen.append(a, p);
     var samples: std.ArrayList(Fixture) = .empty;
     for (fixtures) |f| if (wanted(opts.only, f.file)) try samples.append(a, f);
     const total = samples.items.len + chosen.items.len;

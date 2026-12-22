@@ -1,4 +1,4 @@
-//! smallvec = "=1.15.1"
+//! smallvec = "=1.16.7"
 use smallvec::{SmallVec, smallvec};
 struct Noisy(u32);
 impl Drop for Noisy { fn drop(&mut self) { print!("-{} ", self.0); } }
