@@ -116,6 +116,8 @@ pub fn snapshot(a: A, io: std.Io, path: S, of: enum { package, made }, known: ?*
 
 pub const Image = struct {
     module_id: Digest,
+    /// `modules.run`. Its output directory belongs to no other.
+    run: Digest,
     library: S,
     reads: []const S,
     source: S,
@@ -175,8 +177,8 @@ test "rust.host a build does not change what a package is, and its files and lin
 }
 
 const Transcript = @import("records.zig").Transcript;
-/// Raise it when `Cache.inputs`, `said` or `Store.image` puts other parts into a key.
-pub const version = "script-v4";
+/// Raise it when `Cache.inputs`, `said`, `modules.run` or `Store.image` puts other parts into a key.
+pub const version = "script-v5";
 const Record = struct { result: host.Output, generated: Digest };
 pub const Cache = struct {
     arena: A,
@@ -231,7 +233,7 @@ pub const Cache = struct {
         return digest;
     }
 
-    fn inputs(self: *Cache, a: A, library: S, source: S, tree: ?Digest, out: S, env: []const Env) !Digest {
+    fn inputs(self: *Cache, a: A, library: S, source: S, tree: ?Digest, out: S) !Digest {
         var h = Hash.init(.{});
         for ([_]S{ self.runner.worker, library }) |path| {
             add(&h, path);
@@ -258,10 +260,6 @@ pub const Cache = struct {
             add(&h, &try self.hashed(a, path, .tree));
         }
         add(&h, out);
-        for (env) |v| {
-            add(&h, v.name);
-            add(&h, v.value);
-        }
         return finish(&h);
     }
 
@@ -281,7 +279,7 @@ pub const Cache = struct {
         }
         self.runner.reads = image.reads;
         self.runner.program = image.program;
-        const id = try self.key(a, image, env, without);
+        const id = try self.key(a, image, without);
         if (self.records.get(id)) |record| {
             const generated = try snapshot(a, io, out, .made, self.known);
             if (!std.mem.eql(u8, &generated, &record.generated)) return error.ChangedHostOutput;
@@ -318,11 +316,11 @@ pub const Cache = struct {
     }
 
     /// The grants of `image` are the runner's.
-    fn key(self: *Cache, a: A, image: Image, env: []const Env, without: []const S) !Digest {
+    fn key(self: *Cache, a: A, image: Image, without: []const S) !Digest {
         var h = Hash.init(.{});
         add(&h, version);
-        add(&h, &image.module_id);
-        add(&h, &try self.inputs(a, image.library, image.source, if (self.reruns) |r| r.trees.get(image.module_id) else null, image.runtime.out_dir, env));
+        add(&h, &image.run);
+        add(&h, &try self.inputs(a, image.library, image.source, if (self.reruns) |r| r.trees.get(image.module_id) else null, image.runtime.out_dir));
         for (without) |name| add(&h, name);
         return finish(&h);
     }
@@ -358,7 +356,7 @@ pub const Cache = struct {
         const dir = self.store;
         if (self.replay or probes == null or dir == null) return self.decided(a, units, index, image, env, metadata);
         const by = std.fmt.bytesToHex(probes.?.by, .lower);
-        const name = try beside(a, try self.keyOf(a, image, env, &.{}), try std.mem.concat(a, u8, &.{ ".refused-", by[0..16] }));
+        const name = try beside(a, try self.keyOf(a, image, &.{}), try std.mem.concat(a, u8, &.{ ".refused-", by[0..16] }));
         if (dir.?.readFileAlloc(self.runner.io, name, a, .limited(8 << 20))) |text| {
             const old = std.json.parseFromSliceLeaky(Refused, a, text, .{}) catch return error.CorruptHostStore;
             self.runner.diagnostic = try self.arena.dupe(u8, old.said);
@@ -381,7 +379,7 @@ pub const Cache = struct {
         if (self.script(image, env, &.{})) |whole| return whole else |err| switch (err) {
             error.MissingSystemLibrary => without = self.runner.missing,
             error.MissingHostTranscript => {
-                const name = try beside(a, try self.keyOf(a, image, env, &.{}), ".without");
+                const name = try beside(a, try self.keyOf(a, image, &.{}), ".without");
                 const text = self.store.?.readFileAlloc(self.runner.io, name, self.arena, .limited(1 << 16)) catch |e| return if (e == error.FileNotFound) err else e;
                 var lines: std.ArrayList(S) = .empty;
                 var it = std.mem.tokenizeScalar(u8, text, '\n');
@@ -402,30 +400,30 @@ pub const Cache = struct {
         const other = try std.mem.concat(a, Env, &.{ try ofScript(a, units[index], again.runtime, metadata), &.{.{ .name = "DOCS_RS", .value = "1" }} });
         if (!self.replay) try Dir.cwd().createDirPath(io, again.runtime.out_dir);
         var result = self.script(again, other, without) catch |err| switch (err) {
-            error.HostGuestFailed, error.BuildScriptDiagnostic, error.MissingSystemLibrary => return self.undecided(a, again, other, without, why, "with DOCS_RS it fails too"),
+            error.HostGuestFailed, error.BuildScriptDiagnostic, error.MissingSystemLibrary => return self.undecided(a, again, without, why, "with DOCS_RS it fails too"),
             else => return err,
         };
         if (!self.replay) {
             for (result.ordered) |item| switch (item) {
-                .cfg => |name| return self.undecided(a, again, other, without, why, try std.fmt.allocPrint(self.arena, "with DOCS_RS it sets the cfg `{s}`", .{name})),
-                .env => |v| return self.undecided(a, again, other, without, why, try std.fmt.allocPrint(self.arena, "with DOCS_RS it sets the variable `{s}`", .{v.name})),
+                .cfg => |name| return self.undecided(a, again, without, why, try std.fmt.allocPrint(self.arena, "with DOCS_RS it sets the cfg `{s}`", .{name})),
+                .env => |v| return self.undecided(a, again, without, why, try std.fmt.allocPrint(self.arena, "with DOCS_RS it sets the variable `{s}`", .{v.name})),
                 .rerun_path, .rerun_env, .link_arg, .link_lib, .link_search, .check_cfg, .err, .warning, .metadata => {},
             };
             for (units) |unit| {
                 if (unit.build_script != index) continue;
                 if (try host.undecided.cfgOf(a, io, std.fs.path.dirname(unit.root).?)) |name|
-                    return self.undecided(a, again, other, without, why, try std.fmt.allocPrint(self.arena, "the crate reads the cfg `{s}`, which only the script can set", .{name}));
+                    return self.undecided(a, again, without, why, try std.fmt.allocPrint(self.arena, "the crate reads the cfg `{s}`, which only the script can set", .{name}));
             }
-            if (self.store) |dir| try dir.writeFile(io, .{ .sub_path = try beside(a, try self.keyOf(a, image, env, &.{}), ".without"), .data = try std.mem.join(a, "\n", without) });
+            if (self.store) |dir| try dir.writeFile(io, .{ .sub_path = try beside(a, try self.keyOf(a, image, &.{}), ".without"), .data = try std.mem.join(a, "\n", without) });
         }
         result.without = without;
         return result;
     }
 
-    fn undecided(self: *Cache, a: A, image: Image, env: []const Env, without: []const S, why: S, but: S) !host.Output {
+    fn undecided(self: *Cache, a: A, image: Image, without: []const S, why: S, but: S) !host.Output {
         self.runner.diagnostic = try std.mem.concat(self.arena, u8, &.{ why, "\n", but });
         // First: no record without its files.
-        const id = try self.keyOf(a, image, env, without);
+        const id = try self.keyOf(a, image, without);
         if (self.store) |dir| try gone(dir, self.runner.io, &std.fmt.bytesToHex(id, .lower));
         _ = self.records.remove(id);
         try Dir.cwd().deleteTree(self.runner.io, image.runtime.out_dir);
@@ -433,7 +431,7 @@ pub const Cache = struct {
     }
 
     /// `key`, with the grants of `image`.
-    fn keyOf(self: *Cache, a: A, image: Image, env: []const Env, without: []const S) !Digest {
+    fn keyOf(self: *Cache, a: A, image: Image, without: []const S) !Digest {
         const reads = self.runner.reads;
         const program = self.runner.program;
         defer {
@@ -442,7 +440,7 @@ pub const Cache = struct {
         }
         self.runner.reads = image.reads;
         self.runner.program = image.program;
-        return self.key(a, image, env, without);
+        return self.key(a, image, without);
     }
 
     /// The stored run, if `rustc` would answer all that it asked as it did then. Else `out` is emptied for another.

@@ -174,7 +174,7 @@ pub const Broker = struct {
         why.* = request.program;
         const ran = try b.run(a, request.cwd, command);
         host.Runner.ended(ran.term) catch |err| {
-            why.* = try std.fmt.allocPrint(a, "{s}: {s}", .{ request.program, ran.stderr });
+            why.* = try std.fmt.allocPrint(a, "{s}: {s}", .{ request.program, try host.Limits.tool.met(a, ran.term) orelse ran.stderr });
             if (err != error.HostGuestFailed) return err;
             // The words of our own confinement and of a machine that ran out, never of the source.
             for ([_]S{ "Operation not permitted", "PermissionDenied" }) |words| if (std.mem.find(u8, ran.stderr, words) != null) return error.ToolOutsideGrants;
@@ -233,7 +233,7 @@ pub const Broker = struct {
         const lib = try join(a, &.{ b.o.tools.zig, "lib" });
         const store = try join(a, &.{ b.dir, "cache" });
         var args: std.ArrayList(S) = .empty;
-        try args.appendSlice(a, &.{ b.o.worker, zig, b.o.source, b.o.out, "+tool", store, cwd, lib });
+        try args.appendSlice(a, &.{ b.o.worker, try host.Limits.tool.text(a), zig, b.o.source, b.o.out, "+tool", store, cwd, lib });
         try args.appendSlice(a, b.o.reads);
         for ([_]S{ "ZIG_GLOBAL_CACHE_DIR", "ZIG_LOCAL_CACHE_DIR", "TMPDIR", "ZIG_LIB_DIR" }, [_]S{ store, store, store, lib }) |name, value| {
             try args.append(a, try std.mem.concat(a, u8, &.{ name, "=", value }));
@@ -341,7 +341,7 @@ test "rust.host a supervisor that is stopped stops its script" {
     const io = testing.io;
     const dir = try f.out("wait");
     var clean = std.process.Environ.Map.init(a);
-    var worker = try std.process.spawn(io, .{ .argv = &.{ f.runner.worker, try join(a, &.{ f.root, "tool_fixture" }), try join(a, &.{ f.root, "csrc" }), dir, "+exec", "CASE=wait", try std.mem.concat(a, u8, &.{ "OUT_DIR=", dir }) }, .environ_map = &clean });
+    var worker = try std.process.spawn(io, .{ .argv = &.{ f.runner.worker, try host.Limits.program.text(a), try join(a, &.{ f.root, "tool_fixture" }), try join(a, &.{ f.root, "csrc" }), dir, "+exec", "CASE=wait", try std.mem.concat(a, u8, &.{ "OUT_DIR=", dir }) }, .environ_map = &clean });
     const pid = for (0..5000) |_| {
         const text = Dir.cwd().readFileAlloc(io, try join(a, &.{ dir, "pid" }), a, .limited(32)) catch "";
         if (std.mem.endsWith(u8, text, "\n")) break try std.fmt.parseInt(std.posix.pid_t, text[0 .. text.len - 1], 10);
