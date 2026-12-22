@@ -352,7 +352,6 @@ pub const Annotations = struct {
             if (unconstrained(s, ann)) continue;
             switch (ann.on) {
                 .pat => |p| {
-                    if (s.h.pats[@backingInt(p)] != .bind or s.t.pat_mode[@backingInt(p)] != .move) return error.GapPatternAnnotation;
                     try self.patterns.put(s.a, p, @intCast(self.types.items.len));
                     try self.types.append(s.a, ann.ty);
                 },
@@ -362,7 +361,7 @@ pub const Annotations = struct {
                     try self.types.append(s.a, ann.ty);
                 },
                 // What one path says is recorded together, unless a block among its arguments has paths.
-                inline .args, .owner => |e, is| {
+                inline .args, .owner, .signature => |e, is| {
                     const slot = try self.items.getOrPut(s.a, e);
                     const end: u32 = @intCast(self.written.items.len);
                     if (!slot.found_existing) slot.value_ptr.* = .{ .start = end };
@@ -371,6 +370,7 @@ pub const Annotations = struct {
                     try self.written.append(s.a, .{ .ty = ann.ty, .is = switch (is) {
                         .args => .args,
                         .owner => .owner,
+                        .signature => .signature,
                         else => comptime unreachable,
                     } });
                 },
