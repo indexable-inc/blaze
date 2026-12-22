@@ -79,6 +79,7 @@ pub const Crate = struct {
     traits: Map(Def, []const Def) = .empty,
     foreign: Map(ids.Crate, *const Crate) = .empty,
     matchers: Map(Arm, @import("match.zig").Matcher) = .empty,
+    emitted: @import("builtin/scope.zig").Emitted = .{},
     current: Snapshot = .{},
     frames: List(Frame) = .empty,
     sites: List(Snapshot) = .empty,
@@ -131,7 +132,8 @@ pub const Crate = struct {
         return c.previous(.none, pos, name);
     }
     fn previous(c: *const Crate, boundary: Def, pos: Def, name: Symbol) ?Def {
-        return c.atSite(boundary, name, c.sites.items[pos.index]);
+        const site = c.sites.items[pos.index];
+        return c.emitted.lookup(c, c.scope(pos), name, site, c.atSite(boundary, name, site));
     }
     pub fn reopen(c: *Crate, caller: Snapshot) !void {
         const frame = c.frames.items.len;
