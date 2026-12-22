@@ -134,6 +134,8 @@ pub fn pruneUnreachableFunctions(allocator: Allocator, module: *Module, roots: [
     var queue = Queue{ .ids = try allocator.alloc(ssa.FnId, functions.len), .marks = remap };
     defer allocator.free(queue.ids);
     for (roots) |root| try queue.visit(root);
+    // Nothing here follows data, so whatever it names stays.
+    for (module.data_pointers.items) |p| if (p.target == .function) try queue.visit(p.target.function);
 
     const Slot = struct {
         off: u32,
@@ -190,6 +192,9 @@ pub fn pruneUnreachableFunctions(allocator: Allocator, module: *Module, roots: [
     defer allocator.free(pinned);
     @memset(pinned, false);
     for (roots) |root| pinned[root] = true;
+    for (module.data_pointers.items) |p| if (p.target == .function) {
+        pinned[p.target.function] = true;
+    };
     var head: usize = 0;
     while (head < queue.len) : (head += 1) {
         for (rows[queue.ids[head]].refs) |ref| switch (ref) {
@@ -231,5 +236,8 @@ pub fn pruneUnreachableFunctions(allocator: Allocator, module: *Module, roots: [
         kept += 1;
     }
     module.vtable_entries.items.len = kept;
+    for (module.data_pointers.items) |*p| if (p.target == .function) {
+        p.target.function = aliases[p.target.function];
+    };
     return remap;
 }

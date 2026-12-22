@@ -7,6 +7,8 @@
 //! Saved to --ledger=FILE, or ~/.blaze/ladder-{300,5000}.ledger beside the one it replaces.
 //! zig build ladder -- --compare OLD NEW
 //! What was ok in ledger OLD and is not in NEW, by cause, with places. Exit 1 when there is any.
+//! zig build ladder -- --plan LEDGER [--top=12]
+//! Which causes to fix together, best first, for the most crates that then compile whole. See plan.zig.
 //! zig build ladder -- RUSTC/tests/ui --rung=reject [--ledger=FILE]
 //! Programs that rustc refuses: refused with the same code and line, or accepted. See reject.zig.
 //! zig build host-scripts && zig-out/bin/blaze-ladder-dev --scripts ~/.blaze/corpus [--all]
@@ -126,6 +128,7 @@ pub fn command(a: Allocator, io: Io, args: []const []const u8, w: *Io.Writer) !u
     var explicit_rung = false;
     var build_scripts = false;
     var compare = false;
+    var plan = false;
     var output: ?[]const u8 = null;
     for (args) |arg| {
         if (std.mem.startsWith(u8, arg, "--rung=")) {
@@ -137,6 +140,8 @@ pub fn command(a: Allocator, io: Io, args: []const []const u8, w: *Io.Writer) !u
             output = arg["--ledger=".len..];
         } else if (std.mem.eql(u8, arg, "--compare")) {
             compare = true;
+        } else if (std.mem.eql(u8, arg, "--plan")) {
+            plan = true;
         } else if (std.mem.eql(u8, arg, "--all")) {
             all = true;
         } else if (std.mem.eql(u8, arg, "--fetch")) {
@@ -167,6 +172,10 @@ pub fn command(a: Allocator, io: Io, args: []const []const u8, w: *Io.Writer) !u
         if (score or roots.items.len != 2) return error.ExpectedTwoLedgers;
         return @import("compare.zig").run(a, io, roots.items[0], roots.items[1], w);
     }
+    if (plan) {
+        if (score or compare or roots.items.len != 1) return error.ExpectedOneLedger;
+        return @import("plan.zig").run(a, io, roots.items[0], opts.top, w);
+    }
     if (output != null and !score and opts.rung != .reject) return error.LedgerRequiresScore;
     if (score) {
         if (fetch or explicit_rung or opts.oracle or opts.names_root != null or opts.all_files or roots.items.len != 0) return error.ScoreUsesPinnedInputs;
@@ -180,7 +189,7 @@ pub fn command(a: Allocator, io: Io, args: []const []const u8, w: *Io.Writer) !u
     if (fetch) {
         if (roots.items.len > 1) return error.ExpectedOneCorpus;
         const graph = @import("graph.zig");
-        if (roots.items.len == 0) try roots.append(a, try graph.defaultHome(a));
+        if (roots.items.len == 0) try roots.append(a, try @import("../project/files.zig").corpus(a));
         try graph.complete(a, io, roots.items[0], opts.unlocked, w);
         opts.rung = .graph;
     }
@@ -411,9 +420,9 @@ fn collectAll(a: Allocator, io: Io, root: []const u8, crates: *std.ArrayList([]c
 test {
     _ = @import("reduce.zig");
     _ = @import("graph.zig");
-    _ = @import("meter.zig");
     _ = @import("score.zig");
     _ = @import("compare.zig");
+    _ = @import("plan.zig");
     _ = @import("reject.zig");
     _ = @import("items.zig");
 }

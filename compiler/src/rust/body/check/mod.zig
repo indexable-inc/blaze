@@ -145,7 +145,7 @@ pub fn Context(comptime Q: type) type {
         operators: std.ArrayList(@import("operator.zig").Use) = .empty,
         defaults: std.ArrayList(T) = .empty,
         diverging: std.ArrayList(T) = .empty,
-        /// Operand and target types of pointer casts whose pointee was `_`.
+        /// Operand and target types of pointer casts that inference has not closed.
         casts: std.ArrayList([2]T) = .empty,
         loops: std.ArrayList(struct { label: E, ty: T, used: bool = false }) = .empty,
         failure: ?t.Fault = null,
@@ -221,11 +221,15 @@ pub fn Context(comptime Q: type) type {
             // `&x as *const _` takes the operand's pointee unless a use chose another.
             for (c.casts.items) |pair| {
                 const to = c.ts.get(c.table.shallow(pair[1])).ptr.ty;
-                if (c.ts.tag(c.table.shallow(to)) != .infer) continue;
-                switch (c.ts.get(c.table.shallow(pair[0]))) {
-                    inline .ref, .ptr => |from| _ = try types.relate.eq(&c.table, to, from.ty),
-                    else => {},
-                }
+                const from = switch (c.ts.get(c.table.shallow(pair[0]))) {
+                    inline .ref, .ptr => |p| p.ty,
+                    else => continue,
+                };
+                // `&[] as *const [u8]` unsizes, so the elements are of one type. Two pointees
+                // that differ make another kind of cast, which writeback judges.
+                const x = c.ts.get(c.table.shallow(from));
+                const y = c.ts.get(c.table.shallow(to));
+                _ = if (x == .array and y == .slice) try types.relate.eq(&c.table, x.array.elem, y.slice.elem) else try types.relate.eq(&c.table, from, to);
             }
             try c.writeback();
         }
@@ -291,6 +295,7 @@ pub fn Context(comptime Q: type) type {
                 if (column == 0 and c.ts.tag(v.*) == .arbitrary_int)
                     try @import("integers.zig").checkLiteral(c, @fromBackingInt(@as(u32, @intCast(i))), v.*);
             };
+            try c.sizes();
             for (c.changes.items) |*ch| ch.adjustment.target = try c.finish(ch.adjustment.target);
             for (c.pat_derefs) |ds| for (@constCast(ds)) |*v| {
                 v.* = try c.finish(v.*);
@@ -320,6 +325,30 @@ pub fn Context(comptime Q: type) type {
             try ops.validate(c);
             try comptime_check.contained(c);
         }
+        /// A binding holds its value, so its type has a known size.
+        fn sizes(c: *C) !void {
+            const sized = c.q.lang(.sized) orelse return;
+            var proven: std.AutoHashMapUnmanaged(T, void) = .empty;
+            var s = types.solve.Solver(Q).init(c.q, &c.table, c.cache, try calls.environment(c));
+            for (c.b.locals, c.local_ty) |local, v| {
+                // `items/wf.zig` checks a function's, by `unsized_fn_params`. Nothing checks a closure's yet.
+                if (local.kind == .param or local.kind == .self) continue;
+                switch (c.ts.get(v)) {
+                    .prim => |p| if (p != .str) continue,
+                    .ref, .ptr, .array, .fn_ptr, .fn_def, .closure, .arbitrary_int => continue,
+                    else => {},
+                }
+                if ((try proven.getOrPut(c.a, v)).found_existing) continue;
+                const goal = try s.traitGoal(sized, try c.ts.list(&.{.of(.ty, v)}));
+                const result = try s.prove(goal);
+                switch (result.status) {
+                    .yes => {},
+                    .no => return c.report(local.origin, .unsatisfied_bound, goal, result.failed orelse .err),
+                    .ambiguous => return error.GapBindingSize,
+                    .overflow => return error.ObligationOverflow,
+                }
+            }
+        }
         pub fn written(c: *C, id: h.TyNode, on: @FieldType(t.Typed.Annotation, "on")) !T {
             const raw = try c.lowered(id);
             if (c.ts.tag(raw) != .infer) try c.annotate(raw, on);
@@ -347,7 +376,6 @@ pub fn Context(comptime Q: type) type {
                 return c.ty_nodes[i];
             }
             var context: @import("../../items/context.zig").Context = .{ .output = .re_erased, .holes = &c.table };
-            try @import("builtin.zig").checkBuffer(c, place, 0);
             const saved = .{ c.q.expansion, c.q.types };
             defer c.q.expansion, c.q.types = saved;
             // A type with `_` in it lives in the body's interner.
@@ -410,7 +438,7 @@ pub fn Context(comptime Q: type) type {
                     const target = try c.written(x.ty, .{ .expr = e });
                     const left = c.ts.get(c.table.shallow(source));
                     const right = c.ts.get(c.table.shallow(target));
-                    if (right == .ptr and c.ts.tag(c.table.shallow(right.ptr.ty)) == .infer) try c.casts.append(c.a, .{ source, target });
+                    if (right == .ptr and (c.ts.flags(target).has_infer or c.ts.flags(source).has_infer)) try c.casts.append(c.a, .{ source, target });
                     if ((right == .fn_ptr and (left == .fn_def or left == .closure or left == .fn_ptr)) or
                         (left == .adt and right == .adt and left.adt.def == right.adt.def))
                         return ops.coerce(c, x.value, source, target);

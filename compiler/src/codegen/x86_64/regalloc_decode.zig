@@ -466,12 +466,14 @@ fn extended(r: *Reader, prefix: Prefix, lock: bool) ?Step {
         0x7e => return .{ .kind = .move, .rd = gpr(m.rm), .a = d },
         0x6f => return .{ .kind = .move, .rd = d, .a = n },
         0x70 => {
-            _ = r.byte();
-            return one;
+            var s = one;
+            s.upper = r.byte() == 0xee;
+            return s;
         },
         0x71, 0x73 => {
-            _ = r.byte();
-            return .{ .kind = .op, .rd = n, .a = n };
+            const count = r.byte();
+            // PSRLDQ by 8 bytes.
+            return .{ .kind = .op, .rd = n, .a = n, .upper = op == 0x73 and m.reg & 7 == 3 and count == 8 };
         },
         0xd7 => return .{ .kind = .op, .rd = gpr(m.reg), .a = n },
         0xef => return if (m.reg == m.rm) .{ .kind = .imm, .rd = d, .imm = 0 } else two,
@@ -479,6 +481,7 @@ fn extended(r: *Reader, prefix: Prefix, lock: bool) ?Step {
         0x60...0x62, 0x64...0x66, 0x68...0x6a, 0x6c, 0x6d, 0xd8, 0xd9, 0xe8, 0xe9, 0xf8...0xfb => {
             var s = two;
             s.order = .arith;
+            s.joins = op == 0x6c;
             return s;
         },
         else => return null,

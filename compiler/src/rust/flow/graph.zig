@@ -234,7 +234,8 @@ pub fn stepType(ts: ty.Types, t: ty.Ty, step: Projection) !ty.Ty {
             inline .array, .slice => |x| x.elem,
             else => error.InvalidIndexType,
         },
-        .subslice, .downcast => t,
+        .subslice => |x| @import("paths.zig").part(ts, t, x),
+        .downcast => t,
     };
 }
 

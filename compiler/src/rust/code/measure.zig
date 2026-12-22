@@ -111,7 +111,7 @@ const Evaluated = struct {
         const info = (try m.frame.vtables.of(m.vtable orelse vtable: {
             const held = m.held orelse return error.InvalidVtable;
             break :vtable try m.frame.mem.readPointer(try m.frame.mem.offset(held.address, 8), held.by(8));
-        })).info;
+        })).table.info;
         return if (fact == .size) info.size else info.alignment;
     }
     fn times(m: Evaluated, n: u64) !u64 {
