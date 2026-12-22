@@ -19,6 +19,7 @@ const Memo = @import("../types/solve/root.zig").Cache;
 /// The database over real crates; small tests bring a crate of their own.
 /// A definition's number leaves the crate this many.
 pub const most_crates = 1 << 11;
+pub const Fault = cache.Fault;
 pub const CrateDatabase = Database(@import("../names/crate.zig").Crate);
 
 pub fn Database(comptime Names: type) type {
@@ -158,6 +159,8 @@ pub fn Database(comptime Names: type) type {
             trail: std.ArrayList(cache.Fault) = .empty,
             /// Where the innermost question's part of `trail` starts.
             heard: usize = 0,
+            /// The fault behind the last refusal, also one that was reported before. Null when none is known.
+            why: ?cache.Fault = null,
 
             pub fn reader(q: *Q) A.Error!*Worker {
                 if (q.lent) |w| return w;
@@ -187,6 +190,7 @@ pub fn Database(comptime Names: type) type {
             }
 
             pub fn note(q: *Q, f: cache.Fault) A.Error!void {
+                q.why = f;
                 try q.faults.append(q.a, f);
                 try q.hear(&.{f});
             }
@@ -222,6 +226,12 @@ pub fn Database(comptime Names: type) type {
                 }
             }
 
+            /// Like `tell`, for faults that made the library refuse an answer.
+            pub fn refuse(q: *Q, list: []const cache.Fault) A.Error!void {
+                try q.tell(list);
+                q.why = if (list.len != 0) list[0] else null;
+            }
+
             pub const Mark = struct { faults: usize, trail: usize };
             pub fn mark(q: *const Q) Mark {
                 return .{ .faults = q.faults.items.len, .trail = q.trail.items.len };
@@ -234,6 +244,7 @@ pub fn Database(comptime Names: type) type {
             }
             /// Drops the faults since `m`, whose failure the caller has dealt with.
             pub fn forget(q: *Q, m: Mark) void {
+                q.why = null;
                 q.faults.shrinkRetainingCapacity(m.faults);
                 q.trail.shrinkRetainingCapacity(@min(m.trail, q.trail.items.len));
             }
