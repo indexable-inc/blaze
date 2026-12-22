@@ -291,10 +291,12 @@ pub fn Context(comptime Q: type) type {
                 c.ty_nodes[i] = try c.fresh(.general);
                 return c.ty_nodes[i];
             }
-            var context: @import("../../items/context.zig").Context = .{ .output = .re_erased };
+            var context: @import("../../items/context.zig").Context = .{ .output = .re_erased, .holes = &c.table };
             try @import("builtin.zig").checkBuffer(c, place, 0);
-            const saved = c.q.expansion;
-            defer c.q.expansion = saved;
+            const saved = .{ c.q.expansion, c.q.types };
+            defer c.q.expansion, c.q.types = saved;
+            // A type with `_` in it lives in the body's interner.
+            c.q.types = c.ts;
             c.q.expansion = .{ .owner = c.b.owner, .depth = c.q.stack.items.len, .buffer = place.buffer };
             const raw = try @import("../../items/lower.zig").lower(c.q, c.b.owner, &context, place.node);
             try c.annotations.append(c.a, .{ .ty = raw, .on = on });

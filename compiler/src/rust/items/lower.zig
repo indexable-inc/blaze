@@ -146,7 +146,7 @@ pub fn lower(q: anytype, d: Def, c: *Context, n: Index) Error!ty.Ty {
         },
         .ty_paren => |x| return lower(q, d, c, x.ty),
         .ty_never => return .never,
-        .ty_infer => return q.fail(d, "E0121"),
+        .ty_infer => return c.hole(q, d, .ty),
         .ty_impl => {
             const target = q.find(d, n) orelse return q.fail(d, "unindexed impl Trait");
             return switch (q.kind(target)) {
@@ -241,6 +241,7 @@ pub fn constant(q: anytype, d: Def, c: *Context, n: Index, expected: ty.Ty) Erro
     if (n != outer) try q.expectConst(d, n, expected);
     const value = unparen(tr, outer);
     switch (tr.get(value)) {
+        .ty_infer, .expr_infer => return c.hole(q, d, .const_),
         .lit => return literal(q, d, value, expected, false),
         .expr_unary => |x| if (x.op == .neg and tr.tag(x.value) == .lit) return literal(q, d, x.value, expected, true),
         .ty_path, .expr_path, .path => {

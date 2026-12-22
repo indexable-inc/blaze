@@ -42,7 +42,7 @@ pub fn signature(q: anytype, d: Def) Error!query.Signature {
 
 pub fn pointer(q: anytype, d: Def, c: *Context, n: tree.Index) Error!ty.Ty {
     const f = q.source(d).tree.as(.ty_fn, n);
-    var nested = Context{ .regions = f.binder.len, .binder = f.binder, .depth = c.depth + 1, .generics = c.generics };
+    var nested = Context{ .regions = f.binder.len, .binder = f.binder, .depth = c.depth + 1, .generics = c.generics, .holes = c.holes };
     const result = try function(q, d, &nested, f.flags, try convention(q, d, f.flags.is_extern, f.abi), f.params, f.ret);
     return q.types.make(.{ .fn_ptr = .{ .regions = result.regions, .sig = result.sig } });
 }
