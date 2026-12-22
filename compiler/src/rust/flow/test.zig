@@ -1,6 +1,7 @@
 //! zig build test -Doptimize=ReleaseFast -Dfilter=rust.flow.speed
 const std = @import("std");
 const t = std.testing;
+const g = @import("graph.zig");
 const hir = @import("../body/hir.zig");
 const typed = @import("../body/typed.zig");
 const ty = @import("../types/ty.zig");
@@ -377,6 +378,8 @@ test "rust.flow typed bodies including 4711 continue and 4498 impl outlives" {
         .{ "fn f(x:&i32)->i32 {*x=3; *x}", 594 },
         .{ "fn f(x:i32)->i32 {let _n=2.5f32; x}", 0 },
         .{ "fn f(x:i32)->i32 {let _p=&x as *const i32; x}", 0 },
+        .{ "fn f(x:Own)->Own {let take=move || x; take()} struct Own(i32);", 0 },
+        .{ "fn f(x:Own)->Own {let take=move || x; take(); take()} struct Own(i32);", 382 },
         .{ "fn f(t:(i32,i32))->i32 {let add=|x:i32| x+t.1; add(2)}", 0 },
         .{ "fn f(mut x:i32)->i32 {let mut inc=|| {x+=1;}; inc(); x}", 0 },
         .{ "fn f(mut x:i32)->i32 {let get=|| x; x=2; get()}", 506 },
@@ -445,7 +448,6 @@ test "rust.flow copy repeats keep the typed length without expanding operands" {
 }
 
 test "rust.flow receiver reservation permits argument reads until call activation" {
-    const g = @import("graph.zig");
     var arena = std.heap.ArenaAllocator.init(t.allocator);
     defer arena.deinit();
     const a = arena.allocator();
@@ -503,7 +505,6 @@ test "rust.flow receiver reservation permits argument reads until call activatio
 }
 
 test "rust.flow failed if let drops the scrutinee before else starting in 2024" {
-    const g = @import("graph.zig");
     var arena = std.heap.ArenaAllocator.init(t.allocator);
     defer arena.deinit();
     const a = arena.allocator();
@@ -542,7 +543,6 @@ test "rust.flow failed if let drops the scrutinee before else starting in 2024" 
 // The evaluator has no destructor or unwind operation. Keep the generated
 // flag tests and successors, recording one digit per dropped marker.
 fn traceDrops(a: A, ts: ty.Types, body: @import("graph.zig").Body) !@import("graph.zig").Body {
-    const g = @import("graph.zig");
     const blocks = try a.dupe(g.BlockInfo, body.blocks);
     const locals = try a.alloc(g.LocalInfo, body.locals.len + 1);
     @memcpy(locals[0..body.locals.len], body.locals);
