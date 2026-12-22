@@ -1366,3 +1366,18 @@ test "rust.body a called object takes a value for its own dyn parameter" {
     t.row("fn f(c:&dyn Fn(&mut dyn D)->u8,j:&mut J<'_>)->u16{c(j)}", .mismatched_types);
     try t.end();
 }
+
+test "rust.body a shift through a reference has the type of its left side, and an undecided binding unsizes" {
+    var shift: Table = .{ .after = " #[lang=\"sized\"] trait Z{} #[lang=\"shl\"] trait Shl<R>{type Output; fn shl(self,r:R)->Self::Output;} impl Shl<u8> for u16{type Output=u16; fn shl(self,r:u8)->u16{0}} impl<'a> Shl<&'a u8> for u16{type Output=u16; fn shl(self,r:&'a u8)->u16{0}} impl<'a> Shl<&'a u8> for i32{type Output=i32; fn shl(self,r:&'a u8)->i32{0}} impl<'a> Shl<&'a u8> for u8{type Output=u8; fn shl(self,r:&'a u8)->u8{0}}" };
+    shift.row("fn f(x:&u8)->u16{1<<x}", null);
+    shift.row("fn f(x:&u8)->u8{let y=1; let z=y<<x; z}", null);
+    shift.row("fn f(x:&u8)->u8{let y=1u16<<x; y}", .mismatched_types);
+    shift.row("fn f(x:&u8)->bool{1<<x}", .mismatched_types);
+    try shift.end();
+    var object: Table = .{ .after = " #[lang=\"sized\"] trait Z{} #[lang=\"unsize\"] trait Un<T:?Z>{} #[lang=\"coerce_unsized\"] trait Cu<T>{} trait D{} impl D for u8{} struct N; #[lang=\"owned_box\"] struct Rc<T:?Z>(*const T); impl<T:?Z+Un<U>,U:?Z> Cu<Rc<U>> for Rc<T>{} trait M<'i>{type T:?Z;} struct C; impl<'i> M<'i> for C{type T=dyn D+'i;} struct P<'i,C:M<'i>>(Rc<C::T>); impl<'i,C:M<'i>> P<'i,C>{fn en(&self,r:Rc<C::T>){}} fn any<T>()->T{loop{}} fn same<T>(a:T,b:T){}" };
+    object.row("fn f(p:&P<'_,C>,r:Rc<u8>){p.en(r)}", null);
+    object.row("fn f(p:&P<'_,C>,r:Rc<N>){p.en(r)}", .unsatisfied_bound);
+    object.row("fn f(b:u8){let a=any(); let d:&dyn D=&a; same(a,b)}", null);
+    object.row("fn f(b:N){let a=any(); let d:&dyn D=&a; same(a,b)}", .unsatisfied_bound);
+    try object.end();
+}

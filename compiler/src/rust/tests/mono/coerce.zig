@@ -164,6 +164,18 @@ test "rust.code a niche of sixteen bytes marks the other variants" {
     try std.testing.expectEqual(0, failed);
 }
 
+test "rust.code a variant that no value can have needs no tag" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const prelude = "#[lang=\"copy\"] trait Copy{} #[lang=\"drop\"] trait Drop{fn drop(&mut self);} #[lang=\"drop_glue\"] fn drop_glue<T>(_: &mut T) {} enum Void{} ";
+    // Before the niche's variants, after them, and between them.
+    for ([_][]const u8{
+        "enum E{Never(Void),Flag(bool),A,B}",
+        "enum E{Flag(bool),A,B,Never(Void)}",
+        "enum E{A,Never(Void),Flag(bool),B}",
+    }) |e| try @import("../programs.zig").expectSource(try std.fmt.allocPrint(arena.allocator(), "{s}{s} {s}", .{ prelude, e, "const fn make(v:Void)->E{E::Never(v)} const fn pick(n:i32)->E{if n==0{E::A}else if n==1{E::B}else{E::Flag(n==2)}} const fn digit(e:E)->i32{match e{E::Never(v)=>digit(make(v)),E::A=>1,E::B=>2,E::Flag(true)=>3,E::Flag(false)=>4}} const fn run()->i32{digit(pick(0))*1000+digit(pick(1))*100+digit(pick(2))*10+digit(pick(3))-1197} const K:i32=run(); const F:fn(Void)->E=make; fn f()->i32{let g=F; if K==37 {run()} else {K+1000}}" }), 37);
+}
+
 test "rust.code a type may hold a pointer to an array of itself" {
     const prelude = "#![no_main] #[lang=\"pointee_sized\"] trait PointeeSized{} #[lang=\"meta_sized\"] trait MetaSized:PointeeSized{} #[lang=\"sized\"] trait Sized:MetaSized{} #[lang=\"copy\"] trait Copy{} impl<T> Copy for &T{} #[lang=\"drop\"] trait Drop{fn drop(&mut self);} #[lang=\"panic_bounds_check\"] fn bounds(_:usize,_:usize)->!{loop{}} #[rustc_intrinsic] const fn size_of<T>()->usize; const N:usize=2*2-1; trait Has{type X;} ";
     for ([_][]const u8{
@@ -195,6 +207,18 @@ test "rust.code constants read and write packed fields" {
 }
 
 // The results are the ones of rustc.
+test "rust.code a constant comes from an impl for a static lifetime" {
+    var failed: usize = 0;
+    for ([_][]const u8{
+        "struct Name<'a>(&'a i32); trait Kind{const K:i32;} impl Kind for Name<'static>{const K:i32=37;} fn kind<T:Kind>()->i32{T::K} fn f()->i32{kind::<Name<'static>>()}",
+        "struct Name<'a>(&'a i32); trait Read{fn read()->i32;} trait Kind:Read{const K:i32;} impl<T:Kind> Read for T{fn read()->i32{Self::K}} impl Kind for Name<'static>{const K:i32=37;} fn f()->i32{Name::read()}",
+    }) |case| @import("../programs.zig").expectSource(case, 37) catch |err| {
+        std.debug.print("case {t}: {s}\n", .{ err, case });
+        failed += 1;
+    };
+    try std.testing.expectEqual(0, failed);
+}
+
 test "rust.code matches constants that hold a pattern type or a raw pointer" {
     const prelude =
         \\#[lang="copy"] trait Copy{} #[lang="drop"] trait Drop{fn drop(&mut self);} #[lang="drop_glue"] fn drop_glue<T>(_: &mut T) {} #[lang="structural_peq"] trait Same{} #[rustc_intrinsic] const unsafe fn transmute<T,U>(x:T)->U;

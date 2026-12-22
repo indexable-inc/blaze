@@ -79,7 +79,7 @@ test "rust.body source to erased columns and rustc UI codes" {
         .{ "fn f()->fn(u8)->u8{g as _} fn g<T>(x:T)->T{x} #[lang=\"sized\"] trait Z{}", null },
         .{ "fn f()->S{let p=g as _; S{p}} struct S{p:fn(u8)->u8} fn g<T>(x:T)->T{x} #[lang=\"sized\"] trait Z{}", null },
         .{ "fn f()->S{let p=(|x| x) as _; S{p}} struct S{p:fn(u8)->u8}", null },
-        .{ "fn f()->S{let p=g as _; S{p}} struct S{p:fn(u8)->u16} fn g<T>(x:T)->T{x} #[lang=\"sized\"] trait Z{}", .mismatched_types },
+        .{ "fn f()->S{let p=g as _; S{p}} struct S{p:fn(u8)->u16} fn g<T>(x:T)->T{x} #[lang=\"sized\"] trait Z{}", .non_primitive_cast },
         .{ "fn f(){let p=g as _;} fn g(){}", .type_annotations_needed },
         .{ "fn f()->[u8;2*2]{[1,2,3,4]}", null },
         .{ "fn f()->[u8;2*2]{[1,2,3]}", .mismatched_types },
@@ -239,8 +239,8 @@ fn judge(rows: *Rows, a: std.mem.Allocator, symbols: *Symbols, ts: ty.Types, sou
             try t.expectEqual(2, out.closures[0].captures[0].path.len);
         }
         if (std.mem.indexOf(u8, source, "&[u8;4]") != null) {
-            try t.expectEqual(1, out.adjusts.len);
-            try t.expect(out.adjusts[0].kind == .array_to_ptr);
+            try t.expectEqual(2, out.adjusts.len);
+            try t.expect(out.adjusts[1].kind == .borrow_raw);
         }
         if (std.mem.indexOf(u8, source, "[u8;5]") != null) {
             try t.expect(out.adjusts.len >= 2);
