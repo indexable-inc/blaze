@@ -9,6 +9,8 @@ applicable stages work and link the exact Zig test name to its file.
 
 | Feature | Written form | State | Test |
 |---|---|---|---|
+| Omitted type | `.Foo`, `.Foo(x)`, `.Foo { a }`, `.{ a: 1, .. }` in expressions and patterns, every edition; the expected type's variants, inherent constants and inherent functions only. `return .Foo` and `break .Foo` need the blaze edition, where older ones read a field access; after a block statement `.foo` is still a method call; a constant is refused as a pattern | syntax, body, flow | [rust.ext_safe a path without its type takes the expected type](safe/test.zig) |
+| Default field values | `struct S { a: i32 = 1 }`, `S { .. }`; not for enum variants | names, body, flow | [rust.ext_safe a path without its type takes the expected type](safe/test.zig) |
 | Edition | `edition = "blaze-2026.11"` | done | [rust.ext_types edition](types/edition.zig) |
 | Error unions | `A \| B` | syntax, names, items, body | [rust.ext_types canonical sets and injection paths](types/unions.zig) |
 | Union widening | `f()?`, coercion | body, flow | [rust.ext_types canonical sets and injection paths](types/unions.zig) |
@@ -20,7 +22,7 @@ applicable stages work and link the exact Zig test name to its file.
 | Capability parameters | `fn f() using a: A {}` | pending | — |
 | Capability bindings | `with a = value { f() }` | pending | — |
 | Named implementations | `impl W: Trait for T {}`; impls of one name in one scope form one witness, and supertraits must be written out, not derived | syntax, names, items, body | [rust.ext_types named impls are refused by name](types/witness.zig) |
-| Witness types | `T via W`; inherent methods and fields need a conversion to `T` first | syntax, names, items, body, flow; code refuses the cast by name | [rust.ext_types witnesses never meet another impl](types/witness.zig) |
+| Witness types | `T via W`; inherent methods and fields need a conversion to `T` first | syntax, names, items, body, flow, code; a trait object made from one is refused (`GapWitnessObject`) | [rust.ext_types a witness runs its own impl](types/witness.zig) |
 | Scoped selection | `with W { f(x) }` | pending | — |
 | Witness conversion | `#[blaze::converts(T)]` | pending | — |
 | Implementation capabilities | `impl W: Trait for T using log: Log {}` | pending | — |

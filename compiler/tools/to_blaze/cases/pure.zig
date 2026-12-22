@@ -45,5 +45,9 @@ pub fn run() i64 {
     sum += @popCount(@as(u32, 0xff0f)) + @clz(@as(u32, 1));
     const small: u8 = 200;
     sum += @min(small, limit) + @max(sum, 4);
+    const wide: u32 = 70_000;
+    const cut: u8 = @min(wide, 255); // the result takes the smaller type
+    sum += @as(u32, cut) + @min(wide, small);
+    if (small < limit and wide > limit) sum += 11;
     return sum + std.math.maxInt(u16);
 }
