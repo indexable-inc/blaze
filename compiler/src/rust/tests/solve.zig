@@ -1924,3 +1924,14 @@ test "rust.body a function's signature names its own associated types, an object
     deref.row("fn f(a:&M<Three>)->u8{let m=c(a,a); m.x}", .no_field);
     try deref.end();
 }
+
+// rustc says the same of each.
+test "rust.body a closure called for any lifetime learns what an associated type in its arguments is" {
+    var t: Table = .{ .after = " #[lang=\"sized\"] trait Sized{} #[lang=\"copy\"] trait Copy{} impl Copy for u8{} #[lang=\"fn_once\"] #[rustc_paren_sugar] trait FnOnce<A>{#[lang=\"fn_once_output\"] type Output;} #[lang=\"fn_mut\"] #[rustc_paren_sugar] trait FnMut<A>:FnOnce<A>{} trait Parser<I>{type Output; fn then<N,F>(self,f:F)->Then<Self,F> where Self:Sized,F:FnMut(Self::Output)->N,N:Parser<I>{loop{}} fn part<N,F>(self,f:F)->Part<Self,F> where Self:Sized,F:for<'r> FnMut(&'r mut Self::Output)->N,N:Parser<I>{loop{}} fn map<B,F>(self,f:F)->Map<Self,F> where Self:Sized,F:FnMut(Self::Output)->B{loop{}}} struct Then<P,F>(P,F); struct Part<P,F>(P,F); struct Map<P,F>(P,F); struct Any<I>(I); struct Tok; impl Tok{fn go(&self)->u8{1}} fn any<I>()->Any<I>{loop{}} impl<I> Parser<I> for Any<I>{type Output=Tok;} impl<I,P:Parser<I>,N:Parser<I>,F:FnMut(P::Output)->N> Parser<I> for Then<P,F>{type Output=N::Output;} impl<I,P:Parser<I>,N:Parser<I>,F:FnMut(&mut P::Output)->N> Parser<I> for Part<P,F>{type Output=N::Output;} impl<I,P:Parser<I>,B,F:FnMut(P::Output)->B> Parser<I> for Map<P,F>{type Output=B;}" };
+    t.row("fn f()->impl Parser<u8,Output=u8>{any().part(|_| any()).map(|l| l.go())}", null);
+    t.row("fn f()->impl Parser<u8,Output=u8>{any().map(|x| x).part(|_| any()).map(|l| l.go())}", null);
+    t.row("fn f()->impl Parser<u8,Output=u8>{any().part(|b| {b.go(); any()}).part(|b| {b.go(); any().map(|t| t.go())})}", null);
+    t.row("fn f()->impl Parser<u8,Output=u8>{let g=||any().map(|x| x).part(move |b| {b.go(); any()}); g().part(move |b| {b.go(); g().map(|l| l.go())})}", null);
+    t.row("fn f()->impl Parser<u8,Output=u8>{any().part(|b| any()).map(|l| l.no())}", .no_method);
+    try t.end();
+}
