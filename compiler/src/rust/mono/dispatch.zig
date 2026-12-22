@@ -35,9 +35,19 @@ pub const Dispatch = struct {
     intrinsics: @import("../code/intrinsics.zig").Table = .empty,
     rules: IdMap(Def, ?intrinsics.Rule) = .empty,
     providers: IdMap(Symbol, Def) = .empty,
+    /// Declarations whose provider has another signature, or needs no code (null).
+    forwards: IdMap(T, ?T) = .empty,
     /// Foreign declarations of a language item, which another crate defines.
     hooks: IdMap(Def, rust.ids.Symbol) = .empty,
     indexed: bool = false,
+
+    /// The library's own definition of a runtime symbol that the program does not define.
+    fn fallback(queue: anytype, wanted: Symbol) !Symbol {
+        const name = queue.q.text(wanted.name);
+        const start = "__rust_";
+        if (wanted.kind != .internal or !std.mem.startsWith(u8, name, start)) return wanted;
+        return .{ .name = try queue.q.symbol(try std.mem.concat(queue.scratch, u8, &.{ "__rdl_", name[start.len..] })), .kind = .internal };
+    }
 
     fn internal(self: *Dispatch, queue: anytype, key: T) anyerror!T {
         const q = queue.q;
@@ -67,9 +77,13 @@ pub const Dispatch = struct {
             .name = if (has(q, f.def, "link_name")) try q.symbol(try linkName(queue.scratch, q, f.def)) else q.name(f.def),
             .kind = if (has(q, f.def, "rustc_std_internal_symbol")) .internal else .exported,
         };
-        const d = self.providers.get(wanted) orelse return switch (wanted.kind) {
+        const d = self.providers.get(wanted) orelse self.providers.get(try fallback(queue, wanted)) orelse return switch (wanted.kind) {
             .hook => error.GapRuntimeHook,
-            .internal => error.GapInternalSymbol,
+            .internal => if (std.mem.eql(u8, q.text(wanted.name), "__rust_no_alloc_shim_is_unstable_v2")) {
+                // The library calls it to show that the compiler supplies the allocator symbols.
+                try self.forwards.put(queue.a, key, null);
+                return key;
+            } else error.GapInternalSymbol,
             .exported => key,
         };
         if (d == Def.none) return error.DuplicateInternalSymbol;
@@ -78,8 +92,13 @@ pub const Dispatch = struct {
         const impl = try queue.concrete((try q.signature(d)).sig, T.no_args);
         const a = queue.ts.get(decl).sig;
         const b = queue.ts.get(impl).sig;
-        if (a.tys != b.tys or a.abi != b.abi or a.flags.variadic != b.flags.variadic) return error.GapInternalSymbolAbi;
+        if (a.flags.variadic or b.flags.variadic) return error.GapInternalSymbolAbi;
         const result = try queue.ts.make(.{ .fn_def = .{ .def = d, .args = T.no_args } });
+        if (a.tys != b.tys or a.abi != b.abi) {
+            // A symbol joins the two sides by registers alone.
+            try self.forwards.put(queue.a, key, result);
+            return key;
+        }
         try self.resolved.put(queue.a, key, result);
         return result;
     }
@@ -330,6 +349,37 @@ pub const Family = struct {
 
 const Def = rust.ids.Def;
 const Item = @FieldType(@FieldType(g.Constant, "value"), "item");
+
+/// Calls the function that defines a declared symbol. Both sides must use the same registers.
+pub fn forward(a: std.mem.Allocator, ts: rust.ty.Types, declared: rust.ty.Sig, c: bool, target: ?rust.code.calls.Instance, opts: rust.code.calls.Options) !ssa.Function {
+    const outer = try registers(a, ts, declared, c, opts);
+    var b = try ssa.SsaBuilder.init(a, "", outer.params, outer.result);
+    defer b.deinit();
+    b.switchToBlock(try b.createBlock());
+    const to = target orelse {
+        if (outer.params.len != 0 or outer.result != .void) return error.GapInternalSymbolAbi;
+        try b.ret(null);
+        return b.finish();
+    };
+    const inner = try registers(a, ts, to.signature, ts.get(to.signature).sig.abi != .empty, opts);
+    if (to.location or !std.mem.eql(ssa.IrType, outer.params, inner.params) or outer.result != inner.result) return error.GapInternalSymbolAbi;
+    var args: [ssa.MAX_PARAMS]ssa.ValueId = undefined;
+    for (args[0..outer.params.len], 0..) |*arg, i| arg.* = try b.param(@intCast(i));
+    const value = try b.invoke(.{ .direct = to.id }, inner, args[0..outer.params.len]);
+    const types = ts.items(ts.get(declared).sig.tys);
+    if (types[types.len - 1].term() == T.never) try b.trap() else try b.ret(if (outer.result == .void) null else value);
+    return b.finish();
+}
+
+fn registers(a: std.mem.Allocator, ts: rust.ty.Types, signature: rust.ty.Sig, c: bool, opts: rust.code.calls.Options) !ssa.Signature {
+    const types = ts.items(ts.get(signature).sig.tys);
+    var plan = try abi.Plan.init(ts, types[types.len - 1].term(), c, opts);
+    for (types[0 .. types.len - 1]) |t| try plan.add(ts, t.term());
+    const result = plan.signature();
+    // Words past the registers and a result in memory need a copy.
+    if (plan.bytes() != 0 or result.result.isPair() or plan.count != result.params.len) return error.GapInternalSymbolAbi;
+    return .{ .params = try a.dupe(ssa.IrType, result.params), .result = result.result };
+}
 
 pub fn thunk(a: std.mem.Allocator, ts: rust.ty.Types, signature: rust.ty.Sig, symbol: u32, opts: rust.code.calls.Options) !ssa.Function {
     if (ts.tag(signature) != .sig) return error.InvalidSignature;
