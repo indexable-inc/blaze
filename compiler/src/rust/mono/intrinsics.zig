@@ -44,6 +44,8 @@ pub const Rule = union(enum) {
     abort,
     caller_location,
     distance,
+    /// An enum of one signed byte: -1, 0 or 1.
+    three_way,
     /// The type argument decides whether `min` and `max` are signed.
     atomic: atomic.Kind,
     /// Calls one of two functions with the first argument spread out.
@@ -127,8 +129,8 @@ const rules = std.StaticStringMap(Rule).initComptime(.{
     .{ "atomic_umax", Rule{ .atomic = .max } },
     .{ "atomic_umin", Rule{ .atomic = .min } },
     .{ "atomic_fence", Rule{ .atomic = .fence } },
-    // A fence of the processor also holds the compiler back.
-    .{ "atomic_singlethreadfence", Rule{ .atomic = .fence } },
+    .{ "atomic_singlethreadfence", Rule{ .atomic = .compiler_fence } },
+    .{ "three_way_compare", .three_way },
     .{ "arith_offset", Rule{ .binary = .offset } },
     .{ "simd_add", Rule{ .vector = .{ .binary = .add } } },
     .{ "simd_sub", Rule{ .vector = .{ .binary = .sub } } },
@@ -202,6 +204,13 @@ pub fn machine(queue: anytype, rule: Rule, key: T) !?@import("../code/intrinsics
                 n += 1;
             }
         };
+        // An x86-64 processor without `cmpxchg16b` has no instruction for sixteen bytes.
+        if (rule.atomic != .fence and rule.atomic != .compiler_fence and code.wide(args[0].term())) {
+            const home = queue.q.db.crates[ts.get(key).fn_def.def.crate];
+            for (home.options.cfg.values) |v| {
+                if (std.mem.eql(u8, v.key, "target_has_atomic") and std.mem.eql(u8, v.value, "128")) break;
+            } else return error.GapAtomicWidth;
+        }
         if (n != @as(usize, if (rule.atomic == .compare_exchange) 2 else 1)) return error.InvalidAtomicOrder;
         return .{ .atomic = .{ .kind = rule.atomic, .order = orders[0], .failure = if (n == 2) orders[1] else null } };
     }
@@ -330,7 +339,7 @@ pub const Rewrite = struct {
             .fact, .check, .inhabited => 0,
             .skip => args.len,
             .read, .transmute, .use, .value_fact, .discriminant, .metadata, .assume => 1,
-            .binary, .unchecked, .checked, .write, .raw_ptr, .element, .swap => 2,
+            .binary, .unchecked, .checked, .write, .raw_ptr, .element, .swap, .three_way => 2,
             .copy => 3,
         };
         if (args.len != arity) return error.CallArity;
@@ -348,6 +357,15 @@ pub const Rewrite = struct {
             .value_fact => |kind| try r.valueFact(queue, block, if (kind == .size) .size else .alignment, args[0], generics[0].term(), dest),
             // Constant evaluation always looks for undefined behaviour. The run tier has every check off.
             .check => |kind| try number(r.ts, .bool, if (queue.program == null) 0 else if (kind == .ub) 1 else return error.GapConstantCheck),
+            .three_way => blk: {
+                var sides: [2]g.Operand = undefined;
+                for (&sides, [_]g.BinaryOp{ .gt, .lt }) |*side, op| {
+                    const flag = try r.temporary(block, .bool, .{ .binary = .{ .op = op, .lhs = args[0], .rhs = args[1] } });
+                    side.* = .{ .copy = try r.temporary(block, .prim(.i8), .{ .cast = .{ .kind = .int_to_int, .ty = .prim(.i8), .value = .{ .copy = flag } } }) };
+                }
+                const sign = try r.temporary(block, .prim(.i8), .{ .binary = .{ .op = .sub, .lhs = sides[0], .rhs = sides[1] } });
+                break :blk try r.transmute(queue, .{ .copy = sign }, dest);
+            },
             .use => .{ .use = args[0] },
             .transmute => try r.transmute(queue, args[0], dest),
             .read => .{ .use = .{ .copy = try r.extend(try r.home(block, args[0]), &.{.deref}) } },

@@ -125,9 +125,9 @@ const outside = .{ "adr", "adrp", "bl", "br", "retReg", "clrex", "stpPre", "ldpP
 fn armUse(comptime name: []const u8) Use {
     // A prefetch from a wrong address changes no result.
     if (named(name, .{"prfm"})) return "";
-    return if (named(name, .{ "ldp64", "ldp" })) "wwr" else if (named(name, .{ "stp64", "stp" }))
+    return if (named(name, .{ "ldp64", "ldp", "ldaxp" })) "wwr" else if (named(name, .{ "stp64", "stp" }))
         "rrr"
-    else if (named(name, .{"strQ"})) "Rr" else if (named(name, .{"ldrQ"})) "Wr" else if (starts(name, .{"stlx"})) "wrr" else if (starts(name, .{ "st", "cmp", "cbz", "cbnz", "blr" }))
+    else if (named(name, .{"strQ"})) "Rr" else if (named(name, .{"ldrQ"})) "Wr" else if (starts(name, .{"stlx"})) "wrrr" else if (starts(name, .{ "st", "cmp", "ccmp", "cbz", "cbnz", "blr" }))
         "rrr"
     else if (named(name, .{"movk"})) "u" else if (named(name, .{ "fmovGprToD", "ucvtfD", "scvtfD", "dup16B" })) "Wr" else if (named(name, .{ "fmovDToGpr", "fcvtzuD", "fcvtzsD", "umovW_B0", "umovX_D1" })) "wR" else if (named(name, .{"fcmpD"})) "RR" else if (name[0] == 'f' or named(name, .{ "orr16B", "eor16B", "cmeq16B", "umaxv16B" })) "WRRR" else "wrrr";
 }

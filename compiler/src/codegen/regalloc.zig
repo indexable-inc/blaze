@@ -25,6 +25,8 @@ pub fn neonSlots(scratch: std.mem.Allocator, func: *const Function, counts: []co
         while (i < block.inst_end) : (i += 1) {
             if (ops[i] != .syscall) continue;
             const op = ssa.Neon.decode(aux[i]) orelse return &.{};
+            // It works on memory alone.
+            if (ssa.VectorOp.decode(aux[i]) == .cas128) continue;
             if (slots.len == 0) {
                 slots = try scratch.alloc(Slot, ops.len);
                 @memset(slots, .{});

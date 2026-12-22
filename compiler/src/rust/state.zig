@@ -53,6 +53,7 @@ pub const Gap = error{
     GapAsyncProbe,
     GapAtomicPointer,
     GapAtomicType,
+    GapAtomicWidth,
     GapBinaryType,
     GapBlockCapture,
     GapBlockCaptureDrop,

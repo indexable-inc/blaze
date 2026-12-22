@@ -10,7 +10,7 @@ const wide = lower.wide;
 const binary = lower.binary;
 pub const Pair = struct { lo: V, hi: V };
 
-fn minus(b: *Builder, x: Pair, y: Pair) !Pair {
+pub fn minus(b: *Builder, x: Pair, y: Pair) !Pair {
     const borrow = try b.cmp(.cmp_ult, x.lo, y.lo);
     return .{ .lo = try b.sub(x.lo, y.lo), .hi = try b.sub(try b.sub(x.hi, y.hi), borrow) };
 }
@@ -193,7 +193,7 @@ pub fn checked(c: *Context, id: u32, x: @FieldType(graph.Rvalue, "checked"), sig
     try c.write(id + 1, v.hi);
     try c.write(id + 2, overflow);
 }
-fn plus(b: *Builder, x: Pair, y: Pair) !Pair {
+pub fn plus(b: *Builder, x: Pair, y: Pair) !Pair {
     const lo = try b.add(x.lo, y.lo);
     const carry = try b.cmp(.cmp_ult, lo, x.lo);
     return .{ .lo = lo, .hi = try b.add(try b.add(x.hi, y.hi), carry) };
