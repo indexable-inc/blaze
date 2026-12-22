@@ -24,8 +24,8 @@ if [ "$what" = ladder ]; then
     "$out/ladder.$$" "$@"
 else
     [ $# -gt 0 ] || { echo "fast: name at least one test filter, such as rust.mono" >&2; exit 2; }
-    filters=(); for f in "$@"; do filters+=(--test-filter "$f"); done
+    filters=(); names=(); for f in "$@"; do filters+=(--test-filter "$f"); names+=("--filter=$f"); done
     "$zig" test "${flags[@]}" -Odebug -Mroot=src/all_tests.zig "${filters[@]}" --test-runner test_runner.zig --test-no-exec -femit-bin="$out/test.$$"
     trap 'rm -rf "$out/test.$$" "$out/test.$$.dSYM"' EXIT
-    "$out/test.$$"
+    "$out/test.$$" "${names[@]}"
 fi
