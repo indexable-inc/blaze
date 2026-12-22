@@ -135,6 +135,7 @@ test "rust.body source to erased columns and rustc UI codes" {
         .{ "fn f()->u32 { <V as A>::read() } struct V; trait A { fn read()->u32; } impl A for V { fn read()->u32 {1} }", null },
         .{ "fn f(p:P)->u8 { p.1 } struct P(bool,u8);", null },
         .{ "fn f()->u8 { const C:u8=1; C }", null },
+        .{ "fn f(x:V)->u8{x} struct V;", .mismatched_types },
         .{ "fn f()->u8 { macro_rules! put { ($v:ident) => { let $v = 1; } } put!(n); n }", null },
         .{ "fn f()->i32 {true}", .mismatched_types },
         .{ "fn f(){f(1);}", .argument_count },

@@ -371,6 +371,7 @@ test "rust.body inference learns from every goal that has one answer" {
         \\ trait Prim{type Raw;} impl<T> Prim for Own<T>{type Raw=T;} struct Cell<T>(T); struct Atom<T:Prim>(Cell<T::Raw>); struct Node{next:Atom<Own<Node>>} fn sized<T>(t:&T){}
         \\ fn last<U:Iterator>(l:Option<U::Item>,i:U)->Option<U::Item>{l} fn call<A,F:FnOnce<A>>(f:F,a:A)->F::Output{loop{}}
         \\ fn drive<I:Iterator,F:FnMut<(I::Item,),Output=R>,R:Try<Output=()>>(i:I,f:F)->R{loop{}}
+        \\ fn each<I:Iterator,F:FnMut<(I::Item,),Output=()>>(i:I,f:&mut F){}
     ;
     const sound = [_][]const u8{
         // The closure's result holds a variable that the goal does not show.
@@ -401,6 +402,9 @@ test "rust.body inference learns from every goal that has one answer" {
         "fn f(b:<Vec<u8> as Tag>::B)->u32{b}",
         // A function's signature names an alias of its own open parameter.
         "fn f<I:Iterator>(i:I,a:I::Item)->Option<I::Item>{call(last,(Some(a),i))}",
+        // The bound on what a reference points at types the closure behind it.
+        "fn f<I:Iterator<Item=Bytes>>(i:I){each(i,&mut |x| {x.map(|y| y);})}",
+        "fn f(){own().map(|x| x.map(|y| y));} fn own()->impl Iterator<Item=Bytes>{blank::<Own<Bytes>>()}",
         // A cast to a pointer fixes what its operand leaves open.
         "fn f()->*const [u8]{&[] as *const [u8]}",
         // The type holds itself behind an alias.
@@ -408,6 +412,8 @@ test "rust.body inference learns from every goal that has one answer" {
     };
     const broken = [_][]const u8{
         "fn f(b:Bytes)->Vec<Option<u8>>{b.map(|_| Some(true)).collect()}",
+        "fn f(b:Bytes){each(b,&mut |x| {x.map(|y| y);})}",
+        "fn f(b:Bytes){each(b,&mut |x,y| {})}",
         "fn f(b:Bytes){b.map(|_| None).collect::<Vec<_>>();}",
         "fn f(b:Bytes)->Vec<bool>{b.map(|x| x.into()).collect()}",
         "fn f(b:Bytes){b.map(|x| x.into()).collect::<Vec<_>>();}",
@@ -576,6 +582,40 @@ test "rust.body a macro in a body names an associated type of the function's par
     }) |text| try std.testing.expectEqual(null, try check(macro ++ text ++ defs));
 }
 
+test "rust.body the last expression after expansion is the value of the block" {
+    const defs = " struct V; #[lang=\"sized\"] trait S{}";
+    const macros = "macro_rules! id{($($t:tt)*)=>{$($t)*}} macro_rules! no{()=>{}} macro_rules! two{($e:expr)=>{id!{$e} no!{}}} ";
+    inline for (.{
+        .{ "fn f()->V{id!{V} no!{}}", null },
+        .{ "fn f()->u8{let x=1u8; two!{{x}}}", null },
+        .{ "fn f(b:bool)->u8{if b {1} else {2} no!{}}", null },
+        .{ "fn f()->V{id!{V} no!{} ;}", .mismatched_types },
+        .{ "fn f()->V{id!{V} no!();}", .mismatched_types },
+        .{ "fn f()->V{two!{V};}", .mismatched_types },
+        .{ "fn f()->V{id!{V} fn g(){}}", .mismatched_types },
+    }) |case| {
+        errdefer std.debug.print("{s}\n", .{case[0]});
+        try std.testing.expectEqual(@as(?typed.Code, case[1]), try check(macros ++ case[0] ++ defs));
+    }
+}
+
+test "rust.body a macro takes the word self from its caller" {
+    const defs = " struct V(u8); #[lang=\"sized\"] trait S{} #[lang=\"copy\"] trait C{} impl C for u8{}";
+    const macro = "macro_rules! m{(&$s:ident=>$e:expr)=>{fn f(&$s)->u8{$e}}; (mut $s:ident=>$e:expr)=>{fn f(mut $s)->u8{$s.0=1;$e}}; ($s:ident=>$e:expr)=>{fn f($s:&Self)->u8{$e}}} ";
+    inline for (.{
+        "impl V{m!{&self=>self.0}}",
+        "impl V{m!{mut self=>self.0}}",
+        "impl V{m!{self=>self.0}}",
+    }) |text| try std.testing.expectEqual(null, try check(macro ++ text ++ defs));
+}
+
+test "rust.body an inherent impl that failed is in doubt only for types its crate may extend" {
+    const dep = "#[lang=\"sized\"] pub trait S{} struct G; impl G<u8>{pub fn a(&self)->u8{0}} pub struct H;";
+    try std.testing.expectEqual(null, try across(dep, "fn f(x:&M)->u8{x.a()} struct M; impl M{fn a(&self)->u8{0}}"));
+    try std.testing.expectEqual(null, try across(dep, "fn f(x:&u8)->u8{x.a()} trait T{fn a(&self)->u8;} impl T for u8{fn a(&self)->u8{0}}"));
+    try std.testing.expectError(error.IncompleteInherentImpl, across(dep, "fn f(x:&dep::H)->u8{x.a()}"));
+}
+
 test "rust.body a deref step that is not taken owes nothing" {
     const defs = " #[lang=\"sized\"] trait S{} #[lang=\"deref\"] trait D{#[lang=\"deref_target\"] type Target:?S; fn deref(&self)->&Self::Target;} trait Ar{type I;} struct V<A:Ar>(A); impl<A:Ar> D for V<A>{type Target=[A::I]; fn deref(&self)->&[A::I]{loop{}}} impl<A:Ar> V<A>{fn new()->V<A>{loop{}} fn grow(&mut self,_:usize){}}";
     try std.testing.expectEqual(null, try check("fn f<A:Ar>(n:usize)->V<A>{let mut v=V::new(); v.grow(n); v}" ++ defs));
@@ -602,5 +642,19 @@ test "rust.body find a method on an opaque type, and behind an associated type i
     inline for (cases) |case| {
         errdefer std.debug.print("{s}\n", .{case[0]});
         try t.expectEqual(case[1], try check(case[0] ++ defs));
+    }
+}
+
+test "rust.body a trait gives str its operators" {
+    const defs = " #[lang=\"sized\"] trait S{} #[lang=\"eq\"] trait Eq<R:?S=Self>{fn eq(&self,r:&R)->bool;fn ne(&self,r:&R)->bool{loop{}}} impl Eq for str{fn eq(&self,r:&str)->bool{loop{}}}" ++
+        " #[lang=\"partial_ord\"] trait Ord<R:?S=Self>{fn lt(&self,r:&R)->bool;}";
+    inline for (.{
+        .{ "fn f(a:&str,b:&str)->bool{*a==*b}", null },
+        .{ "fn f(a:&&str,b:&str)->bool{**a!=*b}", null },
+        .{ "fn f(a:&str)->bool{*a==1u8}", .mismatched_types },
+        .{ "fn f(a:&str,b:&str)->bool{*a<*b}", .unsatisfied_bound },
+    }) |case| {
+        errdefer std.debug.print("{s}\n", .{case[0]});
+        try std.testing.expectEqual(@as(?typed.Code, case[1]), try check(case[0] ++ defs));
     }
 }
