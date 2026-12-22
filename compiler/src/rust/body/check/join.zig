@@ -138,7 +138,10 @@ fn pointer(c: anytype, v: T) !?T {
         .closure => |f| {
             const s = try c.lambda.get(f.def);
             if (s.captures.len != 0 or c.lambda.mentioned.contains(f.def)) return null;
-            return try c.ts.make(.{ .fn_ptr = .{ .regions = s.signature.regions, .sig = s.signature.sig } });
+            // The closure's own signature has its lifetimes erased, and a pointer says which are any.
+            var sig = c.ts.get(s.signature.sig).sig;
+            if (s.signature.bound != T.no_args) sig.tys = s.signature.bound;
+            return try c.ts.make(.{ .fn_ptr = .{ .regions = s.signature.regions, .sig = try c.ts.make(.{ .sig = sig }) } });
         },
         else => return null,
     }

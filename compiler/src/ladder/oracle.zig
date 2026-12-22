@@ -126,6 +126,19 @@ pub const Oracles = struct {
         } };
     }
 
+    /// Whether the last run found that our compiler does not build this program. Only the grouping depends on it.
+    pub fn marked(o: Oracles, io: Io, name: S) !bool {
+        var buf: [256]u8 = undefined;
+        o.dir.access(io, try std.fmt.bufPrint(&buf, "stopped-{s}", .{name}), .{}) catch |err| return if (err == error.FileNotFound) false else err;
+        return true;
+    }
+    pub fn mark(o: Oracles, io: Io, name: S, stopped: bool) !void {
+        var buf: [256]u8 = undefined;
+        const path = try std.fmt.bufPrint(&buf, "stopped-{s}", .{name});
+        if (stopped) return o.dir.writeFile(io, .{ .sub_path = path, .data = "" });
+        o.dir.deleteFile(io, path) catch |err| if (err != error.FileNotFound) return err;
+    }
+
     pub fn keep(o: Oracles, a: A, io: Io, id: Digest, r: Result) !void {
         var body: std.ArrayList(u8) = .empty;
         const kind: u8, const code: u32 = switch (r.term) {

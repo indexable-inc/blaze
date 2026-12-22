@@ -439,8 +439,10 @@ fn callable(s: anytype, item: query.LangItem, k: ty.Kind, goal: Term, args: []co
     // It alone reveals opaque types. A check of a body still has to tell `fn(&'x u8)` from `for<'a> fn(&'a u8)`.
     const erased = closure or (k == .fn_ptr and s.cache.reveal != null);
     const wanted = if (erased) try fold.erase(s.ts, args[1].term()) else args[1].term();
-    if (closure and sig.regions == 0 and s.ts.flags(args[1].term()).has_placeholder) return error.HigherRankedClosure;
     if (!try relate.eq(s.table, wanted, input)) return check(false, goal);
+    // Without a binder a closure takes one lifetime there, not each: `|a: &'x u8|` is no `for<'a> Fn(&'a u8)`.
+    // An input still to be inferred can become a type without lifetimes only where the goal has none.
+    if (closure and sig.regions == 0 and s.ts.flags(args[1].term()).has_placeholder) return check(false, goal);
     const out = values[values.len - 1].term();
     const p = s.ts.get(goal);
     if (async_call) {

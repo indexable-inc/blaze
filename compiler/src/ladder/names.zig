@@ -4,7 +4,8 @@
 //! Names, items, bodies and flow load the pinned sysroot once. A library
 //! workspace selects all reachable units. Subdirectories select individual
 //! results from that same plan. --names-root can specify the workspace.
-//! Planned roots reaching compile_error retry once with docs.rs features.
+//! Planned roots reaching compile_error retry once with docs.rs features. When a dependency reaches it,
+//! the root also turns on its own features that request the dependency's docs.rs ones.
 //! The rate includes reading the crate. Discovery and clustering stay off
 //! the per-core clock. The denominator includes missing inputs.
 const std = @import("std");
@@ -81,7 +82,7 @@ pub const Result = struct {
     graph_instructions: u64 = 0,
     name_faults: usize = 0,
     item_faults: usize = 0,
-    source: ?*const names.Crate = null,
+    roots: []const *const names.Crate = &.{},
     bodies: @import("bodies.zig").Counts = .{},
     code: @import("code.zig").Counts = .{},
     flow: @import("flow.zig").Counts = .{},
@@ -97,6 +98,8 @@ pub const Result = struct {
     counts: std.StringArrayHashMapUnmanaged(usize) = .empty,
     failed: ?anyerror = null,
     compile_error: bool = false,
+    /// The root's features that turn on what a dependency with a compile error needs.
+    requests: []const S = &.{},
     docs_retry: bool = false,
     show_sites: bool = false,
     sources: usize = 0,
@@ -210,7 +213,7 @@ pub const Result = struct {
 
     /// A name that is not found while some macro has no output is no fault yet: that output can hold it.
     fn report(self: *Result, keep: A, c: *const names.Crate, lack: ?Lack, unit: usize) !void {
-        self.definitions = c.rows.len;
+        self.definitions += c.rows.len;
         for (c.faults()) |fault| {
             if (fault.code == .compile_error) self.compile_error = true;
             if (lack != null and missesName(fault)) continue;
@@ -262,14 +265,15 @@ const Lane = struct {
             cache.* = .{ .a = l.registry.allocator(), .io = cache.io, .src_dir = cache.src_dir, .index_dir = cache.index_dir };
         }
         const defaults: graph.Options = .{ .use_lock = !l.unlocked };
+        r.show_sites = l.part == null and (l.stage == .items or l.stage == .names);
         try l.attempt(pkg, r, defaults);
-        if (!r.compile_error) return;
+        if (!r.compile_error and r.requests.len == 0) return;
         const a = l.scratch.allocator();
-        const reader: files.Reader = .{ .io = cache.io, .roots = &.{pkg.base} };
-        const file = try reader.canonical(a, try path.join(a, &.{ pkg.root, "Cargo.toml" }));
-        const doc = try Io.Dir.cwd().readFileAlloc(cache.io, file, a, .limited(16 << 20));
-        const opts = try @import("graph.zig").docsOptions(a, doc, try cache.readPublished(pkg.root), defaults) orelse return;
-        var retry: Result = .{ .docs_retry = true, .slot = r.slot };
+        const docs = try l.documented(pkg, pkg.root, try cache.readPublished(pkg.root), defaults);
+        if (docs == null and r.requests.len == 0) return;
+        var opts = docs orelse defaults;
+        opts.features = try std.mem.concat(a, S, &.{ opts.features, r.requests });
+        var retry: Result = .{ .docs_retry = true, .slot = r.slot, .show_sites = r.show_sites };
         const inputs = r.inputs;
         r.docs_retry = true;
         l.unless = 0;
@@ -277,6 +281,35 @@ const Lane = struct {
         // The first attempt decides whether there is this one.
         retry.inputs = inputs;
         r.* = retry;
+    }
+
+    /// How docs.rs builds the package in `dir`, when not with its defaults.
+    fn documented(l: *Lane, pkg: Package, dir: S, published: @import("../rust/package/model.zig").Package, defaults: graph.Options) !?graph.Options {
+        const a = l.scratch.allocator();
+        const cache = &l.cache.?;
+        const reader: files.Reader = .{ .io = cache.io, .roots = &.{ pkg.base, cache.src_dir } };
+        const file = try reader.canonical(a, try path.join(a, &.{ dir, "Cargo.toml" }));
+        const doc = try Io.Dir.cwd().readFileAlloc(cache.io, file, a, .limited(16 << 20));
+        return @import("graph.zig").docsOptions(a, doc, published, defaults);
+    }
+
+    fn requests(l: *Lane, pkg: Package, plan: *const Session.Plan, roots: []const usize, defaults: graph.Options) ![]const S {
+        const a = l.scratch.allocator();
+        var found: std.StringArrayHashMapUnmanaged(void) = .empty;
+        for (plan.built, 0..) |built, i| {
+            const c = built orelse continue;
+            if (std.mem.findScalar(usize, roots, i) != null) continue;
+            for (c.faults()) |f| {
+                if (f.code == .compile_error) break;
+            } else continue;
+            const stopped = plan.units[i].package;
+            const docs = try l.documented(pkg, stopped.dir, stopped, defaults) orelse continue;
+            var search: Requests = .{ .a = a, .units = plan.units, .stopped = i, .wanted = docs.features };
+            for (roots) |root| for (plan.units[root].package.features) |feature| {
+                if (try search.reaches(root, feature.name)) try found.put(a, feature.name, {});
+            };
+        }
+        return found.keys();
     }
 
     fn measure(lane: *Lane, pkg: Package, result: *Result) void {
@@ -296,18 +329,18 @@ const Lane = struct {
                 };
             } else result.failed = err;
         };
-        if (lane.part != null) if (result.source) |c| {
+        if (lane.part != null) for (result.roots) |c| {
             result.sourcesOf(lane.keep.allocator(), c) catch |err| {
                 result.failed = err;
             };
         };
-        result.source = null;
+        result.roots = &.{};
     }
 
     fn attempt(l: *Lane, pkg: Package, r: *Result, opts: graph.Options) !void {
         const a = l.scratch.allocator();
         const keep = l.keep.allocator();
-        var p = try project.Package.open(a, l.library, &l.cache.?, if (l.scripts) |*s| s else null, .{ .dir = pkg.root, .roots = &.{ pkg.base, l.cache.?.src_dir }, .goal = .library, .graph = opts, .pool = l.team.pool, .held = if (l.held) |*h| h else null, .unless = l.unless });
+        var p = try project.Package.open(a, l.library, &l.cache.?, if (l.scripts) |*s| s else null, .{ .dir = pkg.root, .roots = &.{ pkg.base, l.cache.?.src_dir }, .goal = .main, .graph = opts, .pool = l.team.pool, .held = if (l.held) |*h| h else null, .unless = l.unless });
         r.inputs = p.inputs;
         r.enter(.names);
         r.graph_ns = p.graph_ns;
@@ -318,25 +351,72 @@ const Lane = struct {
         for (p.plan.built, 0..) |built, i| {
             const c = built orelse continue;
             const missing = p.plan.missingOutput(i);
-            if (i != p.root) {
+            if (std.mem.findScalar(usize, p.roots, i) == null) {
                 if (!starved[i]) try r.waits(keep, std.fs.path.basename(p.plan.units[i].package.dir), c, lacks[i], missing);
-            } else if (missing) try r.whole(keep, .names, .gap, no_outputs);
+            } else if (missing and i == p.roots[0]) try r.whole(keep, .names, .gap, no_outputs);
         }
-        const c = p.plan.built[p.root].?;
-        r.ns = p.plan.ns[p.root];
-        r.instructions = p.plan.instructions[p.root];
-        r.bytes = c.bytes;
-        r.resolved = c.resolved;
-        r.total = c.total;
-        try r.report(keep, c, lacks[p.root], p.root);
+        const roots = try a.alloc(*const names.Crate, p.roots.len);
+        for (roots, p.roots) |*root, i| {
+            const c = p.plan.built[i].?;
+            root.* = c;
+            r.ns += p.plan.ns[i];
+            r.instructions += p.plan.instructions[i];
+            r.bytes += c.bytes;
+            r.resolved += c.resolved;
+            r.total += c.total;
+            try r.report(keep, c, lacks[i], i);
+        }
+        if (!r.docs_retry) r.requests = try l.requests(pkg, &p.plan, p.roots, opts);
         r.name_faults = r.counts.count();
-        r.source = c;
+        r.roots = roots;
         if (l.stage == .names) return;
         const targets = try a.alloc(?*Result, p.front.crates.items.len);
         @memset(targets, null);
-        targets[@backingInt(c.options.id)] = r;
+        for (roots) |c| targets[@backingInt(c.options.id)] = r;
         var db = try p.front.queries(l.team.size());
         try items.score(&p.front, &db, keep, l.scratch.child_allocator, targets, l.stage, l.team, l.keys);
+    }
+};
+
+/// Which features of a crate turn on a wanted one of the dependency that stopped.
+const Requests = struct {
+    a: A,
+    units: []const graph.Unit,
+    stopped: usize,
+    wanted: []const S,
+    seen: std.StringHashMapUnmanaged(bool) = .empty,
+
+    fn reaches(s: *Requests, unit: usize, feature: S) !bool {
+        if (unit == s.stopped) for (s.wanted) |w| if (std.mem.eql(u8, w, feature)) return true;
+        const slot = try s.seen.getOrPut(s.a, try std.fmt.allocPrint(s.a, "{d}/{s}", .{ unit, feature }));
+        // A feature that waits for itself adds nothing.
+        if (slot.found_existing) return slot.value_ptr.*;
+        slot.value_ptr.* = false;
+        const key = slot.key_ptr.*;
+        const package = s.units[unit].package;
+        const values = for (package.features) |f| {
+            if (std.mem.eql(u8, f.name, feature)) break f.values;
+        } else return false;
+        for (values) |value| {
+            const found = if (std.mem.indexOfScalar(u8, value, '/')) |cut|
+                try s.dependency(unit, std.mem.trimEnd(u8, value[0..cut], "?"), value[cut + 1 ..])
+            else
+                try s.reaches(unit, value);
+            if (!found) continue;
+            try s.seen.put(s.a, key, true);
+            return true;
+        }
+        return false;
+    }
+
+    fn dependency(s: *Requests, unit: usize, name: S, feature: S) anyerror!bool {
+        for (s.units[unit].package.deps) |dep| {
+            if (!std.mem.eql(u8, dep.name, name)) continue;
+            for (s.units[unit].dependencies) |edge| {
+                if (std.mem.eql(u8, s.units[edge.unit].package.name, dep.package) and try s.reaches(edge.unit, feature)) return true;
+            }
+        }
+        return false;
     }
 };
 
@@ -685,14 +765,14 @@ fn execute(io: Io, roots: []const S, top: usize, boundary: ?S, jobs: u32, unlock
     return items.summarize(a, packages.items, results, elapsed, lanes.len, stage, true, corpus != null, budget.exceeded(), top, failures, w);
 }
 
-test "rust.builtin root compile errors alone request one docs.rs replan" {
+test "rust.builtin compile errors of a root and of its dependencies request one docs.rs replan" {
     const t = std.testing;
     var tmp = t.tmpDir(.{});
     defer tmp.cleanup();
     var arena = std.heap.ArenaAllocator.init(t.allocator);
     defer arena.deinit();
     const a = arena.allocator();
-    try tmp.dir.writeFile(t.io, .{ .sub_path = "top5000.tsv", .data = "first\t0\t0\t1.0.0\nsecond\t0\t0\t1.0.0\nthird\t0\t0\t1.0.0\n" });
+    try tmp.dir.writeFile(t.io, .{ .sub_path = "top5000.tsv", .data = "first\t0\t0\t1.0.0\nsecond\t0\t0\t1.0.0\nthird\t0\t0\t1.0.0\nfourth\t0\t0\t1.0.0\n" });
     inline for (.{ "first", "second", "third" }, 0..) |name, i| {
         const dir = "src/" ++ name ++ "-1.0.0";
         try tmp.dir.createDirPath(t.io, dir ++ "/src");
@@ -705,11 +785,18 @@ test "rust.builtin root compile errors alone request one docs.rs replan" {
         };
         try tmp.dir.writeFile(t.io, .{ .sub_path = dir ++ "/src/lib.rs", .data = "#[rustc_builtin_macro(compile_error)] macro_rules! stop {()=>{}}\n#[cfg(" ++ condition ++ ")] stop!(\"blocked\");\n" });
     }
+    // It has no docs.rs features, and one of its own turns on what `first` needs.
+    try tmp.dir.createDirPath(t.io, "src/fourth-1.0.0/src");
+    try tmp.dir.writeFile(t.io, .{ .sub_path = "src/fourth-1.0.0/Cargo.toml", .data = "[package]\nname='fourth'\nversion='1.0.0'\n[workspace]\n[features]\nother=[]\npass=['more']\nmore=['first/extra']\n[dependencies]\nfirst='1'\n" });
+    try tmp.dir.writeFile(t.io, .{ .sub_path = "src/fourth-1.0.0/src/lib.rs", .data = "#[rustc_builtin_macro(compile_error)] macro_rules! stop {()=>{}}\n#[cfg(feature=\"other\")] stop!(\"on\");\n" });
+    try tmp.dir.createDirPath(t.io, "index");
+    try tmp.dir.writeFile(t.io, .{ .sub_path = "index/first", .data = "{\"name\":\"first\",\"vers\":\"1.0.0\",\"deps\":[],\"features\":{\"extra\":[]},\"yanked\":false}\n" });
     var out = Io.Writer.Allocating.init(a);
     const base = try tmp.dir.realPathFileAlloc(t.io, ".", a);
     try t.expectEqual(1, try run(a, t.io, &.{base}, 10, null, 1, true, true, &out.writer));
-    try t.expect(std.mem.indexOf(u8, out.written(), "docs.rs features: 2 roots retried, 1 still blocked by compile_error") != null);
+    try t.expect(std.mem.indexOf(u8, out.written(), "docs.rs features: 3 roots retried, 1 still blocked by compile_error") != null);
     try t.expect(std.mem.indexOf(u8, out.written(), "first-1.0.0 (docs.rs): resolved") != null);
+    try t.expect(std.mem.indexOf(u8, out.written(), "fourth-1.0.0 (docs.rs): resolved") != null);
     try t.expect(std.mem.indexOf(u8, out.written(), "second-1.0.0 (docs.rs): compile_error") != null);
     try t.expect(std.mem.indexOf(u8, out.written(), "  1 compile_error: blocked") != null);
 }

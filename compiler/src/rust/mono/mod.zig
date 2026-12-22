@@ -424,7 +424,7 @@ pub const Queue = struct {
                 try self.bind(own, depth);
                 return self.pool.statics.put(self.pool.allocator, d, self.pool.statics.get(own) orelse return error.GapForeignStatic);
             }
-            const name = try adapters.importName(self.a, self.q, owner, d, self.out.target);
+            const name = try adapters.importName(self, owner, d);
             return self.pool.foreignStatic(d, try self.out.module.internExternSym(self.a, name));
         }
         errdefer if (self.out.constant == Def.none) {
@@ -604,7 +604,7 @@ pub const Queue = struct {
             break :blk try self.out.module.internExternSym(self.a, name);
         } else if (foreign) blk: {
             const owner = q.parent(f.def) orelse return error.GapExternalSymbol;
-            if (q.kind(owner) != .foreign_mod) return error.GapMethodDispatch;
+            if (q.kind(owner) != .foreign_mod) return adapters.unwritten(self, f.def, f.args, error.GapMethodDispatch);
             // Rust's own convention: a crate that uses this one can still define it, a C library cannot.
             if (foreign_abi == null) if (try self.globals.demand(self, try adapters.linkName(q, f.def), depth) != null) return error.GapForeignAbi;
             if (foreign_abi == null and !self.open) {
@@ -612,7 +612,7 @@ pub const Queue = struct {
                 return error.UndefinedRustSymbol;
             }
             if (has(q, f.def, "link_ordinal")) return error.GapForeignName;
-            break :blk try self.out.module.internExternSym(self.a, try adapters.importName(self.a, q, owner, f.def, self.out.target));
+            break :blk try self.out.module.internExternSym(self.a, try adapters.importName(self, owner, f.def));
         } else null;
         if (symbol != null and (foreign_abi != null or try self.dispatch.symbol(self, f.def) == null)) {
             const id = std.math.cast(u32, self.foreign.items.len) orelse return error.TooManyInstances;
@@ -931,7 +931,8 @@ pub const Queue = struct {
             self.out.at = f.def;
             if (self.q.kind(f.def) != .closure and has(self.q, f.def, "naked")) {
                 if (self.asks != null) self.outside = true;
-                self.jobs.items[i].machine = try assembly.naked(self, try self.named(job.key), f.args, job.depth);
+                const machine = try assembly.naked(self, try self.named(job.key), f.args, job.depth);
+                self.jobs.items[i].machine = machine;
                 return;
             }
             if (try self.adopt(i)) return if (self.compare) self.confirm(i);
@@ -995,6 +996,12 @@ pub const Queue = struct {
         return true;
     }
 
+    /// The instance of a key that has one. `self.ids.get(try f(self))` would copy the map's header before `f` runs, and
+    /// read freed memory if `f` makes the map grow: here the map is read after its argument.
+    fn instanceOf(self: *const Queue, key: T) calls.Instance {
+        return self.ids.get(key).?;
+    }
+
     /// The number of `need` here. Null where this program gives it another form than the record has.
     fn provide(self: *Queue, need: record.Need, depth: u32) !?Linked.Number {
         switch (need) {
@@ -1017,8 +1024,8 @@ pub const Queue = struct {
                 try if (x.demanded) self.addressed(x.key, depth + 1) else self.pointed(x.key, depth + 1);
                 return .{ .number = try (self.ids.get(x.key) orelse return null).pointer() };
             },
-            .bounds => return .{ .number = self.ids.get(try adapters.boundsCheck(self, depth)).?.id },
-            .machine => |m| return .{ .number = self.ids.get(try assembly.function(self, m.code, m.signature, depth)).?.id },
+            .bounds => return .{ .number = self.instanceOf(try adapters.boundsCheck(self, depth)).id },
+            .machine => |m| return .{ .number = self.instanceOf(try assembly.function(self, m.code, m.signature, depth)).id },
             .table => |t| {
                 try self.dispatch.vtable(self, t.source, t.interface, depth);
                 const found = self.dispatch.vtables.tables.get(.{ .source = t.source, .interface = t.interface }) orelse return error.GapVtable;
@@ -1308,7 +1315,8 @@ pub const Queue = struct {
             }
         } else for (self.jobs.items, 0..) |job, j| {
             self.out.at = self.ts.get(job.key).fn_def.def;
-            self.out.module.functions.items[j] = try self.lower(j, self.a);
+            const lowered = try self.lower(j, self.a);
+            self.out.module.functions.items[j] = lowered;
         }
         self.out.at = Def.none;
     }
@@ -1394,6 +1402,7 @@ pub fn fromDatabase(a: A, db: *DB, root: *const names.Crate, workers: ?*work.Wor
     try local.init(a);
     var queue: Queue = .{ .layout = .{ .arena = a, .types = q.types, .items = &q }, .a = a, .scratch = a, .q = &q, .out = out, .c = try .init(root, .intern), .tupled = try root.intern("rust-call"), .ts = .{ .global = db.types.global, .local = local }, .pool = .{ .allocator = a, .module = &out.module }, .panic = try root.options.cfg.panic() };
     queue.attach();
+    queue.solve_cache.wide = try .create(a);
     queue.compare = out.compare;
     queue.shared = try record.Store.open(db, .{ .panic = queue.panic, .target = out.target, .code = measurement == null or out.compare });
     defer if (queue.lane) |lane| queue.shared.?.giveBack(lane);

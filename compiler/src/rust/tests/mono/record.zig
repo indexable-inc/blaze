@@ -113,6 +113,25 @@ test "rust.mono an impl of a program changes no instance that the library owns" 
     try rows.end();
 }
 
+// Reduced from keccak: a need of a record adds instances, and the map of them may move while it does.
+test "rust.mono a record's needs are found when they make the instance map grow" {
+    var l: Library = undefined;
+    try l.init(4);
+    defer l.deinit();
+    var rows: @import("../programs.zig").Rows = .{};
+    const a = l.arena.allocator();
+    // The numbers of instances here cross two sizes of the map.
+    for (0..24) |n| {
+        var source: std.ArrayList(u8) = .empty;
+        for (0..n) |i| try source.print(a, "fn g{d}()->i32{{0}} ", .{i});
+        try source.appendSlice(a, "fn f()->i32{");
+        for (0..n) |i| try source.print(a, "g{d}()+", .{i});
+        try source.appendSlice(a, "at(1)}");
+        rows.check(l.expect(source.items, 31));
+    }
+    try rows.end();
+}
+
 test "rust.mono programs that make one record at the same time agree" {
     var l: Library = undefined;
     try l.init(8);
