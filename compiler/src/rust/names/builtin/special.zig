@@ -213,7 +213,10 @@ test "rust.builtin diagnostic events are ordered and scoped to the invoking crat
             \\    pub macro wrapped(){report!(marked)}
             \\    #[rustc_macro_transparency="semiopaque"] pub macro mixed(){report!()}
             \\    #[rustc_macro_transparency="transparent"] pub macro value(){local}
+            \\    mod hidden { pub macro inner(){44} pub macro outer(){crate::origin::hidden::inner!()} }
+            \\    pub use self::hidden::outer;
             \\}
+            \\const REACHED:u32=origin::outer!();
             \\macro_rules! report { () => {33} }
             \\fn transparent(){let local=3; let _=(origin::mixed!(),origin::value!());}
             \\fn f() { origin::wrapped!(); trace_it!(true); emit!(name + 2); trace_it!(false); emit!(outside); }

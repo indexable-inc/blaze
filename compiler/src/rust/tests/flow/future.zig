@@ -204,6 +204,8 @@ test "rust.flow coroutine is Send when a projection in what it holds stands for 
         \\ struct Hf<A,F:Ap<A>>(R<F::V,u8>,*const (A,F)); unsafe impl<A,F:Ap<A>> Send for Hf<A,F> where F::V:Send{} fn hf<A,F:Ap<A>>(f:F)->Hf<A,F>{loop{}}
         \\ trait Sv{type V;} struct Dy<'l>(&'l u8); trait Fr<T>{} impl<'l,E:Az+'l> Fr<E> for Dy<'l>{} impl Az for u8{} trait In<T>{} impl<T,U:Fr<T>> In<U> for T{}
         \\ struct Hg<X:Sv>(*const X); unsafe impl<X:Sv> Send for Hg<X> where X::V:In<Dy<'static>>{}
+        \\ struct Cs; impl Fr<Cs> for Dy<'static>{} struct Hy<'a>(&'a u8); impl<'a> Sv for Hy<'a>{type V=Cs;} fn oq(x:u8)->impl Az{x}
+        \\ struct Hj<F:Ap<u8>>(*const F); unsafe impl<F:Ap<u8>> Send for Hj<F> where F::V:Az{} fn hj<F:Ap<u8>>(f:F)->Hj<F>{loop{}}
     ;
     // What rustc 1.102 says of each, in edition 2024.
     try @import("../flow.zig").sources(false, [_]struct { []const u8, u16 }{
@@ -217,6 +219,9 @@ test "rust.flow coroutine is Send when a projection in what it holds stands for 
         .{ "fn f<'a>(z:&'a u8) {send(async move {let x=hf::<u8,_>(|x:u8|z); tick().await; use_(x)})}" ++ tasks ++ kinds ++ items, 0 },
         .{ "fn f<'a,X:Sv<V=u8>>(z:&'a u8,y:&'a X) {send(async move {let x=mk::<Hg<X>>(); tick().await; use_(x)})}" ++ tasks ++ kinds ++ items, 0 },
         .{ "fn f<'a,X:Sv<V=u16>>(z:&'a u8,y:&'a X) {send(async move {let x=mk::<Hg<X>>(); tick().await; use_(x)})}" ++ tasks ++ kinds ++ items, 277 },
+        .{ "fn f<'a>(z:&'a u8) {send(async move {let x=mk::<Hg<Hy<'a>>>(); tick().await; use_(x)})}" ++ tasks ++ kinds ++ items, 0 },
+        .{ "fn f<'a>(z:&'a u8) {send(async move {let x=hj(|x:u8|{let y=z; oq(x)}); tick().await; use_(x)})}" ++ tasks ++ kinds ++ items, 0 },
+        .{ "fn f<'a>(z:&'a u8) {send(async move {let x=hj(|x:u8|{let y=z; N(x)}); tick().await; use_(x)})}" ++ tasks ++ kinds ++ items, 277 },
     });
     // The impl is only for an object that lives for ever, or the parameter has one lifetime. Nobody outside knows those of a local.
     try @import("../flow.zig").sources(false, [_]struct { void, []const u8, u16 }{

@@ -143,7 +143,7 @@ const Plan = struct {
             }
             if ((d.kind == .build) != build or (d.kind == .dev and !harness)) continue;
             const index = self.state[edge.node].lib orelse return error.MissingLibraryTarget;
-            const external = if (std.mem.eql(u8, d.name, d.package)) self.units.items[index].crate_name else try normalized(a, d.name);
+            const external = if (d.renamed) try normalized(a, d.name) else self.units.items[index].crate_name;
             try deps.put(a, external, index);
         }
         if (own_lib) |lib| try deps.put(a, self.units.items[lib].crate_name, lib);
@@ -200,7 +200,7 @@ test "rust.package units order scripts, libraries, binaries and dev cycles" {
                 .version = "1.0.0",
                 .dir = "app",
                 .deps = &.{
-                    .{ .name = "build-tool", .package = "tool", .kind = .build },
+                    .{ .name = "build-tool", .package = "tool", .renamed = true, .kind = .build },
                     .{ .name = "tool", .package = "tool", .kind = .dev },
                 },
                 .targets = &.{
@@ -242,6 +242,8 @@ test "rust.package units order scripts, libraries, binaries and dev cycles" {
     const tests = try emit(a, &nodes, .{ .testing = true });
     try expect(tests.len == 5 and tests[4].harness);
     try std.testing.expectEqualStrings("tool_impl", tests[4].dependencies[0].extern_name);
+    nodes[0].pkg.deps = &.{ nodes[0].pkg.deps[0], .{ .name = "tool", .package = "tool", .renamed = true, .kind = .dev } };
+    try std.testing.expectEqualStrings("tool", (try emit(a, &nodes, .{ .testing = true }))[4].dependencies[0].extern_name);
     nodes[1].pkg.deps = &.{.{ .name = "app", .package = "app" }};
     nodes[1].edges = &.{.{ .dep = 0, .node = 0 }};
     try std.testing.expectError(error.PackageCycle, emit(a, &nodes, .{}));

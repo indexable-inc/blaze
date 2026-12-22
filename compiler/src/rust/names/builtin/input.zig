@@ -353,7 +353,12 @@ fn eager(c: *Crate, scope: ids.Def, p: Place, d: ids.Def, v: tt.View, first: u32
         const last = if (stop > begin and v.tokens.tags[stop - 1] == .comma) stop - 1 else stop;
         const path = try part(c, scope, p, v, begin, last, depth + 1, false);
         const file = try location(c, v.buffer, first, "file");
-        return (try readInclude(c.a, c.options.read, file, path, false)).source;
+        const source = (try readInclude(c.a, c.options.read, file, path, false)).source;
+        var h = std.crypto.hash.Blake3.init(.{});
+        h.update(&c.included);
+        h.update(source);
+        h.final(&c.included);
+        return source;
     }
     if (begin != stop) return error.UnsupportedEagerMacro;
     if (std.mem.eql(u8, name, "module_path")) return builtin.moduleName(c, c.table.enclosingModule(c.scope(scope)));

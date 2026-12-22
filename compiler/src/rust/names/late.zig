@@ -69,7 +69,10 @@ pub const Walk = struct {
     }
     fn key(w: *Walk, tok: Token, space: Space) Key {
         const ctx = w.c.view(w.at.buffer).tokens.context(@backingInt(tok));
-        return .{ .name = w.c.symbol(w.at, tok), .context = if (space == .macro) w.macroContext(ctx) else ctx, .space = space };
+        return .{ .name = w.c.symbol(w.at, tok), .context = switch (space) {
+            .macro, .lifetime => w.macroContext(ctx),
+            .local, .label => ctx,
+        }, .space = space };
     }
     // Mixed-site hygiene resolves nested macro calls at the invocation,
     // including recursive calls and helpers declared after the definition.
@@ -790,6 +793,9 @@ test "rust.names macros written in a loop use its label, given blocks end statem
         .{ "fn f() { 'a: loop { macro_rules! next { () => { continue 'a } } next!(); } }", 0 },
         .{ "fn f() { 'a: loop { macro_rules! next { () => { break 'a } } { next!() } } }", 0 },
         .{ "trait T {} fn f<'a, U, const N: usize>(x: &'a U) -> impl T + use<'a, U, N> {}", 0 },
+        // `macro_rules!` keeps labels apart, and not lifetimes: rustc accepts this.
+        .{ "macro_rules! i { ($t:ty) => { &'x $t } } macro_rules! o { ($l:lifetime $($t:tt)*) => { for<$l> fn(&$l u8) -> $($t)* } } macro_rules! b { ($t:ty) => { o!('x i!($t)) } } type A = b!(u8);", 0 },
+        .{ "macro_rules! i { () => { fn g(x: &'a u8) {} } } struct S<'a>(&'a u8); impl<'a> S<'a> { i!(); }", 0 },
         // Not a label from the call, and not through a closure.
         .{ "macro_rules! next { () => { continue 'a } } fn f() { 'a: loop { next!(); } }", 1 },
         .{ "fn f() { 'a: loop { macro_rules! next { () => { break 'a } } || next!(); } }", 1 },

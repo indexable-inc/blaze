@@ -1,6 +1,7 @@
 //! Portable blobs use ArtifactCache's verified extents. Metal opens its own
 //! binary format by URL, so publish that format directly under the same ValId.
 const std = @import("std");
+const dense = @import("../../store/dense.zig");
 const builtin = @import("builtin");
 const artifacts = @import("../../store/artifact_cache.zig");
 const hash = @import("../../store/extents.zig").hash;
@@ -155,12 +156,12 @@ const ssa = @import("../../ir/ssa/mod.zig");
 /// Each variable-size field contributes a fixed-size digest.
 fn canonicalId(f: *const ssa.Function) [32]u8 {
     var h = std.crypto.hash.Blake3.init(.{});
-    h.update(&hash(std.mem.sliceAsBytes(f.param_types[0..f.param_count])));
+    h.update(&hash(dense.bytes(f.param_types[0..f.param_count])));
     h.update(&.{@backingInt(f.ret_type)});
-    inline for (.{ .op, .ty, .lhs, .rhs, .aux }) |field| h.update(&hash(std.mem.sliceAsBytes(f.insts.items(field))));
+    inline for (.{ .op, .ty, .lhs, .rhs, .aux }) |field| h.update(&hash(dense.bytes(f.insts.items(field))));
     inline for (.{ f.blocks.items, f.block_preds.items, f.phi_incomings.items, f.call_args.items }) |column| {
         comptime std.debug.assert(@sizeOf(ssa.BlockInfo) == 16 and @sizeOf(ssa.PhiIncoming) == 8);
-        h.update(&hash(std.mem.sliceAsBytes(column)));
+        h.update(&hash(dense.bytes(column)));
     }
     var id: [32]u8 = undefined;
     h.final(&id);

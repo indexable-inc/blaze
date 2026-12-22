@@ -141,6 +141,7 @@ const Builder = struct {
                 if (param.sort != .region) return error.GenericObjectMethod;
                 args = try join(s.table.a, s.ts, s.ts.items(args), &.{.of(.region, .re_erased)});
             }
+            if (try uncallable(s, item, args)) continue;
             try methods.append(b.a, @intCast(b.methods.items.len));
             try b.methods.append(b.a, .{ .def = item, .args = args });
         }
@@ -148,6 +149,22 @@ const Builder = struct {
         try b.shapes.append(b.a, .{ .trait = tr, .methods = methods.items, .supers = supers.items });
         b.visited.getPtr(tr).?.* = id;
         return id;
+    }
+
+    /// A call through the object needs the method's own clauses to hold for the object. Where they do not, no
+    /// slot can be used, and an impl's method need not exist for a type that lacks them either:
+    /// `Iterator::__iterator_get_unchecked` asks for `Self: TrustedRandomAccessNoCoerce`.
+    fn uncallable(s: anytype, item: Def, args: Term) anyerror!bool {
+        if (comptime !@hasDecl(std.meta.Child(@TypeOf(s)), "traitGoal")) return false;
+        for (try s.q.predicates(item)) |pred| {
+            var goal = s.ts.get(try s.asCompared(try fold.subst(s.ts, pred, args)));
+            if (goal != .is_trait) continue;
+            // Only a const caller owes a conditional bound, and no call through a table is const: `Iterator::nth`
+            // asks for `Item: [const] Destruct`, which a box does not have.
+            if (goal.is_trait.constness == .maybe) goal.is_trait.constness = .not;
+            if ((try s.prove(try s.ts.make(goal))).status == .no) return true;
+        }
+        return false;
     }
 
     fn sizedOnly(s: anytype, item: Def) !bool {

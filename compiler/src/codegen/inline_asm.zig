@@ -360,7 +360,8 @@ const Maker = struct {
             .text => |s| {
                 // They mark symbols and labels below.
                 if (std.mem.findAny(u8, s, "\x01\x02") != null) return error.UnknownInstruction;
-                try text.appendSlice(m.o.a, s);
+                // LLVM drops every `$` of a block in Intel's syntax, and std writes `int $$0x29`.
+                if (m.arm) try text.appendSlice(m.o.a, s) else for (s) |c| if (c != '$') try text.append(m.o.a, c);
             },
             .operand => |x| switch (m.b.operands[x.index]) {
                 .reg => |r| try text.appendSlice(m.o.a, try m.operandName(r, m.places[x.index] orelse return error.UnknownRegister, x.modifier)),
@@ -455,6 +456,7 @@ test "codegen.inline_asm the registers and the frame of a block" {
         .{ .target = .win64, .block = .{ .template = &.{.{ .text = "nop" }}, .operands = &.{}, .abis = &.{"sysv64"} }, .same = "sub rsp,200; mov [rsp+8],rsi; mov [rsp+16],rdi; " ++
             "movups [rsp+32],xmm6; movups [rsp+48],xmm7; movups [rsp+64],xmm8; movups [rsp+80],xmm9; movups [rsp+96],xmm10; movups [rsp+112],xmm11; movups [rsp+128],xmm12; movups [rsp+144],xmm13; movups [rsp+160],xmm14; movups [rsp+176],xmm15; nop; " ++
             "mov rsi,[rsp+8]; mov rdi,[rsp+16]; movups xmm6,[rsp+32]; movups xmm7,[rsp+48]; movups xmm8,[rsp+64]; movups xmm9,[rsp+80]; movups xmm10,[rsp+96]; movups xmm11,[rsp+112]; movups xmm12,[rsp+128]; movups xmm13,[rsp+144]; movups xmm14,[rsp+160]; movups xmm15,[rsp+176]; add rsp,200; ret" },
+        .{ .target = .sysv, .block = .{ .template = &.{.{ .text = "int $$0x29" }}, .operands = &.{}, .noreturn_ = true }, .same = "sub rsp,24; int 0x29; ud2" },
         // A label leaves with its number.
         .{ .target = .aapcs64, .block = .{ .template = &.{ .{ .text = "b " }, .{ .operand = .{ .index = 0 } } }, .operands = &.{.{ .label = 0 }}, .exit = 0 }, .same = "sub sp,sp,#16; str x30,[sp,#8]; str x0,[sp]; b 7f; mov w17,0; b 8f; 7: mov w17,1; b 8f; 8: ldr x16,[sp]; str x17,[x16]; ldr x30,[sp,#8]; add sp,sp,#16; ret" },
     }) |row| {

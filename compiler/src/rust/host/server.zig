@@ -56,6 +56,8 @@ pub const Location = struct {
     context: u32,
     /// Tells the call apart from every other call of its crate, for the spans that every call gets. Else 0.
     call: u64 = 0,
+    /// The span of the macro variable that this token came through, or 0. See `transcribe.Variables`.
+    variable: u32 = 0,
 };
 
 pub const Diagnostic = struct {
@@ -214,23 +216,39 @@ pub const Server = struct {
 
     /// `rustc_span::Span::to`, and null for two files.
     fn joined(s: *Server, x: b.Span, y: b.Span) !?b.Span {
-        const first = try s.location(x);
-        const second = try s.location(y);
+        var first = try s.location(x);
+        var second = try s.location(y);
         if (!std.mem.eql(u8, first.file, second.file)) return null;
+        var from = try s.origin(x);
+        var to = try s.origin(y);
+        // A token that a macro was given stands for its variable where the other end is of that macro.
         if (first.context != second.context) {
-            // Two contexts that macros made can meet in the variable of a macro that one of them went through,
-            // and the call does not say which tokens did.
-            if (first.context > mixed_context and second.context > mixed_context) return error.UnsupportedBridgeMethod;
-            return if (first.context == 0) y else x;
+            const one = try s.variable(from);
+            const other = try s.variable(to);
+            const own = first.context;
+            if (other != null and other.?.at.context == own) {
+                second, to = .{ other.?.at, other.?.from };
+            } else if (one != null and one.?.at.context == second.context) {
+                first, from = .{ one.?.at, one.?.from };
+            } else if (one != null and other != null and one.?.at.context == other.?.at.context) {
+                first, from = .{ one.?.at, one.?.from };
+                second, to = .{ other.?.at, other.?.from };
+            } else return if (own == 0) y else x;
         }
-        const from = try s.origin(x);
-        const to = try s.origin(y);
         const start = if (second.start < first.start) to else from;
         return try s.derive(.{
             .place = start.place,
             .end = if (second.end > first.end) to.end else from.end,
             .context = start.context,
         });
+    }
+
+    fn variable(s: *const Server, o: Derived) !?struct { at: Location, from: Derived } {
+        if (o.place != o.end or o.place != o.context) return null;
+        const id = s.spans[@backingInt(o.place) - 1].variable;
+        if (id == 0) return null;
+        const span: b.Span = @fromBackingInt(id);
+        return .{ .at = try s.location(span), .from = try s.origin(span) };
     }
 
     fn derive(s: *Server, pair: Derived) !b.Span {
@@ -480,7 +498,18 @@ test "rust.host bridge streams consume handles and validate tracked inputs" {
     for ([_]S{ one ++ three, three ++ one, three ++ "\x05\x00\x00\x00", "\x05\x00\x00\x00" ++ three }, [_]u8{ 3, 3, 3, 5 }) |pair, id| {
         try t.expectEqualSlices(u8, &.{ 0, 0, id, 0, 0, 0 }, try placed.dispatch(try std.mem.concat(arena.allocator(), u8, &.{ join, pair }), &bytes));
     }
-    try t.expectError(error.UnsupportedBridgeMethod, placed.dispatch(join ++ three ++ "\x04\x00\x00\x00", &bytes));
+    const four = "\x04\x00\x00\x00";
+    // Two that macros made: the first, unless one was given to the macro that made the other, or both to one.
+    for ([_][3]u32{ .{ 0, 0, 3 }, .{ 4, 0, 6 }, .{ 0, 3, 7 }, .{ 5, 5, 5 }, .{ 5, 0, 3 } }, [_]u32{ 0, 6, 5, 2, 0 }) |x, context| {
+        places[2].variable = x[0];
+        places[3].variable = x[1];
+        const got = try placed.dispatch(join ++ three ++ four, &bytes);
+        try t.expectEqual(0, got[1]);
+        const id = std.mem.readInt(u32, got[2..6], .little);
+        if (context == 0) try t.expectEqual(x[2], id) else try t.expectEqual(context, (try placed.location(@fromBackingInt(id))).context);
+    }
+    places[2].variable = 0;
+    places[3].variable = 0;
     places[1].file = "g";
     try t.expectEqualSlices(u8, "\x00\x01", try placed.dispatch(join ++ one ++ two, &bytes));
     try t.expectError(error.MacroNeedsPositions, unplaced.dispatch("\x14" ++ one, &bytes));

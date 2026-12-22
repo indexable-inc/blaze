@@ -17,8 +17,9 @@ pub const Kind = enum { bang, attribute, derive };
 /// `name` is the function. Only its order here numbers it in the program.
 pub const Macro = struct { name: S, kind: Kind };
 
-/// Raise it when `source` writes another program for the same crate.
-pub const version = "macro-program-v1";
+/// In the keys of stored programs and in the name of `ready`. Raise it when a crate gets another list or another text,
+/// so that programs of both kinds lie side by side, and an older compiler keeps its own.
+pub const version = "macro-program-v2";
 
 pub const Registered = struct { def: ids.Def, kind: Kind };
 
@@ -106,5 +107,13 @@ test "rust.host macro crates list the functions their flags leave and other crat
     const list = try listed(a, &c);
     try t.expectEqual(2, list.len);
     const text = try source(a, list);
-    for ([_]S{ "[Entry; 2]", "Client::expand1(macros::r#cfg), attribute: 0", "Client::expand2(macros::r#at), attribute: 1" }) |part| try t.expect(std.mem.find(u8, text, part) != null);
+    // Not the same any more? Then raise `version`: every stored program is out of date.
+    try t.expectEqualStrings(
+        \\
+        \\static ENTRIES: [Entry; 2] = [
+        \\    Entry { client: Client::expand1(macros::r#cfg), attribute: 0 },
+        \\    Entry { client: Client::expand2(macros::r#at), attribute: 1 },
+        \\];
+        \\
+    , text[program.len..]);
 }

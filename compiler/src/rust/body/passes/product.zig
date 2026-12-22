@@ -27,6 +27,8 @@ pub const Product = struct {
     scratch: Matrix,
     /// The arms that each open part of the search still has to ask, one list after the other.
     live: std.ArrayList(u32) = .empty,
+    /// The points where `search` can split its column.
+    points: std.ArrayList(@FieldType(Span, "lo")) = .empty,
     arm: usize = 0,
     steps: usize = 0,
     scanning: bool = true,
@@ -176,6 +178,8 @@ pub const Product = struct {
         }
         if (z.ts.tag(v) != .ct_tree) return error.GapConstantPatternPart;
         const t = z.ts.get(v).ct_tree.ty;
+        // No list of strings covers the type.
+        if (t == ty.Ty.prim(.str)) return z.code.append(z.a, .no);
         var parts = z.ts.items(z.ts.get(v).ct_tree.fields);
         var variant: u32 = 0;
         var fields: ?[]const @import("../../ids.zig").Def = null;
@@ -307,10 +311,13 @@ pub const Product = struct {
     /// Whether the arms from `first` on in `live` take every value in the current spans. Splits only where the
     /// first arm that can match is undecided, so arms that share no test cost their sum, not their product.
     /// Each part keeps only the arms that can match in it, or a table of 1,000 slices is read once for each cell.
+    /// Many arms that test one column are halved at the middle of their endpoints: an arm is read once for each
+    /// level, not once for each value before its own.
     fn search(z: *Product, arms: []const hir.Arm, ends: []const usize, useful: []bool, first: usize, depth: u32) !bool {
         if (depth > 1024) return error.GapPatternSearch;
         const kept = z.live.items.len;
         defer z.live.shrinkRetainingCapacity(kept);
+        const noted = z.points.items.len;
         var split: ?@FieldType(Verdict, "open") = null;
         for (first..kept) |k| {
             const i = z.live.items[k];
@@ -326,15 +333,25 @@ pub const Product = struct {
                 },
                 .open => |x| {
                     if (split == null) split = x;
+                    if (x.col == split.?.col) {
+                        const own = z.cols.items[x.col].span;
+                        for ([_]@FieldType(Span, "lo"){ x.span.lo, x.span.end }) |at| if (own.lo < at and at < own.end) try z.points.append(z.a, at);
+                    }
                     try z.live.append(z.a, i);
                 },
             }
         }
+        const points = z.points.items[noted..];
+        const middle: ?@FieldType(Span, "lo") = if (points.len <= 8) null else blk: {
+            std.mem.sortUnstable(@FieldType(Span, "lo"), points, {}, std.sort.asc(@FieldType(Span, "lo")));
+            break :blk points[points.len / 2];
+        };
+        z.points.shrinkRetainingCapacity(noted);
         const at = split orelse return false;
         const old = z.cols.items[at.col].span;
         defer z.cols.items[at.col].span = old;
-        const lo = @max(old.lo, at.span.lo);
-        const end = @min(old.end, at.span.end);
+        const lo = if (middle != null) old.lo else @max(old.lo, at.span.lo);
+        const end = middle orelse @min(old.end, at.span.end);
         var complete = true;
         for ([_]Span{ .{ .lo = lo, .end = end }, .{ .lo = old.lo, .end = lo }, .{ .lo = end, .end = old.end } }) |piece| {
             if (piece.lo == piece.end) continue;
@@ -375,6 +392,7 @@ pub const Product = struct {
         @memset(useful, false);
         for (z.scratch.opaque_.items) |i| useful[i] = true;
         defer z.live.deinit(z.a);
+        defer z.points.deinit(z.a);
         for (0..arms.len) |i| try z.live.append(z.a, @intCast(i));
         return z.search(arms, ends, useful, 0, 0);
     }

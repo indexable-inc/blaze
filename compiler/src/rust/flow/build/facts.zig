@@ -75,6 +75,8 @@ pub const Facts = struct {
     /// What a pattern compares with, part by part, by its expression.
     values: IdMap(hir.Expr, ty.Term) = .empty,
     offset_of: ?ids.Def = null,
+    /// The strings among those parts, by the reference to them.
+    texts: IdMap(ty.Term, ids.Symbol) = .empty,
     /// Compares two strings.
     textual: ?@FieldType(typed.Resolution, "item") = null,
     closures: IdMap(ids.Def, usize) = .empty,
@@ -144,6 +146,14 @@ pub const Facts = struct {
         };
     }
 
+    /// The type of a field of a value with these arguments, as concrete as the bounds make it.
+    fn held(solver: anytype, field: ids.Def, args: anytype) !ty.Ty {
+        const ts = solver.ts;
+        const written = try types.fold.erase(ts, try types.fold.subst(ts, try solver.q.typeOf(field), args));
+        if (!ts.flags(written).has_alias) return written;
+        var concrete = written;
+        return if ((try solver.normalize(&concrete)).status == .yes) types.fold.erase(ts, concrete) else written;
+    }
     /// Records the fields that end one by one, and returns the most that one owes.
     fn divide(f: *Facts, solver: anytype, v: ty.Ty, info: anytype, depth: usize) anyerror!?Behavior {
         const ts = solver.ts;
@@ -151,11 +161,7 @@ pub const Facts = struct {
         const elems = try solver.table.a.alloc(ty.Arg, fields.len);
         var most: Behavior = .move;
         for (fields, elems) |field, *elem| {
-            var ft = try types.fold.erase(ts, try types.fold.subst(ts, try solver.q.typeOf(field), ts.get(v).adt.args));
-            if (ts.flags(ft).has_alias) {
-                var concrete = ft;
-                if ((try solver.normalize(&concrete)).status == .yes) ft = concrete;
-            }
+            const ft = try held(solver, field, ts.get(v).adt.args);
             const mode = try f.classify(solver, ft, depth + 1) orelse return null;
             if (@backingInt(mode) > @backingInt(most)) most = mode;
             elem.* = .of(.ty, ft);
@@ -186,7 +192,7 @@ pub const Facts = struct {
         }
         const elems = try a.alloc(ty.Arg, row.fields.len);
         for (row.fields, elems) |field, *elem| {
-            const ft = try types.fold.erase(ts, try types.fold.subst(ts, try q.typeOf(field), k.adt.args));
+            const ft = try held(solver, field, k.adt.args);
             _ = try f.classify(solver, ft, 0);
             elem.* = .of(.ty, ft);
         }
@@ -200,6 +206,13 @@ pub const Facts = struct {
         if (ts.tag(v) != .ct_tree) return;
         const x = ts.get(v).ct_tree;
         var items = ts.items(x.fields);
+        if (patterns.textual(ts, x.ty)) {
+            const bytes = ts.items(ts.get(items[0].term()).ct_tree.fields);
+            const text = try solver.table.a.alloc(u8, bytes.len);
+            for (bytes, text) |b, *c| c.* = @intCast(ts.get(b.term()).ct_int.w0);
+            if (f.textual == null) f.textual = try @import("../../body/check/operator.zig").textual(ts, solver.q);
+            return f.texts.put(solver.table.a, v, try solver.q.symbol(text));
+        }
         if (ts.tag(x.ty) == .adt) {
             const enumeration = (try solver.q.adt(ts.get(x.ty).adt.def)).kind == .enum_;
             try f.variant(solver, x.ty, if (enumeration) ts.get(items[0].term()).ct_int.w0 else 0);
@@ -395,7 +408,7 @@ pub fn copyBounds(facts: *Facts, a: std.mem.Allocator, ts: ty.Types, q: anytype,
         switch (q.kind(d)) {
             // The bound on Self in a default body is implicit.
             .trait => try preds.append(a, .of(.ty, try ts.make(.{ .is_trait = .{ .regions = 0, .trait = d, .args = try types.fold.erase(ts, try q.identity(d)), .polarity = .positive, .constness = .not } }))),
-            .impl, .assoc_fn, .fn_ => {},
+            .impl, .assoc_fn, .fn_, .assoc_const => {},
             else => break,
         }
     } else return error.GapCopyPredicateDepth;
@@ -639,7 +652,7 @@ pub fn indirect(s: anytype, callee: hir.Expr, args: hir.Range(hir.Expr), res: ty
         return .{ method, try operands(s, args, callee) };
     const at = std.math.cast(u32, s.operands.items.len) orelse return error.TooManyOperands;
     _ = try s.operands.addManyAsSlice(s.a, 2);
-    const self = try s.operand(callee);
+    const self = try s.queued(callee);
     const input = s.ts.items(item.args)[1].term();
     const packed_args: g.Operand = if (input == ty.Ty.unit) .{ .constant = .{ .ty = .unit, .value = .zero_sized } } else blk: {
         const fields = try operands(s, args, null);
@@ -657,11 +670,11 @@ fn evaluate(s: anytype, exprs: []const hir.Expr, receiver: ?hir.Expr) anyerror!g
     const count = try std.math.add(u32, @intCast(exprs.len), @intFromBool(receiver != null));
     _ = try s.operands.addManyAsSlice(s.a, count);
     if (receiver) |e| {
-        const v = try s.operand(e);
+        const v = try s.queued(e);
         s.operands.items[at] = v;
     }
     for (exprs, at + @as(usize, @intFromBool(receiver != null))..) |e, i| {
-        const v = try s.operand(e);
+        const v = try s.queued(e);
         s.operands.items[i] = v;
     }
     return .{ .start = at, .len = count };
@@ -674,6 +687,8 @@ pub fn construct(s: anytype, i: usize, dest: g.Place) anyerror!bool {
     if (res != .item) return false;
     const item = res.item.def;
     const ctor = s.facts.constructors.get(item) orelse return false;
+    // A value that `Deref` makes callable.
+    if (node == .call and s.ts.tag(s.t.expr_ty[index]) != .fn_def) return false;
     const t = s.ts.get(s.t.expr_ty[i]);
     if (t != .adt) return false;
     if (t.adt.def != ctor.owner) return error.GapConstructorOwner;
@@ -704,7 +719,7 @@ pub fn construct(s: anytype, i: usize, dest: g.Place) anyerror!bool {
             for (s.h.list(x.fields)) |field| {
                 const j = s.facts.field_index.get(.{ .def = item, .name = field.name }) orelse return error.GapRecordField;
                 if (j >= count) return error.InvalidRecordField;
-                const value = try s.operand(field.value);
+                const value = try s.queued(field.value);
                 s.operands.items[at + j] = value;
             }
             if (x.base == .value) {
@@ -733,6 +748,8 @@ pub fn projectedPlace(s: anytype, i: usize, exprs: []const hir.Expr) anyerror!g.
     const mut = s.facts.projected.get(item.def) orelse return error.GapOperatorSignature;
     const reference = try s.ts.make(.{ .ref = .{ .region = .re_erased, .mutability = mut, .ty = s.t.expr_ty[i] } });
     const result = try s.temp(reference, s.h.expr_origins[i]);
+    const waiting = s.waiting;
     try s.dispatch(i, result, try arguments(s, exprs));
+    try s.release(waiting, s.h.expr_origins[i]);
     return s.project(result, .deref);
 }

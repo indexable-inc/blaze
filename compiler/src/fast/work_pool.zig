@@ -1,4 +1,5 @@
 const std = @import("std");
+const general = @import("general.zig").general;
 const darwin = @import("builtin").os.tag.isDarwin();
 const A = std.mem.Allocator;
 const Atomic = std.atomic.Value;
@@ -301,7 +302,7 @@ pub const SharedPoolLease = struct {
 pub fn acquirePool(io: std.Io, jobs: u32) !SharedPoolLease {
     if (jobs != 0) {
         return .{
-            .pool = try WorkPool.initWithArena(std.heap.smp_allocator, io, jobs, 0),
+            .pool = try WorkPool.initWithArena(general, io, jobs, 0),
             .from = .own,
         };
     }
@@ -316,7 +317,7 @@ pub fn acquirePool(io: std.Io, jobs: u32) !SharedPoolLease {
     errdefer shared_pool_mutex.unlock();
     if (shared_pool_instance == null) {
         const cpus = std.Thread.getCpuCount() catch 4;
-        shared_pool_instance = try WorkPool.initWithArena(std.heap.smp_allocator, parking, @min(6, cpus), 0);
+        shared_pool_instance = try WorkPool.initWithArena(general, parking, @min(6, cpus), 0);
     }
     shared_pool_holder.store(me, .monotonic);
     return .{ .pool = shared_pool_instance.?, .from = .shared };

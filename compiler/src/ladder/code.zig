@@ -75,7 +75,7 @@ pub fn native(a: A, io: Io, argv: []const S, w: *Io.Writer, home: S) !u8 {
         return 1;
     };
     var hits: usize = 0;
-    var image = try mono.native.compile(a, io, home, .aarch64_macos, &out.module, &hits);
+    var image = try @import("../rust/mono/native.zig").compile(a, io, home, .aarch64_macos, &out.module, &hits);
     defer image.deinit(a);
     var stats: Stats = .{};
     stats.add(out, start);
@@ -105,7 +105,7 @@ const Stats = struct {
 pub fn run(a: A, io: Io, roots: []const S, opts: ladder.Options, w: *Io.Writer) !u8 {
     if (opts.rung == .code) {
         if (opts.oracle or opts.all_files) return error.CodeRequiresPackageRoots;
-        return names.runStage(a, io, roots, opts.top, opts.names_root, opts.jobs, opts.unlocked, if (opts.twice) .twice else .code, opts.failures, w);
+        return names.runStage(a, io, roots, opts.top, opts.names_root, opts.jobs, opts.unlocked, opts.target, if (opts.twice) .twice else .code, opts.failures, w);
     }
     if (!supported) return error.GapNativeTarget;
     if (roots.len != 1) return error.GapConfinedRunner;
@@ -133,9 +133,10 @@ pub fn run(a: A, io: Io, roots: []const S, opts: ladder.Options, w: *Io.Writer) 
     };
     lease.pool.parallelForSteal(samples.items.len, &batch, Batch.one);
     if (batch.unwritten) |err| return err;
-    if (chosen.items.len != 0) batch.matched += try packages.run(std.heap.smp_allocator, io, &lib, batch.oracles, chosen.items, try library_cfg.panic(), lease.pool, w);
+    var steady = true;
+    if (chosen.items.len != 0) batch.matched += try packages.run(std.heap.smp_allocator, io, &lib, batch.oracles, chosen.items, try library_cfg.panic(), lease.pool, if (opts.twice or opts.only == null) &steady else null, w);
     try w.print("run: {d}/{d} programs match rustc, {d:.1}s, of which the library {d:.1}s, {d:.0} G instructions\n", .{ batch.matched, total, @as(f64, @floatFromInt(now() - start)) / 1e9, @as(f64, @floatFromInt(loaded)) / 1e9, @as(f64, @floatFromInt(meter.spent())) / 1e9 });
-    return @intFromBool(batch.matched != total);
+    return @intFromBool(batch.matched != total or !steady);
 }
 
 const Batch = struct {
@@ -236,7 +237,13 @@ pub const Counts = struct {
     }
 };
 
-pub fn score(db: *@import("../rust/session.zig").Database, keep: A, scratch: A, targets: []const ?*names.Result, stage: names.Stage, workers: ?*work.WorkPool, keys: *Keys) !void {
+/// How C is called on the system whose sources were read, whatever machine scores them.
+pub fn convention(triple: S) !@FieldType(mono.Product, "target") {
+    if (@import("../codegen/executable.zig").Target.parse(triple)) |t| return t.convention();
+    return if (std.mem.eql(u8, triple, "x86_64-pc-windows-msvc")) .win64 else error.GapNativeTarget;
+}
+
+pub fn score(db: *@import("../rust/session.zig").Database, keep: A, scratch: A, targets: []const ?*names.Result, stage: names.Stage, triple: S, workers: ?*work.WorkPool, keys: *Keys) !void {
     for (targets, 0..) |target, i| {
         const r = target orelse continue;
         const first = @import("items.zig").firstOf(targets, i) != null;
@@ -257,8 +264,7 @@ pub fn score(db: *@import("../rust/session.zig").Database, keep: A, scratch: A, 
             counts.instructions = meter.spent();
             r.code.add(counts);
         }
-        // Every session reads its crates for this one target, whatever machine scores them.
-        var out: mono.Product = .{ .bytes = root.bytes, .target = .apple_arm64, .compare = stage == .twice };
+        var out: mono.Product = .{ .bytes = root.bytes, .target = try convention(triple), .compare = stage == .twice };
         var coverage: mono.Coverage = .{ .root = root.options.id };
         try mono.fromDatabase(a, db, root, workers, &out, .{ .backing = scratch, .coverage = &coverage });
         counts.stats = .{ .count = coverage.done.items.len, .chain = out.chain, .bytes = root.bytes, .ns = now() - start };

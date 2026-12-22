@@ -226,6 +226,7 @@ pub fn verifyPe32Plus(bytes: []const u8) PeVerifyError!VerifiedPeInfo {
     return .{ .image_base = DEFAULT_IMAGE_BASE, .entry_rva = entry, .text_rva = l.text_rva, .text_vsize = l.text_vsize, .rdata_rva = l.rdata_rva, .rdata_vsize = l.rdata_vsize, .idata_rva = l.idata_rva, .idata_vsize = l.idata_vsize, .import_dir_rva = l.import_dir_rva, .iat_rva = l.iat_rva, .iat_size = l.iat_size, .import_count = symbols.len, .wx_clean = true };
 }
 
+const ssa = @import("../ir/ssa/mod.zig");
 pub const Patch = @import("elf64.zig").Patch;
 pub const LinkInput = @import("elf64.zig").LinkInput;
 const DataPointer = @import("elf64.zig").DataPointer;
@@ -235,14 +236,19 @@ pub const Import = struct {
     group: usize,
     name: []const u8,
     pub fn parse(s: []const u8) !Import {
-        const import = try @import("../ir/ssa/mod.zig").Import.parse(s);
+        const import = try ssa.Import.parse(s);
+        // The loader ends a program that names a symbol which no library has.
+        if (import.weak) return error.UnsupportedWeakImport;
+        return of(import);
+    }
+    pub fn of(import: ssa.Import) !Import {
         if (import.library) |wanted| {
             for (libraries, 0..) |lib, g| {
                 if (std.ascii.eqlIgnoreCase(lib, wanted)) return .{ .group = g, .name = import.name };
             }
             return error.InvalidSymbol;
         }
-        return .{ .group = if (std.ascii.isUpper(s[0])) 0 else 1, .name = s };
+        return .{ .group = if (std.ascii.isUpper(import.name[0])) 0 else 1, .name = import.name };
     }
 };
 
@@ -258,7 +264,7 @@ const Tls = struct {
     size: u32,
     alignment: u32,
 
-    fn of(threads: @import("../ir/ssa/mod.zig").Threads, globals_len: usize) !?Tls {
+    fn of(threads: ssa.Threads, globals_len: usize) !?Tls {
         if (threads.offsets.len == 0) return null;
         _ = try threads.template(globals_len);
         // A block without a size gets no memory.
@@ -388,6 +394,8 @@ pub fn emitLinkedPe(allocator: Allocator, input: LinkInput) ![]u8 {
                 // Where each thread's bytes start is no address that the program has.
                 .global => |offset| if (offset > if (tls) |t| t.at else input.globals.len) return error.InvalidPatch,
                 .image => {},
+                // The loader fills only the import table.
+                .external => return error.UnsupportedImportPointer,
             }
             data_pointers[to] = .{ .at = if (inside) p.at + moved else p.at, .target = p.target };
             to += 1;
@@ -456,6 +464,7 @@ pub fn emitLinkedPe(allocator: Allocator, input: LinkInput) ![]u8 {
         const rva: u64 = switch (p.target) {
             .image => |offset| if (offset < text.len) l.textRva(offset) else if (offset - text.len <= input.rodata.len) l.rdataRva(@intCast(offset - text.len)) else return error.InvalidPatch,
             .global => |offset| l.idata_rva + offset,
+            .external => unreachable, // refused above
         };
         put(u64, data, p.at, DEFAULT_IMAGE_BASE + rva);
     }

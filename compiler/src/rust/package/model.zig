@@ -4,6 +4,8 @@ pub const Edition = @import("../ids.zig").Edition;
 pub const Dep = struct {
     name: S,
     package: S,
+    /// The manifest says `package`, so code uses `name`, also where the two are the same. Without it, code uses the library's own name.
+    renamed: bool = false,
     req: S = "*",
     path: ?S = null,
     features: []const S = &.{},

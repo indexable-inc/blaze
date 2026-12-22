@@ -1,6 +1,7 @@
 //! Instance identity is the interned function item type. Queue order is SSA
 //! function order, so recursive edges need no fixups.
 const std = @import("std");
+const general = @import("../../fast/general.zig").general;
 const IdMap = @import("../map.zig").Map;
 const items = @import("../items/mod.zig");
 const ids = @import("../ids.zig");
@@ -40,7 +41,6 @@ pub const record = @import("record.zig");
 const places = @import("../code/places.zig");
 const slices = @import("../code/slices.zig");
 const witness = @import("../types/witness.zig");
-pub const native = @import("native.zig");
 pub const unlinked = @import("linked.zig").unlinked;
 pub const foreign_fixture = @embedFile("foreign.rs");
 pub const start_fixture = @embedFile("start.rs");
@@ -154,7 +154,7 @@ const Reveal = struct {
             for (s.q.opaqueOwners(owner)) |d| _ = try s.checkedBody(d);
         } else switch (s.q.kind(owner)) {
             .fn_, .assoc_fn => {
-                if (s.q.parent(owner)) |p| if (s.q.kind(p) == .trait) return @import("hidden.zig").find(s, owner, alias.def, try fold.eraseAll(s.ts, alias.args));
+                if (s.q.parent(owner)) |p| if (s.q.kind(p) == .trait) return @import("hidden.zig").find(s, owner, alias.def, try s.normalized(alias.args, T.no_args));
                 _ = try s.checkedBody(owner);
             },
             else => return error.GapOpaqueDefinition,
@@ -243,10 +243,8 @@ pub const Queue = struct {
     arena: ?*std.heap.ArenaAllocator = null,
     answers: IdMap(Item, Answer) = .empty,
 
-    /// The library's instances, for a program above one.
-    shared: ?*record.Variant = null,
-    /// What makes those that are missing, until this program ends.
-    lane: ?*record.Lane = null,
+    /// The instances that other programs have too.
+    shared: [2]?record.Source = @splat(null),
     /// Makes every shared instance here as well and refuses a difference.
     compare: bool = false,
     /// In a lane: what the body being prepared asks for. Null while something else runs that a record names whole.
@@ -386,7 +384,7 @@ pub const Queue = struct {
             var infer = types.infer.Table.codegen(self.a, self.ts);
             defer infer.deinit();
             var solver = types.solve.Solver(*DB.Worker).init(self.q, &infer, &self.solve_cache, T.no_args);
-            const found = types.select.resolveInstance(&solver, key.def, key.args) catch |err| return if (err == error.NonConcreteInstance) error.GapOpenInstance else err;
+            const found = adapters.implementing(self, &solver, key.def, key.args) catch |err| return if (err == error.NonConcreteInstance) error.GapOpenInstance else err;
             // The trait's own default stays under this key.
             if (found.def != key.def) {
                 const item: Item = .{ .def = found.def, .args = try self.concrete(found.args, T.no_args) };
@@ -424,7 +422,8 @@ pub const Queue = struct {
         defer self.asks = held;
         const thread = has(self.q, d, "thread_local");
         if (thread and self.program != null) return error.ThreadLocalInConstant;
-        if (has(self.q, d, "linkage")) return error.GapLinkage;
+        const linkage = adapters.linkage(self.q, d);
+        if (linkage != .extern_weak and has(self.q, d, "linkage")) return error.GapLinkage;
         const node = self.q.node(d);
         if (node != .item_static) return error.GapBodyOrigin;
         const mutable = node.item_static.flags.is_mut;
@@ -434,14 +433,19 @@ pub const Queue = struct {
             const owner = self.q.parent(d) orelse return error.GapExternalSymbol;
             if (thread or self.q.kind(owner) != .foreign_mod or has(self.q, d, "link_ordinal")) return error.GapForeignStatic;
             errdefer self.outside = true;
-            if (try Sections.bound(self, adapters.symbolName(self.q, d))) |home| return self.pool.boundary(d, home);
+            if (linkage == .extern_weak) return self.weakStatic(d, owner, depth);
+            if (try Sections.bound(self, d.crate, adapters.symbolName(self.q, d))) |home| return self.pool.boundary(d, home);
             if (try self.dispatch.static(self, d)) |own| {
                 try self.bind(own, depth);
                 return self.pool.statics.put(self.pool.allocator, d, self.pool.statics.get(own) orelse return error.GapForeignStatic);
             }
             const name = try adapters.importName(self, owner, d);
-            return self.pool.foreignStatic(d, try self.out.module.internExternSym(self.a, name));
+            const t = try self.represent(try self.q.typeOf(d), T.no_args);
+            const opaque_type = self.ts.tag(t) == .foreign;
+            const shape = if (opaque_type) null else try self.layout.get(t);
+            return self.pool.foreignStatic(d, try self.out.module.internExternSym(self.a, name), if (shape) |x| x.size else 0, if (shape) |x| x.alignment else 1);
         }
+        if (linkage == .extern_weak) return error.GapLinkage;
         errdefer if (self.out.constant == Def.none) {
             self.out.constant = d;
         };
@@ -449,16 +453,32 @@ pub const Queue = struct {
         const section = self.q.db.crates[d.crate].metadata.items[d.index].link_section;
         if (section) |s| {
             if (thread) return error.GapLinkSection;
-            try sections.check(self.out.target, self.q.text(s));
+            try sections.check(self.q.db.crates[d.crate], self.q.text(s));
         }
         const body = (try self.graph(try .closed(self, d, T.no_args))).body;
         const t = try self.represent(body.locals[0].ty, T.no_args);
-        const writable = mutable or !try self.frozen(t);
-        if (thread) return self.pool.threadLocal(d, t, try self.run(body, T.no_args, depth + 1), writable);
+        const writes: code.constants.Image.Writes = if (mutable) .all else if (try self.frozen(t)) .none else .own;
+        if (thread) return self.pool.threadLocal(d, t, try self.run(body, T.no_args, depth + 1), writes);
         const shape = try self.layout.get(t);
-        try self.pool.begin(d, shape.size, shape.alignment, writable);
+        try self.pool.begin(d, shape.size, shape.alignment, writes);
         self.pool.images.items[@backingInt(self.pool.statics.get(d).?)].reserved = self.sections.reserved.get(d);
         try self.pool.end(d, self.run(body, T.no_args, depth + 1));
+    }
+
+    /// The static is not the symbol but a word that holds its address, or zero where no library has it.
+    fn weakStatic(self: *Queue, d: Def, owner: Def, depth: u32) !void {
+        const shape = try self.layout.get(try self.represent(try self.q.typeOf(d), T.no_args));
+        if (shape.size != 8) return error.GapLinkage;
+        const target = if (try self.dispatch.static(self, d)) |own| blk: {
+            try self.bind(own, depth + 1);
+            break :blk self.pool.statics.get(own) orelse return error.GapForeignStatic;
+        } else blk: {
+            if (try self.globals.demand(self, try adapters.linkName(self.q, d), depth) != null) return error.GapLinkage;
+            const name = try std.fmt.allocPrint(self.a, "{s}?", .{try adapters.importName(self, owner, d)});
+            break :blk try self.pool.imported(try self.out.module.internExternSym(self.a, name), 0, 1);
+        };
+        const value = try self.pool.holding(&@as([8]u8, @splat(0)), 8, &.{.{ .offset = 0, .target = target }});
+        return self.pool.static(d, value, .none);
     }
 
     pub fn staticLayout(self: *Queue, d: Def) !struct { size: u64, alignment: u32 } {
@@ -560,6 +580,8 @@ pub const Queue = struct {
         var steps: u32 = 0;
         while (ts.flags(result).has_alias) : (steps += 1) {
             if (steps == 128) return error.OpaqueReturnDepth;
+            // `<V as Tr<'static>>::A`: the lifetimes in `V` are erased, and an impl can ask for the same one in both.
+            result = try fold.eraseAll(ts, result);
             const before = result;
             var reveal: Reveal = .{ .queue = self };
             result = try reveal.visit(result);
@@ -605,7 +627,7 @@ pub const Queue = struct {
             .external => {},
             // A weak declaration is null where nothing defines it, which a call cannot say.
             .weak => if (q.node(f.def).item_fn.body == .none) return error.GapLinkage,
-            .other => return error.GapLinkage,
+            .extern_weak, .other => return error.GapLinkage,
         }
         const forward = self.dispatch.forwards.get(key);
         const foreign = forward == null and q.node(f.def).item_fn.body == .none;
@@ -957,7 +979,7 @@ pub const Queue = struct {
             const f = self.ts.get(job.key).fn_def;
             self.out.at = f.def;
             if (self.q.db.crates[f.def.crate].metadata.items[f.def.index].link_section) |s| {
-                if (!sections.plainCode(self.out.target orelse return error.GapLinkSection, self.q.text(s))) return error.GapLinkSection;
+                if (!try sections.plainCode(self.q.db.crates[f.def.crate], self.q.text(s))) return error.GapLinkSection;
             }
             if (self.q.kind(f.def) != .closure and has(self.q, f.def, "naked")) {
                 if (self.asks != null) self.outside = true;
@@ -992,16 +1014,12 @@ pub const Queue = struct {
         try self.locations.body(self, &g, self.options(self.jobs.items[i]));
     }
 
-    /// Links the library's record of job `i`. False: this program makes the instance.
+    /// Links the record of job `i`. False: this program makes the instance.
     fn adopt(self: *Queue, i: usize) !bool {
         const job = self.jobs.items[i];
-        const shared = self.shared orelse return false;
-        if (!job.plain() or @backingInt(job.key) & tys.own_bit != 0) return false;
-        const known = shared.find(job.key) orelse made: {
-            const lane = self.lane orelse try shared.borrow();
-            self.lane = lane;
-            break :made try lane.make(job.key);
-        };
+        if (!job.plain()) return false;
+        const source = if (self.shared[record.Source.at(job.key) orelse return false]) |*s| s else return false;
+        const known = try source.find(self, job.key);
         if (known.result == .private) return false;
         const numbers = try self.a.alloc(Linked.Number, known.needs.len);
         for (known.needs, numbers) |need, *to| to.* = try self.provide(need, job.depth) orelse return false;
@@ -1081,7 +1099,8 @@ pub const Queue = struct {
                 const instance = self.ids.get(self.unwinding.ends.get(end).?) orelse return null;
                 return if (instance.symbol != null) null else .{ .number = instance.id };
             },
-            .site => |site| if (self.shared.?.options.code) {
+            // One without code keeps no memory either.
+            .site => |site| if ((self.shared[0] orelse self.shared[1].?).variant.options.code) {
                 try self.locations.at(self, site.site, site.called);
                 return .{ .number = self.pool.image(self.pool.locations.get(site.site).?).home.?.offset };
             },
@@ -1336,7 +1355,7 @@ pub const Queue = struct {
         self.out.owners = owners;
         if (workers != null and n >= 2) {
             const arenas = try self.a.alloc(std.heap.ArenaAllocator, workers.?.threadCount());
-            for (arenas) |*arena| arena.* = .init(std.heap.smp_allocator);
+            for (arenas) |*arena| arena.* = .init(general);
             defer for (arenas) |*arena| arena.deinit();
             const batch: Batch = .{ .queue = self, .arenas = arenas };
             workers.?.parallelFor(n, &batch, Batch.emitOne);
@@ -1436,8 +1455,8 @@ pub fn fromDatabase(a: A, db: *DB, root: *const names.Crate, workers: ?*work.Wor
     queue.attach();
     queue.solve_cache.wide = try .create(a);
     queue.compare = out.compare;
-    queue.shared = try record.Store.open(db, .{ .panic = queue.panic, .target = out.target, .code = measurement == null or out.compare });
-    defer if (queue.lane) |lane| queue.shared.?.giveBack(lane);
+    queue.shared = try record.Source.all(db, .{ .panic = queue.panic, .target = out.target, .code = measurement == null or out.compare, .obligations = db.obligations }, db.deps.store != null and try queue.type_names.clash(a, a, db.crates));
+    defer for (&queue.shared) |*s| if (s.*) |*source| source.close();
     try queue.assemblies(if (measurement) |m| m.coverage else null, false);
     if (measurement) |m| if (m.from == .crate) {
         queue.open = true;
@@ -1465,7 +1484,7 @@ pub fn fromDatabase(a: A, db: *DB, root: *const names.Crate, workers: ?*work.Wor
         if (queue.sections.starts.len != 0) return error.GapLinkSection;
         return;
     }
-    if (out.test_mode) return native.tests(&queue, root, workers);
+    if (out.test_mode) return @import("test_program.zig").build(&queue, root, workers);
     var wrap = false;
     {
         // The entry point can be private. Export lookup hides it.
@@ -1544,6 +1563,5 @@ test {
     _ = @import("vectors.zig");
     _ = @import("intrinsics.zig");
     _ = @import("callable.zig");
-    _ = native;
     _ = @import("effects/mod.zig");
 }

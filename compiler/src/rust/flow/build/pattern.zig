@@ -246,18 +246,19 @@ const Subject = struct {
             try same(s, o, place, v, no, 0);
             return s.finish(.{ .goto = yes }, o);
         }
-        if (patterns.textual(s.ts, self.t)) return self.text(s, o, e, yes, no);
+        if (patterns.textual(s.ts, self.t)) {
+            const mark = s.active.items.len;
+            return text(s, o, self.value, try s.operand(e), mark, yes, no);
+        }
         try scalar(s, self.t);
         if (try literal(s, self.t, e)) |bits| try s.branch(self.value, self.t, bits, yes, no, o) else try self.compare(s, o, .eq, e, yes, no);
     }
 
-    fn text(self: Subject, s: anytype, o: hir.Origin, e: hir.Expr, yes: g.Block, no: g.Block) anyerror!void {
+    fn text(s: anytype, o: hir.Origin, lhs: g.Operand, rhs: g.Operand, mark: usize, yes: g.Block, no: g.Block) anyerror!void {
         const eq = s.facts.textual orelse return error.GapNonIntegerPattern;
-        const mark = s.active.items.len;
-        const rhs = try s.operand(e);
         const flag = try s.temp(.bool, o);
         const at = @import("std").math.cast(u32, s.operands.items.len) orelse return error.TooManyOperands;
-        try s.operands.appendSlice(s.a, &.{ self.value, rhs });
+        try s.operands.appendSlice(s.a, &.{ lhs, rhs });
         const next = try s.block();
         s.finish(.{ .call = .{
             .callee = .{ .constant = .{ .ty = try s.ts.make(.{ .fn_def = .{ .def = eq.def, .args = eq.args } }), .value = .zero_sized } },
@@ -486,7 +487,11 @@ fn same(s: anytype, o: hir.Origin, p: g.Place, v: ty.Term, no: g.Block, depth: u
     if (k != .ct_tree) return error.GapConstantPatternPart;
     const parts = s.ts.items(k.ct_tree.fields);
     switch (s.ts.get(t)) {
-        .ref => try same(s, o, try s.project(p, .deref), parts[0].term(), no, depth + 1),
+        .ref => if (s.facts.texts.get(v)) |word| {
+            const next = try s.block();
+            try Subject.text(s, o, .{ .copy = p }, .{ .constant = .{ .ty = t, .value = .{ .bytes = .{ .text = word, .kind = .str } } } }, s.active.items.len, next, no);
+            s.start(next);
+        } else try same(s, o, try s.project(p, .deref), parts[0].term(), no, depth + 1),
         inline .array, .slice => |_, tag| {
             const n = @import("std").math.cast(u32, parts.len) orelse return error.GapConstantPatternPart;
             if (tag == .slice) try measure(s, o, p, .eq, n, no);
@@ -880,6 +885,7 @@ pub fn match(s: anytype, e: hir.Expr, d: g.Place) anyerror!void {
     const o = s.h.expr_origins[i];
     // What the matched value left lives until the enclosing statement ends, since an arm can lend from it.
     const subject = try Subject.evaluate(s, m.value);
+    const scope = s.open();
     var fakes: Fakes = .{};
     for (s.h.list(m.arms)) |arm| {
         if (arm.guard == .none) continue;
@@ -898,6 +904,7 @@ pub fn match(s: anytype, e: hir.Expr, d: g.Place) anyerror!void {
         }
         try s.into(arm.body, d);
         try s.end(arm_mark, o);
+        s.written = null;
         s.finish(.{ .goto = join }, o);
         s.start(next);
     }
@@ -905,6 +912,7 @@ pub fn match(s: anytype, e: hir.Expr, d: g.Place) anyerror!void {
     // The matched value and its temporaries live as long as the statement around the match.
     s.finish(.unreachable_, o);
     s.start(join);
+    try s.close(scope, o);
 }
 
 pub fn scrutinee(s: anytype, e: hir.Expr) anyerror!g.Operand {
@@ -966,6 +974,7 @@ fn condition(s: anytype, e: hir.Expr, yes: g.Block, no: g.Block, legacy: ?*usize
         try subject.bind(s, l.pat, .{ .tested = true }, 0);
         s.finish(.{ .goto = yes }, o);
     } else {
+        s.root = e;
         const cond = try s.operand(e);
         if (s.active.items.len == mark) return s.branch(cond, .bool, 1, yes, no, o);
         const pass = try s.block();
@@ -1000,8 +1009,5 @@ pub fn letElse(s: anytype, p: hir.Pat, value: hir.Expr, other: hir.Expr, o: hir.
     const before = s.active.items.len;
     try subject.bind(s, p, .{ .tested = true }, 0);
     // The other temporaries end with the statement, before what comes after it.
-    const bindings = s.active.items[before..];
-    s.active.items.len = before;
-    try s.end(base, o);
-    for (bindings) |id| try s.activate(id, o);
+    try s.endBelow(before, base, o);
 }
