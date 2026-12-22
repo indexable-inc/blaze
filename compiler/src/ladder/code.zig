@@ -43,7 +43,9 @@ pub fn native(a: A, io: Io, args: []const S, w: *Io.Writer) !u8 {
     const start = now();
     var out: mono.Product = .{};
     mono.single(a, src, null, &out) catch |err| {
-        try w.print("mono failed at definition {d}: {s}\n", .{ out.at.index, out.fault orelse @errorName(err) });
+        if (out.constant != @import("../rust/ids.zig").Def.none) try w.print("constant {d} used by ", .{out.constant.index});
+        if (out.at != @import("../rust/ids.zig").Def.none) try w.print("definition {d}: ", .{out.at.index});
+        try w.print("{s}\n", .{out.fault orelse @errorName(err)});
         return 1;
     };
     var image = try arm.compileModule(a, &out.module, .native);
@@ -72,7 +74,7 @@ const Stats = struct {
 };
 
 fn one(a: A, io: Io, pkg: inputs.Package, opts: ladder.Options, workers: ?*work.WorkPool, out: *mono.Product) !void {
-    const session = try Session.init(a, &.{});
+    const session = try Session.init(a, pkg.libraries);
     const input = try inputs.load(a, io, pkg, session.symbols, opts.unlocked);
     if (input.incomplete) |reason| {
         out.fault = reason;
@@ -110,7 +112,10 @@ pub fn run(a: A, io: Io, roots: []const S, opts: ladder.Options, w: *Io.Writer) 
         try stats.print(w);
         return 0;
     }
-    const packages = try inputs.collect(a, io, roots);
+    const packages = if (opts.names_root) |base| blk: {
+        const session = try Session.init(a, &.{});
+        break :blk try inputs.withLibraries(a, io, roots, base, session.symbols);
+    } else try inputs.collect(a, io, roots);
     var arena = std.heap.ArenaAllocator.init(std.heap.smp_allocator);
     defer arena.deinit();
     var passed: usize = 0;

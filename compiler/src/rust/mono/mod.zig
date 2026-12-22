@@ -22,6 +22,7 @@ pub const Product = struct {
     chain: u32 = 0,
     fault: ?S = null,
     at: Def = Def.none,
+    constant: Def = Def.none,
     bytes: u64 = 0,
 };
 
@@ -93,7 +94,7 @@ const Queue = struct {
         const answer = try self.checked.getOrPut(self.a, d);
         if (!answer.found_existing) {
             const h = try rust.body.lower(self.a, home, d, home.symbols);
-            const t = try rust.body.check(self.a, self.ts, q, &h, home.options.edition);
+            const t = try rust.body.checkCached(self.a, self.ts, q, &h, home.options.edition, &self.solve_cache);
             if (t.faults.len != 0) {
                 self.out.fault = @tagName(t.faults[0].code);
                 return error.BodyFault;
@@ -120,8 +121,7 @@ const Queue = struct {
         return result.body;
     }
 
-    // Copy only the graph columns containing terms. The generic graph stays
-    // immutable for the next instantiation.
+    // Instantiation never writes into the columns returned by flow.
     fn specialize(self: *Queue, body: Body, args: T, depth: u32) anyerror!Body {
         var g = body;
         inline for (.{ "locals", "blocks", "statements", "projections", "operands", "annotations" }) |name| {
@@ -159,6 +159,9 @@ const Queue = struct {
             switch (out.value) {
                 .item => |key| if (!self.pool.items.contains(key)) {
                     if (depth >= 128) return error.ConstantDepth;
+                    errdefer if (self.out.constant == Def.none) {
+                        self.out.constant = key.def;
+                    };
                     const generic = if (key.promoted) |idx| blk: {
                         if (idx >= parent.?.promoted.len) return error.InvalidPromotion;
                         break :blk parent.?.promoted[idx].*;
@@ -168,6 +171,7 @@ const Queue = struct {
                     try self.pool.scalar(key, out.ty, bits);
                 },
                 .static => |d| if (!self.pool.statics.contains(d)) {
+                    if (has(self.q, d, "thread_local")) return error.GapThreadLocal;
                     if (self.q.node(d).item_static.flags.is_mut) return error.GapMutableStatic;
                     if (depth >= 128) return error.ConstantDepth;
                     const g = try self.specialize(try self.graph(d, T.no_args), T.no_args, depth + 1);
@@ -275,7 +279,11 @@ pub fn compile(a: A, crates: []const *const rust.names.Crate, root: *const rust.
     try local.init(a);
     var queue: Queue = .{ .layout = .{ .arena = a, .types = q.types, .items = &q }, .a = a, .root = root, .q = &q, .out = out, .c = try root.intern("C"), .ts = .{ .global = session.global.?, .local = local }, .pool = .{ .allocator = a, .module = &out.module } };
     if (entry) {
-        const res = root.lookup(root.table.root, .values, try root.intern("main")) orelse return error.MissingMain;
+        // The entry point can be private. Export lookup hides it.
+        const path = [_]rust.ids.Symbol{try root.intern("main")};
+        const found = root.table.resolve(root.table.root, .values, &path, false) orelse return error.MissingMain;
+        if (found.unresolved != 0) return error.InvalidMain;
+        const res = found.res;
         if (res != .def or q.kind(res.def) != .fn_) return error.InvalidMain;
         const d = res.def;
         if ((try q.generics(d)).count() != 0) return error.GenericMain;
@@ -331,4 +339,31 @@ test "rust.mono reachable function items share dense ids and ignore dead bodies"
     out = .{};
     try single(arena.allocator(), reduced, null, &out);
     try std.testing.expectEqual(2, out.module.functions.items.len);
+}
+
+test "rust.mono recursion, repeated demands, scalar data and named failures" {
+    const t = std.testing;
+    const prefix = fixture[0..comptime std.mem.indexOf(u8, fixture, "fn leaf").?];
+    const entry = fixture[comptime std.mem.indexOf(u8, fixture, "#[unsafe").?..];
+    const cases = [_]struct { S, usize }{
+        .{ "fn leaf()->i32 { leaf() }", 2 },
+        .{ "fn other()->i32{3} fn leaf()->i32{ if true {other()} else {other()} }", 3 },
+        .{ "const K:i32=42; fn leaf()->i32{ K }", 2 },
+        .{ "static N:i32=9; fn leaf()->i32{ N }", 2 },
+    };
+    const lease = try work.acquirePool(t.io, 2);
+    defer lease.release();
+    for (cases) |case| {
+        var arena = std.heap.ArenaAllocator.init(t.allocator);
+        defer arena.deinit();
+        const a = arena.allocator();
+        var out: Product = .{};
+        errdefer std.debug.print("case {s} fault {?s}\n", .{ case[0], out.fault });
+        try single(a, try std.mem.concat(a, u8, &.{ prefix, case[0], entry }), lease.pool, &out);
+        try t.expectEqual(case[1], out.module.functions.items.len);
+    }
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    var out: Product = .{};
+    try t.expectError(error.GapStartRuntime, single(arena.allocator(), "fn main() {}", null, &out));
 }
