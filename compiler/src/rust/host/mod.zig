@@ -148,6 +148,9 @@ pub const Runner = struct {
                 71 => return error.HostSupervisorFailed,
                 73 => return error.HostWallTimeExceeded,
                 74 => return error.HostMemoryExceeded,
+                // Other work on this machine left no room for the guest's probes. A later run can succeed.
+                75 => return error.HostMachineBusy,
+                76 => return error.HostProcessesExceeded,
                 else => return error.HostGuestFailed,
             },
             else => return error.HostSupervisorFailed,

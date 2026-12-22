@@ -56,6 +56,12 @@ test "rust.body source to erased columns and rustc UI codes" {
         .{ "fn f()->u8{let [a,b]=some();a+b} fn some<const N:usize>()->[u8;N]{loop{}}", null },
         .{ "fn f(){let [a,b]=same([1u8;3]);} fn same<const N:usize>(x:[u8;N])->[u8;N]{x}", .array_pattern_length },
         .{ "fn f(){let [a,..]:[u8;_]=some();} fn some<const N:usize>()->[u8;N]{loop{}}", .array_pattern_open },
+        // `O::N::<T>` and `O::<T>::N` both give the arguments of the enum.
+        .{ "fn f(x:O<u8>)->bool{match x{O::N::<u8> =>true,O::<u8>::S(_)=>false}} enum O<T>{N,S(T)} #[lang=\"sized\"] trait Z{}", null },
+        .{ "fn f(x:O<u8>)->bool{match x{N::<_> =>true,S::<u8>(_)=>false}} enum O<T>{N,S(T)} use O::{N,S}; #[lang=\"sized\"] trait Z{}", null },
+        .{ "fn f(x:P<u8>)->u8{let P::<u8>{v}=x;v} struct P<T>{v:T} #[lang=\"sized\"] trait Z{}", null },
+        .{ "fn f(x:O<u8>)->bool{match x{O::N::<u16> =>true,_=>false}} enum O<T>{N,S(T)} #[lang=\"sized\"] trait Z{}", .mismatched_types },
+        .{ "fn f(x:O<u8>)->bool{match x{O::N::<u8,u8> =>true,_=>false}} enum O<T>{N,S(T)} #[lang=\"sized\"] trait Z{}", .wrong_generic_count },
         .{ "fn f<const N:usize>(x:[u8;N]){let [a]=x;}", .mismatched_types },
         .{ "fn f<const N:usize>(x:[u8;N]){let [a,..]=x;}", .array_pattern_open },
         .{ "fn f()->S{S{x:1,x:2}}struct S{x:u8}", .duplicate_field },

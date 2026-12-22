@@ -21,12 +21,14 @@ pub const Compiler = struct {
     /// Holds the outputs of the scripts that ran before.
     stored: S,
     workers: ?*WorkPool,
+    /// Also writes `to` with `.names` after it: which function is at each address.
+    names: bool = false,
 
     /// Raise it when a program that is already stored may do something wrong, so
     /// that every script is compiled again. A script's meaning does not depend on
     /// this compiler, so its own build is not an input: naming it here would
     /// compile every script again after each edit.
-    const version = "native-program-v1";
+    const version = "native-program-v2";
 
     /// What changes the meaning of a program besides its own source.
     pub fn digest(a: A) ![32]u8 {
@@ -55,6 +57,12 @@ pub const Compiler = struct {
         var why = Io.Writer.Allocating.init(a);
         const made = try commands.program(a, c.io, c.code, commands.checked, db, plan.built[index].?, c.workers, &why.writer) orelse return why.written();
         try made.image.write(a, c.io, to, made.product.entry, plan.units[index].crate_name);
+        if (c.names) {
+            var text = Io.Writer.Allocating.init(a);
+            const layout = try @import("../codegen/macho.zig").debugLayout(try Dir.cwd().readFileAlloc(c.io, to, a, .unlimited));
+            try commands.addresses(&made, db, layout.text_offset, &text.writer);
+            try Dir.cwd().writeFile(c.io, .{ .sub_path = try std.mem.concat(a, u8, &.{ to, ".names" }), .data = text.written() });
+        }
         return null;
     }
 };
