@@ -68,6 +68,8 @@ pub const Path = struct {
         /// `<T as Trait<..>>::..`
         qualified: struct { self: TyNode, trait: Def },
         lang: LangItem,
+        /// `.Name`: the type is the one expected at that place.
+        expected,
     },
     /// Arguments per segment of the resolved part that takes any, and of `rest`.
     args: []const Args,

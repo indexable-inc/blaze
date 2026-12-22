@@ -4,6 +4,7 @@ const ty = @import("../../types/ty.zig");
 const fold = @import("../../types/fold.zig");
 const eq = @import("../../types/relate.zig").eq;
 const h = @import("../hir.zig");
+const omitted = @import("../../ext/safe/expected.zig").omitted;
 const T = ty.Term;
 const operator = @import("operator.zig");
 const E = h.Expr;
@@ -233,7 +234,7 @@ pub fn infer(c: anytype, e: E, expected: ?T) anyerror!T {
             if (assign) try place(c, x.lhs);
             const logical = x.op == .and_ or x.op == .or_;
             const left = try c.expr(x.lhs, if (logical) .bool else null);
-            const right = try c.expr(x.rhs, if (logical) .bool else null);
+            const right = try c.expr(x.rhs, if (logical) .bool else if (comparison(x.op) and omitted(c.b, x.rhs)) left else null);
             if ((c.ts.tag(left) != .prim and c.ts.tag(left) != .infer) or (c.ts.tag(right) != .prim and c.ts.tag(right) != .infer)) return operator.binary(c, e, x, left, right, assign);
             if (x.op != .shl and x.op != .shr and !try eq(&c.table, left, right)) return c.fault(e, .mismatched_types, right, left);
             return if (assign) .unit else if (comparison(x.op)) .bool else left;
@@ -269,7 +270,8 @@ pub fn infer(c: anytype, e: E, expected: ?T) anyerror!T {
                 };
                 break :blk try array(c.ts, elem, child.array.len);
             };
-            const v = try c.expr(x.value, expected_array);
+            const inner = if (hint != null and hint.? == .ref and omitted(c.b, x.value)) hint.?.ref.ty else expected_array;
+            const v = try c.expr(x.value, inner);
             if (x.raw) return pointer(c.ts, v, x.mutability);
             return reference(c.ts, v, x.mutability);
         },

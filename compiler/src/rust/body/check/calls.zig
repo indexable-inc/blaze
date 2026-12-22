@@ -272,7 +272,8 @@ fn unsized(c: anytype, t: T) !bool {
 }
 
 pub fn call(c: anytype, e: Expr, x: @FieldType(hir.Node, "call"), expected: ?T) anyerror!T {
-    var callee = c.table.shallow(try c.expr(x.callee, null));
+    const omitted = @import("../../ext/safe/expected.zig").omitted(c.b, x.callee);
+    var callee = c.table.shallow(if (omitted) try c.hinted(x.callee, expected) else try c.expr(x.callee, null));
     for (0..64) |_| switch (c.ts.get(callee)) {
         .ref => |r| {
             callee = c.table.shallow(r.ty);

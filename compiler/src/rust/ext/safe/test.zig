@@ -281,3 +281,49 @@ fn value(s: *const @import("terms.zig").Terms, id: @import("terms.zig").Id, at: 
     };
     return if (v < x.lo or v > x.hi) null else v;
 }
+
+test "rust.ext_safe a path without its type takes the expected type" {
+    const src =
+        \\enum E { A, B(i32), C { x: i32 } } struct P { a: i32, b: i32 } struct W { e: E, p: P }
+        \\impl E { fn made(x: i32) -> E { E::B(x) } fn other() -> i32 { 1 } const K: E = E::A; }
+        \\impl P { const ZERO: P = P { a: 0, b: 0 }; } trait Tr { fn hid() -> Self; } impl Tr for E { fn hid() -> E { E::A } }
+        \\#[lang="eq"] trait PartialEq<R = Self> { fn eq(&self, o: &R) -> bool; fn ne(&self, o: &R) -> bool; }
+        \\impl PartialEq for E { fn eq(&self, o: &E) -> bool { true } fn ne(&self, o: &E) -> bool { true } }
+        \\fn take(e: E, r: &E) {} struct G<T> { t: T } impl<T> G<T> { fn new(t: T) -> G<T> { G { t: t } } }
+        \\
+    ;
+    const both = [_]Case{
+        .{ src ++ "fn f() -> E { .A }", null },
+        .{ src ++ "fn f() -> E { .B(1) }", null },
+        .{ src ++ "fn f() -> E { .C { x: 1 } }", null },
+        .{ src ++ "fn f() -> P { .{ a: 1, b: 2 } }", null },
+        .{ src ++ "fn f() -> W { .{ e: .B(3), p: .ZERO } }", null },
+        .{ src ++ "fn f(c: bool) -> E { if c { .K } else { .made(2) } }", null },
+        .{ src ++ "fn f() { take(.A, &.B(2)); let e: E = .A; }", null },
+        .{ src ++ "fn f() -> G<i32> { .new(1) }", null },
+        .{ src ++ "fn f(e: E) -> bool { e == .A }", null },
+        .{ src ++ "fn f(e: &E) -> i32 { match e { .A => 0, .B(x) => *x, .C { x } => *x } }", null },
+        .{ src ++ "fn f(p: P) -> i32 { let .{ a, .. } = p; a }", null },
+        .{ src ++ "macro_rules! m { ($e:expr) => { E::A }; (.A) => { 1 } } fn f() -> i32 { m!(.A) }", null },
+        .{ src ++ "fn f() { let e = .A; }", "write_the_type" },
+        .{ src ++ "fn f() { .A.go(); }", "write_the_type" },
+        .{ src ++ "fn f() -> E { .D }", "no_such_member" },
+        .{ src ++ "fn f() -> E { .hid() }", "no_such_member" },
+        .{ src ++ "fn f() -> E { .other() }", "mismatched_types" },
+        .{ src ++ "fn f() -> E { .{ x: 1 } }", "no_such_member" },
+        .{ src ++ "fn f() -> P { .{ a: 1 } }", "missing_field" },
+        .{ src ++ "fn f<T>() -> T { .A }", "no_such_member" },
+        .{ src ++ "fn f(e: E) { match e { .D => {} } }", "no_such_member" },
+        .{ src ++ "fn f(p: P) { let .A = p; }", "no_such_member" },
+    };
+    try each(.rust2024, &both);
+    const small = "enum E { A, B } ";
+    try each(.rust2015, &.{
+        .{ small ++ "fn f() { let e: E = .A; }", null },
+        .{ small ++ "fn f() { let e: E = .D; }", "no_such_member" },
+    });
+    try each(.blaze, &both);
+    const back = src ++ "fn f(c: bool) -> E { if c { return .A; } loop { break .B(1); } }";
+    try each(.blaze, &.{.{ back, null }});
+    try each(.rust2024, &.{.{ back, "" }});
+}

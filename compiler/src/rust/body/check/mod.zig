@@ -329,7 +329,7 @@ pub fn Context(comptime Q: type) type {
                     return v;
                 },
                 .struct_ => |x| return record(c, e, x, expected),
-                .path => |p| return calls.path(c, e, p),
+                .path => |p| return if (p.base == .expected) omitted.value(c, e, p.rest, expected) else calls.path(c, e, p),
                 .call => |x| return calls.call(c, e, x, expected),
                 .method => |x| return calls.method(c, e, x, expected),
                 .cast => |x| {
@@ -486,6 +486,8 @@ pub fn project(c: anytype, e: E, v: T, name: ids.Symbol) !?T {
     return try fieldType(c, fs[i], adt.args);
 }
 
+const omitted = @import("../../ext/safe/expected.zig");
+
 fn record(c: anytype, e: E, x: @FieldType(h.Node, "struct_"), expected: ?T) anyerror!T {
     if (comptime !@hasDecl(@TypeOf(c.q.*), "name")) return error.RecordFacts;
     const path = x.path;
@@ -504,6 +506,10 @@ fn record(c: anytype, e: E, x: @FieldType(h.Node, "struct_"), expected: ?T) anye
         },
         .lang => |item| switch (item) {
             inline else => |l| c.q.lang(l) orelse return error.MissingLangItem,
+        },
+        .expected => blk: {
+            fixed = try omitted.adt(c, c.b.expr_origins[@backingInt(e)], path.rest, expected);
+            break :blk c.ts.get(fixed.?).adt.def;
         },
         else => return error.RecordQualification,
     };
