@@ -43,3 +43,10 @@ pub fn reads(_: TokenStream) -> TokenStream {
 
 #[proc_macro]
 pub fn crash(_: TokenStream) -> TokenStream { std::process::abort() }
+
+/// Adds `struct ARGS;` after the item, or nothing without arguments.
+#[proc_macro_attribute]
+pub fn beside(args: TokenStream, item: TokenStream) -> TokenStream {
+    if args.is_empty() { return item; }
+    item.into_iter().chain(unit(&args.to_string())).collect()
+}
