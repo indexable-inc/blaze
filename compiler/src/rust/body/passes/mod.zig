@@ -116,7 +116,7 @@ fn safety(a: A, ts: ty.Types, q: anytype, b: *const hir.Body, t: *const typed.Ty
             !(v.use == .write and n == .field))
             return .{ .code = .needs_unsafe, .origin = b.expr_origins[i] };
         switch (n) {
-            .lit, .path, .local, .continue_, .const_block, .offset_of => {},
+            .lit, .path, .local, .continue_, .const_block, .offset_of, .zero_sized => {},
             .block => |x| {
                 const inner: Visit = .{ .e = v.e, .grant = if (x.is_unsafe) v.grant.with(x.grant) else v.grant };
                 if (inner.grant == hazard.Set.all) continue;
@@ -141,10 +141,18 @@ fn safety(a: A, ts: ty.Types, q: anytype, b: *const hir.Body, t: *const typed.Ty
                 try v.push(a, &stack, x.lhs);
                 try v.push(a, &stack, x.rhs);
             },
-            inline .unary, .cast, .field, .let_, .repeat => |x| try v.push(a, &stack, x.value),
+            inline .unary, .cast, .field, .downcast, .let_, .repeat => |x| try v.push(a, &stack, x.value),
             .index => |x| {
                 try v.push(a, &stack, x.value);
                 try v.push(a, &stack, x.index);
+            },
+            .member => |x| {
+                try v.push(a, &stack, x.value);
+                try v.push(a, &stack, x.member);
+            },
+            .inline_for => |x| {
+                try v.push(a, &stack, x.domain);
+                try v.push(a, &stack, x.body);
             },
             .call => |x| {
                 try v.push(a, &stack, x.callee);
@@ -190,7 +198,7 @@ fn constCall(c: anytype, resolution: typed.Resolution) !bool {
     const condition: ty.Constness = if (c.q.kind(c.b.owner) == .fn_ or c.q.kind(c.b.owner) == .assoc_fn) .maybe else .const_;
     const env = try @import("../check/calls.zig").environment(c);
     var solver = @import("../../types/solve/root.zig").Solver(@TypeOf(c.q)).init(c.q, &c.table, c.cache, env);
-    const rule = @import("../../types/solve/builtin.zig").constItem;
+    const rule = @import("../../types/solve/root.zig").constItem;
     return switch ((try rule(&solver, item.def, item.args, condition, ty.Term.err)).status) {
         .yes => true,
         .no => false,
@@ -277,7 +285,9 @@ pub fn checked(c: anytype, t: *const typed.Typed) !?Fault {
         if (c.edition == .blaze) if (try @import("../../ext/safe/arms.zig").check(ts, q, b, t)) |fault| return fault;
     }
     const const_body = if (sig) |s| s.constness == .const_ else owner == .const_ or owner == .assoc_const or owner == .anon_const or owner == .static;
-    if (const_body) {
+    // The attribute marks a body the const evaluator replaces.
+    const replaced = if (comptime @hasDecl(@TypeOf(q.*), "attrs")) @import("../../items/data.zig").hasAttribute(q, b.owner, "rustc_do_not_const_check") else false;
+    if (const_body and !replaced) {
         if (try constness(c, t)) |fault| return fault;
     }
     return privacy(ts, q, b, t);
@@ -296,7 +306,7 @@ test "rust.body call safety, constness and visibility use different facts" {
         sigs: [2]query.Signature,
         public: bool = true,
 
-        fn kind(_: *@This(), _: ids.Def) @import("../../names/defs.zig").Kind {
+        pub fn kind(_: *@This(), _: ids.Def) @import("../../names/defs.zig").Kind {
             return .fn_;
         }
 

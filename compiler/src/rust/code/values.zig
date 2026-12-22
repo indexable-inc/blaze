@@ -11,6 +11,7 @@ const places = @import("places.zig");
 const slices = @import("slices.zig");
 const floats = @import("floats.zig");
 const arrays = @import("arrays.zig");
+const layout = @import("../layout/mod.zig");
 pub const Pair = @import("wide.zig").Pair;
 const C = lower.Context;
 const V = ssa.ValueId;
@@ -30,7 +31,7 @@ pub fn classify(ts: ty.Types, table: ?*const records.Table, t: ty.Ty) !Class {
         },
         .tuple => {
             if (t == ty.Ty.unit) return .none;
-            return if (registerTuple(ts, t)) .pair else .memory;
+            return if (registerTuple(ts, table, t)) .pair else .memory;
         },
         .adt => {
             const rec = try records.lookup(table, t);
@@ -41,7 +42,7 @@ pub fn classify(ts: ty.Types, table: ?*const records.Table, t: ty.Ty) !Class {
         },
         else => {},
     }
-    if (slices.fat(ts, t) or lower.wide(t)) return .pair;
+    if (slices.fat(ts, table, t) or lower.wide(t)) return .pair;
     _ = try places.width(ts, t, table);
     return .word;
 }
@@ -54,14 +55,20 @@ pub fn inMemory(ts: ty.Types, table: ?*const records.Table, t: ty.Ty) !bool {
 }
 
 /// Two integers or thin pointers, or the result of a checked wide operation.
-pub fn registerTuple(ts: ty.Types, t: ty.Ty) bool {
+pub fn registerTuple(ts: ty.Types, table: ?*const records.Table, t: ty.Ty) bool {
     const fields = ts.items(ts.get(t).tuple.elems);
     if (fields.len != 2) return false;
     if (lower.wide(fields[0].term())) return fields[1].term() == ty.Ty.bool;
-    return registerField(ts, fields[0].term()) and registerField(ts, fields[1].term());
+    for (fields) |field| {
+        const elem = field.term();
+        if (places.pointer(ts, elem)) places.thinWith(ts, elem, table) catch return false;
+        if (!registerField(ts, elem, 8)) return false;
+    }
+    return true;
 }
-pub fn registerField(ts: ty.Types, t: ty.Ty) bool {
-    if (places.pointer(ts, t)) return !slices.fat(ts, t);
+/// A pointer that takes 8 bytes has no metadata.
+pub fn registerField(ts: ty.Types, t: ty.Ty, size: u64) bool {
+    if (places.pointer(ts, t)) return size == 8;
     return if (lower.Integer.of(ts, t)) |_| true else |_| false;
 }
 fn threeWords(ts: ty.Types, t: ty.Ty) bool {
@@ -75,11 +82,7 @@ pub fn read(c: *C, op: g.Operand) !Value {
         if (op == .constant and op.constant.value != .zero_sized) return error.GapConstant;
         return .none;
     }
-    const composite = switch (c.ts.tag(t)) {
-        .adt, .tuple, .array => true,
-        else => false,
-    };
-    if (!composite) {
+    if (!composite(c.ts, t)) {
         if (class == .word) return .{ .word = try c.operand(op) };
         if (lower.wide(t)) return .{ .pair = try c.pair(op) };
         if (op == .constant) return .{ .pair = try lower.constants.literalSlice(c, op.constant) };
@@ -96,7 +99,18 @@ pub fn read(c: *C, op: g.Operand) !Value {
     return if (class == .word) .{ .word = lo } else .{ .pair = .{ .lo = lo, .hi = try c.read(s.id + 1) } };
 }
 
+fn composite(ts: ty.Types, t: ty.Ty) bool {
+    return switch (ts.tag(t)) {
+        .adt, .tuple, .array => true,
+        else => false,
+    };
+}
+
 fn load(c: *C, t: ty.Ty, base: V) !Value {
+    if (!composite(c.ts, t)) {
+        if (slices.fat(c.ts, c.records, t) or lower.wide(t)) return .{ .pair = .{ .lo = try c.b.load64(base, 0), .hi = try c.b.load64(base, 8) } };
+        return .{ .word = try (try places.Home.init(c, t, base, 0)).load(c.b) };
+    }
     if (c.ts.tag(t) == .tuple) {
         const info = (try records.lookup(c.records, t)).info;
         const fields = c.ts.items(c.ts.get(t).tuple.elems);
@@ -185,7 +199,41 @@ pub fn aggregate(c: *C, dest: places.Slot, ops: []const g.Operand, fields: []con
     for (held, fields, offsets) |v, t, off| try store(c, t, base, off, v);
 }
 
-pub fn reserve(c: *C, info: @import("../layout/mod.zig").Layout) !V {
+pub fn layoutOf(ts: ty.Types, table: ?*const records.Table, t: ty.Ty) !layout.Layout {
+    return switch (ts.tag(t)) {
+        .fn_def => .{},
+        .array => arrays.shape(ts, t),
+        .adt => (try records.lookup(table, t)).info,
+        .tuple => if (t == ty.Ty.unit) .{} else (try records.lookup(table, t)).info,
+        else => if (slices.fat(ts, table, t)) .{ .size = 16, .alignment = 8 } else if (lower.wide(t)) layout.primitive(.u128) else blk: {
+            const n = try places.width(ts, t, table);
+            break :blk .{ .size = n, .alignment = n };
+        },
+    };
+}
+
+/// Read one type's bytes as another type of the same size.
+pub fn transmute(c: *C, dest: places.Slot, op: g.Operand) !void {
+    const t = try c.operandType(op);
+    const from = try layoutOf(c.ts, c.records, t);
+    const to = try layoutOf(c.ts, c.records, dest.t);
+    if (from.size != to.size) return error.InvalidTransmuteSize;
+    const value = try read(c, op);
+    const class = try classify(c.ts, c.records, dest.t);
+    if (class == .none or value == .none) return;
+    if (!composite(c.ts, t) and !composite(c.ts, dest.t) and value == class) return switch (value) {
+        .word => |v| dest.put(c, try floats.bits(c.b, v, floats.kind(dest.t) orelse .u64)),
+        else => put(c, dest, value),
+    };
+    const base = if (value == .memory) value.memory else blk: {
+        const temp = try reserve(c, .{ .size = from.size, .alignment = @max(from.alignment, to.alignment) });
+        try store(c, t, temp, 0, value);
+        break :blk temp;
+    };
+    try put(c, dest, if (class == .memory) .{ .memory = base } else try load(c, dest.t, base));
+}
+
+pub fn reserve(c: *C, info: layout.Layout) !V {
     if (info.metadata != .none) return error.GapUnsizedLocal;
     if (info.size > std.math.maxInt(u24)) return error.FrameTooLarge;
     if (info.alignment > 16) return error.GapStackAlignment;
@@ -197,6 +245,7 @@ test "rust.code aggregates of every layout" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
     const traits = "#[lang=\"copy\"] trait Duplicable {} #[lang=\"drop\"] trait Dispose {} #[lang=\"panic_bounds_check\"] fn bounds(i:usize,n:usize)->!{loop{}} ";
+    const turn = "#[rustc_intrinsic] unsafe fn transmute<T,U>(x:T)->U; unsafe fn turn<T,U>(x:T)->U{unsafe{transmute(x)}} ";
     const shape = "enum Shape{Dot,Rect(i32,i32,bool),Ball{r:u64}} ";
     const area_fn = "fn area(s:&Shape)->i32{match s{Shape::Dot=>1,Shape::Rect(w,h,b)=>if *b {*w * *h} else {0},Shape::Ball{r}=>*r as i32}} ";
     var failed: usize = 0;
@@ -245,6 +294,26 @@ test "rust.code aggregates of every layout" {
         "enum Never{} enum R{Good(i32),Bad(Never)} fn get(r:R)->i32{match r{R::Good(n)=>n,R::Bad(_)=>1}} fn f()->i32{get(R::Good(37))}",
         "enum U{A(()),B} fn get(u:U)->i32{match u{U::A(_)=>30,U::B=>7}} fn f()->i32{get(U::A(()))+get(U::B)}",
         "enum L{A([i32;3],u8),B(i64)} fn get(l:&L,i:usize)->i32{match l{L::A(a,_)=>a[i],L::B(_)=>0}} fn f()->i32{get(&L::A([1,37,3],2),1)+get(&L::B(5),0)}",
+        // Only the pointer, or only the outer record, names the inner type.
+        "struct In{a:u64,b:u32,c:i32} struct Out{n:u8,i:In} fn pass(o:&Out)->&Out{o} fn get(o:&Out)->i32{o.i.c} fn make(c:i32)->Out{Out{n:1,i:In{a:2,b:3,c}}} fn f()->i32{let mut a=make(1); a=make(37); get(pass(&a))}",
+        "struct In{a:u64,c:i32} impl In{fn get(&self)->i32{self.c} fn set(&mut self,c:i32){self.c=c;}} struct Out{n:u64,i:In} fn go(o:&mut Out)->i32{o.i.set(37); o.i.get()} fn f()->i32{let mut o=Out{n:1,i:In{a:2,c:3}}; go(&mut o)}",
+        turn ++ "struct A{x:u32,y:u32,z:u32} struct B{b:[u8;12]} fn f()->i32{let b:B=unsafe{turn(A{x:1,y:37,z:3})}; b.b[4] as i32}",
+        turn ++ "struct A{x:u32,y:i32} fn f()->i32{let n:u64=unsafe{turn(A{x:1,y:37})}; let a:A=unsafe{turn(n)}; a.y+(n as i32)-1}",
+        turn ++ "struct A{a:u64,b:u64} fn f()->i32{let n:u128=unsafe{turn(A{a:30,b:7})}; let a:A=unsafe{turn(n)}; (a.a+a.b) as i32}",
+        turn ++ "enum M{N,S(fn()->i32)} fn x()->i32{37} fn f()->i32{let p:fn()->i32=x; let m:M=unsafe{turn(p)}; match m{M::N=>1,M::S(p)=>p()}}",
+        turn ++ "fn f()->i32{let c:char=unsafe{turn(37u32)}; let b:bool=unsafe{turn(1u8)}; if b {c as i32} else {0}}",
+        "fn stop()->!{loop{}} fn get(b:bool)->i32{if b {37} else {stop()}} fn f()->i32{get(true)}",
+        "enum M{N,S((i32,u8))} fn stop()->!{loop{}} fn get(m:M)->(i32,u8){match m{M::S(t)=>t,M::N=>stop()}} fn f()->i32{get(M::S((37,1))).0}",
+        turn ++ "struct W{n:u32,s:[i32]} fn wide(a:&[i32;3])->&W{unsafe{turn((a,2usize))}} fn last(w:&W)->i32{match &w.s {[_,x]=>*x,_=>0}} fn f()->i32{last(wide(&[1,2,37]))}",
+        turn ++ "struct W{n:i32,s:[i32]} fn n(w:&W)->&i32{&w.n} fn f()->i32{let a=[37,2,3]; let w:&W=unsafe{turn((&a,2usize))}; *n(w)}",
+        turn ++ "struct W{s:[i32]} struct H<'a>(&'a W); fn get(h:H)->i32{match &h.0.s {[_,x]=>*x,_=>0}} fn f()->i32{let a=[1,37]; let s:&[i32]=&a; get(H(unsafe{&*(s as *const [i32] as *const W)}))}",
+        turn ++ "struct W{n:u32,s:[i32]} struct H<'a>{x:u64,y:u64,w:&'a W} fn len(w:&W)->i32{match &w.s {[_,_,x]=>*x,_=>0}} fn f()->i32{let a=[1,2,3,37]; let w:&W=unsafe{turn((&a,3usize))}; let h=H{x:1,y:2,w}; len(h.w)}",
+        "enum E{A=5,B=-3,C,D=300} fn n(e:E)->i32{match e{E::A=>1,E::B=>6,E::C=>10,E::D=>20}} fn f()->i32{n(E::A)+n(E::B)+n(E::C)+n(E::D)}",
+        "#[repr(i8)] enum E{A=-1,B=-128,C=127} fn n(e:&E)->i32{match e{E::A=>30,E::B=>5,E::C=>2}} fn f()->i32{n(&E::A)+n(&E::B)+n(&E::C)}",
+        "#[repr(u8)] enum E{A(i32)=200,B{x:i32,y:i32}=7,C} fn n(e:E)->i32{match e{E::A(x)=>x,E::B{x,y}=>x-y,E::C=>4}} fn f()->i32{n(E::A(30))+n(E::B{x:5,y:2})+n(E::C)}",
+        "const K:isize=30; enum E{A=K+1,B} enum One{A=9} fn n(e:E)->i32{match e{E::A=>1,E::B=>36}} fn o(e:One)->i32{match e{One::A=>0}} fn f()->i32{n(E::A)+n(E::B)+o(One::A)}",
+        "#[repr(i8)] enum E{A=-1,B=127} enum F{A=300,B} fn f()->i32{(E::A as i32)+(E::B as i32)+(F::B as i32)-390}",
+        "#[rustc_intrinsic] const fn discriminant_value<T>(x:&T)->isize; enum E{A=-5,B=42} fn v(e:&E)->isize{discriminant_value(e)} fn f()->i32{(v(&E::A)+v(&E::B)) as i32}",
         "enum One{A} fn get(o:&One)->i32{match o{One::A=>37}} fn f()->i32{get(&One::A)}",
         "fn pick(t:&mut (u8,i32))->&mut i32{&mut t.1} fn f()->i32{let mut t=(1u8,3); *pick(&mut t)=37; t.1}",
         "fn put(n:&mut i32){*n=37;} fn f()->i32{let mut t=(1u8,3); put(&mut t.1); t.1}",

@@ -84,6 +84,8 @@ pub const CompiledModule = struct {
     fn_frame_sizes: std.ArrayListUnmanaged(u32) = .empty,
     globals: []const u8 = &.{},
     globals_alignment: u32 = 1,
+    /// Sorted by slot. `image` counts bytes from the first instruction.
+    data_pointers: []const common.DataPointer = &.{},
 
     /// Patch sites for `.global_addr` (4 reserved instruction words each).
     global_patches: std.ArrayListUnmanaged(GlobalPatch) = .empty,
@@ -97,6 +99,7 @@ pub const CompiledModule = struct {
 
     pub fn deinit(self: *CompiledModule, allocator: Allocator) void {
         allocator.free(self.globals);
+        allocator.free(self.data_pointers);
         self.words.deinit(allocator);
         self.fn_byte_offsets.deinit(allocator);
         self.fn_frame_sizes.deinit(allocator);
