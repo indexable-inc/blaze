@@ -170,6 +170,7 @@ const Cycle = enum { fails, passes, holds };
 const Frame = struct { key: Term, cycle: Cycle };
 /// A goal that holds if the goal at `low` of the stack does, which is not proved to the end yet.
 const Held = struct { low: usize, regional: bool, reads: bool };
+const Trial = struct { value: Term, turns: u128, regional: bool };
 const settled = std.math.maxInt(usize);
 const Canonical = struct {
     ts: ty.Types,
@@ -234,10 +235,13 @@ pub fn Solver(comptime Q: type) type {
         goal_limit: usize = 8192,
         remaining: usize = 0,
         cycles: usize = 0,
-        /// The outermost open goal that a cycle came back to without proving anything.
-        blind: usize = settled,
         /// The lowest goal of the stack that the proofs since the last goal began rest on.
         low: usize = settled,
+        /// The goals of the stack that the cycles which proved nothing came back to, a bit for each.
+        turns: u128 = 0,
+        /// What an alias is while the goals at `turns` are open. Bounds on many aliases ask for each alias's value
+        /// inside every other's, so without these the work is the number of orders to ask them in.
+        trials: std.array_hash_map.Auto(Term, Trial) = .empty,
         /// Without these, types that hold each other are proved again on every path between them.
         held: std.array_hash_map.Auto(Term, Held) = .empty,
         closure_reads: usize = 0,
@@ -339,6 +343,7 @@ pub fn Solver(comptime Q: type) type {
                 s.remaining = s.goal_limit;
                 s.table.newSearch();
                 s.low = settled;
+                s.turns = 0;
             }
             // Each condition of an adapter asks for the inner iterator's item again: without this, the
             // work doubles or worse with every adapter.
@@ -413,7 +418,7 @@ pub fn Solver(comptime Q: type) type {
                         s.low = @min(s.low, i);
                         return yes;
                     }
-                    s.blind = @min(s.blind, i);
+                    s.turns |= bit(i);
                     return ambiguous;
                 }
                 guarded = guarded or above.cycle == .holds;
@@ -431,9 +436,10 @@ pub fn Solver(comptime Q: type) type {
             const below = s.low;
             s.low = settled;
             defer s.low = @min(s.low, below);
-            const unknown = s.blind;
-            s.blind = settled;
-            defer s.blind = @min(s.blind, unknown);
+            const others = s.turns;
+            s.turns = 0;
+            defer s.turns |= others;
+            defer if (s.trials.count() != 0) s.finish(place);
             const inside = s.held.count();
             errdefer s.held.shrinkRetainingCapacity(inside);
             defer if (place == 0) s.held.clearAndFree(s.table.a);
@@ -471,16 +477,11 @@ pub fn Solver(comptime Q: type) type {
             const independent = reads == s.closure_reads;
             // The cache has no room for a debt, so a proof that owes one runs again.
             const indebted = s.table.owed.items.len != snap.owed;
-            // A cycle that ends at this goal or below it leaves nothing open, so a no is final. A yes is that only
-            // where no goal below went without an answer: it can have one where it is asked for next.
-            if (s.low >= place and switch (result.status) {
-                .yes => s.blind == settled,
-                .no => s.blind >= place,
-                .ambiguous, .overflow => false,
-            }) {
-                s.blind = settled;
-                s.cycles = before;
-            }
+            // An answer may be kept only if it needs no goal that is still open above this one. `low` and `turns` name
+            // every goal that something below came back to: `low` where the cycle proved it, `turns` where it did not.
+            // If none is above this goal, then neither a yes nor a no can change with who asks: asked alone, the same
+            // cycles end at the same goals. What was asked on the way is not closed by this, and has its own test here.
+            const closed = s.low >= place and s.turns & (bit(place) - 1) == 0;
             if (result.status != .yes) {
                 s.held.shrinkRetainingCapacity(inside);
                 // The next goal at this depth is another one.
@@ -504,6 +505,12 @@ pub fn Solver(comptime Q: type) type {
                     if (!kept.found_existing) kept.value_ptr.* = .{ .low = s.low, .regional = regional, .reads = !independent };
                 }
             }
+            s.turns &= ~bit(place);
+            // Without an answer nothing is kept: a coinductive goal above may still give one.
+            if (closed) switch (result.status) {
+                .yes, .no => s.cycles = before,
+                .ambiguous, .overflow => {},
+            };
             if (independent and !indebted and result.status == .yes) {
                 // Only the fixed point at the root can publish provisional successes.
                 if (global and (before == s.cycles or s.depth == 1)) s.cache.slot(k).store(if (regional) k | regional_bit else k, .monotonic);
@@ -552,6 +559,19 @@ pub fn Solver(comptime Q: type) type {
             var opened: Opened = .{ .table = s.table };
             defer opened.ids.deinit(s.ts.allocator());
             return eq(s.table, g, try opened.visit(found));
+        }
+        fn bit(place: usize) u128 {
+            comptime std.debug.assert(@typeInfo(@FieldType(Self, "stack")).array.len <= @bitSizeOf(@FieldType(Self, "turns")));
+            return @as(u128, 1) << @intCast(place);
+        }
+        /// What was found while the goal at `place` was open says nothing after it.
+        fn finish(s: *Self, place: usize) void {
+            if (place == 0) return s.trials.clearAndFree(s.table.a);
+            var i = s.trials.count();
+            while (i > 0) {
+                i -= 1;
+                if (s.trials.values()[i].turns & bit(place) != 0) s.trials.swapRemoveAt(i);
+            }
         }
         /// Who asks for an associated type's value brings a new variable for it each time.
         fn answerKey(s: *Self, g: Term) !Term {
@@ -881,9 +901,23 @@ pub fn Solver(comptime Q: type) type {
                 t.* = hit.value;
                 return yes;
             };
+            const original = t.*;
+            if (closed) if (s.trials.get(original)) |known| {
+                s.cycles +%= 1;
+                s.turns |= known.turns;
+                s.regional = s.regional or (known.regional and known.value != original);
+                t.* = known.value;
+                return yes;
+            };
             const outside = s.regional;
             s.regional = false;
             defer s.regional = s.regional or outside;
+            const below = s.low;
+            s.low = settled;
+            defer s.low = @min(s.low, below);
+            const others = s.turns;
+            s.turns = 0;
+            defer s.turns |= others;
             const reads = s.closure_reads;
             const cycles = s.cycles;
             if (@import("builtin").is_test) _ = s.cache.normalizations.fetchAdd(1, .monotonic);
@@ -913,6 +947,15 @@ pub fn Solver(comptime Q: type) type {
                     switch (a.kind) {
                         .free => try s.table.bind(o.target, try s.asCompared(try fold.subst(s.ts, try s.q.typeOf(a.def), a.args))),
                         .projection => {
+                            // Alone, it has one answer for all that name it: a goal which found it must not see it open again.
+                            if (closed and o.alias != original and !s.ts.flags(o.alias).has_infer) {
+                                var alone = o.alias;
+                                const r = try s.normalize(&alone);
+                                if (r.status != .yes) return r;
+                                try s.table.bind(o.target, alone);
+                                if (alone != o.alias) rewritten = true;
+                                continue;
+                            }
                             const r = try s.prove(try s.ts.make(.{ .is_projection = .{ .regions = 0, .def = a.def, .args = a.args, .term = .of(.ty, o.target) } }));
                             // The rollback below ends this goal's variables; a caller may not see them.
                             if (r.status != .yes) return .{ .status = r.status, .failed = if (r.failed) |f| (if (f.isLocal()) t.* else try held.release(s.ts, f)) else null };
@@ -935,7 +978,11 @@ pub fn Solver(comptime Q: type) type {
                     value = try held.release(s.ts, value);
                     const independent = closed and !value.isLocal() and reads == s.closure_reads and s.table.owed.items.len == snap.owed;
                     retain_bindings = !independent;
-                    if (independent and cycles == s.cycles) slot.put(if (s.regional) k | regional_bit else k, value);
+                    if (independent) if (cycles == s.cycles) {
+                        slot.put(if (s.regional) k | regional_bit else k, value);
+                    } else if (s.turns != 0 and s.low == settled) {
+                        try s.trials.put(s.table.a, original, .{ .value = value, .turns = s.turns, .regional = s.regional });
+                    };
                     if (value == t.*) s.regional = false;
                     t.* = value;
                     return yes;

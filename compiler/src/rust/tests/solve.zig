@@ -101,6 +101,12 @@ pub fn goals(source: []const u8) !usize {
     return if (out.code == null) out.goals else error.Refused;
 }
 
+/// How many types with aliases the body normalizes that no cache has.
+fn normalizations(source: []const u8) !usize {
+    const out = try told(run(.body, .{}, source));
+    return if (out.code == null) out.normalized else error.Refused;
+}
+
 /// The reason the first item is refused by its own checks, not its body's.
 pub fn items(source: []const u8) !?[]const u8 {
     return told(run(.coherence, .{}, source));
@@ -116,7 +122,7 @@ pub fn tries(source: []const u8) !usize {
     return if (out.code == null) out.tries else error.Refused;
 }
 
-fn run(comptime what: enum { body, flow, coherence }, in: In, source: []const u8) !(if (what == .coherence) ?[]const u8 else struct { code: ?typed.Code, outlives: usize, goals: usize, tries: usize, accepted: bool }) {
+fn run(comptime what: enum { body, flow, coherence }, in: In, source: []const u8) !(if (what == .coherence) ?[]const u8 else struct { code: ?typed.Code, outlives: usize, goals: usize, tries: usize, accepted: bool, normalized: usize }) {
     said.clearRetainingCapacity();
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
@@ -186,7 +192,7 @@ fn run(comptime what: enum { body, flow, coherence }, in: In, source: []const u8
         .result => {},
     };
     return .{ .accepted = accepted, .code = if (out.faults.len == 0) null else out.faults[0].code, .outlives = outlives, .goals = goals_owed, .tries = answers.settled.load(.monotonic) };
-}
+    return .{ .accepted = accepted, .code = if (out.faults.len == 0) null else out.faults[0].code, .outlives = outlives, .goals = goals_owed, .normalized = answers.normalizations.load(.monotonic), .normalized = answers.normalizations.load(.monotonic) };
 
 test "rust.types.solve overlap depends on whether downstream impls are possible" {
     const decl = " #[lang=\"sized\"] trait S{} trait A{} trait B{} struct V<T>(T); impl<T:A>B for T{} ";
@@ -679,6 +685,19 @@ test "rust.body inference learns from every goal that has one answer" {
     // One of the impls says something else, so the receiver stays unknown.
     table.row("fn f(v:Vec<Flow<u8,u8>>)->(Option<u8>,u8){let u=blank(); let b=odd(v,&u).stop(); (b,u)}", error.InferredMethodReceiver);
     try table.end();
+}
+
+test "rust.body bounds whose subjects are each other's associated types are not asked about in every order" {
+    // Whether `<T as M>::O` is some other type leads through every such bound back to itself.
+    const decl =
+        \\ #[lang="sized"] trait Sized{} #[lang="copy"] trait Copy{} trait From<T>{fn from(t:T)->Self;} trait M<R=Self>{type O;} trait P{type O;}
+        \\ trait Int:Copy+From<bool>{fn or(self,o:Self)->Self; fn cut<R>(self,r:R)->Self where Self:Cut<R>;} trait Cut<R>{}
+        \\ trait S:Int+Cut<u8>+Cut<u16>+M<Self,O=Self>+P<O=Self>{} trait U:Int+Cut<u8>+Cut<u16>+M<Self,O:S>+P<O:S>{}
+    ;
+    const asked = try normalizations("fn f<A:U+From<B>,B:U+From<C>,C:U>(b:B,c:C)->A{A::from(b).or(A::from(B::from(c))).or(A::from(b.cut(1u8))).cut(2u16)}" ++ decl);
+    // 1,503 when this was written.
+    if (asked > 3_000) std.debug.print("{d} normalizations\n", .{asked});
+    try std.testing.expect(asked <= 3_000);
 }
 
 test "rust.body an impl in a crate that uses this one settles nothing here" {
