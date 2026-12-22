@@ -1,4 +1,5 @@
 const std = @import("std");
+const IdMap = @import("../map.zig").Map;
 const hir = @import("../body/hir.zig");
 const typed = @import("../body/typed.zig");
 const ty = @import("../types/ty.zig");
@@ -163,8 +164,8 @@ test {
 const Reveal = struct {
     a: std.mem.Allocator,
     ts: ty.Types,
-    defs: std.AutoHashMapUnmanaged(ids.Def, ty.Ty) = .empty,
-    cache: std.AutoHashMapUnmanaged(ty.Ty, ty.Ty) = .empty,
+    defs: IdMap(ids.Def, ty.Ty) = .empty,
+    cache: IdMap(ty.Ty, ty.Ty) = .empty,
     depth: usize = 0,
 
     pub fn visit(w: *Reveal, t: ty.Ty) anyerror!ty.Ty {

@@ -1,6 +1,7 @@
 //! A closure body takes its environment before the user parameters. Capture
 //! paths identify fields in that environment even when a binding is shadowed.
 const std = @import("std");
+const IdMap = @import("../../map.zig").Map;
 const hir = @import("../../body/hir.zig");
 const typed = @import("../../body/typed.zig");
 const g = @import("../graph.zig");
@@ -9,7 +10,7 @@ const ids = @import("../../ids.zig");
 const Facts = @import("facts.zig").Facts;
 const T = ty.Ty;
 const Key = struct { local: hir.Local, field: ?u32 };
-const Index = std.AutoHashMapUnmanaged(Key, u32);
+const Index = IdMap(Key, u32);
 pub const Environment = struct {
     record: *const typed.Closure,
     ty: T,

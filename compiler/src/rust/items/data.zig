@@ -1,4 +1,5 @@
 const std = @import("std");
+const ids = @import("../ids.zig");
 const Def = @import("../ids.zig").Def;
 const defs = @import("../names/defs.zig");
 const Tokens = @import("../syntax/tokens.zig").Tokens;
@@ -136,7 +137,7 @@ pub fn adt(q: anytype, d: Def) Error!Adt {
 }
 
 const Attribute = struct {
-    name: []const u8,
+    name: ids.Symbol,
     tokens: *const Tokens,
     at: usize,
     end: usize,
@@ -150,15 +151,15 @@ const Attribute = struct {
         if (path.segments.len != 1 or path.global != .no) return null;
         const token = t.token(t.list(path.segments)[0]);
         return .{
-            .name = q.text(src.tokens.text[@backingInt(token)]),
+            .name = src.tokens.text[@backingInt(token)],
             .tokens = &src.tokens,
             .at = @backingInt(a.args.start),
             .end = @backingInt(a.args.end),
         };
     }
 
-    fn is(self: Attribute, name: []const u8) bool {
-        return std.mem.eql(u8, self.name, name);
+    fn is(self: Attribute, comptime name: []const u8) bool {
+        return self.name == @import("../symbols.zig").known(name);
     }
 
     fn eat(self: *Attribute, tag: Tag) bool {
@@ -299,7 +300,7 @@ pub fn impl(q: anytype, d: Def) Error!query.Impl {
     return out;
 }
 
-pub fn hasAttribute(q: anytype, d: Def, name: []const u8) bool {
+pub fn hasAttribute(q: anytype, d: Def, comptime name: []const u8) bool {
     for (q.attrs(d)) |p| {
         const attr = Attribute.get(q, d, p) orelse continue;
         if (attr.is(name)) return true;

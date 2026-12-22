@@ -1,5 +1,6 @@
 //! Resolve each concrete nominal type once, before emitting storage edges.
 const std = @import("std");
+const IdMap = @import("../../map.zig").Map;
 const types = @import("../../types/mod.zig");
 const ty = @import("../../types/ty.zig");
 const typed = @import("../../body/typed.zig");
@@ -10,13 +11,13 @@ const linear = @import("../../ext/effects/linear.zig");
 pub const Behavior = enum { copy, move, drop };
 pub const Variant = struct { def: ids.Def, tag: ?ty.Ty, elems: ty.List };
 const Constructor = struct { index: u32, count: usize, owner: ids.Def };
-pub const Destructors = std.AutoHashMapUnmanaged(ty.Ty, void);
+pub const Destructors = IdMap(ty.Ty, void);
 pub const Facts = struct {
     pub const Linear = linear.Facts;
     cache: ?*types.solve.Cache = null,
     destructors: Destructors = .empty,
     deref: [2]?ids.Def = .{ null, null },
-    projected: std.AutoHashMapUnmanaged(ids.Def, ty.Mutability) = .empty,
+    projected: IdMap(ids.Def, ty.Mutability) = .empty,
     context: ?ty.Ty = null,
     generator: bool = false,
     /// See `check/loans.zig`.
@@ -28,20 +29,20 @@ pub const Facts = struct {
     formats: @import("format.zig").Plans = .{},
     linear: linear.Facts = .{},
     /// By expression: the constant for each field that `..` can fill.
-    defaults: std.AutoHashMapUnmanaged(usize, []const ?g.Operand) = .empty,
-    constructors: std.AutoHashMapUnmanaged(ids.Def, Constructor) = .empty,
-    field_index: std.AutoHashMapUnmanaged(struct { def: ids.Def, name: ids.Symbol }, u32) = .empty,
+    defaults: IdMap(usize, []const ?g.Operand) = .empty,
+    constructors: IdMap(ids.Def, Constructor) = .empty,
+    field_index: IdMap(struct { def: ids.Def, name: ids.Symbol }, u32) = .empty,
     /// The type of an enum's discriminant, for each enum matched or cast.
-    tags: std.AutoHashMapUnmanaged(ty.Ty, ty.Ty) = .empty,
-    variants: std.AutoHashMapUnmanaged(struct { t: ty.Ty, index: u32 }, Variant) = .empty,
-    drop_fields: std.AutoHashMapUnmanaged(ty.Ty, ty.List) = .empty,
-    behavior: std.AutoHashMapUnmanaged(ty.Ty, Behavior) = .empty,
-    statics: std.AutoHashMapUnmanaged(ids.Def, ty.Mutability) = .empty,
-    constants: std.AutoHashMapUnmanaged(ids.Def, void) = .empty,
+    tags: IdMap(ty.Ty, ty.Ty) = .empty,
+    variants: IdMap(struct { t: ty.Ty, index: u32 }, Variant) = .empty,
+    drop_fields: IdMap(ty.Ty, ty.List) = .empty,
+    behavior: IdMap(ty.Ty, Behavior) = .empty,
+    statics: IdMap(ids.Def, ty.Mutability) = .empty,
+    constants: IdMap(ids.Def, void) = .empty,
     /// The body's own generic arguments, which a `const` block inside it shares.
     generics: ty.List = .no_args,
-    floats: std.AutoHashMapUnmanaged(ids.Symbol, []const u8) = .empty,
-    closures: std.AutoHashMapUnmanaged(ids.Def, usize) = .empty,
+    floats: IdMap(ids.Symbol, []const u8) = .empty,
+    closures: IdMap(ids.Def, usize) = .empty,
     unions: @import("../../ext/types/unions_flow.zig").Facts = .{},
     missing_index: bool = false,
     missing_copy: bool = false,
@@ -279,7 +280,7 @@ pub fn collect(a: std.mem.Allocator, ts: ty.Types, q: anytype, cache: *types.sol
         if (args.len != 2 or args[1].sort != .ty or ts.tag(args[1].term()) != .tuple) continue;
         _ = try facts.classify(&solver, args[1].term(), 0);
     }
-    var indexed: std.AutoHashMapUnmanaged(ids.Def, void) = .empty;
+    var indexed: IdMap(ids.Def, void) = .empty;
     for (h.exprs, t.expr_ty, t.resolution, 0..) |node, value, res, i| {
         if (res != .item) continue;
         if (node == .index or (node == .unary and node.unary.op == .deref)) {

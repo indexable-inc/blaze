@@ -64,7 +64,7 @@ pub fn Interner(comptime T: type, comptime known: []const []const T, comptime sh
             return self.arena.child_allocator;
         }
 
-        pub fn get(self: *const Self, id: u32) []const T {
+        pub inline fn get(self: *const Self, id: u32) []const T {
             if (id < known.len) return known[id];
             // Whoever handed over the id published the chunk and the item first.
             const words = self.chunks[id >> chunk_bits].load(.monotonic).? + (id & (chunk_words - 1));
@@ -135,13 +135,20 @@ pub fn Interner(comptime T: type, comptime known: []const []const T, comptime sh
         fn tagOf(h: u64) u32 {
             return @truncate(h >> 26);
         }
+        fn same(x: []const T, y: []const T) bool {
+            if (T != u32) return std.mem.eql(T, x, y);
+            if (x.len != y.len) return false;
+            // A few words: shorter than the call of a general comparison.
+            for (x, y) |p, q| if (p != q) return false;
+            return true;
+        }
         fn find(self: *const Self, s: *const Shard, h: u64, item: []const T) ?u32 {
             const slots = (s.table.load(.acquire) orelse return null).slots;
             var i = @as(usize, @truncate(h)) & (slots.len - 1);
             while (true) : (i = (i + 1) & (slots.len - 1)) {
                 const e: Entry = @bitCast(slots[i].load(.acquire));
                 if (e.id == empty) return null;
-                if (e.tag == tagOf(h) and std.mem.eql(T, self.get(e.id), item)) return e.id;
+                if (e.tag == tagOf(h) and same(self.get(e.id), item)) return e.id;
             }
         }
         /// Under the lock of the shard.

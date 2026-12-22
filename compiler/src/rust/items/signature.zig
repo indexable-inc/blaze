@@ -1,4 +1,5 @@
 const std = @import("std");
+const IdMap = @import("../map.zig").Map;
 const ids = @import("../ids.zig");
 const tree = @import("../syntax/tree.zig");
 const ty = @import("../types/ty.zig");
@@ -146,7 +147,7 @@ const Regions = struct {
     ambiguous: bool = false,
     seen: [16]u64 = undefined,
     used: usize = 0,
-    spill: std.AutoHashMapUnmanaged(u64, void) = .empty,
+    spill: IdMap(u64, void) = .empty,
 
     pub fn visit(self: *Regions, t: ty.Term) error{ OutOfMemory, TooDeep }!ty.Term {
         if (self.ambiguous or !self.ts.flags(t).has_region) return t;

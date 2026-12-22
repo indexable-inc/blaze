@@ -260,10 +260,18 @@ pub const Matcher = struct {
     slots: []const Slot,
     parents: []const u32,
 
-    /// Everything allocated, the captures too, is scratch of this one call.
     pub fn match(self: Matcher, a: A, input: View, first: u32, last: u32, parse: ?Parser) !?Captures {
+        var whole: Input = .{ .view = input, .first = first, .last = last };
+        return self.matchIn(a, &whole, parse);
+    }
+
+    /// Everything allocated, the captures too, is scratch of this one call. All arms of one macro
+    /// call share `whole` and its memory.
+    pub fn matchIn(self: Matcher, a: A, whole: *Input, parse: ?Parser) !?Captures {
+        const input = whole.view;
+        const first = whole.first;
+        const last = whole.last;
         if (first > last or last >= input.tokens.tags.len) return error.InvalidMatcher;
-        var projection = try Projection.init(a, input, first, last);
         const pattern = self.definition;
         const code = self.instructions;
         var events: std.ArrayList(Event) = .empty;
@@ -316,10 +324,10 @@ pub const Matcher = struct {
                 if (next.items.len != 0 or done != null) return error.Ambiguous;
                 const cap = code[state.pc].capture;
                 if (rest != null) return error.SplitFragmentStart;
-                projection.remainder = null;
-                const finish = try consume(&projection, a, cap.kind, pattern.tokens.editionAt(cap.at), input, at, last, parse) orelse return null;
+                whole.remainder = null;
+                const finish = try consume(whole, a, cap.kind, pattern.tokens.editionAt(cap.at), at, last, parse) orelse return null;
                 try next.append(a, try record(a, &events, state, at, finish));
-                rest = projection.remainder;
+                rest = whole.remainder;
                 if (rest) |suffix| {
                     if (finish >= last) return error.InvalidFragment;
                     const event = &events.items[events.items.len - 1];
@@ -456,9 +464,23 @@ pub fn literalGroup(v: View, i: u32) bool {
     return v.tokens.tags[i] == .open_none and v.mate[i] - i == 2 and isLiteral(v.tokens.tags[i + 1]);
 }
 
+/// The input of a macro call. Most arms fail before a fragment parser needs the projection, which
+/// reads all of the input.
+pub const Input = struct {
+    view: View,
+    first: u32,
+    last: u32,
+    remainder: ?Tag = null,
+    projection: ?Projection = null,
+
+    fn projected(self: *Input, a: A) !*Projection {
+        if (self.projection == null) self.projection = try .init(a, self.view, self.first, self.last);
+        return &self.projection.?;
+    }
+};
+
 const Projection = struct {
     tokens_: tokens.Tokens,
-    remainder: ?Tag = null,
     first: u32 = 0,
     forward: []const u32 = &.{},
     back: []const u32 = &.{},
@@ -513,24 +535,26 @@ const Projection = struct {
     }
 };
 
-fn consume(projection: *Projection, a: A, kind: Fragment, edition: ids.Edition, input: View, at: u32, last: u32, parse: ?Parser) !?u32 {
+fn consume(whole: *Input, a: A, kind: Fragment, edition: ids.Edition, at: u32, last: u32, parse: ?Parser) !?u32 {
+    const input = whole.view;
     if ((kind == .item or kind == .stmt) and Projection.wrapper(input, at))
-        return consumePlain(projection, a, kind, edition, input, at, last, parse);
+        return consumePlain(whole, a, kind, edition, at, last, parse);
     if (input.tokens.tags[at] == .open_none) switch (kind) {
         .literal, .vis, .path, .meta, .block, .item, .stmt => {
             const close = input.mate[at];
             if (close >= last) return null;
             if (at + 1 == close) return if (kind == .vis) close + 1 else null;
             if (!canStart(kind, input.tokens.tags[at + 1], input, at + 1, edition)) return null;
-            const end = try consumePlain(projection, a, kind, edition, input, at + 1, close, parse) orelse return null;
+            const end = try consumePlain(whole, a, kind, edition, at + 1, close, parse) orelse return null;
             return if (end == close) close + 1 else null;
         },
         else => {},
     };
-    return consumePlain(projection, a, kind, edition, input, at, last, parse);
+    return consumePlain(whole, a, kind, edition, at, last, parse);
 }
 
-fn consumePlain(projection: *Projection, a: A, kind: Fragment, edition: ids.Edition, input: View, at: u32, last: u32, parse: ?Parser) !?u32 {
+fn consumePlain(whole: *Input, a: A, kind: Fragment, edition: ids.Edition, at: u32, last: u32, parse: ?Parser) !?u32 {
+    const input = whole.view;
     const mode: entry.Entry = switch (kind) {
         .ident, .lifetime => return at + 1,
         .tt => switch (input.tokens.tags[at]) {
@@ -551,11 +575,12 @@ fn consumePlain(projection: *Projection, a: A, kind: Fragment, edition: ids.Edit
         inline else => |k| @field(entry.Entry, @tagName(k)),
     };
     const parseFragment = parse orelse return error.FragmentParserUnavailable;
+    const projection = try whole.projected(a);
     const start = if (projection.forward.len == 0) at else projection.forward[at - projection.first];
     projection.tokens_.extensions = @import("../ext/types/edition.zig").enabled(.macro_extensions, edition);
     var parsed = try parseFragment(a, &projection.tokens_, mode, start);
     defer parsed.tree.deinit(a);
-    projection.remainder = parsed.remainder;
+    whole.remainder = parsed.remainder;
     if (parsed.tree.errors.items.len != 0 or parsed.end <= start) return error.InvalidFragment;
     const end = if (projection.back.len == 0) parsed.end else if (parsed.end < projection.back.len) projection.back[parsed.end] else return error.InvalidFragment;
     if (end > last) {

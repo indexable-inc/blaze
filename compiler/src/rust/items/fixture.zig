@@ -1,5 +1,6 @@
 //! Item tests in one file without imports, expansion or cfg.
 const std = @import("std");
+const IdMap = @import("../map.zig").Map;
 const ids = @import("../ids.zig");
 const defs = @import("../names/defs.zig");
 const Symbols = @import("../symbols.zig").Symbols;
@@ -36,7 +37,7 @@ pub const Crate = struct {
     entries: std.ArrayList(Entry) = .empty,
     lang: std.ArrayList(Named) = .empty,
     traits: std.ArrayList(Def) = .empty,
-    bindings: std.AutoHashMapUnmanaged(Key, Def) = .empty,
+    bindings: IdMap(Key, Def) = .empty,
     pub fn count(c: *const Crate) usize {
         return c.entries.items.len;
     }

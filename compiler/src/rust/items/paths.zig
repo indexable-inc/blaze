@@ -1,5 +1,6 @@
 //! Instantiate paths at the use site. Trait references include the subject at slot zero.
 const std = @import("std");
+const IdMap = @import("../map.zig").Map;
 const ids = @import("../ids.zig");
 const tree = @import("../syntax/tree.zig");
 const ty = @import("../types/ty.zig");
@@ -158,7 +159,7 @@ const Search = struct {
     found: ?TraitRef = null,
     small: [8]u64 = undefined,
     used: usize = 0,
-    spill: std.AutoHashMapUnmanaged(u64, void) = .empty,
+    spill: IdMap(u64, void) = .empty,
 
     fn visit(s: *Search, q: anytype, d: Def, r: TraitRef) Error!void {
         const key = @as(u64, r.def.raw()) << 32 | @backingInt(r.args);

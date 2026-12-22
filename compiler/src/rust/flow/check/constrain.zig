@@ -10,6 +10,7 @@
 //! A closure or an opaque type has hidden regions. One extra region argument,
 //! its lump, stands for all of them.
 const std = @import("std");
+const IdMap = @import("../../map.zig").Map;
 const g = @import("../graph.zig");
 const ids = @import("../../ids.zig");
 const ty = @import("../../types/ty.zig");
@@ -35,7 +36,7 @@ pub const Edge = struct { from: Node, to: Node, guess: bool = false, at: @FieldT
 pub const Rigid = struct { node: Node, placeholder: bool = false };
 /// An outlives predicate whose edges exist. `args` are erased. Without a
 /// predicate it is the header of an impl, which can fix a lifetime itself.
-pub const Paid = std.AutoHashMapUnmanaged(struct { def: Def, predicate: ?u32, args: T }, void);
+pub const Paid = IdMap(struct { def: Def, predicate: ?u32, args: T }, void);
 pub const Call = struct { block: u32, args: []const T };
 
 const Row = struct { pred: T, def: Def, erased: T };
@@ -78,15 +79,15 @@ pub fn Constraints(comptime Q: type) type {
         /// The bounds of the body's owner and everything they imply.
         env: []const Row = &.{},
         erased_env: T = .no_args,
-        subjects: std.AutoHashMapUnmanaged(T, Node) = .empty,
-        landed: std.AutoHashMapUnmanaged(T, void) = .empty,
-        quiets: std.AutoHashMapUnmanaged(T, bool) = .empty,
-        erasures: std.AutoHashMapUnmanaged(T, T) = .empty,
-        projections: std.AutoHashMapUnmanaged(T, T) = .empty,
-        fields: std.AutoHashMapUnmanaged(Part, T) = .empty,
-        sources: std.AutoHashMapUnmanaged(T, []const Row) = .empty,
-        goals: std.AutoHashMapUnmanaged(T, void) = .empty,
-        autos: std.AutoHashMapUnmanaged(T, bool) = .empty,
+        subjects: IdMap(T, Node) = .empty,
+        landed: IdMap(T, void) = .empty,
+        quiets: IdMap(T, bool) = .empty,
+        erasures: IdMap(T, T) = .empty,
+        projections: IdMap(T, T) = .empty,
+        fields: IdMap(Part, T) = .empty,
+        sources: IdMap(T, []const Row) = .empty,
+        goals: IdMap(T, void) = .empty,
+        autos: IdMap(T, bool) = .empty,
         budget: u32 = 1 << 16,
         /// Some promise is missing. A failure is then no proof that the body is wrong.
         vague: bool = false,
@@ -846,7 +847,7 @@ pub fn Constraints(comptime Q: type) type {
         /// An impl header that fixes a lifetime, or names one twice.
         const Repeats = struct {
             s: *S,
-            seen: std.AutoHashMapUnmanaged(T, void) = .empty,
+            seen: IdMap(T, void) = .empty,
             sensitive: bool = false,
             pub fn visit(w: *Repeats, t: T) anyerror!T {
                 switch (w.s.ts.tag(t)) {

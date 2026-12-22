@@ -1,5 +1,6 @@
 //! Lower declaration bounds once, keeping the binder on each predicate.
 const std = @import("std");
+const IdMap = @import("../map.zig").Map;
 const ids = @import("../ids.zig");
 const tree = @import("../syntax/tree.zig");
 const ty = @import("../types/ty.zig");
@@ -14,7 +15,7 @@ const Term = ty.Term;
 const Set = struct {
     preds: std.ArrayList(Term) = .empty,
     // A where clause may relax an earlier parameter's implicit bound.
-    sizedness: std.AutoHashMapUnmanaged(Term, void) = .empty,
+    sizedness: IdMap(Term, void) = .empty,
 
     fn add(s: *Set, q: anytype, k: ty.Kind) Error!void {
         try s.preds.append(q.a, try q.types.make(k));
