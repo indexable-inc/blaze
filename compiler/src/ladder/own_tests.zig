@@ -243,6 +243,7 @@ const Judge = struct {
             };
             if (!kept.term.success()) {
                 const end = std.mem.indexOf(u8, kept.stderr, "error") orelse 0;
+                without(root, u.target.path);
                 try fault(keep, root, .blocked, .{ .reason = "rustc does not build these tests", .detail = try oneLine(a, kept.stderr[end..]) });
                 continue;
             }
@@ -414,6 +415,18 @@ fn whyNot(a: A, keep: A, text: S, root: *ledger.Root) !void {
         try fault(keep, root, mark, c);
     }
     if (root.rows.bad.items.len == before) try fault(keep, root, .gap, .{ .reason = "not built, and no cause is named", .detail = try oneLine(a, text) });
+}
+
+/// Forgets what we say against the file of a target that rustc refuses too: one that names a crate which only the
+/// author's checkout has, say.
+fn without(root: *ledger.Root, path: S) void {
+    var kept: usize = 0;
+    for (root.rows.bad.items) |row| {
+        if (row.path.len == 0 and std.mem.eql(u8, row.file, path)) continue;
+        root.rows.bad.items[kept] = row;
+        kept += 1;
+    }
+    root.rows.bad.shrinkRetainingCapacity(kept);
 }
 
 fn compare(keep: A, root: *ledger.Root, crate: S, expected: *const Outcomes, ours: ?*const Outcomes, unbuilt: *u64, aside: *u64) !void {
@@ -641,5 +654,8 @@ test "ladder.tests every named cause of a failed build is a row" {
         try t.expectEqual(x[2], row.line);
         try t.expectEqual(x[3], row.mark);
     }
+    without(&root, "src/a.rs");
+    try t.expectEqual(want.len - 1, root.rows.bad.items.len);
+    try t.expectEqualStrings("GapAsm", root.rows.bad.items[1].reason);
     try t.expect(named("a,strsim", "strsim-0.11.1") and !named("str", "strsim-0.11.1") and !named("windows", "windows-sys-0.1.0"));
 }

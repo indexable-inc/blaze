@@ -51,12 +51,16 @@ pub fn eraseVague(ts: Types, t: Term) Error!Term {
 
 /// What machine code is keyed by. A lifetime that a binder inside `t` names stays, since `TypeId` and `type_name` tell
 /// `for<'a> fn(&'a u8, &'static u8)` from `for<'a> fn(&'static u8, &'a u8)`. Its number follows from where it stands.
+/// A goal is no type: what its own binder names is erased, since a signature that it is compared with has none left.
 pub fn forCode(ts: Types, t: Term) Error!Term {
     if (!ts.flags(t).has_region) return t;
     const op = 7;
     if (ts.kept(op, t, .no_args)) |known| return known;
     const walk: Numbered = .{ .ts = ts };
-    const result = try walk.visit(try erase(ts, t));
+    const result = try walk.visit(switch (ts.tag(t)) {
+        .is_trait, .is_projection, .outlives_ty, .outlives_region, .const_has_type => try mapChildren(ts, t, Erased{ .ts = ts }),
+        else => try erase(ts, t),
+    });
     try ts.keep(op, t, .no_args, result);
     return result;
 }
@@ -131,6 +135,12 @@ pub fn replaceFree(ts: Types, t: Term, from: Term, to: Arg) Error!Term {
     return walk.run(t);
 }
 
+const Erased = struct {
+    ts: Types,
+    pub fn visit(self: Erased, t: Term) Error!Term {
+        return erase(self.ts, t);
+    }
+};
 const Numbered = struct {
     ts: Types,
     pub fn visit(self: Numbered, t: Term) Error!Term {
@@ -405,7 +415,7 @@ test "rust.types folds distinguish local, escaping and substituted regions" {
     try t.expectEqual(try under(ts, bound, r), instantiated);
     try t.expectEqual(try under(ts, bound, .re_erased), try eraseFree(ts, instantiated));
     try t.expectEqual(try under(ts, bound, .re_erased), try erase(ts, escaped));
-    try t.expectEqual(try under(ts, bound, .re_erased), try forCode(ts, instantiated));
+    try t.expectEqual(try under(ts, .re_erased, .re_erased), try forCode(ts, instantiated));
     try t.expectEqual(binds, try replaceFree(ts, instantiated, r, .of(.region, p)));
 
     // One walk gives what the two give, whatever stands for the parameter.

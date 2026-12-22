@@ -40,6 +40,10 @@ test "rust.code closures as function pointers" {
         "fn f()->i32{let p:fn(i32)->i32=|x|x+1; p(36)}",
         "fn f()->i32{let p:fn()->i32=||37; p()}",
         "fn f()->i32{let p=(||37) as for<'a> fn()->i32; p()}",
+        // A default method of an impl whose bound has a lifetime of its own.
+        "struct W<P>(P); trait Has{type X; fn n(&self)->i32{37}} impl<P:Fn(&i32)->i32> Has for W<P>{type X=i32;} fn d(x:&i32)->i32{*x} fn f()->i32{W(d).n()}",
+        // A closure lends to a cast what the reference points at, through as many references as the cast does.
+        "fn f()->i32{let mut b=30; let mut r=&mut b; let q=&mut r; let mut g=||{*(q as &mut i32)+=5;}; g(); g(); **q-=3; b}",
         // The place that `x` borrows is its own, not the literal.
         "fn f()->i32{if let ref mut x @ 30=30 {*x+=7; *x} else {0}}",
         // A constant that is an argument itself, not through a local.

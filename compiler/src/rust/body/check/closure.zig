@@ -127,6 +127,14 @@ pub const Scope = struct {
     }
 };
 
+/// How many references `whole` starts with.
+fn references(c: anytype, whole: T) usize {
+    var at = c.table.shallow(whole);
+    var n: usize = 0;
+    while (c.ts.tag(at) == .ref) : (n += 1) at = c.table.shallow(c.ts.field(at, .ref, .ty));
+    return n;
+}
+
 fn capture(c: anytype, e: E, s: *Scope, changes: *Changes, x: *const h.Closure, out: *t.Closure, around: ?*std.ArrayList(Use)) anyerror!void {
     if (s.uses.items.len != 0) try c.lambda.mentioned.put(c.a, x.def, {});
     const edition = c.b.editionAt(c.b.expr_origins[@backingInt(e)]);
@@ -227,11 +235,15 @@ fn capture(c: anytype, e: E, s: *Scope, changes: *Changes, x: *const h.Closure, 
         const last = s.chain.items[use.start];
         var borrow = changes.borrows.get(last);
         var follows: usize = if (changes.derefs.get(last)) |d| d.n else 0;
-        // A cast from a reference to a pointer lends what the reference points at.
+        // A cast from a reference lends what the reference points at. `lateCasts` writes the steps, and has not run yet.
         if (follows == 0 and borrow == null and c.ts.tag(base) == .ref) if (use.parent) |parent| switch (c.b.exprs[@backingInt(parent)]) {
             .cast => |as| switch (c.ts.get(c.table.shallow(c.expr_ty[@backingInt(parent)]))) {
                 .ptr => |to| if (as.value == last) {
                     follows = 1;
+                    borrow = to.mutability;
+                },
+                .ref => |to| if (as.value == last) {
+                    follows = 1 + (references(c, base) -| references(c, c.expr_ty[@backingInt(parent)]));
                     borrow = to.mutability;
                 },
                 else => {},
