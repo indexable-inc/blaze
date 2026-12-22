@@ -69,7 +69,11 @@ pub const Runner = struct {
 
     /// Trusted caller supplies canonical, private roots and a fresh output directory.
     pub fn run(self: *Runner, a: A, image: S, source: S, out: S, env: []const Env) !Output {
+        // The script's TMPDIR. Its files are no output.
+        const temporary = try @import("environment.zig").temporary(a, out);
+        try std.Io.Dir.cwd().createDirPath(self.io, temporary);
         const result = try self.spawn(a, image, source, out, env, .none);
+        try std.Io.Dir.cwd().deleteTree(self.io, temporary);
         return self.parse(a, out, result.stdout, result.stderr) catch |err| {
             if (err == error.BuildScriptDiagnostic) try self.lacks(a);
             return err;

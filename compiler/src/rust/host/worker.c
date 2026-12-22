@@ -198,6 +198,9 @@ static int asking(const char *ask) {
     return found;
 }
 
+static volatile sig_atomic_t stopped;
+static void stop(int signal) { (void)signal; stopped = 1; }
+
 // Never rely on timers or descriptors controlled by the guest.
 static int supervise(pid_t pid, int most, const struct bounds *b, const char *ask, int *gone) {
     int queue = kqueue();
@@ -221,7 +224,7 @@ static int supervise(pid_t pid, int most, const struct bounds *b, const char *as
         if (result == pid && WIFSIGNALED(status) && WTERMSIG(status) == SIGXCPU) return 73;
         if (result == pid && WIFSIGNALED(status)) fprintf(stderr, "\nended by signal %d (%s)\n", WTERMSIG(status), strsignal(WTERMSIG(status)));
         if (result == pid) return WIFEXITED(status) && WEXITSTATUS(status) == 0 ? 0 : 72;
-        if (result < 0 || getppid() == 1) return 71;
+        if (result < 0 || stopped || getppid() == 1) return 71;
         const uint64_t now = clock_gettime_nsec_np(CLOCK_MONOTONIC);
         if (ask && asking(ask)) waited += now - before;
         before = now;
@@ -255,6 +258,8 @@ int main(int argc, char **argv) {
     char most[32];
     snprintf(most, sizeof(most), "MOST=%d", used + ROOM);
     char *clean[] = {most, NULL};
+    // The guest has a group of its own, so whoever stops ours does not reach it.
+    for (int i = 0; i < 3; i++) if (signal((int[]){SIGTERM, SIGINT, SIGHUP}[i], stop) == SIG_ERR) return 71;
     pid_t pid;
     if (posix_spawn(&pid, path, &files, &attr, argv, clean)) return 71;
     const struct bounds *b = bounds(argc, argv);
