@@ -193,11 +193,20 @@ const Search = struct {
             cursor = row.next;
             // Most bounds of a trait are about another type.
             if (self) |x| if (settled(s, try subject(s, row.pred))) |y| if (x != y) continue;
-            const candidate = try root.instantiate(s, row.pred, false);
-            const snap = s.table.snapshot();
+            var candidate = try root.instantiate(s, row.pred, false);
+            var snap = s.table.snapshot();
             defer s.table.rollback(snap);
             const regional = s.regional;
-            switch (if (m.own and !try about(s, g, candidate)) .no else try matches(s, g, candidate)) {
+            const related = !m.own or try about(s, g, candidate);
+            var match: Match = if (related) try matches(s, g, candidate) else .no;
+            if (match == .no and related) if (try underBinder(s, g, row.pred, candidate)) |known| {
+                // The choice outlives the trial, and so do its variables.
+                s.table.rollback(snap);
+                candidate = try root.instantiate(s, known, false);
+                snap = s.table.snapshot();
+                match = try matches(s, g, candidate);
+            };
+            switch (match) {
                 .yes => {},
                 .no => {
                     // It fails whatever the lifetimes are.
@@ -210,7 +219,8 @@ const Search = struct {
                     continue;
                 },
             }
-            const resolved = try s.table.resolve(g);
+            // An object states `Output` itself and through its supertrait, each with lifetimes of its own.
+            const resolved = if (s.table.erased) try fold.erase(s.ts, try s.table.resolve(g)) else try s.table.resolve(g);
             if (m.answer != null and m.answer.? != resolved) return root.ambiguous;
             m.answer = resolved;
             m.choice = candidate;
@@ -353,6 +363,35 @@ fn written(s: anytype, t: Term) anyerror!Written {
         else => return err,
     };
     return if (r.status == .yes) .{ .value = value } else .{ .value = t, .open = r.status == .ambiguous and t.isLocal() };
+}
+
+/// `F: for<'a> FnOnce(&'a mut Self::W<'a>)` with the alias's value put in while `'a` is still the binder's own.
+/// A variable for `'a` would not come back out of an impl, whose answers forget lifetimes.
+fn underBinder(s: anytype, g: Term, pred: Term, candidate: Term) anyerror!?Term {
+    var k = s.ts.get(pred);
+    switch (k) {
+        inline .is_trait, .is_projection => |*p| {
+            if (p.regions == 0 or !s.ts.flags(p.args).has_alias or !try sameItem(s, g, candidate)) return null;
+            const value = try written(s, p.args);
+            if (value.open or value.value == p.args or s.ts.flags(value.value).has_infer) return null;
+            p.args = value.value;
+        },
+        else => return null,
+    }
+    return try s.ts.make(k);
+}
+
+/// Whether the two name one trait or item and one subject.
+fn sameItem(s: anytype, g: Term, candidate: Term) anyerror!bool {
+    const a = s.ts.get(g);
+    const b = s.ts.get(candidate);
+    if (std.meta.activeTag(a) != std.meta.activeTag(b)) return false;
+    const same = switch (a) {
+        .is_trait => |p| p.trait == b.is_trait.trait,
+        .is_projection => |p| p.def == b.is_projection.def,
+        else => false,
+    };
+    return same and try about(s, g, candidate);
 }
 
 const Written = struct { value: Term, open: bool = false };

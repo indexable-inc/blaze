@@ -1210,6 +1210,29 @@ test "rust.body an operator's operand takes what the only impl for the other one
     try t.end();
 }
 
+test "rust.body an object is called through a supertrait whose arguments bind a lifetime" {
+    const P = "#[lang=\"sized\"] trait Z{} #[lang=\"tuple_trait\"] trait Tu{} #[lang=\"fn_once\"] #[rustc_paren_sugar] trait O<A:Tu>{#[lang=\"fn_once_output\"] type Output;extern \"rust-call\" fn call_once(self,a:A)->Self::Output;} #[lang=\"fn_mut\"] #[rustc_paren_sugar] trait M<A:Tu>:O<A>{extern \"rust-call\" fn call_mut(&mut self,a:A)->Self::Output;} #[lang=\"fn\"] #[rustc_paren_sugar] trait F<A:Tu>:M<A>{extern \"rust-call\" fn call(&self,a:A)->Self::Output;} trait D{}  struct E(&'static u8); trait Ts:F(&mut dyn D)->E+'static{} trait Tr:for<'a> F(&'a u8)->&'a u8{} trait Tm:F(&mut u8)->bool{} ";
+    var t: Table = .{ .after = P };
+    t.row("fn f(g:&dyn Ts<Output=E>,w:&mut dyn D)->E{g(w)}", null);
+    t.row("fn f(g:&dyn Ts,w:&mut dyn D)->E{g(w)}", null);
+    t.row("fn f(g:&dyn Ts<Output=E>,w:&mut dyn D)->bool{g(w)}", true);
+    t.row("fn f(g:&dyn Tr,w:&u8)->u8{*g(w)}", null);
+    t.row("fn f(g:&dyn Tm<Output=bool>,mut w:&mut u8)->bool{g(&mut w)}", null);
+    try t.end();
+}
+
+test "rust.types a higher-ranked bound's alias keeps the binder's lifetime in its value" {
+    const P = "#[lang=\"sized\"] trait Z{} trait B{type V<'a>;type P;} impl B for u8{type V<'a>=&'a u8;type P=u16;} trait No<T>{} fn need<F:for<'a> No<&'a u8>>(f:F){} fn both<F:for<'a,'b> No<&'b &'a u8>>(f:F){} fn one<F:No<&'static u8>>(f:F){} fn plain<F:for<'a> No<&'a u16>>(f:F){} ";
+    var t: Table = .{ .after = P };
+    t.row("fn f<F:for<'a> No<<u8 as B>::V<'a>>>(f:F){need(f)}", null);
+    t.row("fn f<F:for<'a> No<<u8 as B>::V<'a>>>(f:F){one(f)}", null);
+    t.row("fn f<F:for<'a,'b> No<&'b <u8 as B>::V<'a>>>(f:F){both(f)}", null);
+    t.row("fn f<F:for<'a> No<&'a <u8 as B>::P>>(f:F){plain(f)}", null);
+    t.row("fn f<F:No<<u8 as B>::V<'static>>>(f:F){need(f)}", true);
+    t.row("fn f<F:for<'a> No<<u8 as B>::V<'a>>>(f:F){plain(f)}", true);
+    try t.end();
+}
+
 test "rust.types a bound hides the impl that gives its associated types" {
     const P = "#[lang=\"sized\"] trait Z{} trait J{type Item;} trait K:J{} struct I<T>(T); impl<T> J for I<T>{type Item=T;} fn pair<X:J<Item=Y::Item>,Y:J>(x:X,y:Y){} fn one<X:J<Item=Y>,Y>(x:X){} fn eq<X:J>(x:X,y:X::Item){} ";
     var t: Table = .{ .after = P };
