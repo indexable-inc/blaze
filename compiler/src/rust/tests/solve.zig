@@ -674,11 +674,14 @@ test "rust.body a macro takes the word self from its caller" {
 }
 
 test "rust.body an inherent impl that failed is in doubt only for types its crate may extend" {
-    const dep = "#[lang=\"sized\"] pub trait S{} struct G; impl G<u8>{pub fn a(&self)->u8{0}} pub struct H;";
+    const dep = "#[lang=\"sized\"] pub trait S{} struct G; impl G<u8>{pub fn a(&self)->u8{0}} pub struct H; pub struct J<T>(T);";
     var table: Table = .{ .in = .{ .dep = dep } };
     table.row("fn f(x:&M)->u8{x.a()} struct M; impl M{fn a(&self)->u8{0}}", null);
     table.row("fn f(x:&u8)->u8{x.a()} trait T{fn a(&self)->u8;} impl T for u8{fn a(&self)->u8{0}}", null);
     table.row("fn f(x:&dep::H)->u8{x.a()}", error.IncompleteInherentImpl);
+    // With variables: the type is only in this body's own arena.
+    table.row("fn f()->W<u8>{W::a(0)} struct W<T>(T); impl<T> W<T>{fn a(t:T)->W<T>{W(t)}}", null);
+    table.row("fn f()->u8{dep::J::a(0)}", error.IncompleteInherentImpl);
     try table.end();
 }
 
