@@ -14,7 +14,7 @@ const Term = ty.Term;
 const Arg = ty.Arg;
 const Kind = ty.Kind;
 const A = std.mem.Allocator;
-const Sum = std.hash.Wyhash;
+pub const Sum = std.hash.Wyhash;
 
 fn numbered(comptime T: type) bool {
     return T == Term or T == Arg or T == Def or T == Symbol;
@@ -44,7 +44,7 @@ pub const Row = extern struct {
 /// Names a crate in every program: `verdicts.zig` gives a crate the key of all that it is made from.
 pub const Key = [32]u8;
 const magic: u64 = 0x31797064_6f625a42;
-const Header = extern struct {
+pub const Header = extern struct {
     /// Of all that follows, up to the bodies.
     sum: u64 = 0,
     magic: u64 = magic,
@@ -57,7 +57,7 @@ const Header = extern struct {
     term_bytes: u32,
     bodies: u64,
 
-    fn plan(h: *const Header) [7]usize {
+    pub fn plan(h: *const Header) [7]usize {
         // The keys, the ends of the symbols and their text, the ends of the terms and their bytes, the rows, the bodies.
         const sizes = [_]usize{ @as(usize, h.crates) * @sizeOf(Key), @as(usize, h.symbols) * 4, h.text, @as(usize, h.terms) * 4, h.term_bytes, @as(usize, h.rows) * @sizeOf(Row) };
         var at: [7]usize = undefined;
@@ -213,14 +213,37 @@ pub const Record = struct {
     /// The numbers in the program, one more, or 0 where nobody asked. Threads that ask at once find the same.
     symbols: []std.atomic.Value(u32),
     terms: []std.atomic.Value(u32),
-    /// `squeeze` asks for numbers where nothing can fail.
-    failed: std.atomic.Value(enum(u8) { no, memory, torn }) = .init(.no),
+    /// Answers that could not be read and were made again.
+    missed: std.atomic.Value(u32) = .init(0),
 
-    pub const Error = error{ OutOfMemory, TornRecord };
-    const Bytes = squeeze.ReaderBy(*Record);
-    pub fn moves(comptime V: type) bool {
-        return numbered(V);
-    }
+    pub const Error = error{ OutOfMemory, TornRecord, OutOfStep };
+    /// One reader of a record. Nobody else learns that it failed.
+    pub const Reading = struct {
+        of: *Record,
+        /// `squeeze` asks for numbers where nothing can fail.
+        failed: ?Error = null,
+
+        const Bytes = squeeze.ReaderBy(*Reading);
+        pub fn moves(comptime V: type) bool {
+            return numbered(V);
+        }
+
+        pub fn in(r: *Reading, comptime V: type, v: V) V {
+            return r.of.number(V, v) catch |err| {
+                r.failed = err;
+                return if (V == Term) .err else if (V == Arg) .of(.ty, .err) else if (V == Def) .none else .empty;
+            };
+        }
+
+        /// After each read of a `Bytes`.
+        pub fn sound(r: *const Reading) Error!void {
+            if (r.failed) |err| return err;
+        }
+
+        pub fn reader(r: *Reading, bytes: []const u8) Bytes {
+            return .{ .by = r, .bytes = bytes };
+        }
+    };
 
     /// `of` finds the crate with a key in the program. `bytes` outlives the record.
     pub fn open(a: A, bytes: []align(8) const u8, key: Key, ts: ty.Types, text: *Symbols, of: *const std.AutoHashMapUnmanaged(Key, u11)) (Error || error{ OtherRecord, MissingCrate })!*Record {
@@ -249,13 +272,6 @@ pub const Record = struct {
         @memset(r.symbols, .init(0));
         @memset(r.terms, .init(0));
         return r;
-    }
-
-    pub fn in(r: *Record, comptime V: type, v: V) V {
-        return r.number(V, v) catch |err| {
-            r.failed.store(if (err == error.OutOfMemory) .memory else .torn, .monotonic);
-            return if (V == Term) .err else if (V == Arg) .of(.ty, .err) else if (V == Def) .none else .empty;
-        };
     }
 
     fn number(r: *Record, comptime V: type, v: V) Error!V {
@@ -291,9 +307,10 @@ pub const Record = struct {
         var buffer: [1024]u8 align(8) = undefined;
         var room: std.heap.BufferFirstAllocator = .init(&buffer, r.ts.allocator());
         const a = room.allocator();
-        var b: Bytes = .{ .by = r, .bytes = try slice(r.term_bytes, r.term_ends, i) };
+        var reading: Reading = .{ .of = r };
+        var b = reading.reader(try slice(r.term_bytes, r.term_ends, i));
         var kind = try b.one(a, Kind);
-        try r.sound();
+        try reading.sound();
         defer if (kind == .list) a.free(kind.list);
         if (kind == .dynamic) kind.dynamic.preds = try r.sorted(a, kind.dynamic.preds);
         const x = try r.ts.make(kind);
@@ -316,24 +333,23 @@ pub const Record = struct {
         return r.ts.list(items);
     }
 
-    /// After each read of a `Bytes`.
-    pub fn sound(r: *const Record) Error!void {
-        return switch (r.failed.load(.monotonic)) {
-            .no => {},
-            .memory => error.OutOfMemory,
-            .torn => error.TornRecord,
+    /// An answer that cannot be read is one that the file does not have.
+    pub fn miss(r: *Record, comptime V: type, read: Error!V) error{OutOfMemory}!V {
+        return read catch |err| switch (err) {
+            error.OutOfMemory => error.OutOfMemory,
+            error.TornRecord, error.OutOfStep => {
+                _ = r.missed.fetchAdd(1, .monotonic);
+                return null;
+            },
         };
-    }
-
-    pub fn reader(r: *Record, bytes: []const u8) Bytes {
-        return .{ .by = r, .bytes = bytes };
     }
 
     /// Reads a value that one `one` of `squeeze` wrote.
     pub fn one(r: *Record, a: A, comptime V: type, bytes: []const u8) Error!V {
-        var b: Bytes = .{ .by = r, .bytes = bytes };
+        var reading: Reading = .{ .of = r };
+        var b = reading.reader(bytes);
         const v = try b.one(a, V);
-        try r.sound();
+        try reading.sound();
         return v;
     }
 

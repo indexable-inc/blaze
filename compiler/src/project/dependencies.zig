@@ -198,7 +198,7 @@ pub const Dependencies = struct {
 /// Of everything that the crates which `part` marks are made from. What the library is made of is in its row.
 fn key(names: heap_image.Key, plan: *const session.Plan, keys: []const session.Key, part: []const bool) heap_image.Key {
     var h = Hash.init(.{});
-    for ([_]S{ "dependencies 3", &sources.library, &names }) |s| text(&h, s);
+    for ([_]S{ "dependencies 3", &sources.library, &names, std.mem.asBytes(&@import("../fast/shape.zig").all(&.{Root})), std.mem.asBytes(&library_image.shaped) }) |s| text(&h, s);
     for (keys, part) |*unit, in| if (in) text(&h, unit);
     if (plan.macros) |m| for ([_]?*const @TypeOf(m.*){ m, if (m.own) |own| own.macros else null }) |given| {
         const macros = given orelse continue;

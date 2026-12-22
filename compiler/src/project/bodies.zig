@@ -108,7 +108,7 @@ pub const Bodies = struct {
     /// The key of the file of crate `i`: everything that decides its bytes.
     fn named(b: *const Bodies, i: usize) ?Key {
         const key = b.keys[i] orelse return null;
-        return digest(&.{ "bodies 1", heap_image.layout_rules, &key, &.{@intFromBool(b.db.obligations)} });
+        return digest(&.{ "bodies 1", heap_image.layout_rules, std.mem.asBytes(&shaped), &key, &.{@intFromBool(b.db.obligations)} });
     }
 
     /// All files together. Those of 300 popular crates take a tenth.
@@ -219,9 +219,9 @@ pub const Bodies = struct {
             defer _ = scratch.reset(.{ .retain_with_limit = 1 << 20 });
             const item: u32 = @intCast(j);
             const found = kept(db.position(try .init(@fromBackingInt(@as(u32, @intCast(i))), item)), db) orelse All{};
-            if (found.checked orelse if (old) |r| try checked.Checked.Kept.read(r, s, item) else null) |x| _ = try whole(&w, x.write(&w, s, item));
+            if (found.checked orelse if (old) |r| try r.miss(?checked.Checked.Kept, checked.Checked.Kept.read(r, s, item)) else null) |x| _ = try whole(&w, x.write(&w, s, item));
             for ([_]?flow.Family{ found.graph, found.graph_in_const }, [_]bool{ false, true }) |f, in_const| {
-                if (f orelse if (old) |r| try flow.Family.read(r, s, item, in_const) else null) |x| _ = try whole(&w, x.write(&w, s, item, in_const));
+                if (f orelse if (old) |r| try r.miss(?flow.Family, flow.Family.read(r, s, item, in_const)) else null) |x| _ = try whole(&w, x.write(&w, s, item, in_const));
             }
         }
         const keys = try arena.allocator().alloc(Key, b.keys.len);
@@ -242,6 +242,8 @@ pub const Bodies = struct {
         return true;
     }
 };
+
+const shaped = @import("../fast/shape.zig").all(&(checked.Checked.Kept.squeezed ++ flow.Family.squeezed ++ .{ portable.Row, portable.Header, @import("../rust/types/ty.zig").Kind }));
 
 /// The number of no crate, so that a record which names it is refused.
 const nobody = @backingInt(@import("../rust/ids.zig").Crate.made);
@@ -313,7 +315,7 @@ test "rust.portable a file on disk gives the bodies back, and a flipped byte cos
     defer arena.deinit();
     const a = arena.allocator();
     const home = try tmp.dir.realPathFileAlloc(t.io, ".", a);
-    const Once = struct { bytes: []const u8, made: u32, wrote: Bodies.Kept, refused: ?anyerror, name: [32]u8 };
+    const Once = struct { bytes: []const u8, made: u32, wrote: Bodies.Kept, refused: ?anyerror, missed: u32, name: [32]u8 };
     const once = struct {
         fn run(x: A, at: []const u8, before: ?[]const u8) !Once {
             const p: *Program = try .init(x, before, plain);
@@ -322,7 +324,8 @@ test "rust.portable a file on disk gives the bodies back, and a flipped byte cos
             const i = @backingInt(p.middle.options.id);
             const bytes = try p.file(x);
             const made = p.db.memo.bodies.load(.monotonic);
-            return .{ .bytes = bytes, .made = made, .wrote = try b.keep(t.allocator, .{}), .refused = b.refused[i], .name = name(b.named(i).?) };
+            const missed = if (p.db.records[i]) |r| r.missed.load(.monotonic) else 0;
+            return .{ .bytes = bytes, .made = made, .missed = missed, .wrote = try b.keep(t.allocator, .{}), .refused = b.refused[i], .name = name(b.named(i).?) };
         }
     }.run;
     const first = try once(a, home, null);
@@ -355,6 +358,31 @@ test "rust.portable a file on disk gives the bodies back, and a flipped byte cos
         try t.expectEqualSlices(u8, first.bytes, healed.bytes);
     }
     try t.expect(tables != 0 and inside != 0);
+
+    // What a compiler with other types would write under this name: every sum is right and nothing fits.
+    if (!@import("../fast/squeeze.zig").marked) return;
+    const strange = try a.alignedAlloc(u8, .@"8", sound.len);
+    @memcpy(strange, sound);
+    const head: *portable.Header = @ptrCast(strange.ptr);
+    const at = head.plan();
+    const rows: []portable.Row = @ptrCast(@alignCast(strange[at[5]..][0 .. head.rows * @sizeOf(portable.Row)]));
+    for (rows, 0..) |*x, n| {
+        const bytes = strange[at[6]..][@intCast(x.at)..][0..x.len];
+        // The mark of what is read at once, and in every other row that of what its readers open later.
+        bytes[if (n % 2 == 0) 0 else x.front] ^= 0x10;
+        x.sum = portable.Sum.hash(x.at, bytes);
+    }
+    head.sum = portable.Sum.hash(0, strange[8..at[6]]);
+    try dir.writeFile(t.io, .{ .sub_path = &first.name, .data = strange });
+    const got = try once(a, home, filler);
+    try t.expectEqualSlices(u8, first.bytes, got.bytes);
+    try t.expectEqual(null, got.refused);
+    try t.expect(got.missed != 0);
+    try t.expectEqual(first.made, got.made);
+    try t.expectEqual(1, got.wrote.files);
+    const healed = try once(a, home, null);
+    try t.expectEqual(0, healed.made + healed.missed);
+    try t.expectEqualSlices(u8, first.bytes, healed.bytes);
 }
 
 test "rust.portable a file whose bytes did not reach the disk before its name is refused and made again" {

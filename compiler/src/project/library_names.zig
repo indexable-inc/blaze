@@ -100,6 +100,7 @@ pub const Place = struct {
         // Not the program: another one with the same sources writes the same image.
         h.update(&sources.names);
         text(&h, heap_image.layout_rules);
+        h.update(dense.one(&@as(u64, @import("../fast/shape.zig").all(&.{Root}))));
         for ([_]S{ dir, scripts }) |s| text(&h, s);
         // Whoever adds an option need not know of this key.
         inline for (@typeInfo(graph.Options).@"struct".field_names) |field| {
