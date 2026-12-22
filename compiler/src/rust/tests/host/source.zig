@@ -65,7 +65,6 @@ test "rust.host supervised fixture" {
     const crate = (try plan.next(&session, Fixture.read)).?;
     try t.expectEqual(1, std.mem.countScalar(@import("../../names/defs.zig").Kind, crate.rows.items(.kind), .struct_));
     try t.expect(try plan.next(&session, Fixture.read) == null);
-    plan = try Plan.init(a, &plan_units, &.{3});
     try t.expectError(error.HostPlanAlreadyStarted, plan.prepareHost(a, &fresh, &plan_images));
     plan = try Plan.init(a, &plan_units, &.{3});
     const span: bridge.Span = @fromBackingInt(1);
