@@ -253,16 +253,21 @@ fn around(a: std.mem.Allocator, op: ssa.Op, vector: ?ssa.VectorOp, ty: ssa.IrTyp
     return m;
 }
 
-/// Exchanges the inputs of each ordered lane instruction that the check sees.
+/// Exchanges the inputs of each ordered lane instruction that the check sees, and the two
+/// addresses of an operation that has a shared one.
 fn Exchanger(comptime D: type) type {
     return struct {
         const Self = @This();
         const Isa = struct {
             isa: D.Decoder,
-            at: u32,
+            at: u32 = std.math.maxInt(u32),
+            bases: ?[2]u8 = null,
             pub fn decode(self: @This(), pos: u32) ?Step {
                 var s = self.isa.decode(pos) orelse return null;
                 if (pos == self.at) std.mem.swap(u8, &s.a, &s.b);
+                if (self.bases) |p| if (std.mem.indexOfScalar(u8, &p, s.base)) |k| {
+                    s.base = p[1 - k];
+                };
                 return s;
             }
         };
@@ -271,14 +276,22 @@ fn Exchanger(comptime D: type) type {
         refused: u32 = 0,
         missed: u32 = 0,
 
+        fn plant(self: *Self, in: check.Input, isa: Isa) void {
+            var fault: check.Fault = .{};
+            if (check.For(Isa).run(self.a, in, isa, &fault)) |_| self.missed += 1 else |_| self.refused += 1;
+        }
+
         fn see(w: *D.Witness, in: check.Input, isa: D.Decoder) void {
             const self: *Self = @fieldParentPtr("witness", w);
             var pos: u32 = 0;
+            var private: u8 = check.NO;
             while (pos < in.end) {
                 const s = isa.decode(pos) orelse return;
+                if (s.shared) {
+                    self.plant(in, .{ .isa = isa, .bases = .{ private, s.base } });
+                } else if (s.kind == .load and s.base != check.NO) private = s.base;
                 if (s.order == .arith and s.a >= FP and s.b >= FP and s.a != s.b and s.b < 64) {
-                    var fault: check.Fault = .{};
-                    if (check.For(Isa).run(self.a, in, .{ .isa = isa, .at = pos }, &fault)) |_| self.missed += 1 else |_| self.refused += 1;
+                    self.plant(in, .{ .isa = isa, .at = pos });
                 }
                 pos = s.next;
             }

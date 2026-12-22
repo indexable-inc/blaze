@@ -252,8 +252,8 @@ fn memory(w: u32) ?Step {
     }
     if (w & 0xFFA08000 == 0xC8208000) {
         // Exclusive pairs.
-        if (load) return .{ .kind = .load, .rd = gpr(w), .rd2 = gpr(w >> 10), .base = rn };
-        return .{ .kind = .store, .a = gpr(w), .b = gpr(w >> 10), .base = rn, .rd = gpr(w >> 16) };
+        if (load) return .{ .kind = .load, .rd = gpr(w), .rd2 = gpr(w >> 10), .base = rn, .shared = true };
+        return .{ .kind = .store, .a = gpr(w), .b = gpr(w >> 10), .base = rn, .rd = gpr(w >> 16), .shared = true };
     }
     if (w & 0x3F20FC00 == 0x0800FC00) {
         // Acquire loads and release stores, exclusive when bit 23 is clear.
