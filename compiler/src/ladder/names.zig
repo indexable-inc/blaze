@@ -4,7 +4,8 @@
 //! Names, items, bodies and flow load the pinned sysroot once. A library
 //! workspace selects all reachable units. Subdirectories select individual
 //! results from that same plan. --names-root can specify the workspace.
-//! Planned roots reaching compile_error retry once with docs.rs features. When a dependency reaches it,
+//! Planned roots reaching compile_error retry once with docs.rs features. So do roots that miss a name of their
+//! own, but that attempt counts only when it finds every name. When a dependency reaches it,
 //! the root also turns on its own features that request the dependency's docs.rs ones.
 //! The rate includes reading the crate. Discovery and clustering stay off
 //! the per-core clock. The denominator includes missing inputs.
@@ -100,6 +101,11 @@ pub const Result = struct {
     counts: std.StringArrayHashMapUnmanaged(usize) = .empty,
     failed: ?anyerror = null,
     compile_error: bool = false,
+    /// A file of the root itself says `compile_error!`, outside any macro that could have taken a wrong arm.
+    refuses: bool = false,
+    /// The root uses a name that is not there, and no missing output explains it.
+    misses: bool = false,
+    class: ledger.Class = .ours,
     /// The root's features that turn on what a dependency with a compile error needs.
     requests: []const S = &.{},
     docs_retry: bool = false,
@@ -221,6 +227,12 @@ pub const Result = struct {
         for (c.faults()) |fault| {
             if (fault.code == .compile_error) self.compile_error = true;
             if (lack) |l| if (l.explains(unit, fault)) continue;
+            if (missesName(fault)) self.misses = true;
+            if (fault.code == .compile_error and c.sources()[@backingInt(fault.place.buffer)].from == .file) {
+                // A procedural macro that reports an error has this code too.
+                const x = try @import("bodies.zig").excerpt(c, fault.place, @backingInt(fault.token), .{});
+                if (std.mem.indexOf(u8, x.text, "compile_error!") != null) self.refuses = true;
+            }
             var buffer: [256]u8 = undefined;
             const text = try label(&buffer, fault);
             try self.countAt(keep, text, c, fault.place, @backingInt(fault.token));
@@ -240,13 +252,14 @@ pub const Result = struct {
 };
 
 const Database = @import("../rust/session.zig").Database;
+const Arena = @import("../fast/arena.zig");
 const Lane = struct {
     library: ?*const Library = null,
-    scratch: std.heap.ArenaAllocator,
-    keep: std.heap.ArenaAllocator,
+    scratch: Arena,
+    keep: Arena,
     /// Holds `scripts` for the whole run.
-    outputs: std.heap.ArenaAllocator,
-    registry: std.heap.ArenaAllocator,
+    outputs: Arena,
+    registry: Arena,
     cache: ?graph.Cache = null,
     /// Keys of the library's crates, which every root shares.
     keys: []const ?[]const u64 = &.{},
@@ -265,50 +278,52 @@ const Lane = struct {
 
     /// After a crate that got no memory, which can have stopped halfway in any of these.
     fn empty(l: *Lane) void {
-        _ = l.scratch.reset(.free_all);
-        _ = l.keep.reset(.free_all);
+        l.scratch.reset(0);
+        l.keep.reset(0);
         l.forget();
     }
 
     fn forget(l: *Lane) void {
         const cache = &l.cache.?;
-        _ = l.registry.reset(.free_all);
+        l.registry.reset(0);
         cache.* = .{ .a = l.registry.allocator(), .io = cache.io, .src_dir = cache.src_dir, .index_dir = cache.index_dir };
     }
 
     fn planned(l: *Lane, pkg: Package, r: *Result) !void {
         const cache = &l.cache.?;
-        if (l.registry.queryCapacity() > 64 << 20) l.forget();
+        if (l.registry.capacity() > 64 << 20) l.forget();
         // The score of the corpus takes its newest versions, and macro programs exist for those: a
         // run of one of its crates asks the same question, and not its own lockfile's.
         const own = std.mem.startsWith(u8, pkg.root, cache.src_dir) and pkg.root.len > cache.src_dir.len and pkg.root[cache.src_dir.len] == '/';
         const defaults: graph.Options = .{ .use_lock = !l.unlocked and !own, .target = l.target };
         r.show_sites = l.part == null and (l.stage == .items or l.stage == .names);
         try l.attempt(pkg, r, defaults);
-        if (!r.compile_error and r.requests.len == 0) return;
+        const stopped = r.compile_error or r.requests.len != 0;
+        if (!stopped and !r.misses) return;
         const a = l.scratch.allocator();
-        const docs = try l.documented(pkg, pkg.root, try cache.readPublished(pkg.root), defaults);
+        const docs = try documented(a, cache, pkg.base, pkg.root, try cache.readPublished(pkg.root), defaults);
         if (docs == null and r.requests.len == 0) return;
         var opts = docs orelse defaults;
         opts.features = try std.mem.concat(a, S, &.{ opts.features, r.requests });
         var retry: Result = .{ .docs_retry = true, .slot = r.slot, .show_sites = r.show_sites };
         const inputs = r.inputs;
-        r.docs_retry = true;
+        r.docs_retry = stopped;
         l.unless = 0;
-        try l.attempt(pkg, &retry, opts);
+        l.attempt(pkg, &retry, opts) catch |err| {
+            if (stopped or err == error.OutOfMemory) return err;
+            // What the defaults say stays true.
+            r.class = .tried_features;
+            return;
+        };
+        retry.class = if (retry.name_faults == 0) .other_features else .tried_features;
+        // Only features differ between the two. A name that both lack is not a matter of features.
+        if (!stopped and retry.class != .other_features) {
+            r.class = retry.class;
+            return;
+        }
         // The first attempt decides whether there is this one.
         retry.inputs = inputs;
         r.* = retry;
-    }
-
-    /// How docs.rs builds the package in `dir`, when not with its defaults.
-    fn documented(l: *Lane, pkg: Package, dir: S, published: @import("../rust/package/model.zig").Package, defaults: graph.Options) !?graph.Options {
-        const a = l.scratch.allocator();
-        const cache = &l.cache.?;
-        const reader: files.Reader = .{ .io = cache.io, .roots = &.{ pkg.base, cache.src_dir } };
-        const file = try reader.canonical(a, try path.join(a, &.{ dir, "Cargo.toml" }));
-        const doc = try Io.Dir.cwd().readFileAlloc(cache.io, file, a, .limited(16 << 20));
-        return @import("graph.zig").docsOptions(a, doc, published, defaults);
     }
 
     fn requests(l: *Lane, pkg: Package, plan: *const Plan, roots: []const usize, defaults: graph.Options) ![]const S {
@@ -321,7 +336,7 @@ const Lane = struct {
                 if (f.code == .compile_error) break;
             } else continue;
             const stopped = plan.units[i].package;
-            const docs = try l.documented(pkg, stopped.dir, stopped, defaults) orelse continue;
+            const docs = try documented(a, &l.cache.?, pkg.base, stopped.dir, stopped, defaults) orelse continue;
             var search: Requests = .{ .a = a, .units = plan.units, .stopped = i, .wanted = docs.features };
             for (roots) |root| for (plan.units[root].package.features) |feature| {
                 if (try search.reaches(root, feature.name)) try found.put(a, feature.name, {});
@@ -331,7 +346,7 @@ const Lane = struct {
     }
 
     fn measure(lane: *Lane, pkg: Package, result: *Result) void {
-        _ = lane.scratch.reset(.{ .retain_with_limit = 8 << 20 });
+        lane.scratch.reset(8 << 20);
         if (lane.held) |*h| h.release();
         // What the crate before it had is given back by now.
         if (lane.budget) |b| b.begin(result.slot.?.crate);
@@ -399,6 +414,14 @@ const Lane = struct {
         try items.score(&p.front, &db, keep, l.scratch.child_allocator, targets, l.stage, l.target, l.team, l.keys);
     }
 };
+
+/// How docs.rs builds the package in `dir`, when not with its defaults.
+pub fn documented(a: A, cache: *graph.Cache, base: S, dir: S, published: @import("../rust/package/model.zig").Package, defaults: graph.Options) !?graph.Options {
+    const reader: files.Reader = .{ .io = cache.io, .roots = &.{ base, cache.src_dir } };
+    const file = try reader.canonical(a, try path.join(a, &.{ dir, "Cargo.toml" }));
+    const doc = try Io.Dir.cwd().readFileAlloc(cache.io, file, a, .limited(16 << 20));
+    return @import("graph.zig").docsOptions(a, doc, published, defaults);
+}
 
 /// Which features of a crate turn on a wanted one of the dependency that stopped.
 const Requests = struct {
@@ -544,7 +567,7 @@ const Batch = struct {
         record(lane.keep.allocator(), part, .corpus, self.packages[i], result) catch |err| part.fail(err);
         // The journal has it all.
         result.* = .{};
-        _ = lane.keep.reset(.{ .retain_with_limit = 8 << 20 });
+        lane.keep.reset(8 << 20);
     }
 };
 
@@ -615,7 +638,13 @@ pub fn ranked(a: A, io: Io, dir: S, limit: usize, packages: *std.ArrayList(Packa
 
 fn record(a: A, part: *parts.Part, group: ledger.Group, pkg: Package, r: *Result) !void {
     if (r.failed) |err| try r.whole(a, if (r.graph_ns == 0) .graph else .names, .of(.of(err)), @errorName(err));
-    var root: ledger.Root = .{ .dir = pkg.root, .rows = r.rows, .costs = r.costs, .peak = r.peak, .inputs = r.inputs, .without = r.without };
+    var root: ledger.Root = .{ .dir = pkg.root, .rows = r.rows, .costs = r.costs, .peak = r.peak, .inputs = r.inputs, .without = r.without, .class = r.class };
+    if (r.refuses) {
+        // A gap can be why the source got there.
+        root.class = for (r.rows.bad.items) |row| {
+            if (row.mark == .gap and (row.rung == .graph or row.rung == .names)) break r.class;
+        } else .source;
+    }
     root.cells.set(.graph, .{ .measured = true, .done = @intFromBool(r.graph_ns != 0), .total = 1, .ns = r.graph_ns, .instructions = r.graph_instructions });
     if (r.ns != 0) for (std.enums.values(Rung)) |rung| {
         if (!covers(part.stage, rung)) continue;
@@ -819,8 +848,8 @@ test "rust.builtin compile errors of a root and of its dependencies request one 
     var arena = std.heap.ArenaAllocator.init(t.allocator);
     defer arena.deinit();
     const a = arena.allocator();
-    try tmp.dir.writeFile(t.io, .{ .sub_path = "top5000.tsv", .data = "first\t0\t0\t1.0.0\nsecond\t0\t0\t1.0.0\nthird\t0\t0\t1.0.0\nfourth\t0\t0\t1.0.0\n" });
-    inline for (.{ "first", "second", "third" }, 0..) |name, i| {
+    try tmp.dir.writeFile(t.io, .{ .sub_path = "top5000.tsv", .data = "first\t0\t0\t1.0.0\nsecond\t0\t0\t1.0.0\nthird\t0\t0\t1.0.0\nfourth\t0\t0\t1.0.0\nfifth\t0\t0\t1.0.0\nsixth\t0\t0\t1.0.0\n" });
+    inline for (.{ "first", "second", "third", "fifth", "sixth" }, 0..) |name, i| {
         const dir = "src/" ++ name ++ "-1.0.0";
         try tmp.dir.createDirPath(t.io, dir ++ "/src");
         try tmp.dir.writeFile(t.io, .{ .sub_path = dir ++ "/Cargo.toml", .data = "[package]\nname='" ++ name ++ "'\nversion='1.0.0'\n[workspace]\n[features]\nextra=[]\n[package.metadata.docs.rs]\nfeatures=['extra']\n" });
@@ -828,9 +857,16 @@ test "rust.builtin compile errors of a root and of its dependencies request one 
             0 => "not(feature=\"extra\")",
             1 => "all()",
             2 => "feature=\"extra\"",
+            3, 4 => "any()",
             else => unreachable,
         };
-        try tmp.dir.writeFile(t.io, .{ .sub_path = dir ++ "/src/lib.rs", .data = "#[rustc_builtin_macro(compile_error)] macro_rules! stop {()=>{}}\n#[cfg(" ++ condition ++ ")] stop!(\"blocked\");\n" });
+        // One name is there with the feature, the other never.
+        const more = switch (i) {
+            3 => "#[cfg(feature=\"extra\")] mod m { pub struct X; }\npub use m::X;\n",
+            4 => "pub use m::X;\n",
+            else => "",
+        };
+        try tmp.dir.writeFile(t.io, .{ .sub_path = dir ++ "/src/lib.rs", .data = "#[rustc_builtin_macro(compile_error)] macro_rules! stop {()=>{}}\n#[cfg(" ++ condition ++ ")] stop!(\"blocked\");\n" ++ more });
     }
     // It has no docs.rs features, and one of its own turns on what `first` needs.
     try tmp.dir.createDirPath(t.io, "src/fourth-1.0.0/src");
@@ -841,10 +877,12 @@ test "rust.builtin compile errors of a root and of its dependencies request one 
     var out = Io.Writer.Allocating.init(a);
     const base = try tmp.dir.realPathFileAlloc(t.io, ".", a);
     try t.expectEqual(1, try run(a, t.io, &.{base}, 10, null, 1, true, here, true, &out.writer));
-    try t.expect(std.mem.indexOf(u8, out.written(), "docs.rs features: 3 roots retried, 1 still blocked by compile_error") != null);
+    try t.expect(std.mem.indexOf(u8, out.written(), "docs.rs features: 4 roots retried, 1 still blocked by compile_error") != null);
     try t.expect(std.mem.indexOf(u8, out.written(), "first-1.0.0 (docs.rs): resolved") != null);
     try t.expect(std.mem.indexOf(u8, out.written(), "fourth-1.0.0 (docs.rs): resolved") != null);
     try t.expect(std.mem.indexOf(u8, out.written(), "second-1.0.0 (docs.rs): compile_error") != null);
+    try t.expect(std.mem.indexOf(u8, out.written(), "fifth-1.0.0 (docs.rs): resolved") != null);
+    try t.expect(std.mem.indexOf(u8, out.written(), "sixth-1.0.0") != null and std.mem.indexOf(u8, out.written(), "sixth-1.0.0 (docs.rs)") == null);
     try t.expect(std.mem.indexOf(u8, out.written(), "  1 compile_error: blocked") != null);
 }
 

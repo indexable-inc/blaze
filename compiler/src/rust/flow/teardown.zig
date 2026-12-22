@@ -168,3 +168,156 @@ pub fn settle(a: A, b: *const g.Body, reached: []const bool) !g.Body {
     out.blocks = blocks;
     return out;
 }
+
+pub fn unwindOf(t: g.Terminator) ?g.Block {
+    return switch (t) {
+        inline .drop, .call, .assert, .false_unwind => |v| if (v.unwind == .cleanup) v.unwind.cleanup else null,
+        .goto, .switch_int, .tail_call, .yield, .false_edge, .return_, .unwind_resume, .unwind_terminate, .unreachable_, .canceled => null,
+    };
+}
+
+/// Calls that unwind to one cleanup can disagree about what their body still owes and which contexts
+/// it still has. Joined, a context that moved after the value ended would look needed. So each state
+/// gets a cleanup of its own, and calls that agree about the ends below a block share it.
+pub const Ends = struct {
+    a: A,
+    of: *const g.Body,
+    blocks: std.ArrayList(g.BlockInfo),
+    /// The contextual ends in cleanup.
+    drops: []const g.Block,
+    /// What the drops meet on the way of the unwind at hand.
+    key: []State,
+    /// The drops below each block, a row of bits each. Only cleanup has any.
+    below: std.DynamicBitSetUnmanaged,
+    copies: std.StringHashMapUnmanaged(g.Block) = .empty,
+    /// Blocks that stand for one state already.
+    used: std.DynamicBitSetUnmanaged,
+
+    const State = enum(u8) { free, owed, lost };
+
+    /// Null for a body without such an end.
+    pub fn init(a: A, b: *const g.Body) !?Ends {
+        var drops: std.ArrayList(g.Block) = .empty;
+        for (b.blocks, 0..) |block, i| if (block.cleanup and block.terminator == .drop and block.terminator.drop.with != null) {
+            try drops.append(a, @fromBackingInt(@as(u32, @intCast(i))));
+        };
+        const n = drops.items.len;
+        if (n == 0) return null;
+        var out: Ends = .{
+            .a = a,
+            .of = b,
+            .blocks = .empty,
+            .drops = drops.items,
+            .key = try a.alloc(State, n),
+            .below = try .initEmpty(a, try std.math.mul(usize, b.blocks.len, n)),
+            .used = try .initEmpty(a, b.blocks.len),
+        };
+        try out.blocks.appendSlice(a, b.blocks);
+        const above = try a.alloc(std.ArrayList(g.Block), b.blocks.len);
+        @memset(above, .empty);
+        for (b.blocks, 0..) |block, i| if (block.cleanup) if (try next(block.terminator)) |to| try above[@backingInt(to)].append(a, @fromBackingInt(@as(u32, @intCast(i))));
+        var work: std.ArrayList(g.Block) = .empty;
+        for (drops.items, 0..) |d, bit| {
+            try work.append(a, d);
+            while (work.pop()) |x| {
+                const at = @as(usize, @backingInt(x)) * n + bit;
+                if (out.below.isSet(at)) continue;
+                out.below.set(at);
+                try work.appendSlice(a, above[@backingInt(x)].items);
+            }
+        }
+        return out;
+    }
+
+    /// Where a cleanup block goes: it is a chain of drops.
+    fn next(t: g.Terminator) !?g.Block {
+        return switch (t) {
+            .goto => |to| to,
+            .drop => |v| v.target,
+            .unwind_resume, .unwind_terminate, .unreachable_ => null,
+            else => error.InvalidCleanup,
+        };
+    }
+
+    /// `from` unwinds to `head` with the state in `key`.
+    pub fn enter(s: *Ends, from: g.Block, head: g.Block) !void {
+        const n = s.drops.len;
+        var link: ?g.Block = null;
+        var at = head;
+        while (true) {
+            const name = try s.a.alloc(u8, 4 + n);
+            std.mem.writeInt(u32, name[0..4], @backingInt(at), .little);
+            var any = false;
+            for (s.key, name[4..], 0..) |state, *to, bit| {
+                const here = s.below.isSet(@as(usize, @backingInt(at)) * n + bit);
+                any = any or here;
+                to.* = @backingInt(if (here) state else .free);
+            }
+            // Nothing below looks at a context.
+            if (!any) return s.point(link orelse from, link == null, at);
+            const slot = try s.copies.getOrPut(s.a, name);
+            if (!slot.found_existing) {
+                slot.value_ptr.* = if (s.used.isSet(@backingInt(at))) copy: {
+                    const id = std.math.cast(u32, s.blocks.items.len) orelse return error.TooManyBlocks;
+                    try s.blocks.append(s.a, s.of.blocks[@backingInt(at)]);
+                    break :copy @fromBackingInt(id);
+                } else at;
+                s.used.set(@backingInt(at));
+            }
+            const mine = slot.value_ptr.*;
+            s.point(link orelse from, link == null, mine);
+            if (slot.found_existing) return;
+            link = mine;
+            at = (try next(s.of.blocks[@backingInt(at)].terminator)) orelse return;
+        }
+    }
+    fn point(s: *Ends, x: g.Block, unwinds: bool, to: g.Block) void {
+        switch (s.blocks.items[@backingInt(x)].terminator) {
+            inline .drop, .call, .assert, .false_unwind => |*v, tag| if (unwinds) {
+                v.unwind = .{ .cleanup = to };
+            } else if (tag == .drop) {
+                v.target = to;
+            } else unreachable,
+            .goto => |*v| v.* = to,
+            else => unreachable,
+        }
+    }
+
+    pub fn body(s: *Ends) !g.Body {
+        var out = s.of.*;
+        out.blocks = s.blocks.items;
+        return out;
+    }
+};
+
+test "rust.flow calls that agree about contextual ends share a cleanup" {
+    const t = std.testing;
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const origin: @FieldType(g.BlockInfo, "origin") = .{ .place = .{ .buffer = @fromBackingInt(0), .node = .none }, .token = @fromBackingInt(0) };
+    const at = struct {
+        fn at(i: u32) g.Block {
+            return @fromBackingInt(i);
+        }
+    }.at;
+    const place: g.Place = .of(@fromBackingInt(1));
+    var blocks: [7]g.BlockInfo = @splat(.{ .origin = origin, .statements = .{}, .terminator = .return_ });
+    for (blocks[0..3], 1..) |*b, i| b.terminator = .{ .false_unwind = .{ .real = at(@intCast(i)), .unwind = .{ .cleanup = at(4) } } };
+    for (blocks[4..]) |*b| b.cleanup = true;
+    blocks[4].terminator = .{ .drop = .{ .place = place, .target = at(5), .unwind = .terminate, .with = .ambiguous } };
+    blocks[5].terminator = .{ .drop = .{ .place = place, .target = at(6), .unwind = .terminate } };
+    blocks[6].terminator = .unwind_resume;
+    const body: g.Body = .{ .phase = .built, .owner = .none, .args = 1, .locals = &.{}, .blocks = &blocks, .statements = &.{}, .statement_origins = &.{}, .targets = &.{}, .operands = &.{}, .projections = &.{}, .promoted = &.{}, .asms = &.{}, .annotations = &.{} };
+    var ends = (try Ends.init(arena.allocator(), &body)).?;
+    for ([_]Ends.State{ .owed, .free, .owed }, 0..) |state, i| {
+        ends.key[0] = state;
+        try ends.enter(at(@intCast(i)), at(4));
+    }
+    const out = (try ends.body()).blocks;
+    // One end more, and what comes after it stays shared.
+    try t.expectEqual(8, out.len);
+    for ([_]u32{ 4, 7, 4 }, out[0..3]) |want, b| try t.expectEqual(at(want), unwindOf(b.terminator).?);
+    try t.expectEqual(at(5), out[7].terminator.drop.target);
+    blocks[4].terminator.drop.with = null;
+    try t.expectEqual(null, try Ends.init(arena.allocator(), &body));
+}

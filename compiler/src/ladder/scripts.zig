@@ -1,4 +1,4 @@
-//! zig build host-scripts && zig-out/bin/blaze-ladder --scripts DIR [--all] [--no-macros | --only-macros] [--top=25]
+//! zig build host-scripts && zig-out/bin/blaze-ladder --scripts DIR [--all] [--jobs=4] [--no-macros | --only-macros] [--top=25]
 //! --ready in place of --scripts only says whether that was done with the keys of this source.
 //! Runs, confined, the build scripts that the pinned sysroot and the first 300
 //! roots of DIR/top5000.tsv need (every root with --all). This compiler compiles
@@ -9,7 +9,7 @@
 //! --systems=LEDGER also runs them for the other systems that the crates of that score are for.
 //! Every later rung reads the stored outputs from DIR/host. Work already
 //! stored is not repeated. The scripts of all roots are collected first, and
-//! run in `lanes` processes, those that most roots wait for first: a script that
+//! run in `--jobs` processes, those that most roots wait for first: a script that
 //! crashes the compiler is refused, and the others go on. Run the installed program, not a build step: a long
 //! run must not hold one of the Mac's build slots. A refused script keeps "gap: build outputs".
 const std = @import("std");
@@ -33,17 +33,18 @@ const S = []const u8;
 const A = std.mem.Allocator;
 const path = std.fs.path;
 
-/// Threads of one compile by this compiler, and processes that compile and run scripts at once.
+/// Threads of one compile by this compiler.
 const threads = 4;
-const lanes = 4;
+/// Processes that compile and run scripts at once, without `--jobs`.
+pub const usual_lanes = 4;
 
 /// What the parent tells a lane first, and what a lane answers to each task.
 const Setup = struct { home: S, tools: S, library: ?S, earlier: ?[32]u8, by: S, macros: bool };
-const Task = struct { root: S, unit: usize, target: S };
+const Task = struct { root: S, unit: usize, options: graph.Options };
 const Done = struct { good: bool, ran: []const S, checking: []const S, refused: []const Refusal, compiled: usize, executions: usize, spent: Spent };
 
 fn task(l: *Live, a: A, registry: *graph.Cache, t: Task) !Done {
-    try l.prepare(t.target);
+    try l.prepare(t.options.target);
     l.met.clearRetainingCapacity();
     l.ran.clearRetainingCapacity();
     const before: [2]usize = .{ l.compiled, l.cache.executions };
@@ -52,7 +53,7 @@ fn task(l: *Live, a: A, registry: *graph.Cache, t: Task) !Done {
     const own = platform.processor(.own).?;
     const children = platform.processor(.children).?;
     const running = l.cache.running;
-    const units = try graph.plan(a, registry, t.root, .{ .use_lock = false, .target = t.target });
+    const units = try graph.plan(a, registry, t.root, t.options);
     if (t.unit >= units.len) return error.InvalidScriptTask;
     const targets = try a.alloc(bool, units.len);
     @memset(targets, false);
@@ -140,10 +141,10 @@ fn enqueue(queue: *Queue, a: A, cache: *host.Cache, registry: *graph.Cache, root
     if (programs == .macros) for (plan.needed, plan.units) |*needed, unit| {
         if (unit.target.kind != .proc_macro) needed.* = false;
     };
-    try queue.add(a, cache, root, options.target, plan.units, plan.needed, programs != .scripts);
+    try queue.add(a, cache, root, options, plan.units, plan.needed, programs != .scripts);
 }
 
-pub fn run(gpa: A, io: Io, home: S, limit: usize, programs: Programs, top: usize, systems: ?S, w: *Io.Writer) !u8 {
+pub fn run(gpa: A, io: Io, home: S, limit: usize, programs: Programs, top: usize, systems: ?S, lanes: u32, w: *Io.Writer) !u8 {
     var arena = std.heap.ArenaAllocator.init(gpa);
     defer arena.deinit();
     const keep = arena.allocator();
@@ -202,6 +203,9 @@ pub fn run(gpa: A, io: Io, home: S, limit: usize, programs: Programs, top: usize
                 const root = table.getPtrConst(.corpus).getPtr(path.basename(pkg.root)) orelse continue;
                 _ = scratch.reset(.{ .retain_with_limit = 64 << 20 });
                 const a = scratch.allocator();
+                // The next score tries those again, and they can bring other crates.
+                const docs = if (root.class == .tried_features) try names.documented(a, &registry, pkg.base, pkg.root, try registry.readPublished(pkg.root), .{ .use_lock = false }) else null;
+                if (docs) |options| try enqueue(&queue, a, &cache, &registry, pkg.root, options, programs);
                 const manifest = try Io.Dir.cwd().readFileAlloc(io, try path.join(a, &.{ pkg.root, "Cargo.toml" }), a, .limited(16 << 20));
                 for (if (root.system.len != 0) &.{root.system} else try system.others(a, manifest, root)) |found| {
                     const seen = try met.getOrPut(keep, found);
@@ -210,6 +214,11 @@ pub fn run(gpa: A, io: Io, home: S, limit: usize, programs: Programs, top: usize
                         try live.prepare(seen.key_ptr.*);
                     }
                     try enqueue(&queue, a, &cache, &registry, pkg.root, .{ .use_lock = false, .target = seen.key_ptr.* }, programs);
+                    if (docs) |options| {
+                        var there = options;
+                        there.target = seen.key_ptr.*;
+                        try enqueue(&queue, a, &cache, &registry, pkg.root, there, programs);
+                    }
                 }
             }
             for (live.ran.keys(), live.ran.values()) |id, r| try queue.ran.put(keep, try std.fmt.allocPrint(keep, "{x}", .{&id}), r.checking);

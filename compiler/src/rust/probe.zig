@@ -84,11 +84,11 @@ fn place(c: *const names.Crate, start: defs.Place, first: ?u32) struct { file: S
         token = null;
     }
     const src = &c.sources()[@backingInt(p.buffer)];
-    const bytes = c.data.items[@backingInt(p.buffer)].src;
+    const bytes = c.texts.get(p.buffer).?.bytes.?;
     const starts = src.tokens.starts orelse return .{ .file = src.from.file, .line = 0, .text = "" };
     const index = token orelse if (p.node == .none) 0 else @backingInt(src.tree.token(p.node));
-    if (index >= starts.len or starts[index] > bytes.len) return .{ .file = src.from.file, .line = 0, .text = "" };
-    const at = starts[index];
+    if (index >= starts.len() or starts.at(index) > bytes.len) return .{ .file = src.from.file, .line = 0, .text = "" };
+    const at = starts.at(index);
     const begin = if (std.mem.findScalarLast(u8, bytes[0..at], '\n')) |j| j + 1 else 0;
     const end = std.mem.findScalarPos(u8, bytes, at, '\n') orelse bytes.len;
     return .{ .file = src.from.file, .line = 1 + std.mem.countScalar(u8, bytes[0..at], '\n'), .text = std.mem.trim(u8, bytes[begin..@min(end, begin + 180)], " \t\r") };
@@ -315,7 +315,7 @@ pub fn run(a: A, args: []const S, context: Context) !Result {
 /// What a program needs besides a library: `fn main()`. A result other than `()` is not judged here.
 fn entry(q: anytype, types: ty.Types, root: *const names.Crate, top: ids.Def, verdict: *Verdict) !void {
     const name = try root.intern("main");
-    const found = root.table.resolve(root.table.root, .values, &.{name}, false) orelse return verdict.note(true, "E0601", top, null, null);
+    const found = root.table.resolve(root.table.root, .values, &.{name}, .scope) orelse return verdict.note(true, "E0601", top, null, null);
     if (found.unresolved != 0 or found.res != .def or q.kind(found.res.def) != .fn_) return verdict.note(false, "InvalidMain", top, null, null);
     const d = found.res.def;
     const sig = types.get((try q.signature(d)).sig).sig;

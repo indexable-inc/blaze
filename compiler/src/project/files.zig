@@ -26,10 +26,16 @@ pub const Reader = struct {
         return false;
     }
 
-    pub fn canonical(self: Reader, a: A, file: []const u8) ![]const u8 {
+    /// Whether the path says that it is below a root.
+    fn named(self: Reader, a: A, file: []const u8) !void {
         if (std.mem.indexOfScalar(u8, file, 0) != null or !path.isAbsolute(file)) return error.InvalidPath;
         const clean = try path.resolveAlloc(a, &.{file});
+        defer a.free(clean);
         if (!self.contains(clean)) return error.OutsideSourceRoot;
+    }
+
+    pub fn canonical(self: Reader, a: A, file: []const u8) ![]const u8 {
+        try self.named(a, file);
         const real = try Io.Dir.cwd().realPathFileAlloc(self.io, file, a);
         if (!self.contains(real)) return error.OutsideSourceRoot;
         return real;
@@ -44,20 +50,44 @@ pub const Reader = struct {
     }
 
     fn bytes(self: Reader, a: A, file: []const u8) ![]const u8 {
-        const real = try self.canonical(a, file);
+        try self.named(a, file);
         const cwd = Io.Dir.cwd();
-        const stat = try cwd.statFile(self.io, real, .{ .follow_symlinks = false });
+        // Opening something else can wait for ever.
+        const kind = (try cwd.statFile(self.io, file, .{})).kind;
+        if (kind != .file) {
+            _ = try self.canonical(a, file);
+            return error.NotRegularFile;
+        }
+        const it = try cwd.openFile(self.io, file, .{});
+        defer it.close(self.io);
+        const stat = try it.stat(self.io);
         if (stat.kind != .file) return error.NotRegularFile;
+        // The system knows where an open file lies, which is far cheaper than following its path. A file with several
+        // names can have one of the others there.
+        var buf: [Io.Dir.max_path_bytes]u8 = undefined;
+        if (self.seen != null or !self.contains(buf[0..try it.realPath(self.io, &buf)])) {
+            const real = try self.canonical(a, file);
+            if (self.seen) |seen| if (@import("../rust/paths.zig").below(seen.dir, real) != null) {
+                try seen.lock.lock(self.io);
+                defer seen.lock.unlock(self.io);
+                if (!seen.files.contains(real)) try seen.files.put(seen.a, try seen.a.dupe(u8, real), {});
+            };
+        }
         // Before the bytes, so that what changes meanwhile differs from what is noted.
         if (self.witness) |w| try w.found(file, .of(stat));
-        if (self.seen) |seen| if (@import("../rust/paths.zig").below(seen.dir, real) != null) {
-            try seen.lock.lock(self.io);
-            defer seen.lock.unlock(self.io);
-            if (!seen.files.contains(real)) try seen.files.put(seen.a, try seen.a.dupe(u8, real), {});
-        };
-        return cwd.readFileAlloc(self.io, real, a, .limited(64 << 20));
+        if (stat.size > 64 << 20) return error.StreamTooLong;
+        const out = try a.alloc(u8, @intCast(stat.size));
+        errdefer a.free(out);
+        if (try it.readPositionalAll(self.io, out, 0) != out.len) return error.SourceChanged;
+        return out;
     }
 };
+
+/// Reads a source once more, to show a part of it. Its crate was built from a file that `Reader.read` had allowed.
+pub fn again(a: A, file: S) anyerror!S {
+    const self: Reader = .{ .io = Io.Threaded.global_single_threaded.io(), .roots = &.{path.dirname(file) orelse return error.InvalidPath} };
+    return self.bytes(a, file);
+}
 
 /// Every file that a build read or looked for, as it was then. While `holds` says yes, reading again gives the same.
 pub const Witness = struct {

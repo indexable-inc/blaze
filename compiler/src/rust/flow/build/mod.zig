@@ -1163,12 +1163,13 @@ pub fn inner(a: A, ts: ty.Types, h: *const hir.Body, t: *const typed.Typed, outp
         if (h.pats[j] == .wild or s.simple(p)) continue;
         try s.bind(p, try s.read(s.locals.items[i].ty, .of(l)), h.pat_origins[j]);
     }
-    if (env) |capture| if (capture.binds) for (capture.record.captures, 0..) |cap, i| {
+    if (env) |capture| for (capture.record.captures[0..capture.binds], 0..) |cap, i| {
         const from = h.locals[@backingInt(cap.local)];
         const own = try s.local(cap.ty, facts.mutable[@backingInt(cap.local)], from.name, from.origin);
         try s.live(own, from.origin);
         try s.assign(.of(own), .{ .use = try s.read(cap.ty, try capture.slot(&s, i)) }, from.origin);
         s.map[@backingInt(cap.local)] = own;
+        if (i < capture.params.len) try s.ascribe(capture.params[i].pat, .of(own), from.origin);
     };
     s.root = h.value;
     try s.into(h.value, .of(.ret));

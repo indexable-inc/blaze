@@ -146,7 +146,7 @@ pub fn Interner(comptime T: type, comptime known: []const []const T, comptime sh
             const start = try w.room((n - from) * chunk, @alignOf(u32));
             for (from..n) |i| {
                 const to = start + (i - from) * chunk;
-                @memcpy(w.bytes.items[to..][0..chunk], dense.bytes(self.chunks[i].load(.monotonic).?[0..chunk_words]));
+                @memcpy(w.file.bytes()[to..][0..chunk], dense.bytes(self.chunks[i].load(.monotonic).?[0..chunk_words]));
                 w.point(at + @offsetOf(Self, "chunks") + i * @sizeOf(usize), to);
             }
         }

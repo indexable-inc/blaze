@@ -4,7 +4,6 @@ const std = @import("std");
 const host = @import("../rust/host/mod.zig");
 const graph = @import("../rust/package/mod.zig");
 const now = @import("../accel/platform.zig").now;
-const here = (graph.Options{}).target;
 const Unit = graph.Unit;
 const Io = std.Io;
 const S = []const u8;
@@ -20,9 +19,27 @@ pub const Spent = struct {
     running: [2]u64 = @splat(0),
     /// Planning, reading and comparing.
     other: [2]u64 = @splat(0),
+
+    fn lane(s: Spent) u64 {
+        return s.compiling[0] + s.running[0] + s.other[0];
+    }
 };
 
-fn onSystem(id: [32]u8, target: S) [32]u8 {
+fn owned(a: A, options: graph.Options) !graph.Options {
+    var out = options;
+    const features = try a.alloc(S, options.features.len);
+    for (features, options.features) |*to, from| to.* = try a.dupe(u8, from);
+    out.features = features;
+    return out;
+}
+
+/// What makes a task one: a program, and for a script also the system that it is told. A plan for another system can
+/// need one script for both, for a crate that a macro uses too.
+fn taskKey(unit: Unit, id: [32]u8) ![32]u8 {
+    if (unit.target.kind != .build) return id;
+    const target = for (unit.run_env) |v| {
+        if (std.mem.eql(u8, v.name, "TARGET")) break v.value;
+    } else return error.MissingScriptTarget;
     var h = std.crypto.hash.Blake3.init(.{});
     h.update(&id);
     h.update(target);
@@ -36,14 +53,15 @@ const Item = struct {
     /// Where it was seen first, and as which unit there.
     root: S,
     unit: usize,
-    /// The triple that the root is built for.
-    target: S,
+    /// With which the root is planned. `unit` is a place in that plan and in no other.
+    options: graph.Options,
     /// Tasks before it whose outputs it needs.
     needs: []const u32,
     roots: usize = 0,
     state: enum { waiting, running, good, refused, blocked } = .waiting,
     err: S = "",
     detail: S = "",
+    spent: Spent = .{},
 };
 
 pub const Queue = struct {
@@ -71,7 +89,7 @@ pub const Queue = struct {
     settled: usize = 0,
     said: u64 = 0,
 
-    pub fn add(q: *Queue, a: A, cache: *host.Cache, root: S, target: S, units: []const Unit, needed: []const bool, macros: bool) !void {
+    pub fn add(q: *Queue, a: A, cache: *host.Cache, root: S, options: graph.Options, units: []const Unit, needed: []const bool, macros: bool) !void {
         const need = try host.Cache.required(a, units, needed);
         var planner = host.modules.Planner{ .a = a, .io = q.io, .cache = cache };
         const ids = try a.alloc([32]u8, units.len);
@@ -90,15 +108,14 @@ pub const Queue = struct {
                 return;
             };
             if (unit.target.kind != .build and !(macros and unit.target.kind == .proc_macro)) continue;
-            // A script runs once for each system, and its program is the same.
-            const g = try q.items.getOrPut(q.a, if (unit.target.kind == .build and !std.mem.eql(u8, target, here)) onSystem(ids[i], target) else ids[i]);
+            const g = try q.items.getOrPut(q.a, try taskKey(unit, ids[i]));
             task[i] = @intCast(g.index);
             if (!g.found_existing) {
                 only[i] = true;
                 defer only[i] = false;
                 var needs: std.ArrayList(u32) = .empty;
                 for (try host.Cache.required(a, units, only), 0..) |up, k| if (up and k != i and units[k].target.kind == .build) try needs.append(q.a, task[k].?);
-                g.value_ptr.* = .{ .name = try std.fmt.allocPrint(q.a, "{s}{s}-{s}", .{ if (unit.target.kind == .build) "" else "the macros of ", unit.package.name, unit.package.version }), .root = try q.a.dupe(u8, root), .unit = i, .target = target, .needs = needs.items };
+                g.value_ptr.* = .{ .name = try std.fmt.allocPrint(q.a, "{s}{s}-{s}", .{ if (unit.target.kind == .build) "" else "the macros of ", unit.package.name, unit.package.version }), .root = try q.a.dupe(u8, root), .unit = i, .options = try owned(q.a, options), .needs = needs.items };
             }
             g.value_ptr.roots += 1;
             try mine.append(q.a, @intCast(g.index));
@@ -153,7 +170,7 @@ pub const Queue = struct {
             }
             const item = q.items.values()[i];
             const answer = blk: {
-                child.?.stdin.?.writeStreamingAll(q.io, try std.fmt.allocPrint(a, "{f}\n", .{std.json.fmt(.{ .root = item.root, .unit = item.unit, .target = item.target }, .{})})) catch break :blk null;
+                child.?.stdin.?.writeStreamingAll(q.io, try std.fmt.allocPrint(a, "{f}\n", .{std.json.fmt(.{ .root = item.root, .unit = item.unit, .options = item.options }, .{})})) catch break :blk null;
                 break :blk from.interface.takeDelimiter('\n') catch null;
             };
             if (answer) |line| {
@@ -205,6 +222,7 @@ pub const Queue = struct {
         defer q.changed.broadcast(q.io);
         const item = &q.items.values()[i];
         item.state = if (done.good) .good else .refused;
+        item.spent = done.spent;
         q.settled += 1;
         q.compiled += done.compiled;
         q.executions += done.executions;
@@ -241,6 +259,13 @@ pub const Queue = struct {
         defer arena.deinit();
         const a = arena.allocator();
         if (try host.images.Store.open(a, q.io, store.home)) |b| if (b.count > store.count) {
+            // The library that runs macros is in no key of a program or an output, so the larger store takes a new one.
+            if (std.mem.eql(u8, try b.makers(a), try store.makers(a))) {
+                if (std.mem.eql(u8, b.library orelse "", store.library orelse "")) return;
+                var moved = b;
+                moved.library = store.library;
+                return moved.commit(a);
+            }
             if (over) try q.w.print("readers keep the {d} outputs of tools {s}: this run has {d}. Run it with the roots of the larger run (--all).\n", .{ b.count, b.tools[0..8], store.count });
             return;
         };
@@ -268,6 +293,19 @@ pub const Queue = struct {
             const wall, const processor = @field(q.spent, name);
             try q.w.print("{s}: {d} s in the lanes, {d} s of processor\n", .{ name, wall / std.time.ns_per_s, processor / std.time.ns_per_s });
         }
+        const slow = try q.a.dupe(u32, q.order);
+        std.mem.sort(u32, slow, @as([]const Item, items), struct {
+            fn before(all: []const Item, x: u32, y: u32) bool {
+                return all[x].spent.lane() > all[y].spent.lane();
+            }
+        }.before);
+        for (slow[0..@min(slow.len, 10)]) |i| {
+            const spent = items[i].spent;
+            if (spent.lane() < std.time.ns_per_s) break;
+            try q.w.print("  slow {s}:", .{items[i].name});
+            inline for (comptime std.meta.fieldNames(Spent)) |name| try q.w.print(" {s} {d:.1} s ({d:.1} s of processor)", .{ name, @as(f64, @floatFromInt(@field(spent, name)[0])) / std.time.ns_per_s, @as(f64, @floatFromInt(@field(spent, name)[1])) / std.time.ns_per_s });
+            try q.w.writeByte('\n');
+        }
         try q.w.print("roots: {d} of {d} have all they need, {d} not planned\n", .{ whole, q.plans.items.len, q.unplanned });
         var left = top;
         for (q.order) |i| {
@@ -280,3 +318,23 @@ pub const Queue = struct {
         return @intFromBool(refused != 0);
     }
 };
+
+test "rust.session a script runs once for each system that one plan needs it for" {
+    const t = std.testing;
+    const Env = std.meta.Elem(@FieldType(Unit, "run_env"));
+    const mac = [_]Env{.{ .name = "TARGET", .value = "aarch64-apple-darwin" }};
+    const windows = [_]Env{.{ .name = "TARGET", .value = "x86_64-pc-windows-msvc" }};
+    var units: [3]Unit = undefined;
+    for (&units, [_][]const Env{ &mac, &windows, &windows }) |*unit, env| {
+        unit.target.kind = .build;
+        unit.run_env = env;
+    }
+    units[2].target.kind = .proc_macro;
+    const id: [32]u8 = @splat(7);
+    const here = try taskKey(units[0], id);
+    const there = try taskKey(units[1], id);
+    try t.expect(!std.mem.eql(u8, &here, &there));
+    try t.expectEqualDeep(id, try taskKey(units[2], id));
+    units[0].run_env = &.{};
+    try t.expectError(error.MissingScriptTarget, taskKey(units[0], id));
+}

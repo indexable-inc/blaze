@@ -11,7 +11,10 @@
 #include <sys/vnode.h>
 #include <unistd.h>
 
-static char *own[2];
+#ifndef BLAZE_MACRO_PARENTS
+enum { OWN = 2 };
+static char *own[OWN];
+#define REFUSED(path) ((void)0)
 
 // Before `main`, so that no script can name other directories. A script does not see the variable either, and the
 // programs that it starts do not load this file.
@@ -23,17 +26,22 @@ __attribute__((constructor)) static void start(void) {
     }
     unsetenv("DYLD_INSERT_LIBRARIES");
 }
+#endif
 
 static int parent(const char *path) {
     if (errno != EPERM || !path || path[0] != '/') return 0;
     const size_t n = strlen(path);
-    for (int i = 0; i < 2; i++)
+    for (int i = 0; i < OWN; i++)
         if (own[i] && !strncmp(own[i], path, n) && own[i][n] == '/') return 1;
     return 0;
 }
 
 static int fixed(int result, const char *path, struct stat *to) {
-    if (result == 0 || !parent(path)) return result;
+    if (result == 0) return result;
+    if (!parent(path)) {
+        REFUSED(path);
+        return result;
+    }
     memset(to, 0, sizeof(*to));
     to->st_mode = S_IFDIR | 0755;
     return 0;

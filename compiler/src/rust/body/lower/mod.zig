@@ -157,7 +157,7 @@ fn Builder(comptime Names: type) type {
             return o;
         }
         pub fn text(b: *B, tok: t.Token) ids.Symbol {
-            return b.source().tokens.text[@backingInt(tok)];
+            return b.source().tokens.text.at(@backingInt(tok));
         }
         /// `t.0.1` has one token for both indexes.
         fn fieldName(b: *B, tok: t.Token, part: @FieldType(@FieldType(t.Node, "expr_field"), "part")) !ids.Symbol {

@@ -791,7 +791,7 @@ fn Pass(comptime Q: type) type {
                     }
                     break :blk row;
                 },
-                .closure => |c| blk: {
+                inline .closure, .coroutine_closure => |c| blk: {
                     if (comptime Q == @TypeOf(null)) return error.GapDropFields;
                     break :blk s.ts.items(try types.fold.erase(s.ts, try types.fold.subst(s.ts, (try (try s.solving()).closure(c.def)).captures, c.args)));
                 },

@@ -45,7 +45,7 @@ pub const Shared = struct {
         key: session.Key,
         id: usize,
         crate: ?*const Crate = null,
-        arena: std.heap.ArenaAllocator,
+        arena: @import("../fast/arena.zig"),
         deps: []const *Entry,
         /// Sessions, and crates here that depend on it.
         users: usize,
@@ -234,7 +234,7 @@ pub const Shared = struct {
         e.instructions = meter.spent();
         plan.ns[index] = e.ns;
         plan.instructions[index] = e.instructions;
-        e.bytes = e.arena.queryCapacity();
+        e.bytes = e.arena.capacity();
         _ = s.used.fetchAdd(e.bytes, .monotonic);
         s.lock.lockUncancelable(s.io);
         defer s.lock.unlock(s.io);
