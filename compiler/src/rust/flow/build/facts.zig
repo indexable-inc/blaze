@@ -28,6 +28,8 @@ pub const Facts = struct {
     defaults: std.AutoHashMapUnmanaged(usize, []const ?g.Operand) = .empty,
     constructors: std.AutoHashMapUnmanaged(ids.Def, Constructor) = .empty,
     field_index: std.AutoHashMapUnmanaged(struct { def: ids.Def, name: ids.Symbol }, u32) = .empty,
+    /// The type of an enum's discriminant, for each enum matched or cast.
+    tags: std.AutoHashMapUnmanaged(ty.Ty, ty.Ty) = .empty,
     variants: std.AutoHashMapUnmanaged(struct { t: ty.Ty, index: u32 }, Variant) = .empty,
     drop_fields: std.AutoHashMapUnmanaged(ty.Ty, ty.List) = .empty,
     behavior: std.AutoHashMapUnmanaged(ty.Ty, Behavior) = .empty,
@@ -289,7 +291,13 @@ pub fn collect(a: std.mem.Allocator, ts: ty.Types, q: anytype, cache: *types.sol
     for (t.pat_derefs) |chain| for (try facts.unions.collect(a, q, &solver, chain)) |arg| {
         _ = try facts.classify(&solver, arg.term(), 0);
     };
-    var tags: std.AutoHashMapUnmanaged(ty.Ty, ty.Ty) = .empty;
+    for (h.exprs) |node| {
+        if (node != .cast) continue;
+        const from = t.expr_ty[@backingInt(node.cast.value)];
+        if (ts.tag(from) != .adt) continue;
+        const info = try q.adt(ts.get(from).adt.def);
+        if (info.kind == .enum_) try facts.tags.put(a, from, .prim(info.repr.int orelse .isize));
+    }
     for (t.pat_resolution, t.pat_ty) |res, value| {
         if (res != .variant) continue;
         const k = ts.get(value);
@@ -298,9 +306,8 @@ pub fn collect(a: std.mem.Allocator, ts: ty.Types, q: anytype, cache: *types.sol
         if (slot.found_existing) continue;
         const info = try q.adt(k.adt.def);
         if (info.kind == .union_ or res.variant >= info.variants.len) return error.GapVariantPattern;
-        const tag = try tags.getOrPut(a, value);
+        const tag = try facts.tags.getOrPut(a, value);
         if (!tag.found_existing) {
-            for (info.variants) |v| if (v.discriminant == .explicit) return error.GapExplicitDiscriminant;
             tag.value_ptr.* = .prim(info.repr.int orelse .isize);
         }
         const variant = info.variants[res.variant];
