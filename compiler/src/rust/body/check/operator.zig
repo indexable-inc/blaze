@@ -87,7 +87,13 @@ pub fn unary(c: anytype, e: E, x: @FieldType(h.Node, "unary"), value: T) anyerro
     return apply(c, e, op, .{ .at = x.value, .ty = value }, null);
 }
 
-pub fn index(c: anytype, e: E, x: @FieldType(h.Node, "index"), base: T, idx: T) anyerror!T {
+pub fn index(c: anytype, e: E, x: @FieldType(h.Node, "index"), base: T, known: T) anyerror!T {
+    var idx = known;
+    // A loop variable has its type only after the iterator is solved.
+    if (c.ts.tag(idx) == .infer and c.ts.get(idx).infer.kind == .general) {
+        try calls.solve(c, false);
+        idx = c.table.shallow(idx);
+    }
     var current = base;
     const mut = mutating(c, e);
     for (0..64) |_| {
