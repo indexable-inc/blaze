@@ -12,10 +12,10 @@ const Subject = struct {
         const i = @backingInt(e);
         const t = s.t.expr_ty[i];
         if (s.t.adjust_at[i] != s.t.adjust_at[i + 1]) return error.GapAdjustedScrutinee;
-        if (s.ts.tag(t) == .tuple) return .{ .t = t, .value = try scrutinee(s, e) };
+        if (s.ts.tag(t) == .tuple or s.ts.tag(t) == .ref) return .{ .t = t, .value = try scrutinee(s, e) };
         if (s.ts.tag(t) != .prim) return error.GapAggregatePattern;
         try scalar(s, t);
-        return .{ .t = t, .value = try s.operand(e) };
+        return .{ .t = t, .value = try scrutinee(s, e) };
     }
 
     fn scalar(s: anytype, t: ty.Ty) !void {
@@ -26,12 +26,28 @@ const Subject = struct {
         }
     }
 
-    fn bind(self: Subject, s: anytype, p: hir.Pat, tested: bool, depth: usize) anyerror!void {
+    fn through(self: Subject, s: anytype, inner: ty.Ty) anyerror!Subject {
+        const p = switch (self.value) {
+            .copy, .move => |v| v,
+            .constant => return error.GapPatternConstantDeref,
+        };
+        return .{ .t = inner, .value = try s.read(inner, try s.project(p, .deref)) };
+    }
+    fn adjusted(self: Subject, s: anytype, p: hir.Pat) anyerror!Subject {
+        var current = self;
+        for (s.t.pat_derefs[@backingInt(p)]) |ref| {
+            if (s.ts.tag(ref) != .ref) return error.InvalidPatternAdjustment;
+            current = try current.through(s, s.ts.get(ref).ref.ty);
+        }
+        return current;
+    }
+    fn bind(raw: Subject, s: anytype, p: hir.Pat, tested: bool, depth: usize) anyerror!void {
         if (depth >= 128) return error.GapPatternDepth;
         const i = @backingInt(p);
-        if (s.t.pat_derefs[i].len != 0) return error.GapPatternDeref;
+        const self = try raw.adjusted(s, p);
         switch (s.h.pats[i]) {
             .bind => try s.bind(p, self.value, s.h.pat_origins[i]),
+            .ref => |r| try (try self.through(s, s.t.pat_ty[@backingInt(r.pat)])).bind(s, r.pat, tested, depth + 1),
             .wild => {},
             .tuple => |r| {
                 var fields = try Fields.init(s, self, r);
@@ -40,7 +56,7 @@ const Subject = struct {
                 }
             },
             .range, .value, .or_ => if (!tested) return error.GapUntestedLetPattern,
-            .path, .guard, .ref, .deref, .box, .slice, .tuple_struct, .struct_, .rest, .never, .err => return error.GapDestructuringBinding,
+            .path, .guard, .deref, .box, .slice, .tuple_struct, .struct_, .rest, .never, .err => return error.GapDestructuringBinding,
         }
     }
 
@@ -60,16 +76,16 @@ const Subject = struct {
         s.finish(.{ .goto = no }, o);
     }
 
-    fn decide(self: Subject, s: anytype, p: hir.Pat, yes: g.Block, no: g.Block, depth: usize, alternative: bool) anyerror!void {
+    fn decide(raw: Subject, s: anytype, p: hir.Pat, yes: g.Block, no: g.Block, depth: usize, alternative: bool) anyerror!void {
         if (depth == 128) return error.GapPatternDepth;
         const i = @backingInt(p);
         const o = s.h.pat_origins[i];
-        if (s.t.pat_derefs[i].len != 0) return error.GapPatternDeref;
+        const self = try raw.adjusted(s, p);
         switch (s.h.pats[i]) {
             .wild => s.finish(.{ .goto = yes }, o),
             .bind => |b| {
                 if (alternative) return error.GapOrPatternBinding;
-                if (b.sub != .none or s.t.pat_mode[i] != .move) return error.GapNestedBinding;
+                if (b.sub != .none) return error.GapNestedBinding;
                 s.finish(.{ .goto = yes }, o);
             },
             .value => |e| {
@@ -104,7 +120,8 @@ const Subject = struct {
             },
             .path => return error.GapConstantPattern,
             .guard => return error.GapGuardPattern,
-            .ref, .deref, .box => return error.GapPatternDeref,
+            .ref => |r| try (try self.through(s, s.t.pat_ty[@backingInt(r.pat)])).decide(s, r.pat, yes, no, depth + 1, alternative),
+            .deref, .box => return error.GapPatternDeref,
             .slice, .tuple_struct, .struct_ => return error.GapAggregatePattern,
             .rest, .never, .err => return error.InvalidScalarPattern,
         }
@@ -156,7 +173,7 @@ const Fields = struct {
     }
 };
 
-pub fn tupleBind(s: anytype, p: hir.Pat, v: g.Operand, _: hir.Origin) anyerror!void {
+pub fn destructure(s: anytype, p: hir.Pat, v: g.Operand, _: hir.Origin) anyerror!void {
     const subject = Subject{ .t = s.t.pat_ty[@backingInt(p)], .value = v };
     try subject.bind(s, p, false, 0);
 }

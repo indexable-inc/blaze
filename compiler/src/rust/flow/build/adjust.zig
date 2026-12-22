@@ -61,7 +61,7 @@ pub fn apply(s: anytype, e: h.Expr, d: g.Place, steps: []const typed.Adjust) any
             .never_to_any => return error.GapNeverAdjustment,
             .deref => unreachable,
             inline .reify_fn, .unsafe_fn, .closure_fn, .unsize, .mut_to_const_ptr, .array_to_ptr => |_, k| {
-                const cast: g.CastKind = switch (k) {
+                const cast_kind: g.CastKind = switch (k) {
                     .reify_fn => .reify_fn,
                     .unsafe_fn => .unsafe_fn,
                     .closure_fn => .closure_fn,
@@ -69,7 +69,7 @@ pub fn apply(s: anytype, e: h.Expr, d: g.Place, steps: []const typed.Adjust) any
                     .mut_to_const_ptr, .array_to_ptr => .ptr_to_ptr,
                     else => unreachable,
                 };
-                try s.assign(dst, .{ .cast = .{ .kind = cast, .value = try s.read(t, p), .ty = adj.target } }, o);
+                try s.assign(dst, .{ .cast = .{ .kind = cast_kind, .value = try s.read(t, p), .ty = adj.target } }, o);
             },
         }
         if (j + 1 == steps.len) return;
@@ -77,4 +77,21 @@ pub fn apply(s: anytype, e: h.Expr, d: g.Place, steps: []const typed.Adjust) any
         t = adj.target;
     }
     try s.assign(d, .{ .use = try s.read(t, p) }, o);
+}
+
+pub fn cast(s: anytype, value: h.Expr, d: g.Place, t: ty.Ty, o: h.Origin) anyerror!void {
+    const from = s.ts.get(s.result(value));
+    const to = s.ts.get(t);
+    const k: g.CastKind = if (to == .ptr) switch (from) {
+        .ptr, .ref => .ptr_to_ptr,
+        .fn_ptr => .fn_ptr_to_ptr,
+        .prim => .with_exposed_provenance,
+        else => return error.GapPointerCast,
+    } else if (to == .prim and (from == .ptr or from == .fn_ptr)) .expose_address else blk: {
+        if (from != .prim or to != .prim) return error.GapPointerCast;
+        const ff = @backingInt(from.prim) >= @backingInt(ty.Prim.f16);
+        const ft = @backingInt(to.prim) >= @backingInt(ty.Prim.f16);
+        break :blk if (ff) (if (ft) .float_to_float else .float_to_int) else if (ft) .int_to_float else .int_to_int;
+    };
+    try s.assign(d, .{ .cast = .{ .kind = k, .ty = t, .value = try s.operand(value) } }, o);
 }

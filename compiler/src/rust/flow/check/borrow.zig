@@ -226,7 +226,12 @@ const Analysis = struct {
                     try s.operand(op);
                 }
             },
-            .repeat, .raw_ref, .thread_local, .cast => return error.IndirectLoan,
+            .cast => |v| switch (v.kind) {
+                .unsize, .transmute, .dyn_star => return error.IndirectLoan,
+                .ptr_to_ptr, .fn_ptr_to_ptr, .expose_address, .with_exposed_provenance, .reify_fn, .unsafe_fn, .closure_fn, .int_to_float, .int_to_int, .float_to_float, .float_to_int => try s.operand(v.value),
+            },
+            .raw_ref => |v| try s.place(v.place, .read),
+            .repeat, .thread_local => return error.IndirectLoan,
         }
         try s.place(dest, .write);
     }

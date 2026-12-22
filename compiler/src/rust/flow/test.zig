@@ -256,6 +256,9 @@ test "rust.flow source through lowered graphs" {
         .{ "fn f()->i32{loop{break 9;}}", 9 },
         .{ "fn f()->i32{let mut x=1;if x==1{x=8;}x}", 8 },
         .{ "fn f()->i32{let x=12;x/3}", 4 },
+        .{ "fn f()->i32{let x=8;let ref y=x;*y}", 8 },
+        .{ "fn f()->i32{if let 1=1 && true {9}else{3}}", 9 },
+        .{ "fn f()->i32{let 1=2 else{return 7};3}", 7 },
         .{ "fn f()->i32{if false && true {1}else{5}}", 5 },
     };
     for (cases) |case| {
@@ -313,6 +316,9 @@ test "rust.flow closure environment and captured loan lifetime" {
     try ts.global.init(a);
     try ts.local.?.init(a);
     const cases = [_]struct { []const u8, u16 }{
+        .{ "fn f(x:&i32)->i32 {*x=3; *x}", 594 },
+        .{ "fn f(x:i32)->i32 {let _n=2.5f32; x}", 0 },
+        .{ "fn f(x:i32)->i32 {let _p=&x as *const i32; x}", 0 },
         .{ "fn f(t:(i32,i32))->i32 {let add=|x:i32| x+t.1; add(2)}", 0 },
         .{ "fn f(mut x:i32)->i32 {let mut inc=|| {x+=1;}; inc(); x}", 0 },
         .{ "fn f(mut x:i32)->i32 {let get=|| x; x=2; get()}", 506 },
@@ -336,7 +342,8 @@ test "rust.flow closure environment and captured loan lifetime" {
             try t.expectEqual(case[1], @backingInt(out.fault.code));
         } else {
             try t.expect(out == .body);
-            try t.expectEqual(1, children.items.len);
+            try t.expectEqual(checked.closures.len, children.items.len);
+            if (children.items.len == 0) continue;
             try t.expectEqual(checked.closures[0].def, children.items[0].owner);
             try t.expectEqual(.lowered, children.items[0].phase);
         }

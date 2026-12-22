@@ -201,22 +201,30 @@ const Builder = struct {
 
     pub fn bind(s: *Builder, p: hir.Pat, v: ?g.Operand, o: O) anyerror!void {
         const i = @backingInt(p);
-        if (s.t.pat_derefs[i].len != 0) return error.GapPatternDeref;
         switch (s.h.pats[i]) {
             .wild => {},
             .bind => |b| {
                 if (b.sub != .none) return error.GapNestedBinding;
-                if (s.t.pat_mode[i] != .move) return error.GapRefBinding;
                 const at = @backingInt(b.local);
                 if (s.map[at] != null) return error.DuplicateBinding;
                 const info = s.h.locals[at];
                 const l = try s.local(s.t.local_ty[at], b.mode.is_mut, info.name, info.origin);
                 s.map[at] = l;
                 try s.live(l, o);
-                if (v) |value| try s.assign(P.of(l), .{ .use = value }, o);
+                if (v) |value| switch (s.t.pat_mode[i]) {
+                    .move => try s.assign(.of(l), .{ .use = value }, o),
+                    .ref => |mut| {
+                        const src = switch (value) {
+                            .copy, .move => |src| src,
+                            .constant => return error.GapRefTemporary,
+                        };
+                        s.region += 1;
+                        try s.assign(.of(l), .{ .ref = .{ .kind = if (mut == .mut) .mutable else .shared, .region = @fromBackingInt(s.region), .place = src } }, o);
+                    },
+                };
             },
-            .tuple => try pattern.tupleBind(s, p, v orelse return error.GapUninitializedTuple, o),
-            .rest, .never, .path, .value, .range, .ref, .deref, .box, .slice, .tuple_struct, .struct_, .or_, .guard, .err => return error.GapDestructuringBinding,
+            .tuple, .ref => try pattern.destructure(s, p, v orelse return error.GapUninitializedTuple, o),
+            .rest, .never, .path, .value, .range, .deref, .box, .slice, .tuple_struct, .struct_, .or_, .guard, .err => return error.GapDestructuringBinding,
         }
     }
     pub fn copyable(s: *Builder, t: T, depth: u32) anyerror!bool {
@@ -266,7 +274,7 @@ const Builder = struct {
         const i = @backingInt(e);
         return s.t.adjusts[s.t.adjust_at[i]..s.t.adjust_at[i + 1]];
     }
-    fn result(s: *Builder, e: E) T {
+    pub fn result(s: *Builder, e: E) T {
         const adj = s.adjustments(e);
         return if (adj.len == 0) s.t.expr_ty[@backingInt(e)] else adj[adj.len - 1].target;
     }
@@ -431,7 +439,7 @@ const Builder = struct {
                                 continue;
                             }
                             const base = s.active.items.len;
-                            const value = if (l.init.unwrap()) |init| (if (s.h.pats[@backingInt(l.pat)] == .tuple) try pattern.scrutinee(s, init) else try s.operand(init)) else null;
+                            const value = if (l.init.unwrap()) |init| (if (s.h.pats[@backingInt(l.pat)] != .bind or s.t.pat_mode[@backingInt(l.pat)] == .ref) try pattern.scrutinee(s, init) else try s.operand(init)) else null;
                             const before = s.active.items.len;
                             try s.bind(l.pat, value, at);
                             const bindings = s.active.items[before..];
@@ -499,15 +507,7 @@ const Builder = struct {
                 s.finish(.{ .yield = .{ .value = payload, .resume_at = next, .resume_arg = d, .on_drop = null } }, o);
                 s.start(next);
             },
-            .cast => |v| {
-                const from = s.ts.get(s.result(v.value));
-                const to = s.ts.get(t);
-                if (from != .prim or to != .prim) return error.GapPointerCast;
-                const float_from = @backingInt(from.prim) >= @backingInt(ty.Prim.f16);
-                const float_to = @backingInt(to.prim) >= @backingInt(ty.Prim.f16);
-                const k: g.CastKind = if (float_from) (if (float_to) .float_to_float else .float_to_int) else if (float_to) .int_to_float else .int_to_int;
-                try s.assign(d, .{ .cast = .{ .kind = k, .ty = t, .value = try s.operand(v.value) } }, o);
-            },
+            .cast => |v| try adjust.cast(s, v.value, d, t, o),
             .method => |v| {
                 if (r != .item) return error.GapMethod;
                 const ft = try s.ts.make(.{ .fn_def = .{ .def = r.item.def, .args = r.item.args } });
@@ -557,7 +557,7 @@ pub fn inner(a: A, ts: ty.Types, h: *const hir.Body, t: *const typed.Typed, outp
                 const l = @backingInt(b.local);
                 s.map[l] = try s.local(t.local_ty[l], b.mode.is_mut, h.locals[l].name, h.pat_origins[i]);
             },
-            .wild, .tuple => _ = try s.local(t.pat_ty[i], false, .empty, h.pat_origins[i]),
+            .wild, .tuple, .ref => _ = try s.local(if (t.pat_derefs[i].len != 0) t.pat_derefs[i][0] else t.pat_ty[i], false, .empty, h.pat_origins[i]),
             else => return error.GapParameterPattern,
         }
     }
@@ -567,7 +567,7 @@ pub fn inner(a: A, ts: ty.Types, h: *const hir.Body, t: *const typed.Typed, outp
     }
     for (h.params, 1 + offset..) |p, i| {
         const j = @backingInt(p);
-        if (h.pats[j] == .tuple) try s.bind(p, try s.read(t.pat_ty[j], .of(@fromBackingInt(@as(u32, @intCast(i))))), h.pat_origins[j]);
+        if (h.pats[j] == .tuple or h.pats[j] == .ref) try s.bind(p, try s.read(t.pat_ty[j], .of(@fromBackingInt(@as(u32, @intCast(i))))), h.pat_origins[j]);
     }
     try s.into(h.value, .of(.ret));
     try s.end(0, o);
