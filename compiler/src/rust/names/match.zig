@@ -71,7 +71,7 @@ pub const Captures = struct {
                     n -= 1;
                     parent = stack[n];
                 },
-                .capture => |c| try self.values.put(a, .{ .parent = parent, .name = c.name }, .{ .start = e.start, .end = e.end, .kind = c.kind }),
+                .capture => |c| if (c.name != .empty) try self.values.put(a, .{ .parent = parent, .name = c.name }, .{ .start = e.start, .end = e.end, .kind = c.kind }),
                 .literal, .branch, .accept => unreachable,
             }
             next = e.prev;
@@ -119,11 +119,11 @@ const Compile = struct {
             i += 1;
             if (i >= last) return error.InvalidMatcher;
             if (tt.ident(tags[i])) {
-                if (last - i < 3 or tags[i + 1] != .colon or std.mem.eql(u8, self.pat.word(i), "_")) return error.InvalidMatcher;
-                const name: Symbol = try self.pat.symbols.intern(self.pat.word(i));
+                if (last - i < 3 or tags[i + 1] != .colon) return error.InvalidMatcher;
+                const name: Symbol = if (std.mem.eql(u8, self.pat.word(i), "_")) .empty else try self.pat.symbols.intern(self.pat.word(i));
                 const kind = std.meta.stringToEnum(Fragment, self.pat.word(i + 2)) orelse return error.UnknownFragment;
                 if (self.captures.paths.contains(name)) return error.DuplicateBinding;
-                try self.captures.paths.put(self.a, name, try self.a.dupe(u32, self.groups[0..level]));
+                if (name != .empty) try self.captures.paths.put(self.a, name, try self.a.dupe(u32, self.groups[0..level]));
                 try self.emit(.{ .capture = .{ .name = name, .kind = kind, .at = i } });
                 i += 3;
                 if (kind != .vis) nullable = false;
@@ -188,7 +188,8 @@ pub fn compile(a: A, pattern: View, start: u32, end: u32) !Matcher {
     return .{ .definition = pattern, .instructions = c.code.items, .paths = c.captures.paths };
 }
 
-// Restrictions apply across skipped groups, separator edges and loop backs.
+// rustc checks the token after a repetition and any explicit separator,
+// but does not enforce FIRST/FOLLOW disjointness on a bare loop back.
 // Each edge is traversed at most once per distinct restriction.
 const Follow = enum(u3) {
     expr,
@@ -250,8 +251,8 @@ fn checkFollowers(a: A, code: []const Op, view: View) !void {
             switch (code[pc]) {
                 .enter, .exit => try work.append(a, pc + 1),
                 .branch => |b| {
-                    try work.append(a, b.left);
-                    if (b.left != b.right) try work.append(a, b.right);
+                    if (b.left > pc) try work.append(a, b.left);
+                    if (b.left != b.right and b.right > pc) try work.append(a, b.right);
                 },
                 .accept, .literal, .capture => if (!follow.allows(code[pc], view)) return error.InvalidFragmentFollower,
             }
@@ -267,6 +268,7 @@ pub const Matcher = struct {
     /// Pattern storage outlives all captures. Histories live in the call arena.
     pub fn match(self: Matcher, a: A, input: View, first: u32, last: u32, parse: ?Parser) !?Captures {
         if (first > last or last >= input.tokens.tags.len) return error.InvalidMatcher;
+        const projection = try Projection.init(a, input, first, last);
         const pattern = self.definition;
         const code = self.instructions;
         var events: std.ArrayList(Event) = .empty;
@@ -311,10 +313,13 @@ pub const Matcher = struct {
                 }
             }
             for (ready.items) |s| visited[s.pc] = 0;
+            // At EOF a completed arm wins over starting another repetition
+            // with an empty visibility. Two complete parses still conflict.
+            if (at == last and done != null) fragment = null;
             if (fragment) |state| {
                 if (next.items.len != 0 or done != null) return error.Ambiguous;
                 const cap = code[state.pc].capture;
-                const finish = try consume(a, cap.kind, pattern.tokens.editionAt(cap.at), input, at, last, parse) orelse return null;
+                const finish = try consume(&projection, a, cap.kind, pattern.tokens.editionAt(cap.at), input, at, last, parse) orelse return null;
                 try next.append(a, try record(a, &events, state, at, finish));
                 at = finish;
             } else if (done) |state| {
@@ -336,7 +341,7 @@ fn isLiteral(t: Tag) bool {
 fn canStart(kind: Fragment, t: Tag, input: View, at: u32, edition: ids.Edition) bool {
     if (t == .eof) return kind == .vis;
     if (t == .open_none) return switch (kind) {
-        .tt, .expr, .expr_2021, .ty, .pat, .pat_param, .stmt, .item, .block, .path, .meta, .literal => true,
+        .tt, .expr, .expr_2021, .ty, .pat, .pat_param, .stmt, .item, .block, .path, .meta, .literal, .vis => true,
         else => false,
     };
     if (t == .close_none or t == .r_paren or t == .r_brace or t == .r_bracket) return false;
@@ -368,7 +373,70 @@ fn canStart(kind: Fragment, t: Tag, input: View, at: u32, edition: ids.Edition) 
     };
 }
 
-fn consume(a: A, kind: Fragment, edition: ids.Edition, input: View, at: u32, last: u32, parse: ?Parser) !?u32 {
+// The matcher sees an opaque nonterminal. Syntax must see a literal to
+// distinguish a const argument from a type. Project once per invocation,
+// keeping capture positions in the original buffer.
+pub fn literalGroup(v: View, i: u32) bool {
+    return v.tokens.tags[i] == .open_none and v.mate[i] - i == 2 and isLiteral(v.tokens.tags[i + 1]);
+}
+
+const Projection = struct {
+    tokens_: tokens.Tokens,
+    first: u32 = 0,
+    forward: []const u32 = &.{},
+    back: []const u32 = &.{},
+
+    fn init(a: A, v: View, first: u32, last: u32) !Projection {
+        const raw: Projection = .{ .tokens_ = v.tokens };
+        if (v.tokens.origin == null) return raw;
+        var i = first;
+        while (i < last) : (i += 1) if (literalGroup(v, i)) break;
+        if (i == last) return raw;
+        const len = last - first + 1;
+        const forward = try a.alloc(u32, len);
+        const back = try a.alloc(u32, len);
+        const tags = try a.alloc(Tag, len);
+        const text = try a.alloc(Symbol, len);
+        const origins = try a.alloc(tokens.Tokens.Origin, len);
+        i = first;
+        var n: u32 = 0;
+        while (i < last) : (n += 1) {
+            const group = literalGroup(v, i);
+            const pos = i + @as(u32, @intFromBool(group));
+            const end = if (group) i + 3 else i + 1;
+            if (end > last) return error.InvalidFragment;
+            @memset(forward[i - first .. end - first], n);
+            back[n] = i;
+            tags[n] = v.tokens.tags[pos];
+            text[n] = v.tokens.text[pos];
+            origins[n] = v.origin(pos);
+            i = end;
+        }
+        forward[last - first] = n;
+        back[n] = last;
+        tags[n] = .eof;
+        text[n] = .empty;
+        origins[n] = v.origin(last);
+        return .{ .first = first, .forward = forward, .back = back[0 .. n + 1], .tokens_ = .{ .tags = tags[0 .. n + 1], .text = text[0 .. n + 1], .origin = origins[0 .. n + 1], .edition = v.tokens.edition } };
+    }
+};
+
+fn consume(projection: *const Projection, a: A, kind: Fragment, edition: ids.Edition, input: View, at: u32, last: u32, parse: ?Parser) !?u32 {
+    if (input.tokens.tags[at] == .open_none) switch (kind) {
+        .literal, .vis, .path, .meta, .block, .item, .stmt => {
+            const close = input.mate[at];
+            if (close >= last) return null;
+            if (at + 1 == close) return if (kind == .vis) close + 1 else null;
+            if (!canStart(kind, input.tokens.tags[at + 1], input, at + 1, edition)) return null;
+            const end = try consumePlain(projection, a, kind, edition, input, at + 1, close, parse) orelse return null;
+            return if (end == close) close + 1 else null;
+        },
+        else => {},
+    };
+    return consumePlain(projection, a, kind, edition, input, at, last, parse);
+}
+
+fn consumePlain(projection: *const Projection, a: A, kind: Fragment, edition: ids.Edition, input: View, at: u32, last: u32, parse: ?Parser) !?u32 {
     const mode: entry.Entry = switch (kind) {
         .ident, .lifetime => return at + 1,
         .tt => switch (input.tokens.tags[at]) {
@@ -389,10 +457,13 @@ fn consume(a: A, kind: Fragment, edition: ids.Edition, input: View, at: u32, las
         inline else => |k| @field(entry.Entry, @tagName(k)),
     };
     const parseFragment = parse orelse return error.FragmentParserUnavailable;
-    var parsed = try parseFragment(a, &input.tokens, mode, at);
+    const start = if (projection.forward.len == 0) at else projection.forward[at - projection.first];
+    var parsed = try parseFragment(a, &projection.tokens_, mode, start);
     defer parsed.tree.deinit(a);
-    if (parsed.tree.errors.items.len != 0 or parsed.end <= at or parsed.end > last) return error.InvalidFragment;
-    return parsed.end;
+    if (parsed.tree.errors.items.len != 0 or parsed.end <= start) return error.InvalidFragment;
+    const end = if (projection.back.len == 0) parsed.end else if (parsed.end < projection.back.len) projection.back[parsed.end] else return error.InvalidFragment;
+    if (end > last) return error.InvalidFragment;
+    return end;
 }
 
 test "rust.names NFA empty nested captures, separator forks and local ambiguity" {
@@ -416,7 +487,7 @@ test "rust.names NFA empty nested captures, separator forks and local ambiguity"
         const frag = caps.get(name, &.{ 1, 1 }).?.fragment;
         try t.expectEqual(3, frag.end - frag.start);
     }
-    for ([_][]const u8{ "$($e:expr)*", "$p:pat |", "$x:ty $(,)? @" }) |src| {
+    for ([_][]const u8{ "$($e:expr)* @", "$p:pat |", "$x:ty $(,)? @" }) |src| {
         const invalid = try tt.lex(a, symbols, src, .rust2021);
         try t.expectError(error.InvalidFragmentFollower, compile(a, invalid, 0, @intCast(invalid.tokens.tags.len - 1)));
     }
