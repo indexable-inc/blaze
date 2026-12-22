@@ -65,7 +65,8 @@ pub const Compiler = struct {
             try roots.appendSlice(a, try host.modules.siblings(a, c.io, unit));
         };
         const front = try a.create(session.Session);
-        front.* = try c.library.program(a);
+        front.* = try c.library.program(a, std.heap.smp_allocator);
+        errdefer front.lane.deinit();
         _ = try files.build(plan, front, .{ .io = c.io, .roots = roots.items, .seen = seen }, c.workers);
         return .{ .plan = plan, .front = front };
     }

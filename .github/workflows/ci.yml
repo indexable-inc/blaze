@@ -38,6 +38,9 @@ jobs:
         with:
           persist-credentials: false
       - uses: ./.github/actions/zig
+      # The test that builds and runs a program with std needs it; elsewhere that test is skipped.
+      - uses: ./.github/actions/rust-src
+        if: startsWith(matrix.system, 'linux')
       - run: zig fmt --check .
         if: matrix.system == 'linux-x86_64'
       - run: zig build test --summary all

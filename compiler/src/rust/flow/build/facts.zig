@@ -152,7 +152,7 @@ pub const Facts = struct {
         const written = try types.fold.erase(ts, try types.fold.subst(ts, try solver.q.typeOf(field), args));
         if (!ts.flags(written).has_alias) return written;
         var concrete = written;
-        return if ((try solver.normalize(&concrete)).status == .yes) concrete else written;
+        return if ((try solver.normalize(&concrete)).status == .yes) types.fold.erase(ts, concrete) else written;
     }
     /// Records the fields that end one by one, and returns the most that one owes.
     fn divide(f: *Facts, solver: anytype, v: ty.Ty, info: anytype, depth: usize) anyerror!?Behavior {
@@ -408,7 +408,7 @@ pub fn copyBounds(facts: *Facts, a: std.mem.Allocator, ts: ty.Types, q: anytype,
         switch (q.kind(d)) {
             // The bound on Self in a default body is implicit.
             .trait => try preds.append(a, .of(.ty, try ts.make(.{ .is_trait = .{ .regions = 0, .trait = d, .args = try types.fold.erase(ts, try q.identity(d)), .polarity = .positive, .constness = .not } }))),
-            .impl, .assoc_fn, .fn_ => {},
+            .impl, .assoc_fn, .fn_, .assoc_const => {},
             else => break,
         }
     } else return error.GapCopyPredicateDepth;

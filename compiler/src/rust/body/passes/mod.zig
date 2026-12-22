@@ -615,6 +615,10 @@ test "rust.body call safety, constness and visibility use different facts" {
             return f.sigs[d.index];
         }
 
+        pub fn name(_: *@This(), _: ids.Def) ids.Symbol {
+            return .empty;
+        }
+
         pub fn parent(_: *@This(), _: ids.Def) ?ids.Def {
             return null;
         }

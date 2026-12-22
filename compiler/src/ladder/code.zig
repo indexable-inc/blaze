@@ -238,7 +238,7 @@ pub const Counts = struct {
 };
 
 /// How C is called on the system whose sources were read, whatever machine scores them.
-fn convention(triple: S) !@FieldType(mono.Product, "target") {
+pub fn convention(triple: S) !@FieldType(mono.Product, "target") {
     if (@import("../codegen/executable.zig").Target.parse(triple)) |t| return t.convention();
     return if (std.mem.eql(u8, triple, "x86_64-pc-windows-msvc")) .win64 else error.GapNativeTarget;
 }
@@ -253,7 +253,7 @@ pub fn score(db: *@import("../rust/session.zig").Database, keep: A, scratch: A, 
         }
         r.enter(.code);
         const root = db.crates[i];
-        var arena = std.heap.ArenaAllocator.init(scratch);
+        var arena: @import("../fast/arena.zig") = .init(scratch);
         defer arena.deinit();
         const a = arena.allocator();
         const start = now();

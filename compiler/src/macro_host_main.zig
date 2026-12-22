@@ -4,21 +4,22 @@ const std = @import("std");
 const batch = @import("rust/host/batch.zig");
 const Entry = extern struct { client: @FieldType(batch.Registration, "entry"), attribute: u8 };
 
-export fn blaze_macro_serve(entries: [*]const Entry, count: usize, packet: [*]const u8, len: usize) callconv(.c) c_int {
-    serve(entries[0..count], packet[0..len]) catch |err| {
+/// `blaze_macro_serve` in macro_parents.c, which programs look up, passes its arguments on.
+export fn blaze_macro_answer(entries: [*]const Entry, count: usize, packet: [*]const u8, len: usize, refused: batch.Refused) callconv(.c) c_int {
+    serve(entries[0..count], packet[0..len], refused) catch |err| {
         std.debug.print("macro {s}\n", .{@errorName(err)});
         return 1;
     };
     return 0;
 }
 
-fn serve(entries: []const Entry, packet: []const u8) !void {
+fn serve(entries: []const Entry, packet: []const u8, refused: batch.Refused) !void {
     var arena = std.heap.ArenaAllocator.init(std.heap.c_allocator);
     defer arena.deinit();
     const a = arena.allocator();
     const registry = try a.alloc(batch.Registration, entries.len);
     for (registry, entries) |*r, e| r.* = .{ .entry = e.client, .attribute = e.attribute != 0 };
-    var rest: []const u8 = try batch.serve(a, registry, packet);
+    var rest: []const u8 = try batch.serve(a, registry, packet, refused);
     while (rest.len != 0) {
         const n = std.c.write(1, rest.ptr, rest.len);
         if (n <= 0) return error.WriteFailed;

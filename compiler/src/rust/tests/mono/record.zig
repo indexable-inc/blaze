@@ -7,6 +7,8 @@ const compile = @import("../../compile.zig");
 const record = @import("../../mono/record.zig");
 const session = @import("../../session.zig");
 const bodies = @import("../../body/mod.zig");
+const names = @import("../../names/crate.zig");
+const Budget = @import("../../../fast/budget.zig").Budget;
 const A = std.mem.Allocator;
 const S = []const u8;
 
@@ -37,19 +39,34 @@ const shared =
 /// What `each` returns.
 const each = 2 + 4 + 5 + 3 + 1 + 1 + 6 + 2 + (8 + 2 + 1 + 20);
 
+/// A crate that programs use beside the library, with instances that name it, the library or a program.
+const middle =
+    \\#![no_core] use entry::*; pub struct M(pub i32);
+    \\impl Size for M { fn size(&self)->i32 {self.0} } impl Rank for M { fn rank(&self)->i32 {self.0+1} }
+    \\pub trait Near { fn near(&self)->i32; } impl<T:Size> Near for T { default fn near(&self)->i32 {self.size()} } impl Near for M { fn near(&self)->i32 {50} }
+    \\pub fn near<T:Near>(x:T)->i32 { x.near() }
+    \\static HERE:[i32;2]=[40,41];
+    \\pub fn middle()->i32 { size(M(10)) + rank(M(20)) + rank(Own(M(1))) + near(M(1)) + near(5u8) + HERE[1] + plain(M(3)) + at(1) }
+;
+/// What `middle` returns.
+const whole = 10 + 21 + 1 + 50 + 3 + 41 + 6 + 31;
+
 const Library = struct {
     arena: std.heap.ArenaAllocator,
     front: session.Session,
     db: session.Database,
+    /// `middle` and what programs share about it, if they use it.
+    beside: ?*const names.Crate = null,
+    common: ?*record.Common = null,
 
-    fn init(l: *Library, lanes: u32) !void {
-        l.arena = .init(t.allocator);
+    fn init(l: *Library, source: S, lanes: u32) !void {
+        l.* = .{ .arena = .init(t.allocator), .front = undefined, .db = undefined };
         errdefer l.arena.deinit();
         const a = l.arena.allocator();
         l.front = try .init(a, &.{});
         var none: mono.Product = .{};
         errdefer for (l.front.crates.items) |c| for (c.faults()) |f| std.debug.print("{t} {s}\n", .{ f.code, f.text });
-        _ = try compile.add(&l.front, shared, &none, .rust2024, &.{});
+        _ = try compile.add(&l.front, source, &none, .rust2024, &.{});
         l.db = try l.front.queries(lanes);
         var q = l.db.worker(a, 0);
         q.query_scratch = t.allocator;
@@ -57,16 +74,32 @@ const Library = struct {
         try q.buildIndex();
     }
 
+    fn addMiddle(l: *Library, source: S, budget: *Budget, room: usize) !void {
+        var front: session.Session = try .init(l.arena.allocator(), l.front.crates.items);
+        front.base = &l.db;
+        var none: mono.Product = .{};
+        l.beside = try compile.add(&front, source, &none, .rust2024, try l.arena.allocator().dupe(names.Dependency, &.{.{ .name = "entry", .crate = l.front.crates.items[0] }}));
+        l.common = try .create(budget, room);
+    }
+
     fn deinit(l: *Library) void {
+        if (l.common) |c| c.destroy();
         bodies.stored.dismiss(&l.db);
         l.arena.deinit();
     }
 
     fn program(l: *Library, a: A, source: S, product: *mono.Product) !void {
-        var front: session.Session = try .init(a, l.front.crates.items);
+        const library = l.front.crates.items[0];
+        var crates = [_]*const names.Crate{ library, l.beside orelse library };
+        const n: usize = if (l.beside != null) 2 else 1;
+        var front: session.Session = try .init(a, crates[0..n]);
         front.base = &l.db;
-        const text = try std.mem.concat(a, u8, &.{ "#![no_main] use entry::*; struct L(i32); ", source, " #[unsafe(no_mangle)] pub extern \"C\" fn main()->i32{ f() }" });
-        return compile.onTop(a, &front, text, null, product, .rust2024, &.{.{ .name = "entry", .crate = l.front.crates.items[0] }});
+        if (l.common) |c| {
+            front.common = .{ .of = c, .own = .full };
+            front.common.?.own.unset(1);
+        }
+        const text = try std.mem.concat(a, u8, &.{ "#![no_main] use entry::*; ", if (n == 2) "use middle::*; " else "", "struct L(i32); ", source, " #[unsafe(no_mangle)] pub extern \"C\" fn main()->i32{ f() }" });
+        return compile.onTop(a, &front, text, null, product, .rust2024, (&[_]names.Dependency{ .{ .name = "entry", .crate = library }, .{ .name = "middle", .crate = crates[1] } })[0..n]);
     }
 
     fn expect(l: *Library, source: S, expected: i32) !void {
@@ -83,7 +116,10 @@ const Library = struct {
     }
 
     fn made(l: *Library) !usize {
-        const store: *record.Store = @ptrCast(@alignCast(l.db.instances.store orelse return 0));
+        return count(@ptrCast(@alignCast(l.db.instances.store orelse return 0)));
+    }
+
+    fn count(store: *record.Store) usize {
         var n: usize = 0;
         for (store.variants.items) |v| for (&v.shards) |*s| {
             n += s.made.count();
@@ -94,7 +130,7 @@ const Library = struct {
 
 test "rust.mono an impl of a program changes no instance that the library owns" {
     var l: Library = undefined;
-    try l.init(4);
+    try l.init(shared, 4);
     defer l.deinit();
     try l.expect("fn f()->i32{each()}", each);
     const before = try l.made();
@@ -113,10 +149,47 @@ test "rust.mono an impl of a program changes no instance that the library owns" 
     try rows.end();
 }
 
+test "rust.mono programs share the instances of the crates that all of them use, and nothing of their own" {
+    var budget: Budget = .init(t.allocator, std.math.maxInt(usize));
+    // With no room each program makes the records again.
+    for ([_]usize{ 1 << 30, 0 }) |room| {
+        var l: Library = undefined;
+        try l.init(shared, 4);
+        defer l.deinit();
+        try l.addMiddle(middle, &budget, room);
+        const store = &l.common.?.store;
+        try l.expect("fn f()->i32{middle()}", whole);
+        const before = Library.count(store);
+        try t.expectEqual(room != 0, before != 0);
+        var rows: @import("../programs.zig").Rows = .{};
+        // The number of the program's crate is the same each time, and what it names is not.
+        for ([_]struct { S, i32 }{
+            .{ "fn f()->i32{middle()}", whole },
+            .{ "impl Size for L { fn size(&self)->i32 {self.0} } fn f()->i32{near(L(100))+middle()}", 100 + whole },
+            .{ "impl Size for L { fn size(&self)->i32 {self.0+1} } impl Near for L { fn near(&self)->i32 {7} } fn f()->i32{near(L(100))+size(L(1))+middle()}", 9 + whole },
+            .{ "impl Rank for Own<L> { fn rank(&self)->i32 {self.0.0} } fn f()->i32{rank(Own(L(60)))+middle()}", 60 + whole },
+        }) |row| rows.check(l.expect(row[0], row[1]));
+        try t.expectEqual(before, Library.count(store));
+        try rows.end();
+    }
+    try t.expectEqual(0, budget.used());
+}
+
+// Reduced from tokio's semaphore: the function of a coroutine has the name of the coroutine's owner, and a record can
+// name it to a lane that never met the coroutine. With no room each instance gets such a lane.
+test "rust.mono a coroutine's functions are found by the name that a record has" {
+    var budget: Budget = .init(t.allocator, std.math.maxInt(usize));
+    var l: Library = undefined;
+    try l.init(@import("coroutine.zig").prelude ++ "struct Sem; impl Sem { async fn get<T>(&self,x:T)->T {Tick(1).await; x} } async fn free<T>(x:T)->T {x} pub fn wait<T>(x:T)->T {run(free(run(Sem.get(x))))}", 4);
+    defer l.deinit();
+    try l.addMiddle("#![no_core] use entry::*; pub struct M(pub i32); pub fn middle()->i32 {wait(M(8)).0}", &budget, 0);
+    try l.expect("fn f()->i32{middle()}", 8);
+}
+
 // Reduced from keccak: a need of a record adds instances, and the map of them may move while it does.
 test "rust.mono a record's needs are found when they make the instance map grow" {
     var l: Library = undefined;
-    try l.init(4);
+    try l.init(shared, 4);
     defer l.deinit();
     var rows: @import("../programs.zig").Rows = .{};
     const a = l.arena.allocator();
@@ -134,7 +207,7 @@ test "rust.mono a record's needs are found when they make the instance map grow"
 
 test "rust.mono programs that make one record at the same time agree" {
     var l: Library = undefined;
-    try l.init(8);
+    try l.init(shared, 8);
     defer l.deinit();
     const Lane = struct {
         l: *Library,

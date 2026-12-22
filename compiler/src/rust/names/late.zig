@@ -151,8 +151,20 @@ pub const Walk = struct {
     fn regionRes(r: Region, depth: u32) Res {
         return if (r.late) |i| .{ .bound_lifetime = .{ .depth = depth, .index = i } } else .{ .def = r.def };
     }
+    /// Refuses a lifetime parameter with the name of one that `scope` or an item around it declares.
+    fn unshadowed(w: *Walk, tok: Token, scope: ?ids.Def) !void {
+        const k = w.key(tok, .lifetime);
+        if (scope) |x| if (k.context == .root and w.c.candidate(x, k.name, .types) != null)
+            try w.c.fault(w.at, .duplicate, w.c.symbols.get(k.name));
+    }
     fn binder(w: *Walk, list: tree.List) !void {
         if (list.len == 0) return;
+        for (w.ast().list(list)) |n| if (w.ast().tag(n) == .param_lifetime) {
+            const tok = w.ast().as(.param_lifetime, n).name;
+            const k = w.key(tok, .lifetime);
+            // A function's own lifetimes are on the stack too.
+            if (w.heads.contains(k)) try w.c.fault(w.at, .duplicate, w.c.symbols.get(k.name)) else try w.unshadowed(tok, w.owner);
+        };
         w.depth += 1;
         for (w.ast().list(list), 0..) |n, i| {
             if (w.ast().tag(n) != .param_lifetime) return w.c.fault(w.at, .gap, "non-lifetime binder");
@@ -511,6 +523,12 @@ pub const Walk = struct {
                 const outer_impls = w.impls;
                 defer w.impls = outer_impls;
                 w.impls = .refused;
+                switch (w.c.row(w.owner).kind) {
+                    .assoc_fn, .assoc_type, .assoc_const => for (w.ast().list(p.params)) |param| {
+                        if (w.ast().tag(param) == .param_lifetime) try w.unshadowed(w.ast().as(.param_lifetime, param).name, w.c.row(w.owner).parent);
+                    },
+                    else => {},
+                }
                 try w.many(p.params);
                 try w.many(p.where_);
             },
@@ -784,6 +802,7 @@ test "rust.names macros written in a loop use its label, given blocks end statem
         break :blk @as(*const [2800]u8, @ptrCast(&done));
     };
     const deep = "mod a { pub mod a { pub mod a { pub fn q() {} } pub fn r() {} } pub fn s() {} } ";
+    const lives = " struct S<'a>(&'a u8); trait N<Y>{} trait R{fn g<'c>(); type X<'c>;}";
     for ([_]struct { Str, usize }{
         // Names a `macro` writes into its caller's block: its own to see, and not shared by two calls.
         .{ "macro weak($n:ident) { static WORD: () = (); use inner::part; let $n = (&WORD, part); } mod inner { pub static part: () = (); } fn f() { weak!(a); weak!(b); (a, b); }", 0 },
@@ -796,6 +815,21 @@ test "rust.names macros written in a loop use its label, given blocks end statem
         // `macro_rules!` keeps labels apart, and not lifetimes: rustc accepts this.
         .{ "macro_rules! i { ($t:ty) => { &'x $t } } macro_rules! o { ($l:lifetime $($t:tt)*) => { for<$l> fn(&$l u8) -> $($t)* } } macro_rules! b { ($t:ty) => { o!('x i!($t)) } } type A = b!(u8);", 0 },
         .{ "macro_rules! i { () => { fn g(x: &'a u8) {} } } struct S<'a>(&'a u8); impl<'a> S<'a> { i!(); }", 0 },
+        // A lifetime does not take the name of one in scope. An item inside a body sees none of those around it.
+        .{ "impl<'a> S<'a>{fn f<'a>(){}}" ++ lives, 1 },
+        .{ "impl<'a> S<'a>{fn f<'a>()->impl N<u8>{}}" ++ lives, 1 },
+        .{ "impl<'a> S<'a>{fn f<'b>(){}}" ++ lives, 0 },
+        .{ "trait P<'a>{type X<'a>;}" ++ lives, 1 },
+        .{ "trait P<'a>{type X<'b>; fn f(&'a self);}" ++ lives, 0 },
+        .{ "impl<'a> S<'a>{fn f(x:for<'a> fn(&'a u8)){}}" ++ lives, 1 },
+        .{ "fn f<'a>(x:&'a u8,y:for<'a> fn(&'a u8)){}" ++ lives, 1 },
+        .{ "fn f<'a>(x:&'a u8,y:for<'b> fn(&'b u8)){}" ++ lives, 0 },
+        .{ "type C=for<'a> fn(for<'a> fn(&'a u8));" ++ lives, 1 },
+        .{ "type C=for<'a> fn(fn(&'a u8),for<'b> fn(&'b u8))->for<'b> fn(&'b u8);" ++ lives, 0 },
+        .{ "fn f<'a,T>(x:&'a T) where for<'a> &'a T:N<u8>{}" ++ lives, 1 },
+        .{ "fn f<'a,T:for<'a> N<&'a u8>>(x:&'a T){}" ++ lives, 1 },
+        .{ "fn f<'b,T:for<'a> N<&'a u8>,U:for<'a> N<&'a u8>>(x:&'b T){}" ++ lives, 0 },
+        .{ "impl<'a> S<'a>{fn f(){fn g<'a>(x:&'a u8){} struct Z<'a>(&'a u8); impl<'a> Z<'a>{}}}" ++ lives, 0 },
         // Not a label from the call, and not through a closure.
         .{ "macro_rules! next { () => { continue 'a } } fn f() { 'a: loop { next!(); } }", 1 },
         .{ "fn f() { 'a: loop { macro_rules! next { () => { break 'a } } || next!(); } }", 1 },
