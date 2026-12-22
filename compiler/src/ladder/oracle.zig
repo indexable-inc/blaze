@@ -5,7 +5,7 @@ const std = @import("std");
 const A = std.mem.Allocator;
 const Io = std.Io;
 const S = []const u8;
-const Result = std.process.RunResult;
+pub const Result = std.process.RunResult;
 const Panic = @import("../rust/package/cfg.zig").Panic;
 const Env = @import("../rust/package/model.zig").Env;
 
@@ -81,7 +81,7 @@ pub fn agree(expected: Result, actual: Result, w: *Io.Writer) !bool {
 }
 
 const Image = @import("../codegen/executable.zig").Image;
-const Digest = [32]u8;
+pub const Digest = [32]u8;
 const add = @import("../rust/host/cache.zig").add;
 const finish = @import("../rust/host/cache.zig").finish;
 const Hash = std.crypto.hash.Blake3;
