@@ -185,6 +185,7 @@ test "rust.mono constants and statics keep their memory from evaluation to nativ
         .{ "const D: &[u8; 4] = &[7, 8, 9, 10]; const X: i32 = D[3] as i32; fn run() -> i32 { X * 100 + D[1] as i32 }", 1008 },
         .{ "const P: &Point = &Q; static Q: Point = point(44); fn run() -> i32 { P.b + P.c[0] as i32 }", 48 },
         .{ "static A: i32 = 5; static B: i32 = 6; static T: (&i32, &i32) = (&B, &A); fn run() -> i32 { *T.0 * 10 + *T.1 }", 65 },
+        .{ "trait Cs { fn n(&self) -> i32; } struct Z(i32); impl Cs for Z { fn n(&self) -> i32 { self.0 } } struct Id(&'static dyn Cs); const K: Z = Z(7); static M: Id = Id(&K); fn run() -> i32 { M.0.n() }", 7 },
         .{ "static A: i32 = 5; static T: &i32 = &A; const C: &i32 = &A; fn run() -> i32 { *T * 10 + *C }", 55 },
         .{ "static A: Cell<i32> = Cell { v: 5 }; fn run() -> i32 { let p = &A.v as *const i32 as *mut i32; unsafe { *p = 9; } A.v }", 9 },
         .{ "static mut A: (i32, i32) = (5, 6); fn run() -> i32 { unsafe { A.1 = 9; A.0 * 10 + A.1 } }", 59 },
