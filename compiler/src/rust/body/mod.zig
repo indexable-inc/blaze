@@ -292,6 +292,18 @@ test "rust.body expanded functions use item signatures" {
             \\impl dyn Parent { fn accepts<T:Parent>(&self)->bool { true } }
             \\fn forward<T:Parent>(x:&(dyn Parent+Marker+'static))->bool { <dyn Parent>::accepts::<T>(x) }
             \\fn qualified()->Pair{ <Pair as Build<u32>>::make(7) }
+            \\trait Items { type Item; fn next(self)->Self::Item; }
+            \\struct Each<'a>(&'a Pair);
+            \\impl<'a> Items for Each<'a> { type Item=&'a Pair; fn next(self)->&'a Pair { self.0 } }
+            \\fn mapped<I:Items,F:Invoke(I::Item)->u32>(i:I,f:F)->u32 { f(i.next()) }
+            \\fn kept<I:Items,F:for<'a> Invoke(&'a I::Item)->u32>(i:I,f:F)->u32 { let x=i.next(); f(&x) }
+            \\fn through(p:&Pair)->u32 { mapped(Each(p),|v| v.x) }
+            \\fn through_ref(p:&Pair)->u32 { kept(Each(p),|v| v.x) }
+            \\fn written(v:&u32)->u32 { borrowed(|x:&u32| *x,v) }
+            \\fn first<I:Items>(i:I)->I::Item { i.next() }
+            \\fn named(p:&Pair)->u32 { apply(first_x,Each(p)) }
+            \\fn first_x(e:Each)-><u32 as Assoc>::X { e.0.x }
+            \\impl Assoc for u32 { type X=u32; }
             ;
         }
     };
@@ -336,5 +348,5 @@ test "rust.body expanded functions use item signatures" {
         try std.testing.expectEqual(0, result.faults.len);
         checked += 1;
     }
-    try std.testing.expectEqual(34, checked);
+    try std.testing.expectEqual(43, checked);
 }
