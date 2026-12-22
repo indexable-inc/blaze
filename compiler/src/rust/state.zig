@@ -166,6 +166,7 @@ pub const Gap = error{
     GapFormatArguments,
     GapFormatBuilder,
     GapFormatCount,
+    GapFormatCountDeref,
     GapFormatCountType,
     GapFormatEncoding,
     GapFormatFacts,

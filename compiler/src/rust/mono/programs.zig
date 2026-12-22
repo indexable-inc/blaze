@@ -594,6 +594,7 @@ pub const all = [_]Program{
     \\    show(format_args!("O {} {}", 340282366920938463463374607431768211455u128, 1_0i8));
     \\    show(format_args!("P {n} {n} {}", 1, n = 4));
     \\    show(format_args!("Q {} {:1$}", x, 5));
+    \\    show(format_args!("R {:1$} {:.*} {0:.3$}", x, &w, 2.5, &mut &w));
     \\    show(format_args!("S {} {}", &format_args!("n{}", x), format_args!("lit")));
     \\    payload(|| panic!("plain")) | payload(|| panic!("gone {}", 3)) << 2 | payload(|| { let n = std::env::args().count(); panic!("gone {}", n) }) << 4
     \\}
