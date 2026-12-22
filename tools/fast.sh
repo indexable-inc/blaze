@@ -5,7 +5,7 @@
 #   tools/fast.sh ladder ROOT --rung=bodies    run the ladder (any arguments of `zig build ladder --`)
 # Zig's own x86_64 generator, under Rosetta: programs run 2-3 times slower than native, so score whole rounds with
 # `zig build ladder-dev` and land with `tools/gate.sh`. Tests of aarch64 code
-# generation are skipped here, and the ladder's run rung has no target.
+# generation are skipped here, and the ladder's run rung has no target. The code rung lowers for arm64 macOS as always.
 set -euo pipefail
 root=$(cd "$(dirname "$0")/.." && pwd)
 zig=$HOME/.local/zig-fast/$(shasum -a 256 "$root/tools/zig-fast/zig-0.17.1.patch" | cut -c1-16)/zig

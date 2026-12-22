@@ -51,6 +51,8 @@ pub const Product = struct {
     test_mode: bool = false,
     /// What the target declares, for a file compiled on its own.
     cfg: []const @import("../names/cfg.zig").Value = &.{},
+    /// Whose calling convention the module follows. The caller's own machine, unless it only scores.
+    target: ?ssa.convention.Target = ssa.convention.host,
     entry: ssa.FnId = 0,
     module: ssa.Module = .{},
     chain: u32 = 0,
@@ -741,7 +743,7 @@ pub const Queue = struct {
 
     /// Code calls these routines without naming them. That is no edge for effects: arithmetic has none.
     fn softFloats(self: *Queue, g: *const Body, depth: u32) !void {
-        const row = ssa.convention.of(ssa.convention.host orelse return);
+        const row = ssa.convention.of(self.out.target orelse return);
         var set: soft.Set = .empty;
         for (g.blocks) |block| for (try code.range(cfg.Statement, g.statements, block.statements)) |stmt| {
             if (stmt != .assign) continue;
@@ -861,7 +863,7 @@ pub const Queue = struct {
             .routines = &self.routines,
             .location = if (self.ids.get(job.key)) |instance| instance.location else false,
             .export_c = job.c,
-            .target = ssa.convention.host,
+            .target = self.out.target,
         };
     }
 
