@@ -364,13 +364,17 @@ const Builder = struct {
     pub fn read(s: *Builder, t: T, p: P) !g.Operand {
         return if (try s.copyable(t, 0)) .{ .copy = p } else .{ .move = p };
     }
+    /// `const { … }` may name every generic of the body around it.
+    fn inlineConstant(s: *const Builder, t: T, def: @import("../../ids.zig").Def) g.Operand {
+        return .{ .constant = .{ .ty = t, .value = .{ .item = .{ .def = def, .args = s.facts.generics } } } };
+    }
     pub fn operand(s: *Builder, e: E) anyerror!g.Operand {
         const i = @backingInt(e);
         const t = s.result(e);
         if (s.adjustments(e).len == 0) {
             if (s.h.exprs[i] == .lit) return s.literal(t, s.h.exprs[i].lit);
             // A shuffle takes its lane numbers from the operand itself.
-            if (s.h.exprs[i] == .const_block) return .{ .constant = .{ .ty = t, .value = .{ .item = .{ .def = s.h.exprs[i].const_block, .args = .no_args } } } };
+            if (s.h.exprs[i] == .const_block) return s.inlineConstant(t, s.h.exprs[i].const_block);
             if (s.ts.tag(t) == .fn_def and s.h.exprs[i] == .path and s.t.resolution[i] == .item) return .{ .constant = .{ .ty = t, .value = .zero_sized } };
         }
         const d = try s.temp(t, s.h.expr_origins[i]);
@@ -422,7 +426,7 @@ const Builder = struct {
                 if (r == .item and s.ts.tag(t) == .fn_def) return s.assign(d, .{ .use = .{ .constant = .{ .ty = t, .value = .zero_sized } } }, o);
                 try s.assign(d, .{ .use = try s.read(t, try s.rawPlace(e)) }, o);
             },
-            .const_block => |def| try s.assign(d, .{ .use = .{ .constant = .{ .ty = t, .value = .{ .item = .{ .def = def, .args = s.facts.generics } } } } }, o),
+            .const_block => |def| try s.assign(d, .{ .use = s.inlineConstant(t, def) }, o),
             .borrow => |b| {
                 if (adjust.static(s, b.value)) |def| {
                     if (b.mutability == .mut and s.facts.statics.get(def).? != .mut) return error.GapImmutableStaticBorrow;

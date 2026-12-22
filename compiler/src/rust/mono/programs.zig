@@ -42,6 +42,20 @@ pub const all = [_]Program{
     .{ .name = "unwrap_or", .body = "fn get(x: Option<i32>) -> i32 { x.unwrap_or(3) } fn run() -> i32 { get(Some(40)) - get(None) }" },
     .{ .name = "wrapping", .body = "fn run() -> i32 { (u32::MAX.wrapping_add(8).wrapping_mul(3) ^ 5u32.wrapping_sub(6)) as i32 & 127 }" },
     .{ .name = "swap", .body = "fn run() -> i32 { let mut a = 9; let mut b = 4; core::mem::swap(&mut a, &mut b); core::mem::replace(&mut a, 70) * 10 + b + a - 70 }" },
+    .{ .name = "inline_const", .body =
+    \\struct Of<T, const N: usize>(T);
+    \\const fn add(a: usize, b: usize) -> usize { a * 3 + b }
+    \\fn pass(x: usize) -> usize { x }
+    \\impl<T, const N: usize> Of<T, N> {
+    \\    fn both<U>(&self) -> usize {
+    \\        let held = const { add(size_of::<T>(), size_of::<U>()) + N };
+    \\        held ^ pass(const { add(size_of::<U>(), N) }) << 1
+    \\    }
+    \\}
+    \\fn run() -> i32 {
+    \\    (Of::<u32, 5>(1).both::<u8>() ^ Of::<u8, 2>(1).both::<u64>() << 1) as i32 & 127
+    \\}
+    },
     .{ .name = "checked", .body = "fn get(x: Option<u32>) -> i32 { match x { Some(v) => v as i32, None => 50 } } fn run() -> i32 { get(7u32.checked_add(8)) + get(u32::MAX.checked_add(1)) }" },
     .{ .name = "str_len", .body = "fn run() -> i32 { \"twelve bytes\".len() as i32 }" },
     .{ .name = "size_of", .body = "fn run() -> i32 { (size_of::<Option<Box<u8>>>() + size_of::<Result<u32, u8>>() * 2 + size_of::<Option<core::num::NonZeroI32>>() * 4 + size_of::<Option<core::time::Duration>>()) as i32 }" },

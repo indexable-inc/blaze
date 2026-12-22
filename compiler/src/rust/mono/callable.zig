@@ -23,7 +23,7 @@ pub fn find(queue: anytype, key: T) anyerror!bool {
             const args = ts.items(f.args);
             const n = (try q.generics(owner)).count();
             if (n > args.len) return error.GapClosureOwner;
-            _ = try queue.graph(owner, try ts.list(args[0..n]));
+            _ = try queue.graph(try .complete(queue, owner, try ts.list(args[0..n])));
             if (!queue.closures.items.contains(key)) return error.GapClosureOwner;
             return true;
         },
