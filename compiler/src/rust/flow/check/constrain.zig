@@ -1977,27 +1977,30 @@ pub fn Constraints(comptime Q: type) type {
                     if (params.len == 0) return error.GapRegionSignature;
                     const k = s.ts.get(params[0]);
                     if (k == .ref) try s.distinct(k.ref.region);
-                    const self = s.ts.get(if (k == .ref) k.ref.ty else params[0]);
+                    var self = s.ts.get(if (k == .ref) k.ref.ty else params[0]);
                     const mine = try s.hidden(self) orelse return error.GapClosureInfo;
                     try s.enclosed(self);
                     if (s.needs == null) {
                         for (mine) |arg| try s.both(try s.free(arg.term()), group);
                     } else {
                         s.own_hidden = .{ .start = s.rigid.items.len, .len = mine.len };
-                        for (mine) |arg| {
+                        const own_args = try s.a.alloc(Arg, mine.len);
+                        for (mine, own_args) |arg, *own_arg| {
                             group = try s.universal();
                             try s.both(try s.free(arg.term()), group);
+                            own_arg.* = .of(.region, try s.term(group));
                         }
                         s.group = group;
+                        const args = s.ts.items(self.closure.args);
+                        self.closure.args = try solve.concat(s.ts, args[0 .. args.len - mine.len], own_args);
                     }
                     const late = try s.a.alloc(Arg, (try s.q.callable(owner)).signature.regions);
                     for (late) |*arg| arg.* = .of(.region, try s.term(try s.universal()));
-                    const tys = s.ts.items(try s.signed(if (k == .ref) k.ref.ty else params[0], try s.ts.list(late)));
+                    // Its lifetimes are the rigid nodes themselves: what is known, is known of those.
+                    const tys = s.ts.items(try s.signed(try s.ts.make(self), try s.ts.list(late)));
                     if (tys.len != params.len) return error.GapRegionSignature;
                     for (tys[0 .. tys.len - 1], params[1..]) |x, y| {
-                        const first = s.nodes;
-                        const wanted = try s.land(x.term(), .fresh);
-                        for (try s.all(wanted)) |p| if (p.node >= first) try s.both(p.node, try s.universal());
+                        const wanted = try s.land(x.term(), .universal);
                         // Whoever calls the closure proves that what it passes is well formed.
                         try s.implied(wanted, 0);
                         try s.equate(wanted, y);

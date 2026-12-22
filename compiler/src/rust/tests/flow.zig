@@ -1242,6 +1242,18 @@ test "rust.flow an auto trait rests on an impl of another trait that no lifetime
     });
 }
 
+test "rust.flow a closure's call lifetime is owed to the body around it through what outlives it" {
+    try sources(false, [_]struct { []const u8, u16 }{
+        .{ "fn f<W:Fn(i32)>(w:W) {sc(|s|sp(s,||w(1)))} struct Sc<'s,'e:'s>(fn(&'s i32)->&'s i32,fn(&'e i32)->&'e i32); fn sc<'e,F,T>(f:F)->T where F:for<'s> FnOnce(&'s Sc<'s,'e>)->T{loop{}} fn sp<'s,'e,F:FnOnce()+'s>(s:&'s Sc<'s,'e>,f:F){}", 0 },
+        .{ "fn f<W:Fn(i32)>(w:W) {sc(|s|sh(|t|sp(s,move||{let x=t;})))} struct Sc<'s,'e:'s>(fn(&'s i32)->&'s i32,fn(&'e i32)->&'e i32); fn sc<'e,F,T>(f:F)->T where F:for<'s> FnOnce(&'s Sc<'s,'e>)->T{loop{}} fn sp<'s,'e,F:FnOnce()+'s>(s:&'s Sc<'s,'e>,f:F){} fn sh<F:FnMut(i32)>(f:F){}", 0 },
+        .{ "fn f(w:&i32) {sc(|s|sh(|t|sp(s,||{let x=w;})))} struct Sc<'s,'e:'s>(fn(&'s i32)->&'s i32,fn(&'e i32)->&'e i32); fn sc<'e,F,T>(f:F)->T where F:for<'s> FnOnce(&'s Sc<'s,'e>)->T{loop{}} fn sp<'s,'e,F:FnOnce()+'s>(s:&'s Sc<'s,'e>,f:F){} fn sh<F:FnMut(i32)>(f:F){}", 0 },
+        .{ "fn f(w:&i32) {sc(|s|{let q=1; sp(s,||{let x=&q;})})} struct Sc<'s,'e:'s>(fn(&'s i32)->&'s i32,fn(&'e i32)->&'e i32); fn sc<'e,F,T>(f:F)->T where F:for<'s> FnOnce(&'s Sc<'s,'e>)->T{loop{}} fn sp<'s,'e,F:FnOnce()+'s>(s:&'s Sc<'s,'e>,f:F){}", 597 },
+        .{ "fn f(w:i32) {sc(|s|sp(s,||{let x=&w;}))} struct Sc<'s,'e:'s>(fn(&'s i32)->&'s i32,fn(&'e i32)->&'e i32); fn sc<F,T>(f:F)->T where F:for<'s> FnOnce(&'s Sc<'s,'static>)->T{loop{}} fn sp<'s,'e,F:FnOnce()+'s>(s:&'s Sc<'s,'e>,f:F){}", 597 },
+        .{ "fn f<'e>(o:&Oo<'e>,w:&'e i32) {let k=1; o.go(|s|sp(s,||{let x=&k;}))} struct Oo<'e>(fn(&'e i32)->&'e i32); impl<'e> Oo<'e>{fn go<F:for<'s> FnOnce(&'s Sc<'s,'e>)>(&self,f:F){}} struct Sc<'s,'e:'s>(fn(&'s i32)->&'s i32,fn(&'e i32)->&'e i32); fn sp<'s,'e,F:FnOnce()+'s>(s:&'s Sc<'s,'e>,f:F){}", 597 },
+        .{ "fn f(w:&i32) {sc(|s|sp(s,||{let x=w;}))} struct Sc<'s>(fn(&'s i32)->&'s i32); fn sc<F:for<'s> FnOnce(&'s Sc<'s>)>(f:F){} fn sp<'s,F:FnOnce()+'s>(s:&'s Sc<'s>,f:F){}", 597 },
+    });
+}
+
 test "rust.flow a borrowed constant lives forever" {
     try sources(false, [_]struct { []const u8, u16 }{
         .{ "fn f()->&'static [i32] {const S:&[i32]=&[1,-2]; S}", 0 },

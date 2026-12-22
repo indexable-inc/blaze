@@ -665,10 +665,26 @@ fn Analysis(comptime Q: type) type {
         fn owe(s: *S, from: usize, to: usize) !bool {
             if (s.c.own_hidden.len == 0) return false;
             const x = s.outside(from) orelse return false;
-            const y = s.outside(to) orelse return false;
             const rigid = s.c.rigid.items;
             const sure = try s.proven(rigid[from].node, if (to == rigid.len) constrain.static else rigid[to].node) != null;
-            try s.needs.put(s.a, .{ .from = x, .to = y, .guess = !sure }, {});
+            if (s.outside(to)) |y| {
+                try s.needs.put(s.a, .{ .from = x, .to = y, .guess = !sure }, {});
+                return true;
+            }
+            // Only this closure knows `to`, a lifetime of one call. Whatever the body around it can
+            // name and is known to outlive `to` is enough: each shortest one.
+            var any = false;
+            for (rigid, 0..) |_, i| if (i != to and s.outlives(i, to, 0)) {
+                const y = s.outside(i) orelse continue;
+                for (rigid, 0..) |_, k| {
+                    if (k == i or k == to or s.outside(k) == null) continue;
+                    if (s.outlives(i, k, 0) and s.outlives(k, to, 0) and (k < i or !s.outlives(k, i, 0))) break;
+                } else {
+                    try s.needs.put(s.a, .{ .from = x, .to = y, .guess = !sure }, {});
+                    any = true;
+                }
+            };
+            if (!any) try s.needs.put(s.a, .{ .from = x, .to = .static, .guess = !sure }, {});
             return true;
         }
         /// What the body around this closure calls rigid `i`.
