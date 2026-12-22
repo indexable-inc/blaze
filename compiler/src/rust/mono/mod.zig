@@ -421,11 +421,11 @@ pub const Queue = struct {
             const owner = self.q.parent(d) orelse return error.GapExternalSymbol;
             if (thread or self.q.kind(owner) != .foreign_mod or has(self.q, d, "link_ordinal")) return error.GapForeignStatic;
             errdefer self.outside = true;
+            if (try Sections.bound(self, adapters.symbolName(self.q, d))) |home| return self.pool.boundary(d, home);
             if (try self.dispatch.static(self, d)) |own| {
                 try self.bind(own, depth);
                 return self.pool.statics.put(self.pool.allocator, d, self.pool.statics.get(own) orelse return error.GapForeignStatic);
             }
-            if (try Sections.bound(self, adapters.symbolName(self.q, d))) |home| return self.pool.boundary(d, home);
             const name = try adapters.importName(self, owner, d);
             return self.pool.foreignStatic(d, try self.out.module.internExternSym(self.a, name));
         }

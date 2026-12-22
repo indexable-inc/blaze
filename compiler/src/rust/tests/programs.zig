@@ -309,7 +309,7 @@ test "rust.code statics lie in the sections they name, and start functions run b
         .{ "static mut N: i32 = 1; const _: () = { #[used] #[unsafe(link_section=\"__DATA,__mod_init_func,mod_init_funcs\")] static A: extern \"C\" fn() = { extern \"C\" fn a() { unsafe { N = N * 10; } } a }; }; #[used] #[link_section=\"__DATA,__mod_init_func\"] static B: fn() = b; fn b() { unsafe { N = N + 5; } } unsafe fn run()->i32{N}", 15, null },
         .{ list ++ "A: i32 = 5; static OTHER: i32 = 100; const _: () = { " ++ list ++ "B: i32 = 32; };" ++ bounds ++ "unsafe fn run()->i32{ let p = &raw const FIRST; let q = &raw const LAST; if q as usize - p as usize == 8 { *p + *((p as usize + 4) as *const i32) } else { OTHER } }", 37, null },
         .{ bounds ++ "unsafe fn run()->i32{ (&raw const LAST as usize - &raw const FIRST as usize) as i32 }", 0, null },
-        .{ "#[used] #[unsafe(link_section=\"__TEXT,__words\")] static A: [i32; 2] = [30, 7]; unsafe fn run()->i32{ A[0] + A[1] }", 37, null },
+        .{ "#[used] #[unsafe(link_section=\"__TEXT,__words\")] static A: (i32, i32) = (30, 7); unsafe fn run()->i32{ A.0 + A.1 }", 37, null },
         .{ "#[used] #[unsafe(link_section=\"__TEXT,__words\")] static A: &i32 = &7; unsafe fn run()->i32{ 0 }", 0, error.GapLinkSection },
         .{ "#[used] #[unsafe(link_section=\"__DATA,__mod_term_func\")] static A: fn() = a; fn a() {} unsafe fn run()->i32{ 0 }", 0, error.GapLinkSection },
         .{ "#[unsafe(link_section=\"__DATA,__code\")] fn a() {} unsafe fn run()->i32{ a(); 0 }", 0, error.GapLinkSection },

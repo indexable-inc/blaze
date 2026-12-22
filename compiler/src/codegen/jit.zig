@@ -218,6 +218,7 @@ pub const JitError = X86.Error || jit_threads.Error || error{
     UnsupportedPlatform,
     TimerFailed,
     EmptyImage,
+    NeedsLoader,
     InvalidGlobalAlignment,
     UnresolvedExternSymbol,
     LibraryOpenFailed,
@@ -332,6 +333,7 @@ pub const JitArena = struct {
         var size: usize = if (lazy) |l| l.global_size else 256;
         const tail: usize = if (lazy != null) 64 else 0;
         size = @max(size, std.math.add(usize, compiled.globals.len, tail) catch return error.OutOfMemory);
+        if (ssa.Section.needLoader(compiled.sections)) return error.NeedsLoader;
         if (!ssa.Module.validGlobalAlignment(compiled.globals_alignment)) return error.InvalidGlobalAlignment;
         const gp_list: []const @import("common.zig").GlobalPatch = compiled.global_patches.items;
         const ep_list: []const @import("common.zig").ExternPatch = compiled.extern_patches.items;
