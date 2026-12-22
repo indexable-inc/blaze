@@ -398,10 +398,20 @@ pub const Queue = struct {
         if (thread and self.program != null) return error.ThreadLocalInConstant;
         if (has(self.q, d, "linkage")) return error.GapLinkage;
         const node = self.q.node(d);
-        if (node != .item_static or node.item_static.value == .none) return error.GapForeignStatic;
+        if (node != .item_static) return error.GapBodyOrigin;
         const mutable = node.item_static.flags.is_mut;
         if (mutable and self.program != null) return error.MutableStaticInConstant;
         if (self.pool.statics.contains(d) or self.pool.threads.contains(d)) return;
+        if (node.item_static.value == .none) {
+            const owner = self.q.parent(d) orelse return error.GapExternalSymbol;
+            if (thread or self.q.kind(owner) != .foreign_mod or has(self.q, d, "link_ordinal")) return error.GapForeignStatic;
+            if (try self.dispatch.static(self, d)) |own| {
+                try self.bind(own, depth);
+                return self.pool.statics.put(self.pool.allocator, d, self.pool.statics.get(own) orelse return error.GapForeignStatic);
+            }
+            const name = try adapters.importName(self.a, self.q, owner, d);
+            return self.pool.foreignStatic(d, try self.out.module.internExternSym(self.a, name));
+        }
         errdefer if (self.out.constant == Def.none) {
             self.out.constant = d;
         };

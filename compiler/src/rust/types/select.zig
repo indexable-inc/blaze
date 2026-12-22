@@ -32,8 +32,9 @@ pub fn resolveInstance(s: anytype, method: Def, args: Term) !Instance {
     const all = ts.items(args);
     const trait_args = try query.front(s.q, ts, parent, args);
     if (trait_args == Term.no_args or all.len != (try s.q.generics(method)).count()) return error.InstanceArity;
-    if (ts.tag(all[0].term()) == .dynamic) return error.VirtualDispatch;
     const chosen = try s.selectImpl(parent, trait_args) orelse {
+        // The object implements the trait itself, so only its vtable knows the body.
+        if (ts.tag(all[0].term()) == .dynamic) return error.VirtualDispatch;
         if (comptime !@hasDecl(std.meta.Child(@TypeOf(s)), "traitGoal")) return error.NoImplementingItem;
         // The language implements the trait, so its own body is the only one.
         const given = switch (s.q.node(method)) {
