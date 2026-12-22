@@ -140,6 +140,7 @@ pub const SelfKey = union(enum) {
     pub fn of(types: ty.Types, t: ty.Ty) SelfKey {
         return switch (types.get(t)) {
             .prim => |p| .{ .prim = p },
+            .arbitrary_int => |v| .{ .arbitrary_int = .{ .signed = v.value.signed, .bits = v.value.bits } },
             .adt => |x| .{ .def = x.def },
             .foreign => |x| .{ .def = x.def },
             inline .fn_def, .closure, .coroutine, .coroutine_closure => |x| .{ .def = x.def },

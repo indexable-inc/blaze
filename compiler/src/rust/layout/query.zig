@@ -82,6 +82,7 @@ pub fn Cache(comptime Q: type) type {
                 },
                 .coroutine => return error.GapCoroutineState,
                 .alias => return error.GapUnnormalizedAlias,
+                .arbitrary_int => return error.GapArbitraryIntegerLayout,
                 .pattern => return error.GapPatternNiche,
                 .param, .placeholder, .infer => return error.GapNonMonomorphicLayout,
                 .err => return error.Reported,
@@ -152,6 +153,7 @@ pub fn Cache(comptime Q: type) type {
                     return self.metadata(try self.fieldType(fields[fields.len - 1], a.args));
                 },
                 .ptr, .ref, .array, .fn_ptr, .fn_def, .closure, .coroutine, .coroutine_closure => return .none,
+                .arbitrary_int => return .none,
                 .pattern => |p| return self.metadata(p.ty),
                 .alias, .param, .placeholder, .infer => return error.GapUnknownMetadata,
                 .err => return error.Reported,
