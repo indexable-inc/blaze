@@ -110,6 +110,8 @@ pub const Crate = struct {
     /// Some type here is `blaze::linear` or `blaze::must_handle`.
     obligations: bool = false,
     bytes: usize = 0,
+    /// Names the text of the files that macros read inside another macro's arguments. No buffer shows that text.
+    included: [32]u8 = @splat(0),
     total: usize = 0,
     resolved: usize = 0,
     buffers: List(defs.Source) = .empty,
