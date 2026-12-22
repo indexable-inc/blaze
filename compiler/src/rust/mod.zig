@@ -53,3 +53,7 @@ pub const session = @import("session.zig");
 test {
     _ = session;
 }
+pub const mono = @import("mono/mod.zig");
+test {
+    _ = mono;
+}
