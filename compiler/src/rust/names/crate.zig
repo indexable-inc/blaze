@@ -254,7 +254,17 @@ pub const Crate = struct {
             const d = c.contexts.items[@backingInt(ctx) - 1];
             const h = c.home(d);
             const at = h.row(d).place;
-            if (h.ast(at.buffer).tag(at.node) == .item_macro) scope_id = h.scope(d);
+            if (h.ast(at.buffer).tag(at.node) == .item_macro) {
+                // Local declarations emitted in this expansion precede its definition site.
+                const block = c.row(scope_id);
+                const place = block.place;
+                const origin = c.ast(place.buffer).token(place.node);
+                if (!global and block.name == .empty and c.view(place.buffer).tokens.context(@backingInt(origin)) == ctx and c.table.blockBinding(scope_id, if (seg.len > 1) .types else ns, seg[0])) {
+                    if (c.table.resolve(scope_id, ns, seg, false)) |result| return result;
+                }
+                if (first) |local| return .{ .res = local };
+                scope_id = h.scope(d);
+            }
         }
         if (ctx != .root and @backingInt(ctx) <= c.contexts.items.len and v.tokens.tags[@backingInt(tok)] == .kw_crate) {
             const root = c.home(c.contexts.items[@backingInt(ctx) - 1]).table.root;
@@ -489,7 +499,7 @@ test "rust.names builtin dispatch uses declared keys and ignores local shadows" 
     const c = try build(a, .{ .symbols = syms, .id = @fromBackingInt(0), .name = "sample", .file = "src/lib.rs", .read = fixture.read, .edition = .rust2024 });
     for (c.faults()) |f| std.debug.print("{s} {s}\n", .{ @tagName(f.code), f.text });
     try std.testing.expectEqual(0, c.faults().len);
-    try std.testing.expectEqual(3, c.sources().len);
+    try std.testing.expectEqual(5, c.sources().len);
     try std.testing.expectEqualStrings("\"sample::nested\"", c.view(@fromBackingInt(2)).word(0));
     var seen = false;
     var it = c.results.iterator();
@@ -508,7 +518,12 @@ test "rust.names block items hoist, preserve generic and module scope and stay p
             return
             \\mod outer {
             \\    pub struct A;
+            \\    macro_rules! declare { ($( $v:vis struct $n:ident; )+) => { $( $v struct $n; )+ } }
+            \\    pub(crate) use declare;
+            \\    self::declare!(pub struct Extra;);
             \\    fn f<T>(x: T) {
+            \\        macro_rules! capture { () => { x } }
+            \\        let captured = capture!();
             \\        let y: T = x;
             \\        let k: Local = build(self::A);
             \\        struct Local(Alias);
@@ -533,7 +548,7 @@ test "rust.names block items hoist, preserve generic and module scope and stay p
     try std.testing.expectEqual(0, c.faults().len);
     const outer = c.table.resolve(c.table.root, .types, &.{try c.intern("outer")}, false).?.res.def;
     try std.testing.expect(c.table.resolve(outer, .types, &.{try c.intern("Local")}, false) == null);
-    try std.testing.expectEqual(3, c.sources().len);
+    try std.testing.expectEqual(5, c.sources().len);
 }
 
 test "rust.names explicit sysroot externs and hygienic macro roots preserve visibility" {

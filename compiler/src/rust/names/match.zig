@@ -312,6 +312,9 @@ pub const Matcher = struct {
                 }
             }
             for (ready.items) |s| visited[s.pc] = 0;
+            // At EOF a completed arm wins over starting another repetition
+            // with an empty visibility. Two complete parses still conflict.
+            if (at == last and done != null) fragment = null;
             if (fragment) |state| {
                 if (next.items.len != 0 or done != null) return error.Ambiguous;
                 const cap = code[state.pc].capture;

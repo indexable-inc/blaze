@@ -64,6 +64,35 @@ const Walk = struct {
     fn key(w: *Walk, tok: Token, space: Space) Key {
         return .{ .name = w.c.symbol(w.at, tok), .context = w.source().tokens.context(@backingInt(tok)), .space = space };
     }
+    // A local macro can capture locals visible where it was declared.
+    // Walk back through definition contexts and exclude later shadows.
+    fn lexical(w: *Walk, initial: Key) ?Res {
+        var k = initial;
+        var limit = w.stack.items.len;
+        while (true) {
+            var id = w.heads.get(k);
+            while (id) |i| {
+                if (i < limit) return w.stack.items[i].res;
+                id = w.stack.items[i].prev;
+            }
+            if (k.context == .root or @backingInt(k.context) > w.c.contexts.items.len) return null;
+            const d_ = w.c.contexts.items[@backingInt(k.context) - 1];
+            if (d_.owner() != w.c.options.id) return null;
+            const place = w.c.row(d_).place;
+            const t = w.c.ast(place.buffer);
+            if (t.tag(place.node) != .item_macro_rules) return null;
+            const def_ctx = w.c.view(place.buffer).tokens.context(@backingInt(t.as(.item_macro_rules, place.node).name));
+            var macro = w.heads.get(.{ .space = .macro, .name = w.c.row(d_).name, .context = def_ctx });
+            while (macro) |i| {
+                if (i < limit and w.stack.items[i].res.def == d_) {
+                    limit = i;
+                    k.context = def_ctx;
+                    break;
+                }
+                macro = w.stack.items[i].prev;
+            } else return null;
+        }
+    }
     fn set(w: *Walk, res: Res) !void {
         try w.c.record(w.at, .{ .res = res });
     }
@@ -169,7 +198,7 @@ const Walk = struct {
         var first: ?Res = null;
         if (ns == .values and p.global == .no and p.qself == .none and segments.len == 1) {
             const k = w.key(t.token(segments[0]), .local);
-            if (w.heads.get(k)) |i| first = w.stack.items[i].res;
+            first = w.lexical(k);
         }
         const r = try w.c.resolvePath(w.owner, w.at, ns, first);
         try w.c.record(w.at, r);
@@ -245,7 +274,7 @@ const Walk = struct {
         if (w.c.output(w.at) == null) {
             const p = w.ast().as(.path, n);
             const key_ = if (p.segments.len == 1) w.key(w.ast().token(w.ast().list(p.segments)[0]), .macro) else null;
-            const local = if (key_) |k| if (w.heads.get(k)) |i| w.stack.items[i].res.def else null else null;
+            const local = if (key_) |k| if (w.lexical(k)) |r| r.def else null else null;
             try collect.expandBody(w.c, w.owner, local, w.at, n, args, kind);
         }
         const stmt = kind == .stmts;

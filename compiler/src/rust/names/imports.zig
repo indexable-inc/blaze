@@ -15,6 +15,7 @@ const spaces = [_]Ns{ .types, .values, .macros };
 const none = std.math.maxInt(u32);
 
 pub const Use = struct {
+    textual: ?Binding = null,
     scope: Def,
     path: []const Symbol,
     alias: ?Symbol = null,
@@ -398,7 +399,7 @@ pub const Table = struct {
         var failure: ?defs.Code = null;
         for (spaces) |ns| {
             if ((u.glob or self_leaf) and ns != .types) break;
-            const a = try t.search(.{ .scope = u.scope, .ns = ns, .path = path, .global = u.global, .use = id });
+            const a: Answer = if (ns == .macros and u.textual != null) .{ .binding = u.textual } else try t.search(.{ .scope = u.scope, .ns = ns, .path = path, .global = u.global, .use = id });
             if (a.problem) |issue| failure = issue;
             var imported_binding: ?Binding = null;
             if (a.binding) |b| {
