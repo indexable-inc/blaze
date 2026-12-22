@@ -63,7 +63,6 @@ pub const Gap = error{
     GapBodyOrigin,
     GapBorrowQuery,
     GapBorrowType,
-    GapBoundCount,
     GapBoundRegion,
     GapBoxPointer,
     GapCAggregate,

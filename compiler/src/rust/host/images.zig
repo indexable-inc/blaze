@@ -96,6 +96,11 @@ pub const Store = struct {
         return std.fmt.allocPrint(a, "{s}\n{d}\n{s}\n{d}\n", .{ self.tools, self.count, if (self.native) |digest| try hex(a, digest) else "", self.roots });
     }
 
+    /// What decides, with an id, which program and output are read. The two counts of `readyText` only say how far a run got.
+    pub fn makers(self: Store, a: A) !S {
+        return std.mem.concat(a, u8, &.{ self.tools, "\n", if (self.native) |digest| try hex(a, digest) else "" });
+    }
+
     pub fn tool(self: Store, a: A, name: S) !S {
         return join(a, &.{ self.home, try std.mem.concat(a, u8, &.{ "tools-", self.tools }), name });
     }
