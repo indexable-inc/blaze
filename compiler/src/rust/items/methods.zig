@@ -28,6 +28,23 @@ pub fn check(q: anytype, member: Def, decl: Def, args: ty.List, projections: any
         const own = q.node(member).item_fn;
         if (!own.flags.names_hazard or !own.hazards.within(named.hazards)) return q.fail(member, "E0053");
     }
+    try parameters(q, member, decl);
+    var c: Compare(@TypeOf(q)) = .{ .q = q, .member = member, .decl = decl, .trait_args = args, .projections = projections };
+    const asked = c.demands(.{ sig.sig, expected.sig }) catch |err| return overlap.propagate(q, member, err);
+    if (asked) |code| return q.fail(member, code);
+    const fault = c.run(sig, expected) catch |err| return overlap.propagate(q, member, err);
+    if (fault) |code| return q.fail(member, code);
+}
+
+/// An associated type of an impl against the one that its trait declares. `wf.zig` proves the bounds of its value.
+pub fn checkType(q: anytype, member: Def, decl: Def, args: ty.List, projections: anytype) Error!void {
+    try parameters(q, member, decl);
+    var c: Compare(@TypeOf(q)) = .{ .q = q, .member = member, .decl = decl, .trait_args = args, .projections = projections };
+    const asked = c.demands(null) catch |err| return overlap.propagate(q, member, err);
+    if (asked) |code| return q.fail(member, code);
+}
+
+fn parameters(q: anytype, member: Def, decl: Def) Error!void {
     const g = try q.generics(member);
     const required_g = try q.generics(decl);
     const lifetimes = regions(g);
@@ -41,9 +58,6 @@ pub fn check(q: anytype, member: Def, decl: Def, args: ty.List, projections: any
         // No parameter can stand in the type of a constant, so nothing is substituted.
         if (actual.sort == .const_ and try q.typeOf(actual.def) != try q.typeOf(formal.def)) return q.fail(member, "E0053");
     }
-    var c: Compare(@TypeOf(q)) = .{ .q = q, .member = member, .decl = decl, .trait_args = args, .projections = projections };
-    const fault = c.run(sig, expected) catch |err| return overlap.propagate(q, member, err);
-    if (fault) |code| return q.fail(member, code);
 }
 
 /// The lifetimes that the caller chooses; one that the inputs decide is in the signature's binder instead.
@@ -86,7 +100,7 @@ fn Compare(comptime Q: type) type {
             var table: types.infer.Table = .init(a, .{ .global = q.types.global, .local = &local });
             defer table.deinit();
             var cache: types.solve.Cache = .{};
-            const env = try c.assumed(&table, subst);
+            const env = try c.assumed(a, table.ts, subst);
             defer a.free(env);
             var solver = types.solve.Solver(Q).init(q, &table, &cache, try table.ts.list(env));
             var values: Values = .{ .q = q, .table = &table, .decl = c.decl };
@@ -115,14 +129,88 @@ fn Compare(comptime Q: type) type {
             return c.attempt(&solver, x, y, formed.items, &values);
         }
 
-        /// The clauses of the impl, and those of the trait's method: its caller proves no others.
-        fn assumed(c: *S, table: *types.infer.Table, subst: ty.List) ![]ty.Arg {
+        /// The clauses of the impl, and those of the trait's member: whoever names it proves no others.
+        fn assumed(c: *S, a: std.mem.Allocator, ts: ty.Types, subst: ty.List) ![]ty.Arg {
             const own = try c.q.predicates(c.projections.owner);
-            const method = try c.q.predicates(c.decl);
-            const out = try table.a.alloc(ty.Arg, own.len + method.len);
+            const member = try c.q.predicates(c.decl);
+            const out = try a.alloc(ty.Arg, own.len + member.len);
             for (out[0..own.len], own) |*slot, p| slot.* = .of(.ty, p);
-            for (out[own.len..], method) |*slot, p| slot.* = .of(.ty, try types.fold.subst(table.ts, p, subst));
+            for (out[own.len..], member) |*slot, p| slot.* = .of(.ty, try c.projections.visit(try types.fold.subst(ts, p, subst)));
             return out;
+        }
+
+        /// Null when the member asks for nothing that the trait's does not. `signatures` are the member's and the trait's.
+        fn demands(c: *S, signatures: ?[2]ty.Term) !?[]const u8 {
+            const q = c.q;
+            const own = try q.predicates(c.member);
+            if (own.len == 0) return null;
+            const a = q.query_scratch orelse q.types.allocator();
+            const g = try q.generics(c.member);
+            const subst = try types.solve.concat(q.types, q.types.items(c.trait_args), q.types.items(try q.identity(c.member))[g.start..]);
+            const env = try c.assumed(a, q.types, subst);
+            defer a.free(env);
+            var left: std.ArrayList(ty.Term) = .empty;
+            defer left.deinit(a);
+            for (own) |p| {
+                const pred = try c.projections.visit(p);
+                for (env) |known| {
+                    if (known.term() == pred or known.term() == p) break;
+                } else try left.append(a, pred);
+            }
+            if (left.items.len == 0) return null;
+
+            var local: ty.Types.Local = undefined;
+            try local.init(a);
+            defer local.deinit();
+            var table: types.infer.Table = .init(a, .{ .global = q.types.global, .local = &local });
+            defer table.deinit();
+            var cache: types.solve.Cache = .{};
+            var solver = types.solve.Solver(Q).init(q, &table, &cache, try table.ts.list(env));
+            var relation: subtype.Relation(Q) = .{ .table = &table, .q = q, .cache = &cache };
+            defer relation.deinit();
+            // What the caller names is well formed, so its parts live as long as that needs.
+            var formed: [2]ty.Term = undefined;
+            const named: []const ty.Term = if (signatures) |two| blk: {
+                formed[0] = try c.projections.visit(q.types.field(two[0], .sig, .tys));
+                formed[1] = try c.projections.visit(try types.fold.subst(q.types, q.types.field(two[1], .sig, .tys), subst));
+                break :blk &formed;
+            } else &.{};
+            const granted = try c.wellFormed(&table, solver.env, named);
+            for (left.items) |pred| {
+                if (outlives.is(table.ts, pred)) {
+                    const said = try outlives.read(table.ts, pred);
+                    if (said.binder) return error.GapQuantifiedOutlives;
+                    if (try Parts.lack(&solver, &relation, granted, said) != null) return stricter;
+                    continue;
+                }
+                switch ((try solver.prove(pred)).status) {
+                    .yes => {},
+                    // Its trait is a clause of its own, which comes first.
+                    .no => return if (table.ts.tag(pred) == .is_projection) "E0271" else stricter,
+                    .ambiguous, .overflow => return error.GapTraitOpaque,
+                }
+            }
+            for (0..table.owed.items.len) |i| if (try c.pays(&solver, &relation, granted, table.owed.items[i]) != null) return stricter;
+            return if (try refused(&table, &relation, solver.env, granted) != null) stricter else null;
+        }
+
+        const stricter = "E0276";
+
+        /// Null when what is known says of each lifetime that has to outlive another that it does.
+        fn refused(table: *types.infer.Table, relation: *subtype.Relation(Q), env: ty.Term, granted: []const outlives.Bound) !?[]const u8 {
+            const a = table.a;
+            var known: std.ArrayList(subtype.Edge) = .empty;
+            defer known.deinit(a);
+            for (table.ts.items(env)) |p| switch (table.ts.get(p.term())) {
+                .outlives_region => {
+                    const said = try outlives.read(table.ts, p.term());
+                    if (!said.binder) try known.append(a, .{ .long = said.subject, .short = said.bound });
+                },
+                else => {},
+            };
+            for (granted) |b| if (ty.isRegion(table.ts.tag(b.subject)))
+                try known.append(a, .{ .long = b.subject, .short = b.bound });
+            return relation.refusal(known.items);
         }
 
         fn attempt(c: *S, solver: *types.solve.Solver(Q), x: ty.List, y: ty.List, formed: []const ty.Term, values: *Values) !?[]const u8 {
@@ -133,23 +221,11 @@ fn Compare(comptime Q: type) type {
             var relation: subtype.Relation(Q) = .{ .table = table, .q = c.q, .cache = solver.cache };
             defer relation.deinit();
             if (!try relation.function(x, y, 0)) return "E0053";
-            const granted: []const outlives.Bound = if (values.found.items.len == 0 and debts == 0) &.{} else try c.wellFormed(table, formed);
+            const granted: []const outlives.Bound = if (values.found.items.len == 0 and debts == 0) &.{} else try c.wellFormed(table, solver.env, formed);
             for (0..debts) |i| if (try c.pays(solver, &relation, granted, table.owed.items[i])) |code| return code;
             if (try values.bounds(solver, &relation, granted)) |code| return code;
             if (relation.edges.count() == 0 or try relation.refusal(&.{}) == null) return null;
-            const a = table.a;
-            var known: std.ArrayList(subtype.Edge) = .empty;
-            defer known.deinit(a);
-            for (table.ts.items(solver.env)) |p| switch (table.ts.get(p.term())) {
-                .outlives_region => {
-                    const said = try outlives.read(table.ts, p.term());
-                    if (!said.binder) try known.append(a, .{ .long = said.subject, .short = said.bound });
-                },
-                else => {},
-            };
-            for (try c.wellFormed(table, formed)) |b| if (ty.isRegion(table.ts.tag(b.subject)))
-                try known.append(a, .{ .long = b.subject, .short = b.bound });
-            return relation.refusal(known.items);
+            return refused(table, &relation, solver.env, try c.wellFormed(table, solver.env, formed));
         }
 
         /// Normalizing the signatures used an impl that asks for this. Null when it holds here.
@@ -165,15 +241,15 @@ fn Compare(comptime Q: type) type {
             return Parts.lack(solver, relation, granted, said);
         }
 
-        /// What the caller proved to name the trait's signature and the header of the impl.
-        fn wellFormed(c: *S, table: *types.infer.Table, formed: []const ty.Term) ![]const outlives.Bound {
+        /// What the caller proved to name the trait's signature and the header of the impl, and what `env` says of the parts of a type.
+        fn wellFormed(c: *S, table: *types.infer.Table, env: ty.Term, formed: []const ty.Term) ![]const outlives.Bound {
             var terms: std.ArrayList(ty.Term) = .empty;
             defer terms.deinit(table.a);
             try terms.appendSlice(table.a, formed);
             const imp = try c.q.impl(c.projections.owner);
             try terms.append(table.a, imp.self);
             if (imp.trait) |tr| try terms.append(table.a, tr.args);
-            return outlives.granted(table.ts, c.q, terms.items);
+            return outlives.granted(table.ts, c.q, env, terms.items);
         }
 
         /// Each `impl Trait` that the trait's method returns has the value that this method returns.

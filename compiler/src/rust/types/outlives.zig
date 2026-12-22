@@ -276,11 +276,15 @@ pub fn behind(ts: ty.Types, q: anytype, alias: @FieldType(ty.Kind, "alias")) ![]
     return list.items;
 }
 
-/// What the regions and parameters of `terms` satisfy if each of them is well formed.
-pub fn granted(ts: ty.Types, q: anytype, terms: []const Term) ![]const Bound {
+/// What the regions and parameters of `terms` satisfy if each of them is well formed and `env` holds: `S<'a>: 'b` says `'a: 'b`.
+pub fn granted(ts: ty.Types, q: anytype, env: Term, terms: []const Term) ![]const Bound {
     var walk: Formed(@TypeOf(q), true) = .{ .ts = ts, .q = q };
     defer walk.seen.deinit(ts.allocator());
     for (terms) |t| _ = try walk.visit(t);
+    for (ts.items(env)) |p| if (ts.tag(p.term()) == .outlives_ty) {
+        const said = try read(ts, p.term());
+        if (!said.binder) try walk.need(said.subject, said.bound);
+    };
     return walk.found.keys();
 }
 

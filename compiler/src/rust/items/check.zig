@@ -230,7 +230,11 @@ fn checkImpl(q: anytype, d: Def) Error!void {
             continue;
         };
         if (q.kind(member) != q.kind(decl)) return q.fail(member, if (q.kind(member) == .assoc_fn) "E0324" else "E0323");
-        if (q.kind(member) == .assoc_fn) try methods.check(q, member, decl, args, &projections);
+        switch (q.kind(member)) {
+            .assoc_fn => try methods.check(q, member, decl, args, &projections),
+            .assoc_type => try methods.checkType(q, member, decl, args, &projections),
+            else => {},
+        }
     }
     for (trait.items) |decl| _ = members.remove(Member.key(q, decl));
     var rest = members.valueIterator();

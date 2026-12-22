@@ -202,6 +202,32 @@ test "rust.items a method of an impl serves wherever the trait's is called" {
     inline for (cases) |case| try table(&.{.{ more ++ case[0], case[1] }});
 }
 
+test "rust.items a member of an impl asks for no more than the trait's" {
+    try table(&.{
+        .{ "trait T{fn m<X:A>(x:X);} impl T for u8{fn m<X:A>(x:X){}}", null },
+        .{ "trait T{fn m<X:A>(x:X);} impl T for u8{fn m<X>(x:X){}}", null },
+        .{ "trait T{fn m<X>(x:X);} impl T for u8{fn m<X:A>(x:X){}}", "E0276" },
+        .{ "trait T{fn m<X:?Sized>(x:&X);} impl T for u8{fn m<X>(x:&X){}}", "E0276" },
+        .{ "trait S:A{} trait T{fn m<X:S>(x:X);} impl T for u8{fn m<X>(x:X) where X:A{}}", null },
+        .{ "trait T<Y>{fn m(y:Y);} impl T<u8> for u8{fn m(y:u8) where u8:A{}}", null },
+        .{ "trait T<Y>{fn m(y:Y);} impl<Y> T<Y> for u8{fn m(y:Y) where Y:A{}}", "E0276" },
+        .{ "trait T{type Y;fn m<X:B<X=Self::Y>>(x:X);} impl T for u8{type Y=u16;fn m<X:B<X=u16>>(x:X){}}", null },
+        .{ "trait T{type Y;fn m<X:B<X=Self::Y>>(x:X);} impl T for u8{type Y=u16;fn m<X:B<X=u8>>(x:X){}}", "E0271" },
+        // Lifetimes. The types in a signature say some of it. E0276 is what rustc's own tests want for them.
+        .{ "trait T<'a>{fn m<'b>(x:&'b u8) where 'b:'a;} impl<'a> T<'a> for u8{fn m<'b:'a>(x:&'b u8){}}", null },
+        .{ "trait T<'a>{fn m<'b>(x:&'b u8) where 'b:'b;} impl<'a> T<'a> for u8{fn m<'b:'a>(x:&'b u8){}}", "E0276" },
+        .{ "trait T<'a>{fn m<X>(x:&'a X);} impl<'a> T<'a> for u8{fn m<X:'a>(x:&'a X){}}", null },
+        .{ "trait T<'a>{fn m<X>(x:X);} impl<'a> T<'a> for u8{fn m<X:'a>(x:X){}}", "E0276" },
+        // Associated types with parameters.
+        .{ "trait T{type G<X:A>;} impl T for u8{type G<X:A>=X;}", null },
+        .{ "trait T{type G<X>;} impl T for u8{type G<X:A>=X;}", "E0276" },
+        .{ "trait T{type G<'a> where Self:'a;} struct R<'r>(&'r u8); impl<'r> T for R<'r>{type G<'a>=&'a u8 where 'r:'a;}", null },
+        .{ "trait T{type G<'a>;} struct R<'r>(&'r u8); impl<'r> T for R<'r>{type G<'a>=&'a u8 where 'r:'a;}", "E0276" },
+        .{ "trait T{type G<X>;} impl T for u8{type G=u8;}", "E0049" },
+        .{ "trait T{type G<'a>;} impl T for u8{type G=u8;}", "E0195" },
+    });
+}
+
 test "rust.items a method of an impl has the lifetime parameters of the trait's" {
     // Every verdict is rustc's, in both editions.
     const cases = [_]struct { []const u8, ?[]const u8 }{
