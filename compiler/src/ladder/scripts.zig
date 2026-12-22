@@ -1,5 +1,5 @@
 //! zig build host-scripts && zig-out/bin/blaze-ladder --scripts DIR [--all] [--jobs=4] [--no-macros | --only-macros] [--top=25]
-//! --ready in place of --scripts only says whether that was done with the keys of this source.
+//! --ready in place of --scripts only says whether the store has what a score of those roots asks for.
 //! Runs, confined, the build scripts that the pinned sysroot and the first 300
 //! roots of DIR/top5000.tsv need (every root with --all). This compiler compiles
 //! a script that has no program yet, and refuses it by the causes if it cannot.
@@ -111,20 +111,16 @@ pub fn lane(gpa: A, io: Io, w: *Io.Writer) !u8 {
     return 0;
 }
 
-/// Whether a finished run of this source's keys covered the first `limit` roots, and readers still take each output of
-/// it. Exit 1 when not.
-pub fn finished(a: A, io: Io, home: S, limit: usize, w: *Io.Writer) !u8 {
-    const store = try host.images.Store.open(a, io, try path.join(a, &.{ home, "host" })) orelse {
+/// Whether the store has what the first `limit` roots ask for. Exit 1 when a score would not start.
+pub fn finished(a: A, io: Io, home: S, limit: usize, target: S, jobs: u32, w: *Io.Writer) !u8 {
+    var packages: std.ArrayList(names.Package) = .empty;
+    if (!try names.ranked(a, io, home, limit, &packages)) return error.ExpectedOneCorpus;
+    const found = try @import("outputs.zig").count(a, io, home, packages.items, target, jobs) orelse {
         try w.writeAll("no build script ran with the keys of this source\n");
         return 1;
     };
-    try w.print("{d} build scripts have outputs or are for checking only, for the first {d} of {d} crates\n", .{ store.count, store.roots, limit });
-    const unread = try store.unread(a) orelse {
-        try w.writeAll("the last run did not say which programs gave them: run --scripts\n");
-        return 1;
-    };
-    if (unread != 0) try w.print("{d} of them are from programs that no reader takes any more: run --scripts\n", .{unread});
-    return @intFromBool(store.roots < limit or unread != 0);
+    try found.print(w);
+    return @intFromBool(!found.enough());
 }
 
 pub const Programs = enum { all, scripts, macros };
