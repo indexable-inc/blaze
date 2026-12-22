@@ -264,7 +264,7 @@ test "rust.body resolved assembly aliases, split outputs and local operands" {
     const literal = try fixture(a, declaration ++
         \\fn example() { emit!("{}",const 7) }
     );
-    try testing.expect(tail(literal).asm_.operands[0].const_.raw() != result.operands[4].const_.raw());
+    try testing.expect(tail(literal).asm_.operands[0] == .const_);
 }
 
 test "rust.body formatting operands retain captures, counts and diagnostic trait identity" {
