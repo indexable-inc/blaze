@@ -90,7 +90,7 @@ pub const Place = struct {
     key: heap_image.Key,
     /// Who takes the room, `image_room.builder`.
     owner: u64,
-    kind: enum { names, library, dependencies } = .names,
+    kind: enum { names, library, dependencies, program } = .names,
 
     /// `scripts` names what makes the outputs of the library's scripts; which there are is in `Root.uses`. Taken
     /// before the library is read, so what changes meanwhile has another key at the next build.

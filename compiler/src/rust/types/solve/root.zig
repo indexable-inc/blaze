@@ -145,15 +145,8 @@ pub const Sources = struct {
     orders: [256]Ref,
     picks: [1024]Ref,
 
-    // An answer that is taken from a table without its sources is a read that no later check knows of.
     comptime {
-        for (@typeInfo(Cache).@"struct".field_names, @typeInfo(Cache).@"struct".field_types) |name, T| {
-            const table = switch (T) {
-                Variance, Orders => T,
-                else => if (@typeInfo(T) == .array) T else continue,
-            };
-            if (!@hasField(Sources, name)) @compileError("the table '" ++ name ++ "' of Cache, a " ++ @typeName(table) ++ ", needs a field of that name in Sources, and met() and made()");
-        }
+        for (Cache.keeps.recorded) |name| if (!@hasField(Sources, name) and !std.mem.eql(u8, name, "wide")) @compileError("the table '" ++ name ++ "' of Cache needs a field of that name in Sources, and met() and made()");
     }
 
     pub fn create(a: std.mem.Allocator, size: enum { small, wide }) error{OutOfMemory}!*Sources {
@@ -180,6 +173,14 @@ pub const Making = struct {
 };
 /// Its answers hold for one view of opaque types, so what looks through them has its own.
 pub const Cache = struct {
+    pub const keeps: recording.Keeps = .{
+        // `wide` has the places of `slots` and `forms`.
+        .recorded = &.{ "variance", "reach", "orders", "picks", "forms", "slots", "wide" },
+        .nothing = &.{ "reveal", "proved", "normalizations", "evaluations", "proofs", "settled", "sources" },
+    };
+    comptime {
+        keeps.names(Cache);
+    }
     /// Gives the value of an opaque type, erased. Null where its bounds are all that anyone may know.
     reveal: ?struct { context: *anyopaque, run: *const fn (*anyopaque, Term) anyerror!Term } = null,
     /// For the same body once it is proved: the cache that looks through opaque types.
@@ -1091,8 +1092,7 @@ pub fn Solver(comptime Q: type) type {
         /// Whether the only impl that can still apply gives another value whatever the variables are:
         /// `<G<?T> as Tr>::X` is an `A<_>`, not a `B`, before anything says that `?T: Tr`.
         fn contradicts(s: *Self, id: Def, tr: Def, trait_args: Term, p: @FieldType(ty.Kind, "is_projection")) anyerror!bool {
-            // Without a crate that is checked, as for coherence, another crate may still add an impl.
-            if (p.term.sort != .ty or s.table.home == null or s.ts.tag(s.table.shallow(p.term.term())) == .infer) return false;
+            if (p.term.sort != .ty or s.table.home == null or s.table.intercrate or s.ts.tag(s.table.shallow(p.term.term())) == .infer) return false;
             const imp = try s.q.impl(id);
             if (!imp.settles(s.q, id, imp.provides(s.q, p.def))) return false;
             const snap = s.table.snapshot();
@@ -1283,15 +1283,9 @@ pub fn Solver(comptime Q: type) type {
                 }
             }
             if (!local or s.q.db.index.unplaced.items.len != 0) return false;
-            var it = s.q.implsOf(tr, query.SelfKey.of(s.ts, args[0].term()));
+            var it = s.q.implsOf(s.table.home, tr, query.SelfKey.of(s.ts, args[0].term()));
             while (it.next()) |id| if (((try s.q.impl(id)).trait orelse return error.InherentInTraitIndex).polarity == .positive) return false;
             return true;
-        }
-        /// The session also holds crates that the checked one does not use. They cannot decide a goal
-        /// without variables, by the orphan rules, so answers to those are still shared.
-        fn sees(s: *Self, id: Def) bool {
-            const home = s.table.home orelse return true;
-            return if (comptime @hasDecl(@TypeOf(s.q.*), "sees")) s.q.sees(home, id) else true;
         }
         /// What the chosen impl has for the item `d` of `tr`. Null means the trait's default.
         fn given(s: *Self, tr: Def, trait_args: Term, inst: Instance, d: Def, args: Term) anyerror!?Instance {
@@ -1694,20 +1688,20 @@ pub fn Solver(comptime Q: type) type {
             var shared: std.ArrayList(?Term) = .empty;
             defer shared.deinit(s.table.a);
             var many = false;
-            var it = s.q.implsOf(tr, query.SelfKey.of(ts, self));
+            var it = s.q.implsOf(s.table.home, tr, query.SelfKey.of(ts, self));
             var receiver = false;
             if (comptime witness.known(Q)) if (ts.tag(self) == .via) {
                 const w = ts.field(self, .via, .witness);
                 switch (try witness.source(s.q, s.table.a, tr, w)) {
                     .refused, .fixed => return null,
-                    .witness => it = s.q.witnessImpls(s.q.parent(w) orelse .none, s.q.name(w)),
+                    .witness => it = s.q.witnessImpls(s.table.home, s.q.parent(w) orelse .none, s.q.name(w)),
                     .receiver => receiver = true,
                 }
             };
             if (ts.tag(self) != .via) it.want = .of(s.table, args);
             while (it.next()) |id| {
                 const header = (try s.q.impl(id)).trait orelse return error.InherentInTraitIndex;
-                if (header.def != tr or !s.sees(id)) continue;
+                if (header.def != tr) continue;
                 it.learn(.of(s.table, header.args));
                 const probe = s.table.snapshot();
                 defer s.table.rollback(probe);
@@ -1769,12 +1763,13 @@ pub fn Solver(comptime Q: type) type {
         /// with that impl's arguments. It comes before the trait's default.
         pub fn inherited(s: *Self, tr: Def, args: Term, child: Def, item: Def) anyerror!?Instance {
             const key = query.SelfKey.of(s.ts, s.ts.items(args)[0].term());
-            var it = s.q.implsOf(tr, key);
+            var it = s.q.implsOf(s.table.home, tr, key);
             var found: ?Instance = null;
             var parent: ?Def = null;
             while (it.next()) |id| {
+                if (id == child) continue;
                 const imp = try s.q.impl(id);
-                if (!imp.has_defaults or id == child) continue;
+                if (!imp.has_defaults) continue;
                 const member = imp.provides(s.q, item) orelse continue;
                 const snap = s.table.snapshot();
                 defer s.table.rollback(snap);
@@ -1849,16 +1844,16 @@ pub fn Solver(comptime Q: type) type {
             // A rigid parameter or alias can match only blanket impls: `match.header` refuses any other
             // self type. Inference variables still need the unrestricted iterator.
             var it = if (comptime @hasField(@TypeOf(s.q.*), "db")) switch (s.ts.tag(self)) {
-                .param, .placeholder, .alias => s.q.blanketImpls(tr),
+                .param, .placeholder, .alias => s.q.blanketImpls(s.table.home, tr),
                 .via => switch (s.ts.tag(s.ts.field(self, .via, .ty))) {
                     // What T gets from a bound may be a blanket impl.
-                    .param, .placeholder, .alias => s.q.blanketImpls(tr),
-                    else => s.q.implsOf(tr, query.SelfKey.of(s.ts, self)),
+                    .param, .placeholder, .alias => s.q.blanketImpls(s.table.home, tr),
+                    else => s.q.implsOf(s.table.home, tr, query.SelfKey.of(s.ts, self)),
                 },
-                else => s.q.implsOf(tr, query.SelfKey.of(s.ts, self)),
-            } else s.q.implsOf(tr, query.SelfKey.of(s.ts, self));
+                else => s.q.implsOf(s.table.home, tr, query.SelfKey.of(s.ts, self)),
+            } else s.q.implsOf(s.table.home, tr, query.SelfKey.of(s.ts, self));
             if (comptime witness.known(Q)) if (named) |w| {
-                it = s.q.witnessImpls(s.q.parent(w) orelse .none, s.q.name(w));
+                it = s.q.witnessImpls(s.table.home, s.q.parent(w) orelse .none, s.q.name(w));
             };
             // Shapes are of headers as written, for T and not for `T via W`.
             if (s.ts.tag(self) != .via) it.want = .of(s.table, args);
@@ -1877,7 +1872,7 @@ pub fn Solver(comptime Q: type) type {
             while (it.next()) |id| {
                 const imp = try s.q.impl(id);
                 const header = imp.trait orelse return error.InherentInTraitIndex;
-                if (header.def != tr or !s.sees(id)) continue;
+                if (header.def != tr) continue;
                 if (constness != .not and header.constness != .const_) continue;
                 it.learn(.of(s.table, header.args));
                 if (held) |h| s.table.rollback(h);

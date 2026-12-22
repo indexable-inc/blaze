@@ -180,7 +180,7 @@ fn Judge(comptime Q: type) type {
                 }
             } = .{ .ts = c.ts, .from = me, .to = other };
             const goal = try c.trait_(dispatch, &.{ .of(.ty, receiver), .of(.ty, try swap.visit(receiver)) });
-            var table: infer.Table = .init(c.a, c.ts);
+            var table: infer.Table = .init(c.a, c.ts, c.trait.owner());
             table.erased = true;
             var solver = solve.Solver(Q).init(c.q, &table, try c.q.memory(), try c.ts.list(env.items));
             return switch ((try solver.prove(goal)).status) {

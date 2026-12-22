@@ -63,10 +63,14 @@ const Shapes = []std.atomic.Value(u64);
 
 const Bucket = struct { defs: []const Def = &.{}, shapes: Shapes = &.{} };
 
+pub const Viewer = struct { crate: *const anyopaque, sees: *const fn (*const anyopaque, ids.Crate) bool };
+
 pub const ImplIterator = struct {
     now: Bucket,
     later: Bucket = .{},
     at: usize = 0,
+    /// Who asks. An impl that this crate cannot see is no candidate.
+    from: ?Viewer = null,
     /// Candidates whose known shape excludes this one are skipped.
     want: Shape = .{},
     /// A shape is of the impl's header, so to skip one is to read that.
@@ -75,6 +79,7 @@ pub const ImplIterator = struct {
     pub fn next(it: *ImplIterator) ?Def {
         while (true) {
             for (it.now.defs[it.at..], it.now.shapes[it.at..], it.at + 1..) |d, *shape, after| {
+                if (it.from) |v| if (!v.sees(v.crate, d.owner())) continue;
                 if (it.want.excludes(.{ .lanes = shape.load(.monotonic) })) {
                     if (it.reads) |r| r.step(d, impl_topic);
                     continue;
@@ -114,7 +119,7 @@ pub const Index = struct {
         var b: Builder = .{ .a = q.a, .scratch = scratch.allocator() };
         b.index.base = self.base;
         if (self.base) |base| try b.index.unplaced.appendSlice(q.a, base.unplaced.items);
-        for (defs) |d| switch (q.kind(d)) {
+        for (defs) |d| if (d != Def.none) switch (q.kind(d)) {
             .impl => {
                 const path = q.node(d).item_impl.trait;
                 var tr = Def.none;

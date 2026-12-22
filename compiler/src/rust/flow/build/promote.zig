@@ -499,7 +499,7 @@ fn Search(comptime S: type) type {
             if (res != .item or !w.facts.constructors.contains(res.item.def) or w.solver.ts.tag(t) != .adt or w.facts.missing_index) return false;
             const flags = (try q.adt(w.solver.ts.get(t).adt.def)).flags;
             if (flags.unsafe_cell or flags.owned_box) return false;
-            var impls = q.implsOf(q.lang(.drop) orelse return true, .of(w.solver.ts, t));
+            var impls = q.implsOf(w.solver.table.home, q.lang(.drop) orelse return true, .of(w.solver.ts, t));
             return impls.next() == null;
         }
 

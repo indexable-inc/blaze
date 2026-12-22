@@ -43,7 +43,7 @@ fn refusal(q: anytype, d: Def, i: *const query.Impl) anyerror!?[]const u8 {
     try local.init(a);
     const ts: ty.Types = .{ .global = q.types.global, .local = &local };
     const args = try q.types.list(names);
-    var table: types.infer.Table = .init(a, ts);
+    var table: types.infer.Table = .init(a, ts, d.owner());
     table.erased = true;
     var memo: types.solve.Cache = .{};
     const given = try q.predicates(self.def);
