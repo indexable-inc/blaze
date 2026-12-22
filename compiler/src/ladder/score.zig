@@ -192,8 +192,12 @@ fn elsewhere(a: A, io: Io, opts: Options, file: S, base: S, w: *Io.Writer, table
             };
             for (part.getPtr(.corpus).keys(), part.getPtr(.corpus).values()) |name, *new| {
                 const old = roots.getPtr(name) orelse return error.IncompleteScore;
-                if (!system.better(old, new)) continue;
-                try w.print("  {s} on {s}; here: {s}\n", .{ name, triple, if (old.rows.bad.items.len == 0) "it is empty" else old.rows.bad.items[0].reason });
+                const here = if (old.rows.bad.items.len == 0) "it is empty" else old.rows.bad.items[0].reason;
+                if (!system.better(old, new)) {
+                    try w.print("  {s} is no better on {s}: {s}; here: {s}\n", .{ name, triple, if (new.rows.bad.items.len == 0) "it is empty" else new.rows.bad.items[0].reason, here });
+                    continue;
+                }
+                try w.print("  {s} on {s}; here: {s}\n", .{ name, triple, here });
                 old.* = new.*;
                 old.system = triple;
             }
