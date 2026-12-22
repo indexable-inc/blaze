@@ -245,6 +245,10 @@ fn Analysis(comptime Q: type) type {
         // Which loans hold where. A slot is a local that can be used, or one that can be ended.
 
         slots: std.ArrayList(Slot) = .empty,
+        /// By local, then by local that a drop ends.
+        kinds: std.ArrayList(Slot) = .empty,
+        /// The nodes there are once `layout` has run. Every table by node has this many rows.
+        sized: u32 = 0,
         nodes: std.ArrayList(Node) = .empty,
         used: []u32 = &.{},
         dropped: []u32 = &.{},
@@ -609,12 +613,12 @@ fn Analysis(comptime Q: type) type {
             return s.sets[@as(usize, n) * s.width ..][0..s.width];
         }
         fn prepare(s: *S) !void {
-            s.heads = try s.a.alloc(u32, s.c.nodes);
+            s.heads = try s.a.alloc(u32, s.sized);
             @memset(s.heads, none);
-            s.queued = try s.a.alloc(bool, s.c.nodes);
+            s.queued = try s.a.alloc(bool, s.sized);
             @memset(s.queued, false);
             s.width = (s.c.rigid.items.len + 64) / 64;
-            s.sets = try s.a.alloc(u64, try std.math.mul(usize, s.width, s.c.nodes));
+            s.sets = try s.a.alloc(u64, try std.math.mul(usize, s.width, s.sized));
             @memset(s.sets, 0);
         }
         fn start(s: *S, n: Node, bit: usize) !void {
@@ -929,23 +933,36 @@ fn Analysis(comptime Q: type) type {
                 entry.value_ptr.* = seen.items;
             };
         }
+        /// The nodes that each local keeps, and those that its drop does. To ask for them can make nodes and edges, so
+        /// it comes before every table by node.
+        fn layout(s: *S) !void {
+            if (s.loans.items.len == 0 or s.refusal != null) return;
+            for (s.c.locals, 0..) |t, l| {
+                const from = s.nodes.items.len;
+                // The caller chooses what it does with the result.
+                for (try if (l == 0) s.c.all(t) else s.c.live(t)) |p| try s.nodes.append(s.a, p.node);
+                try s.lasts(@fromBackingInt(@as(u32, @intCast(l))), from);
+            }
+            for (s.ended.keys(), s.ended.values()) |l, seen| {
+                const from = s.nodes.items.len;
+                for (seen) |t| for (try s.c.live(t)) |p| try s.nodes.append(s.a, p.node);
+                try s.lasts(l, from);
+            }
+        }
+        fn lasts(s: *S, l: g.Local, from: usize) !void {
+            try s.kinds.append(s.a, .{ .local = l, .nodes = .{ .start = @intCast(from), .len = @intCast(s.nodes.items.len - from) } });
+        }
         fn arrange(s: *S) !void {
             s.used = try s.a.alloc(u32, s.b.locals.len);
             s.dropped = try s.a.alloc(u32, s.b.locals.len);
             @memset(s.used, none);
             @memset(s.dropped, none);
-            for (s.c.locals, s.used, 0..) |t, *out, l| {
-                const from = s.nodes.items.len;
-                // The caller chooses what it does with the result.
-                for (try if (l == 0) s.c.all(t) else s.c.live(t)) |p| try s.nodes.append(s.a, p.node);
-                try s.slot(out, @fromBackingInt(@as(u32, @intCast(l))), from);
-            }
+            for (s.kinds.items[0..s.used.len], s.used) |x, *out| try s.slot(out, x);
             s.drops = @intCast(s.slots.items.len);
-            for (s.ended.keys(), s.ended.values()) |l, seen| if (s.used[@backingInt(l)] != none) {
-                const from = s.nodes.items.len;
-                for (seen) |t| for (try s.c.live(t)) |p| try s.nodes.append(s.a, p.node);
-                try s.slot(&s.dropped[@backingInt(l)], l, from);
-            };
+            for (s.kinds.items[s.used.len..]) |x| {
+                const l = @backingInt(x.local);
+                if (s.used[l] != none) try s.slot(&s.dropped[l], x);
+            }
             s.under = try s.a.alloc(u32, s.steps.items.len);
             @memset(s.under, none);
             for (s.loans.items, 0..) |loan, i| {
@@ -958,13 +975,13 @@ fn Analysis(comptime Q: type) type {
             try s.sort();
             try s.liveness();
         }
-        /// A slot for the nodes since `from`, when a loan reaches one.
-        fn slot(s: *S, out: *u32, l: g.Local, from: usize) !void {
-            for (s.nodes.items[from..]) |n| {
+        /// A slot of its own when a loan reaches one of the nodes.
+        fn slot(s: *S, out: *u32, x: Slot) !void {
+            for (s.nodes.items[x.nodes.start..][0..x.nodes.len]) |n| {
                 if (s.reached(n)) break;
-            } else return s.nodes.shrinkRetainingCapacity(from);
+            } else return;
             out.* = @intCast(s.slots.items.len);
-            try s.slots.append(s.a, .{ .local = l, .nodes = .{ .start = @intCast(from), .len = @intCast(s.nodes.items.len - from) } });
+            try s.slots.append(s.a, x);
         }
         fn reached(s: *S, n: Node) bool {
             return s.held.after(n, 0) != s.held.width;
@@ -1064,7 +1081,7 @@ fn Analysis(comptime Q: type) type {
             return (Set{ .of = s.held, .row = n, .len = s.held.width }).has(id);
         }
         fn row(s: *S, i: usize) Set {
-            return .{ .of = s.held, .row = s.c.nodes + i, .len = s.held.width };
+            return .{ .of = s.held, .row = s.sized + i, .len = s.held.width };
         }
 
         /// The first conflict with the loans that reach each node now.
@@ -1132,7 +1149,7 @@ fn Analysis(comptime Q: type) type {
         }
         fn gather(s: *S, slot_: usize, n: Node) !void {
             s.held.load(n);
-            _ = try s.held.join(s.c.nodes + slot_);
+            _ = try s.held.join(s.sized + slot_);
         }
 
         fn forward(s: *S, i: u32) !?Fault {
@@ -1468,7 +1485,7 @@ fn Analysis(comptime Q: type) type {
             if (s.loans.items.len == 0) return .accepted;
             if (s.refusal) |e| return .{ .gap = e };
             // Each local has at most two slots.
-            const rows = try std.math.add(usize, s.c.nodes, 2 * s.b.locals.len + 1);
+            const rows = try std.math.add(usize, s.sized, 2 * s.b.locals.len + 1);
             s.held = try s.grid(rows, s.loans.items.len);
             try s.carry(true);
             try s.arrange();
@@ -1522,6 +1539,8 @@ fn Analysis(comptime Q: type) type {
                 block.edges_end = @intCast(s.edges.items.len);
             }
             try s.ends();
+            try s.layout();
+            s.sized = s.c.nodes;
             try s.prepare();
             try s.promises();
             var proof: Proof = .{};
