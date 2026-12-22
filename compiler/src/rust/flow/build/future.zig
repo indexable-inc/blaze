@@ -46,7 +46,7 @@ fn configure(a: A, ts: ty.Types, q: anytype, facts: *Facts, kind: query.Coroutin
 
 /// The body of a coroutine, over the tuple of what it captured. `value` is what it runs. The
 /// coroutine of an `async fn` captured the parameters, and its body binds them.
-pub fn body(a: A, ts: ty.Types, q: anytype, h: *const hir.Body, t: *const typed.Typed, record: *const typed.Closure, at: T, output: T, value: hir.Expr, edition: ids.Edition, overflow: bool, facts: *Facts) !g.Body {
+pub fn body(a: A, ts: ty.Types, q: anytype, h: *const hir.Body, t: *const typed.Typed, record: *const typed.Closure, at: T, output: T, value: hir.Expr, overflow: bool, facts: *Facts) !g.Body {
     try facts.linear.deferred(record.captures);
     try configure(a, ts, q, facts, record.coroutine orelse return error.GapCoroutineKind, at);
     var view = h.*;
@@ -55,7 +55,7 @@ pub fn body(a: A, ts: ty.Types, q: anytype, h: *const hir.Body, t: *const typed.
     view.value = value;
     var env = try closures.Environment.init(a, ts, record, try state(a, ts, record.captures));
     env.binds = record.def == h.owner;
-    var out = try @import("mod.zig").inner(a, ts, &view, t, output, edition, overflow, facts.*, &env);
+    var out = try @import("mod.zig").inner(a, ts, &view, t, output, overflow, facts.*, &env);
     if (!env.binds) out.frozen = try closures.frozen(a, record, facts);
     return out;
 }

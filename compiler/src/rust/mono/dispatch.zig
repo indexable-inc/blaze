@@ -37,7 +37,12 @@ pub fn linkage(q: *Worker, d: Def) enum { external, weak, other } {
 fn defined(q: *Worker, d: Def) !?Symbol {
     if (has(q, d, "panic_handler")) return .{ .name = try q.symbol("panic_impl"), .kind = .hook };
     if (has(q, d, "rustc_std_internal_symbol")) return .{ .name = q.name(d), .kind = .internal };
-    return if (has(q, d, "no_mangle")) .{ .name = q.name(d), .kind = .exported } else null;
+    return if (exported(q, d)) |name| .{ .name = name, .kind = .exported } else null;
+}
+
+/// The symbol that `#[export_name]` gives a definition, or `#[no_mangle]` leaves it.
+pub fn exported(q: *Worker, d: Def) ?ids.Symbol {
+    return q.db.crates[d.crate].metadata.items[d.index].export_name orelse if (has(q, d, "no_mangle")) q.name(d) else null;
 }
 
 /// `#[track_caller]`, on the function or on the trait method it implements.
@@ -516,21 +521,30 @@ fn registers(a: std.mem.Allocator, ts: ty.Types, signature: ty.Sig, opts: code.c
     return .{ .params = try a.dupe(ssa.IrType, result.params), .result = result.result, .convention = result.convention };
 }
 
-/// The body that a trait's method has for `args`. Where a macro that did not run may have made the impl,
-/// that no impl exists is not known.
+/// The body that a trait's method has for `args`.
 pub fn implementing(queue: anytype, solver: anytype, method: ids.Def, args: T) !solving.select.Instance {
     return solving.select.resolveInstance(solver, method, args) catch |err| {
-        if (err != error.NoImplementingItem) return err;
-        const ts = queue.ts;
-        const tr = queue.q.parent(method) orelse return err;
-        const goal = try ts.make(.{ .is_trait = .{ .regions = 0, .trait = tr, .args = try @import("../types/query.zig").front(queue.q, ts, tr, args), .constness = .not, .polarity = .positive } });
-        const waits = try @import("../items/wf.zig").unexpanded(queue.q, ts, goal);
-        const name = if (waits) "GapUnexpandedMacro" else "NoImplementingItem";
-        queue.out.fault = try std.fmt.allocPrint(queue.a, "{s} {s}", .{ name, try intrinsics.typeName(queue, try ts.make(.{ .fn_def = .{ .def = method, .args = args } })) });
-        if (!waits) return err;
-        queue.out.step = .items;
-        return error.GapUnexpandedMacro;
+        return if (err == error.NoImplementingItem) unwritten(queue, method, args, error.NoImplementingItem) else err;
     };
+}
+
+/// The error for a trait's method that has no body for `args`.
+pub fn unwritten(queue: anytype, method: ids.Def, args: T, comptime err: anytype) anyerror {
+    const ts = queue.ts;
+    const tr = queue.q.parent(method) orelse return err;
+    const goal = ts.make(.{ .is_trait = .{ .regions = 0, .trait = tr, .args = @import("../types/query.zig").front(queue.q, ts, tr, args) catch |e| return e, .constness = .not, .polarity = .positive } }) catch |e| return e;
+    return missing(queue, goal, ts.make(.{ .fn_def = .{ .def = method, .args = args } }) catch |e| return e, err);
+}
+
+/// The error for `what`, which needs an impl of `goal` that nothing here has. Where a macro that did not
+/// run may have made that impl, the instance waits for it.
+pub fn missing(queue: anytype, goal: T, what: T, comptime err: anytype) anyerror {
+    const waits = @import("../items/wf.zig").unexpanded(queue.q, queue.ts, goal) catch |e| return e;
+    const name = if (waits) "GapUnexpandedMacro" else @errorName(err);
+    queue.out.fault = std.fmt.allocPrint(queue.a, "{s} {s}", .{ name, intrinsics.typeName(queue, what) catch |e| return e }) catch |e| return e;
+    if (!waits) return err;
+    queue.out.step = .items;
+    return error.GapUnexpandedMacro;
 }
 
 pub fn thunk(a: std.mem.Allocator, ts: ty.Types, signature: ty.Sig, symbol: u32, opts: code.calls.Options) !ssa.Function {
@@ -573,10 +587,17 @@ pub fn thunk(a: std.mem.Allocator, ts: ty.Types, signature: ty.Sig, symbol: u32,
 }
 
 /// The import spelling of a foreign item: `library!name` when its block links a library.
-pub fn importName(a: std.mem.Allocator, q: *Worker, block: ids.Def, d: ids.Def, target: ?linked.Target) ![]const u8 {
-    const name = try linkName(q, d);
+pub fn importName(queue: anytype, block: ids.Def, d: ids.Def) ![]const u8 {
+    const a = queue.a;
+    const q = queue.q;
+    const name = linkName(q, d) catch |err| {
+        // `#[link_name = env!("X")]`, where X comes from a build script.
+        if (err != error.GapForeignName or q.db.crates[d.crate].metadata.items[d.index].link_name != null or !@import("../items/wf.zig").waits(q, d)) return err;
+        queue.out.step = .items;
+        return error.GapUnexpandedMacro;
+    };
     if (std.mem.findScalar(u8, name, '!') != null) return error.GapForeignName;
-    const library = try linked.library(a, q, block, target) orelse return name;
+    const library = try linked.library(a, q, block, queue.out.target) orelse return name;
     return std.fmt.allocPrint(a, "{s}!{s}", .{ library, name });
 }
 

@@ -8,6 +8,7 @@ const fold = @import("../../types/fold.zig");
 const outlives = @import("../../types/outlives.zig");
 const query = @import("../../types/query.zig");
 const solve = @import("../../types/solve/root.zig");
+const bounds = @import("../../types/solve/bounds.zig");
 const infer = @import("../../types/infer.zig");
 const T = ty.Term;
 
@@ -32,7 +33,7 @@ pub fn Auto(comptime Q: type) type {
         /// The same for any trait and its arguments. One that is not auto needs an impl or a bound.
         fn anyway(s: S, tr: Def, list: T, depth: usize) anyerror!bool {
             if (depth == 64) return false;
-            const goal = try s.goalOf(tr, list);
+            const goal = try s.traitGoal(tr, list);
             const slot = try s.known.getOrPut(s.a, goal);
             // A cycle holds when the rest does.
             if (slot.found_existing) return slot.value_ptr.*;
@@ -44,7 +45,7 @@ pub fn Auto(comptime Q: type) type {
             return answer;
         }
 
-        fn goalOf(s: S, tr: Def, list: T) !T {
+        pub fn traitGoal(s: S, tr: Def, list: T) !T {
             return s.ts.make(.{ .is_trait = .{ .trait = tr, .args = list, .regions = 0, .constness = .not, .polarity = .positive } });
         }
 
@@ -57,6 +58,14 @@ pub fn Auto(comptime Q: type) type {
                 if (!flags.has_param and !flags.has_alias) return true;
                 if (!auto) for (s.ts.items(s.env)) |p| if (try s.says(p.term(), goal, 0)) return true;
             }
+            if (!auto) {
+                const known = try s.settled(list, depth) orelse return false;
+                if (known != list) return s.anyway(tr, known, depth);
+                const free = for (s.ts.items(list)[1..]) |arg| {
+                    if (outlives.mentions(s.ts, arg.term())) break false;
+                } else true;
+                if (free and s.ts.tag(t) == .dynamic) for (try s.object(t)) |p| if (try s.says(p, goal, 0)) return true;
+            }
             if (auto) switch (s.ts.get(t)) {
                 .prim, .arbitrary_int, .fn_def, .fn_ptr, .param, .dynamic, .foreign, .err => return true,
                 .alias => |v| return s.alias(tr, t, v, depth),
@@ -67,7 +76,7 @@ pub fn Auto(comptime Q: type) type {
                 .refused => return false,
                 .none => {},
             }
-            if (!auto) return false;
+            if (!auto) return s.language(tr, list, depth);
             switch (s.ts.get(t)) {
                 .adt => |v| {
                     const info = try s.q.adt(v.def);
@@ -86,6 +95,61 @@ pub fn Auto(comptime Q: type) type {
             }
         }
 
+        /// The traits that the language itself gives a type.
+        fn language(s: S, tr: Def, list: T, depth: usize) !bool {
+            const items = s.ts.items(list);
+            const k = s.ts.get(items[0].term());
+            switch (s.q.langOf(tr) orelse return false) {
+                .fn_once, .fn_mut, .@"fn" => {
+                    const inputs = switch (k) {
+                        .fn_ptr => |v| s.ts.items(s.ts.get(v.sig).sig.tys),
+                        .fn_def => |v| known: {
+                            for (try s.q.predicates(v.def)) |p| if (outlives.is(s.ts, p)) return false;
+                            break :known s.ts.items(s.ts.get(try fold.subst(s.ts, (try s.q.signature(v.def)).sig, v.args)).sig.tys);
+                        },
+                        .closure => |v| known: {
+                            const sig = (try s.q.callable(v.def)).signature;
+                            break :known s.ts.items(try fold.subst(s.ts, if (sig.regions == 0) s.ts.get(sig.sig).sig.tys else sig.bound, v.args));
+                        },
+                        else => return false,
+                    };
+                    if (!outlives.mentions(s.ts, items[1].term())) return true;
+                    // Arguments with any lifetimes need a parameter for each.
+                    var binders: Each = .{ .ts = s.ts };
+                    for (inputs[0 .. inputs.len - 1]) |x| _ = try binders.visit(x.term());
+                    return !binders.fixed;
+                },
+                .copy, .clone => switch (k) {
+                    .fn_def, .fn_ptr => return true,
+                    .closure => |v| return s.every(tr, try fold.subst(s.ts, (try s.q.callable(v.def)).captures, v.args), depth),
+                    .tuple => |v| return s.every(tr, v.elems, depth),
+                    else => return false,
+                },
+                .future_trait, .iterator, .async_iterator => return k == .coroutine,
+                else => return false,
+            }
+        }
+        fn every(s: S, tr: Def, list: T, depth: usize) !bool {
+            for (s.ts.items(list)) |arg| if (!try s.anyway(tr, try s.ts.list(&.{.of(.ty, try fold.erase(s.ts, arg.term()))}), depth)) return false;
+            return true;
+        }
+        /// Whether some lifetime in the parameters is not a binder's own, or stands in two places.
+        const Each = struct {
+            ts: ty.Types,
+            seen: std.AutoHashMapUnmanaged(T, void) = .empty,
+            fixed: bool = false,
+            pub fn visit(w: *Each, t: T) anyerror!T {
+                switch (w.ts.tag(t)) {
+                    .re_erased, .re_static, .re_param, .re_infer, .re_placeholder => w.fixed = true,
+                    .re_bound => if ((try w.seen.getOrPut(w.ts.allocator(), t)).found_existing) {
+                        w.fixed = true;
+                    },
+                    else => return fold.mapChildren(w.ts, t, w),
+                }
+                return t;
+            }
+        };
+
         const Chosen = union(enum) { none, refused, impl: struct { def: Def, args: T } };
         /// The impl for a goal, if it is the same one whatever the lifetimes are.
         fn chosen(s: S, tr: Def, list: T, depth: usize) !Chosen {
@@ -98,7 +162,7 @@ pub fn Auto(comptime Q: type) type {
             const args = try s.table.resolve(found.args);
             if (s.ts.flags(args).has_infer) return .refused;
             const imp = try s.q.impl(found.def);
-            var seen: outlives.Repeats = .{ .ts = s.ts };
+            var seen: outlives.Repeats = .{ .ts = s.ts, .args = s.ts.items(args) };
             _ = try seen.visit(imp.trait.?.args);
             if (seen.sensitive and outlives.mentions(s.ts, list)) return .refused;
             for (try s.q.predicates(found.def)) |p| switch (s.ts.get(p)) {
@@ -106,6 +170,11 @@ pub fn Auto(comptime Q: type) type {
                     if (outlives.indifferent(s.q.langOf(v.trait))) continue;
                     const inner = try fold.erase(s.ts, try fold.subst(s.ts, v.args, args));
                     if (v.regions != 0 or !try s.anyway(v.trait, inner, depth)) return .refused;
+                },
+                // A parameter that only the value fixes takes whatever lifetimes the value has.
+                .is_projection => |v| {
+                    _ = try seen.visit(v.term.term());
+                    if (v.regions != 0 or seen.sensitive and outlives.mentions(s.ts, try fold.subst(s.ts, p, args))) return .refused;
                 },
                 .const_has_type => {},
                 else => return .refused,
@@ -122,23 +191,13 @@ pub fn Auto(comptime Q: type) type {
         /// some lifetimes, unless the type has none.
         fn alias(s: S, tr: Def, t: T, v: @FieldType(ty.Kind, "alias"), depth: usize) !bool {
             if (!outlives.mentions(s.ts, t)) return true;
-            const goal = try s.goalOf(tr, try s.ts.list(&.{.of(.ty, t)}));
+            const goal = try s.traitGoal(tr, try s.ts.list(&.{.of(.ty, t)}));
             if (v.kind == .projection or v.kind == .opaque_) {
                 const args = try query.front(s.q, s.ts, v.def, v.args);
                 for (try s.q.itemBounds(v.def)) |p| if (try s.says(try fold.erase(s.ts, try fold.subst(s.ts, p, args)), goal, 0)) return true;
             }
             for (s.ts.items(s.env)) |p| if (p.term() == goal) return false;
-            if (v.kind == .projection) {
-                const parent = s.q.parent(v.def) orelse return error.MissingProjectionParent;
-                const header = try query.front(s.q, s.ts, parent, v.args);
-                const inst = switch (try s.chosen(parent, header, depth)) {
-                    .impl => |x| x,
-                    .none, .refused => return false,
-                };
-                const item = (try s.q.impl(inst.def)).provides(s.q, v.def) orelse return false;
-                const args = try solve.concat(s.ts, s.ts.items(inst.args), s.ts.items(v.args)[s.ts.items(header).len..]);
-                return s.holds(tr, try fold.erase(s.ts, try fold.subst(s.ts, try s.q.typeOf(item), args)), depth);
-            }
+            if (v.kind == .projection) return s.holds(tr, try s.value(v, depth) orelse return false, depth);
             if (v.kind != .opaque_) return false;
             const owner = query.definer(s.q, v.def) orelse return false;
             if (s.q.parent(owner)) |p| if (s.q.kind(p) == .trait) return false;
@@ -146,6 +205,63 @@ pub fn Auto(comptime Q: type) type {
             return s.holds(tr, try fold.erase(s.ts, try fold.subst(s.ts, try s.q.revealed(v.def), args)), depth);
         }
 
+        /// What a projection stands for whatever the lifetimes are, erased.
+        fn value(s: S, v: @FieldType(ty.Kind, "alias"), depth: usize) anyerror!?T {
+            const parent = s.q.parent(v.def) orelse return error.MissingProjectionParent;
+            const front = try query.front(s.q, s.ts, parent, v.args);
+            const own = s.ts.items(v.args)[s.ts.items(front).len..];
+            const header = try s.settled(front, depth) orelse return null;
+            const self = s.ts.items(header)[0].term();
+            if (s.ts.tag(self) == .dynamic) {
+                const args = try solve.concat(s.ts, s.ts.items(header), own);
+                for (try s.object(self)) |p| if (s.ts.tag(p) == .is_projection) {
+                    const x = s.ts.get(p).is_projection;
+                    if (x.def == v.def and x.args == args) return x.term.term();
+                };
+            }
+            const inst = switch (try s.chosen(parent, header, depth)) {
+                .impl => |x| x,
+                .refused => return null,
+                .none => {
+                    if (!try s.language(parent, header, depth)) return null;
+                    var out = try s.ts.make(.{ .alias = .{ .kind = v.kind, .def = v.def, .args = try solve.concat(s.ts, s.ts.items(header), own) } });
+                    const before = out;
+                    const snap = s.table.snapshot();
+                    defer s.table.rollback(snap);
+                    var solver = solve.Solver(Q).init(s.q, s.table, s.cache, s.env);
+                    solver.ts = s.ts;
+                    const r = solver.normalize(&out) catch |err| return if (err == error.OutOfMemory) err else null;
+                    out = try s.table.resolve(out);
+                    return if (r.status != .yes or out == before or s.ts.flags(out).has_infer) null else try fold.erase(s.ts, out);
+                },
+            };
+            const item = (try s.q.impl(inst.def)).provides(s.q, v.def) orelse return null;
+            return try fold.erase(s.ts, try fold.subst(s.ts, try s.q.typeOf(item), try solve.concat(s.ts, s.ts.items(inst.args), own)));
+        }
+        /// The arguments of a trait with what each projection stands for: no impl is chosen for the
+        /// projection. Null if that depends on lifetimes.
+        fn settled(s: S, list: T, depth: usize) anyerror!?T {
+            if (!s.ts.flags(list).has_alias) return list;
+            const args = try s.a.dupe(ty.Arg, s.ts.items(list));
+            for (args, 0..) |*arg, i| {
+                const k = s.ts.get(arg.term());
+                if (k != .alias or k.alias.kind != .projection) continue;
+                if (depth == 64) return null;
+                // A bound in scope can be about the projection itself.
+                arg.* = .of(.ty, try s.value(k.alias, depth + 1) orelse if (i == 0) return null else continue);
+            }
+            return try s.ts.list(args);
+        }
+        /// What an object type says of itself, erased.
+        fn object(s: S, t: T) ![]const T {
+            const v = s.ts.get(t).dynamic;
+            const binder = try s.a.alloc(ty.Arg, v.regions);
+            @memset(binder, .of(.region, .re_erased));
+            const preds = s.ts.items(try fold.open(s.ts, v.preds, try s.ts.list(binder)));
+            const out = try s.a.alloc(T, preds.len);
+            for (out, preds) |*p, pred| p.* = try fold.erase(s.ts, try bounds.existential(s, t, pred.term(), 0));
+            return out;
+        }
         /// Whether a declared bound is the goal, itself or through its supertraits.
         fn says(s: S, bound: T, goal: T, depth: usize) !bool {
             if (bound == goal) return true;

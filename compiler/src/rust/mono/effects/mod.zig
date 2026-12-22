@@ -4,6 +4,8 @@ const ends = @import("../../code/dispatch.zig");
 const g = @import("../../flow/graph.zig");
 const row = @import("../../effect.zig");
 const graph = @import("graph.zig");
+const items = @import("../../items/effects.zig");
+const Def = @import("../../ids.zig").Def;
 const Sink = struct {
     a: std.mem.Allocator,
     ids: *const code.calls.Instances,
@@ -54,6 +56,20 @@ const Sink = struct {
     }
 };
 
+/// What the declaration of a function says, the same for each of its instances.
+const Declaration = struct { allowed: row.Row, seeds: row.Row = 0 };
+fn declaration(q: anytype, d: Def, foreign: bool) !Declaration {
+    var out: Declaration = .{ .allowed = try items.declared(q, d, foreign) };
+    if (q.langOf(d)) |lang| switch (lang) {
+        .panic, .panic_fmt, .panic_nounwind, .panic_bounds_check, .panic_misaligned_pointer_dereference, .panic_null_pointer_dereference, .panic_const_add_overflow, .panic_const_sub_overflow, .panic_const_mul_overflow, .panic_const_div_overflow, .panic_const_rem_overflow, .panic_const_neg_overflow, .panic_const_shr_overflow, .panic_const_shl_overflow, .panic_const_div_by_zero, .panic_const_rem_by_zero, .panic_const_async_fn_resumed, .panic_const_async_fn_resumed_panic, .panic_const_gen_fn_none_panic, .panic_cannot_unwind, .panic_in_cleanup, .panic_impl => out.seeds |= row.bit(.panic),
+        else => {},
+    };
+    inline for (.{ "rustc_allocator", "rustc_reallocator", "rustc_allocator_zeroed" }) |name| {
+        if (@import("../../items/data.zig").hasAttribute(q, d, name)) out.seeds |= row.bit(.alloc);
+    }
+    return out;
+}
+
 /// What the prepared body of job `i` calls and does by itself. An edge past the jobs is a foreign function.
 pub fn own(queue: anytype, i: usize) !struct { edges: []const u32, bits: row.Row } {
     var sink = Sink.of(queue);
@@ -71,6 +87,7 @@ pub fn check(queue: anytype) !void {
     const starts = try a.alloc(usize, n + 1);
     const names = try a.alloc([]const u8, n);
     var sink = Sink.of(queue);
+    var declarations: @import("../../map.zig").Map(Def, Declaration) = .empty;
     for (jobs, 0..) |job, i| {
         starts[i] = sink.edges.items.len;
         sink.bits = 0;
@@ -81,14 +98,10 @@ pub fn check(queue: anytype) !void {
             allowed[i] = row.all;
         } else {
             names[i] = queue.q.text(queue.q.name(d));
-            allowed[i] = try @import("../../items/effects.zig").declared(queue.q, d, job.external != null);
-            if (queue.q.langOf(d)) |lang| {
-                inline for (.{ .panic, .panic_fmt, .panic_nounwind, .panic_bounds_check, .panic_misaligned_pointer_dereference, .panic_null_pointer_dereference, .panic_const_add_overflow, .panic_const_sub_overflow, .panic_const_mul_overflow, .panic_const_div_overflow, .panic_const_rem_overflow, .panic_const_neg_overflow, .panic_const_shr_overflow, .panic_const_shl_overflow, .panic_const_div_by_zero, .panic_const_rem_by_zero, .panic_const_async_fn_resumed, .panic_const_async_fn_resumed_panic, .panic_const_gen_fn_none_panic, .panic_cannot_unwind, .panic_in_cleanup, .panic_impl }) |item| {
-                    if (lang == item) sink.seed(.panic);
-                }
-            }
-            const has = @import("../../items/data.zig").hasAttribute;
-            if (has(queue.q, d, "rustc_allocator") or has(queue.q, d, "rustc_reallocator") or has(queue.q, d, "rustc_allocator_zeroed")) sink.seed(.alloc);
+            const said = try declarations.getOrPut(a, d);
+            if (!said.found_existing) said.value_ptr.* = try declaration(queue.q, d, job.external != null);
+            allowed[i] = said.value_ptr.allowed;
+            sink.bits |= said.value_ptr.seeds;
         }
         if (job.forward) |to| {
             if (to) |target| try sink.edges.append(a, queue.ids.get(target).?.id);
@@ -116,7 +129,7 @@ pub fn check(queue: anytype) !void {
         queue.out.at = d;
         starts[i] = sink.edges.items.len;
         names[i] = queue.q.text(queue.q.name(d));
-        allowed[i] = try @import("../../items/effects.zig").declared(queue.q, d, true);
+        allowed[i] = try items.declared(queue.q, d, true);
         local[i] = allowed[i];
     }
     starts[n] = sink.edges.items.len;

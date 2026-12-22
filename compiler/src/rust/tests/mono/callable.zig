@@ -50,6 +50,11 @@ test "rust.code closures as function pointers" {
         "trait Step{type By;} struct W<P>(P); impl<P:Fn(&i32)->i32> Step for W<P>{type By=i32;} trait Out{type O;} impl<S:Step> Out for S{type O=S::By;} fn g<G>(x:G)->G{x} fn t<S:Out>(x:S::O)->S::O{g::<S::O>(x)} fn f()->i32{t::<W<fn(&i32)->i32>>(37)}",
         // A closure that holds itself with other arguments.
         "fn wrap<F:Fn(i32)->i32>(f:F)->impl Fn(i32)->i32{move|n:i32|f(n)+5} fn f()->i32{wrap(wrap(|n:i32|n))(27)}",
+        // Each impl asks its parts for the trait and both types again: what a closure answers is kept, or
+        // every level of nesting multiplies the work.
+        "trait G<I>{} impl<I> G<I> for i32{} struct R<O,E>(O,E); trait P<I>{type O;type E:G<I>;fn run(&self,i:I)->R<Self::O,Self::E>;} impl<I,O,E:G<I>,F:Fn(I)->R<O,E>> P<I> for F{type O=O;type E=E;fn run(&self,i:I)->R<O,E>{self(i)}} " ++
+            "struct C<A>(A); impl<I:Duplicable,O,E:G<I>,A:P<I,O=O,E=E>,B:P<I,O=O,E=E>> P<I> for C<(A,B)>{type O=O;type E=E;fn run(&self,i:I)->R<O,E>{((self.0).0).run(i);((self.0).1).run(i)}} struct M<A>(A); impl<I,A:P<I>> P<I> for M<A>{type O=A::O;type E=A::E;fn run(&self,i:I)->R<A::O,A::E>{(self.0).run(i)}} " ++
+            "fn c<I:Duplicable,O,E:G<I>,A,B>(a:A,b:B)->impl P<I,O=O,E=E> where C<(A,B)>:P<I,O=O,E=E>{C((a,b))} fn l<I,E:G<I>>(e:E)->impl P<I,O=i32,E=i32>{|_:I|R(30,7)} fn f()->i32{let r=c(M(c(M(c(M(c(M(c(M(c(M(l(1)),l(1))),l(1))),l(1))),l(1))),l(1))),l(1)).run(1u8);r.0+r.1}",
     }) |case| @import("../programs.zig").expectProgram(prelude, case, 37) catch |err| {
         std.debug.print("case {t}: {s}\n", .{ err, case });
         failed += 1;

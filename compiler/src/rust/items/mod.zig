@@ -167,6 +167,8 @@ pub fn Database(comptime Names: type) type {
             /// Cycles met so far. A failure that met one is not final.
             cycles: u32 = 0,
             holding: @import("holding.zig").Holding = .{},
+            /// Of modules, for `effects.zig`.
+            sans_io: IdMap(Def, bool) = .empty,
             memo: ?*Memo = null,
             /// The worker of the library that this one's questions about it run on.
             lent: ?*Worker = null,

@@ -277,6 +277,17 @@ pub fn program(a: A, io: Io, home: S, target: Target, db: *session.Database, roo
     return .{ .image = image, .product = product, .lower_ns = lowered - start, .native_ns = now() - lowered };
 }
 
+/// Where each function of a macOS program starts and what it was made from, for a crash report, which has only addresses.
+/// `text` is where the code starts in the file.
+pub fn addresses(p: *const Program, db: *session.Database, text: u32, w: *Io.Writer) !void {
+    var q = db.worker(db.types.allocator(), 0);
+    for (p.image.aarch64_macos.fn_byte_offsets.items[0..p.product.owners.len], p.product.owners) |offset, d| {
+        try w.print("{x} ", .{text + offset});
+        if (d.crate < db.crates.len) try path(w, &q, d) else try w.writeAll("(made by the compiler)");
+        try w.writeByte('\n');
+    }
+}
+
 /// One line for each cause, the one that stops most functions first.
 fn missing(a: A, target: Target, db: *session.Database, root: *const names.Crate, workers: ?*pool.WorkPool, w: *Io.Writer, first: S, stopped: ?*std.ArrayList(report.Where)) !void {
     var product: mono.Product = .{ .target = target.convention() };
