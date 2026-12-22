@@ -35,6 +35,19 @@ pub const Proc = struct {
     /// Non-null for additive derive outputs. Symbols belong to this session.
     derive_helpers: ?[]const Symbol = null,
 };
+pub const Printed = struct {
+    dir: Str,
+    as: Str,
+
+    pub fn file(p: Printed, a: A, path: Str) !Str {
+        const below = if (std.mem.startsWith(u8, path, p.dir)) path[p.dir.len..] else return path;
+        if (below.len == 0 or !std.fs.path.isSep(below[0])) return path;
+        const out = try std.mem.concat(a, u8, &.{ p.as, below });
+        std.mem.replaceScalar(u8, out[p.as.len..], '\\', '/');
+        return out;
+    }
+};
+
 pub const Options = struct {
     symbols: *Symbols,
     file: Str,
@@ -42,6 +55,8 @@ pub const Options = struct {
     id: ids.Crate,
     read: modules.Read,
     edition: ids.Edition,
+    /// What `file!()` and `Location` print for a file below a directory. Null prints the path as it was read.
+    printed: ?Printed = null,
     deps: []const Dependency = &.{},
     prelude: ?Def = null,
     libraries: []const *const Crate = &.{},
@@ -193,17 +208,23 @@ pub const Crate = struct {
     pub fn attrs(c: *const Crate, d: Def) []const Place {
         return c.home(d).metadata.items[d.index].places;
     }
-    /// Whether this crate must enable a feature to use the item, and has not.
     pub fn gated(c: *const Crate, item: Def) bool {
-        if (item.owner() == c.options.id) return false;
+        return c.needs(item) != null;
+    }
+    pub fn enables(c: *const Crate, feature: Symbol) bool {
+        return std.mem.findScalar(Symbol, c.metadata.items[0].features.items, feature) != null;
+    }
+    /// The feature that this crate must enable to use the item, and has not.
+    pub fn needs(c: *const Crate, item: Def) ?Symbol {
+        if (item.owner() == c.options.id) return null;
         const h = c.home(item);
         var d = item;
         while (d != Def.none) : (d = h.row(d).parent) switch (h.metadata.items[d.index].stability) {
             .inherited => {},
-            .stable => return false,
-            .unstable => |feature| return std.mem.findScalar(ids.Symbol, c.metadata.items[0].features.items, feature) == null,
+            .stable => return null,
+            .unstable => |feature| return if (c.enables(feature)) null else feature,
         };
-        return false;
+        return null;
     }
     pub fn sources(c: *const Crate) []const defs.Source {
         return c.buffers.items;
@@ -645,6 +666,8 @@ test "rust.names explicit sysroot externs and hygienic macro roots preserve visi
             \\#[prelude_import] use crate::pre::rust_2021::*;
             \\#[macro_export] macro_rules! leaf { () => { 1 } }
             \\#[macro_export] macro_rules! outer { () => { $crate::leaf!() } }
+            \\pub mod deep { pub trait T {} }
+            \\#[macro_export] macro_rules! uses { ($i:ident) => { use $crate::deep::*; use $crate::{deep::T as $i, X}; } }
             ;
             return
             \\extern crate provider as lib;
@@ -652,6 +675,7 @@ test "rust.names explicit sysroot externs and hygienic macro roots preserve visi
             \\    fn local() {}
             \\    macro_rules! call { ($($_:tt)*) => { fn inside() { $crate::inner::local() } inside(); } }
             \\    fn check() { call!(1, 2); crate::lib::outer!(); }
+            \\    mod used { crate::lib::uses!(Named); fn both<A: T + Named>(_: X) {} }
             \\}
             \\pub struct U<const N: isize>; const K: isize = 1;
             \\macro_rules! one { ($n:ident $e:literal) => { type $n = U<$e>; } }
@@ -671,5 +695,19 @@ test "rust.names explicit sysroot externs and hygienic macro roots preserve visi
     try std.testing.expectEqual(0, c.faults().len);
     const legacy = try build(a, .{ .symbols = syms, .id = @fromBackingInt(1), .name = "legacy", .file = "legacy", .read = fixture.read, .edition = .rust2015, .libraries = &.{&lib} });
     try std.testing.expectEqual(0, legacy.faults().len);
-    try std.testing.expectEqual(10, c.sources().len);
+    try std.testing.expectEqual(11, c.sources().len);
+}
+
+test "rust.names a printed path replaces only the directory it stands for" {
+    const t = std.testing;
+    const p: Printed = .{ .dir = "/a/library", .as = "/rustc/c0/library" };
+    inline for (.{
+        .{ "/a/library/core/src/lib.rs", "/rustc/c0/library/core/src/lib.rs" },
+        .{ "/a/library2/core.rs", "/a/library2/core.rs" },
+        .{ "src/lib.rs", "src/lib.rs" },
+    }) |case| {
+        const got = try p.file(t.allocator, case[0]);
+        defer if (got.ptr != @as(Str, case[0]).ptr) t.allocator.free(got);
+        try t.expectEqualStrings(case[1], got);
+    }
 }

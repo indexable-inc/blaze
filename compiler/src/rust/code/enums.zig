@@ -35,7 +35,7 @@ pub const Enum = struct {
         for (adt.variants, variants) |variant, *types| {
             if (variant.discriminant == .explicit) explicit = true;
             const elems = try cache.arena.alloc(ty.Ty, variant.fields.len);
-            for (variant.fields, elems) |id, *out| out.* = try @import("../types/fold.zig").erase(ts, try cache.fieldType(id, a.args));
+            for (variant.fields, elems) |id, *out| out.* = try @import("../types/fold.zig").eraseAll(ts, try cache.fieldType(id, a.args));
             types.* = elems;
         }
         var result: Enum = .{ .count = @intCast(variants.len), .variants = variants, .info = try cache.get(t) };
@@ -92,6 +92,12 @@ pub const Enum = struct {
     pub fn value(e: Enum, index: u128) !u128 {
         if (index >= e.count) return error.InvalidVariant;
         return if (e.values.len == 0) index else @bitCast(e.values[@intCast(index)]);
+    }
+    /// The variant that `value` gives these bits.
+    pub fn variantOf(e: Enum, bits: u128) !u32 {
+        if (e.values.len == 0) return if (bits < e.count) @intCast(bits) else error.InvalidDiscriminant;
+        for (e.values, 0..) |v, i| if (@as(u128, @bitCast(v)) == bits) return @intCast(i);
+        return error.InvalidDiscriminant;
     }
     /// Whether the tag's bytes sign-extend to the declared values.
     fn signed(e: Enum) bool {
@@ -266,6 +272,9 @@ const Database = struct {
     elem: ty.Ty,
     pub fn adt(db: *const Database, _: Def) !*const items.Adt {
         return &db.def;
+    }
+    pub fn unsizedTail(_: *const Database, _: Def) !bool {
+        return false;
     }
     pub fn typeOf(db: *const Database, _: Def) !ty.Ty {
         return db.elem;

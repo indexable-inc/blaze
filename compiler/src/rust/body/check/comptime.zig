@@ -76,8 +76,7 @@ pub fn member(c: anytype, e: E, x: @FieldType(hir.Node, "member")) anyerror!T {
         }
         var s = solver.Solver(@TypeOf(c.q)).init(c.q, &c.table, c.cache, try calls.environment(c));
         const next = try operator.deref(c, &s, base) orelse return c.fault(e, .mismatched_types, base, container);
-        if (mut) try operator.mutable(c, e, base);
-        try c.adjust(x.value, .{ .deref = if (mut) .mut else .not }, next);
+        try operator.step(c, e, x.value, base, next, if (mut) .mut else .not);
         base = next;
     }
     return error.FieldDerefDepth;

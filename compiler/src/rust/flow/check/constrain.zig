@@ -87,6 +87,8 @@ pub fn Constraints(comptime Q: type) type {
         sources: IdMap(T, []const Row) = .empty,
         goals: IdMap(T, void) = .empty,
         autos: IdMap(T, bool) = .empty,
+        /// Structs whose fields `implied` has read.
+        read_fields: IdMap(T, void) = .empty,
         budget: u32 = 1 << 16,
         /// Some promise is missing. A failure is then no proof that the body is wrong.
         vague: bool = false,
@@ -225,12 +227,13 @@ pub fn Constraints(comptime Q: type) type {
             }
         };
 
-        /// A body type `for<'a> fn(&'a T)` keeps its binder but erases what is
+        /// The pointer that a closure becomes has a binder, but nothing says what is
         /// bound there. When each erased input lifetime can be one bound
         /// lifetime, it is: a local's type may be any that its uses accept.
         fn bind(s: *S, t: T) !?T {
             var k = s.ts.get(t).fn_ptr;
-            if (k.regions == 0) return null;
+            // `for<'a> fn(&'a T, &'static T)` says it: what is erased there is not bound.
+            if (k.regions == 0 or s.ts.flags(k.sig).outer != 0) return null;
             var sig = s.ts.get(k.sig).sig;
             const tys = try s.a.dupe(Arg, s.ts.items(sig.tys));
             var w: Bind = .{ .s = s };
@@ -668,7 +671,7 @@ pub fn Constraints(comptime Q: type) type {
                     for (try s.q.itemBounds(v.def)) |p| try preds.append(s.a, try fold.subst(s.ts, p, args));
                 },
                 .dynamic => |v| for (s.ts.items(try s.open(v.preds, v.regions, false))) |p|
-                    try preds.append(s.a, try evidence.existential(s, t, p.term())),
+                    try preds.append(s.a, try evidence.existential(s, t, p.term(), 0)),
                 else => {},
             }
             const list = try s.rows(preds.items);
@@ -998,6 +1001,8 @@ pub fn Constraints(comptime Q: type) type {
             };
             const items = s.ts.items(terms);
             const sig: Sig = .{ .inputs = items[0 .. items.len - 1], .output = items[items.len - 1].term() };
+            // The caller owes that every type in the signature is well formed.
+            for (items) |x| try s.formed(x.term(), depth);
             var lumps: Lumps = .{ .s = s };
             _ = try lumps.visit(sig.output);
             const before = s.guess;
@@ -1128,7 +1133,10 @@ pub fn Constraints(comptime Q: type) type {
             switch (c.value) {
                 .zero_sized => switch (s.ts.get(t)) {
                     // A function that is never called still owes its bounds.
-                    inline .fn_def, .adt => |v| try s.demand(v.def, v.args, 0),
+                    inline .fn_def, .adt => |v| {
+                        try s.demand(v.def, v.args, 0);
+                        try s.follow(c.written, v.def, v.args);
+                    },
                     else => {},
                 },
                 .term, .bytes => {},
@@ -1136,10 +1144,44 @@ pub fn Constraints(comptime Q: type) type {
                 .item => |v| if (v.promoted == null) {
                     const args = try s.land(v.args, .fresh);
                     try s.demand(v.def, args, 0);
+                    try s.follow(c.written, v.def, args);
                     if (!try s.quiet(t)) try s.sub(try s.land(try fold.subst(s.ts, try s.q.typeOf(v.def), args), .unknown), t);
                 },
             }
             return t;
+        }
+        const OnlyStatic = struct {
+            s: *S,
+            pub fn visit(w: *OnlyStatic, t: T) anyerror!T {
+                const ts = w.s.ts;
+                if (t == T.re_static or !ts.flags(t).has_region) return t;
+                return if (ty.isRegion(ts.tag(t))) .re_erased else fold.mapChildren(ts, t, w);
+            }
+        };
+        /// The arguments of `def` have the lifetimes that the source gives them.
+        fn follow(s: *S, r: g.WrittenRange, def: Def, args: T) !void {
+            if (r.len == 0) return;
+            const before = s.guess;
+            defer s.guess = before;
+            // How a capture relates to a named lifetime outside is not known here.
+            const inside = s.q.kind(s.b.owner) == .closure;
+            if (inside) s.guess = true;
+            var keep: OnlyStatic = .{ .s = s };
+            for (s.b.written[r.start..][0..r.len]) |w| {
+                const wanted = if (inside) try s.land(try keep.visit(w.ty), .fresh) else try s.declared(w.ty, .fresh);
+                switch (w.is) {
+                    .args => {
+                        const given = s.ts.items(wanted);
+                        const have = s.ts.items(args);
+                        if (given.len > have.len) return error.InvalidAnnotation;
+                        for (given, have[0..given.len]) |x, y| try s.equate(x.term(), y.term());
+                    },
+                    .owner => {
+                        const impl = try s.q.impl(s.q.parent(def) orelse return error.InvalidAnnotation);
+                        try s.equate(wanted, try s.land(try fold.subst(s.ts, impl.self, args), .unknown));
+                    },
+                }
+            }
         }
         fn address(s: *S, def: Def, t: T) !void {
             if (try s.quiet(t)) return;
@@ -1229,7 +1271,7 @@ pub fn Constraints(comptime Q: type) type {
                     try s.relate(p.dynamic.region, k.dynamic.region, .co, 0);
                 } else try s.outlive(x, try s.free(k.dynamic.region), 0);
                 const preds = try s.open(k.dynamic.preds, k.dynamic.regions, true);
-                for (s.ts.items(preds)) |pred| try s.prove(try evidence.existential(s, x, pred.term()), depth + 1);
+                for (s.ts.items(preds)) |pred| try s.prove(try evidence.existential(s, x, pred.term(), 0), depth + 1);
                 return;
             }
             switch (p) {
@@ -1261,7 +1303,11 @@ pub fn Constraints(comptime Q: type) type {
                     const k = s.ts.get(into);
                     if (k != .adt) return error.GapAggregateType;
                     try s.demand(v.def, k.adt.args, 0);
-                    for (ops, 0..) |op, i| try s.sub(try s.operand(op), try s.field(into, v.variant, v.active_field orelse @intCast(i), null));
+                    // A value with written lifetimes can still go to a place with shorter ones.
+                    const made = if (v.written.len == 0) into else try s.land(try s.erase(into), .fresh);
+                    try s.follow(v.written, v.def, s.ts.get(made).adt.args);
+                    for (ops, 0..) |op, i| try s.sub(try s.operand(op), try s.field(made, v.variant, v.active_field orelse @intCast(i), null));
+                    try s.sub(made, into);
                 },
                 .array, .tuple => for (ops, 0..) |op, i| {
                     const k = s.ts.get(into);
@@ -1365,6 +1411,8 @@ pub fn Constraints(comptime Q: type) type {
                 },
                 else => {},
             };
+            // Whoever chose the types of an instance proved them well formed.
+            if (instance) for (args) |arg| if (arg.sort == .ty) try s.implied(arg.term(), 0);
             // Bounds of supertraits: `trait P: 'static`.
             for (s.env) |row| {
                 const k = s.ts.get(row.pred);
@@ -1396,12 +1444,17 @@ pub fn Constraints(comptime Q: type) type {
                     try s.promise(v.ty, r, above + 1);
                 },
                 // Every free lifetime it names, its own included.
-                .dynamic => {
+                .dynamic, .fn_ptr, .fn_def => {
                     const f = s.ts.flags(t);
                     if (f.has_param or f.has_alias) s.vague = true;
                     for (try s.all(t)) |p| try s.known.append(s.a, .{ .at = s.at, .from = p.node, .to = r });
                 },
-                .fn_ptr, .fn_def, .closure, .coroutine, .coroutine_closure => s.vague = true,
+                // Only what a value captures matters, and the lump is that.
+                .closure, .coroutine, .coroutine_closure => {
+                    if (try s.hidden(s.ts.get(t))) |n| try s.known.append(s.a, .{ .at = s.at, .from = n, .to = r });
+                    const f = s.ts.flags(t);
+                    if (f.has_param or f.has_alias) s.vague = true;
+                },
                 inline .ptr, .pattern, .via => |v| try s.promise(v.ty, r, above + 1),
                 inline .slice, .array => |v| try s.promise(v.elem, r, above + 1),
                 .tuple => |v| for (s.ts.items(v.elems)) |arg| try s.promise(arg.term(), r, above + 1),
@@ -1425,6 +1478,11 @@ pub fn Constraints(comptime Q: type) type {
                         else => {},
                     };
                     for (s.ts.items(v.args)) |arg| try s.implied(arg.term(), depth);
+                    // A bound that a field needs is not written, unless it is `'static`.
+                    if (s.ts.items(v.args).len < 2 or !s.ts.flags(v.args).has_infer) return;
+                    if ((try s.read_fields.getOrPut(s.a, t)).found_existing) return;
+                    for ((try s.q.adt(v.def)).variants) |variant| for (variant.fields) |f|
+                        try s.implied(try fold.subst(s.ts, try s.q.typeOf(f), v.args), depth);
                 },
                 .list => |args| for (args) |arg| try s.implied(arg.term(), depth),
                 .tuple => |v| try s.implied(v.elems, depth),

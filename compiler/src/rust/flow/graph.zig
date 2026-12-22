@@ -46,7 +46,15 @@ pub const Constant = struct {
         item: struct { def: Def, args: ty.List, promoted: ?u32 = null },
         bytes: struct { text: ids.Symbol, kind: enum { str, byte_str, c_str } },
     },
+    written: WrittenRange = .{},
 };
+/// Lifetimes that the source gives to the item of a path. Types erase them. Only the borrow check reads this.
+pub const Written = struct {
+    ty: ty.Term,
+    /// `ty` has the first arguments of the item, or is the type before the member of an inherent impl.
+    is: enum { args, owner },
+};
+pub const WrittenRange = struct { start: u32 = 0, len: u32 = 0 };
 
 pub const BorrowKind = enum { shared, fake, mutable, two_phase, unique_capture };
 pub const BinaryOp = enum { add, sub, mul, div, rem, bit_xor, bit_and, bit_or, shl, shr, eq, lt, le, ne, ge, gt, cmp, offset };
@@ -71,7 +79,7 @@ pub const CastKind = enum {
 pub const Aggregate = union(enum) {
     array: ty.Ty,
     tuple,
-    adt: struct { def: Def, variant: u32, args: ty.List, active_field: ?u32 = null },
+    adt: struct { def: Def, variant: u32, args: ty.List, active_field: ?u32 = null, written: WrittenRange = .{} },
     closure: struct { def: Def, args: ty.List },
     coroutine: struct { def: Def, args: ty.List },
     /// Data pointer and metadata.
@@ -112,6 +120,7 @@ pub const Statement = union(enum) {
     /// The rest exist for the borrow checker and vanish after it.
     fake_read: struct { cause: enum { match_guard, matched_place, guard_binding, let, index, destructure }, place: Place },
     ascribe: struct { place: Place, annotation: u32, variance: enum { invariant, covariant } },
+    /// Uses what the place holds, without reading it.
     mention: Place,
 };
 
@@ -134,7 +143,8 @@ pub const Terminator = union(enum) {
     unwind_resume,
     unwind_terminate,
     unreachable_,
-    drop: struct { place: Place, target: Block, unwind: Unwind, with: ?Teardown = null },
+    /// `shell`: a box whose contents are gone.
+    drop: struct { place: Place, target: Block, unwind: Unwind, with: ?Teardown = null, shell: bool = false },
     /// Arguments are in `Body.operands`.
     call: struct { callee: Operand, args: Range, dest: Place, target: ?Block, unwind: Unwind },
     tail_call: struct { callee: Operand, args: Range },
@@ -195,6 +205,9 @@ pub const Body = struct {
     promoted: []const *const Body,
     asms: []const @import("../body/hir.zig").Asm,
     annotations: []const ty.Ty,
+    written: []const Written = &.{},
+    /// Of a closure: the captures held by value whose binding is not `mut`.
+    frozen: []const bool = &.{},
 
     pub fn projection(self: *const Body, p: Place) []const Projection {
         return self.projections[p.path.start..][0..p.path.len];
@@ -204,19 +217,25 @@ pub const Body = struct {
 /// Works on the parts of a body, so that a pass can ask while it builds them.
 pub fn placeType(ts: ty.Types, locals: []const LocalInfo, projections: []const Projection, p: Place) !ty.Ty {
     var t = locals[@backingInt(p.local)].ty;
-    for (projections[p.path.start..][0..p.path.len]) |step| t = switch (step) {
+    for (projections[p.path.start..][0..p.path.len]) |step| t = try stepType(ts, t, step);
+    return t;
+}
+
+pub fn stepType(ts: ty.Types, t: ty.Ty, step: Projection) !ty.Ty {
+    return switch (step) {
         .deref => switch (ts.get(t)) {
             inline .ref, .ptr => |x| x.ty,
-            else => return error.InvalidDeref,
+            // Only a box is dereferenced without its trait, and its contents are its first argument.
+            .adt => |x| ts.items(x.args)[0].term(),
+            else => error.InvalidDeref,
         },
         .field => |f| f.ty,
         .index, .constant_index => switch (ts.get(t)) {
             inline .array, .slice => |x| x.elem,
-            else => return error.InvalidIndexType,
+            else => error.InvalidIndexType,
         },
         .subslice, .downcast => t,
     };
-    return t;
 }
 
 pub fn operandType(ts: ty.Types, locals: []const LocalInfo, projections: []const Projection, op: Operand) !ty.Ty {

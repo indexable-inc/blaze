@@ -88,3 +88,10 @@ Each distinct script compiles once, two at a time, first what most crates wait f
 dependencies need other outputs waits for a later wave. Scripts that cannot see their own package
 share one package identity, so the older compiler does not prove the library again (30 s) for each.
 Rerun after the compiler changes: probe answers belong to one compiler digest.
+A library whose own script ran is compiled with the flags and variables that script printed. One whose
+script wrote files or linked something is refused.
+
+A probe answer that is wrong selects the wrong flag without a message. After a change to `probe.zig`,
+`names/gates.zig` or `names/stability.zig`, run `zig build host-rustc && python3 -I
+src/rust/host/probes.py`: it gives each source of `probes.rs` to the probe and to rustc. `gap` is a
+refusal by name. `WRONG` is a defect.

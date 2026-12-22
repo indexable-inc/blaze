@@ -25,7 +25,14 @@ pub fn shift(ts: Types, t: Term, amount: u32) Error!Term {
     return walk.run(t);
 }
 
+/// What a binder inside `t` names stays: `dyn for<'a> Fn(&'a u8)` asks more than any one lifetime.
 pub fn erase(ts: Types, t: Term) Error!Term {
+    var walk: Walk = .{ .ts = ts, .op = .{ .erase = .outer } };
+    return walk.run(t);
+}
+
+/// What machine code is keyed by: no lifetime is left, a binder's own included.
+pub fn eraseAll(ts: Types, t: Term) Error!Term {
     var walk: Walk = .{ .ts = ts, .op = .{ .erase = .all } };
     return walk.run(t);
 }
@@ -38,6 +45,12 @@ pub fn eraseFree(ts: Types, t: Term) Error!Term {
 /// A goal's own `for<'a>` regions stay: `for<'a> <T as P<'a>>::S: R<'a>` relates the two.
 pub fn eraseKnown(ts: Types, t: Term) Error!Term {
     var walk: Walk = .{ .ts = ts, .op = .{ .erase = .known } };
+    return walk.run(t);
+}
+
+/// An impl header's `'static` meets erased regions; its parameters still bind a goal's own.
+pub fn eraseStatic(ts: Types, t: Term) Error!Term {
+    var walk: Walk = .{ .ts = ts, .op = .{ .erase = .static } };
     return walk.run(t);
 }
 
@@ -72,7 +85,7 @@ const Walk = struct {
         subst: Term,
         open: Term,
         shift: u32,
-        erase: enum { all, free, known },
+        erase: enum { all, outer, free, known, static },
         replace: struct { from: Term, to: Term, facts: ty.Flags },
     },
 
@@ -125,9 +138,10 @@ const Walk = struct {
                 return self.ts.make(.{ .re_bound = .{ .depth = b.depth - 1, .index = b.index } });
             },
             .erase => |which| switch (kind) {
-                .re_static, .re_param, .re_infer => return .re_erased,
-                .re_placeholder => return if (which == .known) t else .re_erased,
-                .re_bound => return if (which == .all) .re_erased else t,
+                .re_static => return .re_erased,
+                .re_param, .re_infer => return if (which == .static) t else .re_erased,
+                .re_placeholder => return if (which == .known or which == .static) t else .re_erased,
+                .re_bound => |b| return if (which == .all or (which == .outer and b.depth >= self.depth)) .re_erased else t,
                 else => {},
             },
             .replace => |r| if (t == r.from) return shift(self.ts, r.to, self.depth),
@@ -244,7 +258,8 @@ test "rust.types folds distinguish local, escaping and substituted regions" {
     try t.expect(instantiated.isLocal());
     try t.expectEqual(try under(ts, bound, r), instantiated);
     try t.expectEqual(try under(ts, bound, .re_erased), try eraseFree(ts, instantiated));
-    try t.expectEqual(try under(ts, .re_erased, .re_erased), try erase(ts, instantiated));
+    try t.expectEqual(try under(ts, bound, .re_erased), try erase(ts, escaped));
+    try t.expectEqual(try under(ts, .re_erased, .re_erased), try eraseAll(ts, instantiated));
     try t.expectEqual(binds, try replaceFree(ts, instantiated, r, .of(.region, p)));
 }
 
