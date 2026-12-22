@@ -308,3 +308,18 @@ test "rust.code vector funnel shifts by nothing, by one and by all but one" {
         }
     }
 }
+
+test "rust.code x86-64 takes roots of halves through singles" {
+    const mono = @import("../../mono/mod.zig");
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var product: mono.Product = .{ .target = .sysv };
+    try @import("../../compile.zig").single(a, mono.fixture[0..comptime std.mem.find(u8, mono.fixture, "fn leaf").?] ++
+        "#[lang=\"copy\"] trait Duplicable {} #[lang=\"drop\"] trait Dispose {} #[repr(simd)] struct S([f16;8]); #[rustc_intrinsic] unsafe fn simd_fsqrt<T>(x:T)->T; #[unsafe(no_mangle)] pub extern \"C\" fn main()->i32{let _v=unsafe{simd_fsqrt(S([4.0;8]))}; 0}", null, &product);
+    var missing: usize = 2;
+    for (product.module.extern_syms.items) |name| {
+        if (std.mem.eql(u8, name, "__extendhfsf2") or std.mem.eql(u8, name, "__truncsfhf2")) missing -= 1;
+    }
+    try std.testing.expectEqual(0, missing);
+}

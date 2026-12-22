@@ -73,7 +73,7 @@ fn select(target: ?Target, op: Op, size: u32, width: u32, elem: Kind) ?Native {
     const bitwise = op == .binary and elem != .float and (op.binary == .bit_and or op.binary == .bit_or or op.binary == .bit_xor);
     if (bitwise and size == 8) return .{ .size = size, .lane = width, .kind = .{ .word = op.binary } };
     // A lane has the instruction even where a whole vector is short.
-    if (op == .sqrt and elem == .float and (width == 4 or width == 8 or width == 2 and halves(target))) return .{ .size = size, .lane = width, .kind = .sqrt };
+    if (op == .sqrt and elem == .float and (width == 4 or width == 8 or width == 2)) return .{ .size = size, .lane = width, .kind = .sqrt };
     if (op == .fused and op.fused == .exact and elem == .float and width == 8 and fused(target)) return .{ .size = size, .lane = width, .kind = .fused };
     if (size % 16 != 0) return null;
     const kind: Native.Kind = switch (op) {
@@ -120,11 +120,6 @@ fn fused(target: ?Target) bool {
         .apple_arm64, .aapcs64 => true,
         .sysv, .win64 => false,
     };
-}
-
-/// Whether an instruction converts between a half and a single.
-fn halves(target: ?Target) bool {
-    return @import("../../ir/ssa/convention.zig").of(target orelse return false).half == .instruction;
 }
 
 fn Lanes(comptime R: type) type {

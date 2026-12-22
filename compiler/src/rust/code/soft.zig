@@ -222,10 +222,7 @@ pub fn needs(ts: ty.Types, row: *const Row, source: T, r: g.Rvalue, set: *Set) !
         },
         else => return,
     }
-    for (ends[0..n]) |end| {
-        var buf: [2]Hop = undefined;
-        for (path(row, end[0], end[1], &buf)) |hop| if (hop.routine) |routine| set.insert(routine);
-    }
+    for (ends[0..n]) |end| step(row, end[0], end[1], set);
 }
 
 fn call(c: *lower.Context, routine: Routine, args: []const Value) !Value {
@@ -243,6 +240,20 @@ fn convert(c: *lower.Context, value: Value, from: Format, to: Format) !Value {
         at = hop.to;
     }
     return v;
+}
+
+/// The bits of the square root of the half `v`, from the root of a single: `rooted` names what it calls.
+pub fn root(c: *lower.Context, v: V) !V {
+    const single = (try convert(c, .{ .word = v }, .half, .single)).word;
+    return (try convert(c, .{ .word = try c.b.fsqrt(single) }, .single, .half)).word;
+}
+pub fn rooted(row: *const Row, set: *Set) void {
+    step(row, .half, .single, set);
+    step(row, .single, .half, set);
+}
+fn step(row: *const Row, from: Format, to: Format, set: *Set) void {
+    var buf: [2]Hop = undefined;
+    for (path(row, from, to, &buf)) |hop| if (hop.routine) |routine| set.insert(routine);
 }
 
 fn resize(b: *ssa.SsaBuilder, v: V, from: Format, to: Format) !V {
