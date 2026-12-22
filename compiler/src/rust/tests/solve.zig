@@ -268,7 +268,7 @@ test "rust.body a box ends in a const fn when its destructor and what it owns do
     free.row("fn f(b:&Box<N>){end(b)}", null);
     try free.end();
     var bound: Table = .{ .after = decl ++ " impl<T> Drop for Box<T>{fn drop(&mut self){}}" };
-    bound.row("const fn f(b:&Box<u8>){end(b)}", typed.Code.not_const);
+    bound.row("const fn f(b:&Box<u8>){end(b)}", typed.Code.unsatisfied_bound);
     bound.row("fn f(b:&Box<u8>){end(b)}", null);
     try bound.end();
 }
