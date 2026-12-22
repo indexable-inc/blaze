@@ -516,6 +516,16 @@ const Builder = struct {
         s.finish(.{ .call = .{ .callee = .{ .constant = .{ .ty = ft, .value = .zero_sized, .written = s.annotations.of(i) } }, .args = args, .dest = dest, .target = if (diverges) null else next, .unwind = s.unwind(s.active.items.len) } }, s.h.expr_origins[i]);
         s.start(next);
     }
+    /// `e` names a place that holds a `t`.
+    fn readInto(s: *Builder, e: E, t: T, d: P, o: O) !void {
+        const value: g.Rvalue = .{ .use = try s.read(t, try s.rawPlace(e)) };
+        if (t != T.never or s.adjustments(e).len == 0) return s.assign(d, value, o);
+        // It stands for a value of another type, and no such value exists.
+        try s.assign(try s.temp(t, o), value, o);
+        const next = try s.block();
+        s.finish(.unreachable_, o);
+        s.start(next);
+    }
     pub fn rawValue(s: *Builder, e: E, d: P) anyerror!void {
         const i = @backingInt(e);
         const o = s.h.expr_origins[i];
@@ -529,7 +539,7 @@ const Builder = struct {
                 if (r == .item and s.facts.constants.contains(r.item.def)) return s.assign(d, .{ .use = .{ .constant = .{ .ty = t, .value = .{ .item = .{ .def = r.item.def, .args = r.item.args } }, .written = s.annotations.of(i) } } }, o);
                 if (r == .const_param) return s.assign(d, .{ .use = .{ .constant = .{ .ty = t, .value = .{ .term = r.const_param } } } }, o);
                 if (r == .item and s.ts.tag(t) == .fn_def) return s.assign(d, .{ .use = .{ .constant = .{ .ty = t, .value = .zero_sized, .written = s.annotations.of(i) } } }, o);
-                try s.assign(d, .{ .use = try s.read(t, try s.rawPlace(e)) }, o);
+                try s.readInto(e, t, d, o);
             },
             .const_block => |def| try s.assign(d, .{ .use = s.inlineConstant(t, def) }, o),
             .borrow => |b| {
@@ -545,7 +555,7 @@ const Builder = struct {
                 if (r == .item and u.op != .deref) return s.dispatch(i, d, try nominal.arguments(s, &.{u.value}));
                 if (r != .builtin and u.op != .deref) return error.GapOverloadedUnary;
                 switch (u.op) {
-                    .deref => try s.assign(d, .{ .use = try s.read(t, try s.rawPlace(e)) }, o),
+                    .deref => try s.readInto(e, t, d, o),
                     .neg => {
                         const n = s.h.exprs[@backingInt(u.value)];
                         if (n == .lit and n.lit == .int) return s.assign(d, .{ .use = try s.integer(t, 0 -% n.lit.int.value) }, o);
@@ -737,11 +747,16 @@ const Builder = struct {
             },
             .closure => try closures.emit(s, i, t, d, o),
             .yield_ => |value| {
-                if (s.unwind(mark) == .cleanup) return error.GapSuspendedCleanup;
                 const payload = if (value.unwrap()) |x| try s.operand(x) else unit;
-                if (s.unwind(s.active.items.len) == .cleanup) return error.GapSuspendedCleanup;
                 const next = try s.block();
-                s.finish(.{ .yield = .{ .value = payload, .resume_at = next, .resume_arg = if (s.context) |l| .of(l) else d, .on_drop = null } }, o);
+                const dropped: ?g.Block = for (s.active.items) |l| {
+                    if (s.drops(l)) break try s.block();
+                } else null;
+                s.finish(.{ .yield = .{ .value = payload, .resume_at = next, .resume_arg = if (s.context) |l| .of(l) else d, .on_drop = dropped } }, o);
+                if (dropped) |b| {
+                    s.start(b);
+                    try s.leave(0, .canceled, o);
+                }
                 s.start(next);
                 if (s.context != null) try s.assign(d, .{ .use = unit }, o);
             },
@@ -842,7 +857,7 @@ pub fn inner(a: A, ts: ty.Types, h: *const hir.Body, t: *const typed.Typed, outp
             else => return error.GapParameterPattern,
         }
     }
-    try @import("future.zig").capture(&s, o);
+    if (facts.context) |ctx| s.context = try s.local(ctx, true, .empty, o);
     for (1..h.params.len + 1 + offset) |i| {
         const l: g.Local = @fromBackingInt(@as(u32, @intCast(i)));
         if (s.drops(l) or (try teardown.parts(&s, l)).len != 0) try s.activate(l, s.locals.items[i].origin);
@@ -852,10 +867,17 @@ pub fn inner(a: A, ts: ty.Types, h: *const hir.Body, t: *const typed.Typed, outp
         const at: g.Place = .of(@fromBackingInt(@as(u32, @intCast(i))));
         if (h.pats[j] != .bind and h.pats[j] != .wild) try s.bind(p, try s.read(s.locals.items[i].ty, at), h.pat_origins[j]);
     }
+    if (env) |capture| if (capture.binds) for (capture.record.captures, 0..) |cap, i| {
+        const from = h.locals[@backingInt(cap.local)];
+        const own = try s.local(cap.ty, facts.mutable[@backingInt(cap.local)], from.name, from.origin);
+        try s.live(own, from.origin);
+        try s.assign(.of(own), .{ .use = try s.read(cap.ty, try capture.slot(&s, i)) }, from.origin);
+        s.map[@backingInt(cap.local)] = own;
+    };
     try s.into(h.value, .of(.ret));
     try s.end(0, o);
     s.finish(.return_, o);
     try s.fill();
     if (env) |v| try v.rewrite(&s);
-    return .{ .phase = .built, .owner = h.owner, .args = @intCast(h.params.len + offset + facts.captured.len + @intFromBool(s.context != null)), .locals = s.locals.items, .blocks = s.blocks.items, .statements = s.statements.items, .statement_origins = s.origins.items, .projections = s.projections.items, .operands = s.operands.items, .targets = s.targets.items, .promoted = try s.promotions.finish(s.annotations.written.items), .asms = s.asms.items, .annotations = s.annotations.types.items, .written = s.annotations.written.items };
+    return .{ .phase = .built, .owner = h.owner, .args = @intCast(h.params.len + offset + @intFromBool(s.context != null)), .locals = s.locals.items, .blocks = s.blocks.items, .statements = s.statements.items, .statement_origins = s.origins.items, .projections = s.projections.items, .operands = s.operands.items, .targets = s.targets.items, .promoted = try s.promotions.finish(s.annotations.written.items), .asms = s.asms.items, .annotations = s.annotations.types.items, .written = s.annotations.written.items };
 }

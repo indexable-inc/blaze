@@ -11,6 +11,7 @@ const FP = check.FP;
 const SP = check.SP;
 const NO = check.NO;
 
+/// What a function follows unless it names a convention.
 pub const Convention = enum { sysv, win64, strict };
 
 pub const Emitted = struct {
@@ -65,8 +66,9 @@ fn convention(kind: Convention) check.Abi {
             abi.args = &.{ RCX, RDX, 8, 9 };
             abi.shared = true;
             abi.shadow = 32;
-            abi.volatiles &= ~regs(&.{ RSI, RDI });
-            abi.preserved |= regs(&.{ RSI, RDI });
+            const kept = regs(&.{ RSI, RDI }) | @as(u64, 0xffc0) << FP;
+            abi.volatiles &= ~kept;
+            abi.preserved |= kept;
         },
         .strict => {
             abi.pinned |= regs(&.{14});
@@ -89,7 +91,8 @@ pub fn verify(a: std.mem.Allocator, f: *const ssa.Function, kind: Convention, lo
 }
 
 pub fn input(a: std.mem.Allocator, f: *const ssa.Function, kind: Convention, locs: []const common.Loc, refs: anytype, e: Emitted) error{OutOfMemory}!check.Input {
-    const abi = convention(kind);
+    const named = [_]check.Abi{ convention(kind), convention(.sysv), convention(.win64) };
+    const abi = named[@backingInt(f.convention)];
     const starts = try a.alloc(u32, e.starts.len);
     for (starts, e.starts) |*to, from| to.* = @intCast(from);
     var jumps: std.ArrayListUnmanaged(check.Jump) = .empty;
@@ -126,6 +129,7 @@ pub fn input(a: std.mem.Allocator, f: *const ssa.Function, kind: Convention, loc
         .landings = e.landings,
         .patches = .{ .call = calls.items, .fn_ptr = functions.items, .str_ptr = data.items, .global_addr = globals.items, .extern_addr = externs.items, .thread_addr = threads.items },
         .abi = abi,
+        .named = try a.dupe(check.Abi, &named),
         .entry_sp = top + link,
         .incoming = top + link + 8 + abi.shadow,
         .gap = gap,
@@ -448,6 +452,7 @@ fn extended(r: *Reader, prefix: Prefix, lock: bool) ?Step {
             return .{ .kind = .op, .rd = gpr(m.rm), .a = gpr(m.rm), .flags_out = true };
         },
         0xbc => return if (m.rm == NO) null else .{ .kind = .op, .rd = gpr(m.reg), .a = gpr(m.rm), .flags_out = true },
+        0x10 => return m.load(vec(m.reg), 16),
         0x11 => return m.store(vec(m.reg), 16),
         0x2e => return comparison(m),
         0x58, 0x59, 0x5c, 0x5e => {},

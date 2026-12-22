@@ -375,7 +375,7 @@ test "PE images start thread locals from their directory" {
     var one: ssa.Module = .{};
     defer one.deinit(alloc);
     _ = try one.addFunction(alloc, try b.finish());
-    var c = try x86_64.compileModule(alloc, &one, .native_win64);
+    var c = try x86_64.compileModule(alloc, &one, .native_windows);
     defer c.deinit(alloc);
     var patches: [2]pe.Patch = undefined;
     try equal(2, c.global_patches.items.len);

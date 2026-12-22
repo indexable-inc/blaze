@@ -125,12 +125,12 @@ pub fn shim(a: std.mem.Allocator, ts: ty.Types, instance: Instance, site: consta
     if (sig.abi != .empty or sig.flags.variadic) return error.GapLocationAbi;
     const types = ts.items(sig.tys);
     const result = types[types.len - 1].term();
-    var from = try Plan.init(ts, result, false, opts);
+    var from = try Plan.init(ts, result, null, opts);
     for (types[0 .. types.len - 1]) |t| try from.add(ts, t.term());
     var to = from;
     try to.addLocation();
     const outer = from.signature();
-    var b = try Builder.init(a, "", outer.params, outer.result);
+    var b = try Builder.define(a, "", outer);
     defer b.deinit();
     b.switchToBlock(try b.createBlock());
     var args: [limit]V = undefined;
@@ -161,7 +161,7 @@ pub fn parameters(c: *Context, plan: *const Plan) !Entry {
     const first: u32 = @intFromBool(plan.output.isPair());
     if (first == 1) args[0] = try c.b.stackAlloc(16, 16);
     for (first..@min(plan.count, limit)) |i| args[i] = try c.b.param(@intCast(i - first));
-    const area = if (plan.bytes() != 0) try c.b.argumentArea(.incoming, plan.bytes()) else ssa.NONE;
+    const area = if (plan.bytes() != 0) try c.b.argumentArea(.incoming, plan.bytes(), plan.convention) else ssa.NONE;
     var cursor = if (plan.c) |p| p.start else null;
     var index: u32 = @intFromBool(plan.hidden());
     for (c.body.locals[1..][0..c.body.args], 1..) |local, i| {
@@ -339,8 +339,8 @@ pub fn emit(c: *Context, call: @FieldType(g.Terminator, "call"), opts: Options) 
     if (c.ts.tag(sig_id) != .sig) return error.InvalidSignature;
     const sig = c.ts.get(sig_id).sig;
     if (sig.flags.variadic and sig.abi == .empty) return error.GapVariadicAbi;
-    const is_c = sig.abi != .empty;
-    if (is_c and !(opts.c_abi orelse return error.GapAbi).has(sig.abi)) return error.GapAbi;
+    const foreign = try opts.follows(sig.abi);
+    const is_c = foreign != null;
     const types = c.ts.items(sig.tys);
 
     if (types.len == 0) return error.InvalidSignature;
@@ -348,7 +348,7 @@ pub fn emit(c: *Context, call: @FieldType(g.Terminator, "call"), opts: Options) 
     if (fixed > operands.len or (!sig.flags.variadic and fixed != operands.len)) return error.CallArity;
     const result = types[fixed];
     if (result.sort != .ty or result.term() != dest.t) return error.CallResultType;
-    var plan = try Plan.init(c.ts, dest.t, is_c, opts);
+    var plan = try Plan.init(c.ts, dest.t, foreign, opts);
     for (operands, 0..) |op, i| {
         const actual = try c.operandType(op);
         if (i < fixed) {
@@ -367,7 +367,7 @@ pub fn emit(c: *Context, call: @FieldType(g.Terminator, "call"), opts: Options) 
     if (location) try plan.addLocation();
     const b = c.b;
     var out: Out = .{ .plan = &plan };
-    if (plan.bytes() != 0) out.area = try b.argumentArea(.outgoing, plan.bytes());
+    if (plan.bytes() != 0) out.area = try b.argumentArea(.outgoing, plan.bytes(), plan.convention);
     if (plan.count > limit) out.args[limit - 1] = try b.stackAlloc((plan.count - (limit - 1)) * 8, 8);
     if (plan.indirect) try out.push(b, try floats.bits(b, try dest.address(c), plan.params[0]));
     const pair_slot = if (plan.output.isPair() or plan.indirect_pair) try b.stackAlloc(16, 16) else ssa.NONE;
@@ -420,7 +420,7 @@ pub fn inMemory(ts: ty.Types, t: ty.Ty, c: bool, opts: Options) !bool {
 }
 
 /// The operand as its `carrier` holds it.
-fn carried(c: *Context, op: g.Operand, whole: ty.Ty, as: ty.Ty) !values.Value {
+pub fn carried(c: *Context, op: g.Operand, whole: ty.Ty, as: ty.Ty) !values.Value {
     const value = try values.read(c, op);
     return if (as == whole) value else values.load(c, as, value.memory);
 }
@@ -431,10 +431,10 @@ pub fn routine(c: *Context, instance: Instance, args: []const values.Value) !val
     const types = c.ts.items(c.ts.get(instance.signature).sig.tys);
     if (types.len != args.len + 1 or instance.location) return error.InvalidSignature;
     const result = types[args.len].term();
-    var plan = try Plan.init(c.ts, result, true, .{ .records = c.records, .target = c.target });
+    var plan = try Plan.init(c.ts, result, c.target orelse return error.GapCTarget, .{ .records = c.records, .target = c.target });
     for (types[0..args.len]) |t| try plan.add(c.ts, t.term());
     var out: Out = .{ .plan = &plan };
-    if (plan.bytes() != 0) out.area = try b.argumentArea(.outgoing, plan.bytes());
+    if (plan.bytes() != 0) out.area = try b.argumentArea(.outgoing, plan.bytes(), plan.convention);
     const slot = if (plan.output.isPair() or plan.indirect_pair) try b.stackAlloc(16, 16) else ssa.NONE;
     if (slot != ssa.NONE) try out.push(b, try floats.bits(b, slot, plan.params[0]));
     var cursor = plan.c.?.start;

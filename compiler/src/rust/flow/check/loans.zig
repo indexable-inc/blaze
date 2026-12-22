@@ -14,6 +14,7 @@ const g = @import("../graph.zig");
 const ty = @import("../../types/ty.zig");
 const Shapes = @import("shapes.zig").Shapes;
 const constrain = @import("constrain.zig");
+const Facts = @import("../build/facts.zig").Facts;
 const reach = @import("reach.zig");
 const solve = @import("../../types/solve/root.zig");
 const fault = @import("../fault.zig");
@@ -169,6 +170,7 @@ fn Analysis(comptime Q: type) type {
         b: *const g.Body,
         shapes: Shapes,
         c: constrain.Constraints(Q),
+        movable: bool,
         blocks: []Block,
         steps: std.ArrayList(Step) = .empty,
         paths: IdMap(Key, u32) = .empty,
@@ -505,20 +507,12 @@ fn Analysis(comptime Q: type) type {
                     try s.unwind(v.unwind);
                 },
                 .return_ => try s.event(.of(.ret), .returned),
-                .unwind_resume => try s.event(.of(.ret), .unwound),
+                .unwind_resume, .canceled => try s.event(.of(.ret), .unwound),
                 .unwind_terminate, .unreachable_ => {},
                 .yield => |v| {
-                    // The transform stores live locals in the coroutine itself, and
-                    // a scalar cannot take a loan out of it.
-                    switch (v.value) {
-                        .constant => {},
-                        .copy, .move => |p| if (p.path.len != 0) s.refuse(error.GapYieldProjection),
-                    }
-                    const t = try g.operandType(s.ts, s.b.locals, s.b.projections, v.value);
-                    if (t != T.unit and s.ts.tag(t) != .prim) s.refuse(error.GapYieldBorrow);
-                    if (v.resume_arg.path.len != 0) s.refuse(error.GapResumeProjection);
                     try s.read(v.value);
-                    try s.event(.of(.ret), .suspended);
+                    // What holds its locals can move between two of its steps, unless it is pinned.
+                    if (s.movable) try s.event(.of(.ret), .suspended);
                     try s.touch(v.resume_arg, .write);
                     try s.edge(v.resume_at);
                     if (v.on_drop) |to| try s.edge(to);
@@ -665,10 +659,26 @@ fn Analysis(comptime Q: type) type {
         fn owe(s: *S, from: usize, to: usize) !bool {
             if (s.c.own_hidden.len == 0) return false;
             const x = s.outside(from) orelse return false;
-            const y = s.outside(to) orelse return false;
             const rigid = s.c.rigid.items;
             const sure = try s.proven(rigid[from].node, if (to == rigid.len) constrain.static else rigid[to].node) != null;
-            try s.needs.put(s.a, .{ .from = x, .to = y, .guess = !sure }, {});
+            if (s.outside(to)) |y| {
+                try s.needs.put(s.a, .{ .from = x, .to = y, .guess = !sure }, {});
+                return true;
+            }
+            // Only this closure knows `to`, a lifetime of one call. Whatever the body around it can
+            // name and is known to outlive `to` is enough: each shortest one.
+            var any = false;
+            for (rigid, 0..) |_, i| if (i != to and s.outlives(i, to, 0)) {
+                const y = s.outside(i) orelse continue;
+                for (rigid, 0..) |_, k| {
+                    if (k == i or k == to or s.outside(k) == null) continue;
+                    if (s.outlives(i, k, 0) and s.outlives(k, to, 0) and (k < i or !s.outlives(k, i, 0))) break;
+                } else {
+                    try s.needs.put(s.a, .{ .from = x, .to = y, .guess = !sure }, {});
+                    any = true;
+                }
+            };
+            if (!any) try s.needs.put(s.a, .{ .from = x, .to = .static, .guess = !sure }, {});
             return true;
         }
         /// What the body around this closure calls rigid `i`.
@@ -1314,9 +1324,9 @@ fn apart(x: g.Projection, y: g.Projection) bool {
     };
 }
 
-/// `args` instantiate the owner; `paid` gets the outlives predicates that the
+/// `facts.args` instantiate the owner; `facts.paid` gets the outlives predicates that the
 /// constraints cover, and is null when the body owes none.
-pub fn prove(a: A, types: ty.Types, q: anytype, cache: *solve.Cache, b: *const g.Body, args: ty.List, coroutine: bool, guarded: bool, paid: ?*constrain.Paid, needs: ?*constrain.Needs) !Proof {
+pub fn prove(a: A, types: ty.Types, q: anytype, cache: *solve.Cache, b: *const g.Body, facts: *const Facts) !Proof {
     var ts = types;
     if (ts.local == null) {
         ts.local = try a.create(ty.Types.Local);
@@ -1330,13 +1340,14 @@ pub fn prove(a: A, types: ty.Types, q: anytype, cache: *solve.Cache, b: *const g
         .q = q,
         .b = b,
         .shapes = .{ .a = a, .ts = ts, .b = b },
-        .c = .{ .a = a, .ts = ts, .q = q, .cache = cache, .b = b, .at = b.blocks[0].origin, .args = args, .coroutine = coroutine, .guarded = guarded, .paid = paid, .needs = needs, .table = .init(a, ts) },
+        .c = .{ .a = a, .ts = ts, .q = q, .cache = cache, .b = b, .at = b.blocks[0].origin, .args = facts.args, .coroutine = if (facts.coroutine) |c| c.ty else null, .guarded = facts.guarded.count() != 0, .paid = facts.paid, .needs = facts.needs, .table = .init(a, ts) },
+        .movable = if (facts.coroutine) |c| c.kind == .gen else false,
         .blocks = blocks,
         .at = b.blocks[0].origin,
     };
     s.c.table.erased = true;
     // Without a region nothing can fail.
-    if (paid == null) for (b.locals) |l| {
+    if (facts.paid == null) for (b.locals) |l| {
         if (!try s.c.quiet(l.ty)) break;
     } else return .{};
     return s.run();

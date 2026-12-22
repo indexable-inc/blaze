@@ -6,12 +6,11 @@ const compile = @import("../rust/compile.zig");
 const names = @import("names.zig");
 const ledger = @import("ledger.zig");
 const Keys = @import("keys.zig").Keys;
+const Spent = @import("keys.zig").Spent;
 const library = @import("../project/library.zig");
-const project = @import("../project/package.zig");
+const packages = @import("packages.zig");
 const commands = @import("../project/commands.zig");
 const Image = @import("../codegen/executable.zig").Image;
-const Session = @import("../rust/session.zig").Session;
-const Dependency = @import("../rust/names/crate.zig").Dependency;
 const arm = @import("../codegen/aarch64.zig");
 const jit = @import("../codegen/jit.zig");
 const work = @import("../fast/work_pool.zig");
@@ -159,28 +158,17 @@ pub fn run(a: A, io: Io, roots: []const S, opts: ladder.Options, w: *Io.Writer) 
             };
             try w.print("run: {s} executable matches rustc\n", .{p.name});
         }
-        for (programs.packaged) |p| {
-            if (!wanted(opts.only, p.package, &chosen)) continue;
-            const start = now();
-            const source = try std.mem.concat(a, u8, &.{ programs.head, programs.put, p.body, "\n" });
-            var unit: project.Unit = undefined;
-            const made = try onPackage(a, io, &lib, p, source, pool, &unit, w) orelse {
-                failed += 1;
-                try w.print("run: {s} FAILED\n", .{p.package});
-                continue;
+        for (packages.all) |p| {
+            if (!wanted(opts.only, p.name, &chosen)) continue;
+            const own = if (pool == null) try work.acquirePool(io, 1) else null;
+            defer if (own) |l| l.release();
+            const same = packages.run(a, io, p.name, p.source, panic, pool orelse own.?.pool, w) catch |err| blk: {
+                try w.print("run: {s}: {t}\n", .{ p.name, err });
+                break :blk false;
             };
-            stats.add(made.product, start);
-            const worker_path = opts.host_worker orelse try std.fs.path.join(a, &.{ try std.process.executableDirPathAlloc(io, a), "blaze-host-worker" });
-            const guard = Io.Dir.cwd().realPathFileAlloc(io, worker_path, a) catch |err| {
-                try w.print("no confined worker at {s}: zig build ladder-dev or ladder-score installs it\n", .{worker_path});
-                return err;
-            };
-            @import("../rust/host/compare.zig").compareConfined(a, io, guard, p.extern_name, unit, source, &made.image, made.product.entry, panic) catch |err| {
-                failed += 1;
-                try w.print("run: {s} FAILED {t}\n", .{ p.package, err });
-                continue;
-            };
-            try w.print("run: {s} confined executable matches rustc\n", .{p.package});
+            failed += @intFromBool(!same);
+            try w.print("run: {s} {s}\n", .{ p.name, if (same) "executable matches rustc" else "FAILED" });
+            try w.flush();
         }
         if (chosen == 0) return error.UnknownProgram;
         try stats.print(w);
@@ -203,22 +191,8 @@ fn wanted(only: ?S, name: S, chosen: *usize) bool {
 /// Each program sees only the library, never an earlier program. Null after `w` says why.
 fn onLibrary(a: A, io: Io, lib: *const library.Library, source: S, workers: ?*work.WorkPool, w: *Io.Writer) !?commands.Program {
     var front = try lib.program(a);
-    return onTop(a, io, &front, source, &.{}, workers, w);
-}
-
-/// The same with one published crate, which also comes back for the oracle.
-fn onPackage(a: A, io: Io, lib: *const library.Library, p: programs.Packaged, source: S, workers: ?*work.WorkPool, unit: *project.Unit, w: *Io.Writer) !?commands.Program {
-    var cache = try project.registry(a, io);
-    var pkg = try project.Package.open(a, lib, &cache, null, .{ .dir = try std.fs.path.join(a, &.{ cache.src_dir, p.package }), .goal = .library, .pool = workers });
-    unit.* = pkg.plan.units[pkg.root];
-    // rustc would run a build script or a macro unconfined.
-    if (unit.build_script != null or unit.dependencies.len != 0) return error.GapPackagedDependencies;
-    return onTop(a, io, &pkg.front, source, &.{.{ .name = p.extern_name, .crate = pkg.plan.built[pkg.root].? }}, workers, w);
-}
-
-fn onTop(a: A, io: Io, front: *Session, source: S, deps: []const Dependency, workers: ?*work.WorkPool, w: *Io.Writer) !?commands.Program {
     var refused: mono.Product = .{ .cfg = library_cfg.values };
-    const root = compile.add(front, source, &refused, .rust2024, deps) catch |err| {
+    const root = compile.add(&front, source, &refused, .rust2024, &.{}) catch |err| {
         try w.print("{s}\n", .{refused.fault orelse @errorName(err)});
         return null;
     };
@@ -253,7 +227,7 @@ pub const Counts = struct {
         if (c.instructions != 0) try w.print("{d:.3} G instructions retired on this rung\n", .{@as(f64, @floatFromInt(c.instructions)) / 1e9});
         const f = c.failed;
         try w.print("{d} failed here, {d} blocked (items {d}, bodies {d}, flow {d})\n", .{ f.get(.code), f.get(.items) + f.get(.bodies) + f.get(.flow), f.get(.items), f.get(.bodies), f.get(.flow) });
-        if (c.offered != 0) try w.print("{d} functions not scored: they wrap a vendor intrinsic or take a scalable vector, for other crates to use\n", .{c.offered});
+        if (c.offered != 0) try w.print("{d} functions not scored: they offer an operation of one processor to other crates\n", .{c.offered});
     }
 };
 
@@ -264,6 +238,7 @@ pub fn score(db: *@import("../rust/session.zig").Database, keep: A, scratch: A, 
             try r.whole(keep, .code, .blocked, "incomplete impl index");
             if (!db.indexed) continue;
         }
+        r.enter(.code);
         const root = db.crates[i];
         var arena = std.heap.ArenaAllocator.init(scratch);
         defer arena.deinit();
@@ -281,6 +256,9 @@ pub fn score(db: *@import("../rust/session.zig").Database, keep: A, scratch: A, 
         r.code.stats = .{ .count = coverage.done.items.len, .chain = out.chain, .bytes = root.bytes, .ns = now() - start };
         r.code.total = coverage.done.items.len + coverage.failures.items.len;
         r.code.offered = coverage.offered;
+        const spent = try a.alloc(Spent, coverage.spent.items.len);
+        for (spent, coverage.spent.items) |*to, from| to.* = .{ .def = from.def, .rung = .code, .instructions = from.instructions };
+        try keys.dearest(keep, a, &r.costs, spent);
         // Instances of one function that fail alike are one row.
         var rows: std.AutoArrayHashMapUnmanaged(struct { def: Def, reason: [*]const u8, len: usize, step: mono.Step }, ledger.Row) = .empty;
         for (coverage.failures.items) |f| {
