@@ -349,7 +349,6 @@ pub const Annotations = struct {
 
     pub fn collect(self: *Annotations, s: anytype) !void {
         for (s.t.annotations) |ann| {
-            if (unconstrained(s, ann)) continue;
             switch (ann.on) {
                 .pat => |p| {
                     if (s.h.pats[@backingInt(p)] != .bind or s.t.pat_mode[@backingInt(p)] != .move) return error.GapPatternAnnotation;
@@ -380,19 +379,5 @@ pub const Annotations = struct {
 
     pub fn of(self: *const Annotations, e: usize) g.WrittenRange {
         return self.items.get(@fromBackingInt(@as(u32, @intCast(e)))) orelse .{};
-    }
-
-    /// `None::<&'static T>` holds no reference, and a covariant `'static`
-    /// argument fits every region: nothing is left to check.
-    fn unconstrained(s: anytype, ann: anytype) bool {
-        if (ann.on != .args) return false;
-        const i = @backingInt(ann.on.args);
-        const list = s.ts.items(ann.ty);
-        if (list.len != 1) return false;
-        const t = s.ts.get(list[0].term());
-        if (t != .ref or t.ref.region != ty.Term.re_static or s.ts.flags(t.ref.ty).has_region) return false;
-        if (s.h.exprs[i] != .path or s.t.resolution[i] != .item) return false;
-        const ctor = s.facts.constructors.get(s.t.resolution[i].item.def) orelse return false;
-        return ctor.count == 0 and ctor.bare;
     }
 };

@@ -99,6 +99,7 @@ pub fn Constraints(comptime Q: type) type {
         /// The region that each borrow statement creates.
         borrows: []?Node = &.{},
         generic: ty.List = .no_args,
+        /// The late-bound lifetimes of the item: a closure in it can name them too.
         late: ty.List = .no_args,
         /// The bounds of the body's owner and everything they imply.
         env: []const Row = &.{},
@@ -1372,9 +1373,7 @@ pub fn Constraints(comptime Q: type) type {
         }
         /// The source gives the place this type.
         fn ascribe(s: *S, p: g.Place, t: T, w: Way) !void {
-            const before = s.guess;
-            defer s.guess = before;
-            const wanted = try s.said(t);
+            const wanted = try s.declared(t, .fresh);
             try s.formed(wanted, 0);
             try s.relate(try s.place(p), wanted, w, 0);
         }
@@ -1423,30 +1422,11 @@ pub fn Constraints(comptime Q: type) type {
             }
             return t;
         }
-        const OnlyStatic = struct {
-            s: *S,
-            pub fn visit(w: *OnlyStatic, t: T) anyerror!T {
-                const ts = w.s.ts;
-                if (t == T.re_static or !ts.flags(t).has_region) return t;
-                return if (ty.isRegion(ts.tag(t))) .re_erased else fold.mapChildren(ts, t, w);
-            }
-        };
-        /// The arguments of `def` have the lifetimes that the source gives them.
-        /// What the source says inside the body. How a capture relates to a lifetime that a closure
-        /// names from outside is not known, so what it says then is a guess.
-        fn said(s: *S, t: T) !T {
-            if (s.q.kind(s.b.owner) != .closure) return s.declared(t, .fresh);
-            var keep: OnlyStatic = .{ .s = s };
-            const kept = try keep.visit(t);
-            if (kept != t) s.guess = true;
-            return s.land(kept, .fresh);
-        }
+        /// The arguments of `def` have the lifetimes that the source gives them, in types that are well formed.
         fn follow(s: *S, r: g.WrittenRange, def: Def, args: T) !void {
-            if (r.len == 0) return;
-            const before = s.guess;
-            defer s.guess = before;
             for (s.b.written[r.start..][0..r.len]) |w| {
-                const wanted = try s.said(w.ty);
+                const wanted = try s.declared(w.ty, .fresh);
+                try s.formed(wanted, 0);
                 switch (w.is) {
                     .args => {
                         const given = s.ts.items(wanted);
@@ -1696,6 +1676,19 @@ pub fn Constraints(comptime Q: type) type {
                 if (arg.sort == .region) arg.* = .of(.region, try s.term(try s.universal())) else if (instance) arg.* = .of(arg.sort, try s.land(arg.term(), .universal));
             }
             s.generic = try s.ts.list(args);
+            // Every body of a family makes the same nodes in the same order, so that a closure can owe a
+            // relation between them to the body around it.
+            switch (s.q.kind(item)) {
+                .fn_, .assoc_fn => {
+                    const late = try s.a.alloc(Arg, (try s.q.signature(item)).regions);
+                    for (late) |*arg| arg.* = .of(.region, try s.term(try s.universal()));
+                    s.late = try s.ts.list(late);
+                },
+                else => {},
+            }
+            for (args) |arg| if (arg.sort == .ty and s.ts.tag(arg.term()) == .param) {
+                _ = try s.subject(arg.term());
+            };
             var preds: std.ArrayList(T) = .empty;
             var erased: std.ArrayList(Arg) = .empty;
             var d = item;
@@ -1863,9 +1856,6 @@ pub fn Constraints(comptime Q: type) type {
             switch (s.q.kind(owner)) {
                 .fn_, .assoc_fn => {
                     const sig = try s.q.signature(owner);
-                    const late = try s.a.alloc(Arg, sig.regions);
-                    for (late) |*arg| arg.* = .of(.region, try s.term(try s.universal()));
-                    s.late = try s.ts.list(late);
                     const tys = s.ts.items(s.ts.get(try s.declared(sig.sig, .unknown)).sig.tys);
                     // The last input of a future is the context of one poll.
                     const own_params = params.len - @intFromBool(s.coroutine);
@@ -1916,8 +1906,7 @@ pub fn Constraints(comptime Q: type) type {
                     }
                     const late = try s.a.alloc(Arg, (try s.q.callable(owner)).signature.regions);
                     for (late) |*arg| arg.* = .of(.region, try s.term(try s.universal()));
-                    s.late = try s.ts.list(late);
-                    const tys = s.ts.items(try s.signed(if (k == .ref) k.ref.ty else params[0], s.late));
+                    const tys = s.ts.items(try s.signed(if (k == .ref) k.ref.ty else params[0], try s.ts.list(late)));
                     if (tys.len != params.len) return error.GapRegionSignature;
                     for (tys[0 .. tys.len - 1], params[1..]) |x, y| {
                         const first = s.nodes;

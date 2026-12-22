@@ -1093,6 +1093,37 @@ test "rust.flow a borrowed constant lives forever" {
     });
 }
 
+test "rust.flow what a closure writes keeps the lifetimes of the function around it" {
+    try sources(false, [_]struct { []const u8, u16 }{
+        .{ "fn f<'a,'b:'a>() {||{None::<&'a &'b i32>;};} enum Option<T>{None,Some(T)} use Option::None;", 0 },
+        .{ "fn f<'a:'a,'b:'a>() {||{None::<&'a &'b i32>;};} enum Option<T>{None,Some(T)} use Option::None;", 0 },
+        .{ "fn f<'a,'b>(_:&'a &'b i32) {||{None::<&'a &'b i32>;};} enum Option<T>{None,Some(T)} use Option::None;", 0 },
+        .{ "fn f<'a,T:'a>() {||{None::<&'a T>;};} enum Option<T>{None,Some(T)} use Option::None;", 0 },
+        .{ "fn f<'a,T>(_:&'a T) {||{None::<&'a T>;};} enum Option<T>{None,Some(T)} use Option::None;", 0 },
+        .{ "fn f<'a>(x:&'a i32) {let c=||{let y:&'a i32=x;}; c()}", 0 },
+        .{ "fn f<'a>(x:&'a i32)->&'a i32 {let c=||{let y:&'a i32=x; y}; c()}", 0 },
+        .{ "fn f<'a,'b:'a>(x:&'b i32) {let c=||{let d=||{let y:&'a i32=x;}; d()}; c()}", 0 },
+        .{ "fn f<'a>(x:&'a i32) {let c=|z:&'a i32|{let y:&'a i32=z;}; c(x)}", 0 },
+        .{ "fn f<'a>(x:&'a i32) {let c=|z:&'a i32,w:&i32|{let y:&'a i32=z;}; let n=1; c(x,&n)}", 0 },
+        .{ "fn f<'a>(x:&'a i32) {let c=|w:&i32,z:&'a i32|{let y:&'a i32=z;}; {let n=1; c(&n,x)} let n=2; c(&n,x)}", 0 },
+        .{ "fn f<T:'static>() {None::<&'static T>;} enum Option<T>{None,Some(T)} use Option::None;", 0 },
+        .{ "impl<'a> W<'a>{fn f(x:&'a i32) {let c=||{Self{x};}; c()}} struct W<'a>{x:&'a i32}", 0 },
+    });
+    try sources(false, [_]struct { enum { refused }, []const u8, u16 }{
+        .{ .refused, "fn f<'a,'b>() {None::<&'a &'b i32>;} enum Option<T>{None,Some(T)} use Option::None;", 521 },
+        .{ .refused, "fn f<'a,'b>() {||{None::<&'a &'b i32>;};} enum Option<T>{None,Some(T)} use Option::None;", 521 },
+        .{ .refused, "fn f<'a:'a,'b:'b>() {||{None::<&'a &'b i32>;};} enum Option<T>{None,Some(T)} use Option::None;", 521 },
+        .{ .refused, "fn f<'a:'a,'b>() {||{None::<&'a &'b i32>;};} enum Option<T>{None,Some(T)} use Option::None;", 521 },
+        .{ .refused, "fn f<'a,T>() {||{None::<&'a T>;};} enum Option<T>{None,Some(T)} use Option::None;", 309 },
+        .{ .refused, "fn f<T>() {None::<&'static T>;} enum Option<T>{None,Some(T)} use Option::None;", 310 },
+        .{ .refused, "fn f<'a,'b>(x:&'b i32) {let c=||{let y:&'a i32=x;}; c()}", 521 },
+        .{ .refused, "fn f<'a,'b>(x:&'b i32) {let c=||{let d=||{let y:&'a i32=x;}; d()}; c()}", 521 },
+        .{ .refused, "fn f<'a>(x:i32) {let c=||{let y:&'a i32=&x;}; c()}", 597 },
+        .{ .refused, "fn f<'a>(x:&'a i32) {let c=|z:&'a i32,w:&i32|{let y:&'a i32=w;}; let n=1; c(x,&n)}", 521 },
+        .{ .refused, "fn f<'a>(x:&'a i32) {let c=|z:&'a i32|{}; let n=1; c(&n)}", 597 },
+        .{ .refused, "impl W<'_>{fn f<F:FnOnce(W<'_>)>(g:F) {k(|w|{g(Self{x:w.x})})}} struct W<'a>{x:&'a mut &'a i32} fn k<F:FnOnce(W<'_>)>(g:F) {loop{}}", 521 },
+    });
+}
 test "rust.flow a borrowed constant keeps the lifetimes that its value names" {
     try sources(false, [_]struct { []const u8, u16 }{
         .{ "fn f<'a>(_:&'a i32)->&'static &'static i32 {&&N} const N:i32=1;", 0 },
