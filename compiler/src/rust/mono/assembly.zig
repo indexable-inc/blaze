@@ -172,7 +172,9 @@ const Symbol = union(enum) {
 fn symbol(queue: anytype, d: ids.Def, depth: u32) !Symbol {
     if (queue.q.kind(d) == .static) {
         try queue.bind(d, depth);
-        const home = queue.pool.image(queue.pool.statics.get(d) orelse return error.GapAssemblySymbol).home orelse return error.GapAssemblySymbol;
+        const image = queue.pool.image(queue.pool.statics.get(d) orelse return error.GapAssemblySymbol);
+        if (image.external) |s| return .{ .external = s };
+        const home = image.home orelse return error.GapAssemblySymbol;
         return .{ .data = .{ .offset = home.offset, .global = home.global } };
     }
     const key = try queue.ts.make(.{ .fn_def = .{ .def = d, .args = T.no_args } });

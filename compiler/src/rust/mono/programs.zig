@@ -37,13 +37,59 @@ pub const packaged = [_]Packaged{
 };
 
 /// Std is linked, but only what `main` reaches becomes code.
-pub const head = "#![no_main]\n#![feature(specialization, core_intrinsics, f16, f128)]\n#![allow(incomplete_features, internal_features)]\n#[unsafe(no_mangle)] pub extern \"C\" fn main(count: i32, _: *const *const u8) -> i32 { run() ^ (count - 1) }\n";
+pub const head = "#![no_main]\n#![feature(specialization, core_intrinsics, extern_types, ptr_metadata, f16, f128)]\n#![allow(incomplete_features, internal_features)]\n#[unsafe(no_mangle)] pub extern \"C\" fn main(count: i32, _: *const *const u8) -> i32 { run() ^ (count - 1) }\n";
 /// Whole programs as a person writes them, with std's own start.
 pub const whole = [_]Program{
     .{ .name = "hello", .body = "fn main() { println!(\"hello\"); }\n" },
     .{ .name = "panics", .body = "fn check(x: usize) { if x == 1 { panic!(\"stopped at {x}\"); } }\nfn main() { println!(\"before\"); check(std::env::args().count()); println!(\"after\"); }\n" },
 };
 pub const all = [_]Program{
+    .{ .name = "object_impls", .body =
+    \\use core::fmt::{self, Display, Write};
+    \\trait Animal { fn legs(&self) -> i32; fn kind(&self) -> i32 where Self: Sized { 9 } }
+    \\trait Named { fn name(&self) -> i32; fn twice(&self) -> i32 { self.name() * 2 } }
+    \\struct Dog; struct Bird(i32);
+    \\impl Animal for Dog { fn legs(&self) -> i32 { 4 } }
+    \\impl Animal for Bird { fn legs(&self) -> i32 { self.0 } }
+    \\impl<'a> Named for dyn Animal + 'a { fn name(&self) -> i32 { self.legs() + 10 } }
+    \\impl<T: Animal> Named for T { fn name(&self) -> i32 { self.kind() } }
+    \\impl Display for dyn Animal { fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result { f.write_str(if self.legs() == 4 { "four" } else { "two" }) } }
+    \\impl dyn Animal { fn own(&self) -> i32 { self.legs() * 3 } }
+    \\struct Count(i32);
+    \\impl Write for Count { fn write_str(&mut self, s: &str) -> fmt::Result { for b in s.bytes() { self.0 = self.0.wrapping_mul(7).wrapping_add(b as i32); } Ok(()) } }
+    \\fn show<T: Display>(x: T) -> i32 { let mut c = Count(0); let _ = write!(c, "{x}"); c.0 & 1023 }
+    \\fn run() -> i32 {
+    \\    let all: [&'static dyn Animal; 2] = [&Dog, &Bird(2)];
+    \\    let mut sum = 0;
+    \\    for a in all { sum = sum * 31 + a.name() + a.twice() + a.own() + show(a); }
+    \\    (sum + Dog.name()) % 251
+    \\}
+    },
+    .{ .name = "foreign_items", .body =
+    \\unsafe extern "C" { static environ: *const *const u8; static mut optind: i32; #[link_name = "opterr"] static mut errors: i32; fn getopt(n: i32, v: *const *const u8, o: *const u8) -> i32; }
+    \\static HELD: i32 = 5;
+    \\fn run() -> i32 { unsafe {
+    \\    let before = optind; let at = &raw mut optind;
+    \\    let v = [c"p".as_ptr().cast::<u8>(), c"-a".as_ptr().cast(), c"-b".as_ptr().cast(), core::ptr::null()];
+    \\    errors = 0;
+    \\    let first = getopt(3, v.as_ptr(), c"ab".as_ptr().cast());
+    \\    let second = getopt(3, v.as_ptr(), c"ab".as_ptr().cast());
+    \\    (first - 97) + (second - 97) * 2 + *at * 10 + before * 50 + HELD + errors + environ.is_null() as i32
+    \\} }
+    },
+    .{ .name = "constant_checks", .body = "const ON: (bool, bool) = (core::intrinsics::overflow_checks(), core::intrinsics::ub_checks()); const HEX: u8 = { let mut n = 0u8; let mut i = 0; while i < 9 { n += i; i += 1; } n }; fn run() -> i32 { ON.0 as i32 + ON.1 as i32 * 2 + HEX as i32 }" },
+    .{ .name = "foreign_types", .body =
+    \\unsafe extern "C" { type Opaque; }
+    \\#[repr(C)] struct Head { size: i32, rest: Opaque }
+    \\fn both(p: *const Opaque) -> usize { p.to_raw_parts().0 as usize }
+    \\fn run() -> i32 {
+    \\    let x = [30i32, 7];
+    \\    let p = x.as_ptr() as *const Opaque; let () = core::ptr::metadata(p);
+    \\    let h = unsafe { &*(x.as_ptr() as *const Head) };
+    \\    let back: *const Opaque = core::ptr::from_raw_parts(x.as_ptr(), ());
+    \\    h.size + (both(p) == x.as_ptr() as usize) as i32 + (back == p) as i32 * 2 + size_of::<&Head>() as i32
+    \\}
+    },
     .{ .name = "unwrap_or", .body = "fn get(x: Option<i32>) -> i32 { x.unwrap_or(3) } fn run() -> i32 { get(Some(40)) - get(None) }" },
     .{ .name = "wrapping", .body = "fn run() -> i32 { (u32::MAX.wrapping_add(8).wrapping_mul(3) ^ 5u32.wrapping_sub(6)) as i32 & 127 }" },
     .{ .name = "swap", .body = "fn run() -> i32 { let mut a = 9; let mut b = 4; core::mem::swap(&mut a, &mut b); core::mem::replace(&mut a, 70) * 10 + b + a - 70 }" },
