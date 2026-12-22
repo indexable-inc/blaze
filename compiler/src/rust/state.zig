@@ -54,6 +54,7 @@ pub const Gap = error{
     GapAtomicPointer,
     GapAtomicType,
     GapAtomicWidth,
+    GapBarrierOption,
     GapBinaryType,
     GapBindingSize,
     GapBlockCapture,
