@@ -101,8 +101,8 @@ pub fn owed(c: anytype) ![]const typed.Outlives {
             };
         }
         if (!x.binder) {
-            if (try outlives.judge(c.ts, env, &c.table.closures, subject, x.bound) == .proved) continue;
-            if (try outlives.implied(c.ts, c.q, o.def, pred)) continue;
+            if (try outlives.judge(c.ts, c.q, env, &c.table.closures, subject, x.bound) == .proved) continue;
+            if (try outlives.implied(c.ts, c.q, o.def, pred, comptime @hasDecl(@TypeOf(c.q.*), "adt"))) continue;
         }
         try out.put(c.a, .{
             .at = o.at orelse return error.OutlivesUnplaced,

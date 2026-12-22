@@ -396,6 +396,7 @@ pub fn wellFormed(q: anytype, d: Def) Error!void {
         .const_, .static => if (unsized(q.types, try q.typeOf(d))) return q.fail(d, "E0277"),
         else => {},
     }
+    if (@import("outlives.zig").check(q, d) catch |err| return propagate(q, d, err)) |reason| return q.fail(d, reason);
 }
 
 test "rust.items impl method lifetime instantiation preserves repeated and rigid regions" {
