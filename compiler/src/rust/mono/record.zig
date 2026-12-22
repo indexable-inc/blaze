@@ -500,7 +500,7 @@ const Writer = struct {
             },
             .machine => |key| {
                 const instance = queue.ids.get(key).?;
-                const m = queue.jobs.items[instance.id].origin.code.machine;
+                const m = queue.jobs.items[instance.id].machine.?;
                 // Its references are numbers of the lane.
                 if (m.refs.len != 0) return error.OutsideRecord;
                 try w.functions.put(w.a, instance.id, try w.need(.{ .machine = .{ .code = m.*, .signature = instance.signature } }));

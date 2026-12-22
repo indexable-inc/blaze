@@ -357,7 +357,7 @@ pub fn register(queue: anytype, m: *const ssa.Machine, sig: T, depth: u32) !T {
     const def = try ids.Def.init(.made, n + 1);
     const key = try queue.ts.make(.{ .fn_def = .{ .def = def, .args = T.no_args } });
     try queue.ids.put(queue.a, key, .{ .id = n, .signature = sig });
-    try queue.append(.{ .key = key, .depth = depth + 1, .origin = try queue.origin(.{ .code = .{ .machine = m } }) });
+    try queue.append(.{ .key = key, .depth = depth + 1, .machine = m });
     return key;
 }
 
