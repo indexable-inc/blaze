@@ -113,6 +113,8 @@ pub const Session = struct {
         needed: []bool,
         built: []?*const Crate,
         cursor: usize = 0,
+        scripts: []const ?@import("host/mod.zig").Output = &.{},
+        expansions: []const []const names.Proc = &.{},
 
         pub fn init(a: A, units: []const Unit, root: usize) !Plan {
             if (root >= units.len) return error.InvalidBuildOrder;
@@ -136,7 +138,13 @@ pub const Session = struct {
         pub fn next(p: *Plan, s: *Session, read: Read) !?*const Crate {
             while (p.cursor < p.units.len and !p.needed[p.cursor]) p.cursor += 1;
             if (p.cursor == p.units.len) return null;
-            const u = p.units[p.cursor];
+            var u = p.units[p.cursor];
+            if (u.build_script) |index| {
+                if (index >= p.cursor or p.units[index].target.kind != .build) return error.InvalidBuildOrder;
+                if (index >= p.scripts.len) return error.MissingBuildScriptOutput;
+                const output = p.scripts[index] orelse return error.MissingBuildScriptOutput;
+                u = try output.apply(s.a, u);
+            }
             const a = s.a;
             var deps: std.ArrayList(names.Dependency) = .empty;
             for (u.dependencies) |dep| {
@@ -161,6 +169,7 @@ pub const Session = struct {
                 .cfg = .{ .flags = flags.items, .values = values.items, .features = u.features },
                 .deps = deps.items,
                 .env = env,
+                .outputs = if (p.cursor < p.expansions.len) p.expansions[p.cursor] else &.{},
                 .name = u.crate_name,
             });
             if (c.table.prelude) |prelude| if (prelude.owner() == c.options.id) {

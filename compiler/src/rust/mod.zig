@@ -57,3 +57,7 @@ pub const mono = @import("mono/mod.zig");
 test {
     _ = mono;
 }
+pub const host = @import("host/mod.zig");
+test {
+    _ = host;
+}
