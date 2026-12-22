@@ -1911,7 +1911,11 @@ test "rust.body what a value's own parts say comes before what a bound in scope 
     late.row("fn f()->Q<u8>{let mut x=Q::E; let y=Q::E; let h=||{x=y;}; c(h); x}", null);
     late.row("fn f()->Q<N>{let mut x=Q::E; let y=Q::E; let h=||{x=y;}; c(h); x}", .closure_kind);
     late.row("fn f()->Q<u8>{let mut x=Q::E; let y=Q::E; let h=||{x=y;}; g(h); x}", .closure_kind);
-    late.row("fn f()->Q<u8>{let mut x=Q::E; let y=Q::E; g(||{x=y;}); x}", .closure_kind);
+    late.row("fn f()->Q<u8>{let mut x=Q::E; let y=Q::E; g(||{x=y;}); x}", .fixed_assignment);
+    late.row("fn f(x:N){g(||{let y=x;});}", .moved_capture);
+    late.row("fn f(){let mut x=1; c(||{x=2;}); g(||{x+=1;});}", .fixed_assignment);
+    late.row("fn f(){let mut x=1; g(||{let y=&mut x;});}", .fixed_borrow);
+    late.row("fn f(x:N){let h=||{let y=x;}; c(h);}", .closure_kind);
     late.row("fn f(){let x=Q::E; let h=||x; h();}", .type_annotations_needed);
     try late.end();
     // `&V<?A>` is a `&[?X]` before anything says what `A` is.
