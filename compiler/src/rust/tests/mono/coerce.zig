@@ -112,3 +112,24 @@ test "rust.code constants read and write packed fields" {
     };
     try std.testing.expectEqual(0, failed);
 }
+
+// The results are the ones of rustc.
+test "rust.code matches constants that hold a pattern type or a raw pointer" {
+    const prelude =
+        \\#[lang="copy"] trait Copy{} #[lang="drop"] trait Drop{fn drop(&mut self);} #[lang="structural_peq"] trait Same{} #[rustc_intrinsic] const unsafe fn transmute<T,U>(x:T)->U;
+        \\#[rustc_builtin_macro(pattern_type)] macro_rules! refined {($($t:tt)*)=>{}}
+        \\struct Inner(refined!(u32 is 1..)); trait Zeroable{type Inner;} impl Zeroable for u32{type Inner=Inner;} struct Nz<T:Zeroable>(T::Inner); struct Fault(Nz<u32>); struct Raw(*const i32,u8);
+        \\impl Same for Inner{} impl<T:Zeroable> Same for Nz<T>{} impl Same for Fault{} impl Same for Raw{}
+        \\const fn fault(n:u32)->Fault{Fault(Nz(Inner(unsafe{transmute(n)})))} const LOW:Fault=fault(5); const HIGH:Fault=fault(0x80000001); const NULL:Raw=Raw(unsafe{transmute(0usize)},3); const TOP:Raw=Raw(unsafe{transmute(0xffff_ffff_ffff_ffff_usize)},3);
+        \\
+    ;
+    var failed: usize = 0;
+    inline for (.{
+        .{ "fn g(x:&Fault)->i32{match *x{LOW=>1,HIGH=>2,_=>3}} fn f()->i32{g(&fault(5))*100+g(&fault(0x80000001))*10+g(&fault(1))}", 123 },
+        .{ "fn g(x:&Raw)->i32{match *x{NULL=>1,TOP=>2,_=>3}} fn f()->i32{let n=1; g(&NULL)*1000+g(&TOP)*100+g(&Raw(&n,3))*10+g(&Raw(unsafe{transmute(0usize)},4))}", 1233 },
+    }) |row| @import("../programs.zig").expectSource(prelude ++ row[0], row[1]) catch |err| {
+        std.debug.print("case {t}: {s}\n", .{ err, row[0] });
+        failed += 1;
+    };
+    try std.testing.expectEqual(0, failed);
+}

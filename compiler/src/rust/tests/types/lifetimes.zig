@@ -61,6 +61,8 @@ const sound = [_][]const u8{
     "fn f<'a,'b>(x:&'a u8,y:&'b u8){inv(&mut {x},&mut {y})} fn inv<A:Pair<B>,B>(_:&mut A,_:&mut B){}",
     "fn f<'a>(x:&'a u8,y:&'a u8)->&'a u8{lk(x,y)} trait Lk<'a,'b>{} impl<'a> Lk<'a,'a> for u8{} fn lk<'a,'b>(x:&'a u8,y:&'b u8)->&'a u8 where u8:Lk<'a,'b>{loop{}}",
     "fn f<'a>(x:&'a u8)->&'a u8{lk(x)} trait Lk<'a,'b>{} impl<'a> Lk<'a,'a> for u8{} fn lk<'a,'b>(x:&'a u8)->&'b u8 where u8:Lk<'a,'b>{loop{}}",
+    "fn f<T:'static>(x:&'static T) where for<'b> &'b T:Mb,<&'static T as Mb>::X:Sized{let y:<&'static T as Mb>::X=loop{};} trait Mb{type X:?Sized;}",
+    "fn f(x:&'static u8){sup(x)} trait Sp<'a>:'a{} fn sup<'s>(x:&'s u8) where dyn for<'x> Sp<'x>+'s:Sp<'static>{}",
     "fn f<'a,P:Pt>(p:P,x:Op<&'a u8>)->Op<&'a u8> where for<'b> P::S<'b>:Copy{let y=x; x} trait Pt{type S<'a>;} enum Op<T>{A(T),B} impl<T:Copy> Copy for Op<T>{}",
     "fn f<'a>(x:&'a u8,e:Op<<&'a u8 as Cv<&'a u8>>::E>)->Op<<&'a u8 as Cv<&'a u8>>::E>{let y=e; e} trait Cv<T>{type E;} impl<'a> Cv<&'a u8> for &'a u8{type E=u8;} enum Op<T>{A(T),B} impl<T:Copy> Copy for Op<T>{}",
     "impl<'a,T,const N:usize> Aw<'a,T,N>{fn nth(self)->Op<<Aw<'a,T,N> as It>::I>{lst(self)}} fn lst<J:It>(j:J)->Op<J::I>{loop{}} struct Aw<'a,T:'a,const N:usize>{v:&'a [T]} trait It{type I;} impl<'a,T,const N:usize> It for Aw<'a,T,N>{type I=&'a [T;N];} enum Op<T>{A(T),B}",
@@ -118,6 +120,8 @@ const broken = [_][]const u8{
     "fn f(x:&u8){prs(x)} fn prs<T:Pair<&'static u8>>(_:T){}",
     "fn f<'a,'b>(x:&'a u8,y:&'b u8)->&'a u8{lk(x,y)} trait Lk<'a,'b>{} impl<'a> Lk<'a,'a> for u8{} fn lk<'a,'b>(x:&'a u8,y:&'b u8)->&'a u8 where u8:Lk<'a,'b>{loop{}}",
     "fn f<'a>(x:&'a u8)->&'static u8{lk(x)} trait Lk<'a,'b>{} impl<'a> Lk<'a,'a> for u8{} fn lk<'a,'b>(x:&'a u8)->&'b u8 where u8:Lk<'a,'b>{loop{}}",
+    "fn f<'a,T:'static>(x:&'a T) where for<'b> &'b T:Mb,<&'static T as Mb>::X:Sized{let y:<&'a T as Mb>::X=loop{};} trait Mb{type X:?Sized;}",
+    "fn f(x:&u8){sup(x)} trait Sp<'a>:'a{} fn sup<'s>(x:&'s u8) where dyn for<'x> Sp<'x>+'s:Sp<'static>{}",
     "fn f<'a,T>(x:Pu<T>,z:Nu<'a,T>)->Nu<'a,T>{un(mk7(x),z)} struct Nu<'a,T>{b:*const T,c:&'a u8} fn un<'a,T>(r:&'a T,z:Nu<'a,T>)->Nu<'a,T>{z} struct Pu<T>(*const T); fn mk7<'a,T>(x:Pu<T>)->&'a T{loop{}}",
     "fn f<T>(x:Cu<'_,T>){let z=mk5(x);} struct Cu<'a,T>{c:&'a T} fn mk5<T>(x:Cu<'_,T>)->&'static T{loop{}}",
 };

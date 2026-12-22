@@ -6,7 +6,11 @@ const compile = @import("../rust/compile.zig");
 const names = @import("names.zig");
 const ledger = @import("ledger.zig");
 const Keys = @import("keys.zig").Keys;
-const library = @import("library.zig");
+const library = @import("../project/library.zig");
+const project = @import("../project/package.zig");
+const commands = @import("../project/commands.zig");
+const Session = @import("../rust/session.zig").Session;
+const Dependency = @import("../rust/names/crate.zig").Dependency;
 const arm = @import("../codegen/aarch64.zig");
 const jit = @import("../codegen/jit.zig");
 const work = @import("../fast/work_pool.zig");
@@ -78,7 +82,7 @@ pub fn native(a: A, io: Io, argv: []const S, w: *Io.Writer, home: S) !u8 {
     return 0;
 }
 
-const Meter = @import("meter.zig").Meter;
+const Meter = @import("../fast/meter.zig").Meter;
 const Stats = struct {
     count: u64 = 0,
     bytes: u64 = 0,
@@ -128,22 +132,19 @@ pub fn run(a: A, io: Io, roots: []const S, opts: ladder.Options, w: *Io.Writer) 
             try mono.native.compare(a, io, sample.source, &.{ try std.process.executablePathAlloc(io, a), flag, sample.file }, &image, product.entry);
             try w.print("run: {s} JIT and executable match rustc\n", .{sample.file});
         }
-        const lib = try library.Library.load(a, io);
-        for (programs.all) |p| {
-            const source = try std.mem.concat(a, u8, &.{ programs.head, p.body, "\n" });
+        const lib = try library.Library.load(a, a, io, pool);
+        for ([_]programs.Program{.{ .name = "hello", .body = programs.hello }} ++ programs.all, 0..) |p, i| {
+            const source = if (i == 0) p.body else try std.mem.concat(a, u8, &.{ programs.head, p.body, "\n" });
             const start = now();
-            var product: mono.Product = .{};
             // One refused program says nothing about the next, so go on and fail at the end.
-            lib.compile(a, source, pool, &product) catch |err| {
+            const made = try onLibrary(a, io, &lib, source, pool, w) orelse {
                 failed += 1;
-                try w.print("run: {s} FAILED {s} at {f}\n", .{ p.name, product.fault orelse @errorName(err), At{ .lib = &lib, .def = product.at } });
+                try w.print("run: {s} FAILED\n", .{p.name});
                 continue;
             };
-            var image = try arm.compileModule(a, &product.module, .native, .native());
-            defer image.deinit(a);
-            stats.add(product, start);
+            stats.add(made.product, start);
             // A JIT worker would load the whole library again for each program.
-            mono.native.compare(a, io, source, &.{}, &image, product.entry) catch |err| {
+            mono.native.compare(a, io, source, &.{}, &made.image, made.product.entry) catch |err| {
                 failed += 1;
                 try w.print("run: {s} FAILED {t}\n", .{ p.name, err });
                 continue;
@@ -152,22 +153,20 @@ pub fn run(a: A, io: Io, roots: []const S, opts: ladder.Options, w: *Io.Writer) 
         }
         for (programs.packaged) |p| {
             const start = now();
-            var product: mono.Product = .{};
             const source = try std.mem.concat(a, u8, &.{ programs.head, programs.put, p.body, "\n" });
-            const unit = lib.compileWith(a, io, p, source, pool, &product) catch |err| {
+            var unit: project.Unit = undefined;
+            const made = try onPackage(a, io, &lib, p, source, pool, &unit, w) orelse {
                 failed += 1;
-                try w.print("run: {s} FAILED {s} at {f}\n", .{ p.package, product.fault orelse @errorName(err), At{ .lib = &lib, .def = product.at } });
+                try w.print("run: {s} FAILED\n", .{p.package});
                 continue;
             };
-            var image = try arm.compileModule(a, &product.module, .native, .native());
-            defer image.deinit(a);
-            stats.add(product, start);
+            stats.add(made.product, start);
             const worker_path = opts.host_worker orelse try std.fs.path.join(a, &.{ try std.process.executableDirPathAlloc(io, a), "blaze-host-worker" });
             const guard = Io.Dir.cwd().realPathFileAlloc(io, worker_path, a) catch |err| {
-                try w.print("no confined worker at {s}: zig build ladder-dev installs it\n", .{worker_path});
+                try w.print("no confined worker at {s}: zig build ladder-dev or ladder-score installs it\n", .{worker_path});
                 return err;
             };
-            @import("../rust/host/compare.zig").compareConfined(a, io, guard, p.extern_name, unit, source, &image, product.entry) catch |err| {
+            @import("../rust/host/compare.zig").compareConfined(a, io, guard, p.extern_name, unit, source, &made.image, made.product.entry) catch |err| {
                 failed += 1;
                 try w.print("run: {s} FAILED {t}\n", .{ p.package, err });
                 continue;
@@ -179,16 +178,31 @@ pub fn run(a: A, io: Io, roots: []const S, opts: ladder.Options, w: *Io.Writer) 
     }
 }
 
-const At = struct {
-    lib: *const library.Library,
-    def: Def,
-    pub fn format(at: At, w: *Io.Writer) !void {
-        if (at.def == Def.none) return w.writeAll("the program");
-        if (at.def.crate >= at.lib.front.crates.items.len) return w.print("program definition {d}", .{at.def.index});
-        const home = at.lib.front.crates.items[at.def.crate];
-        try w.print("{s} {s}", .{ home.options.name, home.text(home.row(at.def).name) });
-    }
-};
+/// Each program sees only the library, never an earlier program. Null after `w` says why.
+fn onLibrary(a: A, io: Io, lib: *const library.Library, source: S, workers: ?*work.WorkPool, w: *Io.Writer) !?commands.Program {
+    var front = try lib.program(a);
+    return onTop(a, io, &front, source, &.{}, workers, w);
+}
+
+/// The same with one published crate, which also comes back for the oracle.
+fn onPackage(a: A, io: Io, lib: *const library.Library, p: programs.Packaged, source: S, workers: ?*work.WorkPool, unit: *project.Unit, w: *Io.Writer) !?commands.Program {
+    var cache = try project.registry(a, io);
+    var pkg = try project.Package.open(a, lib, &cache, null, .{ .dir = try std.fs.path.join(a, &.{ cache.src_dir, p.package }), .goal = .library, .pool = workers });
+    unit.* = pkg.plan.units[pkg.root];
+    // rustc would run a build script or a macro unconfined.
+    if (unit.build_script != null or unit.dependencies.len != 0) return error.GapPackagedDependencies;
+    return onTop(a, io, &pkg.front, source, &.{.{ .name = p.extern_name, .crate = pkg.plan.built[pkg.root].? }}, workers, w);
+}
+
+fn onTop(a: A, io: Io, front: *Session, source: S, deps: []const Dependency, workers: ?*work.WorkPool, w: *Io.Writer) !?commands.Program {
+    var refused: mono.Product = .{};
+    const root = compile.add(front, source, &refused, .rust2024, deps) catch |err| {
+        try w.print("{s}\n", .{refused.fault orelse @errorName(err)});
+        return null;
+    };
+    var db = try front.queries(1);
+    return commands.program(a, io, try commands.userHome(), &db, root, workers, w);
+}
 
 pub fn isWorker(args: []const S) bool {
     return args.len == 2 and std.mem.eql(u8, args[0], flag);

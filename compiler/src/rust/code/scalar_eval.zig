@@ -1,23 +1,43 @@
-//! Keep f32 operations at source precision. Only widen to f64 for integer
-//! conversion, where every f32 is exact and the u128 bound is finite.
 const std = @import("std");
 const graph = @import("../flow/graph.zig");
 const ty = @import("../types/ty.zig");
 
 pub const Float = enum {
+    half,
     single,
     double,
+    quad,
 
     pub fn of(t: ty.Ty) ?Float {
-        if (t == ty.Ty.prim(.f32)) return .single;
-        if (t == ty.Ty.prim(.f64)) return .double;
+        inline for (comptime std.enums.values(Float)) |f| if (t == ty.Ty.prim(f.prim())) return f;
         return null;
+    }
+    fn prim(self: Float) ty.Prim {
+        return switch (self) {
+            .half => .f16,
+            .single => .f32,
+            .double => .f64,
+            .quad => .f128,
+        };
+    }
+    fn Of(comptime self: Float) type {
+        return switch (self) {
+            .half => f16,
+            .single => f32,
+            .double => f64,
+            .quad => f128,
+        };
     }
 
     pub fn bytes(self: Float) u8 {
         return switch (self) {
-            .single => 4,
-            .double => 8,
+            inline else => |f| @sizeOf(f.Of()),
+        };
+    }
+
+    pub fn isNan(self: Float, value: u128) bool {
+        return switch (self) {
+            inline else => |f| std.math.isNan(decode(f.Of(), value)),
         };
     }
 
@@ -27,30 +47,29 @@ pub const Float = enum {
 
     pub fn binary(self: Float, op: graph.BinaryOp, x: u128, y: u128, dest: ty.Ty) !u128 {
         return switch (self) {
-            .single => compute(f32, op, x, y, dest),
-            .double => compute(f64, op, x, y, dest),
+            inline else => |f| compute(f, op, x, y, dest),
         };
     }
 
     pub fn convert(self: Float, bits: u128, to: Float) u128 {
         if (self == to) return bits;
         return switch (self) {
-            .single => encode(@as(f64, decode(f32, bits))),
-            .double => encode(@as(f32, @floatCast(decode(f64, bits)))),
+            inline else => |f| switch (to) {
+                inline else => |d| encode(@as(d.Of(), @floatCast(decode(f.Of(), bits)))),
+            },
         };
     }
 
     pub fn fromInt(self: Float, extended: u128, signed: bool) u128 {
         return switch (self) {
-            .single => encode(fromInteger(f32, extended, signed)),
-            .double => encode(fromInteger(f64, extended, signed)),
+            inline else => |f| encode(fromInteger(f.Of(), extended, signed)),
         };
     }
 
     pub fn toInt(self: Float, bits: u128, width: u8, signed: bool) !u128 {
-        const x: f64 = switch (self) {
-            .single => decode(f32, bits),
-            .double => decode(f64, bits),
+        // Widening is exact and makes the bound of u128 finite.
+        const x: f128 = switch (self) {
+            inline else => |f| decode(f.Of(), bits),
         };
         if (std.math.isNan(x)) return 0;
         switch (width) {
@@ -67,14 +86,14 @@ fn fromInteger(comptime F: type, value: u128, signed: bool) F {
     return if (signed) @floatFromInt(@as(i128, @bitCast(value))) else @floatFromInt(value);
 }
 
-fn saturate(comptime T: type, x: f64) u128 {
+fn saturate(comptime T: type, x: f128) u128 {
     const low = std.math.minInt(T);
     const high = std.math.maxInt(T);
     // A rounded high bound is the next power of two, so no representable
     // out-of-range input below it can reach @intFromFloat.
-    const value: T = if (x <= @as(f64, @floatFromInt(low)))
+    const value: T = if (x <= @as(f128, @floatFromInt(low)))
         low
-    else if (x >= @as(f64, @floatFromInt(high)))
+    else if (x >= @as(f128, @floatFromInt(high)))
         high
     else
         @intFromFloat(x);
@@ -89,12 +108,13 @@ fn encode(x: anytype) u128 {
     return @as(@Int(.unsigned, @bitSizeOf(@TypeOf(x))), @bitCast(x));
 }
 
-fn compute(comptime F: type, op: graph.BinaryOp, a: u128, b: u128, dest: ty.Ty) !u128 {
+fn compute(comptime float: Float, op: graph.BinaryOp, a: u128, b: u128, dest: ty.Ty) !u128 {
+    const F = float.Of();
     const x = decode(F, a);
     const y = decode(F, b);
     switch (op) {
         .eq, .ne, .lt, .le, .gt, .ge => if (dest != ty.Ty.bool) return error.InvalidComparisonType,
-        .add, .sub, .mul, .div, .rem => if (dest != ty.Ty.prim(if (F == f32) .f32 else .f64)) return error.InvalidFloatType,
+        .add, .sub, .mul, .div, .rem => if (dest != ty.Ty.prim(float.prim())) return error.InvalidFloatType,
         .cmp => return error.GapThreeWayComparison,
         .bit_and, .bit_or, .bit_xor, .shl, .shr, .offset => return error.InvalidFloatOperation,
     }
