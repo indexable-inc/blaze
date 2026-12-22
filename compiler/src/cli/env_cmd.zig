@@ -232,7 +232,7 @@ fn runGuest(store: env.Store, e: env.Entry, args: []const Bytes, out: *std.Io.Wr
     return code;
 }
 
-test "e2e_tests. env exec preserves child flags after separator" {
+test "env exec preserves child flags after separator" {
     const t = std.testing;
     const opts = try Options.parse(&.{ "x", "--", "--json", "--dry-run" });
     try t.expect(!opts.preview);
@@ -242,7 +242,7 @@ test "e2e_tests. env exec preserves child flags after separator" {
     try t.expectError(error.InvalidArguments, Options.parse(&.{ "x", "--bad" }));
 }
 
-test "e2e_tests. env exec maps selected generation, previews without spawning and returns OS exit" {
+test "env exec maps selected generation, previews without spawning and returns OS exit" {
     if (builtin.os.tag != .macos) return error.SkipZigTest;
     const t = std.testing;
     var tmp = t.tmpDir(.{});
@@ -266,7 +266,7 @@ test "e2e_tests. env exec maps selected generation, previews without spawning an
     try t.expectEqual(1, try execute(store, store.root, &.{"foreign"}, &out));
 }
 
-test "e2e_tests. env exec invokes verified SFI image with guest argv and rejects changed bytes" {
+test "env exec invokes verified SFI image with guest argv and rejects changed bytes" {
     if (comptime !sfi.supported) return error.SkipZigTest;
     const t = std.testing;
     var tmp = t.tmpDir(.{});

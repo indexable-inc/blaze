@@ -33,8 +33,10 @@ comptime {
     _ = @import("know/mod.zig");
     _ = @import("check.zig");
     _ = @import("cli/deploy_cmd.zig");
+    _ = @import("cli/env_cmd.zig");
     _ = @import("backend_tests/pool.zig");
     _ = @import("backend_tests/targets.zig");
     _ = @import("rust/package/package_source.zig");
+    _ = @import("cli/worker/client.zig");
     _ = @import("cli/worker/image.zig");
 }

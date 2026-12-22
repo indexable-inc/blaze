@@ -372,3 +372,37 @@ fn captureCrash(arena: *jit.JitArena, id: u32) !void {
     try testing.expect(std.mem.find(u8, trace, "\n  #0 0x") != null);
     try testing.expect(std.mem.find(u8, trace, "trigger_fault +0x") != null);
 }
+
+/// Returns the address of the global at `offset` in x0.
+fn globalAddressImage(a: std.mem.Allocator, offset: u32) !aarch64.CompiledModule {
+    var code: aarch64.CompiledModule = .{};
+    errdefer code.deinit(a);
+    // Four relocation slots, then RET.
+    try code.words.appendSlice(a, &.{ 0, 0, 0, 0, aarch64.enc.RET });
+    code.code_words = @intCast(code.words.items.len);
+    try code.fn_byte_offsets.append(a, 0);
+    try code.global_patches.append(a, .{ .word_idx = 0, .offset = offset, .rd = 0 });
+    return code;
+}
+
+test "MAP_JIT patches globals beyond the initial 256 bytes" {
+    try fixture.requireArmJit();
+    var code = try globalAddressImage(testing.allocator, 4096);
+    defer code.deinit(testing.allocator);
+    var arena = try jit.JitArena.load(testing.allocator, &code);
+    defer arena.deinit();
+    try testing.expect(arena.globals.len >= 4104);
+    try testing.expectEqual(@intFromPtr(&arena.globals[4096]), try arena.call0(0));
+}
+
+test "backend Mach-O grows __bss by pages and rejects out-of-range ADRP" {
+    const a = testing.allocator;
+    var code = try globalAddressImage(a, 24576);
+    defer code.deinit(a);
+    const image = try macho.emitExecutable(a, &code, 0, "globals");
+    defer a.free(image);
+    const section = std.mem.find(u8, image, "__bss") orelse return error.MissingBss;
+    try testing.expectEqual(32768, std.mem.readInt(u64, image[section + 40 ..][0..8], .little));
+    code.global_patches.items[0].offset = 0xffff_fff0;
+    try testing.expectError(error.AdrpOutOfRange, macho.emitExecutable(a, &code, 0, "globals"));
+}
