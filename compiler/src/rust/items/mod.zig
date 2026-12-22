@@ -46,7 +46,7 @@ pub fn Database(comptime Names: type) type {
             }
             const expected = try a.alloc(std.atomic.Value(u32), total);
             @memset(expected, .init(@backingInt(ty.Term.err)));
-            var db: DB = .{ .expected = expected, .crates = try a.dupe(*const Names, crates), .symbols = symbols, .types = .{ .global = global }, .definitions = try a.alloc(Def, total), .offsets = offsets, .memo = try .init(a, total, lanes) };
+            var db: DB = .{ .expected = expected, .crates = try a.dupe(*const Names, crates), .symbols = symbols, .types = .{ .global = global }, .definitions = try a.alloc(Def, total), .offsets = offsets, .memo = try .withPrefix(a, total, lanes, if (base) |b| b.definitions.len else 0) };
             if (base) |b| {
                 db.base = b;
                 db.index.base = &b.index;

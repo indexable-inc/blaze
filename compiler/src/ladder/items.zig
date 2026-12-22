@@ -20,21 +20,27 @@ pub fn score(s: *rust.session.Session, db: *rust.session.Database, keep: A, scra
         },
     };
     if (stage == .items or stage == .score) {
-        for (db.definitions) |d| {
-            const r = targets[d.crate] orelse continue;
-            q.answer(d) catch |err| switch (err) {
-                error.OutOfMemory => return err,
-                error.Cycle, error.Reported => continue,
-            };
-            r.answered += 1;
-        }
-        if (db.indexed) for (db.definitions) |d| {
-            if (targets[d.crate] == null) continue;
-            inline for (.{ rust.items.check.orphan, rust.items.check.coherence, rust.items.check.wellFormed }) |pass| {
-                pass(&q, d) catch |err| switch (err) {
+        for (targets, 0..) |target, i| {
+            const r = target orelse continue;
+            const end = if (i + 1 == db.offsets.len) db.definitions.len else db.offsets[i + 1];
+            for (db.definitions[db.offsets[i]..end]) |d| {
+                q.answer(d) catch |err| switch (err) {
                     error.OutOfMemory => return err,
-                    error.Cycle, error.Reported => {},
+                    error.Cycle, error.Reported => continue,
                 };
+                r.answered += 1;
+            }
+        }
+        if (db.indexed) for (targets, 0..) |target, i| {
+            if (target == null) continue;
+            const end = if (i + 1 == db.offsets.len) db.definitions.len else db.offsets[i + 1];
+            for (db.definitions[db.offsets[i]..end]) |d| {
+                inline for (.{ rust.items.check.orphan, rust.items.check.coherence, rust.items.check.wellFormed }) |pass| {
+                    pass(&q, d) catch |err| switch (err) {
+                        error.OutOfMemory => return err,
+                        error.Cycle, error.Reported => {},
+                    };
+                }
             }
         };
         const elapsed = now() - start;
