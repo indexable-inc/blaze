@@ -17,6 +17,7 @@ pub const cache = @import("cache.zig");
 pub const runner = @import("runner.zig");
 pub const foreign_fixture = @embedFile("foreign.rs");
 pub const start_fixture = @embedFile("start.rs");
+pub const virtual_fixture = @embedFile("virtual.rs");
 pub const fixture = @embedFile("entry.rs");
 pub const reduced = @embedFile("reduced.rs");
 
@@ -65,6 +66,7 @@ const Queue = struct {
     c: rust.ids.Symbol,
     jobs: std.ArrayList(Job) = .empty,
     ids: calls.Instances = .empty,
+    promotions: @import("promotions.zig").Promotions = .{},
     dispatch: @import("dispatch.zig").Dispatch = .{},
     closures: @import("closures.zig").Family = .{},
     checked: std.AutoHashMapUnmanaged(Def, Checked) = .empty,
@@ -285,7 +287,12 @@ const Queue = struct {
                 } else try self.demand(out.ty, depth + 1);
             }
             switch (out.value) {
-                .item => |key| try self.evaluate(key, parent),
+                .item => |key| {
+                    if (key.promoted != null) {
+                        errdefer self.out.constant = key.def;
+                        out.value = .{ .static = try self.promotions.put(self, parent orelse return error.InvalidPromotion, out.ty, key, args) };
+                    } else try self.evaluate(key, parent);
+                },
                 .static => |d| if (!self.pool.statics.contains(d)) {
                     if (has(self.q, d, "thread_local")) return error.GapThreadLocal;
                     if (self.q.node(d).item_static.flags.is_mut) return error.GapMutableStatic;
@@ -542,6 +549,10 @@ test "rust.mono reachable function items share dense ids and ignore dead bodies"
         try std.testing.expectEqual(1, out.module.extern_syms.items.len);
         out = .{};
     }
+    try single(arena.allocator(), virtual_fixture, null, &out);
+    try std.testing.expectEqual(1, out.module.vtable_entries.items.len);
+    try std.testing.expectEqual(3, out.module.functions.items.len);
+    out = .{};
     try single(arena.allocator(), start_fixture, null, &out);
     try std.testing.expectEqual(2, out.entry);
     out = .{};
