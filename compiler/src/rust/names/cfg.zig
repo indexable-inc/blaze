@@ -50,7 +50,7 @@ pub const Set = struct {
     }
 };
 
-/// aarch64-apple-darwin, optimized, unwind. Explicit input to the ladder;
+/// aarch64-apple-darwin, optimized. Explicit input to the ladder;
 /// cfg never consults the machine on which the compiler happens to run.
 pub const appleSilicon: Set = .{
     .flags = &.{
@@ -62,7 +62,7 @@ pub const appleSilicon: Set = .{
 };
 const base = [_]Value{
     .{ .key = "fmt_debug", .value = "full" },
-    .{ .key = "panic", .value = "unwind" },
+    .{ .key = "panic", .value = @tagName(@import("../package/cfg.zig").panic) },
     .{ .key = "relocation_model", .value = "pic" },
     .{ .key = "target_abi", .value = "" },
     .{ .key = "target_arch", .value = "aarch64" },

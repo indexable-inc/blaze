@@ -115,6 +115,8 @@ test "rust.body method forwarding through fields" {
         .{ held ++ "fn g(x:m::W<Row>)->u8{x.v}", null },
         .{ held ++ "fn g(x:m::W<u8>)->u8{x.v}", .private },
         .{ held ++ "fn g(x:m::W<Row>)->u8{x.w}", .no_field },
+        .{ "fn g()->usize{builtin # offset_of(R,c)} struct R{a:u8}", .no_field },
+        .{ "fn g()->usize{builtin # offset_of((u8,u8),2)}", .no_field },
         .{ rhs ++ "fn g(x:&M,y:&M){<M as E>::e(x,y.r())}", null },
         .{ rhs ++ "fn g(x:&M,y:&u8){<M as E>::e(x,y)}", .mismatched_types },
         .{ rhs ++ "fn g(x:&M,y:&u8){E::e(x,y)}", null },

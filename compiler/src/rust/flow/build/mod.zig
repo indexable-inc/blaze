@@ -24,8 +24,12 @@ const Builder = struct {
     env: ?*closures.Environment = null,
     context: ?g.Local = null,
     facts: Facts,
-    promotions: adjust.Promotions = .{},
+    promotions: @import("promote.zig").Promotions = .{},
+    /// The body makes a constant: no storage in it ends and nothing in it is dropped.
+    forever: bool = false,
     annotations: adjust.Annotations = .{},
+    /// Set while a promoted constant is built.
+    claims: ?*std.ArrayList(g.Claim) = null,
     cleanup: List(?g.Block) = .empty,
     teardowns: IdMap(g.Local, []teardown.Part) = .empty,
     resume_block: ?g.Block = null,
@@ -161,6 +165,7 @@ const Builder = struct {
         }
     }
     pub fn live(s: *Builder, l: g.Local, o: O) !void {
+        if (s.forever) return;
         try s.emit(.{ .storage_live = l }, o);
         try s.activate(l, o);
     }
@@ -321,7 +326,7 @@ const Builder = struct {
         const l = try s.local(s.t.local_ty[at], b.mode.is_mut, info.name, info.origin);
         s.map[at] = l;
         try s.live(l, o);
-        if (s.annotations.patterns.get(p)) |index| if (s.env != null) return error.GapRegionAnnotation else try s.emit(.{ .ascribe = .{ .place = .of(l), .annotation = index, .variance = .covariant } }, o);
+        if (s.annotations.patterns.get(p)) |index| try s.emit(.{ .ascribe = .{ .place = .of(l), .annotation = index, .variance = .covariant } }, o);
     }
     pub fn initialize(s: *Builder, p: hir.Pat, value: g.Operand, o: O) !void {
         const i = @backingInt(p);
@@ -465,11 +470,11 @@ const Builder = struct {
             },
             .const_block => |def| try s.assign(d, .{ .use = s.inlineConstant(t, def) }, o),
             .borrow => |b| {
-                if (adjust.static(s, b.value)) |def| {
-                    if (b.mutability == .mut and s.facts.statics.get(def).? != .mut) return error.GapImmutableStaticBorrow;
+                if (adjust.shared(s, b.value)) |def| {
+                    if (b.mutability == .mut and s.facts.statics.get(def).?.mutability != .mut) return error.GapImmutableStaticBorrow;
                     return s.assign(d, .{ .use = .{ .constant = .{ .ty = t, .value = .{ .static = def } } } }, o);
                 }
-                if (try s.promotions.emit(s, b, t, d, o)) return;
+                if (try s.promotions.borrow(s, b, t, d, o)) return;
                 const p = try adjust.borrowed(s, b.value);
                 try adjust.borrow(s, b, p, d, o);
             },
@@ -559,11 +564,13 @@ const Builder = struct {
             .match => try pattern.match(s, e, d),
             .if_ => try pattern.conditional(s, e, d),
             .block => |v| {
-                try adjust.outer(s, s.h.list(v.stmts));
+                // They run where the constant is borrowed.
+                const stmts = if (s.forever) &.{} else s.h.list(v.stmts);
+                try adjust.outer(s, stmts);
                 const begin = s.active.items.len;
                 const exit = if (v.labelled) try s.block() else null;
                 if (exit) |x| s.labels[i] = .{ .exit = x, .head = null, .dest = d, .mark = begin };
-                for (s.h.list(v.stmts)) |st| switch (st) {
+                for (stmts) |st| switch (st) {
                     .expr => |x| try s.discard(x.value),
                     .item => {},
                     .let => |l| {
@@ -664,7 +671,10 @@ const Builder = struct {
             },
             .cast => |v| {
                 try adjust.cast(s, v.value, d, t, o);
-                if (s.annotations.casts.get(e)) |index| try s.emit(.{ .ascribe = .{ .place = d, .annotation = index, .variance = .covariant } }, o);
+                if (s.annotations.casts.get(e)) |index| if (s.claims) |list|
+                    try list.append(s.a, .{ .place = d, .ty = s.annotations.types.items[index], .origin = o })
+                else
+                    try s.emit(.{ .ascribe = .{ .place = d, .annotation = index, .variance = .covariant } }, o);
             },
             .method => |v| {
                 if (r != .item) return error.GapMethod;
@@ -692,7 +702,22 @@ const Builder = struct {
             .become_ => return error.GapTailCall,
             .asm_ => return error.GapAssembly,
             .format => try @import("format.zig").emit(s, i, d),
-            .offset_of => return error.GapOffset,
+            // The sum of one call for each field on the path.
+            .offset_of => {
+                const steps = s.t.offsets[r.offset.start..][0..r.offset.len];
+                if (steps.len == 0) return error.GapOffset;
+                const def = s.facts.offset_of orelse return error.GapOffset;
+                for (steps, 0..) |step, n| {
+                    const own = if (n == 0) d else try s.temp(t, o);
+                    const at = std.math.cast(u32, s.operands.items.len) orelse return error.TooManyOperands;
+                    try s.operands.appendSlice(s.a, &.{ try s.integer(.prim(.u32), step.variant), try s.integer(.prim(.u32), step.field) });
+                    const ft = try s.ts.make(.{ .fn_def = .{ .def = def, .args = try s.ts.list(&.{.of(.ty, step.ty)}) } });
+                    const next = try s.block();
+                    s.finish(.{ .call = .{ .callee = .{ .constant = .{ .ty = ft, .value = .zero_sized } }, .args = .{ .start = at, .len = 2 }, .dest = own, .target = next, .unwind = s.unwind(s.active.items.len) } }, o);
+                    s.start(next);
+                    if (n != 0) try s.assign(d, .{ .binary = .{ .op = .add, .lhs = .{ .copy = d }, .rhs = .{ .copy = own } } }, o);
+                }
+            },
             .use_temp => |child| try s.into(child, d),
             .pin_mut => |child| try @import("future.zig").pinMut(s, d, t, child, o),
             .task_context => try @import("future.zig").context(s, d, t, o),
@@ -725,12 +750,14 @@ pub fn inner(a: A, ts: ty.Types, h: *const hir.Body, t: *const typed.Typed, outp
     if (env) |capture| _ = try s.local(capture.ty, false, .empty, o);
     for (h.params) |p| {
         const i = @backingInt(p);
-        if (env != null and s.annotations.patterns.contains(p)) return error.GapRegionAnnotation;
         switch (h.pats[i]) {
             .bind => |b| {
                 if (b.sub != .none or t.pat_mode[i] != .move or t.pat_derefs[i].len != 0) return error.GapParameterPattern;
                 const l = @backingInt(b.local);
-                s.map[l] = try s.local(t.local_ty[l], b.mode.is_mut, h.locals[l].name, h.pat_origins[i]);
+                const into = try s.local(t.local_ty[l], b.mode.is_mut, h.locals[l].name, h.pat_origins[i]);
+                s.map[l] = into;
+                // Of a closure only: what a function's inputs say is in its signature.
+                if (s.annotations.patterns.get(p)) |index| try s.emit(.{ .ascribe = .{ .place = .of(into), .annotation = index, .variance = .covariant } }, h.pat_origins[i]);
             },
             .wild, .tuple, .ref, .tuple_struct, .struct_, .slice, .path => _ = try s.local(if (t.pat_derefs[i].len != 0) t.pat_derefs[i][0] else t.pat_ty[i], true, .empty, h.pat_origins[i]),
             else => return error.GapParameterPattern,
@@ -750,5 +777,5 @@ pub fn inner(a: A, ts: ty.Types, h: *const hir.Body, t: *const typed.Typed, outp
     s.finish(.return_, o);
     try s.fill();
     if (env) |v| try v.rewrite(&s);
-    return .{ .phase = .built, .owner = h.owner, .args = @intCast(h.params.len + offset + facts.captured.len + @intFromBool(s.context != null)), .locals = s.locals.items, .blocks = s.blocks.items, .statements = s.statements.items, .statement_origins = s.origins.items, .projections = s.projections.items, .operands = s.operands.items, .targets = s.targets.items, .promoted = try s.promotions.finish(), .asms = &.{}, .annotations = s.annotations.types.items, .written = s.annotations.written.items };
+    return .{ .phase = .built, .owner = h.owner, .args = @intCast(h.params.len + offset + facts.captured.len + @intFromBool(s.context != null)), .locals = s.locals.items, .blocks = s.blocks.items, .statements = s.statements.items, .statement_origins = s.origins.items, .projections = s.projections.items, .operands = s.operands.items, .targets = s.targets.items, .promoted = try s.promotions.finish(s.annotations.written.items), .asms = &.{}, .annotations = s.annotations.types.items, .written = s.annotations.written.items };
 }

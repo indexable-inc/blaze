@@ -59,15 +59,16 @@ not is `GapOutlives`.
 An edge marked `guess` is stricter than the language, so a failure through it
 is `GapRegionConstraint` and not an error. Lifetimes written inside a body,
 other than on a plain reference binding, are `GapRegionAnnotation`. A hidden
-type that borrows is `GapOpaqueMemberConstraint`. When the first step does not
-accept, `check/borrow.zig` decides with exact origins. If it finds no fault but
-a callee could store or keep a loan, the answer is `GapCallStoresLoan`.
+type that borrows is `GapOpaqueMemberConstraint`.
 
-In `check/borrow.zig` loan liveness runs backwards.
-When assignments give a reference multiple origins, a forward pass records
-the loans reaching each block exit and each overwrite. This pass handles up
-to 64 direct loans. Combinations with reborrows, reservations or captures
-report gaps. Reborrows with a single origin keep their backing loans live.
+A loan holds while a live local has it in a lifetime position of its type, or
+while the caller could keep it. Liveness runs backwards and separates use from
+end: a local that will only be ended holds what its destructor can look at
+(`check/reach.zig`, which knows `#[may_dangle]`). Then a forward pass takes each
+loan from its borrow to the last holder, or to the write that replaces a
+reference on its path. A conflict that depends on a `guess` edge is
+`GapLoanGuess`; every other one is an error. A loan that is live across a
+suspension is `GapSuspendedLoan`.
 
 The region pass checks reference returns and annotated bindings against
 signature and predicate bounds. It follows nested references through arrays

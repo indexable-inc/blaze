@@ -38,6 +38,8 @@ pub const Attrs = struct {
     stability: union(enum) { inherited, stable, unstable: ids.Symbol } = .inherited,
     local_inner_macros: bool = false,
     builtin: ?ids.Symbol = null,
+    /// The function is a procedural macro. Its derive's name, or `.empty` for its own.
+    procedural: ?ids.Symbol = null,
 };
 
 const known = @import("../symbols.zig").known;
@@ -335,6 +337,18 @@ fn inspect(c: *Crate, t: *tree.Tree, v: tt.View, place: Place, at: Place, out: *
         try c.fault(at, .gap, name);
         return;
     }
+    if (word == known("proc_macro") or word == known("proc_macro_attribute") or word == known("proc_macro_derive")) {
+        if (out.procedural != null) return c.fault(at, .duplicate, name);
+        if (word != known("proc_macro_derive")) {
+            if (start != end) return c.fault(at, .invalid_attribute, name);
+            out.procedural = .empty;
+            return;
+        }
+        if (end < start or end - start < 3 or tags[start] != .l_paren or v.mate[start] != end - 1 or !tt.ident(tags[start + 1]) or (end - start > 3 and tags[start + 2] != .comma))
+            return c.fault(at, .invalid_attribute, name);
+        out.procedural = try c.symbols.intern(v.word(start + 1));
+        return;
+    }
     if (isInert(name) or c.proc(at) != null) return;
     if (@import("builtin.zig").deferred(name)) return;
     try unresolved(c, place, at, name);
@@ -417,9 +431,6 @@ const Inert = enum {
     allow_internal_unsafe,
     panic_handler,
     alloc_error_handler,
-    proc_macro,
-    proc_macro_derive,
-    proc_macro_attribute,
     should_panic,
     ignore,
     instruction_set,
@@ -574,5 +585,39 @@ test "rust.builtin registered tools, macro_escape and unregistered paths" {
         const c = try @import("crate.zig").build(a, .{ .symbols = symbols, .id = @fromBackingInt(0), .name = "sample", .file = case[0], .read = fixture.read, .edition = .rust2021 });
         try t.expectEqual(case[1].len, c.faults().len);
         for (case[1], c.faults()) |want, fault| try t.expectEqualStrings(want, fault.text);
+    }
+}
+
+test "rust.names a procedural macro is imported by name, and a call waits for its output" {
+    const testing = std.testing;
+    const front = @import("crate.zig");
+    const fixture = struct {
+        fn read(_: A, source: Str) anyerror!Str {
+            return source;
+        }
+    };
+    const macros = "pub struct S; #[proc_macro] pub fn build(i: S) -> S { i } #[proc_macro_attribute] pub fn wrap(_: S, i: S) -> S { i } #[proc_macro_derive(Show, attributes(show))] pub fn derive_show(i: S) -> S { i }";
+    for ([_]struct { Str, ?Str }{
+        .{ "pub use m::{Show, build, wrap}; pub use m::*;", null },
+        .{ "#[macro_use] extern crate m;", null },
+        .{ "use m::Shown;", "Shown" },
+        .{ "use m::Show; #[derive(Show)] struct A;", "Show" },
+        .{ "m::build!();", "build: MissingMacroOutput" },
+        .{ "use m::wrap; #[wrap] fn f() {}", "wrap" },
+    }) |case| {
+        errdefer std.debug.print("{s}\n", .{case[0]});
+        var arena = std.heap.ArenaAllocator.init(testing.allocator);
+        defer arena.deinit();
+        const a = arena.allocator();
+        const syms = try a.create(front.Symbols);
+        try syms.init(a);
+        defer syms.deinit();
+        const m = try a.create(Crate);
+        m.* = try front.build(a, .{ .symbols = syms, .id = @fromBackingInt(0), .name = "m", .file = macros, .read = fixture.read, .edition = .rust2021 });
+        try testing.expectEqual(0, m.faults().len);
+        const c = try front.build(a, .{ .symbols = syms, .id = @fromBackingInt(1), .name = "sample", .file = case[0], .read = fixture.read, .edition = .rust2021, .deps = &.{.{ .name = "m", .crate = m }} });
+        errdefer for (c.faults()) |f| std.debug.print("{t} {s}\n", .{ f.code, f.text });
+        try testing.expectEqual(@as(usize, @intFromBool(case[1] != null)), c.faults().len);
+        if (case[1]) |text| try testing.expectEqualStrings(text, c.faults()[0].text);
     }
 }

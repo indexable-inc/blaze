@@ -170,8 +170,9 @@ pub fn expand(c: *Crate, h: *const Crate, scope: ids.Def, p: Place, key: anytype
             }
             const plain = msg == end;
 
-            const callee = lang(c, h, if (plain) "panic" else "panic_fmt") orelse return error.MissingLanguageItem;
-            var args = if (plain) null else try formatted(c, scope, v, msg, end, false);
+            const shown = if (key == .unreachable_) null else try displayed(c.a, v, msg, end);
+            const callee = lang(c, h, if (plain) "panic" else if (shown != null) "panic_display" else "panic_fmt") orelse return error.MissingLanguageItem;
+            var args = if (plain or shown != null) null else try formatted(c, scope, v, msg, end, false);
             if (args) |f| if (key == .unreachable_) {
                 const texts = try c.a.dupe(ids.Symbol, f.texts);
                 texts[0] = try c.intern(try std.mem.concat(c.a, u8, &.{ "internal error: entered unreachable code: ", c.text(texts[0]) }));
@@ -180,7 +181,12 @@ pub fn expand(c: *Crate, h: *const Crate, scope: ids.Def, p: Place, key: anytype
             try c.direct.put(c.a, b.mark(), callee);
             try b.one(.ident, c.row(callee).name, start);
             try b.one(.l_paren, .empty, start);
-            if (args) |f| {
+            if (shown) |last| {
+                try b.one(.amp, .empty, msg);
+                try b.one(.l_paren, .empty, msg);
+                try b.copy(msg + 2, last);
+                try b.one(.r_paren, .empty, msg);
+            } else if (args) |f| {
                 try b.input(msg, .{ .format = f });
             } else if (key == .assert) {
                 const text = try std.mem.concat(c.a, u8, &.{ "assertion failed: ", try builtin.stringify(c.a, v, start, predicate_end) });
@@ -196,6 +202,17 @@ pub fn expand(c: *Crate, h: *const Crate, scope: ids.Def, p: Place, key: anytype
 
 const builtin = @import("../builtin.zig");
 const Str = []const u8;
+
+/// Where the value of a `"{}", value` message ends. A constant may panic with such a message.
+fn displayed(a: A, v: tt.View, msg: u32, end: u32) !?u32 {
+    if (end - msg < 3 or v.tokens.tags[msg] != .str_lit or v.tokens.tags[msg + 1] != .comma) return null;
+    if (!std.mem.eql(u8, v.word(msg), "\"{}\"")) return null;
+    var parsed = try @import("../../syntax/parse.zig").parse(a, &v.tokens, .expr, msg + 2);
+    defer parsed.tree.deinit(a);
+    if (parsed.tree.errors.items.len != 0 or parsed.end <= msg + 2 or parsed.end > end) return null;
+    const last = parsed.end == end or (parsed.end + 1 == end and v.tokens.tags[parsed.end] == .comma);
+    return if (last) parsed.end else null;
+}
 
 fn formatted(c: *Crate, scope: ids.Def, v: tt.View, start: u32, end: u32, newline: bool) !format.Input {
     return format.arguments(c.a, v, start, end, newline) catch |err| {

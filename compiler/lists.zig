@@ -1,9 +1,20 @@
-//! Keeps the two lists that a merge makes stale. Usage: lists SRC [--write]
+//! Rules that need only the source, so `zig build check` runs them. Usage: lists SRC [--write]
+//! Two lists that a merge makes stale:
 //! - `src/all_tests.zig` imports every file with a named test: Zig collects a file's tests only
 //!   once something analysed imports it.
 //! - `Gap` in `src/rust/state.zig` names every `Gap*` and `Unsupported*` error that `src/rust` raises.
+//! And where `extern` may stand:
+//! - `src/store/os_fast.zig` declares every function of an operating system.
+//! - A `blaze_*` stub has its code in file-scope `asm`, which Zig's own code generator for x86-64
+//!   leaves out without a word. Only the ARM stubs in `arm_stubs` may be written so; any other is a
+//!   `callconv(.naked)` function, whose name cannot exist without its code.
 const std = @import("std");
 const Names = std.array_hash_map.String(void);
+
+const arm_stubs = std.StaticStringMap(void).initComptime(.{
+    .{"blaze_sfi_enter"},  .{"blaze_batch_call"}, .{"blaze_test_try_call"}, .{"blaze_test_longjmp"},
+    .{"blaze_lazy_enter"}, .{"blaze_slot_enter"}, .{"blaze_slot_call3"},
+});
 
 /// `bench_tests.zig` owns these.
 const benches = [_][]const u8{ "accel/", "bench_tests.zig", "codegen/neon_kernels", "all_tests.zig" };
@@ -18,12 +29,14 @@ pub fn main(init: std.process.Init) !void {
     defer dir.close(io);
     var tests: Names = .empty;
     var gaps: Names = .empty;
+    var misplaced = false;
     var walk = try dir.walk(a);
     while (try walk.next(io)) |file| {
         if (file.kind != .file or !std.mem.endsWith(u8, file.basename, ".zig")) continue;
         const path = try a.dupe(u8, file.path);
         std.mem.replaceScalar(u8, path, '\\', '/');
         const text = try dir.readFileAlloc(io, file.path, a, .unlimited);
+        misplaced = try externs(a, path, text) or misplaced;
         if (std.mem.startsWith(u8, path, "rust/")) try raised(a, &gaps, text);
         const bench = for (benches) |prefix| {
             if (std.mem.startsWith(u8, path, prefix)) break true;
@@ -34,6 +47,28 @@ pub fn main(init: std.process.Init) !void {
     if (stale != 0 and !write) {
         std.debug.print("lists: run `zig run lists.zig -- src --write` in compiler/\n", .{});
         std.process.exit(1);
+    }
+    if (misplaced) std.process.exit(1);
+}
+
+/// True when the file declares an `extern` function or variable that belongs elsewhere.
+fn externs(a: std.mem.Allocator, path: []const u8, text: []const u8) !bool {
+    if (std.mem.eql(u8, path, "store/os_fast.zig") or std.mem.find(u8, text, "extern") == null) return false;
+    var bad = false;
+    var tokens = std.zig.Tokenizer.init(try a.dupeSentinel(u8, text, 0));
+    while (true) {
+        const token = tokens.next();
+        if (token.tag == .eof) return bad;
+        if (token.tag != .keyword_extern) continue;
+        var kind = tokens.next();
+        if (kind.tag == .string_literal) kind = tokens.next();
+        if (kind.tag != .keyword_fn and kind.tag != .keyword_var) continue;
+        const loc = tokens.next().loc;
+        const name = text[loc.start..loc.end];
+        if (arm_stubs.has(name)) continue;
+        bad = true;
+        const cure = if (std.mem.startsWith(u8, name, "blaze_")) "write it as a callconv(.naked) function" else "move it to store/os_fast.zig";
+        std.debug.print("lists: src/{s} declares extern {s}: {s}\n", .{ path, name, cure });
     }
 }
 

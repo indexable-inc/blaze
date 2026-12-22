@@ -1,0 +1,43 @@
+//! Paths as text. What a person, a record or a generated source sees has `/` on every system.
+const std = @import("std");
+const path = std.fs.path;
+const A = std.mem.Allocator;
+const S = []const u8;
+
+/// A copy with `/` between its parts. Windows opens such a path too.
+pub fn slashed(a: A, file: S) A.Error!S {
+    return from(a, file, path.sep);
+}
+
+fn from(a: A, file: S, sep: u8) A.Error!S {
+    const out = try a.dupe(u8, file);
+    // Elsewhere a backslash is part of a name.
+    if (sep != '/') std.mem.replaceScalar(u8, out, sep, '/');
+    return out;
+}
+
+/// The part of `file` below `dir`, or null when it lies elsewhere. Both are canonical.
+pub fn below(dir: S, file: S) ?S {
+    if (file.len <= dir.len or !std.mem.startsWith(u8, file, dir) or !path.isSep(file[dir.len])) return null;
+    return file[dir.len + 1 ..];
+}
+
+/// How a file is named to people: from `dir` when it lies there.
+pub fn shown(a: A, dir: S, file: S) A.Error!S {
+    return slashed(a, below(dir, file) orelse file);
+}
+
+test "rust.session paths are shown with slashes, from the directory they lie in" {
+    const t = std.testing;
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    try t.expectEqualStrings("C:/dep/src/lib.rs", try from(a, "C:\\dep\\src/lib.rs", '\\'));
+    try t.expectEqualStrings("a\\b/c", try from(a, "a\\b/c", '/'));
+    const root = try path.join(a, &.{ "work", "app" });
+    const file = try path.join(a, &.{ root, "src", "lib.rs" });
+    try t.expectEqualStrings("src/lib.rs", try shown(a, root, file));
+    try t.expectEqualStrings("work/app/src/lib.rs", try shown(a, "other", file));
+    try t.expectEqual(null, below(root, root));
+    try t.expectEqual(null, below(root, "work/apple"));
+}

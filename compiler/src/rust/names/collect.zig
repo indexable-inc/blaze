@@ -113,8 +113,9 @@ fn bang(c: *const Crate, p: Place) struct { path: tree.Index, args: tree.Range }
 
 /// The scope of a block that declares items, itself or through the macros it
 /// calls as statements. Those are expanded here, so that every item of the
-/// block sees what they declare.
-pub fn block(c: *Crate, owner: Def, at: Place, list: tree.List) !Def {
+/// block sees what they declare. `around` knows the macros of the blocks around
+/// this one, up to here: their own sites say nothing of where in them this block is.
+pub fn block(c: *Crate, owner: Def, at: Place, list: tree.List, around: *@import("late.zig").Walk) !Def {
     const buf = at.buffer;
     // A macro can emit another function containing the same invocation.
     // The late queue resets its walk depth at each function.
@@ -131,7 +132,7 @@ pub fn block(c: *Crate, owner: Def, at: Place, list: tree.List) !Def {
     const d = try c.add(.{ .kind = .module, .name = .empty, .parent = owner, .place = at, .vis = .{ .restricted = outer } }, .{});
     try c.table.block(d, outer);
     const ctx: Context = .{ .parent = d, .scope = d, .dir = Dir.root(c.sources()[@backingInt(source)].from.file) };
-    var w: Walk = .{ .c = c, .boundary = d };
+    var w: Walk = .{ .c = c, .boundary = d, .around = around };
     try w.statements(ctx, buf, list);
     try settle(&w);
     return d;
@@ -139,6 +140,7 @@ pub fn block(c: *Crate, owner: Def, at: Place, list: tree.List) !Def {
 
 const Walk = struct {
     boundary: Def = .none,
+    around: ?*@import("late.zig").Walk = null,
     c: *Crate,
     prelude: ?Place = null,
     guarded: List(?Guarded) = .empty,
@@ -189,6 +191,7 @@ const Walk = struct {
         if (ctx.depth >= 512) return c.fault(p, .recursion_limit, "module or expansion");
         const node = c.ast(p.buffer).get(p.node);
         var name: Symbol = .empty;
+        var name_token: ?tree.Token = null;
         var vis_node: tree.Index = .none;
         var attrs_list: tree.List = .{};
         var generics: tree.Index = .none;
@@ -199,9 +202,8 @@ const Walk = struct {
                 if (@hasField(T, "vis")) vis_node = x.vis;
                 if (@hasField(T, "generics")) generics = x.generics;
                 if (@hasField(T, "name")) {
-                    if (@TypeOf(x.name) == tree.Token) name = c.symbol(p, x.name) else if (x.name.unwrap()) |tok| {
-                        name = c.symbol(p, tok);
-                    }
+                    name_token = if (@TypeOf(x.name) == tree.Token) x.name else x.name.unwrap();
+                    if (name_token) |tok| name = c.symbol(p, tok);
                 }
             },
         }
@@ -256,6 +258,7 @@ const Walk = struct {
                 const call: Pending = .{ .snapshot = c.current, .ctx = ctx, .place = p, .segments = seg, .global = path.global == .yes };
                 if (seg.len == 1 and !call.global and !isOpaque(c, p, x.path)) {
                     if (w.lookup(seg[0])) |d| return w.expand(call, d);
+                    if (w.around) |body| if (body.localMacro(p, x.path)) |d| return w.expand(call, d);
                     // A late block starts after the module's textual scope closed.
                     if (w.boundary != Def.none) if (c.textual(w.boundary, seg[0])) |d| return w.expand(call, d);
                 }
@@ -291,18 +294,23 @@ const Walk = struct {
         sub.parent = d;
         sub.depth += 1;
         const scope = if (parent.kind == .enum_ or parent.kind == .trait) ctx.parent else ctx.scope;
+        const bound = if (name_token) |tok| try c.hygienic(scope, p, tok) else name;
         switch (kind) {
             .module, .trait, .enum_ => {
                 try c.table.module(d, ctx.scope);
                 if (kind != .module) c.table.associated(d);
-                try c.table.define(scope, .types, name, d, vis);
+                try c.table.define(scope, .types, bound, d, vis);
             },
-            .struct_, .union_, .variant, .type_alias, .trait_alias, .foreign_type => try c.table.define(scope, .types, name, d, vis),
-            .fn_, .static, .const_ => try c.table.define(scope, .values, name, d, vis),
-            .assoc_type, .assoc_fn, .assoc_const => if (parent.kind == .trait) try c.table.define(scope, if (kind == .assoc_type) .types else .values, name, d, vis),
+            .struct_, .union_, .variant, .type_alias, .trait_alias, .foreign_type => try c.table.define(scope, .types, bound, d, vis),
+            .fn_, .static, .const_ => {
+                try c.table.define(scope, .values, bound, d, vis);
+                // Other crates import and call it by this name. What a call becomes is not known here.
+                if (kind == .fn_) if (m.procedural) |as| try c.table.define(scope, .macros, if (as == .empty) bound else as, d, vis);
+            },
+            .assoc_type, .assoc_fn, .assoc_const => if (parent.kind == .trait) try c.table.define(scope, if (kind == .assoc_type) .types else .values, bound, d, vis),
             .param_lifetime, .param_const, .param_type => try c.params.put(c.work, .{ .owner = ctx.parent, .name = name }, d),
             .macro => {
-                if (node == .item_macro) try c.table.define(scope, .macros, name, d, vis) else {
+                if (node == .item_macro) try c.table.define(scope, .macros, bound, d, vis) else {
                     try w.changes.append(c.work, .{ .name = name, .previous = w.lookup(name) });
                     try c.mark(w.boundary, name, d);
                     if (c.current.parent != null) {
@@ -314,8 +322,8 @@ const Walk = struct {
             },
             // Impls of one name are one witness, reached through the first.
             .impl => if (name != .empty) {
-                const first = c.table.defined(scope, .types, name);
-                if (first == null or c.row(first.?).kind != .impl) try c.table.define(scope, .types, name, d, vis);
+                const first = c.table.defined(scope, .types, bound);
+                if (first == null or c.row(first.?).kind != .impl) try c.table.define(scope, .types, bound, d, vis);
             },
             .use, .extern_crate, .field, .foreign_mod, .global_asm => {},
             .param_impl, .closure, .anon_const, .opaque_type, .constructor => unreachable,
@@ -360,7 +368,7 @@ const Walk = struct {
                 const data = c.ast(p.buffer).get(x.data);
                 if (data == .data_unit or data == .data_tuple) {
                     const ctor = try c.add(.{ .kind = .constructor, .name = name, .parent = d, .place = p, .vis = vis }, .{});
-                    try c.table.define(scope, .values, name, ctor, vis);
+                    try c.table.define(scope, .values, bound, ctor, vis);
                 }
                 switch (data) {
                     inline .data_record, .data_tuple => |f| try w.list(sub, p.buffer, f.fields),
@@ -393,7 +401,7 @@ const Walk = struct {
         if (u.kind == .nested) {
             for (t.list(u.children)) |n| try w.useTree(scope, .{ .buffer = p.buffer, .node = n }, vis, root, path, absolute, depth + 1);
         } else {
-            var request: @import("imports.zig").Use = .{ .scope = scope, .root = root, .path = path, .global = absolute, .glob = u.kind == .glob, .alias = if (u.rename.unwrap()) |tok| c.symbol(p, tok) else null, .vis = vis, .place = p, .token = t.token(p.node) };
+            var request: @import("imports.zig").Use = .{ .scope = scope, .root = root, .path = path, .global = absolute, .glob = u.kind == .glob, .alias = if (u.rename.unwrap()) |tok| try c.hygienic(scope, p, tok) else try w.imported(scope, p, u), .vis = vis, .place = p, .token = t.token(p.node) };
             if (!absolute and !request.glob and path.len == 1) {
                 if (w.lookup(path[0])) |d| {
                     request.textual = .{ .def = d, .vis = if (c.metadata.items[d.index].macro_export) .public else .{ .restricted = c.table.root } };
@@ -401,6 +409,16 @@ const Walk = struct {
             }
             try c.table.add(request);
         }
+    }
+    /// What an import without `as` binds, where that is not its last word.
+    fn imported(w: *Walk, scope: Def, p: Place, u: @FieldType(tree.Node, "use_tree")) !?Symbol {
+        if (u.kind == .glob or u.prefix == .none) return null;
+        const t = w.c.ast(p.buffer);
+        const segments = t.list(t.as(.path, u.prefix).segments);
+        if (segments.len == 0) return null;
+        const last = t.token(segments[segments.len - 1]);
+        const marked = try w.c.hygienic(scope, p, last);
+        return if (marked == w.c.symbol(p, last)) null else marked;
     }
     pub fn derived(w: *Walk, scope: Def, at: Place, tokens: @import("../syntax/tokens.zig").Tokens) !void {
         try w.output(.{ .parent = scope, .scope = scope, .dir = Dir.root(w.c.options.file) }, at, tokens);

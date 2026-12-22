@@ -39,7 +39,6 @@ pub fn order(a: std.mem.Allocator, global: *ty.Global, q: anytype, pair: *Pair) 
     const general = (try q.impl(parent)).trait.?;
     if (concrete.polarity != .positive or general.polarity != .positive) return .no;
     if (!types.flags(general.args).has_param) return .no;
-    if (types.flags(general.args).has_alias or types.flags(concrete.args).has_alias) return .unknown;
     const down = try implies(a, global, q, child, parent, pair);
     if (down != .yes) return down;
     return switch (try implies(a, global, q, parent, child, pair)) {
@@ -62,7 +61,8 @@ pub fn fresh(q: anytype, d: Def, table: *infer.Table) !ty.Term {
 }
 
 // Keep the child parameters rigid. Proving overlap with both sides fresh
-// only shows that the intersection is nonempty.
+// only shows that the intersection is nonempty. A parameter that the parent's
+// header does not give follows from its conditions: `impl<T, I: Iterator<Item = T>> E<I> for V`.
 fn implies(a: std.mem.Allocator, global: *ty.Global, q: anytype, child: Def, parent: Def, pair: *Pair) anyerror!Answer {
     const concrete = (try q.impl(child)).trait.?;
     const general = (try q.impl(parent)).trait.?;
@@ -73,15 +73,6 @@ fn implies(a: std.mem.Allocator, global: *ty.Global, q: anytype, child: Def, par
     var table: infer.Table = .init(a, ts);
     defer table.deinit();
     const vars = try fresh(q, parent, &table);
-    const pattern = try fold.subst(ts, general.args, vars);
-    if (!try relate.eq(&table, pattern, concrete.args)) {
-        if (ts.flags(pattern).has_region or ts.flags(concrete.args).has_region) {
-            if (try relate.eq(&table, try fold.eraseFree(ts, pattern), try fold.eraseFree(ts, concrete.args))) return .unknown;
-        }
-        return .no;
-    }
-    const args = try table.resolve(vars);
-    if (ts.flags(args).has_infer) return .unknown;
     const facts = try q.predicates(child);
     const env = try a.alloc(ty.Arg, facts.len);
     defer a.free(env);
@@ -93,16 +84,48 @@ fn implies(a: std.mem.Allocator, global: *ty.Global, q: anytype, child: Def, par
     cache.* = .{};
     var solver = root.Solver(@TypeOf(q)).init(q, &table, cache, try ts.list(env));
     solver.ordering = pair;
-    for (try q.predicates(parent)) |bound| {
-        const goal = try fold.subst(ts, bound, args);
-        switch (ts.tag(goal)) {
-            .outlives_region, .outlives_ty => if (std.mem.indexOfScalar(ty.Term, facts, goal) == null) return .unknown,
-            else => switch ((try solver.prove(goal)).status) {
-                .yes => {},
-                .no => return .no,
-                .ambiguous, .overflow => return .unknown,
-            },
+    var own: ty.Term = concrete.args;
+    if (ts.flags(own).has_alias and (try solver.normalize(&own)).status != .yes) return .unknown;
+    var aliases: std.ArrayList(relate.Deferred) = .empty;
+    defer aliases.deinit(a);
+    const pattern = relate.generalize(&table, try fold.subst(ts, general.args, vars), &aliases, .refuse) catch |err|
+        return if (err == error.EscapingAliasBinder) .unknown else err;
+    if (!try relate.eq(&table, pattern, own)) {
+        if (ts.flags(pattern).has_region or ts.flags(own).has_region) {
+            if (try relate.eq(&table, try fold.eraseFree(ts, pattern), try fold.eraseFree(ts, own))) return .unknown;
         }
+        return .no;
     }
+    var goals: std.ArrayList(ty.Term) = .empty;
+    defer goals.deinit(a);
+    for (aliases.items) |o| {
+        const k = ts.get(o.alias);
+        if (k != .alias or k.alias.kind != .projection) return .unknown;
+        try goals.append(a, try ts.make(.{ .is_projection = .{ .regions = 0, .def = k.alias.def, .args = k.alias.args, .term = .of(.ty, o.target) } }));
+    }
+    var duties: std.ArrayList(ty.Term) = .empty;
+    defer duties.deinit(a);
+    for (try q.predicates(parent)) |bound| {
+        const goal = try fold.subst(ts, bound, vars);
+        const list = if (ts.tag(goal) == .outlives_region or ts.tag(goal) == .outlives_ty) &duties else &goals;
+        try list.append(a, goal);
+    }
+    var open = goals.items;
+    while (open.len != 0) {
+        var left: usize = 0;
+        for (open) |goal| switch ((try solver.prove(goal)).status) {
+            .yes => {},
+            .no => return .no,
+            .overflow => return .unknown,
+            .ambiguous => {
+                open[left] = goal;
+                left += 1;
+            },
+        };
+        if (left == open.len) return .unknown;
+        open = open[0..left];
+    }
+    if (ts.flags(try table.resolve(vars)).has_infer) return .unknown;
+    for (duties.items) |duty| if (std.mem.indexOfScalar(ty.Term, facts, try table.resolve(duty)) == null) return .unknown;
     return .yes;
 }

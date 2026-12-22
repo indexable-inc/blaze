@@ -83,7 +83,7 @@ const ScriptFacts = struct {
     fn apply(facts: ScriptFacts, a: A, unit: *Unit, script: Unit, read: Read) !void {
         if (!matches(try read(a, script.root), facts.digest)) return;
         for (facts.includes) |file| {
-            const path = try std.fs.path.resolve(a, &.{ std.fs.path.dirname(script.root) orelse ".", file.path });
+            const path = try @import("paths.zig").slashed(a, try std.fs.path.resolve(a, &.{ std.fs.path.dirname(script.root) orelse ".", file.path }));
             if (!matches(try read(a, path), file.digest)) return;
         }
         if (facts.archs.len != 0) {
@@ -372,6 +372,15 @@ pub const Session = struct {
             for (u.dependencies) |dep| {
                 try deps.append(a, .{ .name = dep.extern_name, .crate = p.built[dep.unit] orelse return error.InvalidBuildOrder });
             }
+            // Cargo passes `--extern proc_macro` for these targets, so 2018 paths need no
+            // `extern crate`. Without that library, their uses are reported as unresolved.
+            if (u.target.kind == .proc_macro) given: {
+                for (deps.items) |dep| if (std.mem.eql(u8, dep.name, "proc_macro")) break :given;
+                for (s.libraries) |lib| if (std.mem.eql(u8, lib.options.name, "proc_macro")) {
+                    try deps.append(a, .{ .name = "proc_macro", .crate = lib });
+                    break;
+                };
+            }
             var flags: std.ArrayList(Str) = .empty;
             var values: std.ArrayList(cfg.Value) = .empty;
             for (u.cfgs) |flag| {
@@ -589,4 +598,27 @@ test "rust.session threads build the same crates in the plan's order" {
     // `other` depends on nothing, so no prelude reaches it. `top` gets the one of `left`.
     try t.expect(std.mem.find(u8, want.?, "other 0/1\n") != null);
     try t.expect(std.mem.find(u8, want.?, " sees core") != null);
+}
+
+test "rust.session a procedural macro crate sees the proc_macro library, another crate does not" {
+    const t = std.testing;
+    const Source = struct {
+        fn read(_: A, file: Str) !Str {
+            return if (std.mem.eql(u8, file, "library")) "#![no_core] pub struct TokenStream;" else "#![no_core] use proc_macro::TokenStream; fn f(_: TokenStream) {}";
+        }
+    };
+    for ([_]bool{ true, false }) |macros| {
+        var arena = std.heap.ArenaAllocator.init(t.allocator);
+        defer arena.deinit();
+        const a = arena.allocator();
+        var first = try Session.init(a, &.{});
+        defer first.lane.deinit();
+        const library = try first.add(.{ .symbols = first.symbols, .id = @fromBackingInt(0), .name = "proc_macro", .file = "library", .read = Source.read, .edition = .rust2021 });
+        var s = try Session.init(a, &.{library});
+        defer s.lane.deinit();
+        const units = [_]Unit{.{ .package = .{ .name = "m", .version = "1.0.0" }, .target = .{ .kind = if (macros) .proc_macro else .lib, .name = "m", .path = "m" }, .crate_name = "m", .root = "m", .edition = .rust2018, .features = &.{}, .cfgs = &.{}, .env = &.{}, .run_env = &.{}, .dependencies = &.{}, .build_script = null, .host = true, .harness = false }};
+        var p = try Session.Plan.init(a, &units, 0);
+        const c = (try p.next(&s, Source.read)).?;
+        try t.expectEqual(macros, c.faults().len == 0);
+    }
 }
