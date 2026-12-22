@@ -305,6 +305,20 @@ pub fn Context(comptime Q: type) type {
             };
         }
 
+        /// Whether a cast to `t` leaves what it points at to the uses: `Box::new(f) as Box<_>` can still become a `Box<dyn Read>`.
+        fn leaves(c: *C, target: T) bool {
+            const to = c.table.shallow(target);
+            const inner = switch (c.ts.get(to)) {
+                .ref => |r| r.ty,
+                .adt => |x| for (c.ts.items(x.args)) |arg| {
+                    if (arg.sort == .ty) break arg.term();
+                } else return false,
+                else => return false,
+            };
+            const k = c.ts.get(c.table.shallow(inner));
+            return k == .infer and k.infer.kind == .general;
+        }
+
         fn castInto(c: *C, value: E, from: T, to: T) anyerror!T {
             return ops.coerce(c, value, from, to) catch |err| {
                 if (c.failure) |*f| if (f.code == .mismatched_types) {
@@ -572,13 +586,11 @@ pub fn Context(comptime Q: type) type {
                             .call, .method => !omitted.omitted(c.b, x.value),
                             else => false,
                         };
-                        const source = try c.hinted(x.value, if (own) null else target);
-                        // `b as Box<_>` can be the `Box<dyn Tr>` that a later use asks for.
-                        if (c.ts.flags(try c.table.resolve(target)).has_infer) {
-                            try c.late_casts.append(c.a, .{ .value = x.value, .source = source, .target = target });
-                            return target;
-                        }
-                        return castInto(c, x.value, source, target);
+                        const open = c.leaves(target);
+                        const source = try c.hinted(x.value, if (own or open) null else target);
+                        if (!open) return castInto(c, x.value, source, target);
+                        try c.late_casts.append(c.a, .{ .value = x.value, .source = source, .target = target });
+                        return target;
                     }
                     const source = try c.expr(x.value, null);
                     const right = c.ts.get(c.table.shallow(target));
