@@ -356,7 +356,7 @@ fn argument(ts: ty.Types, op: g.Operand) !u32 {
     return ts.get(op.constant.value.term).ct_int.w0;
 }
 
-fn typeName(queue: anytype, t: T) ![]const u8 {
+pub fn typeName(queue: anytype, t: T) ![]const u8 {
     var text: std.Io.Writer.Allocating = .init(queue.scratch);
     types.show.writePaths(&text.writer, queue.ts, queue.q, t) catch return error.OutOfMemory;
     return text.written();
