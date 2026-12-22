@@ -704,6 +704,13 @@ pub const SsaBuilder = struct {
         });
     }
 
+    pub fn trap(self: *SsaBuilder) !void {
+        self.flushPendingStores();
+        std.debug.assert(!self.blocks.items[self.current_block].terminated);
+        self.blocks.items[self.current_block].terminated = true;
+        _ = try self.emitBody(.{ .op = .trap, .ty = .void });
+    }
+
     pub fn ret(self: *SsaBuilder, val: ?ValueId) !void {
         self.flushPendingStores();
         std.debug.assert(!self.blocks.items[self.current_block].terminated);

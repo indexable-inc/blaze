@@ -14,7 +14,8 @@ const A = std.mem.Allocator;
 const List = std.ArrayList;
 const Label = struct { exit: g.Block, head: ?g.Block, dest: P, mark: usize };
 const unit: g.Operand = .{ .constant = .{ .ty = .unit, .value = .zero_sized } };
-const Facts = @import("facts.zig").Facts;
+const nominal = @import("facts.zig");
+const Facts = nominal.Facts;
 const adjust = @import("adjust.zig");
 const closures = @import("closure.zig");
 const Builder = struct {
@@ -304,20 +305,6 @@ const Builder = struct {
         try s.into(e, d);
         return s.read(t, d);
     }
-    fn fields(s: *Builder, r: hir.Range(E), receiver: ?E) !g.Range {
-        const at = std.math.cast(u32, s.operands.items.len) orelse return error.TooManyOperands;
-        const count = try std.math.add(u32, r.len, @intFromBool(receiver != null));
-        _ = try s.operands.addManyAsSlice(s.a, count);
-        if (receiver) |e| {
-            const v = try s.operand(e);
-            s.operands.items[at] = v;
-        }
-        for (s.h.list(r), at + @as(usize, @intFromBool(receiver != null))..) |e, i| {
-            const v = try s.operand(e);
-            s.operands.items[i] = v;
-        }
-        return .{ .start = at, .len = count };
-    }
     pub fn optional(s: *Builder, e: hir.Opt(E), d: P, o: O) anyerror!void {
         if (e.unwrap()) |v| return s.into(v, d);
         try s.assign(d, .{ .use = unit }, o);
@@ -339,12 +326,20 @@ const Builder = struct {
         if (adj.len != 0 and !(adj.len == 1 and adj[0].kind == .never_to_any)) return adjust.apply(s, e, d, adj);
         return s.rawValue(e, d);
     }
+    fn dispatch(s: *Builder, i: usize, d: P, args: g.Range) anyerror!void {
+        const item = s.t.resolution[i].item;
+        const ft = try s.ts.make(.{ .fn_def = .{ .def = item.def, .args = item.args } });
+        const next = try s.block();
+        s.finish(.{ .call = .{ .callee = .{ .constant = .{ .ty = ft, .value = .zero_sized } }, .args = args, .dest = d, .target = if (s.t.expr_ty[i] == T.never) null else next, .unwind = s.unwind(s.active.items.len) } }, s.h.expr_origins[i]);
+        s.start(next);
+    }
     pub fn rawValue(s: *Builder, e: E, d: P) anyerror!void {
         const i = @backingInt(e);
         const o = s.h.expr_origins[i];
         const t = s.t.expr_ty[i];
         const r = s.t.resolution[i];
         const mark = s.active.items.len;
+        if (s.facts.constructors.count() != 0 and try nominal.construct(s, i, d)) return;
         switch (s.h.exprs[i]) {
             .lit => |v| try s.assign(d, .{ .use = try s.literal(t, v) }, o),
             .path, .local, .field, .index => {
@@ -364,6 +359,7 @@ const Builder = struct {
                 try adjust.borrow(s, b, p, d, o);
             },
             .unary => |u| {
+                if (r == .item and u.op != .deref) return s.dispatch(i, d, try nominal.arguments(s, &.{u.value}));
                 if (r != .builtin) return error.GapOverloadedUnary;
                 switch (u.op) {
                     .deref => try s.assign(d, .{ .use = try s.read(t, try s.rawPlace(e)) }, o),
@@ -376,6 +372,7 @@ const Builder = struct {
                 }
             },
             .binary => |b| {
+                if (r == .item) return s.dispatch(i, d, try nominal.arguments(s, &.{ b.lhs, b.rhs }));
                 if (r != .builtin) return error.GapOverloadedBinary;
                 const lhs = try s.operand(b.lhs);
                 if (b.op == .and_ or b.op == .or_) {
@@ -409,6 +406,7 @@ const Builder = struct {
                 try s.assign(d, .{ .use = unit }, o);
             },
             .assign_op => |v| {
+                if (r == .item) return s.dispatch(i, d, try nominal.arguments(s, &.{ v.lhs, v.rhs }));
                 if (r != .builtin) return error.GapOverloadedAssignment;
                 const rhs = try s.operand(v.rhs);
                 const p = try s.place(v.lhs);
@@ -426,7 +424,7 @@ const Builder = struct {
                     .fn_def, .fn_ptr => try s.operand(v.callee),
                     else => return error.GapIndirectCall,
                 };
-                const args = try s.fields(v.args, if (captured) v.callee else null);
+                const args = try nominal.operands(s, v.args, if (captured) v.callee else null);
                 const next = try s.block();
                 s.finish(.{ .call = .{ .callee = callee, .args = args, .dest = d, .target = if (t == T.never) null else next, .unwind = s.unwind(s.active.items.len) } }, o);
                 s.start(next);
@@ -434,7 +432,7 @@ const Builder = struct {
             .array, .tuple => |v| {
                 if (t == T.unit) return s.assign(d, .{ .use = unit }, o);
                 const kind: g.Aggregate = if (s.ts.tag(t) == .array) .{ .array = s.ts.get(t).array.elem } else .tuple;
-                try s.assign(d, .{ .aggregate = .{ .kind = kind, .fields = try s.fields(v, null) } }, o);
+                try s.assign(d, .{ .aggregate = .{ .kind = kind, .fields = try nominal.operands(s, v, null) } }, o);
             },
             .match => try pattern.match(s, e, d),
             .if_ => try pattern.conditional(s, e, d),
@@ -530,11 +528,7 @@ const Builder = struct {
             .cast => |v| try adjust.cast(s, v.value, d, t, o),
             .method => |v| {
                 if (r != .item) return error.GapMethod;
-                const ft = try s.ts.make(.{ .fn_def = .{ .def = r.item.def, .args = r.item.args } });
-                const args = try s.fields(v.args, v.receiver);
-                const next = try s.block();
-                s.finish(.{ .call = .{ .callee = .{ .constant = .{ .ty = ft, .value = .zero_sized } }, .args = args, .dest = d, .target = if (t == T.never) null else next, .unwind = s.unwind(s.active.items.len) } }, o);
-                s.start(next);
+                try s.dispatch(i, d, try nominal.operands(s, v.args, v.receiver));
             },
             .struct_ => return error.GapStruct,
             .let_ => return error.GapLetChain,

@@ -126,6 +126,22 @@ fn store(b: anytype, data: h.Closure) Error!h.Node {
     return .{ .closure = c };
 }
 
+// Even ignored arguments move into the future. Destructure only after
+// entering its body, where the original bindings and drop scopes belong.
+pub fn asyncParameters(b: anytype, params: []P) Error!h.Range(h.Stmt) {
+    const start: u32 = @intCast(b.stmts.items.len);
+    for (params) |*p| {
+        const node = b.pats.items[@backingInt(p.*)];
+        if (node == .bind and !node.bind.mode.by_ref and node.bind.sub == .none) continue;
+        const i = b.pat_origins.items[@backingInt(p.*)].place.node;
+        const input = try b.addLocal(i, .empty, .param);
+        const init = try b.push(i, .{ .local = input });
+        try b.stmts.append(b.a, .{ .let = .{ .pat = p.*, .init = .of(init), .ty = .none, .else_ = .none } });
+        p.* = try b.pushPat(i, .{ .bind = .{ .local = input, .mode = .{}, .sub = .none } });
+    }
+    return .{ .start = start, .len = @intCast(b.stmts.items.len - start) };
+}
+
 pub fn coroutine(b: anytype, i: I, x: @FieldType(t.Node, "block")) Error!E {
     const kind: @FieldType(h.Closure, "kind") = switch (x.kind) {
         .async_, .async_move => .async_block,

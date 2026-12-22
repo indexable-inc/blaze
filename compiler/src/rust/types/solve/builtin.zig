@@ -52,7 +52,7 @@ pub fn evaluate(s: anytype, goal: Term) anyerror!?Result {
         .fn_ptr_trait => return check(k == .fn_ptr, goal),
         .copy, .clone => switch (k) {
             .prim => |v| return check(v != .str, goal),
-            .fn_ptr, .fn_def, .ptr => return yes,
+            .arbitrary_int, .fn_ptr, .fn_def, .ptr => return yes,
             .ref => |r| return check(r.mutability == .not, goal),
             .tuple, .array, .closure => return structural(s, tr, k),
             .infer => |v| return if (v.kind == .general) maybe else yes,
@@ -202,7 +202,7 @@ fn structural(s: anytype, tr: Def, k: ty.Kind) anyerror!?Result {
         },
         inline .ptr, .ref, .pattern => |p| return try s.require(tr, p.ty),
         inline .array, .slice => |a| return try s.require(tr, a.elem),
-        .prim, .fn_ptr, .fn_def, .err => return yes,
+        .prim, .arbitrary_int, .fn_ptr, .fn_def, .err => return yes,
         .infer => return maybe,
         .alias, .dynamic, .foreign, .param, .placeholder => return null,
         else => return error.InvalidAutoSelf,

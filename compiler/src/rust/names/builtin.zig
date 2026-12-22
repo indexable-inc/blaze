@@ -100,7 +100,7 @@ pub fn run(a: A, name: []const u8, v: tt.View, start: u32, end: u32, opts: Optio
             if (std.mem.findScalar(u8, path, 0) != null) return error.InvalidIncludePath;
             const file = opts.file orelse return error.MissingLocation;
             const read = opts.read orelse return error.MissingReader;
-            const abs = if (std.fs.path.isAbsolute(path)) path else try std.fs.path.join(a, &.{ std.fs.path.dirname(file) orelse ".", path });
+            const abs = try @import("modules.zig").join(a, std.fs.path.dirname(file) orelse "", path);
             const contents = try read(a, abs);
             if (key == .include) {
                 if (!std.unicode.utf8ValidateSlice(contents)) return error.InvalidUtf8;

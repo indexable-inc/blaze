@@ -29,7 +29,8 @@ Future agents inherit your tools, not your effort. Spend now so that they do not
 | `blaze know <path\|words>` | facts about an area |
 | `tools/land.sh "Title" body.md` | merge main in, gate, PR, merge |
 | `zig build ladder -- DIR --rung=R` (in `compiler/`) | score the new front end over real crates; clusters failures |
-| `export PATH=<checkout>/tools/bin:$PATH` | `zig` that runs at most four heavy builds on this Mac at a time (`HEAVY=n`); the rest wait |
+| `export PATH=<checkout>/tools/bin:$PATH` | `zig` that runs at most two heavy builds on this Mac at a time (`HEAVY=n`); the rest wait |
+| `tools/round.sh OUT` | one scoring round over all merged branches: every stage, library + top 300 (`ALL=1`: 5,000), regressions, blockers with places |
 | `tools/worker.sh BRIEF.md SLOT [rounds]` | Codex worker, resumed until its brief is done or blocked |
 | `tools/ci.sh [branch\|run\|job] [regex]` | CI state; clean log tail of each failed job, or lines matching regex |
 
@@ -49,7 +50,8 @@ Future agents inherit your tools, not your effort. Spend now so that they do not
 - Decide, act, say why. Best long-term design. Break our own APIs; move every caller in the same change.
 - Done = a real command uses it and the old path is deleted.
 - Bug → why did the design allow it? Fix there: type > lint/simulation > test > written rule.
-- Parallel: one owner per file, exact brief. Warm checkouts `/tmp/blaze-slot-1`..`6`: one worker each, own `.zig-cache`, new branch per job. Writers sharing a tree do not build or touch git; one person builds.
+- Parallel = rounds. Workers only write: each owns its files, reads the failure lists, fixes causes, runs `zig build check` and one filtered test, commits. One coordinator merges every branch, runs `tools/round.sh OUT` (build once, score everything once), lands, hands `OUT` back. Workers never score everything, run the gate or the full suite: N workers doing that is N times the CPU for one answer.
+- Warm checkouts `/tmp/blaze-slot-1`..`8`: one worker each, own `.zig-cache`. Merge at least hourly; branches that agree alone still break each other's tests.
 - One fix per branch. Land: `tools/land.sh "Title" body.md` (merge main in, full gate, PR, admin squash). Never push `main`.
 - Not yours → no `git stash`, no deleting unread.
 
@@ -59,7 +61,7 @@ Future agents inherit your tools, not your effort. Spend now so that they do not
 - Codegen or kernels: + `zig build test-bench`. OS, install, release: + ReleaseFast.
 - CI: every PR, macOS + Linux + Windows. Draft PR = how to test a system you lack. Diff failures against `main`.
 - Rust code: `blaze`, never `cargo`; `rustc` only as an oracle. Native `blaze check`: exit 0 = checked, exit 2 = some bodies skipped. [Focused runs](.agents/skills/blaze/SKILL.md#focus-a-run).
-- Mac: ≤3 heavy builds; 0 on battery (use CI). Never wait idle on a build.
+- Mac: ≤2 heavy builds; 0 on battery (use CI). Never wait idle on a build.
 
 ## Code
 

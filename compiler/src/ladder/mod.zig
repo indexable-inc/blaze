@@ -1,6 +1,9 @@
 //! Scores the front end, one rung at a time, over a directory of crates.
 //! Every file is measured alone, so one missing feature never hides another.
 //! zig build ladder -- DIR --rung=syntax [--all-files] [--failures] [--jobs=1]
+//! zig build ladder -- --score [--all] [--jobs=4]
+//! Compare the pinned sysroot and first 300 roots (all 5,000 with --all)
+//! with the last run of that size in ~/.blaze/ladder-{300,5000}.tsv.
 //! --failures adds path, one-based line and zero-based byte offset per failure.
 //! --all-files walks the entire tree instead of package src directories.
 //! Clusters are ranked by the crates that only they block.
@@ -16,7 +19,7 @@ const now = @import("../accel/platform.zig").now;
 const Allocator = std.mem.Allocator;
 const Io = std.Io;
 
-pub const Rung = enum { lex, syntax, graph, names, items, bodies, flow };
+pub const Rung = enum { lex, syntax, graph, names, items, bodies, flow, code, run };
 
 const File = struct { crate: u32, edition: Edition, path: []const u8 };
 
@@ -105,12 +108,21 @@ const Cluster = struct { kind: []const u8, files: u32 = 0, crates: u32 = 0, sole
 pub const Options = struct { rung: Rung = .syntax, top: usize = 25, failures: bool = false, all_files: bool = false, jobs: u32 = 0, oracle: bool = false, unlocked: bool = false, names_root: ?[]const u8 = null };
 
 pub fn command(a: Allocator, io: Io, args: []const []const u8, w: *Io.Writer) !u8 {
+    if (@import("code.zig").isWorker(args)) std.process.exit(try @import("code.zig").worker(a, args[1]));
     var opts: Options = .{};
     var roots: std.ArrayList([]const u8) = .empty;
     var fetch = false;
+    var score = false;
+    var all = false;
+    var explicit_rung = false;
     for (args) |arg| {
         if (std.mem.startsWith(u8, arg, "--rung=")) {
+            explicit_rung = true;
             opts.rung = std.meta.stringToEnum(Rung, arg["--rung=".len..]) orelse return error.UnknownRung;
+        } else if (std.mem.eql(u8, arg, "--score")) {
+            score = true;
+        } else if (std.mem.eql(u8, arg, "--all")) {
+            all = true;
         } else if (std.mem.eql(u8, arg, "--fetch")) {
             fetch = true;
         } else if (std.mem.startsWith(u8, arg, "--names-root=")) {
@@ -131,6 +143,11 @@ pub fn command(a: Allocator, io: Io, args: []const []const u8, w: *Io.Writer) !u
             return error.UnknownFlag;
         } else try roots.append(a, arg);
     }
+    if (score) {
+        if (fetch or explicit_rung or opts.oracle or opts.names_root != null or opts.all_files or roots.items.len != 0) return error.ScoreUsesPinnedInputs;
+        return @import("score.zig").run(a, io, if (all) 5000 else 300, if (opts.jobs == 0) 4 else opts.jobs, w);
+    }
+    if (all) return error.AllRequiresScore;
     if (fetch) {
         if (roots.items.len > 1) return error.ExpectedOneCorpus;
         const graph = @import("graph.zig");
@@ -143,10 +160,10 @@ pub fn command(a: Allocator, io: Io, args: []const []const u8, w: *Io.Writer) !u
 }
 
 pub fn run(a: Allocator, io: Io, roots: []const []const u8, opts: Options, w: *Io.Writer) !u8 {
+    if (opts.rung == .code or opts.rung == .run) return @import("code.zig").run(a, io, roots, opts, w);
     if (opts.rung == .bodies) return @import("bodies.zig").run(a, io, roots, opts, w);
     if (opts.rung == .flow) return @import("flow.zig").run(a, io, roots, opts, w);
     if (opts.rung == .names) return @import("names.zig").run(a, io, roots, opts.top, opts.names_root, opts.jobs, opts.unlocked, opts.failures, w);
-    if (opts.names_root != null) return error.UnknownFlag;
     if (opts.rung == .items) {
         if (opts.oracle) {
             if (roots.len != 1) return error.ExpectedOneCorpus;
@@ -156,6 +173,7 @@ pub fn run(a: Allocator, io: Io, roots: []const []const u8, opts: Options, w: *I
         const rust = @import("../rust/mod.zig");
         return @import("items.zig").run(rust.names, a, io, roots, opts, w);
     }
+    if (opts.names_root != null) return error.UnknownFlag;
     if (opts.rung == .graph) {
         if (roots.len != 1) return error.ExpectedOneCorpus;
         return @import("graph.zig").run(a, io, roots[0], opts.top, opts.oracle, opts.unlocked, w);
@@ -400,6 +418,7 @@ test "rust.body ladder counts functions and clusters repeated errors once per cr
     const a = arena.allocator();
     var out = Io.Writer.Allocating.init(a);
     const root = try tmp.dir.realPathFileAlloc(t.io, ".", a);
+    errdefer std.debug.print("{s}", .{out.written()});
     try t.expectEqual(1, try run(a, t.io, &.{root}, .{ .rung = .bodies, .jobs = 2 }, &out.writer));
     for ([_][]const u8{ "1/3 known functions checked", "1 sole, 1 crates, 2 failures: mismatched_types", "fn x() -> bool { 3u8 }" }) |needle| {
         try t.expect(std.mem.indexOf(u8, out.written(), needle) != null);
