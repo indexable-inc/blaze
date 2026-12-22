@@ -593,5 +593,6 @@ test {
 
 test {
     _ = @import("intrinsics_test.zig");
+    _ = @import("atomic_test.zig");
     _ = @import("../../codegen/elf64.zig");
 }

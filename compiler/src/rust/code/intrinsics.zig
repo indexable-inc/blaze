@@ -10,7 +10,8 @@ const eval = @import("eval.zig");
 const wide = @import("wide.zig");
 const floats = @import("floats.zig");
 
-pub const Op = enum { va_arg, widen_add_pairs, byte_sign_mask, rotate_left, rotate_right };
+pub const atomic = @import("atomic.zig");
+pub const Op = union(enum) { atomic: @import("atomic.zig").Spec, va_arg, widen_add_pairs, byte_sign_mask, rotate_left, rotate_right };
 pub const Table = std.AutoHashMapUnmanaged(Ty, Op);
 
 pub fn start(c: *C, plan: *const @import("abi.zig").Plan) !void {
@@ -80,6 +81,7 @@ fn rotation(result: Ty, x: Ty, n: Ty) !void {
 
 pub fn emit(c: *C, op: Op, dest: Slot, args: []const g.Operand) !void {
     switch (op) {
+        .atomic => |spec| try atomic.emit(c, spec, dest, args),
         .widen_add_pairs, .byte_sign_mask => try lanes(c, op, dest, args),
         .va_arg => {
             if (args.len != 0) return error.CallArity;
@@ -100,6 +102,7 @@ pub fn emit(c: *C, op: Op, dest: Slot, args: []const g.Operand) !void {
 
 pub fn evaluate(f: *eval.Frame, op: Op, dest: eval.Slot, args: []const g.Operand) !void {
     switch (op) {
+        .atomic => |spec| try atomic.evaluate(f, spec, dest, args),
         .widen_add_pairs, .byte_sign_mask => try evalLanes(f, op, dest, args),
         .va_arg => {
             if (args.len != 0) return error.CallArity;
