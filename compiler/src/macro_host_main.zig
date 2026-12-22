@@ -1,0 +1,27 @@
+//! The compiler's side of procedural macros, as a library that a compiled
+//! macro program opens inside its sandbox. See src/rust/host/README.md.
+const std = @import("std");
+const batch = @import("rust/host/batch.zig");
+const Entry = extern struct { client: @FieldType(batch.Registration, "entry"), attribute: u8 };
+
+export fn blaze_macro_serve(entries: [*]const Entry, count: usize, packet: [*]const u8, len: usize) callconv(.c) c_int {
+    serve(entries[0..count], packet[0..len]) catch |err| {
+        std.debug.print("macro {s}\n", .{@errorName(err)});
+        return 1;
+    };
+    return 0;
+}
+
+fn serve(entries: []const Entry, packet: []const u8) !void {
+    var arena = std.heap.ArenaAllocator.init(std.heap.c_allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const registry = try a.alloc(batch.Registration, entries.len);
+    for (registry, entries) |*r, e| r.* = .{ .entry = e.client, .attribute = e.attribute != 0 };
+    var rest: []const u8 = try batch.serve(a, registry, packet);
+    while (rest.len != 0) {
+        const n = std.c.write(1, rest.ptr, rest.len);
+        if (n <= 0) return error.WriteFailed;
+        rest = rest[@intCast(n)..];
+    }
+}
