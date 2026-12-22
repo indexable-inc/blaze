@@ -156,7 +156,8 @@ pub const Stored = struct {
     lens: [columns.len]u32,
     /// What the columns ask of the arguments. Null for a body that only one instance has, which asks the columns.
     questions: ?*const questions.Questions = null,
-    /// `bytes` are in the memory of `Database.passing`, and the instance frees them. They are empty from then on.
+    /// `bytes` are in the memory of `Database.passing`. The job of the instance frees them, see `Queue.prepare`, and
+    /// they are empty from then on. A record lane that makes the instance before does not: the program can still want its own.
     passed: bool = false,
     /// The file that has `bytes`, with numbers of its own. No image has one.
     from: ?*portable.Record = null,
@@ -238,11 +239,9 @@ pub const Stored = struct {
         };
     }
 
-    /// `body` for the one instance that has it.
-    pub fn take(s: *const Stored, a: A, passing: anytype) !g.Body {
-        const out = try s.body(a);
+    /// The job of the one instance is done, whoever made that instance and however often.
+    pub fn leave(s: *const Stored, passing: anytype) void {
         if (s.passed and passing.?.last()) s.free(passing.?.a);
-        return out;
     }
 
     /// With its constants.

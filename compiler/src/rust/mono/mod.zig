@@ -240,6 +240,8 @@ pub const Queue = struct {
     tupled: ids.Symbol,
     jobs: std.ArrayList(Job) = .empty,
     preparing: ?u32 = null,
+    /// The graph that the job being prepared made its instance of, here or in a lane.
+    opened: ?*const Stored = null,
     /// Functions of other images that code calls or points to. They have no job.
     foreign: std.ArrayList(Def) = .empty,
     ids: calls.Instances = .empty,
@@ -1096,6 +1098,9 @@ pub const Queue = struct {
     pub fn prepare(self: *Queue, i: usize) !void {
         self.preparing = @intCast(i);
         defer self.preparing = null;
+        self.opened = null;
+        // An instance has one job in a program, so nothing opens its graph after this. A lane's job is only a part of it.
+        defer if (self.asks == null) if (self.opened) |kept| kept.leave(self.q.db.passing);
         const fresh = try self.scratch.create(Job.Work);
         fresh.* = .{};
         self.jobs.items[i].work = fresh;
@@ -1134,7 +1139,9 @@ pub const Queue = struct {
         const g = g: {
             const f = self.ts.get(job.key).fn_def;
             self.edges = if (self.panic == .abort) .none else if (try self.quiet(job.key)) .end else .kept;
-            break :g try instancing.make(self, try self.named(job.key), f.args, job.depth);
+            const stored = try self.named(job.key);
+            self.opened = stored;
+            break :g try instancing.make(self, stored, f.args, job.depth);
         };
         if (self.edges != .none) try self.landings(g, job.depth);
         const assertions = try adapters.assertions(self, g, job.depth);

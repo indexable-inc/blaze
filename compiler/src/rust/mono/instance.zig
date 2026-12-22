@@ -64,7 +64,7 @@ pub fn make(queue: *Queue, stored: *const Stored, args: T, depth: u32) anyerror!
         // Only this instance has the body, so it is asked here and nothing of it is kept.
         const listed = try a.create(questions.Listed);
         asked = .{ .listed = listed };
-        g = try stored.take(a, queue.q.db.passing);
+        g = try stored.body(a);
         listed.* = try questions.list(a, queue.ts, queue.q, &g);
         ended = try ends(queue, asked, args);
         if (std.mem.findScalar(?T, ended, null) != null) {
