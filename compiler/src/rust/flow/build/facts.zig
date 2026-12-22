@@ -228,6 +228,12 @@ pub fn collect(a: std.mem.Allocator, ts: ty.Types, q: anytype, h: *const hir.Bod
         const slot = &facts.deref[@backingInt(mut)];
         if (slot.* == null) slot.* = try @import("adjust.zig").method(ts, q, mut);
     }
+    for (h.exprs, t.resolution) |node, res| {
+        if (node != .call or res != .item or q.kind(res.item.def) != .assoc_fn) continue;
+        const args = ts.items(res.item.args);
+        if (args.len != 2 or args[1].sort != .ty or ts.tag(args[1].term()) != .tuple) continue;
+        _ = try facts.classify(&solver, args[1].term(), 0);
+    }
     var indexed: std.AutoHashMapUnmanaged(ids.Def, void) = .empty;
     for (h.exprs, t.expr_ty, t.resolution) |node, value, res| {
         if (res != .item) continue;
@@ -333,6 +339,30 @@ pub fn arguments(s: anytype, exprs: []const hir.Expr) anyerror!g.Range {
 
 pub fn operands(s: anytype, r: hir.Range(hir.Expr), receiver: ?hir.Expr) anyerror!g.Range {
     return evaluate(s, s.h.list(r), receiver);
+}
+
+/// A closure takes its arguments as they are written. A method of the
+/// `Fn` family takes them in one tuple.
+pub fn indirect(s: anytype, callee: hir.Expr, args: hir.Range(hir.Expr), res: typed.Resolution, o: hir.Origin) anyerror!struct { g.Operand, g.Range } {
+    if (res != .item) return error.GapIndirectCall;
+    const item = res.item;
+    const ft = try s.ts.make(.{ .fn_def = .{ .def = item.def, .args = item.args } });
+    const method: g.Operand = .{ .constant = .{ .ty = ft, .value = .zero_sized } };
+    const receiver = s.ts.get(s.result(callee));
+    if (receiver == .closure or (receiver == .ref and s.ts.tag(receiver.ref.ty) == .closure))
+        return .{ method, try operands(s, args, callee) };
+    const at = std.math.cast(u32, s.operands.items.len) orelse return error.TooManyOperands;
+    _ = try s.operands.addManyAsSlice(s.a, 2);
+    const self = try s.operand(callee);
+    const input = s.ts.items(item.args)[1].term();
+    const value: g.Operand = if (input == ty.Ty.unit) .{ .constant = .{ .ty = .unit, .value = .zero_sized } } else blk: {
+        const fields = try operands(s, args, null);
+        const tuple = try s.temp(input, o);
+        try s.assign(tuple, .{ .aggregate = .{ .kind = .tuple, .fields = fields } }, o);
+        break :blk try s.read(input, tuple);
+    };
+    s.operands.items[at..][0..2].* = .{ self, value };
+    return .{ method, .{ .start = at, .len = 2 } };
 }
 
 fn evaluate(s: anytype, exprs: []const hir.Expr, receiver: ?hir.Expr) anyerror!g.Range {

@@ -240,6 +240,33 @@ test "rust.flow parameters copy through supertraits" {
     });
 }
 
+test "rust.flow callable parameters take one argument tuple" {
+    try sources(false, [_]struct { []const u8, u16 }{
+        .{ "fn f<F:FnOnce(i32)->i32>(g:F)->i32 {g(1)}", 0 },
+        .{ "fn f<F:FnOnce(i32)->i32>(g:F)->i32 {g(1)+g(2)}", 382 },
+        .{ "fn f<F:FnMut()->i32>(mut g:F)->i32 {g()+g()}", 0 },
+        .{ "fn f<F:FnMut()->i32>(g:F)->i32 {g()}", 596 },
+        .{ "fn f<F:FnMut(i32,i32)->i32>(g:&mut F)->i32 {g(1,2)+g(3,4)}", 0 },
+        .{ "fn f<F:Fn(i32)->i32>(g:&F)->i32 {g(g(1))}", 0 },
+        .{ "fn f<T,U,F:FnOnce(T)->U>(x:T,g:F)->U {g(x)}", 0 },
+        .{ "fn f<T,U,F:Fn(T)->U>(x:T,g:F)->(U,U) {(g(x),g(x))}", 382 },
+        .{ "fn f<F:FnMut(&i32)->i32>(mut g:F,mut x:i32)->i32 {let a=g(&x); x=a; g(&x)+x}", 0 },
+        .{ "fn f<F:Fn(&i32)->&i32>(g:F,mut x:i32)->i32 {let r=g(&x); let n=*r; x=2; n+x}", 0 },
+        .{ "fn f(y:i32)->i32 {let c=|x:i32| x+y; let r=&c; r(1)+r(2)}", 0 },
+        .{ "fn f<'a,T:P<'a>>(mut t:T,x:&'a i32) {t.put(x); t.put(x)} trait P<'a>{fn put(&mut self,x:&'a i32);}", 0 },
+        .{ "fn f<T:Q>(t:&mut T,x:i32) {t.put(&x)} trait Q{fn put(&mut self,x:&i32);}", 0 },
+        .{ "fn f<F:Fn(&mut i32)>(g:F,mut x:i32)->i32 {g(&mut x); x=2; g(&mut x); x}", 0 },
+    });
+    try sources(false, [_]struct { enum { refused }, []const u8, u16 }{
+        .{ .refused, "fn f<F:Fn(&i32)->&i32>(g:F,mut x:i32)->i32 {let r=g(&x); x=2; *r}", 506 },
+        .{ .refused, "fn f<'a,F:FnMut(&'a i32)>(mut g:F,x:i32) {g(&x)}", 597 },
+        .{ .refused, "fn f<'a,T:P<'a>>(mut t:T,x:i32) {t.put(&x)} trait P<'a>{fn put(&mut self,x:&'a i32);}", 597 },
+        .{ .refused, "fn f<'a,T:Q<V=&'a i32>>(mut t:T,x:i32) {t.put(&x)} trait Q{type V; fn put(&mut self,x:Self::V);}", 597 },
+        .{ .refused, "fn f<F:FnMut(&'static i32)>(mut g:F,x:i32) {g(&x)}", 597 },
+        .{ .refused, "fn f<F:Fn(&mut i32,&i32)>(g:F,mut x:i32) {g(&mut x,&x)}", 502 },
+    });
+}
+
 // A refused row is an error in rustc. Flow reports it or names a gap.
 test "rust.flow loans through calls, aggregates and stores" {
     try sources(false, [_]struct { []const u8, u16 }{
@@ -440,6 +467,11 @@ test "rust.flow typed bodies including 4711 continue and 4498 impl outlives" {
     });
 }
 
+const callables =
+    \\ #[lang="fn_once"] #[rustc_paren_sugar] trait FnOnce<A> {#[lang="fn_once_output"] type Output; fn call_once(self,a:A)->Self::Output;}
+    \\ #[lang="fn_mut"] #[rustc_paren_sugar] trait FnMut<A>:FnOnce<A> {fn call_mut(&mut self,a:A)->Self::Output;}
+    \\ #[lang="fn"] #[rustc_paren_sugar] trait Fn<A>:FnMut<A> {fn call(&self,a:A)->Self::Output;}
+;
 fn sources(comptime execute: bool, cases: anytype) !void {
     const rust = @import("../mod.zig");
     var arena = std.heap.ArenaAllocator.init(t.allocator);
@@ -452,7 +484,7 @@ fn sources(comptime execute: bool, cases: anytype) !void {
         const refused = @TypeOf(row[0]) != []const u8;
         const case = if (refused) .{ row[1], row[2] } else row;
         errdefer std.debug.print("source: {s}\n", .{case[0]});
-        Input.source = if (execute) case[0] else try std.mem.concat(a, u8, &.{ case[0], " #[lang=\"sized\"] trait S {} #[lang=\"copy\"] trait C {} #[lang=\"drop\"] trait D {} #[lang=\"add\"] trait A<R>{fn add(self,r:R)->i32;} impl A<i32> for &i32{fn add(self,r:i32)->i32{*self+r}}" });
+        Input.source = if (execute) case[0] else try std.mem.concat(a, u8, &.{ case[0], " #[lang=\"sized\"] trait S {} #[lang=\"copy\"] trait C {} #[lang=\"drop\"] trait D {} #[lang=\"add\"] trait A<R>{fn add(self,r:R)->i32;} impl A<i32> for &i32{fn add(self,r:i32)->i32{*self+r}}" ++ callables });
         const names = try rust.names.build(a, .{ .symbols = symbols, .id = @fromBackingInt(0), .name = "sample", .file = "flow.rs", .read = Input.read, .edition = .rust2024 });
         try t.expectEqual(0, names.faults().len);
         var db = try rust.items.Database(rust.names.Crate).init(a, symbols, ts.global, &.{&names}, &.{names.rows.len}, 1);

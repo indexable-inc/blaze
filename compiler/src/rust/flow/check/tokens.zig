@@ -5,6 +5,7 @@
 const std = @import("std");
 const ids = @import("../../ids.zig");
 const ty = @import("../../types/ty.zig");
+const fold = @import("../../types/fold.zig");
 const Shapes = @import("shapes.zig").Shapes;
 const T = ty.Term;
 
@@ -137,6 +138,15 @@ pub const Tokens = struct {
         return error.Undecided;
     }
 
+    /// The caller's own bound chose the trait's arguments, with lifetimes
+    /// that outlive its body.
+    pub fn pin(s: *Tokens, q: anytype, trait: ids.Def) !void {
+        for (s.ts.items(try q.identity(trait))[1..]) |arg| {
+            if (arg.sort == .const_) continue;
+            s.flow(try s.collect(arg.term(), 0), try s.bit(T.re_static));
+        }
+    }
+
     pub fn close(s: *Tokens) void {
         for (0..s.len) |i| s.edges[i] |= @as(u64, 1) << @intCast(i);
         for (0..s.len) |k| for (s.edges[0..s.len]) |*set| {
@@ -157,3 +167,25 @@ pub const Tokens = struct {
         return 0;
     }
 };
+
+/// Whether a bound on the body's owner names one of its lifetimes. Bodies
+/// erase lifetimes, so a call through the bound shows no sign of it.
+pub fn pinned(ts: ty.Types, q: anytype, owner: ids.Def) !bool {
+    var d = owner;
+    for (0..64) |_| {
+        switch (q.kind(d)) {
+            .fn_, .assoc_fn, .impl, .trait => for (try q.predicates(d)) |p| {
+                const args = switch (ts.get(p)) {
+                    .is_trait => |v| v.args,
+                    else => continue,
+                };
+                for (ts.items(args)[1..]) |arg| {
+                    if (try fold.eraseFree(ts, arg.term()) != arg.term()) return true;
+                }
+            },
+            else => {},
+        }
+        d = q.parent(d) orelse return false;
+    }
+    return error.Undecided;
+}

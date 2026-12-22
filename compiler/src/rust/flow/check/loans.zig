@@ -70,6 +70,7 @@ fn Analysis(comptime Q: type) type {
         /// The two-phase loan each local was created with.
         reserved: []u32 = &.{},
         current: u32 = 0,
+        pinned: ?bool = null,
 
         fn node(s: *S) !Node {
             try s.heads.append(s.a, none);
@@ -291,6 +292,12 @@ fn Analysis(comptime Q: type) type {
                     }
                     tk.args = s.ts.items(v.args);
                     try tk.bounds(s.q, v.def);
+                    if (s.q.parent(v.def)) |parent| {
+                        if (s.q.kind(parent) == .trait and s.ts.flags(tk.args[0].term()).has_param) {
+                            if (s.pinned == null) s.pinned = try tokens.pinned(s.ts, s.q, s.b.owner);
+                            if (s.pinned.?) try tk.pin(s.q, parent);
+                        }
+                    }
                     const sig = try s.q.signature(v.def);
                     tk.any = sig.is_async;
                     break :blk sig.sig;
@@ -326,7 +333,9 @@ fn Analysis(comptime Q: type) type {
                     const source = @field(from, side);
                     const reach = tk.reach(@field(parts[i], side));
                     const all = tk.any and @field(parts[i], side) != 0;
-                    if (reach & static != 0) try s.kept.append(s.a, source);
+                    // An associated type of arguments without loans has none.
+                    const fixed = plain and @field(parts[i], side) == 0 and s.ts.flags(terms[i].term()).has_alias;
+                    if (fixed or reach & static != 0) try s.kept.append(s.a, source);
                     if (returns) {
                         if (same) {
                             try s.include(source, @field(to, side));
