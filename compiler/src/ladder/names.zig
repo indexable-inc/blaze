@@ -588,7 +588,7 @@ const Batch = struct {
             lane.budget.?.begin(0);
             lane.empty();
             result.* = .{ .slot = slot };
-            const row = parts.overtime(lane.keep.allocator(), slot.at(), part.limit_ns / std.time.ns_per_s) catch |e| return part.fail(e);
+            const row = parts.overtime(lane.keep.allocator(), slot.at(), part.limit / 1_000_000_000) catch |e| return part.fail(e);
             result.rows.bad.append(lane.keep.allocator(), row) catch |e| return part.fail(e);
         }
         if (result.failed) |err| if (err == error.Unchanged) {

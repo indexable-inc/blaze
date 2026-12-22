@@ -192,12 +192,12 @@ fn elsewhere(a: A, io: Io, opts: Options, file: S, base: S, w: *Io.Writer, table
         }
         for (groups.keys(), groups.values()) |triple, names_here| {
             try w.print("{d} crates that have nothing for this system: {s}\n", .{ names_here.items.len, triple });
-            var workers: parts.Workers = try .init(a, io, opts.corpus, try std.fmt.allocPrint(a, "{s}.{s}", .{ file, triple }), opts.stage, opts.seconds, names_here.items.len, w);
+            var workers: parts.Workers = try .init(a, io, opts.corpus, try std.fmt.allocPrint(a, "{s}.{s}", .{ file, triple }), opts.stage, opts.limit, names_here.items.len, w);
             workers.target = triple;
             var part: ledger.Table = .initFill(.empty);
             // The library itself is scored for this machine.
             part.set(.sysroot, table.get(.sysroot));
-            parts.score(a, &workers, base, names_here.items, opts.jobs, opts.seconds, w, &part) catch |err| switch (err) {
+            parts.score(a, &workers, base, names_here.items, opts.jobs, opts.limit, w, &part) catch |err| switch (err) {
                 // The crates keep what they have here.
                 error.ScorerMadeNoProgress, error.ScorerFailed => try w.print("NOT SCORED on {s}: {t}\n", .{ triple, err }),
                 else => return err,
@@ -291,8 +291,8 @@ pub const Options = struct {
     output: ?S = null,
     /// The ledger that a partial score goes on from.
     since: ?S = null,
-    /// Processor time for one crate on all rungs.
-    seconds: u32 = 20,
+    /// G instructions for one crate on all rungs.
+    limit: u32 = 100,
 };
 
 pub fn run(a: A, io: Io, opts: Options, w: *Io.Writer) !u8 {
@@ -315,10 +315,10 @@ pub fn run(a: A, io: Io, opts: Options, w: *Io.Writer) !u8 {
     const dir = try std.fmt.allocPrint(a, "{s}.part", .{file});
     try w.print("Until the end, {s}/journal has the crates that are done; --plan, --slow, --rows and --since read it.\n", .{dir});
     try w.flush();
-    var workers: parts.Workers = try .init(a, io, corpus, dir, stage, opts.seconds, all.len, w);
+    var workers: parts.Workers = try .init(a, io, corpus, dir, stage, opts.limit, all.len, w);
     workers.target = opts.target;
     if (since) |*s| workers.unless = try choose(a, s, all, stage);
-    try parts.score(a, &workers, chosen[0].base, all, opts.jobs, opts.seconds, w, &report.table);
+    try parts.score(a, &workers, chosen[0].base, all, opts.jobs, opts.limit, w, &report.table);
     const wall = now() - start;
     if (report.table.getPtr(.corpus).count() != all.len) return error.IncompleteScore;
     // Asked about one system, a crate that is for others only is not whole.

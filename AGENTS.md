@@ -45,7 +45,7 @@ Future agents inherit your tools, not your effort. Spend now so that they do not
 | `tools/fast.sh ladder --score --rung=flow` | after an edit: borrow-check all 300 crates and list what got worse since the last such run; any rung but `code` |
 | `blaze-ladder --plan LEDGER` (`OUT/plan` of a round) | which causes to fix together, best first, for the most crates that compile whole; read it to pick work |
 | `blaze-ladder --slow LEDGER` (`OUT/slow`) | crates and functions with the most instructions, crates with the most memory |
-| `blaze-ladder --score [--since=OLD] [--seconds=20]` | a crate that crashes, takes longer or needs over 4 GB costs its own row; stopped early, `LEDGER.part/journal` reads as a ledger |
+| `blaze-ladder --score [--since=OLD] [--limit=100]` | a crate that crashes, needs more than 100 G instructions or 4 GB costs its own row; stopped early, `LEDGER.part/journal` reads as a ledger |
 | `blaze-ladder --rows LEDGER TEXT` | every row with TEXT in its reason, item, file or source line, with its crate |
 | `blaze-ladder --compare OLD NEW` (ledgers of two rounds) | every function that was ok and is not, by cause, with places and the command that reruns one |
 | `tools/zig-reach.sh [ROOT.zig..]` | Zig files no program or suite imports |
