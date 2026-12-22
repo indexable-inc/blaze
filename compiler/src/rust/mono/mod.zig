@@ -179,7 +179,7 @@ pub const Queue = struct {
     q: *DB.Worker,
     scratch: A,
     out: *Product,
-    c: ids.Symbol,
+    c: calls.Foreign,
     /// `extern "rust-call"`. Its last parameter is one tuple here, so it is Rust's own convention.
     tupled: ids.Symbol,
     jobs: std.ArrayList(Job) = .empty,
@@ -224,7 +224,7 @@ pub const Queue = struct {
         try local.init(a);
         const arena = try a.create(std.heap.ArenaAllocator);
         arena.* = .init(q.query_scratch orelse a);
-        queue.* = .{ .layout = .{ .arena = a, .types = q.types, .items = q }, .a = a, .scratch = arena.allocator(), .arena = arena, .q = q, .out = out, .c = try q.symbol("C"), .tupled = try q.symbol("rust-call"), .ts = .{ .global = q.types.global, .local = local }, .pool = .{ .allocator = a, .module = &out.module } };
+        queue.* = .{ .layout = .{ .arena = a, .types = q.types, .items = q }, .a = a, .scratch = arena.allocator(), .arena = arena, .q = q, .out = out, .c = try .init(q, .symbol), .tupled = try q.symbol("rust-call"), .ts = .{ .global = q.types.global, .local = local }, .pool = .{ .allocator = a, .module = &out.module } };
         queue.layout.normalizer = .{ .context = queue, .run = Queue.normal };
         q.evaluator = queue;
         return queue;
@@ -485,7 +485,7 @@ pub const Queue = struct {
         if (signature.is_async) return error.GapAsyncBody;
         const sig = try self.represent(signature.sig, f.args);
         const abi = self.ts.get(sig).sig.abi;
-        if (abi != .empty and abi != self.c) {
+        if (abi != .empty and !self.c.has(abi)) {
             if (!std.mem.eql(u8, q.text(abi), "llvm-intrinsic")) return error.GapAbi;
             self.out.fault = try std.fmt.allocPrint(self.a, "GapVendorIntrinsic {s}", .{try adapters.linkName(self.a, q, f.def)});
             return error.GapVendorIntrinsic;
@@ -493,24 +493,24 @@ pub const Queue = struct {
         var c_sig = sig;
         const symbol = if (self.dispatch.symbol(f.def)) |name| blk: {
             var s = self.ts.get(sig).sig;
-            s.abi = self.c;
+            s.abi = self.c.c;
             c_sig = try self.ts.make(.{ .sig = s });
             break :blk try self.out.module.internExternSym(self.a, name);
         } else if (foreign) blk: {
             const owner = q.parent(f.def) orelse return error.GapExternalSymbol;
             if (q.kind(owner) != .foreign_mod) return error.GapMethodDispatch;
-            if (abi != self.c) return error.GapForeignAbi;
+            if (!self.c.has(abi)) return error.GapForeignAbi;
             if (has(q, f.def, "link_ordinal")) return error.GapForeignName;
             break :blk try self.out.module.internExternSym(self.a, try adapters.importName(self.a, q, owner, f.def));
         } else null;
-        if (symbol != null and abi == self.c) {
+        if (symbol != null and self.c.has(abi)) {
             const id = std.math.cast(u32, self.foreign.items.len) orelse return error.TooManyInstances;
             try self.foreign.append(self.a, f.def);
             return self.ids.put(self.a, key, .{ .id = id, .symbol = symbol, .signature = sig });
         }
         const id = std.math.cast(u32, self.jobs.items.len) orelse return error.TooManyInstances;
         try self.ids.put(self.a, key, .{ .id = id, .signature = sig, .location = try adapters.tracked(q, f.def) });
-        try self.jobs.append(self.a, .{ .external = symbol, .foreign = c_sig, .key = key, .depth = depth, .c = abi == self.c, .forward = forward });
+        try self.jobs.append(self.a, .{ .external = symbol, .foreign = c_sig, .key = key, .depth = depth, .c = self.c.has(abi), .forward = forward });
         if (forward) |to| if (to) |provider| try self.demand(provider, depth + 1);
         self.out.chain = @max(self.out.chain, depth);
     }
@@ -774,7 +774,7 @@ pub const Queue = struct {
                 const key = try self.ts.make(.{ .fn_def = .{ .def = def, .args = T.no_args } });
                 try self.demand(key, depth + 1);
                 const instance = self.ids.get(key) orelse return error.GapFloatRoutine;
-                if (self.ts.get(instance.signature).sig.abi != self.c) return error.GapFloatRoutine;
+                if (!self.c.has(self.ts.get(instance.signature).sig.abi)) return error.GapFloatRoutine;
                 self.routines.put(routine, instance);
             } else {
                 // `core` comes before the crate that defines them. Its position in `foreign` is never read.
@@ -782,7 +782,7 @@ pub const Queue = struct {
                 self.routines.put(routine, .{
                     .id = std.math.maxInt(ssa.FnId),
                     .symbol = try self.out.module.internExternSym(self.a, name),
-                    .signature = try routine.type(self.ts, self.c, half),
+                    .signature = try routine.type(self.ts, self.c.c, half),
                 });
             }
         }
@@ -932,7 +932,7 @@ pub const Queue = struct {
             },
             else => return false,
         };
-        return self.ts.get(sig).sig.abi == self.c;
+        return self.c.holds(self.ts.get(sig).sig.abi);
     }
 
     /// Demands the function that tells the unwinder what a landing pad does.
@@ -1150,7 +1150,7 @@ pub fn fromDatabase(a: A, db: *DB, root: *const names.Crate, workers: ?*work.Wor
     if (measurement) |m| q.query_scratch = m.backing;
     const local = try a.create(tys.Types.Local);
     try local.init(a);
-    var queue: Queue = .{ .layout = .{ .arena = a, .types = q.types, .items = &q }, .a = a, .scratch = a, .q = &q, .out = out, .c = try root.intern("C"), .tupled = try root.intern("rust-call"), .ts = .{ .global = db.types.global, .local = local }, .pool = .{ .allocator = a, .module = &out.module }, .panic = try root.options.cfg.panic() };
+    var queue: Queue = .{ .layout = .{ .arena = a, .types = q.types, .items = &q }, .a = a, .scratch = a, .q = &q, .out = out, .c = try .init(root, .intern), .tupled = try root.intern("rust-call"), .ts = .{ .global = db.types.global, .local = local }, .pool = .{ .allocator = a, .module = &out.module }, .panic = try root.options.cfg.panic() };
     queue.layout.normalizer = .{ .context = &queue, .run = Queue.normal };
     q.evaluator = &queue;
     if (measurement) |m| if (m.from == .crate) {
@@ -1198,7 +1198,7 @@ pub fn fromDatabase(a: A, db: *DB, root: *const names.Crate, workers: ?*work.Wor
                 3 => params[0].term() == T.i32 and queue.ts.tag(params[1].term()) == .ptr,
                 else => false,
             };
-            if (sig.abi != queue.c or !has(&q, d, "no_mangle") or !plain or params[params.len - 1].term() != T.i32) return error.GapMainAbi;
+            if (!queue.c.has(sig.abi) or !has(&q, d, "no_mangle") or !plain or params[params.len - 1].term() != T.i32) return error.GapMainAbi;
             try queue.seed(d);
         } else {
             if (sig.abi != .empty or sig.flags.is_unsafe or params.len != 1) return error.InvalidMain;

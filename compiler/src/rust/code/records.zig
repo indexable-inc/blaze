@@ -294,7 +294,7 @@ pub fn check(comptime abi: lower.calls.Target, ts: ty.Types, target_address: usi
     body.blocks = blocks;
     blocks[0].terminator = .{ .call = .{ .callee = .{ .copy = .of(@fromBackingInt(1)) }, .args = .{ .start = 2, .len = n + 2 }, .dest = .of(@fromBackingInt(5)), .target = @fromBackingInt(1), .unwind = .unreachable_ } };
     var module: @import("../../ir/ssa/mod.zig").Module = .{};
-    const id = try module.addFunction(a, try lower.lowerWith(a, ts, &body, .{ .records = &table, .c_abi = symbol, .target = abi }));
+    const id = try module.addFunction(a, try lower.lowerWith(a, ts, &body, .{ .records = &table, .c_abi = .only(symbol), .target = abi }));
     var code = try native.publishAbi(a, &module, abi);
     defer code.deinit();
     const cc = comptime native.callerConvention(abi);
