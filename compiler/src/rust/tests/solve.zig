@@ -546,7 +546,7 @@ test "rust.body a macro in a body names an associated type of the function's par
     const macro = "macro_rules! m{($($t:tt)*)=>{$($t)*}} ";
     inline for (.{
         "fn f<A>()->usize where A:Ar{m!(size::<A::I>())}",
-        "struct V<A:Ar>(A); impl<A:Ar> V<A>{fn f()->usize{m!(size::<(A::I,<A::J as Ar>::I)>())}}",
+        "impl<A:Ar> V<A>{fn f()->usize{m!(size::<(A::I,<A::J as Ar>::I)>())}} struct V<A:Ar>(A);",
         "fn f<A:Ar>()->usize{m!(size::<<A as Ar>::J>())}",
     }) |text| try std.testing.expectEqual(null, try check(macro ++ text ++ defs));
 }
