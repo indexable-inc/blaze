@@ -208,6 +208,10 @@ test "rust.flow coroutine is Send when a projection in what it holds stands for 
         \\ trait Ar{type I;} impl<T> Ar for [T;8]{type I=T;} impl<T> Ar for [T;7]{type I=T;} struct Hs<X:Ar>(*const X); unsafe impl<X:Ar> Send for Hs<X> where X::I:Send{}
         \\ struct Hk<'a>(&'a u8); impl<'a> Hk<'a>{const L:usize=8;}
         \\ struct Hj<F:Ap<u8>>(*const F); unsafe impl<F:Ap<u8>> Send for Hj<F> where F::V:Az{} fn hj<F:Ap<u8>>(f:F)->Hj<F>{loop{}}
+        \\ struct Pa<A:It,B:It>(*const (A,B)); unsafe impl<A:It,B:It<V=A::V>> Send for Pa<A,B>{} struct Pw<'a>(&'a u8); impl<'a> It for Pw<'a>{type V=u8;}
+        \\ struct Pv<'a>(&'a u8); impl<'a> It for Pv<'a>{type V=R<<Pw<'a> as It>::V,u8>;} struct Pl<'a>(&'a u8); impl<'a> It for Pl<'a>{type V=&'a u8;}
+        \\ struct Hv<A:It>(R<A::V,u8>,*const A); unsafe impl<A:It> Send for Hv<A> where A::V:Send{} fn hv<A:It>(a:A)->Hv<A>{loop{}}
+        \\ fn op<'a>(x:&'a u8)->impl It<V=u8>{Pw(x)} struct Pq<'a>(&'a u8); impl<'a> It for Pq<'a>{type V=N;} fn on<'a>(x:&'a u8)->impl It<V=N>{Pq(x)}
     ;
     // What rustc 1.102 says of each, in edition 2024.
     try @import("../flow.zig").sources(false, [_]struct { []const u8, u16 }{
@@ -226,6 +230,10 @@ test "rust.flow coroutine is Send when a projection in what it holds stands for 
         .{ "fn f<'a>(z:&'a u8) {send(async move {let x=hj(|x:u8|{let y=z; N(x)}); tick().await; use_(x)})}" ++ tasks ++ kinds ++ items, 277 },
         .{ "fn f<'a>(z:&'a u8) {send(async move {let x=mk::<Hs<[&'a u8;Hk::L]>>(); tick().await; use_(x)})}" ++ tasks ++ kinds ++ items, 0 },
         .{ "fn f<'a>(z:&'a u8) {send(async move {let x=mk::<Hs<[N;Hk::L]>>(); tick().await; use_(x)})}" ++ tasks ++ kinds ++ items, 277 },
+        .{ "fn f<'a>(z:&'a u8) {send(async move {let x=mk::<Pa<Pw<'a>,Pw<'a>>>(); tick().await; use_(x)})}" ++ tasks ++ kinds ++ items, 0 },
+        .{ "fn f<'a>(z:&'a u8) {send(async move {let x=mk::<Pa<Pv<'a>,Pv<'a>>>(); tick().await; use_(x)})}" ++ tasks ++ kinds ++ items, 0 },
+        .{ "fn f<'a>(z:&'a u8) {send(async move {let x=hv(op(z)); tick().await; use_(x)})}" ++ tasks ++ kinds ++ items, 0 },
+        .{ "fn f<'a>(z:&'a u8) {send(async move {let x=hv(on(z)); tick().await; use_(x)})}" ++ tasks ++ kinds ++ items, 277 },
     });
     // The impl is only for an object that lives for ever, or the parameter has one lifetime. Nobody outside knows those of a local.
     try @import("../flow.zig").sources(false, [_]struct { void, []const u8, u16 }{
@@ -233,6 +241,7 @@ test "rust.flow coroutine is Send when a projection in what it holds stands for 
         .{ {}, "fn f() {send(async {let x=mk::<Hd<Bx<dyn Az>>>(); tick().await; use_(x)})}" ++ tasks ++ kinds ++ items, 1 },
         .{ {}, "fn f<'a>(z:&'a u8) {send(async move {let x=hf::<&'static u8,_>(st); tick().await; use_(x)})}" ++ tasks ++ kinds ++ items, 1 },
         .{ {}, "fn f<'a>(z:&'a u8) {send(async move {let x=hf::<&'a u8,_>(|x:&'a u8|1u8); tick().await; use_(x)})}" ++ tasks ++ kinds ++ items, 1 },
+        .{ {}, "fn f<'a>(z:&'a u8) {send(async move {let x=mk::<Pa<Pl<'a>,Pl<'a>>>(); tick().await; use_(x)})}" ++ tasks ++ kinds ++ items, 1 },
     });
 }
 

@@ -194,7 +194,12 @@ pub fn Auto(comptime Q: type) type {
                 // A parameter that only the value fixes takes whatever lifetimes the value has.
                 .is_projection => |v| {
                     _ = try seen.visit(v.term.term());
-                    if (v.regions != 0 or seen.sensitive and outlives.mentions(s.ts, try fold.subst(s.ts, p, args))) return .refused;
+                    if (v.regions != 0) return .refused;
+                    if (!seen.sensitive or !outlives.mentions(s.ts, try fold.subst(s.ts, p, args))) continue;
+                    // The solver found it equal up to lifetimes, so one side without any is enough.
+                    var worth: Worth = .{ .s = s, .depth = depth };
+                    const term = try worth.visit(try fold.erase(s.ts, try fold.subst(s.ts, v.term.term(), args)));
+                    if (worth.unknown or outlives.mentions(s.ts, term)) return .refused;
                 },
                 .const_has_type => {},
                 // A type without lifetimes outlives all of them.
@@ -256,6 +261,16 @@ pub fn Auto(comptime Q: type) type {
                     if (x.def == v.def and x.args == args) return x.term.term();
                 };
             }
+            if (s.ts.tag(self) == .alias) {
+                const x = s.ts.get(self).alias;
+                const args = try solve.concat(s.ts, s.ts.items(header), own);
+                // What the item declares holds for all of its arguments.
+                if (x.kind == .projection or x.kind == .opaque_) for (try s.q.itemBounds(x.def)) |p| if (s.ts.tag(p) == .is_projection) {
+                    if (s.ts.get(p).is_projection.def != v.def or s.ts.get(p).is_projection.regions != 0) continue;
+                    const b = s.ts.get(try fold.erase(s.ts, try fold.subst(s.ts, p, try query.front(s.q, s.ts, x.def, x.args)))).is_projection;
+                    if (b.args == args) return b.term.term();
+                };
+            }
             const inst = switch (try s.chosen(parent, header, depth)) {
                 .impl => |x| x,
                 .refused => return null,
@@ -292,6 +307,22 @@ pub fn Auto(comptime Q: type) type {
             }
             return try s.ts.list(args);
         }
+        /// Every projection in a term replaced by what it stands for whatever the lifetimes are.
+        const Worth = struct {
+            s: S,
+            depth: usize,
+            unknown: bool = false,
+            pub fn visit(w: *Worth, t: T) anyerror!T {
+                if (w.unknown or !w.s.ts.flags(t).has_alias) return t;
+                const k = w.s.ts.get(t);
+                if (k != .alias or k.alias.kind != .projection) return fold.mapChildren(w.s.ts, t, w);
+                w.depth += 1;
+                defer w.depth -= 1;
+                if (w.depth < 64) if (try w.s.value(k.alias, w.depth)) |v| return w.visit(v);
+                w.unknown = true;
+                return t;
+            }
+        };
         const Valued = struct {
             q: Q,
             ts: ty.Types,
