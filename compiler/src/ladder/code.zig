@@ -123,7 +123,6 @@ pub fn run(a: A, io: Io, roots: []const S, opts: ladder.Options, w: *Io.Writer) 
     const start = now();
     const meter = @import("../fast/meter.zig").Meter.start(.process);
     var lib = try library.Library.load(a, std.heap.smp_allocator, io, .{}, lease.pool);
-    defer @import("../project/commands.zig").keep(&lib, w);
     const loaded = now() - start;
     var batch: Batch = .{
         .io = io,
