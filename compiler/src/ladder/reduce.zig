@@ -818,7 +818,6 @@ fn run(io: Io, root: S, item: S, opts: Options, w: *Io.Writer) !u8 {
     const lanes = try a.alloc(Lane, if (lease) |l| l.pool.threadCount() else 1);
     for (lanes) |*l| l.* = .{ .arena = .init(std.heap.smp_allocator) };
     defer for (lanes) |*l| l.arena.deinit();
-    const found = try std.process.run(a, io, .{ .argv = &.{ "rustc", "--print", "sysroot" }, .stdout_limit = .limited(4096), .stderr_limit = .limited(4096) });
     const dir = try std.fmt.allocPrint(a, "/tmp/blaze-reduce-{d}", .{@import("../store/gc.zig").processId()});
     try Io.Dir.cwd().createDirPath(io, dir);
     defer Io.Dir.cwd().deleteTree(io, dir) catch {};
@@ -826,7 +825,7 @@ fn run(io: Io, root: S, item: S, opts: Options, w: *Io.Writer) !u8 {
         .a = a,
         .io = io,
         .lib = lib,
-        .rustc = try std.fs.path.join(a, &.{ std.mem.trim(u8, found.stdout, "\n"), "bin", "rustc" }),
+        .rustc = try std.fs.path.join(a, &.{ try @import("oracle.zig").toolchain(a, io), "bin", "rustc" }),
         .dir = dir,
         .edition = .rust2024,
         .cfg = .{},

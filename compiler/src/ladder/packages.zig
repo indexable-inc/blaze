@@ -281,11 +281,7 @@ fn together(a: A, io: Io, lib: *Library, oracles: rustc.Oracles, programs: []con
         const main = try join(a, &.{ app, "src", "main.rs" });
         try cwd.writeFile(io, .{ .sub_path = main, .data = (try joined(a, fresh.items)).main });
         defer cwd.writeFile(io, .{ .sub_path = main, .data = text.main }) catch |err| std.debug.panic("restore {s}: {t}", .{ main, err });
-        var reads: std.ArrayList(S) = .empty;
-        for (units) |u| try reads.append(a, u.package.dir);
-        for (made.plan.?.scripts) |script| if (script) |done| try reads.append(a, done.out_dir);
-        for (reads.items) |*dir| dir.* = try cwd.realPathFileAlloc(io, dir.*, a);
-        const oracle: rustc.Confined = try .init(a, io, top, reads.items);
+        const oracle: rustc.Confined = try .of(a, io, top, made.plan.?);
         for (theirs.commands, wanted) |argv, yes| if (yes and argv.len != 0) try oracle.build(a, io, argv);
     }
     const compared = now();
@@ -372,7 +368,8 @@ pub fn seconds(ns: u64) f64 {
 fn verdict(a: A, io: Io, plan: Plan, top: S, app: S, panic: Panic) !S {
     const theirs = link(a, plan, top, app, panic) catch |err| return @errorName(err);
     try Io.Dir.cwd().createDir(io, try join(a, &.{ top, "rustc" }), .default_dir);
-    for (theirs.commands) |argv| if (argv.len != 0) if (try rustc.refusal(a, io, argv)) |text| return text;
+    const oracle: rustc.Confined = try .of(a, io, top, plan);
+    for (theirs.commands) |argv| if (argv.len != 0) if (try oracle.refusal(a, io, argv)) |text| return text;
     return "builds it";
 }
 
@@ -388,14 +385,20 @@ pub fn link(a: A, plan: Plan, top: S, app: S, panic: Panic) !struct { commands: 
     var shared: []const S = &.{};
     const programs = try a.alloc(S, plan.units.len);
     @memset(programs, "");
-    for (plan.units, argvs, libs, programs) |given, *argv, *built, *made| {
+    for (plan.units, argvs, libs, programs, 0..) |given, *argv, *built, *made, i| {
         // Build scripts ran confined before, and only their stored output is used.
         if (given.target.kind == .build) continue;
-        const u = if (given.build_script) |script| try (plan.scripts[script] orelse return error.MissingBuildScriptOutput).apply(a, given) else given;
+        if (plan.missingOutput(i)) return error.MissingBuildScriptOutput;
+        const u = if (given.build_script) |script| try plan.scripts[script].?.apply(a, given) else given;
         const program = u.target.kind == .bin or u.harness;
         const macro = u.target.kind == .proc_macro and !u.harness;
         // A macro and what it needs run in rustc. The program can need the same crate with other features.
-        const form: S, const version = if (u.host) .{ if (macro) "proc-macro" else "rlib", try std.fmt.allocPrint(a, "{s}-host", .{u.package.version}) } else .{ if (program) "bin" else "rlib", if (u.harness) try std.fmt.allocPrint(a, "{s}-{t}-tests", .{ u.package.version, u.target.kind }) else u.package.version };
+        const form: S, const plain = if (u.host) .{ if (macro) "proc-macro" else "rlib", try std.fmt.allocPrint(a, "{s}-host", .{u.package.version}) } else .{ if (program) "bin" else "rlib", if (u.harness) try std.fmt.allocPrint(a, "{s}-{t}-tests", .{ u.package.version, u.target.kind }) else u.package.version };
+        // The package under test can stand beside its published copy.
+        const again = for (plan.units[0..i]) |x| {
+            if (!u.harness and !x.harness and x.host == u.host and x.target.kind == u.target.kind and std.mem.eql(u8, x.crate_name, u.crate_name) and std.mem.eql(u8, x.package.version, u.package.version)) break true;
+        } else false;
+        const version = if (again) try std.fmt.allocPrint(a, "{s}-{d}", .{ plain, i }) else plain;
         const out = try join(a, &.{ path, if (u.harness) try std.fmt.allocPrint(a, "{s}-{t}-tests", .{ u.crate_name, u.target.kind }) else if (program) "app" else try std.fmt.allocPrint(a, "lib{s}-{s}.{s}", .{ u.crate_name, version, if (macro) "dylib" else "rlib" }) });
         var args: std.ArrayList(S) = .empty;
         try args.appendSlice(a, &.{ "--cap-lints=allow", if (u.harness) "--test" else try std.fmt.allocPrint(a, "--crate-type={s}", .{form}), "--crate-name", u.crate_name, "--edition", @tagName(u.edition)["rust".len..], u.root, "-o", out, "-L", path });

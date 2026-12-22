@@ -125,6 +125,7 @@ pub const Dispatch = struct {
         while (n != 0) {
             n -= 1;
             const crate = q.db.crates[n];
+            if (!queue.holds(crate)) continue;
             const runtime = try panicRuntime(q, crate, queue.panic);
             for (crate.langItems()) |item| {
                 const parent = crate.column(item.def, .parent);
@@ -166,6 +167,8 @@ pub const Dispatch = struct {
             .name = try q.symbol(try linkName(q, d)),
             .kind = if (has(q, d, .rustc_std_internal_symbol)) .internal else .exported,
         }) orelse return null;
+        // The crate can belong to another program.
+        if (queue.root == null) queue.outside = true;
         if (found.def == Def.none) return error.DuplicateInternalSymbol;
         return if (q.kind(found.def) == .static) found.def else error.GapInternalSymbolAbi;
     }
@@ -240,7 +243,7 @@ pub const Dispatch = struct {
     pub fn intrinsic(self: *Dispatch, queue: anytype, key: T) !bool {
         const found = try self.rule(queue, .{ .constant = .{ .ty = key, .value = .zero_sized } }) orelse return false;
         if (found == .symbol) return false;
-        if (try intrinsics.machine(queue, found, key)) |op| try self.intrinsics.bind(queue.a, key, op);
+        if (try intrinsics.machine(queue, found, key, null)) |op| try self.intrinsics.bind(queue.a, key, op);
         return true;
     }
 
@@ -439,8 +442,10 @@ pub fn boundsCheck(queue: anytype, depth: u32) !T {
     if (queue.ids.contains(key)) return key;
     const target = queue.ids.get(item).?;
     const n = std.math.cast(u32, queue.jobs.items.len) orelse return error.TooManyInstances;
-    try queue.ids.put(queue.a, key, .{ .id = n, .signature = target.signature, .location = target.location });
-    try queue.append(.{ .key = key, .depth = depth + 1, .bounds = target.id });
+    try queue.ids.put(queue.a, key, .{ .id = n, .signature = target.signature, .how = .located(target.location()) });
+    const made = try queue.a.create(@import("mod.zig").Job.Made);
+    made.* = .{ .bounds = target.id };
+    try queue.append(.{ .key = key, .depth = depth + 1, .made = made });
     return key;
 }
 
@@ -472,7 +477,7 @@ pub fn forward(a: std.mem.Allocator, ts: ty.Types, declared: ty.Sig, target: ?co
         return b.finish();
     };
     const inner = try registers(a, ts, to.signature, opts);
-    if (to.location or !std.mem.eql(ssa.IrType, outer.params, inner.params) or outer.result != inner.result) return error.GapInternalSymbolAbi;
+    if (to.location() or !std.mem.eql(ssa.IrType, outer.params, inner.params) or outer.result != inner.result) return error.GapInternalSymbolAbi;
     var args: [ssa.MAX_PARAMS]ssa.ValueId = undefined;
     for (args[0..outer.params.len], 0..) |*arg, i| arg.* = try b.param(@intCast(i));
     const value = try b.invoke(.{ .direct = to.id }, inner, args[0..outer.params.len]);

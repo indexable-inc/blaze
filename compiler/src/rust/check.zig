@@ -73,10 +73,24 @@ pub const Report = struct {
     }
 };
 
+/// `nodes` are counted when the graph is not kept.
 pub const Cost = struct { body_ns: u64 = 0, body_instructions: u64 = 0, flow_ns: u64 = 0, flow_instructions: u64 = 0, nodes: usize = 0, typed: bool = false };
 pub const Outcome = union(enum) { ok, typed: bodies.stored.Checked.Fault, flow: flows.Fault };
 
-pub const Depth = enum { types, flow };
+/// `graph` keeps the proof of `flow` for the code that follows, which would do all of it again.
+pub const Depth = enum {
+    types,
+    flow,
+    graph,
+
+    /// Whether `body` reads the stored body itself: see `Reader` in `body/stored.zig`.
+    pub fn opens(d: Depth) bool {
+        return switch (d) {
+            .types, .graph => false,
+            .flow => true,
+        };
+    }
+};
 
 /// One function, constant or static, from its tree to moves and borrows. `a` holds only scratch and the answer.
 pub fn body(a: A, ts: ty.Types, q: *Database.Worker, cache: *flows.Cache, d: Def, depth: Depth, cost: *Cost) !Outcome {
@@ -92,15 +106,14 @@ pub fn body(a: A, ts: ty.Types, q: *Database.Worker, cache: *flows.Cache, d: Def
         // Cheap when something else needed this body first.
         break :blk try bodies.stored.checked(q, d);
     };
-    const checked = switch (found.*) {
-        .body => |*b| try b.open(a),
+    const kept = switch (found.*) {
+        .body => |*b| b,
         .fault => |f| return .{ .typed = f },
         .refused => |r| {
             try r.recall(q, prior);
             return r.err;
         },
     };
-    const t = &checked.t;
     cost.typed = true;
     if (depth == .types) return .ok;
     const flowed = now();
@@ -109,6 +122,21 @@ pub fn body(a: A, ts: ty.Types, q: *Database.Worker, cache: *flows.Cache, d: Def
         cost.flow_ns += now() - flowed;
         cost.flow_instructions += flow_meter.spent();
     }
+    if (depth == .graph) {
+        const before = q.faults.items.len;
+        switch ((try flows.stored.graph(q, d, false)).*) {
+            .family => {},
+            .fault => |f| return .{ .flow = f },
+            .refused => |r| {
+                try r.recall(q, before);
+                return r.err;
+            },
+        }
+        return .ok;
+    }
+    std.debug.assert(depth.opens());
+    const checked = try kept.take(a, q.db, .judge);
+    const t = &checked.t;
     const output = switch (q.kind(d)) {
         .fn_, .assoc_fn => blk: {
             const args = ts.items(ts.get((try q.signature(d)).sig).sig.tys);
@@ -126,7 +154,7 @@ pub fn body(a: A, ts: ty.Types, q: *Database.Worker, cache: *flows.Cache, d: Def
 }
 
 /// The rules between definitions, once every definition has an answer.
-pub const rules = .{ items.check.orphan, items.check.coherence, items.check.wellFormed };
+pub const rules = .{ items.check.orphan, items.check.coherence, items.check.wellFormed, items.check.runnable };
 
 pub fn hasBody(root: *const Crate, d: Def, kind: defs.Kind) bool {
     const p = root.column(d, .place);
@@ -156,6 +184,7 @@ const Lane = struct {
     local: ty.Types.Local = undefined,
     ts: ty.Types = undefined,
     cache: flows.Cache = .{},
+    depth: Depth,
     faults: std.ArrayList(Fault) = .empty,
     checked: usize = 0,
     typed_ns: u64 = 0,
@@ -200,7 +229,7 @@ const Lane = struct {
             l.typed_ns += cost.body_ns;
             l.flow_ns += cost.flow_ns;
         }
-        switch (try check.body(l.scratch.allocator(), l.ts, &l.q, &l.cache, d, .flow, &cost)) {
+        switch (try check.body(l.scratch.allocator(), l.ts, &l.q, &l.cache, d, l.depth, &cost)) {
             .ok => l.checked += 1,
             .typed => |f| try l.faults.append(l.keep, .{
                 .cause = .{ .typed = f.code },
@@ -222,6 +251,22 @@ const Lane = struct {
     }
 };
 const check = @This();
+
+/// Called now and then while bodies are checked. No question runs then, and of each crate with a checked body, all are.
+pub const Pause = struct {
+    of: *anyopaque,
+    call: *const fn (*anyopaque) void,
+
+    /// The lanes wait for each other at a pause, which costs little beside this many bodies.
+    const bodies_between = 2048;
+
+    /// Where the crate ends in which the next pause is due. `defs` go crate by crate.
+    fn after(defs_: []const Def, start: usize) usize {
+        var end = @min(defs_.len, start + bodies_between);
+        while (end < defs_.len and defs_[end].crate == defs_[end - 1].crate) end += 1;
+        return end;
+    }
+};
 
 const Shared = struct {
     db: *Database,
@@ -261,14 +306,14 @@ const Shared = struct {
 /// Every fault of `roots`, which are in build order. The library below them is not checked.
 /// A crate with a name that does not resolve is not checked further, nor is one that uses it: what
 /// followed would only repeat it.
-/// With `past`, only what reads something that changed since the last check is asked again. The report is the same.
-pub fn program(a: A, backing: A, db: *Database, roots: []const Root, team: Team, past: ?*reuse.Past) !Report {
-    return either(a, backing, db, roots, team, past, null);
+/// `depth` is `.graph` when code is made next. With `past`, only what reads something that changed since the last check is asked again. The report is the same.
+pub fn program(a: A, backing: A, db: *Database, roots: []const Root, team: Team, past: ?*reuse.Past, depth: Depth, pause: ?Pause) !Report {
+    return either(a, backing, db, roots, team, past, null, depth, pause);
 }
 
 /// The same report for a program that found nothing wrong before an edit of bodies.
-pub fn edited(a: A, backing: A, db: *Database, roots: []const Root, team: Team, edit: reuse.Edit) !Report {
-    return either(a, backing, db, roots, team, null, edit);
+pub fn edited(a: A, backing: A, db: *Database, roots: []const Root, team: Team, edit: reuse.Edit, depth: Depth) !Report {
+    return either(a, backing, db, roots, team, null, edit, depth, null);
 }
 
 /// What a check of `db` that found nothing leaves to `edited`, and `report` is what it said. Null when it did not compare
@@ -294,7 +339,7 @@ pub fn base(a: A, backing: A, db: *const Database, past: *const reuse.Past, repo
     return out;
 }
 
-fn either(a: A, backing: A, db: *Database, roots: []const Root, team: Team, past: ?*reuse.Past, edit: ?reuse.Edit) !Report {
+fn either(a: A, backing: A, db: *Database, roots: []const Root, team: Team, past: ?*reuse.Past, edit: ?reuse.Edit, depth: Depth, pause: ?Pause) !Report {
     var out: std.ArrayList(Fault) = .empty;
     const states = try a.alloc(struct { root: bool = false, whole: bool = true, open: bool = true, lost: bool = false }, db.crates.len);
     @memset(states, .{});
@@ -391,7 +436,7 @@ fn either(a: A, backing: A, db: *Database, roots: []const Root, team: Team, past
         // Lanes allocate at the same time, so each has an arena of its own in the session's.
         const keep = try a.create(std.heap.ArenaAllocator);
         keep.* = .init(a);
-        l.* = .{ .q = db.worker(keep.allocator(), @intCast(i)), .keep = keep.allocator(), .scratch = .init(backing) };
+        l.* = .{ .q = db.worker(keep.allocator(), @intCast(i)), .keep = keep.allocator(), .scratch = .init(backing), .depth = depth };
         l.q.query_scratch = backing;
         if (keeping) {
             l.reads = .{ .a = l.keep, .offsets = db.offsets, .below = if (db.base) |b| b.definitions.len else 0, .width = reuse.width };
@@ -456,7 +501,16 @@ fn either(a: A, backing: A, db: *Database, roots: []const Root, team: Team, past
             if (wide) l.cache.wide = try .create(a);
             if (keeping) l.cache.sources = try .create(a, if (wide) .wide else .small);
         };
-        if (ask != .rule or db.indexed) team.each(shared.defs.len, &shared, func);
+        const whole = shared.defs;
+        defer shared.defs = whole;
+        var start: usize = 0;
+        while (start != whole.len and (ask != .rule or db.indexed)) {
+            const end = if (ask == .body and pause != null) Pause.after(whole, start) else whole.len;
+            shared.defs = whole[start..end];
+            team.each(shared.defs.len, &shared, func);
+            start = end;
+            if (start != whole.len) pause.?.call(pause.?.of);
+        }
     }
     if (kept) |*k| {
         const all_reads = try a.alloc(*const reads.Reads, lanes.len);
@@ -554,4 +608,19 @@ fn flowCodes(a: A, code: @import("flow/fault.zig").Code) A.Error![]const u16 {
         .lifetime => &.{ lifetime, 521, 621, 700, 310, 309 },
         else => a.dupe(u16, &.{@backingInt(code)}),
     };
+}
+
+test "rust.check a check pauses only where a crate ends" {
+    const t = std.testing;
+    var defs_: [3 * Pause.bodies_between]Def = undefined;
+    // The first ends early, the second goes past the place where a pause is due, and the last two are small.
+    const ends = [_]usize{ 5, Pause.bodies_between + 9, Pause.bodies_between + 12, defs_.len };
+    var crate: u32 = 0;
+    for (&defs_, 0..) |*d, i| {
+        crate += @intFromBool(i == ends[crate]);
+        d.* = try .init(@fromBackingInt(crate), @intCast(i));
+    }
+    try t.expectEqual(ends[1], Pause.after(&defs_, 0));
+    try t.expectEqual(ends[3], Pause.after(&defs_, ends[1]));
+    try t.expectEqual(3, Pause.after(defs_[0..3], 0));
 }

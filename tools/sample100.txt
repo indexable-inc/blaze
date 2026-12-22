@@ -1,4 +1,4 @@
-# 100 crates over the whole range of cost: every 50th crate of a full score, by its instructions. tools/join-check.sh scores them.
+# 100 crates over the whole range of cost: every 50th crate of a full score, by its instructions. `dev join-check` scores them.
 aws-sdk-lambda-1.167.0
 malachite-q-0.15.0
 agent-client-protocol-schema-1.26.0

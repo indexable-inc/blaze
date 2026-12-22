@@ -356,7 +356,8 @@ main with all the others, so:
 
 Commit the work on a branch, write the pull request's text to a file, and run
 
-    tools/land.sh "What the change does" body.md
+    export PATH=$PWD/tools/bin:$PATH      # `zig build dev` in compiler/ builds the tools there
+    dev land "What the change does" body.md
 
 It rebases onto main, runs the compiler's gate when `compiler/` changed, pushes, opens the pull
 request and squash-merges it. It stops at the first failure.

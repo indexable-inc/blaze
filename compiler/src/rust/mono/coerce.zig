@@ -19,12 +19,10 @@ pub fn structs(queue: anytype, r: *Rewrite, depth: u32) !void {
         block.statements = .{ .start = @intCast(r.statements.items.len), .len = 0 };
         for (range.start..range.start + range.len) |i| {
             const stmt = r.statements.items[i];
-            const from = r.statements.items.len;
             if (cast(r.ts, stmt)) |c| {
                 const value = try r.home(block, c.value);
                 try fields(queue, r, block, stmt.assign.place, c.ty, value, try r.typeOf(.{ .move = value }), depth);
             } else try r.push(block, stmt);
-            @memset(r.origins.items[from..], r.origins.items[i]);
         }
     }
 }

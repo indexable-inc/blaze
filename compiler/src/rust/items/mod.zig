@@ -37,7 +37,7 @@ pub fn Database(comptime Names: type) type {
             // Bodies that earlier programs checked. `body/stored.zig` does not look there while reads are recorded.
             .unkept = &.{"records"},
             // From the names, before the first question.
-            .nothing = &.{ "a", "scratch", "shared", "idle", "instances", "common", "told", "replays", "lock", "crates", "symbols", "types", "definitions", "offsets", "checks", "places", "langs", "reverse", "indexed", "above", "obligations" },
+            .nothing = &.{ "a", "scratch", "shared", "idle", "instances", "common", "told", "replays", "lock", "crates", "symbols", "types", "definitions", "offsets", "checks", "places", "langs", "reverse", "indexed", "above", "obligations", "passing" },
         };
         comptime {
             keeps.names(DB);
@@ -63,6 +63,8 @@ pub fn Database(comptime Names: type) type {
         lock: Lock = .{},
         /// By crate, the file with the bodies and graphs that earlier programs made: see `project/bodies.zig`.
         records: []const ?*portable.Record = &.{},
+        /// Null where every body and graph stays, as an image needs it.
+        passing: ?Passing = null,
         crates: []const *const Names,
         symbols: *Symbols,
         types: ty.Types,
@@ -84,7 +86,30 @@ pub fn Database(comptime Names: type) type {
         obligations: bool = false,
 
         /// Whoever maps an image sets `scratch` and `above`.
-        pub const unsaved = .{ "base", "common", "idle", "told", "lock", "above", "records" };
+        pub const unsaved = .{ "base", "common", "idle", "told", "lock", "above", "records", "passing" };
+        /// Memory for what goes before the database does. All threads use it.
+        pub const Passing = struct {
+            a: A,
+            until: union(enum) {
+                /// Each checked body until the last of its readers has left, and each graph that one instance has until that
+                /// instance is made: see `Reader` in `body/stored.zig` and `Stored.passed` in `flow/stored.zig`.
+                readers: Readers,
+                /// Checked bodies and graphs until a file has them: see `Bodies.settle` in `project/bodies.zig`.
+                file,
+            },
+
+            pub const Readers = struct {
+                /// By crate, whether `check.body` goes through its bodies.
+                judged: []const bool,
+                /// How many programs are still to be made of these graphs. `mono.fromDatabase` counts down.
+                programs: u32,
+            };
+
+            /// Whether nobody reads a graph after the program that is made now.
+            pub fn last(p: Passing) bool {
+                return p.until == .readers and p.until.readers.programs == 1;
+            }
+        };
         /// `mono/record.zig` gives them their type.
         pub const Instances = struct {
             store: ?*anyopaque = null,
@@ -194,8 +219,7 @@ pub fn Database(comptime Names: type) type {
             constant: *const fn (*Worker, Def, ty.Term) A.Error!query.Answer,
             /// Releases `instances` when no program above runs any more.
             dismiss: *const fn (*DB) void,
-            /// Whether a constant's value owes no drop and no shared reference can write to it.
-            inert: *const fn (*Worker, Def) Error!bool,
+            keeps: *const fn (*Worker, Def) Error!query.Keeps,
         };
 
         pub const Worker = struct {
@@ -449,12 +473,12 @@ pub fn Database(comptime Names: type) type {
             pub fn unsizedTail(q: *Q, d: Def) Error!bool {
                 return (try cache.ask(q, d, .unsizedTail, @import("tail.zig").unsizedTail)).*;
             }
-            pub fn inert(q: *Q, d: Def) Error!bool {
-                return (try cache.ask(q, d, .inert, readInert)).*;
+            pub fn keeps(q: *Q, d: Def) Error!query.Keeps {
+                return (try cache.ask(q, d, .keeps, readKeeps)).*;
             }
-            fn readInert(q: *Q, d: Def) Error!bool {
+            fn readKeeps(q: *Q, d: Def) Error!query.Keeps {
                 const above = q.db.above orelse return q.gap(d, "constant without its body");
-                return above.inert(q, d);
+                return above.keeps(q, d);
             }
             pub fn trait(q: *Q, d: Def) Error!*const query.Trait {
                 return (try cache.ask(q, d, .trait, @import("data.zig").trait));
@@ -508,6 +532,11 @@ pub fn Database(comptime Names: type) type {
             }
             pub fn links(q: *Q, from: Def, item: Def) bool {
                 return if (comptime @hasDecl(Names, "links")) q.db.crates[from.crate].links(item) else true;
+            }
+            /// Whether the crate of `user` has `#![feature(..)]` for it.
+            pub fn enables(q: *Q, user: Def, feature: []const u8) A.Error!bool {
+                q.read(.{ .crate = user.crate, .index = 0 }, .shell);
+                return q.db.crates[user.crate].enables(try q.symbol(feature));
             }
             pub fn gated(q: *Q, from: Def, item: Def) bool {
                 return q.db.crates[from.crate].gated(item);
@@ -698,6 +727,7 @@ pub fn Database(comptime Names: type) type {
                         if (!flags.has_param and !flags.has_region and !flags.has_alias) return declared;
                     },
                     .argument => {},
+                    .block => return q.fail(d, "a block is no constant"),
                 }
                 const owner = q.parent(d) orelse return q.fail(d, "anonymous constant owner");
                 if (q.kind(owner) == .field or q.kind(owner) == .param_const) return q.typeOf(owner);

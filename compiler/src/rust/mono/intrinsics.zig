@@ -243,6 +243,7 @@ const rules = std.StaticStringMap(Rule).initComptime(.{
     .{ "simd_insert", Rule{ .vector = .insert } },
     .{ "simd_insert_dyn", Rule{ .vector = .insert } },
     .{ "simd_select", Rule{ .vector = .select } },
+    .{ "simd_select_bitmask", Rule{ .vector = .select_bits } },
     .{ "simd_masked_load", Rule{ .vector = .{ .memory = .masked_load } } },
     .{ "simd_masked_store", Rule{ .vector = .{ .memory = .masked_store } } },
     .{ "simd_gather", Rule{ .vector = .{ .memory = .gather } } },
@@ -285,15 +286,15 @@ pub fn find(q: anytype, d: Def) !?Rule {
     return error.GapIntrinsic;
 }
 
-/// The back end's own operation for this item, if a rewrite does not cover it.
-pub fn machine(queue: anytype, rule: Rule, key: T) !?machine_ops.Binding {
+/// The back end's own operation for this item, if a rewrite does not cover it for a call in the body of `caller`.
+pub fn machine(queue: anytype, rule: Rule, key: T, caller: ?ids.Def) !?machine_ops.Binding {
     const ts = queue.ts;
     const op: machine_ops.Op = switch (rule) {
         .atomic => |kind| {
             try available(queue, kind, key);
             return .{ .atomic = try ordered(ts, kind, key) };
         },
-        .vector => |v| return if (try vectors.native(queue, v, key)) |op| .{ .vector = op } else null,
+        .vector => |v| return if (try vectors.native(queue, v, key, caller)) |op| .{ .vector = op } else null,
         .caller_location => .caller_location,
         .catch_panic => if (queue.panic == .unwind) blk: {
             try queue.personality(0);
@@ -320,10 +321,11 @@ pub fn machine(queue: anytype, rule: Rule, key: T) !?machine_ops.Binding {
     return .{ .simple = op };
 }
 
-/// An x86-64 processor without `cmpxchg16b` has no instruction for sixteen bytes.
+/// An x86-64 processor without `cmpxchg16b` has no instruction for sixteen bytes. The library's function of
+/// that name swaps them on every such target, and its caller promises that the processor can.
 fn available(queue: anytype, kind: atomic.Kind, key: T) !void {
     const callee = queue.ts.get(key).fn_def;
-    if (kind == .fence or kind == .compiler_fence or !code.wide(queue.ts, queue.ts.items(callee.args)[0].term())) return;
+    if (kind == .fence or kind == .compiler_fence or kind == .compare_exchange or !code.wide(queue.ts, queue.ts.items(callee.args)[0].term())) return;
     for (queue.q.db.crates[callee.def.crate].options.cfg.values) |v| {
         if (std.mem.eql(u8, v.key, "target_has_atomic") and std.mem.eql(u8, v.value, "128")) return;
     }
@@ -364,6 +366,7 @@ fn argument(ts: ty.Types, op: g.Operand) !u32 {
     return ts.get(op.constant.value.term).ct_int.w0;
 }
 
+/// For messages. `type_name.zig` has the text that a program sees.
 pub fn typeName(queue: anytype, t: T) ![]const u8 {
     var text: std.Io.Writer.Allocating = .init(queue.scratch);
     types.show.writePaths(&text.writer, queue.ts, queue.q, t) catch return error.OutOfMemory;
@@ -386,11 +389,10 @@ pub const Rewrite = struct {
     started: bool = false,
     locals: std.ArrayList(g.LocalInfo) = .empty,
     statements: std.ArrayList(g.Statement) = .empty,
-    origins: std.ArrayList(@import("../body/hir.zig").Origin) = .empty,
     projections: std.ArrayList(g.Projection) = .empty,
     operands: std.ArrayList(g.Operand) = .empty,
 
-    const columns = .{ .{ "locals", "locals" }, .{ "statements", "statements" }, .{ "origins", "statement_origins" }, .{ "projections", "projections" }, .{ "operands", "operands" } };
+    const columns = .{ .{ "locals", "locals" }, .{ "statements", "statements" }, .{ "projections", "projections" }, .{ "operands", "operands" } };
 
     pub fn start(r: *Rewrite) !void {
         if (r.started) return;
@@ -442,13 +444,10 @@ pub const Rewrite = struct {
         if (old.start + old.len != r.statements.items.len) {
             const at: u32 = @intCast(r.statements.items.len);
             try r.statements.ensureUnusedCapacity(r.a, old.len + 1);
-            try r.origins.ensureUnusedCapacity(r.a, old.len + 1);
             r.statements.appendSliceAssumeCapacity(r.statements.items[old.start..][0..old.len]);
-            r.origins.appendSliceAssumeCapacity(r.origins.items[old.start..][0..old.len]);
             block.statements.start = at;
         }
         try r.statements.append(r.a, st);
-        try r.origins.append(r.a, block.origin);
         block.statements.len += 1;
     }
 
@@ -557,7 +556,7 @@ pub const Rewrite = struct {
                 const n = try constant(r.ts, wide, try types.digest.of(r.a, queue.a, r.ts, queue.q, &queue.type_names, t));
                 break :blk try r.transmute(queue, .{ .constant = .{ .ty = wide, .value = .{ .term = n } } }, dest);
             },
-            .type_name => .{ .use = try queue.string(try typeName(queue, generics[0].term()), dest) },
+            .type_name => .{ .use = try queue.string(try @import("type_name.zig").of(queue, generics[0].term()), dest) },
             inline .float_to_int, .int_to_int => |_, kind| .{ .cast = .{ .kind = @field(g.CastKind, @tagName(kind)), .value = args[0], .ty = dest } },
             .box_write => blk: {
                 const t = generics[0].term();

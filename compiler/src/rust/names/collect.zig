@@ -295,7 +295,7 @@ const Walk = struct {
             .super => if (module != c.table.root) return .{ .restricted = c.table.enclosingModule(c.scope(c.column(module, .parent))) },
             .in_path => {
                 const at = Place{ .buffer = p.buffer, .node = vis.path };
-                const r = try c.resolvePath(ctx.parent, at, .types, null);
+                const r = try c.resolvePath(ctx.parent, at, c.useStart(at), .types, null);
                 try c.record(at, r);
                 const around: Vis = .{ .restricted = module };
                 if (r.res == .err) return around;

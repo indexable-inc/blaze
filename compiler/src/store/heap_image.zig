@@ -12,7 +12,8 @@
 //! only what came after it. What still changes in the lower one says `changes`, and the higher one has a copy of it.
 //! An allocator becomes the one that `open` is given.
 //!
-//! The layout is the compiler's own, so the key must hold what decides it: `layout_rules` and the sources of the types.
+//! The layout is the compiler's own, so the key must hold what decides it: `layout_rules`, `fast/shape.zig` of what the
+//! root reaches, and the sources of the types.
 //! Two programs with the same key can still number their errors differently. The image has the numbers that its writer
 //! used, and another program puts its own in place.
 const std = @import("std");
@@ -26,7 +27,7 @@ const A = std.mem.Allocator;
 pub const Key = [32]u8;
 /// What decides the layout of types beside their own sources. Checked builds give some types of the standard library
 /// more fields.
-pub const layout_rules = std.fmt.comptimePrint("{s} {t} {t} {} {}", .{ builtin.zig_version_string, builtin.cpu.arch, builtin.os.tag, std.debug.runtime_safety, builtin.is_test });
+pub const layout_rules = std.fmt.comptimePrint("{s} {t} {t} {t} {} {}", .{ builtin.zig_version_string, builtin.cpu.arch, builtin.cpu.arch.endian(), builtin.os.tag, std.debug.runtime_safety, builtin.is_test });
 /// Far from where a system puts programs, stacks and heaps.
 fn baseOf(layer: comptime_int) usize {
     return 0x2000_0000_0000 + layer * 0x100_0000_0000;

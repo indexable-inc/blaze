@@ -62,6 +62,8 @@ comptime {
     _ = @import("fast/chase_lev.zig");
     _ = @import("fast/general.zig");
     _ = @import("fast/meter.zig");
+    _ = @import("fast/passing.zig");
+    _ = @import("fast/shape.zig");
     _ = @import("fast/squeeze.zig");
     _ = @import("fast/sync.zig");
     _ = @import("fast/system_exports.zig");
@@ -129,6 +131,7 @@ comptime {
     _ = @import("rust/body/lower/sugar.zig");
     _ = @import("rust/body/passes/mod.zig");
     _ = @import("rust/body/passes/product.zig");
+    _ = @import("rust/check.zig");
     _ = @import("rust/code/arrays.zig");
     _ = @import("rust/code/atomic_test.zig");
     _ = @import("rust/code/bench.zig");
@@ -189,6 +192,7 @@ comptime {
     _ = @import("rust/items/generics.zig");
     _ = @import("rust/items/index.zig");
     _ = @import("rust/items/lower.zig");
+    _ = @import("rust/items/processor.zig");
     _ = @import("rust/items/tests.zig");
     _ = @import("rust/layout/mod.zig");
     _ = @import("rust/layout/query.zig");
@@ -280,6 +284,7 @@ comptime {
     _ = @import("rust/tests/effects.zig");
     _ = @import("rust/tests/flow.zig");
     _ = @import("rust/tests/flow/adjust.zig");
+    _ = @import("rust/tests/flow/constant.zig");
     _ = @import("rust/tests/flow/drops.zig");
     _ = @import("rust/tests/flow/facts.zig");
     _ = @import("rust/tests/flow/format.zig");
@@ -300,6 +305,7 @@ comptime {
     _ = @import("rust/tests/mono/coerce.zig");
     _ = @import("rust/tests/mono/coroutine.zig");
     _ = @import("rust/tests/mono/dispatch.zig");
+    _ = @import("rust/tests/mono/intel.zig");
     _ = @import("rust/tests/mono/intrinsics.zig");
     _ = @import("rust/tests/mono/record.zig");
     _ = @import("rust/tests/mono/vectors.zig");
@@ -321,6 +327,7 @@ comptime {
     _ = @import("rust/tests/unwinding.zig");
     _ = @import("rust/tests/witness.zig");
     _ = @import("rust/types/cache.zig");
+    _ = @import("rust/types/digest.zig");
     _ = @import("rust/types/fold.zig");
     _ = @import("rust/types/infer.zig");
     _ = @import("rust/types/learned.zig");

@@ -75,6 +75,8 @@ pub const ConstContext = union(enum) {
     condition,
     inline_body,
     parameter: Def,
+    /// Not a constant but a block with items: the closure, the constant or the item right around it.
+    block: Def,
 };
 
 /// One row per definition, in source order; a parent comes before its children.

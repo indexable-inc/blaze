@@ -213,6 +213,8 @@ pub const Table = struct {
     faults: List(defs.Fault) = .empty,
     modules: Map(Def, Module) = .empty,
     externs: Map(Symbol, Def) = .empty,
+    /// The roots among them that a path began at, until `settle`.
+    named: Map(Def, void) = .empty,
     /// What `winner` reads from `settle` on, in place of `slots` and `winners`.
     settled: ?Settled = null,
     slots: std.HashMapUnmanaged(Key, u32, Key.Context, 80) = .empty,
@@ -297,6 +299,14 @@ pub const Table = struct {
         try t.externs.put(t.a, name, def);
 
         try t.changed(.{ .scope = .none, .name = name, .ns = .types });
+    }
+
+    /// The crate that `name` begins a path with.
+    pub fn @"extern"(t: *const Table, name: Symbol) !?Def {
+        const root = t.externs.get(name) orelse return null;
+        // Only the mutable solver has a list.
+        if (t.settled == null) try @constCast(t).named.put(t.a, root, {});
+        return root;
     }
 
     /// While items are collected: `settle` drops what it reads.
@@ -505,7 +515,7 @@ pub const Table = struct {
             if (table.offered(key, id) != null) return table.without(at, id);
         }
         // A crate's name is a module: `use ::hex;` brings no macro `hex`.
-        if (key.scope == Def.none) return if (key.ns != .types) null else .{ .def = t.externs.get(key.name) orelse return null, .vis = .public };
+        if (key.scope == Def.none) return if (key.ns != .types) null else .{ .def = try t.@"extern"(key.name) orelse return null, .vis = .public };
         return t.winner(key);
     }
 
@@ -721,6 +731,7 @@ pub const Table = struct {
     /// The crate has recorded every import on its place by now.
     pub fn settle(t: *Table, keep: A) !void {
         t.externs = try t.externs.clone(keep);
+        t.named = .empty;
         t.dependencies = try t.dependencies.clone(keep);
         t.macro_imports = try t.macro_imports.clone(keep);
         t.sorts = try t.sorts.clone(keep);

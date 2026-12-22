@@ -26,6 +26,10 @@ const Run = struct {
     /// One lane, so that the order of the reports is no accident. `a` keeps the answer. Null keeps nothing for a next
     /// check either: that one is the judge of the others.
     fn of(a: A, source: S, before: ?[]align(16) const u8) !Run {
+        return deep(a, source, before, .flow);
+    }
+    /// A build keeps the graphs and a check does not, and each starts from what the other left.
+    fn deep(a: A, source: S, before: ?[]align(16) const u8, depth: check.Depth) !Run {
         var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
         defer arena.deinit();
         const mem = arena.allocator();
@@ -34,7 +38,7 @@ const Run = struct {
         const c = try s.add(.{ .symbols = s.symbols, .id = @fromBackingInt(0), .name = "small", .file = "small.rs", .read = read, .edition = .rust2024 });
         var db = try s.queries(1);
         var past: reuse.Past = .{ .key = @splat(7), .bytes = before orelse &.{} };
-        const found = try check.program(mem, std.testing.allocator, &db, &.{.{ .crate = c }}, .{}, if (before == null) null else &past);
+        const found = try check.program(mem, std.testing.allocator, &db, &.{.{ .crate = c }}, .{}, if (before == null) null else &past, depth, null);
         var out: std.ArrayList(u8) = .empty;
         try out.print(a, "{d} of {d} right\n", .{ found.checked, found.bodies });
         for (found.faults) |f| {
@@ -271,7 +275,7 @@ const State = struct {
 // `BLAZE_SECONDS` and `BLAZE_SEED` make it longer or another one.
 test "rust.reuse after any edits the report is that of a check from nothing" {
     const t = std.testing;
-    // A time and not a count, so that a busy machine makes fewer edits and not a failure. `tools/fast.sh random` gives more.
+    // A time and not a count, so that a busy machine makes fewer edits and not a failure. `dev fast random` gives more.
     var env = try t.environ.createMap(t.allocator);
     defer env.deinit();
     const given = env.get("BLAZE_SECONDS");
@@ -298,7 +302,7 @@ test "rust.reuse after any edits the report is that of a check from nothing" {
         const source = try state.source(a);
         errdefer std.debug.print("edit {d} {t} of\n{s}\nto\n{s}\n", .{ n, kind, last.source(a) catch "", source });
         const whole: Run = try .of(a, source, null);
-        const again: Run = try .of(a, source, before);
+        const again: Run = try .deep(a, source, before, if (random.boolean()) .flow else .graph);
         try t.expectEqualStrings(whole.report, again.report);
         const sum = &sums[@backingInt(kind)];
         sum[0] += 1;
@@ -336,7 +340,7 @@ test "rust.check an impl without a header says nothing in a crate that cannot se
     const below = try s.add(.{ .symbols = s.symbols, .id = @fromBackingInt(0), .name = "below", .file = "below.rs", .read = readTwo, .edition = .rust2021 });
     const above = try s.add(.{ .symbols = s.symbols, .id = @fromBackingInt(1), .name = "above", .file = "above.rs", .read = readTwo, .edition = .rust2021, .deps = &.{.{ .name = "below", .crate = below }} });
     var db = try s.queries(1);
-    const found = try check.program(a, t.allocator, &db, &.{ .{ .crate = below }, .{ .crate = above } }, .{}, null);
+    const found = try check.program(a, t.allocator, &db, &.{ .{ .crate = below }, .{ .crate = above } }, .{}, null, .flow, null);
     try t.expect(found.faults.len != 0);
     for (found.faults) |f| {
         errdefer std.debug.print("{t} {s}\n", .{ f.cause, f.reason });

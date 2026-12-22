@@ -557,7 +557,14 @@ fn privacy(ts: ty.Types, q: anytype, b: *const hir.Body, t: *const typed.Typed) 
                 continue;
             },
             .method => if (r == .item) r.item.def else return error.MethodVisibility,
-            .path => |p| if (p.rest.len != 0 and r == .item) r.item.def else continue,
+            .path => |p| if (p.rest.len != 0 and r == .item) blk: {
+                // What a trait's impl gives a pattern (`compared` in `check/mod.zig`) is as visible as the trait, which found it.
+                if (comptime @hasDecl(@TypeOf(q.*), "impl")) if (q.kind(r.item.def) == .assoc_const) {
+                    const owner = q.parent(r.item.def) orelse return error.MissingAssociatedOwner;
+                    if (q.kind(owner) == .impl and (try q.impl(owner)).trait != null) continue;
+                };
+                break :blk r.item.def;
+            } else continue,
             else => continue,
         };
         if (!try @import("../visibility.zig").visible(q, def, b.owner)) return .{ .origin = b.expr_origins[i], .code = .private_item };

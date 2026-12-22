@@ -8,11 +8,11 @@
 //! and writes new ones there, in place of ~/.blaze/corpus: for packages of a copy whose src is a link.
 //! zig build ladder -- src/rust/mono --rung=run [--only=hex,regex] [--twice]
 //! Compiles and runs the programs against rustc's. With --twice it also builds them from nothing with 1 and
-//! with --jobs threads and compares every byte. See steady.zig. tools/round.sh does so for a few, with FULL=1 for all.
+//! with --jobs threads and compares every byte. See steady.zig. dev round does so for a few, with FULL=1 for all.
 //! zig build ladder -- --score [CORPUS] [--rung=flow] [--all | --ranks=A-B] [--jobs=4]
 //! Every function of the pinned sysroot and the first 300 roots (all 5,000 with --all) on every
 //! rung: ok, gap (we say we do not support it) or wrong (we report an error, or broke our own rule).
-//! --rung stops there, after the rungs before it, into ladder-300.flow.ledger: `tools/fast.sh ladder --score --rung=flow` after an edit.
+//! --rung stops there, after the rungs before it, into ladder-300.flow.ledger: `dev fast ladder --score --rung=flow` after an edit.
 //! --ranks=301-1000 scores those crates alone, so that several checkouts can share the 5,000.
 //! --crates=FILE --ledger=FILE scores the crates that the file names, a NAME-VERSION on each line.
 //! Saved to --ledger=FILE, or ~/.blaze/ladder-{300,5000}.ledger beside the one it replaces.
@@ -146,7 +146,6 @@ pub fn command(a: Allocator, io: Io, args: []const []const u8, w: *Io.Writer) !u
     if (args.len != 0 and std.mem.eql(u8, args[0], "--reduce")) return @import("reduce.zig").command(a, io, args[1..], w);
     if (args.len != 0 and std.mem.eql(u8, args[0], "--probe")) return @import("../project/prober.zig").command(a, io, w);
     if (args.len != 0 and std.mem.eql(u8, args[0], "--scripts-lane")) return @import("scripts.zig").lane(a, io, w);
-    if (args.len != 0 and std.mem.eql(u8, args[0], "--macros-native")) return @import("native_macros.zig").command(a, io, args[1..], w);
     if (@import("code.zig").isWorker(args)) std.process.exit(try @import("code.zig").worker(a, args[1]));
     if (@import("steady.zig").isWorker(args)) return @import("steady.zig").worker(a, io, args, w);
     if (args.len > 1 and std.mem.eql(u8, args[0], "--steady")) return @import("steady.zig").main(a, io, args[1..], w);
@@ -275,7 +274,7 @@ pub fn command(a: Allocator, io: Io, args: []const []const u8, w: *Io.Writer) !u
         if (score or roots.items.len != 3) return error.ExpectedBlazeLedgerAndOutput;
         return @import("commands.zig").run(a, io, roots.items[0], roots.items[1], roots.items[2], try @import("../project/files.zig").corpus(a), ranks orelse .{ .last = 30 }, w);
     }
-    if (ranks != null and ((!score and opts.rung != .tests) or all)) return error.RanksRequireScore;
+    if (ranks != null and ((!score and !ready and !build_scripts and opts.rung != .tests) or all)) return error.RanksRequireScore;
     // A ledger that is named after ranks says that it has all of them.
     if (crates != null and (!score or output == null)) return error.CratesRequireScoreAndLedger;
     if ((limit != null or (since != null and opts.rung != .tests)) and !score) return error.PartialRequiresScore;
@@ -310,11 +309,11 @@ pub fn command(a: Allocator, io: Io, args: []const []const u8, w: *Io.Writer) !u
     if (systems != null and !build_scripts) return error.SystemsRequireScripts;
     if (ready) {
         if (roots.items.len != 1) return error.ExpectedOneCorpus;
-        return @import("scripts.zig").finished(a, io, roots.items[0], if (all) 5000 else 300, opts.target, if (opts.jobs == 0) 4 else opts.jobs, w);
+        return @import("scripts.zig").finished(a, io, roots.items[0], ranks orelse .{ .last = if (all) 5000 else 300 }, opts.target, if (opts.jobs == 0) 4 else opts.jobs, w);
     }
     if (build_scripts) {
         if (roots.items.len != 1) return error.ExpectedOneCorpus;
-        return @import("scripts.zig").run(a, io, roots.items[0], if (all) 5000 else 300, programs, opts.top, opts.target, systems, if (opts.jobs == 0) @import("scripts.zig").usual_lanes else opts.jobs, w);
+        return @import("scripts.zig").run(a, io, roots.items[0], ranks orelse .{ .last = if (all) 5000 else 300 }, programs, opts.top, opts.target, systems, if (opts.jobs == 0) @import("scripts.zig").usual_lanes else opts.jobs, w);
     }
     if (programs != .all) return error.NoMacrosRequiresScripts;
     if (all) return error.AllRequiresScore;

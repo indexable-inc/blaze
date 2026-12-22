@@ -30,6 +30,8 @@ pub const Error = A.Error || error{GapTermSpace};
 
 /// A term. The aliases below say which kinds a field holds; `Arg` carries the sort at run time.
 pub const Term = enum(u32) {
+    /// For `squeeze`: the numbers are large.
+    pub const scattered = {};
     _,
     pub fn isLocal(self: Term) bool {
         return @backingInt(self) >= layer_bits;

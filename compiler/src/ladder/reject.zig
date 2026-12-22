@@ -33,6 +33,7 @@ const Case = struct {
     name: S,
     edition: Edition,
     cfgs: []const S,
+    program: bool = true,
     wants: []const Want,
 };
 
@@ -52,6 +53,25 @@ const Skip = enum {
     known_bug,
     /// Only rustc's unfinished solver gives this answer; stable Rust may accept the program.
     next_solver,
+    /// Listed in `decided`: we accept it on purpose.
+    decided,
+};
+
+/// Programs that rustc refuses and we accept on purpose, each with the reason.
+const decided = std.StaticStringMap(S).initComptime([_]struct { S, S }{
+    .{ "dropck/dropck-only-error.rs", sound_drop },
+    .{ "dropck/dropck-only-error-async.rs", sound_drop },
+    .{ "dropck/dropck-only-error-gat.rs", sound_drop },
+    .{ "dropck/dropck-only-error-ambiguity.rs", sound_drop },
+});
+const sound_drop = "sound: the bound that a drop needs is implied by the item or has two proofs, and only rustc's drop check cannot see it";
+/// More such programs, which no test of rustc's has. Each is also a row of the test named.
+const untested = [_]struct { program: S, reason: S, row: S }{
+    .{
+        .program = "const fn f(mut x: S, c: bool) -> S { if c { let _r = &mut x; } x }",
+        .reason = "sound: `x` was moved out, so no destructor runs. rustc says E0493 if a block that borrows `x` is the second to reach the end of the `if`, and accepts the same program with `change(&mut x)`",
+        .row = "rust.flow a constant runs no destructor of its own and keeps no borrow that can change",
+    },
 };
 
 const Fault = struct {
@@ -144,6 +164,8 @@ const Directives = struct {
     revisions: []const S = &.{},
     edition: Edition = .rust2015,
     cfgs: std.ArrayList(S) = .empty,
+    /// Nobody runs it, so it needs no `main`.
+    library: bool = false,
     skip: ?Skip = null,
 
     fn apply(d: *Directives, a: A, key: S, value: S) !void {
@@ -167,14 +189,16 @@ const Directives = struct {
                 if (eql(u8, flag, "--cfg") or starts(u8, flag, "--cfg=")) {
                     const v = if (flag.len > 5) flag[6..] else it.next() orelse "";
                     if (std.mem.indexOfAny(u8, v, "\"'=") != null or v.len == 0) d.skip = .flags else try d.cfgs.append(a, v);
-                } else if (eql(u8, flag, "-C") or eql(u8, flag, "--crate-type") or eql(u8, flag, "--crate-name") or eql(u8, flag, "--check-cfg")) {
+                } else if (eql(u8, flag, "--crate-type") or starts(u8, flag, "--crate-type=")) {
+                    d.library = !eql(u8, if (flag.len > "--crate-type".len) flag["--crate-type=".len..] else it.next() orelse "", "bin");
+                } else if (eql(u8, flag, "-C") or eql(u8, flag, "--crate-name") or eql(u8, flag, "--check-cfg")) {
                     _ = it.next();
                 } else if (eql(u8, flag, "--target") or starts(u8, flag, "--target=")) {
                     d.skip = .target;
                     return;
                 } else if (eql(u8, flag, "-Znext-solver") or eql(u8, flag, "-Znext-solver=globally")) {
                     d.skip = .next_solver;
-                } else for ([_]S{ "-C", "-A", "-O", "-g", "--crate-type=", "--crate-name=", "--check-cfg=", "-Znext-solver", "-Zdeduplicate-diagnostics", "-Zverbose-internals", "-Zwrite-long-types-to-disk", "-Zui-testing", "-Zunstable-options" }) |known| {
+                } else for ([_]S{ "-C", "-A", "-O", "-g", "--crate-name=", "--check-cfg=", "-Znext-solver", "-Zdeduplicate-diagnostics", "-Zverbose-internals", "-Zwrite-long-types-to-disk", "-Zui-testing", "-Zunstable-options" }) |known| {
                     if (starts(u8, flag, known)) break;
                 } else d.skip = .flags;
             }
@@ -195,6 +219,7 @@ const Directives = struct {
         if (revision) |r| try d.cfgs.append(a, r);
         var lines = std.mem.splitScalar(u8, source, '\n');
         while (lines.next()) |line| {
+            if (std.mem.startsWith(u8, line, "#![crate_type")) d.library = std.mem.indexOf(u8, line, "\"bin\"") == null;
             if (!std.mem.startsWith(u8, line, "//@")) continue;
             var text = std.mem.trim(u8, line[3..], " \t\r");
             if (text.len != 0 and text[0] == '[') {
@@ -222,6 +247,10 @@ const Corpus = struct {
         const marker = std.fs.path.sep_str ++ "ui" ++ std.fs.path.sep_str;
         const root = std.mem.indexOf(u8, file, "tests" ++ marker) orelse return error.ExpectedRustcUiTests;
         const name = file[root + "tests".len + marker.len ..];
+        if (decided.has(name)) {
+            c.skipped.getPtr(.decided).* += 1;
+            return;
+        }
         const stem = file[0 .. file.len - ".rs".len];
         const source = try cwd.readFileAlloc(io, file, a, .limited(16 << 20));
         const top = try Directives.read(a, source, null);
@@ -248,6 +277,7 @@ const Corpus = struct {
                 .file = file,
                 .name = if (revision) |r| try std.fmt.allocPrint(a, "{s}#{s}", .{ name, r }) else name,
                 .edition = d.edition,
+                .program = !d.library,
                 .cfgs = d.cfgs.items,
                 .wants = found,
             });
@@ -273,6 +303,7 @@ const Corpus = struct {
             }
         }.before);
         for (files.items) |file| try c.add(a, io, file);
+        c.skipped.getPtr(.decided).* += untested.len;
     }
 };
 
@@ -308,12 +339,13 @@ const Checker = struct {
             .file = case.file,
             .read = sources.Reader.read,
             .edition = case.edition,
+            .program = case.program,
             .libraries = library.front.crates.items,
             .cfg = .{ .flags = try std.mem.concat(a, S, &.{ target.flags, case.cfgs }), .values = target.values },
         }) catch |err| return c.failed(err, null);
         c.root = root;
         var db = front.queries(1) catch |err| return c.failed(err, null);
-        const report = rust.check.program(a, a, &db, &.{.{ .crate = root }}, .{}, null) catch |err| return c.failed(err, null);
+        const report = rust.check.program(a, a, &db, &.{.{ .crate = root }}, .{}, null, .flow, null) catch |err| return c.failed(err, null);
         for (report.faults) |f| {
             if (f.cause == .cut) continue;
             const own = if (f.at) |at| at.crate == root else false;

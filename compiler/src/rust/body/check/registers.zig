@@ -106,7 +106,7 @@ fn class(name: []const u8, explicit: bool) ?Class {
 }
 
 pub fn takes(name: []const u8, explicit: bool, v: Value) !void {
-    const ok = switch (class(name, explicit) orelse return) {
+    const ok = ok: switch (class(name, explicit) orelse return) {
         // x86 has no byte in `reg`; the choice of registers refuses it.
         .reg => v.lanes == null and v.bits <= 64,
         .reg_byte => v.lanes == null and v.kind == .int and v.bits == 8,
@@ -114,13 +114,21 @@ pub fn takes(name: []const u8, explicit: bool, v: Value) !void {
         .xmm_reg => if (v.vector()) |n| lane(v) and n == 128 else wide(v),
         inline .ymm_reg, .zmm_reg => |k| if (v.vector()) |n| {
             const most = if (k == .ymm_reg) 256 else 512;
-            if (!lane(v) or n < 128 or n > most or !std.math.isPowerOfTwo(n)) return error.AssemblyRegisterClass;
-            // Only a function with the target feature may use one.
-            return error.GapAssemblyTargetFeature;
+            break :ok lane(v) and n >= 128 and n <= most and std.math.isPowerOfTwo(n);
         } else wide(v),
         .kreg => v.lanes == null and v.kind == .int and v.bits <= 64,
     };
     if (!ok) return error.AssemblyRegisterClass;
+}
+
+/// What the processor needs for `v` in such a register, beyond the baseline of its architecture.
+pub fn feature(name: []const u8, explicit: bool, v: Value) ?[]const u8 {
+    return switch (class(name, explicit) orelse return null) {
+        .reg, .reg_byte, .vreg, .xmm_reg => null,
+        .ymm_reg => "avx",
+        .zmm_reg => "avx512f",
+        .kreg => if (v.bits <= 16) "avx512f" else "avx512bw",
+    };
 }
 
 fn lane(v: Value) bool {
@@ -154,11 +162,13 @@ test "rust.body the values that a register class takes" {
         .{ "v3", true, &.{int(32, 4)}, &.{int(32, 8)} },
         .{ "xmm_reg", false, &.{ int(32, null), int(128, null), half, int(32, 4) }, &.{ int(8, null), int(16, null), int(32, 2), int(32, 8), int(128, 1) } },
         .{ "xmm15", true, &.{int(8, 16)}, &.{int(8, 8)} },
+        .{ "ymm_reg", false, &.{ int(32, 8), int(32, 4) }, &.{ int(32, 16), int(8, 8) } },
+        .{ "zmm_reg", false, &.{ int(32, 16), int(64, 2) }, &.{int(32, 32)} },
         .{ "kreg", false, &.{ int(8, null), int(64, null) }, &.{ half, int(8, 8) } },
     }) |row| {
         for (row[2]) |v| try takes(row[0], row[1], v);
         for (row[3]) |v| try t.expectError(error.AssemblyRegisterClass, takes(row[0], row[1], v));
     }
-    try t.expectError(error.GapAssemblyTargetFeature, takes("ymm_reg", false, int(32, 8)));
-    try t.expectError(error.AssemblyRegisterClass, takes("ymm_reg", false, int(32, 16)));
+    try t.expectEqualStrings("avx", feature("ymm3", true, int(32, 8)).?);
+    try t.expectEqualStrings("avx512bw", feature("kreg", false, int(32, null)).?);
 }

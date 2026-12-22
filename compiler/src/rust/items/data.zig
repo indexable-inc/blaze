@@ -314,6 +314,21 @@ pub fn hasAttribute(q: anytype, d: Def, name: @import("../names/attrs.zig").Aske
     return q.asked(d).contains(name);
 }
 
+/// Whether the body that the trait gives `d` is behind a feature that the crate of `user` has not enabled.
+pub fn hiddenDefault(q: anytype, d: Def, user: Def) Error!bool {
+    if (d.crate == user.crate or !hasAttribute(q, d, .rustc_default_body_unstable)) return false;
+    for (q.attrs(d)) |p| {
+        var attr = Attribute.get(q, d, p) orelse continue;
+        if (!attr.is("rustc_default_body_unstable")) continue;
+        while (attr.at < attr.end) if (std.mem.eql(u8, attr.word(q).?, "feature")) {
+            if (!attr.eat(.eq)) return true;
+            const written = attr.word(q) orelse return true;
+            return !try q.enables(user, std.mem.trim(u8, written, "\""));
+        };
+    }
+    return true;
+}
+
 /// Whether only a crate that calls `d` holds its code: `#[inline]`, but not `#[inline(never)]`.
 pub fn inlined(q: anytype, d: Def) bool {
     if (!hasAttribute(q, d, .@"inline")) return false;
@@ -356,8 +371,8 @@ pub fn feature(q: anytype, d: Def, comptime name: @import("../names/attrs.zig").
     return null;
 }
 
-/// Whether `#[target_feature(enable = "a,b")]` on `d` names this one.
-pub fn targetFeature(q: anytype, d: Def, name: []const u8) bool {
+/// Whether `#[target_feature(enable = "a,b")]` on `d` names one that `gives` this one. Ask `processor.has`.
+pub fn targetFeature(q: anytype, d: Def, name: []const u8, gives: *const fn ([]const u8, []const u8) bool) bool {
     if (!hasAttribute(q, d, .target_feature)) return false;
     for (q.attrs(d)) |p| {
         var attr = Attribute.get(q, d, p) orelse continue;
@@ -365,7 +380,7 @@ pub fn targetFeature(q: anytype, d: Def, name: []const u8) bool {
         while (attr.word(q)) |word| {
             if (!std.mem.eql(u8, word, "enable") or !attr.eat(.eq)) break;
             var each = std.mem.splitScalar(u8, std.mem.trim(u8, attr.word(q) orelse break, "\""), ',');
-            while (each.next()) |x| if (std.mem.eql(u8, x, name)) return true;
+            while (each.next()) |x| if (gives(x, name)) return true;
             if (!attr.eat(.comma)) break;
         }
     }
@@ -382,10 +397,11 @@ pub fn underTest(q: anytype, d: Def) bool {
     return false;
 }
 
-pub fn hasFeature(q: anytype, root: Def, name: []const u8) bool {
-    for (q.attrs(root)) |p| {
-        var attr = Attribute.get(q, root, p) orelse continue;
-        if (!attr.is("feature") or !attr.eat(.l_paren)) continue;
+/// Whether `d` has `#[attribute(.., name, ..)]`.
+pub fn lists(q: anytype, d: Def, comptime attribute: []const u8, name: []const u8) bool {
+    for (q.attrs(d)) |p| {
+        var attr = Attribute.get(q, d, p) orelse continue;
+        if (!attr.is(attribute) or !attr.eat(.l_paren)) continue;
         while (!attr.eat(.r_paren)) {
             const word = attr.word(q) orelse break;
             if (std.mem.eql(u8, word, name)) return true;

@@ -17,8 +17,8 @@ pub const Made = struct { body: *const Stored, signature: T };
 /// `body` as a function of its own under `key`.
 fn made(queue: anytype, key: T, body: g.Body, flags: ty.SigFlags) !void {
     const stored = try queue.a.create(Stored);
-    stored.* = try .of(queue.a, queue.scratch, body, &.{});
-    try queue.made.put(queue.a, key, .{ .body = stored, .signature = try signature(queue, &body, T.no_args, flags) });
+    stored.* = try .of(queue.a, queue.a, queue.scratch, body, &.{});
+    try queue.made.put(queue.a, key, .{ .body = stored, .signature = try signature(queue, &stored.head, T.no_args, flags) });
 }
 
 /// A coroutine's own functions come with its owner's graph too: `poll` or `next`, and what ends it.
@@ -79,7 +79,7 @@ fn coroutine(queue: anytype, f: anytype) !?T {
 }
 
 /// The coroutine that a function of one takes: `&mut C`, pinned or not.
-fn receiverOf(ts: ty.Types, b: *const g.Body) !@FieldType(ty.Kind, "coroutine") {
+fn receiverOf(ts: ty.Types, b: *const g.Head) !@FieldType(ty.Kind, "coroutine") {
     var t = b.locals[1].ty;
     if (ts.tag(t) == .adt) t = ts.items(ts.get(t).adt.args)[0].term();
     if (ts.tag(t) != .ref or ts.tag(ts.get(t).ref.ty) != .coroutine) return error.InvalidClosureReceiver;
@@ -245,8 +245,6 @@ const Builder = struct {
     }
 
     fn body(b: *Builder, queue: anytype, key: T, args: u32) !g.Body {
-        const origins = try b.a.alloc(@TypeOf(b.origin), b.statements.items.len);
-        @memset(origins, b.origin);
         return .{
             .phase = .lowered,
             .owner = queue.ts.get(key).fn_def.def,
@@ -254,7 +252,7 @@ const Builder = struct {
             .locals = b.locals.items,
             .blocks = b.blocks.items,
             .statements = b.statements.items,
-            .statement_origins = origins,
+            .statement_origins = &.{},
             .projections = b.projections.items,
             .operands = b.operands.items,
             .targets = &.{},
@@ -265,7 +263,7 @@ const Builder = struct {
     }
 };
 
-fn signature(queue: anytype, b: *const g.Body, args: T, flags: ty.SigFlags) !T {
+fn signature(queue: anytype, b: *const g.Head, args: T, flags: ty.SigFlags) !T {
     const parts = try queue.scratch.alloc(ty.Arg, b.args + 1);
     for (parts[0..b.args], b.locals[1..][0..b.args]) |*part, info| part.* = .of(.ty, try queue.represent(info.ty, args));
     parts[b.args] = .of(.ty, try queue.represent(b.locals[0].ty, args));
@@ -336,7 +334,7 @@ pub fn pointed(queue: anytype, closure: T, pointer: T) !T {
     extended[args.len] = .of(.ty, pointer);
     const key = try ts.make(.{ .fn_def = .{ .def = c.def, .args = try ts.list(extended) } });
     if (queue.made.contains(key)) return key;
-    const sig = ts.get(ts.get(pointer).fn_ptr.sig).sig;
+    const sig = ts.get(try @import("../types/fold.zig").called(ts, pointer)).sig;
     if (sig.flags.variadic or sig.abi != .empty) return error.InvalidClosurePointer;
     const types = ts.items(sig.tys);
     const n: u32 = @intCast(types.len - 1);

@@ -349,9 +349,9 @@ pub const Cache = struct {
     /// also the one asked for.
     pub const Before = struct { keys: []const Digest, macros: []const ?Digest, outputs: []const ?host.Output };
 
-    /// For a script or a macro crate with the key `seed` that is made with what macros gave, by what runs those. It finds the
-    /// answers, and `with` them is the key by which the script is stored: another library that gives the same text
-    /// starts nothing again.
+    /// For a script or a macro crate with the key `seed` that is made with what macros gave, by what runs those (`macros`). It finds the
+    /// answers, and `with` them is the key by which the script is stored: new answers of the same text start nothing
+    /// again.
     fn asks(self: *const Cache, seed: Digest) Digest {
         return pair("asks", &seed, self.macros);
     }

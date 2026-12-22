@@ -19,12 +19,12 @@ const Sink = struct {
         return .{ .a = queue.scratch, .ids = &queue.ids, .intrinsics = &queue.dispatch.intrinsics, .ts = queue.ts, .drops = &queue.drops, .jobs = @intCast(queue.jobs.items.len) };
     }
     fn body(self: *Sink, job: anytype) !void {
-        try @import("flow.zig").scan(self.a, job.body, self);
-        const hooks = job.assertions orelse return;
+        try @import("flow.zig").scan(self.a, job.work.body.?, self);
+        const hooks = job.work.assertions orelse return;
         var it = hooks.valueIterator();
         while (it.next()) |key| {
             const target = self.ids.get(key.*) orelse return error.GapAssertInstance;
-            try self.edges.append(self.a, if (target.symbol != null) self.jobs + target.id else target.id);
+            try self.edges.append(self.a, if (target.symbol() != null) self.jobs + target.id else target.id);
         }
     }
     pub fn seed(self: *Sink, e: row.Effect) void {
@@ -52,7 +52,7 @@ const Sink = struct {
             .atomic, .transfer, .barrier => self.seed(.state),
         };
         const target = self.ids.get(op.constant.ty) orelse return self.unknown();
-        try self.edges.append(self.a, if (target.symbol != null) self.jobs + target.id else target.id);
+        try self.edges.append(self.a, if (target.symbol() != null) self.jobs + target.id else target.id);
     }
 };
 
@@ -92,30 +92,31 @@ pub fn check(queue: anytype) !void {
         starts[i] = sink.edges.items.len;
         sink.bits = 0;
         const d = queue.ts.get(job.key).fn_def.def;
+        const made = job.how();
         queue.out.at = d;
-        if (job.bounds != null or job.machine != null or job.shim != null or (if (job.linked) |l| l.code.?.made else queue.made.contains(job.key))) {
-            names[i] = if (job.bounds != null) "<bounds>" else if (job.machine != null) "<assembly>" else if (job.shim != null) "<fn pointer>" else "<closure>";
+        if (made.bounds != null or made.machine != null or made.shim != null or (if (job.work.linked) |l| l.code.?.made else queue.made.contains(job.key))) {
+            names[i] = if (made.bounds != null) "<bounds>" else if (made.machine != null) "<assembly>" else if (made.shim != null) "<fn pointer>" else "<closure>";
             allowed[i] = row.all;
         } else {
             names[i] = queue.q.text(queue.q.name(d));
             const said = try declarations.getOrPut(a, d);
-            if (!said.found_existing) said.value_ptr.* = try declaration(queue.q, d, job.external != null);
+            if (!said.found_existing) said.value_ptr.* = try declaration(queue.q, d, made.external != null);
             allowed[i] = said.value_ptr.allowed;
             sink.bits |= said.value_ptr.seeds;
         }
-        if (job.forward) |to| {
+        if (made.forward) |to| {
             if (to) |target| try sink.edges.append(a, queue.ids.get(target).?.id);
-        } else if (job.machine != null) {
+        } else if (made.machine != null) {
             sink.unknown();
-        } else if (job.external != null) {
+        } else if (made.external != null) {
             sink.bits |= allowed[i];
-        } else if (job.bounds) |target| {
+        } else if (made.bounds) |target| {
             sink.seed(.panic);
             try sink.edges.append(a, target);
-        } else if (job.shim) |target| {
+        } else if (made.shim) |target| {
             try sink.edges.append(a, target);
         } else {
-            if (job.linked) |linked| {
+            if (job.work.linked) |linked| {
                 sink.bits |= linked.code.?.effects;
                 for (linked.code.?.calls) |need| {
                     const p = linked.numbers[need];

@@ -126,6 +126,11 @@ pub const Result = struct {
     slot: ?*parts.Slot = null,
     sites: std.AutoHashMapUnmanaged(usize, S) = .empty,
 
+    /// Whether it cannot be built with these features.
+    fn stopped(self: *const Result) bool {
+        return self.compile_error or self.requests.len != 0 and !self.starved;
+    }
+
     pub fn enter(self: *const Result, rung: Rung) void {
         if (self.slot) |s| s.enter(rung);
     }
@@ -301,31 +306,40 @@ const Lane = struct {
         const own = std.mem.startsWith(u8, pkg.root, cache.src_dir) and pkg.root.len > cache.src_dir.len and pkg.root[cache.src_dir.len] == '/';
         const defaults: graph.Options = .{ .use_lock = !l.unlocked and !own, .target = l.target };
         r.show_sites = l.part == null and (l.stage == .items or l.stage == .names);
-        try l.attempt(pkg, r, defaults);
-        const stopped = r.compile_error or r.requests.len != 0 and !r.starved;
-        if (!stopped and !r.misses and !r.starved) return;
-        const starved = r.starved;
-        const opts = try otherwise(l.scratch.allocator(), cache, pkg.root, r.requests, defaults) orelse return;
+        var other: ?graph.Options = null;
+        try l.attempt(pkg, r, defaults, .{ .first = &other });
+        const opts = other orelse return;
+        const stopped = r.stopped();
         var retry: Result = .{ .docs_retry = true, .slot = r.slot, .show_sites = r.show_sites };
         const inputs = r.inputs;
         r.docs_retry = stopped;
         l.unless = 0;
-        l.attempt(pkg, &retry, opts) catch |err| {
+        const better = if (l.attempt(pkg, &retry, opts, .{ .second = .{ .stopped = stopped, .starved = r.starved } })) retry.class != .tried_features or stopped else |err| failed: {
             if (stopped or err == error.OutOfMemory) return err;
-            // What the defaults say stays true.
-            r.class = .tried_features;
-            return;
+            break :failed false;
         };
-        retry.class = if (retry.name_faults != 0 or retry.starved) .tried_features else if (starved) .script_features else .other_features;
-        // Only features differ between the two. A name that both lack is not a matter of features.
-        if (!stopped and retry.class == .tried_features) {
-            r.class = retry.class;
-            return;
+        if (!better) {
+            // Only features differ between the two. A name that both lack is not a matter of features.
+            retry = .{ .slot = r.slot, .show_sites = r.show_sites, .class = .tried_features };
+            if (l.stage != .names) try l.attempt(pkg, &retry, defaults, .last) else {
+                r.class = .tried_features;
+                return;
+            }
         }
         // The first attempt decides whether there is this one.
         retry.inputs = inputs;
         r.* = retry;
     }
+
+    /// Which of the plans of a root one is. All that chooses between them is known once names are, so the rungs after
+    /// that, most of the work, run for one of them.
+    const Plans = union(enum) {
+        /// With the defaults. Stops after names when others are worth a try, and leaves them here.
+        first: *?graph.Options,
+        /// Stops after names when it is no better than the first, of which these are.
+        second: struct { stopped: bool, starved: bool },
+        last,
+    };
 
     fn requests(l: *Lane, plan: *const Plan, roots: []const usize, defaults: graph.Options) ![]const S {
         const a = l.scratch.allocator();
@@ -370,7 +384,7 @@ const Lane = struct {
         result.roots = &.{};
     }
 
-    fn attempt(l: *Lane, pkg: Package, r: *Result, opts: graph.Options) !void {
+    fn attempt(l: *Lane, pkg: Package, r: *Result, opts: graph.Options, which: Plans) !void {
         const a = l.scratch.allocator();
         const keep = l.keep.allocator();
         var p = try project.Package.open(a, l.library, &l.cache.?, if (l.scripts) |*s| .{ .stored = s } else null, .{ .dir = pkg.root, .backing = l.scratch.child_allocator, .roots = &.{ pkg.base, l.cache.?.src_dir }, .goal = .main, .graph = opts, .pool = l.team.pool, .held = if (l.held) |*h| h else null, .unless = l.unless });
@@ -424,6 +438,17 @@ const Lane = struct {
         if (!r.docs_retry) r.requests = try l.requests(&p.plan, p.roots, opts);
         r.name_faults = r.counts.count();
         r.roots = roots;
+        switch (which) {
+            .first => |other| if (r.stopped() or r.misses or r.starved) {
+                other.* = try otherwise(a, &l.cache.?, pkg.root, r.requests, opts);
+                if (other.* != null) return;
+            },
+            .second => |first| {
+                r.class = if (r.name_faults != 0 or r.starved) .tried_features else if (first.starved) .script_features else .other_features;
+                if (!first.stopped and r.class == .tried_features) return;
+            },
+            .last => {},
+        }
         if (l.stage == .names) return;
         const targets = try a.alloc(?*Result, p.front.crates.items.len);
         @memset(targets, null);
@@ -433,6 +458,15 @@ const Lane = struct {
             return;
         }
         var db = try p.front.queries(l.team.size());
+        const judged = try a.alloc(bool, targets.len);
+        const opens = if (depthOf(l.stage)) |depth| depth.opens() else false;
+        for (targets, judged) |target, *one| one.* = target != null and opens;
+        var programs: u32 = 0;
+        for (targets) |target| programs += @intFromBool(target != null);
+        // What no reader came for goes with it.
+        var passing: @import("../fast/passing.zig") = .init(l.scratch.child_allocator);
+        defer passing.deinit();
+        db.passing = .{ .a = passing.allocator(), .until = .{ .readers = .{ .judged = judged, .programs = programs } } };
         try items.score(&p.front, &db, keep, l.scratch.child_allocator, targets, l.stage, l.target, l.team, l.keys);
     }
 };
@@ -680,6 +714,13 @@ pub fn work(a: A, io: Io, corpus: S, dir: S, jobs: u32, stage: Stage, target: S)
 
 /// The exit code when no crate got as far as a plan, so that a run without a verdict cannot look like one.
 pub const nothing_checked: u8 = 2;
+
+/// How far a score at `stage` checks each body. Null: it checks none one by one.
+pub fn depthOf(stage: Stage) ?@import("../rust/check.zig").Depth {
+    if (covers(stage, .code)) return .graph;
+    if (covers(stage, .flow)) return .flow;
+    return if (covers(stage, .bodies)) .types else null;
+}
 
 /// Whether a score that stops at `stage` measures `rung`.
 pub fn covers(stage: Stage, rung: Rung) bool {
@@ -1061,6 +1102,12 @@ test "rust.session directory and explicit workspace select the same dependency c
     try t.expectEqual(1, try runStage(a, t.io, &.{root}, .{ .top = 5, .jobs = 1, .failures = true }, .items, &waits.writer));
     for ([_]S{ "unresolved_path: Absent", "blocked items refused name", "blocked names blocked by names: unresolved_path: Absent  leaf  ", "leaf" ++ std.fs.path.sep_str ++ "src" ++ std.fs.path.sep_str ++ "lib.rs:1: pub type T=Absent;" }) |text|
         try t.expect(std.mem.indexOf(u8, waits.written(), text) != null);
+    // An impl for the type or of the trait that is not there waits, too: one cause has one wrong row.
+    try tmp.dir.writeFile(t.io, .{ .sub_path = "leaf/src/lib.rs", .data = "impl Absent{} impl Absent for u8{} pub type T=Absent;" });
+    var impls = Io.Writer.Allocating.init(a);
+    errdefer std.debug.print("{s}", .{impls.written()});
+    try t.expectEqual(1, try runStage(a, t.io, &.{root}, .{ .top = 5, .jobs = 1, .failures = true }, .items, &impls.writer));
+    try t.expect(std.mem.indexOf(u8, impls.written(), "wrong items") == null);
     try tmp.dir.writeFile(t.io, .{ .sub_path = "leaf/src/lib.rs", .data = "pub type T=u8;" });
     try tmp.dir.writeFile(t.io, .{ .sub_path = "sysroot/src/lib.rs", .data = "fn bad(_: Missing) {}" });
     // `leaf` has a fault only for want of the output of `extra`, which is the cause named.

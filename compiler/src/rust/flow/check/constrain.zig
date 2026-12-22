@@ -159,6 +159,8 @@ pub fn Constraints(comptime Q: type) type {
         projections: IdMap(T, T) = .empty,
         /// Those whose value is being looked for, without lifetimes.
         sought: IdMap(T, void) = .empty,
+        /// How often one of those stood for itself. What was made meanwhile is no answer to keep.
+        interim: usize = 0,
         fields: IdMap(Part, T) = .empty,
         sources: IdMap(T, []const Row) = .empty,
         meanings: IdMap(T, T) = .empty,
@@ -456,6 +458,7 @@ pub fn Constraints(comptime Q: type) type {
                 if (w.depth == 128) return error.GapRegionDepth;
                 w.depth += 1;
                 defer w.depth -= 1;
+                const interim = s.interim;
                 switch (s.ts.get(t)) {
                     .re_erased => return switch (w.erased) {
                         .fresh => s.fresh(),
@@ -487,7 +490,7 @@ pub fn Constraints(comptime Q: type) type {
                         else => unreachable,
                     };
                 } else if (k == .alias and s.ts.flags(out).outer == 0) out = try s.project(out);
-                try s.landed.put(s.a, out, {});
+                if (s.interim == interim) try s.landed.put(s.a, out, {});
                 return out;
             }
         };
@@ -554,9 +557,7 @@ pub fn Constraints(comptime Q: type) type {
                         else => unreachable,
                     };
                     var w: Erase = .{ .s = s };
-                    const bare = try fold.mapChildren(s.ts, t, &w);
-                    // Body types erase what a function pointer binds.
-                    break :blk if (k == .fn_ptr) try fold.erase(s.ts, bare) else bare;
+                    break :blk try fold.mapChildren(s.ts, t, &w);
                 },
             };
             try s.erasures.put(s.a, t, out);
@@ -1147,11 +1148,12 @@ pub fn Constraints(comptime Q: type) type {
             if (slot.found_existing) return slot.value_ptr.*;
             // Finding such a value can ask for this bound.
             slot.value_ptr.* = row.erased;
+            const interim = s.interim;
             const out = try s.erase(switch (s.ts.get(try s.landPred(try s.instantiate(row.pred, .fresh)))) {
                 inline .is_trait, .is_projection => |v| v.args,
                 else => unreachable,
             });
-            try s.meanings.put(s.a, row.pred, out);
+            if (s.interim == interim) try s.meanings.put(s.a, row.pred, out) else _ = s.meanings.remove(row.pred);
             return out;
         }
         /// A projection has one value, so several bounds that give it one all name that one.
@@ -1594,19 +1596,23 @@ pub fn Constraints(comptime Q: type) type {
 
         /// The value of a projection, or itself when nothing more is known.
         fn project(s: *S, t: T) anyerror!T {
-            const slot = try s.projections.getOrPut(s.a, t);
-            if (slot.found_existing) return slot.value_ptr.*;
-            slot.value_ptr.* = t;
+            if (s.projections.get(t)) |known| return known;
             try s.spend();
             // The impl can take the value from this projection again, through `where F: FnMut(A) -> R`
             // and a bound that says `R` is the projection. It stands for itself, and each round gives
             // it new lifetimes: the ones that it came with are what the body says.
             const bare = try s.erase(t);
-            if ((try s.sought.getOrPut(s.a, bare)).found_existing) return t;
+            if ((try s.sought.getOrPut(s.a, bare)).found_existing) {
+                s.interim += 1;
+                return t;
+            }
             defer _ = s.sought.remove(bare);
+            const interim = s.interim;
             const found = try s.value(t);
             const out = if (found != t and try s.erase(found) == bare) t else found;
-            try s.projections.put(s.a, t, out);
+            // Nothing else is sought, so only this one stood for itself.
+            if (s.sought.count() == 1) s.interim = interim;
+            if (s.interim == interim) try s.projections.put(s.a, t, out);
             const alias = s.ts.get(t).alias;
             // Types keep it as itself where a bound such as `Self: Sub` hides the impl. All that they
             // compared with it is compared here as `out`, with its lifetimes.

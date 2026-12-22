@@ -205,9 +205,10 @@ pub const Frame = struct {
         return .{ .elem = t, .len = len, .stride = elem.size, .shape = .{ .size = info.size, .alignment = info.alignment } };
     }
 
-    /// Work on many bytes at once counts as steps of 64 bytes each.
+    /// Work on many bytes at once counts as steps of 1024 bytes each, so that a table of 16 MB, which `new` makes and
+    /// two more functions hand on, is far from the limit.
     pub fn charge(self: *Frame, bytes: u64) !void {
-        return self.step(bytes / 64);
+        return self.step(bytes / 1024);
     }
     fn step(self: *Frame, n: u64) !void {
         if (n > self.fuel.*) return error.EvalLimit;
@@ -238,7 +239,7 @@ pub const Frame = struct {
 
     fn tuple(self: *Frame, t: ty.Ty) !?*const records.Record {
         const rec = (self.table orelse return null).get(t) orelse return null;
-        if (rec.fault) |err| return err;
+        if (rec.refused) |r| return r.err;
         return rec;
     }
 
@@ -339,7 +340,7 @@ pub const Frame = struct {
             .field => |f| {
                 if (records.nominal(self.ts, slot.t)) {
                     const rec = try records.lookup(self.table, slot.t);
-                    if (rec.enumeration) |*e| {
+                    if (rec.enumeration) |e| {
                         slot.address = try self.mem.offset(slot.address, @intCast(try e.fieldOffset(slot.variant, f)));
                         slot.t = f.ty;
                         slot.variant = null;

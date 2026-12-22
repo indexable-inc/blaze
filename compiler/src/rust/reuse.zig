@@ -502,7 +502,7 @@ const Answers = struct {
     fn of(w: *Answers, comptime topic: cache.Topic, d: Def) A.Error!u128 {
         if (cache.Answer(topic) == @import("types/query.zig").Stored) return 0;
         const db = w.q.db;
-        const x = db.memo.clean(topic, db.position(d) * cache.Table.width + @backingInt(topic)) orelse return 0;
+        const x = db.memo.clean(topic, db.position(d)) orelse return 0;
         var h: digest.Quick = .{};
         w.walk.value(&h, x.*) catch |err| return switch (err) {
             error.OutOfMemory => error.OutOfMemory,

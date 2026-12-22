@@ -417,7 +417,13 @@ fn instantiate(c: anytype, def: Def, args: T) !T {
     return fold.substErase(c.ts, try c.q.typeOf(def), args);
 }
 
+/// `Drop::drop` runs where a value ends, and only there. The defaults of the trait hand over to each other.
+pub fn destructor(c: anytype, e: Expr, owner: Def) !void {
+    if (c.q.langOf(owner) == .drop and c.q.parent(c.b.owner) != owner) return c.fault(e, .named_destructor, .err, .err);
+}
+
 pub fn resolved(c: anytype, e: Expr, def: Def, args: T) !T {
+    if (c.q.kind(def) == .assoc_fn) if (c.q.parent(def)) |owner| try destructor(c, e, owner);
     c.resolution[@backingInt(e)] = .{ .item = .{ .def = def, .args = args } };
     return switch (c.q.kind(def)) {
         .fn_, .assoc_fn => c.ts.make(.{ .fn_def = .{ .def = def, .args = args } }),

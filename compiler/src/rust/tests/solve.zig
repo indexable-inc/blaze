@@ -114,12 +114,16 @@ pub fn items(source: []const u8) !?[]const u8 {
 pub fn itemsIn(edition: Edition, source: []const u8) !?[]const u8 {
     return told(run(.coherence, .{ .edition = edition }, source));
 }
+/// The same for a crate that is to run.
+pub fn itemsOfProgram(dep: []const u8, source: []const u8) !?[]const u8 {
+    return told(run(.coherence, .{ .dep = dep, .program = true }, source));
+}
 /// The same with a crate that `source` depends on.
-fn itemsFrom(dep: []const u8, source: []const u8) !?[]const u8 {
+pub fn itemsFrom(dep: []const u8, source: []const u8) !?[]const u8 {
     return told(run(.coherence, .{ .dep = dep }, source));
 }
 
-const In = struct { dep: []const u8 = "", older: Edition = .rust2024, edition: Edition = .rust2024, upstream: bool = false, library: bool = false };
+const In = struct { dep: []const u8 = "", older: Edition = .rust2024, edition: Edition = .rust2024, upstream: bool = false, library: bool = false, program: bool = false };
 /// How often the body's goals were tried until all were decided, and how many proofs they and what they rest on took.
 pub fn tries(source: []const u8) !struct { goals: usize, proofs: usize } {
     const out = try told(run(.body, .{}, source));
@@ -147,7 +151,7 @@ fn run(comptime what: enum { body, flow, coherence }, in: In, source: []const u8
     Input.texts = .{ in.dep, source };
     const lib = try rust.names.build(a, .{ .symbols = symbols, .id = @fromBackingInt(0), .name = "dep", .file = "dep.rs", .read = Input.read, .edition = in.older });
     try std.testing.expectEqual(0, lib.faults().len);
-    const names = try rust.names.build(a, .{ .symbols = symbols, .id = @fromBackingInt(1), .name = "sample", .file = "ui.rs", .read = Input.read, .edition = in.edition, .deps = if (in.library) &.{} else &.{.{ .name = "dep", .crate = &lib }}, .libraries = if (in.library) &.{&lib} else &.{} });
+    const names = try rust.names.build(a, .{ .symbols = symbols, .id = @fromBackingInt(1), .name = "sample", .file = "ui.rs", .read = Input.read, .edition = in.edition, .program = in.program, .deps = if (in.library) &.{} else &.{.{ .name = "dep", .crate = &lib }}, .libraries = if (in.library) &.{&lib} else &.{} });
     for (names.faults()) |f| say("name fault: {t} {s}; ", .{ f.code, f.text });
     if (names.faults().len != 0) return error.NameFault;
     var db = try rust.items.Database(rust.names.Crate).init(a, symbols, ts.global, &.{ &lib, &names }, &.{ lib.rows.len, names.rows.len }, 1, &rust.mono.above);
@@ -164,7 +168,7 @@ fn run(comptime what: enum { body, flow, coherence }, in: In, source: []const u8
         q.deepest = 0;
         defer deepest = q.deepest;
         for (db.definitions) |d| {
-            inline for (.{ rust.items.check.orphan, rust.items.check.coherence, rust.items.check.wellFormed }) |pass| pass(&q, d) catch |err| switch (err) {
+            inline for (rust.check.rules) |pass| pass(&q, d) catch |err| switch (err) {
                 error.Reported => return std.heap.page_allocator.dupe(u8, q.text(q.faults.items[q.faults.items.len - 1].reason)) catch unreachable,
                 else => return err,
             };
@@ -641,6 +645,24 @@ test "rust.body a type that a body writes meets the bounds of what it names" {
     try t.end();
 }
 
+test "rust.body a destructor is neither called nor named" {
+    var t: Table = .{ .after = " #[lang=\"sized\"] trait Sized{} #[lang=\"drop\"] trait Drop{fn drop(&mut self);} struct A; impl Drop for A{fn drop(&mut self){}} trait Own{fn drop(&mut self);} impl Own for u8{fn drop(&mut self){}} fn c<F>(f:F){} fn drop<T>(x:T){}" };
+    // Every verdict is rustc's.
+    inline for (.{
+        "fn f(mut a:A){a.drop()}",               "fn f(mut a:A){Drop::drop(&mut a)}", "fn f(mut a:A){<A as Drop>::drop(&mut a)}",
+        "fn f(mut a:A){A::drop(&mut a)}",        "fn f(){let g=A::drop;}",            "fn f(mut a:A){(&mut a).drop()}",
+        "fn f<T:Drop>(mut a:T){a.drop()}",       "fn f<T:Drop>(){let g=T::drop;}",    "fn f(){c(<A as Drop>::drop)}",
+        "const F:fn(&mut A)=<A as Drop>::drop;",
+    }) |row| t.row(row, .named_destructor);
+    t.row("fn f(mut a:u8){Own::drop(&mut a); a.drop()}", null);
+    t.row("fn f(a:A){drop(a)}", null);
+    try t.end();
+    var own: Table = .{ .after = " #[lang=\"sized\"] trait Sized{} struct A;" };
+    own.row("#[lang=\"drop\"] trait Drop{fn drop(&mut self){unsafe{Drop::pin(self)}} fn pin(&mut self);}", null);
+    own.row("#[lang=\"drop\"] trait Drop{fn drop(&mut self); fn pin(&mut self);} impl Drop for A{fn drop(&mut self){unsafe{Drop::pin(self)}} fn pin(&mut self){}}", .named_destructor);
+    try own.end();
+}
+
 test "rust.body a path on an open type finds the traits in scope" {
     var table: Table = .{ .after = " #[lang=\"sized\"] trait Sized{} trait D{fn make()->Self;} struct Z; impl D for u8{fn make()->u8{0}} impl D for Z{fn make()->Z{Z}}" };
     // Every verdict is rustc's.
@@ -1115,6 +1137,7 @@ test "rust.items impls are apart only when a condition fails" {
         " #[lang=\"fn_mut\"] #[fundamental] #[rustc_paren_sugar] pub trait FnMut<A>:FnOnce<A>{} pub trait Er{} impl !Er for &str{} pub trait Se{} impl<T> !Se for [T]{} impl<T,const N:usize> !Se for [T;N]{} pub trait Sk{} impl<T:Er> !Sk for [T]{} pub trait It{type I;} pub struct In<T>(T); impl<T> It for In<T>{type I=T;} #[fundamental] pub struct Bx<T>(T);";
     const calls = "use dep::*; trait M<A>{} struct N; impl<A,F:FnMut(&A)->bool> M<A> for F{} ";
     const grows = "use dep::*; trait G{} trait Num{} impl Num for u8{} trait Up{} struct W<T>(T); struct L<T>(T); impl<T> Up for W<T> where W<L<T>>:Up{} ";
+    const endless = "use dep::*; trait F<A>{} trait S{type X;} trait Pr{} struct M<T>(T); impl<T:S> S for M<T>{type X=M<T::X>;} ";
     const denies = "#![feature(negative_impls,with_negative_coherence)] use dep::*; trait T{} trait G{} ";
     const special = "#![feature(specialization)] use dep::*; trait L:It{} trait E<I>{fn e(&self,_:I);} struct V<T>(T); ";
     const cases = [_]struct { []const u8, ?[]const u8 }{
@@ -1125,6 +1148,9 @@ test "rust.items impls are apart only when a condition fails" {
         // Every step of `Up` asks about a longer type. The other condition decides alone, if it can.
         .{ grows ++ "impl<T> G for W<T> where W<T>:Up{} impl<T:Num> G for T{}", null },
         .{ grows ++ "impl<T> G for W<T> where W<T>:Up{} impl<T:Up> G for T{}", "OverlapOverflow" },
+        // The headers ask for `T = M<T::X>`, and `M<_>` has an X for ever. Only the condition on T says no.
+        .{ endless ++ "impl<T:S+Pr> F<[M<T::X>;2]> for M<T>{} impl<T> F<[T;2]> for M<T>{}", null },
+        .{ endless ++ "impl<T:S> F<[M<T::X>;2]> for M<T>{} impl<T> F<[T;2]> for M<T>{}", "OverlapOverflow" },
         // Another crate may make a `Bx` of its own type callable.
         .{ calls ++ "impl<A,X> M<A> for Bx<X>{}", "IntercrateOverlap" },
         .{ "use dep::*; trait M<A>{} struct N; impl<A:It,F:FnMut(&A::I)->bool> M<A> for F{} impl<A:It> M<A> for N{}", null },
@@ -1780,6 +1806,15 @@ test "rust.body a path through an inferred type finds a trait's item" {
     t.row("fn f(){let x=<_>::mk();}", .undecided_bound);
     t.row("fn f()->S{<_>::own()}", .no_method);
     t.row("fn f()->u8{<_>::both()}", .ambiguous_method);
+    try t.end();
+}
+
+test "rust.body a projection behind a variable in a closure's result has the value that the caller's bounds say" {
+    var t: Table = .{ .after = " #[lang=\"sized\"] trait Z{} #[lang=\"fn_once\"] #[rustc_paren_sugar] trait FnOnce<A>{#[lang=\"fn_once_output\"] type Output;}" ++
+        " trait Us{} trait Pa<I>{type O; type E; fn fm<G,H>(self,g:G)->Fm<Self,G> where G:FnOnce(Self::O)->H,H:Pa<I,E=Self::E>,Self:Z{loop{}}} struct Tk<E>(E); impl<I,E> Pa<I> for Tk<E>{type O=I; type E=E;} struct Fm<F,G>(F,G);" ++
+        " impl<I,F:Pa<I>,G:FnOnce(<F as Pa<I>>::O)->H,H:Pa<I,E=<F as Pa<I>>::E>> Pa<I> for Fm<F,G>{type O=H::O; type E=F::E;} fn take<C:Us,I,E>(c:C)->impl Pa<I,O=I,E=E>{Tk(loop{})}" };
+    t.row("fn f<I,X,F>(f:F)->impl Pa<I,O=I,E=X> where <F as Pa<I>>::O:Us,F:Pa<I,E=X>{f.fm(|n|take(n))}", null);
+    t.row("fn f<I,X,Y,F>(f:F)->impl Pa<I,O=I,E=Y> where <F as Pa<I>>::O:Us,F:Pa<I,E=X>{f.fm(|n|take(n))}", .projection_mismatch);
     try t.end();
 }
 
