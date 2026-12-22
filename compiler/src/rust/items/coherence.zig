@@ -166,10 +166,22 @@ fn overlaps(q: anytype, first: Def, second: Def) anyerror!bool {
             switch ((try solver.prove(goal)).status) {
                 .yes => {},
                 .no => {
-                    // A foreign trait may acquire a new upstream impl.
-                    const k = ts.get(goal);
-                    if (k != .is_trait or k.is_trait.trait.crate != d.crate) return error.IntercrateOverlap;
-                    return false;
+                    // A foreign trait can gain an upstream impl unless the
+                    // instantiated inputs put this obligation under our orphan rules.
+                    const k = ts.get(try table.resolve(goal));
+                    if (k != .is_trait) return error.IntercrateOverlap;
+                    if (k.is_trait.trait.crate == first.crate) return false;
+                    if (q.langOf(k.is_trait.trait) == .arbitrary_int) return false;
+                    for (ts.items(k.is_trait.args)) |arg| {
+                        if (arg.sort != .ty) continue;
+                        if (arg.term().isLocal()) break;
+                        switch (try coverage(q, first, arg.term(), 0)) {
+                            .local => return false,
+                            .uncovered => break,
+                            .foreign => {},
+                        }
+                    }
+                    return error.IntercrateOverlap;
                 },
                 .overflow => return error.OverlapOverflow,
                 .ambiguous => ambiguous = true,

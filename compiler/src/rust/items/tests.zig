@@ -452,3 +452,34 @@ test "rust.items predicate specialization requires strict implication" {
         } else try t.expectError(error.Reported, items.check.coherence(&q, child));
     }
 }
+
+test "rust.items overlap respects upstream ownership after substitution" {
+    const Session = @import("../session.zig").Session;
+    const Input = struct {
+        fn read(_: std.mem.Allocator, file: []const u8) ![]const u8 {
+            if (std.mem.eql(u8, file, "a.rs")) return "#[lang=\"sized\"] pub trait S {} pub trait A {}";
+            return "trait B {} struct W; impl<T:dep::A> B for T {} impl B for W {} impl B for u8 {}";
+        }
+    };
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var s = try Session.init(a, &.{});
+    const dep = try s.add(.{ .symbols = s.symbols, .id = @fromBackingInt(0), .file = "a.rs", .name = "dep", .read = Input.read, .edition = .rust2021 });
+    const root = try s.add(.{ .symbols = s.symbols, .id = @fromBackingInt(1), .file = "b.rs", .name = "input", .read = Input.read, .edition = .rust2021, .deps = &.{.{ .name = "dep", .crate = dep }} });
+    try t.expectEqual(0, root.faults().len);
+    var db = try s.queries(1);
+    var q = db.worker(a, 0);
+    errdefer for (q.faults.items) |f| std.debug.print("{s}\n", .{f.reason});
+    try q.buildIndex();
+    var count: usize = 0;
+    for (db.definitions) |d| {
+        if (q.kind(d) != .impl) continue;
+        if (count == 2) {
+            try t.expectError(error.Reported, items.check.coherence(&q, d));
+            try t.expectEqualStrings("IntercrateOverlap", q.faults.items[0].reason);
+        } else try items.check.coherence(&q, d);
+        count += 1;
+    }
+    try t.expectEqual(3, count);
+}
