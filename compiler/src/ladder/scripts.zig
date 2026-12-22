@@ -322,7 +322,13 @@ pub fn run(gpa: A, io: Io, home: S, limit: usize, programs: Programs, top: usize
     defer guard.close(io);
     const user = std.mem.span(@import("../fast/os_fast.zig").getenv("HOME") orelse return error.MissingHome);
     const bin = try std.process.executableDirPathAlloc(io, keep);
-    var builder = try host.images.Builder.install(keep, io, store_dir, try path.join(keep, &.{ bin, "blaze-host-worker" }), try path.join(keep, &.{ bin, "libblaze-macro-host.dylib" }), try path.join(keep, &.{ bin, "blaze-host-tool" }), try path.join(keep, &.{ user, ".local", "zig" }));
+    var builder = try host.images.Builder.install(keep, io, store_dir, .{
+        .worker = try path.join(keep, &.{ bin, "blaze-host-worker" }),
+        .library = try path.join(keep, &.{ bin, "libblaze-macro-host.dylib" }),
+        .shim = try path.join(keep, &.{ bin, "blaze-host-tool" }),
+        .parents = try path.join(keep, &.{ bin, "libblaze-host-parents.dylib" }),
+        .zig = try path.join(keep, &.{ user, ".local", "zig" }),
+    });
     builder.store.native = try host_program.Compiler.digest(keep);
     try Io.Dir.cwd().createDirPath(io, try path.join(keep, &.{ store_dir, "locks" }));
     // The answers of a probe belong to the front end that is in this very program, and to its library.

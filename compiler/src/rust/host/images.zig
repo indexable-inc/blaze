@@ -3,7 +3,8 @@
 //!                                 our compiler, for how many roots, and the macro library
 //!   HOME/macros-<digest>          the library that runs macros. No script sees it
 //!   HOME/tools-<tools>/worker     named by the content of all that a script can see
-//!   HOME/tools-<tools>/bin/       what a script can start: `rustc`, `pkg-config`, `cc`, `ar` and their other names
+//!   HOME/tools-<tools>/bin/       what a script can start: `rustc`, `pkg-config`, `cc`, `ar` and their other names,
+//!                                 and the library that each script loads, parents.c
 //!   HOME/tools-<tools>/toolchain  the pinned Zig that answers for them, and its digest
 //!   HOME/probes/                  see probes.zig
 //!   HOME/<module id>/<Compiler.file>
@@ -290,50 +291,37 @@ pub const Builder = struct {
     store: Store,
     diagnostic: S = "",
 
-    /// Puts the tools beside earlier ones. `Store.commit` makes readers use them. The caller holds HOME/lock.
     /// `zig` is the directory of the pinned toolchain.
-    pub fn install(a: A, io: std.Io, home: S, worker: S, library: S, shim: S, zig: S) !Builder {
+    pub const Parts = struct { worker: S, library: S, shim: S, parents: S, zig: S };
+
+    /// Puts the tools beside earlier ones. `Store.commit` makes readers use them. The caller holds HOME/lock.
+    pub fn install(a: A, io: std.Io, home: S, from: Parts) !Builder {
+        const worker, const library, const shim, const zig = .{ from.worker, from.library, from.shim, from.zig };
         const cwd = Dir.cwd();
         const toolchain = try cwd.realPathFileAlloc(io, zig, a);
         const pinned = try host.tool_broker.Tools.measure(a, io, toolchain);
-        const seen = try sees(a, io, worker, shim, pinned);
-        var store = Store{ .io = io, .home = try cwd.realPathFileAlloc(io, home, a), .tools = seen };
+        var store = Store{ .io = io, .home = try cwd.realPathFileAlloc(io, home, a), .tools = try sees(a, io, &.{ worker, shim, from.parents }, pinned) };
         for ([_]S{ "records", "probes" }) |name| try cwd.createDirPath(io, try join(a, &.{ store.home, name }));
         store.library = try std.mem.concat(a, u8, &.{ "macros-", (try hex(a, try cache.fileHash(io, cwd, library)))[0..16] });
         _ = try cwd.updateFile(io, library, cwd, try store.macroLibrary(a), .{});
-        store.tools = try named(a, store, seen);
         if (try Store.open(a, io, store.home)) |last| store.earlier = last.native;
-        // Those of a link are whole.
-        if (store.tools.ptr != seen.ptr) return .{ .store = store };
         try cwd.createDirPath(io, try store.tool(a, "bin"));
         _ = try cwd.updateFile(io, worker, cwd, try store.tool(a, "worker"), .{});
         for (host.tool_broker.Tools.names) |name| {
             _ = try cwd.updateFile(io, shim, cwd, try join(a, &.{ try store.tool(a, "bin"), name }), .{});
         }
+        _ = try cwd.updateFile(io, from.parents, cwd, try join(a, &.{ try store.tool(a, "bin"), "libblaze-host-parents.dylib" }), .{});
         try replace(io, try store.tool(a, "toolchain"), try std.mem.concat(a, u8, &.{ toolchain, "\n", try hex(a, pinned), "\n" }));
         return .{ .store = store };
     }
 
     /// All of the tools that a script can see: no path of this Mac, and not the library that runs macros.
-    fn sees(a: A, io: std.Io, worker: S, shim: S, pinned: Digest) !S {
+    fn sees(a: A, io: std.Io, programs: []const S, pinned: Digest) !S {
         var h = std.crypto.hash.Blake3.init(.{});
-        for ([_]S{ worker, shim }) |path| cache.add(&h, &try cache.fileHash(io, Dir.cwd(), path));
+        for (programs) |path| cache.add(&h, &try cache.fileHash(io, Dir.cwd(), path));
         cache.add(&h, &pinned);
         for (host.tool_broker.Tools.names) |name| cache.add(&h, name);
         return hex(a, cache.finish(&h));
-    }
-
-    /// The name that these tools have for good. Outputs contain the paths of their tools and of their own directory,
-    /// so tools that were installed under another name keep it, and a link leads there from the name that `sees` gives.
-    fn named(a: A, store: Store, seen: S) !S {
-        var buffer: [std.fs.max_path_bytes]u8 = undefined;
-        const size = Dir.cwd().readLink(store.io, try store.tool(a, ""), &buffer) catch |err| switch (err) {
-            error.FileNotFound, error.NotLink => return seen,
-            else => return err,
-        };
-        const to = buffer[0..size];
-        if (!std.mem.startsWith(u8, to, "tools-")) return error.CorruptHostStore;
-        return a.dupe(u8, to["tools-".len..]);
     }
 
     /// The stored image with its output directory. Null when nothing compiled it yet.
@@ -410,6 +398,14 @@ test "rust.host an image may read its libraries, and a reader sees only finished
     const made = try store.imageBy(a, &units, 1, @splat(2), .older);
     try t.expectEqual(1, made.reads.len);
     try t.expectEqualStrings(tool.package.dir, made.reads[0]);
+    // A script below the package's top reaches the package's own files that way.
+    try tmp.dir.createDirPath(t.io, "app/build");
+    try tmp.dir.writeFile(t.io, .{ .sub_path = "app/build/main.rs", .data = "#[path = \"../src/log.rs\"]\nmod log;\n#[path = \"../../shared/configure.rs\"]\nmod configure;\n" });
+    var deeper = units[1];
+    deeper.root = try join(a, &.{ base, "app", "build", "main.rs" });
+    const beside = try host.modules.siblings(a, t.io, deeper);
+    try t.expectEqual(1, beside.len);
+    try t.expectEqualStrings(try join(a, &.{ base, "shared" }), beside[0]);
     // The macros of a script ran before it compiled.
     units[0].target.kind = .proc_macro;
     try t.expectEqual(0, (try store.imageBy(a, &units, 1, @splat(2), .older)).reads.len);
@@ -483,14 +479,14 @@ test "rust.host a new macro library keeps the tools and the output directories o
     defer tmp.cleanup();
     const base = try tmp.dir.realPathFileAlloc(t.io, ".", a);
     for ([_]S{ "zig/lib", "moved/lib", "home" }) |name| try tmp.dir.createDirPath(t.io, name);
-    for ([_][2]S{ .{ "worker", "w" }, .{ "shim", "s" }, .{ "shim2", "t" }, .{ "one", "1" }, .{ "two", "2" }, .{ "zig/zig", "z" }, .{ "moved/zig", "z" } }) |file|
+    for ([_][2]S{ .{ "worker", "w" }, .{ "shim", "s" }, .{ "shim2", "t" }, .{ "one", "1" }, .{ "two", "2" }, .{ "parents", "p" }, .{ "zig/zig", "z" }, .{ "moved/zig", "z" } }) |file|
         try tmp.dir.writeFile(t.io, .{ .sub_path = file[0], .data = file[1] });
     const home = try join(a, &.{ base, "home" });
     const Made = struct {
         fn with(b: A, root: S, library: S, shim: S, zig: S) !Store {
-            var paths: [4]S = undefined;
-            for (&paths, [_]S{ "worker", library, shim, zig }) |*path, name| path.* = try join(b, &.{ root, name });
-            return (try Builder.install(b, t.io, try join(b, &.{ root, "home" }), paths[0], paths[1], paths[2], paths[3])).store;
+            var from = Builder.Parts{ .worker = "worker", .library = library, .shim = shim, .parents = "parents", .zig = zig };
+            inline for (comptime std.meta.fieldNames(Builder.Parts)) |name| @field(from, name) = try join(b, &.{ root, @field(from, name) });
+            return (try Builder.install(b, t.io, try join(b, &.{ root, "home" }), from)).store;
         }
     };
     const one = try Made.with(a, base, "one", "shim", "zig");
@@ -498,15 +494,6 @@ test "rust.host a new macro library keeps the tools and the output directories o
     try t.expectEqualStrings(one.tools, two.tools);
     try t.expect(!std.mem.eql(u8, try one.expanding(a), try two.expanding(a)));
     try t.expect(!std.mem.eql(u8, one.tools, (try Made.with(a, base, "one", "shim2", "zig")).tools));
-    // A link keeps the name that tools had before.
-    const old: S = &@as([64]u8, @splat('0'));
-    var dir = try tmp.dir.openDir(t.io, "home", .{});
-    defer dir.close(t.io);
-    const names = [_]S{ try std.mem.concat(a, u8, &.{ "tools-", one.tools }), try std.mem.concat(a, u8, &.{ "tools-", old }) };
-    try dir.rename(names[0], dir, names[1], t.io);
-    try dir.symLink(t.io, names[1], names[0], .{ .is_directory = true });
-    const again = try Made.with(a, base, "two", "shim", "zig");
-    try t.expectEqualStrings(old, again.tools);
-    try again.commit(a);
-    try t.expectEqualDeep(again, (try Store.open(a, t.io, home)).?);
+    try two.commit(a);
+    try t.expectEqualDeep(two, (try Store.open(a, t.io, home)).?);
 }
