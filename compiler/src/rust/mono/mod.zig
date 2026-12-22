@@ -38,6 +38,7 @@ const places = @import("../code/places.zig");
 const slices = @import("../code/slices.zig");
 const witness = @import("../types/witness.zig");
 pub const native = @import("native.zig");
+pub const unlinked = @import("linked.zig").unlinked;
 pub const foreign_fixture = @embedFile("foreign.rs");
 pub const start_fixture = @embedFile("start.rs");
 pub const mutable_fixture = @embedFile("mutable.rs");

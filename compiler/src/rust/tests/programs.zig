@@ -234,11 +234,14 @@ test "rust.code a framework import reaches the library its block names" {
     inline for (.{
         .{ "#[link(name=\"CoreFoundation\", kind=\"framework\")]", null },
         .{ "#[link(kind=\"framework\", name=\"CoreFoundation\",)]", null },
-        .{ "#[link(name=\"z\", modifiers=\"+verbatim\")]", error.GapLinkedLibrary },
+        .{ "#[link(name=\"z\", modifiers=\"+verbatim\")]", "z" },
         .{ "#[link(name=\"c\")] #[link(name=\"CoreFoundation\", kind=\"framework\")]", null },
-        .{ "#[link(name=\"nowhere\")]", error.GapLinkedLibrary },
-        .{ "#[link(name=\"z\")] #[link(name=\"objc\", kind=\"dylib\")]", error.GapLinkedLibrary },
-        .{ "#[link(name=\"CoreFoundation\", kind=\"static\")]", error.GapLinkedLibrary },
+        .{ "#[link(name=\"nowhere\")]", "nowhere" },
+        .{ "#[link(name=\"nowhere\", kind=\"static\")]", "nowhere" },
+        .{ "#[link(wasm_import_module=\"env\")] #[link(name=\"CoreFoundation\", kind=\"framework\")]", null },
+        .{ "#[link(name=\"z\")] #[link(name=\"objc\", kind=\"dylib\")]", "libz.1.dylib or libobjc.A.dylib" },
+        .{ "#[link(name=\"CoreFoundation\", kind=\"static\")]", "CoreFoundation" },
+        .{ "#[link(name=\"z\", kind=\"own\")]", error.GapLinkedLibrary },
         .{ "#[link(kind=\"framework\")]", error.GapLinkedLibrary },
     }) |case| {
         var arena = std.heap.ArenaAllocator.init(t.allocator);
@@ -247,11 +250,21 @@ test "rust.code a framework import reaches the library its block names" {
         var out: mono.Product = .{};
         errdefer std.debug.print("{s}: {?s}\n", .{ case[0], out.fault });
         const answer = compile.single(a, head ++ case[0] ++ tail, null, &out);
-        if (@as(?anyerror, case[1])) |fault| {
-            try t.expectError(fault, answer);
+        if (@TypeOf(case[1]) == @TypeOf(error.GapLinkedLibrary)) {
+            try t.expectError(case[1], answer);
             continue;
         }
         try answer;
+        const missing = try @import("../mono/linked.zig").unlinked(out.module.extern_syms.items);
+        if (@as(?[]const u8, case[1])) |library| {
+            // It has code, and no image.
+            try t.expectEqualStrings(library, missing.?.library.?);
+            try t.expectEqualStrings("CFStringConvertEncodingToWindowsCodepage", missing.?.name);
+            var code = try @import("../../codegen/aarch64.zig").compileForTest(a, &out.module);
+            try t.expectError(error.UnresolvedExternSymbol, @import("../../codegen/jit.zig").JitArena.load(a, &code));
+            continue;
+        }
+        try t.expectEqual(null, missing);
         try t.expectEqualStrings("/System/Library/Frameworks/CoreFoundation.framework/CoreFoundation!CFStringConvertEncodingToWindowsCodepage", out.module.extern_syms.items[0]);
         var code = try @import("../../codegen/aarch64.zig").compileForTest(a, &out.module);
         var image = try @import("../../codegen/jit.zig").JitArena.load(a, &code);
