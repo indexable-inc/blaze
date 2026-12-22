@@ -115,7 +115,7 @@ pub fn returned(in: check.Input) u64 {
     if (ty == .void) return in.abi.preserved;
     var out = in.abi.preserved;
     // One register holds both words of a 128-bit float.
-    for (0..if (ty.isPair() and ty != .pair_quad) 2 else 1) |half| {
+    for (0..if (ty.isPair() and ty != .pair_quad) ty.parts() else 1) |half| {
         const k: u6 = if (ty.isPair()) check.halfRegister(ty, @intCast(half)) else if (ty.isFloat()) 8 else 0;
         out |= @as(u64, 1) << (if (k >= 8) FP + k - 8 else k);
     }

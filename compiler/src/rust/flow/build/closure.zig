@@ -62,6 +62,14 @@ pub const Environment = struct {
         for (s.statements.items) |*x| if (x.* == .mention) {
             // `_` captures nothing.
             x.mention = w.place(x.mention) catch |e| if (e == error.GapCapturePath) .of(@fromBackingInt(1)) else return e;
+        } else if (x.* == .assign and x.assign.value == .ref and x.assign.value.ref.kind == .fake) {
+            // A guard relies on this pointer. When only what is behind it was captured, the closure has
+            // no way to change it, and its own reference stands for it.
+            const from = &x.assign.value.ref.place;
+            from.* = try w.pointer(from.*);
+            const t = try g.placeType(s.ts, s.locals.items, s.projections.items, from.*);
+            const borrowed = try s.ts.make(.{ .ref = .{ .region = .re_erased, .ty = t, .mutability = .not } });
+            s.locals.items[@backingInt(x.assign.place.local)].ty = borrowed;
         } else try w.visit(x);
         for (s.blocks.items) |*x| try w.visit(&x.terminator);
         for (s.operands.items) |*x| try w.visit(x);
@@ -114,8 +122,8 @@ fn Rewrite(comptime S: type) type {
                 }) break false;
             } else true;
         }
-        /// The pointer whose metadata is the length of a slice. When the closure captured the slice
-        /// behind it by reference, that reference has the same length, and the pointer is not there.
+        /// The pointer that a length is read from or a guard relies on. When the closure captured what is
+        /// behind it by reference, that reference points at the same value, and the pointer is not there.
         fn pointer(w: *@This(), p: g.Place) !g.Place {
             return w.place(p) catch |err| {
                 const local = w.stands.get(p.local) orelse return err;

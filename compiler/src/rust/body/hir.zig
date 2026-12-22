@@ -97,15 +97,12 @@ pub const Node = union(enum) {
     method: struct { receiver: Expr, name: ids.Symbol, args_generic: ?*const Path.Args, args: Range(Expr) },
     field: struct { value: Expr, name: ids.Symbol },
     index: struct { value: Expr, index: Expr },
-    /// `early`: what the condition made ends before the `else`, as edition 2024 says.
-    /// The edition is the one the `if` was written in, which a macro of another crate changes.
-    if_: struct { cond: Expr, then: Expr, else_: Opt(Expr), early: bool = false },
+    if_: struct { cond: Expr, then: Expr, else_: Opt(Expr) },
     /// Boolean; its bindings live in the rest of the condition and the `then`.
     let_: struct { pat: Pat, value: Expr },
     match: struct { value: Expr, arms: Range(Arm), source: MatchSource },
     loop: struct { body: Expr, source: LoopSource },
-    /// `early`: what the tail made ends before the locals, by the edition the block was written in.
-    block: struct { stmts: Range(Stmt), tail: Opt(Expr), is_unsafe: bool, grant: @import("../syntax/hazard.zig").Set = .all, labelled: bool, early: bool = false, with: ?*const With = null },
+    block: struct { stmts: Range(Stmt), tail: Opt(Expr), is_unsafe: bool, grant: @import("../syntax/hazard.zig").Set = .all, labelled: bool, with: ?*const With = null },
     /// `const { .. }`; a body of its own.
     const_block: Def,
     break_: struct { label: Label, value: Opt(Expr) },
@@ -224,6 +221,37 @@ pub const Body = struct {
     capabilities: []const Capability = &.{},
     /// How many `inline_for` there are.
     unrolled: u32 = 0,
+    /// Of the owner's own tokens.
+    edition: ids.Edition = .rust2024,
+    /// Places of another edition: a macro keeps the one of the crate that wrote it. Sorted.
+    foreign: []const Foreign = &.{},
+
+    pub const Foreign = struct {
+        place: names.Place,
+        edition: ids.Edition,
+
+        pub fn order(place: names.Place, x: Foreign) std.math.Order {
+            const buffer = std.math.order(@backingInt(place.buffer), @backingInt(x.place.buffer));
+            return if (buffer != .eq) buffer else std.math.order(@backingInt(place.node), @backingInt(x.place.node));
+        }
+        pub fn before(_: void, x: Foreign, y: Foreign) bool {
+            return order(x.place, y) == .lt;
+        }
+    };
+
+    pub fn editionAt(self: *const Body, origin: Origin) ids.Edition {
+        const i = std.sort.binarySearch(Foreign, self.foreign, origin.place, Foreign.order) orelse return self.edition;
+        return self.foreign[i].edition;
+    }
+
+    /// Until edition 2024 what an `if let` made lives through its `else`, and what a block's tail made
+    /// outlives the block's locals.
+    pub fn longTemporaries(self: *const Body, origin: Origin) bool {
+        return switch (self.editionAt(origin)) {
+            .rust2015, .rust2018, .rust2021 => true,
+            .rust2024, .blaze => false,
+        };
+    }
 
     pub fn list(self: *const Body, r: anytype) []const @TypeOf(r).Item {
         return switch (@TypeOf(r).Item) {

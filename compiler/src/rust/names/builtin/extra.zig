@@ -89,7 +89,7 @@ const Input = struct {
                 if (text.len == 0) return error.MissingDeriveTypeSpelling;
                 try out.appendSlice(a, text);
             }
-            if (i + 1 == in.end or !v.origin(i).joint) try out.append(a, ' ');
+            try out.append(a, ' ');
         }
     }
 

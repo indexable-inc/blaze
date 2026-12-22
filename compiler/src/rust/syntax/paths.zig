@@ -9,7 +9,7 @@ const attrs = @import("attrs.zig").attrs;
 
 pub const Mode = enum { ty, expr, simple };
 fn lt(tag: Tag) bool {
-    return tag == .lt or tag == .shl;
+    return tag == .lt or tag == .shl or tag == .l_arrow;
 }
 fn gt(tag: Tag) bool {
     return switch (tag) {
@@ -79,7 +79,8 @@ fn segments(p: *P, mode: Mode) E!void {
         if (mode != .simple) {
             const fish = p.tag() == .colon_colon and (lt(p.peek(1)) or (mode == .ty and p.peek(1) == .l_paren));
             if (fish) _ = p.bump();
-            if (fish or mode == .ty) {
+            const captured = lt(p.tag()) and if (p.tokens.origin) |o| o[p.pos].arguments else false;
+            if (fish or mode == .ty or captured) {
                 if (lt(p.tag())) args = try angles(p) else if (p.tag() == .l_paren) args = try parens(p);
             }
         }

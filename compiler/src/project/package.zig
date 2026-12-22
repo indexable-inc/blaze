@@ -22,8 +22,8 @@ pub const Options = struct {
     file: ?S = null,
     /// Where sources may lie. Without any, in the packages of the plan and in `dir`.
     roots: []const S = &.{},
-    /// The library alone with what it needs, or every target.
-    goal: enum { library, targets },
+    /// The library, or the programs of a package without one; or every target.
+    goal: enum { main, targets },
     graph: graph.Options = .{},
     pool: ?*WorkPool = null,
     /// Crates that other programs built, for one thread. The package is valid until it is released.
@@ -35,8 +35,8 @@ pub const Options = struct {
 pub const Package = struct {
     plan: session.Session.Plan,
     front: session.Session,
-    /// The library with `Options.goal` `.library`, otherwise the last target.
-    root: usize,
+    /// `session.mainUnits` with `Options.goal` `.main`, otherwise every target.
+    roots: []const usize,
     graph_ns: u64,
     graph_instructions: u64,
     /// Equal when its crate and all that it depends on are built from the same.
@@ -48,13 +48,16 @@ pub const Package = struct {
         const meter = Meter.start(.thread);
         const units = if (o.file) |name| try a.dupe(Unit, &.{try alone(a, o.dir, name, o.graph.target)}) else try graph.plan(a, cache, o.dir, o.graph);
         if (units.len == 0) return error.NoTargets;
-        const root = switch (o.goal) {
-            .library => try session.libraryUnit(units, o.dir),
-            .targets => units.len - 1,
+        const main = switch (o.goal) {
+            .main => try session.mainUnits(a, units, o.dir),
+            .targets => blk: {
+                const all = try a.alloc(usize, units.len);
+                for (all, 0..) |*to, i| to.* = i;
+                break :blk all;
+            },
         };
-        var plan = try session.Session.Plan.init(a, units, root);
+        var plan = try session.Session.Plan.init(a, units, main);
         if (o.goal == .targets) {
-            @memset(plan.needed, true);
             // Cargo runs rustc in the workspace's directory, so its own files have paths from there.
             plan.printed = .{ .dir = if (o.file == null) try graph.workspaceDir(a, cache, o.dir) else o.dir, .as = "" };
         }
@@ -73,15 +76,17 @@ pub const Package = struct {
             }
         }
         if (replay) |r| {
-            try r.outputs(a, &plan, .corpus);
+            try r.outputs(a, &plan);
             try roots.append(a, r.store.home);
         }
         var front = if (lib) |l| try l.program(a) else try session.Session.init(a, &.{});
         const keys = try plan.keys(a);
-        const inputs = std.mem.readInt(u64, keys[root][0..8], .little);
+        var whole = std.hash.Wyhash.init(0);
+        for (main) |i| whole.update(&keys[i]);
+        const inputs = whole.final();
         if (o.unless != 0 and inputs == o.unless) return error.Unchanged;
         if (o.held) |held| try held.shared.build(&plan, keys, &front, .{ .io = cache.io, .roots = roots.items }, held) else _ = try files.build(&plan, &front, .{ .io = cache.io, .roots = roots.items }, o.pool);
-        return .{ .plan = plan, .front = front, .root = root, .graph_ns = planned, .graph_instructions = instructions, .inputs = inputs };
+        return .{ .plan = plan, .front = front, .roots = main, .graph_ns = planned, .graph_instructions = instructions, .inputs = inputs };
     }
 
     /// Every crate of the plan, in build order.

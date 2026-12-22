@@ -10,6 +10,26 @@
 extern char **environ;
 extern int sandbox_init_with_parameters(const char *, unsigned long long, const char **, char **);
 
+// The system limits the processes of a user, not of a guest, and other work of this user starts some too. So the
+// limit leaves room for that work, and the supervisor counts the guest's own. A guest whose probe could not start
+// takes that for an answer. So a run that came near the limit does not count.
+enum { ROOM = 256, NEAR = 64, OWN = 16 };
+
+// A script has seconds. The pinned C toolchain runs for it as a guest of its own ("+tool"), with room for one large
+// source file. A script that may ask for tools ("+tools") does not lose time to them, up to `all`.
+struct bounds { rlim_t cpu, file, files; uint64_t wall, all, memory; };
+static const struct bounds SCRIPT = {5, 64 << 20, 64, 5000000000ull, 900000000000ull, 256ull << 20};
+// The processor time bounds the work of a program and of each probe it starts. The clock only ends one that waits for
+// ever: on a loaded machine probes that need one second of processor time took more than five.
+static const struct bounds PROGRAM = {5, 64 << 20, 64, 60000000000ull, 900000000000ull, 256ull << 20};
+static const struct bounds TOOL = {600, 1ull << 30, 1024, 600000000000ull, 600000000000ull, 4ull << 30};
+
+// Without a buffer the system only estimates the space needed.
+static int processes(uint32_t kind, uint32_t id) {
+    static pid_t pids[32768];
+    return proc_listpids(kind, id, pids, sizeof(pids)) / (int)sizeof(pid_t);
+}
+
 static int limit(int kind, rlim_t value) {
     struct rlimit bounds = {value, value};
     return setrlimit(kind, &bounds);
@@ -17,34 +37,51 @@ static int limit(int kind, rlim_t value) {
 
 static int guest(int argc, char **argv) {
     if (argc < 4) return 64;
-    if (limit(RLIMIT_CORE, 0) || limit(RLIMIT_CPU, 5) ||
-        limit(RLIMIT_FSIZE, 64 << 20) || limit(RLIMIT_NOFILE, 64)) {
+    const int tool = argc > 6 && !strcmp(argv[4], "+tool");
+    const struct bounds *b = tool ? &TOOL : &SCRIPT;
+    if (limit(RLIMIT_CORE, 0) || limit(RLIMIT_CPU, b->cpu) ||
+        limit(RLIMIT_FSIZE, b->file) || limit(RLIMIT_NOFILE, b->files)) {
         perror("setrlimit");
         return 65;
     }
-    if (chdir(argv[2])) {
-        perror(argv[2]);
+    const char *cwd = tool ? argv[6] : argv[2];
+    if (chdir(cwd)) {
+        perror(cwd);
         return 66;
     }
     enum { MAX_ROOTS = 128 };
     // Options come before the roots. "+exec" runs IMAGE as a program,
-    // "+rustc" also lets it start one named compiler probe, "+library" open one
-    // named library.
+    // "+library" also lets it open one named library. "+tools SHIMS PRIVATE" also lets it start the programs
+    // in SHIMS, which only write a request to PRIVATE/ask and wait for
+    // PRIVATE/answer. "+tool CACHE CWD" runs IMAGE with the arguments after
+    // "--"; it may start itself again.
     int first = 4, program = 0;
-    const char *probe = argv[1], *library = argv[1];
+    const char *library = argv[1], *shims = NULL, *private = NULL, *store = NULL;
+    if (tool) {
+        program = 1;
+        store = argv[5];
+        first = 7;
+    }
     if (first < argc && !strcmp(argv[first], "+exec")) {
         program = 1;
         first++;
-        if (first + 1 < argc && !strcmp(argv[first], "+rustc")) {
-            probe = argv[first+1];
-            first += 2;
-        }
         if (first + 1 < argc && !strcmp(argv[first], "+library")) {
             library = argv[first+1];
             first += 2;
         }
+        if (first + 2 < argc && !strcmp(argv[first], "+tools")) {
+            shims = argv[first+1];
+            private = argv[first+2];
+            first += 3;
+        }
     }
-    const char *params[11+2*MAX_ROOTS] = {"IMAGE", argv[1], "SOURCE", argv[2], "OUT", argv[3], "PROBE", probe, "LIBRARY", library};
+    // Never NULL: the profile names every parameter's path only where it is granted.
+    const char *none = argv[1];
+    enum { FIXED = 16 };
+    char ask[4096];
+    if (snprintf(ask, sizeof(ask), "%s/ask", private ? private : none) >= (int)sizeof(ask)) return 64;
+    const char *params[FIXED+1+2*MAX_ROOTS] = {"IMAGE", argv[1], "SOURCE", argv[2], "OUT", argv[3], "LIBRARY", library,
+        "SHIMS", shims ? shims : none, "PRIVATE", private ? private : none, "CACHE", store ? store : none, "ASK", ask};
     char names[MAX_ROOTS][16], profile[16384] =
         "(version 1)(deny default)"
         "(allow file-read* (subpath (param \"SOURCE\")) (subpath (param \"OUT\")) (literal (param \"IMAGE\")))"
@@ -53,13 +90,20 @@ static int guest(int argc, char **argv) {
     // Both programs start confined: exec keeps the profile, and a fork cannot
     // reach any other executable. The loader needs its own files and nothing else.
     if (program) strcat(profile,
-        "(allow process-exec (literal (param \"IMAGE\")) (literal (param \"PROBE\")))"
-        "(allow file-read* (literal (param \"PROBE\")) (literal \"/usr/lib/dyld\") (literal \"/\") (literal \"/dev/null\"))"
+        "(allow process-exec (literal (param \"IMAGE\")))"
+        "(allow file-read* (literal \"/usr/lib/dyld\") (literal \"/\") (literal \"/dev/null\"))"
         "(allow file-write-data (literal \"/dev/null\"))"
-        "(allow file-map-executable (literal (param \"PROBE\")))"
         // std aligns its stack guard to the page size.
         "(allow sysctl-read (sysctl-name \"hw.pagesize_compat\") (sysctl-name \"hw.pagesize\"))");
-    if (probe != argv[1]) strcat(profile, "(allow process-fork)");
+    if (shims || tool) strcat(profile, "(allow process-fork)");
+    if (shims) strcat(profile,
+        "(allow process-exec file-read* file-map-executable (subpath (param \"SHIMS\")))"
+        "(allow file-read* (subpath (param \"PRIVATE\")))"
+        "(allow file-write* (require-all (subpath (param \"ASK\")) (vnode-type REGULAR-FILE)))");
+    // Zig looks its own path up, which reads the attributes of every parent.
+    if (tool) strcat(profile,
+        "(allow file-read* file-write* (subpath (param \"CACHE\")))"
+        "(allow file-read-metadata (path-ancestors (param \"IMAGE\")) (path-ancestors (param \"SOURCE\")) (path-ancestors (param \"OUT\")) (path-ancestors (param \"CACHE\")))");
     if (library != argv[1]) strcat(profile, "(allow file-read* file-map-executable (literal (param \"LIBRARY\")))");
     size_t pos = strlen(profile);
     const int roots = first;
@@ -67,33 +111,34 @@ static int guest(int argc, char **argv) {
         int i = first - roots;
         if (i >= MAX_ROOTS) return 64;
         snprintf(names[i], sizeof(names[i]), "DEP%d", i);
-        params[10+2*i] = names[i];
-        params[11+2*i] = argv[first++];
+        params[FIXED+2*i] = names[i];
+        params[FIXED+1+2*i] = argv[first++];
         int n = snprintf(profile+pos, sizeof(profile)-pos,
                          "(allow file-read* (subpath (param \"%s\")))", names[i]);
         if (n < 0 || (size_t)n >= sizeof(profile)-pos) return 64;
         pos += n;
     }
-    if (probe != argv[1]) {
-        // The limit counts every process of this user, so allow a few more than now.
-        // Without a buffer the answer is only an estimate of the space needed.
-        static pid_t pids[32768];
-        int used = proc_listpids(PROC_UID_ONLY, getuid(), pids, sizeof(pids)) / (int)sizeof(pid_t);
-        if (used <= 0 || limit(RLIMIT_NPROC, used + 16)) return 65;
-    }
+    // The guest shall not see this variable, with or without tools.
+    const char *most = getenv("MOST");
+    if (!most || ((shims || tool) && limit(RLIMIT_NPROC, atoi(most))) || unsetenv("MOST")) return 65;
     char *reason = NULL;
     if (sandbox_init_with_parameters(profile, 0, params, &reason)) {
         fprintf(stderr, "sandbox_init: %s\n", reason ? reason : "failed");
         return 67;
     }
-    for (int i = first; i < argc; i++) {
-        if (putenv(argv[i])) return 68;
+    int last = first;
+    for (; last < argc && !(tool && !strcmp(argv[last], "--")); last++) {
+        if (putenv(argv[last])) return 68;
     }
-    if (setenv("CARGO_MANIFEST_DIR", argv[2], 1) || setenv("OUT_DIR", argv[3], 1)) return 68;
+    if (!tool && (setenv("CARGO_MANIFEST_DIR", argv[2], 1) || setenv("OUT_DIR", argv[3], 1))) return 68;
+    if (private && setenv("BLAZE_TOOLS", private, 1)) return 68;
     if (program) {
         // The loader reads this environment, so it must not carry loader variables.
         for (char **v = environ; *v; v++) if (!strncmp(*v, "DYLD_", 5)) return 68;
-        char *args[] = {argv[1], NULL};
+        char *alone[] = {argv[1], NULL};
+        if (tool && last == argc) return 64;
+        char **args = tool ? argv + last : alone;
+        args[0] = argv[1];
         execv(argv[1], args);
         perror(argv[1]);
         return 69;
@@ -108,6 +153,7 @@ static int guest(int argc, char **argv) {
     return entry();
 }
 
+#include <dirent.h>
 #include <errno.h>
 #include <signal.h>
 #include <spawn.h>
@@ -115,23 +161,55 @@ static int guest(int argc, char **argv) {
 #include <sys/wait.h>
 #include <time.h>
 
+static uint64_t resident(pid_t group) {
+    static pid_t pids[4096];
+    int count = proc_listpids(PROC_PGRP_ONLY, group, pids, sizeof(pids)) / (int)sizeof(pid_t);
+    uint64_t sum = 0;
+    struct proc_taskinfo info;
+    for (int i = 0; i < count; i++)
+        if (proc_pidinfo(pids[i], PROC_PIDTASKINFO, 0, &info, sizeof(info)) == sizeof(info)) sum += info.pti_resident_size;
+    return sum;
+}
+
+// The driver takes a request away once its answer is there. A half-written one has no such name yet.
+static int asking(const char *ask) {
+    DIR *dir = opendir(ask);
+    if (!dir) return 0;
+    int found = 0;
+    for (struct dirent *e; !found && (e = readdir(dir));) found = e->d_namlen > 5 && !strcmp(e->d_name + e->d_namlen - 5, ".json");
+    closedir(dir);
+    return found;
+}
+
 // Never rely on timers or descriptors controlled by the guest.
-static int supervise(pid_t pid) {
+static int supervise(pid_t pid, int most, const struct bounds *b, const char *ask) {
     int queue = kqueue();
     if (queue < 0) return 71;
     struct kevent ev;
     EV_SET(&ev, pid, EVFILT_PROC, EV_ADD | EV_ONESHOT, NOTE_EXIT, 0, NULL);
     if (kevent(queue, &ev, 1, NULL, 0, NULL) < 0 && errno != ESRCH) return 71;
     const uint64_t start = clock_gettime_nsec_np(CLOCK_MONOTONIC);
+    uint64_t before = start, waited = 0;
+    int crowded = 0;
     for (;;) {
         int status;
+        if (processes(PROC_UID_ONLY, getuid()) + NEAR >= most) crowded = 1;
+        if (processes(PROC_PGRP_ONLY, pid) > OWN) return 76;
         int result = waitpid(pid, &status, WNOHANG);
+        if (result == pid && crowded) return 75;
+        // A tool that a signal ended said nothing about its input. Limits end it that way.
+        if (result == pid && b == &TOOL && !WIFEXITED(status)) return 77;
         if (result == pid) return WIFEXITED(status) && WEXITSTATUS(status) == 0 ? 0 : 72;
         if (result < 0 || getppid() == 1) return 71;
-        if (clock_gettime_nsec_np(CLOCK_MONOTONIC) - start > 5000000000ull) return 73;
+        const uint64_t now = clock_gettime_nsec_np(CLOCK_MONOTONIC);
+        if (ask && asking(ask)) waited += now - before;
+        before = now;
+        if (now - start - waited > b->wall || now - start > b->all) return 73;
         struct proc_taskinfo info;
-        if (proc_pidinfo(pid, PROC_PIDTASKINFO, 0, &info, sizeof(info)) == sizeof(info)) {
-            if (info.pti_resident_size > (256ull << 20)) return 74;
+        if (b == &TOOL) {
+            if (resident(pid) > b->memory) return 74;
+        } else if (proc_pidinfo(pid, PROC_PIDTASKINFO, 0, &info, sizeof(info)) == sizeof(info)) {
+            if (info.pti_resident_size > b->memory) return 74;
         } else if (errno != ESRCH) return 71;
         struct timespec tick = {0, 2000000};
         if (kevent(queue, NULL, 0, &ev, 1, &tick) < 0 && errno != EINTR) return 71;
@@ -151,11 +229,20 @@ int main(int argc, char **argv) {
         posix_spawn_file_actions_addinherit_np(&files, STDERR_FILENO)) return 71;
     char *path = argv[0];
     argv[0] = "@worker";
-    char *clean[] = {NULL};
+    int used = processes(PROC_UID_ONLY, getuid());
+    if (used <= 0) return 71;
+    char most[32];
+    snprintf(most, sizeof(most), "MOST=%d", used + ROOM);
+    char *clean[] = {most, NULL};
     pid_t pid;
     if (posix_spawn(&pid, path, &files, &attr, argv, clean)) return 71;
-    int code = supervise(pid);
-    if (code && code != 72) {
+    const struct bounds *b = argc > 6 && !strcmp(argv[4], "+tool") ? &TOOL : argc > 4 && !strcmp(argv[4], "+exec") ? &PROGRAM : &SCRIPT;
+    char ask[4096];
+    int asks = 0;
+    for (int i = 4; !asks && b == &PROGRAM && i + 2 < argc && argv[i][0] != '/' && !strchr(argv[i], '='); i += argv[i][1] == 'e' ? 1 : 2)
+        if (!strcmp(argv[i], "+tools")) asks = snprintf(ask, sizeof(ask), "%s/ask", argv[i+2]) < (int)sizeof(ask);
+    int code = supervise(pid, used + ROOM, b, asks ? ask : NULL);
+    if (code && code != 72 && code != 75 && code != 77) {
         kill(pid, SIGKILL);
         waitpid(pid, NULL, 0);
     }

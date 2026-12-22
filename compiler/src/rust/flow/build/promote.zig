@@ -29,7 +29,7 @@ pub fn collect(facts: *Facts, solver: anytype, h: *const hir.Body, t: *const typ
     const a = solver.table.a;
     var w: Search(@TypeOf(solver)) = .{ .facts = facts, .solver = solver, .h = h, .t = t };
     for (t.annotations) |ann| switch (ann.on) {
-        .pat => {},
+        .pat, .constructor => {},
         .args, .owner, .signature => {},
         .expr => |e| if (solver.ts.flags(ann.ty).has_region) try w.annotated.put(a, e, {}),
     };

@@ -162,7 +162,7 @@ pub fn Auto(comptime Q: type) type {
             const args = try s.table.resolve(found.args);
             if (s.ts.flags(args).has_infer) return .refused;
             const imp = try s.q.impl(found.def);
-            var seen: outlives.Repeats = .{ .ts = s.ts };
+            var seen: outlives.Repeats = .{ .ts = s.ts, .args = s.ts.items(args) };
             _ = try seen.visit(imp.trait.?.args);
             if (seen.sensitive and outlives.mentions(s.ts, list)) return .refused;
             for (try s.q.predicates(found.def)) |p| switch (s.ts.get(p)) {

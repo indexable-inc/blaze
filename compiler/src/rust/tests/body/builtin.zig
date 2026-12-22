@@ -105,6 +105,24 @@ test "rust.body resolved assembly aliases, split outputs and local operands" {
         \\    unsafe { emit!("{} {} {} {}", in(reg) y, inout(reg) x, const 7, const 2u32 + 3, options(nostack)); }
         \\}
     , typed);
+    const vectors = "#[lang=\"sized\"] trait Limit {} #[lang=\"copy\"] trait Same {} impl Same for u64 {} #[repr(simd)] struct V([i32; 4]); impl Same for V {} #[repr(simd)] struct U([u32; 4]); impl Same for U {} #[repr(simd)] struct F([f32; 4]); impl Same for F {} " ++
+        "#[repr(simd)] struct Only([i32; 4]); #[repr(simd)] struct Odd([i32; 3]); impl Same for Odd {} #[lang=\"maybe_uninit\"] union Raw<X> { none: (), some: X } struct Pair(u64); ";
+    inline for ([_]struct { []const u8, ?anyerror }{
+        .{ "(x: V, y: U)", null },
+        .{ "(x: V, y: F)", error.AssemblyRegisterWidth },
+        .{ "(x: Only, y: Only)", error.AssemblyOperandNotCopy },
+        .{ "(x: Odd, y: Odd)", error.AssemblyRegisterClass },
+        .{ "(x: Pair, y: Pair)", error.AssemblyOperandType },
+        .{ "(x: Raw<V>, y: V)", null },
+        .{ "(x: Raw<Pair>, y: Pair)", error.AssemblyOperandType },
+        .{ "(x: u64, y: *const u8)", null },
+        .{ "(x: u64, y: f64)", error.AssemblyRegisterWidth },
+        .{ "(x: u128, y: u128)", error.AssemblyRegisterClass },
+    }) |case| {
+        errdefer std.debug.print("{s}\n", .{case[0]});
+        const source = declaration ++ vectors ++ "fn example" ++ case[0] ++ " { let mut to = y; unsafe { emit!(\"{0}\", inout(vreg) x => to); } }";
+        if (case[1]) |err| try testing.expectError(err, inspect(a, source, typed)) else _ = try inspect(a, source, typed);
+    }
     const branch = try fixture(a, declaration ++
         \\fn example() { emit!("{}",label {loop {}},options(noreturn)) }
     );

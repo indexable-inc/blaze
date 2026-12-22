@@ -48,13 +48,12 @@ const profile =
     \\(allow signal (target self))
 ;
 
-/// What the program says without arguments or environment, for a comparison. Both paths are canonical.
-pub fn capture(a: A, io: Io, package: S, real: S) !std.process.RunResult {
+/// What the program says without arguments, for a comparison. `env` is all of its environment. Both paths are canonical.
+pub fn capture(a: A, io: Io, package: S, real: S, env: *const std.process.Environ.Map) !std.process.RunResult {
     if (builtin.os.tag != .macos) return error.GapConfinedRunner;
-    const none: std.process.Environ.Map = .init(a);
     return std.process.run(a, io, .{
         .argv = try wrapped(a, package, real, &.{}),
-        .environ_map = &none,
+        .environ_map = env,
         .timeout = .{ .duration = .{ .clock = .awake, .raw = .fromSeconds(10) } },
         .stdout_limit = .limited(1 << 20),
         .stderr_limit = .limited(1 << 20),

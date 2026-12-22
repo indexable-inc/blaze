@@ -30,6 +30,8 @@ pub const Op = union(enum) {
     neg,
     abs,
     round: Round,
+    /// The smaller or larger float, or the other one where one is a NaN. Equal lanes give either.
+    number: enum { min, max },
     /// No constant function can ask for it, so it has no lanes for the evaluator.
     sqrt,
     /// `exact` rounds once; the other may round the product too.
@@ -53,7 +55,7 @@ pub const Op = union(enum) {
         return switch (op) {
             .bits => |b| b.arity(),
             .neg, .abs, .round, .sqrt, .cast, .splat, .bitmask => 1,
-            .binary, .compare, .extract => 2,
+            .binary, .compare, .number, .extract => 2,
             .shuffle, .insert, .select, .fused, .memory => 3,
             .fold => |f| if (f == .add_ordered or f == .mul_ordered) 2 else 1,
         };

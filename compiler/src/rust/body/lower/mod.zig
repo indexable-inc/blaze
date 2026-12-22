@@ -56,6 +56,7 @@ pub fn lower(a: A, names: anytype, owner: ids.Def, symbols: *Symbols) Error!h.Bo
     const place = row.place;
     var b: Builder(@TypeOf(names)) = .{ .a = a, .names = names, .symbols = symbols, .buffer = place.buffer, .scope = .{ .owner = owner } };
     const tr = b.tree();
+    b.edition = b.source().tokens.editionAt(@backingInt(tr.token(place.node)));
     var params: []P = &.{};
     var deferred: h.Range(h.Stmt) = .{};
     const n = if (row.kind == .anon_const or row.kind == .global_asm) place.node else switch (tr.get(place.node)) {
@@ -87,7 +88,8 @@ pub fn lower(a: A, names: anytype, owner: ids.Def, symbols: *Symbols) Error!h.Bo
     const body = n.unwrap() orelse return error.MissingBody;
     const inner = try b.expr(body);
     const value = if (deferred.len == 0) inner else try b.push(body, .{ .block = .{ .stmts = deferred, .tail = .of(inner), .is_unsafe = false, .labelled = false } });
-    return .{ .owner = owner, .params = params, .value = value, .exprs = b.exprs.items, .expr_origins = b.origins.items, .pats = b.pats.items, .pat_origins = b.pat_origins.items, .ty_nodes = b.types.items, .locals = b.locals.items, .arms = b.arms.items, .stmts = b.stmts.items, .field_inits = b.fields.items, .field_pats = b.pattern_fields.items, .extra = b.words.items, .unrolled = b.unrolled, .capabilities = b.capabilities.items };
+    std.mem.sortUnstable(h.Body.Foreign, b.foreign.items, {}, h.Body.Foreign.before);
+    return .{ .owner = owner, .params = params, .value = value, .exprs = b.exprs.items, .expr_origins = b.origins.items, .pats = b.pats.items, .pat_origins = b.pat_origins.items, .ty_nodes = b.types.items, .locals = b.locals.items, .arms = b.arms.items, .stmts = b.stmts.items, .field_inits = b.fields.items, .field_pats = b.pattern_fields.items, .extra = b.words.items, .unrolled = b.unrolled, .edition = b.edition, .foreign = b.foreign.items, .capabilities = b.capabilities.items };
 }
 
 pub fn reserve(comptime T: type, a: A, items: *List(T), count: u32) Error!u32 {
@@ -110,6 +112,8 @@ fn Builder(comptime Names: type) type {
         depth: u16 = 0,
         exprs: List(h.Node) = .empty,
         origins: List(h.Origin) = .empty,
+        edition: ids.Edition = undefined,
+        foreign: List(h.Body.Foreign) = .empty,
         pats: List(h.PatNode) = .empty,
         pat_origins: List(h.Origin) = .empty,
         types: List(h.Origin) = .empty,
@@ -144,6 +148,13 @@ fn Builder(comptime Names: type) type {
         fn origin(b: *B, i: I) h.Origin {
             return .{ .place = b.placeOf(i), .token = b.tree().token(i) };
         }
+        /// The same for a row whose meaning can depend on the edition.
+        fn written(b: *B, i: I) Error!h.Origin {
+            const o = b.origin(i);
+            const edition = b.source().tokens.editionAt(@backingInt(o.token));
+            if (edition != b.edition) try b.foreign.append(b.a, .{ .place = o.place, .edition = edition });
+            return o;
+        }
         pub fn text(b: *B, tok: t.Token) ids.Symbol {
             return b.source().tokens.text[@backingInt(tok)];
         }
@@ -177,13 +188,13 @@ fn Builder(comptime Names: type) type {
         pub fn push(b: *B, i: I, node: h.Node) Error!E {
             const id = try reserve(h.Node, b.a, &b.exprs, 1);
             b.exprs.items[id] = node;
-            try b.origins.append(b.a, b.origin(i));
+            try b.origins.append(b.a, try b.written(i));
             return @fromBackingInt(id);
         }
         pub fn pushPat(b: *B, i: I, node: h.PatNode) Error!P {
             const id = try reserve(h.PatNode, b.a, &b.pats, 1);
             b.pats.items[id] = node;
-            try b.pat_origins.append(b.a, b.origin(i));
+            try b.pat_origins.append(b.a, try b.written(i));
             return @fromBackingInt(id);
         }
         pub fn tyNode(b: *B, i: I) Error!h.TyNode {
@@ -231,6 +242,15 @@ fn Builder(comptime Names: type) type {
             }
             return .{ .path = try b.path(i, p) };
         }
+        /// The owner of the `Self` that `<Self>::X` has in its brackets, so that it is `Self::X`.
+        fn bareSelf(b: *B, ty_: I) Error!?ids.Def {
+            const tr = b.tree();
+            var n = ty_;
+            while (tr.tag(n) == .ty_paren) n = tr.as(.ty_paren, n).ty;
+            if (tr.tag(n) != .ty_path) return null;
+            const p = try b.lookup(tr.as(.ty_path, n).path);
+            return if (p.unresolved == 0 and p.res == .self_type) p.res.self_type else null;
+        }
         pub fn path(b: *B, i: I, res: defs.Partial) Error!*const h.Path {
             const tr = b.tree();
             const x = tr.as(.path, i);
@@ -239,11 +259,11 @@ fn Builder(comptime Names: type) type {
             var unresolved: usize = res.unresolved;
             if (x.qself != .none) {
                 if (x.trait_len >= segs.len) return error.QualifiedPath;
-                const subject = try b.tyNode(x.qself);
                 unresolved = segs.len - x.trait_len;
                 if (x.trait_len == 0) {
-                    base = .{ .ty = subject };
+                    base = if (try b.bareSelf(x.qself)) |owner| .{ .res = .{ .self_type = owner } } else .{ .ty = try b.tyNode(x.qself) };
                 } else {
+                    const subject = try b.tyNode(x.qself);
                     if (res.res != .def) return error.QualifiedPath;
                     const d = res.res.def;
                     const row = b.names.row(d);
@@ -418,13 +438,6 @@ fn Builder(comptime Names: type) type {
             }
             return b.statements(i, x);
         }
-        /// Whether temporaries of `i` end as they do since edition 2024.
-        fn early(b: *B, i: I) bool {
-            return switch (b.source().tokens.editionAt(@backingInt(b.source().tree.token(i)))) {
-                .rust2015, .rust2018, .rust2021 => false,
-                .rust2024, .blaze => true,
-            };
-        }
         pub fn statements(b: *B, i: I, x: @FieldType(t.Node, "block")) Error!E {
             const id = try b.push(i, .err);
             if (x.label != .none) try b.labels.put(b.a, b.placeOf(i), id);
@@ -444,7 +457,7 @@ fn Builder(comptime Names: type) type {
             const list = b.pending_stmts.items[mark..];
             const start = try reserve(h.Stmt, b.a, &b.stmts, @intCast(list.len));
             @memcpy(b.stmts.items[start..], list);
-            b.exprs.items[@backingInt(id)] = .{ .block = .{ .stmts = .{ .start = start, .len = @intCast(list.len) }, .tail = tail, .is_unsafe = x.kind == .unsafe_, .grant = x.grant, .labelled = x.label != .none, .early = b.early(i) } };
+            b.exprs.items[@backingInt(id)] = .{ .block = .{ .stmts = .{ .start = start, .len = @intCast(list.len) }, .tail = tail, .is_unsafe = x.kind == .unsafe_, .grant = x.grant, .labelled = x.label != .none } };
             return id;
         }
         // The expansion's braces are a parser container, not a lexical scope.
@@ -521,7 +534,8 @@ fn Builder(comptime Names: type) type {
             const groups = try b.a.alloc(h.Path.Args, 1);
             groups[0] = .{ .segment = 0, .explicit = explicit[0..filled], .inferred_lifetimes = true };
             path_.args = groups;
-            b.exprs.items[@backingInt(callee)] = .{ .path = try b.pathStore(path_) };
+            const called = try b.pathStore(path_);
+            b.exprs.items[@backingInt(callee)] = .{ .path = called };
             const start = try reserve(u32, b.a, &b.words, @intCast(nodes.len - filled));
             var at: usize = start;
             for (nodes, 0..) |n, j| if (!legacy.has(j)) {
@@ -598,7 +612,7 @@ fn Builder(comptime Names: type) type {
                 .expr_field => |x| .{ .field = .{ .value = try b.expr(x.value), .name = try b.fieldName(x.name, x.part) } },
                 .expr_member => |x| .{ .member = .{ .value = try b.expr(x.value), .member = try b.expr(x.member) } },
                 .expr_index => |x| .{ .index = .{ .value = try b.expr(x.value), .index = try b.expr(x.index) } },
-                .expr_if => |x| .{ .if_ = .{ .cond = try b.expr(x.cond), .then = try b.expr(x.then), .else_ = try b.opt(x.else_), .early = b.early(i) } },
+                .expr_if => |x| .{ .if_ = .{ .cond = try b.expr(x.cond), .then = try b.expr(x.then), .else_ = try b.opt(x.else_) } },
                 .expr_let => |x| .{ .let_ = .{ .pat = try b.pat(x.pat, false), .value = try b.expr(x.value) } },
                 .expr_match => |x| blk: {
                     const value = try b.expr(x.value);
@@ -617,7 +631,7 @@ fn Builder(comptime Names: type) type {
                     const old = b.scope.target;
                     b.scope.target = id;
                     defer b.scope.target = old;
-                    const body = if (tag == .expr_loop) try b.expr(x.body) else try b.push(i, .{ .if_ = .{ .cond = try b.expr(x.cond), .then = try b.expr(x.body), .else_ = .of(try b.push(i, .{ .break_ = .{ .label = id, .value = .none } })), .early = b.early(i) } });
+                    const body = if (tag == .expr_loop) try b.expr(x.body) else try b.push(i, .{ .if_ = .{ .cond = try b.expr(x.cond), .then = try b.expr(x.body), .else_ = .of(try b.push(i, .{ .break_ = .{ .label = id, .value = .none } })) } });
                     b.exprs.items[@backingInt(id)] = .{ .loop = .{ .body = body, .source = if (tag == .expr_loop) .loop else .while_ } };
                     return id;
                 },

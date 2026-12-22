@@ -95,10 +95,12 @@ comptime {
     _ = @import("project/confined.zig");
     _ = @import("project/files.zig");
     _ = @import("project/host_program.zig");
+    _ = @import("project/library_image.zig");
     _ = @import("project/shared.zig");
     _ = @import("rust/body/check/calls.zig");
     _ = @import("rust/body/check/coroutine.zig");
     _ = @import("rust/body/check/ops.zig");
+    _ = @import("rust/body/check/registers.zig");
     _ = @import("rust/body/lower/sugar.zig");
     _ = @import("rust/body/passes/mod.zig");
     _ = @import("rust/body/passes/product.zig");
@@ -142,16 +144,17 @@ comptime {
     _ = @import("rust/host/mod.zig");
     _ = @import("rust/host/modules.zig");
     _ = @import("rust/host/native_tool.zig");
+    _ = @import("rust/host/probes.zig");
     _ = @import("rust/host/records.zig");
     _ = @import("rust/host/server.zig");
     _ = @import("rust/host/spawn.zig");
     _ = @import("rust/host/text.zig");
+    _ = @import("rust/host/tool_broker.zig");
     _ = @import("rust/ids.zig");
     _ = @import("rust/intern.zig");
     _ = @import("rust/items/generics.zig");
     _ = @import("rust/items/index.zig");
     _ = @import("rust/items/lower.zig");
-    _ = @import("rust/items/signature.zig");
     _ = @import("rust/items/tests.zig");
     _ = @import("rust/layout/mod.zig");
     _ = @import("rust/layout/query.zig");
@@ -252,6 +255,7 @@ comptime {
     _ = @import("rust/tests/mono/coroutine.zig");
     _ = @import("rust/tests/mono/dispatch.zig");
     _ = @import("rust/tests/mono/intrinsics.zig");
+    _ = @import("rust/tests/mono/record.zig");
     _ = @import("rust/tests/mono/vectors.zig");
     _ = @import("rust/tests/programs.zig");
     _ = @import("rust/tests/safe.zig");
@@ -283,6 +287,7 @@ comptime {
     _ = @import("store/fn_delta.zig");
     _ = @import("store/fs_caps.zig");
     _ = @import("store/gc.zig");
+    _ = @import("store/heap_image.zig");
     _ = @import("store/journal.zig");
     _ = @import("store/store_tests/cache.zig");
     _ = @import("store/store_tests/lifecycle.zig");

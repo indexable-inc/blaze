@@ -81,16 +81,19 @@ pub const Scope = struct {
     }
 };
 
-fn capture(c: anytype, s: *Scope, x: *const h.Closure, out: *t.Closure) anyerror!void {
+fn capture(c: anytype, e: E, s: *Scope, x: *const h.Closure, out: *t.Closure) anyerror!void {
+    const edition = c.b.editionAt(c.b.expr_origins[@backingInt(e)]);
     var places: Places = .{};
     try s.adjustments(c);
     var path: std.ArrayList(usize) = .empty;
     for (s.uses.items) |use| {
         var base = c.table.shallow(c.local_ty[@backingInt(use.local)]);
         var id = try places.intern(c.a, .{ .local = use.local, .parent = null, .field = null }, base);
-        var precise = c.edition == .rust2021 or c.edition == .rust2024 or c.edition == .blaze;
+        var precise = edition == .rust2021 or edition == .rust2024 or edition == .blaze;
         var indirect = false;
         var raw = false;
+        // Nothing moves out of an indexed place, so its type need not be known: `|i| v[i]` before the call that says what `i` is.
+        var indexed = false;
         // An impl of `Deref` or `Index` borrows what it is called on, and gives no place inside it.
         var called = false;
         if (use.nested) |inner| {
@@ -151,7 +154,10 @@ fn capture(c: anytype, s: *Scope, x: *const h.Closure, out: *t.Closure) anyerror
                 precise = false;
                 called = true;
             };
-            if (op == .index) precise = false;
+            if (op == .index) {
+                precise = false;
+                indexed = true;
+            }
             if (precise and op == .field) {
                 if (c.ts.tag(base) == .adt) {
                     const adt = try c.q.adt(c.ts.get(base).adt.def);
@@ -194,7 +200,11 @@ fn capture(c: anytype, s: *Scope, x: *const h.Closure, out: *t.Closure) anyerror
         if (s.patterns.get(last)) |pats| {
             if (!s.borrows.contains(last)) {
                 if (pats.len == 0) places.record(id, out, .shared, x.by_move);
-                for (pats) |pat| try places.destructure(c, id, pat, precise, indirect, x.by_move, out);
+                for (pats) |pat| {
+                    const slot = @backingInt(pat);
+                    const plain = c.b.pats[slot] == .bind and c.b.pats[slot].bind.sub == .none and c.pat_mode[slot] == .move;
+                    if (plain and indexed and unknown(c, base)) places.record(id, out, .shared, x.by_move) else try places.destructure(c, id, pat, precise, indirect, x.by_move, out);
+                }
                 continue;
             }
         }
@@ -211,7 +221,7 @@ fn capture(c: anytype, s: *Scope, x: *const h.Closure, out: *t.Closure) anyerror
             else => {},
         };
 
-        const moved = !called and borrow == null and !try copied(c, base);
+        const moved = !called and borrow == null and !(indexed and unknown(c, base)) and !try copied(c, base);
         const write = borrow == .mut;
         const access: Mode = if (moved) .value else if (!write) .shared else if (indirect) .unique else .mutable;
         places.record(id, out, access, x.by_move);
@@ -280,7 +290,11 @@ pub fn infer(c: anytype, e: E, x: *const h.Closure, hint: ?T) anyerror!T {
     var result_raw: ?T = null;
     c.output = if (x.ret.unwrap()) |node| blk: {
         result_raw = try c.lowered(node);
-        break :blk c.ty_nodes[@backingInt(node)];
+        try c.closure_results.append(c.a, node);
+        const said = c.ty_nodes[@backingInt(node)];
+        // `fold(0, |n, c| -> usize { n.f() })`: the bound's result is also the type of an input. A failure is reported where the closure is passed.
+        if (expected.len != 0) _ = try @import("../../types/relate.zig").eq(&c.table, said, expected[x.params.len].term());
+        break :blk said;
     } else if (expected.len != 0) expected[x.params.len].term() else try c.fresh(.general);
     const saved_frame = c.suspension;
     defer c.suspension = saved_frame;
@@ -294,13 +308,17 @@ pub fn infer(c: anytype, e: E, x: *const h.Closure, hint: ?T) anyerror!T {
     _ = try c.expr(x.body, c.output);
     args[x.params.len] = .of(.ty, c.output);
     quantified[x.params.len] = args[x.params.len];
-    if (regions == 0 and elided.n != 0) named = try c.ts.list(quantified);
+    // Where a bound gives the signature, a lifetime left out is the one that the bound has there.
+    const any: u32 = if (expected.len == 0) elided.n else 0;
+    if (any != 0) named = try c.ts.list(quantified);
     raw[x.params.len] = .of(.ty, result_raw orelse c.output);
     // Only the body around the closure knows the lifetimes that it names.
     if (outside or result_raw != null) try c.annotate(try c.ts.list(raw), .{ .signature = e });
     const sig = try c.ts.make(.{ .sig = .{ .tys = try c.ts.list(args), .flags = .{}, .abi = .empty } });
-    var out: t.Closure = .{ .def = x.def, .kind = kind, .signature = .{ .regions = if (regions != 0) regions else elided.n, .sig = sig, .constness = if (x.is_const) .const_ else .not, .bound = named }, .captures = &.{} };
-    try capture(c, &scope, x, &out);
+    var out: t.Closure = .{ .def = x.def, .kind = kind, .signature = .{ .regions = if (regions != 0) regions else any, .sig = sig, .constness = if (x.is_const) .const_ else .not, .bound = named }, .captures = &.{} };
+    // Whether a place moves needs its type, which `v[i] as u32` leaves to a goal.
+    try @import("calls.zig").solve(c, false);
+    try capture(c, e, &scope, x, &out);
     const result = try @import("coroutine.zig").resultType(c, x, &out);
     try c.lambda.index.put(c.a, x.def, c.lambda.closures.items.len);
     try c.lambda.closures.append(c.a, out);
@@ -366,7 +384,7 @@ pub fn prove(c: anytype, s: anytype, pred: T) anyerror!?Result {
     const sig = c.ts.items(c.ts.get(cl.signature.sig).sig.tys);
     const input = try c.ts.make(.{ .tuple = .{ .elems = try c.ts.list(sig[0 .. sig.len - 1]) } });
     // Regions are erased here, so generality is a fact of the closure.
-    if (quantified and cl.signature.regions == 0 and try erasedRegions(c.ts, input) != 0) return error.HigherRankedClosure;
+    if (quantified and cl.signature.regions == 0 and try erasedRegions(c.ts, input) != 0) return solve.no(pred);
     const args = try s.normalize(&b.input);
     if (args.status != .yes) return args;
     if (!try eq(&c.table, b.input, input)) return solve.no(pred);
@@ -496,6 +514,13 @@ fn expectations(c: anytype, e: E, self: T, regions: *u32, kind: *ty.ClosureKind,
     for (values[0..input.len], input) |*v, arg| v.* = .of(.ty, try c.table.resolve(arg.term()));
     values[input.len] = .of(.ty, output);
     return values;
+}
+
+fn unknown(c: anytype, raw: T) bool {
+    return switch (c.ts.get(c.table.shallow(raw))) {
+        .infer => |v| v.kind == .general,
+        else => false,
+    };
 }
 
 pub fn copied(c: anytype, raw: T) anyerror!bool {

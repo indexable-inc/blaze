@@ -88,7 +88,8 @@ fn visit(c: anytype, p: h.Pat, input: T, inherited: Mode, depth: u32) anyerror!v
     c.pat_ty[index] = t;
     c.pat_resolution[index] = .builtin;
     c.pat_mode[index] = .move;
-    const strict = c.edition == .rust2024 or c.edition == .blaze;
+    const edition = c.b.editionAt(c.b.pat_origins[index]);
+    const strict = edition == .rust2024 or edition == .blaze;
     switch (node) {
         .wild => {},
         .bind => |x| {
@@ -171,6 +172,7 @@ fn tuple(c: anytype, p: h.Pat, t: T, mode: Mode, children: []const h.Pat, depth:
 }
 
 const Def = @import("../../ids.zig").Def;
+const associated = @import("associated.zig");
 const calls = @import("calls.zig");
 const visible = @import("../visibility.zig").visible;
 const fieldType = @import("mod.zig").fieldType;
@@ -247,24 +249,32 @@ fn variantIndex(c: anytype, owner: Def, name: @import("../../ids.zig").Symbol) !
     return c.field_index.get(.{ .owner = owner, .name = name });
 }
 
-const Target = struct { variant: Def, owner: Def, fixed: ?T };
+/// `raw` is `fixed` with the lifetimes that the source gives.
+const Target = struct { variant: Def, owner: Def, fixed: ?T, raw: ?T };
 
 fn target(c: anytype, p: h.Pat, t: T, path: *const h.Path) !Target {
     if (comptime !@hasDecl(@TypeOf(c.q.*), "parent") or !@hasDecl(@TypeOf(c.q.*), "name")) return error.ConstructorFacts;
-    if (path.args.len != 0) return error.ExplicitPatternArguments;
     const q = c.q;
     var fixed: ?T = null;
+    var raw: ?T = null;
+    // `E::<u8>::V::<u8>`: only one of the two can have them.
+    if (path.args.len > 1) return report(c, p, .other, t, .err);
     const d: Def = switch (path.base) {
         .res => |r| switch (r) {
             .def => |item| if (q.kind(item) != .type_alias) item else blk: {
-                const aliased = try fold.erase(c.ts, try fold.subst(c.ts, try q.typeOf(item), try calls.freshArgs(c, item)));
+                const args = try calls.freshArgs(c, item);
+                if (path.args.len != 0 and path.args[0].on_owner != (path.rest.len != 0)) return report(c, p, .other, t, .err);
+                const said = if (path.args.len != 0) try associated.explicit(c, p, item, args, &path.args[0]) else args;
+                raw = try fold.subst(c.ts, try q.typeOf(item), said);
+                const aliased = try c.table.resolve(try fold.erase(c.ts, try fold.subst(c.ts, try q.typeOf(item), args)));
                 if (c.ts.tag(aliased) != .adt) return error.PatternKind;
                 fixed = aliased;
                 break :blk c.ts.get(aliased).adt.def;
             },
             .self_type, .self_constructor => |item| blk: {
                 if (q.kind(item) != .impl) return error.AbstractSelfPattern;
-                const self = try fold.erase(c.ts, try q.typeOf(item));
+                raw = try q.typeOf(item);
+                const self = try fold.erase(c.ts, raw.?);
                 if (c.ts.tag(self) != .adt) return error.NonAdtSelfPattern;
                 fixed = self;
                 break :blk c.ts.get(self).adt.def;
@@ -290,6 +300,8 @@ fn target(c: anytype, p: h.Pat, t: T, path: *const h.Path) !Target {
         },
         .qualified => return error.QualifiedPattern,
     };
+    const aliased = path.base == .res and path.base.res == .def and q.kind(path.base.res.def) == .type_alias;
+    if (path.args.len != 0 and fixed != null and !aliased) return report(c, p, .other, t, .err);
     const variant = if (q.kind(d) == .constructor) q.parent(d) orelse return error.ConstructorParent else d;
     const owner = switch (q.kind(variant)) {
         .variant => q.parent(variant) orelse return error.VariantParent,
@@ -297,7 +309,7 @@ fn target(c: anytype, p: h.Pat, t: T, path: *const h.Path) !Target {
         .union_ => return error.UnionPatternSafety,
         else => return error.PatternKind,
     };
-    return .{ .variant = variant, .owner = owner, .fixed = fixed };
+    return .{ .variant = variant, .owner = owner, .fixed = fixed, .raw = raw };
 }
 
 fn constructor(c: anytype, p: h.Pat, t: T, mode: Mode, path: *const h.Path, depth: u32) anyerror!void {
@@ -309,6 +321,8 @@ fn constructor(c: anytype, p: h.Pat, t: T, mode: Mode, path: *const h.Path, dept
     const adt = try q.adt(owner);
     const args = if (fixed) |v| c.ts.get(v).adt.args else try calls.freshArgs(c, owner);
     const wanted = try c.ts.make(.{ .adt = .{ .def = owner, .args = args } });
+    const raw = to.raw orelse if (path.args.len != 0) try c.ts.make(.{ .adt = .{ .def = owner, .args = try associated.explicit(c, p, owner, args, &path.args[0]) } }) else null;
+    if (raw) |said| try c.annotate(said, .{ .constructor = p });
     // Whatever made a value of a known type owes that the type is well formed. No flow graph names
     // the types that a pattern only passes through, so nobody could pay it here.
     const made = c.ts.tag(c.table.shallow(t)) == .adt;
