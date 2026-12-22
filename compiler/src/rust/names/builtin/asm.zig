@@ -3,21 +3,17 @@ const std = @import("std");
 const IdMap = @import("../../map.zig").Map;
 const tt = @import("../tt.zig");
 const ids = @import("../../ids.zig");
-const hir = @import("../../body/hir.zig");
 const syntax = @import("../../syntax/parse.zig");
 const lexer = @import("../../syntax/lexer.zig");
 const Tag = @import("../../syntax/tokens.zig").Tag;
 const A = std.mem.Allocator;
-const Asm = hir.Asm;
-const Part = std.meta.Child(@FieldType(Asm, "template"));
-const Options = @FieldType(Asm, "options");
 pub const Kind = enum { inline_, global, naked };
 pub const Range = struct { start: u32, end: u32, constant: bool = false };
 
 const Mode = enum { in, out, lateout, inout, inlateout, @"const", sym, label };
-const Operand = struct {
+const Written = struct {
     mode: Mode,
-    reg: ?Asm.Reg = null,
+    reg: ?Reg = null,
     value: ?Range = null,
     place: ?Range = null,
     split: bool = false,
@@ -27,13 +23,13 @@ const Operand = struct {
 pub const Input = struct {
     kind: Kind,
     template: []const Part,
-    operands: []const Operand,
+    operands: []const Written,
     ranges: []const Range,
     clobber_abis: []const ids.Symbol,
     options: Options,
 
-    pub fn lower(self: Input, a: A, cb: anytype) !Asm {
-        const out = try a.alloc(Asm.Operand, self.operands.len);
+    pub fn lower(self: Input, comptime Path: type, a: A, cb: anytype) !Asm(Path) {
+        const out = try a.alloc(Asm(Path).Operand, self.operands.len);
         for (out, self.operands) |*dst, op| {
             dst.* = switch (op.mode) {
                 .in => .{ .in = .{ .reg = op.reg.?, .value = try cb.expr(op.value.?) } },
@@ -68,7 +64,7 @@ const Parser = struct {
     i: u32,
     end: u32,
     kind: Kind,
-    ops: std.ArrayList(Operand) = .empty,
+    ops: std.ArrayList(Written) = .empty,
     ranges: std.ArrayList(Range) = .empty,
     abis: std.ArrayList(ids.Symbol) = .empty,
     named: IdMap(ids.Symbol, u32) = .empty,
@@ -141,7 +137,7 @@ const Parser = struct {
         const mode = std.meta.stringToEnum(Mode, p.v.word(p.i)) orelse return error.InvalidAsmOperand;
         p.i += 1;
         if (p.kind != .inline_ and mode != .sym and mode != .@"const") return error.InvalidStaticAsmOperand;
-        var op: Operand = .{ .mode = mode };
+        var op: Written = .{ .mode = mode };
         switch (mode) {
             .sym, .@"const", .label => {
                 op.value = try p.expression(mode);
@@ -319,17 +315,17 @@ test "rust.builtin asm ordered operands, static restrictions and template errors
     const input = try parse(a, view, 0, @intCast(view.tokens.tags.len - 1), .inline_);
     try t.expectEqual(3, input.ranges.len);
     const Callback = struct {
-        fn expr(_: @This(), r: Range) !hir.Expr {
+        fn expr(_: @This(), r: Range) !ids.Expr {
             return @fromBackingInt(r.start);
         }
         fn constant(_: @This(), r: Range) !ids.Def {
             return .fromRaw(r.start);
         }
-        fn symbol(_: @This(), _: Range) !*const hir.Path {
+        fn symbol(_: @This(), _: Range) !*const void {
             return error.UnexpectedSymbol;
         }
     };
-    const result = try input.lower(a, Callback{});
+    const result = try input.lower(void, a, Callback{});
     try t.expect(result.options.nostack);
     try t.expectEqualStrings("{} ", symbols.get(result.template[0].text));
     try t.expectEqual('e', result.template[1].operand.modifier.?);
@@ -350,4 +346,27 @@ test "rust.builtin asm ordered operands, static restrictions and template errors
         const v = try tt.lex(a, symbols, case[1], .rust2024);
         try t.expectError(case[2], parse(a, v, 0, @intCast(v.tokens.tags.len - 1), case[0]));
     }
+}
+
+pub const Reg = struct { name: ids.Symbol, explicit: bool };
+pub const Part = union(enum) { text: ids.Symbol, operand: struct { index: u32, modifier: ?u8 } };
+pub const Options = packed struct(u16) { pure: bool = false, nomem: bool = false, readonly: bool = false, preserves_flags: bool = false, noreturn: bool = false, nostack: bool = false, att_syntax: bool = false, raw: bool = false, may_unwind: bool = false, _: u7 = 0 };
+
+/// `Path`: how the caller resolves the path of a `sym` operand.
+pub fn Asm(comptime Path: type) type {
+    return struct {
+        template: []const Part,
+        operands: []const Operand,
+        clobber_abis: []const ids.Symbol,
+        options: Options,
+
+        pub const Operand = union(enum) {
+            in: struct { reg: Reg, value: ids.Expr },
+            out: struct { reg: Reg, late: bool, place: ids.Opt(ids.Expr) },
+            in_out: struct { reg: Reg, late: bool, value: ids.Expr, place: ids.Opt(ids.Expr) },
+            const_: ids.Def,
+            sym: *const Path,
+            label: ids.Expr,
+        };
+    };
 }

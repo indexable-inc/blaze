@@ -468,7 +468,7 @@ pub fn Context(comptime Q: type) type {
                     const v = try c.expr(x.value, null);
                     var target: T = expected orelse .never;
                     const arms = c.b.list(x.arms);
-                    var covered: @import("../../ext/types/unions.zig").Covered = .{};
+                    var covered: @import("../unions.zig").Covered = .{};
                     for (arms) |arm| {
                         try pattern(c, arm.pat, v, .move);
                         if (c.union_patterns) try covered.arm(c, arm);

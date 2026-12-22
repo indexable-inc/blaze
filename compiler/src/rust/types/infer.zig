@@ -51,18 +51,6 @@ pub const Table = struct {
         self.* = undefined;
     }
 
-    pub fn recordClosure(self: *Table, cl: @import("../body/typed.zig").Closure) !void {
-        var short: [8]ty.Arg = undefined;
-        const args = if (cl.captures.len <= short.len) short[0..cl.captures.len] else try self.a.alloc(ty.Arg, cl.captures.len);
-        defer if (cl.captures.len > short.len) self.a.free(args);
-        for (args, cl.captures) |*arg, cap| arg.* = .of(.ty, cap.ty);
-        try self.closures.put(self.a, cl.def, .{
-            .kind = cl.kind,
-            .signature = .{ .regions = cl.signature.regions, .sig = cl.signature.sig, .constness = .not, .has_self = false },
-            .captures = try self.ts.list(args),
-        });
-    }
-
     pub fn snapshot(self: *Table) Snapshot {
         self.level += 1;
         return .{ .level = self.level, .vars = self.rows.len, .changes = self.log.items.len, .universe = self.universe, .owed = self.owed.items.len };

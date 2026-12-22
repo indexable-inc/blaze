@@ -154,7 +154,7 @@ pub fn oracle(a: A, io: Io, dir: Str, w: *Io.Writer) !u8 {
     const global = try a.create(rust.ty.Global);
     try global.init(a);
     const start = now();
-    var db = try rust.items.Database(fixture.Crate).init(a, symbols, global, &.{&cr}, &.{cr.count()}, 1);
+    var db = try rust.items.Database(fixture.Crate).init(a, symbols, global, &.{&cr}, &.{cr.count()}, 1, null);
     var q = db.worker(a, 0);
     for (db.definitions) |d| try q.answer(d);
     try q.buildIndex();

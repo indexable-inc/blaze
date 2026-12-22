@@ -1,0 +1,265 @@
+const std = @import("std");
+const A = std.mem.Allocator;
+const S = []const u8;
+
+const ladder = @import("../../ladder/mod.zig");
+const work = @import("../../fast/work_pool.zig");
+
+test "rust.mono code rung scores shared demands once in a package" {
+    const t = std.testing;
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(t.io, .{ .sub_path = "Cargo.toml", .data =
+        \\[package]
+        \\name = "sample"
+        \\version = "0.1.0"
+        \\edition = "2024"
+        \\[lib]
+        \\path = "root.rs"
+    });
+    try tmp.dir.writeFile(t.io, .{ .sub_path = "root.rs", .data =
+        \\fn leaf() -> i32 { 37 }
+        \\pub fn left() -> i32 { leaf() }
+        \\pub fn right() -> i32 { leaf() }
+    });
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const root = try tmp.dir.realPathFileAlloc(t.io, ".", a);
+    var out = std.Io.Writer.Allocating.init(a);
+    errdefer std.debug.print("{s}", .{out.written()});
+    // The rung emits for this host only, and refuses the others by name.
+    if (@import("builtin").os.tag != .macos or @import("builtin").cpu.arch != .aarch64)
+        return t.expectError(error.GapNativeTarget, ladder.command(a, t.io, &.{ root, "--rung=code", "--jobs=1" }, &out.writer));
+    try t.expectEqual(0, try ladder.command(a, t.io, &.{ root, "--rung=code", "--jobs=1" }, &out.writer));
+    try t.expect(std.mem.indexOf(u8, out.written(), "3 instances") != null);
+    try tmp.dir.writeFile(t.io, .{ .sub_path = "root.rs", .data =
+        \\fn broken() -> i32 { false }
+        \\fn leaf() -> i32 { 37 }
+        \\pub fn left() -> i32 { leaf() }
+        \\pub fn right() -> i32 { leaf() }
+    });
+    out = std.Io.Writer.Allocating.init(a);
+    try t.expectEqual(1, try ladder.command(a, t.io, &.{ root, "--rung=code", "--jobs=1", "--failures" }, &out.writer));
+    try t.expect(std.mem.indexOf(u8, out.written(), "4 demands, 3 instances") != null);
+    try t.expect(std.mem.indexOf(u8, out.written(), "root.rs:1: fn broken()") != null);
+    // The body rung refused it, so it is not a failure of this one.
+    try t.expect(std.mem.indexOf(u8, out.written(), "0 failed here, 1 blocked (items 0, bodies 1, flow 0)") != null);
+    try t.expect(std.mem.indexOf(u8, out.written(), "blocked by bodies: ") != null);
+}
+
+const mono = @import("../mono/mod.zig");
+
+const Product = mono.Product;
+
+const single = @import("../compile.zig").single;
+
+const fixture_source = mono.fixture;
+
+const bounds_fixture = mono.bounds_fixture;
+
+const virtual_fixture = mono.virtual_fixture;
+
+const foreign_fixture = mono.foreign_fixture;
+
+const start_fixture = mono.start_fixture;
+
+const reduced = mono.reduced;
+
+test "rust.mono reachable function items share dense ids and ignore dead bodies" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    var out: Product = .{};
+    errdefer std.debug.print("fault {?s}\n", .{out.fault});
+    try single(arena.allocator(), fixture_source ++ "\nfn dead() -> i32 { false }", null, &out);
+    try std.testing.expectEqual(2, out.module.functions.items.len);
+    try std.testing.expectEqual(2, out.chain);
+    out = .{};
+    if (@import("builtin").os.tag == .macos and @import("builtin").cpu.arch == .aarch64) {
+        try single(arena.allocator(), bounds_fixture, null, &out);
+        // The foreign function is called by its symbol and has no instance.
+        try std.testing.expectEqual(1, out.module.extern_syms.items.len);
+        try std.testing.expectEqual(4, out.module.functions.items.len);
+        out = .{};
+        try single(arena.allocator(), foreign_fixture, null, &out);
+        try std.testing.expectEqual(1, out.module.extern_syms.items.len);
+        out = .{};
+    }
+    try single(arena.allocator(), mono.mutable_fixture, null, &out);
+    // The initial value is data, so nothing runs before `main`.
+    try std.testing.expectEqual(0, out.entry);
+    try std.testing.expectEqual(37, std.mem.readInt(i32, out.module.globals.items[out.module.globals.items.len - 4 ..][0..4], .little));
+    out = .{};
+    try single(arena.allocator(), mono.closure_fixture, null, &out);
+    try std.testing.expectEqual(2, out.module.functions.items.len);
+    out = .{};
+    try single(arena.allocator(), virtual_fixture, null, &out);
+    try std.testing.expectEqual(1, out.module.vtable_entries.items.len);
+    const offset = out.module.vtable_entries.items[0].rodata_offset;
+    try std.testing.expectEqual(4, offset);
+    try std.testing.expectEqual(3, std.mem.readInt(u32, out.module.rodata.items[0..4], .little));
+    try std.testing.expect(out.module.vtable_entries.items[0].callee < out.module.functions.items.len);
+    try std.testing.expectEqual(2, out.chain);
+    try std.testing.expectEqual(3, out.module.functions.items.len);
+    out = .{};
+    try single(arena.allocator(), start_fixture, null, &out);
+    try std.testing.expectEqual(2, out.entry);
+    out = .{};
+    try single(arena.allocator(), mono.iterator_fixture, null, &out);
+    try std.testing.expectEqual(3, out.module.functions.items.len);
+    out = .{};
+    try single(arena.allocator(), reduced, null, &out);
+    try std.testing.expectEqual(2, out.module.functions.items.len);
+}
+
+test "rust.mono recursion, repeated demands, scalar data and named failures" {
+    const t = std.testing;
+    const prefix = fixture_source[0..comptime std.mem.indexOf(u8, fixture_source, "fn leaf").?];
+    const entry = fixture_source[comptime std.mem.indexOf(u8, fixture_source, "#[unsafe").?..];
+    const cases = [_]struct { S, usize }{
+        .{ "fn leaf()->i32 { leaf() }", 2 },
+        .{ "fn leaf()->i32 { let f=|| 37; f() }", 3 },
+        .{ "fn leaf()->i32 { let x=37; let f=move || x; f() }", 3 },
+        .{ "fn leaf()->i32 { let x=37; let f=|| x; f() }", 3 },
+        .{ "fn leaf()->i32 { let x=34; let y=3; let f=move || x+y; f() }", 3 },
+        .{ "fn leaf()->i32 { let x=34; let y=3; let f=|| x+y; f() }", 3 },
+        .{ "#[lang=\"drop\"] trait D{} #[lang=\"copy\"] trait C{} struct Own(i32); fn take(x:Own)->Own { let f=move || x; f() } fn leaf()->i32 { take(Own(37)).0 }", 4 },
+        .{ "fn f()->i32{37} fn leaf()->i32 { let p:fn()->i32=f; p() }", 3 },
+        .{ "trait Get { fn get(&self)->i32; } impl Get for i32 { fn get(&self)->i32{37} } fn leaf()->i32{ 3i32.get() }", 3 },
+        .{ "#[lang=\"unsize\"] trait Widen<T:PointeeSized>:PointeeSized{} trait Get { fn get(&self)->i32; } impl Get for i32 { fn get(&self)->i32{37} } fn call(x:&dyn Get)->i32{x.get()} fn leaf()->i32{let n=3i32; call(&n)}", 4 },
+        .{ "fn other()->i32{3} fn leaf()->i32{ if true {other()} else {other()} }", 3 },
+        .{ "const N:usize=3; #[unsafe(no_mangle)] fn take(x:[u8;N])->i32{7} fn leaf()->i32{1}", 3 },
+        .{ "const fn value()->i32{21} const fn nested()->i32{value()} const K:i32=nested(); fn leaf()->i32{ K }", 2 },
+        .{ "fn length(_: &str)->i32{37} fn leaf()->i32{length(\"a\\nb\")}", 3 },
+        .{ "mod local { #[unsafe(no_mangle)] pub extern \"C\" fn handle(x:i32)->i32{x} } unsafe extern \"C\" { #[link_name=\"handle\"] fn request(x:i32)->i32; } fn leaf()->i32 { unsafe { request(37) } }", 3 },
+        .{ "mod provider { #[rustc_std_internal_symbol] pub unsafe fn work(x:i32)->i32{x} } unsafe extern \"Rust\" { #[rustc_std_internal_symbol] fn work(x:i32)->i32; } fn leaf()->i32 { unsafe { work(37) } }", 3 },
+        .{ "#[lang=\"drop\"] trait D{} #[lang=\"copy\"] trait C{} struct One(i32); mod provider { #[rustc_std_internal_symbol] pub unsafe extern \"C\" fn __rdl_work(x:i32)->i32{x} } unsafe extern \"Rust\" { #[rustc_std_internal_symbol] fn __rust_work(x:One)->i32; } fn leaf()->i32 { unsafe { __rust_work(One(37)) } }", 4 },
+        .{ "mod provider { #[panic_handler] fn stop(x:i32)->i32{x} } unsafe extern \"Rust\" { #[lang=\"panic_impl\"] fn hook(x:i32)->i32; } fn leaf()->i32 { unsafe { hook(37) } }", 3 },
+        .{ "#[rustc_intrinsic] fn rotate_left<T>(x:T,n:u32)->T; fn leaf()->i32{rotate_left(1u128,3u32) as i32}", 2 },
+        .{ "const K:i32=42; fn leaf()->i32{ K }", 2 },
+        .{ "static N:i32=9; fn leaf()->i32{ N }", 2 },
+    };
+    const lease = try work.acquirePool(t.io, 2);
+    defer lease.release();
+    for (cases) |case| {
+        var arena = std.heap.ArenaAllocator.init(t.allocator);
+        defer arena.deinit();
+        const a = arena.allocator();
+        var out: Product = .{};
+        errdefer std.debug.print("case {s} fault {?s}\n", .{ case[0], out.fault });
+        try single(a, try std.mem.concat(a, u8, &.{ prefix, case[0], entry }), lease.pool, &out);
+        try t.expectEqual(case[1], out.module.functions.items.len);
+    }
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    var out: Product = .{};
+    try t.expectError(error.GapStartRuntime, single(arena.allocator(), "fn main() {}", null, &out));
+}
+
+test "rust.mono constants and statics keep their memory from evaluation to native code" {
+    if (@import("builtin").os.tag != .macos or @import("builtin").cpu.arch != .aarch64) return error.SkipZigTest;
+    const t = std.testing;
+    const head =
+        \\#![feature(no_core,lang_items)]
+        \\#![no_core]
+        \\#![no_main]
+        \\#[lang="pointee_sized"] pub trait PointeeSized {}
+        \\#[lang="meta_sized"] pub trait MetaSized: PointeeSized {}
+        \\#[lang="sized"] pub trait Sized: MetaSized {}
+        \\#[lang="copy"] trait Copy {} impl Copy for i32 {} impl Copy for u8 {} impl Copy for u16 {} impl<T> Copy for &T {}
+        \\#[lang="freeze"] unsafe auto trait Freeze {} #[lang="sync"] unsafe auto trait Sync {} #[lang="drop"] trait Drop { fn drop(&mut self); }
+        \\#[lang="panic_bounds_check"] fn failed(_: usize, _: usize) -> ! { loop {} }
+        \\#[lang="unsafe_cell"] struct Cell<T>{v:T}
+        \\struct Point { a: u8, b: i32, c: [u16; 3] } impl Copy for Point {}
+        \\enum Mode { Off, Level(i32), Pair(u8, i32) } impl Copy for Mode {}
+        \\const fn point(b: i32) -> Point { Point { a: 3, b, c: [4, 5, 6] } }
+        \\const fn read(m: Mode) -> i32 { match m { Mode::Off => 1, Mode::Level(n) => n, Mode::Pair(a, b) => a as i32 + b } }
+        \\#[unsafe(no_mangle)] pub extern "C" fn main() -> i32 { run() }
+        \\
+    ;
+    for ([_]struct { S, i32 }{
+        .{ "const P: Point = point(70000); fn run() -> i32 { P.b + P.a as i32 + P.c[2] as i32 }", 70009 },
+        .{ "const P: Point = point(8); const Q: Point = P; fn b(p: Point) -> i32 { p.b } fn run() -> i32 { b(Q) + read(M) + read(N) } const M: Mode = Mode::Level(16); const N: Mode = Mode::Pair(2, 30);", 56 },
+        .{ "const D: &[u8; 4] = &[7, 8, 9, 10]; const X: i32 = D[3] as i32; fn run() -> i32 { X * 100 + D[1] as i32 }", 1008 },
+        .{ "const P: &Point = &Q; static Q: Point = point(44); fn run() -> i32 { P.b + P.c[0] as i32 }", 48 },
+        .{ "static A: i32 = 5; static B: i32 = 6; static T: (&i32, &i32) = (&B, &A); fn run() -> i32 { *T.0 * 10 + *T.1 }", 65 },
+        .{ "static A: i32 = 5; static T: &i32 = &A; const C: &i32 = &A; fn run() -> i32 { *T * 10 + *C }", 55 },
+        .{ "static A: Cell<i32> = Cell { v: 5 }; fn run() -> i32 { let p = &A.v as *const i32 as *mut i32; unsafe { *p = 9; } A.v }", 9 },
+        .{ "static mut A: (i32, i32) = (5, 6); fn run() -> i32 { unsafe { A.1 = 9; A.0 * 10 + A.1 } }", 59 },
+        .{ "struct W<const M: Mode>; impl<const M: Mode> W<M> { fn get(&self) -> i32 { read(M) } } const L: Mode = Mode::Level(16); fn run() -> i32 { W::<L>.get() * 100 + W::<{ Mode::Pair(1, 2) }>.get() }", 1603 },
+    }) |case| {
+        var arena = std.heap.ArenaAllocator.init(t.allocator);
+        defer arena.deinit();
+        const a = arena.allocator();
+        var out: Product = .{};
+        errdefer std.debug.print("case {s} fault {?s}\n", .{ case[0], out.fault });
+        try single(a, try std.mem.concat(a, u8, &.{ head, case[0] }), null, &out);
+        var code = try @import("../../codegen/aarch64.zig").compileForTest(a, &out.module);
+        var image = try @import("../../codegen/jit.zig").JitArena.load(a, &code);
+        defer image.deinit();
+        const run = try image.getFn(*const fn () callconv(.c) i32, out.entry);
+        try t.expectEqual(case[1], run());
+    }
+}
+
+test "rust.mono test roots use collected attributes and ignore unrelated functions" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    var out: Product = .{ .test_mode = true };
+    const input =
+        \\#![no_core]
+        \\#[rustc_builtin_macro(test)] pub macro mark($t:item){}
+        \\fn unused() -> i32 { false }
+        \\fn shared() -> i32 { 4 }
+        \\#[mark] fn first() { shared(); }
+        \\#[cfg(test)] #[mark] fn second() { shared(); }
+        \\#[ignore] #[mark] fn disabled() { }
+    ;
+    errdefer std.debug.print("test root fault {?s}\n", .{out.fault});
+    try single(arena.allocator(), input, null, &out);
+    try std.testing.expectEqual(5, out.module.functions.items.len);
+    try std.testing.expectEqual(4, out.entry);
+    var calls: usize = 0;
+    for (out.module.functions.items[out.entry].insts.items(.op)) |op| if (op == .call) {
+        calls += 1;
+    };
+    try std.testing.expectEqual(2, calls);
+}
+
+test "rust.mono bounded parallel scoring retains only reached instances" {
+    const t = std.testing;
+    const inputs = struct {
+        fn readSource(_: A, _: S) !S {
+            return fixture_source[0..comptime std.mem.indexOf(u8, fixture_source, "fn leaf").?] ++
+                \\fn id<T>(x:T)->T{x}
+                \\fn a()->i32{id(1)}
+                \\fn b()->i32{id(2)}
+                \\fn c()->i32{a()}
+                \\fn d()->i32{b()}
+                \\fn e()->i32{c()}
+                \\fn f()->i32{d()}
+                \\fn g()->i32{e()}
+                \\fn h()->i32{f()}
+                \\fn i()->i32{false}
+                \\fn j()->i32{g()}
+                \\fn k()->i32{h()}
+            ;
+        }
+    };
+    const lease = try work.acquirePool(t.io, 2);
+    defer lease.release();
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var session = try @import("../session.zig").Session.init(a, &.{});
+    const root = try session.add(.{ .symbols = session.symbols, .name = "sample", .file = "test.rs", .id = @fromBackingInt(0), .edition = .rust2024, .read = inputs.readSource });
+    var db = try session.queries(2);
+    var out: Product = .{};
+    var coverage: mono.Coverage = .{ .root = root.options.id };
+    try mono.fromDatabase(a, &db, root, lease.pool, &out, .{ .backing = t.allocator, .coverage = &coverage });
+    errdefer for (coverage.failures.items) |f| std.debug.print("failure {t} {s}\n", .{ f.step, f.reason });
+    try t.expectEqual(11, coverage.done.items.len);
+    for (coverage.failures.items) |f| try t.expectEqualStrings(coverage.failures.items[0].reason, f.reason);
+    try t.expect(coverage.failures.items.len != 0);
+    try t.expectEqual(2, out.chain);
+}
