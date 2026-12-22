@@ -271,7 +271,7 @@ pub fn lane(gpa: A, io: Io, w: *Io.Writer) !u8 {
     const lease = try pool.acquirePool(io, threads);
     defer lease.release();
     var cache: host.Cache = undefined;
-    const prober = Prober{ .context = &live, .library = Live.probed };
+    const prober = Prober{ .io = io, .source = try session.pinned(keep), .context = &live, .library = Live.probed };
     try live.open(keep, io, store, &cache, &prober, setup.by, &log.interface, setup.macros, lease.pool);
     defer cache.store.?.close(io);
     try live.libraryScripts();
@@ -341,7 +341,7 @@ pub fn run(gpa: A, io: Io, home: S, limit: usize, programs: Programs, top: usize
         const lease = try pool.acquirePool(io, threads);
         defer lease.release();
         var cache: host.Cache = undefined;
-        const prober = Prober{ .context = &live, .library = Live.probed };
+        const prober = Prober{ .io = io, .source = try session.pinned(keep), .context = &live, .library = Live.probed };
         try live.open(keep, io, builder.store, &cache, &prober, setup.by, w, compiles_macros, lease.pool);
         defer cache.store.?.close(io);
         defer live.of_library.deinit();

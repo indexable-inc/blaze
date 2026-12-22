@@ -27,6 +27,10 @@ pub const Context = struct {
     /// What the driver already knows of `libraries`.
     base: ?*@import("session.zig").Database = null,
     cfg: @import("names/cfg.zig").Set = .{},
+    elsewhere: ?Elsewhere = null,
+
+    /// Says whether the library's source has a feature of this name for any target.
+    pub const Elsewhere = struct { context: *const anyopaque, declares: *const fn (*const anyopaque, A, S) anyerror!bool };
 };
 
 /// A rejected probe is a Rust error. A gap is Rust that this front end cannot
@@ -267,7 +271,11 @@ pub fn run(a: A, args: []const S, context: Context) !Result {
         for (used.keys()) |name| _ = unknown.swapRemove(name);
         for (0..lib.rows.len) |i| data.declaredFeatures(&q, try .init(lib.options.id, @intCast(i)), &unknown);
     };
-    for (unknown.keys()) |name| try verdict.note(false, try std.fmt.allocPrint(mem, "unknown feature {s}", .{name}), top, null, null);
+    for (unknown.keys()) |name| {
+        // A library feature that this target's library leaves out. Any other name can be a language feature.
+        const real = if (context.elsewhere) |e| try e.declares(e.context, mem, name) else false;
+        try verdict.note(real, try std.fmt.allocPrint(mem, "{s}unknown feature {s}", .{ if (real) "E0635 " else "", name }), top, null, null);
+    }
     var named: std.ArrayList(stability.Use) = .empty;
     try stability.uses(mem, root, &named);
     for (named.items) |use| try verdict.note(true, try std.fmt.allocPrint(mem, "E0658 {s}", .{session.symbols.get(use.feature)}), top, use.place, null);

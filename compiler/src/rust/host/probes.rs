@@ -318,3 +318,5 @@ pub trait T { fn a(); } impl T for u8 { fn a() {} fn b() {} }
 pub trait T {} impl T for u8 { type B = u8; }
 //# const_outside_trait
 pub trait T {} impl T for u8 { const B: u8 = 1; }
+//# feature_of_another_target
+#![allow(stable_features)] #![feature(windows_by_handle)] pub fn f() {}
