@@ -127,27 +127,12 @@ fn lanes(c: *C, op: Op, dest: Slot, args: []const g.Operand) !void {
     const p = try src.address(c);
     const b = c.b;
     if (op == .widen_add_pairs) {
-        const mask = try b.constU64(0x00ff00ff00ff00ff);
-        const shift = try b.constU64(8);
-        var sums: [2]ssa.ValueId = undefined;
-        for (&sums, 0..) |*sum, i| {
-            const word = try b.load64(p, @intCast(i * 8));
-            sum.* = try b.add(try b.bitAnd(word, mask), try b.bitAnd(try b.lsr(word, shift), mask));
-        }
-        const out = try dest.address(c);
-        for (sums, 0..) |sum, i| try b.store64(out, sum, @intCast(i * 8));
+        _ = try b.vector(.vpaddl_u8x16, p, ssa.NONE, try dest.address(c));
     } else {
-        // Bits 7+8i land at 56+i. Other products fall outside the top byte.
-        const mask = try b.constU64(0x8080808080808080);
-        const gather = try b.constU64(0x0002040810204081);
-        const shift = try b.constU64(56);
-        var result = try b.constU64(0);
-        for (0..4) |i| {
-            const word = try b.load64(p, @intCast(i * 8));
-            const byte = try b.lsr(try b.mul(try b.bitAnd(word, mask), gather), shift);
-            result = try b.bitOr(result, try b.shl(byte, try b.constU64(i * 8)));
-        }
-        try dest.put(c, result);
+        const shift = try b.constU64(16);
+        const lo = try b.vector(.vmask_u8x16, p, ssa.NONE, ssa.NONE);
+        const hi = try b.vector(.vmask_u8x16, try b.add(p, shift), ssa.NONE, ssa.NONE);
+        try dest.put(c, try b.bitOr(lo, try b.shl(hi, shift)));
     }
 }
 
