@@ -82,10 +82,8 @@ fn load(a: A, io: Io, shared: ?*const Library, given: S, target: Target, workers
         const home = try userHome();
         const corpus = try files.corpus(a);
         const below: library_names.Place = try .of(a, io, home, try session.pinned(a), options, try @import("replay.zig").identity(a, io, corpus));
-        // The names' key does not say which outputs the library's own scripts have.
-        const outputs = if (scripts) |*s| try s.published.store.readyText(a) else "";
-        const record: Settled = .of(io, home, below.key, outputs, try @import("../store/artifact_cache.zig").compilerId(io), &ready, dir, file);
-        if (try record.holds(a, .{ .pool = workers })) return error.Unchanged;
+        const record: Settled = .of(io, home, below.key, try @import("../store/artifact_cache.zig").compilerId(io), &ready, dir, file);
+        if (try record.holds(a, corpus, .{ .pool = workers })) return error.Unchanged;
         // Macros read it.
         for (ready.plan.units) |u| if (file == null) try witness.note(try std.fs.path.join(a, &.{ u.package.dir, "Cargo.toml" }));
         settling = .{ .record = record, .witness = witness };
@@ -147,7 +145,7 @@ pub fn check(io: Io, dir: S, w: *Io.Writer) !u8 {
     try report.write(a, w, l.dir, l.name, l.report);
     const lacks = try l.package.without(a);
     try report.without(w, lacks);
-    if (l.report.status() == 0 and lacks.len == 0) if (l.settling) |s| s.record.keep(a, s.witness) catch |err| try w.print("the next check reads all of this again, because its record is not written: {t}\n", .{err});
+    if (l.report.status() == 0 and lacks.len == 0) if (l.settling) |s| s.record.keep(a, l.library.?.uses, s.witness) catch |err| try w.print("the next check reads all of this again, because its record is not written: {t}\n", .{err});
     try w.flush();
     return if (l.report.status() == 0 and lacks.len != 0) 2 else l.report.status();
 }
