@@ -9,14 +9,60 @@ pub const Dispatch = struct {
     vtables: @import("../code/virtual.zig").Registry = .{},
     resolved: std.AutoHashMapUnmanaged(T, T) = .empty,
 
+    intrinsics: @import("../code/intrinsics.zig").Table = .empty,
+    providers: std.AutoHashMapUnmanaged(rust.ids.Symbol, Def) = .empty,
+    indexed: bool = false,
+
+    fn internal(self: *Dispatch, queue: anytype, key: T) anyerror!T {
+        const q = queue.q;
+        const has = @import("../items/data.zig").hasAttribute;
+        const f = queue.ts.get(key).fn_def;
+        if (q.kind(f.def) != .fn_ or !has(q, f.def, "rustc_std_internal_symbol") or q.node(f.def).item_fn.body != .none) return key;
+        if (!self.indexed) {
+            for (q.db.crates) |crate| {
+                for (crate.rows.items(.kind), 0..) |kind, i| {
+                    if (kind != .fn_) continue;
+                    const d = try Def.init(crate.options.id, @intCast(i));
+                    if (!has(q, d, "rustc_std_internal_symbol") or q.node(d).item_fn.body == .none) continue;
+                    const slot = try self.providers.getOrPut(queue.a, q.name(d));
+                    slot.value_ptr.* = if (slot.found_existing) Def.none else d;
+                }
+            }
+            self.indexed = true;
+        }
+        const d = self.providers.get(q.name(f.def)) orelse return error.GapInternalSymbol;
+        if (d == Def.none) return error.DuplicateInternalSymbol;
+        if (f.args != T.no_args or (try q.generics(d)).count() != 0) return error.GapGenericInternalSymbol;
+        const decl = try queue.concrete((try q.signature(f.def)).sig, T.no_args);
+        const impl = try queue.concrete((try q.signature(d)).sig, T.no_args);
+        if (decl != impl) return error.GapInternalSymbolAbi;
+        const result = try queue.ts.make(.{ .fn_def = .{ .def = d, .args = T.no_args } });
+        try self.resolved.put(queue.a, key, result);
+        return result;
+    }
+
+    pub fn intrinsic(self: *Dispatch, queue: anytype, key: T) !bool {
+        if (self.intrinsics.contains(key)) return true;
+        if (queue.closures.items.contains(key)) return false;
+        const q = queue.q;
+        const f = queue.ts.get(key).fn_def;
+        if (!@import("../items/data.zig").hasAttribute(q, f.def, "rustc_intrinsic")) return false;
+        const op = std.meta.stringToEnum(@import("../code/intrinsics.zig").Op, q.text(q.name(f.def))) orelse return error.GapIntrinsic;
+        switch (op) {
+            .rotate_left, .rotate_right => try self.intrinsics.put(queue.a, key, op),
+            .va_arg, .widen_add_pairs, .byte_sign_mask => return error.GapIntrinsicAbi,
+        }
+        return true;
+    }
+
     pub fn resolve(self: *Dispatch, queue: anytype, key: T) !T {
         const ts = queue.ts;
         if (ts.tag(key) != .fn_def or queue.closures.items.contains(key)) return key;
         const f = ts.get(key).fn_def;
-        if (queue.q.kind(f.def) != .assoc_fn) return key;
+        if (self.resolved.get(key)) |t| return t;
+        if (queue.q.kind(f.def) != .assoc_fn) return self.internal(queue, key);
         const owner = queue.q.parent(f.def) orelse return error.MissingMethodOwner;
         if (queue.q.kind(owner) != .trait) return key;
-        if (self.resolved.get(key)) |t| return t;
         const params = ts.items(f.args);
         if (params.len != 0 and ts.tag(params[0].term()) == .dynamic) {
             _ = try self.interface(queue, params[0].term());

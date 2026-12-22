@@ -102,7 +102,7 @@ const Queue = struct {
             body.* = try self.specialize(try self.graph(f.def, f.args), f.args, depth + 1);
             program.bodies.getPtr(key).?.* = body;
         }
-        return rust.code.evaluator.program(self.scratch, self.ts, &g, &.{}, &program.bodies, 1000000, .{ .pool = &self.pool, .table = &self.records });
+        return rust.code.evaluator.program(self.scratch, self.ts, &g, &.{}, &program.bodies, 1000000, .{ .pool = &self.pool, .table = &self.records, .intrinsics = &self.dispatch.intrinsics });
     }
 
     fn evaluate(self: *Queue, key: Item) anyerror!void {
@@ -305,6 +305,7 @@ const Queue = struct {
         }
         if (V == rust.graph.Constant) {
             if (self.ts.tag(out.ty) == .fn_def) {
+                if (try self.dispatch.intrinsic(self, out.ty)) return out;
                 if (self.program) |p| {
                     if (!(try p.bodies.getOrPut(self.scratch, out.ty)).found_existing) {
                         if (p.keys.items.len >= 65536) return error.ConstantInstanceLimit;
@@ -347,6 +348,7 @@ const Queue = struct {
             .assertions = job.assertions,
             .instances = &self.ids,
             .vtables = &self.dispatch.vtables,
+            .intrinsics = &self.dispatch.intrinsics,
             .records = &self.records,
             .pool = &self.pool,
             .c_abi = self.c,
