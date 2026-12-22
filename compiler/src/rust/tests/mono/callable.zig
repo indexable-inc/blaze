@@ -48,6 +48,8 @@ test "rust.code closures as function pointers" {
         "fn id<'a>(x:&'a i32)->&'a i32{x} fn f()->i32{let g:for<'a> fn(&'a i32)->&'a i32=id; let x=37; let c=move||*g(&x); c()}",
         // An associated type that a general function pointer decides.
         "trait Step{type By;} struct W<P>(P); impl<P:Fn(&i32)->i32> Step for W<P>{type By=i32;} trait Out{type O;} impl<S:Step> Out for S{type O=S::By;} fn g<G>(x:G)->G{x} fn t<S:Out>(x:S::O)->S::O{g::<S::O>(x)} fn f()->i32{t::<W<fn(&i32)->i32>>(37)}",
+        // A closure that holds itself with other arguments.
+        "fn wrap<F:Fn(i32)->i32>(f:F)->impl Fn(i32)->i32{move|n:i32|f(n)+5} fn f()->i32{wrap(wrap(|n:i32|n))(27)}",
     }) |case| @import("../programs.zig").expectProgram(prelude, case, 37) catch |err| {
         std.debug.print("case {t}: {s}\n", .{ err, case });
         failed += 1;
