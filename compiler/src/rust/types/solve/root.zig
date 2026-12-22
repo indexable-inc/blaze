@@ -807,10 +807,15 @@ pub fn Solver(comptime Q: type) type {
             const flags = s.ts.flags(args);
             if (flags.has_param or flags.has_infer or flags.has_placeholder or flags.has_err) return false;
             // These have bounds of their own, which come first.
-            return switch (s.ts.get(s.ts.items(args)[0].term())) {
-                .dynamic => false,
-                .alias => |a| a.kind == .projection,
-                else => true,
+            // `<<impl E as E>::J as I>::X` has what `impl E` declares of its J.
+            var of = s.ts.items(args)[0].term();
+            while (true) switch (s.ts.get(of)) {
+                .dynamic => return false,
+                .alias => |a| {
+                    if (a.kind != .projection) return false;
+                    of = s.ts.items(a.args)[0].term();
+                },
+                else => return true,
             };
         }
         /// Only the bounds in scope answer.
@@ -1440,6 +1445,31 @@ pub fn Solver(comptime Q: type) type {
             try goals.append(s.table.a, try s.ts.make(.{ .is_trait = .{ .trait = callable, .args = p.args, .regions = p.regions, .constness = .not, .polarity = .positive } }));
             return .{ .value = value, .expected = p.term.term() };
         }
+        /// What the future gives can be the only word on its type: `|_| pending()` for an `AsyncFnOnce(A) -> B`.
+        fn awaited(s: *Self, p: @FieldType(ty.Kind, "is_projection"), goals: *std.ArrayList(Term)) anyerror!?Expansion {
+            const self = s.ts.items(p.args)[0];
+            if (p.regions != 0 or p.term.sort != .ty or self.sort != .ty or s.q.langOf(p.def) != .async_fn_once_output) return null;
+            const signature: query.Signature, const args = switch (s.ts.get(s.table.shallow(self.term()))) {
+                .closure => |c| .{ (try s.closure(c.def)).signature, c.args },
+                .fn_def => |f| .{ try s.q.signature(f.def), f.args },
+                else => return null,
+            };
+            // Flow checks the binder's regions.
+            const any = try s.table.a.alloc(Arg, signature.regions);
+            defer s.table.a.free(any);
+            @memset(any, .of(.region, .re_erased));
+            const terms = s.ts.items(s.ts.get(try fold.open(s.ts, try s.asCompared(try fold.substErase(s.ts, signature.sig, args)), try s.ts.list(any))).sig.tys);
+            if (terms.len == 0) return error.InvalidSignature;
+            const callable = s.q.parent(p.def) orelse return error.MissingProjectionParent;
+            try goals.append(s.table.a, try s.ts.make(.{ .is_trait = .{ .trait = callable, .args = p.args, .regions = 0, .constness = .not, .polarity = .positive } }));
+            try goals.append(s.table.a, try s.ts.make(.{ .is_projection = .{
+                .regions = 0,
+                .def = s.q.lang(.future_output) orelse return error.MissingFutureOutput,
+                .args = try s.ts.list(&.{terms[terms.len - 1]}),
+                .term = p.term,
+            } }));
+            return .{};
+        }
         /// `for<'a> <PhantomData<?E> as Seed<'a>>::Value == T`: what the only impl says for any one
         /// lifetime names the variables. The goal itself stays, for all of them.
         fn expandBound(s: *Self, written: Term, goals: *std.ArrayList(Term)) anyerror!?Expansion {
@@ -1466,6 +1496,7 @@ pub fn Solver(comptime Q: type) type {
             var g = written;
             var kind = ts.get(g);
             if (kind == .is_projection) if (try s.returned(kind.is_projection, goals)) |found| return found;
+            if (kind == .is_projection) if (try s.awaited(kind.is_projection, goals)) |found| return found;
             switch (kind) {
                 inline .is_trait, .is_projection => |p| if (p.regions != 0) return s.expandBound(written, goals),
                 else => {},

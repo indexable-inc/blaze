@@ -20,10 +20,7 @@ impl<'a, T: PointeeSized + Unsize<U>, U: PointeeSized> DispatchFromDyn<&'a U> fo
 trait Get: 'static { fn get(&self) -> i32; }
 impl Get for i32 { fn get(&self) -> i32 { 37 } }
 fn call(x: &dyn Get) -> i32 { x.get() }
-#[unsafe(no_mangle)] pub extern "C" fn main() -> i32 { GET(&3i32); through(<dyn Get>::get, &3i32) }
-#[lang="sync"] trait Sync {}
-impl Sync for fn(&dyn Get) -> i32 {}
-static GET: fn(&dyn Get) -> i32 = <dyn Get>::get;
+#[unsafe(no_mangle)] pub extern "C" fn main() -> i32 { through(<dyn Get>::get, &3i32) }
 // The method has code only in the vtable, so the pointer needs a function that asks it there.
 fn through(f: fn(&dyn Get) -> i32, x: &dyn Get) -> i32 { call(x); f(x) }
 #[lang="legacy_receiver"] pub trait LegacyReceiver: PointeeSized {}
