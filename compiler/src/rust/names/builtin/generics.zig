@@ -46,7 +46,7 @@ const Emit = struct {
             switch (e.v.tokens.tags[i]) {
                 .l_paren, .l_brace, .l_bracket => i = e.v.mate[i],
                 .open_none => i = e.v.mate[i],
-                .lt => angles += 1,
+                .lt, .l_arrow => angles += 1,
                 .shl => angles += 2,
                 .gt, .gt_eq, .shr, .shr_eq => |tag| {
                     const count: usize = if (tag == .gt or tag == .gt_eq) 1 else 2;
@@ -139,7 +139,7 @@ pub fn predicates(c: *const Crate, p: Place, g: tree.Index, out: *Bytes) !void {
     while (i < tags.len) : (i += 1) {
         switch (tags[i]) {
             .l_paren, .l_bracket, .open_none => i = e.v.mate[i],
-            .lt => angles += 1,
+            .lt, .l_arrow => angles += 1,
             .shl => angles += 2,
             .gt => angles -|= 1,
             .shr => angles -|= 2,
