@@ -3,17 +3,18 @@
 const std = @import("std");
 const layout = @import("../layout/mod.zig");
 const graph = @import("../flow/graph.zig");
-pub const eval = @import("eval.zig").eval;
+pub const evaluator = @import("eval.zig");
+pub const eval = evaluator.eval;
 const ty = @import("../types/ty.zig");
 const ssa = @import("../../ir/ssa/mod.zig");
 const V = ssa.ValueId;
 const Builder = ssa.SsaBuilder;
 
-const Integer = struct {
+pub const Integer = struct {
     bits: u8,
     signed: bool = false,
 
-    fn of(ts: ty.Types, t: ty.Ty) !Integer {
+    pub fn of(ts: ty.Types, t: ty.Ty) !Integer {
         if (ts.tag(t) != .prim) return error.GapNonScalar;
         const p = ts.get(t).prim;
         const signed = switch (p) {
@@ -31,31 +32,32 @@ const Integer = struct {
         return @as(u64, std.math.maxInt(u64)) >> @intCast(64 - t.bits);
     }
 
-    fn narrow(t: Integer, b: *Builder, v: V) !V {
+    pub fn narrow(t: Integer, b: *Builder, v: V) !V {
         if (t.bits == 64) return v;
         return b.bitAnd(v, try b.constU64(t.mask()));
     }
 
-    fn extend(t: Integer, b: *Builder, v: V) !V {
+    pub fn extend(t: Integer, b: *Builder, v: V) !V {
         if (!t.signed or t.bits == 64) return v;
         const shift = try b.constU64(64 - t.bits);
         return b.asr(try b.shl(v, shift), shift);
     }
 };
 
+pub const calls = @import("calls.zig");
+
 pub fn lower(a: std.mem.Allocator, ts: ty.Types, body: *const graph.Body) !ssa.Function {
+    return lowerWith(a, ts, body, .{});
+}
+
+pub fn lowerWith(a: std.mem.Allocator, ts: ty.Types, body: *const graph.Body, opts: calls.Options) !ssa.Function {
     if (body.phase != .lowered) return error.GraphNotLowered;
     if (body.spread) return error.GapSpread;
     if (body.blocks.len == 0 or body.locals.len <= body.args) return error.InvalidBody;
     if (body.locals.len > std.math.maxInt(u31)) return error.TooManyLocals;
-    if (body.args > ssa.MAX_PARAMS) return error.GapArgumentCount;
-    var count = body.args;
-    for (body.locals[1..][0..body.args]) |local| count += @intFromBool(wide(local.ty));
-    if (count > ssa.MAX_PARAMS) return error.GapArgumentCount;
-    const params: [ssa.MAX_PARAMS]ssa.IrType = @splat(.u64);
-    const unit = body.locals[0].ty == ty.Ty.unit;
-    if (!unit) _ = try Integer.of(ts, body.locals[0].ty);
-    var b = try Builder.init(a, "", params[0..count], if (unit) .void else .u64);
+    const plan = try calls.definition(ts, body, opts);
+    const sig = plan.signature();
+    var b = try Builder.init(a, "", sig.params, sig.result);
     defer b.deinit();
     for (body.blocks) |_| _ = try b.createBlock();
     b.switchToBlock(0);
@@ -65,18 +67,7 @@ pub fn lower(a: std.mem.Allocator, ts: ty.Types, body: *const graph.Body) !ssa.F
     defer if (direct) |d| a.free(d);
     if (direct) |d| @memset(d, ssa.NONE);
     var c: Context = .{ .ts = ts, .body = body, .b = &b, .direct = direct };
-    var param: u8 = 0;
-    for (0..body.args) |i| {
-        defer param += 1;
-        if (wide(body.locals[i + 1].ty)) {
-            try c.write(@intCast((i + 1) * 2), try b.param(param));
-            param += 1;
-            try c.write(@intCast((i + 1) * 2 + 1), try b.param(param));
-            continue;
-        }
-        const t = try Integer.of(ts, body.locals[i + 1].ty);
-        try c.write(@intCast((i + 1) * 2), try t.narrow(&b, try b.param(param)));
-    }
+    const entry = try calls.parameters(&c, &plan);
     for (body.blocks, 0..) |block, i| {
         if (block.cleanup) return error.GapCleanup;
         b.switchToBlock(@intCast(i));
@@ -90,7 +81,7 @@ pub fn lower(a: std.mem.Allocator, ts: ty.Types, body: *const graph.Body) !ssa.F
             .fake_read, .ascribe, .mention => return error.BorrowStatementAfterLowering,
         };
         switch (block.terminator) {
-            .return_ => try b.ret(if (unit) null else try c.read(0)),
+            .return_ => try entry.finish(&c),
             .goto => |target| try b.jump(try c.blockId(target)),
             .switch_int => |sw| {
                 const value = try c.operand(sw.value);
@@ -109,7 +100,8 @@ pub fn lower(a: std.mem.Allocator, ts: ty.Types, body: *const graph.Body) !ssa.F
             .unwind_resume, .unwind_terminate => return error.GapUnwind,
             .unreachable_ => return error.GapTrap,
             .drop => return error.GapDrop,
-            .call, .tail_call => return error.GapCall,
+            .call => |call| try calls.emit(&c, call, opts),
+            .tail_call => return error.GapTailCall,
             .assert => return error.GapAssert,
             .yield, .false_edge, .false_unwind => return error.InvalidLoweredTerminator,
             .asm_ => return error.GapAssembly,
@@ -118,31 +110,31 @@ pub fn lower(a: std.mem.Allocator, ts: ty.Types, body: *const graph.Body) !ssa.F
     return b.finish();
 }
 
-fn range(comptime T: type, items: []const T, r: graph.Range) ![]const T {
+pub fn range(comptime T: type, items: []const T, r: graph.Range) ![]const T {
     if (r.start > items.len or r.len > items.len - r.start) return error.InvalidRange;
     return items[r.start..][0..r.len];
 }
 
-fn wide(t: ty.Ty) bool {
+pub fn wide(t: ty.Ty) bool {
     return t == ty.Ty.prim(.u128) or t == ty.Ty.prim(.i128);
 }
 const Pair = struct { lo: V, hi: V };
-const Context = struct {
+pub const Context = struct {
     ts: ty.Types,
     body: *const graph.Body,
     b: *Builder,
     direct: ?[]V,
 
-    fn blockId(c: *Context, id: graph.Block) !ssa.BlockId {
+    pub fn blockId(c: *Context, id: graph.Block) !ssa.BlockId {
         if (id == .entry or @backingInt(id) >= c.body.blocks.len) return error.InvalidTarget;
         return @backingInt(id);
     }
 
-    fn write(c: *Context, id: u32, value: V) !void {
+    pub fn write(c: *Context, id: u32, value: V) !void {
         if (c.direct) |d| d[id] = value else try c.b.writeVar(id, c.b.current_block, value);
     }
 
-    fn read(c: *Context, id: u32) !V {
+    pub fn read(c: *Context, id: u32) !V {
         if (c.direct) |d| {
             if (d[id] == ssa.NONE) return error.UndefinedLocal;
             return d[id];
@@ -152,7 +144,7 @@ const Context = struct {
 
     const Slot = struct { id: u32, t: ty.Ty };
 
-    fn slot(c: *Context, p: graph.Place) !Slot {
+    pub fn slot(c: *Context, p: graph.Place) !Slot {
         const local = @backingInt(p.local);
         if (local >= c.body.locals.len) return error.InvalidLocal;
         const id = local * 2;
@@ -170,18 +162,18 @@ const Context = struct {
     fn integer(c: *Context, op: graph.Operand) !Integer {
         return Integer.of(c.ts, try c.operandType(op));
     }
-    fn operandType(c: *Context, op: graph.Operand) !ty.Ty {
+    pub fn operandType(c: *Context, op: graph.Operand) !ty.Ty {
         return switch (op) {
             .copy, .move => |p| (try c.slot(p)).t,
             .constant => |k| k.ty,
         };
     }
 
-    fn operand(c: *Context, op: graph.Operand) !V {
+    pub fn operand(c: *Context, op: graph.Operand) !V {
         return switch (op) {
             .copy, .move => |p| blk: {
                 const s = try c.slot(p);
-                _ = try Integer.of(c.ts, s.t);
+                if (c.ts.tag(s.t) != .fn_ptr) _ = try Integer.of(c.ts, s.t);
                 break :blk c.read(s.id);
             },
             .constant => |k| switch (k.value) {
@@ -196,7 +188,7 @@ const Context = struct {
         };
     }
 
-    fn pair(c: *Context, op: graph.Operand) !Pair {
+    pub fn pair(c: *Context, op: graph.Operand) !Pair {
         if (!wide(try c.operandType(op))) return error.ExpectedWide;
         switch (op) {
             .copy, .move => |p| {
