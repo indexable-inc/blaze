@@ -778,6 +778,8 @@ pub fn Constraints(comptime Q: type) type {
                     if (v.kind == .projection and (try s.all(t)).len == 0) return s.edge(try s.subject(t), r);
                     try s.outlive(v.args, r, depth);
                 },
+                // A constant holds no loan, whatever computes it.
+                .ct_unevaluated => {},
                 // Generics that no capture mentions do not matter.
                 .closure, .coroutine => try s.outlive(try s.captured(t), r, depth),
                 else => {
@@ -995,7 +997,7 @@ pub fn Constraints(comptime Q: type) type {
             var solver = Solver.init(s.q, &s.table, s.cache, s.erased_env);
             solver.ts = s.ts;
             const inst = solver.selectImpl(tr, try s.erase(args)) catch |err| switch (err) {
-                error.OutOfMemory => return err,
+                error.OutOfMemory, error.Reported => return err,
                 // Lifetimes may decide between two impls.
                 else => {
                     try s.lose(&.{args});
@@ -1123,8 +1125,7 @@ pub fn Constraints(comptime Q: type) type {
             }
             if (s.q.kind(tr) == .trait_alias) return s.demand(tr, args, depth + 1);
             if ((try s.q.trait(tr)).flags.auto) {
-                const auto: @import("auto.zig").Auto(Q) = .{ .a = s.a, .ts = s.ts, .q = s.q, .table = &s.table, .cache = s.cache, .env = s.erased_env, .known = &s.autos, .budget = &s.budget };
-                if (!try auto.holds(tr, s.ts.items(erased)[0].term(), 0)) try s.lose(&.{args});
+                if (!try s.auto().holds(tr, s.ts.items(erased)[0].term(), 0)) try s.conducted(tr, args, depth);
                 return;
             }
             if (lang) |item| switch (item) {
@@ -1196,6 +1197,42 @@ pub fn Constraints(comptime Q: type) type {
             }
         }
 
+        fn auto(s: *S) @import("auto.zig").Auto(Q) {
+            return .{ .a = s.a, .ts = s.ts, .q = s.q, .table = &s.table, .cache = s.cache, .env = s.erased_env, .known = &s.autos, .budget = &s.budget };
+        }
+        /// An auto trait that rests on which lifetimes the type has: an impl whose header says that
+        /// two of them are one, say. Every proof below that needs no lifetime ends at its own type.
+        fn conducted(s: *S, tr: Def, args: T, depth: usize) anyerror!void {
+            const self = s.ts.items(args)[0].term();
+            if (s.ts.tag(self) == .alias) return s.lose(&.{args});
+            if (try s.select(tr, args, depth) != null) return;
+            switch (s.ts.get(self)) {
+                .adt => |v| {
+                    const info = try s.q.adt(v.def);
+                    if (info.flags.phantom_data) return s.each(tr, v.args, depth);
+                    for (info.variants) |variant| for (variant.fields) |f|
+                        try s.each(tr, try s.ts.list(&.{.of(.ty, try s.land(try fold.subst(s.ts, try s.q.typeOf(f), v.args), .unknown))}), depth);
+                },
+                .coroutine => |v| {
+                    const captures = try s.captured(self);
+                    try s.each(tr, captures, depth);
+                    const proof = s.auto();
+                    // The locals that it keeps have lifetimes that nobody outside knows.
+                    for (s.ts.items(try fold.subst(s.ts, try s.q.held(v.def), v.args))[s.ts.items(captures).len..]) |arg| {
+                        if (!try proof.holds(tr, try s.erase(arg.term()), 0)) return error.GapOutlives;
+                    }
+                },
+                .closure => try s.each(tr, try s.captured(self), depth),
+                .tuple => |v| try s.each(tr, v.elems, depth),
+                inline .slice, .array => |v| try s.each(tr, try s.ts.list(&.{.of(.ty, v.elem)}), depth),
+                .pattern => |v| try s.each(tr, try s.ts.list(&.{.of(.ty, v.ty)}), depth),
+                else => try s.lose(&.{args}),
+            }
+        }
+        fn each(s: *S, tr: Def, list: T, depth: usize) !void {
+            for (s.ts.items(list)) |arg| if (arg.sort == .ty) try s.prove(try s.traitGoal(tr, try s.ts.list(&.{arg})), depth + 1);
+        }
+
         /// The value of a projection, or itself when nothing more is known.
         fn project(s: *S, t: T) anyerror!T {
             const slot = try s.projections.getOrPut(s.a, t);
@@ -1251,6 +1288,14 @@ pub fn Constraints(comptime Q: type) type {
                     return s.ts.items(try s.land(try s.signed(self, .no_args), .fresh))[@intFromBool(!returned)].term();
                 },
                 else => {},
+            };
+            // A bound on a parameter hides every impl, so the projection is a type of its own.
+            if (s.ts.tag(self) == .param) switch (try s.find(s.env, .is_trait, tr, try s.erase(header))) {
+                .one => |p| {
+                    try s.equate(s.ts.get(p).is_trait.args, header);
+                    return t;
+                },
+                .several, .nothing => {},
             };
             // An item that the impl leaves out is found below.
             if (try s.select(tr, header, 0)) |inst| if ((try s.q.impl(inst.def)).provides(s.q, alias.def)) |item| {
@@ -1930,13 +1975,15 @@ pub fn Constraints(comptime Q: type) type {
         fn implied(s: *S, t: T, above: usize) anyerror!void {
             if (above == 128) return error.GapRegionDepth;
             const depth = above + 1;
+            // The language asks nothing about a type that names a binder.
+            const bound = s.ts.flags(t).outer != 0;
             switch (s.ts.get(t)) {
                 .ref => |v| {
-                    try s.promise(v.ty, try s.free(v.region), 0);
+                    if (!bound) try s.promise(v.ty, try s.free(v.region), 0);
                     try s.implied(v.ty, depth);
                 },
                 .adt => |v| {
-                    for (try s.q.predicates(v.def)) |p| switch (s.ts.get(try fold.subst(s.ts, p, v.args))) {
+                    if (!bound) for (try s.q.predicates(v.def)) |p| switch (s.ts.get(try fold.subst(s.ts, p, v.args))) {
                         .outlives_region => |x| if (x.regions == 0) try s.known.append(s.a, .{ .at = s.at, .from = try s.free(x.a), .to = try s.free(x.b) }),
                         .outlives_ty => |x| if (x.regions == 0) try s.promise(x.ty, try s.free(x.region), 0),
                         else => {},
@@ -1953,9 +2000,21 @@ pub fn Constraints(comptime Q: type) type {
                 .alias => |v| try s.implied(v.args, depth),
                 inline .ptr, .pattern, .via => |v| try s.implied(v.ty, depth),
                 inline .slice, .array => |v| try s.implied(v.elem, depth),
+                .fn_ptr, .sig, .dynamic, .exists_trait, .exists_projection => {
+                    var w: Implied = .{ .s = s, .depth = depth };
+                    _ = try fold.mapChildren(s.ts, t, &w);
+                },
                 else => {},
             }
         }
+        const Implied = struct {
+            s: *S,
+            depth: usize,
+            pub fn visit(w: *Implied, t: T) anyerror!T {
+                try w.s.implied(t, w.depth);
+                return t;
+            }
+        };
 
         fn signature(s: *S) !void {
             const ret = s.locals[0];

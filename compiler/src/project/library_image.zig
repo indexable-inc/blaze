@@ -15,7 +15,7 @@ const A = std.mem.Allocator;
 const S = []const u8;
 
 /// Newest first. More than one compiler and target share a home, and each image is large.
-const kept = 4;
+const kept = 2;
 
 pub const Root = struct {
     global: *Global,
@@ -257,6 +257,6 @@ test "rust.mono old images of the library are removed" {
     var it = tmp.dir.iterate();
     while (try it.next(t.io)) |_| n += 1;
     try t.expectEqual(kept + 1, n);
-    // The times 0, 1 and 2.
+    // The times 0 to 4.
     for ([_]S{ "0.library", "3.library", "6.library" }) |old| try t.expectError(error.FileNotFound, tmp.dir.access(t.io, old, .{}));
 }

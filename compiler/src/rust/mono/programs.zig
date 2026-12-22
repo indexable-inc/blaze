@@ -198,6 +198,22 @@ pub const whole = [_]Program{
     \\    println!("{:?}", v.iter().enumerate().find(|&(_, a)| a.m == 7).map(|t| t.0));
     \\}
     },
+    // An object type with a lifetime of its own, from a function item and from a closure.
+    .{ .name = "boxed_hook", .body =
+    \\struct Info<'a> { a: &'a str }
+    \\fn plain(i: &Info<'_>) { println!("plain {}", i.a); }
+    \\enum Hook { Default, Custom(Box<dyn Fn(&Info<'_>) + 'static + Sync + Send>) }
+    \\impl Hook {
+    \\    fn into_box(self) -> Box<dyn Fn(&Info<'_>) + 'static + Sync + Send> {
+    \\        match self { Hook::Default => Box::new(plain), Hook::Custom(h) => h }
+    \\    }
+    \\}
+    \\fn main() {
+    \\    Hook::Default.into_box()(&Info { a: "one" });
+    \\    Hook::Custom(Box::new(|i| println!("custom {}", i.a))).into_box()(&Info { a: "two" });
+    \\    drop(std::panic::take_hook());
+    \\}
+    },
     // `stringify!` shows how a doc comment is spelled as an attribute.
     .{ .name = "doc_spelling", .body =
     \\macro_rules! shown { ($($t:tt)*) => { stringify!($($t)*) }; }
