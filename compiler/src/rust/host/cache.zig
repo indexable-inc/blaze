@@ -81,30 +81,53 @@ pub const Cache = struct {
     records: std.AutoHashMapUnmanaged(Digest, Record) = .empty,
     executions: usize = 0,
 
+    batches: std.AutoHashMapUnmanaged(Digest, []const S) = .empty,
+
+    fn inputs(self: *Cache, a: A, library: S, source: S, out: S, env: []const Env, pin: ?Digest) !Digest {
+        const io = self.runner.io;
+        var h = Hash.init(.{});
+        for ([_]S{ self.runner.worker, library }) |path| {
+            add(&h, path);
+            add(&h, &try fileHash(io, Dir.cwd(), path));
+        }
+        add(&h, source);
+        add(&h, &try snapshot(a, io, source));
+        for (self.runner.reads) |path| {
+            add(&h, path);
+            add(&h, &try snapshot(a, io, path));
+        }
+        add(&h, out);
+        add(&h, if (pin) |id| &id else "");
+        for (env) |v| {
+            add(&h, v.name);
+            add(&h, v.value);
+        }
+        return finish(&h);
+    }
+
+    pub fn expand(self: *Cache, image: S, source: S, out: S, env: []const Env, requests: []const host.batch.Request) ![]const S {
+        var tmp = std.heap.ArenaAllocator.init(self.arena);
+        defer tmp.deinit();
+        const a = tmp.allocator();
+        const packet = try host.batch.encode(a, requests);
+        var h = Hash.init(.{});
+        add(&h, &try self.inputs(a, image, source, out, env, null));
+        add(&h, packet);
+        const key = finish(&h);
+        if (self.batches.get(key)) |frames| return frames;
+        self.executions += 1;
+        const result = try self.runner.expand(self.arena, image, source, out, env, packet, requests);
+        try self.batches.put(self.arena, key, result);
+        return result;
+    }
+
     pub fn script(self: *Cache, image: Image, env: []const Env) !host.Output {
         var tmp = std.heap.ArenaAllocator.init(self.arena);
         defer tmp.deinit();
         const a = tmp.allocator();
         const io = self.runner.io;
         const out = image.runtime.out_dir;
-        var h = Hash.init(.{});
-        for ([_]S{ self.runner.worker, image.library }) |path| {
-            add(&h, path);
-            add(&h, &try fileHash(io, Dir.cwd(), path));
-        }
-        add(&h, image.source);
-        add(&h, &try snapshot(a, io, image.source));
-        for (self.runner.reads) |path| {
-            add(&h, path);
-            add(&h, &try snapshot(a, io, path));
-        }
-        add(&h, out);
-        if (image.runtime.native) |native| add(&h, &native.pin);
-        for (env) |v| {
-            add(&h, v.name);
-            add(&h, v.value);
-        }
-        const key = finish(&h);
+        const key = try self.inputs(a, image.library, image.source, out, env, if (image.runtime.native) |native| native.pin else null);
         if (self.records.get(key)) |record| {
             const generated = try snapshot(a, io, out);
             if (!std.mem.eql(u8, &generated, &record.generated)) return error.ChangedHostOutput;

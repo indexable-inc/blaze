@@ -61,9 +61,9 @@ pub const Runner = struct {
         return .{ .ordered = items, .stderr = result.stderr, .out_dir = out };
     }
 
-    pub fn expand(self: *Runner, a: A, image: S, source: S, out: S, env: []const Env, requests: []const batch.Request) ![]const S {
+    pub fn expand(self: *Runner, a: A, image: S, source: S, out: S, env: []const Env, packet: S, requests: []const batch.Request) ![]const S {
         if (builtin.os.tag == .windows) return error.UnsupportedWindowsMacroInput;
-        const packet = try batch.encode(a, requests);
+
         var dir = try std.Io.Dir.cwd().openDir(self.io, out, .{ .follow_symlinks = false, .iterate = true });
         defer dir.close(self.io);
         var it = dir.iterate();
@@ -72,7 +72,21 @@ pub const Runner = struct {
         const result = try self.spawn(a, image, source, out, env, .none);
         var r = bridge.Reader{ .rest = result.stdout };
         const frames = try a.alloc(S, requests.len);
-        for (frames) |*frame| frame.* = try r.take(try r.number(u64));
+        for (frames, requests) |*frame, req| {
+            frame.* = try r.take(try r.number(u64));
+            var part = bridge.Reader{ .rest = frame.* };
+            const n = try part.number(u64);
+            if (n > part.rest.len / 7) return error.InvalidMacroFrameSize;
+            for (0..@as(usize, @intCast(n))) |_| {
+                const value = try part.tree();
+                const span = switch (value) {
+                    .group => return error.MissingMacroGroupFrame,
+                    inline else => |v| v.span,
+                };
+                if (@backingInt(span) > req.spans.len) return error.UnknownBridgeSpan;
+            }
+            if (part.rest.len != 0) return error.TrailingBridgeData;
+        }
         if (r.rest.len != 0) return error.TrailingBridgeData;
         return frames;
     }
@@ -166,7 +180,12 @@ test "rust.host supervised fixture" {
     var attr = request;
     attr.index = 1;
     attr.attribute = empty;
-    const frames = try runner.expand(a, try std.fs.path.join(a, &.{ root, "client.dylib" }), src, try std.fs.path.join(a, &.{ root, "macros" }), &.{}, &.{ request, attr, request });
+    const client = try std.fs.path.join(a, &.{ root, "client.dylib" });
+    const scratch = try std.fs.path.join(a, &.{ root, "macros" });
+    const calls = [_]batch.Request{ request, attr, request };
+    _ = try cache.expand(client, src, scratch, &.{}, &calls);
+    const frames = try cache.expand(client, src, scratch, &.{}, &calls);
+    try t.expectEqual(2, cache.executions);
     try expansion.checkGenerated(a, frames);
     const applied = try result.apply(a, script);
     try t.expectEqualStrings("confined", applied.cfgs[0]);

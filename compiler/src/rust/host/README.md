@@ -30,6 +30,14 @@ The compiler must provide image identities covering transitive inputs before
 lookup. The unit digest includes the actual package directory, dependency
 digests and completed script output.
 
+Pass a dedicated fresh scratch directory to `Cache.expand`. It writes a
+bounded request packet there for the worker and checks every returned record
+against the corresponding span table. A batch key covers the packet, both
+binaries, declared trees, paths and environment. The worker entry point
+loads the packet and calls `batch.serve` with its own client registry.
+Windows has no batch transport yet. A diagnostic in a batch currently fails
+the operation, pending a diagnostic channel.
+
 The pinned client ABI lives in the guest. The fixture links oracle.zig into
 the Rust library and compares the returned punctuation, identifier, literal,
 spans and diagnostic tree. Only wire bytes cross the process boundary.
