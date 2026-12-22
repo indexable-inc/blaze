@@ -44,7 +44,7 @@ applicable stages work and link the exact Zig test name to its file.
 | Pipes | `x \|> f(a, _)` | pending | — |
 | Postfix match | `x.match { ... }` | pending | — |
 | Effect checking | `#![blaze::effects]` | pending | — |
-| Effect rows | `fn() expect(...)`; `#[blaze::expect(...)]` is pending | syntax, instance check | [rust.ext_effects instances and witnesses](effects/test.zig) |
+| Effect rows | `fn f() -> T / {io}` in the blaze edition; `fn() expect(...)` and `#[blaze::expect(...)]` are pending | syntax, instance check | [rust.ext_effects instances and witnesses](effects/test.zig) |
 | Legacy effect declaration | `#[blaze::may(...)]` | pending | — |
 | Allocation | `#[blaze::noalloc]` | names, instance check | [rust.ext_effects instances and witnesses](effects/test.zig) |
 | Blocking | `#[blaze::nonblocking]` | names, instance check | [rust.ext_effects instances and witnesses](effects/test.zig) |
