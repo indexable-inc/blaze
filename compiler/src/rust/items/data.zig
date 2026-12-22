@@ -160,17 +160,27 @@ const Attribute = struct {
         };
     }
 
+    /// Steps over the marks of a macro's fragment: `#[repr($t)]` with `$t: ty` is `#[repr(u8)]`.
+    fn unmark(self: *Attribute) void {
+        while (self.at < self.end) switch (self.tokens.tags[self.at]) {
+            .open_none, .close_none => self.at += 1,
+            else => return,
+        };
+    }
+
     fn is(self: Attribute, comptime name: []const u8) bool {
         return self.name == @import("../symbols.zig").known(name);
     }
 
     fn eat(self: *Attribute, tag: Tag) bool {
+        self.unmark();
         if (self.at == self.end or self.tokens.tags[self.at] != tag) return false;
         self.at += 1;
         return true;
     }
 
     fn word(self: *Attribute, q: anytype) ?[]const u8 {
+        self.unmark();
         if (self.at == self.end) return null;
         const token = self.at;
         self.at += 1;
@@ -218,6 +228,7 @@ const Attribute = struct {
                 break;
             }
         }
+        self.unmark();
         if (self.at != self.end) return q.fail(d, "repr trailing tokens");
     }
 };

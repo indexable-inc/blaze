@@ -56,7 +56,7 @@ const Live = struct {
     fn package(l: *Live, a: A, units: []const Unit, main: []const usize) !void {
         var plan = try session.Session.Plan.init(a, units, main);
         plan.scoring = true;
-        try l.replay.outputs(a, &plan);
+        _ = try l.replay.outputs(a, &plan);
         const stored = plan.macros.?;
         var silent = false;
         for (stored.ids, plan.needed, 0..) |key, needed, i| {
@@ -120,14 +120,11 @@ const Live = struct {
     fn one(l: *Live, a: A, plan: *const session.Session.Plan, index: usize, dir: S) !?S {
         try Dir.cwd().deleteTree(l.io, dir);
         try Dir.cwd().createDirPath(l.io, dir);
-        const unit = plan.units[index];
-        const list = try host.macros.defined(a, l.io, if (unit.build_script) |script| try (plan.scripts[script] orelse return error.MissingBuildScriptOutput).apply(a, unit) else unit);
-        const units = try host.macros.programUnits(a, l.io, plan.units, index, list, dir);
         const compiler: host_program.Compiler = .{ .io = l.io, .library = l.lib, .code = l.o.out, .stored = &.{l.replay.store.home}, .workers = l.workers, .names = true };
-        return compiler.compile(a, units, units.len - 1, plan.scripts, plan.macros.?, null, try path.join(a, &.{ dir, "program" }));
+        return compiler.compile(a, plan.units, index, plan.scripts, plan.macros.?, null, try path.join(a, &.{ dir, "program" }));
     }
 
-    fn program(m: *const Macros, a: A, id: [32]u8) anyerror!?S {
+    fn program(m: *const Macros, a: A, id: [32]u8, _: []const host.macros.Macro) anyerror!?S {
         const l: *const Live = @fieldParentPtr("macros", m);
         const row = l.rows.get(id) orelse return error.UnknownMacroCrate;
         if (row.oracle) return try l.replay.store.program(a, host.images.macroProgram(id), .older);
@@ -252,8 +249,8 @@ pub fn command(gpa: A, io: Io, args: []const S, w: *Io.Writer) !u8 {
     const lib = try library.Library.load(keep, std.heap.smp_allocator, io, .{}, workers);
     var packages: std.ArrayList(names.Package) = .empty;
     if (o.root) |name| {
-        const src = try path.join(keep, &.{ dir, "src" });
-        try packages.append(keep, .{ .root = try path.join(keep, &.{ src, name }), .base = src });
+        const src: S = try Dir.cwd().realPathFileAlloc(io, try path.join(keep, &.{ dir, "src" }), keep);
+        try packages.append(keep, .{ .root = try path.resolve(keep, &.{ src, name }), .base = src });
     } else if (!try names.ranked(keep, io, dir, o.limit, &packages)) return error.ExpectedOneCorpus;
     var registry: graph.Cache = .{ .a = keep, .io = io, .src_dir = packages.items[0].base, .index_dir = try path.join(keep, &.{ dir, "index" }) };
     var live: Live = .{ .keep = keep, .io = io, .w = w, .o = o, .lib = &lib, .replay = &replay, .workers = workers, .records = records_dir };
@@ -265,11 +262,13 @@ pub fn command(gpa: A, io: Io, args: []const S, w: *Io.Writer) !u8 {
         const a = scratch.allocator();
         const units = graph.plan(a, &registry, pkg.root, .{ .use_lock = false }) catch |err| {
             if (err == error.OutOfMemory) return err;
+            try w.print("{s}: {t}\n", .{ path.basename(pkg.root), err });
             unplanned += 1;
             continue;
         };
         const roots = session.mainUnits(a, units, pkg.root) catch |err| {
             if (err == error.OutOfMemory) return err;
+            try w.print("{s}: {t}\n", .{ path.basename(pkg.root), err });
             unplanned += 1;
             continue;
         };

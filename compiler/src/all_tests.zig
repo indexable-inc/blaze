@@ -120,6 +120,7 @@ comptime {
     _ = @import("rust/code/lower.zig");
     _ = @import("rust/code/memory.zig");
     _ = @import("rust/code/native_test.zig");
+    _ = @import("rust/code/numbers.zig");
     _ = @import("rust/code/places.zig");
     _ = @import("rust/code/records.zig");
     _ = @import("rust/code/scalar_eval.zig");
@@ -170,6 +171,7 @@ comptime {
     _ = @import("rust/mono/glue.zig");
     _ = @import("rust/mono/linked.zig");
     _ = @import("rust/mono/native.zig");
+    _ = @import("rust/mono/sections.zig");
     _ = @import("rust/names/attrs.zig");
     _ = @import("rust/names/builtin.zig");
     _ = @import("rust/names/builtin/asm.zig");
@@ -217,6 +219,7 @@ comptime {
     _ = @import("rust/symbols.zig");
     _ = @import("rust/syntax/expr.zig");
     _ = @import("rust/syntax/lexer.zig");
+    _ = @import("rust/syntax/nfc.zig");
     _ = @import("rust/syntax/parse.zig");
     _ = @import("rust/syntax/paths.zig");
     _ = @import("rust/syntax/patterns.zig");
@@ -264,6 +267,7 @@ comptime {
     _ = @import("rust/tests/mono/intrinsics.zig");
     _ = @import("rust/tests/mono/record.zig");
     _ = @import("rust/tests/mono/vectors.zig");
+    _ = @import("rust/tests/nesting.zig");
     _ = @import("rust/tests/programs.zig");
     _ = @import("rust/tests/safe.zig");
     _ = @import("rust/tests/soft.zig");

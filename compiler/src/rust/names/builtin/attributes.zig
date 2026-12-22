@@ -55,7 +55,7 @@ fn named(c: *Crate, scope: ids.Def, at: Place) !?Partial {
     const seg = c.segments(path, if (q.segments.len <= small.len) &small else try c.a.alloc(ids.Symbol, q.segments.len));
     const tok = t.token(t.list(q.segments)[0]);
     const site = collect.definition(c, c.view(at.buffer).tokens.context(@backingInt(tok)));
-    const res = collect.markedPath(c, scope, site, seg, q.global == .yes) orelse return null;
+    const res = collect.markedPath(c, scope, site, .attribute, seg, q.global == .yes) orelse return null;
     return if (res.unresolved != 0 or res.res != .def) null else res;
 }
 /// Notes what `use` in `p` binds, for `awaited`.

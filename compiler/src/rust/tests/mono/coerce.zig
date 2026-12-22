@@ -128,6 +128,8 @@ test "rust.code pointers and integers behind a pattern" {
         "const fn run()->i32{let x=Inner{a:1,code:37}; let b=solid(&x); let c=b; unsafe{(*transmute::<refined!(*const Inner is !null),&Inner>(c.0.p)).code}}",
         "const fn run()->i32{let x:Pos=unsafe{transmute(37u32)}; let m=Maybe::Yes(x); match m{Maybe::Yes(v)=>unsafe{transmute::<Pos,i32>(v)},Maybe::No=>0}}",
         "const fn run()->i32{let m:Maybe<Pos>=unsafe{transmute(0u32)}; match m{Maybe::Yes(_)=>0,Maybe::No=>37}}",
+        // A named constant that is a struct has a place, and a transmute reads it there.
+        "const P:Pos=unsafe{transmute(37u32)}; const fn run()->i32{unsafe{transmute(P)}}",
         "const fn pass(b:Boxed<[i32]>,n:usize)->Boxed<[i32]>{b} const fn run()->i32{let x=[1,37]; let b=pass(many(&x),2); let m=Maybe::Yes(b); match m{Maybe::Yes(b)=>see(&b)[1],Maybe::No=>0}}",
     }) |case| dispatch.expectSource(try std.mem.concat(a, u8, &.{ prelude, case, " const K:i32=run(); fn f()->i32{if K==37 {run()} else {K+1000}}" }), 37) catch |err| {
         std.debug.print("case {t}: {s}\n", .{ err, case });
@@ -326,4 +328,8 @@ test "rust.code a float literal beyond its type is infinity" {
         "fn f()->i32{let m=1e400_f64; let x:f64=1.7e308; is(x<m && m==m+x)}",
     }) |row| rows.check(@import("../programs.zig").expectSource(items ++ row, 37));
     try rows.end();
+}
+
+test "rust.code a number written in a cast has the bits of the target" {
+    try @import("../programs.zig").expectSource("fn f()->i32{let a=0xff_0000_0025 as u64; let b=0x25 as char; if (a>>32) as i32==255 && b as i32==37 {a as i32}else{0}}", 37);
 }

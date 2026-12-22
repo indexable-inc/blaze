@@ -4,6 +4,7 @@ const session = @import("../rust/session.zig");
 const files = @import("files.zig");
 const graph = @import("../rust/package/mod.zig");
 const Replay = @import("scripts.zig").Replay;
+const Uses = @import("scripts.zig").Uses;
 const WorkPool = @import("../fast/work_pool.zig").WorkPool;
 const now = @import("../accel/platform.zig").now;
 const Meter = @import("../fast/meter.zig").Meter;
@@ -27,6 +28,8 @@ pub const Library = struct {
     image: ?library_image.Image = null,
     /// Where `keep` writes.
     place: ?library_image.Place = null,
+    /// The outputs of scripts that it was read with.
+    uses: Uses = .{},
     /// Why there is an image, and it was not used.
     refused: ?anyerror = null,
     /// Set by `index`.
@@ -42,15 +45,17 @@ pub const Library = struct {
         const meter = Meter.start(.thread);
         var units = try plan(a, io, dir, o);
         var roots: []const S = &.{dir};
+        var uses: Uses = .{};
         var replay = if (home) |h| try Replay.open(a, io, h) else null;
         defer if (replay) |*r| r.close();
         if (replay) |*r| {
-            try r.outputs(a, &units);
+            uses = (try r.outputs(a, &units)).?;
             roots = try a.dupe(S, &.{ dir, r.store.home });
         }
         const planned = now() - start;
         const instructions = meter.spent();
         var l = try build(a, backing, io, units, roots, pool);
+        l.uses = uses;
         l.graph_ns = planned;
         l.graph_instructions = instructions;
         return l;
@@ -98,7 +103,10 @@ pub const Library = struct {
             refused = err;
             break :none null;
         };
-        if (image) |x| return mapped(a, backing, place, x);
+        if (image) |x| {
+            if (try x.root.uses.current(a, io, try files.corpus(a))) return mapped(a, backing, place, x);
+            x.close();
+        }
         var l = try open(a, backing, io, dir, o, try files.corpus(a), pool);
         l.refused = refused;
         // With the address taken there is a good image, which another library of this process uses.
@@ -112,14 +120,14 @@ pub const Library = struct {
         var crates: std.ArrayList(*const @import("../rust/names/crate.zig").Crate) = .empty;
         try crates.appendSlice(a, root.crates);
         const front: session.Session = .{ .a = a, .symbols = root.db.symbols, .libraries = &.{}, .crates = crates, .global = root.global, .lane = .init(backing) };
-        return .{ .front = front, .plan = null, .image = x, .place = place, .db = root.db, .graph_ns = 0, .graph_instructions = 0, .names_instructions = 0 };
+        return .{ .front = front, .plan = null, .image = x, .uses = root.uses, .place = place, .db = root.db, .graph_ns = 0, .graph_instructions = 0, .names_instructions = 0 };
     }
 
     /// Writes what this build found out for the next one. Returns the size of a new image.
     pub fn keep(l: *Library, backing: A) !?usize {
         const place = l.place orelse return null;
         if (l.image != null and l.db.?.memo.bodies.load(.monotonic) == 0) return null;
-        return try place.save(backing, .{ .global = l.front.global.?, .db = l.db.?, .crates = l.front.crates.items }, if (l.image) |x| x.memory.len else 0);
+        return try place.save(backing, .{ .global = l.front.global.?, .db = l.db.?, .crates = l.front.crates.items, .uses = l.uses }, if (l.image) |x| x.memory.len else 0);
     }
 
     /// One image is open at a time. A process that ends anyway saves itself the time that this takes.

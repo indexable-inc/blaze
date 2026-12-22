@@ -392,7 +392,7 @@ pub const Cache = struct {
     }
 
     /// By unit. A macro crate has an identity once the scripts it needs ran.
-    pub const Collected = struct { outputs: []const ?host.Output, macros: []const ?Digest };
+    pub const Collected = struct { outputs: []const ?host.Output, macros: []const ?Digest, scripts: []const ?Digest };
 
     /// Script dependencies do not enter the target crate namespace.
     /// Only visit units required to produce the selected targets' build outputs.
@@ -455,6 +455,8 @@ pub const Cache = struct {
         @memset(metadata, null);
         const macros = try a.alloc(?Digest, units.len);
         @memset(macros, null);
+        const scripts = try a.alloc(?Digest, units.len);
+        @memset(scripts, null);
         var planner = host.modules.Planner{ .a = a, .io = self.runner.io, .cache = self };
         const ids = try a.alloc(Digest, units.len);
         const ready = try a.alloc(bool, units.len);
@@ -473,6 +475,7 @@ pub const Cache = struct {
                 if (unit.target.kind == .proc_macro) macros[index] = ids[index];
             }
             if (!ready[index] or unit.target.kind != .build) continue;
+            scripts[index] = ids[index];
             for (unit.metadata_sources) |src| {
                 if (outputs[src.script] == null) break;
             } else {
@@ -485,7 +488,7 @@ pub const Cache = struct {
                 metadata[index] = try result.metadata(a);
             }
         }
-        return .{ .outputs = outputs, .macros = macros };
+        return .{ .outputs = outputs, .macros = macros, .scripts = scripts };
     }
 
     fn supplied(self: *Cache, a: A, units: []const Unit, index: usize, keys: []const Digest, outputs: []const ?host.Output, metadata: []const ?[]const Env, supply: anytype) !?host.Output {

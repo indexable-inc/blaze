@@ -38,10 +38,24 @@ pub const Compiler = struct {
         return cache.finish(&h);
     }
 
-    /// Writes the program of script `index` to `to`. Null, or why there is none. `scripts` and `macros` are what
-    /// the script's own libraries need. `seen` gets the files that it is made of.
+    /// Writes the program of unit `index` to `to`: a script, or for a macro crate the program that runs its macros,
+    /// with its source beside it. Null, or why there is none. `scripts` and `macros` are what its libraries need.
+    /// `seen` gets the files that a script is made of.
     pub fn compile(c: Compiler, a: A, units: []const Unit, index: usize, scripts: []const ?host.Output, macros: *const host.expander.Macros, seen: ?*files.Reader.Seen, to: S) !?S {
-        var plan = try session.Session.Plan.init(a, units, &.{index});
+        if (units[index].target.kind == .proc_macro) {
+            const crate = try c.resolved(a, units, index, scripts, macros, null);
+            const list = try host.macros.listed(a, crate.plan.built[index].?);
+            const all = try host.macros.programUnits(a, c.io, units, index, list, std.fs.path.dirname(to).?);
+            return c.linked(a, try c.resolved(a, all, all.len - 1, scripts, macros, null), all.len - 1, to);
+        }
+        return c.linked(a, try c.resolved(a, units, index, scripts, macros, seen), index, to);
+    }
+
+    const Resolved = struct { plan: *session.Session.Plan, front: *session.Session };
+
+    fn resolved(c: Compiler, a: A, units: []const Unit, index: usize, scripts: []const ?host.Output, macros: *const host.expander.Macros, seen: ?*files.Reader.Seen) !Resolved {
+        const plan = try a.create(session.Session.Plan);
+        plan.* = try .init(a, units, &.{index});
         plan.scripts = scripts;
         plan.macros = macros;
         var roots: std.ArrayList(S) = .empty;
@@ -50,13 +64,18 @@ pub const Compiler = struct {
             try roots.append(a, try Dir.cwd().realPathFileAlloc(c.io, unit.package.dir, a));
             try roots.appendSlice(a, try host.modules.siblings(a, c.io, unit));
         };
-        var front = try c.library.program(a);
-        _ = try files.build(&plan, &front, .{ .io = c.io, .roots = roots.items, .seen = seen }, c.workers);
+        const front = try a.create(session.Session);
+        front.* = try c.library.program(a);
+        _ = try files.build(plan, front, .{ .io = c.io, .roots = roots.items, .seen = seen }, c.workers);
+        return .{ .plan = plan, .front = front };
+    }
+
+    fn linked(c: Compiler, a: A, r: Resolved, index: usize, to: S) !?S {
         const db = try a.create(session.Database);
-        db.* = try front.queries(if (c.workers) |p| @intCast(p.threadCount()) else 1);
+        db.* = try r.front.queries(if (c.workers) |p| @intCast(p.threadCount()) else 1);
         var why = Io.Writer.Allocating.init(a);
-        const made = try commands.program(a, c.io, c.code, commands.checked, db, plan.built[index].?, c.workers, &why.writer, null) orelse return why.written();
-        try made.image.write(a, c.io, to, made.product.entry, plan.units[index].crate_name);
+        const made = try commands.program(a, c.io, c.code, commands.checked, db, r.plan.built[index].?, c.workers, &why.writer, null) orelse return why.written();
+        try made.image.write(a, c.io, to, made.product.entry, r.plan.units[index].crate_name);
         if (c.names) {
             var text = Io.Writer.Allocating.init(a);
             const layout = try @import("../codegen/macho.zig").debugLayout(try Dir.cwd().readFileAlloc(c.io, to, a, .unlimited));

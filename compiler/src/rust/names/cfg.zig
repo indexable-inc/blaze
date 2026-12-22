@@ -24,12 +24,14 @@ pub const Range = struct {
 };
 pub const Value = struct { key: Str, value: Str };
 const package = @import("../package/cfg.zig");
+/// The Rust release whose language and library this compiler has.
+pub const release = "1.102.0";
 pub const Set = struct {
     flags: []const Str = &.{},
     values: []const Value = &.{},
     features: []const Str = &.{},
-    /// Release used by the language's version predicate.
-    version: ?Str = null,
+    /// What `version` compares with.
+    version: Str = release,
 
     /// What a panic does in this crate's code. `cfg(panic)` and the code always agree, so a set that does not say
     /// `unwind` gets none.
@@ -111,7 +113,6 @@ fn eq(a: Str, b: Str) bool {
 const Error = error{
     InvalidCfg,
     InvalidCfgVersion,
-    MissingCfgVersion,
     CfgRecursionLimit,
     EscapedCfgLiteralTooLong,
     UnsupportedCfgPredicate,
@@ -175,7 +176,7 @@ const Cursor = struct {
     fn checkVersion(self: *Cursor) Error!bool {
         var buf: [128]u8 = undefined;
         const required = try version(try self.literal(&buf));
-        const actual = try version(self.set.version orelse return error.MissingCfgVersion);
+        const actual = try version(self.set.version);
         _ = self.eat(.comma);
         if (!self.eat(.r_paren)) return error.InvalidCfg;
         return std.mem.order(u16, &actual, &required) != .lt;
