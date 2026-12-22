@@ -8,6 +8,7 @@ const front = @import("../rust/front.zig");
 const names = @import("../rust/names/crate.zig");
 const graph = @import("../rust/package/mod.zig");
 const files = @import("files.zig");
+const image_room = @import("image_room.zig");
 const Replay = @import("replay.zig").Replay;
 const Uses = @import("replay.zig").Uses;
 const WorkPool = @import("../fast/work_pool.zig").WorkPool;
@@ -17,10 +18,6 @@ const sources = @import("sources");
 const Io = std.Io;
 const A = std.mem.Allocator;
 const S = []const u8;
-
-/// Bytes for the images of one kind. Each compiler and target has its own, and every checkout on the machine that is
-/// at work has another compiler: with room for two images, ten checkouts remove each other's all day.
-pub const room = 6 << 30;
 
 pub const Root = struct {
     symbols: *names.Symbols,
@@ -91,6 +88,8 @@ pub const Place = struct {
     io: Io,
     home: S,
     key: heap_image.Key,
+    /// Who takes the room, `image_room.builder`.
+    owner: u64,
     kind: enum { names, library, dependencies } = .names,
 
     /// `scripts` names what makes the outputs of the library's scripts; which there are is in `Root.uses`. Taken
@@ -119,7 +118,7 @@ pub const Place = struct {
         h.update(dense.one(&(try unpacked(io, dir) orelse try tree(a, io, dir))));
         var key: heap_image.Key = undefined;
         h.final(&key);
-        return .{ .io = io, .home = home, .key = key };
+        return .{ .io = io, .home = home, .key = key, .owner = try image_room.builder(a, io) };
     }
 
     fn text(h: *std.crypto.hash.Blake3, s: S) void {
@@ -135,15 +134,23 @@ pub const Place = struct {
     pub fn open(p: Place) !Io.Dir {
         const parent = try Io.Dir.openDirAbsolute(p.io, p.home, .{});
         defer parent.close(p.io);
-        return parent.createDirPathOpen(p.io, ".blaze/store/library", .{ .open_options = .{ .iterate = true } });
+        return parent.createDirPathOpen(p.io, image_room.place, .{ .open_options = .{ .iterate = true } });
+    }
+
+    /// The image of type `T` that lies here.
+    pub fn map(p: Place, comptime T: type, a: A) !?T {
+        const dir = try p.open();
+        defer dir.close(p.io);
+        var buf: Name = .{};
+        const image = try T.open(p.io, dir, p.name(&buf), p.key, a) orelse return null;
+        errdefer image.close();
+        try image_room.use(p.io, dir, p.name(&buf), p.owner);
+        return image;
     }
 
     /// `a` serves all that the library learns from now on.
     pub fn load(p: Place, a: A) !?Image {
-        const dir = try p.open();
-        defer dir.close(p.io);
-        var buf: Name = .{};
-        return Image.open(p.io, dir, p.name(&buf), p.key, a);
+        return p.map(Image, a);
     }
 
     /// `strange` gets the error that a value holds and no source names.
@@ -155,7 +162,7 @@ pub const Place = struct {
         var buf: Name = .{};
         const root: Root = .{ .symbols = r.front.symbols, .uses = r.uses, .crates = r.front.crates.items };
         _ = try Image.save({}, strange, &.{}, backing, p.io, dir, p.name(&buf), p.key, &root, if (builtin.is_test) 0 else 192 << 20);
-        try trim(backing, p.io, dir, ".names", room);
+        try image_room.trim(backing, p.io, dir, p.name(&buf), p.owner);
     }
 };
 
@@ -196,52 +203,6 @@ fn tree(a: A, io: Io, dir: S) !u128 {
         sum +%= @bitCast(out);
     }
     return sum;
-}
-
-/// The name that `Io.File.Atomic` gives a file until it is whole. A build that is killed leaves it.
-pub fn temporary(name: S) bool {
-    if (name.len != 16) return false;
-    for (name) |c| if (!std.ascii.isDigit(c) and (c < 'a' or c > 'f')) return false;
-    return true;
-}
-
-/// Keeps the newest images of one kind that fit in `bytes`, and at least one, and removes the files that killed builds
-/// left.
-pub fn trim(backing: A, io: Io, dir: Io.Dir, kind: S, bytes: u64) !void {
-    var arena = std.heap.ArenaAllocator.init(backing);
-    defer arena.deinit();
-    const a = arena.allocator();
-    const Old = struct {
-        name: S,
-        size: u64,
-        time: i96,
-        fn newer(_: void, x: @This(), y: @This()) bool {
-            return x.time > y.time;
-        }
-    };
-    const today = Io.Clock.real.now(io).nanoseconds;
-    var found: std.ArrayList(Old) = .empty;
-    var it = dir.iterate();
-    while (try it.next(io)) |entry| {
-        const left = temporary(entry.name);
-        if (!left and !std.mem.endsWith(u8, entry.name, kind)) continue;
-        // Another build can remove it first.
-        const stat = dir.statFile(io, entry.name, .{}) catch |err| if (err == error.FileNotFound) continue else return err;
-        const time = stat.mtime.nanoseconds;
-        if (!left) {
-            try found.append(a, .{ .name = try a.dupe(u8, entry.name), .size = stat.size, .time = time });
-        } else if (today - time > std.time.ns_per_hour) {
-            // A younger one can belong to a build that still writes it.
-            dir.deleteFile(io, entry.name) catch |err| if (err != error.FileNotFound) return err;
-        }
-    }
-    std.mem.sort(Old, found.items, {}, Old.newer);
-    var used: u64 = 0;
-    for (found.items, 0..) |x, i| {
-        used +|= x.size;
-        if (i == 0 or used <= bytes) continue;
-        for ([_]S{ x.name, try std.fmt.allocPrint(a, "{s}.seal", .{x.name}) }) |old| dir.deleteFile(io, old) catch |err| if (err != error.FileNotFound) return err;
-    }
 }
 
 test "rust.mono the key of the library's names holds every input" {
@@ -295,39 +256,4 @@ test "rust.mono the key of the library's names holds every input" {
         try seen.putNoClobber(a, try key(a, path, .{}, ""), {});
         try t.expect(seen.contains(try key(a, path, .{}, "")));
     }
-}
-
-test "rust.mono old images of the library are removed" {
-    if (builtin.os.tag == .windows) return error.SkipZigTest;
-    const t = std.testing;
-    var tmp = t.tmpDir(.{ .iterate = true });
-    defer tmp.cleanup();
-    for (0..7) |i| {
-        var name: [16]u8 = undefined;
-        const file = try std.fmt.bufPrint(&name, "{d}.library", .{i});
-        try tmp.dir.writeFile(t.io, .{ .sub_path = file, .data = "1234" });
-        try tmp.dir.setTimestamps(t.io, file, .{ .modify_timestamp = .{ .new = .{ .nanoseconds = @as(i96, @intCast((i * 5) % 7)) * std.time.ns_per_s } } });
-    }
-    const today = Io.Clock.real.now(t.io).nanoseconds;
-    const rest = [_]struct { S, i96, bool }{
-        .{ "0123456789abcdef", 61, false }, .{ "0123456789abcde0", 59, true },
-        .{ "0123456789abcdeg", 61, true },  .{ "0123456789ABCDEF.old", 61, true },
-        .{ "other.names", 61, true },
-    };
-    for (rest) |x| {
-        try tmp.dir.writeFile(t.io, .{ .sub_path = x[0], .data = "" });
-        try tmp.dir.setTimestamps(t.io, x[0], .{ .modify_timestamp = .{ .new = .{ .nanoseconds = today - x[1] * std.time.ns_per_min } } });
-    }
-    try trim(t.allocator, t.io, tmp.dir, ".library", 11);
-    for (rest) |x| if (x[2]) try tmp.dir.access(t.io, x[0], .{}) else try t.expectError(error.FileNotFound, tmp.dir.access(t.io, x[0], .{}));
-    // The times of the images are 0 5 3 1 6 4 2.
-    for (0..7) |i| {
-        var name: [16]u8 = undefined;
-        const file = try std.fmt.bufPrint(&name, "{d}.library", .{i});
-        if (i == 1 or i == 4) try tmp.dir.access(t.io, file, .{}) else try t.expectError(error.FileNotFound, tmp.dir.access(t.io, file, .{}));
-    }
-    // The newest is there even when it alone is too large.
-    try trim(t.allocator, t.io, tmp.dir, ".library", 1);
-    try tmp.dir.access(t.io, "4.library", .{});
-    try t.expectError(error.FileNotFound, tmp.dir.access(t.io, "1.library", .{}));
 }

@@ -72,10 +72,7 @@ pub fn placeOf(names_place: Place, below: library_names.Image) Place {
 
 /// `backing` serves short-lived memory, `a` all that the library learns from now on.
 pub fn load(p: Place, below: library_names.Image, a: A, backing: A) !?Image {
-    const dir = try p.open();
-    defer dir.close(p.io);
-    var buf: Place.Name = .{};
-    const image = try Image.open(p.io, dir, p.name(&buf), p.key, a) orelse return null;
+    const image = try p.map(Image, a) orelse return null;
     const root = image.root;
     below.root.symbols.* = root.symbols.it.*;
     root.global.mount(null);
@@ -90,7 +87,7 @@ pub fn save(p: Place, below: library_names.Image, strange: *?anyerror, backing: 
     defer dir.close(p.io);
     var buf: Place.Name = .{};
     const size = try Image.save(Above{ .bodies = true }, strange, below.memory, backing, p.io, dir, p.name(&buf), p.key, &root, expected);
-    try library_names.trim(backing, p.io, dir, ".library", library_names.room);
+    try @import("image_room.zig").trim(backing, p.io, dir, p.name(&buf), p.owner);
     return size;
 }
 
@@ -164,7 +161,7 @@ test "rust.mono an image of the library gives later sessions the same programs" 
             const lower = l.names.?;
             const file_name = blk: {
                 var buf: Place.Name = .{};
-                break :blk try std.fs.path.join(mem, &.{ root, ".blaze/store/library", place.name(&buf) });
+                break :blk try std.fs.path.join(mem, &.{ root, @import("image_room.zig").place, place.name(&buf) });
             };
             const saved = try Io.Dir.cwd().readFileAlloc(t.io, file_name, mem, .unlimited);
             try t.expectEqual(0, try lower.changed(t.allocator, saved, &lower.root.symbols.table));
