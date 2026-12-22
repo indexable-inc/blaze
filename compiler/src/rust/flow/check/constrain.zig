@@ -1064,6 +1064,10 @@ pub fn Constraints(comptime Q: type) type {
                     if (p.term.sort != .ty) return;
                     const got = try s.project(try s.ts.make(.{ .alias = .{ .kind = .projection, .def = p.def, .args = args } }));
                     try s.equate(got, wanted);
+                    // Whoever has the item has the trait, for the same lifetimes.
+                    const asked = s.ts.get(pred).is_projection;
+                    const tr = s.q.parent(p.def) orelse return error.MissingProjectionParent;
+                    try s.pay(try s.ts.make(.{ .is_trait = .{ .trait = tr, .args = try query.front(s.q, s.ts, tr, asked.args), .regions = asked.regions, .constness = .not, .polarity = .positive } }));
                 },
                 .is_trait => |p| if (p.polarity == .positive) {
                     const args = try s.land(p.args, .unknown);

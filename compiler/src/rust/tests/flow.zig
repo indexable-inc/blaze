@@ -1418,6 +1418,14 @@ test "rust.flow a function pointer without lifetimes is 'static" {
     });
 }
 
+test "rust.flow a function that returns what its parameters say is a parser for any lifetime" {
+    try sources(false, [_]struct { []const u8, u16 }{
+        .{ "fn f<I:T,E>() {v(any::<I,E>)} trait T{type K;} enum R<A,B>{A(A),B(B)} fn any<I:T,E>(i:&mut I)->R<I::K,E>{loop{}} trait P<I,O,E>{} impl<F:FnMut(&mut I)->R<O,E>,I,O,E> P<I,O,E> for F{} fn v<I,O,E,X:P<I,O,E>>(x:X){}", 0 },
+        .{ "fn f<I,E>() {v(any::<I,E>)} enum R<A,B>{A(A),B(B)} fn any<I,E>(i:&mut I)->R<I,E>{loop{}} trait P<I,O,E>{} impl<F:FnMut(&mut I)->R<O,E>,I,O,E> P<I,O,E> for F{} fn v<I,O,E,X:P<I,O,E>>(x:X){}", 0 },
+        .{ "fn f<'a>() {v(any::<'a>)} struct W<'a>(&'a i32); fn any<'a>(i:&'a mut i32)->W<'a>{loop{}} trait P{} impl<F:FnMut(&'static mut i32)->W<'static>> P for F{} fn v<X:P>(x:X){}", 1 },
+    });
+}
+
 test "rust.flow a borrowed constant lives forever" {
     try sources(false, [_]struct { []const u8, u16 }{
         .{ "fn f()->&'static [i32] {const S:&[i32]=&[1,-2]; S}", 0 },
