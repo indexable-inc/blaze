@@ -536,9 +536,12 @@ pub fn Database(comptime Names: type) type {
                 return c.traitsInScope(p);
             }
             pub fn buildIndex(q: *Q) Error!void {
+                return q.buildIndexOf(q.db.definitions[if (q.db.base) |b| b.definitions.len else 0..]);
+            }
+            /// The definitions of all crates that somebody is going to ask about, and of those below them.
+            pub fn buildIndexOf(q: *Q, of: []const Def) Error!void {
                 if (!q.db.indexed) {
-                    const start = if (q.db.base) |b| b.definitions.len else 0;
-                    try q.db.index.build(q, q.db.definitions[start..]);
+                    try q.db.index.build(q, of);
                     q.db.indexed = true;
                 }
                 if (q.db.index.unplaced.items.len != 0) return error.Reported;

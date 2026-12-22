@@ -387,7 +387,11 @@ fn either(a: A, backing: A, db: *Database, roots: []const Root, team: Team, past
         ready += 1;
     }
     var shared: Shared = .{ .db = db, .lanes = lanes, .defs = all.items, .refused = refused };
-    lanes[0].q.buildIndex() catch |err| {
+    // One impl that nobody can place hides what is wrong everywhere. Those of a crate that is not open say nothing new,
+    // and no crate that is asked stands above it.
+    var open: std.ArrayList(Def) = .empty;
+    for (db.definitions[if (db.base) |b| b.definitions.len else 0..]) |d| if (states[d.crate].open) try open.append(a, d);
+    lanes[0].q.buildIndexOf(open.items) catch |err| {
         if (err == error.OutOfMemory) return err;
         try lanes[0].queries();
         if (lanes[0].faults.items.len == 0) return err;

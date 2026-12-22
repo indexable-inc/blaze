@@ -477,6 +477,27 @@ test "rust.check workspace checks all targets and dependencies, separating fault
     }
 }
 
+test "rust.check an impl that nobody can place hides no fault of a crate that does not use it" {
+    const t = std.testing;
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const root = try tmp.dir.realPathFileAlloc(t.io, ".", a);
+    try tmp.dir.writeFile(t.io, .{ .sub_path = "Cargo.toml", .data = "[workspace]\nmembers=['one','two']\n" });
+    inline for (.{ .{ "one", "pub struct A; impl Missing for A {}" }, .{ "two", "pub fn f() -> bool { 1u8 }" } }) |x| {
+        try tmp.dir.createDirPath(t.io, x[0] ++ "/src");
+        try tmp.dir.writeFile(t.io, .{ .sub_path = x[0] ++ "/Cargo.toml", .data = "[package]\nname='" ++ x[0] ++ "'\nversion='1.0.0'\nedition='2021'\n" });
+        try tmp.dir.writeFile(t.io, .{ .sub_path = x[0] ++ "/src/lib.rs", .data = x[1] });
+    }
+    var out = Io.Writer.Allocating.init(a);
+    errdefer std.debug.print("{s}", .{out.written()});
+    try t.expectEqual(1, try check(t.io, root, &out.writer));
+    for ([_][]const u8{ "cannot find `Missing` here", "error[E0308]", "2 errors" }) |text| try t.expect(std.mem.indexOf(u8, out.written(), text) != null);
+    try t.expect(std.mem.indexOf(u8, out.written(), "not checked") == null);
+}
+
 test "rust.check a crate is checked again when it, a file it includes or a dependency changed" {
     const t = std.testing;
     var tmp = t.tmpDir(.{});
