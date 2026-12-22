@@ -418,8 +418,6 @@ pub fn assign(c: *C, dest: Slot, r: g.Rvalue) !void {
     const v = switch (r) {
         .thread_local => |def| try lower.constants.threadAddress(c, dest.t, def),
         inline .binary, .unchecked => |op| if (op.op == .offset) try arrays.offsetPointer(c, dest.t, op.lhs, op.rhs) else return error.GapPointerRvalue,
-        // A vtable is a pointer too.
-        .unary => |x| if (x.op == .ptr_metadata) try slices.metadata(c, dest.t, x.value) else return error.GapPointerRvalue,
         .use => |op| blk: {
             if (try c.operandType(op) != dest.t) return error.PointerTypeMismatch;
             break :blk try c.operand(op);
