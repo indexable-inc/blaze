@@ -275,8 +275,7 @@ pub fn copied(c: anytype, raw: T) anyerror!bool {
     const goal = try c.ts.make(.{ .is_trait = .{ .trait = tr, .args = args, .polarity = .positive, .regions = 0, .constness = .not } });
     const snap = c.table.snapshot();
     defer c.table.rollback(snap);
-    var cache: solver.Cache = .{};
-    var slv = solver.Solver(@TypeOf(c.q)).init(c.q, &c.table, &cache, try @import("calls.zig").environment(c));
+    var slv = solver.Solver(@TypeOf(c.q)).init(c.q, &c.table, c.cache, try @import("calls.zig").environment(c));
     return switch ((try slv.prove(goal)).status) {
         .yes => true,
         .no => false,

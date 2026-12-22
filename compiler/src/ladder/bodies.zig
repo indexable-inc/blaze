@@ -70,6 +70,7 @@ const rust = @import("../rust/mod.zig");
 const inputs = @import("body_inputs.zig");
 const pool = @import("../fast/work_pool.zig");
 const Str = []const u8;
+const Cache = @import("../rust/types/solve/root.zig").Cache;
 const DB = rust.items.Database(rust.names.Crate);
 const Example = struct { path: Str = "", line: u32 = 0, text: Str = "", lines: u32 = 0, calls: bool = true };
 const Group = struct {
@@ -162,7 +163,8 @@ const Result = struct {
             worker.* = db.worker(lanes[i].arena.allocator(), @intCast(i));
             worker.current = root.options.id;
         }
-        const tasks: Tasks = .{ .root = root, .global = global, .workers = workers, .lanes = lanes, .defs = functions.items, .out = try a.alloc(Outcome, functions.items.len) };
+        var cache: Cache = .{};
+        const tasks: Tasks = .{ .cache = &cache, .root = root, .global = global, .workers = workers, .lanes = lanes, .defs = functions.items, .out = try a.alloc(Outcome, functions.items.len) };
         if (team) |pool_| pool_.parallelForSteal(tasks.out.len, &tasks, Tasks.work) else {
             for (tasks.out, 0..) |*dest, i| dest.* = tasks.compute(i, 0);
         }
@@ -211,6 +213,7 @@ const Result = struct {
 };
 const Outcome = union(enum) { ok: u64, fault: Str, oom };
 const Tasks = struct {
+    cache: *Cache,
     root: *const rust.names.Crate,
     global: *ty.Global,
     workers: []DB.Worker,
@@ -226,7 +229,7 @@ const Tasks = struct {
         _ = l.scratch.reset(.{ .retain_with_limit = 1 << 20 });
         const before = q.faults.items.len;
         const start = now();
-        const result = one(l.scratch.allocator(), .{ .global = tasks.global, .local = &l.local }, q, tasks.root, tasks.defs[i]) catch |err| {
+        const result = one(l.scratch.allocator(), .{ .global = tasks.global, .local = &l.local }, q, tasks.root, tasks.defs[i], tasks.cache) catch |err| {
             if (err == error.OutOfMemory) return .oom;
             return .{ .fault = if (q.faults.items.len > before) q.faults.items[before].reason else @errorName(err) };
         };
@@ -235,9 +238,9 @@ const Tasks = struct {
     }
 };
 
-fn one(a: A, ts: ty.Types, q: *DB.Worker, root: *const rust.names.Crate, d: rust.ids.Def) !rust.typed.Typed {
+fn one(a: A, ts: ty.Types, q: *DB.Worker, root: *const rust.names.Crate, d: rust.ids.Def, cache: *Cache) !rust.typed.Typed {
     const b = try body.lower(a, root, d, root.symbols);
-    return body.check(a, ts, q, &b, root.options.edition);
+    return body.checkCached(a, ts, q, &b, root.options.edition, cache);
 }
 
 fn example(a: A, c: *const rust.names.Crate, indexes: []?[]Index, p: defs.Place) !Example {

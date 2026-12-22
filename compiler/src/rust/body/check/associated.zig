@@ -272,8 +272,7 @@ fn lookup(c: anytype, e: Expr, p: *const hir.Path, name: ids.Symbol) anyerror!T 
         else => {},
     }
     if (comptime @hasField(@TypeOf(c.q.*), "db")) if (!c.q.db.indexed) return error.MissingImplIndex;
-    var cache: solver.Cache = .{};
-    var s = solver.Solver(@TypeOf(c.q)).init(c.q, &c.table, &cache, try calls.environment(c));
+    var s = solver.Solver(@TypeOf(c.q)).init(c.q, &c.table, c.cache, try calls.environment(c));
     var hidden = false;
     const candidate = try probe(c, &s, e, name, base, null, &hidden) orelse {
         if (hidden) return error.PrivateAssociatedValue;

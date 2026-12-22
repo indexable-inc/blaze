@@ -15,6 +15,7 @@ const Expr = hir.Expr;
 pub const Goal = struct { at: Expr, pred: T };
 
 pub fn environment(c: anytype) !T {
+    if (comptime @hasField(@TypeOf(c.*), "env")) if (c.env) |saved| return saved;
     var list: std.ArrayList(ty.Arg) = .empty;
     defer list.deinit(c.a);
     var d = c.b.owner;
@@ -39,15 +40,18 @@ pub fn environment(c: anytype) !T {
             else => break,
         }
     } else return error.PredicateParentDepth;
-    return c.ts.list(list.items);
+    const result = try c.ts.list(list.items);
+    if (comptime @hasField(@TypeOf(c.*), "env")) {
+        c.env = result;
+    }
+    return result;
 }
 
 pub fn solve(c: anytype, final: bool) anyerror!void {
     if (c.pending.items.len == 0) return;
     if (comptime @hasField(@TypeOf(c.q.*), "db")) if (!c.q.db.indexed) return error.MissingImplIndex;
     if (comptime !@hasDecl(@TypeOf(c.q.*), "implsOf")) return error.PredicateFacts;
-    var cache: solver.Cache = .{};
-    var s = solver.Solver(@TypeOf(c.q)).init(c.q, &c.table, &cache, try environment(c));
+    var s = solver.Solver(@TypeOf(c.q)).init(c.q, &c.table, c.cache, try environment(c));
     var rounds: usize = 0;
     while (c.pending.items.len != 0) : (rounds += 1) {
         if (rounds == 96) return error.ObligationDepth;
@@ -189,8 +193,7 @@ pub fn method(c: anytype, e: Expr, x: Method, expected: ?T) anyerror!T {
 
 // Keep the solver and its cache off recursive expression frames.
 fn select(c: anytype, e: Expr, x: Method, initial: T) !T {
-    var cache: solver.Cache = .{};
-    var s = solver.Solver(@TypeOf(c.q)).init(c.q, &c.table, &cache, try environment(c));
+    var s = solver.Solver(@TypeOf(c.q)).init(c.q, &c.table, c.cache, try environment(c));
     var hidden = false;
     var overloaded = false;
     var base = initial;
@@ -348,6 +351,7 @@ test "rust.body method dereferences, probes, borrows and discharges bounds" {
         a: std.mem.Allocator,
         ts: ty.Types,
         table: @import("../../types/infer.zig").Table,
+        cache: *solver.Cache,
         q: *Q,
         b: *const hir.Body,
         pending: std.ArrayList(Goal) = .empty,
@@ -394,7 +398,8 @@ test "rust.body method dereferences, probes, borrows and discharges bounds" {
     b.owner = Q.owner;
     b.extra = &.{};
     b.expr_origins = &.{.{ .place = .{ .node = .none, .buffer = @fromBackingInt(0) }, .token = @fromBackingInt(0) }};
-    var c: Context = .{ .a = a, .ts = ts, .q = &q, .b = &b, .table = .init(a, ts), .input = receiver };
+    var cache: solver.Cache = .{};
+    var c: Context = .{ .cache = &cache, .a = a, .ts = ts, .q = &q, .b = &b, .table = .init(a, ts), .input = receiver };
     defer c.table.deinit();
     defer c.pending.deinit(a);
     const out = try method(&c, e, .{ .receiver = @fromBackingInt(1), .args = .{}, .name = .empty, .args_generic = null }, null);

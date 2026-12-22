@@ -18,7 +18,13 @@ fn fill(a: A, comptime V: type, n: usize, value: V) ![]V {
 }
 
 pub fn check(a: A, ts: ty.Types, q: anytype, b: *const h.Body, edition: ids.Edition) !t.Typed {
-    var c = try initContext(a, ts, q, b, edition);
+    var cache: types.solve.Cache = .{};
+    return checkCached(a, ts, q, b, edition, &cache);
+}
+
+/// Share only while the database and global type interner remain unchanged.
+pub fn checkCached(a: A, ts: ty.Types, q: anytype, b: *const h.Body, edition: ids.Edition, cache: *types.solve.Cache) !t.Typed {
+    var c = try initContext(a, ts, q, b, edition, cache);
     c.run() catch |err| {
         if (err != error.Reported or c.failure == null) return err;
     };
@@ -26,7 +32,7 @@ pub fn check(a: A, ts: ty.Types, q: anytype, b: *const h.Body, edition: ids.Edit
     return columns(&c);
 }
 
-fn initContext(a: A, ts: ty.Types, q: anytype, b: *const h.Body, edition: ids.Edition) !Context(@TypeOf(q)) {
+fn initContext(a: A, ts: ty.Types, q: anytype, b: *const h.Body, edition: ids.Edition, cache: *types.solve.Cache) !Context(@TypeOf(q)) {
     const n = b.exprs.len;
     const m = b.pats.len;
     return .{
@@ -36,6 +42,7 @@ fn initContext(a: A, ts: ty.Types, q: anytype, b: *const h.Body, edition: ids.Ed
         .b = b,
         .edition = edition,
         .table = .init(a, ts),
+        .cache = cache,
         .expr_ty = try fill(a, T, n, .err),
         .pat_ty = try fill(a, T, m, .err),
         .local_ty = try fill(a, T, b.locals.len, .err),
@@ -104,6 +111,8 @@ pub fn Context(comptime Q: type) type {
         b: *const h.Body,
         edition: ids.Edition,
         table: types.infer.Table,
+        cache: *types.solve.Cache,
+        env: ?T = null,
         expr_ty: []T,
         pat_ty: []T,
         local_ty: []T,
@@ -180,7 +189,7 @@ pub fn Context(comptime Q: type) type {
             const b = try c.a.create(h.Body);
             b.* = try @import("../lower/mod.zig").lower(c.a, c.q.db.crates[d.crate], d, c.q.db.symbols);
             const child = try c.a.create(C);
-            child.* = try initContext(c.a, c.ts, c.q, b, c.edition);
+            child.* = try initContext(c.a, c.ts, c.q, b, c.edition, c.cache);
             child.nesting = c.nesting + 1;
             child.output = expected orelse try c.fresh(.general);
             child.table = c.table;
