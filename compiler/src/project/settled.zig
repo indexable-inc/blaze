@@ -41,10 +41,9 @@ pub const Settled = struct {
     home: S,
     slot: u16,
     key: [32]u8,
-    /// What the record said, once `holds` read it.
-    before: std.StringHashMapUnmanaged(Row) = .empty,
-    /// Those of `before` that have other tokens now. Only `holds` with `.edited` tells of all.
-    edited: std.StringHashMapUnmanaged(void) = .empty,
+    /// What the record said of each file, for the tokens of those that `keep` finds unchanged. It does not say what
+    /// changed: only `Held` does.
+    known: std.StringHashMapUnmanaged(Row) = .empty,
 
     /// `base` is the key of the library's names, and `by` the compiler. Files and what the library's own scripts left are
     /// not part of the key, but in the record.
@@ -77,7 +76,15 @@ pub const Settled = struct {
         return std.fmt.allocPrint(a, "{s}/.blaze/store/settled-1/{x:0>3}", .{ s.home, s.slot });
     }
 
-    pub const Held = enum { no, edited, yes };
+    /// All files of a check without a fault, each compared with what it is now. Only `holds` makes one, after it looked at
+    /// every file, so nobody can take a comparison that was given up for one that found nothing.
+    pub const Compared = struct {
+        /// Every file that the check read or looked for.
+        files: std.StringHashMapUnmanaged(Row),
+        /// Those of `files` that have other tokens now. Never empty.
+        edited: std.StringHashMapUnmanaged(void),
+    };
+    pub const Held = union(enum) { no, edited: Compared, yes };
 
     /// Whether the check with this key found nothing, and none of its files changed since, or only sources. `corpus` has the outputs of
     /// the library's scripts, and `roots` the sources of the package.
@@ -110,14 +117,15 @@ pub const Settled = struct {
             }
         };
         team.each(rows.len, Looking{ .io = s.io, .rows = rows }, Looking.one);
-        try s.before.ensureTotalCapacity(a, @intCast(rows.len));
-        for (rows) |row| s.before.putAssumeCapacity(row.file, row.row);
+        try s.known.ensureTotalCapacity(a, @intCast(rows.len));
+        for (rows) |row| s.known.putAssumeCapacity(row.file, row.row);
         var again = false;
         for (rows) |row| if (row.changed) {
             again = true;
             if (row.row.kind != 2) return .no;
         };
         if (!again) return .yes;
+        var edited: std.StringHashMapUnmanaged(void) = .empty;
         for (rows) |*row| if (row.changed) {
             var witness: files.Witness = .{ .a = a, .io = s.io };
             const reader: files.Reader = .{ .io = s.io, .roots = roots, .witness = &witness };
@@ -125,13 +133,13 @@ pub const Settled = struct {
             const text_ = reader.bytes(a, row.file) catch |err| return if (err == error.OutOfMemory) err else .no;
             const tokens = try tokensOf(a, text_) orelse return .no;
             if (!std.mem.eql(u8, &tokens, &row.row.tokens)) {
-                try s.edited.put(a, row.file, {});
+                try edited.put(a, row.file, {});
                 continue;
             }
             row.row.is = witness.files.get(row.file).?.?;
             bytes[row.at..][0..@sizeOf(Row)].* = std.mem.toBytes(row.row);
         };
-        if (s.edited.count() != 0) return .edited;
+        if (edited.count() != 0) return .{ .edited = .{ .files = s.known, .edited = edited } };
         bytes[0..32].* = sum(bytes[32..]);
         try publication.write(s.io, Io.Dir.cwd(), try s.path(a), &.{bytes}, .{ .kind = .private, .make_path = true });
         return .yes;
@@ -174,7 +182,7 @@ pub const Settled = struct {
                 row.is = x;
                 row.kind = 1;
                 if (shapes.get(file)) |bytes| {
-                    const old = s.before.get(file);
+                    const old = s.known.get(file);
                     if (if (old != null and old.?.kind == 2 and std.meta.eql(old.?.is, x)) old.?.tokens else if (bytes) |b| try tokensOf(a, b) else null) |tokens| {
                         row.kind = 2;
                         row.tokens = tokens;

@@ -31,7 +31,7 @@ const S = []const u8;
 const Loaded = struct { dir: S, name: S, alone: bool, package: project.Package, db: *session.Database, report: checker.Report, times: Times, library: ?*Library, settling: ?Settling, program: ?*ProgramImage };
 
 /// What makes a check with no fault the last one until something changes.
-const Settling = struct { record: *const Settled, witness: *const files.Witness };
+const Settling = struct { record: *const Settled, compared: ?Settled.Compared, witness: *const files.Witness };
 
 /// Nanoseconds from the source to a program on disk, one stage after the other.
 pub const Times = struct {
@@ -87,10 +87,14 @@ fn load(a: A, io: Io, shared: ?*const Library, given: S, target: Target, workers
         const below: library_names.Place = try .of(a, io, home, try session.pinned(a), options, try @import("replay.zig").identity(a, io, corpus));
         const record = try a.create(Settled);
         record.* = .of(io, home, below.key, try @import("../store/artifact_cache.zig").compilerId(io), &ready, dir, file);
-        if (try record.holds(a, corpus, ready.sources, .{ .pool = workers }) == .yes) return error.Unchanged;
+        const compared: ?Settled.Compared = switch (try record.holds(a, corpus, ready.sources, .{ .pool = workers })) {
+            .yes => return error.Unchanged,
+            .no => null,
+            .edited => |x| x,
+        };
         // Macros read it.
         for (ready.plan.units) |u| if (file == null) try witness.note(try std.fs.path.join(a, &.{ u.package.dir, "Cargo.toml" }));
-        settling = .{ .record = record, .witness = witness };
+        settling = .{ .record = record, .compared = compared, .witness = witness };
     }
     // Tests write packages that need no library.
     if (!builtin.is_test and shared == null) {
@@ -106,7 +110,7 @@ fn load(a: A, io: Io, shared: ?*const Library, given: S, target: Target, workers
         above.kept = .{ .library = l, .published = cache.src_dir };
         if (settling) |s| {
             const image = try a.create(ProgramImage);
-            image.* = .{ .record = s.record, .witness = witness };
+            image.* = .{ .key = s.record.key, .compared = s.compared, .witness = witness };
             above.program = image;
         }
     }
