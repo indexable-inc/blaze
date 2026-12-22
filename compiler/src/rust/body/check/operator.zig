@@ -314,7 +314,7 @@ pub fn deref(c: anytype, s: anytype, at: E, base: T) anyerror!?T {
     // A step that is not taken owes nothing, and its debts would name variables that nothing decides.
     const mark = c.table.owed.items.len;
     var taken = false;
-    defer if (!taken) c.table.owed.shrinkRetainingCapacity(mark);
+    defer if (taken) calls.place(c, mark, at) else c.table.owed.shrinkRetainingCapacity(mark);
     const next = try c.table.fresh(.ty, .general);
     const args = try c.ts.list(&.{.of(.ty, base)});
     const goal = try c.ts.make(.{ .is_projection = .{ .regions = 0, .def = target, .args = args, .term = .of(.ty, next) } });
