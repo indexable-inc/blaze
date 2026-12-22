@@ -135,3 +135,7 @@ pub const server = @import("server.zig");
 test {
     _ = server;
 }
+pub const probe = @import("probe.zig");
+test {
+    _ = probe;
+}
