@@ -2261,17 +2261,17 @@ pub fn Constraints(comptime Q: type) type {
         /// The lifetimes that the traits of an object ask of it, which its own bound must outlive.
         fn kept(s: *S, t: T) ![]const T {
             var list: std.ArrayList(T) = .empty;
-            for (try s.own(t)) |row| try s.inherited(row, &list);
             const binds = s.ts.get(t).dynamic.regions != 0;
-            var n: usize = 0;
-            for (list.items) |p| {
-                const r = s.ts.get(p).outlives_ty.region;
-                // Any other may be one that the object binds.
-                if (binds and r != T.re_static) continue;
-                list.items[n] = r;
-                n += 1;
+            for (try s.own(t)) |row| {
+                if (s.ts.tag(row.pred) != .is_trait) continue;
+                for (try s.q.superPredicates(row.def)) |sup| if (s.ts.tag(sup) == .outlives_ty) {
+                    const r = s.ts.get(try fold.subst(s.ts, sup, s.ts.get(row.pred).is_trait.args)).outlives_ty.region;
+                    // `for<'x> Tr<'x>` with `trait Tr<'l>: 'l` asks nothing. Nor does one that the object binds.
+                    if (s.ts.tag(r) == .re_bound or binds and r != T.re_static) continue;
+                    try list.append(s.a, r);
+                };
             }
-            return list.items[0..n];
+            return list.items;
         }
         /// The `Self: 'r` bounds of the trait in a row: `trait P: 'static`.
         fn inherited(s: *S, row: Row, list: *std.ArrayList(T)) !void {
