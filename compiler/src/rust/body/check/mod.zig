@@ -191,7 +191,7 @@ pub fn Context(comptime Q: type) type {
             c.failure = .{ .origin = origin, .code = code, .a = a, .b = try c.table.resolve(right) };
             return error.Reported;
         }
-        pub fn clauses(c: *C, of: Def) !T {
+        pub fn clauses(c: *C, of: @import("../../ids.zig").Def) !T {
             return calls.clauses(c, of);
         }
         pub fn fresh(c: *C, kind: ty.InferKind) !T {
