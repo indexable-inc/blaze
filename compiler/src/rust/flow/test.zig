@@ -225,6 +225,21 @@ test "rust.flow typed bodies agree with rustc diagnostics and results" {
     }
 }
 
+// The leading space keeps rows about fixture language items from the oracle.
+test "rust.flow parameters copy through supertraits" {
+    try sources(false, [_]struct { []const u8, u16 }{
+        .{ " fn f<T:N>(x:&T)->T {*x} trait N:C{}", 0 },
+        .{ " fn f<T:M>(x:T)->(T,T) {(x,x)} trait N:C{} trait M:N{}", 0 },
+        .{ " fn f<T>(x:&T)->T where T:N {*x} trait N{}", 507 },
+        .{ " trait N:C+S{fn f(&self)->Self{*self}}", 0 },
+        .{ " trait N:S{fn f(&self)->Self{*self}}", 507 },
+        .{ " fn f<T:N>(x:&T::V)->T::V {*x} trait N{type V:C;}", 0 },
+        .{ " fn f<T:N>(x:&T::V)->T::V {*x} trait N{type V:M;} trait M:C{}", 0 },
+        .{ " fn f<T:N<V=u8>>(x:&T::V)->u8 {*x} trait N{type V;}", 0 },
+        .{ " fn f<T:N>(x:&R<T>)->R<T> {*x} trait N:C{} struct R<T>(T); impl<T:C> C for R<T>{}", 0 },
+    });
+}
+
 // A refused row is an error in rustc. Flow reports it or names a gap.
 test "rust.flow loans through calls, aggregates and stores" {
     try sources(false, [_]struct { []const u8, u16 }{
@@ -444,7 +459,7 @@ fn sources(comptime execute: bool, cases: anytype) !void {
         var q = db.worker(a, 0);
         try q.buildIndex();
         const item = names.children(names.table.root)[0];
-        const owner = if (q.kind(item) == .impl) for (names.children(item)) |child| {
+        const owner = if (q.kind(item) == .impl or q.kind(item) == .trait) for (names.children(item)) |child| {
             if (q.kind(child) == .assoc_fn) break child;
         } else return error.MissingMethod else item;
         const h = try rust.body.lower(a, &names, owner, symbols);

@@ -59,7 +59,15 @@ pub const Facts = struct {
         const ts = solver.ts;
         const mode: Behavior = switch (ts.get(v)) {
             .prim, .arbitrary_int, .fn_def, .fn_ptr, .ptr => .copy,
-            .param => .drop,
+            // The bound can come through a supertrait.
+            .param => blk: {
+                const copy = solver.q.lang(.copy) orelse break :blk .drop;
+                break :blk switch ((try solver.require(copy, v)).status) {
+                    .yes => .copy,
+                    .no => .drop,
+                    .ambiguous, .overflow => return null,
+                };
+            },
             .ref => |r| if (r.mutability == .mut) .move else .copy,
             .tuple => |tuple| blk: {
                 var result: Behavior = .copy;
