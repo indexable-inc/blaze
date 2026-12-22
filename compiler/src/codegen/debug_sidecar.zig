@@ -2,7 +2,7 @@
 //! Only the debugger export path materializes absolute addresses.
 const std = @import("std");
 const ext = @import("../store/extents.zig");
-pub const FnValId = @import("../store/ast_splice.zig").FnValId;
+pub const FnValId = @import("../cas.zig").ContentId;
 const A = std.mem.Allocator;
 const B = []const u8;
 const W = std.Io.Writer;

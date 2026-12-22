@@ -35,7 +35,7 @@ pub fn command(init: Init, cmd: Bytes, args: []const Bytes, out: *Writer) !u8 {
     const action = std.meta.stringToEnum(Action, args[0]) orelse return diagnose("{s}", .{usage});
     if (self != (action == .update)) return diagnose("{s}", .{usage});
     var s = try t.Store.init(init);
-    var json = common.cfg.format == .json;
+    var json = false;
     var local: ?Bytes = null;
     var arg: ?Bytes = null;
     var dry = false;

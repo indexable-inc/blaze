@@ -1,6 +1,6 @@
 //! Decoded format strings. All slices borrow the input or the crate arena.
 const std = @import("std");
-const runs = @import("../../front/lex_runs.zig");
+const runs = @import("../syntax/lex_runs.zig");
 const A = std.mem.Allocator;
 
 pub const Format = struct {
@@ -410,7 +410,7 @@ pub fn arguments(a: A, v: tt.View, start: u32, end: u32, newline: bool) !Input {
         if (i >= end or tags[i] != .close_none) return error.ExpectedFormatLiteral;
         i += 1;
     }
-    const text = try @import("../../front/lexer.zig").unescapeStringLit(a, v.word(lit), @fromBackingInt(@backingInt(tags[lit])));
+    const text = try @import("../syntax/lexer.zig").unescapeStringLit(a, v.word(lit), @fromBackingInt(@backingInt(tags[lit])));
     return decoded(a, v, lit, i, end, text, newline, true);
 }
 

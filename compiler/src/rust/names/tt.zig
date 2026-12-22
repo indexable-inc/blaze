@@ -1,7 +1,7 @@
 //! One delimiter index per buffer. An unmatched opener holds the previous
 //! stack head in its own slot until its closer overwrites it.
 const std = @import("std");
-const lexer = @import("../../front/lexer.zig");
+const lexer = @import("../syntax/lexer.zig");
 const ids = @import("../ids.zig");
 const Tokens = @import("../syntax/tokens.zig").Tokens;
 const Tag = @import("../syntax/tokens.zig").Tag;

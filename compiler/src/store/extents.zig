@@ -1,10 +1,10 @@
 // Immutable Zig extents bundle. Publish by replacement only.
 // Seal covers count, sorted directory, padding and blocks.
 const std = @import("std");
-const store = @import("item_store.zig");
+const os_fast = @import("os_fast.zig");
 const Io = std.Io;
 const A = std.mem.Allocator;
-const Id = store.Hash;
+const Id = @import("../cas.zig").ContentId;
 const B = []const u8;
 const magic = "BZEX01Z1";
 const fs_caps = @import("fs_caps.zig");
@@ -103,7 +103,7 @@ pub const Extent = struct {
     values: []B,
     arena: std.heap.ArenaAllocator,
     pub fn deinit(self: *Extent) void {
-        store.releaseMapping(self.mapping);
+        os_fast.releaseMapping(self.mapping);
         self.arena.deinit();
         self.* = undefined;
     }
@@ -130,8 +130,8 @@ pub fn open(a: A, io: Io, dir: Io.Dir, path: B) !Extent {
         @branchHint(.unlikely);
         return error.Corrupt;
     }
-    const b = try store.mapReadOnly(file, io, len);
-    errdefer store.releaseMapping(b);
+    const b = try os_fast.mapReadOnly(file, io, len);
+    errdefer os_fast.releaseMapping(b);
     if (!std.mem.eql(u8, b[0..8], magic) or !std.mem.eql(u8, b[8..40], &hash(b[40..]))) return error.Corrupt;
     const count = std.mem.readInt(u64, b[40..48], .little);
     if (count > (len - 48) / @sizeOf(Row)) return error.Corrupt;

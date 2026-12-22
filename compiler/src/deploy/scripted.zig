@@ -119,7 +119,7 @@ test "deploy scripted peer resumes after a dropped ACK and deduplicates unchange
     try t.expectEqual(3, peer.admissions);
 }
 
-test "deploy one changed source function measures both authenticated directions" {
+test "deploy one changed prebuilt function measures both authenticated directions" {
     const args = @import("args.zig");
     const artifact = @import("artifact.zig");
     const bundle = @import("../store/bundle.zig");
@@ -133,15 +133,14 @@ test "deploy one changed source function measures both authenticated directions"
     init.minimal.environ = .empty;
     var tmp = t.tmpDir(.{});
     defer tmp.cleanup();
-    const path = try std.fs.path.join(a, &.{ try tmp.dir.realPathFileAlloc(t.io, ".", a), "app.bl" });
+    const path = try std.fs.path.join(a, &.{ try tmp.dir.realPathFileAlloc(t.io, ".", a), "app.bin" });
     try tmp.dir.writeFile(t.io, .{ .sub_path = "seed", .data = &key });
     const seed = try tmp.dir.realPathFileAlloc(t.io, "seed", a);
-    var out = std.Io.Writer.Allocating.init(a);
     var peer: Peer = .{ .fault = .none, .count = 2 };
-    for ([_]Bytes{ "fn main() -> i64 { 41 }", "fn main() -> i64 { 42 }" }, 1..) |source, conn| {
-        try tmp.dir.writeFile(t.io, .{ .sub_path = "app.bl", .data = source });
-        const cfg = try args.parse(init, &.{ path, "--dry-run", "--key", seed });
-        const bytes = try artifact.build(init, cfg, &out.writer);
+    for ([_]Bytes{ "\xb8\x29\x00\x00\x00\xc3", "\xb8\x2a\x00\x00\x00\xc3" }, 1..) |source, conn| {
+        try tmp.dir.writeFile(t.io, .{ .sub_path = "app.bin", .data = source });
+        const cfg = try args.parse(&.{ "--code", path, "--isa", "sfi_x86_64", "--dry-run", "--key", seed });
+        const bytes = try artifact.build(init, cfg);
         const pkg = try bundle.DeployPackage.decode(bytes);
         const n = bytes.len - pkg.code.len;
         peer.hashes[0] = hash(bytes[0..n]);

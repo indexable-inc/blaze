@@ -148,6 +148,10 @@ fn label(ts: ty.Types, q: *DB.Worker, t: ty.Term) Str {
 // Expanded bodies have no source-byte throughput. Report the outer call site
 // without counting the invocation once per generated definition.
 pub fn excerpt(c: *const rust.names.Crate, place: defs.Place, first: ?u32, fallback: Example) !Example {
+    return excerptAt(c, place, first, fallback, true);
+}
+
+pub fn excerptAt(c: *const rust.names.Crate, place: defs.Place, first: ?u32, fallback: Example, line_number: bool) !Example {
     var p = place;
     var explicit = first;
     for (0..256) |_| {
@@ -170,7 +174,7 @@ pub fn excerpt(c: *const rust.names.Crate, place: defs.Place, first: ?u32, fallb
         const line = bytes[begin..@min(bytes.len, @as(usize, begin) + 180)];
         const text = std.mem.trim(u8, line[0 .. std.mem.indexOfScalar(u8, line, '\n') orelse line.len], " \t\r");
         if (text.len == 0) return fallback;
-        return .{ .path = src.from.file, .offset = at, .line = @intCast(1 + std.mem.countScalar(u8, bytes[0..at], '\n')), .text = text };
+        return .{ .path = src.from.file, .offset = at, .line = if (line_number) @intCast(1 + std.mem.countScalar(u8, bytes[0..at], '\n')) else 0, .text = text };
     }
     return error.ExpansionTraceDepth;
 }
@@ -227,6 +231,13 @@ const Lane = struct {
             error.OutOfMemory => return err,
             else => if (l.q.faults.items.len > prior) l.q.faults.items[prior].reason else @errorName(err),
         } orelse return;
+        if (r.checking) {
+            if (fault == null and r.flow.fault == null or (fault != null and fault.?.code == .gap)) r.incomplete = true;
+            const origin = if (fault) |f| f.origin else if (r.flow.fault) |f| f.origin else null;
+            r.flow.fault = null;
+            try r.countAt(keep, reason, root, if (origin) |o| o.place else root.row(target.def).place, if (origin) |o| @backingInt(o.token) else null);
+            return;
+        }
         try r.count(keep, reason);
         if (r.flow.typed != typed) return r.flow.note(keep, reason);
         const place = root.row(target.def).place;
@@ -288,6 +299,9 @@ pub fn score(s: *rust.session.Session, db: *DB, keep: A, backing: A, results: []
             .results = try files.allocator().alloc(names.Result, results.len),
         };
         @memset(l.results, .{});
+        for (results, l.results) |target, *part| if (target) |r| {
+            part.checking = r.checking;
+        };
         l.q = db.worker(l.answers.allocator(), @intCast(i));
         l.q.query_scratch = backing;
         try l.local.init(backing);
