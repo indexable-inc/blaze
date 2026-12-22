@@ -3,6 +3,7 @@
 #   tools/fast.sh test rust.mono rust.flow     run the tests whose name contains a filter
 #   tools/fast.sh test gate                    the whole correctness suite, compiler/gate_tests.txt
 #   tools/fast.sh ladder ROOT --rung=bodies    run the ladder (any arguments of `zig build ladder --`)
+#   tools/fast.sh steady [PROGRAM.rs]          build it twice from nothing, compare every byte (ladder/steady.zig)
 # Zig's own x86_64 generator, under Rosetta: programs run 2-3 times slower than native, so score whole rounds with
 # `zig build ladder-dev` and land with `tools/gate.sh`. Tests of aarch64 code
 # generation are skipped here, and the ladder's run rung has no target. The code rung lowers for arm64 macOS as always.
@@ -12,7 +13,7 @@ zig=$HOME/.local/zig-fast/$(shasum -a 256 "$root/tools/zig-fast/zig-0.17.1.patch
 [ -x "$zig" ] || { echo "fast: this Mac has no fast Zig for this checkout's patch; build it once with tools/zig-fast/build.sh" >&2; exit 2; }
 export ZIG_LIB_DIR=${ZIG_LIB_DIR:-$HOME/.local/zig/lib}
 what=${1:-}; [ $# -gt 0 ] && shift
-case $what in test | ladder) ;; *) sed -n 2,7p "$0" >&2; exit 2 ;; esac
+case $what in test | ladder | steady) ;; *) sed -n 2,8p "$0" >&2; exit 2 ;; esac
 "$root/tools/bin/mains"
 renice -n 10 -p $$ >/dev/null # The scoring build goes first; see tools/bin/zig.
 cd "$root/compiler"
@@ -20,7 +21,13 @@ cd "$root/compiler"
 out=.zig-cache/fast; mkdir -p "$out"
 # f16c: without it a conversion to f16 calls a routine that returns in ax, and this generator reads xmm0.
 flags=(-fno-llvm -target x86_64-macos -mcpu=baseline+f16c -lc --cache-dir .zig-cache)
-if [ "$what" = ladder ]; then
+if [ "$what" = steady ]; then
+    # Without safety checks, which fill all new memory with one byte and so hide what reads it unwritten.
+    "$zig" build-exe "${flags[@]}" -Ofast -Mroot=src/ladder_main.zig -femit-bin="$out/steady.$$"
+    trap 'rm -rf "$out/steady.$$" "$out/steady.$$.dSYM"' EXIT
+    [ $# -gt 0 ] || set -- src/ladder/steady.rs
+    "$out/steady.$$" --steady "$@"
+elif [ "$what" = ladder ]; then
     "$zig" build-exe "${flags[@]}" -Osafe -Mroot=src/ladder_main.zig -femit-bin="$out/ladder.$$"
     trap 'rm -rf "$out/ladder.$$" "$out/ladder.$$.dSYM"' EXIT
     # A score of this checkout is compared with its own last one, the first with the machine's, and uses the idle cores.
