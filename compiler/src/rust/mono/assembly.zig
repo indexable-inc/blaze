@@ -22,7 +22,6 @@ pub fn call(queue: anytype, r: *Rewrite, index: usize, args: ty.List, depth: u32
     const c = block.terminator.call;
     if (c.callee != .constant or c.callee.constant.value != .assembly) return;
     try r.start();
-    const ts = queue.ts;
     const x = r.b.asms[c.callee.constant.value.assembly];
     const a = r.a;
     const target = queue.out.target orelse return error.GapAssemblyTarget;
@@ -31,10 +30,7 @@ pub fn call(queue: anytype, r: *Rewrite, index: usize, args: ty.List, depth: u32
     if (x.options.may_unwind and queue.panic != .abort) return error.GapUnwindingAssembly;
 
     const inputs = try a.dupe(g.Operand, try code.range(g.Operand, r.operands.items, c.args));
-    const fields = try a.alloc(ty.Arg, inputs.len);
-    for (inputs, fields) |op, *f| f.* = .of(.ty, try r.typeOf(op));
-    var in: ?T = null;
-    if (inputs.len != 0) in = try queue.represent(try ts.make(.{ .tuple = .{ .elems = try ts.list(fields) } }), T.no_args);
+    const in = try tuple(queue, r, inputs);
     const result = try r.typeOf(.{ .copy = c.dest });
     const out: ?T = if (result == T.unit or result == T.never) null else result;
 
@@ -52,11 +48,26 @@ pub fn call(queue: anytype, r: *Rewrite, index: usize, args: ty.List, depth: u32
         .noreturn_ = x.options.noreturn,
         .exit = if (labels) (try slot(queue, out.?, @intCast((try code.records_api.lookup(&queue.records, out.?)).fields.len - 1))).offset else null,
     }) catch |err| return refuse(queue, &text.o, err);
-    const bytes = text.o.bytes.items;
     const refs = try text.refs(queue, text.o.refs.items, depth);
-    const alignment = text.o.alignment(0, text.o.here()) catch |err| return refuse(queue, &text.o, err);
+    const machine: ssa.Machine = .{ .code = text.o.bytes.items, .alignment = text.o.alignment(0, text.o.here()) catch |err| return refuse(queue, &text.o, err), .refs = refs, .frame = frame };
+    try invoke(queue, r, block, machine, inputs, in, out, depth);
+}
 
-    // The call.
+/// The type of the inputs that a function made here reads, or null if there are none.
+pub fn tuple(queue: anytype, r: *Rewrite, inputs: []const g.Operand) !?T {
+    if (inputs.len == 0) return null;
+    const list = try r.a.alloc(ty.Arg, inputs.len);
+    for (inputs, list) |op, *f| f.* = .of(.ty, try r.typeOf(op));
+    return try queue.represent(try queue.ts.make(.{ .tuple = .{ .elems = try queue.ts.list(list) } }), T.no_args);
+}
+
+/// The call that ends `block` becomes one of a function with this code. `in` is the `tuple` of the inputs,
+/// and `out` the type of the result, or null if there is none.
+pub fn invoke(queue: anytype, r: *Rewrite, block: *g.BlockInfo, machine: ssa.Machine, inputs: []const g.Operand, in: ?T, out: ?T, depth: u32) !void {
+    const ts = queue.ts;
+    const a = r.a;
+    const c = block.terminator.call;
+    const result = try r.typeOf(.{ .copy = c.dest });
     var params: [3]ty.Arg = undefined;
     var given: [2]g.Operand = undefined;
     var n: usize = 0;
@@ -70,7 +81,7 @@ pub fn call(queue: anytype, r: *Rewrite, index: usize, args: ty.List, depth: u32
     const output: T = if (result == T.never) T.never else T.unit;
     params[n] = .of(.ty, output);
     const sig = try ts.make(.{ .sig = .{ .tys = try ts.list(params[0 .. n + 1]), .flags = .{}, .abi = .empty } });
-    const key = try function(queue, .{ .code = bytes, .alignment = alignment, .refs = refs, .frame = frame }, sig, depth);
+    const key = try function(queue, machine, sig, depth);
     const at = std.math.cast(u32, r.operands.items.len) orelse return error.TooManyOperands;
     try r.operands.appendSlice(a, given[0..n]);
     const call_ = &block.terminator.call;
@@ -79,7 +90,7 @@ pub fn call(queue: anytype, r: *Rewrite, index: usize, args: ty.List, depth: u32
     if (out != null) call_.dest = try r.temporary(block, .unit, null);
 }
 
-const darwin = @import("builtin").os.tag.isDarwin();
+pub const darwin = @import("builtin").os.tag.isDarwin();
 
 /// What the text of a block names, found in the instance.
 const Block = struct {
@@ -163,7 +174,7 @@ const Block = struct {
 };
 
 /// The text says which instruction or operand the assembler does not know.
-fn refuse(queue: anytype, o: *const asmr.Output, err: anyerror) anyerror {
+pub fn refuse(queue: anytype, o: *const asmr.Output, err: anyerror) anyerror {
     if (err == error.OutOfMemory) return error.OutOfMemory;
     queue.out.fault = try std.fmt.allocPrint(queue.a, "GapAssembly {s}{s}{s}", .{ @errorName(err), if (o.fault.len == 0) "" else ": ", o.fault });
     return error.GapAssembly;
@@ -203,7 +214,7 @@ pub const Globals = struct {
 
     /// Reads the text of one item. No linker sees it, so anything but functions is refused.
     pub fn add(self: *Globals, queue: anytype, d: ids.Def) !void {
-        const body = try queue.graph(.{ .def = d, .args = T.no_args });
+        const body = &(try queue.graph(.{ .def = d, .args = T.no_args })).body;
         if (body.asms.len != 1) return error.InvalidAsm;
         const b = try plain(queue, queue.a, body.asms[0], T.no_args, true);
         const n: u32 = @intCast(self.blocks.items.len);
@@ -248,8 +259,8 @@ fn pointer(r: *Rewrite, block: *g.BlockInfo, p: g.Place, t: T, params: []ty.Arg,
     n.* += 1;
 }
 
-fn slot(queue: anytype, tuple: T, index: u32) !maker.Slot {
-    const rec = try code.records_api.lookup(&queue.records, tuple);
+pub fn slot(queue: anytype, all: T, index: u32) !maker.Slot {
+    const rec = try code.records_api.lookup(&queue.records, all);
     return .{
         .offset = std.math.cast(u32, rec.info.offsets[index]) orelse return error.GapAssembly,
         .size = std.math.cast(u8, (try queue.layout.get(rec.fields[index])).size) orelse return error.GapAssembly,
@@ -313,7 +324,7 @@ fn register(queue: anytype, m: *const ssa.Machine, sig: T, depth: u32) !T {
     const def = try ids.Def.init(@fromBackingInt(@intCast(queue.q.db.crates.len)), n + 1);
     const key = try queue.ts.make(.{ .fn_def = .{ .def = def, .args = T.no_args } });
     try queue.ids.put(queue.a, key, .{ .id = n, .signature = sig });
-    try queue.jobs.append(queue.a, .{ .key = key, .depth = depth + 1, .machine = m, .c = false });
+    try queue.jobs.append(queue.a, .{ .key = key, .depth = depth + 1, .machine = m });
     queue.out.chain = @max(queue.out.chain, depth + 1);
     return key;
 }

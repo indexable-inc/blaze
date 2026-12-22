@@ -143,9 +143,36 @@ pub const Cell = struct {
     instructions: u64 = 0,
 };
 
+/// What one function costs on one rung.
+pub const Cost = struct {
+    rung: Rung,
+    path: S,
+    file: S = "",
+    line: u32 = 0,
+    instructions: u64,
+    /// How many units it stands for: the code rung counts instances.
+    n: u32 = 1,
+
+    /// A root keeps its dearest functions: enough to name the dearest of all roots.
+    pub const kept = 20;
+
+    pub fn dearer(_: void, x: Cost, y: Cost) bool {
+        if (x.instructions != y.instructions) return x.instructions > y.instructions;
+        if (x.rung != y.rung) return @backingInt(x.rung) < @backingInt(y.rung);
+        return std.mem.lessThan(u8, x.path, y.path);
+    }
+};
+
 pub const Root = struct {
     /// What `blaze-ladder DIR --rung=R` takes to measure it alone.
     dir: S,
+    /// Rounds since it was scored. Above 0 a partial score skipped it, and the rest is what that round said.
+    age: u32 = 0,
+    /// What it is built from: sources, configuration, outputs of scripts, dependencies. 0 when that is not known.
+    inputs: u64 = 0,
+    costs: std.ArrayList(Cost) = .empty,
+    /// The most bytes that its lane held at once. The library that every crate shares is not in it.
+    peak: u64 = 0,
     cells: std.EnumArray(Rung, Cell) = .initFill(.{}),
     rows: Rows = .{},
 
@@ -166,8 +193,12 @@ pub const Roots = std.StringArrayHashMapUnmanaged(Root);
 pub const Table = std.EnumArray(Group, Roots);
 
 /// Layout: head, strings (length, bytes), roots. A row names its strings by number.
-const magic = "blaze ledger 3\n";
-/// Without instructions.
+const magic = "blaze ledger 5\n";
+/// Without inputs.
+const fourth_magic = "blaze ledger 4\n";
+/// Without ages and costs.
+const third_magic = "blaze ledger 3\n";
+/// Also without instructions.
 const second_magic = "blaze ledger 2\n";
 /// Also without the reject rung, which is the last.
 const first_magic = "blaze ledger 1\n";
@@ -182,6 +213,7 @@ const Pool = struct {
 };
 
 const texts = .{ "path", "reason", "file", "detail" };
+const cost_texts = .{ "path", "file" };
 
 pub fn write(a: A, w: *Io.Writer, table: *const Table) !void {
     var strings: Pool = .{ .a = a };
@@ -190,6 +222,9 @@ pub fn write(a: A, w: *Io.Writer, table: *const Table) !void {
         _ = try strings.id(root.dir);
         for (root.rows.bad.items) |row| inline for (texts) |f| {
             _ = try strings.id(@field(row, f));
+        };
+        for (root.costs.items) |cost| inline for (cost_texts) |f| {
+            _ = try strings.id(@field(cost, f));
         };
     };
     try w.writeAll(magic);
@@ -203,6 +238,9 @@ pub fn write(a: A, w: *Io.Writer, table: *const Table) !void {
         for (roots.keys(), roots.values()) |name, *root| {
             try w.writeInt(u32, try strings.id(name), .little);
             try w.writeInt(u32, try strings.id(root.dir), .little);
+            try w.writeInt(u32, root.age, .little);
+            try w.writeInt(u64, root.peak, .little);
+            try w.writeInt(u64, root.inputs, .little);
             for (root.cells.values) |c| {
                 try w.writeByte(@intFromBool(c.measured));
                 inline for (.{ c.done, c.total, c.ns, c.instructions }) |n| try w.writeInt(u64, n, .little);
@@ -219,6 +257,14 @@ pub fn write(a: A, w: *Io.Writer, table: *const Table) !void {
                 try w.writeInt(u32, row.line, .little);
                 try w.writeInt(u32, row.n, .little);
                 inline for (texts) |f| try w.writeInt(u32, try strings.id(@field(row, f)), .little);
+            }
+            try w.writeInt(u32, @intCast(root.costs.items.len), .little);
+            for (root.costs.items) |cost| {
+                try w.writeByte(@backingInt(cost.rung));
+                try w.writeInt(u64, cost.instructions, .little);
+                try w.writeInt(u32, cost.line, .little);
+                try w.writeInt(u32, cost.n, .little);
+                inline for (cost_texts) |f| try w.writeInt(u32, try strings.id(@field(cost, f)), .little);
             }
         }
     }
@@ -249,7 +295,9 @@ const Input = struct {
 
 pub fn parse(a: A, bytes: S) !Table {
     const first = std.mem.startsWith(u8, bytes, first_magic);
-    const counted = std.mem.startsWith(u8, bytes, magic);
+    const newest = std.mem.startsWith(u8, bytes, magic);
+    const aged = newest or std.mem.startsWith(u8, bytes, fourth_magic);
+    const counted = aged or std.mem.startsWith(u8, bytes, third_magic);
     if (!first and !counted and !std.mem.startsWith(u8, bytes, second_magic)) return error.InvalidLedger;
     const width = std.enums.values(Rung).len - @intFromBool(first);
     var in: Input = .{ .bytes = bytes[magic.len..] };
@@ -261,7 +309,7 @@ pub fn parse(a: A, bytes: S) !Table {
             const slot = try roots.getOrPut(a, try in.text(strings));
             if (slot.found_existing) return error.InvalidLedger;
             const root = slot.value_ptr;
-            root.* = .{ .dir = try in.text(strings) };
+            root.* = .{ .dir = try in.text(strings), .age = if (aged) try in.int(u32) else 0, .peak = if (aged) try in.int(u64) else 0, .inputs = if (newest) try in.int(u64) else 0 };
             for (root.cells.values[0..width]) |*c| c.* = .{ .measured = try in.int(u8) != 0, .done = try in.int(u64), .total = try in.int(u64), .ns = try in.int(u64), .instructions = if (counted) try in.int(u64) else 0 };
             for (root.rows.ok.values[0..width]) |*ok| {
                 const keys = try a.alloc(u64, try in.count(8));
@@ -281,14 +329,51 @@ pub fn parse(a: A, bytes: S) !Table {
                 inline for (texts) |f| @field(row, f) = try in.text(strings);
             }
             root.rows.bad = .fromOwnedSlice(rows);
+            if (!aged) continue;
+            const costs = try a.alloc(Cost, try in.count(25));
+            for (costs) |*cost| {
+                cost.* = .{ .rung = std.enums.fromInt(Rung, try in.int(u8)) orelse return error.InvalidLedger, .instructions = try in.int(u64), .line = try in.int(u32), .n = try in.int(u32), .path = "" };
+                inline for (cost_texts) |f| @field(cost, f) = try in.text(strings);
+            }
+            root.costs = .fromOwnedSlice(costs);
         }
     }
     if (in.bytes.len != 0) return error.InvalidLedger;
     return table;
 }
 
+/// A ledger, or the journal of a score that was stopped: a ledger per finished crate, each after its length.
 pub fn load(a: A, io: Io, file: S) !Table {
-    return parse(a, try Io.Dir.cwd().readFileAlloc(io, file, a, .limited(1 << 30)));
+    const bytes = try Io.Dir.cwd().readFileAlloc(io, file, a, .limited(8 << 30));
+    if (bytes.len < 8 + magic.len or !std.mem.eql(u8, bytes[8..][0..magic.len], magic)) return parse(a, bytes);
+    var table: Table = .initFill(.empty);
+    try join(a, bytes[0..whole(bytes)], &table);
+    return table;
+}
+
+/// How long the finished ledgers of a journal are. Its writer may have died in the middle of one.
+pub fn whole(journal: S) usize {
+    var end: usize = 0;
+    while (journal.len - end >= 8) {
+        const len = std.mem.readInt(u64, journal[end..][0..8], .little);
+        if (len > journal.len - end - 8) break;
+        end += 8 + @as(usize, @intCast(len));
+    }
+    return end;
+}
+
+pub fn join(a: A, journal: S, table: *Table) !void {
+    var rest = journal;
+    while (rest.len != 0) {
+        const len: usize = @intCast(std.mem.readInt(u64, rest[0..8], .little));
+        const one = try parse(a, rest[8..][0..len]);
+        rest = rest[8 + len ..];
+        for (&table.values, &one.values) |*to, *from| for (from.keys(), from.values()) |name, root| {
+            const slot = try to.getOrPut(a, name);
+            if (slot.found_existing) return error.DuplicateScore;
+            slot.value_ptr.* = root;
+        };
+    }
 }
 
 pub fn save(a: A, io: Io, file: S, table: *const Table) !void {
@@ -322,13 +407,18 @@ test "rust.session ledger settles one row per item and survives its file" {
     try t.expectEqual(Mark.wrong, rows.bad.items[0].mark);
     try t.expectEqual(2, rows.bad.items[1].n);
     try t.expect(rows.has(.bodies, 9) and !rows.has(.bodies, 7) and !rows.has(.flow, 9));
-    try table.getPtr(.corpus).put(a, "c-1.0.0", .{ .dir = "/x/c-1.0.0", .rows = rows });
+    try table.getPtr(.corpus).put(a, "c-1.0.0", .{ .dir = "/x/c-1.0.0", .age = 3, .inputs = 8, .rows = rows });
+    const costs = [_]Cost{.{ .rung = .code, .path = "c::g", .file = "src/lib.rs", .line = 5, .instructions = 1 << 40, .n = 6 }};
+    try table.getPtr(.corpus).getPtr("c-1.0.0").?.costs.appendSlice(a, &costs);
     table.getPtr(.corpus).getPtr("c-1.0.0").?.cells.getPtr(.code).* = .{ .measured = true, .done = 1, .total = 2, .ns = 3, .instructions = 4 };
     var out = Io.Writer.Allocating.init(a);
     try write(a, &out.writer, &table);
     const back = try parse(a, out.written());
     try t.expectEqualDeep(rows.bad.items, back.getPtrConst(.corpus).get("c-1.0.0").?.rows.bad.items);
     try t.expectEqual(4, back.getPtrConst(.corpus).get("c-1.0.0").?.cells.get(.code).instructions);
+    try t.expectEqual(3, back.getPtrConst(.corpus).get("c-1.0.0").?.age);
+    try t.expectEqual(8, back.getPtrConst(.corpus).get("c-1.0.0").?.inputs);
+    try t.expectEqualDeep(&costs, back.getPtrConst(.corpus).get("c-1.0.0").?.costs.items);
     // Every cut of the file is refused.
     for (0..out.written().len) |n| try t.expectError(error.InvalidLedger, parse(a, out.written()[0..n]));
 }

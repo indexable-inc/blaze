@@ -294,7 +294,7 @@ pub fn check(comptime abi: lower.calls.Target, ts: ty.Types, target_address: usi
     body.blocks = blocks;
     blocks[0].terminator = .{ .call = .{ .callee = .{ .copy = .of(@fromBackingInt(1)) }, .args = .{ .start = 2, .len = n + 2 }, .dest = .of(@fromBackingInt(5)), .target = @fromBackingInt(1), .unwind = .unreachable_ } };
     var module: @import("../../ir/ssa/mod.zig").Module = .{};
-    const id = try module.addFunction(a, try lower.lowerWith(a, ts, &body, .{ .records = &table, .c_abi = .only(symbol), .target = abi }));
+    const id = try module.addFunction(a, try lower.lowerWith(a, ts, &body, .{ .records = &table, .c_abi = .only(symbol, "C"), .target = abi }));
     var code = try native.publishAbi(a, &module, abi);
     defer code.deinit();
     const cc = comptime native.callerConvention(abi);
@@ -417,17 +417,59 @@ fn last(table: ?*const Table, t: ty.Ty) !ty.Ty {
     return rec.fields[rec.fields.len - 1];
 }
 
-/// Every C convention here passes these records by the same rules. Float
-/// members and narrower tails change them per target.
-pub fn wordsOnly(ts: ty.Types, rec: Record) bool {
-    if (rec.info.size != rec.fields.len * 8) return false;
-    for (rec.fields) |field| if (!wordField(ts, field)) return false;
-    return true;
+/// Some byte belongs to an integer or a pointer. Every C convention here passes such a record in memory once it is
+/// larger than two words: only floats and vectors alone can take registers then.
+pub fn holdsInteger(ts: ty.Types, records: ?*const Table, t: ty.Ty) bool {
+    return switch (ts.tag(t)) {
+        .ref, .ptr, .fn_ptr => true,
+        .prim => if (lower.Integer.of(ts, t)) |_| true else |_| false,
+        .array => if (values.layoutOf(ts, records, t)) |info| info.size != 0 and holdsInteger(ts, records, ts.get(t).array.elem) else |_| false,
+        .tuple => for (ts.items(ts.get(t).tuple.elems)) |elem| {
+            if (holdsInteger(ts, records, elem.term())) break true;
+        } else false,
+        .adt, .closure => fields: {
+            const rec = lookup(records, t) catch break :fields false;
+            if (rec.info.class == .vector) break :fields false;
+            break :fields for (rec.fields) |field| {
+                if (holdsInteger(ts, records, field)) break true;
+            } else false;
+        },
+        else => false,
+    };
 }
 
 const V = ssa.ValueId;
 test {
     _ = @import("large_oracle.zig");
+}
+
+test "rust.code only a large C record without integers can take registers" {
+    const t = std.testing;
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const global = try a.create(ty.Global);
+    try global.init(a);
+    defer global.deinit();
+    const ts: ty.Types = .{ .global = global };
+    var table: Table = .{};
+    const double = ty.Ty.prim(.f64);
+    const flag = ty.Ty.prim(.bool);
+    const cases = [_]struct { []const ty.Ty, bool }{
+        .{ &.{ double, double, double }, false },
+        .{ &.{ double, double, flag }, true },
+        .{ &.{ ty.Ty.unit, double, double, double }, false },
+    };
+    for (cases, 40..) |case, i| for ([_]bool{ false, true }) |nested| {
+        const inner = try ts.make(.{ .adt = .{ .def = .fromRaw(@intCast(i)), .args = .no_args } });
+        const outer = try ts.make(.{ .adt = .{ .def = .fromRaw(@intCast(i + 40)), .args = .no_args } });
+        for ([_]struct { ty.Ty, []const ty.Ty }{ .{ inner, case[0] }, .{ outer, try a.dupe(ty.Ty, &.{inner}) } }) |row| {
+            const infos = try a.alloc(layout.Layout, row[1].len);
+            for (infos, row[1]) |*info, field| info.* = try values.layoutOf(ts, &table, field);
+            try table.put(a, row[0], .{ .fields = row[1], .info = try layout.record(a, infos, .{ .c = true }), .c = true });
+        }
+        try t.expectEqual(case[1], holdsInteger(ts, &table, if (nested) outer else inner));
+    };
 }
 
 test "rust.code C small records enter through registers and stack" {
@@ -463,8 +505,8 @@ test "rust.code C small records enter through registers and stack" {
         // Eight words precede the last record. Any host can check where x86 code looks for it.
         if (!fp) for ([_]lower.calls.Target{ .sysv, .win64 }, [_]u8{ 0, 32 }, [_]u8{ 2, 4 }) |target, shadow, word| {
             var module: ssa.Module = .{};
-            const id = try module.addFunction(a, try lower.lowerWith(a, ts, &body, .{ .records = &table, .export_c = true, .target = target }));
-            const image = try @import("../../codegen/x86_64.zig").compileModule(a, &module, if (target == .win64) .native_win64 else .native);
+            const id = try module.addFunction(a, try lower.lowerWith(a, ts, &body, .{ .records = &table, .export_c = target, .target = target }));
+            const image = try @import("../../codegen/x86_64.zig").compileModule(a, &module, if (target == .win64) .native_windows else .native);
             const code = image.functionBytes(id);
             const sub = std.mem.find(u8, code, "\x48\x83\xec") orelse return error.MissingFrame;
             const lea = "\x4c\x8d\x54\x24"; // lea r10, [rsp + disp8]
@@ -475,7 +517,7 @@ test "rust.code C small records enter through registers and stack" {
         };
         inline for (comptime native.callable) |target| {
             var module: ssa.Module = .{};
-            const id = try module.addFunction(a, try lower.lowerWith(a, ts, &body, .{ .records = &table, .export_c = true, .target = target }));
+            const id = try module.addFunction(a, try lower.lowerWith(a, ts, &body, .{ .records = &table, .export_c = target, .target = target }));
             var code = try native.publishAbi(a, &module, target);
             defer code.deinit();
             const cc = comptime native.callerConvention(target);

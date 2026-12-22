@@ -88,8 +88,8 @@ test "rust.ext_types named impls are refused by name" {
 
 test "rust.ext_types witness conversions keep ownership, loans and drops" {
     const lib = " struct S(u8); struct D(u8); trait Tr{} impl W:Tr for S{} impl V:Tr for D{}" ++
-        " #[lang=\"sized\"] trait Sz{} #[lang=\"copy\"] trait Cp{} #[lang=\"drop\"] trait Dr{fn drop(&mut self);} impl Dr for D{fn drop(&mut self){}}";
-    // Source, the fault's code or 0, calls to `drop`.
+        " #[lang=\"sized\"] trait Sz{} #[lang=\"copy\"] trait Cp{} #[lang=\"drop\"] trait Dr{fn drop(&mut self);} #[lang=\"drop_glue\"] fn drop_glue<T>(_: &mut T) {} impl Dr for D{fn drop(&mut self){}}";
+    // Source, the fault's code or 0, drops.
     for ([_]struct { []const u8, u16, usize }{
         .{ "fn f(x:S)->S via W{x}", 0, 0 },
         .{ "fn f(x:&S)->&S via W{x}", 0, 0 },
@@ -112,17 +112,17 @@ test "rust.ext_types witness conversions keep ownership, loans and drops" {
         const out = try r.out;
         try std.testing.expectEqual(case[1], if (out == .fault) @backingInt(out.fault.code) else 0);
         if (out == .fault) continue;
-        var calls: usize = 0;
-        for (out.body.blocks) |b| if (b.terminator == .call) {
-            calls += 1;
+        var drops: usize = 0;
+        for (out.body.blocks) |b| if (b.terminator == .drop) {
+            drops += 1;
         };
-        try std.testing.expectEqual(case[2], calls);
+        try std.testing.expectEqual(case[2], drops);
     }
 }
 
 /// Traits, impls and a generic caller for programs that run.
 pub const native =
-    " #[lang=\"copy\"] trait Copy{} impl Copy for i32{} #[lang=\"drop\"] trait Drop{fn drop(&mut self);} struct S(i32); struct Two{a:S,b:S}" ++
+    " #[lang=\"copy\"] trait Copy{} impl Copy for i32{} #[lang=\"drop\"] trait Drop{fn drop(&mut self);} #[lang=\"drop_glue\"] fn drop_glue<T>(_: &mut T) {} struct S(i32); struct Two{a:S,b:S}" ++
     " trait Rank{type Out; fn rank(&self)->i32; fn twice(&self)->i32{let a=self.rank(); two(a,self.rank())}} fn two(a:i32,b:i32)->i32{b}" ++
     " impl Rank for S{type Out=S; fn rank(&self)->i32{1}} impl W:Rank for S{type Out=Two; fn rank(&self)->i32{self.0}}" ++
     " impl V:Rank for S{type Out=S; fn rank(&self)->i32{3}}" ++

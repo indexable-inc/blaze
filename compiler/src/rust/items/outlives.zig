@@ -222,8 +222,19 @@ fn Checker(comptime Q: type) type {
             return error.PredicateParentDepth;
         }
 
+        /// A bound for every region says what does not name one of them, and what outlives them all is `'static`.
+        fn learn(c: *Self, p: Term) anyerror!void {
+            var fact = p;
+            switch (c.ts.get(p)) {
+                .outlives_ty => |x| if (c.ts.tag(x.region) == .re_bound and c.ts.flags(x.ty).outer == 0) {
+                    fact = try c.ts.make(.{ .outlives_ty = .{ .regions = 0, .ty = x.ty, .region = .re_static } });
+                },
+                else => {},
+            }
+            if (c.ts.flags(fact).outer == 0) try c.facts.put(c.ts.allocator(), fact, {});
+        }
+
         fn build(c: *Self) anyerror!void {
-            const a = c.ts.allocator();
             c.built = true;
             var d = c.owner;
             for (0..64) |_| {
@@ -231,16 +242,18 @@ fn Checker(comptime Q: type) type {
                     .impl, .trait, .fn_, .assoc_fn, .struct_, .enum_, .union_ => {},
                     else => break,
                 }
-                for (try c.q.predicates(d)) |p| try c.facts.put(a, p, {});
-                if (c.q.kind(d) == .trait) for (try c.q.superPredicates(d)) |p| try c.facts.put(a, p, {});
+                for (try c.q.predicates(d)) |p| try c.learn(p);
+                if (c.q.kind(d) == .trait) for (try c.q.superPredicates(d)) |p| try c.learn(p);
                 d = c.q.parent(d) orelse break;
             } else return error.PredicateParentDepth;
             var i: usize = 0;
             while (i < c.facts.count()) : (i += 1) {
                 if (i == 1024) return error.BoundOverflow;
                 const k = c.ts.get(c.facts.keys()[i]);
-                if (k != .is_trait or k.is_trait.regions != 0 or k.is_trait.polarity != .positive) continue;
-                for (try c.q.superPredicates(k.is_trait.trait)) |p| try c.facts.put(a, try fold.subst(c.ts, p, k.is_trait.args), {});
+                if (k != .is_trait or k.is_trait.polarity != .positive) continue;
+                for (try c.q.superPredicates(k.is_trait.trait)) |p| {
+                    try c.learn(try fold.subst(c.ts, p, k.is_trait.args));
+                }
             }
         }
     };

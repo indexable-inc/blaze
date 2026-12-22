@@ -98,7 +98,7 @@ pub fn check(comptime abi: lower.calls.Target, ts: ty.Types, address: usize, n: 
     var table: Table = .{};
     const caller = try Fixture.init(a, ts, &table, n, fields, c_symbol);
     var module: ssa.Module = .{};
-    const entry = try module.addFunction(a, try lower.lowerWith(a, ts, &caller.body, .{ .records = &table, .c_abi = .only(c_symbol), .target = abi }));
+    const entry = try module.addFunction(a, try lower.lowerWith(a, ts, &caller.body, .{ .records = &table, .c_abi = .only(c_symbol, "C"), .target = abi }));
     var code = try native.publishAbi(a, &module, abi);
     defer code.deinit();
     const cc = comptime native.callerConvention(abi);

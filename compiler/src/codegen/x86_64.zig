@@ -13,9 +13,11 @@ const std = @import("std");
 const Allocator = std.mem.Allocator;
 const ssa = @import("../ir/ssa/mod.zig");
 
+/// The system the code is for: what C means there, and how its stack grows. A function or a call can
+/// name another convention.
 pub const CodegenMode = enum {
     native,
-    native_win64,
+    native_windows,
     sfi_x86_64_v1_strict,
     pub inline fn isSfi(self: CodegenMode) bool {
         return self == .sfi_x86_64_v1_strict;
@@ -318,9 +320,17 @@ const Lower = struct {
     frame: i32 = 0,
     alignment: u32 = 16,
     saves: []const u5 = &.{},
+    /// Vector registers that the caller keeps and that some call here may change.
+    vector_saves: u16 = 0,
     fuel: bool = false,
+    fn system(c: *const Lower) ssa.convention.Target {
+        return if (c.mode == .native_windows) .win64 else .sysv;
+    }
     fn target(c: *const Lower) ssa.convention.Target {
-        return if (c.mode == .native_win64) .win64 else .sysv;
+        return c.f.convention.target(c.system());
+    }
+    fn callRow(c: *const Lower, i: usize) *const ssa.convention.Convention {
+        return ssa.convention.of(c.f.callConvention(i).target(c.system()));
     }
     fn row(c: *const Lower) *const ssa.convention.Convention {
         return ssa.convention.of(c.target());
@@ -346,21 +356,32 @@ const Lower = struct {
             .global_addr, .extern_addr, .thread_addr => if (c.strict) return error.UnconfinedMemForbiddenInSfi,
             else => {},
         };
-        return if (c.mode == .native_win64) c.allocate(Win) else c.allocate(Config);
+        return if (c.target() == .win64) c.allocate(Win) else c.allocate(Config);
     }
     fn allocate(c: *Lower, comptime Arch: type) !void {
         const ra = @import("regalloc.zig").For(Arch);
         const allocation = try c.tmp.create(ra.Allocation);
         allocation.* = try ra.allocate(c.tmp, c.f, if (c.strict) .sfi_x86_64_v1_strict else .native, &.{});
-        // Home space precedes outgoing stack arguments. Syscalls also
-        // borrow the two nonvolatile Win64 registers used as SysV inputs.
-        const home = if (allocation.has_calls) c.row().shadow else 0;
-        const syscall = c.mode == .native_win64 and c.has_syscall;
-        if (syscall) {
-            allocation.saved_callee[allocation.saved_callee_len..][0..2].* = .{ 7, 6 };
-            allocation.saved_callee_len += 2;
+        // Home space precedes outgoing stack arguments. A SysV call or a syscall may change
+        // registers that a Win64 function keeps for its caller.
+        var home: u32 = 0;
+        var lost: struct { gp: u32, fp: u32 } = if (c.has_syscall) .{ .gp = ssa.convention.of(.sysv).clobbers.gp, .fp = 0 } else .{ .gp = 0, .fp = 0 };
+        for (c.f.insts.items(.op), 0..) |op, i| if (op == .call or op == .call_indirect) {
+            const callee = c.callRow(i);
+            home = @max(home, callee.shadow);
+            lost.gp |= callee.clobbers.gp;
+            lost.fp |= callee.clobbers.fp;
+        };
+        lost.gp &= ~c.row().clobbers.gp;
+        lost.fp &= ~c.row().clobbers.fp;
+        var extra = home;
+        while (lost.gp != 0) : (lost.gp &= lost.gp - 1) {
+            allocation.saved_callee[allocation.saved_callee_len] = @intCast(@ctz(lost.gp));
+            allocation.saved_callee_len += 1;
+            extra += 8;
         }
-        var extra = home + @as(u32, if (syscall) 16 else 0);
+        extra = std.mem.alignForward(u32, extra, 16) + @as(u32, @popCount(lost.fp)) * 16;
+        c.vector_saves = @intCast(lost.fp);
         // The allocator aligns objects relative to the first local. Align
         // that origin too, after outgoing arguments and saved registers.
         if (c.alignment > 16) for (allocation.locs) |loc| {
@@ -376,7 +397,10 @@ const Lower = struct {
         };
         for (c.f.insts.items(.op), 0..) |op, i| {
             if (op != .argument_area) continue;
-            allocation.locs[i].val = c.row().shadow + if (c.f.insts.items(.aux)[i] == @backingInt(ssa.Area.incoming)) allocation.frame_size + extra + 16 else @as(u32, 0);
+            allocation.locs[i].val = switch (@as(ssa.Area, @fromBackingInt(@intCast(c.f.insts.items(.aux)[i])))) {
+                .incoming => c.row().shadow + allocation.frame_size + extra + 16,
+                .outgoing => ssa.convention.of(@as(ssa.convention.Choice, @fromBackingInt(@intCast(c.f.insts.items(.rhs)[i]))).target(c.system())).shadow,
+            };
         }
         c.save_offset = home + allocation.outgoing_bytes;
         c.use_count = allocation.use_count;
@@ -415,9 +439,18 @@ const Lower = struct {
     }
     fn finish(c: *Lower) !void {
         for (c.saves, 0..) |r, j| try enc.loadRsp64(c.b, c.a, @fromBackingInt(@intCast(r)), @intCast(c.save_offset + j * 8));
+        try c.vectors(enc.loadRspXmm);
         if (c.alignment > 16) try enc.movReg64(c.b, c.a, .rsp, .rbp) else if (c.frame != 0) try enc.addImm64(c.b, c.a, .rsp, c.frame);
         if (!c.strict) try enc.popReg(c.b, c.a, .rbp);
         try enc.ret(c.b, c.a);
+    }
+    fn vectors(c: *Lower, comptime move: anytype) !void {
+        var at = c.save_offset + c.saves.len * 8;
+        var left = c.vector_saves;
+        while (left != 0) : (left &= left - 1) {
+            try move(c.b, c.a, @intCast(@ctz(left)), @intCast(at));
+            at += 16;
+        }
     }
     fn carry(c: *Lower, from: usize, to: u32) !void {
         var moves: std.ArrayListUnmanaged(common.Move) = .empty;
@@ -449,7 +482,7 @@ const Lower = struct {
         }
         // Grow the Win64 stack one guard page at a time without __chkstk.
         var remaining = c.frame;
-        if (c.mode == .native_win64) {
+        if (c.mode == .native_windows) {
             while (remaining >= 4096) : (remaining -= 4096) {
                 try enc.subImm64(b, a, .rsp, 4096);
                 try enc.loadRsp64(b, a, .r11, 0);
@@ -457,10 +490,11 @@ const Lower = struct {
         }
         if (remaining != 0) try enc.subImm64(b, a, .rsp, remaining);
         if (c.alignment > 16) {
-            if (c.mode == .native_win64 and remaining != 0) try enc.loadRsp64(b, a, .r11, 0);
+            if (c.mode == .native_windows and remaining != 0) try enc.loadRsp64(b, a, .r11, 0);
             try enc.andImm64(b, a, .rsp, -@as(i32, @intCast(c.alignment)));
         }
         for (c.saves, 0..) |r, j| try enc.storeRsp64(b, a, @fromBackingInt(@intCast(r)), @intCast(c.save_offset + j * 8));
+        try c.vectors(enc.storeRspXmm);
         // Parameter moves can overwrite unnamed arguments before va_start.
         if (c.register_save) |i| {
             const slot = c.loc[i];
@@ -593,8 +627,10 @@ const Lower = struct {
                             }
                         }
                         if (x.op == .call_indirect) try c.read(x.aux, .r11);
-                        const variadic = x.op == .call_indirect and c.f.insts.items(.ty)[x.aux] == .variadic_ptr;
-                        try scalar.arguments(c, args, if (x.op == .syscall) ssa.convention.of(.sysv) else c.row(), x.op == .syscall, variadic);
+                        const called = c.callRow(i);
+                        // A callee type names the convention or that there are unnamed arguments, not both.
+                        const variadic = x.op == .call_indirect and (c.f.insts.items(.ty)[x.aux] == .variadic_ptr or c.f.callConvention(i) != .system);
+                        try scalar.arguments(c, args, if (x.op == .syscall) ssa.convention.of(.sysv) else called, x.op == .syscall, variadic);
                         if (x.op == .syscall) {
                             try enc.movImm32(b, a, .rax, x.aux);
                             try enc.syscall(b, a);
@@ -612,11 +648,11 @@ const Lower = struct {
                             const slot = c.loc[all[0]];
                             if (slot.tag != .stack_obj) return error.UnsupportedOp;
                             if (x.ty != .pair64) {
-                                if (c.row().records == .integer) return error.UnsupportedOp;
+                                if (called.records == .integer) return error.UnsupportedOp;
                                 try scalar.receivePair(c, x.ty, slot.val);
                                 continue;
                             }
-                            if (c.row().wide_result == .vector) {
+                            if (called.wide_result == .vector) {
                                 try scalar.fromXmm(c, 0, .f64);
                                 try b.appendSlice(a, "\x66\x0f\x73\xd8\x08\x66\x48\x0f\x7e\xc2");
                             }
@@ -638,11 +674,7 @@ const Lower = struct {
         if (c.fuel) try c.finish();
         for (c.edges.items) |e| try patch(b, e.end, if (e.block) |id| starts[id] else exit);
         common.Landing.place(c.landings.items, starts);
-        if (check.on) try check.verify(c.a, c.f, switch (c.mode) {
-            .native => .sysv,
-            .native_win64 => .win64,
-            .sfi_x86_64_v1_strict => .strict,
-        }, c.loc, c.refs.items, .{
+        if (check.on) try check.verify(c.a, c.f, if (c.strict) .strict else if (c.mode == .native_windows) .win64 else .sysv, c.loc, c.refs.items, .{
             .code = b.items,
             .marks = marks.items,
             .starts = starts,
@@ -674,7 +706,7 @@ test "x86 vector slots lower inline on both native ABIs" {
     _ = try b.vector(.vstore128, z, ptr, ssa.NONE);
     try b.ret(try b.vector(.vsum_u64x2, z, ssa.NONE, ssa.NONE));
     const id = try m.addFunction(a, try b.finish());
-    for ([_]CodegenMode{ .native, .native_win64 }) |mode| {
+    for ([_]CodegenMode{ .native, .native_windows }) |mode| {
         var c = try compileModule(a, &m, mode);
         defer c.deinit(a);
         const code = c.functionBytes(id);

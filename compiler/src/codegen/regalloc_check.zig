@@ -102,6 +102,8 @@ pub const Input = struct {
     landings: []const Landing = &.{},
     masks: ?[]const u32 = null,
     abi: Abi,
+    /// The convention of each `ssa.convention.Choice`, if a call here can name one.
+    named: []const Abi = &.{},
     /// Offsets are relative to SP inside the body.
     entry_sp: i64,
     /// Offset of the first incoming stack argument.
@@ -114,14 +116,23 @@ pub const Input = struct {
     end: u32,
     sfi: bool = false,
 
+    fn choice(in: *const Input, c: ssa.convention.Choice) *const Abi {
+        return if (in.named.len == 0) &in.abi else &in.named[@backingInt(c)];
+    }
+
     /// Registers that hold nothing usable after this call.
-    pub fn lost(in: Input, i: u32) u64 {
-        const abi = &in.abi;
+    pub fn lost(in: *const Input, i: u32) u64 {
+        const abi = in.choice(in.f.callConvention(i));
         const callee = in.f.insts.items(.aux)[i];
         switch (in.f.insts.items(.op)[i]) {
             .syscall => return if (abi.link == NO) abi.volatiles else abi.volatiles & ~(@as(u64, 1) << @intCast(abi.link)),
             // The mask describes a return. Unwinding restores only what the convention preserves.
-            .call => if (!in.f.unwinds(i)) if (in.masks) |masks| if (!abi.x86 and callee < masks.len) return masks[callee] & 0x7ffff | @as(u64, 0xffff_ffff) << FP | abi.linker,
+            .call => if (!in.f.unwinds(i)) if (in.masks) |masks| if (!abi.x86 and callee < masks.len) {
+                // The result is the call's, also where the callee never returns and so writes none.
+                const ty = in.f.insts.items(.ty)[i];
+                const result: u64 = if (ty == .void or ty.isFloat()) 0 else if (ty.isPair()) 3 else 1;
+                return masks[callee] & 0x7ffff | result | @as(u64, 0xffff_ffff) << FP | abi.linker;
+            },
             else => {},
         }
         return abi.volatiles;
@@ -713,7 +724,7 @@ pub fn For(comptime Isa: type) type {
         fn objectAt(c: *const Self, v: u32) ?i64 {
             return switch (c.ops[v]) {
                 .stack_alloc => c.in.locs[v].val,
-                .argument_area => if (c.aux[v] == @backingInt(ssa.Area.incoming)) c.in.incoming else c.in.abi.shadow,
+                .argument_area => if (c.aux[v] == @backingInt(ssa.Area.incoming)) c.in.incoming else c.in.choice(@fromBackingInt(@intCast(c.rhs[v]))).shadow,
                 else => null,
             };
         }
@@ -837,7 +848,12 @@ pub fn For(comptime Isa: type) type {
                 } else {
                     const at_slot = c.slotOf(o) orelse return c.fail(.wrong_value, @intCast(@max(o, 0)), NONE, .junk);
                     const cell = c.slot(at_slot);
-                    if (s.width != 8 and cell.tag != .arg) return c.fail(.unsupported, SLOTS + at_slot, NONE, cell);
+                    if (s.width == 16 and rd < 64 and c.in.abi.preserved >> @intCast(rd) & 1 != 0) {
+                        const upper = c.slotOf(o + 8) orelse return c.fail(.frame_overlap, SLOTS + at_slot, NONE, .junk);
+                        const want = Cell{ .tag = .entry, .val = rd };
+                        const high = c.slot(upper);
+                        if (high.tag == .in) try c.need(c.block, high.val, want) else if (!Cell.same(high, want)) return c.fail(.callee_register_lost, rd, NONE, high);
+                    } else if (s.width != 8 and cell.tag != .arg) return c.fail(.unsupported, SLOTS + at_slot, NONE, cell);
                     c.write(rd, cell);
                 }
             }
@@ -854,8 +870,12 @@ pub fn For(comptime Isa: type) type {
                     where = c.object(o, s.width) orelse {
                         if (c.block == NONE and o >= c.lo and o < c.hi) continue; // va_list register save
                         const at_slot = c.slotOf(o) orelse return c.fail(.frame_overlap, @intCast(@max(o, 0)), NONE, .junk);
-                        if (s.width != 8) return c.fail(.unsupported, SLOTS + at_slot, NONE, .junk);
-                        try c.setSlot(at_slot, try c.raw(r));
+                        const cell = try c.raw(r);
+                        // Entry code puts a whole vector register that the caller keeps into two slots.
+                        if (s.width == 16 and c.block == NONE and Cell.same(cell, .{ .tag = .entry, .val = r })) {
+                            try c.setSlot(c.slotOf(o + 8) orelse return c.fail(.frame_overlap, SLOTS + at_slot, NONE, .junk), cell);
+                        } else if (s.width != 8) return c.fail(.unsupported, SLOTS + at_slot, NONE, .junk);
+                        try c.setSlot(at_slot, cell);
                         continue;
                     };
                     // A store through an argument area ends what its slot held.
@@ -908,7 +928,8 @@ pub fn For(comptime Isa: type) type {
             }
             if ((s.kind == .call) != (c.ops[i] == .call) or (s.kind == .call_reg and c.ops[i] != .call_indirect)) return c.fail(.unsupported, NONE, NONE, .junk);
             if (s.kind == .call) try c.patched("call", c.aux[i]) else try c.expect(s.a, id(c.aux[i]), .wrong_argument);
-            var cursor = Cursor{ .abi = &c.in.abi, .stack = c.in.abi.shadow };
+            const abi = c.in.choice(c.in.f.callConvention(i));
+            var cursor = Cursor{ .abi = abi, .stack = abi.shadow };
             for (c.in.f.physicalArgs(i)) |v| switch (cursor.next(if (c.in.sfi) .u64 else tys[v])) {
                 .reg => |r| if (tys[v] == .quad_lo and !c.in.sfi)
                     try c.expectCell(r, c.word(r, 0) orelse return c.fail(.wrong_argument, r, v, c.s.regs[r]), id(v), .wrong_argument)
@@ -923,9 +944,9 @@ pub fn For(comptime Isa: type) type {
             var o: u32 = 0;
             while (o < cursor.stack) : (o += 8) try c.setSlot(c.slotOf(o) orelse return c.fail(.frame_overlap, o, NONE, .junk), .junk);
             if (c.in.f.unwinds(i)) try c.land(c.rhs[i + 1], s.next);
-            for (c.in.abi.result, 0..) |r, k| {
+            for (abi.result, 0..) |r, k| {
                 // Win64 returns nothing in RDX.
-                if (k == 1 and c.in.abi.shared) break;
+                if (k == 1 and abi.shared) break;
                 if (lost >> @intCast(r) & 1 != 0) c.write(r, c.res(@intCast(k)));
                 c.write(@intCast(FP + k), c.res(@intCast(8 + k)));
             }
@@ -959,7 +980,7 @@ pub fn For(comptime Isa: type) type {
             const half = @divFloor(offset - base, 8);
             const cell = c.s.regs[r];
             if (half > 1 or (cell.tag != .res and !(cell.tag == .temp and cell.deps & FROM_CALL != 0)) or
-                (cell.tag == .res and cell.val & 15 != if (c.in.abi.shared and half == 0) 8 else halfRegister(ty, @intCast(half)))) return c.fail(.wrong_argument, r, NONE, cell);
+                (cell.tag == .res and cell.val & 15 != if (c.in.choice(c.in.f.callConvention(c.first)).shared and half == 0) 8 else halfRegister(ty, @intCast(half)))) return c.fail(.wrong_argument, r, NONE, cell);
             if (ty == .pair_quad and half == 0 and cell.tag != .res) return c.fail(.wrong_argument, r, NONE, cell);
             _ = try c.read(r);
             c.halves |= @as(u2, 1) << @intCast(half);

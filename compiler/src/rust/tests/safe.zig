@@ -4,7 +4,7 @@ const t = std.testing;
 const Edition = rust.ids.Edition;
 
 const lang =
-    \\ #[lang="sized"] trait Sized {} #[lang="copy"] trait Copy {} #[lang="drop"] trait Drop {}
+    \\ #[lang="sized"] trait Sized {} #[lang="copy"] trait Copy {} #[lang="drop"] trait Drop {} #[lang="drop_glue"] fn drop_glue<T>(_: &mut T) {}
     \\ impl Copy for i32 {} impl Copy for u8 {} impl Copy for usize {} impl Copy for bool {}
     \\ impl<T> [T] { #[lang="slice_len_fn"] fn len(&self) -> usize { 0 } }
 ;
@@ -341,7 +341,7 @@ fn execute(a: std.mem.Allocator, src: []const u8) !i32 {
     const head = mono.fixture[0..std.mem.indexOf(u8, mono.fixture, "fn leaf").?];
     var out: mono.Product = .{};
     errdefer std.debug.print("{s}\n{s}\n", .{ src, out.fault orelse "" });
-    try rust.compile.singleEdition(a, try std.mem.concat(a, u8, &.{ head, "#[lang=\"copy\"] trait Copy {} #[lang=\"drop\"] trait Drop {} impl Copy for i32 {}\n", src }), null, &out, .blaze);
+    try rust.compile.singleEdition(a, try std.mem.concat(a, u8, &.{ head, "#[lang=\"copy\"] trait Copy {} #[lang=\"drop\"] trait Drop {} #[lang=\"drop_glue\"] fn drop_glue<T>(_: &mut T) {} impl Copy for i32 {}\n", src }), null, &out, .blaze);
     var image = try @import("../../codegen/aarch64.zig").compileModule(a, &out.module, .native, .native());
     defer image.deinit(a);
     var code = try @import("../../codegen/jit.zig").JitArena.loadNamed(a, &image, &out.module);
@@ -424,4 +424,20 @@ test "rust.ext_safe the layout proves plain data and zero bytes" {
     };
     try each(.rust2024, &both);
     try each(.blaze, &both);
+}
+
+test "rust.safety a function that became unsafe in 2024 is called as before by older source" {
+    const src =
+        \\#[rustc_deprecated_safe_2024(audit_that = "x")] unsafe fn late() {} unsafe fn always() {}
+        \\
+    ;
+    const older = [_]Case{
+        .{ src ++ "fn f() { late() }", null },
+        .{ src ++ "fn f() { unsafe { late() } }", null },
+        .{ src ++ "fn f() { always() }", "needs_unsafe" },
+        .{ src ++ "fn f() { let g = late; g() }", null },
+    };
+    try each(.rust2015, &older);
+    try each(.rust2021, &older);
+    try each(.rust2024, &.{.{ src ++ "fn f() { late() }", "needs_unsafe" }});
 }
