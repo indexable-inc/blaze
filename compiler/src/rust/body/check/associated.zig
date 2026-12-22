@@ -474,7 +474,7 @@ pub fn explicit(c: anytype, e: Expr, def: Def, args: T, syntax: *const hir.Path.
                     if (expected.isLocal()) return error.InferredConstArgumentType;
                     const v = try constant(c, d, expected);
                     if (c.ts.tag(v) != .ct_unevaluated) break :blk v;
-                    break :blk try @import("../../types/solve/constant.zig").literal(c.q, v, c.ts) orelse v;
+                    break :blk try @import("../../types/solve/constant.zig").value(c.q, v, c.ts) orelse v;
                 },
             }
         };

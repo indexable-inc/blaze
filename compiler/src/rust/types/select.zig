@@ -27,7 +27,7 @@ pub fn resolveInstance(s: anytype, method: Def, args: Term) !Instance {
     if (f.has_infer or f.has_param or f.has_placeholder or f.has_err or f.outer != 0)
         return error.NonConcreteInstance;
     const parent = s.q.parent(method) orelse return error.NotTraitMethod;
-    if (s.q.kind(parent) != .trait or s.q.kind(method) != .assoc_fn) return error.NotTraitMethod;
+    if (s.q.kind(parent) != .trait or (s.q.kind(method) != .assoc_fn and s.q.kind(method) != .assoc_const)) return error.NotTraitMethod;
     const n = (try s.q.generics(parent)).count();
     const all = ts.items(args);
     if (n == 0 or n > all.len or all.len != (try s.q.generics(method)).count()) return error.InstanceArity;
