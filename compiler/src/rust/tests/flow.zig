@@ -1080,6 +1080,15 @@ test "rust.flow a signature proves what the arguments of its projections need" {
 }
 
 // Every row was run through rustc.
+test "rust.flow a bound on a parameter hides the impls that its projection could come from" {
+    const n = " enum Re<T,E>{O(T),N(E)} trait To<T>{type E; fn to(self)->Re<T,Self::E>;} impl<T,U:Of<T>> To<U> for T{type E=U::E; fn to(self)->Re<U,U::E>{loop{}}} trait Of<T>{type E;} struct Q<'a>(&'a u8);";
+    try sources(false, [_]struct { []const u8, u16 }{
+        .{ "fn f<'s,P:To<Q<'s>>>(p:P)->Re<Q<'s>,P::E> {p.to()}" ++ n, 0 },
+        .{ "fn f<'s,'t,P:To<Q<'s>>>(p:P)->Re<Q<'t>,P::E> {p.to()}" ++ n, 1 },
+    });
+}
+
+// Every row was run through rustc.
 test "rust.flow a bound that names a projection is a bound by its value" {
     const m = " trait M<A>{fn m(&self,a:A){}} trait G{type V;} fn need<T:for<'a> M<&'a T>>(t:&T){}";
     try sources(false, [_]struct { []const u8, u16 }{
@@ -1347,6 +1356,14 @@ test "rust.flow an object can be coerced to itself, and a wrapper goes through i
     });
 }
 
+// Before the 2024 edition an opaque type may hold only the lifetimes that its bounds name.
+test "rust.flow a bound of an opaque type can leave its lifetime out" {
+    const names = " trait V<'a>{fn v(self)->i32;} impl<'a> V<'a> for &'a i32{fn v(self)->i32{*self}} struct L<'a>(&'a i32); trait X{type I;} impl<'a> X for &'a i32{type I=L<'a>;}";
+    const run = @import("programs.zig").expectSourceIn;
+    try run(.rust2021, "#[lang=\"copy\"] trait Copy{} #[lang=\"drop\"] trait Drop{fn drop(&mut self);} fn h(x:&i32)->impl V{x} fn f()->i32{let x=5; h(&x).v()}" ++ names, 5);
+    try run(.rust2021, "#[lang=\"copy\"] trait Copy{} #[lang=\"drop\"] trait Drop{fn drop(&mut self);} fn h(x:&i32)->impl X<I=L>{x} fn f()->i32{let x=5; let y=h(&x); x}" ++ names, 5);
+}
+
 test "rust.flow an auto trait rests on an impl of another trait that no lifetime changes" {
     try sources(false, [_]struct { []const u8, u16 }{
         .{ "fn f<'a>(x:&'a i32) {let c=At(&raw const *x); need(c)} fn need<T:Sy>(t:T){} auto trait Sy{} struct At<T>(T); impl<T:Pr> Sy for At<T>{} trait Pr{} impl<T> Pr for *const T{}", 0 },
@@ -1356,6 +1373,7 @@ test "rust.flow an auto trait rests on an impl of another trait that no lifetime
         // No lifetime is written, so the repeated parameter is one type.
         .{ "fn f(x:Li<Op<u8>,u8>,y:&u8) {let c=||{&x;y;}; need(c)} fn need<T:Sy>(t:T){} auto trait Sy{} struct Li<L,T>(*const u8,L,T); impl<L:Lk> Sy for Li<L,L::T> where L::T:Sy{} trait Lk{type T;} struct Op<T>(T); impl<T> Lk for Op<T>{type T=u8;} impl<'x,T:Sy> Sy for &'x T{}", 0 },
         .{ "fn f<T>(x:Li<Op<T>,u8>,y:&u8) {let c=||{&x;y;}; need(c)} fn need<T:Sy>(t:T){} auto trait Sy{} struct Li<L,T>(*const u8,L,T); impl<L:Lk> Sy for Li<L,L::T> where L::T:Sy{} trait Lk{type T;} struct Op<T>(T); impl<T> Lk for Op<T>{type T=u8;} impl<'x,T:Sy> Sy for &'x T{}", 0 },
+        .{ "fn f<'a,X>(x:&'a Ay<X>) {need(At(x,&raw const *x))} fn need<T:Sy>(t:T){} auto trait Sy{} struct Ay<T>(T); struct At<H,T>(H,*const Ay<T>); impl<H:Lends<Ay<T>>,T> Sy for At<H,T>{} trait Lends<T>{} impl<T> Lends<T> for &T{}", 0 },
     });
     try sources(false, [_]struct { enum { refused }, []const u8, u16 }{
         .{ .refused, "fn f<'a>(x:&'a i32) {need(At(W(x)))} fn need<T:Sy>(t:T){} auto trait Sy{} struct At<T>(T); impl<'p,T> Sy for At<T> where <Of<In<'p,T>> as Pr>::A:Sy{} struct In<'p,T>(&'p u8,T); struct Of<T>(T); trait Pr{type A;} impl<T> Pr for Of<T>{type A=T;} struct W<'x>(&'x i32); impl Sy for W<'static>{}", 1 },

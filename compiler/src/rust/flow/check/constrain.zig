@@ -995,7 +995,7 @@ pub fn Constraints(comptime Q: type) type {
             var solver = Solver.init(s.q, &s.table, s.cache, s.erased_env);
             solver.ts = s.ts;
             const inst = solver.selectImpl(tr, try s.erase(args)) catch |err| switch (err) {
-                error.OutOfMemory => return err,
+                error.OutOfMemory, error.Reported => return err,
                 // Lifetimes may decide between two impls.
                 else => {
                     try s.lose(&.{args});
@@ -1251,6 +1251,14 @@ pub fn Constraints(comptime Q: type) type {
                     return s.ts.items(try s.land(try s.signed(self, .no_args), .fresh))[@intFromBool(!returned)].term();
                 },
                 else => {},
+            };
+            // A bound on a parameter hides every impl, so the projection is a type of its own.
+            if (s.ts.tag(self) == .param) switch (try s.find(s.env, .is_trait, tr, try s.erase(header))) {
+                .one => |p| {
+                    try s.equate(s.ts.get(p).is_trait.args, header);
+                    return t;
+                },
+                .several, .nothing => {},
             };
             // An item that the impl leaves out is found below.
             if (try s.select(tr, header, 0)) |inst| if ((try s.q.impl(inst.def)).provides(s.q, alias.def)) |item| {
