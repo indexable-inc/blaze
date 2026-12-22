@@ -83,8 +83,21 @@ const Path = struct {
     steps: u32 = 0,
     calls: [8]u32 = undefined,
     n_calls: u32 = 0,
-    known: [8]Condition = undefined,
+    known: [16]Condition = undefined,
     n_known: u32 = 0,
+    /// Which way each branch went, the first in the lowest bit.
+    went: u64 = 0,
+    n_branches: u32 = 0,
+
+    fn turn(p: *Path, taken: bool) void {
+        p.went |= @as(u64, @intFromBool(taken)) << @intCast(p.n_branches);
+        p.n_branches += 1;
+    }
+    fn learn(c: *Check, p: *Path, when: Condition) Error!void {
+        if (p.n_known == p.known.len) return c.fail(.endless);
+        p.known[p.n_known] = when;
+        p.n_known += 1;
+    }
 };
 const End = union(enum) { cut, ret, trap: u32 };
 const Outcome = union(enum) { next, branch: struct { when: Condition, target: u32 }, end: End };
@@ -410,29 +423,60 @@ const Check = struct {
             switch (try c.step(false, p, &p.side, &none)) {
                 .next => {},
                 .end => |e| return c.match(p, e),
-                .branch => |b| if (c.decided(p, b.when)) |yes| {
-                    if (yes) p.side.pos = b.target;
-                } else {
-                    if (p.n_known == p.known.len) return c.fail(.endless);
-                    var taken = p.*;
-                    taken.known[p.n_known] = b.when;
-                    taken.n_known += 1;
-                    taken.side.pos = b.target;
-                    try c.walk(&taken);
-                    p.known[p.n_known] = .{ .term = b.when.term, .is = !b.when.is };
-                    p.n_known += 1;
+                .branch => |b| {
+                    if (p.n_branches == @bitSizeOf(@TypeOf(p.went))) return c.fail(.endless);
+                    if (c.decided(p, b.when)) |yes| {
+                        p.turn(yes);
+                        if (yes) p.side.pos = b.target;
+                    } else {
+                        var taken = p.*;
+                        taken.turn(true);
+                        try Path.learn(c, &taken, b.when);
+                        taken.side.pos = b.target;
+                        try c.walk(&taken);
+                        p.turn(false);
+                        try Path.learn(c, p, .{ .term = b.when.term, .is = !b.when.is });
+                    }
                 },
             }
         }
     }
 
+    /// Runs the old path again with everything known that its branches taught, because a
+    /// selection before a branch may ask what only the branch decided. False when the
+    /// answers contradict each other: no run takes that path.
+    fn settle(c: *Check, p: *Path) Error!bool {
+        var none: u32 = 0;
+        var before: u32 = 0;
+        while (p.n_known != before) {
+            before = p.n_known;
+            p.side = .{ .r = undefined, .pos = p.from };
+            for (&p.side.r, 0..) |*x, r| x.* = @intCast(r);
+            p.n_calls = 0;
+            var k: u6 = 0;
+            for (0..p.steps) |_| switch (try c.step(false, p, &p.side, &none)) {
+                .next, .end => {},
+                .branch => |b| {
+                    const taken = p.went >> k & 1 == 1;
+                    k +%= 1;
+                    if (c.decided(p, b.when)) |yes| {
+                        if (yes != taken) return false;
+                    } else try Path.learn(c, p, .{ .term = b.when.term, .is = b.when.is == taken });
+                    if (taken) p.side.pos = b.target;
+                },
+            };
+        }
+        return true;
+    }
+
     /// Runs the new words along the old path `p` and compares the two ends.
     fn match(c: *Check, p: *Path, end: End) Error!void {
+        c.path = p;
+        if (!try c.settle(p)) return;
         const start = c.in.cuts[p.from];
         var s = Side{ .r = undefined, .pos = start };
         for (&s.r, 0..) |*x, r| x.* = @intCast(if (c.live[p.from] >> @intCast(r) & 1 == 1) r else r + 100);
         const goal = if (end == .cut) c.in.cuts[p.side.pos] else NONE;
-        c.path = p;
         var used: u32 = 0;
         var steps: u32 = 0;
         while (true) : (steps += 1) {
@@ -450,7 +494,7 @@ const Check = struct {
                     s.pos = b.target;
                 },
                 .end => |e| {
-                    if (!std.meta.eql(e, end)) return c.fail(.wrong_end);
+                    if (!std.meta.eql(e, end)) return c.fail(if (c.fault.kind == .none) .wrong_end else c.fault.kind);
                     const read: Mask = if (e == .ret) @as(Mask, c.in.returned) | 1 << SP else 0;
                     return c.fail(c.differs(p, &s, read, used) orelse return);
                 },
