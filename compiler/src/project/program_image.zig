@@ -202,7 +202,7 @@ pub const Program = struct {
         const root: Root = .{ .symbols = .{ .it = front.symbols }, .global = front.global.?, .db = fresh, .files = list, .base = base };
         var strange: ?anyerror = null;
         const below = [_][]const u8{ l.names.?.memory, if (l.dependencies) |d| d.image.?.memory else &.{} };
-        _ = try Image.save(library_image.Above{}, &strange, &below, backing, place.io, dir, place.name(&buf), place.key, &root, 0);
+        _ = try Image.save(library_image.Above{ .bodies = true }, &strange, &below, backing, place.io, dir, place.name(&buf), place.key, &root, 0);
         try library_names.prune(place.io, dir, ".program", kept);
     }
 };

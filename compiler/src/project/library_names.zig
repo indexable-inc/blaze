@@ -199,7 +199,7 @@ fn tree(a: A, io: Io, dir: S) !u128 {
 }
 
 /// The name that `Io.File.Atomic` gives a file until it is whole. A build that is killed leaves it.
-fn temporary(name: S) bool {
+pub fn temporary(name: S) bool {
     if (name.len != 16) return false;
     for (name) |c| if (!std.ascii.isDigit(c) and (c < 'a' or c > 'f')) return false;
     return true;

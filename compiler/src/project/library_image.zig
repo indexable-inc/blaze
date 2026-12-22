@@ -29,6 +29,16 @@ const sources = @import("sources");
 pub const Image = heap_image.Image(Root, sources.library_errors || library_names.usual_errors, 1);
 
 pub const Above = struct {
+    /// The library's own are here. Those of other crates have a file for each crate: see bodies.zig.
+    bodies: bool,
+
+    pub fn keeps(above: Above, kind: query.Stored.Kind, from: *const anyopaque) bool {
+        return above.bodies or switch (kind) {
+            .checked => @as(*const @import("../rust/body/stored.zig").Checked, @ptrCast(@alignCast(from))).* != .body,
+            .graph => @as(*const @import("../rust/flow/stored.zig").Graph, @ptrCast(@alignCast(from))).* != .family,
+        };
+    }
+
     pub fn instances(_: Above, w: anytype, from: *const anyopaque) !usize {
         const Store = @import("../rust/mono/record.zig").Store;
         return w.place(Store, @as([*]const Store, @ptrCast(@alignCast(from)))[0..1]);
@@ -79,7 +89,7 @@ pub fn save(p: Place, below: library_names.Image, strange: *?anyerror, backing: 
     const dir = try p.open();
     defer dir.close(p.io);
     var buf: Place.Name = .{};
-    const size = try Image.save(Above{}, strange, &.{below.memory}, backing, p.io, dir, p.name(&buf), p.key, &root, expected);
+    const size = try Image.save(Above{ .bodies = true }, strange, &.{below.memory}, backing, p.io, dir, p.name(&buf), p.key, &root, expected);
     try library_names.prune(p.io, dir, ".library", library_names.usual_kept);
     return size;
 }
@@ -188,6 +198,7 @@ test "rust.mono an image of the library gives later sessions the same programs" 
             .library => placeOf(place, lower),
             .dependencies, .program => unreachable,
         };
+        const lower_sum = lower.identity();
         lower.close();
         var buf: Place.Name = .{};
         const name = at.name(&buf);
@@ -201,8 +212,13 @@ test "rust.mono an image of the library gives later sessions the same programs" 
         const torn = try run(a, home, dir, programs[0]);
         try t.expectEqual(error.TornImage, torn.refused.?);
         try t.expectEqualSlices(u8, cold[0].code, torn.code);
-        // Answers point to addresses of the one file of names that they were made on, not to any other with its key.
-        try t.expect(!torn.mapped);
+        // Answers point into the file of names. They serve again if it was made again with the same bytes, and only then.
+        const other = kind == .library or lower_sum != blk: {
+            const now = (try place.load(a)).?;
+            defer now.close();
+            break :blk now.identity();
+        };
+        try t.expectEqual(other, !torn.mapped);
         try t.expect((try run(a, home, dir, programs[0])).mapped);
     };
     // An item of the same length changes.

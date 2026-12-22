@@ -1,0 +1,6 @@
+//! tower-layer = "=0.3.3"
+//! tower-service = "=0.3.3"
+use std::{future::{Ready, ready}, task::{Context, Poll, Waker}}; use tower_layer::{Identity, Layer, Stack, layer_fn}; use tower_service::Service;
+struct Up; impl Service<&'static str> for Up { type Response = String; type Error = (); type Future = Ready<Result<String, ()>>; fn poll_ready(&mut self, _: &mut Context) -> Poll<Result<(), ()>> { Poll::Ready(Ok(())) } fn call(&mut self, r: &'static str) -> Self::Future { ready(if r.is_empty() { Err(()) } else { Ok(r.to_uppercase()) }) } }
+struct Tag<S>(S, u32); impl<S: Service<&'static str>> Service<&'static str> for Tag<S> { type Response = S::Response; type Error = S::Error; type Future = S::Future; fn poll_ready(&mut self, c: &mut Context) -> Poll<Result<(), S::Error>> { self.0.poll_ready(c) } fn call(&mut self, r: &'static str) -> S::Future { self.1 += 1; println!("tag {}", self.1); self.0.call(r) } }
+fn main() { let l = Stack::new(layer_fn(|s| Tag(s, 10)), Stack::new(Identity::new(), layer_fn(|s| Tag(s, 20)))); let mut s = l.layer(Up); println!("{:?}", s.poll_ready(&mut Context::from_waker(Waker::noop()))); println!("{:?} {:?}", s.call("abc").into_inner(), s.call("").into_inner()); let mut t = (layer_fn(|s| Tag(s, 1)), layer_fn(|s| Tag(s, 5))).layer(Up); println!("{:?}", t.call("x").into_inner()); }

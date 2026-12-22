@@ -1,0 +1,5 @@
+//! writeable = "=0.6.4"
+use std::fmt; use writeable::{LengthHint, Part, PartsWrite, Writeable, assert_writeable_eq};
+struct Msg<'a>(&'a str, u32); const NAME: Part = Part { category: "msg", value: "name" };
+impl Writeable for Msg<'_> { fn write_to_parts<S: PartsWrite + ?Sized>(&self, s: &mut S) -> fmt::Result { use fmt::Write; s.write_str("Hi ")?; s.with_part(NAME, |s| self.0.write_to_parts(s))?; s.write_char('#')?; self.1.write_to_parts(s) } fn writeable_length_hint(&self) -> LengthHint { LengthHint::exact(4) + self.0.writeable_length_hint() + self.1.writeable_length_hint() } } writeable::impl_display_with_writeable!(Msg<'_>);
+fn main() { let m = Msg("Bo", 1230); println!("{m} {:?} {:?}", m.writeable_length_hint(), m.write_to_string()); assert_writeable_eq!(m, "Hi Bo#1230"); println!("{:?} {:?}", writeable::to_string_or_borrow(&m, "zz".as_bytes()), writeable::cmp_utf8(&m, b"Hi Bo#2")); for n in [0i64, -7, i64::MIN, 99] { println!("{} {:?}", n.write_to_string(), n.writeable_length_hint()) } }

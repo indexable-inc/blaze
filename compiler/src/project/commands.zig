@@ -129,6 +129,7 @@ fn load(a: A, io: Io, shared: ?*const Library, given: S, target: Target, workers
         settling = null;
     };
     if (lib) |l| if (l.dependencies) |d| if (d.refused) |err| try w.print("the dependencies are read again, because their image is refused: {t}\n", .{err});
+    if (lib) |l| if (l.dependencies) |d| for (d.bodies.refused, d.db.crates) |refused, c| if (refused) |err| try w.print("the bodies of {s} are checked again, because their file is refused: {t}\n", .{ c.options.name, err });
     const mapped = if (above.program) |x| x.db else null;
     if (above.program) |x| if (x.refused) |err| try w.print("the package is read again, because its image is refused: {t}\n", .{err});
     const db = mapped orelse blk: {

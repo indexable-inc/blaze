@@ -6,7 +6,7 @@ const Types = ty.Types;
 const Term = ty.Term;
 const Arg = ty.Arg;
 
-pub const Error = error{ OutOfMemory, MissingArgument, WrongArgumentSort, BinderOverflow, FoldOverflow, NotFreeVariable };
+pub const Error = ty.Error || error{ MissingArgument, WrongArgumentSort, BinderOverflow, FoldOverflow, NotFreeVariable };
 
 pub fn subst(ts: Types, t: Term, args: Term) Error!Term {
     var walk: Walk = .{ .ts = ts, .op = .{ .subst = args } };
@@ -142,10 +142,6 @@ const Walk = struct {
         release: *const Held,
     },
 
-    /// Decides by the number of `t` alone.
-    pub inline fn skips(self: *const Walk, t: Term) bool {
-        return !t.isMoving() and self.op != .replace;
-    }
     fn relevant(self: *Walk, f: ty.Flags) bool {
         return switch (self.op) {
             .subst => f.has_param,
@@ -177,7 +173,7 @@ const Walk = struct {
             .re_static => which != .vague,
             .re_param, .re_infer => which != .static,
             .re_placeholder => which != .known and which != .static,
-            .re_bound => which == .all or ((which == .outer or which == .vague) and self.ts.get(t).re_bound.depth >= self.depth),
+            .re_bound => which == .all or ((which == .outer or which == .vague) and self.ts.field(t, .re_bound, .depth) >= self.depth),
             else => return null,
         };
         return if (goes) .re_erased else t;
@@ -185,20 +181,33 @@ const Walk = struct {
 
     fn run(self: *Walk, t: Term) Error!Term {
         defer self.spill.deinit(self.ts.allocator());
-        return self.visit(t);
+        // A body asks for the same few types again and again.
+        const op: u4, const args: Term = switch (self.op) {
+            .subst => |args| .{ 1, args },
+            .erase => |which| .{ 2 + @as(u4, @backingInt(which)), .no_args },
+            .plain => |p| .{ if (p.which == .free) 8 else 9, p.args },
+            .open, .shift, .replace, .hold, .release => return self.visit(t),
+        };
+        if (!self.relevant(self.ts.flags(t))) return t;
+        // One look at the arguments is as cheap.
+        if (Types.parts(self.ts.tag(t)) == 0 and self.ts.tag(t) != .list) return self.visit(t);
+        if (self.ts.kept(op, t, args)) |known| return known;
+        const result = try self.visit(t);
+        try self.ts.keep(op, t, args, result);
+        return result;
     }
 
     pub fn visit(self: *Walk, t: Term) Error!Term {
-        if (self.skips(t) or !self.relevant(self.ts.flags(t))) return t;
+        if (!self.relevant(self.ts.flags(t))) return t;
         if (self.nesting == 256) return error.FoldOverflow;
         self.nesting += 1;
         defer self.nesting -= 1;
         const kind = self.ts.tag(t);
         switch (self.op) {
             .subst => |args| switch (kind) {
-                .param => return self.argument(args, self.ts.get(t).param.index, .ty),
-                .re_param => return self.argument(args, self.ts.get(t).re_param.index, .region),
-                .ct_param => return self.argument(args, self.ts.get(t).ct_param.index, .const_),
+                .param => return self.argument(args, self.ts.field(t, .param, .index), .ty),
+                .re_param => return self.argument(args, self.ts.field(t, .re_param, .index), .region),
+                .ct_param => return self.argument(args, self.ts.field(t, .ct_param, .index), .const_),
                 else => {},
             },
             .shift => |amount| if (kind == .re_bound) {
@@ -214,9 +223,9 @@ const Walk = struct {
             },
             .plain => |p| {
                 const arg = switch (kind) {
-                    .param => try self.given(p.args, self.ts.get(t).param.index, .ty),
-                    .re_param => try self.given(p.args, self.ts.get(t).re_param.index, .region),
-                    .ct_param => try self.given(p.args, self.ts.get(t).ct_param.index, .const_),
+                    .param => try self.given(p.args, self.ts.field(t, .param, .index), .ty),
+                    .re_param => try self.given(p.args, self.ts.field(t, .re_param, .index), .region),
+                    .ct_param => try self.given(p.args, self.ts.field(t, .ct_param, .index), .const_),
                     else => null,
                 };
                 // Erased where it stood, before the binders around `t`.
@@ -232,8 +241,8 @@ const Walk = struct {
                     .index = b.index,
                 });
             },
-            .release => |held| if (kind == .re_placeholder and self.ts.get(t).re_placeholder.universe == held.universe) {
-                const level = held.levels.items[self.ts.get(t).re_placeholder.index];
+            .release => |held| if (kind == .re_placeholder and self.ts.field(t, .re_placeholder, .universe) == held.universe) {
+                const level = held.levels.items[self.ts.field(t, .re_placeholder, .index)];
                 return self.ts.make(.{ .re_bound = .{ .depth = @intCast(@as(i32, @intCast(self.depth)) - 1 - level.binder), .index = level.index } });
             },
         }
@@ -257,7 +266,7 @@ const Walk = struct {
 
 fn Result(comptime C: type) type {
     const R = @TypeOf(@as(C, undefined).visit(@as(Term, undefined)));
-    return (std.mem.Allocator.Error || @typeInfo(R).error_union.error_set)!Term;
+    return (ty.Error || @typeInfo(R).error_union.error_set)!Term;
 }
 
 fn skips(ctx: anytype, t: Term) bool {
@@ -420,9 +429,9 @@ test "rust.types folding shared terms uses the binder depth in the key" {
         pair = try ts.list(&.{ .of(.ty, tuple), .of(.ty, tuple) });
     }
     var result = try subst(ts, pair, try ts.list(&.{.of(.region, bound)}));
-    for (0..32) |_| result = ts.get(ts.items(result)[0].term()).tuple.elems;
+    for (0..32) |_| result = ts.field(ts.items(result)[0].term(), .tuple, .elems);
     const items = ts.items(result);
-    try t.expectEqual(bound, ts.get(items[0].term()).ref.region);
-    const nested = ts.get(ts.get(items[1].term()).fn_ptr.sig).sig.tys;
-    try t.expectEqual(try shift(ts, bound, 1), ts.get(ts.items(nested)[0].term()).ref.region);
+    try t.expectEqual(bound, ts.field(items[0].term(), .ref, .region));
+    const nested = ts.field(ts.field(items[1].term(), .fn_ptr, .sig), .sig, .tys);
+    try t.expectEqual(try shift(ts, bound, 1), ts.field(ts.items(nested)[0].term(), .ref, .region));
 }

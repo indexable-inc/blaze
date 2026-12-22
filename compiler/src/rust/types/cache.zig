@@ -107,7 +107,15 @@ pub const Table = struct {
             const state = t.states[i].load(.monotonic);
             const to: ?usize = switch (state) {
                 vacant => null,
-                ready => try w.place(T, @as([*]const T, @ptrCast(@alignCast(t.views[i])))[0..1]),
+                ready => blk: {
+                    const answer: *const T = @ptrCast(@alignCast(t.views[i]));
+                    // Such a body has a file of its own.
+                    if (T == query.Stored) if (!w.above.keeps(answer.kind, answer.body)) {
+                        w.view(State, states + i * @sizeOf(State)).* = .init(vacant);
+                        break :blk null;
+                    };
+                    break :blk try w.place(T, answer[0..1]);
+                },
                 noisy => blk: {
                     const pair: *const Noisy(T) = @alignCast(@fieldParentPtr("value", @as(*const T, @ptrCast(@alignCast(t.views[i])))));
                     break :blk try w.place(Noisy(T), pair[0..1]) + @offsetOf(Noisy(T), "value");
@@ -264,7 +272,7 @@ pub fn ask(q: anytype, d: Def, comptime topic: Topic, comptime compute: anytype)
                 };
                 view.* = value;
                 slot.view.* = @ptrCast(view);
-                if (T == query.Stored and value.final) _ = table.bodies.fetchAdd(1, .monotonic);
+                if (T == query.Stored and value.final and !value.mapped) _ = table.bodies.fetchAdd(1, .monotonic);
                 whole = list.len == 0 and (T != query.Stored or value.final);
                 publish(state, if (T == query.Stored and !value.final) vacant else if (list.len == 0) ready else noisy);
                 return view;

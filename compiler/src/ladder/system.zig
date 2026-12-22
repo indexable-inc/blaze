@@ -26,9 +26,13 @@ pub fn docs(a: A, manifest: S) !?toml.Table {
 
 /// The other systems to ask for a crate that has `root` on this one, the best first. None when it is fine here.
 pub fn others(a: A, manifest: S, root: *const ledger.Root) ![]const S {
-    if (!foreign(root)) return &.{};
     var found = try authors(a, manifest);
-    for (usual) |t| try found.put(a, t, {});
+    switch (against(root)) {
+        .other => return &.{},
+        // A script fails for many reasons, so only what the author says counts.
+        .script => if (found.contains(here)) return &.{},
+        .system => for (usual) |t| try found.put(a, t, {}),
+    }
     var out: std.ArrayList(S) = .empty;
     for (found.keys()) |t| if (!std.mem.eql(u8, t, here) and known(t)) try out.append(a, t);
     return out.items;
@@ -36,7 +40,7 @@ pub fn others(a: A, manifest: S, root: *const ledger.Root) ![]const S {
 
 /// Whether the author names systems, none of them known here, and what is against the crate can be the system.
 pub fn lacking(a: A, manifest: S, root: *const ledger.Root) !bool {
-    if (!foreign(root)) return false;
+    if (against(root) == .other) return false;
     const named = try authors(a, manifest);
     for (named.keys()) |t| if (known(t)) return false;
     return named.count() != 0;
@@ -62,19 +66,21 @@ fn authors(a: A, manifest: S) !std.StringArrayHashMapUnmanaged(void) {
     return found;
 }
 
-/// Whether what is against the crate can be the system.
-fn foreign(root: *const ledger.Root) bool {
-    if (!root.loads()) return false;
-    if (empty(root)) return true;
+/// What is against the crate: maybe the system, a build script that gave nothing, or neither.
+fn against(root: *const ledger.Root) enum { other, script, system } {
+    if (!root.loads()) return .other;
+    if (empty(root)) return .system;
+    var script = false;
     for (root.rows.bad.items) |row| if (row.rung == .names) {
         const own = if (std.mem.startsWith(u8, row.reason, blocked)) row.reason[blocked.len..] else row.reason;
         const code = std.meta.stringToEnum(Code, own[0 .. std.mem.findScalar(u8, own, ':') orelse continue]) orelse continue;
         switch (code) {
-            .compile_error, .unresolved_import, .unresolved_path, .unresolved_macro, .missing_file => return true,
-            .syntax, .outer_parameter, .outer_label, .outer_local, .constant_local, .shadowed, .no_module, .unrelated_module, .dependent_parameter, .no_rule_matched, .ambiguous, .private, .duplicate, .recursion_limit, .invalid_attribute, .feature_gate, .missing_library, .gap => {},
+            .compile_error, .unresolved_import, .unresolved_path, .unresolved_macro, .missing_file => return .system,
+            .gap => script = script or std.mem.eql(u8, own, @import("names.zig").no_outputs),
+            .syntax, .unresolved_unstable, .outer_parameter, .outer_label, .outer_local, .constant_local, .shadowed, .no_module, .unrelated_module, .dependent_parameter, .lifetime_name, .no_rule_matched, .ambiguous, .private, .duplicate, .recursion_limit, .invalid_attribute, .feature_gate, .missing_library => {},
         }
     };
-    return false;
+    return if (script) .script else .other;
 }
 const blocked = "blocked by names: ";
 
@@ -98,10 +104,14 @@ test "rust.session a crate that is not for this system is asked about the author
     const a = arena.allocator();
     const none = "[package]\nname = 'a'\n";
     const some = none ++ "[package.metadata.docs.rs]\ndefault-target = 'aarch64-unknown-linux-gnu'\ntargets = ['x86_64-pc-windows-msvc', 'thumbv7em-none-eabi', '" ++ here ++ "']\n";
+    const away = none ++ "[package.metadata.docs.rs]\ntargets = ['aarch64-unknown-linux-gnu', 'thumbv7em-none-eabi']\n";
     const Case = struct { reason: S, total: u64 = 3, manifest: S = none, want: []const S };
     for ([_]Case{
         .{ .reason = "", .manifest = some, .want = &.{} },
         .{ .reason = "gap: build outputs", .want = &.{} },
+        .{ .reason = "gap: build outputs", .manifest = some, .want = &.{} },
+        .{ .reason = "blocked by names: gap: build outputs", .manifest = away, .want = &.{"aarch64-unknown-linux-gnu"} },
+        .{ .reason = "gap: other", .manifest = away, .want = &.{} },
         .{ .reason = "no_rule_matched: x", .want = &.{} },
         .{ .reason = "compile_error: only Linux", .want = &usual },
         .{ .reason = "blocked by names: unresolved_import: libc::epoll_event", .want = &usual },
@@ -129,6 +139,7 @@ test "rust.session a crate only for unknown systems is told from one that fails 
         .{ .targets = "'aarch64-linux-android', 'thumbv7em-none-eabi'", .want = true },
         .{ .targets = "'aarch64-linux-android', 'thumbv7em-none-eabi'", .reason = "no_rule_matched: x", .want = false },
         .{ .targets = "'aarch64-linux-android', 'x86_64-unknown-linux-gnu'", .want = false },
+        .{ .targets = "'wasm32-unknown-unknown'", .reason = "gap: build outputs", .want = true },
         .{ .targets = "", .want = false },
     }) |case| {
         const root = try sample(a, case.reason, 3);

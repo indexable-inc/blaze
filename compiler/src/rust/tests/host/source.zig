@@ -36,7 +36,7 @@ test "rust.host supervised fixture" {
     build.dependencies = &.{.{ .unit = 0, .extern_name = "helper" }};
     const units = [_]Unit{ helper, build };
     const keys = try modules.plan(a, t.io, &units, &.{ null, null });
-    const given = [_]?Image{ null, .{ .module_id = keys[1], .library = image, .reads = runner.reads, .source = src, .runtime = .{ .out_dir = out, .cargo = "/tools/build", .rustc_probe = "/tools/probe", .rustdoc = "/tools/docs", .jobs = 1, .debug_info = true, .opt_level = .@"0", .profile = .debug, .rustflags = &.{} } } };
+    const given = [_]?Image{ null, .{ .module_id = keys[1], .run = keys[1], .library = image, .reads = runner.reads, .source = src, .runtime = .{ .out_dir = out, .cargo = "/tools/build", .rustc_probe = "/tools/probe", .rustdoc = "/tools/docs", .jobs = 1, .debug_info = true, .opt_level = .@"0", .profile = .debug, .rustflags = &.{} } } };
     const Session = @import("../../session.zig").Session;
     const Plan = @import("../../session.zig").Plan;
     var target = script;
@@ -99,5 +99,6 @@ test "rust.host supervised fixture" {
     try t.expectEqualStrings("confined", applied.cfgs[0]);
     try t.expectEqualStrings("confined", result.ordered[0].cfg);
     try t.expectError(error.HostMemoryExceeded, runner.run(a, image, src, out, &.{.{ .name = "CASE", .value = "memory" }}));
+    try t.expectEqualStrings("the limit of 256 MiB of memory", runner.diagnostic);
     try t.expectError(error.HostTimeExceeded, runner.run(a, image, src, out, &.{.{ .name = "CASE", .value = "timeout" }}));
 }

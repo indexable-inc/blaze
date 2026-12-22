@@ -145,7 +145,7 @@ fn helperSite(c: *Crate, call: *Call) !void {
 /// Only the names of macro calls keep the mark: every other name means what it means at the call.
 fn outerSite(c: *Crate, call: Call, tokens: Tokens) !Tokens {
     const outer = call.outer orelse return tokens;
-    const new = try c.a.alloc(Tokens.Origin, tokens.origin.len() orelse return tokens);
+    const new = try c.work.alloc(Tokens.Origin, tokens.origin.len() orelse return tokens);
     for (new, 0..) |*x, i| {
         x.* = tokens.origin.at(i);
         if (x.context != call.site.context) continue;

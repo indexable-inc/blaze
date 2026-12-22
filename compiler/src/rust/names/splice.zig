@@ -270,11 +270,14 @@ fn grow(keep: A, a: A, c: *Crate, old: tt.View, new: tt.View, src: Str, edits: [
     const tags = try keep.alloc(syntax.Tag, total);
     const words = try a.alloc(ids.Symbol, total);
     const starts = try a.alloc(u32, total);
-    const mates = try a.alloc(u32, total);
-    @memset(mates, no_mate);
+    var pairs: std.ArrayList([2]u32) = .empty;
     @memcpy(tags[0..n], old.tokens.tags);
     old.tokens.text.copy(words[0..n], 0);
-    for (mates[0..n], 0..) |*m, i| m.* = old.mates.get(@intCast(i)) orelse no_mate;
+    for (old.tokens.tags, 0..) |_, k| {
+        const from: u32 = @intCast(k);
+        const m = old.mate(from);
+        if (m != from) try pairs.append(a, .{ from, m });
+    }
     const at = new.tokens.starts.?;
     var i: u32 = 0;
     var j: u32 = 0;
@@ -296,7 +299,8 @@ fn grow(keep: A, a: A, c: *Crate, old: tt.View, new: tt.View, src: Str, edits: [
             tags[i] = new.tokens.tags[k];
             words[i] = new.tokens.text.at(k);
             starts[i] = at.at(k);
-            if (new.mates.get(@intCast(k))) |m| mates[i] = i - @as(u32, @intCast(k)) + m;
+            const m = new.mate(@intCast(k));
+            if (m != k) try pairs.append(a, .{ i, i - @as(u32, @intCast(k)) + m });
             i += 1;
         }
     }
@@ -309,11 +313,11 @@ fn grow(keep: A, a: A, c: *Crate, old: tt.View, new: tt.View, src: Str, edits: [
     to.tokens.text = .{ .all = words };
     const near = try @TypeOf(at).of(keep, starts);
     to.tokens.starts = near;
-    const pairs = try @TypeOf(old.mates).of(keep, mates, no_mate);
-    c.mates.items[@backingInt(old.buffer)] = pairs;
+    var near_mates: @import("../../store/sparse.zig").Sparse(u16).Builder = try .init(keep, total, pairs.items.len);
+    const mates: tt.View.Mates = try .of(keep, &near_mates, pairs.items);
+    c.mates.items[@backingInt(old.buffer)] = mates;
     return n;
 }
-const no_mate = std.math.maxInt(u32);
 
 /// Parses the body whose tokens start at `start` and gives it to its function.
 fn replace(keep: A, a: A, c: *Crate, b: ids.Buffer, f: Body, start: u32, src: Str, added: *std.ArrayList(Def)) !Splice {
