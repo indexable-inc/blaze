@@ -57,11 +57,16 @@ pub fn addPhiOperands(self: *SsaBuilder, var_id: VarId, phi: ValueId) Allocator.
         const v = try self.readVar(var_id, pred);
         self.inputs.items[i] = .{ .block = pred, .value = v };
     }
-    // Publish uses only after all inputs are known, so recursive
-    // elimination cannot collapse a partially filled phi.
+    try publish(self, phi, start, preds.len);
+    return tryRemoveTrivialPhi(self, phi);
+}
+
+/// Gives a phi its inputs and tells the phis among them. All inputs are known by then, so recursive elimination
+/// cannot collapse a partially filled phi.
+pub fn publish(self: *SsaBuilder, phi: ValueId, start: usize, count: usize) Allocator.Error!void {
     const node = phiNode(self, phi);
     node.start = @intCast(start);
-    node.count = @intCast(preds.len);
+    node.count = @intCast(count);
     for (node.inputs(self)) |inc| {
         const v = self.resolve(inc.value);
         if (v == phi or self.insts.items(.op)[v] != .phi) continue;
@@ -69,10 +74,16 @@ pub fn addPhiOperands(self: *SsaBuilder, var_id: VarId, phi: ValueId) Allocator.
         try self.uses.append(self.allocator, .{ .user = phi, .next = source.first_user });
         source.first_user = @intCast(self.uses.items.len - 1);
     }
-    return tryRemoveTrivialPhi(self, phi);
 }
 
-fn tryRemoveTrivialPhi(self: *SsaBuilder, phi: ValueId) Allocator.Error!ValueId {
+/// Replaces a phi that no input has reached by `value`.
+pub fn forward(self: *SsaBuilder, phi: ValueId, value: ValueId) Allocator.Error!void {
+    try self.inputs.append(self.allocator, .{ .block = self.insts.items(.aux)[phi], .value = value });
+    try publish(self, phi, self.inputs.items.len - 1, 1);
+    _ = try tryRemoveTrivialPhi(self, phi);
+}
+
+pub fn tryRemoveTrivialPhi(self: *SsaBuilder, phi: ValueId) Allocator.Error!ValueId {
     if (self.insts.items(.op)[phi] != .phi) return self.resolve(phi);
     const node = phiNode(self, phi);
     var same: ValueId = NONE;
