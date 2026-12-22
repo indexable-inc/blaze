@@ -337,11 +337,14 @@ pub fn Solver(comptime Q: type) type {
                 var normalized = args;
                 const answer = try s.normalize(&normalized);
                 if (answer.status != .yes) return answer;
-                switch (kind) {
-                    inline .is_trait, .is_projection => |*p| p.args = normalized,
-                    else => unreachable,
+                // What is left are aliases that nothing here defines.
+                if (normalized != try s.table.resolve(args)) {
+                    switch (kind) {
+                        inline .is_trait, .is_projection => |*p| p.args = normalized,
+                        else => unreachable,
+                    }
+                    return s.prove(try ts.make(kind));
                 }
-                return s.prove(try ts.make(kind));
             }
             const tr = switch (kind) {
                 .is_trait => |p| p.trait,
@@ -351,6 +354,7 @@ pub fn Solver(comptime Q: type) type {
             const n = if (kind == .is_projection) (try s.q.generics(tr)).count() else items.len;
             if (n > items.len) return error.MissingTraitArguments;
             const trait_args = if (n == items.len) args else try ts.list(items[0..n]);
+            if (kind == .is_projection) if (try s.rigid(g, tr, trait_args)) |answer| return answer;
             const neg = kind == .is_trait and kind.is_trait.polarity == .negative;
             const constness = if (kind == .is_trait) kind.is_trait.constness else .not;
             if (s.q.kind(tr) == .trait_alias) {
@@ -389,7 +393,23 @@ pub fn Solver(comptime Q: type) type {
             // No impl header fits, and arguments cannot change a nominal type.
             return if (g.isLocal() and ts.tag(t) != .adt) ambiguous else no(g);
         }
-        /// Commits the rewritten term only when every nested alias resolves.
+        /// `T: Tr` alone says nothing about `T::X`, which then equals only itself.
+        /// The bound also hides every impl that could define `T::X`.
+        fn rigid(s: *Self, g: Term, tr: Def, trait_args: Term) anyerror!?Result {
+            const ts = s.ts;
+            const p = ts.get(g).is_projection;
+            const flags = ts.flags(trait_args);
+            if (p.term.sort != .ty or !(flags.has_param or flags.has_alias or flags.has_placeholder)) return null;
+            const bound = try bounds.search(s, try s.traitGoal(tr, trait_args), ts.items(trait_args)[0].term()) orelse return null;
+            if (bound.status != .yes) return bound;
+            const alias = try s.table.resolve(try ts.make(.{ .alias = .{ .kind = .projection, .def = p.def, .args = p.args } }));
+            var expected = p.term.term();
+            const answer = try s.normalize(&expected);
+            if (answer.status != .yes) return answer;
+            return if (try eq(s.table, alias, expected)) yes else no(g);
+        }
+        /// Rewrites every alias that something here defines. An alias that is
+        /// left equals only itself; its own arguments are rewritten.
         pub fn normalize(s: *Self, t: *Term) anyerror!Result {
             const flags = s.ts.flags(t.*);
             if (!flags.has_alias) return yes;
@@ -413,12 +433,14 @@ pub fn Solver(comptime Q: type) type {
             for (0..96) |_| {
                 obligations.shrinkRetainingCapacity(mark);
                 value = try relate.generalize(s.table, value, obligations);
+                var rewritten = false;
                 // Recursive projections can relocate the shared buffer.
                 for (mark..obligations.items.len) |i| {
                     const o = obligations.items[i];
                     if (s.ts.tag(o.alias) == .ct_unevaluated) {
                         const literal = try @import("constant.zig").literal(s.q, o.alias, s.ts) orelse return error.UnevaluatedConstant;
                         try s.table.bind(o.target, literal);
+                        rewritten = true;
                         continue;
                     }
                     const a = s.ts.get(o.alias).alias;
@@ -428,12 +450,18 @@ pub fn Solver(comptime Q: type) type {
                             const r = try s.prove(try s.ts.make(.{ .is_projection = .{ .regions = 0, .def = a.def, .args = a.args, .term = .of(.ty, o.target) } }));
                             if (r.status != .yes) return r;
                         },
-                        .opaque_ => return ambiguous,
+                        .opaque_ => {
+                            var inner = a;
+                            const r = try s.normalize(&inner.args);
+                            if (r.status != .yes) return r;
+                            try s.table.bind(o.target, try s.ts.make(.{ .alias = inner }));
+                        },
                         .inherent => return error.InherentProjection,
                     }
+                    if (try s.table.resolve(o.target) != try s.table.resolve(o.alias)) rewritten = true;
                 }
                 value = try s.table.resolve(value);
-                if (!s.ts.flags(value).has_alias) {
+                if (!rewritten or !s.ts.flags(value).has_alias) {
                     const independent = closed and !value.isLocal() and reads == s.closure_reads and s.table.owed.items.len == snap.owed;
                     retain_bindings = !independent;
                     if (independent and cycles == s.cycles) slot.put(k, value);
