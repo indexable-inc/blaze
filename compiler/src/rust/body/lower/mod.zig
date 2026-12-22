@@ -63,8 +63,9 @@ pub fn lower(a: A, names: anytype, owner: ids.Def, symbols: *Symbols) Error!h.Bo
         .item_fn => |x| blk: {
             if (x.flags.is_gen) return error.CoroutineFunction;
             if (x.flags.variadic) return error.VariadicParameter;
-            params = try a.alloc(P, x.params.len);
-            for (tr.list(x.params), params) |param, *dest| {
+            const nodes = try b.active(x.params);
+            params = try a.alloc(P, nodes.len);
+            for (nodes, params) |param, *dest| {
                 dest.* = switch (tr.get(param)) {
                     .param => |p| try b.pat(p.pat.unwrap() orelse return error.UnknownParameter, true),
                     .param_self => |p| try b.bindSelf(param, p.by_ref == .no and p.mutability == .mut),
@@ -72,7 +73,7 @@ pub fn lower(a: A, names: anytype, owner: ids.Def, symbols: *Symbols) Error!h.Bo
                 };
             }
             if (x.flags.is_async) deferred = try sugar.asyncParameters(&b, params);
-            const hidden = tr.hidden(x);
+            const hidden = tr.hidden(x, nodes);
             if (hidden != 0) {
                 const values = try a.alloc(h.Local, hidden);
                 for (params[params.len - hidden ..], values) |p, *l| l.* = b.pats.items[@backingInt(p)].bind.local;
@@ -329,18 +330,7 @@ fn Builder(comptime Names: type) type {
             return error.ExpansionRoot;
         }
         pub fn active(b: *B, list: t.List) Error![]const I {
-            const nodes = b.tree().list(list);
-            if (comptime !@hasDecl(@TypeOf(b.names.*), "active")) return nodes;
-            for (nodes, 0..) |n, i| {
-                if (b.names.active(b.placeOf(n))) continue;
-                var result: List(I) = .empty;
-                try result.appendSlice(b.a, nodes[0..i]);
-                for (nodes[i + 1 ..]) |entry| if (b.names.active(b.placeOf(entry))) {
-                    try result.append(b.a, entry);
-                };
-                return result.items;
-            }
-            return nodes;
+            return defs.active(b.a, b.names, b.buffer, b.tree().list(list));
         }
         fn sequence(b: *B, comptime T: type, list: t.List, param: bool) Error!h.Range(T) {
             const nodes = try b.active(list);

@@ -443,6 +443,17 @@ test "rust.body an object type that a body writes names a trait that has objects
     try table.end();
 }
 
+test "rust.body a parameter that `cfg` removes is no parameter" {
+    var table: Table = .{ .after = " #[lang=\"sized\"] trait Sized{} #[lang=\"copy\"] trait Copy{} impl Copy for u8{} trait T{fn m(&self,#[cfg(no)] x:Missing,y:u8)->u8; fn r<'a>(#[cfg(no)] x:&'a u8,y:&u8)->&u8;}" };
+    table.row("fn f()->u8{g(#[cfg(no)] x,1)} fn g(#[cfg(no)] x:Missing,y:u8)->u8{y}", null);
+    table.row("fn f()->u8{g(2,1)} fn g(#[cfg(no)] x:u8,y:u8)->u8{y}", .argument_count);
+    table.row("fn f()->u8{g(1)} fn g(#[cfg(all())] x:u8,#[cfg(no)] y:u8)->u8{x}", null);
+    table.row("fn f(x:fn(#[cfg(no)] Missing,u8)->u8)->u8{x(1)}", null);
+    table.row("fn f()->u8{let c=|#[cfg(no)] x:Missing,y:u8|y; c(1)}", null);
+    table.row("fn f(x:u8)->u8{x.m(1)} impl T for u8{fn m(&self,y:u8,#[cfg(no)] x:Missing)->u8{y} fn r<'a>(y:&u8)->&u8{y}}", null);
+    try table.end();
+}
+
 test "rust.body inference learns from every goal that has one answer" {
     const decl =
         \\ #[lang="sized"] trait Sized{} #[lang="copy"] trait Copy{} impl Copy for u8{}
