@@ -295,6 +295,8 @@ pub const Dispatch = struct {
     /// The table that a pointer to `from` carries once it points to `to`.
     pub fn vtable(self: *Dispatch, queue: anytype, from: T, to: T, depth: u32) anyerror!void {
         const ts = queue.ts;
+        // A pointer inside a record says only how wide it is, not what its target holds.
+        for ([_]T{ from, to }) |t| try code.records_api.remember(&queue.records, queue.a, &queue.layout, t);
         const ends = try code.records_api.unsized(ts, &queue.records, from, to);
         const source = ends.from;
         const object = ends.to;

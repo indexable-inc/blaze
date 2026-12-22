@@ -46,6 +46,8 @@ test "rust.code closures as function pointers" {
         "fn add(n:i32)->i32{n+1} const P:fn(i32)->i32=add; const C:fn(i32)->i32=|x|x+2; fn f()->i32{P(4)+C(30)}",
         // A captured field has the type that the body names, without the pointer's own lifetimes.
         "fn id<'a>(x:&'a i32)->&'a i32{x} fn f()->i32{let g:for<'a> fn(&'a i32)->&'a i32=id; let x=37; let c=move||*g(&x); c()}",
+        // An associated type that a general function pointer decides.
+        "trait Step{type By;} struct W<P>(P); impl<P:Fn(&i32)->i32> Step for W<P>{type By=i32;} trait Out{type O;} impl<S:Step> Out for S{type O=S::By;} fn g<G>(x:G)->G{x} fn t<S:Out>(x:S::O)->S::O{g::<S::O>(x)} fn f()->i32{t::<W<fn(&i32)->i32>>(37)}",
     }) |case| @import("../programs.zig").expectProgram(prelude, case, 37) catch |err| {
         std.debug.print("case {t}: {s}\n", .{ err, case });
         failed += 1;
