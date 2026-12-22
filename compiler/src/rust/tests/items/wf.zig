@@ -176,6 +176,27 @@ test "rust.items a method of an impl serves wherever the trait's is called" {
     inline for (cases) |case| try table(&.{.{ more ++ case[0], case[1] }});
 }
 
+test "rust.items a method of an impl has the lifetime parameters of the trait's" {
+    // Every verdict is rustc's, in both editions.
+    const cases = [_]struct { []const u8, ?[]const u8 }{
+        .{ "trait M{async fn f<'a>(&self);} impl M for u8{async fn f(&self){}}", "E0195" },
+        .{ "trait M{async fn f(&self);} impl M for u8{async fn f<'a>(&self){}}", "E0195" },
+        .{ "trait M{async fn f<'a>(&self);} impl M for u8{async fn f<'b>(&self){}}", null },
+        .{ "trait M{async fn f<'a>(&'a self);} impl M for u8{async fn f(&self){}}", null },
+        .{ "trait M{fn f<'a>(&self);} impl M for u8{fn f(&self){}}", null },
+        .{ "trait M{fn f<'a>(&self)->impl Sized;} impl M for u8{fn f(&self)->impl Sized{}}", "E0195" },
+        .{ "trait M{fn f<'a>(&self) where 'a:'a;} impl M for u8{fn f(&self){}}", "E0195" },
+        .{ "trait M{fn f<'a>(&self,x:&'a u8);} impl M for u8{fn f<'a:'a>(&self,x:&'a u8){}}", "E0195" },
+        .{ "trait M{fn f<'a,T:'a>(&self,x:T);} impl M for u8{fn f<T>(&self,x:T){}}", "E0195" },
+        .{ "trait M{fn f<'a,T>(&self,x:T) where 'a:'a;} impl M for u8{fn f(&self,x:u8){}}", "E0049" },
+    };
+    for (cases) |case| for ([_]@import("../../ids.zig").Edition{ .rust2021, .rust2024 }) |edition| {
+        errdefer std.debug.print("row failed {s}: {s}\n", .{ @tagName(edition), case[0] });
+        const got = try @import("../solve.zig").itemsIn(edition, try std.mem.concat(std.heap.page_allocator, u8, &.{ lang, "#[lang=\"future_trait\"] trait Fut{#[lang=\"future_output\"] type Output;} ", case[0] }));
+        try std.testing.expectEqualStrings(case[1] orelse "accepted", got orelse "accepted");
+    };
+}
+
 test "rust.items a type that holds itself by value has no size" {
     try table(&.{
         .{ "struct S{x:S}", "E0072" },

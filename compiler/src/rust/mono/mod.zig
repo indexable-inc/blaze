@@ -354,7 +354,7 @@ pub const Queue = struct {
 
     fn constCallable(self: *Queue, key: T) !bool {
         const f = self.ts.get(key).fn_def;
-        var table = types.infer.Table.codegen(self.a, self.ts);
+        var table = types.infer.Table.codegen(self.scratch, self.ts);
         defer table.deinit();
         var solver = types.solve.Solver(*DB.Worker).init(self.q, &table, &self.solve_cache, T.no_args);
         return (try types.solve.constItem(&solver, f.def, f.args, .const_, key)).status == .yes;
@@ -381,7 +381,7 @@ pub const Queue = struct {
         defer _ = self.evaluating.remove(key);
         const parent = self.q.parent(key.def);
         if (self.q.kind(key.def) == .assoc_const and parent != null and self.q.kind(parent.?) == .trait) {
-            var infer = types.infer.Table.codegen(self.a, self.ts);
+            var infer = types.infer.Table.codegen(self.scratch, self.ts);
             defer infer.deinit();
             var solver = types.solve.Solver(*DB.Worker).init(self.q, &infer, &self.solve_cache, T.no_args);
             const found = adapters.implementing(self, &solver, key.def, key.args) catch |err| return if (err == error.NonConcreteInstance) error.GapOpenInstance else err;
@@ -439,6 +439,7 @@ pub const Queue = struct {
                 try self.bind(own, depth);
                 return self.pool.statics.put(self.pool.allocator, d, self.pool.statics.get(own) orelse return error.GapForeignStatic);
             }
+            if (try self.globals.demand(self, try adapters.linkName(self.q, d), depth)) |id| return self.pool.statics.put(self.pool.allocator, d, try self.pool.code(self.jobs.items[id].key));
             const name = try adapters.importName(self, owner, d);
             const t = try self.represent(try self.q.typeOf(d), T.no_args);
             const opaque_type = self.ts.tag(t) == .foreign;
@@ -473,7 +474,7 @@ pub const Queue = struct {
             try self.bind(own, depth + 1);
             break :blk self.pool.statics.get(own) orelse return error.GapForeignStatic;
         } else blk: {
-            if (try self.globals.demand(self, try adapters.linkName(self.q, d), depth) != null) return error.GapLinkage;
+            if (try self.globals.demand(self, try adapters.linkName(self.q, d), depth)) |id| break :blk try self.pool.code(self.jobs.items[id].key);
             const name = try std.fmt.allocPrint(self.a, "{s}?", .{try adapters.importName(self, owner, d)});
             break :blk try self.pool.imported(try self.out.module.internExternSym(self.a, name), 0, 1);
         };
@@ -481,7 +482,7 @@ pub const Queue = struct {
         return self.pool.static(d, value, .none);
     }
 
-    pub fn staticLayout(self: *Queue, d: Def) !struct { size: u64, alignment: u32 } {
+    pub fn staticLayout(self: *Queue, d: Def) !Shape {
         const body = (try self.graph(try .closed(self, d, T.no_args))).body;
         const shape = try self.layout.get(try self.represent(body.locals[0].ty, T.no_args));
         return .{ .size = shape.size, .alignment = shape.alignment };
@@ -491,7 +492,7 @@ pub const Queue = struct {
     fn frozen(self: *Queue, t: T) !bool {
         if (self.ts.tag(t) == .prim) return true;
         const lang = self.q.lang(.freeze) orelse return if (self.q.lang(.unsafe_cell) == null) true else error.GapFreezeTrait;
-        var table = types.infer.Table.codegen(self.a, self.ts);
+        var table = types.infer.Table.codegen(self.scratch, self.ts);
         defer table.deinit();
         var solver = types.solve.Solver(*DB.Worker).init(self.q, &table, &self.solve_cache, T.no_args);
         const goal = try self.ts.make(.{ .is_trait = .{ .regions = 0, .polarity = .positive, .constness = .not, .trait = lang, .args = try self.ts.list(&.{.of(.ty, t)}) } });
@@ -586,7 +587,7 @@ pub const Queue = struct {
             var reveal: Reveal = .{ .queue = self };
             result = try reveal.visit(result);
             if (!ts.flags(result).has_alias) break;
-            var table = types.infer.Table.codegen(self.a, ts);
+            var table = types.infer.Table.codegen(self.scratch, ts);
             defer table.deinit();
             var solver = types.solve.Solver(*DB.Worker).init(self.q, &table, &self.solve_cache, T.no_args);
             if ((try solver.normalize(&result)).status != .yes or result == before) return adapters.missing(self, before, before, error.GapInstanceNormalization);
@@ -847,7 +848,7 @@ pub const Queue = struct {
         const key: ends.Ended = .{ .t = t, .end = end };
         if (self.drops.get(key)) |known| return known;
         const owes = end == .shell or owes: {
-            var table = types.infer.Table.codegen(self.a, self.ts);
+            var table = types.infer.Table.codegen(self.scratch, self.ts);
             defer table.deinit();
             var solver = types.solve.Solver(*DB.Worker).init(self.q, &table, &self.solve_cache, T.no_args);
             break :owes try types.select.needsDrop(&solver, t);
@@ -1380,6 +1381,8 @@ pub fn retain(a: A, f: *ssa.Function) !void {
 }
 
 pub const Step = enum { items, bodies, flow, code };
+
+pub const Shape = struct { size: u64, alignment: u32 };
 
 pub const Coverage = struct {
     /// `why`: the fault of the item that is the cause, now or before.

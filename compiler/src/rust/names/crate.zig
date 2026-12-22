@@ -161,6 +161,10 @@ pub const Crate = struct {
     traits: Map(Def, []const Def) = .empty,
     /// By crate number: the crates whose definitions this one can name.
     foreign: List(?*const Crate) = .empty,
+    /// Which of `foreign` a program of this crate holds: not what a crate of procedural macros uses to run.
+    loaded: List(bool) = .empty,
+    /// It has procedural macros, so a crate that uses it gets nothing else of it.
+    procedural: bool = false,
     matchers: Map(Arm, @import("match.zig").Matcher) = .empty,
     emitted: @import("builtin/scope.zig").Emitted = .{},
     /// Where the walk that expands macros now is, for the macros that a builtin expands in its own arguments.
@@ -196,13 +200,17 @@ pub const Crate = struct {
         const id = @backingInt(other.options.id);
         if (id < c.foreign.items.len) if (c.foreign.items[id]) |prev| {
             if (prev != other) return error.InvalidDependency;
-            return;
+            // What a macro crate used first can be a dependency of its own.
+            if (c.loaded.items[id] or other.procedural) return;
         };
         const len = @max(id + 1, c.foreign.items.len, other.foreign.items.len);
         try c.foreign.appendNTimes(c.a, null, len - c.foreign.items.len);
+        try c.loaded.appendNTimes(c.a, false, len - c.loaded.items.len);
         c.foreign.items[id] = other;
+        c.loaded.items[id] = !other.procedural;
         for (other.foreign.items, 0..) |x, i| if (x) |crate| {
             c.foreign.items[i] = crate;
+            if (!other.procedural and other.loaded.items[i]) c.loaded.items[i] = true;
         };
         try c.table.borrow(&other.table);
     }
@@ -210,7 +218,7 @@ pub const Crate = struct {
     /// Whether the impls of `other` count here: it is this crate, one that it uses, or a library.
     pub fn sees(c: *const Crate, other: ids.Crate) bool {
         const i = @backingInt(other);
-        if (other == c.options.id or (i < c.foreign.items.len and c.foreign.items[i] != null)) return true;
+        if (other == c.options.id or (i < c.loaded.items.len and c.loaded.items[i])) return true;
         for (c.options.libraries) |lib| if (lib.options.id == other) return true;
         return false;
     }
@@ -218,7 +226,7 @@ pub const Crate = struct {
     /// Whether rustc would load the crate of `d` here. One session holds the crates of many programs, and their
     /// impls for `[T]` or `str` are all in one index: a crate without `alloc` has no `to_vec`.
     pub fn links(c: *const Crate, d: Def) bool {
-        return d.owner() == c.options.id or (d.crate < c.foreign.items.len and c.foreign.items[d.crate] != null);
+        return d.owner() == c.options.id or (d.crate < c.loaded.items.len and c.loaded.items[d.crate]);
     }
 
     pub fn externalCrate(c: *Crate, name: Symbol) !?Def {
@@ -577,6 +585,7 @@ pub const Crate = struct {
         const own: *attrs_mod.Attrs = if (std.meta.eql(m, plain)) @constCast(&plain) else try c.a.create(attrs_mod.Attrs);
         if (own != &plain) own.* = m;
         try c.metadata.append(c.work, own);
+        if (m.procedural != null) c.procedural = true;
         if (m.lang) |s| try c.langs.append(c.a, .{ .name = s, .def = d });
         if (m.diagnostic) |s| try c.diagnostics.append(c.a, .{ .name = s, .def = d });
         try c.owners.put(c.a, r.place, c.ast(r.place.buffer).rows.len, d);
@@ -713,7 +722,7 @@ pub fn build(a: A, o: Options) !Crate {
     var own: Lane = .init(a);
     defer own.deinit();
     const lane = o.lane orelse &own;
-    defer _ = lane.work.reset(.free_all);
+    defer lane.work.reset(0);
     const work = lane.work.allocator();
     // Another thread may still hold a file of this crate when the crate is done.
     const files = try a.create(files_mod.Files);

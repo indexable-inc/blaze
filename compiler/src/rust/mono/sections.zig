@@ -7,6 +7,8 @@ const ssa = @import("../../ir/ssa/mod.zig");
 const data = @import("../items/data.zig");
 const Place = @import("../names/defs.zig").Place;
 const constants = @import("../code/constants.zig");
+const assembly = @import("assembly.zig");
+const Data = @import("../../codegen/assembler.zig").Output.Data;
 const Coverage = @import("mod.zig").Coverage;
 const S = []const u8;
 const Def = ids.Def;
@@ -41,7 +43,7 @@ const Spec = union(enum) {
 /// GNU's linker script puts the functions without a priority behind all that have one. The highest is 65535.
 const unordered = 1 << 16;
 
-fn parse(os: Os, text: S) !Spec {
+fn parse(os: Os, text: S) error{GapLinkSection}!Spec {
     switch (os) {
         .macos => {
             var parts = std.mem.splitScalar(u8, text, ',');
@@ -127,9 +129,11 @@ const Bound = struct {
     }
 };
 
+/// A static, or what a `global_asm!` puts beside the statics of its crate.
 const Static = struct {
     def: Def,
     spec: Spec,
+    piece: ?*const Data = null,
 
     fn less(_: void, x: Static, y: Static) bool {
         const p, const q = .{ order(x.spec), order(y.spec) };
@@ -143,9 +147,29 @@ const Static = struct {
     }
 };
 
+const Piece = struct { def: Def, block: *const assembly.Block, data: *const Data };
+
+/// The section that `.pushsection` names. Its flags have to be those that the statics of a section get.
+fn pushed(os: Os, text: S) error{GapLinkSection}!Spec {
+    const end = if (os == .macos) text.len else std.mem.findScalar(u8, text, ',') orelse text.len;
+    const spec = try parse(os, trim(text[0..end]));
+    if (spec != .data) return error.GapLinkSection;
+    if (end == text.len) return spec;
+    var parts = std.mem.splitScalar(u8, text[end + 1 ..], ',');
+    const flags = trim(parts.first());
+    if (flags.len < 2 or flags[0] != '"' or flags[flags.len - 1] != '"' or std.mem.findNone(u8, flags[1 .. flags.len - 1], "awR") != null) return error.GapLinkSection;
+    const kind = trim(parts.next() orelse return spec);
+    if (kind.len == 0 or !std.mem.eql(u8, kind[1..], "progbits")) return error.GapLinkSection;
+    // The linker joins what one file keeps apart.
+    if (!std.mem.eql(u8, trim(parts.next() orelse return spec), "unique")) return error.GapLinkSection;
+    _ = parts.next();
+    return if (parts.next() == null) spec else error.GapLinkSection;
+}
+
 pub const Sections = struct {
     /// Where the statics of the program with a section of their own will lie. Each is there before any code needs it.
     reserved: std.AutoHashMapUnmanaged(Def, constants.Image.Home) = .empty,
+    pieces: std.AutoHashMapUnmanaged(*const Data, constants.Image.Home) = .empty,
     /// The statics that hold the functions to call before `main`, in their order.
     starts: []const Static = &.{},
     placed: bool = false,
@@ -157,13 +181,23 @@ pub const Sections = struct {
         self.placed = true;
         const a = queue.a;
         var kept: std.ArrayList(Def) = .empty;
+        var texts: std.ArrayList(Piece) = .empty;
         var starts: std.ArrayList(Static) = .empty;
-        var groups: std.StringArrayHashMapUnmanaged(std.ArrayList(Static)) = .empty;
+        var groups: Groups = .empty;
         // A linker meets the program's own code first and what it needs after it.
         var n = queue.q.db.crates.len;
         while (n != 0) {
             n -= 1;
             const crate = queue.q.db.crates[n];
+            // In an object file they stand before the statics.
+            for (queue.globals.blocks.items) |*x| if (x.def.crate == @backingInt(crate.options.id)) for (x.block.o.data.items) |*piece| {
+                const spec = (if (Os.of(crate)) |os| pushed(os, piece.section) else |err| err) catch |err| {
+                    try failed(queue, coverage, x.def, err);
+                    continue;
+                };
+                try member(a, &groups, .{ .def = x.def, .spec = spec, .piece = piece });
+                try texts.append(a, .{ .def = x.def, .block = &x.block, .data = piece });
+            };
             const from = kept.items.len;
             for (crate.rows.items(.kind), 0..) |kind, i| {
                 if (kind != .static) continue;
@@ -181,11 +215,7 @@ pub const Sections = struct {
                 const spec = parse(Os.of(crate) catch continue, text) catch continue;
                 switch (spec) {
                     .start => try starts.append(a, .{ .def = d, .spec = spec }),
-                    .data => |to| {
-                        const slot = try groups.getOrPut(a, try std.fmt.allocPrint(a, "{s},{s}", .{ to.segment, to.name }));
-                        if (!slot.found_existing) slot.value_ptr.* = .empty;
-                        try slot.value_ptr.append(a, .{ .def = d, .spec = spec });
-                    },
+                    .data => try member(a, &groups, .{ .def = d, .spec = spec }),
                 }
             }
         }
@@ -194,6 +224,11 @@ pub const Sections = struct {
         for (groups.values()) |*group| {
             std.mem.sort(Static, group.items, {}, Static.less);
             self.reserve(queue, group.items, coverage) catch |err| try failed(queue, coverage, group.items[0].def, err);
+        }
+        for (texts.items) |x| {
+            queue.out.at = x.def;
+            const prior = queue.q.faults.items.len;
+            self.fill(queue, x) catch |err| try failedSince(queue, coverage, prior, x.def, err);
         }
         for (kept.items) |d| {
             queue.out.at = d;
@@ -205,6 +240,26 @@ pub const Sections = struct {
             queue.placed(1) catch |err| try failedSince(queue, coverage, prior, d, err);
         }
         for (self.starts) |s| _ = self.functions(queue, s.def) catch |err| try failed(queue, coverage, s.def, err);
+    }
+
+    const Groups = std.StringArrayHashMapUnmanaged(std.ArrayList(Static));
+    fn member(a: std.mem.Allocator, groups: *Groups, s: Static) !void {
+        const to = s.spec.data;
+        const slot = try groups.getOrPut(a, try std.fmt.allocPrint(a, "{s},{s}", .{ to.segment, to.name }));
+        if (!slot.found_existing) slot.value_ptr.* = .empty;
+        try slot.value_ptr.append(a, s);
+    }
+
+    fn fill(self: *const Sections, queue: anytype, x: Piece) !void {
+        if (x.data.bytes.len == 0) return;
+        // Its section has a fault.
+        const home = self.pieces.get(x.data) orelse return;
+        const id = try assembly.piece(queue, x.block, x.data, 1);
+        const image = &queue.pool.images.items[@backingInt(id)];
+        image.static = true;
+        image.reserved = home;
+        try queue.pool.place(id, false);
+        try queue.placed(1);
     }
 
     fn earlier(places: []const Place, x: Def, y: Def) bool {
@@ -228,7 +283,7 @@ pub const Sections = struct {
         for (group, offsets) |s, *offset| {
             if (s.spec.data.kind != to.kind) return error.GapLinkSection;
             queue.out.at = s.def;
-            const shape = queue.staticLayout(s.def) catch |err| {
+            const shape: @import("mod.zig").Shape = if (s.piece) |x| .{ .size = x.bytes.len, .alignment = x.alignment } else queue.staticLayout(s.def) catch |err| {
                 offset.* = null;
                 try failed(queue, coverage, s.def, err);
                 continue;
@@ -243,7 +298,15 @@ pub const Sections = struct {
         const global = !std.mem.eql(u8, to.segment, "__TEXT");
         if (!ssa.Module.validGlobalAlignment(alignment) or (!global and alignment > 16)) return error.GapStaticAlignment;
         const at = try module.reserveSection(queue.a, .{ .segment = to.segment, .name = to.name, .kind = to.kind, .global = global, .at = 0, .len = len, .alignment = alignment });
-        for (group, offsets) |s, offset| if (offset) |o| try self.reserved.put(queue.a, s.def, .{ .global = global, .offset = at + o });
+        for (group, offsets) |s, offset| if (offset) |o| {
+            const home: constants.Image.Home = .{ .global = global, .offset = at + o };
+            if (s.piece) |x| try self.pieces.put(queue.a, x, home) else try self.reserved.put(queue.a, s.def, home);
+        };
+    }
+
+    /// Whether `symbol` names an end of a section.
+    pub fn bounds(crate: anytype, symbol: S) bool {
+        return Bound.parse(Os.of(crate) catch return false, symbol) != null;
     }
 
     /// What the foreign static called `symbol` stands for, if it bounds a section.
@@ -323,5 +386,28 @@ test "rust.mono sections are read as each system's linker reads them" {
         try t.expectEqualStrings(case.name orelse return error.NotRefused, if (spec == .data) spec.data.name else "");
         try t.expectEqual(case.order.number, order.number);
         try t.expectEqualStrings(case.order.text, order.text);
+    }
+}
+
+test "rust.mono text puts data only in sections whose flags its statics have too" {
+    const Case = struct { Os, S, ?S };
+    for ([_]Case{
+        .{ .macos, "__DATA,__force,regular,no_dead_strip", "__force" },
+        .{ .macos, "__DATA,__mod_init_func", null },
+        // Of the crate link-section, so that the symbols at the ends of an empty section exist.
+        .{ .linux, "_data_link_section_X,\"aR\",%progbits,unique,4026531840", "_data_link_section_X" },
+        .{ .linux, "words", "words" },
+        .{ .linux, "words, \"aw\", @progbits", "words" },
+        .{ .linux, "words,\"ax\",@progbits", null },
+        .{ .linux, "words,\"aG\",@progbits,words,comdat", null },
+        .{ .linux, ".note.stapsdt,\"\",\"note\"", null },
+        .{ .linux, ".init_array,\"aw\"", null },
+    }) |case| {
+        errdefer std.debug.print("{t} {s}\n", .{ case[0], case[1] });
+        const spec = pushed(case[0], case[1]) catch {
+            try std.testing.expectEqual(null, case[2]);
+            continue;
+        };
+        try std.testing.expectEqualStrings(case[2] orelse return error.NotRefused, spec.data.name);
     }
 }

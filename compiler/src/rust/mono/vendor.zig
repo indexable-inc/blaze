@@ -77,7 +77,7 @@ pub fn call(queue: anytype, r: *Rewrite, index: usize, depth: u32) !void {
         x.name = try std.fmt.allocPrint(a, "{c}{d}", .{ letter, n });
         try operands.append(a, .{ .reg = x.* });
     };
-    var o: asmr.Output = .{ .a = a, .underscore = assembly.darwin };
+    var o: asmr.Output = .{ .a = a, .underscore = assembly.underscored(queue.out.target.?) };
     const frame = maker.make(&o, target, .{ .template = &.{.{ .text = text.text }}, .operands = operands.items }) catch |err| return assembly.refuse(queue, &o, err);
     const alignment = o.alignment(0, o.here()) catch |err| return assembly.refuse(queue, &o, err);
     try assembly.invoke(queue, r, block, .{ .code = o.bytes.items, .alignment = alignment, .refs = &.{}, .frame = frame }, inputs.items, in, out, depth);
