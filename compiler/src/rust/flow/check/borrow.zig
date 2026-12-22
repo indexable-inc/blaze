@@ -65,6 +65,7 @@ const Analysis = struct {
     a: A,
     b: *const g.Body,
     ts: ?Types,
+    format_elem: ?Ty,
     owned: @import("regions.zig").OwnedResults = .{},
     regions: bool,
     calls: Calls,
@@ -233,14 +234,15 @@ const Analysis = struct {
             .discriminant => |p| try s.place(p, .read),
             .size_of, .align_of, .runtime_check => {},
             .aggregate => |ag| {
-                if (ag.kind == .closure) {
+                const grouped = ag.kind == .closure or (ag.kind == .array and ag.kind.array == s.format_elem);
+                if (grouped) {
                     if (dest.path.len != 0) return error.GapProjectedClosure;
                     try s.group(local, ag.fields);
                 }
                 for (s.b.operands[ag.fields.start..][0..ag.fields.len]) |op| {
                     switch (op) {
                         .copy, .move => |p| if (p.path.len == 0) {
-                            if (ag.kind != .closure) s.locals[@backingInt(p.local)].stored = true;
+                            if (!grouped) s.locals[@backingInt(p.local)].stored = true;
                         },
                         .constant => {},
                     }
@@ -510,7 +512,7 @@ const Analysis = struct {
     }
 };
 
-pub fn check(a: A, b: *const g.Body, ts: ?Types, regions: bool, calls: Calls) !?Fault {
+pub fn check(a: A, b: *const g.Body, ts: ?Types, regions: bool, calls: Calls, format_elem: ?Ty) !?Fault {
     for (b.statements) |stmt| {
         if (stmt == .assign and stmt.assign.value == .ref) break;
     } else return null;
@@ -520,7 +522,7 @@ pub fn check(a: A, b: *const g.Body, ts: ?Types, regions: bool, calls: Calls) !?
     for (locals[1..][0..b.args]) |*c| c.unknown_source = true;
     const blocks = try a.alloc(Block, b.blocks.len);
     @memset(blocks, .{});
-    var s: Analysis = .{ .ts = ts, .regions = regions, .calls = calls, .a = a, .b = b, .blocks = blocks, .locals = locals, .origin = b.blocks[0].origin };
+    var s: Analysis = .{ .format_elem = format_elem, .ts = ts, .regions = regions, .calls = calls, .a = a, .b = b, .blocks = blocks, .locals = locals, .origin = b.blocks[0].origin };
     return s.run();
 }
 
@@ -590,7 +592,7 @@ test "rust.flow direct loans cross blocks through aliases and end on last use" {
             .asms = &.{},
             .annotations = &.{},
         };
-        const result = try check(arena.allocator(), &b, null, false, .{});
+        const result = try check(arena.allocator(), &b, null, false, .{}, null);
         try std.testing.expectEqual(case.expected, if (result) |f| @as(?Code, f.code) else null);
     }
 }

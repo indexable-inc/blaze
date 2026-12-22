@@ -67,8 +67,18 @@ fn finish(a: std.mem.Allocator, ts: ty.Types, b: *const g.Body, q: anytype, fact
         };
     }
     const regions = @import("check/regions.zig");
-    const calls: regions.Calls = if (comptime @TypeOf(q) != @TypeOf(null)) try regions.callsFor(a, ts, q, b) else .empty;
-    if (try @import("check/borrow.zig").check(a, b, ts, @TypeOf(q) != @TypeOf(null), calls)) |f| return .{ .fault = f };
+    var calls: regions.Calls = if (comptime @TypeOf(q) != @TypeOf(null)) try regions.callsFor(a, ts, q, b) else .empty;
+    if (facts.formats.sources.count() != 0) for (b.blocks, 0..) |block, i| {
+        if (block.terminator != .call) continue;
+        const c = block.terminator.call;
+        if (c.callee != .constant) continue;
+        const fn_ty = ts.get(c.callee.constant.ty);
+        if (fn_ty != .fn_def) continue;
+        const index = facts.formats.sources.get(fn_ty.fn_def.def) orelse continue;
+        if (index >= c.args.len) return error.GapFormatSignature;
+        try calls.put(a, i, .{ .argument = b.operands[c.args.start + index] });
+    };
+    if (try @import("check/borrow.zig").check(a, b, ts, @TypeOf(q) != @TypeOf(null), calls, facts.formats.elem)) |f| return .{ .fault = f };
     if (comptime @TypeOf(q) != @TypeOf(null)) {
         if (try regions.check(a, ts, q, b, calls)) |f| return .{ .fault = f };
     }

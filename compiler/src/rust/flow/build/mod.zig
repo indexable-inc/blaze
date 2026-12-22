@@ -103,7 +103,7 @@ const Builder = struct {
     fn drops(s: *Builder, l: g.Local) bool {
         return s.facts.behavior.count() != 0 and s.facts.behavior.get(s.locals.items[@backingInt(l)].ty) == .drop;
     }
-    fn unwind(s: *Builder, n: usize) g.Unwind {
+    pub fn unwind(s: *Builder, n: usize) g.Unwind {
         if (n == 0 or s.cleanup.items.len == 0) return .resume_;
         return if (s.cleanup.items[@backingInt(s.active.items[n - 1])]) |b| .{ .cleanup = b } else .resume_;
     }
@@ -542,7 +542,7 @@ const Builder = struct {
             .assign_pat => return error.GapAssignmentPattern,
             .become_ => return error.GapTailCall,
             .asm_ => return error.GapAssembly,
-            .format => return error.GapFormat,
+            .format => try @import("format.zig").emit(s, i, d),
             .offset_of => return error.GapOffset,
             .use_temp => return error.GapExtendedLifetime,
             .pin_mut, .task_context => return error.GapCoroutineContext,

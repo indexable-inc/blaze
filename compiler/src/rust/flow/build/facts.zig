@@ -11,6 +11,7 @@ pub const Variant = struct { def: ids.Def, tag: ?ty.Ty, elems: ty.List };
 const Constructor = struct { index: u32, count: usize, owner: ids.Def };
 pub const Facts = struct {
     projected: std.AutoHashMapUnmanaged(ids.Def, ty.Mutability) = .empty,
+    formats: @import("format.zig").Plans = .{},
     constructors: std.AutoHashMapUnmanaged(ids.Def, Constructor) = .empty,
     field_index: std.AutoHashMapUnmanaged(struct { def: ids.Def, name: ids.Symbol }, u32) = .empty,
     variants: std.AutoHashMapUnmanaged(struct { t: ty.Ty, index: u32 }, Variant) = .empty,
@@ -140,6 +141,10 @@ pub fn collect(a: std.mem.Allocator, ts: ty.Types, q: anytype, h: *const hir.Bod
     };
     for (columns) |col| for (col) |v| {
         _ = try facts.classify(&solver, v, 0);
+    };
+    for (h.exprs, 0..) |node, i| if (node == .format) {
+        const plan = try facts.formats.collect(a, ts, q, t, i, node.format);
+        _ = try facts.classify(&solver, plan.array, 0);
     };
     var indexed: std.AutoHashMapUnmanaged(ids.Def, void) = .empty;
     for (h.exprs, t.expr_ty, t.resolution) |node, value, res| {
