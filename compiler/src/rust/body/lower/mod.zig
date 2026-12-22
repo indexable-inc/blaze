@@ -23,6 +23,8 @@ pub const Error = A.Error || error{
     BodyDepth,
     BodyTooLarge,
     UnresolvedPath,
+    /// The names step already refused it.
+    RefusedName,
     MissingBinding,
     MissingDefinition,
     InvalidLegacyConsts,
@@ -204,7 +206,7 @@ fn Builder(comptime Names: type) type {
         }
         pub fn lookup(b: *B, i: I) Error!defs.Partial {
             const p = b.names.path(b.placeOf(i)) orelse return error.UnresolvedPath;
-            if (p.res == .err) return error.UnresolvedPath;
+            if (p.res == .err) return error.RefusedName;
             return p;
         }
         fn omitted(b: *B, i: I) bool {

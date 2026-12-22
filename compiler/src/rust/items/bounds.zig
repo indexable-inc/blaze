@@ -171,7 +171,7 @@ const Set = struct {
             .where_bound => |b| {
                 if (super) {
                     if (t.tag(b.ty) != .ty_path) continue;
-                    const p = q.path(d, t.as(.ty_path, b.ty).path) orelse return q.fail(d, "unresolved where subject");
+                    const p = try @import("paths.zig").resolved(q, d, t.as(.ty_path, b.ty).path, "unresolved where subject");
                     if (p.res != .self_type or p.unresolved != 0) continue;
                 }
                 var c: Context = .{ .regions = b.binder.len, .binder = b.binder };

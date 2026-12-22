@@ -233,7 +233,7 @@ fn endpoint(q: anytype, d: Def, c: *Context, n: Index, base: ty.Ty) Error!ty.Con
     if (tr.tag(n) == .pat_lit) return constant(q, d, c, tr.as(.pat_lit, n).value, base);
     if (tr.tag(n) != .pat_path) return q.gap(d, "range pattern endpoint");
     const path = tr.as(.pat_path, n).path;
-    const p = q.path(d, path) orelse return q.fail(d, "unresolved range pattern endpoint");
+    const p = try paths.resolved(q, d, path, "unresolved range pattern endpoint");
     if (p.unresolved == 0 and p.res == .def and q.kind(p.res.def) == .const_) {
         if (try q.typeOf(p.res.def) != base) return q.fail(d, "E0308");
         return constant(q, d, c, path, base);
@@ -273,7 +273,7 @@ pub fn constant(q: anytype, d: Def, c: *Context, n: Index, expected: ty.Ty) Erro
                 inline .ty_path, .expr_path => |x| x.path,
                 else => value,
             };
-            const partial = q.path(d, p) orelse return q.fail(d, "unresolved const path");
+            const partial = try paths.resolved(q, d, p, "unresolved const path");
             if (partial.unresolved == 0 and partial.res == .def) {
                 const target = partial.res.def;
                 switch (q.kind(target)) {

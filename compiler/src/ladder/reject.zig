@@ -78,7 +78,7 @@ fn judge(want: Want, all: []const Want, faults: []const Fault) struct { verdict:
     var foreign: ?Fault = null;
     var refused = false;
     for (faults) |f| switch (f.state) {
-        .gap => gap = gap orelse f,
+        .gap, .blocked => gap = gap orelse f,
         .wrong => {
             refused = true;
             const same = std.mem.indexOfScalar(u16, f.codes, want.code) != null;
