@@ -116,7 +116,7 @@ pub const Parser = struct {
         const k = p.tokens.tags[i];
         return switch (k) {
             .kw_async, .kw_await, .kw_try, .kw_dyn => if (p.tokens.editionAt(i) == .rust2015) .ident else k,
-            .kw_gen => if (p.tokens.editionAt(i) != .rust2024) .ident else k,
+            .kw_gen => if (!@import("../ext/types/edition.zig").enabled(.gen_keyword, p.tokens.editionAt(i))) .ident else k,
             else => k,
         };
     }
