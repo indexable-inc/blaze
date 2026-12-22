@@ -1001,7 +1001,24 @@ test "rust.flow the signature of a closure proves its own bounds" {
         .{ "fn f<T>() {d::<T,_>(|x|id(x))}" ++ n, 0 },
         .{ "fn f<T>() {two::<T,_>(|x|(id(x),1))}" ++ n, 0 },
         .{ "fn f<T>() {|x:&u8|need::<'_,T>(x);}" ++ n, 0 },
+        .{ "fn f<'a,T>(o:&'a u8) {|x:&'a T|need::<'a,T>(o);}" ++ n, 0 },
+        .{ "fn f<'a,'b,T>(o:&'a u8,b:&'b T) {|x:&'b T|need::<'a,T>(o);}" ++ n, 1 },
+        .{ "fn f<'a,T>(o:&'a u8) {|x:&'a T|{};}" ++ n, 0 },
+        .{ "fn f<'a,'b>(o:&'a u8,p:&'b u8) {|x:&'a &'b u8|{};}" ++ n, 0 },
+        .{ "fn f<'a,'b>(o:&'a u8,p:&'b u8) {|x:&'a &'b u8,y:&'b u8|->&'a u8{y};}" ++ n, 1 },
+        .{ "fn f<'a>(o:&'a u8) {|x:W<&'a u8>|{};} struct W<T:'static>(T);" ++ n, 1 },
         .{ "fn f<'a,T>(o:&'a u8) {||need::<'a,T>(o);}" ++ n, 1 },
+    });
+}
+
+// Every row was run through rustc.
+test "rust.flow a wrapper that coerces as its reference does shortens the object behind it" {
+    const n = " #[lang=\"coerce_unsized\"] trait CoerceUnsized<T:?S>{} impl<'a,T:?S+Unsize<U>,U:?S> CoerceUnsized<&'a mut U> for &'a mut T{} trait Tr{} struct P<T>(T); struct Q<T>(*mut T); impl<X:CoerceUnsized<Y>,Y> CoerceUnsized<P<Y>> for P<X>{}";
+    try sources(false, [_]struct { []const u8, u16 }{
+        .{ "fn f<'s,'a:'s>(x:P<&'s mut (dyn Tr+'a)>)->P<&'s mut (dyn Tr+'s)> {x}" ++ n, 0 },
+        .{ "fn f<'s,'a:'s>(x:P<&'s mut (dyn Tr+'s)>)->P<&'s mut (dyn Tr+'a)> {x}" ++ n, 1 },
+        .{ "fn f<'s,'a:'s>(x:P<&'s mut (dyn Tr+'a)>)->P<&'a mut (dyn Tr+'a)> {x}" ++ n, 1 },
+        .{ "fn f<'s,'a:'s>(x:Q<&'s mut (dyn Tr+'a)>)->Q<&'s mut (dyn Tr+'s)> {x}" ++ n, 1 },
     });
 }
 

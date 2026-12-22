@@ -552,7 +552,20 @@ pub fn Constraints(comptime Q: type) type {
                 try s.relate(p.ref.region, k.ref.region, .co, 0);
                 return s.relate(p.ref.ty, k.ref.ty, .co, 0);
             }
+            // The same through a wrapper that coerces as its pointer does: `Pin<&mut dyn Tr>`.
+            if (from != to and p == .adt and k == .adt and p.adt.def == k.adt.def and s.wraps(from, 0)) if (s.q.lang(.coerce_unsized)) |tr|
+                if (try s.select(tr, try s.ts.list(&.{ .of(.ty, from), .of(.ty, to) }), 0) != null) return;
             try s.relate(from, to, .co, 0);
+        }
+        /// Whether an argument of this type is a reference to an object, or such a type itself.
+        fn wraps(s: *S, t: T, depth: usize) bool {
+            if (depth == 8) return false;
+            for (s.ts.items(s.ts.get(t).adt.args)) |arg| if (arg.sort == .ty) switch (s.ts.get(arg.term())) {
+                .ref => |v| if (s.ts.tag(v.ty) == .dynamic) return true,
+                .adt => if (s.wraps(arg.term(), depth + 1)) return true,
+                else => {},
+            };
+            return false;
         }
         fn equate(s: *S, x: T, y: T) !void {
             try s.relate(x, y, .exact, 0);
@@ -1374,7 +1387,14 @@ pub fn Constraints(comptime Q: type) type {
         /// The source gives the place this type.
         fn ascribe(s: *S, p: g.Place, t: T, w: Way) !void {
             const wanted = try s.declared(t, .fresh);
-            try s.formed(wanted, 0);
+            // The caller of a closure owes that what goes in is well formed. Here each lifetime only
+            // has to allow a shorter one that is: `&'a &'b u8` asks nothing, a bound by `'static` does.
+            const within = if (p.path.len == 0 and @backingInt(p.local) != 0 and @backingInt(p.local) <= s.b.args) copy: {
+                const copy = try s.land(try s.erase(wanted), .fresh);
+                for (try s.all(wanted), try s.all(copy)) |x, y| try s.edge(x.node, y.node);
+                break :copy copy;
+            } else wanted;
+            try s.formed(within, 0);
             try s.relate(try s.place(p), wanted, w, 0);
         }
 
@@ -1426,7 +1446,8 @@ pub fn Constraints(comptime Q: type) type {
         fn follow(s: *S, r: g.WrittenRange, def: Def, args: T) !void {
             for (s.b.written[r.start..][0..r.len]) |w| {
                 const wanted = try s.declared(w.ty, .fresh);
-                try s.formed(wanted, 0);
+                // A closure takes its signature to be well formed, and nothing asks the body around it.
+                if (w.is != .signature) try s.formed(wanted, 0);
                 switch (w.is) {
                     .args => {
                         const given = s.ts.items(wanted);
