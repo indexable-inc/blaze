@@ -2492,6 +2492,16 @@ pub fn Constraints(comptime Q: type) type {
                         }
                         args = own_args;
                     }
+                    // Its lifetimes are the rigid nodes themselves: what is known, is known of those.
+                    switch (self) {
+                        inline .closure, .coroutine, .coroutine_closure => |*v| {
+                            const all_args = s.ts.items(v.args);
+                            v.args = try solve.concat(s.ts, all_args[0 .. all_args.len - mine.len], args);
+                        },
+                        else => return error.GapClosureInfo,
+                    }
+                    // A captured value has a well-formed type, whatever else the body around knows of it.
+                    try s.implied(try s.captured(try s.ts.make(self)), 0);
                     if (s.coroutine != null) {
                         for (s.ts.items(try s.captured(whole)), s.ts.items(s.ts.get(params[0]).tuple.elems)) |x, y| try s.equate(x.term(), y.term());
                         // Each resume brings its own argument.
@@ -2501,11 +2511,8 @@ pub fn Constraints(comptime Q: type) type {
                         s.out = .returned;
                         return s.sub(ret, terms[0].term());
                     }
-                    const all_args = s.ts.items(self.closure.args);
-                    self.closure.args = try solve.concat(s.ts, all_args[0 .. all_args.len - mine.len], args);
                     const late = try s.a.alloc(Arg, (try s.q.callable(owner)).signature.regions);
                     for (late) |*arg| arg.* = .of(.region, try s.term(try s.universal()));
-                    // Its lifetimes are the rigid nodes themselves: what is known, is known of those.
                     const tys = s.ts.items(try s.signed(try s.ts.make(self), try s.ts.list(late)));
                     if (tys.len != params.len) return error.GapRegionSignature;
                     for (tys[0 .. tys.len - 1], params[1..]) |x, y| {

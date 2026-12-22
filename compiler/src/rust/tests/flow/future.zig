@@ -90,6 +90,7 @@ test "rust.flow coroutine bodies obey the borrow checker across suspensions" {
         .{ "fn f(d:V) {let e; {let n=0u8; e=async {look(&n); tick().await;};} use_(e)}", 597 },
         .{ "fn f<'a>(x:&'a u8)->impl Future<Output=&'a u8>+'a {async move {tick().await; x}}", 0 },
         .{ "fn f<'a>(x:&'a u8,y:&u8)->impl Future<Output=&'a u8> {async move {tick().await; y}}", 1 },
+        .{ "fn f<'s,'p,E:Ep<'s>>(i:&mut Ir<'s,'p,E>) {let e=async {go(i); tick().await;};} trait Ep<'a>{type E:'a;} struct Ir<'s,'p,E:Ep<'s>>(&'p mut E::E,&'s u8); fn go<'s,'p,E:Ep<'s>>(i:&mut Ir<'s,'p,E>){}", 0 },
         .{ "async fn f<'a>(x:&'a u8,y:&u8)->&'a u8 {tick().await; y}", 1 },
         .{ "async fn f<'a>(x:&'a u8,y:&u8)->&'a u8 {tick().await; let z:&'a u8=x; z}", 0 },
         .{ "async fn f(d:V)->&'static u8 {let n=1u8; tick().await; &n}", 515 },

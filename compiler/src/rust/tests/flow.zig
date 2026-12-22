@@ -1481,6 +1481,16 @@ test "rust.flow the body around a closure checks the lifetimes that its signatur
     });
 }
 
+test "rust.flow a closure knows what the types of its captures say of a projection" {
+    try sources(false, [_]struct { []const u8, u16 }{
+        .{ "fn f<'s,'p,E:Ep<'s>>(i:&mut Ir<'s,'p,E>){let g=||{go(i);}; g2(g)} trait Ep<'a>{type E:'a;} struct Ir<'s,'p,E:Ep<'s>>(&'p mut E::E,&'s u8); fn go<'s,'p,E:Ep<'s>>(i:&mut Ir<'s,'p,E>){} fn g2<F:FnOnce()>(f:F){}", 0 },
+        .{ "fn f<'s,'p,E:Ep<'s>>(i:&'p u8,e:&'p E::E,s:&'s u8){let g=||{let x=e; need::<'p,E::E>(i);};} trait Ep<'a>{type E;} fn need<'p,T:'p>(i:&'p u8){}", 0 },
+        // Not captured: the language does not look at what the body around knows.
+        .{ "fn f<'s,'p,E:Ep<'s>>(i:&'p u8,e:&'p E::E,s:&'s u8){let g=||{need::<'p,E::E>(i);};} trait Ep<'a>{type E;} fn need<'p,T:'p>(i:&'p u8){}", 1 },
+        .{ "fn f<'s,'p,E:Ep<'s>>(i:&'p u8,s:&'s u8) where 's:'p,E:'p{let g=||{need::<'p,E::E>(i);};} trait Ep<'a>{type E;} fn need<'p,T:'p>(i:&'p u8){}", 0 },
+    });
+}
+
 test "rust.flow a type argument that only a bound names is well formed" {
     try sources(false, [_]struct { []const u8, u16 }{
         .{ "fn f<'a,'b>(x:&'a u8,k:fn(&u8)->&&'b u8)->M<&'a u8,fn(&u8)->&&'b u8>{mp(x,k)} struct M<A,F>(A,F); fn mp<A,B,F:FnMut(A)->B>(a:A,f:F)->M<A,F>{loop{}}", 1 },
