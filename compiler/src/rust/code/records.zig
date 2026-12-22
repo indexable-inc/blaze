@@ -17,22 +17,28 @@ pub const Record = struct {
     c: bool,
     enumeration: ?enums.Enum = null,
 
+    pub fn emptyRecord(rec: Record) bool {
+        return rec.enumeration == null and rec.fields.len == 0 and rec.info.size == 0 and rec.info.metadata == .none;
+    }
     pub fn compact(rec: Record) bool {
-        return rec.enumeration == null and rec.fields.len == 2 and (rec.info.size == 2 or rec.info.size == 4 or rec.info.size == 8);
+        return rec.enumeration == null and (rec.fields.len == 1 or rec.fields.len == 2) and (rec.info.size == 1 or rec.info.size == 2 or rec.info.size == 4 or rec.info.size == 8);
     }
     pub fn singles(rec: Record) bool {
-        return rec.compact() and rec.fields[0] == ty.Ty.prim(.f32) and rec.fields[1] == ty.Ty.prim(.f32);
+        return rec.compact() and rec.fields.len == 2 and rec.fields[0] == ty.Ty.prim(.f32) and rec.fields[1] == ty.Ty.prim(.f32);
     }
     pub fn combine(rec: Record, c: *C, pair_value: Pair) !V {
+        if (rec.fields.len == 1) return pair_value.lo;
         const shift = try c.b.constU64(rec.info.offsets[1] * 8);
         const low = if (rec.singles()) try c.b.bitAnd(pair_value.lo, try c.b.constU64(0xffffffff)) else pair_value.lo;
         return c.b.bitOr(low, try c.b.shl(pair_value.hi, shift));
     }
-    pub fn split(rec: Record, c: *C, id: u32, v: V) !void {
+    pub fn split(rec: Record, c: *C, dest: Slot, v: V) !void {
+        var parts: [2]V = @splat(ssa.NONE);
         for (rec.fields, rec.info.offsets, 0..) |field, off, i| {
             const int = if (field == ty.Ty.prim(.f32)) lower.Integer{ .bits = 32 } else try lower.Integer.of(c.ts, field);
-            try c.write(id + @as(u32, @intCast(i)), try int.narrow(c.b, try c.b.lsr(v, try c.b.constU64(off * 8))));
+            parts[i] = try int.narrow(c.b, try c.b.lsr(v, try c.b.constU64(off * 8)));
         }
+        try store(c, dest, rec, .{ .lo = parts[0], .hi = parts[1] });
     }
     pub fn query(cache: anytype, t: ty.Ty) !Record {
         if (cache.types.tag(t) != .adt) return error.ExpectedRecord;
@@ -55,10 +61,10 @@ pub fn pair(ts: ty.Types, table: ?*const Table, t: ty.Ty, c: bool) !Record {
     if (c and !record.c) return error.GapCRepresentation;
     const info = record.info;
     if (record.compact()) {
-        if (info.offsets.len != 2 or info.offsets[0] != 0 or info.metadata != .none) return error.GapRecordLayout;
+        if (info.offsets.len != record.fields.len or info.offsets[0] != 0 or info.metadata != .none) return error.GapRecordLayout;
         for (record.fields, info.offsets) |field, offset| {
             const size = if (record.singles()) @as(u8, 4) else @max(1, (try lower.Integer.of(ts, field)).bits / 8);
-            if (size > 4 or offset + size > info.size or offset % size != 0 or info.alignment < size) return error.GapRecordField;
+            if ((size > 4 and record.fields.len != 1) or size > info.size or offset > info.size - size or offset % size != 0 or info.alignment < size) return error.GapRecordField;
         }
         return record;
     }
@@ -88,35 +94,65 @@ pub fn read(c: *C, op: g.Operand) !Pair {
         .copy, .move => |p| p,
         .constant => return error.GapRecordConstant,
     };
-    if (p.path.len != 0) return error.GapNestedRecord;
     const s = try c.slot(p);
-    _ = try pair(c.ts, c.records, s.t, false);
-    return .{ .lo = try c.read(s.id), .hi = try c.read(s.id + 1) };
+    const rec = try pair(c.ts, c.records, s.t, false);
+    if (s.derefs == 0 and s.offset == null and s.index == null) return .{ .lo = try c.read(s.id), .hi = if (rec.fields.len == 1) ssa.NONE else try c.read(s.id + 1) };
+    const base = try s.address(c);
+    return .{ .lo = try (try fieldHome(c, rec, base, 0)).load(c.b), .hi = if (rec.fields.len == 1) ssa.NONE else try (try fieldHome(c, rec, base, 1)).load(c.b) };
+}
+
+pub fn fieldHome(c: *C, rec: Record, base: V, index: usize) !@import("places.zig").Home {
+    return .{ .base = base, .offset = @intCast(rec.info.offsets[index]), .size = if (rec.compact()) try @import("places.zig").width(c.ts, rec.fields[index]) else 8 };
+}
+
+pub fn store(c: *C, dest: Slot, rec: Record, parts: Pair) !void {
+    if (dest.derefs == 0 and dest.offset == null and dest.index == null) {
+        try c.write(dest.id, parts.lo);
+        if (rec.fields.len == 2) try c.write(dest.id + 1, parts.hi);
+        return;
+    }
+    const base = try dest.address(c);
+    try (try fieldHome(c, rec, base, 0)).store(c.b, parts.lo);
+    if (rec.fields.len == 2) try (try fieldHome(c, rec, base, 1)).store(c.b, parts.hi);
 }
 
 pub fn assign(c: *C, dest: Slot, r: g.Rvalue) !void {
-    if ((try lookup(c.records, dest.t)).enumeration) |e| return enums.assign(c, dest, e, r);
+    const desc = try lookup(c.records, dest.t);
+    if (desc.enumeration) |e| return enums.assign(c, dest, e, r);
+    if (desc.emptyRecord()) {
+        switch (r) {
+            .use => |op| {
+                if (try c.operandType(op) != dest.t or (op == .constant and op.constant.value != .zero_sized)) return error.InvalidRecord;
+            },
+            .aggregate => |ag| {
+                if (ag.kind != .adt or ag.fields.len != 0) return error.InvalidRecord;
+                const adt = ag.kind.adt;
+                const def = c.ts.get(dest.t).adt;
+                if (adt.def != def.def or adt.args != def.args or adt.variant != 0 or adt.active_field != null) return error.InvalidRecord;
+            },
+            else => return error.GapRecordRvalue,
+        }
+        return;
+    }
     if ((try lookup(c.records, dest.t)).info.size > 16) return assignLarge(c, dest, r);
     const rec = try pair(c.ts, c.records, dest.t, false);
-    if (dest.derefs != 0) return error.GapNestedRecord;
     const parts: Pair = switch (r) {
         .use => |op| blk: {
             if (try c.operandType(op) != dest.t) return error.InvalidAssignment;
             break :blk try read(c, op);
         },
         .aggregate => |ag| blk: {
-            if (ag.kind != .adt or ag.fields.len != 2) return error.InvalidRecord;
+            if (ag.kind != .adt or ag.fields.len != rec.fields.len) return error.InvalidRecord;
             const adt = ag.kind.adt;
             const def = c.ts.get(dest.t).adt;
             if (adt.def != def.def or adt.args != def.args or adt.variant != 0 or adt.active_field != null) return error.InvalidRecord;
             const fields = try lower.range(g.Operand, c.body.operands, ag.fields);
             for (fields, rec.fields) |op, t| if (try c.operandType(op) != t) return error.InvalidField;
-            break :blk .{ .lo = try c.operand(fields[0]), .hi = try c.operand(fields[1]) };
+            break :blk .{ .lo = try c.operand(fields[0]), .hi = if (fields.len == 1) ssa.NONE else try c.operand(fields[1]) };
         },
         else => return error.GapRecordRvalue,
     };
-    try c.write(dest.id, try floats.bits(c.b, parts.lo, .u64));
-    try c.write(dest.id + 1, try floats.bits(c.b, parts.hi, .u64));
+    try store(c, dest, rec, .{ .lo = try floats.bits(c.b, parts.lo, .u64), .hi = if (rec.fields.len == 2) try floats.bits(c.b, parts.hi, .u64) else ssa.NONE });
 }
 
 const Def = @import("../ids.zig").Def;
@@ -261,33 +297,39 @@ test "rust.code record field projections preserve both words" {
     const ts: ty.Types = .{ .global = global };
     var table: Table = .{};
     const rec = try sample(a, ts, &table, @splat(.prim(.u64)));
-    var body = try native.parse(a, "2 u64 u64 u64 u64; 3 copy 1; 0 sub 3 3; ret");
-    const locals = try a.dupe(g.LocalInfo, body.locals);
-    body.locals = locals;
-    locals[3].ty = rec;
-    const stmts = try a.dupe(g.Statement, body.statements);
-    body.statements = stmts;
-    stmts[0].assign.value = .{ .aggregate = .{ .kind = .{ .adt = .{ .def = ts.get(rec).adt.def, .variant = 0, .args = .no_args } }, .fields = .{ .len = 2 } } };
-    stmts[1].assign.value.binary.lhs.copy.path.len = 1;
-    stmts[1].assign.value.binary.rhs.copy.path = .{ .start = 1, .len = 1 };
-    body.operands = &.{ .{ .copy = .of(@fromBackingInt(1)) }, .{ .copy = .of(@fromBackingInt(2)) } };
-    body.projections = &.{ .{ .field = .{ .index = 0, .ty = .prim(.u64) } }, .{ .field = .{ .index = 1, .ty = .prim(.u64) } } };
-    var module: @import("../../ir/ssa/mod.zig").Module = .{};
-    const id = try module.addFunction(a, try lower.lowerWith(a, ts, &body, .{ .records = &table }));
-    var code = try native.publish(a, &module);
-    defer code.deinit();
-    const run = try code.getFn(*const fn (u64, u64) callconv(.c) u64, id);
-    var random = std.Random.DefaultPrng.init(144);
-    const rng = random.random();
-    var scratch = std.heap.ArenaAllocator.init(std.testing.allocator);
-    defer scratch.deinit();
-    for (0..2048) |_| {
-        defer _ = scratch.reset(.retain_capacity);
-        const x = rng.int(u64);
-        const y = rng.int(u64);
-        const expected = try eval.program(scratch.allocator(), ts, &body, &.{ x, y }, &.{}, 100, .{ .table = &table });
-        try std.testing.expectEqual(@as(u128, x -% y), expected);
-        try std.testing.expectEqual(expected, @as(u128, run(x, y)));
+    for (1..3) |arity| {
+        if (arity == 1) {
+            const fields = &[_]ty.Ty{.prim(.u64)};
+            try table.put(a, rec, .{ .fields = fields, .c = true, .info = try layout.record(a, &.{layout.primitive(.u64)}, .{ .c = true }) });
+        } else _ = try sample(a, ts, &table, @splat(.prim(.u64)));
+        var body = try native.parse(a, "2 u64 u64 u64 u64; 3 copy 1; 0 sub 3 3; ret");
+        const locals = try a.dupe(g.LocalInfo, body.locals);
+        body.locals = locals;
+        locals[3].ty = rec;
+        const stmts = try a.dupe(g.Statement, body.statements);
+        body.statements = stmts;
+        stmts[0].assign.value = .{ .aggregate = .{ .kind = .{ .adt = .{ .def = ts.get(rec).adt.def, .variant = 0, .args = .no_args } }, .fields = .{ .len = @intCast(arity) } } };
+        stmts[1].assign.value.binary.lhs.copy.path.len = 1;
+        if (arity == 1) stmts[1].assign.value.binary.rhs.copy = .of(@fromBackingInt(2)) else stmts[1].assign.value.binary.rhs.copy.path = .{ .start = 1, .len = 1 };
+        body.operands = &.{ .{ .copy = .of(@fromBackingInt(1)) }, .{ .copy = .of(@fromBackingInt(2)) } };
+        body.projections = &.{ .{ .field = .{ .index = 0, .ty = .prim(.u64) } }, .{ .field = .{ .index = 1, .ty = .prim(.u64) } } };
+        var module: @import("../../ir/ssa/mod.zig").Module = .{};
+        const id = try module.addFunction(a, try lower.lowerWith(a, ts, &body, .{ .records = &table }));
+        var code = try native.publish(a, &module);
+        defer code.deinit();
+        const run = try code.getFn(*const fn (u64, u64) callconv(.c) u64, id);
+        var random = std.Random.DefaultPrng.init(144);
+        const rng = random.random();
+        var scratch = std.heap.ArenaAllocator.init(std.testing.allocator);
+        defer scratch.deinit();
+        for (0..2048) |_| {
+            defer _ = scratch.reset(.retain_capacity);
+            const x = rng.int(u64);
+            const y = rng.int(u64);
+            const expected = try eval.program(scratch.allocator(), ts, &body, &.{ x, y }, &.{}, 100, .{ .table = &table });
+            try std.testing.expectEqual(@as(u128, x -% y), expected);
+            try std.testing.expectEqual(expected, @as(u128, run(x, y)));
+        }
     }
 }
 
@@ -396,5 +438,29 @@ test "rust.code C small records enter through registers and stack" {
                 try std.testing.expectEqual(x.b, actual.b);
             }
         }
+    }
+}
+
+test "rust.code scalar record arguments and returns preserve the field" {
+    const mono = @import("../mono/mod.zig");
+    const prefix = mono.fixture[0..comptime std.mem.indexOf(u8, mono.fixture, "fn leaf").?];
+    const entry = "#[unsafe(no_mangle)] pub extern \"C\" fn main()->i32{ f() }";
+    const traits = "#[lang=\"copy\"] trait Duplicable {} #[lang=\"drop\"] trait Dispose {} ";
+    inline for (.{
+        "struct Number { value:i32 } fn pass(n:Number)->Number { n } fn f()->i32{ pass(Number { value: 37 }).value }",
+        "struct Number { value:i32 } fn put(n:&mut Number,v:Number){*n=v;} fn f()->i32{let mut x=Number{value:0}; put(&mut x,Number{value:37});x.value}",
+        "struct Number { value:i32 } fn make()->Number{Number{value:37}} fn put(n:&mut Number){*n=make();} fn f()->i32{let mut x=Number{value:0}; put(&mut x);x.value}",
+        "struct Empty {} fn pass(e:Empty)->Empty { e } fn take(e:Empty,n:i32)->i32{n} fn f()->i32{ take(pass(Empty {}),37) }",
+    }) |source| {
+        var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+        defer arena.deinit();
+        const a = arena.allocator();
+        var product: mono.Product = .{};
+        errdefer std.debug.print("mono fault {?s}\n", .{product.fault});
+        try mono.single(a, prefix ++ traits ++ source ++ entry, null, &product);
+        var code = try @import("native_test.zig").publish(a, &product.module);
+        defer code.deinit();
+        const run = try code.getFn(*const fn () callconv(.c) i32, 0);
+        try std.testing.expectEqual(@as(i32, 37), run());
     }
 }
