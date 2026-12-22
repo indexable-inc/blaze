@@ -129,6 +129,14 @@ test "rust.code a niche of sixteen bytes marks the other variants" {
     try std.testing.expectEqual(0, failed);
 }
 
+test "rust.code a type may hold a pointer to an array of itself" {
+    const prelude = "#![no_main] #[lang=\"pointee_sized\"] trait PointeeSized{} #[lang=\"meta_sized\"] trait MetaSized:PointeeSized{} #[lang=\"sized\"] trait Sized:MetaSized{} #[lang=\"copy\"] trait Copy{} impl<T> Copy for &T{} #[lang=\"drop\"] trait Drop{fn drop(&mut self);} #[lang=\"panic_bounds_check\"] fn bounds(_:usize,_:usize)->!{loop{}} #[rustc_intrinsic] const fn size_of<T>()->usize; const N:usize=2*2-1; trait Has{type X;} ";
+    for ([_][]const u8{
+        "struct Leaf<'a,V>{n:i32,vals:[V;N],up:[Opt<&'a Leaf<'a,V>>;N]} enum Opt<T>{No,Yes(T)} enum Value<'a>{Num(i32),Map(Opt<&'a Leaf<'a,Value<'a>>>)} fn f()->i32{let l=Leaf{n:20,vals:[Value::Num(17),Value::Num(2),Value::Map(Opt::No)],up:[Opt::No,Opt::No,Opt::No]}; match &Value::Map(Opt::Yes(&l)){Value::Map(Opt::Yes(l))=>match &l.vals[0]{Value::Num(n)=>l.n+*n,_=>1},_=>2}}",
+        "struct Tail<T:Has>{n:i32,last:T::X} struct Me<'a>(&'a Tail<Me<'a>>,i32); impl<'a> Has for Me<'a>{type X=[Me<'a>;0];} fn f()->i32{let t=Tail::<Me>{n:21,last:[]}; let m=Me(&t,16); m.0.n+m.1+(size_of::<Me>() as i32)-16}",
+    }) |case| try @import("../programs.zig").expectProgram(prelude, case, 37);
+}
+
 test "rust.code constants read and write packed fields" {
     const prelude =
         \\#[lang="copy"] trait Copy {} #[lang="drop"] trait Drop {fn drop(&mut self);} #[lang="panic_bounds_check"] const fn bounds(i:usize,n:usize)->!{loop{}}

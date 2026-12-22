@@ -371,7 +371,7 @@ pub const Queue = struct {
 
     fn normal(context: *anyopaque, t: T) anyerror!T {
         const self: *Queue = @ptrCast(@alignCast(context));
-        return self.represent(t, T.no_args);
+        return self.settled(try witness.represent(self.ts, try self.normalized(t, T.no_args)));
     }
 
     /// The type a value has in code. A function item keeps the name the program gives it, wherever it
@@ -408,7 +408,16 @@ pub const Queue = struct {
         return self.ts.make(.{ .fn_def = .{ .def = item.def, .args = try witness.represent(self.ts, item.args) } });
     }
 
+    /// The type that code uses for `term`, its layout recorded.
     pub fn concrete(self: *Queue, term: T, args: T) anyerror!T {
+        const result = try self.normalized(term, args);
+        try code.records_api.remember(&self.records, self.a, &self.layout, result);
+        return result;
+    }
+
+    /// Records nothing. A layout asks this for a field's type, also for the field behind a pointer to the
+    /// type that it is computing, whose own layout has no answer yet.
+    fn normalized(self: *Queue, term: T, args: T) anyerror!T {
         const ts = self.ts;
         var result = if (args == T.no_args) term else try fold.subst(ts, term, args);
         const open = ts.flags(result);
@@ -439,7 +448,6 @@ pub const Queue = struct {
         const f = ts.flags(result);
         if (f.has_err or f.has_infer or f.has_placeholder or f.has_param) return error.GapOpenInstance;
         if (f.has_alias) return error.GapInstanceNormalization;
-        try code.records_api.remember(&self.records, self.a, &self.layout, result);
         return result;
     }
 
