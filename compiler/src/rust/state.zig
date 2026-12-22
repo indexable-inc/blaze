@@ -366,7 +366,6 @@ pub const Gap = error{
     GapTupleLayout,
     GapType,
     GapTypeDepth,
-    GapUnalignedDropGlue,
     GapUnevaluatedAdt,
     GapUnexpandedMacro,
     GapUnionReborrow,
