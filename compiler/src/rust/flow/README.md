@@ -11,18 +11,22 @@ zig build ladder -- "$library/core" "$library/alloc" "$library/std" --rung=flow 
 zig build ladder -- ~/.blaze/corpus --rung=flow --jobs=6
 ```
 
-The oracle compiles only the literal test sources in `test.zig`. It compares
-their expected codes and results with rustc. The Zig tests use the same table
-to check the diagnostics or evaluate the lowered graphs. The cleanup test
-inspects edges directly. The evaluator does not execute destructors.
+The oracle reads literal fixture rows from `test.zig`. It checks parameterized
+functions as libraries and runs the zero-argument functions with expected
+results. It also runs its own destructor fixture on normal and panic exits.
+The Zig tests evaluate scalar graphs and inspect cleanup edges directly.
+The evaluator cannot execute destructor calls with unwind edges.
 
 Use `runWithItems` with a per-body arena, the item worker and the erased
 signature output. The root expression can diverge. Its type alone cannot
 supply the return place. `run` is for fixtures without nominal type queries.
+Use `family` with an output list to collect graphs for closure bodies.
 A diagnostic carries a Rust code and the offending origin. A gap propagates
 as a Zig error. Only a successful graph is ready for code generation.
 
-The ladder counts known functions and named initializers in each root.
+The ladder counts known functions and named initializers in each root before
+item indexing. Use `--failures` for the root behind each failure. Vendored
+workspaces use the dependency plan and report duplicate language items by name.
 A missing dependency, failed expansion or unanswered item blocks the crate
 even when individual bodies lower. Only successfully lowered bodies enter
 the throughput calculation. One node is one expression or pattern. The
@@ -32,8 +36,15 @@ and graph validation. It excludes parsing and type checking.
 
 ## Limits
 
-The move analysis tracks whole locals. Direct loans use backwards liveness
-and one loan origin per carrier. General outlives constraints, closure captures
-and coroutine state machines remain open. The graph can describe richer
-programs than the checker handles. Structural validation only checks references,
-ranges, phase and cleanup invariants. It cannot prove the semantics of a graph.
+The move analysis tracks locals and field paths. Loan liveness runs backwards
+over the graph and requires a single loan origin per carrier. Reborrows keep
+their backing loans live. The region pass checks direct reference returns
+and annotated bindings against signature and predicate bounds. Higher-ranked
+closure requirements and opaque member constraints remain open.
+
+Tuple drop flags guard individual leaves. Glue expands supported destructors
+and fields on normal and unwind paths. Variant-specific glue remains open.
+`coroutine.pair` makes resume and cancellation graphs from checked yields.
+Source-level coroutine support requires typed bodies from the body checker.
+Structural validation checks references, ranges, phase and cleanup invariants.
+It cannot prove the semantics of a graph.
