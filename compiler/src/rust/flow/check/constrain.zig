@@ -1487,8 +1487,6 @@ pub fn Constraints(comptime Q: type) type {
                     },
                     // `args` has those that the closure has.
                     .signature => {
-                        // Nothing would tie a closure's signature to a lifetime that this one cannot name.
-                        if (s.guess) return error.GapRegionAnnotation;
                         const given = s.ts.items(wanted);
                         const have = s.ts.items(args);
                         if (given.len != have.len) return error.InvalidAnnotation;
