@@ -13,6 +13,9 @@ const Cause = enum {
     dev_replay,
     resolver_replay,
     yanked_pin,
+    required_dependency_yanked,
+    transitive_dependency_yanked,
+    optional_edge_disabled_by_pins,
     newer_than_every_lock_entry,
     older_pin_available_update,
     older_pin_incomplete_history,
@@ -117,17 +120,20 @@ const Replay = struct {
     };
     locked: std.StringHashMapUnmanaged(std.ArrayList(Edge)) = .empty,
     others: std.StringHashMapUnmanaged(void) = .empty,
+    present: std.StringHashMapUnmanaged(void) = .empty,
     fault: ?anyerror = null,
+    graph: []const m.Node = &.{},
 
     fn run(a: A, provider: anytype, root: m.Package, date: S, mode: Mode, lock: Lock) !Replay {
         const nodes = solve.resolve(a, provider, .{ .roots = &.{root}, .cutoff = date, .opts = .{ .testing = mode == .dev }, .lock = if (mode == .pins) lock else .{} }) catch |err| switch (err) {
             error.OutOfMemory => return err,
             else => return .{ .fault = err },
         };
-        var result: Replay = .{};
+        var result: Replay = .{ .graph = nodes };
         for (nodes) |n| {
+            const key = try std.fmt.allocPrint(a, "{s}@{s}", .{ n.pkg.name, n.pkg.version });
+            try result.present.put(a, key, {});
             if (!n.root and !lock.contains(n.pkg.name, n.pkg.version)) {
-                const key = try std.fmt.allocPrint(a, "{s}@{s}", .{ n.pkg.name, n.pkg.version });
                 try result.others.put(a, key, {});
                 continue;
             }
@@ -141,6 +147,13 @@ const Replay = struct {
         }
         return result;
     }
+    fn active(self: Replay, parent: m.Package, dep: usize) bool {
+        for (self.graph) |node| {
+            if (!eq(u8, node.pkg.name, parent.name) or !eq(u8, node.pkg.version, parent.version)) continue;
+            for (node.edges) |edge| if (edge.dep == dep) return true;
+        }
+        return false;
+    }
     fn recovers(self: Replay, key: S, dep: m.Dep, parent: m.Package) ?S {
         if (self.others.contains(key)) return null;
         const list = self.locked.get(dep.package) orelse return null;
@@ -151,6 +164,53 @@ const Replay = struct {
         return null;
     }
 };
+
+// Yanks are current, even for queries with a historical cutoff.
+fn yankedRequirement(a: A, provider: anytype, name: S, record: @import("index.zig").Record, date: S) !?S {
+    const pkg = try provider.registry(name, record);
+    deps: for (pkg.deps) |d| {
+        if (d.kind == .dev or d.optional or d.target != null) continue;
+        const req = try sv.Req.parse(d.req);
+        var candidate: ?S = null;
+        for (try provider.records(d.package)) |r| {
+            if (!req.matches(r.version) or std.mem.order(u8, r.pubtime orelse return error.UnknownPublication, date) == .gt) continue;
+            if (!r.yanked) continue :deps;
+            candidate = r.text;
+        }
+        if (candidate != null) return try std.fmt.allocPrint(a, "locked {s} requires {s} {s}, all releases matching by {s} now yanked", .{ record.text, d.package, d.req, date });
+    }
+    return null;
+}
+
+fn transitiveYank(a: A, provider: anytype, pins: Replay, name: S, version: S, date: S) !?S {
+    const seen = try a.alloc(bool, pins.graph.len);
+    @memset(seen, false);
+    var queue: std.ArrayList(usize) = .empty;
+    for (pins.graph, 0..) |node, i| {
+        if (eq(u8, node.pkg.name, name) and eq(u8, node.pkg.version, version)) {
+            try queue.append(a, i);
+            seen[i] = true;
+        }
+    }
+    var cursor: usize = 0;
+    while (cursor < queue.items.len) : (cursor += 1) {
+        const node = pins.graph[queue.items[cursor]];
+        for (node.edges) |edge| {
+            if (seen[edge.node]) continue;
+            seen[edge.node] = true;
+            try queue.append(a, edge.node);
+            const p = pins.graph[edge.node].pkg;
+            for (try provider.records(p.name)) |r| {
+                if (!eq(u8, p.version, r.text)) continue;
+                if (try yankedRequirement(a, provider, p.name, r, date)) |reason| {
+                    return try std.fmt.allocPrint(a, "locked {s} reaches {s}, {s}", .{ version, p.name, reason });
+                }
+                break;
+            }
+        }
+    }
+    return null;
+}
 
 const Incoming = struct { parent: usize, dep: usize };
 const Subject = struct { pkg: m.Package, incoming: ?Incoming = null, changed: ?usize = null };
@@ -220,6 +280,16 @@ pub fn compare(a: A, provider: anytype, root: m.Package, lock: Lock) !Comparison
             for (try provider.records(p.name)) |r| {
                 if (recovered) |v| if (!eq(u8, v, r.text)) continue;
                 if (!req.matches(r.version) or !lock.edge(parent.name, parent.version, p.name, r.text)) continue;
+                if (!r.yanked and version.order(r.version) == .lt) {
+                    if (try yankedRequirement(a, provider, p.name, r, date)) |reason| {
+                        try result.miss(.required_dependency_yanked, root, p, reason);
+                        break;
+                    }
+                    if (try transitiveYank(a, provider, pins, p.name, r.text, date)) |reason| {
+                        try result.miss(.transitive_dependency_yanked, root, p, reason);
+                        break;
+                    }
+                }
                 const cause: Cause = if (r.yanked) .yanked_pin else switch (version.order(r.version)) {
                     .lt => .newer_locked_edge,
                     .eq => .equal_precedence,
@@ -228,6 +298,10 @@ pub fn compare(a: A, provider: anytype, root: m.Package, lock: Lock) !Comparison
                 try result.miss(cause, root, p, try std.fmt.allocPrint(a, "{s}@{s} requires {s}, locks {s}, selected published {s}, lock max {s}", .{ parent.name, parent.version, dep.req, r.text, stamp, horizon orelse "unknown" }));
                 break;
             } else {
+                if (dep.optional and !pins.active(parent, edge.dep) and pins.present.contains(try std.fmt.allocPrint(a, "{s}@{s}", .{ parent.name, parent.version }))) {
+                    try result.miss(.optional_edge_disabled_by_pins, root, p, try std.fmt.allocPrint(a, "{s}@{s} remains, optional dependency {s} disappears", .{ parent.name, parent.version, dep.name }));
+                    continue;
+                }
                 try result.miss(.unexplained, root, p, try std.fmt.allocPrint(a, "no matching lock edge from {s}@{s} requires {s}", .{ parent.name, parent.version, dep.req }));
             }
         } else if (subject.changed) |i| {
