@@ -446,6 +446,8 @@ pub fn Context(comptime Q: type) type {
         fn sizes(c: *C) !void {
             const sized = c.q.lang(.sized) orelse return;
             var proven: std.AutoHashMapUnmanaged(T, void) = .empty;
+            const mark = c.table.owed.items.len;
+            defer calls.place(c, mark, c.b.value);
             var s = types.solve.Solver(Q).init(c.q, &c.table, c.cache, try calls.environment(c));
             for (c.b.locals, c.local_ty) |local, v| {
                 // `items/wf.zig` checks a function's, by `unsized_fn_params`. Nothing checks a closure's yet.
