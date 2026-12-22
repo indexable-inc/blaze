@@ -206,7 +206,9 @@ pub fn Solver(comptime Q: type) type {
         table: *infer.Table,
         cache: *Cache,
         env: Term,
-        stack: [96]Frame = undefined,
+        /// rustc's own depth, when a crate has no `recursion_limit`: typenum's divisions need more than 96.
+        /// A crate that asks for more does not get it yet.
+        stack: [128]Frame = undefined,
         depth: usize = 0,
         // Branching searches can exhaust work long before exhausting stack.
         goal_limit: usize = 8192,
