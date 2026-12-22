@@ -189,7 +189,7 @@ fn inspect(c: *Crate, t: *tree.Tree, v: tt.View, place: Place, at: Place, out: *
         if (path.global == .no and attr.inner == .inner and segments.len == 2 and eq(name, "blaze") and eq(v.word(@backingInt(t.token(segments[1]))), "arbitrary_ints") and start == end) {
             out.arbitrary_ints = true;
             try c.record(.{ .buffer = at.buffer, .node = attr.path }, .{ .res = .tool });
-        } else if (isTool(name)) {
+        } else if (isTool(name) or (path.global == .no and segments.len == 2 and eq(name, "blaze") and @import("../ext/effects/row.zig").mark(v.word(@backingInt(t.token(segments[1])))) != null)) {
             try c.record(.{ .buffer = at.buffer, .node = attr.path }, .{ .res = .tool });
         } else if (c.proc(at) == null) {
             try unresolved(c, place, at, v.word(@backingInt(t.token(segments[segments.len - 1]))));
