@@ -34,7 +34,8 @@ pub const State = struct {
 };
 
 pub const Scope = struct {
-    patterns: IdMap(E, h.Pat) = .empty,
+    /// The patterns that take a place apart, by its expression. They, not the place, decide what moves.
+    patterns: IdMap(E, []const h.Pat) = .empty,
     locals: IdMap(h.Local, void) = .empty,
     uses: std.ArrayList(Use) = .empty,
 
@@ -136,9 +137,10 @@ fn capture(c: anytype, s: *Scope, x: *const h.Closure, out: *t.Closure) anyerror
             continue;
         }
         const last = s.chain.items[use.start];
-        if (s.patterns.get(last)) |pat| {
+        if (s.patterns.get(last)) |pats| {
             if (!s.borrows.contains(last)) {
-                try places.destructure(c, id, pat, precise, indirect, x.by_move, out);
+                if (pats.len == 0) places.record(id, out, .shared, x.by_move);
+                for (pats) |pat| try places.destructure(c, id, pat, precise, indirect, x.by_move, out);
                 continue;
             }
         }
@@ -148,6 +150,7 @@ fn capture(c: anytype, s: *Scope, x: *const h.Closure, out: *t.Closure) anyerror
                 borrow = .mut;
             },
             .borrow => |op| borrow = op.mutability,
+            .format => borrow = .not,
             .binary => |op| switch (op.op) {
                 .eq, .ne, .lt, .le, .gt, .ge => borrow = .not,
                 else => {},

@@ -407,7 +407,7 @@ pub fn Context(comptime Q: type) type {
                             if (l.else_.unwrap()) |alt| _ = try c.expr(alt, .never);
                             try pattern(c, l.pat, value, .move);
                             if (c.lambda.scope) |closure| if (l.init.unwrap()) |init| {
-                                try closure.patterns.put(c.a, init, l.pat);
+                                try closure.patterns.put(c.a, init, try c.a.dupe(h.Pat, &.{l.pat}));
                             };
                         },
                         .expr => |s| {
@@ -445,6 +445,7 @@ pub fn Context(comptime Q: type) type {
                 },
                 .let_ => |x| {
                     try pattern(c, x.pat, try c.expr(x.value, null), .move);
+                    if (c.lambda.scope) |closure| try closure.patterns.put(c.a, x.value, try c.a.dupe(h.Pat, &.{x.pat}));
                     return .bool;
                 },
                 .match => |x| {
@@ -458,6 +459,11 @@ pub fn Context(comptime Q: type) type {
                         if (arm.guard.unwrap()) |guard| _ = try c.expr(guard, .bool);
                         const value = try c.expr(arm.body, expected);
                         if (expected == null) target = try ops.join(c, arm.body, target, value);
+                    }
+                    if (c.lambda.scope) |closure| {
+                        const pats = try c.a.alloc(h.Pat, arms.len);
+                        for (pats, arms) |*to, arm| to.* = arm.pat;
+                        try closure.patterns.put(c.a, x.value, pats);
                     }
                     if (expected == null) for (arms) |arm| {
                         _ = try ops.coerce(c, arm.body, c.expr_ty[@backingInt(arm.body)], target);
@@ -573,7 +579,6 @@ fn record(c: anytype, e: E, x: @FieldType(h.Node, "struct_"), expected: ?T) anye
     if (c.q.kind(d) == .type_alias) {
         const subst = try calls.freshArgs(c, d);
         if (path.args.len != 0) try @import("associated.zig").explicit(c, e, d, subst, &path.args[0]);
-        try calls.bounds(c, e, d, subst);
         fixed = try fieldType(c, d, subst);
         if (c.ts.tag(fixed.?) != .adt) return error.RecordAlias;
         d = c.ts.get(fixed.?).adt.def;

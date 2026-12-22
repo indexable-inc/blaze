@@ -378,8 +378,11 @@ fn typeBase(c: anytype, e: Expr, p: *const hir.Path) !T {
                 .struct_, .union_, .enum_, .type_alias, .foreign_type => blk: {
                     const args = try calls.freshArgs(c, d);
                     if (ownerArgs(p)) |syntax| try explicit(c, e, d, args, syntax);
-                    try calls.bounds(c, e, d, args);
-                    break :blk instantiate(c, d, args);
+                    // `type G<'a, T> = Guard<'a, T>` accepts what Guard does: nothing checks an alias's own bounds.
+                    if (c.q.kind(d) != .type_alias) try calls.bounds(c, e, d, args);
+                    const t = try instantiate(c, d, args);
+                    if (c.q.kind(d) == .type_alias and c.ts.tag(t) == .adt) try calls.bounds(c, e, c.ts.get(t).adt.def, c.ts.get(t).adt.args);
+                    break :blk t;
                 },
                 else => error.PathBaseKind,
             },
