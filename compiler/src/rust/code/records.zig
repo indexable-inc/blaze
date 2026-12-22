@@ -294,7 +294,7 @@ pub fn check(comptime abi: lower.calls.Target, ts: ty.Types, target_address: usi
     body.blocks = blocks;
     blocks[0].terminator = .{ .call = .{ .callee = .{ .copy = .of(@fromBackingInt(1)) }, .args = .{ .start = 2, .len = n + 2 }, .dest = .of(@fromBackingInt(5)), .target = @fromBackingInt(1), .unwind = .unreachable_ } };
     var module: @import("../../ir/ssa/mod.zig").Module = .{};
-    const id = try module.addFunction(a, try lower.lowerWith(a, ts, &body, .{ .records = &table, .c_abi = .only(symbol), .target = abi }));
+    const id = try module.addFunction(a, try lower.lowerWith(a, ts, &body, .{ .records = &table, .c_abi = .only(symbol, "C"), .target = abi }));
     var code = try native.publishAbi(a, &module, abi);
     defer code.deinit();
     const cc = comptime native.callerConvention(abi);
@@ -463,8 +463,8 @@ test "rust.code C small records enter through registers and stack" {
         // Eight words precede the last record. Any host can check where x86 code looks for it.
         if (!fp) for ([_]lower.calls.Target{ .sysv, .win64 }, [_]u8{ 0, 32 }, [_]u8{ 2, 4 }) |target, shadow, word| {
             var module: ssa.Module = .{};
-            const id = try module.addFunction(a, try lower.lowerWith(a, ts, &body, .{ .records = &table, .export_c = true, .target = target }));
-            const image = try @import("../../codegen/x86_64.zig").compileModule(a, &module, if (target == .win64) .native_win64 else .native);
+            const id = try module.addFunction(a, try lower.lowerWith(a, ts, &body, .{ .records = &table, .export_c = target, .target = target }));
+            const image = try @import("../../codegen/x86_64.zig").compileModule(a, &module, if (target == .win64) .native_windows else .native);
             const code = image.functionBytes(id);
             const sub = std.mem.find(u8, code, "\x48\x83\xec") orelse return error.MissingFrame;
             const lea = "\x4c\x8d\x54\x24"; // lea r10, [rsp + disp8]
@@ -475,7 +475,7 @@ test "rust.code C small records enter through registers and stack" {
         };
         inline for (comptime native.callable) |target| {
             var module: ssa.Module = .{};
-            const id = try module.addFunction(a, try lower.lowerWith(a, ts, &body, .{ .records = &table, .export_c = true, .target = target }));
+            const id = try module.addFunction(a, try lower.lowerWith(a, ts, &body, .{ .records = &table, .export_c = target, .target = target }));
             var code = try native.publishAbi(a, &module, target);
             defer code.deinit();
             const cc = comptime native.callerConvention(target);

@@ -361,7 +361,7 @@ pub fn assertions(queue: anytype, b: g.Body, depth: u32) !?*Assertions {
             if (!queue.ids.contains(key)) {
                 const n = std.math.cast(u32, queue.jobs.items.len) orelse return error.TooManyInstances;
                 try queue.ids.put(queue.a, key, .{ .id = n, .signature = target.signature, .location = target.location });
-                try queue.jobs.append(queue.a, .{ .key = key, .depth = depth + 1, .bounds = target.id, .c = false });
+                try queue.jobs.append(queue.a, .{ .key = key, .depth = depth + 1, .bounds = target.id });
                 queue.out.chain = @max(queue.out.chain, depth + 1);
             }
         }
@@ -437,9 +437,9 @@ const A = std.mem.Allocator;
 const Def = ids.Def;
 
 /// Calls the function that defines a declared symbol. Both sides must use the same registers.
-pub fn forward(a: std.mem.Allocator, ts: ty.Types, declared: ty.Sig, c: bool, target: ?code.calls.Instance, opts: code.calls.Options) !ssa.Function {
-    const outer = try registers(a, ts, declared, c, opts);
-    var b = try ssa.SsaBuilder.init(a, "", outer.params, outer.result);
+pub fn forward(a: std.mem.Allocator, ts: ty.Types, declared: ty.Sig, target: ?code.calls.Instance, opts: code.calls.Options) !ssa.Function {
+    const outer = try registers(a, ts, declared, opts);
+    var b = try ssa.SsaBuilder.define(a, "", outer);
     defer b.deinit();
     b.switchToBlock(try b.createBlock());
     const to = target orelse {
@@ -447,7 +447,7 @@ pub fn forward(a: std.mem.Allocator, ts: ty.Types, declared: ty.Sig, c: bool, ta
         try b.ret(null);
         return b.finish();
     };
-    const inner = try registers(a, ts, to.signature, ts.get(to.signature).sig.abi != .empty, opts);
+    const inner = try registers(a, ts, to.signature, opts);
     if (to.location or !std.mem.eql(ssa.IrType, outer.params, inner.params) or outer.result != inner.result) return error.GapInternalSymbolAbi;
     var args: [ssa.MAX_PARAMS]ssa.ValueId = undefined;
     for (args[0..outer.params.len], 0..) |*arg, i| arg.* = try b.param(@intCast(i));
@@ -457,33 +457,35 @@ pub fn forward(a: std.mem.Allocator, ts: ty.Types, declared: ty.Sig, c: bool, ta
     return b.finish();
 }
 
-fn registers(a: std.mem.Allocator, ts: ty.Types, signature: ty.Sig, c: bool, opts: code.calls.Options) !ssa.Signature {
-    const types = ts.items(ts.get(signature).sig.tys);
-    var plan = try abi.Plan.init(ts, types[types.len - 1].term(), c, opts);
+fn registers(a: std.mem.Allocator, ts: ty.Types, signature: ty.Sig, opts: code.calls.Options) !ssa.Signature {
+    const sig = ts.get(signature).sig;
+    const types = ts.items(sig.tys);
+    const foreign = try opts.follows(sig.abi);
+    var plan = try abi.Plan.init(ts, types[types.len - 1].term(), foreign, opts);
     for (types[0 .. types.len - 1]) |t| {
         // The other signature may hold the bytes in a register, which has the same type as this address.
-        if (try code.calls.inMemory(ts, t.term(), c, opts)) return error.GapInternalSymbolAbi;
+        if (try code.calls.inMemory(ts, t.term(), foreign != null, opts)) return error.GapInternalSymbolAbi;
         try plan.add(ts, t.term());
     }
     const result = plan.signature();
     // Words past the registers and a result in memory need a copy.
     if (plan.bytes() != 0 or result.result.isPair() or plan.count != result.params.len) return error.GapInternalSymbolAbi;
-    return .{ .params = try a.dupe(ssa.IrType, result.params), .result = result.result };
+    return .{ .params = try a.dupe(ssa.IrType, result.params), .result = result.result, .convention = result.convention };
 }
 
 pub fn thunk(a: std.mem.Allocator, ts: ty.Types, signature: ty.Sig, symbol: u32, opts: code.calls.Options) !ssa.Function {
     if (ts.tag(signature) != .sig) return error.InvalidSignature;
     const sig = ts.get(signature).sig;
-    if (!(opts.c_abi orelse return error.GapAbi).has(sig.abi)) return error.GapAbi;
+    const foreign = try opts.follows(sig.abi) orelse return error.GapAbi;
     if (sig.flags.variadic) return error.GapForeignVariadic;
     const types = ts.items(sig.tys);
     if (types.len == 0) return error.InvalidSignature;
     for (types) |arg| if (arg.sort != .ty) return error.InvalidSignature;
     const result = types[types.len - 1].term();
-    var plan = try abi.Plan.init(ts, result, true, opts);
+    var plan = try abi.Plan.init(ts, result, foreign, opts);
     for (types[0 .. types.len - 1]) |param| try plan.add(ts, param.term());
     const physical = plan.signature();
-    var b = try ssa.SsaBuilder.init(a, "", physical.params, physical.result);
+    var b = try ssa.SsaBuilder.define(a, "", physical);
     defer b.deinit();
     b.switchToBlock(try b.createBlock());
     // Both sides follow one convention, so every register passes through unread.
@@ -495,8 +497,8 @@ pub fn thunk(a: std.mem.Allocator, ts: ty.Types, signature: ty.Sig, symbol: u32,
     // The callee owns its argument area, so it gets a copy and not the caller's.
     if (plan.bytes() != 0) {
         const size = std.mem.alignForward(u32, plan.bytes(), 8);
-        const in = try b.argumentArea(.incoming, size);
-        const out = try b.argumentArea(.outgoing, size);
+        const in = try b.argumentArea(.incoming, size, physical.convention);
+        const out = try b.argumentArea(.outgoing, size, physical.convention);
         var at: u32 = 0;
         while (at < size) : (at += 8) try b.store64(out, try b.load64(in, at), at);
     }

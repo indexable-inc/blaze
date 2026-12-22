@@ -180,7 +180,7 @@ test "rust.code x86 mixed scalar arguments, word memory and SSE on both ABIs" {
     try caller.ret(try caller.call(id, .f32, &args));
     const call_id = try m.addFunction(a, try caller.finish());
 
-    inline for ([_]x86.CodegenMode{ .native, .native_win64 }) |mode| {
+    inline for ([_]x86.CodegenMode{ .native, .native_windows }) |mode| {
         var c = try x86.compileModule(a, &m, mode);
         defer c.deinit(a);
         if (comptime @import("builtin").cpu.arch == .x86_64) {

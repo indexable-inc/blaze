@@ -72,7 +72,7 @@ pub const Product = struct {
     bytes: u64 = 0,
 };
 
-const Job = struct { forward: ??T = null, bounds: ?ssa.FnId = null, shim: ?ssa.FnId = null, assertions: ?*const adapters.Assertions = null, external: ?u32 = null, machine: ?*const ssa.Machine = null, foreign: T = .err, key: T, depth: u32, body: Body = undefined, c: bool, failure: ?anyerror = null };
+const Job = struct { forward: ??T = null, bounds: ?ssa.FnId = null, shim: ?ssa.FnId = null, assertions: ?*const adapters.Assertions = null, external: ?u32 = null, machine: ?*const ssa.Machine = null, external_signature: T = .err, key: T, depth: u32, body: Body = undefined, foreign: ?ssa.convention.Target = null, failure: ?anyerror = null };
 const Answer = @import("../types/query.zig").Answer;
 const Item = @FieldType(@FieldType(cfg.Constant, "value"), "item");
 
@@ -484,7 +484,7 @@ pub const Queue = struct {
         if (self.made.get(key)) |cl| {
             const id = std.math.cast(u32, self.jobs.items.len) orelse return error.TooManyInstances;
             try self.ids.put(self.a, key, .{ .id = id, .signature = cl.signature });
-            try self.jobs.append(self.a, .{ .key = key, .depth = depth, .c = false });
+            try self.jobs.append(self.a, .{ .key = key, .depth = depth });
             self.out.chain = @max(self.out.chain, depth);
             return;
         }
@@ -505,39 +505,45 @@ pub const Queue = struct {
         if (signature.is_async) return error.GapAsyncBody;
         const sig = try self.represent(signature.sig, f.args);
         const abi = self.ts.get(sig).sig.abi;
-        if (abi != .empty and !self.c.has(abi)) {
+        const foreign_abi = if (abi == .empty) null else self.follows(abi);
+        if (abi != .empty and foreign_abi == null) {
             if (!std.mem.eql(u8, q.text(abi), "llvm-intrinsic")) return error.GapAbi;
             self.out.fault = try std.fmt.allocPrint(self.a, "GapVendorIntrinsic {s}", .{try adapters.linkName(self.a, q, f.def)});
             return error.GapVendorIntrinsic;
         }
         var c_sig = sig;
-        if (foreign) if (q.parent(f.def)) |owner| if (q.kind(owner) == .foreign_mod and self.c.has(abi) and !has(q, owner, "link")) {
+        if (foreign) if (q.parent(f.def)) |owner| if (q.kind(owner) == .foreign_mod and foreign_abi != null and !has(q, owner, "link")) {
             if (try self.globals.demand(self, try adapters.linkName(self.scratch, q, f.def), depth)) |id| {
                 return self.ids.put(self.a, key, .{ .id = id, .signature = sig });
             }
         };
         const symbol = if (self.dispatch.symbol(f.def)) |name| blk: {
             var s = self.ts.get(sig).sig;
-            s.abi = self.c.c;
+            s.abi = self.c.c();
             c_sig = try self.ts.make(.{ .sig = s });
             break :blk try self.out.module.internExternSym(self.a, name);
         } else if (foreign) blk: {
             const owner = q.parent(f.def) orelse return error.GapExternalSymbol;
             if (q.kind(owner) != .foreign_mod) return error.GapMethodDispatch;
-            if (!self.c.has(abi)) return error.GapForeignAbi;
+            if (foreign_abi == null) return error.GapForeignAbi;
             if (has(q, f.def, "link_ordinal")) return error.GapForeignName;
             break :blk try self.out.module.internExternSym(self.a, try adapters.importName(self.a, q, owner, f.def));
         } else null;
-        if (symbol != null and self.c.has(abi)) {
+        if (symbol != null and foreign_abi != null) {
             const id = std.math.cast(u32, self.foreign.items.len) orelse return error.TooManyInstances;
             try self.foreign.append(self.a, f.def);
             return self.ids.put(self.a, key, .{ .id = id, .symbol = symbol, .signature = sig });
         }
         const id = std.math.cast(u32, self.jobs.items.len) orelse return error.TooManyInstances;
         try self.ids.put(self.a, key, .{ .id = id, .signature = sig, .location = try adapters.tracked(q, f.def) });
-        try self.jobs.append(self.a, .{ .external = symbol, .foreign = c_sig, .key = key, .depth = depth, .c = self.c.has(abi), .forward = forward });
+        try self.jobs.append(self.a, .{ .external = symbol, .external_signature = c_sig, .key = key, .depth = depth, .foreign = foreign_abi, .forward = forward });
         if (forward) |to| if (to) |provider| try self.demand(provider, depth + 1);
         self.out.chain = @max(self.out.chain, depth);
+    }
+
+    /// What a function or a pointer that names `abi` follows here, null where `abi` is Rust's own or has no code.
+    fn follows(self: *const Queue, abi: ids.Symbol) ?ssa.convention.Target {
+        return self.c.follows(abi, self.out.target orelse return null);
     }
 
     /// Something takes the function's address, so it may need `Instance.address`.
@@ -551,7 +557,7 @@ pub const Queue = struct {
         const instance = self.ids.getPtr(key) orelse return;
         if (!instance.location or instance.address != null) return;
         const id = std.math.cast(u32, self.jobs.items.len) orelse return error.TooManyInstances;
-        try self.jobs.append(self.a, .{ .key = key, .depth = depth, .shim = instance.id, .c = false });
+        try self.jobs.append(self.a, .{ .key = key, .depth = depth, .shim = instance.id });
         instance.address = id;
     }
 
@@ -855,14 +861,14 @@ pub const Queue = struct {
                 const key = try self.ts.make(.{ .fn_def = .{ .def = def, .args = T.no_args } });
                 try self.demand(key, depth + 1);
                 const instance = self.ids.get(key) orelse return error.GapFloatRoutine;
-                if (!self.c.has(self.ts.get(instance.signature).sig.abi)) return error.GapFloatRoutine;
+                if (self.follows(self.ts.get(instance.signature).sig.abi) != self.out.target) return error.GapFloatRoutine;
                 self.routines.put(routine, instance);
             } else {
                 // `core` comes before the crate that defines them. Its position in `foreign` is never read.
                 self.routines.put(routine, .{
                     .id = std.math.maxInt(ssa.FnId),
                     .symbol = try self.out.module.internExternSym(self.a, name),
-                    .signature = try routine.type(self.ts, self.c.c),
+                    .signature = try routine.type(self.ts, self.c.c()),
                 });
             }
         }
@@ -964,7 +970,7 @@ pub const Queue = struct {
             .routines = &self.routines,
             .unwinding = self.unwinding,
             .location = if (self.ids.get(job.key)) |instance| instance.location else false,
-            .export_c = job.c,
+            .export_c = job.foreign,
             .target = self.out.target,
         };
     }
@@ -979,9 +985,9 @@ pub const Queue = struct {
         if (job.machine) |m| return assembly.lower(a, self.ts, m, if (self.sourced(job.key)) null else self.ids.get(job.key).?.signature);
         if (job.bounds) |target| return adapters.bounds(a, target, self.ids.get(job.key).?.location);
         const opts = self.options(job);
-        if (job.forward) |to| return adapters.forward(a, self.ts, self.ids.get(job.key).?.signature, job.c, if (to) |target| self.ids.get(target).? else null, opts);
+        if (job.forward) |to| return adapters.forward(a, self.ts, self.ids.get(job.key).?.signature, if (to) |target| self.ids.get(target).? else null, opts);
         if (job.shim != null) return calls.shim(a, self.ts, self.ids.get(job.key).?, adapters.definitionSite(self.q, self.ts.get(job.key).fn_def.def), opts);
-        return if (job.external) |symbol| try adapters.thunk(a, self.ts, job.foreign, symbol, opts) else try code.lowerWith(a, self.ts, &job.body, opts);
+        return if (job.external) |symbol| try adapters.thunk(a, self.ts, job.external_signature, symbol, opts) else try code.lowerWith(a, self.ts, &job.body, opts);
     }
 
     fn seedConcrete(self: *Queue, d: Def) !void {
@@ -1304,7 +1310,7 @@ pub fn fromDatabase(a: A, db: *DB, root: *const names.Crate, workers: ?*work.Wor
                 3 => params[0].term() == T.i32 and queue.ts.tag(params[1].term()) == .ptr,
                 else => false,
             };
-            if (!queue.c.has(sig.abi) or !has(&q, d, "no_mangle") or !plain or params[params.len - 1].term() != T.i32) return error.GapMainAbi;
+            if (sig.abi == .empty or queue.follows(sig.abi) != queue.out.target or !has(&q, d, "no_mangle") or !plain or params[params.len - 1].term() != T.i32) return error.GapMainAbi;
             try queue.seed(d);
         } else {
             if (sig.abi != .empty or sig.flags.is_unsafe or params.len != 1) return error.InvalidMain;
