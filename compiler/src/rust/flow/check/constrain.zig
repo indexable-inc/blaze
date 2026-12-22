@@ -890,23 +890,28 @@ pub fn Constraints(comptime Q: type) type {
             }
         }
 
-        const Found = union(enum) { nothing, several, one: T };
+        /// `Field: Group<Scalar = Self> + MulAssign<Self::Scalar>` is a bound by `MulAssign<Self>` too.
+        const By = enum { words, meaning };
+        const Found = union(enum) { nothing, several: By, one: T };
         /// The declared fact with these arguments, up to regions.
         fn find(s: *S, list: []const Row, kind: ty.Tag, def: Def, erased: T) !Found {
-            var hit: ?T = null;
-            for (list) |row| {
-                if (row.def != def or row.erased != erased or s.ts.tag(row.pred) != kind) continue;
-                if (hit) |p| if (!s.agree(p, row.pred)) return .several;
-                hit = row.pred;
+            for ([_]By{ .words, .meaning }) |by| {
+                var hit: ?T = null;
+                for (list) |row| {
+                    if (!try s.fits(row, kind, def, erased, by)) continue;
+                    if (hit) |p| if (!s.agree(p, row.pred)) return .{ .several = by };
+                    hit = row.pred;
+                }
+                if (hit) |p| return .{ .one = try s.landPred(try s.instantiate(p, .fresh)) };
             }
-            // `Field: Group<Scalar = Self> + MulAssign<Self::Scalar>` is a bound by `MulAssign<Self>` too.
-            if (hit == null) for (list) |row| {
-                if (row.def != def or !s.ts.flags(row.erased).has_alias or s.ts.tag(row.pred) != kind) continue;
-                if (try s.meaning(row) != erased) continue;
-                if (hit) |p| if (!s.agree(p, row.pred)) return .several;
-                hit = row.pred;
+            return .nothing;
+        }
+        fn fits(s: *S, row: Row, kind: ty.Tag, def: Def, erased: T, by: By) !bool {
+            if (row.def != def or s.ts.tag(row.pred) != kind) return false;
+            return switch (by) {
+                .words => row.erased == erased,
+                .meaning => s.ts.flags(row.erased).has_alias and try s.meaning(row) == erased,
             };
-            return if (hit) |p| .{ .one = try s.landPred(try s.instantiate(p, .fresh)) } else .nothing;
         }
         /// The arguments of a bound with the values of the projections in them, without lifetimes.
         fn meaning(s: *S, row: Row) !T {
@@ -922,12 +927,12 @@ pub fn Constraints(comptime Q: type) type {
             return out;
         }
         /// A projection has one value, so several bounds that give it one all name that one.
-        fn joined(s: *S, list: []const Row, def: Def, args: T, erased: T) !T {
+        fn joined(s: *S, list: []const Row, def: Def, args: T, erased: T, by: By) !T {
             var value_: ?T = null;
             const before = s.guess;
             defer s.guess = before;
             for (list) |row| {
-                if (row.def != def or row.erased != erased or s.ts.tag(row.pred) != .is_projection) continue;
+                if (!try s.fits(row, .is_projection, def, erased, by)) continue;
                 const p = s.ts.get(try s.landPred(try s.instantiate(row.pred, .fresh))).is_projection;
                 try s.equate(p.args, args);
                 if (value_) |known| try s.equate(p.term.term(), known) else value_ = p.term.term();
@@ -1235,7 +1240,7 @@ pub fn Constraints(comptime Q: type) type {
                     try s.equate(row.args, args);
                     return row.term.term();
                 },
-                .several => return s.joined(if (i == 0) s.env else try s.own(self), alias.def, args, erased),
+                .several => |by| return s.joined(if (i == 0) s.env else try s.own(self), alias.def, args, erased, by),
                 .nothing => {},
             };
             const tr = s.q.parent(alias.def) orelse return error.MissingProjectionParent;

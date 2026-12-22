@@ -1087,6 +1087,8 @@ test "rust.flow a bound that names a projection is a bound by its value" {
         .{ "fn f<T:G<V=T>+for<'a> M<&'a <T as G>::V>>(t:&T){t.m(t)}" ++ m, 0 },
         .{ "fn f<T:'static+G<V=T>+M<&'static <T as G>::V>>(t:&'static T){t.m(t)}" ++ m, 0 },
         .{ "fn f<'b,T:'static+G<V=T>+M<&'static <T as G>::V>>(t:&'b T){t.m(t)}" ++ m, 1 },
+        // Two such bounds that differ in words give one value.
+        .{ "fn f<E:Ud>(t:&E::X)->&'static u8{val::<E::X,E::B>(t)} trait Ua<A>{type O;} trait Ub:Ua<Self::N,O=&'static u8>{type N;} trait Uc:Ub<N=Self::A>+Ua<Self::A,O=&'static u8>{type A;} trait Ud{type X:Uc<A=Self::B>;type B;} fn val<T:Ua<A>,A>(t:&T)->T::O{loop{}}", 0 },
     });
 }
 
