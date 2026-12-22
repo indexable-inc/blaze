@@ -92,8 +92,11 @@ fn Checker(comptime Q: type) type {
                     const t = try fold.eraseFree(c.ts, try q.typeOf(d));
                     try c.type_(t);
                     // A trait may leave the value, and with it the size, to its impls.
+                    // Another language declares and shares a foreign static, and its type may be foreign as well.
+                    const foreign = if (q.parent(d)) |owner| q.kind(owner) == .foreign_mod else false;
+                    if (foreign and c.ts.tag(t) == .foreign) return;
                     if (q.kind(d) != .assoc_const or q.node(d).item_const.value != .none) try c.require(.sized, t);
-                    if (q.node(d) == .item_static) if (!q.node(d).item_static.flags.is_mut and !hasAttribute(q, d, "thread_local")) try c.require(.sync, t);
+                    if (!foreign and q.node(d) == .item_static) if (!q.node(d).item_static.flags.is_mut and !hasAttribute(q, d, "thread_local")) try c.require(.sync, t);
                 },
                 else => unreachable,
             }
