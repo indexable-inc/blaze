@@ -238,6 +238,27 @@ test "rust.flow parameters copy through supertraits" {
         .{ " fn f<T:N>(x:&T::V)->T::V {*x} trait N{type V:M;} trait M:C{}", 0 },
         .{ " fn f<T:N<V=u8>>(x:&T::V)->u8 {*x} trait N{type V;}", 0 },
         .{ " fn f<T:N>(x:&R<T>)->R<T> {*x} trait N:C{} struct R<T>(T); impl<T:C> C for R<T>{}", 0 },
+        .{ " fn f<T:N>(x:&O<T::V>)->O<T::V> {*x} trait N{type V:C;} enum O<T>{A(T),B} impl<T:C> C for O<T>{}", 0 },
+        .{ " fn f<T:N>(x:&O<T::V>)->O<T::V> {*x} trait N{type V;} enum O<T>{A(T),B} impl<T:C> C for O<T>{}", 507 },
+        .{ " fn f<T:N>(x:O<T::V>)->(O<T::V>,O<T::V>) {(x,x)} trait N{type V;} enum O<T>{A(T),B}", 382 },
+        .{ " fn f<T:N>(mut i:T)->i32 {match i.next() {O::A(_)=>1,O::B=>0}} trait N{type V; fn next(&mut self)->O<Self::V>;} enum O<T>{A(T),B}", 0 },
+        .{ " trait N:S{type V; fn f(mut self)->O<Self::V>{let x=self.next(); x} fn next(&mut self)->O<Self::V>;} enum O<T>{A(T),B}", 0 },
+    });
+}
+
+test "rust.flow a scrutinee is a place that only a binding moves from" {
+    try sources(false, [_]struct { []const u8, u16 }{
+        .{ "fn f<T>(x:&O<T>)->bool {match *x {O::A(_)=>true,O::B=>false}} enum O<T>{A(T),B}", 0 },
+        .{ "fn f<T>(x:&O<T>)->O<&T> {match *x {O::A(ref y)=>O::A(y),O::B=>O::B}} enum O<T>{A(T),B}", 0 },
+        .{ "fn f<T>(x:&mut O<T>)->O<&mut T> {match *x {O::A(ref mut y)=>O::A(y),O::B=>O::B}} enum O<T>{A(T),B}", 0 },
+        .{ "fn f<T>(x:&O<T>)->bool {if let O::A(_)=*x {true} else {false}} enum O<T>{A(T),B}", 0 },
+        .{ "fn f<T>(x:&O<T>)->O<T> {match *x {O::A(y)=>O::A(y),O::B=>O::B}} enum O<T>{A(T),B}", 507 },
+        .{ "fn f<T>(x:&(T,i32))->i32 {let (_,n)=*x; n}", 0 },
+        .{ "fn f<T>(x:&(T,i32))->T {let (t,_)=*x; t}", 507 },
+        .{ "fn f<T>(x:&[O<T>],i:usize)->bool {match x[i] {O::A(_)=>true,O::B=>false}} enum O<T>{A(T),B}", 0 },
+        .{ "fn f(x:&[i32])->i32 {match *x {[a,..]=>a,_=>0}}", 0 },
+        .{ "fn f<T>(x:O<T>,n:i32)->i32 {match x {O::A(_) if n==1=>1,O::A(ref y) if n==2=>{y;2},_=>0}} enum O<T>{A(T),B}", 0 },
+        .{ "fn f<T>(x:T)->T {match x {y=>y}}", 0 },
     });
 }
 
@@ -293,6 +314,13 @@ test "rust.flow loans through calls, aggregates and stores" {
         .{ "fn f() {at(keep);} fn at(p:fn(&i32)){let x=1; p(&x)} fn keep(_:&i32){}", 0 },
         .{ "fn f(x:&dyn P) {x.put();} trait P{} impl<'a> dyn P+'a{fn put(&self){}}", 0 },
         .{ "fn f(x:&i32)->i32 {let u=U{b:x}; unsafe{*u.b}} union U<'a>{a:u32,b:&'a i32}", 0 },
+        .{ "fn f<'a>(x:&'a i32) {let y:V<'a>=V{x}; y;} struct V<'a>{x:&'a i32}", 0 },
+        .{ "fn f<T:Show>(x:&T) {let g:fn(&T,&mut W<'_>)=<T as Show>::show; let mut n=0; g(x,&mut W{n:&mut n});} trait Show{fn show(&self,w:&mut W<'_>);} struct W<'a>{n:&'a mut i32}", 0 },
+        .{ "fn f<'a>(x:&'a i32) {let y:V<'a>=V{x}; let c=|z:i32| z; c(1); y;} struct V<'a>{x:&'a i32}", 0 },
+        .{ "fn f(x:i32) {let y:&&i32=&&x; y;}", 0 },
+        .{ "fn f<'a,'b>(x:&'a V<'b>)->i32 {let c=move|| *x.x; c()} struct V<'a>{x:&'a i32}", 0 },
+        .{ "fn f(w:&mut W<'_>) {keep(w.b)} struct W<'b>{b:&'b mut (dyn P+'b)} trait P{} fn keep(_:&mut dyn P){}", 0 },
+        .{ "fn f<'a>(x:*mut (dyn P+'a))->*const (dyn P+'a) {x as _} trait P{}", 0 },
         .{ "fn f(x:&(dyn P+'static)) {x.put();} trait P{} impl dyn P{fn put(&self){}}", 0 },
     });
     try sources(false, [_]struct { enum { refused }, []const u8, u16 }{
@@ -300,6 +328,15 @@ test "rust.flow loans through calls, aggregates and stores" {
         .{ .refused, "fn f(mut x:i32)->i32 {let u=U{b:&x}; x=2; unsafe{*u.b}} union U<'a>{a:u32,b:&'a i32}", 506 },
         .{ .refused, "fn f(e:E)->i32 {if let E::A(x)=e {x;} if let E::A(_)=e {1} else {0}} struct M; enum E{A(M),B(M)}", 382 },
         .{ .refused, "fn f(e:E) {if let E::A(x)=e {x;} e;} struct M; enum E{A(M),B(M)}", 382 },
+        .{ .refused, "fn f<'a,'b>(x:&'a i32,y:&'b i32)->&'a i32 {let c=move|| {x; y}; c()}", 1 },
+        .{ .refused, "fn f<'a>(r:&mut &'a i32,y:i32) {let mut c=|| {*r=&y;}; c()}", 597 },
+        .{ .refused, "fn f<'a,'b>(x:&'a mut (dyn P+'b))->&'a mut (dyn P+'static) {x} trait P{}", 1 },
+        .{ .refused, "fn f<'a,'b>(x:&'a mut &'b mut (dyn P+'static))->&'a mut &'b mut (dyn P+'b) {x} trait P{}", 1 },
+        .{ .refused, "fn f<'a>(x:*mut (dyn P+'a))->*const (dyn P+'static) {x as _} trait P{}", 1 },
+        .{ .refused, "fn f(x:i32) {let y:V<'static>=V{x:&x}; y;} struct V<'a>{x:&'a i32}", 597 },
+        .{ .refused, "fn f<'a,'b>(x:&'a i32,_:&'b i32) {let y:V<'b>=V{x}; y;} struct V<'a>{x:&'a i32}", 1 },
+        .{ .refused, "fn f(x:i32) {let y:&&'static i32=&&x; y;}", 597 },
+        .{ .refused, "fn f(x:i32) {let c=|z:i32| {let y:V<'static>=V{x:&z}; y;}; c(x);} struct V<'a>{x:&'a i32}", 597 },
         .{ .refused, "fn f(mut x:i32)->i32 {let v=V{x:&x}; x=2; *v.x} struct V<'a>{x:&'a i32}", 506 },
         .{ .refused, "fn f(mut x:i32,y:i32)->i32 {let mut r=&y; set(&mut r,&x); x=2; *r} fn set<'a>(r:&mut &'a i32,x:&'a i32){*r=x;}", 506 },
         .{ .refused, "fn f<'a>(mut r:&'a i32,y:i32)->&'a i32 {set(&mut r,&y); r} fn set<'a>(r:&mut &'a i32,x:&'a i32){*r=x;}", 597 },
