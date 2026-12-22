@@ -169,14 +169,14 @@ fn applyTo(s: anytype, e: h.Expr, from: g.Place, d: g.Place, steps: []const type
             },
             .never_to_any => return error.GapNeverAdjustment,
             .deref => unreachable,
-            inline .reify_fn, .unsafe_fn, .closure_fn, .unsize, .mut_to_const_ptr, .array_to_ptr, .witness => |_, k| {
+            inline .reify_fn, .unsafe_fn, .closure_fn, .unsize, .mut_to_const_ptr, .witness => |_, k| {
                 const cast_kind: g.CastKind = switch (k) {
                     .reify_fn => .reify_fn,
                     .unsafe_fn => .unsafe_fn,
                     .closure_fn => .closure_fn,
                     .unsize => .unsize,
                     .witness => .witness,
-                    .mut_to_const_ptr, .array_to_ptr => .ptr_to_ptr,
+                    .mut_to_const_ptr => .ptr_to_ptr,
                     else => unreachable,
                 };
                 try s.assign(dst, .{ .cast = .{ .kind = cast_kind, .value = try s.read(t, p), .ty = adj.target } }, o);
@@ -344,6 +344,8 @@ pub const Annotations = struct {
     types: @import("std").ArrayList(ty.Ty) = .empty,
     /// A binding of the whole value has the type on its local; any other pattern on the value that it takes apart.
     patterns: IdMap(h.Pat, u32) = .empty,
+    /// The type of what a constructor pattern takes apart.
+    constructors: IdMap(h.Pat, u32) = .empty,
     casts: IdMap(h.Expr, u32) = .empty,
     written: @import("std").ArrayList(g.Written) = .empty,
     items: IdMap(h.Expr, g.WrittenRange) = .empty,
@@ -353,6 +355,10 @@ pub const Annotations = struct {
             switch (ann.on) {
                 .pat => |p| {
                     try self.patterns.put(s.a, p, @intCast(self.types.items.len));
+                    try self.types.append(s.a, ann.ty);
+                },
+                .constructor => |p| {
+                    try self.constructors.put(s.a, p, @intCast(self.types.items.len));
                     try self.types.append(s.a, ann.ty);
                 },
                 .expr => |e| {

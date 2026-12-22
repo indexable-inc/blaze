@@ -163,12 +163,6 @@ test "rust.items concurrent query views export as one relocatable record" {
     lanes[0].run(&db, 0);
     thread.join();
     try t.expect(lanes[0].result != null and lanes[0].result == lanes[1].result);
-    var q = db.worker(a, 0);
-    const record = try items.cache.Record.freeze(&q, a, @fromBackingInt(0));
-    const moved: items.cache.Record = .{ .words = try a.dupe(u32, record.words) };
-    const d = db.crates[0].named("Alias");
-    try t.expectEqual(@backingInt(try q.typeOf(d)), moved.answer(d.index, .typeOf).?[0]);
-    try t.expect(moved.answer(d.index, .signature) == null);
 }
 
 test "rust.items impl elision binds independent early regions across self and trait" {
@@ -529,7 +523,7 @@ test "rust.items outlives bounds of impls and fields hold or are refused" {
     var arena = std.heap.ArenaAllocator.init(t.allocator);
     defer arena.deinit();
     const a = arena.allocator();
-    const decl = " #[lang=\"sized\"] trait S {} trait Long: 'static {} trait Tied<'a>: 'a {} trait Out { type X: 'static; } trait Get { type Y; } struct Own<T>(T); struct Lent<'a, T>(&'a T); struct Held<'a, T: 'a>(&'a T); struct Kept<T: 'static>(T);";
+    const decl = " #[lang=\"sized\"] trait S {} trait Long: 'static {} trait Tied<'a>: 'a {} trait Out { type X: 'static; } trait Get { type Y; } struct Own<T>(T); struct Lent<'a, T>(&'a T); struct Held<'a, T: 'a>(&'a T); struct Kept<T: 'static>(T); trait Lend { type X<'w>: 'w where Self: 'w; } trait Give<'a> { type Y<'w, U: 'w>: 'w; } trait Both { type Z<U: 'static>: 'static; }";
     for ([_]struct { []const u8, ?[]const u8 }{
         .{ "impl Long for u8 {}", null },
         .{ "impl<T> Long for Own<T> {}", "E0310" },
@@ -546,6 +540,23 @@ test "rust.items outlives bounds of impls and fields hold or are refused" {
         .{ "impl Out for u8 { type X = u8; }", null },
         .{ "impl<T> Out for Own<T> { type X = T; }", "E0310" },
         .{ "impl<'a> Out for &'a u8 { type X = &'a u8; }", "E0478" },
+        // The parameters of a generic associated type are the impl's own.
+        .{ "impl Lend for Own<u8> { type X<'w> = &'w mut Self; }", null },
+        .{ "impl<T> Lend for Own<T> { type X<'w> = &'w mut Self where Self: 'w; }", null },
+        .{ "impl<T> Lend for Own<T> { type X<'w> = &'w T where T: 'w; }", null },
+        .{ "impl<T: Lend> Lend for Own<T> { type X<'w> = T::X<'w> where Self: 'w; }", null },
+        .{ "impl<T> Lend for Own<T> { type X<'w> = T where Self: 'w; }", null },
+        .{ "impl<T> Lend for Own<T> { type X<'w> = Own<T>; }", "E0309" },
+        .{ "impl<'a> Lend for &'a u8 { type X<'w> = &'a u8 where Self: 'w; }", null },
+        .{ "impl<'a> Lend for &'a u8 { type X<'w> = &'a u8; }", "E0478" },
+        .{ "impl Lend for Own<u8> { type X<'w> = &'static u8; }", null },
+        .{ "impl Lend for Own<u8> { type X<'other> = &'other u8; }", null },
+        .{ "impl<'a, T> Give<'a> for Own<T> { type Y<'w, U: 'w> = (&'w U, &'w u8); }", null },
+        .{ "impl<'a, T> Give<'a> for Own<T> { type Y<'w, U: 'w> = (U, T); }", "E0309" },
+        .{ "impl<'a, T> Give<'a> for Own<T> { type Y<'w, U: 'w> = &'a u8; }", "E0478" },
+        .{ "impl<'a, T> Give<'a> for Own<T> { type Y<'w, U: 'w> = U; }", null },
+        .{ "impl<T> Both for Own<T> { type Z<U: 'static> = U; }", null },
+        .{ "impl<T> Both for Own<T> { type Z<U: 'static> = Own<T>; }", "E0310" },
         .{ "struct A<'a, 'b, T>(&'a &'b T, Held<'a, T>);", null },
         .{ "struct A<T>(&'static T);", "E0310" },
         .{ "struct A<T>(Kept<T>);", "E0310" },

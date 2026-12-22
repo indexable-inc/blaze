@@ -42,9 +42,13 @@ pub fn signature(q: anytype, d: Def) Error!query.Signature {
         .expr_closure => |f| {
             c.regions = f.binder.len;
             c.binder = f.binder;
-            if (f.ret == .none) return (try q.callable(d)).signature;
+            // What the source leaves out, the body around the closure infers.
             const tr = &q.source(d).tree;
-            for (try q.active(d, f.params)) |n| if (tr.as(.param, n).ty == .none) return (try q.callable(d)).signature;
+            if (f.ret == .none or tr.inferred(f.ret)) return (try q.callable(d)).signature;
+            for (try q.active(d, f.params)) |n| {
+                const written = tr.as(.param, n).ty;
+                if (written == .none or tr.inferred(written)) return (try q.callable(d)).signature;
+            }
             return function(q, d, &c, .{ .is_const = f.flags.is_const, .is_async = f.flags.is_async, .is_gen = f.flags.is_gen }, .empty, f.params, f.ret);
         },
         // An `async` or `gen` block. Its body says what it gives.
@@ -143,14 +147,7 @@ fn constructor(q: anytype, d: Def) Error!query.Signature {
     return .{ .regions = 0, .sig = try q.types.make(.{ .sig = .{ .tys = try q.types.list(args[0 .. count + 1]), .abi = .empty, .flags = .{} } }), .has_self = false, .constness = .const_ };
 }
 
-pub const Closure = struct {
-    def: Def,
-    value: query.Callable,
-    coroutine: ?query.Coroutine,
-    pub fn before(_: void, l: Closure, r: Closure) bool {
-        return l.def.raw() < r.def.raw();
-    }
-};
+pub const Closure = query.Closure;
 
 pub fn closures(q: anytype, owner: Def) Error![]const Closure {
     const above = q.db.above orelse return q.fail(owner, "body source unavailable");
@@ -187,15 +184,33 @@ pub fn coroutine(q: anytype, d: Def) Error!query.Coroutine {
     return (try closure(q, d)).coroutine orelse q.fail(d, "not a coroutine");
 }
 
-pub fn held(q: anytype, d: Def) Error!ty.List {
-    return q.gap(d, "coroutine state requires body inference");
+pub fn suspended(q: anytype, owner: Def) Error![]const query.Held {
+    const above = q.db.above orelse return q.fail(owner, "body source unavailable");
+    return above.held(q, owner);
 }
 
+pub fn held(q: anytype, d: Def) Error!ty.List {
+    const found = try record(q, d, try q.suspended(try maker(q, d)));
+    return switch (found.types) {
+        .known => |list| list,
+        .refused => |r| q.report(d, r.state, r.reason),
+    };
+}
+
+/// The value of an opaque type, in the parameters of its own. The body that defines it is checked for this.
 /// The record of a closure, or of the coroutine that an `async fn` makes, which is known by that function.
 fn closure(q: anytype, d: Def) Error!Closure {
+    return record(q, d, try q.closures(try maker(q, d)));
+}
+
+/// Whose body makes the closure.
+fn maker(q: anytype, d: Def) Error!Def {
     var owner = d;
     while (q.kind(owner) == .closure) owner = q.parent(owner) orelse return q.fail(d, "closure owner");
-    const list = try q.closures(owner);
+    return owner;
+}
+
+fn record(q: anytype, d: Def, list: anytype) Error!@typeInfo(@TypeOf(list)).pointer.child {
     var lo: usize = 0;
     var hi = list.len;
     while (lo < hi) {

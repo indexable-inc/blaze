@@ -125,13 +125,13 @@ pub fn judge(c: *Crate) !void {
 /// One call has one mark, however many tokens of its answer carry it.
 pub fn mark(c: *Crate, macro: Def) !ids.Context {
     if (c.contexts.items.len >= std.math.maxInt(u32)) return error.TooManyContexts;
-    try c.contexts.append(c.a, macro);
+    try c.contexts.append(c.a, .{ .macro = macro });
     return @fromBackingInt(@as(u32, @intCast(c.contexts.items.len)));
 }
 
 pub fn function(c: *Crate, macro: Def, at: Place, args: tree.Range) !Call {
     const v = c.view(at.buffer);
-    const input = try tt.macroInput(c.work, v, @backingInt(args.start), @backingInt(args.end));
+    const input = try tt.macroInput(c.work, v, @backingInt(args.start), @backingInt(args.end), .str);
     return .{
         .macro = macro,
         .kind = .function,
@@ -170,7 +170,7 @@ pub fn attribute(c: *Crate, macro: Def, item: Place, at: Place, places: []const 
         first += 1;
         if (v.tokens.tags[first - 1] != .eq) last -= 1;
     }
-    const args = try tt.macroInput(c.work, v, first, last);
+    const args = try tt.macroInput(c.work, v, first, last, .str);
     return .{
         .macro = macro,
         .kind = .attribute,
@@ -380,7 +380,7 @@ const Writer = struct {
         try w.rows.append(a, .{ .tag = .eof, .text = .empty, .origin = w.v.origin(end) });
         const s = w.rows.slice();
         const v = try tt.index(a, w.v.symbols, .{ .tags = s.items(.tag), .text = s.items(.text), .origin = s.items(.origin), .edition = w.v.tokens.edition }, w.buffer);
-        const input = try tt.macroInput(a, v, 0, n);
+        const input = try tt.macroInput(a, v, 0, n, .str);
         return .{ .view = input.view, .first = input.start, .last = input.end };
     }
 };
@@ -407,7 +407,7 @@ pub const Fake = struct {
         const f: *Fake = @ptrCast(@alignCast(context));
         f.batches += 1;
         for (calls, answers) |call, *answer| {
-            try std.testing.expectEqual(call.macro, c.contexts.items[@backingInt(call.context) - 1]);
+            try std.testing.expectEqual(call.macro, c.contexts.items[@backingInt(call.context) - 1].macro);
             var text: std.ArrayList(u8) = .empty;
             if (call.args) |x| for (x.first..x.last) |i| try text.print(f.a, "{s} ", .{x.view.word(@intCast(i))});
             if (call.args != null) try text.appendSlice(f.a, "=>");

@@ -7,11 +7,33 @@
 const std = @import("std");
 const Lock = @import("../../fast/sync.zig").Lock;
 const query = @import("query.zig");
+const ty = @import("ty.zig");
 const Def = @import("../ids.zig").Def;
 const A = std.mem.Allocator;
 const parking = std.Io.Threaded.global_single_threaded.io();
 
-pub const Topic = enum { generics, identity, param, predicates, superPredicates, itemBounds, typeOf, signature, callable, coroutine, held, revealed, adt, trait, impl, closures, scalar, unsizedTail, inert, objectSafe, checked, graph, graphInConst };
+pub const Topic = enum { generics, identity, param, predicates, superPredicates, itemBounds, typeOf, signature, callable, coroutine, suspended, revealed, adt, trait, impl, closures, scalar, unsizedTail, inert, objectSafe, checked, graph, graphInConst };
+/// What the table holds for each topic.
+pub fn Answer(comptime topic: Topic) type {
+    return switch (topic) {
+        .generics => query.Generics,
+        .identity => ty.List,
+        .param => ty.Term,
+        .predicates, .superPredicates, .itemBounds => []const ty.Pred,
+        .typeOf, .revealed => ty.Ty,
+        .signature => query.Signature,
+        .callable => query.Callable,
+        .coroutine => query.Coroutine,
+        .suspended => []const query.Held,
+        .adt => query.Adt,
+        .trait => query.Trait,
+        .impl => query.Impl,
+        .closures => []const query.Closure,
+        .scalar => query.Answer,
+        .unsizedTail, .inert, .objectSafe => bool,
+        .checked, .graph, .graphInConst => query.Stored,
+    };
+}
 pub const Step = struct { def: Def, topic: Topic };
 pub const Fault = struct { def: Def, state: @import("../state.zig").State, reason: []const u8, path: []const Step = &.{} };
 
@@ -38,6 +60,8 @@ pub const Table = struct {
     lock: Lock = .{},
     /// By lane, under `lock`.
     waiting: std.ArrayList(?Edge),
+    /// Checked bodies and graphs that were computed here, not mapped with an image.
+    bodies: std.atomic.Value(u32) = .init(0),
 
     const width = std.meta.fieldNames(Topic).len;
     const Slot = struct { state: *State, view: **const anyopaque };
@@ -60,6 +84,34 @@ pub const Table = struct {
         if (lane >= parked - first_owner) return error.OutOfMemory;
         try t.waiting.append(t.a, null);
         return lane;
+    }
+
+    /// For `store/heap_image.zig`. No question runs meanwhile.
+    pub fn imaged(t: *const Table, w: anytype, at: usize) @TypeOf(w.*).Error!void {
+        try w.allocator(at + @offsetOf(Table, "a"));
+        const views = try w.room(t.views.len * @sizeOf(usize), @alignOf(usize));
+        const states = try w.place(State, t.states);
+        for (0..t.states.len / width) |row| inline for (comptime std.enums.values(Topic)) |topic| {
+            const i = row * width + @backingInt(topic);
+            const T = Answer(topic);
+            const state = t.states[i].load(.monotonic);
+            const to: ?usize = switch (state) {
+                vacant => null,
+                ready => try w.place(T, @as([*]const T, @ptrCast(@alignCast(t.views[i])))[0..1]),
+                noisy => blk: {
+                    const pair: *const Noisy(T) = @alignCast(@fieldParentPtr("value", @as(*const T, @ptrCast(@alignCast(t.views[i])))));
+                    break :blk try w.place(Noisy(T), pair[0..1]) + @offsetOf(Noisy(T), "value");
+                },
+                reported, cycle => try w.place([]const Fault, @as([*]const []const Fault, @ptrCast(@alignCast(t.views[i])))[0..1]),
+                else => unreachable,
+            };
+            if (to) |x| w.point(views + i * @sizeOf(usize), x);
+        };
+        w.view(Table, at).lock = .{};
+        w.view(Table, at).waiting = .empty;
+        w.view(Table, at).bodies = .init(0);
+        w.point(at + @offsetOf(Table, "states"), states);
+        w.point(at + @offsetOf(Table, "views"), views);
     }
 
     fn slot(t: *Table, index: usize, topic: Topic) Slot {
@@ -126,8 +178,9 @@ fn Noisy(comptime T: type) type {
     return struct { value: T, causes: []const Fault };
 }
 
-pub fn ask(q: anytype, d: Def, comptime topic: Topic, comptime T: type, comptime compute: anytype) query.Error!*const T {
-    if (q.db.base) |base| if (d.crate < base.crates.len) return below(q, base, d, topic, T, compute);
+pub fn ask(q: anytype, d: Def, comptime topic: Topic, comptime compute: anytype) query.Error!*const Answer(topic) {
+    const T = Answer(topic);
+    if (q.db.base) |base| if (d.crate < base.crates.len) return below(q, base, d, topic, compute);
     if (d.crate >= q.db.crates.len) {
         // That crate has no row here to report it at.
         return q.fail(if (q.stack.items.len != 0) q.stack.items[q.stack.items.len - 1].def else .{ .crate = @intCast(@backingInt(q.current)), .index = 0 }, "the library asks about a crate above it");
@@ -179,6 +232,7 @@ pub fn ask(q: anytype, d: Def, comptime topic: Topic, comptime T: type, comptime
                 };
                 view.* = value;
                 slot.view.* = @ptrCast(view);
+                if (T == query.Stored and value.final) _ = table.bodies.fetchAdd(1, .monotonic);
                 publish(state, if (T == query.Stored and !value.final) vacant else if (list.len == 0) ready else noisy);
                 return view;
             },
@@ -202,7 +256,8 @@ fn refusal(slot: Table.Slot) []const Fault {
 
 /// What a program asks about the library `base`. The answer is the library's own, and its faults are
 /// reported to the program as if it had computed the answer: each one once.
-fn below(q: anytype, base: anytype, d: Def, comptime topic: Topic, comptime T: type, comptime compute: anytype) query.Error!*const T {
+fn below(q: anytype, base: anytype, d: Def, comptime topic: Topic, comptime compute: anytype) query.Error!*const Answer(topic) {
+    const T = Answer(topic);
     const slot = base.memo.slot(base.position(d), topic);
     var asked: ?query.Error!*const T = null;
     while (true) {
@@ -232,7 +287,7 @@ fn below(q: anytype, base: anytype, d: Def, comptime topic: Topic, comptime T: t
         w.current = d.owner();
         w.faults.clearRetainingCapacity();
         w.trail.clearRetainingCapacity();
-        asked = ask(w, d, topic, T, compute);
+        asked = ask(w, d, topic, compute);
         if (asked.?) |_| {} else |err| if (err == error.OutOfMemory) return err;
     }
 }
@@ -268,93 +323,3 @@ test "rust.items wait graph reconstructs nested stacks and ignores completed own
     try t.expect(memo.waiting.items[1] == null);
     try t.expectEqual(1, y.faults.items.len);
 }
-
-// The API returns borrowed views. Persist only words and offsets. Term and
-// symbol ids refer to the session's shared interners. The impl index is derived.
-pub const Record = struct {
-    words: []const u32,
-    const width = std.meta.fieldNames(Topic).len;
-    pub fn answer(r: Record, index: usize, topic: Topic) ?[]const u32 {
-        const slot = index * width + @as(usize, @backingInt(topic));
-        const start = r.words[slot];
-        const end = r.words[slot + 1];
-        return if (start == end) null else r.words[start..end];
-    }
-
-    const Writer = struct {
-        a: A,
-        words: std.ArrayList(u32) = .empty,
-        fn put(w: *Writer, v: u32) A.Error!void {
-            try w.words.append(w.a, v);
-        }
-        fn encode(w: *Writer, x: anytype) A.Error!void {
-            const T = @TypeOf(x);
-            if (T == Def) return w.put(x.raw());
-            if (T == @import("ty.zig").Arg) return w.put(@bitCast(x));
-            switch (@typeInfo(T)) {
-                .void => {},
-                .bool => try w.put(@intFromBool(x)),
-                .int => try w.put(x),
-                .@"enum" => try w.put(@backingInt(x)),
-                .optional => {
-                    try w.put(@intFromBool(x != null));
-                    if (x) |v| try w.encode(v);
-                },
-                .pointer => |info| {
-                    if (info.size != .slice) @compileError("item pointer needs an id");
-                    try w.put(@intCast(x.len));
-                    for (x) |elem| try w.encode(elem);
-                },
-                .@"struct" => inline for (comptime std.meta.fieldNames(T)) |field| {
-                    try w.encode(@field(x, field));
-                },
-                .@"union" => switch (x) {
-                    inline else => |payload, tag| {
-                        try w.encode(tag);
-                        try w.encode(payload);
-                    },
-                },
-                else => @compileError("unhandled item field " ++ @typeName(T)),
-            }
-        }
-    };
-
-    // Call after the crate's workers join. Never persist an incomplete answer.
-    pub fn freeze(q: anytype, a: A, crate: @import("../ids.zig").Crate) !Record {
-        const i = @backingInt(crate);
-        // The library's answers are its own database's to write.
-        if (q.db.base) |b| if (i < b.crates.len) return error.IncompleteRecord;
-        const base = q.db.offsets[i];
-        const end = if (i + 1 < q.db.offsets.len) q.db.offsets[i + 1] else q.db.definitions.len;
-        const size = (end - base) * width;
-        var w: Writer = .{ .a = a };
-        errdefer w.words.deinit(a);
-        try w.words.resize(a, size + 1);
-        for (q.db.definitions[base..end], 0..) |d, j| {
-            inline for (comptime std.meta.fieldNames(Topic), 0..) |name, k| {
-                const pos = j * width + k;
-                w.words.items[pos] = std.math.cast(u32, w.words.items.len) orelse return error.RecordTooLarge;
-                // Bodies hold memory that a record of words cannot name.
-                if (comptime for ([_][]const u8{ "scalar", "checked", "graph", "graphInConst" }) |x| {
-                    if (std.mem.eql(u8, name, x)) break true;
-                } else false) continue;
-                const state = q.db.memo.slot(q.db.position(d), @fromBackingInt(k)).state.load(.acquire);
-                if (state != vacant) {
-                    if (state != ready and state != noisy) return error.IncompleteRecord;
-                    const value = try @field(@TypeOf(q.*), name)(q, d);
-                    if (@TypeOf(value) == *const query.Generics) {
-                        try w.encode(if (value.parent == null) Def.none else q.parent(d).?);
-                        try w.encode(value.start);
-                        try w.encode(value.own);
-                        try w.encode(value.has_self);
-                        try w.encode(value.late_regions);
-                    } else if (@TypeOf(value) == *const query.Adt or @TypeOf(value) == *const query.Trait or @TypeOf(value) == *const query.Impl) {
-                        try w.encode(value.*);
-                    } else try w.encode(value);
-                }
-            }
-        }
-        w.words.items[size] = std.math.cast(u32, w.words.items.len) orelse return error.RecordTooLarge;
-        return .{ .words = try w.words.toOwnedSlice(a) };
-    }
-};

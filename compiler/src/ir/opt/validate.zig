@@ -199,7 +199,7 @@ pub fn validateFuncWithScratch(scratch: Allocator, func: *const Function, module
                         if (reachable) {
                             try uses.check(i, b_idx, lhss[i]);
                             if (func.ret_type.isPair()) {
-                                if (!func.pairSlot(lhss[i])) return error.TypeMismatch;
+                                if (!func.pairSlot(lhss[i], func.ret_type)) return error.TypeMismatch;
                             } else if (tys[lhss[i]] != func.ret_type and !(tys[lhss[i]].isIntOrPtr() and func.ret_type.isIntOrPtr())) return error.TypeMismatch;
                         }
                     }
@@ -327,7 +327,7 @@ pub fn validateFuncWithScratch(scratch: Allocator, func: *const Function, module
                     const callee = auxs[i];
                     if (@as(usize, start) + argc > func.call_args.items.len) return error.OperandOutOfBounds;
                     const pair = ty.isPair();
-                    if (pair and (argc == 0 or !func.pairSlot(func.call_args.items[start]))) return error.TypeMismatch;
+                    if (pair and (argc == 0 or !func.pairSlot(func.call_args.items[start], ty))) return error.TypeMismatch;
                     if (reachable and !quadsWhole(tys, func.call_args.items[start .. start + argc])) return error.TypeMismatch;
                     if (op == .call_indirect) {
                         if (argc > ssa.MAX_PARAMS) return error.CallArgCountMismatch;

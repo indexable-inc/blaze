@@ -21,7 +21,7 @@ const A = std.mem.Allocator;
 const S = []const u8;
 
 /// A package with every body checked.
-const Loaded = struct { dir: S, name: S, alone: bool, package: project.Package, db: *session.Database, report: checker.Report, times: Times };
+const Loaded = struct { dir: S, name: S, alone: bool, package: project.Package, db: *session.Database, report: checker.Report, times: Times, library: ?*Library };
 
 /// Nanoseconds from the source to a program on disk, one stage after the other.
 pub const Times = struct {
@@ -47,7 +47,7 @@ fn threads() !u32 {
     return n;
 }
 
-fn load(a: A, io: Io, given: S, target: Target, workers: *pool.WorkPool, w: *Io.Writer) !Loaded {
+fn load(a: A, io: Io, shared: ?*const Library, given: S, target: Target, workers: *pool.WorkPool, w: *Io.Writer) !Loaded {
     const backing = std.heap.smp_allocator;
     const start = now();
     const real = try Io.Dir.cwd().realPathFileAlloc(io, given, a);
@@ -57,10 +57,16 @@ fn load(a: A, io: Io, given: S, target: Target, workers: *pool.WorkPool, w: *Io.
     errdefer if (cache.last_missing) |name| w.print("not found among the fetched sources: {s}\n", .{name}) catch {};
     const options: @import("../rust/package/mod.zig").Options = .{ .host = checked.triple(), .target = target.triple() };
     // Tests write packages that need no library.
-    const lib: ?Library = if (builtin.is_test) null else try Library.load(a, backing, io, options, workers);
+    const lib: ?*Library = if (builtin.is_test or shared != null) null else blk: {
+        const l = try a.create(Library);
+        l.* = try Library.load(a, backing, io, options, workers);
+        if (l.refused) |err| try w.print("the library is read again, because its image is refused: {t}\n", .{err});
+        break :blk l;
+    };
+    errdefer if (lib) |l| keep(l, w);
     var replay: ?Replay = if (builtin.is_test) null else try Replay.open(a, io, try files.corpus(a));
     defer if (replay) |*r| r.close();
-    var p = try project.Package.open(a, if (lib) |*l| l else null, &cache, if (replay) |*r| r else null, .{ .dir = dir, .file = file, .goal = .targets, .graph = options, .pool = workers });
+    var p = try project.Package.open(a, shared orelse lib, &cache, if (replay) |*r| r else null, .{ .dir = dir, .file = file, .goal = .targets, .graph = options, .pool = workers });
     const db = try a.create(session.Database);
     db.* = try p.front.queries(@intCast(workers.threadCount()));
     const built = now();
@@ -74,8 +80,14 @@ fn load(a: A, io: Io, given: S, target: Target, workers: *pool.WorkPool, w: *Io.
         .package = p,
         .db = db,
         .report = found,
+        .library = lib,
         .times = .{ .read = built - start, .check = whole, .borrow = @intFromFloat(share * @as(f64, @floatFromInt(whole))) },
     };
+}
+
+/// Leaves the next build what this one found out about the library. The build is done, so a failure only costs time.
+fn keep(l: *Library, w: *Io.Writer) void {
+    if (l.keep(std.heap.smp_allocator)) |_| {} else |err| w.print("the image of the library is not written: {t}\n", .{err}) catch {};
 }
 
 /// What `check` checks for. A system without native programs has the answers of Apple silicon, like the ladder.
@@ -88,11 +100,13 @@ pub fn check(io: Io, dir: S, w: *Io.Writer) !u8 {
     const a = arena.allocator();
     const lease = try pool.acquirePool(io, try threads());
     defer lease.release();
-    const l = load(a, io, dir, checked, lease.pool, w) catch |err| {
+    const l = load(a, io, null, dir, checked, lease.pool, w) catch |err| {
         try w.print("not checked: {s}: {t}\n", .{ dir, err });
         return 2;
     };
+    defer if (l.library) |x| keep(x, w);
     try report.write(a, w, l.dir, l.name, l.report);
+    try w.flush();
     return l.report.status();
 }
 
@@ -137,8 +151,10 @@ pub fn build(io: Io, o: BuildOptions, w: *Io.Writer) !u8 {
     const a = arena.allocator();
     const lease = try pool.acquirePool(io, try threads());
     defer lease.release();
-    const made = try make(a, io, try store(o), o, lease.pool, w);
+    const made = try make(a, io, try store(o), null, o, lease.pool, w);
+    defer if (made.library) |l| keep(l, w);
     for (made.programs) |file| try w.print("built {s}\n", .{file});
+    try w.flush();
     return made.status;
 }
 
@@ -152,8 +168,10 @@ pub fn run(io: Io, o: BuildOptions, args: []const S, w: *Io.Writer) !u8 {
     const made = blk: {
         const lease = try pool.acquirePool(io, try threads());
         defer lease.release();
-        break :blk try make(a, io, try store(o), o, lease.pool, w);
+        break :blk try make(a, io, try store(o), null, o, lease.pool, w);
     };
+    // The program does not wait for this.
+    defer if (made.library) |l| keep(l, w);
     if (made.status != 0) return made.status;
     if (made.programs.len != 1) {
         try w.writeAll("the package has several programs: add --bin NAME\n");
@@ -164,22 +182,38 @@ pub fn run(io: Io, o: BuildOptions, args: []const S, w: *Io.Writer) !u8 {
     return confined.run(a, io, if (made.alone) null else made.dir, made.programs[0], args);
 }
 
-pub const Made = struct { status: u8, dir: S = "", alone: bool = false, programs: []const S = &.{}, plan: ?session.Session.Plan = null, times: Times = .{} };
+pub const Made = struct {
+    status: u8,
+    dir: S = "",
+    alone: bool = false,
+    programs: []const S = &.{},
+    plan: ?session.Session.Plan = null,
+    times: Times = .{},
+    library: ?*Library = null,
+
+    /// `programs` stay. The next build of this process needs this.
+    pub fn close(m: Made, w: *Io.Writer) void {
+        const l = m.library orelse return;
+        keep(l, w);
+        l.close();
+    }
+};
 
 /// Tests keep machine code beside their own package.
 fn store(o: BuildOptions) !S {
     return if (builtin.is_test) (if (std.mem.endsWith(u8, o.dir, ".rs")) std.fs.path.dirname(o.dir).? else o.dir) else userHome();
 }
 
-/// `home` holds the machine code of earlier builds.
-pub fn make(a: A, io: Io, home: S, o: BuildOptions, workers: *pool.WorkPool, w: *Io.Writer) !Made {
+/// `home` holds the machine code of earlier builds. Without `lib`, for this machine, it loads the library.
+pub fn make(a: A, io: Io, home: S, lib: ?*const Library, o: BuildOptions, workers: *pool.WorkPool, w: *Io.Writer) !Made {
     const target = o.target orelse Target.host orelse return error.GapNativeTarget;
-    const l = load(a, io, o.dir, target, workers, w) catch |err| {
+    const l = load(a, io, lib, o.dir, target, workers, w) catch |err| {
         try w.print("not built: {s}: {t}\n", .{ o.dir, err });
         return .{ .status = 2 };
     };
+    errdefer if (l.library) |x| keep(x, w);
     try report.write(a, w, l.dir, l.name, l.report);
-    if (l.report.status() != 0) return .{ .status = l.report.status() };
+    if (l.report.status() != 0) return .{ .status = l.report.status(), .library = l.library };
     var bins: std.ArrayList(usize) = .empty;
     for (l.package.plan.units, 0..) |u, i| {
         if (u.target.kind != .bin or u.harness) continue;
@@ -188,11 +222,11 @@ pub fn make(a: A, io: Io, home: S, o: BuildOptions, workers: *pool.WorkPool, w: 
     }
     if (bins.items.len == 0) {
         if (o.bin) |name| try w.print("there is no program `{s}` in {s}\n", .{ name, l.dir }) else try w.print("{s} has no program to build\n", .{l.dir});
-        return .{ .status = 1 };
+        return .{ .status = 1, .library = l.library };
     }
     if (o.output != null and bins.items.len != 1) {
         try w.writeAll("-o names one program, but the package has several: add --bin NAME\n");
-        return .{ .status = 1 };
+        return .{ .status = 1, .library = l.library };
     }
     var made: std.ArrayList(S) = .empty;
     var times = l.times;
@@ -215,7 +249,7 @@ pub fn make(a: A, io: Io, home: S, o: BuildOptions, workers: *pool.WorkPool, w: 
         times.write += now() - start;
         try made.append(a, out);
     }
-    return .{ .status = status, .dir = l.dir, .alone = l.alone, .programs = made.items, .plan = l.package.plan, .times = times };
+    return .{ .status = status, .dir = l.dir, .alone = l.alone, .programs = made.items, .plan = l.package.plan, .times = times, .library = l.library };
 }
 
 /// Its store keeps the machine code of functions from one build to the next.
@@ -351,6 +385,7 @@ test "rust.check a single file is a program" {
     try tmp.dir.writeFile(t.io, .{ .sub_path = "Cargo.toml", .data = "not a manifest" });
     for ([_]struct { S, S, u8, S }{
         .{ "one-file.rs", "mod part; fn main() { part::f(); }", 0, "" },
+        .{ "target.rs", "#[cfg(not(any(panic = \"abort\", panic = \"unwind\")))] const NONE: u8 = \"\"; fn main() {}", 0, "" },
         .{ "wrong.rs", "fn main() { let x: bool = 1u8; }", 1, " --> wrong.rs:1:27\n" },
         .{ "a.b.rs", "fn main() {}", 2, "FileNameIsNoCrateName" },
     }) |case| {

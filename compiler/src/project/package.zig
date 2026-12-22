@@ -46,14 +46,18 @@ pub const Package = struct {
     pub fn open(a: A, lib: ?*const Library, cache: *graph.Cache, replay: ?*Replay, o: Options) !Package {
         const start = now();
         const meter = Meter.start(.thread);
-        const units = if (o.file) |name| try a.dupe(Unit, &.{try alone(a, o.dir, name)}) else try graph.plan(a, cache, o.dir, o.graph);
+        const units = if (o.file) |name| try a.dupe(Unit, &.{try alone(a, o.dir, name, o.graph.target)}) else try graph.plan(a, cache, o.dir, o.graph);
         if (units.len == 0) return error.NoTargets;
         const root = switch (o.goal) {
             .library => try session.libraryUnit(units, o.dir),
             .targets => units.len - 1,
         };
         var plan = try session.Session.Plan.init(a, units, root);
-        if (o.goal == .targets) @memset(plan.needed, true);
+        if (o.goal == .targets) {
+            @memset(plan.needed, true);
+            // Cargo runs rustc in the workspace's directory, so its own files have paths from there.
+            plan.printed = .{ .dir = if (o.file == null) try graph.workspaceDir(a, cache, o.dir) else o.dir, .as = "" };
+        }
         // A crate without its script's output is built, and `missingOutput` says so.
         plan.scoring = true;
         const planned = @max(1, now() - start);
@@ -91,7 +95,7 @@ pub const Package = struct {
 };
 
 /// A program of the newest Rust edition that uses only the library.
-fn alone(a: A, dir: S, file: S) !Unit {
+fn alone(a: A, dir: S, file: S, target: S) !Unit {
     const name = path.stem(file);
     const crate_name = try a.dupe(u8, name);
     std.mem.replaceScalar(u8, crate_name, '-', '_');
@@ -103,7 +107,7 @@ fn alone(a: A, dir: S, file: S) !Unit {
         .root = try path.join(a, &.{ dir, file }),
         .edition = .rust2024,
         .features = &.{},
-        .cfgs = &.{},
+        .cfgs = try @import("../rust/package/cfg.zig").flags(target, .target),
         .env = &.{},
         .run_env = &.{},
         .dependencies = &.{},

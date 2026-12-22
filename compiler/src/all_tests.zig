@@ -82,6 +82,7 @@ comptime {
     _ = @import("ladder/ledger.zig");
     _ = @import("ladder/mod.zig");
     _ = @import("ladder/names.zig");
+    _ = @import("ladder/oracle.zig");
     _ = @import("ladder/packages.zig");
     _ = @import("ladder/parts.zig");
     _ = @import("ladder/plan.zig");
@@ -94,10 +95,12 @@ comptime {
     _ = @import("project/confined.zig");
     _ = @import("project/files.zig");
     _ = @import("project/host_program.zig");
+    _ = @import("project/library_image.zig");
     _ = @import("project/shared.zig");
     _ = @import("rust/body/check/calls.zig");
     _ = @import("rust/body/check/coroutine.zig");
     _ = @import("rust/body/check/ops.zig");
+    _ = @import("rust/body/check/registers.zig");
     _ = @import("rust/body/lower/sugar.zig");
     _ = @import("rust/body/passes/mod.zig");
     _ = @import("rust/body/passes/product.zig");
@@ -125,10 +128,11 @@ comptime {
     _ = @import("rust/flow/build/format.zig");
     _ = @import("rust/flow/build/quad.zig");
     _ = @import("rust/flow/check/init.zig");
-    _ = @import("rust/flow/drops/coroutine.zig");
+    _ = @import("rust/flow/order.zig");
     _ = @import("rust/flow/validate.zig");
     _ = @import("rust/host/batch.zig");
     _ = @import("rust/host/bridge.zig");
+    _ = @import("rust/host/cache.zig");
     _ = @import("rust/host/diagnostics.zig");
     _ = @import("rust/host/directives.zig");
     _ = @import("rust/host/environment.zig");
@@ -156,6 +160,7 @@ comptime {
     _ = @import("rust/layout/widths.zig");
     _ = @import("rust/map.zig");
     _ = @import("rust/mono/glue.zig");
+    _ = @import("rust/mono/linked.zig");
     _ = @import("rust/mono/native.zig");
     _ = @import("rust/names/attrs.zig");
     _ = @import("rust/names/builtin.zig");
@@ -245,6 +250,7 @@ comptime {
     _ = @import("rust/tests/mono/assembly.zig");
     _ = @import("rust/tests/mono/callable.zig");
     _ = @import("rust/tests/mono/coerce.zig");
+    _ = @import("rust/tests/mono/coroutine.zig");
     _ = @import("rust/tests/mono/dispatch.zig");
     _ = @import("rust/tests/mono/intrinsics.zig");
     _ = @import("rust/tests/mono/vectors.zig");
@@ -278,6 +284,7 @@ comptime {
     _ = @import("store/fn_delta.zig");
     _ = @import("store/fs_caps.zig");
     _ = @import("store/gc.zig");
+    _ = @import("store/heap_image.zig");
     _ = @import("store/journal.zig");
     _ = @import("store/store_tests/cache.zig");
     _ = @import("store/store_tests/lifecycle.zig");

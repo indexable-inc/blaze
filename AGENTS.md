@@ -36,7 +36,7 @@ Future agents inherit your tools, not your effort. Spend now so that they do not
 | `blaze know <path\|words>` | facts about an area |
 | `tools/land.sh "Title" body.md` | merge main in, gate, PR, merge |
 | `tools/fast.sh test FILTER...` or `ladder ROOT --rung=R` | the edit loop on a Mac: 4 s from an edit to an answer (LLVM: 35-50 s); once per Mac: `tools/zig-fast/build.sh` |
-| `zig build ladder -- DIR --rung=R` (in `compiler/`) | score the front end over real crates and group failures; unoptimised (20 s to build, whole library in 15 s), so use it after every edit |
+| `zig build ladder -- DIR --rung=R` (in `compiler/`) | score the front end over real crates and group failures; unoptimised (20 s to build, whole library in 15 s); `--score --ranks=301-1000 --rung=code` scores one share of the 5,000 into its own ledger, so use it after every edit |
 | `export PATH=<checkout>/tools/bin:$PATH` | `zig` that queues heavy builds machine-wide: four test builds (`HEAVY=n`), three `ladder` builds, one optimised build (`-Doptimize`) at a time |
 | `tools/join.sh BRANCH...` | merge branches one at a time, all tests after each; one that breaks a test is left out and named |
 | `tools/round.sh OUT` | one scoring round over all merged branches: every stage, library + top 300 (`ALL=1`: 5,000); after the first only crates that failed and a tenth of the rest (`FULL=1` before a landing: all), ok/gap/wrong per function, blockers with places; rustc's must-fail tests; exit 1 when a function was lost or a refused program is now accepted |

@@ -23,7 +23,6 @@ pub const Kind = union(enum) {
     unsafe_fn,
     closure_fn: struct { is_unsafe: bool },
     mut_to_const_ptr,
-    array_to_ptr,
     /// `CoerceUnsized`, or a built-in unsizing when both sides are pointers.
     unsize,
 };
@@ -138,8 +137,9 @@ pub const Typed = struct {
 
     /// `args` has the arguments that the item of a path is given, first to last. They can end early.
     /// `owner` has the type that a path names before a constructor or the member of an inherent impl.
+    /// `constructor` has the type whose constructor a pattern names.
     /// `signature` has a closure's inputs and result, with what the source leaves out inferred.
-    pub const Annotation = struct { ty: ty.Term, on: union(enum) { pat: hir.Pat, expr: hir.Expr, args: hir.Expr, owner: hir.Expr, signature: hir.Expr } };
+    pub const Annotation = struct { ty: ty.Term, on: union(enum) { pat: hir.Pat, constructor: hir.Pat, expr: hir.Expr, args: hir.Expr, owner: hir.Expr, signature: hir.Expr } };
 };
 
 /// `a` and `b` can mention inference variables: read them only while the body's interner lives.

@@ -55,6 +55,11 @@ pub const Table = struct {
         return .{ .a = a, .ts = ts };
     }
 
+    /// For code generation, where no term keeps its regions.
+    pub fn codegen(a: std.mem.Allocator, ts: ty.Types) Table {
+        return .{ .a = a, .ts = ts, .erased = true };
+    }
+
     pub fn deinit(self: *Table) void {
         self.obligations.deinit(self.a);
         self.bounds.deinit(self.a);
@@ -199,12 +204,12 @@ pub const Table = struct {
         const s = self.snapshot();
         errdefer self.rollback(s);
         if (left != null and right != null) {
-            // Unbound classes retain the term with the tightest numeric constraint.
-            var chosen = v;
-            if (from == .infer and to == .infer) {
-                if (from.infer.kind == .general) {
-                    chosen = other;
-                } else if (to.infer.kind != .general and from.infer.kind != to.infer.kind) return error.TypeMismatch;
+            // The tightest numeric constraint stays, else the older variable: a question whose variables
+            // only met newer ones resolves to itself, which is how a caller sees that nothing narrowed it.
+            var chosen = if (variableId(from) <= variableId(to)) v else other;
+            if (from == .infer and to == .infer and from.infer.kind != to.infer.kind) {
+                if (from.infer.kind != .general and to.infer.kind != .general) return error.TypeMismatch;
+                chosen = if (from.infer.kind == .general) other else v;
             }
             try self.join(id, right.?, chosen);
         } else {
@@ -235,6 +240,13 @@ pub const Table = struct {
         try self.write(x, a);
     }
 };
+
+fn variableId(k: ty.Kind) u32 {
+    return switch (k) {
+        inline .infer, .ct_infer, .re_infer => |v| v.id,
+        else => unreachable,
+    };
+}
 
 fn sortOf(k: ty.Kind) ?ty.Sort {
     return switch (k) {

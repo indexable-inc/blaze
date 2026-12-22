@@ -31,6 +31,9 @@ pub const IrType = enum(u8) {
     pair_fi,
     /// Both words in the first vector register: a 128-bit float.
     pair_quad,
+    /// Three or four floats, each at the low end of a vector register and of a word of the stack object.
+    floats3,
+    floats4,
     /// The words of a 128-bit float argument, always next to each other. The low one takes
     /// the next vector register, the high one the upper half of the same register.
     quad_lo,
@@ -47,7 +50,16 @@ pub const IrType = enum(u8) {
     }
 
     pub fn isPair(self: IrType) bool {
-        return self == .pair64 or self == .pair_ff or self == .pair_if or self == .pair_fi or self == .pair_quad;
+        return self.parts() != 0;
+    }
+    /// Words of the stack object behind a result that takes one, else 0.
+    pub fn parts(self: IrType) u8 {
+        return switch (self) {
+            .pair64, .pair_ff, .pair_if, .pair_fi, .pair_quad => 2,
+            .floats3 => 3,
+            .floats4 => 4,
+            else => 0,
+        };
     }
 
     pub fn isInt(self: IrType) bool {
@@ -74,7 +86,7 @@ pub const IrType = enum(u8) {
             .u64x1, .u64x2 => .u64,
             .f32x2, .f32x4 => .f32,
             .f64x1, .f64x2 => .f64,
-            .pair64, .pair_ff, .pair_if, .pair_fi, .pair_quad, .quad_lo, .quad_hi, .arm_result, .variadic_ptr, .sysv_ptr, .win64_ptr, .void, .ptr, .i1, .u8, .u16, .u32, .u64, .f32, .f64 => self,
+            .pair64, .pair_ff, .pair_if, .pair_fi, .pair_quad, .floats3, .floats4, .quad_lo, .quad_hi, .arm_result, .variadic_ptr, .sysv_ptr, .win64_ptr, .void, .ptr, .i1, .u8, .u16, .u32, .u64, .f32, .f64 => self,
         };
     }
 
@@ -86,6 +98,8 @@ pub const IrType = enum(u8) {
             .u32, .f32 => 4,
             .u64, .ptr, .arm_result, .variadic_ptr, .sysv_ptr, .win64_ptr, .f64, .quad_lo, .quad_hi, .u8x8, .u16x4, .u32x2, .u64x1, .f32x2, .f64x1 => 8,
             .u8x16, .u16x8, .u32x4, .u64x2, .f32x4, .f64x2, .pair64, .pair_ff, .pair_if, .pair_fi, .pair_quad => 16,
+            .floats3 => 24,
+            .floats4 => 32,
         };
     }
 };

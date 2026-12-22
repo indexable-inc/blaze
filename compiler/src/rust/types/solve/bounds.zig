@@ -162,9 +162,12 @@ const Search = struct {
 
     fn probe(m: *Search, s: anytype, idx: *const Index, g: Term) anyerror!?Result {
         var cursor = idx.heads.get(key(s.ts.get(g)) orelse return error.InvalidBoundGoal);
+        const self = settled(s, s.table.shallow(try subject(s, g)));
         while (cursor) |i| {
             const row = idx.rows.items[i];
             cursor = row.next;
+            // Most bounds of a trait are about another type.
+            if (self) |x| if (settled(s, try subject(s, row.pred))) |y| if (x != y) continue;
             const candidate = try root.instantiate(s, row.pred, false);
             const snap = s.table.snapshot();
             defer s.table.rollback(snap);
@@ -273,18 +276,25 @@ pub fn pending(s: anytype, g: Term, t: Term) anyerror!?Term {
     return bound.term.term();
 }
 
+fn subject(s: anytype, p: Term) error{InvalidBoundGoal}!Term {
+    return switch (s.ts.get(p)) {
+        inline .is_trait, .is_projection => |x| s.ts.items(x.args)[0].term(),
+        else => error.InvalidBoundGoal,
+    };
+}
+
+/// `t`, where nothing but `t` itself can equal it.
+fn settled(s: anytype, t: Term) ?Term {
+    const f = s.ts.flags(t);
+    return if (f.has_infer or f.has_alias or f.has_unevaluated or f.has_err or f.has_region or f.outer != 0) null else t;
+}
+
 /// `type A: Id<This: Copy>` says that `<A as Id>::This` is Copy. A bound in scope that makes
 /// it `A` does not turn that into a fact about `A`.
 fn about(s: anytype, g: Term, candidate: Term) anyerror!bool {
-    const args = [2]Term{ g, candidate };
-    var self: [2]Term = undefined;
-    for (args, &self) |p, *to| to.* = switch (s.ts.get(p)) {
-        inline .is_trait, .is_projection => |x| s.ts.items(x.args)[0].term(),
-        else => return error.InvalidBoundGoal,
-    };
     const snap = s.table.snapshot();
     defer s.table.rollback(snap);
-    return relate.eq(s.table, self[0], self[1]);
+    return relate.eq(s.table, try subject(s, g), try subject(s, candidate));
 }
 
 /// A bound can name an alias that another bound defines:

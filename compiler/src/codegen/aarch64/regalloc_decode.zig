@@ -115,7 +115,7 @@ pub fn returned(in: check.Input) u64 {
     if (ty == .void) return in.abi.preserved;
     var out = in.abi.preserved;
     // One register holds both words of a 128-bit float.
-    for (0..if (ty.isPair() and ty != .pair_quad) 2 else 1) |half| {
+    for (0..if (ty.isPair() and ty != .pair_quad) ty.parts() else 1) |half| {
         const k: u6 = if (ty.isPair()) check.halfRegister(ty, @intCast(half)) else if (ty.isFloat()) 8 else 0;
         out |= @as(u64, 1) << (if (k >= 8) FP + k - 8 else k);
     }
@@ -228,6 +228,8 @@ fn word(w: u32, pos: u32) ?Step {
     const at: i64 = pos;
     // Hints and barriers.
     if (w & 0xFFFFF01F == 0xD503201F or w & 0xFFFFF01F == 0xD503301F or w & 0xFFC00000 == 0xF9800000) return .{ .kind = .nop };
+    // A breakpoint, behind which the program may go on.
+    if (w == 0xD43E0000) return .{ .kind = .nop };
     if (w & 0xFFE0001F == 0xD4200000) return .{ .kind = .trap };
     if (w & 0xFFE0001F == 0xD4000001) return .{ .kind = .syscall };
     if (w == 0xD65F03C0) return .{ .kind = .ret };

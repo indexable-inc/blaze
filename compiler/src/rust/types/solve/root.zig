@@ -911,10 +911,46 @@ pub fn Solver(comptime Q: type) type {
         fn valued(s: *Self, alias: @FieldType(ty.Kind, "alias"), value: Term) !Term {
             return s.ts.make(.{ .is_projection = .{ .regions = 0, .def = alias.def, .args = alias.args, .term = .of(.ty, value) } });
         }
+        /// What a function item returns, as far as it is known: `str::parse` gives `Result<?F, <?F as FromStr>::Err>`,
+        /// whose first part says what the second waits for.
+        fn returned(s: *Self, p: @FieldType(ty.Kind, "is_projection"), goals: *std.ArrayList(Term)) anyerror!?Expansion {
+            const self = s.ts.items(p.args)[0];
+            if (p.term.sort != .ty or self.sort != .ty or s.ts.tag(self.term()) != .fn_def or s.q.langOf(p.def) != .fn_once_output) return null;
+            const f = s.ts.get(self.term()).fn_def;
+            const sig = s.ts.get(try s.asCompared(try fold.subst(s.ts, (try s.q.signature(f.def)).sig, f.args))).sig;
+            const terms = s.ts.items(sig.tys);
+            const value = terms[terms.len - 1].term();
+            // A lifetime of the arguments has no name outside the call.
+            if (s.ts.flags(value).has_region or s.ts.flags(p.term.term()).has_region) return null;
+            const callable = s.q.parent(p.def) orelse return error.MissingProjectionParent;
+            try goals.append(s.table.a, try s.ts.make(.{ .is_trait = .{ .trait = callable, .args = p.args, .regions = p.regions, .constness = .not, .polarity = .positive } }));
+            return .{ .value = value, .expected = p.term.term() };
+        }
+        /// `for<'a> <PhantomData<?E> as Seed<'a>>::Value == T`: what the only impl says for any one
+        /// lifetime names the variables. The goal itself stays, for all of them.
+        fn expandBound(s: *Self, written: Term, goals: *std.ArrayList(Term)) anyerror!?Expansion {
+            if (!s.ts.flags(written).has_infer) return null;
+            const owed = s.table.owed.items.len;
+            const had = goals.items.len;
+            const found = try s.expandOnly(try instantiate(s, written, true), goals) orelse return null;
+            if (found.value) |value| if (!try eq(s.table, found.expected, value)) return null;
+            goals.shrinkRetainingCapacity(had);
+            s.table.owed.shrinkRetainingCapacity(owed);
+            const now = try s.table.resolve(written);
+            // One that is still open would come back here forever.
+            if (s.ts.flags(now).has_infer) return null;
+            try goals.append(s.table.a, now);
+            return .{};
+        }
         fn expandOnly(s: *Self, written: Term, goals: *std.ArrayList(Term)) anyerror!?Expansion {
             const ts = s.ts;
             var g = written;
             var kind = ts.get(g);
+            if (kind == .is_projection) if (try s.returned(kind.is_projection, goals)) |found| return found;
+            switch (kind) {
+                inline .is_trait, .is_projection => |p| if (p.regions != 0) return s.expandBound(written, goals),
+                else => {},
+            }
             const tr = switch (kind) {
                 .is_trait => |p| if (p.regions == 0 and p.polarity == .positive and p.constness == .not) p.trait else return null,
                 .is_projection => |p| if (p.regions == 0 and p.term.sort == .ty) s.q.parent(p.def) orelse return error.MissingProjectionParent else return null,
@@ -951,7 +987,7 @@ pub fn Solver(comptime Q: type) type {
             switch (ts.tag(self)) {
                 .param, .placeholder, .dynamic => return null,
                 // Only an impl for all types fits one, and its own bounds come first, below.
-                .alias => if (ts.get(self).alias.kind != .opaque_ or s.q.langOf(tr) != null) return null,
+                .alias => if (ts.get(self).alias.kind != .opaque_ or s.q.langOf(tr) != null and s.q.langOf(tr) != .unsize) return null,
                 .adt => {},
                 // `n + x` with `x: u32` fits one impl, so a literal's `n` is that u32 and not
                 // the default. The language's own impls for `uN` take `uN` alone.
@@ -962,7 +998,7 @@ pub fn Solver(comptime Q: type) type {
                 // The language supplies impls that the index does not list.
                 else => |tag| if (s.q.langOf(tr)) |lang| switch (lang) {
                     .unsize, .index, .index_mut => {},
-                    .eq, .partial_ord, .add, .sub, .mul, .div, .rem, .bitand, .bitor, .bitxor, .shl, .shr => if (tag != .ref) return null,
+                    .deref, .eq, .partial_ord, .add, .sub, .mul, .div, .rem, .bitand, .bitor, .bitxor, .shl, .shr => if (tag != .ref) return null,
                     .add_assign, .sub_assign, .mul_assign, .div_assign, .rem_assign, .bitand_assign, .bitor_assign, .bitxor_assign, .shl_assign, .shr_assign => if (tag != .ref) return null,
                     else => return null,
                 },
@@ -1141,13 +1177,13 @@ pub fn Solver(comptime Q: type) type {
                     .receiver => {},
                 }
             };
-            // A rigid parameter can match only blanket impls. Inference
-            // variables still need the unrestricted iterator.
+            // A rigid parameter or alias can match only blanket impls: `match.header` refuses any other
+            // self type. Inference variables still need the unrestricted iterator.
             var it = if (comptime @hasField(@TypeOf(s.q.*), "db")) switch (s.ts.tag(self)) {
-                .param, .placeholder => s.q.db.index.blanketImpls(tr),
+                .param, .placeholder, .alias => s.q.db.index.blanketImpls(tr),
                 .via => switch (s.ts.tag(s.ts.get(self).via.ty)) {
                     // What T gets from a bound may be a blanket impl.
-                    .param, .placeholder => s.q.db.index.blanketImpls(tr),
+                    .param, .placeholder, .alias => s.q.db.index.blanketImpls(tr),
                     else => s.q.implsOf(tr, query.SelfKey.of(s.ts, self)),
                 },
                 else => s.q.implsOf(tr, query.SelfKey.of(s.ts, self)),

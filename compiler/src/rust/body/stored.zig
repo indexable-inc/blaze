@@ -173,7 +173,7 @@ pub fn compute(q: *Worker, d: Def) query.Error!query.Stored {
         final = q.cycles == cycles and err != error.Cycle;
     }
     // A failure that met a cycle depends on where the cycle was entered, so it is not remembered.
-    return .{ .body = out, .final = final };
+    return .{ .kind = .checked, .body = out, .final = final };
 }
 
 fn run(a: A, ts: ty.Types, q: *Worker, d: Def, solved: *Solved) anyerror!Checked.Body {
@@ -292,13 +292,18 @@ pub fn copy(a: A, v: anytype) A.Error!@TypeOf(v) {
     }
 }
 
+/// The checked body of `owner`, for a question that has no answer without it.
+pub fn sound(q: *Worker, owner: Def) query.Error!*const Checked.Body {
+    return switch ((try checked(q, owner)).*) {
+        .body => |*b| b,
+        .fault => |f| q.report(owner, f.code.state(), @tagName(f.code)),
+        .refused => |r| r.answer(q, owner),
+    };
+}
+
 /// What items ask about closures: only the checked body of their owner knows it.
 pub fn closures(q: *Worker, owner: Def) query.Error![]const Closure {
-    const body = switch ((try checked(q, owner)).*) {
-        .body => |*b| b,
-        .fault => |f| return q.report(owner, f.code.state(), @tagName(f.code)),
-        .refused => |r| return r.answer(q, owner),
-    };
+    const body = try sound(q, owner);
     const out = try q.a.alloc(Closure, body.t.closures.len);
     for (body.t.closures, out) |cl, *slot| {
         const args = try q.a.alloc(ty.Arg, cl.captures.len);
@@ -338,6 +343,11 @@ pub fn reveal(q: *Worker, def: Def) anyerror!ty.Ty {
         known = t;
     }
     return known orelse error.GapOpaqueDefinition;
+}
+
+/// What the body of `owner` itself gives the opaque type `def`.
+pub fn hides(q: *Worker, owner: Def, def: Def) anyerror!ty.Ty {
+    return (try valueOf(q, owner, def)).ty;
 }
 
 fn valueOf(q: *Worker, owner: Def, def: Def) anyerror!typed.Opaque {

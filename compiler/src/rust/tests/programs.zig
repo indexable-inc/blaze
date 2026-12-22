@@ -40,7 +40,7 @@ pub fn expectProgram(prefix: []const u8, source: []const u8, expected: i32) !voi
 pub fn expectSourceIn(edition: @import("../ids.zig").Edition, source: []const u8, expected: i32) !void {
     return expectProgramIn(edition, items, source, expected);
 }
-fn expectProgramIn(edition: @import("../ids.zig").Edition, prefix: []const u8, source: []const u8, expected: i32) !void {
+pub fn expectProgramIn(edition: @import("../ids.zig").Edition, prefix: []const u8, source: []const u8, expected: i32) !void {
     const entry = "#[unsafe(no_mangle)] pub extern \"C\" fn main()->i32{ f() }";
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
@@ -62,6 +62,20 @@ test "rust.code reify a function item from a lowered source program" {
 
 test "rust.code a place without a value stands for one of any type" {
     try expectSource("#[lang=\"copy\"] trait Duplicable {} #[lang=\"drop\"] trait Dispose {} enum Way{Known(i32),Gone(!)} struct Big(i64,i64,i64); fn big(x:&!)->Big{*x} fn open(w:&Way)->i32{match w{Way::Known(n)=>*n,Way::Gone(x)=>if big(x).1==0{*x}else{let y: ! = *x;y}}} fn f()->i32{open(&Way::Known(37))}", 37);
+}
+
+test "rust.code an enum behind pointers and elements that no step names" {
+    // No value of an enum's own type is anywhere: that would record its layout. Each row has one way to it.
+    const declared = "#[lang=\"copy\"] trait Duplicable {} #[lang=\"drop\"] trait Dispose {} #[rustc_intrinsic] const unsafe fn transmute<T,U>(x:T)->U; #[repr(i32)] enum E{A=5,B=6} ";
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    var rows: Rows = .{};
+    for ([_][]const u8{
+        "fn see(x:&&E)->i32{match **x{E::A=>1,E::B=>37}} fn f()->i32{let n=6; let p=&n; see(unsafe{transmute(&p)})}",
+        "fn see(x:&&&E)->i32{match x{E::A=>1,E::B=>37}} fn f()->i32{let n=6; let p=&n; let q=&p; see(unsafe{transmute(&q)})}",
+        "fn see(x:&[&E;2])->i32{let [_,e]=x; match **e{E::A=>1,E::B=>37}} fn f()->i32{let n=6; let p=[&5,&n]; see(unsafe{transmute(&p)})}",
+    }) |source| rows.check(expectSource(try std.mem.concat(arena.allocator(), u8, &.{ declared, source }), 37));
+    try rows.end();
 }
 
 test "rust.code scalar record arguments and returns preserve the field" {
@@ -218,7 +232,9 @@ test "rust.code a framework import reaches the library its block names" {
     inline for (.{
         .{ "#[link(name=\"CoreFoundation\", kind=\"framework\")]", null },
         .{ "#[link(kind=\"framework\", name=\"CoreFoundation\",)]", null },
-        .{ "#[link(name=\"z\")]", error.GapLinkedLibrary },
+        .{ "#[link(name=\"c\")] #[link(name=\"CoreFoundation\", kind=\"framework\")]", null },
+        .{ "#[link(name=\"nowhere\")]", error.GapLinkedLibrary },
+        .{ "#[link(name=\"z\")] #[link(name=\"objc\", kind=\"dylib\")]", error.GapLinkedLibrary },
         .{ "#[link(name=\"CoreFoundation\", kind=\"static\")]", error.GapLinkedLibrary },
         .{ "#[link(kind=\"framework\")]", error.GapLinkedLibrary },
     }) |case| {
