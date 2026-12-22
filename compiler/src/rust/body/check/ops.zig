@@ -494,6 +494,8 @@ pub fn validate(c: anytype) !void {
                     }
                     if ((left == .ptr and lengthMetadata(c.ts, left.ptr.ty) and integer(to)) or (right == .ptr and lengthMetadata(c.ts, right.ptr.ty) and integer(from)))
                         return c.fault(e, .invalid_cast, a, b);
+                    if (left == .ptr and right == .ptr and lengthMetadata(c.ts, try metadataTail(c, right.ptr.ty)) and try knownThin(c, left.ptr.ty))
+                        return c.fault(e, .thin_to_wide, a, b);
                     return error.NonScalarCast;
                 }
                 if ((numeric(from) and numeric(to)) or ((from == .bool or from == .char) and integer(to)) or (a == T.prim(.u8) and to == .char)) continue;

@@ -519,7 +519,7 @@ fn record(c: anytype, e: E, x: @FieldType(h.Node, "struct_"), expected: ?T) anye
     const seen = try fill(c.a, bool, fs.len, false);
     for (c.b.list(x.fields)) |f| {
         const index = try fieldIndex(c, variant.def, fs, f.name) orelse return c.fault(f.value, .not_a_struct_field, result, .err);
-        if (seen[index]) return error.DuplicateFieldInitializer;
+        if (seen[index]) return c.fault(f.value, .duplicate_field, result, .err);
         seen[index] = true;
         _ = try c.expr(f.value, try fieldType(c, fs[index], args));
     }

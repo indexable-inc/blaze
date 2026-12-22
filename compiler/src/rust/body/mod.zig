@@ -21,6 +21,11 @@ test "rust.body source to erased columns and rustc UI codes" {
     try ts.local.?.init(a);
     const cases = [_]struct { []const u8, ?typed.Code }{
         .{ "fn f() {}", null },
+        .{ "fn f(x:*const u8)->*const [u8]{x as _}", .thin_to_wide },
+        .{ "fn f(x:[u8;2]){let [a]=x;}", .array_pattern_length },
+        .{ "fn f(x:[u8;2]){let [a,b,c,..]=x;}", .array_pattern_minimum },
+        .{ "fn f(x:u8){let [a]=x;}", .expected_sequence },
+        .{ "fn f()->S{S{x:1,x:2}}struct S{x:u8}", .duplicate_field },
         .{ "fn f()->u8{let [a,b]=pair::<2>();a+b} fn pair<const N:usize>()->[u8;N]{[1;N]}", null },
         .{ "fn f(a:&[u8;2],b:&[u8;3]){let _: &[&[u8]]=&[a,b];}", null },
         .{ "fn f()->[u8;6]{macro_rules! a{($n:expr)=>{[1;$n*2]}} a!(3)}", null },
