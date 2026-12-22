@@ -24,8 +24,12 @@ fn parse(p: *P, plus: bool) E!t.Index {
     defer p.leave();
     const at = p.at();
     const base = try primary(p, plus);
-    if (p.word("is")) {
+    if (plus and p.word("is")) {
         _ = p.bump();
+        if (p.tag() == .bang and p.wordAt(1, "null")) {
+            _ = p.bump();
+            return p.add(at, .{ .ty_pattern = .{ .ty = base, .pat = .none, .non_null = @fromBackingInt(@backingInt(p.bump())) } });
+        }
         return p.add(at, .{ .ty_pattern = .{ .ty = base, .pat = try patterns.single(p) } });
     }
     return base;
@@ -251,6 +255,7 @@ test "rust.syntax type forms and parameter boundaries" {
         .{ "impl A + use<'a, T>", .ty_impl },
         .{ "unsafe<'a> &'a T", .ty_unsafe_binder },
         .{ "T is 1..=3", .ty_pattern },
+        .{ "*const T is !null", .ty_pattern },
         .{ "[&&mut T; N + 1]", .ty_array },
         .{ "(A<B<C>>,)", .ty_tuple },
         .{ "(A<B<C>>)", .ty_paren },

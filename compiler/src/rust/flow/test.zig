@@ -1,0 +1,511 @@
+//! zig build test -Doptimize=ReleaseFast -Dfilter=rust.flow.speed
+const std = @import("std");
+const t = std.testing;
+const hir = @import("../body/hir.zig");
+const typed = @import("../body/typed.zig");
+const ty = @import("../types/ty.zig");
+const flow = @import("mod.zig");
+const eval = @import("../code/eval.zig").eval;
+const A = std.mem.Allocator;
+const Case = enum { add, branch, labelled, binding, uninitialized, immutable, moved, conflict, nll, destructors, rescope, repeated, speed };
+const Body = struct { h: hir.Body, types: typed.Typed };
+
+fn origin(i: usize) hir.Origin {
+    return .{ .place = .{ .buffer = @fromBackingInt(0), .node = .none }, .token = @fromBackingInt(@as(u32, @intCast(i))) };
+}
+
+fn fill(a: A, comptime T: type, n: usize, value: T) ![]T {
+    const col = try a.alloc(T, n);
+    @memset(col, value);
+    return col;
+}
+
+const Fixture = struct {
+    a: A,
+    nodes: std.ArrayList(hir.Node) = .empty,
+    expr_ty: std.ArrayList(ty.Ty) = .empty,
+    stmts: std.ArrayList(hir.Stmt) = .empty,
+    pats: std.ArrayList(hir.PatNode) = .empty,
+    locals: std.ArrayList(hir.LocalInfo) = .empty,
+    local_ty: std.ArrayList(ty.Ty) = .empty,
+    params: std.ArrayList(hir.Pat) = .empty,
+
+    fn expr(f: *Fixture, kind: ty.Ty, node: hir.Node) !hir.Expr {
+        const id: hir.Expr = @fromBackingInt(@as(u32, @intCast(f.nodes.items.len)));
+        try f.nodes.append(f.a, node);
+        try f.expr_ty.append(f.a, kind);
+        return id;
+    }
+
+    fn literal(f: *Fixture, n: u128) !hir.Expr {
+        return f.expr(.i32, .{ .lit = .{ .int = .{ .value = n, .suffix = null } } });
+    }
+
+    fn read(f: *Fixture, l: hir.Local) !hir.Expr {
+        return f.expr(f.local_ty.items[@backingInt(l)], .{ .local = l });
+    }
+
+    fn bind(f: *Fixture, kind: ty.Ty, mutable: bool, param: bool, init: ?hir.Expr) !hir.Local {
+        const i: u32 = @intCast(f.locals.items.len);
+        const l: hir.Local = @fromBackingInt(i);
+        const p: hir.Pat = @fromBackingInt(i);
+        try f.locals.append(f.a, .{ .name = @fromBackingInt(i + 1), .origin = origin(i), .kind = if (param) .param else .binding });
+        try f.local_ty.append(f.a, kind);
+        try f.pats.append(f.a, .{ .bind = .{ .local = l, .mode = .{ .is_mut = mutable }, .sub = .none } });
+        if (param) {
+            try f.params.append(f.a, p);
+        } else {
+            try f.stmts.append(f.a, .{ .let = .{ .pat = p, .ty = .none, .init = if (init) |e| .of(e) else .none, .else_ = .none } });
+        }
+        return l;
+    }
+
+    fn assign(f: *Fixture, x: hir.Local) !void {
+        const e = try f.expr(.unit, .{ .assign = .{ .lhs = try f.read(x), .rhs = try f.literal(7) } });
+        try f.stmts.append(f.a, .{ .expr = .{ .value = e, .semi = true } });
+    }
+
+    fn tail(f: *Fixture, ts: ty.Types, case: Case, count: usize) !hir.Expr {
+        switch (case) {
+            .add => return f.expr(.i32, .{ .binary = .{ .op = .add, .lhs = try f.literal(4), .rhs = try f.literal(3) } }),
+            .branch => return f.expr(.i32, .{ .if_ = .{
+                .cond = try f.expr(.bool, .{ .lit = .{ .bool = false } }),
+                .then = try f.literal(1),
+                .else_ = .of(try f.literal(2)),
+            } }),
+            .labelled => {
+                const value = try f.literal(7);
+                const exit = try f.expr(.prim(.never), .{ .break_ = .{ .label = @fromBackingInt(2), .value = .of(value) } });
+                return f.expr(.i32, .{ .block = .{ .stmts = .{}, .tail = .of(exit), .is_unsafe = false, .labelled = true } });
+            },
+            .moved => {
+                const ref = try ts.make(.{ .ref = .{ .ty = .i32, .region = .re_erased, .mutability = .mut } });
+                const x = try f.bind(ref, false, true, null);
+                _ = try f.bind(ref, false, false, try f.read(x));
+                _ = try f.bind(ref, false, false, try f.read(x));
+                return f.literal(0);
+            },
+            .binding, .immutable, .uninitialized => {
+                const x = try f.bind(.i32, false, false, if (case == .uninitialized) null else try f.literal(4));
+                if (case == .immutable) try f.assign(x);
+                return f.read(x);
+            },
+            .conflict, .nll => {
+                const x = try f.bind(.i32, true, false, try f.literal(4));
+                const ref = try ts.make(.{ .ref = .{ .ty = .i32, .region = .re_erased, .mutability = .not } });
+                const r = try f.bind(ref, false, false, try f.expr(ref, .{ .borrow = .{ .raw = false, .mutability = .not, .value = try f.read(x) } }));
+                if (case == .conflict) try f.assign(x);
+                const deref = try f.expr(.i32, .{ .unary = .{ .op = .deref, .value = try f.read(r) } });
+                if (case == .conflict) return deref;
+                _ = try f.bind(.i32, false, false, deref);
+                try f.assign(x);
+                return f.read(x);
+            },
+            .destructors => {
+                const nominal = try ts.make(.{ .adt = .{ .def = .fromRaw(1), .args = .no_args } });
+                _ = try f.bind(nominal, false, true, null);
+                _ = try f.bind(nominal, false, true, null);
+                return f.expr(.i32, .{ .binary = .{ .op = .add, .lhs = try f.literal(1), .rhs = try f.literal(2) } });
+            },
+            .rescope => {
+                const nominal = try ts.make(.{ .adt = .{ .def = .fromRaw(1), .args = .no_args } });
+                const arg = try f.bind(nominal, false, true, null);
+                const temp = try f.expr(nominal, .{ .block = .{ .stmts = .{}, .tail = .of(try f.read(arg)), .is_unsafe = false, .labelled = false } });
+                const field = try f.expr(.i32, .{ .field = .{ .value = temp, .name = .empty } });
+                try f.pats.append(f.a, .{ .value = try f.literal(1) });
+                const cond = try f.expr(.bool, .{ .let_ = .{ .pat = @fromBackingInt(1), .value = field } });
+                return f.expr(.i32, .{ .if_ = .{ .cond = cond, .then = try f.literal(1), .else_ = .of(try f.literal(2)) } });
+            },
+            .repeated => {
+                const len = try ts.make(.{ .ct_int = .{ .ty = .usize, .w0 = @intCast(count), .w1 = 0, .w2 = 0, .w3 = 0 } });
+                const array = try ts.make(.{ .array = .{ .elem = .i32, .len = len } });
+                _ = try f.bind(array, false, false, try f.expr(array, .{ .repeat = .{ .value = try f.literal(7), .len = .fromRaw(1) } }));
+                return f.literal(1);
+            },
+            .speed => {
+                const x = try f.bind(.i32, true, false, try f.literal(4));
+                for (0..count) |_| try f.assign(x);
+                return f.read(x);
+            },
+        }
+    }
+};
+
+fn fixture(a: A, ts: ty.Types, case: Case, count: usize) !Body {
+    var f: Fixture = .{ .a = a };
+    const tail = try f.tail(ts, case, count);
+    const root = try f.expr(.i32, .{ .block = .{ .stmts = .{ .len = @intCast(f.stmts.items.len) }, .tail = .of(tail), .is_unsafe = false, .labelled = false } });
+    const n = f.nodes.items.len;
+    const m = f.pats.items.len;
+    const origins = try a.alloc(hir.Origin, n);
+    const res = try fill(a, typed.Resolution, n, .builtin);
+    for (f.nodes.items, origins, res, 0..) |node, *o, *r, i| {
+        o.* = origin(i);
+        if (node == .local) r.* = .{ .local = node.local };
+        if (node == .field) r.* = .{ .field = 0 };
+    }
+    const pats = try a.alloc(hir.Origin, m);
+    for (pats, 0..) |*o, i| o.* = origin(i);
+    return .{
+        .h = .{
+            .owner = .fromRaw(0),
+            .exprs = f.nodes.items,
+            .expr_origins = origins,
+            .pats = f.pats.items,
+            .pat_origins = pats,
+            .ty_nodes = &.{},
+            .locals = f.locals.items,
+            .arms = &.{},
+            .stmts = f.stmts.items,
+            .field_inits = &.{},
+            .field_pats = &.{},
+            .extra = &.{},
+            .params = f.params.items,
+            .value = root,
+        },
+        .types = .{
+            .expr_ty = f.expr_ty.items,
+            .adjust_at = try fill(a, u32, n + 1, 0),
+            .adjusts = &.{},
+            .resolution = res,
+            .pat_ty = if (case == .rescope) try a.dupe(ty.Ty, &.{ f.local_ty.items[0], .i32 }) else f.local_ty.items,
+            .pat_derefs = try fill(a, []const ty.Ty, m, &.{}),
+            .pat_resolution = try fill(a, typed.Resolution, m, .builtin),
+            .pat_mode = try fill(a, typed.BindingMode, m, .move),
+            .ty_nodes = &.{},
+            .local_ty = f.local_ty.items,
+            .closures = &.{},
+            .annotations = &.{},
+            .faults = &.{},
+        },
+    };
+}
+
+fn types(a: A) !ty.Types {
+    const global = try a.create(ty.Global);
+    try global.init(a);
+    return .{ .global = global };
+}
+
+test "rust.flow typed bodies agree with rustc diagnostics and results" {
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const ts = try types(a);
+    const cases = [_]struct { Case, []const u8, u16, u128 }{
+        .{ .add, "fn f()->i32{4+3}", 0, 7 },
+        .{ .branch, "fn f()->i32{if false {1}else{2}}", 0, 2 },
+        .{ .labelled, "fn f()->i32{'done: {break 'done 7}}", 0, 7 },
+        .{ .binding, "fn f()->i32{let x=4;x}", 0, 4 },
+        .{ .uninitialized, "fn f()->i32{let x:i32;x}", 381, 0 },
+        .{ .immutable, "fn f()->i32{let x=4;x=7;x}", 384, 0 },
+        .{ .moved, "fn f(x:&mut i32)->i32{let a=x;let b=x;0}", 382, 0 },
+        .{ .conflict, "fn f()->i32{let mut x=4;let r=&x;x=7;*r}", 506, 0 },
+        .{ .nll, "fn f()->i32{let mut x=4;let r=&x;let y=*r;x=7;x}", 0, 7 },
+    };
+    for (cases) |case| {
+        errdefer std.debug.print("source: {s}\n", .{case[1]});
+        const b = try fixture(a, ts, case[0], 0);
+        const out = try flow.run(a, ts, &b.h, &b.types, .i32, .rust2024, true);
+        switch (out) {
+            .body => |body| {
+                try t.expectEqual(0, case[2]);
+                try t.expectEqual(.lowered, body.phase);
+                try t.expectEqual(case[3], try eval(a, ts, &body, &.{}));
+            },
+            .fault => |fault| {
+                try t.expect(case[2] != 0);
+                try t.expectEqual(case[2], @backingInt(fault.code));
+            },
+        }
+    }
+}
+
+fn iteration(arena: *std.heap.ArenaAllocator, ts: ty.Types, b: *const Body) !usize {
+    defer _ = arena.reset(.retain_capacity);
+    const out = try flow.run(arena.allocator(), ts, &b.h, &b.types, .i32, .rust2024, true);
+    if (out != .body) return error.UnexpectedFlowFault;
+    std.mem.doNotOptimizeAway(out.body.statements.ptr);
+    return out.body.statements.len;
+}
+
+test "rust.flow.speed straight line scaling" {
+    var input = std.heap.ArenaAllocator.init(t.allocator);
+    defer input.deinit();
+    var work = std.heap.ArenaAllocator.init(t.allocator);
+    defer work.deinit();
+    const a = input.allocator();
+    const ts = try types(a);
+    for ([_]usize{ 100, 1000 }) |n| {
+        const b = try fixture(a, ts, .speed, n);
+        const size = try iteration(&work, ts, &b);
+        try t.expect(size >= n);
+        if (@import("builtin").mode != .fast) continue;
+        const clock = std.Io.Clock.awake;
+        const start = clock.now(t.io);
+        var reps: usize = 0;
+        const elapsed = while (true) {
+            for (0..16) |_| try t.expectEqual(size, try iteration(&work, ts, &b));
+            reps += 16;
+            const ns = start.durationTo(clock.now(t.io)).nanoseconds;
+            if (ns >= 500 * std.time.ns_per_ms) break ns;
+        };
+        const rate = @as(f64, @floatFromInt(reps)) * 1000 / @as(f64, @floatFromInt(elapsed));
+        const bytes = "fn f()->i32{let mut x=4;x}".len + "x=7;".len * n;
+        const nodes = b.types.expr_ty.len + b.types.pat_ty.len;
+        std.debug.print("rust.flow warm 1 core {d} typed nodes/body {d} bodies {d:.3} M nodes/s {d:.2} source MB/s\n", .{ nodes, reps, rate * @as(f64, @floatFromInt(nodes)), rate * @as(f64, @floatFromInt(bytes)) });
+    }
+}
+
+test "rust.flow source through lowered graphs" {
+    const rust = @import("../mod.zig");
+    const Input = struct {
+        threadlocal var source: []const u8 = "";
+        fn read(_: A, _: []const u8) anyerror![]const u8 {
+            return source;
+        }
+    };
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const symbols = try a.create(rust.names.Symbols);
+    try symbols.init(a);
+    const ts: ty.Types = .{ .global = try a.create(ty.Global), .local = try a.create(ty.Types.Local) };
+    try ts.global.init(a);
+    try ts.local.?.init(a);
+    const cases = [_]struct { []const u8, u128 }{
+        .{ "fn f()->i32{let x=7;match x{0=>1,_=>x+3}}", 10 },
+        .{ "fn f()->i32{match 5 {x if x<4=>0, x if x==5=>x+1, _=>2}}", 6 },
+        .{ "fn f()->i32{match 7 {0..=2=>1, 3|7=>3, _=>2}}", 3 },
+        .{ "fn f()->i32{loop{break 9;}}", 9 },
+        .{ "fn f()->i32{let mut x=1;if x==1{x=8;}x}", 8 },
+        .{ "fn f()->i32{let x=12;x/3}", 4 },
+        .{ "fn f()->i32{let x=8;let ref y=x;*y}", 8 },
+        .{ "fn f()->i32{if let 1=1 && true {9}else{3}}", 9 },
+        .{ "fn f()->i32{let 1=2 else{return 7};3}", 7 },
+        .{ "fn f()->i32{if false && true {1}else{5}}", 5 },
+    };
+    for (cases) |case| {
+        errdefer std.debug.print("source: {s}\n", .{case[0]});
+        Input.source = case[0];
+        const names = try rust.names.build(a, .{ .symbols = symbols, .id = @fromBackingInt(0), .name = "sample", .file = "flow.rs", .read = Input.read, .edition = .rust2024 });
+        try t.expectEqual(0, names.faults().len);
+        var db = try rust.items.Database(rust.names.Crate).init(a, symbols, ts.global, &.{&names}, &.{names.rows.len}, 1);
+        var q = db.worker(a, 0);
+        try q.buildIndex();
+        const h = try rust.body.lower(a, &names, names.children(names.table.root)[0], symbols);
+        const checked = try rust.body.check(a, ts, &q, &h, .rust2024);
+        try t.expectEqual(0, checked.faults.len);
+        const out = try flow.runWithItems(a, ts, &q, &h, &checked, .i32, .rust2024, true);
+        try t.expect(out == .body);
+        try t.expectEqual(case[1], try eval(a, ts, &out.body, &.{}));
+    }
+}
+
+test "rust.flow parameter cleanup shares suffix and unwinds in reverse order" {
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const ts = try types(a);
+    const input = try fixture(a, ts, .destructors, 0);
+    var facts: @import("build/facts.zig").Facts = .{};
+    try facts.behavior.put(a, input.types.local_ty[0], .drop);
+    const b = try @import("build/mod.zig").withFacts(a, ts, &input.h, &input.types, .i32, .rust2024, true, facts);
+    const checked = try flow.lower(a, ts, &b);
+    try t.expect(checked == .body);
+    const op = b.blocks[0].terminator.assert;
+    const normal = b.blocks[@backingInt(op.target)].terminator.drop;
+    const cleanup = b.blocks[@backingInt(op.unwind.cleanup)].terminator.drop;
+    try t.expectEqual(2, @backingInt(normal.place.local));
+    try t.expectEqual(normal.place.local, cleanup.place.local);
+    try t.expectEqual(normal.unwind.cleanup, cleanup.target);
+    try t.expectEqual(1, @backingInt(b.blocks[@backingInt(cleanup.target)].terminator.drop.place.local));
+    try t.expectEqual(1, @backingInt(b.blocks[@backingInt(normal.target)].terminator.drop.place.local));
+}
+
+test "rust.flow closure environment and captured loan lifetime" {
+    const rust = @import("../mod.zig");
+    const Input = struct {
+        threadlocal var source: []const u8 = "";
+        fn read(_: A, _: []const u8) anyerror![]const u8 {
+            return source;
+        }
+    };
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const symbols = try a.create(rust.names.Symbols);
+    try symbols.init(a);
+    const ts: ty.Types = .{ .global = try a.create(ty.Global), .local = try a.create(ty.Types.Local) };
+    try ts.global.init(a);
+    try ts.local.?.init(a);
+    const cases = [_]struct { []const u8, u16 }{
+        .{ "fn f(x:&mut i32)->i32 {let y=&*x; let z=&*y; *z}", 0 },
+        .{ "fn f(x:&mut i32)->i32 {let y=&*x; *x=3; *y}", 506 },
+        .{ "fn f(x:&mut i32)->i32 {let y=&mut *x; *y=3; *x}", 0 },
+        .{ "fn f(x:&[i32],i:usize)->i32 {x[i]}", 0 },
+        .{ "fn f(x:&mut [i32],i:usize)->i32 {let y=&x[i]; x[0]=2; *y}", 506 },
+        .{ "fn f(x:i32)->i32 {let y=&(x+1); *y}", 0 },
+        .{ "fn f(x:i32)->i32 {let ref y=4; x+*y}", 0 },
+        .{ "fn f(x:&i32)->&i32 {&*x}", 0 },
+        .{ "fn f(x:&(i32,i32))->&i32 {&x.1}", 0 },
+        .{ "fn f(x:&'static i32)->i32 {let y:&'static i32=x; *y}", 0 },
+        .{ "fn f(x:i32)->i32 {let y:&'static i32=&x; *y}", 597 },
+        .{ "fn f(x:i32)->i32 {(x,2).0}", 0 },
+        .{ "fn f(x:i32)->i32 {let y=&(x,2).0; *y}", 0 },
+        .{ "fn f(x:i32)->i32 {let a=[x,2]; let r:&[i32]=&a; r[0]}", 0 },
+        .{ "fn f(x:&mut &mut i32)->i32 {let y=*x; *y}", 507 },
+        .{ "fn f(x:&[&mut i32])->i32 {let y=x[0]; *y}", 508 },
+        .{ "fn f(x:&mut i32)->i32 {let y=&mut *x; let z=&mut *x; *y+*z}", 499 },
+        .{ "fn f(x:&mut i32)->i32 {let y=&mut *x; *x+*y}", 503 },
+        .{ "fn f(_:i32)->&'static i32 {&42}", 0 },
+        .{ "fn f(_:i32)->&'static i32 {let y=&42; y}", 0 },
+        .{ "fn f(x:&i32)->i32 {*x=3; *x}", 594 },
+        .{ "fn f(x:i32)->i32 {let _n=2.5f32; x}", 0 },
+        .{ "fn f(x:i32)->i32 {let _p=&x as *const i32; x}", 0 },
+        .{ "fn f(t:(i32,i32))->i32 {let add=|x:i32| x+t.1; add(2)}", 0 },
+        .{ "fn f(mut x:i32)->i32 {let mut inc=|| {x+=1;}; inc(); x}", 0 },
+        .{ "fn f(mut x:i32)->i32 {let get=|| x; x=2; get()}", 506 },
+        .{ "fn f(mut x:i32)->i32 {let get=move || x; x=2; get()}", 0 },
+    };
+    for (cases) |case| {
+        errdefer std.debug.print("source: {s}\n", .{case[0]});
+        Input.source = case[0];
+        const names = try rust.names.build(a, .{ .symbols = symbols, .id = @fromBackingInt(0), .name = "sample", .file = "flow.rs", .read = Input.read, .edition = .rust2024 });
+        try t.expectEqual(0, names.faults().len);
+        var db = try rust.items.Database(rust.names.Crate).init(a, symbols, ts.global, &.{&names}, &.{names.rows.len}, 1);
+        var q = db.worker(a, 0);
+        try q.buildIndex();
+        const h = try rust.body.lower(a, &names, names.children(names.table.root)[0], symbols);
+        const checked = try rust.body.check(a, ts, &q, &h, .rust2024);
+        try t.expectEqual(0, checked.faults.len);
+        var children: std.ArrayList(rust.graph.Body) = .empty;
+        const sig = try q.signature(h.owner);
+        const terms = ts.items(ts.get(sig.sig).sig.tys);
+        const output = try rust.types.fold.erase(ts, terms[terms.len - 1].term());
+        const out = try flow.family(a, ts, &q, &h, &checked, output, .rust2024, true, &children);
+        if (case[1] != 0) {
+            try t.expect(out == .fault);
+            try t.expectEqual(case[1], @backingInt(out.fault.code));
+        } else {
+            try t.expect(out == .body);
+            try t.expectEqual(checked.closures.len, children.items.len);
+            if (children.items.len == 0) continue;
+            try t.expectEqual(checked.closures[0].def, children.items[0].owner);
+            try t.expectEqual(.lowered, children.items[0].phase);
+        }
+    }
+}
+
+test "rust.flow copy repeats keep the typed length without expanding operands" {
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const ts = try types(a);
+    for ([_]usize{ 0, 1, 100000 }) |count| {
+        const b = try fixture(a, ts, .repeated, count);
+        const out = try flow.run(a, ts, &b.h, &b.types, .i32, .rust2024, true);
+        try t.expect(out == .body);
+        try t.expectEqual(0, out.body.operands.len);
+        for (out.body.statements) |st| {
+            if (st != .assign or st.assign.value != .repeat) continue;
+            try t.expectEqual(count, ts.get(st.assign.value.repeat.len).ct_int.w0);
+            break;
+        } else return error.MissingRepeat;
+    }
+}
+
+test "rust.flow receiver reservation permits argument reads until call activation" {
+    const g = @import("graph.zig");
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const ts = try types(a);
+    const o = origin(0);
+    const x = g.Place.of(@fromBackingInt(1));
+    const receiver = g.Place.of(@fromBackingInt(2));
+    const other = g.Place.of(@fromBackingInt(3));
+    const callee = try ts.make(.{ .fn_def = .{ .def = .fromRaw(1), .args = .no_args } });
+    const exclusive = try ts.make(.{ .ref = .{ .ty = .i32, .mutability = .mut, .region = .re_erased } });
+    const shared = try ts.make(.{ .ref = .{ .ty = .i32, .mutability = .not, .region = .re_erased } });
+    for ([_]bool{ false, true }) |overlap| {
+        const b: g.Body = .{
+            .phase = .built,
+            .owner = .fromRaw(0),
+            .args = 1,
+            .locals = &.{
+                .{ .ty = .i32, .mutable = true, .origin = o },
+                .{ .ty = .i32, .mutable = true, .origin = o },
+                .{ .ty = exclusive, .mutable = true, .origin = o },
+                .{ .ty = if (overlap) shared else .i32, .mutable = true, .origin = o },
+            },
+            .statements = &.{
+                .{ .assign = .{ .place = receiver, .value = .{ .ref = .{ .place = x, .region = @fromBackingInt(1), .kind = .two_phase } } } },
+                .{ .assign = .{ .place = other, .value = if (overlap) .{ .ref = .{ .place = x, .region = @fromBackingInt(2), .kind = .shared } } else .{ .use = .{ .copy = x } } } },
+            },
+            .statement_origins = &.{ o, origin(1) },
+            .blocks = &.{
+                .{ .origin = origin(2), .statements = .{ .len = 2 }, .terminator = .{ .call = .{
+                    .callee = .{ .constant = .{ .ty = callee, .value = .zero_sized } },
+                    .args = .{ .len = 2 },
+                    .dest = .of(.ret),
+                    .target = @fromBackingInt(1),
+                    .unwind = .resume_,
+                } } },
+                .{ .origin = o, .statements = .{}, .terminator = .return_ },
+            },
+            .operands = &.{ .{ .move = receiver }, .{ .copy = other } },
+            .targets = &.{},
+            .projections = &.{},
+            .promoted = &.{},
+            .asms = &.{},
+            .annotations = &.{},
+        };
+        const out = try flow.lower(a, ts, &b);
+        if (overlap) {
+            try t.expect(out == .fault);
+            try t.expectEqual(.conflict, out.fault.code);
+            try t.expectEqual(origin(2).token, out.fault.origin.token);
+        } else {
+            try t.expect(out == .body);
+            try t.expectEqual(.mutable, out.body.statements[0].assign.value.ref.kind);
+        }
+    }
+}
+
+test "rust.flow failed if let drops the scrutinee before else starting in 2024" {
+    const g = @import("graph.zig");
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const ts = try types(a);
+    const input = try fixture(a, ts, .rescope, 0);
+    var facts: @import("build/facts.zig").Facts = .{};
+    try facts.behavior.put(a, input.types.local_ty[0], .drop);
+    for ([_]@import("../ids.zig").Edition{ .rust2021, .rust2024 }) |edition| {
+        const b = try @import("build/mod.zig").withFacts(a, ts, &input.h, &input.types, .i32, edition, true, facts);
+        try flow.validate(&b);
+        const branch = b.blocks[0].terminator.switch_int;
+        const temp = branch.value.copy.local;
+        var id: g.Block = branch.otherwise.?;
+        var assigned = false;
+        for (0..b.blocks.len) |_| {
+            const block = b.blocks[@backingInt(id)];
+            const range = block.statements;
+            for (b.statements[range.start..][0..range.len]) |stmt| {
+                if (stmt == .assign and stmt.assign.place.local == .ret) assigned = true;
+            }
+            switch (block.terminator) {
+                .goto => |next| id = next,
+                .drop => |drop| {
+                    try t.expectEqual(temp, drop.place.local);
+                    try t.expectEqual(edition == .rust2021, assigned);
+                    break;
+                },
+                else => return error.MissingScrutineeDrop,
+            }
+        } else return error.MissingScrutineeDrop;
+        const checked = try flow.lower(a, ts, &b);
+        try t.expect(checked == .body);
+    }
+}

@@ -56,6 +56,8 @@ pub const Closure = struct {
 
 pub const BindingMode = union(enum) { move, ref: ty.Mutability };
 
+pub const Opaque = struct { def: Def, ty: ty.Ty };
+
 pub const Typed = struct {
     expr_ty: []const ty.Ty,
     /// Range of `adjusts` for expression i is `adjust_at[i]..adjust_at[i + 1]`.
@@ -71,6 +73,7 @@ pub const Typed = struct {
     ty_nodes: []const ty.Ty,
     local_ty: []const ty.Ty,
     closures: []const Closure,
+    opaque_defs: []const Opaque = &.{},
     /// Type annotations with their regions kept, for the borrow checker.
     annotations: []const Annotation,
     /// The body is unusable for later stages when any is present.
@@ -90,6 +93,9 @@ pub const Code = enum(u16) {
     projection_mismatch = 271,
     type_annotations_needed = 282,
     mismatched_types = 308,
+    cast_to_bool = 54,
+    cast_to_char = 604,
+    non_primitive_cast = 605,
     invalid_cast = 606,
     no_field = 609,
     no_method = 599,
