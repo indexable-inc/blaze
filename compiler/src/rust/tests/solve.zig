@@ -1713,3 +1713,15 @@ test "rust.body a closure's inputs come through a supertrait, an object's supert
     item.row("fn f(){let mut r=made(); g(&mut r); let x:Ub<u32>=r;}", .mismatched_types);
     try item.end();
 }
+
+// rustc says the same of each: the bound in scope hides the impls also where the goal has variables.
+test "rust.body a bound's argument, or an associated type's value, chooses among the impls of a path" {
+    var t: Table = .{ .after = " #[lang=\"sized\"] trait Z{} struct M<T,R,S>(T,R,S); struct Dy; struct K<const N:usize>; trait Nm{} impl<const N:usize> Nm for K<N>{} struct A; struct Ar<T,const N:usize>([T;N]); struct Vs<T>(*const T); trait Al<R>{type B<T>;} impl<const N:usize> Al<K<N>> for A{type B<T>=Ar<T,N>;} impl Al<Dy> for A{type B<T>=Vs<T>;} type O<T,R>=M<T,R,<A as Al<R>>::B<T>>; impl<T,R:Nm> O<T,R> where A:Al<R>{fn n(x:T)->Self{loop{}}} impl<T> O<T,Dy> where A:Al<Dy>{fn n(k:usize,x:T)->Self{loop{}}} trait Ad{type O:Nm;} #[lang=\"coerce_unsized\"] trait Cu<T>{} struct P<T,D>(T,D); impl<T,D> P<T,D> where A:Al<D>{fn of(m:O<T,D>)->Self{loop{}}}" };
+    t.row("fn f<T,D:Nm>(x:T)->P<T,D> where A:Al<D>{P::of(O::n(x))}", null);
+    t.row("fn f<T,D:Nm>(x:T)->O<T,D> where A:Al<D>{let v=O::n(x); v}", null);
+    t.row("fn f<T,D:Nm,E:Nm>(x:T)->O<T,D> where A:Al<D>+Al<E>{O::n(x)}", .ambiguous_method);
+    t.row("fn f<T,D:Nm>(x:T,h:fn(O<T,Dy>)) where A:Al<D>{h(O::n(x))}", true);
+    t.row("fn f<T,D:Ad>(x:T) where A:Al<D::O>{O::<T,D::O>::n(x);}", null);
+    t.row("fn f<T,D:Ad>(x:T) where A:Al<D::O>{O::<T,D::O>::n(1,x);}", .argument_count);
+    try t.end();
+}

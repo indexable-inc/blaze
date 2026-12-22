@@ -743,7 +743,8 @@ pub fn Solver(comptime Q: type) type {
             const ts = s.ts;
             const p = ts.get(g).is_projection;
             const flags = ts.flags(trait_args);
-            if (p.term.sort != .ty or !(flags.has_param or flags.has_alias or flags.has_placeholder)) return null;
+            // A variable takes the bound's argument, as in a goal of the trait: over `A: Alloc<D>`, `<A as Alloc<?N>>::Buf`.
+            if (p.term.sort != .ty or !(flags.has_param or flags.has_alias or flags.has_placeholder or flags.has_infer)) return null;
             const bound = try bounds.search(s, try s.traitGoal(tr, trait_args), ts.items(trait_args)[0].term()) orelse return null;
             if (bound.status != .yes) return bound;
             return try s.itself(g);
