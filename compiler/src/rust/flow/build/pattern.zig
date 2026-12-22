@@ -752,7 +752,6 @@ pub fn match(s: anytype, e: hir.Expr, d: g.Place) anyerror!void {
     const i = @backingInt(e);
     const m = s.h.exprs[i].match;
     const o = s.h.expr_origins[i];
-    const mark = s.active.items.len;
     const subject = try Subject.evaluate(s, m.value);
     var fakes: Fakes = .{};
     for (s.h.list(m.arms)) |arm| {
@@ -795,9 +794,9 @@ pub fn match(s: anytype, e: hir.Expr, d: g.Place) anyerror!void {
         s.start(next);
     }
     // Exhaustiveness is a precondition of fault-free typed bodies.
+    // The matched value and its temporaries live as long as the statement around the match.
     s.finish(.unreachable_, o);
     s.start(join);
-    try s.end(mark, o);
 }
 
 pub fn scrutinee(s: anytype, e: hir.Expr) anyerror!g.Operand {
