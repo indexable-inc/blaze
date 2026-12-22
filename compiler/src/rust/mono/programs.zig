@@ -468,6 +468,30 @@ pub const all = [_]Program{
     \\    ((h ^ h >> 8 ^ h >> 16) & 255) as i32
     \\}
     },
+    .{ .name = "caller_const", .body =
+    \\use core::panic::Location;
+    \\type L = &'static Location<'static>;
+    \\#[track_caller] const fn line() -> L { Location::caller() }
+    \\#[track_caller] const fn through(_: u8) -> L { line() }
+    \\const fn own() -> L { line() }
+    \\struct Unit;
+    \\impl Unit { #[track_caller] const fn at(&self) -> L { Location::caller() } }
+    \\macro_rules! here { () => { line() } }
+    \\const A: L = line();
+    \\const B: [L; 3] = [ through(1),
+    \\    Unit
+    \\      .at(), here!()];
+    \\static C: (L, L) = (own(), Location::caller());
+    \\const LINE: u32 = line().line() * 100 + line().column();
+    \\const FILE: usize = line().file().len();
+    \\fn hash(l: L) -> u32 { l.line().wrapping_mul(31) ^ l.column() }
+    \\fn run() -> i32 {
+    \\    let mut h = LINE;
+    \\    for l in [A, B[0], B[1], B[2], C.0, C.1, const { line() }] { h = h.wrapping_mul(7) ^ hash(l); }
+    \\    assert_eq!(FILE, A.file().len());
+    \\    ((h ^ h >> 8 ^ h >> 16) & 255) as i32
+    \\}
+    },
     .{ .name = "special", .body =
     \\trait Rank { const N: i32 = 1; fn own(&self) -> i32 { 2 } fn general(&self) -> i32 { 4 } fn base(&self) -> i32 { 8 } }
     \\impl<T> Rank for T { const N: i32 = 16; default fn own(&self) -> i32 { 32 } fn general(&self) -> i32 { 64 } }

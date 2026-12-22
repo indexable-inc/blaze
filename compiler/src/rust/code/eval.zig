@@ -7,6 +7,7 @@ const std = @import("std");
 const IdMap = @import("../map.zig").Map;
 const graph = @import("../flow/graph.zig");
 const ty = @import("../types/ty.zig");
+const ids = @import("../ids.zig");
 const layout = @import("../layout/mod.zig");
 const arrays = @import("arrays.zig");
 const numbers = @import("numbers.zig");
@@ -144,6 +145,10 @@ const Callee = union(enum) {
 pub const Bodies = IdMap(ty.Ty, *const graph.Body);
 /// Makes the body of a call when the call runs, so that a branch not taken needs none.
 pub const Source = struct {
+    /// Whether the body of a definition reports the place of its call as its own.
+    tracked: *const fn (*anyopaque, ids.Def) anyerror!bool,
+    /// The library's record of a place.
+    located: *const fn (*anyopaque, constants.Site) anyerror!constants.ImageId,
     context: *anyopaque,
     load: *const fn (*anyopaque, ty.Ty) anyerror!*const graph.Body,
 };
@@ -171,6 +176,9 @@ pub const Frame = struct {
     fuel: *u64,
     known: *Known,
     source: ?Source = null,
+    caller: ?*const Frame = null,
+    /// The block that runs.
+    at: graph.Block = .entry,
     elements: std.ArrayList(u128) = .empty,
 
     const Array = struct {
@@ -638,6 +646,24 @@ pub const Frame = struct {
         return true;
     }
 
+    /// What `Location::caller` is in this frame.
+    pub fn callerLocation(self: *Frame, dest: Slot) !void {
+        const source = self.source orelse return error.GapCallerLocation;
+        var frame: *const Frame = self;
+        while (try source.tracked(source.context, frame.body.owner)) {
+            frame = frame.caller orelse return error.GapCallerLocation;
+            const end = frame.body.blocks[@backingInt(frame.at)].terminator;
+            // Behind a pointer the place is the callee's own definition.
+            if (end != .call) return error.GapCallerLocation;
+            const item = try graph.operandType(self.ts, frame.body.locals, frame.body.projections, end.call.callee);
+            if (self.ts.tag(item) != .fn_def) return error.GapCallerLocation;
+            if (try virtual.method(self.vtables.registry, item)) |method| if (!method.location) return error.GapCallerLocation;
+        }
+        const site: constants.Site = .{ .crate = frame.body.owner.crate, .origin = frame.body.blocks[@backingInt(frame.at)].origin };
+        const to = try self.loaded.load(self, try source.located(source.context, site));
+        try self.mem.writePointer(dest.address, dest.by(8), to);
+    }
+
     fn execute(self: *Frame, stmt: graph.Statement) !void {
         switch (stmt) {
             .assign => |s| try self.assign(try self.place(s.place), s.value),
@@ -739,7 +765,7 @@ pub const Frame = struct {
         const registers = try self.a.alloc(numbers.Register, about.numbers.count);
         defer self.a.free(registers);
         @memset(registers, .{});
-        var child: Frame = .{ .a = self.a, .ts = self.ts, .body = callee, .locals = locals, .resting = resting, .registers = registers, .about = about, .mem = self.mem, .table = self.table, .loaded = self.loaded, .vtables = self.vtables, .drops = self.drops, .instances = self.instances, .intrinsics = self.intrinsics, .checks = self.checks, .functions = self.functions, .fuel = fuel, .known = self.known, .source = self.source };
+        var child: Frame = .{ .a = self.a, .ts = self.ts, .body = callee, .locals = locals, .resting = resting, .registers = registers, .about = about, .mem = self.mem, .table = self.table, .loaded = self.loaded, .vtables = self.vtables, .drops = self.drops, .instances = self.instances, .intrinsics = self.intrinsics, .checks = self.checks, .functions = self.functions, .fuel = fuel, .known = self.known, .source = self.source, .caller = self };
         defer child.elements.deinit(self.a);
         var whole = about.whole.iterator(.{});
         while (whole.next()) |i| try child.live(i);
@@ -777,6 +803,7 @@ pub const Frame = struct {
         while (true) {
             if (@backingInt(current) >= self.body.blocks.len) return error.InvalidBlock;
             const block = self.body.blocks[@backingInt(current)];
+            self.at = current;
             const statements = try range(graph.Statement, self.body.statements, block.statements);
             for (statements, self.about.numbers.steps[block.statements.start..][0..statements.len]) |*stmt, *known| switch (known.*) {
                 .compute => |*c| try numbers.run(self, c),
