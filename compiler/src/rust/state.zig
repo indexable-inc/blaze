@@ -99,7 +99,6 @@ pub const Gap = error{
     GapConfinedRunner,
     GapConstant,
     GapConstantCheck,
-    GapConstantFunction,
     GapConstantItem,
     GapConstantPattern,
     GapConstantPatternPart,
