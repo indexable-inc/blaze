@@ -1895,6 +1895,24 @@ test "rust.flow a closure hands on what a projection with lifetimes in it owes" 
     });
 }
 
+test "rust.flow a reference in what a closure captured says that a projection with lifetimes lasts as long" {
+    const more = " trait Tr<'a>{type C;} trait De<'a>{type D:'a;} struct R<'a,'p,I:Tr<'a>>(&'p mut I::C,&'a i32); impl<'a,'p,I:Tr<'a>> R<'a,'p,I>{fn one(&mut self){}} struct Q<'a,'p,I:De<'a>>(&'p mut I::D,&'a i32); impl<'a,'p,I:De<'a>> Q<'a,'p,I>{fn one(&mut self){}}" ++
+        " fn run<F:FnOnce()>(f:F){f()} fn w<'p,T:'p>(_:&'p i32,_:T){} fn st<T:'static>(_:T){}";
+    try sources(false, [_]struct { []const u8, u16 }{
+        .{ "fn f<'a,I:Tr<'a>>(x:&mut R<'a,'_,I>){run(||x.one())}" ++ more, 0 },
+        .{ "fn f<'a,I:Tr<'a>>(x:&mut R<'a,'_,I>){run(||run(||x.one()))}" ++ more, 0 },
+        .{ "fn f<'a,I:De<'a>>(x:&mut Q<'a,'_,I>){run(||x.one())}" ++ more, 0 },
+        .{ "fn f<'a,'p,I:Tr<'a>>(y:&'p i32,x:I::C){run(move||w::<'p,I::C>(y,x))}" ++ more, 1 },
+        .{ "fn f<'a,'p,I:Tr<'a>+'p>(y:&'p i32,x:I::C){run(move||w::<'p,I::C>(y,x))}" ++ more, 1 },
+        .{ "fn f<'a:'p,'p,I:Tr<'a>+'p>(y:&'p i32,x:I::C){run(move||w::<'p,I::C>(y,x))}" ++ more, 0 },
+        .{ "fn f<'a,'p,I:Tr<'a>>(y:&'p i32,x:I::C) where I::C:'p{run(move||w::<'p,I::C>(y,x))}" ++ more, 0 },
+        .{ "fn f<'a,I:Tr<'a>>(x:I::C){run(move||st::<I::C>(x))}" ++ more, 1 },
+        .{ "fn f<'a,'p,I:De<'a>>(y:&'p i32,x:I::D){run(move||w::<'p,I::D>(y,x))}" ++ more, 1 },
+        .{ "fn f<'a:'p,'p,I:De<'a>>(y:&'p i32,x:I::D){run(move||w::<'p,I::D>(y,x))}" ++ more, 0 },
+        .{ "fn f<'a,I:De<'a>>(x:I::D){run(move||st::<I::D>(x))}" ++ more, 1 },
+    });
+}
+
 test "rust.flow a closure's written object names a lifetime of the function" {
     const more = " trait V<'a>{} fn need<'r,F:Fn(&mut dyn V<'r>)>(_:F){}";
     try sources(false, [_]struct { []const u8, u16 }{
@@ -1908,6 +1926,21 @@ test "rust.flow an opaque type says what holds for its own items" {
     try sources(false, [_]struct { []const u8, u16 }{
         .{ "fn f<'d,V:En<'d>>(v:V){end::<'d,_>(v.item())}" ++ more, 0 },
         .{ "fn f<'d,V:En<'d>>(v:V){end::<'static,_>(v.item())}" ++ more, 1 },
+    });
+}
+
+test "rust.flow a lifetime that an object in a closure's parameter leaves out is one for all calls" {
+    const items = " trait RS{} impl RS for u8{} impl RS for &u8{} struct Bx<T:?S>(*const T); fn nw<'a>(x:&'a u8)->Bx<dyn RS+'a>{loop{}} fn t0<C,F:FnMut(C)->C>(f:F,c:C)->C{loop{}}";
+    try sources(false, [_]struct { []const u8, u16 }{
+        .{ "fn f(s:Bx<dyn RS>)->Bx<dyn RS>{let f=|s:Bx<dyn RS>|s; f(s)}" ++ items, 0 },
+        .{ "fn f(s:Bx<dyn RS>)->Bx<dyn RS>{let f=|s:Bx<dyn RS>|s; t0(f,s)}" ++ items, 0 },
+        .{ "fn f<'a>(s:Bx<dyn RS+'a>)->Bx<dyn RS+'a>{let f=|s:Bx<dyn RS>|s; f(s)}" ++ items, 0 },
+        .{ "fn f<'a>(s:Bx<dyn RS+'a>)->Bx<dyn RS>{let f=|s:Bx<dyn RS>|s; f(s)}" ++ items, 1 },
+        .{ "fn f(){let f=|s:Bx<dyn RS>|{}; {let x=1u8; f(nw(&x));} f(nw(&2))}" ++ items, 597 },
+        .{ "fn f(){let f=|s:Bx<dyn RS+'_>|{}; {let x=1u8; f(nw(&x));} f(nw(&2))}" ++ items, 0 },
+    });
+    try sources(false, [_]struct { void, []const u8, u16 }{
+        .{ {}, "fn f(s:Bx<dyn RS>)->Bx<dyn RS>{let f=|s:Bx<dyn RS+'_>|s; f(s)}" ++ items, 1 },
     });
 }
 

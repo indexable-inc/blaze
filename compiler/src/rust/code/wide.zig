@@ -324,7 +324,7 @@ test "rust.code checked wide values and flags survive field projection" {
         locals[2].ty = int;
         locals[3].ty = tuple;
         var records: @import("records.zig").Table = .{};
-        try records.put(alloc, tuple, .{ .fields = &.{ int, .bool }, .info = .{ .size = 32, .alignment = 16, .offsets = &.{ 0, 16 } }, .c = false });
+        try records.put(alloc, tuple, .{ .fields = &.{ int, .bool }, .info = &.{ .size = 32, .alignment = 16, .offsets = &.{ 0, 16 } }, .c = false });
         const statements = try alloc.dupe(graph.Statement, body.statements);
         body.statements = statements;
         statements[1].assign.value.use.copy.path.len = 1;

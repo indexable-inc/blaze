@@ -530,6 +530,7 @@ pub const Plan = struct {
             .env = env,
             .expander = if (p.macros) |m| try m.expander(a, p.units, p.built, index, u.env, given) else null,
             .name = u.crate_name,
+            .harness = u.harness,
         };
     }
 };

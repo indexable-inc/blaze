@@ -34,9 +34,8 @@ pub const State = struct {
     /// Names of the compiler's attributes that mean another macro somewhere in the crate, so a glob
     /// import can bring that one. Complete once the crate is.
     renamed: std.AutoHashMapUnmanaged(ids.Symbol, void) = .empty,
-    /// The same names, of the crates that the root takes in with `extern crate`: `macro_use` on one binds them in all
-    /// of the crate, also in the modules before it.
-    crates: std.AutoHashMapUnmanaged(ids.Symbol, void) = .empty,
+    /// Those that `#[macro_use]` on an `extern crate` can bring to every module.
+    everywhere: std.AutoHashMapUnmanaged(ids.Symbol, void) = .empty,
     /// By the attribute: its variant.
     defaults: IdMap(Place, Place) = .empty,
     opaque_items: std.ArrayList(Pending) = .empty,
@@ -97,22 +96,22 @@ pub fn noteImports(c: *Crate, scope: ids.Def, p: Place) !void {
         },
     }
 }
-/// The same for an `extern crate` in the root.
+/// Notes what `extern crate name` can bring, for `awaited`: it stands behind modules that see its macros.
 pub fn noteCrate(c: *Crate, name: ids.Symbol) !void {
     const target = try c.externalCrate(name) orelse return;
     if (target == c.table.root) return;
     var names = c.home(target).builtins.attributes.renamed.keyIterator();
-    while (names.next()) |x| try c.builtins.attributes.crates.put(c.a, x.*, {});
+    while (names.next()) |x| try c.builtins.attributes.everywhere.put(c.a, x.*, {});
 }
 /// Whether an import around `scope` binds the one word that an attribute is.
 fn awaited(c: *const Crate, scope: ids.Def, at: Place) bool {
     const state = &c.builtins.attributes;
-    if (state.imported.count() == 0 and state.globs.count() == 0 and state.crates.count() == 0) return false;
+    if (state.imported.count() == 0 and state.globs.count() == 0 and state.everywhere.count() == 0) return false;
     const t = c.ast(at.buffer);
     const q = t.as(.path, t.as(.attr, at.node).path);
     if (q.segments.len != 1 or q.global == .yes) return false;
     const name = c.symbol(at, t.token(t.list(q.segments)[0]));
-    if (state.crates.contains(name)) return true;
+    if (state.everywhere.contains(name)) return true;
     const renamed = state.renamed.contains(name);
     const module = c.table.enclosingModule(scope);
     var s = scope;
