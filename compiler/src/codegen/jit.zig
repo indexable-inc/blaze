@@ -124,7 +124,7 @@ const Arm = struct {
     }
 };
 
-const dlsym = @import("../store/os_fast.zig").dlsym;
+const os_fast = @import("../store/os_fast.zig");
 
 pub const X86 = struct {
     pub const Error = error{ InvalidInstruction, OutOfRange };
@@ -195,6 +195,7 @@ pub const JitError = X86.Error || error{
     EmptyImage,
     InvalidGlobalAlignment,
     UnresolvedExternSymbol,
+    LibraryOpenFailed,
     FnOutOfBounds,
     OutOfMemory,
 } || std.posix.MMapError || std.process.ProtectMemoryError;
@@ -239,20 +240,42 @@ pub const JitArena = struct {
         return loadReserved(allocator, compiled, current_module, null, patches);
     }
 
+    // Split names as the PE linker does, so a run and a build bind the same export.
+    fn importSymbol(name: [:0]const u8) ?*anyopaque {
+        const pe = @import("pe_coff.zig");
+        const import = pe.Import.parse(name) catch return null;
+        const export_name = name[name.len - import.name.len ..].ptr;
+        inline for (pe.libraries, 0..) |library, group| {
+            if (import.group == group) return os_fast.moduleSymbol(library, export_name);
+        }
+        return null;
+    }
+
+    // Never closed: running code can publish an address that outlives this arena.
+    fn openLibrary(allocator: Allocator, path: []const u8) JitError!*anyopaque {
+        const name = try allocator.dupeSentinel(u8, path, 0);
+        defer allocator.free(name);
+        return std.c.dlopen(name.ptr, .{ .NOW = true }) orelse error.LibraryOpenFailed;
+    }
+
     fn lookup(allocator: Allocator, sym: []const u8) JitError!usize {
         const is_darwin = comptime builtin.os.tag.isDarwin();
         const rtld_default: ?*anyopaque = if (is_darwin) @ptrFromInt(@as(usize, @bitCast(@as(isize, -2)))) else null;
-        var name: []const u8 = sym;
+        const import = if (comptime builtin.os.tag == .windows) ssa.Import{ .name = sym } else ssa.Import.parse(sym) catch return error.UnresolvedExternSymbol;
+        var name = import.name;
         if (name.len != 0 and name[0] == 1) {
             name = name[1..];
             if (is_darwin and std.mem.startsWith(u8, name, "_")) name = name[1..];
         }
         if (name.len == 0 or std.mem.findScalar(u8, name, 0) != null) return error.UnresolvedExternSymbol;
-        if (@import("../store/os_fast.zig").linuxGuestSymbol(name)) |address| return address;
-        if (executable.live and std.mem.eql(u8, name, "fork")) return @intFromPtr(&executable.fork);
+        if (import.library == null) {
+            if (os_fast.linuxGuestSymbol(name)) |address| return address;
+            if (executable.live and std.mem.eql(u8, name, "fork")) return @intFromPtr(&executable.fork);
+        }
         const c_name = try allocator.dupeSentinel(u8, name, 0);
         defer allocator.free(c_name);
-        const address = dlsym(rtld_default, c_name.ptr) orelse {
+        const found = if (comptime builtin.os.tag == .windows) importSymbol(c_name) else os_fast.dlsym(if (import.library) |path| try openLibrary(allocator, path) else rtld_default, c_name.ptr);
+        const address = found orelse {
             if (builtin.is_test) std.debug.print("unresolved JIT symbol {s}\n", .{name});
             return error.UnresolvedExternSymbol;
         };

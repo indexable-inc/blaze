@@ -489,6 +489,50 @@ pub fn thunk(a: std.mem.Allocator, ts: rust.ty.Types, signature: rust.ty.Sig, sy
     return b.finish();
 }
 
+/// The import spelling of a foreign item: `library!name` when its block links a framework.
+pub fn importName(a: std.mem.Allocator, q: *rust.session.Database.Worker, block: rust.ids.Def, d: rust.ids.Def) ![]const u8 {
+    const name = try linkName(a, q, d);
+    if (std.mem.findScalar(u8, name, '!') != null) return error.GapForeignName;
+    const framework = try linkedFramework(a, q, block) orelse return name;
+    return std.fmt.allocPrint(a, "/System/Library/Frameworks/{0s}.framework/{0s}!{1s}", .{ framework, name });
+}
+
+// A framework's install path follows from its name. Every other kind needs a library search.
+fn linkedFramework(a: std.mem.Allocator, q: *rust.session.Database.Worker, block: rust.ids.Def) !?[]const u8 {
+    var result: ?[]const u8 = null;
+    for (q.attrs(block)) |place| {
+        const home = q.db.crates[block.crate];
+        const tree = &q.src(block, place).tree;
+        if (tree.tag(place.node) != .attr) continue;
+        const attr = tree.as(.attr, place.node);
+        const segments = tree.list(tree.as(.path, attr.path).segments);
+        if (segments.len != 1) continue;
+        const v = home.view(place.buffer);
+        if (!std.mem.eql(u8, v.word(@backingInt(tree.token(segments[0]))), "link")) continue;
+        var i = @backingInt(attr.args.start);
+        const end = @backingInt(attr.args.end);
+        if (result != null or end - i < 2 or v.tokens.tags[i] != .l_paren or v.mate[i] + 1 != end) return error.GapLinkedLibrary;
+        i += 1;
+        var name: ?[]const u8 = null;
+        var framework = false;
+        while (i + 1 < end) : (i += 4) {
+            if (i + 3 >= end or v.tokens.tags[i + 1] != .eq) return error.GapLinkedLibrary;
+            const value = try @import("../names/builtin.zig").decode(a, v, i + 2);
+            const key = v.word(i);
+            if (std.mem.eql(u8, key, "name")) {
+                name = value;
+            } else if (std.mem.eql(u8, key, "kind") and std.mem.eql(u8, value, "framework")) {
+                framework = true;
+            } else return error.GapLinkedLibrary;
+            if (i + 4 < end and v.tokens.tags[i + 3] != .comma) return error.GapLinkedLibrary;
+        }
+        const found = name orelse return error.GapLinkedLibrary;
+        if (!framework or found.len == 0 or std.mem.findAny(u8, found, "/!\x00") != null) return error.GapLinkedLibrary;
+        result = found;
+    }
+    return result;
+}
+
 pub fn linkName(a: std.mem.Allocator, q: *rust.session.Database.Worker, d: rust.ids.Def) ![]const u8 {
     var result: ?[]const u8 = null;
     for (q.attrs(d)) |place| {
@@ -509,6 +553,49 @@ pub fn linkName(a: std.mem.Allocator, q: *rust.session.Database.Worker, d: rust.
     return result orelse q.text(q.name(d));
 }
 
+test "rust.code a framework import reaches the library its block names" {
+    if (@import("builtin").os.tag != .macos or @import("builtin").cpu.arch != .aarch64) return error.SkipZigTest;
+    const t = std.testing;
+    const head =
+        \\#![feature(no_core,lang_items)]
+        \\#![no_core]
+        \\#![no_main]
+        \\#[lang="pointee_sized"] pub trait PointeeSized {}
+        \\#[lang="meta_sized"] pub trait MetaSized: PointeeSized {}
+        \\#[lang="sized"] pub trait Sized: MetaSized {}
+        \\
+    ;
+    const tail =
+        \\ unsafe extern "C" { #[link_name="CFStringConvertEncodingToWindowsCodepage"] fn page(x:u32)->i32; }
+        \\#[unsafe(no_mangle)] pub extern "C" fn main()->i32 { unsafe { page(134217984) } }
+    ;
+    inline for (.{
+        .{ "#[link(name=\"CoreFoundation\", kind=\"framework\")]", null },
+        .{ "#[link(kind=\"framework\", name=\"CoreFoundation\",)]", null },
+        .{ "#[link(name=\"z\")]", error.GapLinkedLibrary },
+        .{ "#[link(name=\"CoreFoundation\", kind=\"static\")]", error.GapLinkedLibrary },
+        .{ "#[link(kind=\"framework\")]", error.GapLinkedLibrary },
+    }) |case| {
+        var arena = std.heap.ArenaAllocator.init(t.allocator);
+        defer arena.deinit();
+        const a = arena.allocator();
+        const mono = @import("mod.zig");
+        var out: mono.Product = .{};
+        errdefer std.debug.print("{s}: {?s}\n", .{ case[0], out.fault });
+        const answer = mono.single(a, head ++ case[0] ++ tail, null, &out);
+        if (@as(?anyerror, case[1])) |fault| {
+            try t.expectError(fault, answer);
+            continue;
+        }
+        try answer;
+        try t.expectEqualStrings("/System/Library/Frameworks/CoreFoundation.framework/CoreFoundation!CFStringConvertEncodingToWindowsCodepage", out.module.extern_syms.items[0]);
+        var code = try @import("../../codegen/aarch64.zig").compileForTest(a, &out.module);
+        var image = try @import("../../codegen/jit.zig").JitArena.load(a, &code);
+        defer image.deinit();
+        const run = try image.getFn(*const fn () callconv(.c) i32, out.entry);
+        try t.expectEqual(65001, run());
+    }
+}
 // Code emits symbolic addresses as pool offsets. Classify them before
 // native caching so writable addresses always carry a global relocation.
 pub const Globals = struct {
