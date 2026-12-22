@@ -458,6 +458,14 @@ test "rust.body a parameter that `cfg` removes is no parameter" {
     try table.end();
 }
 
+test "rust.body what a method returns is `Send` where its trait says so" {
+    var table: Table = .{ .after = " #[lang=\"sized\"] trait Sized{} auto trait Send{} impl<X:?Sized> !Send for *const X{} trait P{} struct O<X>(X); trait T{fn m(&self)->O<impl P+Send>;} struct Q; impl P for Q{} struct R(*const u8); impl P for R{}" };
+    // Every verdict is rustc's.
+    table.row("impl T for u8{fn m(&self)->O<impl P>{O(Q)}}", null);
+    table.row("impl T for u8{fn m(&self)->O<impl P>{O(R(loop{}))}}", .unsatisfied_bound);
+    try table.end();
+}
+
 test "rust.body inference learns from every goal that has one answer" {
     const decl =
         \\ #[lang="sized"] trait Sized{} #[lang="copy"] trait Copy{} impl Copy for u8{}

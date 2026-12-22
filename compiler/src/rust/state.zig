@@ -310,6 +310,7 @@ pub const Gap = error{
     GapProbeDefinition,
     GapProjection,
     GapProjectionOwnership,
+    GapQuantifiedOutlives,
     GapRangeDeref,
     GapRangeIndex,
     GapRangeProofRounds,
