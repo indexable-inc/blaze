@@ -14,6 +14,7 @@ const paths = @import("../paths.zig");
 const Origin = @import("../../body/hir.zig").Origin;
 const Facts = @import("../build/facts.zig").Facts;
 const States = @import("../states.zig").States;
+const Masks = @import("../states.zig").Masks;
 const A = std.mem.Allocator;
 const Key = paths.Key;
 const none = std.math.maxInt(u32);
@@ -125,7 +126,6 @@ fn Pass(comptime Q: type) type {
         width: usize = 0,
         /// By block.
         states: States(Word) = undefined,
-        state: []Word = &.{},
         /// What the statements of the block at hand do so far, and the words of it that are not empty.
         effect: []Effect = &.{},
         touched: std.ArrayList(u32) = .empty,
@@ -256,7 +256,7 @@ fn Pass(comptime Q: type) type {
         // The state.
 
         fn bitOf(s: *const S, comptime row: []const u8, bit: u32) bool {
-            return @field(s.state[bit / 64], row) >> @intCast(bit % 64) & 1 != 0;
+            return @field(s.states.get(bit / 64), row) >> @intCast(bit % 64) & 1 != 0;
         }
         fn dynamic(s: *const S, id: u32) bool {
             const bit = s.nodes.items[id].bit;
@@ -266,7 +266,7 @@ fn Pass(comptime Q: type) type {
         fn divided(s: *const S, id: u32) bool {
             const node = s.nodes.items[id];
             var it: Masks = .{ .at = node.bit + 1, .end = node.end };
-            while (it.next()) |m| if (s.state[m.word].split & m.bits != 0) return true;
+            while (it.next()) |m| if (s.states.get(m.word).split & m.bits != 0) return true;
             return false;
         }
 
@@ -285,7 +285,7 @@ fn Pass(comptime Q: type) type {
                 e.split &= ~m.bits;
                 if (live) e.live |= m.bits else e.live &= ~m.bits;
             } else {
-                const w = &s.state[m.word];
+                const w = s.states.at(m.word);
                 w.split &= ~m.bits;
                 if (live) {
                     w.live |= m.bits;
@@ -297,7 +297,7 @@ fn Pass(comptime Q: type) type {
             };
             if (live or node.parent == none) return;
             const bit = @as(u64, 1) << @intCast(node.bit % 64);
-            if (s.phase == .solve) (try s.touch(node.bit / 64)).split |= bit else s.state[node.bit / 64].split |= bit;
+            if (s.phase == .solve) (try s.touch(node.bit / 64)).split |= bit else s.states.at(node.bit / 64).split |= bit;
         }
 
         fn touch(s: *S, word: usize) !*Effect {
@@ -352,7 +352,6 @@ fn Pass(comptime Q: type) type {
             }
             s.phase = .emit;
             s.states = try .init(s.a, n, w);
-            s.state = s.states.words();
             for (s.roots, 0..) |root, l| if (root != none) {
                 try s.turn(root, l > 0 and l <= s.b.args, undefined);
             };
@@ -427,7 +426,7 @@ fn Pass(comptime Q: type) type {
         fn before(s: *S, i: usize) void {
             s.states.load(i);
             for (s.edits.items[if (i == 0) 0 else s.ends[i - 1]..s.ends[i]]) |edit| {
-                const w = &s.state[edit.word];
+                const w = s.states.at(edit.word);
                 const e = edit.effect;
                 w.* = .{
                     .live = w.live & ~e.touched | e.live,
@@ -813,18 +812,3 @@ fn Pass(comptime Q: type) type {
         }
     };
 }
-
-/// The words that hold the bits `at..end`.
-const Masks = struct {
-    at: u32,
-    end: u32,
-
-    fn next(it: *Masks) ?struct { word: usize, bits: u64 } {
-        if (it.at >= it.end) return null;
-        const low = it.at % 64;
-        const n = @min(64 - low, it.end - it.at);
-        const bits = (if (n == 64) ~@as(u64, 0) else (@as(u64, 1) << @intCast(n)) - 1) << @intCast(low);
-        defer it.at += n;
-        return .{ .word = it.at / 64, .bits = bits };
-    }
-};

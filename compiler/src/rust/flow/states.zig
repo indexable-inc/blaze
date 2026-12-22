@@ -1,10 +1,26 @@
 //! The state of an analysis at the start of each block. Blocks next to each other differ in a few values, so a row is
 //! made of pages, and a page that did not change is the same one in both rows: memory follows what the blocks change,
-//! not blocks times values.
+//! not blocks times values. A page that the state still shares with its row costs one comparison of two numbers, so time
+//! follows the changes too.
 const std = @import("std");
 const A = std.mem.Allocator;
 
 const page_len = 16;
+
+/// The words that hold the bits from `at` to `end`.
+pub const Masks = struct {
+    at: u32,
+    end: u32,
+
+    pub fn next(it: *Masks) ?struct { word: usize, bits: u64 } {
+        if (it.at >= it.end) return null;
+        const low = it.at % 64;
+        const n = @min(64 - low, it.end - it.at);
+        const bits = (if (n == 64) ~@as(u64, 0) else (@as(u64, 1) << @intCast(n)) - 1) << @intCast(low);
+        defer it.at += n;
+        return .{ .word = it.at / 64, .bits = bits };
+    }
+};
 
 /// `Word` starts as `.{}`, the state of a block that nothing reaches, and has `join(*Word, Word) bool`, which only adds.
 pub fn States(comptime Word: type) type {
@@ -24,6 +40,9 @@ pub fn States(comptime Word: type) type {
         /// The state being changed, and the page that each part of it was read from.
         state: []Word,
         from: []u32,
+        /// The parts that can differ from the page they were read from, and a list of them.
+        dirty: []bool,
+        dirtied: std.ArrayList(u32),
 
         const Self = @This();
 
@@ -36,11 +55,16 @@ pub fn States(comptime Word: type) type {
             const from = try a.alloc(u32, span);
             errdefer a.free(from);
             @memset(from, 0);
+            const dirty = try a.alloc(bool, span);
+            errdefer a.free(dirty);
+            @memset(dirty, false);
+            var dirtied: std.ArrayList(u32) = try .initCapacity(a, span);
+            errdefer dirtied.deinit(a);
             // Whole pages. What lies behind the width stays empty.
             const state = try a.alloc(Word, span * stride);
             errdefer a.free(state);
             @memset(state, .{});
-            var s: Self = .{ .a = a, .width = width, .stride = stride, .span = span, .rows = table, .state = state, .from = from };
+            var s: Self = .{ .a = a, .width = width, .stride = stride, .span = span, .rows = table, .state = state, .from = from, .dirty = dirty, .dirtied = dirtied };
             errdefer s.pages.deinit(a);
             try s.pages.appendNTimes(a, .{}, stride);
             // One more than slots, so that it is never free.
@@ -51,30 +75,48 @@ pub fn States(comptime Word: type) type {
         pub fn deinit(s: *Self) void {
             s.a.free(s.rows);
             s.a.free(s.from);
+            s.a.free(s.dirty);
+            s.dirtied.deinit(s.a);
             s.a.free(s.state);
             s.pages.deinit(s.a);
             s.users.deinit(s.a);
             s.free.deinit(s.a);
         }
 
-        pub fn words(s: *const Self) []Word {
-            return s.state[0..s.width];
+        pub fn get(s: *const Self, i: usize) Word {
+            return s.state[0..s.width][i];
+        }
+        /// A word to change.
+        pub fn at(s: *Self, i: usize) *Word {
+            const p = if (s.span == 1) 0 else i / page_len;
+            if (!s.dirty[p]) {
+                s.dirty[p] = true;
+                s.dirtied.appendAssumeCapacity(@intCast(p));
+            }
+            return &s.state[0..s.width][i];
         }
 
-        /// Makes `words` the state of a row.
+        /// Makes the state that of a row.
         pub fn load(s: *Self, row: usize) void {
-            for (s.rows[row * s.span ..][0..s.span], s.from, 0..) |id, *from, i| {
+            const ids = s.rows[row * s.span ..][0..s.span];
+            for (s.dirtied.items) |i| {
+                s.dirty[i] = false;
+                if (ids[i] == s.from[i]) @memcpy(s.part(i), s.page(ids[i]));
+            }
+            s.dirtied.clearRetainingCapacity();
+            for (ids, s.from, 0..) |id, *from, i| if (id != from.*) {
                 @memcpy(s.part(i), s.page(id));
                 s.hold(from, id);
-            }
+            };
         }
 
-        /// Adds `words` to a row. Whether that changed the row.
+        /// Adds the state to a row. Whether that changed the row.
         pub fn join(s: *Self, row: usize) A.Error!bool {
+            for (s.dirtied.items) |i| s.dirty[i] = !same(s.part(i), s.page(s.from[i]));
             var changed = false;
             for (s.rows[row * s.span ..][0..s.span], s.from, 0..) |*to, *from, i| {
+                if (to.* == from.* and !s.dirty[i]) continue;
                 const state = s.part(i);
-                if (to.* == from.* and same(state, s.page(to.*))) continue;
                 var sum: [page_len]Word = undefined;
                 const all = sum[0..s.stride];
                 @memcpy(all, s.page(to.*));
@@ -86,10 +128,19 @@ pub fn States(comptime Word: type) type {
                 changed = true;
                 if (same(all, state)) {
                     // The next blocks take the page from here.
-                    if (!same(state, s.page(from.*))) try s.publish(from, state);
+                    if (s.dirty[i]) {
+                        try s.publish(from, state);
+                        s.dirty[i] = false;
+                    }
                     s.hold(to, from.*);
                 } else if (s.users.items[to.*] == 1) @memcpy(s.page(to.*), all) else try s.publish(to, all);
             }
+            var kept: usize = 0;
+            for (s.dirtied.items) |i| if (s.dirty[i]) {
+                s.dirtied.items[kept] = i;
+                kept += 1;
+            };
+            s.dirtied.shrinkRetainingCapacity(kept);
             return changed;
         }
 
@@ -178,7 +229,7 @@ test "rust.flow states of blocks are those of a dense table" {
                 2, 3, 4 => if (width != 0) {
                     const i = r.uintLessThan(usize, width);
                     const v: Bits = .{ .x = @as(u64, 1) << r.int(u6), .y = if (r.boolean()) 0 else 1 };
-                    s.words()[i] = v;
+                    s.at(i).* = v;
                     state[i] = v;
                 },
                 else => {
@@ -189,11 +240,11 @@ test "rust.flow states of blocks are those of a dense table" {
                     try t.expectEqual(changed, try s.join(row));
                 },
             }
-            try t.expectEqualSlices(Bits, state, s.words());
+            for (state, 0..) |v, i| try t.expectEqual(v, s.get(i));
         }
         for (0..rows) |row| {
             s.load(row);
-            try t.expectEqualSlices(Bits, dense[row * width ..][0..width], s.words());
+            for (dense[row * width ..][0..width], 0..) |v, i| try t.expectEqual(v, s.get(i));
         }
         // Every page is in use or free.
         for (s.users.items, 0..) |users, id| {
@@ -214,7 +265,7 @@ test "rust.flow states take memory for what blocks change" {
     _ = try s.join(0);
     for (0..rows - 1) |row| {
         s.load(row);
-        s.words()[row % width].x |= 1;
+        s.at(row % width).x |= 1;
         try t.expect(try s.join(row + 1));
     }
     try t.expect(s.users.items.len <= rows + 1);
