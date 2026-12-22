@@ -399,7 +399,9 @@ pub const Walk = struct {
             .item_macro_call, .stmt_macro => if (c.output(at)) |given| try w.declared(given),
             .block => |x| for (t.list(x.stmts)) |n| try w.declared(.{ .buffer = at.buffer, .node = n }),
             inline else => |x| if (@hasField(@TypeOf(x), "attrs")) {
-                if (c.owners.get(at)) |def| {
+                if (c.replaced.get(at)) |list| {
+                    for (list) |own| if (c.output(own)) |given| try w.declared(given);
+                } else if (c.owners.get(at)) |def| {
                     if (@TypeOf(x) == @FieldType(tree.Node, "item_macro_rules")) {
                         const outer = w.at;
                         defer w.at = outer;
@@ -407,8 +409,6 @@ pub const Walk = struct {
                         try w.push(w.key(x.name, .macro), .{ .def = def });
                     }
                     for (c.attrs(def)) |own| if (c.output(own)) |given| try w.declared(given);
-                } else if (c.replaced.get(at)) |places| {
-                    for (places) |own| if (c.output(own)) |given| try w.declared(given);
                 } else for (t.list(x.attrs)) |n| if (c.output(.{ .buffer = at.buffer, .node = n })) |given| try w.declared(given);
             },
         }
@@ -474,6 +474,11 @@ pub const Walk = struct {
                 if (x.flags.is_const and old and !w.c.enables(feature) and !@import("stability.zig").allowed(w.c, w.at, token, feature))
                     try w.c.fault(w.at, .feature_gate, "const_closures");
                 w.enclosing = try w.nested(n, .closure);
+                if (x.flags.is_async) {
+                    // `call_once` can need a future of its own. The place still finds the closure.
+                    _ = try w.nested(n, .closure);
+                    try w.c.owners.put(w.c.work, w.at, t.len(), w.enclosing.?);
+                }
             },
             .ty_impl => {
                 // `impl A<T = impl B>` in an argument declares two parameters of the function, not one inside the other.

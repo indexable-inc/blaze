@@ -202,7 +202,7 @@ pub const Dispatch = struct {
         if (callee != .constant or queue.ts.tag(callee.constant.ty) != .fn_def) return null;
         const d = queue.ts.get(callee.constant.ty).fn_def.def;
         // Bounds and promotion items use a crate number past the session's.
-        if (d.crate >= queue.q.db.crates.len) return null;
+        if (d.isMade()) return null;
         return self.ruled(queue, d);
     }
 

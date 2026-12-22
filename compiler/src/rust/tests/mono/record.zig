@@ -58,8 +58,8 @@ const Library = struct {
     /// The crates that programs use beside the library, `middle` first, and what they share about them.
     beside: std.ArrayList(*const names.Crate) = .empty,
     common: ?*record.Common = null,
-    /// Numbers below the program's that no crate of it has.
-    unused: usize = 0,
+    /// Has every number between those crates and the program's own, which is then the last.
+    unused: ?*const names.Crate = null,
 
     fn init(l: *Library, source: S, lanes: u32) !void {
         l.* = .{ .arena = .init(t.allocator), .front = undefined, .db = undefined };
@@ -103,15 +103,11 @@ const Library = struct {
         const n = l.beside.items.len;
         var front: session.Session = try .init(a, try std.mem.concat(a, *const names.Crate, &.{ &.{library}, l.beside.items }));
         front.base = &l.db;
-        if (l.unused != 0) {
-            const none = try a.create(names.Crate);
-            none.* = try .empty(a, front.symbols);
-            try front.crates.appendNTimes(a, none, l.unused);
-        }
         if (l.common) |of| {
             front.common = .{ .of = of, .own = .full };
             for (l.beside.items) |c| front.common.?.own.unset(@backingInt(c.options.id));
         }
+        if (l.unused) |none| try front.crates.appendNTimes(a, none, session.most_crates - 1 - front.crates.items.len);
         const text = try std.mem.concat(a, u8, &.{ "#![no_main] use entry::*; ", if (n != 0) "use middle::*; " else "", "struct L(i32); ", source, " #[unsafe(no_mangle)] pub extern \"C\" fn main()->i32{ f() }" });
         const root = try compile.add(&front, text, product, .rust2024, (&[_]names.Dependency{ .{ .name = "entry", .crate = library }, .{ .name = "middle", .crate = if (n != 0) l.beside.items[0] else library } })[0..@min(2, n + 1)]);
         var db = try front.queries(1);
@@ -196,19 +192,6 @@ test "rust.mono programs share the instances of the crates that all of them use,
     try t.expectEqual(0, budget.used());
 }
 
-// Reduced from addr2line in a score of many crates. Programs share numbers, so the crate of one can have the highest, and
-// the function that a failed bounds check calls still needs a number that no crate has.
-test "rust.mono a program whose crate has the highest number checks bounds" {
-    var l: Library = undefined;
-    try l.init(shared, 1);
-    defer l.deinit();
-    l.unused = session.most_crates - 2;
-    try l.expect("static HERE:[i32;2]=[40,41]; fn pick(i:usize)->i32{HERE[i]} fn f()->i32{pick(1)+at(1)}", 72);
-    l.unused += 1;
-    var product: mono.Product = .{};
-    try t.expectError(error.TooManyDefinitions, l.program(l.arena.allocator(), "fn f()->i32{0}", &product));
-}
-
 // Reduced from a score of many crates. An impl for a refused type could be one for any type, so a search in a program
 // with such an impl fails, and the record of the failure does not name the crate that has it.
 test "rust.mono what fails in one program is made again in the next" {
@@ -224,6 +207,17 @@ test "rust.mono what fails in one program is made again in the next" {
     try t.expectError(error.Reported, l.program(arena.allocator(), "fn f()->i32{middle()}", &product));
     _ = l.beside.pop();
     try l.expect("fn f()->i32{middle()}", whole);
+}
+
+// In the scorer's process a small crate can come after two thousand others that share its numbers.
+test "rust.mono the last crate that has a number can use a function that the compiler makes" {
+    var l: Library = undefined;
+    try l.init(shared, 4);
+    defer l.deinit();
+    try l.addBeside(middle);
+    const none = try names.Crate.empty(l.arena.allocator(), l.front.symbols);
+    l.unused = &none;
+    try l.expect("static T:[i32;2]=[1,2]; fn last(i:usize)->i32{T[i]} fn f()->i32{last(1)+at(1)}", 33);
 }
 
 // Reduced from gix-hash. The lane that makes records for `Common` ends before the program that uses it, and it was the

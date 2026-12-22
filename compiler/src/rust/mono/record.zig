@@ -680,7 +680,7 @@ fn reaches(global: *const ty.Global, x: anytype) bool {
 /// Whether the program says what runs under this name: a foreign declaration, or a definition that gives way.
 fn declared(queue: *Queue, key: T) !bool {
     const d = queue.ts.get(key).fn_def.def;
-    if (d.crate >= queue.q.db.crates.len or queue.q.kind(d) != .fn_ or queue.q.node(d) != .item_fn) return false;
+    if (d.isMade() or queue.q.kind(d) != .fn_ or queue.q.node(d) != .item_fn) return false;
     return queue.q.node(d).item_fn.body == .none or adapters.linkage(queue.q, d) != .external;
 }
 

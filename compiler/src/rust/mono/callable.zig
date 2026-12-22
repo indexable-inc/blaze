@@ -27,7 +27,7 @@ pub fn resumed(queue: anytype, key: T) anyerror!?T {
     const q = queue.q;
     const ts = queue.ts;
     const f = ts.get(key).fn_def;
-    if (f.def.crate >= q.db.crates.len or f.args == T.no_args) return null;
+    if (f.def.isMade() or f.args == T.no_args) return null;
     const entry: @FieldType(g.Frame, "entry") = switch (q.langOf(f.def) orelse return null) {
         .drop_glue => .drop,
         .poll, .next => .resume_,
@@ -106,7 +106,7 @@ pub fn find(queue: anytype, key: T) anyerror!bool {
     const ts = queue.ts;
     if (queue.made.contains(key)) return true;
     const f = ts.get(key).fn_def;
-    if (f.def.crate >= q.db.crates.len) return false;
+    if (f.def.isMade()) return false;
     if (try coroutine(queue, f)) |entry| {
         if (try resumed(queue, entry) != key) return error.InvalidCoroutineName;
         return true;
@@ -471,8 +471,17 @@ fn method(queue: anytype, key: T, wanted: ty.ClosureKind, callable: T, tuple: T)
             const target = try ts.make(.{ .fn_def = .{ .def = closure.def, .args = closure.args } });
             const info = try q.callable(closure.def);
             const kind = info.kind;
-            // The closure ends here, and the future would still borrow from it.
-            if (info.lends and wanted == .fn_once) return error.GapAsyncClosureByValue;
+            if (wanted == .fn_once) if (info.moved) |def| {
+                // The closure ends with this call, so the future holds what the closure held.
+                const future = written[2].term();
+                if (ts.tag(future) != .coroutine or ts.get(future).coroutine.def != def) return error.InvalidCallArguments;
+                for (fields, 0..) |t, i| try b.operands.append(b.a, .{ .move = try b.project(args, .{ .field = .{ .index = @intCast(i), .ty = t.term() } }) });
+                for (try queue.layout.captures(callable), 0..) |t, i| try b.operands.append(b.a, .{ .move = try b.project(self, .{ .field = .{ .index = @intCast(i), .ty = t } }) });
+                const c = ts.get(future).coroutine;
+                try b.statements.append(b.a, .{ .assign = .{ .place = .of(out), .value = .{ .aggregate = .{ .kind = .{ .coroutine = .{ .def = c.def, .args = c.args } }, .fields = .{ .start = 0, .len = @intCast(b.operands.items.len) } } } } });
+                try b.end(.return_);
+                return b.finish(queue, key, 2);
+            };
             const receiver: g.Operand = if (kind == wanted) .{ .move = .of(self) } else borrow: {
                 const mutable = kind == .fn_mut;
                 const l = try b.local(try ts.make(.{ .ref = .{ .ty = callable, .mutability = if (mutable) .mut else .not, .region = .re_erased } }));

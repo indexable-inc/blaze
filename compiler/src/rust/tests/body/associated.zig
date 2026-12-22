@@ -22,6 +22,7 @@ test "rust.body method forwarding through fields" {
     const wide = "#[lang=\"arbitrary_int\"] trait Ai{} trait Shown{fn fmt(&self)->u8;} trait Debug{fn fmt(&self)->u16;} impl<T:Ai> Debug for T{fn fmt(&self)->u16{0}} struct M; impl Shown for M{fn fmt(&self)->u8{0}} fn shown()->impl Shown{M} ";
     const infers = "fn id<T>(t:T)->T{t} trait Tw<X=u8>{fn w()->X;} impl Tw for u16{fn w()->u8{1}} impl Tw<u32> for u16{fn w()->u32{1}} ";
     const record = "struct M; struct R<X>{v:X} trait Mk{type O; fn g()->Self::O;} ";
+    const held_self = "trait Ar{type A;} trait To{fn to(&self)->u8;} struct G; enum Ag{X(u8),Y} impl Ar for G{type A=Ag;} struct H; struct Ah{v:u8} impl Ar for H{type A=Ah;} ";
     const option = "enum O<T>{N,S(T)} type A<T>=O<T>; ";
     const both = "struct M; impl M{fn s(&self)->u8{0} fn m(&mut self)->u8{0}} impl<X> [X]{fn s(&self)->u8{0}} impl<X,const N:usize> [X;N]{fn a(&self)->u8{0}} impl u8{fn v(self)->u8{0}} " ++
         "trait T{fn s(&self)->u16{1} fn m(&self)->u16{1} fn a(&self)->u16{1} fn v(&self)->u16{1}} impl T for M{} impl T for [u8]{} impl T for [u8;3]{} impl T for u8{} ";
@@ -53,6 +54,8 @@ test "rust.body method forwarding through fields" {
         .{ option ++ "fn f(s:O<u8>)->u8{match s{A::S::<u8>(x)=>x,_=>0}}", .other },
         .{ option ++ "impl O<u8>{fn f(s:O<u8>)->u8{match s{Self::S::<u8>(x)=>x,_=>0}}}", .other },
         .{ record ++ "impl Mk for M{type O=R<u8>; fn g()->R<u8>{Self::O{v:1}}}", null },
+        .{ held_self ++ "impl To for <G as Ar>::A{fn to(&self)->u8{match self{Self::X(x)=>*x,Self::Y=>0}}}", null },
+        .{ held_self ++ "impl To for <H as Ar>::A{fn to(&self)->u8{let Self{v}=self; let n=Self{v:1}; n.v}}", null },
         .{ record ++ "impl Mk for M{type O=R<u8>; fn g()->R<u8>{<M as Mk>::O{v:true}}}", .mismatched_types },
         .{ record ++ "impl Mk for M{type O=R<u8>; fn g()->R<u8>{loop{}}} fn g<X:Mk<O=R<u8>>>()->R<u8>{X::O{v:1}}", null },
         .{ wide ++ "fn g()->u8{shown().fmt()}", null },

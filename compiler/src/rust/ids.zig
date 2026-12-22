@@ -5,9 +5,8 @@ const std = @import("std");
 pub const Symbol = enum(u32) { empty = 0, _ };
 
 pub const Crate = enum(u32) {
-    /// Owns the functions that the compiler makes itself. The last number, so that no crate of a program has it,
-    /// however many there are: programs share numbers, and one of them gets the highest.
-    made = std.math.maxInt(@FieldType(Def, "crate")),
+    /// Owns the functions that the compiler makes itself. No crate gets this number, however many there are.
+    made = (1 << 11) - 1,
     _,
 };
 
@@ -25,6 +24,10 @@ pub const Def = packed struct(u32) {
         const i = std.math.cast(u21, index) orelse return error.TooManyDefinitions;
         const def: Def = .{ .index = i, .crate = c };
         return if (def == none) error.TooManyDefinitions else def;
+    }
+
+    pub fn isMade(self: Def) bool {
+        return self.owner() == .made;
     }
 
     pub fn owner(self: Def) Crate {

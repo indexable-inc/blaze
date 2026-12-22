@@ -56,7 +56,6 @@ pub const Gap = error{
     GapAssert,
     GapAssertInstance,
     GapAssignmentPattern,
-    GapAsyncClosureByValue,
     GapAsyncProbe,
     GapAtomicPointer,
     GapAtomicType,
