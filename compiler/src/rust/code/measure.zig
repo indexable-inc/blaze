@@ -24,7 +24,7 @@ fn measure(m: anytype, ts: ty.Types, table: ?*const records.Table, t: ty.Ty) !Me
         .dynamic => return .{ .size = try m.header(.size), .alignment = try m.header(.alignment) },
         .slice => |s| s.elem,
         .prim => |p| if (p == .str) ty.Ty.prim(.u8) else null,
-        .adt, .tuple, .closure, .coroutine => {
+        .adt, .tuple, .closure, .coroutine, .coroutine_closure => {
             const rec = try records.lookup(table, t);
             if (rec.info.metadata != .none) {
                 const last = rec.fields.len - 1;
