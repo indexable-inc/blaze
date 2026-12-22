@@ -1,4 +1,5 @@
 test {
+    _ = @import("../scratch.zig");
     _ = @import("tt.zig");
     _ = @import("../ext/types/integers.zig");
     _ = @import("../ext/types/witness.zig");
@@ -19,6 +20,7 @@ const modules = @import("modules.zig");
 const attrs_mod = @import("attrs.zig");
 const builtin = @import("builtin.zig");
 const entry = @import("../syntax/entry.zig");
+const Scratch = @import("../scratch.zig").Scratch;
 const Tokens = @import("../syntax/tokens.zig").Tokens;
 const A = std.mem.Allocator;
 const Def = ids.Def;
@@ -46,6 +48,8 @@ pub const Options = struct {
     cfg: @import("cfg.zig").Set = .{},
     env: []const builtin.Env = &.{},
     outputs: []const Proc = &.{},
+    /// Shared by the crates one thread builds in turn. A crate without one makes its own in its arena.
+    scratch: ?*Scratch = null,
 };
 const Item = struct { name: Symbol, def: Def };
 const Map = std.AutoHashMapUnmanaged;
@@ -56,6 +60,8 @@ const BufferData = struct { tokens: tt.View, src: Str };
 
 pub const Crate = struct {
     a: A,
+    /// Valid only while the crate is being built.
+    scratch: *Scratch,
     options: Options,
     symbols: *Symbols,
     table: imports.Table,
@@ -436,7 +442,9 @@ pub const Crate = struct {
 /// All buffers and query results live in the caller's crate arena.
 pub fn build(a: A, o: Options) !Crate {
     const root = try Def.init(o.id, 0);
-    var c: Crate = .{ .a = a, .options = o, .symbols = o.symbols, .table = try .init(a, o.symbols, root, o.edition) };
+    var own: Scratch = .init(a);
+    defer own.deinit();
+    var c: Crate = .{ .a = a, .scratch = o.scratch orelse &own, .options = o, .symbols = o.symbols, .table = try .init(a, o.symbols, root, o.edition) };
     c.table.prelude = o.prelude;
     for (o.deps) |dep| {
         const other = dep.crate;
@@ -477,6 +485,7 @@ pub fn build(a: A, o: Options) !Crate {
         try @import("collect.zig").run(&c, p, node.items);
     }
     try c.finish();
+    c.scratch = undefined;
     return c;
 }
 
