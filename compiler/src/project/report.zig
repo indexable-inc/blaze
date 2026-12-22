@@ -181,6 +181,8 @@ fn sentence(w: *Io.Writer, f: check.Fault) Io.Writer.Error!void {
             .syntax => return w.print("this is not valid syntax: {s}", .{f.reason}),
             .unresolved_import => return w.print("the import `{s}` leads to nothing", .{f.reason}),
             .unresolved_path => return w.print("cannot find `{s}` here", .{f.reason}),
+            .outer_parameter => return w.print("`{s}` belongs to the item around this one, which cannot name it", .{f.reason}),
+            .outer_label => return w.print("the label `{s}` is outside this closure or block", .{f.reason}),
             .unresolved_macro => return w.print("cannot find the macro `{s}` here", .{f.reason}),
             .no_rule_matched => return w.print("no rule of this macro accepts these tokens ({s})", .{f.reason}),
             .ambiguous => return w.print("`{s}` can mean more than one thing here", .{f.reason}),

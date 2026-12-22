@@ -17,7 +17,12 @@ if [ "$1" = build ]; then
     esac
   done
 fi
-if [ -z "$pool" ] || [ -n "$ZIG_SLOT" ] || ! command -v lockf >/dev/null; then exec "$real" "$@"; fi
+if [ -z "$pool" ]; then exec "$real" "$@"; fi
+# Everyone yields to the full score and to the build of its program, whose code generation is one thread. Priorities add
+# up, so what already yields stays as it is.
+yield=10
+if [ "$pool" = optimised ] || [ "$(ps -o nice= -p $$)" -ge 10 ]; then yield=0; fi
+if [ -n "$ZIG_SLOT" ] || ! command -v lockf >/dev/null; then exec nice -n "$yield" "$real" "$@"; fi
 if [ "$pool" = ladder ]; then
   while [ $# -gt 0 ] && [ "$1" != -- ]; do shift; done
   shift
@@ -27,8 +32,6 @@ fi
 "$(dirname "$0")/mains"
 "$(dirname "$0")/zig-trim"
 export ZIG_SLOT=1
-# Everyone waits for the scoring build, whose code generation is one thread: the rest yields to it.
-yield=10; [ "$pool" = optimised ] && yield=0
 wait=0
 while :; do
   for ((i = 1; i <= n; i++)); do

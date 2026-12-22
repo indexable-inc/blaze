@@ -65,6 +65,7 @@ fn load(a: A, io: Io, shared: ?*const Library, given: S, target: Target, workers
     const dir = if (file != null) std.fs.path.dirname(real).? else real;
     var cache = try project.registry(a, io);
     errdefer if (cache.last_missing) |name| w.print("not found among the fetched sources: {s}\n", .{name}) catch {};
+    errdefer if (cache.clash.len != 0) w.print("{s}\n", .{cache.clash}) catch {};
     const options: @import("../rust/package/mod.zig").Options = .{ .host = checked.triple(), .target = target.triple() };
     var scripts: ?Scripts = if (builtin.is_test) null else try Scripts.open(a, io, try files.corpus(a), try userHome(), workers, w);
     defer if (scripts) |*s| s.close();
@@ -83,8 +84,8 @@ fn load(a: A, io: Io, shared: ?*const Library, given: S, target: Target, workers
         const home = try userHome();
         const corpus = try files.corpus(a);
         const below: library_names.Place = try .of(a, io, home, try session.pinned(a), options, try @import("replay.zig").identity(a, io, corpus));
-        const record: Settled = .of(io, home, below.key, try @import("../store/artifact_cache.zig").compilerId(io), &ready, dir, file);
-        if (try record.holds(a, corpus, .{ .pool = workers })) return error.Unchanged;
+        var record: Settled = .of(io, home, below.key, try @import("../store/artifact_cache.zig").compilerId(io), &ready, dir, file);
+        if (try record.holds(a, corpus, ready.sources, .{ .pool = workers })) return error.Unchanged;
         // Macros read it.
         for (ready.plan.units) |u| if (file == null) try witness.note(try std.fs.path.join(a, &.{ u.package.dir, "Cargo.toml" }));
         settling = .{ .record = record, .witness = witness };
@@ -152,7 +153,7 @@ pub fn check(io: Io, dir: S, w: *Io.Writer) !u8 {
     try report.write(a, w, l.dir, l.name, l.report);
     const lacks = try l.package.without(a);
     try report.without(w, lacks);
-    if (l.report.status() == 0 and lacks.len == 0) if (l.settling) |s| s.record.keep(a, l.library.?.uses, s.witness) catch |err| try w.print("the next check reads all of this again, because its record is not written: {t}\n", .{err});
+    if (l.report.status() == 0 and lacks.len == 0) if (l.settling) |s| s.record.keep(a, l.library.?.uses, s.witness, try l.package.made(a)) catch |err| try w.print("the next check reads all of this again, because its record is not written: {t}\n", .{err});
     try w.flush();
     return if (l.report.status() == 0 and lacks.len != 0) 2 else l.report.status();
 }
@@ -321,9 +322,12 @@ pub fn program(a: A, io: Io, home: S, target: Target, db: *session.Database, roo
     }
     const start = now();
     var absent: ?archives.Missing = null;
-    var product: mono.Product = .{ .target = target.convention(), .archives = try archives.find(a, io, root, &absent) };
+    const linked = try archives.find(a, io, root, target.convention(), &absent);
+    var product: mono.Product = .{ .target = target.convention(), .archives = linked.archives };
     if (absent) |x| {
-        try w.print("not built: `{s}`: the build script of `{s}` asks for lib{s}.a, which is in none of the directories that it names\n", .{ root.options.name, x.crate, x.library });
+        if (x.static) {
+            try w.print("not built: `{s}`: the build script of `{s}` asks for lib{s}.a, which is in none of the directories that it names\n", .{ root.options.name, x.crate, x.library });
+        } else try w.print("not built: `{s}`: the build script of `{s}` asks for the library {s}, which cannot be linked yet\n", .{ root.options.name, x.crate, x.library });
         return null;
     }
     mono.fromDatabase(a, db, root, workers, &product, null) catch |err| {
@@ -340,6 +344,17 @@ pub fn program(a: A, io: Io, home: S, target: Target, db: *session.Database, roo
     var q = db.worker(a, 0);
     switch (image) {
         inline else => |*machine| machine.names = try @import("../rust/mono/symbols.zig").of(a, &q, product.owners, machine.fn_byte_offsets.items.len),
+    }
+    if (image == .aarch64_macos) {
+        const machine = &image.aarch64_macos;
+        for (linked.crates) |c| try @import("../rust/mono/linked.zig").named(a, &q, @backingInt(c.options.id), target.convention(), linked.libraries);
+        machine.libraries = linked.libraries.keys();
+        if (builtin.os.tag == .macos) if (try archives.absent(a, machine.extern_syms.items, machine.libraries)) |x| {
+            if (x.name) |name| {
+                try w.print("not built: `{s}`: `{s}` is in no library that it links\n", .{ root.options.name, name });
+            } else try w.print("not built: `{s}`: this system has no {s}\n", .{ root.options.name, x.library });
+            return null;
+        };
     }
     return .{ .image = image, .product = product, .lower_ns = lowered - start, .native_ns = now() - lowered };
 }

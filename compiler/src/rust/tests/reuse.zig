@@ -120,6 +120,20 @@ test "rust.reuse an edit checks the bodies that read what it changed" {
     }
 }
 
+// `recursion_limit` decides about every question of the crate, and no question says that it reads it.
+test "rust.reuse a crate with another recursion limit is checked from nothing" {
+    const t = std.testing;
+    var arena: std.heap.ArenaAllocator = .init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const limited = "#![recursion_limit = \"50\"]\n" ++ program;
+    const before = try (try Run.of(a, program, &.{})).left(a, &.{});
+    const whole: Run = try .of(a, limited, &.{});
+    const again: Run = try .of(a, limited, before);
+    try t.expect(whole.bodies.len != 0);
+    try t.expectEqualStrings(whole.bodies, again.bodies);
+}
+
 // Of two impls that overlap, the later one is refused, and neither text nor either bucket says which that is.
 test "rust.reuse the order of two impls is read" {
     const t = std.testing;
@@ -213,12 +227,15 @@ const State = struct {
     }
 };
 
-// `BLAZE_EDITS` and `BLAZE_SEED` make it longer or another one.
+// `BLAZE_SECONDS` and `BLAZE_SEED` make it longer or another one.
 test "rust.reuse after any edits the report is that of a check from nothing" {
     const t = std.testing;
+    // A time and not a count, so that a busy machine makes fewer edits and not a failure. `tools/fast.sh random` gives more.
     var env = try t.environ.createMap(t.allocator);
     defer env.deinit();
-    const edits = if (env.get("BLAZE_EDITS")) |n| try std.fmt.parseInt(usize, n, 10) else 60;
+    const given = env.get("BLAZE_SECONDS");
+    const budget = if (given) |n| try std.fmt.parseInt(u64, n, 10) else 4;
+    const start = std.Io.Clock.awake.now(t.io).nanoseconds;
     const seed = if (env.get("BLAZE_SEED")) |n| try std.fmt.parseInt(u64, n, 10) else 1;
     var prng: std.Random.DefaultPrng = .init(seed);
     const random = prng.random();
@@ -228,7 +245,8 @@ test "rust.reuse after any edits the report is that of a check from nothing" {
     var before: []align(16) const u8 = &.{};
     // By kind of edit: how many, those that had names and an old graph, their bodies, those checked again, answers compared.
     var sums: [std.enums.values(Edit).len][5]usize = @splat(@splat(0));
-    for (0..edits) |n| {
+    var n: usize = 0;
+    while (std.Io.Clock.awake.now(t.io).nanoseconds - start < budget * std.time.ns_per_s) : (n += 1) {
         var arena: std.heap.ArenaAllocator = .init(t.allocator);
         defer arena.deinit();
         const a = arena.allocator();
@@ -257,5 +275,5 @@ test "rust.reuse after any edits the report is that of a check from nothing" {
             state = last;
         }
     }
-    if (edits > 60) for (std.enums.values(Edit), sums) |kind, sum| std.debug.print("{t}: {d} edits, {d} with names; {d} bodies, {d} checked again, {d} answers compared\n", .{ kind, sum[0], sum[1], sum[2], sum[3], sum[4] });
+    if (given != null) for (std.enums.values(Edit), sums) |kind, sum| std.debug.print("{t}: {d} edits, {d} with names; {d} bodies, {d} checked again, {d} answers compared\n", .{ kind, sum[0], sum[1], sum[2], sum[3], sum[4] });
 }

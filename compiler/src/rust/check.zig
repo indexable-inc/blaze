@@ -344,11 +344,9 @@ pub fn program(a: A, backing: A, db: *Database, roots: []const Root, team: Team,
         keep.* = .init(a);
         l.* = .{ .q = db.worker(keep.allocator(), @intCast(i)), .keep = keep.allocator(), .scratch = .init(backing) };
         l.q.query_scratch = backing;
-        l.cache.wide = try .create(a);
         if (keeping) {
             l.reads = .{ .a = l.keep, .offsets = db.offsets, .below = if (db.base) |b| b.definitions.len else 0, .width = reuse.width };
             l.q.reads = &l.reads;
-            l.cache.sources = try .create(a, .wide);
         }
         try l.local.init(backing);
         l.ts = .{ .global = db.types.global, .local = &l.local };
@@ -381,6 +379,12 @@ pub fn program(a: A, backing: A, db: *Database, roots: []const Root, team: Team,
             break :blk some.items;
         } else every;
         if (ask == .body) report.checked += every.len - shared.defs.len;
+        // Only bodies ask a lane's solver. Filling its large tables costs more than an edit's few bodies.
+        if (ask == .body) for (lanes) |*l| {
+            const wide = shared.defs.len > 64 * lanes.len;
+            if (wide) l.cache.wide = try .create(a);
+            if (keeping) l.cache.sources = try .create(a, if (wide) .wide else .small);
+        };
         if (ask != .rule or db.indexed) team.each(shared.defs.len, &shared, func);
     }
     if (kept) |*k| {
@@ -437,6 +441,8 @@ fn nameCodes(code: defs.Code) []const u16 {
         .syntax, .unresolved_macro, .no_rule_matched, .recursion_limit, .invalid_attribute, .compile_error, .missing_library, .gap => &.{},
         .unresolved_import => &.{ 432, 433, 463 },
         .unresolved_path => &.{ 261, 405, 408, 411, 412, 416, 423, 424, 425, 426, 433, 531, 532, 573, 574, 576 },
+        .outer_parameter => &.{401},
+        .outer_label => &.{767},
         .ambiguous => &.{659},
         .private => &.{ 603, 616, 624, 364, 365 },
         .duplicate => &.{ 428, 403, 415, 416, 252, 254, 255, 260, 496 },

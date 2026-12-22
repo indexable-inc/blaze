@@ -330,6 +330,7 @@ pub fn run(a: A, io: Io, opts: Options, w: *Io.Writer) !u8 {
         try w.print("  {d} MiB peak RSS", .{@divTrunc(rss, if (builtin.os.tag == .macos) 1048576 else 1024)});
     } else try w.writeAll("  peak RSS unavailable");
     try w.writeByte('\n');
+    try workers.spent.print(w);
     if (since) |*s| try carry(&report.table, s, all, w);
     const cwd = Io.Dir.cwd();
     const replaced = try files.hasFile(io, file);

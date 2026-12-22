@@ -145,6 +145,10 @@ pub const Code = enum {
     syntax,
     unresolved_import,
     unresolved_path,
+    /// The name is a parameter, or `Self`, of an item around this one.
+    outer_parameter,
+    /// The label is outside the closure or block that would jump to it.
+    outer_label,
     unresolved_macro,
     no_rule_matched,
     ambiguous,
@@ -164,7 +168,7 @@ pub const Code = enum {
     pub fn state(code: Code) @import("../state.zig").State {
         return switch (code) {
             .gap, .missing_library => .gap,
-            .syntax, .unresolved_import, .unresolved_path, .unresolved_macro, .no_rule_matched, .ambiguous, .private, .duplicate, .missing_file, .recursion_limit, .invalid_attribute, .compile_error, .feature_gate => .wrong,
+            .syntax, .unresolved_import, .unresolved_path, .outer_parameter, .outer_label, .unresolved_macro, .no_rule_matched, .ambiguous, .private, .duplicate, .missing_file, .recursion_limit, .invalid_attribute, .compile_error, .feature_gate => .wrong,
         };
     }
 };

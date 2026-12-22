@@ -28,6 +28,8 @@ pub const Known = struct {
     io: Io,
     path: S,
     step: i96 = step,
+    /// Where the unpacked sources of published packages lie. Those never change, so the directory of one stands for all in it.
+    published: S = "",
     lock: Io.Mutex = .init,
     old: std.AutoHashMapUnmanaged(Identity, Digest) = .empty,
     used: std.AutoArrayHashMapUnmanaged(Identity, Digest) = .empty,
@@ -54,14 +56,7 @@ pub const Known = struct {
         const stat = try dir.statFile(io, path, .{ .follow_symlinks = false });
         if (stat.kind != .file) return cache.fileHash(io, dir, path);
         const is: Identity = .of(stat);
-        {
-            try k.lock.lock(io);
-            defer k.lock.unlock(io);
-            if (k.old.get(is) orelse k.used.get(is)) |digest| {
-                try k.used.put(k.a, is, digest);
-                return digest;
-            }
-        }
+        if (try k.find(is)) |digest| return digest;
         const start = Io.Clock.real.now(io).nanoseconds;
         const digest = try cache.fileHash(io, dir, path);
         const after: Identity = .of(try dir.statFile(io, path, .{ .follow_symlinks = false }));
@@ -69,6 +64,29 @@ pub const Known = struct {
         defer k.lock.unlock(io);
         k.read += 1;
         if (std.meta.eql(is, after) and start - stat.ctime.nanoseconds >= k.step) try k.used.put(k.a, is, digest);
+        return digest;
+    }
+
+    /// The digest of the package in the directory `path`. One that was unpacked again has another identity.
+    pub fn tree(k: *Known, a: A, path: S) !Digest {
+        if (k.published.len == 0 or !std.mem.eql(u8, std.fs.path.dirname(path) orelse "", k.published)) return cache.snapshot(a, k.io, path, .package, k);
+        const stat = try Io.Dir.cwd().statFile(k.io, path, .{ .follow_symlinks = false });
+        const is: Identity = .of(stat);
+        if (try k.find(is)) |digest| return digest;
+        const start = Io.Clock.real.now(k.io).nanoseconds;
+        const digest = try cache.snapshot(a, k.io, path, .package, k);
+        try k.lock.lock(k.io);
+        defer k.lock.unlock(k.io);
+        k.read += 1;
+        if (stat.kind == .directory and start - stat.ctime.nanoseconds >= k.step) try k.used.put(k.a, is, digest);
+        return digest;
+    }
+
+    fn find(k: *Known, is: Identity) !?Digest {
+        try k.lock.lock(k.io);
+        defer k.lock.unlock(k.io);
+        const digest = k.old.get(is) orelse k.used.get(is) orelse return null;
+        try k.used.put(k.a, is, digest);
         return digest;
     }
 
@@ -144,4 +162,45 @@ test "rust.host a file is read once until it changes" {
     known.step = std.time.ns_per_hour;
     for (0..2) |_| _ = try Known.file(&known, t.io, tmp.dir, "app/a");
     try t.expectEqual(2, known.read);
+}
+
+test "rust.host a published package is walked once until it is unpacked again" {
+    const t = std.testing;
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var tmp = t.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    const root = try tmp.dir.realPathFileAlloc(t.io, ".", a);
+    const store = try std.fs.path.join(a, &.{ root, "store", "known" });
+    const src = try std.fs.path.join(a, &.{ root, "src" });
+    const one = try std.fs.path.join(a, &.{ src, "one-1.0.0" });
+    const own = try std.fs.path.join(a, &.{ root, "own" });
+    for ([_]S{ "src/one-1.0.0", "own" }) |dir| {
+        try tmp.dir.createDirPath(t.io, dir);
+        try tmp.dir.writeFile(t.io, .{ .sub_path = try std.fmt.allocPrint(a, "{s}/a", .{dir}), .data = "one" });
+    }
+    var before: ?Digest = null;
+    for ([_]struct { again: bool = false, reads: usize }{ .{ .reads = 3 }, .{ .reads = 0 }, .{ .again = true, .reads = 2 }, .{ .reads = 0 } }) |case| {
+        if (case.again) {
+            try tmp.dir.deleteTree(t.io, "src/one-1.0.0");
+            try tmp.dir.createDirPath(t.io, "src/one-1.0.0");
+            try tmp.dir.writeFile(t.io, .{ .sub_path = "src/one-1.0.0/a", .data = "two" });
+        }
+        var known: Known = try .open(a, t.io, store);
+        known.step = 0;
+        known.published = src;
+        const digest = try known.tree(a, one);
+        try t.expectEqual(try cache.snapshot(a, t.io, one, .package, null), digest);
+        try t.expectEqual(case.again or before == null, before == null or !std.mem.eql(u8, &before.?, &digest));
+        before = digest;
+        try t.expectEqual(try cache.snapshot(a, t.io, own, .package, null), try known.tree(a, own));
+        try t.expectEqual(case.reads, known.read);
+        try known.keep();
+    }
+    // The next edit of a file of our own is seen.
+    try tmp.dir.writeFile(t.io, .{ .sub_path = "own/a", .data = "two" });
+    var known: Known = try .open(a, t.io, store);
+    known.published = src;
+    try t.expectEqual(try cache.snapshot(a, t.io, own, .package, null), try known.tree(a, own));
 }

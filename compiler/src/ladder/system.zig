@@ -71,7 +71,7 @@ fn foreign(root: *const ledger.Root) bool {
         const code = std.meta.stringToEnum(Code, own[0 .. std.mem.findScalar(u8, own, ':') orelse continue]) orelse continue;
         switch (code) {
             .compile_error, .unresolved_import, .unresolved_path, .unresolved_macro, .missing_file => return true,
-            .syntax, .no_rule_matched, .ambiguous, .private, .duplicate, .recursion_limit, .invalid_attribute, .feature_gate, .missing_library, .gap => {},
+            .syntax, .outer_parameter, .outer_label, .no_rule_matched, .ambiguous, .private, .duplicate, .recursion_limit, .invalid_attribute, .feature_gate, .missing_library, .gap => {},
         }
     };
     return false;
