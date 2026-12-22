@@ -45,7 +45,7 @@ fn settle(w: *Walk) anyerror!void {
         const n = w.pending.items.len;
         for (0..n) |i| {
             const call = w.pending.items[i] orelse continue;
-            const x = c.ast(call.place.buffer).as(.item_macro_call, call.place.node);
+            const x = bang(c, call.place);
             const target = blk: {
                 if (call.segments.len == 1 and !call.global and !isOpaque(c, call.place, x.path)) {
                     if (c.emitted.lookup(c, call.ctx.scope, call.segments[0], call.snapshot, null)) |d| break :blk d;
@@ -87,7 +87,9 @@ fn settle(w: *Walk) anyerror!void {
     for (c.builtins.checked..c.rows.len) |i| try attrs.finish(c, try Def.init(c.options.id, @intCast(i)));
     try @import("builtin.zig").attributes(c, w);
     for (w.pending.items) |opt| if (opt) |call| {
-        const x = c.ast(call.place.buffer).as(.item_macro_call, call.place.node);
+        // The body walk knows more, and reports what it cannot find.
+        if (w.statement(call.ctx)) continue;
+        const x = bang(c, call.place);
         try c.record(.{ .buffer = call.place.buffer, .node = x.path }, .{ .res = .err });
         try c.fault(call.place, .gap, c.text(call.segments[call.segments.len - 1]));
     };
@@ -101,11 +103,19 @@ pub fn declaration(tag: tree.Tag) bool {
     };
 }
 
+/// The path and input of a macro call that can declare items.
+fn bang(c: *const Crate, p: Place) struct { path: tree.Index, args: tree.Range } {
+    return switch (c.ast(p.buffer).get(p.node)) {
+        inline .item_macro_call, .stmt_macro => |x| .{ .path = x.path, .args = x.args },
+        else => unreachable,
+    };
+}
+
+/// The scope of a block that declares items, itself or through the macros it
+/// calls as statements. Those are expanded here, so that every item of the
+/// block sees what they declare.
 pub fn block(c: *Crate, owner: Def, at: Place, list: tree.List) !Def {
     const buf = at.buffer;
-    for (c.ast(buf).list(list)) |n| {
-        if (declaration(c.ast(buf).tag(n))) break;
-    } else return owner;
     // A macro can emit another function containing the same invocation.
     // The late queue resets its walk depth at each function.
     var depth: u32 = 0;
@@ -122,10 +132,7 @@ pub fn block(c: *Crate, owner: Def, at: Place, list: tree.List) !Def {
     try c.table.block(d, outer);
     const ctx: Context = .{ .parent = d, .scope = d, .dir = Dir.root(c.sources()[@backingInt(source)].from.file) };
     var w: Walk = .{ .c = c, .boundary = d };
-    for (0..list.len) |i| {
-        const n = c.ast(buf).list(list)[i];
-        if (declaration(c.ast(buf).tag(n))) try w.item(ctx, .{ .buffer = buf, .node = n });
-    }
+    try w.statements(ctx, buf, list);
     try settle(&w);
     return d;
 }
@@ -144,6 +151,17 @@ const Walk = struct {
 
     fn list(w: *Walk, ctx: Context, b: ids.Buffer, l: tree.List) anyerror!void {
         for (0..l.len) |i| try w.item(ctx, .{ .buffer = b, .node = w.c.ast(b).list(l)[i] });
+    }
+    fn statements(w: *Walk, ctx: Context, b: ids.Buffer, l: tree.List) anyerror!void {
+        for (0..l.len) |i| {
+            const n = w.c.ast(b).list(l)[i];
+            const tag = w.c.ast(b).tag(n);
+            if (declaration(tag) or tag == .stmt_macro or tag == .item_macro_call) try w.item(ctx, .{ .buffer = b, .node = n });
+        }
+    }
+    /// Calls right in the block of a body expand to statements.
+    fn statement(w: *const Walk, ctx: Context) bool {
+        return w.boundary != Def.none and ctx.parent == w.boundary;
     }
     fn visibility(w: *Walk, ctx: Context, p: Place, n: tree.Index) !Vis {
         const c = w.c;
@@ -227,8 +245,11 @@ const Walk = struct {
             .param_lifetime => .param_lifetime,
             .param_const => .param_const,
             .param_type => .param_type,
-            .item_macro_call => |x| {
+            inline .item_macro_call, .stmt_macro => |x| {
+                if (c.output(p)) |out| if (w.statement(ctx)) return w.expanded(ctx, out);
                 if (c.proc(p)) |tokens| return w.output(ctx, p, tokens);
+                // It failed before this walk, and that is reported.
+                if (w.statement(ctx) and c.path(.{ .buffer = p.buffer, .node = x.path }) != null) return;
                 const path = c.ast(p.buffer).as(.path, x.path);
                 if (path.segments.len == 0) return c.fault(p, .syntax, "empty macro path");
                 const seg = c.segments(.{ .buffer = p.buffer, .node = x.path }, try c.work.alloc(Symbol, path.segments.len));
@@ -382,8 +403,14 @@ const Walk = struct {
     }
     fn output(w: *Walk, ctx: Context, p: Place, tokens: @import("../syntax/tokens.zig").Tokens) anyerror!void {
         const c = w.c;
-        if (ctx.macro_depth >= (c.builtins.attributes.recursion_limit orelse 128)) return c.fault(p, .recursion_limit, "item macro call");
+        if (ctx.macro_depth >= (c.builtins.attributes.recursion_limit orelse 128)) {
+            // The body walk counts the same calls and reports the limit.
+            return if (w.statement(ctx)) {} else c.fault(p, .recursion_limit, "item macro call");
+        }
         const v = tt.index(c.a, c.symbols, tokens, @fromBackingInt(0)) catch |err| return c.fault(p, .syntax, @errorName(err));
+        const tag = c.ast(p.buffer).tag(p.node);
+        if (w.statement(ctx) and (tag == .stmt_macro or tag == .item_macro_call))
+            return w.expanded(ctx, try c.parse(v, "", .{ .call = p }, .stmts));
         const kind = c.row(ctx.parent).kind;
         const out = try c.parse(v, "", .{ .call = p }, switch (kind) {
             .trait => .trait_items,
@@ -398,10 +425,19 @@ const Walk = struct {
         sub.macro_depth += 1;
         try w.list(sub, out.buffer, t.as(.root, out.node).items);
     }
+    fn expanded(w: *Walk, ctx: Context, out: Place) anyerror!void {
+        const c = w.c;
+        if (c.ast(out.buffer).tag(out.node) != .block) return;
+        if (ctx.macro_depth >= (c.builtins.attributes.recursion_limit orelse 128)) return;
+        var sub = ctx;
+        sub.depth += 1;
+        sub.macro_depth += 1;
+        try w.statements(sub, out.buffer, c.ast(out.buffer).as(.block, out.node).stmts);
+    }
     fn expand(w: *Walk, call: Pending, d: Def) anyerror!void {
         const c = w.c;
         const p = call.place;
-        const x = c.ast(p.buffer).as(.item_macro_call, p.node);
+        const x = bang(c, p);
         try c.record(.{ .buffer = p.buffer, .node = x.path }, .{ .res = .{ .def = d } });
         const tokens = try checked(c, d, p, x.args, call.ctx.scope) orelse return;
         try w.output(call.ctx, p, tokens);
