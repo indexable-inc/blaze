@@ -32,7 +32,7 @@ const Head = extern struct {
 const Row = extern struct {
     is: Identity,
     tokens: [32]u8,
-    /// 0 where nothing was, 1 for a file, 2 when `tokens` stands for it.
+    /// 0 where nothing was, 1 for a file, 2 when `tokens` stands for it, 3 for a program that a build wrote.
     kind: u64,
 };
 
@@ -44,17 +44,19 @@ pub const Settled = struct {
     /// What the record said of each file, for the tokens of those that `keep` finds unchanged. It does not say what
     /// changed: only `Held` does.
     known: std.StringHashMapUnmanaged(Row) = .empty,
+    /// What `holds` found that a build wrote.
+    programs: []const S = &.{},
 
     /// `base` is the key of the library's names, and `by` the compiler. Files and what the library's own scripts left are
-    /// not part of the key, but in the record.
-    pub fn of(io: Io, home: S, base: [32]u8, by: [32]u8, ready: *const project.Ready, dir: S, file: ?S) Settled {
+    /// not part of the key, but in the record. `build` says what was built, and is empty for a check.
+    pub fn of(io: Io, home: S, base: [32]u8, by: [32]u8, ready: *const project.Ready, dir: S, file: ?S, build: S) Settled {
         const plan = &ready.plan;
         var name = Hash.init(.{});
-        for ([_]S{ dir, file orelse "" }) |s| text(&name, s);
+        for ([_]S{ dir, file orelse "", build }) |s| text(&name, s);
         var first: [32]u8 = undefined;
         name.final(&first);
         var h = Hash.init(.{});
-        for ([_]S{ "settled check 3", &base, &by, &first, if (plan.printed) |p| p.dir else "" }) |s| text(&h, s);
+        for ([_]S{ "settled check 4", &base, &by, &first, if (plan.printed) |p| p.dir else "" }) |s| text(&h, s);
         for (ready.keys, plan.needed) |*key, needed| text(&h, if (needed) key else "");
         // What a macro answers follows from its program, its tokens and the files that the record has.
         if (plan.macros) |m| for ([_]?*const @TypeOf(m.*){ m, if (m.own) |own| own.macros else null }) |given| {
@@ -117,7 +119,12 @@ pub const Settled = struct {
             again = true;
             if (row.row.kind != 2) return .no;
         };
-        if (!again) return .yes;
+        if (!again) {
+            var programs: std.ArrayList(S) = .empty;
+            for (rows) |row| if (row.row.kind == 3) try programs.append(a, row.file);
+            s.programs = programs.items;
+            return .yes;
+        }
         var edited: std.StringHashMapUnmanaged(void) = .empty;
         for (rows, looks) |*row, x| if (x.changed) {
             var witness: files.Witness = .{ .a = a, .io = s.io };
@@ -159,13 +166,14 @@ pub const Settled = struct {
         return out;
     }
 
-    /// Only for a check that found and skipped nothing.
-    pub fn keep(s: *const Settled, a: A, uses: Uses, w: *const files.Witness, crates: []const *const Crate) !void {
+    /// Only for a check that found and skipped nothing. With `built`, the programs of a build, the tokens of a file stand
+    /// for nothing: a program has the lines of its panics.
+    pub fn keep(s: *const Settled, a: A, uses: Uses, w: *const files.Witness, crates: []const *const Crate, built: ?[]const S) !void {
         if (w.unsure) return;
-        const shapes = try plain(a, crates);
+        const shapes = if (built == null) try plain(a, crates) else std.StringHashMapUnmanaged(?S).empty;
         var out: std.ArrayList(u8) = .empty;
         const library = try std.json.Stringify.valueAlloc(a, uses, .{});
-        try out.appendSlice(a, std.mem.asBytes(&Head{ .key = s.key, .count = w.files.count(), .uses = library.len }));
+        try out.appendSlice(a, std.mem.asBytes(&Head{ .key = s.key, .count = w.files.count() + if (built) |b| b.len else 0, .uses = library.len }));
         try out.appendSlice(a, library);
         for (w.files.keys(), w.files.values()) |file, is| {
             try out.appendSlice(a, file);
@@ -184,6 +192,14 @@ pub const Settled = struct {
             }
             try out.appendSlice(a, std.mem.asBytes(&row));
         }
+        if (built) |b| for (b) |file| {
+            try out.appendSlice(a, file);
+            try out.append(a, 0);
+            var row = std.mem.zeroes(Row);
+            row.is = .of(try Io.Dir.cwd().statFile(s.io, file, .{}));
+            row.kind = 3;
+            try out.appendSlice(a, std.mem.asBytes(&row));
+        };
         out.items[0..32].* = sum(out.items[32..]);
         try publication.write(s.io, Io.Dir.cwd(), try s.path(a), &.{out.items}, .{ .kind = .private, .make_path = true });
     }
@@ -252,17 +268,17 @@ test "rust.check a package is settled until a file that its check read or missed
         var witness: files.Witness = .{ .a = a, .io = t.io };
         var opened = try before.open(a, null, t.io, o, &witness);
         opened.release();
-        var record: Settled = .of(t.io, root, @splat(0), @splat(0), &before, dir, null);
+        var record: Settled = .of(t.io, root, @splat(0), @splat(0), &before, dir, null, "");
         // What an older record knows of the files is still true.
         _ = try record.holds(a, root, before.sources, .{});
-        try record.keep(a, uses, &witness, try opened.made(a));
+        try record.keep(a, uses, &witness, try opened.made(a), null);
         if (case.write) |f| try tmp.dir.writeFile(t.io, .{ .sub_path = f[0], .data = f[1] });
         if (case.delete) |f| try tmp.dir.deleteFile(t.io, f);
         cache = try project.registry(a, t.io);
         // It has no store.
         const corpus = root;
         const after: project.Ready = try .of(a, &cache, null, o);
-        var now: Settled = .of(t.io, root, @splat(case.base), @splat(0), &after, dir, null);
+        var now: Settled = .of(t.io, root, @splat(case.base), @splat(0), &after, dir, null, "");
         try t.expectEqual(case.settled, try now.holds(a, corpus, after.sources, .{}) == .yes);
         if (!case.settled) continue;
         // Every byte counts, and so does every length of a write that stopped early.
@@ -276,5 +292,44 @@ test "rust.check a package is settled until a file that its check read or missed
             try Io.Dir.cwd().writeFile(t.io, .{ .sub_path = file, .data = wrong });
             try t.expectEqual(.no, try now.holds(a, corpus, after.sources, .{}));
         }
+    }
+}
+
+test "rust.check a build is settled until a byte of its sources or its program changes" {
+    const t = std.testing;
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const root = try tmp.dir.realPathFileAlloc(t.io, ".", a);
+    try tmp.dir.createDirPath(t.io, "src");
+    try tmp.dir.writeFile(t.io, .{ .sub_path = "Cargo.toml", .data = "[package]\nname='app'\nversion='1.0.0'\nedition='2021'\n" });
+    try tmp.dir.writeFile(t.io, .{ .sub_path = "src/main.rs", .data = "fn main() {}" });
+    try tmp.dir.writeFile(t.io, .{ .sub_path = "app", .data = "program" });
+    const program = try std.fs.path.join(a, &.{ root, "app" });
+    for ([_]struct { file: ?S = null, data: ?S = "", build: S = "one", settled: bool = false }{
+        .{ .settled = true },
+        .{ .build = "" },
+        .{ .build = "two" },
+        // The same tokens, but a panic would name another line.
+        .{ .file = "src/main.rs", .data = "\nfn main() {}" },
+        .{ .file = "app", .data = "another" },
+        .{ .file = "app", .data = null },
+    }, 0..) |case, i| {
+        errdefer std.debug.print("case {d}\n", .{i});
+        var cache = try project.registry(a, t.io);
+        const o: project.Options = .{ .dir = root, .backing = t.allocator, .goal = .targets };
+        const ready: project.Ready = try .of(a, &cache, null, o);
+        var witness: files.Witness = .{ .a = a, .io = t.io };
+        var opened = try ready.open(a, null, t.io, o, &witness);
+        opened.release();
+        const record: Settled = .of(t.io, root, @splat(0), @splat(0), &ready, root, null, "one");
+        try record.keep(a, .{}, &witness, &.{}, &.{program});
+        if (case.file) |file| if (case.data) |data| try tmp.dir.writeFile(t.io, .{ .sub_path = file, .data = data }) else try tmp.dir.deleteFile(t.io, file);
+        var now: Settled = .of(t.io, root, @splat(0), @splat(0), &ready, root, null, case.build);
+        try t.expectEqual(case.settled, try now.holds(a, root, ready.sources, .{}) == .yes);
+        try t.expectEqual(@as(usize, @intFromBool(case.settled)), now.programs.len);
+        if (case.settled) try t.expectEqualStrings(program, now.programs[0]);
     }
 }

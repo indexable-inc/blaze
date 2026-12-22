@@ -38,9 +38,9 @@ fn named(q: anytype, d: Def) bool {
     return written != .none and q.src(d, q.column(d, .place)).tree.as(.generics, written).params.len != 0;
 }
 
-/// `home` is the program, which `d` can come from outside of. Its impls count.
-fn refusal(q: anytype, d: Def, home: ids.Crate) anyerror!?[]const u8 {
-    const own = d.owner() == home;
+/// Whether `program` can run `d`. The impls that count are those that `program` sees: `d` can be of a crate below it.
+fn refusal(q: anytype, d: Def, program: ids.Crate) anyerror!?[]const u8 {
+    const own = d.owner() == program;
     const signature = try q.signature(d);
     if (signature.is_async) return "E0752";
     const count = (try q.generics(d)).count();
@@ -59,7 +59,7 @@ fn refusal(q: anytype, d: Def, home: ids.Crate) anyerror!?[]const u8 {
         try local.init(a);
         const own_ts: ty.Types = .{ .global = ts.global, .local = &local };
         const goal = try own_ts.make(.{ .is_trait = .{ .regions = 0, .trait = tr, .args = try own_ts.list(&.{.of(.ty, try types.fold.erase(own_ts, out))}), .constness = .not, .polarity = .positive } });
-        var table = types.infer.Table.init(a, own_ts, home);
+        var table = types.infer.Table.init(a, own_ts, program);
         table.erased = true;
         const cache = try a.create(types.solve.Cache);
         cache.* = .{};

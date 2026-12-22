@@ -186,7 +186,7 @@ pub fn refuse(queue: anytype, o: *const asmr.Output, err: anyerror) anyerror {
 }
 
 /// The code of a naked function: its text.
-pub fn naked(queue: anytype, body: *const g.Body, args: ty.List, depth: u32) !*ssa.Machine {
+pub fn naked(queue: anytype, body: *const g.Head, args: ty.List, depth: u32) !*ssa.Machine {
     // The rules of the body leave one block.
     if (body.asms.len != 1) return error.InvalidAsm;
     var b = try plain(queue, queue.a, body.asms[0], args, false);
@@ -329,7 +329,7 @@ fn symbol(queue: anytype, d: ids.Def, depth: u32) !Symbol {
     try queue.demand(key, depth + 1);
     try queue.addressed(key, depth + 1);
     const instance = queue.ids.get(key) orelse return error.GapAssemblySymbol;
-    return if (instance.symbol) |s| .{ .external = s } else .{ .function = try instance.pointer() };
+    return if (instance.symbol()) |s| .{ .external = s } else .{ .function = try instance.pointer() };
 }
 
 /// The item that names the function with this code.

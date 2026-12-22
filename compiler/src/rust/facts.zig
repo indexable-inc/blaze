@@ -91,8 +91,8 @@ pub const Facts = struct {
         };
     }
 
-    /// Reads the functions `edited` again, whose bodies are new, with all that lies in them. `digests` are its own. Gives the parts that say something else now, by position times `parts`.
-    pub fn again(f: *const Facts, a: A, backing: A, digests: []u128, edited: []const Def) A.Error![]const u32 {
+    /// Reads the functions `edited` again, whose bodies are new, with all that lies in them, and what lies in `around`. `digests` are its own. Gives the parts that say something else now, by position times `parts`.
+    pub fn again(f: *const Facts, a: A, backing: A, digests: []u128, edited: []const Def, around: []const Def) A.Error![]const u32 {
         std.debug.assert(f.digests.ptr == digests.ptr);
         var all: std.ArrayList(Def) = .empty;
         for (edited) |d| try within(a, f.db.crates[d.crate], d, &all);
@@ -119,10 +119,21 @@ pub const Facts = struct {
             const at = f.position(d).? * parts;
             for (was, digests[at..][0..parts], at..) |x, y, part| if (x != y) try out.append(a, @intCast(part));
         };
+        for (around) |d| {
+            const part = f.position(d).? * parts + @backingInt(Part.children);
+            digests[part] = f.children(d);
+            try out.append(a, @intCast(part));
+        }
         return out.items;
     }
 
-    /// Names definitions that an edit of bodies added, which have no name of their own and come after all others.
+    fn children(f: *const Facts, d: Def) u128 {
+        var out: Sink = .{};
+        for (f.db.crates[d.crate].children(d)) |x| out.wide(f.name(x));
+        return out.end();
+    }
+
+    /// Names definitions that an edit added, which come after all others that are called the same.
     /// `names` are its own.
     pub fn call(f: *const Facts, names: []u128, added: []const Def) void {
         std.debug.assert(f.names.ptr == names.ptr);
@@ -161,7 +172,7 @@ pub const Facts = struct {
         out.word(@backingInt(std.meta.activeTag(row.const_context)));
         switch (row.const_context) {
             .argument, .array_length, .repeat_count, .condition, .inline_body => {},
-            .parameter => |p| try to.definition(out, around, p),
+            inline .parameter, .block => |p| try to.definition(out, around, p),
         }
     }
     const Named = struct {
@@ -314,12 +325,7 @@ const Shared = struct {
         if (d == Def.none) return;
         const c = s.f.db.crates[d.crate];
         const own = s.digests[i * parts ..][0..parts];
-        const children = c.children(d);
-        if (children.len != 0) {
-            var out: Sink = .{};
-            for (children) |x| out.wide(s.f.name(x));
-            own[@backingInt(Part.children)] = out.end();
-        }
+        if (c.children(d).len != 0) own[@backingInt(Part.children)] = s.f.children(d);
         if (c.traits.get(d)) |list| {
             var out: Sink = .{};
             for (list) |x| out.wide(s.f.name(x));
@@ -623,7 +629,7 @@ const Small = struct {
             const splice = @import("names/splice.zig");
             try splice.prepare(a, @constCast(c), &.empty);
             var scratch: @import("scratch.zig").Scratch = .init(a);
-            const out = try splice.into(a, &scratch, @constCast(c), @fromBackingInt(0), after);
+            const out = try splice.into(a, &scratch, @constCast(c), &.{c}, try .of(a, &.{c}), &.{.{ .buffer = @fromBackingInt(0), .src = after }});
             functions = out.functions;
             gone = out.gone;
         }
@@ -767,7 +773,7 @@ test "rust.facts a crate with an edited body put in says the same as one that is
         try t.expectEqualSlices(u128, new.names, put.names);
         // The same from those of before.
         const again: Facts = .{ .db = put.db, .crates = 0, .below = 0, .names = old.names, .digests = try a.dupe(u128, old.digests) };
-        const changed = try again.again(a, t.allocator, @constCast(again.digests), Small.functions);
+        const changed = try again.again(a, t.allocator, @constCast(again.digests), Small.functions, &.{});
         try t.expectEqualSlices(u128, new.digests, again.digests);
         var count: usize = 0;
         for (old.digests, new.digests) |x, y| count += @intFromBool(x != y);

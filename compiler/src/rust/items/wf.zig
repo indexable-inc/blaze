@@ -12,7 +12,6 @@ const outlives = @import("../types/outlives.zig");
 const Def = @import("../ids.zig").Def;
 const propagate = @import("coherence.zig").propagate;
 const hasAttribute = @import("data.zig").hasAttribute;
-const hasFeature = @import("data.zig").hasFeature;
 const Term = ty.Term;
 
 pub fn check(q: anytype, d: Def) query.Error!void {
@@ -89,6 +88,20 @@ pub fn unexpanded(q: anytype, ts: ty.Types, goal: Term) !bool {
     return walk.found;
 }
 
+/// Whether a value of `t` holds a reference, a string or a slice by its own shape. The library lets those be constant
+/// parameters only under `unsized_const_params`. An impl promises it for a named type.
+pub fn unsizes(ts: ty.Types, t: Term) bool {
+    return switch (ts.get(t)) {
+        .ref, .slice => true,
+        .prim => |x| x == .str,
+        .array => |x| unsizes(ts, x.elem),
+        .tuple => |x| for (ts.items(x.elems)) |e| {
+            if (unsizes(ts, e.term())) break true;
+        } else false,
+        else => false,
+    };
+}
+
 /// `Body` is void for an item, or the check of a body, whose table knows its closures.
 fn Checker(comptime Q: type, comptime Body: type) type {
     return struct {
@@ -106,6 +119,8 @@ fn Checker(comptime Q: type, comptime Body: type) type {
         ts: ty.Types = undefined,
         env: Term = .no_args,
         refused: bool = false,
+        /// What a trait goal that fails is called.
+        code: []const u8 = "E0277",
         /// The impl that holds the item. It exists, whatever a more special one would say.
         header: Term = .err,
         within: Def = .none,
@@ -120,6 +135,9 @@ fn Checker(comptime Q: type, comptime Body: type) type {
             const d = c.owner;
             switch (q.kind(d)) {
                 .struct_, .union_, .enum_, .impl, .trait, .fn_, .assoc_fn, .const_, .assoc_const, .static, .opaque_type => {},
+                .type_alias, .assoc_type => if (for ((try q.generics(d)).own) |p| {
+                    if (p.sort == .const_) break false;
+                } else true) return,
                 else => return,
             }
             var local: ty.Types.Local = undefined;
@@ -130,6 +148,9 @@ fn Checker(comptime Q: type, comptime Body: type) type {
                 if (tr.polarity == .negative) return;
             };
             try c.enter(d);
+            for ((try q.generics(d)).own) |p| if (p.sort == .const_) try c.parameter(p.def);
+            // What an alias names is judged where it is used.
+            if (q.kind(d) == .type_alias or q.kind(d) == .assoc_type) return;
             for (try q.predicates(d)) |p| try c.predicate(p);
             switch (q.kind(d)) {
                 .struct_, .union_, .enum_ => try c.fields(),
@@ -149,6 +170,37 @@ fn Checker(comptime Q: type, comptime Body: type) type {
                 },
                 else => unreachable,
             }
+        }
+
+        /// The type of a constant parameter: which types can have one depends on the features of the crate.
+        fn parameter(c: *Self, p: Def) !void {
+            const q = c.q;
+            const at = c.at;
+            defer c.at = at;
+            c.at = p;
+            const t = try fold.eraseFree(c.ts, try q.typeOf(p));
+            const flags = c.ts.flags(t);
+            // `Self` is the one name in it that can hide a parameter.
+            if (flags.has_param and !try q.enables(c.owner, "generic_const_parameter_types")) return c.refuse("E0770");
+            const some = (try q.enables(c.owner, "adt_const_params")) or try q.enables(c.owner, "min_adt_const_params");
+            if (!some) return switch (c.ts.get(t)) {
+                .prim => |x| switch (x) {
+                    .str, .never, .f16, .f32, .f64, .f128 => c.refuse("a constant parameter of this type"),
+                    .bool, .char, .i8, .i16, .i32, .i64, .i128, .isize, .u8, .u16, .u32, .u64, .u128, .usize => {},
+                },
+                .arbitrary_int, .err => {},
+                else => c.refuse("a constant parameter of this type"),
+            };
+            const tr = q.lang(.const_param_ty) orelse return;
+            if (!try q.enables(c.owner, "unsized_const_params") and unsizes(c.ts, t)) return c.refuse("E0658");
+            c.code = "E0741";
+            defer c.code = "E0277";
+            try c.prove(try c.ts.make(.{ .is_trait = .{ .regions = 0, .trait = tr, .args = try c.ts.list(&.{.of(.ty, t)}), .polarity = .positive, .constness = .not } }));
+        }
+        fn refuse(c: *Self, text: []const u8) !void {
+            c.refused = true;
+            const err = c.q.report(c.at, .wrong, text);
+            if (err != error.Reported) return err;
         }
 
         /// What `d` may assume: its clauses, its parents' and, in a trait, `Self: Trait`.
@@ -220,19 +272,13 @@ fn Checker(comptime Q: type, comptime Body: type) type {
             const foreign = if (c.q.parent(c.owner)) |p| c.q.kind(p) == .foreign_mod else false;
             const body = c.q.node(c.owner).item_fn.body != .none;
             // Without a body nothing passes the values yet.
-            if (body and !hasFeature(c.q, c.root(), "unsized_fn_params")) for (tys[0 .. tys.len - 1]) |t| try c.require(.sized, t.term());
+            if (body and !try c.q.enables(c.owner, "unsized_fn_params")) for (tys[0 .. tys.len - 1]) |t| try c.require(.sized, t.term());
             const output = tys[tys.len - 1].term();
             if (body and c.ts.tag(output) == .dynamic) {
                 c.refused = true;
                 const err = c.q.report(c.at, .wrong, "E0746");
                 if (err != error.Reported) return err;
             } else if (body or foreign) try c.require(.sized, output);
-        }
-
-        fn root(c: *Self) Def {
-            var d = c.owner;
-            while (c.q.parent(d)) |up| d = up;
-            return d;
         }
 
         fn implementation(c: *Self) !void {
@@ -458,14 +504,12 @@ fn Checker(comptime Q: type, comptime Body: type) type {
                 .yes => return,
                 .no => switch (c.ts.tag(goal)) {
                     .is_projection => "E0271",
-                    else => "E0277",
+                    else => c.code,
                 },
                 .ambiguous => return error.GapWellFormedAmbiguous,
                 .overflow => "E0275",
             };
-            c.refused = true;
-            const err = c.q.report(c.at, .wrong, text);
-            if (err != error.Reported) return err;
+            try c.refuse(text);
         }
     };
 }

@@ -61,6 +61,9 @@ RUST
 for pair in aarch64-unknown-linux-gnu:aarch64 x86_64-unknown-linux-gnu:x86 i686-unknown-linux-gnu:x86; do
     "$rustc" --print target-features --target "${pair%:*}" | cmp - "src/rust/host/target_features/${pair#*:}.txt"
 done
+mkdir "$root/foreign"
+python3 -I src/rust/host/foreign_instructions.py "$rustc" "$root/foreign"
+diff -r "$root/foreign" src/rust/host/foreign_instructions
 export BLAZE_HOST_FIXTURE=$root
 # Not the wrapper that `zig` is in tools/bin: a tool runs confined, and may open only this directory.
 export BLAZE_HOST_ZIG="$HOME/.local/zig/zig"

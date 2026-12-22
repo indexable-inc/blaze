@@ -18,8 +18,6 @@ const Word = struct {
     drop: u64 = 0,
     stuck: u64 = 0,
     cell: u64 = 0,
-    /// A pointer that can change it was made, so a move does not empty it.
-    lent: u64 = 0,
     /// Has storage, maybe.
     live: u64 = 0,
 
@@ -34,19 +32,14 @@ const Trait = std.meta.FieldEnum(Keeps);
 
 pub const Pass = enum { built, elaborated };
 
-/// Whether the crate of `d` uses an unstable feature.
-fn uses(q: anytype, d: @import("../../ids.zig").Def, feature: []const u8) bool {
-    return @import("../../items/data.zig").hasFeature(q, .{ .crate = d.crate, .index = 0 }, feature);
-}
-
 /// Whether drops are judged once those that never run are gone. A function that the library promises as const to every
 /// program must not depend on that, unless it says so.
-fn precise(q: anytype, d: @import("../../ids.zig").Def) bool {
+fn precise(q: anytype, d: @import("../../ids.zig").Def) !bool {
     const data = @import("../../items/data.zig");
     const name = "const_precise_live_drops";
-    if (!uses(q, d, name)) return false;
-    if (!uses(q, d, "staged_api") or data.lists(q, d, "rustc_allow_const_fn_unstable", name)) return true;
-    return !data.has(q, d, "rustc_const_stable") and !data.has(q, d, "rustc_const_stable_indirect");
+    if (!try q.enables(d, name)) return false;
+    if (!try q.enables(d, "staged_api") or data.lists(q, d, "rustc_allow_const_fn_unstable", name)) return true;
+    return !data.hasAttribute(q, d, .rustc_const_stable) and !data.hasAttribute(q, d, .rustc_const_stable_indirect);
 }
 
 pub fn check(a: std.mem.Allocator, ts: ty.Types, q: anytype, known: Facts, b: *g.Body, pass: Pass) !?Fault {
@@ -58,7 +51,7 @@ pub fn check(a: std.mem.Allocator, ts: ty.Types, q: anytype, known: Facts, b: *g
         .fn_, .assoc_fn => if (try @import("../../types/solve/builtin.zig").constBody(q, owner)) false else return null,
         else => return null,
     };
-    const late = precise(q, owner);
+    const late = try precise(q, owner);
     if (pass == .elaborated and !late) return null;
 
     var facts = known.apart();
@@ -80,7 +73,7 @@ pub fn check(a: std.mem.Allocator, ts: ty.Types, q: anytype, known: Facts, b: *g
         .constant = constant and pass == .built,
         .drops = late == (pass == .elaborated),
         .elaborated = pass == .elaborated,
-        .destructs = uses(q, owner, "const_destruct"),
+        .destructs = try q.enables(owner, "const_destruct"),
         .open = kind == .static and q.node(owner).item_static.flags.is_mut,
         .condition = if (constant) .const_ else .maybe,
     };
@@ -167,6 +160,10 @@ fn Check(comptime Q: type) type {
         open: bool,
         condition: ty.Constness,
         kept: []u64 = &.{},
+        /// A pointer that can give the local such a value was made in this block, so a move does not empty it. rustc
+        /// loses this at most edges between blocks, and programs rely on that, so here no edge has it: a value that
+        /// was moved out runs no destructor.
+        lent: [2]IdMap(g.Local, void) = @splat(.empty),
         reporting: bool = false,
         fault: ?Fault = null,
         known: [3]IdMap(ty.Ty, bool) = @splat(.empty),
@@ -189,7 +186,8 @@ fn Check(comptime Q: type) type {
             slot.value_ptr.* = false;
             const answer = switch (trait) {
                 .drop => try c.owes(t),
-                .stuck => try c.byType(.drop, t) and !try c.destroys(t),
+                // Where no destructor may run, and nothing outlives the body, nobody asks which could.
+                .stuck => (c.destructs or c.constant) and try c.byType(.drop, t) and !try c.destroys(t),
                 .cell => blk: {
                     if (c.ts.tag(t) == .prim) break :blk false;
                     const freeze = c.solver.q.lang(.freeze) orelse break :blk c.solver.q.lang(.unsafe_cell) != null;
@@ -207,7 +205,8 @@ fn Check(comptime Q: type) type {
             };
             return mode == .drop;
         }
-        /// Whether evaluation can run the drop.
+        /// Whether evaluation can run the drop. A type that owns more of itself, as `struct R(Vec<R>)`, has no proof of
+        /// it, and that is a no, as for rustc.
         fn destroys(c: *C, t: ty.Ty) anyerror!bool {
             const destruct = c.solver.q.lang(.destruct) orelse return false;
             const args = try c.ts.list(&.{.of(.ty, t)});
@@ -215,8 +214,8 @@ fn Check(comptime Q: type) type {
             const answer = c.solver.prove(goal) catch |err| return if (err == error.ConstCoroutineDrop) false else err;
             return switch (answer.status) {
                 .yes => true,
-                .no => false,
-                .ambiguous, .overflow => error.GapConstantDrop,
+                .no, .ambiguous => false,
+                .overflow => error.GapConstantDrop,
             };
         }
 
@@ -313,10 +312,12 @@ fn Check(comptime Q: type) type {
         }
         fn moved(c: *C, op: g.Operand) void {
             if (op != .move or op.move.path.len != 0) return;
-            const w = c.word(op.move.local);
-            const mask = bit(op.move.local);
-            if (w.lent & mask != 0) return;
-            inline for (comptime std.meta.fieldNames(Keeps)) |name| @field(w, name) &= ~mask;
+            const l = op.move.local;
+            const w = c.word(l);
+            inline for (.{ Trait.drop, Trait.stuck }, &c.lent) |trait, *lent| {
+                if (!lent.contains(l)) @field(w, @tagName(trait)) &= ~bit(l);
+            }
+            w.cell &= ~bit(l);
         }
         fn range(c: *C, r: g.Range) void {
             for (c.b.operands[r.start..][0..r.len]) |op| c.moved(op);
@@ -330,7 +331,10 @@ fn Check(comptime Q: type) type {
         fn lend(c: *C, p: g.Place) !void {
             if (!c.direct(p)) return;
             try c.assign(p, null);
-            c.word(p.local).lent |= bit(p.local);
+            const t = try c.place(p);
+            inline for (.{ Trait.drop, Trait.stuck }, &c.lent) |trait, *lent| {
+                if (try c.byType(trait, t)) try lent.put(c.a, p.local, {});
+            }
         }
         fn borrow(c: *C, p: g.Place, changes: bool, origin: @FieldType(Fault, "origin")) !void {
             if (c.constant and c.reporting and c.fault == null and c.direct(p) and c.kept[@backingInt(p.local) / 64] & bit(p.local) != 0) {
@@ -342,6 +346,7 @@ fn Check(comptime Q: type) type {
         }
 
         fn block(c: *C, id: g.Block) !void {
+            for (&c.lent) |*lent| if (lent.count() != 0) lent.clearRetainingCapacity();
             const at = &c.b.blocks[@backingInt(id)];
             const r = at.statements;
             for (c.b.statements[r.start..][0..r.len], c.b.statement_origins[r.start..][0..r.len]) |st, origin| switch (st) {
@@ -369,6 +374,7 @@ fn Check(comptime Q: type) type {
                 .storage_dead => |l| {
                     const w = c.word(l);
                     inline for (comptime std.meta.fieldNames(Word)) |name| @field(w, name) &= ~bit(l);
+                    for (&c.lent) |*lent| _ = lent.remove(l);
                 },
                 .assume => |op| c.moved(op),
                 .copy_nonoverlapping => |x| {

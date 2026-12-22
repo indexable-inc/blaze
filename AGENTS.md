@@ -34,25 +34,26 @@ Future agents inherit your tools, not your effort. Spend now so that they do not
 | tool | does |
 |---|---|
 | `blaze know <path\|words>` | facts about an area |
-| `tools/land.sh "Title" body.md` | merge main in, gate, PR, merge |
-| `tools/fast.sh test FILTER...` or `ladder ROOT --rung=R` | the edit loop on a Mac: 4 s from an edit to an answer (LLVM: 35-50 s); once per Mac: `tools/zig-fast/build.sh` |
+| `dev COMMAND` | our tools, one Zig program (`tools/dev/`), on every system; `dev` lists them, `dev COMMAND --help` says more. Any `zig build check` puts it in `tools/bin` (`zig build dev`: only that). A tool that fails ends with FAIL and its exit code; in a pipe read that line |
+| `dev land "Title" body.md` | merge main in, gate, PR, merge |
+| `dev fast test FILTER...` or `ladder ROOT --rung=R` | the edit loop on a Mac: 4 s from an edit to an answer (LLVM: 35-50 s); once per Mac: `dev zig-fast` |
 | `zig build ladder -- DIR --rung=R` (in `compiler/`) | score the front end over real crates and group failures; unoptimised (20 s to build, whole library in 15 s); `--score --ranks=301-1000 --rung=code` scores one share of the 5,000 into its own ledger, so use it after every edit |
 | `export PATH=<checkout>/tools/bin:$PATH` | `zig` that queues heavy builds machine-wide: four test builds (`HEAVY=n`), three `ladder` builds, one optimised build (`-Doptimize`) at a time |
-| `tools/join.sh BRANCH...` | merge branches one at a time, all tests after each; one that breaks a test is left out and named |
-| `KEEP=60 tools/bin/zig-trim DIR` | delete the oldest Zig cache entries of a `compiler/` checkout; do this when the disk is short, `du` counts shared blocks twice |
-| `tools/join-check.sh LEDGER` | before a join of branches is pushed: check on 4 systems, all tests, 300 most used crates through borrow checking, 60 + a sample of 100 to code, against the last full score |
-| `tools/round.sh OUT` | one scoring round over all merged branches: every stage, library + top 300 (`ALL=1`: 5,000); after the first only crates that failed and a tenth of the rest (`FULL=1` before a landing: all), ok/gap/wrong per function, blockers with places; rustc's must-fail tests; exit 1 when a function was lost or a refused program is now accepted |
-| `tools/commands.sh OUT [A-B]` | `blaze check` and `build` on the crates of those ranks: where they differ from the score (`LEDGER=F`: from that one); time and instructions cold, warm, after an edit |
+| `dev join BRANCH...` | merge branches one at a time, all tests after each; one that breaks a test is left out and named |
+| `dev trim DIR 60` | delete the oldest Zig cache entries of a `compiler/` checkout; do this when the disk is short, `du` counts shared blocks twice |
+| `dev join-check LEDGER` | before a join of branches is pushed: check on 4 systems, all tests, 300 most used crates through borrow checking, 60 + a sample of 100 to code, against the last full score |
+| `dev round OUT` | one scoring round over all merged branches: every stage, library + top 300 (`ALL=1`: 5,000); after the first only crates that failed and a tenth of the rest (`FULL=1` before a landing: all), ok/gap/wrong per function, blockers with places; rustc's must-fail tests; exit 1 when a function was lost or a refused program is now accepted |
+| `dev commands OUT [A-B]` | `blaze check` and `build` on the crates of those ranks: where they differ from the score (`LEDGER=F`: from that one); time and instructions cold, warm, after an edit |
 | `blaze-ladder ~/.blaze/ui/*/tests/ui[/DIR or /FILE.rs] --rung=reject` | rustc's own programs that must not compile: refused with the same code and line, or ACCEPTED (unsound, each listed). Run it on the directory of the check you change: 5-25 s |
 | `blaze-ladder --rung=tests [--only=heck,strsim \| --ranks=A-B] [--since=LEDGER]` | the crates' own `#[test]` functions, built by us and by rustc, run confined and compared test by test; one crate: `blaze test DIR` |
-| `tools/fast.sh ladder --score --rung=flow` | after an edit: borrow-check all 300 crates and list what got worse since the last such run; any rung but `code` |
+| `dev fast ladder --score --rung=flow` | after an edit: borrow-check all 300 crates and list what got worse since the last such run; any rung but `code` |
 | `blaze-ladder --plan LEDGER` (`OUT/plan` of a round) | which causes to fix together, best first, for the most crates that compile whole; read it to pick work |
 | `blaze-ladder --slow LEDGER` (`OUT/slow`) | crates and functions with the most instructions, crates with the most memory |
 | `blaze-ladder --score [--since=OLD] [--limit=300]` | a crate that crashes, needs more than 300 G instructions or 4 GB costs its own row; stopped early, `LEDGER.part/journal` reads as a ledger |
 | `blaze-ladder --rows LEDGER TEXT` | every row with TEXT in its reason, item, file or source line, with its crate |
 | `blaze-ladder --compare OLD NEW` (ledgers of two rounds) | every function that was ok and is not, by cause, with places and the command that reruns one |
-| `tools/zig-reach.sh [ROOT.zig..]` | Zig files no program or suite imports |
-| `tools/ci.sh [--wait] [branch\|run\|job] [regex]` | CI state; each failed test once, with its systems and what it printed; or lines matching regex |
+| `dev reach [ROOT.zig..]` | Zig files no program or suite imports |
+| `dev ci [--wait] [branch\|run\|job] [regex]` | CI state; each failed test once, with its systems and what it printed; or lines matching regex |
 
 ## Map
 
@@ -72,18 +73,18 @@ Future agents inherit your tools, not your effort. Spend now so that they do not
 - Done = a real command uses it and the old path is deleted.
 - Bug → why did the design allow it? Fix there: type > lint/simulation > test > written rule.
 - Workers = the harness's own subagents (Agent tool, default model). Never launch another agent CLI from a shell.
-- Parallel = rounds. Workers only write: each owns its files, reads the failure lists, fixes causes, runs `zig build check` and one filtered test, commits. Never amend or rebase a commit: the coordinator may have merged it; add another. One coordinator joins the branches with `tools/join.sh`, runs `tools/round.sh OUT` (build once, score everything once), lands, hands `OUT` back. Workers take a FREE cause (`tools/claim.sh --plan OUT/plan`, then `tools/claim.sh CAUSE`) before editing and never score everything, run the gate or the full suite: N workers doing that is N times the CPU for one answer.
+- Parallel = rounds. Workers only write: each owns its files, reads the failure lists, fixes causes, runs `zig build check` and one filtered test, commits. Never amend or rebase a commit: the coordinator may have merged it; add another. One coordinator joins the branches with `dev join`, runs `dev round OUT` (build once, score everything once), lands, hands `OUT` back. Workers take a FREE cause (`dev claim --plan OUT/plan`, then `dev claim CAUSE`) before editing and never score everything, run the gate or the full suite: N workers doing that is N times the CPU for one answer.
 - Warm checkouts `/tmp/blaze-slot-1`..`8`: one worker each, own `.zig-cache`. Merge at least hourly; branches that agree alone still break each other's tests.
-- One fix per branch. Land: `tools/land.sh "Title" body.md` (merge main in, full gate, PR, admin squash). Never push `main`.
+- One fix per branch. Land: `dev land "Title" body.md` (merge main in, full gate, PR, admin squash). Never push `main`.
 - Not yours → no `git stash`, no deleting unread.
 
 ## Check (in `compiler/`)
 
-- Editing: `zig build check` (allowed on battery); `tools/fast.sh test <topic>` (Mac), `zig build test -Dfilter=<topic>` elsewhere and for aarch64 code generation. Full gate: `tools/gate.sh` (`zig build gate` and the tests as x86-64 under Rosetta: tests, format, Linux and Windows checks in one parallel run); `land.sh` runs it, once.
+- Editing: `zig build check` (allowed on battery); `dev fast test <topic>` (Mac), `zig build test -Dfilter=<topic>` elsewhere and for aarch64 code generation. Full gate: `dev gate` (`zig build gate` and the tests as x86-64 under Rosetta: tests, format, Linux and Windows checks in one parallel run); `land.sh` runs it, once.
 - Codegen or kernels: + `zig build test-bench`. OS, install, release: + ReleaseFast.
 - CI: every PR, macOS + Linux + Windows. Draft PR = how to test a system you lack. Diff failures against `main`.
 - Rust code: `blaze`, never `cargo`; `rustc` only as an oracle. Native `blaze check`: exit 0 = checked, 1 = program errors, 2 = incomplete. [Focused runs](.agents/skills/blaze/SKILL.md#focus-a-run).
-- Mac: heavy builds go through the queue in `tools/bin/zig`; on battery it and the scripts wait for power (`tools/bin/mains`; use CI). Never wait idle on a build.
+- Mac: one heavy process per worker (build, tests or score), scores `--jobs=4` at most. `tools/bin/zig` queues builds; it and the tools wait for mains power and a third of memory spare (`dev mains`; call it before a built ladder; on battery use CI). Never wait idle on a build.
 
 ## Code
 

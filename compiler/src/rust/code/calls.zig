@@ -136,7 +136,7 @@ fn wordAt(b: *Builder, plan: *const Plan, args: []const V, i: u32) !V {
 
 /// What a function pointer to an `Instance.location` function calls: the same words, and `site` as the last one.
 pub fn shim(a: std.mem.Allocator, ts: ty.Types, instance: Instance, site: constants.Site, opts: Options) !ssa.Function {
-    if (!instance.location or ts.tag(instance.signature) != .sig) return error.InvalidSignature;
+    if (!instance.location() or ts.tag(instance.signature) != .sig) return error.InvalidSignature;
     const sig = ts.get(instance.signature).sig;
     if (sig.abi != .empty or sig.flags.variadic) return error.GapLocationAbi;
     const types = ts.items(sig.tys);
@@ -327,7 +327,7 @@ pub fn needsLocation(ts: ty.Types, body: *const g.Body, opts: Options, block: g.
     if (ts.tag(item) != .fn_def) return false;
     if (opts.intrinsics) |table| if (table.get(item)) |op| return op == .simple and op.simple == .caller_location;
     if (opts.vtables) |reg| if (reg.methods.get(item)) |method| return method.location;
-    return if (opts.instances) |table| if (table.get(item)) |instance| instance.location else false else false;
+    return if (opts.instances) |table| if (table.get(item)) |instance| instance.location() else false else false;
 }
 
 pub fn emit(c: *Context, call: @FieldType(g.Terminator, "call"), opts: Options) !void {
@@ -355,12 +355,12 @@ pub fn emit(c: *Context, call: @FieldType(g.Terminator, "call"), opts: Options) 
             const instances = opts.instances orelse return error.GapInstance;
             const instance = instances.get(t) orelse return error.GapInstance;
             callee = try instance.callee(c.b);
-            location = instance.location;
+            location = instance.location();
             break :blk instance.signature;
         },
-        .fn_ptr => |ptr| blk: {
+        .fn_ptr => blk: {
             callee = .{ .indirect = try c.operand(call.callee) };
-            break :blk ptr.sig;
+            break :blk try @import("../types/fold.zig").called(c.ts, t);
         },
         else => return error.GapCallee,
     };
@@ -461,7 +461,7 @@ pub fn carried(c: *Context, op: g.Operand, whole: ty.Ty, as: ty.Ty) !values.Valu
 pub fn routine(c: *Context, instance: Instance, args: []const values.Value) !values.Value {
     const b = c.b;
     const types = c.ts.items(c.ts.get(instance.signature).sig.tys);
-    if (types.len != args.len + 1 or instance.location) return error.InvalidSignature;
+    if (types.len != args.len + 1 or instance.location()) return error.InvalidSignature;
     const result = types[args.len].term();
     var plan = try Plan.init(c.ts, result, c.target orelse return error.GapCTarget, .{ .records = c.records, .target = c.target });
     for (types[0..args.len]) |t| try plan.add(c.ts, t.term());

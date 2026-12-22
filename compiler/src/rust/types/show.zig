@@ -12,7 +12,7 @@ pub fn write(w: W, ts: ty.Types, q: anytype, t: Term) std.Io.Writer.Error!void {
     return term(w, ts, q, t, 0);
 }
 
-/// The same with the path of each item from its crate, as `type_name` prints it.
+/// The same with the path of each item from its crate.
 pub fn writePaths(w: W, ts: ty.Types, q: anytype, t: Term) std.Io.Writer.Error!void {
     return term(w, ts, Paths(@TypeOf(q)){ .q = q }, t, 0);
 }
@@ -47,6 +47,8 @@ fn full(comptime Q: type) bool {
 
 fn item(w: W, q: anytype, d: Def) std.Io.Writer.Error!void {
     if (comptime full(@TypeOf(q))) if (q.parent(d)) |up| {
+        // A block that has items of its own. No path goes through it.
+        if (q.kind(d) == .module and q.text(q.name(d)).len == 0) return item(w, q, up);
         try item(w, q, up);
         try w.writeAll("::");
     };

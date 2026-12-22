@@ -223,6 +223,10 @@ pub const Source = struct {
             break :lane lane;
         };
         s.lane = lane;
+        // A lane of the library's own database opens a graph of that database, which no job here frees.
+        defer if (s.variant.db == null) {
+            queue.opened = lane.queue.opened;
+        };
         return lane.make(key);
     }
 
@@ -427,6 +431,7 @@ pub const Lane = struct {
         l.out.member = "";
         l.out.constant = ids.Def.none;
         queue.outside = false;
+        queue.opened = null;
         var made: ?struct { id: u32, function: ssa.Function } = null;
         const failure: ?anyerror = blk: {
             queue.demand(key, 1) catch |err| break :blk err;
@@ -508,8 +513,8 @@ const Writer = struct {
             .table => |t| try w.table(t),
             .routine => |name| {
                 const instance = queue.routines.get(name) orelse continue;
-                const at = try w.need(.{ .routine = .{ .name = name, .symbol = instance.symbol != null } });
-                if (instance.symbol == null) try w.functions.put(w.a, instance.id, at);
+                const at = try w.need(.{ .routine = .{ .name = name, .symbol = instance.symbol() != null } });
+                if (instance.symbol() == null) try w.functions.put(w.a, instance.id, at);
             },
             .static => |d| try w.static(d),
             .personality => _ = try w.need(.personality),
@@ -518,7 +523,7 @@ const Writer = struct {
                 const at = try w.need(.{ .end = end });
                 const key = queue.unwinding.ends.get(end) orelse continue;
                 const instance = queue.ids.get(key).?;
-                if (instance.symbol != null) return error.OutsideRecord;
+                if (instance.symbol() != null) return error.OutsideRecord;
                 try w.functions.put(w.a, instance.id, at);
             },
             .site => |site| {
@@ -552,20 +557,20 @@ const Writer = struct {
         // `prepare` failed at this one.
         const instance = queue.ids.get(key) orelse return;
         const chosen = try declared(queue, key);
-        const plain = instance.symbol == null and !chosen and queue.jobs.items[instance.id].made == null;
+        const plain = instance.symbol() == null and !chosen and queue.jobs.items[instance.id].made == null;
         if (!plain) {
-            const at = try w.need(.{ .demanded = .{ .callee = .{ .key = key, .signature = instance.signature, .location = instance.location }, .symbol = instance.symbol != null } });
-            return (if (instance.symbol != null) &w.foreign else &w.functions).put(w.a, instance.id, at);
+            const at = try w.need(.{ .demanded = .{ .callee = .{ .key = key, .signature = instance.signature, .location = instance.location() }, .symbol = instance.symbol() != null } });
+            return (if (instance.symbol() != null) &w.foreign else &w.functions).put(w.a, instance.id, at);
         }
         const own = queue.jobs.items[instance.id].key;
         if (own != key and (try w.keys.getOrPut(w.a, own)).found_existing) return;
-        try w.functions.put(w.a, instance.id, try w.need(.{ .function = .{ .key = own, .signature = instance.signature, .location = instance.location } }));
+        try w.functions.put(w.a, instance.id, try w.need(.{ .function = .{ .key = own, .signature = instance.signature, .location = instance.location() } }));
     }
 
     fn address(w: *Writer, key: T) !void {
         const queue = w.queue;
         const instance = queue.ids.get(key) orelse return;
-        if (instance.symbol != null) return;
+        if (instance.symbol() != null) return;
         const chosen = queue.dispatch.vtables.methods.contains(key) or try declared(queue, key) or queue.jobs.items[instance.id].made != null;
         const own = if (chosen) key else queue.jobs.items[instance.id].key;
         if ((try w.addresses.getOrPut(w.a, own)).found_existing) return;

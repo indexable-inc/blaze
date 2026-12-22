@@ -496,8 +496,9 @@ test "rust.body rust.mono scores, closures and instances check each body once" {
         const root = try session.add(.{ .symbols = session.symbols, .id = @fromBackingInt(0), .name = "sample", .file = "lib.rs", .read = Source.read, .edition = .rust2021, .cfg = .{ .flags = &.{"overflow_checks"} } });
         try t.expectEqual(0, root.faults().len);
         var db = try session.queries(1);
-        db.passing = .{ .a = t.allocator, .until = .{ .readers = &.{depth.opens()} } };
-        defer rust.body.stored.empty(&db);
+        var passing: @import("../fast/passing.zig") = .init(t.allocator);
+        defer passing.deinit();
+        db.passing = .{ .a = passing.allocator(), .until = .{ .readers = .{ .judged = &.{depth.opens()}, .programs = 1 } } };
         var worker = db.worker(a, 0);
         defer rust.body.stored.release(&worker);
         try worker.buildIndex();
@@ -519,7 +520,16 @@ test "rust.body rust.mono scores, closures and instances check each body once" {
         try t.expect(coverage.done.items.len != 0);
         for (0..root.rows.len) |i| {
             const d = try rust.ids.Def.init(root.options.id, @intCast(i));
-            if (worker.kind(d) == .fn_) try t.expectEqual(0, (try rust.body.stored.sound(&worker, d)).bytes.len);
+            if (worker.kind(d) == .fn_) {
+                try t.expectEqual(0, (try rust.body.stored.sound(&worker, d)).bytes.len);
+                // Two instances have the graph of `id`, and nothing tells which is the last.
+                const family = (try rust.flow.stored.graph(&worker, d, false)).family;
+                const many = (try worker.generics(d)).count() != 0;
+                try t.expectEqual(many, family.body.bytes.len != 0);
+                // Nothing calls the closure.
+                for (family.children) |child| try t.expect(child.bytes.len != 0);
+                if (!many) try t.expectError(error.GapPassedBody, family.body.body(a));
+            }
             // Nobody told the constant of this reader, so it fails although the bytes are there.
             if (worker.kind(d) == .const_) try t.expectError(error.GapPassedBody, (try rust.body.stored.sound(&worker, d)).open(a, .file));
         }

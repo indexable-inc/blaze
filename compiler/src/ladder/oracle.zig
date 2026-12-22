@@ -211,15 +211,24 @@ pub fn scratchDir(a: A, io: Io) !S {
 }
 
 const nightly = "nightly-2026-11-15";
-const triple = @tagName(@import("builtin").cpu.arch) ++ switch (@import("builtin").os.tag) {
-    .macos => "-apple-darwin",
-    .windows => "-pc-windows-msvc",
-    else => "-unknown-linux-gnu",
+/// Under Rosetta this program is an x86_64 one and the toolchain is still the machine's, so its own processor names none.
+const triples: []const S = switch (@import("builtin").os.tag) {
+    .macos => &.{ "aarch64-apple-darwin", "x86_64-apple-darwin" },
+    .windows => &.{@tagName(@import("builtin").cpu.arch) ++ "-pc-windows-msvc"},
+    else => &.{@tagName(@import("builtin").cpu.arch) ++ "-unknown-linux-gnu"},
 };
 
 /// The folder of the pinned toolchain. Nothing here starts rustup: its `rustc` loads a toolchain that it does not find
 /// from the network, and with another HOME it finds none. So a missing one is an error, and a person installs it.
 pub fn toolchain(a: A, io: Io) !S {
+    const homes = try rustupHomes(a);
+    return installed(a, io, homes) catch |err| {
+        if (err == error.MissingToolchain) std.log.err("{s} is not in the toolchains of {f}; a person installs it: rustup toolchain install {s}", .{ nightly, std.json.fmt(homes, .{}), nightly });
+        return err;
+    };
+}
+
+fn rustupHomes(a: A) ![]const S {
     const os = @import("../fast/os_fast.zig");
     var homes: std.ArrayList(S) = .empty;
     if (os.getenv("RUSTUP_HOME")) |set| try homes.append(a, std.mem.span(set)) else {
@@ -227,20 +236,17 @@ pub fn toolchain(a: A, io: Io) !S {
         // A run with a HOME of its own still has the person's toolchains.
         if (@import("builtin").os.tag == .macos) if (std.c.getpwuid(std.c.getuid())) |person| if (person.dir) |home| try homes.append(a, try std.fs.path.join(a, &.{ std.mem.span(home), ".rustup" }));
     }
-    return installed(a, io, homes.items) catch |err| {
-        if (err == error.MissingToolchain) std.log.err("{s} is not in the toolchains of {f}; a person installs it: rustup toolchain install {s}", .{ nightly, std.json.fmt(homes.items, .{}), nightly });
-        return err;
-    };
+    return homes.items;
 }
 
 fn installed(a: A, io: Io, homes: []const S) !S {
-    for (homes) |home| {
-        const dir = try std.fs.path.join(a, &.{ home, "toolchains", nightly ++ "-" ++ triple });
+    for (homes) |home| for (triples) |triple| {
+        const dir = try std.fs.path.join(a, &.{ home, "toolchains", try std.mem.concat(a, u8, &.{ nightly, "-", triple }) });
         return Io.Dir.cwd().realPathFileAlloc(io, dir, a) catch |err| switch (err) {
             error.FileNotFound => continue,
             else => |e| return e,
         };
-    }
+    };
     return error.MissingToolchain;
 }
 
@@ -256,8 +262,12 @@ test "rust.ladder a missing toolchain is an error, and no search installs one" {
     try t.expectError(error.MissingToolchain, installed(a, t.io, &.{ home, "/nowhere" }));
     var entries = tmp.dir.iterate();
     try t.expectEqual(null, try entries.next(t.io));
-    try tmp.dir.createDirPath(t.io, "toolchains/" ++ nightly ++ "-" ++ triple);
-    try t.expect(std.mem.startsWith(u8, try installed(a, t.io, &.{ "/nowhere", home }), home));
+    for (triples) |triple| {
+        const dir = try std.fs.path.join(a, &.{ "toolchains", try std.mem.concat(a, u8, &.{ nightly, "-", triple }) });
+        try tmp.dir.createDirPath(t.io, dir);
+        try t.expectEqualStrings(try std.fs.path.join(a, &.{ home, dir }), try installed(a, t.io, &.{ "/nowhere", home }));
+        try tmp.dir.deleteTree(t.io, "toolchains");
+    }
 }
 
 /// Where the words `rustc +nightly` of a `command` are in it.
@@ -389,6 +399,13 @@ test "rust.ladder a macro in rustc reads its package and reaches nothing else" {
     var arena = std.heap.ArenaAllocator.init(t.allocator);
     defer arena.deinit();
     const a = arena.allocator();
+    _ = installed(a, t.io, try rustupHomes(a)) catch |err| switch (err) {
+        error.MissingToolchain => {
+            std.debug.print("the next test needs the toolchain {s}, which this machine lacks\n", .{nightly});
+            return error.SkipZigTest;
+        },
+        else => |e| return e,
+    };
     const cwd = Io.Dir.cwd();
     const top = try scratchDir(a, t.io);
     defer cwd.deleteTree(t.io, top) catch |err| std.log.err("remove {s}: {t}", .{ top, err });
