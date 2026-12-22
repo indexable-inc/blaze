@@ -407,6 +407,12 @@ e827416d ldp d8, d9, [sp, #16]
 2000709e fcvtms x0, d1
 2000211e fcvtnu w0, s1
 203c070e umov w0, v1.b[3]
+83061f5e mov b3, v20.b[15]
+83041e5e mov h3, v4.h[7]
+1106045e mov s17, v16.s[0]
+c907185e mov d9, v30.d[1]
+4104015e dup b1, v2.b[0]
+41041c5e dup s1, v2.s[3]
 203c1e0e umov w0, v1.h[7]
 203c184e umov x0, v1.d[1]
 203c140e mov w0, v1.s[2]

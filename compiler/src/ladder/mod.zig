@@ -137,7 +137,6 @@ pub const Options = struct { rung: Rung = .syntax, top: usize = 25, failures: bo
 
 pub fn command(a: Allocator, io: Io, args: []const []const u8, w: *Io.Writer) !u8 {
     if (args.len != 0 and std.mem.eql(u8, args[0], "--reduce")) return @import("reduce.zig").command(a, io, args[1..], w);
-    if (args.len != 0 and std.mem.eql(u8, args[0], "--scripts-native")) return @import("native_scripts.zig").command(a, io, args[1..], w);
     if (args.len != 0 and std.mem.eql(u8, args[0], "--probe")) return @import("../project/prober.zig").command(a, io, w);
     if (args.len != 0 and std.mem.eql(u8, args[0], "--scripts-lane")) return @import("scripts.zig").lane(a, io, w);
     if (args.len != 0 and std.mem.eql(u8, args[0], "--macros-native")) return @import("native_macros.zig").command(a, io, args[1..], w);

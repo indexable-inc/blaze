@@ -41,6 +41,11 @@ test "rust.code inline assembly runs with every kind of operand" {
             "fn f()->i32{let a=[7i32,37]; let mut r:i32=0; unsafe{asm!(\"ldr w9, [x1, #4] // load\", \"str w9, [{to}]\", to=in(reg) &raw mut r, in(\"x1\") &raw const a, out(\"x9\") _, options(nostack));} r}",
             "fn f()->i32{let a=[7i32,37]; let mut r:i32=0; unsafe{asm!(\"mov eax, dword ptr [rsi + 4] # load\", \"mov [{to}], eax\", to=in(reg) &raw mut r, in(\"rsi\") &raw const a, out(\"eax\") _, options(nostack));} r}",
         },
+        // AT&T syntax, which only one of the two has.
+        .{
+            "fn f()->i32{let r:i32; unsafe{asm!(\"mov {0:w}, #37\", out(reg) r);} r}",
+            "#[unsafe(naked)] extern \"sysv64\" fn n(a:u64)->u64{naked_asm!(\"leaq 1(%rdi,%rdi), %rax\", \"retq\", options(att_syntax))} fn f()->i32{let mut a=[7u64,20]; let p=&raw mut a; let r:u64; unsafe{asm!(\"mov 8({0}), {1}\", \"addq ${2}, {1}\", \"btsq $3, ({0})\", in(reg) p, out(reg) r, const 1+1, options(att_syntax));} (r+n(7)) as i32}",
+        },
         // Many inputs take every register that the caller keeps too, and its values survive.
         .{
             "fn g(a:u64)->u64{let r:u64; unsafe{asm!(\"add {o}, {a}, {b}\", \"add {o}, {o}, {c}\", \"add {o}, {o}, {d}\", \"mov x20, #0\", \"mov x21, #0\", \"mov x28, #0\", a=in(reg) a, b=in(reg) 1u64, c=in(reg) 2u64, d=in(reg) 3u64, o=out(reg) r, out(\"x20\") _, out(\"x21\") _, out(\"x28\") _);} r} fn f()->i32{let mut s=0; let mut i=0; while i<4 {s+=g(i)+i; i+=1;} s as i32+1}",
