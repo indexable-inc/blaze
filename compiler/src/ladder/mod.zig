@@ -132,6 +132,10 @@ pub fn command(a: Allocator, io: Io, args: []const []const u8, w: *Io.Writer) !u
 
 pub fn run(a: Allocator, io: Io, roots: []const []const u8, opts: Options, w: *Io.Writer) !u8 {
     if (opts.rung == .items) {
+        if (opts.oracle) {
+            if (roots.len != 1) return error.ExpectedOneCorpus;
+            return @import("items.zig").oracle(a, io, roots[0], w);
+        }
         if (opts.all_files) return error.ItemsRequireCrateRoots;
         const rust = @import("../rust/mod.zig");
         if (!@hasDecl(rust, "names")) return error.NamesUnavailable;
