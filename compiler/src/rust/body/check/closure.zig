@@ -44,14 +44,15 @@ pub const Scope = struct {
     chain: std.ArrayList(E) = .empty,
     start: usize,
     borrows: IdMap(E, ty.Mutability) = .empty,
-    /// Whether the first dereference is built in: then a pointer is followed, not borrowed.
-    follows: IdMap(E, bool) = .empty,
+    /// The built-in dereferences inserted after an expression before any overloaded one: `self.f()` uses `*self`.
+    derefs: IdMap(E, struct { n: u32 = 0, open: bool = true }) = .empty,
 
     fn adjustments(s: *Scope, c: anytype) !void {
         for (c.changes.items[s.start..]) |ch| switch (ch.adjustment.kind) {
             .deref => |overloaded| {
-                const first = try s.follows.getOrPut(c.a, ch.expr);
-                if (!first.found_existing) first.value_ptr.* = overloaded == null;
+                const seen = (try s.derefs.getOrPutValue(c.a, ch.expr, .{})).value_ptr;
+                seen.open = seen.open and overloaded == null;
+                seen.n += @intFromBool(seen.open);
             },
             .borrow => |b| try s.borrows.put(c.a, ch.expr, b.mutability),
             .borrow_raw => |m| try s.borrows.put(c.a, ch.expr, m),
@@ -151,6 +152,18 @@ fn capture(c: anytype, s: *Scope, x: *const h.Closure, out: *t.Closure) anyerror
             continue;
         }
         const last = s.chain.items[use.start];
+        for (0..if (s.derefs.get(last)) |d| d.n else 0) |_| {
+            // A pointer is followed, not borrowed, and no place behind it is captured.
+            if (c.ts.tag(base) == .ptr) indirect = true;
+            if (c.ts.tag(base) != .ref) break;
+            base = c.table.shallow(c.ts.get(base).ref.ty);
+            if (precise and !x.by_move) {
+                id = try places.intern(c.a, .{ .local = use.local, .parent = id, .field = null }, base);
+            } else {
+                precise = false;
+                indirect = true;
+            }
+        }
         if (s.patterns.get(last)) |pats| {
             if (!s.borrows.contains(last)) {
                 if (pats.len == 0) places.record(id, out, .shared, x.by_move);
@@ -172,10 +185,6 @@ fn capture(c: anytype, s: *Scope, x: *const h.Closure, out: *t.Closure) anyerror
             else => {},
         };
 
-        if (borrow != null and s.follows.get(last) orelse false) switch (c.ts.tag(base)) {
-            .ref, .ptr => indirect = true,
-            else => {},
-        };
         const moved = borrow == null and !try copied(c, base);
         const write = borrow == .mut;
         const access: Mode = if (moved) .value else if (!write) .shared else if (indirect) .unique else .mutable;
@@ -466,7 +475,15 @@ const Places = struct {
     fn record(p: *Places, id: usize, out: *t.Closure, access: Mode, by_move: bool) void {
         if (access == .value) out.kind = .fn_once else if (access != .shared and out.kind == .fn_) out.kind = .fn_mut;
         const mode = if (by_move) Mode.value else access;
-        const node = &p.nodes.items[id];
+        var at = id;
+        // Nothing moves out through a pointer: the pointer moves in whole.
+        if (mode == .value) {
+            var i = id;
+            while (p.nodes.items[i].key.parent) |parent| : (i = parent) if (p.nodes.items[i].key.field == null) {
+                at = parent;
+            };
+        }
+        const node = &p.nodes.items[at];
         node.direct = true;
         if (@backingInt(mode) > @backingInt(node.mode)) node.mode = mode;
     }
@@ -606,7 +623,7 @@ const Places = struct {
             const start = steps.items.len;
             var key = node.key;
             while (key.parent) |i| : (key = p.nodes.items[i].key)
-                steps.appendAssumeCapacity(if (key.field) |idx| .{ .field = .{ .index = idx, .variant = 0 } } else .deref);
+                steps.appendAssumeCapacity(if (key.field) |idx| .{ .field = .{ .index = idx, .variant = 0, .ty = p.nodes.items[p.index.get(key).?].ty } } else .deref);
             std.mem.reverse(Step, steps.items[start..]);
             const mode: t.CaptureMode = switch (node.mode) {
                 .value => .by_value,

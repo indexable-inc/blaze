@@ -231,7 +231,7 @@ pub fn evalSet(frame: *eval.Frame, dest: eval.Slot, index: u32) !void {
     const e = try get(frame.table, dest.t);
     const bits = try e.encoded(index) orelse return;
     const home = e.tagHome(ssa.NONE);
-    try frame.mem.write(try frame.mem.offset(dest.address, home.offset), home.size, home.size, bits);
+    try frame.mem.write(try frame.mem.offset(dest.address, home.offset), home.size, dest.by(home.size), bits);
 }
 pub fn evalAggregate(frame: *eval.Frame, dest: eval.Slot, e: Enum, ag: @FieldType(g.Rvalue, "aggregate")) !void {
     _ = try e.fields(frame.ts, dest.t, frame.body, ag);
@@ -245,7 +245,7 @@ pub fn evalDiscriminant(frame: *eval.Frame, s: eval.Slot) !u128 {
         .none => return if (e.count == 0) 0 else e.value(0),
         .single => |only| return e.value(only),
         .direct => |width| {
-            const v = try frame.mem.read(s.address, width, width);
+            const v = try frame.mem.read(s.address, width, s.by(width));
             if (e.values.len == 0) return if (v < e.count) v else error.InvalidDiscriminant;
             for (e.values) |declared| {
                 const bits: u128 = @bitCast(declared);
@@ -254,7 +254,7 @@ pub fn evalDiscriminant(frame: *eval.Frame, s: eval.Slot) !u128 {
             return error.InvalidDiscriminant;
         },
         .niche => |n| {
-            const bits = frame.mem.read(try frame.mem.offset(s.address, @intCast(n.offset)), n.width, n.width) catch |err| {
+            const bits = frame.mem.read(try frame.mem.offset(s.address, @intCast(n.offset)), n.width, s.by(n.width)) catch |err| {
                 // Only the payload can hold an address.
                 if (err != error.PointerAsInteger) return err;
                 return n.payload;

@@ -18,6 +18,8 @@ pub const Use = struct {
     textual: ?Binding = null,
     scope: Def,
     path: []const Symbol,
+    /// The crate that a leading `crate` names: the macro's own for `$crate`.
+    root: Def,
     alias: ?Symbol = null,
     glob: bool = false,
     global: bool = false,
@@ -466,7 +468,7 @@ pub const Table = struct {
         var failure: ?defs.Code = null;
         for (spaces) |ns| {
             if ((u.glob or self_leaf) and ns != .types) break;
-            const a: Answer = if (ns == .macros and u.textual != null) .{ .binding = u.textual } else try t.search(.{ .scope = u.scope, .ns = ns, .path = path, .global = u.global, .use = id });
+            const a: Answer = if (ns == .macros and u.textual != null) .{ .binding = u.textual } else try t.search(.{ .scope = u.scope, .anchor = u.root, .ns = ns, .path = path, .global = u.global, .use = id });
             if (a.problem) |issue| failure = issue;
             var imported_binding: ?Binding = null;
             if (a.binding) |b| {
@@ -598,7 +600,7 @@ test "rust.names imports wake late aliases, retract shadowed globs and preserve 
     try t.define(root, .types, l, left, .public);
     try t.define(root, .types, r, right, .public);
     const at: defs.Place = .{ .buffer = @fromBackingInt(0), .node = .none };
-    const glob: Use = .{ .scope = root, .path = &.{l}, .glob = true, .vis = .public, .place = at, .token = @fromBackingInt(0) };
+    const glob: Use = .{ .scope = root, .root = root, .path = &.{l}, .glob = true, .vis = .public, .place = at, .token = @fromBackingInt(0) };
     var single = glob;
     single.glob = false;
     single.path = &.{item};

@@ -819,6 +819,7 @@ pub fn Constraints(comptime Q: type) type {
             const list = switch (s.ts.get(t)) {
                 .tuple => |v| v.elems,
                 .array => |v| try s.ts.list(&.{.of(.ty, v.elem)}),
+                .pattern => |v| try s.ts.list(&.{.of(.ty, v.ty)}),
                 .closure => |v| blk: {
                     const captures = try s.land(try fold.subst(s.ts, (try s.q.callable(v.def)).captures, v.args), .fresh);
                     try s.tie(captures, try s.hidden(s.ts.get(t)) orelse unknown);
@@ -1411,6 +1412,8 @@ pub fn Constraints(comptime Q: type) type {
                 },
                 else => {},
             };
+            // Whoever chose the types of an instance proved them well formed.
+            if (instance) for (args) |arg| if (arg.sort == .ty) try s.implied(arg.term(), 0);
             // Bounds of supertraits: `trait P: 'static`.
             for (s.env) |row| {
                 const k = s.ts.get(row.pred);
@@ -1442,12 +1445,17 @@ pub fn Constraints(comptime Q: type) type {
                     try s.promise(v.ty, r, above + 1);
                 },
                 // Every free lifetime it names, its own included.
-                .dynamic => {
+                .dynamic, .fn_ptr, .fn_def => {
                     const f = s.ts.flags(t);
                     if (f.has_param or f.has_alias) s.vague = true;
                     for (try s.all(t)) |p| try s.known.append(s.a, .{ .at = s.at, .from = p.node, .to = r });
                 },
-                .fn_ptr, .fn_def, .closure, .coroutine, .coroutine_closure => s.vague = true,
+                // Only what a value captures matters, and the lump is that.
+                .closure, .coroutine, .coroutine_closure => {
+                    if (try s.hidden(s.ts.get(t))) |n| try s.known.append(s.a, .{ .at = s.at, .from = n, .to = r });
+                    const f = s.ts.flags(t);
+                    if (f.has_param or f.has_alias) s.vague = true;
+                },
                 inline .ptr, .pattern, .via => |v| try s.promise(v.ty, r, above + 1),
                 inline .slice, .array => |v| try s.promise(v.elem, r, above + 1),
                 .tuple => |v| for (s.ts.items(v.elems)) |arg| try s.promise(arg.term(), r, above + 1),

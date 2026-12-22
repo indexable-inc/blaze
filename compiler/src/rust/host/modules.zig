@@ -98,6 +98,13 @@ pub const Planner = struct {
             }
             sources = finish(&h);
         }
+        // A script holds the text its macros gave, so it follows what ran them.
+        if (unit.target.kind == .proc_macro) if (self.cache) |cache| {
+            var h = Hash.init(.{});
+            add(&h, &sources);
+            add(&h, cache.tools);
+            sources = finish(&h);
+        };
         return module(unit, .{ .compiler = self.compiler, .sources = sources, .script_result = script_result }, earlier);
     }
 };

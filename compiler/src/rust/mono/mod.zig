@@ -604,7 +604,14 @@ pub const Queue = struct {
         }
         for (g.blocks) |block| for (try code.range(cfg.Statement, g.statements, block.statements), block.statements.start..) |stmt, i| {
             if (stmt != .assign) continue;
-            const r = stmt.assign.value;
+            var r = stmt.assign.value;
+            if (r == .cast and r.cast.kind == .closure_fn) {
+                const key = try @import("callable.zig").pointed(self, try cfg.operandType(self.ts, g.locals, g.projections, r.cast.value), r.cast.ty);
+                r.cast.kind = .reify_fn;
+                r.cast.value = .{ .constant = .{ .ty = key, .value = .zero_sized } };
+                statements[i].assign.value = r;
+                if (self.program == null) try self.demand(key, depth + 1);
+            }
             if (r == .cast and r.cast.kind == .reify_fn and self.program == null) {
                 const item = try cfg.operandType(self.ts, g.locals, g.projections, r.cast.value);
                 try self.addressed(item, depth + 1);
@@ -623,7 +630,7 @@ pub const Queue = struct {
             if (self.ts.tag(object) == .dynamic and seen != plain) return error.GapWitnessObject;
             try self.dispatch.vtable(self, try places.pointee(self.ts, plain), object, depth);
         };
-        var rewrite: intrinsics.Rewrite = .{ .a = self.scratch, .ts = self.ts, .b = &g, .blocks = blocks };
+        var rewrite: intrinsics.Rewrite = .{ .a = self.scratch, .ts = self.ts, .b = &g, .blocks = blocks, .depth = depth };
         try @import("coerce.zig").structs(self, &rewrite, depth);
         for (blocks, 0..) |*block, i| {
             if (block.terminator != .call) continue;
@@ -679,16 +686,26 @@ pub const Queue = struct {
                     } else try self.evaluate(key);
                 },
                 .static => |d| try self.bind(d, depth),
-                .bytes => |lit| {
-                    const image = self.pool.literals.get(lit) orelse try self.pool.literal(lit, self.q.text(lit.text));
-                    if (self.program == null and self.pool.image(image).home == null) try self.pool.place(image, false);
-                },
+                .bytes => |lit| try self.hold(lit),
                 .term, .zero_sized => {},
             }
             // Functions lower in parallel and cannot add data.
             if (self.program == null) try self.pool.reach(self.ts, out);
         }
         return out;
+    }
+
+    fn hold(self: *Queue, lit: @FieldType(@FieldType(cfg.Constant, "value"), "bytes")) !void {
+        const image = self.pool.literals.get(lit) orelse try self.pool.literal(lit, self.q.text(lit.text));
+        if (self.program == null and self.pool.image(image).home == null) try self.pool.place(image, false);
+    }
+
+    /// A `&'static str`, of type `t`, that no source spells.
+    pub fn string(self: *Queue, text: []const u8, t: T) !cfg.Operand {
+        const k: cfg.Constant = .{ .ty = t, .value = .{ .bytes = .{ .text = try self.q.symbol(text), .kind = .str } } };
+        try self.hold(k.value.bytes);
+        if (self.program == null) try self.pool.reach(self.ts, k);
+        return .{ .constant = k };
     }
 
     fn options(self: *Queue, job: Job) calls.Options {

@@ -246,6 +246,33 @@ test "rust.flow parameters copy through supertraits" {
     });
 }
 
+// The hidden type does not count, not even where it is copyable.
+test "rust.flow an opaque type moves unless its bounds copy it" {
+    const tail = " fn g()->impl P {3} fn c()->impl P+C {3} trait P{} impl P for i32{} fn eat<T>(_:T){} struct W<T>(T,i32); struct K(R); struct R; impl D for R{fn release(&mut self){}}";
+    try sources(false, [_]struct { []const u8, u16 }{
+        .{ "fn f()->i32 {let x=g(); let y=x; 1}" ++ tail, 0 },
+        .{ "fn f()->i32 {let x=g(); eat(x); eat(x); 1}" ++ tail, 382 },
+        .{ "fn f()->i32 {let x=c(); eat(x); eat(x); 1}" ++ tail, 0 },
+        .{ "fn f(b:bool)->i32 {let x=W(g(),1); if b {eat(x.0);} x.1}" ++ tail, 0 },
+        .{ "fn f()->i32 {let x=W(g(),1); let y=x; x.1}" ++ tail, 382 },
+        .{ "fn f()->i32 {let x=(c(),1); eat(x); eat(x.0); x.1}" ++ tail, 0 },
+        .{ "fn f()->i32 {let mut x=g(); x=x; let y=[W(x,2)]; 1}" ++ tail, 0 },
+        .{ "fn f()->impl P {let x=g(); let y=K(R); x}" ++ tail, 0 },
+    });
+}
+
+test "rust.flow what a projection owns is what its value owns" {
+    const tail = " trait P{type V;} fn eat<T>(_:T){}";
+    try sources(false, [_]struct { []const u8, u16 }{
+        // The projection asks whether `N` is sized, and `N` ends in the projection.
+        .{ "fn f(x:N)->i32 {let y=x; 1} struct N(i32,L<*mut N>); struct L<T:P>(J<T::V>); struct J<T:?S>(T); impl<T> P for *mut T{type V=J<*mut T>;}" ++ tail, 0 },
+        // Finding the value ignores lifetimes. That says nothing about copying it.
+        .{ "fn f<T:C>(x:<W<&T> as P>::V)->i32 {eat(x); eat(x); 1} struct W<T>(T); impl<'a,T:C> P for W<&'a T>{type V=T;}" ++ tail, 0 },
+        .{ "fn f<T>(x:<W<&T> as P>::V)->i32 {eat(x); eat(x); 1} struct W<T>(T); impl<'a,T> P for W<&'a T>{type V=T;}" ++ tail, 382 },
+        .{ "impl<T:F> Q<&T> for W<T>{type V=T; fn q(self,o:&T)->Self::V {self.0}} trait Q<R>{type V; fn q(self,o:R)->Self::V;} trait F:C{} struct W<T>(T); impl<T:C> C for W<T>{}" ++ tail, 0 },
+    });
+}
+
 test "rust.flow a scrutinee is a place that only a binding moves from" {
     try sources(false, [_]struct { []const u8, u16 }{
         .{ "fn f<T>(x:&O<T>)->bool {match *x {O::A(_)=>true,O::B=>false}} enum O<T>{A(T),B}", 0 },
@@ -344,6 +371,8 @@ test "rust.flow callable parameters take one argument tuple" {
         .{ "fn f(p:fn(&i32,&'static i32),x:i32){p(&x,&1)}", 0 },
     });
     try sources(false, [_]struct { enum { refused }, []const u8, u16 }{
+        .{ .refused, "fn f()->&'static R {&R{a:1}} struct R{a:i32} impl D for R{fn release(&mut self){}}", 515 },
+        .{ .refused, "fn f(x:&mut Pr) {let mut c=||x.a.m(); x.a.m(); c();} struct Pr{a:Sv,b:Sv} struct Sv{n:i32} impl Sv{fn m(&mut self){self.n=1;}}", 501 },
         .{ .refused, "fn f<F:Fn(&i32)->&i32>(g:F,mut x:i32)->i32 {let r=g(&x); x=2; *r}", 506 },
         .{ .refused, "fn f<'a,F:FnMut(&'a i32)>(mut g:F,x:i32) {g(&x)}", 597 },
         .{ .refused, "fn f<'a,T:P<'a>>(mut t:T,x:i32) {t.put(&x)} trait P<'a>{fn put(&mut self,x:&'a i32);}", 597 },
@@ -665,6 +694,82 @@ test "rust.flow typed bodies including 4711 continue and 4498 impl outlives" {
     });
 }
 
+test "rust.flow a closure follows references and a cast borrows again" {
+    try sources(false, [_]struct { []const u8, u16 }{
+        .{ "fn f(r:&mut i32)->i32 {let a=r as &mut i32; *a=1; *r}", 0 },
+        .{ "fn f(r:&mut i32)->i32 {let a=r as &mut i32; *r=2; *a}", 506 },
+        .{ "fn f(x:&mut Sv) {let mut c=||x.m(); c(); c(); x.m();} struct Sv{n:i32} impl Sv{fn m(&mut self){self.n=1;}}", 0 },
+        .{ "fn f(x:&mut Sv) {let mut c=move||x.m(); c(); c();} struct Sv{n:i32} impl Sv{fn m(&mut self){self.n=1;}}", 0 },
+        .{ "fn f(x:&mut Pr) {let mut c=||x.a.m(); x.b.m(); c();} struct Pr{a:Sv,b:Sv} struct Sv{n:i32} impl Sv{fn m(&mut self){self.n=1;}}", 0 },
+    });
+}
+
+test "rust.flow a borrowed constant lives forever" {
+    try sources(false, [_]struct { []const u8, u16 }{
+        .{ "fn f()->&'static [i32] {const S:&[i32]=&[1,-2]; S}", 0 },
+        .{ "fn f()->&'static [i32] {&[1,-2]}", 0 },
+        .{ "fn f()->&'static [(i32,[i32;2])] {const N:i32=-3; &[(N,[1,-2])]}", 0 },
+        .{ "fn f()->&'static [E] {&[E::A,E::B(3),E::C{x:-1}]} enum E{A,B(i32),C{x:i32}}", 0 },
+        .{ "fn f()->&'static [W;1] {&[W]} struct W;", 0 },
+        .{ "fn f()->&'static [(i32,&'static [i32;2]);2] {&[(1,&[2,3]),(4,&[5,6])]}", 0 },
+        .{ "fn f()->&'static R {&R{a:1,b:(2,-3)}} struct R{a:i32,b:(i32,i32)}", 0 },
+        .{ "fn f()->&'static R {&N} struct R{a:i32} const N:R=R{a:1};", 0 },
+        .{ "fn f()->&'static [i32;8] {&[7;8]}", 0 },
+        .{ "fn f<T>()->&'static [T] where T:'static {&[]}", 0 },
+        .{ "fn f<T>()->&'static mut [T;0] where T:'static {&mut []}", 0 },
+        .{ "fn f()->&'static O {&O::N} enum O{N,S(Own)} struct Own(i32);", 0 },
+        .{ "fn f()->&'static R {&R{g:h,s:&[1,2]}} struct R{g:fn()->i32,s:&'static [i32]} fn h()->i32{1}", 0 },
+        .{ "fn f(n:i32)->&'static R {&R{a:n}} struct R{a:i32}", 515 },
+        .{ "fn f()->&'static R {&g()} struct R{a:i32} fn g()->R{R{a:1}}", 515 },
+    });
+}
+
+test "rust.flow a struct takes the fields it does not name from its base" {
+    try sources(false, [_]struct { []const u8, u16 }{
+        .{ "fn f(r:R)->R {R{a:Own(1),..r}} struct R{a:Own,b:Own,c:i32} struct Own(i32);", 0 },
+        .{ "fn f(r:R)->(R,Own) {(R{a:Own(1),..r},r.a)} struct R{a:Own,b:Own,c:i32} struct Own(i32);", 0 },
+        .{ "fn f(r:R)->(R,Own) {(R{a:Own(1),..r},r.b)} struct R{a:Own,b:Own,c:i32} struct Own(i32);", 382 },
+        .{ "fn f(r:&R)->R {R{a:Own(1),b:Own(2),..*r}} struct R{a:Own,b:Own,c:i32} struct Own(i32);", 0 },
+        .{ "fn f(r:&R)->R {R{a:Own(1),..*r}} struct R{a:Own,b:Own,c:i32} struct Own(i32);", 507 },
+        .{ "fn f()->R {R{a:Own(1),..g()}} struct R{a:Own,b:Own,c:i32} struct Own(i32); fn g()->R{loop{}}", 0 },
+        .{ "fn f()->[Own;3] {const N:Own=Own(1); [N;3]} struct Own(i32);", 0 },
+        .{ "fn f(x:&mut i32)->i32 {*(x as &i32)} ", 0 },
+    });
+}
+
+test "rust.flow a super let lives as long as a temporary in its place" {
+    // Checked against rustc by hand: the leading space keeps the unstable syntax from the oracle.
+    try sources(false, [_]struct { []const u8, u16 }{
+        .{ " fn f(x:Own)->i32 {let p={super let y=x; &y}; p.0} struct Own(i32);", 0 },
+        .{ " fn f(x:Own)->i32 {let p={let y=x; &y}; p.0} struct Own(i32);", 597 },
+        .{ " fn f(x:Own)->i32 {let p=(1,{super let mut y=x; &mut y}); p.1.0} struct Own(i32);", 0 },
+        .{ " fn f(x:Own)->i32 {g({super let y=x; &y})} fn g(x:&Own)->i32{x.0} struct Own(i32);", 0 },
+        .{ " fn f(x:Own)->i32 {let p=g({super let y=x; &y}); p.0} fn g(x:&Own)->&Own{x} struct Own(i32);", 597 },
+    });
+}
+
+test "rust.flow a closure captures the parts of a place that it uses" {
+    try sources(false, [_]struct { []const u8, u16 }{
+        .{ "fn f(s:&V)->i32 {let g=|| s.a+s.c.1; g()} struct V{a:i32,b:Own,c:(i32,i32)} struct Own(i32);", 0 },
+        .{ "fn f(s:&mut V)->i32 {let a=&mut s.a; let g=|| s.c.0; let r=g(); *a=r; r} struct V{a:i32,b:Own,c:(i32,i32)} struct Own(i32);", 0 },
+        .{ "fn f(s:&mut V)->i32 {let a=&mut s.c; let g=|| s.c.0; let r=g(); a.0=r; r} struct V{a:i32,b:Own,c:(i32,i32)} struct Own(i32);", 502 },
+        .{ "fn f(s:&mut V) {let mut g=|| {s.a=3; s.c.0+=1;}; g(); s.a=4; g()} struct V{a:i32,b:Own,c:(i32,i32)} struct Own(i32);", 506 },
+        .{ "fn f(s:&mut V) {let mut g=|| s.a=3; g(); s.c.0=4; g()} struct V{a:i32,b:Own,c:(i32,i32)} struct Own(i32);", 0 },
+        .{ "fn f(s:&V) {let mut g=|| s.a=3; g()} struct V{a:i32,b:Own,c:(i32,i32)} struct Own(i32);", 596 },
+        .{ "fn f(s:V)->Own {let g=|| s.b; let n=s.a; g()} struct V{a:i32,b:Own,c:(i32,i32)} struct Own(i32);", 0 },
+        .{ "fn f(s:V)->Own {let g=|| s.b; g(); s.b} struct V{a:i32,b:Own,c:(i32,i32)} struct Own(i32);", 382 },
+        .{ "fn f(s:V)->i32 {let g=move || s.c.0; let o=s.b; g()} struct V{a:i32,b:Own,c:(i32,i32)} struct Own(i32);", 0 },
+        .{ "fn f(s:&V)->Own {let g=|| s.b; g()} struct V{a:i32,b:Own,c:(i32,i32)} struct Own(i32);", 507 },
+        .{ "fn f(s:&V)->i32 {let g=|| {let h=|| s.a+s.c.0; h()}; g()} struct V{a:i32,b:Own,c:(i32,i32)} struct Own(i32);", 0 },
+        .{ "fn f(mut s:V)->i32 {let mut g=|| {let mut h=|| s.c.1+=1; h()}; g(); s.c.1} struct V{a:i32,b:Own,c:(i32,i32)} struct Own(i32);", 0 },
+        .{ "fn f(mut s:V)->i32 {let mut g=|| {let mut h=|| s.c.1+=1; h()}; let n=s.c.1; g(); n} struct V{a:i32,b:Own,c:(i32,i32)} struct Own(i32);", 503 },
+        .{ "fn f(s:V)->i32 {let g=|| {let V{a,..}=s; a}; let o=s.b; g()} struct V{a:i32,b:Own,c:(i32,i32)} struct Own(i32);", 0 },
+        .{ "fn f(s:V)->i32 {let g=|| {let _=s.b; let V{b:_,a,..}=&s; *a}; g()} struct V{a:i32,b:Own,c:(i32,i32)} struct Own(i32);", 0 },
+        .{ "fn f(s:&V)->i32 {let _=s.b; let _=*s; let _=s.c.0; s.a} struct V{a:i32,b:Own,c:(i32,i32)} struct Own(i32);", 0 },
+        .{ "fn f(s:V)->Own {let g=|| {let _=s; let _=s.a; 1}; let o=s.b; g(); o} struct V{a:i32,b:Own,c:(i32,i32)} struct Own(i32);", 0 },
+    });
+}
+
 const callables =
     \\ #[lang="fn_once"] #[rustc_paren_sugar] trait FnOnce<A> {#[lang="fn_once_output"] type Output; fn call_once(self,a:A)->Self::Output;}
     \\ #[lang="fn_mut"] #[rustc_paren_sugar] trait FnMut<A>:FnOnce<A> {fn call_mut(&mut self,a:A)->Self::Output;}
@@ -767,7 +872,7 @@ fn sources(comptime execute: bool, cases: anytype) !void {
         const refused = @TypeOf(row[0]) != []const u8;
         const case = if (refused) .{ row[1], row[2] } else row;
         errdefer std.debug.print("source: {s}\n", .{case[0]});
-        const r = try lowered(a, ts, symbols, if (execute) case[0] else try std.mem.concat(a, u8, &.{ case[0], " #[lang=\"sized\"] trait S {} #[lang=\"copy\"] trait C {} #[lang=\"drop\"] trait D {fn release(&mut self);} #[lang=\"add\"] trait A<R>{fn add(self,r:R)->i32;} impl A<i32> for &i32{fn add(self,r:i32)->i32{*self+r}} #[lang=\"deref\"] trait Deref{#[lang=\"deref_target\"] type Target:?S; fn deref(&self)->&Self::Target;}" ++ callables }));
+        const r = try lowered(a, ts, symbols, if (execute) case[0] else try std.mem.concat(a, u8, &.{ case[0], " #[rustc_coinductive] #[lang=\"sized\"] trait S {} #[lang=\"copy\"] trait C {} #[lang=\"drop\"] trait D {fn release(&mut self);} #[lang=\"add\"] trait A<R>{fn add(self,r:R)->i32;} impl A<i32> for &i32{fn add(self,r:i32)->i32{*self+r}} #[lang=\"deref\"] trait Deref{#[lang=\"deref_target\"] type Target:?S; fn deref(&self)->&Self::Target;}" ++ callables }));
         const out = r.out catch |e| {
             if (refused) continue;
             return e;

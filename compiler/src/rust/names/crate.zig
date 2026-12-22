@@ -666,6 +666,8 @@ test "rust.names explicit sysroot externs and hygienic macro roots preserve visi
             \\#[prelude_import] use crate::pre::rust_2021::*;
             \\#[macro_export] macro_rules! leaf { () => { 1 } }
             \\#[macro_export] macro_rules! outer { () => { $crate::leaf!() } }
+            \\pub mod deep { pub trait T {} }
+            \\#[macro_export] macro_rules! uses { ($i:ident) => { use $crate::deep::*; use $crate::{deep::T as $i, X}; } }
             ;
             return
             \\extern crate provider as lib;
@@ -673,6 +675,7 @@ test "rust.names explicit sysroot externs and hygienic macro roots preserve visi
             \\    fn local() {}
             \\    macro_rules! call { ($($_:tt)*) => { fn inside() { $crate::inner::local() } inside(); } }
             \\    fn check() { call!(1, 2); crate::lib::outer!(); }
+            \\    mod used { crate::lib::uses!(Named); fn both<A: T + Named>(_: X) {} }
             \\}
             \\pub struct U<const N: isize>; const K: isize = 1;
             \\macro_rules! one { ($n:ident $e:literal) => { type $n = U<$e>; } }
@@ -692,7 +695,7 @@ test "rust.names explicit sysroot externs and hygienic macro roots preserve visi
     try std.testing.expectEqual(0, c.faults().len);
     const legacy = try build(a, .{ .symbols = syms, .id = @fromBackingInt(1), .name = "legacy", .file = "legacy", .read = fixture.read, .edition = .rust2015, .libraries = &.{&lib} });
     try std.testing.expectEqual(0, legacy.faults().len);
-    try std.testing.expectEqual(10, c.sources().len);
+    try std.testing.expectEqual(11, c.sources().len);
 }
 
 test "rust.names a printed path replaces only the directory it stands for" {
