@@ -411,3 +411,46 @@ test "rust.reuse permanent: 18 jobs wait for each other's answers in the image o
         try t.expectEqual(if (i < 2) null else @as(?usize, 24), said.edited);
     }
 }
+
+test "rust.reuse an edit costs the same in a program ten times as large" {
+    if (@import("builtin").os.tag != .macos) return error.SkipZigTest;
+    const t = std.testing;
+    // Functions and files. The last has ten times the files, each of which is a name to compare.
+    const sizes = [_][2]usize{ .{ 2_000, 20 }, .{ 20_000, 20 }, .{ 2_000, 200 } };
+    var spent: [sizes.len]u64 = @splat(std.math.maxInt(u64));
+    for (sizes, &spent) |size, *least| {
+        var tmp = t.tmpDir(.{});
+        defer tmp.cleanup();
+        var arena = std.heap.ArenaAllocator.init(t.allocator);
+        defer arena.deinit();
+        const a = arena.allocator();
+        const rig: Rig = try .init(a, tmp.dir, 2);
+        defer rig.pool.deinit();
+        try tmp.dir.writeFile(t.io, .{ .sub_path = "app/src/main.rs", .data = "fn main() {}" });
+        var lib: std.ArrayList(u8) = .empty;
+        for (0..size[1]) |m| {
+            var text: std.ArrayList(u8) = .empty;
+            for (0..size[0] / size[1]) |f| try text.print(a, "pub fn f{d}(x:&i32)->&i32 {{x}}\n", .{f});
+            try tmp.dir.writeFile(t.io, .{ .sub_path = try std.fmt.allocPrint(a, "app/src/m{d}.rs", .{m}), .data = text.items });
+            try lib.print(a, "pub mod m{d};\n", .{m});
+        }
+        try lib.appendSlice(a, "pub fn edited()->i32 {");
+        // The library's image, the program's, and then the least of two edits.
+        for (0..4) |i| {
+            const text = if (i == 0) "" else try std.fmt.allocPrint(a, "{s}{d}}}", .{ lib.items, i });
+            try tmp.dir.writeFile(t.io, .{ .sub_path = "app/src/lib.rs", .data = text });
+            const said = try rig.check(a, true);
+            errdefer std.debug.print("{any}, check {d}: {?t}\n{s}\n", .{ size, i, said.refused, said.text });
+            try t.expect(!said.faults);
+            try t.expectEqual(if (i < 2) null else @as(?usize, 1), said.edited);
+            if (i >= 2) least.* = @min(least.*, said.instructions);
+        }
+        // A virtual Mac counts none.
+        if (least.* == 0) return error.SkipZigTest;
+    }
+    errdefer std.debug.print("instructions of an edit: {any}\n", .{spent});
+    try t.expect(spent[1] * 10 <= spent[0] * 12);
+    // For each of 180 more files: its name in one directory, a row to compare and a name in the image. This build takes ten
+    // times the instructions of a release, where it is 40,000.
+    try t.expect(spent[2] -| spent[0] <= 180 * 700_000);
+}

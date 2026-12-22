@@ -14,8 +14,9 @@ const S = []const u8;
 const most = 60;
 
 const Edit = enum { comment, word, number, sign, remove, move, twice, body, statement, item, undo, manifest };
-const Sum = struct { edits: usize = 0, right: usize = 0, killed: usize = 0, instructions: [2]u64 = @splat(0), least: u64 = std.math.maxInt(u64) };
-const Source = struct { file: S, first: S, now: S, manifest: bool };
+const Sum = struct { edits: usize = 0, right: usize = 0, quick: usize = 0, killed: usize = 0, instructions: [2]u64 = @splat(0), least: u64 = std.math.maxInt(u64) };
+/// `right` is what it had when the last check without errors ran.
+const Source = struct { file: S, first: S, right: S, now: S, manifest: bool };
 
 pub fn command(a: A, io: Io, args: []const S, w: *Io.Writer) !u8 {
     if (@import("builtin").os.tag != .macos) return error.EditsNeedMacOS;
@@ -48,7 +49,10 @@ pub fn command(a: A, io: Io, args: []const S, w: *Io.Writer) !u8 {
     var texts: std.heap.ArenaAllocator = .init(a);
     defer texts.deinit();
     while (since(io, start) < seconds) : (seed += 1) {
-        for (sources.items) |*s| try write(io, s, s.first);
+        for (sources.items) |*s| {
+            try write(io, s, s.first);
+            s.right = s.first;
+        }
         _ = texts.reset(.retain_capacity);
         var prng: std.Random.DefaultPrng = .init(seed);
         const random = prng.random();
@@ -97,22 +101,22 @@ pub fn command(a: A, io: Io, args: []const S, w: *Io.Writer) !u8 {
             }
             sum.edits += 1;
             sum.right += @intFromBool(ran[0].status == 0);
+            sum.quick += @intFromBool(ran[0].cost.instructions < ran[1].cost.instructions / 20);
             sum.least = @min(sum.least, ran[0].cost.instructions);
             for (&sum.instructions, ran) |*to, x| to.* += x.cost.instructions;
-            // Without its names a program is not checked further, so most of these are taken back.
-            if (ran[0].status != 0 and random.uintLessThan(u8, 4) != 0) {
-                var i = old.items.len;
-                while (i != 0) {
-                    i -= 1;
-                    try write(io, old.items[i].source, old.items[i].text);
-                }
+            // What the next check starts from is left by one without errors, so most of the others are taken back. The rest
+            // stay for some edits, for errors that come on top of errors.
+            if (ran[0].status == 0) {
+                for (sources.items) |*s| s.right = s.now;
+            } else if (random.uintLessThan(u8, 4) != 0) {
+                for (sources.items) |*s| try write(io, s, s.right);
             }
         }
         try w.print("seed {d}: {d} edits, {d} s\n", .{ seed, made, since(io, start) });
         try w.flush();
     }
     for (std.enums.values(Edit), sums) |kind, s| if (s.edits != 0)
-        try w.print("{t}: {d} edits, {d} without errors, {d} after a kill; {d} M instructions each, {d} M at least, {d} M from nothing\n", .{ kind, s.edits, s.right, s.killed, s.instructions[0] / s.edits / 1_000_000, s.least / 1_000_000, s.instructions[1] / s.edits / 1_000_000 });
+        try w.print("{t}: {d} edits, {d} without errors, {d} for less than a twentieth, {d} after a kill; {d} M instructions each, {d} M at least, {d} M from nothing\n", .{ kind, s.edits, s.right, s.quick, s.killed, s.instructions[0] / s.edits / 1_000_000, s.least / 1_000_000, s.instructions[1] / s.edits / 1_000_000 });
     try w.print("{d} differences\n", .{different});
     return if (different == 0) 0 else 1;
 }
@@ -142,7 +146,7 @@ fn collect(a: A, io: Io, dir: S, in_src: bool, out: *std.ArrayList(Source)) !voi
         const manifest = std.mem.eql(u8, entry.name, "Cargo.toml");
         if (!manifest and !(in_src and std.mem.endsWith(u8, entry.name, ".rs"))) continue;
         const text = try Io.Dir.cwd().readFileAlloc(io, file, a, .limited(16 << 20));
-        try out.append(a, .{ .file = file, .first = text, .now = text, .manifest = manifest });
+        try out.append(a, .{ .file = file, .first = text, .right = text, .now = text, .manifest = manifest });
     }
     // A seed names the same edits wherever the package lies.
     std.mem.sort(Source, out.items[from..], {}, struct {
