@@ -90,7 +90,7 @@ pub fn lower(a: A, names: anytype, owner: ids.Def, symbols: *Symbols) Error!h.Bo
     const inner = try b.expr(body);
     const value = if (deferred.len == 0) inner else try b.push(body, .{ .block = .{ .stmts = deferred, .tail = .of(inner), .is_unsafe = false, .labelled = false } });
     std.mem.sortUnstable(h.Body.Foreign, b.foreign.items, {}, h.Body.Foreign.before);
-    return .{ .owner = owner, .params = params, .value = value, .exprs = b.exprs.items, .expr_origins = b.origins.items, .pats = b.pats.items, .pat_origins = b.pat_origins.items, .ty_nodes = b.types.items, .locals = b.locals.items, .arms = b.arms.items, .stmts = b.stmts.items, .field_inits = b.fields.items, .field_pats = b.pattern_fields.items, .extra = b.words.items, .unrolled = b.unrolled, .edition = b.edition, .foreign = b.foreign.items, .capabilities = b.capabilities.items };
+    return .{ .owner = owner, .params = params, .value = value, .exprs = b.exprs.items, .expr_origins = b.origins.items, .pats = b.pats.items, .pat_origins = b.pat_origins.items, .ty_nodes = b.types.items, .locals = b.locals.items, .arms = b.arms.items, .stmts = b.stmts.items, .field_inits = b.fields.items, .field_pats = b.pattern_fields.items, .extra = b.words.items, .fields = b.field_names.items, .unrolled = b.unrolled, .edition = b.edition, .foreign = b.foreign.items, .capabilities = b.capabilities.items };
 }
 
 pub fn reserve(comptime T: type, a: A, items: *List(T), count: u32) Error!u32 {
@@ -125,6 +125,7 @@ fn Builder(comptime Names: type) type {
         fields: List(h.FieldInit) = .empty,
         pattern_fields: List(h.FieldPat) = .empty,
         words: List(u32) = .empty,
+        field_names: List(ids.Symbol) = .empty,
         bindings: IdMap(Place, h.Local) = .empty,
         labels: IdMap(Place, E) = .empty,
         children: IdMap(Place, ids.Def) = .empty,

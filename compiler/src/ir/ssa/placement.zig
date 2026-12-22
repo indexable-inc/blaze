@@ -296,6 +296,20 @@ test "ir.ssa a float that is read before a later block writes it is a float, and
     }
 }
 
+test "ir.ssa a variable keeps its class of register and its width" {
+    const t = std.testing;
+    const types = [_]ssa.IrType{ .u8, .u16, .u32, .u64, .ptr, .f32, .f64, .u8x8, .u8x16, .u32x4, .f32x4, .f64x2, .quad_lo, .quad_hi, .pair64, .pair_ff };
+    for (types) |first| for (types) |second| {
+        var b: SsaBuilder = try .init(t.allocator, "f", &.{ first, second }, .void);
+        defer b.deinit();
+        b.switchToBlock(try b.createBlock());
+        try b.writeVar(0, 0, try b.param(0));
+        const wrote = b.writeVar(0, 0, try b.param(1));
+        const words = (first == .u64 or first == .ptr) and (second == .u64 or second == .ptr);
+        try if (first == second or words) wrote else t.expectError(error.VariableChangesType, wrote);
+    };
+}
+
 test "ir.ssa reads through random graphs see the last write, and memory grows with the reads" {
     const t = std.testing;
     var prng = std.Random.DefaultPrng.init(17);

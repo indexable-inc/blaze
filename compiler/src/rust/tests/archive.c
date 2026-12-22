@@ -2,6 +2,7 @@
 // member. From this directory, to make archive.a again:
 //   for p in 1 2 3; do zig cc -target aarch64-macos -O1 -g0 -fcommon -DPART=$p -c archive.c -o part$p.o; done
 //   zig ar rcsD archive.a part1.o part2.o part3.o
+// archive_linux.a has the parts 1 to 4 with -target aarch64-linux-gnu -fno-sanitize=all.
 #if PART == 1
 #include <stdlib.h>
 extern int from_rust(int);         // the program has it
@@ -45,6 +46,11 @@ __attribute__((constructor)) static void begin(int argc, char **argv, char **env
 }
 int chosen(void) { return 2000; }
 int second(int x) { return x * shared[1]; }
+#elif PART == 4
+// Linux puts it into a section of its own, which a linker sorts by its number.
+extern volatile int late;
+volatile int late = 1;    // or clang does its work and drops it
+__attribute__((constructor(200))) static void begin(void) { late = 2; }
 #else
 // Nothing asks for this member, so nobody misses what it needs.
 extern int nowhere(void);

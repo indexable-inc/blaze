@@ -2250,6 +2250,15 @@ test "rust.flow a size can rest on an impl for one lifetime" {
     });
 }
 
+test "rust.flow asking what a drop ends can make lifetimes" {
+    const ls = "'a,'b,'c,'d,'e,'f,'g,'h,'i,'j,'k,'l,'m,'n,'o,'p,'q,'r,'s,'t";
+    const m = " fn mk<T:G>(t:&mut T)->W<'_,T>{loop{}} struct W<'x,T:G>(T::V<'x>) where T:'x; trait Tr<" ++ ls ++ ">{} trait G{type V<'x>:for<" ++ ls ++ "> Tr<" ++ ls ++ "> where Self:'x;}";
+    try sources(false, [_]struct { []const u8, u16 }{
+        .{ "fn f<T:G>(mut t:T){let w=mk(&mut t);}" ++ m, 0 },
+        .{ "fn f<T:G>(mut t:T){let w=mk(&mut t); mk(&mut t);}" ++ m, 499 },
+    });
+}
+
 test "rust.flow a borrowed constant lives forever" {
     try sources(false, [_]struct { []const u8, u16 }{
         .{ "fn f()->&'static [i32] {const S:&[i32]=&[1,-2]; S}", 0 },

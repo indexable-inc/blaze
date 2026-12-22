@@ -25,6 +25,7 @@ const query = @import("../types/query.zig");
 const show = @import("../types/show.zig");
 const memo = @import("../types/cache.zig");
 const squeeze = @import("../../fast/squeeze.zig");
+const portable = @import("../types/portable.zig");
 const Def = ids.Def;
 const Closure = @import("../items/signature.zig").Closure;
 const Worker = @import("../items/mod.zig").CrateDatabase.Worker;
@@ -46,16 +47,40 @@ pub const Checked = union(enum) {
     /// what others ask without opening it.
     pub const Kept = struct {
         bytes: []const u8,
+        /// The file that has `bytes`, with numbers of its own. No image has one.
+        from: ?*portable.Record = null,
         /// Of `hir.Body`.
         unrolled: u32,
         /// Whether the type of a part names a projection, which only the arguments decide.
         projects: bool,
         opaque_defs: []const typed.Opaque,
+        /// The types that the check gave the anonymous constants inside. Whoever maps the body gives them again.
+        expects: []const Expect = &.{},
 
+        pub const Expect = struct { def: Def, ty: ty.Ty };
+        pub const unsaved = .{"from"};
         /// The body in the memory of `a`.
-        pub fn open(k: *const Kept, a: A) A.Error!Body {
-            var r: squeeze.Reader = .{ .bytes = k.bytes };
+        pub fn open(k: *const Kept, a: A) portable.Record.Error!Body {
+            if (k.from) |record| return record.one(a, Body, k.bytes);
+            var r: squeeze.Reader = .{ .by = {}, .bytes = k.bytes };
             return r.one(a, Body);
+        }
+
+        const Front = struct { unrolled: u32, projects: bool, opaque_defs: []const typed.Opaque, expects: []const Expect };
+        pub fn write(k: *const Kept, w: *portable.Writer, scratch: A, item: u32) !void {
+            const body = try k.open(scratch);
+            var front = w.bytes(scratch);
+            try front.one(Front, &.{ .unrolled = k.unrolled, .projects = k.projects, .opaque_defs = k.opaque_defs, .expects = k.expects });
+            var rest = w.bytes(scratch);
+            try rest.one(Body, &body);
+            try w.row(item, .checked, &.{ front.bytes.items, rest.bytes.items });
+        }
+
+        /// `a` lives as long as the answer, whose bytes stay in the file.
+        pub fn read(r: *portable.Record, a: A, item: u32) portable.Record.Error!?Kept {
+            const found = r.find(item, .checked) orelse return null;
+            const front = try r.one(a, Front, found.front);
+            return .{ .bytes = found.rest, .from = r, .unrolled = front.unrolled, .projects = front.projects, .opaque_defs = front.opaque_defs, .expects = front.expects };
         }
     };
     /// `typed.Fault` with its types as text, because they can name variables of the check.
@@ -161,6 +186,13 @@ pub fn dismiss(db: *@import("../items/mod.zig").CrateDatabase) void {
 
 /// Computes the answer of the topic `checked`.
 pub fn compute(q: *Worker, d: Def) query.Error!query.Stored {
+    // Who keeps what a check read has to run it.
+    if (q.reads == null) if (q.db.recordOf(d)) |record| if (Checked.Kept.read(record, q.a, d.index) catch |err| return if (err == error.OutOfMemory) error.OutOfMemory else q.failed(d, err)) |found| {
+        for (found.expects) |x| try q.expectOf(d, x.def, x.ty);
+        const out = try q.a.create(Checked);
+        out.* = .{ .body = found };
+        return .{ .kind = .checked, .body = out, .final = true, .mapped = true };
+    };
     if (@import("builtin").is_test) _ = q.db.checks[q.db.position(d)].fetchAdd(1, .monotonic);
     const room = try Room.enter(q);
     defer room.depth -= 1;
@@ -182,7 +214,11 @@ pub fn compute(q: *Worker, d: Def) query.Error!query.Stored {
         if (b.t.faults.len == 0) {
             // The room's interner is emptied, so a term of it must not get out.
             if (!lent(b.t)) {
-                out.* = .{ .body = try pack(q.a, room.arena.allocator(), ts, b) };
+                var kept = try pack(q.a, room.arena.allocator(), ts, b);
+                var expects: std.ArrayList(Checked.Kept.Expect) = .empty;
+                try expected(q, room.arena.allocator(), d, &expects);
+                kept.expects = try q.a.dupe(Checked.Kept.Expect, expects.items);
+                out.* = .{ .body = kept };
             } else out.* = .{ .refused = .{ .err = error.GapUnsettledBody, .cause = null } };
         } else {
             const f = b.t.faults[0];
@@ -224,9 +260,24 @@ fn pack(a: A, scratch: A, ts: ty.Types, b: Checked.Body) A.Error!Checked.Kept {
             if (ts.flags(t).has_alias) break true;
         } else false) break true;
     } else false;
-    var w: squeeze.Writer = .{ .a = scratch };
+    var w: squeeze.Writer = .{ .by = {}, .a = scratch };
     try w.one(Checked.Body, &kept);
     return .{ .bytes = try a.dupe(u8, w.bytes.items), .unrolled = kept.h.unrolled, .projects = projects, .opaque_defs = try a.dupe(typed.Opaque, kept.t.opaque_defs) };
+}
+
+/// The constants inside `d` that have a type from their use, in the order of the source.
+fn expected(q: *Worker, a: A, d: Def, out: *std.ArrayList(Checked.Kept.Expect)) A.Error!void {
+    // The library's have none: see `expectOf`.
+    if (q.db.base) |b| if (d.crate < b.crates.len) return;
+    const home = q.db.crates[d.crate];
+    for (home.children(d)) |x| switch (home.row(x).kind) {
+        .closure, .anon_const => {
+            const t: ty.Ty = @fromBackingInt(q.db.expected[q.db.position(x)].load(.acquire));
+            if (home.row(x).kind == .anon_const and t != ty.Term.err) try out.append(a, .{ .def = x, .ty = t });
+            try expected(q, a, x, out);
+        },
+        else => {},
+    };
 }
 
 /// Whether `v` names a term of the check's own interner.
@@ -343,7 +394,7 @@ pub fn closures(q: *Worker, owner: Def) query.Error![]const Closure {
     const kept = try sound(q, owner);
     var arena = std.heap.ArenaAllocator.init(q.query_scratch orelse q.a);
     defer arena.deinit();
-    const body = try kept.open(arena.allocator());
+    const body = kept.open(arena.allocator()) catch |err| return if (err == error.OutOfMemory) error.OutOfMemory else q.failed(owner, err);
     var out: std.ArrayList(Closure) = try .initCapacity(q.a, body.t.closures.len);
     for (body.t.closures) |cl| {
         const task = if (cl.task.len != 0) cl.task[0] else cl;

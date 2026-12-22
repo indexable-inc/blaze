@@ -389,6 +389,12 @@ test "rust.body coverage of open domains and constants" {
     inline for ([_]struct { []const u8, ?Code }{
         .{ "fn f(x:usize)->u8{match x{0=>1,1..=9=>2,_=>3}}", null },
         .{ "fn f(x:usize)->u8{match x{0=>1,1..=9=>2}}", .non_exhaustive },
+        .{ "fn f(x:&str)->u8{match x{\"a\"..=\"b\"=>1,_=>2}}", .unordered_range },
+        .{ "fn f(x:bool)->u8{match x{false..=true=>1}}", .unordered_range },
+        .{ "fn f(x:bool)->u8{if x{return 1;}}", .missing_else },
+        .{ "fn f(x:bool)->u8{if x{}}", .mismatched_types },
+        .{ "fn f(x:bool){if x{1}}", .mismatched_types },
+        .{ "fn f()->u8{return;}", .missing_return_value },
         .{ "fn f(x:usize)->u8{match x{0..=9=>1,10.. =>2}}", null },
         .{ "fn f(x:usize)->u8{match x{0..=0xffff_ffff_ffff_ffff=>1}}", .non_exhaustive },
         .{ "fn f(x:isize)->u8{match x{..0=>1,0=>2,1.. =>3}}", null },
@@ -687,6 +693,35 @@ test "rust.body inference learns from every goal that has one answer" {
     // One of the impls says something else, so the receiver stays unknown.
     table.row("fn f(v:Vec<Flow<u8,u8>>)->(Option<u8>,u8){let u=blank(); let b=odd(v,&u).stop(); (b,u)}", error.InferredMethodReceiver);
     try table.end();
+}
+
+test "rust.body a bound on an associated type is one on the parameter that it equals" {
+    var table: Table = .{ .after = " #[lang=\"sized\"] trait Sized{} trait De:Sized{fn read()->Self; fn go(&self){}} trait Own{type Owned;}" };
+    table.row("fn f<T:Own<Owned=U>,U>()->U where T::Owned:De{U::read()}", null);
+    table.row("fn f<T:Own<Owned=U>,U>()->U where T::Owned:De{T::Owned::read()}", null);
+    table.row("fn f<T:Own<Owned=U>,U>(u:U) where T::Owned:De{u.go()}", null);
+    table.row("fn f<T:Own<Owned=U>,U>(u:T::Owned) where T::Owned:De{u.go()}", null);
+    table.row("fn f<T:Own<Owned=U>,U,V>(v:V) where T::Owned:De{v.go()}", .no_method);
+    table.row("fn f<T:Own,U>(u:U) where T::Owned:De{u.go()}", .no_method);
+    try table.end();
+}
+
+test "rust.body types that hold each other around an unknown one are asked about once each" {
+    const decl =
+        \\ #[lang="sized"] trait Sized{} auto trait Send{} auto trait Sync{} struct P<T>(*const T); fn any<T>()->T{loop{}} fn need<T:Send>(t:&T){} trait Is<T>{} impl<T> Is<T> for T{}
+        \\ impl<T:Send+Sync> Send for P<T>{} impl<T:Send+Sync> Sync for P<T>{} impl<T> !Send for *const T{} impl<T> !Sync for *const T{}
+        \\ struct A<R>(P<A<R>>,P<B<R>>,P<C<R>>,P<D<R>>,P<E<R>>,P<F<R>>,P<G<R>>,P<H<R>>, R); struct B<R>(P<A<R>>,P<B<R>>,P<C<R>>,P<D<R>>,P<E<R>>,P<F<R>>,P<G<R>>,P<H<R>>, R); struct C<R>(P<A<R>>,P<B<R>>,P<C<R>>,P<D<R>>,P<E<R>>,P<F<R>>,P<G<R>>,P<H<R>>, R); struct D<R>(P<A<R>>,P<B<R>>,P<C<R>>,P<D<R>>,P<E<R>>,P<F<R>>,P<G<R>>,P<H<R>>, R); struct E<R>(P<A<R>>,P<B<R>>,P<C<R>>,P<D<R>>,P<E<R>>,P<F<R>>,P<G<R>>,P<H<R>>, R); struct F<R>(P<A<R>>,P<B<R>>,P<C<R>>,P<D<R>>,P<E<R>>,P<F<R>>,P<G<R>>,P<H<R>>, R); struct G<R>(P<A<R>>,P<B<R>>,P<C<R>>,P<D<R>>,P<E<R>>,P<F<R>>,P<G<R>>,P<H<R>>, R); struct H<R>(P<A<R>>,P<B<R>>,P<C<R>>,P<D<R>>,P<E<R>>,P<F<R>>,P<G<R>>,P<H<R>>, R);
+    ;
+    const known = "fn f(){let a=any::<A<u8>>(); need(&a);}" ++ decl;
+    const later = "fn f(){let a=any(); need(&a); let b:A<u8>=a;}" ++ decl;
+    try std.testing.expectEqual(null, try check(known));
+    const asked = (try tries("fn f(){let a=any::<A<_>>(); need(&a); let b:A<u8>=a;}" ++ decl)).proofs;
+    try std.testing.expectEqual(null, try check(later));
+    // 89 when this was written. The number of paths before each answer was kept ran out of the work a goal may do.
+    if (asked > 300) std.debug.print("{d} proofs\n", .{asked});
+    try std.testing.expect(asked <= 300);
+    // What lacks the bound is still found, whichever type of the circle has it.
+    try std.testing.expectEqual(.unsatisfied_bound, try check("fn f(){let a=any::<A<_>>(); need(&a); let b:A<*const u8>=a;}" ++ decl));
 }
 
 test "rust.body bounds whose subjects are each other's associated types are not asked about in every order" {
@@ -1138,6 +1173,7 @@ test "rust.body whole methods of axum, clap and hybrid-array" {
         var table: Table = .{ .after = array ++ prelude };
         table.row("impl<T,U:ArraySize> Array<T,U>{fn concat<N>(self,other:Array<T,N>)->Array<T,Sum<U,N>> where N:ArraySize, U:Add<N>, Sum<U,N>:ArraySize{let mut c=Array::uninit(); let (left,right)=c.split_at_mut(self.len()); for (val,dst) in self.into_iter().zip(left){dst.write(val);} for (val,dst) in other.into_iter().zip(right){dst.write(val);} unsafe{c.assume_init()}}}", null);
         table.row("impl<T,U:ArraySize> Array<T,U>{fn concat<N>(self,other:Array<T,N>)->Array<u8,Sum<U,N>> where N:ArraySize, U:Add<N>, Sum<U,N>:ArraySize{let mut c=Array::uninit(); let (left,right)=c.split_at_mut(self.len()); for (val,dst) in self.into_iter().zip(left){dst.write(val);} for (val,dst) in other.into_iter().zip(right){dst.write(val);} unsafe{c.assume_init()}}}", .mismatched_types);
+        table.row("fn f<U:ArraySize>(x:Owned<Option<u8>,U>){for Some(n) in x{}}", .refutable);
         rows.failed += table.rows.failed;
     }
     try rows.end();
@@ -1191,6 +1227,7 @@ test "rust.body an async function or block gives a future of its result" {
         " fn h<T:Fu>(t:T,x:T::Output){} async fn unit(){} async fn same(x:&u8)->&u8{x} fn never()->!{loop{}}" };
     table.row("async fn f()->u8{1}", null);
     table.row("async fn f()->u8{true}", true);
+    table.row("trait Ob{} async fn f()->dyn Ob{loop{}}", .object_return);
     table.row("fn f(){h(unit(),())}", null);
     table.row("fn f(){h(unit(),1u8)}", true);
     table.row("async fn f(a:&u8){h(same(a),a)}", null);
@@ -2139,6 +2176,15 @@ test "rust.body a call through an AsyncFn bound returns a future of what the bou
     t.row("fn f(){let x:u8=h(async|n|n.n());}", null);
     t.row("fn f(){let x:N=h(async|n|n.n());}", true);
     t.row("fn f(){let x:u8=g(|n|async{n.n()});}", error.InferredMethodReceiver);
+    // Only what a later call asks of the future says what the closure's body gives.
+    const never = " trait Ro{type C;} fn m2<H:Ro,R>(h:H,f:impl AsyncFnOnce(W<H::C>)->W<R>)->impl Fu<Output=W<R>>{pe()} struct Pe<T>(T); impl<T> Fu for Pe<T>{type Output=T;} fn pe<T>()->Pe<T>{loop{}} struct W<R>(R); fn need(f:impl Fu<Output=W<u8>>){} fn m<R>(f:impl AsyncFnOnce(N)->W<R>)->impl Fu<Output=W<R>>{pe()} ";
+    t.row("fn f(){need(m(|_|pe()))}" ++ never, null);
+    t.row("fn f(){let x=m(|_|pe()); need(x);}" ++ never, null);
+    t.row("fn f(){let (n,x)=(1u8,m(|_|pe())); need(x);}" ++ never, null);
+    t.row("fn f<H:Ro>(h:H){let x=m2(h,|_|pe()); need(x);}" ++ never, null);
+    t.row("fn f(){need(m(|_|pe::<W<bool>>()))}" ++ never, true);
+    t.row("fn f(){need(m(p1))} fn p1<T>(n:N)->Pe<T>{loop{}}" ++ never, null);
+    t.row("fn f(){need(m(p1))} fn p1<T>(n:u8)->Pe<T>{loop{}}" ++ never, true);
     // An async closure is cloned and copied as its captures are.
     t.row("fn f(x:u8,d:D){cl(async move||{see(&d)}); cp(async move||{see(&x)}); cp(async||{see(&x)});}", null);
     t.row("fn f(d:D){let c=async move||{see(&d)}; let e=c.clone(); cl(c); cl(e);}", null);

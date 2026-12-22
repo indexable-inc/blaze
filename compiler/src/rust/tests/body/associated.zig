@@ -99,6 +99,16 @@ test "rust.body method forwarding through fields" {
         .{ "trait A{fn pick(self,v:Self)->Self;} impl A for u8{fn pick(self,v:u8)->u8{v}} impl A for u32{fn pick(self,v:u32)->u32{v}} fn g(v:u8)->u8{let x=1;x.pick(v)}", null },
         .{ "trait A{fn pick(self,v:Self)->Self;} impl A for f32{fn pick(self,v:f32)->f32{v}} fn g(v:f32){let x=1.0;let _=x.pick(v);}", null },
         .{ "trait A{fn pick(self,v:Self)->Self;} impl A for f32{fn pick(self,v:f32)->f32{v}} fn g(v:u8)->u8{let x=1;x.pick(v)}", .no_method },
+        // What an opaque type's associated type yields is what its own bound says: zip loops over one so.
+        .{ "trait I{type X; fn n(&mut self)->Self::X;} trait E{type X; type J:I<X=Self::X>; fn i(self)->Self::J;} impl I for u8{type X=(u8,u16); fn n(&mut self)->(u8,u16){(1,2)}} impl<T:I> E for T{type X=T::X; type J=T; fn i(self)->T{self}} fn o()->impl E<X=(u8,u16)>{1u8} fn g()->u8{let mut j=o().i(); let (a,b)=j.n(); a}", null },
+        .{ "trait I{type X; fn n(&mut self)->Self::X;} trait E{type X; type J:I<X=Self::X>; fn i(self)->Self::J;} impl I for u8{type X=(u8,u16); fn n(&mut self)->(u8,u16){(1,2)}} impl<T:I> E for T{type X=T::X; type J=T; fn i(self)->T{self}} fn o()->impl E<X=(u8,u16)>{1u8} fn g()->u8{let mut j=o().i(); let (a,b)=j.n(); b}", .mismatched_types },
+        .{ "trait I{type X; fn n(&mut self)->Self::X;} trait E{type X; type J:I<X=Self::X>; fn i(self)->Self::J;} impl I for u8{type X=(u8,u16); fn n(&mut self)->(u8,u16){(1,2)}} impl<T:I> E for T{type X=T::X; type J=T; fn i(self)->T{self}} fn o()->impl E<X=(u8,u16)>{1u8} fn g<R:M>(r:R)->u8{let mut j=o().i(); let (a,b)=j.n(); a} trait M{}", null },
+        // A bound on what another bound says is a parameter: borsh reads `Box<T>` so.
+        .{ "trait A{type X;} trait B{fn b()->u8;} fn g<T:A<X=U>,U>()->u8 where T::X:B{T::X::b()}", null },
+        .{ "trait A{type X;} trait B{fn b()->u8;} fn g<T:A<X=U>,U>()->u8 where T::X:B{U::b()}", null },
+        .{ "trait A{type X;} trait B{fn b(&self)->u8;} fn g<T:A<X=U>,U>(u:U)->u8 where T::X:B{u.b()}", null },
+        .{ "trait A{type X;} trait B{fn b()->u8;} fn g<T:A<X=U>,U:B>()->u8{T::X::b()}", null },
+        .{ "trait A{type X;} trait B{fn b()->u8;} fn g<T:A<X=U>,U,V:A>()->u8 where V::X:B{T::X::b()}", .no_method },
         .{ "trait A{const V:Self;} fn g<T:A>()->T{T::V}", null },
         .{ "trait A{const V:Self;} fn g<T>()->T{T::V}", .no_method },
         .{ "struct X; trait A{fn hit(&self);} trait B{fn hit(&self);} impl A for X{fn hit(&self){}} impl B for X{fn hit(&self){}} fn g(x:X){x.hit()}", .ambiguous_method },

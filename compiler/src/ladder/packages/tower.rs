@@ -1,5 +1,5 @@
 //! tower = { version = "=0.5.2", default-features = false, features = ["util", "timeout", "limit", "retry", "buffer", "load-shed", "filter", "steer"] }
-//! tokio = { version = "=1.47.1", default-features = false, features = ["rt", "sync", "time"] }
+//! tokio = { version = "=1.47.1", features = ["full"] }
 use std::{
     convert::Infallible,
     future::{Ready, ready},

@@ -186,6 +186,7 @@ fn sentence(w: *Io.Writer, f: check.Fault) Io.Writer.Error!void {
             .constant_local => return w.print("`{s}` has a value only when the program runs, and a constant needs one before", .{f.reason}),
             .shadowed => return w.print("a binding cannot be named `{s}`: that is a static, a constant or a constructor", .{f.reason}),
             .no_module => return w.print("`{s}` is no module, and only a module can see an item", .{f.reason}),
+            .dependent_parameter => return w.print("the type of a constant parameter cannot name `{s}`, another parameter", .{f.reason}),
             .unrelated_module => return w.print("`{s}` is not around this item, so the item cannot be visible only there", .{f.reason}),
             .outer_label => return w.print("the label `{s}` is outside this closure or block", .{f.reason}),
             .unresolved_macro => return w.print("cannot find the macro `{s}` here", .{f.reason}),
@@ -212,8 +213,12 @@ fn sentence(w: *Io.Writer, f: check.Fault) Io.Writer.Error!void {
                 .unpromoted_variadic => return if (one) w.print("C cannot pass a `{s}` to `...`: cast it to the wider type first", .{l}) else w.writeAll("C cannot pass this type to `...`: cast it to the wider type first"),
                 .wrong_generic_count => return w.writeAll("the wrong number of generic arguments is given"),
                 .not_a_struct_field => return w.writeAll("the struct has no field with this name"),
-                .unsatisfied_bound => return if (both) w.print("`{s}` does not implement `{s}`", .{ l, r }) else if (one) w.print("`{s}` does not implement a trait that is required here", .{l}) else w.writeAll("a trait that is required here is not implemented"),
-                .projection_mismatch => return if (both) w.print("this associated type is `{s}`, but `{s}` is required", .{ l, r }) else w.writeAll("an associated type is not the one that is required here"),
+                // The bound, and the one that it comes down to: `E: From<u64>` by an impl that asks `E: IntFrom<u64>`.
+                .unsatisfied_bound, .projection_mismatch => {
+                    if (!one) return if (r.len == 0) w.writeAll("a trait that is required here is not implemented") else w.print("`{s}` does not implement a trait that is required here", .{r});
+                    try w.print("`{s}` does not hold", .{l});
+                    if (r.len != 0 and !std.mem.eql(u8, l, r)) try w.print(", because `{s}` does not", .{r});
+                },
                 .type_annotations_needed => return if (one) w.print("the type `{s}` is not known here: write it", .{l}) else w.writeAll("the type is not known here: write it"),
                 .undecided_bound, .undecided_projection => return if (one) w.print("several types could satisfy `{s}` here: write the one that is meant", .{l}) else w.writeAll("several types could satisfy a bound here: write the one that is meant"),
                 .undecided_self => return if (one) w.print("nothing says for which type `{s}` is meant: write `<Type as Trait>::name`", .{l}) else w.writeAll("nothing says for which type this trait is meant: write `<Type as Trait>::name`"),
@@ -253,6 +258,10 @@ fn sentence(w: *Io.Writer, f: check.Fault) Io.Writer.Error!void {
                 .naked_parameter => return w.writeAll("a parameter of a naked function is a plain name"),
                 .naked_body => return w.writeAll("the body of a naked function is one `naked_asm!` and nothing else"),
                 .naked_attribute => return w.writeAll("this function has an attribute that a naked function cannot have"),
+                .object_return => return w.writeAll("a function cannot return a trait object by value: its size is not known"),
+                .missing_else => return w.writeAll("this `if` needs an `else`: a value is expected here"),
+                .missing_return_value => return w.writeAll("this `return` needs a value"),
+                .unordered_range => return w.writeAll("only numbers and characters have a range pattern"),
                 .moved_capture => return w.writeAll("this closure can be called more than once, so it cannot move out what it captured"),
                 .fixed_borrow => return w.writeAll("this cannot be borrowed as `&mut`: what it is reached through gives only shared access"),
                 .fixed_assignment => return w.writeAll("this cannot be assigned: what it is reached through gives only shared access"),
@@ -394,4 +403,19 @@ fn rule(code: u16) S {
         785 => "an inherent impl for a trait object needs a trait of this crate",
         else => "this item breaks a rule of the language",
     };
+}
+
+test "project. a bound that does not hold is told with the one that it comes down to" {
+    for ([_][3]S{
+        .{ "E: From<u64>", "E: IntFrom<u64>", "`E: From<u64>` does not hold, because `E: IntFrom<u64>` does not" },
+        .{ "E: From<u64>", "E: From<u64>", "`E: From<u64>` does not hold" },
+        .{ "E: From<u64>", "", "`E: From<u64>` does not hold" },
+        .{ "", "[u8]", "`[u8]` does not implement a trait that is required here" },
+        .{ "", "", "a trait that is required here is not implemented" },
+    }) |row| {
+        var buffer: [200]u8 = undefined;
+        var w: Io.Writer = .fixed(&buffer);
+        try sentence(&w, .{ .cause = .{ .typed = .unsatisfied_bound }, .state = .wrong, .reason = "", .at = null, .left = row[0], .right = row[1] });
+        try std.testing.expectEqualStrings(row[2], w.buffered());
+    }
 }
