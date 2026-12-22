@@ -1684,6 +1684,21 @@ test "rust.body a bound of an associated type that names its own trait again" {
     try t.end();
 }
 
+test "rust.body what the value of a family with a lifetime of a function pointer owes belongs to the expression" {
+    var t: Table = .{ .after = " #[lang=\"sized\"] trait Z{} trait Has:'static{type Of<'a>;} struct My<T>(T); impl<T:'static> Has for My<T>{type Of<'a> =&'a mut T;} struct Acc<T:'static,D:Has=My<T>>{g:fn(&mut T)->D::Of<'_>}" };
+    t.row("impl<T> Acc<T>{fn new()->Self{Self{g:|x|x}}}", null);
+    t.row("fn f<T:'static>()->Acc<T>{fn id<T>(x:&mut T)->&mut T{x} Acc{g:id}}", null);
+    t.row("impl<T> Acc<T>{fn new()->Self{Self{g:|_|0u8}}}", true);
+    // `D` is known after the literal, and the value of its family with it.
+    t.row("fn f<T:'static,D:Has>(g:fn(&mut T)->D::Of<'_>)->Acc<T,D>{let a=Acc{g}; a}", null);
+    t.row("fn f<T:'static>(g:fn(&mut T)->&mut T)->Acc<T>{let a=Acc{g}; a}", null);
+    t.row("fn f<T:'static>()->Acc<T>{fn id<T>(x:&mut T)->&mut T{x} let a=Acc{g:id}; a}", null);
+    t.row("fn f<T:'static,D:Has,E:Has>(g:fn(&mut T)->D::Of<'_>)->Acc<T,E>{let a=Acc{g}; a}", .projection_mismatch);
+    t.row("fn f<T:'static>(g:fn(&mut T)->&T)->Acc<T>{let a=Acc{g}; a}", .projection_mismatch);
+    t.row("fn f<T:'static>(g:fn(&mut T)->&mut T){let a=Acc{g};}", .undecided_bound);
+    try t.end();
+}
+
 test "rust.body undecided goals share a proof, but none is its own" {
     // Each adapter's trait goal and each projection on it repeat its bounds: 3^10 goals without sharing.
     var t: Table = .{ .after = " #[lang=\"sized\"] trait Z{} trait Q{} impl Q for u8{} trait P{type I;type S;} struct L<A>(A); impl<A:Q> P for L<A>{type I=A;type S=A;} struct M<X>(X); impl<X:P<I=I,S=S>,I,S> P for M<X>{type I=I;type S=S;} struct V<T>(T); impl<T> V<T>{fn new()->V<T>{loop{}} fn m(&self)->u8{1} fn set(&self,t:T){}} fn w<X:P>(x:X)->M<X>{loop{}} fn l<A>(v:&V<A>)->L<A>{loop{}}" };
@@ -2095,7 +2110,7 @@ test "rust.body a call through an AsyncFn bound returns a future of what the bou
         " #[lang=\"async_fn_mut\"] #[rustc_paren_sugar] trait AsyncFnMut<A:Tu>:AsyncFnOnce<A>{#[lang=\"call_ref_future\"] type CallRefFuture<'a>:Fu<Output=Self::Output> where Self:'a; fn async_call_mut(&mut self,a:A)->Self::CallRefFuture<'_>;}" ++
         " #[lang=\"async_fn\"] #[rustc_paren_sugar] trait AsyncFn<A:Tu>:AsyncFnMut<A>{fn async_call(&self,a:A)->Self::CallRefFuture<'_>;}";
     var t: Table = .{ .after = " #[lang=\"sized\"] trait Z{} #[lang=\"copy\"] trait Cp{} impl Cp for u8{} #[lang=\"future_trait\"] trait Fu{#[lang=\"future_output\"] type Output;} " ++ fns ++
-        " struct N; impl N{fn n(self)->u8{0}} fn o<F:Fu>(f:F)->F::Output{loop{}} fn g<R>(f:impl AsyncFn(N)->R)->R{loop{}} fn h<R,Fut:Fu<Output=R>>(f:impl Fn(N)->Fut)->R{loop{}}" };
+        " struct N; impl N{fn n(self)->u8{0}} fn o<F:Fu>(f:F)->F::Output{loop{}} fn g<R>(f:impl AsyncFn(N)->R)->R{loop{}} fn h<R,Fut:Fu<Output=R>>(f:impl Fn(N)->Fut)->R{loop{}} #[lang=\"clone\"] trait Cl{fn clone(&self)->Self;} impl Cl for u8{fn clone(&self)->u8{0}} struct D; impl Cl for D{fn clone(&self)->D{D}} fn cl<T:Cl>(t:T){} fn cp<T:Cp>(t:T){} fn see<T>(t:&T){}" };
     t.row("fn f(mut c:impl AsyncFnMut(u8)->N)->u8{o(c(1)).n()}", null);
     t.row("fn f(c:impl AsyncFnOnce(u8)->N)->u8{o(c(1)).n()}", null);
     t.row("fn f(c:&impl AsyncFn(u8)->N)->u8{o(c(1)).n()}", null);
@@ -2110,6 +2125,13 @@ test "rust.body a call through an AsyncFn bound returns a future of what the bou
     t.row("fn f(){let x:u8=h(async|n|n.n());}", null);
     t.row("fn f(){let x:N=h(async|n|n.n());}", true);
     t.row("fn f(){let x:u8=g(|n|async{n.n()});}", error.InferredMethodReceiver);
+    // An async closure is cloned and copied as its captures are.
+    t.row("fn f(x:u8,d:D){cl(async move||{see(&d)}); cp(async move||{see(&x)}); cp(async||{see(&x)});}", null);
+    t.row("fn f(d:D){let c=async move||{see(&d)}; let e=c.clone(); cl(c); cl(e);}", null);
+    t.row("fn f(n:N){cl(async||{see(&n)});}", null);
+    t.row("fn f(n:N){cl(async move||{see(&n)});}", .unsatisfied_bound);
+    t.row("fn f(d:D){cp(async move||{see(&d)});}", .unsatisfied_bound);
+    t.row("fn f(mut n:u8){cl(async||{n=1;});}", .unsatisfied_bound);
     // What a pointer returns has a size, to be called through a trait.
     t.row("fn f(p:fn(N)->dyn Fu<Output=u8>){let x:u8=g(p);}", .unsatisfied_bound);
     t.row("fn f(p:fn(N)->dyn Fu<Output=u8>){q(p);} fn q<F:FnOnce<(N,)>>(f:F){}", .unsatisfied_bound);

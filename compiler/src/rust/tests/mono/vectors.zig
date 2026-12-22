@@ -273,3 +273,34 @@ test "rust.code masked and scattered vector memory" {
     try dispatch.expectSource(prelude ++ unaligned, 37);
     try std.testing.expectEqual(0, failed);
 }
+
+test "rust.code vector funnel shifts by nothing, by one and by all but one" {
+    const dispatch = @import("../programs.zig");
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    inline for (.{ u8, i16, u32, i64 }) |E| {
+        const U = @Int(.unsigned, @bitSizeOf(E));
+        const Two = @Int(.unsigned, 2 * @bitSizeOf(E));
+        const width = @bitSizeOf(E);
+        const high: U = @truncate(0x96a5c3f10e87b2d9);
+        const low: U = @truncate(0xe1722d5b8c64f0b7);
+        const whole = @as(Two, high) << width | low;
+        const by = [4]U{ 0, 1, width / 2 - 1, width - 1 };
+        for ([_][]const u8{ "l", "r" }) |way| {
+            var want: [4]E = undefined;
+            for (&want, by) |*v, n| v.* = @bitCast(if (way[0] == 'l') @as(U, @truncate(whole << @intCast(n) >> width)) else @as(U, @truncate(whole >> @intCast(n))));
+            const x: E = @bitCast(high);
+            const y: E = @bitCast(low);
+            try dispatch.expectSource(try std.fmt.allocPrint(a,
+                \\#[lang="copy"] trait Duplicable {{}} #[lang="drop"] trait Dispose {{}} #[lang="drop_glue"] fn drop_glue<T>(_: &mut T) {{}} #[lang="panic_bounds_check"] fn bounds(i:usize,n:usize)->!{{loop{{}}}}
+                \\#[rustc_intrinsic] const unsafe fn simd_funnel_sh{0s}<T>(a:T,b:T,by:T)->T;
+                \\#[repr(simd)] struct S<E,const N:usize>([E;N]); impl<E,const N:usize> Duplicable for S<E,N> {{}} type V=S<{1s},4>;
+                \\const fn go(a:V,b:V,n:V)->V{{unsafe{{simd_funnel_sh{0s}(a,b,n)}}}}
+                \\const K:V=go(S([{2d};4]),S([{3d};4]),S([{4d},{5d},{6d},{7d}]));
+                \\fn same(v:V)->bool{{v.0[0]=={8d}&&v.0[1]=={9d}&&v.0[2]=={10d}&&v.0[3]=={11d}}}
+                \\fn f()->i32{{let n=S([{4d},{5d},{6d},{7d}]); if same(K) {{if same(go(S([{2d};4]),S([{3d};4]),n)) {{37}} else {{1}}}} else {{2}}}}
+            , .{ way, @typeName(E), x, y, by[0], by[1], by[2], by[3], want[0], want[1], want[2], want[3] }), 37);
+        }
+    }
+}

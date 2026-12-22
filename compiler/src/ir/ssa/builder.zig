@@ -38,8 +38,8 @@ pub const SsaBuilder = struct {
     };
 
     pub const Variable = struct {
-        /// Of the last value written.
-        ty: IrType = .u64,
+        /// Unknown until it is declared, written or read.
+        ty: ?IrType = null,
         block: BlockId = NONE,
         value: ValueId = NONE,
     };
@@ -181,23 +181,43 @@ pub const SsaBuilder = struct {
 
     // --- Braun SSA variable interface ---
 
+    /// The type of a variable that a block can read before another writes it: no write says it by then.
+    pub fn declareVar(self: *SsaBuilder, var_id: VarId, ty: IrType) !void {
+        const v = try self.variable(var_id);
+        if (v.ty) |had| if (had != ty) return error.VariableChangesType;
+        v.ty = ty;
+    }
+
+    /// Who read the variable already was told its type, and passed it on as that.
     pub fn writeVar(self: *SsaBuilder, var_id: VarId, blk: BlockId, val: ValueId) !void {
         const resolved = self.resolve(val);
+        // A comparison fills a whole register, and another block may write the variable from memory.
+        const wrote = self.insts.items(.ty)[resolved];
+        const ty = if (wrote == .i1) .u64 else wrote;
+        const v = try self.variable(var_id);
+        if (v.ty) |had| if (!had.sameRegister(ty)) return error.VariableChangesType;
+        v.ty = ty;
         try self.hold(var_id, blk, resolved);
-        self.vars.items[var_id].ty = self.insts.items(.ty)[resolved];
+    }
+
+    fn variable(self: *SsaBuilder, var_id: VarId) Allocator.Error!*Variable {
+        if (var_id >= self.vars.items.len) try self.vars.appendNTimes(self.allocator, .{}, var_id + 1 - self.vars.items.len);
+        return &self.vars.items[var_id];
     }
 
     /// The value of a variable at the end of `blk` from now on.
     pub fn hold(self: *SsaBuilder, var_id: VarId, blk: BlockId, value: ValueId) Allocator.Error!void {
-        if (var_id >= self.vars.items.len) try self.vars.appendNTimes(self.allocator, .{}, var_id + 1 - self.vars.items.len);
-        const v = &self.vars.items[var_id];
+        const v = try self.variable(var_id);
         if (v.block != blk and v.block != NONE) try self.older.put(self.allocator, .{ .block = v.block, .var_id = var_id }, v.value);
         v.block = blk;
         v.value = value;
     }
 
-    pub fn typeOf(self: *const SsaBuilder, var_id: VarId) IrType {
-        return if (var_id < self.vars.items.len) self.vars.items[var_id].ty else .u64;
+    /// Who asks passes the variable on as this, so from now on it is.
+    pub fn typeOf(self: *SsaBuilder, var_id: VarId) Allocator.Error!IrType {
+        const v = try self.variable(var_id);
+        if (v.ty == null) v.ty = .u64;
+        return v.ty.?;
     }
 
     pub fn readVar(self: *SsaBuilder, var_id: VarId, blk: BlockId) Allocator.Error!ValueId {

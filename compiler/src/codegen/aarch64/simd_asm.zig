@@ -37,15 +37,24 @@ const three = [_]Row{
     .{ "saba", 0x0e207c00, 7, 0 },     .{ "uaba", 0x2e207c00, 7, 0 },     .{ "smaxp", 0x0e20a400, 7, 0 },   .{ "sminp", 0x0e20ac00, 7, 0 },
     .{ "umaxp", 0x2e20a400, 7, 0 },    .{ "uminp", 0x2e20ac00, 7, 0 },    .{ "sqdmulh", 0x0e20b400, 6, 6 }, .{ "sqrdmulh", 0x2e20b400, 6, 6 },
     .{ "sqrdmlah", 0x2e008400, 6, 6 }, .{ "sqrdmlsh", 0x2e008c00, 6, 6 }, .{ "pmul", 0x2e209c00, 1, 0 },    .{ "add", 0x0e208400, 15, 8 },
-    .{ "sub", 0x2e208400, 15, 8 },
+    .{ "sub", 0x2e208400, 15, 8 },     .{ "cmeq", 0x2e208c00, 15, 8 },    .{ "cmtst", 0x0e208c00, 15, 8 },  .{ "cmgt", 0x0e203400, 15, 8 },
+    .{ "cmge", 0x0e203c00, 15, 8 },    .{ "cmhi", 0x2e203400, 15, 8 },    .{ "cmhs", 0x2e203c00, 15, 8 },
 };
 /// The same for floats. Halves have an encoding of their own, made from this one.
 const threeFloats = [_]Row{
     .{ "fmulx", 0x0e20dc00, 14, 14 }, .{ "frecps", 0x0e20fc00, 14, 14 }, .{ "frsqrts", 0x0ea0fc00, 14, 14 }, .{ "facge", 0x2e20ec00, 14, 14 },
     .{ "facgt", 0x2ea0ec00, 14, 14 }, .{ "fabd", 0x2ea0d400, 14, 14 },   .{ "fmaxnmp", 0x2e20c400, 14, 0 },  .{ "fminnmp", 0x2ea0c400, 14, 0 },
     .{ "fmaxp", 0x2e20f400, 14, 0 },  .{ "fminp", 0x2ea0f400, 14, 0 },   .{ "famax", 0x0ea0dc00, 14, 0 },    .{ "famin", 0x2ea0dc00, 14, 0 },
-    .{ "fscale", 0x2ea0fc00, 14, 0 },
+    .{ "fscale", 0x2ea0fc00, 14, 0 }, .{ "fcmeq", 0x0e20e400, 14, 14 },  .{ "fcmge", 0x2e20e400, 14, 14 },   .{ "fcmgt", 0x2ea0e400, 14, 14 },
 };
+/// Names for a comparison with its sources in the other order.
+const swapped = [_]struct { []const u8, []const u8 }{
+    .{ "cmle", "cmge" },   .{ "cmlt", "cmgt" },   .{ "cmls", "cmhs" },   .{ "cmlo", "cmhi" },
+    .{ "fcmle", "fcmge" }, .{ "fcmlt", "fcmgt" }, .{ "facle", "facge" }, .{ "faclt", "facgt" },
+};
+/// `op d, n, #0`, and `#0.0` for floats.
+const zeros = [_]Row{ .{ "cmgt", 0x0e208800, 15, 8 }, .{ "cmeq", 0x0e209800, 15, 8 }, .{ "cmlt", 0x0e20a800, 15, 8 }, .{ "cmge", 0x2e208800, 15, 8 }, .{ "cmle", 0x2e209800, 15, 8 } };
+const zeroFloats = [_]Row{ .{ "fcmgt", 0x0ea0c800, 14, 14 }, .{ "fcmeq", 0x0ea0d800, 14, 14 }, .{ "fcmlt", 0x0ea0e800, 14, 14 }, .{ "fcmge", 0x2ea0c800, 14, 14 }, .{ "fcmle", 0x2ea0d800, 14, 14 } };
 /// `op d, n, m[i]`.
 const byElement = [_]Row{
     .{ "fmla", 0x0f001000, 14, 0 }, .{ "fmls", 0x0f005000, 14, 0 }, .{ "fmul", 0x0f009000, 14, 0 }, .{ "fmulx", 0x2f009000, 14, 0 },
@@ -146,6 +155,11 @@ pub fn encode(name: []const u8, ops: []const []const u8) Error!?u32 {
 
     if (ops.len == 3 and !immediate) {
         const last = arm.register(ops[2]).?;
+        for (swapped) |x| if (eql(u8, name, x[0])) {
+            // LLVM has no such name for a single half.
+            try need(first.kind != .fp or first.kind.fp != .h);
+            return encode(x[1], &.{ ops[0], ops[2], ops[1] });
+        };
         if (last.kind == .part) for (byElement) |x| if (eql(u8, name, x[0])) {
             const r = try same(ops[0..2], 2);
             const k = r[0].k;
@@ -245,6 +259,20 @@ pub fn encode(name: []const u8, ops: []const []const u8) Error!?u32 {
         }
     }
     if (try narrow(name, ops, immediate)) |w| return w;
+    if (immediate) {
+        for (zeros) |x| if (eql(u8, name, x[0])) {
+            const r = try same(ops[0..2], 2);
+            try allowed(x, r[0].k);
+            try need(try arm.number(ops[2]) == 0);
+            return x[1] | form(r[0].k) | @as(u32, r[0].k.size) << 22 | r[1].n << 5 | r[0].n;
+        };
+        for (zeroFloats) |x| if (eql(u8, name, x[0])) {
+            const r = try same(ops[0..2], 2);
+            try allowed(x, r[0].k);
+            try need(arm.isZero(ops[2]));
+            return sized(x[1], r[0].k, .two) | form(r[0].k) | r[1].n << 5 | r[0].n;
+        };
+    }
     if (immediate) for (shifts) |entry| {
         const x = entry[0];
         if (!eql(u8, name, x[0])) continue;

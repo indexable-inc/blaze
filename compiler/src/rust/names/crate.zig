@@ -141,6 +141,8 @@ pub const Crate = struct {
     /// Some type here is `blaze::linear` or `blaze::must_handle`.
     obligations: bool = false,
     bytes: usize = 0,
+    /// One of its files has no tree, so what else it seems to lack says nothing.
+    lost: bool = false,
     /// Names the text of the files that macros read inside another macro's arguments. No buffer shows that text.
     included: [32]u8 = @splat(0),
     /// Files whose very text an `include` macro gave.
@@ -508,6 +510,21 @@ pub const Crate = struct {
         }
         return null;
     }
+    /// Whether an item around `owner` has the parameter, which no item inside may name.
+    pub fn outerParameter(c: *const Crate, owner: Def, name: Symbol, ns: defs.Namespace) bool {
+        const rows = c.home(owner).rows;
+        const kinds = rows.items(.kind);
+        const parents = rows.items(.parent);
+        var d = owner;
+        while (d != c.table.root) : (d = parents[d.index]) {
+            if (c.params.get(.{ .owner = d, .name = name })) |param| if ((kinds[param.index] == .param_const) == (ns == .values)) return true;
+            if (name == @import("../symbols.zig").known("Self")) switch (kinds[d.index]) {
+                .trait, .impl, .struct_, .union_, .enum_ => return true,
+                else => {},
+            };
+        }
+        return false;
+    }
     pub fn segments(c: *const Crate, p: Place, buf: []Symbol) []Symbol {
         const t = c.ast(p.buffer);
         const list = t.list(t.as(.path, p.node).segments);
@@ -612,7 +629,8 @@ pub const Crate = struct {
         if (problem == null and !global and seg.len > 1 and ns != .macros) {
             if (std.meta.stringToEnum(@import("defs.zig").Prim, c.text(seg[0]))) |prim| if (prim != .never) return .{ .res = .{ .prim = prim }, .unresolved = @intCast(seg.len - 1) };
         }
-        try c.fault(p, problem orelse .unresolved_path, c.text(seg[0]));
+        const outer = !global and c.outerParameter(owner, seg[0], if (seg.len > 1) .types else ns);
+        try c.fault(p, problem orelse if (outer) .outer_parameter else .unresolved_path, c.text(seg[0]));
         return .{ .res = .err };
     }
     pub fn add(c: *Crate, r: defs.Row, m: attrs_mod.Attrs) !Def {
@@ -676,6 +694,7 @@ pub const Crate = struct {
         if (from == .file) try c.texts.put(c.a, tokens.buffer, try .of(c.a, from.file, src));
         try c.owners.addBuffer(c.work, kept.capacity());
         c.bytes += src.len;
+        c.lost = c.lost or parsed.lost;
         for (kept.errors.items) |e| try c.issues.append(c.a, .{ .place = p, .token = e.token, .code = .syntax, .text = e.message });
         if (from == .call) {
             try c.outputs.put(c.work, from.call, p);
@@ -790,7 +809,6 @@ pub fn build(a: A, o: Options) !Crate {
     const first = try files_mod.parse(a, c.scratch, o.symbols, try o.read(a, o.file), o.edition);
     try files.ask(c.scratch, &first, .root(o.file));
     const p = try c.source(first, .{ .file = o.file });
-    if (c.ast(p.buffer).tag(p.node) != .root) return error.InvalidCrateRoot;
     const node = c.ast(p.buffer).as(.root, p.node);
     const m = try attrs_mod.read(&c, p, node.attrs);
     _ = try c.add(.{ .parent = Def.none, .kind = .module, .name = try c.intern(o.name), .vis = .public, .place = p }, m orelse .{});
