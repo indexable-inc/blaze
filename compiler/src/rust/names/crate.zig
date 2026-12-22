@@ -149,6 +149,14 @@ pub const Crate = struct {
         try c.table.borrow(&other.table);
     }
 
+    /// Whether the impls of `other` count here: it is this crate, one that it uses, or a library.
+    pub fn sees(c: *const Crate, other: ids.Crate) bool {
+        const i = @backingInt(other);
+        if (other == c.options.id or (i < c.foreign.items.len and c.foreign.items[i] != null)) return true;
+        for (c.options.libraries) |lib| if (lib.options.id == other) return true;
+        return false;
+    }
+
     pub fn externalCrate(c: *Crate, name: Symbol) !?Def {
         if (name == c.table.self_kw) return c.table.root;
         if (c.table.externs.get(name)) |root| return root;

@@ -42,6 +42,7 @@ fn initContext(a: A, ts: ty.Types, q: anytype, b: *const h.Body, edition: ids.Ed
     const m = b.pats.len;
     var table: types.infer.Table = .init(a, ts);
     table.erased = true;
+    table.home = b.owner.owner();
     return .{
         .a = a,
         .ts = ts,
