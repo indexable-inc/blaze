@@ -36,11 +36,8 @@ pub const Entry = struct {
     indirect: ?V,
     location: V,
     pub fn finish(e: Entry, c: *Context) !void {
-        if (c.body.locals[0].ty == ty.Ty.never) {
-            // Nothing calls an instance that takes a value of `!`, so what it returns is one too.
-            for (c.body.locals[1..][0..c.body.args]) |local| if (local.ty == ty.Ty.never) return c.b.trap();
-            return error.ReturnFromNever;
-        }
+        // `fn f<T>(t: T) -> T { t }` returns in the instance for `!` too, where nothing gets that far.
+        if (c.body.locals[0].ty == ty.Ty.never) return c.b.trap();
         const result = c.body.locals[0].ty;
         if (e.c_abi and records_api.nominal(c.ts, result)) {
             const rec = try records_api.lookup(c.records, result);
@@ -264,10 +261,9 @@ pub fn needsLocation(ts: ty.Types, body: *const g.Body, opts: Options, block: g.
 }
 
 pub fn emit(c: *Context, call: @FieldType(g.Terminator, "call"), opts: Options) !void {
-    if (call.unwind != .unreachable_) return error.GapCallUnwind;
     const target = if (call.target) |t| try c.blockId(t) else null;
     const dest = try c.slot(call.dest);
-    if ((target == null) != (dest.t == ty.Ty.never)) return error.InvalidDivergingCall;
+    if (target == null and dest.t != ty.Ty.never) return error.InvalidDivergingCall;
     const t = try c.operandType(call.callee);
     const operands = try lower.range(g.Operand, c.body.operands, call.args);
     if (opts.intrinsics) |table| if (table.get(t)) |op| {
@@ -357,6 +353,7 @@ pub fn emit(c: *Context, call: @FieldType(g.Terminator, "call"), opts: Options) 
     var signature = plan.signature();
     signature.variadic = sig.flags.variadic;
     const v = try b.invoke(callee, signature, out.args[0..@min(plan.count, limit)]);
+    try @import("unwind.zig").leave(c, call.unwind);
     if (pair_slot != ssa.NONE) {
         const pair = Pair{ .lo = try b.load64(pair_slot, 0), .hi = try b.load64(pair_slot, 8) };
         try values.put(c, dest, .{ .pair = pair });
@@ -368,7 +365,7 @@ pub fn emit(c: *Context, call: @FieldType(g.Terminator, "call"), opts: Options) 
         const bits = if (floats.kind(dest.t)) |ft| try floats.bits(b, v, ft) else if (is_c and !places.pointer(c.ts, dest.t)) try (try Integer.of(c.ts, dest.t)).narrow(b, try floats.bits(b, v, .u64)) else v;
         try dest.put(c, bits);
     }
-    if (target) |next| try b.jump(next) else try b.trap();
+    if (dest.t == ty.Ty.never) try b.trap() else try b.jump(target.?);
 }
 
 /// Calls a library routine that takes and returns primitives.

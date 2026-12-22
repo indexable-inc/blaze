@@ -173,6 +173,8 @@ pub const Walk = struct {
         try w.many(f.params);
         w.phase = .output;
         try w.visit(f.ret);
+        // The future that a call returns is a type of its own.
+        if (f.flags.is_async) _ = try w.nested(w.at.node, .opaque_type);
         var next: u32 = 0;
         for (w.regions.items) |*r| {
             if (!r.in_bounds and (r.constrained or !r.returned)) {
@@ -401,6 +403,8 @@ pub const Walk = struct {
         const node = t.get(n);
         const outer = w.enclosing;
         defer w.enclosing = outer;
+        const barrier = w.barrier;
+        defer w.barrier = barrier;
         switch (node) {
             // A block with items has its own traits in scope. Elsewhere the
             // body's owner says which ones are.
@@ -417,10 +421,24 @@ pub const Walk = struct {
                     try w.c.fault(w.at, .feature_gate, "const_closures");
                 w.enclosing = try w.nested(n, .closure);
             },
-            .ty_impl => w.enclosing = try w.nested(n, if (w.phase == .input) .param_impl else .opaque_type),
-            .block => |x| if (x.kind == .const_ and (outer == null or !std.meta.eql(w.c.row(outer.?).place, w.at))) {
-                w.enclosing = try w.nested(n, .anon_const);
-                w.c.rows.items(.const_context)[w.enclosing.?.index] = .inline_body;
+            .ty_impl => {
+                // `impl A<T = impl B>` in an argument declares two parameters of the function, not one inside the other.
+                if (w.phase == .input) while (w.enclosing) |e| {
+                    if (w.c.row(e).kind != .param_impl) break;
+                    w.enclosing = w.c.row(e).parent;
+                };
+                w.enclosing = try w.nested(n, if (w.phase == .input) .param_impl else .opaque_type);
+            },
+            .block => |x| switch (x.kind) {
+                .plain, .unsafe_, .try_ => {},
+                .const_ => if (outer == null or !std.meta.eql(w.c.row(outer.?).place, w.at)) {
+                    w.enclosing = try w.nested(n, .anon_const);
+                    w.c.rows.items(.const_context)[w.enclosing.?.index] = .inline_body;
+                },
+                .async_, .async_move, .gen, .gen_move, .async_gen, .async_gen_move => {
+                    w.enclosing = try w.nested(n, .closure);
+                    w.barrier += 1;
+                },
             },
             else => {},
         }
@@ -696,6 +714,11 @@ test "rust.names macros written in a loop use its label, and given blocks end st
         }
     };
     for ([_]struct { Str, usize }{
+        // Names a `macro` writes into its caller's block: its own to see, and not shared by two calls.
+        .{ "macro weak($n:ident) { static WORD: () = (); use inner::part; let $n = (&WORD, part); } mod inner { pub static part: () = (); } fn f() { weak!(a); weak!(b); (a, b); }", 0 },
+        .{ "macro weak() { static WORD: () = (); } fn f() { weak!(); &WORD; }", 1 },
+        .{ "macro weak($n:ident) { static $n: () = (); } fn f() { weak!(WORD); &WORD; }", 0 },
+        .{ "macro weak() { { static WORD: () = (); { fn g() {} &WORD; } } } fn f() { weak!(); weak!(); }", 0 },
         .{ "fn f() { 'a: loop { macro_rules! next { () => { continue 'a } } next!(); } }", 0 },
         .{ "fn f() { 'a: loop { macro_rules! next { () => { break 'a } } { next!() } } }", 0 },
         // Not a label from the call, and not through a closure.

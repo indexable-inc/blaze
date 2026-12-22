@@ -4,6 +4,7 @@ const h = @import("../hir.zig");
 const typed = @import("../typed.zig");
 const ty = @import("../../types/ty.zig");
 const fold = @import("../../types/fold.zig");
+const query = @import("../../types/query.zig");
 const eq = @import("../../types/relate.zig").eq;
 const Def = @import("../../ids.zig").Def;
 const T = ty.Term;
@@ -95,6 +96,9 @@ pub fn resultType(c: anytype, x: *const h.Closure, out: *typed.Closure) anyerror
     out.resume_ty = state.resume_ty;
     out.yield_ty = if (state.yielded) state.yield_ty else .unit;
     out.return_ty = c.output;
+    try c.table.coroutines.put(c.table.a, x.def, .{ .kind = switch (state.kind) {
+        inline else => |k| @field(@FieldType(query.Coroutine, "kind"), @tagName(k)),
+    }, .resume_ty = out.resume_ty, .yield_ty = out.yield_ty, .output = out.return_ty, .fields = .no_args });
     const value = try c.ts.make(.{ .coroutine = .{ .def = x.def, .args = subst } });
     if (x.kind != .async_closure) return value;
     var sig = c.ts.get(out.signature.sig).sig;

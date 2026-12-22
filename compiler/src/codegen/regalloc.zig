@@ -121,10 +121,12 @@ pub fn For(comptime Config: type) type {
             break :blk bits;
         };
 
-        fn callMask(op: Op, target: u32, argc: usize, callee_clobbers: ?[]const u32) u16 {
-            if (op == .thread_addr) return Config.THREAD_LOST orelse 0;
+        fn callMask(func: *const Function, pos: usize, argc: usize, callee_clobbers: ?[]const u32) u16 {
+            if (func.insts.items(.op)[pos] == .thread_addr) return Config.THREAD_LOST orelse 0;
             const masks = callee_clobbers orelse return 0xffff;
-            if (op != .call or target >= masks.len) return 0xffff;
+            const target = func.insts.items(.aux)[pos];
+            // A mask says what survives a return, not what survives unwinding.
+            if (func.insts.items(.op)[pos] != .call or target >= masks.len or func.unwinds(pos)) return 0xffff;
             return @as(u16, @truncate(masks[target])) | argument_masks[@min(arg_regs.len, argc)];
         }
 
@@ -207,7 +209,7 @@ pub fn For(comptime Config: type) type {
                         if (count == calls.len or args.len > arg_regs.len) return null;
                         if (op == .call_indirect and !uses.record(aux[i], i)) return null;
                         for (args) |arg| if (!uses.record(arg, i)) return null;
-                        const mask = callMask(op, aux[i], args.len, callee_clobbers);
+                        const mask = callMask(func, i, args.len, callee_clobbers);
                         var killed: u32 = 0;
                         inline for (Config.NATIVE_CALLER_REGS) |r| {
                             if (mask & (@as(u16, 1) << @intCast(r)) != 0) killed |= preference[r];

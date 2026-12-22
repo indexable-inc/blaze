@@ -42,6 +42,7 @@ pub const SsaBuilder = @import("builder.zig").SsaBuilder;
 /// - `block`: `aux` = BlockId
 /// - `jump`: `aux` = target BlockId
 /// - `branch`: `lhs` = cond ValueId, `rhs` = true BlockId, `aux` = false BlockId
+/// - `unwind`: `rhs` = landing pad BlockId, `aux` = BlockId after a normal return
 /// - `phi`: `lhs` = start in `phi_incomings`, `rhs` = incoming count, `aux` = owning BlockId
 /// - `fn_ptr`: `aux` = target FnId
 /// - `call_indirect`: same argument slice as `call`, `aux` = callee pointer ValueId
@@ -63,6 +64,16 @@ pub const Inst = struct {
 
     pub inline fn constVal(self: Inst) u64 {
         return (@as(u64, self.rhs) << 32) | @as(u64, self.lhs);
+    }
+
+    /// The block IDs that a terminator holds, for passes that follow or rewrite edges.
+    /// The last one is the edge to lay out next.
+    pub fn targets(self: *Inst) [2]?*BlockId {
+        return switch (self.op.terminator() orelse return .{ null, null }) {
+            .jump => .{ null, &self.aux },
+            .branch, .unwind => .{ &self.rhs, &self.aux },
+            .ret, .trap => .{ null, null },
+        };
     }
 
     pub inline fn makeConst(ty: IrType, value: u64) Inst {
@@ -133,6 +144,17 @@ pub const Function = struct {
         self.block_preds.deinit(allocator);
         self.phi_incomings.deinit(allocator);
         self.call_args.deinit(allocator);
+    }
+
+    pub fn terminator(self: *const Function, blk: BlockId) Inst {
+        return self.insts.get(self.blocks.items[blk].inst_end - 1);
+    }
+
+    /// Whether call `i` has a landing pad. The unwinder restores only callee-saved registers, so
+    /// nothing else survives such a call, whatever its callee is known to preserve.
+    pub fn unwinds(self: *const Function, i: usize) bool {
+        const ops = self.insts.items(.op);
+        return i + 1 < ops.len and ops[i + 1] == .unwind;
     }
 
     pub fn isColdBlock(self: *const Function, blk_id: BlockId, module_opt: ?*const Module) bool {

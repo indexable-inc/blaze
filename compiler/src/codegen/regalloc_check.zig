@@ -15,6 +15,7 @@ const Allocator = std.mem.Allocator;
 const ssa = @import("../ir/ssa/mod.zig");
 const Op = ssa.Op;
 const Loc = @import("common.zig").Loc;
+pub const Landing = @import("common.zig").Landing;
 const NONE = ssa.NONE;
 
 /// Locations: 0..31 general, 32..63 vector, 64 flags, then tracked slots.
@@ -98,6 +99,7 @@ pub const Input = struct {
     starts: []const u32,
     jumps: []const Jump,
     patches: Patches = .{},
+    landings: []const Landing = &.{},
     masks: ?[]const u32 = null,
     abi: Abi,
     /// Offsets are relative to SP inside the body.
@@ -118,7 +120,8 @@ pub const Input = struct {
         const callee = in.f.insts.items(.aux)[i];
         switch (in.f.insts.items(.op)[i]) {
             .syscall => return if (abi.link == NO) abi.volatiles else abi.volatiles & ~(@as(u64, 1) << @intCast(abi.link)),
-            .call => if (in.masks) |masks| if (!abi.x86 and callee < masks.len) return masks[callee] & 0x7ffff | @as(u64, 0xffff_ffff) << FP | abi.linker,
+            // The mask describes a return. Unwinding restores only what the convention preserves.
+            .call => if (!in.f.unwinds(i)) if (in.masks) |masks| if (!abi.x86 and callee < masks.len) return masks[callee] & 0x7ffff | @as(u64, 0xffff_ffff) << FP | abi.linker,
             else => {},
         }
         return abi.volatiles;
@@ -234,6 +237,14 @@ fn unknown(in: Input) State {
 }
 const State = struct { regs: Regs, written: u64, sp: i64, guard: u28, live: bool };
 
+/// Whether the machine code of a block's last instruction leaves for other blocks.
+fn closes(op: Op) bool {
+    return switch (op.terminator() orelse return false) {
+        .jump, .branch, .unwind => true,
+        .ret, .trap => false,
+    };
+}
+
 fn List(comptime T: type) type {
     return std.ArrayListUnmanaged(T);
 }
@@ -254,6 +265,7 @@ pub fn For(comptime Isa: type) type {
         pos: u32 = 0,
         block: u32 = NONE,
         jump: usize = 0,
+        landing: usize = 0,
         used: [@typeInfo(Patches).@"struct".field_names.len]usize = @splat(0),
         ever: u64 = 0,
 
@@ -342,7 +354,7 @@ pub fn For(comptime Isa: type) type {
             try c.prologue();
             var mark: usize = 0;
             for (0..in.f.blocks.items.len) |b| try c.walkBlock(@intCast(b), &mark);
-            if (mark != in.marks.len or c.jump != in.jumps.len) return c.fail(.wrong_edge, NONE, NONE, .junk);
+            if (mark != in.marks.len or c.jump != in.jumps.len or c.landing != in.landings.len) return c.fail(.wrong_edge, NONE, NONE, .junk);
             inline for (@typeInfo(Patches).@"struct".field_names, 0..) |name, k| {
                 if (c.used[k] != @field(in.patches, name).len) return c.fail(.wrong_patch, NONE, NONE, .junk);
             }
@@ -910,12 +922,25 @@ pub fn For(comptime Isa: type) type {
             // The callee owns its argument area.
             var o: u32 = 0;
             while (o < cursor.stack) : (o += 8) try c.setSlot(c.slotOf(o) orelse return c.fail(.frame_overlap, o, NONE, .junk), .junk);
+            if (c.in.f.unwinds(i)) try c.land(c.rhs[i + 1], s.next);
             for (c.in.abi.result, 0..) |r, k| {
                 // Win64 returns nothing in RDX.
                 if (k == 1 and c.in.abi.shared) break;
                 if (lost >> @intCast(r) & 1 != 0) c.write(r, c.res(@intCast(k)));
                 c.write(@intCast(FP + k), c.res(@intCast(8 + k)));
             }
+        }
+
+        /// The edge from a call to its landing pad: what the call left, before its result.
+        fn land(c: *Self, pad: u32, returns: u32) Error!void {
+            if (c.landing == c.in.landings.len) return c.fail(.wrong_edge, NONE, pad, .junk);
+            const l = c.in.landings[c.landing];
+            c.landing += 1;
+            if (l.returns != returns or pad >= c.in.starts.len or l.pad != c.in.starts[pad]) return c.fail(.wrong_edge, NONE, pad, .junk);
+            if (c.forks.items.len != 0 or !c.s.live) return c.fail(.unsupported, NONE, NONE, .junk);
+            try c.framed();
+            c.body = try c.changed();
+            try c.record(pad);
         }
 
         fn res(c: *const Self, k: u4) Cell {
@@ -1098,7 +1123,7 @@ pub fn For(comptime Isa: type) type {
                 return c.forks.append(c.a, .{ .pos = @intCast(s.target), .s = c.s });
             }
             const op = c.ops[c.last - 1];
-            if (op == .jump or op == .branch) {
+            if (closes(op)) {
                 const listed = c.jump < c.in.jumps.len and c.in.jumps[c.jump].pos == c.pos;
                 if (!listed and s.target == stop) return c.forks.append(c.a, .{ .pos = stop, .s = c.s });
                 if (listed) {
@@ -1123,7 +1148,8 @@ pub fn For(comptime Isa: type) type {
         fn leave(c: *Self, target: u32) Error!void {
             const i = c.last - 1;
             if (c.s.sp != 0) return c.fail(.stack_pointer, SP, NONE, .junk);
-            const succ = if (c.ops[i] == .jump) c.aux[i] == target else c.rhs[i] == target or c.aux[i] == target;
+            // Only the unwinder enters a landing pad.
+            const succ = c.aux[i] == target or (c.ops[i] == .branch and c.rhs[i] == target);
             if (!succ) return c.fail(.wrong_edge, NONE, target, .junk);
             try c.framed();
             const blk = c.in.f.blocks.items[target];
@@ -1155,12 +1181,16 @@ pub fn For(comptime Isa: type) type {
             try c.exits.append(c.a, .{ .block = c.block, .target = target, .mask = c.s.written, .cells = start, .body = c.body, .edge = .{ edge, @intCast(c.finals.items.len) } });
         }
 
-        /// Slots the block's body left changed, sorted for lookup.
-        fn closeBody(c: *Self) Error!void {
+        /// Slots that this block has changed so far, sorted for lookup.
+        fn changed(c: *Self) Error![2]u32 {
             const start: u32 = @intCast(c.finals.items.len);
             for (c.touched.items) |k| try c.finals.append(c.a, .{ .loc = k, .cell = c.slots[k] });
             std.mem.sort(Slot, c.finals.items[start..], {}, lessSlot);
-            c.body = .{ start, @intCast(c.finals.items.len) };
+            return .{ start, @intCast(c.finals.items.len) };
+        }
+
+        fn closeBody(c: *Self) Error!void {
+            c.body = try c.changed();
             c.touched.clearRetainingCapacity();
             c.in_edge = true;
         }
@@ -1262,7 +1292,7 @@ pub fn For(comptime Isa: type) type {
                 // No code: either nothing to do or folded into a later user.
                 .block, .phi, .param, .argument_area, .stack_alloc, .nop, .const_u64 => return,
                 .atomic_fence => return if (c.aux[first] != ssa.COMPILER_ONLY) c.fail(.operand_not_read, NONE, first, .junk),
-                .copy, .reinterpret, .jump, .branch => {},
+                .copy, .reinterpret, .jump, .branch, .unwind, .caught => {},
                 else => {
                     if (op.isSideEffecting() or last != first + 1) return c.fail(.operand_not_read, NONE, first, .junk);
                     c.deferred[first] = true;
@@ -1295,7 +1325,7 @@ pub fn For(comptime Isa: type) type {
             if (pair_call) _ = try c.operand(c.in.f.callArgsOf(first)[0]);
 
             const end_op = c.ops[last - 1];
-            if (end_op == .jump or end_op == .branch) try c.closeBody();
+            if (closes(end_op)) try c.closeBody();
             if (extra != NONE or op == .memchr or c.inlineCall(first) or (op.operands() != .arguments and op.isSideEffecting() and !op.isTerminator() and op.producesValue())) try c.findLoops(until);
             const atomic = c.n_stores != 0 and op.isSideEffecting() and op.producesValue();
             var fixed: ?[3]u8 = if (op == .memchr) c.in.abi.memchr else if (op == .select or op == .gep) c.in.abi.staged else if (op == .atomic_cas and c.in.abi.x86) c.in.abi.cas else if (atomic) c.in.abi.atomic else null;
@@ -1330,7 +1360,7 @@ pub fn For(comptime Isa: type) type {
                 c.pos = s.next;
             }
             if (c.pos != until) return c.fail(.undecodable, NONE, NONE, .junk);
-            if (end_op != .jump and end_op != .branch) try c.arrive();
+            if (!closes(end_op)) try c.arrive();
             c.loops.clearRetainingCapacity();
             if (c.forks.items.len != 0) {
                 // Only the not-taken edge of a branch may start at its end.
@@ -1345,16 +1375,16 @@ pub fn For(comptime Isa: type) type {
             const end = c.last - 1;
             const missing = c.must & ~c.const_leaves & ~c.seen;
             switch (c.ops[end]) {
-                .jump, .branch => {
+                .jump, .branch, .unwind => {
                     if (c.s.live) {
-                        const targets = if (c.ops[end] == .jump) [2]u32{ c.aux[end], c.aux[end] } else [2]u32{ c.rhs[end], c.aux[end] };
+                        const targets = if (c.ops[end] == .branch) [2]u32{ c.rhs[end], c.aux[end] } else [2]u32{ c.aux[end], c.aux[end] };
                         const mine = c.exits.items.len;
                         const taken = if (mine != 0 and c.exits.items[mine - 1].block == c.block) c.exits.items[mine - 1].target else NONE;
                         const rest = if (taken == targets[0]) targets[1] else targets[0];
                         if (rest >= c.in.starts.len or c.in.starts[rest] != c.pos) return c.fail(.wrong_edge, NONE, rest, .junk);
                         try c.leave(rest);
                     }
-                    if (c.ops[end] == .branch) {
+                    if (c.ops[end] != .jump) {
                         // Every successor needs its own machine edge.
                         var left: [2]bool = .{ false, false };
                         var k = c.exits.items.len;
@@ -1406,6 +1436,8 @@ pub fn For(comptime Isa: type) type {
             const need_deps = c.group_deps[i] & ~c.const_leaves;
             switch (op) {
                 .const_u64 => return c.holds(cell, id(i)) == true,
+                // Untouched since the pad began, which only the unwinder enters.
+                .caught => return cell.tag == .in and cell.val == c.in.abi.result[0],
                 .copy, .reinterpret => if (try c.isCopy(cell, c.lhs[i])) return true,
                 .shl, .lsr, .asr => if (c.ops[c.rhs[i]] == .const_u64 and c.in.f.constValueAt(c.rhs[i]) & (if (c.in.f.insts.items(.ty)[i] == .u16) @as(u64, 15) else 63) == 0) {
                     if (try c.isCopy(cell, c.lhs[i])) return true;

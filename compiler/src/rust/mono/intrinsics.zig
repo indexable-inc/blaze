@@ -42,7 +42,7 @@ pub const Rule = union(enum) {
     box_write,
     /// Clears bits of an address.
     mask,
-    /// Calls a function and says whether a panic was caught. With `cfg.panic` abort none ever is.
+    /// Calls a function and says whether a panic was caught. Where a panic aborts, none ever is.
     catch_panic,
     /// Panics when the type cannot hold the value: no value at all, or a filled one.
     valid: enum { inhabited, zero, one },
@@ -279,6 +279,7 @@ pub fn machine(queue: anytype, rule: Rule, key: T) !?machine_ops.Binding {
         },
         .vector => |v| return if (try vectors.native(queue, v, key)) |op| .{ .vector = op } else null,
         .caller_location => .caller_location,
+        .catch_panic => if (queue.panic == .unwind) .catch_panic else return null,
         .instruction_barrier => .instruction_barrier,
         .distance => .pointer_distance,
         .raw_equal => .raw_equal,
@@ -529,7 +530,7 @@ pub const Rewrite = struct {
                 break :blk .{ .cast = .{ .kind = .with_exposed_provenance, .value = .{ .copy = kept }, .ty = dest } };
             },
             .catch_panic => {
-                comptime std.debug.assert(@import("../package/cfg.zig").panic == .abort);
+                std.debug.assert(queue.panic == .abort);
                 if (dest != T.bool) return error.InvalidIntrinsic;
                 const run = try r.home(block, args[0]);
                 const first: u32 = @intCast(r.operands.items.len);

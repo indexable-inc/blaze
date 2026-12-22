@@ -142,11 +142,14 @@ fn run(comptime what: enum { body, flow, coherence }, in: In, source: []const u8
         }
         return null;
     }
-    // The first item with a body that is not a macro, or the first such method of an impl or trait.
+    // The first item with a body that is not a macro, or the first such method or constant of an impl or trait.
     const owner = found: for (home.children(home.table.root)) |d| {
         if (q.kind(d) == .macro) continue;
         if (q.kind(d) != .impl and q.kind(d) != .trait) break d;
-        for (home.children(d)) |m| if (q.kind(m) == .assoc_fn and rust.check.hasBody(home, m, .assoc_fn)) break :found m;
+        for (home.children(d)) |m| switch (q.kind(m)) {
+            .assoc_fn, .assoc_const => |kind| if (rust.check.hasBody(home, m, kind)) break :found m,
+            else => {},
+        };
     } else return error.MissingItem;
     const body = try rust.body.lower(a, home, owner, symbols);
     var answers: rust.types.solve.Cache = .{};
@@ -875,5 +878,57 @@ test "rust.body an item that a macro declares in a caller's block belongs to tha
     table.row("fn f()->u8{w!{} D} static D:u8=1; macro w(){static D:u16=1; let n:&u16=&D;}", null);
     table.row("fn f()->u8{w!{}} macro w(){{static D:u8=1; struct S(u8); fn g(s:S)->u8{D} g(S(D))}}", null);
     table.row("fn f()->u8{w!{a} D} macro w($n:ident){static D:u8=1; let $n=&D;}", error.NameFault);
+    try table.end();
+}
+
+test "rust.body Self::X in an impl for a parameter, and impl Trait inside another's bound" {
+    var table: Table = .{ .after = " #[lang=\"sized\"] trait Z{} struct N<T>(T); trait P{} trait B<R=Self>{type Output; fn b(self,r:R)->Self::Output;}" ++
+        " trait It{type Item;} trait In<T>{} impl In<u8> for u16{} struct A; impl It for A{type Item=u16;} fn g<V>(i:impl It<Item=impl In<V>>,v:V){}" };
+    table.row("impl<T> B<N<T>> for T where T:P+B<Output=T>{type Output=N<T>; fn b(self,r:N<T>)->Self::Output{r}}", null);
+    table.row("impl<T> B<N<T>> for T where T:P+B<Output=T>{type Output=N<T>; fn b(self,r:N<T>)->Self::Output{self}}", true);
+    // An item in a body does not see the bounds of the function around it.
+    table.row("fn f<I:B>(i:I){fn h<I:It>(i:I,t:I::Item)->I::Item{t}}", null);
+    table.row("fn f(){g(A,1u8)}", null);
+    table.row("fn f(){g(A,true)}", true);
+    try table.end();
+}
+
+test "rust.body an async function or block gives a future of its result" {
+    var table: Table = .{ .after = " #[lang=\"sized\"] trait Z{} #[lang=\"future_trait\"] trait Fu{#[lang=\"future_output\"] type Output;}" ++
+        " fn h<T:Fu>(t:T,x:T::Output){} async fn unit(){} async fn same(x:&u8)->&u8{x} fn never()->!{loop{}}" };
+    table.row("async fn f()->u8{1}", null);
+    table.row("async fn f()->u8{true}", true);
+    table.row("fn f(){h(unit(),())}", null);
+    table.row("fn f(){h(unit(),1u8)}", true);
+    table.row("async fn f(a:&u8){h(same(a),a)}", null);
+    table.row("fn f(){let y=2u8; h(async move{let z=y; return z;},1u8)}", null);
+    table.row("fn f(){h(async{1u8},true)}", true);
+    table.row("fn f(){let c=||h(async{const{1u8}},1u8); c()}", null);
+    table.row("fn f(){h(async{never()},1u8)}", null);
+    table.row("fn f(){'a:loop{let x=async{break 'a;};}}", error.NameFault);
+    try table.end();
+}
+
+test "rust.zz a derived Clone of a Copy type and Eq check the fields without const" {
+    var table: Table = .{ .after = " #[lang=\"sized\"] trait Z{} #[lang=\"copy\"] trait Copy:Clone{} #[rustc_diagnostic_item=\"Copy\"] trait X{}" ++
+        " #[lang=\"clone\"] #[rustc_diagnostic_item=\"Clone\"] const trait Clone:Sz{fn clone(&self)->Self;} trait Sz{} impl<T> Sz for T{}" ++
+        " #[lang=\"eq\"] const trait PartialEq{} #[rustc_diagnostic_item=\"Eq\"] const trait Eq{#[rustc_diagnostic_item=\"assert_receiver_is_total_eq\"] fn total(&self){}}" ++
+        " #[rustc_builtin_macro] macro Clone($i:item){} #[rustc_builtin_macro] macro Copy($i:item){} #[rustc_builtin_macro] macro Eq($i:item){}" ++
+        " impl Copy for u8{} impl Clone for u8{fn clone(&self)->u8{*self}} impl Eq for u8{} fn k<T:Clone>(){} fn e<T:Eq>(){} const fn kc<T:const Clone>(){}" };
+    table.row("fn f(){kc::<S>()} #[derive_const(Clone)] struct S(u8); impl Copy for S{}", null);
+    try table.end();
+}
+
+test "rust.body a const block has the bounds and items around it, and may name what it may not call" {
+    var table: Table = .{ .after = " #[lang=\"sized\"] trait Z{} trait M{const B:u8;} struct C<I>(I); const fn h<T:[const] Q>(){} const fn k<T>(){} const trait Q{} struct S; impl Q for S{}" };
+    table.row("impl<I:M> C<I>{const D:u8=const{I::B};}", null);
+    table.row("impl<I> C<I>{const D:u8=const{I::B};}", true);
+    table.row("trait X{type I:M; const D:u8=const{Self::I::B};}", null);
+    table.row("fn f<I:M>(){let c=||const{I::B};}", null);
+    table.row("fn f<const N:usize>()->[u8;N]{const{struct S<const L:usize>([u8;L]); let s=S([0;N]); s.0}}", null);
+    table.row("fn f()->u8{const{struct S(bool); let s=S(true); s.0}}", true);
+    table.row("fn f(){let x=const{if true{h::<S>}else{k::<S>}}; x()}", null);
+    table.row("fn f(){const{h::<S>()}}", true);
+    table.row("fn f(){const{let x=h::<S>; x()}}", true);
     try table.end();
 }

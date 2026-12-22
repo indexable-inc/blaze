@@ -201,6 +201,11 @@ pub const Queue = struct {
     records: code.records_api.Table = .empty,
     layout: layouts.Cache(*DB.Worker),
 
+    panic: @import("../package/cfg.zig").Panic = .abort,
+    /// What becomes of the unwind edges of the body being prepared. `end`: no panic may leave it, and
+    /// its cleanups do not run then, as in rustc.
+    edges: enum { none, kept, end } = .none,
+    unwinding: code.unwind.Runtime = .{},
     program: ?*Program = null,
     evaluating: IdMap(Item, void) = .empty,
     /// Set when only types ask this queue. Nothing in scratch then outlives the outermost constant,
@@ -647,7 +652,7 @@ pub const Queue = struct {
     // Instantiation never writes into the columns returned by flow.
     fn specialize(self: *Queue, body: Body, args: T, depth: u32) anyerror!Body {
         var g = body;
-        const live = try adapters.reachable(self.scratch, body);
+        const live = try adapters.reachable(self.scratch, body, self.edges == .kept and self.program == null);
         defer self.scratch.free(live);
         const blocks = try self.scratch.dupe(cfg.BlockInfo, body.blocks);
         const statements = try self.scratch.dupe(cfg.Statement, body.statements);
@@ -669,6 +674,13 @@ pub const Queue = struct {
                 else => {},
             }
             block.* = try self.visit(block.*, args, depth, body);
+            if (block.terminator == .call and self.edges != .none) {
+                const c = &block.terminator.call;
+                if (c.unwind != .unreachable_ and try self.quiet(switch (c.callee) {
+                    .constant => |k| k.ty,
+                    .copy, .move => try self.represent(try cfg.operandType(self.ts, body.locals, body.projections, c.callee), args),
+                })) c.unwind = .unreachable_;
+            }
             const range = block.statements;
             for (statements[range.start..][0..range.len]) |*stmt| {
                 if (stmt.* == .assign and stmt.assign.value == .aggregate) try self.fields(body, operands, stmt.assign.value.aggregate.fields, args, depth);
@@ -792,9 +804,11 @@ pub const Queue = struct {
             return if (self.ts.tag(v) == .list) self.concrete(v, args) else self.represent(v, args);
         }
         if (V == cfg.Rvalue and v == .cast and v.cast.kind == .witness) return .{ .use = try self.visit(v.cast.value, args, depth, parent) };
-        if (V == cfg.Unwind) return switch (@import("../package/cfg.zig").panic) {
-            .abort => .unreachable_,
-            .unwind => @compileError("code/ refuses every unwind edge"),
+        // A constant that panics is an error, so its evaluation never unwinds.
+        if (V == cfg.Unwind) return if (self.program != null) .unreachable_ else switch (self.edges) {
+            .none => .unreachable_,
+            .kept => v,
+            .end => if (v == .unreachable_) v else .terminate,
         };
         var out = v;
         switch (@typeInfo(V)) {
@@ -865,6 +879,7 @@ pub const Queue = struct {
             .pool = &self.pool,
             .c_abi = self.c,
             .routines = &self.routines,
+            .unwinding = self.unwinding,
             .location = if (self.ids.get(job.key)) |instance| instance.location else false,
             .export_c = job.c,
             .target = self.out.target,
@@ -892,13 +907,51 @@ pub const Queue = struct {
         if (job.external == null and job.bounds == null and job.shim == null and job.forward == null) {
             const f = self.ts.get(job.key).fn_def;
             self.out.at = f.def;
+            self.edges = if (self.panic == .abort) .none else if (try self.quiet(job.key)) .end else .kept;
             const g = try self.specialize(try self.named(job.key), f.args, job.depth);
+            if (self.edges != .none) try self.landings(g, job.depth);
             const assertions = try adapters.assertions(self, g, job.depth);
             self.jobs.items[i].assertions = assertions;
             self.jobs.items[i].body = g;
             try self.locations.body(self, &g, self.options(self.jobs.items[i]));
         } else if (job.shim != null) {
             try self.locations.at(self, adapters.definitionSite(self.q, self.ts.get(job.key).fn_def.def));
+        }
+    }
+
+    /// Whether a call of this never unwinds: C's convention has no way to, and the library vouches for others.
+    fn quiet(self: *Queue, callee: T) !bool {
+        const sig = switch (self.ts.get(callee)) {
+            .fn_ptr => |p| p.sig,
+            .fn_def => |f| blk: {
+                if (f.def.crate >= self.q.db.crates.len) return false;
+                const kind = self.q.kind(f.def);
+                if (kind != .fn_ and kind != .assoc_fn) return false;
+                if (has(self.q, f.def, "rustc_nounwind")) return true;
+                break :blk (try self.q.signature(f.def)).sig;
+            },
+            else => return false,
+        };
+        return self.ts.get(sig).sig.abi == self.c;
+    }
+
+    /// Demands what the unwind edges of this body call.
+    fn landings(self: *Queue, g: Body, depth: u32) !void {
+        for (g.blocks) |block| {
+            if (block.terminator == .unwind_resume and self.unwinding.@"resume" == null) {
+                // The Itanium interface, which Mach-O and ELF systems share. Windows has no such routine.
+                if (ssa.convention.host != .win64) self.unwinding.@"resume" = try self.out.module.internExternSym(self.a, "_Unwind_Resume");
+            }
+            if (code.unwind.edge(block.terminator) != .terminate) continue;
+            const end: code.unwind.End = .of(block);
+            if (self.unwinding.ends.get(end) != null) continue;
+            const hook = switch (end) {
+                .cannot_unwind => self.q.lang(.panic_cannot_unwind),
+                .in_cleanup => self.q.lang(.panic_in_cleanup),
+            } orelse return error.GapPanicRuntime;
+            const key = try self.ts.make(.{ .fn_def = .{ .def = hook, .args = T.no_args } });
+            try self.demand(key, depth + 1);
+            self.unwinding.ends.set(end, key);
         }
     }
 
@@ -1084,7 +1137,7 @@ pub fn fromDatabase(a: A, db: *DB, root: *const names.Crate, workers: ?*work.Wor
     if (measurement) |m| q.query_scratch = m.backing;
     const local = try a.create(tys.Types.Local);
     try local.init(a);
-    var queue: Queue = .{ .layout = .{ .arena = a, .types = q.types, .items = &q }, .a = a, .scratch = a, .q = &q, .out = out, .c = try root.intern("C"), .tupled = try root.intern("rust-call"), .ts = .{ .global = db.types.global, .local = local }, .pool = .{ .allocator = a, .module = &out.module } };
+    var queue: Queue = .{ .layout = .{ .arena = a, .types = q.types, .items = &q }, .a = a, .scratch = a, .q = &q, .out = out, .c = try root.intern("C"), .tupled = try root.intern("rust-call"), .ts = .{ .global = db.types.global, .local = local }, .pool = .{ .allocator = a, .module = &out.module }, .panic = try root.options.cfg.panic() };
     queue.layout.normalizer = .{ .context = &queue, .run = Queue.normal };
     q.evaluator = &queue;
     if (measurement) |m| if (m.from == .crate) {
