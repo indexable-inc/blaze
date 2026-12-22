@@ -273,11 +273,11 @@ fn inspect(c: *Crate, t: *tree.Tree, v: tt.View, place: Place, at: Place, out: *
         if (word == known("feature")) {
             while (i < end - 1) : (i += 2) {
                 if (!tt.ident(tags[i]) or (i + 1 < end - 1 and tags[i + 1] != .comma)) return c.fault(at, .invalid_attribute, name);
-                try out.features.append(c.a, try c.symbols.intern(v.word(i)));
+                try out.features.append(c.a, v.tokens.text[i]);
             }
             return;
         }
-        while (i + 2 < end) : (i += 1) if (eq(v.word(i), "feature") and tags[i + 1] == .eq and tags[i + 2] == .str_lit) {
+        while (i + 2 < end) : (i += 1) if (v.tokens.text[i] == known("feature") and tags[i + 1] == .eq and tags[i + 2] == .str_lit) {
             out.stability = .{ .unstable = try c.symbols.intern(std.mem.trim(u8, v.word(i + 2), "\"")) };
             return;
         };

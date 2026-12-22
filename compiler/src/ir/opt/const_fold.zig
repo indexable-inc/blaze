@@ -30,35 +30,9 @@ pub fn getSmallConst(
 
 pub fn foldBinop(op: Op, a: u64, b: u64) ?u64 {
     return switch (op) {
-        .add => a +% b,
-        .sub => a -% b,
-        .mul => a *% b,
-        .umulh => @intCast((@as(u128, a) * @as(u128, b)) >> 64),
-        .adds_c => @addWithOverflow(a, b)[1],
-        .subs_b => @subWithOverflow(a, b)[1],
-        .udiv => if (b != 0) a / b else null,
-        .sdiv => blk: {
-            const sa: i64 = @bitCast(a);
-            const sb: i64 = @bitCast(b);
-            if (sb == 0 or (sa == std.math.minInt(i64) and sb == -1)) break :blk null;
-            break :blk @bitCast(@divTrunc(sa, sb));
-        },
-        .urem => if (b != 0) a % b else null,
-        .bit_and => a & b,
-        .bit_or => a | b,
-        .bit_xor => a ^ b,
-        .shl => a << @truncate(b),
-        .lsr => a >> @truncate(b),
-        .asr => blk: {
-            const sa: i64 = @bitCast(a);
-            break :blk @bitCast(sa >> @truncate(b));
-        },
-        .cmp_eq => @intFromBool(a == b),
-        .cmp_ne => @intFromBool(a != b),
-        .cmp_lt => @intFromBool(@as(i64, @bitCast(a)) < @as(i64, @bitCast(b))),
-        .cmp_le => @intFromBool(@as(i64, @bitCast(a)) <= @as(i64, @bitCast(b))),
-        .cmp_ult => @intFromBool(a < b),
-        .cmp_ule => @intFromBool(a <= b),
+        inline .add, .sub, .mul, .umulh, .adds_c, .subs_b, .bit_and, .bit_or, .bit_xor, .shl, .lsr, .asr, .cmp_eq, .cmp_ne, .cmp_lt, .cmp_le, .cmp_ult, .cmp_ule => |o| word(o, a, b),
+        inline .udiv, .urem => |o| if (b != 0) word(o, a, b) else null,
+        .sdiv => if (b == 0 or (a == 1 << 63 and b == std.math.maxInt(u64))) null else word(.sdiv, a, b),
         .fadd => @bitCast(@as(f64, @bitCast(a)) + @as(f64, @bitCast(b))),
         .fsub => @bitCast(@as(f64, @bitCast(a)) - @as(f64, @bitCast(b))),
         .fmul => @bitCast(@as(f64, @bitCast(a)) * @as(f64, @bitCast(b))),
@@ -69,4 +43,8 @@ pub fn foldBinop(op: Op, a: u64, b: u64) ?u64 {
         .fcmp_le => @intFromBool(@as(f64, @bitCast(a)) <= @as(f64, @bitCast(b))),
         else => null,
     };
+}
+
+fn word(comptime op: Op, a: u64, b: u64) u64 {
+    return @import("rules.zig").value(u64, 1, op, .{a}, .{b})[0];
 }

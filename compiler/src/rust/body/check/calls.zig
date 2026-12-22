@@ -647,8 +647,17 @@ const Chain = struct {
             .adt, .param, .dynamic, .alias => try @import("operator.zig").deref(c, s, last) orelse return false,
             else => return false,
         };
-        try chain.items.append(c.a, try known(c, next));
+        try chain.items.append(c.a, try settled(c, next));
         return true;
+    }
+
+    /// `&?T` matches a trait's method for every `T` and `Option<?T>` several of
+    /// its own, so what the goals already say about the inside counts too.
+    fn settled(c: anytype, t: T) !T {
+        const v = try known(c, t);
+        if (!c.ts.flags(v).has_infer) return v;
+        try solve(c, false);
+        return c.table.resolve(v);
     }
 
     /// With `x: &M`, `x.f()` can be M's `f(&self)`; with `x: Pin<&M>`, its
@@ -679,7 +688,7 @@ fn select(c: anytype, e: Expr, x: Method, initial: T) !T {
     var miss: assoc.Miss = .{};
     var chain: Chain = .{};
     defer chain.items.deinit(c.a);
-    try chain.items.append(c.a, try known(c, initial));
+    try chain.items.append(c.a, try Chain.settled(c, initial));
     while (true) {
         if (try pick(c, &s, e, x.name, &chain, &miss)) |found| return take(c, &s, e, x, chain.items.items[0 .. found.depth + 1], found);
         if (!miss.retry()) break;

@@ -26,6 +26,7 @@ pub const CodegenError = error{
     TooManyCallArgs,
     UnsupportedOp,
     UnallocatedValue,
+    WrongAllocation,
     WorkerPoolUnavailable,
     OutOfMemory,
 };

@@ -70,6 +70,7 @@ pub const all = [_]Program{
     \\impl Pick for Both { fn pick(&self) -> i32 { 100 } }
     \\fn run() -> i32 { let b = &Both; 3u8.own() + 3u8.general() + 3u8.base() + <u8 as Rank>::N + b.pick() + (3u16.own() >> 1) }
     },
+    .{ .name = "copied", .body = "fn run() -> i32 { let x = [3u8, 5, 9]; x.iter().copied().position(|b| b == 9).unwrap_or(70) as i32 * 10 + x.iter().cloned().count() as i32 }" },
     .{ .name = "caller_dyn", .body =
     \\use core::panic::Location;
     \\fn hash(l: &Location<'static>) -> u32 { l.line().wrapping_mul(31) ^ l.column() }

@@ -8,27 +8,35 @@ const Id = ssa.ValueId;
 const Inst = ssa.Inst;
 const Op = ssa.Op;
 
-const Magic = struct {
-    multiplier: u64,
-    shift: u6,
-    add: bool,
+/// Generic over the word so that a test can try every 8-bit divisor.
+fn Magic(comptime T: type) type {
+    return struct {
+        multiplier: T,
+        shift: Log,
+        add: bool,
 
-    // M = ceil(2^(64+k)/d). The upward error in the scaled numerator
-    // is below 1/d if M*d - 2^(64+k) <= 2^k. Signed numerators only
-    // reach 2^63 in magnitude, so start one bit lower at the same error
-    // threshold (the endpoint -2^63 permits error exactly 1/d because
-    // truncation rounds a negative quotient up after flooring). Otherwise
-    // take one more bit and compensate for the multiplier's top bit.
-    fn init(d: u64, comptime signed: bool) Magic {
-        const log: u6 = @intCast(63 - @clz(d));
-        const k = log - @as(u6, @intFromBool(signed));
-        const scale = @as(u128, 1) << (64 + @as(u7, k));
-        const m = scale / d;
-        const r: u64 = @intCast(scale - m * d);
-        if (d - r <= @as(u64, 1) << log) return .{ .multiplier = @intCast(m + 1), .shift = k, .add = false };
-        return .{ .multiplier = @truncate(2 * m + @as(u128, @intFromBool(r >= d - r)) + 1), .shift = log, .add = true };
-    }
-};
+        const w = @bitSizeOf(T);
+        const Log = std.math.Log2Int(T);
+        const Double = @Int(.unsigned, 2 * w);
+
+        // M = ceil(2^(w+k)/d). The upward error in the scaled numerator
+        // is below 1/d if M*d - 2^(w+k) <= 2^k. Signed numerators only
+        // reach 2^(w-1) in magnitude, so start one bit lower at the same
+        // error threshold (the endpoint -2^(w-1) permits error exactly 1/d
+        // because truncation rounds a negative quotient up after flooring).
+        // Otherwise take one more bit and compensate for the multiplier's
+        // top bit.
+        fn init(d: T, comptime signed: bool) @This() {
+            const log: Log = @intCast(w - 1 - @clz(d));
+            const k = log - @as(Log, @intFromBool(signed));
+            const scale = @as(Double, 1) << (w + @as(std.math.Log2Int(Double), k));
+            const m = scale / d;
+            const rest: T = @intCast(scale - m * d);
+            if (d - rest <= @as(T, 1) << log) return .{ .multiplier = @intCast(m + 1), .shift = k, .add = false };
+            return .{ .multiplier = @truncate(2 * m + @as(Double, @intFromBool(rest >= d - rest)) + 1), .shift = log, .add = true };
+        }
+    };
+}
 
 fn binary(op: Op, x: Id, y: Id) Inst {
     return .{ .op = op, .ty = .u64, .lhs = x, .rhs = y };
@@ -57,9 +65,9 @@ const Plan = struct {
     fn imm(p: *Plan, x: u64) !Id {
         return p.emit(Inst.makeConst(.u64, x));
     }
-    fn quotient(p: *Plan, x: Id, d: u64) !Inst {
+    fn quotient(p: *Plan, comptime T: type, x: Id, d: T) !Inst {
         if (std.math.isPowerOfTwo(d)) return binary(.lsr, x, try p.imm(@ctz(d)));
-        const m = Magic.init(d, false);
+        const m = Magic(T).init(d, false);
         var high = try p.emit(binary(.umulh, x, try p.imm(m.multiplier)));
         if (m.add) {
             const delta = try p.emit(binary(.sub, x, high));
@@ -68,10 +76,11 @@ const Plan = struct {
         }
         return binary(.lsr, high, try p.imm(m.shift));
     }
-    fn signed(p: *Plan, x: Id, c: u64) !Inst {
-        const negative = c >> 63 != 0;
+    fn signed(p: *Plan, comptime T: type, x: Id, c: T) !Inst {
+        const top = @bitSizeOf(T) - 1;
+        const negative = c >> top != 0;
         const d = if (negative) 0 -% c else c;
-        const sign = try p.emit(binary(.asr, x, try p.imm(63)));
+        const sign = try p.emit(binary(.asr, x, try p.imm(top)));
         if (std.math.isPowerOfTwo(d)) {
             // Bias negative dividends so the shift truncates toward zero.
             const bias = try p.emit(binary(.bit_and, sign, try p.imm(d - 1)));
@@ -79,17 +88,40 @@ const Plan = struct {
             const q = binary(.asr, biased, try p.imm(@ctz(d)));
             return if (negative) binary(.sub, try p.imm(0), try p.emit(q)) else q;
         }
-        const m = Magic.init(d, true);
+        const m = Magic(T).init(d, true);
         const start: Id = @intCast(p.arg_base + p.args.items.len);
         const multiplier = try p.imm(m.multiplier);
         try p.args.appendSlice(p.scratch, &.{ x, multiplier });
         var high = try p.emit(.{ .op = .syscall, .ty = .u64, .lhs = start, .rhs = 2, .aux = ssa.SMULH });
-        // SMULH interpreted M >= 2^63 as M - 2^64.
+        // SMULH interpreted M >= 2^(w-1) as M - 2^w.
         if (m.add) high = try p.emit(binary(.add, high, x));
         const q = if (m.shift == 0) high else try p.emit(binary(.asr, high, try p.imm(m.shift)));
         // Rounding the multiplier upward puts every negative dividend
         // just below its exact quotient, even at multiples of d.
         return if (negative) binary(.sub, sign, q) else binary(.sub, q, sign);
+    }
+
+    /// `x op c`, where y holds the constant c.
+    fn integer(p: *Plan, comptime T: type, op: Op, x: Id, y: Id, c: T) !?Inst {
+        switch (op) {
+            .udiv => if (c > 1) return try p.quotient(T, x, c),
+            .urem => if (c != 0) {
+                if (std.math.isPowerOfTwo(c)) return binary(.bit_and, x, try p.imm(c - 1));
+                const q = try p.emit(try p.quotient(T, x, c));
+                return binary(.sub, x, try p.emit(binary(.mul, q, y)));
+            },
+            // Keep the exceptional INT_MIN / -1 case visible.
+            .sdiv => if (c > 1 and c != std.math.maxInt(T)) return try p.signed(T, x, c),
+            .mul => if (c >= 3) {
+                const plus = std.math.isPowerOfTwo(c - 1);
+                const pow = if (plus) c - 1 else c +% 1;
+                if (pow == 0 or !std.math.isPowerOfTwo(pow)) return null;
+                const shifted = try p.emit(binary(.shl, x, try p.imm(@ctz(pow))));
+                return binary(if (plus) .add else .sub, shifted, x);
+            },
+            else => unreachable,
+        }
+        return null;
     }
 
     fn reduce(p: *Plan, f: *const ssa.Function, inst: Inst) !?Inst {
@@ -102,21 +134,7 @@ const Plan = struct {
         const inner = f.insts.get(x);
         if (inner.op == .const_u64) return null;
         switch (inst.op) {
-            .udiv => if (c > 1) return try p.quotient(x, c),
-            .urem => if (c != 0) {
-                if (std.math.isPowerOfTwo(c)) return binary(.bit_and, x, try p.imm(c - 1));
-                const q = try p.emit(try p.quotient(x, c));
-                return binary(.sub, x, try p.emit(binary(.mul, q, y)));
-            },
-            // Keep the exceptional INT_MIN / -1 case visible.
-            .sdiv => if (c > 1 and c != std.math.maxInt(u64)) return try p.signed(x, c),
-            .mul => if (c >= 3) {
-                const plus = std.math.isPowerOfTwo(c - 1);
-                const pow = if (plus) c - 1 else c +% 1;
-                if (pow == 0 or !std.math.isPowerOfTwo(pow)) return null;
-                const shifted = try p.emit(binary(.shl, x, try p.imm(@ctz(pow))));
-                return binary(if (plus) .add else .sub, shifted, x);
-            },
+            .udiv, .urem, .sdiv, .mul => return p.integer(u64, inst.op, x, y, c),
             .fdiv => {
                 const exponent = (c >> 52) & 2047;
                 if (exponent == 0 or exponent == 2047 or @as(u52, @truncate(c)) != 0) return null;
@@ -193,6 +211,42 @@ pub fn run(a: A, f: *ssa.Function, scratch: A) !u32 {
     }
     @import("remap.zig").values(f, map);
     return @intCast(edits.items.len);
+}
+
+test "fast_math integer reductions hold for every 8-bit operand and constant" {
+    const value = @import("rules.zig").value;
+    const V = @Vector(256, u8);
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const x: V = std.simd.iota(u8, 256);
+    var reduced: [4]u32 = @splat(0);
+    inline for (.{ Op.udiv, .urem, .sdiv, .mul }, &reduced) |op, *count| {
+        for (0..256) |c| {
+            var plan = Plan{ .scratch = arena.allocator(), .base = 2, .arg_base = 0 };
+            const y: V = @splat(@intCast(c));
+            const last = try plan.integer(u8, op, 0, 1, @intCast(c)) orelse continue;
+            count.* += 1;
+            _ = try plan.emit(last);
+            const at = try arena.allocator().alloc(V, 2 + plan.extra.items.len);
+            at[0..2].* = .{ x, y };
+            for (plan.extra.items, at[2..]) |inst, *out| out.* = switch (inst.op) {
+                .const_u64 => @splat(@intCast(inst.constVal())),
+                .syscall => blk: {
+                    try std.testing.expectEqual(ssa.SMULH, inst.aux);
+                    const S = @Vector(256, i16);
+                    const l: @Vector(256, i8) = @bitCast(at[plan.args.items[inst.lhs]]);
+                    const r: @Vector(256, i8) = @bitCast(at[plan.args.items[inst.lhs + 1]]);
+                    const high: @Vector(256, i8) = @truncate((@as(S, l) * @as(S, r)) >> @splat(8));
+                    break :blk @bitCast(high);
+                },
+                inline .add, .sub, .mul, .umulh, .bit_and, .shl, .lsr, .asr => |o| value(u8, 256, o, at[inst.lhs], at[inst.rhs]),
+                else => return error.UnexpectedOp,
+            };
+            errdefer std.debug.print("{t} by {d}\n", .{ op, c });
+            try std.testing.expect(@reduce(.And, at[at.len - 1] == value(u8, 256, op, x, y)));
+        }
+    }
+    try std.testing.expectEqual([4]u32{ 254, 255, 253, 12 }, reduced);
 }
 
 fn differential(op: Op, c: u64, inputs: []const u64) !void {

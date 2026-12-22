@@ -527,8 +527,13 @@ pub fn explicit(c: anytype, e: Expr, def: Def, args: T, syntax: *const hir.Path.
     const g = try c.q.generics(def);
     const all = c.ts.items(args);
     var i: usize = 0;
+    // `Iter::<'a> { .. }` leaves the types to inference.
+    const open = for (syntax.explicit) |arg| {
+        if (arg != .lifetime) break false;
+    } else syntax.explicit.len != 0;
     for (g.own, g.start..) |param, position| {
         if (param.synthetic or (g.has_self and param.def == def)) continue;
+        if (open and param.sort != .region) continue;
         if (param.sort == .region and syntax.inferred_lifetimes) continue;
         const variable = all[position].term();
         const supplied = if (i == syntax.explicit.len) blk: {
@@ -588,6 +593,7 @@ test "rust.body method forwarding through fields" {
     const glob = "struct M; mod m{pub trait B{fn b(&self){}} pub trait C{fn c(&self){}} impl B for super::M{} impl C for super::M{} pub mod p{pub use super::B as _; pub use super::C as _;}} ";
     const rhs = "struct M; trait E<R:?S=Self>{fn e(&self,r:&R);} impl E for M{fn e(&self,r:&M){}} impl E<u8> for M{fn e(&self,r:&u8){}} trait R<X>{fn r(&self)->&X;} impl R<M> for M{fn r(&self)->&M{self}} impl R<u8> for M{fn r(&self)->&u8{loop{}}} ";
     const kind = "#[lang=\"discriminant_kind\"] trait K{type Q;} fn a<X>(x:&X)-><X as K>::Q{loop{}} ";
+    const copied = "trait I{type X;} struct It<'a>(&'a u8); impl<'a> I for It<'a>{type X=&'a u8;} struct C<J>(J); trait P{} impl P for u8{} trait Q{} impl<'a,J,T:'a> I for C<J> where J:I<X=&'a T>,T:P {type X=T;} fn need<J:I>(_:J) where J::X:P{} fn other<J:I>(_:J) where J::X:Q{} ";
     const special = "trait A{type X;fn n(&self)->Self::X;} impl<T> A for T{type X=u16; default fn n(&self)->u16{0}} impl A for u8{fn n(&self)->u16{1}} ";
     const both = "struct M; impl M{fn s(&self)->u8{0} fn m(&mut self)->u8{0}} impl<X> [X]{fn s(&self)->u8{0}} impl<X,const N:usize> [X;N]{fn a(&self)->u8{0}} impl u8{fn v(self)->u8{0}} " ++
         "trait T{fn s(&self)->u16{1} fn m(&self)->u16{1} fn a(&self)->u16{1} fn v(&self)->u16{1}} impl T for M{} impl T for [u8]{} impl T for [u8;3]{} impl T for u8{} ";
@@ -599,6 +605,8 @@ test "rust.body method forwarding through fields" {
     const cases = [_]struct { []const u8, ?@import("../typed.zig").Code }{
         .{ single, null },
         .{ noise.items, null },
+        .{ copied ++ "fn g(x:C<It<'_>>){need(x)}", null },
+        .{ copied ++ "fn g(x:C<It<'_>>){other(x)}", .unsatisfied_bound },
         .{ special ++ "fn g(x:&u8)->u16{x.n()}", null },
         .{ special ++ "fn g(x:&u8)->u8{x.n()}", .mismatched_types },
         .{ special ++ "fn g(x:&u8,y:<u8 as A>::X)->u16{y}", null },
