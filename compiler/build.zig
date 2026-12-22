@@ -164,6 +164,8 @@ fn buildBlaze(b: *std.Build) void {
             .test_runner = .{ .path = b.path("test_runner.zig"), .mode = .simple },
         });
         binary.stack_size = stack_bytes;
+        // Compiled code calls routines that a test exports, and finds them with dlsym. ELF hides them from it otherwise.
+        binary.rdynamic = true;
         const runner = b.addRunArtifact(binary);
         if (correctness) b.step("test-link", "Link the correctness suite without running it").dependOn(&binary.step);
         runner.has_side_effects = true;
