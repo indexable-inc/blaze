@@ -334,6 +334,11 @@ pub fn reveal(q: *Worker, def: Def) anyerror!ty.Ty {
     return known orelse error.GapOpaqueDefinition;
 }
 
+/// What the body of `owner` itself gives the opaque type `def`.
+pub fn hides(q: *Worker, owner: Def, def: Def) anyerror!ty.Ty {
+    return (try valueOf(q, owner, def)).ty;
+}
+
 fn valueOf(q: *Worker, owner: Def, def: Def) anyerror!typed.Opaque {
     switch ((try checked(q, owner)).*) {
         .body => |*b| for (b.t.opaque_defs) |found| if (found.def == def) return found,

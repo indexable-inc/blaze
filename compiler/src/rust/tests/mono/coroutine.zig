@@ -47,6 +47,9 @@ test "rust.code coroutines run, wait and end as rustc's do" {
         .{ "fn f()->i32{let mut l=0; let p=&raw mut l; {let a=Loud(p,1); let mut g=gen move {let b=Loud(p,2); yield 5; end(a); yield 6;}; g.next(); g.next(); l=l*10+3;} l}", 132 },
         // An enum around a coroutine finds room in its state alone.
         .{ "fn f()->i32{let mut o=Some(async {let b=true; let r=&b; Tick(1).await; if *r {5} else {6}}); match &mut o {Some(x)=>{poll(x);},None=>return 1} match o {Some(x)=>run(x),None=>2}}", 5 },
+        // What a trait's method hides is what the chosen impl returns, or the trait's own body.
+        .{ "trait S{async fn call(&self,x:i32)->i32; fn two(&self)->impl Future<Output=i32>{async move{self.call(1).await+self.call(2).await}}} struct A(i32); impl S for A{async fn call(&self,x:i32)->i32{x*self.0+Tick(1).await}} struct B; impl S for B{fn call(&self,x:i32)->impl Future<Output=i32>{Tick(x)}} async fn g<X:S>(x:&X)->i32{x.call(3).await+x.two().await} fn f()->i32{run(g(&A(10)))+run(g(&B))}", 102 },
+        .{ "trait V{fn v(&self)->i32;} impl V for i32{fn v(&self)->i32{*self}} struct W<T>(T); impl<T:V> V for W<T>{fn v(&self)->i32{let W(x)=self; x.v()*2}} trait M<K>{fn m<U:V>(&self,u:U,k:K)->W<impl Future<Output=impl V>>;} impl<K:V> M<K> for bool{fn m<U:V>(&self,u:U,k:K)->W<impl Future<Output=impl V>>{W(async move{let n=k.v()+Tick(1).await; end(u); W(n)})}} fn f()->i32{let W(x)=true.m(1,30); run(x).v()}", 74 },
     };
     var all: programs.Rows = .{};
     for (rows) |row| all.check(programs.expectProgramIn(.rust2024, prelude, row[0], row[1]));
