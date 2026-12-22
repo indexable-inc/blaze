@@ -1,0 +1,348 @@
+const std = @import("std");
+const ids = @import("../ids.zig");
+const tree = @import("../syntax/tree.zig");
+const defs = @import("defs.zig");
+const attrs = @import("attrs.zig");
+const tt = @import("tt.zig");
+const Dir = @import("modules.zig").Dir;
+const Crate = @import("crate.zig").Crate;
+const Def = ids.Def;
+const Place = defs.Place;
+const Symbol = ids.Symbol;
+const List = std.ArrayList;
+const Vis = defs.Visibility;
+const Context = struct {
+    parent: Def,
+    scope: Def,
+    dir: Dir,
+    depth: u32 = 0,
+};
+const Pending = struct { ctx: Context, place: Place, segments: []const Symbol, global: bool };
+const Shadow = struct { name: Symbol, previous: ?Def };
+
+pub fn run(c: *Crate, p: Place, items: tree.List) !void {
+    var w: Walk = .{ .c = c };
+    const root = c.table.root;
+    try w.list(.{ .parent = root, .scope = root, .dir = Dir.root(c.options.file) }, p.buffer, items);
+    while (true) {
+        try c.table.solve();
+        if (w.prelude) |at| {
+            if (c.table.imported(at)) |r| if (r.res == .def) {
+                c.table.prelude = r.res.def;
+            };
+        }
+        var progress = false;
+        const n = w.pending.items.len;
+        for (0..n) |i| {
+            const call = w.pending.items[i] orelse continue;
+            const res = c.table.resolve(call.ctx.scope, .macros, call.segments, call.global) orelse continue;
+            if (res.unresolved != 0) continue;
+            w.pending.items[i] = null;
+            try w.expand(call, res.res.def);
+            progress = true;
+        }
+        if (!progress) break;
+    }
+    for (w.pending.items) |opt| if (opt) |call| {
+        const x = c.ast(call.place.buffer).as(.item_macro_call, call.place.node);
+        try c.record(.{ .buffer = call.place.buffer, .node = x.path }, .{ .res = .err });
+        try c.fault(call.place, .gap, c.text(call.segments[call.segments.len - 1]));
+    };
+}
+const Walk = struct {
+    c: *Crate,
+    prelude: ?Place = null,
+    pending: List(?Pending) = .empty,
+    textual: std.AutoHashMapUnmanaged(Symbol, Def) = .empty,
+    changes: List(Shadow) = .empty,
+
+    fn list(w: *Walk, ctx: Context, b: ids.Buffer, l: tree.List) anyerror!void {
+        for (0..l.len) |i| try w.item(ctx, .{ .buffer = b, .node = w.c.ast(b).list(l)[i] });
+    }
+    fn visibility(w: *Walk, ctx: Context, p: Place, n: tree.Index) !Vis {
+        const c = w.c;
+        if (n == .none) return .{ .restricted = ctx.scope };
+        const vis = c.ast(p.buffer).as(.visibility, n);
+        switch (vis.kind) {
+            .public => return .public,
+            .crate => return .{ .restricted = c.table.root },
+            .self => return .{ .restricted = ctx.scope },
+            .super => if (ctx.scope != c.table.root) return .{ .restricted = c.scope(c.row(ctx.scope).parent) },
+            .in_path => {
+                const at = Place{ .buffer = p.buffer, .node = vis.path };
+                const r = try c.resolvePath(ctx.parent, at, .types, null);
+                try c.record(at, r);
+                if (r.res == .def and c.row(r.res.def).kind == .module) return .{ .restricted = r.res.def };
+            },
+        }
+        try c.fault(p, .private, "invalid visibility");
+        return .{ .restricted = ctx.scope };
+    }
+    fn item(w: *Walk, ctx: Context, p: Place) anyerror!void {
+        const c = w.c;
+        if (ctx.depth >= 128) return c.fault(p, .recursion_limit, "module or expansion");
+        const node = c.ast(p.buffer).get(p.node);
+        var name: Symbol = .empty;
+        var vis_node: tree.Index = .none;
+        var attrs_list: tree.List = .{};
+        var generics: tree.Index = .none;
+        switch (node) {
+            inline else => |x| {
+                const T = @TypeOf(x);
+                if (@hasField(T, "attrs")) attrs_list = x.attrs;
+                if (@hasField(T, "vis")) vis_node = x.vis;
+                if (@hasField(T, "generics")) generics = x.generics;
+                if (@hasField(T, "name")) {
+                    if (@TypeOf(x.name) == tree.Token) name = c.symbol(p, x.name) else if (x.name.unwrap()) |tok| {
+                        name = c.symbol(p, tok);
+                    }
+                }
+            },
+        }
+        const m = try attrs.read(c, p, attrs_list) orelse return c.inactive.put(c.a, p, {});
+        for (m.places) |at| if (c.proc(at)) |tokens| {
+            try w.output(ctx, at, tokens);
+            const tr = c.ast(at.buffer);
+            if (tr.tag(at.node) == .attr) {
+                const attr = tr.as(.attr, at.node);
+                const s = c.view(at.buffer).word(@backingInt(tr.token(attr.path)));
+                if (!std.mem.eql(u8, s, "derive") and !std.mem.eql(u8, s, "derive_const")) return;
+            }
+        };
+        const parent = c.row(ctx.parent);
+        const assoc = parent.kind == .impl or parent.kind == .trait;
+        const vis = if (parent.kind == .enum_ or parent.kind == .trait or parent.kind == .variant) parent.vis else try w.visibility(ctx, p, vis_node);
+        const kind: defs.Kind = switch (node) {
+            .item_mod => .module,
+            .item_struct => .struct_,
+            .item_enum => .enum_,
+            .item_union => .union_,
+            .item_trait => .trait,
+            .item_trait_alias => .trait_alias,
+            .item_impl => .impl,
+            .item_foreign_mod => .foreign_mod,
+            .item_static => .static,
+            .item_extern_crate => .extern_crate,
+            .item_use => .use,
+            .item_global_asm => .global_asm,
+            .item_macro_rules, .item_macro => .macro,
+            .item_fn => if (assoc) .assoc_fn else .fn_,
+            .item_const => if (assoc) .assoc_const else .const_,
+            .item_type => if (assoc) .assoc_type else if (parent.kind == .foreign_mod) .foreign_type else .type_alias,
+            .variant => .variant,
+            .field => .field,
+            .param_lifetime => .param_lifetime,
+            .param_const => .param_const,
+            .param_type => .param_type,
+            .item_macro_call => |x| {
+                if (c.proc(p)) |tokens| return w.output(ctx, p, tokens);
+                const path = c.ast(p.buffer).as(.path, x.path);
+                if (path.segments.len == 0) return c.fault(p, .syntax, "empty macro path");
+                const seg = c.segments(.{ .buffer = p.buffer, .node = x.path }, try c.a.alloc(Symbol, path.segments.len));
+                const call: Pending = .{ .ctx = ctx, .place = p, .segments = seg, .global = path.global == .yes };
+                if (seg.len == 1 and !call.global) if (w.textual.get(seg[0])) |d| return w.expand(call, d);
+                return w.pending.append(c.a, call);
+            },
+            else => return c.fault(p, .gap, @tagName(node)),
+        };
+        const d = try c.add(.{ .kind = kind, .name = name, .parent = ctx.parent, .place = p, .vis = vis }, m);
+        var sub = ctx;
+        sub.parent = d;
+        sub.depth += 1;
+        const scope = if (parent.kind == .enum_ or parent.kind == .trait) ctx.parent else ctx.scope;
+        switch (kind) {
+            .module, .trait, .enum_ => {
+                try c.table.module(d, ctx.scope);
+                try c.table.define(scope, .types, name, d, vis);
+            },
+            .struct_, .union_, .variant, .type_alias, .trait_alias, .foreign_type => try c.table.define(scope, .types, name, d, vis),
+            .fn_, .static, .const_ => try c.table.define(scope, .values, name, d, vis),
+            .assoc_type, .assoc_fn, .assoc_const => if (parent.kind == .trait) try c.table.define(scope, if (kind == .assoc_type) .types else .values, name, d, vis),
+            .param_lifetime, .param_const, .param_type => try c.params.put(c.a, .{ .owner = ctx.parent, .name = name }, d),
+            .macro => {
+                if (node == .item_macro) try c.table.define(scope, .macros, name, d, vis) else {
+                    try w.changes.append(c.a, .{ .name = name, .previous = w.textual.get(name) });
+                    try w.textual.put(c.a, name, d);
+                    try c.mark(name, d);
+                    if (m.macro_export) try c.table.define(c.table.root, .macros, name, d, .public);
+                }
+            },
+            .use, .extern_crate, .field, .foreign_mod, .impl, .global_asm => {},
+            .param_impl, .closure, .anon_const, .opaque_type, .constructor => unreachable,
+        }
+        if (generics != .none) try w.list(sub, p.buffer, c.ast(p.buffer).as(.generics, generics).params);
+        switch (node) {
+            .item_use => |x| {
+                const at: Place = .{ .buffer = p.buffer, .node = x.tree };
+                if (m.prelude_import) w.prelude = at;
+                try w.useTree(ctx.scope, at, vis, &.{}, false, 0);
+            },
+            .item_extern_crate => |x| {
+                const target = if (name == c.table.self_kw) c.table.root else c.table.externs.get(name) orelse return c.fault(p, .unresolved_import, c.text(name));
+                const alias = if (x.rename.unwrap()) |tok| c.symbol(p, tok) else name;
+                try c.table.define(scope, .types, alias, target, vis);
+                if (scope == c.table.root and alias != c.table.underscore) try c.table.external(alias, target);
+                if (m.macro_use) for (c.table.names(target)) |key| {
+                    if (key.ns == .macros) if (c.lookup(target, .macros, key.name)) |r| try c.table.define(scope, .macros, key.name, r.def, .{ .restricted = scope });
+                };
+            },
+            .item_mod => |x| {
+                const child = ctx.dir.child(c.a, c.text(name), m.path, x.inline_ == .inline_, c.options.read) catch |err| return c.fault(p, if (err == error.AmbiguousModuleFile) .ambiguous else .missing_file, @errorName(err));
+                sub.scope = d;
+                sub.dir = child.dir;
+                const mark = w.changes.items.len;
+                if (child.source) |src| {
+                    const v = tt.lex(c.a, c.symbols, src, c.options.edition) catch |err| return c.fault(p, .syntax, @errorName(err));
+                    const file = try c.parse(v, src, .{ .file = child.file.? }, .file);
+                    if (c.ast(file.buffer).tag(file.node) != .root) return c.fault(p, .syntax, "module root");
+                    const root = c.ast(file.buffer).as(.root, file.node);
+                    if (try attrs.read(c, file, root.attrs) != null) try w.list(sub, file.buffer, root.items) else try c.fault(p, .gap, "disabled file module");
+                } else try w.list(sub, p.buffer, x.items);
+                if (!m.macro_use) while (w.changes.items.len > mark) {
+                    const change = w.changes.pop().?;
+                    try c.mark(change.name, change.previous);
+                    if (change.previous) |prev| try w.textual.put(c.a, change.name, prev) else _ = w.textual.remove(change.name);
+                };
+            },
+            inline .item_impl, .item_trait, .item_foreign_mod => |x| try w.list(sub, p.buffer, x.items),
+            .item_enum => |x| try w.list(sub, p.buffer, x.variants),
+            inline .item_struct, .item_union, .variant => |x| {
+                const data = c.ast(p.buffer).get(x.data);
+                if (data == .data_unit or data == .data_tuple) {
+                    const ctor = try c.add(.{ .kind = .constructor, .name = name, .parent = d, .place = p, .vis = vis }, .{});
+                    try c.table.define(scope, .values, name, ctor, vis);
+                }
+                switch (data) {
+                    inline .data_record, .data_tuple => |f| try w.list(sub, p.buffer, f.fields),
+                    .data_unit => {},
+                    else => try c.fault(p, .syntax, "invalid fields"),
+                }
+            },
+            else => {},
+        }
+    }
+    fn useTree(w: *Walk, scope: Def, p: Place, vis: Vis, prefix: []const Symbol, global: bool, depth: u32) anyerror!void {
+        const c = w.c;
+        if (depth >= 128) return c.fault(p, .recursion_limit, "nested import");
+        const t = c.ast(p.buffer);
+        const u = t.as(.use_tree, p.node);
+        var path = prefix;
+        var absolute = global;
+        if (u.prefix != .none) {
+            const q = t.as(.path, u.prefix);
+            const buf = try c.a.alloc(Symbol, prefix.len + q.segments.len);
+            @memcpy(buf[0..prefix.len], prefix);
+            _ = c.segments(.{ .buffer = p.buffer, .node = u.prefix }, buf[prefix.len..]);
+            path = buf;
+            absolute = absolute or q.global == .yes;
+        }
+        if (u.kind == .nested) {
+            for (t.list(u.children)) |n| try w.useTree(scope, .{ .buffer = p.buffer, .node = n }, vis, path, absolute, depth + 1);
+        } else try c.table.add(.{ .scope = scope, .path = path, .global = absolute, .glob = u.kind == .glob, .alias = if (u.rename.unwrap()) |tok| c.symbol(p, tok) else null, .vis = vis, .place = p, .token = t.token(p.node) });
+    }
+    fn output(w: *Walk, ctx: Context, p: Place, tokens: @import("../syntax/tokens.zig").Tokens) anyerror!void {
+        const c = w.c;
+        const v = tt.index(c.a, c.symbols, tokens, @fromBackingInt(0)) catch |err| return c.fault(p, .syntax, @errorName(err));
+        const kind = c.row(ctx.parent).kind;
+        const out = try c.parse(v, "", .{ .call = p }, switch (kind) {
+            .trait => .trait_items,
+            .impl => .impl_items,
+            .foreign_mod => .foreign_items,
+            else => .items,
+        });
+        const t = c.ast(out.buffer);
+        if (t.tag(out.node) != .root) return c.fault(p, .gap, "item expansion root");
+        var sub = ctx;
+        sub.depth += 1;
+        try w.list(sub, out.buffer, t.as(.root, out.node).items);
+    }
+    fn expand(w: *Walk, call: Pending, d: Def) anyerror!void {
+        const c = w.c;
+        const p = call.place;
+        const x = c.ast(p.buffer).as(.item_macro_call, p.node);
+        try c.record(.{ .buffer = p.buffer, .node = x.path }, .{ .res = .{ .def = d } });
+        const tokens = try checked(c, d, p, x.args, call.ctx.scope) orelse return;
+        try w.output(call.ctx, p, tokens);
+    }
+};
+fn checked(c: *Crate, d: Def, p: Place, args: tree.Range, scope: Def) !?@import("../syntax/tokens.zig").Tokens {
+    return invoke(c, d, p, args, scope) catch |err| {
+        if (err == error.OutOfMemory) return err;
+        try c.fault(p, switch (err) {
+            error.Ambiguous => .ambiguous,
+            error.NoRuleMatched => .no_rule_matched,
+            else => .gap,
+        }, try std.fmt.allocPrint(c.a, "{s}: {s}", .{ c.text(c.row(d).name), @errorName(err) }));
+        return null;
+    };
+}
+fn invoke(c: *Crate, d: Def, p: Place, args: tree.Range, scope: Def) !@import("../syntax/tokens.zig").Tokens {
+    const h = c.home(d);
+    const r = c.row(d);
+    const m = h.metadata.items[d.index];
+    const input = c.view(p.buffer);
+    const first = @backingInt(args.start);
+    const last = @backingInt(args.end);
+    if (m.builtin) |key| {
+        return @import("builtin.zig").expand(c, h, scope, c.text(if (key == .empty) r.name else key), p, first, last);
+    }
+    const v = h.view(r.place.buffer);
+    const node = h.ast(r.place.buffer).get(r.place.node);
+    const body = switch (node) {
+        .item_macro_rules => |x| x.body,
+        .item_macro => |x| x.body,
+        else => return error.NotDeclarativeMacro,
+    };
+    var i = @backingInt(body.start);
+    var end = @backingInt(body.end);
+    const tags = v.tokens.tags;
+    const single = node == .item_macro and tags[i] == .l_paren;
+    if (node == .item_macro and !single) {
+        end = v.mate[i];
+        i += 1;
+    }
+    while (i < end) {
+        const close = v.mate[i];
+        if (close <= i or close >= end) return error.InvalidMatcher;
+        const rhs = close + 1 + @as(u32, if (single) 0 else 1);
+        if (rhs >= end or (!single and tags[close + 1] != .fat_arrow) or v.mate[rhs] <= rhs or v.mate[rhs] >= end) return error.InvalidTemplate;
+        const key: Crate.Arm = .{ .def = d, .at = i };
+        const matcher = c.matchers.get(key) orelse blk: {
+            const compiled = try @import("match.zig").compile(c.a, v, i + 1, close);
+            try c.matchers.put(c.a, key, compiled);
+            break :blk compiled;
+        };
+        if (try matcher.match(c.a, input, first, last, @import("../syntax/parse.zig").parse)) |caps| {
+            try c.contexts.append(c.a, d);
+            return @import("transcribe.zig").run(c.a, v, rhs + 1, v.mate[rhs], input, caps, @fromBackingInt(@as(u32, @intCast(c.contexts.items.len))));
+        }
+        i = v.mate[rhs] + 1;
+        if (i < end and (tags[i] == .semi or tags[i] == .comma)) i += 1;
+    }
+    return error.NoRuleMatched;
+}
+
+pub fn expandBody(c: *Crate, owner: Def, p: Place, n: tree.Index, args: tree.Range, kind: @import("../syntax/entry.zig").Entry) !void {
+    const t = c.ast(p.buffer);
+    const path = Place{ .buffer = p.buffer, .node = n };
+    const q = t.as(.path, n);
+    if (q.segments.len == 0) return c.fault(p, .syntax, "empty macro path");
+    var small: [16]Symbol = undefined;
+    const seg = c.segments(path, if (q.segments.len <= small.len) &small else try c.a.alloc(Symbol, q.segments.len));
+    const tokens = c.proc(p) orelse blk: {
+        var target: ?Def = if (seg.len == 1 and q.global == .no) c.textual(owner, seg[0]) else null;
+        if (target == null) {
+            if (c.table.resolve(c.scope(owner), .macros, seg, q.global == .yes)) |r| {
+                if (r.unresolved == 0) target = r.res.def;
+            }
+        }
+        const d = target orelse {
+            try c.record(path, .{ .res = .err });
+            return c.fault(p, .gap, c.text(seg[seg.len - 1]));
+        };
+        try c.record(path, .{ .res = .{ .def = d } });
+        break :blk try checked(c, d, p, args, c.scope(owner)) orelse return;
+    };
+    const v = tt.index(c.a, c.symbols, tokens, @fromBackingInt(0)) catch |err| return c.fault(p, .syntax, @errorName(err));
+    _ = try c.parse(v, "", .{ .call = p }, kind);
+}
