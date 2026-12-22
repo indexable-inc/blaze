@@ -2065,6 +2065,16 @@ test "rust.flow a pattern may pass over a field whose type rests on a lifetime" 
     });
 }
 
+test "rust.flow a move closure takes a value with a destructor whole" {
+    try sources(false, [_]struct { []const u8, u16 }{
+        .{ "fn f(g:G)->u8 {let c=move||{let w=&g.0; w.0}; c()} struct W(u8); struct G(W,u8); impl D for G{fn release(&mut self){}}", 0 },
+        .{ "fn f(g:G)->u8 {let c=move||{let w=&g.0; w.0}; c()+g.1} struct W(u8); struct G(W,u8); impl D for G{fn release(&mut self){}}", 382 },
+        .{ "fn f(g:G)->u8 {let c=move||g.1; c()+g.1} struct W(u8); struct G(W,u8); impl D for G{fn release(&mut self){}}", 0 },
+        .{ "fn f(g:G)->u8 {let c=move||{let w=&g.0; w.0}; c()+g.1} struct W(u8); struct G(W,u8);", 0 },
+        .{ "fn f(p:(G,W))->W {let c=move||{let w=&(p.0).0; w.0}; c(); p.1} struct W(u8); struct G(W,u8); impl D for G{fn release(&mut self){}}", 0 },
+    });
+}
+
 test "rust.flow a borrowed constant lives forever" {
     try sources(false, [_]struct { []const u8, u16 }{
         .{ "fn f()->&'static [i32] {const S:&[i32]=&[1,-2]; S}", 0 },
