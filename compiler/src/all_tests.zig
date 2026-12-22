@@ -94,6 +94,7 @@ comptime {
     _ = @import("project/confined.zig");
     _ = @import("project/files.zig");
     _ = @import("project/host_program.zig");
+    _ = @import("project/shared.zig");
     _ = @import("rust/body/check/calls.zig");
     _ = @import("rust/body/check/coroutine.zig");
     _ = @import("rust/body/check/ops.zig");
