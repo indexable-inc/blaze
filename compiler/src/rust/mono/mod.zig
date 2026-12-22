@@ -23,6 +23,7 @@ pub const bounds_fixture = @embedFile("bounds.rs");
 pub const virtual_fixture = @embedFile("virtual.rs");
 pub const fixture = @embedFile("entry.rs");
 pub const reduced = @embedFile("reduced.rs");
+pub const iterator_fixture = @embedFile("iterator.rs");
 
 pub const Product = struct {
     test_mode: bool = false,

@@ -23,6 +23,7 @@ const fixtures = [_]struct { file: S, source: S }{
     .{ .file = "virtual.rs", .source = mono.virtual_fixture },
     .{ .file = "start.rs", .source = mono.start_fixture },
     .{ .file = "reduced.rs", .source = mono.reduced },
+    .{ .file = "iterator.rs", .source = mono.iterator_fixture },
 };
 
 pub fn worker(a: A, file: S) !u8 {

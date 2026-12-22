@@ -265,6 +265,9 @@ test "rust.mono reachable function items share dense ids and ignore dead bodies"
     try single(arena.allocator(), start_fixture, null, &out);
     try std.testing.expectEqual(2, out.entry);
     out = .{};
+    try single(arena.allocator(), mono.iterator_fixture, null, &out);
+    try std.testing.expectEqual(3, out.module.functions.items.len);
+    out = .{};
     try single(arena.allocator(), reduced, null, &out);
     try std.testing.expectEqual(2, out.module.functions.items.len);
 }
