@@ -130,10 +130,16 @@ pub fn suspended(a: std.mem.Allocator, ts: ty.Types, q: anytype, h: *const hir.B
     };
     return out.items;
 }
+/// Whether the code of `d` stops where the result of `+` and the like does not fit. A function of the library can take
+/// this from the program it is in.
+pub fn overflows(q: anytype, d: ids.Def) bool {
+    if (comptime !@import("../body/written.zig").known(@TypeOf(q))) return false;
+    return q.db.crates[d.crate].options.cfg.overflow() or @import("../items/data.zig").hasAttribute(q, d, "rustc_inherit_overflow_checks");
+}
 fn members(a: std.mem.Allocator, ts: ty.Types, q: anytype, cache: *Cache, h: *const hir.Body, t: *const typed.Typed, declared: ty.Ty, edition: ids.Edition, checks: bool, children: ?*std.ArrayList(g.Body), part: Part, paid: ?*Paid, thorough: bool) !Result {
     // Evaluation never runs a closure, so what a constant checks is no concern of the closures in it.
     const inside = safe.proves(q, h.owner, edition);
-    const overflow = checks or inside;
+    const overflow = checks or inside or overflows(q, h.owner);
     const task = taskOf(h, t);
     var walk = try Reveal.of(a, ts, t);
     const output = try walk.erased(declared);
@@ -164,7 +170,7 @@ fn members(a: std.mem.Allocator, ts: ty.Types, q: anytype, cache: *Cache, h: *co
         const c = &inner[i];
         c.out = child: {
             const result = if (c.record.coroutine == null) ty.Ty.unit else walk.erased(c.record.return_ty) catch |err| break :child err;
-            break :child closure(a, ts, q, h, t, c.*, result, edition, inside, facts);
+            break :child closure(a, ts, q, h, t, c.*, result, edition, inside or overflows(q, c.record.def), facts);
         };
         _ = c.out catch |err| if (err == error.OutOfMemory) return err;
     }

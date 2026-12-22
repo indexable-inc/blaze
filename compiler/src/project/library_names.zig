@@ -107,6 +107,7 @@ pub const Place = struct {
             switch (@TypeOf(value)) {
                 S => text(&h, value),
                 bool => h.update(&.{@intFromBool(value)}),
+                @TypeOf(o.profile) => text(&h, @tagName(value)),
                 []const S => {
                     h.update(dense.one(&@as(u64, value.len)));
                     for (value) |s| text(&h, s);
@@ -241,6 +242,7 @@ test "rust.mono the key of the library's names holds every input" {
         value.* = switch (@TypeOf(value.*)) {
             S => "other",
             bool => !value.*,
+            @TypeOf(o.profile) => .release,
             else => &.{"other"},
         };
         try seen.putNoClobber(a, try key(a, one, o, ""), {});

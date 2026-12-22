@@ -50,6 +50,8 @@ pub const Walk = struct {
     c: *Crate,
     owner: ids.Def,
     enclosing: ?ids.Def = null,
+    /// Those before the closure that comes next.
+    attrs: []const Place = &.{},
     at: Place,
     heads: IdMap(Key, usize) = .empty,
     stack: std.ArrayList(Entry) = .empty,
@@ -382,7 +384,10 @@ pub const Walk = struct {
         }
     }
     fn nested(w: *Walk, n: Index, kind: d.Kind) !ids.Def {
-        return w.c.add(.{ .kind = kind, .name = .empty, .vis = .{ .restricted = w.c.scope(w.owner) }, .parent = w.enclosing orelse w.owner, .place = .{ .buffer = w.at.buffer, .node = n } }, .{});
+        return w.attributed(n, kind, .{});
+    }
+    fn attributed(w: *Walk, n: Index, kind: d.Kind, attrs: @import("attrs.zig").Attrs) !ids.Def {
+        return w.c.add(.{ .kind = kind, .name = .empty, .vis = .{ .restricted = w.c.scope(w.owner) }, .parent = w.enclosing orelse w.owner, .place = .{ .buffer = w.at.buffer, .node = n } }, attrs);
     }
     fn constant(w: *Walk, n: Index, context: d.ConstContext) anyerror!void {
         if (n == .none) return;
@@ -441,7 +446,8 @@ pub const Walk = struct {
                 const feature = known("const_closures");
                 if (x.flags.is_const and old and !w.c.enables(feature) and !@import("stability.zig").allowed(w.c, w.at, token, feature))
                     try w.c.fault(w.at, .feature_gate, "const_closures");
-                w.enclosing = try w.nested(n, .closure);
+                w.enclosing = try w.attributed(n, .closure, .{ .places = w.attrs });
+                w.attrs = &.{};
             },
             .ty_impl => {
                 // `impl A<T = impl B>` in an argument declares two parameters of the function, not one inside the other.
@@ -467,7 +473,11 @@ pub const Walk = struct {
             else => {},
         }
         switch (node) {
-            inline .param, .param_self, .stmt_let, .stmt_expr, .stmt_macro, .arm, .pat_field, .expr_struct_field, .expr_attrs, .block => |x| if (!try w.enabled(w.at, x.attrs)) return,
+            inline .param, .param_self, .stmt_let, .stmt_expr, .stmt_macro, .arm, .pat_field, .expr_struct_field, .block => |x| if (!try w.enabled(w.at, x.attrs)) return,
+            .expr_attrs => |x| {
+                const attrs = try @import("attrs.zig").read(w.c, w.at, x.attrs) orelse return w.c.inactive.put(w.c.a, w.at, {});
+                if (t.tag(x.value) == .expr_closure) w.attrs = attrs.places;
+            },
             else => {},
         }
         switch (node) {

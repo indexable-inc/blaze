@@ -28,6 +28,27 @@ pub const whole = [_]Program{
     \\}
     },
     .{ .name = "hello", .body = "fn main() { println!(\"hello\"); }\n" },
+    // A crate's own code, what the library takes from the program, and what the library does by itself.
+    .{ .name = "overflow", .body =
+    \\use std::{hint::black_box as b, panic::catch_unwind as c};
+    \\fn add<T: std::ops::Add<Output = T>>(x: T, y: T) -> T { x + y }
+    \\const fn square(x: u8) -> u8 { x * x }
+    \\const NINE: u8 = square(3);
+    \\struct Last(u8);
+    \\impl Drop for Last { fn drop(&mut self) { println!("drop {}", c(|| b(self.0) + 1).is_err()); } }
+    \\macro_rules! each { ($($e:expr;)*) => { $(println!("{} {:?}", stringify!($e), c(|| $e).ok());)* } }
+    \\fn main() {
+    \\    std::panic::set_hook(Box::new(|p| { let l = p.location().unwrap();
+    \\        // The library that rustc ships has other line numbers.
+    \\        let own = l.file().starts_with("src").then(|| (l.line(), l.column())); println!("{:?} {own:?}", p.payload_as_str()); }));
+    \\    each! { b(200u8) + 55; b(200u8) + 56; b(0u16) - 1; b(i32::MIN) * -1; -b(i8::MIN); b(1u32) << b(32); b(1i64) >> b(64); b(1u32) << b(-1i8);
+    \\        b(u128::MAX) + 1; { let mut x = b(255u8); x += 1; x }; (|x: u8| x + 1)(b(255)); square(b(16)); NINE;
+    \\        add(b(250u8), 10); [b(200u8), 100].iter().sum::<u8>(); [b(20i8), 100].into_iter().product::<i8>(); b(i32::MIN).abs(); b(3u8).pow(6);
+    \\        (b(254u8)..).take(3).count(); b(u64::MAX).wrapping_add(2); &b(255u8) + &b(1); std::time::Duration::MAX.checked_add(std::time::Duration::MAX);
+    \\        cfg!(debug_assertions); }
+    \\    let _ = c(|| { let _x = Last(b(255)); b(0usize) - 1 });
+    \\}
+    },
     // An argument of a macro reports its own place, what a macro adds reports the outermost call,
     // and an expression of both is the macro's.
     .{ .name = "caller_macro", .body =

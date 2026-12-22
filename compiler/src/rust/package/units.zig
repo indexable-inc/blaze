@@ -153,7 +153,7 @@ const Plan = struct {
         if (t.kind == .bin) try env.append(a, .{ .name = "CARGO_BIN_NAME", .value = t.name });
         if (n.root) try env.append(a, .{ .name = "CARGO_PRIMARY_PACKAGE", .value = "1" });
         var flags: std.ArrayList(S) = .empty;
-        try flags.appendSlice(a, try cfg.flags(triple, if (host) .host else .target));
+        for (try cfg.flags(triple, if (host) .host else .target)) |flag| if (host or self.opts.profile.has(flag)) try flags.append(a, flag);
         if (t.kind == .proc_macro) try flags.append(a, "proc_macro");
         if (harness) try flags.append(a, "test");
         for (n.features) |feature| try flags.append(a, try std.fmt.allocPrint(a, "feature=\"{s}\"", .{feature}));
