@@ -12,7 +12,7 @@
 //! Which causes to fix together, best first, for the most crates that then compile whole. See plan.zig.
 //! zig build ladder -- RUSTC/tests/ui --rung=reject [--ledger=FILE]
 //! Programs that rustc refuses: refused with the same code and line, or accepted. See reject.zig.
-//! zig build host-scripts && zig-out/bin/blaze-ladder-dev --scripts ~/.blaze/corpus [--all]
+//! zig build host-scripts && zig-out/bin/blaze-ladder-dev --scripts ~/.blaze/corpus [--all] [--no-macros]
 //! Run that first, for build-script outputs. See scripts.zig.
 //! --failures adds path, one-based line and zero-based byte offset per failure.
 //! From --rung=items on it lists every failing item: state, rung, reason, path, place, types.
@@ -130,6 +130,7 @@ pub fn command(a: Allocator, io: Io, args: []const []const u8, w: *Io.Writer) !u
     var all = false;
     var explicit_rung = false;
     var build_scripts = false;
+    var compiles_macros = true;
     var compare = false;
     var plan = false;
     var rows = false;
@@ -154,6 +155,8 @@ pub fn command(a: Allocator, io: Io, args: []const []const u8, w: *Io.Writer) !u
             fetch = true;
         } else if (std.mem.eql(u8, arg, "--scripts")) {
             build_scripts = true;
+        } else if (std.mem.eql(u8, arg, "--no-macros")) {
+            compiles_macros = false;
         } else if (std.mem.startsWith(u8, arg, "--names-root=")) {
             opts.names_root = arg["--names-root=".len..];
         } else if (std.mem.startsWith(u8, arg, "--host-worker=")) {
@@ -203,8 +206,9 @@ pub fn command(a: Allocator, io: Io, args: []const []const u8, w: *Io.Writer) !u
     }
     if (build_scripts) {
         if (roots.items.len != 1) return error.ExpectedOneCorpus;
-        return @import("scripts.zig").run(a, io, roots.items[0], if (all) 5000 else 300, opts.top, w);
+        return @import("scripts.zig").run(a, io, roots.items[0], if (all) 5000 else 300, compiles_macros, opts.top, w);
     }
+    if (!compiles_macros) return error.NoMacrosRequiresScripts;
     if (all) return error.AllRequiresScore;
     if (fetch) {
         if (roots.items.len > 1) return error.ExpectedOneCorpus;
