@@ -186,6 +186,7 @@ test "rust.mono constants and statics keep their memory from evaluation to nativ
         .{ error.ConstantCycle, "struct R(&'static R, i32); static M: R = R(&N, N.1); static N: R = R(&M, M.1); fn run() -> i32 { let _x = &N; 1 }" },
         // Its size is known only to the processor that runs it, so it is never laid out as the element that it names.
         .{ error.GapScalableVector, "#[rustc_scalable_vector(4)] struct V(i32); fn lanes(v: V) -> i32 { 1 } fn run() -> i32 { lanes(V(1)) }" },
+        .{ error.UndefinedRustSymbol, "unsafe extern \"Rust\" { fn missing(); } fn run() -> i32 { unsafe { missing() } 1 }" },
         .{ error.GapScalableVector, "#[rustc_intrinsic] unsafe fn sve_tuple_get<T, V, const I: i32>(t: T) -> V; fn run() -> i32 { unsafe { sve_tuple_get::<i32, i32, 0>(1) } }" },
     }) |case| {
         var arena = std.heap.ArenaAllocator.init(t.allocator);

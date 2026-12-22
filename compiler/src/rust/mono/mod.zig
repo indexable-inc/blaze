@@ -174,6 +174,8 @@ pub const Queue = struct {
     /// The graphs that hold for one list of arguments only. See `graph`.
     narrow: IdMap(Narrow, *const Family) = .empty,
     globals: assembly.Globals = .{},
+    /// The crate is measured without the crates that use it, which may define what it declares.
+    open: bool = false,
     assembled: assembly.Known = .empty,
     routines: soft.Routines = .{},
     pool: code.constants.Pool,
@@ -532,11 +534,16 @@ pub const Queue = struct {
         } else if (foreign) blk: {
             const owner = q.parent(f.def) orelse return error.GapExternalSymbol;
             if (q.kind(owner) != .foreign_mod) return error.GapMethodDispatch;
-            if (foreign_abi == null) return error.GapForeignAbi;
+            // Rust's own convention: a crate that uses this one can still define it, a C library cannot.
+            if (foreign_abi == null) if (try self.globals.demand(self, try adapters.linkName(q, f.def), depth) != null) return error.GapForeignAbi;
+            if (foreign_abi == null and !self.open) {
+                self.out.fault = try std.fmt.allocPrint(self.a, "UndefinedRustSymbol {s}", .{try adapters.linkName(q, f.def)});
+                return error.UndefinedRustSymbol;
+            }
             if (has(q, f.def, "link_ordinal")) return error.GapForeignName;
             break :blk try self.out.module.internExternSym(self.a, try adapters.importName(self.a, q, owner, f.def));
         } else null;
-        if (symbol != null and foreign_abi != null) {
+        if (symbol != null and (foreign_abi != null or self.dispatch.symbol(f.def) == null)) {
             const id = std.math.cast(u32, self.foreign.items.len) orelse return error.TooManyInstances;
             try self.foreign.append(self.a, f.def);
             return self.ids.put(self.a, key, .{ .id = id, .symbol = symbol, .signature = sig });
@@ -1285,6 +1292,7 @@ pub fn fromDatabase(a: A, db: *DB, root: *const names.Crate, workers: ?*work.Wor
         queue.globals.add(&queue, d) catch |err| if (measurement) |m| try m.coverage.failed(&queue, prior, d, err) else return err;
     };
     if (measurement) |m| if (m.from == .crate) {
+        queue.open = true;
         try queue.seedAll(root, m.coverage);
         return queue.measure(m.backing, m.coverage, workers);
     };
