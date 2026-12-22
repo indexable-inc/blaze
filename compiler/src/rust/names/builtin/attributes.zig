@@ -11,6 +11,7 @@ const A = std.mem.Allocator;
 const Str = []const u8;
 const Decision = enum { keep, remove, ordinary };
 const Key = enum { derive, derive_const, @"test", bench, test_case, cfg_eval, cfg_accessible, define_opaque, contract_test, global_allocator, alloc_error_handler, contracts_ensures, contracts_requires, eii, unsafe_eii, eii_declaration, autodiff_forward, autodiff_reverse, offload_kernel };
+const Import = struct { scope: ids.Def, name: ids.Symbol };
 const Pending = struct { item: Place, attr: Place, scope: ids.Def };
 pub const State = struct {
     recursion_limit: ?usize = null,
@@ -20,6 +21,9 @@ pub const State = struct {
     allocator: ?Place = null,
     alloc_error: ?Place = null,
     derives: IdMap(Place, bool) = .empty,
+    /// Names of the compiler's attributes that an import in a scope binds. The import comes first,
+    /// and it is not resolved yet when the items of its scope are declared.
+    imported: std.AutoHashMapUnmanaged(Import, void) = .empty,
     /// By the attribute: its variant.
     defaults: IdMap(Place, Place) = .empty,
     opaque_items: std.ArrayList(Pending) = .empty,
@@ -53,6 +57,40 @@ fn named(c: *Crate, scope: ids.Def, at: Place) !?Partial {
     const site = collect.definition(c, c.view(at.buffer).tokens.context(@backingInt(tok)));
     const res = collect.markedPath(c, scope, site, seg, q.global == .yes) orelse return null;
     return if (res.unresolved != 0 or res.res != .def) null else res;
+}
+/// Notes what `use` in `p` binds, for `awaited`.
+pub fn noteImports(c: *Crate, scope: ids.Def, p: Place) !void {
+    const t = c.ast(p.buffer);
+    const u = t.as(.use_tree, p.node);
+    switch (u.kind) {
+        .glob => return,
+        .nested => for (t.list(u.children)) |n| try noteImports(c, scope, .{ .buffer = p.buffer, .node = n }),
+        else => {
+            const token = u.rename.unwrap() orelse last: {
+                if (u.prefix == .none) return;
+                const segments = t.list(t.as(.path, u.prefix).segments);
+                if (segments.len == 0) return;
+                break :last t.token(segments[segments.len - 1]);
+            };
+            const name = c.symbol(p, token);
+            if (std.meta.stringToEnum(Key, c.text(name)) != null) try c.builtins.attributes.imported.put(c.a, .{ .scope = scope, .name = name }, {});
+        },
+    }
+}
+/// Whether an import around `scope` binds the one word that an attribute is.
+fn awaited(c: *const Crate, scope: ids.Def, at: Place) bool {
+    const imports = &c.builtins.attributes.imported;
+    if (imports.count() == 0) return false;
+    const t = c.ast(at.buffer);
+    const q = t.as(.path, t.as(.attr, at.node).path);
+    if (q.segments.len != 1 or q.global == .yes) return false;
+    const name = c.symbol(at, t.token(t.list(q.segments)[0]));
+    const module = c.table.enclosingModule(scope);
+    var s = scope;
+    while (true) : (s = c.table.modules.get(s).?.parent) {
+        if (imports.contains(.{ .scope = s, .name = name })) return true;
+        if (s == module) return false;
+    }
 }
 fn builtin(c: *const Crate, at: Place, res: Partial) ?Resolved {
     const d = res.res.def;
@@ -202,7 +240,10 @@ pub const Gate = struct {
     path: ?Path,
 
     pub fn ready(g: Gate, c: *Crate) !bool {
-        const path = g.path orelse return try named(c, g.scope, g.attr) != null;
+        const path = g.path orelse {
+            const r = try named(c, g.scope, g.attr) orelse return false;
+            return builtin(c, g.attr, r) == null or !awaited(c, g.scope, g.attr);
+        };
         for ([_]@import("../defs.zig").Namespace{ .types, .values, .macros }) |ns| {
             const r = c.table.resolve(g.scope, ns, path.segments.items, path.global) orelse continue;
             if (r.unresolved == 0) return true;
@@ -249,12 +290,14 @@ pub fn guard(c: *Crate, scope: ids.Def, item: Place, places: []const Place, resu
         if (t.tag(at.node) != .attr) continue;
         const found = try named(c, scope, at);
         slot.* = if (found) |r| builtin(c, at, r) else null;
+        const imported = macros and awaited(c, scope, at);
+        if (slot.* != null and !last and imported) return .{ .wait = .{ .scope = scope, .attr = at, .path = null } };
         const resolved = slot.* orelse {
             const x = t.as(.attr, at.node);
             // Without a prelude nothing resolves a derive, and it stays one.
             const path = t.as(.path, x.path);
-            if (path.segments.len == 1 and path.global == .no and @import("derive.zig").deferred(c.view(at.buffer).word(@backingInt(t.token(t.list(path.segments)[0]))))) derived = true;
-            if (!macros or x.inner == .inner or c.proc(at) != null or @import("../attrs.zig").own(c, at)) continue;
+            if (found == null and path.segments.len == 1 and path.global == .no and @import("derive.zig").deferred(c.view(at.buffer).word(@backingInt(t.token(t.list(path.segments)[0]))))) derived = true;
+            if (!macros or x.inner == .inner or c.proc(at) != null or (!imported and @import("../attrs.zig").own(c, at))) continue;
             const r = found orelse if (last) continue else return .{ .wait = .{ .scope = scope, .attr = at, .path = null } };
             const d = r.res.def;
             if (!proc.of(c, d, .attribute)) continue;
