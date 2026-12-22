@@ -69,15 +69,15 @@ const Set = struct {
         c.input = a != .none and t.tag(a) == .paren_args;
         var tr = try paths.traitRef(q, d, &c, b.path, subject);
         if (b.flags.is_async) {
-            tr.def = switch (q.langOf(tr.def) orelse return q.fail(d, "async bound")) {
+            tr.def = switch (q.langOf(tr.def) orelse return q.gap(d, "async bound")) {
                 .@"fn" => q.lang(.async_fn),
                 .fn_mut => q.lang(.async_fn_mut),
                 .fn_once => q.lang(.async_fn_once),
                 else => null,
-            } orelse return q.fail(d, "async bound");
+            } orelse return q.gap(d, "async bound");
         }
         if (b.flags.maybe) {
-            if (tr.def != q.lang(.sized)) return q.fail(d, "relaxed non-sized bound");
+            if (tr.def != q.lang(.sized)) return q.gap(d, "relaxed non-sized bound");
             try s.sizedness.put(q.a, subject, {});
             if (q.lang(.meta_sized)) |meta| try s.positive(q, subject, meta);
             return;
@@ -113,7 +113,7 @@ const Set = struct {
                     const m = try paths.member(q, d, tr, name);
                     const args = try paths.args(q, d, c, m.def, binding.args, m.args);
                     if (tag == .assoc_eq) {
-                        if (t.tag(binding.value) == .arg_const) return q.fail(d, "associated const equality");
+                        if (t.tag(binding.value) == .arg_const) return q.gap(d, "associated const equality");
                         try s.add(q, .{ .is_projection = .{
                             .regions = c.regions,
                             .def = m.def,
@@ -127,7 +127,7 @@ const Set = struct {
                 },
                 else => {}, // positional arguments are in tr.args
             },
-            else => return q.fail(d, "return type notation"),
+            else => return q.gap(d, "return type notation"),
         }
     }
 
@@ -172,7 +172,7 @@ const Set = struct {
                 try s.bounds(q, d, c, sub, b.bounds);
             },
             .where_outlives => |b| if (!super) try s.outlives(q, d, b.lifetime, b.bounds),
-            else => return q.fail(d, "unknown where predicate"),
+            else => return q.gap(d, "unknown where predicate"),
         };
     }
 };
@@ -233,7 +233,7 @@ fn futureBounds(s: *Set, q: anytype, d: Def, sub: Term, owner: Def) Error!void {
     const output = try @import("signature.zig").declared(q, owner);
     const result = @import("../types/fold.zig").shift(q.types, output, 1) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
-        else => return q.fail(d, "async output binder"),
+        else => return q.gap(d, "async output binder"),
     };
     try s.positive(q, sub, q.lang(.future_trait) orelse return q.fail(d, "missing future trait"));
     try s.add(q, .{ .is_projection = .{
@@ -279,13 +279,13 @@ pub fn itemBounds(q: anytype, d: Def) Error![]const ty.Pred {
                 if (try @import("signature.zig").elidedOutput(q, owner, sig.has_self, terms[0 .. terms.len - 1])) |r| {
                     ctx.output = @import("../types/fold.zig").shift(q.types, r, 1) catch |err| switch (err) {
                         error.OutOfMemory => return error.OutOfMemory,
-                        else => return q.fail(d, "opaque lifetime binder"),
+                        else => return q.gap(d, "opaque lifetime binder"),
                     };
                 }
             }
             try s.bounds(q, d, ctx, sub, x.bounds);
         },
-        .item_fn => |f| if (f.flags.is_async) try futureBounds(&s, q, d, sub, owner) else return q.fail(d, "opaque function"),
+        .item_fn => |f| if (f.flags.is_async) try futureBounds(&s, q, d, sub, owner) else return q.gap(d, "opaque function"),
         else => return q.fail(d, "opaque without explicit bounds"),
     }
     const mapping = try q.types.list(regions);
@@ -311,7 +311,7 @@ fn objectDefault(q: anytype, d: Def, tr: Def, args: Term) Error!Term {
         .outlives_ty => |o| {
             const subject = q.types.get(o.ty);
             if (subject != .param or subject.param.index != 0) continue;
-            if (o.regions != 0) return q.fail(d, "quantified object lifetime");
+            if (o.regions != 0) return q.gap(d, "quantified object lifetime");
             const r = fold.subst(q.types, o.region, args) catch |err| switch (err) {
                 error.OutOfMemory => return error.OutOfMemory,
                 else => return q.fail(d, "object lifetime substitution"),
@@ -349,7 +349,7 @@ pub fn dynamic(q: anytype, d: Def, c: *Context, nodes: []const tree.Index) Error
             .ty_path => .{},
             else => return q.fail(d, "invalid object bound"),
         };
-        if (flags.maybe or flags.negative or flags.maybe_const or flags.is_const) return q.fail(d, "qualified object bound");
+        if (flags.maybe or flags.negative or flags.maybe_const or flags.is_const) return q.gap(d, "qualified object bound");
         s.preds.clearRetainingCapacity();
         // Existentials omit argument zero. Use a distinct placeholder while
         // elaborating the principal's associated bindings.
@@ -358,9 +358,9 @@ pub fn dynamic(q: anytype, d: Def, c: *Context, nodes: []const tree.Index) Error
         for (s.preds.items) |p| switch (q.types.get(p)) {
             .is_trait => |tr| {
                 const args = q.types.items(tr.args);
-                if (args.len == 0 or args[0].term() != self) return q.fail(d, "associated object bound");
+                if (args.len == 0 or args[0].term() != self) return q.gap(d, "associated object bound");
                 if ((try q.trait(tr.trait)).flags.auto) {
-                    if (args.len != 1) return q.fail(d, "generic auto trait");
+                    if (args.len != 1) return q.gap(d, "generic auto trait");
                     try autos.append(q.a, tr.trait);
                 } else {
                     if (principal != null) return q.fail(d, "E0225");
@@ -373,12 +373,12 @@ pub fn dynamic(q: anytype, d: Def, c: *Context, nodes: []const tree.Index) Error
             },
             .is_projection => |proj| {
                 const args = q.types.items(proj.args);
-                if (args.len == 0 or args[0].term() != self) return q.fail(d, "object projection");
+                if (args.len == 0 or args[0].term() != self) return q.gap(d, "object projection");
                 const tail = try q.types.list(args[1..]);
                 if (q.types.flags(tail).has_placeholder) return q.fail(d, "object projection references Self");
                 try out.append(q.a, .of(.ty, try q.types.make(.{ .exists_projection = .{ .def = proj.def, .args = tail, .term = proj.term } })));
             },
-            else => return q.fail(d, "object associated outlives bound"),
+            else => return q.gap(d, "object associated outlives bound"),
         };
     }
     std.mem.sort(Def, autos.items, {}, less);

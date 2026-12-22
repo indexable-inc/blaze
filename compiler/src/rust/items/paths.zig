@@ -55,7 +55,7 @@ fn objectRegion(q: anytype, d: Def, n: Index, param: Def, prefix: []const ty.Arg
     for (try q.predicates(owner)) |pred| {
         const p = q.types.get(pred);
         if (p != .outlives_ty or p.outlives_ty.ty != subject) continue;
-        if (p.outlives_ty.regions != 0) return q.fail(d, "higher-ranked parameter lifetime");
+        if (p.outlives_ty.regions != 0) return q.gap(d, "higher-ranked parameter lifetime");
         const r = try subst(q, d, p.outlives_ty.region, try q.types.list(prefix));
         if (answer != null and answer != r) return q.fail(d, "E0228");
         answer = r;
@@ -83,7 +83,7 @@ pub fn args(q: anytype, d: Def, c: *Context, target: Def, arguments: Index, pref
             all[supplied.len] = .of(.ty, tuple);
             return q.types.list(all);
         },
-        else => return q.fail(d, "return type notation"),
+        else => return q.gap(d, "return type notation"),
     };
     // Associated constraints belong to the predicate, not to the argument vector.
     var stop = nodes.len;
@@ -168,7 +168,7 @@ const Search = struct {
             s.used += 1;
         } else {
             if ((try s.spill.getOrPut(q.a, key)).found_existing) return;
-            if (s.spill.count() > 256) return q.fail(d, "supertrait expansion limit");
+            if (s.spill.count() > 256) return q.gap(d, "supertrait expansion limit");
         }
         for (q.children(r.def)) |item| {
             if (q.kind(item) != .assoc_type or q.name(item) != s.name) continue;
@@ -180,7 +180,7 @@ const Search = struct {
             const p = q.types.get(pred);
             if (p != .is_trait or p.is_trait.polarity == .negative) continue;
             const super = p.is_trait;
-            if (super.regions != 0) return q.fail(d, "higher-ranked supertrait lookup");
+            if (super.regions != 0) return q.gap(d, "higher-ranked supertrait lookup");
             try s.visit(q, d, .{ .def = super.trait, .args = try subst(q, d, super.args, r.args) });
         }
     }
@@ -204,7 +204,7 @@ const Search = struct {
             if (tr.tag(node) != .bound_trait) continue;
             const b = tr.as(.bound_trait, node);
             if (b.flags.maybe or b.flags.negative) continue;
-            if (b.binder.len != 0) return q.fail(d, "higher-ranked projection lookup");
+            if (b.binder.len != 0) return q.gap(d, "higher-ranked projection lookup");
             var ctx: Context = .{};
             try s.bound(q, d, &ctx, b.path, subject);
         }
@@ -233,7 +233,7 @@ pub fn inferred(q: anytype, d: Def, subject: ty.Ty, name: ids.Symbol, self_owner
     var cursor = q.projection;
     while (cursor) |frame| : (cursor = frame.parent) {
         if (frame.owner == d and frame.subject == subject and frame.name == name) {
-            try q.faults.append(q.a, .{ .def = d, .reason = "recursive projection bound", .path = try q.a.dupe(@import("cache.zig").Step, q.stack.items) });
+            try q.faults.append(q.a, .{ .def = d, .state = .wrong, .reason = "recursive projection bound", .path = try q.a.dupe(@import("cache.zig").Step, q.stack.items) });
             return error.Cycle;
         }
     }
@@ -246,7 +246,7 @@ pub fn inferred(q: anytype, d: Def, subject: ty.Ty, name: ids.Symbol, self_owner
             for (try q.itemBounds(alias.def)) |pred| {
                 const p = q.types.get(pred);
                 if (p != .is_trait or p.is_trait.polarity == .negative) continue;
-                if (p.is_trait.regions != 0) return q.fail(d, "higher-ranked associated bound");
+                if (p.is_trait.regions != 0) return q.gap(d, "higher-ranked associated bound");
                 try s.visit(q, d, .{ .def = p.is_trait.trait, .args = try subst(q, d, p.is_trait.args, alias.args) });
             }
         }
@@ -288,7 +288,7 @@ pub fn inferred(q: anytype, d: Def, subject: ty.Ty, name: ids.Symbol, self_owner
                 else => continue,
             };
             if (t != subject) continue;
-            if (b.binder.len != 0) return q.fail(d, "higher-ranked where projection");
+            if (b.binder.len != 0) return q.gap(d, "higher-ranked where projection");
             try s.bounds(q, item, b.bounds, subject);
         }
     }

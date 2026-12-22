@@ -151,7 +151,7 @@ pub const Queue = struct {
             error.GapOpenInstance => .open,
             // Not remembered: whether there is a cycle depends on where it was entered.
             error.ConstantCycle, error.Cycle, error.BodyNeedsItself => .cycle,
-            else => .{ .fault = if (self.q.faults.items.len > prior) self.q.faults.items[prior].reason else self.out.fault orelse @errorName(err) },
+            else => .{ .fault = if (self.q.faults.items.len > prior) .{ .state = self.q.faults.items[prior].state, .text = self.q.faults.items[prior].reason } else .{ .state = .of(err), .text = self.out.fault orelse @errorName(err) } },
         };
         self.q.faults.shrinkRetainingCapacity(prior);
         self.out.fault = fault;
@@ -362,7 +362,7 @@ pub const Queue = struct {
                 }
                 self.out.fault = text.written();
                 if (f.member) self.out.member = home.symbols.get(f.name);
-                return self.refused(.bodies, error.BodyFault);
+                return self.refused(.bodies, if (f.code.state() == .gap) error.GapBody else error.BodyFault);
             }
             const done = try self.scratch.create(Checked);
             done.* = .{ .h = h, .t = t };

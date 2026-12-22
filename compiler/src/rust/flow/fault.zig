@@ -1,34 +1,42 @@
+const State = @import("../state.zig").State;
 const Origin = @import("../body/hir.zig").Origin;
 pub const Fault = struct {
-    code: enum(u16) {
-        lifetime = 1,
-        uninitialized = 381,
-        moved = 382,
-        immutable = 384,
-        double_mut = 499,
-        conflict = 502,
-        borrowed_use = 503,
-        borrowed_move = 505,
-        borrowed_assign = 506,
-        borrowed_content = 507,
-        indexed_move = 508,
-        destructor_move = 509,
-        escape = 515,
-        readonly = 594,
-        borrow_mut = 596,
-        dangling = 597,
-        // Rules of the blaze edition; rustc has no number for them.
-        arithmetic_may_overflow = 60002,
-        divisor_may_be_zero = 60003,
-        index_may_be_outside = 60004,
-        // Obligations of the language's own marks. Not rustc codes.
-        linear_drop = 9001,
-        linear_overwrite = 9002,
-        linear_lost = 9003,
-        linear_suspend = 9004,
-        unhandled = 9005,
-        /// More than one binding could end the value.
-        linear_context = 9006,
-    },
+    code: Code,
     origin: Origin,
+};
+
+pub const Code = enum(u16) {
+    lifetime = 1,
+    uninitialized = 381,
+    moved = 382,
+    immutable = 384,
+    double_mut = 499,
+    conflict = 502,
+    borrowed_use = 503,
+    borrowed_move = 505,
+    borrowed_assign = 506,
+    borrowed_content = 507,
+    indexed_move = 508,
+    destructor_move = 509,
+    escape = 515,
+    readonly = 594,
+    borrow_mut = 596,
+    dangling = 597,
+    // Rules of the blaze edition; rustc has no number for them.
+    arithmetic_may_overflow = 60002,
+    divisor_may_be_zero = 60003,
+    index_may_be_outside = 60004,
+    // Obligations of the language's own marks. Not rustc codes.
+    linear_drop = 9001,
+    linear_overwrite = 9002,
+    linear_lost = 9003,
+    linear_suspend = 9004,
+    unhandled = 9005,
+    /// More than one binding could end the value.
+    linear_context = 9006,
+
+    /// Flow reports what it does not support as an error, never as a fault.
+    pub fn state(_: Code) State {
+        return .wrong;
+    }
 };

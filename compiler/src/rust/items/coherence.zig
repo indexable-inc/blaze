@@ -15,7 +15,7 @@ const Coverage = enum { local, uncovered, foreign };
 /// `t` is resolved. An inference variable stands for any type a downstream
 /// crate could write, like a parameter of the impl.
 fn coverage(q: anytype, ts: ty.Types, d: Def, t: ty.Term, depth: u32) Error!Coverage {
-    if (depth == 256) return q.fail(d, "orphan type depth");
+    if (depth == 256) return q.gap(d, "orphan type depth");
     return switch (ts.get(t)) {
         .param => .uncovered,
         .infer => |v| if (v.kind == .general) .uncovered else .foreign,
@@ -98,7 +98,7 @@ pub fn propagate(q: anytype, d: Def, err: anyerror) Error {
         error.OutOfMemory => error.OutOfMemory,
         error.Reported => error.Reported,
         error.Cycle => error.Cycle,
-        else => q.fail(d, @errorName(err)),
+        else => q.failed(d, err),
     };
 }
 
@@ -264,7 +264,7 @@ pub fn coherence(q: anytype, d: Def) Error!void {
             }
             if (!(overlaps(q, d, other) catch |err| return propagate(q, d, err))) continue;
             if (opposite) return q.fail(d, "E0751");
-            if (i.has_defaults or j.has_defaults) return q.fail(d, "impl specialization");
+            if (i.has_defaults or j.has_defaults) return q.gap(d, "impl specialization");
             return q.fail(d, "E0119");
         }
     } else {
@@ -346,7 +346,7 @@ fn overrides(q: anytype, child: *const query.Impl, parent: Def, general: *const 
     for (general.items) |item| {
         switch (q.node(item)) {
             inline .item_fn, .item_type, .item_const => |node| if (node.flags.is_default) continue,
-            else => return q.fail(item, "specialization member kind"),
+            else => return q.gap(item, "specialization member kind"),
         }
         try final.put(a, Member.key(q, item), item);
     }

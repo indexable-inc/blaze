@@ -13,7 +13,7 @@ pub const Answer = union(enum) {
     /// The body needs a parameter that has no argument yet.
     open,
     cycle,
-    fault: []const u8,
+    fault: @import("../../state.zig").Reason,
 };
 
 /// Null while the value depends on a parameter or an inference variable.
@@ -37,17 +37,17 @@ fn settle(q: *Worker, d: Def, answer: Answer) Error!?ty.Term {
         .value => |t| t,
         .open => null,
         .cycle => error.Cycle,
-        .fault => |reason| q.fail(d, reason),
+        .fault => |f| q.report(d, f.state, f.text),
     };
 }
 
 fn written(q: *Worker, d: Def) Error!Answer {
-    if (q.stack.items.len >= 96) return q.fail(d, "constant definition depth");
+    if (q.stack.items.len >= 96) return q.gap(d, "constant definition depth");
     return (try cache.ask(q, d, .scalar, Answer, compute)).*;
 }
 
 fn compute(q: *Worker, d: Def) Error!Answer {
-    const args = fold.erase(q.types, try q.identity(d)) catch |err| return if (err == error.OutOfMemory) error.OutOfMemory else q.fail(d, @errorName(err));
+    const args = fold.erase(q.types, try q.identity(d)) catch |err| return if (err == error.OutOfMemory) error.OutOfMemory else q.failed(d, err);
     const queue = Queue.evaluator(q) catch return error.OutOfMemory;
     const answer = try queue.constant(d, args);
     return if (answer == .cycle) error.Cycle else answer;

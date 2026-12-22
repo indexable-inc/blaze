@@ -56,12 +56,12 @@ fn convention(q: anytype, d: Def, external: bool, abi: tree.OptToken) Error!ids.
     const end = std.mem.findScalarLast(u8, literal, '"') orelse return q.fail(d, "ABI literal");
     if (end <= start + 1) return q.fail(d, "E0703");
     const name = literal[start + 1 .. end];
-    if (std.mem.findScalar(u8, name, '\\') != null) return q.fail(d, "escaped ABI");
+    if (std.mem.findScalar(u8, name, '\\') != null) return q.gap(d, "escaped ABI");
     return if (std.mem.eql(u8, name, "Rust")) .empty else try q.symbol(name);
 }
 
 fn function(q: anytype, d: Def, c: *Context, flags: tree.FnFlags, abi: ids.Symbol, list: tree.List, ret: tree.Index) Error!query.Signature {
-    if (flags.is_gen) return q.fail(d, "generator signature");
+    if (flags.is_gen) return q.gap(d, "generator signature");
     const tr = &q.source(d).tree;
     const params = tr.list(list);
     const count = params.len - @as(usize, @intFromBool(flags.variadic));
@@ -133,7 +133,7 @@ fn outputRegion(q: anytype, d: Def, args: []const ty.Arg) Error!?ty.Region {
     for (args) |arg| {
         _ = scan.visit(arg.term()) catch |err| switch (err) {
             error.OutOfMemory => return error.OutOfMemory,
-            error.TooDeep => return q.fail(d, "elision nesting"),
+            error.TooDeep => return q.gap(d, "elision nesting"),
         };
         if (scan.ambiguous) return null;
     }
@@ -206,7 +206,7 @@ pub fn closures(q: anytype, owner: Def) Error![]const Closure {
     const a = arena.allocator();
     const b = body.lower(a, cr, owner, q.db.symbols) catch |err| {
         if (err == error.OutOfMemory) return error.OutOfMemory;
-        return q.fail(owner, @errorName(err));
+        return q.failed(owner, err);
     };
     const local = try a.create(ty.Types.Local);
     try local.init(a);
@@ -215,9 +215,9 @@ pub fn closures(q: anytype, owner: Def) Error![]const Closure {
     q.current = owner.owner();
     const result = body.check(a, .{ .global = q.db.types.global, .local = local }, q, &b, cr.options.edition) catch |err| {
         if (err == error.OutOfMemory) return error.OutOfMemory;
-        return q.fail(owner, @errorName(err));
+        return q.failed(owner, err);
     };
-    if (result.faults.len != 0) return q.fail(owner, @tagName(result.faults[0].code));
+    if (result.faults.len != 0) return q.report(owner, result.faults[0].code.state(), @tagName(result.faults[0].code));
     const out = try q.a.alloc(Closure, result.closures.len);
     for (result.closures, out) |cl, *slot| {
         const args = try a.alloc(ty.Arg, cl.captures.len);
@@ -246,7 +246,7 @@ pub fn callable(q: anytype, d: Def) Error!query.Callable {
 
 pub fn coroutine(q: anytype, d: Def) Error!query.Coroutine {
     if (@hasField(@TypeOf(q.*), "bodies")) return q.bodies.coroutine(d);
-    return q.fail(d, "coroutine state requires body inference");
+    return q.gap(d, "coroutine state requires body inference");
 }
 
 pub fn elidedOutput(q: anytype, d: Def, has_self: bool, inputs: []const ty.Arg) Error!?ty.Region {

@@ -113,7 +113,7 @@ pub fn lifetime(q: anytype, d: Def, c: *Context, t: tree.OptToken) Error!ty.Regi
     }
     if (!c.input) return c.output orelse q.fail(d, "E0106");
     const index = c.regions;
-    c.regions = std.math.add(u32, index, 1) catch return q.fail(d, "region count overflow");
+    c.regions = std.math.add(u32, index, 1) catch return q.gap(d, "region count overflow");
     return q.types.make(.{ .re_bound = .{ .depth = 0, .index = index } });
 }
 
@@ -159,7 +159,7 @@ pub fn lower(q: anytype, d: Def, c: *Context, n: Index) Error!ty.Ty {
         .ty_fn => return @import("signature.zig").pointer(q, d, c, n),
         .ty_macro => return q.macroType(d, n, c),
         .ty_typeof => return q.fail(d, "E0516"),
-        .ty_unsafe_binder => return q.fail(d, "unsafe type binder"),
+        .ty_unsafe_binder => return q.gap(d, "unsafe type binder"),
         .ty_pattern => |x| {
             const base = try lower(q, d, c, x.ty);
             if (x.non_null.unwrap() != null) {
@@ -202,7 +202,7 @@ fn pattern(q: anytype, d: Def, c: *Context, n: Index, base: ty.Ty) Error!ty.Ty {
                 .end = try endpoint(q, d, c, p.end, base),
             } });
         },
-        else => return q.fail(d, "unsupported type pattern"),
+        else => return q.gap(d, "unsupported type pattern"),
     }
 }
 
@@ -211,16 +211,16 @@ fn endpoint(q: anytype, d: Def, c: *Context, n: Index, base: ty.Ty) Error!ty.Con
     const src = q.source(d);
     const tr = &src.tree;
     if (tr.tag(n) == .pat_lit) return constant(q, d, c, tr.as(.pat_lit, n).value, base);
-    if (tr.tag(n) != .pat_path) return q.fail(d, "range pattern endpoint");
+    if (tr.tag(n) != .pat_path) return q.gap(d, "range pattern endpoint");
     const path = tr.as(.pat_path, n).path;
     const p = q.path(d, path) orelse return q.fail(d, "unresolved range pattern endpoint");
     if (p.unresolved == 0 and p.res == .def and q.kind(p.res.def) == .const_) {
         if (try q.typeOf(p.res.def) != base) return q.fail(d, "E0308");
         return constant(q, d, c, path, base);
     }
-    if (p.unresolved != 1 or p.res != .prim or !q.db.indexed) return q.fail(d, "associated range pattern endpoint");
+    if (p.unresolved != 1 or p.res != .prim or !q.db.indexed) return q.gap(d, "associated range pattern endpoint");
     const segments = tr.list(tr.as(.path, path).segments);
-    for (segments) |seg| if (tr.as(.segment, seg).args != .none) return q.fail(d, "generic range pattern endpoint");
+    for (segments) |seg| if (tr.as(.segment, seg).args != .none) return q.gap(d, "generic range pattern endpoint");
     const name = src.tokens.text[@backingInt(tr.token(segments[segments.len - 1]))];
     var found: ?Def = null;
     for (q.inherentImpls(.{ .prim = p.res.prim })) |owner| {
@@ -232,7 +232,7 @@ fn endpoint(q: anytype, d: Def, c: *Context, n: Index, base: ty.Ty) Error!ty.Con
         }
     }
     const target = found orelse return q.fail(d, "unresolved associated range pattern endpoint");
-    if ((try q.generics(target)).count() != 0) return q.fail(d, "generic associated range pattern endpoint");
+    if ((try q.generics(target)).count() != 0) return q.gap(d, "generic associated range pattern endpoint");
     if (try q.typeOf(target) != base) return q.fail(d, "E0308");
     return q.types.make(.{ .ct_unevaluated = .{ .def = target, .args = .no_args } });
 }
@@ -291,7 +291,7 @@ fn literal(q: anytype, d: Def, n: Index, expected: ty.Ty, negative: bool) Error!
             error.Mismatch => "E0308",
         }),
         .char_lit, .byte_lit => @import("../syntax/lexer.zig").charValue(text) orelse return q.fail(d, "invalid character literal"),
-        else => return q.fail(d, "non-scalar const literal"),
+        else => return q.gap(d, "non-scalar const literal"),
     };
     if ((tag == .kw_true or tag == .kw_false) and expected != ty.Term.bool) return q.fail(d, "E0308");
     if (tag == .char_lit and expected != ty.Term.prim(.char)) return q.fail(d, "E0308");
@@ -394,7 +394,7 @@ pub fn opaqueType(q: anytype, d: Def, c: *Context, target: Def) Error!ty.Ty {
             if (!all and !set.precise) try set.visit(q, target, node);
         },
         .item_fn => all = true,
-        else => return q.fail(d, "opaque type source"),
+        else => return q.gap(d, "opaque type source"),
     }
     const identity = try q.identity(d);
     if (all and c.regions == 0) return q.types.make(.{ .alias = .{ .kind = .opaque_, .def = target, .args = identity } });
@@ -424,7 +424,7 @@ pub fn opaqueType(q: anytype, d: Def, c: *Context, target: Def) Error!ty.Ty {
                 early += 1;
                 continue;
             }
-            if (i >= c.regions) return q.fail(d, "opaque lifetime binder");
+            if (i >= c.regions) return q.gap(d, "opaque lifetime binder");
             const region = try q.types.make(.{ .re_bound = .{ .depth = c.depth, .index = i } });
             if (set.has(q.name(child)) or (inferred and region == c.output.?)) {
                 args[count] = .of(.region, region);

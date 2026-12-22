@@ -351,7 +351,7 @@ fn checkImpl(q: anytype, d: Def) Error!void {
                     searched = true;
                 }
                 if (inherited.contains(Member.key(q, decl))) continue;
-                if (trait.flags.specialization) return q.fail(d, "inherited specialized member");
+                if (trait.flags.specialization) return q.gap(d, "inherited specialized member");
                 return q.fail(d, "E0046");
             }
             continue;
