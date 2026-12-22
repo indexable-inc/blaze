@@ -292,10 +292,14 @@ test "rust.flow loans through calls, aggregates and stores" {
         .{ "fn f(mut x:i32)->i32 {let r:&i32=cast(&x); x=2; *r} fn cast<A,B>(_:A)->B{loop{}}", 0 },
         .{ "fn f() {at(keep);} fn at(p:fn(&i32)){let x=1; p(&x)} fn keep(_:&i32){}", 0 },
         .{ "fn f(x:&dyn P) {x.put();} trait P{} impl<'a> dyn P+'a{fn put(&self){}}", 0 },
+        .{ "fn f(x:&i32)->i32 {let u=U{b:x}; unsafe{*u.b}} union U<'a>{a:u32,b:&'a i32}", 0 },
         .{ "fn f(x:&(dyn P+'static)) {x.put();} trait P{} impl dyn P{fn put(&self){}}", 0 },
     });
     try sources(false, [_]struct { enum { refused }, []const u8, u16 }{
         .{ .refused, "fn f(mut x:i32)->i32 {let v=wrap(&x); x=2; *v.x} struct V<'a>{x:&'a i32} fn wrap<'a>(x:&'a i32)->V<'a>{V{x}}", 506 },
+        .{ .refused, "fn f(mut x:i32)->i32 {let u=U{b:&x}; x=2; unsafe{*u.b}} union U<'a>{a:u32,b:&'a i32}", 506 },
+        .{ .refused, "fn f(e:E)->i32 {if let E::A(x)=e {x;} if let E::A(_)=e {1} else {0}} struct M; enum E{A(M),B(M)}", 382 },
+        .{ .refused, "fn f(e:E) {if let E::A(x)=e {x;} e;} struct M; enum E{A(M),B(M)}", 382 },
         .{ .refused, "fn f(mut x:i32)->i32 {let v=V{x:&x}; x=2; *v.x} struct V<'a>{x:&'a i32}", 506 },
         .{ .refused, "fn f(mut x:i32,y:i32)->i32 {let mut r=&y; set(&mut r,&x); x=2; *r} fn set<'a>(r:&mut &'a i32,x:&'a i32){*r=x;}", 506 },
         .{ .refused, "fn f<'a>(mut r:&'a i32,y:i32)->&'a i32 {set(&mut r,&y); r} fn set<'a>(r:&mut &'a i32,x:&'a i32){*r=x;}", 597 },
