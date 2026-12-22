@@ -340,6 +340,7 @@ pub fn validateModule(allocator: Allocator, module: *const Module) ValidateError
         if (entry.callee >= module.functions.items.len) return error.InvalidCallTarget;
         if (entry.rodata_offset % 4 != 0 or @as(usize, entry.rodata_offset) + 4 > module.rodata.items.len) return error.OperandOutOfBounds;
     }
+    for (module.data_pointers.items) |p| if (p.target == .function and p.target.function >= module.functions.items.len) return error.InvalidCallTarget;
     if (module.functions.items.len >= 12) {
         _ = try runBatch(null, allocator, module, null, 0, null, null, false);
         return;

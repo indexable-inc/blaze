@@ -809,7 +809,13 @@ pub const Queue = struct {
                 .term, .zero_sized => {},
             }
             // Functions lower in parallel and cannot add data.
-            if (self.program == null) try self.pool.reach(self.ts, out);
+            if (self.program == null) {
+                try self.pool.reach(self.ts, out);
+                while (self.pool.wanted.pop()) |item| {
+                    try self.demand(item, depth + 1);
+                    try self.addressed(item, depth + 1);
+                }
+            }
         }
         return out;
     }
@@ -898,7 +904,18 @@ pub const Queue = struct {
 
     // Freeze the instance table while the batch lowers. Scratch usage is
     // bounded by a batch of graphs plus one SSA function per worker.
-    fn measure(self: *Queue, root: *const names.Crate, backing: A, coverage: *Coverage, workers: ?*work.WorkPool) !void {
+    fn seedAll(self: *Queue, root: *const names.Crate, coverage: *Coverage) !void {
+        for (root.rows.items(.kind), 0..) |kind, i| {
+            if (kind != .fn_ and kind != .assoc_fn) continue;
+            const d = try Def.init(root.options.id, @intCast(i));
+            const prior = self.q.faults.items.len;
+            self.out.step = null;
+            self.seedConcrete(d) catch |err| try coverage.failed(self, prior, d, err);
+        }
+    }
+
+    /// Like `finish`, but goes on after a failure and keeps no code.
+    fn measure(self: *Queue, backing: A, coverage: *Coverage, workers: ?*work.WorkPool) !void {
         var arena = std.heap.ArenaAllocator.init(backing);
         defer arena.deinit();
         self.scratch = arena.allocator();
@@ -908,14 +925,6 @@ pub const Queue = struct {
         self.kept = bodies_arena.allocator();
         defer self.kept = null;
         defer self.checked.clearRetainingCapacity();
-        self.q.query_scratch = backing;
-        for (root.rows.items(.kind), 0..) |kind, i| {
-            if (kind != .fn_ and kind != .assoc_fn) continue;
-            const d = try Def.init(root.options.id, @intCast(i));
-            const prior = self.q.faults.items.len;
-            self.out.step = null;
-            self.seedConcrete(d) catch |err| try coverage.failed(self, prior, d, err);
-        }
         const lanes = if (workers) |pool| pool.threadCount() else 0;
         const arenas = try self.a.alloc(std.heap.ArenaAllocator, lanes);
         for (arenas) |*slot| slot.* = .init(backing);
@@ -965,7 +974,7 @@ pub const Queue = struct {
         var i: usize = 0;
         while (i < self.jobs.items.len) : (i += 1) try self.prepare(i);
         try @import("effects/mod.zig").check(self);
-        try self.pool.finish();
+        try self.pool.finish(&self.ids);
         const n = self.jobs.items.len;
         try self.out.module.functions.resize(self.a, n);
         if (workers != null and n >= 2) {
@@ -1039,7 +1048,10 @@ pub const Coverage = struct {
 
 const has = @import("../items/data.zig").hasAttribute;
 
-pub fn fromDatabase(a: A, db: *DB, root: *const names.Crate, workers: ?*work.WorkPool, out: *Product, measurement: ?struct { backing: A, coverage: *Coverage }) !void {
+/// Collects every failure instead of stopping at the first. `entry` starts where the program does.
+pub const Measurement = struct { backing: A, coverage: *Coverage, from: enum { crate, entry } = .crate };
+
+pub fn fromDatabase(a: A, db: *DB, root: *const names.Crate, workers: ?*work.WorkPool, out: *Product, measurement: ?Measurement) !void {
     var q = db.worker(db.types.allocator(), 0);
     q.current = root.options.id;
     // A query reports its own reason and returns only that it did.
@@ -1047,12 +1059,16 @@ pub fn fromDatabase(a: A, db: *DB, root: *const names.Crate, workers: ?*work.Wor
         out.fault = q.faults.items[q.faults.items.len - 1].reason;
     };
     if (!db.indexed) try q.buildIndex();
+    if (measurement) |m| q.query_scratch = m.backing;
     const local = try a.create(tys.Types.Local);
     try local.init(a);
     var queue: Queue = .{ .layout = .{ .arena = a, .types = q.types, .items = &q }, .a = a, .scratch = a, .q = &q, .out = out, .c = try root.intern("C"), .tupled = try root.intern("rust-call"), .ts = .{ .global = db.types.global, .local = local }, .pool = .{ .allocator = a, .module = &out.module } };
     queue.layout.normalizer = .{ .context = &queue, .run = Queue.normal };
     q.evaluator = &queue;
-    if (measurement) |m| return queue.measure(root, m.backing, m.coverage, workers);
+    if (measurement) |m| if (m.from == .crate) {
+        try queue.seedAll(root, m.coverage);
+        return queue.measure(m.backing, m.coverage, workers);
+    };
     if (out.roots.len != 0) {
         if (out.test_mode) return error.ConflictingRoots;
         for (out.roots, 0..) |request, i| {
@@ -1124,6 +1140,7 @@ pub fn fromDatabase(a: A, db: *DB, root: *const names.Crate, workers: ?*work.Wor
             try queue.seed(exported);
         }
     }
+    if (measurement) |m| return queue.measure(m.backing, m.coverage, workers);
     try queue.finish(workers);
     if (wrap) {
         var b = try ssa.SsaBuilder.init(a, "", &.{ .u64, .u64 }, .u64);

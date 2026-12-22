@@ -59,6 +59,7 @@ test {
     _ = items;
 }
 pub const session = @import("session.zig");
+pub const check = @import("check.zig");
 pub const compile = @import("compile.zig");
 test {
     _ = session;

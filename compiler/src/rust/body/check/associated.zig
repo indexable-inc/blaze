@@ -633,11 +633,9 @@ fn constant(c: anytype, def: Def, expected: T) !T {
             return c.ts.make(.{ .ct_unevaluated = .{ .def = def, .args = .no_args } });
         },
         .anon_const => {
-            const place = c.q.row(def).place;
-            const owner = c.q.parent(def) orelse return error.ConstArgumentParent;
-            if (place.buffer != c.q.row(owner).place.buffer) return error.ExpandedConstArgument;
+            // Its owner can be written in another buffer than an argument that a macro expanded to.
             var context: @import("../../items/context.zig").Context = .{};
-            return @import("../../items/lower.zig").constant(c.q, owner, &context, place.node, expected);
+            return @import("../../items/lower.zig").constant(c.q, def, &context, c.q.row(def).place.node, expected);
         },
         else => return error.ExplicitConstArgument,
     }

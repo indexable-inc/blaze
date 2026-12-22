@@ -31,6 +31,7 @@ test "rust.types.solve const trait calls require a const implementation or condi
 test "rust.types.solve a const callable bound asks the signature of the function item" {
     const t = std.testing;
     const check = @import("../solve.zig").check;
+    const gate = "#![feature(const_closures)] ";
     const defs = "#[lang=\"sized\"] trait S{} #[lang=\"tuple_trait\"] trait Tu{} #[lang=\"fn_once\"] const trait O<A:Tu>{#[lang=\"fn_once_output\"] type Output;} " ++
         "const trait A{fn n(self)->u8;} struct V; struct N(u8); struct P; impl const A for V{fn n(self)->u8{1}} impl A for P{fn n(self)->u8{1}}" ++
         "const fn need<X:Tu,F:const O<X,Output=R>,R>(_:X,_:F){} const fn c(x:u8)->bool{true} fn r(x:u8)->bool{true} const fn cond<T:[const] A>(x:T)->u8{0} const fn may<X:Tu,F:[const] O<X,Output=R>,R>(_:X,_:F){} ";
@@ -52,12 +53,12 @@ test "rust.types.solve a const callable bound asks the signature of the function
     };
     inline for (cases) |case| {
         errdefer std.debug.print("{s}\n", .{case[0]});
-        try t.expectEqual(case[1], try check("fn f(){" ++ case[0] ++ "} " ++ defs));
+        try t.expectEqual(case[1], try check(gate ++ "fn f(){" ++ case[0] ++ "} " ++ defs));
     }
     // The closure is as const as the bounds it is written under.
-    try t.expectEqual(null, try check("const fn f<T:[const] A>(v:T){may((v,),const |x| x.n())} " ++ defs));
-    try t.expectEqual(.unsatisfied_bound, try check("const fn f<T:[const] A>(v:T){need((v,),const |x| x.n())} " ++ defs));
-    try t.expectEqual(.not_const, try check("const fn f<T:A>(v:T){may((v,),const |x| x.n())} " ++ defs));
+    try t.expectEqual(null, try check(gate ++ "const fn f<T:[const] A>(v:T){may((v,),const |x| x.n())} " ++ defs));
+    try t.expectEqual(.unsatisfied_bound, try check(gate ++ "const fn f<T:[const] A>(v:T){need((v,),const |x| x.n())} " ++ defs));
+    try t.expectEqual(.not_const, try check(gate ++ "const fn f<T:A>(v:T){may((v,),const |x| x.n())} " ++ defs));
 }
 
 test "rust.types.solve compare associated types on both sides of a bound" {

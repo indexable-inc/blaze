@@ -325,6 +325,7 @@ fn emit(comptime fused: bool, comptime ipra: bool, allocator: Allocator, module:
     for (pointers, module.data_pointers.items) |*to, from| to.* = .{ .at = from.at, .target = switch (from.target) {
         .rodata => |offset| .{ .image = @intCast(rodata_base_byte + offset) },
         .global => |offset| .{ .global = offset },
+        .function => |id| .{ .image = if (id < out.fn_byte_offsets.items.len) out.fn_byte_offsets.items[id] else return error.InvalidFunctionReference },
     } };
     if (module.rodata.items.len > 0) {
         const pad_words = (module.rodata.items.len + 3) / 4;

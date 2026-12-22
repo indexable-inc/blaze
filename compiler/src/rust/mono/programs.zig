@@ -1,6 +1,6 @@
 //! Programs over the real library, smallest first. The run rung builds each
 //! with the pinned sources and with rustc and compares every output.
-const Program = struct { name: []const u8, body: []const u8 };
+pub const Program = struct { name: []const u8, body: []const u8 };
 
 /// Programs that call a published crate. Its code is not ours, so both
 /// executables run confined, print what they find and exit with zero. Printing
@@ -38,6 +38,8 @@ pub const packaged = [_]Packaged{
 
 /// Std is linked, but only what `main` reaches becomes code.
 pub const head = "#![no_main]\n#![feature(specialization, core_intrinsics, f16, f128)]\n#![allow(incomplete_features, internal_features)]\n#[unsafe(no_mangle)] pub extern \"C\" fn main(count: i32, _: *const *const u8) -> i32 { run() ^ (count - 1) }\n";
+/// The whole program as a person writes it: std's own start and `println!`.
+pub const hello = "fn main() { println!(\"hello\"); }\n";
 pub const all = [_]Program{
     .{ .name = "unwrap_or", .body = "fn get(x: Option<i32>) -> i32 { x.unwrap_or(3) } fn run() -> i32 { get(Some(40)) - get(None) }" },
     .{ .name = "wrapping", .body = "fn run() -> i32 { (u32::MAX.wrapping_add(8).wrapping_mul(3) ^ 5u32.wrapping_sub(6)) as i32 & 127 }" },
@@ -54,6 +56,20 @@ pub const all = [_]Program{
     \\}
     \\fn run() -> i32 {
     \\    (Of::<u32, 5>(1).both::<u8>() ^ Of::<u8, 2>(1).both::<u64>() << 1) as i32 & 127
+    \\}
+    },
+    .{ .name = "nested_const_fn", .body =
+    \\struct Of<T>(T);
+    \\impl<T> Of<T> {
+    \\    fn split<U>(&self) -> usize {
+    \\        const fn gcd(a: usize, b: usize) -> usize { if b == 0 { a } else { gcd(b, a % b) } }
+    \\        let gcd: usize = const { gcd(size_of::<T>(), size_of::<U>()) };
+    \\        gcd
+    \\    }
+    \\}
+    \\fn run() -> i32 {
+    \\    let (a, b, c) = unsafe { [1u8; 40].align_to::<u64>() };
+    \\    (Of([0u32; 3]).split::<u64>() * 3 ^ a.len() + b.len() * 8 + c.len()) as i32
     \\}
     },
     .{ .name = "checked", .body = "fn get(x: Option<u32>) -> i32 { match x { Some(v) => v as i32, None => 50 } } fn run() -> i32 { get(7u32.checked_add(8)) + get(u32::MAX.checked_add(1)) }" },

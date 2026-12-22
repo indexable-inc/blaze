@@ -396,6 +396,13 @@ fn checkData(q: anytype, d: Def) Error!void {
 pub fn wellFormed(q: anytype, d: Def) Error!void {
     switch (q.kind(d)) {
         .impl => try checkImpl(q, d),
+        .assoc_fn => {
+            const n = q.node(d);
+            if (n == .item_fn and n.item_fn.flags.is_const) {
+                const owner = q.parent(d).?;
+                if (q.kind(owner) != .impl or (try q.impl(owner)).trait != null) return q.fail(d, "E0379");
+            }
+        },
         .struct_, .union_, .enum_ => {
             try checkData(q, d);
             // Every later question about a type without a size could run forever.
