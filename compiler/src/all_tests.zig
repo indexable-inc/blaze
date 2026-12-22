@@ -93,6 +93,7 @@ comptime {
     _ = @import("ladder/render.zig");
     _ = @import("ladder/rows.zig");
     _ = @import("ladder/score.zig");
+    _ = @import("ladder/script_queue.zig");
     _ = @import("ladder/slow.zig");
     _ = @import("ladder/steady.zig");
     _ = @import("ladder/system.zig");
