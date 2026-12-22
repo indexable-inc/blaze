@@ -47,7 +47,7 @@ pub const Macros = struct {
     /// Holds one record per answer. The owner closes it.
     records: Dir,
     /// Null while nothing compiled it.
-    program: *const fn (*const Macros, A, Digest) anyerror!?S,
+    program: *const fn (*const Macros, A, Digest, []const macros.Macro) anyerror!?S,
     /// By unit: the identity of each macro crate. Null where it waits for a build script.
     ids: []const ?Digest,
     /// For `ofStore`.
@@ -67,8 +67,11 @@ pub const Macros = struct {
         return .{ .io = store.io, .home = store.home, .worker = try store.tool(a, "worker"), .library = try store.tool(a, "macros"), .tools = try store.expanding(a), .records = records, .program = ofStore, .ids = keys, .store = store };
     }
 
-    fn ofStore(m: *const Macros, a: A, id: Digest) anyerror!?S {
-        return m.store.?.macrosOf(a, id);
+    fn ofStore(m: *const Macros, a: A, id: Digest, list: []const macros.Macro) anyerror!?S {
+        const file = try m.store.?.macrosOf(a, id) orelse return null;
+        // A macro is asked for by its number, so with another list it would be another macro.
+        const text = Dir.cwd().readFileAlloc(m.io, try join(a, &.{ std.fs.path.dirname(file).?, "main.rs" }), a, .limited(16 << 20)) catch |err| return if (err == error.FileNotFound) error.MacroProgramWithoutSource else err;
+        return if (std.mem.eql(u8, text, try macros.source(a, list))) file else error.MacroProgramOutOfDate;
     }
 
     /// For unit `index`, with `env` as its build script left it. What `index`
@@ -125,7 +128,7 @@ const Caller = struct {
             for (self.units[i].dependencies) |dep| seen[dep.unit] = true;
         } else return error.MacroCrateNotPlanned;
         const id = self.macros.ids[unit] orelse return error.MacroCrateWaitsForBuildScript;
-        const program = try self.macros.program(self.macros, c.a, id) orelse return error.MacroProgramNotCompiled;
+        const program = try self.macros.program(self.macros, c.a, id, try macros.listed(a, c.home(macro))) orelse return error.MacroProgramNotCompiled;
         const found: Home = .{ .id = id, .program = program, .list = try macros.registered(c.a, c.home(macro)) };
         try self.homes.put(c.a, macro.owner(), found);
         return found;
@@ -518,7 +521,7 @@ const Fixture = struct {
     fn unit(name: S, dir: S, kind: @FieldType(@FieldType(Unit, "target"), "kind"), dependencies: @FieldType(Unit, "dependencies")) Unit {
         return .{ .package = .{ .dir = dir, .name = name, .version = "1.0.0" }, .target = .{ .kind = kind, .name = name, .path = "lib.rs" }, .root = "", .crate_name = name, .edition = .rust2021, .features = &.{}, .cfgs = &.{}, .env = &.{}, .run_env = &.{}, .dependencies = dependencies, .build_script = null, .host = true, .harness = false };
     }
-    fn program(m: *const Macros, a: A, _: Digest) anyerror!?S {
+    fn program(m: *const Macros, a: A, _: Digest, _: []const macros.Macro) anyerror!?S {
         if (std.mem.eql(u8, m.library, "/none/library")) return null;
         return try join(a, &.{ std.fs.path.dirname(m.library).?, "macro_program" });
     }

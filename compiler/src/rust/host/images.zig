@@ -125,15 +125,10 @@ pub const Store = struct {
         return if (try exists(self.io, try self.program(a, id, native))) native else null;
     }
 
-    /// The program that runs the macros of the crate with this identity: ours, else one that the older compiler left.
+    /// The program that runs the macros of the crate with this identity.
     pub fn macrosOf(self: Store, a: A, crate: Digest) !?S {
-        const id = macroProgram(crate);
-        if (self.native) |digest| {
-            const ours = try self.program(a, id, .{ .native = digest });
-            if (try exists(self.io, ours)) return ours;
-        }
-        const older = try self.program(a, id, .older);
-        return if (try exists(self.io, older)) older else null;
+        const file = try self.program(a, macroProgram(crate), .{ .native = self.native orelse return null });
+        return if (try exists(self.io, file)) file else null;
     }
 
     /// Names the two files that run a macro. The shim is not one of them.
@@ -289,13 +284,6 @@ pub const Builder = struct {
         return result;
     }
 
-    /// The macros of a macro crate, as the flags of its own script leave them.
-    pub fn defines(a: A, io: std.Io, units: []const Unit, index: usize, outputs: []const ?host.Output) ![]const macros.Macro {
-        const unit = units[index];
-        const script = unit.build_script orelse return macros.defined(a, io, unit);
-        return macros.defined(a, io, try (outputs[script] orelse return error.MissingBuildScriptOutput).apply(a, unit));
-    }
-
     /// Takes a program that our own back end made at `path`, on the same volume.
     /// Readers use it once `store.native` is its digest and `Store.commit` ran.
     pub fn adopt(self: *const Builder, a: A, id: Digest, native: Digest, path: S) !void {
@@ -390,15 +378,12 @@ test "rust.host two compilers never share a program or an output directory" {
     try t.expectEqualDeep(Compiler{ .native = native }, try store.compiled(a, id));
     try tmp.dir.writeFile(t.io, .{ .sub_path = try join(a, &.{ try hex(a, id), "program" }), .data = "older" });
     try t.expectEqualDeep(@as(Compiler, .older), try store.compiled(a, id));
-    // A macro crate prefers ours.
     const runs = macroProgram(id);
     try t.expectEqual(null, try store.macrosOf(a, id));
     try tmp.dir.createDirPath(t.io, try hex(a, runs));
-    for ([_]Compiler{ .older, .{ .native = native } }) |by| {
-        const file = try store.program(a, runs, by);
-        try Dir.cwd().writeFile(t.io, .{ .sub_path = file, .data = "" });
-        try t.expectEqualStrings(file, (try store.macrosOf(a, id)).?);
-    }
+    const file = try store.program(a, runs, .{ .native = native });
+    try Dir.cwd().writeFile(t.io, .{ .sub_path = file, .data = "" });
+    try t.expectEqualStrings(file, (try store.macrosOf(a, id)).?);
     try tmp.dir.createDirPath(t.io, "script");
     try tmp.dir.writeFile(t.io, .{ .sub_path = "script/build.rs", .data = "fn main() {}" });
     const dir = try join(a, &.{ home, "script" });
