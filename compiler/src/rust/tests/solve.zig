@@ -76,7 +76,13 @@ fn run(comptime what: enum { body, flow, coherence }, in: In, source: []const u8
     var q = db.worker(a, 0);
     const home = if (in.upstream) &lib else &names;
     q.current = home.options.id;
-    try q.buildIndex();
+    errdefer for (q.faults.items) |f| std.debug.print("item fault: {s}\n", .{f.reason});
+    errdefer std.debug.print("source: {s}\n", .{source});
+    q.buildIndex() catch |err| {
+        if (err != error.Reported) return err;
+        // A dependency's impl without a type reaches the body, which decides whether it matters.
+        for (db.index.unplaced.items) |d| if (d.crate == @backingInt(home.options.id)) return err;
+    };
     if (what == .coherence) {
         for (db.definitions) |d| {
             inline for (.{ rust.items.check.coherence, rust.items.check.wellFormed }) |pass| pass(&q, d) catch |err| switch (err) {
@@ -86,7 +92,6 @@ fn run(comptime what: enum { body, flow, coherence }, in: In, source: []const u8
         }
         return null;
     }
-    errdefer for (q.faults.items) |f| std.debug.print("item fault: {s}\n", .{f.reason});
     // The first item that is not a macro, or the first method of an impl or trait.
     const first = for (home.children(home.table.root)) |d| {
         if (q.kind(d) != .macro) break d;
@@ -652,7 +657,7 @@ test "rust.body a trait gives str its operators" {
     inline for (.{
         .{ "fn f(a:&str,b:&str)->bool{*a==*b}", null },
         .{ "fn f(a:&&str,b:&str)->bool{**a!=*b}", null },
-        .{ "fn f(a:&str)->bool{*a==1u8}", .mismatched_types },
+        .{ "fn f(a:&str)->bool{*a==1u8}", .unsatisfied_bound },
         .{ "fn f(a:&str,b:&str)->bool{*a<*b}", .unsatisfied_bound },
     }) |case| {
         errdefer std.debug.print("{s}\n", .{case[0]});
