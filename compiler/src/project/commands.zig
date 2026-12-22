@@ -73,7 +73,8 @@ fn load(a: A, io: Io, shared: ?*const Library, given: S, target: Target, workers
     if (scripts) |*s| if (target == Target.host) {
         s.making.library = shared orelse lib;
     };
-    var p = try project.Package.open(a, shared orelse lib, &cache, if (scripts) |*s| .{ .made = s } else null, .{ .dir = dir, .file = file, .goal = .targets, .graph = options, .pool = workers });
+    var p = try project.Package.open(a, shared orelse lib, &cache, if (scripts) |*s| .{ .made = s } else null, .{ .dir = dir, .backing = backing, .file = file, .goal = .targets, .graph = options, .pool = workers });
+    errdefer p.release();
     const db = try a.create(session.Database);
     db.* = try p.front.queries(@intCast(workers.threadCount()));
     const built = now();
@@ -464,7 +465,8 @@ test "rust.check a crate is checked again when it, a file it includes or a depen
         try tmp.dir.writeFile(t.io, .{ .sub_path = "dep/src/lib.rs", .data = case[0] });
         try tmp.dir.writeFile(t.io, .{ .sub_path = "app/src/main.rs", .data = case[1] });
         var cache = try project.registry(a, t.io);
-        var p = try project.Package.open(a, null, &cache, null, .{ .dir = try std.fs.path.join(a, &.{ root, "app" }), .goal = .targets, .pool = lease.pool });
+        var p = try project.Package.open(a, null, &cache, null, .{ .dir = try std.fs.path.join(a, &.{ root, "app" }), .backing = std.testing.allocator, .goal = .targets, .pool = lease.pool });
+        defer p.release();
         var db = try p.front.queries(@intCast(lease.pool.threadCount()));
         // The third field stands for another compiler or library.
         const place: @import("library_image.zig").Place = .{ .io = t.io, .home = root, .key = @splat(case[2]) };

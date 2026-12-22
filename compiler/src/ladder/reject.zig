@@ -287,7 +287,8 @@ const Checker = struct {
     /// Every fault of one program. Later stages do not run over names that did not resolve.
     fn check(c: *Checker, library: *const Library, case: Case) !void {
         const a = c.a;
-        var front = try library.program(a);
+        var front = try library.program(a, std.heap.smp_allocator);
+        defer front.lane.deinit();
         const root = front.add(.{
             .symbols = front.symbols,
             .id = @fromBackingInt(@as(u32, @intCast(front.crates.items.len))),

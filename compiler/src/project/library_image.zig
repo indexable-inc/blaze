@@ -220,7 +220,8 @@ test "rust.mono an image of the library gives later sessions the same programs" 
                 break :cold l;
             };
             defer l.close();
-            var front = try l.program(mem);
+            var front = try l.program(mem, std.testing.allocator);
+            defer front.lane.deinit();
             var product: mono.Product = .{ .target = @import("../codegen/executable.zig").Target.aarch64_macos.convention() };
             errdefer std.debug.print("{s}: {?s}\n", .{ program, product.fault });
             const text = try std.mem.concat(mem, u8, &.{ "#![feature(no_core)] #![no_core] #![no_main] #[unsafe(no_mangle)] pub extern \"C\" fn main() -> i32 { ", program, " }" });

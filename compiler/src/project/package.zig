@@ -19,6 +19,8 @@ pub const Unit = graph.Unit;
 
 pub const Options = struct {
     dir: S,
+    /// For what is needed only while a crate is built. It takes back what is freed.
+    backing: A,
     /// One program without a manifest: a file in `dir`.
     file: ?S = null,
     /// Where sources may lie. Without any, in the packages of the plan and in `dir`.
@@ -91,7 +93,9 @@ pub const Package = struct {
                 try roots.appendSlice(a, try c.roots(a));
             },
         };
-        var front = if (lib) |l| try l.program(a) else try session.Session.init(a, &.{});
+        var front = if (lib) |l| try l.program(a, o.backing) else try session.Session.init(a, &.{});
+        if (lib == null) front.lane = .init(o.backing);
+        errdefer front.lane.deinit();
         const keys = try plan.keys(a);
         var whole = std.hash.Wyhash.init(0);
         for (main) |i| whole.update(&keys[i]);
@@ -99,6 +103,11 @@ pub const Package = struct {
         if (o.unless != 0 and inputs == o.unless) return error.Unchanged;
         if (o.held) |held| try held.shared.build(&plan, keys, &front, .{ .io = cache.io, .roots = roots.items }, held) else _ = try files.build(&plan, &front, .{ .io = cache.io, .roots = roots.items }, o.pool);
         return .{ .plan = plan, .front = front, .roots = main, .graph_ns = planned, .graph_instructions = instructions, .inputs = inputs, .keys = keys };
+    }
+
+    /// Gives back what `Options.backing` holds. The crates stay.
+    pub fn release(p: *Package) void {
+        p.front.lane.release();
     }
 
     /// The system libraries that are not here, for `roots`.
