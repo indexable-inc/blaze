@@ -10,6 +10,7 @@ const fold = @import("../../types/fold.zig");
 const eq = @import("../../types/relate.zig").eq;
 const solver = @import("../../types/solve/root.zig");
 const outlives = @import("../../types/outlives.zig");
+const evidence = @import("../../types/solve/bounds.zig");
 const scope = @import("scope.zig");
 const given = @import("given.zig");
 const T = ty.Term;
@@ -77,13 +78,19 @@ fn staticSupers(c: anytype, list: *std.ArrayList(ty.Arg)) !void {
     for (list.items[0..direct]) |fact| try work.append(c.a, fact.term());
     while (work.pop()) |fact| {
         const k = c.ts.get(fact);
-        if (k != .is_trait or k.is_trait.regions != 0 or k.is_trait.polarity != .positive) continue;
+        if (k != .is_trait or k.is_trait.polarity != .positive) continue;
         if ((try seen.getOrPut(c.a, fact)).found_existing) continue;
         if (seen.count() > 1024) return error.BoundOverflow;
         for (try c.q.superPredicates(k.is_trait.trait)) |sup| switch (c.ts.get(sup)) {
-            .outlives_ty => |p| if (p.regions == 0 and p.region == T.re_static)
-                try list.append(c.a, .of(.ty, try c.ts.make(.{ .outlives_ty = .{ .regions = 0, .ty = try fold.eraseFree(c.ts, try fold.subst(c.ts, p.ty, k.is_trait.args)), .region = .re_static } }))),
-            .is_trait => try work.append(c.a, try fold.eraseFree(c.ts, try fold.subst(c.ts, sup, k.is_trait.args))),
+            .outlives_ty => |p| if (p.regions == 0) {
+                const subject = try fold.subst(c.ts, p.ty, k.is_trait.args);
+                if (c.ts.flags(subject).outer != 0) continue;
+                // What outlives a lifetime that a binder leaves open outlives all of them.
+                const region = try fold.subst(c.ts, p.region, k.is_trait.args);
+                if (region == T.re_static or c.ts.tag(region) == .re_bound)
+                    try list.append(c.a, .of(.ty, try c.ts.make(.{ .outlives_ty = .{ .regions = 0, .ty = try fold.eraseFree(c.ts, subject), .region = .re_static } })));
+            },
+            .is_trait => try work.append(c.a, try fold.eraseFree(c.ts, try evidence.implied(c.ts, k.is_trait, sup))),
             else => {},
         };
     }
@@ -543,6 +550,19 @@ fn arguments(c: anytype, e: Expr, args: hir.Range(Expr), sig: T, receiver: bool,
 }
 
 fn argument(c: anytype, a: Expr, param: T, hint: T) !void {
+    try passArgument(c, a, param, hint);
+    // `f(self, self.len())`: a reference lent again to a parameter is not used before the call is made.
+    if (comptime @hasField(@TypeOf(c.*), "changes")) {
+        if (c.changes.items.len == 0) return;
+        const last = &c.changes.items[c.changes.items.len - 1];
+        if (last.expr == a) switch (last.adjustment.kind) {
+            .borrow => |*b| b.two_phase = b.mutability == .mut,
+            else => {},
+        };
+    }
+}
+
+fn passArgument(c: anytype, a: Expr, param: T, hint: T) !void {
     if (comptime @hasDecl(@TypeOf(c.*), "hinted")) {
         const formal = try c.table.resolve(param);
         // A bare variable expects nothing, and would hide the goals on `formal`.
