@@ -426,3 +426,29 @@ test "rust.items compare abstract projections through a supertrait impl" {
         if (q.kind(d) == .impl) try items.check.wellFormed(&q, d);
     }
 }
+
+test "rust.items predicate specialization requires strict implication" {
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    for ([_][]const u8{ "B", "A" }, 0..) |bound, i| {
+        var db = try database(a, try std.mem.concat(a, u8, &.{
+            "#[lang=\"sized\"] trait S {} trait A {} trait B:A {} trait C { fn f(); fn g(); } ",
+            "struct W<T>(T); impl<T:A> C for W<T> { default fn f() {} fn g() {} } ",
+            "impl<U:",
+            bound,
+            "> C for W<U> { fn f() {} }",
+        }));
+        var q = db.worker(a, 0);
+        errdefer for (q.faults.items) |f| std.debug.print("{s}\n", .{f.reason});
+        try q.buildIndex();
+        var child = db.crates[0].first(.impl);
+        for (db.definitions) |d| {
+            if (q.kind(d) == .impl) child = d;
+        }
+        if (i == 0) {
+            try items.check.coherence(&q, child);
+            try items.check.wellFormed(&q, child);
+        } else try t.expectError(error.Reported, items.check.coherence(&q, child));
+    }
+}

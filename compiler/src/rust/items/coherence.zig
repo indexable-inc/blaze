@@ -202,9 +202,7 @@ pub fn coherence(q: anytype, d: Def) Error!void {
             const j = try q.impl(other);
             const opposite = j.trait.?.polarity != tr.polarity;
             if (!opposite and flags.marker) continue;
-            if (!(overlaps(q, d, other) catch |err| return propagate(q, d, err))) continue;
-            if (opposite) return q.fail(d, "E0751");
-            if (i.has_defaults or j.has_defaults) {
+            if (!opposite and (i.has_defaults or j.has_defaults)) {
                 if (j.has_defaults and (specializes(q, d, other) catch |err| return propagate(q, d, err))) {
                     try overrides(q, i, other, j);
                     continue;
@@ -213,8 +211,10 @@ pub fn coherence(q: anytype, d: Def) Error!void {
                     try overrides(q, j, d, i);
                     continue;
                 }
-                return q.fail(d, "impl specialization");
             }
+            if (!(overlaps(q, d, other) catch |err| return propagate(q, d, err))) continue;
+            if (opposite) return q.fail(d, "E0751");
+            if (i.has_defaults or j.has_defaults) return q.fail(d, "impl specialization");
             return q.fail(d, "E0119");
         }
     } else {
@@ -241,6 +241,14 @@ fn specializes(q: anytype, child: Def, parent: Def) !bool {
     if (concrete.polarity != .positive or general.polarity != .positive) return false;
     if (!q.types.flags(general.args).has_param) return false;
     if (q.types.flags(general.args).has_alias or q.types.flags(concrete.args).has_alias) return false;
+    return try implies(q, child, parent) == .yes and try implies(q, parent, child) == .no;
+}
+
+const Implication = enum { yes, no, unknown };
+
+fn implies(q: anytype, child: Def, parent: Def) !Implication {
+    const concrete = (try q.impl(child)).trait.?;
+    const general = (try q.impl(parent)).trait.?;
     var local: ty.Types.Local = undefined;
     const a = q.query_scratch orelse q.types.allocator();
     try local.init(a);
@@ -248,19 +256,16 @@ fn specializes(q: anytype, child: Def, parent: Def) !bool {
     const ts: ty.Types = .{ .global = q.types.global, .local = &local };
     var table: types.infer.Table = .init(a, ts);
     defer table.deinit();
-    // Equal shapes may still specialize by predicates alone. Leave that
-    // case open until implication can be checked in both directions.
-    {
-        const snap = table.snapshot();
-        defer table.rollback(snap);
-        const reverse = try types.fold.subst(ts, concrete.args, try instantiate(q, child, &table));
-        if (try types.relate.eq(&table, try types.fold.eraseFree(ts, reverse), try types.fold.eraseFree(ts, general.args))) return false;
-    }
     const vars = try instantiate(q, parent, &table);
     const pattern = try types.fold.subst(ts, general.args, vars);
-    if (!try types.relate.eq(&table, pattern, concrete.args)) return false;
+    if (!try types.relate.eq(&table, pattern, concrete.args)) {
+        if (ts.flags(pattern).has_region or ts.flags(concrete.args).has_region) {
+            if (try types.relate.eq(&table, try types.fold.eraseFree(ts, pattern), try types.fold.eraseFree(ts, concrete.args))) return .unknown;
+        }
+        return .no;
+    }
     const args = try table.resolve(vars);
-    if (ts.flags(args).has_infer) return false;
+    if (ts.flags(args).has_infer) return .unknown;
     const facts = try q.predicates(child);
     const env = try a.alloc(ty.Arg, facts.len);
     defer a.free(env);
@@ -270,11 +275,15 @@ fn specializes(q: anytype, child: Def, parent: Def) !bool {
     for (try q.predicates(parent)) |bound| {
         const goal = try types.fold.subst(ts, bound, args);
         switch (ts.tag(goal)) {
-            .outlives_region, .outlives_ty => if (std.mem.indexOfScalar(ty.Term, facts, goal) == null) return false,
-            else => if ((try solver.prove(goal)).status != .yes) return false,
+            .outlives_region, .outlives_ty => if (std.mem.indexOfScalar(ty.Term, facts, goal) == null) return .unknown,
+            else => switch ((try solver.prove(goal)).status) {
+                .yes => {},
+                .no => return .no,
+                .ambiguous, .overflow => return .unknown,
+            },
         }
     }
-    return true;
+    return .yes;
 }
 
 fn overrides(q: anytype, child: *const query.Impl, parent: Def, general: *const query.Impl) Error!void {
