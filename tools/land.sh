@@ -1,9 +1,10 @@
 #!/usr/bin/env bash
 # Land the current branch on main: merge main in, gate, push, pull request, squash merge.
 # Usage: tools/land.sh "Title" BODY.md     (from a clean checkout, on a branch)
+# LAND=merge keeps the commits, for a branch whose author goes on working on it.
 # Stops at the first failure and leaves the branch with main merged in.
 set -euo pipefail
-[ $# -eq 2 ] && [ -s "$2" ] || { sed -n '2,4p' "$0" >&2; exit 2; }
+[ $# -eq 2 ] && [ -s "$2" ] || { sed -n '2,5p' "$0" >&2; exit 2; }
 title=$1
 body=$(cat "$2")
 cd "$(git rev-parse --show-toplevel)"
@@ -33,6 +34,6 @@ retry git push -q -u origin "$branch"
 gh pr view "$branch" --json url --jq .url 2>/dev/null ||
     gh pr create --head "$branch" --base main --title "$title" --body "$body"
 gh pr edit "$branch" --title "$title" --body "$body" > /dev/null
-gh pr merge "$branch" --squash --admin --subject "$title"
+gh pr merge "$branch" "--${LAND:-squash}" --admin --subject "$title"
 [ "$(gh pr view "$branch" --json state --jq .state)" = MERGED ]
 echo "land: merged"

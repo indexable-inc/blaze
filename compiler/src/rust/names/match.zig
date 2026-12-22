@@ -1,0 +1,439 @@
+//! Thompson machine for a single matcher arm. Literal transitions can coexist.
+//! Parsing a nonterminal commits immediately, even if a later token would
+//! disambiguate it. Only the winning event chain becomes a capture table.
+const std = @import("std");
+const tt = @import("tt.zig");
+const ids = @import("../ids.zig");
+const entry = @import("../syntax/entry.zig");
+const tokens = @import("../syntax/tokens.zig");
+const Tag = tokens.Tag;
+const View = tt.View;
+const Symbol = ids.Symbol;
+const A = std.mem.Allocator;
+const Map = std.AutoHashMapUnmanaged;
+pub const Parser = *const fn (A, *const tokens.Tokens, entry.Entry, u32) A.Error!entry.Parsed;
+pub const Fragment = enum { ident, tt, lifetime, expr, expr_2021, ty, pat, pat_param, stmt, block, path, meta, vis, literal, item };
+const Capture = struct { start: u32, end: u32, kind: Fragment };
+pub const Value = union(enum) { fragment: Capture, count: u32 };
+
+const Key = struct { parent: u32, group: u32 };
+const Index = struct { key: Key, index: u32 };
+const Binding = struct { parent: u32, name: Symbol };
+
+pub const Captures = struct {
+    paths: Map(Symbol, []const u32) = .empty,
+    counts: Map(Key, u32) = .empty,
+    iterations: Map(Index, u32) = .empty,
+    values: Map(Binding, Capture) = .empty,
+
+    pub fn depth(self: Captures, name: Symbol) ?u32 {
+        return @intCast((self.paths.get(name) orelse return null).len);
+    }
+
+    pub fn get(self: Captures, name: Symbol, indices: []const u32) ?Value {
+        const path = self.paths.get(name) orelse return null;
+        var parent: u32 = 0;
+        for (path, 0..) |group, i| {
+            const key: Key = .{ .parent = parent, .group = group };
+            if (i == indices.len) return .{ .count = self.counts.get(key) orelse 0 };
+            parent = self.iterations.get(.{ .key = key, .index = indices[i] }) orelse return null;
+        }
+        return .{ .fragment = self.values.get(.{ .parent = parent, .name = name }) orelse return null };
+    }
+
+    fn replay(self: *Captures, a: A, code: []const Op, events: []Event, end: u32) !void {
+        var i = end;
+        var next: u32 = 0;
+        while (i != 0) {
+            const at = &events[i - 1].prev;
+            const prev = at.*;
+            at.* = next;
+            next = i;
+            i = prev;
+        }
+        var stack: [max_depth]u32 = undefined;
+        var n: usize = 0;
+        var parent: u32 = 0;
+        while (next != 0) {
+            const e = events[next - 1];
+            switch (code[e.pc]) {
+                .enter => {
+                    const key: Key = .{ .parent = parent, .group = e.pc };
+                    const count = try self.counts.getOrPut(a, key);
+                    if (!count.found_existing) count.value_ptr.* = 0;
+                    try self.iterations.put(a, .{ .key = key, .index = count.value_ptr.* }, next);
+                    count.value_ptr.* += 1;
+                    stack[n] = parent;
+                    n += 1;
+                    parent = next;
+                },
+                .exit => {
+                    n -= 1;
+                    parent = stack[n];
+                },
+                .capture => |c| try self.values.put(a, .{ .parent = parent, .name = c.name }, .{ .start = e.start, .end = e.end, .kind = c.kind }),
+                .literal, .branch, .accept => unreachable,
+            }
+            next = e.prev;
+        }
+    }
+};
+
+const Op = union(enum) {
+    literal: u32,
+    capture: struct { name: Symbol, kind: Fragment, at: u32 },
+    branch: struct { left: u32, right: u32 },
+    enter,
+    exit,
+    accept,
+};
+
+const max_depth = 128;
+const Compile = struct {
+    a: A,
+    pat: View,
+    code: std.ArrayList(Op) = .empty,
+    captures: Captures = .{},
+    groups: [max_depth]u32 = undefined,
+
+    fn pc(self: *Compile) u32 {
+        return @intCast(self.code.items.len);
+    }
+
+    fn emit(self: *Compile, op: Op) !void {
+        if (self.code.items.len >= std.math.maxInt(u32)) return error.MatcherTooLarge;
+        try self.code.append(self.a, op);
+    }
+
+    fn sequence(self: *Compile, first: u32, last: u32, level: usize) error{ OutOfMemory, MatcherTooLarge, InvalidMatcher, EmptyRepetition, DuplicateBinding, UnknownFragment, MatcherTooDeep }!bool {
+        const tags = self.pat.tokens.tags;
+        var nullable = true;
+        var i = first;
+        while (i < last) {
+            if (tags[i] != .dollar) {
+                try self.emit(.{ .literal = i });
+                nullable = false;
+                i += 1;
+                continue;
+            }
+            i += 1;
+            if (i >= last) return error.InvalidMatcher;
+            if (tt.ident(tags[i])) {
+                if (last - i < 3 or tags[i + 1] != .colon or std.mem.eql(u8, self.pat.word(i), "_")) return error.InvalidMatcher;
+                const name: Symbol = try self.pat.symbols.intern(self.pat.word(i));
+                const kind = std.meta.stringToEnum(Fragment, self.pat.word(i + 2)) orelse return error.UnknownFragment;
+                if (self.captures.paths.contains(name)) return error.DuplicateBinding;
+                try self.captures.paths.put(self.a, name, try self.a.dupe(u32, self.groups[0..level]));
+                try self.emit(.{ .capture = .{ .name = name, .kind = kind, .at = i } });
+                i += 3;
+                if (kind != .vis) nullable = false;
+                continue;
+            }
+            if (tags[i] != .l_paren) return error.InvalidMatcher;
+            if (level == max_depth) return error.MatcherTooDeep;
+            const close = self.pat.mate[i];
+            if (close <= i or close >= last - 1) return error.InvalidMatcher;
+            var op = close + 1;
+            const sep = tags[op] != .plus and tags[op] != .star and tags[op] != .question;
+            if (sep) op += 1;
+            if (op >= last) return error.InvalidMatcher;
+            const kleene = tags[op];
+            if (kleene != .plus and kleene != .star and (kleene != .question or sep)) return error.InvalidMatcher;
+            const skip = self.pc();
+            if (kleene != .plus) try self.emit(.accept);
+            const enter = self.pc();
+            self.groups[level] = enter;
+            try self.emit(.enter);
+            const empty = try self.sequence(i + 1, close, level + 1);
+            if (empty and !sep and kleene != .question) return error.EmptyRepetition;
+            if (!empty and kleene == .plus) nullable = false;
+            try self.emit(.exit);
+            if (kleene != .question) {
+                const repeat = self.pc();
+                try self.emit(.accept);
+                if (sep) {
+                    try self.emit(.{ .literal = close + 1 });
+                    try self.emit(.{ .branch = .{ .left = enter, .right = enter } });
+                }
+                self.code.items[repeat] = .{ .branch = .{ .left = if (sep) repeat + 1 else enter, .right = self.pc() } };
+            }
+            if (kleene != .plus) self.code.items[skip] = .{ .branch = .{ .left = enter, .right = self.pc() } };
+            i = op + 1;
+        }
+        return nullable;
+    }
+};
+
+const Event = struct { pc: u32, prev: u32, start: u32, end: u32 };
+const State = struct { pc: u32, history: u32 };
+const States = std.ArrayList(State);
+
+fn record(a: A, events: *std.ArrayList(Event), state: State, start: u32, end: u32) !State {
+    if (events.items.len >= std.math.maxInt(u32)) return error.MatcherTooLarge;
+    try events.append(a, .{ .pc = state.pc, .prev = state.history, .start = start, .end = end });
+    return .{ .pc = state.pc + 1, .history = @intCast(events.items.len) };
+}
+
+pub fn run(a: A, pattern: View, start: u32, end: u32, input: View, first: u32, last: u32, parse: ?Parser) !?Captures {
+    const matcher = try compile(a, pattern, start, end);
+    return matcher.match(a, input, first, last, parse);
+}
+
+pub fn compile(a: A, pattern: View, start: u32, end: u32) !Matcher {
+    if (start > end or end >= pattern.tokens.tags.len) return error.InvalidMatcher;
+    var c: Compile = .{ .a = a, .pat = pattern };
+    _ = try c.sequence(start, end, 0);
+    try c.emit(.accept);
+    try checkFollowers(a, c.code.items, pattern);
+    return .{ .definition = pattern, .instructions = c.code.items, .paths = c.captures.paths };
+}
+
+// Restrictions apply across skipped groups, separator edges and loop backs.
+// Each edge is traversed at most once per distinct restriction.
+const Follow = enum(u3) {
+    expr,
+    pat,
+    pat_param,
+    ty,
+    vis,
+
+    fn allows(self: Follow, op: Op, view: View) bool {
+        switch (op) {
+            .literal => |at| {
+                const tag = view.tokens.tags[at];
+                switch (tag) {
+                    .r_paren, .r_bracket, .r_brace, .comma => return true,
+                    else => {},
+                }
+                return switch (self) {
+                    .expr => tag == .semi or tag == .fat_arrow,
+                    .pat, .pat_param => tag == .fat_arrow or tag == .eq or tag == .kw_if or tag == .kw_in or (self == .pat_param and tag == .pipe),
+                    .ty => switch (tag) {
+                        .fat_arrow, .eq, .pipe, .semi, .colon, .gt, .shr, .l_bracket, .l_brace, .kw_as, .kw_where => true,
+                        else => false,
+                    },
+                    .vis => canStart(.ty, tag, view, at, view.tokens.editionAt(at)) and !(tag == .ident and std.mem.eql(u8, view.word(at), "priv")),
+                };
+            },
+            .capture => |c| return switch (self) {
+                .ty => c.kind == .block,
+                .vis => c.kind == .ident or c.kind == .ty or c.kind == .path,
+                .expr, .pat, .pat_param => false,
+            },
+            .accept => return true,
+            .enter, .exit, .branch => unreachable,
+        }
+    }
+};
+
+fn checkFollowers(a: A, code: []const Op, view: View) !void {
+    var work: std.ArrayList(u32) = .empty;
+    defer work.deinit(a);
+    const seen = try a.alloc(u8, code.len);
+    defer a.free(seen);
+    @memset(seen, 0);
+    for (code, 0..) |op, i| {
+        if (op != .capture) continue;
+        const follow: Follow = switch (op.capture.kind) {
+            .expr, .expr_2021, .stmt => .expr,
+            .pat => if (@backingInt(view.tokens.editionAt(op.capture.at)) < @backingInt(ids.Edition.rust2021)) .pat_param else .pat,
+            .pat_param => .pat_param,
+            .ty, .path => .ty,
+            .vis => .vis,
+            .ident, .tt, .lifetime, .item, .block, .literal, .meta => continue,
+        };
+        const bit = @as(u8, 1) << @backingInt(follow);
+        try work.append(a, @intCast(i + 1));
+        while (work.pop()) |pc| {
+            if (seen[pc] & bit != 0) continue;
+            seen[pc] |= bit;
+            switch (code[pc]) {
+                .enter, .exit => try work.append(a, pc + 1),
+                .branch => |b| {
+                    try work.append(a, b.left);
+                    if (b.left != b.right) try work.append(a, b.right);
+                },
+                .accept, .literal, .capture => if (!follow.allows(code[pc], view)) return error.InvalidFragmentFollower,
+            }
+        }
+    }
+}
+
+pub const Matcher = struct {
+    definition: View,
+    instructions: []const Op,
+    paths: Map(Symbol, []const u32),
+
+    /// Pattern storage outlives all captures. Histories live in the call arena.
+    pub fn match(self: Matcher, a: A, input: View, first: u32, last: u32, parse: ?Parser) !?Captures {
+        if (first > last or last >= input.tokens.tags.len) return error.InvalidMatcher;
+        const pattern = self.definition;
+        const code = self.instructions;
+        var events: std.ArrayList(Event) = .empty;
+        var ready: States = .empty;
+        var next: States = .empty;
+        try ready.append(a, .{ .pc = 0, .history = 0 });
+        // Two visits suffice to prove ambiguity. Keep both until they fail or accept.
+        const visited = try a.alloc(u8, code.len);
+        @memset(visited, 0);
+        var at = first;
+        while (ready.items.len != 0) {
+            var fragment: ?State = null;
+            var done: ?State = null;
+            var i: usize = 0;
+            while (i < ready.items.len) : (i += 1) {
+                const state = ready.items[i];
+                const pc = state.pc;
+                if (visited[pc] == 2) continue;
+                visited[pc] += 1;
+                switch (code[pc]) {
+                    .enter, .exit => try ready.append(a, try record(a, &events, state, at, at)),
+                    .branch => |b| {
+                        try ready.append(a, .{ .pc = b.left, .history = state.history });
+                        if (b.left != b.right) try ready.append(a, .{ .pc = b.right, .history = state.history });
+                    },
+                    .literal => |tok| {
+                        if (at < last and pattern.tokens.tags[tok] == input.tokens.tags[at] and pattern.tokens.text[tok] == input.tokens.text[at]) {
+                            try next.append(a, .{ .pc = pc + 1, .history = state.history });
+                        }
+                    },
+                    .capture => |cap| {
+                        const tag = if (at < last) input.tokens.tags[at] else Tag.eof;
+                        if (canStart(cap.kind, tag, input, at, pattern.tokens.editionAt(cap.at))) {
+                            if (fragment != null) return error.Ambiguous;
+                            fragment = state;
+                        }
+                    },
+                    .accept => if (at == last) {
+                        if (done != null) return error.Ambiguous;
+                        done = state;
+                    },
+                }
+            }
+            for (ready.items) |s| visited[s.pc] = 0;
+            if (fragment) |state| {
+                if (next.items.len != 0 or done != null) return error.Ambiguous;
+                const cap = code[state.pc].capture;
+                const finish = try consume(a, cap.kind, pattern.tokens.editionAt(cap.at), input, at, last, parse) orelse return null;
+                try next.append(a, try record(a, &events, state, at, finish));
+                at = finish;
+            } else if (done) |state| {
+                var captures: Captures = .{ .paths = self.paths };
+                try captures.replay(a, code, events.items, state.history);
+                return captures;
+            } else if (at == last) return null else at += 1;
+            ready.clearRetainingCapacity();
+            std.mem.swap(States, &ready, &next);
+        }
+        return null;
+    }
+};
+
+fn isLiteral(t: Tag) bool {
+    return (@backingInt(t) >= @backingInt(Tag.int_lit) and @backingInt(t) <= @backingInt(Tag.raw_c_str_lit)) or t == .kw_true or t == .kw_false;
+}
+
+fn canStart(kind: Fragment, t: Tag, input: View, at: u32, edition: ids.Edition) bool {
+    if (t == .eof) return kind == .vis;
+    if (t == .open_none) return switch (kind) {
+        .tt, .expr, .expr_2021, .ty, .pat, .pat_param, .stmt, .item, .block, .path, .meta, .literal => true,
+        else => false,
+    };
+    if (t == .close_none or t == .r_paren or t == .r_brace or t == .r_bracket) return false;
+    const ident = tt.ident(t);
+    const path = ident or t == .colon_colon;
+    const ty = path or switch (t) {
+        .l_paren, .l_bracket, .bang, .star, .amp, .amp_amp, .lt, .shl, .question => true,
+        else => false,
+    };
+    return switch (kind) {
+        .tt => true,
+        .ident => ident and !std.mem.eql(u8, input.word(at), "_"),
+        .lifetime => t == .lifetime,
+        .block => t == .l_brace,
+        .path, .meta => path,
+        .vis => t == .comma or ty,
+        .ty => ty,
+        .literal => t == .minus or isLiteral(t),
+        .item, .stmt => true,
+        .pat, .pat_param => ty or t == .minus or isLiteral(t) or t == .dot_dot or t == .dot_dot_eq or (kind == .pat and @backingInt(edition) >= @backingInt(ids.Edition.rust2021) and t == .pipe),
+        .expr, .expr_2021 => blk: {
+            if ((kind == .expr_2021 or @backingInt(edition) < @backingInt(ids.Edition.rust2024)) and
+                (t == .kw_const or (t == .ident and std.mem.eql(u8, input.word(at), "_")))) break :blk false;
+            break :blk (ty and t != .question and t != .kw_let) or isLiteral(t) or switch (t) {
+                .l_brace, .minus, .pipe, .pipe_pipe, .lifetime, .dot_dot, .dot_dot_eq, .pound => true,
+                else => false,
+            };
+        },
+    };
+}
+
+fn consume(a: A, kind: Fragment, edition: ids.Edition, input: View, at: u32, last: u32, parse: ?Parser) !?u32 {
+    const mode: entry.Entry = switch (kind) {
+        .ident, .lifetime => return at + 1,
+        .tt => switch (input.tokens.tags[at]) {
+            .l_paren, .l_brace, .l_bracket, .open_none => {
+                const close = input.mate[at];
+                return if (close > at and close < last) close + 1 else null;
+            },
+            else => return at + 1,
+        },
+        .vis => if (at == last or input.tokens.tags[at] != .kw_pub) return at else .vis,
+        .literal => {
+            const pos = at + @as(u32, @intFromBool(input.tokens.tags[at] == .minus));
+            return if (pos < last and isLiteral(input.tokens.tags[pos])) pos + 1 else null;
+        },
+        .expr => if (@backingInt(edition) < @backingInt(ids.Edition.rust2024)) .expr_2021 else .expr,
+        .pat => if (@backingInt(edition) < @backingInt(ids.Edition.rust2021)) .pat_no_top_alt else .pat,
+        .pat_param => .pat_no_top_alt,
+        inline else => |k| @field(entry.Entry, @tagName(k)),
+    };
+    const parseFragment = parse orelse return error.FragmentParserUnavailable;
+    var parsed = try parseFragment(a, &input.tokens, mode, at);
+    defer parsed.tree.deinit(a);
+    if (parsed.tree.errors.items.len != 0 or parsed.end <= at or parsed.end > last) return error.InvalidFragment;
+    return parsed.end;
+}
+
+test "rust.names NFA empty nested captures, separator forks and local ambiguity" {
+    const t = std.testing;
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const symbols = try a.create(tt.Symbols);
+    try symbols.init(a);
+    defer symbols.deinit();
+    const pattern = try tt.lex(a, symbols, "$($i:ident [$($x:tt),*]),+ $(,)?", .rust2021);
+    const end: u32 = @intCast(pattern.tokens.tags.len - 1);
+    const name: Symbol = try symbols.intern("x");
+    for ([_][]const u8{ "a[], b[1,(z)]", "a[], b[1,(z)]," }) |src| {
+        const input = try tt.lex(a, symbols, src, .rust2021);
+        const caps = (try run(a, pattern, 0, end, input, 0, @intCast(input.tokens.tags.len - 1), null)).?;
+        try t.expectEqual(2, caps.depth(name).?);
+        try t.expectEqual(2, caps.get(name, &.{}).?.count);
+        try t.expectEqual(0, caps.get(name, &.{0}).?.count);
+        try t.expectEqual(2, caps.get(name, &.{1}).?.count);
+        const frag = caps.get(name, &.{ 1, 1 }).?.fragment;
+        try t.expectEqual(3, frag.end - frag.start);
+    }
+    for ([_][]const u8{ "$($e:expr)*", "$p:pat |", "$x:ty $(,)? @" }) |src| {
+        const invalid = try tt.lex(a, symbols, src, .rust2021);
+        try t.expectError(error.InvalidFragmentFollower, compile(a, invalid, 0, @intCast(invalid.tokens.tags.len - 1)));
+    }
+    const single = try tt.lex(a, symbols, "x", .rust2021);
+    const expr = try tt.lex(a, symbols, "$x:expr", .rust2021);
+    const matcher = try compile(a, expr, 0, 4);
+    try t.expectError(error.FragmentParserUnavailable, matcher.match(a, single, 0, 1, null));
+    const fixture = struct {
+        fn parse(_: A, _: *const tokens.Tokens, mode: entry.Entry, at: u32) A.Error!entry.Parsed {
+            return .{ .node = .none, .tree = .{}, .end = if (mode == .expr_2021) at + 1 else at };
+        }
+    };
+    const matched = (try matcher.match(a, single, 0, 1, fixture.parse)).?;
+    try t.expectEqual(Fragment.expr, matched.get(name, &.{}).?.fragment.kind);
+    for ([_][]const u8{ "$($i:ident)* $j:ident", "$(x)* $(x)*" }) |src| {
+        const amb = try tt.lex(a, symbols, src, .rust2021);
+        try t.expectError(error.Ambiguous, run(a, amb, 0, @intCast(amb.tokens.tags.len - 1), single, 0, 1, null));
+    }
+    try t.expect(try run(a, pattern, 0, end, single, 0, 1, null) == null);
+}
