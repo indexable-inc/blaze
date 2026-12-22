@@ -8,7 +8,7 @@ pub fn checkLiteral(c: anytype, e: hir.Expr, t: ty.Term) !void {
     const x = node.lit.int;
     const w = c.ts.get(t).arbitrary_int.value;
     const limit = @as(u128, 1) << (w.bits - @as(u7, @intFromBool(w.signed)));
-    if (x.negated and !w.signed) return c.fault(e, .invalid_operand, t, .err);
+    if (x.negated and !w.signed) return c.fault(e, .unary_operand, t, .err);
     if (x.value >= limit and !(x.negated and x.value == limit))
         return c.fault(e, .integer_out_of_range, t, .err);
 }

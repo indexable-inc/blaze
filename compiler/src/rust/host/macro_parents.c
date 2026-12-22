@@ -11,6 +11,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/stat.h>
 #include <unistd.h>
 
 enum { OWN = 3 };
@@ -40,7 +41,30 @@ static size_t last_refused(char *to, size_t size) {
 }
 
 int blaze_macro_answer(const void *entries, size_t count, const void *packet, size_t len, size_t (*last)(char *, size_t));
-int blaze_macro_serve(const void *entries, size_t count, const void *packet, size_t len) {
+
+// What macro_program.rs calls. No other thread runs yet.
+int blaze_macro_run(const void *entries, size_t count) {
+    char path[4096];
+    struct stat stat;
+    const char *out = getenv("OUT_DIR"), *caller = getenv("BLAZE_MACRO_OUT");
+    if (!out || (size_t)snprintf(path, sizeof(path), "%s/requests", out) >= sizeof(path)) return 71;
+    const int file = open(path, O_RDONLY | O_CLOEXEC);
+    char *packet = NULL;
+    if (file < 0 || fstat(file, &stat) || !(packet = malloc((size_t)stat.st_size + 1))) {
+        perror(path);
+        return 71;
+    }
+    size_t len = 0;
+    for (ssize_t n; len < (size_t)stat.st_size; len += (size_t)n) {
+        n = read(file, packet + len, (size_t)stat.st_size - len);
+        if (n <= 0) {
+            fprintf(stderr, "%s: cut short\n", path);
+            return 71;
+        }
+    }
+    close(file);
+    // OUT_DIR held the packet. A macro shall see that of the crate that calls it, if any, and nothing of ours.
+    if ((caller ? setenv("OUT_DIR", caller, 1) : unsetenv("OUT_DIR")) || unsetenv("BLAZE_MACRO_OUT") || unsetenv("BLAZE_MACRO_HOST")) return 71;
     return blaze_macro_answer(entries, count, packet, len, last_refused);
 }
 

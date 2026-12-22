@@ -25,10 +25,11 @@ pub fn compute(q: *Worker, owner: Def) query.Error![]const Held {
 
 fn examine(q: *Worker, owner: Def) anyerror![]const Held {
     const stored = @import("../body/stored.zig");
-    const b = try stored.sound(q, owner);
+    const kept = try stored.sound(q, owner);
     var arena = std.heap.ArenaAllocator.init(q.query_scratch orelse q.a);
     defer arena.deinit();
     const a = arena.allocator();
+    const b = try kept.open(a);
     const local = try a.create(ty.Types.Local);
     try local.init(a);
     const ts: ty.Types = .{ .global = q.db.types.global, .local = local };
@@ -38,7 +39,7 @@ fn examine(q: *Worker, owner: Def) anyerror![]const Held {
     var out: std.ArrayList(Held) = .empty;
     for (try @import("mod.zig").suspended(a, ts, q, &b.h, &b.t)) |c| {
         const list: anyerror!ty.List = if (c.body) |body| types(a, ts, &body, c.record.captures) else |err| err;
-        try out.append(q.a, .{ .def = c.record.def, .types = if (list) |known| .{ .known = known } else |err| if (err == error.OutOfMemory) return error.OutOfMemory else .{ .refused = .{ .state = .of(err), .reason = @errorName(err) } } });
+        try out.append(q.a, .{ .def = c.record.def, .types = if (list) |known| .{ .known = known } else |err| if (err == error.OutOfMemory) return error.OutOfMemory else .{ .refused = .{ .state = .of(err), .reason = try q.symbol(@errorName(err)) } } });
     }
     std.mem.sortUnstable(Held, out.items, {}, Held.before);
     return out.items;

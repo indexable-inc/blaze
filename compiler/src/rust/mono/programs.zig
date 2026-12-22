@@ -28,6 +28,27 @@ pub const whole = [_]Program{
     \\}
     },
     .{ .name = "hello", .body = "fn main() { println!(\"hello\"); }\n" },
+    // A crate's own code, what the library takes from the program, and what the library does by itself.
+    .{ .name = "overflow", .body =
+    \\use std::{hint::black_box as b, panic::catch_unwind as c};
+    \\fn add<T: std::ops::Add<Output = T>>(x: T, y: T) -> T { x + y }
+    \\const fn square(x: u8) -> u8 { x * x }
+    \\const NINE: u8 = square(3);
+    \\struct Last(u8);
+    \\impl Drop for Last { fn drop(&mut self) { println!("drop {}", c(|| b(self.0) + 1).is_err()); } }
+    \\macro_rules! each { ($($e:expr;)*) => { $(println!("{} {:?}", stringify!($e), c(|| $e).ok());)* } }
+    \\fn main() {
+    \\    std::panic::set_hook(Box::new(|p| { let l = p.location().unwrap();
+    \\        // The library that rustc ships has other line numbers.
+    \\        let own = l.file().starts_with("src").then(|| (l.line(), l.column())); println!("{:?} {own:?}", p.payload_as_str()); }));
+    \\    each! { b(200u8) + 55; b(200u8) + 56; b(0u16) - 1; b(i32::MIN) * -1; -b(i8::MIN); b(1u32) << b(32); b(1i64) >> b(64); b(1u32) << b(-1i8);
+    \\        b(u128::MAX) + 1; { let mut x = b(255u8); x += 1; x }; (|x: u8| x + 1)(b(255)); square(b(16)); NINE;
+    \\        add(b(250u8), 10); [b(200u8), 100].iter().sum::<u8>(); [b(20i8), 100].into_iter().product::<i8>(); b(i32::MIN).abs(); b(3u8).pow(6);
+    \\        (b(254u8)..).take(3).count(); b(u64::MAX).wrapping_add(2); &b(255u8) + &b(1); std::time::Duration::MAX.checked_add(std::time::Duration::MAX);
+    \\        cfg!(debug_assertions); }
+    \\    let _ = c(|| { let _x = Last(b(255)); b(0usize) - 1 });
+    \\}
+    },
     // An argument of a macro reports its own place, what a macro adds reports the outermost call,
     // and an expression of both is the macro's.
     .{ .name = "caller_macro", .body =
@@ -450,6 +471,7 @@ pub const all = [_]Program{
     .{ .name = "size_of", .body = "fn run() -> i32 { (size_of::<Option<Box<u8>>>() + size_of::<Result<u32, u8>>() * 2 + size_of::<Option<core::num::NonZeroI32>>() * 4 + size_of::<Option<core::time::Duration>>()) as i32 }" },
     .{ .name = "valued_enum", .body = "#[repr(u8)] #[derive(Clone, Copy, PartialEq)] enum Load<V, const N: usize> { Clear([V; N]) = 3, Keep = 4, Any = 10 } fn tag<V: Copy, const N: usize>(x: &Load<V, N>) -> i32 { unsafe { *(x as *const _ as *const u8) as i32 } } fn run() -> i32 { let c: Load<u16, 2> = Load::Clear([1, 2]); let k: Load<Box<u8>, 0> = Load::Keep; let k = std::mem::discriminant(&k) == std::mem::discriminant(&Load::Keep); tag(&c) + tag(&Load::<u8, 1>::Any) + size_of_val(&c) as i32 + k as i32 }" },
     .{ .name = "enum_values_from_its_variants", .body = "#[repr(i8)] #[derive(Clone, Copy, PartialEq)] enum E { A = -3, B, C = E::A as i8 * 4 + E::B as u8 as i8, D = Self::C as i8 + 9, F } #[derive(Clone, Copy)] enum N { Z, Y = N::Z as isize + 5 } fn run() -> i32 { let e = [E::A, E::B, E::C, E::D, E::F]; let mut h = 0; for x in e { h = h * 3 + x as i32; } h ^ E::F as i32 ^ (N::Y as i32) << 3 ^ N::Z as i32 ^ (e[2] == E::C) as i32 }" },
+    .{ .name = "deref_seventy_five_times", .body = "struct W<T>(T); impl<T> std::ops::Deref for W<T> { type Target = T; fn deref(&self) -> &T { &self.0 } } type A<T> = W<W<W<W<W<T>>>>>; type B<T> = A<A<A<A<A<T>>>>>; trait Make { fn make() -> Self; } impl<T: Make> Make for W<T> { fn make() -> Self { W(T::make()) } } struct Last { v: i32 } impl Make for Last { fn make() -> Self { Last { v: 5 } } } impl Last { fn seen(&self) -> i32 { self.v + 1 } } fn at(x: &Last) -> i32 { x.v } fn run() -> i32 { let x: B<B<B<Last>>> = Make::make(); x.seen() * 100 + x.v * 10 + at(&x) }" },
     // Only `Fail<R>` says what R is, and `R::Done` beside it waits for that.
     .{ .name = "role_from_a_closures_error", .body = "trait Role { type Done; type Io; fn code(self) -> i32; } struct Fail<R: Role>(R); struct Left; struct Right; impl Role for Left { type Done = i32; type Io = u8; fn code(self) -> i32 { 3 } } impl Role for Right { type Done = (); type Io = u16; fn code(self) -> i32 { 5 } } trait Small {} impl Small for u8 {} impl Small for u16 {} trait Step { type Out; fn step(self) -> Self::Out; } struct Start<F>(F); impl<R, F> Step for Start<F> where R: Role, R::Io: Small, F: FnOnce(u8) -> Result<R::Done, Fail<R>> { type Out = Result<R::Done, Fail<R>>; fn step(self) -> Self::Out { (self.0)(7) } } fn drive<S: Step>(s: S) -> S::Out { s.step() } fn run() -> i32 { let n = 4; let a = drive(Start(move |x: u8| -> Result<i32, Fail<Left>> { Ok(x as i32 * n) })); let b = drive(Start(|_: u8| -> Result<(), Fail<Right>> { Err(Fail(Right)) })); let a = match a { Ok(v) => v, Err(f) => f.0.code() }; let b = match b { Ok(()) => 0, Err(f) => f.0.code() }; a * 2 + b }" },
     .{ .name = "caller", .body =
@@ -597,6 +619,7 @@ pub const all = [_]Program{
     \\    show(format_args!("O {} {}", 340282366920938463463374607431768211455u128, 1_0i8));
     \\    show(format_args!("P {n} {n} {}", 1, n = 4));
     \\    show(format_args!("Q {} {:1$}", x, 5));
+    \\    show(format_args!("R {:1$} {:.*} {0:.3$}", x, &w, 2.5, &mut &w));
     \\    show(format_args!("S {} {}", &format_args!("n{}", x), format_args!("lit")));
     \\    payload(|| panic!("plain")) | payload(|| panic!("gone {}", 3)) << 2 | payload(|| { let n = std::env::args().count(); panic!("gone {}", n) }) << 4
     \\}

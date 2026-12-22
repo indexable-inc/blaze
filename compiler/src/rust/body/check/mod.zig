@@ -158,10 +158,8 @@ pub fn Context(comptime Q: type) type {
         operators: std.ArrayList(@import("operator.zig").Use) = .empty,
         defaults: std.ArrayList(T) = .empty,
         diverging: std.ArrayList(T) = .empty,
-        /// Operand and target types of pointer casts that inference has not closed.
-        casts: std.ArrayList(struct { T, T, h.Origin }) = .empty,
         /// Casts such as `f as _`, whose kind waits for a type that a later use gives.
-        late_casts: std.ArrayList(struct { value: E, source: T, target: T }) = .empty,
+        late_casts: std.ArrayList(struct { cast: E, value: E, source: T, target: T }) = .empty,
         loops: std.ArrayList(struct { label: E, ty: T, used: bool = false }) = .empty,
         failure: ?t.Fault = null,
         output: T = .err,
@@ -185,7 +183,8 @@ pub fn Context(comptime Q: type) type {
         irrefutable: bool = false,
 
         pub const Refused = @import("../../types/infer.zig").Error || error{Reported};
-        pub fn fault(c: *C, e: E, code: t.Code, left: T, right: T) Refused {
+        pub fn fault(c: *C, e: E, code: t.Code, left: T, right: T) anyerror {
+            if (code == .unsatisfied_bound) if (try @import("refusal.zig").of(c, e, left, right)) |own| return c.report(c.b.expr_origins[@backingInt(e)], own.code, own.left, own.right);
             return c.report(c.b.expr_origins[@backingInt(e)], code, left, right);
         }
         /// Resolves now: the probe that fails here rolls back the variables it made.
@@ -242,22 +241,6 @@ pub fn Context(comptime Q: type) type {
                 const x = c.table.shallow(v);
                 if (c.ts.get(x) == .infer) try c.table.bind(x, if (c.edition == .rust2024 or c.edition == .blaze) .never else .unit);
             }
-            // `&x as *const _` takes the operand's pointee unless a use chose another.
-            for (c.casts.items) |pair| {
-                const to = c.ts.get(c.table.shallow(pair[1])).ptr.ty;
-                const from = switch (c.ts.get(c.table.shallow(pair[0]))) {
-                    inline .ref, .ptr => |p| p.ty,
-                    else => continue,
-                };
-                // `&[] as *const [u8]` unsizes, so the elements are of one type. Two pointees
-                // that differ make another kind of cast, `&[] as *const u8` one to an element, which writeback judges.
-                const x = c.ts.get(c.table.shallow(from));
-                const y = c.ts.get(c.table.shallow(to));
-                const element = x == .array and y != .array and y != .slice and y != .infer;
-                // `&[] as *const Data` with an unsized `Data`: no array has such elements.
-                if (element and !try ops.knownThin(c, to)) return c.report(pair[2], .invalid_cast, c.table.shallow(pair[0]), c.table.shallow(pair[1]));
-                _ = if (element or y == .slice and x == .array) try types.relate.eq(&c.table, x.array.elem, if (y == .slice) y.slice.elem else to) else try types.relate.eq(&c.table, from, to);
-            }
             try c.lateCasts();
             try c.closeAll();
             try c.writeback();
@@ -284,7 +267,7 @@ pub fn Context(comptime Q: type) type {
                 const k = c.ts.get(to);
                 // Nothing coerces the operand after this, so a target named later would go unchecked.
                 if (k == .infer and k.infer.kind == .general) return c.fault(x.value, .type_annotations_needed, to, .err);
-                if (coerces(k)) _ = try castInto(c, x.value, from, to);
+                if (coerces(k)) _ = try castInto(c, x.value, from, to) else if (k == .ptr) try c.pointee(x.cast, from, to);
             }
             for (c.nested.items) |child| {
                 c.lend(child);
@@ -294,6 +277,22 @@ pub fn Context(comptime Q: type) type {
                 };
                 try child.lateCasts();
             }
+        }
+        /// `&x as *const _` takes the operand's pointee unless a use chose another.
+        fn pointee(c: *C, e: E, source: T, target: T) !void {
+            const to = c.ts.get(target).ptr.ty;
+            const from = switch (c.ts.get(source)) {
+                inline .ref, .ptr => |p| p.ty,
+                else => return,
+            };
+            // `&[] as *const [u8]` unsizes, so the elements are of one type. Two pointees
+            // that differ make another kind of cast, `&[] as *const u8` one to an element, which writeback judges.
+            const x = c.ts.get(c.table.shallow(from));
+            const y = c.ts.get(c.table.shallow(to));
+            const element = x == .array and y != .array and y != .slice and y != .infer;
+            // `&[] as *const Data` with an unsized `Data`: no array has such elements.
+            if (element and !try ops.knownThin(c, to)) return c.fault(e, .invalid_cast, source, target);
+            _ = if (element or y == .slice and x == .array) try types.relate.eq(&c.table, x.array.elem, if (y == .slice) y.slice.elem else to) else try types.relate.eq(&c.table, from, to);
         }
         /// Whether a cast to this type is always a coercion: `x.as_ref() as &str` says what `as_ref` gives.
         /// Such a cast is coerced once, where it is checked or in `lateCasts`; the end judges only the others.
@@ -364,7 +363,6 @@ pub fn Context(comptime Q: type) type {
             try calls.solve(child, false);
             try c.defaults.appendSlice(c.a, child.defaults.items);
             try c.diverging.appendSlice(c.a, child.diverging.items);
-            try c.casts.appendSlice(c.a, child.casts.items);
             try c.nested.append(c.a, child);
             return child.output;
         }
@@ -615,15 +613,15 @@ pub fn Context(comptime Q: type) type {
                         const open = c.leaves(target);
                         const source = try c.hinted(x.value, if (own or open) null else target);
                         if (!open) return castInto(c, x.value, source, target);
-                        try c.late_casts.append(c.a, .{ .value = x.value, .source = source, .target = target });
+                        try c.late_casts.append(c.a, .{ .cast = e, .value = x.value, .source = source, .target = target });
                         return target;
                     }
                     const source = try c.expr(x.value, null);
                     const right = c.ts.get(c.table.shallow(target));
                     try ops.castLiteral(c, x.value, source, target);
                     const left = c.ts.get(c.table.shallow(source));
-                    if (right == .ptr and (c.ts.flags(target).has_infer or c.ts.flags(source).has_infer)) try c.casts.append(c.a, .{ source, target, c.b.expr_origins[@backingInt(e)] });
-                    if (left == .infer or right == .infer) try c.late_casts.append(c.a, .{ .value = x.value, .source = source, .target = target });
+                    const open = right == .ptr and (c.ts.flags(target).has_infer or c.ts.flags(source).has_infer);
+                    if (open or left == .infer or right == .infer) try c.late_casts.append(c.a, .{ .cast = e, .value = x.value, .source = source, .target = target });
                     return target;
                 },
                 .block => |x| {
@@ -694,9 +692,12 @@ pub fn Context(comptime Q: type) type {
                     const target = try c.demand(expected);
                     const arms = c.b.list(x.arms);
                     var covered: @import("../unions.zig").Covered = .{};
+                    // `match s.as_ref() { b if b.len() == 1 => .., "k" => .. }`: a later pattern says what `b` is.
                     for (arms) |arm| {
                         try scrutinee(c, arm.pat, x.value, v);
                         if (c.union_patterns) try covered.arm(c, arm);
+                    }
+                    for (arms) |arm| {
                         if (arm.guard.unwrap()) |guard| _ = try c.expr(guard, .bool);
                         const value = try c.part(arm.body, expected, target);
                         if (target == null) try joined.add(c, arm.body, value);

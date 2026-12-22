@@ -70,7 +70,8 @@ fn size(ts: ty.Types, n: usize) !T {
     return ts.make(.{ .ct_int = .{ .ty = .usize, .w1 = 0, .w2 = 0, .w3 = 0, .w0 = std.math.cast(u32, n) orelse return error.GapFormatLength } });
 }
 
-const Call = struct { function: T, index: u32 };
+/// `derefs` references stand between the argument and what the function borrows.
+const Call = struct { function: T, index: u32, derefs: u32 = 0 };
 pub const Plan = struct {
     template: g.Operand,
     calls: []const Call,
@@ -137,7 +138,8 @@ pub const Plans = struct {
                 for ([_]*F.Amount{ &options.width, &options.precision }) |count| {
                     if (count.* != .arg) continue;
                     const index = count.arg;
-                    if (index >= f.args.len or t.expr_ty[@backingInt(f.args[index])] != T.usize) return error.GapFormatCountType;
+                    if (index >= f.args.len) return error.GapFormatIndex;
+                    _ = try derefs(ts, t.expr_ty[@backingInt(f.args[index])]);
                     const found = try count_slots.getOrPut(a, index);
                     if (!found.found_existing) found.value_ptr.* = try std.math.add(u32, nvalues, @intCast(found.index));
                     count.arg = found.value_ptr.*;
@@ -159,7 +161,7 @@ pub const Plans = struct {
             const args = try ts.list(&.{.of(.region, .re_erased)});
             try signature(ts, q, def, args, &.{ try shared(ts, .usize), elem });
             const function = try ts.make(.{ .fn_def = .{ .def = def, .args = args } });
-            for (count_slots.keys()) |index| try calls.append(a, .{ .function = function, .index = index });
+            for (count_slots.keys()) |index| try calls.append(a, .{ .function = function, .index = index, .derefs = try derefs(ts, t.expr_ty[@backingInt(f.args[index])]) });
         }
         try bytes.append(a, 0);
         const n = try size(ts, bytes.items.len);
@@ -179,6 +181,14 @@ pub const Plans = struct {
         return plan;
     }
 };
+
+/// How many references lead from a count's argument to its `usize`.
+fn derefs(ts: ty.Types, t: T) !u32 {
+    var n: u32 = 0;
+    var at = t;
+    while (ts.get(at) == .ref) : (n += 1) at = ts.get(at).ref.ty;
+    return if (at == T.usize) n else error.GapFormatCountType;
+}
 
 fn signature(ts: ty.Types, q: anytype, def: ids.Def, args: T, expected: []const T) !void {
     const gen = try q.generics(def);
@@ -226,7 +236,13 @@ pub fn emit(s: anytype, i: usize, d: g.Place) anyerror!void {
     _ = try s.operands.addManyAsSlice(s.a, len);
     for (plan.calls, start..) |c, j| {
         const arg = try s.temp(plan.elem, o);
-        try call(s, c.function, &.{values[c.index]}, arg, o);
+        var value = values[c.index];
+        if (c.derefs != 0) {
+            var p = value.copy;
+            for (0..c.derefs + 1) |_| p = try s.project(p, .deref);
+            value = try borrow(s, p, .usize, o);
+        }
+        try call(s, c.function, &.{value}, arg, o);
         const operand = try s.read(plan.elem, arg);
         s.operands.items[j] = operand;
     }

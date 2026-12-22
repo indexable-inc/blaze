@@ -198,7 +198,7 @@ pub fn held(q: anytype, d: Def) Error!ty.List {
     const found = try record(q, d, try q.suspended(try maker(q, d)));
     return switch (found.types) {
         .known => |list| list,
-        .refused => |r| q.report(d, r.state, r.reason),
+        .refused => |r| q.repeat(d, r),
     };
 }
 

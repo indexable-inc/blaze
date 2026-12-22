@@ -21,6 +21,8 @@ const Memory = struct {
     segment: ?u8 = null,
     base: ?u4 = null,
     index: ?u4 = null,
+    /// Bytes of the index if it is a vector register, which only a gather has.
+    lanes: u8 = 0,
     scale: u2 = 0,
     disp: i32 = 0,
     /// Relative to the next instruction.
@@ -142,7 +144,8 @@ fn term(m: *Memory, s: []const u8, named: []const u8, negative: bool) Error!void
         const a = std.mem.trim(u8, s[0..star], " \t");
         const b = std.mem.trim(u8, s[star + 1 ..], " \t");
         const r, const by = if (register(a)) |r| .{ r, b } else if (register(b)) |r| .{ r, a } else return displace(m, s, negative);
-        try need(r.class == .gp and r.size == 8 and !negative);
+        try need((r.class == .vector or (r.class == .gp and r.size == 8)) and !negative);
+        if (r.class == .vector) m.lanes = r.size;
         const scale: u2 = switch (try asmr.evaluate(by)) {
             1 => 0,
             2 => 1,
@@ -156,7 +159,7 @@ fn term(m: *Memory, s: []const u8, named: []const u8, negative: bool) Error!void
         }
         m.index = r.n;
         m.scale = scale;
-        return need(r.n != 4);
+        return need(r.n != 4 or r.class == .vector);
     }
     if (asmr.marked(named, asmr.symbol_mark)) |symbol| {
         try need(m.symbol == null and !negative);
@@ -190,6 +193,8 @@ const Form = struct {
     short: ?u4 = null,
     imm: ?struct { value: i128, size: u8 } = null,
     vex: ?struct { v: u4 = 0, long: bool = false, w: bool = false } = null,
+    /// The index of the address is a vector.
+    gather: bool = false,
 };
 
 fn emit(o: *Output, f: Form) Error!void {
@@ -205,6 +210,7 @@ fn emit(o: *Output, f: Form) Error!void {
             rex |= 0x41;
         },
         .mem => |m| {
+            try need((m.lanes != 0) == f.gather);
             if (m.base) |b| if (b > 7) {
                 rex |= 0x41;
             };
@@ -688,6 +694,14 @@ fn integer(o: *Output, name: []const u8, v: []const Operand) Error!bool {
         try emit(o, .{ .op = &.{ 0x0f, x[1] + from - 1 }, .size = v[0].reg.size, .bytes = .{ asByte(v[1]), null }, .reg = v[0].reg.n, .rm = v[1] });
         return true;
     };
+    if (eql(u8, name, "crc32")) {
+        const from = sizeOf(if (v.len == 2) v[1] else return error.InvalidOperands);
+        try need(isGp(v[0]) and (v[1] == .mem or isGp(v[1])) and from != 0);
+        // Eight bytes go into a register of eight, and one byte may.
+        try need(if (v[0].reg.size == 8) from == 8 or from == 1 else v[0].reg.size == 4 and from <= 4);
+        try emit(o, .{ .prefix = 0xf2, .op = if (from == 1) "\x0f\x38\xf0" else "\x0f\x38\xf1", .size = if (from == 2) 2 else v[0].reg.size, .bytes = .{ asByte(v[1]), null }, .reg = v[0].reg.n, .rm = v[1] });
+        return true;
+    }
     if (eql(u8, name, "movsxd")) {
         try need(v.len == 2 and isGp(v[0]) and v[0].reg.size == 8 and (sizeOf(v[1]) == 4 or sizeOf(v[1]) == 0));
         try emit(o, .{ .op = "\x63", .size = 8, .reg = v[0].reg.n, .rm = v[1] });
@@ -744,6 +758,7 @@ fn system(o: *Output, name: []const u8, v: []const Operand) Error!bool {
         .{ "fxsave", 0, "\x0f\xae", 0, 4 },      .{ "fxsave64", 0, "\x0f\xae", 0, 8 },      .{ "fxrstor", 0, "\x0f\xae", 1, 4 },    .{ "fxrstor64", 0, "\x0f\xae", 1, 8 },
         .{ "xsave", 0, "\x0f\xae", 4, 4 },       .{ "xsave64", 0, "\x0f\xae", 4, 8 },       .{ "xrstor", 0, "\x0f\xae", 5, 4 },     .{ "xrstor64", 0, "\x0f\xae", 5, 8 },
         .{ "xsaveopt", 0, "\x0f\xae", 6, 4 },    .{ "xsaveopt64", 0, "\x0f\xae", 6, 8 },    .{ "xsavec", 0, "\x0f\xc7", 4, 4 },     .{ "xsavec64", 0, "\x0f\xc7", 4, 8 },
+        .{ "xsaves", 0, "\x0f\xc7", 5, 4 },      .{ "xsaves64", 0, "\x0f\xc7", 5, 8 },      .{ "xrstors", 0, "\x0f\xc7", 3, 4 },    .{ "xrstors64", 0, "\x0f\xc7", 3, 8 },
         .{ "clflush", 0, "\x0f\xae", 7, 4 },     .{ "clflushopt", 0x66, "\x0f\xae", 7, 4 }, .{ "clwb", 0x66, "\x0f\xae", 6, 4 },    .{ "fldcw", 0, "\xd9", 5, 4 },
         .{ "fnstcw", 0, "\xd9", 7, 4 },          .{ "fnstenv", 0, "\xd9", 6, 4 },           .{ "fldenv", 0, "\xd9", 4, 4 },         .{ "invlpg", 0, "\x0f\x01", 7, 4 },
         .{ "sgdt", 0, "\x0f\x01", 0, 4 },        .{ "sidt", 0, "\x0f\x01", 1, 4 },          .{ "lgdt", 0, "\x0f\x01", 2, 4 },       .{ "lidt", 0, "\x0f\x01", 3, 4 },
@@ -818,33 +833,59 @@ fn system(o: *Output, name: []const u8, v: []const Operand) Error!bool {
 /// The size in memory of the last operand; 0 for the whole register.
 const Sse = struct { []const u8, u8, []const u8, u8 };
 const sse = [_]Sse{
-    .{ "sqrtss", 0xf3, "\x0f\x51", 4 },      .{ "sqrtsd", 0xf2, "\x0f\x51", 8 },         .{ "sqrtps", 0, "\x0f\x51", 0 },          .{ "sqrtpd", 0x66, "\x0f\x51", 0 },
-    .{ "rsqrtss", 0xf3, "\x0f\x52", 4 },     .{ "rcpss", 0xf3, "\x0f\x53", 4 },          .{ "andps", 0, "\x0f\x54", 0 },           .{ "andpd", 0x66, "\x0f\x54", 0 },
-    .{ "andnps", 0, "\x0f\x55", 0 },         .{ "orps", 0, "\x0f\x56", 0 },              .{ "xorps", 0, "\x0f\x57", 0 },           .{ "xorpd", 0x66, "\x0f\x57", 0 },
-    .{ "addss", 0xf3, "\x0f\x58", 4 },       .{ "addsd", 0xf2, "\x0f\x58", 8 },          .{ "addps", 0, "\x0f\x58", 0 },           .{ "addpd", 0x66, "\x0f\x58", 0 },
-    .{ "mulss", 0xf3, "\x0f\x59", 4 },       .{ "mulsd", 0xf2, "\x0f\x59", 8 },          .{ "mulps", 0, "\x0f\x59", 0 },           .{ "mulpd", 0x66, "\x0f\x59", 0 },
-    .{ "subss", 0xf3, "\x0f\x5c", 4 },       .{ "subsd", 0xf2, "\x0f\x5c", 8 },          .{ "subps", 0, "\x0f\x5c", 0 },           .{ "subpd", 0x66, "\x0f\x5c", 0 },
-    .{ "minss", 0xf3, "\x0f\x5d", 4 },       .{ "minsd", 0xf2, "\x0f\x5d", 8 },          .{ "divss", 0xf3, "\x0f\x5e", 4 },        .{ "divsd", 0xf2, "\x0f\x5e", 8 },
-    .{ "divps", 0, "\x0f\x5e", 0 },          .{ "divpd", 0x66, "\x0f\x5e", 0 },          .{ "maxss", 0xf3, "\x0f\x5f", 4 },        .{ "maxsd", 0xf2, "\x0f\x5f", 8 },
-    .{ "ucomiss", 0, "\x0f\x2e", 4 },        .{ "ucomisd", 0x66, "\x0f\x2e", 8 },        .{ "comiss", 0, "\x0f\x2f", 4 },          .{ "comisd", 0x66, "\x0f\x2f", 8 },
-    .{ "cvtss2sd", 0xf3, "\x0f\x5a", 4 },    .{ "cvtsd2ss", 0xf2, "\x0f\x5a", 8 },       .{ "cvtdq2ps", 0, "\x0f\x5b", 0 },        .{ "cvtps2dq", 0x66, "\x0f\x5b", 0 },
-    .{ "cvttps2dq", 0xf3, "\x0f\x5b", 0 },   .{ "unpcklps", 0, "\x0f\x14", 0 },          .{ "unpckhps", 0, "\x0f\x15", 0 },        .{ "punpckldq", 0x66, "\x0f\x62", 0 },
-    .{ "punpcklqdq", 0x66, "\x0f\x6c", 0 },  .{ "punpckhqdq", 0x66, "\x0f\x6d", 0 },     .{ "punpckhdq", 0x66, "\x0f\x6a", 0 },    .{ "punpcklbw", 0x66, "\x0f\x60", 0 },
-    .{ "pcmpeqb", 0x66, "\x0f\x74", 0 },     .{ "pcmpeqw", 0x66, "\x0f\x75", 0 },        .{ "pcmpeqd", 0x66, "\x0f\x76", 0 },      .{ "pcmpgtb", 0x66, "\x0f\x64", 0 },
-    .{ "pcmpgtd", 0x66, "\x0f\x66", 0 },     .{ "paddb", 0x66, "\x0f\xfc", 0 },          .{ "paddw", 0x66, "\x0f\xfd", 0 },        .{ "paddd", 0x66, "\x0f\xfe", 0 },
-    .{ "paddq", 0x66, "\x0f\xd4", 0 },       .{ "psubb", 0x66, "\x0f\xf8", 0 },          .{ "psubd", 0x66, "\x0f\xfa", 0 },        .{ "psubq", 0x66, "\x0f\xfb", 0 },
-    .{ "pmuludq", 0x66, "\x0f\xf4", 0 },     .{ "pand", 0x66, "\x0f\xdb", 0 },           .{ "pandn", 0x66, "\x0f\xdf", 0 },        .{ "por", 0x66, "\x0f\xeb", 0 },
-    .{ "pxor", 0x66, "\x0f\xef", 0 },        .{ "pminub", 0x66, "\x0f\xda", 0 },         .{ "pmaxub", 0x66, "\x0f\xde", 0 },       .{ "pshufb", 0x66, "\x0f\x38\x00", 0 },
-    .{ "pmulld", 0x66, "\x0f\x38\x40", 0 },  .{ "ptest", 0x66, "\x0f\x38\x17", 0 },      .{ "aesenc", 0x66, "\x0f\x38\xdc", 0 },   .{ "aesenclast", 0x66, "\x0f\x38\xdd", 0 },
-    .{ "aesdec", 0x66, "\x0f\x38\xde", 0 },  .{ "aesdeclast", 0x66, "\x0f\x38\xdf", 0 }, .{ "aesimc", 0x66, "\x0f\x38\xdb", 0 },   .{ "sha1nexte", 0, "\x0f\x38\xc8", 0 },
-    .{ "sha1msg1", 0, "\x0f\x38\xc9", 0 },   .{ "sha1msg2", 0, "\x0f\x38\xca", 0 },      .{ "sha256rnds2", 0, "\x0f\x38\xcb", 0 }, .{ "sha256msg1", 0, "\x0f\x38\xcc", 0 },
-    .{ "sha256msg2", 0, "\x0f\x38\xcd", 0 },
+    .{ "sqrtss", 0xf3, "\x0f\x51", 4 },      .{ "sqrtsd", 0xf2, "\x0f\x51", 8 },         .{ "sqrtps", 0, "\x0f\x51", 0 },           .{ "sqrtpd", 0x66, "\x0f\x51", 0 },
+    .{ "rsqrtss", 0xf3, "\x0f\x52", 4 },     .{ "rcpss", 0xf3, "\x0f\x53", 4 },          .{ "andps", 0, "\x0f\x54", 0 },            .{ "andpd", 0x66, "\x0f\x54", 0 },
+    .{ "andnps", 0, "\x0f\x55", 0 },         .{ "orps", 0, "\x0f\x56", 0 },              .{ "xorps", 0, "\x0f\x57", 0 },            .{ "xorpd", 0x66, "\x0f\x57", 0 },
+    .{ "addss", 0xf3, "\x0f\x58", 4 },       .{ "addsd", 0xf2, "\x0f\x58", 8 },          .{ "addps", 0, "\x0f\x58", 0 },            .{ "addpd", 0x66, "\x0f\x58", 0 },
+    .{ "mulss", 0xf3, "\x0f\x59", 4 },       .{ "mulsd", 0xf2, "\x0f\x59", 8 },          .{ "mulps", 0, "\x0f\x59", 0 },            .{ "mulpd", 0x66, "\x0f\x59", 0 },
+    .{ "subss", 0xf3, "\x0f\x5c", 4 },       .{ "subsd", 0xf2, "\x0f\x5c", 8 },          .{ "subps", 0, "\x0f\x5c", 0 },            .{ "subpd", 0x66, "\x0f\x5c", 0 },
+    .{ "minss", 0xf3, "\x0f\x5d", 4 },       .{ "minsd", 0xf2, "\x0f\x5d", 8 },          .{ "divss", 0xf3, "\x0f\x5e", 4 },         .{ "divsd", 0xf2, "\x0f\x5e", 8 },
+    .{ "divps", 0, "\x0f\x5e", 0 },          .{ "divpd", 0x66, "\x0f\x5e", 0 },          .{ "maxss", 0xf3, "\x0f\x5f", 4 },         .{ "maxsd", 0xf2, "\x0f\x5f", 8 },
+    .{ "ucomiss", 0, "\x0f\x2e", 4 },        .{ "ucomisd", 0x66, "\x0f\x2e", 8 },        .{ "comiss", 0, "\x0f\x2f", 4 },           .{ "comisd", 0x66, "\x0f\x2f", 8 },
+    .{ "cvtss2sd", 0xf3, "\x0f\x5a", 4 },    .{ "cvtsd2ss", 0xf2, "\x0f\x5a", 8 },       .{ "cvtdq2ps", 0, "\x0f\x5b", 0 },         .{ "cvtps2dq", 0x66, "\x0f\x5b", 0 },
+    .{ "cvttps2dq", 0xf3, "\x0f\x5b", 0 },   .{ "unpcklps", 0, "\x0f\x14", 0 },          .{ "unpckhps", 0, "\x0f\x15", 0 },         .{ "punpckldq", 0x66, "\x0f\x62", 0 },
+    .{ "punpcklqdq", 0x66, "\x0f\x6c", 0 },  .{ "punpckhqdq", 0x66, "\x0f\x6d", 0 },     .{ "punpckhdq", 0x66, "\x0f\x6a", 0 },     .{ "punpcklbw", 0x66, "\x0f\x60", 0 },
+    .{ "pcmpeqb", 0x66, "\x0f\x74", 0 },     .{ "pcmpeqw", 0x66, "\x0f\x75", 0 },        .{ "pcmpeqd", 0x66, "\x0f\x76", 0 },       .{ "pcmpgtb", 0x66, "\x0f\x64", 0 },
+    .{ "pcmpgtd", 0x66, "\x0f\x66", 0 },     .{ "paddb", 0x66, "\x0f\xfc", 0 },          .{ "paddw", 0x66, "\x0f\xfd", 0 },         .{ "paddd", 0x66, "\x0f\xfe", 0 },
+    .{ "paddq", 0x66, "\x0f\xd4", 0 },       .{ "psubb", 0x66, "\x0f\xf8", 0 },          .{ "psubd", 0x66, "\x0f\xfa", 0 },         .{ "psubq", 0x66, "\x0f\xfb", 0 },
+    .{ "pmuludq", 0x66, "\x0f\xf4", 0 },     .{ "pand", 0x66, "\x0f\xdb", 0 },           .{ "pandn", 0x66, "\x0f\xdf", 0 },         .{ "por", 0x66, "\x0f\xeb", 0 },
+    .{ "pxor", 0x66, "\x0f\xef", 0 },        .{ "pminub", 0x66, "\x0f\xda", 0 },         .{ "pmaxub", 0x66, "\x0f\xde", 0 },        .{ "pshufb", 0x66, "\x0f\x38\x00", 0 },
+    .{ "pmulld", 0x66, "\x0f\x38\x40", 0 },  .{ "ptest", 0x66, "\x0f\x38\x17", 0 },      .{ "aesenc", 0x66, "\x0f\x38\xdc", 0 },    .{ "aesenclast", 0x66, "\x0f\x38\xdd", 0 },
+    .{ "aesdec", 0x66, "\x0f\x38\xde", 0 },  .{ "aesdeclast", 0x66, "\x0f\x38\xdf", 0 }, .{ "aesimc", 0x66, "\x0f\x38\xdb", 0 },    .{ "sha1nexte", 0, "\x0f\x38\xc8", 0 },
+    .{ "sha1msg1", 0, "\x0f\x38\xc9", 0 },   .{ "sha1msg2", 0, "\x0f\x38\xca", 0 },      .{ "sha256rnds2", 0, "\x0f\x38\xcb", 0 },  .{ "sha256msg1", 0, "\x0f\x38\xcc", 0 },
+    .{ "sha256msg2", 0, "\x0f\x38\xcd", 0 }, .{ "packssdw", 0x66, "\x0f\x6b", 0 },       .{ "packsswb", 0x66, "\x0f\x63", 0 },      .{ "packusdw", 0x66, "\x0f\x38\x2b", 0 },
+    .{ "packuswb", 0x66, "\x0f\x67", 0 },    .{ "pavgb", 0x66, "\x0f\xe0", 0 },          .{ "pavgw", 0x66, "\x0f\xe3", 0 },         .{ "pmaddubsw", 0x66, "\x0f\x38\x04", 0 },
+    .{ "pmaddwd", 0x66, "\x0f\xf5", 0 },     .{ "pmulhrsw", 0x66, "\x0f\x38\x0b", 0 },   .{ "pmulhw", 0x66, "\x0f\xe5", 0 },        .{ "pmulhuw", 0x66, "\x0f\xe4", 0 },
+    .{ "pmullw", 0x66, "\x0f\xd5", 0 },      .{ "psadbw", 0x66, "\x0f\xf6", 0 },         .{ "psignb", 0x66, "\x0f\x38\x08", 0 },    .{ "psignw", 0x66, "\x0f\x38\x09", 0 },
+    .{ "psignd", 0x66, "\x0f\x38\x0a", 0 },  .{ "pcmpgtw", 0x66, "\x0f\x65", 0 },        .{ "psubw", 0x66, "\x0f\xf9", 0 },         .{ "minpd", 0x66, "\x0f\x5d", 0 },
+    .{ "maxpd", 0x66, "\x0f\x5f", 0 },       .{ "phminposuw", 0x66, "\x0f\x38\x41", 0 }, .{ "gf2p8mulb", 0x66, "\x0f\x38\xcf", 0 }, .{ "minps", 0, "\x0f\x5d", 0 },
+    .{ "maxps", 0, "\x0f\x5f", 0 },          .{ "rcpps", 0, "\x0f\x53", 0 },             .{ "rsqrtps", 0, "\x0f\x52", 0 },
+};
+/// Only with VEX, in the map 0f38. `true`: W is set.
+const Wide = struct { []const u8, u8, u8, bool };
+const vexed = [_]Wide{
+    .{ "vpermilps", 0x66, 0x0c, false }, .{ "vpermilpd", 0x66, 0x0d, false }, .{ "vtestps", 0x66, 0x0e, false },   .{ "vtestpd", 0x66, 0x0f, false },
+    .{ "vpermps", 0x66, 0x16, false },   .{ "vpermd", 0x66, 0x36, false },    .{ "vpsrlvd", 0x66, 0x45, false },   .{ "vpsrlvq", 0x66, 0x45, true },
+    .{ "vpsravd", 0x66, 0x46, false },   .{ "vpsllvd", 0x66, 0x47, false },   .{ "vpsllvq", 0x66, 0x47, true },    .{ "vpdpbssd", 0xf2, 0x50, false },
+    .{ "vpdpbssds", 0xf2, 0x51, false }, .{ "vpdpbsud", 0xf3, 0x50, false },  .{ "vpdpbsuds", 0xf3, 0x51, false }, .{ "vpdpbuud", 0, 0x50, false },
+    .{ "vpdpbuuds", 0, 0x51, false },    .{ "vpdpwsud", 0xf3, 0xd2, false },  .{ "vpdpwsuds", 0xf3, 0xd3, false }, .{ "vpdpwusd", 0x66, 0xd2, false },
+    .{ "vpdpwusds", 0x66, 0xd3, false }, .{ "vpdpwuud", 0, 0xd2, false },     .{ "vpdpwuuds", 0, 0xd3, false },
+};
+/// Loads by a vector of indices: the opcode, the bytes of an element, those of an index.
+const Gather = struct { []const u8, u8, u8, u8 };
+const gathers = [_]Gather{
+    .{ "vpgatherdd", 0x90, 4, 4 }, .{ "vpgatherdq", 0x90, 8, 4 }, .{ "vpgatherqd", 0x91, 4, 8 }, .{ "vpgatherqq", 0x91, 8, 8 },
+    .{ "vgatherdps", 0x92, 4, 4 }, .{ "vgatherdpd", 0x92, 8, 4 }, .{ "vgatherqps", 0x93, 4, 8 }, .{ "vgatherqpd", 0x93, 8, 8 },
 };
 /// The same with an immediate byte.
 const shuffles = [_]Sse{
-    .{ "pshufd", 0x66, "\x0f\x70", 0 },      .{ "pshuflw", 0xf2, "\x0f\x70", 0 },     .{ "pshufhw", 0xf3, "\x0f\x70", 0 },             .{ "shufps", 0, "\x0f\xc6", 0 },
-    .{ "shufpd", 0x66, "\x0f\xc6", 0 },      .{ "palignr", 0x66, "\x0f\x3a\x0f", 0 }, .{ "aeskeygenassist", 0x66, "\x0f\x3a\xdf", 0 }, .{ "pclmulqdq", 0x66, "\x0f\x3a\x44", 0 },
-    .{ "roundss", 0x66, "\x0f\x3a\x0a", 4 }, .{ "roundsd", 0x66, "\x0f\x3a\x0b", 8 }, .{ "sha1rnds4", 0, "\x0f\x3a\xcc", 0 },          .{ "pblendw", 0x66, "\x0f\x3a\x0e", 0 },
+    .{ "pshufd", 0x66, "\x0f\x70", 0 },        .{ "pshuflw", 0xf2, "\x0f\x70", 0 },       .{ "pshufhw", 0xf3, "\x0f\x70", 0 },             .{ "shufps", 0, "\x0f\xc6", 0 },
+    .{ "shufpd", 0x66, "\x0f\xc6", 0 },        .{ "palignr", 0x66, "\x0f\x3a\x0f", 0 },   .{ "aeskeygenassist", 0x66, "\x0f\x3a\xdf", 0 }, .{ "pclmulqdq", 0x66, "\x0f\x3a\x44", 0 },
+    .{ "cmpps", 0, "\x0f\xc2", 0 },            .{ "cmppd", 0x66, "\x0f\xc2", 0 },         .{ "cmpss", 0xf3, "\x0f\xc2", 4 },               .{ "cmpsd", 0xf2, "\x0f\xc2", 8 },
+    .{ "dpps", 0x66, "\x0f\x3a\x40", 0 },      .{ "dppd", 0x66, "\x0f\x3a\x41", 0 },      .{ "insertps", 0x66, "\x0f\x3a\x21", 4 },        .{ "mpsadbw", 0x66, "\x0f\x3a\x42", 0 },
+    .{ "roundps", 0x66, "\x0f\x3a\x08", 0 },   .{ "roundpd", 0x66, "\x0f\x3a\x09", 0 },   .{ "pcmpestrm", 0x66, "\x0f\x3a\x60", 0 },       .{ "pcmpestri", 0x66, "\x0f\x3a\x61", 0 },
+    .{ "pcmpistrm", 0x66, "\x0f\x3a\x62", 0 }, .{ "pcmpistri", 0x66, "\x0f\x3a\x63", 0 }, .{ "gf2p8affineqb", 0x66, "\x0f\x3a\xce", 0 },   .{ "gf2p8affineinvqb", 0x66, "\x0f\x3a\xcf", 0 },
+    .{ "roundss", 0x66, "\x0f\x3a\x0a", 4 },   .{ "roundsd", 0x66, "\x0f\x3a\x0b", 8 },   .{ "sha1rnds4", 0, "\x0f\x3a\xcc", 0 },          .{ "pblendw", 0x66, "\x0f\x3a\x0e", 0 },
 };
 /// Loads and, with the second opcode, stores.
 const Move = struct { []const u8, u8, u8, u8, u8 };
@@ -865,7 +906,7 @@ fn vector(o: *Output, name: []const u8, v: []const Operand) Error!bool {
     const bare = if (vex) name[1..] else name;
     for (sse) |r| if (eql(u8, bare, r[0])) {
         // Two operands without VEX; three with it, except where the first is only written.
-        const two = for ([_][]const u8{ "ucomiss", "ucomisd", "comiss", "comisd", "sqrtps", "sqrtpd", "cvtdq2ps", "cvtps2dq", "cvttps2dq", "ptest", "aesimc" }) |x| {
+        const two = for ([_][]const u8{ "ucomiss", "ucomisd", "comiss", "comisd", "sqrtps", "sqrtpd", "cvtdq2ps", "cvtps2dq", "cvttps2dq", "ptest", "aesimc", "rcpps", "rsqrtps", "phminposuw" }) |x| {
             if (eql(u8, bare, x)) break true;
         } else false;
         var list = v;
@@ -883,10 +924,90 @@ fn vector(o: *Output, name: []const u8, v: []const Operand) Error!bool {
         try emit(o, .{ .prefix = r[1], .op = r[2], .reg = list[0].reg.n, .rm = last, .vex = if (vex) .{ .v = if (list.len == 3) list[1].reg.n else 0, .long = long } else null });
         return true;
     };
-    if (!vex) for (shuffles) |r| if (eql(u8, name, r[0])) {
-        try need(v.len == 3 and isReg(v[0], .vector) and v[0].reg.size == 16 and (v[1] == .mem or isReg(v[1], .vector)) and v[2] == .imm);
-        try sized(v[1], if (r[3] == 0) 16 else r[3]);
-        try emit(o, .{ .prefix = r[1], .op = r[2], .reg = v[0].reg.n, .rm = v[1], .imm = .{ .value = v[2].imm, .size = 1 } });
+    for (shuffles) |r| if (eql(u8, bare, r[0])) {
+        const two = !vex or for ([_][]const u8{ "pshufd", "pshuflw", "pshufhw", "aeskeygenassist", "roundps", "roundpd", "pcmpestrm", "pcmpestri", "pcmpistrm", "pcmpistri" }) |x| {
+            if (eql(u8, bare, x)) break true;
+        } else false;
+        try need(v.len == @as(usize, if (two) 3 else 4) and v[v.len - 1] == .imm);
+        const long = sizeOf(v[0]) == 32;
+        for (v[0 .. v.len - 1], 0..) |x, i| try need((x == .mem and i != 0 and i == v.len - 2) or (isReg(x, .vector) and x.reg.size == sizeOf(v[0])));
+        try need(!long or (vex and r[3] == 0));
+        const rm = v[v.len - 2];
+        try sized(rm, if (r[3] == 0) sizeOf(v[0]) else r[3]);
+        try emit(o, .{ .prefix = r[1], .op = r[2], .reg = v[0].reg.n, .rm = rm, .imm = .{ .value = v[v.len - 1].imm, .size = 1 }, .vex = if (vex) .{ .v = if (two) 0 else v[1].reg.n, .long = long, .w = std.mem.startsWith(u8, bare, "gf2p8") } else null });
+        return true;
+    };
+    for (vexed) |r| if (eql(u8, name, r[0])) {
+        const two = eql(u8, bare, "testps") or eql(u8, bare, "testpd");
+        try need(v.len == @as(usize, if (two) 2 else 3));
+        for (v, 0..) |x, i| try need((x == .mem and i != 0 and i == v.len - 1) or (isReg(x, .vector) and x.reg.size == sizeOf(v[0])));
+        const long = v[0].reg.size == 32;
+        // They cross the halves, so there is no form without.
+        try need(long or !(eql(u8, name, "vpermd") or eql(u8, name, "vpermps")));
+        try sized(v[v.len - 1], v[0].reg.size);
+        try emit(o, .{ .prefix = r[1], .op = &.{ 0x0f, 0x38, r[2] }, .reg = v[0].reg.n, .rm = v[v.len - 1], .vex = .{ .v = if (two) 0 else v[1].reg.n, .long = long, .w = r[3] } });
+        return true;
+    };
+    for (gathers) |r| if (eql(u8, name, r[0])) {
+        try need(v.len == 3 and isReg(v[0], .vector) and v[1] == .mem and isReg(v[2], .vector) and v[2].reg.size == v[0].reg.size);
+        const m = v[1].mem;
+        const long = v[0].reg.size == 32 or m.lanes == 32;
+        // As many elements as indices, and the wider of the two fills the registers.
+        const count = @as(u8, if (long) 32 else 16) / @max(r[2], r[3]);
+        try need(m.lanes == @max(count * r[3], 16) and v[0].reg.size == @max(count * r[2], 16) and (m.size == 0 or m.size == r[2]));
+        // The three registers must differ, or the instruction faults.
+        try need(m.index.? != v[0].reg.n and m.index.? != v[2].reg.n and v[0].reg.n != v[2].reg.n);
+        try emit(o, .{ .prefix = 0x66, .op = &.{ 0x0f, 0x38, r[1] }, .reg = v[0].reg.n, .rm = v[1], .gather = true, .vex = .{ .v = v[2].reg.n, .long = long, .w = r[2] == 8 } });
+        return true;
+    };
+    for ([_]struct { []const u8, u8 }{ .{ "cvtpd2dq", 0xf2 }, .{ "cvttpd2dq", 0x66 } }) |r| if (eql(u8, bare, r[0])) {
+        try need(v.len == 2 and isReg(v[0], .vector) and v[0].reg.size == 16 and (v[1] == .mem or isReg(v[1], .vector)));
+        const size = sizeOf(v[1]);
+        // With VEX the size of the memory decides.
+        try need(size == 16 or (size == 32 and vex) or (size == 0 and !vex));
+        try emit(o, .{ .prefix = r[1], .op = "\x0f\xe6", .reg = v[0].reg.n, .rm = v[1], .vex = if (vex) .{ .long = size == 32 } else null });
+        return true;
+    };
+    if (eql(u8, bare, "lddqu")) {
+        try need(v.len == 2 and isReg(v[0], .vector) and v[1] == .mem and (vex or v[0].reg.size == 16));
+        try sized(v[1], v[0].reg.size);
+        try emit(o, .{ .prefix = 0xf2, .op = "\x0f\xf0", .reg = v[0].reg.n, .rm = v[1], .vex = if (vex) .{ .long = v[0].reg.size == 32 } else null });
+        return true;
+    }
+    if (eql(u8, bare, "maskmovdqu")) {
+        try need(v.len == 2 and isReg(v[0], .vector) and isReg(v[1], .vector) and v[0].reg.size == 16 and v[1].reg.size == 16);
+        try emit(o, .{ .prefix = 0x66, .op = "\x0f\xf7", .reg = v[0].reg.n, .rm = v[1], .vex = if (vex) .{} else null });
+        return true;
+    }
+    if (eql(u8, name, "vcvtps2ph")) {
+        try need(v.len == 3 and (v[0] == .mem or (isReg(v[0], .vector) and v[0].reg.size == 16)) and isReg(v[1], .vector) and v[2] == .imm);
+        try sized(v[0], v[1].reg.size / 2);
+        try emit(o, .{ .prefix = 0x66, .op = "\x0f\x3a\x1d", .reg = v[1].reg.n, .rm = v[0], .imm = .{ .value = v[2].imm, .size = 1 }, .vex = .{ .long = v[1].reg.size == 32 } });
+        return true;
+    }
+    // SSE4a: a field by two numbers, its length and where it starts, or by a register that holds both.
+    const extract = eql(u8, name, "extrq");
+    if (extract or eql(u8, name, "insertq")) {
+        const registers: usize = if (extract and v.len == 3) 1 else 2;
+        try need(v.len == 2 or v.len == registers + 2);
+        for (v[0..registers]) |x| try need(isReg(x, .vector) and x.reg.size == 16);
+        const prefix: u8 = if (extract) 0x66 else 0xf2;
+        if (v.len == 2) {
+            try emit(o, .{ .prefix = prefix, .op = "\x0f\x79", .reg = v[0].reg.n, .rm = v[1] });
+        } else {
+            for (v[registers..]) |x| {
+                try need(x == .imm);
+                try fits(x.imm, 1);
+            }
+            const both = (v[registers].imm & 0xff) | (v[registers + 1].imm & 0xff) << 8;
+            try emit(o, .{ .prefix = prefix, .op = "\x0f\x78", .reg = if (extract) 0 else v[0].reg.n, .rm = v[registers - 1], .imm = .{ .value = both, .size = 2 } });
+        }
+        return true;
+    }
+    for ([_]struct { []const u8, u8, u8 }{ .{ "movntss", 0xf3, 4 }, .{ "movntsd", 0xf2, 8 } }) |r| if (eql(u8, name, r[0])) {
+        try need(v.len == 2 and v[0] == .mem and isReg(v[1], .vector) and v[1].reg.size == 16);
+        try sized(v[0], r[2]);
+        try emit(o, .{ .prefix = r[1], .op = "\x0f\x2b", .reg = v[1].reg.n, .rm = v[0] });
         return true;
     };
     for (vector_moves) |r| if (eql(u8, bare, r[0])) {
@@ -949,26 +1070,33 @@ fn vector(o: *Output, name: []const u8, v: []const Operand) Error!bool {
         }
         return true;
     };
-    for ([_][]const u8{ "psllw", "pslld", "psllq", "psrlw", "psrld", "psrlq", "psraw", "psrad", "pslldq", "psrldq" }, 0..) |x, i| if (eql(u8, name, x)) {
-        try need(v.len == 2 and isReg(v[0], .vector) and v[0].reg.size == 16);
+    for ([_][]const u8{ "psllw", "pslld", "psllq", "psrlw", "psrld", "psrlq", "psraw", "psrad", "pslldq", "psrldq" }, 0..) |x, i| if (eql(u8, bare, x)) {
+        // With VEX the result is a register of its own.
+        try need(v.len == @as(usize, if (vex) 3 else 2) and isReg(v[0], .vector) and (vex or v[0].reg.size == 16));
+        const long = v[0].reg.size == 32;
+        const from = v[v.len - 2];
+        const by = v[v.len - 1];
+        try need(isReg(from, .vector) and from.reg.size == v[0].reg.size);
         const element = ([_]u8{ 1, 2, 3, 1, 2, 3, 1, 2, 3, 3 })[i];
         const digit: u4 = ([_]u4{ 6, 6, 6, 2, 2, 2, 4, 4, 7, 3 })[i];
-        if (v[1] == .imm) {
-            try emit(o, .{ .prefix = 0x66, .op = &.{ 0x0f, 0x70 + element }, .reg = digit, .rm = v[0], .imm = .{ .value = v[1].imm, .size = 1 } });
+        if (by == .imm) {
+            try emit(o, .{ .prefix = 0x66, .op = &.{ 0x0f, 0x70 + element }, .reg = digit, .rm = from, .imm = .{ .value = by.imm, .size = 1 }, .vex = if (vex) .{ .v = v[0].reg.n, .long = long } else null });
         } else {
-            try need(i < 8 and (v[1] == .mem or isReg(v[1], .vector)));
+            // The count has 16 bytes whatever the result has.
+            try need(i < 8 and (by == .mem or (isReg(by, .vector) and by.reg.size == 16)));
+            try sized(by, 16);
             const base: u8 = switch (digit) {
                 6 => 0xf0,
                 2 => 0xd0,
                 else => 0xe0,
             };
-            try emit(o, .{ .prefix = 0x66, .op = &.{ 0x0f, base + element }, .reg = v[0].reg.n, .rm = v[1] });
+            try emit(o, .{ .prefix = 0x66, .op = &.{ 0x0f, base + element }, .reg = v[0].reg.n, .rm = by, .vex = if (vex) .{ .v = from.reg.n, .long = long } else null });
         }
         return true;
     };
-    for ([_][]const u8{ "pmovmskb", "movmskps", "movmskpd" }, 0..) |x, i| if (eql(u8, name, x)) {
-        try need(v.len == 2 and isGp(v[0]) and v[0].reg.size >= 4 and isReg(v[1], .vector) and v[1].reg.size == 16);
-        try emit(o, .{ .prefix = if (i == 1) 0 else 0x66, .op = if (i == 0) "\x0f\xd7" else "\x0f\x50", .reg = v[0].reg.n, .rm = v[1] });
+    for ([_][]const u8{ "pmovmskb", "movmskps", "movmskpd" }, 0..) |x, i| if (eql(u8, bare, x)) {
+        try need(v.len == 2 and isGp(v[0]) and v[0].reg.size >= 4 and isReg(v[1], .vector) and (vex or v[1].reg.size == 16));
+        try emit(o, .{ .prefix = if (i == 1) 0 else 0x66, .op = if (i == 0) "\x0f\xd7" else "\x0f\x50", .reg = v[0].reg.n, .rm = v[1], .vex = if (vex) .{ .long = v[1].reg.size == 32 } else null });
         return true;
     };
     // `vfmadd213sd`: the order chooses 0x90, 0xa0 or 0xb0.

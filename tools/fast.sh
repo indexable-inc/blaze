@@ -1,7 +1,7 @@
 #!/bin/bash
 # The edit loop on a Mac: 3-4 s from an edit to a running program, where LLVM takes 35-50.
 #   tools/fast.sh test rust.mono rust.flow     run the tests whose name contains a filter
-#   tools/fast.sh test gate                    the whole correctness suite, compiler/gate_tests.txt
+#   tools/fast.sh test gate                    the whole correctness suite
 #   tools/fast.sh ladder ROOT --rung=bodies    run the ladder (any arguments of `zig build ladder --`)
 #   tools/fast.sh steady [PROGRAM.rs]          build it twice from nothing, compare every byte (ladder/steady.zig)
 #   tools/fast.sh random SECONDS [SEED]        edit a program at random and compare each check with one from nothing
@@ -61,10 +61,9 @@ elif [ "$what" = random ]; then
     done
 else
     [ $# -gt 0 ] || { echo "fast: name at least one test filter, such as rust.mono" >&2; exit 2; }
-    # Names hold no spaces, so the file's words are its lines.
-    if [ "$*" = gate ]; then set -- $(cat gate_tests.txt); fi
+    if [ "$*" = gate ]; then set --; fi
     filters=(); names=(); for f in "$@"; do filters+=(--test-filter "$f"); names+=("--filter=$f"); done
-    "$zig" test "${flags[@]}" -Odebug --dep sources -Mroot=src/all_tests.zig "-Msources=$out/sources.zig" "${filters[@]}" --test-runner test_runner.zig --test-no-exec -femit-bin="$out/test.$$"
+    "$zig" test "${flags[@]}" -Odebug --dep sources -Mroot=src/all_tests.zig "-Msources=$out/sources.zig" ${filters[@]+"${filters[@]}"} --test-runner test_runner.zig --test-no-exec -femit-bin="$out/test.$$"
     trap 'rm -rf "$out/test.$$" "$out/test.$$.dSYM"' EXIT
-    "$out/test.$$" "${names[@]}"
+    "$out/test.$$" ${names[@]+"${names[@]}"}
 fi

@@ -45,7 +45,7 @@ Future agents inherit your tools, not your effort. Spend now so that they do not
 | `tools/fast.sh ladder --score --rung=flow` | after an edit: borrow-check all 300 crates and list what got worse since the last such run; any rung but `code` |
 | `blaze-ladder --plan LEDGER` (`OUT/plan` of a round) | which causes to fix together, best first, for the most crates that compile whole; read it to pick work |
 | `blaze-ladder --slow LEDGER` (`OUT/slow`) | crates and functions with the most instructions, crates with the most memory |
-| `blaze-ladder --score [--since=OLD] [--seconds=20]` | a crate that crashes, takes longer or needs over 4 GB costs its own row; stopped early, `LEDGER.part/journal` reads as a ledger |
+| `blaze-ladder --score [--since=OLD] [--limit=300]` | a crate that crashes, needs more than 300 G instructions or 4 GB costs its own row; stopped early, `LEDGER.part/journal` reads as a ledger |
 | `blaze-ladder --rows LEDGER TEXT` | every row with TEXT in its reason, item, file or source line, with its crate |
 | `blaze-ladder --compare OLD NEW` (ledgers of two rounds) | every function that was ok and is not, by cause, with places and the command that reruns one |
 | `tools/zig-reach.sh [ROOT.zig..]` | Zig files no program or suite imports |
@@ -76,7 +76,7 @@ Future agents inherit your tools, not your effort. Spend now so that they do not
 
 ## Check (in `compiler/`)
 
-- Editing: `zig build check` (allowed on battery); `tools/fast.sh test <topic>` (Mac), `zig build test -Dfilter=<topic>` elsewhere and for aarch64 code generation. Full gate: `tools/gate.sh` (`zig build gate` and the tests in `compiler/gate_tests.txt` as x86-64 under Rosetta: tests, format, Linux and Windows checks in one parallel run); `land.sh` runs it, once.
+- Editing: `zig build check` (allowed on battery); `tools/fast.sh test <topic>` (Mac), `zig build test -Dfilter=<topic>` elsewhere and for aarch64 code generation. Full gate: `tools/gate.sh` (`zig build gate` and the tests as x86-64 under Rosetta: tests, format, Linux and Windows checks in one parallel run); `land.sh` runs it, once.
 - Codegen or kernels: + `zig build test-bench`. OS, install, release: + ReleaseFast.
 - CI: every PR, macOS + Linux + Windows. Draft PR = how to test a system you lack. Diff failures against `main`.
 - Rust code: `blaze`, never `cargo`; `rustc` only as an oracle. Native `blaze check`: exit 0 = checked, 1 = program errors, 2 = incomplete. [Focused runs](.agents/skills/blaze/SKILL.md#focus-a-run).

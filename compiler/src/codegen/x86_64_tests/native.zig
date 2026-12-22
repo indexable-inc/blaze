@@ -79,7 +79,7 @@ test "x86 native module covers every SSA opcode and rebases address patches" {
     const fault_id = try m.addFunction(a, try fault.finish());
     var covered: std.EnumSet(ssa.Op) = .{};
     for (m.functions.items) |f| for (f.insts.items(.op)) |op| covered.insert(op);
-    // A landing pad compiles, but its module needs tables that nothing writes yet.
+    // A landing pad compiles, but its module needs a personality, which the tables name.
     var pads: ssa.Module = .{};
     defer pads.deinit(a);
     var caller = try builder("caller");

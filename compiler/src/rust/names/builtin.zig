@@ -482,7 +482,7 @@ fn expandInner(c: *Crate, h: *const Crate, scope: ids.Def, name: []const u8, p: 
             "__variant::<&'static str>";
         const result = try generated(c.a, v, start, source);
         const row = h.row(variant);
-        if (h.table.resolve(row.parent, .values, &.{row.name}, false)) |res| {
+        if (h.table.resolve(row.parent, .values, &.{row.name}, .scope)) |res| {
             if (res.unresolved != 0 or res.res != .def) return error.MissingConstructor;
             const child = res.res.def;
             if (h.row(child).kind != .constructor) return error.MissingConstructor;

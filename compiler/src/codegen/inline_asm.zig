@@ -138,6 +138,8 @@ const Maker = struct {
         for ([_]?Slot{ op.in, op.out }) |slot| {
             const n = (slot orelse continue).size;
             const byte = !m.arm and p.file == .gp and if (op.explicit) x86.general(op.name).?.size == 1 else std.mem.eql(u8, op.name, "reg_byte");
+            // Only the names of ymm registers say that the processor has 32 bytes.
+            if (n == 32 and !m.arm and p.file == .vector and op.name[0] == 'y') continue;
             const whole = n == 1 or n == 2 or n == 4 or n == 8 or n == 16;
             const ok = whole and if (p.file == .vector) n <= 16 and (m.arm or n >= 4) else if (m.arm) n <= 8 else if (byte) n == 1 else n >= 2 and n <= 8;
             if (!ok) return error.RegisterOperand;
@@ -255,6 +257,7 @@ const Maker = struct {
             return m.say("{s}{s} {s}, [{s}, #{d}]", .{ if (load) "ldr" else "str", suffix, try m.registerName(p, slot.size), from, slot.offset });
         }
         if (p.file == .vector) {
+            if (slot.size == 32) return if (load) m.say("vmovups ymm{d}, [{s} + {d}]", .{ p.n, from, slot.offset }) else m.say("vmovups [{s} + {d}], ymm{d}", .{ from, slot.offset, p.n });
             const op = switch (slot.size) {
                 4 => "movss",
                 8 => "movsd",
@@ -346,6 +349,15 @@ const Maker = struct {
             if (outputs) try m.stack(.{ .file = .gp, .n = free[0] }, 0, 8, sp, true);
             for (m.b.operands, m.places) |op, place| if (op == .reg) if (op.reg.out) |slot| try m.move(place.?, slot, free[0], false);
             if (m.b.exit) |at| try m.move(.{ .file = .gp, .n = free[1] }, .{ .offset = at, .size = 8 }, free[0], false);
+            // Upper halves that hold something make the SSE code of the caller slow.
+            for (m.b.operands) |op| if (op == .reg) {
+                const wide = for ([_]?Slot{ op.reg.in, op.reg.out }) |slot| {
+                    if (slot) |x| if (x.size == 32) break true;
+                } else false;
+                if (!wide) continue;
+                try m.say("vzeroupper", .{});
+                break;
+            };
             for (saved.items) |row| try m.stack(row[0], row[1], width, sp, true);
             if (m.arm) try m.say("add sp, sp, #{d}\nret", .{size}) else try m.say("add rsp, {d}\nret", .{size});
         }

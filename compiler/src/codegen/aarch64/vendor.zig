@@ -4,18 +4,11 @@
 const std = @import("std");
 const eql = std.mem.eql;
 
-/// What the call passes or returns. `size`: bytes of one element; `count`: how many a vector has.
-pub const Shape = union(enum) {
-    vector: struct { size: u8, count: u8 },
-    float: u8,
-    int: u8,
-    pointer,
-    /// The instruction holds the number.
-    constant: i128,
-};
+const vendor = @import("../vendor.zig");
+const Shape = vendor.Shape;
 /// Vectors take the vector registers from 0 up in the order of the arguments, and so do scalars where
 /// `scalars` says so. What is left but constants takes the general ones. Results start again from 0.
-pub const Text = struct { text: []const u8, scalars: bool = true, general_result: bool = false };
+const Text = struct { text: []const u8, scalars: bool = true, general_result: bool = false };
 
 const Form = union(enum) {
     /// The result, then every argument.
@@ -56,8 +49,23 @@ pub const Row = struct {
         };
     }
 
+    pub fn call(row: Row, a: std.mem.Allocator, args: []const Shape, out: []const Shape) !vendor.Call {
+        const x = try row.text(a, args, out);
+        var in: std.ArrayList([]const u8) = .empty;
+        var next: [2]u32 = .{ 0, 0 };
+        for (args) |s| {
+            if (s == .constant) continue;
+            const file = @intFromBool(s == .pointer or (s != .vector and !x.scalars));
+            try in.append(a, try std.fmt.allocPrint(a, "{c}{d}", .{ "vx"[file], next[file] }));
+            next[file] += 1;
+        }
+        const results = try a.alloc([]const u8, out.len);
+        for (results, 0..) |*r, n| r.* = try std.fmt.allocPrint(a, "{c}{d}", .{ "vx"[@intFromBool(x.general_result)], n });
+        return .{ .text = x.text, .in = in.items, .out = results };
+    }
+
     /// `out`: the results, of which a load of several registers has as many.
-    pub fn text(row: Row, a: std.mem.Allocator, args: []const Shape, out: []const Shape) !Text {
+    fn text(row: Row, a: std.mem.Allocator, args: []const Shape, out: []const Shape) !Text {
         const name = row.name orelse row.id;
         const bad = error.InvalidVendorIntrinsic;
         var w: Writer = .{ .a = a };

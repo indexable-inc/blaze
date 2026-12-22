@@ -79,7 +79,7 @@ pub const Need = union(enum) {
     site: Place,
 
     pub const Callee = struct { key: T, signature: T, location: bool };
-    pub const Form = enum { own, thread, external };
+    pub const Form = union(enum) { own, thread, external, function: T };
 };
 
 /// The memory of a constant.
@@ -125,6 +125,9 @@ pub const Failure = struct {
 
 pub const Record = struct {
     needs: []const Need,
+    /// The most goals that were open at once while this was made, at `recursion.default`. What the lane knew already
+    /// is not in it, so two that are equal can differ here.
+    deepest: usize = 0,
     result: union(enum) {
         /// Null where nobody keeps code.
         code: ?Code,
@@ -334,7 +337,7 @@ pub const Variant = struct {
             }
             break :new slot.value_ptr.*;
         };
-        if (std.debug.runtime_safety) std.debug.assert(known.result == .private or record.result == .private or deep(known.*, record.*));
+        if (std.debug.runtime_safety) std.debug.assert(known.result == .private or record.result == .private or (deep(known.needs, record.needs) and deep(known.result, record.result)));
         return known;
     }
 
@@ -380,6 +383,7 @@ pub const Lane = struct {
         l.scratch = .init(backing);
         l.worker = db.worker(db.a, try db.memo.join());
         l.worker.query_scratch = backing;
+        l.worker.program_limit = @import("../recursion.zig").default;
         try l.start();
     }
 
@@ -417,6 +421,7 @@ pub const Lane = struct {
         l.asks.list.clearRetainingCapacity();
         l.asks.roots.clearRetainingCapacity();
         q.faults.clearRetainingCapacity();
+        q.deepest = 0;
         l.out.fault = null;
         l.out.step = null;
         l.out.member = "";
@@ -439,7 +444,7 @@ pub const Lane = struct {
         };
         if (failure) |err| if (err == error.OutOfMemory) return error.OutOfMemory;
         var w: Writer = .{ .a = l.scratch.allocator(), .queue = queue };
-        const record: Record = if (queue.outside) private else blk: {
+        var record: Record = if (queue.outside) private else blk: {
             w.collect(&l.asks) catch |err| if (err == error.OutsideRecord) break :blk private else return err;
             if (failure) |err| break :blk .{ .needs = w.needs.items, .result = .{ .failed = .{
                 .err = err,
@@ -454,6 +459,7 @@ pub const Lane = struct {
             const written = w.code(done.id, done.function) catch |err| if (err == error.OutsideRecord) break :blk private else return err;
             break :blk .{ .needs = w.needs.items, .result = .{ .code = written } };
         };
+        record.deepest = q.deepest;
         // An impl for a type that is refused could be one for any type. So a program can fail because of a crate that
         // the next one lacks, and nothing in the record names it.
         const own = l.variant.db == null and (record.result == .failed or !reaches(l.queue.ts.global, record));
@@ -577,20 +583,29 @@ const Writer = struct {
 
     fn static(w: *Writer, d: ids.Def) !void {
         const pool = &w.queue.pool;
-        if (pool.threads.contains(d)) {
-            _ = try w.need(.{ .static = .{ .def = d, .form = .thread } });
-            return;
-        }
-        const id = pool.statics.get(d) orelse return;
+        const form: Need.Form = switch (pool.standing(d) orelse return) {
+            .thread => {
+                _ = try w.need(.{ .static = .{ .def = d, .form = .thread } });
+                return;
+            },
+            .external => .external,
+            .own => .own,
+            .function => |key| form: {
+                try w.function(key);
+                try w.address(key);
+                break :form .{ .function = key };
+            },
+        };
+        const id = pool.statics.get(d).?;
         if (w.named.contains(id)) return;
-        try w.named.put(w.a, id, try w.need(.{ .static = .{ .def = d, .form = if (pool.image(id).external != null) .external else .own } }));
+        try w.named.put(w.a, id, try w.need(.{ .static = .{ .def = d, .form = form } }));
     }
 
     fn datum(w: *Writer, id: constants.ImageId) anyerror!u32 {
         if (w.known.get(id)) |at| return at;
         const image = w.queue.pool.image(id);
         // Memory that something may write to is one object, so it cannot be copied.
-        if (image.writable or image.static or image.missing != null) return error.OutsideRecord;
+        if (image.writable or image.static or image.state == .missing) return error.OutsideRecord;
         const links = try w.a.alloc(Datum.Link, image.pointers.len);
         for (image.pointers, links) |p, *to| to.* = .{ .offset = p.offset, .to = try w.target(p.target) };
         const at: u32 = @intCast(w.data.items.len);
@@ -674,7 +689,7 @@ fn reaches(global: *const ty.Global, x: anytype) bool {
 /// Whether the program says what runs under this name: a foreign declaration, or a definition that gives way.
 fn declared(queue: *Queue, key: T) !bool {
     const d = queue.ts.get(key).fn_def.def;
-    if (d.crate >= queue.q.db.crates.len or queue.q.kind(d) != .fn_ or queue.q.node(d) != .item_fn) return false;
+    if (d.isMade() or queue.q.kind(d) != .fn_ or queue.q.node(d) != .item_fn) return false;
     return queue.q.node(d).item_fn.body == .none or adapters.linkage(queue.q, d) != .external;
 }
 

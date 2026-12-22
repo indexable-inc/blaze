@@ -301,7 +301,7 @@ fn structural(s: anytype, req: Requirement, k: ty.Kind) anyerror!?Result {
         .coroutine => |c| {
             if (s.table.coroutines.contains(c.def)) {
                 // Its body is not checked to the end, so nobody knows yet what it holds. The proof comes with the graph.
-                s.closure_reads +%= 1;
+                s.askedAbout(@import("../infer.zig").unknown);
                 try s.table.owed.append(s.table.a, .{ .def = .none, .need = .{ .goal = try s.traitGoal(req.tr, try s.ts.list(&.{.of(.ty, try s.ts.make(k))})) }, .args = .no_args });
                 return yes;
             }
@@ -408,6 +408,9 @@ fn callable(s: anytype, item: query.LangItem, k: ty.Kind, goal: Term, args: []co
     };
     var params: Term = .no_args;
     var guess = false;
+    // The future of `call_once`, where it is not the one that every other call returns.
+    var moved: ?Def = null;
+    var unsure = false;
     const sig: query.Signature = switch (k) {
         .fn_ptr => |ptr| .{ .regions = ptr.regions, .sig = ptr.sig, .constness = .not, .has_self = false },
         .fn_def => |f| blk: {
@@ -421,8 +424,12 @@ fn callable(s: anytype, item: query.LangItem, k: ty.Kind, goal: Term, args: []co
             guess = info.known == .signature;
             // Only an `AsyncFn*` lets what a call returns borrow from the closure.
             if (k == .coroutine_closure and !async_call and requested != .fn_once) {
-                if (info.lends) return check(false, goal);
+                if (info.moved != null) return check(false, goal);
                 guess = info.known != .all;
+            }
+            if (k == .coroutine_closure and requested == .fn_once) {
+                moved = info.moved;
+                unsure = info.known != .all;
             }
             break :blk info.signature;
         },
@@ -455,7 +462,7 @@ fn callable(s: anytype, item: query.LangItem, k: ty.Kind, goal: Term, args: []co
     // An input still to be inferred can become a type without lifetimes only where the goal has none.
     if (closure and sig.regions == 0 and s.ts.flags(args[1].term()).has_placeholder) return check(false, goal);
     if (guess and requested != .fn_once) return @import("root.zig").ambiguous;
-    const out = values[values.len - 1].term();
+    const out = if (moved) |def| try s.ts.make(.{ .coroutine = .{ .def = def, .args = params } }) else values[values.len - 1].term();
     const p = s.ts.get(goal);
     // The caller has to hold what it gets back. A closure's body has shown that already.
     if (!closure and p == .is_trait) if (s.q.lang(.sized)) |sized| {
@@ -478,6 +485,7 @@ fn callable(s: anytype, item: query.LangItem, k: ty.Kind, goal: Term, args: []co
         };
     }
     if (p == .is_projection) {
+        if (unsure) return @import("root.zig").ambiguous;
         // A function's written output can name an associated type.
         const target = p.is_projection.term.term();
         return try s.says(goal, out, if (erased) try fold.erase(s.ts, target) else target);
