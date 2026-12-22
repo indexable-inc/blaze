@@ -848,6 +848,19 @@ test "rust.body a trait gives str its operators" {
     try table.end();
 }
 
+test "rust.items `impl Trait` in the bounds of a parameter declares another one" {
+    const base = "#[lang=\"sized\"]trait Sized{} trait A{} impl A for u8{} trait It{type T;fn n(&self)->Self::T;} struct O<X>(X);impl<X> It for O<X>{type T=X;fn n(&self)->X{loop{}}} trait From<X>{fn from(x:X)->Self;} #[lang=\"fn_once\"]#[rustc_paren_sugar] trait FnOnce<A>{type Output;} ";
+    var t: Table = .{ .after = base };
+    t.row("fn f(){g(O(1u8));h::<_,u8>(O(1u8),2);}fn g<I:It<T=impl A>>(i:I){}fn h<I:It<T=impl A>,J>(i:I,j:J){}", null);
+    t.row("fn f(){g(O(true));}fn g<I:It<T=impl A>>(i:I){}", true);
+    t.row("fn f<I:It<T=impl It<T=impl A>>>(i:I){i.n().n();}", null);
+    t.row("fn f()->S{S::from(O(1u8))}struct S;impl<I:It<T=impl A>> From<I> for S{fn from(i:I)->S{S}}", null);
+    t.items("fn f<I>(i:I)where I:It<T=impl A>{}", "E0562");
+    t.items("struct S<I:It<T=impl A>>(I);", "E0562");
+    t.items("fn f<I:FnOnce(impl A)>(i:I){}", "E0562");
+    try t.end();
+}
+
 test "rust.items impls are apart only when a condition fails" {
     const dep = "#[lang=\"sized\"] pub trait Z{} #[lang=\"tuple_trait\"] pub trait Tu{} #[lang=\"fn_once\"] #[fundamental] #[rustc_paren_sugar] pub trait FnOnce<A>{#[lang=\"fn_once_output\"] type Output;}" ++
         " #[lang=\"fn_mut\"] #[fundamental] #[rustc_paren_sugar] pub trait FnMut<A>:FnOnce<A>{} pub trait Er{} impl !Er for &str{} pub trait Se{} impl<T> !Se for [T]{} impl<T,const N:usize> !Se for [T;N]{} pub trait Sk{} impl<T:Er> !Sk for [T]{} pub trait It{type I;} pub struct In<T>(T); impl<T> It for In<T>{type I=T;} #[fundamental] pub struct Bx<T>(T);";
