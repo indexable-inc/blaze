@@ -19,6 +19,7 @@
 const std = @import("std");
 const host = @import("mod.zig");
 const cache = @import("cache.zig");
+const Known = @import("known.zig").Known;
 const macros = @import("macros.zig");
 const Unit = @import("../package/units.zig").Unit;
 const S = []const u8;
@@ -70,6 +71,8 @@ pub const Store = struct {
     native: ?Digest = null,
     /// The `native` of the last finished run, for a run that makes programs.
     earlier: ?Digest = null,
+    /// What an earlier run of the command read.
+    known: ?*Known = null,
 
     /// Null when no run of this scheme finished yet.
     pub fn open(a: A, io: std.Io, home: S) !?Store {
@@ -172,7 +175,7 @@ pub const Store = struct {
     /// Names the two files that run a macro. The shim is not one of them.
     pub fn expanding(self: Store, a: A) !S {
         var h = std.crypto.hash.Blake3.init(.{});
-        for ([_]S{ try self.tool(a, "worker"), try self.macroLibrary(a) }) |path| cache.add(&h, &try cache.fileHash(self.io, Dir.cwd(), path));
+        for ([_]S{ try self.tool(a, "worker"), try self.macroLibrary(a) }) |path| cache.add(&h, &try Known.file(self.known, self.io, Dir.cwd(), path));
         return hex(a, cache.finish(&h));
     }
 
@@ -189,6 +192,7 @@ pub const Store = struct {
             .store = try Dir.cwd().openDir(self.io, try join(a, &.{ self.home, "records" }), .{}),
             .replay = replay,
             .immutable = replay,
+            .known = self.known,
         };
     }
 

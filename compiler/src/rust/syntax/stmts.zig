@@ -49,7 +49,7 @@ const Place = enum {
 fn statement(p: *P, place: Place) E!I {
     const at = p.at();
     const fragment = place != .listed;
-    if (p.tag() == .open_none and p.tokens.origin != null and p.tokens.origin.?[p.pos].forward_only) {
+    if (p.tag() == .open_none and p.tokens.origin != .file and p.tokens.origin.at(p.pos).forward_only) {
         _ = p.bump();
         const inner = try statement(p, .captured);
         _ = try p.expect(.close_none);

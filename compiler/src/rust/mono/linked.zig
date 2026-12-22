@@ -63,7 +63,7 @@ pub fn library(a: std.mem.Allocator, q: *Worker, block: ids.Def, target: ?Target
         if (!std.mem.eql(u8, v.word(@backingInt(tree.token(segments[0]))), "link")) continue;
         var i = @backingInt(attr.args.start);
         const end = @backingInt(attr.args.end);
-        if (end - i < 2 or v.tokens.tags[i] != .l_paren or v.mate[i] + 1 != end) return error.GapLinkedLibrary;
+        if (end - i < 2 or v.tokens.tags[i] != .l_paren or v.mate(i) + 1 != end) return error.GapLinkedLibrary;
         i += 1;
         var name: ?S = null;
         var kind: enum { dylib, framework, static, @"raw-dylib" } = .dylib;

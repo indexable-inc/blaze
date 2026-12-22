@@ -19,7 +19,7 @@ const Sink = struct {
         return .{ .a = queue.scratch, .ids = &queue.ids, .intrinsics = &queue.dispatch.intrinsics, .ts = queue.ts, .drops = &queue.drops, .jobs = @intCast(queue.jobs.items.len) };
     }
     fn body(self: *Sink, job: anytype) !void {
-        try @import("flow.zig").scan(self.a, &job.body, self);
+        try @import("flow.zig").scan(self.a, job.body, self);
         const hooks = job.assertions orelse return;
         var it = hooks.valueIterator();
         while (it.next()) |key| {

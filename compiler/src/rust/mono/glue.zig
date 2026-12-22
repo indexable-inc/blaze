@@ -133,7 +133,7 @@ const Glue = struct {
             // So does a witness.
             inline .pattern, .via => |v| return s.plan(solver, v.ty, end),
             .tuple => |tuple| return .{ .fields = try s.list(solver, ts.items(tuple.elems)) },
-            .closure => |closure| return .{ .fields = try s.list(solver, ts.items(try types.fold.subst(ts, (try solver.closure(closure.def)).captures, closure.args))) },
+            inline .closure, .coroutine_closure => |closure| return .{ .fields = try s.list(solver, ts.items(try types.fold.subst(ts, (try solver.closure(closure.def)).captures, closure.args))) },
             .array => |array| {
                 const last = try s.part(solver, array.elem) orelse return .{};
                 const n = ts.get(array.len);

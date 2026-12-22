@@ -30,7 +30,7 @@ const Pending = struct {
     ctx: Context,
     place: Place,
     segments: []const Symbol,
-    global: bool,
+    start: @import("imports.zig").Start,
     /// What the path means, if that is known. The call waits for another reason: a builtin reads what
     /// another call is still to declare, as `global_asm!(m!())` does, or the walk is `deep`.
     target: ?Def = null,
@@ -104,10 +104,10 @@ fn solve(w: *Walk) anyerror!void {
             const call = w.pending.items[i] orelse continue;
             const x = bang(c, call.place);
             const target = call.target orelse blk: {
-                if (call.segments.len == 1 and !call.global and !isOpaque(c, call.place, x.path)) {
+                if (call.segments.len == 1 and call.start == .scope and !isOpaque(c, call.place, x.path)) {
                     if (c.emitted.lookup(c, call.ctx.scope, call.segments[0], call.snapshot, null)) |d| break :blk d;
                 }
-                const res = macroPath(c, call.ctx.scope, call.place, x.path, call.segments, call.global) orelse continue;
+                const res = macroPath(c, call.ctx.scope, call.place, x.path, call.segments, call.start) orelse continue;
                 if (res.unresolved != 0) continue;
                 break :blk res.res.def;
             };
@@ -171,7 +171,7 @@ fn written(c: *const Crate, buf: ids.Buffer) struct { file: []const u8, depth: u
         .file => |file| return .{ .file = included orelse file, .depth = depth },
         .call => |call| {
             depth += 1;
-            if (included == null) if (c.builtins.files.get(source)) |x| {
+            if (included == null) if (c.texts.get(source)) |x| {
                 included = x.file;
             };
             source = call.buffer;
@@ -381,8 +381,8 @@ const Walk = struct {
                 const path = c.ast(p.buffer).as(.path, x.path);
                 if (path.segments.len == 0) return c.fault(p, .syntax, "empty macro path");
                 const seg = c.segments(.{ .buffer = p.buffer, .node = x.path }, try c.work.alloc(Symbol, path.segments.len));
-                var call: Pending = .{ .snapshot = c.current, .ctx = ctx, .place = p, .segments = seg, .global = path.global == .yes };
-                if (seg.len == 1 and !call.global and !isOpaque(c, p, x.path)) {
+                var call: Pending = .{ .snapshot = c.current, .ctx = ctx, .place = p, .segments = seg, .start = c.start(.{ .buffer = p.buffer, .node = x.path }) };
+                if (seg.len == 1 and call.start == .scope and !isOpaque(c, p, x.path)) {
                     call.target = w.lookup(seg[0]) orelse
                         (if (w.around) |body| body.localMacro(p, x.path) else null) orelse
                         // A late block starts after the module's textual scope closed.
@@ -465,7 +465,7 @@ const Walk = struct {
             .item_use => |x| {
                 const at: Place = .{ .buffer = p.buffer, .node = x.tree };
                 if (m.prelude_import) w.prelude = at;
-                try w.useTree(ctx.scope, at, vis, c.table.root, &.{}, false, 0);
+                try w.useTree(ctx.scope, at, vis, c.table.root, &.{}, .scope, 0);
             },
             .item_extern_crate => |x| {
                 const target = try c.externalCrate(name) orelse return c.fault(p, .unresolved_import, c.text(name));
@@ -512,14 +512,14 @@ const Walk = struct {
             else => {},
         }
     }
-    fn useTree(w: *Walk, scope: Def, p: Place, vis: Vis, above: Def, prefix: []const Symbol, global: bool, depth: u32) anyerror!void {
+    fn useTree(w: *Walk, scope: Def, p: Place, vis: Vis, above: Def, prefix: []const Symbol, begin: @import("imports.zig").Start, depth: u32) anyerror!void {
         const c = w.c;
         if (depth >= 128) return c.fault(p, .recursion_limit, "nested import");
         const t = c.ast(p.buffer);
         const u = t.as(.use_tree, p.node);
         var path = prefix;
         var root = above;
-        var absolute = global;
+        var start = begin;
         if (u.prefix != .none) {
             const q = t.as(.path, u.prefix);
             const buf = try c.a.alloc(Symbol, prefix.len + q.segments.len);
@@ -529,13 +529,13 @@ const Walk = struct {
             if (prefix.len == 0 and buf.len != 0) {
                 if (lexical.macroMark(c, p, u.prefix)) |d| root = c.home(d).table.root;
             }
-            absolute = absolute or q.global == .yes;
+            if (prefix.len == 0 and start == .scope) start = c.useStart(.{ .buffer = p.buffer, .node = u.prefix });
         }
         if (u.kind == .nested) {
-            for (t.list(u.children)) |n| try w.useTree(scope, .{ .buffer = p.buffer, .node = n }, vis, root, path, absolute, depth + 1);
+            for (t.list(u.children)) |n| try w.useTree(scope, .{ .buffer = p.buffer, .node = n }, vis, root, path, start, depth + 1);
         } else {
-            var request: @import("imports.zig").Use = .{ .scope = scope, .root = root, .path = path, .global = absolute, .glob = u.kind == .glob, .alias = if (u.rename.unwrap()) |tok| try c.hygienic(scope, p, tok) else try w.imported(scope, p, u), .vis = vis, .place = p, .token = t.token(p.node) };
-            if (!absolute and !request.glob and path.len == 1) {
+            var request: @import("imports.zig").Use = .{ .scope = scope, .root = root, .path = path, .start = start, .glob = u.kind == .glob, .alias = if (u.rename.unwrap()) |tok| try c.hygienic(scope, p, tok) else try w.imported(scope, p, u), .vis = vis, .place = p, .token = t.token(p.node) };
+            if (start == .scope and !request.glob and path.len == 1) {
                 const textual = w.lookup(path[0]);
                 if (textual) |d| request.textual = exported(c, d);
                 try w.reexports.append(c.work, .{ .snapshot = c.current, .scope = scope, .name = path[0], .use = @intCast(c.table.uses.items.len), .textual = textual });
@@ -598,7 +598,7 @@ const Walk = struct {
         var sub = ctx;
         sub.depth += 1;
         sub.macro_depth += 1;
-        if (c.builtins.files.get(buffer)) |file| sub.dir = Dir.root(file.file);
+        if (c.texts.get(buffer)) |file| sub.dir = Dir.root(file.file);
         return sub;
     }
     fn expanded(w: *Walk, ctx: Context, out: Place) anyerror!void {
@@ -704,7 +704,7 @@ pub fn expandBody(c: *Crate, owner: Def, local: ?Def, p: Place, n: tree.Index, a
     const tokens = c.proc(p) orelse blk: {
         var target: ?Def = if (seg.len == 1 and q.global == .no and !isOpaque(c, p, n)) local orelse c.textual(owner, seg[0]) else null;
         if (target == null) {
-            if (macroPath(c, c.scope(owner), p, n, seg, q.global == .yes)) |r| {
+            if (macroPath(c, c.scope(owner), p, n, seg, c.start(path))) |r| {
                 if (r.unresolved == 0) target = r.res.def;
             }
         }

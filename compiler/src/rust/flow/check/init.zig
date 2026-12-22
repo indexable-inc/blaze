@@ -94,6 +94,7 @@ const Paths = struct {
 };
 
 const Plan = @import("../linear.zig").Plan;
+const teardown = @import("../teardown.zig");
 const Analysis = struct {
     plan: Plan,
     ts: ty.Types,
@@ -112,6 +113,7 @@ const Analysis = struct {
     fault: ?Fault = null,
     reporting: bool = false,
     unwinding: bool = false,
+    ends: ?*teardown.Ends = null,
 
     fn edge(self: *Analysis, target: g.Block) !void {
         if (self.reporting) return;
@@ -131,8 +133,25 @@ const Analysis = struct {
 
     fn unwind(self: *Analysis, action: g.Unwind) !void {
         switch (action) {
-            .cleanup => |target| try self.edge(target),
+            .cleanup => |target| {
+                try self.edge(target);
+                if (self.ends) |ends| self.judge(ends);
+            },
             .resume_, .unreachable_, .terminate => {},
+        }
+    }
+
+    /// What each contextual end would meet if the unwind started here.
+    fn judge(self: *Analysis, ends: *teardown.Ends) void {
+        const fault = self.fault;
+        defer self.fault = fault;
+        for (ends.drops, ends.key) |d, *state| {
+            const drop = self.body.blocks[@backingInt(d)].terminator.drop;
+            state.* = .free;
+            if (!self.plan.owed(self.state, .{ .move = drop.place })) continue;
+            self.fault = null;
+            if (drop.with.? == .call) self.read(drop.with.?.call.context);
+            state.* = if (self.fault == null and !self.divided(drop.place)) .owed else .lost;
         }
     }
 
@@ -466,6 +485,10 @@ const Analysis = struct {
 };
 
 pub fn check(a: std.mem.Allocator, ts: ty.Types, b: *const g.Body, plan: Plan) !?Fault {
+    return examine(a, ts, b, plan, null);
+}
+/// With `ends`, the body gets a cleanup path for each state that its contextual ends can meet.
+pub fn examine(a: std.mem.Allocator, ts: ty.Types, b: *const g.Body, plan: Plan, ends: ?*teardown.Ends) !?Fault {
     const n = b.blocks.len;
     var paths: Paths = .{};
     defer paths.ids.deinit(a);
@@ -518,6 +541,20 @@ pub fn check(a: std.mem.Allocator, ts: ty.Types, b: *const g.Body, plan: Plan) !
     }
     try analysis.edge(.entry);
     while (analysis.work.pop()) |at| try analysis.transfer(order.blocks[at]);
+    if (ends) |all| {
+        analysis.reporting = true;
+        analysis.ends = all;
+        for (order.at, 0..) |at, i| {
+            const id: g.Block = @fromBackingInt(@as(u32, @intCast(i)));
+            const block = &b.blocks[i];
+            if (at == @import("../order.zig").none or !seen[at] or block.cleanup) continue;
+            const head = teardown.unwindOf(block.terminator) orelse continue;
+            @memset(all.key, .free);
+            try analysis.transfer(id);
+            try all.enter(id, head);
+        }
+        return null;
+    }
     // An additional predecessor can change E0381 to E0382. Only revisit
     // rejected bodies, in stable block order, after all loops converge.
     if (analysis.fault == null) return null;

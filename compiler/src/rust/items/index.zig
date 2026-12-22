@@ -84,6 +84,8 @@ pub const ImplIterator = struct {
 };
 
 pub const Index = struct {
+    /// Whoever maps an image sets it.
+    pub const unsaved = .{"base"};
     base: ?*const Index = null,
     ranges: IdMap(Key, Range) = .empty,
     defs: []const Def = &.{},

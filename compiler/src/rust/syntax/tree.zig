@@ -4,6 +4,8 @@
 const std = @import("std");
 const tokens = @import("tokens.zig");
 const A = std.mem.Allocator;
+const Near = @import("../../store/near.zig").Near;
+const Sparse = @import("../../store/sparse.zig").Sparse;
 const Hazards = @import("hazard.zig").Set;
 
 pub const Index = enum(u32) {
@@ -296,42 +298,88 @@ pub const Error = struct { token: Token, message: []const u8 };
 
 /// Payloads of up to two words sit in the node; longer ones in `extra`. A `path` of nothing but segments, which nearly
 /// all are, has only their list in the node. Any other has `long_path` in `b`.
+/// A path of one segment, like most, has a `b` of zero.
 pub const Row = struct { tag: Tag, token: Token, a: u32, b: u32 };
 
 const long_path = std.math.maxInt(u32);
 const Path = @FieldType(Node, "path");
 
 pub const Tree = struct {
+    /// The nodes of a parsed tree. Those in `rows` came after them.
+    kept: Kept = .{},
     rows: std.MultiArrayList(Row) = .empty,
-    extra: std.ArrayList(u32) = .empty,
+    /// The words of a node that has more than two.
+    payloads: std.ArrayList(u32) = .empty,
+    lists: std.ArrayList(Index) = .empty,
     /// Messages are static text.
     errors: std.ArrayList(Error) = .empty,
 
     pub fn deinit(self: *Tree, a: A) void {
         self.rows.deinit(a);
-        self.extra.deinit(a);
+        self.payloads.deinit(a);
+        self.lists.deinit(a);
         self.errors.deinit(a);
         self.* = undefined;
+    }
+
+    const Kept = struct {
+        tags: []const Tag = &.{},
+        tokens: Near = .empty,
+        a: Near = .empty,
+        /// Zero for most.
+        b: Sparse(u32) = .{},
+        payloads: Near = .empty,
+
+        fn of(keep: A, rows: std.MultiArrayList(Row).Slice, payloads: []const u32) A.Error!Kept {
+            const b = rows.items(.b);
+            var seconds: Sparse(u32).Builder = try .init(keep, b.len, b.len - std.mem.countScalar(u32, b, 0));
+            for (b, 0..) |x, i| if (x != 0) seconds.put(@intCast(i), x);
+            return .{
+                .tags = try keep.dupe(Tag, rows.items(.tag)),
+                .tokens = try .of(keep, @ptrCast(rows.items(.token))),
+                .a = try .of(keep, rows.items(.a)),
+                .b = seconds.finish(),
+                .payloads = try .of(keep, payloads),
+            };
+        }
+    };
+
+    pub fn len(self: *const Tree) usize {
+        return self.kept.tags.len + self.rows.len;
+    }
+
+    /// How many nodes it can have before it moves.
+    pub fn capacity(self: *const Tree) usize {
+        return self.kept.tags.len + self.rows.capacity;
     }
 
     /// A copy at its exact size, for a tree built in scratch memory, with room for `paths` more
     /// attributes of one segment.
     pub fn exact(self: *const Tree, a: A, paths: usize) A.Error!Tree {
-        var extra: std.ArrayList(u32) = try .initCapacity(a, self.extra.items.len + paths * comptime (1 + words(@FieldType(Node, "attr"))));
-        extra.appendSliceAssumeCapacity(self.extra.items);
+        var lists: std.ArrayList(Index) = try .initCapacity(a, self.lists.items.len + paths);
+        lists.appendSliceAssumeCapacity(self.lists.items);
+        std.debug.assert(self.kept.tags.len == 0);
+        var rows: std.MultiArrayList(Row) = .empty;
+        if (paths != 0) try rows.setCapacity(a, 3 * paths);
         return .{
-            .rows = try @import("../scratch.zig").exact(Row, a, self.rows, 3 * paths),
-            .extra = extra,
+            .kept = try .of(a, self.rows.slice(), self.payloads.items),
+            .rows = rows,
+            .payloads = try .initCapacity(a, paths * comptime words(@FieldType(Node, "attr"))),
+            .lists = lists,
             .errors = .fromOwnedSlice(try a.dupe(Error, self.errors.items)),
         };
     }
 
     pub fn tag(self: *const Tree, n: Index) Tag {
-        return self.rows.items(.tag)[@backingInt(n)];
+        const i = @backingInt(n);
+        const kept = self.kept.tags;
+        return if (i < kept.len) kept[i] else self.rows.items(.tag)[i - kept.len];
     }
 
     pub fn token(self: *const Tree, n: Index) Token {
-        return self.rows.items(.token)[@backingInt(n)];
+        const i = @backingInt(n);
+        const kept = self.kept.tags.len;
+        return if (i < kept) @fromBackingInt(self.kept.tokens.at(i)) else self.rows.items(.token)[i - kept];
     }
 
     /// Whether a type that is written at `n` leaves a part of itself, a `_`, to inference.
@@ -359,7 +407,7 @@ pub const Tree = struct {
         return n;
     }
     pub fn list(self: *const Tree, l: List) []const Index {
-        return @ptrCast(self.extra.items[l.start..][0..l.len]);
+        return self.lists.items[l.start..][0..l.len];
     }
 
     pub fn get(self: *const Tree, n: Index) Node {
@@ -370,21 +418,34 @@ pub const Tree = struct {
 
     /// The payload of a node whose tag is known.
     pub fn as(self: *const Tree, comptime t: Tag, n: Index) @FieldType(Node, @tagName(t)) {
-        const i = @backingInt(n);
-        std.debug.assert(self.rows.items(.tag)[i] == t);
+        std.debug.assert(self.tag(n) == t);
         const P = @FieldType(Node, @tagName(t));
         const n_words = comptime words(P);
-        const a = self.rows.items(.a)[i];
+        if (n_words == 0) return decode(P, &.{});
+        const a = self.word(.a, n);
         if (P == Path) {
-            const b = self.rows.items(.b)[i];
-            if (b != long_path) return .{ .global = .no, .qself = .none, .trait_len = 0, .segments = .{ .start = a, .len = b } };
+            const b = self.word(.b, n);
+            if (b != long_path) return .{ .global = .no, .qself = .none, .trait_len = 0, .segments = .{ .start = a, .len = b ^ 1 } };
         }
-        if (n_words > 2) return decode(P, self.extra.items[a..][0..n_words]);
-        return decode(P, ([2]u32{ a, self.rows.items(.b)[i] })[0..n_words]);
+        if (n_words > 2) {
+            const kept = self.kept.payloads.len();
+            if (a >= kept) return decode(P, self.payloads.items[a - kept ..][0..n_words]);
+            var from: [n_words]u32 = undefined;
+            for (&from, a..) |*x, i| x.* = self.kept.payloads.at(i);
+            return decode(P, &from);
+        }
+        return decode(P, ([2]u32{ a, if (n_words == 2) self.word(.b, n) else 0 })[0..n_words]);
+    }
+
+    inline fn word(self: *const Tree, comptime which: enum { a, b }, n: Index) u32 {
+        const i = @backingInt(n);
+        const kept = self.kept.tags.len;
+        if (i >= kept) return self.rows.items(@field(std.MultiArrayList(Row).Field, @tagName(which)))[i - kept];
+        return if (which == .a) self.kept.a.at(i) else self.kept.b.get(i) orelse 0;
     }
 
     pub fn add(self: *Tree, a: A, at: Token, node: Node) A.Error!Index {
-        const id: Index = @fromBackingInt(@as(u32, @intCast(self.rows.len)));
+        const id: Index = @fromBackingInt(@as(u32, @intCast(self.len())));
         switch (node) {
             inline else => |payload, t| {
                 const encoded = encode(@TypeOf(payload), payload);
@@ -392,11 +453,11 @@ pub const Tree = struct {
                 const short = t == .path and payload.global == .no and payload.qself == .none and payload.trait_len == 0;
                 if (short) {
                     row.a = payload.segments.start;
-                    row.b = payload.segments.len;
+                    row.b = payload.segments.len ^ 1;
                 } else if (encoded.len > 2) {
                     if (t == .path) row.b = long_path;
-                    row.a = @intCast(self.extra.items.len);
-                    try self.extra.appendSlice(a, &encoded);
+                    row.a = @intCast(self.kept.payloads.len() + self.payloads.items.len);
+                    try self.payloads.appendSlice(a, &encoded);
                 } else {
                     if (encoded.len > 0) row.a = encoded[0];
                     if (encoded.len > 1) row.b = encoded[1];
@@ -408,8 +469,8 @@ pub const Tree = struct {
     }
 
     pub fn addList(self: *Tree, a: A, nodes: []const Index) A.Error!List {
-        const start: u32 = @intCast(self.extra.items.len);
-        try self.extra.appendSlice(a, @ptrCast(nodes));
+        const start: u32 = @intCast(self.lists.items.len);
+        try self.lists.appendSlice(a, nodes);
         return .{ .start = start, .len = @intCast(nodes.len) };
     }
 };
@@ -458,7 +519,7 @@ test "rust.syntax every node kind survives a round trip through its words" {
         try t.expectEqual(payload, tree.as(@field(Tag, name), id));
         try t.expectEqual(@field(Tag, name), std.meta.activeTag(tree.get(id)));
     }
-    const full = tree.extra.items.len;
+    const full = tree.payloads.items.len;
     for ([_]Path{
         .{ .global = .no, .qself = .none, .trait_len = 0, .segments = .{ .start = 7, .len = 2 } },
         .{ .global = .yes, .qself = .none, .trait_len = 0, .segments = .{ .start = 7, .len = 2 } },
@@ -467,5 +528,18 @@ test "rust.syntax every node kind survives a round trip through its words" {
         const id = try tree.add(t.allocator, @fromBackingInt(0), .{ .path = path });
         try t.expectEqual(path, tree.as(.path, id));
     }
-    try t.expectEqual(full + 2 * words(Path), tree.extra.items.len);
+    try t.expectEqual(full + 2 * words(Path), tree.payloads.items.len);
+    // A copy has the same nodes, and takes more.
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    var copy = try tree.exact(arena.allocator(), 1);
+    const more: Node = .{ .path = .{ .global = .no, .qself = .none, .trait_len = 0, .segments = .{ .start = 9, .len = 3 } } };
+    const added = try copy.add(arena.allocator(), @fromBackingInt(5), more);
+    try t.expectEqual(added, try tree.add(t.allocator, @fromBackingInt(5), more));
+    try t.expectEqual(tree.len(), copy.len());
+    for (0..tree.len()) |i| {
+        const n: Index = @fromBackingInt(@as(u32, @intCast(i)));
+        try t.expectEqual(tree.token(n), copy.token(n));
+        try t.expectEqual(tree.get(n), copy.get(n));
+    }
 }

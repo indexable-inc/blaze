@@ -62,17 +62,18 @@ fn Local(comptime C: type) type {
         }
         fn ends(s: *S, t: T, depth: usize) anyerror!void {
             if (try s.c.quiet(t)) return;
-            if (s.c.ts.get(t) == .closure) {
-                // No capture owes anything, or all of them count.
-                const v = s.c.ts.get(t).closure;
-                const captures = try fold.subst(s.c.ts, (try s.c.q.callable(v.def)).captures, v.args);
-                const before = s.list.items.len;
-                for (s.c.ts.items(captures)) |arg| try s.ends(arg.term(), depth + 1);
-                if (s.list.items.len == before) return;
-                s.list.shrinkRetainingCapacity(before);
-                return s.used(t);
+            switch (s.c.ts.get(t)) {
+                inline .closure, .coroutine_closure => |v| {
+                    // No capture owes anything, or all of them count.
+                    const captures = try fold.subst(s.c.ts, (try s.c.q.callable(v.def)).captures, v.args);
+                    const before = s.list.items.len;
+                    for (s.c.ts.items(captures)) |arg| try s.ends(arg.term(), depth + 1);
+                    if (s.list.items.len == before) return;
+                    s.list.shrinkRetainingCapacity(before);
+                    return s.used(t);
+                },
+                else => return walk(s, s.c.ts, t, depth),
             }
-            return walk(s, s.c.ts, t, depth);
         }
     };
 }

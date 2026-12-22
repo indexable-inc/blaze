@@ -124,7 +124,7 @@ const Set = struct {
             },
             .angle_args => |angle| for (t.list(angle.args)) |child| switch (t.get(child)) {
                 inline .assoc_eq, .assoc_bound => |binding, tag| {
-                    const name = src.tokens.text[@backingInt(binding.name)];
+                    const name = src.tokens.text.at(@backingInt(binding.name));
                     const found = try paths.constrained(q, d, tr, name, outer.regions);
                     const m = found.item;
                     var inner = outer.*;
@@ -196,7 +196,7 @@ const Set = struct {
                         if (t.tag(bounded) != .ty_path) continue;
                         const path = t.as(.path, t.as(.ty_path, bounded).path);
                         const segments = t.list(path.segments);
-                        if (q.source(d).tokens.text[@backingInt(t.token(segments[segments.len - 1]))] != q.name(item.def)) continue;
+                        if (q.source(d).tokens.text.at(@backingInt(t.token(segments[segments.len - 1]))) != q.name(item.def)) continue;
                         if (path.qself != .none) {
                             if (path.trait_len + 1 != segments.len and path.trait_len != 0 or !try namesSelf(q, d, path.qself)) continue;
                         } else {

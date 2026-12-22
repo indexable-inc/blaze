@@ -488,7 +488,7 @@ pub fn path(q: anytype, d: Def, c: *Context, n: Index) Error!ty.Ty {
         };
     }
     for (segments[pos..]) |seg| {
-        const sym = src.tokens.text[@backingInt(src.tree.token(seg))];
+        const sym = src.tokens.text.at(@backingInt(src.tree.token(seg)));
         const m = if (qualified) |r0| try member(q, d, r0, sym) else try inferred(q, d, subject, sym, self_owner);
         // A body infers the lifetimes that a declaration must name.
         if (c.holes == null and c.output != @as(?ty.Region, .re_erased) and try uninferred(q, d, m.args)) return q.fail(d, "E0212");

@@ -15,8 +15,10 @@ const T = ty.Ty;
 pub const Environment = struct {
     record: *const typed.Closure,
     ty: T,
-    /// The body is the coroutine of an `async fn`: the captures move into bindings of their own.
-    binds: bool = false,
+    /// The body is the future of a call. So many captures are its arguments, and move into bindings of their own.
+    binds: usize = 0,
+    /// Those of them that the source writes on a closure, whose own body says nothing about their types.
+    params: []const hir.Param = &.{},
     stand: std.array_hash_map.Auto(hir.Local, ?g.Local) = .empty,
 
     pub fn init(a: std.mem.Allocator, ts: ty.Types, record: *const typed.Closure, t: T) !Environment {
@@ -142,11 +144,14 @@ fn Rewrite(comptime S: type) type {
 pub fn emit(s: anytype, e: usize, t: T, d: g.Place, o: hir.Origin) anyerror!void {
     const value = s.ts.get(t);
     const kind: g.Aggregate = switch (value) {
-        .closure => |cl| .{ .closure = .{ .def = cl.def, .args = cl.args, .written = s.annotations.of(e) } },
+        inline .closure, .coroutine_closure => |cl| .{ .closure = .{ .def = cl.def, .args = cl.args, .written = s.annotations.of(e) } },
         .coroutine => |cl| .{ .coroutine = .{ .def = cl.def, .args = cl.args } },
         else => return error.GapClosureType,
     };
-    const def = if (value == .closure) value.closure.def else value.coroutine.def;
+    const def = switch (kind) {
+        inline .closure, .coroutine => |cl| cl.def,
+        else => unreachable,
+    };
     const info = s.t.closures[s.facts.closures.get(def) orelse return error.GapClosureInfo];
     const start = std.math.cast(u32, s.operands.items.len) orelse return error.TooManyOperands;
     for (info.captures) |cap| {
