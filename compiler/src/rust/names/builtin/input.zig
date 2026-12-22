@@ -22,7 +22,6 @@ pub const State = struct {
     checked: usize = 0,
     discriminants: std.AutoHashMapUnmanaged(ids.Crate, ids.Def) = .empty,
     inputs: std.AutoHashMapUnmanaged(ids.Span, Input) = .empty,
-    globals: std.AutoHashMapUnmanaged(Place, assembly.Input) = .empty,
 };
 
 const Builder = struct {
@@ -100,11 +99,14 @@ pub fn expand(c: *Crate, h: *const Crate, scope: ids.Def, p: Place, key: anytype
     switch (key) {
         .@"asm", .naked_asm, .global_asm => {
             const x = try assembly.parse(c.a, v, start, end, if (key == .@"asm") .inline_ else if (key == .naked_asm) .naked else .global);
+            try b.input(start, .{ .assembly = x });
             if (key == .global_asm) {
-                try c.builtins.globals.put(c.a, p, x);
+                if (c.ast(p.buffer).tag(p.node) != .item_macro_call) return error.ExpectedGlobalAssemblyItem;
+                const tokens_out = try tt.index(c.a, c.symbols, try b.finish(end), target);
+                const out = try c.parse(tokens_out, "", .{ .call = p }, .whole_expr);
+                _ = try c.add(.{ .kind = .global_asm, .parent = scope, .place = out, .name = .empty, .vis = .{ .restricted = scope } }, .{});
                 return error.BuiltinReported;
             }
-            try b.input(start, .{ .assembly = x });
         },
         .format_args, .format_args_nl, .const_format_args => try b.input(start, .{ .format = try formatted(c, scope, v, start, end, key == .format_args_nl) }),
         .assert, .core_panic, .std_panic, .unreachable_ => {

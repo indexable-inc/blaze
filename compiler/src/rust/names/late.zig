@@ -13,8 +13,8 @@ const Res = d.Res;
 pub fn resolve(a: A, c: *Crate, owner: ids.Def) !void {
     const row = c.row(owner);
     switch (row.kind) {
-        .fn_, .const_, .static, .assoc_fn, .assoc_const, .assoc_type, .trait, .trait_alias, .impl, .struct_, .union_, .enum_, .type_alias, .field, .variant => {},
-        .constructor, .macro, .module, .use, .extern_crate, .foreign_type, .foreign_mod, .param_lifetime, .param_const, .param_type, .global_asm, .closure, .anon_const, .opaque_type, .param_impl => return,
+        .fn_, .const_, .static, .assoc_fn, .assoc_const, .assoc_type, .trait, .trait_alias, .impl, .struct_, .union_, .enum_, .type_alias, .field, .variant, .global_asm => {},
+        .constructor, .macro, .module, .use, .extern_crate, .foreign_type, .foreign_mod, .param_lifetime, .param_const, .param_type, .closure, .anon_const, .opaque_type, .param_impl => return,
     }
     var w: Walk = .{ .a = a, .c = c, .owner = owner, .at = row.place };
     defer {

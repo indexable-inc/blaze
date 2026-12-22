@@ -137,6 +137,8 @@ test "rust.builtin lower consumes captures, repeated formatting, split assembly 
             \\#[rustc_diagnostic_item="Debug"] trait Inspect {}
             \\#[rustc_builtin_macro(format_args)] pub macro render($t:tt){}
             \\#[rustc_builtin_macro(asm)] pub macro machine($t:tt){}
+            \\#[rustc_builtin_macro(global_asm)] pub macro module_code($t:tt){}
+            \\module_code!("{0} {1}",sym target,const 42);
             \\struct Record(u32);
             \\fn target(){}
             \\pub fn sample(mut v:u32){
@@ -157,6 +159,14 @@ test "rust.builtin lower consumes captures, repeated formatting, split assembly 
     const c = try names.build(a, .{ .symbols = syms, .id = @fromBackingInt(0), .name = "sample", .file = "src/lib.rs", .read = fixture.read, .edition = .rust2024 });
     for (c.faults()) |f| std.debug.print("{s} {s}\n", .{ @tagName(f.code), f.text });
     try testlib.expectEqual(0, c.faults().len);
+    for (c.children(c.table.root)) |d| {
+        if (c.row(d).kind != .global_asm) continue;
+        const global = try main.lower(a, &c, d, syms);
+        const ops = global.exprs[@backingInt(global.value)].asm_.operands;
+        try testlib.expect(ops[0].sym.base.res == .def);
+        try testlib.expect(c.row(ops[1].const_).kind == .anon_const);
+        break;
+    } else return error.MissingDefinition;
     const root = c.lookup(c.table.root, .values, try c.intern("sample")) orelse return error.MissingDefinition;
     const body = try main.lower(a, &c, root.def, syms);
     var seen: [3]usize = @splat(0);

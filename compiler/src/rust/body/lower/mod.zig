@@ -66,6 +66,7 @@ pub fn lower(a: A, names: anytype, owner: ids.Def, symbols: *Symbols) Error!h.Bo
         },
         .item_static => |x| x.value,
         .item_const => |x| x.value,
+        .expr_builtin => if (names.row(owner).kind == .global_asm) place.node else return error.BodyOwner,
         else => return error.BodyOwner,
     };
     const value = try b.expr(n.unwrap() orelse return error.MissingBody);
