@@ -502,9 +502,8 @@ pub const Walk = struct {
             .param_self => |p| {
                 if (p.by_ref == .yes) try w.lifetime(p.lifetime.unwrap());
                 try w.visit(p.ty);
-                var k = w.key(t.token(n), .local);
-                k.name = try w.c.symbols.intern("self");
-                try w.push(k, .{ .local = w.at });
+                // A macro may take the word `self` from its caller and write the `&` itself.
+                try w.push(w.key(p.name, .local), .{ .local = w.at });
             },
             .path => try w.path(n, .types),
             .segment => |p| try w.visit(p.args),
@@ -692,6 +691,11 @@ test "rust.names macros written in a loop use its label, and given blocks end st
         }
     };
     for ([_]struct { Str, usize }{
+        // Names a `macro` writes into its caller's block: its own to see, and not shared by two calls.
+        .{ "macro weak($n:ident) { static WORD: () = (); use inner::part; let $n = (&WORD, part); } mod inner { pub static part: () = (); } fn f() { weak!(a); weak!(b); (a, b); }", 0 },
+        .{ "macro weak() { static WORD: () = (); } fn f() { weak!(); &WORD; }", 1 },
+        .{ "macro weak($n:ident) { static $n: () = (); } fn f() { weak!(WORD); &WORD; }", 0 },
+        .{ "macro weak() { { static WORD: () = (); { fn g() {} &WORD; } } } fn f() { weak!(); weak!(); }", 0 },
         .{ "fn f() { 'a: loop { macro_rules! next { () => { continue 'a } } next!(); } }", 0 },
         .{ "fn f() { 'a: loop { macro_rules! next { () => { break 'a } } { next!() } } }", 0 },
         // Not a label from the call, and not through a closure.

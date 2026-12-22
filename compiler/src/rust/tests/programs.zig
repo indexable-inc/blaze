@@ -3,6 +3,28 @@ const std = @import("std");
 const mono = @import("../mono/mod.zig");
 const compile = @import("../compile.zig");
 
+/// A table of programs, all of which run, so that one run names every row that fails:
+/// `rows.check(expectSource(..))` for each, then `try rows.end()`.
+pub const Rows = struct {
+    failed: usize = 0,
+
+    /// The program prints its own source.
+    pub fn check(rows: *Rows, result: anyerror!void) void {
+        result catch |err| {
+            std.debug.print("row failed: {t}\n", .{err});
+            rows.failed += 1;
+        };
+    }
+    /// One line for a row that is wrong. `note` says what else was found.
+    pub fn wrong(rows: *Rows, source: []const u8, expected: []const u8, got: []const u8, note: []const u8) void {
+        std.debug.print("row failed: {s} | expected {s}, got {s} {s}\n", .{ source, expected, got, note });
+        rows.failed += 1;
+    }
+    pub fn end(rows: Rows) !void {
+        if (rows.failed != 0) return error.RowsFailed;
+    }
+};
+
 /// Add the coordinator's reduced program as a call to expectSource. Supply
 /// an f() -> i32 and any additional declarations its body needs.
 pub fn expectSource(source: []const u8, expected: i32) !void {

@@ -134,6 +134,7 @@ pub const LazyJitEngine = struct {
             try image.extern_syms.ensureUnusedCapacity(a, 1);
             image.extern_syms.appendAssumeCapacity(try a.dupe(u8, sym));
         }
+        try image.linkData(a, module, self.data_start);
         self.arena = try self.backend.load(a, &image);
         errdefer self.arena.deinit();
         const pointers = try a.alloc(usize, n);
@@ -141,7 +142,7 @@ pub const LazyJitEngine = struct {
         const spans = try a.alloc(slots.SlotSpan, n);
         errdefer a.free(spans);
         // load already published the contiguous image and synchronized I-cache.
-        self.backend.cursor = std.mem.alignForward(usize, image.words.items.len * 4, 16);
+        self.backend.cursor = std.mem.alignForward(usize, self.backend.cursor, 16);
         self.table = .{ .allocator = a, .slots = pointers, .spans = spans, .slab = self.arena.mem, .cursor = self.backend.cursor };
         for (pointers, spans, image.fn_byte_offsets.items) |*ptr, *span, offset| {
             ptr.* = @intFromPtr(self.arena.mem.ptr) + offset;
@@ -273,6 +274,9 @@ pub const LazyJitEngine = struct {
                 for (patches) |p| words.items[p.word_idx] = arm.movz(p.rd, 0, 0);
             }
             summary.clobber_mask = ipo.computeArm64ClobberMask(words.items);
+            for (globals.items) |p| if (p.target == .thread) {
+                summary.clobber_mask |= @import("../codegen/aarch64/regalloc.zig").thread_lost;
+            };
         }
         return images.FnEntry{
             .compiled_key = key,
@@ -353,8 +357,13 @@ pub const LazyJitEngine = struct {
             relative(words, base, p, self.data_start + p.rodata_offset);
         }
         for (entry.global_patches) |p| {
-            if (p.offset > self.backend.globals.len - 64) return error.InvalidGlobal;
-            absolute(words, p, @intFromPtr(self.backend.globals.ptr) + p.offset);
+            switch (p.target) {
+                .global => |offset| {
+                    if (offset > self.backend.globals.len - 64) return error.InvalidGlobal;
+                    absolute(words, p, @intFromPtr(self.backend.globals.ptr) + offset);
+                },
+                .thread => |number| try self.backend.patchThread(words, base, p.word_idx, number),
+            }
         }
         for (entry.extern_patches) |p| {
             if (p.sym_id >= self.backend.externs.len or !std.mem.eql(u8, entry.extern_syms[p.sym_id], self.module.extern_syms.items[p.sym_id])) return error.InvalidExtern;

@@ -1,6 +1,7 @@
 const std = @import("std");
 
 test "rust.mono boxed objects run, end and measure what their vtable names" {
+    var rows: @import("../programs.zig").Rows = .{};
     const items = "#[lang=\"copy\"] trait Copy {} #[lang=\"drop\"] trait Drop {fn drop(&mut self);} #[lang=\"unsize\"] trait Unsize<T:PointeeSized>:PointeeSized{} #[lang=\"coerce_unsized\"] trait CoerceUnsized<T>{} " ++
         "#[lang=\"manually_drop\"] struct M<T>(T); #[lang=\"drop_glue\"] unsafe fn glue<T:PointeeSized>(_:&mut T){} #[lang=\"phantom_data\"] struct Phantom<T:PointeeSized>; " ++
         "#[rustc_intrinsic] unsafe fn size_of_val<T:PointeeSized>(p:*const T)->usize; #[rustc_intrinsic] unsafe fn align_of_val<T:PointeeSized>(p:*const T)->usize; " ++
@@ -24,7 +25,8 @@ test "rust.mono boxed objects run, end and measure what their vtable names" {
         // The object starts where its own alignment lets it, also inside another struct and behind a second pointer.
         .{ "fn go(l:*mut i32){let t=Tail{head:1,rest:Wide(1,30)}; let v:&Tail<dyn Show>=&t; let u=Tail{head:1,rest:7i32}; let w:&Tail<dyn Show>=&u; unsafe{*l=v.rest.show()+w.rest.show();}}", 37 },
         .{ "fn go(l:*mut i32){let t=Tail{head:1,rest:Tail{head:2,rest:Wide(1,30)}}; let v:&Tail<Tail<dyn Show>>=&t; let r=&v; let s=&r.rest.rest; unsafe{*l=s.show()+r.rest.head as i32+5;}}", 37 },
-    }) |row| try @import("../programs.zig").expectSource(items ++ row[0], row[1]);
+    }) |row| rows.check(@import("../programs.zig").expectSource(items ++ row[0], row[1]));
+    try rows.end();
 }
 
 test "rust.code unsizing through structs, to slices and to objects" {
@@ -42,6 +44,10 @@ test "rust.code unsizing through structs, to slices and to objects" {
         \\struct Counted<T:PointeeSized>{n:u8,data:T}
         \\trait Get{fn get(&self)->i32;} impl Get for i32{fn get(&self)->i32{*self}}
         \\#[rustc_intrinsic] const fn ptr_metadata<P:PointeeSized,M>(p:*const P)->M;
+        \\#[rustc_intrinsic] const fn aggregate_raw_ptr<P,D,M>(d:D,m:M)->P; #[rustc_intrinsic] const unsafe fn transmute<T,U>(x:T)->U;
+        \\#[rustc_intrinsic] const unsafe fn vtable_size(p:*const ())->usize; #[rustc_intrinsic] const unsafe fn vtable_align(p:*const ())->usize;
+        \\struct Table<T:PointeeSized>{at:*const (),of:Ghost<T>} const fn table(x:&dyn Get)->Table<dyn Get>{ptr_metadata(x as *const dyn Get)}
+        \\const fn facts(x:&dyn Get)->usize{unsafe{let p=transmute::<Table<dyn Get>,*const ()>(table(x)); vtable_size(p)*10+vtable_align(p)}}
         \\const fn sum(s:&[i32])->i32{let n:usize=ptr_metadata(s as *const [i32]); let mut i=0usize; let mut t=0; while i<n {t=t+s[i]; i=i+1;} t}
         \\fn hold<T:PointeeSized>(x:&T,tag:i32)->Held<T,i32>{Held{tag,raw:Raw{p:x},owns:Ghost}}
         \\
@@ -53,6 +59,10 @@ test "rust.code unsizing through structs, to slices and to objects" {
         "fn f()->i32{let c=Counted{n:7,data:[10i32,20]}; let s:&Counted<[i32]>=&c; sum(&s.data)+s.n as i32}",
         "fn f()->i32{let c=Counted{n:7,data:[10i32,20]}; let h:Held<Counted<[i32]>,i32>=hold(&c,7); let s=unsafe{&*h.raw.p}; sum(&s.data)+h.tag}",
         "const fn g()->i32{let c=Counted{n:7,data:[10i32,20]}; let h:Raw<Counted<[i32]>>=Raw{p:&c as *const Counted<[i32;2]>}; let s=unsafe{&*h.p}; sum(&s.data)+s.n as i32} const K:i32=g(); fn f()->i32{K}",
+        "fn f()->i32{let a=5i32; let b=37i32; let p:*const dyn Get=aggregate_raw_ptr(&b as *const i32,table(&a)); unsafe{&*p}.get()}",
+        "impl Get for [u16;3]{fn get(&self)->i32{0}} fn f()->i32{let a=[1u16,2,3]; facts(&a) as i32-25}",
+        "impl Get for [u16;3]{fn get(&self)->i32{0}} const K:usize={let a=[1u16,2,3]; facts(&a)}; fn f()->i32{K as i32-25}",
+        "const fn g()->usize{let a=5i32; let p:*const dyn Get=aggregate_raw_ptr(&a as *const i32,table(&a)); facts(unsafe{&*p})} const K:usize=g(); fn f()->i32{K as i32-7}",
     }) |case| dispatch.expectProgram(prelude, case, 37) catch |err| {
         std.debug.print("case {t}: {s}\n", .{ err, case });
         failed += 1;

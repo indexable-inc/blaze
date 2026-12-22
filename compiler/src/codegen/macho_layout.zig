@@ -11,6 +11,7 @@ const MH_NOUNDEFS: u32 = 0x1;
 const MH_DYLDLINK: u32 = 0x4;
 const MH_TWOLEVEL: u32 = 0x80;
 const MH_PIE: u32 = 0x0020_0000;
+const MH_HAS_TLV_DESCRIPTORS: u32 = 0x0080_0000;
 
 const LC_SYMTAB: u32 = 0x02;
 const LC_DYSYMTAB: u32 = 0x0B;
@@ -30,6 +31,9 @@ const VM_PROT_WRITE: u32 = 0x2;
 const VM_PROT_EXEC: u32 = 0x4;
 
 const S_ZEROFILL: u32 = 0x1;
+const S_THREAD_LOCAL_REGULAR: u32 = 0x11;
+const S_THREAD_LOCAL_ZEROFILL: u32 = 0x12;
+const S_THREAD_LOCAL_VARIABLES: u32 = 0x13;
 const S_ATTR_PURE_INSTRUCTIONS: u32 = 0x8000_0000;
 const S_ATTR_SOME_INSTRUCTIONS: u32 = 0x0000_0400;
 
@@ -146,11 +150,25 @@ const main_cmd_size: u32 = 24;
 const codesig_cmd_size: u32 = 16;
 
 const mach_hdr_size: u32 = 32;
-fn dataSections(has_got: bool, initialized: bool) u32 {
-    return 1 + @as(u32, @intFromBool(has_got)) + @as(u32, @intFromBool(initialized));
+/// The loader makes each thread's block from the sections of the two thread-local kinds, which must follow
+/// each other: `template` bytes that end the globals, then `zeros`.
+pub const ThreadSections = struct {
+    /// Three words each, after the imported addresses. The loader knows the first `loaded` of them.
+    descriptors: u32,
+    loaded: u32,
+    template: u64,
+    zeros: u64,
+
+    pub const descriptor_size = 24;
+    pub fn count(self: ThreadSections) u32 {
+        return 1 + @as(u32, @intFromBool(self.template != 0)) + @intFromBool(self.zeros != 0);
+    }
+};
+fn dataSections(has_got: bool, initialized: bool, threads: ?ThreadSections) u32 {
+    return 1 + @as(u32, @intFromBool(has_got)) + @as(u32, @intFromBool(initialized)) + if (threads) |t| t.count() else 0;
 }
-fn commandSize(has_got: bool, initialized: bool) u32 {
-    const data_sections = dataSections(has_got, initialized);
+fn commandSize(has_got: bool, initialized: bool, threads: ?ThreadSections) u32 {
+    const data_sections = dataSections(has_got, initialized, threads);
     const fixups_cmd_size: u32 = if (has_got) 16 else 0;
     return seg_cmd_size + // __PAGEZERO
         (seg_cmd_size + sect_size) + // __TEXT + __text
@@ -167,10 +185,10 @@ fn commandSize(has_got: bool, initialized: bool) u32 {
         codesig_cmd_size;
 }
 pub fn codeOffset(has_got: bool, alignment: u64) u64 {
-    return payloadOffset(has_got, false, alignment);
+    return payloadOffset(has_got, false, null, alignment);
 }
-pub fn payloadOffset(has_got: bool, initialized: bool, alignment: u64) u64 {
-    return alignUp64(mach_hdr_size + commandSize(has_got, initialized), alignment);
+pub fn payloadOffset(has_got: bool, initialized: bool, threads: ?ThreadSections, alignment: u64) u64 {
+    return alignUp64(mach_hdr_size + commandSize(has_got, initialized, threads), alignment);
 }
 
 /// Imports split by library, in symbol order, and the libraries to load beside libSystem.
@@ -183,10 +201,10 @@ pub const Imports = struct {
 
     pub const Error = error{ InvalidSymbol, ImageTooLarge, TooManyLibraries, OutOfMemory };
 
-    pub fn init(a: std.mem.Allocator, symbols: []const []const u8, initialized: bool) Error!Imports {
+    pub fn init(a: std.mem.Allocator, symbols: []const []const u8, initialized: bool, threads: ?ThreadSections) Error!Imports {
         var self: Imports = .{ .ordinals = try a.alloc(u8, symbols.len), .paths = .empty, .load_size = 0, .pool_size = 1 };
         errdefer self.deinit(a);
-        const room = CS_PAGE_SIZE - mach_hdr_size - commandSize(symbols.len != 0, initialized);
+        const room = CS_PAGE_SIZE - mach_hdr_size - commandSize(symbols.len != 0, initialized, threads);
         for (symbols, self.ordinals) |symbol, *ordinal| {
             const import = try ssa.Import.parse(symbol);
             if (self.pool_size >= 1 << 23) return error.ImageTooLarge;
@@ -291,12 +309,18 @@ pub const Image = struct {
     globals_len: u64 = 0,
     globals_alignment: u32 = 1,
     symbols: usize = 0,
+    threads: ?ThreadSections = null,
     imports: ?*const Imports = null,
     fixups_size: u64 = 0,
     signature: Signature,
 
     pub fn globalsAddress(self: Image) u64 {
-        return PAGEZERO_SIZE + self.text_size + alignUp64(self.symbols * 8, PAGE_SIZE);
+        return PAGEZERO_SIZE + self.text_size + linksSize(self.symbols, self.threads);
+    }
+    /// The pages of addresses that the loader fills, before the globals.
+    pub fn linksSize(symbols: usize, threads: ?ThreadSections) u64 {
+        const descriptors: u64 = if (threads) |t| t.descriptors else 0;
+        return alignUp64(symbols * 8 + descriptors * ThreadSections.descriptor_size, PAGE_SIZE);
     }
 
     /// Returns the reserved UUID offset. The digest depends on the emission strategy.
@@ -307,7 +331,7 @@ pub const Image = struct {
         const bss_size = self.bss_size;
         // Pointers in __data need the loader's fixups even when nothing is imported.
         const has_got = self.symbols != 0 or self.fixups_size != 0;
-        const got_file_size = alignUp64(self.symbols * 8, PAGE_SIZE);
+        const got_file_size = linksSize(self.symbols, self.threads);
         const initialized = self.globals_len != 0;
         const data_file_size = got_file_size + alignUp64(self.globals_len, PAGE_SIZE);
         const fixups_off = text_seg_size + data_file_size;
@@ -317,8 +341,8 @@ pub const Image = struct {
         const linkedit_size = sig_off - fixups_off + sig_size;
         const linkedit_vmsize = alignUp64(linkedit_size, PAGE_SIZE);
         const libraries: []const []const u8 = if (self.imports) |i| i.paths.keys() else &.{};
-        const sizeofcmds = commandSize(has_got, initialized) + if (self.imports) |i| i.load_size else 0;
-        const data_sections = dataSections(has_got, initialized);
+        const sizeofcmds = commandSize(has_got, initialized, self.threads) + if (self.imports) |i| i.load_size else 0;
+        const data_sections = dataSections(has_got, initialized, self.threads);
         const fixups_cmd_size: u32 = if (has_got) 16 else 0;
         const ncmds: u32 = if (has_got) 13 else 12;
         // 1. mach_header_64 (32 bytes)
@@ -328,7 +352,7 @@ pub const Image = struct {
         w.u32Le(MH_EXECUTE);
         w.u32Le(ncmds + @as(u32, @intCast(libraries.len)));
         w.u32Le(sizeofcmds);
-        w.u32Le(MH_NOUNDEFS | MH_DYLDLINK | MH_TWOLEVEL | MH_PIE);
+        w.u32Le(MH_NOUNDEFS | MH_DYLDLINK | MH_TWOLEVEL | MH_PIE | if (self.threads != null) MH_HAS_TLV_DESCRIPTORS else 0);
         w.u32Le(0); // reserved
 
         // 2. LC_SEGMENT_64 __PAGEZERO
@@ -374,11 +398,14 @@ pub const Image = struct {
         // 3b. LC_SEGMENT_64 __DATA (+ zero-fill section __bss for Darwin argc/argv globals)
         const data_vmaddr: u64 = PAGEZERO_SIZE + text_seg_size;
         w.u32Le(LC_SEGMENT_64);
-        const bss_vmaddr = data_vmaddr + data_file_size;
+        const globals_end = std.math.add(u64, self.globalsAddress(), self.globals_len) catch return error.ImageTooLarge;
+        // The zeros of the thread-locals take addresses, but nothing reads there.
+        const thread_end = std.math.add(u64, globals_end, if (self.threads) |t| t.zeros else 0) catch return error.ImageTooLarge;
+        const bss_vmaddr = @max(data_vmaddr + data_file_size, alignUp64Checked(thread_end, PAGE_SIZE) orelse return error.ImageTooLarge);
         w.u32Le(seg_cmd_size + data_sections * sect_size);
         w.fixedName("__DATA");
         w.u64Le(data_vmaddr); // vmaddr
-        w.u64Le(std.math.add(u64, data_file_size, bss_size) catch return error.ImageTooLarge);
+        w.u64Le(std.math.add(u64, bss_vmaddr - data_vmaddr, bss_size) catch return error.ImageTooLarge);
         w.u64Le(if (data_file_size != 0) text_seg_size else 0);
         w.u64Le(data_file_size);
         w.u32Le(VM_PROT_READ | VM_PROT_WRITE);
@@ -399,14 +426,34 @@ pub const Image = struct {
             for (0..3) |_| w.u32Le(0); // reserved
         }
 
+        const thread_section = struct {
+            fn write(out: *Writer, name: []const u8, addr: u64, size: u64, offset: u64, kind: u32) void {
+                out.fixedName(name);
+                out.fixedName("__DATA");
+                out.u64Le(addr);
+                out.u64Le(size);
+                out.u32Le(@intCast(offset));
+                out.u32Le(3);
+                for (0..2) |_| out.u32Le(0);
+                out.u32Le(kind);
+                for (0..3) |_| out.u32Le(0);
+            }
+        }.write;
+        if (self.threads) |t| thread_section(w, "__thread_vars", data_vmaddr + self.symbols * 8, @as(u64, t.loaded) * ThreadSections.descriptor_size, text_seg_size + self.symbols * 8, S_THREAD_LOCAL_VARIABLES);
+
+        const template: u64 = if (self.threads) |t| t.template else 0;
         if (initialized) {
             w.fixedName("__data");
             w.fixedName("__DATA");
             w.u64Le(self.globalsAddress());
-            w.u64Le(self.globals_len);
+            w.u64Le(self.globals_len - template);
             w.u32Le(@intCast(text_seg_size + got_file_size));
             w.u32Le(@ctz(self.globals_alignment));
             for (0..6) |_| w.u32Le(0);
+        }
+        if (self.threads) |t| {
+            if (template != 0) thread_section(w, "__thread_data", globals_end - template, template, text_seg_size + got_file_size + self.globals_len - template, S_THREAD_LOCAL_REGULAR);
+            if (t.zeros != 0) thread_section(w, "__thread_bss", globals_end, t.zeros, 0, S_THREAD_LOCAL_ZEROFILL);
         }
 
         // section_64 __bss
@@ -554,8 +601,8 @@ test "rust.code Mach-O imports name the library that holds each symbol" {
     var buf: [3][]u8 = undefined;
     for (&buf, "abc") |*s, c| s.* = try std.fmt.allocPrint(a, "{c}{s}!f", .{ c, long });
     defer for (buf) |s| a.free(s);
-    try t.expectError(error.TooManyLibraries, Imports.init(a, &buf, false));
-    for ([_][]const u8{ "", "!f", "lib!", "a\x00b" }) |bad| try t.expectError(error.InvalidSymbol, Imports.init(a, &.{bad}, false));
+    try t.expectError(error.TooManyLibraries, Imports.init(a, &buf, false, null));
+    for ([_][]const u8{ "", "!f", "lib!", "a\x00b" }) |bad| try t.expectError(error.InvalidSymbol, Imports.init(a, &.{bad}, false, null));
 }
 
 test "rust.code a library import runs in the JIT and in an executable" {

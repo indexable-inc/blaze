@@ -1,6 +1,7 @@
 //! Probe with snapshots. Only definition ids survive a failed probe.
 const hir = @import("../hir.zig");
 const ids = @import("../../ids.zig");
+const query = @import("../../types/query.zig");
 const ty = @import("../../types/ty.zig");
 const fold = @import("../../types/fold.zig");
 const eq = @import("../../types/relate.zig").eq;
@@ -71,11 +72,16 @@ pub fn attempt(c: anytype, s: anytype, at: Expr, target: T, cand: Candidate, dot
         if (c.ts.tag(self) == .infer and c.ts.get(self).infer.kind != .general) {
             if (!try numericCandidate(c, s, cand.parent, self, pred)) return null;
         } else if (!try s.mayApply(pred, &c.method_goals)) return null;
-    } else for (c.pending.items[n..]) |g| switch ((try s.prove(g.pred)).status) {
-        .no => return null,
-        .yes, .ambiguous => {},
-        .overflow => return error.MethodPredicateOverflow,
-    };
+    } else for (c.pending.items[n..]) |g| {
+        // A `[const]` bound does not choose the impl: the call reports it once the impl is chosen.
+        var k = c.ts.get(g.pred);
+        if (k == .is_trait and k.is_trait.constness == .maybe) k.is_trait.constness = .not;
+        switch ((try s.prove(try c.ts.make(k))).status) {
+            .no => return null,
+            .yes, .ambiguous => {},
+            .overflow => return error.MethodPredicateOverflow,
+        }
+    }
     accept = commit;
     return if (commit) .{ .args = args, .sig = sig, .receiver = receiver } else .{ .args = .no_args, .sig = .err };
 }
@@ -229,7 +235,8 @@ pub fn probe(c: anytype, s: anytype, at: Expr, name: ids.Symbol, base: T, receiv
         if (kind != .param and kind != .alias and kind != .infer) for (c.q.db.index.failedInherent(name)) |parent| {
             for (c.q.children(parent)) |item| {
                 if (c.q.name(item) != name or !isValue(c.q, item)) continue;
-                if (receiver == null or c.q.kind(item) == .assoc_fn) return error.IncompleteInherentImpl;
+                if (receiver != null and c.q.kind(item) != .assoc_fn) continue;
+                if (@import("../../items/coherence.zig").mayOwn(c.q, c.ts, parent, item, base)) return error.IncompleteInherentImpl;
             }
         };
     }
@@ -415,12 +422,11 @@ pub fn traitBound(c: anytype, at: Expr, parent: Def, args: T) !void {
 }
 
 fn traitGoal(c: anytype, parent: Def, args: T) !T {
-    const count = (try c.q.generics(parent)).count();
-    const all = c.ts.items(args);
-    if (count == 0 or count > all.len) return error.TraitMethodArguments;
+    const own = try query.front(c.q, c.ts, parent, args);
+    if (own == T.no_args) return error.TraitMethodArguments;
     return c.ts.make(.{ .is_trait = .{
         .trait = parent,
-        .args = try c.ts.list(all[0..count]),
+        .args = own,
         .regions = 0,
         .polarity = .positive,
         .constness = .not,

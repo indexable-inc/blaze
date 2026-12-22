@@ -341,7 +341,7 @@ pub const Context = struct {
             .unary => |x| switch (x.op) {
                 .neg => try t.narrow(b, try b.sub(try b.constU64(0), try c.operand(x.value))),
                 .not => try b.bitXor(try c.operand(x.value), try b.constU64(t.mask())),
-                .ptr_metadata => try slices.metadata(c, x.value),
+                .ptr_metadata => try slices.metadata(c, dest.t, x.value),
             },
             .cast => |x| blk: {
                 if (x.kind == .expose_address) {

@@ -61,8 +61,40 @@ pub const Generics = struct {
     }
 };
 
+/// How many arguments name `def`. An opaque type also takes the lifetimes of its function's
+/// signature that it captures, which no `Generics` lists.
+pub fn arity(q: anytype, ts: ty.Types, def: Def) !usize {
+    if (q.kind(def) == .opaque_type) return ts.items(ts.get(try q.typeOf(def)).alias.args).len;
+    return (try q.generics(def)).count();
+}
+
+/// The item whose body gives an opaque type its value. One can be written in a bound of another.
+pub fn definer(q: anytype, def: Def) ?Def {
+    var at = q.parent(def) orelse return null;
+    while (q.kind(at) == .opaque_type) at = q.parent(at) orelse return null;
+    return at;
+}
+
+/// The arguments of `def` itself. Those of a method or a hidden region can go on after them.
+pub fn front(q: anytype, ts: ty.Types, def: Def, args: ty.List) !ty.List {
+    const all = ts.items(args);
+    const count = try arity(q, ts, def);
+    if (all.len < count) return error.MissingArgument;
+    return if (all.len == count) args else ts.list(all[0..count]);
+}
+
 /// `sig` is a `ty.sig` under a binder of `regions`.
-pub const Signature = struct { regions: u32, sig: ty.Sig, constness: ty.Constness, has_self: bool, is_async: bool = false, implicit: u32 = 0 };
+pub const Signature = struct {
+    regions: u32,
+    sig: ty.Sig,
+    constness: ty.Constness,
+    has_self: bool,
+    is_async: bool = false,
+    implicit: u32 = 0,
+    /// Of a closure whose types come from a bound with a binder: its inputs and result
+    /// again, with the lifetimes that the binder names. `sig` has them erased.
+    bound: ty.List = .no_args,
+};
 
 pub const Callable = struct { kind: ty.ClosureKind, signature: Signature, captures: ty.List };
 pub const Coroutine = struct { kind: enum { future, gen, async_gen, plain }, resume_ty: ty.Term, yield_ty: ty.Term, output: ty.Term, fields: ty.List };
@@ -300,6 +332,7 @@ pub const LangItem = enum {
     format_argument,
     panic,
     panic_fmt,
+    panic_display,
     panic_nounwind,
     panic_bounds_check,
     panic_misaligned_pointer_dereference,
