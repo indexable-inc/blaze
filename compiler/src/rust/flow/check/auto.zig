@@ -91,7 +91,7 @@ pub fn Auto(comptime Q: type) type {
                     return true;
                 },
                 .tuple => |v| return s.each(tr, v.elems, depth),
-                .closure => |v| return s.each(tr, try fold.subst(s.ts, (try s.q.callable(v.def)).captures, v.args), depth),
+                inline .closure, .coroutine_closure => |v| return s.each(tr, try fold.subst(s.ts, (try s.q.callable(v.def)).captures, v.args), depth),
                 .coroutine => |v| return s.each(tr, try fold.subst(s.ts, try s.q.held(v.def), v.args), depth),
                 inline .slice, .array => |v| return s.holds(tr, v.elem, depth),
                 inline .ref, .ptr, .pattern, .via => |v| return s.holds(tr, v.ty, depth),
@@ -120,14 +120,14 @@ pub fn Auto(comptime Q: type) type {
             const items = s.ts.items(list);
             const k = s.ts.get(items[0].term());
             switch (s.q.langOf(tr) orelse return false) {
-                .fn_once, .fn_mut, .@"fn" => {
+                .fn_once, .fn_mut, .@"fn", .async_fn_once, .async_fn_mut, .async_fn => {
                     const inputs = switch (k) {
                         .fn_ptr => |v| s.ts.items(s.ts.get(v.sig).sig.tys),
                         .fn_def => |v| known: {
                             for (try s.q.predicates(v.def)) |p| if (outlives.is(s.ts, p)) return false;
                             break :known s.ts.items(s.ts.get(try fold.subst(s.ts, (try s.q.signature(v.def)).sig, v.args)).sig.tys);
                         },
-                        .closure => |v| known: {
+                        inline .closure, .coroutine_closure => |v| known: {
                             const sig = (try s.q.callable(v.def)).signature;
                             break :known s.ts.items(try fold.subst(s.ts, if (sig.regions == 0) s.ts.get(sig.sig).sig.tys else sig.bound, v.args));
                         },
@@ -141,7 +141,7 @@ pub fn Auto(comptime Q: type) type {
                 },
                 .copy, .clone => switch (k) {
                     .fn_def, .fn_ptr => return true,
-                    .closure => |v| return s.every(tr, try fold.subst(s.ts, (try s.q.callable(v.def)).captures, v.args), depth),
+                    inline .closure, .coroutine_closure => |v| return s.every(tr, try fold.subst(s.ts, (try s.q.callable(v.def)).captures, v.args), depth),
                     .tuple => |v| return s.every(tr, v.elems, depth),
                     else => return false,
                 },
@@ -280,7 +280,9 @@ pub fn Auto(comptime Q: type) type {
         /// projection. Null if that depends on lifetimes.
         fn settled(s: S, list: T, depth: usize) anyerror!?T {
             if (!s.ts.flags(list).has_alias) return list;
-            const args = try s.a.dupe(ty.Arg, s.ts.items(list));
+            // An impl can be for one length: `impl Array for [T; 8]`.
+            var valued: Valued = .{ .q = s.q, .ts = s.ts };
+            const args = try s.a.dupe(ty.Arg, s.ts.items(if (s.ts.flags(list).has_unevaluated) try valued.visit(list) else list));
             for (args, 0..) |*arg, i| {
                 const k = s.ts.get(try fold.erase(s.ts, arg.term()));
                 if (k != .alias or k.alias.kind != .projection) continue;
@@ -290,6 +292,15 @@ pub fn Auto(comptime Q: type) type {
             }
             return try s.ts.list(args);
         }
+        const Valued = struct {
+            q: Q,
+            ts: ty.Types,
+            pub fn visit(w: *Valued, t: T) anyerror!T {
+                if (!w.ts.flags(t).has_unevaluated) return t;
+                if (w.ts.tag(t) != .ct_unevaluated) return fold.mapChildren(w.ts, t, w);
+                return try @import("../../types/solve/constant.zig").value(w.q, t, w.ts) orelse t;
+            }
+        };
         /// What an object type says of itself, erased.
         fn object(s: S, t: T) ![]const T {
             const v = s.ts.get(t).dynamic;

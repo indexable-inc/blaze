@@ -35,7 +35,7 @@ echo 'int f(' >"$root/csrc/bad.c"
 echo 'char big[1500000000] = {1};' >"$root/csrc/big.c"
 sed '/^#\[proc_macro/d' src/rust/host/fixture_macros.rs >"$root/macros.rs"
 { echo '#![feature(proc_macro_span)]'; cat src/rust/host/macro_program.rs -; } >"$root/macro_program.rs" <<'RUST'
-static ENTRIES: [Entry; 9] = [
+static ENTRIES: [Entry; 10] = [
     Entry { client: Client::expand1(macros::same), attribute: 0 },
     Entry { client: Client::expand1(macros::opens), attribute: 0 },
     Entry { client: Client::expand1(macros::show), attribute: 0 },
@@ -45,6 +45,7 @@ static ENTRIES: [Entry; 9] = [
     Entry { client: Client::expand1(macros::crash), attribute: 0 },
     Entry { client: Client::expand2(macros::beside), attribute: 1 },
     Entry { client: Client::expand1(macros::whose), attribute: 0 },
+    Entry { client: Client::expand1(macros::real), attribute: 0 },
 ];
 mod macros;
 RUST

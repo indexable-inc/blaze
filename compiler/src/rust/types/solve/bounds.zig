@@ -30,8 +30,9 @@ const query = @import("../query.zig");
 const Def = @import("../../ids.zig").Def;
 const A = std.mem.Allocator;
 /// A list of bounds with all that their supertraits imply ends, unless a trait is its own supertrait.
-/// The list says nothing until it is this long, and then `endless` has to.
-pub const long = 1024;
+/// The list says nothing until it is this long, and then `endless` has to. Each bound of a list without end
+/// can name a longer type than the one before, so the cost is the square of this.
+pub const long = 64;
 pub fn endless(a: A, ts: ty.Types, q: anytype, preds: anytype) !bool {
     var seen: IdMap(Def, bool) = .empty;
     defer seen.deinit(a);
@@ -228,6 +229,8 @@ const Search = struct {
     /// A projection whose declared value still waits for a variable, and how many there are.
     open: ?Term = null,
     opens: usize = 0,
+    /// Only asks whether a bound is written about exactly the goal's arguments, and compares nothing.
+    spelled: bool = false,
 
     /// Every declaration that can answer `g`, about `t`: the bounds in scope, then t's own.
     fn gather(m: *Search, s: anytype, g: Term, t: Term, env: Term) anyerror!?Result {
@@ -274,6 +277,12 @@ const Search = struct {
         while (cursor) |i| {
             const row = idx.rows.items[i];
             cursor = row.next;
+            if (m.spelled) {
+                const said = s.ts.get(row.pred).is_projection;
+                if (said.regions != 0 or said.args != s.ts.get(g).is_projection.args) continue;
+                m.choice = row.pred;
+                return null;
+            }
             if (row.form == .named and row.pred != g) continue;
             // Most bounds of a trait are about another type.
             if (self) |x| {
@@ -319,6 +328,14 @@ const Search = struct {
         return null;
     }
 };
+
+/// Whether a bound in scope gives the associated type that `g` asks for a value, as `u8: Tr<X = i32>` does.
+/// It hides the impl's value, also where the two differ.
+pub fn stated(s: anytype, g: Term) anyerror!bool {
+    if (s.ts.tag(g) != .is_projection or s.env == Term.no_args) return false;
+    var m: Search = .{ .spelled = true };
+    return try m.visit(s, s.env, g) != null or m.choice != null;
+}
 
 pub fn search(s: anytype, g: Term, t: Term) anyerror!?Result {
     const found = try lookup(s, g, t, s.env) orelse return null;
