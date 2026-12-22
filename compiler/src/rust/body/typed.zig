@@ -142,6 +142,9 @@ pub const Code = enum(u16) {
     needs_unsafe = 133,
     // blaze edition rules have no rustc number.
     wildcard_enum_arm = 60001,
+    // 60002 to 60004 are flow faults.
+    write_the_type = 60005,
+    no_such_member = 60006,
     not_const = 15,
     other = 1,
 };

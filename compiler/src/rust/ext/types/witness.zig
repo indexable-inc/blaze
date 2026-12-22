@@ -130,6 +130,24 @@ pub fn free(ts: ty.Types, t: Term) !Term {
     return Free.visit(.{ .ts = ts }, t);
 }
 
+/// A value's type in code. Types whose layout can depend on a witness's
+/// associated types keep it, as do closures, whose bodies select impls.
+pub fn represent(ts: ty.Types, t: Term) std.mem.Allocator.Error!Term {
+    const Walk = struct {
+        ts: ty.Types,
+
+        pub fn visit(w: @This(), x: Term) std.mem.Allocator.Error!Term {
+            if (!w.ts.flags(x).has_via) return x;
+            return switch (w.ts.get(x)) {
+                .via => |v| w.visit(v.ty),
+                .adt, .closure, .fn_def, .dynamic => x,
+                else => fold.mapChildren(w.ts, x, w),
+            };
+        }
+    };
+    return Walk.visit(.{ .ts = ts }, t);
+}
+
 const Bare = struct {
     ts: ty.Types,
 
@@ -232,12 +250,23 @@ fn refuse(q: anytype, d: Def, other: Def, what: []const u8) Error {
     return q.fail(d, try std.fmt.allocPrint(q.a, "named impl `{s}` {s} `{s}`", .{ q.text(q.name(d)), what, q.text(q.name(other)) }));
 }
 
+/// A variable may already stand for a witness type.
+pub fn mentions(c: anytype, t: Term) !bool {
+    const f = c.ts.flags(t);
+    return f.has_via or f.has_infer and c.ts.flags(try c.table.resolve(t)).has_via;
+}
+
 /// Coerces between types that differ only by freely converting witnesses.
 /// Null leaves the pair to the other coercions.
 pub fn convert(c: anytype, e: anytype, a: Term, b: Term) anyerror!?Term {
     const eq = @import("../../types/relate.zig").eq;
     const x = c.ts.get(a);
     const y = c.ts.get(b);
+    // A literal has a number's own type before it takes a witness.
+    if (x == .infer and x.infer.kind != .general and y == .via and try eq(&c.table, a, y.via.ty)) {
+        try c.adjust(e, .witness, b);
+        return b;
+    }
     if (x == .infer or y == .infer or try eq(&c.table, a, b)) return null;
     const from = try c.table.resolve(a);
     const to = try c.table.resolve(b);
@@ -376,5 +405,49 @@ test "rust.ext_types witness conversions keep ownership, loans and drops" {
             calls += 1;
         };
         try std.testing.expectEqual(case[2], calls);
+    }
+}
+
+/// Traits, impls and a generic caller for programs that run.
+const native =
+    " #[lang=\"copy\"] trait Copy{} impl Copy for i32{} #[lang=\"drop\"] trait Drop{fn drop(&mut self);} struct S(i32); struct Two{a:S,b:S}" ++
+    " trait Rank{type Out; fn rank(&self)->i32; fn twice(&self)->i32{let a=self.rank(); two(a,self.rank())}} fn two(a:i32,b:i32)->i32{b}" ++
+    " impl Rank for S{type Out=S; fn rank(&self)->i32{1}} impl W:Rank for S{type Out=Two; fn rank(&self)->i32{self.0}}" ++
+    " impl V:Rank for S{type Out=S; fn rank(&self)->i32{3}}" ++
+    " fn call<X:Rank>(x:&X)->i32{x.rank()} fn deep<X:Rank>(x:&X)->i32{call(x)} fn own<X:Rank>(x:X)->i32{x.twice()}" ++
+    " impl Rank for i32{type Out=S; fn rank(&self)->i32{4}} impl N:Rank for i32{type Out=S; fn rank(&self)->i32{*self}} struct Box<X>{x:X} fn held<X:Rank>(b:&Box<X>)->i32{b.x.rank()}" ++
+    " trait Show{fn show(&self)->i32;} impl<X:Rank> Show for X{fn show(&self)->i32{self.rank()}} fn show<X:Show>(x:&X)->i32{x.show()}";
+
+test "rust.ext_types a witness runs its own impl" {
+    const run = @import("../../code/dispatch.zig").expectSource;
+    for ([_]struct { []const u8, i32 }{
+        .{ "fn f()->i32{let b=Box{x:8}; held(&b)}", 4 },
+        .{ "fn f()->i32{let x=S(2); call(&x)}", 1 },
+        .{ "fn f()->i32{let x=S(2); call::<S via W>(&x)}", 2 },
+        .{ "fn f()->i32{let x=S(2); call::<S via V>(&x)}", 3 },
+        .{ "fn f()->i32{let x=S(2); deep::<S via W>(&x)}", 2 },
+        .{ "fn f()->i32{own::<S via W>(S(7))}", 7 },
+        .{ "fn f()->i32{let x:S via W=S(2); let y:S=x; y.rank()}", 1 },
+        .{ "fn f()->i32{let x:S via W=S(5); x.rank()}", 5 },
+        .{ "fn f()->i32{let x=S(6); show::<S via W>(&x)}", 6 },
+        .{ "fn f()->i32{let b:Box<i32 via N>=Box{x:8}; held(&b)}", 8 },
+        .{ "fn f()->i32{at(call)} fn at(p:fn(&S via W)->i32)->i32{let x=S(9); p(&x)}", 9 },
+    }) |case| {
+        var buf: [4096]u8 = undefined;
+        try run(try std.fmt.bufPrint(&buf, "{s}{s}", .{ case[0], native }), case[1]);
+    }
+}
+
+test "rust.ext_types a trait object of a witness is refused by name" {
+    const mono = @import("../../mono/mod.zig");
+    for ([_]struct { []const u8, ?anyerror }{ .{ "&3i32", null }, .{ "wit(&3i32)", error.GapWitnessObject } }) |case| {
+        var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+        defer arena.deinit();
+        const a = arena.allocator();
+        const text = try std.mem.replaceOwned(u8, a, mono.virtual_fixture, "&3i32", case[0]);
+        var out: mono.Product = .{};
+        errdefer std.debug.print("{s} {?s}\n", .{ case[0], out.fault });
+        const r = mono.single(a, try std.mem.concat(a, u8, &.{ text, " impl W:Get for i32{fn get(&self)->i32{1}} fn wit(x:&i32 via W)->&i32 via W{x}" }), null, &out);
+        if (case[1]) |want| try std.testing.expectError(want, r) else try r;
     }
 }

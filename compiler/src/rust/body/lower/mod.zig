@@ -185,7 +185,20 @@ fn Builder(comptime Names: type) type {
             if (p.res == .err) return error.UnresolvedPath;
             return p;
         }
+        fn omitted(b: *B, i: I) bool {
+            const tr = b.tree();
+            return tr.tag(i) == .path and tr.as(.path, i).global == .expected;
+        }
+        fn named(b: *B, i: I) Error!*const h.Path {
+            if (!b.omitted(i)) return b.path(i, try b.lookup(i));
+            const tr = b.tree();
+            const segs = tr.list(tr.as(.path, i).segments);
+            const rest = try b.a.alloc(ids.Symbol, segs.len);
+            for (segs, rest) |seg, *dest| dest.* = b.text(tr.token(seg));
+            return b.pathStore(.{ .base = .expected, .args = &.{}, .rest = rest });
+        }
         fn pathExpr(b: *B, i: I) Error!h.Node {
+            if (b.omitted(i)) return .{ .path = try b.named(i) };
             const p = try b.lookup(i);
             if (p.res == .local and p.unresolved == 0) {
                 const tr = b.tree();
@@ -345,7 +358,7 @@ fn Builder(comptime Names: type) type {
                     const local = entry.value_ptr.*;
                     break :blk .{ .bind = .{ .local = local, .mode = x.flags, .sub = if (x.sub == .none) .none else .of(try b.pat(x.sub, param)) } };
                 },
-                .pat_path => |x| .{ .path = try b.path(x.path, try b.lookup(x.path)) },
+                .pat_path => |x| .{ .path = try b.named(x.path) },
                 .pat_lit => |x| .{ .value = try b.expr(x.value) },
                 .pat_range => |x| .{ .range = .{ .start = try b.endpoint(x.start), .end = try b.endpoint(x.end), .closed = x.kind == .closed } },
                 .pat_ref => |x| .{ .ref = .{ .mutability = @fromBackingInt(@backingInt(x.mutability)), .pat = try b.pat(x.pat, param) } },
@@ -355,7 +368,7 @@ fn Builder(comptime Names: type) type {
                 .pat_slice => |x| .{ .slice = try b.sequence(P, x.elems, param) },
                 .pat_or => |x| .{ .or_ = try b.sequence(P, x.alts, param) },
                 .pat_guard => |x| .{ .guard = .{ .pat = try b.pat(x.pat, param), .cond = try b.expr(x.cond) } },
-                .pat_tuple_struct => |x| .{ .tuple_struct = .{ .path = try b.path(x.path, try b.lookup(x.path)), .elems = try b.sequence(P, x.elems, param) } },
+                .pat_tuple_struct => |x| .{ .tuple_struct = .{ .path = try b.named(x.path), .elems = try b.sequence(P, x.elems, param) } },
                 .pat_struct => |x| blk: {
                     const enabled = try b.active(x.fields);
                     const start = try reserve(h.FieldPat, b.a, &b.pattern_fields, @intCast(enabled.len));
@@ -364,7 +377,7 @@ fn Builder(comptime Names: type) type {
                         const v = try b.pat(f.pat, param);
                         b.pattern_fields.items[j] = .{ .name = b.text(f.name), .pat = v };
                     }
-                    break :blk .{ .struct_ = .{ .path = try b.path(x.path, try b.lookup(x.path)), .fields = .{ .start = start, .len = @intCast(enabled.len) }, .rest = x.rest == .yes } };
+                    break :blk .{ .struct_ = .{ .path = try b.named(x.path), .fields = .{ .start = start, .len = @intCast(enabled.len) }, .rest = x.rest == .yes } };
                 },
                 else => return error.PatternSyntax,
             };
@@ -513,7 +526,7 @@ fn Builder(comptime Names: type) type {
                         const v = try b.expr(f.value);
                         b.fields.items[j] = .{ .name = b.text(f.name), .value = v };
                     }
-                    break :blk .{ .struct_ = .{ .path = try b.path(x.path, try b.lookup(x.path)), .fields = .{ .start = start, .len = @intCast(enabled.len) }, .base = if (x.base != .none) .{ .value = try b.expr(x.base) } else if (x.rest == .yes) .rest else .none } };
+                    break :blk .{ .struct_ = .{ .path = try b.named(x.path), .fields = .{ .start = start, .len = @intCast(enabled.len) }, .base = if (x.base != .none) .{ .value = try b.expr(x.base) } else if (x.rest == .yes) .rest else .none } };
                 },
                 .expr_yeet => return error.YeetExpression,
                 .expr_for => |x| try sugar.forLoop(b, i, x),
