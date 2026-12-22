@@ -79,7 +79,7 @@ pub const World = struct {
         const r = &w.rows[w.end];
         var it = std.mem.tokenizeScalar(u8, rule, ' ');
         const h = w.ts.get(try w.goal(it.next().?)).is_trait;
-        r.im = .{ .trait = .{ .def = h.trait, .args = h.args, .polarity = h.polarity, .constness = .not }, .self = w.ts.items(h.args)[0].term(), .items = if (h.trait == id('J')) &.{comptime id('$')} else &.{}, .has_defaults = false };
+        r.im = .{ .trait = .{ .def = h.trait, .args = h.args, .polarity = h.polarity, .constness = h.constness }, .self = w.ts.items(h.args)[0].term(), .items = if (h.trait == id('J')) &.{comptime id('$')} else &.{}, .has_defaults = false };
         if (it.next()) |b| r.bound[0] = try w.goal(b);
         if (it.next() != null) return error.BadRule;
         r.g = gens(if (contains(rule, '1')) 2 else if (contains(rule, '0')) 1 else 0);
@@ -124,7 +124,12 @@ pub const World = struct {
         return out;
     }
     pub fn goal(w: *World, text: []const u8) !T {
-        const pos: usize = @intFromBool(text[0] == '-');
+        const condition: ty.Constness = switch (text[0]) {
+            '+' => .const_,
+            '?' => .maybe,
+            else => .not,
+        };
+        const pos: usize = @intFromBool(text[0] == '-' or condition != .not);
         const c = text[pos];
         var src = text[pos + 1 ..];
         if (src[0] == ' ') src = src[1..];
@@ -141,7 +146,7 @@ pub const World = struct {
         }
         const first = ty.Arg.of(.ty, try w.read(&src));
         const args = if (src.len == 0) try w.ts.list(&.{first}) else try w.ts.list(&.{ first, .of(.ty, try w.parse(src)) });
-        return w.ts.make(.{ .is_trait = .{ .regions = regions, .trait = id(c), .args = args, .polarity = if (pos == 1) .negative else .positive, .constness = .not } });
+        return w.ts.make(.{ .is_trait = .{ .regions = regions, .trait = id(c), .args = args, .polarity = if (text[0] == '-') .negative else .positive, .constness = condition } });
     }
     pub fn lang(w: *World, comptime l: q.LangItem) ?Def {
         for (&w.rows, 0..) |*r, i| if (r.lang == l) return id(@intCast(i));
@@ -247,6 +252,10 @@ test "rust.types trait rules, projections, objects, higher ranked calls and recu
     var w = World.init(a, ts);
     defer w.deinit();
     try w.setup();
+    w.rows['M'].lang = .drop;
+    try w.add("Mb");
+    try w.add("+Mi");
+    try w.add("+K0 ?D0");
     var cache: root.Cache = .{};
     var table = infer.Table.init(a, ts);
     defer table.deinit();
@@ -254,8 +263,8 @@ test "rust.types trait rules, projections, objects, higher ranked calls and recu
     const Group = struct { env: []const u8 = "", yes: []const u8 = "", no: []const u8 = "" };
     for ([_]Group{
         .{
-            .yes = "Ii Imi Immi Immmi Immmmmmmmmmi Ji Jmi Jmmi Jmmmi Jmmmmmmmmmmi @ii @mimi @mmimmi",
-            .no = "Ib Imb Immb Immmb Immmmmmmmmmb Jb Jmb Jmmb Jmmmb Jmmmmmmmmmmb @ib @mii @immi",
+            .yes = "Ii Imi Immi Immmi Immmmmmmmmmi Ji Jmi Jmmi Jmmmi Jmmmmmmmmmmi @i%i @mim%i @ii @mimi @mmimmi",
+            .no = "Ib Imb Immb Immmb Immmmmmmmmmb Jb Jmb Jmmb Jmmmb Jmmmmmmmmmmb @i%mi @mi%i @ib @mii @immi",
         },
         .{
             .yes = "Fii Fbi Fbb Fxx Fyy Fmimi F&x&x Gii Gib Gbb Gxx Gyy Gmimi G&x&x",
@@ -293,6 +302,11 @@ test "rust.types trait rules, projections, objects, higher ranked calls and recu
             .yes = "Ig Ep Rcu Hjtx Qhtx Qkt'x =htxy =kt'xy Ulxax Ulyay Clx Llx Vx Vr",
             .no = "Ip Eg Rcx Hhtx Hjty Qhty Qkt'y =htxx =kt'xx Ulxay Ulyax Cli Lli",
         },
+        .{
+            .yes = "Kb Kmb +Kx +Ki +Kmi +Dtx +Dl&b +D*b +Dr",
+            .no = "+Kb +Kmb +Dtb +Dlb +Dmb +Db",
+        },
+        .{ .env = "?D0", .yes = "?K0 ?Dm0 K0", .no = "+K0 +Dm0" },
         .{ .env = "Z0", .yes = "Z0 Y0 X0" },
         .{ .env = "I0", .yes = "I0 Im0 J0 Jm0 @00" },
         .{ .env = "J0", .yes = "I%0" },
@@ -315,7 +329,20 @@ test "rust.types trait rules, projections, objects, higher ranked calls and recu
             }
         }
     }
-    try std.testing.expectEqual(270, count);
+    try std.testing.expectEqual(294, count);
+    const before = table.bounds.builds;
+    const env = try ts.list(&.{ .of(.ty, try w.goal("Z0")), .of(.ty, try w.goal("I0")) });
+    for ([_][]const u8{ "Z0", "Y0", "X0", "I0" }) |text| {
+        var fresh = root.Solver(*World).init(&w, &table, &cache, env);
+        try std.testing.expect((try fresh.prove(try w.goal(text))).status == .yes);
+    }
+    try std.testing.expectEqual(before + 1, table.bounds.builds);
+    const ranked = try ts.list(&.{.of(.ty, try w.goal("Z'0"))});
+    var probe = root.Solver(*World).init(&w, &table, &cache, ranked);
+    try std.testing.expect((try probe.prove(try w.goal("X'0"))).status == .yes);
+    try std.testing.expect((try probe.prove(try w.goal("Y'0"))).status == .yes);
+    try std.testing.expect((try probe.prove(try w.goal("X0"))).status == .no);
+    try std.testing.expectEqual(before + 2, table.bounds.builds);
 }
 
 // zig build test -Doptimize=ReleaseFast -Dfilter='rust.types adapter'
@@ -370,8 +397,17 @@ test "rust.types adapter chain throughput and recursion limits" {
     const actual = try s.selectImpl(id('M'), ts.get(try w.goal("Mi")).is_trait.args);
     try std.testing.expectEqual(id(concrete), actual.?.def);
     var nested = try w.parse("t%m%i");
+    const rows = table.rows.len;
     try std.testing.expect((try s.normalize(&nested)).status == .yes);
     try std.testing.expectEqual(try w.parse("tmi"), nested);
+    try std.testing.expectEqual(rows, table.rows.len);
+    try std.testing.expectEqual(0, table.obligations.items.len);
+    const builds = cache.normalizations.load(.monotonic);
+    var again = try w.parse("t%m%i");
+    var other = root.Solver(*World).init(&w, &table, &cache, .no_args);
+    try std.testing.expect((try other.normalize(&again)).status == .yes);
+    try std.testing.expectEqual(nested, again);
+    try std.testing.expectEqual(builds, cache.normalizations.load(.monotonic));
     const x = try table.fresh(.ty, .general);
     try std.testing.expect((try s.require(id('X'), x)).status == .yes);
     try std.testing.expectEqual(try w.parse("b"), try table.resolve(x));

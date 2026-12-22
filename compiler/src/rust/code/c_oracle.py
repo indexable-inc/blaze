@@ -41,7 +41,7 @@ def oracle(work, abi):
     widths = [f"{s}{w}" for s in "iu" for w in (8, 16, 32, 64)]
     header.extend(f"typedef {'signed' if t[0]=='i' else 'unsigned'} {base} {t};"
                   for t, base in zip(widths, ["char", "short", "int", "long long"] * 2))
-    pairs = [("u64","u64"),("f64","f64"),("u64","f64"),("f64","u64"),("u8","u8"),("u16","u16"),("u32","u32"),("u8","u32"),("u32","u16")]
+    pairs = [("u64","u64"),("f64","f64"),("u64","f64"),("f64","u64"),("u8","u8"),("u16","u16"),("u32","u32"),("u8","u32"),("u32","u16"),("f32","f32")]
     for k,(left,right) in enumerate(pairs):
         header.append(f"typedef struct {{ {left} a; {right} b; }} Pair{k};")
     for width in (3, 4, 7):
@@ -99,10 +99,17 @@ def oracle(work, abi):
         for n in range(14):
             i = len(names)
             names.append(f"probe{i}")
-            args = ", ".join([f"U x{j}" for j in range(n)] + [f"Pair{k} p", "U y"])
+            prefix, last = ("f32", "u32") if left == "f32" else ("U", "U")
+            args = ", ".join([f"{prefix} x{j}" for j in range(n)] + [f"Pair{k} p", f"{last} y"])
             signature = f"{attr}Pair{k} probe{i}({args})"
             declarations.append(signature + ";")
             c.append(signature + " { U v=1;")
+            if left == "f32":
+                c.extend(f"v=v*31+__builtin_bit_cast(u32,x{j});" for j in range(n))
+                c.append("u32 a=__builtin_bit_cast(u32,p.a)+v, b=__builtin_bit_cast(u32,p.b)*3+y;")
+                c.append(f"return (Pair{k}){{__builtin_bit_cast(f32,a),__builtin_bit_cast(f32,b)}}; }}")
+                zig.append(f'try @import("rust/code/records.zig").check(.{abi},.{{.global=global}},callee({i}),{n},.{{.f32,.f32}});')
+                continue
             c.extend(f"v=v*31+x{j};" for j in range(n))
             if left in ("u8", "u16", "u32"):
                 c.append(f"return (Pair{k}){{p.a+v,p.b*3ULL+y}}; }}")

@@ -99,6 +99,7 @@ pub fn score(s: *rust.session.Session, db: *Database, keep: A, backing: A, targe
         r.item_faults = r.counts.count();
     };
     if (stage == .bodies or stage == .flow or stage == .score) try @import("bodies.zig").score(s, db, keep, backing, targets, stage != .bodies, team);
+    if (stage == .code or stage == .score) try @import("code.zig").score(db, keep, backing, targets, stage == .code);
 }
 
 pub fn run(comptime _: type, a: A, io: Io, roots: []const Str, opts: Options, w: *Io.Writer) !u8 {
@@ -311,6 +312,7 @@ pub fn summarize(a: A, packages: []const ladder.Package, results: []ladder.Resul
         if (r.failed) |err| try r.count(a, if (err == error.OutOfMemory and exceeded) "CorpusMemoryLimit" else @errorName(err));
         sum.bodies.add(r.bodies);
         sum.flow.add(r.flow);
+        sum.code.add(r.code);
         if (queries) {
             r.total = r.definitions;
             r.resolved = r.answered;
@@ -337,7 +339,7 @@ pub fn summarize(a: A, packages: []const ladder.Package, results: []ladder.Resul
         }
     }
     std.mem.sortUnstable(Cluster, clusters.values(), {}, Cluster.before);
-    if (stage == .bodies) try sum.bodies.print(w, elapsed, workers) else if (stage == .flow) try sum.flow.print(w, elapsed, workers) else {
+    if (stage == .code) try sum.code.print(passed, results.len, w) else if (stage == .bodies) try sum.bodies.print(w, elapsed, workers) else if (stage == .flow) try sum.flow.print(w, elapsed, workers) else {
         if (queries) try w.print("items: {d}/{d} crates complete, {d}/{d} known definitions answered, {d} crates measured\n", .{ passed, results.len, sum.resolved, sum.total, measured }) else try w.print("names: {d}/{d} crates fully expanded and resolved, {d}/{d} paths resolved in {d} measured crates (Apple silicon, {s})\n", .{ passed, results.len, sum.resolved, sum.total, measured, if (planned) "planned features" else "explicit packages" });
         try w.print("wall {d:.2} ms on {d} workers, {d} bytes", .{ @as(f64, @floatFromInt(elapsed)) / 1e6, workers, sum.bytes });
         if (sum.ns != 0) {
@@ -361,6 +363,9 @@ pub fn summarize(a: A, packages: []const ladder.Package, results: []ladder.Resul
     }
     for (clusters.values()[0..@min(top, clusters.count())]) |c| try w.print("{d} sole, {d} crates, {d} {s}: {s}\n    {s}\n", .{ c.sole, c.crates, c.faults, if (stage == .bodies or stage == .flow) "failures" else "faults", c.key, c.example });
     if (stage == .bodies or stage == .flow) for (results) |*r| try r.bodies.examples(w);
+    if (stage == .code and failures) for (results) |*r| {
+        for (r.code.examples.items) |line| try w.print("{s}\n", .{line});
+    };
     return @intFromBool(passed != results.len);
 }
 

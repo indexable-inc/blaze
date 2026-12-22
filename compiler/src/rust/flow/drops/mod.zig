@@ -21,7 +21,7 @@ fn lower(a: A, ts: ty.Types, b: *const g.Body, facts: ?Facts) !g.Body {
     if (b.phase != .built) return error.ExpectedBuiltBody;
     var rewrite = false;
     var drops = false;
-    var suspended = false;
+    var suspended = facts != null and (facts.?.context != null or facts.?.generator);
     for (b.blocks) |block| switch (block.terminator) {
         .false_edge, .false_unwind => rewrite = true,
         .drop => |d| {

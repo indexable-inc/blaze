@@ -157,6 +157,11 @@ pub fn vector(c: anytype, op: ssa.VectorOp, args: []const u32) !void {
             try enc.addImm64(b, a, .rax, 1);
             try b.appendSlice(a, "\x66\x48\x0f\x6e\xc8\x66\x0f\x6c\xc1");
         },
+        .vmask_u8x16 => return b.appendSlice(a, "\xf3\x0f\x6f\x00\x66\x0f\xd7\xc0"),
+        // SSE2 isolates even and odd bytes in independent word lanes.
+        .vpaddl_u8x16 => try b.appendSlice(a, "\xf3\x0f\x6f\x00\x66\x0f\x6f\xc8" ++
+            "\x66\x0f\x71\xf0\x08\x66\x0f\x71\xd0\x08" ++
+            "\x66\x0f\x71\xd1\x08\x66\x0f\xfd\xc1"),
         .vsum_u64x2 => {
             try enc.loadBase64(b, a, .r10, .rax, 8);
             try enc.loadBase64(b, a, .rax, .rax, 0);

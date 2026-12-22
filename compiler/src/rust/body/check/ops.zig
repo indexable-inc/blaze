@@ -19,14 +19,53 @@ fn pointer(ts: ty.Types, v: T, m: ty.Mutability) !T {
 fn unsizes(c: anytype, e: E, a: T, b: T) !bool {
     const x = c.ts.get(c.table.shallow(a));
     const y = c.ts.get(c.table.shallow(b));
-    if (y == .dynamic and x != .dynamic and x != .infer) {
+    const structural = x == .adt and y == .adt and x.adt.def == y.adt.def;
+    if (structural and try eq(&c.table, a, b)) return false;
+    if ((y == .dynamic or structural or x == .param) and x != .infer and y != .infer and a != b) {
+        if (x == .param and y != .dynamic and y != .param and y != .slice and y != .adt) return false;
+        if (x == .param and y != .dynamic and c.q.lang(.unsize) == null) return false;
         const tr = c.q.lang(.unsize) orelse return error.MissingUnsize;
         const args = try c.ts.list(&.{ .of(.ty, a), .of(.ty, b) });
         const pred = try c.ts.make(.{ .is_trait = .{ .trait = tr, .args = args, .regions = 0, .constness = .not, .polarity = .positive } });
         try c.pending.append(c.a, .{ .at = e, .pred = pred });
         return true;
     }
-    return x == .array and y == .slice and try eq(&c.table, x.array.elem, y.slice.elem);
+    if (x != .array or y != .slice) return false;
+    if (try eq(&c.table, x.array.elem, y.slice.elem)) return true;
+    if (!c.ts.flags(x.array.elem).has_alias and !c.ts.flags(y.slice.elem).has_alias) return false;
+    const normalize = @import("calls.zig").deferProjections;
+    const mark = c.pending.items.len;
+    const snap = c.table.snapshot();
+    var accepted = false;
+    defer if (accepted) c.table.commit(snap) else {
+        c.table.rollback(snap);
+        c.pending.shrinkRetainingCapacity(mark);
+    };
+    accepted = try eq(&c.table, try normalize(c, e, x.array.elem), try normalize(c, e, y.slice.elem));
+    return accepted;
+}
+
+fn reifyClosure(c: anytype, v: T) !T {
+    const k = c.ts.get(c.table.shallow(v));
+    if (k != .closure) return v;
+    const cl = try c.lambda.get(k.closure.def);
+    if (cl.captures.len != 0 or c.lambda.mentioned.contains(k.closure.def)) return v;
+    return c.ts.make(.{ .fn_ptr = .{ .regions = cl.signature.regions, .sig = cl.signature.sig } });
+}
+
+// Without a concrete expectation, a later arm can force earlier function
+// items to reify or a mutable reference to become shared.
+pub fn join(c: anytype, e: E, a: T, b: T) !T {
+    if (a == b or b == T.never) return a;
+    if (a == T.never) return b;
+    const x = c.ts.get(c.table.shallow(a));
+    const y = c.ts.get(c.table.shallow(b));
+    if (x == .ref and y == .ref and c.ts.tag(x.ref.ty) == .array and c.ts.tag(y.ref.ty) == .array and !try eq(&c.table, x.ref.ty, y.ref.ty))
+        return c.fault(e, .mismatched_types, b, a);
+    const both_callable = (x == .closure or x == .fn_ptr or x == .fn_def) and (y == .closure or y == .fn_ptr or y == .fn_def);
+    const left = if (both_callable) try reifyClosure(c, a) else a;
+    const right = if (both_callable) try reifyClosure(c, b) else b;
+    return try @import("../../types/relate.zig").lub(&c.table, c.q, left, right) orelse c.fault(e, .mismatched_types, b, a);
 }
 
 pub fn coerce(c: anytype, e: E, from: T, to: T) anyerror!T {
@@ -116,6 +155,15 @@ pub fn coerce(c: anytype, e: E, from: T, to: T) anyerror!T {
             return c.table.shallow(right);
         }
     }
+    if (x == .adt and y == .adt and x.adt.def == y.adt.def) {
+        if (c.q.lang(.coerce_unsized)) |tr| {
+            const args = try c.ts.list(&.{ .of(.ty, a), .of(.ty, b) });
+            const pred = try c.ts.make(.{ .is_trait = .{ .trait = tr, .args = args, .regions = 0, .constness = .not, .polarity = .positive } });
+            try c.pending.append(c.a, .{ .at = e, .pred = pred });
+            try c.adjust(e, .unsize, b);
+            return b;
+        }
+    }
     if (x == .ref and y == .ref and (c.ts.tag(x.ref.ty) == .adt or c.ts.tag(y.ref.ty) == .adt)) return operator.coerceReference(c, e, a, b);
     if (x == .adt or y == .adt or c.ts.flags(a).has_alias or c.ts.flags(b).has_alias) return error.UserCoercion;
     return c.fault(e, .mismatched_types, a, b);
@@ -186,7 +234,24 @@ pub fn infer(c: anytype, e: E, expected: ?T) anyerror!T {
         },
         .borrow => |x| {
             if (x.raw) try place(c, x.value);
-            const v = try c.expr(x.value, null);
+            // Borrowing is not a coercion site for a place. Propagate only
+            // the element expectation into an array literal, keeping its length.
+            const child = c.b.exprs[@backingInt(x.value)];
+            const expected_array: ?T = blk: {
+                if (child != .array or hint == null or x.raw) break :blk null;
+                const target = switch (hint.?) {
+                    .ref => |r| r.ty,
+                    .ptr => |p| p.ty,
+                    else => break :blk null,
+                };
+                const k = c.ts.get(c.table.shallow(target));
+                const elem = switch (k) {
+                    inline .array, .slice => |r| r.elem,
+                    else => break :blk null,
+                };
+                break :blk try array(c.ts, elem, child.array.len);
+            };
+            const v = try c.expr(x.value, expected_array);
             if (x.raw) return pointer(c.ts, v, x.mutability);
             return reference(c.ts, v, x.mutability);
         },
@@ -198,8 +263,15 @@ pub fn infer(c: anytype, e: E, expected: ?T) anyerror!T {
             return c.ts.make(.{ .tuple = .{ .elems = try c.ts.list(args) } });
         },
         .array => |r| {
-            const elem = if (hint != null and hint.? == .array) hint.?.array.elem else try c.fresh(.general);
-            for (c.b.list(r)) |child| _ = try c.expr(child, elem);
+            const children = c.b.list(r);
+            if (hint != null and hint.? == .array) {
+                const elem = hint.?.array.elem;
+                for (children) |child| _ = try c.expr(child, elem);
+                return array(c.ts, elem, r.len);
+            }
+            var elem: T = if (r.len == 0) try c.fresh(.general) else .never;
+            for (children) |child| elem = try join(c, child, elem, try c.expr(child, null));
+            for (children) |child| _ = try coerce(c, child, c.expr_ty[@backingInt(child)], elem);
             return array(c.ts, elem, r.len);
         },
         .field => |x| return operator.field(c, e, x, try c.expr(x.value, null)),
@@ -228,10 +300,15 @@ pub fn infer(c: anytype, e: E, expected: ?T) anyerror!T {
         .closure => return error.BodyExpressionDispatch,
         .repeat => |x| {
             const place_ = c.q.row(x.len).place;
-            if (place_.buffer != c.q.row(c.b.owner).place.buffer) return error.ExpandedArrayLength;
             _ = try c.anonymous(x.len, .usize);
-            var context: @import("../../items/context.zig").Context = .{};
-            const len = try @import("../../items/lower.zig").constant(c.q, c.b.owner, &context, place_.node, .usize);
+            const raw = blk: {
+                const saved = c.q.expansion;
+                defer c.q.expansion = saved;
+                c.q.expansion = .{ .owner = c.b.owner, .depth = c.q.stack.items.len, .buffer = place_.buffer };
+                var context: @import("../../items/context.zig").Context = .{};
+                break :blk try @import("../../items/lower.zig").constant(c.q, c.b.owner, &context, place_.node, .usize);
+            };
+            const len = try @import("opaque.zig").constants(c, raw);
             const elem = try c.expr(x.value, if (hint != null and hint.? == .array) hint.?.array.elem else null);
             return c.ts.make(.{ .array = .{ .elem = elem, .len = len } });
         },
@@ -268,6 +345,7 @@ pub fn thin(ts: ty.Types, pointee: T) bool {
     return switch (ts.get(pointee)) {
         .prim => |p| p != .str,
         .ref, .ptr, .array, .fn_ptr, .fn_def => true,
+        .tuple => |v| ts.items(v.elems).len == 0,
         else => false,
     };
 }
@@ -297,7 +375,46 @@ fn enumCast(c: anytype, d: @import("../../ids.zig").Def) !bool {
     return true;
 }
 
-fn pointerCast(ts: ty.Types, a: T, b: T) bool {
+fn knownThin(c: anytype, t: T) !bool {
+    if (thin(c.ts, t)) return true;
+    if (lengthMetadata(c.ts, t) or c.ts.tag(t) == .dynamic) return false;
+    const tr = c.q.lang(.sized) orelse return error.MissingSized;
+    const solver = @import("../../types/solve/root.zig");
+    var s = solver.Solver(@TypeOf(c.q)).init(c.q, &c.table, c.cache, try @import("calls.zig").environment(c));
+    return switch ((try s.require(tr, t)).status) {
+        .yes => true,
+        .no => false,
+        .ambiguous => error.UnknownPointerMetadata,
+        .overflow => error.ObligationOverflow,
+    };
+}
+
+// A raw pointer to a dynamically sized struct carries the metadata of
+// its final field, even through layers of transparent newtypes.
+fn metadataTail(c: anytype, start: T) !T {
+    var t = start;
+    for (0..128) |_| {
+        switch (c.ts.get(t)) {
+            .adt => |a| {
+                const info = try c.q.adt(a.def);
+                if (info.kind != .struct_) return t;
+                const fields = info.variants[0].fields;
+                if (fields.len == 0) return t;
+                t = try fold.erase(c.ts, try fold.subst(c.ts, try c.q.typeOf(fields[fields.len - 1]), a.args));
+            },
+            .tuple => |tup| {
+                const fields = c.ts.items(tup.elems);
+                if (fields.len == 0) return .unit;
+                t = fields[fields.len - 1].term();
+            },
+            else => return t,
+        }
+    }
+    return error.MetadataDepth;
+}
+
+fn pointerCast(c: anytype, a: T, b: T) !bool {
+    const ts = c.ts;
     const x = ts.get(a);
     const y = ts.get(b);
     if (y == .ptr) {
@@ -307,12 +424,16 @@ fn pointerCast(ts: ty.Types, a: T, b: T) bool {
             const a_ref = ts.get(x.ref.ty);
             return a_ref == .array and a_ref.array.elem == y.ptr.ty;
         }
-        if (x == .ptr and lengthMetadata(ts, x.ptr.ty) and lengthMetadata(ts, y.ptr.ty)) return true;
-        if (x == .ptr and x.ptr.ty == y.ptr.ty) return true;
-        return thin(ts, y.ptr.ty) and (x == .ptr or integer(class(ts, a)) or x == .fn_ptr);
+        if (x == .ptr) {
+            if (x.ptr.ty == y.ptr.ty) return true;
+            const dst = try metadataTail(c, y.ptr.ty);
+            if (lengthMetadata(ts, dst)) return lengthMetadata(ts, try metadataTail(c, x.ptr.ty));
+            if ((ts.tag(dst) == .dynamic or ts.tag(dst) == .param) and try metadataTail(c, x.ptr.ty) == dst) return true;
+        }
+        return (x == .ptr or integer(class(ts, a)) or x == .fn_ptr) and try knownThin(c, y.ptr.ty);
     }
     if (!integer(class(ts, b))) return false;
-    return x == .fn_ptr or (x == .ptr and thin(ts, x.ptr.ty));
+    return x == .fn_ptr or (x == .ptr and try knownThin(c, x.ptr.ty));
 }
 
 pub fn validate(c: anytype) !void {
@@ -339,7 +460,18 @@ pub fn validate(c: anytype) !void {
                 if (from == .other or to == .other) {
                     const left = c.ts.get(a);
                     const right = c.ts.get(b);
-                    if (pointerCast(c.ts, a, b)) {
+                    // Explicit coercions were checked before writeback, while
+                    // the target could still constrain generic arguments.
+                    if (c.adjust_at[@backingInt(x.value) + 1] != 0 and
+                        (right == .fn_ptr or (left == .adt and right == .adt and left.adt.def == right.adt.def))) continue;
+                    if (left == .fn_def and (integer(to) or right == .ptr)) {
+                        if (right == .ptr and !try knownThin(c, right.ptr.ty)) return c.fault(e, .invalid_cast, a, b);
+                        const sig = try c.q.signature(left.fn_def.def);
+                        const reified = try c.ts.make(.{ .fn_ptr = .{ .regions = sig.regions, .sig = try @import("calls.zig").signature(c, left.fn_def.def, left.fn_def.args) } });
+                        try c.adjust(x.value, .reify_fn, reified);
+                        continue;
+                    }
+                    if (try pointerCast(c, a, b)) {
                         if (left == .ref and right == .ptr and left.ref.ty != right.ptr.ty)
                             try c.adjust(x.value, .array_to_ptr, b);
                         continue;

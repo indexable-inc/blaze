@@ -55,6 +55,7 @@ pub const Runtime = struct {
     wrapper: ?S = null,
     workspace_wrapper: ?S = null,
     linker: ?S = null,
+    native: ?@import("native_tool.zig").Grant = null,
 };
 
 const Variables = struct {
@@ -85,6 +86,11 @@ pub fn complete(a: A, base: []const m.Env, r: Runtime, sources: []const Source, 
     }
     if (r.effective_cfg) |flags| {
         for (flags) |v| try vars.put(try variable(a, "CARGO_CFG_", v.name), v.value);
+    }
+    if (r.native) |grant| {
+        const host = vars.table.get("HOST") orelse return error.MissingHost;
+        const target = vars.table.get("TARGET") orelse return error.MissingTarget;
+        for (try grant.environment(a, host, target)) |v| try vars.put(v.name, v.value);
     }
     try vars.put("OUT_DIR", r.out_dir);
     try vars.tool("CARGO", r.cargo);

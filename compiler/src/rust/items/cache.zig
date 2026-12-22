@@ -7,7 +7,7 @@ const Def = @import("../ids.zig").Def;
 const A = std.mem.Allocator;
 const parking = std.Io.Threaded.global_single_threaded.io();
 
-pub const Topic = enum { generics, identity, param, predicates, superPredicates, itemBounds, typeOf, signature, callable, coroutine, adt, trait, impl, closures };
+pub const Topic = enum { generics, identity, param, predicates, superPredicates, itemBounds, typeOf, signature, callable, coroutine, adt, trait, impl, closures, scalar };
 pub const Step = struct { def: Def, topic: Topic };
 pub const Fault = struct { def: Def, reason: []const u8, path: []const Step = &.{} };
 
@@ -265,6 +265,7 @@ pub const Record = struct {
             inline for (comptime std.meta.fieldNames(Topic), 0..) |name, k| {
                 const pos = j * width + k;
                 w.words.items[pos] = std.math.cast(u32, w.words.items.len) orelse return error.RecordTooLarge;
+                if (comptime std.mem.eql(u8, name, "scalar")) continue;
                 const state = q.db.memo.status(base * width + pos);
                 if (state != vacant) {
                     if (state != ready) return error.IncompleteRecord;

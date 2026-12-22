@@ -222,6 +222,8 @@ pub fn generalize(table: *Table, t: Term, obligations: *std.ArrayList(Deferred))
 const Generalizer = struct {
     table: *Table,
     out: *std.ArrayList(Deferred),
+    small: [8]struct { Term, Term } = undefined,
+    used: usize = 0,
     seen: std.AutoHashMapUnmanaged(Term, Term) = .empty,
     depth: u32 = 0,
 
@@ -229,6 +231,7 @@ const Generalizer = struct {
         const ts = self.table.ts;
         const flags = ts.flags(t);
         if (!flags.has_alias) return t;
+        for (self.small[0..self.used]) |pair| if (pair[0] == t) return pair[1];
         if (self.seen.get(t)) |v| return v;
         if (self.depth >= 256) return error.RelationOverflow;
         self.depth += 1;
@@ -242,7 +245,10 @@ const Generalizer = struct {
             },
             else => try fold.mapChildren(ts, t, self),
         };
-        try self.seen.put(self.table.a, t, result);
+        if (self.used < self.small.len) {
+            self.small[self.used] = .{ t, result };
+            self.used += 1;
+        } else try self.seen.put(self.table.a, t, result);
         return result;
     }
 };
