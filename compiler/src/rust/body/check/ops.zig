@@ -428,7 +428,8 @@ pub fn infer(c: anytype, e: E, expected: ?T) anyerror!T {
             else
                 // Only a hint: `&mut Some(&mut v)` for a `&mut Option<&mut [u8]>`.
                 try c.hinted(x.value, if (hint == null) null else switch (hint.?) {
-                    inline .ref, .ptr => |r| if (c.ts.tag(c.table.shallow(r.ty)) == .infer) null else try c.demand(r.ty),
+                    // `map.get(&(k, v))`: only the bound on the map's key says what the tuple holds.
+                    inline .ref, .ptr => |r| if (c.ts.tag(try calls.known(c, r.ty)) == .infer) null else try c.demand(r.ty),
                     else => null,
                 });
             if (x.raw) return pointer(c.ts, v, x.mutability);
