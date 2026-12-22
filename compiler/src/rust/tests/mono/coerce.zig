@@ -49,6 +49,8 @@ test "rust.mono an object is called through a receiver that wraps its pointer" {
         "trait Go{fn go(self:Box<Self>);} impl Go for D{fn go(self:Box<Self>){unsafe{*(*self).0=3;}}} fn f()->i32{let mut n=0; let mut d=M(D(&mut n,7)); let b:Box<dyn Go>=boxed::<D>(&mut d.0); b.go(); n}",
         "trait Go{fn go(self:Pin<&mut Self>,k:i32)->i32;} impl Go for i32{fn go(self:Pin<&mut Self>,k:i32)->i32{*self.p=*self.p+k; *self.p}} fn f()->i32{let mut x=30; let p:Pin<&mut dyn Go>=Pin{p:&mut x}; p.go(3)+x-29}",
         "trait Go{fn go(self:Pin<Box<Self>>)->i32;} impl Go for i32{fn go(self:Pin<Box<Self>>)->i32{*self.p}} fn f()->i32{let mut x=37; let p:Pin<Box<dyn Go>>=Pin{p:boxed::<i32>(&mut x)}; p.go()}",
+        // A lifetime in a where clause is a parameter of the method.
+        "trait Go<D>{fn go<'m>(self:Box<Self>,k:&'m D)->&'m D where Self:'m;} impl Go<i32> for i32{fn go<'m>(self:Box<Self>,k:&'m i32)->&'m i32 where Self:'m{k}} fn f()->i32{let mut x=30; let b:Box<dyn Go<i32>>=boxed::<i32>(&mut x); *b.go(&37)}",
         // Slots of a supertrait, and a body that the trait gives.
         "trait Up{fn up(self:Box<Self>)->i32;} trait Go:Up{fn go(self:Box<Self>)->i32{7} fn no(&self)->i32{1}} impl Up for i32{fn up(self:Box<Self>)->i32{*self}} impl Go for i32{} fn f()->i32{let mut x=30; let b:Box<dyn Go>=boxed::<i32>(&mut x); let c:Box<dyn Go>=boxed::<i32>(&mut x); let u:Box<dyn Up>=b; u.up()+c.go()}",
         "trait Go{fn go(self:Rc<Self>)->i32;} #[repr(align(32))] struct W(i32); impl Go for W{fn go(self:Rc<Self>)->i32{unsafe{(*self.p).value.0+(*self.p).n as i32}}} fn f()->i32{let mut c=Counted{n:7,value:W(30)}; let r:Rc<dyn Go>=Rc{p:&mut c,mark:Phantom}; r.go()}",
