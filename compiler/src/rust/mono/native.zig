@@ -68,7 +68,7 @@ pub fn scratchDir(a: A, io: Io) !S {
 }
 
 pub fn rustc(a: A, io: Io, args: []const S) !void {
-    const fixed = [_]S{ "rustc", "+nightly-2026-11-15", "-Cpanic=abort", "-Ccodegen-units=1" };
+    const fixed = [_]S{ "rustc", "+nightly-2026-11-15", "-Cpanic=" ++ @tagName(@import("../package/cfg.zig").panic), "-Ccodegen-units=1" };
     const build = try Runner.fixture(a, io, try std.mem.concat(a, S, &.{ &fixed, args }));
     if (build.term.success()) return;
     std.log.err("rustc {f}: {s}", .{ build.term, build.stderr });
