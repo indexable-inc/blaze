@@ -256,6 +256,10 @@ pub const Crate = struct {
         try c.table.finish();
         for (c.table.uses.items) |u| try c.record(u.use.place, c.table.imported(u.use.place).?);
         try c.issues.appendSlice(c.a, c.table.faults.items);
+        // A block can declare foreign items. Freeze the child ranges only
+        // once their signatures have joined the same queue.
+        var next: usize = 0;
+        while (next < c.rows.len) : (next += 1) try @import("late.zig").resolve(c.a, c, try Def.init(c.options.id, @intCast(next)));
         c.ranges = try c.a.alloc(Slice, c.rows.len);
         @memset(c.ranges, .{});
         c.edges = try c.a.alloc(Def, c.rows.len - 1);
@@ -287,7 +291,6 @@ pub const Crate = struct {
             c.edges[r.start + r.len] = try Def.init(c.options.id, @intCast(i));
             r.len += 1;
         }
-        for (0..c.rows.len) |i| try @import("late.zig").resolve(c.a, c, try Def.init(c.options.id, @intCast(i)));
     }
 };
 

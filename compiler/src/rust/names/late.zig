@@ -272,8 +272,41 @@ const Walk = struct {
         }
         try w.visit(n);
     }
+    fn enabled(w: *Walk, p: Place, l: tree.List) !bool {
+        if (l.len == 0) return true;
+        if (try @import("attrs.zig").read(w.c, p, l) != null) return true;
+        try w.c.inactive.put(w.a, p, {});
+        return false;
+    }
+
+    fn foreignItems(w: *Walk, list: tree.List) !void {
+        const c = w.c;
+        const vis: d.Visibility = .{ .restricted = c.scope(w.owner) };
+        for (0..list.len) |i| {
+            const n = w.ast().list(list)[i];
+            if (w.ast().tag(n) != .item_foreign_mod) continue;
+            const block = w.ast().as(.item_foreign_mod, n);
+            const p = Place{ .buffer = w.at.buffer, .node = n };
+            const meta = try @import("attrs.zig").read(c, p, block.attrs) orelse continue;
+            const parent = try c.add(.{ .kind = .foreign_mod, .place = p, .name = .empty, .vis = vis, .parent = w.owner }, meta);
+            for (0..block.items.len) |j| {
+                const child = w.ast().list(block.items)[j];
+                const at = Place{ .buffer = p.buffer, .node = child };
+                switch (w.ast().get(child)) {
+                    inline .item_fn, .item_static => |x, tag| {
+                        const m = try @import("attrs.zig").read(c, at, x.attrs) orelse continue;
+                        const name = c.symbol(at, x.name);
+                        const def = try c.add(.{ .kind = if (tag == .item_fn) .fn_ else .static, .place = at, .name = name, .parent = parent, .vis = vis }, m);
+                        if (tag == .item_fn and x.generics != .none) try c.fault(at, .gap, "generic block foreign function");
+                        try w.push(w.key(x.name, .local), .{ .def = def });
+                    },
+                    else => try c.fault(at, .gap, "block foreign member"),
+                }
+            }
+        }
+    }
     fn many(w: *Walk, list: tree.List) anyerror!void {
-        for (w.ast().list(list)) |n| try w.visit(n);
+        for (0..list.len) |i| try w.visit(w.ast().list(list)[i]);
     }
     fn visit(w: *Walk, n: Index) anyerror!void {
         if (n == .none) return;
@@ -289,6 +322,10 @@ const Walk = struct {
         const depth = w.depth;
         defer w.depth = depth;
         const node = t.get(n);
+        switch (node) {
+            inline .param, .param_self, .stmt_let, .stmt_expr, .stmt_macro, .arm, .pat_field, .expr_struct_field, .expr_attrs, .block => |x| if (!try w.enabled(w.at, x.attrs)) return,
+            else => {},
+        }
         switch (node) {
             .item_fn, .item_struct, .item_union, .item_enum, .item_const, .item_static, .item_type, .item_trait, .item_trait_alias, .item_impl => {
                 if (w.recursion != 1) return w.c.fault(w.at, .gap, "block item");
@@ -451,7 +488,11 @@ const Walk = struct {
             .block => |p| {
                 defer w.restore(checkpoint);
                 try w.label(p.label, true);
-                try w.many(p.stmts);
+                try w.foreignItems(p.stmts);
+                for (0..p.stmts.len) |i| {
+                    const child = w.ast().list(p.stmts)[i];
+                    if (w.ast().tag(child) != .item_foreign_mod) try w.visit(child);
+                }
             },
             inline .arg_const, .ty_typeof, .pat_lit, .stmt_expr, .expr_unary, .expr_borrow, .expr_field, .expr_try, .expr_await, .expr_return, .expr_yield, .expr_become, .expr_yeet, .expr_struct_field, .expr_paren, .expr_attrs => |p| try w.visit(p.value),
             inline .expr_binary, .expr_assign, .expr_assign_op => |p| {
