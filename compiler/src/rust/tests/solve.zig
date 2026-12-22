@@ -823,6 +823,10 @@ test "rust.body an object with for<'a> takes what holds for every lifetime" {
     ;
     const cases = [_]struct { []const u8, ?typed.Code }{
         .{ "fn f()->u8{call(&get)}", null },
+        // The bound on the parameter of `hint` says which `m` it is before `g` is called, so the argument loses a reference.
+        .{ "fn f(n:&u16){trait Q{fn m(&self);} impl Q for u16{fn m(&self){}} impl<T:Q> Q for &T{fn m(&self){}} fn hint<T,F:FnOnce(&T)>(f:F)->F{f} let g=hint::<u16,_>(Q::m); g(&n)}", null },
+        .{ "fn f(n:&u16){trait Q{fn m(&self);} impl Q for u16{fn m(&self){}} impl<T:Q> Q for &T{fn m(&self){}} fn hint<T,F:FnOnce(&T)>(f:F)->F{f} let g=hint::<&u16,_>(Q::m); g(&n)}", null },
+        .{ "fn f(n:u16){trait Q{fn m(&self);} impl Q for u16{fn m(&self){}} impl<T:Q> Q for &T{fn m(&self){}} fn hint<T,F:FnOnce(&T)>(f:F)->F{f} let g=hint::<&u16,_>(Q::m); g(&n)}", .mismatched_types },
         .{ "fn f()->u8{call(&|x|*x)}", null },
         .{ "fn f()->u8{call(&|x:&u8|*x)}", null },
         .{ "fn f(k:u8)->u8{call(&|x|get(x)+k)}", null },

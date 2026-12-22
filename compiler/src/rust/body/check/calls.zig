@@ -733,6 +733,8 @@ fn arguments(c: anytype, e: Expr, args: hir.Range(Expr), sig: T, receiver: bool,
         }
         try argument(c, a, param.term(), hint);
     }
+    // As in rustc: `let g = hint::<u16>(P::put); g(&&1u16)` passes a `&u16`, which the bound on `hint`'s parameter says.
+    if (comptime @hasField(@TypeOf(c.*), "waits")) try solve(c, false);
     if (has_closures) {
         // Later arguments can determine the types of earlier closure parameters.
         for (values, inputs, hints) |a, param, hint| if (c.b.exprs[@backingInt(a)] == .closure) {
