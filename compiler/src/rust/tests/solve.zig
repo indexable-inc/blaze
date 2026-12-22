@@ -1294,6 +1294,40 @@ test "rust.body the value of an alias meets its bounds by the alias's own clause
     t.row("#[define_opaque(L)] fn f<T:D>(t:T)->L<T>{N(t)} type L<T>=impl I<Item=impl D>;", true);
     t.row("#[define_opaque(L)] fn f<T:D>(t:T)->L<T>{N(t)} type L<T>=impl I<Item=impl Z>;", null);
     t.row("#[define_opaque(K,L)] fn f()->(L,K){(1u8,1u8)} type L=impl Q<K>; type K=impl D;", null);
+test "rust.body a coercion knows its target, and derefs where the same type does not unsize" {
+    const P = "#[lang=\"sized\"] trait Z{} #[lang=\"unsize\"] trait U<T:?Z>:?Z{} #[lang=\"coerce_unsized\"] trait Co<T>{} #[lang=\"deref\"] trait De{#[lang=\"deref_target\"] type Target:?Z; fn deref(&self)->&Self::Target;} #[lang=\"deref_mut\"] trait Dm:De{fn deref_mut(&mut self)->&mut Self::Target;} trait D{} impl D for u8{} #[lang=\"owned_box\"] struct Bx<T:?Z>(*const T); impl<T:?Z+U<V>,V:?Z> Co<Bx<V>> for Bx<T>{} fn bx<T>(t:T)->Bx<T>{loop{}} struct We<T:?Z>(*const T); impl<T:?Z+U<V>,V:?Z> Co<We<V>> for We<T>{} fn down<T:?Z>(b:&Bx<T>)->We<T>{loop{}} enum O<T>{N,S(T)} struct G<T>(T); impl<T> De for G<T>{type Target=T; fn deref(&self)->&T{&self.0}} impl<T> Dm for G<T>{fn deref_mut(&mut self)->&mut T{&mut self.0}} struct K<T>(T); trait Pa{type P;} impl<T:Pa> De for K<T>{type Target=K<T::P>; fn deref(&self)->&K<T::P>{loop{}}} fn up<T:Pa>(k:&K<T::P>,t:&T){} fn any(k:&K<u8>){} fn mk<T>()->T{loop{}} ";
+    var t: Table = .{ .after = P };
+    t.row("fn f(mut g:G<O<Bx<dyn D>>>){*g=O::S(bx(1u8));}", null);
+    t.row("fn f(mut g:G<O<Bx<dyn D>>>){*g=O::S(bx(true));}", true);
+    t.row("fn f(b:&Bx<u8>)->We<dyn D>{down(b) as We<dyn D>}", null);
+    t.row("fn f(b:&Bx<u8>)->We<dyn D>{let w:We<dyn D>=down(b); w}", true);
+    t.row("fn f<T:Pa>(k:&K<T>,t:&T){up::<T>(k,t)}", null);
+    t.row("fn f<T:Pa>(k:&K<T>){any(k)}", true);
+    t.row("fn f(){let v=mk(); let b:Bx<dyn D>=bx(v); let w:u8=v;}", null);
+    t.row("fn f(){let v=mk(); let b:Bx<dyn D>=bx(v); let w:bool=v;}", true);
+    try t.end();
+}
+
+test "rust.body an object is called through a supertrait whose arguments bind a lifetime" {
+    const P = "#[lang=\"sized\"] trait Z{} #[lang=\"tuple_trait\"] trait Tu{} #[lang=\"fn_once\"] #[rustc_paren_sugar] trait O<A:Tu>{#[lang=\"fn_once_output\"] type Output;extern \"rust-call\" fn call_once(self,a:A)->Self::Output;} #[lang=\"fn_mut\"] #[rustc_paren_sugar] trait M<A:Tu>:O<A>{extern \"rust-call\" fn call_mut(&mut self,a:A)->Self::Output;} #[lang=\"fn\"] #[rustc_paren_sugar] trait F<A:Tu>:M<A>{extern \"rust-call\" fn call(&self,a:A)->Self::Output;} trait D{}  struct E(&'static u8); trait Ts:F(&mut dyn D)->E+'static{} trait Tr:for<'a> F(&'a u8)->&'a u8{} trait Tm:F(&mut u8)->bool{} ";
+    var t: Table = .{ .after = P };
+    t.row("fn f(g:&dyn Ts<Output=E>,w:&mut dyn D)->E{g(w)}", null);
+    t.row("fn f(g:&dyn Ts,w:&mut dyn D)->E{g(w)}", null);
+    t.row("fn f(g:&dyn Ts<Output=E>,w:&mut dyn D)->bool{g(w)}", true);
+    t.row("fn f(g:&dyn Tr,w:&u8)->u8{*g(w)}", null);
+    t.row("fn f(g:&dyn Tm<Output=bool>,mut w:&mut u8)->bool{g(&mut w)}", null);
+    try t.end();
+}
+
+test "rust.types a higher-ranked bound's alias keeps the binder's lifetime in its value" {
+    const P = "#[lang=\"sized\"] trait Z{} trait B{type V<'a>;type P;} impl B for u8{type V<'a>=&'a u8;type P=u16;} trait No<T>{} fn need<F:for<'a> No<&'a u8>>(f:F){} fn both<F:for<'a,'b> No<&'b &'a u8>>(f:F){} fn one<F:No<&'static u8>>(f:F){} fn plain<F:for<'a> No<&'a u16>>(f:F){} ";
+    var t: Table = .{ .after = P };
+    t.row("fn f<F:for<'a> No<<u8 as B>::V<'a>>>(f:F){need(f)}", null);
+    t.row("fn f<F:for<'a> No<<u8 as B>::V<'a>>>(f:F){one(f)}", null);
+    t.row("fn f<F:for<'a,'b> No<&'b <u8 as B>::V<'a>>>(f:F){both(f)}", null);
+    t.row("fn f<F:for<'a> No<&'a <u8 as B>::P>>(f:F){plain(f)}", null);
+    t.row("fn f<F:No<<u8 as B>::V<'static>>>(f:F){need(f)}", true);
+    t.row("fn f<F:for<'a> No<<u8 as B>::V<'a>>>(f:F){plain(f)}", true);
     try t.end();
 }
 
