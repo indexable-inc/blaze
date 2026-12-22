@@ -1933,5 +1933,38 @@ test "rust.body a closure called for any lifetime learns what an associated type
     t.row("fn f()->impl Parser<u8,Output=u8>{any().part(|b| {b.go(); any()}).part(|b| {b.go(); any().map(|t| t.go())})}", null);
     t.row("fn f()->impl Parser<u8,Output=u8>{let g=||any().map(|x| x).part(move |b| {b.go(); any()}); g().part(move |b| {b.go(); g().map(|l| l.go())})}", null);
     t.row("fn f()->impl Parser<u8,Output=u8>{any().part(|b| any()).map(|l| l.no())}", .no_method);
+// rustc says the same of each, with `o(..)` written as `.await`.
+test "rust.body a call through an AsyncFn bound returns a future of what the bound says" {
+    const fns = "#[lang=\"tuple_trait\"] trait Tu{} #[lang=\"fn_once\"] #[rustc_paren_sugar] trait FnOnce<A:Tu>{#[lang=\"fn_once_output\"] type Output; fn call_once(self,a:A)->Self::Output;} #[lang=\"fn_mut\"] #[rustc_paren_sugar] trait FnMut<A:Tu>:FnOnce<A>{fn call_mut(&mut self,a:A)->Self::Output;} #[lang=\"fn\"] #[rustc_paren_sugar] trait Fn<A:Tu>:FnMut<A>{fn call(&self,a:A)->Self::Output;}" ++
+        " #[lang=\"async_fn_once\"] #[rustc_paren_sugar] trait AsyncFnOnce<A:Tu>{#[lang=\"call_once_future\"] type CallOnceFuture:Fu<Output=Self::Output>; #[lang=\"async_fn_once_output\"] type Output; fn async_call_once(self,a:A)->Self::CallOnceFuture;}" ++
+        " #[lang=\"async_fn_mut\"] #[rustc_paren_sugar] trait AsyncFnMut<A:Tu>:AsyncFnOnce<A>{#[lang=\"call_ref_future\"] type CallRefFuture<'a>:Fu<Output=Self::Output> where Self:'a; fn async_call_mut(&mut self,a:A)->Self::CallRefFuture<'_>;}" ++
+        " #[lang=\"async_fn\"] #[rustc_paren_sugar] trait AsyncFn<A:Tu>:AsyncFnMut<A>{fn async_call(&self,a:A)->Self::CallRefFuture<'_>;}";
+    var t: Table = .{ .after = " #[lang=\"sized\"] trait Z{} #[lang=\"copy\"] trait Cp{} impl Cp for u8{} #[lang=\"future_trait\"] trait Fu{#[lang=\"future_output\"] type Output;} " ++ fns ++
+        " struct N; impl N{fn n(self)->u8{0}} fn o<F:Fu>(f:F)->F::Output{loop{}} fn g<R>(f:impl AsyncFn(N)->R)->R{loop{}} fn h<R,Fut:Fu<Output=R>>(f:impl Fn(N)->Fut)->R{loop{}}" };
+    t.row("fn f(mut c:impl AsyncFnMut(u8)->N)->u8{o(c(1)).n()}", null);
+    t.row("fn f(c:impl AsyncFnOnce(u8)->N)->u8{o(c(1)).n()}", null);
+    t.row("fn f(c:&impl AsyncFn(u8)->N)->u8{o(c(1)).n()}", null);
+    t.row("fn f(c:impl AsyncFn(&u8)->N)->u8{let v=1; o(c(&v)).n()}", null);
+    t.row("fn f(c:impl AsyncFn()){o(c())}", null);
+    t.row("fn f(c:impl AsyncFn(u8)->N)->N{c(1)}", true);
+    t.row("fn f(c:impl AsyncFn(u8)->N)->u8{o(c(1))}", true);
+    t.row("fn f(c:impl AsyncFn(u8)->N){c(N);}", true);
+    t.row("fn f(c:impl AsyncFn(u8)->N+Fn(u8)->bool)->bool{c(1)}", null);
+    t.row("fn f(){let x:u8=g(async|n|n.n());}", null);
+    t.row("fn f(){let x:N=g(async|n|n.n());}", true);
+    t.row("fn f(){let x:u8=h(async|n|n.n());}", null);
+    t.row("fn f(){let x:N=h(async|n|n.n());}", true);
+    t.row("fn f(){let x:u8=g(|n|async{n.n()});}", error.InferredMethodReceiver);
+    try t.end();
+}
+
+test "rust.types a type without variables is told apart from the bounds in scope outside their own proofs" {
+    var t: Table = .{ .after = " #[lang=\"sized\"] trait Sized{} struct T; struct U<A,B>(A,B); struct B0; struct B1; struct W; trait Bit{} impl Bit for B0{} impl Bit for B1{} trait Uns{} impl Uns for T{} impl<A:Uns,B:Bit> Uns for U<A,B>{} trait Dbg{} impl Dbg for T{} impl<A:Dbg,B> Dbg for U<A,B>{} trait Q{type O;} trait Add<R>{type Output;} trait Sub<R>{type Output;} trait Mul<R>{type Output;} type Sum<A,B>=<A as Add<B>>::Output; type Prod<A,B>=<A as Mul<B>>::Output; type Df<A,B>=<A as Sub<B>>::Output; impl Add<B0> for T{type Output=T;} impl Add<B1> for T{type Output=U<T,B1>;} impl<A:Uns,B:Bit> Add<B0> for U<A,B>{type Output=U<A,B>;} impl<A:Uns> Add<B1> for U<A,B0>{type Output=U<A,B1>;} impl<A:Uns> Add<B1> for U<A,B1> where A:Add<B1>,Sum<A,B1>:Uns{type Output=U<Sum<A,B1>,B0>;} impl<A:Uns> Add<A> for T{type Output=A;} impl<A:Uns,B:Bit> Add<T> for U<A,B>{type Output=U<A,B>;} impl<A:Uns,R:Uns> Add<U<R,B0>> for U<A,B0> where A:Add<R>{type Output=U<Sum<A,R>,B0>;} impl<A:Uns,R:Uns> Add<U<R,B1>> for U<A,B0> where A:Add<R>{type Output=U<Sum<A,R>,B1>;} impl<A:Uns,R:Uns> Add<U<R,B0>> for U<A,B1> where A:Add<R>{type Output=U<Sum<A,R>,B1>;} impl<A:Uns,R:Uns> Add<U<R,B1>> for U<A,B1> where A:Add<R>,Sum<A,R>:Add<B1>{type Output=U<Sum<Sum<A,R>,B1>,B0>;} trait Le{type O;} impl Le for T{type O=T;} impl<A:Uns+Le,B:Bit> Le for U<A,B> where A::O:Add<B1>,Sum<A::O,B1>:Uns{type O=Sum<A::O,B1>;} impl<R> Mul<R> for T{type Output=T;} impl<A:Uns+Mul<R>,R> Mul<R> for U<A,B0>{type Output=U<Prod<A,R>,B0>;} impl<A:Uns+Mul<R>,R:Uns> Mul<R> for U<A,B1> where U<Prod<A,R>,B0>:Add<R>{type Output=Sum<U<Prod<A,R>,B0>,R>;} trait Size:Uns+Dbg{} impl<A:Uns+Dbg+Le> Size for A where A::O:Uns{} trait En:Size{type E:Size;} impl<A:Size+Mul<N6>> En for A where Prod<A,N6>:Size{type E=Prod<A,N6>;} trait Ve<K>:En{type E2:Size;} impl<A:En,K:Size> Ve<K> for A where A::E:Mul<K>,Prod<A::E,K>:Size{type E2=Prod<A::E,K>;} type Ev<A,K>=<A as Ve<K>>::E2; trait Pa{type K:Size; type D:Ve<Self::K>; type V:Size;} type N6=U<U<U<T,B1>,B1>,B0>; type N9=U<U<U<U<U<U<U<T,B1>,B0>,B0>,B1>,B0>,B1>,B1>; fn need<X:Uns>(){} fn put<X:Uns>(x:X)->X{x}" };
+    t.row("fn f<P:Pa>(x:Ev<N9,P::K>)->Ev<N9,P::K> where M:Mul<P::K>,Prod<M,P::K>:Size+Add<N6>,Ev<P::D,P::K>:Add<P::V>,Sum<Ev<P::D,P::K>,P::V>:Size+Sub<Ev<P::D,P::K>,Output=P::V>,Ev<N9,P::K>:Add<N6>,Sum<Ev<N9,P::K>,N6>:Size+Sub<Ev<N9,P::K>,Output=N6> {need::<<N9 as Le>::O>(); put(x)} type M=U<U<U<U<U<U<U<U<U<T,B1>,B1>,B1>,B0>,B0>,B0>,B0>,B1>,B0>;", null);
+    t.row("fn f<P:Pa>(x:Ev<N9,P::K>)->Ev<N9,P::K> where M:Mul<P::K>,Prod<M,P::K>:Size {put(x)} type M=U<U<U<U<U<U<U<U<U<T,B1>,B1>,B1>,B0>,B0>,B0>,B0>,B1>,B0>;", null);
+    t.row("fn f<P:Pa>(x:Ev<N9,P::K>)->Ev<N9,P::K> where N9:Ve<P::K>,Ev<N9,P::K>:Add<N6>,Sum<Ev<N9,P::K>,N6>:Size+Sub<Ev<N9,P::K>,Output=N6> {need::<<N9 as Le>::O>(); put(x)}", null);
+    t.row("fn f<P:Pa>()where N9:Mul<P::K>,Prod<N9,P::K>:Size+Add<N6>,Sum<Prod<N9,P::K>,N6>:Size {need::<Sum<Prod<N9,P::K>,N6>>(); need::<<N9 as Le>::O>()}", null);
+    t.row("fn f<P:Pa>()where N9:Mul<P::K>,Prod<N9,P::K>:Size {need::<Prod<N9,P::K>>()}", null);
+    t.row("fn f<P:Pa>()where N9:Mul<P::K> {need::<<N9 as Le>::O>()}", null);
     try t.end();
 }
