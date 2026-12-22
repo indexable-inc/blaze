@@ -156,28 +156,11 @@ pub const Rewrite = struct {
     }
 
     fn typeOf(r: *Rewrite, op: g.Operand) !T {
-        const p = switch (op) {
-            .constant => |k| return k.ty,
-            .copy, .move => |p| p,
-        };
-        return r.placeType(p);
+        return g.operandType(r.ts, r.locals.items, r.projections.items, op);
     }
 
     fn placeType(r: *Rewrite, p: g.Place) !T {
-        var t = r.locals.items[@backingInt(p.local)].ty;
-        for (r.projections.items[p.path.start..][0..p.path.len]) |step| t = switch (step) {
-            .deref => switch (r.ts.get(t)) {
-                inline .ref, .ptr => |x| x.ty,
-                else => return error.InvalidDeref,
-            },
-            .field => |f| f.ty,
-            .index, .constant_index => switch (r.ts.get(t)) {
-                inline .array, .slice => |x| x.elem,
-                else => return error.InvalidIndexType,
-            },
-            .subslice, .downcast => t,
-        };
-        return t;
+        return g.placeType(r.ts, r.locals.items, r.projections.items, p);
     }
 
     fn extend(r: *Rewrite, p: g.Place, steps: []const g.Projection) !g.Place {
@@ -323,8 +306,8 @@ pub const Rewrite = struct {
     fn transmute(r: *Rewrite, queue: anytype, value: g.Operand, dest: T) !g.Rvalue {
         const src = try r.typeOf(value);
         if (src == dest) return .{ .use = value };
-        const from = try queue.layout.get(try queue.closures.physical(r.ts, src));
-        const to = try queue.layout.get(try queue.closures.physical(r.ts, dest));
+        const from = try queue.layout.get(src);
+        const to = try queue.layout.get(dest);
         if (from.metadata != .none or to.metadata != .none) return error.UnsizedLayoutQuery;
         if (from.size != to.size) return error.InvalidTransmuteSize;
         const kind: g.CastKind = if (isInteger(r.ts, src) and isInteger(r.ts, dest))
@@ -349,7 +332,7 @@ pub const Rewrite = struct {
             inline .ref, .ptr => |x| x.ty,
             else => return null,
         };
-        return (try queue.layout.get(try queue.closures.physical(r.ts, pointee))).metadata;
+        return (try queue.layout.get(pointee)).metadata;
     }
 
     fn jump(_: *Rewrite, block: *g.BlockInfo, c: Call) !void {
@@ -370,13 +353,13 @@ pub const Rewrite = struct {
             };
             return number(r.ts, dest, v.index);
         }
-        const l = try queue.layout.get(try queue.closures.physical(r.ts, t));
+        const l = try queue.layout.get(t);
         if (l.metadata != .none) return error.UnsizedLayoutQuery;
         return number(r.ts, dest, if (kind == .size) l.size else l.alignment);
     }
 
     fn valueFact(r: *Rewrite, queue: anytype, block: *g.BlockInfo, kind: @FieldType(Rule, "fact"), pointer: g.Operand, t: T, dest: T) !g.Rvalue {
-        const l = try queue.layout.get(try queue.closures.physical(r.ts, t));
+        const l = try queue.layout.get(t);
         if (l.metadata == .none) return r.fact(queue, kind, t, dest);
         const elem: T = switch (r.ts.get(t)) {
             .slice => |x| x.elem,

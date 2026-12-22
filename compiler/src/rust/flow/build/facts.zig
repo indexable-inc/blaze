@@ -65,6 +65,7 @@ pub const Facts = struct {
             .coroutine, .coroutine_closure => error.GapCoroutineOwnership,
             .pattern => error.GapPatternOwnership,
             .param => error.GapParameterOwnership,
+            .closure => error.GapCaptureOwnership,
             else => error.GapCopyAndDropQuery,
         };
     }
@@ -100,6 +101,17 @@ pub const Facts = struct {
                     if (@backingInt(field) > @backingInt(result)) result = field;
                 }
                 if (!complete) return null;
+                break :blk result;
+            },
+            // Captures by reference are references, so the types say all there is to know.
+            .closure => |closure| blk: {
+                const captures = try types.fold.erase(ts, try types.fold.subst(ts, (try solver.closure(closure.def)).captures, closure.args));
+                var result: Behavior = .copy;
+                for (ts.items(captures)) |capture| {
+                    const field = try f.classify(solver, capture.term(), depth + 1) orelse return null;
+                    if (@backingInt(field) > @backingInt(result)) result = field;
+                }
+                if (result == .drop) try f.drop_fields.put(solver.table.a, v, captures);
                 break :blk result;
             },
             .array => |array| blk: {
@@ -223,8 +235,16 @@ pub fn collect(a: std.mem.Allocator, ts: ty.Types, q: anytype, cache: *types.sol
             break :scan;
         }
     };
+    // The solver asks the closure's own item for any other closure.
+    for (t.closures, 0..) |closure, index| {
+        try facts.closures.put(a, closure.def, index);
+        try table.recordClosure(closure);
+    }
     for (columns) |col| for (col) |v| {
         _ = try facts.classify(&solver, v, 0);
+    };
+    for (t.closures) |closure| for (closure.captures) |capture| {
+        _ = try facts.classify(&solver, capture.ty, 0);
     };
     for (h.exprs, 0..) |node, i| if (node == .closure and ts.tag(t.expr_ty[i]) == .coroutine) {
         switch (node.closure.kind) {
@@ -339,23 +359,6 @@ pub fn collect(a: std.mem.Allocator, ts: ty.Types, q: anytype, cache: *types.sol
         slot.value_ptr.* = .{ .def = variant.def, .tag = if (info.kind == .enum_) tag.value_ptr.* else null, .elems = try ts.list(elems) };
     }
     for (t.adjusts) |adj| _ = try facts.classify(&solver, adj.target, 0);
-    for (t.closures, 0..) |closure, index| {
-        try facts.closures.put(a, closure.def, index);
-        for (closure.captures) |capture| _ = try facts.classify(&solver, capture.ty, 0);
-    }
-    for (h.exprs, t.expr_ty) |node, value| {
-        if (node != .closure or ts.tag(value) != .closure) continue;
-        const index = facts.closures.get(node.closure.def) orelse return error.GapClosureInfo;
-        const captures = t.closures[index].captures;
-        for (captures) |cap| {
-            if (cap.mode != .by_value or facts.behavior.get(cap.ty) != .drop) continue;
-            const fields = try a.alloc(ty.Arg, captures.len);
-            for (captures, fields) |capture, *field| field.* = .of(.ty, capture.ty);
-            try facts.drop_fields.put(a, value, try ts.list(fields));
-            try facts.behavior.put(a, value, .drop);
-            break;
-        }
-    }
     for (h.exprs) |node| if (node == .lit and node.lit == .float) {
         const sym = node.lit.float.text;
         const entry = try facts.floats.getOrPut(a, sym);
@@ -400,20 +403,22 @@ pub fn indirect(s: anytype, callee: hir.Expr, args: hir.Range(hir.Expr), res: ty
     const item = res.item;
     const ft = try s.ts.make(.{ .fn_def = .{ .def = item.def, .args = item.args } });
     const method: g.Operand = .{ .constant = .{ .ty = ft, .value = .zero_sized } };
+    // The callee's type cannot tell: an instance knows which closure a parameter stands for.
     const receiver = s.ts.get(s.result(callee));
-    if (receiver == .closure or (receiver == .ref and s.ts.tag(receiver.ref.ty) == .closure))
+    const value = if (receiver == .ref) s.ts.get(receiver.ref.ty) else receiver;
+    if (value == .closure and value.closure.def == item.def)
         return .{ method, try operands(s, args, callee) };
     const at = std.math.cast(u32, s.operands.items.len) orelse return error.TooManyOperands;
     _ = try s.operands.addManyAsSlice(s.a, 2);
     const self = try s.operand(callee);
     const input = s.ts.items(item.args)[1].term();
-    const value: g.Operand = if (input == ty.Ty.unit) .{ .constant = .{ .ty = .unit, .value = .zero_sized } } else blk: {
+    const packed_args: g.Operand = if (input == ty.Ty.unit) .{ .constant = .{ .ty = .unit, .value = .zero_sized } } else blk: {
         const fields = try operands(s, args, null);
         const tuple = try s.temp(input, o);
         try s.assign(tuple, .{ .aggregate = .{ .kind = .tuple, .fields = fields } }, o);
         break :blk try s.read(input, tuple);
     };
-    s.operands.items[at..][0..2].* = .{ self, value };
+    s.operands.items[at..][0..2].* = .{ self, packed_args };
     return .{ method, .{ .start = at, .len = 2 } };
 }
 

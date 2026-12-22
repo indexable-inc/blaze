@@ -1,0 +1,1434 @@
+//! Translation validation of register allocation. One walk over the emitted
+//! machine code tracks which SSA value every register and stack slot holds and
+//! rejects the first instruction that reads another one. The allocator's homes
+//! are a certificate: a wrong home fails here, it never weakens the check.
+//! A decoder per ISA turns machine code into `Step`; nothing here calls the
+//! allocator or an emitter.
+//!
+//! Joins need no fixpoint. A block starts with every location `in` (whatever
+//! was there on entry). Reading one records a need (block, location, value);
+//! needs walk backwards over the machine edges until a write settles them.
+//!
+//! Not covered: which operation, immediate or condition was selected.
+const std = @import("std");
+const Allocator = std.mem.Allocator;
+const ssa = @import("../ir/ssa/mod.zig");
+const Op = ssa.Op;
+const Loc = @import("common.zig").Loc;
+const NONE = ssa.NONE;
+
+/// Locations: 0..31 general, 32..63 vector, 64 flags, then tracked slots.
+pub const FP = 32;
+const FLAGS = 64;
+const SLOTS = 65;
+pub const SP: u8 = 253;
+pub const ZERO: u8 = 254;
+pub const NO: u8 = 255;
+
+pub const Order = enum { none, arith, compare, choose };
+pub const Step = struct {
+    kind: enum { nop, move, imm, insert, add, op, load, store, push, pop, mask, sp_set, sp_align, jump, cond, call, call_reg, ret, trap, syscall },
+    /// Successor position in code units (words or bytes).
+    next: u32 = 0,
+    rd: u8 = NO,
+    rd2: u8 = NO,
+    a: u8 = NO,
+    b: u8 = NO,
+    c: u8 = NO,
+    base: u8 = NO,
+    index: u8 = NO,
+    width: u8 = 8,
+    /// `a` and `b` cannot be exchanged.
+    order: Order = .none,
+    flags_in: bool = false,
+    flags_out: bool = false,
+    disp: i64 = 0,
+    imm: u64 = 0,
+    /// insert, mask: bits of the old value that survive.
+    keep: u64 = 0,
+    target: i64 = 0,
+};
+
+pub const Mark = struct { inst: u32, pos: u32, extra: u32 = NONE };
+pub const Jump = struct { pos: u32, target: u32 };
+pub const Patch = struct { pos: u32, rd: u8 = NO, value: u32 };
+pub const Patches = struct { call: []const Patch = &.{}, fn_ptr: []const Patch = &.{}, str_ptr: []const Patch = &.{}, global_addr: []const Patch = &.{}, extern_addr: []const Patch = &.{} };
+
+/// The calling convention, stated again on purpose instead of shared.
+pub const Abi = struct {
+    args: []const u8,
+    /// Win64: one position counter for both register files.
+    shared: bool = false,
+    shadow: u32 = 0,
+    sret: u8 = NO,
+    result: [2]u8,
+    link: u8 = NO,
+    /// Bits by location. Registers a call may change, unless its mask says less.
+    volatiles: u64,
+    preserved: u64,
+    pinned: u64 = 0,
+    /// Always lost at a call, whatever the callee's mask says.
+    linker: u64 = 0,
+    syscall_args: []const u8,
+    syscall_number: u8,
+    memchr: [3]u8,
+    /// Address, operand, replacement of an atomic loop.
+    atomic: ?[3]u8 = null,
+    /// Condition and both choices of a select, or both operands of a gep.
+    staged: ?[3]u8 = null,
+    cas: ?[3]u8 = null,
+    /// Holds the entry frame's address through the whole body.
+    frame: u8 = NO,
+    x86: bool = false,
+};
+
+pub const Input = struct {
+    f: *const ssa.Function,
+    locs: []const Loc,
+    vectors: []const u5 = &.{},
+    marks: []const Mark,
+    starts: []const u32,
+    jumps: []const Jump,
+    patches: Patches = .{},
+    masks: ?[]const u32 = null,
+    abi: Abi,
+    /// Offsets are relative to SP inside the body.
+    entry_sp: i64,
+    /// Offset of the first incoming stack argument.
+    incoming: i64,
+    /// Unknown distance that realigning SP adds below the entry frame.
+    gap: i64 = 0,
+    /// What `abi.frame` holds.
+    frame: u32 = 0,
+    body_end: u32,
+    end: u32,
+    sfi: bool = false,
+};
+
+pub const Fault = struct {
+    kind: enum {
+        none,
+        undecodable,
+        wrong_value,
+        stale_scratch,
+        wrong_constant,
+        operand_not_read,
+        operands_swapped,
+        result_not_in_home,
+        wrong_argument,
+        wrong_return,
+        callee_register_lost,
+        stack_pointer,
+        frame_overlap,
+        wrong_edge,
+        phi_not_in_home,
+        value_lost_on_path,
+        wrong_patch,
+        unsupported,
+    } = .none,
+    pos: u32 = 0,
+    inst: u32 = NONE,
+    loc: u32 = NONE,
+    want: u32 = NONE,
+    have: Cell = .junk,
+
+    pub fn format(self: Fault, w: *std.Io.Writer) std.Io.Writer.Error!void {
+        try w.print("{t} at code {d}, value %{d}, location {d}, wants %{d}, holds {t} {d}", .{ self.kind, self.pos, self.inst, self.loc, self.want, self.have.tag, self.have.val });
+    }
+};
+/// Every test and Debug build checks every function that it compiles.
+pub const on = @import("builtin").is_test or @import("builtin").mode == .debug;
+
+fn report(f: *const ssa.Function, in: Input, fault: Fault) void {
+    std.debug.print("register allocation check: {f}\n", .{fault});
+    if (fault.inst >= f.insts.len) return;
+    const from = fault.inst -| 12;
+    for (from..@min(from + 24, f.insts.len)) |i| {
+        const x = f.insts.get(i);
+        std.debug.print("  %{d} {t} {t} {d} {d} {d} home {t} {d}\n", .{ i, x.op, x.ty, @as(i64, @as(i32, @bitCast(x.lhs))), @as(i64, @as(i32, @bitCast(x.rhs))), @as(i64, @as(i32, @bitCast(x.aux))), in.locs[i].tag, in.locs[i].val });
+    }
+}
+
+pub const Error = error{ WrongAllocation, OutOfMemory };
+
+const Tag = enum(u4) { junk, in, id, temp, res, constant, addr, mem, entry, arg, object, undef };
+/// `deps`: operands of the current group this value was computed from.
+pub const Cell = packed struct(u64) {
+    tag: Tag,
+    deps: u28 = 0,
+    val: u32 = 0,
+    const junk: Cell = .{ .tag = .junk };
+    fn same(a: Cell, b: Cell) bool {
+        return a.tag == b.tag and a.val == b.val;
+    }
+};
+const FROM_CALL: u28 = 1 << 27;
+
+const Need = struct { block: u32, loc: u32, next: u32, inst: u32, pos: u32 };
+const Slot = struct { loc: u32, cell: Cell };
+const Exit = struct { block: u32, target: u32, mask: u64, cells: u32, body: [2]u32, edge: [2]u32 };
+const Regs = [65]Cell;
+const entry_regs = blk: {
+    var r: Regs = undefined;
+    for (r[0..64], 0..) |*c, i| c.* = .{ .tag = .in, .val = i };
+    r[FLAGS] = .junk;
+    break :blk r;
+};
+/// State at the start of a block, before anything is known.
+fn unknown(in: Input) State {
+    var s = State{ .regs = entry_regs, .written = 0, .sp = 0, .guard = 0, .live = true };
+    if (in.abi.frame != NO) s.regs[in.abi.frame] = .{ .tag = .addr, .val = in.frame };
+    return s;
+}
+const State = struct { regs: Regs, written: u64, sp: i64, guard: u28, live: bool };
+
+fn List(comptime T: type) type {
+    return std.ArrayListUnmanaged(T);
+}
+
+pub fn For(comptime Isa: type) type {
+    return struct {
+        const Self = @This();
+        a: Allocator,
+        in: Input,
+        isa: Isa,
+        fault: Fault = .{},
+        ops: []const Op,
+        lhs: []const u32,
+        rhs: []const u32,
+        aux: []const u32,
+
+        s: State = undefined,
+        pos: u32 = 0,
+        block: u32 = NONE,
+        jump: usize = 0,
+        used: [5]usize = @splat(0),
+        ever: u64 = 0,
+
+        // Frame split: tracked below `lo` and from `hi`, objects between.
+        lo: u32 = 0,
+        hi: u32 = 0,
+        slots: []Cell = &.{},
+        slot_epoch: []u32 = &.{},
+        epoch: u32 = 0,
+        touched: List(u32) = .empty,
+        undo: List(Slot) = .empty,
+        in_edge: bool = false,
+
+        consts: List(u64) = .empty,
+        deferred: []bool,
+        group_deps: []u28,
+
+        // Current group.
+        first: u32 = 0,
+        last: u32 = 0,
+        begin: u32 = 0,
+        const_begin: u32 = 0,
+        ids: [27]u32 = undefined,
+        n: u5 = 0,
+        const_leaves: u28 = 0,
+        must: u28 = 0,
+        seen: u28 = 0,
+        pairs: [8]struct { order: Order, l: u28, r: u28 } = undefined,
+        n_pairs: usize = 0,
+        stores: [4]struct { l: u28, r: u28 } = undefined,
+        n_stores: usize = 0,
+        stored: usize = 0,
+        halves: u2 = 0,
+        own_consts: bool = false,
+        returned: bool = false,
+        /// The bound that a byte fill reads although it is no operand.
+        extra: u28 = 0,
+        forks: List(struct { pos: u32, s: State }) = .empty,
+        loops: List(struct { head: u32, tail: u32, writes: u64, flags: bool }) = .empty,
+
+        exits: List(Exit) = .empty,
+        cells: List(Cell) = .empty,
+        finals: List(Slot) = .empty,
+        body: [2]u32 = .{ 0, 0 },
+        needs: List(Need) = .empty,
+        heads: []u32,
+        returns: List(struct { block: u32, regs: u64 }) = .empty,
+        trap_link: ?Cell = null,
+
+        pub fn prove(a: Allocator, in: Input, isa: Isa) Error!void {
+            var fault: Fault = .{};
+            run(a, in, isa, &fault) catch |err| {
+                if (err == error.WrongAllocation) report(in.f, in, fault);
+                return err;
+            };
+        }
+
+        pub fn run(a: Allocator, in: Input, isa: Isa, fault: *Fault) Error!void {
+            const n = in.f.insts.len;
+            const heads = try a.alloc(u32, 2 * n + 64);
+            @memset(heads, NONE);
+            const deferred = try a.alloc(bool, n);
+            @memset(deferred, false);
+            var c = Self{
+                .a = a,
+                .in = in,
+                .isa = isa,
+                .ops = in.f.insts.items(.op),
+                .lhs = in.f.insts.items(.lhs),
+                .rhs = in.f.insts.items(.rhs),
+                .aux = in.f.insts.items(.aux),
+                .deferred = deferred,
+                .group_deps = try a.alloc(u28, n),
+                .heads = heads,
+            };
+            errdefer fault.* = c.fault;
+            try c.layout();
+            if (in.body_end != in.end) try c.trailer();
+            try c.prologue();
+            var mark: usize = 0;
+            for (0..in.f.blocks.items.len) |b| try c.walkBlock(@intCast(b), &mark);
+            if (mark != in.marks.len or c.jump != in.jumps.len) return c.fail(.wrong_edge, NONE, NONE, .junk);
+            inline for (@typeInfo(Patches).@"struct".field_names, 0..) |name, k| {
+                if (c.used[k] != @field(in.patches, name).len) return c.fail(.wrong_patch, NONE, NONE, .junk);
+            }
+            try c.settle();
+        }
+
+        fn fail(c: *Self, kind: @FieldType(Fault, "kind"), loc: u32, want: u32, have: Cell) Error {
+            c.fault = .{ .kind = kind, .pos = c.pos, .inst = c.first, .loc = loc, .want = want, .have = have };
+            return error.WrongAllocation;
+        }
+
+        // ---- frame ----
+
+        fn layout(c: *Self) Error!void {
+            var objects: List([2]u32) = .empty;
+            for (c.ops, 0..) |op, i| if (op == .stack_alloc) {
+                const loc = c.in.locs[i];
+                if (loc.tag != .stack_obj) return c.fail(.frame_overlap, NONE, @intCast(i), .junk);
+                const stop = std.math.add(u32, loc.val, @max(c.lhs[i], 1)) catch return c.fail(.frame_overlap, NONE, @intCast(i), .junk);
+                try objects.append(c.a, .{ loc.val, stop });
+            };
+            const list = objects.items;
+            for (1..@max(1, list.len)) |i| if (list[i][0] < list[i - 1][0]) {
+                std.mem.sort([2]u32, list, {}, struct {
+                    fn less(_: void, x: [2]u32, y: [2]u32) bool {
+                        return x[0] < y[0];
+                    }
+                }.less);
+                break;
+            };
+            for (1..@max(1, list.len)) |i| if (list[i][0] < list[i - 1][1]) return c.fail(.frame_overlap, list[i][0], NONE, .junk);
+            if (list.len != 0) {
+                c.lo = list[0][0] & ~@as(u32, 7);
+                c.hi = std.mem.alignForward(u32, list[list.len - 1][1], 8);
+                if (c.hi > c.in.entry_sp) return c.fail(.frame_overlap, c.hi, NONE, .junk);
+            }
+            const top: u32 = @intCast(c.in.incoming + 8 * ssa.MAX_PARAMS);
+            const count = (c.lo + (top - c.hi)) / 8 + 1;
+            c.slots = try c.a.alloc(Cell, count);
+            c.slot_epoch = try c.a.alloc(u32, count);
+            @memset(c.slot_epoch, 0);
+        }
+
+        fn slotOf(c: *const Self, offset: i64) ?u32 {
+            if (offset < 0 or @mod(offset, 8) != 0) return null;
+            const o: u64 = @intCast(offset);
+            const k = if (o < c.lo) o / 8 else if (o >= c.hi) (o - c.hi + c.lo) / 8 else return null;
+            return if (k < c.slots.len) @intCast(k) else null;
+        }
+
+        fn slot(c: *const Self, k: u32) Cell {
+            return if (c.slot_epoch[k] == c.epoch) c.slots[k] else if (c.block == NONE) .junk else .{ .tag = .in, .val = SLOTS + k };
+        }
+
+        fn setSlot(c: *Self, k: u32, cell: Cell) Error!void {
+            if (c.forks.items.len != 0 and !c.in_edge) return c.fail(.unsupported, SLOTS + k, NONE, cell);
+            if (c.in_edge) {
+                try c.undo.append(c.a, .{ .loc = k, .cell = c.slot(k) });
+            } else if (c.slot_epoch[k] != c.epoch) try c.touched.append(c.a, k);
+            c.slot_epoch[k] = c.epoch;
+            c.slots[k] = cell;
+        }
+
+        fn lessSlot(_: void, x: Slot, y: Slot) bool {
+            return x.loc < y.loc;
+        }
+
+        fn at(c: *const Self, loc: u32) Cell {
+            return if (loc < SLOTS) c.s.regs[loc] else c.slot(loc - SLOTS);
+        }
+
+        fn home(c: *const Self, v: u32) ?u32 {
+            const loc = c.in.locs[v];
+            return switch (loc.tag) {
+                .reg => loc.val,
+                .spill => SLOTS + (c.slotOf(loc.val) orelse return null),
+                .none, .remat, .stack_obj => null,
+            };
+        }
+
+        fn put(c: *Self, loc: u32, cell: Cell) Error!void {
+            if (loc >= SLOTS) return c.setSlot(loc - SLOTS, cell);
+            c.write(@intCast(loc), cell);
+        }
+
+        fn write(c: *Self, r: u8, cell: Cell) void {
+            if (r >= FLAGS) return;
+            c.s.regs[r] = cell;
+            c.s.written |= @as(u64, 1) << @intCast(r);
+        }
+
+        // ---- values ----
+
+        fn need(c: *Self, block: u32, loc: u32, want: Cell) Error!void {
+            const key = c.keyOf(want);
+            try c.needs.append(c.a, .{ .block = block, .loc = loc, .next = c.heads[key], .inst = c.first, .pos = c.pos });
+            c.heads[key] = @intCast(c.needs.items.len - 1);
+        }
+
+        fn keyOf(c: *const Self, want: Cell) usize {
+            return switch (want.tag) {
+                .id => want.val,
+                .object => c.ops.len + 64 + want.val,
+                .entry => c.ops.len + want.val,
+                else => unreachable,
+            };
+        }
+
+        /// Whether a cell is value `v`; `in` cells answer null.
+        fn holds(c: *const Self, cell: Cell, want: Cell) ?bool {
+            if (cell.tag == .in) return null;
+            if (Cell.same(cell, want)) return true;
+            if (want.tag == .object) return cell.tag == .undef;
+            if (want.tag != .id) return false;
+            const v = want.val;
+            return switch (cell.tag) {
+                .constant => c.ops[v] == .const_u64 and c.in.f.constValueAt(v) == c.consts.items[cell.val],
+                .addr => if (c.objectAt(v)) |base| base == cell.val else false,
+                else => false,
+            };
+        }
+
+        fn expect(c: *Self, loc: u32, want: Cell, kind: @FieldType(Fault, "kind")) Error!void {
+            const cell = c.at(loc);
+            if (c.holds(cell, want)) |ok| return if (ok) {} else c.fail(kind, loc, want.val, cell);
+            try c.need(c.block, cell.val, want);
+        }
+
+        fn id(v: u32) Cell {
+            return .{ .tag = .id, .val = v };
+        }
+
+        fn constant(c: *Self, v: u64) Error!Cell {
+            try c.consts.append(c.a, v);
+            return .{ .tag = .constant, .val = @intCast(c.consts.items.len - 1) };
+        }
+
+        fn raw(c: *Self, r: u8) Error!Cell {
+            if (r == ZERO) return c.constant(0);
+            if (r == SP) return .{ .tag = .addr, .val = std.math.cast(u32, c.s.sp) orelse return c.fail(.stack_pointer, r, NONE, .junk) };
+            return c.s.regs[r];
+        }
+
+        /// An operation, address or branch reads a register.
+        fn read(c: *Self, r: u8) Error!u28 {
+            if (r == NO or r == ZERO) return 0;
+            const cell = try c.raw(r);
+            if (r < 64 and c.in.abi.pinned >> @intCast(r) & 1 != 0) return 0;
+            // The search kernel's vectors depend on the path; none is allocated.
+            if (r >= FP and r < FLAGS and c.ops[c.first] == .memchr) return 0;
+            const deps: u28 = switch (cell.tag) {
+                .id => c.leaf(cell.val) orelse return c.fail(.wrong_value, r, NONE, cell),
+                .in => blk: {
+                    for (c.ids[0..c.n], 0..) |v, k| {
+                        const promoted = v < c.in.vectors.len and c.in.vectors[v] != 0;
+                        const from: ?u32 = if (promoted) FP + @as(u32, c.in.vectors[v]) else c.home(v);
+                        if (from != cell.val) continue;
+                        const want: Cell = if (promoted) .{ .tag = .object, .val = v } else id(v);
+                        try c.need(c.block, cell.val, want);
+                        c.s.regs[r] = want;
+                        break :blk @as(u28, 1) << @intCast(k);
+                    }
+                    return c.fail(.wrong_value, r, NONE, cell);
+                },
+                .object => c.leaf(cell.val) orelse return c.fail(.wrong_value, r, NONE, cell),
+                .temp, .mem => if (cell.tag == .temp and cell.val < c.begin * 2) return c.fail(.stale_scratch, r, NONE, cell) else cell.deps,
+                .res => if (cell.val >> 4 < c.begin) return c.fail(.stale_scratch, r, NONE, cell) else FROM_CALL,
+                .constant => blk: {
+                    if (cell.val < c.const_begin) return c.fail(.stale_scratch, r, NONE, cell);
+                    for (c.ids[0..c.n], 0..) |v, k| if (c.holds(cell, id(v)) == true) break :blk @as(u28, 1) << @intCast(k);
+                    if (!c.own_consts) return c.fail(.wrong_constant, r, NONE, cell);
+                    break :blk 0;
+                },
+                .addr => blk: {
+                    for (c.ids[0..c.n], 0..) |v, k| if (c.holds(cell, id(v)) == true) break :blk @as(u28, 1) << @intCast(k);
+                    return c.fail(.wrong_value, r, NONE, cell);
+                },
+                .undef, .junk, .entry, .arg => return c.fail(.wrong_value, r, NONE, cell),
+            };
+            c.seen |= deps;
+            return deps;
+        }
+
+        /// Equal constants are one operand: no code can tell them apart.
+        fn leaf(c: *const Self, v: u32) ?u28 {
+            const literal = c.ops[v] == .const_u64;
+            for (c.ids[0..c.n], 0..) |x, k| {
+                if (x == v or (literal and c.ops[x] == .const_u64 and c.in.f.constValueAt(x) == c.in.f.constValueAt(v))) return @as(u28, 1) << @intCast(k);
+            }
+            return null;
+        }
+
+        // ---- group description, from SSA only ----
+
+        fn operand(c: *Self, v: u32) Error!u28 {
+            if (v >= c.ops.len) return c.fail(.unsupported, NONE, v, .junk);
+            if (v >= c.first and v < c.last) return c.group_deps[v];
+            if (c.deferred[v]) {
+                const l = try c.operand(c.lhs[v]);
+                const r = switch (c.ops[v].operands()) {
+                    .lhs => 0,
+                    .pair => try c.operand(c.rhs[v]),
+                    .none, .triple, .arguments, .indirect => return c.fail(.unsupported, NONE, v, .junk),
+                };
+                try c.describe(v, l, r, 0);
+                return l | r;
+            }
+            if (c.leaf(v)) |bit| return bit;
+            if (c.n == c.ids.len) return c.fail(.unsupported, NONE, v, .junk);
+            c.ids[c.n] = v;
+            const bit = @as(u28, 1) << c.n;
+            c.n += 1;
+            if (c.ops[v] == .const_u64) c.const_leaves |= bit;
+            return bit;
+        }
+
+        fn pair(c: *Self, order: Order, l: u28, r: u28) Error!void {
+            if (c.n_pairs == c.pairs.len) return c.fail(.unsupported, NONE, NONE, .junk);
+            c.pairs[c.n_pairs] = .{ .order = order, .l = l, .r = r };
+            c.n_pairs += 1;
+        }
+
+        fn addStore(c: *Self, l: u28, r: u28) Error!void {
+            if (c.n_stores == c.stores.len) return c.fail(.unsupported, NONE, NONE, .junk);
+            c.stores[c.n_stores] = .{ .l = l, .r = r };
+            c.n_stores += 1;
+        }
+
+        fn shiftOperand(c: *const Self, v: u32) bool {
+            return (c.deferred[v] or (v >= c.first and v < c.last)) and (c.ops[v] == .shl or c.ops[v] == .lsr);
+        }
+
+        fn member(c: *Self, i: u32) Error!void {
+            const op = c.ops[i];
+            c.group_deps[i] = 0;
+            switch (op.operands()) {
+                .none, .indirect => return,
+                .arguments => {
+                    if (op == .call or !c.inlineCall(i)) return;
+                    for (c.in.f.callArgsOf(i)) |v| c.group_deps[i] |= try c.operand(v);
+                    c.must |= c.group_deps[i];
+                    return;
+                },
+                .lhs, .pair, .triple => {},
+            }
+            if (op == .ret and (c.lhs[i] == NONE or c.in.f.ret_type.isPair())) {
+                if (c.lhs[i] != NONE) _ = try c.operand(c.lhs[i]);
+                return;
+            }
+            const l = try c.operand(c.lhs[i]);
+            const r: u28 = if (op.operands() == .lhs) 0 else try c.operand(c.rhs[i]);
+            const x: u28 = if (op.operands() == .triple) try c.operand(c.aux[i]) else 0;
+            c.group_deps[i] = l | r | x;
+            if (op != .ret and !(op == .branch and c.rhs[i] == c.aux[i])) c.must |= l | r | x;
+            try c.describe(i, l, r, x);
+        }
+
+        /// Records which operands may not trade places.
+        fn describe(c: *Self, i: u32, l: u28, r: u28, x: u28) Error!void {
+            switch (c.ops[i]) {
+                .sub, .subs_b, .udiv, .sdiv, .urem, .shl, .lsr, .asr, .fsub, .fdiv => try c.pair(.arith, l, r),
+                .cmp_lt, .cmp_le, .cmp_ult, .cmp_ule => try c.pair(.compare, l, r),
+                // x86 compares the other way round so that NaN fails.
+                .fcmp_lt, .fcmp_le => if (c.in.abi.x86) try c.pair(.compare, r, l) else try c.pair(.compare, l, r),
+                .select => try c.pair(.choose, r, x),
+                .gep => if (c.aux[i] != 1) try c.pair(.arith, l, r),
+                .add, .bit_and, .bit_or, .bit_xor => {
+                    const ls = c.shiftOperand(c.lhs[i]);
+                    const rs = c.shiftOperand(c.rhs[i]);
+                    if (ls and (!rs or c.ops[c.rhs[i]] == .shl)) try c.pair(.arith, r, l) else if (rs) try c.pair(.arith, l, r);
+                },
+                .store8, .store16, .store32, .store64, .sfi_store8, .sfi_store64, .atomic_store => try c.addStore(l, r),
+                .atomic_rmw_add, .atomic_rmw_sub, .atomic_rmw_xchg, .atomic_rmw_and, .atomic_rmw_or, .atomic_rmw_xor, .atomic_cas => try c.addStore(l, l | r | x),
+                else => {},
+            }
+        }
+
+        /// Reserved syscall numbers lower to instructions, not to a trap.
+        fn inlineCall(c: *const Self, i: u32) bool {
+            return c.ops[i] == .syscall and (c.aux[i] == ssa.SMULH or ssa.Neon.decode(c.aux[i]) != null);
+        }
+
+        fn ordered(c: *Self, order: Order, d0: u28, d1: u28) Error!void {
+            if (order == .none or d0 == 0 or d1 == 0) return;
+            var any = false;
+            for (c.pairs[0..c.n_pairs]) |p| {
+                if (p.order != order) continue;
+                if (d0 & ~p.l == 0 and d1 & ~p.r == 0) return;
+                any = true;
+            }
+            if (any) return c.fail(.operands_swapped, NONE, NONE, .junk);
+        }
+
+        // ---- machine steps ----
+
+        fn next(c: *Self) Error!Step {
+            var s: Step = c.isa.decode(c.pos) orelse return c.fail(.undecodable, NONE, NONE, .junk);
+            const calls = c.in.patches.call;
+            if (s.kind == .nop and c.used[0] < calls.len and calls[c.used[0]].pos == c.pos) s.kind = .call;
+            if (s.next <= c.pos or s.next > c.in.end) return c.fail(.undecodable, NONE, NONE, .junk);
+            return s;
+        }
+
+        fn temp(c: *const Self, deps: u28, half: u1) Cell {
+            return .{ .tag = .temp, .deps = deps | c.s.guard, .val = c.pos * 2 + half };
+        }
+
+        /// Frame offset, or null when the address is computed from values.
+        fn frameAddress(c: *Self, s: Step) Error!?i64 {
+            if (s.index != NO or s.base == NO) return null;
+            const cell = try c.raw(s.base);
+            return if (cell.tag == .addr) @as(i64, cell.val) + s.disp else null;
+        }
+
+        /// Frame offset of an object; an argument area comes from the ABI alone.
+        fn objectAt(c: *const Self, v: u32) ?i64 {
+            return switch (c.ops[v]) {
+                .stack_alloc => c.in.locs[v].val,
+                .argument_area => if (c.aux[v] == @backingInt(ssa.Area.incoming)) c.in.incoming else c.in.abi.shadow,
+                else => null,
+            };
+        }
+
+        /// The operand whose object contains [offset, offset + width).
+        fn object(c: *Self, offset: i64, width: u8) ?u28 {
+            for (c.ids[0..c.n], 0..) |v, k| {
+                const base = c.objectAt(v) orelse continue;
+                if (offset < base or offset + width > base + c.lhs[v]) continue;
+                const bit = @as(u28, 1) << @intCast(k);
+                c.seen |= bit;
+                return bit;
+            }
+            return null;
+        }
+
+        fn step(c: *Self, s: Step) Error!void {
+            switch (s.kind) {
+                .nop, .jump, .cond, .ret, .trap, .call, .call_reg, .syscall => {},
+                .move => c.write(s.rd, if (s.a >= FP and s.a < FLAGS and c.ops[c.first] == .memchr) c.temp(0, 0) else try c.raw(s.a)),
+                .imm => {
+                    c.write(s.rd, try c.constant(s.imm));
+                    if (s.flags_out) c.s.regs[FLAGS] = c.temp(0, 0);
+                },
+                .insert => {
+                    const old = c.s.regs[s.rd];
+                    if (old.tag != .constant) return c.fail(.wrong_value, s.rd, NONE, old);
+                    c.write(s.rd, try c.constant(c.consts.items[old.val] & s.keep | s.imm));
+                },
+                .sp_set => c.s.sp = blk: {
+                    const cell = try c.raw(s.a);
+                    if (cell.tag != .addr) return c.fail(.stack_pointer, s.a, NONE, cell);
+                    break :blk @as(i64, cell.val) + s.disp;
+                },
+                .sp_align => {
+                    if (c.block != NONE or c.s.sp != c.in.gap or c.in.gap == 0) return c.fail(.stack_pointer, SP, NONE, .junk);
+                    c.s.sp = 0;
+                },
+                .push => {
+                    c.s.sp -= 8;
+                    try c.setSlot(c.slotOf(c.s.sp) orelse return c.fail(.frame_overlap, SP, NONE, .junk), try c.raw(s.a));
+                },
+                .pop => {
+                    c.write(s.rd, c.slot(c.slotOf(c.s.sp) orelse return c.fail(.frame_overlap, SP, NONE, .junk)));
+                    c.s.sp += 8;
+                },
+                .mask => {
+                    const cell = try c.raw(s.a);
+                    if (cell.tag == .constant) return c.write(s.rd, try c.constant(c.consts.items[cell.val] & s.keep));
+                    if (c.block == NONE) return c.convertArgument(s);
+                    c.write(s.rd, c.temp(try c.read(s.a), 0));
+                },
+                .add => {
+                    const cell = try c.raw(s.a);
+                    if (cell.tag == .addr) {
+                        const sum = std.math.cast(u32, @as(i64, cell.val) + s.disp) orelse return c.fail(.stack_pointer, s.a, NONE, cell);
+                        for (c.ids[0..c.n], 0..) |v, k| if (c.holds(cell, id(v)) == true) {
+                            c.seen |= @as(u28, 1) << @intCast(k);
+                        };
+                        return c.write(s.rd, .{ .tag = .addr, .val = sum });
+                    }
+                    const d = try c.read(s.a);
+                    c.write(s.rd, c.temp(d, 0));
+                    if (s.flags_out) c.s.regs[FLAGS] = c.temp(d, 1);
+                },
+                .op => {
+                    if (c.block == NONE) return c.convertArgument(s);
+                    const d0 = try c.read(s.a);
+                    const d1 = try c.read(s.b);
+                    try c.ordered(s.order, d0, d1);
+                    var d = d0 | d1 | try c.read(s.c);
+                    if (s.flags_in) d |= try c.read(FLAGS);
+                    const words = if (s.a < FLAGS and s.b < FLAGS) [2]Cell{ c.s.regs[s.a], c.s.regs[s.b] } else @as([2]Cell, @splat(.junk));
+                    // Win64 returns both words of a pair in one register.
+                    const joins = words[0].tag == .mem and words[1].tag == .mem and words[1].val == words[0].val + 8;
+                    if (s.rd != NO) c.write(s.rd, if (joins) words[0] else c.temp(d, 0));
+                    if (s.rd2 != NO) c.write(s.rd2, c.temp(d, 1));
+                    if (s.flags_out) c.s.regs[FLAGS] = c.temp(d, 1);
+                },
+                .load => try c.load(s),
+                .store => try c.store(s),
+            }
+        }
+
+        /// Entry code may only widen or narrow one argument in place.
+        fn convertArgument(c: *Self, s: Step) Error!void {
+            const cell = try c.raw(s.a);
+            if (cell.tag != .arg or s.b != NO or s.c != NO) return c.fail(.wrong_value, s.a, NONE, cell);
+            c.write(s.rd, cell);
+        }
+
+        fn load(c: *Self, s: Step) Error!void {
+            const old = try c.read(s.c);
+            defer if (s.flags_out) {
+                c.s.regs[FLAGS] = c.temp(c.seen, 1);
+            };
+            const offset = try c.frameAddress(s) orelse {
+                const d0 = try c.read(s.base);
+                const d1 = try c.read(s.index);
+                try c.ordered(s.order, d0, d1);
+                c.write(s.rd, c.temp(d0 | d1 | old, 0));
+                if (s.rd2 != NO) c.write(s.rd2, c.temp(d0 | d1, 1));
+                return;
+            };
+            for ([_]u8{ s.rd, s.rd2 }, 0..) |rd, k| {
+                if (rd == NO and (k == 1 or s.c == NO)) continue;
+                const o = offset + @as(i64, @intCast(k)) * s.width;
+                // A stack probe in entry code reads nothing of ours.
+                if (c.block == NONE and o >= c.lo and o < c.hi) {
+                    c.write(rd, .junk);
+                    continue;
+                }
+                if (c.object(o, s.width)) |bit| {
+                    var cell = c.temp(bit | old, @intCast(k));
+                    if (s.width == 8 and c.ops[c.last - 1] == .ret) cell = .{ .tag = .mem, .deps = bit, .val = @intCast(o) };
+                    c.write(rd, cell);
+                } else {
+                    const at_slot = c.slotOf(o) orelse return c.fail(.wrong_value, @intCast(@max(o, 0)), NONE, .junk);
+                    const cell = c.slot(at_slot);
+                    if (s.width != 8 and cell.tag != .arg) return c.fail(.unsupported, SLOTS + at_slot, NONE, cell);
+                    c.write(rd, cell);
+                }
+            }
+        }
+
+        fn store(c: *Self, s: Step) Error!void {
+            const offset = try c.frameAddress(s);
+            var all = try c.read(s.c);
+            for ([_]u8{ s.a, s.b }, 0..) |r, k| {
+                if (r == NO) continue;
+                var where: u28 = 0;
+                if (offset) |base| {
+                    const o = base + @as(i64, @intCast(k)) * s.width;
+                    where = c.object(o, s.width) orelse {
+                        if (c.block == NONE and o >= c.lo and o < c.hi) continue; // va_list register save
+                        const at_slot = c.slotOf(o) orelse return c.fail(.frame_overlap, @intCast(@max(o, 0)), NONE, .junk);
+                        if (s.width != 8) return c.fail(.unsupported, SLOTS + at_slot, NONE, .junk);
+                        try c.setSlot(at_slot, try c.raw(r));
+                        continue;
+                    };
+                    // A store through an argument area ends what its slot held.
+                    if (c.slotOf(o)) |at_slot| try c.setSlot(at_slot, .junk);
+                    if (c.ops[c.first] == .call or c.ops[c.first] == .call_indirect) {
+                        try c.storeHalf(o, r);
+                        continue;
+                    }
+                } else {
+                    const d0 = try c.read(s.base);
+                    const d1 = try c.read(s.index);
+                    try c.ordered(s.order, d0, d1);
+                    where = d0 | d1;
+                }
+                const data = try c.read(r);
+                all |= where | data;
+                for (c.stores[0..c.n_stores], 0..) |m, j| {
+                    if (s.b != NO and j != k) continue;
+                    if (where & ~(m.l | c.extra) == 0 and data & ~m.r == 0) break;
+                } else if (c.n_stores != 0) return c.fail(.operands_swapped, r, NONE, if (r < 64) c.s.regs[r] else .junk);
+            }
+            c.stored += 1;
+            if (s.rd != NO) c.write(s.rd, c.temp(all, 0));
+            if (s.flags_out) c.s.regs[FLAGS] = c.temp(all, 1);
+        }
+
+        // ---- calls and returns ----
+
+        const Place = union(enum) { reg: u8, stack: u32 };
+        const Cursor = struct {
+            abi: *const Abi,
+            gp: usize = 0,
+            fp: usize = 0,
+            stack: u32 = 0,
+            fn next(k: *Cursor, ty: ssa.IrType) Place {
+                if (ty == .arm_result) return .{ .reg = k.abi.sret };
+                const float = ty.isFloat();
+                const n = if (k.abi.shared) k.gp + k.fp else if (float) k.fp else k.gp;
+                if (n < if (float and !k.abi.shared) 8 else k.abi.args.len) {
+                    if (float) k.fp += 1 else k.gp += 1;
+                    return .{ .reg = if (float) @intCast(FP + n) else k.abi.args[n] };
+                }
+                defer k.stack += 8;
+                return .{ .stack = k.stack };
+            }
+        };
+
+        fn call(c: *Self, s: Step) Error!void {
+            const i = c.first;
+            if (c.s.sp != 0) return c.fail(.stack_pointer, SP, NONE, .junk);
+            const tys = c.in.f.insts.items(.ty);
+            if (s.kind == .syscall) {
+                if (c.ops[i] != .syscall or c.inlineCall(i)) return c.fail(.unsupported, NONE, NONE, .junk);
+                const number = c.s.regs[c.in.abi.syscall_number];
+                if (number.tag != .constant) return c.fail(.wrong_argument, c.in.abi.syscall_number, NONE, number);
+                for (c.in.f.callArgsOf(i), 0..) |v, k| {
+                    const r = c.in.abi.syscall_args[k];
+                    // Linux spells MAP_PRIVATE | MAP_ANONYMOUS differently.
+                    const cell = c.s.regs[r];
+                    if (k == 3 and c.ops[v] == .const_u64 and cell.tag == .constant and c.consts.items[cell.val] == 0x22) continue;
+                    try c.expect(r, id(v), .wrong_argument);
+                }
+                const link = c.in.abi.link;
+                c.clobber(if (link == NO) c.in.abi.volatiles else c.in.abi.volatiles & ~(@as(u64, 1) << @intCast(link)));
+                for (c.in.abi.result, 0..) |r, k| c.write(r, c.res(@intCast(k)));
+                c.s.regs[FLAGS] = c.res(2);
+                return;
+            }
+            if ((s.kind == .call) != (c.ops[i] == .call) or (s.kind == .call_reg and c.ops[i] != .call_indirect)) return c.fail(.unsupported, NONE, NONE, .junk);
+            if (s.kind == .call) try c.patched("call", c.aux[i]) else try c.expect(s.a, id(c.aux[i]), .wrong_argument);
+            var cursor = Cursor{ .abi = &c.in.abi, .stack = c.in.abi.shadow };
+            for (c.in.f.physicalArgs(i)) |v| switch (cursor.next(if (c.in.sfi) .u64 else tys[v])) {
+                .reg => |r| try c.expect(r, id(v), .wrong_argument),
+                .stack => |o| try c.expect(SLOTS + (c.slotOf(o) orelse return c.fail(.wrong_argument, o, v, .junk)), id(v), .wrong_argument),
+            };
+            var lost = c.in.abi.volatiles;
+            if (c.in.masks) |masks| if (s.kind == .call and !c.in.abi.x86 and c.aux[i] < masks.len) {
+                lost = masks[c.aux[i]] & 0x7ffff | @as(u64, 0xffff_ffff) << FP | c.in.abi.linker;
+            };
+            c.clobber(lost);
+            // The callee owns its argument area.
+            var o: u32 = 0;
+            while (o < cursor.stack) : (o += 8) try c.setSlot(c.slotOf(o) orelse return c.fail(.frame_overlap, o, NONE, .junk), .junk);
+            for (c.in.abi.result, 0..) |r, k| {
+                // Win64 returns nothing in RDX.
+                if (k == 1 and c.in.abi.shared) break;
+                if (lost >> @intCast(r) & 1 != 0) c.write(r, c.res(@intCast(k)));
+                c.write(@intCast(FP + k), c.res(@intCast(8 + k)));
+            }
+        }
+
+        fn res(c: *const Self, k: u4) Cell {
+            return .{ .tag = .res, .deps = FROM_CALL, .val = c.pos << 4 | k };
+        }
+
+        fn clobber(c: *Self, mask: u64) void {
+            var m = mask;
+            while (m != 0) : (m &= m - 1) c.write(@intCast(@ctz(m)), .junk);
+            c.s.regs[FLAGS] = .junk;
+        }
+
+        /// Which result register carries each half of a two-word value.
+        fn halfRegister(ty: ssa.IrType, half: u1) u4 {
+            return switch (ty) {
+                .pair_ff => 8 + @as(u4, half),
+                .pair_if => if (half == 0) 0 else 8,
+                .pair_fi => if (half == 0) 8 else 0,
+                else => half,
+            };
+        }
+
+        fn storeHalf(c: *Self, offset: i64, r: u8) Error!void {
+            const ty = c.in.f.insts.items(.ty)[c.first];
+            const base: i64 = c.in.locs[c.in.f.callArgsOf(c.first)[0]].val;
+            const half = @divFloor(offset - base, 8);
+            const cell = c.s.regs[r];
+            if (half > 1 or (cell.tag != .res and !(cell.tag == .temp and cell.deps & FROM_CALL != 0)) or
+                (cell.tag == .res and cell.val & 15 != if (c.in.abi.shared and half == 0) 8 else halfRegister(ty, @intCast(half)))) return c.fail(.wrong_argument, r, NONE, cell);
+            _ = try c.read(r);
+            c.halves |= @as(u2, 1) << @intCast(half);
+        }
+
+        fn ret(c: *Self) Error!void {
+            const i = c.last - 1;
+            if (c.ops[i] != .ret) return c.fail(.unsupported, NONE, NONE, .junk);
+            if (c.s.sp != c.in.entry_sp) return c.fail(.stack_pointer, SP, NONE, .junk);
+            const ty = c.in.f.ret_type;
+            if (ty.isPair()) {
+                const base = c.in.locs[c.lhs[i]].val;
+                for (0..2) |half| {
+                    const k = halfRegister(ty, @intCast(half));
+                    const r: u8 = if (k >= 8) FP + @as(u8, k) - 8 else c.in.abi.result[k];
+                    const cell = c.s.regs[r];
+                    // Win64 packs both words in one vector register.
+                    const joined = c.s.regs[FP];
+                    if (c.in.abi.shared and (joined.tag != .mem or joined.val != base)) return c.fail(.wrong_return, FP, NONE, joined);
+                    if (cell.tag != .mem or cell.val != base + 8 * half) return c.fail(.wrong_return, r, NONE, cell);
+                }
+            } else if (c.lhs[i] != NONE) {
+                try c.expect(if (ty.isFloat()) FP else c.in.abi.result[0], id(c.lhs[i]), .wrong_return);
+            }
+            var m = c.in.abi.preserved;
+            var late: u64 = 0;
+            while (m != 0) : (m &= m - 1) {
+                const r: u8 = @intCast(@ctz(m));
+                const cell = c.s.regs[r];
+                const want = Cell{ .tag = .entry, .val = r };
+                if (Cell.same(cell, want)) continue;
+                if (cell.tag != .in) return c.fail(.callee_register_lost, r, NONE, cell);
+                if (cell.val == r) late |= @as(u64, 1) << @intCast(r) else try c.need(c.block, cell.val, want);
+            }
+            if (late != 0) try c.returns.append(c.a, .{ .block = c.block, .regs = late });
+            c.returned = true;
+        }
+
+        fn patched(c: *Self, comptime name: []const u8, value: u32) Error!void {
+            const list = @field(c.in.patches, name);
+            const k = std.meta.fieldIndex(Patches, name).?;
+            if (c.used[k] == list.len) return c.fail(.wrong_patch, NONE, NONE, .junk);
+            const p = list[c.used[k]];
+            c.used[k] += 1;
+            if (p.pos != c.pos or p.value != value) return c.fail(.wrong_patch, p.rd, NONE, .junk);
+            if (p.rd != NO) c.write(p.rd, c.temp(0, 0));
+        }
+
+        // ---- control flow ----
+
+        fn meet(c: *Self, other: State) Error!void {
+            if (!c.s.live) {
+                c.s = other;
+                return;
+            }
+            if (c.s.sp != other.sp) return c.fail(.stack_pointer, SP, NONE, .junk);
+            const guard = c.s.guard | other.guard;
+            for (&c.s.regs, other.regs, 0..) |*x, y, r| {
+                if (Cell.same(x.*, y)) {
+                    x.deps |= y.deps;
+                    continue;
+                }
+                const l = try c.known(x.*);
+                const m = try c.known(y);
+                x.* = if (l == null or m == null) .junk else .{ .tag = .temp, .deps = l.? | m.? | guard, .val = c.pos * 2 };
+                if (r < 64) c.s.written |= @as(u64, 1) << @intCast(r);
+            }
+            c.s.written |= other.written;
+            c.s.guard = guard;
+        }
+
+        /// Dependencies when any path may supply the value, null when unusable.
+        fn known(c: *Self, cell: Cell) Error!?u28 {
+            return switch (cell.tag) {
+                .id, .object => c.leaf(cell.val),
+                .temp => if (cell.val < c.begin * 2) null else cell.deps,
+                .mem => cell.deps,
+                .res => if (cell.val >> 4 < c.begin) null else FROM_CALL,
+                .constant => if (cell.val < c.const_begin) null else 0,
+                .addr => 0,
+                .in => blk: {
+                    for (c.ids[0..c.n], 0..) |v, k| if (c.home(v) == cell.val) {
+                        try c.need(c.block, cell.val, id(v));
+                        break :blk @as(u28, 1) << @intCast(k);
+                    };
+                    break :blk null;
+                },
+                .junk, .entry, .arg, .undef => null,
+            };
+        }
+
+        fn arrive(c: *Self) Error!void {
+            const live = c.s.live;
+            var k: usize = 0;
+            while (k < c.forks.items.len) {
+                if (c.forks.items[k].pos != c.pos) {
+                    k += 1;
+                    continue;
+                }
+                const other = c.forks.swapRemove(k);
+                if (c.in_edge) {
+                    // The two edges of one branch never rejoin here.
+                    if (live and c.undo.items.len != 0) return c.fail(.wrong_edge, NONE, NONE, .junk);
+                    c.unwind();
+                }
+                try c.meet(other.s);
+            }
+            for (c.loops.items) |l| if (l.head == c.pos) {
+                var m = l.writes;
+                while (m != 0) : (m &= m - 1) {
+                    const r = @ctz(m);
+                    c.s.regs[r] = if (try c.known(c.s.regs[r])) |d| .{ .tag = .temp, .deps = d, .val = c.pos * 2 } else .junk;
+                }
+                if (l.flags) c.s.regs[FLAGS] = .junk;
+            };
+        }
+
+        fn unwind(c: *Self) void {
+            while (c.undo.pop()) |u| c.slots[u.loc] = u.cell;
+        }
+
+        fn findLoops(c: *Self, stop: u32) Error!void {
+            const start = c.pos;
+            defer c.pos = start;
+            while (c.pos < stop) {
+                const s = try c.next();
+                if ((s.kind == .jump or s.kind == .cond) and s.target >= start and s.target <= c.pos)
+                    try c.loops.append(c.a, .{ .head = @intCast(s.target), .tail = c.pos, .writes = 0, .flags = false });
+                c.pos = s.next;
+            }
+            c.pos = start;
+            while (c.pos < stop) {
+                const s = try c.next();
+                for (c.loops.items) |*l| if (c.pos >= l.head and c.pos <= l.tail) {
+                    for ([_]u8{ s.rd, s.rd2 }) |r| if (r < 64) {
+                        l.writes |= @as(u64, 1) << @intCast(r);
+                    };
+                    l.flags = l.flags or s.flags_out;
+                };
+                c.pos = s.next;
+            }
+        }
+
+        fn branchTo(c: *Self, s: Step, stop: u32) Error!void {
+            var d = try c.read(s.a);
+            if (s.flags_in) d |= try c.read(FLAGS);
+            if (s.kind == .cond) c.s.guard |= d;
+            defer if (s.kind == .jump) {
+                c.s.live = false;
+            };
+            if (s.target >= c.in.body_end and c.in.body_end != c.in.end) return c.trapExit();
+            if (s.target > c.pos and s.target < stop) {
+                if (c.undo.items.len != 0) return c.fail(.unsupported, NONE, NONE, .junk);
+                return c.forks.append(c.a, .{ .pos = @intCast(s.target), .s = c.s });
+            }
+            const op = c.ops[c.last - 1];
+            if (op == .jump or op == .branch) {
+                const listed = c.jump < c.in.jumps.len and c.in.jumps[c.jump].pos == c.pos;
+                if (!listed and s.target == stop) return c.forks.append(c.a, .{ .pos = stop, .s = c.s });
+                if (listed) {
+                    const j = c.in.jumps[c.jump];
+                    c.jump += 1;
+                    if (j.target >= c.in.starts.len or c.in.starts[j.target] != s.target) return c.fail(.wrong_edge, NONE, j.target, .junk);
+                    return c.leave(j.target);
+                }
+            } else if (s.target == stop) {
+                return c.forks.append(c.a, .{ .pos = stop, .s = c.s });
+            } else for (c.loops.items) |l| {
+                if (l.head == s.target and l.tail == c.pos) return;
+            }
+            return c.fail(.wrong_edge, NONE, NONE, .junk);
+        }
+
+        fn trapExit(c: *Self) Error!void {
+            const link = c.trap_link orelse return;
+            try c.expect(link.val, .{ .tag = .entry, .val = c.in.abi.link }, .callee_register_lost);
+        }
+
+        fn leave(c: *Self, target: u32) Error!void {
+            const i = c.last - 1;
+            if (c.s.sp != 0) return c.fail(.stack_pointer, SP, NONE, .junk);
+            const succ = if (c.ops[i] == .jump) c.aux[i] == target else c.rhs[i] == target or c.aux[i] == target;
+            if (!succ) return c.fail(.wrong_edge, NONE, target, .junk);
+            try c.framed();
+            const blk = c.in.f.blocks.items[target];
+            var p = blk.inst_start + 1;
+            while (p < blk.inst_end and c.ops[p] == .phi) : (p += 1) {
+                const loc = c.home(p) orelse continue;
+                for (c.in.f.phiArgsOf(p)) |inc| {
+                    if (inc.block != c.block) continue;
+                    try c.expect(loc, id(inc.value), .phi_not_in_home);
+                    break;
+                } else return c.fail(.phi_not_in_home, loc, p, .junk);
+            }
+            try c.record(target);
+        }
+
+        fn framed(c: *Self) Error!void {
+            const r = c.in.abi.frame;
+            if (r != NO and !Cell.same(c.s.regs[r], .{ .tag = .addr, .val = c.in.frame })) return c.fail(.stack_pointer, r, NONE, c.s.regs[r]);
+        }
+
+        fn record(c: *Self, target: u32) Error!void {
+            const edge: u32 = @intCast(c.finals.items.len);
+            for (c.undo.items) |u| try c.finals.append(c.a, .{ .loc = u.loc, .cell = c.slots[u.loc] });
+            std.mem.sort(Slot, c.finals.items[edge..], {}, lessSlot);
+            const start: u32 = @intCast(c.cells.items.len);
+            var m = c.s.written;
+            c.ever |= m;
+            while (m != 0) : (m &= m - 1) try c.cells.append(c.a, c.s.regs[@ctz(m)]);
+            try c.exits.append(c.a, .{ .block = c.block, .target = target, .mask = c.s.written, .cells = start, .body = c.body, .edge = .{ edge, @intCast(c.finals.items.len) } });
+        }
+
+        /// Slots the block's body left changed, sorted for lookup.
+        fn closeBody(c: *Self) Error!void {
+            const start: u32 = @intCast(c.finals.items.len);
+            for (c.touched.items) |k| try c.finals.append(c.a, .{ .loc = k, .cell = c.slots[k] });
+            std.mem.sort(Slot, c.finals.items[start..], {}, lessSlot);
+            c.body = .{ start, @intCast(c.finals.items.len) };
+            c.touched.clearRetainingCapacity();
+            c.in_edge = true;
+        }
+
+        fn fresh(c: *Self) void {
+            c.epoch += 1;
+            c.touched.clearRetainingCapacity();
+            c.undo.clearRetainingCapacity();
+            c.in_edge = false;
+        }
+
+        fn prologue(c: *Self) Error!void {
+            c.fresh();
+            c.s = .{ .regs = @splat(.junk), .written = ~@as(u64, 0), .sp = c.in.entry_sp, .guard = 0, .live = true };
+            for (c.s.regs[FP..FLAGS]) |*r| r.* = .{ .tag = .undef };
+            var m = c.in.abi.preserved | c.in.abi.pinned;
+            while (m != 0) : (m &= m - 1) c.s.regs[@ctz(m)] = .{ .tag = .entry, .val = @ctz(m) };
+            var cursor = Cursor{ .abi = &c.in.abi };
+            for (c.in.f.param_types[0..c.in.f.param_count], 0..) |ty, i| switch (cursor.next(if (c.in.sfi) .u64 else ty)) {
+                .reg => |r| c.s.regs[r] = .{ .tag = .arg, .val = @intCast(i) },
+                .stack => |o| try c.setSlot(c.slotOf(c.in.incoming + o) orelse return c.fail(.frame_overlap, o, NONE, .junk), .{ .tag = .arg, .val = @intCast(i) }),
+            };
+            while (c.pos < c.in.starts[0]) {
+                const s = try c.next();
+                try c.step(s);
+                switch (s.kind) {
+                    .jump, .cond, .ret, .call, .call_reg, .syscall => return c.fail(.unsupported, NONE, NONE, .junk),
+                    else => {},
+                }
+                c.pos = s.next;
+            }
+            for (c.ops, 0..) |op, i| if (op == .param) {
+                const loc = c.home(@intCast(i)) orelse continue;
+                const cell = c.at(loc);
+                if (!Cell.same(cell, .{ .tag = .arg, .val = c.aux[i] })) return c.fail(.wrong_value, loc, @intCast(i), cell);
+                try c.put(loc, id(@intCast(i)));
+            };
+            if (c.s.sp != 0) return c.fail(.stack_pointer, SP, NONE, .junk);
+            try c.framed();
+            // Save slots must not alias a home; that shows as a lost value.
+            try c.closeBody();
+            try c.record(0);
+            // Registers that entry code itself changed must be restored.
+            c.ever = 0;
+            m = c.in.abi.preserved;
+            while (m != 0) : (m &= m - 1) {
+                const r = @ctz(m);
+                if (!Cell.same(c.s.regs[r], .{ .tag = .entry, .val = r })) c.ever |= @as(u64, 1) << @intCast(r);
+            }
+        }
+
+        /// Shared trap exit: only the link register and SP matter to the host.
+        fn trailer(c: *Self) Error!void {
+            c.block = 0;
+            c.fresh();
+            c.s = unknown(c.in);
+            c.pos = c.in.body_end;
+            while (c.pos < c.in.end) {
+                const s = try c.next();
+                if (s.kind == .ret and c.s.sp != c.in.entry_sp) return c.fail(.stack_pointer, SP, NONE, .junk);
+                if (s.kind == .ret and c.in.abi.link != NO) c.trap_link = c.s.regs[c.in.abi.link];
+                if (s.kind != .ret and s.kind != .trap) try c.step(s);
+                c.pos = s.next;
+            }
+            c.block = NONE;
+            c.pos = 0;
+        }
+
+        fn walkBlock(c: *Self, b: u32, mark: *usize) Error!void {
+            const blk = c.in.f.blocks.items[b];
+            c.block = b;
+            c.fresh();
+            c.s = unknown(c.in);
+            const stop = if (b + 1 < c.in.starts.len) c.in.starts[b + 1] else c.in.body_end;
+            if (c.pos != c.in.starts[b]) return c.fail(.wrong_edge, NONE, b, .junk);
+            var i = blk.inst_start + 1;
+            while (i < blk.inst_end) {
+                if (mark.* == c.in.marks.len or c.in.marks[mark.*].inst != i or c.in.marks[mark.*].pos != c.pos) return c.fail(.unsupported, NONE, i, .junk);
+                const m = c.in.marks[mark.*];
+                mark.* += 1;
+                const more = mark.* < c.in.marks.len and c.in.marks[mark.*].inst > i and c.in.marks[mark.*].inst < blk.inst_end;
+                const last = if (more) c.in.marks[mark.*].inst else blk.inst_end;
+                const until = if (more) c.in.marks[mark.*].pos else stop;
+                try c.group(i, last, until, m.extra);
+                i = last;
+            }
+            if (c.pos != stop) return c.fail(.unsupported, NONE, NONE, .junk);
+        }
+
+        fn group(c: *Self, first: u32, last: u32, until: u32, extra: u32) Error!void {
+            c.first = first;
+            c.last = last;
+            const op = c.ops[first];
+            if (until == c.pos) switch (op) {
+                // No code: either nothing to do or folded into a later user.
+                .block, .phi, .param, .argument_area, .stack_alloc, .nop, .const_u64 => return,
+                .copy, .reinterpret, .jump, .branch => {},
+                else => {
+                    if (op.isSideEffecting() or last != first + 1) return c.fail(.operand_not_read, NONE, first, .junk);
+                    c.deferred[first] = true;
+                    return;
+                },
+            };
+            c.begin = c.pos;
+            c.const_begin = @intCast(c.consts.items.len);
+            c.n = 0;
+            c.const_leaves = 0;
+            c.must = 0;
+            c.seen = 0;
+            c.n_pairs = 0;
+            c.n_stores = 0;
+            c.stored = 0;
+            c.halves = 0;
+            c.returned = false;
+            c.s.guard = 0;
+            for (first..last) |i| try c.member(@intCast(i));
+            c.extra = if (extra != NONE) try c.operand(extra) else 0;
+            c.must |= c.extra;
+            c.own_consts = extra != NONE or switch (op) {
+                .gep, .memchr => true,
+                .sdiv, .udiv, .urem, .fneg, .f64_to_u64, .f64_to_i64, .load8, .load16, .load32, .load64, .store8, .store16, .store32, .store64, .sfi_load8 => c.in.abi.x86,
+                else => false,
+            };
+            const pair_call = (op == .call or op == .call_indirect) and c.in.f.insts.items(.ty)[first].isPair();
+            if (pair_call) _ = try c.operand(c.in.f.callArgsOf(first)[0]);
+
+            const end_op = c.ops[last - 1];
+            if (end_op == .jump or end_op == .branch) try c.closeBody();
+            if (extra != NONE or op == .memchr or (op.operands() != .arguments and op.isSideEffecting() and !op.isTerminator() and op.producesValue())) try c.findLoops(until);
+            const atomic = c.n_stores != 0 and op.isSideEffecting() and op.producesValue();
+            var fixed: ?[3]u8 = if (op == .memchr) c.in.abi.memchr else if (op == .select or op == .gep) c.in.abi.staged else if (op == .atomic_cas and c.in.abi.x86) c.in.abi.cas else if (atomic) c.in.abi.atomic else null;
+            switch (op) {
+                .fn_ptr => try c.patched("fn_ptr", c.aux[first]),
+                inline .str_ptr, .global_addr, .extern_addr => |tag| try c.patched(@tagName(tag), c.lhs[first]),
+                else => {},
+            }
+            while (c.pos < until) {
+                if (c.forks.items.len != 0 or c.loops.items.len != 0) try c.arrive();
+                if (!c.s.live) return c.fail(.unsupported, NONE, NONE, .junk);
+                const s = try c.next();
+                if (fixed) |regs| if (s.kind == .op or (atomic and (s.kind == .load or s.kind == .store) and s.base == regs[0])) {
+                    fixed = null;
+                    const args = [_]u32{ c.lhs[first], c.rhs[first], c.aux[first] };
+                    for (regs, args, 0..) |r, v, k| if (k < 2 or op.operands() == .triple) try c.expect(r, id(v), .wrong_argument);
+                };
+                switch (s.kind) {
+                    .jump, .cond => try c.branchTo(s, until),
+                    .call, .call_reg, .syscall => try c.call(s),
+                    .ret => {
+                        try c.ret();
+                        c.s.live = false;
+                    },
+                    .trap => c.s.live = false,
+                    else => try c.step(s),
+                }
+                c.pos = s.next;
+            }
+            if (c.pos != until) return c.fail(.undecodable, NONE, NONE, .junk);
+            if (end_op != .jump and end_op != .branch) try c.arrive();
+            c.loops.clearRetainingCapacity();
+            if (c.forks.items.len != 0) {
+                // Only the not-taken edge of a branch may start at its end.
+                if (!c.in_edge or c.forks.items.len != 1 or c.forks.items[0].pos != until or c.s.live) return c.fail(.wrong_edge, NONE, NONE, .junk);
+                c.unwind();
+                c.s = c.forks.pop().?.s;
+            }
+            try c.commit(pair_call);
+        }
+
+        fn commit(c: *Self, pair_call: bool) Error!void {
+            const end = c.last - 1;
+            const missing = c.must & ~c.const_leaves & ~c.seen;
+            switch (c.ops[end]) {
+                .jump, .branch => {
+                    if (c.s.live) {
+                        const targets = if (c.ops[end] == .jump) [2]u32{ c.aux[end], c.aux[end] } else [2]u32{ c.rhs[end], c.aux[end] };
+                        const mine = c.exits.items.len;
+                        const taken = if (mine != 0 and c.exits.items[mine - 1].block == c.block) c.exits.items[mine - 1].target else NONE;
+                        const rest = if (taken == targets[0]) targets[1] else targets[0];
+                        if (rest >= c.in.starts.len or c.in.starts[rest] != c.pos) return c.fail(.wrong_edge, NONE, rest, .junk);
+                        try c.leave(rest);
+                    }
+                    if (c.ops[end] == .branch) {
+                        // Every successor needs its own machine edge.
+                        var left: [2]bool = .{ false, false };
+                        var k = c.exits.items.len;
+                        while (k > 0 and c.exits.items[k - 1].block == c.block) : (k -= 1) {
+                            left[0] = left[0] or c.exits.items[k - 1].target == c.rhs[end];
+                            left[1] = left[1] or c.exits.items[k - 1].target == c.aux[end];
+                        }
+                        if (!left[0] or !left[1]) return c.fail(.wrong_edge, NONE, end, .junk);
+                        if (missing != 0) return c.fail(.operand_not_read, NONE, c.ids[@ctz(missing)], .junk);
+                    }
+                    return;
+                },
+                .ret => return if (!c.returned) c.fail(.wrong_return, NONE, end, .junk),
+                .trap => return,
+                else => {},
+            }
+            if (!c.s.live or c.s.sp != 0) return c.fail(.stack_pointer, SP, NONE, .junk);
+            if (pair_call) return if (c.halves != 3) c.fail(.result_not_in_home, NONE, c.first, .junk);
+
+            // Promoted vector slots written by this group.
+            var written: u28 = 0;
+            if (c.in.vectors.len != 0) for (c.ids[0..c.n], 0..) |v, k| {
+                if (c.in.vectors[v] == 0) continue;
+                const r = FP + @as(u8, c.in.vectors[v]);
+                const cell = c.s.regs[r];
+                if (cell.tag != .temp or cell.val < c.begin * 2) continue;
+                c.write(r, .{ .tag = .object, .val = v });
+                written |= @as(u28, 1) << @intCast(k);
+            };
+
+            const tys = c.in.f.insts.items(.ty);
+            var i = c.first;
+            var loads: u32 = 0;
+            while (i < c.last) : (i += 1) {
+                const op = c.ops[i];
+                if (!op.producesValue() or tys[i] == .void) continue;
+                const loc = c.home(i) orelse continue;
+                const cell = c.at(loc);
+                if (try c.isResult(i, cell, loads)) try c.put(loc, id(i)) else if (c.last == c.first + 1) return c.fail(.result_not_in_home, loc, i, cell);
+                if (op == .load64) loads += 1;
+            }
+            const plain = c.last != c.first + 1 or !c.ops[c.first].producesValue() or c.ops[c.first].operands() == .arguments or c.ops[c.first].isSideEffecting();
+            if (plain and missing & ~written != 0 and c.n_stores == 0) return c.fail(.operand_not_read, NONE, c.ids[@ctz(missing & ~written)], .junk);
+            if (c.n_stores != 0 and (missing != 0 or c.stored == 0)) return c.fail(.operand_not_read, NONE, c.first, .junk);
+        }
+
+        fn isResult(c: *Self, i: u32, cell: Cell, loads: u32) Error!bool {
+            const op = c.ops[i];
+            const need_deps = c.group_deps[i] & ~c.const_leaves;
+            switch (op) {
+                .const_u64 => return c.holds(cell, id(i)) == true,
+                .copy, .reinterpret => if (try c.isCopy(cell, c.lhs[i])) return true,
+                .shl, .lsr, .asr => if (c.ops[c.rhs[i]] == .const_u64 and c.in.f.constValueAt(c.rhs[i]) & (if (c.in.f.insts.items(.ty)[i] == .u16) @as(u64, 15) else 63) == 0) {
+                    if (try c.isCopy(cell, c.lhs[i])) return true;
+                },
+                .select => if (c.leaf(c.rhs[i]) == c.leaf(c.aux[i]) and try c.isCopy(cell, c.rhs[i])) return true,
+                // Byte fill leaves the counter at its bound.
+                .add => if (c.extra != 0) return cell.tag == .id and c.leaf(cell.val) == c.extra,
+                .call, .call_indirect, .syscall => if (!c.inlineCall(i)) {
+                    if (cell.tag == .temp) return cell.val >= c.begin * 2 and cell.deps & FROM_CALL != 0;
+                    const float = c.in.f.insts.items(.ty)[i].isFloat();
+                    return cell.tag == .res and cell.val >> 4 >= c.begin and cell.val & 15 == @as(u32, if (float) 8 else 0);
+                },
+                else => {},
+            }
+            if (cell.tag == .addr and (op == .add or op == .sub)) {
+                for ([_][2]u32{ .{ c.lhs[i], c.rhs[i] }, .{ c.rhs[i], c.lhs[i] } }) |p| {
+                    if (c.ops[p[1]] != .const_u64) continue;
+                    const base: u64 = @intCast(c.objectAt(p[0]) orelse continue);
+                    const k = c.in.f.constValueAt(p[1]);
+                    if (cell.val == if (op == .add) base +% k else base -% k) return true;
+                }
+                return false;
+            }
+            if (cell.tag != .temp or cell.val < c.begin * 2) return false;
+            // A pair load writes both words at once; their order matters.
+            if (op == .load64 and c.last > c.first + 1 and cell.val & 1 != loads) return false;
+            // An atomic returns the old memory word, not a function of its inputs.
+            if (op == .memchr or (op.isSideEffecting() and !c.inlineCall(i))) return cell.deps != 0;
+            const have = cell.deps & ~c.const_leaves;
+            return need_deps & ~have == 0 and have & ~need_deps == 0;
+        }
+
+        fn isCopy(c: *Self, cell: Cell, v: u32) Error!bool {
+            if (c.holds(cell, id(v))) |ok| return ok;
+            try c.need(c.block, cell.val, id(v));
+            return true;
+        }
+
+        // ---- joins ----
+
+        fn lookup(c: *const Self, e: Exit, loc: u32) ?Cell {
+            if (loc < 64) {
+                const bit = @as(u64, 1) << @intCast(loc);
+                return if (e.mask & bit == 0) null else c.cells.items[e.cells + @popCount(e.mask & (bit - 1))];
+            }
+            for ([_][2]u32{ e.edge, e.body }) |range| {
+                const list = c.finals.items[range[0]..range[1]];
+                const k = std.sort.lowerBound(Slot, list, loc - SLOTS, struct {
+                    fn order(want: u32, x: Slot) std.math.Order {
+                        return std.math.order(want, x.loc);
+                    }
+                }.order);
+                if (k < list.len and list[k].loc == loc - SLOTS) return list[k].cell;
+            }
+            return if (e.block == NONE) .junk else null;
+        }
+
+        fn settle(c: *Self) Error!void {
+            for (c.returns.items) |r| {
+                var m = r.regs & c.ever;
+                while (m != 0) : (m &= m - 1) try c.need(r.block, @ctz(m), .{ .tag = .entry, .val = @ctz(m) });
+            }
+            const n = c.in.f.blocks.items.len;
+            const first = try c.a.alloc(u32, n + 1);
+            @memset(first, 0);
+            for (c.exits.items) |e| first[e.target] += 1;
+            var sum: u32 = 0;
+            for (first) |*x| {
+                sum += x.*;
+                x.* = sum;
+            }
+            const into = try c.a.alloc(u32, sum);
+            for (c.exits.items, 0..) |e, k| {
+                first[e.target] -= 1;
+                into[first[e.target]] = @intCast(k);
+            }
+            const reached = try c.a.alloc(u32, n);
+            @memset(reached, NONE);
+            const where = try c.a.alloc(u32, n);
+            var work: List([2]u32) = .empty;
+            // Values away from home are rare; blocks remember one location.
+            var away: std.AutoHashMapUnmanaged([3]u32, void) = .empty;
+            const size = c.ops.len;
+            for (c.heads, 0..) |head, key| {
+                if (head == NONE) continue;
+                const want: Cell = if (key < size) id(@intCast(key)) else if (key < size + 64) .{ .tag = .entry, .val = @intCast(key - size) } else .{ .tag = .object, .val = @intCast(key - size - 64) };
+                var k = head;
+                while (k != NONE) : (k = c.needs.items[k].next) try work.append(c.a, .{ c.needs.items[k].block, c.needs.items[k].loc });
+                while (work.pop()) |item| {
+                    const b, const loc = item;
+                    if (reached[b] == key) {
+                        if (where[b] == loc) continue;
+                        if ((try away.getOrPut(c.a, .{ b, loc, @intCast(key) })).found_existing) continue;
+                    } else {
+                        reached[b] = @intCast(key);
+                        where[b] = loc;
+                    }
+                    const blk = c.in.f.blocks.items[b];
+                    // Blame the last reader; the location is where the walk failed.
+                    c.pos = c.needs.items[head].pos;
+                    c.first = c.needs.items[head].inst;
+                    if (want.tag == .id and c.ops[want.val] != .param and want.val >= blk.inst_start and want.val < blk.inst_end) {
+                        // Every edge into the block already proved its phis.
+                        if (c.ops[want.val] == .phi and c.home(want.val) == loc) continue;
+                        return c.fail(.value_lost_on_path, loc, want.val, .junk);
+                    }
+                    for (into[first[b]..first[b + 1]]) |e| {
+                        const exit = c.exits.items[e];
+                        const cell = c.lookup(exit, loc) orelse {
+                            try work.append(c.a, .{ exit.block, loc });
+                            continue;
+                        };
+                        if (c.holds(cell, want)) |ok| {
+                            if (!ok) return c.fail(.value_lost_on_path, loc, want.val, cell);
+                        } else try work.append(c.a, .{ exit.block, cell.val });
+                    }
+                }
+            }
+        }
+    };
+}

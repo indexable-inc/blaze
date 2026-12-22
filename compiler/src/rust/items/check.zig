@@ -367,8 +367,11 @@ fn checkImpl(q: anytype, d: Def) Error!void {
         .assoc_fn => "E0407",
         else => "E0438",
     });
-    if (q.langOf(tr.def)) |item| if (item == .plain_data or item == .zeroable)
-        try @import("../ext/safe/bytes.zig").check(q, d, i, item == .plain_data);
+    if (q.langOf(tr.def)) |item| switch (item) {
+        .plain_data, .zeroable => try @import("../ext/safe/bytes.zig").check(q, d, i, item == .plain_data),
+        .copy => try @import("copy.zig").check(q, d, i),
+        else => {},
+    };
 }
 
 fn unsized(ts: ty.Types, t: ty.Term) bool {

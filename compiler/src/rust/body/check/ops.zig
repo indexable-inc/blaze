@@ -417,6 +417,11 @@ pub fn class(ts: ty.Types, v: T) Class {
         .str, .never => .other,
     };
 }
+// `as` treats every width alike. An operator on an arbitrary width is core's impl, so `class` leaves those out.
+fn castClass(ts: ty.Types, v: T) Class {
+    const k = ts.get(v);
+    return if (k != .arbitrary_int) class(ts, v) else if (k.arbitrary_int.value.signed) .signed else .unsigned;
+}
 pub fn integer(k: Class) bool {
     return k == .signed or k == .unsigned;
 }
@@ -513,9 +518,9 @@ fn pointerCast(c: anytype, a: T, b: T) !bool {
             if (lengthMetadata(ts, dst)) return lengthMetadata(ts, try metadataTail(c, x.ptr.ty));
             if ((ts.tag(dst) == .dynamic or ts.tag(dst) == .param) and try metadataTail(c, x.ptr.ty) == dst) return true;
         }
-        return (x == .ptr or integer(class(ts, a)) or x == .fn_ptr) and try knownThin(c, y.ptr.ty);
+        return (x == .ptr or integer(castClass(ts, a)) or x == .fn_ptr) and try knownThin(c, y.ptr.ty);
     }
-    if (!integer(class(ts, b))) return false;
+    if (!integer(castClass(ts, b))) return false;
     return x == .fn_ptr or (x == .ptr and try knownThin(c, x.ptr.ty));
 }
 
@@ -537,8 +542,8 @@ pub fn validate(c: anytype) !void {
             .cast => |x| {
                 const a = c.expr_ty[@backingInt(x.value)];
                 const b = c.expr_ty[i];
-                const from = class(c.ts, a);
-                const to = class(c.ts, b);
+                const from = castClass(c.ts, a);
+                const to = castClass(c.ts, b);
                 if (a == b) continue;
                 if (from == .other or to == .other) {
                     const left = c.ts.get(a);

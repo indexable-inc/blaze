@@ -269,7 +269,15 @@ pub fn expectSource(source: []const u8, expected: i32) !void {
 }
 pub fn expectSourceIn(edition: @import("../ids.zig").Edition, source: []const u8, expected: i32) !void {
     const mono = @import("../mono/mod.zig");
-    const prefix = mono.fixture[0..comptime std.mem.indexOf(u8, mono.fixture, "fn leaf").?];
+    return expectProgramIn(edition, mono.fixture[0..comptime std.mem.indexOf(u8, mono.fixture, "fn leaf").?], source, expected);
+}
+
+/// `prefix` declares the lang items.
+pub fn expectProgram(prefix: []const u8, source: []const u8, expected: i32) !void {
+    return expectProgramIn(.rust2024, prefix, source, expected);
+}
+fn expectProgramIn(edition: @import("../ids.zig").Edition, prefix: []const u8, source: []const u8, expected: i32) !void {
+    const mono = @import("../mono/mod.zig");
     const entry = "#[unsafe(no_mangle)] pub extern \"C\" fn main()->i32{ f() }";
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();

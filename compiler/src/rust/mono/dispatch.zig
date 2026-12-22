@@ -6,7 +6,7 @@ const T = rust.ty.Term;
 const Worker = rust.session.Database.Worker;
 const Solver = rust.types.solve.Solver(*Worker);
 const intrinsics = @import("intrinsics.zig");
-const Symbol = struct { name: rust.ids.Symbol, internal: bool };
+const Symbol = struct { name: rust.ids.Symbol, kind: enum { hook, internal, exported } };
 
 const has = @import("../items/data.zig").hasAttribute;
 
@@ -35,6 +35,8 @@ pub const Dispatch = struct {
     intrinsics: @import("../code/intrinsics.zig").Table = .empty,
     rules: IdMap(Def, ?intrinsics.Rule) = .empty,
     providers: IdMap(Symbol, Def) = .empty,
+    /// Foreign declarations of a language item, which another crate defines.
+    hooks: IdMap(Def, rust.ids.Symbol) = .empty,
     indexed: bool = false,
 
     fn internal(self: *Dispatch, queue: anytype, key: T) anyerror!T {
@@ -43,25 +45,32 @@ pub const Dispatch = struct {
         if (q.kind(f.def) != .fn_ or q.node(f.def) != .item_fn or q.node(f.def).item_fn.body != .none) return key;
         const owner = q.parent(f.def) orelse return key;
         if (q.kind(owner) != .foreign_mod or has(q, owner, "link") or has(q, f.def, "link_ordinal")) return key;
-        const compiler_symbol = has(q, f.def, "rustc_std_internal_symbol");
         if (!self.indexed) {
+            const panic_hook = try q.symbol("panic_impl");
             for (q.db.crates) |crate| {
+                for (crate.langItems()) |item| {
+                    const parent = crate.row(item.def).parent;
+                    if (parent != Def.none and crate.row(parent).kind == .foreign_mod) try self.hooks.put(queue.a, item.def, item.name);
+                }
                 for (crate.rows.items(.kind), 0..) |kind, i| {
                     if (kind != .fn_) continue;
                     const d = try Def.init(crate.options.id, @intCast(i));
                     if (q.node(d) != .item_fn or q.node(d).item_fn.body == .none) continue;
-                    const internal_symbol = has(q, d, "rustc_std_internal_symbol");
-                    if (!internal_symbol and !has(q, d, "no_mangle")) continue;
-                    const slot = try self.providers.getOrPut(queue.a, .{ .name = q.name(d), .internal = internal_symbol });
+                    const found: Symbol = if (has(q, d, "panic_handler")) .{ .name = panic_hook, .kind = .hook } else if (has(q, d, "rustc_std_internal_symbol")) .{ .name = q.name(d), .kind = .internal } else if (has(q, d, "no_mangle")) .{ .name = q.name(d), .kind = .exported } else continue;
+                    const slot = try self.providers.getOrPut(queue.a, found);
                     slot.value_ptr.* = if (slot.found_existing) Def.none else d;
                 }
             }
             self.indexed = true;
         }
-        const name = if (has(q, f.def, "link_name")) try q.symbol(try linkName(queue.scratch, q, f.def)) else q.name(f.def);
-        const d = self.providers.get(.{ .name = name, .internal = compiler_symbol }) orelse {
-            if (compiler_symbol) return error.GapInternalSymbol;
-            return key;
+        const wanted: Symbol = if (self.hooks.get(f.def)) |item| .{ .name = item, .kind = .hook } else .{
+            .name = if (has(q, f.def, "link_name")) try q.symbol(try linkName(queue.scratch, q, f.def)) else q.name(f.def),
+            .kind = if (has(q, f.def, "rustc_std_internal_symbol")) .internal else .exported,
+        };
+        const d = self.providers.get(wanted) orelse return switch (wanted.kind) {
+            .hook => error.GapRuntimeHook,
+            .internal => error.GapInternalSymbol,
+            .exported => key,
         };
         if (d == Def.none) return error.DuplicateInternalSymbol;
         if (f.args != T.no_args or (try q.generics(d)).count() != 0) return error.GapGenericInternalSymbol;
@@ -109,6 +118,7 @@ pub const Dispatch = struct {
         if (ts.tag(key) != .fn_def or queue.closures.items.contains(key)) return key;
         const f = ts.get(key).fn_def;
         if (self.resolved.get(key)) |t| return t;
+        if (try @import("callable.zig").find(queue, key)) return key;
         if (queue.q.kind(f.def) != .assoc_fn) return self.internal(queue, key);
         const owner = queue.q.parent(f.def) orelse return error.MissingMethodOwner;
         if (queue.q.kind(owner) != .trait) return key;
@@ -288,212 +298,38 @@ const A = std.mem.Allocator;
 const g = rust.graph;
 const Child = struct { body: g.Body, signature: T };
 
+/// The bodies that flow builds for the closures inside an item, found by the item a call names.
 pub const Family = struct {
     items: IdMap(T, Child) = .empty,
-    positions: IdMap(T, []const u32) = .empty,
-    envs: IdMap(T, T) = .empty,
 
-    pub fn add(self: *Family, queue: anytype, typed: *const rust.typed.Typed, children: []const g.Body) !void {
+    pub fn add(self: *Family, queue: anytype, children: []const g.Body) !void {
         const ts = queue.ts;
         const a = queue.a;
-        var captures: IdMap(rust.ids.Def, []const rust.typed.Capture) = .empty;
-        defer captures.deinit(a);
-        for (typed.closures) |info| try captures.put(a, info.def, info.captures);
         for (children) |child| {
             if (child.args == 0 or child.locals.len <= child.args) return error.InvalidClosureBody;
             const receiver = ts.get(child.locals[1].ty);
-            const closure_ty = if (receiver == .ref) receiver.ref.ty else child.locals[1].ty;
-            const closure = ts.get(closure_ty);
+            const closure = if (receiver == .ref) ts.get(receiver.ref.ty) else receiver;
             if (closure != .closure or closure.closure.def != child.owner) return error.InvalidClosureReceiver;
             const key = try ts.make(.{ .fn_def = .{ .def = child.owner, .args = closure.closure.args } });
             if (self.items.contains(key)) continue;
-            const fields = captures.get(child.owner) orelse return error.GapClosureInfo;
-            const env = switch (fields.len) {
-                0 => T.unit,
-                1 => try queue.represent(fields[0].ty, T.no_args),
-                else => blk: {
-                    const types = try a.alloc(T, fields.len);
-                    const layouts = try queue.scratch.alloc(rust.layout.Layout, fields.len);
-                    defer queue.scratch.free(layouts);
-                    for (fields, types, layouts) |field, *t, *layout| {
-                        t.* = try queue.represent(field.ty, T.no_args);
-                        layout.* = try queue.layout.get(t.*);
-                    }
-                    const record = try ts.make(.{ .adt = .{ .def = child.owner, .args = closure.closure.args } });
-                    var info = try rust.layout.record(a, layouts, .{});
-                    // The backend packs register pairs in address order. Keep
-                    // Rust offsets while translating declaration indices.
-                    const order = try queue.scratch.alloc(u32, fields.len);
-                    defer queue.scratch.free(order);
-                    for (order, 0..) |*slot, i| slot.* = @intCast(i);
-                    std.mem.sort(u32, order, info.offsets, struct {
-                        fn less(offsets: []const u64, x: u32, y: u32) bool {
-                            return offsets[x] < offsets[y];
-                        }
-                    }.less);
-                    const offsets = try a.alloc(u64, fields.len);
-                    const physical_types = try a.alloc(T, fields.len);
-                    const positions = try a.alloc(u32, fields.len);
-                    for (order, 0..) |logical, i| {
-                        positions[logical] = @intCast(i);
-                        physical_types[i] = types[logical];
-                        offsets[i] = info.offsets[logical];
-                    }
-                    info.offsets = offsets;
-                    try self.positions.put(a, closure_ty, positions);
-                    try queue.records.put(a, record, .{ .fields = physical_types, .info = info, .c = false });
-                    break :blk record;
-                },
-            };
-            try self.envs.put(a, closure_ty, env);
             const parts = try a.alloc(rust.ty.Arg, child.args + 1);
-            for (parts[0..child.args], child.locals[1..][0..child.args]) |*arg, local| arg.* = .of(.ty, try queue.represent(try self.physical(ts, local.ty), T.no_args));
-            parts[child.args] = .of(.ty, try queue.represent(try self.physical(ts, child.locals[0].ty), T.no_args));
+            for (parts[0..child.args], child.locals[1..][0..child.args]) |*arg, local| arg.* = .of(.ty, try queue.represent(local.ty, T.no_args));
+            parts[child.args] = .of(.ty, try queue.represent(child.locals[0].ty, T.no_args));
             const sig = try ts.make(.{ .sig = .{ .tys = try ts.list(parts), .flags = .{}, .abi = .empty } });
             // A scoring lane drops the parent's arena before visiting the child.
             var body = child;
             if (child.promoted.len != 0 or child.asms.len != 0) return error.GapClosureData;
-            inline for (.{ "locals", "blocks", "statements", "statement_origins", "operands", "targets", "annotations" }) |field| {
+            inline for (.{ "locals", "blocks", "statements", "statement_origins", "operands", "projections", "targets", "annotations" }) |field| {
                 const slice = @field(child, field);
                 @field(body, field) = try a.dupe(std.meta.Elem(@TypeOf(slice)), slice);
             }
-            const indices = self.positions.get(closure_ty) orelse &.{};
-            const paths = try a.alloc(g.Projection, child.projections.len + @max(1, indices.len) * 3);
-            @memcpy(paths[0..child.projections.len], child.projections);
-            @memset(paths[child.projections.len..], .deref);
-            for (indices, 0..) |idx, i| paths[child.projections.len + i * 3 + 1] = .{ .field = .{ .index = idx, .ty = fields[i].ty } };
-            body.projections = paths;
             try self.items.put(a, key, .{ .body = body, .signature = sig });
         }
-    }
-
-    pub fn reorder(self: *Family, a: A, ts: rust.ty.Types, ag: @FieldType(g.Rvalue, "aggregate"), operands: []g.Operand) !void {
-        if (ag.kind != .closure or ag.fields.len < 2) return;
-        const cl = ag.kind.closure;
-        const ty = try ts.make(.{ .closure = .{ .def = cl.def, .args = cl.args } });
-        const positions = self.positions.get(ty) orelse return error.GapClosureInfo;
-        if (positions.len != ag.fields.len) return error.InvalidClosureLayout;
-        const values = operands[ag.fields.start..][0..ag.fields.len];
-        const source = try a.dupe(g.Operand, values);
-        defer a.free(source);
-        for (source, positions) |op, i| values[i] = op;
-    }
-
-    pub fn aggregate(self: *Family, ts: rust.ty.Types, ag: @FieldType(g.Rvalue, "aggregate")) !g.Rvalue {
-        const cl = ag.kind.closure;
-        const ty = try ts.make(.{ .closure = .{ .def = cl.def, .args = cl.args } });
-        const t = self.envs.get(ty) orelse return error.GapClosureInfo;
-        if (ts.tag(t) != .adt or ts.get(t).adt.def != cl.def) return error.InvalidClosureLayout;
-        return .{ .aggregate = .{ .kind = .{ .adt = .{ .def = cl.def, .args = cl.args, .variant = 0 } }, .fields = ag.fields } };
-    }
-
-    pub fn physical(self: *Family, ts: rust.ty.Types, t: T) !T {
-        if (self.envs.count() == 0) return t;
-        if (self.envs.get(t)) |env| return env;
-        const k = ts.get(t);
-        if (k == .ref) {
-            var r = k.ref;
-            r.ty = self.envs.get(r.ty) orelse return t;
-            return ts.make(.{ .ref = r });
-        }
-        return t;
-    }
-
-    pub fn place(self: *Family, ts: rust.ty.Types, b: g.Body, p: g.Place) !g.Place {
-        if (p.path.len == 0 or @backingInt(p.local) != 1 or b.args == 0) return p;
-        const receiver = b.locals[1].ty;
-        const r = ts.get(receiver);
-        const closure_ty = if (r == .ref) r.ref.ty else receiver;
-        if (!self.envs.contains(closure_ty) or ts.get(closure_ty).closure.def != b.owner) return p;
-        const path = b.projection(p);
-        const first: u32 = @intFromBool(r == .ref);
-        if (first == 1 and path[0] != .deref) return error.GapCaptureProjection;
-        if (path.len == first) return p;
-        if (path[first] != .field) return error.GapCaptureProjection;
-        const field = path[first].field.index;
-        var result = p;
-        if (self.positions.get(closure_ty)) |positions| {
-            if (field >= positions.len or path.len > first + 2 or (path.len == first + 2 and path[first + 1] != .deref)) return error.GapCaptureProjection;
-            result.path.start = @intCast(b.projections.len - (positions.len - field) * 3 + (1 - first));
-        } else if (field != 0) return error.GapCaptureProjection else if (first == 0) {
-            result.path.start += 1;
-            result.path.len -= 1;
-        } else if (path.len == 2) result.path.len = 1 else if (path[2] == .deref and path.len == 3) {
-            result.path = .{ .start = @intCast(b.projections.len - 2), .len = 2 };
-        } else return error.GapCaptureProjection;
-        return result;
     }
 };
 
 const Def = rust.ids.Def;
 const Item = @FieldType(@FieldType(g.Constant, "value"), "item");
-
-pub const Promotions = struct {
-    ids: IdMap(Item, Def) = .empty,
-
-    pub fn put(self: *Promotions, q: anytype, body: g.Body, ref: T, item: Item, args: T) anyerror!Def {
-        var key = item;
-        key.args = args;
-        if (self.ids.get(key)) |id| return id;
-        const index = key.promoted orelse return error.InvalidPromotion;
-        if (index >= body.promoted.len or key.def != body.owner) return error.InvalidPromotion;
-        const b = body.promoted[index];
-        if (b.blocks.len != 1 or b.blocks[0].terminator != .return_ or b.statements.len != 2 or b.locals.len != 2) return error.GapPromotionBody;
-        const init = b.statements[0];
-        const ret = b.statements[1];
-        if (init != .assign or ret != .assign or ret.assign.value != .ref or ret.assign.place.local != .ret or ret.assign.place.path.len != 0) return error.GapPromotionBody;
-        const borrow = ret.assign.value.ref;
-        if (borrow.kind != .shared or borrow.place.path.len != 0 or @backingInt(borrow.place.local) != 1 or !std.meta.eql(borrow.place, init.assign.place)) return error.GapPromotionBody;
-        const ty = try q.represent(b.locals[1].ty, args);
-        if (q.ts.tag(ref) != .ref or q.ts.get(ref).ref.ty != ty) return error.InvalidPromotion;
-        const info = try q.layout.get(ty);
-        if (info.metadata != .none or info.size > std.math.maxInt(u32)) return error.GapPromotionLayout;
-        const bytes = try q.scratch.alloc(u8, @intCast(info.size));
-        defer q.scratch.free(bytes);
-        @memset(bytes, 0);
-        switch (init.assign.value) {
-            .use => |op| try write(q, op, bytes, ty),
-            .aggregate => |ag| {
-                const fields = try rust.code.range(g.Operand, b.operands, ag.fields);
-                switch (q.ts.get(ty)) {
-                    .array => |array| {
-                        const stride = (try q.layout.get(array.elem)).size;
-                        if (ag.kind != .array or @as(u128, stride) * fields.len != bytes.len) return error.InvalidPromotion;
-                        for (fields, 0..) |op, i| try write(q, op, bytes[i * stride ..][0..stride], array.elem);
-                    },
-                    .tuple => |tuple| {
-                        const elems = q.ts.items(tuple.elems);
-                        if (ag.kind != .tuple or elems.len != fields.len or info.offsets.len != fields.len) return error.InvalidPromotion;
-                        for (elems, fields, info.offsets) |elem, op, off| {
-                            const len = (try q.layout.get(elem.term())).size;
-                            if (off > bytes.len or len > bytes.len - off) return error.InvalidPromotion;
-                            try write(q, op, bytes[off..][0..len], elem.term());
-                        }
-                    },
-                    else => return error.GapPromotionLayout,
-                }
-            },
-            else => return error.GapPromotionBody,
-        }
-        // This crate index lies outside the closed session and never enters queries.
-        const id = try Def.init(@fromBackingInt(@intCast(q.q.db.crates.len)), self.ids.count());
-        try q.pool.immutable(id, bytes, info.alignment);
-        try self.ids.put(q.a, key, id);
-        return id;
-    }
-
-    fn write(q: anytype, op: g.Operand, bytes: []u8, ty: T) !void {
-        if (op != .constant or op.constant.ty != ty) return error.GapPromotedOperand;
-        if (ty == T.unit and op.constant.value == .zero_sized) return;
-        if (q.ts.tag(ty) != .prim or op.constant.value != .term or bytes.len > 16) return error.GapPromotedRelocation;
-        const term = q.ts.get(op.constant.value.term);
-        if (term != .ct_int or term.ct_int.ty != ty) return error.GapPromotedOperand;
-        var buf: [16]u8 = undefined;
-        const n = term.ct_int;
-        inline for (.{ n.w0, n.w1, n.w2, n.w3 }, 0..) |w, i| std.mem.writeInt(u32, buf[i * 4 ..][0..4], w, .little);
-        @memcpy(bytes, buf[0..bytes.len]);
-    }
-};
 
 pub fn thunk(a: std.mem.Allocator, ts: rust.ty.Types, signature: rust.ty.Sig, symbol: u32, opts: rust.code.calls.Options) !ssa.Function {
     if (ts.tag(signature) != .sig) return error.InvalidSignature;
@@ -640,26 +476,4 @@ test "rust.code a framework import reaches the library its block names" {
         const run = try image.getFn(*const fn () callconv(.c) i32, out.entry);
         try t.expectEqual(65001, run());
     }
-}
-
-/// Puts a static's initial bytes in module data.
-pub fn bind(queue: anytype, d: Def, depth: u32) anyerror!void {
-    if (has(queue.q, d, "thread_local")) return error.GapThreadLocal;
-    if (has(queue.q, d, "linkage")) return error.GapLinkage;
-    const node = queue.q.node(d);
-    if (node != .item_static or node.item_static.value == .none) return error.GapForeignStatic;
-    const writable = node.item_static.flags.is_mut;
-    if (writable and queue.program != null) return error.MutableStaticInConstant;
-    if (queue.pool.statics.contains(d)) return;
-    errdefer if (queue.out.constant == Def.none) {
-        queue.out.constant = d;
-    };
-    if (depth >= 128) return error.ConstantDepth;
-    const body = try queue.graph(d, T.no_args);
-    const bits = try queue.scalar(body, T.no_args, depth + 1);
-    const int = try rust.code.Integer.of(queue.ts, body.locals[0].ty);
-    const size: u32 = @max(1, int.bits / 8);
-    var bytes: [16]u8 = undefined;
-    std.mem.writeInt(u128, &bytes, bits, .little);
-    if (writable) try queue.pool.mutable(d, bytes[0..size], size) else try queue.pool.immutable(d, bytes[0..size], size);
 }
