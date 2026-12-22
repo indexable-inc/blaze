@@ -79,7 +79,7 @@ fn segments(p: *P, mode: Mode) E!void {
         if (mode != .simple) {
             const fish = p.tag() == .colon_colon and (lt(p.peek(1)) or (mode == .ty and p.peek(1) == .l_paren));
             if (fish) _ = p.bump();
-            if (fish or mode == .ty) {
+            if (fish or mode == .ty or p.tokens.pathArgs(@backingInt(p.at()))) {
                 if (lt(p.tag())) args = try angles(p) else if (p.tag() == .l_paren) args = try parens(p);
             }
         }

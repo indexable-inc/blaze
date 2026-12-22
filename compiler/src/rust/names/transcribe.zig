@@ -224,6 +224,8 @@ const State = struct {
         if (grouped) try s.append(.open_none, .empty, marker);
         var k = start;
         var opaque_until: u32 = 0;
+        var angles: u32 = 0;
+        var inside: u32 = 0;
         while (k < end) : (k += 1) {
             const tags = s.input.tokens.tags;
             if (k >= opaque_until and k > start and tags[k - 1] == .bang and (tags[k] == .l_paren or tags[k] == .l_brace or tags[k] == .l_bracket)) opaque_until = s.input.mate[k];
@@ -233,7 +235,18 @@ const State = struct {
                 k += 2;
                 continue;
             }
-            try s.append(s.input.tokens.tags[k], s.input.tokens.text[k], s.input.origin(k));
+            var origin = s.input.origin(k);
+            if (f.kind == .path and k >= inside) switch (tags[k]) {
+                .lt => {
+                    if (angles == 0 and k > start and token.isIdentLike(tags[k - 1])) origin.path_args = true;
+                    angles += 1;
+                },
+                .gt => angles -|= 1,
+                .shr => angles -|= 2,
+                .l_paren, .l_brace, .l_bracket => inside = s.input.mate[k],
+                else => {},
+            };
+            try s.append(tags[k], s.input.tokens.text[k], origin);
         }
         if (f.tail) |prefix| {
             var origin = s.input.origin(end);

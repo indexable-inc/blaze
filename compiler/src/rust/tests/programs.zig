@@ -66,6 +66,10 @@ test "rust.body statement macros that end in themselves are flat" {
     try expectProgram("#![recursion_limit=\"400\"]" ++ items, "macro_rules! put { ($v:ident) => {}; ($v:ident $t:tt $($r:tt)*) => { let $v=$t; put!($v $($r)*); } } fn f()->i32{let n=2; put!(n" ++ ones ++ " 37); n}", 37);
 }
 
+test "rust.names a captured path needs no `::` before its arguments, also after another macro handed it on" {
+    try expectSource("struct V<T,U>{t:T,u:U} impl V<u8,u16>{fn new(n:i32)->i32{n}} macro_rules! comma{(,)=>{u16}} macro_rules! call{($p:path)=>{$p(37)}} macro_rules! hand{($($t:tt)*)=>{$($t)*(0)}} macro_rules! on{($p:path)=>{hand!($p)}} fn f()->i32{on!(V<u8,u16>::new); call!(V<u8,comma![,]>::new)}", 37);
+}
+
 test "rust.code a place without a value stands for one of any type" {
     try expectSource("#[lang=\"copy\"] trait Duplicable {} #[lang=\"drop\"] trait Dispose {} enum Way{Known(i32),Gone(!)} struct Big(i64,i64,i64); fn big(x:&!)->Big{*x} fn open(w:&Way)->i32{match w{Way::Known(n)=>*n,Way::Gone(x)=>if big(x).1==0{*x}else{let y: ! = *x;y}}} fn f()->i32{open(&Way::Known(37))}", 37);
     // A variant without values has no tag when it comes before the ones that have, and code can still name it.

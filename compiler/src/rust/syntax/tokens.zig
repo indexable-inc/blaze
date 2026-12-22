@@ -39,10 +39,16 @@ pub const Tokens = struct {
         joint: bool = false,
         /// Invisible group required during matching but transparent in parsed output.
         forward_only: bool = false,
+        /// This `<` opens arguments in a captured `$p:path`, so an expression needs no `::` before it.
+        path_args: bool = false,
     };
 
     pub fn context(self: *const Tokens, token: u32) ids.Context {
         return if (self.origin) |o| o[token].context else .root;
+    }
+
+    pub fn pathArgs(self: *const Tokens, token: u32) bool {
+        return if (self.origin) |o| o[token].path_args else false;
     }
 
     pub fn editionAt(self: *const Tokens, token: u32) ids.Edition {
