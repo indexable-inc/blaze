@@ -21,7 +21,21 @@ const Context = lower.Context;
 pub const Instance = struct { id: ssa.FnId, signature: ty.Sig };
 pub const Instances = std.AutoHashMapUnmanaged(ty.Ty, Instance);
 pub const Target = enum { apple_arm64, aapcs64, sysv, win64 };
+pub const Checks = struct {
+    ub: bool,
+    contracts: bool,
+    overflow: bool,
+    pub fn enabled(self: Checks, kind: @FieldType(g.Rvalue, "runtime_check")) bool {
+        return switch (kind) {
+            .ub => self.ub,
+            .contracts => self.contracts,
+            .overflow => self.overflow,
+        };
+    }
+};
 pub const Options = struct {
+    checks: ?Checks = null,
+    assertions: ?*const @import("dispatch.zig").Assertions = null,
     vtables: ?*const virtual.Registry = null,
     drops: ?*const @import("dispatch.zig").Table = null,
     pool: ?*const lower.constants.Pool = null,
@@ -192,7 +206,7 @@ const Plan = struct {
     params: [limit]ssa.IrType = @splat(.u64),
 
     fn init(ts: ty.Types, output: ty.Ty, c: bool, opts: Options) !Plan {
-        const result = try words(ts, output, c, opts.records);
+        const result = if (output == ty.Ty.never) @as(u2, 0) else try words(ts, output, c, opts.records);
         if (c and opts.target == null) return error.GapCTarget;
         var plan: Plan = .{ .records = opts.records, .result = result, .c = c, .target = opts.target, .output = if (result != 1) .void else if (c) floats.kind(output) orelse .u64 else .u64 };
         if (ts.tag(output) == .array or (ts.tag(output) == .adt and result == 1 and (try records_api.lookup(opts.records, output)).enumeration == null)) {
@@ -271,6 +285,7 @@ pub const Entry = struct {
     c_abi: bool,
     indirect: ?V,
     pub fn finish(e: Entry, c: *Context) !void {
+        if (c.body.locals[0].ty == ty.Ty.never) return error.ReturnFromNever;
         if (e.indirect) |ptr| {
             try arrays.copy(c, c.body.locals[0].ty, ptr, c.homes.?[0].base);
             return c.b.ret(if (c.b.ret_type == .void) null else ptr);
@@ -413,8 +428,9 @@ const Out = struct {
 
 pub fn emit(c: *Context, call: @FieldType(g.Terminator, "call"), opts: Options) !void {
     if (call.unwind != .unreachable_) return error.GapCallUnwind;
-    const target = try c.blockId(call.target orelse return error.GapDivergingCall);
+    const target = if (call.target) |t| try c.blockId(t) else null;
     const dest = try c.slot(call.dest);
+    if ((target == null) != (dest.t == ty.Ty.never)) return error.InvalidDivergingCall;
     const t = try c.operandType(call.callee);
     const operands = try lower.range(g.Operand, c.body.operands, call.args);
     const method = try virtual.method(c.vtables, t);
@@ -544,5 +560,5 @@ pub fn emit(c: *Context, call: @FieldType(g.Terminator, "call"), opts: Options) 
         const bits = if (floats.kind(dest.t)) |ft| try floats.bits(b, v, ft) else if (is_c and !places.pointer(c.ts, dest.t)) try (try Integer.of(c.ts, dest.t)).narrow(b, v) else v;
         try dest.put(c, bits);
     }
-    try b.jump(target);
+    if (target) |next| try b.jump(next) else try b.trap();
 }

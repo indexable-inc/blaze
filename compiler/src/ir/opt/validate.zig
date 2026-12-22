@@ -141,6 +141,7 @@ pub fn validateFuncWithScratch(scratch: Allocator, func: *const Function, module
                         if (!tys[lhss[i]].isInt()) return error.TypeMismatch;
                     }
                 },
+                .trap => if (tys[i] != .void) return error.TypeMismatch,
                 .ret => {
                     if (func.ret_type == .void) {
                         if (lhss[i] != NONE) return error.TypeMismatch;

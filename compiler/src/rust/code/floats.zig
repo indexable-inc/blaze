@@ -60,6 +60,7 @@ pub fn value(c: *lower.Context, dest: ty.Ty, r: g.Rvalue) !?V {
                 return try bits(c.b, try c.operand(x.value), to orelse .u64);
             }
             const b = c.b;
+            if (x.kind == .int_to_float and to != null and lower.wide(src)) return try fromWide(b, try c.pair(x.value), src == ty.Ty.prim(.i128), to.?);
             const v = try c.operand(x.value);
             if (x.kind == .float_to_float and from != null and to != null) return try b.convertFloat(v, to.?, false);
             if (x.kind == .int_to_float and to != null) {
@@ -85,4 +86,91 @@ pub fn value(c: *lower.Context, dest: ty.Ty, r: g.Rvalue) !?V {
     }
     if (to != null) return error.GapFloatRvalue;
     return null;
+}
+
+const limbs = @import("wide.zig");
+const Pair = limbs.Pair;
+
+// Shift just enough whole bytes to keep 57..64 significant bits. The
+// sticky bit distinguishes halfway cases before the single FP rounding.
+fn fromWide(b: *B, x: Pair, signed: bool, to: ssa.IrType) !V {
+    const zero = try b.constU64(0);
+    const negative = try b.cmp(.cmp_lt, x.hi, zero);
+    const mag = if (signed) try limbs.choose(b, negative, try limbs.negate(b, x), x) else x;
+    var shift = zero;
+    inline for (0..8) |i| {
+        const nonzero = try b.cmp(.cmp_ne, try b.lsr(mag.hi, try b.constU64(i * 8)), zero);
+        shift = try b.select(.u64, nonzero, try b.constU64(8 + i * 8), shift);
+    }
+    const top = try limbs.shiftPair(b, mag, shift, true, false);
+    const discarded = try b.bitAnd(mag.lo, try b.sub(try b.shl(try b.constU64(1), try b.bitAnd(shift, try b.constU64(63))), try b.constU64(1)));
+    const low = try b.select(.u64, try b.cmp(.cmp_eq, shift, try b.constU64(64)), mag.lo, discarded);
+    const rounded = try b.convertFloat(try b.bitOr(top.lo, try b.cmp(.cmp_ne, low, zero)), to, false);
+    const exp = try b.add(shift, try b.constU64(if (to == .f32) 127 else 1023));
+    const scale = try b.shl(exp, try b.constU64(if (to == .f32) 23 else 52));
+    const sign = if (signed) try b.shl(negative, try b.constU64(if (to == .f32) 31 else 63)) else zero;
+    return b.fmul(rounded, try bits(b, try b.bitOr(scale, sign), to));
+}
+
+// Decode the widened source as an integer significand and exponent.
+// The out-of-range paths never issue a trapping conversion.
+pub fn toWide(c: *lower.Context, op: g.Operand, signed: bool) !Pair {
+    if (kind(try c.operandType(op)) == null) return error.InvalidFloatType;
+    const b = c.b;
+    const raw = try bits(b, try b.convertFloat(try c.operand(op), .f64, false), .u64);
+    const zero = try b.constU64(0);
+    const empty: Pair = .{ .lo = zero, .hi = zero };
+    const negative = try b.cmp(.cmp_lt, raw, zero);
+    const mag = try b.bitAnd(raw, try b.constU64(0x7fff_ffff_ffff_ffff));
+    const exponent = try b.lsr(mag, try b.constU64(52));
+    const significand = try b.bitOr(try b.bitAnd(raw, try b.constU64((1 << 52) - 1)), try b.constU64(1 << 52));
+    const pivot = try b.constU64(1023 + 52);
+    const big = try limbs.shiftPair(b, .{ .lo = significand, .hi = zero }, try b.sub(exponent, pivot), false, false);
+    const small: Pair = .{ .lo = try b.lsr(significand, try b.bitAnd(try b.sub(pivot, exponent), try b.constU64(63))), .hi = zero };
+    var result = try limbs.choose(b, try b.cmp(.cmp_ult, exponent, pivot), small, big);
+    const invalid = try b.bitOr(try b.cmp(.cmp_ult, exponent, try b.constU64(1023)), try b.cmp(.cmp_ult, try b.constU64(0x7ff0_0000_0000_0000), mag));
+    const limit = try b.constU64(if (signed) 1023 + 126 else 1023 + 127);
+    const overflow = try b.cmp(.cmp_ult, limit, exponent);
+    const max: Pair = .{ .lo = try b.constU64(std.math.maxInt(u64)), .hi = try b.constU64(if (signed) std.math.maxInt(i64) else std.math.maxInt(u64)) };
+    if (signed) {
+        const min: Pair = .{ .lo = zero, .hi = try b.constU64(1 << 63) };
+        result = try limbs.choose(b, negative, try limbs.negate(b, result), result);
+        result = try limbs.choose(b, overflow, try limbs.choose(b, negative, min, max), result);
+    } else {
+        result = try limbs.choose(b, overflow, max, result);
+        result = try limbs.choose(b, negative, empty, result);
+    }
+    return limbs.choose(b, invalid, empty, result);
+}
+
+test "rust.code saturating float casts preserve both integer limbs and sticky bits" {
+    const native = @import("native_test.zig");
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const global = try a.create(ty.Global);
+    try global.init(a);
+    defer global.deinit();
+    const ts: ty.Types = .{ .global = global };
+    const shift: g.Operand = .{ .constant = .{ .ty = .prim(.u64), .value = .{ .term = try ts.make(.{ .ct_int = .{ .ty = .prim(.u64), .w0 = 64, .w1 = 0, .w2 = 0, .w3 = 0 } }) } } };
+    for ([_][]const u8{ "i128", "u128" }) |int| {
+        for ([_][]const u8{ "f32", "f64" }) |float| {
+            const input = try std.fmt.allocPrint(a, "2 {s} u64 u64 {s} {s}; 3 cast 1; 4 cast 2; 4 shl 4 2; 3 bit_or 3 4; 0 cast 3; ret", .{ float, int, int });
+            var body = try native.parse(a, input);
+            const st = try a.dupe(g.Statement, body.statements);
+            body.statements = st;
+            st[2].assign.value.binary.rhs = shift;
+            st[4].assign.value.cast.kind = .int_to_float;
+            try native.runCases(ts, &body, false);
+            const output = try std.fmt.allocPrint(a, "2 u64 {s} u64 {s}; 3 cast 1; 3 shr 3 2; 0 cast 3; ret", .{ float, int });
+            body = try native.parse(a, output);
+            const stmts = try a.dupe(g.Statement, body.statements);
+            body.statements = stmts;
+            stmts[0].assign.value.cast.kind = .float_to_int;
+            stmts[1].assign.value.binary.rhs = shift;
+            try native.runCases(ts, &body, false);
+            stmts[1].assign.value = .{ .use = .{ .copy = .of(@fromBackingInt(3)) } };
+            try native.runCases(ts, &body, false);
+        }
+    }
 }
