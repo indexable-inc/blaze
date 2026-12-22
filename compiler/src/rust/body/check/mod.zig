@@ -265,6 +265,7 @@ pub fn Context(comptime Q: type) type {
                 return c.ty_nodes[i];
             }
             var context: @import("../../items/context.zig").Context = .{ .output = .re_erased };
+            try @import("builtin.zig").checkBuffer(c, place, 0);
             const saved = c.q.expansion;
             defer c.q.expansion = saved;
             c.q.expansion = .{ .owner = c.b.owner, .depth = c.q.stack.items.len, .buffer = place.buffer };
