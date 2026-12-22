@@ -177,7 +177,7 @@ pub const Facts = struct {
         const slot = try f.variants.getOrPut(a, .{ .t = value, .index = index });
         if (slot.found_existing) return;
         const info = try q.adt(k.adt.def);
-        if (info.kind == .union_ or index >= info.variants.len) return error.GapVariantPattern;
+        if (index >= info.variants.len) return error.GapVariantPattern;
         const tag = try f.tags.getOrPut(a, value);
         if (!tag.found_existing) tag.value_ptr.* = .prim(info.repr.int orelse .isize);
         const row = info.variants[index];
@@ -575,7 +575,7 @@ fn keep(facts: *Facts, a: std.mem.Allocator, h: *const hir.Body, t: *const typed
     const list = switch (h.exprs[@backingInt(e)]) {
         .borrow => |b| {
             var base = b.value;
-            for (0..128) |_| {
+            for (0..nesting.limit) |_| {
                 try facts.lasting.put(a, base, {});
                 base = switch (h.exprs[@backingInt(base)]) {
                     .field => |f| f.value,

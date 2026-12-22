@@ -211,6 +211,12 @@ pub const whole = [_]Program{
     \\mod user { use crate::half::*; use crate::other::*; #[derive(Debug)] pub enum S { F(h16) } pub fn a(h16: h16) -> S { S::F(h16) } pub fn b() -> u8 { h16() } }
     \\fn main() { println!("{:?} {}", user::a(half::one()), user::b()); }
     },
+    // The integer of an enum is the type that a macro was given.
+    .{ .name = "repr_fragment", .body =
+    \\macro_rules! e { ($t:ty, $n:ident) => { #[repr($t)] #[derive(Clone, Copy)] enum $n { A = 3, B = 5 } } }
+    \\e!(u8, Small); e!(u64, Large);
+    \\fn main() { println!("{} {} {} {}", size_of::<Small>(), size_of::<Large>(), Small::A as u8, Large::B as u64); }
+    },
     // A pattern's constant comes from a trait that only the function's own block imports.
     .{ .name = "block_trait", .body =
     \\mod props {

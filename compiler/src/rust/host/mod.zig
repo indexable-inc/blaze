@@ -153,7 +153,7 @@ pub const Runner = struct {
         self.diagnostic = self.worker;
         const launch = if (builtin.os.tag == .linux) @import("spawn.zig").run else std.process.run;
         if (broker) |*b| try b.start();
-        const ran = launch(a, self.io, .{ .argv = args.items, .timeout = timeout, .environ_map = &clean, .stdout_limit = .limited(4 << 20), .stderr_limit = .limited(1 << 20) });
+        const ran = launch(a, self.io, .{ .argv = args.items, .timeout = timeout, .environ_map = &clean, .stdout_limit = .limited(@import("bridge.zig").most_output), .stderr_limit = .limited(1 << 20) });
         if (broker) |*b| {
             b.finish();
             self.asked = try a.dupe(probes.Asked, b.asked.items);

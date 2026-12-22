@@ -276,7 +276,7 @@ pub const DataPointer = struct {
 };
 
 /// A section of the image that the program names: a range of `globals`, or of `rodata` without `global`.
-/// Its names are borrowed. Those of `globals` do not overlap and go up.
+/// Those of each kind do not overlap and go up. Whoever holds a list owns its names.
 pub const Section = struct {
     /// Mach-O alone has segments.
     segment: []const u8 = "",
@@ -286,6 +286,40 @@ pub const Section = struct {
     at: u32,
     len: u32,
     alignment: u32,
+
+    pub fn dupe(list: []const Section, a: Allocator) error{OutOfMemory}![]const Section {
+        const out = try a.alloc(Section, list.len);
+        var n: usize = 0;
+        errdefer {
+            for (out[0..n]) |s| s.deinit(a);
+            a.free(out);
+        }
+        for (out, list) |*to, from| {
+            to.* = try from.owned(a);
+            n += 1;
+        }
+        return out;
+    }
+    pub fn owned(s: Section, a: Allocator) error{OutOfMemory}!Section {
+        var out = s;
+        out.segment = try a.dupe(u8, s.segment);
+        errdefer a.free(out.segment);
+        out.name = try a.dupe(u8, s.name);
+        return out;
+    }
+    pub fn deinit(s: Section, a: Allocator) void {
+        a.free(s.segment);
+        a.free(s.name);
+    }
+    pub fn free(list: []const Section, a: Allocator) void {
+        for (list) |s| s.deinit(a);
+        a.free(list);
+    }
+    /// Apple's runtime for Objective-C fills these when it loads a file. Code in memory has no such loader.
+    pub fn needLoader(list: []const Section) bool {
+        for (list) |s| if (s.len != 0 and std.mem.startsWith(u8, s.name, "__objc_")) return true;
+        return false;
+    }
 
     /// Mach-O's numbers.
     pub const Kind = enum(u8) { regular = 0, cstring_literals = 2, @"4byte_literals" = 3, @"8byte_literals" = 4, literal_pointers = 5, @"16byte_literals" = 14, coalesced = 11 };
@@ -350,6 +384,7 @@ pub const Module = struct {
         self.globals.deinit(allocator);
         allocator.free(self.threads.offsets);
         self.data_pointers.deinit(allocator);
+        for (self.sections.items) |s| s.deinit(allocator);
         self.sections.deinit(allocator);
         self.vtable_entries.deinit(allocator);
         self.extern_sym_map.deinit(allocator);
@@ -397,7 +432,8 @@ pub const Module = struct {
         made.at = if (wanted.global) try self.addGlobal(allocator, &.{}, wanted.alignment) else try self.addAlignedRodata(allocator, &.{}, wanted.alignment);
         if (wanted.len > NONE - made.at) return error.GlobalsTooLarge;
         try list.appendNTimes(allocator, 0, wanted.len);
-        try self.sections.append(allocator, made);
+        try self.sections.ensureUnusedCapacity(allocator, 1);
+        self.sections.appendAssumeCapacity(try made.owned(allocator));
         return made.at;
     }
 

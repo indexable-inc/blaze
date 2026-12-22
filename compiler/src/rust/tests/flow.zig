@@ -365,6 +365,7 @@ test "rust.flow a pattern compares with a constant part by part" {
     inline for (.{
         .{ "fn g(x:P)->i32{match x{P0=>1,P{x:-3,..}=>2,_=>3}} fn f()->i32{g(P0)*1000+g(P{x:-3,y:(true,0.25)})*100+g(P{x:-3,y:(false,0.5)})*10+g(P{x:3,y:(true,0.5)})}", 1223 },
         .{ "fn g(x:&E)->i32{match *x{E0=>1,E1=>2,E::F=>3,_=>4}} fn f()->i32{g(&E::G(7,-9))*10000+g(&E::G(7,9))*1000+g(&E::H{a:&4})*100+g(&E::H{a:&5})*10+g(&E::F)}", 14243 },
+        .{ "fn g(x:&E,k:bool)->i32{match *x{E0=>1,E1 if k=>2,E::H{..} if k=>4,_=>3}} fn f()->i32{g(&E::G(7,-9),true)*1000+g(&E::H{a:&4},true)*100+g(&E::H{a:&5},true)*10+g(&E::H{a:&4},false)}", 1243 },
         .{ "fn g(x:&[i16])->i32{match x{S=>1,[]=>2,[1,..]=>3,_=>4}} fn f()->i32{g(&[1,2])*1000+g(&[])*100+g(&[1,2,3])*10+g(&[2,2])}", 1234 },
         .{ "fn g(x:&[u8])->i32{match x{b\"ab\"=>1,b\"\"=>2,_=>3}} fn f()->i32{g(&[97,98])*1000+g(&[])*100+g(&[97,99])*10+g(&[97])}", 1233 },
         .{ "fn g(x:&[u8;2])->i32{match x{b\"ab\"=>1,_=>3}} fn f()->i32{g(&[97,98])*10+g(&[97,99])}", 13 },
@@ -1046,6 +1047,26 @@ test "rust.flow a closure's bound waits for the type that only the expected resu
 }
 
 // Every row was run through rustc.
+test "rust.flow a bound about a parameter's type is not asked for a type without one" {
+    const big = comptime big: {
+        var text: []const u8 = "E";
+        for (0..30) |_| text = "U<" ++ text ++ ">";
+        break :big text;
+    };
+    const items = " struct E; struct U<A>(A); trait Pa{type K;} trait Nat{} trait Mul<K>{type O;} trait Le{type L;} impl Nat for E{} impl<A:Nat> Nat for U<A>{} impl<A:Nat,K> Mul<K> for U<A>{type O=Self;}" ++
+        " impl Le for E{type L=E;} impl<A:Nat+Le> Le for U<A> {type L=U<A::L>;} fn need<T:Nat>(){} fn put<T:Nat>(_:T)->T{loop{}}";
+    try sources(false, [_]struct { []const u8, u16 }{
+        .{ "fn f<P:Pa>() where <" ++ big ++ " as Mul<P::K>>::O:Nat+Le {need::<" ++ big ++ ">()}" ++ items, 0 },
+        .{ "fn f<P:Pa>(x:<" ++ big ++ " as Le>::L) where <" ++ big ++ " as Mul<P::K>>::O:Nat+Le, <<" ++ big ++ " as Mul<P::K>>::O as Mul<P::K>>::O:Nat {put(x);}" ++ items, 0 },
+        // Here only the bound says it.
+        .{ "fn f<P:Pa<K=W>>() where P::K:Nat {need::<W>()} struct W;" ++ items, 0 },
+    });
+    try sources(false, [_]struct { void, []const u8, u16 }{
+        .{ {}, "fn f<P:Pa>() where P::K:Nat {need::<W>()} struct W;" ++ items, 277 },
+    });
+}
+
+// Every row was run through rustc.
 test "rust.flow types that hold each other are proved once" {
     var arena = std.heap.ArenaAllocator.init(t.allocator);
     defer arena.deinit();
@@ -1634,6 +1655,19 @@ test "rust.flow the metadata of a thin pointer relates no lifetimes" {
     });
 }
 
+test "rust.flow a nested type costs one proof for each level" {
+    const m = " struct L<'a>(&'a i32); struct Cn<X,Y>(X,Y); trait It{type I;} impl<'a> It for L<'a>{type I=&'a i32;} impl<X:It,Y:It<I=X::I>> It for Cn<X,Y>{type I=X::I;} fn nx<T:It>(t:T)->T::I{loop{}}";
+    const deep = comptime blk: {
+        var nest: []const u8 = "L(x)";
+        for (0..20) |_| nest = "Cn(" ++ nest ++ ",L(y))";
+        break :blk "nx(" ++ nest ++ ")}" ++ m;
+    };
+    try sources(false, [_]struct { []const u8, u16 }{
+        .{ "fn f<'a>(x:&'a i32,y:&'a i32)->&'a i32 {" ++ deep, 0 },
+        .{ "fn f<'a,'b>(x:&'a i32,y:&'b i32)->&'a i32 {" ++ deep, 1 },
+    });
+}
+
 test "rust.flow a bound that names a constant is the one with its value" {
     try sources(false, [_]struct { []const u8, u16 }{
         .{ "fn f<'a,T:Dz<'a,[u8;Ln]>>(x:&'a i32)->T::O {T::d(x)} const Ln:usize=4; trait Dz<'a,A>{type O; fn d(x:&'a i32)->Self::O;}", 0 },
@@ -1829,6 +1863,15 @@ test "rust.flow a guard sees each binding through a shared reference, and only t
         .{ "fn f(x:&mut u64){match *x{0=>{} s if {*x=1; false}=>{} _=>{}}}", 506 },
         .{ "fn f(x:&mut u64){match *x{0=>{} _ if {*x=1; false}=>{} _=>{}}}", 510 },
         .{ "fn f(x:(u8,&str))->u8{match x{(a@1..=5,b) if l(b)>a=>a,_=>0}} fn l(b:&str)->u8{0}", 0 },
+    });
+}
+
+test "rust.flow an array of one element takes its value" {
+    try sources(false, [_]struct { []const u8, u16 }{
+        .{ "fn f()->[Own;1]{[Own(1);1]} struct Own(i32);", 0 },
+        .{ "fn f(){let v:[Own;1]=[g();1]; let w:[Own;0]=[g();0];} struct Own(i32); fn g()->Own{Own(1)}", 0 },
+        .{ "fn f(o:Own){let v=[o;1]; let w=o;} struct Own(i32);", 382 },
+        .{ "fn f(o:Own){let v:[Own;0]=[o;0]; let w=o;} struct Own(i32);", 382 },
     });
 }
 

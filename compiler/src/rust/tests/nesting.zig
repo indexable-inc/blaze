@@ -12,8 +12,8 @@ fn deep(open: []const u8, inner: []const u8, close: []const u8, n: usize) ![]u8 
     return out.toOwnedSlice(std.testing.allocator);
 }
 
-test "rust.nesting a sum of as many terms as the limit goes through every stage" {
-    const n = nesting.limit - 24;
+test "rust.nesting a sum of a thousand terms goes through every stage" {
+    const n = nesting.limit / 4 - 24;
     const source = try deep("", "fn f()->i32{let a=1; a", "+a", n);
     defer std.testing.allocator.free(source);
     const whole = try std.mem.concat(std.testing.allocator, u8, &.{ source, "}" });

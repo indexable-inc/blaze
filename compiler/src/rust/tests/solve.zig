@@ -261,7 +261,7 @@ test "rust.body a conditionally const bound can be called, and only it in a cons
 }
 
 test "rust.body an empty payload needs no arm unless the value is behind a pointer" {
-    const decl = " #[lang=\"sized\"] trait Sized{} enum R<T,E>{Ok(T),Err(E)} enum V{} union U{a:R<u8,!>} mod m{pub struct P(!);}";
+    const decl = " #[lang=\"sized\"] trait Sized{} enum R<T,E>{Ok(T),Err(E)} enum V{} union U{a:R<u8,!>} mod m{pub struct P(!);} struct H{x:u8} union X{p:H} union W<'a>{n:u8,p:H,w:X2,r:&'a mut H} struct X2{w:X}";
     var table: Table = .{ .after = decl };
     for ([_][]const u8{
         "fn f(r:R<u8,!>)->u8{match r{R::Ok(x)=>x}}",
@@ -269,7 +269,26 @@ test "rust.body an empty payload needs no arm unless the value is behind a point
         "fn f(r:R<u8,(u8,!)>)->u8{match r{R::Ok(x)=>x}}",
         "fn f(r:(R<u8,!>,u8))->u8{match r.0{R::Ok(x)=>x}}",
         "fn g()->R<u8,!>{loop{}} fn f()->u8{match g(){R::Ok(x)=>x}}",
+        // Beside parts that are tested too, at any depth.
+        "fn f(r:R<R<bool,V>,R<V,bool>>)->u8{match r{R::Ok(R::Ok(true))=>1,R::Ok(R::Ok(false))=>2,R::Err(R::Err(_))=>3}}",
+        "fn f(r:(R<bool,!>,bool))->u8{match r{(R::Ok(true),_)=>1,(R::Ok(_),true)=>2,(_,false)=>3}}",
+        "fn f(r:(bool,V))->u8{match r{(true,_)=>1}}",
+        "fn f(r:&(R<bool,!>,bool))->u8{match r{(R::Ok(_),true)=>1,(R::Err(_),true)=>2,(_,false)=>3}}",
+        // A part of a union that is only named, not looked at, is no read.
+        "fn f(r:U)->u8{let U{a:_}=r;1}",
+        "fn f(r:W)->u8{unsafe{match r{W{n:1}=>1,W{n}=>n}}}",
+        "fn f(r:W)->u8{unsafe{match r{W{n:0..=255}=>1}}}",
+        "fn f(r:W){r.n=1;r.w.w.p.x=1;(r.p.x,r.n)=(1,2);}",
     }) |source| table.row(source, null);
+    for ([_][]const u8{
+        "fn f(r:W)->u8{let W{n}=r;n}",
+        "fn f(r:W)->u8{match r{W{n:1}=>1,_=>2}}",
+        "fn f(W{n}:W)->u8{n}",
+        "fn f(r:W){let W{p:H{..}}=r;}",
+        "fn f(r:W){r.r.x=1;}",
+    }) |source| table.row(source, .needs_unsafe);
+    table.row("fn f(r:W)->u8{unsafe{let W{n,..}=r;n}}", .other);
+    table.row("fn f(r:W)->u8{unsafe{let W{n,p}=r;n}}", .other);
     for ([_][]const u8{
         "fn f(r:&R<u8,!>)->u8{match r{R::Ok(x)=>1}}",
         "fn f(r:&R<u8,!>)->u8{match *r{R::Ok(x)=>1}}",
@@ -278,6 +297,13 @@ test "rust.body an empty payload needs no arm unless the value is behind a point
         "fn f<E>(r:R<u8,E>)->u8{match r{R::Ok(x)=>x}}",
         "fn f(r:R<u8,m::P>)->u8{match r{R::Ok(x)=>x}}",
         "fn f(r:U)->u8{unsafe{match r.a{R::Ok(x)=>1}}}",
+        "fn f(r:R<R<bool,V>,R<V,bool>>)->u8{match r{R::Ok(R::Ok(true))=>1,R::Err(R::Err(_))=>3}}",
+        "fn f(r:&(R<bool,!>,bool))->u8{match r{(R::Ok(_),true)=>1,(_,false)=>3}}",
+        "fn f(r:(&R<bool,!>,bool))->u8{match r{(&R::Ok(_),true)=>1,(_,false)=>3}}",
+        "fn f(r:(&R<bool,!>,bool))->u8{match r{(R::Ok(_),true)=>1,(_,false)=>3}}",
+        "fn f(r:&(bool,V))->u8{match r{(true,_)=>1}}",
+        "fn f(r:U)->u8{unsafe{match r{U{a:R::Ok(1)}=>1,U{a:R::Ok(_)}=>2}}}",
+        "fn f(r:W)->u8{unsafe{match r{W{n:1}=>1}}}",
     }) |source| table.row(source, .non_exhaustive);
     try table.end();
 }
@@ -756,6 +782,9 @@ test "rust.body coerce arms, operands and tuple parts to the type that is wanted
         // An associated type is known by its value, in a parameter and in an argument.
         .{ "fn f(x:&<u8 as I>::X)->u8{x.x}", null },
         .{ "fn f(x:&'static mut u8){two(1u16,(x,1))}", null },
+        // The bounds of an associated type say what is behind it.
+        .{ "fn f<M:G>(x:M::P<H<u8>>)->u8{x.x} trait G{type P<T>:D<Target=T>;}", null },
+        .{ "fn f<M:G>(x:&M::P)->u8{x.x} trait G{type P;}", .no_field },
     };
     var table: Table = .{ .after = defs };
     inline for (cases) |case| table.row(case[0], case[1]);
@@ -852,8 +881,26 @@ test "rust.body a trait gives str its operators" {
         .{ "fn f(a:&&str,b:&str)->bool{**a!=*b}", null },
         .{ "fn f(a:&str)->bool{*a==1u8}", .unsatisfied_bound },
         .{ "fn f(a:&str,b:&str)->bool{*a<*b}", .unsatisfied_bound },
+        // `!` has impls too; only `&&` and `||` take an operand that ends the function.
+        .{ "fn f(a:&N,b:&N)->bool{a.0==b.0} struct N(!); impl Eq for !{fn eq(&self,r:&!)->bool{*self}}", null },
+        .{ "fn f(a:&N,b:&N)->bool{a.0==b.0} struct N(!);", .unsatisfied_bound },
+        .{ "fn f(a:bool)->bool{(return a) && (a || return a)}", null },
+        .{ "fn f(a:u8)->bool{(return true) && a}", .mismatched_types },
     }) |case| table.row(case[0], case[1]);
     try table.end();
+}
+
+test "rust.items `impl Trait` in the bounds of a parameter declares another one" {
+    const base = "#[lang=\"sized\"]trait Sized{} trait A{} impl A for u8{} trait It{type T;fn n(&self)->Self::T;} struct O<X>(X);impl<X> It for O<X>{type T=X;fn n(&self)->X{loop{}}} trait From<X>{fn from(x:X)->Self;} #[lang=\"fn_once\"]#[rustc_paren_sugar] trait FnOnce<A>{type Output;} ";
+    var t: Table = .{ .after = base };
+    t.row("fn f(){g(O(1u8));h::<_,u8>(O(1u8),2);}fn g<I:It<T=impl A>>(i:I){}fn h<I:It<T=impl A>,J>(i:I,j:J){}", null);
+    t.row("fn f(){g(O(true));}fn g<I:It<T=impl A>>(i:I){}", true);
+    t.row("fn f<I:It<T=impl It<T=impl A>>>(i:I){i.n().n();}", null);
+    t.row("fn f()->S{S::from(O(1u8))}struct S;impl<I:It<T=impl A>> From<I> for S{fn from(i:I)->S{S}}", null);
+    t.items("fn f<I>(i:I)where I:It<T=impl A>{}", "E0562");
+    t.items("struct S<I:It<T=impl A>>(I);", "E0562");
+    t.items("fn f<I:FnOnce(impl A)>(i:I){}", "E0562");
+    try t.end();
 }
 
 test "rust.items impls are apart only when a condition fails" {
@@ -1215,6 +1262,31 @@ test "rust.body an operator's operand takes what the only impl for the other one
     t.row("fn f(o:[i32;2])->bool{[1u8,2]==o}", true);
     t.row("fn f(m:&M<u8>,k:&u8)->u8{m[k]}", null);
     t.row("fn f(m:&M<u8>,k:u8)->u8{m[k]}", true);
+    try t.end();
+}
+
+// Every row was run through rustc.
+test "rust.body the value of an alias meets its bounds by the alias's own clauses" {
+    const lib = " #[lang=\"sized\"] trait Z{} #[lang=\"fn_once\"] #[rustc_paren_sugar] trait FnOnce<A>{#[lang=\"fn_once_output\"] type Output;} #[lang=\"tuple_trait\"] trait Tu{}" ++
+        " trait D{} impl D for u8{} trait I{type Item;} struct N<T>(T); impl<T> I for N<T>{type Item=T;} struct S<T:D>(T); fn g<T:D>(){} trait Q<A>{} impl Q<u8> for u8{}";
+    var t: Table = .{ .before = "#[rustc_builtin_macro(define_opaque)] macro define_opaque($t:tt){} ", .after = lib };
+    t.row("#[define_opaque(L)] fn f<T:D>(t:T)->L<T>{t} type L<T>=impl D;", true);
+    t.row("#[define_opaque(L)] fn f<T:D>(t:T)->L<T>{t} type L<T:D>=impl D;", null);
+    t.row("#[define_opaque(L)] fn f<A:D,B>(a:A,b:B)->L<B,A>{a} type L<X,Y:D>=impl D;", null);
+    t.row("#[define_opaque(L)] fn f<A:D,B:D>(a:A,b:B)->L<B,A>{a} type L<X:D,Y>=impl D;", true);
+    t.row("#[define_opaque(L)] fn f<T:D>(t:T)->L<T>{t} type L<T>=impl Z;", null);
+    t.row("#[define_opaque(L)] fn f<T:D>(t:T)->L<T>{S(t)} type L<T>=impl Z;", true);
+    t.row("#[define_opaque(L)] fn f<T:D>(t:T)->L<T>{S(t)} type L<T:D>=impl Z;", null);
+    // A closure and a function item run under clauses of their own.
+    t.row("#[define_opaque(L)] fn f<T:D>(t:T)->L<T>{||()} type L<T>=impl FnOnce();", true);
+    t.row("#[define_opaque(L)] fn f<T:D>(t:T)->L<T>{||()} type L<T:D>=impl FnOnce();", null);
+    t.row("#[define_opaque(L)] fn f<T:D>(t:T)->L<T>{g::<T>} type L<T>=impl FnOnce();", true);
+    t.row("#[define_opaque(L)] fn f<T>(t:T)->L<T> where u8:D{||()} type L<T>=impl FnOnce();", null);
+    t.row("trait W{#[define_opaque(L)] fn f(self)->L<Self> where Self:Z{||()}} type L<T>=impl FnOnce();", true);
+    // A type inside another has its value there as well.
+    t.row("#[define_opaque(L)] fn f<T:D>(t:T)->L<T>{N(t)} type L<T>=impl I<Item=impl D>;", true);
+    t.row("#[define_opaque(L)] fn f<T:D>(t:T)->L<T>{N(t)} type L<T>=impl I<Item=impl Z>;", null);
+    t.row("#[define_opaque(K,L)] fn f()->(L,K){(1u8,1u8)} type L=impl Q<K>; type K=impl D;", null);
     try t.end();
 }
 
@@ -1595,6 +1667,15 @@ test "rust.body what a value's own parts say comes before what a bound in scope 
     through.row("fn f()->V<[u16;4]>{let v=V(loop{}); r(&v); v}", true);
     through.row("fn f(){let v=V(1u8); r(&v);}", .type_annotations_needed);
     try through.end();
+    // Only a pattern that must match every value says that an unknown type is an array.
+    var sliced: Table = .{ .after = base ++ "fn mk<T>()->T{loop{}} trait S<const N:usize,X>{const D:Self;} impl<const N:usize,X> S<N,X> for (){const D:()=();} " };
+    sliced.row("fn f()->u8{let [a,b]=mk();let c:u8=a;b}", null);
+    sliced.row("fn f()->u8{let ([a,_],n)=(mk(),1u8);a}", null);
+    sliced.row("fn f(){let [a]=mk();let c:u8=a;let d:[bool;1]=[a];}", true);
+    sliced.row("fn f(){let _:()=S::<3,u8>::D;}", null);
+    sliced.row("fn f(){let _:()=S::<3>::D;}", true);
+    sliced.row("fn f(){let _=<()>::D::<u8>;}", true);
+    try sliced.end();
     // A generated table: each part of the search asks only the arms that can match there.
     var text: std.ArrayList(u8) = .empty;
     defer text.deinit(std.testing.allocator);

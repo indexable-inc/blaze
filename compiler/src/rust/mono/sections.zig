@@ -5,6 +5,7 @@ const std = @import("std");
 const ids = @import("../ids.zig");
 const ssa = @import("../../ir/ssa/mod.zig");
 const data = @import("../items/data.zig");
+const Place = @import("../names/defs.zig").Place;
 const constants = @import("../code/constants.zig");
 const Coverage = @import("mod.zig").Coverage;
 const S = []const u8;
@@ -163,6 +164,7 @@ pub const Sections = struct {
         while (n != 0) {
             n -= 1;
             const crate = queue.q.db.crates[n];
+            const from = kept.items.len;
             for (crate.rows.items(.kind), 0..) |kind, i| {
                 if (kind != .static) continue;
                 const d = try Def.init(crate.options.id, @intCast(i));
@@ -170,7 +172,11 @@ pub const Sections = struct {
                 if (section == null and !data.hasAttribute(queue.q, d, "used")) continue;
                 if (queue.q.node(d) != .item_static or queue.q.node(d).item_static.value == .none) continue;
                 try kept.append(a, d);
-                const text = queue.q.text(section orelse continue);
+            }
+            // The rows of what a body holds come after those of its module.
+            std.mem.sort(Def, kept.items[from..], crate.rows.items(.place), earlier);
+            for (kept.items[from..]) |d| {
+                const text = queue.q.text(crate.metadata.items[d.index].link_section orelse continue);
                 // `bind` names the fault.
                 const spec = parse(.of(queue.out.target orelse continue), text) catch continue;
                 switch (spec) {
@@ -199,6 +205,11 @@ pub const Sections = struct {
             queue.placed(1) catch |err| try failedSince(queue, coverage, prior, d, err);
         }
         for (self.starts) |s| _ = self.functions(queue, s.def) catch |err| try failed(queue, coverage, s.def, err);
+    }
+
+    fn earlier(places: []const Place, x: Def, y: Def) bool {
+        const p, const q = .{ places[x.index], places[y.index] };
+        return if (p.buffer != q.buffer) @backingInt(p.buffer) < @backingInt(q.buffer) else @backingInt(p.node) < @backingInt(q.node);
     }
 
     fn failed(queue: anytype, coverage: ?*Coverage, d: Def, err: anyerror) !void {

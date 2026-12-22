@@ -28,9 +28,18 @@ pub const Goal = struct {
 
 pub fn environment(c: anytype) !T {
     if (comptime @hasField(@TypeOf(c.*), "env")) if (c.env) |saved| return saved;
+    const result = try clauses(c, c.b.owner);
+    if (comptime @hasField(@TypeOf(c.*), "env")) {
+        c.env = result;
+    }
+    return result;
+}
+
+/// What the text of `of` may assume, in its own parameters.
+pub fn clauses(c: anytype, of: Def) !T {
     var list: std.ArrayList(ty.Arg) = .empty;
     defer list.deinit(c.a);
-    var d = c.b.owner;
+    var d = of;
     for (0..64) |_| {
         for (try c.q.predicates(d)) |pred| {
             if (outlives.is(c.ts, pred)) {
@@ -63,11 +72,7 @@ pub fn environment(c: anytype) !T {
         }
     } else return error.PredicateParentDepth;
     try staticSupers(c, &list);
-    const result = try c.ts.list(list.items);
-    if (comptime @hasField(@TypeOf(c.*), "env")) {
-        c.env = result;
-    }
-    return result;
+    return c.ts.list(list.items);
 }
 
 /// `T: Tr` also says `T: 'static` when `Tr` or a supertrait does.
