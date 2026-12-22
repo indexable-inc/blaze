@@ -500,7 +500,8 @@ const Tally = struct {
 };
 
 /// How many errors of rustc's each of our reasons stands for, by verdict.
-const Clusters = std.EnumArray(Verdict, std.StringArrayHashMapUnmanaged(usize));
+/// The places of each pair of rustc's code and our reason.
+const Clusters = std.EnumArray(Verdict, std.StringArrayHashMapUnmanaged(std.ArrayList(S)));
 
 /// A row per error of rustc's. Ok is refused, for whatever reason: only an accepted error is a lie.
 fn record(a: A, table: *ledger.Table, tallies: *std.AutoArrayHashMapUnmanaged(u16, Tally), case: Case, faults: []const Fault, clusters: *Clusters) !void {
@@ -536,7 +537,8 @@ fn record(a: A, table: *ledger.Table, tallies: *std.AutoArrayHashMapUnmanaged(u1
                 const f = answer.because.?;
                 const text = try std.fmt.allocPrint(a, "{s}: {s}", .{ name, f.reason });
                 const e = try clusters.getPtr(answer.verdict).getOrPut(a, text);
-                e.value_ptr.* = if (e.found_existing) e.value_ptr.* + 1 else 1;
+                if (!e.found_existing) e.value_ptr.* = .empty;
+                try e.value_ptr.append(a, try std.fmt.allocPrint(a, "{s}:{d} ({d}) {s}", .{ case.name, want.line, f.line, want.text }));
             },
             .accepted => row.reason = try std.fmt.allocPrint(a, "accepts {s}", .{name}),
             .gap => {
@@ -551,7 +553,8 @@ fn record(a: A, table: *ledger.Table, tallies: *std.AutoArrayHashMapUnmanaged(u1
     }
 }
 
-/// `opts.failures` adds the gaps to the accepted errors, and every fault when it is one case.
+/// `opts.failures` adds the gaps to the accepted errors, the cases of each cluster (our line in parentheses), and
+/// every fault when it is one case.
 pub fn run(a: A, io: Io, roots: []const S, opts: ladder.Options, output: ?S, w: *Io.Writer) !u8 {
     if (opts.all_files or opts.oracle or opts.unlocked or opts.names_root != null) return error.UnknownFlag;
     const start = now();
@@ -588,17 +591,20 @@ pub fn run(a: A, io: Io, roots: []const S, opts: ladder.Options, output: ?S, w: 
     }) |x| {
         const Count = struct {
             text: S,
-            n: usize,
+            places: []const S,
             fn before(_: void, l: @This(), r: @This()) bool {
-                return if (l.n != r.n) l.n > r.n else std.mem.lessThan(u8, l.text, r.text);
+                return if (l.places.len != r.places.len) l.places.len > r.places.len else std.mem.lessThan(u8, l.text, r.text);
             }
         };
         const found = clusters.getPtr(x[0]);
         const counts = try a.alloc(Count, found.count());
-        for (counts, found.keys(), found.values()) |*c, text, n| c.* = .{ .text = text, .n = n };
+        for (counts, found.keys(), found.values()) |*c, text, places| c.* = .{ .text = text, .places = places.items };
         std.mem.sortUnstable(Count, counts, {}, Count.before);
         try w.print("{s}\n", .{x[1]});
-        for (counts[0..@min(opts.top, counts.len)]) |c| try w.print("  {d} {s}\n", .{ c.n, c.text });
+        for (counts[0..@min(opts.top, counts.len)]) |c| {
+            try w.print("  {d} {s}\n", .{ c.places.len, c.text });
+            if (opts.failures) for (c.places) |place| try w.print("    {s}\n", .{place});
+        }
     }
     for (table.getPtr(.corpus).values()) |*root| {
         try root.rows.settle(a);
