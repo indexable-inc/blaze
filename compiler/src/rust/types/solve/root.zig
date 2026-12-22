@@ -326,7 +326,9 @@ pub fn Solver(comptime Q: type) type {
             if (r) |answer| return answer;
             if (neg) return no(g);
             if (try builtin.evaluate(s, g)) |answer| return answer;
-            return if (g.isLocal()) ambiguous else no(g);
+            // Every impl and builtin rule refused the goal as it stands. What inference
+            // still learns only narrows it, unless the self type itself is open.
+            return if (openSelf(ts, t)) ambiguous else no(g);
         }
         /// Commits the rewritten term only when every nested alias resolves.
         pub fn normalize(s: *Self, t: *Term) anyerror!Result {
@@ -415,6 +417,12 @@ pub fn Solver(comptime Q: type) type {
                 .overflow => return error.SolverOverflow,
             };
             return chosen;
+        }
+        fn openSelf(ts: ty.Types, t: Term) bool {
+            return switch (ts.tag(t)) {
+                .infer, .alias => true,
+                else => false,
+            };
         }
         fn choose(s: *Self, tr: Def, args: Term, neg: bool, constness: ty.Constness, out: *?Instance) anyerror!?Result {
             const self = s.ts.items(args)[0].term();
