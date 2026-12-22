@@ -1596,6 +1596,15 @@ test "rust.flow a projection in a field says what its trait and its value need" 
     });
 }
 
+test "rust.flow a closure hands on what a projection with lifetimes in it owes" {
+    const more = " trait V<'a>:S{type O:'a;} fn sa<'a,T:'a>(_:&'a i32,_:T){} fn once<T,F:FnOnce(T)>(t:T,f:F){f(t)} fn see<T,F:for<'x> FnOnce(&'x T)->&'x i32>(_:&T,_:F){} trait Rd{fn rd(&self)->&i32;}";
+    try sources(false, [_]struct { []const u8, u16 }{
+        .{ "fn f<'d,T:V<'d>>(m:T::O,e:&'d i32){once(m,|n|sa::<'d,T::O>(e,n))}" ++ more, 0 },
+        .{ "fn f<'d,'e,T:V<'d>>(m:T::O,e:&'e i32){once(m,|n|sa::<'e,T::O>(e,n))}" ++ more, 1 },
+        .{ "fn f<'d,T:V<'d>>(m:&T::O) where T::O:Rd{see(m,|n|n.rd())}" ++ more, 0 },
+    });
+}
+
 test "rust.flow a nested type costs one proof for each level" {
     const m = " struct L<'a>(&'a i32); struct Cn<X,Y>(X,Y); trait It{type I;} impl<'a> It for L<'a>{type I=&'a i32;} impl<X:It,Y:It<I=X::I>> It for Cn<X,Y>{type I=X::I;} fn nx<T:It>(t:T)->T::I{loop{}}";
     const deep = comptime blk: {
