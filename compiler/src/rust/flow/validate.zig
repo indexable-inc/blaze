@@ -225,7 +225,7 @@ fn terminator(b: *const g.Body, t: g.Terminator, cleanup: bool) !void {
                     try operand(b, x.found);
                 },
                 .invalid_enum => |op| try operand(b, op),
-                .overflow, .overflow_neg, .div_by_zero, .rem_by_zero, .null_pointer, .resumed_after_return, .resumed_after_panic, .resumed_after_drop => {},
+                .overflow, .overflow_neg, .div_by_zero, .rem_by_zero, .null_pointer, .resumed => {},
             }
         },
         .yield => |y| {

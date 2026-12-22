@@ -414,7 +414,7 @@ test "rust.ext_safe the layout proves plain data and zero bytes" {
         // Zero bytes.
         .{ src ++ "struct H { a: bool, b: u64, c: *const H, d: (char, u8) } impl Zero for H {} fn f(h: H) { zero(h) }", null },
         .{ src ++ "struct H<T> { a: T, b: u8 } impl<T: Zero> Zero for H<T> {}", null },
-        .{ src ++ "enum E { A = 1, B(u8) = 0 } impl Zero for E {}", null },
+        .{ src ++ "#[repr(u8)] enum E { A = 1, B(u8) = 0 } impl Zero for E {}", null },
         .{ src ++ "enum E<'a> { None, Some(&'a u8) } impl<'a> Zero for E<'a> {}", null },
         .{ src ++ "enum E { A, B(bool) } impl Zero for E {}", null },
         .{ src ++ "struct H<'a> { a: &'a u8 } impl<'a> Zero for H<'a> {}", "field_is_not_zeroable" },

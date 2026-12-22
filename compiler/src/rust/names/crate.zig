@@ -152,6 +152,10 @@ pub const Crate = struct {
     pub fn empty(a: A, symbols: *Symbols) !Crate {
         return .{ .a = a, .scratch = undefined, .work = a, .files = undefined, .options = .{ .symbols = symbols, .file = "", .name = "", .id = @fromBackingInt(0), .read = unread, .edition = .rust2015 }, .symbols = symbols, .table = undefined };
     }
+    /// The crate's own module. An empty crate has none.
+    pub fn rootModule(c: *const Crate) ?Def {
+        return if (c.rows.len == 0) null else c.table.root;
+    }
     fn unread(_: A, _: Str) anyerror!Str {
         return error.NoSource;
     }

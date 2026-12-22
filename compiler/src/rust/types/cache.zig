@@ -12,18 +12,19 @@ const Def = @import("../ids.zig").Def;
 const A = std.mem.Allocator;
 const parking = std.Io.Threaded.global_single_threaded.io();
 
-pub const Topic = enum { generics, identity, param, predicates, superPredicates, itemBounds, typeOf, signature, callable, coroutine, held, revealed, adt, trait, impl, closures, scalar, unsizedTail, inert, objectSafe, checked, graph, graphInConst };
+pub const Topic = enum { generics, identity, param, predicates, superPredicates, itemBounds, typeOf, signature, callable, coroutine, suspended, revealed, adt, trait, impl, closures, scalar, unsizedTail, inert, objectSafe, checked, graph, graphInConst };
 /// What the table holds for each topic.
 pub fn Answer(comptime topic: Topic) type {
     return switch (topic) {
         .generics => query.Generics,
-        .identity, .held => ty.List,
+        .identity => ty.List,
         .param => ty.Term,
         .predicates, .superPredicates, .itemBounds => []const ty.Pred,
         .typeOf, .revealed => ty.Ty,
         .signature => query.Signature,
         .callable => query.Callable,
         .coroutine => query.Coroutine,
+        .suspended => []const query.Held,
         .adt => query.Adt,
         .trait => query.Trait,
         .impl => query.Impl,
@@ -198,7 +199,9 @@ pub fn ask(q: anytype, d: Def, comptime topic: Topic, comptime compute: anytype)
                 return view;
             },
             reported, cycle => {
-                if (q.db.base == null and q.stack.items.len != 0) try q.hear(refusal(slot));
+                const list = refusal(slot);
+                if (q.db.base == null and q.stack.items.len != 0) try q.hear(list);
+                q.why = if (list.len != 0) list[0] else null;
                 return if (owner == cycle) error.Cycle else error.Reported;
             },
             vacant => {
@@ -207,18 +210,20 @@ pub fn ask(q: anytype, d: Def, comptime topic: Topic, comptime compute: anytype)
                 errdefer publish(state, result);
                 const outer = q.begin();
                 defer q.heard = outer;
+                q.why = null;
                 try q.stack.append(q.a, step);
                 defer _ = q.stack.pop();
                 const value = compute(q, d) catch |err| {
                     if (err == error.OutOfMemory) return err;
-                    if (q.db.base == null) {
-                        const list = try q.a.create([]const Fault);
-                        list.* = try q.said();
-                        slot.view.* = @ptrCast(list);
-                    }
+                    const list = try q.a.create([]const Fault);
+                    // A program reports a fault when it meets it, so only the cause is kept.
+                    list.* = if (q.db.base == null) try q.said() else if (q.why) |f| try q.a.dupe(Fault, &.{f}) else &.{};
+                    slot.view.* = @ptrCast(list);
                     result = if (err == error.Cycle) cycle else reported;
                     return err;
                 };
+                // A failure that the computation dealt with explains nothing later.
+                q.why = null;
                 const list = try q.said();
                 const view: *T = if (list.len == 0) try q.a.create(T) else with: {
                     const pair = try q.a.create(Noisy(T));
@@ -264,11 +269,11 @@ fn below(q: anytype, base: anytype, d: Def, comptime topic: Topic, comptime comp
                 return view;
             },
             reported => {
-                try q.tell(refusal(slot));
+                try q.refuse(refusal(slot));
                 return error.Reported;
             },
             cycle => {
-                try q.tell(refusal(slot));
+                try q.refuse(refusal(slot));
                 return error.Cycle;
             },
             else => {},
@@ -276,7 +281,7 @@ fn below(q: anytype, base: anytype, d: Def, comptime topic: Topic, comptime comp
         const w = try q.reader();
         // An answer that is not remembered is only known to who computed it.
         if (asked) |answer| {
-            try q.tell(w.trail.items);
+            if (answer) |_| try q.tell(w.trail.items) else |_| try q.refuse(w.trail.items);
             return answer;
         }
         w.current = d.owner();

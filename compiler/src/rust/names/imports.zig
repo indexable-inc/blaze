@@ -466,6 +466,9 @@ pub const Table = struct {
         const path = if (self_leaf) u.path[0 .. u.path.len - 1] else u.path;
         const name = u.alias orelse path[path.len - 1];
         var failure: ?defs.Code = null;
+        // One namespace that may be exported is enough. The others are imported as widely as they are seen.
+        var narrow = false;
+        var exported = false;
         for (spaces) |ns| {
             if ((u.glob or self_leaf) and ns != .types) break;
             const a: Answer = if (ns == .macros and u.textual != null) .{ .binding = u.textual } else try t.search(.{ .scope = u.scope, .anchor = u.root, .ns = ns, .path = path, .global = u.global, .use = id });
@@ -483,13 +486,14 @@ pub const Table = struct {
                         imported_binding = .{ .def = b.def, .primitive = b.primitive, .vis = u.vis };
                         if (!t.wider(b.vis, u.vis)) {
                             imported_binding.?.vis = b.vis;
-                            p.problem = .private;
-                        }
+                            narrow = true;
+                        } else exported = true;
                     }
                 }
             }
             if (!u.glob) try t.offer(.{ .scope = u.scope, .name = name, .ns = ns }, id, imported_binding);
         }
+        if (narrow and !exported) p.problem = .private;
         if (p.resolved == null) p.problem = failure orelse .unresolved_import;
         if (u.glob and p.resolved != p.source) {
             if (p.source) |old| {
@@ -638,6 +642,21 @@ test "rust.names imports wake late aliases, retract shadowed globs and preserve 
     try testing.expectEqual(y, consumer.resolve(dep, .values, &.{ alias, item }, true).?.res.def);
     consumer.prelude = root;
     try testing.expectEqual(x, consumer.resolve(dep, .types, &.{item}, false).?.res.def);
+    // A private item beside a public one of the same name does not stop the export of the public one.
+    const both = try sym(s, "both");
+    const out = try sym(s, "out");
+    const narrow = try sym(s, "narrow");
+    try consumer.define(dep, .types, both, x, .{ .restricted = dep });
+    try consumer.define(dep, .values, both, y, .public);
+    try consumer.define(dep, .values, secret, y, .{ .restricted = dep });
+    for ([_]Symbol{ both, secret }, [_]Symbol{ out, narrow }, 10..) |from, to, node| {
+        try consumer.add(.{ .scope = dep, .root = dep, .path = try a.dupe(Symbol, &.{from}), .alias = to, .vis = .public, .place = .{ .buffer = at.buffer, .node = @fromBackingInt(@as(u32, @intCast(node))) }, .token = @fromBackingInt(0) });
+    }
+    try consumer.solve();
+    try testing.expectEqual(null, consumer.uses.items[0].problem);
+    try testing.expectEqual(defs.Code.private, consumer.uses.items[1].problem.?);
+    try testing.expectEqual(dep, consumer.winner(.{ .scope = dep, .ns = .types, .name = out }).?.vis.restricted);
+    try testing.expectEqual(.public, consumer.winner(.{ .scope = dep, .ns = .values, .name = out }).?.vis);
     // An import may begin in the prelude too.
     const own = try sym(s, "own");
     try consumer.add(.{ .scope = dep, .root = dep, .path = &.{item}, .alias = own, .vis = .public, .place = at, .token = @fromBackingInt(0) });

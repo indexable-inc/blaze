@@ -911,10 +911,26 @@ pub fn Solver(comptime Q: type) type {
         fn valued(s: *Self, alias: @FieldType(ty.Kind, "alias"), value: Term) !Term {
             return s.ts.make(.{ .is_projection = .{ .regions = 0, .def = alias.def, .args = alias.args, .term = .of(.ty, value) } });
         }
+        /// What a function item returns, as far as it is known: `str::parse` gives `Result<?F, <?F as FromStr>::Err>`,
+        /// whose first part says what the second waits for.
+        fn returned(s: *Self, p: @FieldType(ty.Kind, "is_projection"), goals: *std.ArrayList(Term)) anyerror!?Expansion {
+            const self = s.ts.items(p.args)[0];
+            if (p.term.sort != .ty or self.sort != .ty or s.ts.tag(self.term()) != .fn_def or s.q.langOf(p.def) != .fn_once_output) return null;
+            const f = s.ts.get(self.term()).fn_def;
+            const sig = s.ts.get(try s.asCompared(try fold.subst(s.ts, (try s.q.signature(f.def)).sig, f.args))).sig;
+            const terms = s.ts.items(sig.tys);
+            const value = terms[terms.len - 1].term();
+            // A lifetime of the arguments has no name outside the call.
+            if (s.ts.flags(value).has_region or s.ts.flags(p.term.term()).has_region) return null;
+            const callable = s.q.parent(p.def) orelse return error.MissingProjectionParent;
+            try goals.append(s.table.a, try s.ts.make(.{ .is_trait = .{ .trait = callable, .args = p.args, .regions = p.regions, .constness = .not, .polarity = .positive } }));
+            return .{ .value = value, .expected = p.term.term() };
+        }
         fn expandOnly(s: *Self, written: Term, goals: *std.ArrayList(Term)) anyerror!?Expansion {
             const ts = s.ts;
             var g = written;
             var kind = ts.get(g);
+            if (kind == .is_projection) if (try s.returned(kind.is_projection, goals)) |found| return found;
             const tr = switch (kind) {
                 .is_trait => |p| if (p.regions == 0 and p.polarity == .positive and p.constness == .not) p.trait else return null,
                 .is_projection => |p| if (p.regions == 0 and p.term.sort == .ty) s.q.parent(p.def) orelse return error.MissingProjectionParent else return null,

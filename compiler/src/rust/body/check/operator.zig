@@ -481,18 +481,18 @@ fn missing(c: anytype, e: E, last: T, hidden: ?T) !T {
     return if (hidden) |t| c.fault(e, .private, t, .err) else c.fault(e, .no_field, last, .err);
 }
 
-/// Whether dereferencing `from` arrives at what the shared reference `to` points at.
+/// Whether dereferencing `from` arrives at what the reference `to` points at.
 pub fn reaches(c: anytype, from: T, to: T) anyerror!bool {
     const dest = c.ts.get(to);
-    if (dest != .ref or dest.ref.mutability == .mut or c.ts.tag(from) != .ref) return false;
+    if (dest != .ref or c.ts.tag(from) != .ref) return false;
     const target = c.table.shallow(dest.ref.ty);
     if (c.ts.tag(target) == .infer) return false;
     var s = solver.Solver(@TypeOf(c.q)).init(c.q, &c.table, c.cache, try calls.environment(c));
     var base = from;
     for (0..64) |_| {
         base = switch (c.ts.get(base)) {
-            .ref => |r| c.table.shallow(r.ty),
-            .adt, .param, .dynamic => try deref(c, &s, base) orelse return false,
+            .ref => |r| if (dest.ref.mutability == .mut and r.mutability != .mut) return false else c.table.shallow(r.ty),
+            .adt, .param, .dynamic, .alias => try deref(c, &s, base) orelse return false,
             else => return false,
         };
         if (c.ts.tag(base) == .infer) return false;
@@ -512,7 +512,7 @@ pub fn coerceReference(c: anytype, e: E, from: T, to: T) anyerror!T {
                 base = c.table.shallow(r.ty);
                 try c.adjust(e, .{ .deref = null }, base);
             },
-            .adt, .param, .dynamic => {
+            .adt, .param, .dynamic, .alias => {
                 const next = try deref(c, &s, base) orelse break;
                 try step(c, e, e, base, next, dest.mutability);
                 base = next;

@@ -390,6 +390,9 @@ pub const LangItem = enum {
     panic_const_shl_overflow,
     panic_const_div_by_zero,
     panic_const_rem_by_zero,
+    panic_const_async_fn_resumed,
+    panic_const_async_fn_resumed_panic,
+    panic_const_gen_fn_none_panic,
     panic_cannot_unwind,
     panic_in_cleanup,
     panic_location,
@@ -423,4 +426,13 @@ pub const Answer = union(enum) {
     open,
     cycle,
     fault: @import("../state.zig").Reason,
+};
+
+/// What a coroutine can hold while it is suspended, or why its graph could not be made.
+pub const Held = struct {
+    def: ids.Def,
+    types: union(enum) { known: ty.List, refused: struct { state: @import("../state.zig").State, reason: []const u8 } },
+    pub fn before(_: void, l: Held, r: Held) bool {
+        return l.def.raw() < r.def.raw();
+    }
 };

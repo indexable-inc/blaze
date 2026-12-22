@@ -70,7 +70,7 @@ pub fn compute(q: *Worker, d: Def, in_const: bool) query.Error!query.Stored {
         if (made != .family) final = q.cycles == cycles;
     } else |err| {
         if (err == error.OutOfMemory) return error.OutOfMemory;
-        out.* = .{ .refused = .{ .err = err, .cause = q.since(mark) } };
+        out.* = .{ .refused = .{ .err = err, .cause = q.since(mark), .why = q.why } };
         final = q.cycles == cycles and err != error.Cycle;
     }
     return .{ .kind = .graph, .body = out, .final = final };
