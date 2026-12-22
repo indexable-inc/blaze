@@ -87,12 +87,27 @@ pub const Shared = struct {
         s.a.destroy(e);
     }
 
+    /// How long a lane waited for others. The lane writes it.
+    pub const Wait = extern struct {
+        on: u32 = 0,
+        from: u64 = 0,
+        ns: u64 = 0,
+
+        fn begin(w: *Wait) void {
+            w.from = now();
+            @atomicStore(u32, &w.on, 1, .release);
+        }
+        fn end(w: *Wait) void {
+            w.ns += now() - w.from;
+            @atomicStore(u32, &w.on, 0, .release);
+        }
+    };
+
     /// What one lane uses. Another lane may be building a crate that it needs.
     pub const Held = struct {
         shared: *Shared,
         entries: std.ArrayList(*Entry) = .empty,
-        /// Not 0 while this lane waits for another.
-        waits: ?*u32 = null,
+        wait: ?*Wait = null,
         common: ?*Common = null,
 
         pub fn release(h: *Held) void {
@@ -192,8 +207,8 @@ pub const Shared = struct {
                 return e;
             }
             // It may fail for the lane that builds it, and is then ours.
-            if (held.waits) |w| @atomicStore(u32, w, 1, .release);
-            defer if (held.waits) |w| @atomicStore(u32, w, 0, .release);
+            if (held.wait) |w| w.begin();
+            defer if (held.wait) |w| w.end();
             s.done.waitUncancelable(s.io, &s.lock);
         }
         s.trim();
