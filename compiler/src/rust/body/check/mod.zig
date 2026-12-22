@@ -545,7 +545,13 @@ pub fn Context(comptime Q: type) type {
                 .cast => |x| {
                     const target = try c.written(x.ty, .{ .expr = e });
                     if (coerces(c.ts.get(try calls.known(c, target)))) {
-                        return castInto(c, x.value, try c.hinted(x.value, target), target);
+                        const source = try c.hinted(x.value, target);
+                        // `b as Box<_>` can be the `Box<dyn Tr>` that a later use asks for.
+                        if (c.ts.flags(try c.table.resolve(target)).has_infer) {
+                            try c.late_casts.append(c.a, .{ .value = x.value, .source = source, .target = target });
+                            return target;
+                        }
+                        return castInto(c, x.value, source, target);
                     }
                     const source = try c.expr(x.value, null);
                     const left = c.ts.get(c.table.shallow(source));
