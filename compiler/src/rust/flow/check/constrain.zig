@@ -1215,7 +1215,7 @@ pub fn Constraints(comptime Q: type) type {
             defer s.table.rollback(snap);
             var solver = Solver.init(s.q, &s.table, s.cache, s.erased_env);
             solver.ts = s.ts;
-            const inst = solver.selectImpl(tr, try s.erase(args)) catch |err| switch (err) {
+            const inst = solver.selection(tr, try s.erase(args), .ignored) catch |err| switch (err) {
                 error.OutOfMemory, error.Reported => return err,
                 // Lifetimes may decide between two impls.
                 else => {
@@ -1331,7 +1331,7 @@ pub fn Constraints(comptime Q: type) type {
             const snap = s.table.snapshot();
             defer s.table.rollback(snap);
             var solver = Solver.init(s.q, &s.table, s.cache, .no_args);
-            const found = solver.selectImpl(tr, erased) catch |err| if (err == error.OutOfMemory) return err else null;
+            const found = solver.selection(tr, erased, .ignored) catch |err| if (err == error.OutOfMemory) return err else null;
             const inst = found orelse return;
             const args = try s.table.resolve(inst.args);
             if (s.ts.flags(args).has_infer) return;
@@ -2267,17 +2267,17 @@ pub fn Constraints(comptime Q: type) type {
         /// The lifetimes that the traits of an object ask of it, which its own bound must outlive.
         fn kept(s: *S, t: T) ![]const T {
             var list: std.ArrayList(T) = .empty;
-            for (try s.own(t)) |row| try s.inherited(row, &list);
             const binds = s.ts.get(t).dynamic.regions != 0;
-            var n: usize = 0;
-            for (list.items) |p| {
-                const r = s.ts.get(p).outlives_ty.region;
-                // Any other may be one that the object binds.
-                if (binds and r != T.re_static) continue;
-                list.items[n] = r;
-                n += 1;
+            for (try s.own(t)) |row| {
+                if (s.ts.tag(row.pred) != .is_trait) continue;
+                for (try s.q.superPredicates(row.def)) |sup| if (s.ts.tag(sup) == .outlives_ty) {
+                    const x = s.ts.get(try fold.subst(s.ts, sup, s.ts.get(row.pred).is_trait.args)).outlives_ty;
+                    // `for<'x> Tr<'x>` with `trait Tr<'l>: 'l` asks nothing. Nor does one that the object binds.
+                    if (x.ty != t or s.ts.tag(x.region) == .re_bound or binds and x.region != T.re_static) continue;
+                    try list.append(s.a, x.region);
+                };
             }
-            return list.items[0..n];
+            return list.items;
         }
         /// The `Self: 'r` bounds of the trait in a row: `trait P: 'static`.
         fn inherited(s: *S, row: Row, list: *std.ArrayList(T)) !void {

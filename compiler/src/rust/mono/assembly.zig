@@ -321,7 +321,7 @@ fn symbol(queue: anytype, d: ids.Def, depth: u32) !Symbol {
         try queue.bind(d, depth);
         const image = queue.pool.image(queue.pool.statics.get(d) orelse return error.GapAssemblySymbol);
         if (image.external) |s| return .{ .external = s };
-        const home = image.home orelse return error.GapAssemblySymbol;
+        const home = try image.placement();
         return .{ .data = .{ .offset = home.offset, .global = home.global } };
     }
     const key = try queue.ts.make(.{ .fn_def = .{ .def = d, .args = T.no_args } });
@@ -352,8 +352,8 @@ pub fn function(queue: anytype, machine: ssa.Machine, sig: T, depth: u32) !T {
 
 pub fn register(queue: anytype, m: *const ssa.Machine, sig: T, depth: u32) !T {
     const n = std.math.cast(u32, queue.jobs.items.len) orelse return error.TooManyInstances;
-    // Item 0 of the crate past the last is the bounds check. The number of a job is unique too.
-    const def = try ids.Def.init(@fromBackingInt(@intCast(queue.q.db.crates.len)), n + 1);
+    // Item 0 is the bounds check. The number of a job is unique too.
+    const def = try ids.Def.init(.made, n + 1);
     const key = try queue.ts.make(.{ .fn_def = .{ .def = def, .args = T.no_args } });
     try queue.ids.put(queue.a, key, .{ .id = n, .signature = sig });
     try queue.jobs.append(queue.a, .{ .key = key, .depth = depth + 1, .machine = m });

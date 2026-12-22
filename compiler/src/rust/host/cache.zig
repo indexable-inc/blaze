@@ -176,7 +176,7 @@ test "rust.host a build does not change what a package is, and its files and lin
 
 const Transcript = @import("records.zig").Transcript;
 /// Raise it when `Cache.inputs`, `said` or `Store.image` puts other parts into a key.
-pub const version = "script-v3";
+pub const version = "script-v4";
 const Record = struct { result: host.Output, generated: Digest };
 pub const Cache = struct {
     arena: A,
@@ -225,7 +225,7 @@ pub const Cache = struct {
         if (self.immutable) if (self.hashes.get(path)) |digest| return digest;
         const digest = switch (kind) {
             .file => try Known.file(self.known, self.runner.io, Dir.cwd(), path),
-            .tree => try snapshot(a, self.runner.io, path, .package, self.known),
+            .tree => if (self.known) |k| try k.tree(a, path) else try snapshot(a, self.runner.io, path, .package, null),
         };
         if (self.immutable) try self.hashes.put(self.arena, try self.arena.dupe(u8, path), digest);
         return digest;

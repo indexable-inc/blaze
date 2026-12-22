@@ -58,6 +58,8 @@ const Library = struct {
     /// The crates that programs use beside the library, `middle` first, and what they share about them.
     beside: std.ArrayList(*const names.Crate) = .empty,
     common: ?*record.Common = null,
+    /// Has every number between those crates and the program's own, which is then the last.
+    unused: ?*const names.Crate = null,
 
     fn init(l: *Library, source: S, lanes: u32) !void {
         l.* = .{ .arena = .init(t.allocator), .front = undefined, .db = undefined };
@@ -105,6 +107,7 @@ const Library = struct {
             front.common = .{ .of = of, .own = .full };
             for (l.beside.items) |c| front.common.?.own.unset(@backingInt(c.options.id));
         }
+        if (l.unused) |none| try front.crates.appendNTimes(a, none, session.most_crates - 1 - front.crates.items.len);
         const text = try std.mem.concat(a, u8, &.{ "#![no_main] use entry::*; ", if (n != 0) "use middle::*; " else "", "struct L(i32); ", source, " #[unsafe(no_mangle)] pub extern \"C\" fn main()->i32{ f() }" });
         const root = try compile.add(&front, text, product, .rust2024, (&[_]names.Dependency{ .{ .name = "entry", .crate = library }, .{ .name = "middle", .crate = if (n != 0) l.beside.items[0] else library } })[0..@min(2, n + 1)]);
         var db = try front.queries(1);
@@ -206,6 +209,17 @@ test "rust.mono what fails in one program is made again in the next" {
     try l.expect("fn f()->i32{middle()}", whole);
 }
 
+// In the scorer's process a small crate can come after two thousand others that share its numbers.
+test "rust.mono the last crate that has a number can use a function that the compiler makes" {
+    var l: Library = undefined;
+    try l.init(shared, 4);
+    defer l.deinit();
+    try l.addBeside(middle);
+    const none = try names.Crate.empty(l.arena.allocator(), l.front.symbols);
+    l.unused = &none;
+    try l.expect("static T:[i32;2]=[1,2]; fn last(i:usize)->i32{T[i]} fn f()->i32{last(1)+at(1)}", 33);
+}
+
 // Reduced from gix-hash. The lane that makes records for `Common` ends before the program that uses it, and it was the
 // first to evaluate the constant in the type, so the program's answer had words in the lane's memory. `t.allocator`
 // fills what is freed.
@@ -239,6 +253,21 @@ test "rust.mono a coroutine's functions are found by the name that a record has"
     defer l.deinit();
     try l.addMiddle("#![no_core] use entry::*; pub struct M(pub i32); pub fn middle()->i32 {wait(M(8)).0}", &budget, 0);
     try l.expect("fn f()->i32{middle()}", 8);
+}
+
+// Reduced from corosensei, which takes the address of a label by a foreign static. The record used to ask for the
+// memory of that static, and it has none.
+test "rust.mono a record can name a function by a foreign static" {
+    const builtin = @import("builtin");
+    const label = (if (builtin.os.tag == .macos) "_" else "") ++ "mark";
+    const code = if (builtin.cpu.arch == .aarch64) "\"mov w0, #9\"" else "\"mov eax, 9\"";
+    var budget: Budget = .init(t.allocator, std.math.maxInt(usize));
+    var l: Library = undefined;
+    try l.init(shared, 4);
+    defer l.deinit();
+    try l.addMiddle("#![no_core] use entry::*; #[rustc_builtin_macro] macro_rules! global_asm{()=>{}} global_asm!(\".text\", \".globl " ++ label ++ "\", \".p2align 4\", \"" ++ label ++ ":\", " ++ code ++ ", \"ret\"); " ++
+        "unsafe extern \"C\" { static mark:u8; #[link_name=\"mark\"] fn call()->i32; } pub fn at_mark()->usize { &raw const mark as usize } pub fn middle()->i32 { (at_mark() & 3) as i32 + unsafe{call()} }", &budget, 1 << 30);
+    for (0..2) |_| try l.expect("fn f()->i32{let n=at_mark(); if n==0 {0} else {middle()}}", 9);
 }
 
 // Reduced from keccak: a need of a record adds instances, and the map of them may move while it does.

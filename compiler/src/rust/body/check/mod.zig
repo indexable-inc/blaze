@@ -183,7 +183,8 @@ pub fn Context(comptime Q: type) type {
         irrefutable: bool = false,
 
         pub const Refused = @import("../../types/infer.zig").Error || error{Reported};
-        pub fn fault(c: *C, e: E, code: t.Code, left: T, right: T) Refused {
+        pub fn fault(c: *C, e: E, code: t.Code, left: T, right: T) anyerror {
+            if (code == .unsatisfied_bound) if (try @import("refusal.zig").of(c, e, left, right)) |own| return c.report(c.b.expr_origins[@backingInt(e)], own.code, own.left, own.right);
             return c.report(c.b.expr_origins[@backingInt(e)], code, left, right);
         }
         /// Resolves now: the probe that fails here rolls back the variables it made.
@@ -691,9 +692,12 @@ pub fn Context(comptime Q: type) type {
                     const target = try c.demand(expected);
                     const arms = c.b.list(x.arms);
                     var covered: @import("../unions.zig").Covered = .{};
+                    // `match s.as_ref() { b if b.len() == 1 => .., "k" => .. }`: a later pattern says what `b` is.
                     for (arms) |arm| {
                         try scrutinee(c, arm.pat, x.value, v);
                         if (c.union_patterns) try covered.arm(c, arm);
+                    }
+                    for (arms) |arm| {
                         if (arm.guard.unwrap()) |guard| _ = try c.expr(guard, .bool);
                         const value = try c.part(arm.body, expected, target);
                         if (target == null) try joined.add(c, arm.body, value);

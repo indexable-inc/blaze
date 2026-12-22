@@ -20,7 +20,7 @@ const Memo = @import("../types/solve/root.zig").Cache;
 
 /// The database over real crates; small tests bring a crate of their own.
 /// A definition's number leaves the crate this many.
-pub const most_crates = 1 << 11;
+pub const most_crates = @backingInt(ids.Crate.made);
 pub const Fault = cache.Fault;
 /// After the topics of the cache, for `Reads`: the type that a use gives a constant argument.
 pub const expected_topic = cache.Table.width;
@@ -354,6 +354,9 @@ pub fn Database(comptime Names: type) type {
                 // and then needs the value, so it asks again before the first question has its answer.
                 if (d.crate < q.db.crates.len and q.kind(d) == .anon_const and q.row(d).const_context == .argument) if (q.expected(d)) |t| return t;
                 return (try cache.ask(q, d, .typeOf, @import("lower.zig").typeOf)).*;
+            }
+            pub fn explain(q: *Q, d: Def) void {
+                cache.explain(q, d);
             }
             pub fn signature(q: *Q, d: Def) Error!query.Signature {
                 if (!q.db.indexed and q.kind(d) == .closure) return q.fail(d, "closure requires impl index");

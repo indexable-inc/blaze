@@ -159,6 +159,8 @@ test "rust.flow coroutine is Send when what it holds across a suspension is" {
         .{ "fn f(d:V) {send(async {let a=match two(V,Z(N(1))) {R::O(v)=>v, R::E(e)=>return look(&e)}; tick().await; use_(a)})}", 0 },
         .{ "fn f(d:V) {send(async {match two(V,Z(N(1))) {R::O(v)=>{tick().await; use_(v)}, R::E(e)=>use_(e)}})}", 277 },
         .{ "fn f(d:V) {send(async {match &two(V,Z(N(1))) {R::O(v)=>{tick().await; use_(v)}, R::E(e)=>use_(e)}})}", 277 },
+        .{ "fn f(d:V) {send(async {let r=two(L(1),2u8); match &r {R::E(e) if ok(e)=>tick().await, _=>{}} use_(r)})} fn ok<T>(x:&T)->bool{true}", 0 },
+        .{ "fn f(d:V) {send(async {let r=two(L(1),2u8); match &r {R::O(e) if ok(e)=>{tick().await; look(e)}, _=>{}} use_(r)})} fn ok<T>(x:&T)->bool{true}", 277 },
         .{ "fn f(d:V) {send(async {let a=match get().await {R::O(v)=>v, R::E(e)=>return use_(e)}; tick().await; use_(a)})}", 0 },
         .{ "fn f(d:V) {send(async {let a=get().await; use_(a); tick().await;})}", 0 },
         .{ "fn f(d:V) {send(async {get().await; tick().await;})}", 0 },
@@ -238,6 +240,8 @@ test "rust.flow coroutine is Send when a projection in what it holds stands for 
         .{ "fn f<'a>(z:&'a u8) {send(async move {let x=mk::<Pa<Pv<'a>,Pv<'a>>>(); tick().await; use_(x)})}" ++ tasks ++ kinds ++ items, 0 },
         .{ "fn f<'a>(z:&'a u8) {send(async move {let x=hv(op(z)); tick().await; use_(x)})}" ++ tasks ++ kinds ++ items, 0 },
         .{ "fn f<'a>(z:&'a u8) {send(async move {let x=hv(on(z)); tick().await; use_(x)})}" ++ tasks ++ kinds ++ items, 277 },
+        // One projection stands for another.
+        .{ "fn f<'a>(z:&'a u8) {send(async move {let x=hz(Hw(|x:u8|Hy(z))); tick().await; use_(x)})} struct Hw<F>(F); impl<F:Ap<u8>> Sv for Hw<F>{type V=F::V;} struct Hz<X:Sv>(<X::V as Sv>::V) where X::V:Sv; fn hz<X:Sv>(x:X)->Hz<X> where X::V:Sv{loop{}}" ++ tasks ++ kinds ++ items, 0 },
         // The body that made an opaque type proved the projections in it.
         .{ "fn f<'a>(z:&'a u8) {send(async move {let x=hide(z); tick().await; use_(x)})} fn hide<'r,'a:'r>(z:&'a u8)->impl Az+'r{hq(Fl(Hi(z),move|r:&'a u8|true))}" ++ tasks ++ kinds ++ items, 0 },
         .{ "fn f<'a>(z:&'a u8) {send(async move {let x=hide(z); tick().await; use_(x)})} fn hide<'r,'a:'r>(z:&'a u8)->impl Az+'r{hq(Fl(Hn(z,N(1)),move|r:&'a u8|true))}" ++ tasks ++ kinds ++ items, 277 },

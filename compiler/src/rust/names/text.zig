@@ -5,7 +5,7 @@ const A = std.mem.Allocator;
 const Str = []const u8;
 
 pub const Text = struct {
-    pub const unsaved = .{"bytes"};
+    pub const unsaved = .{ "bytes", "placed" };
 
     file: Str,
     len: u32,
@@ -15,6 +15,8 @@ pub const Text = struct {
     lines: []const u32,
     /// The bytes that continue a character.
     rest: []const u32,
+    /// Set once somebody asked for a line or column, so an answer can follow from where a token stands. Null in an image.
+    placed: ?*std.atomic.Value(bool) = null,
 
     pub fn of(a: A, file: Str, bytes: Str) (A.Error || error{SourceTooLarge})!Text {
         const len = std.math.cast(u32, bytes.len) orelse return error.SourceTooLarge;
@@ -39,7 +41,9 @@ pub const Text = struct {
             const end = @min(bytes.len, i + wide);
             while (i < end) : (i += 1) if (bytes[i] & 0xc0 == 0x80) try rest.append(a, @intCast(i));
         }
-        return .{ .file = file, .len = len, .bytes = bytes, .lines = lines, .rest = try rest.toOwnedSlice(a) };
+        const placed = try a.create(std.atomic.Value(bool));
+        placed.* = .init(false);
+        return .{ .file = file, .len = len, .bytes = bytes, .lines = lines, .rest = try rest.toOwnedSlice(a), .placed = placed };
     }
 
     /// How many of `list`, which rises, are at most `at`.
@@ -53,6 +57,7 @@ pub const Text = struct {
 
     /// From 1.
     pub fn line(t: *const Text, offset: u32) u32 {
+        if (t.placed) |placed| placed.store(true, .monotonic);
         return @intCast(upTo(t.lines, offset));
     }
 

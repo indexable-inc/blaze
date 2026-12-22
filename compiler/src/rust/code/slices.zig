@@ -1,5 +1,6 @@
 const virtual = @import("virtual.zig");
 const std = @import("std");
+const interchangeable = @import("../types/relate.zig").interchangeable;
 const ty = @import("../types/ty.zig");
 const g = @import("../flow/graph.zig");
 const lower = @import("lower.zig");
@@ -107,7 +108,7 @@ pub fn assign(c: *C, dest: Slot, r: g.Rvalue) !void {
     const pointee = try places.pointee(c.ts, dest.t);
     const parts: Slice = switch (r) {
         .use => |op| blk: {
-            if (try c.operandType(op) != dest.t) return error.PointerTypeMismatch;
+            if (!try interchangeable(c.ts, try c.operandType(op), dest.t)) return error.PointerTypeMismatch;
             const words = try pair(c, op);
             break :blk .{ .data = words.lo, .len = words.hi };
         },

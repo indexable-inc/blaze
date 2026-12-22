@@ -207,7 +207,10 @@ pub fn ask(q: anytype, d: Def, comptime topic: Topic, comptime compute: anytype)
             ready => return @ptrCast(@alignCast(slot.view.*)),
             noisy => {
                 const view: *const T = @ptrCast(@alignCast(slot.view.*));
-                if (q.db.replays) try q.tell(causes(T, view)) else if (q.stack.items.len != 0) try q.hear(causes(T, view));
+                const list = causes(T, view);
+                if (q.db.replays) try q.tell(list) else if (q.stack.items.len != 0) try q.hear(list);
+                // Whoever asks can find the error type in the answer and fail without a fault of its own.
+                if (list.len != 0) q.why = list[0];
                 return view;
             },
             reported, cycle => {
@@ -245,8 +248,8 @@ pub fn ask(q: anytype, d: Def, comptime topic: Topic, comptime compute: anytype)
                     return err;
                 };
                 // A failure that the computation dealt with explains nothing later. An answer from before says nothing either.
-                q.why = before;
-                const list = try q.said();
+                const list: []const Fault = if (q.db.hears()) try q.said() else if (q.why) |f| try q.a.dupe(Fault, &.{f}) else &.{};
+                q.why = if (list.len != 0) list[0] else before;
                 const view: *T = if (list.len == 0) try q.a.create(T) else with: {
                     const pair = try q.a.create(Noisy(T));
                     pair.causes = list;
@@ -266,6 +269,16 @@ pub fn ask(q: anytype, d: Def, comptime topic: Topic, comptime compute: anytype)
             },
         }
     }
+}
+
+/// Makes what the type of `d` met the reason of a failure, for one who finds the error type in it.
+pub fn explain(q: anytype, d: Def) void {
+    const base = if (q.db.base) |base| if (d.crate < base.crates.len) base else null else null;
+    const table, const position = if (base) |b| .{ &b.memo, b.position(d) } else .{ &q.db.memo, q.db.position(d) };
+    const slot = table.slot(position, .typeOf);
+    if (slot.state.load(.acquire) & ~parked != noisy) return;
+    const list = causes(Answer(.typeOf), @ptrCast(@alignCast(slot.view.*)));
+    if (list.len != 0) q.why = list[0];
 }
 
 fn causes(comptime T: type, view: *const T) []const Fault {
@@ -291,6 +304,7 @@ fn below(q: anytype, base: anytype, d: Def, comptime topic: Topic, comptime comp
             noisy => {
                 const view: *const T = @ptrCast(@alignCast(slot.view.*));
                 try q.tell(causes(T, view));
+                if (causes(T, view).len != 0) q.why = causes(T, view)[0];
                 return view;
             },
             reported => {

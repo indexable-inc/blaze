@@ -83,8 +83,8 @@ fn load(a: A, io: Io, shared: ?*const Library, given: S, target: Target, workers
         const home = try userHome();
         const corpus = try files.corpus(a);
         const below: library_names.Place = try .of(a, io, home, try session.pinned(a), options, try @import("replay.zig").identity(a, io, corpus));
-        const record: Settled = .of(io, home, below.key, try @import("../store/artifact_cache.zig").compilerId(io), &ready, dir, file);
-        if (try record.holds(a, corpus, .{ .pool = workers })) return error.Unchanged;
+        var record: Settled = .of(io, home, below.key, try @import("../store/artifact_cache.zig").compilerId(io), &ready, dir, file);
+        if (try record.holds(a, corpus, ready.sources, .{ .pool = workers })) return error.Unchanged;
         // Macros read it.
         for (ready.plan.units) |u| if (file == null) try witness.note(try std.fs.path.join(a, &.{ u.package.dir, "Cargo.toml" }));
         settling = .{ .record = record, .witness = witness };
@@ -152,7 +152,7 @@ pub fn check(io: Io, dir: S, w: *Io.Writer) !u8 {
     try report.write(a, w, l.dir, l.name, l.report);
     const lacks = try l.package.without(a);
     try report.without(w, lacks);
-    if (l.report.status() == 0 and lacks.len == 0) if (l.settling) |s| s.record.keep(a, l.library.?.uses, s.witness) catch |err| try w.print("the next check reads all of this again, because its record is not written: {t}\n", .{err});
+    if (l.report.status() == 0 and lacks.len == 0) if (l.settling) |s| s.record.keep(a, l.library.?.uses, s.witness, try l.package.made(a)) catch |err| try w.print("the next check reads all of this again, because its record is not written: {t}\n", .{err});
     try w.flush();
     return if (l.report.status() == 0 and lacks.len != 0) 2 else l.report.status();
 }
@@ -321,9 +321,12 @@ pub fn program(a: A, io: Io, home: S, target: Target, db: *session.Database, roo
     }
     const start = now();
     var absent: ?archives.Missing = null;
-    var product: mono.Product = .{ .target = target.convention(), .archives = try archives.find(a, io, root, &absent) };
+    const linked = try archives.find(a, io, root, target.convention(), &absent);
+    var product: mono.Product = .{ .target = target.convention(), .archives = linked.archives };
     if (absent) |x| {
-        try w.print("not built: `{s}`: the build script of `{s}` asks for lib{s}.a, which is in none of the directories that it names\n", .{ root.options.name, x.crate, x.library });
+        if (x.static) {
+            try w.print("not built: `{s}`: the build script of `{s}` asks for lib{s}.a, which is in none of the directories that it names\n", .{ root.options.name, x.crate, x.library });
+        } else try w.print("not built: `{s}`: the build script of `{s}` asks for the library {s}, which cannot be linked yet\n", .{ root.options.name, x.crate, x.library });
         return null;
     }
     mono.fromDatabase(a, db, root, workers, &product, null) catch |err| {
@@ -340,6 +343,17 @@ pub fn program(a: A, io: Io, home: S, target: Target, db: *session.Database, roo
     var q = db.worker(a, 0);
     switch (image) {
         inline else => |*machine| machine.names = try @import("../rust/mono/symbols.zig").of(a, &q, product.owners, machine.fn_byte_offsets.items.len),
+    }
+    if (image == .aarch64_macos) {
+        const machine = &image.aarch64_macos;
+        for (linked.crates) |c| try @import("../rust/mono/linked.zig").named(a, &q, @backingInt(c.options.id), target.convention(), linked.libraries);
+        machine.libraries = linked.libraries.keys();
+        if (builtin.os.tag == .macos) if (try archives.absent(a, machine.extern_syms.items, machine.libraries)) |x| {
+            if (x.name) |name| {
+                try w.print("not built: `{s}`: `{s}` is in no library that it links\n", .{ root.options.name, name });
+            } else try w.print("not built: `{s}`: this system has no {s}\n", .{ root.options.name, x.library });
+            return null;
+        };
     }
     return .{ .image = image, .product = product, .lower_ns = lowered - start, .native_ns = now() - lowered };
 }
@@ -374,7 +388,7 @@ fn missing(a: A, target: Target, db: *session.Database, root: *const names.Crate
     for (causes.values()) |c| {
         try w.print("{d} {s}\n", .{ c.n, c.reason });
         for (c.defs.keys()) |d| {
-            if (d.crate >= db.crates.len) {
+            if (d.isMade()) {
                 try w.writeAll("    in a function that the compiler makes\n");
                 continue;
             }
@@ -535,7 +549,7 @@ test "rust.check run builds a program and confines it" {
     try tmp.dir.createDirPath(t.io, "app/src");
     try tmp.dir.writeFile(t.io, .{ .sub_path = "app/Cargo.toml", .data = "[package]\nname='app'\nversion='1.0.0'\nedition='2021'\n" });
     try tmp.dir.writeFile(t.io, .{ .sub_path = "secret", .data = "s" });
-    // Without a library nothing says what a panic does, so this calls no Rust function.
+    // Without a library nothing says what a panic does, so this calls no Rust function and has no check that can fail.
     // The status is the number of the first line that went wrong. The first two must work, and the rest must not.
     try tmp.dir.writeFile(t.io, .{ .sub_path = "app/src/main.rs", .data =
         \\#![no_main]
@@ -613,10 +627,11 @@ test "rust.check build writes a program for every target from any machine" {
         \\#[cfg(target_os = "linux")] const SYSTEM: i32 = 2;
         \\#[cfg(target_arch = "x86_64")] const MACHINE: i32 = 10;
         \\#[cfg(target_arch = "aarch64")] const MACHINE: i32 = 20;
+        \\const CODE: i32 = -SYSTEM - MACHINE;
         \\#[used] #[cfg_attr(target_os = "macos", unsafe(link_section = "__DATA,__mod_init_func"))]
         \\#[cfg_attr(target_os = "linux", unsafe(link_section = ".init_array.00099"))]
         \\static START: extern "C" fn() = { extern "C" fn start() {} start };
-        \\#[unsafe(no_mangle)] extern "C" fn main() -> i32 { unsafe { abs(-SYSTEM - MACHINE) } }
+        \\#[unsafe(no_mangle)] extern "C" fn main() -> i32 { unsafe { abs(CODE) } }
     });
     const root = try tmp.dir.realPathFileAlloc(t.io, "app", a);
     for (std.enums.values(Target), [_]S{ "\xcf\xfa\xed\xfe", "\x7fELF", "\x7fELF" }, [_]u8{ 21, 22, 12 }) |target, magic, code| {

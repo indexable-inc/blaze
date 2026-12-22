@@ -54,8 +54,46 @@ pub fn unlinked(module: *const @import("../../ir/ssa/mod.zig").Module) !?Import 
     return null;
 }
 
+/// The paths that the `#[link]` attributes of a crate name, used or not: a class is found by its name at run time
+/// only if its framework is loaded. Archives are left out, and so is what is not known here.
+pub fn named(a: std.mem.Allocator, q: *Worker, crate: usize, target: Target, out: *std.StringArrayHashMapUnmanaged(void)) !void {
+    for (q.db.crates[crate].rows.items(.kind), 0..) |kind, i| if (kind == .foreign_mod) {
+        var links: std.ArrayList(Link) = .empty;
+        try read(a, q, .{ .crate = @intCast(crate), .index = @intCast(i) }, &links);
+        for (links.items) |link| if (link.shared()) {
+            const path = try installed(a, link.name, link.kind == .framework, target) orelse continue;
+            if (std.mem.findScalar(u8, path, '/') != null) try out.put(a, path, {});
+        };
+    };
+}
+
 pub fn library(a: std.mem.Allocator, q: *Worker, block: ids.Def, target: ?Target) !?S {
+    var links: std.ArrayList(Link) = .empty;
+    try read(a, q, block, &links);
     var result: ?S = null;
+    for (links.items) |link| {
+        const path = if (link.shared()) try installed(a, link.name, link.kind == .framework, target orelse .apple_arm64) orelse continue else link.name;
+        // Which of two libraries has a name is known only by reading them.
+        result = if (result) |other| try std.mem.join(a, " or ", &.{ std.fs.path.basename(other), std.fs.path.basename(path) }) else path;
+    }
+    return result;
+}
+
+const Link = struct {
+    name: S,
+    kind: enum { dylib, framework, static, @"raw-dylib" } = .dylib,
+    /// The link decides what modifiers mean for the library that it finds.
+    plain: bool = true,
+
+    fn shared(l: Link) bool {
+        return l.plain and switch (l.kind) {
+            .dylib, .framework => true,
+            .static, .@"raw-dylib" => false,
+        };
+    }
+};
+
+fn read(a: std.mem.Allocator, q: *Worker, block: ids.Def, out: *std.ArrayList(Link)) !void {
     for (q.attrs(block)) |place| {
         const home = q.db.crates[block.crate];
         const tree = &q.src(block, place).tree;
@@ -70,9 +108,7 @@ pub fn library(a: std.mem.Allocator, q: *Worker, block: ids.Def, target: ?Target
         if (end - i < 2 or v.tokens.tags[i] != .l_paren or v.mate(i) + 1 != end) return error.GapLinkedLibrary;
         i += 1;
         var name: ?S = null;
-        var kind: enum { dylib, framework, static, @"raw-dylib" } = .dylib;
-        // The link decides what these mean for the library that it finds.
-        var plain = true;
+        var link: Link = .{ .name = "" };
         var host = false;
         while (i + 1 < end) : (i += 4) {
             if (i + 3 >= end or v.tokens.tags[i + 1] != .eq) return error.GapLinkedLibrary;
@@ -81,9 +117,9 @@ pub fn library(a: std.mem.Allocator, q: *Worker, block: ids.Def, target: ?Target
             if (std.mem.eql(u8, key, "name")) {
                 name = value;
             } else if (std.mem.eql(u8, key, "kind")) {
-                kind = std.meta.stringToEnum(@TypeOf(kind), value) orelse return error.GapLinkedLibrary;
+                link.kind = std.meta.stringToEnum(@TypeOf(link.kind), value) orelse return error.GapLinkedLibrary;
             } else if (std.mem.eql(u8, key, "modifiers") or std.mem.eql(u8, key, "import_name_type")) {
-                plain = false;
+                link.plain = false;
             } else if (std.mem.eql(u8, key, "wasm_import_module")) {
                 host = true;
             } else return error.GapLinkedLibrary;
@@ -93,14 +129,9 @@ pub fn library(a: std.mem.Allocator, q: *Worker, block: ids.Def, target: ?Target
         if (host and name == null) continue;
         const word = name orelse return error.GapLinkedLibrary;
         if (word.len == 0 or std.mem.findAny(u8, word, "/!\x00") != null) return error.GapLinkedLibrary;
-        const path = switch (if (plain) kind else .static) {
-            .static, .@"raw-dylib" => word,
-            .dylib, .framework => try installed(a, word, kind == .framework, target orelse .apple_arm64) orelse continue,
-        };
-        // Which of two libraries has a name is known only by reading them.
-        result = if (result) |other| try std.mem.join(a, " or ", &.{ std.fs.path.basename(other), std.fs.path.basename(path) }) else path;
+        link.name = word;
+        try out.append(a, link);
     }
-    return result;
 }
 
 /// Where the library is on the system that runs the program. Null: it is the platform's own.

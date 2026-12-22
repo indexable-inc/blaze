@@ -25,10 +25,11 @@ pub fn compute(q: *Worker, owner: Def) query.Error![]const Held {
 
 fn examine(q: *Worker, owner: Def) anyerror![]const Held {
     const stored = @import("../body/stored.zig");
-    const b = try stored.sound(q, owner);
+    const kept = try stored.sound(q, owner);
     var arena = std.heap.ArenaAllocator.init(q.query_scratch orelse q.a);
     defer arena.deinit();
     const a = arena.allocator();
+    const b = try kept.open(a);
     const local = try a.create(ty.Types.Local);
     try local.init(a);
     const ts: ty.Types = .{ .global = q.db.types.global, .local = local };
@@ -216,6 +217,8 @@ const Scan = struct {
             },
             .aggregate => |x| for (s.b.operands[x.fields.start..][0..x.fields.len]) |op| s.operand(op),
             inline .ref, .raw_ref => |x| {
+                // Nobody reads through a borrow that exists for the check of a match.
+                if (@TypeOf(x) == @FieldType(g.Rvalue, "ref")) if (x.kind == .fake) return;
                 for (s.b.projection(x.place)) |step| if (step == .deref) return;
                 s.row.borrowed.set(@backingInt(x.place.local));
             },
