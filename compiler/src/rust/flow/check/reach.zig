@@ -8,6 +8,7 @@ const ty = @import("../../types/ty.zig");
 const fold = @import("../../types/fold.zig");
 const solve = @import("../../types/solve/root.zig");
 const hasAttribute = @import("../../items/data.zig").hasAttribute;
+const query = @import("../../types/query.zig");
 const IdMap = @import("../../map.zig").Map;
 const Def = ids.Def;
 const T = ty.Term;
@@ -109,9 +110,30 @@ fn Fixpoint(comptime Q: type) type {
             if (!s.ts.flags(t).has_param or (try s.seen.getOrPut(s.a, t)).found_existing) return t;
             switch (s.ts.get(t)) {
                 inline .param, .re_param, .ct_param => |p| s.mark(p.index, .used),
+                // `impl Tr + 'a` lasts for all of `'a`, whatever it captures.
+                .alias => |v| {
+                    if (v.kind != .free) if (try s.lasts(t, v.def, try query.front(s.q, s.ts, v.def, v.args))) |region| {
+                        _ = try s.visit(region);
+                        return t;
+                    };
+                    _ = try fold.mapChildren(s.ts, t, s);
+                },
                 else => _ = try fold.mapChildren(s.ts, t, s),
             }
             return t;
+        }
+        /// The one lifetime that `alias` outlives by its own declaration.
+        fn lasts(s: *S, alias: T, def: Def, args: T) !?T {
+            var one: ?T = null;
+            var several = false;
+            for (try s.q.itemBounds(def)) |bound| if (s.ts.tag(bound) == .outlives_ty) {
+                const p = s.ts.get(try fold.subst(s.ts, bound, args)).outlives_ty;
+                if (p.ty != alias) continue;
+                if (p.region == T.re_static) return p.region;
+                several = several or one != null and one.? != p.region;
+                one = p.region;
+            };
+            return if (several) null else one;
         }
         fn bits(s: *S, def: Def) !u64 {
             if (s.cache.reach.get(def.raw())) |known| return known;
