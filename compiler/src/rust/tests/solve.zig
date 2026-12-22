@@ -260,6 +260,19 @@ test "rust.body a conditionally const bound can be called, and only it in a cons
     try table.end();
 }
 
+test "rust.body a box ends in a const fn when its destructor and what it owns do" {
+    const decl = " #[lang=\"sized\"] trait Sized{} #[lang=\"destruct\"] const trait Destruct{} #[lang=\"drop\"] const trait Drop{fn drop(&mut self);} #[lang=\"owned_box\"] struct Box<T>(*const T); struct N; impl Drop for N{fn drop(&mut self){}} const fn end<T:[const] Destruct>(t:&T){}";
+    var free: Table = .{ .after = decl ++ " impl<T> const Drop for Box<T>{fn drop(&mut self){}}" };
+    free.row("const fn f(b:&Box<u8>){end(b)}", null);
+    free.row("const fn f(b:&Box<N>){end(b)}", typed.Code.unsatisfied_bound);
+    free.row("fn f(b:&Box<N>){end(b)}", null);
+    try free.end();
+    var bound: Table = .{ .after = decl ++ " impl<T> Drop for Box<T>{fn drop(&mut self){}}" };
+    bound.row("const fn f(b:&Box<u8>){end(b)}", typed.Code.not_const);
+    bound.row("fn f(b:&Box<u8>){end(b)}", null);
+    try bound.end();
+}
+
 test "rust.body an empty payload needs no arm unless the value is behind a pointer" {
     const decl = " #[lang=\"sized\"] trait Sized{} enum R<T,E>{Ok(T),Err(E)} enum V{} union U{a:R<u8,!>} mod m{pub struct P(!);} struct H{x:u8} union X{p:H} union W<'a>{n:u8,p:H,w:X2,r:&'a mut H} struct X2{w:X}";
     var table: Table = .{ .after = decl };
