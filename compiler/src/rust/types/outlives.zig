@@ -179,7 +179,7 @@ test "rust.body outlives obligations are proved from types or handed to flow" {
     const owes = @import("solve/source_test.zig").owes;
     // `sound` bodies are valid Rust that only regions can prove.
     const Case = struct { owed: usize, sound: bool = false, source: []const u8 };
-    const decl = " #[lang=\"sized\"] trait S{} #[lang=\"fn_once\"] trait Once<A>{#[lang=\"fn_once_output\"] type Output;} fn want<T:'static>(_:T){} trait Any{} impl<T:'static> Any for T{} fn any<T:Any>(_:T){} struct Own<T>(T); trait Long:'static{} trait Longer:Long{} struct Held<'a,T:'a>(&'a T); trait Show{} impl<'a,T:'a> Show for Held<'a,T>{} fn show<T:Show>(_:T){} fn near<'a,T:'a>(_:&'a T){} fn far<'a,T:'a>(_:T,_:&'a u8){}";
+    const decl = " #[lang=\"sized\"] trait S{} #[lang=\"copy\"] trait Cp{} #[lang=\"drop\"] trait Dr{fn drop(&mut self);} #[lang=\"fn_once\"] trait Once<A>{#[lang=\"fn_once_output\"] type Output;} fn want<T:'static>(_:T){} trait Any{} impl<T:'static> Any for T{} fn any<T:Any>(_:T){} struct Own<T>(T); trait Long:'static{} trait Longer:Long{} struct Held<'a,T:'a>(&'a T); trait Show{} impl<'a,T:'a> Show for Held<'a,T>{} fn show<T:Show>(_:T){} fn near<'a,T:'a>(_:&'a T){} fn far<'a,T:'a>(_:T,_:&'a u8){}";
     for ([_]Case{
         // `T: 'static` through a call, directly and through an impl's condition.
         .{ .owed = 1, .source = "fn f(x:&u8){want(x)}" },

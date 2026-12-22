@@ -43,7 +43,28 @@ const Normal = struct {
         slot.value = value;
     }
 };
+/// How each nominal type uses its parameters, two bits each.
+const Variance = struct {
+    const Slot = struct { busy: std.atomic.Value(bool) = .init(false), key: u32 = std.math.maxInt(u32), bits: u64 = 0 };
+    slots: [512]Slot = @splat(.{}),
+    fn take(v: *Variance, def: u32) ?*Slot {
+        const slot = &v.slots[(def *% 0x9e3779b9) >> 23];
+        return if (slot.busy.cmpxchgStrong(false, true, .acquire, .monotonic) == null) slot else null;
+    }
+    pub fn get(v: *Variance, def: u32) ?u64 {
+        const slot = v.take(def) orelse return null;
+        defer slot.busy.store(false, .release);
+        return if (slot.key == def) slot.bits else null;
+    }
+    pub fn put(v: *Variance, def: u32, bits: u64) void {
+        const slot = v.take(def) orelse return;
+        defer slot.busy.store(false, .release);
+        slot.key = def;
+        slot.bits = bits;
+    }
+};
 pub const Cache = struct {
+    variance: Variance = .{},
     normalizations: if (@import("builtin").is_test) std.atomic.Value(usize) else void = if (@import("builtin").is_test) .init(0) else {},
     forms: [1024]Normal = @splat(.{}),
     evaluations: if (@import("builtin").is_test) std.atomic.Value(usize) else void = if (@import("builtin").is_test) .init(0) else {},

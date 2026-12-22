@@ -56,7 +56,8 @@ fn run(comptime what: enum { body, coherence }, source: []const u8) !(if (what =
         const output = try rust.types.fold.erase(ts, tys[tys.len - 1].term());
         var cache: rust.flow.Cache = .{};
         const result = rust.flow.runWithItems(a, ts, &q, &cache, &body, &out, output, .rust2024, true) catch |err| switch (err) {
-            error.GapOutlives => break :blk false,
+            // Flow cannot name a hidden type that borrows yet, so it refuses the body.
+            error.GapOpaqueMemberConstraint => break :blk false,
             else => return err,
         };
         break :blk result == .body;

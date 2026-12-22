@@ -228,7 +228,8 @@ const Queue = struct {
         }
         const checked = answer.value_ptr;
         // Flow needs concrete ownership facts before it can elaborate drops.
-        const typed = if (args == T.no_args) checked.t else try self.visit(checked.t, args, 0, null);
+        var typed = if (args == T.no_args) checked.t else try self.visit(checked.t, args, 0, null);
+        typed.args = args;
         const output = switch (q.kind(d)) {
             .fn_, .assoc_fn => blk: {
                 const sig = try q.signature(d);
