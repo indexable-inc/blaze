@@ -42,6 +42,7 @@ const Walk = struct {
     a: A,
     c: *Crate,
     owner: ids.Def,
+    enclosing: ?ids.Def = null,
     at: Place,
     heads: std.AutoHashMapUnmanaged(Key, usize) = .empty,
     stack: std.ArrayList(Entry) = .empty,
@@ -305,6 +306,16 @@ const Walk = struct {
             }
         }
     }
+    fn nested(w: *Walk, n: Index, kind: d.Kind) !ids.Def {
+        return w.c.add(.{ .kind = kind, .name = .empty, .vis = .{ .restricted = w.c.scope(w.owner) }, .parent = w.enclosing orelse w.owner, .place = .{ .buffer = w.at.buffer, .node = n } }, .{});
+    }
+    fn constant(w: *Walk, n: Index) anyerror!void {
+        if (n == .none) return;
+        const outer = w.enclosing;
+        defer w.enclosing = outer;
+        w.enclosing = try w.nested(n, .anon_const);
+        try w.visit(n);
+    }
     fn many(w: *Walk, list: tree.List) anyerror!void {
         for (0..list.len) |i| try w.visit(w.ast().list(list)[i]);
     }
@@ -322,6 +333,16 @@ const Walk = struct {
         const depth = w.depth;
         defer w.depth = depth;
         const node = t.get(n);
+        const outer = w.enclosing;
+        defer w.enclosing = outer;
+        switch (node) {
+            .expr_closure => w.enclosing = try w.nested(n, .closure),
+            .ty_impl => w.enclosing = try w.nested(n, if (w.phase == .input) .param_impl else .opaque_type),
+            .block => |x| if (x.kind == .const_ and (outer == null or w.c.row(outer.?).place.node != n)) {
+                w.enclosing = try w.nested(n, .anon_const);
+            },
+            else => {},
+        }
         switch (node) {
             inline .param, .param_self, .stmt_let, .stmt_expr, .stmt_macro, .arm, .pat_field, .expr_struct_field, .expr_attrs, .block => |x| if (!try w.enabled(w.at, x.attrs)) return,
             else => {},
@@ -362,7 +383,7 @@ const Walk = struct {
                 try w.visit(p.ty);
                 try w.visit(p.default);
             },
-            .variant => |p| try w.visit(p.discriminant),
+            .variant => |p| try w.constant(p.discriminant),
             .generics => |p| {
                 try w.many(p.params);
                 try w.many(p.where_);
@@ -429,7 +450,7 @@ const Walk = struct {
             .ty_slice => |p| try w.visit(p.elem),
             .ty_array => |p| {
                 try w.visit(p.elem);
-                try w.visit(p.len);
+                try w.constant(p.len);
             },
             inline .ty_tuple, .expr_tuple, .expr_array, .pat_tuple, .pat_slice => |p| try w.many(p.elems),
             inline .ty_impl, .ty_dyn => |p| try w.many(p.bounds),
@@ -494,7 +515,8 @@ const Walk = struct {
                     if (w.ast().tag(child) != .item_foreign_mod) try w.visit(child);
                 }
             },
-            inline .arg_const, .ty_typeof, .pat_lit, .stmt_expr, .expr_unary, .expr_borrow, .expr_field, .expr_try, .expr_await, .expr_return, .expr_yield, .expr_become, .expr_yeet, .expr_struct_field, .expr_paren, .expr_attrs => |p| try w.visit(p.value),
+            .arg_const => |p| try w.constant(p.value),
+            inline .ty_typeof, .pat_lit, .stmt_expr, .expr_unary, .expr_borrow, .expr_field, .expr_try, .expr_await, .expr_return, .expr_yield, .expr_become, .expr_yeet, .expr_struct_field, .expr_paren, .expr_attrs => |p| try w.visit(p.value),
             inline .expr_binary, .expr_assign, .expr_assign_op => |p| {
                 try w.visit(p.lhs);
                 try w.visit(p.rhs);
@@ -551,7 +573,7 @@ const Walk = struct {
             .expr_continue => |p| try w.label(p.label, false),
             .expr_repeat => |p| {
                 try w.visit(p.value);
-                try w.visit(p.len);
+                try w.constant(p.len);
             },
             .expr_struct => |p| {
                 try w.visit(p.path);

@@ -134,6 +134,10 @@ const Result = struct {
             }
             g.defaults[index] = m.default_features.items.len != 0;
         }
+        var preludes: std.ArrayList(*const names.Crate) = .empty;
+        for (deps.items) |dep| if (dep.crate.table.prelude != null) {
+            try preludes.append(a, dep.crate);
+        };
         const start = now();
         const c = try names.build(a, .{
             .symbols = syms,
@@ -143,6 +147,7 @@ const Result = struct {
             .cfg = cfg.appleSilicon,
             .id = @fromBackingInt(@as(u32, @intCast(if (session != null) index else 0))),
             .deps = deps.items,
+            .libraries = preludes.items,
             .name = crate_name,
         });
         self.ns = now() - start;
