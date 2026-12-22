@@ -1682,6 +1682,28 @@ test "rust.flow a closure captures only the fields that an update takes" {
     });
 }
 
+test "rust.flow a type beside a let holds for any pattern and any value" {
+    try sources(false, [_]struct { []const u8, u16 }{
+        .{ "fn f(){let _:u8=g(); let _:&'static u8=&1; let _:[();0]=[(); 1-1];} fn g()->u8{1}", 0 },
+        .{ "fn f<'a>(x:&'a u8){let _:&'a u8=g(x);} fn g<'b>(x:&'b u8)->&'b u8{x}", 0 },
+        .{ "fn f(){let x=1u8; let _:&'static u8=g(&x);} fn g<'b>(x:&'b u8)->&'b u8{x}", 597 },
+        .{ "fn f<'a>(x:&'a u8){let _:O<&'static u8>=O::S(x);} enum O<T>{N,S(T)}", 1 },
+        .{ "fn f<'a>(x:&'a u8){let O::S(_):O<&'static u8>=O::S(x) else{return}; } enum O<T>{N,S(T)}", 1 },
+        .{ "fn f<'a>(x:&'a u8){let O::S(y):O<&'a u8>=g(x) else{return}; let z:&'a u8=y;} enum O<T>{N,S(T)} fn g<T>(x:T)->O<T>{O::S(x)}", 0 },
+        .{ "fn f()->u8{let (a,b):(&'static u8,u8)=C; *a+b} const C:(&'static u8,u8)=(&1,2);", 0 },
+        .{ "fn f(){let _:V=V; let _:V=g();} struct V; impl D for V{fn release(&mut self){}} fn g()->V{V}", 0 },
+        .{ "fn f<'a>(x:&'a u8){let O::<&'static u8>::S(_)=O::S(x) else{return}; } enum O<T>{N,S(T)}", 1 },
+    });
+}
+
+test "rust.flow a call of Deref or Index borrows a constant that lives forever" {
+    try sources(false, [_]struct { []const u8, u16 }{
+        .{ "fn f()->&'static [u8]{&*V} struct W<T>(T); impl<T> Deref for W<T>{type Target=[T]; fn deref(&self)->&[T]{loop{}}} const V:W<u8>=W(1);", 0 },
+        .{ "fn f()->&'static [u8]{V.g()} impl T for [u8]{} trait T{fn g(&self)->&Self{self}} struct W<T>(T); impl<T> Deref for W<T>{type Target=[T]; fn deref(&self)->&[T]{loop{}}} const V:W<u8>=W(1);", 0 },
+        .{ "fn f()->&'static [u8]{&*V} struct W<T>(T); impl<T> D for W<T>{fn release(&mut self){}} impl<T> Deref for W<T>{type Target=[T]; fn deref(&self)->&[T]{loop{}}} const V:W<u8>=W(1);", 515 },
+    });
+}
+
 test "rust.flow a borrowed constant lives forever" {
     try sources(false, [_]struct { []const u8, u16 }{
         .{ "fn f()->&'static [i32] {const S:&[i32]=&[1,-2]; S}", 0 },
