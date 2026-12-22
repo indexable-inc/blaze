@@ -4,6 +4,8 @@
 //! zig build ladder -- --score [--all] [--jobs=4]
 //! Compare the pinned sysroot and first 300 roots (all 5,000 with --all)
 //! with the last run of that size in ~/.blaze/ladder-{300,5000}.tsv.
+//! zig build host-scripts && zig-out/bin/blaze-ladder --scripts ~/.blaze/corpus [--all]
+//! Run that first, for build-script outputs. See scripts.zig.
 //! --failures adds path, one-based line and zero-based byte offset per failure.
 //! --all-files walks the entire tree instead of package src directories.
 //! Clusters are ranked by the crates that only they block.
@@ -115,6 +117,7 @@ pub fn command(a: Allocator, io: Io, args: []const []const u8, w: *Io.Writer) !u
     var score = false;
     var all = false;
     var explicit_rung = false;
+    var build_scripts = false;
     for (args) |arg| {
         if (std.mem.startsWith(u8, arg, "--rung=")) {
             explicit_rung = true;
@@ -125,6 +128,8 @@ pub fn command(a: Allocator, io: Io, args: []const []const u8, w: *Io.Writer) !u
             all = true;
         } else if (std.mem.eql(u8, arg, "--fetch")) {
             fetch = true;
+        } else if (std.mem.eql(u8, arg, "--scripts")) {
+            build_scripts = true;
         } else if (std.mem.startsWith(u8, arg, "--names-root=")) {
             opts.names_root = arg["--names-root=".len..];
         } else if (std.mem.eql(u8, arg, "--oracle")) {
@@ -146,6 +151,10 @@ pub fn command(a: Allocator, io: Io, args: []const []const u8, w: *Io.Writer) !u
     if (score) {
         if (fetch or explicit_rung or opts.oracle or opts.names_root != null or opts.all_files or roots.items.len != 0) return error.ScoreUsesPinnedInputs;
         return @import("score.zig").run(a, io, if (all) 5000 else 300, if (opts.jobs == 0) 4 else opts.jobs, w);
+    }
+    if (build_scripts) {
+        if (roots.items.len != 1) return error.ExpectedOneCorpus;
+        return @import("scripts.zig").run(a, io, roots.items[0], if (all) 5000 else 300, opts.top, w);
     }
     if (all) return error.AllRequiresScore;
     if (fetch) {

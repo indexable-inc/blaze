@@ -64,12 +64,8 @@ fn buildBlaze(b: *std.Build) void {
     if (target.result.os.tag == .macos) {
         const worker = b.addExecutable(.{ .name = "blaze-host-worker", .root_module = b.createModule(.{ .target = target, .optimize = .fast, .link_libc = true }) });
         worker.root_module.addCSourceFile(.{ .file = b.path("src/rust/host/worker.c") });
-        const scripts = b.addRunArtifact(ladder);
-        scripts.addArg("--scripts");
-        scripts.addPrefixedArtifactArg("--host-worker=", worker);
-        scripts.addPrefixedArtifactArg("--host-rustc=", probe);
-        scripts.addPassthruArgs();
-        b.step("host-scripts", "Compile and run, confined, the build scripts a corpus needs").dependOn(&scripts.step);
+        const tools = b.step("host-scripts", "Install blaze-ladder with the worker and probe it needs for --scripts");
+        for ([_]*std.Build.Step.Compile{ ladder, worker, probe }) |tool| tools.dependOn(&b.addInstallArtifact(tool, .{}).step);
     }
 
     // A single cached host step supplies both suites, including cross builds.

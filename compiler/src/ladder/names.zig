@@ -23,9 +23,15 @@ const Team = @import("team.zig").Team;
 const Reader = struct {
     io: Io,
     base: []const u8,
+    /// Files that build scripts generated.
+    outputs: ?[]const u8 = null,
 
     fn contains(self: Reader, file: []const u8) bool {
-        return file.len > self.base.len and std.mem.startsWith(u8, file, self.base) and path.isSep(file[self.base.len]);
+        for ([_]?S{ self.base, self.outputs }) |root| {
+            const dir = root orelse continue;
+            if (file.len > dir.len and std.mem.startsWith(u8, file, dir) and path.isSep(file[dir.len])) return true;
+        }
+        return false;
     }
 
     fn canonical(self: Reader, a: A, file: []const u8) ![]const u8 {
@@ -177,6 +183,7 @@ const Lane = struct {
     libraries: []const *const names.Crate = &.{},
     unlocked: bool = false,
     team: Team = .{},
+    scripts: ?scripts.Replay = null,
     stage: Stage,
     report: ?*scoring.Report = null,
 
@@ -210,11 +217,12 @@ const Lane = struct {
         r.graph_ns = @max(1, now() - start_graph);
         var plan = try Session.Plan.init(a, units, root);
         plan.scoring = true;
+        if (l.scripts) |*replay| try replay.outputs(a, &plan, .corpus);
         var frontend = try Session.init(a, l.libraries);
         frontend.base = l.base;
         const previous = current;
         defer current = previous;
-        current = .{ .io = cache.io, .base = pkg.base };
+        current = .{ .io = cache.io, .base = pkg.base, .outputs = if (l.scripts) |s| s.store.home else null };
         for (l.libraries) |lib| if (lib.faults().len != 0) {
             try r.count(keep, "gap: incomplete sysroot");
             break;
@@ -223,7 +231,7 @@ const Lane = struct {
             const start = now();
             const c = try plan.next(&frontend, Reader.read) orelse return error.InvalidBuildOrder;
             const i = plan.cursor - 1;
-            if (units[i].build_script != null) try r.count(keep, "gap: build outputs");
+            if (plan.missingOutput(i)) try r.count(keep, "gap: build outputs");
             if (i != root) {
                 if (c.faults().len != 0 or c.total != c.resolved) try r.count(keep, "gap: incomplete dependency");
                 continue;
@@ -286,6 +294,7 @@ pub fn run(a: A, io: Io, roots: []const []const u8, top: usize, names_root: ?[]c
 
 const scoring = @import("score.zig");
 const session_mod = @import("../rust/session.zig");
+const scripts = @import("scripts.zig");
 pub const Stage = enum { names, items, bodies, flow, code, score };
 const S = []const u8;
 
@@ -297,6 +306,33 @@ pub fn score(_: A, io: Io, corpus: S, limit: usize, jobs: u32, report: *scoring.
     var buffer: [512]u8 = undefined;
     var discard = Io.Writer.Discarding.init(&buffer);
     _ = try execute(io, &.{corpus}, 0, null, jobs, true, .score, false, &discard.writer, report, limit);
+}
+
+/// Appends the first rows of DIR/top5000.tsv. False when DIR has none.
+pub fn ranked(a: A, io: Io, dir: S, limit: usize, packages: *std.ArrayList(Package)) !bool {
+    const tsv = try path.join(a, &.{ dir, "top5000.tsv" });
+    if (!try hasFile(io, tsv)) return false;
+    const src = try Io.Dir.cwd().realPathFileAlloc(io, try path.join(a, &.{ dir, "src" }), a);
+    const rows = try Io.Dir.cwd().readFileAlloc(io, tsv, a, .limited(16 << 20));
+    var lines = std.mem.tokenizeAny(u8, rows, "\r\n");
+    while (lines.next()) |line| {
+        if (packages.items.len == limit) break;
+        if (std.mem.indexOfAny(u8, line, "/\\") != null) return error.BadCorpusRow;
+        const first = std.mem.indexOfScalar(u8, line, '\t') orelse return error.BadCorpusRow;
+        const last = std.mem.lastIndexOfScalar(u8, line, '\t').?;
+        const name = try std.fmt.allocPrint(a, "{s}-{s}", .{ line[0..first], line[last + 1 ..] });
+        try packages.append(a, .{ .root = try path.join(a, &.{ src, name }), .base = src });
+    }
+    return true;
+}
+
+pub fn sysrootPlan(a: A, io: Io, dir: S) !Session.Plan {
+    const previous = current;
+    defer current = previous;
+    current = .{ .io = io, .base = dir };
+    var plan = try Session.sysroot(a, io, dir, Reader.read);
+    plan.scoring = true;
+    return plan;
 }
 
 fn record(out: *scoring.Report, group: scoring.Group, pkg: Package, r: *Result) !void {
@@ -323,21 +359,7 @@ fn execute(io: Io, roots: []const S, top: usize, boundary: ?S, jobs: u32, unlock
     var corpus: ?[]const u8 = null;
     {
         const dir = try Io.Dir.cwd().realPathFileAlloc(io, roots[roots.len - 1], a);
-        const tsv = try path.join(a, &.{ dir, "top5000.tsv" });
-        if (try hasFile(io, tsv)) {
-            corpus = dir;
-            const src = try Io.Dir.cwd().realPathFileAlloc(io, try path.join(a, &.{ dir, "src" }), a);
-            const rows = try Io.Dir.cwd().readFileAlloc(io, tsv, a, .limited(16 << 20));
-            var lines = std.mem.tokenizeAny(u8, rows, "\r\n");
-            while (lines.next()) |line| {
-                if (packages.items.len == limit) break;
-                if (std.mem.indexOfAny(u8, line, "/\\") != null) return error.BadCorpusRow;
-                const first = std.mem.indexOfScalar(u8, line, '\t') orelse return error.BadCorpusRow;
-                const last = std.mem.lastIndexOfScalar(u8, line, '\t').?;
-                const name = try std.fmt.allocPrint(a, "{s}-{s}", .{ line[0..first], line[last + 1 ..] });
-                try packages.append(a, .{ .root = try path.join(a, &.{ src, name }), .base = src });
-            }
-        }
+        if (try ranked(a, io, dir, limit, &packages)) corpus = dir;
     }
     const explicit = roots[0 .. roots.len - @as(usize, @intFromBool(corpus != null))];
     var base: ?S = if (boundary) |dir| try Io.Dir.cwd().realPathFileAlloc(io, dir, a) else null;
@@ -352,6 +374,8 @@ fn execute(io: Io, roots: []const S, top: usize, boundary: ?S, jobs: u32, unlock
     const shared = try a.create(names.Symbols);
     try shared.init(backing);
     defer shared.deinit();
+    // Tests score only what they wrote.
+    const dir_scripts: ?S = corpus orelse if (@import("builtin").is_test) null else try @import("graph.zig").defaultHome(a);
     var libraries: []const *const names.Crate = &.{};
     var prefix: ?*Database = null;
     const lease = try pool.acquirePool(io, jobs);
@@ -361,9 +385,11 @@ fn execute(io: Io, roots: []const S, top: usize, boundary: ?S, jobs: u32, unlock
         const dir = if (vendored) base.? else try session_mod.pinned(a);
         const previous = current;
         defer current = previous;
-        current = .{ .io = io, .base = dir };
-        var plan = try Session.sysroot(a, io, dir, Reader.read);
-        plan.scoring = true;
+        var plan = try sysrootPlan(a, io, dir);
+        var replay = if (dir_scripts) |home| try scripts.Replay.open(a, io, home) else null;
+        defer if (replay) |*r| r.close();
+        if (replay) |*r| try r.outputs(a, &plan, .library);
+        current = .{ .io = io, .base = dir, .outputs = if (replay) |r| r.store.home else null };
         const graph_ns = now() - started;
         var front: Session = .{ .a = a, .symbols = shared, .libraries = &.{} };
         var requested: std.StringHashMapUnmanaged(void) = .empty;
@@ -388,7 +414,7 @@ fn execute(io: Io, roots: []const S, top: usize, boundary: ?S, jobs: u32, unlock
             const elapsed = now() - start;
             const unit = units[plan.cursor - 1];
             const index = plan.cursor - 1;
-            scripted[index] = unit.build_script != null;
+            scripted[index] = plan.missingOutput(index);
             for (unit.dependencies) |dep| {
                 blocked[index] = blocked[index] or blocked[dep.unit];
                 scripted[index] = scripted[index] or scripted[dep.unit];
@@ -449,9 +475,11 @@ fn execute(io: Io, roots: []const S, top: usize, boundary: ?S, jobs: u32, unlock
         lane.team = if (packages.items.len == 1) whole else .{};
         lane.libraries = libraries;
         lane.base = prefix;
+        if (dir_scripts) |home| lane.scripts = try scripts.Replay.open(lane.keep.allocator(), io, home);
         lane.cache = .{ .a = lane.registry.allocator(), .io = io, .src_dir = if (corpus != null) packages.items[0].base else try path.join(a, &.{ dir, "src" }), .index_dir = try path.join(a, &.{ dir, "index" }) };
     }
     defer for (lanes) |*lane| {
+        if (lane.scripts) |*replay| replay.close();
         lane.scratch.deinit();
         lane.keep.deinit();
         lane.registry.deinit();

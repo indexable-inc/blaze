@@ -21,7 +21,7 @@ its initializers. Commands and arbitrary executables have no grant.
 library. macOS only. The worker applies the same profile, then replaces itself
 with exactly that image. `Program.rustc` is the one other executable the script
 may start. Use the binary of `zig build host-rustc`: it inherits the sandbox and
-answers version and status-only requests with this front end. When it cannot
+answers version, target-feature and status-only requests with this front end. When it cannot
 answer, it leaves the reason in the output directory and the run fails with
 `UnansweredCompilerProbe`, because a script reads a failed status as "feature
 missing". The memory limit samples the script process, not its probes. A child
