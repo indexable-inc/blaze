@@ -35,6 +35,7 @@ test {
     _ = @import("code/eval.zig");
     _ = code;
     _ = @import("code/native_test.zig");
+    _ = @import("types/lifetimes_test.zig");
     _ = @import("code/bench.zig");
     _ = package;
     _ = syntax;

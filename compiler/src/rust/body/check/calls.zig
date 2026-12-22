@@ -94,12 +94,30 @@ pub fn owed(c: anytype) ![]const typed.Outlives {
         // A region that is still free may be any region, so erasing it is exact.
         const args = try fold.erase(c.ts, try c.table.resolve(o.args));
         if (args.isLocal()) return error.OutlivesUndecided;
-        const index = o.predicate orelse {
-            const subject = try fold.erase(c.ts, try c.table.resolve(o.subject));
-            if (subject.isLocal()) return error.OutlivesUndecided;
-            if (try outlives.judge(c.ts, c.q, env, &c.table.closures, subject, .re_static) == .proved) continue;
-            try out.put(c.a, .{ .at = o.at orelse return error.OutlivesUnplaced, .def = o.def, .predicate = null, .args = args, .subject = subject, .bound = .re_static }, {});
-            continue;
+        const index = switch (o.need) {
+            .predicate => |i| i,
+            .goal => |g| {
+                const goal = try outlives.key(c.ts, try c.table.resolve(g));
+                if (goal.isLocal()) return error.OutlivesUndecided;
+                if (o.open and !outlives.mentions(c.ts, goal)) continue;
+                try out.put(c.a, .{ .at = o.at orelse c.b.value, .def = .none, .need = .{ .goal = goal }, .args = .no_args, .subject = .err, .bound = .re_erased }, {});
+                continue;
+            },
+            .result => {
+                for (try outlives.formed(c.ts, c.q, o.def, comptime @hasDecl(@TypeOf(c.q.*), "adt"))) |b| {
+                    if (try outlives.judge(c.ts, c.q, env, &c.table.closures, try fold.subst(c.ts, b.subject, args), b.bound) == .proved) continue;
+                    try out.put(c.a, .{ .at = o.at orelse return error.OutlivesUnplaced, .def = o.def, .need = .result, .args = args, .subject = .err, .bound = .re_erased }, {});
+                    break;
+                }
+                continue;
+            },
+            .header => {
+                const subject = try fold.erase(c.ts, try c.table.resolve(o.subject));
+                if (subject.isLocal()) return error.OutlivesUndecided;
+                if (try outlives.judge(c.ts, c.q, env, &c.table.closures, subject, .re_static) == .proved) continue;
+                try out.put(c.a, .{ .at = o.at orelse return error.OutlivesUnplaced, .def = o.def, .need = .header, .args = args, .subject = subject, .bound = .re_static }, {});
+                continue;
+            },
         };
         const pred = (try outlives.declared(c.q, o.def))[index];
         const x = try outlives.instance(c.ts, pred, args);
@@ -117,7 +135,7 @@ pub fn owed(c: anytype) ![]const typed.Outlives {
         try out.put(c.a, .{
             .at = o.at orelse return error.OutlivesUnplaced,
             .def = o.def,
-            .predicate = o.predicate,
+            .need = o.need,
             .args = args,
             .subject = subject,
             .bound = if (x.bound == T.re_static) .re_static else .re_erased,
@@ -265,6 +283,7 @@ fn settle(c: anytype, s: anytype, i: u32) !void {
     defer place(c, mark, g.at);
     const reads = s.closure_reads;
     const special = try @import("closure.zig").prove(c, s, g.pred);
+    if (special != null and special.?.status == .yes) try s.oweGoal(g.pred, false);
     const result = special orelse try proveGoal(c, s, g.pred);
     switch (result.status) {
         .yes => {
@@ -380,7 +399,7 @@ pub fn freshArgs(c: anytype, def: Def) !T {
 pub fn bounds(c: anytype, at: Expr, def: Def, args: T) !void {
     for (try c.q.predicates(def), 0..) |pred, i| {
         if (outlives.is(c.ts, pred)) {
-            try c.table.owed.append(c.table.a, .{ .at = at, .def = def, .predicate = @intCast(i), .args = args });
+            try c.table.owed.append(c.table.a, .{ .at = at, .def = def, .need = .{ .predicate = @intCast(i) }, .args = args });
             continue;
         }
         var goal = try fold.eraseFree(c.ts, try fold.subst(c.ts, pred, args));
@@ -393,6 +412,11 @@ pub fn bounds(c: anytype, at: Expr, def: Def, args: T) !void {
         }
         try c.pending.append(c.a, .{ .at = at, .pred = goal });
     }
+    if (comptime @hasDecl(@TypeOf(c.q.*), "adt")) switch (c.q.kind(def)) {
+        .fn_, .assoc_fn => if ((try outlives.formed(c.ts, c.q, def, true)).len != 0)
+            try c.table.owed.append(c.table.a, .{ .at = at, .def = def, .need = .result, .args = args }),
+        else => {},
+    };
 }
 
 const assoc = @import("associated.zig");
@@ -643,16 +667,31 @@ pub fn method(c: anytype, e: Expr, x: Method, expected: ?T) anyerror!T {
 /// The types that dereferencing a receiver gives, found as they are needed.
 const Chain = struct {
     items: std.ArrayList(T) = .empty,
+    /// What each step after the first one owes, as a range of `table.owed`.
+    debts: std.ArrayList([2]usize) = .empty,
+
+    /// The method was found after `used` steps, so nothing goes through the later ones.
+    fn settle(chain: *Chain, c: anytype, used: usize) void {
+        var i = chain.debts.items.len;
+        while (i > used) {
+            i -= 1;
+            const from, const to = chain.debts.items[i];
+            c.table.owed.replaceRangeAssumeCapacity(from, to - from, &.{});
+        }
+    }
 
     /// Add the type below the last one, or say that nothing is below it.
     fn grow(chain: *Chain, c: anytype, s: anytype) !bool {
         const last = chain.items.items[chain.items.items.len - 1];
+        const mark = c.table.owed.items.len;
         const next = switch (c.ts.get(last)) {
             .ref => |r| r.ty,
             .array => |a| try c.ts.make(.{ .slice = .{ .elem = a.elem } }),
             .adt, .param, .dynamic, .alias => try @import("operator.zig").deref(c, s, last) orelse return false,
             else => return false,
         };
+        // Settling solves goals of other expressions, whose debts stay.
+        try chain.debts.append(c.a, .{ mark, c.table.owed.items.len });
         try chain.items.append(c.a, try settled(c, next));
         return true;
     }
@@ -694,9 +733,13 @@ fn select(c: anytype, e: Expr, x: Method, initial: T) !T {
     var miss: assoc.Miss = .{};
     var chain: Chain = .{};
     defer chain.items.deinit(c.a);
+    defer chain.debts.deinit(c.a);
     try chain.items.append(c.a, try Chain.settled(c, initial));
     while (true) {
-        if (try pick(c, &s, e, x.name, &chain, &miss)) |found| return take(c, &s, e, x, chain.items.items[0 .. found.depth + 1], found);
+        if (try pick(c, &s, e, x.name, &chain, &miss)) |found| {
+            chain.settle(c, found.depth);
+            return take(c, &s, e, x, chain.items.items[0 .. found.depth + 1], found);
+        }
         if (!miss.retry()) break;
     }
     if (miss.private) return error.PrivateMethod;

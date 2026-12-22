@@ -28,16 +28,18 @@ pub fn no(t: Term) Result {
 pub fn overflow(t: Term) Result {
     return .{ .status = .overflow, .failed = t };
 }
+/// In a cache key: the answer ignored a lifetime.
+const regional_bit: u64 = 1 << 60;
 // A contended slot is a miss. Never hold it across a recursive query.
 const Normal = struct {
     busy: std.atomic.Value(bool) = .init(false),
     key: u64 = 0,
     value: Term = .err,
 
-    fn get(slot: *Normal, key: u64) ?Term {
+    fn get(slot: *Normal, key: u64) ?struct { value: Term, regional: bool } {
         if (slot.busy.cmpxchgStrong(false, true, .acquire, .monotonic) != null) return null;
         defer slot.busy.store(false, .release);
-        return if (slot.key == key) slot.value else null;
+        return if (slot.key & ~regional_bit == key) .{ .value = slot.value, .regional = slot.key & regional_bit != 0 } else null;
     }
     fn put(slot: *Normal, key: u64, value: Term) void {
         if (slot.busy.cmpxchgStrong(false, true, .acquire, .monotonic) != null) return;
@@ -153,6 +155,12 @@ pub fn Solver(comptime Q: type) type {
         cycles: usize = 0,
         closure_reads: usize = 0,
         trace: ?*scope.Trace = null,
+        /// Whether the goals proved so far compared types whose lifetimes this
+        /// table does not know. Kept with each cached answer. The root goal
+        /// then owes itself, so no caller can take the answer for a full proof.
+        regional: bool = false,
+        /// Set by `evaluate` as it returns: this goal's own step ignored no lifetime.
+        uniform: bool = false,
         pub fn init(q: Q, table: *infer.Table, cache: *Cache, env: Term) Self {
             return .{ .ts = table.ts, .q = q, .table = table, .cache = cache, .env = env };
         }
@@ -206,7 +214,11 @@ pub fn Solver(comptime Q: type) type {
             if (s.depth != 0 or s.table.loops.items.items.len == 0) return result;
             return switch (result.status) {
                 .yes, .overflow => result,
-                .no, .ambiguous => try @import("../members.zig").prove(s, input) orelse result,
+                .no, .ambiguous => {
+                    const other = try @import("../members.zig").prove(s, input) orelse return result;
+                    if (other.status == .yes and s.sensitive(input)) try s.oweGoal(input, true);
+                    return other;
+                },
             };
         }
         fn search(s: *Self, input: Term) anyerror!Result {
@@ -216,7 +228,10 @@ pub fn Solver(comptime Q: type) type {
             const rejected = k | (1 << 63);
             if (global) {
                 const hit = s.cache.slot(k).load(.monotonic);
-                if (hit == k) return yes;
+                if (hit == k or hit == k | regional_bit) {
+                    if (hit != k) try s.ignored(g);
+                    return yes;
+                }
                 if (hit == rejected) return no(g);
             }
             if (s.depth == 0) s.remaining = s.goal_limit;
@@ -254,16 +269,23 @@ pub fn Solver(comptime Q: type) type {
             if (comptime @import("builtin").is_test) if (s.depth == 1) {
                 _ = s.cache.evaluations.fetchAdd(1, .monotonic);
             };
+            const outside = s.regional;
+            s.regional = false;
+            s.uniform = false;
+            defer s.regional = s.regional or outside;
             var result = s.evaluate(g) catch |err| switch (err) {
                 error.InferenceOverflow, error.FoldOverflow, error.BinderOverflow => overflow(g),
                 else => return err,
             };
+            const inner = s.regional;
+            const regional = result.status == .yes and (inner or (!s.uniform and s.sensitive(g)));
+            s.regional = regional;
             const independent = reads == s.closure_reads;
             // The cache has no room for a debt, so a proof that owes one runs again.
             const indebted = s.table.owed.items.len != snap.owed;
             if (independent and !indebted and result.status == .yes) {
                 // Only the fixed point at the root can publish provisional successes.
-                if (global and (before == s.cycles or s.depth == 1)) s.cache.slot(k).store(k, .monotonic);
+                if (global and (before == s.cycles or s.depth == 1)) s.cache.slot(k).store(if (regional) k | regional_bit else k, .monotonic);
             }
             if (global and independent and before == s.cycles and result.status == .no and result.failed == g)
                 s.cache.slot(k).store(rejected, .monotonic);
@@ -273,7 +295,38 @@ pub fn Solver(comptime Q: type) type {
                 }
                 if (indebted and result.status == .yes) try s.keepOwed(snap) else s.table.rollback(snap);
             } else s.table.commit(snap);
+            if (regional and s.depth == 1) try s.oweGoal(g, !inner);
             return result;
+        }
+        fn ignored(s: *Self, g: Term) !void {
+            s.regional = true;
+            if (s.depth == 0) try s.oweGoal(g, false);
+        }
+        /// `goal` holds only if its lifetimes agree, which the table's owner has to show.
+        /// `alone`: no other goal of its proof ignored one.
+        pub fn oweGoal(s: *Self, goal: Term, alone: bool) !void {
+            if (s.table.erased) try s.table.owed.append(s.table.a, .{ .open = alone and !outlives.mentions(s.ts, goal), .def = .none, .need = .{ .goal = goal }, .args = .no_args });
+        }
+        /// Whether the answer to `g` can depend on lifetimes.
+        fn sensitive(s: *Self, g: Term) bool {
+            const k = s.ts.get(g);
+            // Learning a projection's value compares nothing with it.
+            if (k == .is_projection and s.ts.tag(k.is_projection.term.term()) == .infer)
+                return s.ts.flags(k.is_projection.args).has_infer or outlives.mentions(s.ts, k.is_projection.args);
+            // A variable can still become a type with lifetimes.
+            if (!s.ts.flags(g).has_infer and !outlives.mentions(s.ts, g)) return false;
+            return switch (k) {
+                .is_trait => |p| !outlives.indifferent(s.q.langOf(p.trait)),
+                .is_projection => true,
+                else => false,
+            };
+        }
+        /// An impl whose header takes any lifetimes. What its conditions ignore, they say themselves.
+        fn takesAny(s: *Self, id: Def) !bool {
+            var seen: outlives.Repeats = .{ .ts = s.ts };
+            defer seen.seen.deinit(s.ts.allocator());
+            _ = try seen.visit((try s.q.impl(id)).trait.?.args);
+            return !seen.sensitive;
         }
         /// Forget a finished proof's variables, but not what it owes.
         fn keepOwed(s: *Self, snap: infer.Snapshot) !void {
@@ -306,7 +359,7 @@ pub fn Solver(comptime Q: type) type {
             if (walk.here) try walk.found.append(s.ts.allocator(), .re_static);
             for (walk.found.items) |t| {
                 const subject = try s.table.resolve(try s.asCompared(try fold.subst(s.ts, t, args)));
-                try s.table.owed.append(s.table.a, .{ .def = id, .predicate = null, .args = args, .subject = subject });
+                try s.table.owed.append(s.table.a, .{ .def = id, .need = .header, .args = args, .subject = subject });
             }
         }
         fn owe(s: *Self, def: Def, predicate: usize, pred: Term, args: Term) !void {
@@ -315,7 +368,7 @@ pub fn Solver(comptime Q: type) type {
                 if (try outlives.judge(s.ts, s.q, s.env, {}, x.subject, x.bound) == .proved) return;
                 if (try outlives.implied(s.ts, s.q, def, pred, false)) return;
             }
-            try s.table.owed.append(s.table.a, .{ .def = def, .predicate = @intCast(predicate), .args = args });
+            try s.table.owed.append(s.table.a, .{ .def = def, .need = .{ .predicate = @intCast(predicate) }, .args = args });
         }
         fn evaluate(s: *Self, input: Term) anyerror!Result {
             const ts = s.ts;
@@ -389,7 +442,9 @@ pub fn Solver(comptime Q: type) type {
                         inline .is_trait, .is_projection => |*p| p.args = normalized,
                         else => unreachable,
                     }
-                    return s.prove(try ts.make(kind));
+                    const answer2 = try s.prove(try ts.make(kind));
+                    s.uniform = true;
+                    return answer2;
                 }
             }
             const tr = switch (kind) {
@@ -414,7 +469,9 @@ pub fn Solver(comptime Q: type) type {
             }
             if (s.q.kind(tr) == .trait_alias) {
                 if (neg or kind != .is_trait or constness != .not) return error.UnsupportedTraitAliasGoal;
-                return (try s.conditions(tr, trait_args, constness)).result;
+                const answer = (try s.conditions(tr, trait_args, constness)).result;
+                s.uniform = true;
+                return answer;
             }
             if (comptime witness.known(Q)) if (ts.tag(t) == .via) switch (try witness.source(s.q, s.table.a, tr, ts.get(t).via.witness)) {
                 .refused => return no(g),
@@ -433,7 +490,11 @@ pub fn Solver(comptime Q: type) type {
             var refused: ?Result = null;
             const r = try s.choose(tr, trait_args, neg, constness, &chosen, &refused);
             if (chosen) |inst| {
-                if (kind == .is_trait) return yes;
+                const uniform = !s.sensitive(g) or try s.takesAny(inst.def);
+                if (kind == .is_trait) {
+                    s.uniform = uniform;
+                    return yes;
+                }
                 const p = kind.is_projection;
                 const imp = try s.q.impl(inst.def);
                 const own = imp.provides(s.q, p.def);
@@ -444,11 +505,14 @@ pub fn Solver(comptime Q: type) type {
                 // An impl's region that nothing fixes matters only where the value names it.
                 if (value.isLocal() and !args.isLocal()) return ambiguous;
                 var expected = p.term.term();
+                // Learning the value compares nothing.
+                const learns = uniform and ts.tag(s.table.shallow(expected)) == .infer;
                 if (value == expected) return yes;
                 const answer = try s.normalize(&value);
                 if (answer.status != .yes) return answer;
                 const rhs = try s.normalize(&expected);
                 if (rhs.status != .yes) return rhs;
+                s.uniform = learns;
                 return if (try eq(s.table, value, expected)) yes else no(g);
             }
             if (r) |answer| return answer;
@@ -457,7 +521,11 @@ pub fn Solver(comptime Q: type) type {
             // rule. Elsewhere a blanket impl's condition says nothing about
             // the types that the language covers itself.
             if (refused) |answer| if ((try s.q.trait(tr)).flags.auto) return answer;
-            if (try builtin.evaluate(s, g)) |answer| return answer;
+            if (try builtin.evaluate(s, g)) |answer| {
+                // These go part by part, and each part is a goal.
+                s.uniform = kind == .is_trait and ((try s.q.trait(tr)).flags.auto or if (s.q.langOf(tr)) |l| l == .copy or l == .clone else false);
+                return answer;
+            }
             // Every impl and builtin rule refused the goal as it stands. What inference
             // still learns only narrows it, unless the self type itself is open.
             if (openSelf(ts, t)) return ambiguous;
@@ -492,10 +560,14 @@ pub fn Solver(comptime Q: type) type {
             const closed = !flags.has_infer and !s.env.isLocal() and s.trace == null;
             const k = (1 << 62) | (@as(u64, @backingInt(s.env)) << 30) | @backingInt(t.*);
             const slot = &s.cache.forms[(k *% 0x9e3779b97f4a7c15) >> 54];
-            if (closed) if (slot.get(k)) |value| {
-                t.* = value;
+            if (closed) if (slot.get(k)) |hit| if (!hit.regional or s.depth != 0 or !s.table.erased) {
+                s.regional = s.regional or hit.regional;
+                t.* = hit.value;
                 return yes;
             };
+            const outside = s.regional;
+            s.regional = false;
+            defer s.regional = s.regional or outside;
             const reads = s.closure_reads;
             const cycles = s.cycles;
             if (@import("builtin").is_test) _ = s.cache.normalizations.fetchAdd(1, .monotonic);
@@ -541,7 +613,7 @@ pub fn Solver(comptime Q: type) type {
                 if (!rewritten or !s.ts.flags(value).has_alias) {
                     const independent = closed and !value.isLocal() and reads == s.closure_reads and s.table.owed.items.len == snap.owed;
                     retain_bindings = !independent;
-                    if (independent and cycles == s.cycles) slot.put(k, value);
+                    if (independent and cycles == s.cycles) slot.put(if (s.regional) k | regional_bit else k, value);
                     t.* = value;
                     return yes;
                 }
@@ -678,6 +750,8 @@ pub fn Solver(comptime Q: type) type {
             if (comptime witness.known(Q)) if (receiver and witness.direct(s.q, id, imp) and !try witness.agrees(s, id, tr, args)) return null;
             const vars = try s.instance(id, args) orelse return null;
             try s.oweHeader(id, imp.trait.?.args, vars);
+            // The caller compares a projection's value.
+            if (kind == .is_projection or !try s.takesAny(id)) if (s.sensitive(g)) try s.oweGoal(g, true);
             for (try s.q.predicates(id), 0..) |p, i| {
                 if (outlives.is(ts, p)) {
                     try s.owe(id, i, p, vars);
