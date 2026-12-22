@@ -75,6 +75,8 @@ pub const Facts = struct {
     /// What a pattern compares with, part by part, by its expression.
     values: IdMap(hir.Expr, ty.Term) = .empty,
     offset_of: ?ids.Def = null,
+    /// The strings among those parts, by the reference to them.
+    texts: IdMap(ty.Term, ids.Symbol) = .empty,
     /// Compares two strings.
     textual: ?@FieldType(typed.Resolution, "item") = null,
     closures: IdMap(ids.Def, usize) = .empty,
@@ -200,6 +202,13 @@ pub const Facts = struct {
         if (ts.tag(v) != .ct_tree) return;
         const x = ts.get(v).ct_tree;
         var items = ts.items(x.fields);
+        if (patterns.textual(ts, x.ty)) {
+            const bytes = ts.items(ts.get(items[0].term()).ct_tree.fields);
+            const text = try solver.table.a.alloc(u8, bytes.len);
+            for (bytes, text) |b, *c| c.* = @intCast(ts.get(b.term()).ct_int.w0);
+            if (f.textual == null) f.textual = try @import("../../body/check/operator.zig").textual(ts, solver.q);
+            return f.texts.put(solver.table.a, v, try solver.q.symbol(text));
+        }
         if (ts.tag(x.ty) == .adt) {
             const enumeration = (try solver.q.adt(ts.get(x.ty).adt.def)).kind == .enum_;
             try f.variant(solver, x.ty, if (enumeration) ts.get(items[0].term()).ct_int.w0 else 0);
