@@ -31,6 +31,15 @@ pub fn pointee(ts: ty.Types, t: ty.Ty) !ty.Ty {
     };
 }
 
+/// Whether a value of one type can go where the other is written. Pointers to functions, which can be deep inside,
+/// differ in the lifetimes that they bind: `fn(&'static str)` takes a `for<'a> fn(&'a str)`. The checks before this
+/// decided which way it goes.
+pub fn agrees(a: std.mem.Allocator, ts: ty.Types, value: ty.Ty, place: ty.Ty) !bool {
+    if (value == place) return true;
+    var table = @import("../types/infer.zig").Table.codegen(a, ts);
+    return @import("../types/relate.zig").eq(&table, value, place);
+}
+
 pub fn thinWith(ts: ty.Types, t: ty.Ty, table: ?*const records_api.Table) !void {
     if (ts.tag(t) == .fn_ptr) return;
     _ = try pointee(ts, t);

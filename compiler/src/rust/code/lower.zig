@@ -292,6 +292,9 @@ pub const Context = struct {
     pub fn integer(c: *Context, op: graph.Operand) !Integer {
         return Integer.of(c.ts, try c.operandType(op));
     }
+    pub fn agrees(c: *Context, value: ty.Ty, place: ty.Ty) !bool {
+        return places.agrees(c.b.allocator, c.ts, value, place);
+    }
     pub fn operandType(c: *Context, op: graph.Operand) !ty.Ty {
         return switch (op) {
             .copy, .move => |p| (try c.slot(p)).t,
@@ -346,7 +349,7 @@ pub const Context = struct {
         if (records_api.nominal(c.ts, dest.t)) return records_api.assign(c, dest, r);
         if (c.ts.tag(dest.t) == .array) return arrays.assign(c, dest, r);
         if (dest.t != ty.Ty.unit and c.ts.tag(dest.t) == .tuple and r == .use) {
-            if (try c.operandType(r.use) != dest.t) return error.InvalidAssignment;
+            if (!try c.agrees(try c.operandType(r.use), dest.t)) return error.InvalidAssignment;
             return values.put(c, dest, try values.read(c, r.use));
         }
         if (dest.t != ty.Ty.unit and c.ts.tag(dest.t) == .tuple and r == .aggregate) {
@@ -359,7 +362,7 @@ pub const Context = struct {
             if (r.aggregate.fields.len != 2) return error.InvalidPair;
             const operands = try range(graph.Operand, c.body.operands, r.aggregate.fields);
             for (elements, operands) |field, op| {
-                if (field.term() != try c.operandType(op)) return error.InvalidField;
+                if (!try c.agrees(try c.operandType(op), field.term())) return error.InvalidField;
                 _ = try places.width(c.ts, field.term(), c.records);
             }
             // Either source can alias either destination.
@@ -390,7 +393,7 @@ pub const Context = struct {
         if (values.empty(dest.t)) {
             switch (r) {
                 .aggregate => |ag| if (ag.kind == .tuple and ag.fields.len == 0) return,
-                .use => |v| return if (try c.operandType(v) != dest.t) error.InvalidAssignment,
+                .use => |v| return if (!try c.agrees(try c.operandType(v), dest.t)) error.InvalidAssignment,
                 else => {},
             }
             return error.GapUnitValue;

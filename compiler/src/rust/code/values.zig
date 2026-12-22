@@ -185,7 +185,7 @@ pub fn aggregate(c: *C, dest: places.Slot, ops: []const g.Operand, fields: []con
     const held = try c.b.allocator.alloc(Value, ops.len);
     defer c.b.allocator.free(held);
     for (ops, fields, held) |op, t, *v| {
-        if (try c.operandType(op) != t) return error.InvalidField;
+        if (!try c.agrees(try c.operandType(op), t)) return error.InvalidField;
         v.* = try read(c, op);
         if (v.* != .memory) continue;
         const src = switch (op) {

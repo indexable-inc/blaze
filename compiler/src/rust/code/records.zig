@@ -256,7 +256,7 @@ pub fn assign(c: *C, dest: Slot, r: g.Rvalue) !void {
     if (rec.enumeration) |e| return enums.assign(c, dest, e, r);
     switch (r) {
         .use => |op| {
-            if (try c.operandType(op) != dest.t) return error.InvalidAssignment;
+            if (!try c.agrees(try c.operandType(op), dest.t)) return error.InvalidAssignment;
             try values.put(c, dest, try values.read(c, op));
         },
         .aggregate => |ag| {
@@ -271,7 +271,7 @@ pub fn assign(c: *C, dest: Slot, r: g.Rvalue) !void {
             if (!rec.scalars(c.ts)) return values.aggregate(c, dest, fields, rec.fields[part.start..][0..part.len], rec.info.offsets[part.start..][0..part.len]);
             var parts: [2]V = @splat(ssa.NONE);
             for (fields, rec.fields, parts[0..fields.len]) |op, t, *v| {
-                if (try c.operandType(op) != t) return error.InvalidField;
+                if (!try c.agrees(try c.operandType(op), t)) return error.InvalidField;
                 v.* = try floats.bits(c.b, try c.operand(op), .u64);
             }
             try values.put(c, dest, if (fields.len == 1) .{ .word = parts[0] } else .{ .pair = .{ .lo = parts[0], .hi = parts[1] } });

@@ -227,7 +227,7 @@ pub fn assign(c: *C, dest: places.Slot, e: Enum, r: g.Rvalue) !void {
             try values.put(c, dest, .{ .word = word });
         },
         .use => |op| {
-            if (try c.operandType(op) != dest.t) return error.InvalidEnum;
+            if (!try c.agrees(try c.operandType(op), dest.t)) return error.InvalidEnum;
             try values.put(c, dest, try values.read(c, op));
         },
         else => return error.GapEnumRvalue,

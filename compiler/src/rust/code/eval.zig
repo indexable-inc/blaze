@@ -454,7 +454,7 @@ pub const Frame = struct {
             .use => |op| switch (op) {
                 .copy, .move => |p| {
                     const src = try self.place(p);
-                    if (dst.t != src.t) return error.InvalidAssignment;
+                    if (!try @import("places.zig").agrees(self.a, self.ts, src.t, dst.t)) return error.InvalidAssignment;
                     const s = try self.shape(dst.t);
                     try self.charge(s.size);
                     try self.mem.copy(dst.address, src.address, s.size, dst.by(src.by(s.alignment)), false);
@@ -726,7 +726,7 @@ pub const Frame = struct {
         if (!variadic and operands.len != callee.args) return error.CallArity;
         const dest = try self.place(call.dest);
         if (call.target == null and dest.t != ty.Ty.never) return error.InvalidDivergingCall;
-        if (dest.t != callee.locals[0].ty) return error.CallResultType;
+        if (!try @import("places.zig").agrees(self.a, self.ts, callee.locals[0].ty, dest.t)) return error.CallResultType;
         const about = try self.known.localsOf(self.a, self.ts, self.loaded.pool, callee);
         if (resolved) |v| {
             if ((try virtual.behind(self.ts, self.table, callee.locals[1].ty, v.declared)).from != v.receiver.t) return error.InvalidVtableReceiver;
