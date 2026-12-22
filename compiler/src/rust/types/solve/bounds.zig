@@ -30,8 +30,9 @@ const query = @import("../query.zig");
 const Def = @import("../../ids.zig").Def;
 const A = std.mem.Allocator;
 /// A list of bounds with all that their supertraits imply ends, unless a trait is its own supertrait.
-/// The list says nothing until it is this long, and then `endless` has to.
-pub const long = 1024;
+/// The list says nothing until it is this long, and then `endless` has to. Each bound of a list without end
+/// can name a longer type than the one before, so the cost is the square of this.
+pub const long = 64;
 pub fn endless(a: A, ts: ty.Types, q: anytype, preds: anytype) !bool {
     var seen: IdMap(Def, bool) = .empty;
     defer seen.deinit(a);

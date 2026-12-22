@@ -20,6 +20,11 @@ fn table(cases: []const struct { []const u8, ?[]const u8 }) !void {
     }
 }
 
+test "rust.items a trait whose bound on an associated type needs the trait itself has no end" {
+    // The query of the trait itself says E0391 for it, as rustc does.
+    try table(&.{.{ "trait Up{type T;} trait Down:Up<T:Down>{}", "E0275" }});
+}
+
 // Every row was run through rustc.
 test "rust.items a lifetime of a binder that its result names is one that its inputs decide" {
     const more = " #[lang=\"future_trait\"] trait Fut{#[lang=\"future_output\"] type Output;} #[rustc_builtin_macro(define_opaque)] macro define_opaque($t:tt){} trait N<Y>{type O;} struct V<T>(T); impl<T,Y> N<Y> for V<T>{type O=u8;}" ++
