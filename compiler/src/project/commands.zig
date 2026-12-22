@@ -398,11 +398,12 @@ test "rust.check build writes a program for every target from any machine" {
         \\#[lang = "panic_cannot_unwind"] fn stuck() -> ! { loop {} }
         \\#[lang = "eh_personality"] fn personality() {}
         \\unsafe extern "C" { fn abs(x: i32) -> i32; }
-        \\#[cfg(target_os = "macos")] fn system() -> i32 { 1 }
-        \\#[cfg(target_os = "linux")] fn system() -> i32 { 2 }
-        \\#[cfg(target_arch = "x86_64")] fn machine() -> i32 { 10 }
-        \\#[cfg(target_arch = "aarch64")] fn machine() -> i32 { 20 }
-        \\#[unsafe(no_mangle)] extern "C" fn main() -> i32 { unsafe { abs(-system() - machine()) } }
+        \\// Without a library nothing says what a panic does, so this calls no Rust function.
+        \\#[cfg(target_os = "macos")] const SYSTEM: i32 = 1;
+        \\#[cfg(target_os = "linux")] const SYSTEM: i32 = 2;
+        \\#[cfg(target_arch = "x86_64")] const MACHINE: i32 = 10;
+        \\#[cfg(target_arch = "aarch64")] const MACHINE: i32 = 20;
+        \\#[unsafe(no_mangle)] extern "C" fn main() -> i32 { unsafe { abs(-SYSTEM - MACHINE) } }
     });
     const root = try tmp.dir.realPathFileAlloc(t.io, "app", a);
     for (std.enums.values(Target), [_]S{ "\xcf\xfa\xed\xfe", "\x7fELF", "\x7fELF" }, [_]u8{ 21, 22, 12 }) |target, magic, code| {

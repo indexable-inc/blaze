@@ -39,6 +39,11 @@ pub const Field = struct {
     width: Count = .none,
     precision: Count = .none,
     style: Style = .display,
+
+    fn plain(f: Field) bool {
+        return f.style == .display and f.fill == ' ' and f.alignment == null and f.sign == .none and
+            !f.alternate and !f.zero_pad and f.width == .none and f.precision == .none;
+    }
 };
 
 const Parser = struct {
@@ -360,6 +365,34 @@ pub const Input = struct {
     fields: []const Field,
     bindings: Bindings,
 
+    /// How the text names one input.
+    pub const Use = struct {
+        placeholders: u32 = 0,
+        /// `{}` without options.
+        plain: u32 = 0,
+        /// `{}` or `{:?}` with any options.
+        shown: u32 = 0,
+        counts: u32 = 0,
+    };
+
+    pub fn uses(self: Input, a: A) ![]const Use {
+        const out = try a.alloc(Use, self.args.len);
+        @memset(out, .{});
+        for (self.fields) |f| {
+            const use = &out[self.bindings.index(f.argument)];
+            use.placeholders += 1;
+            use.plain += @intFromBool(f.plain());
+            use.shown += @intFromBool(switch (f.style) {
+                .display, .debug, .lower_hex_debug, .upper_hex_debug => true,
+                .binary, .octal, .lower_hex, .upper_hex, .lower_exp, .upper_exp, .pointer => false,
+            });
+            for ([_]Count{ f.width, f.precision }) |c| {
+                if (c == .argument) out[self.bindings.index(c.argument)].counts += 1;
+            }
+        }
+        return out;
+    }
+
     /// Call expression once per input in source order, even for repeated references.
     pub fn lower(self: Input, a: A, callbacks: anytype) !Lowered {
         const args = try a.alloc(ids.Expr, self.args.len);
@@ -394,7 +427,7 @@ pub const Input = struct {
             } };
         }
         pieces[n] = .{ .text = self.texts[self.fields.len] };
-        return .{ .args = args, .pieces = pieces };
+        return .{ .args = args, .pieces = pieces, .written = args.len != 0 };
     }
 };
 
@@ -492,6 +525,8 @@ pub const Lowered = struct {
     /// Decoded text and placeholders in order.
     pieces: []const union(enum) { text: ids.Symbol, arg: struct { index: u32, constructor: ids.Symbol, options: Options } },
     args: []const ids.Expr,
+    /// The source has arguments, even if folding left none. A constant may not format those.
+    written: bool,
     pub const Amount = union(enum) { none, literal: u32, arg: u32 };
     pub const Options = struct { fill: u21 = ' ', alignment: enum { none, left, right, center } = .none, plus: bool = false, minus: bool = false, alternate: bool = false, zero: bool = false, debug_hex: enum { none, lower, upper } = .none, width: Amount = .none, precision: Amount = .none };
 };
