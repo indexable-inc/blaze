@@ -93,7 +93,7 @@ fn unsizes(c: anytype, source: T, target: T) !bool {
     return false;
 }
 
-fn proves(c: anytype, comptime item: @import("../../types/query.zig").LangItem, from: T, to: T) !bool {
+pub fn proves(c: anytype, comptime item: @import("../../types/query.zig").LangItem, from: T, to: T) !bool {
     const tr = c.q.lang(item) orelse return false;
     var s = solver.Solver(@TypeOf(c.q)).init(c.q, &c.table, c.cache, try calls.environment(c));
     const snap = c.table.snapshot();
