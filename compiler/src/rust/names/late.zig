@@ -592,7 +592,7 @@ pub const Walk = struct {
             inline .ty_macro, .pat_macro, .expr_macro, .stmt_macro, .item_macro_call => |p, tag| try w.expansion(p.path, p.args, switch (tag) {
                 .ty_macro => .whole_ty,
                 .pat_macro => .whole_pat,
-                .expr_macro => .whole_expr,
+                .expr_macro => .called_expr,
                 .stmt_macro, .item_macro_call => .stmts,
                 else => unreachable,
             }),
@@ -739,6 +739,15 @@ test "rust.names macros written in a loop use its label, and given blocks end st
         // Not a label from the call, and not through a closure.
         .{ "macro_rules! next { () => { continue 'a } } fn f() { 'a: loop { next!(); } }", 1 },
         .{ "fn f() { 'a: loop { macro_rules! next { () => { break 'a } } || next!(); } }", 1 },
+        .{ "trait A { type E; fn a() -> Self::E; } macro_rules! e { ($t:ty, $r:ty) => { fn f() -> <$t as $r>::E { <$t as $r>::a() } } } struct R; e!(R, crate::A);", 0 },
+        .{ "mod m { pub trait A { fn a(); } } macro_rules! e { ($r:ty) => { fn f() { <R as $r::A>::a() } } } struct R; e!(m);", 2 },
+        .{ "macro_rules! e { () => { struct X; } } macro_rules! h { ($e:expr) => { $e; let _ = X; } } fn f() { h!(e!()); }", 0 },
+        .{ "macro_rules! e { () => { struct X; } } macro_rules! h { () => { e!() } } fn f() { h!{} let _ = 1; }", 0 },
+        .{ "macro_rules! e { () => { struct X; } } fn f() { e!() }", 1 },
+        .{ "macro_rules! e { () => {} } fn f() { e!() }", 1 },
+        .{ "macro_rules! e { () => { { 1 } == 1 } } fn f() -> bool { e!() }", 0 },
+        .{ "fn g() {} macro_rules! e { () => { g(); } } fn f() { e!() }", 0 },
+        .{ "fn g() {} macro_rules! e { () => { g(); g(); } } fn f() { e!() }", 1 },
         .{ "macro_rules! step { ($e:expr, $n:ident) => { $e $n += 1; } } fn f() { let mut n = 0; step!({ n = 2; }, n); step!(if true {}, n); step!(match n { _ => {} }, n); }", 0 },
     }) |case| {
         errdefer std.debug.print("{s}\n", .{case[0]});

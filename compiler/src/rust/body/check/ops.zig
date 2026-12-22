@@ -21,6 +21,20 @@ fn pointer(ts: ty.Types, v: T, m: ty.Mutability) !T {
     return ts.make(.{ .ptr = .{ .ty = v, .mutability = m } });
 }
 
+/// Whether an undecided type is that of a binding, or already has to be `Sized`.
+fn hasSize(c: anytype, e: E, v: T) bool {
+    if (comptime !@hasField(@TypeOf(c.q.*), "db")) return false;
+    const x = c.b.exprs[@backingInt(e)];
+    if (x == .borrow and c.b.exprs[@backingInt(x.borrow.value)] == .local) return true;
+    const tr = c.q.lang(.sized) orelse return false;
+    var it = c.waits.on(c.table.root(v) orelse return false);
+    while (it.next()) |goal| {
+        const p = c.ts.get(goal.pred);
+        if (p == .is_trait and p.is_trait.trait == tr and p.is_trait.polarity == .positive and c.table.shallow(c.ts.items(p.is_trait.args)[0].term()) == v) return true;
+    }
+    return false;
+}
+
 fn unsizes(c: anytype, e: E, from: T, to: T) !bool {
     const a = c.table.shallow(from);
     const b = c.table.shallow(to);
@@ -28,8 +42,8 @@ fn unsizes(c: anytype, e: E, from: T, to: T) !bool {
     const y = c.ts.get(b);
     const structural = x == .adt and y == .adt and x.adt.def == y.adt.def;
     if (structural and try eq(&c.table, a, b)) return false;
-    // `&1` is a `&dyn Debug` whichever integer it turns out to be.
-    if ((y == .dynamic or structural or x == .param) and !(x == .infer and x.infer.kind == .general) and y != .infer and a != b) {
+    // `&1` is a `&dyn Debug` whichever integer it turns out to be, and so is `&e` once `e` is known to have a size.
+    if ((y == .dynamic or structural or x == .param) and !(x == .infer and x.infer.kind == .general and !(y == .dynamic and hasSize(c, e, a))) and y != .infer and a != b) {
         // Only a bound makes a parameter unsize to such a type. Without one, `&T` can still deref to it.
         if (x == .param and y != .dynamic and !try @import("join.zig").proves(c, .unsize, a, b)) return false;
         const tr = c.q.lang(.unsize) orelse return error.MissingUnsize;
@@ -88,7 +102,9 @@ pub fn coerce(c: anytype, e: E, from: T, to: T) anyerror!T {
         return b;
     }
     // Relating `P<?T>` to `P<[u8]>` would choose `?T`, which a goal can already say is `[u8; 1]`.
-    if (a != b and c.ts.tag(a) == .adt and c.ts.tag(b) == .adt and c.ts.get(a).adt.def == c.ts.get(b).adt.def and c.ts.flags(try c.table.resolve(a)).has_infer)
+    // `Rc<?T>` can already be the `Rc<dyn Tr>` that the source unsizes to.
+    if (a != b and c.ts.tag(a) == .adt and c.ts.tag(b) == .adt and c.ts.get(a).adt.def == c.ts.get(b).adt.def and
+        (c.ts.flags(try c.table.resolve(a)).has_infer or c.ts.flags(try c.table.resolve(b)).has_infer))
         try calls.solve(c, false);
     // `Hp<{ LEN }>` and `Hp<32>` are one type, and not one that unsizes to the other.
     const settled = a == b or try settle(c, e, &a, &b);
@@ -228,6 +244,33 @@ fn builtin(ts: ty.Types, v: T) bool {
     };
 }
 
+/// `1 << &n` on numbers is the built-in operator, whose type is that of its left side: many impls fit the literal.
+fn throughReference(c: anytype, e: E, op: h.Op, written_left: T, written_right: T, out: T) !void {
+    if (c.scopes.now != null) return;
+    const left = behind(c, written_left);
+    const right = behind(c, written_right);
+    const l = number(c.ts, left) orelse return;
+    const r = number(c.ts, right) orelse return;
+    const shift = op == .shl or op == .shr;
+    if (l != r or (shift and l == .float)) return;
+    if (!shift and !try eq(&c.table, left, right)) return c.fault(e, .mismatched_types, right, left);
+    if (!try eq(&c.table, out, left)) return c.fault(e, .mismatched_types, left, out);
+}
+fn behind(c: anytype, t: T) T {
+    const k = c.ts.get(c.table.shallow(t));
+    return if (k == .ref) c.table.shallow(k.ref.ty) else c.table.shallow(t);
+}
+fn number(ts: ty.Types, t: T) ?enum { int, float } {
+    const k = ts.get(t);
+    if (k == .infer) return switch (k.infer.kind) {
+        .int => .int,
+        .float => .float,
+        else => null,
+    };
+    const c = class(ts, t);
+    return if (integer(c)) .int else if (c == .float) .float else null;
+}
+
 fn comparison(op: h.Op) bool {
     return switch (op) {
         .eq, .ne, .lt, .le, .gt, .ge => true,
@@ -301,7 +344,11 @@ pub fn infer(c: anytype, e: E, expected: ?T) anyerror!T {
             const right = try calls.known(c, try c.expr(x.rhs, want));
             // The library's impl for raw pointers compares them with this same operator.
             const raw = comparison(x.op) and c.ts.tag(left) == .ptr and c.ts.tag(right) == .ptr;
-            if (!raw and (!builtin(c.ts, left) or !builtin(c.ts, right))) return operator.binary(c, e, x, left, right, assign);
+            if (!raw and (!builtin(c.ts, left) or !builtin(c.ts, right))) {
+                const out = try operator.binary(c, e, x, left, right, assign);
+                if (!assign and !comparison(x.op)) try throughReference(c, e, x.op, left, right, out);
+                return out;
+            }
             if (x.op != .shl and x.op != .shr and !try eq(&c.table, left, right)) return c.fault(e, .mismatched_types, right, left);
             if (!logical and try scope.overrides(c, e, operator.traitOf(c.q, operator.of(x.op, assign).trait), &.{ left, right }))
                 return operator.binary(c, e, x, c.table.shallow(left), c.table.shallow(right), assign);
@@ -550,15 +597,12 @@ pub fn validate(c: anytype) !void {
             .cast => |x| {
                 const a = c.expr_ty[@backingInt(x.value)];
                 const b = c.expr_ty[i];
+                if (a == b or @TypeOf(c.*).coerces(c.ts.get(b))) continue;
                 const from = castClass(c.ts, a);
                 const to = castClass(c.ts, b);
-                if (a == b) continue;
                 if (from == .other or to == .other) {
                     const left = c.ts.get(a);
                     const right = c.ts.get(b);
-                    // Inference made this coercion, while the target could still constrain
-                    // generic arguments. A second one would adjust the value twice.
-                    if (@TypeOf(c.*).coerces(right)) continue;
                     if (left == .fn_def and (integer(to) or right == .ptr)) {
                         if (right == .ptr and !try knownThin(c, right.ptr.ty)) return c.fault(e, .invalid_cast, a, b);
                         try c.adjust(x.value, .reify_fn, try calls.pointer(c, left.fn_def.def, left.fn_def.args));
@@ -581,8 +625,11 @@ pub fn validate(c: anytype) !void {
                         }
                     }
                     if (try pointerCast(c, a, b)) {
-                        if (left == .ref and right == .ptr and left.ref.ty != right.ptr.ty)
-                            try c.adjust(x.value, .array_to_ptr, b);
+                        // `&mut [T; 2] as *mut T` lends the array as a pointer first.
+                        if (left == .ref and right == .ptr and left.ref.ty != right.ptr.ty) {
+                            try c.adjust(x.value, .{ .deref = null }, left.ref.ty);
+                            try c.adjust(x.value, .{ .borrow_raw = right.ptr.mutability }, try pointer(c.ts, left.ref.ty, right.ptr.mutability));
+                        }
                         continue;
                     }
                     if (left == .ref and (integer(to) or right == .ptr)) return c.fault(e, .invalid_cast, a, b);
