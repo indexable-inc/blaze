@@ -164,6 +164,8 @@ test "rust.mono constants and statics keep their memory from evaluation to nativ
         .{ "static COUNT: fn(i32) -> i32 = count; fn count(n: i32) -> i32 { match n { 0 => 3, _ => COUNT(n - 1) + 1 } } fn run() -> i32 { COUNT(4) }", 7 },
         .{ "macro_rules! fold { ($($n:literal)*) => { 0 $(+ step::<$n>() * 3 + step::<{ $n + 1 }>())* } } fn step<const N: i32>() -> i32 { N } fn run() -> i32 { fold!(1 2) }", 14 },
         .{ "struct W<const M: Mode>; impl<const M: Mode> W<M> { fn get(&self) -> i32 { read(M) } } const L: Mode = Mode::Level(16); fn run() -> i32 { W::<L>.get() * 100 + W::<{ Mode::Pair(1, 2) }>.get() }", 1603 },
+        // The body gives the constant its type and needs its value, inside a closure too.
+        .{ "struct S; impl S { fn m<const N: i32>(&self) -> i32 { N } } fn run() -> i32 { let c = |x: &S| x.m::<{ 1 + 2 }>(); c(&S) * 10 + S.m::<{ 2 + 2 }>() }", 34 },
     }) |case| {
         var arena = std.heap.ArenaAllocator.init(t.allocator);
         defer arena.deinit();

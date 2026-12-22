@@ -255,3 +255,19 @@ test "rust.code the opaque type of an alias is what its defining items give it" 
     // Two values of different types have no common layout.
     try std.testing.expectError(error.GapOpaqueInstantiation, @import("../programs.zig").expectProgram(prelude, "type L=impl Has; #[define_opaque(L)] fn m()->L{1u8} #[define_opaque(L)] fn k()->L{1u16} fn f()->i32{m().size()+k().size()}", 0));
 }
+
+test "rust.code a written cast adjusts its operand once" {
+    var rows: @import("../programs.zig").Rows = .{};
+    const items = "#[lang=\"copy\"] trait Copy {} #[lang=\"unsize\"] trait Unsize<T:?Sized> {} impl<T:?Sized> Copy for &T {} " ++
+        "trait Show{fn show(&self)->i32;} impl Show for i32{fn show(&self)->i32{*self}} ";
+    inline for (.{
+        "fn wide(x:&[i32;2])->&[i32]{x as &[i32]} fn f()->i32{match wide(&[30,7]){[a,b]=>*a+*b,_=>0}}",
+        "fn wide(x:&mut [i32;2])->&mut [i32]{x as &mut [i32]} fn f()->i32{match wide(&mut [30,7]){[a,b]=>*a+*b,_=>0}}",
+        "fn wide(x:&i32)->&dyn Show{x as &dyn Show} fn f()->i32{wide(&37).show()}",
+        // The target is known only after the cast, or is the type of the value.
+        "fn f()->i32{let x=&37; let y=x as _; let z:&i32=y; *z}",
+        // The two lifetimes need not agree, also inside a tuple.
+        "fn pair<'a>(x:(&'a i32,i32))->(&'a i32,i32){x as (&i32,i32)} fn f()->i32{let p=pair((&30,7)); *p.0+p.1}",
+    }) |row| rows.check(@import("../programs.zig").expectSource(items ++ row, 37));
+    try rows.end();
+}

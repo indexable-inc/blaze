@@ -1390,6 +1390,42 @@ test "rust.flow a parameter may be any pattern" {
     });
 }
 
+test "rust.flow a closure that casts a reference to a pointer borrows what it points at" {
+    try sources(false, [_]struct { []const u8, u16 }{
+        .{ "fn f(x:&mut i32) {let _=||{let mut p=x as *mut i32; g(&mut p)}; h(x);} fn g(p:&mut *mut i32){} fn h(x:&mut i32){}", 0 },
+        .{ "fn f(x:&mut i32)->i32 {let c=||{let _p=x as *const i32;}; let n=*x; c(); n}", 0 },
+        .{ "fn f(x:&mut i32) {let mut c=||{let _p=x as *mut i32;}; h(x); c();} fn h(x:&mut i32){}", 499 },
+        .{ "fn f(x:&mut i32) {let c=move||{let _p=x as *mut i32;}; h(x);} fn h(x:&mut i32){}", 382 },
+    });
+}
+
+test "rust.flow a pointer to an object goes to one with a shorter bound" {
+    try sources(false, [_]struct { []const u8, u16 }{
+        .{ "fn f<'a,X>(p:*mut (dyn T<O=X>+'a)) {g(p)} trait T{type O;} fn g<'b,X>(p:*mut (dyn T<O=X>+'b)){}", 0 },
+        .{ "fn f<'a,'b>(p:*mut (dyn T+'a))->*mut (dyn T+'b) where 'a:'b {p} trait T{}", 0 },
+        .{ "fn f<'a,'b>(p:*const (dyn T+'a))->*const (dyn T+'b) where 'a:'b {p} trait T{}", 0 },
+        .{ "fn f<'a,'b>(p:*mut (dyn T+'a))->*mut (dyn T+'b) {p} trait T{}", 1 },
+        .{ "fn f<'a,'b>(p:*mut *mut (dyn T+'a))->*mut *mut (dyn T+'b) where 'a:'b {p} trait T{}", 1 },
+    });
+}
+
+test "rust.flow a function pointer without lifetimes is 'static" {
+    try sources(false, [_]struct { []const u8, u16 }{
+        .{ "fn f()->i32 {h(P(k as fn(i32)->i32)).0(1)} struct P<F>(F); trait T{} impl<F:G+'static> T for P<F>{} trait G{} impl<R> G for fn(R)->R{} fn h<X:T>(x:X)->X{x} fn k(x:i32)->i32{x}", 0 },
+        .{ "fn f<A:'static>(x:fn(A)->A) {h(P(x))} struct P<F>(F); trait T{} impl<F:'static> T for P<F>{} fn h<X:T>(x:X){}", 0 },
+        .{ "fn f<A>(x:fn(A)->A) {h(P(x))} struct P<F>(F); trait T{} impl<F:'static> T for P<F>{} fn h<X:T>(x:X){}", 1 },
+        .{ "fn f<'a>(x:fn(&'a i32)) {h(P(x))} struct P<F>(F); trait T{} impl<F:'static> T for P<F>{} fn h<X:T>(x:X){}", 0 },
+    });
+}
+
+test "rust.flow a function that returns what its parameters say is a parser for any lifetime" {
+    try sources(false, [_]struct { []const u8, u16 }{
+        .{ "fn f<I:T,E>() {v(any::<I,E>)} trait T{type K;} enum R<A,B>{A(A),B(B)} fn any<I:T,E>(i:&mut I)->R<I::K,E>{loop{}} trait P<I,O,E>{} impl<F:FnMut(&mut I)->R<O,E>,I,O,E> P<I,O,E> for F{} fn v<I,O,E,X:P<I,O,E>>(x:X){}", 0 },
+        .{ "fn f<I,E>() {v(any::<I,E>)} enum R<A,B>{A(A),B(B)} fn any<I,E>(i:&mut I)->R<I,E>{loop{}} trait P<I,O,E>{} impl<F:FnMut(&mut I)->R<O,E>,I,O,E> P<I,O,E> for F{} fn v<I,O,E,X:P<I,O,E>>(x:X){}", 0 },
+        .{ "fn f<'a>() {v(any::<'a>)} fn any<'x:'x>(i:&mut i32)->&'x i32{loop{}} trait P{} impl<F:FnMut(&mut i32)->&'static i32> P for F{} fn v<X:P>(x:X){}", 1 },
+    });
+}
+
 test "rust.flow a borrowed constant lives forever" {
     try sources(false, [_]struct { []const u8, u16 }{
         .{ "fn f()->&'static [i32] {const S:&[i32]=&[1,-2]; S}", 0 },
