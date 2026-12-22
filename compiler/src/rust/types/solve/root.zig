@@ -709,10 +709,15 @@ pub fn Solver(comptime Q: type) type {
             const flags = s.ts.flags(args);
             if (flags.has_param or flags.has_infer or flags.has_placeholder or flags.has_err) return false;
             // These have bounds of their own, which come first.
-            return switch (s.ts.get(s.ts.items(args)[0].term())) {
-                .dynamic => false,
-                .alias => |a| a.kind == .projection,
-                else => true,
+            // `<<impl E as E>::J as I>::X` has what `impl E` declares of its J.
+            var of = s.ts.items(args)[0].term();
+            while (true) switch (s.ts.get(of)) {
+                .dynamic => return false,
+                .alias => |a| {
+                    if (a.kind != .projection) return false;
+                    of = s.ts.items(a.args)[0].term();
+                },
+                else => return true,
             };
         }
         /// Only the bounds in scope answer.
