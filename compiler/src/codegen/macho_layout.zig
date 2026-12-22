@@ -1,5 +1,6 @@
 //! Shared arm64 Mach-O wire layout. Callers choose text alignment and UUID input.
 const std = @import("std");
+const ssa = @import("../ir/ssa/mod.zig");
 const parallel_macho = @import("../fast/parallel_macho.zig");
 // Mach-O 64-bit ARM64 constants
 pub const MH_MAGIC_64: u32 = 0xFEED_FACF;
@@ -124,7 +125,19 @@ pub inline fn alignUp64(v: u64, a: u64) u64 {
 const seg_cmd_size: u32 = 72;
 const sect_size: u32 = 80;
 const dylinker_cmd_size: u32 = alignUp32(12 + @as(u32, @intCast(DYLD_PATH.len + 1)), 8);
-const dylib_cmd_size: u32 = alignUp32(24 + @as(u32, @intCast(LIBSYSTEM_PATH.len + 1)), 8);
+fn dylibSize(path: []const u8) u32 {
+    return alignUp32(24 + @as(u32, @intCast(path.len + 1)), 8);
+}
+fn loadDylib(w: *Writer, path: []const u8, version: u32, compatibility: u32) void {
+    const size = dylibSize(path);
+    w.u32Le(LC_LOAD_DYLIB);
+    w.u32Le(size);
+    w.u32Le(24); // name offset
+    w.u32Le(2); // timestamp
+    w.u32Le(version);
+    w.u32Le(compatibility);
+    w.paddedCString(path, size - 24);
+}
 const symtab_cmd_size: u32 = 24;
 const dysymtab_cmd_size: u32 = 80;
 const uuid_cmd_size: u32 = 24;
@@ -133,8 +146,11 @@ const main_cmd_size: u32 = 24;
 const codesig_cmd_size: u32 = 16;
 
 const mach_hdr_size: u32 = 32;
-fn commandSize(has_got: bool) u32 {
-    const data_sections: u32 = if (has_got) 2 else 1;
+fn dataSections(has_got: bool, initialized: bool) u32 {
+    return 1 + @as(u32, @intFromBool(has_got)) + @as(u32, @intFromBool(initialized));
+}
+fn commandSize(has_got: bool, initialized: bool) u32 {
+    const data_sections = dataSections(has_got, initialized);
     const fixups_cmd_size: u32 = if (has_got) 16 else 0;
     return seg_cmd_size + // __PAGEZERO
         (seg_cmd_size + sect_size) + // __TEXT + __text
@@ -147,12 +163,55 @@ fn commandSize(has_got: bool) u32 {
         uuid_cmd_size +
         build_ver_cmd_size +
         main_cmd_size +
-        dylib_cmd_size +
+        dylibSize(LIBSYSTEM_PATH) +
         codesig_cmd_size;
 }
 pub fn codeOffset(has_got: bool, alignment: u64) u64 {
-    return alignUp64(mach_hdr_size + commandSize(has_got), alignment);
+    return payloadOffset(has_got, false, alignment);
 }
+pub fn payloadOffset(has_got: bool, initialized: bool, alignment: u64) u64 {
+    return alignUp64(mach_hdr_size + commandSize(has_got, initialized), alignment);
+}
+
+/// Imports split by library, in symbol order, and the libraries to load beside libSystem.
+pub const Imports = struct {
+    ordinals: []u8,
+    paths: std.StringArrayHashMapUnmanaged(void),
+    load_size: u32,
+    /// Bytes of every symbol name and library path, with terminators.
+    pool_size: u64,
+
+    pub const Error = error{ InvalidSymbol, ImageTooLarge, TooManyLibraries, OutOfMemory };
+
+    pub fn init(a: std.mem.Allocator, symbols: []const []const u8, initialized: bool) Error!Imports {
+        var self: Imports = .{ .ordinals = try a.alloc(u8, symbols.len), .paths = .empty, .load_size = 0, .pool_size = 1 };
+        errdefer self.deinit(a);
+        const room = CS_PAGE_SIZE - mach_hdr_size - commandSize(symbols.len != 0, initialized);
+        for (symbols, self.ordinals) |symbol, *ordinal| {
+            const import = try ssa.Import.parse(symbol);
+            if (self.pool_size >= 1 << 23) return error.ImageTooLarge;
+            self.pool_size += import.name.len + @as(u64, if (import.name[0] == 1) 0 else 2);
+            ordinal.* = 1;
+            const path = import.library orelse continue;
+            if (std.mem.eql(u8, path, LIBSYSTEM_PATH)) continue;
+            const slot = try self.paths.getOrPut(a, path);
+            // dyld reads ordinals above 240 as special negative values.
+            if (slot.index + 2 > 240) return error.TooManyLibraries;
+            ordinal.* = @intCast(slot.index + 2);
+            if (slot.found_existing) continue;
+            // Load commands share the header page with everything before the code.
+            if (path.len >= room or dylibSize(path) > room - self.load_size) return error.TooManyLibraries;
+            self.load_size += dylibSize(path);
+        }
+        for (self.paths.keys()) |path| self.pool_size += path.len + 1;
+        return self;
+    }
+
+    pub fn deinit(self: *Imports, a: std.mem.Allocator) void {
+        a.free(self.ordinals);
+        self.paths.deinit(a);
+    }
+};
 
 pub const Signature = struct {
     pub const minimum_header = CS_SUPERBLOB_HDR + CS_CODEDIR_HDR + 1;
@@ -229,11 +288,14 @@ pub const Image = struct {
     text_size: u64,
     entry: u64,
     bss_size: u64,
+    globals_len: u64 = 0,
+    globals_alignment: u32 = 1,
     symbols: usize = 0,
+    imports: ?*const Imports = null,
     fixups_size: u64 = 0,
     signature: Signature,
 
-    pub fn bssAddress(self: Image) u64 {
+    pub fn globalsAddress(self: Image) u64 {
         return PAGEZERO_SIZE + self.text_size + alignUp64(self.symbols * 8, PAGE_SIZE);
     }
 
@@ -245,14 +307,17 @@ pub const Image = struct {
         const bss_size = self.bss_size;
         const has_got = self.symbols != 0;
         const got_file_size = alignUp64(self.symbols * 8, PAGE_SIZE);
-        const fixups_off = text_seg_size + got_file_size;
+        const initialized = self.globals_len != 0;
+        const data_file_size = got_file_size + alignUp64(self.globals_len, PAGE_SIZE);
+        const fixups_off = text_seg_size + data_file_size;
         const fixups_size = self.fixups_size;
         const sig_off = self.signature.offset;
         const sig_size = self.signature.size;
         const linkedit_size = sig_off - fixups_off + sig_size;
         const linkedit_vmsize = alignUp64(linkedit_size, PAGE_SIZE);
-        const sizeofcmds = commandSize(has_got);
-        const data_sections: u32 = if (has_got) 2 else 1;
+        const libraries: []const []const u8 = if (self.imports) |i| i.paths.keys() else &.{};
+        const sizeofcmds = commandSize(has_got, initialized) + if (self.imports) |i| i.load_size else 0;
+        const data_sections = dataSections(has_got, initialized);
         const fixups_cmd_size: u32 = if (has_got) 16 else 0;
         const ncmds: u32 = if (has_got) 13 else 12;
         // 1. mach_header_64 (32 bytes)
@@ -260,7 +325,7 @@ pub const Image = struct {
         w.u32Le(CPU_TYPE_ARM64);
         w.u32Le(CPU_SUBTYPE_ARM64_ALL);
         w.u32Le(MH_EXECUTE);
-        w.u32Le(ncmds);
+        w.u32Le(ncmds + @as(u32, @intCast(libraries.len)));
         w.u32Le(sizeofcmds);
         w.u32Le(MH_NOUNDEFS | MH_DYLDLINK | MH_TWOLEVEL | MH_PIE);
         w.u32Le(0); // reserved
@@ -308,13 +373,13 @@ pub const Image = struct {
         // 3b. LC_SEGMENT_64 __DATA (+ zero-fill section __bss for Darwin argc/argv globals)
         const data_vmaddr: u64 = PAGEZERO_SIZE + text_seg_size;
         w.u32Le(LC_SEGMENT_64);
-        const bss_vmaddr = data_vmaddr + got_file_size;
+        const bss_vmaddr = data_vmaddr + data_file_size;
         w.u32Le(seg_cmd_size + data_sections * sect_size);
         w.fixedName("__DATA");
         w.u64Le(data_vmaddr); // vmaddr
-        w.u64Le(std.math.add(u64, got_file_size, bss_size) catch return error.ImageTooLarge);
-        w.u64Le(if (has_got) text_seg_size else 0);
-        w.u64Le(got_file_size);
+        w.u64Le(std.math.add(u64, data_file_size, bss_size) catch return error.ImageTooLarge);
+        w.u64Le(if (data_file_size != 0) text_seg_size else 0);
+        w.u64Le(data_file_size);
         w.u32Le(VM_PROT_READ | VM_PROT_WRITE);
         w.u32Le(VM_PROT_READ | VM_PROT_WRITE);
         w.u32Le(data_sections);
@@ -331,6 +396,16 @@ pub const Image = struct {
             w.u32Le(0); // nreloc
             w.u32Le(S_NON_LAZY_SYMBOL_POINTERS);
             for (0..3) |_| w.u32Le(0); // reserved
+        }
+
+        if (initialized) {
+            w.fixedName("__data");
+            w.fixedName("__DATA");
+            w.u64Le(self.globalsAddress());
+            w.u64Le(self.globals_len);
+            w.u32Le(@intCast(text_seg_size + got_file_size));
+            w.u32Le(@ctz(self.globals_alignment));
+            for (0..6) |_| w.u32Le(0);
         }
 
         // section_64 __bss
@@ -401,13 +476,8 @@ pub const Image = struct {
         w.u64Le(0); // stacksize (default)
 
         // 11. LC_LOAD_DYLIB (/usr/lib/libSystem.B.dylib)
-        w.u32Le(LC_LOAD_DYLIB);
-        w.u32Le(dylib_cmd_size);
-        w.u32Le(24); // name offset
-        w.u32Le(2); // timestamp
-        w.u32Le(0x0547_0000); // current_version (1351.0.0)
-        w.u32Le(0x0001_0000); // compatibility_version (1.0.0)
-        w.paddedCString(LIBSYSTEM_PATH, dylib_cmd_size - 24);
+        loadDylib(w, LIBSYSTEM_PATH, 0x0547_0000, 0x0001_0000);
+        for (libraries) |path| loadDylib(w, path, 0, 0);
 
         if (has_got) {
             w.u32Le(LC_DYLD_CHAINED_FIXUPS);
@@ -437,4 +507,84 @@ pub fn writeUuid(out: *[16]u8, identifier: []const u8, content: []const u8) void
     uuid_bytes[8] = (uuid_bytes[8] & 0x3F) | 0x80;
 
     out.* = uuid_bytes;
+}
+
+test "rust.code Mach-O imports name the library that holds each symbol" {
+    const emit = @import("macho.zig").emitExecutable;
+    const t = std.testing;
+    const a = t.allocator;
+    const m = std.macho;
+    var code: @import("aarch64.zig").CompiledModule = .{};
+    defer code.deinit(a);
+    try code.words.append(a, 0xd65f03c0);
+    code.code_words = 1;
+    try code.fn_byte_offsets.append(a, 0);
+    const paths = [_][]const u8{ LIBSYSTEM_PATH, "@rpath/first.dylib", "@loader_path/second.dylib" };
+    const symbols = [_][]const u8{ "shared", paths[1] ++ "!shared", paths[2] ++ "!\x01_shared", paths[1] ++ "!shared", LIBSYSTEM_PATH ++ "!shared" };
+    const ordinals = [_]u8{ 1, 2, 3, 2, 1 };
+    for (symbols) |symbol| try code.extern_syms.append(a, try a.dupe(u8, symbol));
+    const image = try emit(a, &code, 0, "imports");
+    defer a.free(image);
+    const header = std.mem.bytesToValue(m.mach_header_64, image[0..32]);
+    var cmds = try m.LoadCommandIterator.init(&header, image[32..]);
+    var count: usize = 0;
+    var fixups: ?[]const u8 = null;
+    while (try cmds.next()) |cmd| switch (cmd.hdr.cmd) {
+        .LOAD_DYLIB => {
+            try t.expectEqualStrings(paths[count], cmd.getDylibPathName());
+            count += 1;
+        },
+        .DYLD_CHAINED_FIXUPS => {
+            const data = cmd.cast(m.linkedit_data_command).?;
+            fixups = image[data.dataoff..][0..data.datasize];
+        },
+        else => {},
+    };
+    try t.expectEqual(paths.len, count);
+    const table = fixups orelse return error.MissingFixups;
+    const imports = table[std.mem.readInt(u32, table[8..12], .little)..];
+    const names = table[std.mem.readInt(u32, table[12..16], .little)..];
+    for (ordinals, 0..) |ordinal, i| {
+        const value = std.mem.readInt(u32, imports[i * 4 ..][0..4], .little);
+        try t.expectEqual(ordinal, value & 0x1ff);
+        try t.expectEqualStrings("_shared", std.mem.sliceTo(names[value >> 9 ..], 0));
+    }
+    const long: [CS_PAGE_SIZE / 2]u8 = @splat('x');
+    var buf: [3][]u8 = undefined;
+    for (&buf, "abc") |*s, c| s.* = try std.fmt.allocPrint(a, "{c}{s}!f", .{ c, long });
+    defer for (buf) |s| a.free(s);
+    try t.expectError(error.TooManyLibraries, Imports.init(a, &buf, false));
+    for ([_][]const u8{ "", "!f", "lib!", "a\x00b" }) |bad| try t.expectError(error.InvalidSymbol, Imports.init(a, &.{bad}, false));
+}
+
+test "rust.code a library import runs in the JIT and in an executable" {
+    if (!@import("builtin").os.tag.isDarwin() or @import("builtin").cpu.arch != .aarch64) return error.SkipZigTest;
+    const t = std.testing;
+    const a = t.allocator;
+    var m: ssa.Module = .{};
+    defer m.deinit(a);
+    const symbol = try m.internExternSym(a, "/usr/lib/libz.1.dylib!compressBound");
+    var b = try ssa.SsaBuilder.init(a, "main", &.{}, .u64);
+    defer b.deinit();
+    b.switchToBlock(try b.createBlock());
+    try b.sealBlock(0);
+    try b.ret(try b.callIndirect(try b.externAddr(symbol), .u64, &.{try b.constU64(0)}));
+    const id = try m.addFunction(a, try b.finish());
+    var code = try @import("aarch64.zig").compileForTest(a, &m);
+    defer code.deinit(a);
+    var jit = try @import("jit.zig").JitArena.load(a, &code);
+    defer jit.deinit();
+    const run = try jit.getFn(*const fn () callconv(.c) u64, id);
+    try t.expectEqual(13, run());
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    const dir = try tmp.dir.realPathFileAlloc(t.io, ".", a);
+    defer a.free(dir);
+    const path = try std.fs.path.join(a, &.{ dir, "bound" });
+    defer a.free(path);
+    try @import("macho.zig").writeExecutableFile(a, t.io, path, &code, id, "bound");
+    const result = try std.process.run(a, t.io, .{ .argv = &.{path} });
+    defer a.free(result.stdout);
+    defer a.free(result.stderr);
+    try t.expectEqual(std.process.Child.Term{ .exited = 13 }, result.term);
 }

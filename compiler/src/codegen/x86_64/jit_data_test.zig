@@ -3,10 +3,11 @@ const builtin = @import("builtin");
 const ssa = @import("../../ir/ssa/mod.zig");
 const x86 = @import("../x86_64.zig");
 const JitArena = @import("../jit.zig").JitArena;
-const dlsym = @import("../../store/os_fast.zig").dlsym;
+const os_fast = @import("../../store/os_fast.zig");
 
 test "rust.code x86 JIT resolves external addresses and gives each image writable globals" {
-    if (builtin.cpu.arch != .x86_64 or !(builtin.os.tag == .linux or builtin.os.tag.isDarwin())) return error.SkipZigTest;
+    const windows = builtin.os.tag == .windows;
+    if (builtin.cpu.arch != .x86_64 or !(windows or builtin.os.tag == .linux or builtin.os.tag.isDarwin())) return error.SkipZigTest;
     const a = std.testing.allocator;
     var m: ssa.Module = .{};
     defer m.deinit(a);
@@ -20,7 +21,7 @@ test "rust.code x86 JIT resolves external addresses and gives each image writabl
         try b.ret(if (index == 0) try b.globalAddr(offset) else try b.externAddr(sym));
         _ = try m.addFunction(a, try b.finish());
     }
-    var image = try x86.compileModule(a, &m, .native);
+    var image = try x86.compileModule(a, &m, if (windows) .native_win64 else .native);
     defer image.deinit(a);
     var initial: [512]u8 = @splat(0);
     initial[offset] = 42;
@@ -32,7 +33,7 @@ test "rust.code x86 JIT resolves external addresses and gives each image writabl
     const get_global = try first.getFn(Address, 0);
     const get_external = try first.getFn(Address, 1);
     const handle: ?*anyopaque = if (builtin.os.tag.isDarwin()) @ptrFromInt(@as(usize, @bitCast(@as(isize, -2)))) else null;
-    const expected = dlsym(handle, "strlen") orelse return error.MissingTestSymbol;
+    const expected = (if (comptime windows) os_fast.moduleSymbol("ucrtbase.dll", "strlen") else os_fast.dlsym(handle, "strlen")) orelse return error.MissingTestSymbol;
     try std.testing.expectEqual(@intFromPtr(expected), get_external());
     try std.testing.expect(first.globals.len >= initial.len);
     try std.testing.expectEqual(@intFromPtr(&first.globals[offset]), get_global());
