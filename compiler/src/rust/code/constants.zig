@@ -312,7 +312,7 @@ pub const Loaded = struct {
             addr.value_ptr.* = try frame.mem.alloc(frame.a, shape.size, shape.alignment);
             try frame.write(.{ .t = info.t, .address = addr.value_ptr.* }, info.initial);
         }
-        try frame.mem.writePointer(dst.address, 8, addr.value_ptr.*);
+        try frame.mem.writePointer(dst.address, dst.by(8), addr.value_ptr.*);
     }
 
     pub fn load(state: *Loaded, frame: *eval.Frame, id: ImageId) anyerror!memory.Pointer {
@@ -358,9 +358,9 @@ pub const Loaded = struct {
             return frame.mem.copy(dst.address, try state.load(frame, value.image), size, 1, false);
         }
         const id = try target(state.pool, k);
-        try frame.mem.writePointer(dst.address, 8, try state.load(frame, id));
+        try frame.mem.writePointer(dst.address, dst.by(8), try state.load(frame, id));
         if (slices.fat(frame.ts, frame.table, k.ty)) {
-            try frame.mem.write(try frame.mem.offset(dst.address, 8), 8, 8, try literalLength(frame.ts, frame.table, state.pool.?, k, id));
+            try frame.mem.write(try frame.mem.offset(dst.address, 8), 8, dst.by(8), try literalLength(frame.ts, frame.table, state.pool.?, k, id));
         }
     }
 };
