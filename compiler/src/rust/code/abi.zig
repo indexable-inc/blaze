@@ -59,6 +59,7 @@ pub fn words(ts: ty.Types, t: ty.Ty, c: bool, records: ?*const records_api.Table
         if (c and rec.compact()) return 1;
         return 2;
     }
+    if (ts.tag(t) == .fn_def) return if (c) error.GapCFunctionItem else 0;
     if (t == ty.Ty.unit) return 0;
     if (slices.fat(ts, t)) return if (c) error.GapCAggregate else 2;
     if (places.pointer(ts, t)) {
@@ -159,6 +160,18 @@ pub const Cursor = struct {
     }
 
     // Darwin aligns the stack record by its fields, even when the packed register is wider.
+    pub fn singles(cur: *Cursor, target: Target) !?Stack {
+        const needed: u8 = if (target == .sysv) 1 else 2;
+        if (cur.fp + needed <= 8) {
+            cur.fp += needed;
+            return null;
+        }
+        cur.fp = 8;
+        if (cur.bytes > std.math.maxInt(u24) - 16) return error.ArgumentAreaTooLarge;
+        const offset = std.mem.alignForward(u32, cur.bytes, if (target == .apple_arm64) @as(u32, 4) else 8);
+        cur.bytes = offset + 8;
+        return .{ .offset = offset, .size = 8 };
+    }
     pub fn compact(cur: *Cursor, target: Target, rec: records_api.Record) !?Stack {
         const capacity: u8 = switch (target) {
             .win64 => 4,
@@ -239,6 +252,19 @@ pub const Plan = struct {
             };
             plan.count = 1;
         }
+        if (c and ts.tag(output) == .adt and (try records_api.lookup(opts.records, output)).singles()) {
+            switch (opts.target.?) {
+                .apple_arm64, .aapcs64 => {
+                    plan.result = 2;
+                    plan.output = .pair_ff;
+                    plan.params[0] = .ptr;
+                    plan.count = 1;
+                },
+                .sysv => plan.output = .f64,
+                .win64 => {},
+            }
+            return plan;
+        }
         if (c and result == 2 and ts.tag(output) == .adt and opts.target == .win64) {
             plan.win_record = true;
             plan.params[0] = .u64;
@@ -268,6 +294,19 @@ pub const Plan = struct {
             }
             if (ts.tag(t) == .adt) {
                 const rec = try records_api.lookup(p.records, t);
+                if (rec.singles() and p.target != .win64) {
+                    if (try p.cursor.singles(p.target.?) == null) {
+                        if (p.target == .sysv) {
+                            p.params[p.count] = .f64;
+                            p.count += 1;
+                        } else {
+                            p.params[p.count] = .f32;
+                            p.params[p.count + 1] = .f32;
+                            p.count += 2;
+                        }
+                    }
+                    return;
+                }
                 const slot = if (rec.compact()) try p.cursor.compact(p.target.?, rec) else try p.cursor.memory(p.target.?, ts, t, p.records);
                 if (slot == null) p.count += 1;
                 return;

@@ -270,6 +270,10 @@ pub const Context = struct {
             try c.write(dest.id, v);
             return c.write(dest.id + 1, overflow);
         }
+        if (c.ts.tag(dest.t) == .fn_def) {
+            if (r != .use or try c.operandType(r.use) != dest.t) return error.InvalidFunctionItem;
+            return calls.checkItem(r.use);
+        }
         if (dest.t == ty.Ty.unit) {
             switch (r) {
                 .aggregate => |ag| if (ag.kind == .tuple and ag.fields.len == 0) return,
@@ -313,6 +317,13 @@ pub const Context = struct {
                 const l: layout.Layout = if (item == ty.Ty.unit) .{} else switch (c.ts.get(item)) {
                     .prim => |prim| layout.primitive(prim),
                     .fn_def => .{},
+                    .fn_ptr => layout.primitive(.usize),
+                    .ref, .ptr => blk_ptr: {
+                        if (slices.fat(c.ts, item)) break :blk_ptr .{ .size = 16, .alignment = 8 };
+                        try places.thinWith(c.ts, item, c.records);
+                        break :blk_ptr layout.primitive(.usize);
+                    },
+                    .adt => (try records_api.lookup(c.records, item)).info,
                     .array => try arrays.shape(c.ts, item),
                     else => return error.GapLayoutQuery,
                 };

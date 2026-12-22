@@ -88,7 +88,7 @@ pub const Frame = struct {
             if ((try records.lookup(self.table, elem)).info.metadata != .none) return error.GapMetadata;
             return elem;
         }
-        if (self.ts.tag(elem) == .ptr or self.ts.tag(elem) == .ref) return elem;
+        if (self.ts.tag(elem) == .ptr or self.ts.tag(elem) == .ref or self.ts.tag(elem) == .fn_def or self.ts.tag(elem) == .fn_ptr or elem == ty.Ty.unit) return elem;
         if (self.ts.tag(elem) == .array) {
             _ = try self.array(elem);
         } else _ = try Int.storage(self.ts, elem);
@@ -104,7 +104,7 @@ pub const Frame = struct {
         if (self.ts.tag(t) == .fn_ptr) return .{ .size = 8, .alignment = 8 };
         if (slices.fat(self.ts, t)) return .{ .size = 16, .alignment = 8 };
         if (self.ts.tag(t) == .array) return (try self.array(t)).shape;
-        if (t == ty.Ty.unit or t == ty.Ty.never) return .{ .size = 0, .alignment = 1 };
+        if (t == ty.Ty.unit or t == ty.Ty.never or self.ts.tag(t) == .fn_def) return .{ .size = 0, .alignment = 1 };
         if (self.ts.tag(t) == .ptr or self.ts.tag(t) == .ref) {
             _ = try self.pointee(t);
             return .{ .size = 8, .alignment = 8 };
@@ -262,6 +262,10 @@ pub const Frame = struct {
                 },
                 .constant => |c| {
                     if (c.value == .static or c.value == .bytes) return self.loaded.assign(self, dst, c);
+                    if (self.ts.tag(dst.t) == .fn_def) {
+                        if (c.ty != dst.t or c.value != .zero_sized) return error.InvalidFunctionItem;
+                        return;
+                    }
                     if (c.value == .zero_sized and dst.t == ty.Ty.unit) return;
                     try self.write(dst, (try self.operand(op)).bits);
                 },
@@ -520,10 +524,17 @@ pub fn program(a: A, ts: ty.Types, body: *const graph.Body, args: []const u128, 
     defer frame.elements.deinit(a);
 
     for (locals, 0..) |_, i| try frame.live(i);
-    for (args, 1..) |value, i| try frame.write(.{ .address = locals[i].?, .t = body.locals[i].ty }, value);
+    for (args, 1..) |value, i| {
+        const t = body.locals[i].ty;
+        if (t == ty.Ty.unit or ts.tag(t) == .fn_def) {
+            if (value != 0) return error.InvalidZeroSizedArgument;
+            continue;
+        }
+        try frame.write(.{ .address = locals[i].?, .t = t }, value);
+    }
     try frame.run(&remaining, bodies, 0);
     const ret = try frame.place(.of(.ret));
-    return if (ret.t == ty.Ty.unit) 0 else frame.read(ret);
+    return if (ret.t == ty.Ty.unit or ts.tag(ret.t) == .fn_def) 0 else frame.read(ret);
 }
 
 test "rust.code.eval checked overflow branches through a reference and respects storage death" {

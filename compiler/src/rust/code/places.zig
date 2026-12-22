@@ -131,7 +131,7 @@ pub const Slot = struct {
                     if (field.index >= 2 or record.fields[field.index] != field.ty) return error.InvalidField;
                     s.id += field.index;
                     s.t = field.ty;
-                    s.record_float = s.t == ty.Ty.prim(.f64);
+                    s.record_float = floats.kind(s.t) != null;
                     continue;
                 }
                 if (s.derefs != 0 or c.ts.tag(s.t) != .tuple) return error.GapProjection;
@@ -209,7 +209,7 @@ pub const Slot = struct {
         return c.b.store64(base, pair.hi, 8);
     }
     pub fn get(s: Slot, c: *C) !V {
-        if (s.record_float) return floats.bits(c.b, try c.read(s.id), .f64);
+        if (s.record_float) return floats.bits(c.b, try c.read(s.id), floats.kind(s.t).?);
         if (s.derefs == 0 and s.index == null and s.offset == null) return c.read(s.id);
         return (try Home.init(c.ts, s.t, try s.address(c), 0)).load(c.b);
     }
@@ -265,7 +265,10 @@ fn reservePlace(c: *C, a: std.mem.Allocator, p: g.Place) !void {
     const id = @backingInt(p.local) * lower.stride;
     if (homes[id].base != ssa.NONE) return;
     const t = c.body.locals[@backingInt(p.local)].ty;
-    if (lower.wide(t) or slices.fat(c.ts, t)) {
+    if (c.ts.tag(t) == .fn_def or t == ty.Ty.unit) {
+        // Even a zero-sized borrow requires a non-null address.
+        homes[id].base = try c.b.stackAlloc(1, 1);
+    } else if (lower.wide(t) or slices.fat(c.ts, t)) {
         const base = try c.b.stackAlloc(16, if (lower.wide(t)) 16 else 8);
         homes[id] = .{ .base = base, .size = 8 };
         homes[id + 1] = .{ .base = base, .size = 8, .offset = 8 };
@@ -308,7 +311,8 @@ pub fn assign(c: *C, dest: Slot, r: g.Rvalue) !void {
         .cast => |x| blk: {
             const src = try c.operandType(x.value);
             if (x.kind == .reify_fn) {
-                if (c.ts.tag(src) != .fn_def or c.ts.tag(dest.t) != .fn_ptr or x.value != .constant or x.value.constant.value != .zero_sized) return error.GapFunctionItem;
+                if (c.ts.tag(src) != .fn_def or c.ts.tag(dest.t) != .fn_ptr) return error.GapFunctionItem;
+                try lower.calls.checkItem(x.value);
                 const map = c.instances orelse return error.GapInstance;
                 const instance = map.get(src) orelse return error.GapInstance;
                 if (c.ts.get(dest.t).fn_ptr.sig != instance.signature) return error.CallSignatureMismatch;

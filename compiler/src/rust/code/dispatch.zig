@@ -55,8 +55,16 @@ pub const Functions = struct {
         f.by_address.deinit(a);
     }
     pub fn reify(f: *Functions, frame: *eval.Frame, dst: eval.Slot, op: g.Operand) !void {
-        if (op != .constant or op.constant.value != .zero_sized or frame.ts.tag(op.constant.ty) != .fn_def or frame.ts.tag(dst.t) != .fn_ptr) return error.GapFunctionItem;
-        const item = op.constant.ty;
+        try calls.checkItem(op);
+        const item = switch (op) {
+            .constant => |k| k.ty,
+            .copy, .move => |p| blk: {
+                const src = try frame.place(p);
+                try frame.consume(op, src);
+                break :blk src.t;
+            },
+        };
+        if (frame.ts.tag(item) != .fn_def or frame.ts.tag(dst.t) != .fn_ptr) return error.GapFunctionItem;
         const slot = try f.by_type.getOrPut(frame.a, item);
         if (!slot.found_existing) {
             const p = try frame.mem.alloc(frame.a, 0, 1);
@@ -74,6 +82,10 @@ pub const Functions = struct {
             },
             .copy, .move => |p| try frame.place(p),
         };
+        if (frame.ts.tag(src.t) == .fn_def) {
+            try frame.consume(op, src);
+            return src.t;
+        }
         if (frame.ts.tag(src.t) != .fn_ptr) return error.GapCallee;
         const ptr = try frame.mem.readPointer(src.address, 8);
         if (ptr.offset != 0) return error.InvalidFunctionAddress;
@@ -244,4 +256,37 @@ test "rust.code assert shims and diverging calls have no return edge" {
     try bodies.put(a, item, &shim);
     blocks[0].terminator = .{ .goto = @fromBackingInt(2) };
     try std.testing.expectError(error.UnreachableExecuted, eval.evalProgram(a, ts, &caller, &.{ 1, 2 }, &bodies, 50));
+}
+
+test "rust.code reify a function item from a lowered source program" {
+    const mono = @import("../mono/mod.zig");
+    const prefix = mono.fixture[0..comptime std.mem.indexOf(u8, mono.fixture, "fn leaf").?];
+    const entry = "#[unsafe(no_mangle)] pub extern \"C\" fn main()->i32{ f() }";
+    const source = "fn leaf()->i32 {37} fn f()->i32{let p:fn()->i32=leaf; p()}";
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var product: mono.Product = .{};
+    try mono.single(a, prefix ++ source ++ entry, null, &product);
+    var code = try @import("native_test.zig").publish(a, &product.module);
+    defer code.deinit();
+    const run = try code.getFn(*const fn () callconv(.c) i32, 0);
+    try std.testing.expectEqual(@as(i32, 37), run());
+}
+
+pub fn throughTemporary(a: std.mem.Allocator, ts: ty.Types, native_caller: *g.Body, item: ty.Ty, sig: ty.Sig) !void {
+    const origin = native_caller.locals[0].origin;
+    const ptr = try ts.make(.{ .fn_ptr = .{ .regions = 0, .sig = sig } });
+    const temp: g.Place = .of(@fromBackingInt(3));
+    const blocks = try a.dupe(g.BlockInfo, native_caller.blocks);
+    const local: g.Place = .of(@fromBackingInt(4));
+    native_caller.locals = try std.mem.concat(a, g.LocalInfo, &.{ native_caller.locals, &.{ .{ .ty = ptr, .mutable = false, .origin = origin }, .{ .ty = item, .mutable = false, .origin = origin } } });
+    native_caller.statements = try a.dupe(g.Statement, &.{
+        .{ .assign = .{ .place = local, .value = .{ .use = blocks[0].terminator.call.callee } } },
+        .{ .assign = .{ .place = temp, .value = .{ .cast = .{ .kind = .reify_fn, .value = .{ .move = local }, .ty = ptr } } } },
+    });
+    native_caller.statement_origins = try a.dupe(@TypeOf(origin), &.{ origin, origin });
+    blocks[0].statements.len = 2;
+    blocks[0].terminator.call.callee = .{ .copy = temp };
+    native_caller.blocks = blocks;
 }
