@@ -207,6 +207,7 @@ comptime {
     _ = @import("rust/names/cfg.zig");
     _ = @import("rust/names/crate.zig");
     _ = @import("rust/names/defs.zig");
+    _ = @import("rust/names/files.zig");
     _ = @import("rust/names/format.zig");
     _ = @import("rust/names/imports.zig");
     _ = @import("rust/names/late.zig");

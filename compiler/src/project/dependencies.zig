@@ -62,14 +62,17 @@ pub const Dependencies = struct {
         place.kind = .dependencies;
         place.key = key(place.key, plan, keys, part);
         // An earlier package of this process had the same ones. Their address is taken, so no image opens again.
-        if (l.dependencies) |d| if (std.mem.eql(u8, &d.place.key, &place.key)) {
+        // Those that it built itself were in its own memory.
+        if (l.dependencies) |d| if (d.image != null and std.mem.eql(u8, &d.place.key, &place.key)) {
             try d.give(a, l, plan, front, part);
             return d;
         };
-        const contents = try a.alloc(?verdicts.Key, part.len);
+        // An image lives as long as the library, and so does what it learns.
+        const long = l.front.a;
+        const contents = try long.alloc(?verdicts.Key, part.len);
         @memset(contents, null);
         var refused: ?anyerror = null;
-        if (load(a, backing, l, place, count) catch |err| none: {
+        if (load(long, backing, l, place, count) catch |err| none: {
             refused = err;
             break :none null;
         }) |image| {
@@ -265,7 +268,15 @@ test "rust.mono an image of the dependencies answers as they do" {
             var l: Library = try .on(mem, mem, place, Maker{ .dir = dir }, 2);
             defer l.close();
             var cache: graph.Cache = .{ .a = mem, .io = t.io, .src_dir = try std.fs.path.join(mem, &.{ root, "src" }), .index_dir = root };
-            var p = try project.Package.open(mem, &l, &cache, null, .{ .dir = try std.fs.path.join(mem, &.{ root, "app" }), .goal = .targets, .backing = t.allocator, .pool = pool, .kept = if (kept_apart) .{ .library = &l, .published = cache.src_dir } else null });
+            const options: project.Options = .{ .dir = try std.fs.path.join(mem, &.{ root, "app" }), .goal = .targets, .backing = t.allocator, .pool = pool, .kept = if (kept_apart) .{ .library = &l, .published = cache.src_dir } else null };
+            {
+                // A package whose memory is gone when the next one opens.
+                var short = std.heap.ArenaAllocator.init(t.allocator);
+                defer short.deinit();
+                var first = try project.Package.open(short.allocator(), &l, &cache, null, options);
+                first.release();
+            }
+            var p = try project.Package.open(mem, &l, &cache, null, options);
             defer p.release();
             var db = try p.front.queries(2);
             const team: Team = .{ .pool = pool };
