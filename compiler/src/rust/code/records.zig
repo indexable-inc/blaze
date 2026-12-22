@@ -89,31 +89,9 @@ pub const Record = struct {
 };
 
 /// A record whose fields travel as scalar words.
-pub fn pair(ts: ty.Types, table: ?*const Table, t: ty.Ty, c: bool) !Record {
+pub fn pair(ts: ty.Types, table: ?*const Table, t: ty.Ty) !Record {
     const record = try lookup(table, t);
-    if (c and !record.c) return error.GapCRepresentation;
-    if (!record.scalars(ts)) return if (c) error.GapCAggregate else error.ExpectedScalarRecord;
-    return record;
-}
-
-pub fn banks(ts: ty.Types, table: ?*const Table, t: ty.Ty, target: lower.calls.Target) !ssa.IrType {
-    if (ts.tag(t) != .adt or target == .win64) return .pair64;
-    const rec = try pair(ts, table, t, true);
-    if (rec.singles()) return .pair_ff;
-    const fields = rec.fields;
-    const f = ty.Ty.prim(.f64);
-    if (fields[0] == f and fields[1] == f) return .pair_ff;
-    if (target != .sysv) return .pair64;
-    if (fields[0] == f) return .pair_fi;
-    if (fields[1] == f) return .pair_if;
-    return .pair64;
-}
-pub fn read(c: *C, op: g.Operand) !Pair {
-    return switch (try values.read(c, op)) {
-        .word => |v| .{ .lo = v, .hi = ssa.NONE },
-        .pair => |p| p,
-        .none, .memory => error.ExpectedScalarRecord,
-    };
+    return if (record.scalars(ts)) record else error.ExpectedScalarRecord;
 }
 
 pub fn fieldHome(c: *C, rec: Record, base: V, index: usize) !@import("places.zig").Home {

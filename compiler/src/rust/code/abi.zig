@@ -20,7 +20,8 @@ const Integer = lower.Integer;
 
 pub const Instance = struct { id: ssa.FnId, signature: ty.Sig };
 pub const Instances = std.AutoHashMapUnmanaged(ty.Ty, Instance);
-pub const Target = enum { apple_arm64, aapcs64, sysv, win64 };
+pub const convention = @import("../../ir/ssa/convention.zig");
+pub const Target = convention.Target;
 pub const Checks = struct {
     ub: bool,
     contracts: bool,
@@ -74,7 +75,7 @@ pub fn words(ts: ty.Types, t: ty.Ty, c: bool, records: ?*const records_api.Table
 
 const Stack = struct {
     offset: u32,
-    size: u8,
+    size: u32,
 
     pub fn load(slot: Stack, b: *Builder, base: V) !V {
         return switch (slot.size) {
@@ -96,213 +97,196 @@ const Stack = struct {
     }
 };
 
+/// The registers of one value, in order. None if the convention passes it in memory.
+pub const Registers = struct {
+    /// An unused integer register before the first one.
+    pad: bool = false,
+    types: [2]ssa.IrType = @splat(.u64),
+    len: u2,
+
+    fn one(t: ssa.IrType) Registers {
+        return .{ .len = 1, .types = .{ t, .u64 } };
+    }
+    pub fn count(r: Registers) u32 {
+        return @as(u32, r.len) + @intFromBool(r.pad);
+    }
+    fn floats(r: Registers) u8 {
+        var n: u8 = 0;
+        for (r.types[0..r.len]) |t| n += @intFromBool(t.isFloat());
+        return n;
+    }
+};
+
+pub const Passed = union(enum) {
+    registers: Registers,
+    /// The bytes of the value itself.
+    stack: Stack,
+    /// The address of a copy, in the next integer register or in this slot.
+    pointer: ?Stack,
+
+    /// SSA arguments it takes.
+    pub fn count(p: Passed) u32 {
+        return switch (p) {
+            .registers => |r| r.count(),
+            .stack => 0,
+            .pointer => |slot| @intFromBool(slot == null),
+        };
+    }
+};
+
+fn registers(row: *const convention.Convention, ts: ty.Types, records: ?*const records_api.Table, t: ty.Ty) !Registers {
+    if (floats.kind(t)) |f| return .one(f);
+    if (lower.wide(t)) return .{ .len = if (row.wide == .pointer) 0 else 2 };
+    if (ts.tag(t) != .adt) return .one(.u64);
+    if (try values.classify(ts, records, t) == .memory) return .{ .len = 0 };
+    const rec = try records_api.lookup(records, t);
+    if (rec.singles()) return switch (row.records) {
+        .homogeneous => .{ .len = 2, .types = @splat(.f32) },
+        .eightbytes => .one(.f64),
+        .integer => .one(.u64),
+    };
+    if (rec.compact()) return .one(.u64);
+    if (rec.fields.len != 2) return error.GapCAggregate;
+    const double = ty.Ty.prim(.f64);
+    const left = rec.fields[0] == double;
+    const right = rec.fields[1] == double;
+    return switch (row.records) {
+        .integer => .{ .len = 0 },
+        .homogeneous => .{ .len = 2, .types = @splat(if (left and right) .f64 else .u64) },
+        .eightbytes => .{ .len = 2, .types = .{ if (left) .f64 else .u64, if (right) .f64 else .u64 } },
+    };
+}
+
 // Walk twice so the full signature and frame are known before emitting
 // instructions. Only register arguments occupy the fixed SSA header.
 pub const Cursor = struct {
+    target: Target,
     gp: u8 = 0,
     fp: u8 = 0,
     bytes: u32 = 0,
-    apple_varargs: bool = false,
+    unnamed: bool = false,
 
-    const Wide = union(enum) {
-        regs: bool,
-        stack: u32,
-        indirect: ?Stack,
-
-        pub fn count(w: Wide) u32 {
-            return switch (w) {
-                .regs => |pad| if (pad) @as(u32, 3) else 2,
-                .stack => 0,
-                .indirect => |slot| @intFromBool(slot == null),
-            };
+    fn take(cur: *Cursor, r: Registers) bool {
+        const row = convention.of(cur.target);
+        const fp: u8 = if (row.positional) 0 else r.floats();
+        const gp: u8 = @intCast(r.count() - fp);
+        if (cur.gp + gp <= row.gp.len and cur.fp + fp <= row.fp.len) {
+            cur.gp += gp;
+            cur.fp += fp;
+            return true;
         }
-    };
-
-    pub fn wide(cur: *Cursor, target: Target, ts: ty.Types, t: ty.Ty, bank: ssa.IrType) !Wide {
-        if (target == .win64) return .{ .indirect = try cur.next(target, ts, .prim(.u64)) };
-        const max: u8 = if (target == .sysv) 6 else 8;
-        if (bank != .pair64) {
-            const fp: u8 = if (bank == .pair_ff) 2 else 1;
-            if (cur.fp + fp <= 8 and cur.gp + 2 - fp <= max) {
-                cur.fp += fp;
-                cur.gp += 2 - fp;
-                return .{ .regs = false };
-            }
-            if (target != .sysv) cur.fp = 8;
-            if (cur.bytes > std.math.maxInt(u24) - 24) return error.ArgumentAreaTooLarge;
-            const offset = std.mem.alignForward(u32, cur.bytes, 8);
-            cur.bytes = offset + 16;
-            return .{ .stack = offset };
-        }
-        const pad = lower.wide(t) and target == .aapcs64 and cur.gp % 2 != 0;
-        if (cur.gp + @as(u8, @intFromBool(pad)) + 2 <= max) {
-            cur.gp += 2 + @as(u8, @intFromBool(pad));
-            return .{ .regs = pad };
-        }
-        // SysV rolls back an incomplete assignment. AAPCS closes the bank.
-        if (target != .sysv) cur.gp = max;
-        if (cur.bytes > std.math.maxInt(u24) - 32) return error.ArgumentAreaTooLarge;
-        const offset = std.mem.alignForward(u32, cur.bytes, if (lower.wide(t)) 16 else 8);
-        cur.bytes = offset + 16;
-        return .{ .stack = offset };
+        if (row.closes and gp != 0) cur.gp = @intCast(row.gp.len);
+        if (row.closes and fp != 0) cur.fp = @intCast(row.fp.len);
+        return false;
     }
-
-    // Darwin aligns the stack record by its fields, even when the packed register is wider.
-    pub fn singles(cur: *Cursor, target: Target) !?Stack {
-        const needed: u8 = if (target == .sysv) 1 else 2;
-        if (cur.fp + needed <= 8) {
-            cur.fp += needed;
-            return null;
-        }
-        cur.fp = 8;
-        if (cur.bytes > std.math.maxInt(u24) - 16) return error.ArgumentAreaTooLarge;
-        const offset = std.mem.alignForward(u32, cur.bytes, if (target == .apple_arm64) @as(u32, 4) else 8);
-        cur.bytes = offset + 8;
-        return .{ .offset = offset, .size = 8 };
+    fn push(cur: *Cursor, size: u64, alignment: u32) !Stack {
+        const slot: u32 = if (cur.unnamed) 8 else convention.of(cur.target).slot;
+        if (size > std.math.maxInt(u24) - 32 or cur.bytes > std.math.maxInt(u24) - 32 - size) return error.ArgumentAreaTooLarge;
+        const offset = std.mem.alignForward(u32, cur.bytes, @max(slot, alignment));
+        cur.bytes = offset + std.mem.alignForward(u32, @intCast(size), slot);
+        return .{ .offset = offset, .size = @intCast(size) };
     }
-    pub fn compact(cur: *Cursor, target: Target, rec: records_api.Record) !?Stack {
-        const capacity: u8 = switch (target) {
-            .win64 => 4,
-            .sysv => 6,
-            .apple_arm64, .aapcs64 => 8,
-        };
-        if (cur.gp < capacity) {
-            cur.gp += 1;
-            return null;
-        }
-        if (cur.bytes > std.math.maxInt(u24) - 16) return error.ArgumentAreaTooLarge;
-        const size: u8 = @intCast(rec.info.size);
-        const offset = std.mem.alignForward(u32, cur.bytes, if (target == .apple_arm64) rec.info.alignment else 8);
-        cur.bytes = offset + if (target == .apple_arm64) @as(u32, size) else 8;
-        return .{ .offset = offset, .size = size };
+    /// From here on the arguments are unnamed.
+    pub fn variadic(cur: *Cursor) void {
+        const row = convention.of(cur.target);
+        if (row.variadic != .stack) return;
+        cur.gp = @intCast(row.gp.len);
+        cur.fp = @intCast(row.fp.len);
+        cur.unnamed = true;
     }
-    pub fn memory(cur: *Cursor, target: Target, ts: ty.Types, t: ty.Ty, records: ?*const records_api.Table) !?Stack {
-        if (target != .sysv) return cur.next(target, ts, .prim(.u64));
-        const bytes: u32 = @intCast((try records_api.lookup(records, t)).info.size);
-        if (cur.bytes > std.math.maxInt(u24) - bytes) return error.ArgumentAreaTooLarge;
-        defer cur.bytes += bytes;
-        return .{ .offset = cur.bytes, .size = 8 };
-    }
-    pub fn variadic(cur: *Cursor, target: Target) void {
-        if (target == .apple_arm64) {
-            cur.gp = 8;
-            cur.fp = 8;
-            cur.apple_varargs = true;
+    pub fn next(cur: *Cursor, ts: ty.Types, records: ?*const records_api.Table, t: ty.Ty) !Passed {
+        const row = convention.of(cur.target);
+        var regs = try registers(row, ts, records, t);
+        if (regs.len == 0 and (row.large == .pointer or lower.wide(t)))
+            return .{ .pointer = if (cur.take(.one(.u64))) null else try cur.push(8, 8) };
+        regs.pad = lower.wide(t) and row.wide == .even_pair and cur.gp % 2 != 0;
+        if (regs.len != 0 and cur.take(regs)) return .{ .registers = regs };
+        if (lower.wide(t)) return .{ .stack = try cur.push(16, 16) };
+        if (ts.tag(t) == .adt) {
+            const info = (try records_api.lookup(records, t)).info;
+            return .{ .stack = try cur.push(info.size, info.alignment) };
         }
-    }
-    pub fn next(cur: *Cursor, target: Target, ts: ty.Types, t: ty.Ty) !?Stack {
-        const f = floats.kind(t);
-        const counter = if (f != null and target != .win64) &cur.fp else &cur.gp;
-        const capacity: u8 = switch (target) {
-            .win64 => 4,
-            .sysv => if (f != null) @as(u8, 8) else 6,
-            .apple_arm64, .aapcs64 => 8,
-        };
-        if (counter.* < capacity) {
-            counter.* += 1;
-            return null;
-        }
-        const size: u8 = if (f) |ft| ft.byteWidth() else if (places.pointer(ts, t)) 8 else @max(1, (try Integer.of(ts, t)).bits / 8);
-        const stride = if (target == .apple_arm64 and !cur.apple_varargs) size else @as(u8, 8);
-        if (cur.bytes > std.math.maxInt(u24) - 16) return error.ArgumentAreaTooLarge;
-        const offset = std.mem.alignForward(u32, cur.bytes, stride);
-        cur.bytes = offset + stride;
-        return .{ .offset = offset, .size = size };
+        const size: u8 = if (floats.kind(t)) |f| f.byteWidth() else if (places.pointer(ts, t)) 8 else @max(1, (try Integer.of(ts, t)).bits / 8);
+        return .{ .stack = try cur.push(size, size) };
     }
 };
 
 pub const Plan = struct {
     count: u32 = 0,
     result: u2,
+    /// The caller passes the address where a result in memory goes.
     indirect: bool = false,
-    win_record: bool = false,
+    /// As `indirect`, for a result that Rust code holds in two words.
+    indirect_pair: bool = false,
     records: ?*const records_api.Table,
-    c: bool,
-    target: ?Target,
+    c: ?struct {
+        /// After the hidden result address, before the first argument.
+        start: Cursor,
+        cursor: Cursor,
+    } = null,
     output: ssa.IrType,
-    cursor: Cursor = .{},
     params: [limit]ssa.IrType = @splat(.u64),
 
     pub fn init(ts: ty.Types, output: ty.Ty, c: bool, opts: Options) !Plan {
         const result = if (output == ty.Ty.never) @as(u2, 0) else try words(ts, output, c, opts.records);
-        if (c and opts.target == null) return error.GapCTarget;
-        var plan: Plan = .{ .records = opts.records, .result = result, .c = c, .target = opts.target, .output = if (result != 1) .void else if (c) floats.kind(output) orelse .u64 else .u64 };
-        if (result != 0 and try values.inMemory(ts, opts.records, output)) {
-            plan.indirect = true;
-            plan.output = .void;
-            plan.params[0] = .u64;
-            if (c) switch (opts.target.?) {
-                .apple_arm64, .aapcs64 => plan.params[0] = .arm_result,
-                .win64, .sysv => {
-                    plan.cursor.gp = 1;
-                    plan.output = .u64;
-                },
-            };
-            plan.count = 1;
-        }
-        if (c and ts.tag(output) == .adt and (try records_api.lookup(opts.records, output)).singles()) {
-            switch (opts.target.?) {
-                .apple_arm64, .aapcs64 => {
-                    plan.result = 2;
-                    plan.output = .pair_ff;
-                    plan.params[0] = .ptr;
-                    plan.count = 1;
-                },
-                .sysv => plan.output = .f64,
-                .win64 => {},
+        var plan: Plan = .{ .records = opts.records, .result = result, .output = switch (result) {
+            0 => .void,
+            1 => .u64,
+            else => .pair64,
+        } };
+        const memory = result != 0 and try values.inMemory(ts, opts.records, output);
+        if (!c) {
+            plan.indirect = memory;
+            if (memory) plan.output = .void;
+            if (memory or result == 2) {
+                plan.params[0] = if (memory) .u64 else .ptr;
+                plan.count = 1;
             }
             return plan;
         }
-        if (c and result == 2 and ts.tag(output) == .adt and opts.target == .win64) {
-            plan.win_record = true;
-            plan.params[0] = .u64;
-            plan.cursor.gp = 1;
+        const target = opts.target orelse return error.GapCTarget;
+        const row = convention.of(target);
+        var start: Cursor = .{ .target = target };
+        // A 128-bit integer result has a register rule of its own, which the code generator reads.
+        const regs: Registers = if (result == 0 or lower.wide(output)) .{ .len = result } else try registers(row, ts, opts.records, output);
+        if (result != 0 and regs.len == 0) {
+            plan.indirect = memory;
+            plan.indirect_pair = !memory;
             plan.count = 1;
-            plan.output = .u64;
-        } else if (result == 2) {
-            plan.output = if (c) try records_api.banks(ts, opts.records, output, opts.target.?) else .pair64;
+            switch (row.indirect) {
+                .register => {
+                    plan.params[0] = .arm_result;
+                    plan.output = .void;
+                },
+                .argument => {
+                    start.gp = 1;
+                    plan.output = .u64;
+                },
+            }
+        } else if (regs.len == 2) {
+            const left = regs.types[0].isFloat();
+            const right = regs.types[1].isFloat();
+            plan.output = if (left and right) .pair_ff else if (left) .pair_fi else if (right) .pair_if else .pair64;
+            plan.result = 2;
             plan.params[0] = .ptr;
             plan.count = 1;
+        } else if (regs.len == 1) {
+            plan.output = regs.types[0];
+            plan.result = 1;
         }
+        plan.c = .{ .start = start, .cursor = start };
         return plan;
     }
     pub fn add(p: *Plan, ts: ty.Types, t: ty.Ty) !void {
-        const n = try words(ts, t, p.c, p.records);
-        if (n == 0 and p.c) return error.GapCUnitArgument;
-        if (p.c) {
-            if (n == 2) {
-                const bank = try records_api.banks(ts, p.records, t, p.target.?);
-                const slot = try p.cursor.wide(p.target.?, ts, t, bank);
-                if (slot == .regs) {
-                    if (bank == .pair_ff or bank == .pair_fi) p.params[p.count] = .f64;
-                    if (bank == .pair_ff or bank == .pair_if) p.params[p.count + 1] = .f64;
-                }
-                p.count += slot.count();
-                return;
+        const n = try words(ts, t, p.c != null, p.records);
+        if (p.c) |*c| {
+            if (n == 0) return error.GapCUnitArgument;
+            const passed = try c.cursor.next(ts, p.records, t);
+            if (passed == .registers) {
+                const r = passed.registers;
+                for (r.types[0..r.len], p.count + @intFromBool(r.pad)..) |part, i| p.params[i] = part;
             }
-            if (ts.tag(t) == .adt) {
-                const rec = try records_api.lookup(p.records, t);
-                if (rec.singles() and p.target != .win64) {
-                    if (try p.cursor.singles(p.target.?) == null) {
-                        if (p.target == .sysv) {
-                            p.params[p.count] = .f64;
-                            p.count += 1;
-                        } else {
-                            p.params[p.count] = .f32;
-                            p.params[p.count + 1] = .f32;
-                            p.count += 2;
-                        }
-                    }
-                    return;
-                }
-                const slot = if (rec.compact()) try p.cursor.compact(p.target.?, rec) else try p.cursor.memory(p.target.?, ts, t, p.records);
-                if (slot == null) p.count += 1;
-                return;
-            }
-            if (try p.cursor.next(p.target.?, ts, t) == null) {
-                p.params[p.count] = floats.kind(t) orelse .u64;
-                p.count += 1;
-            }
+            p.count += passed.count();
             return;
         }
         if (p.count > std.math.maxInt(u29) - @as(u32, n)) return error.ArgumentAreaTooLarge;
@@ -310,6 +294,14 @@ pub const Plan = struct {
         if (p.count > limit) {
             p.params[limit - 1] = .ptr;
         }
+    }
+    /// Bytes of stack arguments under the C convention.
+    pub fn bytes(p: *const Plan) u32 {
+        return if (p.c) |c| c.cursor.bytes else 0;
+    }
+    /// Whether SSA argument 0 is where the result goes, on either side of the call.
+    pub fn hidden(p: *const Plan) bool {
+        return p.output.isPair() or p.indirect or p.indirect_pair;
     }
     pub fn signature(p: *const Plan) ssa.Signature {
         return .{ .params = p.params[@intFromBool(p.output.isPair())..@min(p.count, limit)], .result = p.output };
@@ -319,6 +311,14 @@ pub const Plan = struct {
         return (i - (limit - 1)) * 8;
     }
 };
+
+comptime {
+    // C register arguments never reach the spill rule of `offset`.
+    for (std.enums.values(Target)) |target| {
+        const row = convention.of(target);
+        if (row.gp.len + row.fp.len + 1 >= limit) @compileError("too many argument registers for one SSA header");
+    }
+}
 
 pub fn definition(ts: ty.Types, body: *const g.Body, opts: Options) !Plan {
     var plan = try Plan.init(ts, body.locals[0].ty, opts.export_c, opts);

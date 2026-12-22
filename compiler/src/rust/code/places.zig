@@ -340,7 +340,7 @@ fn reservePlace(c: *C, a: std.mem.Allocator, p: g.Place) !void {
             if (e.words() == 2) homes[id + 1] = e.wordHome(base, 1);
             return;
         }
-        const rec = try records_api.pair(c.ts, c.records, t, false);
+        const rec = try records_api.pair(c.ts, c.records, t);
         const base = try c.b.stackAlloc(@intCast(rec.info.size), rec.info.alignment);
         for (0..rec.fields.len) |i| homes[id + i] = try records_api.fieldHome(c, rec, base, i);
     } else if (c.ts.tag(t) == .tuple) {
