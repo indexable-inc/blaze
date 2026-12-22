@@ -47,7 +47,7 @@ pub const Product = struct {
     bytes: u64 = 0,
 };
 
-const Job = struct { bounds: ?ssa.FnId = null, assertions: ?*const adapters.Assertions = null, external: ?u32 = null, foreign: T = .err, key: T, depth: u32, body: Body = undefined, c: bool, failure: ?anyerror = null };
+const Job = struct { bounds: ?ssa.FnId = null, shim: ?ssa.FnId = null, assertions: ?*const adapters.Assertions = null, external: ?u32 = null, foreign: T = .err, key: T, depth: u32, body: Body = undefined, c: bool, failure: ?anyerror = null };
 const Checked = struct { h: rust.hir.Body, t: rust.typed.Typed };
 const Item = @FieldType(@FieldType(rust.graph.Constant, "value"), "item");
 
@@ -205,9 +205,18 @@ const Queue = struct {
             break :blk try self.out.module.internExternSym(self.a, try adapters.importName(self.a, q, owner, f.def));
         } else null;
         const id = std.math.cast(u32, self.jobs.items.len) orelse return error.TooManyInstances;
-        try self.ids.put(self.a, key, .{ .id = id, .signature = sig });
+        try self.ids.put(self.a, key, .{ .id = id, .signature = sig, .location = try adapters.tracked(q, f.def) });
         try self.jobs.append(self.a, .{ .external = symbol, .foreign = c_sig, .key = key, .depth = depth, .c = abi == self.c });
         self.out.chain = @max(self.out.chain, depth);
+    }
+
+    /// Something takes the function's address, so it may need `Instance.address`.
+    pub fn addressed(self: *Queue, key: T, depth: u32) !void {
+        const instance = self.ids.getPtr(key) orelse return;
+        if (!instance.location or instance.address != null) return;
+        const id = std.math.cast(u32, self.jobs.items.len) orelse return error.TooManyInstances;
+        try self.jobs.append(self.a, .{ .key = key, .depth = depth, .shim = instance.id, .c = false });
+        instance.address = id;
     }
 
     fn seed(self: *Queue, d: Def) !void {
@@ -320,6 +329,13 @@ const Queue = struct {
         for (g.blocks) |block| for (try rust.code.range(rust.graph.Statement, g.statements, block.statements), block.statements.start..) |stmt, i| {
             if (stmt != .assign) continue;
             const r = stmt.assign.value;
+            if (r == .cast and r.cast.kind == .reify_fn and self.program == null) {
+                const item = switch (r.cast.value) {
+                    .constant => |k| k.ty,
+                    .copy, .move => |p| if (p.path.len == 0) g.locals[@backingInt(p.local)].ty else return error.GapFunctionItem,
+                };
+                try self.addressed(item, depth + 1);
+            }
             if (r != .cast or r.cast.kind != .unsize) continue;
             const old = body.statements[i].assign.value.cast;
             const from = switch (old.value) {
@@ -428,9 +444,11 @@ const Queue = struct {
             .records = &self.records,
             .pool = &self.pool,
             .c_abi = self.c,
+            .location = if (self.ids.get(job.key)) |instance| instance.location else false,
             .export_c = job.c,
             .target = ssa.convention.host,
         };
+        if (job.shim != null) return calls.shim(a, self.ts, self.ids.get(job.key).?, adapters.definitionSite(self.q, self.ts.get(job.key).fn_def.def), opts);
         var f = if (job.external) |symbol| try adapters.thunk(a, self.ts, job.foreign, symbol, opts) else try rust.code.lowerWith(a, self.ts, &job.body, opts);
         self.globals.relocate(&f);
         return f;
@@ -445,7 +463,7 @@ const Queue = struct {
 
     fn prepare(self: *Queue, i: usize) !void {
         const job = self.jobs.items[i];
-        if (job.external == null and job.bounds == null) {
+        if (job.external == null and job.bounds == null and job.shim == null) {
             const f = self.ts.get(job.key).fn_def;
             self.out.at = f.def;
             const g = try self.specialize(try self.graph(f.def, f.args), f.args, job.depth);
