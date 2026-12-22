@@ -41,6 +41,8 @@ pub const Facts = struct {
     /// end one by one there, while outside only the state says what a coroutine still holds.
     coroutine: ?struct { kind: @import("../../types/query.zig").Coroutine.Kind, ty: ty.Ty } = null,
     context: ?ty.Ty = null,
+    /// What the source says about types, for the body and its closures. Null where nobody collected them.
+    annotations: ?@import("adjust.zig").Annotations = null,
     /// See `check/loans.zig`.
     args: ty.List = .no_args,
     paid: ?*@import("../check/constrain.zig").Paid = null,
@@ -449,6 +451,8 @@ pub fn collect(a: std.mem.Allocator, ts: ty.Types, q: anytype, cache: *types.sol
         };
         if (task.coroutine != null) _ = try facts.classify(&solver, try @import("future.zig").state(a, ts, task.captures), 0);
     }
+    facts.annotations = .{};
+    try facts.annotations.?.collect(a, h, t);
     if (t.closures.len != 0) {
         const mutable = try a.alloc(bool, h.locals.len);
         @memset(mutable, false);
