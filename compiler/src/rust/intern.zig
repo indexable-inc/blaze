@@ -54,18 +54,15 @@ pub fn Interner(comptime T: type, comptime id_bits: u5, comptime known: []const 
         const Self = @This();
         /// `NoNumbers`: every id is taken.
         pub const Error = A.Error || error{NoNumbers};
-        /// Words by which ids count. Items of words start at even ones, which leaves their owner a bit.
-        const unit = if (T == u32) 2 else 1;
-        const chunk_words = 1 << 14;
-        const chunk_ids = chunk_words / unit;
-        const chunk_bits = std.math.log2_int(u32, chunk_ids);
+        const chunk_bits = 14;
+        const chunk_words = 1 << chunk_bits;
         /// The directory is written whole by `init`, so it has no place that no id reaches.
         pub const max_chunks = 1 << (id_bits - chunk_bits);
         const shard_bits = if (sharing == .shared) 6 else 0;
         const empty = std.math.maxInt(u32);
         comptime {
             // Chunk 0 is never allocated: its ids are the known items.
-            std.debug.assert(known.len < chunk_ids);
+            std.debug.assert(known.len < chunk_words);
         }
 
         const Entry = packed struct(u64) { id: u32 = empty, tag: u32 = 0 };
@@ -122,7 +119,7 @@ pub fn Interner(comptime T: type, comptime id_bits: u5, comptime known: []const 
         }
 
         inline fn placeOf(self: *const Self, id: u32) [*]u32 {
-            return self.chunks[id >> chunk_bits].load(.monotonic).? + (id & (chunk_ids - 1)) * unit;
+            return self.chunks[id >> chunk_bits].load(.monotonic).? + (id & (chunk_words - 1));
         }
 
         pub fn intern(self: *Self, item: []const T) Error!u32 {
@@ -139,7 +136,7 @@ pub fn Interner(comptime T: type, comptime id_bits: u5, comptime known: []const 
 
         fn append(self: *Self, s: *Shard, item: []const T) Error!u32 {
             const len = std.math.cast(u32, item.len) orelse return error.OutOfMemory;
-            const need = std.mem.alignForward(usize, 1 + (std.math.divCeil(usize, item.len * @sizeOf(T), 4) catch unreachable), unit);
+            const need = 1 + (std.math.divCeil(usize, item.len * @sizeOf(T), 4) catch unreachable);
             const id = if (need > chunk_words)
                 // Longer than a chunk: neighbouring chunks in one piece, all its own.
                 try self.reserve(std.math.divCeil(usize, need, chunk_words) catch unreachable)
@@ -148,7 +145,7 @@ pub fn Interner(comptime T: type, comptime id_bits: u5, comptime known: []const 
                     s.next = try self.reserve(1);
                     s.left = chunk_words;
                 }
-                defer s.next += @intCast(need / unit);
+                defer s.next += @intCast(need);
                 s.left -= @intCast(need);
                 break :blk s.next;
             };

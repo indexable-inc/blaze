@@ -449,7 +449,7 @@ const Walk = struct {
     memo: IdMap(Term, Term) = .empty,
 
     pub inline fn skips(self: *const Walk, t: Term) bool {
-        return !t.isLocal() and (self.needle == null or !t.isMoving());
+        return !t.isLocal() and self.needle == null;
     }
     pub fn visit(self: *Walk, t: Term) Error!Term {
         const tab = self.table;

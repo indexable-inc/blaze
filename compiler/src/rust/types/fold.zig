@@ -142,10 +142,6 @@ const Walk = struct {
         release: *const Held,
     },
 
-    /// Decides by the number of `t` alone.
-    pub inline fn skips(self: *const Walk, t: Term) bool {
-        return !t.isMoving() and self.op != .replace;
-    }
     fn relevant(self: *Walk, f: ty.Flags) bool {
         return switch (self.op) {
             .subst => f.has_param,
@@ -192,7 +188,7 @@ const Walk = struct {
             .plain => |p| .{ if (p.which == .free) 8 else 9, p.args },
             .open, .shift, .replace, .hold, .release => return self.visit(t),
         };
-        if (self.skips(t) or !self.relevant(self.ts.flags(t))) return t;
+        if (!self.relevant(self.ts.flags(t))) return t;
         // One look at the arguments is as cheap.
         if (Types.parts(self.ts.tag(t)) == 0 and self.ts.tag(t) != .list) return self.visit(t);
         if (self.ts.kept(op, t, args)) |known| return known;
@@ -202,7 +198,7 @@ const Walk = struct {
     }
 
     pub fn visit(self: *Walk, t: Term) Error!Term {
-        if (self.skips(t) or !self.relevant(self.ts.flags(t))) return t;
+        if (!self.relevant(self.ts.flags(t))) return t;
         if (self.nesting == 256) return error.FoldOverflow;
         self.nesting += 1;
         defer self.nesting -= 1;

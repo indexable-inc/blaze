@@ -14,18 +14,10 @@ const Interner = @import("../intern.zig").Interner;
 const A = std.mem.Allocator;
 const Def = ids.Def;
 
-/// Something in the term can become something else: it has a parameter, an alias, a region, a placeholder or an
-/// unevaluated constant. Without this bit substituting, erasing and normalizing leave it as it is. Inference
-/// variables are `isLocal`.
-const moving_bit: u32 = 1 << 26;
-/// The term has an error or a hidden region. A term of a program with neither bit has no flags at all, so a
-/// question about it loads nothing. It is the higher bit: `quiet` in `flow/check/constrain.zig` takes what is below
-/// `re_static` for a term without regions, hidden ones included.
-const marked_bit: u32 = 1 << 27;
-const place_bits: u32 = moving_bit - 1;
 /// The bits of an id that say which of `Global.layers` has the term: the highest one that a part of it is in.
 /// Above them all is the interner of a lane, for terms with inference variables.
 const layer_shift = 28;
+const place_bits: u32 = (1 << layer_shift) - 1;
 const layer_bits: u32 = 3 << layer_shift;
 const local_layer = layer_bits >> layer_shift;
 pub const Layer = std.math.IntFittingRange(0, local_layer);
@@ -42,18 +34,15 @@ pub const Term = enum(u32) {
     pub fn isLocal(self: Term) bool {
         return @backingInt(self) >= layer_bits;
     }
-    pub inline fn isMoving(self: Term) bool {
-        return @backingInt(self) & moving_bit != 0;
-    }
     /// The known term of a primitive type.
     pub fn prim(p: Prim) Term {
         return @fromBackingInt(@backingInt(p));
     }
     pub const unit: Term = @fromBackingInt(first_other);
-    pub const err: Term = @fromBackingInt(first_other + 1 | marked_bit);
+    pub const err: Term = @fromBackingInt(first_other + 1);
     pub const no_args: Term = @fromBackingInt(first_other + 2);
-    pub const re_static: Term = @fromBackingInt(first_other + 3 | moving_bit);
-    pub const re_erased: Term = @fromBackingInt(first_other + 4 | marked_bit);
+    pub const re_static: Term = @fromBackingInt(first_other + 3);
+    pub const re_erased: Term = @fromBackingInt(first_other + 4);
     pub const @"i32": Term = prim(.i32);
     pub const @"usize": Term = prim(.usize);
     pub const @"bool": Term = prim(.bool);
@@ -191,11 +180,6 @@ pub const Flags = packed struct(u32) {
     fn of(first: u32) Flags {
         return @bitCast(first & ~@as(u32, 0xff));
     }
-    fn bits(f: Flags) u32 {
-        const moving = f.has_param or f.has_alias or f.has_region or f.has_placeholder or f.has_unevaluated or f.has_via or f.outer != 0;
-        const marked = f.has_err or f.has_hidden;
-        return (if (moving) moving_bit else 0) | (if (marked) marked_bit else 0);
-    }
     fn join(a: Flags, b: Flags) Flags {
         const facts = 0x1ff00;
         var out: Flags = @bitCast(@as(u32, @bitCast(a)) | (@as(u32, @bitCast(b)) & facts));
@@ -285,7 +269,7 @@ pub inline fn tagOf(first: u32) Tag {
     return @fromBackingInt(@intCast(first & 0xff));
 }
 
-pub const Shared = Interner(u32, @ctz(moving_bit), known, .shared);
+pub const Shared = Interner(u32, layer_shift, known, .shared);
 
 pub const Global = struct {
     /// Points into this value. Whoever maps an image calls `mount`.
@@ -369,7 +353,7 @@ fn refusal(err: Shared.Error) Error {
         error.NoNumbers => error.GapTermSpace,
     };
 }
-const Words = Interner(u32, @ctz(moving_bit), &.{}, .single);
+const Words = Interner(u32, layer_shift, &.{}, .single);
 
 /// The view a pass holds. Copy it freely; it is two pointers.
 pub const Types = struct {
@@ -404,7 +388,6 @@ pub const Types = struct {
     }
 
     pub inline fn flags(self: Types, t: Term) Flags {
-        if (@backingInt(t) & (moving_bit | marked_bit) == 0 and !t.isLocal()) return .{};
         return .of(self.words(t)[0]);
     }
 
@@ -535,9 +518,9 @@ pub const Types = struct {
     }
 
     fn store(self: Types, f: Flags, layer: u32, w: []const u32) Error!Term {
-        if (!f.has_infer) return @fromBackingInt(try self.global.intern(layer, w) | f.bits());
+        if (!f.has_infer) return @fromBackingInt(try self.global.intern(layer, w));
         const id = self.local.?.intern(w) catch |err| return refusal(err);
-        return @fromBackingInt(id | layer_bits | f.bits());
+        return @fromBackingInt(id | layer_bits);
     }
 
     fn leaf(kind: Kind) Flags {
@@ -612,7 +595,6 @@ test "rust.types terms are unique, carry their facts and stay local with inferen
         const f: Flags = .of(ts.words(made)[0]);
         try t.expectEqual(f, ts.flags(made));
         try t.expectEqual(f.has_infer, made.isLocal());
-        if (f.has_param or f.has_region or f.has_alias or f.has_placeholder) try t.expect(made.isMoving());
         if (f.has_region or f.has_hidden or f.has_alias) try t.expect(@backingInt(made) >= @backingInt(Term.re_static));
         var copy: [8]u32 = undefined;
         const w = ts.words(made);
