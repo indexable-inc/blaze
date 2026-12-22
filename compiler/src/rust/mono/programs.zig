@@ -459,6 +459,37 @@ pub const all = [_]Program{
     \\    (h ^ unsafe { DROPPED }) & 255
     \\}
     },
+    .{ .name = "boxed_calls", .body =
+    \\struct Loud<'a>(&'a core::cell::Cell<u32>, u32);
+    \\impl Drop for Loud<'_> { fn drop(&mut self) { self.0.set(self.0.get().wrapping_mul(31) ^ self.1); } }
+    \\struct Wide([u64; 5], u8);
+    \\fn twice(x: u32) -> u32 { x.wrapping_mul(2) }
+    \\fn once(f: Box<dyn FnOnce(u32) -> u32 + '_>, x: u32) -> u32 { f(x) }
+    \\fn many(f: &dyn Fn(u32) -> u32, x: u32) -> u32 { f(f(x)) }
+    \\fn change(mut f: Box<dyn FnMut(u32) + '_>) { f(3); f(4); (*f)(5); }
+    \\fn wide(f: Box<dyn FnOnce(Wide, u8) -> Wide>) -> u64 { let w = f(Wide([1, 2, 3, 4, 5], 6), 7); w.0[0] ^ w.0[4] << 8 ^ (w.1 as u64) << 16 }
+    \\fn run() -> i32 {
+    \\    let log = core::cell::Cell::new(7u32);
+    \\    let mut h = 0u32;
+    \\    let loud = Loud(&log, 5);
+    \\    // The call consumes what the closure owns and frees the box.
+    \\    h = h.wrapping_mul(31) ^ once(Box::new(move |x| { let l = loud; x ^ l.1 << 4 }), 9);
+    \\    h = h.wrapping_mul(31) ^ log.get();
+    \\    { let kept = Loud(&log, 11); let _f: Box<dyn FnOnce(u32) -> u32 + '_> = Box::new(move |x| x ^ kept.1); }
+    \\    h = h.wrapping_mul(31) ^ log.get();
+    \\    // Without captures, the box owns no memory.
+    \\    h = h.wrapping_mul(31) ^ once(Box::new(|x| x.wrapping_add(40)), 1) ^ once(Box::new(twice), 21) << 3;
+    \\    let k = 6; let boxed: Box<dyn Fn(u32) -> u32 + '_> = Box::new(|x| x ^ k << 5);
+    \\    h = h.wrapping_mul(31) ^ many(&*boxed, 2) ^ many(&twice, 3) ^ boxed(1);
+    \\    let mut sum = 1u32; change(Box::new(|x| sum = sum.wrapping_mul(7) ^ x));
+    \\    h = h.wrapping_mul(31) ^ sum;
+    \\    let seed = [9u64, 8]; h = h.wrapping_mul(31) ^ wide(Box::new(move |mut w, b| { w.0[4] ^= seed[0] ^ b as u64; w.1 = b; w })) as u32;
+    \\    let unit: Box<dyn FnOnce()> = Box::new(|| ()); unit();
+    \\    let row: [Box<dyn FnOnce(u32) -> u32>; 2] = [Box::new(|x| x ^ 3), Box::new(move |x| x ^ h)];
+    \\    let mut out = 5; for f in row { out = f(out); }
+    \\    ((out ^ out >> 8 ^ out >> 16 ^ out >> 24) & 255) as i32
+    \\}
+    },
     .{ .name = "c_enums", .body =
     \\#[repr(i32)] #[derive(Clone, Copy)] enum Order { Less = -1, Same, More }
     \\#[repr(u8)] #[derive(Clone, Copy)] enum Small { Low = 3, High = 250 }

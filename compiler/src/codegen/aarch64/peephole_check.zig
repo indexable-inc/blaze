@@ -430,7 +430,7 @@ const Check = struct {
         const facts = c.in.calls[which];
         if (new and c.landing[which] != NONE) {
             const l = c.in.new.landings[c.landing[which]];
-            if (l.returns != pos + 1 or l.pad != c.in.cuts[c.in.old.landings[c.landing[which]].pad]) return c.fail(.wrong_landing);
+            if (l.returns != pos + 1 or l.pad != c.in.cuts[c.in.old.landings[c.landing[which]].pad] or l.catches != c.in.old.landings[c.landing[which]].catches) return c.fail(.wrong_landing);
         }
         var id = try c.term(.{ .tag = .argument, .a = callee, .b = s.memory, .c = s.r[SP] });
         id = try c.term(.{ .tag = .argument, .a = id, .b = s.loads });

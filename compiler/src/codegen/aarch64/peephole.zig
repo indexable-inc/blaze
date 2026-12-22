@@ -299,6 +299,6 @@ pub fn optimize(allocator: std.mem.Allocator, words: []u32, rounding: Rounding, 
     inline for (.{ patches.calls, patches.functions, patches.rodata, patches.globals, patches.externs }) |list| {
         for (list) |*p| p.word_idx = map[p.word_idx];
     }
-    for (patches.landings) |*l| l.* = .{ .returns = map[l.returns - 1] + 1, .pad = map[l.pad] };
+    for (patches.landings) |*l| l.* = .{ .returns = map[l.returns - 1] + 1, .pad = map[l.pad], .catches = l.catches };
     return out;
 }

@@ -225,7 +225,7 @@ fn Planter(comptime decode: type) type {
                 var bad = in;
                 bad.landings = in.landings[0..k];
                 try self.plant(.wrong_landing, bad, plain);
-                for ([_]check.Landing{ .{ .returns = isa.decode(l.returns).?.next, .pad = l.pad }, .{ .returns = l.returns, .pad = in.starts[0] } }) |wrong| {
+                for ([_]check.Landing{ .{ .returns = isa.decode(l.returns).?.next, .pad = l.pad, .catches = l.catches }, .{ .returns = l.returns, .pad = in.starts[0], .catches = l.catches } }) |wrong| {
                     const landings = try a.dupe(check.Landing, in.landings);
                     landings[k] = wrong;
                     bad.landings = landings;
@@ -297,7 +297,7 @@ const Flipper = struct {
                 std.debug.print("word {d} 0x{x} passed as 0x{x}\n", .{ k, word, words[k] });
             } else |err| if (err != error.WrongPeephole) return err;
         };
-        for (in.new.landings, 0..) |l, k| for ([_]check.Landing{ .{ .returns = l.returns + 1, .pad = l.pad }, .{ .returns = l.returns, .pad = l.pad + 1 } }) |wrong| {
+        for (in.new.landings, 0..) |l, k| for ([_]check.Landing{ .{ .returns = l.returns + 1, .pad = l.pad, .catches = l.catches }, .{ .returns = l.returns, .pad = l.pad + 1, .catches = l.catches }, .{ .returns = l.returns, .pad = l.pad, .catches = !l.catches } }) |wrong| {
             const landings = try self.a.dupe(check.Landing, in.new.landings);
             landings[k] = wrong;
             bad.new.landings = landings;

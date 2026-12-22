@@ -1,0 +1,784 @@
+90 nop
+f390 pause
+c3 ret
+cc int3
+0f0b ud2
+f4 hlt
+0f05 syscall
+0f34 sysenter
+0fa2 cpuid
+0f31 rdtsc
+0f01f9 rdtscp
+0f33 rdpmc
+0f01d0 xgetbv
+0f01d1 xsetbv
+0f32 rdmsr
+0f30 wrmsr
+fa cli
+fb sti
+fc cld
+fd std
+f8 clc
+f9 stc
+f5 cmc
+0faef0 mfence
+0faee8 lfence
+0faef8 sfence
+9c pushfq
+9d popfq
+99 cdq
+4899 cqo
+4898 cdqe
+98 cwde
+6699 cwd
+6698 cbw
+0f01f8 swapgs
+48cf iretq
+cf iretd
+0f09 wbinvd
+0f08 invd
+c9 leave
+dbe3 fninit
+dbe2 fnclex
+0f77 emms
+f30f1efa endbr64
+9e sahf
+9f lahf
+c5f877 vzeroupper
+c5fc77 vzeroall
+0f01c8 monitor
+0f01c9 mwait
+0f01cb stac
+0f01ca clac
+0f06 clts
+0f01c1 vmcall
+0f01d5 xend
+0f01d6 xtest
+0f01e8 serialize
+a4 movsb
+66a5 movsw
+a5 movsd
+48a5 movsq
+aa stosb
+66ab stosw
+ab stosd
+48ab stosq
+ac lodsb
+48ad lodsq
+ae scasb
+a6 cmpsb
+6c insb
+6e outsb
+6d insd
+6f outsd
+f3a4 rep movsb
+f348ab rep stosq
+f3a6 repe cmpsb
+f2ae repne scasb
+f36d rep insd
+c20800 ret 8
+cd80 int 0x80
+cc int 3
+cd29 int 41
+ffd0 call rax
+41ffd3 call r11
+ff10 call qword ptr [rax]
+41ffe1 jmp r9
+ff2508000000 jmp [rip + 8]
+4889d8 mov rax, rbx
+4489c0 mov eax, r8d
+4989c1 mov r9, rax
+6689d8 mov ax, bx
+88d8 mov al, bl
+4088d6 mov sil, dl
+4188c2 mov r10b, al
+88dc mov ah, bl
+48c7c005000000 mov rax, 5
+b805000000 mov eax, 5
+b8ffffffff mov eax, -1
+41b8ffffffff mov r8d, 0xffffffff
+66b80700 mov ax, 7
+b0ff mov al, 255
+48c7c0ffffffff mov rax, -1
+48b8efcdab8967452301 mov rax, 0x123456789abcdef
+48c7c0ffffffff mov rax, 0xffffffffffffffff
+48b80500000000000000 movabs rax, 5
+49bc0000008000000000 mov r12, 0x80000000
+488b03 mov rax, [rbx]
+488b4308 mov rax, qword ptr [rbx + 8]
+48890424 mov [rsp], rax
+89442408 mov [rsp + 8], eax
+c7450001000000 mov dword ptr [rbp], 1
+41c6450001 mov byte ptr [r13], 1
+48c744c880fbffffff mov qword ptr [rax + rcx*8 - 0x80], -5
+6641c74424042c01 mov word ptr [r12 + 4], 300
+8b8488e8030000 mov eax, [rax + 4*rcx + 1000]
+64488b042528000000 mov rax, fs:[0x28]
+64488b042500000000 mov rax, qword ptr fs:[0]
+6548890c2508000000 mov gs:[8], rcx
+64488b042500000000 mov rax, fs:0
+4a8b0c8510000000 mov rcx, [r8*4 + 16]
+488b0c18 mov rcx, [rax + rbx]
+488b0c1c mov rcx, [rbx + rsp]
+488b0510000000 mov rax, [rip + 16]
+488b0510000000 mov rax, 16[rip]
+8a06 mov al, [rsi]
+408837 mov [rdi], sil
+498b4500 mov rax, [r13]
+498b0424 mov rax, [r12]
+4b8b442500 mov rax, [r13 + r12]
+0f22c0 mov cr0, rax
+0f20d8 mov rax, cr3
+0f22e1 mov cr4, rcx
+440f20c0 mov rax, cr8
+0f23f8 mov dr7, rax
+0f21f0 mov rax, dr6
+8ed8 mov ds, eax
+8ee0 mov fs, eax
+8cc8 mov eax, cs
+8cc8 mov ax, cs
+8e10 mov ss, word ptr [rax]
+4801d8 add rax, rbx
+4883c005 add rax, 5
+05e8030000 add eax, 1000
+4805e8030000 add rax, 1000
+4881c3e8030000 add rbx, 1000
+0405 add al, 5
+80c305 add bl, 5
+6605e803 add ax, 1000
+6683c0ff add ax, 0xffff
+830001 add dword ptr [rax], 1
+488100e8030000 add qword ptr [rax], 1000
+480303 add rax, [rbx]
+480103 add [rbx], rax
+83c0ff add eax, 0xffffffff
+4883c801 or rax, 1
+4883d000 adc rax, 0
+4811ca adc rdx, rcx
+4819c0 sbb rax, rax
+4883e4f0 and rsp, -16
+25ffffff7f and eax, 0x7fffffff
+4883ec08 sub rsp, 8
+4881ec00010000 sub rsp, 256
+31c0 xor eax, eax
+4d31c0 xor r8, r8
+4883f800 cmp rax, 0
+803f00 cmp byte ptr [rdi], 0
+483b0a cmp rcx, [rdx]
+3c0a cmp al, 10
+4080fe0a cmp sil, 10
+4500c8 add r8b, r9b
+4885c0 test rax, rax
+84c0 test al, al
+a801 test al, 1
+a900010000 test eax, 0x100
+f7c101000000 test ecx, 1
+f60004 test byte ptr [rax], 4
+8508 test [rax], ecx
+48f7c101000000 test rcx, 1
+40f6c701 test dil, 1
+4893 xchg rax, rbx
+4893 xchg rbx, rax
+4887d9 xchg rbx, rcx
+87c0 xchg eax, eax
+488718 xchg [rax], rbx
+488718 xchg rbx, [rax]
+86c3 xchg al, bl
+6691 xchg ax, cx
+4990 xchg r8, rax
+8608 xchg byte ptr [rax], cl
+48ffc0 inc rax
+ffc9 dec ecx
+48f7d2 not rdx
+f6d8 neg al
+48f7e1 mul rcx
+f720 mul dword ptr [rax]
+48f7e9 imul rcx
+48f7f1 div rcx
+f7f9 idiv ecx
+fe00 inc byte ptr [rax]
+48ff0c24 dec qword ptr [rsp]
+480fafc3 imul rax, rbx
+0faf03 imul eax, [rbx]
+486bc30a imul rax, rbx, 10
+69c3e8030000 imul eax, ebx, 1000
+6669ca2c01 imul cx, dx, 300
+50 push rax
+4154 push r12
+5d pop rbp
+415f pop r15
+6a01 push 1
+68e8030000 push 1000
+ff30 push qword ptr [rax]
+8f00 pop qword ptr [rax]
+660fa0 push fs
+660fa9 pop gs
+6650 push ax
+48d1e0 shl rax, 1
+48c1e004 shl rax, 4
+d3e9 shr ecx, cl
+48c1fa3f sar rdx, 63
+c1e003 sal eax, 3
+66c1c008 rol ax, 8
+48d3cb ror rbx, cl
+48d1d0 rcl rax, 1
+c1d802 rcr eax, 2
+d020 shl byte ptr [rax], 1
+480fa4d804 shld rax, rbx, 4
+0fadc8 shrd eax, ecx, cl
+c10005 rol dword ptr [rax], 5
+480fbae005 bt rax, 5
+0fa3c8 bt eax, ecx
+480fab08 bts qword ptr [rax], rcx
+0fba2803 bts dword ptr [rax], 3
+480fb3c8 btr rax, rcx
+0fbaf901 btc ecx, 1
+f00fba281f lock bts dword ptr [rax], 31
+f0480fba3001 lock btr qword ptr [rax], 1
+480fb137 cmpxchg [rdi], rsi
+f00fb137 lock cmpxchg [rdi], esi
+f0400fb037 lock cmpxchg byte ptr [rdi], sil
+f00fc70f lock cmpxchg8b [rdi]
+f0480fc70f lock cmpxchg16b [rdi]
+490fc708 cmpxchg16b xmmword ptr [r8]
+f0480fc107 lock xadd [rdi], rax
+480fc1d1 xadd rcx, rdx
+f0830001 lock add dword ptr [rax], 1
+f0830c2400 lock or dword ptr [rsp], 0
+f048ff00 lock inc qword ptr [rax]
+f2f0830001 xacquire lock add dword ptr [rax], 1
+480fbcc3 bsf rax, rbx
+0fbd01 bsr eax, [rcx]
+f3480fb8c3 popcnt rax, rbx
+f30fbcc3 tzcnt eax, ebx
+f34d0fbdc1 lzcnt r8, r9
+0fb6c0 movzx eax, al
+0fb6c3 movzx eax, bl
+400fb6c6 movzx eax, sil
+480fb7c1 movzx rax, cx
+0fb607 movzx eax, byte ptr [rdi]
+0fb707 movzx eax, word ptr [rdi]
+480fbec0 movsx rax, al
+0fbfc1 movsx eax, cx
+480fbf07 movsx rax, word ptr [rdi]
+4863c1 movsxd rax, ecx
+486307 movsxd rax, dword ptr [rdi]
+480fc8 bswap rax
+410fc9 bswap r9d
+488d448b08 lea rax, [rbx + rcx*4 + 8]
+488d0500000000 lea rax, [rip]
+8d0437 lea eax, [rdi + rsi]
+4c8d842400010000 lea r8, [rsp + 0x100]
+488d65d8 lea rsp, [rbp - 0x28]
+488d04c500000000 lea rax, [rax*8]
+488d4500 lea rax, [rbp]
+c4e2e0f2c1 andn rax, rbx, rcx
+c4e260f201 andn eax, ebx, [rcx]
+c4e2e3f6c1 mulx rax, rbx, rcx
+c442b3f602 mulx r8, r9, [r10]
+c4e2e3f5c1 pdep rax, rbx, rcx
+c4e262f5c1 pext eax, ebx, ecx
+c4e2f0f5c3 bzhi rax, rbx, rcx
+c4e270f7c3 bextr eax, ebx, ecx
+c4e2f1f7c3 shlx rax, rbx, rcx
+c4e273f703 shrx eax, [rbx], ecx
+c442aaf7c1 sarx r8, r9, r10
+66480f38f6c3 adcx rax, rbx
+f34d0f38f6c1 adox r8, r9
+660f38f6c1 adcx eax, ecx
+0fae1424 ldmxcsr [rsp]
+0fae5c2404 stmxcsr dword ptr [rsp + 4]
+0fae00 fxsave [rax]
+480fae00 fxsave64 [rax]
+0fae08 fxrstor [rax]
+480fae0f fxrstor64 [rdi]
+0fae20 xsave [rax]
+480fae27 xsave64 [rdi]
+0fae28 xrstor [rax]
+480fae2f xrstor64 [rdi]
+0fae30 xsaveopt [rax]
+480fc727 xsavec64 [rdi]
+0fae38 clflush [rax]
+660fae38 clflushopt [rax]
+660fae30 clwb [rax]
+d92c24 fldcw [rsp]
+d97c2402 fnstcw [rsp + 2]
+d930 fnstenv [rax]
+d920 fldenv [rax]
+0f0138 invlpg [rax]
+0f0100 sgdt [rax]
+0f0108 sidt [rax]
+0f0110 lgdt [rax]
+0f011d04000000 lidt [rip + 4]
+0f1800 prefetchnta [rax]
+0f184840 prefetcht0 [rax + 64]
+0f1810 prefetcht1 [rax]
+0f1818 prefetcht2 [rax]
+0f0d08 prefetchw [rax]
+d900 fld dword ptr [rax]
+dd00 fld qword ptr [rax]
+db28 fld tbyte ptr [rax]
+d918 fstp dword ptr [rax]
+dd18 fstp qword ptr [rax]
+db38 fstp tbyte ptr [rax]
+dfe0 fnstsw ax
+dd38 fnstsw [rax]
+480fc7f0 rdrand rax
+0fc7f1 rdrand ecx
+660fc7f8 rdseed ax
+f30fc7f8 rdpid rax
+f3480faec0 rdfsbase rax
+f30faec9 rdgsbase ecx
+f3480faed7 wrfsbase rdi
+f3480faede wrgsbase rsi
+0f00d8 ltr ax
+0f00d1 lldt cx
+ec in al, dx
+ed in eax, dx
+66ed in ax, dx
+e460 in al, 0x60
+ee out dx, al
+ef out dx, eax
+e680 out 0x80, al
+66ef out dx, ax
+660f1f00 nop word ptr [rax]
+0f1f0400 nop dword ptr [rax + rax]
+660f388201 invpcid rax, [rcx]
+660f70c1e4 pshufd xmm0, xmm1, 0xe4
+f20f70c101 pshuflw xmm0, xmm1, 1
+f30f70c101 pshufhw xmm0, xmm1, 1
+0fc6c100 shufps xmm0, xmm1, 0
+660fc6c101 shufpd xmm0, xmm1, 1
+660f3a0fc108 palignr xmm0, xmm1, 8
+660f3adfc101 aeskeygenassist xmm0, xmm1, 1
+660f3a44c111 pclmulqdq xmm0, xmm1, 0x11
+660f3a0ac103 roundss xmm0, xmm1, 3
+660f3a0b0003 roundsd xmm0, [rax], 3
+0f3accc102 sha1rnds4 xmm0, xmm1, 2
+660f3a0ec10f pblendw xmm0, xmm1, 15
+0f2b00 movntps [rax], xmm0
+660f2b00 movntpd [rax], xmm0
+66440fe708 movntdq [rax], xmm9
+660f382a00 movntdqa xmm0, [rax]
+0fc308 movnti [rax], ecx
+4c0fc300 movnti [rax], r8
+c5fc2b00 vmovntps [rax], ymm0
+c5fde718 vmovntdq [rax], ymm3
+0f1300 movlps [rax], xmm0
+0f1600 movhps xmm0, [rax]
+660f6ec0 movd xmm0, eax
+66440f7ec9 movd ecx, xmm9
+660f6e00 movd xmm0, dword ptr [rax]
+660f7e08 movd dword ptr [rax], xmm1
+66480f6ec0 movq xmm0, rax
+66490f7ed8 movq r8, xmm3
+f30f7ec1 movq xmm0, xmm1
+f30f7e00 movq xmm0, qword ptr [rax]
+660fd600 movq qword ptr [rax], xmm0
+f30f2ac0 cvtsi2ss xmm0, eax
+f2480f2ac0 cvtsi2sd xmm0, rax
+f2440f2a00 cvtsi2sd xmm8, dword ptr [rax]
+f30f2cc0 cvttss2si eax, xmm0
+f2490f2cc1 cvttsd2si rax, xmm9
+f3480f2dc0 cvtss2si rax, xmm0
+f20f2d08 cvtsd2si ecx, [rax]
+660f71f001 psllw xmm0, 1
+660f72f002 pslld xmm0, 2
+66410f73f103 psllq xmm9, 3
+660f71d001 psrlw xmm0, 1
+660fd2c1 psrld xmm0, xmm1
+660fd3c1 psrlq xmm0, xmm1
+660f71e001 psraw xmm0, 1
+660fe2c1 psrad xmm0, xmm1
+660f73f808 pslldq xmm0, 8
+660f73d804 psrldq xmm0, 4
+660fd7c0 pmovmskb eax, xmm0
+0f50c0 movmskps eax, xmm0
+66450f50c1 movmskpd r8d, xmm9
+c4e271a9c2 vfmadd213ss xmm0, xmm1, xmm2
+c4e2f1a900 vfmadd213sd xmm0, xmm1, [rax]
+c4e275b8c2 vfmadd231ps ymm0, ymm1, ymm2
+c442b198c2 vfmadd132pd xmm8, xmm9, xmm10
+c4e2f1bdc2 vfnmadd231sd xmm0, xmm1, xmm2
+c4e271abc2 vfmsub213ss xmm0, xmm1, xmm2
+c4e2f19fc2 vfnmsub132sd xmm0, xmm1, xmm2
+c4e3f16ac320 vfmaddss xmm0, xmm1, xmm2, xmm3
+c4c3f16bc120 vfmaddsd xmm0, xmm1, xmm2, xmm9
+c4e3f16a0020 vfmaddss xmm0, xmm1, xmm2, dword ptr [rax]
+c4e3716b0030 vfmaddsd xmm0, xmm1, qword ptr [rax], xmm3
+c4e3f568c320 vfmaddps ymm0, ymm1, ymm2, ymm3
+c4e3f17bc320 vfnmaddsd xmm0, xmm1, xmm2, xmm3
+c4e3f16dc320 vfmsubpd xmm0, xmm1, xmm2, xmm3
+0f0b .byte 0x0f, 0x0b
+07000000 .long 7
+8877665544332211 .quad 0x1122334455667788
+0500 .word 5
+0500 .short 5
+6162 .ascii "ab"
+0f90c0 seto al
+480f40c3 cmovo rax, rbx
+0f91c0 setno al
+480f41c3 cmovno rax, rbx
+0f92c0 setb al
+480f42c3 cmovb rax, rbx
+0f92c0 setc al
+480f42c3 cmovc rax, rbx
+0f92c0 setnae al
+480f42c3 cmovnae rax, rbx
+0f93c0 setae al
+480f43c3 cmovae rax, rbx
+0f93c0 setnb al
+480f43c3 cmovnb rax, rbx
+0f93c0 setnc al
+480f43c3 cmovnc rax, rbx
+0f94c0 sete al
+480f44c3 cmove rax, rbx
+0f94c0 setz al
+480f44c3 cmovz rax, rbx
+0f95c0 setne al
+480f45c3 cmovne rax, rbx
+0f95c0 setnz al
+480f45c3 cmovnz rax, rbx
+0f96c0 setbe al
+480f46c3 cmovbe rax, rbx
+0f96c0 setna al
+480f46c3 cmovna rax, rbx
+0f97c0 seta al
+480f47c3 cmova rax, rbx
+0f97c0 setnbe al
+480f47c3 cmovnbe rax, rbx
+0f98c0 sets al
+480f48c3 cmovs rax, rbx
+0f99c0 setns al
+480f49c3 cmovns rax, rbx
+0f9ac0 setp al
+480f4ac3 cmovp rax, rbx
+0f9ac0 setpe al
+480f4ac3 cmovpe rax, rbx
+0f9bc0 setnp al
+480f4bc3 cmovnp rax, rbx
+0f9bc0 setpo al
+480f4bc3 cmovpo rax, rbx
+0f9cc0 setl al
+480f4cc3 cmovl rax, rbx
+0f9cc0 setnge al
+480f4cc3 cmovnge rax, rbx
+0f9dc0 setge al
+480f4dc3 cmovge rax, rbx
+0f9dc0 setnl al
+480f4dc3 cmovnl rax, rbx
+0f9ec0 setle al
+480f4ec3 cmovle rax, rbx
+0f9ec0 setng al
+480f4ec3 cmovng rax, rbx
+0f9fc0 setg al
+480f4fc3 cmovg rax, rbx
+0f9fc0 setnle al
+480f4fc3 cmovnle rax, rbx
+0f9400 sete byte ptr [rax]
+410f95c1 setne r9b
+400f92c6 setc sil
+0f4401 cmovz eax, [rcx]
+f30f51c1 sqrtss xmm0, xmm1
+c4417251c1 vsqrtss xmm8, xmm1, xmm9
+f3440f5108 sqrtss xmm9, [rax]
+f20f51c1 sqrtsd xmm0, xmm1
+c4417351c1 vsqrtsd xmm8, xmm1, xmm9
+f2440f5108 sqrtsd xmm9, [rax]
+f30f52c1 rsqrtss xmm0, xmm1
+c4417252c1 vrsqrtss xmm8, xmm1, xmm9
+f3440f5208 rsqrtss xmm9, [rax]
+f30f53c1 rcpss xmm0, xmm1
+c4417253c1 vrcpss xmm8, xmm1, xmm9
+f3440f5308 rcpss xmm9, [rax]
+f30f58c1 addss xmm0, xmm1
+c4417258c1 vaddss xmm8, xmm1, xmm9
+f3440f5808 addss xmm9, [rax]
+f20f58c1 addsd xmm0, xmm1
+c4417358c1 vaddsd xmm8, xmm1, xmm9
+f2440f5808 addsd xmm9, [rax]
+f30f59c1 mulss xmm0, xmm1
+c4417259c1 vmulss xmm8, xmm1, xmm9
+f3440f5908 mulss xmm9, [rax]
+f20f59c1 mulsd xmm0, xmm1
+c4417359c1 vmulsd xmm8, xmm1, xmm9
+f2440f5908 mulsd xmm9, [rax]
+f30f5cc1 subss xmm0, xmm1
+c441725cc1 vsubss xmm8, xmm1, xmm9
+f3440f5c08 subss xmm9, [rax]
+f20f5cc1 subsd xmm0, xmm1
+c441735cc1 vsubsd xmm8, xmm1, xmm9
+f2440f5c08 subsd xmm9, [rax]
+f30f5dc1 minss xmm0, xmm1
+c441725dc1 vminss xmm8, xmm1, xmm9
+f3440f5d08 minss xmm9, [rax]
+f20f5dc1 minsd xmm0, xmm1
+c441735dc1 vminsd xmm8, xmm1, xmm9
+f2440f5d08 minsd xmm9, [rax]
+f30f5ec1 divss xmm0, xmm1
+c441725ec1 vdivss xmm8, xmm1, xmm9
+f3440f5e08 divss xmm9, [rax]
+f20f5ec1 divsd xmm0, xmm1
+c441735ec1 vdivsd xmm8, xmm1, xmm9
+f2440f5e08 divsd xmm9, [rax]
+f30f5fc1 maxss xmm0, xmm1
+c441725fc1 vmaxss xmm8, xmm1, xmm9
+f3440f5f08 maxss xmm9, [rax]
+f20f5fc1 maxsd xmm0, xmm1
+c441735fc1 vmaxsd xmm8, xmm1, xmm9
+f2440f5f08 maxsd xmm9, [rax]
+410f2ec1 ucomiss xmm0, xmm9
+c5782e00 vucomiss xmm8, [rax]
+66410f2ec1 ucomisd xmm0, xmm9
+c5792e00 vucomisd xmm8, [rax]
+410f2fc1 comiss xmm0, xmm9
+c5782f00 vcomiss xmm8, [rax]
+66410f2fc1 comisd xmm0, xmm9
+c5792f00 vcomisd xmm8, [rax]
+f3410f5ac1 cvtss2sd xmm0, xmm9
+c5725ac2 vcvtss2sd xmm8, xmm1, xmm2
+f2410f5ac1 cvtsd2ss xmm0, xmm9
+c5735ac2 vcvtsd2ss xmm8, xmm1, xmm2
+410f51c1 sqrtps xmm0, xmm9
+c57c51c1 vsqrtps ymm8, ymm1
+66410f51c1 sqrtpd xmm0, xmm9
+c57d51c1 vsqrtpd ymm8, ymm1
+410f5bc1 cvtdq2ps xmm0, xmm9
+c57c5bc1 vcvtdq2ps ymm8, ymm1
+66410f5bc1 cvtps2dq xmm0, xmm9
+c57d5bc1 vcvtps2dq ymm8, ymm1
+f3410f5bc1 cvttps2dq xmm0, xmm9
+c57e5bc1 vcvttps2dq ymm8, ymm1
+66410f3817c1 ptest xmm0, xmm9
+c4627d17c1 vptest ymm8, ymm1
+410f54c1 andps xmm0, xmm9
+440f5408 andps xmm9, [rax]
+c57054c2 vandps xmm8, xmm1, xmm2
+c4c16c5409 vandps ymm1, ymm2, [r9]
+66410f54c1 andpd xmm0, xmm9
+66440f5408 andpd xmm9, [rax]
+c57154c2 vandpd xmm8, xmm1, xmm2
+c4c16d5409 vandpd ymm1, ymm2, [r9]
+410f55c1 andnps xmm0, xmm9
+440f5508 andnps xmm9, [rax]
+c57055c2 vandnps xmm8, xmm1, xmm2
+c4c16c5509 vandnps ymm1, ymm2, [r9]
+410f56c1 orps xmm0, xmm9
+440f5608 orps xmm9, [rax]
+c57056c2 vorps xmm8, xmm1, xmm2
+c4c16c5609 vorps ymm1, ymm2, [r9]
+410f57c1 xorps xmm0, xmm9
+440f5708 xorps xmm9, [rax]
+c57057c2 vxorps xmm8, xmm1, xmm2
+c4c16c5709 vxorps ymm1, ymm2, [r9]
+66410f57c1 xorpd xmm0, xmm9
+66440f5708 xorpd xmm9, [rax]
+c57157c2 vxorpd xmm8, xmm1, xmm2
+c4c16d5709 vxorpd ymm1, ymm2, [r9]
+410f58c1 addps xmm0, xmm9
+440f5808 addps xmm9, [rax]
+c57058c2 vaddps xmm8, xmm1, xmm2
+c4c16c5809 vaddps ymm1, ymm2, [r9]
+66410f58c1 addpd xmm0, xmm9
+66440f5808 addpd xmm9, [rax]
+c57158c2 vaddpd xmm8, xmm1, xmm2
+c4c16d5809 vaddpd ymm1, ymm2, [r9]
+410f59c1 mulps xmm0, xmm9
+440f5908 mulps xmm9, [rax]
+c57059c2 vmulps xmm8, xmm1, xmm2
+c4c16c5909 vmulps ymm1, ymm2, [r9]
+66410f59c1 mulpd xmm0, xmm9
+66440f5908 mulpd xmm9, [rax]
+c57159c2 vmulpd xmm8, xmm1, xmm2
+c4c16d5909 vmulpd ymm1, ymm2, [r9]
+410f5cc1 subps xmm0, xmm9
+440f5c08 subps xmm9, [rax]
+c5705cc2 vsubps xmm8, xmm1, xmm2
+c4c16c5c09 vsubps ymm1, ymm2, [r9]
+66410f5cc1 subpd xmm0, xmm9
+66440f5c08 subpd xmm9, [rax]
+c5715cc2 vsubpd xmm8, xmm1, xmm2
+c4c16d5c09 vsubpd ymm1, ymm2, [r9]
+410f5ec1 divps xmm0, xmm9
+440f5e08 divps xmm9, [rax]
+c5705ec2 vdivps xmm8, xmm1, xmm2
+c4c16c5e09 vdivps ymm1, ymm2, [r9]
+66410f5ec1 divpd xmm0, xmm9
+66440f5e08 divpd xmm9, [rax]
+c5715ec2 vdivpd xmm8, xmm1, xmm2
+c4c16d5e09 vdivpd ymm1, ymm2, [r9]
+410f14c1 unpcklps xmm0, xmm9
+440f1408 unpcklps xmm9, [rax]
+c57014c2 vunpcklps xmm8, xmm1, xmm2
+c4c16c1409 vunpcklps ymm1, ymm2, [r9]
+410f15c1 unpckhps xmm0, xmm9
+440f1508 unpckhps xmm9, [rax]
+c57015c2 vunpckhps xmm8, xmm1, xmm2
+c4c16c1509 vunpckhps ymm1, ymm2, [r9]
+66410f62c1 punpckldq xmm0, xmm9
+66440f6208 punpckldq xmm9, [rax]
+c57162c2 vpunpckldq xmm8, xmm1, xmm2
+c4c16d6209 vpunpckldq ymm1, ymm2, [r9]
+66410f6cc1 punpcklqdq xmm0, xmm9
+66440f6c08 punpcklqdq xmm9, [rax]
+c5716cc2 vpunpcklqdq xmm8, xmm1, xmm2
+c4c16d6c09 vpunpcklqdq ymm1, ymm2, [r9]
+66410f6dc1 punpckhqdq xmm0, xmm9
+66440f6d08 punpckhqdq xmm9, [rax]
+c5716dc2 vpunpckhqdq xmm8, xmm1, xmm2
+c4c16d6d09 vpunpckhqdq ymm1, ymm2, [r9]
+66410f6ac1 punpckhdq xmm0, xmm9
+66440f6a08 punpckhdq xmm9, [rax]
+c5716ac2 vpunpckhdq xmm8, xmm1, xmm2
+c4c16d6a09 vpunpckhdq ymm1, ymm2, [r9]
+66410f60c1 punpcklbw xmm0, xmm9
+66440f6008 punpcklbw xmm9, [rax]
+c57160c2 vpunpcklbw xmm8, xmm1, xmm2
+c4c16d6009 vpunpcklbw ymm1, ymm2, [r9]
+66410f74c1 pcmpeqb xmm0, xmm9
+66440f7408 pcmpeqb xmm9, [rax]
+c57174c2 vpcmpeqb xmm8, xmm1, xmm2
+c4c16d7409 vpcmpeqb ymm1, ymm2, [r9]
+66410f75c1 pcmpeqw xmm0, xmm9
+66440f7508 pcmpeqw xmm9, [rax]
+c57175c2 vpcmpeqw xmm8, xmm1, xmm2
+c4c16d7509 vpcmpeqw ymm1, ymm2, [r9]
+66410f76c1 pcmpeqd xmm0, xmm9
+66440f7608 pcmpeqd xmm9, [rax]
+c57176c2 vpcmpeqd xmm8, xmm1, xmm2
+c4c16d7609 vpcmpeqd ymm1, ymm2, [r9]
+66410f64c1 pcmpgtb xmm0, xmm9
+66440f6408 pcmpgtb xmm9, [rax]
+c57164c2 vpcmpgtb xmm8, xmm1, xmm2
+c4c16d6409 vpcmpgtb ymm1, ymm2, [r9]
+66410f66c1 pcmpgtd xmm0, xmm9
+66440f6608 pcmpgtd xmm9, [rax]
+c57166c2 vpcmpgtd xmm8, xmm1, xmm2
+c4c16d6609 vpcmpgtd ymm1, ymm2, [r9]
+66410ffcc1 paddb xmm0, xmm9
+66440ffc08 paddb xmm9, [rax]
+c571fcc2 vpaddb xmm8, xmm1, xmm2
+c4c16dfc09 vpaddb ymm1, ymm2, [r9]
+66410ffdc1 paddw xmm0, xmm9
+66440ffd08 paddw xmm9, [rax]
+c571fdc2 vpaddw xmm8, xmm1, xmm2
+c4c16dfd09 vpaddw ymm1, ymm2, [r9]
+66410ffec1 paddd xmm0, xmm9
+66440ffe08 paddd xmm9, [rax]
+c571fec2 vpaddd xmm8, xmm1, xmm2
+c4c16dfe09 vpaddd ymm1, ymm2, [r9]
+66410fd4c1 paddq xmm0, xmm9
+66440fd408 paddq xmm9, [rax]
+c571d4c2 vpaddq xmm8, xmm1, xmm2
+c4c16dd409 vpaddq ymm1, ymm2, [r9]
+66410ff8c1 psubb xmm0, xmm9
+66440ff808 psubb xmm9, [rax]
+c571f8c2 vpsubb xmm8, xmm1, xmm2
+c4c16df809 vpsubb ymm1, ymm2, [r9]
+66410ffac1 psubd xmm0, xmm9
+66440ffa08 psubd xmm9, [rax]
+c571fac2 vpsubd xmm8, xmm1, xmm2
+c4c16dfa09 vpsubd ymm1, ymm2, [r9]
+66410ffbc1 psubq xmm0, xmm9
+66440ffb08 psubq xmm9, [rax]
+c571fbc2 vpsubq xmm8, xmm1, xmm2
+c4c16dfb09 vpsubq ymm1, ymm2, [r9]
+66410ff4c1 pmuludq xmm0, xmm9
+66440ff408 pmuludq xmm9, [rax]
+c571f4c2 vpmuludq xmm8, xmm1, xmm2
+c4c16df409 vpmuludq ymm1, ymm2, [r9]
+66410fdbc1 pand xmm0, xmm9
+66440fdb08 pand xmm9, [rax]
+c571dbc2 vpand xmm8, xmm1, xmm2
+c4c16ddb09 vpand ymm1, ymm2, [r9]
+66410fdfc1 pandn xmm0, xmm9
+66440fdf08 pandn xmm9, [rax]
+c571dfc2 vpandn xmm8, xmm1, xmm2
+c4c16ddf09 vpandn ymm1, ymm2, [r9]
+66410febc1 por xmm0, xmm9
+66440feb08 por xmm9, [rax]
+c571ebc2 vpor xmm8, xmm1, xmm2
+c4c16deb09 vpor ymm1, ymm2, [r9]
+66410fefc1 pxor xmm0, xmm9
+66440fef08 pxor xmm9, [rax]
+c571efc2 vpxor xmm8, xmm1, xmm2
+c4c16def09 vpxor ymm1, ymm2, [r9]
+66410fdac1 pminub xmm0, xmm9
+66440fda08 pminub xmm9, [rax]
+c571dac2 vpminub xmm8, xmm1, xmm2
+c4c16dda09 vpminub ymm1, ymm2, [r9]
+66410fdec1 pmaxub xmm0, xmm9
+66440fde08 pmaxub xmm9, [rax]
+c571dec2 vpmaxub xmm8, xmm1, xmm2
+c4c16dde09 vpmaxub ymm1, ymm2, [r9]
+66410f3800c1 pshufb xmm0, xmm9
+66440f380008 pshufb xmm9, [rax]
+c4627100c2 vpshufb xmm8, xmm1, xmm2
+c4c26d0009 vpshufb ymm1, ymm2, [r9]
+66410f3840c1 pmulld xmm0, xmm9
+66440f384008 pmulld xmm9, [rax]
+c4627140c2 vpmulld xmm8, xmm1, xmm2
+c4c26d4009 vpmulld ymm1, ymm2, [r9]
+66410f38dcc1 aesenc xmm0, xmm9
+66440f38dc08 aesenc xmm9, [rax]
+c46271dcc2 vaesenc xmm8, xmm1, xmm2
+c4c26ddc09 vaesenc ymm1, ymm2, [r9]
+66410f38ddc1 aesenclast xmm0, xmm9
+66440f38dd08 aesenclast xmm9, [rax]
+c46271ddc2 vaesenclast xmm8, xmm1, xmm2
+c4c26ddd09 vaesenclast ymm1, ymm2, [r9]
+66410f38dec1 aesdec xmm0, xmm9
+66440f38de08 aesdec xmm9, [rax]
+c46271dec2 vaesdec xmm8, xmm1, xmm2
+c4c26dde09 vaesdec ymm1, ymm2, [r9]
+66410f38dfc1 aesdeclast xmm0, xmm9
+66440f38df08 aesdeclast xmm9, [rax]
+c46271dfc2 vaesdeclast xmm8, xmm1, xmm2
+c4c26ddf09 vaesdeclast ymm1, ymm2, [r9]
+660f38dbca aesimc xmm1, xmm2
+0f38c8ca sha1nexte xmm1, xmm2
+0f38c9ca sha1msg1 xmm1, xmm2
+0f38caca sha1msg2 xmm1, xmm2
+0f38ccca sha256msg1 xmm1, xmm2
+0f38cdca sha256msg2 xmm1, xmm2
+0f38cbca sha256rnds2 xmm1, xmm2, xmm0
+410f10c1 movups xmm0, xmm9
+440f1008 movups xmm9, [rax]
+0f115c2410 movups [rsp + 16], xmm3
+c5fc1000 vmovups ymm0, [rax]
+c57c1108 vmovups [rax], ymm9
+66410f10c1 movupd xmm0, xmm9
+66440f1008 movupd xmm9, [rax]
+660f115c2410 movupd [rsp + 16], xmm3
+c5fd1000 vmovupd ymm0, [rax]
+c57d1108 vmovupd [rax], ymm9
+410f28c1 movaps xmm0, xmm9
+440f2808 movaps xmm9, [rax]
+0f295c2410 movaps [rsp + 16], xmm3
+c5fc2800 vmovaps ymm0, [rax]
+c57c2908 vmovaps [rax], ymm9
+66410f28c1 movapd xmm0, xmm9
+66440f2808 movapd xmm9, [rax]
+660f295c2410 movapd [rsp + 16], xmm3
+c5fd2800 vmovapd ymm0, [rax]
+c57d2908 vmovapd [rax], ymm9
+66410f6fc1 movdqa xmm0, xmm9
+66440f6f08 movdqa xmm9, [rax]
+660f7f5c2410 movdqa [rsp + 16], xmm3
+c5fd6f00 vmovdqa ymm0, [rax]
+c57d7f08 vmovdqa [rax], ymm9
+f3410f6fc1 movdqu xmm0, xmm9
+f3440f6f08 movdqu xmm9, [rax]
+f30f7f5c2410 movdqu [rsp + 16], xmm3
+c5fe6f00 vmovdqu ymm0, [rax]
+c57e7f08 vmovdqu [rax], ymm9
+f3410f10c1 movss xmm0, xmm9
+f3440f1008 movss xmm9, [rax]
+f30f115c2410 movss [rsp + 16], xmm3
+c5fa1000 vmovss xmm0, [rax]
+c57a1108 vmovss [rax], xmm9
+f2410f10c1 movsd xmm0, xmm9
+f2440f1008 movsd xmm9, [rax]
+f20f115c2410 movsd [rsp + 16], xmm3
+c5fb1000 vmovsd xmm0, [rax]
+c57b1108 vmovsd [rax], xmm9

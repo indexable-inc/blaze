@@ -22,6 +22,8 @@ const Io = std.Io;
 const Def = @import("../rust/ids.zig").Def;
 const programs = @import("../rust/mono/programs.zig");
 const supported = host.cpu.arch == .aarch64 and host.os.tag == .macos;
+/// The target that the library is built for.
+const library_cfg = @import("../rust/names/cfg.zig").appleSilicon;
 const flag = "--mono-fixture-worker";
 
 const fixtures = [_]struct { file: S, source: S }{
@@ -129,9 +131,11 @@ pub fn run(a: A, io: Io, roots: []const S, opts: ladder.Options, w: *Io.Writer) 
             var image = try arm.compileModule(a, &product.module, .native, .native());
             defer image.deinit(a);
             stats.add(product, start);
-            try mono.native.compare(a, io, sample.source, &.{ try std.process.executablePathAlloc(io, a), flag, sample.file }, &image, product.entry);
+            try mono.native.compare(a, io, sample.source, &.{ try std.process.executablePathAlloc(io, a), flag, sample.file }, &image, product.entry, .abort);
             try w.print("run: {s} JIT and executable match rustc\n", .{sample.file});
         }
+        // The fixtures above have a core of their own, without a panic runtime.
+        const panic = try library_cfg.panic();
         const lib = try library.Library.load(a, a, io, pool);
         for (programs.whole ++ programs.all, 0..) |p, i| {
             const source = if (i < programs.whole.len) p.body else try std.mem.concat(a, u8, &.{ programs.head, p.body, "\n" });
@@ -144,7 +148,7 @@ pub fn run(a: A, io: Io, roots: []const S, opts: ladder.Options, w: *Io.Writer) 
             };
             stats.add(made.product, start);
             // A JIT worker would load the whole library again for each program.
-            mono.native.compare(a, io, source, &.{}, &made.image, made.product.entry) catch |err| {
+            mono.native.compare(a, io, source, &.{}, &made.image, made.product.entry, panic) catch |err| {
                 failed += 1;
                 try w.print("run: {s} FAILED {t}\n", .{ p.name, err });
                 continue;
@@ -166,7 +170,7 @@ pub fn run(a: A, io: Io, roots: []const S, opts: ladder.Options, w: *Io.Writer) 
                 try w.print("no confined worker at {s}: zig build ladder-dev or ladder-score installs it\n", .{worker_path});
                 return err;
             };
-            @import("../rust/host/compare.zig").compareConfined(a, io, guard, p.extern_name, unit, source, &made.image, made.product.entry) catch |err| {
+            @import("../rust/host/compare.zig").compareConfined(a, io, guard, p.extern_name, unit, source, &made.image, made.product.entry, panic) catch |err| {
                 failed += 1;
                 try w.print("run: {s} FAILED {t}\n", .{ p.package, err });
                 continue;
@@ -195,7 +199,7 @@ fn onPackage(a: A, io: Io, lib: *const library.Library, p: programs.Packaged, so
 }
 
 fn onTop(a: A, io: Io, front: *Session, source: S, deps: []const Dependency, workers: ?*work.WorkPool, w: *Io.Writer) !?commands.Program {
-    var refused: mono.Product = .{};
+    var refused: mono.Product = .{ .cfg = library_cfg.values };
     const root = compile.add(front, source, &refused, .rust2024, deps) catch |err| {
         try w.print("{s}\n", .{refused.fault orelse @errorName(err)});
         return null;
@@ -287,4 +291,44 @@ pub fn score(db: *@import("../rust/session.zig").Database, keep: A, scratch: A, 
         if (r.name_faults != 0) try r.whole(keep, .code, .blocked, "blocked by names");
         if (r.name_faults == 0 and r.resolved != r.total) return error.UnreportedPath;
     }
+}
+
+test "rust.mono code rung scores shared demands once in a package" {
+    const t = std.testing;
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(t.io, .{ .sub_path = "Cargo.toml", .data =
+        \\[package]
+        \\name = "sample"
+        \\version = "0.1.0"
+        \\edition = "2024"
+        \\[lib]
+        \\path = "root.rs"
+    });
+    try tmp.dir.writeFile(t.io, .{ .sub_path = "root.rs", .data =
+        \\fn leaf() -> i32 { 37 }
+        \\pub fn left() -> i32 { leaf() }
+        \\pub fn right() -> i32 { leaf() }
+    });
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const root = try tmp.dir.realPathFileAlloc(t.io, ".", a);
+    var out = std.Io.Writer.Allocating.init(a);
+    errdefer std.debug.print("{s}", .{out.written()});
+    try t.expectEqual(0, try @import("mod.zig").command(a, t.io, &.{ root, "--rung=code", "--jobs=1" }, &out.writer));
+    try t.expect(std.mem.indexOf(u8, out.written(), "3 instances") != null);
+    try tmp.dir.writeFile(t.io, .{ .sub_path = "root.rs", .data =
+        \\fn broken() -> i32 { false }
+        \\fn leaf() -> i32 { 37 }
+        \\pub fn left() -> i32 { leaf() }
+        \\pub fn right() -> i32 { leaf() }
+    });
+    out = std.Io.Writer.Allocating.init(a);
+    try t.expectEqual(1, try @import("mod.zig").command(a, t.io, &.{ root, "--rung=code", "--jobs=1", "--failures" }, &out.writer));
+    try t.expect(std.mem.indexOf(u8, out.written(), "4 demands, 3 instances") != null);
+    try t.expect(std.mem.indexOf(u8, out.written(), "root.rs:1: fn broken()") != null);
+    // The body rung refused it, so it is not a failure of this one.
+    try t.expect(std.mem.indexOf(u8, out.written(), "0 failed here, 1 blocked (items 0, bodies 1, flow 0)") != null);
+    try t.expect(std.mem.indexOf(u8, out.written(), "blocked by bodies: ") != null);
 }

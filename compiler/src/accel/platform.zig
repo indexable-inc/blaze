@@ -3,7 +3,7 @@ const std = @import("std");
 pub inline fn now() u64 {
     if (@import("builtin").os.tag == .macos) {
         const Darwin = struct {
-            const clock_gettime_nsec_np = @import("../store/os_fast.zig").clock_gettime_nsec_np;
+            const clock_gettime_nsec_np = @import("../fast/os_fast.zig").clock_gettime_nsec_np;
         };
         return Darwin.clock_gettime_nsec_np(.UPTIME_RAW);
     }

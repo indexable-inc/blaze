@@ -152,7 +152,7 @@ pub fn call(self: Calls, i: ValueId, target: Target, frame_size: u32, scratch: A
         },
     }
     if (self.func.unwinds(i)) {
-        try self.landings.append(self.landing_allocator, .{ .returns = @intCast(self.code.items.len), .pad = self.func.insts.items(.rhs)[i + 1] });
+        try self.landings.append(self.landing_allocator, .of(self.func, i, @intCast(self.code.items.len)));
     }
     if (pair) {
         if (tys[i] == .pair_ff) {

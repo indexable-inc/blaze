@@ -112,6 +112,9 @@ const Machine = struct {
     }
 };
 
+/// Windows raises structured exceptions, which have no routine that resumes one.
+const no_runtime = @import("builtin").os.tag == .windows;
+
 const prelude = mono.closure_fixture[0..std.mem.indexOf(u8, mono.closure_fixture, "#[unsafe(no_mangle)]").?] ++
     \\#[lang="drop"] trait Dispose {fn drop(&mut self);}
     \\#[lang="clone"] trait Dup:Sized {fn clone(&self)->Self;}
@@ -170,7 +173,9 @@ fn run(a: std.mem.Allocator, case: []const u8, want: Machine.Error!i32, optimize
     const entry = "fn got(p:*mut i32,e:*mut u8){if e as usize==0x1234 {unsafe{*p=*p+1000000}}} #[unsafe(no_mangle)] pub extern \"C\" fn main()->i32{let mut n=0; unsafe{if catch_unwind(run,&raw mut n,got) {if n<1000000 {n=-1}}} n}";
     var product: mono.Product = .{ .cfg = &.{.{ .key = "panic", .value = "unwind" }} };
     errdefer std.debug.print("fault {?s}\n", .{product.fault});
-    try compile.single(a, try std.mem.concat(a, u8, &.{ prelude, case, entry }), null, &product);
+    const compiled = compile.single(a, try std.mem.concat(a, u8, &.{ prelude, case, entry }), null, &product);
+    if (no_runtime) return std.testing.expectError(error.GapUnwindRuntime, compiled);
+    try compiled;
     try opt.validateModule(a, &product.module);
     if (optimized) {
         _ = try opt.optimizeModule(a, &product.module);
@@ -189,7 +194,12 @@ test "rust.code an image whose frames have cleanups needs unwind tables" {
     const a = arena.allocator();
     for ([_][]const u8{ "unwind", "abort" }) |panic| {
         var product: mono.Product = .{ .cfg = &.{.{ .key = "panic", .value = panic }} };
-        try compile.single(a, prelude ++ "fn run(p:*mut i32){let a=D(p,1); log(p,2);} #[unsafe(no_mangle)] pub extern \"C\" fn main()->i32{let mut n=0; unsafe{if catch_unwind(run,&raw mut n,keep) {return 1;}} n}", null, &product);
+        const compiled = compile.single(a, prelude ++ "fn run(p:*mut i32){let a=D(p,1); log(p,2);} #[unsafe(no_mangle)] pub extern \"C\" fn main()->i32{let mut n=0; unsafe{if catch_unwind(run,&raw mut n,keep) {return 1;}} n}", null, &product);
+        if (no_runtime and panic[0] == 'u') {
+            try std.testing.expectError(error.GapUnwindRuntime, compiled);
+            continue;
+        }
+        try compiled;
         const image = @import("../code/native_test.zig").publish(a, &product.module);
         if (panic[0] == 'u') {
             try std.testing.expectError(error.NoUnwindTables, image);
