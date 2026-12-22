@@ -15,7 +15,7 @@ pub const Range = struct {
     // A forwarded fragment must fill exactly one grammar slot.
     pub fn ungroup(self: Range, v: View) Range {
         var r = self;
-        while (r.start < r.end and v.tokens.tags[r.start] == .open_none and v.mate[r.start] == r.end - 1) {
+        while (r.start < r.end and v.tokens.tags[r.start] == .open_none and v.mate(r.start) == r.end - 1) {
             r.start += 1;
             r.end -= 1;
         }
@@ -201,7 +201,7 @@ const Cursor = struct {
     }
 
     fn literal(self: *Cursor, buf: []u8) Error!Str {
-        const last = if (self.peek() == .open_none) self.view.mate[self.at] else self.at;
+        const last = if (self.peek() == .open_none) self.view.mate(self.at) else self.at;
         if (last >= self.end) return error.InvalidCfg;
         const r = (Range{ .start = self.at, .end = last + 1 }).ungroup(self.view);
         if (r.end - r.start != 1) return error.InvalidCfg;
@@ -316,7 +316,7 @@ const Expansion = struct {
         const nested = eq(name, "cfg_attr");
         const tags = self.view.tokens.tags;
         if ((nested or eq(name, "cfg")) and !(start + 1 < end and tags[start + 1] == .colon_colon)) {
-            if (end - start < 3 or tags[start + 1] != .l_paren or self.view.mate[start + 1] != end - 1) return error.InvalidCfg;
+            if (end - start < 3 or tags[start + 1] != .l_paren or self.view.mate(start + 1) != end - 1) return error.InvalidCfg;
             if (nested) {
                 var p: Cursor = .{ .view = self.view, .at = start + 2, .end = end - 1, .set = self.set, .needs = self.needs };
                 const yes = try p.predicate(false, 0);
@@ -326,7 +326,7 @@ const Expansion = struct {
                     while (p.at < p.end and p.peek() != .comma) : (p.at += 1) {
                         switch (p.peek()) {
                             .l_paren, .l_brace, .l_bracket, .open_none => {
-                                const close = self.view.mate[p.at];
+                                const close = self.view.mate(p.at);
                                 if (close <= p.at or close >= p.end) return error.InvalidCfg;
                                 p.at = close;
                             },

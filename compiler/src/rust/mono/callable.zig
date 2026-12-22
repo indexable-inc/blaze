@@ -8,10 +8,18 @@ const ty = @import("../types/ty.zig");
 const typing = @import("../types/mod.zig");
 const adapters = @import("dispatch.zig");
 const layouts = @import("../layout/query.zig");
+const Stored = @import("../flow/stored.zig").Stored;
 const T = ty.Ty;
 
 /// A body that has no item of its own, and its type.
-pub const Made = struct { body: g.Body, signature: T };
+pub const Made = struct { body: *const Stored, signature: T };
+
+/// `body` as a function of its own under `key`.
+fn made(queue: anytype, key: T, body: g.Body, flags: ty.SigFlags) !void {
+    const stored = try queue.a.create(Stored);
+    stored.* = try .of(queue.a, queue.scratch, body, &.{});
+    try queue.made.put(queue.a, key, .{ .body = stored, .signature = try signature(queue, &body, T.no_args, flags) });
+}
 
 /// A coroutine's own functions come with its owner's graph too: `poll` or `next`, and what ends it.
 /// The name of each is that of the coroutine, with the function that it is as one argument more.
@@ -36,22 +44,22 @@ pub fn resumed(queue: anytype, key: T) anyerror!?T {
     const name = try ts.make(.{ .fn_def = .{ .def = c.def, .args = try ts.list(args) } });
     if (queue.made.contains(name)) return name;
     const found = try machine(queue, params[0].term(), entry);
-    try queue.made.put(queue.a, name, .{ .body = found.*, .signature = try signature(queue, found, c.args, .{}) });
+    try queue.made.put(queue.a, name, .{ .body = found, .signature = try signature(queue, &found.head, c.args, .{}) });
     return name;
 }
 
 /// The function `entry` of a coroutine type, in the parameters of the type's arguments.
-fn machine(queue: anytype, t: T, entry: @FieldType(g.Frame, "entry")) anyerror!*const g.Body {
+fn machine(queue: anytype, t: T, entry: @FieldType(g.Frame, "entry")) anyerror!*const Stored {
     const ts = queue.ts;
     const c = ts.get(t).coroutine;
     var owner = c.def;
     while (queue.q.kind(owner) == .closure) owner = queue.q.parent(owner) orelse return error.GapClosureOwner;
     const args = try query.front(queue.q, ts, owner, c.args);
     const family = try queue.graph(try .complete(queue, owner, args));
-    for (family.children) |*child| if (child.owner == c.def) {
-        const shape = child.frame orelse continue;
+    for (family.children) |*child| if (child.head.owner == c.def) {
+        const shape = child.head.frame orelse continue;
         if (shape.entry != entry) continue;
-        const own = try receiverOf(ts, child);
+        const own = try receiverOf(ts, &child.head);
         if (try queue.normalized(own.args, args) != c.args) continue;
         return child;
     };
@@ -85,11 +93,11 @@ pub fn frame(queue: anytype, t: T) anyerror!layouts.Frame {
     const program = queue.program;
     queue.program = null;
     defer queue.program = program;
-    const made = (try machine(queue, t, .resume_)).frame.?;
-    const list = ts.items(made.fields);
+    const own = (try machine(queue, t, .resume_)).head.frame.?;
+    const list = ts.items(own.fields);
     const fields = try queue.a.alloc(T, list.len);
     for (list, fields) |part, *field| field.* = try queue.unrecorded(part.term(), ts.get(t).coroutine.args);
-    return .{ .fields = fields, .states = made.states };
+    return .{ .fields = fields, .states = own.states };
 }
 
 /// Adds the body of `key` when it is one of these. A closure's own body comes with its owner's graph.
@@ -115,13 +123,18 @@ pub fn find(queue: anytype, key: T) anyerror!bool {
             const args = try query.front(q, ts, owner, f.args);
             const family = try queue.graph(try .complete(queue, owner, args));
             // The copies of an `inline for` share their closures, and only the arguments tell them apart.
-            for (family.children) |*child| if (child.owner == f.def) {
-                if (child.args == 0 or child.locals.len <= child.args) return error.InvalidClosureBody;
-                const receiver = ts.get(child.locals[1].ty);
+            for (family.children) |*child| if (child.head.owner == f.def) {
+                // The machine of the future that an async closure returns has the closure's name.
+                if (child.head.frame != null) continue;
+                if (child.head.args == 0 or child.head.locals.len <= child.head.args) return error.InvalidClosureBody;
+                const receiver = ts.get(child.head.locals[1].ty);
                 const closure = if (receiver == .ref) ts.get(receiver.ref.ty) else receiver;
-                if (closure != .closure or closure.closure.def != f.def) return error.InvalidClosureReceiver;
-                if (try queue.concrete(closure.closure.args, args) != f.args) continue;
-                try queue.made.put(queue.a, key, .{ .body = child.*, .signature = try signature(queue, child, args, .{}) });
+                const own = switch (closure) {
+                    inline .closure, .coroutine_closure => |c| if (c.def == f.def) c.args else return error.InvalidClosureReceiver,
+                    else => return error.InvalidClosureReceiver,
+                };
+                if (try queue.concrete(own, args) != f.args) continue;
+                try queue.made.put(queue.a, key, .{ .body = child, .signature = try signature(queue, &child.head, args, .{}) });
                 return true;
             };
             return error.GapClosureOwner;
@@ -139,7 +152,7 @@ pub fn find(queue: anytype, key: T) anyerror!bool {
             defer table.deinit();
             var solver = typing.solve.Solver(@TypeOf(q)).init(q, &table, &queue.solve_cache, T.no_args);
             const body = try @import("glue.zig").expand(queue.scratch, ts, &solver, &try b.body(queue, key, 1), if (args.len == 2) .shell else .whole);
-            try queue.made.put(queue.a, key, .{ .signature = try signature(queue, &body, T.no_args, .{}), .body = try @import("../body/stored.zig").copy(queue.a, body) });
+            try made(queue, key, body, .{});
             return true;
         },
         .constructor => {
@@ -166,7 +179,7 @@ pub fn find(queue: anytype, key: T) anyerror!bool {
             const args = ts.items(f.args);
             if (args.len != 2) return false;
             switch (ts.tag(args[0].term())) {
-                .closure, .fn_def, .fn_ptr => {},
+                .closure, .coroutine_closure, .fn_def, .fn_ptr => {},
                 else => return false,
             }
             try method(queue, key, kind, args[0].term(), args[1].term());
@@ -228,8 +241,7 @@ const Builder = struct {
     }
 
     fn finishAs(b: *Builder, queue: anytype, key: T, args: u32, flags: ty.SigFlags) !void {
-        const made = try b.body(queue, key, args);
-        try queue.made.put(queue.a, key, .{ .signature = try signature(queue, &made, T.no_args, flags), .body = made });
+        try made(queue, key, try b.body(queue, key, args), flags);
     }
 
     fn body(b: *Builder, queue: anytype, key: T, args: u32) !g.Body {
@@ -326,7 +338,7 @@ pub fn pointed(queue: anytype, closure: T, pointer: T) !T {
 
 /// A `#[track_caller]` function called from here reports where the library declares the method, as in rustc.
 fn start(queue: anytype, key: T) !Builder {
-    return .{ .a = queue.a, .unwind = if (queue.panic == .unwind) .resume_ else .unreachable_, .origin = adapters.definitionSite(queue.q, queue.ts.get(key).fn_def.def).origin };
+    return .{ .a = queue.scratch, .unwind = if (queue.panic == .unwind) .resume_ else .unreachable_, .origin = adapters.definitionSite(queue.q, queue.ts.get(key).fn_def.def).origin };
 }
 
 fn constructor(queue: anytype, key: T) !void {
@@ -383,7 +395,7 @@ fn clone(queue: anytype, key: T) !bool {
     const t = args[0].term();
     const fields: []const T = switch (ts.get(t)) {
         .fn_def, .fn_ptr, .arbitrary_int, .pattern => &.{},
-        .closure => try queue.layout.captures(t),
+        .closure, .coroutine_closure => try queue.layout.captures(t),
         .tuple => |x| blk: {
             const out = try queue.scratch.alloc(T, ts.items(x.elems).len);
             for (out, ts.items(x.elems)) |*to, elem| to.* = elem.term();
@@ -420,7 +432,10 @@ fn clone(queue: anytype, key: T) !bool {
     }
     try b.operands.appendSlice(b.a, values);
     try b.statements.append(b.a, .{ .assign = .{ .place = .of(out), .value = .{ .aggregate = .{
-        .kind = if (ts.tag(t) == .tuple) .tuple else .{ .closure = .{ .def = ts.get(t).closure.def, .args = ts.get(t).closure.args } },
+        .kind = switch (ts.get(t)) {
+            inline .closure, .coroutine_closure => |c| .{ .closure = .{ .def = c.def, .args = c.args } },
+            else => .tuple,
+        },
         .fields = .{ .start = @intCast(fields.len), .len = @intCast(fields.len) },
     } } } });
     try b.end(.return_);
@@ -453,9 +468,12 @@ fn method(queue: anytype, key: T, wanted: ty.ClosureKind, callable: T, tuple: T)
     const callee: g.Operand = switch (ts.get(callable)) {
         .fn_ptr => .{ .copy = value },
         .fn_def => .{ .constant = .{ .ty = callable, .value = .zero_sized } },
-        .closure => |closure| blk: {
+        inline .closure, .coroutine_closure => |closure| blk: {
             const target = try ts.make(.{ .fn_def = .{ .def = closure.def, .args = closure.args } });
-            const kind = (try q.callable(closure.def)).kind;
+            const info = try q.callable(closure.def);
+            const kind = info.kind;
+            // The closure ends here, and the future would still borrow from it.
+            if (info.lends and wanted == .fn_once) return error.GapAsyncClosureByValue;
             const receiver: g.Operand = if (kind == wanted) .{ .move = .of(self) } else borrow: {
                 const mutable = kind == .fn_mut;
                 const l = try b.local(try ts.make(.{ .ref = .{ .ty = callable, .mutability = if (mutable) .mut else .not, .region = .re_erased } }));

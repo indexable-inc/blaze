@@ -15,6 +15,7 @@ const host_program = @import("host_program.zig");
 const library = @import("library.zig");
 const pool = @import("../fast/work_pool.zig");
 const Prober = @import("prober.zig").Prober;
+const Options = @import("../rust/package/mod.zig").Options;
 const now = @import("../accel/platform.zig").now;
 const processor = @import("../accel/platform.zig").processor;
 const Unit = @import("../rust/package/mod.zig").Unit;
@@ -68,6 +69,15 @@ const Making = struct {
         const dir = try path.join(m.a, &.{ m.home, ".blaze", "store", "host" });
         try Io.Dir.cwd().createDirPath(m.io, dir);
         return Io.Dir.cwd().realPathFileAlloc(m.io, dir, m.a);
+    }
+
+    /// What the last command for `what` read, a directory or a name of ours. Two that share a file read more, not wrong.
+    fn knownOf(a: A, io: Io, home: S, what: S) !*host.known.Known {
+        var name: [32]u8 = undefined;
+        std.crypto.hash.Blake3.hash(what, &name, .{});
+        const known = try a.create(host.known.Known);
+        known.* = try .open(a, io, try std.fmt.allocPrint(a, "{s}/.blaze/store/hashes-1/{x:0>3}", .{ home, std.mem.readInt(u16, name[0..2], .little) % (1 << 12) }));
+        return known;
     }
 
     /// The store in `dir`, whose tools are those that this program came with. Null when it came with none.
@@ -125,9 +135,10 @@ pub const Command = struct {
 
     /// Null when nothing here can confine a script.
     pub fn open(a: A, io: Io, corpus: S, home: S, workers: *pool.WorkPool, w: *Io.Writer) !?Command {
+        const known = try Making.knownOf(a, io, home, "tools");
         const making = try a.create(Making);
         making.* = .{ .a = a, .io = io, .w = w, .workers = workers, .home = home };
-        var published = try Replay.open(a, io, corpus) orelse first: {
+        var published = try Replay.open(a, io, corpus, known) orelse first: {
             // The library's own scripts run before anything is built on it.
             const dir = try path.join(a, &.{ corpus, "host" });
             try Io.Dir.cwd().createDirPath(io, dir);
@@ -141,13 +152,18 @@ pub const Command = struct {
             for (live.met.items) |r| try w.print("refused {s}: {s}: {s}\n", .{ r.script, r.err, r.detail });
             store.count = live.ran.count();
             try making.commit(store);
-            break :first try Replay.open(a, io, corpus) orelse return error.CorruptHostStore;
+            break :first try Replay.open(a, io, corpus, known) orelse return error.CorruptHostStore;
         };
         // Programs of another version of our back end are not used, also when the store was filled with them.
         const native = try host_program.Compiler.digest(a);
         published.store = madeBy(published.store, native);
         var self: Command = .{ .published = published, .making = making };
-        if (try host.images.Store.open(a, io, try making.directory())) |store| self.own = try .open(a, madeBy(store, native));
+        if (try host.images.Store.open(a, io, try making.directory())) |found| {
+            var store = madeBy(found, native);
+            store.known = known;
+            self.own = try .open(a, store);
+        }
+        try known.keep();
         return self;
     }
 
@@ -172,12 +188,18 @@ pub const Command = struct {
             units: []const Unit,
             w: *Io.Writer,
 
-            pub fn image(s: @This(), units: []const Unit, index: usize, keys: []const [32]u8, _: []const ?host.Output) !?host.Image {
-                if (isPublished(s.store, s.base, units[index])) return s.store.image(s.a, units, index, keys[index]);
+            pub fn image(s: @This(), units: []const Unit, index: usize, before: host.Cache.Before) !?host.Image {
+                const id = before.keys[index];
+                if (isPublished(s.store, s.base, units[index])) return s.store.image(s.a, units, index, id);
                 const own = s.own orelse return null;
-                var result = try own.store.image(s.a, units, index, keys[index]) orelse return null;
+                var result = try own.store.image(s.a, units, index, id) orelse return null;
                 result.place = try own.ofImage(s.a);
                 return result;
+            }
+
+            pub fn answers(s: @This(), units: []const Unit, index: usize, asks: [32]u8, _: host.Cache.Before) !?[32]u8 {
+                const store = if (isPublished(s.store, s.base, units[index])) s.store else (s.own orelse return null).store;
+                return store.answers(s.a, asks);
             }
 
             pub fn refused(s: @This(), index: usize, err: anyerror) !void {
@@ -186,6 +208,10 @@ pub const Command = struct {
                 return err;
             }
         };
+        const known = try Making.knownOf(self.making.a, self.making.io, self.making.home, if (plan.printed) |p| p.dir else "");
+        self.published.store.known = known;
+        self.published.cache.known = known;
+        if (self.own) |*own| own.store.known = known;
         const base = try session.pinned(a);
         if (self.own) |own| self.published.cache.reruns = try own.reruns(a, self.published.store, base);
         defer if (self.published.cache.reruns) |r| {
@@ -201,7 +227,9 @@ pub const Command = struct {
             const mine = for (plan.units, plan.needed) |unit, needed| {
                 if (needed and !isPublished(self.published.store, base, unit)) break true;
             } else false;
-            if (mine) if (try making.install(try making.directory(), self.published.store)) |store| {
+            if (mine) if (try making.install(try making.directory(), self.published.store)) |made| {
+                var store = made;
+                store.known = self.published.store.known;
                 if (self.own) |old| old.close();
                 self.own = try .open(making.a, store);
             };
@@ -228,7 +256,8 @@ pub const Command = struct {
         }
         plan.scripts = found.outputs;
         plan.why = why;
-        plan.macros = try expanders(a, published, self.own, base, plan.units, found.macros, why);
+        plan.macros = try expanders(a, published, self.own, base, plan.units, found.macros, why, null);
+        try known.keep();
     }
 
     fn lacks(self: *const Command, a: A, plan: *const session.Plan, called: []const bool, found: host.Cache.Collected, base: S) !bool {
@@ -286,6 +315,8 @@ pub const Live = struct {
     outputs: []const ?host.Output = &.{},
     /// Whether the library has `outputs`, so that a source can be checked.
     probes: bool = false,
+    /// By the other systems that `prepare` met.
+    others: std.StringArrayHashMapUnmanaged(struct { outputs: []const ?host.Output, library: ?*const library.Library = null }) = .empty,
 
     /// `cache` runs what is missing. `prober` answers what a script asks `rustc`, and `by` names the program it is in.
     pub fn open(l: *Live, keep: A, io: Io, published: Place, own: ?Place, cache: *host.Cache, prober: *const Prober, by: [32]u8, w: *Io.Writer, compiles_macros: bool, workers: ?*pool.WorkPool) !void {
@@ -304,7 +335,7 @@ pub const Live = struct {
         return l.own != null and !isPublished(l.published.store, l.base, unit);
     }
 
-    fn known(l: *Live, index: usize, id: [32]u8) !bool {
+    fn refusedBefore(l: *Live, index: usize, id: [32]u8) !bool {
         const r = l.refusals.get(id) orelse blk: {
             const text = Io.Dir.cwd().readFileAlloc(l.io, try l.refusalFile(index, id), l.keep, .limited(1 << 20)) catch |err| switch (err) {
                 error.FileNotFound => return false,
@@ -339,28 +370,26 @@ pub const Live = struct {
         l.held = null;
     }
 
-    pub fn probed(context: *anyopaque) !?*const library.Library {
+    pub fn probed(context: *anyopaque, target: S) !?*const library.Library {
         const l: *Live = @ptrCast(@alignCast(context));
         if (!l.probes) return null;
-        if (l.library == null) try l.load(l.outputs);
-        return l.library;
+        if (std.mem.eql(u8, target, (Options{}).target)) {
+            if (l.library == null) l.library = try l.load(.{}, l.outputs);
+            return l.library;
+        }
+        const other = l.others.getPtr(target) orelse return error.UnsupportedProbeTarget;
+        if (other.library == null) other.library = try l.load(.{ .target = target }, other.outputs);
+        return other.library;
     }
 
-    pub fn image(l: *Live, units: []const Unit, index: usize, keys: []const [32]u8, outputs: []const ?host.Output) !?host.Image {
-        const id = keys[index];
-        if (try l.known(index, id)) return null;
-        l.release();
-        l.held = try l.lock(units[index], id);
-        l.units = units;
-        l.id = id;
-        l.out_dir = null;
-        l.diagnostic = "";
+    pub fn image(l: *Live, units: []const Unit, index: usize, before: host.Cache.Before) !?host.Image {
+        const id = before.keys[index];
+        if (!try l.begin(units, index, id)) return null;
         const place = l.at(units[index]);
         const builder: host.images.Builder = .{ .store = place.store };
         var result = try builder.image(l.a, units, index, id) orelse made: {
-            const crates = try l.a.alloc(?[32]u8, index + 1);
-            for (crates, units[0 .. index + 1], keys[0 .. index + 1]) |*to, unit, key| to.* = if (unit.target.kind == .proc_macro) key else null;
-            try l.compile(units, index, id, crates, outputs, try l.script(units[index]));
+            // One that calls macros was made to know its answers.
+            _ = try l.compile(units, index, id, null, before.macros, before.outputs, try l.script(units[index]));
             break :made try builder.image(l.a, units, index, id) orelse return error.MissingHostProgram;
         };
         result.place = try place.ofImage(l.a);
@@ -369,21 +398,46 @@ pub const Live = struct {
         return result;
     }
 
+    /// Takes up script `id`, which no other process works at from here on. False when it was refused before.
+    fn begin(l: *Live, units: []const Unit, index: usize, id: [32]u8) !bool {
+        if (try l.refusedBefore(index, id)) return false;
+        l.release();
+        l.held = try l.lock(units[index], id);
+        l.units = units;
+        l.id = id;
+        l.out_dir = null;
+        l.diagnostic = "";
+        return true;
+    }
+
+    /// What the macros of a script give. It is compiled to know that, unless its text is one that has a program.
+    pub fn answers(l: *Live, units: []const Unit, index: usize, asks: [32]u8, before: host.Cache.Before) !?[32]u8 {
+        if (!try l.begin(units, index, asks)) return null;
+        const store = l.at(units[index]).store;
+        const seed = before.keys[index];
+        if (try store.answers(l.a, asks)) |given| if (try store.compiled(l.a, host.Cache.with(seed, given)) != null) return given;
+        const given = (try l.compile(units, index, asks, seed, before.macros, before.outputs, try l.script(units[index]))).?;
+        try store.answered(l.a, asks, given);
+        return given;
+    }
+
     /// Compiles unit `index` as program `id`: a script, or the program that runs the macros of a macro crate. What this compiler cannot build is refused by its causes. `crates` are the keys of the macro crates.
-    fn compile(l: *Live, units: []const Unit, index: usize, id: [32]u8, crates: []const ?[32]u8, outputs: []const ?host.Output, name: S) !void {
+    /// With `seed`, `id` is what a script asks its macros: the program gets the key that has their answers, which are
+    /// returned.
+    fn compile(l: *Live, units: []const Unit, index: usize, id: [32]u8, seed: ?[32]u8, crates: []const ?[32]u8, outputs: []const ?host.Output, name: S) !?[32]u8 {
         const place = l.at(units[index]);
         const store = place.store;
         const plan = try session.Plan.init(l.a, units, &.{index});
         const needed_crates = try l.a.alloc(?[32]u8, index + 1);
-        for (needed_crates, plan.needed, crates[0 .. index + 1], 0..) |*to, needed, key, i| {
-            to.* = if (needed) key else null;
+        for (needed_crates, plan.needed, 0..) |*to, needed, i| {
+            to.* = if (needed and i < crates.len) crates[i] else null;
             // A macro crate that has no program is a named gap of the crate that calls it.
             if (i != index and to.* != null and (units[index].target.kind != .proc_macro or l.compiles_macros)) try l.macros(units, i, crates, outputs);
         }
         var arena = std.heap.ArenaAllocator.init(std.heap.smp_allocator);
         defer arena.deinit();
         const a = arena.allocator();
-        if (l.library == null) try l.load(l.outputs);
+        if (l.library == null) l.library = try l.load(.{}, l.outputs);
         const start = now();
         const used = processor(.own) orelse 0;
         defer {
@@ -392,22 +446,34 @@ pub const Live = struct {
         }
         const dir = path.dirname(try store.program(a, id, .older)).?;
         try Io.Dir.cwd().createDirPath(l.io, dir);
-        const stored = try expanders(a, l.published, l.own, l.base, units, needed_crates, &.{});
+        var given: host.expander.Macros.Given = .{ .a = a, .io = l.io };
+        const stored = try expanders(a, l.published, l.own, l.base, units, needed_crates, &.{}, if (seed != null) &given else null);
         const to = try path.join(a, &.{ dir, "new" });
         const compiler: host_program.Compiler = .{ .io = l.io, .library = l.library.?, .code = store.home, .stored = try homes(a, l.published, l.own), .workers = l.workers };
         // The compiler reads real paths.
         var seen: files.Reader.Seen = .{ .a = a, .dir = try Io.Dir.cwd().realPathFileAlloc(l.io, units[index].package.dir, a) };
-        if (try compiler.compile(a, units, index, outputs, stored, &seen, to)) |text| {
+        var made = id;
+        const why = if (seed) |key| script: {
+            const front = try compiler.resolved(a, units, index, outputs, stored, &seen);
+            made = host.Cache.with(key, given.digest());
+            if (try store.compiled(a, made) != null) return given.digest();
+            const count = given.list.items.len;
+            const why = try compiler.linked(a, front, index, to);
+            if (given.list.items.len != count) return error.LateMacroAnswer;
+            break :script why;
+        } else try compiler.compile(a, units, index, outputs, stored, &seen, to);
+        if (why) |text| {
             var line = Io.Writer.Allocating.init(l.a);
             for (try host_program.causes(a, text), 0..) |cause, i| try line.writer.print("{s}{f}", .{ if (i == 0) "" else "; ", cause });
             l.diagnostic = line.written();
             return error.HostProgramDoesNotCompile;
         }
-        if (units[index].target.kind == .build) try Io.Dir.cwd().writeFile(l.io, .{ .sub_path = try path.join(a, &.{ dir, "sources" }), .data = try std.mem.join(a, "\n", seen.files.keys()) });
-        try (host.images.Builder{ .store = store }).adopt(a, id, store.native.?, to);
+        if (units[index].target.kind == .build and seed == null) try Io.Dir.cwd().writeFile(l.io, .{ .sub_path = try path.join(a, &.{ dir, "sources" }), .data = try std.mem.join(a, "\n", seen.files.keys()) });
+        try (host.images.Builder{ .store = store }).adopt(a, made, store.native.?, to);
         l.compiled += 1;
         try l.w.print("  {s} in {d:.1} s\n", .{ name, @as(f64, @floatFromInt(now() - start)) / 1e9 });
         try l.w.flush();
+        return if (seed != null) given.digest() else null;
     }
 
     /// Makes the program that runs the macros of unit `index`, unless this run refused it before.
@@ -417,11 +483,11 @@ pub const Live = struct {
         const guard = try l.lock(units[index], id);
         defer guard.close(l.io);
         if (try store.ours(l.a, id, store.native.?) != null) return;
-        if (try l.known(index, id)) return;
+        if (try l.refusedBefore(index, id)) return;
         const unit = units[index];
         const name = try std.fmt.allocPrint(l.keep, "the macros of {s}-{s}", .{ unit.package.name, unit.package.version });
         l.diagnostic = "";
-        l.compile(units, index, id, crates, outputs, name) catch |err| return l.stopped(index, id, name, err);
+        _ = l.compile(units, index, id, null, crates, outputs, name) catch |err| return l.stopped(index, id, name, err);
     }
 
     fn stopped(l: *Live, index: usize, id: [32]u8, name: S, err: anyerror) !void {
@@ -430,15 +496,15 @@ pub const Live = struct {
     }
 
     /// The library for the scripts to come, with the outputs of its own scripts once those ran.
-    pub fn load(l: *Live, outputs: []const ?host.Output) !void {
+    fn load(l: *Live, options: Options, outputs: []const ?host.Output) !*const library.Library {
         // Not `keep`: a probe can ask for the library while the script runs.
         const a = l.of_library.allocator();
-        var plan = try library.plan(a, l.io, l.base, .{});
+        var plan = try library.plan(a, l.io, l.base, options);
         plan.scripts = outputs;
         const lib = try a.create(library.Library);
         lib.* = try .build(a, std.heap.smp_allocator, l.io, plan, &.{ l.base, l.published.store.home }, l.workers);
         _ = try lib.index(a, std.heap.smp_allocator, if (l.workers) |p| @intCast(p.threadCount()) else 1);
-        l.library = lib;
+        return lib;
     }
 
     fn script(l: *Live, unit: Unit) !S {
@@ -478,6 +544,8 @@ pub const Live = struct {
         const r: Refusal = .{ .id = try std.fmt.allocPrint(l.keep, "{x}", .{&id}), .script = name, .err = @errorName(err), .detail = try gist(l.keep, detail) };
         try l.refusals.put(l.keep, id, r);
         try l.meet(index, r);
+        // The cache remembers how a run ended.
+        if (host.Final.of(err) != null) return;
         // Anything else can go another way next time, and so can what was compiled without it.
         if (err != error.HostProgramDoesNotCompile) l.passing = true;
         if (l.passing) return;
@@ -515,8 +583,16 @@ pub const Live = struct {
         _ = l.of_library.reset(.free_all);
     }
 
-    /// Those that a crate for the system of `options` reads. They are programs of this machine all the same.
-    pub fn libraryScriptsFor(l: *Live, options: @import("../rust/package/mod.zig").Options) ![]const ?host.Output {
+    /// Runs those that a crate for `target` reads, so that its scripts can probe that library. They are programs of
+    /// this machine all the same.
+    pub fn prepare(l: *Live, target: S) !void {
+        if (std.mem.eql(u8, target, (Options{}).target) or l.others.contains(target)) return;
+        const name = try l.keep.dupe(u8, target);
+        const outputs = try l.libraryScriptsFor(.{ .target = name });
+        try l.others.put(l.keep, name, .{ .outputs = outputs });
+    }
+
+    fn libraryScriptsFor(l: *Live, options: Options) ![]const ?host.Output {
         const plan = try library.plan(l.keep, l.io, l.base, options);
         return (try l.replay(l.keep, plan.units, plan.needed, try calledMacros(l.keep, plan.units, plan.needed))).outputs;
     }
@@ -560,11 +636,11 @@ test "rust.check a refused compile is remembered by this compiler, and nothing t
     try live.refuse(0, @splat(9), "app-1.0.0", error.HostProgramDoesNotCompile, "a cause");
     live = fresh;
     why[0] = "";
-    try t.expect(try live.known(0, @splat(7)));
+    try t.expect(try live.refusedBefore(0, @splat(7)));
     try t.expectEqualStrings("app-1.0.0: HostProgramDoesNotCompile: a cause", why[0]);
-    try t.expect(!try live.known(0, @splat(8)));
-    try t.expect(!try live.known(0, @splat(9)));
+    try t.expect(!try live.refusedBefore(0, @splat(8)));
+    try t.expect(!try live.refusedBefore(0, @splat(9)));
     live = fresh;
     live.by = @splat(2);
-    try t.expect(!try live.known(0, @splat(7)));
+    try t.expect(!try live.refusedBefore(0, @splat(7)));
 }

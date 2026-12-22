@@ -114,7 +114,7 @@ fn settle(c: anytype, e: E, a: *T, b: *T) !bool {
     return true;
 }
 
-fn undecided(c: anytype, t: T) bool {
+pub fn undecided(c: anytype, t: T) bool {
     const p = c.ts.get(t);
     return p == .ref and c.ts.tag(c.table.shallow(p.ref.ty)) == .infer;
 }
@@ -428,7 +428,8 @@ pub fn infer(c: anytype, e: E, expected: ?T) anyerror!T {
             else
                 // Only a hint: `&mut Some(&mut v)` for a `&mut Option<&mut [u8]>`.
                 try c.hinted(x.value, if (hint == null) null else switch (hint.?) {
-                    inline .ref, .ptr => |r| if (c.ts.tag(c.table.shallow(r.ty)) == .infer) null else try c.demand(r.ty),
+                    // `map.get(&(k, v))`: only the bound on the map's key says what the tuple holds.
+                    inline .ref, .ptr => |r| if (c.ts.tag(try calls.known(c, r.ty)) == .infer) null else try c.demand(r.ty),
                     else => null,
                 });
             if (x.raw) return pointer(c.ts, v, x.mutability);
@@ -610,7 +611,7 @@ pub fn knownThin(c: anytype, t: T) !bool {
 // its final field, even through layers of transparent newtypes.
 fn metadataTail(c: anytype, start: T) !T {
     var t = start;
-    for (0..128) |_| {
+    for (0..@import("../../recursion.zig").of(c.q)) |_| {
         switch (c.ts.get(t)) {
             .adt => |a| {
                 const info = try c.q.adt(a.def);

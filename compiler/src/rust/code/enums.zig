@@ -162,8 +162,8 @@ pub const Enum = struct {
     }
 };
 
-pub fn get(table: ?*const records.Table, t: ty.Ty) !Enum {
-    return (try records.lookup(table, t)).enumeration orelse error.ExpectedEnum;
+pub fn get(table: ?*const records.Table, t: ty.Ty) !*const Enum {
+    return if ((try records.lookup(table, t)).enumeration) |*e| e else error.ExpectedEnum;
 }
 /// The place whose discriminant a switch over variants compares.
 pub fn subject(body: *const g.Body, block: g.BlockInfo, tag: g.Operand) !g.Place {

@@ -84,22 +84,25 @@ fn sends(a: std.mem.Allocator, ts: ty.Types, q: anytype, cache: *Cache, owner: i
         .yes => {},
     }
     const k = ts.get(goal).is_trait;
-    var known: IdMap(ty.Term, bool) = .empty;
+    var known: [2]IdMap(ty.Term, bool) = @splat(.empty);
     var budget: u32 = 1 << 16;
     const auto: @import("check/auto.zig").Auto(@TypeOf(q)) = .{ .a = a, .ts = ts, .q = q, .table = &table, .cache = cache, .env = solver.env, .known = &known, .budget = &budget };
     return .{ .yes = try auto.holds(k.trait, ts.items(k.args)[0].term(), 0) };
 }
-const Child = struct { record: *const typed.Closure, ty: ty.Ty, value: hir.Expr, expr: usize, depth: usize, out: anyerror!Made = error.GapClosureOrder };
+const Child = struct { record: *const typed.Closure, ty: ty.Ty, value: hir.Expr, expr: usize, depth: usize, binds: usize = 0, params: []const hir.Param = &.{}, out: anyerror!Made = error.GapClosureOrder };
 /// The closures and coroutines of a body in the order of the source.
-fn nested(a: std.mem.Allocator, q: anytype, h: *const hir.Body, t: *const typed.Typed, facts: @import("build/facts.zig").Facts, task: ?*const typed.Closure, output: ty.Ty) ![]Child {
+fn nested(a: std.mem.Allocator, ts: ty.Types, q: anytype, h: *const hir.Body, t: *const typed.Typed, facts: @import("build/facts.zig").Facts, task: ?*const typed.Closure, output: ty.Ty) ![]Child {
     var inner: std.ArrayList(Child) = .empty;
-    if (task) |record| try inner.append(a, .{ .record = record, .ty = output, .value = h.value, .expr = 0, .depth = 0 });
+    if (task) |record| try inner.append(a, .{ .record = record, .ty = output, .value = h.value, .expr = 0, .depth = 0, .binds = record.captures.len });
     for (h.exprs, 0..) |node, i| if (node == .closure) {
         var depth: usize = 0;
         var up = node.closure.def;
         while (up != h.owner) : (depth += 1) up = q.parent(up) orelse return error.GapClosureInfo;
         const record = &t.closures[facts.closures.get(node.closure.def) orelse return error.GapClosureInfo];
         try inner.append(a, .{ .record = record, .ty = t.expr_ty[i], .value = node.closure.body, .expr = i, .depth = depth });
+        if (record.task.len == 0) continue;
+        const tys = ts.items(ts.get(record.signature.sig).sig.tys);
+        try inner.append(a, .{ .record = &record.task[0], .ty = tys[tys.len - 1].term(), .value = node.closure.body, .expr = i, .depth = depth, .binds = node.closure.params.len, .params = node.closure.params });
     };
     return inner.items;
 }
@@ -119,11 +122,11 @@ pub fn suspended(a: std.mem.Allocator, ts: ty.Types, q: anytype, h: *const hir.B
     } else return error.GapClosureInfo else ty.Ty.unit;
     const facts = try @import("build/facts.zig").collect(a, ts, q, &cache, h, t, output);
     var out: std.ArrayList(Suspended) = .empty;
-    for (try nested(a, q, h, t, facts, task, output)) |c| if (c.record.coroutine != null) {
+    for (try nested(a, ts, q, h, t, facts, task, output)) |c| if (c.record.coroutine != null) {
         var own = facts;
         const made = body: {
             const result = walk.erased(c.record.return_ty) catch |err| break :body err;
-            break :body future.body(a, ts, q, h, t, c.record, c.ty, result, c.value, false, &own);
+            break :body future.body(a, ts, q, h, t, c.record, c.ty, result, c.value, c.binds, c.params, false, &own);
         };
         _ = made catch |err| if (err == error.OutOfMemory) return error.OutOfMemory;
         try out.append(a, .{ .record = c.record, .body = made });
@@ -157,7 +160,7 @@ fn members(a: std.mem.Allocator, ts: ty.Types, q: anytype, cache: *Cache, h: *co
     // first. The outer one still speaks first.
     var needs: @import("check/constrain.zig").Needs = .empty;
     facts.needs = &needs;
-    const inner = try nested(a, q, h, t, facts, task, output);
+    const inner = try nested(a, ts, q, h, t, facts, task, output);
     for (inner) |c| try needs.put(a, c.record.def, &.{});
     const order = try a.alloc(u32, inner.len);
     for (order, 0..) |*slot, i| slot.* = @intCast(i);
@@ -187,7 +190,17 @@ const Made = union(enum) { bodies: []const g.Body, fault: Fault };
 fn closure(a: std.mem.Allocator, ts: ty.Types, q: anytype, h: *const hir.Body, t: *const typed.Typed, c: anytype, output: ty.Ty, edition: ids.Edition, overflow: bool, around: @import("build/facts.zig").Facts) anyerror!Made {
     var facts = around;
     const checks = overflow or safe.proves(q, h.owner, edition);
-    const made = if (ts.tag(c.ty) == .closure) try @import("build/closure.zig").child(a, ts, h, t, c.expr, checks, facts) else try future.body(a, ts, q, h, t, c.record, c.ty, output, c.value, checks, &facts);
+    const made = switch (ts.tag(c.ty)) {
+        .closure => try @import("build/closure.zig").child(a, ts, h, t, c.expr, checks, facts),
+        .coroutine_closure => call: {
+            const b = try future.call(a, ts, h, c.record, c.ty, h.expr_origins[c.expr], &facts);
+            if (try @import("check/access.zig").check(a, ts, &b)) |f| return .{ .fault = f };
+            // Its lifetimes are related at each call.
+            facts.part = .instance;
+            break :call b;
+        },
+        else => try future.body(a, ts, q, h, t, c.record, c.ty, output, c.value, c.binds, c.params, checks, &facts),
+    };
     const proved = switch (try safe.guard(a, ts, q, h.owner, edition, &made)) {
         .fault => |f| return .{ .fault = f },
         .body => |x| x,
@@ -210,12 +223,21 @@ fn expand(a: std.mem.Allocator, ts: ty.Types, q: anytype, facts: @import("build/
 pub fn lower(a: std.mem.Allocator, ts: ty.Types, b: *const g.Body) !Result {
     return finish(a, ts, b, null, .{});
 }
-pub fn finish(a: std.mem.Allocator, ts: ty.Types, built: *const g.Body, q: anytype, proven: @import("build/facts.zig").Facts) !Result {
-    try validate(built);
-    const plan = try @import("linear.zig").plan(a, ts, built, proven);
+pub fn finish(a: std.mem.Allocator, ts: ty.Types, whole: *const g.Body, q: anytype, proven: @import("build/facts.zig").Facts) !Result {
+    try validate(whole);
+    var apart = whole.*;
+    const built = &apart;
+    const teardown = @import("teardown.zig");
+    var plan = try @import("linear.zig").plan(a, ts, built, proven);
+    if (try teardown.Ends.init(a, built)) |found| {
+        var ends = found;
+        _ = try @import("check/init.zig").examine(a, ts, built, plan, &ends);
+        apart = try ends.body();
+        plan = try @import("linear.zig").plan(a, ts, &apart, proven);
+    }
     // Where a linear obligation depends on the arguments, this runs again for each of them.
     if (try @import("check/init.zig").check(a, ts, built, plan)) |f| return .{ .fault = try judged(ts, q, f) };
-    var settled = try @import("teardown.zig").settle(a, built, plan.reached);
+    var settled = try teardown.settle(a, built, plan.reached);
     const b = &settled;
     if (proven.part != .instance) if (try checked(a, ts, b, q, proven)) |f| return .{ .fault = try judged(ts, q, f) };
     // What the graph drops depends on the values of opaque types, and nothing below is proved of them.

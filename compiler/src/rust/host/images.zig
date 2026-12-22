@@ -19,6 +19,7 @@
 const std = @import("std");
 const host = @import("mod.zig");
 const cache = @import("cache.zig");
+const Known = @import("known.zig").Known;
 const macros = @import("macros.zig");
 const Unit = @import("../package/units.zig").Unit;
 const S = []const u8;
@@ -70,6 +71,8 @@ pub const Store = struct {
     native: ?Digest = null,
     /// The `native` of the last finished run, for a run that makes programs.
     earlier: ?Digest = null,
+    /// What an earlier run of the command read.
+    known: ?*Known = null,
 
     /// Null when no run of this scheme finished yet.
     pub fn open(a: A, io: std.Io, home: S) !?Store {
@@ -163,6 +166,24 @@ pub const Store = struct {
         return std.mem.concat(a, u8, &.{ file, ".same" });
     }
 
+    /// What the macros gave to the script that asked as `asks`. Null when nothing compiled it yet.
+    pub fn answers(self: Store, a: A, asks: Digest) !?Digest {
+        const text = Dir.cwd().readFileAlloc(self.io, try join(a, &.{ self.home, try hex(a, asks), "answers" }), a, .limited(65)) catch |err| switch (err) {
+            error.FileNotFound => return null,
+            else => return err,
+        };
+        var out: Digest = undefined;
+        if (text.len != 64) return error.CorruptHostStore;
+        _ = std.fmt.hexToBytes(&out, text) catch return error.CorruptHostStore;
+        return out;
+    }
+
+    pub fn answered(self: Store, a: A, asks: Digest, given: Digest) !void {
+        const dir = try join(a, &.{ self.home, try hex(a, asks) });
+        try Dir.cwd().createDirPath(self.io, dir);
+        try replace(self.io, try join(a, &.{ dir, "answers" }), try hex(a, given));
+    }
+
     /// The program that runs the macros of the crate with this identity.
     pub fn macrosOf(self: Store, a: A, crate: Digest) !?S {
         const id = macroProgram(crate);
@@ -172,7 +193,7 @@ pub const Store = struct {
     /// Names the two files that run a macro. The shim is not one of them.
     pub fn expanding(self: Store, a: A) !S {
         var h = std.crypto.hash.Blake3.init(.{});
-        for ([_]S{ try self.tool(a, "worker"), try self.macroLibrary(a) }) |path| cache.add(&h, &try cache.fileHash(self.io, Dir.cwd(), path));
+        for ([_]S{ try self.tool(a, "worker"), try self.macroLibrary(a) }) |path| cache.add(&h, &try Known.file(self.known, self.io, Dir.cwd(), path));
         return hex(a, cache.finish(&h));
     }
 
@@ -189,6 +210,7 @@ pub const Store = struct {
             .store = try Dir.cwd().openDir(self.io, try join(a, &.{ self.home, "records" }), .{}),
             .replay = replay,
             .immutable = replay,
+            .known = self.known,
         };
     }
 
@@ -250,6 +272,11 @@ fn closure(a: A, units: []const Unit, index: usize) ![]const bool {
     return used;
 }
 
+/// The macro library reads what the compiler sends and writes what it reads, and these say how. A library made from
+/// other text could answer with a tag that this compiler does not know, so its store counts as missing. Programs
+/// meet only the library, so theirs do not depend on it.
+const bridge = [_]S{ @embedFile("bridge.zig"), @embedFile("batch.zig"), @embedFile("server.zig") };
+
 /// Two checkouts that make the same keys for the same input have the same file.
 /// It is named by the key and the environment of a made-up script, so a change
 /// to the target's cfg, to an identity or to a variable shows without a version
@@ -260,10 +287,7 @@ fn ready(a: A) !S {
     const nodes = [_]m.Node{.{ .pkg = .{ .name = "a", .version = "1.0.0", .dir = "a", .links = "a", .targets = &targets }, .root = true, .host = false, .features = &.{"b"}, .edges = &.{} }};
     var h = std.crypto.hash.Blake3.init(.{});
     for ([_]S{ cache.version, @import("records.zig").version, &macroProgram(@splat(0)) }) |part| cache.add(&h, part);
-    // The tools of a store have to read what this checkout sends them.
-    const one: @import("bridge.zig").Span = @fromBackingInt(1);
-    const place: host.server.Location = .{ .file = "a", .local = "a", .start = 1, .end = 2, .line = 3, .column = 4, .parent = one, .source = one, .text = "a", .context = 5, .call = 6, .variable = 1 };
-    cache.add(&h, try @import("batch.zig").encode(a, &.{.{ .index = 0, .globals = @splat(one), .spans = &.{place}, .input = "a" }}, "a", "a", &.{}, &[_]m.Env{}));
+    for (bridge) |text| cache.add(&h, text);
     const absolute = if (@import("builtin").os.tag == .windows) "C:\\a" else "/a";
     for (try @import("../package/units.zig").emit(a, &nodes, .{})) |unit| {
         if (unit.target.kind != .build) continue;

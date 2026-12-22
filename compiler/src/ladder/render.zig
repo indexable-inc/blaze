@@ -91,7 +91,7 @@ pub const Render = struct {
         // A constant or a unit struct keeps its name.
         if (r.flat.?.crate.path(.{ .buffer = r.buffer, .node = n })) |p| if (p.res != .local) return r.word(tok);
         const i: u32 = @backingInt(tok);
-        try r.made.put(r.a, .{ .name = r.view.tokens.text[i], .context = r.view.tokens.context(i) }, {});
+        try r.made.put(r.a, .{ .name = r.view.tokens.text.at(i), .context = r.view.tokens.context(i) }, {});
         try r.local(r.view, tok);
     }
 
@@ -213,7 +213,7 @@ pub const Render = struct {
             const next: Tag = if (i + 1 < @backingInt(x.end)) tags[i + 1] else .eof;
             if (tag == .kw_crate) try r.crateWord(i) else if (next == .colon_colon and last != .colon_colon and last != .dot and last != .dollar and r.dependency(i) != null) {
                 try r.w(r.dependency(i).?);
-            } else if (last != .dot and r.made.contains(.{ .name = r.view.tokens.text[i], .context = r.view.tokens.context(i) })) {
+            } else if (last != .dot and r.made.contains(.{ .name = r.view.tokens.text.at(i), .context = r.view.tokens.context(i) })) {
                 try r.local(r.view, @fromBackingInt(i));
             } else try r.word(@as(t.Token, @fromBackingInt(i)));
             last = tag;

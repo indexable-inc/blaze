@@ -124,7 +124,7 @@ const Set = struct {
             },
             .angle_args => |angle| for (t.list(angle.args)) |child| switch (t.get(child)) {
                 inline .assoc_eq, .assoc_bound => |binding, tag| {
-                    const name = src.tokens.text[@backingInt(binding.name)];
+                    const name = src.tokens.text.at(@backingInt(binding.name));
                     const found = try paths.constrained(q, d, tr, name, outer.regions);
                     const m = found.item;
                     var inner = outer.*;
@@ -196,7 +196,7 @@ const Set = struct {
                         if (t.tag(bounded) != .ty_path) continue;
                         const path = t.as(.path, t.as(.ty_path, bounded).path);
                         const segments = t.list(path.segments);
-                        if (q.source(d).tokens.text[@backingInt(t.token(segments[segments.len - 1]))] != q.name(item.def)) continue;
+                        if (q.source(d).tokens.text.at(@backingInt(t.token(segments[segments.len - 1]))) != q.name(item.def)) continue;
                         if (path.qself != .none) {
                             if (path.trait_len + 1 != segments.len and path.trait_len != 0 or !try namesSelf(q, d, path.qself)) continue;
                         } else {
@@ -397,6 +397,35 @@ fn objectBound(q: anytype, d: Def, tr: paths.TraitRef, regions: u32) (Error || @
     return if (found) |r| try fold.shift(q.types, r, 1) else null;
 }
 
+/// Refuses `dyn for<'a> A<&'a u8>` where `trait A<T>: B<X = T>`: `X` is one type of the object, and `'a` is any.
+fn objectBindings(q: anytype, d: Def, tr: paths.TraitRef, regions: u32) Error!void {
+    if (q.types.flags(tr.args).outer == 0) return;
+    const Trait = @FieldType(ty.Kind, "is_trait");
+    var above: std.array_hash_map.Auto(Trait, void) = .empty;
+    try above.put(q.a, .{ .regions = regions, .trait = tr.def, .args = tr.args, .constness = .not, .polarity = .positive }, {});
+    const self = q.types.items(tr.args)[0];
+    var i: usize = 0;
+    while (i < above.count()) : (i += 1) {
+        const at = above.keys()[i];
+        for (try q.superPredicates(at.trait)) |raw| {
+            if (q.types.tag(raw) != .is_trait and q.types.tag(raw) != .is_projection) continue;
+            const said = @import("../types/solve/bounds.zig").implied(q.types, at, raw) catch |err| switch (err) {
+                error.OutOfMemory => return error.OutOfMemory,
+                else => return q.fail(d, "object supertrait substitution"),
+            };
+            switch (q.types.get(said)) {
+                .is_trait => |x| {
+                    if (x.polarity != .positive or q.types.items(x.args)[0] != self) continue;
+                    if (above.count() == 1024) return q.gap(d, "supertraits that grow without end");
+                    try above.put(q.a, x, {});
+                },
+                .is_projection => |x| if (q.types.items(x.args)[0] == self) try constrained.check(q, d, .bound, q.types.items(x.args), x.term.term()),
+                else => {},
+            }
+        }
+    }
+}
+
 fn unbound(q: anytype, t: Term, regions: u32) !Term {
     const args = try q.a.alloc(ty.Arg, regions);
     @memset(args, .of(.region, .re_static));
@@ -465,6 +494,7 @@ pub fn dynamic(q: anytype, d: Def, c: *Context, nodes: []const tree.Index) Error
         try out.append(q.a, .of(.ty, try q.types.make(.{ .exists_auto = .{ .trait = tr } })));
     }
     if (out.items.len == 0) return q.fail(d, "E0224");
+    if (principal) |tr| try objectBindings(q, d, tr, regions);
     // A lifetime the trait asks of every implementor wins over the enclosing type's.
     const bound = if (explicit == null) if (principal) |tr| try objectDefault(q, d, tr, regions) else null else null;
     // The object's own binder encloses its lifetime too. A body infers what it leaves out.

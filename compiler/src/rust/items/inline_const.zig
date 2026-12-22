@@ -164,7 +164,7 @@ fn sameExpr(q: anytype, a: Def, left: Index, b: Def, right: Index, depth: usize)
             const u = @backingInt(l.token(i));
             const v = @backingInt(r.token(j));
             return q.source(a).tokens.tags[u] == q.source(b).tokens.tags[v] and
-                q.source(a).tokens.text[u] == q.source(b).tokens.text[v];
+                q.source(a).tokens.text.at(u) == q.source(b).tokens.text.at(v);
         },
         .expr_binary => |x| {
             const y = r.as(.expr_binary, j);

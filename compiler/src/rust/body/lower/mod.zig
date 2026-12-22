@@ -157,7 +157,7 @@ fn Builder(comptime Names: type) type {
             return o;
         }
         pub fn text(b: *B, tok: t.Token) ids.Symbol {
-            return b.source().tokens.text[@backingInt(tok)];
+            return b.source().tokens.text.at(@backingInt(tok));
         }
         /// `t.0.1` has one token for both indexes.
         fn fieldName(b: *B, tok: t.Token, part: @FieldType(@FieldType(t.Node, "expr_field"), "part")) !ids.Symbol {
@@ -283,7 +283,9 @@ fn Builder(comptime Names: type) type {
                 const suffix = tr.as(.segment, seg).args;
                 if (suffix == .none) continue;
                 if (base == .qualified and j + 1 == x.trait_len) {
-                    base.qualified.args = &(try b.genericArgs(suffix, @intCast(j)))[0];
+                    const given = try b.genericArgs(suffix, @intCast(j));
+                    given[0].infers = false;
+                    base.qualified.args = &given[0];
                     continue;
                 }
                 if (j + 2 < segs.len) return error.GenericArguments;

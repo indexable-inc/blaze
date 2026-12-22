@@ -105,23 +105,9 @@ test "rust.flow a block follows the edition of the macro that wrote it" {
         .{ "fn go(l:*mut i32){let _a=D(l,1); let x=dep::tail!(D(l,2),{let _b=D(l,3); peek(&D(l,4))}); unsafe{*l=*l*10+x;}}", .{ 32481, 43281, 34281, 43281 } },
         .{ "fn go(l:*mut i32){inner(l);} fn inner(l:*mut i32)->i32{let _g=D(l,1); dep::tail!(D(l,2),peek(&D(l,3)))}", .{ 213, 231, 321, 321 } },
     }) |row| {
-        for ([_][2]Edition{ .{ .rust2021, .rust2021 }, .{ .rust2021, .rust2024 }, .{ .rust2024, .rust2021 }, .{ .rust2024, .rust2024 } }, @as([4]i32, row[1])) |editions, expected| rows.check(across(macros, "#![no_main] use dep::{D,peek,Drop}; " ++ row[0] ++ end, editions, expected));
+        for ([_][2]Edition{ .{ .rust2021, .rust2021 }, .{ .rust2021, .rust2024 }, .{ .rust2024, .rust2021 }, .{ .rust2024, .rust2024 } }, @as([4]i32, row[1])) |editions, expected| rows.check(@import("../programs.zig").expectAcross(macros, "#![no_main] use dep::{D,peek,Drop}; " ++ row[0] ++ end, editions, expected));
     }
     try rows.end();
-}
-fn across(dep: []const u8, src: []const u8, editions: [2]@import("../../ids.zig").Edition, expected: i32) !void {
-    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
-    defer arena.deinit();
-    const a = arena.allocator();
-    var s = try @import("../../session.zig").Session.init(a, &.{});
-    var product: @import("../../mono/mod.zig").Product = .{ .cfg = &.{.{ .key = "target_has_atomic", .value = "128" }} };
-    errdefer std.debug.print("{t} {t}: {s} fault {?s}\n", .{ editions[0], editions[1], src, product.fault });
-    const compile = @import("../../compile.zig");
-    const macros = try compile.add(&s, dep, &product, editions[0], &.{});
-    try compile.onTop(a, &s, src, null, &product, editions[1], &.{.{ .name = "dep", .crate = macros }});
-    var code = try @import("../../code/native_test.zig").publish(a, &product.module);
-    defer code.deinit();
-    try std.testing.expectEqual(expected, (try code.getFn(*const fn () callconv(.c) i32, 0))());
 }
 
 // Each number is the order of the drops as rustc runs them, one digit each.

@@ -61,6 +61,7 @@ fn readSlice(comptime T: type, a: Allocator, r: *std.Io.Reader) ![]T {
 fn writePatches(w: *std.Io.Writer, patches: anytype, comptime field: []const u8) !void {
     try put(w, patches.len);
     for (patches) |p| {
+        if (@hasField(@TypeOf(p), "part")) if (p.part != .site) return error.UnsupportedOp;
         try put(w, p.word_idx);
         if (comptime @TypeOf(p) == types.GlobalPatch) try writeTarget(w, p.target) else try put(w, @field(p, field));
         if (@hasField(@TypeOf(p), "rd")) try put(w, p.rd);
@@ -90,6 +91,8 @@ fn readPatches(comptime T: type, a: Allocator, r: *std.Io.Reader, words: usize, 
     if (n > r.bufferedLen() / (if (T == types.GlobalPatch) @as(usize, 16) else if (@hasField(T, "rd")) 12 else 8)) return error.Corrupt;
     const items = try a.alloc(T, n);
     for (items) |*p| {
+        // The writer refuses any other.
+        if (@hasField(T, "part")) p.part = .site;
         p.word_idx = try get(r);
         if (p.word_idx > words or words - p.word_idx < width) return error.Corrupt;
         if (comptime T == types.GlobalPatch) p.target = try readTarget(@TypeOf(p.target), r) else {
@@ -97,6 +100,7 @@ fn readPatches(comptime T: type, a: Allocator, r: *std.Io.Reader, words: usize, 
             if (@field(p, field) >= limit) return error.Corrupt;
         }
         if (@hasField(T, "rd")) p.rd = std.math.cast(u5, try get(r)) orelse return error.Corrupt;
+        if (@hasField(T, "part")) p.part = .site; // No other is written.
     }
     return items;
 }

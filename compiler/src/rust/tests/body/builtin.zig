@@ -178,6 +178,7 @@ test "rust.body formatting operands retain captures, counts and constructor iden
         \\impl First for u32 {}
         \\impl Second for u32 {}
         \\fn example(n:usize, v:u32) { render!("{v:n$} {0:?} {v:x}", v); }
+        \\fn lent(n:&&usize, v:u32) { render!("{v:n$.n$}"); }
     , typed);
     // Text that names a value only looks at it.
     _ = try inspect(a, declaration ++ constructors ++

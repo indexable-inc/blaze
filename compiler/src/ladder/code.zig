@@ -256,7 +256,7 @@ pub fn score(db: *@import("../rust/session.zig").Database, keep: A, scratch: A, 
         }
         r.enter(.code);
         const root = db.crates[i];
-        var arena = std.heap.ArenaAllocator.init(scratch);
+        var arena: @import("../fast/arena.zig") = .init(scratch);
         defer arena.deinit();
         const a = arena.allocator();
         const start = now();
