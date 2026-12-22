@@ -121,7 +121,11 @@ fn Holds(comptime Q: type, comptime Closures: type) type {
                         _ = try w.visit(callable.captures);
                     } else w.loan = true;
                 },
-                .re_erased, .re_param, .re_bound, .re_placeholder, .placeholder, .dynamic, .fn_ptr, .coroutine, .coroutine_closure => w.loan = true,
+                .re_erased, .re_param, .re_bound, .re_placeholder, .placeholder, .dynamic, .coroutine, .coroutine_closure => w.loan = true,
+                .fn_ptr => {
+                    w.loan = mentions(w.ts, t);
+                    return if (w.loan) t else w.children(t);
+                },
                 else => return w.children(t),
             }
             return t;
