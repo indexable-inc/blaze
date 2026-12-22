@@ -41,6 +41,25 @@ pub const Registry = struct {
         self.tables.deinit(a);
     }
 
+    /// Whether a table for `from` starts with every slot that a table for `to` has: the first supertrait's
+    /// does, and one that differs only in auto traits.
+    pub fn covers(self: *const Registry, ts: ty.Types, from: ty.Ty, to: ty.Ty) !bool {
+        if (from == to) return true;
+        const held = self.interfaces.get(from) orelse return error.GapVtable;
+        const read = self.interfaces.get(to) orelse return error.GapVtable;
+        if (read.len > held.len) return false;
+        for (held[0..read.len], read) |a, b| {
+            const x = ts.get(a).fn_def;
+            const y = ts.get(b).fn_def;
+            const left = ts.items(x.args);
+            const right = ts.items(y.args);
+            // The first argument is the object itself.
+            if (x.def != y.def or left.len != right.len or left.len == 0) return false;
+            for (left[1..], right[1..]) |l, r| if (!std.meta.eql(l, r)) return false;
+        }
+        return true;
+    }
+
     pub fn bind(self: *Registry, a: A, ts: ty.Types, module: *ssa.Module, instances: *const calls.Instances, concrete: ty.Ty, info: Info, interface: ty.Ty, slots: []const ty.Ty, entries: []const ty.Ty) !void {
         if (ts.tag(interface) != .dynamic or entries.len == 0 or entries.len != slots.len or entries.len > std.math.maxInt(u29)) return error.InvalidVtable;
         const key: Key = .{ .source = concrete, .interface = interface };
@@ -117,9 +136,8 @@ pub fn receiver(c: *lower.Context, m: Method, op: g.Operand) !lower.Pair {
         if (s.t != m.interface) return error.InvalidVtableReceiver;
         return .{ .lo = try s.address(c), .hi = try s.length(c) };
     }
-    const src = try slices.source(c, op);
-    if (try places.pointee(c.ts, src.t) != m.interface) return error.InvalidVtableReceiver;
-    return src.readPair(c);
+    if (try places.pointee(c.ts, try c.operandType(op)) != m.interface) return error.InvalidVtableReceiver;
+    return slices.pair(c, op);
 }
 
 pub const Loaded = struct {
@@ -148,13 +166,13 @@ pub const Loaded = struct {
             if (args[0] == .constant) return error.InvalidVtableReceiver;
             const object = try frame.place(if (args[0] == .copy) args[0].copy else args[0].move);
             if (object.t != m.interface) return error.InvalidVtableReceiver;
-            return self.select(m, object.address, object.vtable orelse return error.InvalidVtable);
+            return self.select(frame.ts, m, object.address, object.vtable orelse return error.InvalidVtable);
         }
         const src = try frame.pointerOperand(args[0]);
         if (try places.pointee(frame.ts, src.t) != m.interface) return error.InvalidVtableReceiver;
-        const ptr = try frame.mem.readPointer(src.address, 8);
-        const meta = try frame.mem.readPointer(try frame.mem.offset(src.address, 8), 8);
-        const found = try self.select(m, ptr, meta);
+        const ptr = try frame.mem.readPointer(src.address, src.by(8));
+        const meta = try frame.mem.readPointer(try frame.mem.offset(src.address, 8), src.by(8));
+        const found = try self.select(frame.ts, m, ptr, meta);
         try frame.consume(args[0], src);
         return found;
     }
@@ -162,9 +180,10 @@ pub const Loaded = struct {
         if (meta.offset != 0) return error.InvalidVtable;
         return self.tables.get(meta.id) orelse error.InvalidVtable;
     }
-    fn select(self: *Loaded, m: Method, ptr: mem.Pointer, meta: mem.Pointer) !Entry {
+    fn select(self: *Loaded, ts: ty.Types, m: Method, ptr: mem.Pointer, meta: mem.Pointer) !Entry {
         const t = try self.of(meta);
-        if (t.key.interface != m.interface or m.index >= t.entries.len) return error.InvalidVtableSlot;
+        const registry = self.registry orelse return error.GapVtable;
+        if (m.index >= t.entries.len or !try registry.covers(ts, t.key.interface, m.interface)) return error.InvalidVtableSlot;
         return .{ .item = t.entries[m.index], .receiver = .{ .address = ptr, .t = t.key.source } };
     }
 };

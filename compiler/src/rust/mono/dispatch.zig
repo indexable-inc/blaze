@@ -251,6 +251,12 @@ pub const Dispatch = struct {
         return keys;
     }
 
+    /// A pointer to one object becomes a pointer to another and keeps its table.
+    pub fn recast(self: *Dispatch, queue: anytype, from: T, to: T) !void {
+        if (from == to) return;
+        for ([_]T{ from, to }) |object| _ = try self.interface(queue, object);
+    }
+
     /// The table that a pointer to `from` carries once it points to `to`.
     pub fn vtable(self: *Dispatch, queue: anytype, from: T, to: T, depth: u32) anyerror!void {
         const ts = queue.ts;
@@ -258,7 +264,11 @@ pub const Dispatch = struct {
         const source = ends.from;
         const object = ends.to;
         if (ts.tag(object) != .dynamic) return;
-        if (ts.tag(source) == .dynamic) return error.GapObjectUpcast;
+        if (ts.tag(source) == .dynamic) {
+            try self.recast(queue, source, object);
+            if (!try self.vtables.covers(ts, source, object)) return error.GapObjectUpcast;
+            return;
+        }
         if (self.vtables.tables.contains(.{ .interface = object, .source = source })) return;
         const keys = try self.interface(queue, object);
         const entries = try queue.a.alloc(T, keys.len);

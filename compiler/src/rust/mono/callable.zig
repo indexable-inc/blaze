@@ -23,7 +23,7 @@ pub fn find(queue: anytype, key: T) anyerror!bool {
             const args = ts.items(f.args);
             const n = (try q.generics(owner)).count();
             if (n > args.len) return error.GapClosureOwner;
-            _ = try queue.graph(owner, try ts.list(args[0..n]));
+            _ = try queue.graph(try .complete(queue, owner, try ts.list(args[0..n])));
             if (!queue.closures.items.contains(key)) return error.GapClosureOwner;
             return true;
         },
@@ -95,6 +95,10 @@ const Builder = struct {
     }
 
     fn finish(b: *Builder, queue: anytype, key: T, args: u32) !void {
+        return b.finishAs(queue, key, args, .{});
+    }
+
+    fn finishAs(b: *Builder, queue: anytype, key: T, args: u32, flags: ty.SigFlags) !void {
         const origins = try b.a.alloc(@TypeOf(b.origin), b.statements.items.len);
         @memset(origins, b.origin);
         const body: g.Body = .{
@@ -116,7 +120,7 @@ const Builder = struct {
         const parts = try queue.scratch.alloc(ty.Arg, args + 1);
         for (parts[0..args], b.locals.items[1..][0..args]) |*part, info| part.* = .of(.ty, try queue.represent(info.ty, T.no_args));
         parts[args] = .of(.ty, try queue.represent(b.locals.items[0].ty, T.no_args));
-        const signature = try ts.make(.{ .sig = .{ .tys = try ts.list(parts), .flags = .{}, .abi = .empty } });
+        const signature = try ts.make(.{ .sig = .{ .tys = try ts.list(parts), .flags = flags, .abi = .empty } });
         try queue.closures.items.put(queue.a, key, .{ .signature = signature, .body = try @import("../flow/drops/glue.zig").expand(queue.a, ts, queue.q, &queue.solve_cache, &body) });
     }
 };
@@ -144,6 +148,44 @@ pub fn byValue(queue: anytype, item: T, source: T) !T {
     try b.end(.{ .call = .{ .callee = .{ .constant = .{ .ty = item, .value = .zero_sized } }, .args = .{ .start = 0, .len = n }, .dest = .of(out), .target = if (diverges) null else @fromBackingInt(1), .unwind = .unreachable_ } });
     if (!diverges) try b.end(.return_);
     try b.finish(queue, key, n);
+    return key;
+}
+
+/// The function that a pointer to a closure without captures calls: it makes the closure and calls it.
+/// The pointer's type, one argument more than the closure has, makes its key.
+pub fn pointed(queue: anytype, closure: T, pointer: T) !T {
+    const ts = queue.ts;
+    if (ts.tag(closure) != .closure or ts.tag(pointer) != .fn_ptr) return error.InvalidClosurePointer;
+    if ((try queue.layout.captures(closure)).len != 0) return error.InvalidClosurePointer;
+    const c = ts.get(closure).closure;
+    const args = ts.items(c.args);
+    const extended = try queue.scratch.alloc(ty.Arg, args.len + 1);
+    @memcpy(extended[0..args.len], args);
+    extended[args.len] = .of(.ty, pointer);
+    const key = try ts.make(.{ .fn_def = .{ .def = c.def, .args = try ts.list(extended) } });
+    if (queue.closures.items.contains(key)) return key;
+    const sig = ts.get(ts.get(pointer).fn_ptr.sig).sig;
+    if (sig.flags.variadic or sig.abi != .empty) return error.InvalidClosurePointer;
+    const types = ts.items(sig.tys);
+    const n: u32 = @intCast(types.len - 1);
+    var b = try start(queue, key);
+    const out = try b.local(types[n].term());
+    for (types[0..n]) |t| _ = try b.local(t.term());
+    const self = try b.local(closure);
+    try b.statements.append(b.a, .{ .assign = .{ .place = .of(self), .value = .{ .aggregate = .{ .kind = .{ .closure = .{ .def = c.def, .args = c.args } }, .fields = .{} } } } });
+    const kind = (try queue.q.callable(c.def)).kind;
+    try b.operands.append(b.a, .{ .move = .of(if (kind == .fn_once) self else borrow: {
+        const mutable = kind == .fn_mut;
+        const l = try b.local(try ts.make(.{ .ref = .{ .ty = closure, .mutability = if (mutable) .mut else .not, .region = .re_erased } }));
+        try b.statements.append(b.a, .{ .assign = .{ .place = .of(l), .value = .{ .ref = .{ .region = .erased, .kind = if (mutable) .mutable else .shared, .place = .of(self) } } } });
+        break :borrow l;
+    }) });
+    for (0..n) |i| try b.operands.append(b.a, .{ .move = .of(@fromBackingInt(@intCast(i + 1))) });
+    const target = try ts.make(.{ .fn_def = .{ .def = c.def, .args = c.args } });
+    const diverges = types[n].term() == T.never;
+    try b.end(.{ .call = .{ .callee = .{ .constant = .{ .ty = target, .value = .zero_sized } }, .args = .{ .start = 0, .len = n + 1 }, .dest = .of(out), .target = if (diverges) null else @fromBackingInt(1), .unwind = .unreachable_ } });
+    if (!diverges) try b.end(.return_);
+    try b.finishAs(queue, key, n, sig.flags);
     return key;
 }
 

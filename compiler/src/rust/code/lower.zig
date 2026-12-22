@@ -26,7 +26,8 @@ pub const Integer = struct {
     bits: u8,
     signed: bool = false,
 
-    pub fn of(ts: ty.Types, t: ty.Ty) !Integer {
+    pub fn of(ts: ty.Types, whole: ty.Ty) !Integer {
+        const t = ts.bare(whole);
         if (ts.tag(t) != .prim) return error.GapNonScalar;
         const p = ts.get(t).prim;
         const signed = switch (p) {
@@ -356,7 +357,8 @@ pub const Context = struct {
             .ref, .raw_ref => return error.GapAddress,
             .thread_local => return error.GapThreadLocal,
             .discriminant => |src| try t.narrow(b, try enums.discriminant(c, src)),
-            inline .size_of, .align_of => |item, kind| blk: {
+            inline .size_of, .align_of => |whole, kind| blk: {
+                const item = c.ts.bare(whole);
                 const l: layout.Layout = if (item == ty.Ty.unit) .{} else switch (c.ts.get(item)) {
                     .prim => |prim| layout.primitive(prim),
                     .fn_def => .{},

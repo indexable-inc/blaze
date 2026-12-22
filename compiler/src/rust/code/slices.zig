@@ -13,7 +13,8 @@ const C = lower.Context;
 const Slot = places.Slot;
 
 /// What a pointer carries beside its address.
-pub fn meta(ts: ty.Types, table: ?*const records.Table, t: ty.Ty) !@import("../layout/mod.zig").Metadata {
+pub fn meta(ts: ty.Types, table: ?*const records.Table, whole: ty.Ty) !@import("../layout/mod.zig").Metadata {
+    const t = ts.bare(whole);
     const p = switch (ts.get(t)) {
         inline .ptr, .ref => |r| r.ty,
         else => return .none,
@@ -42,29 +43,31 @@ pub fn fat(ts: ty.Types, table: ?*const records.Table, t: ty.Ty) bool {
     return m == .length or m == .vtable;
 }
 
-pub fn source(c: *C, op: g.Operand) !Slot {
-    const p = switch (op) {
-        .copy, .move => |p| p,
-        .constant => return error.GapSliceConstant,
-    };
-    const slot = try c.slot(p);
-    if (!fat(c.ts, c.records, slot.t)) return error.ExpectedSlicePointer;
-    return slot;
+/// Both words of a wide pointer.
+pub fn pair(c: *C, op: g.Operand) !lower.Pair {
+    switch (op) {
+        .copy, .move => |p| {
+            const s = try c.slot(p);
+            if (fat(c.ts, c.records, s.t)) return s.readPair(c);
+        },
+        .constant => |k| if (fat(c.ts, c.records, k.ty)) return lower.constants.literalSlice(c, k),
+    }
+    return error.ExpectedSlicePointer;
 }
 
 pub fn metadata(c: *C, op: g.Operand) !V {
-    if (op == .constant) return (try lower.constants.literalSlice(c, op.constant)).hi;
-    const src = try source(c, op);
-    if (try meta(c.ts, c.records, src.t) == .vtable) return error.GapDynMetadata;
-    return (try src.readPair(c)).hi;
+    if (try meta(c.ts, c.records, try c.operandType(op)) == .vtable) return error.GapDynMetadata;
+    return (try pair(c, op)).hi;
 }
 
 /// A pointer cast moves the word beside the address, so it must mean the same on both sides.
-fn keeps(ts: ty.Types, table: ?*const records.Table, from: ty.Ty, to: ty.Ty) !void {
+fn keeps(ts: ty.Types, table: ?*const records.Table, vtables: ?*const virtual.Registry, from: ty.Ty, to: ty.Ty) !void {
     const a = try records.tail(ts, table, from);
     const b = try records.tail(ts, table, to);
+    if (a == b or (ts.tag(a) != .dynamic and ts.tag(b) != .dynamic)) return;
+    if (ts.tag(a) != ts.tag(b)) return error.PointerTypeMismatch;
     // Another list of traits can have another table.
-    if ((ts.tag(a) == .dynamic or ts.tag(b) == .dynamic) and a != b) return error.GapDynCast;
+    if (!try (vtables orelse return error.GapVtable).covers(ts, a, b)) return error.GapDynCast;
 }
 
 const Slice = struct { data: V, len: V };
@@ -73,21 +76,15 @@ pub fn assign(c: *C, dest: Slot, r: g.Rvalue) !void {
     const pointee = try places.pointee(c.ts, dest.t);
     const parts: Slice = switch (r) {
         .use => |op| blk: {
-            if (op == .constant) {
-                if (op.constant.ty != dest.t) return error.PointerTypeMismatch;
-                const pair = try lower.constants.literalSlice(c, op.constant);
-                break :blk .{ .data = pair.lo, .len = pair.hi };
-            }
-            const src = try source(c, op);
-            if (src.t != dest.t) return error.PointerTypeMismatch;
-            const pair = try src.readPair(c);
-            break :blk .{ .data = pair.lo, .len = pair.hi };
+            if (try c.operandType(op) != dest.t) return error.PointerTypeMismatch;
+            const words = try pair(c, op);
+            break :blk .{ .data = words.lo, .len = words.hi };
         },
         .cast => |x| blk: {
             const src = try c.operandType(x.value);
             const from = try places.pointee(c.ts, src);
             const ends: records.Unsized = if (x.kind == .unsize) try records.unsized(c.ts, c.records, from, pointee) else undefined;
-            if (x.kind == .unsize and c.ts.tag(ends.to) == .dynamic) {
+            if (x.kind == .unsize and c.ts.tag(ends.to) == .dynamic and c.ts.tag(ends.from) != .dynamic) {
                 const t = try virtual.table(c.vtables, ends.from, ends.to);
                 const ptr = try b.strPtr(t.offset, virtual.bytes(t));
                 break :blk .{ .data = try c.operand(x.value), .len = try b.reinterpret(ptr, .u64) };
@@ -98,11 +95,10 @@ pub fn assign(c: *C, dest: Slot, r: g.Rvalue) !void {
                 if (arr.elem != c.ts.get(ends.to).slice.elem) return error.PointerTypeMismatch;
                 break :blk .{ .data = try c.operand(x.value), .len = try b.constU64(try arrays.length(c.ts, arr.len)) };
             }
-            if (x.kind == .ptr_to_ptr and (beside == .length or beside == .vtable)) {
-                try keeps(c.ts, c.records, from, pointee);
-                const s = try source(c, x.value);
-                const pair = try s.readPair(c);
-                break :blk .{ .data = pair.lo, .len = pair.hi };
+            if (beside == .length or beside == .vtable) {
+                try keeps(c.ts, c.records, c.vtables, from, pointee);
+                const words = try pair(c, x.value);
+                break :blk .{ .data = words.lo, .len = words.hi };
             }
             return error.GapSliceCast;
         },
@@ -128,17 +124,20 @@ pub fn assign(c: *C, dest: Slot, r: g.Rvalue) !void {
 const eval = @import("eval.zig");
 pub fn evalCast(self: *eval.Frame, dst: eval.Slot, c: @FieldType(g.Rvalue, "cast")) !void {
     const src = try self.pointerOperand(c.value);
-    const ptr = try self.mem.readPointer(src.address, 8);
+    const ptr = try self.mem.readPointer(src.address, src.by(8));
     var len: ?u64 = null;
     if (c.kind == .unsize) {
         const ends = try records.unsized(self.ts, self.table, try self.pointee(src.t), try self.pointee(dst.t));
         const from = ends.from;
         const to = ends.to;
         if (self.ts.tag(to) == .dynamic) {
-            const vtable = try self.vtables.metadata(self, from, to);
+            const vtable = if (self.ts.tag(from) == .dynamic) held: {
+                try keeps(self.ts, self.table, self.vtables.registry, from, to);
+                break :held try self.mem.readPointer(try self.mem.offset(src.address, 8), 8);
+            } else try self.vtables.metadata(self, from, to);
             try self.consume(c.value, src);
-            try self.mem.writePointer(dst.address, 8, ptr);
-            return self.mem.writePointer(try self.mem.offset(dst.address, 8), 8, vtable);
+            try self.mem.writePointer(dst.address, dst.by(8), ptr);
+            return self.mem.writePointer(try self.mem.offset(dst.address, 8), dst.by(8), vtable);
         }
         if (self.ts.tag(from) != .array or self.ts.tag(to) != .slice) return error.GapSliceCast;
         const arr = try self.array(from);
@@ -146,24 +145,24 @@ pub fn evalCast(self: *eval.Frame, dst: eval.Slot, c: @FieldType(g.Rvalue, "cast
         len = arr.len;
     } else if (fat(self.ts, self.table, dst.t)) {
         if (!fat(self.ts, self.table, src.t)) return error.InvalidSlice;
-        try keeps(self.ts, self.table, try self.pointee(src.t), try self.pointee(dst.t));
+        try keeps(self.ts, self.table, self.vtables.registry, try self.pointee(src.t), try self.pointee(dst.t));
         if (try meta(self.ts, self.table, dst.t) == .vtable) {
-            const vtable = try self.mem.readPointer(try self.mem.offset(src.address, 8), 8);
+            const vtable = try self.mem.readPointer(try self.mem.offset(src.address, 8), src.by(8));
             try self.consume(c.value, src);
-            try self.mem.writePointer(dst.address, 8, ptr);
-            return self.mem.writePointer(try self.mem.offset(dst.address, 8), 8, vtable);
+            try self.mem.writePointer(dst.address, dst.by(8), ptr);
+            return self.mem.writePointer(try self.mem.offset(dst.address, 8), dst.by(8), vtable);
         }
-        len = @intCast(try self.mem.read(try self.mem.offset(src.address, 8), 8, 8));
+        len = @intCast(try self.mem.read(try self.mem.offset(src.address, 8), 8, src.by(8)));
     }
     try self.consume(c.value, src);
-    try self.mem.writePointer(dst.address, 8, ptr);
-    if (len) |n| try self.mem.write(try self.mem.offset(dst.address, 8), 8, 8, n);
+    try self.mem.writePointer(dst.address, dst.by(8), ptr);
+    if (len) |n| try self.mem.write(try self.mem.offset(dst.address, 8), 8, dst.by(8), n);
 }
 pub fn evalLen(self: *eval.Frame, op: g.Operand) !u128 {
     const src = try self.pointerOperand(op);
     if (!fat(self.ts, self.table, src.t)) return error.GapPointerMetadata;
     if (try meta(self.ts, self.table, src.t) == .vtable) return error.GapDynMetadata;
-    const len = try self.mem.read(try self.mem.offset(src.address, 8), 8, 8);
+    const len = try self.mem.read(try self.mem.offset(src.address, 8), 8, src.by(8));
     try self.consume(op, src);
     return len;
 }
@@ -173,12 +172,12 @@ pub fn evalRaw(self: *eval.Frame, dst: eval.Slot, ag: @FieldType(g.Rvalue, "aggr
     const args = try lower.range(g.Operand, self.body.operands, ag.fields);
     const src = try self.pointerOperand(args[0]);
     if (self.ts.tag(src.t) != .ptr or fat(self.ts, self.table, src.t)) return error.InvalidRawPointer;
-    const data = try self.mem.readPointer(src.address, 8);
+    const data = try self.mem.readPointer(src.address, src.by(8));
     try self.consume(args[0], src);
     const len = try self.operand(args[1]);
     if (len.t != ty.Ty.prim(.usize)) return error.InvalidRawPointer;
-    try self.mem.writePointer(dst.address, 8, data);
-    try self.mem.write(try self.mem.offset(dst.address, 8), 8, 8, len.bits);
+    try self.mem.writePointer(dst.address, dst.by(8), data);
+    try self.mem.write(try self.mem.offset(dst.address, 8), 8, dst.by(8), len.bits);
 }
 test "rust.code array unsizing, slice metadata and indexed subslices" {
     const native = @import("native_test.zig");

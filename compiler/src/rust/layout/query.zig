@@ -89,7 +89,7 @@ pub fn Cache(comptime Q: type) type {
                     }
                     return layout.record(self.arena, fields, .{});
                 },
-                .adt => |a| return self.adtLayout(try self.items.adt(a.def), a.args),
+                .adt => |a| return self.adtLayout(a.def, a.args),
                 .closure, .coroutine_closure => {
                     const captured = try self.captures(t);
                     const fields = try self.arena.alloc(Layout, captured.len);
@@ -110,7 +110,8 @@ pub fn Cache(comptime Q: type) type {
             }
         }
 
-        fn adtLayout(self: *Self, def: *const Adt, args: ty.List) anyerror!Layout {
+        fn adtLayout(self: *Self, id: Def, args: ty.List) anyerror!Layout {
+            const def = try self.items.adt(id);
             const repr = def.repr;
             if (repr.scalable) return error.GapScalableVector;
             if (def.kind != .enum_ and def.variants.len != 1) return error.InvalidVariantCount;
@@ -124,7 +125,7 @@ pub fn Cache(comptime Q: type) type {
             if (def.kind == .enum_) return self.enumLayout(def, args);
             const fields = try self.fieldLayouts(def.variants[0].fields, args);
             if (def.kind == .union_) return layout.unionLayout(fields, repr);
-            var result = try layout.record(self.arena, fields, repr);
+            var result = try (if (fields.len > 1 and try self.items.unsizedTail(id)) layout.unsizable(self.arena, fields, repr) else layout.record(self.arena, fields, repr));
             if (def.flags.unsafe_cell) result.niche = .{};
             return result;
         }
@@ -301,7 +302,7 @@ pub fn Cache(comptime Q: type) type {
             const out = try self.arena.alloc(ty.Ty, list.len);
             for (list, out) |capture, *slot| {
                 if (capture.sort != .ty) return error.InvalidCaptureType;
-                slot.* = try @import("../types/fold.zig").erase(self.types, try self.normal(capture.term()));
+                slot.* = try @import("../types/fold.zig").eraseAll(self.types, try self.normal(capture.term()));
             }
             return out;
         }
@@ -339,6 +340,9 @@ test "rust.layout generic substitution, recursive pointers and rejected cycles" 
         }
         fn adt(self: *const @This(), _: Def) !*const Adt {
             return &self.definition;
+        }
+        fn unsizedTail(_: *const @This(), _: Def) !bool {
+            return false;
         }
         fn typeOf(self: *const @This(), id: Def) !ty.Ty {
             return self.fields[id.index];
@@ -452,6 +456,9 @@ test "rust.layout pattern types leave the values outside their ranges free" {
     var arena = std.heap.ArenaAllocator.init(t.allocator);
     defer arena.deinit();
     const Database = struct {
+        fn unsizedTail(_: *const @This(), _: Def) !bool {
+            return false;
+        }
         fn callable(_: *const @This(), _: Def) !items_api.Callable {
             return error.NotCallable;
         }

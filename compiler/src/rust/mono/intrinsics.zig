@@ -8,6 +8,7 @@ const ids = @import("../ids.zig");
 const code = @import("../code/lower.zig");
 const layouts = @import("../layout/mod.zig");
 const types = @import("../types/mod.zig");
+const fold = types.fold;
 const g = @import("../flow/graph.zig");
 const T = ty.Term;
 const Def = ids.Def;
@@ -32,7 +33,12 @@ pub const Rule = union(enum) {
     transmute,
     use,
     skip,
-    inhabited,
+    /// Panics when the type cannot hold the value: no value at all, or a filled one.
+    valid: enum { inhabited, zero, one },
+    type_id,
+    type_name,
+    /// The caller promises that the integer can hold the value.
+    float_to_int,
     discriminant,
     metadata,
     raw_ptr,
@@ -45,6 +51,7 @@ pub const Rule = union(enum) {
     abort,
     caller_location,
     distance,
+    raw_equal,
     /// An enum of one signed byte: -1, 0 or 1.
     three_way,
     volatile_load,
@@ -105,7 +112,18 @@ const rules = std.StaticStringMap(Rule).initComptime(.{
     .{ "black_box", .use },
     .{ "forget", .skip },
     .{ "cold_path", .skip },
-    .{ "assert_inhabited", .inhabited },
+    .{ "assert_inhabited", Rule{ .valid = .inhabited } },
+    .{ "assert_zero_valid", Rule{ .valid = .zero } },
+    .{ "assert_mem_uninitialized_valid", Rule{ .valid = .one } },
+    .{ "type_id", .type_id },
+    .{ "type_name", .type_name },
+    .{ "float_to_int_unchecked", .float_to_int },
+    // Exact IEEE results are among those that the algebraic ones allow.
+    .{ "fadd_algebraic", Rule{ .binary = .add } },
+    .{ "fsub_algebraic", Rule{ .binary = .sub } },
+    .{ "fmul_algebraic", Rule{ .binary = .mul } },
+    .{ "fdiv_algebraic", Rule{ .binary = .div } },
+    .{ "frem_algebraic", Rule{ .binary = .rem } },
     .{ "discriminant_value", .discriminant },
     .{ "ptr_metadata", .metadata },
     .{ "aggregate_raw_ptr", .raw_ptr },
@@ -119,6 +137,7 @@ const rules = std.StaticStringMap(Rule).initComptime(.{
     .{ "caller_location", .caller_location },
     .{ "ptr_offset_from", .distance },
     .{ "ptr_offset_from_unsigned", .distance },
+    .{ "raw_eq", .raw_equal },
     .{ "volatile_load", .volatile_load },
     .{ "volatile_store", .volatile_store },
     .{ "unaligned_volatile_load", .unaligned_volatile_load },
@@ -215,6 +234,7 @@ pub fn machine(queue: anytype, rule: Rule, key: T) !?machine_ops.Binding {
         .vector => |v| return if (try vectors.native(queue, v, key)) |op| .{ .vector = op } else null,
         .caller_location => .caller_location,
         .distance => .pointer_distance,
+        .raw_equal => .raw_equal,
         .volatile_load => .volatile_load,
         .volatile_store => .volatile_store,
         .unaligned_volatile_load => .unaligned_volatile_load,
@@ -270,6 +290,12 @@ fn number(ts: ty.Types, t: T, n: u64) !g.Rvalue {
     return .{ .use = .{ .constant = .{ .ty = t, .value = .{ .term = term } } } };
 }
 
+fn typeName(queue: anytype, t: T) ![]const u8 {
+    var text: std.Io.Writer.Allocating = .init(queue.scratch);
+    types.show.writePaths(&text.writer, queue.ts, queue.q, t) catch return error.OutOfMemory;
+    return text.written();
+}
+
 const Call = @FieldType(g.Terminator, "call");
 
 /// Edits one lowered instance. Its columns are copied on the first intrinsic,
@@ -279,6 +305,8 @@ pub const Rewrite = struct {
     ts: ty.Types,
     b: *g.Body,
     blocks: []g.BlockInfo,
+    /// Of the instance, in the chain of calls that asked for it.
+    depth: u32,
     started: bool = false,
     locals: std.ArrayList(g.LocalInfo) = .empty,
     statements: std.ArrayList(g.Statement) = .empty,
@@ -366,17 +394,17 @@ pub const Rewrite = struct {
         if (rule == .select_eval) return r.select(queue, block, c, args);
         const dest = try r.placeType(c.dest);
         const arity: usize = switch (rule) {
-            .unreachable_, .abort, .select_eval, .symbol, .caller_location, .distance, .volatile_load, .volatile_store, .unaligned_volatile_load, .unaligned_volatile_store, .transfer, .atomic => return error.InvalidIntrinsic,
+            .unreachable_, .abort, .select_eval, .symbol, .caller_location, .distance, .raw_equal, .volatile_load, .volatile_store, .unaligned_volatile_load, .unaligned_volatile_store, .transfer, .atomic => return error.InvalidIntrinsic,
             inline .bits, .vector => |op| op.arity(),
-            .fact, .check, .inhabited => 0,
+            .fact, .check, .valid, .type_id, .type_name => 0,
             .skip => args.len,
-            .read, .transmute, .use, .value_fact, .discriminant, .metadata, .assume => 1,
+            .read, .transmute, .use, .value_fact, .discriminant, .metadata, .assume, .float_to_int => 1,
             .binary, .unchecked, .checked, .write, .raw_ptr, .element, .swap, .three_way => 2,
             .copy => 3,
         };
         if (args.len != arity) return error.CallArity;
         const value: ?g.Rvalue = switch (rule) {
-            .unreachable_, .abort, .select_eval, .symbol, .caller_location, .distance, .volatile_load, .volatile_store, .unaligned_volatile_load, .unaligned_volatile_store, .transfer, .atomic => unreachable,
+            .unreachable_, .abort, .select_eval, .symbol, .caller_location, .distance, .raw_equal, .volatile_load, .volatile_store, .unaligned_volatile_load, .unaligned_volatile_store, .transfer, .atomic => unreachable,
             .vector => |op| {
                 try vectors.lower(r, queue, block, op, args, c.dest, dest);
                 return r.jump(block, c);
@@ -407,10 +435,30 @@ pub const Rewrite = struct {
                 return r.jump(block, c);
             },
             .skip => null,
-            .inhabited => blk: {
-                if ((try queue.layout.get(generics[0].term())).uninhabited) return error.GapInvalidValuePanic;
-                break :blk null;
+            .valid => |need| {
+                const t = generics[0].term();
+                const inhabited = !(try queue.layout.get(t)).uninhabited;
+                const ok = inhabited and (need == .inhabited or try @import("../layout/initial.zig").allows(&queue.layout, t, if (need == .zero) .zero else .one));
+                if (ok) return r.jump(block, c);
+                const name = try typeName(queue, t);
+                const text = try if (!inhabited)
+                    std.fmt.allocPrint(r.a, "attempted to instantiate uninhabited type `{s}`", .{name})
+                else if (need == .zero)
+                    std.fmt.allocPrint(r.a, "attempted to zero-initialize type `{s}`, which is invalid", .{name})
+                else
+                    std.fmt.allocPrint(r.a, "attempted to leave type `{s}` uninitialized, which is invalid", .{name});
+                return r.panic(queue, block, c, text);
             },
+            .type_id => blk: {
+                const t = try fold.eraseFree(r.ts, generics[0].term());
+                // Two types that differ only in their impls would pass a downcast.
+                if (try @import("../types/witness.zig").represent(r.ts, t) != t) return error.GapWitnessObject;
+                const wide: T = .prim(.u128);
+                const n = try constant(r.ts, wide, try types.digest.of(r.a, r.ts, queue.q, t));
+                break :blk try r.transmute(queue, .{ .constant = .{ .ty = wide, .value = .{ .term = n } } }, dest);
+            },
+            .type_name => .{ .use = try queue.string(try typeName(queue, generics[0].term()), dest) },
+            .float_to_int => .{ .cast = .{ .kind = .float_to_int, .value = args[0], .ty = dest } },
             .discriminant => blk: {
                 const place = try r.extend(try r.home(block, args[0]), &.{.deref});
                 const t = try r.placeType(place);
@@ -491,6 +539,17 @@ pub const Rewrite = struct {
             else => return null,
         };
         return (try queue.layout.get(pointee)).metadata;
+    }
+
+    fn panic(r: *Rewrite, queue: anytype, block: *g.BlockInfo, c: Call, text: []const u8) !void {
+        const hook = queue.q.lang(.panic_nounwind) orelse return error.GapPanicRuntime;
+        const key = try r.ts.make(.{ .fn_def = .{ .def = hook, .args = T.no_args } });
+        if (queue.program == null) try queue.demand(key, r.depth + 1);
+        const message = try r.ts.make(.{ .ref = .{ .ty = .prim(.str), .mutability = .not, .region = .re_erased } });
+        const first: u32 = @intCast(r.operands.items.len);
+        try r.operands.append(r.a, try queue.string(text, message));
+        const never = try r.temporary(block, T.never, null);
+        block.terminator = .{ .call = .{ .callee = .{ .constant = .{ .ty = key, .value = .zero_sized } }, .args = .{ .start = first, .len = 1 }, .dest = never, .target = null, .unwind = c.unwind } };
     }
 
     fn jump(_: *Rewrite, block: *g.BlockInfo, c: Call) !void {

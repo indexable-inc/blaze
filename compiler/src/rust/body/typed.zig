@@ -44,7 +44,7 @@ pub const CaptureMode = union(enum) { by_value, by_ref: enum { shared, unique_im
 pub const Capture = struct {
     local: hir.Local,
     /// Fields and derefs from the local to the captured place.
-    path: []const union(enum) { deref, field: struct { index: u32, variant: u32 } },
+    path: []const union(enum) { deref, field: struct { index: u32, variant: u32, ty: ty.Ty } },
     ty: ty.Ty,
     mode: CaptureMode,
 };
@@ -122,7 +122,9 @@ pub const Typed = struct {
     /// The body is unusable for later stages when any is present.
     faults: []const Fault,
 
-    pub const Annotation = struct { ty: ty.Ty, on: union(enum) { pat: hir.Pat, expr: hir.Expr } };
+    /// `args` has the arguments that the item of a path is given, first to last. They can end early.
+    /// `owner` has the type that a path names before the member of an inherent impl.
+    pub const Annotation = struct { ty: ty.Term, on: union(enum) { pat: hir.Pat, expr: hir.Expr, args: hir.Expr, owner: hir.Expr } };
 };
 
 /// `a` and `b` can mention inference variables: read them only while the body's interner lives.

@@ -74,7 +74,7 @@ test "every x86-64 encoder is decoded with the registers that it was given" {
     inline for (@typeInfo(x86_enc).@"struct".decl_names) |name| {
         const F = @TypeOf(@field(x86_enc, name));
         if (@typeInfo(F) != .@"fn") continue;
-        // Labels are bookkeeping; SFI code is not checked on x86-64.
+        // Labels are bookkeeping; the SFI encoders write two instructions, which the sweeps read.
         if (comptime named(name, .{ "forward", "bind" }) or starts(name, .{"sfi"})) continue;
         const params = @typeInfo(F).@"fn".param_types;
         const registers: [4][3]Reg = .{ .{ .rbx, .rsi, .r9 }, .{ .r8, .rdi, .r12 }, .{ .r13, .r12, .rbx }, .{ .rdi, .r13, .rsi } };
@@ -171,100 +171,246 @@ test "every aarch64 encoder is decoded with the registers that it was given" {
     try testing.expect(tried > 400);
 }
 
-/// One function around one operation, on memory and values that nothing folds.
-fn around(a: std.mem.Allocator, op: ssa.Op, vector: ?ssa.VectorOp, ty: ssa.IrType) !?ssa.Module {
-    var m = ssa.Module{};
-    errdefer m.deinit(a);
-    var b = try ssa.SsaBuilder.init(a, "one", &.{ .u64, .u64, .u64, ty, ty }, .u64);
-    defer b.deinit();
-    b.switchToBlock(try b.createBlock());
-    try b.sealBlock(0);
-    const p = [3]u32{ try b.param(0), try b.param(1), try b.param(2) };
-    const x = try b.param(3);
-    const y = try b.param(4);
+/// What one operand of the operation is instead of a parameter.
+const Operand = union(enum) { param, constant: u64, result: ssa.Op };
+const Inputs = struct {
+    a: std.mem.Allocator,
+    b: *ssa.SsaBuilder,
+    m: *ssa.Module,
+    ty: ssa.IrType,
+    params: [5]u32 = undefined,
+    at: usize = 0,
+    operand: Operand = .param,
+    /// The operands that the operation asked for, one bit each.
+    used: u8 = 0,
+
+    fn param(in: *Inputs, k: usize) anyerror!u32 {
+        in.used |= @as(u8, 1) << @intCast(k);
+        if (k != in.at) return in.params[k];
+        return switch (in.operand) {
+            .param => in.params[k],
+            .constant => |v| if (k < 3) in.b.constU64(v) else in.b.constTyped(in.ty, switch (in.ty) {
+                .u8 => @as(u8, @truncate(v)),
+                .u16 => @as(u16, @truncate(v)),
+                .u32, .f32 => @as(u32, @truncate(v)),
+                else => v,
+            }),
+            .result => |op| blk: {
+                var from = Inputs{ .a = in.a, .b = in.b, .m = in.m, .ty = in.ty, .params = in.params };
+                break :blk (try apply(&from, op)) orelse return error.NoSuchOperation;
+            },
+        };
+    }
+    fn p(in: *Inputs, k: usize) anyerror!u32 {
+        return in.param(k);
+    }
+    fn x(in: *Inputs) !u32 {
+        return in.param(3);
+    }
+    fn y(in: *Inputs) !u32 {
+        return in.param(4);
+    }
+};
+
+fn apply(in: *Inputs, op: ssa.Op) anyerror!?u32 {
+    const a = in.a;
+    const b = in.b;
+    const m = in.m;
+    const ty = in.ty;
     const width: u32 = if (ty == .f32) 4 else 8;
-    const v: u32 = if (vector) |lanes| blk: {
-        const second = if (lanes == .shrn) try b.constU64(4) else if (lanes.binary()) p[1] else ssa.NONE;
-        const to = if (lanes.vectorResult()) p[2] else ssa.NONE;
-        const out = try b.vector(lanes, p[0], second, to);
-        break :blk if (lanes.resultType() == .void) p[0] else out;
-    } else switch (op) {
-        // Tested by name elsewhere in this file or part of every function here.
-        .param, .ret, .block, .const_u64, .nop, .copy, .phi, .jump, .branch, .trap => return null,
-        // Confined memory has no meaning outside SFI.
-        .sfi_load8, .sfi_store8, .sfi_load64, .sfi_store64 => return null,
-        // Linked symbols: the module below has none.
-        .str_ptr, .extern_addr, .global_addr => return null,
-        .add, .sub, .mul, .udiv, .sdiv, .urem, .bit_and, .bit_or, .bit_xor, .shl, .lsr, .asr, .umulh, .adds_c, .subs_b, .cmp_eq, .cmp_ne, .cmp_lt, .cmp_le, .cmp_ult, .cmp_ule => if (ty != .u64) return null else try b.binop(op, ty, x, y),
-        .fadd, .fsub, .fmul, .fdiv => if (!ty.isFloat()) return null else try b.binop(op, ty, x, y),
-        .fcmp_eq, .fcmp_ne, .fcmp_lt, .fcmp_le => if (!ty.isFloat()) return null else try b.binop(op, .u64, x, y),
-        .fneg => if (!ty.isFloat()) return null else try b.fneg(x),
-        .fsqrt => if (!ty.isFloat()) return null else try b.fsqrt(x),
-        .float_resize => if (!ty.isFloat()) return null else try b.convertFloat(x, if (ty == .f32) .f64 else .f32, true),
-        .f64_to_u64, .f64_to_i64 => if (!ty.isFloat()) return null else try b.convertFloat(x, .u64, op == .f64_to_i64),
-        .u64_to_f64, .i64_to_f64 => if (!ty.isFloat()) return null else try b.convertFloat(p[0], ty, op == .i64_to_f64),
-        .reinterpret => if (ty != .f64) return null else try b.reinterpret(x, .u64),
-        .select => try b.select(ty, p[0], x, y),
+    return switch (op) {
+        // Part of every function here, or erased before code generation.
+        .param, .ret, .block, .const_u64, .nop, .copy, .trap => return null,
+        .phi, .jump, .branch => blk: {
+            if (op != .branch) return null;
+            const ways = [_]u32{ try b.createBlock(), try b.createBlock(), try b.createBlock() };
+            const values = [_]u32{ try in.x(), try in.y() };
+            try b.branch(try in.p(0), ways[0], ways[1]);
+            for (ways[0..2], values) |way, value| {
+                b.switchToBlock(way);
+                try b.writeVar(0, way, value);
+                try b.jump(ways[2]);
+            }
+            b.switchToBlock(ways[2]);
+            try b.sealBlock(ways[2]);
+            break :blk try b.readVar(0, ways[2]);
+        },
+        .sfi_load8 => try b.sfiLoad8(try in.p(0)),
+        .sfi_load64 => try b.sfiLoad64(try in.p(0)),
+        .sfi_store8, .sfi_store64 => blk: {
+            if (op == .sfi_store8) try b.sfiStore8(try in.p(0), try in.p(1)) else try b.sfiStore64(try in.p(0), try in.p(1));
+            break :blk try in.p(1);
+        },
+        .str_ptr => try b.strPtr(try m.addRodata(a, "text"), 4),
+        .extern_addr => try b.externAddr(try m.internExternSym(a, "symbol")),
+        .global_addr => try b.globalAddr(try m.addGlobal(a, "global", 8)),
+        .add, .sub, .mul, .udiv, .sdiv, .urem, .bit_and, .bit_or, .bit_xor, .shl, .lsr, .asr, .umulh, .adds_c, .subs_b, .cmp_eq, .cmp_ne, .cmp_lt, .cmp_le, .cmp_ult, .cmp_ule => if (ty != .u64) return null else try b.binop(op, ty, try in.x(), try in.y()),
+        .fadd, .fsub, .fmul, .fdiv => if (!ty.isFloat()) return null else try b.binop(op, ty, try in.x(), try in.y()),
+        .fcmp_eq, .fcmp_ne, .fcmp_lt, .fcmp_le => if (!ty.isFloat()) return null else try b.binop(op, .u64, try in.x(), try in.y()),
+        .fneg => if (!ty.isFloat()) return null else try b.fneg(try in.x()),
+        .fsqrt => if (!ty.isFloat()) return null else try b.fsqrt(try in.x()),
+        .float_resize => if (!ty.isFloat()) return null else try b.convertFloat(try in.x(), if (ty == .f32) .f64 else .f32, true),
+        .f64_to_u64, .f64_to_i64 => if (!ty.isFloat()) return null else try b.convertFloat(try in.x(), .u64, op == .f64_to_i64),
+        .u64_to_f64, .i64_to_f64 => if (!ty.isFloat()) return null else try b.convertFloat(try in.p(0), ty, op == .i64_to_f64),
+        .reinterpret => if (ty != .f64) return null else try b.reinterpret(try in.x(), .u64),
+        .select => try b.select(ty, try in.p(0), try in.x(), try in.y()),
         .stack_alloc => blk: {
             const slot = try b.stackAlloc(16, 16);
-            try b.store64(slot, p[0], 8);
+            try b.store64(slot, try in.p(0), 8);
             break :blk try b.load64(slot, 8);
         },
         .argument_area => try b.load64(try b.argumentArea(.incoming, 16), 8),
-        .load8 => try b.load8(p[0], 1),
-        .load16 => try b.load16(p[0], 2),
-        .load32 => try b.load32(p[0], 4),
-        .load64 => try b.load64(p[0], 8),
+        .load8 => try b.load8(try in.p(0), 1),
+        .load16 => try b.load16(try in.p(0), 2),
+        .load32 => try b.load32(try in.p(0), 4),
+        .load64 => try b.load64(try in.p(0), 8),
         .store8, .store16, .store32, .store64 => blk: {
             switch (op) {
-                .store8 => try b.store8(p[0], p[1], 1),
-                .store16 => try b.store16(p[0], p[1], 2),
-                .store32 => try b.store32(p[0], p[1], 4),
-                else => try b.store64(p[0], p[1], 8),
+                .store8 => try b.store8(try in.p(0), try in.p(1), 1),
+                .store16 => try b.store16(try in.p(0), try in.p(1), 2),
+                .store32 => try b.store32(try in.p(0), try in.p(1), 4),
+                else => try b.store64(try in.p(0), try in.p(1), 8),
             }
-            break :blk p[1];
+            break :blk try in.p(1);
         },
-        .gep => try b.load64(try b.gep(p[0], p[1], width), 0),
-        .call => try b.call(0, .u64, &.{ p[0], p[1], p[2], x, y }),
+        .gep => try b.load64(try b.gep(try in.p(0), try in.p(1), width), 0),
+        .call => try b.call(0, .u64, &.{ try in.p(0), try in.p(1), try in.p(2), try in.x(), try in.y() }),
         .fn_ptr => try b.fnPtr(0),
-        .call_indirect => try b.callIndirect(p[2], .u64, &p),
-        .syscall => try b.smulh(p[0], p[1]),
-        .memchr => try b.memchr(p[0], p[1], p[2]),
+        .call_indirect => try b.callIndirect(try in.p(2), .u64, &.{ try in.p(0), try in.p(1), try in.p(2) }),
+        .syscall => try b.smulh(try in.p(0), try in.p(1)),
+        .memchr => try b.memchr(try in.p(0), try in.p(1), try in.p(2)),
         .atomic_fence => blk: {
             try b.atomicFence();
-            break :blk p[0];
+            break :blk try in.p(0);
         },
-        .atomic_load => if (ty.isFloat()) return null else try b.atomicLoad(ty, p[0]),
+        .atomic_load => if (ty.isFloat()) return null else try b.atomicLoad(ty, try in.p(0)),
         .atomic_store => blk: {
             if (ty.isFloat()) return null;
-            try b.atomicStore(ty, p[0], x);
-            break :blk x;
+            try b.atomicStore(ty, try in.p(0), try in.x());
+            break :blk try in.x();
         },
-        .atomic_rmw_add => if (ty.isFloat()) return null else try b.atomicRmwAdd(ty, p[0], x),
-        .atomic_rmw_sub => if (ty.isFloat()) return null else try b.atomicRmwSub(ty, p[0], x),
-        .atomic_rmw_xchg => if (ty.isFloat()) return null else try b.atomicRmwXchg(ty, p[0], x),
-        .atomic_rmw_and => if (ty.isFloat()) return null else try b.atomicRmwAnd(ty, p[0], x),
-        .atomic_rmw_or => if (ty.isFloat()) return null else try b.atomicRmwOr(ty, p[0], x),
-        .atomic_rmw_xor => if (ty.isFloat()) return null else try b.atomicRmwXor(ty, p[0], x),
-        .atomic_cas => if (ty.isFloat()) return null else try b.atomicCas(ty, p[0], x, y),
+        .atomic_rmw_add => if (ty.isFloat()) return null else try b.atomicRmwAdd(ty, try in.p(0), try in.x()),
+        .atomic_rmw_sub => if (ty.isFloat()) return null else try b.atomicRmwSub(ty, try in.p(0), try in.x()),
+        .atomic_rmw_xchg => if (ty.isFloat()) return null else try b.atomicRmwXchg(ty, try in.p(0), try in.x()),
+        .atomic_rmw_and => if (ty.isFloat()) return null else try b.atomicRmwAnd(ty, try in.p(0), try in.x()),
+        .atomic_rmw_or => if (ty.isFloat()) return null else try b.atomicRmwOr(ty, try in.p(0), try in.x()),
+        .atomic_rmw_xor => if (ty.isFloat()) return null else try b.atomicRmwXor(ty, try in.p(0), try in.x()),
+        .atomic_cas => if (ty.isFloat()) return null else try b.atomicCas(ty, try in.p(0), try in.x(), try in.y()),
     };
+}
+
+/// One function around one operation, on memory and values that nothing folds.
+/// Null when the operation has no form for `ty`; `used` tells which operands it has.
+fn around(a: std.mem.Allocator, op: ssa.Op, vector: ?ssa.VectorOp, ty: ssa.IrType, at: usize, operand: Operand, used: *u8) !?ssa.Module {
+    var m = ssa.Module{};
+    var b = try ssa.SsaBuilder.init(a, "one", &.{ .u64, .u64, .u64, ty, ty }, .u64);
+    b.switchToBlock(try b.createBlock());
+    try b.sealBlock(0);
+    var in = Inputs{ .a = a, .b = &b, .m = &m, .ty = ty, .at = at, .operand = operand };
+    for (&in.params, 0..) |*v, k| v.* = try b.param(@intCast(k));
+    const v = if (vector) |lanes| blk: {
+        const second = if (lanes == .shrn) try b.constU64(4) else if (lanes.binary()) try in.p(1) else ssa.NONE;
+        const to = if (lanes.vectorResult()) try in.p(2) else ssa.NONE;
+        const out = try b.vector(lanes, try in.p(0), second, to);
+        break :blk if (lanes.resultType() == .void) in.params[0] else out;
+    } else try apply(&in, op) orelse return null;
+    used.* = in.used;
     const from = b.insts.items(.ty)[b.resolve(v)];
     try b.ret(if (from == .f64) try b.reinterpret(v, .u64) else if (from == .f32) try b.reinterpret(try b.convertFloat(v, .f64, true), .u64) else v);
     _ = try m.addFunction(a, try b.finish());
     return m;
 }
 
-/// Exchanges the inputs of each ordered lane instruction that the check sees, and the two
-/// addresses of an operation that has a shared one.
-fn Exchanger(comptime D: type) type {
+const types = [_]ssa.IrType{ .u8, .u16, .u32, .u64, .f32, .f64 };
+
+/// These have no x86-64 code to check.
+fn neonOnly(op: ssa.VectorOp) bool {
+    return @backingInt(op) < @backingInt(ssa.VectorOp.vload128);
+}
+
+/// Both sides of every bound of an immediate field, and the shapes that have a shorter form.
+const constants = [_]u64{ 0, 1, 2, 3, 8, 10, 63, 127, 128, 255, 256, 4095, 4096, 0x7ff8, 0x8000, 0xffff, 0x10000, 0xff000, 0x7fff_ffff, 0x8000_0000, 0xffff_ffff, 0x1_0000_0000, 0x1234_5678_9abc_def0, 0x3ff0_0000_0000_0000, 1 << 63, 0xffff_ffff_ffff_0000, 0xffff_ffff_8000_0000, 0xffff_ffff_ffff_fff8, 0xffff_ffff_ffff_ffff };
+
+/// Compiles in every mode of both targets. A target may refuse an operation; the checks may not.
+const Sweep = struct {
+    arena: std.heap.ArenaAllocator,
+    bad: usize = 0,
+    tried: usize = 0,
+
+    fn run(s: *Sweep, op: ssa.Op, vector: ?ssa.VectorOp, ty: ssa.IrType, at: usize, operand: Operand) !u8 {
+        _ = s.arena.reset(.retain_capacity);
+        const a = s.arena.allocator();
+        var used: u8 = 0;
+        const m = (around(a, op, vector, ty, at, operand, &used) catch |err| return if (err == error.NoSuchOperation) 0 else err) orelse return 0;
+        inline for (.{ arm.CodegenMode, x86.CodegenMode }) |Mode| for (std.enums.values(Mode)) |mode| {
+            // Confined memory has no meaning outside SFI.
+            if (!mode.isSfi() and (confined(op) or operand == .result and confined(operand.result))) continue;
+            s.tried += 1;
+            const answer = if (Mode == arm.CodegenMode) discard(arm.compileModule(a, &m, mode, .native())) else discard(x86.compileModule(a, &m, mode));
+            answer catch |err| {
+                if (mode.isSfi() and err != error.WrongAllocation and err != error.WrongPeephole) continue;
+                if (vector) |lanes| if (Mode == x86.CodegenMode and err == error.UnsupportedOp and neonOnly(lanes)) continue;
+                s.bad += 1;
+                std.debug.print("{s} of {t}, operand {d} {any}, {s} {t}: {t}\n", .{ if (vector) |lanes| @tagName(lanes) else @tagName(op), ty, at, operand, if (Mode == arm.CodegenMode) "aarch64" else "x86-64", mode, err });
+            };
+        };
+        return used;
+    }
+    fn confined(op: ssa.Op) bool {
+        return switch (op) {
+            .sfi_load8, .sfi_load64, .sfi_store8, .sfi_store64 => true,
+            else => false,
+        };
+    }
+    fn discard(result: anytype) !void {
+        _ = try result;
+    }
+
+    /// Each operation with `others` in the place of each operand in turn.
+    fn all(s: *Sweep, tys: []const ssa.IrType, others: []const Operand) !void {
+        for (std.enums.values(ssa.Op)) |op| for (tys) |ty| try s.operands(op, null, ty, others);
+        for (std.enums.values(ssa.VectorOp)) |op| try s.operands(.syscall, op, .u64, others);
+        try testing.expectEqual(0, s.bad);
+        try testing.expect(s.tried > 10_000);
+    }
+    fn operands(s: *Sweep, op: ssa.Op, vector: ?ssa.VectorOp, ty: ssa.IrType, others: []const Operand) !void {
+        const used = try s.run(op, vector, ty, 0, .param);
+        for (0..5) |at| if (used >> @intCast(at) & 1 == 1) for (others) |x| {
+            _ = try s.run(op, vector, ty, at, x);
+        };
+    }
+};
+
+test "every operation passes the allocation check with every kind of constant" {
+    var s = Sweep{ .arena = .init(testing.allocator) };
+    defer s.arena.deinit();
+    var others: [constants.len]Operand = undefined;
+    for (&others, constants) |*x, v| x.* = .{ .constant = v };
+    try s.all(&types, &others);
+}
+
+test "every operation passes the allocation check on the result of every other" {
+    var s = Sweep{ .arena = .init(testing.allocator) };
+    defer s.arena.deinit();
+    const ops = std.enums.values(ssa.Op);
+    var others: [ops.len]Operand = undefined;
+    for (&others, ops) |*x, op| x.* = .{ .result = op };
+    try s.all(&.{ .u64, .f64 }, &others);
+}
+
+/// Plants faults in what the check sees: each ordered lane instruction with its inputs exchanged,
+/// an operation with a shared address at the other of its two addresses, and each instruction unreadable, which shows that the check reads every one.
+fn Planter(comptime D: type) type {
     return struct {
         const Self = @This();
         const Isa = struct {
             isa: D.Decoder,
             at: u32 = std.math.maxInt(u32),
+            hide: bool = false,
             bases: ?[2]u8 = null,
             pub fn decode(self: @This(), pos: u32) ?Step {
                 var s = self.isa.decode(pos) orelse return null;
+                if (pos == self.at and self.hide) return null;
                 if (pos == self.at) std.mem.swap(u8, &s.a, &s.b);
                 if (self.bases) |p| if (std.mem.indexOfScalar(u8, &p, s.base)) |k| {
                     s.base = p[1 - k];
@@ -276,6 +422,7 @@ fn Exchanger(comptime D: type) type {
         a: std.mem.Allocator,
         refused: u32 = 0,
         missed: u32 = 0,
+        unread: u32 = 0,
 
         fn plant(self: *Self, in: check.Input, isa: Isa) void {
             var fault: check.Fault = .{};
@@ -288,6 +435,8 @@ fn Exchanger(comptime D: type) type {
             var private: u8 = check.NO;
             while (pos < in.end) {
                 const s = isa.decode(pos) orelse return;
+                var hidden: check.Fault = .{};
+                if (check.For(Isa).run(self.a, in, .{ .isa = isa, .at = pos, .hide = true }, &hidden)) |_| self.unread += 1 else |_| {}
                 if (s.shared) {
                     self.plant(in, .{ .isa = isa, .bases = .{ private, s.base } });
                 } else if (s.kind == .load and s.base != check.NO) private = s.base;
@@ -300,42 +449,42 @@ fn Exchanger(comptime D: type) type {
     };
 }
 
-test "every operation passes the allocation check on both ISAs" {
+test "the allocation check reads every instruction and the order of every lane operation" {
     var arena = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
     var bad: usize = 0;
-    var tried: usize = 0;
+    var used: u8 = 0;
     inline for (.{ arm_decode, x86_decode }, 0..) |decode, isa| {
-        for (std.enums.values(ssa.Op)) |op| for ([_]ssa.IrType{ .u8, .u16, .u32, .u64, .f32, .f64 }) |ty| {
-            var m = try around(a, op, null, ty) orelse continue;
-            tried += 1;
-            if (compile(a, &m, isa)) |_| {} else |err| {
-                bad += 1;
-                std.debug.print("{t} of {t}: {t}\n", .{ op, ty, err });
-            }
+        for (std.enums.values(ssa.Op)) |op| for (types) |ty| {
+            if (Sweep.confined(op)) continue;
+            const m = try around(a, op, null, ty, 0, .param, &used) orelse continue;
+            var planter = Planter(decode){ .a = a };
+            decode.witness = &planter.witness;
+            defer decode.witness = null;
+            // The sweeps above judge the answer.
+            compile(a, &m, isa) catch continue;
+            if (planter.unread == 0) continue;
+            bad += 1;
+            std.debug.print("{t} of {t}: {d} instructions unread\n", .{ op, ty, planter.unread });
         };
         for (std.enums.values(ssa.VectorOp)) |op| {
-            var m = (try around(a, .syscall, op, .u64)).?;
-            var exchanger = Exchanger(decode){ .a = a };
-            decode.witness = &exchanger.witness;
+            const m = (try around(a, .syscall, op, .u64, 0, .param, &used)).?;
+            var planter = Planter(decode){ .a = a };
+            decode.witness = &planter.witness;
             defer decode.witness = null;
-            tried += 1;
             compile(a, &m, isa) catch |err| {
-                // NEON-only forms have no x86-64 code to check.
-                if (err == error.UnsupportedOp and isa == 1 and @backingInt(op) < @backingInt(ssa.VectorOp.vload128)) continue;
+                if (err == error.UnsupportedOp and isa == 1 and neonOnly(op)) continue;
                 bad += 1;
                 std.debug.print("{t}: {t}\n", .{ op, err });
                 continue;
             };
-            if (op.ordered() and exchanger.refused == 0 or exchanger.missed != 0 and op.ordered()) {
-                bad += 1;
-                std.debug.print("{t}: exchanged inputs pass\n", .{op});
-            }
+            if (planter.unread == 0 and (!op.ordered() or planter.refused != 0 and planter.missed == 0)) continue;
+            bad += 1;
+            std.debug.print("{t}: {d} instructions unread, {d} exchanged inputs pass\n", .{ op, planter.unread, planter.missed });
         }
     }
     try testing.expectEqual(0, bad);
-    try testing.expect(tried > 200);
 }
 
 fn compile(a: std.mem.Allocator, m: *const ssa.Module, isa: usize) !void {

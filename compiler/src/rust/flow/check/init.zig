@@ -262,7 +262,6 @@ const Analysis = struct {
                 if (step == .deref and self.ts.tag(t) != .adt) return;
                 t = g.stepType(self.ts, t, step) catch return;
             }
-            if (!self.body.locals[@backingInt(local)].mutable and self.fault == null) self.fault = .{ .origin = self.origin, .code = .readonly };
             if (id) |field| if (self.moved(field) or self.partial(field)) self.clear(field);
             return;
         }

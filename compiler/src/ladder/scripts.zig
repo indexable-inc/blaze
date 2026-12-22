@@ -37,7 +37,7 @@ pub const Replay = struct {
             a: A,
             store: host.images.Store,
 
-            pub fn image(s: @This(), units: []const Unit, index: usize, id: [32]u8) !?host.Image {
+            pub fn image(s: @This(), units: []const Unit, index: usize, id: [32]u8, _: []const ?host.Output) !?host.Image {
                 if (!try names.hasFile(s.store.io, try s.store.program(s.a, id))) return null;
                 return try s.store.image(s.a, units, index, id);
             }
@@ -76,7 +76,7 @@ const Live = struct {
     waits: bool = false,
     compiled: usize = 0,
 
-    pub fn image(l: *Live, units: []const Unit, index: usize, id: [32]u8) !?host.Image {
+    pub fn image(l: *Live, units: []const Unit, index: usize, id: [32]u8, outputs: []const ?host.Output) !?host.Image {
         if (l.refusals.getPtr(id)) |r| {
             r.plans += @intFromBool(r.last != l.package);
             r.last = l.package;
@@ -92,7 +92,7 @@ const Live = struct {
                 entry.value_ptr.last = l.package;
             } else {
                 errdefer _ = l.wanted.swapRemove(id);
-                try l.builder.prepare(l.a, units, index, id);
+                try l.builder.prepare(l.a, units, index, id, outputs);
                 entry.value_ptr.* = .{ .script = try l.script(units[index]), .last = l.package };
             }
             l.waits = true;
