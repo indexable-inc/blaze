@@ -124,8 +124,8 @@ pub fn lowerWith(a: std.mem.Allocator, ts: ty.Types, body: *const graph.Body, op
                 }
                 if (targets.len == 0) try b.jump(fallback);
             },
-            .unwind_resume, .unwind_terminate => return error.GapUnwind,
-            .unreachable_ => try b.trap(),
+            .unwind_resume => return error.GapUnwind,
+            .unwind_terminate, .unreachable_ => try b.trap(),
             .drop => |d| try @import("dispatch.zig").emit(&c, d, opts),
             .call => |call| try calls.emit(&c, call, opts),
             .tail_call => return error.GapTailCall,

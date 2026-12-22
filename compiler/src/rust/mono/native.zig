@@ -308,7 +308,7 @@ test "rust.mono reachable function items share dense ids and ignore dead bodies"
         out = .{};
     }
     try single(arena.allocator(), mono.mutable_fixture, null, &out);
-    try std.testing.expectEqual(2, out.entry);
+    try std.testing.expectEqual(37, std.mem.readInt(i32, out.module.globals.items[out.module.globals.items.len - 4 ..][0..4], .little));
     out = .{};
     try single(arena.allocator(), mono.closure_fixture, null, &out);
     try std.testing.expectEqual(2, out.module.functions.items.len);
@@ -459,7 +459,6 @@ pub fn tests(self: anytype, root: anytype, workers: ?*work.WorkPool) !void {
     var b = try ssa.SsaBuilder.init(self.a, "", &.{}, .u64);
     defer b.deinit();
     b.switchToBlock(try b.createBlock());
-    try self.globals.initialize(&b);
     for (entries.items) |id| _ = try b.call(id, .void, &.{});
     try b.ret(try b.constU64(0));
     self.out.entry = try self.out.module.addFunction(self.a, try b.finish());

@@ -128,7 +128,10 @@ fn inside(table: *Table, gpa: std.mem.Allocator, cache: anytype, t: ty.Ty) !void
         inline .ref, .ptr => |p| {
             const tag = ts.tag(p.ty);
             if ((tag != .adt and tag != .tuple) or table.contains(t)) return;
-            const rec: Record = if (cache.get(t)) |info| .{ .fields = &.{}, .info = info, .c = false } else |err| try failed(err);
+            // A closure's environment has a record and no item to ask about its tail.
+            const sized = if (table.get(p.ty)) |known| known.fault == null and known.info.metadata == .none else false;
+            const found = if (sized) layout.pointer(ts.tag(t) == .ref, .none) else cache.get(t);
+            const rec: Record = if (found) |info| .{ .fields = &.{}, .info = info, .c = false } else |err| try failed(err);
             return table.put(gpa, t, rec);
         },
         .adt, .tuple => {

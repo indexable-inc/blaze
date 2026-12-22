@@ -34,6 +34,7 @@ pub const Rule = union(enum) {
     swap,
     assume,
     unreachable_,
+    abort,
     caller_location,
     /// Calls one of two functions with the first argument spread out.
     select_eval,
@@ -92,6 +93,7 @@ const rules = std.StaticStringMap(Rule).initComptime(.{
     .{ "typed_swap_nonoverlapping", .swap },
     .{ "assume", .assume },
     .{ "unreachable", .unreachable_ },
+    .{ "abort_immediate", .abort },
     .{ "const_eval_select", .select_eval },
     .{ "caller_location", .caller_location },
     .{ "compare_bytes", Rule{ .symbol = "memcmp" } },
@@ -227,10 +229,14 @@ pub const Rewrite = struct {
             block.terminator = .unreachable_;
             return;
         }
+        if (rule == .abort) {
+            block.terminator = .unwind_terminate;
+            return;
+        }
         if (rule == .select_eval) return r.select(queue, block, c, args);
         const dest = try r.placeType(c.dest);
         const arity: usize = switch (rule) {
-            .unreachable_, .select_eval, .symbol, .caller_location => return error.InvalidIntrinsic,
+            .unreachable_, .abort, .select_eval, .symbol, .caller_location => return error.InvalidIntrinsic,
             .bits => |op| op.arity(),
             .fact, .check, .inhabited => 0,
             .skip => args.len,
@@ -240,7 +246,7 @@ pub const Rewrite = struct {
         };
         if (args.len != arity) return error.CallArity;
         const value: ?g.Rvalue = switch (rule) {
-            .unreachable_, .select_eval, .symbol, .caller_location => unreachable,
+            .unreachable_, .abort, .select_eval, .symbol, .caller_location => unreachable,
             .bits => |op| try bits.lower(r, block, op, args, generics[0].term(), dest),
             .binary => |op| .{ .binary = .{ .op = op, .lhs = args[0], .rhs = args[1] } },
             .unchecked => |op| .{ .unchecked = .{ .op = op, .lhs = args[0], .rhs = args[1] } },

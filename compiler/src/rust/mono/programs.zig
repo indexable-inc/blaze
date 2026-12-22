@@ -41,6 +41,25 @@ pub const all = [_]Program{
     .{ .name = "checked", .body = "fn get(x: Option<u32>) -> i32 { match x { Some(v) => v as i32, None => 50 } } fn run() -> i32 { get(7u32.checked_add(8)) + get(u32::MAX.checked_add(1)) }" },
     .{ .name = "str_len", .body = "fn run() -> i32 { \"twelve bytes\".len() as i32 }" },
     .{ .name = "size_of", .body = "fn run() -> i32 { (size_of::<Option<Box<u8>>>() + size_of::<Result<u32, u8>>() * 2 + size_of::<Option<core::num::NonZeroI32>>() * 4 + size_of::<Option<core::time::Duration>>()) as i32 }" },
+    .{ .name = "caller", .body =
+    \\use core::panic::Location;
+    \\#[track_caller] fn line() -> &'static Location<'static> { Location::caller() }
+    \\#[track_caller] fn through() -> &'static Location<'static> { line() }
+    \\struct Unit;
+    \\impl Unit { #[track_caller] fn at(&self) -> &'static Location<'static> { Location::caller() } }
+    \\macro_rules! here { () => { line() } }
+    \\fn hash(l: &Location<'static>) -> u32 { l.line().wrapping_mul(31) ^ l.column() }
+    \\fn call(f: fn() -> &'static Location<'static>) -> u32 { hash(f()) }
+    \\fn run() -> i32 {
+    \\    let mut h = hash(line());
+    \\    h = h.wrapping_mul(7) ^ hash(/* é */ through());
+    \\    h = h.wrapping_mul(7) ^ hash(Unit
+    \\        .at());
+    \\    h = h.wrapping_mul(7) ^ hash(here!());
+    \\    h = h.wrapping_mul(7) ^ call(line);
+    \\    ((h ^ h >> 8 ^ h >> 16) & 255) as i32
+    \\}
+    },
     .{ .name = "bits", .body =
     \\macro_rules! mix { ($h:ident: $($t:ty),*) => { $({
     \\    let mut x = 1 as $t;

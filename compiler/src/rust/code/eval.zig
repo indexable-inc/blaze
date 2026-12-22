@@ -554,7 +554,8 @@ pub const Frame = struct {
                 .call => |call| try self.invoke(call, bodies, fuel, depth),
                 .tail_call => return error.GapTailCall,
                 .drop => |d| try self.drop(d, bodies, fuel, depth),
-                .unwind_resume, .unwind_terminate => return error.GapUnwind,
+                .unwind_terminate => return error.ConstantAborted,
+                .unwind_resume => return error.GapUnwind,
                 .yield, .false_edge, .false_unwind => return error.NotLowered,
                 .asm_ => return error.GapAsm,
             };
