@@ -292,6 +292,7 @@ comptime {
     _ = @import("rust/types/fold.zig");
     _ = @import("rust/types/infer.zig");
     _ = @import("rust/types/match.zig");
+    _ = @import("rust/types/reads.zig");
     _ = @import("rust/types/relate.zig");
     _ = @import("rust/types/select.zig");
     _ = @import("rust/types/show.zig");

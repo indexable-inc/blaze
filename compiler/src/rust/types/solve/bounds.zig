@@ -5,6 +5,7 @@ const ty = @import("../ty.zig");
 const fold = @import("../fold.zig");
 const relate = @import("../relate.zig");
 const root = @import("root.zig");
+const reads = @import("../reads.zig");
 const Term = ty.Term;
 const Result = root.Result;
 const Set = std.array_hash_map.Auto(Term, void);
@@ -82,6 +83,8 @@ const Index = struct {
     const Form = enum { written, values, named };
     heads: IdMap(Def, u32) = .empty,
     rows: std.ArrayList(Row) = .empty,
+    /// What it was made from: who finds it in the cache has read that.
+    from: reads.Ref = .none,
 
     fn deinit(idx: *Index, a: A) void {
         idx.heads.deinit(a);
@@ -251,11 +254,21 @@ const Search = struct {
     fn visit(m: *Search, s: anytype, source: Term, g: Term) anyerror!?Result {
         const cache = &s.table.bounds;
         // A copy: a probe may ask for other bounds, and a new entry moves the table.
-        if (cache.entries.get(source)) |idx| return m.probe(s, &idx, g);
+        const record = reads.from(s.q);
+        if (cache.entries.get(source)) |idx| {
+            if (record) |r| r.touch(idx.from);
+            return m.probe(s, &idx, g);
+        }
         var idx: Index = .{};
         var keep = false;
         defer if (!keep) idx.deinit(s.table.a);
-        const stable = idx.build(s, source) catch |err| switch (err) {
+        if (record) |r| r.open();
+        const built = idx.build(s, source);
+        if (record) |r| {
+            idx.from = r.close();
+            r.touch(idx.from);
+        }
+        const stable = built catch |err| switch (err) {
             error.BoundOverflow => return root.overflow(g),
             else => return err,
         };

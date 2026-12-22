@@ -167,6 +167,10 @@ const Reveal = struct {
 pub const above: DB.Above = .{ .checked = &bodies.stored.compute, .graph = &flows.stored.compute, .revealed = &bodies.stored.revealed, .closures = &bodies.stored.closures, .held = &@import("../flow/held.zig").compute, .constant = &constantOf, .inert = &@import("../flow/build/promote.zig").inertConstant, .dismiss = &record.Store.dismiss };
 
 fn constantOf(q: *DB.Worker, d: Def, args: T) A.Error!Answer {
+    // It remembers the bodies and the answers behind a value, so a value depends on all that the evaluator has read.
+    const r = q.reads orelse return (Queue.evaluator(q) catch return error.OutOfMemory).constant(d, args);
+    r.open();
+    defer r.touch(r.pooled());
     return (Queue.evaluator(q) catch return error.OutOfMemory).constant(d, args);
 }
 
@@ -335,6 +339,8 @@ pub const Queue = struct {
         }
         fn located(context: *anyopaque, site: code.constants.Site) anyerror!code.constants.ImageId {
             const p: *Program = @ptrCast(@alignCast(context));
+            // A line is no part of what `facts.zig` compares.
+            if (p.queue.q.reads) |r| r.touch(.faulty);
             try p.queue.locations.at(p.queue, site, true);
             return p.queue.pool.locations.get(site).?;
         }

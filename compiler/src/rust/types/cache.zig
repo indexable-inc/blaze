@@ -8,6 +8,7 @@ const std = @import("std");
 const Lock = @import("../../fast/sync.zig").Lock;
 const query = @import("query.zig");
 const ty = @import("ty.zig");
+const reads = @import("reads.zig");
 const Def = @import("../ids.zig").Def;
 const A = std.mem.Allocator;
 const parking = std.Io.Threaded.global_single_threaded.io();
@@ -63,7 +64,7 @@ pub const Table = struct {
     /// Checked bodies and graphs that were computed here, not mapped with an image.
     bodies: std.atomic.Value(u32) = .init(0),
 
-    const width = std.meta.fieldNames(Topic).len;
+    pub const width = std.meta.fieldNames(Topic).len;
     const Slot = struct { state: *State, view: **const anyopaque };
 
     pub fn init(a: A, total: usize, lanes: u32) !Table {
@@ -112,6 +113,12 @@ pub const Table = struct {
         w.view(Table, at).bodies = .init(0);
         w.point(at + @offsetOf(Table, "states"), states);
         w.point(at + @offsetOf(Table, "views"), views);
+    }
+
+    /// The answer at `at`, once it is there and nothing was refused for it.
+    pub fn clean(t: *const Table, comptime topic: Topic, at: usize) ?*const Answer(topic) {
+        if (t.states[at].load(.acquire) != ready) return null;
+        return @ptrCast(@alignCast(t.views[at]));
     }
 
     fn slot(t: *Table, index: usize, topic: Topic) Slot {
@@ -189,18 +196,21 @@ pub fn ask(q: anytype, d: Def, comptime topic: Topic, comptime compute: anytype)
     const slot = table.slot(q.db.position(d), topic);
     const state = slot.state;
     const step: Step = .{ .def = d, .topic = topic };
+    const record = reads.from(q);
+    if (record) |r| r.step(d, @backingInt(topic));
     while (true) {
         const owner = state.load(.acquire) & ~parked;
+        if (record) |r| if (owner == noisy or owner == reported or owner == cycle) r.touch(.faulty);
         switch (owner) {
             ready => return @ptrCast(@alignCast(slot.view.*)),
             noisy => {
                 const view: *const T = @ptrCast(@alignCast(slot.view.*));
-                if (q.stack.items.len != 0) try q.hear(causes(T, view));
+                if (q.db.replays) try q.tell(causes(T, view)) else if (q.stack.items.len != 0) try q.hear(causes(T, view));
                 return view;
             },
             reported, cycle => {
                 const list = refusal(slot);
-                if (q.stack.items.len != 0) try q.hear(list);
+                if (q.db.replays) try q.tell(list) else if (q.stack.items.len != 0) try q.hear(list);
                 q.why = if (list.len != 0) list[0] else null;
                 return if (owner == cycle) error.Cycle else error.Reported;
             },
@@ -213,6 +223,14 @@ pub fn ask(q: anytype, d: Def, comptime topic: Topic, comptime compute: anytype)
                 q.why = null;
                 try q.stack.append(q.a, step);
                 defer _ = q.stack.pop();
+                var whole = false;
+                if (record) |r| r.open();
+                defer if (record) |r| {
+                    const made = r.close();
+                    if (!whole) r.touch(.faulty) else r.steps.append(r.a, .{ .slot = @intCast(q.db.position(d) * r.width + @backingInt(topic)), .from = made }) catch {
+                        r.broken = true;
+                    };
+                };
                 const value = compute(q, d) catch |err| {
                     if (err == error.OutOfMemory) return err;
                     const list = try q.a.create([]const Fault);
@@ -233,11 +251,13 @@ pub fn ask(q: anytype, d: Def, comptime topic: Topic, comptime compute: anytype)
                 view.* = value;
                 slot.view.* = @ptrCast(view);
                 if (T == query.Stored and value.final) _ = table.bodies.fetchAdd(1, .monotonic);
+                whole = list.len == 0 and (T != query.Stored or value.final);
                 publish(state, if (T == query.Stored and !value.final) vacant else if (list.len == 0) ready else noisy);
                 return view;
             },
             else => table.wait(q, .{ .stack = q.stack.items, .target = step, .state = state, .owner = owner }) catch |err| {
                 if (err == error.Cycle) q.cycles += 1;
+                if (record) |r| r.touch(.faulty);
                 return err;
             },
         }
