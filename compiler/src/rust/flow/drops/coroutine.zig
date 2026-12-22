@@ -46,6 +46,8 @@ pub const Answer = struct {
     path: []const g.Projection,
     /// A task passes its context to every resumption.
     context: ?T,
+    /// The coroutine in the source, which is where one that cannot go on panics.
+    origin: Origin,
 };
 
 const Machine = struct {
@@ -301,7 +303,7 @@ const Machine = struct {
     }
 
     fn fail(s: *Machine, message: g.Terminator.Assert) !g.Block {
-        const o = s.b.blocks[0].origin;
+        const o = s.answer.?.origin;
         const start = try index(s.statements.items.len);
         const trap = try s.finish(start, .unreachable_, o, false);
         return s.finish(start, .{ .assert = .{ .cond = try s.number(.bool, 0), .expected = true, .message = message, .target = trap, .unwind = .resume_ } }, o, false);

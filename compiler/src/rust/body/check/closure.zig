@@ -221,15 +221,13 @@ fn capture(c: anytype, s: *Scope, x: *const h.Closure, out: *t.Closure) anyerror
     out.captures = try places.emit(c, s.outer);
 }
 
-/// `raw` keeps the lifetimes that the source names; those it leaves out are erased in both.
+/// `raw` keeps the lifetimes that the source names; those it leaves out are erased in both. The closure keeps the
+/// signature that its place expects: flow equates what is written with it, so no named lifetime meets a bound one.
 const Said = struct { value: T, raw: T };
-fn annotation(c: anytype, node: h.TyNode, on: @FieldType(t.Typed.Annotation, "on"), regions: u32) !Said {
+fn annotation(c: anytype, node: h.TyNode, on: @FieldType(t.Typed.Annotation, "on")) !Said {
     const before = c.annotations.items.len;
     const value = try c.written(node, on);
     const raw = if (c.annotations.items.len > before) c.annotations.items[before].ty else value;
-    // Elisions inherit the expected binder. Explicit regions need a
-    // higher-ranked relation before erasure can discard their identity.
-    if (regions != 0 and c.ts.flags(raw).has_region) return error.HigherRankedClosureAnnotation;
     return .{ .value = value, .raw = raw };
 }
 
@@ -270,7 +268,7 @@ pub fn infer(c: anytype, e: E, x: *const h.Closure, hint: ?T) anyerror!T {
     const raw = try c.a.alloc(ty.Arg, x.params.len + 1);
     var outside = false;
     for (x.params, 0..) |p, i| {
-        const said: ?Said = if (p.ty.unwrap()) |node| try annotation(c, node, .{ .pat = p.pat }, regions) else null;
+        const said: ?Said = if (p.ty.unwrap()) |node| try annotation(c, node, .{ .pat = p.pat }) else null;
         const v = if (said) |w| w.value else if (expected.len != 0) expected[i].term() else try c.fresh(.general);
         args[i] = .of(.ty, v);
         quantified[i] = if (said) |w| .of(.ty, try fold.eraseFree(c.ts, try elided.visit(try fold.open(c.ts, w.raw, try c.ts.list(around))))) else args[i];
@@ -283,7 +281,6 @@ pub fn infer(c: anytype, e: E, x: *const h.Closure, hint: ?T) anyerror!T {
     var result_raw: ?T = null;
     c.output = if (x.ret.unwrap()) |node| blk: {
         result_raw = try c.lowered(node);
-        if (regions != 0 and c.ts.flags(result_raw.?).has_region) return error.HigherRankedClosureAnnotation;
         break :blk c.ty_nodes[@backingInt(node)];
     } else if (expected.len != 0) expected[x.params.len].term() else try c.fresh(.general);
     const saved_frame = c.suspension;

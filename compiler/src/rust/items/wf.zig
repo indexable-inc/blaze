@@ -128,6 +128,16 @@ fn Checker(comptime Q: type) type {
 
         fn fields(c: *Self) !void {
             const adt = try c.q.adt(c.owner);
+            if (adt.kind == .enum_ and adt.repr.int == null) {
+                // Declared values are read from a tag, and without a named type for it there may be none.
+                var valued = false;
+                var plain = true;
+                for (adt.variants) |variant| {
+                    valued = valued or variant.discriminant == .explicit;
+                    plain = plain and variant.shape == .unit;
+                }
+                if (valued and !plain) return c.q.fail(c.owner, "E0732");
+            }
             for (adt.variants) |variant| for (variant.fields, 0..) |f, i| {
                 c.at = f;
                 const t = try fold.eraseFree(c.ts, try c.q.typeOf(f));
