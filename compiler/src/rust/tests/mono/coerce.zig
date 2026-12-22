@@ -179,3 +179,20 @@ test "rust.code matches constants that hold a pattern type or a raw pointer" {
     };
     try std.testing.expectEqual(0, failed);
 }
+
+test "rust.code the opaque type of an alias is what its defining items give it" {
+    const prelude = "#![no_main] #[lang=\"pointee_sized\"] trait PointeeSized{} #[lang=\"meta_sized\"] trait MetaSized:PointeeSized{} #[lang=\"sized\"] trait Sized:MetaSized{} #[lang=\"copy\"] trait Copy{} impl<T> Copy for &T{} #[lang=\"drop\"] trait Drop{fn drop(&mut self);} " ++
+        "#[rustc_builtin_macro(define_opaque)] macro define_opaque($t:tt){} #[rustc_intrinsic] const fn size_of<T>()->usize; trait Has{fn size(&self)->i32;} impl<T> Has for T{fn size(&self)->i32{size_of::<T>() as i32}} trait Get{fn get(&self)->i32;} impl Get for i32{fn get(&self)->i32{*self}} impl Get for &i32{fn get(&self)->i32{**self}} ";
+    for ([_][]const u8{
+        "type L=impl Get; #[define_opaque(L)] fn m()->L{37i32} fn f()->i32{m().get()}",
+        "type L<'a>=impl Get; #[define_opaque(L)] fn m(x:&i32)->L<'_>{x} fn f()->i32{m(&37).get()}",
+        // The function's parameters are the alias's in another order.
+        "struct P<A,B>(A,[B;2]); type L<A,B>=impl Has; #[define_opaque(L)] fn m<T,U:Copy>(t:T,u:[U;2])->L<U,T>{P(t,u)} fn f()->i32{let x:L<u8,[u8;35]>=m([0u8;35],[1u8,2]); x.size()}",
+        // Another item than the one that defines it holds it.
+        "type L=impl Get; struct Hold{n:i32,l:L} fn f()->i32{let h=Hold{n:30,l:m()}; h.n+h.l.get()} #[define_opaque(L)] fn m()->L{7i32}",
+        "type L=impl Get; #[define_opaque(L)] fn m()->L{30i32} #[define_opaque(L)] fn k()->L{7i32} fn f()->i32{m().get()+k().get()}",
+        "type L=impl Get; #[define_opaque(L)] const C:L=37i32; fn f()->i32{C.get()}",
+    }) |case| try @import("../programs.zig").expectProgram(prelude, case, 37);
+    // Two values of different types have no common layout.
+    try std.testing.expectError(error.GapOpaqueInstantiation, @import("../programs.zig").expectProgram(prelude, "type L=impl Has; #[define_opaque(L)] fn m()->L{1u8} #[define_opaque(L)] fn k()->L{1u16} fn f()->i32{m().size()+k().size()}", 0));
+}

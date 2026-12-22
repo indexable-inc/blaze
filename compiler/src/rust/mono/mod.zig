@@ -90,7 +90,7 @@ const Flow = struct {
 
     fn run(f: Flow, h: *const hir.Body, t: *const typed_tree.Typed, children: ?*std.ArrayList(Body), part: flows.Part) !flows.Result {
         const s = f.queue;
-        return flows.family(s.scratch, s.ts, s.q, &s.solve_cache, h, t, f.output, f.home.options.edition, f.overflow, children, part);
+        return flows.family(s.scratch, s.ts, s.q, if (part == .instance) &s.solve_cache else &s.proof_cache, h, t, f.output, f.home.options.edition, f.overflow, children, part);
     }
     fn body(f: Flow, h: *const hir.Body, t: *const typed_tree.Typed, children: *std.ArrayList(Body), part: flows.Part) !Body {
         const result = f.run(h, t, children, part) catch |err| return f.queue.refused(.flow, err);
@@ -134,16 +134,51 @@ const Reveal = struct {
         if (s.ts.tag(x) != .alias) return x;
         const alias = s.ts.get(x).alias;
         if (alias.kind != .opaque_) return x;
-        const owner = @import("../types/query.zig").definer(s.q, alias.def) orelse return error.GapOpaqueDefinition;
+        const query = @import("../types/query.zig");
+        const owner = query.definer(s.q, alias.def) orelse return error.GapOpaqueDefinition;
+        if (s.q.kind(owner) == .type_alias) {
+            var known: ?T = null;
+            for (s.q.opaqueOwners(owner)) |d| {
+                const value = try self.visit(try self.aliased(d, alias.def, alias.args));
+                if (known) |k| if (k != value) return error.GapOpaqueInstantiation;
+                known = value;
+            }
+            return known orelse error.GapOpaqueDefinition;
+        }
         // The impl that `Self` selects declares its own.
         if (s.q.parent(owner)) |p| if (s.q.kind(p) == .trait) return error.GapTraitOpaque;
         switch (s.q.kind(owner)) {
             .fn_, .assoc_fn => {},
             else => return error.GapOpaqueDefinition,
         }
-        for ((try s.checkedBody(owner)).body.t.opaque_defs) |found| if (found.def == alias.def)
-            return self.visit(try fold.subst(s.ts, found.ty, alias.args));
+        return self.visit(try fold.subst(s.ts, (try valueOf(s, owner, alias.def)).ty, alias.args));
+    }
+
+    fn valueOf(s: *Queue, owner: Def, def: Def) !typed_tree.Opaque {
+        for ((try s.checkedBody(owner)).body.t.opaque_defs) |found| if (found.def == def) return found;
         return error.GapOpaqueDefinition;
+    }
+
+    /// The value that `owner` gives the opaque type `def` of an alias. It is in the parameters of `owner`,
+    /// and the names that `owner` gave the alias's own say which of `args` each is.
+    fn aliased(self: *Reveal, owner: Def, def: Def, args: tys.List) !T {
+        const s = self.queue;
+        const found = try valueOf(s, owner, def);
+        const named = s.ts.items(found.args orelse return error.GapOpaqueDefinition);
+        const given = s.ts.items(args);
+        if (named.len != given.len) return error.GapOpaqueDefinition;
+        const generics = try s.q.generics(owner);
+        const own = s.ts.items(try s.q.identity(owner));
+        if (own.len != generics.count()) return error.GapOpaqueDefinition;
+        const out = try s.a.alloc(tys.Arg, own.len);
+        for (out, own) |*slot, param| {
+            // The body's check refused a value with a parameter that the alias does not name, so this one is not in it.
+            slot.* = if (param.sort == .region) .of(.region, .re_erased) else param;
+            if (param.sort != .region) for (named, given) |name, arg| if (name.term() == param.term()) {
+                slot.* = arg;
+            };
+        }
+        return fold.subst(s.ts, found.ty, try s.ts.list(out));
     }
 };
 
@@ -194,7 +229,10 @@ pub const Queue = struct {
     /// Null while the body's borrows are being proved, which can need the value of a constant.
     checked: IdMap(Def, ?Checked) = .empty,
     pool: code.constants.Pool,
+    /// For instances: it looks through opaque types.
     solve_cache: types.solve.Cache = .{},
+    /// For the proof of a body as its source says it.
+    proof_cache: types.solve.Cache = .{},
     type_names: types.digest.Names = .{},
     records: code.records_api.Table = .empty,
     layout: layouts.Cache(*DB.Worker),
@@ -210,6 +248,19 @@ pub const Queue = struct {
     arena: ?*std.heap.ArenaAllocator = null,
     answers: IdMap(Item, Answer) = .empty,
 
+    /// What asks a queue has its address, so it is where it stays by now.
+    fn attach(self: *Queue) void {
+        self.layout.normalizer = .{ .context = self, .run = Queue.normal };
+        self.solve_cache.reveal = .{ .context = self, .run = Queue.revealed };
+        self.proof_cache.proved = &self.solve_cache;
+        self.q.evaluator = self;
+    }
+
+    fn revealed(context: *anyopaque, t: T) anyerror!T {
+        var reveal: Reveal = .{ .queue = @ptrCast(@alignCast(context)) };
+        return reveal.visit(t);
+    }
+
     /// The worker's one evaluator: code generation's queue, or one that the first constant in a type creates.
     pub fn evaluator(q: *DB.Worker) !*Queue {
         if (q.evaluator) |queue| return @ptrCast(@alignCast(queue));
@@ -222,8 +273,7 @@ pub const Queue = struct {
         const arena = try a.create(std.heap.ArenaAllocator);
         arena.* = .init(q.query_scratch orelse a);
         queue.* = .{ .layout = .{ .arena = a, .types = q.types, .items = q }, .a = a, .scratch = arena.allocator(), .arena = arena, .q = q, .out = out, .c = try q.symbol("C"), .tupled = try q.symbol("rust-call"), .ts = .{ .global = q.types.global, .local = local }, .pool = .{ .allocator = a, .module = &out.module } };
-        queue.layout.normalizer = .{ .context = queue, .run = Queue.normal };
-        q.evaluator = queue;
+        queue.attach();
         q.evaluator_scratch = arena;
         return queue;
     }
@@ -1150,8 +1200,7 @@ pub fn fromDatabase(a: A, db: *DB, root: *const names.Crate, workers: ?*work.Wor
     const local = try a.create(tys.Types.Local);
     try local.init(a);
     var queue: Queue = .{ .layout = .{ .arena = a, .types = q.types, .items = &q }, .a = a, .scratch = a, .q = &q, .out = out, .c = try root.intern("C"), .tupled = try root.intern("rust-call"), .ts = .{ .global = db.types.global, .local = local }, .pool = .{ .allocator = a, .module = &out.module }, .panic = try root.options.cfg.panic() };
-    queue.layout.normalizer = .{ .context = &queue, .run = Queue.normal };
-    q.evaluator = &queue;
+    queue.attach();
     if (measurement) |m| if (m.from == .crate) {
         try queue.seedAll(root, m.coverage);
         return queue.measure(m.backing, m.coverage, workers);

@@ -1028,5 +1028,12 @@ test "rust.body the opaque type of an alias has its value where `define_opaque` 
     t.row("#[define_opaque(L)] fn f(c:&u8)->L<'_>{m(c,g)} type L<'a>=M<'a,impl FnOnce()->u8>;", null);
     t.row("#[define_opaque(L)] fn f(c:&u8)->L<'_>{m(c,1u8)} type L<'a>=M<'a,impl FnOnce()->u8>;", true);
     t.row("fn f(c:&u8){#[define_opaque(L)] fn h(c:&u8)->L<'_>{m(c,g)} h(c);} type L<'a>=M<'a,impl FnOnce()->u8>;", null);
+    t.row("#[define_opaque(L)] fn f<A,B>(a:A,b:B)->L<B,A>{(a,b)} type L<X,Y>=impl Z;", null);
+    t.row("#[define_opaque(L)] fn f<A,B>(a:A,b:B)->L<A>{(a,b)} type L<X>=impl Z;", true);
+    t.row("#[define_opaque(L)] fn f<A>(a:A)->L<A,A>{a} type L<X,Y>=impl Z;", true);
+    t.row("#[define_opaque(L)] fn f(a:u8)->L<u8>{a} type L<X>=impl Z;", true);
+    t.row("#[define_opaque(L)] fn f()->L<3>{1u8} type L<const N:usize>=impl Z;", true);
+    t.row("#[define_opaque(L)] fn f(a:&'static u8)->L<'static>{M(a,g)} type L<'a>=impl Z;", true);
+    t.row("#[define_opaque(L)] fn f<A>(a:A)->L{||1u8} type L=impl FnOnce()->u8;", true);
     try t.end();
 }

@@ -6,7 +6,13 @@ const fold = @import("../../types/fold.zig");
 const T = ty.Term;
 const Alias = @FieldType(ty.Kind, "alias");
 
-pub fn output(c: anytype, result: T, is_async: bool) anyerror!T {
+/// `written` still has its regions.
+pub fn output(c: anytype, written: T, is_async: bool) anyerror!T {
+    if (c.ts.flags(written).has_alias) {
+        var names: Names(@TypeOf(c)) = .{ .c = c };
+        _ = try names.visit(written);
+    }
+    const result = try fold.erase(c.ts, written);
     if (!is_async and !c.ts.flags(result).has_alias) return result;
     var walk: Reveal(@TypeOf(c)) = .{ .c = c };
     defer walk.cache.deinit(c.a);
@@ -36,6 +42,64 @@ pub fn declared(c: anytype, t: T) !T {
     var walk: Reveal(@TypeOf(c)) = .{ .c = c, .reveal = false };
     defer walk.cache.deinit(c.a);
     return @import("calls.zig").normalized(c, try walk.visit(t));
+}
+
+/// Each argument of an alias that the body defines is another of the owner's own parameters.
+/// Otherwise its value could not be said in the parameters of the alias.
+fn Names(comptime C: type) type {
+    return struct {
+        c: C,
+
+        pub fn visit(w: *@This(), t: T) anyerror!T {
+            const c = w.c;
+            if (!c.ts.flags(t).has_alias) return t;
+            const k = c.ts.get(t);
+            const query = @import("../../types/query.zig");
+            if (k == .alias and k.alias.kind == .opaque_ and query.definer(c.q, k.alias.def) != c.b.owner and query.defines(c.q, c.b.owner, k.alias.def)) {
+                const args = c.ts.items(k.alias.args);
+                for (args, 0..) |arg, i| {
+                    const own = switch (c.ts.get(arg.term())) {
+                        .param, .ct_param, .re_param, .re_bound => for (args[0..i]) |before| {
+                            if (before.term() == arg.term()) break false;
+                        } else true,
+                        else => false,
+                    };
+                    if (!own) return c.fault(c.b.value, .opaque_parameters, t, .err);
+                }
+            }
+            return fold.mapChildren(c.ts, t, w);
+        }
+    };
+}
+
+/// The value of an alias may only have the parameters that the alias was named with.
+pub fn closed(c: anytype) !void {
+    for (c.hidden.items) |x| {
+        const args = x.args orelse continue;
+        var w: Closed(@TypeOf(c)) = .{ .c = c, .args = c.ts.items(args) };
+        _ = try w.visit(x.ty);
+        if (w.other) |t| return c.fault(c.b.value, .opaque_parameters, x.ty, t);
+    }
+}
+
+fn Closed(comptime C: type) type {
+    return struct {
+        c: C,
+        args: []const ty.Arg,
+        other: ?T = null,
+
+        pub fn visit(w: *@This(), t: T) anyerror!T {
+            if (!w.c.ts.flags(t).has_param) return t;
+            switch (w.c.ts.get(t)) {
+                .param, .ct_param => {
+                    for (w.args) |arg| if (arg.term() == t) return t;
+                    w.other = t;
+                    return t;
+                },
+                else => return fold.mapChildren(w.c.ts, t, w),
+            }
+        }
+    };
 }
 
 fn Reveal(comptime C: type) type {
@@ -71,7 +135,9 @@ fn Reveal(comptime C: type) type {
             // Every bound mentions its own subject. Install the replacement
             // first so all occurrences (including nested projections) agree.
             try w.cache.put(c.a, t, hidden);
-            try c.hidden.append(c.a, .{ .def = a.def, .ty = hidden });
+            const query = @import("../../types/query.zig");
+            const aliased = query.definer(c.q, a.def) != c.b.owner;
+            try c.hidden.append(c.a, .{ .def = a.def, .ty = hidden, .args = if (aliased) try fold.erase(c.ts, a.args) else null });
             for (try c.q.itemBounds(a.def), 0..) |bound, i| {
                 if (@import("../../types/outlives.zig").is(c.ts, bound)) {
                     try c.table.owed.append(c.table.a, .{ .at = c.b.value, .def = a.def, .need = .{ .predicate = @intCast(i) }, .args = a.args });

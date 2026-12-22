@@ -207,14 +207,15 @@ pub fn Context(comptime Q: type) type {
             switch (c.q.kind(c.b.owner)) {
                 .const_, .assoc_const, .static, .anon_const => {
                     c.const_context = .const_;
-                    c.output = try @import("opaque.zig").declared(c, try types.fold.erase(c.ts, try c.q.typeOf(c.b.owner)));
+                    c.output = try @import("opaque.zig").declared(c, try @import("opaque.zig").output(c, try c.q.typeOf(c.b.owner), false));
                 },
                 .fn_, .assoc_fn => {
                     const s = try c.q.signature(c.b.owner);
                     c.const_context = if (try @import("../../types/solve/builtin.zig").constBody(c.q, c.b.owner)) .maybe else .not;
                     const args = c.ts.items(c.ts.get(try types.fold.erase(c.ts, s.sig)).sig.tys);
                     if (args.len != c.b.params.len + 1) return error.BodySignatureArity;
-                    c.output = try @import("opaque.zig").output(c, args[args.len - 1].term(), s.is_async);
+                    const declared = c.ts.items(c.ts.get(s.sig).sig.tys);
+                    c.output = try @import("opaque.zig").output(c, declared[declared.len - 1].term(), s.is_async);
                     for (c.b.params, 0..) |p, i| try pattern(c, p, try @import("opaque.zig").declared(c, args[i].term()), .move);
                 },
                 else => return error.BodyOwner,
@@ -360,6 +361,7 @@ pub fn Context(comptime Q: type) type {
                 if (ann.ty.isLocal()) return error.UnresolvedAnnotation;
             }
             for (c.hidden.items) |*x| x.ty = try c.finish(x.ty);
+            try @import("opaque.zig").closed(c);
             for (c.lambda.closures.items) |*cl| {
                 cl.resume_ty = try c.finish(cl.resume_ty);
                 cl.return_ty = try c.finish(cl.return_ty);
