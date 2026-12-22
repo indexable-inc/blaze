@@ -8,7 +8,7 @@ const tt = @import("../tt.zig");
 const Str = []const u8;
 const Kind = enum { clone, default, equal, hash, order, check, debug };
 
-pub fn write(c: *const Crate, p: Place, out: *std.ArrayList(u8), kind: Kind, packed_: bool, method: Str) !void {
+pub fn write(c: *Crate, p: Place, out: *std.ArrayList(u8), kind: Kind, packed_: bool, method: Str) !void {
     const w: Writer = .{
         .c = c,
         .t = c.ast(p.buffer),
@@ -34,7 +34,7 @@ const Shape = struct {
 };
 
 const Writer = struct {
-    c: *const Crate,
+    c: *Crate,
     t: *const tree.Tree,
     v: tt.View,
     out: *std.ArrayList(u8),
@@ -225,6 +225,7 @@ const Writer = struct {
                 if (!std.mem.eql(u8, key, "default")) continue;
                 if (marked or chosen != null) return error.DuplicateDefaultVariant;
                 if (a.args.start != a.args.end) return error.InvalidDefaultAttribute;
+                _ = w.c.builtins.attributes.defaults.remove(attr);
                 marked = true;
             }
             if (!marked) continue;
@@ -279,7 +280,7 @@ test "rust.builtin packed copies and enum dispatch match expansion oracle" {
     const symbols = try a.create(tt.Symbols);
     try symbols.init(a);
     defer symbols.deinit();
-    const c = try @import("../crate.zig").build(a, .{
+    var c = try @import("../crate.zig").build(a, .{
         .symbols = symbols,
         .id = @fromBackingInt(0),
         .name = "sample",

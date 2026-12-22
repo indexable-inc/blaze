@@ -39,6 +39,7 @@ pub fn attributes(c: *Crate, walk: anytype) !void {
             try list(c, walk, d, at, attr.args, eq(name, "derive_const"));
         }
     }
+    try @import("attributes.zig").finish(c);
 }
 
 fn list(c: *Crate, walk: anytype, d: Def, at: Place, args: tree.Range, is_const: bool) !void {

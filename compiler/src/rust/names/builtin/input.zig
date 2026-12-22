@@ -13,6 +13,7 @@ const A = std.mem.Allocator;
 const Input = union(enum) { format: format.Input, assembly: assembly.Input };
 pub const Included = struct { file: Str, source: Str };
 pub const State = struct {
+    attributes: @import("attributes.zig").State = .{},
     files: std.AutoHashMapUnmanaged(ids.Buffer, Included) = .empty,
     diagnostics: @import("special.zig").Diagnostics = .{},
     offsets: std.AutoHashMapUnmanaged(Place, Offset) = .empty,
