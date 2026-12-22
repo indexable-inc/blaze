@@ -63,18 +63,20 @@ pub fn Interner(comptime T: type, comptime id_bits: u5, comptime known: []const 
         const Id = @Int(.unsigned, id_bits);
         /// Of the slot that has no item.
         const empty = std.math.maxInt(Id);
-        const Tag = @Int(.unsigned, 32 - @as(u6, id_bits));
+        /// A shared one holds millions of items, where a second word for each costs more memory than the items.
+        const Word = if (sharing == .shared) u32 else u64;
+        const Tag = @Int(.unsigned, @bitSizeOf(Word) - @as(u16, id_bits));
         comptime {
             // Chunk 0 is never allocated: its ids are the known items.
             std.debug.assert(known.len < chunk_words);
         }
 
-        const Entry = packed struct(u32) { id: Id = empty, tag: Tag = 0 };
+        const Entry = packed struct(Word) { id: Id = empty, tag: Tag = 0 };
         const Table = struct {
-            slots: []Atomic(u32),
+            slots: []Atomic(Word),
             pub const changes = true;
             pub fn imaged(table: *const Table, w: anytype, at: usize) @TypeOf(w.*).Error!void {
-                w.point(at + @offsetOf(Table, "slots"), try w.again(Atomic(u32), table.slots));
+                w.point(at + @offsetOf(Table, "slots"), try w.again(Atomic(Word), table.slots));
             }
         };
         const Shard = struct {
@@ -183,7 +185,7 @@ pub fn Interner(comptime T: type, comptime id_bits: u5, comptime known: []const 
         pub fn changes(self: *const Self, at: usize) bool {
             if (at -% @intFromPtr(self) < @sizeOf(Self)) return true;
             for (&self.shards) |*s| if (s.shard.table.load(.monotonic)) |table|
-                if (at -% @intFromPtr(table.slots.ptr) < table.slots.len * @sizeOf(u32)) return true;
+                if (at -% @intFromPtr(table.slots.ptr) < table.slots.len * @sizeOf(Word)) return true;
             return false;
         }
 
@@ -251,7 +253,7 @@ pub fn Interner(comptime T: type, comptime id_bits: u5, comptime known: []const 
             if (table == null or (s.used + 1) * 4 > table.?.slots.len * 3) {
                 const a = self.arena.allocator();
                 const bigger = try a.create(Table);
-                bigger.* = .{ .slots = try a.alloc(Atomic(u32), if (table) |old| old.slots.len * 2 else 64) };
+                bigger.* = .{ .slots = try a.alloc(Atomic(Word), if (table) |old| old.slots.len * 2 else 64) };
                 @memset(bigger.slots, .init(@bitCast(Entry{})));
                 if (table) |old| for (old.slots) |*slot| {
                     const e: Entry = @bitCast(slot.load(.monotonic));
