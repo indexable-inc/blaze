@@ -231,6 +231,7 @@ fn overlaps(q: anytype, first: Def, second: Def) anyerror!bool {
         }
     };
     var unknowable = false;
+    var overflowed = false;
     var passes: u32 = 0;
     // `F: Fun` can say what I is, and that can refute `I: Tr`, whichever impl comes first.
     while (true) : (passes += 1) {
@@ -256,7 +257,9 @@ fn overlaps(q: anytype, first: Def, second: Def) anyerror!bool {
                 // A later bound may still separate the impls.
                 unknowable = true;
             },
-            .overflow => return error.OverlapOverflow,
+            // Division of `UInt<?A, ?B>` by a variable asks for ever longer numbers. Another
+            // condition can still keep the impls apart.
+            .overflow => overflowed = true,
             .ambiguous => {
                 if (try solver.disjoint(goal, first) or try denied(q, &solver, first, goal)) return false;
                 goals.items[left] = try table.resolve(goal);
@@ -270,6 +273,7 @@ fn overlaps(q: anytype, first: Def, second: Def) anyerror!bool {
         } else break;
     }
     if (unknowable) return error.IntercrateOverlap;
+    if (overflowed and !try contradictory(q, &solver, first, goals.items)) return error.OverlapOverflow;
     // Two impls are apart only when a condition fails. One that stays open can hold.
     return !try contradictory(q, &solver, first, goals.items);
 }

@@ -43,11 +43,13 @@ pub const Table = struct {
 
 pub fn start(c: *C, plan: *const @import("abi.zig").Plan) !void {
     const cursor = (plan.c orelse return error.GapVariadicDefinition).cursor;
+    // `VaList` has the layout of the system's convention.
+    if (plan.convention != .system) return error.GapVariadicDefinition;
     const row = convention.of(cursor.target);
     c.va_target = cursor.target;
     const b = c.b;
     const offset = std.mem.alignForward(u32, cursor.bytes, 8);
-    const incoming = try b.argumentArea(.incoming, try std.math.add(u32, offset, 8));
+    const incoming = try b.argumentArea(.incoming, try std.math.add(u32, offset, 8), .system);
     c.va_list = try b.stackAlloc(24, 8);
     try b.store64(c.va_list, try b.add(incoming, try b.constU64(offset)), 8);
     if (row.variadic == .stack) return;

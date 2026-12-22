@@ -17,7 +17,7 @@ test "x86 native module covers every SSA opcode and rebases address patches" {
     defer b.deinit();
     const n = try b.param(0);
     const d = try b.constU64(3);
-    _ = try b.argumentArea(.outgoing, 16);
+    _ = try b.argumentArea(.outgoing, 16, .system);
     const ptr = try b.stackAlloc(32, 16);
     _ = try b.strPtr(try m.addRodata(a, "x"), 1);
     _ = try b.globalAddr(24);
@@ -156,7 +156,7 @@ test "x86 eight arguments use aligned SysV and Win64 frames and home space" {
     const v = try b.param(0);
     try b.ret(try b.call(target, .u64, &@as([8]ssa.ValueId, @splat(v))));
     const caller = try m.addFunction(a, try b.finish());
-    for ([_]x.CodegenMode{ .native, .native_win64 }, [_]u8{ 8, 56 }) |mode, last| {
+    for ([_]x.CodegenMode{ .native, .native_windows }, [_]u8{ 8, 56 }) |mode, last| {
         var c = try x.compileModule(a, &m, mode);
         defer c.deinit(a);
         const frame = c.fn_frame_sizes.items[caller];
@@ -194,7 +194,7 @@ const live_x86 = @import("builtin").cpu.arch == .x86_64;
 
 fn publish(m: *ssa.Module) !JitArena {
     // JitArena.callN uses the host C ABI, including Win64 argument registers and shadow space.
-    const abi: x.CodegenMode = if (@import("builtin").os.tag == .windows) .native_win64 else .native;
+    const abi: x.CodegenMode = if (@import("builtin").os.tag == .windows) .native_windows else .native;
     var image = try x.compileModule(a, m, abi);
     defer image.deinit(a);
     return JitArena.load(a, &image);
@@ -367,7 +367,7 @@ test "x86 native frames exceed IXTV1 capacity" {
     try b.store64(ptr, try b.param(0), 65528);
     try b.ret(try b.load64(ptr, 65528));
     _ = try m.addFunction(a, try b.finish());
-    for ([_]x.CodegenMode{ .native, .native_win64 }) |mode| {
+    for ([_]x.CodegenMode{ .native, .native_windows }) |mode| {
         var image = try x.compileModule(a, &m, mode);
         defer image.deinit(a);
         try expect(image.fn_frame_sizes.items[0] >= 65536);

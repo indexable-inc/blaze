@@ -179,8 +179,7 @@ fn Compare(comptime Q: type) type {
                 return out;
             }
 
-            /// Null when each value meets the bounds that the trait gives it. Whether an opaque type of
-            /// this method is `Send` is in its body, which proves that itself.
+            /// Null when each value meets the bounds that the trait gives it.
             fn bounds(v: *Values, solver: *types.solve.Solver(Q), relation: *subtype.Relation(Q), granted: []const outlives.Bound) !?[]const u8 {
                 const ts = v.table.ts;
                 const mark = v.found.items.len;
@@ -208,7 +207,7 @@ fn Compare(comptime Q: type) type {
                             term = goal.is_projection.term;
                             goal.is_projection.term = .of(term.?.sort, try v.table.fresh(term.?.sort, .general));
                         }
-                        const answer = solver.prove(try ts.make(goal)) catch |err| if (err == error.OpaqueAutoTrait) continue else return err;
+                        const answer = try solver.prove(try ts.make(goal));
                         switch (answer.status) {
                             .yes => {},
                             .no => return if (try @import("wf.zig").unexpanded(v.q, ts, answer.failed orelse pred)) error.GapUnexpandedMacro else "E0277",

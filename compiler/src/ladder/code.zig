@@ -6,6 +6,7 @@ const compile = @import("../rust/compile.zig");
 const names = @import("names.zig");
 const ledger = @import("ledger.zig");
 const Keys = @import("keys.zig").Keys;
+const Spent = @import("keys.zig").Spent;
 const library = @import("../project/library.zig");
 const packages = @import("packages.zig");
 const commands = @import("../project/commands.zig");
@@ -237,6 +238,7 @@ pub fn score(db: *@import("../rust/session.zig").Database, keep: A, scratch: A, 
             try r.whole(keep, .code, .blocked, "incomplete impl index");
             if (!db.indexed) continue;
         }
+        r.enter(.code);
         const root = db.crates[i];
         var arena = std.heap.ArenaAllocator.init(scratch);
         defer arena.deinit();
@@ -254,6 +256,9 @@ pub fn score(db: *@import("../rust/session.zig").Database, keep: A, scratch: A, 
         r.code.stats = .{ .count = coverage.done.items.len, .chain = out.chain, .bytes = root.bytes, .ns = now() - start };
         r.code.total = coverage.done.items.len + coverage.failures.items.len;
         r.code.offered = coverage.offered;
+        const spent = try a.alloc(Spent, coverage.spent.items.len);
+        for (spent, coverage.spent.items) |*to, from| to.* = .{ .def = from.def, .rung = .code, .instructions = from.instructions };
+        try keys.dearest(keep, a, &r.costs, spent);
         // Instances of one function that fail alike are one row.
         var rows: std.AutoArrayHashMapUnmanaged(struct { def: Def, reason: [*]const u8, len: usize, step: mono.Step }, ledger.Row) = .empty;
         for (coverage.failures.items) |f| {
