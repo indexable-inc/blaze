@@ -445,13 +445,13 @@ pub const Answer = union(enum) {
     /// The body needs a parameter that has no argument yet.
     open,
     cycle,
-    fault: @import("../state.zig").Reason,
+    fault: @import("../state.zig").Kept,
 };
 
 /// What a coroutine can hold while it is suspended, or why its graph could not be made.
 pub const Held = struct {
     def: ids.Def,
-    types: union(enum) { known: ty.List, refused: struct { state: @import("../state.zig").State, reason: []const u8 } },
+    types: union(enum) { known: ty.List, refused: @import("../state.zig").Kept },
     pub fn before(_: void, l: Held, r: Held) bool {
         return l.def.raw() < r.def.raw();
     }

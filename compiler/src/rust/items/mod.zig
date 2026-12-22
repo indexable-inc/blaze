@@ -72,7 +72,7 @@ pub fn Database(comptime Names: type) type {
                 if (self.store) |x| w.point(at + @offsetOf(Instances, "store"), try w.above.instances(w, x));
             }
         };
-        const Told = struct { def: u64, fault: u64 };
+        const Told = struct { def: u64, state: State, reason: ids.Symbol };
 
         pub fn init(a: A, symbols: *Symbols, global: *ty.Global, crates: []const *const Names, counts: []const usize, lanes: u32, above: ?*const Above) !DB {
             return initWithBase(a, a, symbols, global, crates, counts, lanes, null, above);
@@ -246,7 +246,7 @@ pub fn Database(comptime Names: type) type {
                 return out.items;
             }
             fn among(list: []const cache.Fault, f: cache.Fault) bool {
-                for (list) |x| if (x.def == f.def and x.state == f.state and std.mem.eql(u8, x.reason, f.reason)) return true;
+                for (list) |x| if (x.def == f.def and x.state == f.state and x.reason == f.reason) return true;
                 return false;
             }
             pub fn tell(q: *Q, list: []const cache.Fault) A.Error!void {
@@ -255,7 +255,7 @@ pub fn Database(comptime Names: type) type {
                 q.db.lock.lock();
                 defer q.db.lock.unlock();
                 for (list) |f| {
-                    const key: Told = .{ .def = f.def.raw(), .fault = std.hash.Wyhash.hash(@backingInt(f.state), f.reason) };
+                    const key: Told = .{ .def = f.def.raw(), .state = f.state, .reason = f.reason };
                     if (!(try q.db.told.getOrPut(q.db.a, key)).found_existing) try q.faults.append(q.a, f);
                 }
             }
@@ -311,7 +311,11 @@ pub fn Database(comptime Names: type) type {
                 return q.report(d, .of(err), @errorName(err));
             }
             pub fn report(q: *Q, d: Def, state: State, reason: []const u8) Error {
-                try q.note(.{ .def = d, .state = state, .reason = reason });
+                return q.repeat(d, .{ .state = state, .reason = try q.symbol(reason) });
+            }
+            /// Reports for `d` what an answer kept.
+            pub fn repeat(q: *Q, d: Def, kept: @import("../state.zig").Kept) Error {
+                try q.note(.{ .def = d, .state = kept.state, .reason = kept.reason });
                 return error.Reported;
             }
             pub fn generics(q: *Q, d: Def) Error!*const query.Generics {
@@ -466,7 +470,7 @@ pub fn Database(comptime Names: type) type {
             pub fn text(q: *Q, sym: ids.Symbol) []const u8 {
                 return q.db.symbols.get(sym);
             }
-            pub fn symbol(q: *Q, bytes: []const u8) Error!ids.Symbol {
+            pub fn symbol(q: *Q, bytes: []const u8) A.Error!ids.Symbol {
                 return q.db.symbols.intern(bytes);
             }
             pub fn definesOpaque(q: *Q, d: Def) []const Def {

@@ -301,7 +301,7 @@ pub const Queue = struct {
                 self.q.cycles += 1;
                 break :cycle .cycle;
             },
-            else => .{ .fault = if (self.q.behind(err)) |f| .{ .state = f.state, .text = f.reason } else .{ .state = .of(err), .text = self.out.fault orelse @errorName(err) } },
+            else => .{ .fault = if (self.q.behind(err)) |f| .{ .state = f.state, .reason = f.reason } else .{ .state = .of(err), .reason = try self.q.symbol(self.out.fault orelse @errorName(err)) } },
         };
         self.q.forget(mark);
         self.out.fault = fault;
@@ -1441,7 +1441,7 @@ pub const Coverage = struct {
             }
         }
         const why = q.q.behind(err);
-        const reason = q.out.fault orelse if (why) |f| f.reason else @errorName(err);
+        const reason = q.out.fault orelse if (why) |f| q.q.text(f.reason) else @errorName(err);
         const step = q.out.step orelse if (err == error.Reported or err == error.Cycle) Step.items else .code;
         try c.failures.append(q.a, .{ .def = d, .step = step, .state = if (q.out.fault != null) .of(err) else if (why) |f| f.state else .of(err), .reason = reason, .why = why });
         q.out.fault = null;
@@ -1461,7 +1461,7 @@ pub fn fromDatabase(a: A, db: *DB, root: *const names.Crate, workers: ?*work.Wor
     q.current = root.options.id;
     // A query reports its own reason and returns only that it did.
     errdefer if (out.fault == null and q.faults.items.len != 0) {
-        out.fault = q.faults.items[q.faults.items.len - 1].reason;
+        out.fault = q.text(q.faults.items[q.faults.items.len - 1].reason);
     };
     if (!db.indexed) try q.buildIndex();
     if (measurement) |m| q.query_scratch = m.backing;

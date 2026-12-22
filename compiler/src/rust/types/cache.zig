@@ -9,6 +9,7 @@ const Lock = @import("../../fast/sync.zig").Lock;
 const query = @import("query.zig");
 const ty = @import("ty.zig");
 const Def = @import("../ids.zig").Def;
+const Symbol = @import("../ids.zig").Symbol;
 const A = std.mem.Allocator;
 const parking = std.Io.Threaded.global_single_threaded.io();
 
@@ -35,7 +36,8 @@ pub fn Answer(comptime topic: Topic) type {
     };
 }
 pub const Step = struct { def: Def, topic: Topic };
-pub const Fault = struct { def: Def, state: @import("../state.zig").State, reason: []const u8, path: []const Step = &.{} };
+/// Stays with answers that outlive whoever met it: see `Kept` in `state.zig`.
+pub const Fault = struct { def: Def, state: @import("../state.zig").State, reason: Symbol, path: []const Step = &.{} };
 
 const State = std.atomic.Value(u32);
 const vacant = 0;
@@ -147,7 +149,7 @@ pub const Table = struct {
                     if (cursor == q.lane) break;
                 }
                 try path.append(q.a, edge.target);
-                try q.note(.{ .def = edge.target.def, .state = .wrong, .reason = "item query cycle", .path = path.items });
+                try q.note(.{ .def = edge.target.def, .state = .wrong, .reason = try q.symbol("item query cycle"), .path = path.items });
                 return error.Cycle;
             }
         }
@@ -307,6 +309,9 @@ test "rust.items wait graph reconstructs nested stacks and ignores completed own
         faults: std.ArrayList(Fault) = .empty,
         fn note(l: *@This(), f: Fault) A.Error!void {
             try l.faults.append(l.a, f);
+        }
+        fn symbol(_: *@This(), _: []const u8) A.Error!Symbol {
+            return .empty;
         }
     };
     var x: Lane = .{ .lane = 0, .a = a };

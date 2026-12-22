@@ -72,7 +72,7 @@ pub const Checked = union(enum) {
         pub fn list(r: Refused, q: *Worker) A.Error!void {
             q.why = r.blame();
             const cause = r.cause orelse return;
-            for (q.faults.items) |f| if (f.def == cause.def and f.state == cause.state and std.mem.eql(u8, f.reason, cause.reason)) return;
+            for (q.faults.items) |f| if (f.def == cause.def and f.state == cause.state and f.reason == cause.reason) return;
             try q.note(cause);
         }
     };

@@ -58,7 +58,10 @@ const Verdict = struct {
     }
 
     fn itemFaults(v: *Verdict, faults: anytype) !void {
-        for (faults) |f| try v.note(coded(f.reason), f.reason, f.def, null, null);
+        for (faults) |f| {
+            const reason = v.crates[f.def.crate].options.symbols.get(f.reason);
+            try v.note(coded(reason), reason, f.def, null, null);
+        }
     }
 
     fn result(v: *const Verdict, a: A) !Result {

@@ -29,7 +29,7 @@ fn settle(q: anytype, d: Def, answer: Answer) Error!?ty.Term {
         .value => |t| t,
         .open => null,
         .cycle => error.Cycle,
-        .fault => |f| q.report(d, f.state, f.text),
+        .fault => |f| q.repeat(d, f),
     };
 }
 
