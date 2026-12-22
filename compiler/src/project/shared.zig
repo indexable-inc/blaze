@@ -87,12 +87,27 @@ pub const Shared = struct {
         s.a.destroy(e);
     }
 
+    /// How long a lane waited for others. The lane writes it.
+    pub const Wait = extern struct {
+        on: u32 = 0,
+        from: u64 = 0,
+        ns: u64 = 0,
+
+        fn begin(w: *Wait) void {
+            w.from = now();
+            @atomicStore(u32, &w.on, 1, .release);
+        }
+        fn end(w: *Wait) void {
+            w.ns += now() - w.from;
+            @atomicStore(u32, &w.on, 0, .release);
+        }
+    };
+
     /// What one lane uses. Another lane may be building a crate that it needs.
     pub const Held = struct {
         shared: *Shared,
         entries: std.ArrayList(*Entry) = .empty,
-        /// Not 0 while this lane waits for another.
-        waits: ?*u32 = null,
+        wait: ?*Wait = null,
         common: ?*Common = null,
 
         pub fn release(h: *Held) void {
@@ -141,7 +156,10 @@ pub const Shared = struct {
         // Programs seldom have the crates that nobody here depends on.
         var own: session.Common.Numbers = .full;
         for (plan.units, plan.needed) |unit, need| if (need) for (unit.dependencies) |dep| own.unset(mine[dep.unit].?.id);
-        held.common = try s.join(held.entries.items, &own);
+        const next = try s.join(held.entries.items, &own);
+        // A lane builds a second program for a crate that needs other features. The first one has ended by then.
+        if (held.common) |c| if (s.leave(c)) |unused| unused.destroy();
+        held.common = next;
         front.common = .{ .of = held.common.?, .own = own };
     }
 
@@ -189,8 +207,8 @@ pub const Shared = struct {
                 return e;
             }
             // It may fail for the lane that builds it, and is then ours.
-            if (held.waits) |w| @atomicStore(u32, w, 1, .release);
-            defer if (held.waits) |w| @atomicStore(u32, w, 0, .release);
+            if (held.wait) |w| w.begin();
+            defer if (held.wait) |w| w.end();
             s.done.waitUncancelable(s.io, &s.lock);
         }
         s.trim();
@@ -329,6 +347,10 @@ test "rust.session programs share the crates that they are built from" {
                 continue;
             }
             try result;
+            // One lane can build twice before it gives back what it holds.
+            var again = try session.Plan.init(a, list, &.{list.len - 1});
+            front = .{ .a = a, .symbols = library.symbols, .libraries = &.{}, .lane = .init(a) };
+            try s.build(&again, try again.keys(a), &front, .{ .io = t.io, .roots = &.{base} }, &held);
             var db = try front.queries(1);
             var q = db.worker(a, 0);
             // A number that this program does not use has a crate without definitions.

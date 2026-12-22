@@ -50,6 +50,8 @@ pub const Walk = struct {
     c: *Crate,
     owner: ids.Def,
     enclosing: ?ids.Def = null,
+    /// Those before the closure that comes next.
+    attrs: []const Place = &.{},
     at: Place,
     heads: IdMap(Key, usize) = .empty,
     stack: std.ArrayList(Entry) = .empty,
@@ -106,7 +108,7 @@ pub const Walk = struct {
         try w.c.record(w.at, .{ .res = res });
     }
     fn missing(w: *Walk, name: ids.Symbol) !void {
-        try w.c.fault(w.at, .unresolved_path, w.c.symbols.get(name));
+        try w.c.fault(w.at, if (w.c.outerParameter(w.owner, name, .types)) .outer_parameter else .unresolved_path, w.c.symbols.get(name));
         try w.set(.err);
     }
     fn push(w: *Walk, k: Key, res: Res) !void {
@@ -298,6 +300,8 @@ pub const Walk = struct {
         }
         if (w.lexical(k)) |e| {
             if (e.label_scope == w.barrier) return w.set(e.res);
+            try w.c.fault(w.at, .outer_label, w.c.symbols.get(k.name));
+            return w.set(.err);
         }
         return w.missing(k.name);
     }
@@ -399,7 +403,9 @@ pub const Walk = struct {
             .item_macro_call, .stmt_macro => if (c.output(at)) |given| try w.declared(given),
             .block => |x| for (t.list(x.stmts)) |n| try w.declared(.{ .buffer = at.buffer, .node = n }),
             inline else => |x| if (@hasField(@TypeOf(x), "attrs")) {
-                if (c.owners.get(at)) |def| {
+                if (c.replaced.get(at)) |list| {
+                    for (list) |own| if (c.output(own)) |given| try w.declared(given);
+                } else if (c.owners.get(at)) |def| {
                     if (@TypeOf(x) == @FieldType(tree.Node, "item_macro_rules")) {
                         const outer = w.at;
                         defer w.at = outer;
@@ -412,7 +418,10 @@ pub const Walk = struct {
         }
     }
     fn nested(w: *Walk, n: Index, kind: d.Kind) !ids.Def {
-        return w.c.add(.{ .kind = kind, .name = .empty, .vis = .{ .restricted = w.c.scope(w.owner) }, .parent = w.enclosing orelse w.owner, .place = .{ .buffer = w.at.buffer, .node = n } }, .{});
+        return w.attributed(n, kind, .{});
+    }
+    fn attributed(w: *Walk, n: Index, kind: d.Kind, attrs: @import("attrs.zig").Attrs) !ids.Def {
+        return w.c.add(.{ .kind = kind, .name = .empty, .vis = .{ .restricted = w.c.scope(w.owner) }, .parent = w.enclosing orelse w.owner, .place = .{ .buffer = w.at.buffer, .node = n } }, attrs);
     }
     fn constant(w: *Walk, n: Index, context: d.ConstContext) anyerror!void {
         if (n == .none) return;
@@ -471,7 +480,13 @@ pub const Walk = struct {
                 const feature = known("const_closures");
                 if (x.flags.is_const and old and !w.c.enables(feature) and !@import("stability.zig").allowed(w.c, w.at, token, feature))
                     try w.c.fault(w.at, .feature_gate, "const_closures");
-                w.enclosing = try w.nested(n, .closure);
+                w.enclosing = try w.attributed(n, .closure, .{ .places = w.attrs });
+                w.attrs = &.{};
+                if (x.flags.is_async) {
+                    // `call_once` can need a future of its own. The place still finds the closure.
+                    _ = try w.nested(n, .closure);
+                    try w.c.owners.put(w.c.work, w.at, t.len(), w.enclosing.?);
+                }
             },
             .ty_impl => {
                 // `impl A<T = impl B>` in an argument declares two parameters of the function, not one inside the other.
@@ -497,7 +512,11 @@ pub const Walk = struct {
             else => {},
         }
         switch (node) {
-            inline .param, .param_self, .stmt_let, .stmt_expr, .stmt_macro, .arm, .pat_field, .expr_struct_field, .expr_attrs, .block => |x| if (!try w.enabled(w.at, x.attrs)) return,
+            inline .param, .param_self, .stmt_let, .stmt_expr, .stmt_macro, .arm, .pat_field, .expr_struct_field, .block => |x| if (!try w.enabled(w.at, x.attrs)) return,
+            .expr_attrs => |x| {
+                const attrs = try @import("attrs.zig").read(w.c, w.at, x.attrs) orelse return w.c.inactive.put(w.c.a, w.at, {});
+                if (t.tag(x.value) == .expr_closure) w.attrs = attrs.places;
+            },
             else => {},
         }
         switch (node) {
@@ -804,6 +823,38 @@ pub const Walk = struct {
         }
     }
 };
+
+test "rust.names a name of the item around, and a label outside a closure, are refused as such" {
+    const front = @import("crate.zig");
+    const Str = []const u8;
+    const fixture = struct {
+        fn read(_: A, source: Str) anyerror!Str {
+            return source;
+        }
+    };
+    inline for ([_]struct { Str, d.Code }{
+        .{ "fn f<T>() { fn g(x: T) {} }", .outer_parameter },
+        .{ "fn f<const N: usize>() { static X: usize = N; }", .outer_parameter },
+        .{ "fn f<'a>() { fn g(x: &'a u8) {} }", .outer_parameter },
+        .{ "struct S; impl S { fn f() { fn g(x: Self) {} } }", .outer_parameter },
+        .{ "trait R<T> { fn f() { struct Q(T); } }", .outer_parameter },
+        .{ "fn f<T>() { fn g() { T } }", .unresolved_path },
+        .{ "fn f() { fn g(x: T) {} }", .unresolved_path },
+        .{ "fn f() { 'a: loop { || { break 'a }; } }", .outer_label },
+        .{ "fn f() { 'a: loop {} break 'a; }", .unresolved_path },
+    }) |case| {
+        errdefer std.debug.print("{s}\n", .{case[0]});
+        var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+        defer arena.deinit();
+        const a = arena.allocator();
+        const syms = try a.create(front.Symbols);
+        try syms.init(a);
+        defer syms.deinit();
+        const c = try front.build(a, .{ .symbols = syms, .id = @fromBackingInt(0), .name = "sample", .file = case[0], .read = fixture.read, .edition = .rust2021 });
+        try std.testing.expectEqual(1, c.faults().len);
+        try std.testing.expectEqual(case[1], c.faults()[0].code);
+    }
+}
 
 test "rust.names macros written in a loop use its label, given blocks end statements, and an import does not see itself" {
     const front = @import("crate.zig");

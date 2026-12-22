@@ -33,6 +33,8 @@ pub const Context = struct {
     input: bool = false,
     /// The next of the parameters that lifetimes left out in an impl's header, or in an argument's bounds, stand for.
     impl_region: ?*u32 = null,
+    /// In a bound, a default or a constant parameter's type: `&` and `'_` are refused as such there, not as missing.
+    named: bool = false,
     output: ?ty.Region = null,
     object: ?ty.Region = null,
     binder: tree.List = .{},

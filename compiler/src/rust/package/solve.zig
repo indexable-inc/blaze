@@ -183,7 +183,7 @@ const Solver = struct {
         try selected.append(s.a, .{ .v = r.version, .id = id });
         return id;
     }
-    fn run(s: *Solver, provider: anytype) ![]const m.Node {
+    fn run(s: *Solver, provider: anytype) ![]m.Node {
         const opts = s.in.opts;
         for (s.in.roots) |root| {
             const id = try s.add(root, false, true, null);
@@ -256,7 +256,7 @@ const Solver = struct {
     }
 };
 
-pub fn resolve(a: A, provider: anytype, in: Inputs) ![]const m.Node {
+pub fn resolve(a: A, provider: anytype, in: Inputs) ![]m.Node {
     if (in.roots.len == 0) return error.EmptyWorkspace;
     var decisions: std.ArrayList(Decision) = .empty;
     for (0..256) |_| {

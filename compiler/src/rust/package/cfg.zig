@@ -16,6 +16,15 @@ pub fn flags(triple: S, side: Side) ![]const S {
     return error.UnsupportedPackageTarget;
 }
 
+pub const Profile = enum {
+    dev,
+    release,
+
+    pub fn has(self: Profile, flag: S) bool {
+        return self == .dev or @import("profile.zig").Checks.none.has(flag);
+    }
+};
+
 /// Host programs catch panics whatever the target does, as cargo builds them. So a
 /// target's choice is an input of a build script when it runs, not when it compiles.
 fn unwinding(comptime cfg: []const S) []const S {
@@ -257,7 +266,7 @@ const platforms = [_]struct { triple: S, cfg: []const S }{
         "target_feature=\"sse4.1\"",
         "target_feature=\"ssse3\"",
     }) },
-    .{ .triple = "aarch64-unknown-linux-gnu", .cfg = &(common ++ aborts ++ native ++ linux ++ [_]S{
+    .{ .triple = "aarch64-unknown-linux-gnu", .cfg = &(common ++ unwinds ++ native ++ linux ++ [_]S{
         "target_arch=\"aarch64\"",
         "target_env=\"gnu\"",
         "target_feature=\"neon\"",
@@ -268,7 +277,7 @@ const platforms = [_]struct { triple: S, cfg: []const S }{
         "target_has_reliable_f128_math",
         "target_has_reliable_f16b",
     }) },
-    .{ .triple = "x86_64-unknown-linux-gnu", .cfg = &(common ++ aborts ++ native ++ intel ++ linux ++ [_]S{
+    .{ .triple = "x86_64-unknown-linux-gnu", .cfg = &(common ++ unwinds ++ native ++ intel ++ linux ++ [_]S{
         "target_env=\"gnu\"",
         "target_has_reliable_f128_math",
     }) },
@@ -322,7 +331,10 @@ test "rust.package every unit cfg round trips through target selection" {
     var buf: [160]u8 = undefined;
     for (platforms) |platform| {
         const cfg = try flags(platform.triple, .target);
-        try std.testing.expectEqual(if (std.mem.eql(u8, platform.triple, "aarch64-apple-darwin")) Panic.unwind else .abort, try panic(platform.triple, .target));
+        const tables = for ([_]S{ "aarch64-apple-darwin", "aarch64-unknown-linux-gnu", "x86_64-unknown-linux-gnu" }) |x| {
+            if (std.mem.eql(u8, platform.triple, x)) break true;
+        } else false;
+        try std.testing.expectEqual(if (tables) Panic.unwind else .abort, try panic(platform.triple, .target));
         try std.testing.expectEqual(Panic.unwind, try panic(platform.triple, .host));
         // Only the panic strategy tells the sides apart.
         for (cfg, try flags(platform.triple, .host)) |x, y| {

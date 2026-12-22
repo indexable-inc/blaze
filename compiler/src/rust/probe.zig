@@ -58,7 +58,10 @@ const Verdict = struct {
     }
 
     fn itemFaults(v: *Verdict, faults: anytype) !void {
-        for (faults) |f| try v.note(coded(f.reason), f.reason, f.def, null, null);
+        for (faults) |f| {
+            const reason = v.crates[f.def.crate].options.symbols.get(f.reason);
+            try v.note(coded(reason), reason, f.def, null, null);
+        }
     }
 
     fn result(v: *const Verdict, a: A) !Result {
@@ -432,7 +435,7 @@ fn judge(mem: A, types: ty.Types, q: anytype, cache: *flow.Cache, root: *const n
         return;
     }
     const checked = switch ((try body.stored.checked(q, d)).*) {
-        .body => |*x| x,
+        .body => |*x| try x.open(mem),
         .fault => |fault| {
             // Codes from 60000 are rules of the blaze edition, which no probe selects.
             const real = switch (fault.code) {

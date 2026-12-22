@@ -44,7 +44,7 @@ test "rust.items overlap relies only on impls that no other crate may add" {
             if (q.kind(d) == .impl) items.check.coherence(&q, d) catch |err| if (err != error.Reported) return err;
         }
         try t.expectEqual(@as(usize, if (case.fault == null) 0 else 1), q.faults.items.len);
-        if (case.fault) |fault| try t.expectEqualStrings(fault, q.faults.items[0].reason);
+        if (case.fault) |fault| try t.expectEqualStrings(fault, q.text(q.faults.items[0].reason));
     }
 }
 
@@ -63,7 +63,7 @@ test "rust.items infer inline constant types from the enclosing body" {
     try t.expectEqual(0, root.faults().len);
     var db = try s.queries(1);
     var q = db.worker(a, 0);
-    errdefer for (q.faults.items) |f| std.debug.print("{s}\n", .{f.reason});
+    errdefer for (q.faults.items) |f| std.debug.print("{s}\n", .{q.text(f.reason)});
     try q.buildIndex();
     var count: usize = 0;
     for (db.definitions) |d| {

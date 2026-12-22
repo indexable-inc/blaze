@@ -32,7 +32,7 @@ pub fn evaluate(s: anytype, goal: Term) anyerror!?Result {
         // Non-const impls cannot supply a const candidate. Only compiler
         // generated impls remain after the explicit impl search.
         if (lang == .clone) switch (k) {
-            .tuple, .closure, .fn_ptr, .fn_def, .pattern => return error.ConstBuiltinClone,
+            .tuple, .closure, .coroutine_closure, .fn_ptr, .fn_def, .pattern => return error.ConstBuiltinClone,
             .infer => return maybe,
             else => return null,
         };
@@ -90,7 +90,7 @@ pub fn evaluate(s: anytype, goal: Term) anyerror!?Result {
             .prim => |v| return check(v != .str, goal),
             .arbitrary_int, .fn_ptr, .fn_def, .ptr => return yes,
             .ref => |r| return check(r.mutability == .not, goal),
-            .tuple, .array, .closure, .pattern => return structural(s, .{ .tr = tr }, k),
+            .tuple, .array, .closure, .coroutine_closure, .pattern => return structural(s, .{ .tr = tr }, k),
             .infer => |v| return if (v.kind == .general) maybe else yes,
             else => return null,
         },
@@ -408,6 +408,9 @@ fn callable(s: anytype, item: query.LangItem, k: ty.Kind, goal: Term, args: []co
     };
     var params: Term = .no_args;
     var guess = false;
+    // The future of `call_once`, where it is not the one that every other call returns.
+    var moved: ?Def = null;
+    var unsure = false;
     const sig: query.Signature = switch (k) {
         .fn_ptr => |ptr| .{ .regions = ptr.regions, .sig = ptr.sig, .constness = .not, .has_self = false },
         .fn_def => |f| blk: {
@@ -421,8 +424,12 @@ fn callable(s: anytype, item: query.LangItem, k: ty.Kind, goal: Term, args: []co
             guess = info.known == .signature;
             // Only an `AsyncFn*` lets what a call returns borrow from the closure.
             if (k == .coroutine_closure and !async_call and requested != .fn_once) {
-                if (info.lends) return check(false, goal);
+                if (info.moved != null) return check(false, goal);
                 guess = info.known != .all;
+            }
+            if (k == .coroutine_closure and requested == .fn_once) {
+                moved = info.moved;
+                unsure = info.known != .all;
             }
             break :blk info.signature;
         },
@@ -455,7 +462,7 @@ fn callable(s: anytype, item: query.LangItem, k: ty.Kind, goal: Term, args: []co
     // An input still to be inferred can become a type without lifetimes only where the goal has none.
     if (closure and sig.regions == 0 and s.ts.flags(args[1].term()).has_placeholder) return check(false, goal);
     if (guess and requested != .fn_once) return @import("root.zig").ambiguous;
-    const out = values[values.len - 1].term();
+    const out = if (moved) |def| try s.ts.make(.{ .coroutine = .{ .def = def, .args = params } }) else values[values.len - 1].term();
     const p = s.ts.get(goal);
     // The caller has to hold what it gets back. A closure's body has shown that already.
     if (!closure and p == .is_trait) if (s.q.lang(.sized)) |sized| {
@@ -478,6 +485,7 @@ fn callable(s: anytype, item: query.LangItem, k: ty.Kind, goal: Term, args: []co
         };
     }
     if (p == .is_projection) {
+        if (unsure) return @import("root.zig").ambiguous;
         // A function's written output can name an associated type.
         const target = p.is_projection.term.term();
         return try s.says(goal, out, if (erased) try fold.erase(s.ts, target) else target);

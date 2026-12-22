@@ -292,18 +292,23 @@ fn suspend_(c: anytype, e: E, s: *Scope, changes: *Changes, x: *const h.Closure,
     }
     const Taken = std.meta.Child(@TypeOf(out.taken));
     const taken = try c.a.alloc(Taken, inside.captures.len);
-    out.lends = false;
+    out.moved = null;
     for (captures[x.params.len..], taken, inside.captures, 0..) |*cap, *from, own, i| {
         cap.* = own;
-        from.* = if (out.kind == .fn_once) .{ .capture = @intCast(i) } else try lent(c, out, own);
+        from.* = if (out.kind == .fn_once) .{ .capture = @intCast(i) } else try lent(c, x, out, own);
     }
-    const task = try c.a.dupe(t.Closure, out.task);
+    const task = try c.a.alloc(t.Closure, if (out.moved == null) 1 else 2);
+    @memset(task, out.task[0]);
     task[0].captures = captures;
+    if (out.moved) |def| {
+        task[1].def = def;
+        task[1].captures = try std.mem.concat(c.a, t.Capture, &.{ captures[0..x.params.len], out.captures });
+    }
     out.task = task;
     out.taken = taken;
 }
 /// The way to `place` from the captures of the closure that `out` describes.
-fn lent(c: anytype, out: *t.Closure, place: t.Capture) !std.meta.Child(@TypeOf(out.taken)) {
+fn lent(c: anytype, closure: *const h.Closure, out: *t.Closure, place: t.Capture) !std.meta.Child(@TypeOf(out.taken)) {
     for (out.captures, 0..) |cap, i| {
         if (cap.local != place.local or cap.path.len > place.path.len) continue;
         if (for (cap.path, place.path[0..cap.path.len]) |x, y| {
@@ -331,7 +336,7 @@ fn lent(c: anytype, out: *t.Closure, place: t.Capture) !std.meta.Child(@TypeOf(o
                 at = c.table.shallow(f.ty);
             },
         };
-        out.lends = out.lends or !shared;
+        if (!shared) out.moved = closure.moved orelse return error.UnknownClosure;
         return .{ .capture = @intCast(i), .path = path };
     }
     return error.CapturedPlace;
@@ -373,7 +378,7 @@ pub fn infer(c: anytype, e: E, x: *const h.Closure, hint: ?T) anyerror!T {
         .alias => return error.UnnormalizedClosureExpectation,
         else => &.{},
     } else &.{};
-    if (expected.len != 0 and expected.len != x.params.len + 1) return c.fault(e, .mismatched_types, .err, hint.?);
+    if (expected.len != 0 and expected.len != x.params.len + 1) return c.fault(e, .call_arity, .err, hint.?);
     const args = try c.a.alloc(ty.Arg, x.params.len + 1);
     // Each lifetime left out of an input that the source writes is any lifetime.
     const quantified = try c.a.alloc(ty.Arg, x.params.len + 1);
@@ -471,7 +476,7 @@ pub fn close(c: anytype) anyerror!void {
     for (s.open.items) |*o| {
         var out = s.closures.items[o.index];
         try capture(c, o.at, o.scope, &changes, o.x, &out, &o.scope.given);
-        if (o.asked) |kind| if (@backingInt(out.kind) > @backingInt(kind)) return c.fault(o.at, .unsatisfied_bound, c.expr_ty[@backingInt(o.at)], .err);
+        if (o.asked) |kind| if (@backingInt(out.kind) > @backingInt(kind)) return c.fault(o.at, .closure_kind, c.expr_ty[@backingInt(o.at)], .err);
         out.known = .all;
         try suspend_(c, o.at, o.scope, &changes, o.x, &out);
         s.closures.items[o.index] = out;

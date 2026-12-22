@@ -136,7 +136,7 @@ const Lister = struct {
     fn chooses(s: *Lister, callee: T) bool {
         if (s.ts.tag(callee) != .fn_def) return false;
         const d = s.ts.get(callee).fn_def.def;
-        return d.crate < s.q.db.crates.len and s.q.kind(d) == .fn_ and std.mem.eql(u8, s.q.text(s.q.name(d)), chooser) and hasAttribute(s.q, d, "rustc_intrinsic");
+        return !d.isMade() and s.q.kind(d) == .fn_ and std.mem.eql(u8, s.q.text(s.q.name(d)), chooser) and hasAttribute(s.q, d, "rustc_intrinsic");
     }
 
     fn statement(s: *Lister, i: u32, stmt: *const g.Statement) !void {

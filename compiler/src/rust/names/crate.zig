@@ -72,6 +72,9 @@ pub const Options = struct {
     outputs: []const Proc = &.{},
     /// The system libraries that its build script wanted and that are not here: the crate can be checked, not linked.
     without: []const Str = &.{},
+    /// What its build script asked to be linked, and where to look, as it wrote them.
+    links: []const Str = &.{},
+    link_dirs: []const Str = &.{},
     /// Without one, a call of a procedural macro stays a gap.
     expander: ?proc_mod.Expander = null,
     /// Shared by the crates one thread builds in turn. A crate without one makes its own in its arena.
@@ -124,7 +127,7 @@ pub const Spot = struct {
 };
 
 pub const Crate = struct {
-    pub const unsaved = .{ "scratch", "work", "files", "reader" };
+    pub const unsaved = .{ "scratch", "work", "files", "reader", "raw" };
     /// Other crates point to it.
     pub const pointed = .{"table"};
     a: A,
@@ -140,6 +143,8 @@ pub const Crate = struct {
     bytes: usize = 0,
     /// Names the text of the files that macros read inside another macro's arguments. No buffer shows that text.
     included: [32]u8 = @splat(0),
+    /// Files whose very text an `include` macro gave.
+    raw: List(Str) = .empty,
     total: usize = 0,
     resolved: usize = 0,
     buffers: List(defs.Source) = .empty,
@@ -157,6 +162,10 @@ pub const Crate = struct {
     builtins: builtin.State = .{},
     direct: Map(ids.Span, Def) = .empty,
     outputs: Map(Place, Place) = .empty,
+    /// The keys of `outputs`. Nearly every node is asked about, and hardly any has one.
+    called: defs.Inactive = .empty,
+    /// The attributes of an item that a macro replaced and that had derives, with every `cfg_attr` replaced by what it gave.
+    replaced: Map(Place, []const Place) = .empty,
     provided: Map(Place, *const Proc) = .empty,
     inactive: defs.Inactive = .empty,
     params: Map(Key, Def) = .empty,
@@ -413,7 +422,7 @@ pub const Crate = struct {
         }
     }
     pub fn output(c: *const Crate, p: Place) ?Place {
-        return c.outputs.get(p);
+        return if (c.called.contains(p)) c.outputs.get(p) else null;
     }
     pub fn expansion(c: *const Crate, p: Place) ?ids.Buffer {
         return (c.output(p) orelse return null).buffer;
@@ -498,6 +507,21 @@ pub const Crate = struct {
             return defs.integerName(c.text(name));
         }
         return null;
+    }
+    /// Whether an item around `owner` has the parameter, which no item inside may name.
+    pub fn outerParameter(c: *const Crate, owner: Def, name: Symbol, ns: defs.Namespace) bool {
+        const rows = c.home(owner).rows;
+        const kinds = rows.items(.kind);
+        const parents = rows.items(.parent);
+        var d = owner;
+        while (d != c.table.root) : (d = parents[d.index]) {
+            if (c.params.get(.{ .owner = d, .name = name })) |param| if ((kinds[param.index] == .param_const) == (ns == .values)) return true;
+            if (name == @import("../symbols.zig").known("Self")) switch (kinds[d.index]) {
+                .trait, .impl, .struct_, .union_, .enum_ => return true,
+                else => {},
+            };
+        }
+        return false;
     }
     pub fn segments(c: *const Crate, p: Place, buf: []Symbol) []Symbol {
         const t = c.ast(p.buffer);
@@ -603,7 +627,8 @@ pub const Crate = struct {
         if (problem == null and !global and seg.len > 1 and ns != .macros) {
             if (std.meta.stringToEnum(@import("defs.zig").Prim, c.text(seg[0]))) |prim| if (prim != .never) return .{ .res = .{ .prim = prim }, .unresolved = @intCast(seg.len - 1) };
         }
-        try c.fault(p, problem orelse .unresolved_path, c.text(seg[0]));
+        const outer = !global and c.outerParameter(owner, seg[0], if (seg.len > 1) .types else ns);
+        try c.fault(p, problem orelse if (outer) .outer_parameter else .unresolved_path, c.text(seg[0]));
         return .{ .res = .err };
     }
     pub fn add(c: *Crate, r: defs.Row, m: attrs_mod.Attrs) !Def {
@@ -668,7 +693,10 @@ pub const Crate = struct {
         try c.owners.addBuffer(c.work, kept.capacity());
         c.bytes += src.len;
         for (kept.errors.items) |e| try c.issues.append(c.a, .{ .place = p, .token = e.token, .code = .syntax, .text = e.message });
-        if (from == .call) try c.outputs.put(c.work, from.call, p);
+        if (from == .call) {
+            try c.outputs.put(c.work, from.call, p);
+            try c.called.put(c.a, from.call, {});
+        }
         return p;
     }
     /// Leave the lane: what later stages read moves to `c.a` at its exact size.
