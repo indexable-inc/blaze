@@ -1091,6 +1091,16 @@ test "rust.flow a projection that a bound keeps from its impl still has the life
     });
 }
 
+test "rust.flow a projection whose impl takes its value from the projection stands for itself" {
+    const items = " trait Call<A>{type O; fn call(&self,a:A)->Self::O;} trait Unary<A>:Call<A,O=<Self as Unary<A>>::R>{type R;} impl<F,A,R> Unary<A> for F where F:Call<A,O=R>{type R=R;}";
+    try sources(false, [_]struct { []const u8, u16 }{
+        .{ "fn f<'a,F:Unary<&'a i32>>(g:F,x:&'a i32)->F::R{let y=g.call(x); y}" ++ items, 0 },
+    });
+    try sources(false, [_]struct { enum { refused }, []const u8, u16 }{
+        .{ .refused, "fn f<'a,'b,F:Unary<&'a i32>+Unary<&'b i32>>(g:F,x:&'b i32)-><F as Unary<&'a i32>>::R{let y=<F as Call<&'b i32>>::call(&g,x); y}" ++ items, 1 },
+    });
+}
+
 test "rust.flow a reference lent again to an argument is not in use until the call" {
     try sources(false, [_]struct { []const u8, u16 }{
         .{ "fn f(x:&mut (i32,i32))->i32{g(x,x.0)} fn g(x:&mut (i32,i32),y:i32)->i32{y}", 0 },
