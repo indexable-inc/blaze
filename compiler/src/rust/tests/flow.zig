@@ -1851,6 +1851,14 @@ test "rust.flow what a match leaves when it takes a value that has a destructor 
     });
 }
 
+test "rust.flow an operand that waits ends before the temporaries of its statement" {
+    try sources(false, [_]struct { []const u8, u16 }{
+        .{ "fn f(){let m=1; c(b(&m),see(&g()));} struct B<'a>(*mut &'a i32); impl<'a> D for B<'a>{fn release(&mut self){}} struct G(i32); impl D for G{fn release(&mut self){}} fn g()->G{G(1)} fn b<'a>(x:&'a i32)->B<'a>{loop{}} fn see(x:&G)->&i32{&x.0} fn c<'a>(x:B<'a>,y:&'a i32)->i32{1}", 0 },
+        .{ "fn f(){let m=1; let r=c(b(&m),match o(&g()){O::A(x)=>x,O::B=>return}); r;} struct B<'a>(*mut &'a i32); impl<'a> D for B<'a>{fn release(&mut self){}} struct G(i32); impl D for G{fn release(&mut self){}} fn g()->G{G(1)} fn b<'a>(x:&'a i32)->B<'a>{loop{}} enum O<T>{A(T),B} fn o(x:&G)->O<&i32>{O::A(&x.0)} fn c<'a>(x:B<'a>,y:&'a i32)->i32{1}", 0 },
+        .{ "fn f(m:&i32)->i32{c(b(m),see(&g()))} struct B<'a>(*mut &'a i32); impl<'a> D for B<'a>{fn release(&mut self){}} struct G(i32); impl D for G{fn release(&mut self){}} fn g()->G{G(1)} fn b<'a>(x:&'a i32)->B<'a>{loop{}} fn see(x:&G)->&i32{&x.0} fn c<'a>(x:B<'a>,y:&'a i32)->i32{1}", 716 },
+    });
+}
+
 test "rust.flow a borrowed constant lives forever" {
     try sources(false, [_]struct { []const u8, u16 }{
         .{ "fn f()->&'static [i32] {const S:&[i32]=&[1,-2]; S}", 0 },

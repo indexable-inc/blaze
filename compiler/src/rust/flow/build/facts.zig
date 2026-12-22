@@ -639,7 +639,7 @@ pub fn indirect(s: anytype, callee: hir.Expr, args: hir.Range(hir.Expr), res: ty
         return .{ method, try operands(s, args, callee) };
     const at = std.math.cast(u32, s.operands.items.len) orelse return error.TooManyOperands;
     _ = try s.operands.addManyAsSlice(s.a, 2);
-    const self = try s.operand(callee);
+    const self = try s.queued(callee);
     const input = s.ts.items(item.args)[1].term();
     const packed_args: g.Operand = if (input == ty.Ty.unit) .{ .constant = .{ .ty = .unit, .value = .zero_sized } } else blk: {
         const fields = try operands(s, args, null);
@@ -657,11 +657,11 @@ fn evaluate(s: anytype, exprs: []const hir.Expr, receiver: ?hir.Expr) anyerror!g
     const count = try std.math.add(u32, @intCast(exprs.len), @intFromBool(receiver != null));
     _ = try s.operands.addManyAsSlice(s.a, count);
     if (receiver) |e| {
-        const v = try s.operand(e);
+        const v = try s.queued(e);
         s.operands.items[at] = v;
     }
     for (exprs, at + @as(usize, @intFromBool(receiver != null))..) |e, i| {
-        const v = try s.operand(e);
+        const v = try s.queued(e);
         s.operands.items[i] = v;
     }
     return .{ .start = at, .len = count };
@@ -704,7 +704,7 @@ pub fn construct(s: anytype, i: usize, dest: g.Place) anyerror!bool {
             for (s.h.list(x.fields)) |field| {
                 const j = s.facts.field_index.get(.{ .def = item, .name = field.name }) orelse return error.GapRecordField;
                 if (j >= count) return error.InvalidRecordField;
-                const value = try s.operand(field.value);
+                const value = try s.queued(field.value);
                 s.operands.items[at + j] = value;
             }
             if (x.base == .value) {
@@ -733,6 +733,8 @@ pub fn projectedPlace(s: anytype, i: usize, exprs: []const hir.Expr) anyerror!g.
     const mut = s.facts.projected.get(item.def) orelse return error.GapOperatorSignature;
     const reference = try s.ts.make(.{ .ref = .{ .region = .re_erased, .mutability = mut, .ty = s.t.expr_ty[i] } });
     const result = try s.temp(reference, s.h.expr_origins[i]);
+    const waiting = s.waiting;
     try s.dispatch(i, result, try arguments(s, exprs));
+    try s.release(waiting, s.h.expr_origins[i]);
     return s.project(result, .deref);
 }
