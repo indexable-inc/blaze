@@ -183,6 +183,7 @@ const Work = struct {
     input: S,
     args: ?S,
     places: []const Location = &.{},
+    regions: []const host.server.Region = &.{},
     wide: bool = false,
     /// Why it wants the files of the package.
     why: S = "",
@@ -290,9 +291,13 @@ const Run = struct {
         for (w.places) |p| {
             cache.add(&h, p.file);
             for ([_]u64{ p.start, p.end, p.line, p.column }) |n| cache.add(&h, dense.one(&n));
-            cache.add(&h, p.text orelse "");
             cache.add(&h, dense.one(&p.context));
             cache.add(&h, dense.one(&p.call));
+        }
+        for (w.regions) |part| {
+            cache.add(&h, part.file);
+            cache.add(&h, dense.one(&part.start));
+            cache.add(&h, part.text);
         }
         // They have numbers too, which the ones that the macro makes come after.
         if (w.variables.len != 0) {
@@ -335,7 +340,7 @@ const Run = struct {
     }
 
     fn request(w: *const Work) batch.Request {
-        return .{ .index = w.index, .globals = .{ def_site, call_site, mixed_site }, .spans = w.places, .unplaced = @intCast(w.origins.len), .input = w.input, .attribute = w.args };
+        return .{ .index = w.index, .globals = .{ def_site, call_site, mixed_site }, .spans = w.places, .regions = w.regions, .unplaced = @intCast(w.origins.len), .input = w.input, .attribute = w.args };
     }
 
     fn launch(r: *Run, works: []const Work) !void {
@@ -402,7 +407,7 @@ const Run = struct {
         var more = w.*;
         switch (answer) {
             .positions => {
-                more.places = r.locate(w) catch |err| return r.failed(w.call, err, "");
+                r.locate(&more) catch |err| return r.failed(w.call, err, "");
                 return r.pending.append(r.a, more);
             },
             .refused, .panicked => |why| if (!w.wide) {
@@ -469,13 +474,15 @@ const Run = struct {
     }
 
     /// Where each span stands. A token that another macro wrote stands where the call does.
-    fn locate(r: *Run, w: *const Work) ![]const Location {
+    fn locate(r: *Run, w: *Work) !void {
         const at = r.calls[w.call].at;
         const call = try r.c.find(at, null) orelse return error.MacroCallWithoutPlace;
         const list = try r.a.alloc(Location, w.origins.len);
+        const Part = struct { file: S, bytes: S, start: u64, end: u64 };
+        const parts = try r.a.alloc(Part, list.len);
         const cursor = &r.cursor;
         const number = r.numbered(at);
-        for (list, w.origins, w.until, 1..) |*loc, o, until, own| {
+        for (list, parts, w.origins, w.until, 1..) |*loc, *part, o, until, own| {
             const spot = (if (own > 3 and o.context == .root) try r.c.find(.{ .buffer = o.span.buffer, .node = .none }, o.span.token) else null) orelse call;
             var end = spot.offset + spot.len;
             if (until != own) {
@@ -487,9 +494,30 @@ const Run = struct {
             end = @min(end, spot.bytes.len);
             try cursor.move(r.a, spot.bytes, spot.offset);
             const context: u32 = if (own <= host.server.mixed_context) @intCast(own) else if (o.context == .root) 0 else try std.math.add(u32, host.server.mixed_context, @backingInt(o.context));
-            loc.* = .{ .context = context, .call = if (own <= host.server.mixed_context) number else 0, .file = spot.file, .local = spot.file, .start = spot.offset, .end = end, .line = cursor.line, .column = cursor.column, .parent = null, .source = @fromBackingInt(@as(u32, @intCast(own))), .text = spot.bytes[spot.offset..end], .variable = if (w.variables.len != 0) w.variables[own - 1] else 0 };
+            loc.* = .{ .context = context, .call = if (own <= host.server.mixed_context) number else 0, .file = spot.file, .local = spot.file, .start = spot.offset, .end = end, .line = cursor.line, .column = cursor.column, .parent = null, .source = @fromBackingInt(@as(u32, @intCast(own))), .variable = if (w.variables.len != 0) w.variables[own - 1] else 0 };
+            part.* = .{ .file = spot.file, .bytes = spot.bytes, .start = spot.offset, .end = end };
         }
-        return list;
+        std.mem.sort(Part, parts, {}, struct {
+            fn before(_: void, x: Part, y: Part) bool {
+                return switch (std.mem.order(u8, x.file, y.file)) {
+                    .lt => true,
+                    .gt => false,
+                    .eq => x.start < y.start,
+                };
+            }
+        }.before);
+        // Tokens of one call stand together, but what a macro wrote can be anywhere in the file.
+        const most_gap = 1 << 14;
+        var regions: std.ArrayList(host.server.Region) = .empty;
+        var i: usize = 0;
+        while (i < parts.len) {
+            var whole = parts[i];
+            i += 1;
+            while (i < parts.len and parts[i].start <= whole.end + most_gap and std.mem.eql(u8, parts[i].file, whole.file)) : (i += 1) whole.end = @max(whole.end, parts[i].end);
+            try regions.append(r.a, .{ .file = whole.file, .start = whole.start, .text = whole.bytes[@intCast(whole.start)..@intCast(whole.end)] });
+        }
+        w.places = list;
+        w.regions = regions.items;
     }
 };
 
@@ -682,8 +710,8 @@ test "rust.host confined macros answer an ordinary crate, once per input" {
     try Dir.cwd().writeFile(t.io, .{ .sub_path = try join(a, &.{ dir, "notes" }), .data = "Noted" });
     var wide: std.atomic.Value(bool) = .init(false);
     var m: Macros = .{ .wide = &wide, .io = t.io, .home = home, .worker = try join(a, &.{ root, "worker" }), .library = try join(a, &.{ root, "macros.dylib" }), .tools = "", .records = records, .program = Fixture.program, .ids = &.{ @splat(1), null } };
-    const calls = "#[derive(m::Show)] struct A { #[show] a: u8 }\nm::same!{ #[derive(m::Show)] pub struct B; }\n m::placed!{ x } m::reads!{} m::opens!{}\n#[derive(m::Show)] enum E {}\n#[m::beside(Extra)] #[derive(m::Show)] struct F; impl F { #[m::beside()] fn f(&self) {} }\nm::joined!{ x + yz }";
-    const made = [_]S{ "AShown", "B", "BShown", "Line3Column14", "Noted", "Closed", "Extra", "FShown", "Line6Column13To19" };
+    const calls = "#[derive(m::Show)] struct A { #[show] a: u8 }\nm::same!{ #[derive(m::Show)] pub struct B; }\n m::placed!{ x } m::reads!{} m::opens!{}\n#[derive(m::Show)] enum E {}\n#[m::beside(Extra)] #[derive(m::Show)] struct F; impl F { #[m::beside()] fn f(&self) {} }\nm::joined!{ x + yz }\nm::parts!{ ab /* é */ cd }";
+    const made = [_]S{ "AShown", "B", "BShown", "Line3Column14", "Noted", "Closed", "Extra", "FShown", "Line6Column13To19", "Parts" };
     // One crash does not take the calls beside it along.
     try Fixture.check(a, &m, dir, calls ++ " m::crash!{}", &made, &.{ "crash: Host", "Show panicked: only structs" });
     try Fixture.check(a, &m, dir, "m::real!{} m::real!{ x }", &.{"Real"}, &.{"real panicked: no hosts: Os { code: 1, kind: PermissionDenied, message: \"Operation not permitted\" } (the sandbox refused /etc/hosts)"});

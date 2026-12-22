@@ -265,7 +265,7 @@ test "rust.host parsed streams own text and preserve groups, joint punctuation a
     defer arena.deinit();
     const a = arena.allocator();
     const site: b.Span = @fromBackingInt(1);
-    var s = Server{ .a = a, .spans = &.{.{ .start = 0, .end = 1, .file = "test", .local = null, .parent = null, .source = site, .line = 1, .column = 1, .text = "x", .context = 0 }}, .call_site = site };
+    var s = Server{ .a = a, .spans = &.{.{ .start = 0, .end = 1, .file = "test", .local = null, .parent = null, .source = site, .line = 1, .column = 1, .context = 0 }}, .call_site = site };
     const cases = [_]struct { S, ?S }{
         .{ "", "" },
         .{ "(r#match::item('a, [1.0e-3f64,0x1_au32]))", "(r#match :: item ('a , [1.0e-3f64 , 0x1_au32]))" },

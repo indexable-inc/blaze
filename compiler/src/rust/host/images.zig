@@ -262,8 +262,8 @@ fn ready(a: A) !S {
     for ([_]S{ cache.version, @import("records.zig").version, &macroProgram(@splat(0)) }) |part| cache.add(&h, part);
     // The tools of a store have to read what this checkout sends them.
     const one: @import("bridge.zig").Span = @fromBackingInt(1);
-    const place: host.server.Location = .{ .file = "a", .local = "a", .start = 1, .end = 2, .line = 3, .column = 4, .parent = one, .source = one, .text = "a", .context = 5, .call = 6, .variable = 1 };
-    cache.add(&h, try @import("batch.zig").encode(a, &.{.{ .index = 0, .globals = @splat(one), .spans = &.{place}, .input = "a" }}, "a", "a", &.{}, &[_]m.Env{}));
+    const place: host.server.Location = .{ .file = "a", .local = "a", .start = 1, .end = 2, .line = 3, .column = 4, .parent = one, .source = one, .context = 5, .call = 6, .variable = 1 };
+    cache.add(&h, try @import("batch.zig").encode(a, &.{.{ .index = 0, .globals = @splat(one), .spans = &.{place}, .regions = &.{.{ .file = "a", .start = 1, .text = "a" }}, .input = "a" }}, "a", "a", &.{}, &[_]m.Env{}));
     const absolute = if (@import("builtin").os.tag == .windows) "C:\\a" else "/a";
     for (try @import("../package/units.zig").emit(a, &nodes, .{})) |unit| {
         if (unit.target.kind != .build) continue;

@@ -43,6 +43,20 @@ pub fn joined(input: TokenStream) -> TokenStream {
     unit(&format!("Line{}Column{}To{}", all.line(), all.column(), all.column() + all.byte_range().len()))
 }
 
+/// The ends of the input, and the text from the first token to the last.
+#[proc_macro]
+pub fn parts(input: TokenStream) -> TokenStream {
+    let spans: Vec<_> = input.into_iter().map(|t| t.span()).collect();
+    let (first, last) = (spans[0], spans[spans.len() - 1]);
+    let all = first.join(last).unwrap();
+    assert_eq!(all.source_text().unwrap(), "ab /* \u{e9} */ cd");
+    assert_eq!((all.end().line(), all.end().column()), (last.line(), last.column() + 2));
+    assert_eq!(all.end().byte_range(), last.end().start().byte_range());
+    assert_eq!(all.start().byte_range(), first.byte_range().start..first.byte_range().start);
+    assert_eq!(all.start().source_text().unwrap(), "");
+    unit("Parts")
+}
+
 /// Reads a file of the package that calls it.
 #[proc_macro]
 pub fn reads(_: TokenStream) -> TokenStream {

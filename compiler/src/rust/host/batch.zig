@@ -16,6 +16,8 @@ pub const Request = struct {
     spans: []const api.Location,
     /// How many spans there are when `spans` leaves out their places.
     unplaced: u32 = 0,
+    /// The text of all `spans`.
+    regions: []const api.Region = &.{},
     input: S,
     attribute: ?S = null,
 
@@ -66,10 +68,15 @@ pub fn encode(a: A, requests: []const Request, source: S, out_dir: ?S, reads: []
         }
         try field(&out, a, u32, std.math.cast(u32, request.sent()) orelse return error.TooManyMacroSpans);
         try out.append(a, @intFromBool(request.spans.len != 0));
+        try field(&out, a, u32, std.math.cast(u32, request.regions.len) orelse return error.TooManyMacroSpans);
+        for (request.regions) |region| {
+            try blob(&out, a, region.file);
+            try field(&out, a, u64, region.start);
+            try blob(&out, a, region.text);
+        }
         for (request.spans) |loc| {
             try blob(&out, a, loc.file);
             try optional(&out, a, loc.local);
-            try optional(&out, a, loc.text);
             try field(&out, a, u32, if (loc.parent) |id| @backingInt(id) else 0);
             try field(&out, a, u32, @backingInt(loc.source));
             for ([_]u64{ loc.start, loc.end, loc.line, loc.column }) |v| try field(&out, a, u64, v);
@@ -122,12 +129,15 @@ pub fn serve(a: A, registry: []const Registration, packet: S, refused: ?Refused)
         for (&globals) |*span| span.* = try r.handle(b.Span);
         const n = try r.number(u32);
         const placed = try r.flag();
-        if (placed and n > r.rest.len / 66) return error.TruncatedBridgeFrame;
+        if (placed and n > r.rest.len / 65) return error.TruncatedBridgeFrame;
+        const pieces = try r.number(u32);
+        if (pieces > r.rest.len / 24) return error.TruncatedBridgeFrame;
+        const regions = try mem.alloc(api.Region, pieces);
+        for (regions) |*region| region.* = .{ .file = try r.text(), .start = try r.number(u64), .text = try r.text() };
         const spans = try mem.alloc(api.Location, if (placed) n else 0);
         for (spans) |*loc| {
             loc.file = try r.text();
             loc.local = if (try r.flag()) null else try r.text();
-            loc.text = if (try r.flag()) null else try r.text();
             const parent = try r.number(u32);
             loc.parent = if (parent == 0) null else @fromBackingInt(parent);
             loc.source = try r.handle(b.Span);
@@ -141,7 +151,7 @@ pub fn serve(a: A, registry: []const Registration, packet: S, refused: ?Refused)
             loc.variable = try r.number(u32);
             if (loc.variable > n) return error.UnknownBridgeSpan;
         }
-        var s = api.Server{ .a = mem, .spans = spans, .unplaced = n, .roots = base.roots, .env = base.env };
+        var s = api.Server{ .a = mem, .spans = spans, .regions = regions, .unplaced = n, .roots = base.roots, .env = base.env };
         const attr = !try r.flag();
         if (attr != reg.attribute) return error.InvalidMacroArity;
         var ids: [2]b.Stream = undefined;
@@ -159,6 +169,8 @@ pub fn serve(a: A, registry: []const Registration, packet: S, refused: ?Refused)
                     try field(&out, a, u32, @backingInt(d.place));
                     try field(&out, a, u32, @backingInt(d.end));
                     try field(&out, a, u32, @backingInt(d.context));
+                    try field(&out, a, u32, d.skip);
+                    try field(&out, a, u32, d.cut);
                 }
                 try blob(&out, a, diagnostics);
             } else |err| try refuse(&out, a, "", err),
@@ -204,10 +216,10 @@ pub const Reading = struct {
                 const frame = try r.take(try r.number(u64));
                 const sent = request.sent();
                 const count = try r.number(u32);
-                if (count > r.rest.len / 12) return error.TruncatedBridgeFrame;
+                if (count > r.rest.len / 20) return error.TruncatedBridgeFrame;
                 const derived = try a.alloc(api.Derived, count);
                 for (derived) |*d| {
-                    d.* = .{ .place = try r.handle(b.Span), .end = try r.handle(b.Span), .context = try r.handle(b.Span) };
+                    d.* = .{ .place = try r.handle(b.Span), .end = try r.handle(b.Span), .context = try r.handle(b.Span), .skip = try r.number(u32), .cut = try r.number(u32) };
                     if (@backingInt(d.place) > sent or @backingInt(d.end) > sent or @backingInt(d.context) > sent) return error.UnknownBridgeSpan;
                 }
                 try groups.validate(frame, sent + count);
@@ -252,6 +264,8 @@ test "rust.host answers of one batch stay apart, and a torn one is refused" {
     try field(&out, a, u32, 2);
     try field(&out, a, u32, 2);
     try field(&out, a, u32, 1);
+    try field(&out, a, u32, 0);
+    try field(&out, a, u32, 7);
     try blob(&out, a, try @import("diagnostics.zig").encode(a, &.{}));
     try refuse(&out, a, "span_join", error.UnsupportedBridgeMethod);
     try out.append(a, @backingInt(Status.positions));
@@ -259,7 +273,7 @@ test "rust.host answers of one batch stay apart, and a torn one is refused" {
     const requests: [4]Request = @splat(request);
     const got = try answers(a, out.items, &requests);
     try t.expectEqualStrings("no", got[0].panicked);
-    try t.expectEqualDeep(api.Derived{ .place = two, .end = two, .context = one }, got[1].expanded.derived[0]);
+    try t.expectEqualDeep(api.Derived{ .place = two, .end = two, .context = one, .cut = 7 }, got[1].expanded.derived[0]);
     try t.expectEqualStrings("UnsupportedBridgeMethod span_join", got[2].refused);
     try t.expect(got[3] == .positions);
     for (0..out.items.len) |n| if (answers(a, out.items[0..n], &requests)) |_| return error.AcceptedTornAnswer else |_| {};
