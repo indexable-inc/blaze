@@ -141,12 +141,24 @@ pub const Sources = struct {
     variance: [512]Ref,
     reach: [512]Ref,
     orders: [256]Ref,
+    picks: [1024]Ref,
+
+    // An answer that is taken from a table without its sources is a read that no later check knows of.
+    comptime {
+        for (@typeInfo(Cache).@"struct".field_names, @typeInfo(Cache).@"struct".field_types) |name, T| {
+            const table = switch (T) {
+                Variance, Orders => T,
+                else => if (@typeInfo(T) == .array) T else continue,
+            };
+            if (!@hasField(Sources, name)) @compileError("the table '" ++ name ++ "' of Cache, a " ++ @typeName(table) ++ ", needs a field of that name in Sources, and met() and made()");
+        }
+    }
 
     pub fn create(a: std.mem.Allocator, size: enum { small, wide }) error{OutOfMemory}!*Sources {
         const s = try a.create(Sources);
         s.slots = try a.alloc(Ref, if (size == .wide) 1 << Wide.slot_bits else @typeInfo(@FieldType(Cache, "slots")).array.len);
         s.forms = try a.alloc(Ref, if (size == .wide) 1 << Wide.form_bits else @typeInfo(@FieldType(Cache, "forms")).array.len);
-        inline for (.{ s.slots, s.forms, &s.variance, &s.reach, &s.orders }) |list| @memset(list, .faulty);
+        inline for (.{ s.slots, s.forms, &s.variance, &s.reach, &s.orders, &s.picks }) |list| @memset(list, .faulty);
         return s;
     }
 };
@@ -196,9 +208,9 @@ pub const Cache = struct {
     fn slot(c: *Cache, k: u64) *std.atomic.Value(u64) {
         return if (c.wide) |w| &w.slots[c.slotAt(k)] else &c.slots[c.slotAt(k)];
     }
-    fn pick(c: *Cache, k: u128) *Pick {
+    fn pickAt(k: u128) usize {
         const h = (@as(u64, @truncate(k)) ^ @as(u64, @truncate(k >> 64))) *% 0x9e3779b97f4a7c15;
-        return &c.picks[h >> 54];
+        return h >> 54;
     }
     fn form(c: *Cache, k: u64) *Normal {
         return if (c.wide) |w| &w.forms[c.formAt(k)] else &c.forms[c.formAt(k)];
@@ -1276,10 +1288,14 @@ pub fn Solver(comptime Q: type) type {
         pub fn selection(s: *Self, tr: Def, args: Term, debts: enum { kept, ignored }) anyerror!?Instance {
             const shared = !args.isLocal() and !s.env.isLocal() and s.trace == null;
             const key = @as(u128, @as(u32, @bitCast(tr))) << 64 | @as(u64, @backingInt(s.env)) << 32 | @backingInt(args);
-            if (shared) if (s.cache.pick(key).get(key)) |hit| if (!hit.owes or debts == .ignored) {
+            const at = Cache.pickAt(key);
+            if (shared) if (s.cache.picks[at].get(key)) |hit| if (!hit.owes or debts == .ignored) {
+                s.cache.met(s.q, .picks, at);
                 s.regional = s.regional or hit.ignores;
                 return hit.inst;
             };
+            const making: Making = .start(s.q, s.cache);
+            defer making.end();
             const outside = s.regional;
             s.regional = false;
             defer s.regional = s.regional or outside;
@@ -1287,8 +1303,10 @@ pub fn Solver(comptime Q: type) type {
             const cycles = s.cycles;
             const owed = s.table.owed.items.len;
             const inst = try s.selected(tr, args);
-            if (shared and reads == s.closure_reads and cycles == s.cycles and (inst == null or !inst.?.args.isLocal()))
-                s.cache.pick(key).put(key, .{ .inst = inst, .ignores = s.regional, .owes = s.table.owed.items.len != owed });
+            if (shared and reads == s.closure_reads and cycles == s.cycles and (inst == null or !inst.?.args.isLocal())) {
+                s.cache.picks[at].put(key, .{ .inst = inst, .ignores = s.regional, .owes = s.table.owed.items.len != owed });
+                s.cache.made(s.q, .picks, at);
+            }
             return inst;
         }
         fn selected(s: *Self, tr: Def, args: Term) anyerror!?Instance {
