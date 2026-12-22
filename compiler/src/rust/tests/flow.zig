@@ -556,6 +556,8 @@ test "rust.flow loans through calls, aggregates and stores" {
         .{ .refused, "fn f<'a>(x:&'a u8) {<u8 as Fc<'static>>::D::text(V(x))} struct V<'a>(&'a u8); trait Fc<'a>{type D:Tx<'a>;} trait Tx<'a>{fn text(x:V<'a>);} impl<'a> Fc<'a> for u8{type D=W<'a>;} struct W<'a>(&'a u8); impl<'a> Tx<'a> for W<'a>{fn text(x:V<'a>){}}", 1 },
         // The fields of a type need these bounds, and nobody wrote them.
         .{ .refused, "fn f<T>() {let _:O<Hd<'static,T>>=O::N;} struct Hd<'a,T>(Md<'a,T>); struct Md<'a,T>(&'a T); enum O<T>{N,Y(T)}", 310 },
+        // A lifetime that a fn pointer binds bounds no lifetime of the type that holds it.
+        .{ .refused, "fn f<'a,'b>(_:V<'a,'b>,y:&'b u8)->&'a u8 {y} struct V<'a,'b>(for<'x> fn(&'x &'b u8,&'a u8));", 1 },
         .{ .refused, "fn f<'c>(x:&'c u8) {let _:O<Hd<'static,&'c u8>>=O::N;} struct Hd<'a,T>(Md<'a,T>); struct Md<'a,T>(&'a T); enum O<T>{N,Y(T)}", 1 },
         .{ .refused, "fn f(mut x:i32)->i32 {let v=wrap(&x); x=2; *v.x} struct V<'a>{x:&'a i32} fn wrap<'a>(x:&'a i32)->V<'a>{V{x}}", 506 },
         .{ .refused, "fn f(x:&mut [(i32,i32);2],i:usize)->i32 {let a=&mut x[i].1; let [ref mut b,_]=*x; *a=2; b.1=1; b.1}", 499 },
