@@ -570,9 +570,15 @@ pub const SsaBuilder = struct {
     }
 
     pub fn invoke(self: *SsaBuilder, callee: ssa.Callee, sig: ssa.Signature, args: []const ValueId) !ValueId {
-        if (sig.params.len != args.len) return error.CallArity;
+        const first: usize = @intFromBool(sig.result == .pair64);
+        if (sig.params.len + first != args.len) return error.CallArity;
+        if (first != 0) {
+            if (args[0] >= self.insts.len) return error.InvalidPairSlot;
+            const slot = self.insts.get(args[0]);
+            if (slot.op != .stack_alloc or slot.lhs < 16) return error.InvalidPairSlot;
+        }
         if (args.len > MAX_PARAMS) return error.TooManyCallArgs;
-        for (args, sig.params) |arg, expected| {
+        for (args[first..], sig.params) |arg, expected| {
             if (arg >= self.insts.len or expected == .void or self.insts.items(.ty)[self.resolve(arg)] != expected) return error.CallArgumentType;
         }
         return switch (callee) {

@@ -407,9 +407,10 @@ test "rust.code direct calls pass word tails and return both limbs" {
         var map: api.calls.Instances = .{};
         try map.put(a, item, .{ .id = id, .signature = sig });
         const entry = try module.addFunction(a, try api.lowerWith(a, ts, &caller, .{ .instances = &map }));
+        for (module.functions.items) |*f| try @import("../../ir/opt/validate.zig").validateFunc(a, f, &module);
         var code = try publish(a, &module);
         defer code.deinit();
-        const run = try code.getFn(*const fn (*[2]u64, u64, u64) callconv(.c) void, entry);
+        const run = try code.getFn(*const fn (u64, u64) callconv(.c) u128, entry);
         var bodies: api.evaluator.Bodies = .{};
         try bodies.put(a, item, &callee);
         var scratch = std.heap.ArenaAllocator.init(t.allocator);
@@ -420,13 +421,12 @@ test "rust.code direct calls pass word tails and return both limbs" {
         for (0..2048) |_| {
             const x = rng.int(u64);
             const y = rng.int(u64);
-            var result: [2]u64 = undefined;
-            run(&result, x, y);
+            const result = run(x, y);
             const sum: u128 = x *% ((count + 1) / 2) +% y *% (count / 2);
             defer _ = scratch.reset(.retain_capacity);
             const expected = try api.evaluator.evalProgram(scratch.allocator(), ts, &caller, &.{ x, y }, &bodies, count + 4);
             try t.expectEqual(sum * sum, expected);
-            try t.expectEqual(expected, @as(u128, result[1]) << 64 | result[0]);
+            try t.expectEqual(expected, result);
         }
     }
 }

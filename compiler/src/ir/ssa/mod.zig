@@ -96,6 +96,14 @@ pub const Signature = struct { params: []const IrType, result: IrType };
 pub const Callee = union(enum) { direct: FnId, indirect: ValueId };
 
 pub const Function = struct {
+    pub fn physicalArgs(self: *const Function, i: usize) []const ValueId {
+        return self.callArgsOf(i)[@intFromBool(self.insts.items(.ty)[i] == .pair64)..];
+    }
+
+    pub fn pairSlot(self: *const Function, v: ValueId) bool {
+        return v < self.insts.len and self.insts.items(.op)[v] == .stack_alloc and self.insts.items(.lhs)[v] >= 16;
+    }
+
     pub fn signature(self: *const Function) Signature {
         return .{ .params = self.param_types[0..self.param_count], .result = self.ret_type };
     }

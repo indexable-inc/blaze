@@ -9,7 +9,7 @@ fn spelling(t: ssa.IrType) ![]const u8 {
         .u8 => "uchar",
         .i1 => "bool",
         .void => "void",
-        .u16, .f32, .f64, .u8x8, .u8x16, .u16x4, .u16x8, .u32x2, .u32x4, .u64x1, .u64x2, .f32x2, .f32x4, .f64x1, .f64x2 => return error.UnsupportedGpuOp,
+        .u16, .f32, .f64, .u8x8, .u8x16, .u16x4, .u16x8, .u32x2, .u32x4, .u64x1, .u64x2, .f32x2, .f32x4, .f64x1, .f64x2, .pair64 => return error.UnsupportedGpuOp,
     };
 }
 

@@ -231,7 +231,7 @@ pub fn compileFunction(
                         .u32 => if (load) enc.ldar32(rt, ptr) else enc.stlr32(rt, ptr),
                         .u16 => if (load) enc.ldarh(rt, ptr) else enc.stlrh(rt, ptr),
                         .u8 => if (load) enc.ldarb(rt, ptr) else enc.stlrb(rt, ptr),
-                        .void, .ptr, .i1, .f32, .f64, .u8x8, .u8x16, .u16x4, .u16x8, .u32x2, .u32x4, .u64x1, .u64x2, .f32x2, .f32x4, .f64x1, .f64x2 => return error.UnsupportedOp,
+                        .void, .ptr, .i1, .f32, .f64, .u8x8, .u8x16, .u16x4, .u16x8, .u32x2, .u32x4, .u64x1, .u64x2, .f32x2, .f32x4, .f64x1, .f64x2, .pair64 => return error.UnsupportedOp,
                     });
                     if (load and dst.tag != .none) try emitStoreToLoc(allocator, code, dst, rt);
                 },
@@ -468,7 +468,13 @@ pub fn compileFunction(
                     }
                 },
                 .ret => {
-                    if (lhss[i] != NONE) {
+                    if (func.ret_type == .pair64) {
+                        if (mode.isSfi() or !func.pairSlot(lhss[i])) return error.UnsupportedOp;
+                        const slot = locs[lhss[i]];
+                        if (slot.tag != .stack_obj) return error.UnsupportedOp;
+                        try emitLoadMem(allocator, code, .load64, 0, SP, slot.val);
+                        try emitLoadMem(allocator, code, .load64, 1, SP, slot.val + 8);
+                    } else if (lhss[i] != NONE) {
                         const rret = try emitLoadFromLoc(allocator, code, func, mode, locs[lhss[i]], 0);
                         if (mode == .native and func.ret_type.isFloat()) {
                             try code.append(allocator, enc.precision(enc.fmovGprToD(0, rret), func.ret_type == .f32));

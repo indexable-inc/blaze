@@ -147,7 +147,9 @@ pub fn validateFuncWithScratch(scratch: Allocator, func: *const Function, module
                         if (lhss[i] == NONE) return error.TypeMismatch;
                         if (reachable) {
                             try checkUse(&dom, def_block, ops, i, b_idx, lhss[i]);
-                            if (tys[lhss[i]] != func.ret_type and !(tys[lhss[i]].isIntOrPtr() and func.ret_type.isIntOrPtr())) return error.TypeMismatch;
+                            if (func.ret_type == .pair64) {
+                                if (!func.pairSlot(lhss[i])) return error.TypeMismatch;
+                            } else if (tys[lhss[i]] != func.ret_type and !(tys[lhss[i]].isIntOrPtr() and func.ret_type.isIntOrPtr())) return error.TypeMismatch;
                         }
                     }
                 },
@@ -270,12 +272,15 @@ pub fn validateFuncWithScratch(scratch: Allocator, func: *const Function, module
                     const argc = rhss[i];
                     const callee = auxs[i];
                     if (@as(usize, start) + argc > func.call_args.items.len) return error.OperandOutOfBounds;
+                    const pair = ty == .pair64;
+                    if (pair and (argc == 0 or !func.pairSlot(func.call_args.items[start]))) return error.TypeMismatch;
                     if (op == .call_indirect) {
                         if (argc > ssa.MAX_PARAMS) return error.CallArgCountMismatch;
                         try checkUse(&dom, def_block, ops, i, b_idx, callee);
                     } else if (module_opt) |m| {
                         if (callee >= m.functions.items.len) return error.InvalidCallTarget;
-                        if (argc != m.functions.items[callee].param_count) return error.CallArgCountMismatch;
+                        if (pair != (m.functions.items[callee].ret_type == .pair64)) return error.TypeMismatch;
+                        if (argc - @intFromBool(pair) != m.functions.items[callee].param_count) return error.CallArgCountMismatch;
                     }
                     for (func.call_args.items[start .. start + argc]) |a| {
                         try checkUse(&dom, def_block, ops, i, b_idx, a);

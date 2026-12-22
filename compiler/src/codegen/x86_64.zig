@@ -472,7 +472,13 @@ const Lower = struct {
                         try c.edge(id, x.aux);
                     },
                     .ret => {
-                        if (x.lhs != ssa.NONE) try c.read(x.lhs, .rax);
+                        if (c.f.ret_type == .pair64) {
+                            if (c.strict or !c.f.pairSlot(x.lhs)) return error.UnsupportedOp;
+                            const slot = c.loc[x.lhs];
+                            if (slot.tag != .stack_obj) return error.UnsupportedOp;
+                            try enc.loadRsp64(b, a, .rax, @intCast(slot.val));
+                            try enc.loadRsp64(b, a, .rdx, @intCast(slot.val + 8));
+                        } else if (x.lhs != ssa.NONE) try c.read(x.lhs, .rax);
                         if (c.f.ret_type.isFloat()) try scalar.toXmm(c, 0, c.f.ret_type);
                         try c.finish();
                     },
@@ -493,7 +499,10 @@ const Lower = struct {
                         });
                     },
                     .call, .call_indirect, .syscall => {
-                        const args = c.f.callArgsOf(i);
+                        const all = c.f.callArgsOf(i);
+                        const pair = x.ty == .pair64;
+                        if (pair and (x.op == .syscall or all.len == 0 or !c.f.pairSlot(all[0]))) return error.UnsupportedOp;
+                        const args = all[@intFromBool(pair)..];
                         if (x.op == .syscall) {
                             if (x.aux == ssa.SMULH) {
                                 if (args.len != 2) return error.UnsupportedOp;
@@ -521,6 +530,13 @@ const Lower = struct {
                             try enc.callRel32(b, a, 0);
                             const at = std.math.cast(u32, b.items.len) orelse return error.BranchOutOfRange;
                             try c.refs.append(a, .{ .call = .{ .word_idx = at - 4, .callee = x.aux } });
+                        }
+                        if (pair) {
+                            const slot = c.loc[all[0]];
+                            if (slot.tag != .stack_obj) return error.UnsupportedOp;
+                            try enc.storeRsp64(b, a, .rax, @intCast(slot.val));
+                            try enc.storeRsp64(b, a, .rdx, @intCast(slot.val + 8));
+                            continue;
                         }
                         if (x.ty.isFloat()) try scalar.fromXmm(c, 0, x.ty);
                     },

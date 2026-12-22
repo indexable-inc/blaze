@@ -1,5 +1,5 @@
-//! Rust passes scalar bits in machine words. A two-word result lives in
-//! caller storage. Beyond the inline SSA limit the last argument points at
+//! Rust passes scalar bits in machine words. Pair returns cross the call
+//! in two registers. Beyond the inline SSA limit the last argument points at
 //! the remaining words, so large signatures don't inflate every function.
 const std = @import("std");
 const ty = @import("../types/ty.zig");
@@ -61,6 +61,7 @@ const Plan = struct {
         if (c and opts.target == null) return error.GapCTarget;
         var plan: Plan = .{ .result = result, .c = c, .apple = c and opts.target == .apple_arm64, .output = if (result != 1) .void else if (c) floats.kind(output) orelse .u64 else .u64 };
         if (result == 2) {
+            plan.output = .pair64;
             plan.params[0] = .ptr;
             plan.count = 1;
         }
@@ -103,7 +104,7 @@ const Plan = struct {
         }
     }
     pub fn signature(p: *const Plan) ssa.Signature {
-        return .{ .params = p.params[0..@min(p.count, limit)], .result = p.output };
+        return .{ .params = p.params[@intFromBool(p.result == 2)..@min(p.count, limit)], .result = p.output };
     }
     fn offset(p: *const Plan, i: u32) ?u32 {
         if (p.count <= limit or i < limit - 1) return null;
@@ -124,6 +125,7 @@ pub const Entry = struct {
         if (e.result) |ptr| {
             try c.b.store64(ptr, try c.read(0), 0);
             try c.b.store64(ptr, try c.read(1), 8);
+            return c.b.ret(ptr);
         }
         if (c.b.ret_type == .void) return c.b.ret(null);
         var v = try c.read(0);
@@ -135,8 +137,10 @@ pub const Entry = struct {
 
 pub fn parameters(c: *Context, plan: *const Plan) !Entry {
     var args: [limit]V = undefined;
-    for (0..plan.signature().params.len) |i| args[i] = try c.b.param(@intCast(i));
-    var index: u32 = @intFromBool(plan.result == 2);
+    const first: u32 = @intFromBool(plan.result == 2);
+    if (first == 1) args[0] = try c.b.stackAlloc(16, 16);
+    for (first..@min(plan.count, limit)) |i| args[i] = try c.b.param(@intCast(i - first));
+    var index: u32 = first;
     for (c.body.locals[1..][0..c.body.args], 1..) |local, i| {
         const n = try words(c.ts, local.ty, plan.c);
         for (0..n) |j| {
@@ -249,7 +253,7 @@ pub fn emit(c: *Context, call: @FieldType(g.Terminator, "call"), opts: Options) 
         } else try out.push(b, try c.operand(op));
     }
     const signature = plan.signature();
-    const v = try b.invoke(callee, signature, out.args[0..signature.params.len]);
+    const v = try b.invoke(callee, signature, out.args[0..@min(plan.count, limit)]);
     if (plan.result == 2) {
         try c.write(dest.id, try b.load64(out.args[0], 0));
         try c.write(dest.id + 1, try b.load64(out.args[0], 8));
