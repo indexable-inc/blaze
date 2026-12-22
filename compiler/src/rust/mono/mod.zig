@@ -454,10 +454,10 @@ pub const Queue = struct {
         }
         const body = (try self.graph(try .closed(self, d, T.no_args))).body;
         const t = try self.represent(body.locals[0].ty, T.no_args);
-        const writable = mutable or !try self.frozen(t);
-        if (thread) return self.pool.threadLocal(d, t, try self.run(body, T.no_args, depth + 1), writable);
+        const writes: code.constants.Image.Writes = if (mutable) .all else if (try self.frozen(t)) .none else .own;
+        if (thread) return self.pool.threadLocal(d, t, try self.run(body, T.no_args, depth + 1), writes);
         const shape = try self.layout.get(t);
-        try self.pool.begin(d, shape.size, shape.alignment, writable);
+        try self.pool.begin(d, shape.size, shape.alignment, writes);
         self.pool.images.items[@backingInt(self.pool.statics.get(d).?)].reserved = self.sections.reserved.get(d);
         try self.pool.end(d, self.run(body, T.no_args, depth + 1));
     }
@@ -476,7 +476,7 @@ pub const Queue = struct {
             break :blk try self.pool.imported(try self.out.module.internExternSym(self.a, name));
         };
         const value = try self.pool.holding(&@as([8]u8, @splat(0)), 8, &.{.{ .offset = 0, .target = target }});
-        return self.pool.static(d, value, false);
+        return self.pool.static(d, value, .none);
     }
 
     pub fn staticLayout(self: *Queue, d: Def) !struct { size: u64, alignment: u32 } {
