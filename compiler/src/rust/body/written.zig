@@ -1,4 +1,4 @@
-//! The edition of the crate in which a token was written.
+//! The edition of the crate in which a token was written, and the overflow checks of the crate that a body is in.
 const std = @import("std");
 const ids = @import("../ids.zig");
 const hir = @import("hir.zig");
@@ -19,4 +19,11 @@ pub fn edition(q: anytype, owner: ids.Def, o: hir.Origin) ?ids.Edition {
 
 pub fn blaze(q: anytype, owner: ids.Def, o: hir.Origin) bool {
     return edition(q, owner, o) == .blaze;
+}
+
+/// Whether the code of `d` stops where the result of `+` and the like does not fit. A function of the library can take
+/// this from the program it is in.
+pub fn overflows(q: anytype, d: ids.Def) bool {
+    if (comptime !known(@TypeOf(q))) return false;
+    return q.db.crates[d.crate].options.cfg.overflow() or @import("../items/data.zig").hasAttribute(q, d, .rustc_inherit_overflow_checks);
 }

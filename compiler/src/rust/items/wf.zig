@@ -254,7 +254,7 @@ fn Checker(comptime Q: type, comptime Body: type) type {
         }
 
         fn mayDrop(c: *Self, t: Term) !bool {
-            var table: infer.Table = .init(c.a, c.ts);
+            var table: infer.Table = .init(c.a, c.ts, c.owner.owner());
             table.erased = true;
             var solver = solve.Solver(Q).init(c.q, &table, try c.q.memory(), c.env);
             return @import("../types/select.zig").needsDrop(&solver, t) catch |err| switch (err) {
@@ -472,7 +472,7 @@ fn Checker(comptime Q: type, comptime Body: type) type {
             for (c.ts.items(c.env)) |fact| if (fact.term() == goal) return;
             var fresh: infer.Table = undefined;
             if (Body == void) {
-                fresh = .init(c.a, c.ts);
+                fresh = .init(c.a, c.ts, c.owner.owner());
                 fresh.erased = true;
                 fresh.bounds = c.bounds;
             }

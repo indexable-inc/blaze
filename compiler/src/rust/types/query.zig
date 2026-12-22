@@ -24,7 +24,7 @@
 //!   adt(def) Error!*const Adt
 //!   trait(def) Error!*const Trait
 //!   impl(def) Error!*const Impl
-//!   implsOf(trait, SelfKey) ImplIterator       next() ?Def, every impl that may match, blanket ones included
+//!   implsOf(?Crate, trait, SelfKey) ImplIterator  next() ?Def, every impl that may match and that the crate sees, blanket ones included
 //!   inherentImpls(SelfKey) []const Def
 //!   inherentItems(SelfKey, Symbol) []const Def
 //!   traitsWithMember(Symbol) []const Def       to rule out a method name early
@@ -315,6 +315,7 @@ pub const LangItem = enum {
     offset_of,
     pointee_trait,
     drop,
+    async_drop,
     drop_glue,
     drop_with,
     manually_drop,
@@ -439,6 +440,7 @@ pub const LangItem = enum {
     panic_impl,
     eh_personality,
     start,
+    termination,
 
     global_alloc_ty,
     non_null,

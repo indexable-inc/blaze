@@ -281,11 +281,7 @@ fn together(a: A, io: Io, lib: *Library, oracles: rustc.Oracles, programs: []con
         const main = try join(a, &.{ app, "src", "main.rs" });
         try cwd.writeFile(io, .{ .sub_path = main, .data = (try joined(a, fresh.items)).main });
         defer cwd.writeFile(io, .{ .sub_path = main, .data = text.main }) catch |err| std.debug.panic("restore {s}: {t}", .{ main, err });
-        var reads: std.ArrayList(S) = .empty;
-        for (units) |u| try reads.append(a, u.package.dir);
-        for (made.plan.?.scripts) |script| if (script) |done| try reads.append(a, done.out_dir);
-        for (reads.items) |*dir| dir.* = try cwd.realPathFileAlloc(io, dir.*, a);
-        const oracle: rustc.Confined = try .init(a, io, top, reads.items);
+        const oracle: rustc.Confined = try .of(a, io, top, made.plan.?);
         for (theirs.commands, wanted) |argv, yes| if (yes and argv.len != 0) try oracle.build(a, io, argv);
     }
     const compared = now();
@@ -372,7 +368,8 @@ pub fn seconds(ns: u64) f64 {
 fn verdict(a: A, io: Io, plan: Plan, top: S, app: S, panic: Panic) !S {
     const theirs = link(a, plan, top, app, panic) catch |err| return @errorName(err);
     try Io.Dir.cwd().createDir(io, try join(a, &.{ top, "rustc" }), .default_dir);
-    for (theirs.commands) |argv| if (argv.len != 0) if (try rustc.refusal(a, io, argv)) |text| return text;
+    const oracle: rustc.Confined = try .of(a, io, top, plan);
+    for (theirs.commands) |argv| if (argv.len != 0) if (try oracle.refusal(a, io, argv)) |text| return text;
     return "builds it";
 }
 
@@ -388,10 +385,11 @@ pub fn link(a: A, plan: Plan, top: S, app: S, panic: Panic) !struct { commands: 
     var shared: []const S = &.{};
     const programs = try a.alloc(S, plan.units.len);
     @memset(programs, "");
-    for (plan.units, argvs, libs, programs) |given, *argv, *built, *made| {
+    for (plan.units, argvs, libs, programs, 0..) |given, *argv, *built, *made, i| {
         // Build scripts ran confined before, and only their stored output is used.
         if (given.target.kind == .build) continue;
-        const u = if (given.build_script) |script| try (plan.scripts[script] orelse return error.MissingBuildScriptOutput).apply(a, given) else given;
+        if (plan.missingOutput(i)) return error.MissingBuildScriptOutput;
+        const u = if (given.build_script) |script| try plan.scripts[script].?.apply(a, given) else given;
         const program = u.target.kind == .bin or u.harness;
         const macro = u.target.kind == .proc_macro and !u.harness;
         // A macro and what it needs run in rustc. The program can need the same crate with other features.

@@ -66,9 +66,10 @@ pub const Macros = struct {
     why: []const S = &.{},
     /// Set when a macro was given every file of the package that calls it.
     wide: *std.atomic.Value(bool),
-    twin: ?Twin = null,
     /// Collects the answers of the plan.
     given: ?*Given = null,
+    /// Counts the runs, for a test.
+    started: ?*usize = null,
 
     /// What macros gave to the crates of a plan, whoever gave it and in whatever order.
     pub const Given = struct {
@@ -93,15 +94,6 @@ pub const Macros = struct {
             for (g.list.items) |one| h.update(&one);
             return cache.finish(&h);
         }
-    };
-
-    /// Runs a second program of the same macro crate on every packet, to compare what two compilers made.
-    pub const Twin = struct {
-        context: *anyopaque,
-        /// Null when there is no second program.
-        program: *const fn (*anyopaque, A, Digest) anyerror!?S,
-        /// `other` is null when the second program failed, and `why` says how.
-        compared: *const fn (*anyopaque, Digest, usize, S, ?S, S) anyerror!void,
     };
 
     pub fn stored(a: A, store: images.Store, records: Dir, keys: []const ?Digest) !Macros {
@@ -538,6 +530,7 @@ const Run = struct {
     fn start(r: *Run, works: []const Work, earlier: []const batch.Request, detail: *S) ![]const batch.Reading.One {
         const a = r.a;
         const m = r.caller.macros;
+        if (m.started) |n| n.* += 1;
         const g = try r.grant(works[0].wide);
         const requests = try a.alloc(batch.Request, earlier.len + works.len);
         @memcpy(requests[0..earlier.len], earlier);
@@ -555,17 +548,6 @@ const Run = struct {
         var runner: host.Runner = .{ .io = m.io, .worker = m.worker, .limits = .macros, .reads = reads, .program = .{ .library = m.library } };
         defer detail.* = runner.diagnostic;
         const ran = try runner.expand(a, works[0].home.program, g.source, out, try r.within(seen, works[0].wide, out), packet);
-        if (m.twin) |twin| if (try twin.program(twin.context, a, works[0].home.id)) |second| {
-            const beside = try join(a, &.{ out, "twin" });
-            try Dir.cwd().createDirPath(m.io, beside);
-            var again = runner;
-            again.diagnostic = "";
-            const other: ?S = if (again.expand(a, second, g.source, beside, try r.within(seen, works[0].wide, beside), packet)) |x| x.stdout else |err| blk: {
-                again.diagnostic = try std.fmt.allocPrint(a, "{t}: {s}", .{ err, again.diagnostic });
-                break :blk null;
-            };
-            try twin.compared(twin.context, works[0].home.id, works.len, ran.stdout, other, again.diagnostic);
-        };
         var reading: batch.Reading = .{ .bytes = .{ .rest = ran.stdout } };
         const done = try a.alloc(batch.Reading.One, requests.len);
         for (done, requests) |*one, q| one.* = try reading.next(a, q);
@@ -778,12 +760,6 @@ const Fixture = struct {
         return try join(a, &.{ std.fs.path.dirname(m.library).?, "macro_program" });
     }
 
-    /// Is asked for a second program in each run.
-    fn count(context: *anyopaque, _: A, _: Digest) anyerror!?S {
-        @as(*usize, @ptrCast(@alignCast(context))).* += 1;
-        return null;
-    }
-
     /// The faults of a crate `text` that calls the fixture's macros. `declares` are its items after.
     fn check(a: A, m: *const Macros, dir: S, text: S, declares: []const S, faults: []const S) !void {
         const t = std.testing;
@@ -883,12 +859,12 @@ test "rust.host confined macros answer an ordinary crate, once per input" {
     try Fixture.check(a, &m, dir, edited, &.{ "ToldDB", "ToldDBC" }, &.{});
     // Calls that change something and ask where they stand take one more run together, not one more each.
     var runs: usize = 0;
-    m.twin = .{ .context = &runs, .program = Fixture.count, .compared = undefined };
+    m.started = &runs;
     const counted = "m::counts!{}\nm::counts!{}\nm::counts!{}\nm::counts!{}\nm::counts!{}\nm::counts!{}\n";
     const lines = [_]S{ "Counted1Line1", "Counted2Line2", "Counted3Line3", "Counted4Line4", "Counted5Line5", "Counted6Line6" };
     try Fixture.check(a, &m, dir, counted, &lines, &.{});
     try t.expectEqual(2, runs);
-    m.twin = null;
+    m.started = null;
     // No worker: every answer is a stored one. A moved call keeps its answer unless it asked for its place.
     m.worker = "/none";
     try Fixture.check(a, &m, dir, "#[derive(m::Show)] struct A { #[show] a: u8 }", &.{"AShown"}, &.{});

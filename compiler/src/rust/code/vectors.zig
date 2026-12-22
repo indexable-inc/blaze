@@ -8,6 +8,7 @@ const places = @import("places.zig");
 const floats = @import("floats.zig");
 const values = @import("values.zig");
 const lanes = @import("lanes.zig");
+const soft = @import("soft.zig");
 const constants = @import("constants.zig");
 const C = lower.Context;
 const V = ssa.ValueId;
@@ -33,6 +34,10 @@ pub const Op = struct {
         shuffle: u32,
     };
 
+    /// Whether it computes with halves as singles, which `soft.rooted` prepares.
+    pub fn rootsHalves(op: Op) bool {
+        return op.kind == .sqrt and op.lane == 2;
+    }
     pub fn sized(width: u32, comptime ops: anytype) ?VectorOp {
         inline for (.{ 1, 2, 4, 8 }, 0..) |w, i| if (w == width) return if (@TypeOf(ops[i]) == @TypeOf(null)) null else @as(VectorOp, ops[i]);
         return null;
@@ -87,14 +92,14 @@ pub fn emit(c: *C, op: Op, dest: places.Slot, args: []const g.Operand) !void {
     if (op.kind == .sqrt) {
         const base = try dest.address(c);
         // A root rounded to a single and then to a half is the root rounded once.
-        const half = op.lane == 2;
+        const half = op.rootsHalves();
         const lane: ?ssa.IrType = if (half) null else if (op.lane == 4) .f32 else .f64;
         var i: u32 = 0;
         while (i < op.size) : (i += op.lane) {
             const home: places.Home = .{ .base = base, .offset = i, .size = @intCast(op.lane), .float = lane };
             const from: places.Home = .{ .base = x, .offset = i, .size = @intCast(op.lane), .float = lane };
             const v = try from.load(b);
-            try home.store(b, if (half) try b.resizeHalf(try b.fsqrt(try b.resizeHalf(try floats.bits(b, v, .u16), .f32)), .u16) else try b.fsqrt(v));
+            try home.store(b, if (half) try soft.root(c, v) else try b.fsqrt(v));
         }
         return;
     }

@@ -39,7 +39,7 @@ pub fn mainUnits(a: A, units: []const graph.Unit, dir: []const u8) ![]const usiz
     for (units, 0..) |u, i| if (!u.harness and std.mem.eql(u8, u.package.dir, dir)) switch (u.target.kind) {
         .lib, .proc_macro => return a.dupe(usize, &.{i}),
         .bin => try programs.append(a, i),
-        .build => {},
+        .build, .@"test" => {},
     };
     if (programs.items.len == 0) return error.NoTargets;
     return programs.items;
@@ -116,6 +116,17 @@ pub const ScriptFacts = struct {
 /// What a crate is built from, as a digest.
 pub const Key = [16]u8;
 
+/// The names of a crate, and the features that it uses without asking for them. `o` has a lane.
+fn checked(a: A, o: names.Options) !Crate {
+    var c = try names.build(a, o);
+    // What stands on no library is one itself: `core`, or a test's file with lang items of its own.
+    if (o.libraries.len == 0) return c;
+    const lane = o.lane.?;
+    defer lane.work.reset(0);
+    try @import("names/gates.zig").check(lane.work.allocator(), &c);
+    return c;
+}
+
 /// Crates in the order of their numbers. `Above` has what asks about them: `Database`, `Global`, `Shared` and `queries`. This file
 /// names none of it, so that an edit there does not touch the names of the library.
 pub fn Front(comptime Above: type) type {
@@ -177,7 +188,7 @@ pub fn Front(comptime Above: type) type {
             const c = try s.a.create(Crate);
             var o = options;
             o.lane = &s.lane;
-            c.* = try names.build(s.a, o);
+            c.* = try checked(s.a, o);
             try s.crates.append(s.a, c);
             return c;
         }
@@ -250,6 +261,8 @@ pub const Plan = struct {
     printed: ?names.Printed = null,
     /// By unit: the source that stands here for a macro crate of another system. See `half`.
     faces: []const ?Str = &.{},
+    /// Whether a later check wants to put an edited body into the crates; see `names/splice.zig`.
+    again: bool = false,
 
     /// Builds the `roots` and all that they depend on.
     pub fn init(a: A, units: []const Unit, roots: []const usize) !Plan {
@@ -403,7 +416,7 @@ pub const Plan = struct {
         o.cfg = .{ .flags = try texts(a, o.cfg.flags), .values = values, .features = try texts(a, o.cfg.features) };
         o.lane = &s.lane;
         const c = try a.create(Crate);
-        c.* = try names.build(a, o);
+        c.* = try checked(a, o);
         // It is the plan's.
         c.options.expander = null;
         c.options.lane = null;
@@ -469,7 +482,7 @@ pub const Plan = struct {
                 o.lane = lane;
                 o.queue = &x.queue;
                 const c = try x.session.a.create(Crate);
-                c.* = try names.build(x.session.a, o);
+                c.* = try checked(x.session.a, o);
                 x.plan.built[unit] = c;
                 x.plan.ns[unit] = now() - start;
                 x.session.crates.items[id] = c;
@@ -578,11 +591,13 @@ pub const Plan = struct {
         return .{
             .id = @fromBackingInt(@as(u32, @intCast(id))),
             .symbols = s.symbols,
+            .again = p.again,
             .libraries = try s.preludes(deps.items),
             .file = u.root,
             .printed = p.printed,
             .read = read,
             .edition = u.edition,
+            .program = u.target.kind != .lib and u.target.kind != .proc_macro and !u.harness,
             .cfg = .{ .flags = flags.items, .values = values.items, .features = u.features },
             .deps = deps.items,
             .without = if (given) |o| o.without else &.{},

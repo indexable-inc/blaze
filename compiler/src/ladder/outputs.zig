@@ -6,6 +6,7 @@ const session = @import("../rust/session.zig");
 const names = @import("names.zig");
 const pool = @import("../fast/work_pool.zig");
 const Replay = @import("../project/replay.zig").Replay;
+const host = @import("../rust/host/mod.zig");
 const Io = std.Io;
 const A = std.mem.Allocator;
 const S = []const u8;
@@ -16,29 +17,66 @@ pub const Count = struct {
     lacking: usize = 0,
     /// Roots that ask for a program that is lacking.
     roots: usize = 0,
-    /// Roots for which the store has an output that is not what its script wrote. Each counts as one that is lacking.
+    /// Roots for which the store has an output that is not what its script wrote.
     broken: usize = 0,
+    /// The lacking programs that a run refused, by what they need, most roots first.
+    refused: []const Group = &.{},
+    /// Those that no run tried, most roots first. Those that only wait for a refused one are not here.
+    unexplained: []const Program = &.{},
 
-    /// A few scripts are refused for good, and their crates say so.
+    /// A refusal is a result, and its crates say so. Anything else that lacks would be counted against the compiler.
     pub fn enough(c: Count) bool {
-        return (c.lacking + c.broken) * 100 <= c.programs;
+        return c.unexplained.len + c.broken == 0;
     }
 
     pub fn print(c: Count, w: *Io.Writer) !void {
-        try w.print("{d} of the {d} programs of build scripts and macros that these crates ask for have no output here, and {d} crates wait for one\n", .{ c.lacking, c.programs, c.roots });
+        try w.print("{d} programs of build scripts and macros are asked for: {d} have no output here, {d} of them unexplained; {d} crates wait for one\n", .{ c.programs, c.lacking, c.unexplained.len, c.roots });
+        for (c.refused) |g| try w.print("  {d} roots  refused, {s}: {d} programs, such as {s}\n", .{ g.roots, g.needs, g.programs, g.name });
+        for (c.unexplained[0..@min(c.unexplained.len, 40)]) |p| try w.print("  {d} roots  unexplained, {s}: the {s} has no {s}\n", .{ p.roots, p.name, if (p.macros) "macro crate" else "script", if (p.compiled) "output" else "program" });
         if (c.broken != 0) try w.print("{d} more crates ask for an output that was changed after its script ran, or could not be read\n", .{c.broken});
     }
 };
 
 const Id = [32]u8;
 
+pub const Group = struct { needs: S, name: S, programs: usize = 0, roots: usize = 0 };
+
+pub const Program = struct {
+    /// Empty when it is there.
+    name: S = "",
+    macros: bool = false,
+    compiled: bool = false,
+    roots: usize = 0,
+    /// Empty when nothing says why it lacks.
+    needs: S = "",
+};
+
+fn more(comptime T: type) fn (void, T, T) bool {
+    return struct {
+        fn before(_: void, a: T, b: T) bool {
+            return if (a.roots != b.roots) a.roots > b.roots else std.mem.lessThan(u8, a.name, b.name);
+        }
+    }.before;
+}
+
+const waits = "waits for a refused one";
+
+/// What a refused script asked for, as far as its words name it. For a person to group by; nothing is decided by it.
+fn needs(a: A, r: host.images.Refusal) !S {
+    const words = [_][2]S{ .{ "libclang", "libclang" }, .{ "protoc", "protoc" }, .{ "cmake", "cmake" }, .{ "Python", "python" }, .{ "python", "python" }, .{ "\"perl\"", "perl" }, .{ "make is required", "make" }, .{ "`make`", "make" }, .{ "\"make\"", "make" } };
+    for (words) |word| if (std.mem.find(u8, r.detail, word[0]) != null) return std.mem.concat(a, u8, &.{ "needs ", word[1] });
+    return a.dupe(u8, r.err);
+}
+
 const Lane = struct {
     keep: std.heap.ArenaAllocator,
     scratch: std.heap.ArenaAllocator,
     registry: graph.Cache,
     replay: Replay,
-    /// The programs asked for, and whether they are lacking.
-    seen: std.AutoHashMapUnmanaged(Id, bool) = .empty,
+    /// The programs asked for.
+    seen: std.AutoHashMapUnmanaged(Id, Program) = .empty,
+    /// How many roots lack something, by why.
+    groups: std.StringHashMapUnmanaged(usize) = .empty,
     roots: usize = 0,
     broken: usize = 0,
     failed: ?anyerror = null,
@@ -55,13 +93,33 @@ const Lane = struct {
             l.broken += 1;
             return;
         };
-        var waits = false;
+        var waiting = false;
+        // One root counts once for each cause.
+        var met: std.ArrayList(S) = .empty;
         for (uses.programs) |p| {
             const lacks = p.by == null or p.without_output;
-            try l.seen.put(l.keep.allocator(), p.id, lacks);
-            waits = waits or lacks;
+            const known = try l.seen.getOrPutValue(l.keep.allocator(), p.id, .{});
+            if (lacks) {
+                const unit = units[p.unit];
+                if (known.value_ptr.name.len == 0) {
+                    const keep = l.keep.allocator();
+                    const after = for (unit.metadata_sources) |src| {
+                        if (plan.scripts[src.script] == null) break true;
+                    } else false;
+                    known.value_ptr.* = .{ .name = try keep.dupe(u8, path.basename(unit.package.dir)), .macros = unit.target.kind == .proc_macro, .compiled = p.by != null, .needs = if (try l.replay.store.refusal(a, p.id)) |why| try needs(keep, why) else if (after) waits else "" };
+                }
+                known.value_ptr.roots += 1;
+                const why = known.value_ptr.needs;
+                for (met.items) |old| {
+                    if (std.mem.eql(u8, old, why)) break;
+                } else {
+                    try met.append(a, why);
+                    (try l.groups.getOrPutValue(l.keep.allocator(), why, 0)).value_ptr.* += 1;
+                }
+            }
+            waiting = waiting or lacks;
         }
-        l.roots += @intFromBool(waits);
+        l.roots += @intFromBool(waiting);
     }
 };
 
@@ -105,23 +163,61 @@ pub fn count(gpa: A, io: Io, corpus: S, roots: []const names.Package, target: S,
     }
     var batch: Batch = .{ .lanes = lanes, .roots = roots, .target = target };
     lease.pool.parallelForSteal(roots.len, &batch, Batch.one);
-    var all: std.AutoHashMapUnmanaged(Id, void) = .empty;
+    var all: std.AutoHashMapUnmanaged(Id, Program) = .empty;
     var result: Count = .{};
     for (lanes) |*l| {
         if (l.failed) |err| return err;
         result.roots += l.roots;
         result.broken += l.broken;
         var it = l.seen.iterator();
-        while (it.next()) |e| if (!(try all.getOrPut(a, e.key_ptr.*)).found_existing) {
-            result.programs += 1;
-            result.lacking += @intFromBool(e.value_ptr.*);
-        };
+        while (it.next()) |e| {
+            const one = try all.getOrPutValue(a, e.key_ptr.*, .{});
+            if (one.value_ptr.name.len == 0) one.value_ptr.* = e.value_ptr.* else one.value_ptr.roots += e.value_ptr.roots;
+        }
     }
+    var groups: std.StringArrayHashMapUnmanaged(Group) = .empty;
+    var unexplained: std.ArrayList(Program) = .empty;
+    var it = all.valueIterator();
+    while (it.next()) |p| if (p.name.len != 0) {
+        result.lacking += 1;
+        if (p.needs.len == 0) {
+            try unexplained.append(gpa, .{ .name = try gpa.dupe(u8, p.name), .macros = p.macros, .compiled = p.compiled, .roots = p.roots });
+            continue;
+        }
+        const group = try groups.getOrPut(a, p.needs);
+        if (!group.found_existing) group.value_ptr.* = .{ .needs = try gpa.dupe(u8, p.needs), .name = "" };
+        group.value_ptr.programs += 1;
+        // The one that most roots ask for is the example.
+        if (group.value_ptr.name.len == 0 or p.roots > group.value_ptr.roots) {
+            group.value_ptr.name = p.name;
+            group.value_ptr.roots = p.roots;
+        }
+    };
+    for (groups.keys(), groups.values()) |name, *group| {
+        group.name = try gpa.dupe(u8, group.name);
+        group.roots = 0;
+        for (lanes) |*l| group.roots += l.groups.get(name) orelse 0;
+    }
+    std.mem.sortUnstable(Program, unexplained.items, {}, more(Program));
+    std.mem.sortUnstable(Group, groups.values(), {}, more(Group));
+    result.programs = all.count();
+    result.unexplained = unexplained.items;
+    result.refused = try gpa.dupe(Group, groups.values());
     return result;
 }
 
-test "rust.session a score starts only when a hundredth of its programs at most is lacking" {
+test "rust.session a score starts when each lacking program has a cause" {
     const t = std.testing;
-    for ([_]struct { usize, usize, usize, bool }{ .{ 0, 0, 0, true }, .{ 1628, 16, 0, true }, .{ 1628, 17, 0, false }, .{ 99, 1, 0, false }, .{ 1628, 0, 17, false } }) |c|
-        try t.expectEqual(c[3], (Count{ .programs = c[0], .lacking = c[1], .broken = c[2] }).enough());
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const unexplained = [_]Program{.{ .name = "a", .roots = 1 }};
+    try t.expect((Count{ .programs = 9, .lacking = 5, .refused = &.{.{ .needs = "needs cmake", .name = "b", .programs = 5, .roots = 2 }} }).enough());
+    try t.expect(!(Count{ .programs = 1000, .lacking = 1, .unexplained = &unexplained }).enough());
+    try t.expect(!(Count{ .programs = 1000, .broken = 1 }).enough());
+    for ([_][3]S{
+        .{ "HostGuestFailed", "is `cmake` not installed? | must exit now", "needs cmake" },
+        .{ "HostGuestFailed", "please make sure that python3 is in PATH", "needs python" },
+        .{ "MissingSystemLibrary", "alsa.pc needs to be installed", "MissingSystemLibrary" },
+    }) |c| try t.expectEqualStrings(c[2], try needs(a, .{ .id = "", .script = "", .err = c[0], .detail = c[1] }));
 }

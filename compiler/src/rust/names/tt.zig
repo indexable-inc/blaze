@@ -26,6 +26,23 @@ pub const View = struct {
         fn order(i: u32, x: Far) std.math.Order {
             return std.math.order(i, x.at);
         }
+
+        /// `pairs` holds each delimiter with its mate, in the order of the file.
+        pub fn of(a: A, near: *Sparse(u16).Builder, pairs: []const [2]u32) !Mates {
+            var far: std.ArrayList(Far) = .empty;
+            for (pairs) |x| {
+                const distance = if (x[1] > x[0]) x[1] - x[0] else x[0] - x[1];
+                near.put(x[0], std.math.cast(u16, distance) orelse 0);
+                if (distance > std.math.maxInt(u16)) try far.append(a, .{ .at = x[0], .mate = x[1] });
+            }
+            var out: Mates = .{ .near = near.finish() };
+            if (far.items.len != 0) {
+                const list = try a.create([]const Far);
+                list.* = try far.toOwnedSlice(a);
+                out.far = list;
+            }
+            return out;
+        }
     };
 
     /// The other end of a delimiter; any other token itself.
@@ -57,12 +74,13 @@ pub const View = struct {
         return i + 1 < tags.len and punctuation(tags[i + 1]) and self.adjacent(i);
     }
 
-    fn adjacent(self: View, i: u32) bool {
+    pub fn adjacent(self: View, i: u32) bool {
         const starts = self.tokens.starts orelse return false;
         const tags = self.tokens.tags;
         if (i + 1 >= tags.len) return false;
         const size = self.word(i).len + @as(usize, if (tags[i] == .raw_ident) 2 else 0);
-        return starts.at(i + 1) - starts.at(i) == size;
+        // A replaced body stands behind the end of its file, whose tokens then do not rise.
+        return starts.at(i + 1) -% starts.at(i) == size;
     }
 };
 
@@ -109,19 +127,7 @@ pub fn index(a: A, symbols: *Symbols, tokens: Tokens, buffer: ids.Buffer) !View 
         next += 1;
     }
     if (top != empty) return error.UnclosedDelimiter;
-    var far: std.ArrayList(View.Mates.Far) = .empty;
-    for (at) |x| {
-        const distance = if (x[1] > x[0]) x[1] - x[0] else x[0] - x[1];
-        mates.put(x[0], std.math.cast(u16, distance) orelse 0);
-        if (distance > std.math.maxInt(u16)) try far.append(a, .{ .at = x[0], .mate = x[1] });
-    }
-    var out: View.Mates = .{ .near = mates.finish() };
-    if (far.items.len != 0) {
-        const list = try a.create([]const View.Mates.Far);
-        list.* = try far.toOwnedSlice(a);
-        out.far = list;
-    }
-    return .{ .tokens = tokens, .symbols = symbols, .buffer = buffer, .mates = out };
+    return .{ .tokens = tokens, .symbols = symbols, .buffer = buffer, .mates = try .of(a, &mates, at) };
 }
 
 /// What rustc says of a file without a tree, at the bracket that has no partner. Null when nothing here is wrong.

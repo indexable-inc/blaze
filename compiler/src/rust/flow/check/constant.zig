@@ -62,7 +62,7 @@ pub fn check(a: std.mem.Allocator, ts: ty.Types, q: anytype, known: Facts, b: *g
     if (pass == .elaborated and !late) return null;
 
     var facts = known.apart();
-    var table = types.infer.Table.init(a, ts);
+    var table = types.infer.Table.init(a, ts, owner.owner());
     table.erased = true;
     var solver = types.solve.Solver(@TypeOf(q)).init(q, &table, known.cache orelse return error.MissingSolverCache, .no_args);
     for (b.locals) |l| if (ts.flags(l.ty).has_param) {
@@ -287,7 +287,7 @@ fn Check(comptime Q: type) type {
         /// Whether the type has a destructor of its own.
         fn destructor(c: *C, d: @import("../../ids.zig").Def, args: ty.List) !bool {
             const q = c.solver.q;
-            var impls = q.implsOf(q.lang(.drop) orelse return false, .of(c.ts, try c.ts.make(.{ .adt = .{ .def = d, .args = args } })));
+            var impls = q.implsOf(c.solver.table.home, q.lang(.drop) orelse return false, .of(c.ts, try c.ts.make(.{ .adt = .{ .def = d, .args = args } })));
             return impls.next() != null;
         }
 

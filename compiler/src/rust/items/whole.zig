@@ -69,7 +69,8 @@ fn judge(q: anytype, d: Def, adt: Def, args: []const ty.Arg) anyerror!?Reason {
             .const_has_type => {},
             .is_trait => |x| {
                 var goal = x;
-                goal.constness = .not;
+                // `[const]` is asked of a caller. The type has to say only that the trait holds.
+                if (goal.constness == .maybe) goal.constness = .not;
                 try goals.append(a, try types.fold.eraseFree(ts, try ts.make(.{ .is_trait = goal })));
             },
             else => try goals.append(a, try types.fold.eraseFree(ts, pred)),
@@ -79,7 +80,7 @@ fn judge(q: anytype, d: Def, adt: Def, args: []const ty.Arg) anyerror!?Reason {
     if (try @import("outlives.zig").owes(q, ts, adt, lifetimes.items)) |r| return if (r.state == .wrong) wrong else r;
     if (goals.items.len == 0) return null;
 
-    var table: types.infer.Table = .init(a, ts);
+    var table: types.infer.Table = .init(a, ts, d.owner());
     table.erased = true;
     var memo: types.solve.Cache = .{};
     const env = try a.alloc(ty.Arg, given.len);

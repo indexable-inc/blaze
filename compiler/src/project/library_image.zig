@@ -57,12 +57,18 @@ pub const Above = struct {
     }
 };
 
+/// `Above` finds these behind `*anyopaque`, and they hold squeezed bytes.
+const bodies = @import("../rust/body/stored.zig");
+const graphs = @import("../rust/flow/stored.zig");
+pub const shaped: u64 = @import("../fast/shape.zig").all(&(bodies.Checked.Kept.squeezed ++ graphs.Family.squeezed ++ .{ Root, bodies.Checked, graphs.Graph, @import("../rust/mono/record.zig").Store }));
+
 /// Where the answers on `below` lie. They point into it, so its bytes are part of their key.
 pub fn placeOf(names_place: Place, below: library_names.Image) Place {
     var h = std.crypto.hash.Blake3.init(.{});
     h.update("library answers 2");
     h.update(&sources.library);
     h.update(&names_place.key);
+    h.update(dense.one(&shaped));
     h.update(dense.one(&below.identity()));
     var p = names_place;
     p.kind = .library;
@@ -86,7 +92,7 @@ pub fn save(p: Place, below: library_names.Image, strange: *?anyerror, backing: 
     const dir = try p.open();
     defer dir.close(p.io);
     var buf: Place.Name = .{};
-    const size = try Image.save(Above{ .bodies = true }, strange, below.memory, backing, p.io, dir, p.name(&buf), p.key, &root, expected);
+    const size = try Image.save(Above{ .bodies = true }, strange, &.{below.memory}, backing, p.io, dir, p.name(&buf), p.key, &root, expected);
     try @import("image_room.zig").trim(backing, p.io, dir, p.name(&buf), p.owner);
     return size;
 }
@@ -193,7 +199,7 @@ test "rust.mono an image of the library gives later sessions the same programs" 
         const at = switch (kind) {
             .names => place,
             .library => placeOf(place, lower),
-            .dependencies => unreachable,
+            .dependencies, .program => unreachable,
         };
         const lower_sum = lower.identity();
         lower.close();

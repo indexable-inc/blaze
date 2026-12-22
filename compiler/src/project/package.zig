@@ -37,6 +37,8 @@ pub const Options = struct {
     kept: ?struct { library: *Library, published: S } = null,
     /// Where a package for another system gets the macros that this one runs.
     faces: ?*Faces = null,
+    /// Takes the other packages from the last check. Needs `kept`.
+    program: ?*@import("program_image.zig").Program = null,
     /// Asks for `error.Unchanged` in place of a package with these inputs.
     unless: u64 = 0,
 };
@@ -124,7 +126,10 @@ pub const Ready = struct {
         errdefer front.lane.deinit();
         const reader: files.Reader = .{ .io = io, .roots = ready.sources, .witness = witness };
         if (o.kept) |kept| kept.library.dependencies = try .put(a, general, kept.library, &plan, ready.keys, &front, kept.published, reader, o.pool.?);
-        if (o.held) |held| try held.shared.build(&plan, ready.keys, &front, reader, held) else _ = try files.build(&plan, &front, reader, o.pool);
+        // Only what a check reads is edited after it.
+        plan.again = o.program != null;
+        const mapped = if (o.program) |p| try p.put(a, o.backing, o.kept.?.library, &plan, &front, reader, o.pool.?.threadCount()) else false;
+        if (mapped) {} else if (o.held) |held| try held.shared.build(&plan, ready.keys, &front, reader, held) else _ = try files.build(&plan, &front, reader, o.pool);
         return .{ .plan = plan, .front = front, .roots = ready.roots, .graph_ns = ready.graph_ns, .graph_instructions = ready.graph_instructions, .inputs = ready.inputs, .keys = ready.keys };
     }
 };

@@ -33,7 +33,7 @@ fn judge(q: anytype, d: Def, i: *const query.Impl, need: Def, item: Item) anyerr
     var local: ty.Types.Local = undefined;
     try local.init(a);
     const ts: ty.Types = .{ .global = q.types.global, .local = &local };
-    var table: types.infer.Table = .init(a, ts);
+    var table: types.infer.Table = .init(a, ts, d.owner());
     table.erased = true;
     var memo: types.solve.Cache = .{};
     const facts = try q.predicates(d);

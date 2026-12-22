@@ -12,7 +12,8 @@
 //! only what came after it. What still changes in the lower one says `changes`, and the higher one has a copy of it.
 //! An allocator becomes the one that `open` is given.
 //!
-//! The layout is the compiler's own, so the key must hold what decides it: `layout_rules` and the sources of the types.
+//! The layout is the compiler's own, so the key must hold what decides it: `layout_rules`, `fast/shape.zig` of what the
+//! root reaches, and the sources of the types.
 //! Two programs with the same key can still number their errors differently. The image has the numbers that its writer
 //! used, and another program puts its own in place.
 const std = @import("std");
@@ -26,7 +27,7 @@ const A = std.mem.Allocator;
 pub const Key = [32]u8;
 /// What decides the layout of types beside their own sources. Checked builds give some types of the standard library
 /// more fields.
-pub const layout_rules = std.fmt.comptimePrint("{s} {t} {t} {} {}", .{ builtin.zig_version_string, builtin.cpu.arch, builtin.os.tag, std.debug.runtime_safety, builtin.is_test });
+pub const layout_rules = std.fmt.comptimePrint("{s} {t} {t} {t} {} {}", .{ builtin.zig_version_string, builtin.cpu.arch, builtin.cpu.arch.endian(), builtin.os.tag, std.debug.runtime_safety, builtin.is_test });
 /// Far from where a system puts programs, stacks and heaps.
 fn baseOf(layer: comptime_int) usize {
     return 0x2000_0000_0000 + layer * 0x100_0000_0000;
@@ -82,8 +83,8 @@ pub fn Writer(comptime Above: type, comptime Errors: type, comptime layer: compt
 
         a: A,
         above: Above,
-        /// The mapped image of the layer below.
-        below: []const u8 = &.{},
+        /// The mapped images of layers below whose values this one can point to.
+        below: []const []const u8 = &.{},
         file: Growing,
         seen: std.AutoHashMapUnmanaged(Origin, usize) = .empty,
         tasks: std.ArrayList(Task) = .empty,
@@ -123,7 +124,9 @@ pub fn Writer(comptime Above: type, comptime Errors: type, comptime layer: compt
         }
 
         pub fn isBelow(w: *const W, x: usize) bool {
-            return x -% @intFromPtr(w.below.ptr) < w.below.len;
+            return for (w.below) |memory| {
+                if (x -% @intFromPtr(memory.ptr) < memory.len) break true;
+            } else false;
         }
 
         /// Copies `items` once, unless the layer below has them, and returns where they are.
@@ -524,7 +527,7 @@ pub fn Image(comptime T: type, comptime Errors: type, comptime layer: comptime_i
 
         /// A reader sees the old file or the whole new one, whatever ends this process. Returns the size.
         /// `expected` is the size, if known.
-        pub fn save(above: anytype, strange: *?anyerror, below: []const u8, a: A, io: Io, dir: Io.Dir, name: []const u8, key: Key, root: *const T, expected: usize) !usize {
+        pub fn save(above: anytype, strange: *?anyerror, below: []const []const u8, a: A, io: Io, dir: Io.Dir, name: []const u8, key: Key, root: *const T, expected: usize) !usize {
             var arena = std.heap.ArenaAllocator.init(a);
             defer arena.deinit();
             var w: Writer(@TypeOf(above), Errors, layer) = .{ .a = arena.allocator(), .above = above, .below = below, .file = try .init(io, dir, name, expected) };
@@ -787,7 +790,7 @@ test "store.heap_image a layer holds only what the one below does not have, and 
         const l = (try L.open(t.io, tmp.dir, "l", key, t.allocator)).?;
         defer l.close();
         l.root.count.n = 2;
-        const size = try U.save({}, &strange, l.memory, t.allocator, t.io, tmp.dir, "u", key, &.{ .count = .{ .it = l.root.count }, .same = l.root.count, .words = &.{ l.root.text[4..], "new" } }, 0);
+        const size = try U.save({}, &strange, &.{l.memory}, t.allocator, t.io, tmp.dir, "u", key, &.{ .count = .{ .it = l.root.count }, .same = l.root.count, .words = &.{ l.root.text[4..], "new" } }, 0);
         try t.expect(size < long.len);
     }
     const l = (try L.open(t.io, tmp.dir, "l", key, t.allocator)).?;

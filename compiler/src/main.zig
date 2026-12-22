@@ -28,8 +28,10 @@ fn execute(init: std.process.Init, argv: []const Bytes, stdout: *std.Io.Writer, 
     const a = init.arena.allocator();
     const io = init.io;
     if (eq(cmd, "check")) {
-        if (args.len > 1 or (args.len == 1 and std.mem.startsWith(u8, args[0], "-"))) return diagnose("usage: blaze check [DIR | FILE.rs]", .{});
-        return commands.check(io, if (args.len == 0) "." else args[0], stderr);
+        const fresh = args.len != 0 and eq(args[0], "--fresh");
+        const rest = args[@intFromBool(fresh)..];
+        if (rest.len > 1 or (rest.len == 1 and std.mem.startsWith(u8, rest[0], "-"))) return diagnose("usage: blaze check [--fresh] [DIR | FILE.rs]", .{});
+        return commands.check(io, if (rest.len == 0) "." else rest[0], if (fresh) .fresh else .kept, stderr);
     }
     if (eq(cmd, "build")) {
         const o = commands.BuildOptions.parse(args) orelse return diagnose("usage: blaze build [DIR | FILE.rs] [--bin NAME] [--target TRIPLE] [-o PATH]", .{});
@@ -59,7 +61,7 @@ fn execute(init: std.process.Init, argv: []const Bytes, stdout: *std.Io.Writer, 
         return 0;
     }
     if (eq(cmd, "--help") or eq(cmd, "-h") or eq(cmd, "help")) {
-        try stdout.writeAll("blaze check [DIR | FILE.rs]\nblaze build [DIR | FILE.rs] [--bin NAME] [--target TRIPLE] [-o PATH]\nblaze run [DIR | FILE.rs] [--bin NAME] [-- ARGS]\nblaze test [DIR | FILE.rs] [--bin NAME] [-- ARGS]\nblaze mono FILE -o OUT\nblaze know [PATH | WORDS]\nblaze gpu run|emit ...\nblaze deploy --code FILE ...\nblaze toolchain | self | env | store ...\nblaze --version\n");
+        try stdout.writeAll("blaze check [--fresh] [DIR | FILE.rs]\nblaze build [DIR | FILE.rs] [--bin NAME] [--target TRIPLE] [-o PATH]\nblaze run [DIR | FILE.rs] [--bin NAME] [-- ARGS]\nblaze test [DIR | FILE.rs] [--bin NAME] [-- ARGS]\nblaze mono FILE -o OUT\nblaze know [PATH | WORDS]\nblaze gpu run|emit ...\nblaze deploy --code FILE ...\nblaze toolchain | self | env | store ...\nblaze --version\n");
         return 0;
     }
     return diagnose("unknown command '{s}', see blaze --help", .{cmd});

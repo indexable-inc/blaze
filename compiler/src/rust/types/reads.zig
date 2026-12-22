@@ -181,6 +181,31 @@ pub const Reads = struct {
     }
 };
 
+/// What the fields of a struct that outlives one question keep from it. An answer that is taken from one without a word
+/// about what it was made from is a read that no later check knows of, so the struct names every field here or does not
+/// compile.
+pub const Keeps = struct {
+    /// Answers. Taking one tells the recorder what it was made from.
+    recorded: []const []const u8 = &.{},
+    /// Answers that nobody takes while reads are recorded, or that only a program has whose graph is never kept: see
+    /// `keeping` in `check.zig`.
+    unkept: []const []const u8 = &.{},
+    /// No answers: what the check was given, what the running question needs, memory, counts for tests.
+    nothing: []const []const u8 = &.{},
+
+    pub fn names(comptime k: Keeps, comptime T: type) void {
+        @setEvalBranchQuota(20_000);
+        const all = k.recorded ++ k.unkept ++ k.nothing;
+        const fields = @typeInfo(T).@"struct".field_names;
+        for (fields) |field| {
+            var times: usize = 0;
+            for (all) |x| times += @intFromBool(std.mem.eql(u8, x, field));
+            if (times != 1) @compileError("'" ++ field ++ "' of " ++ @typeName(T) ++ " outlives a question: name it once in `keeps`, and if it holds answers, record what each was made from");
+        }
+        if (all.len != fields.len) @compileError("`keeps` of " ++ @typeName(T) ++ " names a field that it does not have");
+    }
+};
+
 /// The recorder of `q`, a worker or a stand-in of a small test. Null when nobody keeps what is read.
 pub inline fn from(q: anytype) ?*Reads {
     return if (comptime @hasField(std.meta.Child(@TypeOf(q)), "reads")) q.reads else null;

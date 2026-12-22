@@ -10,6 +10,7 @@ pub const Database = @import("items/mod.zig").CrateDatabase;
 pub const Common = @import("mono/record.zig").Common;
 pub const most_crates = @import("items/mod.zig").most_crates;
 pub const Key = front.Key;
+pub const Def = @import("ids.zig").Def;
 pub const Plan = front.Plan;
 pub const pinned = front.pinned;
 const ScriptFacts = front.ScriptFacts;
@@ -28,7 +29,7 @@ fn ask(s: *Session, lanes: u32) !Database {
     s.lane.release();
     const counts = try s.a.alloc(usize, s.crates.items.len);
     for (s.crates.items, counts) |c, *count| {
-        count.* = c.rows.len;
+        count.* = c.rows.len + if (c.options.again) @import("names/splice.zig").spare else @as(usize, 0);
     }
     if (s.global == null) {
         const g = try s.a.create(Global);

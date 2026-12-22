@@ -21,6 +21,10 @@ pub const Macro = struct { name: S, kind: Kind };
 /// so that programs of both kinds lie side by side, and an older compiler keeps its own.
 pub const version = "macro-program-v2";
 
+/// In the keys of programs that are compiled with what macros gave. Raise it when the library could have given a wrong
+/// answer. The library itself is in no such key: with each edit of it, every script that calls a macro would be lost.
+pub const answers = "macro-answers-v1";
+
 pub const Registered = struct { def: ids.Def, kind: Kind };
 
 /// In the order that numbers them in the program. Other crates' macros write some of them (synstructure's

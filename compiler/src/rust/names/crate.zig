@@ -62,6 +62,8 @@ pub const Options = struct {
     /// The text of `file`, when nobody shall read it.
     source: ?Str = null,
     edition: ids.Edition,
+    /// It is to run, so it needs a `main`.
+    program: bool = false,
     /// What `file!()` and `Location` print for a file below a directory. Null prints the path as it was read.
     printed: ?Printed = null,
     deps: []const Dependency = &.{},
@@ -83,6 +85,8 @@ pub const Options = struct {
     expander: ?proc_mod.Expander = null,
     /// Shared by the crates one thread builds in turn. A crate without one makes its own in its arena.
     lane: ?*Lane = null,
+    /// A later check can replace bodies here; see `splice.zig`.
+    again: bool = false,
 };
 const Item = struct { name: Symbol, def: Def };
 
@@ -131,7 +135,7 @@ pub const Spot = struct {
 };
 
 pub const Crate = struct {
-    pub const unsaved = .{ "scratch", "work", "files", "reader", "raw" };
+    pub const unsaved = .{ "scratch", "work", "files", "reader", "raw", "splice" };
     /// Other crates point to it.
     pub const pointed = .{"table"};
     a: A,
@@ -161,7 +165,8 @@ pub const Crate = struct {
     rows: std.MultiArrayList(defs.Row) = .empty,
     /// Without `places` once the crate is built: those are in `written`. Most definitions share one.
     metadata: List(*attrs_mod.Attrs) = .empty,
-    written: Sparse([]const Place) = .{},
+    written: Sparse(u32) = .{},
+    writings: []const []const Place = &.{},
     langs: List(Item) = .empty,
     diagnostics: List(Item) = .empty,
     issues: List(defs.Fault) = .empty,
@@ -198,6 +203,8 @@ pub const Crate = struct {
     contexts: List(ids.Mark) = .empty,
     /// Valid only while the crate is being built.
     macros: proc_mod.State = .{},
+    /// While the body of a function is replaced in a crate that is done.
+    splice: ?*@import("splice.zig").Splice = null,
 
     const plain: attrs_mod.Attrs = .{};
     pub const Snapshot = struct { end: usize = 0, parent: ?usize = null };
@@ -313,6 +320,9 @@ pub const Crate = struct {
     pub fn home(c: *const Crate, d: Def) *const Crate {
         return if (d.owner() == c.options.id) c else c.foreign.items[d.crate].?;
     }
+    pub fn count(c: *const Crate) usize {
+        return c.rows.len;
+    }
     pub fn row(c: *const Crate, d: Def) defs.Row {
         return c.home(d).rows.get(d.index);
     }
@@ -327,7 +337,7 @@ pub const Crate = struct {
     }
     pub fn attrs(c: *const Crate, d: Def) []const Place {
         const h = c.home(d);
-        return h.written.get(d.index) orelse h.metadata.items[d.index].places;
+        return if (h.written.get(d.index)) |i| h.writings[i] else h.metadata.items[d.index].places;
     }
     pub fn askedOf(c: *const Crate, d: Def) attrs_mod.AskedSet {
         return c.home(d).metadata.items[d.index].asked;
@@ -731,6 +741,7 @@ pub const Crate = struct {
         return .{ .at = 0 };
     }
     pub fn add(c: *Crate, r: defs.Row, m: attrs_mod.Attrs) !Def {
+        if (c.splice) |s| if (try s.next(c, r, m)) |d| return d;
         const d = try Def.init(c.options.id, @intCast(c.rows.len));
         try c.rows.append(c.work, r);
         try c.sites.append(c.work, c.current);
@@ -743,6 +754,7 @@ pub const Crate = struct {
         if (m.lang) |s| try c.langs.append(c.a, .{ .name = s, .def = d });
         if (m.diagnostic) |s| try c.diagnostics.append(c.a, .{ .name = s, .def = d });
         try c.owners.put(c.work, r.place, c.ast(r.place.buffer).len(), d);
+        if (c.splice) |s| try s.added.append(c.work, d);
         return d;
     }
     pub fn parse(c: *Crate, v: tt.View, src: Str, from: @FieldType(defs.Source, "from"), kind: entry.Entry) !Place {
@@ -807,21 +819,32 @@ pub const Crate = struct {
         const all = c.metadata.items;
         var n: usize = 0;
         for (all) |m| n += @intFromBool(m.places.len != 0);
-        var places: Sparse([]const Place).Builder = try .init(c.a, all.len, n);
+        const writings = try c.a.alloc([]const Place, n);
+        var places: Sparse(u32).Builder = try .init(c.a, all.len, n);
         for (all, 0..) |m, i| if (m.places.len != 0) {
-            places.put(@intCast(i), m.places);
+            writings[places.count] = m.places;
+            places.put(@intCast(i), places.count);
             m.asked = attrs_mod.asked(c.buffers.items, m.places);
         };
         c.written = places.finish();
+        c.writings = writings;
         c.metadata = .fromOwnedSlice(try attrs_mod.Attrs.share(c.a, c.work, all));
         c.buffers = .fromOwnedSlice(try c.a.dupe(defs.Source, c.buffers.items));
         c.mates = .fromOwnedSlice(try c.a.dupe(std.meta.Child(@TypeOf(c.mates.items)), c.mates.items));
         c.outputs = try c.outputs.clone(c.a);
         c.params = try c.params.clone(c.a);
         c.matchers = .empty;
-        c.sites = .empty;
-        c.frames = .empty;
-        c.history = .empty;
+        if (c.options.again) {
+            c.sites = .fromOwnedSlice(try c.a.dupe(Snapshot, c.sites.items));
+            c.frames = .fromOwnedSlice(try c.a.dupe(Frame, c.frames.items));
+            c.history = try c.history.clone(c.a);
+            var changes = c.history.valueIterator();
+            while (changes.next()) |x| x.* = .fromOwnedSlice(try c.a.dupe(Change, x.items));
+        } else {
+            c.sites = .empty;
+            c.frames = .empty;
+            c.history = .empty;
+        }
         c.macros = .{};
         c.scratch = undefined;
         c.files = undefined;
@@ -911,9 +934,11 @@ pub fn build(a: A, o: Options) !Crate {
     try files.ask(c.scratch, &first, .root(o.file));
     const p = try c.source(first, .{ .file = o.file });
     const node = c.ast(p.buffer).as(.root, p.node);
-    const m = try attrs_mod.read(&c, p, node.attrs);
-    _ = try c.add(.{ .parent = Def.none, .kind = .module, .name = try c.intern(o.name), .vis = .public, .place = p }, m orelse .{});
-    if (m) |flags| {
+    // A crate that its own `#![cfg]` turns off is an empty one, with the library and a test harness as any other.
+    const on = try attrs_mod.read(&c, p, node.attrs);
+    _ = try c.add(.{ .parent = Def.none, .kind = .module, .name = try c.intern(o.name), .vis = .public, .place = p }, on orelse .{});
+    {
+        const flags = on orelse @as(@typeInfo(@TypeOf(on)).optional.child, .{});
         if (!flags.no_core and !flags.no_implicit_prelude) for (o.libraries) |lib| {
             const meta = lib.metadata.items[0];
             if (flags.no_std and !meta.no_core) continue;
@@ -936,7 +961,7 @@ pub fn build(a: A, o: Options) !Crate {
                 } else try c.fault(p, .gap, "edition prelude");
             }
         };
-        try @import("collect.zig").run(&c, p, node.items);
+        try @import("collect.zig").run(&c, p, if (on == null) .{} else node.items);
     }
     try c.finish();
     try c.settle();
@@ -1028,6 +1053,80 @@ test "rust.names a const closure and an unstable cfg need their feature" {
         try std.testing.expectEqual(case[2], c.faults().len);
         for (c.faults()) |f| try std.testing.expectEqual(defs.Code.feature_gate, f.code);
     }
+}
+
+test "rust.names a feature that a crate writes needs its gate" {
+    const fixture = struct {
+        threadlocal var text: Str = "";
+        fn read(_: A, _: Str) anyerror!Str {
+            return text;
+        }
+    };
+    const t = std.testing;
+    // Every verdict is rustc's.
+    for ([_]struct { Str, ?Str }{
+        .{ "#[coverage(off)] fn f(){}", "coverage_attribute" },
+        .{ "#[sanitize(address=\"off\")] fn f(){}", "sanitize" },
+        .{ "#[optimize(size)] fn f(){}", null },
+        .{ "#[rustc_dummy] fn f(){}", "rustc_attrs" },
+        .{ "#[cfg(false)] #[marker] trait A{}", null },
+        .{ "#[cfg(false)] mod a{auto trait A{}}", null },
+        .{ "auto trait A{}", "auto_traits" },
+        .{ "#[used(linker)] static A:u8=1;", "used_with_arg" },
+        .{ "#[used] static A:u8=1;", null },
+        .{ "#[doc(cfg(unix))] fn a(){}", "doc_cfg" },
+        .{ "#[cfg_attr(docsrs,doc(cfg(unix)))] fn a(){}", null },
+        .{ "#[repr(transparent)] union U{a:u8}", "transparent_unions" },
+        .{ "#[repr(transparent)] struct U{a:u8}", null },
+        .{ "extern \"C\"{type A;}", "extern_types" },
+        .{ "extern \"vectorcall\" fn f(){}", "abi_vectorcall" },
+        .{ "trait T{type A=u8;}", "associated_type_defaults" },
+        .{ "fn g(){#[track_caller] || {};}", "closure_track_caller" },
+        .{ "fn h(){} fn g(){h(#[track_caller] || {});}", "closure_track_caller" },
+        .{ "#![feature(stmt_expr_attributes)] fn g(){let _=#[track_caller] async {};}", "closure_track_caller" },
+        .{ "fn g(){#[track_caller] async move {};}", "closure_track_caller" },
+        .{ "#[track_caller] async fn g(){}", null },
+        .{ "fn g(){let _=#[allow(unused)] 1;}", "stmt_expr_attributes" },
+        .{ "fn g(){let _=(#[allow(unused)] 1);}", "stmt_expr_attributes" },
+        .{ "fn g(){let _=||#[allow(unused)] 1;}", "stmt_expr_attributes" },
+        .{ "fn g()->u8{#[allow(unused)] 1}", null },
+        .{ "fn f(x:u8)->u8{x} fn g(){f(#[allow(unused)] 1); let _=[#[allow(unused)] 1]; let _=(#[allow(unused)] 1,2);}", null },
+        .{ "macro_rules! m{($e:expr)=>{$e}} fn g(){let _=m!(#[allow(unused)] 1);}", "stmt_expr_attributes" },
+        .{ "macro_rules! m{($e:expr)=>{$e}} fn h(x:u8){} fn g(){h(m!(m!(#[allow(unused)] 1))); m!(#[allow(unused)] 1);}", null },
+        .{ "macro_rules! m{($e:expr)=>{if true {$e} else {1}}} fn g()->u8{m!(#[allow(unused)] {1})}", null },
+        .{ "macro_rules! m{($e:expr)=>{($e)}} fn g(){let _=m!(#[allow(unused)] 1);}", "stmt_expr_attributes" },
+        .{ "macro_rules! m{($e:expr)=>{$e}} fn g(){let _=m!(#[allow(unused)] 1u8).count_ones();}", null },
+        .{ "macro_rules! m{($e:expr)=>{$e}} fn g(){let _=m!(#[allow(unused)] (1,2)).0;}", "stmt_expr_attributes" },
+        .{ "fn h(x:u8){} fn g()->u8{h(match 1{#![allow(unused)] _=>1}); match 1{#![allow(unused)] _=>1}}", null },
+        .{ "fn g(){let _=match 1{#![allow(unused)] _=>1};}", "stmt_expr_attributes" },
+        .{ "macro_rules! concat{($($t:tt)*)=>{\"\"}} #[doc=concat!(a,keyword)] fn a(){}", null },
+        .{ "#[doc(alias=\"keyword\")] fn a(){}", null },
+        .{ "fn g(x:&[u8]){match x{[..3,..]=>{},_=>{}}}", null },
+        .{ "fn g(x:&[u8]){match x{[3..]=>{},_=>{}}}", "half_open_range_patterns_in_slices" },
+        .{ "fn f(x:f16){}", "f16" },
+        .{ "fn f(){let x=1f16;}", "f16" },
+        .{ "fn f(){let x=0x1f16;}", null },
+        .{ "struct f128; fn g(x:f128){}", null },
+        .{ "fn f(){let _=for<'a> |x:&'a u8|->(){};}", "closure_lifetime_binder" },
+    }) |case| for ([_]ids.Edition{ .rust2021, .blaze }) |edition| {
+        var arena = std.heap.ArenaAllocator.init(t.allocator);
+        defer arena.deinit();
+        const a = arena.allocator();
+        errdefer std.debug.print("{s}\n", .{case[0]});
+        for ([_]bool{ false, true }) |enabled| {
+            const syms = try a.create(Symbols);
+            try syms.init(a);
+            fixture.text = if (enabled) try std.fmt.allocPrint(a, "#![feature({s})] {s}", .{ case[1] orelse continue, case[0] }) else case[0];
+            var c = try build(a, .{ .symbols = syms, .id = @fromBackingInt(0), .name = "sample", .file = "lib.rs", .read = fixture.read, .edition = edition });
+            try @import("gates.zig").check(a, &c);
+            var got: ?Str = null;
+            for (c.faults()) |f| if (f.code == .feature_gate) {
+                got = f.text;
+            };
+            const want = if (enabled or edition == .blaze) null else case[1];
+            if (want) |w| try t.expectEqualStrings(w, got orelse return error.Accepted) else try t.expectEqual(null, got);
+        }
+    };
 }
 
 test "rust.names builtin dispatch uses declared keys and ignores local shadows" {

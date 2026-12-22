@@ -136,6 +136,7 @@ test "rust.builtin a crate built with --test has a main that names its tests in 
             \\pub fn assert_test_result(){} pub fn test_main_env_args(){}
             ;
             if (std.mem.eql(u8, file, "old")) return "";
+            if (std.mem.eql(u8, file, "off")) return "#![cfg(absent)] mod missing; #[test] fn a(){}";
             return
             \\#[rustc_builtin_macro(test)] macro test($t:item){}
             \\fn main(){}
@@ -148,13 +149,13 @@ test "rust.builtin a crate built with --test has a main that names its tests in 
     var arena = std.heap.ArenaAllocator.init(t.allocator);
     defer arena.deinit();
     const a = arena.allocator();
-    for ([_]Str{ "test", "old" }) |file| {
+    for ([_]Str{ "client", "off", "old" }) |file| {
         const syms = try a.create(tt.Symbols);
         try syms.init(a);
         defer syms.deinit();
         const build = @import("../crate.zig").build;
-        const lib = try build(a, .{ .symbols = syms, .id = @fromBackingInt(0), .name = "test", .file = file, .read = fixture.read, .edition = .rust2024 });
-        const c = try build(a, .{ .symbols = syms, .id = @fromBackingInt(1), .name = "client", .file = "client", .read = fixture.read, .edition = .rust2021, .libraries = &.{&lib}, .harness = true, .cfg = .{ .flags = &.{"test"} } });
+        const lib = try build(a, .{ .symbols = syms, .id = @fromBackingInt(0), .name = "test", .file = if (std.mem.eql(u8, file, "old")) file else "test", .read = fixture.read, .edition = .rust2024 });
+        const c = try build(a, .{ .symbols = syms, .id = @fromBackingInt(1), .name = "client", .file = if (std.mem.eql(u8, file, "old")) "client" else file, .read = fixture.read, .edition = .rust2021, .libraries = &.{&lib}, .harness = true, .cfg = .{ .flags = &.{"test"} } });
         if (std.mem.eql(u8, file, "old")) {
             try t.expectEqual(1, c.faults().len);
             try t.expectEqualStrings("`test` has no ExitCode", c.faults()[0].text);
@@ -165,6 +166,6 @@ test "rust.builtin a crate built with --test has a main that names its tests in 
         const v = c.view(c.column(c.harness, .place).buffer);
         var said: std.ArrayList(u8) = .empty;
         for (v.tokens.tags, 0..) |tag, i| if (tag == .str_lit) try said.print(a, "{s} ", .{v.word(@intCast(i))});
-        try t.expectEqualStrings("\"m::a\" \"client\" \"no\" \"m::b\" \"later\" \"client\" \"z\" \"client\" ", said.items);
+        if (std.mem.eql(u8, file, "off")) try t.expectEqualStrings("", said.items) else try t.expectEqualStrings("\"m::a\" \"client\" \"no\" \"m::b\" \"later\" \"client\" \"z\" \"client\" ", said.items);
     }
 }
