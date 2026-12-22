@@ -120,6 +120,7 @@ pub fn run(a: A, io: Io, roots: []const S, opts: ladder.Options, w: *Io.Writer) 
     const lease = try work.acquirePool(io, opts.jobs);
     defer lease.release();
     const start = now();
+    const meter = @import("../fast/meter.zig").Meter.start(.process);
     var lib = try library.Library.load(a, std.heap.smp_allocator, io, .{}, lease.pool);
     defer @import("../project/commands.zig").keep(&lib, w);
     const loaded = now() - start;
@@ -133,7 +134,7 @@ pub fn run(a: A, io: Io, roots: []const S, opts: ladder.Options, w: *Io.Writer) 
     lease.pool.parallelForSteal(samples.items.len, &batch, Batch.one);
     if (batch.unwritten) |err| return err;
     if (chosen.items.len != 0) batch.matched += try packages.run(std.heap.smp_allocator, io, &lib, batch.oracles, chosen.items, try library_cfg.panic(), lease.pool, w);
-    try w.print("run: {d}/{d} programs match rustc, {d:.1}s, of which the library {d:.1}s\n", .{ batch.matched, total, @as(f64, @floatFromInt(now() - start)) / 1e9, @as(f64, @floatFromInt(loaded)) / 1e9 });
+    try w.print("run: {d}/{d} programs match rustc, {d:.1}s, of which the library {d:.1}s, {d:.0} G instructions\n", .{ batch.matched, total, @as(f64, @floatFromInt(now() - start)) / 1e9, @as(f64, @floatFromInt(loaded)) / 1e9, @as(f64, @floatFromInt(meter.spent())) / 1e9 });
     return @intFromBool(batch.matched != total);
 }
 
