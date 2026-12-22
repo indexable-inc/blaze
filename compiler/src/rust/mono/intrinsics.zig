@@ -45,6 +45,10 @@ pub const Rule = union(enum) {
     three_way,
     volatile_load,
     volatile_store,
+    unaligned_volatile_load,
+    unaligned_volatile_store,
+    /// Fills or copies a counted range.
+    transfer: machine_ops.transfer.Spec,
     /// The type argument decides whether `min` and `max` are signed.
     atomic: atomic.Kind,
     /// Calls one of two functions with the first argument spread out.
@@ -113,6 +117,13 @@ const rules = std.StaticStringMap(Rule).initComptime(.{
     .{ "ptr_offset_from_unsigned", .distance },
     .{ "volatile_load", .volatile_load },
     .{ "volatile_store", .volatile_store },
+    .{ "unaligned_volatile_load", .unaligned_volatile_load },
+    .{ "unaligned_volatile_store", .unaligned_volatile_store },
+    .{ "copy", Rule{ .transfer = .{ .kind = .move, .source_first = true } } },
+    .{ "write_bytes", Rule{ .transfer = .{ .kind = .fill } } },
+    .{ "volatile_set_memory", Rule{ .transfer = .{ .kind = .fill, .@"volatile" = true } } },
+    .{ "volatile_copy_memory", Rule{ .transfer = .{ .kind = .move, .@"volatile" = true } } },
+    .{ "volatile_copy_nonoverlapping_memory", Rule{ .transfer = .{ .kind = .copy, .@"volatile" = true } } },
     .{ "atomic_load", Rule{ .atomic = .load } },
     .{ "atomic_store", Rule{ .atomic = .store } },
     .{ "atomic_xchg", Rule{ .atomic = .exchange } },
@@ -202,6 +213,9 @@ pub fn machine(queue: anytype, rule: Rule, key: T) !?machine_ops.Binding {
         .distance => .pointer_distance,
         .volatile_load => .volatile_load,
         .volatile_store => .volatile_store,
+        .unaligned_volatile_load => .unaligned_volatile_load,
+        .unaligned_volatile_store => .unaligned_volatile_store,
+        .transfer => |spec| return .{ .transfer = spec },
         .bits => |b| if (!try bits.wideRotation(ts, b, ts.items(ts.get(key).fn_def.args)[0].term())) return null else if (b == .rotate_left) .rotate_left else .rotate_right,
         else => return null,
     };
@@ -342,7 +356,7 @@ pub const Rewrite = struct {
         if (rule == .select_eval) return r.select(queue, block, c, args);
         const dest = try r.placeType(c.dest);
         const arity: usize = switch (rule) {
-            .unreachable_, .abort, .select_eval, .symbol, .caller_location, .distance, .volatile_load, .volatile_store, .atomic => return error.InvalidIntrinsic,
+            .unreachable_, .abort, .select_eval, .symbol, .caller_location, .distance, .volatile_load, .volatile_store, .unaligned_volatile_load, .unaligned_volatile_store, .transfer, .atomic => return error.InvalidIntrinsic,
             inline .bits, .vector => |op| op.arity(),
             .fact, .check, .inhabited => 0,
             .skip => args.len,
@@ -352,7 +366,7 @@ pub const Rewrite = struct {
         };
         if (args.len != arity) return error.CallArity;
         const value: ?g.Rvalue = switch (rule) {
-            .unreachable_, .abort, .select_eval, .symbol, .caller_location, .distance, .volatile_load, .volatile_store, .atomic => unreachable,
+            .unreachable_, .abort, .select_eval, .symbol, .caller_location, .distance, .volatile_load, .volatile_store, .unaligned_volatile_load, .unaligned_volatile_store, .transfer, .atomic => unreachable,
             .vector => |op| {
                 try vectors.lower(r, queue, block, op, args, c.dest, dest);
                 return r.jump(block, c);
@@ -531,6 +545,49 @@ pub const Rewrite = struct {
         return if (queue.program == null) 2 else 1;
     }
 };
+
+test "rust.code fills, overlapping copies and volatile accesses" {
+    const dispatch = @import("../code/dispatch.zig");
+    const prelude =
+        \\#[lang="copy"] trait Duplicable {} #[lang="drop"] trait Dispose {} #[lang="panic_bounds_check"] const fn bounds(i:usize,n:usize)->!{loop{}}
+        \\#[rustc_intrinsic] const unsafe fn write_bytes<T>(d:*mut T,v:u8,n:usize);
+        \\#[rustc_intrinsic] const unsafe fn copy<T>(s:*const T,d:*mut T,n:usize);
+        \\#[rustc_intrinsic] const unsafe fn volatile_set_memory<T>(d:*mut T,v:u8,n:usize);
+        \\#[rustc_intrinsic] const unsafe fn volatile_copy_memory<T>(d:*mut T,s:*const T,n:usize);
+        \\#[rustc_intrinsic] const unsafe fn volatile_copy_nonoverlapping_memory<T>(d:*mut T,s:*const T,n:usize);
+        \\#[rustc_intrinsic] const unsafe fn volatile_load<T>(s:*const T)->T;
+        \\#[rustc_intrinsic] const unsafe fn volatile_store<T>(d:*mut T,v:T);
+        \\#[rustc_intrinsic] const unsafe fn unaligned_volatile_load<T>(s:*const T)->T;
+        \\#[rustc_intrinsic] const unsafe fn unaligned_volatile_store<T>(d:*mut T,v:T);
+        \\struct Pair(u64,u8,u16);
+        \\
+    ;
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var failed: usize = 0;
+    for ([_][]const u8{
+        // A word, a tail and what lies on both sides.
+        "let mut a=[1u8;13]; write_bytes(&raw mut a[1],7,11); a[0] as i32+a[1] as i32+a[8] as i32+a[9] as i32+a[11] as i32+a[12] as i32+7",
+        "let mut a=[9u16;5]; write_bytes(&raw mut a[0],1,4); write_bytes(&raw mut a[0],5,0); if a[0]==257&&a[3]==257&&a[4]==9 {37} else {0}",
+        "let mut a=Pair(1,2,3); write_bytes(&raw mut a,0xff,1); if a.0==18446744073709551615&&a.1==255&&a.2==65535 {37} else {0}",
+        "let mut u=(); write_bytes(&raw mut u,1,9); copy(&raw const u,&raw mut u,9); 37",
+        "let mut a=[1u32,2,3,4,5]; let p=&raw mut a[0]; copy(p as *const u32,&raw mut a[1],4); if a[0]==1&&a[1]==1&&a[2]==2&&a[4]==4 {37} else {0}",
+        "let mut a=[1u32,2,3,4,5]; copy(&raw const a[1],&raw mut a[0],4); copy(&raw const a[0],&raw mut a[3],0); if a[0]==2&&a[3]==5&&a[4]==5 {37} else {0}",
+        "let mut a=[1u16,2,3,4]; volatile_copy_memory(&raw mut a[1],&raw const a[0],3); volatile_set_memory(&raw mut a[0],2,1); if a[0]==514&&a[1]==1&&a[3]==3 {37} else {0}",
+        "let a=[1u64,2]; let mut b=[0u64;2]; volatile_copy_nonoverlapping_memory(&raw mut b[0],&raw const a[0],2); b[1] as i32+35",
+        "let mut a=[0u8;24]; let p=&raw mut a[3]; unaligned_volatile_store(p as *mut u32,70000); unaligned_volatile_store(&raw mut a[7] as *mut u64,1<<40); if a[2]==0&&a[3]==112&&a[12]==1&&unaligned_volatile_load(p as *const u32)==70000&&unaligned_volatile_load(&raw const a[7] as *const u64)==1<<40 {37} else {0}",
+        // More units than are written out one by one.
+        "let mut a=[1u32;100]; let mut b=a; b[99]=36; volatile_store(&raw mut a,b); let c=volatile_load(&raw const a); (c[0]+c[99]) as i32",
+        "let mut x=1u128<<100; volatile_store(&raw mut x,1u128<<90|37); let y=volatile_load(&raw const x); if (y>>90) as i32==1 {y as i32} else {0}",
+    }) |case| {
+        dispatch.expectSource(try std.mem.concat(a, u8, &.{ prelude, "const fn run()->i32{unsafe{", case, "}} const K:i32=run(); fn f()->i32{if K==37 {run()} else {K+1000}}" }), 37) catch |err| {
+            std.debug.print("case {t}: {s}\n", .{ err, case });
+            failed += 1;
+        };
+    }
+    try std.testing.expectEqual(0, failed);
+}
 
 test "rust.code atomics of every width and pointers, and addresses as numbers" {
     const dispatch = @import("../code/dispatch.zig");

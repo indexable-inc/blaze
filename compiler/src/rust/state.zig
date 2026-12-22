@@ -437,7 +437,6 @@ pub const Gap = error{
     GapVectorReduction,
     GapVendorIntrinsic,
     GapVirtualMethod,
-    GapVolatileSize,
     GapVtable,
     GapVtableMethod,
     GapWideDiscriminant,
