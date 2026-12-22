@@ -2,6 +2,7 @@
 //! cannot initialize an arm's locals.
 const hir = @import("../../body/hir.zig");
 const ty = @import("../../types/ty.zig");
+const std = @import("std");
 const g = @import("../graph.zig");
 const adjust = @import("adjust.zig");
 const Fakes = @import("fake.zig").Fakes;
@@ -87,7 +88,7 @@ const Subject = struct {
                 const l = s.h.pats[i].bind.local;
                 switch (s.binding) {
                     .all => {},
-                    .look => if (moved) return if (mode.declared) error.GapOrPatternGuard else look(s, l, self.t, value.move, s.h.pat_origins[i]),
+                    .look => if (moved) return look(s, l, self.t, value.move, s.h.pat_origins[i]),
                     .take => if (moved) {
                         _ = s.looks.remove(l);
                     } else return,
@@ -117,8 +118,7 @@ const Subject = struct {
                     if (!mode.tested) return error.GapUntestedLetPattern;
                     return discharge(self, s, alts, o, depth + 1);
                 }
-                // The guard's look bound them all; one that moves is refused there.
-                if (s.binding == .take) return;
+                if (s.chosen.get(p)) |alt| return self.bind(s, alt, mode, depth + 1);
                 if (!mode.declared) try declare(s, alts[0], 0);
                 // The test before did not keep which alternative matched. It
                 // was one of them, so the last needs no second test.
@@ -174,7 +174,7 @@ const Subject = struct {
     fn discharge(self: Subject, s: anytype, alts: []const hir.Pat, o: hir.Origin, depth: usize) anyerror!void {
         if (depth >= 128) return error.GapPatternDepth;
         if (s.binding == .look or self.value == .constant or !s.facts.linear.holds(self.t)) return;
-        var flat: @import("std").ArrayList(hir.Pat) = .empty;
+        var flat: std.ArrayList(hir.Pat) = .empty;
         try flat.appendSlice(s.a, alts);
         var n: usize = 0;
         while (n < flat.items.len) switch (s.h.pats[@backingInt(flat.items[n])]) {
@@ -187,7 +187,6 @@ const Subject = struct {
             } else return,
             else => return,
         };
-        const std = @import("std");
         if (s.h.pats[@backingInt(flat.items[0])] != .tuple) {
             // One place takes one marker; each alternative must earn it.
             const before = s.statements.items.len;
@@ -240,7 +239,7 @@ const Subject = struct {
         const mark = s.active.items.len;
         const rhs = try s.operand(e);
         const flag = try s.temp(.bool, o);
-        const at = @import("std").math.cast(u32, s.operands.items.len) orelse return error.TooManyOperands;
+        const at = std.math.cast(u32, s.operands.items.len) orelse return error.TooManyOperands;
         try s.operands.appendSlice(s.a, &.{ self.value, rhs });
         const next = try s.block();
         s.finish(.{ .call = .{
@@ -346,6 +345,7 @@ const Subject = struct {
             },
             .or_ => |r| {
                 if (r.len == 0) return error.EmptyOrPattern;
+                if (s.chosen.get(p)) |alt| return self.decide(s, alt, yes, no, depth + 1);
                 for (s.h.list(r), 0..) |alt, j| {
                     const miss = if (j + 1 == r.len) no else try s.block();
                     try self.decide(s, alt, yes, miss, depth + 1);
@@ -458,7 +458,7 @@ fn same(s: anytype, o: hir.Origin, p: g.Place, declared: ty.Ty, v: ty.Term, no: 
     switch (s.ts.get(t)) {
         .ref => |r| try same(s, o, try s.project(p, .deref), r.ty, parts[0].term(), no, depth + 1),
         inline .array, .slice => |x, tag| {
-            const n = @import("std").math.cast(u32, parts.len) orelse return error.GapConstantPatternPart;
+            const n = std.math.cast(u32, parts.len) orelse return error.GapConstantPatternPart;
             if (tag == .slice) try measure(s, o, p, .eq, n, no);
             for (parts, 0..) |item, i| try same(s, o, try s.project(p, .{ .constant_index = .{ .offset = @intCast(i), .min_len = n, .from_end = false } }), x.elem, item.term(), no, depth + 1);
         },
@@ -712,19 +712,34 @@ fn declare(s: anytype, p: hir.Pat, depth: usize) anyerror!void {
     }
 }
 
-/// A guard runs for each alternative that matches, so two that can match one
-/// value would need two runs. Different variants cannot.
-fn overlaps(s: anytype, p: hir.Pat) bool {
+/// The ways to match `p` that bind from different places. The guard runs for each that matches.
+fn ways(s: anytype, p: hir.Pat) anyerror!usize {
+    if (!binds(s, p)) return 1;
+    const any = s.h.pats[@backingInt(p)] == .or_;
+    var n: usize = @intFromBool(!any);
     var i: usize = 0;
-    while (part(s, p, i)) |child| : (i += 1) if (overlaps(s, child)) return true;
-    if (s.h.pats[@backingInt(p)] != .or_ or !binds(s, p)) return false;
-    const alts = s.h.list(s.h.pats[@backingInt(p)].or_);
-    for (alts, 0..) |alt, n| {
-        const res = s.t.pat_resolution[@backingInt(alt)];
-        if (res != .variant) return true;
-        for (alts[0..n]) |other| if (s.t.pat_resolution[@backingInt(other)].variant == res.variant) return true;
+    while (part(s, p, i)) |child| : (i += 1) {
+        const k = try ways(s, child);
+        n = if (any) n + k else n * k;
+        if (n > 1024) return error.GapOrPatternGuard;
     }
-    return false;
+    return n;
+}
+/// Selects way `at` of the `ways` to match `p`.
+fn choose(s: anytype, p: hir.Pat, at: usize) anyerror!void {
+    if (!binds(s, p)) return;
+    var left = at;
+    var i: usize = 0;
+    while (part(s, p, i)) |child| : (i += 1) {
+        const k = try ways(s, child);
+        if (s.h.pats[@backingInt(p)] != .or_) {
+            try choose(s, child, left % k);
+            left /= k;
+        } else if (left < k) {
+            try s.chosen.put(s.a, p, child);
+            return choose(s, child, left);
+        } else left -= k;
+    }
 }
 
 /// The bits of a literal; null for a named constant and for a float.
@@ -742,7 +757,7 @@ fn literal(s: anytype, t: ty.Ty, e: hir.Expr) !?u128 {
             .i128 => 128,
             else => return error.GapNonIntegerPattern,
         };
-        return (0 -% v.lit.int.value) & (@as(u128, @import("std").math.maxInt(u128)) >> @intCast(128 - @as(u32, bits)));
+        return (0 -% v.lit.int.value) & (@as(u128, std.math.maxInt(u128)) >> @intCast(128 - @as(u32, bits)));
     }
     if (node == .path or node == .const_block) return null;
     if (node != .lit) return error.GapPatternExpression;
@@ -754,6 +769,69 @@ fn literal(s: anytype, t: ty.Ty, e: hir.Expr) !?u128 {
         .float => null,
         .str, .byte_str, .c_str => error.GapNonIntegerPattern,
     };
+}
+
+/// Tests a pattern and its guard, and binds for the arm.
+fn guarded(s: anytype, subject: Subject, p: hir.Pat, guard: hir.Expr, fakes: *const Fakes, next: g.Block) !void {
+    const o = s.h.expr_origins[@backingInt(guard)];
+    const mark = s.active.items.len;
+    const count = try ways(s, p);
+    const body = if (count > 1) try s.block() else null;
+    var bound: []const g.Local = &.{};
+    const again = s.again;
+    defer s.again = again;
+    for (0..count) |way| {
+        if (count > 1) try choose(s, p, way);
+        const enter = try s.block();
+        const miss = if (way + 1 == count) next else try s.block();
+        try subject.decide(s, p, enter, miss, 0);
+        s.start(enter);
+        // A failed guard leaves the value whole, so it looks at what a binding will move where it is.
+        s.binding = .look;
+        try subject.bind(s, p, .{ .tested = true }, 0);
+        s.binding = .all;
+        const success = try s.block();
+        const failure = try s.block();
+        const before = s.active.items.len;
+        const extended = s.extended.count() + s.coerced.count();
+        try condition(s, guard, success, failure, null, 0);
+        // What a `let` in the guard binds and borrows lives on in the arm.
+        const kept = try s.a.dupe(g.Local, s.active.items[before..]);
+        s.active.items.len = before;
+        s.start(failure);
+        try s.deaths(mark, o);
+        s.finish(.{ .goto = miss }, o);
+        s.start(success);
+        try fakes.release(s, .match_guard, o);
+        s.binding = .take;
+        try subject.bind(s, p, .{ .tested = true }, 0);
+        s.binding = .all;
+        // They end before the bindings of the pattern.
+        for (kept) |l| try s.activate(l, o);
+        const to = body orelse return;
+        // Each way has temporaries of its own, and only the bindings go on.
+        if (kept.len != 0 or s.extended.count() + s.coerced.count() != extended) return error.GapOrPatternGuard;
+        const mine = try s.a.dupe(g.Local, s.active.items[mark..]);
+        s.active.items.len = mark;
+        if (way == 0) {
+            var names: std.ArrayList(g.Local) = .empty;
+            for (mine) |l| if (named(s, p, l)) try names.append(s.a, l);
+            bound = names.items;
+        }
+        for (mine) |l| if (std.mem.findScalar(g.Local, bound, l) == null) try s.emit(.{ .storage_dead = l }, o);
+        s.finish(.{ .goto = to }, o);
+        s.start(miss);
+        s.again = true;
+    }
+    s.start(body.?);
+    for (bound) |l| try s.activate(l, o);
+}
+fn named(s: anytype, p: hir.Pat, l: g.Local) bool {
+    const node = s.h.pats[@backingInt(p)];
+    if (node == .bind and s.map[@backingInt(node.bind.local)] == l) return true;
+    var i: usize = 0;
+    while (part(s, p, i)) |child| : (i += 1) if (named(s, child, l)) return true;
+    return false;
 }
 
 pub fn match(s: anytype, e: hir.Expr, d: g.Place) anyerror!void {
@@ -770,36 +848,16 @@ pub fn match(s: anytype, e: hir.Expr, d: g.Place) anyerror!void {
     }
     const join = try s.block();
     for (s.h.list(m.arms)) |arm| {
-        const enter = try s.block();
         const next = try s.block();
-        if (arm.guard != .none and overlaps(s, arm.pat)) return error.GapOrPatternGuard;
         const arm_mark = s.active.items.len;
-        try subject.decide(s, arm.pat, enter, next, 0);
-        s.start(enter);
-        if (arm.guard.unwrap()) |guard| {
-            // A failed guard leaves the value whole, so it looks at what a binding will move where it is.
-            s.binding = .look;
+        if (arm.guard.unwrap()) |guard|
+            try guarded(s, subject, arm.pat, guard, &fakes, next)
+        else {
+            const enter = try s.block();
+            try subject.decide(s, arm.pat, enter, next, 0);
+            s.start(enter);
             try subject.bind(s, arm.pat, .{ .tested = true }, 0);
-            s.binding = .all;
-            const go = s.h.expr_origins[@backingInt(guard)];
-            const success = try s.block();
-            const failure = try s.block();
-            const before = s.active.items.len;
-            try condition(s, guard, success, failure, null, 0);
-            // What a `let` in the guard binds and borrows lives on in the arm.
-            const kept = try s.a.dupe(g.Local, s.active.items[before..]);
-            s.active.items.len = before;
-            s.start(failure);
-            try s.deaths(arm_mark, go);
-            s.finish(.{ .goto = next }, go);
-            s.start(success);
-            try fakes.release(s, .match_guard, go);
-            s.binding = .take;
-            try subject.bind(s, arm.pat, .{ .tested = true }, 0);
-            s.binding = .all;
-            // They end before the bindings of the pattern.
-            for (kept) |l| try s.activate(l, go);
-        } else try subject.bind(s, arm.pat, .{ .tested = true }, 0);
+        }
         try s.into(arm.body, d);
         try s.end(arm_mark, o);
         s.finish(.{ .goto = join }, o);

@@ -47,6 +47,10 @@ const Builder = struct {
     map: []?g.Local,
     /// `.look` leaves a value that a binding moves where it is, and `.take` binds only those.
     binding: enum { all, look, take } = .all,
+    /// The alternative of `|` that a guard runs for.
+    chosen: @import("../../map.zig").Map(hir.Pat, hir.Pat) = .empty,
+    /// A guard is built once more, so what it binds is there already.
+    again: bool = false,
     looks: @import("../../map.zig").Map(hir.Local, P) = .empty,
     labels: []?Label,
     locals: List(g.LocalInfo) = .empty,
@@ -355,7 +359,10 @@ const Builder = struct {
     pub fn declare(s: *Builder, p: hir.Pat, o: O) !void {
         const b = s.h.pats[@backingInt(p)].bind;
         const at = @backingInt(b.local);
-        if (s.map[at] != null) return error.DuplicateBinding;
+        if (s.map[at]) |l| {
+            if (!s.again) return error.DuplicateBinding;
+            return s.live(l, o);
+        }
         const info = s.h.locals[at];
         const l = try s.local(s.t.local_ty[at], b.mode.is_mut, info.name, info.origin);
         s.map[at] = l;
@@ -832,16 +839,14 @@ pub fn inner(a: A, ts: ty.Types, h: *const hir.Body, t: *const typed.Typed, outp
     for (h.params) |p| {
         const i = @backingInt(p);
         switch (h.pats[i]) {
-            .bind => |b| {
-                if (b.sub != .none or t.pat_mode[i] != .move or t.pat_derefs[i].len != 0) return error.GapParameterPattern;
-                const l = @backingInt(b.local);
-                const into = try s.local(t.local_ty[l], b.mode.is_mut, h.locals[l].name, h.pat_origins[i]);
-                s.map[l] = into;
+            .bind, .wild, .tuple, .ref, .tuple_struct, .struct_, .slice, .path => {
+                // Any pattern but a plain name takes its value out of the argument.
+                const into = if (s.simple(p) and t.pat_derefs[i].len == 0) named: {
+                    const l = @backingInt(h.pats[i].bind.local);
+                    s.map[l] = try s.local(t.local_ty[l], h.pats[i].bind.mode.is_mut, h.locals[l].name, h.pat_origins[i]);
+                    break :named s.map[l].?;
+                } else try s.local(if (t.pat_derefs[i].len != 0) t.pat_derefs[i][0] else t.pat_ty[i], true, .empty, h.pat_origins[i]);
                 // Of a closure only: what a function's inputs say is in its signature.
-                try s.ascribe(p, .of(into), h.pat_origins[i]);
-            },
-            .wild, .tuple, .ref, .tuple_struct, .struct_, .slice, .path => {
-                const into = try s.local(if (t.pat_derefs[i].len != 0) t.pat_derefs[i][0] else t.pat_ty[i], true, .empty, h.pat_origins[i]);
                 try s.ascribe(p, .of(into), h.pat_origins[i]);
             },
             else => return error.GapParameterPattern,
@@ -851,11 +856,12 @@ pub fn inner(a: A, ts: ty.Types, h: *const hir.Body, t: *const typed.Typed, outp
     for (1..h.params.len + 1 + offset) |i| {
         const l: g.Local = @fromBackingInt(@as(u32, @intCast(i)));
         if (s.drops(l) or (try teardown.parts(&s, l)).len != 0) try s.activate(l, s.locals.items[i].origin);
-    }
-    for (h.params, 1 + offset..) |p, i| {
+        if (i <= offset) continue;
+        // What a pattern binds ends after the arguments that follow, and before its own.
+        const p = h.params[i - 1 - offset];
         const j = @backingInt(p);
-        const at: g.Place = .of(@fromBackingInt(@as(u32, @intCast(i))));
-        if (h.pats[j] != .bind and h.pats[j] != .wild) try s.bind(p, try s.read(s.locals.items[i].ty, at), h.pat_origins[j]);
+        if (h.pats[j] == .wild or s.simple(p) and t.pat_derefs[j].len == 0) continue;
+        try s.bind(p, try s.read(s.locals.items[i].ty, .of(l)), h.pat_origins[j]);
     }
     if (env) |capture| if (capture.binds) for (capture.record.captures, 0..) |cap, i| {
         const from = h.locals[@backingInt(cap.local)];
