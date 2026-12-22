@@ -739,7 +739,8 @@ fn Analysis(comptime Q: type) type {
             @memset(s.dropped, none);
             for (s.c.locals, 0..) |t, l| {
                 const from = s.nodes.items.len;
-                for (try s.c.all(t)) |p| try s.nodes.append(s.a, p.node);
+                // The caller chooses what it does with the result.
+                for (try if (l == 0) s.c.all(t) else s.c.live(t)) |p| try s.nodes.append(s.a, p.node);
                 try s.slot(&s.used[l], @fromBackingInt(@as(u32, @intCast(l))), from);
             }
             s.drops = @intCast(s.slots.items.len);
@@ -752,7 +753,7 @@ fn Analysis(comptime Q: type) type {
                 var seen: std.ArrayList(T) = .empty;
                 try reach.local(&s.c, s.c.locals[l], &seen);
                 const from = s.nodes.items.len;
-                for (seen.items) |t| for (try s.c.all(t)) |p| try s.nodes.append(s.a, p.node);
+                for (seen.items) |t| for (try s.c.live(t)) |p| try s.nodes.append(s.a, p.node);
                 try s.slot(&s.dropped[l], ev.local, from);
             };
             const states = try std.math.mul(usize, s.blocks.len, 2 * s.words + s.slots.items.len / 64 + 1);
