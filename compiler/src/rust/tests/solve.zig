@@ -330,6 +330,7 @@ test "rust.body inference learns from every goal that has one answer" {
         \\ trait Any<A>{fn any(&self);} impl<T,A> Any<A> for Vec<T>{default fn any(&self){}} impl<T> Any<u8> for Vec<T>{fn any(&self){}} fn any<T,A>(v:Vec<T>) where Vec<T>:Any<A>{}
         \\ trait Two<A>{fn two(&self);} impl<T> Two<u8> for Vec<T>{default fn two(&self){}} impl<T> Two<u16> for Vec<T>{default fn two(&self){}} fn two<T,A>(v:Vec<T>) where Vec<T>:Two<A>{}
         \\ trait Tag{type A;type B;} impl<T> Tag for Vec<T>{default type A=u32;default type B=u32;} impl<T:Copy> Tag for Vec<T>{default type A=u16;} impl Tag for Vec<u8>{}
+        \\ trait Prim{type Raw;} impl<T> Prim for Own<T>{type Raw=T;} struct Cell<T>(T); struct Atom<T:Prim>(Cell<T::Raw>); struct Node{next:Atom<Own<Node>>} fn sized<T>(t:&T){}
         \\ fn drive<I:Iterator,F:FnMut<(I::Item,),Output=R>,R:Try<Output=()>>(i:I,f:F)->R{loop{}}
     ;
     const sound = [_][]const u8{
@@ -356,6 +357,8 @@ test "rust.body inference learns from every goal that has one answer" {
         // An item that the chosen impl leaves out comes from the nearest one that has it.
         "fn f(a:<Vec<u8> as Tag>::A)->u16{a}",
         "fn f(b:<Vec<u8> as Tag>::B)->u32{b}",
+        // The type holds itself behind an alias.
+        "fn f(n:Node){sized(&n)}",
     };
     const broken = [_][]const u8{
         "fn f(b:Bytes)->Vec<Option<u8>>{b.map(|_| Some(true)).collect()}",
