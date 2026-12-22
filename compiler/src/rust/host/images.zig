@@ -275,10 +275,9 @@ pub const Builder = struct {
         for ([_]S{ "records", "probes" }) |name| try cwd.createDirPath(io, try join(a, &.{ store.home, name }));
         store.library = try std.mem.concat(a, u8, &.{ "macros-", (try hex(a, try cache.fileHash(io, cwd, library)))[0..16] });
         _ = try cwd.updateFile(io, library, cwd, try store.macroLibrary(a), .{});
-        if (try earlier(a, store, seen)) |name| {
-            store.tools = name;
-            return .{ .store = store };
-        }
+        store.tools = try named(a, store, seen);
+        // Those of a link are whole.
+        if (store.tools.ptr != seen.ptr) return .{ .store = store };
         try cwd.createDirPath(io, try store.tool(a, "bin"));
         _ = try cwd.updateFile(io, worker, cwd, try store.tool(a, "worker"), .{});
         for (host.tool_broker.Tools.names) |name| {
@@ -297,29 +296,17 @@ pub const Builder = struct {
         return hex(a, cache.finish(&h));
     }
 
-    /// Tools with the same content that have another name, because the macro library was once part of it. Outputs
-    /// contain the paths of their tools and of their own directory, so neither can be renamed: a link from the
-    /// name that `seen` gives keeps the tools, and with them every output, for good.
-    fn earlier(a: A, store: Store, seen: S) !?S {
-        const link = try std.mem.concat(a, u8, &.{ "tools-", seen });
-        var dir = try Dir.cwd().openDir(store.io, store.home, .{});
-        defer dir.close(store.io);
+    /// The name that these tools have for good. Outputs contain the paths of their tools and of their own directory,
+    /// so tools that were installed under another name keep it, and a link leads there from the name that `sees` gives.
+    fn named(a: A, store: Store, seen: S) !S {
         var buffer: [std.fs.max_path_bytes]u8 = undefined;
-        if (dir.readLink(store.io, link, &buffer)) |size| {
-            const to = buffer[0..size];
-            if (!std.mem.startsWith(u8, to, "tools-")) return error.CorruptHostStore;
-            return try a.dupe(u8, to["tools-".len..]);
-        } else |err| switch (err) {
-            error.FileNotFound => {},
-            error.NotLink => return null,
+        const size = Dir.cwd().readLink(store.io, try store.tool(a, ""), &buffer) catch |err| switch (err) {
+            error.FileNotFound, error.NotLink => return seen,
             else => return err,
-        }
-        const old = try Store.open(a, store.io, store.home) orelse return null;
-        const tools = try old.toolchain(a) orelse return null;
-        const same = try sees(a, store.io, try old.tool(a, "worker"), try join(a, &.{ tools.shims, "rustc" }), tools.digest);
-        if (!std.mem.eql(u8, same, seen) or std.mem.eql(u8, old.tools, seen)) return null;
-        try dir.symLink(store.io, try std.mem.concat(a, u8, &.{ "tools-", old.tools }), link, .{ .is_directory = true });
-        return old.tools;
+        };
+        const to = buffer[0..size];
+        if (!std.mem.startsWith(u8, to, "tools-")) return error.CorruptHostStore;
+        return a.dupe(u8, to["tools-".len..]);
     }
 
     /// The stored image with its output directory. Null when nothing compiled it yet.
@@ -474,14 +461,13 @@ test "rust.host a new macro library keeps the tools and the output directories o
     try t.expectEqualStrings(one.tools, two.tools);
     try t.expect(!std.mem.eql(u8, try one.expanding(a), try two.expanding(a)));
     try t.expect(!std.mem.eql(u8, one.tools, (try Made.with(a, base, "one", "shim2", "zig")).tools));
-    // A store that named its tools otherwise keeps that name, also once its `ready` file is another's.
+    // A link keeps the name that tools had before.
     const old: S = &@as([64]u8, @splat('0'));
     var dir = try tmp.dir.openDir(t.io, "home", .{});
     defer dir.close(t.io);
-    try dir.rename(try std.mem.concat(a, u8, &.{ "tools-", one.tools }), dir, try std.mem.concat(a, u8, &.{ "tools-", old }), t.io);
-    try (Store{ .io = t.io, .home = home, .tools = old, .count = 1 }).commit(a);
-    try t.expectEqualStrings(old, (try Made.with(a, base, "one", "shim", "zig")).tools);
-    try dir.deleteFile(t.io, try ready(a));
+    const names = [_]S{ try std.mem.concat(a, u8, &.{ "tools-", one.tools }), try std.mem.concat(a, u8, &.{ "tools-", old }) };
+    try dir.rename(names[0], dir, names[1], t.io);
+    try dir.symLink(t.io, names[1], names[0], .{ .is_directory = true });
     const again = try Made.with(a, base, "two", "shim", "zig");
     try t.expectEqualStrings(old, again.tools);
     try again.commit(a);
