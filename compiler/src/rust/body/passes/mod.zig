@@ -97,7 +97,7 @@ fn safety(a: A, ts: ty.Types, q: anytype, b: *const hir.Body, t: *const typed.Ty
             !(v.use == .write and n == .field))
             return .{ .code = .needs_unsafe, .origin = b.expr_origins[i] };
         switch (n) {
-            .lit, .path, .local, .continue_, .const_block, .offset_of => {},
+            .lit, .path, .local, .continue_, .const_block, .offset_of, .zero_sized => {},
             .block => |x| {
                 if (x.is_unsafe) continue;
                 for (b.list(x.stmts)) |s| switch (s) {
@@ -125,6 +125,14 @@ fn safety(a: A, ts: ty.Types, q: anytype, b: *const hir.Body, t: *const typed.Ty
             .index => |x| {
                 try v.push(a, &stack, x.value);
                 try v.push(a, &stack, x.index);
+            },
+            .member => |x| {
+                try v.push(a, &stack, x.value);
+                try v.push(a, &stack, x.member);
+            },
+            .inline_for => |x| {
+                try v.push(a, &stack, x.domain);
+                try v.push(a, &stack, x.body);
             },
             .call => |x| {
                 try v.push(a, &stack, x.callee);

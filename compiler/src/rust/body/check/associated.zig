@@ -78,6 +78,7 @@ fn possibleHead(c: anytype, env: T, tr: Def, self: T) !bool {
     if (key == .any) {
         if (comptime @hasField(@TypeOf(c.q.*), "db")) {
             if (c.ts.tag(self) == .param) {
+                if (c.table.loops.owns(self)) return true;
                 var blanket = c.q.db.index.blanketImpls(tr);
                 if (blanket.next() != null) return true;
                 var buf: [2048]u8 = undefined;

@@ -184,7 +184,7 @@ fn comparison(op: h.Op) bool {
 
 pub fn place(c: anytype, e: E) !void {
     switch (c.b.exprs[@backingInt(e)]) {
-        .local, .field, .index, .path => return,
+        .local, .field, .member, .index, .path => return,
         .unary => |x| if (x.op == .deref) return,
         else => {},
     }
@@ -292,6 +292,7 @@ pub fn infer(c: anytype, e: E, expected: ?T) anyerror!T {
             for (children) |child| _ = try coerce(c, child, c.expr_ty[@backingInt(child)], elem);
             return array(c.ts, elem, r.len);
         },
+        .member => |x| return @import("../../ext/comptime/check.zig").member(c, e, x),
         .field => |x| return operator.field(c, e, x, try c.expr(x.value, null)),
         .index => |x| return operator.index(c, e, x, try c.expr(x.value, null), try c.expr(x.index, null)),
         .use_temp => |child| return c.expr(child, expected),
@@ -314,7 +315,7 @@ pub fn infer(c: anytype, e: E, expected: ?T) anyerror!T {
             const args = try @import("calls.zig").freshArgs(c, d);
             return reference(c.ts, try c.ts.make(.{ .adt = .{ .def = d, .args = args } }), .mut);
         },
-        .yield_ => return error.BodyExpressionDispatch,
+        .yield_, .inline_for, .zero_sized => return error.BodyExpressionDispatch,
         .closure => return error.BodyExpressionDispatch,
         .repeat => |x| {
             const place_ = c.q.row(x.len).place;

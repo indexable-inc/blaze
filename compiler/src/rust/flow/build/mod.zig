@@ -186,7 +186,7 @@ const Builder = struct {
             },
             .field => |f| {
                 if (r != .field) return error.GapUnresolvedField;
-                return s.project(try s.place(f.value), .{ .field = .{ .index = r.field, .ty = s.result(e) } });
+                return s.project(try s.place(f.value), .{ .field = .{ .index = r.field, .ty = s.t.expr_ty[i] } });
             },
             .index => |x| {
                 if (r == .item) return nominal.projectedPlace(s, i, &.{ x.value, x.index });
@@ -212,7 +212,8 @@ const Builder = struct {
                 try s.assertion(.{ .copy = valid }, true, .{ .bounds = .{ .index = at, .len = len } }, o);
                 return s.project(root, .{ .index = index.local });
             },
-            .lit, .binary, .assign, .assign_op, .assign_pat, .borrow, .cast, .call, .method, .if_, .let_, .match, .loop, .block, .const_block, .break_, .continue_, .return_, .become_, .yield_, .closure, .tuple, .array, .repeat, .struct_, .offset_of, .format, .asm_, .use_temp, .pin_mut, .task_context, .err => return error.GapTemporaryPlace,
+            .lit, .binary, .assign, .assign_op, .assign_pat, .borrow, .cast, .call, .method, .if_, .let_, .match, .loop, .block, .const_block, .break_, .continue_, .return_, .become_, .yield_, .closure, .tuple, .array, .repeat, .struct_, .offset_of, .format, .asm_, .use_temp, .pin_mut, .task_context, .zero_sized, .err => return error.GapTemporaryPlace,
+            .inline_for, .member => return error.GapMemberLoop,
         }
     }
 
@@ -551,6 +552,9 @@ const Builder = struct {
             .use_temp => |child| try s.into(child, d),
             .pin_mut => |child| try @import("future.zig").pinMut(s, d, t, child, o),
             .task_context => try @import("future.zig").context(s, d, t, o),
+            .zero_sized => try s.assign(d, .{ .use = .{ .constant = .{ .ty = t, .value = .zero_sized } } }, o),
+            // Each instance unrolls its loops first. A generic body keeps them.
+            .inline_for, .member => return error.GapMemberLoop,
             .err => return error.GapErrorExpression,
         }
     }

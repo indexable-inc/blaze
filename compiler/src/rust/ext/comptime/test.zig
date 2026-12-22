@@ -1,0 +1,138 @@
+const std = @import("std");
+const rust = @import("../../mod.zig");
+const mono = rust.mono;
+
+const header = mono.reduced[0..std.mem.indexOf(u8, mono.reduced, "pub const fn identity").?] ++
+    \\#[lang="drop"] trait D { fn drop(&mut self); }
+    \\#[lang="phantom_data"] struct Owns<T>;
+    \\#[lang="add"] trait Add<R = Self> { type Output; fn add(self, r: R) -> Self::Output; }
+    \\#[lang="eq"] trait Same<R = Self> { fn eq(&self, r: &R) -> bool; fn ne(&self, r: &R) -> bool; }
+    \\#[lang="add_assign"] trait AddTo<R = Self> { fn add_assign(&mut self, r: R); }
+    \\#[lang="blaze_struct"] trait Struct {}
+    \\#[lang="blaze_fields"] struct Fields<T, P = ()> { t: Owns<T>, p: Owns<P> }
+    \\#[lang="field_representing_type"] struct Field<T, const V: u32, const I: u32> { t: Owns<T> }
+    \\impl<T, const V: u32, const I: u32> Duplicable for Field<T, V, I> {}
+    \\fn fields_of<T: Struct>() -> Fields<T> { Fields { t: Owns, p: Owns } }
+    \\fn all<T: Struct>(_x: &T) -> Fields<T> { fields_of::<T>() }
+    \\#[lang="deref"] trait Deref { #[lang="deref_target"] type Target: ?Sized; fn deref(&self) -> &Self::Target; }
+    \\trait Weigh { fn weigh(&self) -> i32; }
+    \\impl Weigh for i32 { fn weigh(&self) -> i32 { *self } }
+    \\impl Weigh for bool { fn weigh(&self) -> i32 { if *self { 100 } else { 0 } } }
+    \\impl<T: Weigh> Weigh for &T { fn weigh(&self) -> i32 { (**self).weigh() } }
+    \\pub struct P { pub a: i32, pub b: bool }
+    \\impl Weigh for P { fn weigh(&self) -> i32 { 1000 } }
+    \\pub struct N { pub x: i64, pub y: u64, pub z: i64 }
+    \\impl Weigh for i64 { fn weigh(&self) -> i32 { *self as i32 } }
+    \\impl Weigh for u64 { fn weigh(&self) -> i32 { *self as i32 * 10 } }
+    \\pub struct G<T> { pub x: T, pub y: i32 }
+    \\pub struct U {}
+    \\pub struct Mute(pub i32);
+    \\pub struct M { pub loud: i32, pub mute: Mute }
+    \\struct Hidden { a: i32 }
+    \\#[blaze::reflect] struct Shown { a: i32 }
+    \\fn p() -> P { P { a: 3, b: true } }
+    \\
+;
+const entry = "#[unsafe(no_mangle)] pub extern \"C\" fn main()->i32 ";
+
+const Case = struct { i32, []const u8, []const u8 };
+/// Result, items, body of `main`.
+const accepted = [_]Case{
+    // Fields of different types, each with its own impl.
+    .{ 103, "", "let p = p(); let mut n = 0; inline for f in fields_of::<P>() { n += p.[f].weigh(); } n" },
+    // The domain can come from a value, and the binding can be ignored.
+    .{ 2, "", "let p = p(); let mut n = 0; inline for _ in all(&p) { n += 1; } n" },
+    // No fields, no iterations.
+    .{ 0, "", "let mut n = 0; inline for _ in fields_of::<U>() { n += 1; } n" },
+    // `break` leaves the loop, `continue` ends one iteration, labels reach both.
+    .{ 1, "", "let mut n = 0; inline for _ in fields_of::<P>() { n += 1; break; } n" },
+    .{ 0, "", "let mut n = 0; inline for _ in fields_of::<P>() { if true { continue; } n += 1; } n" },
+    .{ 2, "", "let mut n = 0; 'a: inline for _ in fields_of::<P>() { loop { n += 1; continue 'a; } } n" },
+    .{ 1, "", "let mut n = 0; 'a: inline for _ in fields_of::<P>() { loop { n += 1; break 'a; } } n" },
+    .{ 3, "fn first(p: &P) -> i32 { inline for f in fields_of::<P>() { return p.[f].weigh(); } 9 }", "let p = p(); first(&p)" },
+    // Reading and writing through a reference.
+    .{ 103, "fn sum(p: &P) -> i32 { let mut n = 0; inline for f in all(p) { n += p.[f].weigh(); } n }", "let p = p(); sum(&p)" },
+    .{ 3, "trait Set { fn set(&mut self); } impl Set for i32 { fn set(&mut self) { *self = 3; } } impl Set for bool { fn set(&mut self) { *self = false; } }", "let mut p = p(); inline for f in fields_of::<P>() { p.[f].set(); } let mut n = 0; inline for f in fields_of::<P>() { n += p.[f].weigh(); } n" },
+    // A binding inside the body has another type in each copy.
+    .{ 103, "", "let p = p(); let mut n = 0; inline for f in fields_of::<P>() { let v = &p.[f]; n += v.weigh(); } n" },
+    .{ 103, "fn id<T>(t: &T) -> &T { t }", "let p = p(); let mut n = 0; inline for f in fields_of::<P>() { n += id(&p.[f]).weigh(); } n" },
+    // Each instance of a generic owner unrolls with its own arguments.
+    .{ 103, "fn pick<const K: i32>(p: &P) -> i32 { let mut n = 0; inline for f in fields_of::<P>() { n += p.[f].weigh(); } n }", "let p = p(); pick::<1>(&p)" },
+    // A loop in the body of a loop.
+    .{ 6, "", "let mut n = 0; inline for _ in fields_of::<P>() { inline for _ in fields_of::<N>() { n += 1; } } n" },
+    .{ 5, "", "let mut n = 0; inline for _ in fields_of::<P>() { n += 1; } inline for _ in fields_of::<N>() { n += 1; } n" },
+    // Wider than two registers, and both fields of an outer and an inner loop.
+    .{ 24, "", "let v = N { x: 1, y: 2, z: 3 }; let mut n = 0; inline for f in fields_of::<N>() { n += v.[f].weigh(); } n" },
+    .{ 333, "", "let p = p(); let v = N { x: 1, y: 1, z: 1 }; let mut n = 0; inline for f in fields_of::<P>() { inline for g in fields_of::<N>() { n += p.[f].weigh() + v.[g].weigh(); } } n" },
+    .{ 7, "", "let t = (3, 4); let mut n = 0; inline for f in fields_of::<(i32, i32)>() { n += t.[f].weigh(); } n" },
+    // An associated type of the member stays opaque, and still has its bounds.
+    .{ 4, "trait Next { type Out: Weigh; fn next(&self) -> Self::Out; } impl Next for i32 { type Out = i32; fn next(&self) -> i32 { *self + 1 } } impl Next for bool { type Out = i32; fn next(&self) -> i32 { 0 } }", "let p = p(); let mut n = 0; inline for f in fields_of::<P>() { n += p.[f].next().weigh(); } n" },
+    // `match`, tuples and moves in the body.
+    .{ 206, "", "let p = p(); let mut n = 0; inline for f in fields_of::<P>() { let t = (p.[f].weigh(), 2); match t { (a, 2) => n += a * 2, _ => return 0 } } n" },
+    // The mark opens private fields to the loop.
+    .{ 1, "", "let mut n = 0; inline for _ in fields_of::<Shown>() { n += 1; } n" },
+};
+
+const Refused = struct { []const u8, []const u8, []const u8, []const u8 };
+/// Fault or error, items, body of `main`, name of the field.
+const refused = [_]Refused{
+    .{ "unsatisfied_bound", "fn weigh<T: Weigh>(t: &T) -> i32 { t.weigh() }", "let m = M { loud: 1, mute: Mute(2) }; let mut n = 0; inline for f in fields_of::<M>() { n += weigh(&m.[f]); } n", "mute" },
+    .{ "no_method", "", "let m = M { loud: 1, mute: Mute(2) }; let mut n = 0; inline for f in fields_of::<M>() { n += m.[f].weigh(); } n", "mute" },
+    // Only `Weigh` was asked for, so the body may not assume `i32`.
+    .{ "mismatched_types", "", "let p = p(); let mut n = 0; inline for f in fields_of::<P>() { n = p.[f]; } n", "" },
+    .{ "unsatisfied_bound", "", "inline for _ in fields_of::<Hidden>() {} 0", "" },
+    .{ "unsatisfied_bound", "", "inline for _ in fields_of::<i32>() {} 0", "" },
+    .{ "private", "", "inline for _ in (Fields::<Hidden> { t: Owns, p: Owns }) {} 0", "" },
+    .{ "not_iterable", "", "inline for _ in p() {} 0", "" },
+    .{ "no_field", "", "let p = p(); let i = 0; p.[i]; 0", "" },
+    .{ "mismatched_types", "", "let u = U {}; inline for f in fields_of::<P>() { u.[f]; } 0", "" },
+    .{ "type_annotations_needed", "", "inline for _ in fields_of() {} 0", "" },
+    // A value of one member's type cannot outlive its iteration.
+    .{ "member_escapes", "", "let p = p(); let v; inline for f in fields_of::<P>() { v = &p.[f]; } 0", "" },
+    // Found in one copy only, by ownership.
+    .{ "moved", "struct Own<T>(T); pub struct W { pub a: i32, pub b: Mute } fn eat<T>(_t: T) {}", "let w = W { a: 1, b: Mute(2) }; inline for f in fields_of::<W>() { eat(w.[f]); eat(w.[f]); } 0", "b" },
+    .{ "GapMemberCapture", "", "let p = p(); inline for f in fields_of::<P>() { let g = || { p.[f]; }; } 0", "" },
+    .{ "GapGenericMembers", "fn g<T: Struct>() { inline for _ in fields_of::<T>() {} }", "g::<P>(); 0", "" },
+};
+
+fn source(a: std.mem.Allocator, items: []const u8, main: []const u8) ![]const u8 {
+    return std.mem.concat(a, u8, &.{ header, items, "\n", entry, "{ ", main, " }" });
+}
+
+test "rust.ext_comptime loops over fields run natively" {
+    if (@import("builtin").os.tag != .macos or @import("builtin").cpu.arch != .aarch64) return error.SkipZigTest;
+    var failed: u32 = 0;
+    for (accepted) |case| {
+        var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+        defer arena.deinit();
+        const a = arena.allocator();
+        var out: mono.Product = .{};
+        mono.single(a, try source(a, case[1], case[2]), null, &out) catch |err| {
+            failed += 1;
+            std.debug.print("{s}\n  {s} {?s}\n", .{ case[2], @errorName(err), out.fault });
+            if (failed == 1) if (@errorReturnTrace()) |t| std.debug.dumpErrorReturnTrace(t);
+            continue;
+        };
+        const code = try @import("../../code/native_test.zig").publish(a, &out.module);
+        const got = (try code.getFn(*const fn () callconv(.c) i32, out.entry))();
+        if (got == case[0]) continue;
+        failed += 1;
+        std.debug.print("{s}\n  expected {d}, got {d}\n", .{ case[2], case[0], got });
+    }
+    try std.testing.expectEqual(0, failed);
+}
+
+test "rust.ext_comptime refuses by name and names the field" {
+    var failed: u32 = 0;
+    for (refused) |case| {
+        var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+        defer arena.deinit();
+        const a = arena.allocator();
+        var out: mono.Product = .{};
+        const got = if (mono.single(a, try source(a, case[1], case[2]), null, &out)) |_| "accepted" else |err| out.fault orelse @errorName(err);
+        if (std.mem.eql(u8, got, case[0]) and std.mem.eql(u8, out.member, case[3])) continue;
+        failed += 1;
+        std.debug.print("{s}\n  expected {s} '{s}', got {s} '{s}'\n", .{ case[2], case[0], case[3], got, out.member });
+    }
+    try std.testing.expectEqual(0, failed);
+}

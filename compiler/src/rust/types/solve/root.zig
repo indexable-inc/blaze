@@ -195,6 +195,14 @@ pub fn Solver(comptime Q: type) type {
             return ok;
         }
         pub fn prove(s: *Self, input: Term) anyerror!Result {
+            const result = try s.search(input);
+            if (s.depth != 0 or s.table.loops.items.items.len == 0) return result;
+            return switch (result.status) {
+                .yes, .overflow => result,
+                .no, .ambiguous => try @import("../../ext/comptime/members.zig").prove(s, input) orelse result,
+            };
+        }
+        fn search(s: *Self, input: Term) anyerror!Result {
             const g = if (input.isLocal()) try s.table.resolve(input) else input;
             const global = !g.isLocal() and !s.env.isLocal();
             const k = (1 << 62) | (@as(u64, @backingInt(s.env)) << 30) | @backingInt(g);

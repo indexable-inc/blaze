@@ -83,7 +83,7 @@ pub const Typed = struct {
 };
 
 /// `a` and `b` can mention inference variables: read them only while the body's interner lives.
-pub const Fault = struct { origin: hir.Origin, code: Code, a: ty.Term = .err, b: ty.Term = .err, name: ids.Symbol = .empty };
+pub const Fault = struct { origin: hir.Origin, code: Code, a: ty.Term = .err, b: ty.Term = .err, name: ids.Symbol = .empty, member: bool = false };
 /// rustc's code where one exists. `gap` is legal Rust that blaze does not check yet.
 pub const Code = enum(u16) {
     gap = 0,
@@ -117,5 +117,7 @@ pub const Code = enum(u16) {
     invalid_place = 70,
     needs_unsafe = 133,
     not_const = 15,
+    /// A type that stands for the members of an `inline for` reaches code outside it.
+    member_escapes = 2,
     other = 1,
 };

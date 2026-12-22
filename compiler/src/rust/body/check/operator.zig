@@ -59,7 +59,7 @@ pub fn binary(c: anytype, e: E, x: anytype, left: T, right: T, comptime assign: 
     return apply(c, e, op, .{ .at = x.lhs, .ty = left }, .{ .at = x.rhs, .ty = right });
 }
 
-fn mutating(c: anytype, e: E) bool {
+pub fn mutating(c: anytype, e: E) bool {
     var i = c.depth - 1;
     var child = e;
     while (i != 0) {
@@ -69,7 +69,7 @@ fn mutating(c: anytype, e: E) bool {
             inline .assign, .assign_op => |x| return x.lhs == child,
             .borrow => |x| return x.mutability == .mut,
             .field => {},
-            .index => |x| if (x.value != child) return false,
+            inline .index, .member => |x| if (x.value != child) return false,
             .unary => |x| if (x.op != .deref) return false,
             else => return false,
         }
@@ -242,7 +242,7 @@ pub fn deref(c: anytype, s: anytype, base: T) anyerror!?T {
     }
 }
 
-fn mutable(c: anytype, e: E, base: T) !void {
+pub fn mutable(c: anytype, e: E, base: T) !void {
     const tr = c.q.lang(.deref_mut) orelse return error.MissingMutableDeref;
     const args = try c.ts.list(&.{.of(.ty, base)});
     try @import("associated.zig").traitBound(c, e, tr, args);

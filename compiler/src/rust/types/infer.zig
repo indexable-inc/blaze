@@ -21,6 +21,7 @@ pub const Table = struct {
     obligations: std.ArrayList(@import("relate.zig").Deferred) = .empty,
     bounds: @import("solve/bounds.zig").Cache = .{},
     closures: std.AutoHashMapUnmanaged(@import("../ids.zig").Def, @import("../items/query.zig").Callable) = .empty,
+    loops: @import("../ext/comptime/members.zig").Loops = .{},
     universe: u32 = 0,
     rows: std.MultiArrayList(Row) = .empty,
     log: std.ArrayList(Undo) = .empty,
@@ -34,6 +35,7 @@ pub const Table = struct {
         self.obligations.deinit(self.a);
         self.bounds.deinit(self.a);
         self.closures.deinit(self.a);
+        self.loops.items.deinit(self.a);
         self.rows.deinit(self.a);
         self.log.deinit(self.a);
         self.* = undefined;
