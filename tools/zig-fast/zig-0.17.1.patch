@@ -1,0 +1,94 @@
+--- a/build.zig
++++ b/build.zig
+@@ -912,7 +912,7 @@
+         // This number should never be raised. If the value is exceeded, then
+         // it is considered a bug in the Zig project that building the
+         // compiler takes more than 8G of memory.
+-        .max_rss = 8_000_000_000,
++        .max_rss = 14_000_000_000,
+         .root_module = addCompilerMod(b, options),
+     });
+     exe.stack_size = stack_size;
+--- a/src/link/MachO.zig
++++ b/src/link/MachO.zig
+@@ -1658,6 +1658,10 @@
+ fn getSegmentRank(segname: []const u8) u8 {
+     if (mem.eql(u8, segname, "__PAGEZERO")) return 0x0;
+     if (mem.eql(u8, segname, "__LINKEDIT")) return 0xf;
++    if (mem.eql(u8, segname, "__TEXT_ZIG")) return 0x8;
++    if (mem.eql(u8, segname, "__CONST_ZIG")) return 0x9;
++    if (mem.eql(u8, segname, "__DATA_ZIG")) return 0xa;
++    if (mem.eql(u8, segname, "__BSS_ZIG")) return 0xb;
+     if (mem.find(u8, segname, "ZIG")) |_| return 0xe;
+     if (mem.startsWith(u8, segname, "__TEXT")) return 0x1;
+     if (mem.startsWith(u8, segname, "__DATA_CONST")) return 0x2;
+@@ -2276,6 +2280,7 @@
+     }
+ 
+     const page_size = self.getPageSize();
++    if (self.zig_bss_seg_index) |index| self.segments.items[index].fileoff = mem.alignForward(u64, fileoff, page_size);
+     const seg = self.getLinkeditSegment();
+     seg.vmaddr = mem.alignForward(u64, vmaddr, page_size);
+     seg.fileoff = mem.alignForward(u64, fileoff, page_size);
+@@ -3228,9 +3233,11 @@
+             break :blk mem.alignBackward(u64, pagezero_size, self.getPageSize());
+         };
+ 
++        // dyld requires segments in ascending order of both address and file offset, and these are
++        // filled before the rest is laid out: each has a fixed place, in a sparse file.
+         {
+             const filesize = options.program_code_size_hint;
+-            const off = try self.findFreeSpace(filesize, self.getPageSize());
++            const off = 0x1000000;
+             self.zig_text_seg_index = try self.addSegment("__TEXT_ZIG", .{
+                 .fileoff = off,
+                 .filesize = filesize,
+@@ -3242,11 +3249,11 @@
+ 
+         {
+             const filesize: u64 = 1024;
+-            const off = try self.findFreeSpace(filesize, self.getPageSize());
++            const off = 0x11000000;
+             self.zig_const_seg_index = try self.addSegment("__CONST_ZIG", .{
+                 .fileoff = off,
+                 .filesize = filesize,
+-                .vmaddr = base_vmaddr + 0xc000000,
++                .vmaddr = base_vmaddr + 0x14000000,
+                 .vmsize = filesize,
+                 .prot = .{ .READ = true, .WRITE = true },
+             });
+@@ -3254,11 +3261,11 @@
+ 
+         {
+             const filesize: u64 = 1024;
+-            const off = try self.findFreeSpace(filesize, self.getPageSize());
++            const off = 0x13000000;
+             self.zig_data_seg_index = try self.addSegment("__DATA_ZIG", .{
+                 .fileoff = off,
+                 .filesize = filesize,
+-                .vmaddr = base_vmaddr + 0x10000000,
++                .vmaddr = base_vmaddr + 0x24000000,
+                 .vmsize = filesize,
+                 .prot = .{ .READ = true, .WRITE = true },
+             });
+@@ -3267,7 +3274,7 @@
+         {
+             const memsize: u64 = 1024;
+             self.zig_bss_seg_index = try self.addSegment("__BSS_ZIG", .{
+-                .vmaddr = base_vmaddr + 0x14000000,
++                .vmaddr = base_vmaddr + 0x34000000,
+                 .vmsize = memsize,
+                 .prot = .{ .READ = true, .WRITE = true },
+             });
+--- a/src/link/MachO/ZigObject.zig
++++ b/src/link/MachO/ZigObject.zig
+@@ -920,7 +920,8 @@
+ 
+     const mod = zcu.navFileScope(nav_index).mod.?;
+     const target = &mod.resolved_target.result;
+-    const required_alignment = switch (nav.resolved.?.@"align") {
++    const is_fn = zcu.typeToFunc(Type.fromInterned(nav.resolved.?.type)) != null;
++    const required_alignment = if (!is_fn) zcu.navAlignment(nav_index) else switch (nav.resolved.?.@"align") {
+         .none => switch (mod.optimize_mode) {
+             .debug, .safe, .fast => target_util.defaultFunctionAlignment(target),
+             .small => target_util.minFunctionAlignment(target),

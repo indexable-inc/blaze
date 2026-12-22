@@ -1,6 +1,7 @@
 //! Forward may-analysis. Unavailable, moved and assigned-since-storage-live
 //! are independent: a moved immutable binding still cannot be assigned twice.
 const std = @import("std");
+const IdMap = @import("../../map.zig").Map;
 const g = @import("../graph.zig");
 const Origin = @import("../../body/hir.zig").Origin;
 const Fault = @import("../fault.zig").Fault;
@@ -44,7 +45,7 @@ const Key = struct {
     }
 };
 const Paths = struct {
-    ids: std.AutoHashMapUnmanaged(Key, g.Local) = .empty,
+    ids: IdMap(Key, g.Local) = .empty,
     nodes: []Path = &.{},
 
     fn intern(self: *Paths, a: std.mem.Allocator, b: *const g.Body, p: g.Place) !void {

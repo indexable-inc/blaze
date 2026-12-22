@@ -35,9 +35,9 @@ fn buildBlaze(b: *std.Build) void {
     // Unoptimised builds in 20 s and runs the library in 15 s, so an edit is judged with it.
     // Rounds use the checked optimised one: 2 min to build. Never .fast: it scored freed memory.
     const dev = ladderTool(b, target, "blaze-ladder-dev", .debug);
-    b.step("ladder-dev", "Install the unoptimised ladder").dependOn(&b.addInstallArtifact(dev, .{}).step);
+    const dev_step = b.step("ladder-dev", "Install the unoptimised ladder");
+    dev_step.dependOn(&b.addInstallArtifact(dev, .{}).step);
     const try_ = b.addRunArtifact(dev);
-    try_.addPassthruArgs();
     b.step("ladder", "Score the front end over a directory of crates").dependOn(&try_.step);
     const ladder = ladderTool(b, target, "blaze-ladder", .safe);
     b.step("ladder-score", "Install the optimised, checked ladder that tools/round.sh runs").dependOn(&b.addInstallArtifact(ladder, .{}).step);
@@ -54,9 +54,14 @@ fn buildBlaze(b: *std.Build) void {
     if (target.result.os.tag == .macos) {
         const worker = b.addExecutable(.{ .name = "blaze-host-worker", .root_module = b.createModule(.{ .target = target, .optimize = .fast, .link_libc = true }) });
         worker.root_module.addCSourceFile(.{ .file = b.path("src/rust/host/worker.c") });
+        // --rung=run executes published crates under it.
+        dev_step.dependOn(&b.addInstallArtifact(worker, .{}).step);
+        try_.addPrefixedArtifactArg("--host-worker=", worker);
         const tools = b.step("host-scripts", "Install blaze-ladder-dev with the worker and probe it needs for --scripts");
         for ([_]*std.Build.Step.Compile{ dev, worker, probe }) |tool| tools.dependOn(&b.addInstallArtifact(tool, .{}).step);
     }
+
+    try_.addPassthruArgs();
 
     // Compile steps without output consumers use -fno-emit-bin.
     const check = b.step("check", "Typecheck blaze and both test suites without linking");
@@ -99,7 +104,7 @@ fn buildBlaze(b: *std.Build) void {
         // namespace so shared code does not run hardware tests in the PR gate.
         const correctness = comptime std.mem.eql(u8, step, "test");
         const selected: []const []const u8 = if (filters.len != 0) filters else if (correctness) &.{
-            "rust.", "ladder.", "check.", "backend_tests.", "store.", "tier0.", "fast.", "x86_64_tests.", "ir.", "main.", "codegen.aarch64.", "codegen.x86_64.", "codegen.regalloc.", "codegen.macho.", "codegen.pe_coff_tests.", "codegen.executable_memory.", "l1_frontier.", "know.", "cli.", "deploy.", "cas.",
+            "rust.", "ladder.", "check.", "backend_tests.", "store.", "tier0.", "fast.", "x86_64_tests.", "ir.", "main.", "codegen.aarch64.", "codegen.x86_64.", "codegen.regalloc.", "codegen.regalloc_check_test.", "codegen.macho.", "codegen.pe_coff_tests.", "codegen.executable_memory.", "l1_frontier.", "know.", "cli.", "deploy.", "cas.",
         } else &.{ "accel.", "codegen.neon_kernels", "store benchmark" };
         const binary = b.addTest(.{
             .name = name,

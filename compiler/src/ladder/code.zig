@@ -30,18 +30,13 @@ const fixtures = [_]struct { file: S, source: S }{
     .{ .file = "intrinsics.rs", .source = mono.intrinsic_fixture },
 };
 
-pub fn worker(a: A, io: Io, file: S) !u8 {
+pub fn worker(a: A, file: S) !u8 {
     if (!supported) return error.GapNativeTarget;
     var product: mono.Product = .{};
-    if (try library.text(a, file)) |source| {
-        const lib = try library.Library.load(a, io);
-        try lib.compile(a, source, null, &product);
-    } else {
-        const source = for (fixtures) |sample| {
-            if (std.mem.eql(u8, sample.file, file)) break sample.source;
-        } else return error.UnknownFixture;
-        try mono.single(a, source, null, &product);
-    }
+    const source = for (fixtures) |sample| {
+        if (std.mem.eql(u8, sample.file, file)) break sample.source;
+    } else return error.UnknownFixture;
+    try mono.single(a, source, null, &product);
     var image = try arm.compileModule(a, &product.module, .native);
     defer image.deinit(a);
     var code = try jit.JitArena.loadNamed(a, &image, &product.module);
@@ -108,6 +103,7 @@ pub fn run(a: A, io: Io, roots: []const S, opts: ladder.Options, w: *Io.Writer) 
     var stats: Stats = .{};
     {
         if (roots.len != 1) return error.GapConfinedRunner;
+        var failed: usize = 0;
         for (fixtures) |sample| {
             const path = try std.fs.path.join(a, &.{ roots[0], sample.file });
             const src = Io.Dir.cwd().readFileAlloc(io, path, a, .limited(sample.source.len + 1)) catch |err| switch (err) {
@@ -117,17 +113,20 @@ pub fn run(a: A, io: Io, roots: []const S, opts: ladder.Options, w: *Io.Writer) 
             if (!std.mem.eql(u8, src, sample.source)) return error.GapConfinedRunner;
             const start = now();
             var product: mono.Product = .{};
-            try mono.single(a, sample.source, pool, &product);
+            mono.single(a, sample.source, pool, &product) catch |err| {
+                failed += 1;
+                try w.print("run: {s} FAILED {s} at definition {d}\n", .{ sample.file, product.fault orelse @errorName(err), product.at.index });
+                continue;
+            };
             var image = try arm.compileModule(a, &product.module, .native);
             defer image.deinit(a);
             stats.add(product, start);
             try mono.native.compare(a, io, sample.source, &.{ try std.process.executablePathAlloc(io, a), flag, sample.file }, &image, product.entry);
             try w.print("run: {s} JIT and executable match rustc\n", .{sample.file});
         }
-        var failed: usize = 0;
         const lib = try library.Library.load(a, io);
         for (programs.all) |p| {
-            const source = (try library.text(a, p.name)).?;
+            const source = try std.mem.concat(a, u8, &.{ programs.head, p.body, "\n" });
             const start = now();
             var product: mono.Product = .{};
             // One refused program says nothing about the next, so go on and fail at the end.
@@ -139,12 +138,13 @@ pub fn run(a: A, io: Io, roots: []const S, opts: ladder.Options, w: *Io.Writer) 
             var image = try arm.compileModule(a, &product.module, .native);
             defer image.deinit(a);
             stats.add(product, start);
-            mono.native.compare(a, io, source, &.{ try std.process.executablePathAlloc(io, a), flag, p.name }, &image, product.entry) catch |err| {
+            // A JIT worker would load the whole library again for each program.
+            mono.native.compare(a, io, source, &.{}, &image, product.entry) catch |err| {
                 failed += 1;
                 try w.print("run: {s} FAILED {t}\n", .{ p.name, err });
                 continue;
             };
-            try w.print("run: {s} JIT and executable match rustc\n", .{p.name});
+            try w.print("run: {s} executable matches rustc\n", .{p.name});
         }
         for (programs.packaged) |p| {
             const start = now();
@@ -158,9 +158,12 @@ pub fn run(a: A, io: Io, roots: []const S, opts: ladder.Options, w: *Io.Writer) 
             var image = try arm.compileModule(a, &product.module, .native);
             defer image.deinit(a);
             stats.add(product, start);
-            const bin = try std.process.executableDirPathAlloc(io, a);
-            const guard = try Io.Dir.cwd().realPathFileAlloc(io, bin, a);
-            mono.native.compareConfined(a, io, try std.fs.path.join(a, &.{ guard, "blaze-host-worker" }), p.extern_name, unit, source, &image, product.entry) catch |err| {
+            const worker_path = opts.host_worker orelse try std.fs.path.join(a, &.{ try std.process.executableDirPathAlloc(io, a), "blaze-host-worker" });
+            const guard = Io.Dir.cwd().realPathFileAlloc(io, worker_path, a) catch |err| {
+                try w.print("no confined worker at {s}: zig build ladder-dev installs it\n", .{worker_path});
+                return err;
+            };
+            mono.native.compareConfined(a, io, guard, p.extern_name, unit, source, &image, product.entry) catch |err| {
                 failed += 1;
                 try w.print("run: {s} FAILED {t}\n", .{ p.package, err });
                 continue;
@@ -189,6 +192,7 @@ pub fn isWorker(args: []const S) bool {
 
 pub const Counts = struct {
     total: usize = 0,
+    offered: usize = 0,
     examples: std.ArrayList(S) = .empty,
     ns: u64 = 0,
     stats: Stats = .{},
@@ -196,6 +200,7 @@ pub const Counts = struct {
     failed: std.EnumArray(mono.Step, usize) = .initFill(0),
     pub fn add(c: *Counts, o: Counts) void {
         c.total += o.total;
+        c.offered += o.offered;
         for (&c.failed.values, o.failed.values) |*n, more| n.* += more;
         c.stats.bytes += o.stats.bytes;
         c.stats.chain = @max(c.stats.chain, o.stats.chain);
@@ -207,6 +212,7 @@ pub const Counts = struct {
         try c.stats.print(w);
         const f = c.failed;
         try w.print("{d} failed here, {d} blocked (items {d}, bodies {d}, flow {d})\n", .{ f.get(.code), f.get(.items) + f.get(.bodies) + f.get(.flow), f.get(.items), f.get(.bodies), f.get(.flow) });
+        if (c.offered != 0) try w.print("{d} functions not scored: they wrap a vendor intrinsic for other crates to use\n", .{c.offered});
     }
 };
 
@@ -224,10 +230,11 @@ pub fn score(db: *@import("../rust/session.zig").Database, keep: A, scratch: A, 
         const start = now();
         defer r.code.ns = now() - start;
         var out: mono.Product = .{ .bytes = root.bytes };
-        var coverage: mono.Coverage = .{};
+        var coverage: mono.Coverage = .{ .root = root.options.id };
         try mono.fromDatabase(a, db, root, workers, &out, .{ .backing = scratch, .coverage = &coverage });
         r.code.stats = .{ .count = coverage.done, .chain = out.chain, .bytes = root.bytes, .ns = now() - start };
         r.code.total = coverage.done;
+        r.code.offered = coverage.offered;
         for (std.meta.tags(mono.Step)) |step| {
             const found = coverage.failures.get(step);
             for (found.keys(), found.values()) |reason, f| {

@@ -1,5 +1,6 @@
 //! Keep operand expressions in the caller's token buffer until body lowering.
 const std = @import("std");
+const IdMap = @import("../../map.zig").Map;
 const tt = @import("../tt.zig");
 const ids = @import("../../ids.zig");
 const hir = @import("../../body/hir.zig");
@@ -70,7 +71,7 @@ const Parser = struct {
     ops: std.ArrayList(Operand) = .empty,
     ranges: std.ArrayList(Range) = .empty,
     abis: std.ArrayList(ids.Symbol) = .empty,
-    named: std.AutoHashMapUnmanaged(ids.Symbol, u32) = .empty,
+    named: IdMap(ids.Symbol, u32) = .empty,
     options: Options = .{},
     positional: u32 = 0,
     explicit: bool = false,

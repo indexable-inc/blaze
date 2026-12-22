@@ -1,5 +1,6 @@
 const enums = @import("enums.zig");
 const std = @import("std");
+const IdMap = @import("../map.zig").Map;
 const ty = @import("../types/ty.zig");
 const g = @import("../flow/graph.zig");
 const layout = @import("../layout/mod.zig");
@@ -16,10 +17,15 @@ fn registerWidth(ts: ty.Types, t: ty.Ty) u8 {
     return @max(1, int.bits / 8);
 }
 fn wordField(ts: ty.Types, t: ty.Ty) bool {
-    return values.registerField(ts, t) and registerWidth(ts, t) == 8;
+    return values.registerField(ts, t, 8) and registerWidth(ts, t) == 8;
 }
 
-pub const Table = std.AutoHashMapUnmanaged(ty.Ty, Record);
+/// A type of its own whose fields its declaration gives: a struct, union, enum or closure.
+pub fn nominal(ts: ty.Types, t: ty.Ty) bool {
+    return ts.tag(t) == .adt or ts.tag(t) == .closure;
+}
+
+pub const Table = IdMap(ty.Ty, Record);
 pub const Record = struct {
     fields: []const ty.Ty,
     info: layout.Layout,
@@ -45,14 +51,27 @@ pub const Record = struct {
             return true;
         }
         if (info.offsets[0] != 0) return false;
-        for (rec.fields, info.offsets) |field, offset| {
-            const size = if (rec.singles()) @as(u8, 4) else if (values.registerField(ts, field)) registerWidth(ts, field) else return false;
-            if ((size > 4 and rec.fields.len != 1) or size > info.size or offset > info.size - size or offset % size != 0 or info.alignment < size) return false;
+        for (rec.fields, info.offsets) |field, at| {
+            const size = if (rec.singles()) @as(u8, 4) else if (values.registerField(ts, field, info.size)) registerWidth(ts, field) else return false;
+            if ((size > 4 and rec.fields.len != 1) or size > info.size or at > info.size - size or at % size != 0 or info.alignment < size) return false;
         }
         return true;
     }
+    pub fn offset(rec: Record, field: @FieldType(g.Projection, "field")) !u64 {
+        if (field.index >= rec.fields.len or rec.fields[field.index] != field.ty) return error.InvalidField;
+        // Only the vtable knows the alignment of a dynamic tail, and so where it starts.
+        if (rec.info.metadata == .vtable and field.index + 1 == rec.fields.len) return error.GapDynField;
+        return rec.info.offsets[field.index];
+    }
     /// The fields an aggregate fills: all of a struct's, one of a union's.
-    fn written(rec: Record, ts: ty.Types, t: ty.Ty, adt: @FieldType(g.Aggregate, "adt")) !g.Range {
+    fn written(rec: Record, ts: ty.Types, t: ty.Ty, kind: g.Aggregate) !g.Range {
+        if (kind == .closure) {
+            const known = ts.get(t);
+            if (known != .closure or !std.meta.eql(known.closure, .{ .def = kind.closure.def, .args = kind.closure.args })) return error.InvalidRecord;
+            return .{ .len = @intCast(rec.fields.len) };
+        }
+        if (kind != .adt or ts.tag(t) != .adt) return error.InvalidRecord;
+        const adt = kind.adt;
         const def = ts.get(t).adt;
         if (adt.def != def.def or adt.args != def.args or adt.variant != 0 or (adt.active_field != null) != rec.overlay) return error.InvalidRecord;
         const active = adt.active_field orelse return .{ .len = @intCast(rec.fields.len) };
@@ -87,6 +106,7 @@ pub const Record = struct {
             for (elems, fields) |elem, *field| field.* = elem.term();
             return .{ .fields = fields, .info = try cache.get(t), .c = false };
         }
+        if (ts.tag(t) == .closure) return .{ .fields = try cache.captures(t), .info = try cache.get(t), .c = false };
         if (ts.tag(t) != .adt) return error.ExpectedRecord;
         const a = cache.types.get(t).adt;
         const adt = try cache.items.adt(a.def);
@@ -118,7 +138,7 @@ pub fn remember(table: *Table, gpa: std.mem.Allocator, cache: anytype, t: ty.Ty)
     try inside(table, gpa, cache, t);
     switch (ts.get(t)) {
         inline .ref, .ptr => |p| try inside(table, gpa, cache, p.ty),
-        .adt, .tuple => if (table.get(t)) |rec| if (rec.fault) |err| return err,
+        .adt, .closure, .tuple => if (table.get(t)) |rec| if (rec.fault) |err| return err,
         else => {},
     }
 }
@@ -126,15 +146,15 @@ fn inside(table: *Table, gpa: std.mem.Allocator, cache: anytype, t: ty.Ty) !void
     const ts: ty.Types = cache.types;
     switch (ts.get(t)) {
         inline .array, .slice => |s| return inside(table, gpa, cache, s.elem),
-        inline .ref, .ptr => |p, kind| {
+        inline .ref, .ptr => |p| {
             const tag = ts.tag(p.ty);
-            if ((tag != .adt and tag != .tuple) or table.contains(t)) return;
-            // A closure's captures are a record that no item declares, so only the table knows it.
-            const known = if (table.get(p.ty)) |pointee| if (pointee.fault == null) layout.pointer(kind == .ref, pointee.info.metadata) else null else null;
-            const rec: Record = if (if (known) |info| info else cache.get(t)) |info| .{ .fields = &.{}, .info = info, .c = false } else |err| try failed(err);
+            if ((tag != .adt and tag != .closure and tag != .tuple) or table.contains(t)) return;
+            const known = if (table.get(p.ty)) |pointee| if (pointee.fault == null) pointee.info.metadata else null else null;
+            const metadata = if (known) |m| m else cache.metadata(p.ty);
+            const rec: Record = if (metadata) |m| .{ .fields = &.{}, .info = .{ .metadata = m }, .c = false } else |err| try failed(err);
             return table.put(gpa, t, rec);
         },
-        .adt, .tuple => {
+        .adt, .closure, .tuple => {
             if (t == ty.Ty.unit or table.contains(t)) return;
             const rec = Record.query(cache, t) catch |err| try failed(err);
             try table.put(gpa, t, rec);
@@ -168,8 +188,7 @@ pub fn assign(c: *C, dest: Slot, r: g.Rvalue) !void {
             try values.put(c, dest, try values.read(c, op));
         },
         .aggregate => |ag| {
-            if (ag.kind != .adt) return error.InvalidRecord;
-            const part = try rec.written(c.ts, dest.t, ag.kind.adt);
+            const part = try rec.written(c.ts, dest.t, ag.kind);
             if (ag.fields.len != part.len) return error.InvalidRecord;
             const fields = try lower.range(g.Operand, c.body.operands, ag.fields);
             if (rec.emptyRecord()) return;
@@ -289,7 +308,7 @@ const eval = @import("eval.zig");
 pub fn evalAggregate(self: *eval.Frame, dst: eval.Slot, ag: @FieldType(g.Rvalue, "aggregate")) !void {
     const rec = try lookup(self.table, dst.t);
     if (rec.enumeration) |e| return enums.evalAggregate(self, dst, e, ag);
-    const part = try rec.written(self.ts, dst.t, ag.kind.adt);
+    const part = try rec.written(self.ts, dst.t, ag.kind);
     try evalFields(self, dst, ag.fields, rec.fields[part.start..][0..part.len], rec.info.offsets[part.start..][0..part.len]);
 }
 /// An operand may read the destination, so build the value beside it.

@@ -1,7 +1,9 @@
 const std = @import("std");
+const IdMap = @import("../map.zig").Map;
 const ids = @import("../ids.zig");
 const tree = @import("../syntax/tree.zig");
 const ty = @import("../types/ty.zig");
+const fold = @import("../types/fold.zig");
 const paths = @import("paths.zig");
 const params = @import("generics.zig");
 const Context = @import("context.zig").Context;
@@ -111,7 +113,15 @@ pub fn lifetime(q: anytype, d: Def, c: *Context, t: tree.OptToken) Error!ty.Regi
         c.impl_region = i + 1;
         return q.types.make(.{ .re_param = .{ .index = i, .name = .empty } });
     }
-    if (!c.input) return c.output orelse q.fail(d, "E0106");
+    if (!c.input) {
+        if (c.output) |r| return r;
+        const around = c.around orelse return q.fail(d, "E0106");
+        // The object's binder lies between this place and the elided region's.
+        return fold.shift(q.types, try lifetime(q, d, around, .none), 1) catch |err| switch (err) {
+            error.OutOfMemory => error.OutOfMemory,
+            else => q.fail(d, "elided region binder"),
+        };
+    }
     const index = c.regions;
     c.regions = std.math.add(u32, index, 1) catch return q.fail(d, "region count overflow");
     return q.types.make(.{ .re_bound = .{ .depth = 0, .index = index } });
@@ -121,11 +131,9 @@ pub fn lower(q: anytype, d: Def, c: *Context, n: Index) Error!ty.Ty {
     const tr = &q.source(d).tree;
     const object = c.object;
     defer c.object = object;
+    if (paths.object(q, d, &n)) |nodes| return @import("bounds.zig").dynamic(q, d, c, nodes);
     // Only the directly enclosing type contributes an object lifetime.
-    switch (tr.tag(n)) {
-        .ty_dyn, .ty_paren => {},
-        else => c.object = null,
-    }
+    if (tr.tag(n) != .ty_paren) c.object = null;
     switch (tr.get(n)) {
         .ty_path => |x| return paths.path(q, d, c, x.path),
         .ty_self_implicit => return selfType(q, d),
@@ -148,7 +156,7 @@ pub fn lower(q: anytype, d: Def, c: *Context, n: Index) Error!ty.Ty {
         },
         .ty_paren => |x| return lower(q, d, c, x.ty),
         .ty_never => return .never,
-        .ty_infer => return q.fail(d, "E0121"),
+        .ty_infer => return c.hole(q, d, .ty),
         .ty_impl => {
             const target = q.find(d, n) orelse return q.fail(d, "unindexed impl Trait");
             return switch (q.kind(target)) {
@@ -157,7 +165,7 @@ pub fn lower(q: anytype, d: Def, c: *Context, n: Index) Error!ty.Ty {
                 else => q.fail(d, "E0562"),
             };
         },
-        .ty_dyn => |x| return @import("bounds.zig").dynamic(q, d, c, x.bounds),
+        .ty_dyn => unreachable, // `object` answers it
         .ty_fn => return @import("signature.zig").pointer(q, d, c, n),
         .ty_macro => return q.macroType(d, n, c),
         .ty_typeof => return q.fail(d, "E0516"),
@@ -165,7 +173,11 @@ pub fn lower(q: anytype, d: Def, c: *Context, n: Index) Error!ty.Ty {
         .ty_pattern => |x| {
             const base = try lower(q, d, c, x.ty);
             if (x.non_null.unwrap() != null) {
-                if (q.types.tag(base) != .ptr) return q.fail(d, "non-null pattern requires pointer");
+                // A parameter gets its pointer from the instance: layout checks it there.
+                switch (q.types.tag(base)) {
+                    .ptr, .param => {},
+                    else => return q.fail(d, "non-null pattern requires pointer"),
+                }
                 return q.types.make(.{ .pattern = .{ .ty = base, .kind = .non_null } });
             }
             return pattern(q, d, c, x.pat, base);
@@ -243,6 +255,7 @@ pub fn constant(q: anytype, d: Def, c: *Context, n: Index, expected: ty.Ty) Erro
     if (n != outer) try q.expectConst(d, n, expected);
     const value = unparen(tr, outer);
     switch (tr.get(value)) {
+        .ty_infer, .expr_infer => return c.hole(q, d, .const_),
         .lit => return literal(q, d, value, expected, false),
         .expr_unary => |x| if (x.op == .neg and tr.tag(x.value) == .lit) return literal(q, d, x.value, expected, true),
         .ty_path, .expr_path, .path => {
@@ -341,7 +354,7 @@ fn number(text: []const u8, expected: ty.Kind) error{ Overflow, InvalidCharacter
 }
 
 const Captures = struct {
-    names: std.AutoHashMapUnmanaged(ids.Symbol, void) = .empty,
+    names: IdMap(ids.Symbol, void) = .empty,
     precise: bool = false,
 
     fn visit(self: *Captures, q: anytype, d: Def, n: Index) Error!void {
@@ -479,6 +492,8 @@ test "rust.items range pattern endpoints and alternatives" {
         \\type D = char is '\u{1}'..='\u{10ffff}';
         \\type E = u8 is 0..=256;
         \\type F = *const u8 is !null;
+        \\struct G<T>(T is !null);
+        \\type H = u8 is !null;
     );
     var db = try @import("mod.zig").Database(fixture.Crate).init(a, symbols, global, &.{&crate}, &.{crate.count()}, 1);
     var q = db.worker(a, 0);
@@ -503,4 +518,6 @@ test "rust.items range pattern endpoints and alternatives" {
     try std.testing.expectEqual(0x10ffff, ts.get(chars.end).ct_int.w0);
     try std.testing.expectError(error.Reported, q.typeOf(crate.named("E")));
     try std.testing.expectEqual(.non_null, ts.get(try q.typeOf(crate.named("F"))).pattern.kind);
+    try std.testing.expectEqual(.param, ts.tag(ts.get(try q.typeOf(crate.first(.field))).pattern.ty));
+    try std.testing.expectError(error.Reported, q.typeOf(crate.named("H")));
 }

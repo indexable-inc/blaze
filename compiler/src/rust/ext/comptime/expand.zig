@@ -58,19 +58,18 @@ pub fn unroll(queue: anytype, a: std.mem.Allocator, h: *const hir.Body, t: *cons
         if (u.exprs.items[i] != .inline_for) continue;
         const loop = u.exprs.items[i].inline_for;
         const domain = try queue.concrete(u.expr_ty.items[@backingInt(loop.domain)], T.no_args);
-        const container = u.ts.items(u.ts.get(domain).adt.args)[0].term();
-        const fields = try members.Fields.of(u.ts, queue.q, container) orelse return error.MemberContainer;
+        const all = try members.Members.of(u.ts, queue.q, domain) orelse return error.MemberContainer;
         const own = try members.params(u.ts, base, loop.index);
-        const count = @min(fields.count(u.ts), most - copies);
+        const count = @min(all.count(u.ts), most - copies);
         copies += count;
-        if (count != 0) last = try fields.name(queue.q, count - 1);
+        if (count != 0) last = try all.name(queue.q, count - 1);
         const annotations = try u.take("annotations", loop);
         const outlives = try u.take("outlives", loop);
         const steps = try a.alloc(hir.Stmt, count + 1);
         steps[0] = .{ .expr = .{ .value = loop.domain, .semi = true } };
         for (steps[1..], 0..) |*step, k| {
-            const m = try fields.at(u.ts, queue.q, @intCast(k));
-            step.* = .{ .expr = .{ .value = try u.copy(.{ .loop = loop, .label = @fromBackingInt(@as(u32, @intCast(i))), .own = own, .to = .{ .key = m.key, .value = try queue.concrete(m.value, T.no_args) }, .field = @intCast(k), .annotations = annotations, .outlives = outlives }), .semi = true } };
+            const m = try all.at(u.ts, queue.q, @intCast(k));
+            step.* = .{ .expr = .{ .value = try u.copy(.{ .loop = loop, .label = @fromBackingInt(@as(u32, @intCast(i))), .own = own, .to = .{ .key = m.key, .value = try queue.concrete(m.value, T.no_args) }, .field = @intCast(k), .variant = if (all.kind == .fields) all.kind.fields.variant else null, .annotations = annotations, .outlives = outlives }), .semi = true } };
         }
         u.exprs.items[i] = .{ .block = .{ .stmts = try u.append(hir.Stmt, "stmts", steps), .tail = .none, .is_unsafe = false, .labelled = true } };
         u.retire(loop);
@@ -98,6 +97,8 @@ const Step = struct {
     own: members.Params,
     to: members.Params,
     field: u32,
+    /// Set when the fields are those of a variant, seen through its view.
+    variant: ?members.Chosen,
     /// Those of the template.
     annotations: []const typed.Typed.Annotation,
     outlives: []const typed.Outlives,
@@ -220,7 +221,7 @@ const Unroller = struct {
         }
         for (first.expr..last.expr) |i| {
             const n = u.exprs.items[i];
-            const selected = n == .member and u.expr_ty.items[@backingInt(n.member.member)] == s.own.key;
+            const selected = u.selects(&s, i);
             const moved: hir.Node = if (selected)
                 .{ .field = .{ .value = s.shift(n.member.value), .name = .empty } }
             else switch (n) {
@@ -235,6 +236,12 @@ const Unroller = struct {
             }
             u.adjust_at.items[@backingInt(id) + 1] = @intCast(u.adjusts.items.len);
         }
+        if (s.variant) |v| for (first.expr..last.expr) |i| {
+            if (!u.selects(&s, i)) continue;
+            const id = @backingInt(s.shift(@fromBackingInt(@intCast(i))));
+            const inner = u.exprs.items[id].field.value;
+            u.exprs.items[id].field.value = try u.node(u.expr_origins.items[i], .{ .downcast = .{ .value = inner, .variant = v.index } }, v.base);
+        };
         for (s.annotations) |row| try u.annotations.append(u.a, try u.move(&s, row));
         for (s.outlives) |row| try u.outlives.append(u.a, try u.move(&s, row));
         const stmts = try u.append(hir.Stmt, "stmts", &.{
@@ -243,6 +250,11 @@ const Unroller = struct {
         });
         u.exprs.items[@backingInt(s.block)] = .{ .block = .{ .stmts = stmts, .tail = .none, .is_unsafe = false, .labelled = true } };
         return s.block;
+    }
+
+    fn selects(u: *const Unroller, s: *const Step, i: usize) bool {
+        const n = u.exprs.items[i];
+        return n == .member and u.expr_ty.items[@backingInt(n.member.member)] == s.own.key;
     }
 
     fn assign(u: *Unroller, s: *const Step, t: T) !T {
@@ -328,7 +340,7 @@ const Unroller = struct {
 
 comptime {
     // A new column must be copied too, or named here as one that is not.
-    const skipped = .{ "owner", "ty_nodes", "params", "value", "unrolled", "closures", "opaque_defs", "faults" };
+    const skipped = .{ "owner", "ty_nodes", "params", "value", "unrolled", "args", "closures", "opaque_defs", "faults" };
     @setEvalBranchQuota(20000);
     const known = blk: {
         var names: []const []const u8 = &.{};

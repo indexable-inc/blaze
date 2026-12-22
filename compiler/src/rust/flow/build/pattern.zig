@@ -269,6 +269,7 @@ const Fields = struct {
             const enter = try s.block();
             const fail = try s.block();
             try s.branch(.{ .copy = tag }, info.tag.?, res.variant, enter, fail, o);
+            s.blocks.items[@backingInt(s.current)].terminator.switch_int.names = .variants;
             s.start(fail);
             try s.deaths(mark, o);
             s.finish(.{ .goto = miss.? }, o);

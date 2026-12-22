@@ -1,6 +1,7 @@
 //! The caller resolves intrinsic identities before lowering. Names alone cannot
 //! distinguish compiler operations from ordinary functions with the same name.
 const std = @import("std");
+const IdMap = @import("../map.zig").Map;
 const g = @import("../flow/graph.zig");
 const Ty = @import("../types/ty.zig").Ty;
 const ssa = @import("../../ir/ssa/mod.zig");
@@ -12,10 +13,10 @@ const floats = @import("floats.zig");
 const convention = @import("../../ir/ssa/convention.zig");
 
 pub const atomic = @import("atomic.zig");
-pub const Op = enum { va_arg, widen_add_pairs, byte_sign_mask, rotate_left, rotate_right };
+pub const Op = enum { va_arg, widen_add_pairs, byte_sign_mask, rotate_left, rotate_right, caller_location, pointer_distance };
 const Binding = union(enum) { simple: Op, atomic: atomic.Spec };
 pub const Table = struct {
-    entries: std.AutoHashMapUnmanaged(Ty, Binding) = .empty,
+    entries: IdMap(Ty, Binding) = .empty,
     pub const empty: Table = .{};
     pub fn put(self: *Table, a: std.mem.Allocator, t: Ty, op: Op) !void {
         try self.entries.put(a, t, .{ .simple = op });
@@ -92,7 +93,25 @@ pub fn emit(c: *C, binding: Binding, dest: Slot, args: []const g.Operand) !void 
     if (binding == .atomic) return atomic.emit(c, binding.atomic, dest, args);
     const op = binding.simple;
     switch (op) {
+        .caller_location => {
+            if (args.len != 0) return error.CallArity;
+            if (!@import("places.zig").pointer(c.ts, dest.t)) return error.InvalidCallerLocation;
+            try dest.put(c, try c.callerLocation());
+        },
         .widen_add_pairs, .byte_sign_mask => try lanes(c, op, dest, args),
+        .pointer_distance => {
+            if (args.len != 2) return error.CallArity;
+            const elem = try counted(c.ts, c.records, dest.t, try c.operandType(args[0]), try c.operandType(args[1]));
+            const size = (try @import("values.zig").layoutOf(c.ts, c.records, elem)).size;
+            const b = c.b;
+            const bytes = try b.sub(try c.operand(args[0]), try c.operand(args[1]));
+            const signed = dest.t == Ty.prim(.isize);
+            // The library asserts that an element has a size before it comes here.
+            try dest.put(c, if (size == 0) try b.constU64(0) else if (std.math.isPowerOfTwo(size)) blk: {
+                const by = try b.constU64(@ctz(size));
+                break :blk if (signed) try b.asr(bytes, by) else try b.lsr(bytes, by);
+            } else if (signed) try b.sdiv(bytes, try b.constU64(size)) else try b.udiv(bytes, try b.constU64(size)));
+        },
         .va_arg => {
             if (args.len != 0) return error.CallArity;
             try next(c, dest);
@@ -110,11 +129,31 @@ pub fn emit(c: *C, binding: Binding, dest: Slot, args: []const g.Operand) !void 
     }
 }
 
+/// The element that the distance of two pointers counts.
+fn counted(ts: @import("../types/ty.zig").Types, records: ?*const @import("records.zig").Table, result: Ty, x: Ty, y: Ty) !Ty {
+    if (x != y or (result != Ty.prim(.isize) and result != Ty.prim(.usize))) return error.PointerTypeMismatch;
+    return @import("arrays.zig").element(ts, records, x);
+}
+
 pub fn evaluate(f: *eval.Frame, binding: Binding, dest: eval.Slot, args: []const g.Operand) !void {
     if (binding == .atomic) return atomic.evaluate(f, binding.atomic, dest, args);
     const op = binding.simple;
     switch (op) {
+        .caller_location => return error.GapCallerLocation,
         .widen_add_pairs, .byte_sign_mask => try evalLanes(f, op, dest, args),
+        .pointer_distance => {
+            if (args.len != 2) return error.CallArity;
+            const x = try f.pointerOperand(args[0]);
+            const y = try f.pointerOperand(args[1]);
+            const size = (try f.shape(try counted(f.ts, f.table, dest.t, x.t, y.t))).size;
+            const p = try f.mem.readPointer(x.address, 8);
+            const q = try f.mem.readPointer(y.address, 8);
+            if (p.id != q.id) return error.UnrelatedPointers;
+            const bytes = @as(i128, p.offset) - q.offset;
+            if (size == 0 or @rem(bytes, size) != 0 or (bytes < 0 and dest.t == Ty.prim(.usize))) return error.InvalidPointerDistance;
+            const n: i64 = @intCast(@divExact(bytes, size));
+            try f.write(dest, @as(u64, @bitCast(n)));
+        },
         .va_arg => {
             if (args.len != 0) return error.CallArity;
             const values = f.varargs orelse return error.MissingVariadicFrame;

@@ -3,6 +3,7 @@
 //! propagate failing sources through the CFG. A reassignment kills the old
 //! source even when the two assignments target the same named binding.
 const std = @import("std");
+const IdMap = @import("../../map.zig").Map;
 const g = @import("../graph.zig");
 const ty = @import("../../types/ty.zig");
 const fold = @import("../../types/fold.zig");
@@ -13,9 +14,9 @@ const T = ty.Term;
 
 const Bounds = struct {
     const Edge = struct { longer: T, next: ?usize };
-    heads: std.AutoHashMapUnmanaged(T, usize) = .empty,
+    heads: IdMap(T, usize) = .empty,
     edges: std.ArrayList(Edge) = .empty,
-    proven: std.AutoHashMapUnmanaged(T, void) = .empty,
+    proven: IdMap(T, void) = .empty,
 
     fn add(self: *Bounds, a: A, longer: T, shorter: T) !void {
         const index = self.edges.items.len;
@@ -67,7 +68,7 @@ const Bounds = struct {
 // Erasure clears has_region. A nominal value can still carry a loan in a
 // lifetime argument or a substituted field type.
 pub const OwnedResults = struct {
-    seen: std.AutoHashMapUnmanaged(T, void) = .empty,
+    seen: IdMap(T, void) = .empty,
 
     pub fn require(self: *OwnedResults, a: A, ts: ty.Types, t: T, depth: usize) anyerror!void {
         if (depth >= 128) return error.GapCallResultDepth;
@@ -112,7 +113,7 @@ const Source = struct {
 // Early-bound regions require substitution. A shared late-bound result
 // keeps every matching input alive, even when the body selects just one.
 pub const Call = union(enum) { permanent, argument: g.Operand, shared: []const g.Operand };
-pub const Calls = std.AutoHashMapUnmanaged(usize, Call);
+pub const Calls = IdMap(usize, Call);
 pub fn callsFor(a: A, ts: ty.Types, q: anytype, b: *const g.Body) !Calls {
     var calls: Calls = .empty;
     var shared: std.ArrayList(g.Operand) = .empty;

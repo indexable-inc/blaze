@@ -2,6 +2,7 @@
 //! regions, so each is decided here from the item's own clauses and from the
 //! types that a user of the item must already have proved well-formed.
 const std = @import("std");
+const IdMap = @import("../map.zig").Map;
 const ty = @import("../types/ty.zig");
 const fold = @import("../types/fold.zig");
 const outlives = @import("../types/outlives.zig");
@@ -75,7 +76,7 @@ fn Checker(comptime Q: type) type {
             c: *Self,
             code: ?[]const u8 = null,
             depth: u32 = 0,
-            seen: std.AutoHashMapUnmanaged(Term, void) = .empty,
+            seen: IdMap(Term, void) = .empty,
 
             pub fn visit(w: *Needs, t: Term) anyerror!Term {
                 const c = w.c;
@@ -117,7 +118,7 @@ fn Checker(comptime Q: type) type {
             /// Inside a binder of its own; those regions constrain nothing.
             bound_here: bool = false,
             depth: u32 = 0,
-            seen: std.AutoHashMapUnmanaged(Term, void) = .empty,
+            seen: IdMap(Term, void) = .empty,
 
             pub fn visit(w: *Components, t: Term) anyerror!Term {
                 const c = w.c;

@@ -5,6 +5,8 @@ const Function = ssa.Function;
 const BlockId = ssa.BlockId;
 const FnId = ssa.FnId;
 
+/// A slot in the initialized globals that holds an address in the image or in the globals.
+pub const DataPointer = struct { at: u32, target: union(enum) { image: u32, global: u32 } };
 pub const GlobalPatch = struct {
     word_idx: u32,
     offset: u32,
@@ -92,7 +94,9 @@ pub fn emitParallelMoves(allocator: Allocator, moves_in: []const Move, cycle_reg
 
     var pending: std.ArrayListUnmanaged(Move) = .empty;
     defer pending.deinit(allocator);
-    try pending.appendSlice(allocator, moves_in);
+    try pending.ensureTotalCapacity(allocator, moves_in.len);
+    // A move onto itself would look like a cycle and cost two moves.
+    for (moves_in) |m| if (m.dst.tag != m.src.tag or m.dst.val != m.src.val) pending.appendAssumeCapacity(m);
 
     while (pending.items.len > 0) {
         // Find a move whose `dst` is not read as `src` by any remaining pending move.

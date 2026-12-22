@@ -1,6 +1,7 @@
 //! A closure body takes its environment before the user parameters. Capture
 //! paths identify fields in that environment even when a binding is shadowed.
 const std = @import("std");
+const IdMap = @import("../../map.zig").Map;
 const hir = @import("../../body/hir.zig");
 const typed = @import("../../body/typed.zig");
 const g = @import("../graph.zig");
@@ -9,7 +10,7 @@ const ids = @import("../../ids.zig");
 const Facts = @import("facts.zig").Facts;
 const T = ty.Ty;
 const Key = struct { local: hir.Local, field: ?u32 };
-const Index = std.AutoHashMapUnmanaged(Key, u32);
+const Index = IdMap(Key, u32);
 pub const Environment = struct {
     record: *const typed.Closure,
     ty: T,
@@ -48,19 +49,6 @@ fn key(cap: typed.Capture) !Key {
     if (cap.path.len == 0) return .{ .local = cap.local, .field = null };
     if (cap.path.len != 1 or cap.path[0] != .field or cap.path[0].field.variant != 0) return error.GapCapturePath;
     return .{ .local = cap.local, .field = cap.path[0].field.index };
-}
-pub fn copyable(s: anytype, t: T, depth: u32) anyerror!bool {
-    const def = s.ts.get(t).closure.def;
-    const info = s.t.closures[s.facts.closures.get(def) orelse return error.GapClosureInfo];
-    var copy = true;
-    for (info.captures) |cap| {
-        if (cap.mode == .by_ref and cap.mode.by_ref != .shared) copy = false;
-        if (cap.mode == .by_value and !try s.copyable(cap.ty, depth + 1)) {
-            if (s.facts.behavior.get(cap.ty) != .move) return error.GapOwnedCaptureDrop;
-            copy = false;
-        }
-    }
-    return copy;
 }
 pub fn emit(s: anytype, t: T, d: g.Place, o: hir.Origin) anyerror!void {
     const value = s.ts.get(t);

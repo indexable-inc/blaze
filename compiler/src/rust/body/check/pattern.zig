@@ -1,6 +1,7 @@
 //! Pattern expectations flow from the scrutinee. An inherited shared
 //! borrow stays shared through any number of mutable references.
 const std = @import("std");
+const IdMap = @import("../../map.zig").Map;
 const h = @import("../hir.zig");
 const typed = @import("../typed.zig");
 const ty = @import("../../types/ty.zig");
@@ -44,7 +45,9 @@ fn visit(c: anytype, p: h.Pat, input: T, inherited: Mode, depth: u32) anyerror!v
     if (depth >= 256) return error.PatternDepth;
     const index = @backingInt(p);
     const node = c.b.pats[index];
-    var t = c.table.shallow(input);
+    // Only these say nothing about the type that they match.
+    const open = node == .wild or node == .bind or node == .rest or node == .or_ or node == .guard;
+    var t = if (open) c.table.shallow(input) else try calls.known(c, input);
     var mode = inherited;
     if (adjusts(c.b, node) and c.ts.tag(t) == .ref) {
         var chain: std.ArrayList(T) = .empty;
@@ -53,7 +56,7 @@ fn visit(c: anytype, p: h.Pat, input: T, inherited: Mode, depth: u32) anyerror!v
             try chain.append(c.a, t);
             const r = c.ts.get(t).ref;
             if (mode == .move or r.mutability == .not) mode = .{ .ref = r.mutability };
-            t = c.table.shallow(r.ty);
+            t = try calls.known(c, r.ty);
         }
         c.pat_derefs[index] = chain.items;
     }
@@ -258,7 +261,7 @@ fn constructor(c: anytype, p: h.Pat, t: T, mode: Mode, path: *const h.Path, dept
         .struct_ => |x| {
             if (foreign and !x.rest) return error.NonExhaustiveRecordPattern;
             _ = try @import("mod.zig").indexFields(c, v.def, v.fields);
-            var seen: std.AutoHashMapUnmanaged(u32, void) = .empty;
+            var seen: IdMap(u32, void) = .empty;
             defer seen.deinit(c.a);
             for (c.b.list(x.fields)) |field| {
                 const j = try @import("mod.zig").fieldIndex(c, v.def, v.fields, field.name) orelse return error.UnknownPatternField;

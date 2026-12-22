@@ -92,6 +92,7 @@ pub const Rvalue = union(enum) {
     /// Overflow is undefined.
     unchecked: struct { op: BinaryOp, lhs: Operand, rhs: Operand },
     unary: struct { op: enum { not, neg, ptr_metadata }, value: Operand },
+    /// The value the program declares for the active variant, not its index.
     discriminant: Place,
     /// Operands are in `Body.operands`.
     aggregate: struct { kind: Aggregate, fields: Range },
@@ -126,7 +127,9 @@ pub const Teardown = union(enum) {
 pub const Terminator = union(enum) {
     goto: Block,
     /// Targets are in `Body.targets`; `otherwise` takes every other value.
-    switch_int: struct { value: Operand, ty: ty.Ty, targets: Range, otherwise: ?Block },
+    /// `variants` targets are variant indices: flow does not evaluate declared values. `value`
+    /// is then a discriminant read in this block, and lowering compares with the declared values.
+    switch_int: struct { value: Operand, ty: ty.Ty, targets: Range, otherwise: ?Block, names: enum { values, variants } = .values },
     return_,
     unwind_resume,
     unwind_terminate,
@@ -197,3 +200,28 @@ pub const Body = struct {
         return self.projections[p.path.start..][0..p.path.len];
     }
 };
+
+/// Works on the parts of a body, so that a pass can ask while it builds them.
+pub fn placeType(ts: ty.Types, locals: []const LocalInfo, projections: []const Projection, p: Place) !ty.Ty {
+    var t = locals[@backingInt(p.local)].ty;
+    for (projections[p.path.start..][0..p.path.len]) |step| t = switch (step) {
+        .deref => switch (ts.get(t)) {
+            inline .ref, .ptr => |x| x.ty,
+            else => return error.InvalidDeref,
+        },
+        .field => |f| f.ty,
+        .index, .constant_index => switch (ts.get(t)) {
+            inline .array, .slice => |x| x.elem,
+            else => return error.InvalidIndexType,
+        },
+        .subslice, .downcast => t,
+    };
+    return t;
+}
+
+pub fn operandType(ts: ty.Types, locals: []const LocalInfo, projections: []const Projection, op: Operand) !ty.Ty {
+    return switch (op) {
+        .constant => |k| k.ty,
+        .copy, .move => |p| placeType(ts, locals, projections, p),
+    };
+}
