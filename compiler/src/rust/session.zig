@@ -7,6 +7,7 @@ const Crate = @import("names/crate.zig").Crate;
 const Global = @import("types/ty.zig").Global;
 const Unit = @import("package/mod.zig").Unit;
 pub const Database = @import("items/mod.zig").CrateDatabase;
+pub const Common = @import("mono/record.zig").Common;
 pub const most_crates = @import("items/mod.zig").most_crates;
 pub const Key = front.Key;
 pub const Plan = front.Plan;
@@ -17,6 +18,8 @@ pub const mainUnits = front.mainUnits;
 pub const Session = front.Front(struct {
     pub const Database = @import("items/mod.zig").CrateDatabase;
     pub const Global = @import("types/ty.zig").Global;
+    /// Terms and instances for the crates that keep their numbers. `own` are the numbers of the others.
+    pub const Shared = struct { of: *Common, own: @import("types/ty.zig").Global.Numbers };
     pub const queries = ask;
 });
 
@@ -30,9 +33,15 @@ fn ask(s: *Session, lanes: u32) !Database {
     if (s.global == null) {
         const g = try s.a.create(Global);
         if (s.base) |b| try g.initAbove(s.a, b.types.global, @intCast(b.crates.len)) else try g.init(s.a);
+        if (s.common) |c| {
+            g.deps = &c.of.words;
+            g.roots = c.own;
+        }
         s.global = g;
     }
-    return Database.initWithBase(s.a, s.lane.scratch.child, s.symbols, s.global.?, s.crates.items, counts, lanes, s.base, &@import("mono/mod.zig").above);
+    var db = try Database.initWithBase(s.a, s.lane.scratch.child, s.symbols, s.global.?, s.crates.items, counts, lanes, s.base, &@import("mono/mod.zig").above);
+    if (s.common) |c| db.deps.store = c.of;
+    return db;
 }
 
 test "rust.session plans host macros, skips unrelated targets and shares item queries" {
