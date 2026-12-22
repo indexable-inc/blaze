@@ -27,6 +27,9 @@ const Package = struct {
     status: ?u8,
     /// Empty when the ledger has the same places.
     differs: []const S,
+    /// Its own `compile_error!` refuses its default features. The score then takes those of docs.rs, which nobody asked
+    /// the command for, so there is nothing to compare.
+    refuses_defaults: bool,
     cold: Cost,
     warm: Cost,
     /// Null without a root file at a usual place.
@@ -68,8 +71,9 @@ fn judge(a: A, io: Io, blaze: S, dir: S, name: S, table: *const ledger.Table) !P
     var differs: std.ArrayList(S) = .empty;
     if (cold.status != warm.status or !std.mem.eql(u8, verdict(cold.text), verdict(warm.text))) try differs.append(a, "the second check says something else than the first");
     const says = try said(a, name, warm);
-    try compare(a, name, says, table, &differs);
-    var p: Package = .{ .name = name, .status = warm.status, .differs = &.{}, .cold = cold.cost, .warm = warm.cost, .edit = null, .build = null };
+    const refuses_defaults = try refusesItself(a, io, dir, name, says);
+    if (!refuses_defaults) try compare(a, name, says, table, &differs);
+    var p: Package = .{ .name = name, .status = warm.status, .differs = &.{}, .refuses_defaults = refuses_defaults, .cold = cold.cost, .warm = warm.cost, .edit = null, .build = null };
     if (warm.status == 0) {
         const first = try timed(a, io, &.{ blaze, "build", dir });
         if (std.mem.indexOf(u8, first.text, "has no program to build") == null) {
@@ -230,6 +234,25 @@ fn said(a: A, name: S, r: Ran) !Said {
     return .{ .places = places.items, .whole = if (r.status != 0 and places.items.len == 0) firstLine(r) else null };
 }
 
+/// Whether an error of the package in `dir` is a `compile_error!` of its own.
+fn refusesItself(a: A, io: Io, dir: S, name: S, s: Said) !bool {
+    for (s.places) |p| {
+        if (!std.mem.startsWith(u8, p.cause, "error: ") or !std.mem.eql(u8, p.package, name)) continue;
+        const text = Io.Dir.cwd().readFileAlloc(io, try path.resolve(a, &.{ dir, p.file }), a, .limited(64 << 20)) catch |err| switch (err) {
+            // A generated file, which the copy does not have.
+            error.FileNotFound => continue,
+            else => return err,
+        };
+        var lines = std.mem.splitScalar(u8, text, '\n');
+        for (1..@max(p.line, 1)) |_| _ = lines.next();
+        const line = std.mem.trimStart(u8, lines.next() orelse continue, " \t");
+        for ([_]S{ "", "::", "core::", "std::", "::core::", "::std::" }) |by| {
+            if (std.mem.startsWith(u8, line, by) and std.mem.startsWith(u8, line[by.len..], "compile_error!")) return true;
+        }
+    }
+    return false;
+}
+
 /// `…/corpus/src/NAME/FILE` lies in the package NAME.
 fn package(name: S, file: S) struct { S, S } {
     const mark = "/corpus/src/";
@@ -288,6 +311,7 @@ fn summary(a: A, all: []const Package, w: *Io.Writer) !u8 {
     for (all) |p| {
         differ += @intFromBool(p.differs.len != 0);
         checked += @intFromBool(p.status == 0);
+        if (p.refuses_defaults) try w.print("not compared {s}: its own compile_error refuses its default features, and the score takes those of docs.rs\n", .{p.name});
         if (p.build) |b| {
             programs += 1;
             built += @intFromBool(b.status == 0);
@@ -362,5 +386,20 @@ test "rust.session commands and a ledger agree when they name the same places" {
         try compare(a, case[0], try said(a, case[0], ran), &table, &out);
         try t.expectEqual(@intFromBool(case[3] != null), out.items.len);
         if (case[3]) |want| try t.expectEqualStrings(want, out.items[0]);
+    }
+}
+
+test "rust.session a package that refuses its default features is told from one that is wrong" {
+    const t = std.testing;
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(t.io, .{ .sub_path = "lib.rs", .data = "#[cfg(not(x))]\n  core::compile_error!(\"x\");\nfn f() -> u8 { 'a' }\n" });
+    const dir = try tmp.dir.realPathFileAlloc(t.io, ".", a);
+    for ([_]struct { S, S, u32, bool }{ .{ "error: x", "p", 2, true }, .{ "error: x", "p", 3, false }, .{ "error: x", "q", 2, false }, .{ "error[E0308]: x", "p", 2, false }, .{ "error: x", "p", 9, false } }) |case| {
+        const s: Said = .{ .places = &.{.{ .cause = case[0], .package = case[1], .file = "lib.rs", .line = case[2] }} };
+        try t.expectEqual(case[3], try refusesItself(a, t.io, dir, "p", s));
     }
 }
