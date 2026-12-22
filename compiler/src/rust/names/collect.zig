@@ -18,6 +18,8 @@ const Context = struct {
     depth: u32 = 0,
 };
 const Snapshot = Crate.Snapshot;
+const Gate = @import("builtin/attributes.zig").Gate;
+const Guarded = struct { snapshot: Snapshot, ctx: Context, place: Place, gate: Gate };
 const Pending = struct { snapshot: Snapshot, ctx: Context, place: Place, segments: []const Symbol, global: bool };
 const Shadow = struct { name: Symbol, previous: ?Def };
 
@@ -30,6 +32,7 @@ pub fn run(c: *Crate, p: Place, items: tree.List) !void {
 
 fn settle(w: *Walk) anyerror!void {
     const c = w.c;
+    var guard_rounds: u32 = 0;
     while (true) {
         try c.table.solve();
         if (w.prelude) |at| {
@@ -52,8 +55,28 @@ fn settle(w: *Walk) anyerror!void {
             try w.expand(call, res.res.def);
             progress = true;
         }
+        if (progress) continue;
+        // Bound chains of mutually guarded declarations like recursive macro calls.
+        if (guard_rounds == 128) {
+            for (w.guarded.items) |slot| if (slot) |g| try c.fault(g.place, .recursion_limit, "cfg_accessible");
+            w.guarded.clearRetainingCapacity();
+            break;
+        }
+        guard_rounds += 1;
+        const count = w.guarded.items.len;
+        for (0..count) |i| {
+            const g = w.guarded.items[i] orelse continue;
+            if (!g.gate.ready(c)) continue;
+            w.guarded.items[i] = null;
+            const saved = c.current.parent;
+            defer c.current.parent = saved;
+            try c.reopen(g.snapshot);
+            try w.item(g.ctx, g.place);
+            progress = true;
+        }
         if (!progress) break;
     }
+    for (w.guarded.items) |slot| if (slot) |g| try g.gate.reject(c, g.place);
     for (c.builtins.checked..c.rows.len) |i| try attrs.finish(c, try Def.init(c.options.id, @intCast(i)));
     try @import("builtin.zig").attributes(c, w);
     for (w.pending.items) |opt| if (opt) |call| {
@@ -116,6 +139,7 @@ const Walk = struct {
     boundary: Def = .none,
     c: *Crate,
     prelude: ?Place = null,
+    guarded: List(?Guarded) = .empty,
     pending: List(?Pending) = .empty,
     changes: List(Shadow) = .empty,
 
@@ -166,7 +190,11 @@ const Walk = struct {
                 }
             },
         }
-        const m = try attrs.readIn(c, p, attrs_list, ctx.scope) orelse return c.inactive.put(c.a, p, {});
+        var gate: ?Gate = null;
+        const m = try attrs.readIn(c, p, attrs_list, ctx.scope, &gate) orelse {
+            if (gate) |g| return w.guarded.append(c.a, .{ .snapshot = c.current, .ctx = ctx, .place = p, .gate = g });
+            return c.inactive.put(c.a, p, {});
+        };
         for (m.places) |at| if (c.proc(at)) |tokens| {
             try w.output(ctx, at, tokens);
             const tr = c.ast(at.buffer);

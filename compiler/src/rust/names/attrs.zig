@@ -12,6 +12,7 @@ const Place = defs.Place;
 const A = std.mem.Allocator;
 const Index = tree.Index;
 const Str = []const u8;
+const builtin_attrs = @import("builtin/attributes.zig");
 const Attr = @FieldType(tree.Node, "attr");
 
 pub const Attrs = struct {
@@ -35,10 +36,10 @@ fn eq(a: Str, b: Str) bool {
 }
 
 pub fn read(c: *Crate, place: Place, list: tree.List) !?Attrs {
-    return readIn(c, place, list, null);
+    return readIn(c, place, list, null, null);
 }
 
-pub fn readIn(c: *Crate, place: Place, list: tree.List, scope: ?ids.Def) !?Attrs {
+pub fn readIn(c: *Crate, place: Place, list: tree.List, scope: ?ids.Def, gate: ?*?builtin_attrs.Gate) !?Attrs {
     if (list.len == 0) return Attrs{};
     const t = &c.buffers.items[@backingInt(place.buffer)].tree;
     const v = c.view(place.buffer);
@@ -93,10 +94,18 @@ pub fn readIn(c: *Crate, place: Place, list: tree.List, scope: ?ids.Def) !?Attrs
         }
         try places.append(c.a, at);
     }
+    // Resolve once, but delay attribute effects until all guards hold.
+    var small: [8]?builtin_attrs.Resolved = undefined;
+    const resolved = if (places.items.len <= small.len) small[0..places.items.len] else try c.a.alloc(?builtin_attrs.Resolved, places.items.len);
+    defer if (resolved.len > small.len) c.a.free(resolved);
+    if (gate) |out_gate| {
+        out_gate.* = try builtin_attrs.guard(c, scope.?, places.items, resolved);
+        if (out_gate.* != null) return null;
+    }
     var out: Attrs = .{};
-    for (places.items) |at| {
+    for (places.items, 0..) |at, i| {
         if (t.tag(at.node) == .doc) continue;
-        if (scope) |module| switch (try @import("builtin.zig").attribute(c, module, place, at)) {
+        if (scope) |module| switch (try @import("builtin.zig").attribute(c, module, place, at, resolved[i])) {
             .keep => continue,
             .remove => return null,
             .ordinary => {},

@@ -25,36 +25,48 @@ fn testing(c: *const Crate) bool {
     for (c.options.cfg.flags) |flag| if (eq(flag, "test")) return true;
     return false;
 }
-pub fn attribute(c: *Crate, scope: ids.Def, place: Place, at: Place) !Decision {
+pub const Resolved = struct { kind: Key, path: Place, result: @import("../defs.zig").Partial };
+fn resolve(c: *Crate, scope: ids.Def, at: Place) !?Resolved {
+    if (c.proc(at) != null) return null;
+    const t = c.ast(at.buffer);
+    const attr = t.as(.attr, at.node);
+    const q = t.as(.path, attr.path);
+    if (q.segments.len == 0) return null;
+    var small: [8]ids.Symbol = undefined;
+    const path = Place{ .buffer = at.buffer, .node = attr.path };
+    const seg = c.segments(path, if (q.segments.len <= small.len) &small else try c.a.alloc(ids.Symbol, q.segments.len));
+    const tok = t.token(t.list(q.segments)[0]);
+    const site = collect.definition(c, c.view(at.buffer).tokens.context(@backingInt(tok)));
+    const res = collect.markedPath(c, scope, site, seg, q.global == .yes) orelse return null;
+    if (res.unresolved != 0 or res.res != .def) return null;
+    const d = res.res.def;
+    const key = c.home(d).metadata.items[d.index].builtin orelse return null;
+    const name = c.text(if (key == .empty) c.row(d).name else key);
+    const kind = std.meta.stringToEnum(Key, name) orelse return null;
+    return .{ .kind = kind, .path = path, .result = res };
+}
+
+pub fn attribute(c: *Crate, scope: ids.Def, place: Place, at: Place, resolved: ?Resolved) !Decision {
     if (c.proc(at) != null) return .ordinary;
     const t = c.ast(at.buffer);
     const attr = t.as(.attr, at.node);
     const q = t.as(.path, attr.path);
-    if (q.segments.len == 0) return .ordinary;
-    var small: [8]ids.Symbol = undefined;
-    const path = Place{ .buffer = at.buffer, .node = attr.path };
-    const seg = c.segments(path, if (q.segments.len <= small.len) &small else try c.a.alloc(ids.Symbol, q.segments.len));
     if (try @import("extra.zig").helper(c, scope, place, at)) return .keep;
-    if (seg.len == 1 and q.global == .no and t.tag(place.node) == .variant and eq(c.text(seg[0]), "default")) {
+    if (q.segments.len == 1 and q.global == .no and t.tag(place.node) == .variant and eq(c.view(at.buffer).word(@backingInt(t.token(t.list(q.segments)[0]))), "default")) {
         try c.builtins.attributes.defaults.put(c.a, at, {});
         return .keep;
     }
-    const tok = t.token(t.list(q.segments)[0]);
-    const site = collect.definition(c, c.view(at.buffer).tokens.context(@backingInt(tok)));
-    const res = collect.markedPath(c, scope, site, seg, q.global == .yes) orelse return .ordinary;
-    if (res.unresolved != 0 or res.res != .def) return .ordinary;
-    const d = res.res.def;
-    const key = c.home(d).metadata.items[d.index].builtin orelse return .ordinary;
-    const name = c.text(if (key == .empty) c.row(d).name else key);
-    const kind = std.meta.stringToEnum(Key, name) orelse return .ordinary;
-    try c.record(path, res);
+    const r = resolved orelse return .ordinary;
+    const kind = r.kind;
+    const name = @tagName(kind);
+    try c.record(r.path, r.result);
     switch (kind) {
         .derive, .derive_const => {
             try c.builtins.attributes.derives.put(c.a, at, kind == .derive_const);
             return .keep;
         },
         .@"test", .bench, .test_case, .cfg_eval => {},
-        .cfg_accessible => return accessible(c, scope, at, attr.args),
+        .cfg_accessible => return .keep,
         .define_opaque => {
             try c.builtins.attributes.opaque_items.append(c.a, .{ .item = place, .attr = at, .scope = scope });
             return .keep;
@@ -147,30 +159,59 @@ const Path = struct {
         }
     }
 };
-fn accessible(c: *Crate, scope: ids.Def, at: Place, args: tree.Range) !Decision {
-    const v = c.view(at.buffer);
-    var i = @backingInt(args.start);
-    const end = @backingInt(args.end);
-    var path: Path = .{};
-    if (i < end and v.tokens.tags[i] == .l_paren and v.mate[i] == end - 1) {
-        i += 1;
-        path.read(c, v, &i, end - 1) catch |err| {
-            if (err == error.OutOfMemory) return error.OutOfMemory;
-            try c.fault(at, .invalid_attribute, "cfg_accessible");
-            return .keep;
-        };
-        if (i == end - 1) {
-            for ([_]@import("../defs.zig").Namespace{ .types, .values, .macros }) |ns| {
-                const r = c.table.resolve(scope, ns, path.segments.items, path.global) orelse continue;
-                if (r.unresolved == 0) return .keep;
-            }
-            // A later import may still satisfy the path.
-            try c.fault(at, .gap, "cfg_accessible: unresolved before import fixed point");
-            return .keep;
+pub const Gate = struct {
+    attr: Place,
+    scope: ids.Def,
+    path: Path,
+
+    pub fn ready(g: Gate, c: *const Crate) bool {
+        for ([_]@import("../defs.zig").Namespace{ .types, .values, .macros }) |ns| {
+            const r = c.table.resolve(g.scope, ns, g.path.segments.items, g.path.global) orelse continue;
+            if (r.unresolved == 0) return true;
         }
+        return false;
     }
-    try c.fault(at, .invalid_attribute, "cfg_accessible");
-    return .keep;
+
+    pub fn reject(g: Gate, c: *Crate, p: Place) !void {
+        const seg = g.path.segments.items;
+        // Only a known module has a closed set of members after imports settle.
+        if (seg.len > 1) {
+            const parent = c.table.resolve(g.scope, .types, seg[0 .. seg.len - 1], g.path.global);
+            if (parent) |r| if (r.unresolved == 0 and r.res == .def and c.row(r.res.def).kind == .module and r.res.def != g.scope) {
+                return c.inactive.put(c.a, p, {});
+            };
+        }
+        try c.fault(g.attr, .gap, "cfg_accessible: indeterminate path");
+    }
+};
+
+pub fn guard(c: *Crate, scope: ids.Def, places: []const Place, results: []?Resolved) !?Gate {
+    for (places, results) |at, *slot| {
+        const t = c.ast(at.buffer);
+        if (t.tag(at.node) != .attr) continue;
+        slot.* = try resolve(c, scope, at);
+        const resolved = slot.* orelse continue;
+        if (resolved.kind != .cfg_accessible) continue;
+        const args = t.as(.attr, at.node).args;
+        const v = c.view(at.buffer);
+        var i = @backingInt(args.start);
+        const end = @backingInt(args.end);
+        var gate: Gate = .{ .scope = scope, .attr = at, .path = .{} };
+        if (i < end and v.tokens.tags[i] == .l_paren and v.mate[i] == end - 1) {
+            i += 1;
+            gate.path.read(c, v, &i, end - 1) catch |err| {
+                if (err == error.OutOfMemory) return error.OutOfMemory;
+                try c.fault(at, .invalid_attribute, "cfg_accessible");
+                continue;
+            };
+            if (i == end - 1) {
+                if (!gate.ready(c)) return gate;
+                continue;
+            }
+        }
+        try c.fault(at, .invalid_attribute, "cfg_accessible");
+    }
+    return null;
 }
 
 fn opaqueDefs(c: *Crate, x: Pending) ![]const ids.Def {
@@ -280,6 +321,11 @@ test "rust.builtin attributes bind aliases and scope variant helpers to active d
             \\macro_rules! tagged { ($d:ty)=>{#[crate::apply($d)] enum Value {#[default] A{n:u32=7},B}} }
             \\tagged!(Build);
             \\#[exists(Value)] #[mark(Later)] fn foo(){}
+            \\#[exists(Imported)] pub fn kept(){}
+            \\#[exists(nested::Missing)] pub fn missing(){}
+            \\#[exists(nested::Hidden)] pub fn private_item(){}
+            \\use nested::Present as Imported;
+            \\mod nested { pub struct Present; struct Hidden; }
             \\type Later=u32;
             \\#[lang="alloc_layout"] struct Shape;
             \\impl Shape {#[rustc_const_stable(feature="const_alloc_layout_unchecked")] unsafe fn make(a:usize,b:usize)->Self {Shape}}
@@ -297,6 +343,9 @@ test "rust.builtin attributes bind aliases and scope variant helpers to active d
     const c = try @import("../crate.zig").build(a, .{ .symbols = syms, .id = @fromBackingInt(0), .name = "sample", .file = "src/lib.rs", .read = fixture.read, .edition = .rust2024 });
     for (c.faults()) |f| std.debug.print("{s}: {s}\n", .{ @tagName(f.code), f.text });
     try std.testing.expectEqual(0, c.faults().len);
+    try std.testing.expect(c.lookup(c.table.root, .values, try c.intern("kept")) != null);
+    try std.testing.expect(c.lookup(c.table.root, .values, try c.intern("missing")) == null);
+    try std.testing.expect(c.lookup(c.table.root, .values, try c.intern("private_item")) == null);
     try std.testing.expectEqual(1, c.builtins.attributes.opaque_defs.count());
     try std.testing.expect(c.output(c.builtins.attributes.alloc_error.?) != null);
 }
