@@ -62,8 +62,17 @@ pub const Visibility = union(enum) {
     restricted: Def,
 };
 
+pub const ConstContext = union(enum) {
+    argument,
+    array_length,
+    condition,
+    inline_body,
+    parameter: Def,
+};
+
 /// One row per definition, in source order; a parent comes before its children.
 pub const Row = struct {
+    const_context: ConstContext = .argument,
     kind: Kind,
     parent: Def,
     name: ids.Symbol,
@@ -145,3 +154,122 @@ pub const Code = enum {
 ///   langItems() , diagnosticItems()                []const struct { name: Symbol, def: Def }
 ///   faults() []const Fault
 pub const interface = {};
+
+// A single identifier parses as a type even when it names a const parameter.
+pub fn constPath(c: anytype, owner: Def, p: Place) ?tree.Index {
+    const t = c.ast(p.buffer);
+    if (p.node == .none or t.tag(p.node) != .ty_path) return null;
+    const i = t.as(.ty_path, p.node).path;
+    if (i == .none or t.tag(i) != .path) return null;
+    const path = t.as(.path, i);
+    if (path.qself != .none or path.global != .no or path.segments.len != 1) return null;
+    const name = c.symbol(p, t.token(t.list(path.segments)[0]));
+    if (c.candidate(owner, name, .types) != null) return null;
+    const value = c.candidate(owner, name, .values) orelse return null;
+    if (value != .def) return null;
+    const kind = c.row(value.def).kind;
+    return if (kind == .param_const or kind == .const_ or kind == .assoc_const) i else null;
+}
+
+// Body paths need not have been lowered when the anonymous constant is
+// queried. Match explicit arguments to their parameters once, in order.
+pub fn constArguments(c: anytype, p: Place, seg: tree.Index, target: Def) void {
+    const t = c.ast(p.buffer);
+    const list = t.as(.segment, seg).args;
+    if (list == .none or t.tag(list) != .angle_args) return;
+    const args = t.list(t.as(.angle_args, list).args);
+    for (args) |a| {
+        if (t.tag(a) == .arg_const) break;
+    } else return;
+    const h = c.home(target);
+    const at = h.row(target).place;
+    const decl = h.ast(at.buffer);
+    const generics = switch (decl.get(at.node)) {
+        inline .item_fn, .item_struct, .item_enum, .item_union, .item_type, .item_trait, .item_trait_alias, .item_const => |x| x.generics,
+        else => return,
+    };
+    if (generics == .none or decl.tag(generics) != .generics) return;
+    var next: usize = 0;
+    for (decl.list(decl.as(.generics, generics).params)) |param| {
+        if (next == args.len) return;
+        if (!h.active(.{ .buffer = at.buffer, .node = param })) continue;
+        const arg = args[next];
+        if (decl.tag(param) == .param_lifetime and t.tag(arg) != .lifetime) continue;
+        next += 1;
+        if (decl.tag(param) != .param_const or t.tag(arg) != .arg_const) continue;
+        const name = h.symbol(at, decl.as(.param_const, param).name);
+        const param_def = h.params.get(.{ .owner = target, .name = name }) orelse continue;
+        const value = t.as(.arg_const, arg).value;
+        const d = c.owners.get(.{ .buffer = p.buffer, .node = value }) orelse continue;
+        if (c.row(d).kind == .anon_const) c.rows.items(.const_context)[d.index] = .{ .parameter = param_def };
+    }
+}
+
+// Files and expansions already number their nodes densely. Keep the large
+// path answers only for nodes with a resolution. Pages never move on growth.
+pub const Places = struct {
+    const A = std.mem.Allocator;
+    const Slot = struct { owner: Def = Def.none, result: u32 = 0 };
+    const page_size = 512;
+    buffers: std.ArrayList([]Slot) = .empty,
+    pages: std.ArrayList(*[page_size]Partial) = .empty,
+    count: u32 = 0,
+
+    pub fn addBuffer(self: *Places, a: A, n: usize) !void {
+        const rows = try a.alloc(Slot, n);
+        @memset(rows, .{});
+        try self.buffers.append(a, rows);
+    }
+
+    fn slot(self: *const Places, p: Place) ?*Slot {
+        const i = @backingInt(p.buffer);
+        if (i >= self.buffers.items.len) return null;
+        const rows = self.buffers.items[i];
+        const j = @backingInt(p.node);
+        return if (j < rows.len) &rows[j] else null;
+    }
+
+    fn ensure(self: *Places, a: A, p: Place, n: usize) !*Slot {
+        if (self.slot(p)) |r| return r;
+        // cfg_attr can materialize extra attribute paths after parsing.
+        const j = @backingInt(p.node);
+        if (j >= n) return error.InvalidPlace;
+        const rows = &self.buffers.items[@backingInt(p.buffer)];
+        const old = rows.len;
+        rows.* = try a.realloc(rows.*, n);
+        @memset(rows.*[old..], .{});
+        return &rows.*[j];
+    }
+
+    pub fn get(self: *const Places, p: Place) ?Def {
+        const d = (self.slot(p) orelse return null).owner;
+        return if (d == Def.none) null else d;
+    }
+
+    pub fn put(self: *Places, a: A, p: Place, n: usize, d: Def) !void {
+        (try self.ensure(a, p, n)).owner = d;
+    }
+
+    fn answer(self: *const Places, id: u32) *Partial {
+        const i = id - 1;
+        return &self.pages.items[i / page_size][i % page_size];
+    }
+
+    pub fn path(self: *const Places, p: Place) ?Partial {
+        const id = (self.slot(p) orelse return null).result;
+        return if (id == 0) null else self.answer(id).*;
+    }
+
+    pub fn record(self: *Places, a: A, p: Place, n: usize, r: Partial) !?Partial {
+        const cell = try self.ensure(a, p, n);
+        const old = if (cell.result != 0) self.answer(cell.result).* else null;
+        if (cell.result == 0) {
+            if (self.count == std.math.maxInt(u32)) return error.TooManyResolutions;
+            if (self.count % page_size == 0) try self.pages.append(a, try a.create([page_size]Partial));
+            self.count += 1;
+            cell.result = self.count;
+        }
+        self.answer(cell.result).* = r;
+        return old;
+    }
+};

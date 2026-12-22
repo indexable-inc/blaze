@@ -10,7 +10,7 @@ pub fn operands(inst: *ssa.Inst, map: []const ssa.ValueId) void {
     switch (inst.op) {
         .phi, .call, .syscall => {},
         .call_indirect => inst.aux = value(map, inst.aux),
-        .const_u64, .param, .fn_ptr, .str_ptr, .global_addr, .extern_addr, .stack_alloc, .block, .jump, .atomic_fence, .nop => {},
+        .const_u64, .param, .fn_ptr, .str_ptr, .global_addr, .extern_addr, .argument_area, .stack_alloc, .block, .jump, .atomic_fence, .nop => {},
         .add,
         .sub,
         .mul,
@@ -63,7 +63,7 @@ pub fn operands(inst: *ssa.Inst, map: []const ssa.ValueId) void {
             inst.rhs = value(map, inst.rhs);
             inst.aux = value(map, inst.aux);
         },
-        .atomic_load, .load8, .load16, .load32, .load64, .sfi_load8, .sfi_load64, .fneg, .fsqrt, .u64_to_f64, .i64_to_f64, .f64_to_u64, .f64_to_i64, .branch, .ret, .copy => {
+        .atomic_load, .load8, .load16, .load32, .load64, .sfi_load8, .sfi_load64, .reinterpret, .float_resize, .fneg, .fsqrt, .u64_to_f64, .i64_to_f64, .f64_to_u64, .f64_to_i64, .branch, .ret, .copy => {
             inst.lhs = value(map, inst.lhs);
         },
     }

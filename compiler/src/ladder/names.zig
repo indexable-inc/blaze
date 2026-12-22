@@ -328,7 +328,9 @@ fn libraryUnit(units: []const graph.Unit, root: []const u8) !usize {
     return error.MissingLibraryTarget;
 }
 
+const Database = @import("../rust/session.zig").Database;
 const Lane = struct {
+    base: ?*const Database = null,
     scratch: std.heap.ArenaAllocator,
     keep: std.heap.ArenaAllocator,
     cache: ?graph.Cache = null,
@@ -360,6 +362,7 @@ const Lane = struct {
         const root = try libraryUnit(units, pkg.root);
         var plan = try Session.Plan.init(a, units, root);
         var frontend = try Session.init(a, l.libraries);
+        frontend.base = l.base;
         const previous = current;
         defer current = previous;
         current = .{ .io = cache.io, .base = pkg.base };
@@ -404,7 +407,16 @@ const Batch = struct {
         result.* = .{};
         if (lane.cache != null) {
             lane.planned(self.packages[i], result) catch |err| {
-                result.failed = err;
+                if (err == error.MissingRegistrySource and lane.cache.?.last_missing != null) {
+                    const keep = lane.keep.allocator();
+                    const key = std.fmt.allocPrint(keep, "MissingRegistrySource {s}", .{path.basename(lane.cache.?.last_missing.?)}) catch {
+                        result.failed = error.OutOfMemory;
+                        return;
+                    };
+                    result.count(keep, key) catch {
+                        result.failed = error.OutOfMemory;
+                    };
+                } else result.failed = err;
             };
             return;
         }
@@ -486,6 +498,19 @@ pub fn runStage(a: A, io: Io, roots: []const []const u8, top: usize, names_root:
             try w.print("prelude inputs: {d} libraries with {d} faults outside root counts\n", .{ libs.len, faults });
         }
     }
+    var prefix: ?*Database = null;
+    if (queries and libraries.items.len != 0) {
+        var session = try Session.init(a, libraries.items);
+        const db = try a.create(Database);
+        db.* = try session.queries(1);
+        var q = db.worker(a, 0);
+        q.buildIndex() catch |err| switch (err) {
+            error.OutOfMemory => return err,
+            error.Reported, error.Cycle => if (!db.indexed) return error.IncompleteLibraryIndex,
+        };
+        try w.print("sysroot index: {d} faults, {d} unplaced impls outside root counts\n", .{ q.faults.items.len, db.index.unplaced.items.len });
+        prefix = db;
+    }
     const lease = try pool.acquirePool(io, jobs);
     defer lease.release();
     const lanes = try a.alloc(Lane, if (ordered) 1 else lease.pool.threadCount());
@@ -493,6 +518,7 @@ pub fn runStage(a: A, io: Io, roots: []const []const u8, top: usize, names_root:
     if (corpus) |dir| for (lanes) |*lane| {
         lane.unlocked = unlocked;
         lane.libraries = libraries.items;
+        lane.base = prefix;
         lane.cache = .{ .a = lane.keep.allocator(), .io = io, .src_dir = packages.items[0].base, .index_dir = try path.join(a, &.{ dir, "index" }) };
     };
     defer for (lanes) |*lane| {

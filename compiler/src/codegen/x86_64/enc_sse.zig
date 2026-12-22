@@ -49,6 +49,8 @@ pub fn emit(c: anytype, x: ssa.Inst) !void {
     const b = c.b;
     const a = c.a;
     const single = x.ty == .f32;
+    const to_bits = if (single) "\x66\x0f\x7e\xc0" else to_rax;
+    const cvtsi = if (single) "\xf3\x48\x0f\x2a\xc0" else cvtsi2sd;
     if (try compare(c, x)) |cc| {
         // Unordered sets both ZF and PF.
         if (cc == .e)
@@ -65,7 +67,19 @@ pub fn emit(c: anytype, x: ssa.Inst) !void {
             try enc.movImmAuto(b, a, .r10, if (single) 1 << 31 else 1 << 63);
             return enc.xorReg64(b, a, .rax, .r10);
         },
-        .i64_to_f64 => return b.appendSlice(a, cvtsi2sd ++ to_rax),
+        .reinterpret => {
+            if (single or c.f.insts.items(.ty)[x.lhs] == .f32) try enc.movReg32(b, a, .rax, .rax);
+            return;
+        },
+        .float_resize => {
+            try b.appendSlice(a, from_rax);
+            try b.appendSlice(a, if (single) "\xf2\x0f\x5a\xc0" else "\xf3\x0f\x5a\xc0");
+            return b.appendSlice(a, to_bits);
+        },
+        .i64_to_f64 => {
+            try b.appendSlice(a, cvtsi);
+            return b.appendSlice(a, to_bits);
+        },
         .u64_to_f64 => {
             try enc.testReg64(b, a, .rax, .rax);
             const low = try skip(c, .ns);
@@ -75,10 +89,12 @@ pub fn emit(c: anytype, x: ssa.Inst) !void {
             try enc.andImm64(b, a, .r10, 1);
             try enc.shrImm64(b, a, .rax, 1);
             try enc.orReg64(b, a, .rax, .r10);
-            try b.appendSlice(a, cvtsi2sd ++ "\xf2\x0f\x58\xc0");
+            try b.appendSlice(a, cvtsi);
+            try b.appendSlice(a, if (single) "\xf3\x0f\x58\xc0" else "\xf2\x0f\x58\xc0");
             try enc.jmpRel8(b, a, cvtsi2sd.len);
             bind(c, low);
-            return b.appendSlice(a, cvtsi2sd ++ to_rax);
+            try b.appendSlice(a, cvtsi);
+            return b.appendSlice(a, to_bits);
         },
         else => {},
     }

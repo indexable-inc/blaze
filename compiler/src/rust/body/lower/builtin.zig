@@ -1,206 +1,336 @@
-//! The operand tuple belongs to names. Consume its elements in source order,
-//! preserving the enclosing body's locals without creating a HIR tuple.
 const std = @import("std");
-const h = @import("../hir.zig");
-const t = @import("../../syntax/tree.zig");
 const ids = @import("../../ids.zig");
-const names = @import("../../names/crate.zig");
-const Place = @import("../../names/defs.zig").Place;
 const format = @import("../../names/format.zig");
 const assembly = @import("../../names/builtin/asm.zig");
-const main = @import("mod.zig");
+const t = @import("../../syntax/tree.zig");
+const h = @import("../hir.zig");
+const mod = @import("mod.zig");
+const Error = mod.Error;
+const I = t.Index;
+const A = std.mem.Allocator;
 
-pub const Error = error{
-    MissingBuiltinOperands,
-    BuiltinOperandMismatch,
-    MissingFormatTrait,
-    AmbiguousFormatTrait,
-    MissingAssemblyConstant,
-    InvalidAssemblySymbol,
+pub const State = struct {
+    assemblies: []h.Asm = &.{},
+    formats: []h.Format = &.{},
+    traits: ?*Traits = null,
 };
 
-pub fn lower(b: anytype, i: t.Index, name: t.Token, comptime expressionFn: anytype, comptime pathFn: anytype, comptime typeFn: anytype) main.Error!h.Node {
+fn alloc(comptime T: type, a: A, pool: *[]T, data: T) Error!*const T {
+    if (pool.len == 0) pool.* = try a.alloc(T, 4);
+    const value = &pool.*[0];
+    pool.* = pool.*[1..];
+    value.* = data;
+    return value;
+}
+
+pub fn lower(b: anytype, i: I, x: @FieldType(t.Node, "expr_builtin")) Error!h.Node {
     if (comptime !@hasField(@TypeOf(b.names.*), "builtins")) return error.BuiltinExpression;
-    const c: *const names.Crate = b.names;
-    const at: Place = .{ .buffer = b.buffer, .node = i };
-    defer b.buffer = at.buffer;
-    if (c.builtins.offsets.get(at)) |offset| {
-        const start = std.math.cast(u32, b.words.items.len) orelse return error.BodyTooLarge;
-        if (offset.fields.len > std.math.maxInt(u32) - start) return error.BodyTooLarge;
-        try b.words.ensureUnusedCapacity(b.a, offset.fields.len);
-        for (offset.fields) |field| b.words.appendAssumeCapacity(@backingInt(field));
+    const place = b.placeOf(i);
+    const state = &b.names.builtins;
+    const saved = b.buffer;
+    defer b.buffer = saved;
+    if (state.offsets.get(place)) |offset| {
         b.buffer = offset.ty.buffer;
-        return .{ .offset_of = .{ .ty = try typeFn(b, offset.ty.node), .fields = .{ .start = start, .len = @intCast(offset.fields.len) } } };
+        const count = std.math.cast(u32, offset.fields.len) orelse return error.BodyTooLarge;
+        const start = try mod.reserve(u32, b.a, &b.words, count);
+        for (offset.fields, start..) |name, j| b.words.items[j] = @backingInt(name);
+        return .{ .offset_of = .{ .ty = try b.tyNode(offset.ty.node), .fields = .{ .start = start, .len = count } } };
     }
-    const input = c.builtins.inputs.get(.{ .buffer = b.buffer, .token = @backingInt(name) }) orelse return error.BuiltinExpression;
-    const operands = c.output(at) orelse return error.MissingBuiltinOperands;
-    b.buffer = operands.buffer;
-    const tr = c.ast(operands.buffer);
-    if (operands.node == .none or tr.tag(operands.node) != .expr_tuple) return error.BuiltinOperandMismatch;
-    const elems = tr.list(tr.as(.expr_tuple, operands.node).elems);
-    var cb: Callbacks(@TypeOf(b), expressionFn, pathFn) = .{ .builder = b, .elems = elems };
+    const input = state.inputs.get(.{ .buffer = b.buffer, .token = @backingInt(x.name) }) orelse return error.BuiltinExpression;
+    const out = b.names.output(place) orelse return error.BuiltinOperands;
+    b.buffer = out.buffer;
+    const tree = b.tree();
+    if (tree.tag(out.node) != .expr_tuple) return error.BuiltinOperands;
+    const nodes = tree.list(tree.as(.expr_tuple, out.node).elems);
+    var args = Operands(@TypeOf(b)){ .b = b, .nodes = nodes };
     switch (input) {
+        .assembly => |s| {
+            if (s.kind != .inline_) return error.StaticAssembly;
+            if (s.ranges.len != nodes.len) return error.BuiltinOperands;
+            args.ranges = s.ranges;
+            const value = try s.lower(b.a, &args);
+            if (args.index != nodes.len) return error.BuiltinOperands;
+            return .{ .asm_ = try alloc(h.Asm, b.a, &b.builtins.assemblies, value) };
+        },
         .format => |f| {
-            if (elems.len != f.args.len) return error.BuiltinOperandMismatch;
-            const result = try b.a.create(h.Format);
-            result.* = f.lower(b.a, &cb) catch |err| switch (err) {
+            if (f.args.len != nodes.len) return error.BuiltinOperands;
+            const value = f.lower(b.a, &args) catch |err| switch (err) {
                 error.Overflow => return error.BodyTooLarge,
                 else => |e| return e,
             };
-            return .{ .format = result };
-        },
-        .assembly => |s| {
-            if (elems.len != s.ranges.len) return error.BuiltinOperandMismatch;
-            cb.ranges = s.ranges;
-            const result = try b.a.create(h.Asm);
-            result.* = try s.lower(b.a, &cb);
-            if (cb.next != elems.len) return error.BuiltinOperandMismatch;
-            return .{ .asm_ = result };
+            return .{ .format = try alloc(h.Format, b.a, &b.builtins.formats, value) };
         },
     }
 }
 
-fn Callbacks(comptime B: type, comptime expressionFn: anytype, comptime pathFn: anytype) type {
+fn Operands(comptime B: type) type {
     return struct {
         const Self = @This();
-        builder: B,
-        elems: []const t.Index,
+        b: B,
+        nodes: []const I,
         ranges: []const assembly.Range = &.{},
-        next: usize = 0,
-        traits: [std.meta.fieldNames(format.Style).len]ids.Def = @splat(ids.Def.none),
+        index: usize = 0,
 
-        pub fn expression(self: *Self, index: u32, _: format.Arg) main.Error!h.Expr {
-            if (index >= self.elems.len) return error.BuiltinOperandMismatch;
-            return expressionFn(self.builder, self.elems[index]);
+        // Ranges point into the original tokens. Names resolved a second buffer
+        // with exactly one tuple element per range, preserving hygiene.
+        fn next(self: *Self, range: assembly.Range) Error!I {
+            if (self.index >= self.ranges.len) return error.BuiltinOperands;
+            const actual = self.ranges[self.index];
+            if (range.start != actual.start or range.end != actual.end) return error.BuiltinOperands;
+            defer self.index += 1;
+            return self.nodes[self.index];
         }
-        pub fn formatTrait(self: *Self, style: format.Style) main.Error!ids.Def {
-            const slot = &self.traits[@backingInt(style)];
-            if (slot.* == ids.Def.none) slot.* = try traitFor(self.builder.names, style);
-            return slot.*;
+        pub fn expr(self: *Self, range: assembly.Range) Error!h.Expr {
+            return self.b.expr(try self.next(range));
         }
-        fn operand(self: *Self, r: assembly.Range) main.Error!t.Index {
-            if (self.next >= self.ranges.len or !std.meta.eql(r, self.ranges[self.next])) return error.BuiltinOperandMismatch;
-            defer self.next += 1;
-            return self.elems[self.next];
-        }
-        pub fn expr(self: *Self, r: assembly.Range) main.Error!h.Expr {
-            return expressionFn(self.builder, try self.operand(r));
-        }
-        pub fn constant(self: *Self, r: assembly.Range) main.Error!ids.Def {
-            const n = try self.operand(r);
-            const b = self.builder;
-            const d = b.names.owners.get(.{ .buffer = b.buffer, .node = n }) orelse return error.MissingAssemblyConstant;
-            if (b.names.row(d).kind != .anon_const) return error.MissingAssemblyConstant;
+        pub fn constant(self: *Self, range: assembly.Range) Error!ids.Def {
+            const b = self.b;
+            const node = try self.next(range);
+            if (b.tree().tag(node) == .expr_path) {
+                const tree = b.tree();
+                const i = tree.as(.expr_path, node).path;
+                const path = tree.as(.path, i);
+                if (path.qself != .none) return error.AssemblyConstant;
+                for (tree.list(path.segments)) |seg| {
+                    if (tree.as(.segment, seg).args != .none) return error.AssemblyConstant;
+                }
+                const p = try b.lookup(i);
+                if (p.res == .def and p.unresolved == 0) {
+                    const kind = b.names.row(p.res.def).kind;
+                    if (kind == .const_ or kind == .param_const) return p.res.def;
+                }
+            }
+            const d = b.child(node) catch |err| switch (err) {
+                error.MissingDefinition => return error.AssemblyConstant,
+                else => return err,
+            };
+            if (b.names.row(d).kind != .anon_const) return error.AssemblyConstant;
             return d;
         }
-        pub fn symbol(self: *Self, r: assembly.Range) main.Error!*const h.Path {
-            const n = try self.operand(r);
-            const b = self.builder;
-            const tr = b.names.ast(b.buffer);
-            if (tr.tag(n) != .expr_path) return error.InvalidAssemblySymbol;
-            const node = try pathFn(b, tr.as(.expr_path, n).path);
-            if (node != .path) return error.InvalidAssemblySymbol;
-            return node.path;
+        pub fn symbol(self: *Self, range: assembly.Range) Error!*const h.Path {
+            const b = self.b;
+            const node = try self.next(range);
+            if (b.tree().tag(node) != .expr_path) return error.AssemblySymbol;
+            const path = b.tree().as(.expr_path, node).path;
+            return b.path(path, try b.lookup(path));
+        }
+        pub fn expression(self: *Self, index: u32, _: format.Arg) Error!h.Expr {
+            if (index >= self.nodes.len) return error.BuiltinOperands;
+            return self.b.expr(self.nodes[index]);
+        }
+        pub fn formatTrait(self: *Self, style: format.Style) Error!ids.Def {
+            const b = self.b;
+            if (b.builtins.traits == null) {
+                const traits = try b.a.create(Traits);
+                traits.* = .{};
+                traits.add(b.names);
+                for (b.names.options.libraries) |lib| traits.add(lib);
+                b.builtins.traits = traits;
+            }
+            return b.builtins.traits.?.get(style);
         }
     };
 }
 
-fn diagnostic(c: *const names.Crate, key: []const u8, found: *?ids.Def) Error!void {
-    for (c.diagnosticItems()) |item| {
-        if (!std.mem.eql(u8, c.text(item.name), key) or c.row(item.def).kind != .trait) continue;
-        if (found.*) |prev| if (prev != item.def) return error.AmbiguousFormatTrait;
-        found.* = item.def;
+const Traits = struct {
+    const styles = std.meta.fieldNames(format.Style);
+    const Entry = union(enum) { missing, duplicate, found: ids.Def };
+    entries: [styles.len]Entry = @splat(.missing),
+
+    // Diagnostic keys are PascalCase spellings of styles. A style without
+    // such metadata has no unambiguous trait identity in the input.
+    fn key(comptime style: []const u8) []const u8 {
+        comptime var name: []const u8 = "";
+        comptime var upper = true;
+        inline for (style) |ch| {
+            if (ch == '_') {
+                upper = true;
+            } else {
+                name = name ++ &[_]u8{if (upper) std.ascii.toUpper(ch) else ch};
+                upper = false;
+            }
+        }
+        return name;
     }
+
+    fn add(self: *Traits, names: anytype) void {
+        for (names.diagnosticItems()) |item| {
+            if (names.row(item.def).kind != .trait) continue;
+            const diagnostic = names.text(item.name);
+            inline for (styles, 0..) |style, i| {
+                if (std.mem.eql(u8, diagnostic, comptime key(style))) {
+                    const entry = &self.entries[i];
+                    switch (entry.*) {
+                        .missing => entry.* = .{ .found = item.def },
+                        .duplicate => {},
+                        .found => |d| if (d.raw() != item.def.raw()) {
+                            entry.* = .duplicate;
+                        },
+                    }
+                }
+            }
+        }
+    }
+    fn get(self: *const Traits, style: format.Style) Error!ids.Def {
+        return switch (self.entries[@backingInt(style)]) {
+            .missing => error.MissingFormatTrait,
+            .duplicate => error.AmbiguousFormatTrait,
+            .found => |d| d,
+        };
+    }
+};
+
+fn fixture(a: A, comptime source: []const u8) !h.Body {
+    return inspect(a, source, null);
 }
 
-fn traitFor(c: *const names.Crate, style: format.Style) Error!ids.Def {
-    const key: []const u8 = switch (style) {
-        .display => "Display",
-        .debug, .lower_hex_debug, .upper_hex_debug => "Debug",
-        .pointer => "Pointer",
-        .binary, .octal, .lower_hex, .upper_hex, .lower_exp, .upper_exp => return error.MissingFormatTrait,
-    };
-    var found: ?ids.Def = null;
-    try diagnostic(c, key, &found);
-    for (c.options.libraries) |lib| {
-        if (!c.foreign.contains(lib.options.id)) continue;
-        try diagnostic(lib, key, &found);
-    }
-    return found orelse error.MissingFormatTrait;
-}
-
-test "rust.builtin lower consumes captures, repeated formatting, split assembly and offset types" {
-    const fixture = struct {
-        fn read(_: std.mem.Allocator, _: []const u8) anyerror![]const u8 {
-            return
-            \\#[rustc_diagnostic_item="Display"] trait Show {}
-            \\#[rustc_diagnostic_item="Debug"] trait Inspect {}
-            \\#[rustc_builtin_macro(format_args)] pub macro render($t:tt){}
-            \\#[rustc_builtin_macro(asm)] pub macro machine($t:tt){}
-            \\#[rustc_builtin_macro(global_asm)] pub macro module_code($t:tt){}
-            \\module_code!("{0} {1}",sym target,const 42);
-            \\struct Record(u32);
-            \\fn target(){}
-            \\macro_rules! template { () => {"{0:e} {1} {2}"} }
-            \\#[rustc_builtin_macro(file)] pub macro source($t:tt){}
-            \\#[rustc_builtin_macro(line)] pub macro row($t:tt){}
-            \\#[rustc_builtin_macro(concat)] pub macro combine($t:tt){}
-            \\const TEXT:&str=combine!(source!(),":",row!());
-            \\pub fn sample(mut v:u32){
-            \\ let _=render!("{0} {v:?} {0}",v);
-            \\ let _=machine!(template!(),inlateout(reg) v => v, sym target, const 7);
-            \\ let _=builtin # offset_of(Record,0);
-            \\}
-            ;
+fn inspect(a: A, comptime source: []const u8, comptime verify: anytype) !h.Body {
+    const Fixture = struct {
+        fn read(_: A, _: []const u8) anyerror![]const u8 {
+            return source;
         }
     };
-    const testlib = std.testing;
-    var arena = std.heap.ArenaAllocator.init(testlib.allocator);
+    const Symbols = @import("../../symbols.zig").Symbols;
+    const symbols = try a.create(Symbols);
+    try symbols.init(a);
+    const names = try @import("../../names/crate.zig").build(a, .{
+        .symbols = symbols,
+        .id = @fromBackingInt(0),
+        .name = "sample",
+        .file = "expanded.rs",
+        .read = Fixture.read,
+        .edition = .rust2024,
+    });
+    for (names.faults()) |fault| std.debug.print("{s} {s}\n", .{ @tagName(fault.code), fault.text });
+    try std.testing.expectEqual(0, names.faults().len);
+    for (names.children(names.table.root)) |d| {
+        const row = names.row(d);
+        if (row.kind == .fn_ and std.mem.eql(u8, names.text(row.name), "example")) {
+            const body = try mod.lower(a, &names, d, symbols);
+            if (comptime @TypeOf(verify) != @TypeOf(null)) try verify(a, &names, &body);
+            return body;
+        }
+    }
+    return error.MissingTestDefinition;
+}
+
+fn tail(body: h.Body) h.Node {
+    const block = body.exprs[@backingInt(body.value)].block;
+    return body.exprs[@backingInt(block.tail.unwrap().?)];
+}
+
+test "rust.body resolved assembly aliases, split outputs and local operands" {
+    const testing = std.testing;
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
-    const syms = try a.create(names.Symbols);
-    try syms.init(a);
-    defer syms.deinit();
-    const c = try names.build(a, .{ .symbols = syms, .id = @fromBackingInt(0), .name = "sample", .file = "src/lib.rs", .read = fixture.read, .edition = .rust2024 });
-    for (c.faults()) |f| std.debug.print("{s} {s}\n", .{ @tagName(f.code), f.text });
-    try testlib.expectEqual(0, c.faults().len);
-    for (c.children(c.table.root)) |d| {
-        if (c.row(d).kind != .global_asm) continue;
-        const global = try main.lower(a, &c, d, syms);
-        const ops = global.exprs[@backingInt(global.value)].asm_.operands;
-        try testlib.expect(ops[0].sym.base.res == .def);
-        try testlib.expect(c.row(ops[1].const_).kind == .anon_const);
-        break;
-    } else return error.MissingDefinition;
-    const root = c.lookup(c.table.root, .values, try c.intern("sample")) orelse return error.MissingDefinition;
-    const body = try main.lower(a, &c, root.def, syms);
-    var seen: [3]usize = @splat(0);
-    for (body.exprs) |node| switch (node) {
-        .format => |f| {
-            seen[0] += 1;
-            try testlib.expectEqual(2, f.args.len);
-            try testlib.expectEqual(7, f.pieces.len);
-            try testlib.expectEqual(f.pieces[1].arg.index, f.pieces[5].arg.index);
-            try testlib.expect(f.pieces[1].arg.trait != f.pieces[3].arg.trait);
-            try testlib.expectEqual(body.exprs[@backingInt(f.args[0])].local, body.exprs[@backingInt(f.args[1])].local);
-        },
-        .asm_ => |s| {
-            seen[1] += 1;
-            try testlib.expectEqual(3, s.operands.len);
-            try testlib.expect(s.operands[0].in_out.late);
-            try testlib.expect(s.operands[0].in_out.place.unwrap().? != s.operands[0].in_out.value);
-            try testlib.expect(s.operands[1].sym.base.res == .def);
-            try testlib.expect(c.row(s.operands[2].const_).kind == .anon_const);
-        },
-        .offset_of => |x| {
-            seen[2] += 1;
-            try testlib.expectEqualSlices(ids.Symbol, &.{try c.intern("0")}, body.list(x.fields));
-            const origin = body.ty_nodes[@backingInt(x.ty)];
-            try testlib.expect(c.ast(origin.place.buffer).tag(origin.place.node) == .ty_path);
-        },
-        else => {},
-    };
-    try testlib.expectEqual([3]usize{ 1, 1, 1 }, seen);
-    try testlib.expectError(error.MissingFormatTrait, traitFor(&c, .lower_hex));
-    try testlib.expectError(error.MissingFormatTrait, traitFor(&c, .pointer));
+    const declaration =
+        \\#[rustc_builtin_macro(asm)] macro_rules! emit {()=>{}}
+        \\fn marker(){}
+        \\const N:u32 = 3;
+        \\
+    ;
+    const body = try fixture(a, declaration ++
+        \\fn example(mut x:u32,mut y:u32) {
+        \\    emit!("{0:e} {1} {2} {3} {4} {5}",
+        \\        in(reg) x, inlateout(reg) x => y, inout(reg) x,
+        \\        sym marker, const N, lateout(reg) _, options(nostack))
+        \\}
+    );
+    const result = tail(body).asm_;
+    try testing.expect(result.options.nostack);
+    try testing.expectEqual('e', result.template[0].operand.modifier.?);
+    try testing.expectEqual(6, result.operands.len);
+    const input = result.operands[0].in.value;
+    const split = result.operands[1].in_out;
+    try testing.expect(split.late);
+    try testing.expectEqual(body.exprs[@backingInt(input)].local, body.exprs[@backingInt(split.value)].local);
+    try testing.expect(body.exprs[@backingInt(split.place.unwrap().?)].local != body.exprs[@backingInt(input)].local);
+    const tied = result.operands[2].in_out;
+    try testing.expectEqual(tied.value, tied.place.unwrap().?);
+    try testing.expect(result.operands[3].sym.base.res == .def);
+    try testing.expect(result.operands[4] == .const_);
+    try testing.expect(result.operands[5].out.place == .none);
+    _ = try inspect(a, declaration ++
+        \\fn example(mut x:u32,y:u32) {
+        \\    unsafe { emit!("{} {}", in(reg) y, inout(reg) x, options(nostack)); }
+        \\}
+    , typed);
+    const branch = try fixture(a, declaration ++
+        \\fn example() { emit!("{}",label {loop {}},options(noreturn)) }
+    );
+    const target = tail(branch).asm_.operands[0].label;
+    try testing.expect(branch.exprs[@backingInt(target)] == .block);
+    const literal = try fixture(a, declaration ++
+        \\fn example() { emit!("{}",const 7) }
+    );
+    try testing.expect(tail(literal).asm_.operands[0] == .const_);
+}
+
+test "rust.body formatting operands retain captures, counts and diagnostic trait identity" {
+    const testing = std.testing;
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const declaration =
+        \\#[rustc_builtin_macro(format_args)] macro_rules! render {()=>{}}
+        \\
+    ;
+    const diagnostics = comptime "#[rustc_diagnostic_item=\"" ++ Traits.key("display") ++ "\"] trait First {}\n" ++
+        "#[rustc_diagnostic_item=\"" ++ Traits.key("debug") ++ "\"] trait Second {}\n";
+    const body = try fixture(a, declaration ++ diagnostics ++
+        \\fn example(n:usize, v:u32) {
+        \\    render!("{v:n$} {0:x?} {v}", n+1)
+        \\}
+    );
+    const result = tail(body).format;
+    try testing.expectEqual(3, result.args.len);
+    try testing.expectEqual(7, result.pieces.len);
+    const display = result.pieces[1].arg;
+    const debug = result.pieces[3].arg;
+    const repeat = result.pieces[5].arg;
+    try testing.expectEqual(display.index, repeat.index);
+    try testing.expectEqual(display.trait.raw(), repeat.trait.raw());
+    try testing.expect(display.trait.raw() != debug.trait.raw());
+    try testing.expect(debug.options.debug_hex == .lower);
+    try testing.expectEqual(0, debug.index);
+    const width = result.args[display.options.width.arg];
+    try testing.expect(body.exprs[@backingInt(width)].local != body.exprs[@backingInt(result.args[display.index])].local);
+    try testing.expect(body.exprs[@backingInt(result.args[debug.index])] == .binary);
+    _ = try inspect(a, declaration ++ diagnostics ++
+        \\#[lang="format_arguments"] struct Packet<'a>(&'a u8);
+        \\impl First for u32 {}
+        \\impl Second for u32 {}
+        \\fn example(n:usize, v:u32) { render!("{v:n$} {0:?} {v}", v); }
+    , typed);
+    const empty = try fixture(a, declaration ++
+        \\fn example() { render!("literal") }
+    );
+    try testing.expectEqual(0, tail(empty).format.args.len);
+    try testing.expectError(error.MissingFormatTrait, fixture(a, declaration ++
+        \\fn example() { render!("{}",0) }
+    ));
+    const offset = try inspect(a,
+        \\struct R { f: (u8,u8) }
+        \\fn example() -> usize { builtin # offset_of(R, f.1) }
+    , typed);
+    const value = tail(offset).offset_of;
+    try testing.expectEqual(2, offset.list(value.fields).len);
+    try testing.expectEqual(1, offset.ty_nodes.len);
+}
+
+fn typed(a: A, names: *const @import("../../names/crate.zig").Crate, body: *const h.Body) !void {
+    const ty = @import("../../types/ty.zig");
+    const rust = @import("../../mod.zig");
+    const ts: ty.Types = .{ .global = try a.create(ty.Global), .local = try a.create(ty.Types.Local) };
+    try ts.global.init(a);
+    try ts.local.?.init(a);
+    var db = try rust.items.Database(rust.names.Crate).init(a, names.symbols, ts.global, &.{names}, &.{names.rows.len}, 1);
+    var q = db.worker(a, 0);
+    try q.buildIndex();
+    const result = try @import("../check/mod.zig").check(a, ts, &q, body, .rust2024);
+    for (result.faults) |fault| std.debug.print("builtin fault {s}\n", .{@tagName(fault.code)});
+    try std.testing.expectEqual(0, result.faults.len);
+    try std.testing.expectEqual(body.exprs.len, result.expr_ty.len);
+    for (result.expr_ty) |v| try std.testing.expect(v != ty.Term.err and !ts.flags(v).has_region);
 }

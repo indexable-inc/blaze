@@ -5,6 +5,7 @@ const rust = @import("../mod.zig");
 const Symbols = @import("../symbols.zig").Symbols;
 const typed = @import("typed.zig");
 pub const lower = @import("lower/mod.zig").lower;
+pub const checkCached = @import("check/mod.zig").checkCached;
 pub const check = @import("check/mod.zig").check;
 
 test "rust.body source to erased columns and rustc UI codes" {
@@ -19,6 +20,17 @@ test "rust.body source to erased columns and rustc UI codes" {
     try ts.local.?.init(a);
     const cases = [_]struct { []const u8, ?typed.Code }{
         .{ "fn f() {}", null },
+        .{ "fn f(x:[bool;2]) {match x {[true,..] | [false,true] | [false,false]=>()}}", null },
+        .{ "fn f(x:&[bool]) {match x {[]=>(),[true,..]=>(),[..,false]=>(),[_,_,..]=>()}}", null },
+        .{ "fn f(x:&[bool]) {match x {[]=>(),[true,..]=>(),[..,false]=>()}}", .non_exhaustive },
+        .{ "fn f(p:(bool,u8))->u8 {let g=||{let (_,last)=p;last};g()}", null },
+        .{ "fn f(p:P)->u8 {let g=||{let P{last,..}=p;last};g()} struct P{first:bool,last:u8}", null },
+        .{ "fn f(p:P)->fn(){move ||{let _=p;}} struct P;", .mismatched_types },
+        .{ "fn f()-><P as A>::X { 5u8 } trait A { type X; } struct P; impl A for P {type X=u8;}", null },
+        .{ "fn f(mut a:u8,mut b:u8)->u8 {(a,b)=(b,a); _=b; a}", null },
+        .{ "fn f(mut a:u8,x:[u8;3])->u8 { [_,..,a]=x; a }", null },
+        .{ "fn f(mut a:u8,p:P)->u8 { P { x:a,.. }=p; a } struct P{x:u8,y:bool}", null },
+        .{ "fn f(mut a:u8,x:(bool,u8)) { (a,_)=x; }", .mismatched_types },
         .{ "fn f(x:i32)->i32 { let x = x+1; { let x = true; x; } x }", null },
         .{ "fn f(x:bool)->u8 { if x { 1 } else { 2 } }", null },
         .{ "fn f(x:u32)->u32 { if x==0 { return 1; } x*f(x-1) }", null },
@@ -32,13 +44,37 @@ test "rust.body source to erased columns and rustc UI codes" {
         .{ "fn f(x:f32)->u8 {x as u8}", null },
         .{ "fn f(t:(i32,i32))->i32 {let add=|x:i32| x+t.1; add(2)}", null },
         .{ "fn f(mut x:i32)->i32 {let mut inc=|| {x+=1;}; inc(); x}", null },
+        .{ "fn f(p:(u32,u32))->u32 { let outer = || { let inner = || p.1; inner() }; outer() }", null },
+        .{ "fn f(p:P)->u32 { let g = || p.v.0; g() } struct P { v:(u32,u32) }", null },
         .{ "fn f()->fn(i32)->i32 {|x| x+1}", null },
+        .{ "fn f()->u8 { let x = const { 3 }; x }", null },
+        .{ "fn f()->[u32;3] { [const { 7 }; 3] }", null },
+        .{ "fn f()->u8 { const { true } }", .mismatched_types },
+        .{ "fn f()->E { E::Item { a:3 } } enum E { Item { a:u32 } }", null },
+        .{ "fn f()->R { R { a:3 } } struct R { a:u32, b:u32 }", .missing_field },
+        .{ "fn f(x:bool)->i32 { 'done: { if x {break 'done 4;} 3 } }", null },
+        .{ "fn f()->u8 { GLOBAL } static GLOBAL:u8=1;", null },
+        .{ "fn f()->u8 { GLOBAL } static mut GLOBAL:u8=1;", .needs_unsafe },
+        .{ "fn f(p:*const u8)->u8 { let g=||unsafe{*p}; g() }", null },
+        .{ "fn f(x: V)->u32 { x.read() } struct V; trait A { fn read(self)->u32; } impl A for V { fn read(self)->u32 {1} }", null },
+        .{ "fn f()->u32 { <V>::read() } struct V; impl V { fn read()->u32 {1} }", null },
+        .{ "fn f()->u32 { <V as A>::read() } struct V; trait A { fn read()->u32; } impl A for V { fn read()->u32 {1} }", null },
+        .{ "fn f(p:P)->u8 { p.1 } struct P(bool,u8);", null },
+        .{ "fn f()->u8 { const C:u8=1; C }", null },
+        .{ "fn f()->u8 { macro_rules! put { ($v:ident) => { let $v = 1; } } put!(n); n }", null },
         .{ "fn f()->i32 {true}", .mismatched_types },
         .{ "fn f(){f(1);}", .argument_count },
         .{ "fn f(x:bool)->bool {x+x}", .invalid_operand },
         .{ "fn f(x:i32){*x;}", .not_dereferencable },
         .{ "fn f(x:*const u8)->u8 {*x}", .needs_unsafe },
         .{ "fn f(x:bool)->i32 {match x {true=>1}}", .non_exhaustive },
+        .{ "fn f(x:E)->u8{x as u8} enum E{A,B}", null },
+        .{ "fn f(x:E)->u8{x as u8} enum E{A(u8)}", .non_primitive_cast },
+        .{ "fn f(x:*const [u8])->*const [u16]{x as *const [u16]}", null },
+        .{ "fn f(x:*const [u8])->usize{x as usize}", .invalid_cast },
+        .{ "fn f(x:&[u8;4])->*const u8{x as *const u8}", null },
+        .{ "fn f(x:u16)->char{x as char}", .cast_to_char },
+        .{ "fn f(x:i32)->bool{x as bool}", .cast_to_bool },
         .{ "fn f(x:bool)->f32 {x as f32}", .invalid_cast },
         .{ "fn f(x:i32){x();}", .not_callable },
     };
@@ -73,9 +109,29 @@ test "rust.body source to erased columns and rustc UI codes" {
                 try t.expectEqual(1, cl.captures[0].path[0].field.index);
                 try t.expect(cl.captures[0].mode.by_ref == .shared);
             }
-            if (std.mem.indexOf(u8, case[0], "||") != null) {
+            if (std.mem.indexOf(u8, case[0], "last") != null) {
+                const caps = out.closures[0].captures;
+                try t.expectEqual(1, caps.len);
+                try t.expectEqual(1, caps[0].path.len);
+                try t.expectEqual(1, caps[0].path[0].field.index);
+            }
+            if (std.mem.indexOf(u8, case[0], "mut inc") != null) {
                 try t.expectEqual(ty.ClosureKind.fn_mut, out.closures[0].kind);
                 try t.expect(out.closures[0].captures[0].mode.by_ref == .mutable);
+            }
+            if (std.mem.indexOf(u8, case[0], "let outer") != null) {
+                try t.expectEqual(2, out.closures.len);
+                for (out.closures) |cl| {
+                    try t.expectEqual(1, cl.captures.len);
+                    try t.expectEqual(1, cl.captures[0].path[0].field.index);
+                }
+            }
+            if (std.mem.indexOf(u8, case[0], "p.v.0") != null) {
+                try t.expectEqual(2, out.closures[0].captures[0].path.len);
+            }
+            if (std.mem.indexOf(u8, case[0], "&[u8;4]") != null) {
+                try t.expectEqual(1, out.adjusts.len);
+                try t.expect(out.adjusts[0].kind == .array_to_ptr);
             }
             if (std.mem.indexOf(u8, case[0], "&[u8;3]") != null) {
                 try t.expectEqual(3, out.adjusts.len);
@@ -91,7 +147,33 @@ test "rust.body source to erased columns and rustc UI codes" {
 test "rust.body expanded functions use item signatures" {
     const fixture = struct {
         fn read(_: std.mem.Allocator, _: []const u8) anyerror![]const u8 {
-            return "macro_rules! inc { ($x:expr) => { $x + 1 } } fn add(x:u32)->u32 { inc!(x) } fn twice(x:u32)->u32 { add(add(x)) } struct Pair { x:u32, y:u32 } fn replace(p:Pair)->Pair { Pair { x:p.y, ..p } }";
+            return
+            \\#[lang="sized"] trait S {}
+            \\#[lang="fn_once"] #[rustc_paren_sugar] trait Invoke<Args> {
+            \\    #[lang="fn_once_output"] type Result;
+            \\    fn run(self, args:Args)->Self::Result;
+            \\}
+            \\macro_rules! inc { ($x:expr) => { $x + 1 } }
+            \\fn add(x:u32)->u32 { inc!(x) }
+            \\fn twice(x:u32)->u32 { add(add(x)) }
+            \\struct Pair { x:u32, y:u32 }
+            \\fn replace(p:Pair)->Pair { Pair { x:p.y, ..p } }
+            \\fn apply<T,F:Invoke(T)->u32>(f:F,v:T)->u32 { f(v) }
+            \\fn use_it(p:Pair)->u32 { apply(|v| v.x,p) }
+            \\#[lang="deref"] trait Project { #[lang="deref_target"] type View; fn deref(&self)->&Self::View; }
+            \\struct Wrap(Pair);
+            \\impl Project for Wrap { type View=Pair; fn deref(&self)->&Pair {&self.0} }
+            \\fn project(x:&Wrap)->u32 {x.x}
+            \\fn convert(x:&Wrap)->&Pair {x}
+            \\trait Assoc { type X; }
+            \\fn normalize<T:Assoc<X=u8>>(x:T::X)->u8 { x }
+            \\struct Cell<T>(T);
+            \\impl<T> Cell<T>{fn pack<U>(t:T,u:U)->(T,U){(t,u)}}
+            \\fn both()->(u8,bool){ Cell::<u8>::pack::<bool>(2,true) }
+            \\trait Build<T>{fn make(t:T)->Self;}
+            \\impl Build<u32> for Pair {fn make(t:u32)->Self{Pair{x:t,y:t}}}
+            \\fn qualified()->Pair{ <Pair as Build<u32>>::make(7) }
+            ;
         }
     };
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
@@ -110,10 +192,14 @@ test "rust.body expanded functions use item signatures" {
     var checked: usize = 0;
     for (db.definitions) |d| {
         if (q.kind(d) != .fn_) continue;
+        errdefer {
+            std.debug.print("body {s}\n", .{q.text(q.name(d))});
+            for (q.faults.items) |f| std.debug.print("{s}\n", .{f.reason});
+        }
         const b = try lower(a, &names, d, symbols);
         const result = try check(a, ts, &q, &b, .rust2024);
         try std.testing.expectEqual(0, result.faults.len);
         checked += 1;
     }
-    try std.testing.expectEqual(3, checked);
+    try std.testing.expectEqual(10, checked);
 }

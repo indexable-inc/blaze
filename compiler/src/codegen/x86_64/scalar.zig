@@ -86,7 +86,7 @@ pub fn parameters(c: anytype, regs: []const u5, shadow: u32) !void {
     };
 }
 
-pub fn arguments(c: anytype, args: []const u32, regs: []const u5, shadow: u32, syscall: bool) !void {
+pub fn arguments(c: anytype, args: []const u32, regs: []const u5, shadow: u32, syscall: bool, variadic: bool) !void {
     if (syscall and args.len > regs.len) return error.TooManyCallArgs;
     var cursor = Cursor{ .regs = regs, .win = !syscall and shadow != 0, .stack = shadow };
     var moves: [6]common.Move = undefined;
@@ -106,10 +106,15 @@ pub fn arguments(c: anytype, args: []const u32, regs: []const u5, shadow: u32, s
             .xmm => |index| {
                 try c.read(v, .rax);
                 try toXmm(c, index, ty);
+                if (variadic and cursor.win) {
+                    moves[count] = .{ .dst = .{ .tag = .reg, .val = regs[index] }, .src = c.loc[v] };
+                    count += 1;
+                }
             },
         }
     }
     try c.parallel(moves[0..count]);
+    if (variadic and !cursor.win) try enc.movImm32(c.b, c.a, .rax, cursor.fp);
 }
 
 pub fn narrow(c: anytype) !void {
@@ -186,4 +191,23 @@ test "rust.code x86 mixed scalar arguments, word memory and SSE on both ABIs" {
         try std.testing.expect(std.mem.count(u8, code, &.{ 0x66, 0x0f, 0x7e, second }) > 0);
         try std.testing.expect(std.mem.count(u8, c.functionBytes(call_id), &.{ 0x66, 0x0f, 0x6e, second }) > 0);
     }
+}
+
+// XMM transfers use RAX. Produce the integer component last and
+// consume it first so mixed results survive the transfer.
+pub fn returnPair(c: anytype, ty: ssa.IrType, base: u32) !void {
+    const first = base + @as(u32, if (ty == .pair_if) 8 else 0);
+    try enc.loadRsp64(c.b, c.a, .rax, @intCast(first));
+    try toXmm(c, 0, .f64);
+    const second = base + @as(u32, if (ty == .pair_if) 0 else 8);
+    try enc.loadRsp64(c.b, c.a, .rax, @intCast(second));
+    if (ty == .pair_ff) try toXmm(c, 1, .f64);
+}
+pub fn receivePair(c: anytype, ty: ssa.IrType, base: u32) !void {
+    if (ty == .pair_ff) try fromXmm(c, 1, .f64);
+    const second = base + @as(u32, if (ty == .pair_if) 0 else 8);
+    try enc.storeRsp64(c.b, c.a, .rax, @intCast(second));
+    try fromXmm(c, 0, .f64);
+    const first = base + @as(u32, if (ty == .pair_if) 8 else 0);
+    try enc.storeRsp64(c.b, c.a, .rax, @intCast(first));
 }
