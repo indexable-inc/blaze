@@ -68,7 +68,7 @@ test "SWAR byteEqMask64 and shrn4 preserve independent little-endian lanes" {
         try testing.expectEqual(1, std.mem.countScalar(ssa.Op, ops, .shl));
     }
     try opt.validateModule(a, &mod);
-    var compiled = try aarch64.compileModule(a, &mod, .native);
+    var compiled = try aarch64.compileModule(a, &mod, .native, .native());
     defer compiled.deinit(a);
     try @import("fixture.zig").requireArmJit();
     var arena = try jit.JitArena.load(a, &compiled);
@@ -108,7 +108,7 @@ test "MAP_JIT native signed and unsigned compare branches and CBZ fall through o
             try b.ret(try b.constU64(result));
         }
         const id = try mod.addFunction(a, try b.finish());
-        var compiled = try aarch64.compileModule(a, &mod, .native);
+        var compiled = try aarch64.compileModule(a, &mod, .native, .native());
         defer compiled.deinit(a);
         const words = compiled.words.items;
         var branches: usize = 0;
@@ -152,7 +152,7 @@ test "MAP_JIT native CMP feeds CSEL and CSETM directly and STR uses XZR" {
     try b.store64(p, try b.select(.u64, try b.cmp(.cmp_lt, x, y), x, y), 8);
     try b.ret(try b.select(.u64, try b.cmp(.cmp_ult, x, y), ones, zero));
     const id = try mod.addFunction(a, try b.finish());
-    var compiled = try aarch64.compileModule(a, &mod, .native);
+    var compiled = try aarch64.compileModule(a, &mod, .native, .native());
     defer compiled.deinit(a);
     const words = compiled.words.items;
     var seen: u3 = 0;
@@ -192,7 +192,7 @@ test "MAP_JIT native scaled register and unaligned immediate addressing exchange
     try b.store64(base, old, 3);
     try b.ret(old);
     const id = try mod.addFunction(a, try b.finish());
-    var compiled = try aarch64.compileModule(a, &mod, .native);
+    var compiled = try aarch64.compileModule(a, &mod, .native, .native());
     defer compiled.deinit(a);
     var seen: u4 = 0;
     for (compiled.words.items) |w| {
