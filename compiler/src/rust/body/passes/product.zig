@@ -24,6 +24,7 @@ pub const Product = struct {
     cols: std.ArrayList(Column) = .empty,
     code: std.ArrayList(Op) = .empty,
     scratch: Matrix,
+    arm: usize = 0,
     scanning: bool = true,
     revisit: bool = false,
     expansions: u32 = 0,
@@ -102,9 +103,9 @@ pub const Product = struct {
                 try z.code.append(z.a, .yes);
                 try z.children(q, col, 0, z.b.list(r), z.ts.items(z.ts.get(t).tuple.elems).len, null, depth);
             },
-            .path, .tuple_struct, .struct_ => {
+            .path, .tuple_struct, .struct_ => if (z.t.pat_resolution[i] != .variant) return z.scalar(q, p, col, t, depth) else {
                 const v = z.t.pat_resolution[i].variant;
-                const all = (try bounds(z.ts, z.b, q, t)) orelse return error.PatternDomain;
+                const all = try bounds(z.ts, z.b, q, t);
                 try z.testField(col, all, .{ .lo = v, .end = @as(i130, v) + 1 });
                 if (z.scanning and !z.hollow and z.ts.tag(t) == .adt) z.hollow = try patterns.hides(z.ts, q, z.b.owner, t);
                 if (n == .tuple_struct) {
@@ -117,17 +118,19 @@ pub const Product = struct {
                 };
             },
             .slice => |r| try z.sequence(q, col, t, z.b.list(r), depth),
-            .value, .range => {
-                const m = &z.scratch;
-                m.bounds = try bounds(z.ts, z.b, q, t);
-                m.pieces.clearRetainingCapacity();
-                m.cuts.clearRetainingCapacity();
-                try flat(m, z.ts, z.t, p, 0, depth);
-                if (m.pieces.items.len != 1) return error.PatternDomain;
-                try z.testField(col, m.bounds.?, m.pieces.items[0].span);
-            },
+            .value, .range => try z.scalar(q, p, col, t, depth),
             .deref, .box, .guard, .err => return error.PatternConstructor,
         }
+    }
+
+    fn scalar(z: *Product, q: anytype, p: hir.Pat, col: u32, t: ty.Ty, depth: u32) !void {
+        const m = &z.scratch;
+        m.bounds = try bounds(z.ts, z.b, q, t);
+        m.pieces.clearRetainingCapacity();
+        m.cuts.clearRetainingCapacity();
+        try flat(m, z.ts, z.t, p, z.arm, depth);
+        if (m.pieces.items.len == 0) return z.code.append(z.a, .no);
+        try z.testField(col, m.bounds, m.pieces.items[0].span);
     }
 
     fn sequence(z: *Product, q: anytype, col: u32, t: ty.Ty, ps: []const hir.Pat, depth: u32) anyerror!void {
@@ -140,7 +143,7 @@ pub const Product = struct {
         const minimum = ps.len - @intFromBool(!fixed);
         const array = z.ts.tag(t) == .array;
         const len = if (array) z.ts.get(z.ts.get(t).array.len).ct_int.w0 else minimum;
-        const all = (try bounds(z.ts, z.b, q, t)).?;
+        const all = try bounds(z.ts, z.b, q, t);
         if (array) try z.code.append(z.a, .yes) else try z.testField(col, all, .{ .lo = minimum, .end = if (fixed) minimum + 1 else all.end });
         for (ps, 0..) |child, j| {
             if (j == rest or try patterns.irrefutable(z.b, child, depth + 1)) continue;
@@ -205,8 +208,7 @@ pub const Product = struct {
     pub fn solve(z: *Product, q: anytype, arms: []const hir.Arm, useful: []bool) !bool {
         defer z.fields.deinit(z.a);
         defer z.code.deinit(z.a);
-        defer z.scratch.pieces.deinit(z.a);
-        defer z.scratch.cuts.deinit(z.a);
+        defer z.scratch.deinit();
         defer {
             for (z.cols.items) |*c| c.cuts.deinit(z.a);
             z.cols.deinit(z.a);
@@ -214,7 +216,8 @@ pub const Product = struct {
         const ends = try z.a.alloc(usize, arms.len);
         defer z.a.free(ends);
         try z.cols.append(z.a, .{});
-        for (arms, ends) |arm, *end| {
+        for (arms, ends, 0..) |arm, *end, i| {
+            z.arm = i;
             try z.compile(q, arm.pat, 0, 0);
             end.* = z.code.items.len;
         }
@@ -225,7 +228,8 @@ pub const Product = struct {
             z.scanning = false;
             z.code.clearRetainingCapacity();
             for (z.cols.items) |*c| c.cuts.clearRetainingCapacity();
-            for (arms, ends) |arm, *end| {
+            for (arms, ends, 0..) |arm, *end, i| {
+                z.arm = i;
                 try z.compile(q, arm.pat, 0, 0);
                 end.* = z.code.items.len;
             }
@@ -245,6 +249,7 @@ pub const Product = struct {
         }
         if (cells *| z.code.items.len > 2_000_000) return error.PatternProductLimit;
         @memset(useful, false);
+        for (z.scratch.opaque_.items) |i| useful[i] = true;
         var complete = true;
         for (0..cells) |_| {
             var start: usize = 0;
@@ -295,7 +300,7 @@ test "rust.body coverage partitions scalar endpoints and nested enum payloads" {
             .{ .or_ = .{ .len = 2 } },
             .{ .tuple_struct = .{ .path = &path, .elems = .{ .len = 1 } } },
             .{ .tuple_struct = .{ .path = &path, .elems = .{ .start = 1, .len = 1 } } },
-            .{ .path = &path },
+            .{ .path = .{ .path = &path, .value = .none } },
         },
         .expr_origins = &.{},
         .pat_origins = &.{},

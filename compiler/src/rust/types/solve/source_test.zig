@@ -71,7 +71,7 @@ fn run(comptime what: enum { body, coherence }, in: In, source: []const u8) !(if
         if (q.kind(d) == .assoc_fn) break d;
     } else return error.MissingMethod;
     const body = try rust.body.lower(a, &names, owner, symbols);
-    const out = try rust.body.check(a, ts, &q, &body, edition);
+    const out = try rust.body.check(a, ts, &q, &body, in.edition);
     const accepted = out.faults.len == 0 and out.outlives.len != 0 and blk: {
         const tys = ts.items(ts.get((try q.signature(body.owner)).sig).sig.tys);
         const output = try rust.types.fold.erase(ts, tys[tys.len - 1].term());

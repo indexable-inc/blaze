@@ -227,7 +227,7 @@ pub const Covered = struct {
         var p = pat;
         const i = for (0..256) |_| switch (c.b.pats[@backingInt(p)]) {
             .bind => |b| p = b.sub.unwrap() orelse return,
-            .path => break @backingInt(p),
+            .path => if (c.pat_resolution[@backingInt(p)] == .variant) break @backingInt(p) else return,
             .tuple_struct => |x| {
                 for (c.b.list(x.elems)) |e| if (!total(c, e)) return;
                 break @backingInt(p);
