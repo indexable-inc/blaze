@@ -133,8 +133,8 @@ pub const on = @import("builtin").is_test or @import("builtin").mode == .debug;
 pub fn report(f: *const ssa.Function, in: Input, fault: Fault) void {
     std.debug.print("register allocation check: {f}\n", .{fault});
     if (fault.inst >= f.insts.len) return;
-    const from = fault.inst -| 3;
-    for (from..@min(from + 8, f.insts.len)) |i| {
+    const from = fault.inst -| 12;
+    for (from..@min(from + 24, f.insts.len)) |i| {
         const x = f.insts.get(i);
         std.debug.print("  %{d} {t} {t} {d} {d} {d} home {t} {d}\n", .{ i, x.op, x.ty, @as(i64, @as(i32, @bitCast(x.lhs))), @as(i64, @as(i32, @bitCast(x.rhs))), @as(i64, @as(i32, @bitCast(x.aux))), in.locs[i].tag, in.locs[i].val });
     }
@@ -155,7 +155,7 @@ pub const Cell = packed struct(u64) {
 };
 const FROM_CALL: u28 = 1 << 27;
 
-const Need = struct { block: u32, loc: u32, next: u32 };
+const Need = struct { block: u32, loc: u32, next: u32, inst: u32, pos: u32 };
 const Slot = struct { loc: u32, cell: Cell };
 const Exit = struct { block: u32, target: u32, mask: u64, cells: u32, body: [2]u32, edge: [2]u32 };
 const Regs = [65]Cell;
@@ -356,7 +356,7 @@ pub fn For(comptime Isa: type) type {
 
         fn need(c: *Self, block: u32, loc: u32, want: Cell) Error!void {
             const key = c.keyOf(want);
-            try c.needs.append(c.a, .{ .block = block, .loc = loc, .next = c.heads[key] });
+            try c.needs.append(c.a, .{ .block = block, .loc = loc, .next = c.heads[key], .inst = c.first, .pos = c.pos });
             c.heads[key] = @intCast(c.needs.items.len - 1);
         }
 
@@ -444,8 +444,12 @@ pub fn For(comptime Isa: type) type {
             return deps;
         }
 
+        /// Equal constants are one operand: no code can tell them apart.
         fn leaf(c: *const Self, v: u32) ?u28 {
-            for (c.ids[0..c.n], 0..) |x, k| if (x == v) return @as(u28, 1) << @intCast(k);
+            const literal = c.ops[v] == .const_u64;
+            for (c.ids[0..c.n], 0..) |x, k| {
+                if (x == v or (literal and c.ops[x] == .const_u64 and c.in.f.constValueAt(x) == c.in.f.constValueAt(v))) return @as(u28, 1) << @intCast(k);
+            }
             return null;
         }
 
@@ -1127,7 +1131,7 @@ pub fn For(comptime Isa: type) type {
             const end_op = c.ops[last - 1];
             if (end_op == .jump or end_op == .branch) try c.closeBody();
             if (extra != NONE or op == .memchr or (op.operands() != .arguments and op.isSideEffecting() and !op.isTerminator() and op.producesValue())) try c.findLoops(until);
-            const atomic = c.n_stores != 0 and op != .atomic_store and op.producesValue();
+            const atomic = c.n_stores != 0 and op.isSideEffecting() and op.producesValue();
             var fixed: ?[3]u8 = if (op == .memchr) c.in.abi.memchr else if (atomic) c.in.abi.atomic else null;
             switch (op) {
                 .fn_ptr => try c.patched("fn_ptr", c.aux[first]),
@@ -1329,8 +1333,9 @@ pub fn For(comptime Isa: type) type {
                         where[b] = loc;
                     }
                     const blk = c.in.f.blocks.items[b];
-                    c.pos = c.in.starts[b];
-                    c.first = blk.inst_start;
+                    // Blame the last reader; the location is where the walk failed.
+                    c.pos = c.needs.items[head].pos;
+                    c.first = c.needs.items[head].inst;
                     if (want.tag == .id and c.ops[want.val] != .param and want.val >= blk.inst_start and want.val < blk.inst_end) {
                         // Every edge into the block already proved its phis.
                         if (c.ops[want.val] == .phi and c.home(want.val) == loc) continue;
