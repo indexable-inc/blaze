@@ -40,9 +40,9 @@ pub fn elaborate(a: A, ts: ty.Types, q: anytype, b: *const g.Body, facts: Facts)
     var out = b.*;
     out.phase = if (suspended) .checked else .lowered;
     out.annotations = &.{};
-    if (!drops and !rewrite) return out;
-
     var s = Pass(@TypeOf(q)){ .a = a, .ts = ts, .solver = if (@TypeOf(q) == @TypeOf(null)) {} else .{ .q = q }, .b = b, .facts = facts };
+    if (!drops and !rewrite) return s.audited(out);
+
     try s.blocks.resize(a, b.blocks.len);
     try s.stmts.ensureTotalCapacity(a, b.statements.len);
     try s.origins.ensureTotalCapacity(a, b.statements.len);
@@ -65,11 +65,7 @@ pub fn elaborate(a: A, ts: ty.Types, q: anytype, b: *const g.Body, facts: Facts)
     out.statements = s.stmts.items;
     out.statement_origins = s.origins.items;
     out.blocks = s.blocks.items;
-    const contextual = for (s.nodes.items) |node| {
-        if (node.whole) break true;
-    } else false;
-    if (@import("builtin").is_test and drops and !contextual) try @import("audit.zig").run(&s, &out, b.locals.len);
-    return out;
+    return s.audited(out);
 }
 
 const Node = struct {
@@ -145,6 +141,18 @@ fn Pass(comptime Q: type) type {
 
         const S = @This();
         const Solver = types.solve.Solver(Q);
+
+        /// Tests check every body here, also one that ends nothing.
+        fn audited(s: *S, out: g.Body) !g.Body {
+            if (!@import("builtin").is_test) return out;
+            const audit = @import("audit.zig");
+            for (s.nodes.items) |node| if (node.whole) {
+                audit.skip(.drop_with);
+                return out;
+            };
+            try audit.run(s, &out, s.b.locals.len);
+            return out;
+        }
 
         // The nodes.
 

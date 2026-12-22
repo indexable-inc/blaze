@@ -24,6 +24,8 @@ pub fn main(init: std.process.Init) !u8 {
 }
 
 var errors_logged: usize = 0;
+/// What a checker under test asks once the test is over. An error fails the test.
+pub var after: std.atomic.Value(?*const fn () anyerror!void) = .init(null);
 
 fn log(comptime level: std.log.Level, comptime scope: @EnumLiteral(), comptime format: []const u8, args: anytype) void {
     if (level == .err) errors_logged += 1;
@@ -51,7 +53,11 @@ fn runOne(init: std.process.Init, index: usize) Verdict {
     testing.log_level = .warn;
     errors_logged = 0;
     var verdict: Verdict = .pass;
-    builtin.test_functions[index].func() catch |err| switch (err) {
+    var result = builtin.test_functions[index].func();
+    if (after.swap(null, .monotonic)) |check| check() catch |err| if (result) |_| {
+        result = err;
+    } else |_| {};
+    result catch |err| switch (err) {
         error.SkipZigTest => verdict = .skip,
         else => {
             verdict = .fail;
