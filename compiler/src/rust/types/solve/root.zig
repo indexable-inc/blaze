@@ -265,6 +265,14 @@ pub fn Solver(comptime Q: type) type {
             if (items.len == 0) return error.MissingSelf;
             const t = items[0].term();
             if (try bounds.search(s, g, t)) |r| return r;
+            // This sealed language trait is decided by the outer type, even
+            // for a reference containing unresolved inference variables.
+            if (kind == .is_trait and s.q.langOf(kind.is_trait.trait) == .arbitrary_int) {
+                return switch (ts.tag(t)) {
+                    .infer, .alias, .param, .placeholder => ambiguous,
+                    else => if ((ts.tag(t) == .arbitrary_int) == (kind.is_trait.polarity == .positive)) yes else no(g),
+                };
+            }
             if (ts.tag(t) == .infer and kind == .is_trait and s.q.langOf(kind.is_trait.trait) != null)
                 return (try builtin.evaluate(s, g)) orelse ambiguous;
             if (ts.flags(args).has_alias) {
