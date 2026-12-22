@@ -3,6 +3,7 @@
 //! holds and the facts of the conditions passed. A proved check disappears, so
 //! it costs nothing and has no panic; one not proved is a fault at its source.
 const std = @import("std");
+const IdMap = @import("../../map.zig").Map;
 const g = @import("../../flow/graph.zig");
 const ty = @import("../../types/ty.zig");
 const ids = @import("../../ids.zig");
@@ -29,7 +30,21 @@ const Node = struct {
     /// A call or a write through a pointer may change it.
     loose: bool,
 };
-const Step = struct { parent: u32, kind: enum { deref, field, downcast }, index: u32 = 0 };
+const Step = struct {
+    parent: u32,
+    kind: enum { deref, field, downcast },
+    index: u32 = 0,
+
+    const Context = struct {
+        pub fn hash(_: Context, s: Step) u64 {
+            const h = std.math.mulWide(u64, (@as(u64, s.parent) << 32 | s.index) ^ 0x9e37_79b9_7f4a_7c15, 0xe703_7ed1_a0b4_28db +% @as(u64, @backingInt(s.kind)) * 2);
+            return @as(u64, @truncate(h)) ^ @as(u64, @truncate(h >> 64));
+        }
+        pub fn eql(_: Context, x: Step, y: Step) bool {
+            return x.parent == y.parent and x.index == y.index and x.kind == y.kind;
+        }
+    };
+};
 const State = struct { cells: []Id, facts: terms.Facts };
 
 pub fn primRange(p: ty.Prim) ?struct { lo: i130, hi: i130 } {
@@ -54,7 +69,7 @@ fn Walk(comptime Q: type) type {
         b: *const g.Body,
         t: terms.Terms,
         nodes: std.ArrayList(Node) = .empty,
-        steps: std.AutoHashMapUnmanaged(Step, u32) = .empty,
+        steps: std.HashMapUnmanaged(Step, u32, Step.Context, std.hash_map.default_max_load_percentage) = .empty,
         fixed: []Id = &.{},
         loose: std.ArrayList(u32) = .empty,
         /// Type of the place in each column of the state.
@@ -67,7 +82,7 @@ fn Walk(comptime Q: type) type {
         point: u32 = 0,
         changed: bool = false,
         /// `tmp = &mut x` whose only use steps the range in `x`.
-        steppers: std.AutoHashMapUnmanaged(g.Local, u32) = .empty,
+        steppers: IdMap(g.Local, u32) = .empty,
         /// How each node hangs below its parent.
         labels: []Step = &.{},
 

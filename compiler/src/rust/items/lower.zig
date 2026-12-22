@@ -1,4 +1,5 @@
 const std = @import("std");
+const IdMap = @import("../map.zig").Map;
 const ids = @import("../ids.zig");
 const tree = @import("../syntax/tree.zig");
 const ty = @import("../types/ty.zig");
@@ -341,7 +342,7 @@ fn number(text: []const u8, expected: ty.Kind) error{ Overflow, InvalidCharacter
 }
 
 const Captures = struct {
-    names: std.AutoHashMapUnmanaged(ids.Symbol, void) = .empty,
+    names: IdMap(ids.Symbol, void) = .empty,
     precise: bool = false,
 
     fn visit(self: *Captures, q: anytype, d: Def, n: Index) Error!void {

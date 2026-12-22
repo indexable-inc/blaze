@@ -7,6 +7,7 @@
 //! The sets are too large where a local is reused, so a conflict here is no
 //! fault. `borrow.zig` then decides with exact origins, or names the gap.
 const std = @import("std");
+const IdMap = @import("../../map.zig").Map;
 const g = @import("../graph.zig");
 const ids = @import("../../ids.zig");
 const ty = @import("../../types/ty.zig");
@@ -52,7 +53,7 @@ fn Analysis(comptime Q: type) type {
         holds: []bool,
         blocks: []Block,
         steps: std.ArrayList(Step) = .empty,
-        paths: std.AutoHashMapUnmanaged(Key, u32) = .empty,
+        paths: IdMap(Key, u32) = .empty,
         loans: std.ArrayList(Loan) = .empty,
         origin: std.ArrayList(Node) = .empty,
         /// Set inclusions by source.

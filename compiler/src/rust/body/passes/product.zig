@@ -1,4 +1,5 @@
 const std = @import("std");
+const IdMap = @import("../../map.zig").Map;
 const hir = @import("../hir.zig");
 const typed = @import("../typed.zig");
 const ty = @import("../../types/ty.zig");
@@ -19,7 +20,7 @@ pub const Product = struct {
     ts: ty.Types,
     b: *const hir.Body,
     t: *const typed.Typed,
-    fields: std.AutoHashMapUnmanaged(Key, u32) = .empty,
+    fields: IdMap(Key, u32) = .empty,
     cols: std.ArrayList(Column) = .empty,
     code: std.ArrayList(Op) = .empty,
     scratch: Matrix,

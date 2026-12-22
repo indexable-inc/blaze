@@ -1,6 +1,7 @@
 //! Instance identity is the interned function item type. Queue order is SSA
 //! function order, so recursive edges need no fixups.
 const std = @import("std");
+const IdMap = @import("../map.zig").Map;
 const rust = @import("../mod.zig");
 const ssa = @import("../../ir/ssa/mod.zig");
 const work = @import("../../fast/work_pool.zig");
@@ -88,14 +89,14 @@ const Queue = struct {
     closures: adapters.Family = .{},
     /// Null while the body is being checked. A constant inside it re-enters
     /// `graph` and may grow this map, so a finished body has its own address.
-    checked: std.AutoHashMapUnmanaged(Def, ?*const Checked) = .empty,
+    checked: IdMap(Def, ?*const Checked) = .empty,
     pool: rust.code.constants.Pool,
     solve_cache: rust.types.solve.Cache = .{},
     records: rust.code.records_api.Table = .empty,
     layout: rust.layout.Cache(*DB.Worker),
 
     program: ?*Program = null,
-    evaluating: std.AutoHashMapUnmanaged(Item, void) = .empty,
+    evaluating: IdMap(Item, void) = .empty,
 
     // The evaluator needs a closed graph. Constant-only callees do not take
     // runtime ids, and nested evaluations must not see half-built graphs.

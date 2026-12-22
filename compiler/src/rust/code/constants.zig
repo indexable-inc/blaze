@@ -1,6 +1,7 @@
 //! Bind relocatable addresses once per module. Offsets survive growth of
 //! the rodata column and both native back ends already relocate str_ptr.
 const std = @import("std");
+const IdMap = @import("../map.zig").Map;
 const ids = @import("../ids.zig");
 const ty = @import("../types/ty.zig");
 const g = @import("../flow/graph.zig");
@@ -20,12 +21,12 @@ const Scalar = struct { t: ty.Ty, bits: u128 };
 const ThreadLocal = struct { resolver: ssa.FnId, t: ty.Ty, initial: u128 };
 
 pub const Pool = struct {
-    threads: std.AutoHashMapUnmanaged(ids.Def, ThreadLocal) = .empty,
+    threads: IdMap(ids.Def, ThreadLocal) = .empty,
     module: *ssa.Module,
     allocator: A,
-    statics: std.AutoHashMapUnmanaged(ids.Def, Data) = .empty,
-    literals: std.AutoHashMapUnmanaged(Literal, Data) = .empty,
-    items: std.AutoHashMapUnmanaged(Item, Scalar) = .empty,
+    statics: IdMap(ids.Def, Data) = .empty,
+    literals: IdMap(Literal, Data) = .empty,
+    items: IdMap(Item, Scalar) = .empty,
 
     pub fn deinit(pool: *Pool) void {
         pool.threads.deinit(pool.allocator);
@@ -135,10 +136,10 @@ pub fn threadAddress(c: *lower.Context, t: ty.Ty, def: ids.Def) !ssa.ValueId {
 }
 
 pub const Loaded = struct {
-    threads: std.AutoHashMapUnmanaged(ids.Def, memory.Pointer) = .empty,
+    threads: IdMap(ids.Def, memory.Pointer) = .empty,
 
     pool: ?*const Pool,
-    pointers: std.AutoHashMapUnmanaged(u64, memory.Pointer) = .empty,
+    pointers: IdMap(u64, memory.Pointer) = .empty,
 
     pub fn threadAddressEval(state: *Loaded, frame: *eval.Frame, dst: eval.Slot, def: ids.Def) !void {
         const info = try threadInfo(state.pool, frame.ts, dst.t, def);

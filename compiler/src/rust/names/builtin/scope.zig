@@ -1,6 +1,7 @@
 //! An imported macro may emit textual declarations after its caller's module
 //! has closed. Order them by invocation site, never by expansion completion.
 const std = @import("std");
+const IdMap = @import("../../map.zig").Map;
 const ids = @import("../../ids.zig");
 const tt = @import("../tt.zig");
 const Crate = @import("../crate.zig").Crate;
@@ -9,7 +10,7 @@ const Snapshot = Crate.Snapshot;
 const Key = struct { scope: Def, name: ids.Symbol };
 
 pub const Emitted = struct {
-    names: std.AutoHashMapUnmanaged(Key, std.ArrayList(Def)) = .empty,
+    names: IdMap(Key, std.ArrayList(Def)) = .empty,
 
     fn earlier(c: *const Crate, left: Snapshot, right: Snapshot) bool {
         var a = left;

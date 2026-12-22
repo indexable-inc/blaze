@@ -1,5 +1,6 @@
 //! Local terms allocated after a snapshot cannot escape a rollback.
 const std = @import("std");
+const IdMap = @import("../map.zig").Map;
 const ty = @import("ty.zig");
 const fold = @import("fold.zig");
 const Term = ty.Term;
@@ -21,7 +22,7 @@ pub const Table = struct {
     obligations: std.ArrayList(@import("relate.zig").Deferred) = .empty,
     bounds: @import("solve/bounds.zig").Cache = .{},
     owed: std.ArrayList(@import("outlives.zig").Owed) = .empty,
-    closures: std.AutoHashMapUnmanaged(@import("../ids.zig").Def, @import("../items/query.zig").Callable) = .empty,
+    closures: IdMap(@import("../ids.zig").Def, @import("../items/query.zig").Callable) = .empty,
     /// The terms compared here lost their regions, as in a body. A declared
     /// `'static` then compares as erased, and whoever relies on it owes it.
     erased: bool = false,
@@ -224,7 +225,7 @@ const Walk = struct {
     keys: [8]Term = undefined,
     values: [8]Term = undefined,
     used: usize = 0,
-    memo: std.AutoHashMapUnmanaged(Term, Term) = .empty,
+    memo: IdMap(Term, Term) = .empty,
 
     pub fn visit(self: *Walk, t: Term) Error!Term {
         const tab = self.table;

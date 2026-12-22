@@ -1,5 +1,6 @@
 //! One immutable item database and interner per cache. Storage lives in the caller's arena.
 const std = @import("std");
+const IdMap = @import("../map.zig").Map;
 const ty = @import("../types/ty.zig");
 const Def = @import("../ids.zig").Def;
 const items_api = @import("../items/query.zig");
@@ -37,9 +38,9 @@ pub fn Cache(comptime Q: type) type {
         arena: std.mem.Allocator,
         types: ty.Types,
         items: Q,
-        answers: std.AutoHashMapUnmanaged(ty.Ty, ?Layout) = .empty,
-        tails: std.AutoHashMapUnmanaged(ty.Ty, ?Metadata) = .empty,
-        substitutions: std.AutoHashMapUnmanaged(Sub, ty.Term) = .empty,
+        answers: IdMap(ty.Ty, ?Layout) = .empty,
+        tails: IdMap(ty.Ty, ?Metadata) = .empty,
+        substitutions: IdMap(Sub, ty.Term) = .empty,
         depth: u32 = 0,
         /// Evaluates the constants, aliases and witnesses left in a field's type.
         normalizer: ?Normalizer = null,

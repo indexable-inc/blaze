@@ -1,5 +1,6 @@
 //! Code generation queries. Arguments are interned, including the method's own suffix.
 const std = @import("std");
+const IdMap = @import("../map.zig").Map;
 const ids = @import("../ids.zig");
 const query = @import("../items/query.zig");
 const defs = @import("../names/defs.zig");
@@ -81,7 +82,7 @@ pub fn vtable(s: anytype, object: Term) ![]Slot {
 const Builder = struct {
     a: A,
     slots: std.ArrayList(Slot) = .empty,
-    visited: std.AutoHashMapUnmanaged(Instance, bool) = .empty,
+    visited: IdMap(Instance, bool) = .empty,
 
     fn segment(b: *Builder, s: anytype, tr: Instance, vptr: bool, depth: usize) anyerror!void {
         if (depth >= 128) return error.VtableOverflow;
@@ -137,12 +138,12 @@ const Builder = struct {
 };
 
 pub fn needsDrop(s: anytype, t: Term) !bool {
-    var seen: std.AutoHashMapUnmanaged(Term, bool) = .empty;
+    var seen: IdMap(Term, bool) = .empty;
     defer seen.deinit(s.table.a);
     return dropInner(s, t, &seen, 0);
 }
 
-fn dropInner(s: anytype, t: Term, seen: *std.AutoHashMapUnmanaged(Term, bool), depth: usize) anyerror!bool {
+fn dropInner(s: anytype, t: Term, seen: *IdMap(Term, bool), depth: usize) anyerror!bool {
     if (depth >= 128) return error.DropOverflow;
     const ts = s.ts;
     switch (ts.get(t)) {

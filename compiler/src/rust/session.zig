@@ -119,6 +119,8 @@ pub const Session = struct {
     }
 
     pub fn queries(s: *Session, lanes: u32) !Database {
+        // The front of the plan is built. A crate added later fills a new lane.
+        s.lane.release();
         const counts = try s.a.alloc(usize, s.crates.items.len);
         for (s.crates.items, counts) |c, *count| {
             count.* = c.rows.len;

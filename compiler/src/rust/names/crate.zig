@@ -53,7 +53,7 @@ pub const Options = struct {
     lane: ?*Lane = null,
 };
 const Item = struct { name: Symbol, def: Def };
-const Map = std.AutoHashMapUnmanaged;
+const Map = @import("../map.zig").Map;
 const List = std.ArrayList;
 const Slice = struct { start: usize = 0, len: usize = 0 };
 const Key = struct { owner: Def, name: Symbol };
@@ -90,7 +90,8 @@ pub const Crate = struct {
     edges: []Def = &.{},
     ranges: []Slice = &.{},
     traits: Map(Def, []const Def) = .empty,
-    foreign: Map(ids.Crate, *const Crate) = .empty,
+    /// By crate number: the crates whose definitions this one can name.
+    foreign: List(?*const Crate) = .empty,
     matchers: Map(Arm, @import("match.zig").Matcher) = .empty,
     emitted: @import("builtin/scope.zig").Emitted = .{},
     current: Snapshot = .{},
@@ -106,13 +107,17 @@ pub const Crate = struct {
     const Change = struct { revision: usize, def: ?Def };
     fn borrow(c: *Crate, other: *const Crate) !void {
         if (other.symbols != c.symbols or other.options.id == c.options.id) return error.InvalidDependency;
-        if (c.foreign.get(other.options.id)) |prev| {
+        const id = @backingInt(other.options.id);
+        if (id < c.foreign.items.len) if (c.foreign.items[id]) |prev| {
             if (prev != other) return error.InvalidDependency;
             return;
-        }
-        try c.foreign.put(c.a, other.options.id, other);
-        var it = other.foreign.iterator();
-        while (it.next()) |e| try c.foreign.put(c.a, e.key_ptr.*, e.value_ptr.*);
+        };
+        const len = @max(id + 1, c.foreign.items.len, other.foreign.items.len);
+        try c.foreign.appendNTimes(c.a, null, len - c.foreign.items.len);
+        c.foreign.items[id] = other;
+        for (other.foreign.items, 0..) |x, i| if (x) |crate| {
+            c.foreign.items[i] = crate;
+        };
         try c.table.borrow(&other.table);
     }
 
@@ -172,9 +177,10 @@ pub const Crate = struct {
         }
     }
     pub fn home(c: *const Crate, d: Def) *const Crate {
-        return if (d.owner() == c.options.id) c else c.foreign.get(d.owner()).?;
+        return if (d.owner() == c.options.id) c else c.foreign.items[d.crate].?;
     }
-    pub fn row(c: *const Crate, d: Def) defs.Row {
+    /// Inline, so that a caller which wants one column loads one column.
+    pub inline fn row(c: *const Crate, d: Def) defs.Row {
         return c.home(d).rows.get(d.index);
     }
     pub fn children(c: *const Crate, d: Def) []const Def {

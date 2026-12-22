@@ -1,5 +1,6 @@
 const abi = @import("../code/abi.zig");
 const std = @import("std");
+const IdMap = @import("../map.zig").Map;
 const rust = @import("../mod.zig");
 const T = rust.ty.Term;
 const Worker = rust.session.Database.Worker;
@@ -9,11 +10,11 @@ const Symbol = struct { name: rust.ids.Symbol, internal: bool };
 
 pub const Dispatch = struct {
     vtables: @import("../code/virtual.zig").Registry = .{},
-    resolved: std.AutoHashMapUnmanaged(T, T) = .empty,
+    resolved: IdMap(T, T) = .empty,
 
     intrinsics: @import("../code/intrinsics.zig").Table = .empty,
-    rules: std.AutoHashMapUnmanaged(Def, ?intrinsics.Rule) = .empty,
-    providers: std.AutoHashMapUnmanaged(Symbol, Def) = .empty,
+    rules: IdMap(Def, ?intrinsics.Rule) = .empty,
+    providers: IdMap(Symbol, Def) = .empty,
     indexed: bool = false,
 
     fn internal(self: *Dispatch, queue: anytype, key: T) anyerror!T {
@@ -259,14 +260,14 @@ const g = rust.graph;
 const Child = struct { body: g.Body, signature: T };
 
 pub const Family = struct {
-    items: std.AutoHashMapUnmanaged(T, Child) = .empty,
-    positions: std.AutoHashMapUnmanaged(T, []const u32) = .empty,
-    envs: std.AutoHashMapUnmanaged(T, T) = .empty,
+    items: IdMap(T, Child) = .empty,
+    positions: IdMap(T, []const u32) = .empty,
+    envs: IdMap(T, T) = .empty,
 
     pub fn add(self: *Family, queue: anytype, typed: *const rust.typed.Typed, children: []const g.Body) !void {
         const ts = queue.ts;
         const a = queue.a;
-        var captures: std.AutoHashMapUnmanaged(rust.ids.Def, []const rust.typed.Capture) = .empty;
+        var captures: IdMap(rust.ids.Def, []const rust.typed.Capture) = .empty;
         defer captures.deinit(a);
         for (typed.closures) |info| try captures.put(a, info.def, info.captures);
         for (children) |child| {
@@ -399,7 +400,7 @@ const Def = rust.ids.Def;
 const Item = @FieldType(@FieldType(g.Constant, "value"), "item");
 
 pub const Promotions = struct {
-    ids: std.AutoHashMapUnmanaged(Item, Def) = .empty,
+    ids: IdMap(Item, Def) = .empty,
 
     pub fn put(self: *Promotions, q: anytype, body: g.Body, ref: T, item: Item, args: T) anyerror!Def {
         var key = item;

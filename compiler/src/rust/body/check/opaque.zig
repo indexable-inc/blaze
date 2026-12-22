@@ -1,6 +1,7 @@
 //! Reveal return-position opaques only inside their defining body. Instantiating
 //! an item at a call site must preserve its nominal alias.
 const std = @import("std");
+const IdMap = @import("../../map.zig").Map;
 const ty = @import("../../types/ty.zig");
 const fold = @import("../../types/fold.zig");
 const T = ty.Term;
@@ -42,7 +43,7 @@ fn Reveal(comptime C: type) type {
         const Self = @This();
         c: C,
         reveal: bool = true,
-        cache: std.AutoHashMapUnmanaged(T, T) = .empty,
+        cache: IdMap(T, T) = .empty,
         depth: u32 = 0,
 
         pub fn visit(w: *Self, t: T) anyerror!T {

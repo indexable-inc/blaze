@@ -1,6 +1,7 @@
 //! A destructor gets the intact value. Its fields follow it in declaration
 //! order, including when a destructor panics. A second panic terminates.
 const std = @import("std");
+const IdMap = @import("../../map.zig").Map;
 const g = @import("../graph.zig");
 const ty = @import("../../types/ty.zig");
 const types = @import("../../types/mod.zig");
@@ -41,7 +42,7 @@ const Plan = struct {
 const Glue = struct {
     a: A,
     ts: ty.Types,
-    plans: std.AutoHashMapUnmanaged(ty.Ty, ?Plan) = .empty,
+    plans: IdMap(ty.Ty, ?Plan) = .empty,
     fields: std.ArrayList(Field) = .empty,
     targets: std.ArrayList(g.Target) = .empty,
     locals: std.ArrayList(g.LocalInfo) = .empty,

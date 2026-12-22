@@ -1,6 +1,7 @@
 //! A builtin expression owns the HIR input. Resolve operands in a separate
 //! tuple so consumers cannot mistake their types for the expression result.
 const std = @import("std");
+const IdMap = @import("../../map.zig").Map;
 const tt = @import("../tt.zig");
 const ids = @import("../../ids.zig");
 const Crate = @import("../crate.zig").Crate;
@@ -14,17 +15,17 @@ const Input = union(enum) { format: format.Input, assembly: assembly.Input };
 pub const Included = struct { file: Str, source: Str };
 const Diagnostic = struct { owner: ids.Crate, name: ids.Symbol };
 pub const State = struct {
-    legacy: std.AutoHashMapUnmanaged(Diagnostic, ids.Def) = .empty,
+    legacy: IdMap(Diagnostic, ids.Def) = .empty,
     attributes: @import("attributes.zig").State = .{},
-    lines: std.AutoHashMapUnmanaged(ids.Buffer, []const u32) = .empty,
-    files: std.AutoHashMapUnmanaged(ids.Buffer, Included) = .empty,
+    lines: IdMap(ids.Buffer, []const u32) = .empty,
+    files: IdMap(ids.Buffer, Included) = .empty,
     diagnostics: @import("special.zig").Diagnostics = .{},
-    offsets: std.AutoHashMapUnmanaged(Place, Offset) = .empty,
+    offsets: IdMap(Place, Offset) = .empty,
     tests: std.ArrayList(struct { place: Place, kind: enum { unit, bench, case } }) = .empty,
-    helpers: std.AutoHashMapUnmanaged(ids.Crate, @import("derive.zig").Helpers) = .empty,
+    helpers: IdMap(ids.Crate, @import("derive.zig").Helpers) = .empty,
     checked: usize = 0,
-    discriminants: std.AutoHashMapUnmanaged(ids.Crate, ids.Def) = .empty,
-    inputs: std.AutoHashMapUnmanaged(ids.Span, Input) = .empty,
+    discriminants: IdMap(ids.Crate, ids.Def) = .empty,
+    inputs: IdMap(ids.Span, Input) = .empty,
 };
 
 const Builder = struct {

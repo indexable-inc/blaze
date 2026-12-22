@@ -1,5 +1,6 @@
 //! Lexical names are temporary. Only the places that introduce and use them survive.
 const std = @import("std");
+const IdMap = @import("../map.zig").Map;
 const ids = @import("../ids.zig");
 const tree = @import("../syntax/tree.zig");
 const d = @import("defs.zig");
@@ -45,7 +46,7 @@ const Walk = struct {
     owner: ids.Def,
     enclosing: ?ids.Def = null,
     at: Place,
-    heads: std.AutoHashMapUnmanaged(Key, usize) = .empty,
+    heads: IdMap(Key, usize) = .empty,
     stack: std.ArrayList(Entry) = .empty,
     regions: std.ArrayList(Region) = .empty,
     pending: std.ArrayList(Pending) = .empty,

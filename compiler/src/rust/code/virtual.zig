@@ -1,6 +1,7 @@
 //! The native module stores signed 32-bit displacements from method slots.
 //! The evaluator keeps vtable provenance separate from integer metadata.
 const std = @import("std");
+const IdMap = @import("../map.zig").Map;
 const ty = @import("../types/ty.zig");
 const g = @import("../flow/graph.zig");
 const lower = @import("lower.zig");
@@ -15,9 +16,9 @@ const Key = struct { source: ty.Ty, interface: ty.Ty };
 pub const Method = struct { interface: ty.Ty, index: u32, signature: ty.Sig };
 pub const Table = struct { offset: u32, entries: []const ty.Ty, key: Key };
 pub const Registry = struct {
-    methods: std.AutoHashMapUnmanaged(ty.Ty, Method) = .empty,
-    interfaces: std.AutoHashMapUnmanaged(ty.Ty, []const ty.Ty) = .empty,
-    tables: std.AutoHashMapUnmanaged(Key, Table) = .empty,
+    methods: IdMap(ty.Ty, Method) = .empty,
+    interfaces: IdMap(ty.Ty, []const ty.Ty) = .empty,
+    tables: IdMap(Key, Table) = .empty,
 
     pub fn deinit(self: *Registry, a: A) void {
         self.methods.deinit(a);
@@ -89,8 +90,8 @@ pub fn target(c: *lower.Context, m: Method, args: []const g.Operand) !ssa.ValueI
 
 pub const Loaded = struct {
     registry: ?*const Registry,
-    addresses: std.AutoHashMapUnmanaged(u32, mem.Pointer) = .empty,
-    tables: std.AutoHashMapUnmanaged(u32, Table) = .empty,
+    addresses: IdMap(u32, mem.Pointer) = .empty,
+    tables: IdMap(u32, Table) = .empty,
     pub fn deinit(self: *Loaded, a: A) void {
         self.addresses.deinit(a);
         self.tables.deinit(a);

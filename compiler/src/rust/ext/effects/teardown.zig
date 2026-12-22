@@ -3,6 +3,7 @@
 //! only the drops where the value can still be owed, so a value that ended
 //! by hand never counts as a use of its context.
 const std = @import("std");
+const IdMap = @import("../../map.zig").Map;
 const rust = @import("../../mod.zig");
 const g = rust.graph;
 const ty = rust.ty;
@@ -15,7 +16,7 @@ const Shapes = @import("../../flow/check/shapes.zig").Shapes;
 const Way = struct { callee: Ty, context: Ty, by: ?g.BorrowKind, deref: bool };
 const Key = struct { value: Ty, binding: Ty };
 /// Null when the same binding provides two contexts.
-pub const Ways = std.AutoHashMapUnmanaged(Key, ?Way);
+pub const Ways = IdMap(Key, ?Way);
 
 /// Each type with an impl meets each distinct binding type of the body once.
 pub fn collect(solver: anytype, behavior: anytype, held: anytype, bindings: []const Ty) !Ways {

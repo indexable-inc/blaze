@@ -1,6 +1,7 @@
 //! Track upvar uses during inference. A closure's owned locals are marked
 //! when their patterns are checked, before any use in the closure body.
 const std = @import("std");
+const IdMap = @import("../../map.zig").Map;
 const h = @import("../hir.zig");
 const t = @import("../typed.zig");
 const ids = @import("../../ids.zig");
@@ -21,11 +22,11 @@ const Use = struct {
 
 pub const State = struct {
     closures: std.ArrayList(t.Closure) = .empty,
-    index: std.AutoHashMapUnmanaged(ids.Def, usize) = .empty,
-    coroutines: std.AutoHashMapUnmanaged(ids.Def, @FieldType(@import("coroutine.zig").Frame, "kind")) = .empty,
+    index: IdMap(ids.Def, usize) = .empty,
+    coroutines: IdMap(ids.Def, @FieldType(@import("coroutine.zig").Frame, "kind")) = .empty,
     scope: ?*Scope = null,
-    mentioned: std.AutoHashMapUnmanaged(ids.Def, void) = .empty,
-    copy_status: std.AutoHashMapUnmanaged(ids.Def, enum { active, yes, no }) = .empty,
+    mentioned: IdMap(ids.Def, void) = .empty,
+    copy_status: IdMap(ids.Def, enum { active, yes, no }) = .empty,
 
     pub fn get(s: *State, d: ids.Def) !*t.Closure {
         return &s.closures.items[s.index.get(d) orelse return error.UnknownClosure];
@@ -33,14 +34,14 @@ pub const State = struct {
 };
 
 pub const Scope = struct {
-    patterns: std.AutoHashMapUnmanaged(E, h.Pat) = .empty,
-    locals: std.AutoHashMapUnmanaged(h.Local, void) = .empty,
+    patterns: IdMap(E, h.Pat) = .empty,
+    locals: IdMap(h.Local, void) = .empty,
     uses: std.ArrayList(Use) = .empty,
 
     outer: ?*Scope,
     chain: std.ArrayList(E) = .empty,
     start: usize,
-    borrows: std.AutoHashMapUnmanaged(E, ty.Mutability) = .empty,
+    borrows: IdMap(E, ty.Mutability) = .empty,
 
     fn adjustments(s: *Scope, c: anytype) !void {
         for (c.changes.items[s.start..]) |ch| switch (ch.adjustment.kind) {
@@ -412,7 +413,7 @@ const Prefix = struct { local: h.Local, parent: ?usize, field: ?u32 };
 const Place = struct { key: Prefix, ty: T, direct: bool = false, mode: Mode = .shared, shared_deref: ?usize = null };
 
 const Places = struct {
-    index: std.AutoHashMapUnmanaged(Prefix, usize) = .empty,
+    index: IdMap(Prefix, usize) = .empty,
     nodes: std.ArrayList(Place) = .empty,
 
     fn intern(p: *Places, a: std.mem.Allocator, key: Prefix, v: T) !usize {
