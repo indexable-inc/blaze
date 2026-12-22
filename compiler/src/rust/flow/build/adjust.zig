@@ -16,7 +16,12 @@ pub fn initial(s: anytype, e: h.Expr) anyerror!g.Place {
         .unary => |v| if (v.op == .deref) return s.rawPlace(e),
         else => {},
     }
-    const temp = try s.temp(s.t.expr_ty[i], s.h.expr_origins[i]);
+    const o = s.h.expr_origins[i];
+    const temp = if (s.facts.lasting.contains(e)) blk: {
+        const l = try s.local(s.t.expr_ty[i], true, .empty, o);
+        try s.emit(.{ .storage_live = l }, o);
+        break :blk g.Place.of(l);
+    } else try s.temp(s.t.expr_ty[i], o);
     try s.rawValue(e, temp);
     return temp;
 }

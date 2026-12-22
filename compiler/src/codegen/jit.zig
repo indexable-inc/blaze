@@ -324,13 +324,13 @@ pub const JitArena = struct {
         errdefer allocator.rawFree(globals, alignment, @returnAddress());
         @memcpy(globals[0..compiled.globals.len], compiled.globals);
         @memset(globals[compiled.globals.len..], 0);
-        if (@hasField(@TypeOf(compiled.*), "data_pointers")) for (compiled.data_pointers) |p| {
+        for (compiled.data_pointers) |p| {
             const address = switch (p.target) {
                 .image => |offset| @intFromPtr(mem.ptr) + offset,
                 .global => |offset| @intFromPtr(globals.ptr) + offset,
             };
             std.mem.writeInt(u64, globals[p.at..][0..8], address, .little);
-        };
+        }
 
         // Resolve before disabling write protection so lookup failures never leave JIT pages writable.
         const addresses = try allocator.alloc(usize, names.len);

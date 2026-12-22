@@ -37,7 +37,7 @@ test "rust.flow consuming capture and partial struct move use field drop flags" 
     const t = try rust.body.check(a, ts, &q, &h, .rust2024);
     var children: std.ArrayList(g.Body) = .empty;
     var cache: rust.flow.Cache = .{};
-    const result = try rust.flow.family(a, ts, &q, &cache, &h, &t, t.expr_ty[@backingInt(h.value)], .rust2024, true, &children);
+    const result = try rust.flow.family(a, ts, &q, &cache, &h, &t, t.expr_ty[@backingInt(h.value)], .rust2024, true, &children, .whole);
     try std.testing.expect(result == .body);
     try std.testing.expectEqual(1, children.items.len);
     // The closure hands its capture on. The caller ends the field nobody took, and the result where that panics.

@@ -12,6 +12,8 @@ const slices = @import("slices.zig");
 const floats = @import("floats.zig");
 const eval = @import("eval.zig");
 const memory = @import("memory.zig");
+const dispatch = @import("dispatch.zig");
+const virtual = @import("virtual.zig");
 const A = std.mem.Allocator;
 const Literal = @FieldType(@FieldType(g.Constant, "value"), "bytes");
 const Item = @FieldType(@FieldType(g.Constant, "value"), "item");
@@ -30,6 +32,10 @@ pub const Image = struct {
     home: ?Home = null,
     /// The program may write to it: a `static mut`, or one with interior mutability.
     writable: bool = false,
+    /// The function, as an item type, that this stands for. It has no bytes, and its home only says that `wanted` has had it.
+    function: ?ty.Ty = null,
+    /// The vtable that this stands for. The module has it already, so it has its home from the start and no bytes here.
+    vtable: ?virtual.View = null,
 
     pub const Link = struct { offset: u32, target: ImageId };
     /// Read-only data cannot hold an address, so an image with pointers is a global that `Pool.finish` completes.
@@ -72,6 +78,10 @@ pub const Pool = struct {
     /// The placed images that hold pointers.
     linked: std.ArrayList(ImageId) = .empty,
     locations: IdMap(Site, ImageId) = .empty,
+    functions: IdMap(ty.Ty, ImageId) = .empty,
+    vtables: IdMap(u32, ImageId) = .empty,
+    /// Functions that placed images point at and that need code. The instance queue empties it.
+    wanted: std.ArrayList(ty.Ty) = .empty,
 
     pub fn deinit(pool: *Pool) void {
         for (pool.images.items) |it| {
@@ -87,6 +97,9 @@ pub const Pool = struct {
         pool.locations.deinit(pool.allocator);
         pool.trees.deinit(pool.allocator);
         pool.linked.deinit(pool.allocator);
+        pool.functions.deinit(pool.allocator);
+        pool.vtables.deinit(pool.allocator);
+        pool.wanted.deinit(pool.allocator);
     }
     pub fn image(pool: *const Pool, id: ImageId) Image {
         return pool.images.items[@backingInt(id)];
@@ -106,9 +119,27 @@ pub const Pool = struct {
         try pool.images.append(pool.allocator, value);
         return @fromBackingInt(id);
     }
+    /// One image a function, so that equal pointers stay equal.
+    pub fn code(pool: *Pool, function: ty.Ty) !ImageId {
+        if (pool.functions.get(function)) |known| return known;
+        const id = try pool.add(.{ .bytes = &.{}, .alignment = 1, .function = function });
+        try pool.functions.put(pool.allocator, function, id);
+        return id;
+    }
+    fn vtable(pool: *Pool, view: virtual.View) !ImageId {
+        if (pool.vtables.get(view.offset())) |known| return known;
+        const id = try pool.add(.{ .bytes = &.{}, .alignment = 1, .vtable = view, .home = .{ .offset = view.offset() } });
+        try pool.vtables.put(pool.allocator, view.offset(), id);
+        return id;
+    }
     /// Give an image, and all it points at, an address in the module.
     pub fn place(pool: *Pool, id: ImageId, writable: bool) anyerror!void {
         const it = &pool.images.items[@backingInt(id)];
+        if (it.function) |function| {
+            if (it.home == null) try pool.wanted.append(pool.allocator, function);
+            it.home = .{ .offset = 0 };
+            return;
+        }
         if (it.home != null) return if (writable and !it.writable) error.GapSharedMutableImage;
         // The loader fills whole words.
         const alignment = if (it.pointers.len != 0) @max(it.alignment, 8) else it.alignment;
@@ -123,8 +154,9 @@ pub const Pool = struct {
         if (it.pointers.len != 0) try pool.linked.append(pool.allocator, id);
         for (it.pointers) |p| if (pool.image(p.target).home == null) try pool.place(p.target, writable);
     }
-    /// Hand the module the addresses that placed images hold. Everything has its home by now.
-    pub fn finish(pool: *Pool) !void {
+    /// Hand the module the addresses that placed images hold. Everything has its home, and every function its id, by now.
+    pub fn finish(pool: *Pool, instances: *const lower.calls.Instances) !void {
+        if (pool.wanted.items.len != 0) return error.UnplacedConstant;
         std.mem.sort(ImageId, pool.linked.items, pool.images.items, struct {
             fn less(images: []const Image, x: ImageId, y: ImageId) bool {
                 return images[@backingInt(x)].home.?.offset < images[@backingInt(y)].home.?.offset;
@@ -133,7 +165,19 @@ pub const Pool = struct {
         for (pool.linked.items) |id| {
             const it = pool.image(id);
             for (it.pointers) |p| {
+                if (pool.image(p.target).function) |function| {
+                    if (try it.word(p.offset) != 0) return error.InvalidFunctionAddress;
+                    const instance = instances.get(function) orelse return error.GapInstance;
+                    try pool.module.addDataPointer(pool.allocator, .{ .at = it.home.?.offset + p.offset, .target = .{ .function = try instance.pointer() } });
+                    continue;
+                }
                 const to = pool.image(p.target).home orelse return error.UnplacedConstant;
+                if (pool.image(p.target).vtable) |view| {
+                    if (try it.word(p.offset) != 0) return error.InvalidVtable;
+                    const all = view.span();
+                    try pool.module.addDataPointer(pool.allocator, .{ .at = it.home.?.offset + p.offset, .target = .{ .rodata = to.offset }, .tables = .{ .offset = all.offset, .len = all.len } });
+                    continue;
+                }
                 const offset = std.math.cast(u32, to.offset +| try it.word(p.offset)) orelse return error.InvalidDataPointer;
                 try pool.module.addDataPointer(pool.allocator, .{ .at = it.home.?.offset + p.offset, .target = if (to.global) .{ .global = offset } else .{ .rodata = offset } });
             }
@@ -226,6 +270,8 @@ pub fn located(pool: ?*const Pool, b: *ssa.SsaBuilder, site: Site) !ssa.ValueId 
 
 fn address(pool: *const Pool, b: *ssa.SsaBuilder, id: ImageId) !ssa.ValueId {
     const it = pool.image(id);
+    if (it.function != null) return error.InvalidFunctionAddress;
+    if (it.vtable) |view| return virtual.address(b, view);
     const home = it.home orelse return error.UnplacedConstant;
     return b.reinterpret(if (home.global) try b.globalAddr(home.offset) else try b.strPtr(home.offset, @intCast(it.bytes.len)), .u64);
 }
@@ -233,6 +279,7 @@ fn address(pool: *const Pool, b: *ssa.SsaBuilder, id: ImageId) !ssa.ValueId {
 fn part(c: *lower.Context, it: Image, at: usize) !ssa.ValueId {
     const n = try it.word(at);
     const to = it.link(at) orelse return c.b.constU64(n);
+    if (c.pool.?.image(to).function) |function| return if (n == 0) dispatch.pointer(c, function) else error.InvalidFunctionAddress;
     const base = try address(c.pool.?, c.b, to);
     return if (n == 0) base else c.b.add(base, try c.b.constU64(n));
 }
@@ -318,6 +365,18 @@ pub const Loaded = struct {
     pub fn load(state: *Loaded, frame: *eval.Frame, id: ImageId) anyerror!memory.Pointer {
         if (state.images.get(id)) |known| return known;
         const it = state.pool.?.image(id);
+        if (it.function) |function| {
+            const p = try frame.functions.address(frame, function);
+            try state.images.put(frame.a, id, p);
+            try state.sources.put(frame.a, p.id, id);
+            return p;
+        }
+        if (it.vtable) |view| {
+            const p = try frame.vtables.view(frame, view);
+            try state.images.put(frame.a, id, p);
+            try state.sources.put(frame.a, p.id, id);
+            return p;
+        }
         try frame.charge(it.bytes.len / 8);
         const p = try frame.mem.initialized(frame.a, it.bytes, it.alignment);
         // A static may point at itself.
@@ -335,8 +394,16 @@ pub const Loaded = struct {
     /// Keep an allocation, and everything it points at, after the evaluation ends.
     pub fn capture(state: *Loaded, frame: *eval.Frame, pool: *Pool, id: u32) anyerror!ImageId {
         if (state.sources.get(id)) |known| return known;
-        if (frame.functions.by_address.contains(id)) return error.GapConstantFunction;
-        if (frame.vtables.tables.contains(id)) return error.GapConstantVtable;
+        if (frame.functions.by_address.get(id)) |function| {
+            const image = try pool.code(function);
+            try state.sources.put(frame.a, id, image);
+            return image;
+        }
+        if (frame.vtables.tables.get(id)) |view| {
+            const image = try pool.vtable(view);
+            try state.sources.put(frame.a, id, image);
+            return image;
+        }
         const found = try frame.mem.contents(pool.allocator, id);
         errdefer pool.allocator.free(found.undef);
         defer pool.allocator.free(found.pointers);

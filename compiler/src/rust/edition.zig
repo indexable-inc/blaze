@@ -93,13 +93,14 @@ pub const Feature = enum {
     early_drop,
     method_shadowing,
     checked_overflow,
+    const_closures,
     gen_keyword,
 };
 
 pub fn enabled(feature: Feature, ed: Edition) bool {
     return switch (feature) {
         .unions, .pattern_types, .arbitrary_ints, .using_params, .with_bindings, .named_impls, .via, .records, .named_args, .views, .uniq, .const_predicates, .const_exprs, .sealed, .specialization, .pipes, .postfix_match, .effects, .reflection, .contracts, .differentiation, .linear => true,
-        .macro_extensions, .scoped_impls, .handles, .implied_bounds, .anonymous_params, .early_drop, .method_shadowing, .checked_overflow => ed == .blaze,
+        .macro_extensions, .scoped_impls, .handles, .implied_bounds, .anonymous_params, .early_drop, .method_shadowing, .checked_overflow, .const_closures => ed == .blaze,
         .gen_keyword => ed == .rust2024 or ed == .blaze,
     };
 }

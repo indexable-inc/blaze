@@ -5,7 +5,8 @@ const common = @import("../common.zig");
 const enc = @import("enc.zig");
 const ssa = @import("../../ir/ssa/mod.zig");
 const Loc = common.Loc;
-const Slot = union(enum) { loc: Loc, xmm: u8 };
+/// `high` is the upper half of the vector register that the argument before it took.
+const Slot = union(enum) { loc: Loc, xmm: u8, high: u8 };
 const Cursor = struct {
     row: *const ssa.convention.Convention,
     stack: u32,
@@ -13,6 +14,7 @@ const Cursor = struct {
     fp: u8 = 0,
 
     fn next(self: *Cursor, ty: ssa.IrType) Slot {
+        if (ty == .quad_hi) return .{ .high = self.fp - 1 };
         if (self.row.positional) {
             const index = self.gp;
             self.gp += 1;
@@ -20,7 +22,7 @@ const Cursor = struct {
                 if (ty.isFloat()) return .{ .xmm = @intCast(index) };
                 return .{ .loc = .{ .tag = .reg, .val = self.row.gp[index] } };
             }
-        } else if (ty.isFloat()) {
+        } else if (ty.isFloat() or ty == .quad_lo) {
             if (self.fp < self.row.fp.len) {
                 defer self.fp += 1;
                 return .{ .xmm = self.fp };
@@ -38,14 +40,30 @@ const rax: Loc = .{ .tag = .reg, .val = 0 };
 
 pub fn fromXmm(c: anytype, index: u8, ty: ssa.IrType) !void {
     try c.b.append(c.a, 0x66);
-    if (ty == .f64) try c.b.append(c.a, 0x48);
+    if (ty != .f32) try c.b.append(c.a, 0x48);
     try c.b.appendSlice(c.a, &.{ 0x0f, 0x7e, 0xc0 | index << 3 });
 }
 
 pub fn toXmm(c: anytype, index: u8, ty: ssa.IrType) !void {
     try c.b.append(c.a, 0x66);
-    if (ty == .f64) try c.b.append(c.a, 0x48);
+    if (ty != .f32) try c.b.append(c.a, 0x48);
     try c.b.appendSlice(c.a, &.{ 0x0f, 0x6e, 0xc0 | index << 3 });
+}
+
+/// Through xmm8, which holds no argument and which SysV calls may change. Win64 has no
+/// 128-bit float in a register.
+pub fn fromHigh(c: anytype, index: u8) !void {
+    try c.b.appendSlice(c.a, &.{ 0x66, 0x44, 0x0f, 0x70, 0xc0 | index, 0xee }); // pshufd xmm8, xmmN, 0xee
+    try c.b.appendSlice(c.a, "\x66\x4c\x0f\x7e\xc0"); // movq rax, xmm8
+}
+
+pub fn toHigh(c: anytype, index: u8) !void {
+    try c.b.appendSlice(c.a, "\x66\x4c\x0f\x6e\xc0"); // movq xmm8, rax
+    try c.b.appendSlice(c.a, &.{ 0x66, 0x41, 0x0f, 0x6c, 0xc0 | index << 3 }); // punpcklqdq xmmN, xmm8
+}
+
+fn isQuad(ty: ssa.IrType) bool {
+    return ty == .quad_lo or ty == .quad_hi or ty == .pair_quad;
 }
 
 pub fn parameters(c: anytype, row: *const ssa.convention.Convention) !void {
@@ -53,7 +71,7 @@ pub fn parameters(c: anytype, row: *const ssa.convention.Convention) !void {
     var slots: [ssa.MAX_PARAMS]Slot = undefined;
     var cursor = Cursor{ .row = row, .stack = @as(u32, @intCast(c.frame)) + 16 + row.shadow };
     for (c.f.param_types[0..c.f.param_count], 0..) |ty, i| {
-        if (ty.isVector() or (c.strict and (ty.isFloat() or ty == .u16))) return error.UnsupportedOp;
+        if (ty.isVector() or (c.strict and (ty.isFloat() or ty == .u16)) or ((c.strict or row.positional) and isQuad(ty))) return error.UnsupportedOp;
         slots[i] = cursor.next(ty);
     }
     var params: std.ArrayListUnmanaged(common.Move) = .empty;
@@ -64,7 +82,7 @@ pub fn parameters(c: anytype, row: *const ssa.convention.Convention) !void {
         if (aux[i] >= c.f.param_count) return error.TooManyCallArgs;
         switch (slots[aux[i]]) {
             .loc => |src| try params.append(c.tmp, .{ .dst = c.loc[i], .src = src }),
-            .xmm => delayed = true,
+            .xmm, .high => delayed = true,
         }
         const ty = c.f.param_types[aux[i]];
         if (ty == .u16 or ty == .f32) delayed = true;
@@ -75,6 +93,7 @@ pub fn parameters(c: anytype, row: *const ssa.convention.Convention) !void {
         const ty = c.f.param_types[aux[i]];
         switch (slots[aux[i]]) {
             .xmm => |index| try fromXmm(c, index, ty),
+            .high => |index| try fromHigh(c, index),
             .loc => {
                 if (ty != .u16 and ty != .f32) continue;
                 try c.read(@intCast(i), .rax);
@@ -92,7 +111,7 @@ pub fn arguments(c: anytype, args: []const u32, row: *const ssa.convention.Conve
     var count: usize = 0;
     for (args, 0..) |v, j| {
         const ty = c.f.insts.items(.ty)[v];
-        if (syscall and ty.isFloat()) return error.UnsupportedOp;
+        if (((syscall or c.strict or row.positional) and isQuad(ty)) or (syscall and ty.isFloat())) return error.UnsupportedOp;
         switch (cursor.next(ty)) {
             .loc => |dst| {
                 if (dst.tag == .spill) {
@@ -109,6 +128,10 @@ pub fn arguments(c: anytype, args: []const u32, row: *const ssa.convention.Conve
                     moves[count] = .{ .dst = .{ .tag = .reg, .val = row.gp[index] }, .src = c.loc[v] };
                     count += 1;
                 }
+            },
+            .high => |index| {
+                try c.read(v, .rax);
+                try toHigh(c, index);
             },
         }
     }
@@ -195,6 +218,12 @@ test "rust.code x86 mixed scalar arguments, word memory and SSE on both ABIs" {
 // XMM transfers use RAX. Produce the integer component last and
 // consume it first so mixed results survive the transfer.
 pub fn returnPair(c: anytype, ty: ssa.IrType, base: u32) !void {
+    if (ty == .pair_quad) {
+        try enc.loadRsp64(c.b, c.a, .rax, @intCast(base));
+        try toXmm(c, 0, .f64);
+        try enc.loadRsp64(c.b, c.a, .rax, @intCast(base + 8));
+        return toHigh(c, 0);
+    }
     const first = base + @as(u32, if (ty == .pair_if) 8 else 0);
     try enc.loadRsp64(c.b, c.a, .rax, @intCast(first));
     try toXmm(c, 0, .f64);
@@ -203,6 +232,12 @@ pub fn returnPair(c: anytype, ty: ssa.IrType, base: u32) !void {
     if (ty == .pair_ff) try toXmm(c, 1, .f64);
 }
 pub fn receivePair(c: anytype, ty: ssa.IrType, base: u32) !void {
+    if (ty == .pair_quad) {
+        try fromXmm(c, 0, .f64);
+        try enc.storeRsp64(c.b, c.a, .rax, @intCast(base));
+        try fromHigh(c, 0);
+        return enc.storeRsp64(c.b, c.a, .rax, @intCast(base + 8));
+    }
     if (ty == .pair_ff) try fromXmm(c, 1, .f64);
     const second = base + @as(u32, if (ty == .pair_if) 0 else 8);
     try enc.storeRsp64(c.b, c.a, .rax, @intCast(second));

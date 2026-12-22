@@ -4,9 +4,10 @@
 # OUT/score: ok, gap and wrong per rung on the library and the crates. OUT/worse: every function the last round had and
 # this one lost, by cause; the round exits 1 when there is any. OUT/reject: rustc's own tests that must not compile,
 # and each error that we accept; one that we refused last round is a loss too. OUT/<rung>: every blocker in the
-# library with places. OUT/before/: the last round. Workers read OUT and fix causes; they never score everything.
+# library with places. OUT/plan: which causes to fix together, best first, for the most whole crates. OUT/run: programs compiled and run against rustc's; one that ran last round and fails now is a
+# loss. OUT/before/: the last round. Workers read OUT and fix causes; they never score everything.
 set -euo pipefail
-[ $# -eq 1 ] || { sed -n '2,8p' "$0" >&2; exit 2; }
+[ $# -eq 1 ] || { sed -n '2,9p' "$0" >&2; exit 2; }
 here=$(cd "$(dirname "$0")/.." && pwd)
 mkdir -p "$1"; out=$(cd "$1" && pwd)
 # The library that --score reads: the one pinned in session.zig.
@@ -17,13 +18,15 @@ export PATH="$here/tools/bin:$HOME/.local/zig:$PATH"
 # A round that stopped before its ledger does not replace the last one that has it.
 if [ -f "$out/ledger" ] || [ ! -d "$out/before" ]; then
     rm -rf "$out/before"; mkdir "$out/before"
-    for f in score ledger worse reject reject.ledger names items bodies flow code; do [ ! -f "$out/$f" ] || mv "$out/$f" "$out/before/"; done
+    for f in score ledger plan worse reject reject.ledger names items bodies flow code run; do [ ! -f "$out/$f" ] || mv "$out/$f" "$out/before/"; done
 fi
 "$here/tools/bin/mains"
 cd "$here/compiler"
 # ZIG_SLOT: every worker waits for this score, so its build does not queue behind theirs.
 { git log -1 --format='%h %cd %s'; ZIG_SLOT=1 zig build ladder-score 2>&1; zig-out/bin/blaze-ladder --score ${ALL:+--all} --ledger="$out/ledger" "$jobs" 2>&1; } | tee "$out/score"
 ladder=zig-out/bin/blaze-ladder
+"$ladder" --plan "$out/ledger" > "$out/plan"
+rg '^[0-9]+\. ' "$out/plan" | head -3 | cut -c1-200
 worse=0
 if [ -f "$out/before/ledger" ]; then
     "$ladder" --compare "$out/before/ledger" "$out/ledger" > "$out/worse" 2>&1 || worse=$?
@@ -53,4 +56,15 @@ for rung in names items bodies flow code; do
     "$ladder" "$library" --rung=$rung "$jobs" --top=400 > "$out/$rung" 2>&1 || code=$?
     [ $code -le 1 ] || { echo "$rung stopped with exit $code:"; tail -3 "$out/$rung"; } | tee -a "$out/score"
 done
+# Exit 1 is a program that failed, or an error that stopped the rung before its last line.
+code=0
+"$ladder" src/rust/mono --rung=run "$jobs" > "$out/run" 2>&1 || code=$?
+{ echo "run: $(rg -c '^run: .* rustc$' "$out/run" || echo 0) programs as rustc's"; rg '^run: .* FAILED' "$out/run" || true; } | tee -a "$out/score"
+rg -q '^[0-9]+ instances, ' "$out/run" || { worse=1; { echo "run stopped with exit $code:"; tail -3 "$out/run"; } | tee -a "$out/score"; }
+if [ -f "$out/before/run" ]; then
+    ran() { sed -nE 's/^run: ([^ ]+) .* rustc$/\1/p' "$1" | sort -u; }
+    comm -23 <(ran "$out/before/run") <(ran "$out/run") | sed 's/^/run lost: /' > "$out/worse.run"
+    [ ! -s "$out/worse.run" ] || { cat "$out/worse.run"; worse=1; }
+    cat "$out/worse.run" >> "$out/worse"; rm "$out/worse.run"
+fi
 exit $worse
