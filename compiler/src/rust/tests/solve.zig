@@ -2098,7 +2098,7 @@ test "rust.body a chain of adapters asks about each one a fixed number of times"
     ;
     const t = std.testing;
     var count: [3]usize = undefined;
-    for ([_]usize{ 8, 16, 32 }, &count) |depth, *n| {
+    for ([_]usize{ 24, 48, 96 }, &count) |depth, *n| {
         var src: std.ArrayList(u8) = .empty;
         defer src.deinit(t.allocator);
         try src.appendSlice(t.allocator, "fn f()->u8{Few");

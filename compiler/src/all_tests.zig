@@ -314,6 +314,7 @@ comptime {
     _ = @import("rust/types/cache.zig");
     _ = @import("rust/types/fold.zig");
     _ = @import("rust/types/infer.zig");
+    _ = @import("rust/types/learned.zig");
     _ = @import("rust/types/match.zig");
     _ = @import("rust/types/reads.zig");
     _ = @import("rust/types/relate.zig");

@@ -7,6 +7,7 @@ const scoped = @import("../scoped.zig");
 const Def = @import("../../ids.zig").Def;
 const query = @import("../query.zig");
 const infer = @import("../infer.zig");
+const Set = @import("../learned.zig").Set;
 const fold = @import("../fold.zig");
 const relate = @import("../relate.zig");
 const match = @import("../match.zig");
@@ -252,7 +253,7 @@ const Attempt = struct { result: Result, args: Term = .no_args };
 const Cycle = enum { fails, passes, holds };
 const Frame = struct { key: Term, cycle: Cycle, above: ?*const Frame };
 /// A goal that holds if the goal at `low` of the stack does, which is not proved to the end yet.
-const Held = struct { low: usize, regional: bool, reads: u64 };
+const Held = struct { low: usize, regional: bool, reads: Set };
 const Trial = struct { value: Term, turns: u128, regional: bool };
 const settled = std.math.maxInt(usize);
 const Canonical = struct {
@@ -340,8 +341,8 @@ pub fn Solver(comptime Q: type) type {
         /// Without these, types that hold each other are proved again on every path between them.
         held: std.array_hash_map.Auto(Term, Held) = .empty,
         closure_reads: usize = 0,
-        /// The closures of this body that the goal which is proved now asked about, see `infer.bucket`.
-        asked: u64 = 0,
+        /// The closures of this body that the goal which is proved now asked about.
+        asked: Set = .none,
         trace: ?*scoped.Trace = null,
         /// Whether the goals proved so far compared types whose lifetimes this
         /// table does not know. Kept with each cached answer. The root goal
@@ -354,16 +355,16 @@ pub fn Solver(comptime Q: type) type {
         pub fn init(q: Q, table: *infer.Table, cache: *Cache, env: Term) Self {
             return .{ .ts = table.ts, .q = q, .table = table, .cache = cache, .env = env, .limit = recursion.of(q) };
         }
-        pub fn askedAbout(s: *Self, set: u64) void {
-            if (set == 0) return;
+        pub fn askedAbout(s: *Self, set: Set) !void {
+            if (set == .none) return;
             s.closure_reads +%= 1;
-            s.asked |= set;
+            s.asked = try s.table.learned.join(s.table.a, s.asked, set);
         }
         pub fn closure(s: *Self, d: Def) !query.Callable {
             // The signature of a closure in the body that this table checks can still hold variables. Any
             // other closure's is final, and so is what depends on it.
             if (s.table.closures.get(d)) |own| {
-                s.askedAbout(infer.bucket(d));
+                try s.askedAbout(try s.table.learned.only(s.table.a, d));
                 return own;
             }
             return s.q.callable(d);
@@ -371,7 +372,7 @@ pub fn Solver(comptime Q: type) type {
         /// What it yields and returns. What it holds while suspended is `s.q.held`'s to say.
         pub fn coroutine(s: *Self, d: Def) !query.Coroutine {
             if (s.table.coroutines.get(d)) |own| {
-                s.askedAbout(infer.bucket(d));
+                try s.askedAbout(try s.table.learned.only(s.table.a, d));
                 return own;
             }
             return s.q.coroutine(d);
@@ -465,7 +466,7 @@ pub fn Solver(comptime Q: type) type {
             };
             if (again) |k2| if (s.table.answer(k2)) |found| {
                 if (found.status != .yes or try s.same(k2, found.goal, g)) {
-                    s.askedAbout(found.reads);
+                    try s.askedAbout(found.reads);
                     s.regional = s.regional or found.regional;
                     return switch (found.status) {
                         .yes => yes,
@@ -497,7 +498,7 @@ pub fn Solver(comptime Q: type) type {
                 .ambiguous => ambiguous,
             };
             if (own) if (s.table.localForm(own_key, view)) |found| if (found.goal == own_key or try s.replay(g, found.goal)) {
-                s.askedAbout(found.reads);
+                try s.askedAbout(found.reads);
                 if (found.regional) {
                     s.regional = true;
                     if (s.depth == 0) try s.oweGoal(g, !found.inner);
@@ -543,13 +544,14 @@ pub fn Solver(comptime Q: type) type {
             if (global and cycle == .holds) if (s.held.get(g)) |known| if (known.low >= proves) {
                 s.cycles +%= 1;
                 s.low = @min(s.low, known.low);
-                s.askedAbout(known.reads);
+                try s.askedAbout(known.reads);
                 s.regional = s.regional or known.regional;
                 return yes;
             };
             const above_asked = s.asked;
-            s.asked = 0;
-            defer s.asked |= above_asked;
+            s.asked = .none;
+            // Without room for the set it depends on more than one can say.
+            defer s.asked = s.table.learned.join(s.table.a, s.asked, above_asked) catch .unknown;
             const before = s.cycles;
             const place = s.depth;
             const below = s.low;
@@ -600,7 +602,7 @@ pub fn Solver(comptime Q: type) type {
             const inner = s.regional;
             const regional = result.status == .yes and (inner or (!s.uniform and s.sensitive(g)));
             s.regional = regional;
-            const independent = s.asked == 0;
+            const independent = s.asked == .none;
             // The cache has no room for a debt, so a proof that owes one runs again.
             const indebted = s.table.owed.items.len != snap.owed;
             // An answer may be kept only if it needs no goal that is still open above this one. `low` and `turns` name
@@ -615,7 +617,7 @@ pub fn Solver(comptime Q: type) type {
                 if (s.low >= place) s.low = settled;
             } else if (s.low >= place) {
                 // Nothing below is open, so what rested on this goal holds too.
-                for (s.held.keys()[inside..], s.held.values()[inside..]) |held, by| if (by.reads == 0 and !indebted) {
+                for (s.held.keys()[inside..], s.held.values()[inside..]) |held, by| if (by.reads == .none and !indebted) {
                     const slot = (1 << 62) | (@as(u64, @backingInt(s.env)) << 30) | @backingInt(held);
                     s.store(slot, if (by.regional or regional) slot | regional_bit else slot);
                 };
