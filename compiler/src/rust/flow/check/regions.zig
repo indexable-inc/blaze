@@ -1,0 +1,313 @@
+//! For a direct reference return every reaching source must outlive one
+//! universal region. Solve that column of the outlives relation once, then
+//! propagate failing sources through the CFG. A reassignment kills the old
+//! source even when the two assignments target the same named binding.
+const std = @import("std");
+const g = @import("../graph.zig");
+const ty = @import("../../types/ty.zig");
+const ids = @import("../../ids.zig");
+const Fault = @import("../fault.zig").Fault;
+const A = std.mem.Allocator;
+const T = ty.Term;
+
+const Bounds = struct {
+    const Edge = struct { longer: T, next: ?usize };
+    heads: std.AutoHashMapUnmanaged(T, usize) = .empty,
+    edges: std.ArrayList(Edge) = .empty,
+    proven: std.AutoHashMapUnmanaged(T, void) = .empty,
+
+    fn add(self: *Bounds, a: A, longer: T, shorter: T) !void {
+        const index = self.edges.items.len;
+        try self.edges.append(a, .{ .longer = longer, .next = self.heads.get(shorter) });
+        try self.heads.put(a, shorter, index);
+    }
+
+    fn solve(self: *Bounds, a: A, target: T) !void {
+        var queue: std.ArrayList(T) = .empty;
+        try queue.append(a, target);
+        try queue.append(a, T.re_static);
+        while (queue.pop()) |r| {
+            if ((try self.proven.getOrPut(a, r)).found_existing) continue;
+            var edge = self.heads.get(r);
+            while (edge) |i| {
+                const e = self.edges.items[i];
+                try queue.append(a, e.longer);
+                edge = e.next;
+            }
+        }
+    }
+
+    fn collect(self: *Bounds, a: A, ts: ty.Types, q: anytype, owner: ids.Def) !void {
+        var d = owner;
+        for (0..64) |_| {
+            for (try q.predicates(d)) |p| {
+                switch (ts.get(p)) {
+                    .outlives_region => |r| {
+                        if (r.regions != 0) return error.GapBoundOutlives;
+                        try self.add(a, r.a, r.b);
+                    },
+                    .outlives_ty => |r| {
+                        if (r.regions != 0) return error.GapBoundOutlives;
+                        const subject = ts.get(r.ty);
+                        if (subject == .ref) try self.add(a, subject.ref.region, r.region);
+                    },
+                    else => {},
+                }
+            }
+            d = q.parent(d) orelse return;
+            switch (q.kind(d)) {
+                .impl, .trait, .fn_, .assoc_fn => {},
+                else => return,
+            }
+        } else return error.GapRegionParentDepth;
+    }
+};
+
+const Status = enum { unseen, queued, done };
+const Word = struct {
+    short: u64 = 0,
+    unknown: u64 = 0,
+    local: u64 = 0,
+
+    fn join(w: *Word, src: Word) bool {
+        const changed = src.short & ~w.short | src.unknown & ~w.unknown | src.local & ~w.local;
+        w.short |= src.short;
+        w.unknown |= src.unknown;
+        w.local |= src.local;
+        return changed != 0;
+    }
+};
+const Source = struct {
+    short: bool = false,
+    unknown: bool = false,
+    local: bool = false,
+};
+
+const Flow = struct {
+    b: *const g.Body,
+    ts: ty.Types,
+    state: []Word,
+    inputs: []Word,
+    status: []Status,
+    queue: std.ArrayList(g.Block),
+
+    fn input(self: *Flow, block: g.Block) []Word {
+        const n = self.state.len;
+        return self.inputs[@as(usize, @backingInt(block)) * n ..][0..n];
+    }
+
+    fn edge(self: *Flow, block: g.Block) void {
+        const st = &self.status[@backingInt(block)];
+        var changed = st.* == .unseen;
+        for (self.input(block), self.state) |*to, from| {
+            if (to.join(from)) changed = true;
+        }
+        if (changed and st.* != .queued) {
+            st.* = .queued;
+            self.queue.appendAssumeCapacity(block);
+        }
+    }
+
+    fn bit(l: g.Local) u64 {
+        return @as(u64, 1) << @truncate(@backingInt(l));
+    }
+    fn get(self: *Flow, l: g.Local) Source {
+        const w = self.state[@backingInt(l) / 64];
+        const m = bit(l);
+        return .{ .short = w.short & m != 0, .unknown = w.unknown & m != 0, .local = w.local & m != 0 };
+    }
+    fn set(self: *Flow, l: g.Local, src: Source) void {
+        const w = &self.state[@backingInt(l) / 64];
+        const m = bit(l);
+        inline for (.{ "short", "unknown", "local" }) |name| {
+            const field = &@field(w, name);
+            if (@field(src, name)) field.* |= m else field.* &= ~m;
+        }
+    }
+
+    fn source(self: *Flow, value: g.Rvalue) Source {
+        const unknown: Source = .{ .unknown = true };
+        return switch (value) {
+            .use => |v| switch (v) {
+                .copy, .move => |p| if (p.path.len == 0) self.get(p.local) else unknown,
+                .constant => |c| switch (c.value) {
+                    .bytes, .static => .{},
+                    .item, .term, .zero_sized => unknown,
+                },
+            },
+            .ref => |r| if (r.place.path.len == 0) .{ .local = true } else unknown,
+            .cast, .thread_local, .raw_ref, .repeat, .aggregate, .checked, .unchecked, .binary, .unary, .runtime_check, .size_of, .align_of, .discriminant => unknown,
+        };
+    }
+
+    fn run(self: *Flow) !?Fault {
+        self.edge(.entry);
+        while (self.queue.pop()) |id| {
+            self.status[@backingInt(id)] = .done;
+            @memcpy(self.state, self.input(id));
+            const block = self.b.blocks[@backingInt(id)];
+            const range = block.statements;
+            const statements = self.b.statements[range.start..][0..range.len];
+            for (statements, range.start..) |st, i| switch (st) {
+                .storage_live, .storage_dead => |l| self.set(l, .{}),
+                .assign => |x| {
+                    if (x.place.path.len != 0) continue;
+                    const dst = x.place.local;
+                    if (self.ts.tag(self.b.locals[@backingInt(dst)].ty) != .ref) continue;
+                    const src = self.source(x.value);
+                    if (dst == .ret) {
+                        if (src.unknown) return error.GapReturnProvenance;
+                        if (src.local or src.short) return .{
+                            .code = if (src.local) .escape else .lifetime,
+                            .origin = self.b.statement_origins[i],
+                        };
+                    }
+                    self.set(dst, src);
+                },
+                .copy_nonoverlapping => return error.GapIndirectRegionWrite,
+                .set_discriminant, .assume, .fake_read, .ascribe, .mention => {},
+            };
+            // Cleanup paths cannot return normally.
+            switch (block.terminator) {
+                .goto => |next| self.edge(next),
+                .switch_int => |sw| {
+                    for (self.b.targets[sw.targets.start..][0..sw.targets.len]) |t| self.edge(t.block);
+                    if (sw.otherwise) |next| self.edge(next);
+                },
+                .call => |c| if (c.target) |next| {
+                    if (c.dest.path.len == 0) {
+                        if (c.dest.local == .ret) return error.GapReturnCallRegions;
+                        self.set(c.dest.local, .{ .unknown = true });
+                    }
+                    self.edge(next);
+                },
+                .assert => |x| self.edge(x.target),
+                .drop => |x| self.edge(x.target),
+                .false_edge => |x| self.edge(x.real),
+                .false_unwind => |x| self.edge(x.real),
+                .return_, .unreachable_, .unwind_resume, .unwind_terminate => {},
+                .yield, .tail_call, .asm_ => return error.GapReturnRegionTerminator,
+            }
+        }
+        return null;
+    }
+};
+
+pub fn check(a: A, ts: ty.Types, q: anytype, b: *const g.Body) !?Fault {
+    if (ts.tag(b.locals[0].ty) != .ref) return null;
+    var args: []const ty.Arg = &.{};
+    const output = switch (q.kind(b.owner)) {
+        .fn_, .assoc_fn => blk: {
+            const sig = try q.signature(b.owner);
+            const terms = ts.items(ts.get(sig.sig).sig.tys);
+            if (terms.len != @as(usize, b.args) + 1) return error.GapRegionSignature;
+            args = terms[0..b.args];
+            break :blk terms[b.args].term();
+        },
+        .const_, .assoc_const, .static => try q.typeOf(b.owner),
+        else => return error.GapRegionOwner,
+    };
+    const result = ts.get(output);
+    if (result != .ref or result.ref.region == T.re_erased) return error.GapRegionSignature;
+    if (ts.flags(result.ref.ty).has_region) return error.GapNestedReturnRegion;
+    var bounds: Bounds = .{};
+    try bounds.collect(a, ts, q, b.owner);
+    for (args) |arg| {
+        var value = ts.get(arg.term());
+        while (value == .ref) {
+            const next = ts.get(value.ref.ty);
+            if (next == .ref) try bounds.add(a, next.ref.region, value.ref.region);
+            value = next;
+        }
+    }
+    try bounds.solve(a, result.ref.region);
+    const width = (b.locals.len + 63) / 64;
+    var flow = Flow{
+        .b = b,
+        .ts = ts,
+        .state = try a.alloc(Word, width),
+        .inputs = try a.alloc(Word, try std.math.mul(usize, width, b.blocks.len)),
+        .status = try a.alloc(Status, b.blocks.len),
+        .queue = try .initCapacity(a, b.blocks.len),
+    };
+    @memset(flow.status, .unseen);
+    @memset(flow.inputs, .{});
+    @memset(flow.state, .{});
+    for (args, 1..) |arg, i| {
+        const v = ts.get(arg.term());
+        if (v != .ref) continue;
+        if (v.ref.region == T.re_erased) return error.GapRegionSignature;
+        flow.set(@fromBackingInt(@as(u32, @intCast(i))), .{ .short = !bounds.proven.contains(v.ref.region) });
+    }
+    return flow.run();
+}
+
+test "rust.flow direct universal returns through aliases and transitive constraints" {
+    const Kind = @import("../../names/defs.zig").Kind;
+    const Query = struct {
+        sig: T,
+        bounds: []const T,
+        pub fn kind(_: @This(), _: ids.Def) Kind {
+            return .fn_;
+        }
+        pub fn parent(_: @This(), _: ids.Def) ?ids.Def {
+            return null;
+        }
+        pub fn predicates(q: @This(), _: ids.Def) ![]const T {
+            return q.bounds;
+        }
+        pub fn signature(q: @This(), _: ids.Def) !@import("../../items/query.zig").Signature {
+            return .{ .sig = q.sig, .regions = 0, .has_self = false, .constness = .not };
+        }
+        pub fn typeOf(_: @This(), _: ids.Def) !T {
+            return error.NotStatic;
+        }
+    };
+    const t = std.testing;
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const ts = ty.Types{ .global = try a.create(ty.Global) };
+    try ts.global.init(a);
+    var regions: [3]T = undefined;
+    var refs: [3]ty.Arg = undefined;
+    for (&regions, &refs, 0..) |*r, *v, i| {
+        r.* = try ts.make(.{ .re_param = .{ .index = @intCast(i), .name = .empty } });
+        v.* = .of(.ty, try ts.make(.{ .ref = .{ .region = r.*, .ty = .i32, .mutability = .not } }));
+    }
+    const sig = try ts.make(.{ .sig = .{ .tys = try ts.list(&refs), .flags = .{}, .abi = .empty } });
+    const bounds = [_]T{
+        try ts.make(.{ .outlives_region = .{ .a = regions[0], .b = regions[1], .regions = 0 } }),
+        try ts.make(.{ .outlives_region = .{ .a = regions[1], .b = regions[2], .regions = 0 } }),
+    };
+    const origin = @import("../../body/hir.zig").Origin{ .place = .{ .buffer = @fromBackingInt(0), .node = .none }, .token = @fromBackingInt(9) };
+    const erased = try ts.make(.{ .ref = .{ .region = .re_erased, .ty = .i32, .mutability = .not } });
+    const locals: [4]g.LocalInfo = @splat(.{ .ty = erased, .mutable = false, .origin = origin });
+    const x = g.Place.of(@fromBackingInt(1));
+    const alias = g.Place.of(@fromBackingInt(3));
+    const body = g.Body{
+        .phase = .built,
+        .owner = .fromRaw(0),
+        .args = 2,
+        .locals = &locals,
+        .blocks = &.{.{ .statements = .{ .len = 2 }, .terminator = .return_, .origin = origin }},
+        .statements = &.{
+            .{ .assign = .{ .place = alias, .value = .{ .use = .{ .copy = x } } } },
+            .{ .assign = .{ .place = .of(.ret), .value = .{ .use = .{ .move = alias } } } },
+        },
+        .statement_origins = &.{ origin, origin },
+        .projections = &.{},
+        .operands = &.{},
+        .targets = &.{},
+        .promoted = &.{},
+        .asms = &.{},
+        .annotations = &.{},
+    };
+    for (0..3) |n| {
+        const fault = try check(a, ts, Query{ .sig = sig, .bounds = bounds[0..n] }, &body);
+        if (n == 2) try t.expect(fault == null) else {
+            try t.expect(fault.?.code == .lifetime);
+            try t.expectEqual(origin, fault.?.origin);
+        }
+    }
+}

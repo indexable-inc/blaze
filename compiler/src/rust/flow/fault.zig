@@ -1,6 +1,7 @@
 const Origin = @import("../body/hir.zig").Origin;
 pub const Fault = struct {
     code: enum(u16) {
+        lifetime = 1,
         uninitialized = 381,
         moved = 382,
         immutable = 384,
