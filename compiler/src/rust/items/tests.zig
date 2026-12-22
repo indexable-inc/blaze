@@ -453,35 +453,46 @@ test "rust.items predicate specialization requires strict implication" {
     }
 }
 
-test "rust.items overlap respects upstream ownership after substitution" {
+test "rust.items overlap relies only on impls that no other crate may add" {
     const Session = @import("../session.zig").Session;
     const Input = struct {
+        const Case = struct { source: []const u8, fault: ?[]const u8 = null };
+        const cases = [_]Case{
+            .{ .source = "trait B {} struct W; impl<T:dep::A> B for T {} impl B for W {}" },
+            .{ .source = "trait B {} struct W<T>(T); impl<T:dep::A> B for T {} impl<U> B for W<U> {}" },
+            .{ .source = "trait B {} impl<T:dep::A+dep::F> B for T {} impl B for u8 {}" },
+            .{ .source = "trait B {} impl<T:dep::A> B for T {} impl B for u8 {}", .fault = "IntercrateOverlap" },
+            .{ .source = "trait B {} impl<T:dep::F> B for T {} impl B for u8 {}" },
+            // Undecided: a downstream crate may write `P<Theirs> for W`.
+            .{ .source = "trait B<X> {} struct W; impl<X,T:dep::P<X>> B<X> for T {} impl<X> B<X> for W {}", .fault = "AmbiguousOverlap" },
+            .{ .source = "trait B {} struct W; impl dep::I for W { type O=u8; } impl<T:dep::I<O=u16>> B for T {} impl B for W {}" },
+            .{ .source = "trait B {} impl<T:dep::I<O=u16>> B for T {} impl B for u8 {}", .fault = "IntercrateOverlap" },
+        };
+        threadlocal var source: []const u8 = "";
         fn read(_: std.mem.Allocator, file: []const u8) ![]const u8 {
-            if (std.mem.eql(u8, file, "a.rs")) return "#[lang=\"sized\"] pub trait S {} pub trait A {}";
-            return "trait B {} struct W; impl<T:dep::A> B for T {} impl B for W {} impl B for u8 {}";
+            if (std.mem.eql(u8, file, "a.rs")) return "#[lang=\"sized\"] #[fundamental] pub trait S {} pub trait A {} #[fundamental] pub trait F {} pub trait P<X> {} pub trait I { type O; }";
+            return source;
         }
     };
     var arena = std.heap.ArenaAllocator.init(t.allocator);
     defer arena.deinit();
     const a = arena.allocator();
-    var s = try Session.init(a, &.{});
-    const dep = try s.add(.{ .symbols = s.symbols, .id = @fromBackingInt(0), .file = "a.rs", .name = "dep", .read = Input.read, .edition = .rust2021 });
-    const root = try s.add(.{ .symbols = s.symbols, .id = @fromBackingInt(1), .file = "b.rs", .name = "input", .read = Input.read, .edition = .rust2021, .deps = &.{.{ .name = "dep", .crate = dep }} });
-    try t.expectEqual(0, root.faults().len);
-    var db = try s.queries(1);
-    var q = db.worker(a, 0);
-    errdefer for (q.faults.items) |f| std.debug.print("{s}\n", .{f.reason});
-    try q.buildIndex();
-    var count: usize = 0;
-    for (db.definitions) |d| {
-        if (q.kind(d) != .impl) continue;
-        if (count == 2) {
-            try t.expectError(error.Reported, items.check.coherence(&q, d));
-            try t.expectEqualStrings("IntercrateOverlap", q.faults.items[0].reason);
-        } else try items.check.coherence(&q, d);
-        count += 1;
+    for (Input.cases) |case| {
+        Input.source = case.source;
+        var s = try Session.init(a, &.{});
+        const dep = try s.add(.{ .symbols = s.symbols, .id = @fromBackingInt(0), .file = "a.rs", .name = "dep", .read = Input.read, .edition = .rust2021 });
+        const root = try s.add(.{ .symbols = s.symbols, .id = @fromBackingInt(1), .file = "b.rs", .name = "input", .read = Input.read, .edition = .rust2021, .deps = &.{.{ .name = "dep", .crate = dep }} });
+        try t.expectEqual(0, root.faults().len);
+        var db = try s.queries(1);
+        var q = db.worker(a, 0);
+        errdefer std.debug.print("{s}\n", .{case.source});
+        try q.buildIndex();
+        for (db.definitions) |d| {
+            if (q.kind(d) == .impl) items.check.coherence(&q, d) catch |err| if (err != error.Reported) return err;
+        }
+        try t.expectEqual(@as(usize, if (case.fault == null) 0 else 1), q.faults.items.len);
+        if (case.fault) |fault| try t.expectEqualStrings(fault, q.faults.items[0].reason);
     }
-    try t.expectEqual(3, count);
 }
 
 test "rust.items infer inline constant types from the enclosing body" {
