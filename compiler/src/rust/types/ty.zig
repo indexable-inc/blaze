@@ -60,7 +60,7 @@ pub const AliasKind = enum(u32) { projection, inherent, opaque_, free };
 pub const ClosureKind = enum(u32) { fn_, fn_mut, fn_once };
 pub const Polarity = enum(u32) { positive, negative };
 pub const Constness = enum(u32) { not, const_, maybe };
-pub const PatternKind = enum(u32) { half_open, closed, alternatives };
+pub const PatternKind = enum(u32) { half_open, closed, alternatives, non_null };
 
 pub const SigFlags = packed struct(u32) { is_unsafe: bool = false, variadic: bool = false, _: u30 = 0 };
 
