@@ -10,7 +10,7 @@ if [ "$1" = build ]; then
   for a in "$@"; do
     case $a in
       --) break ;;
-      ladder-score | host-* | -Doptimize=*) pool=optimised n=1 ;;
+      ladder-score | host-* | -Doptimize=*) pool=optimised n=2 ;;
       ladder) [ -n "$pool" ] || pool=ladder ;;
       ladder-dev) pool=build n=3 ;;
       test | test-bench | gate) [ -n "$pool" ] || pool=heavy n=${HEAVY:-4} ;;
