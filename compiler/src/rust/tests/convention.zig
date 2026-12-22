@@ -455,6 +455,8 @@ fn agree(comptime target: Target, comptime s: Signature, a: A, types: *Types, bu
 }
 
 test "rust.code convention calls, exports and thunks agree with Zig in both directions" {
+    // Zig's own x86-64 generator, which tools/fast.sh builds with, does not pass f16 as C does.
+    if (@import("builtin").zig_backend == .stage2_x86_64) return error.SkipZigTest;
     if (native.callable.len == 0) return error.SkipZigTest;
     var random = std.Random.DefaultPrng.init(0x1221);
     const rng = random.random();
