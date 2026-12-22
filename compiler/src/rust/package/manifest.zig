@@ -138,12 +138,12 @@ pub fn parseTables(a: A, tables: []const Table, dir: S, workspace: ?[]const Tabl
     const ws = workspace orelse tables;
     const pkg = try packageTable(a, tables, ws);
     const edition = pkg.get("edition") orelse "2015";
-    if (!eq(edition, "2015") and !eq(edition, "2018") and !eq(edition, "2021") and !eq(edition, "2024")) return error.ManifestEdition;
+    const ed = @import("../ext/types/edition.zig").manifest(edition) orelse return error.ManifestEdition;
     var p: m.Package = .{
         .name = pkg.get("name") orelse return error.MissingPackageName,
         .dir = dir,
         .version = pkg.get("version") orelse "0.0.0",
-        .edition = .fromString(edition),
+        .edition = ed,
         .links = pkg.get("links"),
         .rust_version = pkg.get("rust-version"),
     };
@@ -154,7 +154,11 @@ pub fn parseTables(a: A, tables: []const Table, dir: S, workspace: ?[]const Tabl
     if (resolver) |s| {
         if (s.len != 1 or s[0] < '1' or s[0] > '3') return error.ManifestResolver;
         p.resolver = s[0] - '0';
-    } else p.resolver = if (eq(edition, "2024")) 3 else if (eq(edition, "2021")) 2 else 1;
+    } else p.resolver = switch (ed) {
+        .rust2024, .blaze => 3,
+        .rust2021 => 2,
+        .rust2015, .rust2018 => 1,
+    };
 
     var deps: std.ArrayList(m.Dep) = .empty;
     var features: std.ArrayList(m.Feature) = .empty;
