@@ -70,7 +70,7 @@ fn collect(a: A, io: Io, root: []const u8, packages: *std.ArrayList(Package)) !v
     }.before);
 }
 
-const no_outputs = "gap: build outputs";
+pub const no_outputs = "gap: build outputs";
 
 fn label(buffer: *[256]u8, fault: defs.Fault) !S {
     const text = try std.fmt.bufPrint(buffer, "{t}: {s}", .{ fault.code, fault.text[0..@min(200, fault.text.len)] });
