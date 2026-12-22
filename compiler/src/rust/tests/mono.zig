@@ -193,6 +193,7 @@ test "rust.mono constants and statics keep their memory from evaluation to nativ
         .{ "struct Ops { n: i32, run: fn(i32) -> i32, next: Next } enum Next { None, Some(&'static Ops) } fn same<T>(x: T) -> T { x } fn double(n: i32) -> i32 { n * 2 } static A: Ops = Ops { n: 7, run: double, next: Next::Some(&B) }; static B: Ops = Ops { n: 9, run: same::<i32>, next: Next::None }; fn go(o: &Ops) -> i32 { let n = (o.run)(o.n); match o.next { Next::None => n, Next::Some(o) => n * 10 + go(o) } } fn run() -> i32 { go(&A) }", 149 },
         .{ "enum Hook { Off, On(fn() -> i32) } fn seven() -> i32 { 7 } static mut H: Hook = Hook::Off; static G: Hook = Hook::On(seven); fn call(h: &Hook) -> i32 { match h { Hook::Off => 1, Hook::On(f) => f() } } fn run() -> i32 { unsafe { let n = call(&*(&raw const H)); H = Hook::On(seven); n * 100 + call(&*(&raw const H)) * 10 + call(&G) } }", 177 },
         .{ "static COUNT: fn(i32) -> i32 = count; fn count(n: i32) -> i32 { match n { 0 => 3, _ => COUNT(n - 1) + 1 } } fn run() -> i32 { COUNT(4) }", 7 },
+        .{ "macro_rules! fold { ($($n:literal)*) => { 0 $(+ step::<$n>() * 3 + step::<{ $n + 1 }>())* } } fn step<const N: i32>() -> i32 { N } fn run() -> i32 { fold!(1 2) }", 14 },
         .{ "struct W<const M: Mode>; impl<const M: Mode> W<M> { fn get(&self) -> i32 { read(M) } } const L: Mode = Mode::Level(16); fn run() -> i32 { W::<L>.get() * 100 + W::<{ Mode::Pair(1, 2) }>.get() }", 1603 },
     }) |case| {
         var arena = std.heap.ArenaAllocator.init(t.allocator);

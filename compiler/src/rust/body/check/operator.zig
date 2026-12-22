@@ -412,6 +412,8 @@ pub fn field(c: anytype, e: E, x: @FieldType(h.Node, "field"), initial: T) anyer
     defer calls.place(c, mark, e);
     var base = initial;
     const mut = mutating(c, e);
+    // A field that this body may not name does not stand in the way of one behind a deref.
+    var hidden: ?T = null;
     for (0..64) |_| {
         base = try calls.known(c, base);
         switch (c.ts.get(base)) {
@@ -426,7 +428,12 @@ pub fn field(c: anytype, e: E, x: @FieldType(h.Node, "field"), initial: T) anyer
                 return elems[i].term();
             },
             .adt => {
-                if (try @import("mod.zig").project(c, e, base, x.name)) |value| return value;
+                if (try @import("mod.zig").project(c, e, base, x.name)) |found| switch (found) {
+                    .value => |value| return value,
+                    .private => if (hidden == null) {
+                        hidden = base;
+                    },
+                };
             },
             .ref => |r| {
                 base = c.table.shallow(r.ty);
@@ -435,14 +442,18 @@ pub fn field(c: anytype, e: E, x: @FieldType(h.Node, "field"), initial: T) anyer
             },
             .param, .dynamic => {},
             .infer => return error.InferredFieldReceiver,
-            else => return c.fault(e, .no_field, base, .err),
+            else => return missing(c, e, base, hidden),
         }
         var s = solver.Solver(@TypeOf(c.q)).init(c.q, &c.table, c.cache, try calls.environment(c));
-        const next = try deref(c, &s, base) orelse return c.fault(e, .no_field, base, .err);
+        const next = try deref(c, &s, base) orelse return missing(c, e, base, hidden);
         try step(c, e, x.value, base, next, mutability(if (mut) .mutable else .shared));
         base = next;
     }
     return error.FieldDerefDepth;
+}
+
+fn missing(c: anytype, e: E, last: T, hidden: ?T) !T {
+    return if (hidden) |t| c.fault(e, .private, t, .err) else c.fault(e, .no_field, last, .err);
 }
 
 /// Whether dereferencing `from` arrives at what the shared reference `to` points at.
