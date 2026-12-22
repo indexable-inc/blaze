@@ -37,7 +37,7 @@ pub const Edge = struct { from: Node, to: Node, guess: bool = false, at: @FieldT
 /// A node with an identity of its own. A placeholder stands for every
 /// lifetime at once, so nothing made before it can depend on it. A `thread`
 /// one is the address of a thread-local: it outlives nothing but this body.
-/// A projection also outlives what everything that flows into `args` outlives.
+/// A projection also outlives what everything with an edge into `args` outlives.
 /// `subject`: the erased generic type that the node stands for, when its name holds no lifetime.
 pub const Rigid = struct { node: Node, placeholder: bool = false, thread: bool = false, args: ?Node = null, subject: ?T = null };
 /// The records of `typed.Outlives` whose edges exist.
@@ -109,8 +109,9 @@ pub fn Constraints(comptime Q: type) type {
         env: []const Row = &.{},
         erased_env: T = .no_args,
         subjects: IdMap(T, Node) = .empty,
-        /// The projections with a promise, as the promise wrote them, by their erased type.
-        promised: IdMap(T, T) = .empty,
+        /// The projections with a promise, as the promises wrote them, by their erased type.
+        promised: IdMap(T, std.ArrayList(T)) = .empty,
+        due: std.ArrayList(Due) = .empty,
         landed: IdMap(T, void) = .empty,
         quiets: IdMap(T, bool) = .empty,
         erasures: IdMap(T, T) = .empty,
@@ -524,10 +525,11 @@ pub fn Constraints(comptime Q: type) type {
 
         /// A generic type of the owner as something that must outlive.
         fn subject(s: *S, t: T) !Node {
-            const erased = try s.erase(t);
-            if (s.subjects.get(erased)) |n| return n;
+            const slot = try s.subjects.getOrPut(s.a, t);
+            if (slot.found_existing) return slot.value_ptr.*;
             const n = try s.universal();
-            try s.subjects.put(s.a, erased, n);
+            slot.value_ptr.* = n;
+            const erased = try s.erase(t);
             if ((try s.all(erased)).len == 0) s.rigid.items[s.rigid.items.len - 1].subject = erased;
             const k = s.ts.get(t);
             if (k == .alias and k.alias.kind == .projection) {
@@ -764,15 +766,8 @@ pub fn Constraints(comptime Q: type) type {
                 .alias => |v| {
                     const own_bounds: []const T = if (v.kind == .free) &.{} else try s.lasts(t);
                     for (own_bounds) |region| if (try s.free(region) == static) return;
-                    if (v.kind == .projection) if (s.promised.get(try s.erase(t))) |same| {
-                        const guess = s.guess;
-                        defer s.guess = guess;
-                        s.guess = true;
-                        // The promise is about these lifetimes only.
-                        try s.equate(t, same);
-                        s.guess = guess;
-                        return s.edge(try s.subject(t), r);
-                    };
+                    if (v.kind == .projection and s.promised.contains(try s.erase(t)))
+                        return s.due.append(s.a, .{ .t = t, .to = r, .at = s.at, .out = s.out, .guess = s.guess });
                     if (own_bounds.len != 0) return s.edge(try s.free(own_bounds[0]), r);
                     // The body around a closure may know this of the value and not of the arguments.
                     if (v.kind == .projection and (try s.all(t)).len == 0) return s.edge(try s.subject(t), r);
@@ -787,6 +782,48 @@ pub fn Constraints(comptime Q: type) type {
                     _ = try fold.mapChildren(s.ts, t, &w);
                 },
             }
+        }
+        /// A projection that must outlive `to`, where a promise names the same one with some lifetimes.
+        /// Whether they are the ones here, only the equalities of the whole body say.
+        const Due = struct { t: T, to: Node, at: @FieldType(Edge, "at"), out: @FieldType(S, "out"), guess: bool };
+        fn decide(s: *S) !void {
+            if (s.due.items.len == 0) return;
+            var edges: std.AutoHashMapUnmanaged([2]Node, void) = .empty;
+            const same = try s.a.alloc(Node, s.nodes);
+            for (same, 0..) |*n, own_node| n.* = @intCast(own_node);
+            for ([_][]const Edge{ s.hard.items, s.returned.items }) |list| for (list) |e| {
+                if (e.from == unknown or e.to == unknown) continue;
+                try edges.put(s.a, .{ e.from, e.to }, {});
+                if (edges.contains(.{ e.to, e.from })) same[root(same, e.from)] = root(same, e.to);
+            };
+            // Its arguments can add another.
+            var i: usize = 0;
+            while (i < s.due.items.len) : (i += 1) {
+                const due = s.due.items[i];
+                s.at = due.at;
+                s.out = due.out;
+                s.guess = due.guess;
+                const mine = try s.all(due.t);
+                for (s.promised.get(try s.erase(due.t)).?.items) |t| {
+                    const theirs = try s.all(t);
+                    if (mine.len != theirs.len) continue;
+                    for (mine, theirs) |x, y| {
+                        if (x.node == unknown or root(same, x.node) != root(same, y.node)) break;
+                    } else {
+                        try s.edge(try s.subject(t), due.to);
+                        break;
+                    }
+                } else {
+                    s.guess = true;
+                    try s.outlive(s.ts.get(due.t).alias.args, due.to, 0);
+                }
+            }
+            s.guess = false;
+        }
+        fn root(same: []Node, n: Node) Node {
+            var at = n;
+            while (same[at] != at) : (at = same[at]) same[at] = same[same[at]];
+            return at;
         }
         const Outlive = struct {
             s: *S,
@@ -1941,9 +1978,9 @@ pub fn Constraints(comptime Q: type) type {
                     s.vague = true;
                 } else {
                     const slot = try s.promised.getOrPut(s.a, try s.erase(t));
-                    if (!slot.found_existing) slot.value_ptr.* = t;
-                    // Two promises about lifetimes that may differ share one node.
-                    if (slot.value_ptr.* != t) s.vague = true else try s.known.append(s.a, .{ .at = s.at, .from = try s.subject(t), .to = r });
+                    if (!slot.found_existing) slot.value_ptr.* = .empty;
+                    if (std.mem.findScalar(T, slot.value_ptr.items, t) == null) try slot.value_ptr.append(s.a, t);
+                    try s.known.append(s.a, .{ .at = s.at, .from = try s.subject(t), .to = r });
                 },
                 .ref => |v| {
                     try s.promise(v.region, r, above + 1);
@@ -2213,6 +2250,7 @@ pub fn Constraints(comptime Q: type) type {
             try s.signature();
             s.out = .hard;
             try s.walk();
+            try s.decide();
         }
     };
 }

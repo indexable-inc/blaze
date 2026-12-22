@@ -198,6 +198,8 @@ fn Analysis(comptime Q: type) type {
         queued: []bool = &.{},
         span: usize = 0,
         promised: []u64 = &.{},
+        /// What the arguments of each projection hold, by its rigid node.
+        named: []std.ArrayList(Part) = &.{},
         fault: ?Fault = null,
 
         // Which loans hold where. A slot is a local that can be used, or one that can be ended.
@@ -602,6 +604,14 @@ fn Analysis(comptime Q: type) type {
                 const to = index.get(e.to) orelse continue;
                 if (from != n) s.promise(to)[from / 64] |= @as(u64, 1) << @truncate(from);
             }
+            var ends: IdMap(Node, usize) = .empty;
+            s.named = try s.a.alloc(std.ArrayList(Part), n);
+            for (s.c.rigid.items, s.named, 0..) |r, *part, i| {
+                part.* = .empty;
+                if (r.args) |args| try ends.put(s.a, args, i);
+            }
+            if (ends.count() != 0) for (s.c.hard.items) |e| if (ends.get(e.to)) |i|
+                try s.named[i].append(s.a, if (index.get(e.from)) |k| .{ .rigid = k } else .{ .node = e.from });
             // Whatever outlives 'static outlives everything.
             for (0..2) |_| {
                 for (0..n) |k| for (0..n + 1) |i| if (s.promise(i)[k / 64] >> @truncate(k) & 1 != 0) {
@@ -637,6 +647,7 @@ fn Analysis(comptime Q: type) type {
             }
             return null;
         }
+        const Part = union(enum) { rigid: usize, node: Node };
         fn promise(s: *S, i: usize) []u64 {
             return s.promised[i * s.span ..][0..s.span];
         }
@@ -646,19 +657,22 @@ fn Analysis(comptime Q: type) type {
         fn outlives(s: *S, j: usize, i: usize, above: usize) error{OutOfMemory}!bool {
             if (s.promise(i)[j / 64] >> @truncate(j) & 1 != 0) return true;
             if (above == 8) return false;
-            const args = s.c.rigid.items[j].args orelse return false;
-            if (try s.contents(args, j, i, above)) return true;
-            // What must outlive an argument also reaches it, the projection itself included. An argument
-            // that is one of the caller's lifetimes needs only that lifetime to outlive `i`.
-            for ([_][]const constrain.Edge{ s.c.hard.items, s.c.returned.items }) |edges| for (edges) |e| {
-                if (e.to != args or try s.contents(e.from, j, i, above)) continue;
-                for (s.c.rigid.items, 0..) |r, k| {
-                    const bit = s.loans.items.len + k;
-                    if (r.subject != null or r.args != null or r.placeholder or s.set(e.from)[bit / 64] >> @truncate(bit) & 1 == 0) continue;
-                    if (try s.outlives(k, i, above + 1) and (e.from == r.node or try s.proven(e.from, r.node) != null)) break;
-                } else return false;
-            };
+            if (s.c.rigid.items[j].args == null) return false;
+            for (s.named[j].items) |part| if (!switch (part) {
+                .rigid => |k| k == s.c.rigid.items.len or try s.outlives(k, i, above + 1),
+                .node => |n| try s.contents(n, j, i, above) or try s.sameAs(n, i, above),
+            }) return false;
             return true;
+        }
+        /// Whether `n` is one of the caller's lifetimes, and that one outlives rigid `i`. What must
+        /// outlive it also reaches it, the projection that holds it included, so `contents` cannot tell.
+        fn sameAs(s: *S, n: Node, i: usize, above: usize) error{OutOfMemory}!bool {
+            const got = s.set(n);
+            for (s.c.rigid.items, s.loans.items.len.., 0..) |r, bit, k| {
+                if (r.subject != null or r.args != null or r.placeholder or got[bit / 64] >> @truncate(bit) & 1 == 0) continue;
+                if (try s.outlives(k, i, above + 1) and try s.proven(n, r.node) != null) return true;
+            }
+            return false;
         }
         /// Whether all that reaches `n` outlives rigid `i`. That `j` does is what is asked.
         fn contents(s: *S, n: Node, j: usize, i: usize, above: usize) error{OutOfMemory}!bool {
