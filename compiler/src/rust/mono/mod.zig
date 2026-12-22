@@ -690,7 +690,13 @@ pub const Queue = struct {
                 .term, .zero_sized => {},
             }
             // Functions lower in parallel and cannot add data.
-            if (self.program == null) try self.pool.reach(self.ts, out);
+            if (self.program == null) {
+                try self.pool.reach(self.ts, out);
+                while (self.pool.wanted.pop()) |item| {
+                    try self.demand(item, depth + 1);
+                    try self.addressed(item, depth + 1);
+                }
+            }
         }
         return out;
     }
@@ -848,7 +854,7 @@ pub const Queue = struct {
         var i: usize = 0;
         while (i < self.jobs.items.len) : (i += 1) try self.prepare(i);
         try @import("effects/mod.zig").check(self);
-        try self.pool.finish();
+        try self.pool.finish(&self.ids);
         const n = self.jobs.items.len;
         try self.out.module.functions.resize(self.a, n);
         if (workers != null and n >= 2) {
