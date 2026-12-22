@@ -77,7 +77,7 @@ fn numericCandidate(c: anytype, s: anytype, tr: Def, self: T, pred: T) !bool {
 }
 
 fn possibleHead(c: anytype, env: T, tr: Def, self: T) !bool {
-    const Key = @import("../../items/query.zig").SelfKey;
+    const Key = @import("../../types/query.zig").SelfKey;
     if (c.ts.tag(self) == .via) return true;
     const key = Key.of(c.ts, self);
     if (key == .dynamic or c.q.langOf(tr) != null or (try c.q.trait(tr)).flags.auto) return true;
@@ -100,7 +100,7 @@ fn possibleHead(c: anytype, env: T, tr: Def, self: T) !bool {
 /// Whether an impl or a where clause names a type with this constructor.
 /// Reads the index only, so a "no" costs no proof.
 pub fn headed(c: anytype, env: T, tr: Def, self: T) !bool {
-    const Key = @import("../../items/query.zig").SelfKey;
+    const Key = @import("../../types/query.zig").SelfKey;
     const key = Key.of(c.ts, self);
     var it = c.q.implsOf(tr, key);
     if (it.next() != null) return true;
@@ -734,7 +734,7 @@ test "rust.body method forwarding through fields" {
 
 test "rust.body method search leaves a gated item for last" {
     const std = @import("std");
-    const across = @import("../../types/solve/source_test.zig").across;
+    const across = @import("../../tests/solve.zig").across;
     const dep = "#[lang=\"sized\"] pub trait Z{} #[stable(feature=\"s\",since=\"1\")] pub struct M; #[unstable(feature=\"gate\",issue=\"none\")] impl M{pub fn a(&self)->u8{0} pub fn u(&self)->u8{0} #[stable(feature=\"s\",since=\"1\")] pub fn s(&self)->u8{0}} " ++
         "pub trait S{#[unstable(feature=\"gate\",issue=\"none\")] fn b(&self)->u8{2}} impl S for M{}";
     const mine = " use dep::{M,S}; trait T{fn a(&self)->u16;fn b(&self)->u16;fn s(&self)->u16;} impl T for M{fn a(&self)->u16{1} fn b(&self)->u16{1} fn s(&self)->u16{1}} trait W{fn u(self)->u16;} impl W for &&M{fn u(self)->u16{1}}";

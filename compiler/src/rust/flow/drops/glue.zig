@@ -394,7 +394,7 @@ fn apply(a: A, ts: ty.Types, solver: anytype, b: *const g.Body) !g.Body {
 }
 
 const Fixture = struct {
-    const query = @import("../../items/query.zig");
+    const query = @import("../../types/query.zig");
     const root = Def.fromRaw(1);
     const leaf = Def.fromRaw(2);
     const tr = Def.fromRaw(3);

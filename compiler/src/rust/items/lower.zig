@@ -7,7 +7,7 @@ const fold = @import("../types/fold.zig");
 const paths = @import("paths.zig");
 const params = @import("generics.zig");
 const Context = @import("context.zig").Context;
-const Error = @import("query.zig").Error;
+const Error = @import("../types/query.zig").Error;
 const Def = ids.Def;
 const Index = tree.Index;
 

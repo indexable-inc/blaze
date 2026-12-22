@@ -532,7 +532,7 @@ fn Builder(comptime Names: type) type {
                     break :blk .{ .struct_ = .{ .path = try b.named(x.path), .fields = .{ .start = start, .len = @intCast(enabled.len) }, .base = if (x.base != .none) .{ .value = try b.expr(x.base) } else if (x.rest == .yes) .rest else .none } };
                 },
                 .expr_yeet => return error.YeetExpression,
-                .expr_for => |x| if (x.kind == .@"inline") return @import("../../ext/comptime/lower.zig").loop(b, i, x) else try sugar.forLoop(b, i, x),
+                .expr_for => |x| if (x.kind == .@"inline") return @import("comptime.zig").loop(b, i, x) else try sugar.forLoop(b, i, x),
                 .expr_try => |x| try sugar.question(b, i, x.value),
                 .expr_await => |x| try sugar.awaitExpr(b, i, x.value),
                 .expr_builtin => |x| try builtin.lower(b, i, x),

@@ -205,7 +205,7 @@ pub fn assign(c: *C, dest: Slot, r: g.Rvalue) !void {
 }
 
 const Def = @import("../ids.zig").Def;
-const items = @import("../items/query.zig");
+const items = @import("../types/query.zig");
 const Database = struct {
     definition: items.Adt,
     fields: [2]ty.Ty,

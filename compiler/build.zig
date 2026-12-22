@@ -75,10 +75,16 @@ fn buildBlaze(b: *std.Build) void {
     b.step("to-blaze", "Convert Zig to Blaze").dependOn(&converted.step);
     const converter_tests = b.addTest(.{ .name = "to_blaze", .root_module = to_blaze });
     check.dependOn(&converter_tests.step);
+    // The order of the front end's parts; it reads the whole tree, so it always runs.
+    const layers = b.addRunArtifact(b.addExecutable(.{ .name = "layers", .root_module = b.createModule(.{ .root_source_file = b.path("layers.zig"), .target = b.graph.host }) }));
+    layers.addDirectoryArg(b.path("src/rust"));
+    layers.has_side_effects = true;
+    check.dependOn(&layers.step);
     // Everything a change needs before landing, in one parallel run.
     const gate = b.step("gate", "Format check, correctness tests, and Linux and Windows type checks");
     gate.dependOn(&b.addRunArtifact(converter_tests).step);
-    gate.dependOn(&b.addFmt(.{ .check = true, .paths = &.{ b.path("src"), b.path("tools/to_blaze"), b.path("build.zig"), b.path("test_runner.zig") } }).step);
+    gate.dependOn(&layers.step);
+    gate.dependOn(&b.addFmt(.{ .check = true, .paths = &.{ b.path("src"), b.path("tools/to_blaze"), b.path("build.zig"), b.path("layers.zig"), b.path("test_runner.zig") } }).step);
     for ([_]std.Target.Query{
         .{ .cpu_arch = .x86_64, .os_tag = .linux, .abi = .gnu },
         .{ .cpu_arch = .aarch64, .os_tag = .linux, .abi = .gnu },
