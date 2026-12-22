@@ -89,7 +89,7 @@ pub const Program = struct {
         const symbols = front.symbols;
         const before = symbols.*;
         symbols.* = image.root.symbols.it.*;
-        p.edit(compared, a, backing, image.root, plan, front, reader) catch |err| {
+        p.edit(compared, a, backing, image.root, plan, front, reader, lanes) catch |err| {
             symbols.* = before;
             image.close();
             if (err != error.NotSpliced) return err;
@@ -100,7 +100,7 @@ pub const Program = struct {
         return true;
     }
 
-    fn edit(p: *Program, compared: Settled.Compared, a: A, backing: A, root: *Root, plan: *session.Plan, front: *session.Session, reader: files.Reader) !void {
+    fn edit(p: *Program, compared: Settled.Compared, a: A, backing: A, root: *Root, plan: *session.Plan, front: *session.Session, reader: files.Reader, lanes: usize) !void {
         const db = root.db;
         const lower = front.base.?;
         const own = db.crates[lower.crates.len..];
@@ -124,6 +124,7 @@ pub const Program = struct {
         db.base = lower;
         db.index.base = &lower.index;
         db.above = &@import("../rust/mono/mod.zig").above;
+        try db.memo.staff(@intCast(lanes));
         root.global.mount(lower.types.global);
         var edited: std.ArrayList(session.Def) = .empty;
         var found: usize = 0;
@@ -270,6 +271,8 @@ const Rig = struct {
             db.* = try p.front.queries(rig.lanes);
             break :blk db;
         };
+        // Each can wait for an answer of another.
+        try t.expectEqual(rig.lanes, db.memo.waiting.items.len);
         const at: ?verdicts.At = if (keeping) .{ .home = rig.root, .base = place.key } else null;
         const report = try verdicts.judge(mem, t.allocator, t.io, db, try p.crates(mem), &p.plan, p.keys, at, if (keeping) &program.own else null, .{ .pool = rig.pool });
         var out: std.Io.Writer.Allocating = .init(a);
@@ -378,5 +381,33 @@ test "rust.reuse permanent: a fault is told while a file that is not plain sourc
             try t.expectEqual(null, said.edited);
             try t.expectEqualStrings(whole.text, said.text);
         }
+    }
+}
+
+test "rust.reuse permanent: 18 jobs wait for each other's answers in the image of a program" {
+    if (@import("builtin").os.tag == .windows) return error.SkipZigTest;
+    const t = std.testing;
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const rig: Rig = try .init(a, tmp.dir, 18);
+    defer rig.pool.deinit();
+    try tmp.dir.writeFile(t.io, .{ .sub_path = "app/src/main.rs", .data = "fn main() {}" });
+    // Each body needs the types behind all others, which only those bodies tell.
+    for (0..12) |i| {
+        var lib: std.ArrayList(u8) = .empty;
+        try lib.appendSlice(a, "pub trait Of { fn of(&self)->i32; } impl Of for i32 { fn of(&self)->i32 {*self} }\n");
+        for (0..24) |f| {
+            try lib.print(a, "pub fn f{d}()->impl Of {{", .{f});
+            for (f + 1..24) |g| try lib.print(a, "f{d}().of();", .{g});
+            try lib.print(a, "{d}}}\n", .{i});
+        }
+        try tmp.dir.writeFile(t.io, .{ .sub_path = "app/src/lib.rs", .data = lib.items });
+        const said = try rig.check(a, true);
+        errdefer std.debug.print("check {d}: {?t}\n{s}\n", .{ i, said.refused, said.text });
+        try t.expect(!said.faults);
+        try t.expectEqual(if (i < 2) null else @as(?usize, 24), said.edited);
     }
 }

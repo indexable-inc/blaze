@@ -63,7 +63,7 @@ pub const Table = struct {
     views: []*const anyopaque,
     lock: Lock = .{},
     /// By lane, under `lock`.
-    waiting: std.ArrayList(?Edge),
+    waiting: std.ArrayList(?Edge) = .empty,
     /// Checked bodies and graphs that were computed here, not mapped with an image.
     bodies: std.atomic.Value(u32) = .init(0),
 
@@ -75,9 +75,15 @@ pub const Table = struct {
         const n = std.math.mul(usize, total, width) catch return error.OutOfMemory;
         const states = try a.alloc(State, n);
         @memset(states, .init(vacant));
-        var waiting: std.ArrayList(?Edge) = .empty;
-        try waiting.appendNTimes(a, null, lanes);
-        return .{ .a = a, .states = states, .views = try a.alloc(*const anyopaque, n), .waiting = waiting };
+        var t: Table = .{ .a = a, .states = states, .views = try a.alloc(*const anyopaque, n) };
+        try t.staff(lanes);
+        return t;
+    }
+
+    /// For so many lanes. An image has none.
+    pub fn staff(t: *Table, lanes: u32) A.Error!void {
+        t.waiting = .empty;
+        try t.waiting.appendNTimes(t.a, null, lanes);
     }
 
     /// The number of one more lane.
