@@ -1274,6 +1274,16 @@ test "rust.flow a closure's call lifetime is owed to the body around it through 
     });
 }
 
+test "rust.flow the temporaries of a matched value live as long as the statement" {
+    try sources(false, [_]struct { []const u8, u16 }{
+        .{ "fn f(s:&str) {w(&match h(s).get(){O::A(x)=>x,O::B=>return})} struct W<'a>(&'a str); fn h<'a>(s:&'a str)->W<'a>{W(s)} enum O<T>{A(T),B} impl<'a> W<'a>{fn get(&self)->O<&str>{O::B}} fn w(q:&&str){}", 0 },
+        .{ "fn f(s:&str) {u(match h(s).get(){O::A(x)=>x,O::B=>\"\"})} struct W<'a>(&'a str); fn h<'a>(s:&'a str)->W<'a>{W(s)} enum O<T>{A(T),B} impl<'a> W<'a>{fn get(&self)->O<&str>{O::B}} fn u(q:&str){}", 0 },
+        .{ "fn f(s:&str,b:bool) {u(match b{true=>h(s).get(),false=>\"\"})} struct W<'a>(&'a str); fn h<'a>(s:&'a str)->W<'a>{W(s)} impl<'a> W<'a>{fn get(&self)->&str{\"\"}} fn u(q:&str){}", 716 },
+        .{ "fn f() {let mut v=1; t(match G(&mut v).n(){x=>x},&v)} struct G<'a>(&'a mut i32); impl<'a> G<'a>{fn n(&self)->i32{1}} impl<'a> D for G<'a>{fn release(&mut self){}} fn t(a:i32,b:&i32){}", 502 },
+        .{ "fn f(s:&str) {let x=match h(s).get(){O::A(x)=>x,O::B=>\"\"}; u(x)} struct W<'a>(&'a str); fn h<'a>(s:&'a str)->W<'a>{W(s)} enum O<T>{A(T),B} impl<'a> W<'a>{fn get(&self)->O<&str>{O::B}} fn u(q:&str){}", 716 },
+    });
+}
+
 test "rust.flow a borrowed constant lives forever" {
     try sources(false, [_]struct { []const u8, u16 }{
         .{ "fn f()->&'static [i32] {const S:&[i32]=&[1,-2]; S}", 0 },

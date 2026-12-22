@@ -800,6 +800,7 @@ pub fn match(s: anytype, e: hir.Expr, d: g.Place) anyerror!void {
         s.start(next);
     }
     // Exhaustiveness is a precondition of fault-free typed bodies.
+    // The matched value and its temporaries live as long as the statement around the match.
     s.finish(.unreachable_, o);
     s.start(join);
 }

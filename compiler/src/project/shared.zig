@@ -246,7 +246,7 @@ test "rust.session programs share the crates that they are built from" {
             var db = try front.queries(1);
             var q = db.worker(a, 0);
             // A number that this program does not use has a crate without definitions.
-            for (db.crates) |c| if (c.rootModule()) |d| try t.expectEqual(d.crate, c.options.id);
+            for (db.crates) |c| if (c.rootModule()) |d| try t.expectEqual(c.options.id, d.owner());
             try q.buildIndex();
             const root = plan.built[list.len - 1].?;
             try t.expectEqual(0, root.faults().len);
