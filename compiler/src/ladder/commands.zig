@@ -131,6 +131,7 @@ const owned = [_]struct { name: S, files: []const [2]S, program: bool, first: []
             \\fn main() {
             \\    println!("cargo:rustc-check-cfg=cfg(from_script)");
             \\    println!("cargo:rustc-cfg=from_script");
+            \\    println!("cargo:rerun-if-changed=build.rs");
             \\    let out = std::env::var("OUT_DIR").unwrap();
             \\    std::fs::write(std::path::Path::new(&out).join("made.rs"), "pub const MADE: u64 = N;").unwrap();
             \\}
@@ -171,10 +172,16 @@ fn ownPackages(a: A, io: Io, blaze: S, base: S, w: *Io.Writer) !usize {
         const cold = try timed(a, io, &.{ blaze, "check", dir });
         var good = cold.status == p.status and std.mem.indexOf(u8, cold.text, p.says) != null;
         for (p.first) |text| good = good and std.mem.indexOf(u8, cold.text, text) != null;
-        const commands = [_]S{ "check", "build", "check" };
+        const commands = [_]S{ "check", "build", "check", "edit", "check" };
         var last = cold;
-        for (commands[0..if (p.program) 3 else 1]) |command| {
+        for (commands[0..if (p.program) commands.len else 1]) |command| {
             if (!good) break;
+            if (std.mem.eql(u8, command, "edit")) {
+                const at = try path.join(a, &.{ dir, "src", "main.rs" });
+                const text = try Io.Dir.cwd().readFileAlloc(io, at, a, .limited(1 << 20));
+                try Io.Dir.cwd().writeFile(io, .{ .sub_path = at, .data = try std.mem.concat(a, u8, &.{ text, added }) });
+                continue;
+            }
             last = try timed(a, io, &.{ blaze, command, dir });
             good = last.status == p.status and std.mem.indexOf(u8, last.text, p.says) != null;
             // What was made is not made again, and what ran does not run again.

@@ -42,6 +42,15 @@ pub const Place = struct {
         return .{ .store = store, .records = records, .probes = try Io.Dir.cwd().createDirPathOpen(store.io, try path.join(a, &.{ store.home, "probes" }), .{}) };
     }
 
+    /// `corpus` is the store of published packages, and `base` the library.
+    fn reruns(p: Place, a: A, corpus: host.images.Store, base: S) !*host.reruns.Reruns {
+        const result = try a.create(host.reruns.Reruns);
+        const src = try path.join(a, &.{ path.dirname(corpus.home) orelse return error.InvalidHostStore, "src" });
+        const dir = try Io.Dir.cwd().createDirPathOpen(p.store.io, try path.join(a, &.{ p.store.home, "reruns" }), .{});
+        result.* = .{ .a = a, .io = p.store.io, .dir = dir, .published = try a.dupe(S, &.{ src, base }) };
+        return result;
+    }
+
     fn close(p: Place) void {
         p.records.close(p.store.io);
         p.probes.close(p.store.io);
@@ -250,6 +259,13 @@ pub const Replay = struct {
             }
         };
         const base = try session.pinned(a);
+        if (self.making != null) if (self.own) |own| {
+            self.cache.reruns = try own.reruns(a, self.store, base);
+        };
+        defer if (self.cache.reruns) |r| {
+            r.dir.close(r.io);
+            self.cache.reruns = null;
+        };
         var found = try self.cache.collect(a, plan.units, plan.needed, Supply{ .a = a, .store = self.store, .own = self.own, .making = self.making != null, .base = base });
         const records = self.cache.store.?;
         const published: Place = .{ .store = self.store, .records = records, .probes = records };
@@ -278,6 +294,8 @@ pub const Replay = struct {
                 making.library = lib;
                 break :blk lib;
             };
+            if (mine) making.cache.reruns = try self.own.?.reruns(a, self.store, base);
+            defer if (making.cache.reruns) |r| r.dir.close(r.io);
             live.probes = true;
             // Trees that the first look hashed.
             making.cache.hashes = self.cache.hashes;
@@ -450,12 +468,15 @@ pub const Live = struct {
         const stored = try expanders(a, l.published, l.own, l.base, all, needed_crates, &.{});
         const to = try path.join(a, &.{ dir, "new" });
         const compiler: host_program.Compiler = .{ .io = l.io, .library = l.library.?, .code = store.home, .stored = try homes(a, l.published, l.own), .workers = l.workers };
-        if (try compiler.compile(a, all, if (list == null) index else all.len - 1, outputs, stored, to)) |text| {
+        // The compiler reads real paths.
+        var seen: files.Reader.Seen = .{ .a = a, .dir = try Io.Dir.cwd().realPathFileAlloc(l.io, units[index].package.dir, a) };
+        if (try compiler.compile(a, all, if (list == null) index else all.len - 1, outputs, stored, &seen, to)) |text| {
             var line = Io.Writer.Allocating.init(l.a);
             for (try host_program.causes(a, text), 0..) |cause, i| try line.writer.print("{s}{f}", .{ if (i == 0) "" else "; ", cause });
             l.diagnostic = line.written();
             return error.HostProgramDoesNotCompile;
         }
+        if (list == null) try Io.Dir.cwd().writeFile(l.io, .{ .sub_path = try path.join(a, &.{ dir, "sources" }), .data = try std.mem.join(a, "\n", seen.files.keys()) });
         try (host.images.Builder{ .store = store }).adopt(a, id, store.native.?, to);
         l.compiled += 1;
         try l.w.print("  {s} in {d:.1} s\n", .{ name, @as(f64, @floatFromInt(now() - start)) / 1e9 });
@@ -507,7 +528,17 @@ pub const Live = struct {
         defer l.release();
         const found = try l.cache.collect(a, units, targets, l);
         l.release();
-        for (l.ran.values()) |*r| if (r.unit) |i| {
+        for (l.ran.keys(), l.ran.values()) |id, *r| if (r.unit) |i| {
+            if (l.cache.reruns) |reruns| if (found.outputs[i]) |output| {
+                const name = try path.join(a, &.{ path.dirname(try l.at(units[i]).store.program(a, id, .older)).?, "sources" });
+                // Without it nobody knows what the program is made of.
+                if (Io.Dir.cwd().readFileAlloc(l.io, name, a, .limited(16 << 20))) |text| {
+                    var list: std.ArrayList(S) = .empty;
+                    var lines = std.mem.tokenizeScalar(u8, text, '\n');
+                    while (lines.next()) |line| try list.append(a, line);
+                    try reruns.keep(a, i, units[i], list.items, output.ordered);
+                } else |err| if (err != error.FileNotFound) return err;
+            };
             r.* = .{ .unit = null, .checking = if (found.outputs[i]) |o| o.without.len != 0 else false };
         };
         for (found.macros, programs, 0..) |key, wanted, i| if (wanted and key != null) try l.macros(units, i, found.macros, found.outputs);

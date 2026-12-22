@@ -39,8 +39,8 @@ pub const Compiler = struct {
     }
 
     /// Writes the program of script `index` to `to`. Null, or why there is none. `scripts` and `macros` are what
-    /// the script's own libraries need.
-    pub fn compile(c: Compiler, a: A, units: []const Unit, index: usize, scripts: []const ?host.Output, macros: *const host.expander.Macros, to: S) !?S {
+    /// the script's own libraries need. `seen` gets the files that it is made of.
+    pub fn compile(c: Compiler, a: A, units: []const Unit, index: usize, scripts: []const ?host.Output, macros: *const host.expander.Macros, seen: ?*files.Reader.Seen, to: S) !?S {
         var plan = try session.Session.Plan.init(a, units, &.{index});
         plan.scripts = scripts;
         plan.macros = macros;
@@ -51,7 +51,7 @@ pub const Compiler = struct {
             try roots.appendSlice(a, try host.modules.siblings(a, c.io, unit));
         };
         var front = try c.library.program(a);
-        _ = try files.build(&plan, &front, .{ .io = c.io, .roots = roots.items }, c.workers);
+        _ = try files.build(&plan, &front, .{ .io = c.io, .roots = roots.items, .seen = seen }, c.workers);
         const db = try a.create(session.Database);
         db.* = try front.queries(if (c.workers) |p| @intCast(p.threadCount()) else 1);
         var why = Io.Writer.Allocating.init(a);

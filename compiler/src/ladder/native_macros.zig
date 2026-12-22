@@ -124,7 +124,7 @@ const Live = struct {
         const list = try host.macros.defined(a, l.io, if (unit.build_script) |script| try (plan.scripts[script] orelse return error.MissingBuildScriptOutput).apply(a, unit) else unit);
         const units = try host.macros.programUnits(a, l.io, plan.units, index, list, dir);
         const compiler: host_program.Compiler = .{ .io = l.io, .library = l.lib, .code = l.o.out, .stored = &.{l.replay.store.home}, .workers = l.workers, .names = true };
-        return compiler.compile(a, units, units.len - 1, plan.scripts, plan.macros.?, try path.join(a, &.{ dir, "program" }));
+        return compiler.compile(a, units, units.len - 1, plan.scripts, plan.macros.?, null, try path.join(a, &.{ dir, "program" }));
     }
 
     fn program(m: *const Macros, a: A, id: [32]u8) anyerror!?S {

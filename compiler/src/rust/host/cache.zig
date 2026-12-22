@@ -168,6 +168,8 @@ pub const Cache = struct {
     immutable: bool = false,
     hashes: std.StringHashMapUnmanaged(Digest) = .empty,
 
+    /// For packages that are being edited.
+    reruns: ?*@import("reruns.zig").Reruns = null,
     /// Names what expands the macros that a script calls.
     macros: S = "",
 
@@ -181,7 +183,7 @@ pub const Cache = struct {
         return digest;
     }
 
-    fn inputs(self: *Cache, a: A, library: S, source: S, out: S, env: []const Env) !Digest {
+    fn inputs(self: *Cache, a: A, library: S, source: S, tree: ?Digest, out: S, env: []const Env) !Digest {
         var h = Hash.init(.{});
         for ([_]S{ self.runner.worker, library }) |path| {
             add(&h, path);
@@ -199,7 +201,7 @@ pub const Cache = struct {
             }
         }
         add(&h, source);
-        add(&h, &try self.hashed(a, source, .tree));
+        add(&h, &(tree orelse try self.hashed(a, source, .tree)));
         var count: [8]u8 = undefined;
         std.mem.writeInt(u64, &count, self.runner.reads.len, .little);
         add(&h, &count);
@@ -270,7 +272,7 @@ pub const Cache = struct {
         var h = Hash.init(.{});
         add(&h, version);
         add(&h, &image.module_id);
-        add(&h, &try self.inputs(a, image.library, image.source, image.runtime.out_dir, env));
+        add(&h, &try self.inputs(a, image.library, image.source, if (self.reruns) |r| r.trees.get(image.module_id) else null, image.runtime.out_dir, env));
         for (without) |name| add(&h, name);
         return finish(&h);
     }
