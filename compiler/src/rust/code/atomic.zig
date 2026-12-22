@@ -6,6 +6,7 @@ const g = @import("../flow/graph.zig");
 const lower = @import("lower.zig");
 const eval = @import("eval.zig");
 const places = @import("places.zig");
+const floats = @import("floats.zig");
 const ssa = @import("../../ir/ssa/mod.zig");
 const V = ssa.ValueId;
 
@@ -104,7 +105,7 @@ pub fn emit(c: *lower.Context, s: Spec, dest: places.Slot, args: []const g.Opera
     const size = try width(t);
     const ptr = try c.operand(args[0]);
     for (args[1..]) |arg| if (try c.operandType(arg) != s.operand(c.ts, elem)) return error.CallArgumentType;
-    const x = if (args.len > 1) try c.operand(args[1]) else ssa.NONE;
+    const x = if (args.len > 1) try floats.bits(b, try c.operand(args[1]), .u64) else ssa.NONE;
     const result = switch (s.kind) {
         .load => try b.atomicLoad(size, ptr),
         .store => {
@@ -122,7 +123,7 @@ pub fn emit(c: *lower.Context, s: Spec, dest: places.Slot, args: []const g.Opera
         .nand, .min, .max => try retry(b, s.kind, t, ptr, x),
         .compare_exchange => {
             if (dest.derefs != 0 or dest.offset != null or dest.index != null) return error.GapNestedPair;
-            const old = try widen(b, size, try b.atomicCas(size, ptr, x, try c.operand(args[2])));
+            const old = try widen(b, size, try b.atomicCas(size, ptr, x, try floats.bits(b, try c.operand(args[2]), .u64)));
             return dest.writePair(c, .{ .lo = old, .hi = try b.cmp(.cmp_eq, old, x) });
         },
     };
@@ -135,6 +136,7 @@ pub fn evaluate(f: *eval.Frame, s: Spec, dest: eval.Slot, args: []const g.Operan
     if (s.kind == .fence) return;
     const src = try f.pointerOperand(args[0]);
     const elem = try f.pointee(src.t);
+    // Reading the bits as a number would lose what the pointer may reach.
     if (places.pointer(f.ts, elem)) return error.GapAtomicPointer;
     const t = try s.integer(f.ts, f.table, elem, dest.t);
     const bytes = t.bits / 8;

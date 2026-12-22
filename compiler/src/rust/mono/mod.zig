@@ -975,6 +975,8 @@ pub fn onTop(a: A, s: *Session, src: S, workers: ?*work.WorkPool, out: *Product,
 
 test {
     _ = @import("vectors.zig");
+    _ = @import("intrinsics.zig");
+    _ = @import("callable.zig");
     _ = native;
     _ = @import("effects/mod.zig");
     _ = @import("../tests/comptime.zig");
