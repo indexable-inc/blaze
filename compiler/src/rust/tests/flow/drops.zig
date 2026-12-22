@@ -206,11 +206,20 @@ test "rust.flow jumps out of n live values share their way down" {
 }
 
 // Nothing runs these: the audit of their drops is the test.
-test "rust.flow the audit owes nothing for a reference" {
+test "rust.flow the audit owes nothing for a reference or for a variant that a match ruled out" {
     var rows: @import("../programs.zig").Rows = .{};
     const traits = "#[lang=\"copy\"] trait Copy {} #[lang=\"drop\"] trait Drop {fn drop(&mut self);} #[lang=\"drop_glue\"] fn drop_glue<T>(_: &mut T) {} struct D(*mut i32,i32); impl Drop for D{fn drop(&mut self){unsafe{*self.0=*self.0*10+self.1;}}} enum R<T,E>{Ok(T),Err(E)} fn any<T>()->T{loop{}} ";
+    const many = comptime blk: {
+        var text: []const u8 = "enum A<T>{";
+        for (0..32) |i| text = text ++ std.fmt.comptimePrint("V{d}(u8),", .{i});
+        break :blk text;
+    };
+    const go = " fn go<T>(a:A<T>)->R<T,u8>{match a {A::S(s)=>R::Ok(s),A::V3(o)=>R::Err(o),_=>R::Err(1)}} fn f()->i32{if false {go::<D>(any());} 1}";
     inline for (.{
         "struct N<'a>(D,&'a mut D); fn eat(_:D){} fn go(n:N,d:D){eat(n.0); *n.1=d;} fn f()->i32{if false {go(any(),any());} 1}",
+        many ++ "S(T)}" ++ go,
+        many ++ "S(T),W(T)}" ++ go,
+        "enum A<T>{B(T),V3(u8),S(T)}" ++ go,
     }) |row| rows.check(@import("../programs.zig").expectSourceIn(.rust2024, traits ++ row, 1));
     try rows.end();
 }
