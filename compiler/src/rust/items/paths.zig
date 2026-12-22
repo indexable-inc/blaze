@@ -240,7 +240,7 @@ fn inferred(q: anytype, d: Def, subject: ty.Ty, name: ids.Symbol, self_owner: ?D
         if (q.kind(item) == .impl and self_owner == item) {
             const trait_node = q.node(item).item_impl.trait;
             if (trait_node != .none) {
-                var ctx: Context = .{};
+                var ctx: Context = .{ .impl_region = @import("generics.zig").implSelfRegions(q, item) };
                 try s.bound(q, item, &ctx, trait_node, subject);
             }
         }
@@ -318,7 +318,10 @@ pub fn path(q: anytype, d: Def, c: *Context, n: Index) Error!ty.Ty {
         pos = segments.len - part.unresolved;
         const seg = segments[pos - 1];
         subject = switch (part.res) {
-            .arbitrary_int => return q.fail(d, "arbitrary-width integer type"),
+            .arbitrary_int => |v| if (segmentArgs(q, d, seg) == .none)
+                try q.types.make(.{ .arbitrary_int = .{ .value = .{ .signed = v.signed, .bits = v.bits } } })
+            else
+                return q.fail(d, "E0109"),
             .prim => |v| if (segmentArgs(q, d, seg) == .none) .prim(v) else return q.fail(d, "E0109"),
             .self_type => |v| blk: {
                 if (segmentArgs(q, d, seg) != .none) return q.fail(d, "E0109");

@@ -224,22 +224,28 @@ pub const Crate = struct {
         }
     }
     pub fn scope(c: *const Crate, d: Def) Def {
+        const rows = c.home(d).rows;
+        const kinds = rows.items(.kind);
+        const parents = rows.items(.parent);
         var cur = d;
-        while (c.row(cur).kind != .module) cur = c.row(cur).parent;
+        while (kinds[cur.index] != .module) cur = parents[cur.index];
         return cur;
     }
     pub fn candidate(c: *const Crate, owner: Def, name: Symbol, ns: defs.Namespace) ?defs.Res {
+        const rows = c.home(owner).rows;
+        const kinds = rows.items(.kind);
+        const parents = rows.items(.parent);
         var d = owner;
         // A body can still name its generics. An item declared inside it cannot.
-        while (c.row(d).kind == .module and c.row(d).name == .empty and d != c.table.root) {
+        while (kinds[d.index] == .module and rows.items(.name)[d.index] == .empty and d != c.table.root) {
             if (c.table.blockBinding(d, ns, name)) return if (c.table.resolve(d, ns, &.{name}, false)) |r| r.res else null;
-            d = c.row(d).parent;
+            d = parents[d.index];
         }
-        while (c.row(d).kind != .module) : (d = c.row(d).parent) {
+        while (kinds[d.index] != .module) : (d = parents[d.index]) {
             if (c.params.get(.{ .owner = d, .name = name })) |param| {
-                if ((c.row(param).kind == .param_const) == (ns == .values)) return .{ .def = param };
+                if ((kinds[param.index] == .param_const) == (ns == .values)) return .{ .def = param };
             }
-            if (std.mem.eql(u8, c.text(name), "Self") and switch (c.row(d).kind) {
+            if (name == @import("../symbols.zig").known("Self") and switch (kinds[d.index]) {
                 .trait, .impl, .struct_, .union_, .enum_ => true,
                 else => false,
             })
@@ -358,9 +364,12 @@ pub const Crate = struct {
     }
     fn finish(c: *Crate) !void {
         // Blocks add definitions and imports while their bodies are walked.
+        var lexical = std.heap.ArenaAllocator.init(c.a);
+        defer lexical.deinit();
         var next: usize = 0;
         while (next < c.rows.len) : (next += 1) {
-            try @import("late.zig").resolve(c.a, c, try Def.init(c.options.id, @intCast(next)));
+            try @import("late.zig").resolve(lexical.allocator(), c, try Def.init(c.options.id, @intCast(next)));
+            _ = lexical.reset(.retain_capacity);
         }
         try c.table.finish();
         for (c.table.uses.items) |u| try c.record(u.use.place, c.table.imported(u.use.place).?);

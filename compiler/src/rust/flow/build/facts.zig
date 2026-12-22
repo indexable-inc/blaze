@@ -5,8 +5,14 @@ const ty = @import("../../types/ty.zig");
 const typed = @import("../../body/typed.zig");
 const hir = @import("../../body/hir.zig");
 const ids = @import("../../ids.zig");
+const g = @import("../graph.zig");
 pub const Behavior = enum { copy, move, drop };
+pub const Variant = struct { def: ids.Def, tag: ?ty.Ty, elems: ty.List };
+const Constructor = struct { index: u32, count: usize, owner: ids.Def };
 pub const Facts = struct {
+    constructors: std.AutoHashMapUnmanaged(ids.Def, Constructor) = .empty,
+    field_index: std.AutoHashMapUnmanaged(struct { def: ids.Def, name: ids.Symbol }, u32) = .empty,
+    variants: std.AutoHashMapUnmanaged(struct { t: ty.Ty, index: u32 }, Variant) = .empty,
     behavior: std.AutoHashMapUnmanaged(ty.Ty, Behavior) = .empty,
     statics: std.AutoHashMapUnmanaged(ids.Def, ty.Mutability) = .empty,
     constants: std.AutoHashMapUnmanaged(ids.Def, void) = .empty,
@@ -69,6 +75,57 @@ pub fn collect(a: std.mem.Allocator, ts: ty.Types, q: anytype, h: *const hir.Bod
     for ([_][]const ty.Ty{ &.{output}, t.local_ty, t.expr_ty, t.pat_ty }) |col| for (col) |v| {
         _ = try facts.classify(&solver, v, 0);
     };
+    var indexed: std.AutoHashMapUnmanaged(ids.Def, void) = .empty;
+    for (h.exprs, t.expr_ty, t.resolution) |node, value, res| {
+        if (res != .item or (node != .struct_ and node != .path)) continue;
+        const owner = if (node == .struct_) blk: {
+            const k = ts.get(value);
+            if (k != .adt) return error.GapRecordType;
+            break :blk k.adt.def;
+        } else blk: {
+            if (q.kind(res.item.def) != .constructor) continue;
+            const parent = q.parent(res.item.def) orelse return error.GapConstructorOwner;
+            break :blk if (q.kind(parent) == .variant) q.parent(parent) orelse return error.GapConstructorOwner else parent;
+        };
+        if ((try indexed.getOrPut(a, owner)).found_existing) continue;
+        const info = try q.adt(owner);
+        if (info.kind == .union_) return error.GapUnionConstruction;
+        for (info.variants, 0..) |v, i| {
+            const entry: Constructor = .{ .index = @intCast(i), .count = v.fields.len, .owner = owner };
+            try facts.constructors.put(a, v.def, entry);
+            if (v.constructor) |ctor| try facts.constructors.put(a, ctor, entry);
+            if (v.shape == .record) for (v.fields, 0..) |field, j| {
+                try facts.field_index.put(a, .{ .def = v.def, .name = q.name(field) }, @intCast(j));
+            };
+        }
+    }
+    var tags: std.AutoHashMapUnmanaged(ty.Ty, ty.Ty) = .empty;
+    for (t.pat_resolution, t.pat_ty) |res, value| {
+        if (res != .variant) continue;
+        const k = ts.get(value);
+        if (k != .adt) return error.GapVariantType;
+        const slot = try facts.variants.getOrPut(a, .{ .t = value, .index = res.variant });
+        if (slot.found_existing) continue;
+        const info = try q.adt(k.adt.def);
+        if (info.kind == .union_ or res.variant >= info.variants.len) return error.GapVariantPattern;
+        const tag = try tags.getOrPut(a, value);
+        if (!tag.found_existing) {
+            for (info.variants) |v| if (v.discriminant == .explicit) return error.GapExplicitDiscriminant;
+            tag.value_ptr.* = .prim(info.repr.int orelse .isize);
+        }
+        const variant = info.variants[res.variant];
+        const fields = variant.fields;
+        if (variant.shape == .record) {
+            for (fields, 0..) |field, index| try facts.field_index.put(a, .{ .def = variant.def, .name = q.name(field) }, @intCast(index));
+        }
+        const elems = try a.alloc(ty.Arg, fields.len);
+        for (fields, elems) |field, *elem| {
+            const ft = try types.fold.erase(ts, try types.fold.subst(ts, try q.typeOf(field), k.adt.args));
+            _ = try facts.classify(&solver, ft, 0);
+            elem.* = .of(.ty, ft);
+        }
+        slot.value_ptr.* = .{ .def = variant.def, .tag = if (info.kind == .enum_) tag.value_ptr.* else null, .elems = try ts.list(elems) };
+    }
     for (t.adjusts) |adj| _ = try facts.classify(&solver, adj.target, 0);
     for (t.closures, 0..) |closure, index| {
         try facts.closures.put(a, closure.def, index);
@@ -90,4 +147,65 @@ pub fn collect(a: std.mem.Allocator, ts: ty.Types, q: anytype, h: *const hir.Bod
         else => {},
     };
     return facts;
+}
+
+pub fn arguments(s: anytype, exprs: []const hir.Expr) anyerror!g.Range {
+    return evaluate(s, exprs, null);
+}
+
+pub fn operands(s: anytype, r: hir.Range(hir.Expr), receiver: ?hir.Expr) anyerror!g.Range {
+    return evaluate(s, s.h.list(r), receiver);
+}
+
+fn evaluate(s: anytype, exprs: []const hir.Expr, receiver: ?hir.Expr) anyerror!g.Range {
+    const at = std.math.cast(u32, s.operands.items.len) orelse return error.TooManyOperands;
+    const count = try std.math.add(u32, @intCast(exprs.len), @intFromBool(receiver != null));
+    _ = try s.operands.addManyAsSlice(s.a, count);
+    if (receiver) |e| {
+        const v = try s.operand(e);
+        s.operands.items[at] = v;
+    }
+    for (exprs, at + @as(usize, @intFromBool(receiver != null))..) |e, i| {
+        const v = try s.operand(e);
+        s.operands.items[i] = v;
+    }
+    return .{ .start = at, .len = count };
+}
+
+pub fn construct(s: anytype, i: usize, dest: g.Place) anyerror!bool {
+    const node = s.h.exprs[i];
+    const index = if (node == .call) @backingInt(node.call.callee) else i;
+    const res = s.t.resolution[index];
+    if (res != .item) return false;
+    const item = res.item.def;
+    const ctor = s.facts.constructors.get(item) orelse return false;
+    const t = s.ts.get(s.t.expr_ty[i]);
+    if (t != .adt) return false;
+    if (t.adt.def != ctor.owner) return error.GapConstructorOwner;
+    const fields: g.Range = switch (node) {
+        .path => .{},
+        .call => blk: {
+            if (s.h.exprs[index] != .path or s.t.adjust_at[index] != s.t.adjust_at[index + 1]) return error.GapAdjustedConstructor;
+            break :blk try operands(s, node.call.args, null);
+        },
+        .struct_ => |x| blk: {
+            if (x.base != .none) return error.GapRecordUpdate;
+            const at = std.math.cast(u32, s.operands.items.len) orelse return error.TooManyOperands;
+            _ = try std.math.add(u32, at, x.fields.len);
+            _ = try s.operands.addManyAsSlice(s.a, x.fields.len);
+            // Evaluate in source order, but lay out operands in declaration order.
+            for (s.h.list(x.fields)) |field| {
+                const j = s.facts.field_index.get(.{ .def = item, .name = field.name }) orelse return error.GapRecordField;
+                if (j >= x.fields.len) return error.InvalidRecordField;
+                const value = try s.operand(field.value);
+                s.operands.items[at + j] = value;
+            }
+            break :blk .{ .start = at, .len = x.fields.len };
+        },
+        else => return false,
+    };
+    if (fields.len != ctor.count) return error.GapConstructorArity;
+    const kind: g.Aggregate = .{ .adt = .{ .def = ctor.owner, .args = t.adt.args, .variant = ctor.index } };
+    try s.assign(dest, .{ .aggregate = .{ .kind = kind, .fields = fields } }, s.h.expr_origins[i]);
+    return true;
 }

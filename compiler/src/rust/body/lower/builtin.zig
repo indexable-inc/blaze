@@ -253,7 +253,7 @@ test "rust.body resolved assembly aliases, split outputs and local operands" {
     try testing.expect(result.operands[5].out.place == .none);
     _ = try inspect(a, declaration ++
         \\fn example(mut x:u32,y:u32) {
-        \\    unsafe { emit!("{} {}", in(reg) y, inout(reg) x, options(nostack)); }
+        \\    unsafe { emit!("{} {} {} {}", in(reg) y, inout(reg) x, const 7, const 2u32 + 3, options(nostack)); }
         \\}
     , typed);
     const branch = try fixture(a, declaration ++
