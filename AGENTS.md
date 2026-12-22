@@ -20,7 +20,14 @@ find, change and verify. Human readability is not a goal. That means:
 Future agents inherit your tools, not your effort. Spend now so that they do not pay again.
 - Same lookup, workaround or hand-written command twice → build the tool, fix the output or add the
   check, in the same task. Finish it: tested, listed below, old way deleted.
-- After each task ask what cost the most time, retries or context, and remove that cause.
+- Target: ≥90% of your time writing code. Below that, the loop is the bug: stop, fix it first, then go on.
+  1. Measure where the time goes: build, queue, run, retries. Never guess.
+  2. Ask what the smallest computation is that answers this one question. Everything beyond it is waste.
+  3. Decompose until only that runs: one stage, not the pipeline (`--score --rung=flow`); one module or
+     crate, not all; reuse results whose inputs did not change; type-check before test, debug before optimised.
+  4. Still slow → batch many edits per run, and write the next fix while it runs.
+  Same checks, less compute: never go faster by skipping a check. The full run stays, once per round.
+- After each task ask what cost the most retries or context, and remove that cause.
 - Surprised by the repo → fix what misled you; else record it in `agents/know.md` with a check.
 - Tool nobody uses, rule nobody needs → delete.
 
@@ -34,6 +41,7 @@ Future agents inherit your tools, not your effort. Spend now so that they do not
 | `tools/join.sh BRANCH...` | merge branches one at a time, all tests after each; one that breaks a test is left out and named |
 | `tools/round.sh OUT` | one scoring round over all merged branches: every stage, library + top 300 (`ALL=1`: 5,000), ok/gap/wrong per function, blockers with places; rustc's must-fail tests; exit 1 when a function was lost or a refused program is now accepted |
 | `blaze-ladder ~/.blaze/ui/*/tests/ui[/DIR or /FILE.rs] --rung=reject` | rustc's own programs that must not compile: refused with the same code and line, or ACCEPTED (unsound, each listed). Run it on the directory of the check you change: 5-25 s |
+| `tools/fast.sh ladder --score --rung=flow` | after an edit: borrow-check all 300 crates and list what got worse since the last such run; any rung but `code` |
 | `blaze-ladder --plan LEDGER` (`OUT/plan` of a round) | which causes to fix together, best first, for the most crates that compile whole; read it to pick work |
 | `blaze-ladder --compare OLD NEW` (ledgers of two rounds) | every function that was ok and is not, by cause, with places and the command that reruns one |
 | `tools/zig-reach.sh [ROOT.zig..]` | Zig files no program or suite imports |

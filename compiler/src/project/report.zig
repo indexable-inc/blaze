@@ -2,12 +2,14 @@
 const std = @import("std");
 const check = @import("../rust/check.zig");
 const names = @import("../rust/names/crate.zig");
+const paths = @import("../rust/paths.zig");
 const Io = std.Io;
 const A = std.mem.Allocator;
 const S = []const u8;
 
 const Line = struct {
     fault: *const check.Fault,
+    /// As it is shown.
     file: S,
     spot: ?names.Spot,
 
@@ -43,7 +45,8 @@ pub fn write(a: A, w: *Io.Writer, dir: S, name: S, r: check.Report) !void {
             continue;
         }
         const spot = if (f.at) |at| try at.crate.find(at.place, at.token) else null;
-        const line: Line = .{ .fault = f, .spot = spot, .file = if (spot) |s| s.file else if (f.at) |at| at.crate.options.file else "" };
+        const file = if (spot) |s| s.file else if (f.at) |at| at.crate.options.file else "";
+        const line: Line = .{ .fault = f, .spot = spot, .file = try paths.shown(a, dir, file) };
         try (if (f.certain) &errors else &skipped).append(a, line);
     }
     const wrong = try sorted(errors.items);
@@ -55,13 +58,13 @@ pub fn write(a: A, w: *Io.Writer, dir: S, name: S, r: check.Report) !void {
         try w.writeAll(": ");
         try sentence(w, line.fault.*);
         try w.writeByte('\n');
-        try show(w, dir, line, line.fault.*);
+        try show(w, line, line.fault.*);
     }
     for (open) |line| {
         try w.writeAll("not checked: ");
         try skip(w, line.fault.*);
         try w.writeByte('\n');
-        try show(w, dir, line, null);
+        try show(w, line, null);
     }
     if (wrong.len != 0) {
         try w.print("error: could not compile `{s}` due to {d} error{s}\n", .{ name, wrong.len, if (wrong.len == 1) "" else "s" });
@@ -84,8 +87,8 @@ fn sorted(lines: []Line) ![]Line {
     return lines[0..n];
 }
 
-fn show(w: *Io.Writer, dir: S, line: Line, label: ?check.Fault) !void {
-    const file = if (line.file.len > dir.len and std.mem.startsWith(u8, line.file, dir) and std.fs.path.isSep(line.file[dir.len])) line.file[dir.len + 1 ..] else line.file;
+fn show(w: *Io.Writer, line: Line, label: ?check.Fault) !void {
+    const file = line.file;
     const spot = line.spot orelse return w.print(" --> {s}\n\n", .{file});
     const start = if (std.mem.lastIndexOfScalar(u8, spot.bytes[0..spot.offset], '\n')) |i| i + 1 else 0;
     const rest = spot.bytes[start..];

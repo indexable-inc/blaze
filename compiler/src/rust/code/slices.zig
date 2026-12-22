@@ -85,7 +85,7 @@ pub fn assign(c: *C, dest: Slot, r: g.Rvalue) !void {
             const ends: records.Unsized = if (x.kind == .unsize) try records.unsized(c.ts, c.records, from, pointee) else undefined;
             if (x.kind == .unsize and c.ts.tag(ends.to) == .dynamic and c.ts.tag(ends.from) != .dynamic) {
                 const t = try virtual.table(c.vtables, ends.from, ends.to);
-                break :blk .{ .data = try c.operand(x.value), .len = try virtual.address(b, t) };
+                break :blk .{ .data = try c.operand(x.value), .len = try virtual.address(b, .{ .table = t, .before = 0 }) };
             }
             const beside = try meta(c.ts, c.records, src);
             if (x.kind == .unsize and c.ts.tag(ends.from) == .array and c.ts.tag(ends.to) == .slice) {

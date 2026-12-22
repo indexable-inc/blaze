@@ -52,6 +52,10 @@ pub const Report = struct {
         var blockers: std.StringArrayHashMapUnmanaged(Blocker) = .empty;
         for (rungs) |rung| for (std.enums.values(ledger.Group)) |group| {
             const roots = report.table.getPtr(group);
+            const measured = for (roots.values()) |*root| {
+                if (root.cells.getPtrConst(rung).measured) break true;
+            } else false;
+            if (!measured) continue;
             var sum: ledger.Cell = .{};
             var marks: std.EnumArray(ledger.Mark, u64) = .initFill(0);
             var ok: u64 = 0;
@@ -105,14 +109,15 @@ pub const Report = struct {
 };
 
 /// Without `output` the ledger lies in ~/.blaze, and the one it replaces stays beside it.
-pub fn run(a: A, io: Io, limit: usize, jobs: u32, output: ?S, w: *Io.Writer) !u8 {
+/// With a stage other than `.score` only that stage and what it needs run, into a ledger of its own.
+pub fn run(a: A, io: Io, limit: usize, jobs: u32, stage: @import("names.zig").Stage, output: ?S, w: *Io.Writer) !u8 {
     const corpus = try @import("../project/files.zig").corpus(a);
     const home = std.fs.path.dirname(corpus) orelse return error.MissingHome;
-    const file = output orelse try std.fs.path.join(a, &.{ home, if (limit == 300) "ladder-300.ledger" else "ladder-5000.ledger" });
+    const file = output orelse try std.fmt.allocPrint(a, "{s}/ladder-{d}{s}{s}.ledger", .{ home, limit, if (stage == .score) "" else ".", if (stage == .score) "" else @tagName(stage) });
     const old = try std.fmt.allocPrint(a, "{s}.before", .{file});
     var report: Report = .{ .a = a };
     const start = now();
-    try @import("names.zig").score(a, io, corpus, limit, jobs, &report);
+    try @import("names.zig").score(a, io, corpus, limit, jobs, stage, &report);
     const wall = now() - start;
     const roots = report.table.getPtr(.corpus).count();
     const libs = report.table.getPtr(.sysroot).count();
@@ -160,5 +165,5 @@ test "rust.session score counts gaps apart from errors and ranks single blockers
     var fields = std.mem.tokenizeScalar(u8, out.written()[std.mem.indexOf(u8, out.written(), "bodies  bodies    corpus").?..], ' ');
     for ([_]S{ "bodies", "bodies", "corpus", "3", "1", "3", "5", "12", "0/3", "0", "-" }) |want| try t.expectEqualStrings(want, fields.next().?);
     try t.expectError(error.AllRequiresScore, @import("mod.zig").command(a, t.io, &.{"--all"}, &out.writer));
-    try t.expectError(error.ScoreUsesPinnedInputs, @import("mod.zig").command(a, t.io, &.{ "--score", "--rung=items" }, &out.writer));
+    try t.expectError(error.RungHasNoScore, @import("mod.zig").command(a, t.io, &.{ "--score", "--rung=lex" }, &out.writer));
 }

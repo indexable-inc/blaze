@@ -299,10 +299,10 @@ pub fn runStage(_: A, io: Io, roots: []const S, top: usize, boundary: ?S, jobs: 
     return execute(io, roots, top, boundary, jobs, unlocked, stage, failures, w, null, std.math.maxInt(usize));
 }
 
-pub fn score(_: A, io: Io, corpus: S, limit: usize, jobs: u32, report: *scoring.Report) !void {
+pub fn score(_: A, io: Io, corpus: S, limit: usize, jobs: u32, stage: Stage, report: *scoring.Report) !void {
     var buffer: [512]u8 = undefined;
     var discard = Io.Writer.Discarding.init(&buffer);
-    _ = try execute(io, &.{corpus}, 0, null, jobs, true, .score, false, &discard.writer, report, limit);
+    _ = try execute(io, &.{corpus}, 0, null, jobs, true, stage, false, &discard.writer, report, limit);
 }
 
 /// Appends the first rows of DIR/top5000.tsv. False when DIR has none.
@@ -323,7 +323,7 @@ pub fn ranked(a: A, io: Io, dir: S, limit: usize, packages: *std.ArrayList(Packa
     return true;
 }
 
-fn record(out: *scoring.Report, group: ledger.Group, pkg: Package, r: *Result) !void {
+fn record(out: *scoring.Report, group: ledger.Group, stage: Stage, pkg: Package, r: *Result) !void {
     var root: ledger.Root = .{ .dir = pkg.root, .rows = r.rows };
     const planned = r.graph_ns != 0;
     root.cells.set(.graph, .{ .measured = true, .done = @intFromBool(planned), .total = 1, .ns = r.graph_ns, .instructions = r.graph_instructions });
@@ -331,15 +331,12 @@ fn record(out: *scoring.Report, group: ledger.Group, pkg: Package, r: *Result) !
         root.cells.set(.lex, .{ .measured = true, .done = r.lexed, .total = r.sources });
         root.cells.set(.syntax, .{ .measured = true, .done = r.parsed, .total = r.sources });
         root.cells.set(.names, .{ .measured = true, .done = r.resolved, .total = r.total, .ns = r.ns, .instructions = r.instructions });
-        root.cells.set(.items, .{ .measured = true, .done = r.answered, .total = r.definitions, .ns = r.query_ns, .instructions = r.query_instructions });
-        root.cells.set(.bodies, .{ .measured = true, .done = r.bodies.done(), .total = r.bodies.total(), .ns = r.bodies.ns, .instructions = r.bodies.instructions });
-        root.cells.set(.flow, .{ .measured = true, .done = r.flow.done(), .total = r.flow.total(), .ns = r.flow.ns, .instructions = r.flow.instructions });
-        root.cells.set(.code, .{ .measured = true, .done = r.code.stats.count, .total = r.code.total, .ns = r.code.ns, .instructions = r.code.instructions });
+        if (stage == .items or stage == .score) root.cells.set(.items, .{ .measured = true, .done = r.answered, .total = r.definitions, .ns = r.query_ns, .instructions = r.query_instructions });
+        if (stage == .bodies or stage == .flow or stage == .score) root.cells.set(.bodies, .{ .measured = true, .done = r.bodies.done(), .total = r.bodies.total(), .ns = r.bodies.ns, .instructions = r.bodies.instructions });
+        if (stage == .flow or stage == .score) root.cells.set(.flow, .{ .measured = true, .done = r.flow.done(), .total = r.flow.total(), .ns = r.flow.ns, .instructions = r.flow.instructions });
+        if (stage == .code or stage == .score) root.cells.set(.code, .{ .measured = true, .done = r.code.stats.count, .total = r.code.total, .ns = r.code.ns, .instructions = r.code.instructions });
     }
-    const base = pkg.root;
-    for (root.rows.bad.items) |*row| {
-        if (row.file.len > base.len and std.mem.startsWith(u8, row.file, base) and path.isSep(row.file[base.len])) row.file = row.file[base.len + 1 ..];
-    }
+    for (root.rows.bad.items) |*row| row.file = try @import("../rust/paths.zig").shown(out.a, pkg.root, row.file);
     try out.record(group, &root);
 }
 
@@ -446,7 +443,7 @@ fn execute(io: Io, roots: []const S, top: usize, boundary: ?S, jobs: u32, unlock
             r.graph_instructions = library.graph_instructions / sys.len;
             // Units are read side by side, so only their sum is known.
             r.instructions = library.names_instructions / sys.len;
-            try record(out, .sysroot, pkg, r);
+            try record(out, .sysroot, stage, pkg, r);
         };
         if (vendored and corpus == null) return items.summarize(a, pkgs.items, sys, now() - started, if (stage == .names) 1 else whole.size(), stage, true, false, budget.exceeded(), top, failures, w);
     }
@@ -487,7 +484,7 @@ fn execute(io: Io, roots: []const S, top: usize, boundary: ?S, jobs: u32, unlock
 
     if (report) |out| for (packages.items, results) |pkg, *r| {
         if (r.failed) |err| try r.whole(a, if (r.graph_ns == 0) .graph else .names, .of(.of(err)), @errorName(err));
-        try record(out, .corpus, pkg, r);
+        try record(out, .corpus, stage, pkg, r);
     };
     return items.summarize(a, packages.items, results, elapsed, lanes.len, stage, true, corpus != null, budget.exceeded(), top, failures, w);
 }

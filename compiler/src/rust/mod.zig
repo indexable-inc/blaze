@@ -2,6 +2,7 @@
 const std = @import("std");
 pub const ids = @import("ids.zig");
 pub const state = @import("state.zig");
+pub const paths = @import("paths.zig");
 pub const syntax = @import("syntax/parse.zig");
 pub const tokens = @import("syntax/tokens.zig");
 pub const tree = @import("syntax/tree.zig");
