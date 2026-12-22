@@ -122,6 +122,7 @@ fn prefix(p: *P, r: bool) E!I {
         _ = p.bump();
         return p.add(at, .{ .expr_infer = .{} });
     }
+    if (p.word("inline") and p.peek(1) == .kw_for) return control.loop(p);
     if (p.word("yield") or p.word("become") or p.word("do")) return control.atom(p, r);
     if (p.word("builtin") and p.peek(1) == .pound) {
         _ = p.bump();
@@ -158,6 +159,12 @@ fn postfix(p: *P, at: t.Token, base: I) E!I {
                 _ = p.bump();
                 if (p.eat(.kw_await)) {
                     lhs = try p.add(at, .{ .expr_await = .{ .value = lhs } });
+                    continue;
+                }
+                if (p.eat(.l_bracket)) {
+                    const member = try expr(p);
+                    _ = try p.expect(.r_bracket);
+                    lhs = try p.add(at, .{ .expr_member = .{ .value = lhs, .member = member } });
                     continue;
                 }
                 if (p.tag() == .float_lit) {
