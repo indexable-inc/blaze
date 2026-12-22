@@ -1530,6 +1530,13 @@ test "rust.body what a value's own parts say comes before what a bound in scope 
     late.row("fn f()->Q<u8>{let mut x=Q::E; let y=Q::E; g(||{x=y;}); x}", .unsatisfied_bound);
     late.row("fn f(){let x=Q::E; let h=||x; h();}", .type_annotations_needed);
     try late.end();
+    // `&V<?A>` is a `&[?X]` before anything says what `A` is.
+    var through: Table = .{ .after = base ++ "#[lang=\"deref\"] trait De{#[lang=\"deref_target\"] type Target:?Z; fn deref(&self)->&Self::Target;} trait Ar{type I;} impl<T> Ar for [T;4]{type I=T;} impl<T> Ar for [T;8]{type I=T;} struct V<A:Ar>(A::I); impl<A:Ar> De for V<A>{type Target=[A::I]; fn deref(&self)->&[A::I]{loop{}}} fn r(x:&[u8]){}" };
+    through.row("fn f()->V<[u8;4]>{let v=V(1); r(&v); v}", null);
+    through.row("fn f()->V<[u8;4]>{let v=V(1u8); let n=&v[0]; v}", null);
+    through.row("fn f()->V<[u16;4]>{let v=V(loop{}); r(&v); v}", true);
+    through.row("fn f(){let v=V(1u8); r(&v);}", .type_annotations_needed);
+    try through.end();
 }
 
 test "rust.types an impl's value for an associated type answers before what the trait declares of it" {
