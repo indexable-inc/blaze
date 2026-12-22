@@ -164,7 +164,12 @@ pub const Queue = struct {
             _ = arena.reset(.retain_capacity);
             const a = arena.allocator();
             if (child == null) {
-                child = try std.process.spawn(q.io, .{ .argv = &.{ try std.process.executablePathAlloc(q.io, a), "--scripts-lane" }, .stdin = .pipe, .stdout = .pipe });
+                const argv = [_]S{ try std.process.executablePathAlloc(q.io, a), "--scripts-lane" };
+                // One at a time: a lane that starts between another's pipe and its close-on-exec flag keeps that pipe
+                // open, and the end of a crashed lane is never seen.
+                try q.lock.lock(q.io);
+                defer q.lock.unlock(q.io);
+                child = try std.process.spawn(q.io, .{ .argv = &argv, .stdin = .pipe, .stdout = .pipe });
                 from = child.?.stdout.?.readerStreaming(q.io, buffer);
                 try child.?.stdin.?.writeStreamingAll(q.io, setup);
             }
