@@ -333,7 +333,11 @@ pub fn Constraints(comptime Q: type) type {
             depth: u32 = 0,
             pub fn visit(w: *Land, t: T) anyerror!T {
                 const s = w.s;
-                if (try s.quiet(t) or s.landed.contains(t)) return t;
+                if (s.landed.contains(t)) return t;
+                // A constant with a name is its value: `[u8; LEN]` and `[u8; 4]` are one type.
+                const named = s.ts.flags(t).has_unevaluated;
+                if (named and s.ts.tag(t) == .ct_unevaluated) return try @import("../../types/solve/constant.zig").value(s.q, t, s.ts) orelse t;
+                if (!named and try s.quiet(t)) return t;
                 if (w.depth == 128) return error.GapRegionDepth;
                 w.depth += 1;
                 defer w.depth -= 1;
@@ -814,7 +818,7 @@ pub fn Constraints(comptime Q: type) type {
             const same = try s.a.alloc(Node, s.nodes);
             for (same, 0..) |*n, own_node| n.* = @intCast(own_node);
             for ([_][]const Edge{ s.hard.items, s.returned.items }) |list| for (list) |e| {
-                if (e.from == unknown or e.to == unknown) continue;
+                if (e.guess or e.from == unknown or e.to == unknown) continue;
                 try edges.put(s.a, .{ e.from, e.to }, {});
                 if (edges.contains(.{ e.to, e.from })) same[root(same, e.from)] = root(same, e.to);
             };
@@ -832,10 +836,27 @@ pub fn Constraints(comptime Q: type) type {
                     for (mine, theirs) |x, y| {
                         if (x.node == unknown or root(same, x.node) != root(same, y.node)) break;
                     } else {
-                        try s.edge(try s.subject(t), due.to);
+                        const own_node = try s.subject(t);
+                        try s.edge(own_node, due.to);
+                        // Its declaration can promise more than the caller does, about any lifetime that
+                        // the body makes equal: where it may not, that is a fault of its own.
+                        for (try s.lasts(t)) |bound| {
+                            const named = try s.free(bound);
+                            if (named >= same.len) continue;
+                            const n = root(same, named);
+                            if (n == root(same, static)) try s.known.append(s.a, .{ .at = s.at, .from = own_node, .to = static });
+                            for (s.rigid.items) |other| if (other.node != unknown and other.node < same.len and other.node != own_node and root(same, other.node) == n)
+                                try s.known.append(s.a, .{ .at = s.at, .from = own_node, .to = other.node });
+                        }
                         break;
                     }
                 } else {
+                    // What its declaration says holds for any lifetimes.
+                    const own_bounds = try s.lasts(due.t);
+                    if (own_bounds.len != 0) {
+                        try s.edge(try s.free(own_bounds[0]), due.to);
+                        continue;
+                    }
                     s.guess = true;
                     try s.outlive(s.ts.get(due.t).alias.args, due.to, 0);
                 }
@@ -901,7 +922,7 @@ pub fn Constraints(comptime Q: type) type {
             for (preds) |p| try set.put(s.a, p, {});
             var i: usize = 0;
             while (i < set.count()) : (i += 1) {
-                if (i == 1024) return error.GapBoundCount;
+                if (i == evidence.long and try evidence.endless(s.a, s.ts, s.q, preds)) return error.BoundOverflow;
                 const p = set.keys()[i];
                 const k = s.ts.get(p);
                 const def = switch (k) {
@@ -1135,8 +1156,8 @@ pub fn Constraints(comptime Q: type) type {
             try paid.put(s.a, .{ .def = .none, .need = .{ .goal = try outlives.key(s.ts, try s.erase(goal)) }, .args = .no_args }, {});
         }
         /// The bounds that the result of a call of `def` needs, among the opened types of its signature.
-        fn form(s: *S, def: Def, args: T, needs: []const outlives.Bound, opened: []const Arg) !void {
-            for (0..needs.len) |i| try s.outlive(try s.land(opened[2 * i].term(), .unknown), try s.free(try s.land(opened[2 * i + 1].term(), .unknown)), 0);
+        fn form(s: *S, def: Def, args: T, needs: []const outlives.Bound, opened: []const Arg, use: Use) !void {
+            for (needs, 0..) |n, i| if (use == .called or s.ts.flags(n.subject).outer == 0 and s.ts.flags(n.bound).outer == 0) try s.outlive(try s.land(opened[2 * i].term(), .unknown), try s.free(try s.land(opened[2 * i + 1].term(), .unknown)), 0);
             try s.paid.?.put(s.a, .{ .def = def, .need = .result, .args = try s.erase(args) }, {});
         }
 
@@ -1202,9 +1223,20 @@ pub fn Constraints(comptime Q: type) type {
                 .alias, .dynamic => switch (try s.find(try s.own(self), .is_trait, tr, erased)) {
                     .one => |p| {
                         try s.equate(s.ts.get(p).is_trait.args, args);
-                        // An object is an implementor too: it owes what `trait P: 'a` asks of one.
-                        if (s.ts.tag(self) == .dynamic) for (try s.q.superPredicates(tr)) |sup|
-                            if (s.ts.tag(sup) == .outlives_ty) try s.prove(try fold.subst(s.ts, sup, args), depth + 1);
+                        // An object is an implementor too: it owes what `trait P: 'a` and `type I: 'a` ask of one.
+                        if (s.ts.tag(self) == .dynamic) {
+                            for (try s.q.superPredicates(tr)) |sup| switch (s.ts.tag(sup)) {
+                                .outlives_ty, .is_trait => try s.prove(try fold.subst(s.ts, sup, args), depth + 1),
+                                else => {},
+                            };
+                            for (s.ts.items(s.ts.get(self).dynamic.preds)) |entry| {
+                                if (s.ts.tag(entry.term()) != .exists_projection) continue;
+                                const item = s.ts.get(entry.term()).exists_projection.def;
+                                if (s.q.parent(item) != tr) continue;
+                                for (try s.q.itemBounds(item)) |bound|
+                                    if (s.ts.tag(bound) == .outlives_ty) try s.prove(try fold.subst(s.ts, bound, args), depth + 1);
+                            }
+                        }
                         return;
                     },
                     .several => return s.lose(&.{args}),
@@ -1375,6 +1407,8 @@ pub fn Constraints(comptime Q: type) type {
             const r = solver.normalize(&after) catch |err| if (err == error.OutOfMemory) return err else return t;
             if (r.status != .yes or after == before or s.ts.flags(after).has_infer) return t;
             const out = try s.land(after, .fresh);
+            // The metadata of a thin pointer is `()`, whatever the lifetimes in its pointee.
+            if ((try s.all(out)).len == 0) return out;
             // The language's own answer relates nothing but these.
             const mixed = try s.node();
             for ([_]T{ out, args }) |x| try s.tie(x, mixed);
@@ -1408,7 +1442,7 @@ pub fn Constraints(comptime Q: type) type {
                     try terms.append(s.a, .of(.ty, sig.sig));
                     for (needs) |n| try terms.appendSlice(s.a, &.{ .of(if (ty.isRegion(s.ts.tag(n.subject))) .region else .ty, n.subject), .of(.region, n.bound) });
                     const opened = s.ts.items(try s.open(try fold.subst(s.ts, try s.ts.list(terms.items), v.args), sig.regions, .fresh));
-                    try s.form(v.def, v.args, needs, opened[1..]);
+                    try s.form(v.def, v.args, needs, opened[1..], use);
                     break :blk try s.land(s.ts.get(opened[0].term()).sig.tys, .unknown);
                 },
                 .closure => try s.used(t),

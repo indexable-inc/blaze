@@ -91,6 +91,14 @@ pub fn write(a: A, w: *Io.Writer, dir: S, name: S, r: check.Report) !void {
     }
 }
 
+/// What was checked only as far as anyone can without these. Once for the whole answer.
+pub fn without(w: *Io.Writer, lacks: []const names.Lack) !void {
+    if (lacks.len == 0) return;
+    try w.writeAll("checked without");
+    for (lacks, 0..) |lack, i| try w.print("{s} {s} (for `{s}`)", .{ if (i == 0) "" else ",", lack.library, lack.crate });
+    try w.print(": not on this machine, so {s} link lines are not known, and no program can be built\n", .{if (lacks.len == 1) "its version and" else "their versions and"});
+}
+
 fn sorted(lines: []Line) ![]Line {
     std.mem.sortUnstable(Line, lines, {}, Line.before);
     var n: usize = 0;
@@ -144,7 +152,7 @@ fn width(text: S) usize {
 fn skip(w: *Io.Writer, f: check.Fault) Io.Writer.Error!void {
     switch (f.cause) {
         .script => try w.writeAll("this crate needs the output of its build script, and no confined run of it is stored"),
-        .names => |code| if (code == .gap) try w.print("blaze does not support this yet ({s})", .{f.reason}) else {
+        .names => |code| if (code == .gap or code == .missing_library) try sentence(w, f) else {
             try sentence(w, f);
             try w.writeAll(", unless something that is not supported yet defines it");
         },
@@ -178,6 +186,7 @@ fn sentence(w: *Io.Writer, f: check.Fault) Io.Writer.Error!void {
             .recursion_limit => return w.print("this expands without an end in sight ({s})", .{f.reason}),
             .invalid_attribute => return w.print("this attribute is not valid here ({s})", .{f.reason}),
             .feature_gate => return w.print("this is not stable: add `#![feature({s})]` to the crate", .{f.reason}),
+            .missing_library => return w.print("its build script makes this only with {s}, which is not on this machine", .{f.reason}),
             .gap => return w.print("blaze does not support this yet ({s})", .{f.reason}),
         },
         .typed => |code| {

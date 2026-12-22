@@ -206,8 +206,16 @@ pub fn Auto(comptime Q: type) type {
             if (v.kind == .projection) return s.holds(tr, try s.value(v, depth) orelse return false, depth);
             if (v.kind != .opaque_) return false;
             const owner = query.definer(s.q, v.def) orelse return false;
-            if (s.q.parent(owner)) |p| if (s.q.kind(p) == .trait) return false;
             const args = try query.front(s.q, s.ts, v.def, v.args);
+            if (s.q.parent(owner)) |p| if (s.q.kind(p) == .trait) {
+                const snap = s.table.snapshot();
+                defer s.table.rollback(snap);
+                var solver = solve.Solver(Q).init(s.q, s.table, s.cache, s.env);
+                solver.ts = s.ts;
+                const found = @import("../../types/hidden.zig").find(&solver, owner, v.def, args) catch |err| return if (err == error.OutOfMemory) err else false;
+                const hidden = try s.table.resolve(found orelse return false);
+                return !s.ts.flags(hidden).has_infer and try s.holds(tr, try fold.erase(s.ts, hidden), depth);
+            };
             return s.holds(tr, try fold.erase(s.ts, try fold.subst(s.ts, try s.q.revealed(v.def), args)), depth);
         }
 

@@ -518,7 +518,7 @@ pub fn Database(comptime Names: type) type {
                     .argument => {},
                 }
                 const owner = q.parent(d) orelse return q.fail(d, "anonymous constant owner");
-                if (q.kind(owner) == .field) return q.typeOf(owner);
+                if (q.kind(owner) == .field or q.kind(owner) == .param_const) return q.typeOf(owner);
                 if (q.kind(owner) == .variant) {
                     const adt_def = q.parent(owner) orelse return q.fail(d, "discriminant owner");
                     return .prim((try q.adt(adt_def)).repr.int orelse .isize);
@@ -561,6 +561,9 @@ pub fn Database(comptime Names: type) type {
                     .trait, .trait_alias => {
                         _ = try q.trait(d);
                         _ = try q.superPredicates(d);
+                        var seen: @import("../map.zig").Map(Def, bool) = .empty;
+                        defer seen.deinit(q.a);
+                        if (try @import("../types/solve/bounds.zig").cyclic(q.a, q.types, q, d, &seen)) return q.fail(d, "E0391");
                     },
                     .struct_, .enum_, .union_ => {
                         _ = try q.adt(d);

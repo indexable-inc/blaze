@@ -19,6 +19,22 @@ const Use = struct {
     end: usize = 0,
     parent: ?E = null,
     nested: ?struct { nodes: []const Place, id: usize } = null,
+    /// A closure inside this one that waits for a type. It gives the places that it takes from here in `given`.
+    later: ?*Scope = null,
+};
+
+/// A closure whose captures wait for a type that only the code after it names. Its signature is
+/// known, so calls check their arguments at once.
+const Open = struct {
+    scope: *Scope,
+    at: E,
+    x: *const h.Closure,
+    /// In `State.closures`.
+    index: usize,
+    /// What its place asked for. Goals took this for the kind.
+    asked: ?ty.ClosureKind,
+    /// How these borrow the closure depends on its kind.
+    calls: std.ArrayList(struct { at: E, callee: E, ty: T }) = .empty,
 };
 
 pub const State = struct {
@@ -27,9 +43,35 @@ pub const State = struct {
     scope: ?*Scope = null,
     mentioned: IdMap(ids.Def, void) = .empty,
     copy_status: IdMap(ids.Def, enum { active, yes, no }) = .empty,
+    /// An inner closure is before the one around it, and each before those that can hold it.
+    open: std.ArrayList(Open) = .empty,
+    waiting: IdMap(ids.Def, usize) = .empty,
+    /// The body is checked: a type without a name now never gets one, and `finish` reports it.
+    ended: bool = false,
 
     pub fn get(s: *State, d: ids.Def) !*t.Closure {
         return &s.closures.items[s.index.get(d) orelse return error.UnknownClosure];
+    }
+};
+
+const Changes = struct {
+    start: usize,
+    borrows: IdMap(E, ty.Mutability) = .empty,
+    /// The built-in dereferences inserted after an expression before any overloaded one: `self.f()` uses `*self`.
+    derefs: IdMap(E, struct { n: u32 = 0, open: bool = true }) = .empty,
+
+    fn read(s: *Changes, c: anytype) !void {
+        for (c.changes.items[s.start..]) |ch| switch (ch.adjustment.kind) {
+            .deref => |overloaded| {
+                const seen = (try s.derefs.getOrPutValue(c.a, ch.expr, .{})).value_ptr;
+                seen.open = seen.open and overloaded == null;
+                seen.n += @intFromBool(seen.open);
+            },
+            .borrow => |b| try s.borrows.put(c.a, ch.expr, b.mutability),
+            .borrow_raw => |m| try s.borrows.put(c.a, ch.expr, m),
+            else => {},
+        };
+        s.start = c.changes.items.len;
     }
 };
 
@@ -41,22 +83,24 @@ pub const Scope = struct {
 
     outer: ?*Scope,
     chain: std.ArrayList(E) = .empty,
-    start: usize,
-    borrows: IdMap(E, ty.Mutability) = .empty,
-    /// The built-in dereferences inserted after an expression before any overloaded one: `self.f()` uses `*self`.
-    derefs: IdMap(E, struct { n: u32 = 0, open: bool = true }) = .empty,
+    changes: Changes,
+    given: std.ArrayList(Use) = .empty,
 
-    fn adjustments(s: *Scope, c: anytype) !void {
-        for (c.changes.items[s.start..]) |ch| switch (ch.adjustment.kind) {
-            .deref => |overloaded| {
-                const seen = (try s.derefs.getOrPutValue(c.a, ch.expr, .{})).value_ptr;
-                seen.open = seen.open and overloaded == null;
-                seen.n += @intFromBool(seen.open);
-            },
-            .borrow => |b| try s.borrows.put(c.a, ch.expr, b.mutability),
-            .borrow_raw => |m| try s.borrows.put(c.a, ch.expr, m),
-            else => {},
-        };
+    /// Whether this scope, inside `outer`, uses a local from outside `outer`.
+    fn reaches(s: *const Scope, outer: *const Scope) bool {
+        for (s.uses.items) |u| {
+            if (u.later) |inner| {
+                if (inner.reaches(outer)) return true;
+                continue;
+            }
+            var at: *const Scope = s;
+            const owned = while (at != outer) {
+                at = at.outer.?;
+                if (at.locals.contains(u.local)) break true;
+            } else false;
+            if (!owned) return true;
+        }
+        return false;
     }
 
     pub fn use(s: *Scope, c: anytype, l: h.Local, e: E) !void {
@@ -81,19 +125,23 @@ pub const Scope = struct {
     }
 };
 
-fn capture(c: anytype, e: E, s: *Scope, x: *const h.Closure, out: *t.Closure) anyerror!void {
+fn capture(c: anytype, e: E, s: *Scope, changes: *Changes, x: *const h.Closure, out: *t.Closure, around: ?*std.ArrayList(Use)) anyerror!void {
+    if (s.uses.items.len != 0) try c.lambda.mentioned.put(c.a, x.def, {});
     const edition = c.b.editionAt(c.b.expr_origins[@backingInt(e)]);
     var places: Places = .{};
-    try s.adjustments(c);
+    try changes.read(c);
     var path: std.ArrayList(usize) = .empty;
-    for (s.uses.items) |use| {
+    var uses: std.ArrayList(Use) = .empty;
+    for (s.uses.items) |use| if (use.later) |inner| {
+        if (!c.lambda.ended) return error.UnresolvedCapture;
+        try uses.appendSlice(c.a, inner.given.items);
+    } else try uses.append(c.a, use);
+    for (uses.items) |use| {
         var base = c.table.shallow(c.local_ty[@backingInt(use.local)]);
         var id = try places.intern(c.a, .{ .local = use.local, .parent = null, .field = null }, base);
         var precise = edition == .rust2021 or edition == .rust2024 or edition == .blaze;
         var indirect = false;
         var raw = false;
-        // Nothing moves out of an indexed place, so its type need not be known: `|i| v[i]` before the call that says what `i` is.
-        var indexed = false;
         // An impl of `Deref` or `Index` borrows what it is called on, and gives no place inside it.
         var called = false;
         if (use.nested) |inner| {
@@ -119,7 +167,7 @@ fn capture(c: anytype, e: E, s: *Scope, x: *const h.Closure, out: *t.Closure) an
             const idx = @backingInt(s.chain.items[i]);
             const value = c.table.shallow(c.expr_ty[idx]);
             const op = c.b.exprs[idx];
-            const steps = s.derefs.get(s.chain.items[i + 1]);
+            const steps = changes.derefs.get(s.chain.items[i + 1]);
             var left = if (steps) |d| d.n else 0;
             while (c.ts.tag(base) == .ref or (op != .unary and left != 0 and @import("operator.zig").contents(c, base) != null)) {
                 left -|= 1;
@@ -154,10 +202,7 @@ fn capture(c: anytype, e: E, s: *Scope, x: *const h.Closure, out: *t.Closure) an
                 precise = false;
                 called = true;
             };
-            if (op == .index) {
-                precise = false;
-                indexed = true;
-            }
+            if (op == .index) precise = false;
             if (precise and op == .field) {
                 if (c.ts.tag(base) == .adt) {
                     const adt = try c.q.adt(c.ts.get(base).adt.def);
@@ -172,8 +217,8 @@ fn capture(c: anytype, e: E, s: *Scope, x: *const h.Closure, out: *t.Closure) an
             continue;
         }
         const last = s.chain.items[use.start];
-        var borrow = s.borrows.get(last);
-        var follows: usize = if (s.derefs.get(last)) |d| d.n else 0;
+        var borrow = changes.borrows.get(last);
+        var follows: usize = if (changes.derefs.get(last)) |d| d.n else 0;
         // A cast from a reference to a pointer lends what the reference points at.
         if (follows == 0 and borrow == null and c.ts.tag(base) == .ref) if (use.parent) |parent| switch (c.b.exprs[@backingInt(parent)]) {
             .cast => |as| switch (c.ts.get(c.table.shallow(c.expr_ty[@backingInt(parent)]))) {
@@ -198,13 +243,9 @@ fn capture(c: anytype, e: E, s: *Scope, x: *const h.Closure, out: *t.Closure) an
             }
         }
         if (s.patterns.get(last)) |pats| {
-            if (!s.borrows.contains(last)) {
+            if (!changes.borrows.contains(last)) {
                 if (pats.len == 0) places.record(id, out, .shared, x.by_move);
-                for (pats) |pat| {
-                    const slot = @backingInt(pat);
-                    const plain = c.b.pats[slot] == .bind and c.b.pats[slot].bind.sub == .none and c.pat_mode[slot] == .move;
-                    if (plain and indexed and unknown(c, base)) places.record(id, out, .shared, x.by_move) else try places.destructure(c, id, pat, precise, indirect, x.by_move, out);
-                }
+                for (pats) |pat| try places.destructure(c, id, pat, precise, indirect, x.by_move, out);
                 continue;
             }
         }
@@ -226,13 +267,12 @@ fn capture(c: anytype, e: E, s: *Scope, x: *const h.Closure, out: *t.Closure) an
             else => {},
         };
 
-        const moved = !called and borrow == null and !(indexed and unknown(c, base)) and !try copied(c, base);
+        const moved = !called and borrow == null and !try copied(c, base);
         const write = borrow == .mut;
         const access: Mode = if (moved) .value else if (!write) .shared else if (indirect) .unique else .mutable;
         places.record(id, out, access, x.by_move);
     }
-    if (s.uses.items.len != 0) try c.lambda.mentioned.put(c.a, x.def, {});
-    out.captures = try places.emit(c, s.outer);
+    out.captures = try places.emit(c, s.outer, around);
 }
 
 /// `raw` keeps the lifetimes that the source names; those it leaves out are erased in both. The closure keeps the
@@ -246,15 +286,16 @@ fn annotation(c: anytype, node: h.TyNode, on: @FieldType(t.Typed.Annotation, "on
 }
 
 pub fn infer(c: anytype, e: E, x: *const h.Closure, hint: ?T) anyerror!T {
-    var scope: Scope = .{ .outer = c.lambda.scope, .start = c.changes.items.len };
-    if (scope.outer) |outer| try outer.adjustments(c);
-    c.lambda.scope = &scope;
+    const scope = try c.a.create(Scope);
+    scope.* = .{ .outer = c.lambda.scope, .changes = .{ .start = c.changes.items.len } };
+    if (scope.outer) |outer| try outer.changes.read(c);
+    c.lambda.scope = scope;
     defer {
         c.lambda.scope = scope.outer;
-        if (scope.outer) |outer| outer.start = c.changes.items.len;
+        if (scope.outer) |outer| outer.changes.start = c.changes.items.len;
     }
     var regions: u32 = 0;
-    var kind: ty.ClosureKind = .fn_;
+    var asked: ?ty.ClosureKind = null;
     var named: ty.List = .no_args;
     const expected: []const ty.Arg = if (hint) |v| switch (c.ts.get(c.table.shallow(v))) {
         .fn_ptr => |p| blk: {
@@ -262,7 +303,7 @@ pub fn infer(c: anytype, e: E, x: *const h.Closure, hint: ?T) anyerror!T {
             if (regions != 0) named = c.ts.get(c.ts.get(try fold.eraseFree(c.ts, c.table.shallow(v))).fn_ptr.sig).sig.tys;
             break :blk c.ts.items(c.ts.get(try fold.erase(c.ts, p.sig)).sig.tys);
         },
-        .infer => try expectations(c, e, c.table.shallow(v), &regions, &kind, &named),
+        .infer => try expectations(c, e, c.table.shallow(v), &regions, &asked, &named),
         .dynamic => |obj| try objectSignature(c, obj, &regions, &named),
         .alias => return error.UnnormalizedClosureExpectation,
         else => &.{},
@@ -320,15 +361,53 @@ pub fn infer(c: anytype, e: E, x: *const h.Closure, hint: ?T) anyerror!T {
     // Only the body around the closure knows the lifetimes that it names.
     if (outside or result_raw != null) try c.annotate(try c.ts.list(raw), .{ .signature = e });
     const sig = try c.ts.make(.{ .sig = .{ .tys = try c.ts.list(args), .flags = .{}, .abi = .empty } });
-    var out: t.Closure = .{ .def = x.def, .kind = kind, .signature = .{ .regions = if (regions != 0) regions else any, .sig = sig, .constness = if (x.is_const) .const_ else .not, .bound = named }, .captures = &.{} };
+    var out: t.Closure = .{ .def = x.def, .kind = asked orelse .fn_, .signature = .{ .regions = if (regions != 0) regions else any, .sig = sig, .constness = if (x.is_const) .const_ else .not, .bound = named }, .captures = &.{} };
     // Whether a place moves needs its type, which `v[i] as u32` leaves to a goal.
     try @import("calls.zig").solve(c, false);
-    try capture(c, e, &scope, x, &out);
+    capture(c, e, scope, &scope.changes, x, &out, if (scope.outer) |outer| &outer.uses else null) catch |err| {
+        if (err != error.UnresolvedCapture) return err;
+        out.kind = asked orelse .fn_;
+        out.known = if (asked == null) .signature else .kind;
+        if (scope.outer) |outer| if (scope.reaches(outer)) try outer.uses.append(c.a, .{ .local = undefined, .later = scope });
+        try c.lambda.waiting.put(c.a, x.def, c.lambda.open.items.len);
+        try c.lambda.open.append(c.a, .{ .scope = scope, .at = e, .x = x, .index = c.lambda.closures.items.len, .asked = asked });
+    };
     const result = try @import("coroutine.zig").resultType(c, x, &out);
     try c.lambda.index.put(c.a, x.def, c.lambda.closures.items.len);
     try c.lambda.closures.append(c.a, out);
     try out.record(&c.table);
     return result;
+}
+
+/// A call of a closure whose kind is not known yet.
+pub fn calledLater(c: anytype, d: ids.Def, at: E, callee: E, v: T) !void {
+    const i = c.lambda.waiting.get(d) orelse return error.UnknownClosure;
+    try c.lambda.open.items[i].calls.append(c.a, .{ .at = at, .callee = callee, .ty = v });
+}
+
+/// Decides what the closures left open capture. Every type that the body names is known now.
+pub fn close(c: anytype) anyerror!void {
+    const s = &c.lambda;
+    if (s.open.items.len == 0) return;
+    s.ended = true;
+    var changes: Changes = .{ .start = 0 };
+    for (s.open.items) |*o| {
+        var out = s.closures.items[o.index];
+        try capture(c, o.at, o.scope, &changes, o.x, &out, &o.scope.given);
+        if (o.asked) |kind| if (@backingInt(out.kind) > @backingInt(kind)) return c.fault(o.at, .unsatisfied_bound, c.expr_ty[@backingInt(o.at)], .err);
+        out.known = .all;
+        s.closures.items[o.index] = out;
+        try out.record(&c.table);
+        for (o.calls.items) |call| {
+            if (out.kind == .fn_once) continue;
+            try @import("calls.zig").borrowCallee(c, call.at, call.callee, call.ty, if (out.kind == .fn_mut) .mut else .not);
+            // `fs[0]()` makes a borrow below the callee mutable, which was read before.
+            if (out.kind == .fn_mut) changes = .{ .start = 0 };
+        }
+    }
+    s.open.clearRetainingCapacity();
+    s.waiting.clearRetainingCapacity();
+    c.waits.closed = true;
 }
 
 const eq = @import("../../types/relate.zig").eq;
@@ -398,7 +477,7 @@ pub fn prove(c: anytype, s: anytype, pred: T) anyerror!?Result {
         if (out.status != .yes) return out;
         if (!try eq(&c.table, v.*, sig[sig.len - 1].term())) return solve.no(pred);
     }
-    return solve.yes;
+    return if (cl.known == .signature and b.kind != .fn_once) solve.ambiguous else solve.yes;
 }
 
 /// Counts the lifetimes that a type leaves out, and with `bind` gives each a place in a binder.
@@ -489,7 +568,7 @@ fn bySelf(c: anytype, pred: T) !ty.List {
 
 /// `kind`: what the bounds ask at most. `F: FnOnce()` makes a closure that one call uses up,
 /// whatever its body does.
-fn expectations(c: anytype, e: E, self: T, regions: *u32, kind: *ty.ClosureKind, named: *ty.List) ![]const ty.Arg {
+fn expectations(c: anytype, e: E, self: T, regions: *u32, kind: *?ty.ClosureKind, named: *ty.List) ![]const ty.Arg {
     var found: ?Bound = null;
     var asked: ?ty.ClosureKind = null;
     const calls = @import("calls.zig");
@@ -507,7 +586,7 @@ fn expectations(c: anytype, e: E, self: T, regions: *u32, kind: *ty.ClosureKind,
             else => unreachable,
         });
     }
-    if (asked) |k| kind.* = k;
+    kind.* = asked;
     const b = found orelse return &.{};
     // The body needs the type behind `I::Item`, not the projection.
     const wanted = c.pending.items.len;
@@ -521,18 +600,11 @@ fn expectations(c: anytype, e: E, self: T, regions: *u32, kind: *ty.ClosureKind,
     return values;
 }
 
-fn unknown(c: anytype, raw: T) bool {
-    return switch (c.ts.get(c.table.shallow(raw))) {
-        .infer => |v| v.kind == .general,
-        else => false,
-    };
-}
-
 pub fn copied(c: anytype, raw: T) anyerror!bool {
     const value = c.table.shallow(raw);
     switch (c.ts.get(value)) {
         .prim => |p| return p != .str,
-        .infer => |v| return if (v.kind == .general) error.UnresolvedCapture else true,
+        .infer => |v| return if (v.kind != .general) true else if (c.lambda.ended) false else error.UnresolvedCapture,
         .ref => |r| return r.mutability == .not,
         .ptr, .fn_ptr, .fn_def => return true,
         .tuple => |tup| {
@@ -546,6 +618,7 @@ pub fn copied(c: anytype, raw: T) anyerror!bool {
                 .yes => true,
                 .no => false,
             };
+            if (c.lambda.closures.items[c.lambda.index.get(cl.def) orelse return error.UnknownClosure].known != .all) return error.UnresolvedCapture;
             try c.lambda.copy_status.put(c.a, cl.def, .active);
             errdefer _ = c.lambda.copy_status.remove(cl.def);
             const ok = for ((try c.lambda.get(cl.def)).captures) |cap| {
@@ -571,7 +644,7 @@ pub fn copied(c: anytype, raw: T) anyerror!bool {
     return switch ((try slv.prove(goal)).status) {
         .yes => true,
         .no => false,
-        .ambiguous => error.UnresolvedCapture,
+        .ambiguous => if (c.lambda.ended and (try c.table.resolve(value)).isLocal()) false else error.UnresolvedCapture,
         .overflow => error.ObligationOverflow,
     };
 }
@@ -713,7 +786,7 @@ const Places = struct {
         }
     }
 
-    fn emit(p: *Places, c: anytype, outer: ?*Scope) ![]const t.Capture {
+    fn emit(p: *Places, c: anytype, outer: ?*Scope, to: ?*std.ArrayList(Use)) ![]const t.Capture {
         // Capturing beyond a shared dereference can tie the environment to
         // the shorter lifetime of a field borrow. Keep the rightmost such
         // dereference and merge siblings before propagating capture modes.
@@ -757,7 +830,7 @@ const Places = struct {
             };
             if (!node.direct) continue;
             if (outer) |s| if (!s.locals.contains(node.key.local)) {
-                try s.uses.append(c.a, .{ .local = node.key.local, .nested = .{ .nodes = p.nodes.items, .id = id } });
+                try to.?.append(c.a, .{ .local = node.key.local, .nested = .{ .nodes = p.nodes.items, .id = id } });
             };
             const start = steps.items.len;
             var key = node.key;
