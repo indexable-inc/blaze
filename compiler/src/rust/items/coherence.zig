@@ -277,7 +277,8 @@ fn overlaps(q: anytype, first: Def, second: Def) anyerror!bool {
             // condition can still keep the impls apart.
             .overflow => if (brief) {
                 solver.cut = true;
-                goals.items[left] = try table.resolve(goal);
+                const resolved = try table.resolve(goal);
+                goals.items[left] = resolved;
                 left += 1;
             } else {
                 overflowed = true;
