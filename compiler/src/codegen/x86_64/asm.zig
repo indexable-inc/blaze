@@ -1,19 +1,26 @@
 //! Encodes the text of x86-64 instructions in Intel syntax, one statement at a time. Forms come from the
-//! tables below; what no row covers is refused. AVX-512 has no rows.
+//! tables below, and for AVX-512 from `evex.zig`; what no row covers is refused.
 const std = @import("std");
 const asmr = @import("../assembler.zig");
+const evex = @import("evex.zig");
 const Error = asmr.Error;
 const Output = asmr.Output;
 const eql = std.mem.eql;
 
-const Class = enum { gp, vector, segment, control, debug };
-const Reg = struct {
+const Class = enum { gp, vector, mask, segment, control, debug };
+pub const Reg = struct {
     n: u4,
+    /// One of the vectors 16 to 31, which only AVX-512 has.
+    upper: bool = false,
     /// Bytes.
     size: u8,
     class: Class = .gp,
     /// `ah`, `ch`, `dh`, `bh`: 4 to 7 without REX.
     high: bool = false,
+
+    pub fn number(r: Reg) u5 {
+        return @as(u5, @intFromBool(r.upper)) << 4 | r.n;
+    }
 };
 const Memory = struct {
     /// Bytes, or 0 when the text does not say.
@@ -23,6 +30,10 @@ const Memory = struct {
     index: ?u4 = null,
     /// Bytes of the index if it is a vector register, which only a gather has.
     lanes: u8 = 0,
+    /// The index is one of the vectors 16 to 31.
+    upper: bool = false,
+    /// How often one element is repeated, if the text says so.
+    times: u8 = 0,
     scale: u2 = 0,
     disp: i32 = 0,
     /// Relative to the next instruction.
@@ -30,7 +41,7 @@ const Memory = struct {
     symbol: ?u32 = null,
     label: ?[]const u8 = null,
 };
-const Operand = union(enum) { reg: Reg, mem: Memory, imm: i128, name: []const u8 };
+pub const Operand = union(enum) { reg: Reg, mem: Memory, imm: i128, name: []const u8 };
 
 fn need(ok: bool) Error!void {
     if (!ok) return error.InvalidOperands;
@@ -44,11 +55,13 @@ fn register(s: []const u8) ?Reg {
         for ([_][]const u8{ "al", "cl", "dl", "bl", "ah", "ch", "dh", "bh" }, 0..) |name, i| if (eql(u8, s, name)) return .{ .n = @intCast(i), .size = 1, .high = i > 3 };
         for ([_][]const u8{ "es", "cs", "ss", "ds", "fs", "gs" }, 0..) |name, i| if (eql(u8, s, name)) return .{ .n = @intCast(i), .size = 2, .class = .segment };
     }
+    if (s.len == 2 and s[0] == 'k' and s[1] >= '0' and s[1] <= '7') return .{ .n = @intCast(s[1] - '0'), .size = 8, .class = .mask };
     if (s.len == 3 and s[2] == 'l') for (old[4..], 4..) |name, i| if (eql(u8, s[0..2], name)) return .{ .n = @intCast(i), .size = 1 };
     const Prefix = struct { []const u8, u8, Class };
-    for ([_]Prefix{ .{ "xmm", 16, .vector }, .{ "ymm", 32, .vector }, .{ "cr", 8, .control }, .{ "dr", 8, .debug } }) |p| if (std.mem.startsWith(u8, s, p[0])) {
-        const n = std.fmt.parseInt(u4, s[p[0].len..], 10) catch return null;
-        return .{ .n = n, .size = p[1], .class = p[2] };
+    for ([_]Prefix{ .{ "xmm", 16, .vector }, .{ "ymm", 32, .vector }, .{ "zmm", 64, .vector }, .{ "cr", 8, .control }, .{ "dr", 8, .debug } }) |p| if (std.mem.startsWith(u8, s, p[0])) {
+        const n = std.fmt.parseInt(u5, s[p[0].len..], 10) catch return null;
+        if (n > 15 and p[2] != .vector) return null;
+        return .{ .n = @truncate(n), .upper = n > 15, .size = p[1], .class = p[2] };
     };
     if (s.len >= 2 and s[0] == 'r' and std.ascii.isDigit(s[1])) {
         const last = s[s.len - 1];
@@ -71,7 +84,7 @@ fn operand(low: []const u8, text: []const u8) Error!Operand {
     var s = low;
     var t = text;
     const Size = struct { []const u8, u8 };
-    var memory = for ([_]Size{ .{ "byte", 1 }, .{ "word", 2 }, .{ "dword", 4 }, .{ "qword", 8 }, .{ "tbyte", 10 }, .{ "xmmword", 16 }, .{ "ymmword", 32 } }) |x| {
+    var memory = for ([_]Size{ .{ "byte", 1 }, .{ "word", 2 }, .{ "dword", 4 }, .{ "qword", 8 }, .{ "tbyte", 10 }, .{ "xmmword", 16 }, .{ "ymmword", 32 }, .{ "zmmword", 64 } }) |x| {
         if (!std.mem.startsWith(u8, s, x[0])) continue;
         const rest = std.mem.trimStart(u8, s[x[0].len..], " \t");
         if (!std.mem.startsWith(u8, rest, "ptr")) continue;
@@ -86,6 +99,13 @@ fn operand(low: []const u8, text: []const u8) Error!Operand {
         s = s[3..];
         t = t[3..];
         memory = true;
+    };
+    if (s.len != 0 and s[s.len - 1] == '}') if (std.mem.findLast(u8, s, "{1to")) |open| {
+        m.times = std.fmt.parseInt(u8, s[open + 4 .. s.len - 1], 10) catch return error.InvalidOperands;
+        try need(m.times != 0);
+        s = std.mem.trimEnd(u8, s[0..open], " \t");
+        t = t[0..s.len];
+        try need(s.len != 0 and s[s.len - 1] == ']');
     };
     if (std.mem.findScalar(u8, s, '[')) |open| {
         try need(s.len != 0 and s[s.len - 1] == ']' and std.mem.findScalarPos(u8, s, open + 1, '[') == null);
@@ -146,6 +166,7 @@ fn term(m: *Memory, s: []const u8, named: []const u8, negative: bool) Error!void
         const r, const by = if (register(a)) |r| .{ r, b } else if (register(b)) |r| .{ r, a } else return displace(m, s, negative);
         try need((r.class == .vector or (r.class == .gp and r.size == 8)) and !negative);
         if (r.class == .vector) m.lanes = r.size;
+        m.upper = r.upper;
         const scale: u2 = switch (try asmr.evaluate(by)) {
             1 => 0,
             2 => 1,
@@ -179,7 +200,7 @@ fn displace(m: *Memory, s: []const u8, negative: bool) Error!void {
 }
 
 /// One instruction: prefixes, opcode, the two operands of ModRM and an immediate.
-const Form = struct {
+pub const Form = struct {
     /// 0x66, 0xf2 or 0xf3 before the opcode. `size` adds its own 0x66.
     prefix: u8 = 0,
     op: []const u8,
@@ -193,11 +214,24 @@ const Form = struct {
     short: ?u4 = null,
     imm: ?struct { value: i128, size: u8 } = null,
     vex: ?struct { v: u4 = 0, long: bool = false, w: bool = false } = null,
+    evex: ?struct {
+        map: u8,
+        w: bool,
+        length: u2,
+        v: u5,
+        /// `reg` is 16 more.
+        upper: bool,
+        mask: u3,
+        zeroing: bool,
+        b: bool,
+        /// What one byte of displacement counts in.
+        scale: u8,
+    } = null,
     /// The index of the address is a vector.
     gather: bool = false,
 };
 
-fn emit(o: *Output, f: Form) Error!void {
+pub fn emit(o: *Output, f: Form) Error!void {
     var rex: u8 = 0;
     if (f.size == 8) rex |= 0x48;
     if (f.reg > 7) rex |= 0x44;
@@ -226,16 +260,37 @@ fn emit(o: *Output, f: Form) Error!void {
     };
     if (high and rex != 0) return error.InvalidOperands;
     if (rm) |x| if (x == .mem) if (x.mem.segment) |s| try o.bytes.append(o.a, s);
-    if (f.vex) |v| {
+    const prefixes: u8 = switch (f.prefix) {
+        0 => 0,
+        0x66 => 1,
+        0xf3 => 2,
+        else => 3,
+    };
+    if (f.evex) |v| {
+        // The registers of ModRM and the index have a fifth bit here, and every bit is inverted.
+        var fifth: u8 = @as(u8, @intFromBool(v.upper)) << 4;
+        var last: u8 = @as(u8, v.v >> 4) << 3;
+        if (rm) |x| switch (x) {
+            .reg => |r| if (r.upper) {
+                fifth |= 0x40;
+            },
+            .mem => |m| if (m.upper) {
+                last |= 8;
+            },
+            else => {},
+        };
+        const low = (rex & 7) << 5 | fifth;
+        try o.bytes.appendSlice(o.a, &.{
+            0x62,
+            (~low & 0xf0) | v.map,
+            @as(u8, @intFromBool(v.w)) << 7 | @as(u8, ~@as(u4, @truncate(v.v))) << 3 | 4 | prefixes,
+            @as(u8, @intFromBool(v.zeroing)) << 7 | @as(u8, v.length) << 5 | @as(u8, @intFromBool(v.b)) << 4 | (~last & 8) | v.mask,
+            f.op[f.op.len - 1],
+        });
+    } else if (f.vex) |v| {
         // The map is the second byte of the opcode.
         const map: u8 = if (f.op.len == 2) 1 else if (f.op[1] == 0x38) 2 else 3;
-        const pp: u8 = switch (f.prefix) {
-            0 => 0,
-            0x66 => 1,
-            0xf3 => 2,
-            else => 3,
-        };
-        const low = @as(u8, ~v.v) << 3 | @as(u8, @intFromBool(v.long)) << 2 | pp;
+        const low = @as(u8, ~v.v) << 3 | @as(u8, @intFromBool(v.long)) << 2 | prefixes;
         if (map == 1 and rex & 3 == 0 and !v.w) {
             try o.bytes.appendSlice(o.a, &.{ 0xc5, (if (rex & 4 == 0) @as(u8, 0x80) else 0) | low });
         } else try o.bytes.appendSlice(o.a, &.{ 0xc4, (~rex & 7) << 5 | map, @as(u8, @intFromBool(v.w)) << 7 | low });
@@ -266,7 +321,9 @@ fn emit(o: *Output, f: Form) Error!void {
             } else {
                 const plain = m.index == null and m.base != null and m.base.? & 7 != 4;
                 // Without a base there is a displacement of four bytes; `rbp` and `r13` have no form without one.
-                const mode: u8 = if (m.base == null) 0 else if (m.disp == 0 and m.base.? & 7 != 5) 0 else if (std.math.cast(i8, m.disp) != null) 0x40 else 0x80;
+                const scale: i32 = if (f.evex) |v| v.scale else 1;
+                const short = if (@rem(m.disp, scale) == 0) std.math.cast(i8, @divTrunc(m.disp, scale)) else null;
+                const mode: u8 = if (m.base == null) 0 else if (m.disp == 0 and m.base.? & 7 != 5) 0 else if (short != null) 0x40 else 0x80;
                 if (plain) {
                     try o.bytes.append(o.a, mode | reg | (m.base.? & 7));
                 } else {
@@ -274,7 +331,7 @@ fn emit(o: *Output, f: Form) Error!void {
                     const index: u8 = if (m.index) |i| i & 7 else 4;
                     try o.bytes.append(o.a, @as(u8, m.scale) << 6 | index << 3 | if (m.base) |b| @as(u8, b & 7) else 5);
                 }
-                if (m.base == null or mode == 0x80) try o.little(m.disp, 4) else if (mode == 0x40) try o.little(m.disp, 1);
+                if (m.base == null or mode == 0x80) try o.little(m.disp, 4) else if (mode == 0x40) try o.little(short.?, 1);
             },
             else => unreachable,
         }
@@ -393,10 +450,36 @@ pub const Target = struct {
         const names = try asmr.split(text, &parts);
         // `movsb` and its kin may name what they move.
         var list: [6]Operand = undefined;
-        const v = list[0..lows.len];
-        for (v, lows, names) |*x, l, n| x.* = try operand(l, n);
-        inline for (.{ flow, integer, system, vector }) |group| if (try group(o, name, v)) return;
-        return error.UnknownInstruction;
+        var count: usize = 0;
+        var extra: evex.Extra = .{};
+        // Only AVX-512 has these, and nothing else may see them.
+        var wide = false;
+        for (lows, names, 0..) |l, n, i| {
+            if (evex.Extra.rounding(l)) |q| {
+                try need(extra.quiet == null and i != 0);
+                extra.quiet = q;
+                continue;
+            }
+            const s = if (i == 0) try extra.strip(l) else l;
+            const x = try operand(s, n[0..s.len]);
+            switch (x) {
+                .reg => |r| wide = wide or r.upper or r.class == .mask or (r.class == .vector and r.size == 64),
+                .mem => |m| wide = wide or m.upper or m.times != 0 or m.size == 64 or m.lanes == 64,
+                else => {},
+            }
+            list[count] = x;
+            count += 1;
+        }
+        const v = list[0..count];
+        if (wide or extra.any()) return if (!try evex.encode(o, name, v, extra)) error.UnknownInstruction;
+        const at = o.bytes.items.len;
+        inline for (.{ flow, integer, system, vector }) |group| if (group(o, name, v) catch |err| {
+            // Older forms of an instruction take less than its form with EVEX.
+            if (err != error.InvalidOperands or name[0] != 'v') return err;
+            o.bytes.shrinkRetainingCapacity(at);
+            return if (!(evex.encode(o, name, v, extra) catch return err)) err;
+        }) return;
+        return if (!try evex.encode(o, name, v, extra)) error.UnknownInstruction;
     }
 };
 
@@ -1150,9 +1233,9 @@ test "codegen.x86_64.asm branches, symbols and refusals" {
     try t.expectEqual(asmr.Ref{ .at = 7, .symbol = 4, .kind = .call }, o.refs.items[0]);
     try t.expectEqual(asmr.Ref{ .at = 33, .symbol = 5, .kind = .{ .address = 0 } }, o.refs.items[1]);
     inline for (.{
-        .{ "frobnicate rax", error.UnknownInstruction },       .{ "add rax, ebx", error.InvalidOperands },      .{ "mov [rax], 5", error.InvalidOperands },
-        .{ "add rax, 0x80000000", error.ImmediateRange },      .{ "mov ah, sil", error.InvalidOperands },       .{ "mov rax, [rbx + rsp*2]", error.InvalidOperands },
-        .{ "vmovdqu64 zmm0, zmm1", error.UnknownInstruction }, .{ ".section .init", error.UnknownInstruction }, .{ "mov rax, [\x013]", error.InvalidOperands },
+        .{ "frobnicate rax", error.UnknownInstruction },            .{ "add rax, ebx", error.InvalidOperands },      .{ "mov [rax], 5", error.InvalidOperands },
+        .{ "add rax, 0x80000000", error.ImmediateRange },           .{ "mov ah, sil", error.InvalidOperands },       .{ "mov rax, [rbx + rsp*2]", error.InvalidOperands },
+        .{ "vaddpd zmm0 {k8}, zmm1, zmm2", error.InvalidOperands }, .{ ".section .init", error.UnknownInstruction }, .{ "mov rax, [\x013]", error.InvalidOperands },
     }) |bad| {
         o = .{ .a = arena.allocator() };
         try t.expectError(bad[1], asmr.assemble(&o, bad[0], Target.comments, &target));

@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Writes compiler/src/codegen/{aarch64,x86_64}/asm_cases.txt: what LLVM (through rustc) makes of each text below.
 usage: tools/asm-cases.py        A text that LLVM refuses is an error here."""
-import os, struct, subprocess, sys, tempfile
+import os, re, struct, subprocess, sys, tempfile
 ROOT = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "compiler", "src", "codegen")
 MARK = bytes.fromhex("0102fefdaabbccdd")
 CONDS = "eq ne hs lo mi pl vs vc hi ls ge lt gt le al".split()
@@ -23,6 +23,7 @@ mul x0, x1, x2; mul w0, w1, w2; madd x0, x1, x2, x3; msub w0, w1, w2, w3; mneg x
 csinc x0, x1, x2, lo; csinv w0, w1, w2, ge; csneg x0, x1, x2, lt; cset x0, eq; cset w0, cs; csetm x0, ne; cinc x0, x1, hi; cinv w0, w1, eq; cneg x0, x1, mi; ccmp x0, x1, #0, ne; ccmp w0, #3, #4, eq; ccmn x0, x1, #15, cc
 ldxr x0, [x1]; ldxr w0, [x1]; ldxrb w0, [x1]; ldxrh w0, [x1]; ldaxr x0, [sp]; ldaxrb w0, [x1]; ldar x0, [x1]; ldar w0, [x1]; ldarb w0, [x1]; ldarh w0, [x1]; stlr x0, [x1]; stlr w0, [x1]; stlrb w0, [x1]; stlrh w0, [x1]; ldapr x0, [x1]; ldapr w0, [x1]; ldaprb w0, [x1]; stxr w0, x1, [x2]; stxrb w0, w1, [x2]; stlxr w0, w1, [x2]; stlxrh w0, w1, [x2]; ldxp x0, x1, [x2]; ldaxp w0, w1, [x2]; stxp w0, x1, x2, [x3]; stlxp w0, x1, x2, [x3]
 cas x0, x1, [x2]; casa w0, w1, [x2]; casl x0, x1, [x2]; casal x0, x1, [x2]; casalb w0, w1, [x2]; casah w0, w1, [x2]; casp x0, x1, x2, x3, [x4]; caspal x0, x1, x2, x3, [x4]; caspa w4, w5, w6, w7, [x8]; caspl x0, x1, x2, x3, [sp]
+ldiapp x0, x1, [x2]; ldiapp w3, w4, [sp]; ldiapp x0, x1, [x2], #16; ldiapp w0, w1, [x2], #8; stilp x0, x1, [x2]; stilp w3, w4, [sp]; stilp x0, x1, [x2, #-16]!; stilp w0, w1, [x2, #-8]!
 ldadd x0, x1, [x2]; ldaddal w0, w1, [x2]; ldaddab w0, w1, [x2]; ldclr x0, x1, [x2]; ldeor x0, x1, [x2]; ldsetl x0, x1, [x2]; ldsmax x0, x1, [x2]; ldsmin w0, w1, [x2]; ldumax x0, x1, [x2]; lduminh w0, w1, [x2]; swp x0, x1, [x2]; swpal w0, w1, [x2]; swpab w0, w1, [x2]; stadd x0, [x1]; stsetl w0, [x1]; ldclrp x0, x1, [x2]; ldsetpal x0, x1, [x2]; swppa x0, x1, [x2]; swpp x0, x1, [x2]
 ldr x0, [x1]; ldr w0, [x1, #4]; ldr x0, [x1, #8]!; ldr x0, [x1], #-8; ldr x0, [x1, #-8]; ldr x0, [x1, #3]; ldr x0, [x1, x2]; ldr x0, [x1, x2, lsl #3]; ldr w0, [x1, w2, uxtw #2]; ldr x0, [x1, w2, sxtw]; ldr q0, [x1, #16]; ldr d0, [x1]; ldr s0, [x1], #4; ldr h0, [x1]; ldr b0, [x1]; str q31, [sp, #-16]!; str x30, [sp, #-16]!; str w0, [x1, #16380]; str xzr, [x0]; str d3, [x1, x2, lsl #3]
 ldrb w0, [x1]; ldrb w0, [x1, x2]; ldrb w0, [x1], #1; ldrh w0, [x1, #2]; ldrsb x0, [x1]; ldrsb w0, [x1]; ldrsh x0, [x1, #2]; ldrsw x0, [x1]; strb w0, [x1, #-1]; strh w0, [x1, x2, lsl #1]; ldur x0, [x1, #-3]; stur w0, [x1, #255]; ldurb w0, [x1, #1]; sturh w0, [x1, #1]; ldursw x0, [x1, #4]; ldur q0, [x1, #1]
@@ -176,6 +177,53 @@ vfmaddss xmm0, xmm1, xmm2, xmm3; vfmaddsd xmm0, xmm1, xmm2, xmm9; vfmaddss xmm0,
     out += ["xsaves [rax]", "xsaves64 [rdi]", "xrstors [r8]", "xrstors64 [rax]"]
     return out
 
+def evex():
+    """AVX-512: one form of each row, with registers, a displacement and decorations that go round."""
+    out, n = [], 0
+    sizes = {1: "byte", 2: "word", 4: "dword", 8: "qword", 16: "xmmword", 32: "ymmword", 64: "zmmword"}
+    base = ["rax", "r13", "rsp", "r12", "rbp", "r9"]
+    for line in open(os.path.join(ROOT, "x86_64", "evex_rows.txt")):
+        name, form, *_, scale, _, kinds, flags = line.split()
+        kinds, scale = [k.split("/") for k in kinds.split(",")], int(scale)
+        for memory in (False, True):
+            if not any(any(k[0].isdigit() == memory for k in some) for some in kinds if len(some) > 1 or some[0][0].isdigit()): 
+                if memory: continue
+            n += 1
+            parts, isa = [], False
+            for i, some in enumerate(kinds):
+                k = next((k for k in some if k[0].isdigit() == memory), some[0])
+                if k[0].isdigit():
+                    isa = True
+                    # What one byte can hold, what it cannot, and none.
+                    at = [scale * 3, scale * -128, scale * 128, 1, 0][n % 5]
+                    where = base[n % 6] + (f" + {k[-1]}mm{[4, 13, 21, 30][n % 4]}*{[1, 2, 4, 8][n % 4]}" if not k.isdigit() else " + r10*4" if n % 3 == 0 else "") + (f" + {at}" if at else "")
+                    size, times = int(re.match(r"\d+", k)[0]), ""
+                    if "b" in flags and n % 2: e = int(flags[flags.index("b") + 1]); times = "{1to%d}" % (size // e); size = e
+                    parts.append(f"{sizes[size]} ptr [{where}]{times}")
+                elif k in "xyz": parts.append(f"{k}mm{(n * 7 + i * 11) % 32}")
+                elif k == "k": parts.append(f"k{(n + i * 3) % 8}")
+                elif k == "i": parts.append(str(n % 128))
+                else: parts.append(["eax", "r9d", "edi", "r15d"][(n + i) % 4] if k == "d" else ["rax", "r9", "rdi", "r15"][(n + i) % 4])
+            gather = any(k[-1] in "xyz" and k[0].isdigit() for some in kinds for k in some)
+            # An instruction that reads a register twice, or a gather whose registers meet, is no case.
+            if len(set(re.sub("[xyz]mm", "", p) for p in parts if "mm" in p and "[" not in p)) < sum("mm" in p and "[" not in p for p in parts): continue
+            if form == "v": parts = [re.sub(r"mm(\d+)", lambda m: f"mm{int(m[1]) % 16}", p) for p in parts]
+            # LLVM has two forms of these, and takes the shorter.
+            if name.startswith("vmov") and form == "v" and not isa: continue
+            if name.startswith("v") and form == "e" and not isa and all("mm" not in p or int(re.search(r"mm(\d+)", p)[1]) < 16 and p[0] != "z" for p in parts): continue
+            low = [int(m[1]) < 8 for p in parts if (m := re.search(r"mm(\d+)", p))]
+            # It swaps the operands of these where that is shorter.
+            if form == "v" and not isa and low[1:] == [True, False]: continue
+            if gather: parts[0] += " {k%d}" % (n % 7 + 1)
+            elif "k" in flags and n % 3: parts[0] += " {k%d}" % (n % 7 + 1) + (" {z}" if "z" in flags and n % 3 == 2 and "[" not in parts[0] else "")
+            if not isa and n % 2 and form == "e":
+                last = "{%s-sae}" % ["rn", "rd", "ru", "rz"][n // 2 % 4] if "e" in flags else "{sae}" if "s" in flags else ""
+                if last: parts.insert(len(parts) - (kinds[-1][0] in "idq" and len(kinds) > 2), last)
+            out.append(name + " " + ", ".join(parts))
+    for line in open(os.path.join(ROOT, "x86_64", "vendor_texts.txt")):
+        for t in line.split("|")[1].strip().replace("#", "4").replace("@", "").replace("$", "").split(";"): out.append(t)
+    return sorted(set(out))
+
 def text(path):
     b = open(path, "rb").read()
     off, = struct.unpack_from("<Q", b, 0x28)
@@ -201,5 +249,5 @@ def make(name, target, cases, features):
         for c, b in zip(cases, got): f.write(b.hex() + " " + c + "\n")
     print(name, len(cases))
 
-make("aarch64", "aarch64-unknown-none", arm() + simd(), "+v9a,+jsconv,+i8mm,+fcma,+frintts,+dotprod,+rdm,+faminmax,+fp8,+lse128,+aes,+sha2,+sha3,+sm4,+crc,+fp16,+rand,+ssbs,+mte,+dit,+paca,+pacg,+ecv,+sb,+dpb,+sve")
-make("x86_64", "x86_64-unknown-none", x86(), "+avx2,+fma,+fma4,+aes,+vaes,+sha,+bmi,+bmi2,+adx,+sse4.2,+popcnt,+sse4a,+gfni,+f16c,+vpclmulqdq,+avxvnniint8,+avxvnniint16,+xsaves,+crc32")
+make("aarch64", "aarch64-unknown-none", arm() + simd(), "+v9a,+rcpc3,+jsconv,+i8mm,+fcma,+frintts,+dotprod,+rdm,+faminmax,+fp8,+lse128,+aes,+sha2,+sha3,+sm4,+crc,+fp16,+rand,+ssbs,+mte,+dit,+paca,+pacg,+ecv,+sb,+dpb,+sve")
+make("x86_64", "x86_64-unknown-none", x86() + evex(), "+avx512f,+avx512cd,+avx512vl,+avx512dq,+avx512bw,+avx512vbmi,+avx512vbmi2,+avx512vnni,+avx512ifma,+avx512bitalg,+avx512bf16,+avx512fp16,+avx512vpopcntdq,+avx512vp2intersect,+avx2,+fma,+fma4,+aes,+vaes,+sha,+bmi,+bmi2,+adx,+sse4.2,+popcnt,+sse4a,+gfni,+f16c,+vpclmulqdq,+avxvnniint8,+avxvnniint16,+xsaves,+crc32")
