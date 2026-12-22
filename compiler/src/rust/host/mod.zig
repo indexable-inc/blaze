@@ -181,7 +181,7 @@ test "rust.host supervised fixture" {
     build.dependencies = &.{.{ .unit = 0, .extern_name = "helper" }};
     const units = [_]Unit{ helper, build };
     const keys = try modules.plan(a, t.io, &units, compiler, &.{ null, null });
-    const images = [_]?Image{ null, .{ .module_id = keys[1], .library = image, .source = src, .runtime = .{ .out_dir = out, .cargo = "/tools/build", .rustc_probe = "/tools/probe", .rustdoc = "/tools/docs", .jobs = 1, .debug_info = true, .opt_level = .@"0", .profile = .debug, .rustflags = &.{} } } };
+    const images = [_]?Image{ null, .{ .module_id = keys[1], .library = image, .reads = runner.reads, .source = src, .runtime = .{ .out_dir = out, .cargo = "/tools/build", .rustc_probe = "/tools/probe", .rustdoc = "/tools/docs", .jobs = 1, .debug_info = true, .opt_level = .@"0", .profile = .debug, .rustflags = &.{} } } };
     const Session = @import("../session.zig").Session;
     var target = script;
     target.target.kind = .lib;

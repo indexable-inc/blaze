@@ -2,7 +2,7 @@
 
 From compiler/ run `src/rust/host/verify.sh` on an AC-powered Mac. This builds the
 supervisor and two private Rust libraries, runs the filtered tests with
-`BLAZE_HOST_FIXTURE`, benchmarks the wire codec, and cross-compiles the Linux
+`BLAZE_HOST_FIXTURE`, measures first-byte latency and wire throughput, and cross-compiles the Linux
 and Windows workers. The supervised fixture skips without the temporary tree.
 Only the coordinator scores real packages. Run
 `python3 -I src/rust/host/inventory.py cc` for the read-only dependency inventory.
@@ -20,9 +20,10 @@ Only use these workers with compiler fixtures pending platform validation.
 Windows requires a private copy and does not accept extra read roots.
 Mac monitors resident memory by sampling. It has no hard address-space cap.
 
-`host.Cache.execute` accepts images in unit order. Assign the result to
-`Session.Plan.scripts`. Pass the exact immutable dependency trees in
-`Runner.reads`. Keep cache storage and the outputs alive together. A cold
+Call `Session.Plan.prepareHost` before the first target unit with images
+indexed by unit. It visits only scripts required by the plan, including
+metadata sources and build dependencies. Give each script its own immutable
+dependency grants in `Image.reads`. Macro calls use `Runner.reads`. Keep cache storage and the outputs alive together. A cold
 miss needs a fresh output directory. Cache reuse rechecks the entire granted
 tree, environment, worker, library and output. Explicit rerun declarations
 remain available in order. Set `Cache.store` to an open private directory

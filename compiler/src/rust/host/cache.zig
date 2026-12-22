@@ -71,6 +71,7 @@ pub fn snapshot(a: A, io: std.Io, path: S) !Digest {
 pub const Image = struct {
     module_id: Digest,
     library: S,
+    reads: []const S,
     source: S,
     runtime: Runtime,
 };
@@ -148,6 +149,10 @@ pub const Cache = struct {
         const a = tmp.allocator();
         const io = self.runner.io;
         const out = image.runtime.out_dir;
+        // Grants are per script. The next package must not inherit this one's roots.
+        const previous = self.runner.reads;
+        defer self.runner.reads = previous;
+        self.runner.reads = image.reads;
         var identity = Hash.init(.{});
         add(&identity, "script-v1");
         add(&identity, &image.module_id);

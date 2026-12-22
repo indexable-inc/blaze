@@ -3,6 +3,10 @@ use std::{env, fs, net, path::PathBuf, process::Command};
 #[no_mangle]
 pub extern "C" fn blaze_entry() -> i32 {
     match env::var("CASE").as_deref() {
+        Ok("ready") => {
+            println!("R");
+            return 0;
+        }
         Ok("timeout") => std::thread::sleep(std::time::Duration::from_secs(20)),
         Ok("memory") => {
             let mut data = Vec::new();

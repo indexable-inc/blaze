@@ -17,6 +17,7 @@ zig build-obj -j2 -O ReleaseFast -fPIC -lc oracle.zig -femit-bin="$root/oracle.o
 rustc +nightly-2026-11-15 -Ccodegen-units=1 -O --crate-type cdylib client.rs -Clink-arg="$root/oracle.o" -o "$root/client.dylib"
 )
 export BLAZE_HOST_FIXTURE=$root
+python3 -I src/rust/host/startup.py "$root"
 zig build check -j2
 BLAZE_TEST_JOBS=2 zig build test -j2 -Dfilter=rust.host
 zig run -j2 -O ReleaseFast src/rust/host/bench.zig
