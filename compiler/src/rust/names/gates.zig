@@ -237,7 +237,8 @@ const Walk = struct {
 };
 
 pub fn uses(a: std.mem.Allocator, c: *const Crate, out: *std.ArrayList(Use)) !void {
-    for (c.sources(), 0..) |*source, b| {
+    for (c.buffers.items, 0..) |*held, b| {
+        const source = held.get();
         const buffer: ids.Buffer = @fromBackingInt(@as(u32, @intCast(b)));
         var dead = try std.DynamicBitSetUnmanaged.initEmpty(a, source.tree.rows.len);
         for (0..source.tree.rows.len) |i| {

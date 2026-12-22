@@ -65,7 +65,7 @@ pub fn decided(c: *Crate, place: Place, list: tree.List) !?[]const Place {
 }
 
 fn decide(c: *Crate, temp: A, place: Place, list: tree.List) !?[]const Place {
-    const t = &c.buffers.items[@backingInt(place.buffer)].tree;
+    const t = &c.buffers.items[@backingInt(place.buffer)].value.tree;
     const v = c.view(place.buffer);
     var places: std.ArrayList(Place) = .empty;
     try places.ensureTotalCapacity(temp, list.len);
@@ -125,7 +125,7 @@ pub fn readIn(c: *Crate, place: Place, list: tree.List, scope: ?ids.Def, verdict
     const mark = c.scratch.mark();
     defer c.scratch.rewind(mark);
     const temp = c.scratch.allocator();
-    const t = &c.buffers.items[@backingInt(place.buffer)].tree;
+    const t = &c.buffers.items[@backingInt(place.buffer)].value.tree;
     const v = c.view(place.buffer);
     const places = try decide(c, temp, place, list) orelse return null;
     // Resolve once, but delay attribute effects until all guards hold.

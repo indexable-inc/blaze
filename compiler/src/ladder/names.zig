@@ -153,7 +153,8 @@ pub const Result = struct {
     }
 
     fn sourcesOf(self: *Result, keep: A, c: *const names.Crate) !void {
-        for (c.sources(), 0..) |*src, i| {
+        for (c.buffers.items, 0..) |*held, i| {
+            const src = held.get();
             if (src.from != .file) continue;
             self.sources += 1;
             const buffer: defs.Place = .{ .buffer = @fromBackingInt(@as(u32, @intCast(i))), .node = .none };

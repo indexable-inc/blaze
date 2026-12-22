@@ -12,7 +12,8 @@ pub const Use = struct { place: defs.Place, item: Def, feature: ids.Symbol };
 /// Every path of `c`, imports last. Methods and associated items are named
 /// by types, so the body check answers for those through `Crate.needs`.
 pub fn uses(a: std.mem.Allocator, c: *const Crate, out: *std.ArrayList(Use)) !void {
-    for (c.sources(), 0..) |*source, b| {
+    for (c.buffers.items, 0..) |*held, b| {
+        const source = held.get();
         for (source.tree.rows.items(.tag), 0..) |tag, i| {
             if (tag != .path and tag != .use_tree) continue;
             const place: defs.Place = .{ .buffer = @fromBackingInt(@as(u32, @intCast(b))), .node = @fromBackingInt(@as(u32, @intCast(i))) };
@@ -73,7 +74,7 @@ fn note(a: std.mem.Allocator, c: *const Crate, out: *std.ArrayList(Use), place: 
 
 /// Whether a library macro wrote the token and may use `feature` in the caller.
 pub fn allowed(c: *const Crate, at: defs.Place, token: tree.Token, feature: ids.Symbol) bool {
-    const source = &c.sources()[@backingInt(at.buffer)];
+    const source = c.buffer(at.buffer);
     if (source.from == .file) return false;
     // A builtin names this definition itself.
     if (c.direct.contains(.{ .buffer = at.buffer, .token = @backingInt(token) })) return true;

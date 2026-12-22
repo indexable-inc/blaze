@@ -319,8 +319,8 @@ fn eager(c: *Crate, scope: ids.Def, d: ids.Def, v: tt.View, first: u32, begin: u
     if (depth == 0) {
         depth = 1;
         var buffer = v.buffer;
-        while (c.sources()[@backingInt(buffer)].from == .call) {
-            buffer = c.sources()[@backingInt(buffer)].from.call.buffer;
+        while (c.buffer(buffer).from == .call) {
+            buffer = c.buffer(buffer).from.call.buffer;
             depth += 1;
         }
     }
@@ -476,13 +476,13 @@ pub const Position = struct {
 pub fn position(c: *const Crate, buf: ids.Buffer, at: u32) !Position {
     var b = buf;
     var tok = at;
-    while (!c.builtins.files.contains(b) and c.sources()[@backingInt(b)].from == .call) {
-        const site = c.sources()[@backingInt(b)].from.call;
+    while (!c.builtins.files.contains(b) and c.buffer(b).from == .call) {
+        const site = c.buffer(b).from.call;
         b = site.buffer;
         tok = @backingInt(c.ast(b).token(site.node));
     }
-    const file = c.sources()[@backingInt(b)];
-    const loc = c.builtins.files.get(b) orelse Included{ .file = file.from.file, .source = c.data.items[@backingInt(b)].src };
+    const file = c.buffer(b).*;
+    const loc = c.builtins.files.get(b) orelse Included{ .file = file.from.file, .source = c.buffer(b).src };
     const starts = file.tokens.starts orelse return error.MissingLocation;
     if (tok >= starts.len or starts[tok] > loc.source.len) return error.InvalidOffset;
     return .{ .buffer = b, .file = loc.file, .source = loc.source, .byte = starts[tok] };
@@ -534,7 +534,7 @@ test "rust.builtin panic payloads obey the call edition and diagnostic identity"
         try t.expectEqual(@as(usize, if (edition == .rust2018) 0 else 4), c.faults().len);
         try t.expectEqual(@as(usize, if (edition == .rust2018) 0 else 2), c.builtins.inputs.count());
         var messages: usize = 0;
-        for (c.sources()[1..]) |src| for (src.tokens.text) |sym| {
+        for (c.buffers.items[1..]) |*src| for (src.get().tokens.text) |sym| {
             if (std.mem.startsWith(u8, c.text(sym), "\"assertion failed: ")) messages += 1;
         };
         try t.expectEqual(2, messages);

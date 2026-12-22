@@ -283,7 +283,7 @@ test "rust.names block items hoist, preserve generic and module scope and stay p
     try std.testing.expectEqual(0, c.faults().len);
     const outer = c.table.resolve(c.table.root, .types, &.{try c.intern("outer")}, false).?.res.def;
     try std.testing.expect(c.table.resolve(outer, .types, &.{try c.intern("Local")}, false) == null);
-    try std.testing.expectEqual(10, c.sources().len);
+    try std.testing.expectEqual(10, c.count());
 }
 
 test "rust.names statement macros declare for their whole block, once" {

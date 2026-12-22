@@ -73,12 +73,12 @@ fn coded(reason: S) bool {
 fn place(c: *const names.Crate, start: defs.Place, first: ?u32) struct { file: S, line: usize, text: S } {
     var p = start;
     var token = first;
-    while (c.sources()[@backingInt(p.buffer)].from == .call) {
-        p = c.sources()[@backingInt(p.buffer)].from.call;
+    while (c.buffer(p.buffer).from == .call) {
+        p = c.buffer(p.buffer).from.call;
         token = null;
     }
-    const src = &c.sources()[@backingInt(p.buffer)];
-    const bytes = c.data.items[@backingInt(p.buffer)].src;
+    const src = c.buffer(p.buffer);
+    const bytes = c.buffer(p.buffer).src;
     const starts = src.tokens.starts orelse return .{ .file = src.from.file, .line = 0, .text = "" };
     const index = token orelse if (p.node == .none) 0 else @backingInt(src.tree.token(p.node));
     if (index >= starts.len or starts[index] > bytes.len) return .{ .file = src.from.file, .line = 0, .text = "" };

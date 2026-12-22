@@ -95,8 +95,8 @@ pub fn helpersOf(c: *const Crate, macro: Def) ?[]const Symbol {
 pub fn claimed(c: *const Crate, place: Place, name: Symbol) bool {
     if (c.macros.given.count() != 0) {
         var buffer = place.buffer;
-        while (c.sources()[@backingInt(buffer)].from == .call) {
-            const by = c.sources()[@backingInt(buffer)].from.call;
+        while (c.buffer(buffer).from == .call) {
+            const by = c.buffer(buffer).from.call;
             if (c.macros.given.contains(.{ .by = by, .name = name })) return true;
             buffer = by.buffer;
         }

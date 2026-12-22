@@ -24,6 +24,7 @@ const entry = @import("../syntax/entry.zig");
 const Lane = @import("../scratch.zig").Lane;
 const exact = @import("../scratch.zig").exact;
 const Tokens = @import("../syntax/tokens.zig").Tokens;
+const Asleep = @import("../../store/asleep.zig").Asleep;
 const A = std.mem.Allocator;
 const Def = ids.Def;
 const Place = defs.Place;
@@ -78,7 +79,6 @@ const Map = @import("../map.zig").Map;
 const List = std.ArrayList;
 const Slice = struct { start: usize = 0, len: usize = 0 };
 const Key = struct { owner: Def, name: Symbol };
-const BufferData = struct { tokens: tt.View, src: Str };
 
 pub const Spot = struct {
     file: Str,
@@ -110,8 +110,7 @@ pub const Crate = struct {
     bytes: usize = 0,
     total: usize = 0,
     resolved: usize = 0,
-    buffers: List(defs.Source) = .empty,
-    data: List(BufferData) = .empty,
+    buffers: List(Asleep(*defs.Source)) = .empty,
     rows: std.MultiArrayList(defs.Row) = .empty,
     /// Most definitions share `plain`.
     metadata: List(*attrs_mod.Attrs) = .empty,
@@ -278,17 +277,21 @@ pub const Crate = struct {
         };
         return null;
     }
-    pub fn sources(c: *const Crate) []const defs.Source {
-        return c.buffers.items;
+    pub fn count(c: *const Crate) usize {
+        return c.buffers.items.len;
+    }
+    pub fn buffer(c: *const Crate, b: ids.Buffer) *const defs.Source {
+        return c.buffers.items[@backingInt(b)].get();
     }
     pub fn view(c: *const Crate, b: ids.Buffer) tt.View {
-        return c.data.items[@backingInt(b)].tokens;
+        const s = c.buffer(b);
+        return .{ .tokens = s.tokens, .symbols = c.symbols, .buffer = b, .mate = s.mate };
     }
     pub fn ast(c: *const Crate, b: ids.Buffer) *const tree.Tree {
-        return &c.sources()[@backingInt(b)].tree;
+        return &c.buffer(b).tree;
     }
     pub fn symbol(c: *const Crate, p: Place, t: tree.Token) Symbol {
-        return c.view(p.buffer).tokens.text[@backingInt(t)];
+        return c.buffer(p.buffer).tokens.text[@backingInt(t)];
     }
     pub fn intern(c: *const Crate, s: Str) !Symbol {
         return try c.symbols.intern(s);
@@ -308,15 +311,15 @@ pub const Crate = struct {
         var explicit = first;
         for (0..256) |_| {
             const i = @backingInt(p.buffer);
-            if (i >= c.sources().len) return null;
-            const src = &c.sources()[i];
+            if (i >= c.count()) return null;
+            const src = c.buffer(p.buffer);
             if (src.from == .call) {
                 explicit = null;
                 p = src.from.call;
                 continue;
             }
             const starts = src.tokens.starts orelse return null;
-            const bytes = c.data.items[i].src;
+            const bytes = src.src;
             const token = explicit orelse if (p.node != .none) @backingInt(src.tree.token(p.node)) else return null;
             if (token >= starts.len or starts[token] >= bytes.len) return null;
             return .{ .file = src.from.file, .bytes = bytes, .offset = starts[token], .len = c.view(p.buffer).word(token).len, .expanded = p.buffer != place.buffer };
@@ -499,7 +502,7 @@ pub const Crate = struct {
         try c.owners.put(c.a, r.place, c.ast(r.place.buffer).rows.len, d);
         return d;
     }
-    pub fn parse(c: *Crate, v: tt.View, src: Str, from: @FieldType(defs.Source, "from"), kind: entry.Entry) !Place {
+    pub fn parse(c: *Crate, v: tt.View, src: Str, from: defs.Source.From, kind: entry.Entry) !Place {
         var tokens = v;
         tokens.buffer = @fromBackingInt(@as(u32, @intCast(c.buffers.items.len)));
         const top = c.scratch.mark();
@@ -533,14 +536,15 @@ pub const Crate = struct {
         return c.source(.{ .view = tokens, .src = src, .tree = try parsed.tree.exact(c.a, attrs_mod.conditional(&parsed.tree, tokens)), .node = parsed.node }, from);
     }
     /// The next buffer of this crate.
-    pub fn source(c: *Crate, parsed: files_mod.Parsed, from: @FieldType(defs.Source, "from")) !Place {
+    pub fn source(c: *Crate, parsed: files_mod.Parsed, from: defs.Source.From) !Place {
         var tokens = parsed.view;
         tokens.buffer = @fromBackingInt(@as(u32, @intCast(c.buffers.items.len)));
         const kept = parsed.tree;
         const src = parsed.src;
         const p: Place = .{ .buffer = tokens.buffer, .node = parsed.node };
-        try c.buffers.append(c.work, .{ .tokens = tokens.tokens, .tree = kept, .from = from });
-        try c.data.append(c.work, .{ .tokens = tokens, .src = src });
+        const own = try c.a.create(defs.Source);
+        own.* = .{ .tokens = tokens.tokens, .mate = tokens.mate, .tree = kept, .src = src, .from = from };
+        try c.buffers.append(c.work, .{ .value = own });
         try c.owners.addBuffer(c.a, kept.rows.capacity);
         c.bytes += src.len;
         for (kept.errors.items) |e| try c.issues.append(c.a, .{ .place = p, .token = e.token, .code = .syntax, .text = e.message });
@@ -552,8 +556,7 @@ pub const Crate = struct {
         try c.table.settle(c.a);
         c.rows = try exact(defs.Row, c.a, c.rows, 0);
         c.metadata = .fromOwnedSlice(try c.a.dupe(*attrs_mod.Attrs, c.metadata.items));
-        c.buffers = .fromOwnedSlice(try c.a.dupe(defs.Source, c.buffers.items));
-        c.data = .fromOwnedSlice(try c.a.dupe(BufferData, c.data.items));
+        c.buffers = .fromOwnedSlice(try c.a.dupe(Asleep(*defs.Source), c.buffers.items));
         c.outputs = try c.outputs.clone(c.a);
         c.params = try c.params.clone(c.a);
         c.sites = .empty;
@@ -695,7 +698,7 @@ test "rust.names crate resolves an expanded item in a signature and a parameter 
     const c = try build(a, .{ .symbols = syms, .id = @fromBackingInt(0), .name = "sample", .file = "lib.rs", .read = fixture.read, .edition = .rust2021 });
     for (c.faults()) |f| std.debug.print("{s} {s}\n", .{ @tagName(f.code), f.text });
     try std.testing.expectEqual(0, c.faults().len);
-    try std.testing.expectEqual(2, c.sources().len);
+    try std.testing.expectEqual(2, c.count());
     try std.testing.expectEqual(3, c.children(c.table.root).len);
     try std.testing.expectEqual(5, c.resolved);
     const s = try c.intern("A");
@@ -729,7 +732,7 @@ test "rust.names prelude, module attributes, opaque expressions and exported con
     const c = try build(a, .{ .symbols = syms, .id = @fromBackingInt(0), .name = "sample", .file = "src/lib.rs", .read = fixture.read, .edition = .rust2024, .cfg = .{ .flags = &.{"enabled"} } });
     for (c.faults()) |f| std.debug.print("{s} {s}\n", .{ @tagName(f.code), f.text });
     try std.testing.expectEqual(0, c.faults().len);
-    try std.testing.expectEqual(5, c.sources().len);
+    try std.testing.expectEqual(5, c.count());
     try std.testing.expect(c.lookup(c.table.root, .types, try c.intern("off")) == null);
     try std.testing.expectEqual(c.total, c.resolved);
     try std.testing.expect(c.lookup(c.table.prelude.?, .values, try c.intern("Arg")) != null);
@@ -780,7 +783,7 @@ test "rust.names builtin dispatch uses declared keys and ignores local shadows" 
     const c = try build(a, .{ .symbols = syms, .id = @fromBackingInt(0), .name = "sample", .file = "src/lib.rs", .read = fixture.read, .edition = .rust2024 });
     for (c.faults()) |f| std.debug.print("{s} {s}\n", .{ @tagName(f.code), f.text });
     try std.testing.expectEqual(0, c.faults().len);
-    try std.testing.expectEqual(3, c.sources().len);
+    try std.testing.expectEqual(3, c.count());
     try std.testing.expectEqualStrings("\"sample::nested\"", c.view(@fromBackingInt(2)).word(0));
     var seen = false;
     const buf: ids.Buffer = @fromBackingInt(1);
@@ -832,7 +835,7 @@ test "rust.names explicit sysroot externs and hygienic macro roots preserve visi
     try std.testing.expectEqual(0, c.faults().len);
     const legacy = try build(a, .{ .symbols = syms, .id = @fromBackingInt(1), .name = "legacy", .file = "legacy", .read = fixture.read, .edition = .rust2015, .libraries = &.{&lib} });
     try std.testing.expectEqual(0, legacy.faults().len);
-    try std.testing.expectEqual(11, c.sources().len);
+    try std.testing.expectEqual(11, c.count());
 }
 
 test "rust.names a printed path replaces only the directory it stands for" {

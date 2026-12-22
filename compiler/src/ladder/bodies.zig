@@ -155,9 +155,9 @@ pub fn excerptAt(c: *const rust.names.Crate, place: defs.Place, first: ?u32, fal
 
 fn example(a: A, c: *const rust.names.Crate, indexes: []?[]Index, p: defs.Place) !Example {
     const i = @backingInt(p.buffer);
-    const src = &c.sources()[i];
+    const src = c.buffer(p.buffer);
     if (src.from != .file or src.tokens.starts == null or src.tree.errors.items.len != 0) return .{};
-    const bytes = c.data.items[i].src;
+    const bytes = src.src;
     if (indexes[i] == null) indexes[i] = try positions(a, src, bytes);
     const pos = indexes[i].?;
     const tr = &src.tree;
@@ -258,7 +258,7 @@ pub fn score(s: *rust.session.Session, db: *DB, keep: A, backing: A, results: []
         const r = result orelse continue;
         // Each body goes through both, and the last names what to run alone.
         r.enter(if (flow) .flow else .bodies);
-        const indexes = try files.allocator().alloc(?[]Index, root.sources().len);
+        const indexes = try files.allocator().alloc(?[]Index, root.count());
         @memset(indexes, null);
         for (root.rows.items(.kind), 0..) |kind, i| {
             const d = try rust.ids.Def.init(root.options.id, @intCast(i));

@@ -141,7 +141,7 @@ fn bang(c: *const Crate, p: Place) struct { path: tree.Index, args: tree.Range }
 fn written(c: *const Crate, buf: ids.Buffer) struct { file: []const u8, depth: u32 } {
     var depth: u32 = 0;
     var source = buf;
-    while (true) switch (c.sources()[@backingInt(source)].from) {
+    while (true) switch (c.buffer(source).from) {
         .file => |file| return .{ .file = file, .depth = depth },
         .call => |call| {
             depth += 1;

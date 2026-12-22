@@ -308,15 +308,15 @@ pub fn Database(comptime Names: type) type {
             }
             /// `body/stored.zig` gives it its type.
             pub fn checked(q: *Q, d: Def) Error!*const anyopaque {
-                return (try cache.ask(q, d, .checked, @import("signature.zig").checked)).body;
+                return (try cache.ask(q, d, .checked, @import("signature.zig").checked)).read();
             }
             /// `flow/stored.zig` gives it its type.
             pub fn graph(q: *Q, d: Def) Error!*const anyopaque {
-                return (try cache.ask(q, d, .graph, @import("signature.zig").graph)).body;
+                return (try cache.ask(q, d, .graph, @import("signature.zig").graph)).read();
             }
             /// The graph of a function where a constant calls it.
             pub fn graphInConst(q: *Q, d: Def) Error!*const anyopaque {
-                return (try cache.ask(q, d, .graphInConst, @import("signature.zig").graphInConst)).body;
+                return (try cache.ask(q, d, .graphInConst, @import("signature.zig").graphInConst)).read();
             }
             pub fn callable(q: *Q, d: Def) Error!query.Callable {
                 if (!q.db.indexed) return q.fail(d, "closure requires impl index");
@@ -387,7 +387,7 @@ pub fn Database(comptime Names: type) type {
                 return @import("effects.zig").attributes(q, d);
             }
             pub fn src(q: *Q, d: Def, p: defs.Place) *const defs.Source {
-                return &q.db.crates[d.crate].sources()[@backingInt(p.buffer)];
+                return q.db.crates[d.crate].buffer(p.buffer);
             }
             // Child queries on the same definition start at its declaration.
             pub fn bufferOf(q: *Q, d: Def) ids.Buffer {
@@ -402,7 +402,7 @@ pub fn Database(comptime Names: type) type {
                 return @import("lower.zig").lower(q, d, ctx, out.node);
             }
             pub fn source(q: *Q, d: Def) *const defs.Source {
-                return &q.db.crates[d.crate].sources()[@backingInt(q.bufferOf(d))];
+                return q.db.crates[d.crate].buffer(q.bufferOf(d));
             }
             pub fn node(q: *Q, d: Def) tree.Node {
                 return q.src(d, q.row(d).place).tree.get(q.row(d).place.node);
