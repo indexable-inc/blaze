@@ -494,7 +494,7 @@ fn execute(io: Io, roots: []const S, top: usize, boundary: ?S, jobs: u32, unlock
             if (library.db) |db| @import("../rust/mod.zig").body.stored.dismiss(db);
             library.front.lane.deinit();
         }
-        const plan = &library.plan;
+        const plan = &library.plan.?;
         const graph_ns = @max(1, library.graph_ns);
         var requested: std.StringHashMapUnmanaged(void) = .empty;
         var all = corpus != null;

@@ -138,7 +138,7 @@ pub fn run(a: A, io: Io, roots: []const S, opts: ladder.Options, w: *Io.Writer) 
         }
         // The fixtures above have a core of their own, without a panic runtime.
         const panic = try library_cfg.panic();
-        const lib = try library.Library.load(a, a, io, .{}, pool);
+        var lib = try library.Library.load(a, a, io, .{}, pool);
         for (programs.whole ++ programs.all, 0..) |p, i| {
             if (!wanted(opts.only, p.name, &chosen)) continue;
             const source = if (i < programs.whole.len) p.body else try std.mem.concat(a, u8, &.{ programs.head, p.body, "\n" });
@@ -158,6 +158,9 @@ pub fn run(a: A, io: Io, roots: []const S, opts: ladder.Options, w: *Io.Writer) 
             };
             try w.print("run: {s} executable matches rustc\n", .{p.name});
         }
+        // Each package opens it again.
+        _ = try lib.keep(std.heap.smp_allocator);
+        lib.close();
         for (packages.all) |p| {
             if (!wanted(opts.only, p.name, &chosen)) continue;
             const own = if (pool == null) try work.acquirePool(io, 1) else null;

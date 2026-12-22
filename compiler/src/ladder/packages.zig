@@ -46,6 +46,7 @@ pub fn run(a: A, io: Io, name: S, source: S, panic: Panic, pool: *WorkPool, w: *
     // The first build finds no machine code of an earlier one. The second finds all of it.
     for ([_]S{ "\u{1f9ca}", "\u{1f505}" }) |mark| {
         made = try commands.make(a, io, home, .{ .dir = app }, pool, w);
+        defer made.close(w);
         if (made.status != 0) return false;
         const t = made.times;
         try w.print("run: {s} {s} {d:.2}s: read {d:.2}, check {d:.2} (borrow {d:.2}), lower {d:.2}, native {d:.2}, write {d:.2}\n", .{ name, mark, seconds(t.total()), seconds(t.read), seconds(t.check), seconds(t.borrow), seconds(t.lower), seconds(t.native), seconds(t.write) });

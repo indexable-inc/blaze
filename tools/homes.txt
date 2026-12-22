@@ -60,3 +60,4 @@ url	crates/blaze-url	blaze_url::Url
 verified LIR lowering	crates/blaze-build	blaze_build::lower_lir
 x86-64 instruction encoding	crates/blaze-enc-x64	blaze_enc_x64::enc_x64
 zstd	crates/blaze-zstd	blaze_zstd
+typed values as a mapped file (saved session, no decoding)	compiler/src/store	heap_image.zig Image

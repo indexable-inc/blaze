@@ -200,14 +200,7 @@ const Regions = struct {
     }
 };
 
-pub const Closure = struct {
-    def: Def,
-    value: query.Callable,
-    coroutine: ?query.Coroutine,
-    pub fn before(_: void, l: Closure, r: Closure) bool {
-        return l.def.raw() < r.def.raw();
-    }
-};
+pub const Closure = query.Closure;
 
 pub fn closures(q: anytype, owner: Def) Error![]const Closure {
     const above = q.db.above orelse return q.fail(owner, "body source unavailable");

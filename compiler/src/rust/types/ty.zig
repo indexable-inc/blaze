@@ -193,6 +193,8 @@ fn head(tag: Tag, flags: Flags) u32 {
 }
 
 pub const Global = struct {
+    /// Points into this value. Whoever maps an image sets it.
+    pub const unsaved = .{"library"};
     const Shared = Interner(u32, known, .shared);
 
     words: Shared,

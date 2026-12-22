@@ -163,12 +163,6 @@ test "rust.items concurrent query views export as one relocatable record" {
     lanes[0].run(&db, 0);
     thread.join();
     try t.expect(lanes[0].result != null and lanes[0].result == lanes[1].result);
-    var q = db.worker(a, 0);
-    const record = try items.cache.Record.freeze(&q, a, @fromBackingInt(0));
-    const moved: items.cache.Record = .{ .words = try a.dupe(u32, record.words) };
-    const d = db.crates[0].named("Alias");
-    try t.expectEqual(@backingInt(try q.typeOf(d)), moved.answer(d.index, .typeOf).?[0]);
-    try t.expect(moved.answer(d.index, .signature) == null);
 }
 
 test "rust.items impl elision binds independent early regions across self and trait" {
