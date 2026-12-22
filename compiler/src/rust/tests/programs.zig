@@ -65,7 +65,17 @@ test "rust.code a place without a value stands for one of any type" {
 }
 
 test "rust.code an enum behind pointers and elements that no step names" {
-    try expectSource("#[lang=\"copy\"] trait Duplicable {} #[lang=\"drop\"] trait Dispose {} struct Big(i64,i64,i64); enum E{A(Big),B(i32),C} fn two(x:&&E)->i32{match **x{E::B(n)=>n,_=>1}} fn three(x:&&&E)->i32{match ***x{E::B(n)=>n,E::A(_)=>2,E::C=>3}} fn at(x:&[&E;2])->i32{let [_,e]=x; match **e{E::B(n)=>n,_=>5}} fn f()->i32{let e=E::B(36); let r=&e; let c=E::C; (two(&r)&three(&&r)&at(&[&c,r]))|(three(&&&c)&1)}", 37);
+    // No value of an enum's own type is anywhere: that would record its layout. Each row has one way to it.
+    const declared = "#[lang=\"copy\"] trait Duplicable {} #[lang=\"drop\"] trait Dispose {} #[rustc_intrinsic] const unsafe fn transmute<T,U>(x:T)->U; #[repr(i32)] enum E{A=5,B=6} ";
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    var rows: Rows = .{};
+    for ([_][]const u8{
+        "fn see(x:&&E)->i32{match **x{E::A=>1,E::B=>37}} fn f()->i32{let n=6; let p=&n; see(unsafe{transmute(&p)})}",
+        "fn see(x:&&&E)->i32{match x{E::A=>1,E::B=>37}} fn f()->i32{let n=6; let p=&n; let q=&p; see(unsafe{transmute(&q)})}",
+        "fn see(x:&[&E;2])->i32{let [_,e]=x; match **e{E::A=>1,E::B=>37}} fn f()->i32{let n=6; let p=[&5,&n]; see(unsafe{transmute(&p)})}",
+    }) |source| rows.check(expectSource(try std.mem.concat(arena.allocator(), u8, &.{ declared, source }), 37));
+    try rows.end();
 }
 
 test "rust.code scalar record arguments and returns preserve the field" {
