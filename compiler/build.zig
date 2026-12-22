@@ -90,9 +90,9 @@ fn buildBlaze(b: *std.Build) void {
     b.step("to-blaze", "Convert Zig to Blaze").dependOn(&converted.step);
     const converter_tests = b.addTest(.{ .name = "to_blaze", .root_module = to_blaze });
     check.dependOn(&converter_tests.step);
-    // The order of the front end's parts; it reads the whole tree, so it always runs.
+    // The order of the parts; it reads the whole tree, so it always runs.
     const layers = b.addRunArtifact(b.addExecutable(.{ .name = "layers", .root_module = b.createModule(.{ .root_source_file = b.path("layers.zig"), .target = b.graph.host }) }));
-    layers.addDirectoryArg(b.path("src/rust"));
+    layers.addDirectoryArg(b.path("src"));
     layers.has_side_effects = true;
     check.dependOn(&layers.step);
     const lists = b.addRunArtifact(b.addExecutable(.{ .name = "lists", .root_module = b.createModule(.{ .root_source_file = b.path("lists.zig"), .target = b.graph.host }) }));
@@ -138,7 +138,7 @@ fn buildBlaze(b: *std.Build) void {
         // Zig discovers tests in transitive imports too. Scope full runs by
         // namespace so shared code does not run hardware tests in the PR gate.
         const correctness = comptime std.mem.eql(u8, step, "test");
-        const selected: []const []const u8 = if (filters.len != 0) filters else if (correctness) gate_tests else &.{ "accel.", "codegen.neon_kernels", "store benchmark" };
+        const selected: []const []const u8 = if (filters.len != 0) filters else if (correctness) gate_tests else &.{ "accel.", "codegen.sfi.", "codegen.neon_kernels", "store benchmark" };
         const binary = b.addTest(.{
             .name = name,
             .root_module = tests,

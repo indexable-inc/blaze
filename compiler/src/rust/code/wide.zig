@@ -104,7 +104,7 @@ pub fn value(c: *Context, r: graph.Rvalue, signed: bool) !Pair {
                 return .{ .lo = try @import("floats.zig").bits(b, try c.operand(x.value), .u64), .hi = try b.constU64(0) };
             }
             if (x.kind != .int_to_int) return error.GapCast;
-            if (wide(try c.operandType(x.value))) return c.pair(x.value);
+            if (wide(c.ts, try c.operandType(x.value))) return c.pair(x.value);
             const from = try c.integer(x.value);
             const lo = try from.extend(b, try c.operand(x.value));
             return .{ .lo = lo, .hi = if (from.signed) try b.asr(lo, try b.constU64(63)) else try b.constU64(0) };
@@ -112,7 +112,7 @@ pub fn value(c: *Context, r: graph.Rvalue, signed: bool) !Pair {
         inline .binary, .unchecked => |x| {
             const l = try c.pair(x.lhs);
             if (x.op == .shl or x.op == .shr) {
-                const amount = if (wide(try c.operandType(x.rhs))) (try c.pair(x.rhs)).lo else try c.operand(x.rhs);
+                const amount = if (wide(c.ts, try c.operandType(x.rhs))) (try c.pair(x.rhs)).lo else try c.operand(x.rhs);
                 return shiftPair(b, l, amount, x.op == .shr, signed);
             }
             const y = try c.pair(x.rhs);
@@ -178,7 +178,7 @@ pub fn checked(c: *Context, dest: places.Slot, x: @FieldType(graph.Rvalue, "chec
     const b = c.b;
     const a = try c.pair(x.lhs);
     const shift = x.op == .shl or x.op == .shr;
-    const y = if (shift and !wide(try c.operandType(x.rhs))) Pair{ .lo = try c.operand(x.rhs), .hi = try b.constU64(0) } else try c.pair(x.rhs);
+    const y = if (shift and !wide(c.ts, try c.operandType(x.rhs))) Pair{ .lo = try c.operand(x.rhs), .hi = try b.constU64(0) } else try c.pair(x.rhs);
     const v = switch (x.op) {
         .add => try plus(b, a, y),
         .sub => try minus(b, a, y),
