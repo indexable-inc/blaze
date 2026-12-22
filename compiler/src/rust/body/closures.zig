@@ -14,7 +14,7 @@ pub fn closures(q: *CrateDatabase.Worker, owner: Def) Error![]const Closure {
     const a = arena.allocator();
     const b = body.lower(a, cr, owner, q.db.symbols) catch |err| {
         if (err == error.OutOfMemory) return error.OutOfMemory;
-        return q.fail(owner, @errorName(err));
+        return q.failed(owner, err);
     };
     const local = try a.create(ty.Types.Local);
     try local.init(a);
@@ -23,9 +23,9 @@ pub fn closures(q: *CrateDatabase.Worker, owner: Def) Error![]const Closure {
     q.current = owner.owner();
     const result = body.check(a, .{ .global = q.db.types.global, .local = local }, q, &b, cr.options.edition) catch |err| {
         if (err == error.OutOfMemory) return error.OutOfMemory;
-        return q.fail(owner, @errorName(err));
+        return q.failed(owner, err);
     };
-    if (result.faults.len != 0) return q.fail(owner, @tagName(result.faults[0].code));
+    if (result.faults.len != 0) return q.report(owner, result.faults[0].code.state(), @tagName(result.faults[0].code));
     const out = try q.a.alloc(Closure, result.closures.len);
     for (result.closures, out) |cl, *slot| {
         const args = try a.alloc(ty.Arg, cl.captures.len);

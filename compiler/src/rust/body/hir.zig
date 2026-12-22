@@ -102,7 +102,7 @@ pub const Node = union(enum) {
     let_: struct { pat: Pat, value: Expr },
     match: struct { value: Expr, arms: Range(Arm), source: MatchSource },
     loop: struct { body: Expr, source: LoopSource },
-    block: struct { stmts: Range(Stmt), tail: Opt(Expr), is_unsafe: bool, grant: @import("../syntax/hazard.zig").Set = .all, labelled: bool },
+    block: struct { stmts: Range(Stmt), tail: Opt(Expr), is_unsafe: bool, grant: @import("../syntax/hazard.zig").Set = .all, labelled: bool, with: ?*const With = null },
     /// `const { .. }`; a body of its own.
     const_block: Def,
     break_: struct { label: Label, value: Opt(Expr) },
@@ -142,6 +142,12 @@ pub const Node = union(enum) {
     pub const Base = union(enum) { none, rest, value: Expr };
 };
 
+/// `value` is a `local` that only `check` can make part of `call`.
+pub const Capability = struct { call: Expr, value: Expr, scope: u32 };
+
+/// What a `with` block puts in scope for its tail; its bindings are the statements before.
+pub const With = struct { witnesses: []const Def, values: []const Local };
+
 pub const MatchSource = enum { match, for_, question, await_, assign };
 pub const LoopSource = enum { loop, while_, for_ };
 
@@ -160,7 +166,9 @@ pub const PatNode = union(enum) {
     rest,
     never,
     bind: struct { local: Local, mode: tree.BindingFlags, sub: Opt(Pat) },
-    path: *const Path,
+    /// A unit constructor or a constant. `value` is the same path as an expression, present
+    /// where it can be a constant.
+    path: struct { path: *const Path, value: Opt(Expr) },
     /// A literal or const block.
     value: Expr,
     range: struct { start: Opt(Expr), end: Opt(Expr), closed: bool },
@@ -207,6 +215,8 @@ pub const Body = struct {
     extra: []const u32,
     params: []const Pat,
     value: Expr,
+    /// What each call could take for a `using` parameter; by call, then from the innermost scope out.
+    capabilities: []const Capability = &.{},
     /// How many `inline_for` there are.
     unrolled: u32 = 0,
 

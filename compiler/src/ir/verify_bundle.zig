@@ -209,7 +209,7 @@ pub fn emitArmForNative(a: Allocator, pre: []const ssa.Function, post: *const ss
     var confined = user;
     confined.functions.items = copies;
     for (copies) |*f| try expand(a, f, false);
-    var compiled = try aarch64.compileModule(a, &confined, .sc_sfi_guard4g);
+    var compiled = try aarch64.compileModule(a, &confined, .sc_sfi_guard4g, .native());
     defer compiled.deinit(a);
     return emitAarch64Bundle(a, pre[0..copies.len], &user, &compiled);
 }
@@ -376,7 +376,7 @@ test "IXTB1 four functions and both graphs on both ISAs" {
     }
     const pre = try cloneModuleFunctions(a, &m);
     defer freeClonedFunctions(a, pre);
-    var c = try aarch64.compileModule(a, &m, .sc_sfi_guard4g);
+    var c = try aarch64.compileModule(a, &m, .sc_sfi_guard4g, .native());
     defer c.deinit(a);
     for ([_]u8{ 1, 2 }) |isa| {
         const bytes = if (isa == 1) try emitAarch64Bundle(a, pre, &m, &c) else try emitX86_64Bundle(a, pre, &m);

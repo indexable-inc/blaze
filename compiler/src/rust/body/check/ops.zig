@@ -1,5 +1,6 @@
 //! Primitive operators constrain inference now. Legality follows numeric fallback.
 const witness = @import("witness.zig");
+const scope = @import("scope.zig");
 const std = @import("std");
 const ty = @import("../../types/ty.zig");
 const fold = @import("../../types/fold.zig");
@@ -60,9 +61,11 @@ fn reifyClosure(c: anytype, v: T) !T {
 
 // Without a concrete expectation, a later arm can force earlier function
 // items to reify or a mutable reference to become shared.
-pub fn join(c: anytype, e: E, a: T, b: T) !T {
-    if (a == b or b == T.never) return a;
-    if (a == T.never) return b;
+pub fn join(c: anytype, e: E, first: T, second: T) !T {
+    if (first == second or second == T.never) return first;
+    if (first == T.never) return second;
+    const a = try outer(c, first);
+    const b = try outer(c, second);
     const x = c.ts.get(c.table.shallow(a));
     const y = c.ts.get(c.table.shallow(b));
     if (x == .ref and y == .ref and c.ts.tag(x.ref.ty) == .array and c.ts.tag(y.ref.ty) == .array and !try eq(&c.table, x.ref.ty, y.ref.ty))
@@ -76,7 +79,10 @@ pub fn join(c: anytype, e: E, a: T, b: T) !T {
     const both_callable = (x == .closure or x == .fn_ptr or x == .fn_def) and (y == .closure or y == .fn_ptr or y == .fn_def);
     const left = if (both_callable) try reifyClosure(c, a) else a;
     const right = if (both_callable) try reifyClosure(c, b) else b;
-    return try @import("../../types/relate.zig").lub(&c.table, c.q, left, right) orelse c.fault(e, .mismatched_types, b, a);
+    if (try @import("../../types/relate.zig").lub(&c.table, c.q, left, right)) |both| return both;
+    if (try operator.reaches(c, right, left)) return left;
+    if (try operator.reaches(c, left, right)) return right;
+    return c.fault(e, .mismatched_types, b, a);
 }
 
 // A coercion depends on both outer types. Comparing with a variable would
@@ -91,13 +97,16 @@ fn outer(c: anytype, term: T) !T {
 }
 
 pub fn coerce(c: anytype, e: E, from: T, to: T) anyerror!T {
-    const a = try outer(c, from);
-    const b = try outer(c, to);
+    var a = try outer(c, from);
+    var b = try outer(c, to);
     if (a == ty.Term.never and a != b) {
         if (c.ts.tag(b) == .infer) try c.diverging.append(c.a, b);
         try c.adjust(e, .never_to_any, b);
         return b;
     }
+    try scope.meet(c, e, a, b);
+    a = c.table.shallow(a);
+    b = c.table.shallow(b);
     if (try witness.mentions(c, a) or try witness.mentions(c, b))
         if (try witness.convert(c, e, a, b)) |t| return t;
     const x = c.ts.get(a);
@@ -281,7 +290,7 @@ pub fn infer(c: anytype, e: E, expected: ?T) anyerror!T {
                 else => operator.unary(c, e, x, v),
             };
             if (x.op == .neg and c.ts.tag(v) == .arbitrary_int and c.b.exprs[@backingInt(x.value)] == .lit) return v;
-            if (!builtin(c.ts, v)) return operator.unary(c, e, x, v);
+            if (!builtin(c.ts, v) or try scope.overrides(c, e, if (x.op == .neg) c.q.lang(.neg) else c.q.lang(.not), &.{v})) return operator.unary(c, e, x, v);
             return v;
         },
         inline .binary, .assign_op => |x, tag| {
@@ -289,10 +298,14 @@ pub fn infer(c: anytype, e: E, expected: ?T) anyerror!T {
             if (assign) try place(c, x.lhs);
             const logical = x.op == .and_ or x.op == .or_;
             const lhs = try c.expr(x.lhs, if (logical) .bool else null);
-            const right = try calls.known(c, try c.expr(x.rhs, if (logical) .bool else if (comparison(x.op) and omitted(c.b, x.rhs)) lhs else null));
             const left = try calls.known(c, lhs);
+            // A raw pointer compares only with its own type, to which the right side then coerces.
+            const same = comparison(x.op) and (c.ts.tag(left) == .ptr or omitted(c.b, x.rhs));
+            const right = try calls.known(c, try c.expr(x.rhs, if (logical) .bool else if (same) left else null));
             if (!builtin(c.ts, left) or !builtin(c.ts, right)) return operator.binary(c, e, x, left, right, assign);
             if (x.op != .shl and x.op != .shr and !try eq(&c.table, left, right)) return c.fault(e, .mismatched_types, right, left);
+            if (!logical and try scope.overrides(c, e, operator.traitOf(c.q, operator.of(x.op, assign).trait), &.{ left, right }))
+                return operator.binary(c, e, x, c.table.shallow(left), c.table.shallow(right), assign);
             return if (assign) .unit else if (comparison(x.op)) .bool else left;
         },
         .assign => |x| {

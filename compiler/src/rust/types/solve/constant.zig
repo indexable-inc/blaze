@@ -29,17 +29,17 @@ fn settle(q: anytype, d: Def, answer: Answer) Error!?ty.Term {
         .value => |t| t,
         .open => null,
         .cycle => error.Cycle,
-        .fault => |reason| q.fail(d, reason),
+        .fault => |f| q.report(d, f.state, f.text),
     };
 }
 
 fn written(q: anytype, d: Def) Error!Answer {
-    if (q.stack.items.len >= 96) return q.fail(d, "constant definition depth");
+    if (q.stack.items.len >= 96) return q.gap(d, "constant definition depth");
     return (try cache.ask(q, d, .scalar, Answer, compute)).*;
 }
 
 fn compute(q: anytype, d: Def) Error!Answer {
-    const args = fold.erase(q.types, try q.identity(d)) catch |err| return if (err == error.OutOfMemory) error.OutOfMemory else q.fail(d, @errorName(err));
+    const args = fold.erase(q.types, try q.identity(d)) catch |err| return if (err == error.OutOfMemory) error.OutOfMemory else q.failed(d, err);
     const answer = try q.db.above.?.constant(q, d, args);
     return if (answer == .cycle) error.Cycle else answer;
 }

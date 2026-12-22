@@ -11,7 +11,7 @@ const bounds = patterns.bounds;
 const flat = patterns.flat;
 const unions = @import("../unions.zig");
 
-// For products, split only at endpoints observed in a projected field.
+// For products, split only at endpoints tested in a projected field.
 // The same projection in different arms must share a coordinate. Fields
 // belonging to different variants can vary independently because each
 // test of a field is conjoined with its variant test.
@@ -24,6 +24,8 @@ pub const Product = struct {
     cols: std.ArrayList(Column) = .empty,
     code: std.ArrayList(Op) = .empty,
     scratch: Matrix,
+    arm: usize = 0,
+    steps: usize = 0,
     scanning: bool = true,
     revisit: bool = false,
     expansions: u32 = 0,
@@ -31,7 +33,8 @@ pub const Product = struct {
     hollow: bool = false,
 
     const Key = struct { base: u32, variant: u32, field: u64 };
-    const Column = struct { prefix: usize = 0, cuts: std.ArrayList(i130) = .empty, pos: usize = 0 };
+    /// `span` is what the search still has to cover.
+    const Column = struct { prefix: usize = 0, span: Span = .{ .lo = 0, .end = 1 } };
     const Op = union(enum) { test_: struct { col: u32, span: Span }, yes, no, and_, or_ };
 
     fn project(z: *Product, base: u32, variant: u32, field: u64) !u32 {
@@ -46,9 +49,7 @@ pub const Product = struct {
     fn testField(z: *Product, col: u32, all: Span, s: Span) !void {
         if (all.lo == all.end) return error.EmptyPatternField;
         if (all.lo == s.lo and all.end == s.end) return z.code.append(z.a, .yes);
-        const cuts = &z.cols.items[col].cuts;
-        if (cuts.items.len == 0) try cuts.appendSlice(z.a, &.{ all.lo, all.end });
-        try cuts.appendSlice(z.a, &.{ s.lo, s.end });
+        z.cols.items[col].span = all;
         try z.code.append(z.a, .{ .test_ = .{ .col = col, .span = s } });
     }
 
@@ -59,12 +60,7 @@ pub const Product = struct {
                 i += n + 1 - ps.len;
                 continue;
             }
-            const field: u64 = if (fields) |fs| blk: {
-                if (comptime !@hasDecl(@TypeOf(q.*), "name")) return error.PatternFieldFacts;
-                const name = q.name(fs[i]);
-                break :blk if (name == .empty) (@as(u64, 1) << 32) + i else @backingInt(name);
-            } else @intCast(i);
-            try z.compile(q, p, try z.project(col, variant, field), depth + 1);
+            try z.compile(q, p, try z.project(col, variant, try fieldKey(q, fields, i)), depth + 1);
             try z.code.append(z.a, .and_);
             i += 1;
         }
@@ -102,9 +98,9 @@ pub const Product = struct {
                 try z.code.append(z.a, .yes);
                 try z.children(q, col, 0, z.b.list(r), z.ts.items(z.ts.get(t).tuple.elems).len, null, depth);
             },
-            .path, .tuple_struct, .struct_ => {
+            .path, .tuple_struct, .struct_ => if (z.t.pat_resolution[i] != .variant) return z.scalar(q, p, col, t, depth) else {
                 const v = z.t.pat_resolution[i].variant;
-                const all = (try bounds(z.ts, z.b, q, t)) orelse return error.PatternDomain;
+                const all = try bounds(z.ts, z.b, q, t);
                 try z.testField(col, all, .{ .lo = v, .end = @as(i130, v) + 1 });
                 if (z.scanning and !z.hollow and z.ts.tag(t) == .adt) z.hollow = try patterns.hides(z.ts, q, z.b.owner, t);
                 if (n == .tuple_struct) {
@@ -117,17 +113,59 @@ pub const Product = struct {
                 };
             },
             .slice => |r| try z.sequence(q, col, t, z.b.list(r), depth),
-            .value, .range => {
-                const m = &z.scratch;
-                m.bounds = try bounds(z.ts, z.b, q, t);
-                m.pieces.clearRetainingCapacity();
-                m.cuts.clearRetainingCapacity();
-                try flat(m, z.ts, z.t, p, 0, depth);
-                if (m.pieces.items.len != 1) return error.PatternDomain;
-                try z.testField(col, m.bounds.?, m.pieces.items[0].span);
-            },
+            .value, .range => try z.scalar(q, p, col, t, depth),
             .deref, .box, .guard, .err => return error.PatternConstructor,
         }
+    }
+
+    fn scalar(z: *Product, q: anytype, p: hir.Pat, col: u32, t: ty.Ty, depth: u32) !void {
+        const m = &z.scratch;
+        if (patterns.parts(m, p)) |v| return z.tree(q, v, col, depth);
+        m.bounds = try bounds(z.ts, z.b, q, t);
+        m.pieces.clearRetainingCapacity();
+        m.cuts.clearRetainingCapacity();
+        try flat(m, z.ts, z.t, p, z.arm, depth);
+        if (m.pieces.items.len == 0) return z.code.append(z.a, .no);
+        try z.testField(col, m.bounds, m.pieces.items[0].span);
+    }
+
+    /// Tests a value with the parts of a constant, as a pattern that spells it out would.
+    fn tree(z: *Product, q: anytype, v: ty.Term, col: u32, depth: u32) anyerror!void {
+        if (depth > 256) return error.PatternDepth;
+        if (z.ts.tag(v) == .ct_int) {
+            const n = patterns.position(z.ts, v);
+            return z.testField(col, try bounds(z.ts, z.b, q, z.ts.get(v).ct_int.ty), .{ .lo = n, .end = n + 1 });
+        }
+        if (z.ts.tag(v) != .ct_tree) return error.GapConstantPatternPart;
+        const t = z.ts.get(v).ct_tree.ty;
+        var parts = z.ts.items(z.ts.get(v).ct_tree.fields);
+        var variant: u32 = 0;
+        var fields: ?[]const @import("../../ids.zig").Def = null;
+        switch (z.ts.get(t)) {
+            .tuple, .array => {},
+            .adt => |x| {
+                const adt = try q.adt(x.def);
+                if (adt.kind == .enum_) {
+                    variant = z.ts.get(parts[0].term()).ct_int.w0;
+                    parts = parts[1..];
+                }
+                fields = adt.variants[variant].fields;
+            },
+            else => return error.GapConstantPatternPart,
+        }
+        try z.testField(col, try bounds(z.ts, z.b, q, t), .{ .lo = variant, .end = @as(i130, variant) + 1 });
+        for (parts, 0..) |part, i| {
+            try z.tree(q, part.term(), try z.project(col, variant, try fieldKey(q, fields, i)), depth + 1);
+            try z.code.append(z.a, .and_);
+        }
+    }
+
+    /// Record patterns name a field, tuple patterns count it.
+    fn fieldKey(q: anytype, fields: ?[]const @import("../../ids.zig").Def, i: usize) !u64 {
+        const fs = fields orelse return i;
+        if (comptime !@hasDecl(@TypeOf(q.*), "name")) return error.PatternFieldFacts;
+        const name = q.name(fs[i]);
+        return if (name == .empty) (@as(u64, 1) << 32) + i else @backingInt(name);
     }
 
     fn sequence(z: *Product, q: anytype, col: u32, t: ty.Ty, ps: []const hir.Pat, depth: u32) anyerror!void {
@@ -140,7 +178,7 @@ pub const Product = struct {
         const minimum = ps.len - @intFromBool(!fixed);
         const array = z.ts.tag(t) == .array;
         const len = if (array) z.ts.get(z.ts.get(t).array.len).ct_int.w0 else minimum;
-        const all = (try bounds(z.ts, z.b, q, t)).?;
+        const all = try bounds(z.ts, z.b, q, t);
         if (array) try z.code.append(z.a, .yes) else try z.testField(col, all, .{ .lo = minimum, .end = if (fixed) minimum + 1 else all.end });
         for (ps, 0..) |child, j| {
             if (j == rest or try patterns.irrefutable(z.b, child, depth + 1)) continue;
@@ -163,7 +201,7 @@ pub const Product = struct {
                 var size = minimum;
                 try z.code.append(z.a, .no);
                 while (size - back < prefix) : (size += 1) {
-                    if (z.expansions >= 4096) return error.PatternProductLimit;
+                    if (z.expansions >= 4096) return error.GapPatternExpansion;
                     z.expansions += 1;
                     try z.testField(col, all, .{ .lo = size, .end = size + 1 });
                     try z.compile(q, child, try z.project(col, 0, size - back), depth + 1);
@@ -177,44 +215,84 @@ pub const Product = struct {
         }
     }
 
-    fn matches(z: *Product, ops: []const Op) !bool {
-        var stack: [258]bool = undefined;
+    /// Whether an arm matches everything, nothing or a part of the current spans. `at` is a test
+    /// that decides which.
+    const Verdict = union(enum) { yes, no, open: struct { col: u32, span: Span } };
+
+    fn matches(z: *Product, ops: []const Op) !Verdict {
+        z.steps += ops.len;
+        if (z.steps > 4_000_000) return error.GapPatternSearch;
+        var stack: [258]Verdict = undefined;
         var n: usize = 0;
         for (ops) |op| {
             if (n >= stack.len) return error.PatternDepth;
             switch (op) {
                 .test_ => |x| {
-                    const c = z.cols.items[x.col];
-                    const v = c.cuts.items[c.pos];
-                    stack[n] = v >= x.span.lo and v < x.span.end;
+                    const v = z.cols.items[x.col].span;
+                    stack[n] = if (v.end <= x.span.lo or x.span.end <= v.lo) .no else if (x.span.lo <= v.lo and v.end <= x.span.end) .yes else .{ .open = .{ .col = x.col, .span = x.span } };
                     n += 1;
                 },
                 .yes, .no => {
-                    stack[n] = op == .yes;
+                    stack[n] = if (op == .yes) .yes else .no;
                     n += 1;
                 },
                 .and_, .or_ => {
                     n -= 1;
-                    stack[n - 1] = if (op == .and_) stack[n - 1] and stack[n] else stack[n - 1] or stack[n];
+                    const strong: std.meta.Tag(Verdict) = if (op == .and_) .no else .yes;
+                    const lhs = stack[n - 1];
+                    const rhs = stack[n];
+                    if (lhs == strong) continue;
+                    if (rhs == strong or lhs != .open) stack[n - 1] = rhs;
                 },
             }
         }
         return stack[0];
     }
 
+    /// Whether the arms from `first` on take every value in the current spans. Splits only where the
+    /// first arm that can match is undecided, so arms that share no test cost their sum, not their product.
+    fn search(z: *Product, arms: []const hir.Arm, ends: []const usize, useful: []bool, first: usize, depth: u32) !bool {
+        if (depth > 1024) return error.GapPatternSearch;
+        var i = first;
+        while (i < arms.len) {
+            const at = switch (try z.matches(z.code.items[if (i == 0) 0 else ends[i - 1]..ends[i]])) {
+                .no => {
+                    i += 1;
+                    continue;
+                },
+                .yes => {
+                    useful[i] = true;
+                    if (arms[i].guard == .none) return true;
+                    i += 1;
+                    continue;
+                },
+                .open => |x| x,
+            };
+            const old = z.cols.items[at.col].span;
+            defer z.cols.items[at.col].span = old;
+            const lo = @max(old.lo, at.span.lo);
+            const end = @min(old.end, at.span.end);
+            var complete = true;
+            for ([_]Span{ .{ .lo = lo, .end = end }, .{ .lo = old.lo, .end = lo }, .{ .lo = end, .end = old.end } }) |piece| {
+                if (piece.lo == piece.end) continue;
+                z.cols.items[at.col].span = piece;
+                complete = try z.search(arms, ends, useful, i, depth + 1) and complete;
+            }
+            return complete;
+        }
+        return false;
+    }
+
     pub fn solve(z: *Product, q: anytype, arms: []const hir.Arm, useful: []bool) !bool {
         defer z.fields.deinit(z.a);
         defer z.code.deinit(z.a);
-        defer z.scratch.pieces.deinit(z.a);
-        defer z.scratch.cuts.deinit(z.a);
-        defer {
-            for (z.cols.items) |*c| c.cuts.deinit(z.a);
-            z.cols.deinit(z.a);
-        }
+        defer z.scratch.deinit();
+        defer z.cols.deinit(z.a);
         const ends = try z.a.alloc(usize, arms.len);
         defer z.a.free(ends);
         try z.cols.append(z.a, .{});
-        for (arms, ends) |arm, *end| {
+        for (arms, ends, 0..) |arm, *end, i| {
+            z.arm = i;
             try z.compile(q, arm.pat, 0, 0);
             end.* = z.code.items.len;
         }
@@ -224,44 +302,15 @@ pub const Product = struct {
             z.revisit = false;
             z.scanning = false;
             z.code.clearRetainingCapacity();
-            for (z.cols.items) |*c| c.cuts.clearRetainingCapacity();
-            for (arms, ends) |arm, *end| {
+            for (arms, ends, 0..) |arm, *end, i| {
+                z.arm = i;
                 try z.compile(q, arm.pat, 0, 0);
                 end.* = z.code.items.len;
             }
         }
-        var cells: usize = 1;
-        for (z.cols.items) |*c| {
-            if (c.cuts.items.len == 0) continue;
-            std.mem.sortUnstable(i130, c.cuts.items, {}, std.sort.asc(i130));
-            var n: usize = 0;
-            for (c.cuts.items) |v| {
-                if (n != 0 and c.cuts.items[n - 1] == v) continue;
-                c.cuts.items[n] = v;
-                n += 1;
-            }
-            c.cuts.shrinkRetainingCapacity(n);
-            cells *|= n - 1;
-        }
-        if (cells *| z.code.items.len > 2_000_000) return error.PatternProductLimit;
         @memset(useful, false);
-        var complete = true;
-        for (0..cells) |_| {
-            var start: usize = 0;
-            for (arms, ends, 0..) |arm, end, i| {
-                const hit = try z.matches(z.code.items[start..end]);
-                start = end;
-                if (!hit) continue;
-                useful[i] = true;
-                if (arm.guard == .none) break;
-            } else complete = false;
-            for (z.cols.items) |*c| {
-                c.pos += 1;
-                if (c.pos + 1 < c.cuts.items.len) break;
-                c.pos = 0;
-            }
-        }
-        return complete;
+        for (z.scratch.opaque_.items) |i| useful[i] = true;
+        return z.search(arms, ends, useful, 0, 0);
     }
 };
 
@@ -295,7 +344,7 @@ test "rust.body coverage partitions scalar endpoints and nested enum payloads" {
             .{ .or_ = .{ .len = 2 } },
             .{ .tuple_struct = .{ .path = &path, .elems = .{ .len = 1 } } },
             .{ .tuple_struct = .{ .path = &path, .elems = .{ .start = 1, .len = 1 } } },
-            .{ .path = &path },
+            .{ .path = .{ .path = &path, .value = .none } },
         },
         .expr_origins = &.{},
         .pat_origins = &.{},

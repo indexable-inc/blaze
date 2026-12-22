@@ -6,18 +6,24 @@ const compile = @import("../compile.zig");
 /// Add the coordinator's reduced program as a call to expectSource. Supply
 /// an f() -> i32 and any additional declarations its body needs.
 pub fn expectSource(source: []const u8, expected: i32) !void {
-    return expectProgram(mono.fixture[0..comptime std.mem.indexOf(u8, mono.fixture, "fn leaf").?], source, expected);
+    return expectSourceIn(.rust2024, source, expected);
 }
 
 /// `prefix` declares the lang items.
 pub fn expectProgram(prefix: []const u8, source: []const u8, expected: i32) !void {
+    return expectProgramIn(.rust2024, prefix, source, expected);
+}
+pub fn expectSourceIn(edition: @import("../ids.zig").Edition, source: []const u8, expected: i32) !void {
+    return expectProgramIn(edition, mono.fixture[0..comptime std.mem.indexOf(u8, mono.fixture, "fn leaf").?], source, expected);
+}
+fn expectProgramIn(edition: @import("../ids.zig").Edition, prefix: []const u8, source: []const u8, expected: i32) !void {
     const entry = "#[unsafe(no_mangle)] pub extern \"C\" fn main()->i32{ f() }";
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
     var product: mono.Product = .{};
     errdefer std.debug.print("source {s} fault {?s}\n", .{ source, product.fault });
-    try compile.single(a, try std.mem.concat(a, u8, &.{ prefix, source, entry }), null, &product);
+    try compile.singleEdition(a, try std.mem.concat(a, u8, &.{ prefix, source, entry }), null, &product, edition);
     var code = try @import("../code/native_test.zig").publish(a, &product.module);
     defer code.deinit();
     const run = try code.getFn(*const fn () callconv(.c) i32, 0);

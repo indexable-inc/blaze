@@ -79,21 +79,47 @@ fn lower(a: A, ts: ty.Types, b: *const g.Body, facts: ?Facts) !g.Body {
 
 const Node = struct {
     children: g.Range = .{},
+    /// Variants of an enum that a move takes apart.
+    opened: g.Range = .{},
     leaves: g.Range = .{},
     tracked: bool = false,
 };
-/// Without glue only a contextual drop ends it.
-const Leaf = struct { place: g.Place, flag: g.Local, glue: bool, contextual: bool = false };
+/// Without glue only a contextual drop ends it. The flag of an enum says that it is whole. Those of its opened payloads say
+/// what is left after a move took it apart, so they start clear.
+const Leaf = struct { place: g.Place, flag: g.Local, glue: bool, contextual: bool = false, payload: bool = false };
+const Opened = struct { variant: u32, fields: g.Range };
+/// What a move takes, and the enums it goes through on the way, outermost first.
+const Target = struct {
+    leaves: g.Range = .{},
+    crossed: [64]struct { whole: g.Local, fields: g.Range } = undefined,
+    count: usize = 0,
+};
 
 /// Each structural subtree covers a contiguous range of flags in field order.
 const Paths = struct {
     nodes: std.ArrayList(Node) = .empty,
     leaves: std.ArrayList(Leaf) = .empty,
     projections: std.ArrayList(g.Projection) = .empty,
+    opened: std.ArrayList(Opened) = .empty,
+    /// By enum: the variants that some move of this body goes into.
+    taken: @import("../../map.zig").Map(ty.Ty, std.ArrayList(u32)) = .empty,
 
     fn init(s: *Paths, a: A, b: *const g.Body) !void {
         try s.projections.appendSlice(a, b.projections);
         try s.nodes.appendNTimes(a, .{}, b.locals.len);
+    }
+
+    fn take(s: *Paths, a: A, b: *const g.Body, p: g.Place) !void {
+        var t = b.locals[@backingInt(p.local)].ty;
+        for (b.projection(p)) |x| switch (x) {
+            .field => |f| t = f.ty,
+            .downcast => |v| {
+                const list = try s.taken.getOrPut(a, t);
+                if (!list.found_existing) list.value_ptr.* = .empty;
+                if (std.mem.indexOfScalar(u32, list.value_ptr.items, v) == null) try list.value_ptr.append(a, v);
+            },
+            .deref, .index, .constant_index, .subslice => return,
+        };
     }
 
     fn track(s: *Paths, a: A, ts: ty.Types, b: *const g.Body, facts: ?Facts, l: g.Local) ![]const Leaf {
@@ -101,11 +127,11 @@ const Paths = struct {
         if (s.nodes.items[i].tracked) return &.{};
         var stack: [64]g.Projection = undefined;
         const start = s.leaves.items.len;
-        try s.descend(a, ts, facts, b.locals.len, i, l, b.locals[i].ty, &stack, 0);
+        try s.descend(a, ts, facts, b.locals.len, i, l, b.locals[i].ty, &stack, 0, false);
         return s.leaves.items[start..];
     }
 
-    fn descend(s: *Paths, a: A, ts: ty.Types, facts: ?Facts, base: usize, node: usize, l: g.Local, t: ty.Ty, stack: *[64]g.Projection, depth: usize) anyerror!void {
+    fn descend(s: *Paths, a: A, ts: ty.Types, facts: ?Facts, base: usize, node: usize, l: g.Local, t: ty.Ty, stack: *[64]g.Projection, depth: usize, payload: bool) anyerror!void {
         const start = s.leaves.items.len;
         var current: Node = .{ .tracked = true };
         const unit = if (facts) |f| f.linear.unit(t) and f.behavior.get(t) == .move else false;
@@ -113,22 +139,37 @@ const Paths = struct {
         const glue = elements == null and ((depth == 0 and !unit) or (facts != null and try needsDrop(ts, facts.?, t)));
         if (elements) |list| {
             if (depth >= stack.len) return error.GapAggregateDropDepth;
-            const fields = ts.items(list);
-            const first = s.nodes.items.len;
-            current.children = .{ .start = @intCast(first), .len = @intCast(fields.len) };
-            try s.nodes.appendNTimes(a, .{}, fields.len);
-            for (fields, 0..) |field, index| {
-                stack[depth] = .{ .field = .{ .index = @intCast(index), .ty = field.term() } };
-                try s.descend(a, ts, facts, base, first + index, l, field.term(), stack, depth + 1);
-            }
+            current.children = try s.each(a, ts, facts, base, l, list, stack, depth, payload);
         } else if (glue or unit) {
             const p: g.Place = .{ .local = l, .path = .{ .start = @intCast(s.projections.items.len), .len = @intCast(depth) } };
             try s.projections.appendSlice(a, stack[0..depth]);
             const flag = std.math.cast(u32, base + start) orelse return error.TooManyDropFlags;
-            try s.leaves.append(a, .{ .place = p, .flag = @fromBackingInt(flag), .glue = glue });
+            try s.leaves.append(a, .{ .place = p, .flag = @fromBackingInt(flag), .glue = glue, .payload = payload });
+            if (glue and facts != null and !facts.?.linear.holds(t)) if (s.taken.get(t)) |variants| {
+                if (depth + 1 >= stack.len) return error.GapAggregateDropDepth;
+                var rows: std.ArrayList(Opened) = .empty;
+                for (variants.items) |v| {
+                    const info = facts.?.variants.get(.{ .t = t, .index = v }) orelse return error.GapVariantDropFields;
+                    stack[depth] = .{ .downcast = v };
+                    try rows.append(a, .{ .variant = v, .fields = try s.each(a, ts, facts, base, l, info.elems, stack, depth + 1, true) });
+                }
+                current.opened = .{ .start = @intCast(s.opened.items.len), .len = @intCast(rows.items.len) };
+                try s.opened.appendSlice(a, rows.items);
+            };
         }
         current.leaves = .{ .start = @intCast(start), .len = @intCast(s.leaves.items.len - start) };
         s.nodes.items[node] = current;
+    }
+
+    fn each(s: *Paths, a: A, ts: ty.Types, facts: ?Facts, base: usize, l: g.Local, list: ty.List, stack: *[64]g.Projection, depth: usize, payload: bool) !g.Range {
+        const fields = ts.items(list);
+        const first = s.nodes.items.len;
+        try s.nodes.appendNTimes(a, .{}, fields.len);
+        for (fields, 0..) |field, index| {
+            stack[depth] = .{ .field = .{ .index = @intCast(index), .ty = field.term() } };
+            try s.descend(a, ts, facts, base, first + index, l, field.term(), stack, depth + 1, payload);
+        }
+        return .{ .start = @intCast(first), .len = @intCast(fields.len) };
     }
 
     fn needsDrop(ts: ty.Types, facts: Facts, t: ty.Ty) !bool {
@@ -152,13 +193,40 @@ const Paths = struct {
     }
 
     fn affected(s: *const Paths, p: g.Place) ![]Leaf {
+        const found = try s.target(p);
+        return s.leaves.items[found.leaves.start..][0..found.leaves.len];
+    }
+
+    fn target(s: *const Paths, p: g.Place) !Target {
         var node = s.nodes.items[@backingInt(p.local)];
-        if (!node.tracked) return &.{};
+        var out: Target = .{};
+        if (!node.tracked) return out;
+        var within: ?g.Range = null;
         for (s.projections.items[p.path.start..][0..p.path.len]) |projection| {
-            if (projection != .field or projection.field.index >= node.children.len) return error.GapPartialDropFlag;
-            node = s.nodes.items[node.children.start + projection.field.index];
+            // Nothing below needs a drop.
+            if (node.leaves.len == 0) return out;
+            switch (projection) {
+                .downcast => |v| {
+                    if (within != null) return error.GapPartialDropFlag;
+                    const fields = for (s.opened.items[node.opened.start..][0..node.opened.len]) |row| {
+                        if (row.variant == v) break row.fields;
+                    } else return error.GapPartialDropFlag;
+                    if (out.count == out.crossed.len) return error.GapAggregateDropDepth;
+                    out.crossed[out.count] = .{ .whole = s.leaves.items[node.leaves.start].flag, .fields = fields };
+                    out.count += 1;
+                    within = fields;
+                },
+                .field => |f| {
+                    const fields = within orelse node.children;
+                    within = null;
+                    if (f.index >= fields.len) return error.GapPartialDropFlag;
+                    node = s.nodes.items[fields.start + f.index];
+                },
+                .deref, .index, .constant_index, .subslice => return error.GapPartialDropFlag,
+            }
         }
-        return s.leaves.items[node.leaves.start..][0..node.leaves.len];
+        out.leaves = node.leaves;
+        return out;
     }
 };
 
@@ -168,6 +236,8 @@ const Pass = struct {
     linear: Facts.Linear,
     operands: std.ArrayList(g.Operand) = .empty,
     paths_table: Paths = .{},
+    /// Collects what moves take apart, before any flag exists.
+    scanning: bool = false,
     values: [2]g.Operand = undefined,
     locals: std.ArrayList(g.LocalInfo) = .empty,
     blocks: std.ArrayList(g.BlockInfo) = .empty,
@@ -183,6 +253,10 @@ const Pass = struct {
         try s.targets.appendSlice(s.a, s.b.targets);
         try s.locals.appendSlice(s.a, s.b.locals);
         try s.paths_table.init(s.a, s.b);
+        s.scanning = true;
+        for (s.b.statements, s.b.statement_origins) |st, o| try s.uses(st, o);
+        for (s.b.blocks) |block| try s.used(block.terminator, block.origin);
+        s.scanning = false;
         for (s.b.blocks) |block| {
             if (block.terminator != .drop) continue;
             const l = block.terminator.drop.place.local;
@@ -192,7 +266,7 @@ const Pass = struct {
             _ = try s.paths_table.track(s.a, ts, s.b, facts, l);
             for (s.paths_table.leaves.items[first..]) |leaf| {
                 try s.locals.append(s.a, .{ .ty = .bool, .mutable = true, .origin = o });
-                try s.writeFlag(leaf.flag, i > 0 and i <= s.b.args, o);
+                try s.writeFlag(leaf.flag, !leaf.payload and i > 0 and i <= s.b.args, o);
             }
             if (block.terminator.drop.with != null) for (try s.paths_table.affected(block.terminator.drop.place)) |*leaf| {
                 leaf.contextual = true;
@@ -215,7 +289,25 @@ const Pass = struct {
 
     fn set(s: *Pass, p: g.Place, live: bool, o: Origin) !void {
         if (try s.part(p, live, o)) return;
-        for (try s.paths_table.affected(p)) |leaf| try s.writeFlag(leaf.flag, live, o);
+        const found = try s.paths_table.target(p);
+        if (live and found.count != 0) return error.GapVariantWrite;
+        for (found.crossed[0..found.count]) |x| {
+            try s.share(x.whole, x.fields, found.leaves, o);
+            try s.writeFlag(x.whole, false, o);
+        }
+        for (s.paths_table.leaves.items[found.leaves.start..][0..found.leaves.len]) |leaf| try s.writeFlag(leaf.flag, live and !leaf.payload, o);
+    }
+
+    /// Each part of a whole enum is owned, except for what a move takes now.
+    fn share(s: *Pass, whole: g.Local, nodes: g.Range, taken: g.Range, o: Origin) !void {
+        for (s.paths_table.nodes.items[nodes.start..][0..nodes.len]) |node| {
+            if (node.children.len != 0) {
+                try s.share(whole, node.children, taken, o);
+            } else if (node.leaves.len != 0 and (node.leaves.start < taken.start or node.leaves.start >= taken.start + taken.len)) {
+                const flag = g.Place.of(s.paths_table.leaves.items[node.leaves.start].flag);
+                try s.emit(.{ .assign = .{ .place = flag, .value = .{ .binary = .{ .op = .bit_or, .lhs = .{ .copy = flag }, .rhs = .{ .copy = .of(whole) } } } } }, o);
+            }
+        }
     }
 
     fn writeFlag(s: *Pass, f: g.Local, live: bool, o: Origin) !void {
@@ -237,7 +329,8 @@ const Pass = struct {
     }
 
     fn consume(s: *Pass, op: g.Operand, o: Origin) !void {
-        if (op == .move) try s.set(op.move, false, o);
+        if (op != .move) return;
+        if (s.scanning) try s.paths_table.take(s.a, s.b, op.move) else try s.set(op.move, false, o);
     }
 
     fn consumeList(s: *Pass, r: g.Range, o: Origin) !void {
@@ -263,6 +356,17 @@ const Pass = struct {
         }
         try s.emit(lowered, o);
         if (s.paths_table.nodes.items.len == 0) return;
+        try s.uses(stmt, o);
+        switch (stmt) {
+            .assign => |x| try s.set(x.place, true, o),
+            .storage_live, .storage_dead => |l| try s.set(.of(l), false, o),
+            .set_discriminant => |x| if ((try s.paths_table.affected(x.place)).len != 0) return error.GapVariantDropFlag,
+            .assume, .copy_nonoverlapping => {},
+            .ascribe, .mention, .fake_read => unreachable,
+        }
+    }
+
+    fn uses(s: *Pass, stmt: g.Statement, o: Origin) !void {
         switch (stmt) {
             .assign => |x| {
                 switch (x.value) {
@@ -275,17 +379,14 @@ const Pass = struct {
                     .aggregate => |v| try s.consumeList(v.fields, o),
                     .ref, .raw_ref, .thread_local, .discriminant, .size_of, .align_of, .runtime_check => {},
                 }
-                try s.set(x.place, true, o);
             },
-            .storage_live, .storage_dead => |l| try s.set(.of(l), false, o),
             .assume => |op| try s.consume(op, o),
             .copy_nonoverlapping => |x| {
                 try s.consume(x.from, o);
                 try s.consume(x.to, o);
                 try s.consume(x.count, o);
             },
-            .set_discriminant => |x| if ((try s.paths_table.affected(x.place)).len != 0) return error.GapVariantDropFlag,
-            .ascribe, .mention, .fake_read => unreachable,
+            .storage_live, .storage_dead, .set_discriminant, .ascribe, .mention, .fake_read => {},
         }
     }
 
@@ -294,8 +395,11 @@ const Pass = struct {
             inline .false_edge, .false_unwind => |x| t.* = .{ .goto = x.real },
             .drop, .call, .tail_call, .switch_int, .assert, .asm_, .yield, .return_, .unreachable_, .unwind_resume, .unwind_terminate, .goto => {},
         }
-        if (s.paths_table.nodes.items.len == 0) return;
-        switch (t.*) {
+        if (s.paths_table.nodes.items.len != 0) try s.used(t.*, o);
+    }
+
+    fn used(s: *Pass, t: g.Terminator, o: Origin) !void {
+        switch (t) {
             .switch_int => |x| try s.consume(x.value, o),
             .call => |x| {
                 try s.consume(x.callee, o);
@@ -305,7 +409,7 @@ const Pass = struct {
             .asm_ => return error.GapAsmDropFlag,
             .goto, .drop, .tail_call, .return_, .unreachable_, .unwind_resume, .unwind_terminate => {},
             .yield => |y| try s.consume(y.value, o),
-            .false_edge, .false_unwind => unreachable,
+            .false_edge, .false_unwind => {},
         }
     }
 

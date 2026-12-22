@@ -8,6 +8,7 @@ const Symbols = @import("../symbols.zig").Symbols;
 pub const query = @import("../types/query.zig");
 const idx = @import("index.zig");
 const Def = ids.Def;
+const State = @import("../state.zig").State;
 const A = std.mem.Allocator;
 const Error = query.Error;
 pub const check = @import("check.zig");
@@ -111,8 +112,19 @@ pub fn Database(comptime Names: type) type {
             evaluator: ?*anyopaque = null,
             holding: @import("holding.zig").Holding = .{},
 
+            /// The program breaks a rule, or the compiler broke one of its own.
             pub fn fail(q: *Q, d: Def, reason: []const u8) Error {
-                q.faults.append(q.a, .{ .def = d, .reason = reason }) catch return error.OutOfMemory;
+                return q.report(d, .wrong, reason);
+            }
+            /// `reason` names a construct that this compiler does not support.
+            pub fn gap(q: *Q, d: Def, reason: []const u8) Error {
+                return q.report(d, .gap, reason);
+            }
+            pub fn failed(q: *Q, d: Def, err: anyerror) Error {
+                return q.report(d, .of(err), @errorName(err));
+            }
+            pub fn report(q: *Q, d: Def, state: State, reason: []const u8) Error {
+                q.faults.append(q.a, .{ .def = d, .state = state, .reason = reason }) catch return error.OutOfMemory;
                 return error.Reported;
             }
             pub fn generics(q: *Q, d: Def) Error!*const query.Generics {
@@ -296,7 +308,7 @@ pub fn Database(comptime Names: type) type {
                 if (raw == @backingInt(ty.Term.err)) return q.fail(d, "anonymous constant expected type");
                 const result: ty.Ty = @fromBackingInt(raw);
                 if (q.row(d).const_context == .inline_body and q.types.flags(result).has_region)
-                    return q.fail(d, "inline constant erased regions");
+                    return q.gap(d, "inline constant erased regions");
                 return result;
             }
 

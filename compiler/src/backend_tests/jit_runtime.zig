@@ -260,7 +260,7 @@ test "MAP_JIT watchdog interrupts a self-loop and resumes normal calls" {
     defer ok.deinit();
     try ok.ret(try ok.constU64(42));
     const ok_fn = try mod.addFunction(allocator, try ok.finish());
-    var compiled = try aarch64.compileModule(allocator, &mod, .native);
+    var compiled = try aarch64.compileModule(allocator, &mod, .native, .native());
     defer compiled.deinit(allocator);
     try fixture.requireArmJit();
     var arena = try jit.JitArena.load(allocator, &compiled);
@@ -285,7 +285,7 @@ test "MAP_JIT memchr masks the needle and finds the first match across NEON and 
     try b.ret(try b.memchr(ptr, needle, len));
     _ = try mod.addFunction(allocator, try b.finish());
 
-    var compiled = try aarch64.compileModule(allocator, &mod, .native);
+    var compiled = try aarch64.compileModule(allocator, &mod, .native, .native());
     defer compiled.deinit(allocator);
     try testing.expectEqual(@as(usize, 2), std.mem.countScalar(u32, compiled.words.items, 0x6e24_8c00));
     try fixture.requireArmJit();
