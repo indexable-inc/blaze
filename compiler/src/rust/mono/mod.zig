@@ -293,7 +293,7 @@ pub const Queue = struct {
         defer self.program = previous;
         self.program = &program;
         const g = try self.specialize(generic, args, depth);
-        return code.evaluator.image(self.scratch, self.ts, &g, &program.bodies, 1000000, .{ .source = .{ .context = &program, .load = Program.load }, .pool = &self.pool, .table = &self.records, .intrinsics = &self.dispatch.intrinsics }, &self.pool);
+        return code.evaluator.image(self.scratch, self.ts, &g, &program.bodies, 1000000, .{ .source = .{ .context = &program, .load = Program.load }, .pool = &self.pool, .table = &self.records, .vtables = &self.dispatch.vtables, .intrinsics = &self.dispatch.intrinsics }, &self.pool);
     }
 
     fn evaluate(self: *Queue, key: Item) anyerror!void {
@@ -554,7 +554,8 @@ pub const Queue = struct {
         };
     }
 
-    /// Every operation of a constant is checked, and of a function that runs in one.
+    /// Every operation of a constant is checked, and of a function that runs in one. A closure in a constant is neither:
+    /// it only runs in the program, and flow builds it without these checks.
     fn overflows(self: *const Queue, d: Def) bool {
         return self.program != null or (self.q.kind(d) != .fn_ and self.q.kind(d) != .assoc_fn);
     }
