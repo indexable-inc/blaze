@@ -65,6 +65,7 @@ const Queue = struct {
     c: rust.ids.Symbol,
     jobs: std.ArrayList(Job) = .empty,
     ids: calls.Instances = .empty,
+    dispatch: @import("dispatch.zig").Dispatch = .{},
     closures: @import("closures.zig").Family = .{},
     checked: std.AutoHashMapUnmanaged(Def, Checked) = .empty,
     pool: rust.code.constants.Pool,
@@ -117,7 +118,7 @@ const Queue = struct {
         try self.pool.scalar(key, try self.concrete(generic.locals[0].ty, key.args), bits);
     }
 
-    fn concrete(self: *Queue, term: T, args: T) anyerror!T {
+    pub fn concrete(self: *Queue, term: T, args: T) anyerror!T {
         const ts = self.ts;
         var result = if (args == T.no_args) term else try fold.subst(ts, term, args);
         if (ts.flags(result).has_unevaluated) {
@@ -235,7 +236,7 @@ const Queue = struct {
 
     fn visit(self: *Queue, v: anytype, args: T, depth: u32, parent: ?Body) anyerror!@TypeOf(v) {
         const V = @TypeOf(v);
-        if (V == T) return if (parent == null) fold.subst(self.ts, v, args) else self.closures.physical(self.ts, try self.concrete(v, args));
+        if (V == T) return if (parent == null) fold.subst(self.ts, v, args) else self.closures.physical(self.ts, try self.dispatch.resolve(self, try self.concrete(v, args)));
         if (V == rust.graph.Place and self.closures.items.count() != 0) return self.closures.place(self.ts, parent.?, v);
         if (V == rust.graph.Operand and v != .constant and self.closures.items.count() != 0) {
             const p = if (v == .move) v.move else v.copy;
@@ -551,6 +552,7 @@ test "rust.mono recursion, repeated demands, scalar data and named failures" {
         .{ "fn leaf()->i32 { let x=37; let f=move || x; f() }", 3 },
         .{ "fn leaf()->i32 { let x=37; let f=|| x; f() }", 3 },
         .{ "fn f()->i32{37} fn leaf()->i32 { let p:fn()->i32=f; p() }", 3 },
+        .{ "trait Get { fn get(&self)->i32; } impl Get for i32 { fn get(&self)->i32{37} } fn leaf()->i32{ 3i32.get() }", 3 },
         .{ "fn other()->i32{3} fn leaf()->i32{ if true {other()} else {other()} }", 3 },
         .{ "const N:usize=3; #[unsafe(no_mangle)] fn take(x:[u8;N])->i32{7} fn leaf()->i32{1}", 3 },
         .{ "const fn value()->i32{21} const fn nested()->i32{value()} const K:i32=nested(); fn leaf()->i32{ K }", 2 },
