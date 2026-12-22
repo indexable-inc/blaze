@@ -266,7 +266,11 @@ pub fn Interner(comptime T: type, comptime id_bits: u5, comptime known: []const 
             if (size == 0) return null;
             const tag: u32 = @bitCast(Entry{ .id = 0, .tag = tagOf(h) });
             var i = @as(usize, @truncate(h)) & (size - 1);
-            while (true) : (i = (i + 1) & (size - 1)) {
+            while (true) : ({
+                i = (i + 1) & (size - 1);
+                // Of a table that has grown since, the first pieces alone could be full.
+                if (i == 0 and s.size.load(.acquire) != size) return null;
+            }) {
                 const word = s.at(i).load(.acquire);
                 // The id alone where the tags agree: one comparison decides on most slots.
                 const id = word ^ tag;
