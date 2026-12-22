@@ -101,7 +101,7 @@ test "rust.body an associated type equals its declared value, or only itself" {
         \\ trait Iterator{type Item; fn next(&mut self)->Option<Self::Item>; fn fold<B,F:FnMut<(B,Self::Item),Output=B>>(self,b:B,f:F)->B where Self:Sized{loop{}} fn each<F:FnMut<(Self::Item,),Output=()>>(self,f:F) where Self:Sized{} fn last(self)->Option<Self::Item> where Self:Sized{loop{}}}
         \\ trait IntoIterator{type Item; type IntoIter:Iterator<Item=Self::Item>; fn into_iter(self)->Self::IntoIter;} impl<I:Iterator> IntoIterator for I{type Item=I::Item; type IntoIter=I; fn into_iter(self)->I{self}}
         \\ struct Bytes; struct OsStr{b:Bytes} struct OsString{b:Bytes} struct Text; impl Deref for OsString{type Target=OsStr; fn deref(&self)->&OsStr{loop{}}} impl Deref for Text{type Target=str; fn deref(&self)->&str{loop{}}}
-        \\ impl PartialEq for OsStr{fn eq(&self,o:&OsStr)->bool{true}} impl PartialEq<str> for OsStr{fn eq(&self,o:&str)->bool{true}} impl PartialEq for str{fn eq(&self,o:&str)->bool{true}}
+        \\ impl PartialEq for OsStr{fn eq(&self,o:&OsStr)->bool{true}} impl PartialEq<str> for OsStr{fn eq(&self,o:&str)->bool{true}} impl PartialEq for str{fn eq(&self,o:&str)->bool{true}} impl<T> PartialEq for *const T{fn eq(&self,o:&*const T)->bool{true}}
         \\ struct Keys<'a,K>(&'a K); impl<'a,K> Iterator for Keys<'a,K>{type Item=&'a K; fn next(&mut self)->Option<&'a K>{loop{}}} struct Pairs<'a,K,V>(&'a K,&'a V); impl<'a,K,V> Iterator for Pairs<'a,K,V>{type Item=(&'a K,&'a V); fn next(&mut self)->Option<(&'a K,&'a V)>{loop{}}}
         \\ trait Join<S>{type Output; fn join(&self,s:S)->Self::Output;} impl Join<&str> for Text{type Output=Text; fn join(&self,s:&str)->Text{Text}} fn text(_:&str)->u8{1}
         \\ trait Pattern{type Searcher; fn into(self)->Self::Searcher;} impl<F:FnMut<(char,),Output=bool>> Pattern for F{type Searcher=u8; fn into(self)->u8{1}}
@@ -126,6 +126,10 @@ test "rust.body an associated type equals its declared value, or only itself" {
         "fn f<P:Deref>(p:&P)->&P::Target{p}",
         "fn f<P:Deref<Target=Text>>(p:&P)->&str{p}",
         "fn f(p:&OsString)->&<OsString as Deref>::Target{p}",
+        "fn f(x:*const u8,y:*mut u8,z:&u8)->bool{x==y && x==z && z as *const _==y as *mut _}",
+        "impl Q for u8{type I=W<fn(u8)->u8>; fn i(self)->Self::I{p(h)}} fn h(x:u8)->u8{x} trait Q{type I; fn i(self)->Self::I;} struct W<F>(F); fn p<F:FnMut<(u8,)>>(f:F)->W<F>{W(f)}",
+        "impl<K> Q for (K,){type I=fn(&K)->u8; fn i(self)->Self::I{g}} fn g<K>(x:&K)->u8{0} trait Q{type I; fn i(self)->Self::I;}",
+        "fn f(){n::<A>()} fn n<T:U+?Sized>(){} auto trait U{} trait D:U{} struct A(&'static dyn D);",
         "impl<T:Iterator> Iterator for Rep<T>{type Item=T::Item; fn next(&mut self)->Option<T::Item>{self.0.next()}} struct Rep<T>(T);",
         "impl<I:Iterator> Step<I>{fn go(&mut self)->Option<I::Item>{self.spec()}} struct Step<I>(I); trait By<I>{type Item; fn spec(&mut self)->Option<Self::Item>;} impl<I:Iterator> By<I> for Step<I>{type Item=I::Item; fn spec(&mut self)->Option<I::Item>{loop{}}}",
     };
@@ -134,6 +138,8 @@ test "rust.body an associated type equals its declared value, or only itself" {
         "fn f<I:Iterator,J:Iterator>(mut i:I)->Option<J::Item>{i.next()}",
         "fn f<I:Iterator>(mut i:I)->Option<u8>{i.next()}",
         "fn f<P:Pattern>(p:P)->u8{p.into()}",
+        "fn f(x:*const u8,y:*mut u16)->bool{x==y}",
+        "fn f(){n::<A>()} fn n<T:U+?Sized>(){} auto trait U{} trait D{} struct A(&'static dyn D);",
         "fn f<P:Deref,Q:Deref>(p:&P)->&Q::Target{p}",
         "fn f<P:Pattern>(p:&P)->&P::Searcher{p}",
         "fn f<'a,K,B,F:FnMut<(B,K),Output=B>>(k:Keys<'a,K>,b:B,g:F)->B{k.fold(b,g)}",

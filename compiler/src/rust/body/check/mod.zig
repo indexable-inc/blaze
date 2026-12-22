@@ -195,6 +195,8 @@ pub fn Context(comptime Q: type) type {
                 },
                 else => return error.BodyOwner,
             }
+            // A hint from a declared type has to show its parts.
+            c.output = try calls.normalized(c, c.output);
             _ = try c.expr(c.b.value, c.output);
             try calls.solve(c, false);
             for (c.defaults.items) |v| {
