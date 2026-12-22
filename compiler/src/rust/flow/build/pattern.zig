@@ -1,5 +1,6 @@
 //! Scalar, tuple and variant decision graphs. Test before binding so a failed alternative
 //! cannot initialize an arm's locals.
+const nesting = @import("../../nesting.zig");
 const hir = @import("../../body/hir.zig");
 const ty = @import("../../types/ty.zig");
 const g = @import("../graph.zig");
@@ -77,7 +78,7 @@ const Subject = struct {
     };
 
     fn bind(raw: Subject, s: anytype, p: hir.Pat, mode: Mode, depth: usize) anyerror!void {
-        if (depth >= 128) return error.GapPatternDepth;
+        if (depth >= nesting.limit) return error.GapPatternDepth;
         const i = @backingInt(p);
         const self = try raw.adjusted(s, p, null);
         switch (s.h.pats[i]) {
@@ -187,7 +188,7 @@ const Subject = struct {
     /// The alternatives have joined, so a mark ends only where each one that
     /// could have matched names it. Alternatives of other variants could not.
     fn discharge(self: Subject, s: anytype, alts: []const hir.Pat, o: hir.Origin, depth: usize) anyerror!void {
-        if (depth >= 128) return error.GapPatternDepth;
+        if (depth >= nesting.limit) return error.GapPatternDepth;
         if (s.binding == .look or self.value == .constant or !s.facts.linear.holds(self.t)) return;
         var flat: @import("std").ArrayList(hir.Pat) = .empty;
         try flat.appendSlice(s.a, alts);
@@ -279,7 +280,7 @@ const Subject = struct {
 
     /// The places that `decide` tests and `bind` goes through. Emits nothing.
     fn watch(raw: Subject, s: anytype, p: hir.Pat, out: *Fakes, depth: usize) anyerror!void {
-        if (depth == 128) return error.GapPatternDepth;
+        if (depth == nesting.limit) return error.GapPatternDepth;
         const i = @backingInt(p);
         const node = s.h.pats[i];
         var self = raw;
@@ -337,7 +338,7 @@ const Subject = struct {
     }
 
     fn decide(raw: Subject, s: anytype, p: hir.Pat, yes: g.Block, no: g.Block, depth: usize) anyerror!void {
-        if (depth == 128) return error.GapPatternDepth;
+        if (depth == nesting.limit) return error.GapPatternDepth;
         const i = @backingInt(p);
         const o = s.h.pat_origins[i];
         // A plain binding fails on nothing, and may move the value it takes.
@@ -395,7 +396,7 @@ const Subject = struct {
 
 /// What `same` tests, for a guard.
 fn watchConstant(s: anytype, p: g.Place, v: ty.Term, out: *Fakes, depth: usize) anyerror!void {
-    if (depth >= 128) return error.GapPatternDepth;
+    if (depth >= nesting.limit) return error.GapPatternDepth;
     try out.add(s, p);
     const k = s.ts.get(v);
     if (k != .ct_tree) return;
@@ -436,7 +437,7 @@ fn settle(s: anytype, o: hir.Origin, flag: g.Place, mark: usize, yes: g.Block, n
 
 /// Goes on in the current block when the value at `p` has the parts of `v`.
 fn same(s: anytype, o: hir.Origin, p: g.Place, v: ty.Term, no: g.Block, depth: usize) anyerror!void {
-    if (depth >= 128) return error.GapPatternDepth;
+    if (depth >= nesting.limit) return error.GapPatternDepth;
     const k = s.ts.get(v);
     // The value's own type is what `facts` knows its variants by. A field can be declared as
     // `T::Inner`, or with lifetimes.
@@ -714,7 +715,7 @@ fn look(s: anytype, l: hir.Local, t: ty.Ty, from: g.Place, o: hir.Origin) !void 
 
 /// Whether a binding inside `p` cannot have its part while the binding around it has the whole.
 fn clashes(s: anytype, p: hir.Pat, whole: enum { copied, owned, lent, changed }, depth: usize) anyerror!bool {
-    if (depth >= 128) return error.GapPatternDepth;
+    if (depth >= nesting.limit) return error.GapPatternDepth;
     if (whole == .copied) return false;
     const at = @backingInt(p);
     if (s.h.pats[at] == .bind) switch (s.t.pat_mode[at]) {
@@ -728,7 +729,7 @@ fn clashes(s: anytype, p: hir.Pat, whole: enum { copied, owned, lent, changed },
 }
 
 fn declare(s: anytype, p: hir.Pat, depth: usize) anyerror!void {
-    if (depth >= 128) return error.GapPatternDepth;
+    if (depth >= nesting.limit) return error.GapPatternDepth;
     const node = s.h.pats[@backingInt(p)];
     if (node == .bind) try s.declare(p, s.h.pat_origins[@backingInt(p)]);
     var i: usize = 0;
@@ -754,7 +755,7 @@ const Ways = struct {
         return w.digits.items.len != 0;
     }
     fn walk(w: *Ways, s: anytype, p: hir.Pat, depth: usize) anyerror!void {
-        if (depth >= 128) return error.GapPatternDepth;
+        if (depth >= nesting.limit) return error.GapPatternDepth;
         const node = s.h.pats[@backingInt(p)];
         if (node == .or_ and binds(s, p)) {
             const alts = s.h.list(node.or_);
@@ -930,7 +931,7 @@ pub fn conditional(s: anytype, e: hir.Expr, d: g.Place) anyerror!void {
     s.start(join);
 }
 fn condition(s: anytype, e: hir.Expr, yes: g.Block, no: g.Block, legacy: ?*usize, depth: usize) anyerror!void {
-    if (depth >= 256) return error.GapConditionDepth;
+    if (depth >= nesting.limit) return error.GapConditionDepth;
     const i = @backingInt(e);
     const o = s.h.expr_origins[i];
     const mark = s.active.items.len;

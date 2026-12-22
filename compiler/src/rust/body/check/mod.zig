@@ -1,5 +1,6 @@
 //! Scratch and results share a body arena. Only the interners survive its reset.
 const std = @import("std");
+const nesting = @import("../../nesting.zig");
 const IdMap = @import("../../map.zig").Map;
 const ids = @import("../../ids.zig");
 const types = @import("../../types/mod.zig");
@@ -164,7 +165,7 @@ pub fn Context(comptime Q: type) type {
         loops: std.ArrayList(struct { label: E, ty: T, used: bool = false }) = .empty,
         failure: ?t.Fault = null,
         output: T = .err,
-        stack: [256]E = undefined,
+        stack: [nesting.limit]E = undefined,
         suspension: ?@import("coroutine.zig").Frame = null,
         nested: std.ArrayList(*C) = .empty,
         nesting: u8 = 0,
@@ -508,7 +509,7 @@ pub fn Context(comptime Q: type) type {
             return c.table.shallow(value);
         }
         pub fn hinted(c: *C, e: E, expected: ?T) anyerror!T {
-            if (c.depth >= 256) return error.BodyDepth;
+            if (c.depth >= nesting.limit) return error.BodyDepth;
             c.stack[c.depth] = e;
             c.depth += 1;
             defer c.depth -= 1;

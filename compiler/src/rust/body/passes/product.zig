@@ -1,4 +1,5 @@
 const std = @import("std");
+const nesting = @import("../../nesting.zig");
 const IdMap = @import("../../map.zig").Map;
 const hir = @import("../hir.zig");
 const typed = @import("../typed.zig");
@@ -69,7 +70,7 @@ pub const Product = struct {
     }
 
     fn compile(z: *Product, q: anytype, p: hir.Pat, at: u32, depth: u32) anyerror!void {
-        if (depth > 256) return error.PatternDepth;
+        if (depth > nesting.limit) return error.PatternDepth;
         var col = at;
         const held = unions.tested(z.b, z.ts, z.t, p);
         if (held) |m| {
@@ -133,7 +134,7 @@ pub const Product = struct {
 
     /// Tests a value with the parts of a constant, as a pattern that spells it out would.
     fn tree(z: *Product, q: anytype, v: ty.Term, col: u32, depth: u32) anyerror!void {
-        if (depth > 256) return error.PatternDepth;
+        if (depth > nesting.limit) return error.PatternDepth;
         if (z.ts.tag(v) == .ct_int) {
             // As a literal of such a type, it covers nothing that can be listed.
             if (!patterns.listed(z.ts, z.ts.get(v).ct_int.ty)) return z.code.append(z.a, .no);
@@ -322,7 +323,7 @@ pub const Product = struct {
         }
         var rounds: usize = 0;
         while (z.revisit) : (rounds += 1) {
-            if (rounds >= 256) return error.PatternDepth;
+            if (rounds >= nesting.limit) return error.PatternDepth;
             z.revisit = false;
             z.scanning = false;
             z.code.clearRetainingCapacity();

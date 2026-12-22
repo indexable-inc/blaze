@@ -262,6 +262,7 @@ comptime {
     _ = @import("rust/tests/mono/intrinsics.zig");
     _ = @import("rust/tests/mono/record.zig");
     _ = @import("rust/tests/mono/vectors.zig");
+    _ = @import("rust/tests/nesting.zig");
     _ = @import("rust/tests/programs.zig");
     _ = @import("rust/tests/safe.zig");
     _ = @import("rust/tests/soft.zig");

@@ -1,5 +1,6 @@
 //! Patterns over unions: which member each one tests, and what earlier arms leave.
 const std = @import("std");
+const nesting = @import("../nesting.zig");
 const IdMap = @import("../map.zig").Map;
 const ty = @import("../types/ty.zig");
 const hir = @import("hir.zig");
@@ -54,7 +55,7 @@ pub const Covered = struct {
     }
 
     fn walk(z: *Covered, c: anytype, p: hir.Pat, start: At, depth: u32) anyerror!void {
-        if (depth > 256) return error.PatternDepth;
+        if (depth > nesting.limit) return error.PatternDepth;
         const i = @backingInt(p);
         const node = c.b.pats[i];
         var at = start;

@@ -1,4 +1,5 @@
 const std = @import("std");
+const nesting = @import("../nesting.zig");
 const IdMap = @import("../map.zig").Map;
 const hir = @import("../body/hir.zig");
 const typed = @import("../body/typed.zig");
@@ -277,7 +278,7 @@ const Reveal = struct {
     }
     pub fn visit(w: *Reveal, t: ty.Ty) anyerror!ty.Ty {
         if (w.cache.get(t)) |known| return known;
-        if (w.depth >= 128) return error.GapOpaqueDepth;
+        if (w.depth >= nesting.limit) return error.GapOpaqueDepth;
         w.depth += 1;
         defer w.depth -= 1;
         const k = w.ts.get(t);

@@ -1,4 +1,5 @@
 const std = @import("std");
+const nesting = @import("../../nesting.zig");
 const IdMap = @import("../../map.zig").Map;
 const g = @import("../graph.zig");
 const hir = @import("../../body/hir.zig");
@@ -299,7 +300,7 @@ const Builder = struct {
         return @fromBackingInt(id);
     }
     pub fn place(s: *Builder, e: E) anyerror!P {
-        if (s.depth >= 256) return error.GapPlaceDepth;
+        if (s.depth >= nesting.limit) return error.GapPlaceDepth;
         s.depth += 1;
         defer s.depth -= 1;
         return adjust.place(s, e, s.adjustments(e));
@@ -533,7 +534,7 @@ const Builder = struct {
         try s.end(mark, o);
     }
     pub fn into(s: *Builder, e: E, d: P) anyerror!void {
-        if (s.depth >= 256) return error.GapExpressionDepth;
+        if (s.depth >= nesting.limit) return error.GapExpressionDepth;
         s.depth += 1;
         defer s.depth -= 1;
         const adj = s.adjustments(e);

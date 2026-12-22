@@ -1,5 +1,6 @@
 //! Lexical names are temporary. Only the places that introduce and use them survive.
 const std = @import("std");
+const nesting = @import("../nesting.zig");
 const IdMap = @import("../map.zig").Map;
 const ids = @import("../ids.zig");
 const tree = @import("../syntax/tree.zig");
@@ -408,7 +409,7 @@ pub const Walk = struct {
         defer w.at = prev;
         w.at.node = n;
         if (!w.c.active(w.at)) return;
-        if (w.recursion >= 512) return w.c.fault(w.at, .recursion_limit, "lexical scopes");
+        if (w.recursion >= nesting.limit) return w.c.fault(w.at, .recursion_limit, "lexical scopes");
         w.recursion += 1;
         defer w.recursion -= 1;
         const t = w.ast();
