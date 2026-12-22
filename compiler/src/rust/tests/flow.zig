@@ -995,6 +995,17 @@ test "rust.flow an auto trait can rest on a bound that names no lifetime" {
 }
 
 // Every row was run through rustc.
+test "rust.flow the signature of a closure proves its own bounds" {
+    const n = " fn id<T>(x:&mut T)->&mut T{x} fn d<T,F:FnOnce(&mut T)->&mut T>(f:F){} fn two<T,F:FnOnce(&mut T)->(&mut T,u8)>(f:F){} fn need<'a,T:'a>(x:&'a u8){}";
+    try sources(false, [_]struct { []const u8, u16 }{
+        .{ "fn f<T>() {d::<T,_>(|x|id(x))}" ++ n, 0 },
+        .{ "fn f<T>() {two::<T,_>(|x|(id(x),1))}" ++ n, 0 },
+        .{ "fn f<T>() {|x:&u8|need::<'_,T>(x);}" ++ n, 0 },
+        .{ "fn f<'a,T>(o:&'a u8) {||need::<'a,T>(o);}" ++ n, 1 },
+    });
+}
+
+// Every row was run through rustc.
 test "rust.flow a signature proves what the arguments of its projections need" {
     const n = " fn need<'a,T:'a>(){} trait Id{type O;} impl<T> Id for T{type O=u8;} trait As<A>{type O;}";
     try sources(false, [_]struct { []const u8, u16 }{
@@ -1634,7 +1645,7 @@ fn releases(ts: ty.Types, b: *const g.Body, from: ?g.Block) !struct { defs: [2]u
 const markers = " #[rustc_coinductive] #[lang=\"sized\"] trait S {} #[lang=\"unsize\"] trait Unsize<X:?S> {} #[lang=\"copy\"] trait C {} #[lang=\"drop\"] trait D {fn release(&mut self);} #[lang=\"add\"] trait A<R>{fn add(self,r:R)->i32;} impl A<i32> for &i32{fn add(self,r:i32)->i32{*self+r}} #[lang=\"deref\"] trait Deref{#[lang=\"deref_target\"] type Target:?S; fn deref(&self)->&Self::Target;}" ++ callables;
 
 /// Runs every row, and names each one that fails on a line of its own.
-fn sources(comptime execute: bool, cases: anytype) !void {
+pub fn sources(comptime execute: bool, cases: anytype) !void {
     var arena = std.heap.ArenaAllocator.init(t.allocator);
     defer arena.deinit();
     const a = arena.allocator();
@@ -1664,7 +1675,10 @@ fn outcome(comptime execute: bool, a: A, ts: ty.Types, symbols: anytype, text: [
     const out = try r.out;
     if (out == .fault) return .{ .fault = @backingInt(out.fault.code) };
     if (execute) return .{ .value = try eval(a, ts, &out.body, &.{}) };
-    if (r.checked.closures.len != r.children.len) return error.MissingChild;
+    var made: usize = 0;
+    // The machine of a coroutine is two bodies.
+    for (r.checked.closures) |c| made += if (c.coroutine == null) 1 else 2;
+    if (made != r.children.len) return error.MissingChild;
     if (r.children.len != 0 and (r.checked.closures[0].def != r.children[0].owner or r.children[0].phase != .lowered)) return error.WrongChild;
     return .accepted;
 }

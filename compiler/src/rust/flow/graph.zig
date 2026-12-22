@@ -150,6 +150,8 @@ pub const Terminator = union(enum) {
     unwind_resume,
     unwind_terminate,
     unreachable_,
+    /// The end of the path on which a suspended coroutine is dropped: it returns nothing.
+    canceled,
     /// `shell`: a box whose contents are gone.
     drop: struct { place: Place, target: Block, unwind: Unwind, with: ?Teardown = null, shell: bool = false },
     /// Arguments are in `Body.operands`.

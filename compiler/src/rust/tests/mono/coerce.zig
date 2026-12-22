@@ -2,7 +2,7 @@ const std = @import("std");
 
 test "rust.mono boxed objects run, end and measure what their vtable names" {
     var rows: @import("../programs.zig").Rows = .{};
-    const items = "#[lang=\"copy\"] trait Copy {} #[lang=\"drop\"] trait Drop {fn drop(&mut self);} #[lang=\"unsize\"] trait Unsize<T:PointeeSized>:PointeeSized{} #[lang=\"coerce_unsized\"] trait CoerceUnsized<T>{} " ++
+    const items = "#[lang=\"copy\"] trait Copy {} #[lang=\"panic_bounds_check\"] fn bounds(i:usize,n:usize)->!{loop{}} #[lang=\"drop\"] trait Drop {fn drop(&mut self);} #[lang=\"unsize\"] trait Unsize<T:PointeeSized>:PointeeSized{} #[lang=\"coerce_unsized\"] trait CoerceUnsized<T>{} " ++
         "#[lang=\"manually_drop\"] struct M<T>(T); #[lang=\"drop_glue\"] unsafe fn glue<T:PointeeSized>(_:&mut T){} #[lang=\"phantom_data\"] struct Phantom<T:PointeeSized>; " ++
         "#[rustc_intrinsic] unsafe fn size_of_val<T:PointeeSized>(p:*const T)->usize; #[rustc_intrinsic] unsafe fn align_of_val<T:PointeeSized>(p:*const T)->usize; " ++
         "impl<T:PointeeSized> Copy for *mut T{} impl<T:PointeeSized> Copy for *const T{} " ++
@@ -19,6 +19,8 @@ test "rust.mono boxed objects run, end and measure what their vtable names" {
         .{ "fn go(l:*mut i32){let mut d:i32=5; let b:Box<dyn Show>=Box(Unique{p:&mut d,mark:Phantom},l); unsafe{*l=(*b).show();}}", 59 },
         // The call takes the contents and ends them, and what is left of the box ends after it.
         .{ "fn go(l:*mut i32){let mut d=M(D(l,4)); let b:Box<dyn Once>=Box(Unique{p:&mut d.0,mark:Phantom},l); let v=(*b).once(); unsafe{*l=*l*100+v;}}", 4079 },
+        // The length that an index is checked against is in the pointer inside the box, also behind a reference.
+        .{ "fn at(b:&Box<[i32]>,i:usize)->i32{b[i]} fn go(l:*mut i32){let mut d=[5,6,7]; let mut b:Box<[i32]>=Box(Unique{p:&mut d,mark:Phantom},l); b[1]=8; let n=at(&b,1)*10+b[2]; unsafe{*l=n;}}", 879 },
         .{ "fn go(l:*mut i32){let mut d=Wide(1,2); let v:*mut dyn Show=&mut d; unsafe{*l=(size_of_val(v)*100+align_of_val(v)) as i32;}}", 3232 },
         .{ "fn go(l:*mut i32){let t=Tail{head:1,rest:Wide(1,2)}; let v:&Tail<dyn Show>=&t; unsafe{*l=(size_of_val(v)*100+align_of_val(v)) as i32;}}", 6432 },
         .{ "fn go(l:*mut i32){let t=Tail{head:1,rest:[1u8,2,3]}; let v:&Tail<[u8]>=&t; unsafe{*l=(size_of_val(v)*100+align_of_val(v)) as i32;}}", 602 },

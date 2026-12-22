@@ -300,6 +300,9 @@ pub fn Database(comptime Names: type) type {
             pub fn coroutine(q: *Q, d: Def) Error!query.Coroutine {
                 return (try cache.ask(q, d, .coroutine, query.Coroutine, @import("signature.zig").coroutine)).*;
             }
+            pub fn held(q: *Q, d: Def) Error!ty.List {
+                return (try cache.ask(q, d, .held, ty.List, @import("signature.zig").held)).*;
+            }
             pub fn adt(q: *Q, d: Def) Error!*const query.Adt {
                 return (try cache.ask(q, d, .adt, query.Adt, @import("data.zig").adt));
             }
