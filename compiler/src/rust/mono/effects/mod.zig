@@ -56,13 +56,6 @@ const Sink = struct {
     }
 };
 
-/// What the prepared body of job `i` calls and does by itself. An edge past the jobs is a foreign function.
-pub fn own(queue: anytype, i: usize) !struct { edges: []const u32, bits: row.Row } {
-    var sink = Sink.of(queue);
-    try sink.body(queue.jobs.items[i]);
-    return .{ .edges = sink.edges.items, .bits = sink.bits };
-}
-
 /// What the declaration of a function says, the same for each of its instances.
 const Declaration = struct { allowed: row.Row, seeds: row.Row = 0 };
 fn declaration(q: anytype, d: Def, foreign: bool) !Declaration {
@@ -75,6 +68,13 @@ fn declaration(q: anytype, d: Def, foreign: bool) !Declaration {
         if (@import("../../items/data.zig").hasAttribute(q, d, name)) out.seeds |= row.bit(.alloc);
     }
     return out;
+}
+
+/// What the prepared body of job `i` calls and does by itself. An edge past the jobs is a foreign function.
+pub fn own(queue: anytype, i: usize) !struct { edges: []const u32, bits: row.Row } {
+    var sink = Sink.of(queue);
+    try sink.body(queue.jobs.items[i]);
+    return .{ .edges = sink.edges.items, .bits = sink.bits };
 }
 
 pub fn check(queue: anytype) !void {
