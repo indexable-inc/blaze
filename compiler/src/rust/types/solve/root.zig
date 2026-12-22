@@ -98,29 +98,46 @@ pub const Variance = struct {
         slot.bits = bits;
     }
 };
+/// The last answers to questions that a number names.
+fn Memo(comptime V: type, comptime bits: comptime_int) type {
+    return struct {
+        const S = @This();
+        pub const Row = V;
+        pub const len = 1 << bits;
+        const Slot = struct { busy: std.atomic.Value(bool) = .init(false), key: u64 = std.math.maxInt(u64), value: V = undefined };
+        slots: [len]Slot = @splat(.{}),
+        pub fn at(key: u64) usize {
+            return (key *% 0x9e3779b97f4a7c15) >> (64 - bits);
+        }
+        fn take(m: *S, key: u64) ?*Slot {
+            const slot = &m.slots[at(key)];
+            return if (slot.busy.cmpxchgStrong(false, true, .acquire, .monotonic) == null) slot else null;
+        }
+        pub fn get(m: *S, key: u64) ?V {
+            const slot = m.take(key) orelse return null;
+            defer slot.busy.store(false, .release);
+            return if (slot.key == key) slot.value else null;
+        }
+        pub fn put(m: *S, key: u64, value: V) void {
+            const slot = m.take(key) orelse return;
+            defer slot.busy.store(false, .release);
+            slot.key = key;
+            slot.value = value;
+        }
+    };
+}
 /// Whether one impl specializes another, by the pair.
-const Orders = struct {
-    const Slot = struct { busy: std.atomic.Value(bool) = .init(false), finer: bool = false, key: u64 = std.math.maxInt(u64) };
-    slots: [256]Slot = @splat(.{}),
-    fn at(key: u64) usize {
-        return (key *% 0x9e3779b97f4a7c15) >> 56;
-    }
-    fn take(o: *Orders, key: u64) ?*Slot {
-        const slot = &o.slots[at(key)];
-        return if (slot.busy.cmpxchgStrong(false, true, .acquire, .monotonic) == null) slot else null;
-    }
-    fn get(o: *Orders, key: u64) ?bool {
-        const slot = o.take(key) orelse return null;
-        defer slot.busy.store(false, .release);
-        return if (slot.key == key) slot.finer else null;
-    }
-    fn put(o: *Orders, key: u64, finer: bool) void {
-        const slot = o.take(key) orelse return;
-        defer slot.busy.store(false, .release);
-        slot.key = key;
-        slot.finer = finer;
-    }
-};
+const Orders = Memo(bool, 8);
+/// What a value of a nominal type without parameters owes: see `flow/build/facts.zig`.
+pub const Ends = Memo(struct {
+    copy: bool,
+    /// Its proof as `Copy` ignored a lifetime.
+    guarded: bool = false,
+    drop: bool = false,
+    destructor: bool = false,
+    /// Of a struct whose fields may end one by one.
+    fields: ?Term = null,
+}, 10);
 /// Room for the answers of a solver that lives as long as a crate. A program made of nested closures asks for
 /// tens of thousands of them again and again, and in a small table they evict each other.
 pub const Wide = struct {
@@ -142,7 +159,8 @@ pub const Sources = struct {
     forms: []Ref,
     variance: [512]Ref,
     reach: [512]Ref,
-    orders: [256]Ref,
+    orders: [Orders.len]Ref,
+    ends: [Ends.len]Ref,
     picks: [1024]Ref,
 
     comptime {
@@ -153,7 +171,7 @@ pub const Sources = struct {
         const s = try a.create(Sources);
         s.slots = try a.alloc(Ref, if (size == .wide) 1 << Wide.slot_bits else @typeInfo(@FieldType(Cache, "slots")).array.len);
         s.forms = try a.alloc(Ref, if (size == .wide) 1 << Wide.form_bits else @typeInfo(@FieldType(Cache, "forms")).array.len);
-        inline for (.{ s.slots, s.forms, &s.variance, &s.reach, &s.orders, &s.picks }) |list| @memset(list, .faulty);
+        inline for (.{ s.slots, s.forms, &s.variance, &s.reach, &s.orders, &s.ends, &s.picks }) |list| @memset(list, .faulty);
         return s;
     }
 };
@@ -175,7 +193,7 @@ pub const Making = struct {
 pub const Cache = struct {
     pub const keeps: recording.Keeps = .{
         // `wide` has the places of `slots` and `forms`.
-        .recorded = &.{ "variance", "reach", "orders", "picks", "forms", "slots", "wide" },
+        .recorded = &.{ "variance", "reach", "orders", "ends", "picks", "forms", "slots", "wide" },
         .nothing = &.{ "reveal", "proved", "normalizations", "evaluations", "proofs", "settled", "sources" },
     };
     comptime {
@@ -189,6 +207,7 @@ pub const Cache = struct {
     /// See `flow/check/reach.zig`.
     reach: Variance = .{},
     orders: Orders = .{},
+    ends: Ends = .{},
     picks: [1024]Pick = @splat(.{}),
     normalizations: if (@import("builtin").is_test) std.atomic.Value(usize) else void = if (@import("builtin").is_test) .init(0) else {},
     forms: [1024]Normal = @splat(.{}),
