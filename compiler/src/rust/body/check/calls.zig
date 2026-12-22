@@ -328,12 +328,18 @@ pub fn known(c: anytype, t: T) anyerror!T {
         v = c.table.shallow(v);
     }
     // Bound-only projections stay: their item bounds are all that is known.
-    if (comptime @hasField(@TypeOf(c.q.*), "db")) if (c.ts.tag(v) == .alias and c.ts.get(v).alias.kind == .projection) {
+    return if (c.ts.tag(v) == .alias and c.ts.get(v).alias.kind == .projection) normalized(c, v) else v;
+}
+
+/// Replaces each projection in `t` that has a value.
+pub fn normalized(c: anytype, t: T) anyerror!T {
+    var v = t;
+    if (comptime @hasField(@TypeOf(c.q.*), "db")) if (c.ts.flags(t).has_alias) {
         var s = solver.Solver(@TypeOf(c.q)).init(c.q, &c.table, c.cache, try environment(c));
         const mark = c.table.owed.items.len;
-        defer if (c.depth != 0) place(c, mark, c.stack[c.depth - 1]);
+        defer place(c, mark, if (c.depth != 0) c.stack[c.depth - 1] else c.b.value);
         switch ((try s.normalize(&v)).status) {
-            .yes => return c.table.shallow(v),
+            .yes => return fold.erase(c.ts, try c.table.resolve(v)),
             .no, .ambiguous => {},
             .overflow => return error.MethodPredicateOverflow,
         }
@@ -376,9 +382,9 @@ pub fn proveGoal(c: anytype, s: anytype, pred: T) anyerror!solver.Result {
     var rhs = try c.table.resolve(goal.term.term());
     const args = try c.table.resolve(goal.args);
     if (first.status != .no or !c.ts.flags(rhs).has_alias) return first;
-    const normalized = try s.normalize(&rhs);
-    if (normalized.status == .ambiguous and !rhs.isLocal() and !args.isLocal()) return first;
-    if (normalized.status != .yes) return normalized;
+    const settled = try s.normalize(&rhs);
+    if (settled.status == .ambiguous and !rhs.isLocal() and !args.isLocal()) return first;
+    if (settled.status != .yes) return settled;
     goal.term = .of(.ty, rhs);
     return s.prove(try c.ts.make(.{ .is_projection = goal }));
 }

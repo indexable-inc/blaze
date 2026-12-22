@@ -144,6 +144,14 @@ fn Builder(comptime Names: type) type {
         pub fn text(b: *B, tok: t.Token) ids.Symbol {
             return b.source().tokens.text[@backingInt(tok)];
         }
+        /// `t.0.1` has one token for both indexes.
+        fn fieldName(b: *B, tok: t.Token, part: @FieldType(@FieldType(t.Node, "expr_field"), "part")) !ids.Symbol {
+            const name = b.text(tok);
+            if (part == .whole) return name;
+            const both = b.symbols.get(name);
+            const dot = std.mem.indexOfScalar(u8, both, '.') orelse return error.InvalidField;
+            return b.symbols.intern(if (part == .first) both[0..dot] else both[dot + 1 ..]);
+        }
         pub fn enter(b: *B, def: ids.Def) Scope {
             const saved = b.scope;
             b.scope = .{ .owner = def };
@@ -347,6 +355,14 @@ fn Builder(comptime Names: type) type {
                 else => return error.PatternSyntax,
             });
         }
+        fn unit(b: *B, i: I, p: *const h.Path) Error!h.PatNode {
+            const constructor = p.rest.len == 0 and p.base == .res and (p.base.res != .def or switch (b.names.row(p.base.res.def).kind) {
+                .const_, .assoc_const, .param_const => false,
+                else => true,
+            });
+            const lone = constructor or p.base == .expected or p.base == .lang;
+            return .{ .path = .{ .path = p, .value = if (lone) .none else .of(try b.push(i, .{ .path = p })) } };
+        }
         pub fn pat(b: *B, i: I, param: bool) Error!P {
             if (b.depth >= 256) return error.BodyDepth;
             b.depth += 1;
@@ -364,13 +380,13 @@ fn Builder(comptime Names: type) type {
                 .pat_never => .never,
                 .pat_bind => |x| blk: {
                     const r = try b.lookup(i);
-                    if (r.res != .local) break :blk .{ .path = try b.pathStore(.{ .base = .{ .res = r.res }, .args = &.{}, .rest = &.{} }) };
+                    if (r.res != .local) break :blk try b.unit(i, try b.pathStore(.{ .base = .{ .res = r.res }, .args = &.{}, .rest = &.{} }));
                     const entry = try b.bindings.getOrPut(b.a, r.res.local);
                     if (!entry.found_existing) entry.value_ptr.* = try b.addLocal(i, b.text(x.name), if (param) .param else .binding);
                     const local = entry.value_ptr.*;
                     break :blk .{ .bind = .{ .local = local, .mode = x.flags, .sub = if (x.sub == .none) .none else .of(try b.pat(x.sub, param)) } };
                 },
-                .pat_path => |x| .{ .path = try b.named(x.path) },
+                .pat_path => |x| try b.unit(i, try b.named(x.path)),
                 .pat_lit => |x| .{ .value = try b.expr(x.value) },
                 .pat_range => |x| .{ .range = .{ .start = try b.endpoint(x.start), .end = try b.endpoint(x.end), .closed = x.kind == .closed } },
                 .pat_ref => |x| .{ .ref = .{ .mutability = @fromBackingInt(@backingInt(x.mutability)), .pat = try b.pat(x.pat, param) } },
@@ -535,7 +551,7 @@ fn Builder(comptime Names: type) type {
                 .expr_cast => |x| .{ .cast = .{ .value = try b.expr(x.value), .ty = try b.tyNode(x.ty) } },
                 .expr_call => |x| return b.call(i, .{ .call = .{ .callee = try b.expr(x.callee), .args = try b.sequence(E, x.args, false) } }),
                 .expr_method => |x| return b.call(i, .{ .method = .{ .receiver = try b.expr(x.receiver), .name = b.text(x.name), .args_generic = if (x.generics == .none) null else &(try b.genericArgs(x.generics, 0))[0], .args = try b.sequence(E, x.args, false) } }),
-                .expr_field => |x| .{ .field = .{ .value = try b.expr(x.value), .name = if (x.part == .whole) b.text(x.name) else return error.InvalidField } },
+                .expr_field => |x| .{ .field = .{ .value = try b.expr(x.value), .name = try b.fieldName(x.name, x.part) } },
                 .expr_member => |x| .{ .member = .{ .value = try b.expr(x.value), .member = try b.expr(x.member) } },
                 .expr_index => |x| .{ .index = .{ .value = try b.expr(x.value), .index = try b.expr(x.index) } },
                 .expr_if => |x| .{ .if_ = .{ .cond = try b.expr(x.cond), .then = try b.expr(x.then), .else_ = try b.opt(x.else_) } },
