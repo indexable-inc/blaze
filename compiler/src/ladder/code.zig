@@ -78,6 +78,7 @@ pub fn native(a: A, io: Io, argv: []const S, w: *Io.Writer, home: S) !u8 {
     return 0;
 }
 
+const Meter = @import("meter.zig").Meter;
 const Stats = struct {
     count: u64 = 0,
     bytes: u64 = 0,
@@ -197,11 +198,13 @@ pub const Counts = struct {
     total: usize = 0,
     offered: usize = 0,
     ns: u64 = 0,
+    instructions: u64 = 0,
     stats: Stats = .{},
     failed: std.EnumArray(mono.Step, usize) = .initFill(0),
     pub fn add(c: *Counts, o: Counts) void {
         c.total += o.total;
         c.offered += o.offered;
+        c.instructions += o.instructions;
         for (&c.failed.values, o.failed.values) |*n, more| n.* += more;
         c.stats.bytes += o.stats.bytes;
         c.stats.chain = @max(c.stats.chain, o.stats.chain);
@@ -211,6 +214,7 @@ pub const Counts = struct {
     pub fn print(c: Counts, passed: usize, total: usize, w: *Io.Writer) !void {
         try w.print("code: {d}/{d} crates, {d} demands, ", .{ passed, total, c.total });
         try c.stats.print(w);
+        if (c.instructions != 0) try w.print("{d:.3} G instructions retired on this rung\n", .{@as(f64, @floatFromInt(c.instructions)) / 1e9});
         const f = c.failed;
         try w.print("{d} failed here, {d} blocked (items {d}, bodies {d}, flow {d})\n", .{ f.get(.code), f.get(.items) + f.get(.bodies) + f.get(.flow), f.get(.items), f.get(.bodies), f.get(.flow) });
         if (c.offered != 0) try w.print("{d} functions not scored: they wrap a vendor intrinsic for other crates to use\n", .{c.offered});
@@ -229,7 +233,11 @@ pub fn score(db: *@import("../rust/session.zig").Database, keep: A, scratch: A, 
         defer arena.deinit();
         const a = arena.allocator();
         const start = now();
-        defer r.code.ns = now() - start;
+        const meter = Meter.start(if (workers == null) .thread else .process);
+        defer {
+            r.code.ns = now() - start;
+            r.code.instructions = meter.spent();
+        }
         var out: mono.Product = .{ .bytes = root.bytes };
         var coverage: mono.Coverage = .{ .root = root.options.id };
         try mono.fromDatabase(a, db, root, workers, &out, .{ .backing = scratch, .coverage = &coverage });
