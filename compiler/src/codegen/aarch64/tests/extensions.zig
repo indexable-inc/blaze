@@ -86,7 +86,7 @@ const Scalar = enum {
         const x = try b.param(0);
         switch (op) {
             .cnt, .ctz => {
-                // The portable countLimb lowering in sema/lower/methods/integer.zig.
+                // The portable bit count, which selection must recognise.
                 const mask = try b.constU64(std.math.maxInt(u64));
                 var v = try b.bitAnd(x, mask);
                 if (op == .ctz) v = try b.bitAnd(try b.bitXor(v, mask), try b.sub(v, try b.constU64(1)));

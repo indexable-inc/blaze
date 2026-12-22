@@ -31,6 +31,7 @@ Future agents inherit your tools, not your effort. Spend now so that they do not
 | `zig build ladder -- DIR --rung=R` (in `compiler/`) | score the front end over real crates and group failures |
 | `export PATH=<checkout>/tools/bin:$PATH` | `zig` that runs at most two heavy builds on this Mac at a time (`HEAVY=n`); the rest wait |
 | `tools/round.sh OUT` | one scoring round over all merged branches: every stage, library + top 300 (`ALL=1`: 5,000), regressions, blockers with places |
+| `tools/zig-reach.sh [ROOT.zig..]` | Zig files no program or suite imports |
 | `tools/ci.sh [branch\|run\|job] [regex]` | CI state; clean log tail of each failed job, or lines matching regex |
 
 ## Map
