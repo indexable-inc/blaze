@@ -1566,10 +1566,25 @@ test "rust.flow a closure captures what a reference points at where another refe
     });
 }
 
-test "rust.flow rust.flow bounds whose arguments are one through a projection give one value" {
+test "rust.flow bounds whose arguments are one through a projection give one value" {
     try sources(false, [_]struct { []const u8, u16 }{
         .{ "fn f<'a,T:I<O=u8>+M<<T as I>::O,R=&'a u8>+M<<U as I>::O,R=&'a u8>,U:I<O=u8>>(x:<T as M<u8>>::R)->&'a u8{x} trait I{type O;} trait M<X>{type R;}", 0 },
         .{ "fn f<'a,'b,T:I<O=u8>+M<<T as I>::O,R=&'a u8>+M<<U as I>::O,R=&'a u8>,U:I<O=u8>>(x:<T as M<u8>>::R,y:&'b u8)->&'b u8{x} trait I{type O;} trait M<X>{type R;}", 1 },
+    });
+}
+
+test "rust.flow a goal without lifetimes pays what the impl that proves it asks" {
+    try sources(false, [_]struct { []const u8, u16 }{
+        .{ "fn f(x:W)->V{g(x)} struct W; struct V; struct K<'a>(&'a u8); trait I<T>{} trait M<T>{} impl M<K<'static>> for W{} impl<X:M<K<'static>>> I<X> for V{} fn g<T,R:I<T>>(x:T)->R{loop{}}", 0 },
+        .{ "fn f(x:W){g(x)} struct W; trait O<R>{} impl<'r> O<&'r W> for W{} trait N{} impl<T> N for T where T:for<'r> O<&'r T>{} fn g<T:N>(x:T){}", 0 },
+        .{ "fn f(x:W){h(x)} struct W; trait O<R>{} impl<'r> O<&'r W> for W{} trait N{} impl<T> N for T where T:for<'r> O<&'r T>{} trait P{} impl<T:N> P for T{} fn h<T:P>(x:T){}", 0 },
+    });
+}
+
+test "rust.flow a projection that method lookup leaves as it is owes nothing" {
+    try sources(false, [_]struct { []const u8, u16 }{
+        .{ "fn f<'a,W:P<'a>>(x:W::R)->u8 where W::R:I<u8>{x.conv()} trait P<'a>{type R:'a+Deref;} trait I<T>:S{fn into(self)->T;} trait Cv:S{fn conv<T>(self)->T where Self:I<T>;} impl<X> Cv for X{fn conv<T>(self)->T where Self:I<T>{self.into()}}", 0 },
+        .{ "fn f<'a,'b,W:P<'a>+P<'b>>(x:<W as P<'a>>::R)->&'b u8 where <W as P<'a>>::R:I<&'a u8>{x.conv()} trait P<'a>{type R:'a+Deref;} trait I<T>:S{fn into(self)->T;} trait Cv:S{fn conv<T>(self)->T where Self:I<T>;} impl<X> Cv for X{fn conv<T>(self)->T where Self:I<T>{self.into()}}", 1 },
     });
 }
 
