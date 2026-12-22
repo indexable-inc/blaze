@@ -93,6 +93,8 @@ pub fn Constraints(comptime Q: type) type {
         args: ty.List,
         paid: ?*Paid,
         thorough: bool,
+        /// Only outlives bounds are asked. See `allows`.
+        outlives_only: bool = false,
         /// The body is this coroutine: it runs on the tuple of the captures, and then what resumes it.
         coroutine: ?T,
         /// Some type here is `Copy` for some lifetimes only: see `Facts.guarded`.
@@ -1386,6 +1388,7 @@ pub fn Constraints(comptime Q: type) type {
         }
 
         fn prove(s: *S, pred: T, depth: usize) anyerror!void {
+            if (s.outlives_only and !outlives.is(s.ts, pred)) return;
             try s.pay(pred);
             const f = s.ts.flags(pred);
             if (!s.thorough and !f.has_infer and !f.has_param and !f.has_region and try s.quiet(pred)) return;
@@ -1439,7 +1442,7 @@ pub fn Constraints(comptime Q: type) type {
                 return;
             }
             if (lang) |item| switch (item) {
-                .@"fn", .fn_mut, .fn_once, .async_fn, .async_fn_mut, .async_fn_once => if (try s.callable(self, .proven, if (item == .fn_once or item == .async_fn_once) .given else .some, depth + 1)) |sig| return s.pass(items[1].term(), sig),
+                .@"fn", .fn_mut, .fn_once, .async_fn, .async_fn_mut, .async_fn_once => if (try s.callable(self, .proven, if (item == .fn_once or item == .async_fn_once) .given else .some, depth + 1)) |sig| return s.pass(items[1].term(), sig, .proven),
                 .unsize, .coerce_unsized, .dispatch_from_dyn => if (items.len == 2) return s.unsize(self, items[1].term(), depth + 1),
                 else => {},
             };
@@ -1607,7 +1610,7 @@ pub fn Constraints(comptime Q: type) type {
                     // `CallRefFuture<'a>` says how long the closure is borrowed.
                     const last = items[items.len - 1];
                     if (try s.callable(self, .proven, if (items.len > count and last.sort == .region) .{ .during = try s.free(last.term()) } else if (item == .async_fn_mut) .some else .given, 0)) |sig| {
-                        try s.pass(items[1].term(), sig);
+                        try s.pass(items[1].term(), sig, .proven);
                         if (s.q.langOf(alias.def) != .async_fn_once_output) return sig.output;
                         const output = s.q.lang(.future_output) orelse return error.MissingFutureOutput;
                         return sig.awaited orelse s.project(try s.ts.make(.{ .alias = .{ .kind = .projection, .def = output, .args = try s.ts.list(&.{.of(.ty, sig.output)}) } }));
@@ -1698,8 +1701,8 @@ pub fn Constraints(comptime Q: type) type {
             if (hides_all and s.ts.tag(sig.output) != .alias) try s.lose(&.{ terms, t });
             return sig;
         }
-        /// Arguments arrive as one tuple.
-        fn pass(s: *S, tuple: T, sig: Sig) !void {
+        /// Arguments arrive as one tuple. What a trait names is equal, and a call may pass a subtype.
+        fn pass(s: *S, tuple: T, sig: Sig, use: Use) !void {
             const k = s.ts.get(tuple);
             const given: []const Arg = if (k == .tuple) s.ts.items(k.tuple.elems) else &.{};
             if (k != .tuple or given.len != sig.inputs.len) {
@@ -1707,7 +1710,7 @@ pub fn Constraints(comptime Q: type) type {
                 for (sig.inputs) |x| try s.lose(&.{x.term()});
                 return;
             }
-            for (given, sig.inputs) |x, y| try s.sub(x.term(), y.term());
+            for (given, sig.inputs) |x, y| try if (use == .proven) s.equate(x.term(), y.term()) else s.sub(x.term(), y.term());
         }
 
         fn call(s: *S, callee: g.Operand, ops: []const g.Operand, dest: g.Place) !void {
@@ -1725,7 +1728,7 @@ pub fn Constraints(comptime Q: type) type {
                 given = args[1..];
                 const sig = try s.callable(t, .called, .{ .during = lent }, 0) orelse return error.GapClosureCall;
                 if (given.len == 1 and s.ts.tag(given[0]) == .tuple and (sig.inputs.len != 1 or s.ts.tag(sig.inputs[0].term()) != .tuple)) {
-                    try s.pass(given[0], sig);
+                    try s.pass(given[0], sig, .called);
                     return s.sub(sig.output, into);
                 }
                 return s.apply(sig, given, into);
@@ -1812,15 +1815,20 @@ pub fn Constraints(comptime Q: type) type {
         /// The source gives the place this type.
         fn ascribe(s: *S, p: g.Place, t: T, w: Way) !void {
             const wanted = try s.declared(t, .fresh);
-            // The caller of a closure owes that what goes in is well formed. Here each lifetime only
-            // has to allow a shorter one that is: `&'a &'b u8` asks nothing, a bound by `'static` does.
-            const within = if (p.path.len == 0 and @backingInt(p.local) != 0 and @backingInt(p.local) <= s.b.args) copy: {
-                const copy = try s.land(try s.erase(wanted), .fresh);
-                for (try s.all(wanted), try s.all(copy)) |x, y| try s.edge(x.node, y.node);
-                break :copy copy;
-            } else wanted;
-            try s.formed(within, 0);
+            // The caller of a closure owes that what goes in is well formed, so here it only has to be possible:
+            // `&'a &'b u8` asks nothing, a bound by `'static` does.
+            const param = p.path.len == 0 and @backingInt(p.local) != 0 and @backingInt(p.local) <= s.b.args;
+            try if (param) s.allows(wanted) else s.formed(wanted, 0);
             try s.relate(try s.place(p), wanted, w, 0);
+        }
+        /// Whether shorter lifetimes than those of `t` meet all its outlives bounds. Its caller proves the traits.
+        fn allows(s: *S, t: T) !void {
+            const copy = try s.land(try s.erase(t), .fresh);
+            for (try s.all(t), try s.all(copy)) |x, y| try s.edge(x.node, y.node);
+            const outer = s.outlives_only;
+            defer s.outlives_only = outer;
+            s.outlives_only = true;
+            try s.formed(copy, 0);
         }
 
         /// A copy of a value of this type needs `Copy` for the lifetimes that the value has.
@@ -1848,8 +1856,10 @@ pub fn Constraints(comptime Q: type) type {
             switch (c.value) {
                 .zero_sized => switch (s.ts.get(t)) {
                     // A function that is never called still owes its bounds.
-                    inline .fn_def, .adt => |v| {
+                    inline .fn_def, .adt => |v, is| {
                         try s.demand(v.def, v.args, 0);
+                        // `B` of `fn map<B, F: FnMut(A) -> B>(f: F)` can be in no type of the signature.
+                        if (is == .fn_def) for (s.ts.items(v.args)) |arg| if (arg.sort == .ty) try s.formed(arg.term(), 0);
                         try s.follow(c.written, v.def, v.args);
                     },
                     else => {},
@@ -1913,6 +1923,8 @@ pub fn Constraints(comptime Q: type) type {
                         const have = s.ts.items(args);
                         if (given.len != have.len) return error.InvalidAnnotation;
                         for (given, have) |x, y| try s.equate(x.term(), y.term());
+                        // Its body asks this of the parameters. See `ascribe`.
+                        try s.allows(given[given.len - 1].term());
                     },
                 }
             }

@@ -1467,6 +1467,29 @@ test "rust.flow the body around a closure checks the lifetimes that its signatur
         .{ "fn f<'a,'b>(){let c=|x:&'a i32|->&'b i32{x};}", 1 },
         .{ "fn f<'a,'b>(s:&'a u8){let g=|k:u8|->&'b u8{s};}", 1 },
         .{ "fn f<'a,'b>(s:&'a u8){let g=|k:&'b u8|k; g(s);}", 1 },
+        // The result has to be able to meet its outlives bounds, called or not; a bound by a trait is for the caller.
+        .{ "fn f<'a>(s:&'a u8){let g=||->P<&'a u8>{loop{}};} struct P<T:'static>(T);", 1 },
+        .{ "fn f<'a>(s:&'a u8){let g=||->fn(P<&'a u8>){loop{}};} struct P<T:'static>(T);", 1 },
+        .{ "fn f<'a>(s:&'a u8){let g=||->P<&'static u8>{loop{}};} struct P<T:'static>(T);", 0 },
+        .{ "fn f<'a,'b>(s:&'a u8,z:&'b u8){let g=||->&'a &'b u8{loop{}};}", 0 },
+        .{ "fn f<'a>(s:&'a u8){let g=||->P<&'a u8>{loop{}};} struct P<T:B>(T); trait B{} impl B for &'static u8{}", 0 },
+        .{ "fn f<'a>(s:&'a u8){let g=|x:P<&'a u8>|{};} struct P<T:B>(T); trait B{} impl B for &'static u8{}", 0 },
+        .{ "fn f<'a>(s:&'a u8){let g=|x:P<&'a u8>|{};} struct P<T:'static>(T);", 1 },
+    });
+}
+
+test "rust.flow a type argument that only a bound names is well formed" {
+    try sources(false, [_]struct { []const u8, u16 }{
+        .{ "fn f<'a,'b>(x:&'a u8,k:fn(&u8)->&&'b u8)->M<&'a u8,fn(&u8)->&&'b u8>{mp(x,k)} struct M<A,F>(A,F); fn mp<A,B,F:FnMut(A)->B>(a:A,f:F)->M<A,F>{loop{}}", 1 },
+        .{ "fn f<'a,'b:'a>(x:&'a u8,k:fn(&u8)->&&'b u8)->M<&'a u8,fn(&u8)->&&'b u8>{mp(x,k)} struct M<A,F>(A,F); fn mp<A,B,F:FnMut(A)->B>(a:A,f:F)->M<A,F>{loop{}}", 0 },
+        // What a bound says goes in is equal to what the function takes; a call passes a subtype.
+        .{ "fn f<'a>(x:&'a u8){let c=|y:&'a u8|{}; st(c)} fn st<F:Fn(&'static u8)>(f:F){}", 1 },
+        .{ "fn f<'a>(k:fn(&'a u8)){st(k)} fn st<F:Fn(&'static u8)>(f:F){}", 0 },
+        .{ "fn f<'a,F:Fn(&'a u8)>(k:F){st(|y|k(y))} fn st<F:Fn(&'static u8)>(f:F){}", 0 },
+        // `A` is free to be shorter where nothing names it.
+        .{ "fn f<'a,'b>(x:&'a u8,k:fn(&u8)->&&'b u8){mp(x,k);} struct M<A,F>(A,F); fn mp<A,B,F:FnMut(A)->B>(a:A,f:F)->M<A,F>{loop{}}", 0 },
+        .{ "fn f<'a,I>(x:&'a u8,k:fn(&u8)->&I)->M<&'a u8,fn(&u8)->&I>{mp(x,k)} struct M<A,F>(A,F); fn mp<A,B,F:FnMut(A)->B>(a:A,f:F)->M<A,F>{loop{}}", 1 },
+        .{ "fn f<'a,I:'a>(x:&'a u8,k:fn(&u8)->&I)->M<&'a u8,fn(&u8)->&I>{mp(x,k)} struct M<A,F>(A,F); fn mp<A,B,F:FnMut(A)->B>(a:A,f:F)->M<A,F>{loop{}}", 0 },
     });
     // A gap is enough: blaze cannot yet say why.
     try sources(false, [_]struct { enum { refused }, []const u8, u16 }{
