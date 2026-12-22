@@ -39,6 +39,8 @@ pub const Tokens = struct {
         joint: bool = false,
         /// Invisible group required during matching but transparent in parsed output.
         forward_only: bool = false,
+        /// A `$crate`. A matcher does not take a written `crate` for it.
+        dollar: bool = false,
     };
 
     pub fn context(self: *const Tokens, token: u32) ids.Context {

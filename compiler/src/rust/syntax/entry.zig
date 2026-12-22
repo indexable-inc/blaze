@@ -26,6 +26,8 @@ pub const Entry = enum {
     expr,
     /// Before edition 2024, `$e:expr` refuses `_` and const blocks.
     expr_2021,
+    /// An arm's expression and, unless it ends with a block, nothing but a comma or the end after it.
+    arm_expr,
     ty,
     pat,
     pat_no_top_alt,
