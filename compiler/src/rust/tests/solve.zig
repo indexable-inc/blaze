@@ -597,6 +597,8 @@ test "rust.body inference learns from every goal that has one answer" {
         // The bound on what a reference points at types the closure behind it.
         "fn f<I:Iterator<Item=Bytes>>(i:I){each(i,&mut |x| {x.map(|y| y);})}",
         "fn f(){own().map(|x| x.map(|y| y));} fn own()->impl Iterator<Item=Bytes>{blank::<Own<Bytes>>()}",
+        // The type written on a closure's parameter says what the items are.
+        "fn f(){hunt(blank::<Own<_>>(),|x:&Flow<u8,u8>| {}).stop();} fn hunt<I:Iterator,F:for<'a> FnMut<(&'a I::Item,),Output=()>>(i:I,f:F)->I::Item{loop{}}",
         // A cast to a pointer fixes what its operand leaves open.
         "fn f()->*const [u8]{&[] as *const [u8]}",
         // The type holds itself behind an alias.

@@ -283,6 +283,10 @@ pub fn infer(c: anytype, e: E, x: *const h.Closure, hint: ?T) anyerror!T {
     var outside = false;
     for (x.params, 0..) |p, i| {
         const said: ?Said = if (p.ty.unwrap()) |node| try annotation(c, node, .{ .pat = p.pat }, late, &next) else null;
+        // `find(|g: &&mut (K, u8)| ..)` says what the items are. A failure is reported where the closure is passed.
+        if (said) |w| if (expected.len != 0) {
+            _ = try @import("../../types/relate.zig").eq(&c.table, w.value, expected[i].term());
+        };
         const v = if (said) |w| w.value else if (expected.len != 0) expected[i].term() else try c.fresh(.general);
         args[i] = .of(.ty, v);
         quantified[i] = if (said) |w| blk: {
