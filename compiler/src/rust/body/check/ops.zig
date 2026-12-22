@@ -74,9 +74,22 @@ pub fn join(c: anytype, e: E, a: T, b: T) !T {
     return try @import("../../types/relate.zig").lub(&c.table, c.q, left, right) orelse c.fault(e, .mismatched_types, b, a);
 }
 
+// A coercion depends on both outer types. Comparing with a variable would
+// choose it, although a waiting goal can already say what it is.
+fn settle(c: anytype, term: T) !T {
+    const t = c.table.shallow(term);
+    const inner = switch (c.ts.get(t)) {
+        inline .ref, .ptr => |r| c.table.shallow(r.ty),
+        else => t,
+    };
+    if (c.pending.items.len == 0 or c.ts.tag(inner) != .infer) return t;
+    if (c.ts.get(inner).infer.kind == .general) try @import("calls.zig").solve(c, false);
+    return c.table.shallow(t);
+}
+
 pub fn coerce(c: anytype, e: E, from: T, to: T) anyerror!T {
-    const a = c.table.shallow(from);
-    const b = c.table.shallow(to);
+    const a = try settle(c, from);
+    const b = try settle(c, to);
     if (a == ty.Term.never and a != b) {
         if (c.ts.tag(b) == .infer) try c.diverging.append(c.a, b);
         try c.adjust(e, .never_to_any, b);
@@ -232,8 +245,9 @@ pub fn infer(c: anytype, e: E, expected: ?T) anyerror!T {
             const assign = tag == .assign_op;
             if (assign) try place(c, x.lhs);
             const logical = x.op == .and_ or x.op == .or_;
-            const left = try c.expr(x.lhs, if (logical) .bool else null);
-            const right = try c.expr(x.rhs, if (logical) .bool else null);
+            const first = try c.expr(x.lhs, if (logical) .bool else null);
+            const right = try settle(c, try c.expr(x.rhs, if (logical) .bool else null));
+            const left = try settle(c, first);
             if ((c.ts.tag(left) != .prim and c.ts.tag(left) != .infer) or (c.ts.tag(right) != .prim and c.ts.tag(right) != .infer)) return operator.binary(c, e, x, left, right, assign);
             if (x.op != .shl and x.op != .shr and !try eq(&c.table, left, right)) return c.fault(e, .mismatched_types, right, left);
             return if (assign) .unit else if (comparison(x.op)) .bool else left;
