@@ -247,6 +247,16 @@ test "rust.body expanded functions use item signatures" {
             \\struct Buffer([u32;4]);
             \\impl Project for Buffer { type View=[u32;4]; fn deref(&self)->&[u32;4] {&self.0} }
             \\fn indexed(x:&Buffer)->u32 {x[0]}
+            \\trait Sequence { type Part; fn parts(&self)->&[Self::Part]; }
+            \\impl<T,const N:usize> Sequence for [T;N] {
+            \\    type Part=T;
+            \\    fn parts(&self)->&[Self::Part] { self }
+            \\}
+            \\trait Count { fn count(self)->usize; }
+            \\struct Wrapped<I> { iter:I }
+            \\impl<I:Count> Count for Wrapped<I> {
+            \\    fn count(self)->usize { self.iter.count() }
+            \\}
             \\trait Assoc { type X; }
             \\fn normalize<T:Assoc<X=u8>>(x:T::X)->u8 { x }
             \\struct Cell<T>(T);
@@ -296,7 +306,7 @@ test "rust.body expanded functions use item signatures" {
     try q.buildIndex();
     var checked: usize = 0;
     for (db.definitions) |d| {
-        if (q.kind(d) != .fn_) continue;
+        if (q.kind(d) != .fn_ and !(q.kind(d) == .assoc_fn and q.kind(q.parent(d).?) == .impl)) continue;
         errdefer {
             std.debug.print("body {s}\n", .{q.text(q.name(d))});
             for (q.faults.items) |f| std.debug.print("{s}\n", .{f.reason});
@@ -322,5 +332,5 @@ test "rust.body expanded functions use item signatures" {
         try std.testing.expectEqual(0, result.faults.len);
         checked += 1;
     }
-    try std.testing.expectEqual(23, checked);
+    try std.testing.expectEqual(31, checked);
 }
