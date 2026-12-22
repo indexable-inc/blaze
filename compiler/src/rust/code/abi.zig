@@ -17,6 +17,7 @@ const arrays = @import("arrays.zig");
 const places = @import("places.zig");
 const values = @import("values.zig");
 const floats = @import("floats.zig");
+const soft = @import("soft.zig");
 const Integer = lower.Integer;
 
 pub const Instance = struct {
@@ -62,6 +63,7 @@ pub const Options = struct {
     records: ?*const records_api.Table = null,
     instances: ?*const Instances = null,
     c_abi: ?@import("../ids.zig").Symbol = null,
+    routines: ?*const soft.Routines = null,
     intrinsics: ?*const @import("intrinsics.zig").Table = null,
     variadic_definition: bool = false,
     /// The body itself is `Instance.location`.
@@ -85,6 +87,7 @@ pub fn words(ts: ty.Types, t: ty.Ty, c: bool, records: ?*const records_api.Table
             if (rec.emptyRecord()) return error.GapCEmptyRecord;
             if (rec.enumeration != null) return error.GapCEnum;
             if (!rec.c) return error.GapCRepresentation;
+            for (rec.fields) |field| if (soft.within(ts, records, field)) return error.GapCAggregate;
             if (class == .memory) return if (rec.info.size <= 16 or !records_api.wordsOnly(ts, rec)) error.GapCAggregate else 1;
             return if (rec.fields.len == 1 or rec.compact()) 1 else 2;
         },
@@ -133,8 +136,11 @@ pub const Registers = struct {
     }
     fn floats(r: Registers) u8 {
         var n: u8 = 0;
-        for (r.types[0..r.len]) |t| n += @intFromBool(t.isFloat());
+        for (r.types[0..r.len]) |t| n += @intFromBool(t.isFloat() or t == .quad_lo);
         return n;
+    }
+    fn quad(r: Registers) bool {
+        return r.len == 2 and r.types[0] == .quad_lo;
     }
 };
 
@@ -157,7 +163,10 @@ pub const Passed = union(enum) {
 
 fn registers(row: *const convention.Convention, ts: ty.Types, records: ?*const records_api.Table, t: ty.Ty) !Registers {
     if (floats.kind(t)) |f| return .one(f);
-    if (lower.wide(t)) return .{ .len = if (row.wide == .pointer) 0 else 2 };
+    // All of the vector register's low half, with the rest clear.
+    if (t == ty.Ty.prim(.f16)) return .one(.f32);
+    if (t == ty.Ty.prim(.f128)) return .{ .len = if (row.quad == .pointer) 0 else 2, .types = .{ .quad_lo, .quad_hi } };
+    if (lower.wideInteger(t)) return .{ .len = if (row.wide == .pointer) 0 else 2 };
     if (!records_api.nominal(ts, t)) return .one(.u64);
     if (try values.classify(ts, records, t) == .memory) return .{ .len = 0 };
     const rec = try records_api.lookup(records, t);
@@ -190,7 +199,7 @@ pub const Cursor = struct {
     fn take(cur: *Cursor, r: Registers) bool {
         const row = convention.of(cur.target);
         const fp: u8 = if (row.positional) 0 else r.floats();
-        const gp: u8 = @intCast(r.count() - fp);
+        const gp: u8 = if (r.quad()) 0 else @intCast(r.count() - fp);
         if (cur.gp + gp <= row.gp.len and cur.fp + fp <= row.fp.len) {
             cur.gp += gp;
             cur.fp += fp;
@@ -220,7 +229,7 @@ pub const Cursor = struct {
         var regs = try registers(row, ts, records, t);
         if (regs.len == 0 and (row.large == .pointer or lower.wide(t)))
             return .{ .pointer = if (cur.take(.one(.u64))) null else try cur.push(8, 8) };
-        regs.pad = lower.wide(t) and row.wide == .even_pair and cur.gp % 2 != 0;
+        regs.pad = lower.wideInteger(t) and row.wide == .even_pair and cur.gp % 2 != 0;
         if (regs.len != 0 and cur.take(regs)) return .{ .registers = regs };
         if (lower.wide(t)) return .{ .stack = try cur.push(16, 16) };
         if (records_api.nominal(ts, t)) {
@@ -274,7 +283,7 @@ pub const Plan = struct {
         const row = convention.of(target);
         var start: Cursor = .{ .target = target };
         // A 128-bit integer result has a register rule of its own, which the code generator reads.
-        const regs: Registers = if (result == 0 or lower.wide(output)) .{ .len = result } else try registers(row, ts, opts.records, output);
+        const regs: Registers = if (result == 0 or lower.wideInteger(output)) .{ .len = result } else try registers(row, ts, opts.records, output);
         if (result != 0 and regs.len == 0) {
             plan.indirect = memory;
             plan.indirect_pair = !memory;
@@ -292,7 +301,7 @@ pub const Plan = struct {
         } else if (regs.len == 2) {
             const left = regs.types[0].isFloat();
             const right = regs.types[1].isFloat();
-            plan.output = if (left and right) .pair_ff else if (left) .pair_fi else if (right) .pair_if else .pair64;
+            plan.output = if (regs.quad()) .pair_quad else if (left and right) .pair_ff else if (left) .pair_fi else if (right) .pair_if else .pair64;
             plan.result = 2;
             plan.params[0] = .ptr;
             plan.count = 1;

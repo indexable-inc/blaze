@@ -134,6 +134,8 @@ pub fn format(c: anytype, x: *const h.Format) anyerror!T {
 
 pub fn offset(c: anytype, e: h.Expr, x: @FieldType(h.Node, "offset_of")) anyerror!T {
     var value = try c.written(x.ty, .{ .expr = e });
+    var root = c.b.owner;
+    while (c.q.parent(root)) |up| root = up;
     for (c.b.list(x.fields)) |name| {
         switch (c.ts.get(value)) {
             .adt => |a| {
@@ -150,40 +152,11 @@ pub fn offset(c: anytype, e: h.Expr, x: @FieldType(h.Node, "offset_of")) anyerro
             },
             else => return error.OffsetOfBase,
         }
+        // A slice's alignment is known, so its place is too.
+        const slice = c.ts.tag(value) == .slice or value == T.prim(.str);
+        if (slice and @import("../../items/data.zig").hasFeature(c.q, root, "offset_of_slice")) continue;
+        const tr = c.q.lang(.sized) orelse continue;
+        try c.pending.append(c.a, .{ .at = e, .pred = try c.ts.make(.{ .is_trait = .{ .regions = 0, .trait = tr, .args = try c.ts.list(&.{.of(.ty, value)}), .polarity = .positive, .constness = .not } }) });
     }
     return .usize;
-}
-
-// Item projection search reads where-clause indices from the owner's
-// declaration. They cannot index an expansion buffer, even for a nested
-// generic argument. Explicit qualifications do not search those clauses.
-pub fn checkBuffer(c: anytype, place: @import("../../names/defs.zig").Place, depth: u16) anyerror!void {
-    if (depth >= 256) return error.BodyTypeDepth;
-    const tree = @import("../../syntax/tree.zig");
-    const tr = &c.q.src(c.b.owner, place).tree;
-    const expanded = place.buffer != c.q.row(c.b.owner).place.buffer;
-    switch (tr.get(place.node)) {
-        .ty_macro => {
-            const out = c.q.db.crates[c.b.owner.crate].output(place) orelse return error.UnexpandedBodyType;
-            try checkBuffer(c, out, depth + 1);
-        },
-        inline .bound_use, .bound_trait, .path, .segment, .angle_args, .paren_args, .assoc_eq, .assoc_bound, .ty_path, .ty_ref, .ty_ptr, .ty_slice, .ty_array, .ty_tuple, .ty_union, .ty_via, .ty_paren, .ty_impl, .ty_dyn, .ty_fn, .param => |x, tag| {
-            if (tag == .path and expanded) {
-                if (x.qself != .none) {
-                    if (x.trait_len == 0 or x.segments.len != x.trait_len + 1) return error.ExpandedAssociatedType;
-                } else {
-                    const part = c.q.db.crates[c.b.owner.crate].path(place) orelse return error.UnresolvedExpandedType;
-                    if (part.unresolved != 0) return error.ExpandedAssociatedType;
-                }
-            }
-            inline for (comptime std.meta.fieldNames(@TypeOf(x))) |field| {
-                const child = @field(x, field);
-                if (@TypeOf(child) == tree.List) {
-                    for (tr.list(child)) |n| try checkBuffer(c, .{ .buffer = place.buffer, .node = n }, depth + 1);
-                }
-                if (@TypeOf(child) == tree.Index and child != .none) try checkBuffer(c, .{ .buffer = place.buffer, .node = child }, depth + 1);
-            }
-        },
-        else => {},
-    }
 }

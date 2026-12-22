@@ -16,7 +16,7 @@ pub const atomic = @import("atomic.zig");
 const vectors = @import("vectors.zig");
 pub const transfer = @import("transfer.zig");
 const measure = @import("measure.zig");
-pub const Op = enum { va_arg, widen_add_pairs, byte_sign_mask, rotate_left, rotate_right, caller_location, pointer_distance, volatile_load, volatile_store, unaligned_volatile_load, unaligned_volatile_store, value_size, value_alignment };
+pub const Op = enum { va_arg, widen_add_pairs, byte_sign_mask, rotate_left, rotate_right, caller_location, pointer_distance, raw_equal, volatile_load, volatile_store, unaligned_volatile_load, unaligned_volatile_store, value_size, value_alignment };
 pub const Binding = union(enum) { simple: Op, atomic: atomic.Spec, vector: vectors.Op, transfer: transfer.Spec };
 pub const Table = struct {
     entries: IdMap(Ty, Binding) = .empty,
@@ -120,6 +120,12 @@ pub fn emit(c: *C, binding: Binding, dest: Slot, args: []const g.Operand) !void 
                 break :blk if (signed) try b.asr(bytes, by) else try b.lsr(bytes, by);
             } else if (signed) try b.sdiv(bytes, try b.constU64(size)) else try b.udiv(bytes, try b.constU64(size)));
         },
+        .raw_equal => {
+            if (args.len != 2) return error.CallArity;
+            const elem = try compared(c.ts, c.records, dest.t, args.len, try c.operandType(args[0]), try c.operandType(args[1]));
+            const size = (try @import("values.zig").layoutOf(c.ts, c.records, elem)).size;
+            try dest.put(c, try @import("arrays.zig").equalBytes(c, try c.operand(args[0]), try c.operand(args[1]), size));
+        },
         .volatile_load, .volatile_store, .unaligned_volatile_load, .unaligned_volatile_store => {
             const values = @import("values.zig");
             if (args.len == 0) return error.CallArity;
@@ -153,6 +159,16 @@ fn counted(ts: @import("../types/ty.zig").Types, records: ?*const @import("recor
     return @import("arrays.zig").element(ts, records, x);
 }
 
+/// The type whose bytes two references compare.
+fn compared(ts: @import("../types/ty.zig").Types, records: ?*const @import("records.zig").Table, result: Ty, count: usize, x: Ty, y: Ty) !Ty {
+    if (count != 2) return error.CallArity;
+    if (ts.tag(x) != .ref or ts.tag(y) != .ref or result != Ty.bool) return error.PointerTypeMismatch;
+    const elem = ts.get(x).ref.ty;
+    // The two lifetimes can differ. The references cannot be to values of an unknown size.
+    if (elem != ts.get(y).ref.ty or @import("slices.zig").fat(ts, records, x)) return error.PointerTypeMismatch;
+    return elem;
+}
+
 fn loads(op: Op) bool {
     return op == .volatile_load or op == .unaligned_volatile_load;
 }
@@ -178,25 +194,43 @@ pub fn evaluate(f: *eval.Frame, binding: Binding, dest: eval.Slot, args: []const
             const x = try f.pointerOperand(args[0]);
             const y = try f.pointerOperand(args[1]);
             const size = (try f.shape(try counted(f.ts, f.table, dest.t, x.t, y.t))).size;
-            const p = try f.mem.readPointer(x.address, 8);
-            const q = try f.mem.readPointer(y.address, 8);
+            const p = try f.mem.readPointer(x.address, x.by(8));
+            const q = try f.mem.readPointer(y.address, y.by(8));
             if (p.id != q.id) return error.UnrelatedPointers;
             const bytes = @as(i128, p.offset) - q.offset;
             if (size == 0 or @rem(bytes, size) != 0 or (bytes < 0 and dest.t == Ty.prim(.usize))) return error.InvalidPointerDistance;
             const n: i64 = @intCast(@divExact(bytes, size));
             try f.write(dest, @as(u64, @bitCast(n)));
         },
+        .raw_equal => {
+            if (args.len != 2) return error.CallArity;
+            const x = try f.pointerOperand(args[0]);
+            const y = try f.pointerOperand(args[1]);
+            const info = try f.shape(try compared(f.ts, f.table, dest.t, args.len, x.t, y.t));
+            const p = try f.mem.readPointer(x.address, 8);
+            const q = try f.mem.readPointer(y.address, 8);
+            try f.charge(info.size);
+            var same = true;
+            var at: u64 = 0;
+            // No early end: a later byte without a value, or part of a pointer, is still an error.
+            while (at < info.size) {
+                const unit: u8 = @intCast(@min(16, info.size - at));
+                if (try f.mem.read(try f.mem.offset(p, @intCast(at)), unit, 1) != try f.mem.read(try f.mem.offset(q, @intCast(at)), unit, 1)) same = false;
+                at += unit;
+            }
+            try f.write(dest, @intFromBool(same));
+        },
         .volatile_load, .volatile_store, .unaligned_volatile_load, .unaligned_volatile_store => {
             if (args.len == 0) return error.CallArity;
             const x = try f.pointerOperand(args[0]);
             // An assignment checks the type of a stored value.
             const elem = try accessed(f.ts, f.table, op, dest.t, args.len, x.t, if (loads(op)) dest.t else null);
-            const at = try f.mem.readPointer(x.address, 8);
+            const at = try f.mem.readPointer(x.address, x.by(8));
             try f.consume(args[0], x);
             const info = try f.shape(elem);
             const alignment = if (op == .volatile_load or op == .volatile_store) info.alignment else 1;
             try f.charge(info.size);
-            if (loads(op)) return f.mem.copy(dest.address, at, info.size, alignment, false);
+            if (loads(op)) return f.mem.copy(dest.address, at, info.size, dest.by(alignment), false);
             const value: eval.Slot = .{ .address = try f.mem.alloc(f.a, info.size, info.alignment), .t = elem };
             try f.assign(value, .{ .use = args[1] });
             try f.mem.copy(at, value.address, info.size, alignment, false);
@@ -270,7 +304,7 @@ fn evalLanes(f: *eval.Frame, op: Op, dest: eval.Slot, args: []const g.Operand) !
     for (bytes[0..n], 0..) |*v, i| v.* = @intCast(try f.mem.read(try f.mem.offset(src.address, @intCast(i)), 1, 1));
     try f.consume(args[0], src);
     if (op == .widen_add_pairs) {
-        for (0..8) |i| try f.mem.write(try f.mem.offset(dest.address, @intCast(i * 2)), 2, 2, @as(u16, bytes[2 * i]) + bytes[2 * i + 1]);
+        for (0..8) |i| try f.mem.write(try f.mem.offset(dest.address, @intCast(i * 2)), 2, dest.by(2), @as(u16, bytes[2 * i]) + bytes[2 * i + 1]);
     } else {
         var result: u32 = 0;
         for (bytes, 0..) |byte, i| result |= @as(u32, byte >> 7) << @intCast(i);

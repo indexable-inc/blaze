@@ -1,6 +1,7 @@
 const std = @import("std");
 const Allocator = std.mem.Allocator;
 const ssa = @import("../ssa/mod.zig");
+const IrType = ssa.IrType;
 const l1 = @import("../../l1_frontier.zig");
 const Op = ssa.Op;
 const Function = ssa.Function;
@@ -276,6 +277,7 @@ pub fn validateFuncWithScratch(scratch: Allocator, func: *const Function, module
                     if (@as(usize, start) + argc > func.call_args.items.len) return error.OperandOutOfBounds;
                     const pair = ty.isPair();
                     if (pair and (argc == 0 or !func.pairSlot(func.call_args.items[start]))) return error.TypeMismatch;
+                    if (reachable and !quadsWhole(tys, func.call_args.items[start .. start + argc])) return error.TypeMismatch;
                     if (op == .call_indirect) {
                         if (argc > ssa.MAX_PARAMS) return error.CallArgCountMismatch;
                         try checkUse(&dom, def_block, ops, i, b_idx, callee);
@@ -338,6 +340,7 @@ pub fn validateModule(allocator: Allocator, module: *const Module) ValidateError
         if (entry.callee >= module.functions.items.len) return error.InvalidCallTarget;
         if (entry.rodata_offset % 4 != 0 or @as(usize, entry.rodata_offset) + 4 > module.rodata.items.len) return error.OperandOutOfBounds;
     }
+    for (module.data_pointers.items) |p| if (p.target == .function and p.target.function >= module.functions.items.len) return error.InvalidCallTarget;
     if (module.functions.items.len >= 12) {
         _ = try runBatch(null, allocator, module, null, 0, null, null, false);
         return;
@@ -348,4 +351,19 @@ pub fn validateModule(allocator: Allocator, module: *const Module) ValidateError
         defer slab.reset();
         try validateFuncWithScratch(slab.allocator(), f, module);
     }
+}
+
+/// The code generators put `quad_hi` in the register that `quad_lo` just took.
+fn quadsWhole(tys: []const IrType, args: []const ssa.ValueId) bool {
+    var open = false;
+    var floats: usize = 0;
+    var quads = false;
+    for (args) |v| {
+        const ty = tys[v];
+        if (open != (ty == .quad_hi)) return false;
+        open = ty == .quad_lo;
+        quads = quads or open;
+        floats += @intFromBool(open or ty.isFloat());
+    }
+    return !open and (!quads or floats <= 8);
 }

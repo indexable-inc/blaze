@@ -93,6 +93,8 @@ pub const Cache = struct {
     immutable: bool = false,
     hashes: std.StringHashMapUnmanaged(Digest) = .empty,
 
+    /// What expands the macro crates of a script, as part of their identity.
+    tools: S = "",
     batches: std.AutoHashMapUnmanaged(Digest, host.batch.Response) = .empty,
 
     pub fn hashed(self: *Cache, a: A, path: S, kind: enum { file, tree }) !Digest {
@@ -113,10 +115,10 @@ pub const Cache = struct {
         }
         if (self.runner.program) |program| {
             add(&h, "program");
-            if (program.rustc) |path| {
+            for ([_]?S{ program.rustc, program.library }) |grant| if (grant) |path| {
                 add(&h, path);
                 add(&h, &try self.hashed(a, path, .file));
-            }
+            };
         }
         add(&h, source);
         add(&h, &try self.hashed(a, source, .tree));
@@ -253,7 +255,7 @@ pub const Cache = struct {
         if (images.len != units.len) return error.InvalidHostImageCount;
         const Given = struct {
             images: []const ?Image,
-            pub fn image(given: @This(), _: []const Unit, index: usize, _: Digest, _: []const ?host.Output) !?Image {
+            pub fn image(given: @This(), _: []const Unit, index: usize, _: []const Digest, _: []const ?host.Output) !?Image {
                 return given.images[index] orelse error.MissingBuildScriptImage;
             }
             pub fn refused(_: @This(), _: usize, err: anyerror) !void {
@@ -267,7 +269,7 @@ pub const Cache = struct {
     }
 
     /// Like execute, for a supply that can only name a script's image once its
-    /// key is known. `supply.refused` decides whether a failed script ends the
+    /// key is known. It gets the keys up to and including the script's. `supply.refused` decides whether a failed script ends the
     /// run. When it returns, that script and everything that needs its output
     /// stay null.
     pub fn collect(self: *Cache, a: A, compiler: Digest, units: []const Unit, targets: []const bool, supply: anytype) ![]const ?host.Output {
@@ -296,7 +298,7 @@ pub const Cache = struct {
             for (unit.metadata_sources) |src| {
                 if (outputs[src.script] == null) break;
             } else {
-                const result = self.supplied(a, units, index, ids[index], outputs, metadata, supply) catch |err| {
+                const result = self.supplied(a, units, index, ids[0 .. index + 1], outputs, metadata, supply) catch |err| {
                     if (err == error.OutOfMemory) return error.OutOfMemory;
                     try supply.refused(index, err);
                     continue;
@@ -308,10 +310,10 @@ pub const Cache = struct {
         return outputs;
     }
 
-    fn supplied(self: *Cache, a: A, units: []const Unit, index: usize, id: Digest, outputs: []const ?host.Output, metadata: []const ?[]const Env, supply: anytype) !?host.Output {
+    fn supplied(self: *Cache, a: A, units: []const Unit, index: usize, keys: []const Digest, outputs: []const ?host.Output, metadata: []const ?[]const Env, supply: anytype) !?host.Output {
         const unit = units[index];
-        const image = try supply.image(units, index, id, outputs) orelse return null;
-        if (!std.mem.eql(u8, &id, &image.module_id)) return error.StaleHostModule;
+        const image = try supply.image(units, index, keys, outputs) orelse return null;
+        if (!std.mem.eql(u8, &keys[index], &image.module_id)) return error.StaleHostModule;
         if (!std.mem.eql(u8, unit.package.dir, image.source)) return error.ManifestGrantMismatch;
         return try self.script(image, try @import("environment.zig").ofScript(a, unit, image.runtime, metadata[0..index]));
     }

@@ -9,46 +9,13 @@ const host = @import("../rust/host/mod.zig");
 const graph = @import("../rust/package/mod.zig");
 const session = @import("../rust/session.zig");
 const names = @import("names.zig");
+const files = @import("../project/files.zig");
 const now = @import("../accel/platform.zig").now;
 const Unit = graph.Unit;
 const Io = std.Io;
 const S = []const u8;
 const A = std.mem.Allocator;
 const path = std.fs.path;
-
-/// Reads outputs of earlier runs. It never compiles or executes.
-pub const Replay = struct {
-    store: host.images.Store,
-    cache: host.Cache,
-
-    pub fn open(a: A, io: Io, home: S) !?Replay {
-        const store = try host.images.Store.open(a, io, try path.join(a, &.{ home, "host" })) orelse return null;
-        return .{ .store = store, .cache = try store.cached(a, true) };
-    }
-
-    pub fn close(self: *Replay) void {
-        self.cache.store.?.close(self.store.io);
-    }
-
-    pub fn outputs(self: *Replay, a: A, plan: *session.Session.Plan, from: enum { library, corpus }) !void {
-        var store = self.store;
-        if (from == .corpus) store.library = try store.published(a);
-        const Supply = struct {
-            a: A,
-            store: host.images.Store,
-
-            pub fn image(s: @This(), units: []const Unit, index: usize, id: [32]u8, _: []const ?host.Output) !?host.Image {
-                if (!try names.hasFile(s.store.io, try s.store.program(s.a, id))) return null;
-                return try s.store.image(s.a, units, index, id);
-            }
-
-            pub fn refused(_: @This(), _: usize, err: anyerror) !void {
-                if (err != error.MissingHostTranscript) return err;
-            }
-        };
-        plan.scripts = try self.cache.collect(a, self.store.compiler, plan.units, plan.needed, Supply{ .a = a, .store = store });
-    }
-};
 
 /// `plans` counts packages; `last` is the latest one counted.
 const Refusal = struct { script: S, err: anyerror, detail: S, plans: usize = 0, last: ?usize = null };
@@ -76,24 +43,49 @@ const Live = struct {
     waits: bool = false,
     compiled: usize = 0,
 
-    pub fn image(l: *Live, units: []const Unit, index: usize, id: [32]u8, outputs: []const ?host.Output) !?host.Image {
-        if (l.refusals.getPtr(id)) |r| {
-            r.plans += @intFromBool(r.last != l.package);
-            r.last = l.package;
-            return null;
-        }
+    fn known(l: *Live, id: [32]u8) ?*Refusal {
+        const r = l.refusals.getPtr(id) orelse return null;
+        r.plans += @intFromBool(r.last != l.package);
+        r.last = l.package;
+        return r;
+    }
+
+    /// True when `id` was wanted before. Otherwise the caller prepares it.
+    fn want(l: *Live, id: [32]u8, name: S) !bool {
+        const entry = try l.wanted.getOrPut(l.keep, id);
+        if (entry.found_existing) {
+            entry.value_ptr.plans += @intFromBool(entry.value_ptr.last != l.package);
+            entry.value_ptr.last = l.package;
+        } else entry.value_ptr.* = .{ .script = name, .last = l.package };
+        return entry.found_existing;
+    }
+
+    pub fn image(l: *Live, units: []const Unit, index: usize, keys: []const [32]u8, outputs: []const ?host.Output) !?host.Image {
+        const id = keys[index];
+        if (l.known(id) != null) return null;
         l.units = units;
         l.id = id;
         l.out_dir = null;
         const result = try l.builder.image(l.a, units, index, id) orelse {
-            const entry = try l.wanted.getOrPut(l.keep, id);
-            if (entry.found_existing) {
-                entry.value_ptr.plans += @intFromBool(entry.value_ptr.last != l.package);
-                entry.value_ptr.last = l.package;
-            } else {
+            // The macros a script calls run before it compiles.
+            var ready = true;
+            for (units[index].dependencies) |dep| {
+                if (units[dep.unit].target.kind != .proc_macro) continue;
+                const macros = host.images.macroProgram(keys[dep.unit]);
+                if (l.known(macros)) |r| {
+                    l.builder.diagnostic = r.detail;
+                    return error.MacroCrateRefused;
+                }
+                if (try files.hasFile(l.io, try l.builder.store.program(l.a, macros))) continue;
+                ready = false;
+                const name = try std.fmt.allocPrint(l.keep, "the macros of {s}-{s}", .{ units[dep.unit].package.name, units[dep.unit].package.version });
+                if (try l.want(macros, name)) continue;
+                errdefer _ = l.wanted.swapRemove(macros);
+                try l.builder.prepareMacros(l.a, units, dep.unit, macros, outputs);
+            }
+            if (ready and !try l.want(id, try l.script(units[index]))) {
                 errdefer _ = l.wanted.swapRemove(id);
-                try l.builder.prepare(l.a, units, index, id, outputs);
-                entry.value_ptr.* = .{ .script = try l.script(units[index]), .last = l.package };
+                try l.builder.prepare(l.a, units, index, keys, outputs);
             }
             l.waits = true;
             return null;
@@ -209,7 +201,7 @@ pub fn run(gpa: A, io: Io, home: S, limit: usize, top: usize, w: *Io.Writer) !u8
     defer guard.close(io);
     const user = std.mem.span(@import("../store/os_fast.zig").getenv("HOME") orelse return error.MissingHome);
     const bin = try std.process.executableDirPathAlloc(io, keep);
-    const builder = try host.images.Builder.install(keep, io, store_dir, try path.join(keep, &.{ user, ".blaze", "bin", "blaze" }), try path.join(keep, &.{ bin, "blaze-host-worker" }), try path.join(keep, &.{ bin, "blaze-rustc" }));
+    const builder = try host.images.Builder.install(keep, io, store_dir, try path.join(keep, &.{ user, ".blaze", "bin", "blaze" }), try path.join(keep, &.{ bin, "blaze-host-worker" }), try path.join(keep, &.{ bin, "blaze-rustc" }), try path.join(keep, &.{ bin, "libblaze-macro-host.dylib" }));
     var cache = try builder.store.cached(keep, false);
     // The library and the unpacked crates never change under a finished path.
     cache.immutable = true;
@@ -218,7 +210,7 @@ pub fn run(gpa: A, io: Io, home: S, limit: usize, top: usize, w: *Io.Writer) !u8
     var failed: usize = 0;
     const base = try session.pinned(keep);
     {
-        const plan = try names.sysrootPlan(scratch.allocator(), io, base);
+        const plan = try @import("../project/library.zig").plan(scratch.allocator(), io, base);
         const outputs = while (true) {
             const round = try live.replay(scratch.allocator(), std.math.maxInt(usize), &plan);
             if (!round.waits) break round.outputs;

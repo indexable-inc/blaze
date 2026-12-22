@@ -161,6 +161,42 @@ pub fn transferBytes(c: *C, dest: V, unit: u8, bytes: V, source: Source, how: Ma
     b.switchToBlock(exit);
 }
 
+/// Whether `size` bytes at `x` and at `y` are the same.
+pub fn equalBytes(c: *C, x: V, y: V, size: u64) !V {
+    const b = c.b;
+    const word: u64 = 8;
+    if (size <= 8 * word) {
+        var differ = try b.constU64(0);
+        var at: u64 = 0;
+        while (at < size) {
+            const unit = @min(word, std.math.floorPowerOfTwo(u64, size - at));
+            differ = try b.bitOr(differ, try b.bitXor(try unitAt(c, x, try b.constU64(at), unit), try unitAt(c, y, try b.constU64(at), unit)));
+            at += unit;
+        }
+        return b.cmp(.cmp_eq, differ, try b.constU64(0));
+    }
+    // The last word overlaps the one before it when the size is no multiple of a word.
+    const last = try b.constU64(size - word);
+    const tail = try b.cmp(.cmp_eq, try unitAt(c, x, last, word), try unitAt(c, y, last, word));
+    const head = try b.createBlock();
+    const exit = try b.createBlock();
+    const var_id: u32 = @intCast(c.body.locals.len * lower.stride);
+    try b.writeVar(var_id, b.current_block, try b.constU64(0));
+    try b.jump(head);
+    b.switchToBlock(head);
+    const i = try b.readVar(var_id, head);
+    const same = try b.cmp(.cmp_eq, try unitAt(c, x, i, word), try unitAt(c, y, i, word));
+    const next = try b.add(i, try b.constU64(word));
+    try b.writeVar(var_id, head, next);
+    try b.branch(try b.bitAnd(same, try b.cmp(.cmp_ult, next, last)), head, exit);
+    b.switchToBlock(exit);
+    return b.bitAnd(same, tail);
+}
+
+fn unitAt(c: *C, base: V, offset: V, size: u64) !V {
+    return (places.Home{ .base = try c.b.add(base, offset), .size = @intCast(size) }).load(c.b);
+}
+
 test "rust.code array aggregate repeat indexed mutation and copy" {
     const native = @import("native_test.zig");
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
@@ -281,14 +317,14 @@ pub fn evalOffset(frame: *eval.Frame, dst: eval.Slot, lhs: g.Operand, rhs: g.Ope
     const elem = try element(frame.ts, frame.table, dst.t);
     const src = try frame.pointerOperand(lhs);
     if (src.t != dst.t) return error.PointerTypeMismatch;
-    const base = try frame.mem.readPointer(src.address, 8);
+    const base = try frame.mem.readPointer(src.address, src.by(8));
     try frame.consume(lhs, src);
     const index = try frame.operand(rhs);
     if (!counts(index.t)) return error.PointerTypeMismatch;
     const word: u64 = @truncate(index.bits);
     const n: i128 = if (index.t == ty.Ty.prim(.isize)) @as(i64, @bitCast(word)) else word;
     const delta = std.math.cast(i64, n * (try frame.shape(elem)).size) orelse return error.PointerOffsetOverflow;
-    try frame.mem.writePointer(dst.address, 8, try frame.mem.offset(base, delta));
+    try frame.mem.writePointer(dst.address, dst.by(8), try frame.mem.offset(base, delta));
 }
 
 fn copyType(ts: ty.Types, table: ?*const places.records_api.Table, from: ty.Ty, to: ty.Ty, count: ty.Ty) !ty.Ty {
@@ -308,10 +344,10 @@ pub fn copyNonoverlapping(c: *C, op: Copy) !void {
 }
 pub fn evalCopy(frame: *eval.Frame, op: Copy) !void {
     const src = try frame.pointerOperand(op.from);
-    const from = try frame.mem.readPointer(src.address, 8);
+    const from = try frame.mem.readPointer(src.address, src.by(8));
     try frame.consume(op.from, src);
     const dst = try frame.pointerOperand(op.to);
-    const to = try frame.mem.readPointer(dst.address, 8);
+    const to = try frame.mem.readPointer(dst.address, dst.by(8));
     try frame.consume(op.to, dst);
     const n = try frame.operand(op.count);
     const elem = try copyType(frame.ts, frame.table, src.t, dst.t, n.t);

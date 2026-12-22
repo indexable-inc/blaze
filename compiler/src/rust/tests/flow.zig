@@ -356,6 +356,7 @@ test "rust.flow callable parameters take one argument tuple" {
         .{ "fn f<F:FnOnce(i32)->i32>(g:F)->i32 {g(1)+g(2)}", 382 },
         .{ "fn f<F:FnMut()->i32>(mut g:F)->i32 {g()+g()}", 0 },
         .{ "fn f<F:FnMut()->i32>(g:F)->i32 {g()}", 596 },
+        .{ " fn f(mut v:V) {v[0].m()} struct V(Sv); struct Sv{n:i32} impl Sv{fn m(&mut self){self.n=1;}} #[lang=\"index\"] trait Ix<I>{type Output; fn index(&self,i:I)->&Self::Output;} #[lang=\"index_mut\"] trait Im<I>:Ix<I>{fn index_mut(&mut self,i:I)->&mut Self::Output;} impl Ix<usize> for V{type Output=Sv; fn index(&self,_:usize)->&Sv{&self.0}}", 596 },
         .{ "fn f<F:FnMut(i32,i32)->i32>(g:&mut F)->i32 {g(1,2)+g(3,4)}", 0 },
         .{ "fn f<F:Fn(i32)->i32>(g:&F)->i32 {g(g(1))}", 0 },
         .{ "fn f<T,U,F:FnOnce(T)->U>(x:T,g:F)->U {g(x)}", 0 },
@@ -367,6 +368,8 @@ test "rust.flow callable parameters take one argument tuple" {
         .{ "fn f<T:Q>(t:&mut T,x:i32) {t.put(&x)} trait Q{fn put(&mut self,x:&i32);}", 0 },
         .{ "fn f<F:Fn(&mut i32)>(g:F,mut x:i32)->i32 {g(&mut x); x=2; g(&mut x); x}", 0 },
         .{ "fn f(g:fn(&i32)) {h(g)} fn h<F:Fn(&i32)>(f:F){}", 0 },
+        .{ "fn f(p:fn(&i32)->i32)->fn(&'static i32)->i32{p}", 0 },
+        .{ "fn f(p:fn(&i32,&'static i32),x:i32){p(&x,&1)}", 0 },
     });
     try sources(false, [_]struct { enum { refused }, []const u8, u16 }{
         .{ .refused, "fn f()->&'static R {&R{a:1}} struct R{a:i32} impl D for R{fn release(&mut self){}}", 515 },
@@ -376,6 +379,8 @@ test "rust.flow callable parameters take one argument tuple" {
         .{ .refused, "fn f<'a,T:P<'a>>(mut t:T,x:i32) {t.put(&x)} trait P<'a>{fn put(&mut self,x:&'a i32);}", 597 },
         .{ .refused, "fn f<'a,T:Q<V=&'a i32>>(mut t:T,x:i32) {t.put(&x)} trait Q{type V; fn put(&mut self,x:Self::V);}", 597 },
         .{ .refused, "fn f(mut t:U,x:i32) {t.put(&x)} struct U; trait P<'a>{fn put(&mut self,x:&'a i32);} impl P<'static> for U{fn put(&mut self,x:&'static i32){}}", 597 },
+        .{ .refused, "fn f(p:fn(&'static i32)->i32)->fn(&i32)->i32{p}", 1 },
+        .{ .refused, "fn f(p:fn(&i32,&'static i32),x:i32){p(&1,&x)}", 597 },
         .{ .refused, "fn f<F:FnMut(&'static i32)>(mut g:F,x:i32) {g(&x)}", 597 },
         .{ .refused, "fn f<F:Fn(&mut i32,&i32)>(g:F,mut x:i32) {g(&mut x,&x)}", 502 },
     });
@@ -428,10 +433,12 @@ test "rust.flow loans through calls, aggregates and stores" {
         .{ "fn f<'a>(v:&'a i32){let x=W::<'a>::new(v,2); let y=W::<'_>::new(&3,2);} struct W<'a>{x:&'a i32} impl<'a> W<'a>{fn new<T>(x:&'a i32,y:T)->Self{W{x}}}", 0 },
         .{ "fn f(){let x=0; let y=&x as &i32; let z=Op::<&'static i32>::No; let w:Op<&i32>=Op::<&'static i32>::So(&5);} enum Op<T>{No,So(T)}", 0 },
         .{ "fn f<'a>(v:&'a i32)->i32{let c=||{let y=W::<'a>::new(v,2); *y.x}; c()} struct W<'a>{x:&'a i32} impl<'a> W<'a>{fn new<T>(x:&'a i32,y:T)->Self{Self{x}}}", 0 },
+        .{ "fn f(x:&mut [(i32,i32);2],i:usize)->i32 {let a=&mut x[i].1; *a=2; let [ref mut b,_]=*x; b.1=1; b.1}", 0 },
         .{ "fn f(x:&(dyn P+'static)) {x.put();} trait P{} impl dyn P{fn put(&self){}}", 0 },
     });
     try sources(false, [_]struct { enum { refused }, []const u8, u16 }{
         .{ .refused, "fn f(mut x:i32)->i32 {let v=wrap(&x); x=2; *v.x} struct V<'a>{x:&'a i32} fn wrap<'a>(x:&'a i32)->V<'a>{V{x}}", 506 },
+        .{ .refused, "fn f(x:&mut [(i32,i32);2],i:usize)->i32 {let a=&mut x[i].1; let [ref mut b,_]=*x; *a=2; b.1=1; b.1}", 499 },
         .{ .refused, "fn f(mut x:i32)->i32 {let u=U{b:&x}; x=2; unsafe{*u.b}} union U<'a>{a:u32,b:&'a i32}", 506 },
         .{ .refused, "fn f(e:E)->i32 {if let E::A(x)=e {x;} if let E::A(_)=e {1} else {0}} struct M; enum E{A(M),B(M)}", 382 },
         .{ .refused, "fn f(e:E) {if let E::A(x)=e {x;} e;} struct M; enum E{A(M),B(M)}", 382 },
@@ -683,6 +690,9 @@ test "rust.flow typed bodies including 4711 continue and 4498 impl outlives" {
         .{ "fn f(x:Own)->Own {let take=move || x; take()} struct Own(i32);", 0 },
         .{ "fn f()->O<&'static i32> {O::N::<&'static i32>} enum O<T>{N,Y(T)}", 0 },
         .{ "fn f(x:Own)->Own {let take=move || x; take(); take()} struct Own(i32);", 382 },
+        // The bound that a closure is written for fixes its kind, whatever its body does.
+        .{ "fn f(x:Own)->i32 {let g=only(move || get(&x)); g()+g()} fn only<F:FnOnce()->i32>(g:F)->F{g} fn get(o:&Own)->i32{o.0} struct Own(i32);", 382 },
+        .{ "fn f(x:Own)->i32 {let g=many(move || get(&x)); g()+g()} fn many<F:Fn()->i32>(g:F)->F{g} fn get(o:&Own)->i32{o.0} struct Own(i32);", 0 },
         .{ "fn f(t:(i32,i32))->i32 {let add=|x:i32| x+t.1; add(2)}", 0 },
         .{ "fn f(mut x:i32)->i32 {let mut inc=|| {x+=1;}; inc(); x}", 0 },
         .{ "fn f(mut x:i32)->i32 {let get=|| x; x=2; get()}", 506 },
@@ -798,7 +808,7 @@ fn loweredIn(edition: @import("../ids.zig").Edition, a: A, ts: ty.Types, symbols
     const terms = ts.items(ts.get(sig.sig).sig.tys);
     const output = try rust.types.fold.erase(ts, terms[terms.len - 1].term());
     var cache: flow.Cache = .{};
-    const out = flow.family(a, ts, &q, &cache, &h, &checked, output, edition, true, &children);
+    const out = flow.family(a, ts, &q, &cache, &h, &checked, output, edition, true, &children, .whole);
     return .{ .checked = checked, .children = children.items, .out = out };
 }
 

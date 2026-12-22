@@ -1,7 +1,6 @@
 const ids = @import("../../ids.zig");
 const ty = @import("../../types/ty.zig");
 const solver = @import("../../types/solve/root.zig");
-const T = ty.Term;
 const Def = ids.Def;
 
 test "rust.body method forwarding through fields" {
@@ -13,6 +12,7 @@ test "rust.body method forwarding through fields" {
     const pin = "struct M; struct P<X>(X); impl<X:?S> D for P<&X>{type T=X;} impl<X:?S> D for P<&mut X>{type T=X;} ";
     const glob = "struct M; mod m{pub trait B{fn b(&self){}} pub trait C{fn c(&self){}} impl B for super::M{} impl C for super::M{} pub mod p{pub use super::B as _; pub use super::C as _;}} ";
     const rhs = "struct M; trait E<R:?S=Self>{fn e(&self,r:&R);} impl E for M{fn e(&self,r:&M){}} impl E<u8> for M{fn e(&self,r:&u8){}} trait R<X>{fn r(&self)->&X;} impl R<M> for M{fn r(&self)->&M{self}} impl R<u8> for M{fn r(&self)->&u8{loop{}}} ";
+    const held = "mod m{pub struct W<X>{v:X} impl<X> super::D for W<X>{type T=X;}} struct Row{v:u8} ";
     const kind = "#[lang=\"discriminant_kind\"] trait K{type Q;} fn a<X>(x:&X)-><X as K>::Q{loop{}} ";
     const fixed = "const trait A{fn a(&self);} const trait B:[const] A{fn b(&self);} const fn always<T:const A>(_:&T){} ";
     const cow = "struct M; trait O{} impl O for str{} struct Cow<B:?S>(*const B); impl<B:?S+O> D for Cow<B>{type T=B;} trait F<X>{} impl F<&M> for Cow<str>{} impl F<&M> for Cow<u8>{} fn from<'a,B:?S>(m:&'a M)->Cow<B> where Cow<B>:F<&'a M>{loop{}} fn text(_:&str){} fn loose(_:&u8){} ";
@@ -39,6 +39,9 @@ test "rust.body method forwarding through fields" {
         .{ fixed ++ "const fn g<T:[const] B>(x:&T){always(x)}", .unsatisfied_bound },
         .{ fixed ++ "fn g<T:const B>(x:&T){always(x)}", null },
         .{ fixed ++ "fn g<T:B>(x:&T){x.a()}", null },
+        // A constant inside a constant still knows the function's bounds.
+        .{ fixed ++ "fn g<T:const B>(x:&T){const{const{const fn h<U:B>()->u8{0} h::<T>()}};}", null },
+        .{ fixed ++ "fn g<T>(x:&T){const{const{const fn h<U:B>()->u8{0} h::<T>()}};}", .unsatisfied_bound },
         .{ copied ++ "fn g(x:C<It<'_>>){other(x)}", .unsatisfied_bound },
         .{ special ++ "fn g(x:&u8)->u16{x.n()}", null },
         .{ special ++ "fn g(x:&u8)->u8{x.n()}", .mismatched_types },
@@ -109,6 +112,9 @@ test "rust.body method forwarding through fields" {
         .{ glob ++ "use m::B as _; fn g(x:&M){x.b();x.c()}", .no_method },
         .{ "struct M; fn g(x:&M){struct G{a:u8} impl G{fn n(&self)->u8{self.a}} let g=G{a:1};g.n();}", null },
         .{ "struct M; fn g(x:&M){mod q{pub struct G{a:u8}} let g=q::G{a:1};}", .private },
+        .{ held ++ "fn g(x:m::W<Row>)->u8{x.v}", null },
+        .{ held ++ "fn g(x:m::W<u8>)->u8{x.v}", .private },
+        .{ held ++ "fn g(x:m::W<Row>)->u8{x.w}", .no_field },
         .{ rhs ++ "fn g(x:&M,y:&M){<M as E>::e(x,y.r())}", null },
         .{ rhs ++ "fn g(x:&M,y:&u8){<M as E>::e(x,y)}", .mismatched_types },
         .{ rhs ++ "fn g(x:&M,y:&u8){E::e(x,y)}", null },

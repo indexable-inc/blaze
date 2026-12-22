@@ -16,6 +16,7 @@ const arrays = @import("arrays.zig");
 const places = @import("places.zig");
 const values = @import("values.zig");
 const floats = @import("floats.zig");
+const soft = @import("soft.zig");
 // The words of the widest value that lives in registers.
 pub const stride = 2;
 const V = ssa.ValueId;
@@ -25,7 +26,8 @@ pub const Integer = struct {
     bits: u8,
     signed: bool = false,
 
-    pub fn of(ts: ty.Types, t: ty.Ty) !Integer {
+    pub fn of(ts: ty.Types, whole: ty.Ty) !Integer {
+        const t = ts.bare(whole);
         if (ts.tag(t) != .prim) return error.GapNonScalar;
         const p = ts.get(t).prim;
         const signed = switch (p) {
@@ -33,7 +35,9 @@ pub const Integer = struct {
             .u8, .u16, .u32, .char, .u64, .usize => false,
             .i8, .i16, .i32, .i64, .isize => true,
             .u128, .i128 => return error.GapWideInteger,
-            .f16, .f32, .f64, .f128 => return error.GapFloat,
+            // The bits of a half travel as an integer. `soft` computes with them.
+            .f16 => false,
+            .f32, .f64, .f128 => return error.GapFloat,
             .str, .never => return error.GapNonInteger,
         };
         return .{ .bits = @intCast(layout.primitive(p).size * 8), .signed = signed };
@@ -80,7 +84,7 @@ pub fn lowerWith(a: std.mem.Allocator, ts: ty.Types, body: *const graph.Body, op
     const direct = if (!prologue and body.blocks.len == 1) try a.alloc(V, body.locals.len * stride) else null;
     defer if (direct) |d| a.free(d);
     if (direct) |d| @memset(d, ssa.NONE);
-    var c: Context = .{ .ts = ts, .body = body, .b = &b, .direct = direct, .checks = opts.checks, .block_base = @intFromBool(prologue), .pool = opts.pool, .vtables = opts.vtables, .records = opts.records, .instances = opts.instances };
+    var c: Context = .{ .ts = ts, .body = body, .b = &b, .direct = direct, .checks = opts.checks, .block_base = @intFromBool(prologue), .pool = opts.pool, .vtables = opts.vtables, .records = opts.records, .instances = opts.instances, .routines = opts.routines, .target = opts.target };
     defer c.scratch.deinit(a);
     defer if (c.homes) |homes| a.free(homes);
     try places.reserve(&c, a, opts.drops);
@@ -163,7 +167,11 @@ pub fn range(comptime T: type, items: []const T, r: graph.Range) ![]const T {
     return items[r.start..][0..r.len];
 }
 
+/// Two whole words that together are one value.
 pub fn wide(t: ty.Ty) bool {
+    return t == ty.Ty.prim(.f128) or wideInteger(t);
+}
+pub fn wideInteger(t: ty.Ty) bool {
     return t == ty.Ty.prim(.u128) or t == ty.Ty.prim(.i128);
 }
 const limbs = @import("wide.zig");
@@ -184,6 +192,8 @@ pub const Context = struct {
     scratch: std.ArrayList(V) = .empty,
     homes: ?[]places.Home = null,
     instances: ?*const calls.Instances = null,
+    routines: ?*const soft.Routines = null,
+    target: ?@import("abi.zig").Target = null,
     /// The hidden argument of a body that is `Instance.location`.
     location: V = ssa.NONE,
     /// The terminator of the block being lowered.
@@ -311,6 +321,7 @@ pub const Context = struct {
             }
             return error.GapUnitValue;
         }
+        if (try soft.assign(c, dest, r)) return;
         if (wide(dest.t)) {
             return dest.writePair(c, try limbs.value(c, r, dest.t == ty.Ty.prim(.i128)));
         }
@@ -346,7 +357,8 @@ pub const Context = struct {
             .ref, .raw_ref => return error.GapAddress,
             .thread_local => return error.GapThreadLocal,
             .discriminant => |src| try t.narrow(b, try enums.discriminant(c, src)),
-            inline .size_of, .align_of => |item, kind| blk: {
+            inline .size_of, .align_of => |whole, kind| blk: {
+                const item = c.ts.bare(whole);
                 const l: layout.Layout = if (item == ty.Ty.unit) .{} else switch (c.ts.get(item)) {
                     .prim => |prim| layout.primitive(prim),
                     .fn_def => .{},

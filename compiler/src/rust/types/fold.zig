@@ -54,6 +54,37 @@ pub fn eraseStatic(ts: Types, t: Term) Error!Term {
     return walk.run(t);
 }
 
+/// The lifetimes of binders that a normalization works under. A placeholder of `universe` stands for
+/// `levels[index]`; level 0 is the outermost binder in the term, and a binder around the term is below 0.
+pub const Held = struct {
+    pub const Level = struct { binder: i32, index: u32 };
+    universe: u32 = 0,
+    levels: std.ArrayList(Level) = .empty,
+
+    /// `t` stands under `binders` binders. What it names of them, and of binders further out, becomes a placeholder.
+    pub fn hold(self: *Held, ts: Types, t: Term, binders: u32) Error!Term {
+        var walk: Walk = .{ .ts = ts, .op = .{ .hold = .{ .held = self, .binders = binders } } };
+        return walk.run(t);
+    }
+
+    /// The inverse, for the whole term.
+    pub fn release(self: *const Held, ts: Types, t: Term) Error!Term {
+        if (self.levels.items.len == 0) return t;
+        var walk: Walk = .{ .ts = ts, .op = .{ .release = self } };
+        return walk.run(t);
+    }
+
+    fn placeholder(self: *Held, ts: Types, level: Level) Error!Term {
+        const i = for (self.levels.items, 0..) |l, i| {
+            if (std.meta.eql(l, level)) break i;
+        } else blk: {
+            try self.levels.append(ts.allocator(), level);
+            break :blk self.levels.items.len - 1;
+        };
+        return ts.make(.{ .re_placeholder = .{ .universe = self.universe, .index = @intCast(i) } });
+    }
+};
+
 /// Replace a free variable in all sorts without capturing escaping regions.
 pub fn replaceFree(ts: Types, t: Term, from: Term, to: Arg) Error!Term {
     const sort: ty.Sort = switch (ts.tag(from)) {
@@ -87,12 +118,15 @@ const Walk = struct {
         shift: u32,
         erase: enum { all, outer, free, known, static },
         replace: struct { from: Term, to: Term, facts: ty.Flags },
+        hold: struct { held: *Held, binders: u32 },
+        release: *const Held,
     },
 
     fn relevant(self: *Walk, f: ty.Flags) bool {
         return switch (self.op) {
             .subst => f.has_param,
-            .open, .shift => f.outer > self.depth,
+            .open, .shift, .hold => f.outer > self.depth,
+            .release => f.has_placeholder,
             .erase => f.has_region,
             .replace => |r| (f.has_infer and r.facts.has_infer) or
                 (f.has_param and r.facts.has_param) or
@@ -145,6 +179,17 @@ const Walk = struct {
                 else => {},
             },
             .replace => |r| if (t == r.from) return shift(self.ts, r.to, self.depth),
+            .hold => |h| if (kind == .re_bound) {
+                const b = kind.re_bound;
+                return h.held.placeholder(self.ts, .{
+                    .binder = @as(i32, @intCast(h.binders + self.depth)) - 1 - @as(i32, @intCast(b.depth)),
+                    .index = b.index,
+                });
+            },
+            .release => |held| if (kind == .re_placeholder and kind.re_placeholder.universe == held.universe) {
+                const level = held.levels.items[kind.re_placeholder.index];
+                return self.ts.make(.{ .re_bound = .{ .depth = @intCast(@as(i32, @intCast(self.depth)) - 1 - level.binder), .index = level.index } });
+            },
         }
         const enters: u32 = switch (kind) {
             .list, .prim => 0,

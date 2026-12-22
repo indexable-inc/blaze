@@ -48,7 +48,7 @@ test "rust.flow async context on initial poll and after pending" {
         const output = ts.items(ts.get(sig.sig).sig.tys)[0].term();
         var children: std.ArrayList(g.Body) = .empty;
         var cache: flow.Cache = .{};
-        const parent = try flow.family(a, ts, &q, &cache, &h, &t, output, .rust2024, true, &children);
+        const parent = try flow.family(a, ts, &q, &cache, &h, &t, output, .rust2024, true, &children, .whole);
         try std.testing.expect(parent == .body);
         try std.testing.expectEqual(0, parent.body.args);
         try std.testing.expectEqual(2, children.items.len);
@@ -101,7 +101,7 @@ test "rust.flow generator and async block own their captured inputs and machine 
     const t = try rust.body.check(a, ts, &q, &h, .rust2024);
     var children: std.ArrayList(g.Body) = .empty;
     var cache: flow.Cache = .{};
-    const parent = try flow.family(a, ts, &q, &cache, &h, &t, .unit, .rust2024, true, &children);
+    const parent = try flow.family(a, ts, &q, &cache, &h, &t, .unit, .rust2024, true, &children, .whole);
     try std.testing.expect(parent == .body);
     try std.testing.expectEqual(6, children.items.len);
     for (children.items, 0..) |child, i| {

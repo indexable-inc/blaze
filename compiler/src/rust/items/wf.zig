@@ -1,0 +1,374 @@
+//! Every type that an item names must be well formed under the item's own
+//! clauses: `S<T>` meets the bounds of `S`, an element is `Sized`, an impl has
+//! the supertraits, and an associated type has the bounds its trait declares.
+//! Lifetimes are erased here; `outlives.zig` decides those.
+const std = @import("std");
+const query = @import("../types/query.zig");
+const ty = @import("../types/ty.zig");
+const fold = @import("../types/fold.zig");
+const infer = @import("../types/infer.zig");
+const solve = @import("../types/solve/root.zig");
+const outlives = @import("../types/outlives.zig");
+const Def = @import("../ids.zig").Def;
+const propagate = @import("coherence.zig").propagate;
+const hasAttribute = @import("data.zig").hasAttribute;
+const hasFeature = @import("data.zig").hasFeature;
+const Term = ty.Term;
+
+pub fn check(q: anytype, d: Def) query.Error!void {
+    var arena = std.heap.ArenaAllocator.init(q.query_scratch orelse q.types.allocator());
+    defer arena.deinit();
+    var c: Checker(@TypeOf(q)) = .{ .q = q, .a = arena.allocator(), .owner = d, .at = d };
+    c.item() catch |err| return propagate(q, c.at, err);
+    if (c.refused) return error.Reported;
+}
+
+fn Checker(comptime Q: type) type {
+    return struct {
+        const Self = @This();
+        q: Q,
+        a: std.mem.Allocator,
+        owner: Def,
+        /// The definition that a fault names.
+        at: Def,
+        ts: ty.Types = undefined,
+        env: Term = .no_args,
+        refused: bool = false,
+        /// The impl that holds the item. It exists, whatever a more special one would say.
+        header: Term = .err,
+        within: Def = .none,
+        /// Whether a `[const]` bound asks for a const impl: only a const impl owes those.
+        conditional: bool = false,
+        seen: std.AutoHashMapUnmanaged(Term, void) = .empty,
+
+        fn item(c: *Self) !void {
+            const q = c.q;
+            const d = c.owner;
+            switch (q.kind(d)) {
+                .struct_, .union_, .enum_, .impl, .trait, .fn_, .assoc_fn, .const_, .assoc_const, .static, .opaque_type => {},
+                else => return,
+            }
+            var local: ty.Types.Local = undefined;
+            try local.init(c.a);
+            c.ts = .{ .global = q.types.global, .local = &local };
+            if (q.kind(d) == .impl) if ((try q.impl(d)).trait) |tr| {
+                // Nobody relies on what a negative impl names.
+                if (tr.polarity == .negative) return;
+            };
+            try c.enter(d);
+            for (try q.predicates(d)) |p| try c.predicate(p);
+            switch (q.kind(d)) {
+                .struct_, .union_, .enum_ => try c.fields(),
+                .impl => try c.implementation(),
+                .trait => try c.defaults(),
+                .fn_, .assoc_fn => try c.function(),
+                .opaque_type => for (try q.itemBounds(d)) |p| try c.predicate(p),
+                .const_, .assoc_const, .static => {
+                    const t = try fold.eraseFree(c.ts, try q.typeOf(d));
+                    try c.type_(t);
+                    // A trait may leave the value, and with it the size, to its impls.
+                    if (q.kind(d) != .assoc_const or q.node(d).item_const.value != .none) try c.require(.sized, t);
+                    if (q.node(d) == .item_static) if (!q.node(d).item_static.flags.is_mut and !hasAttribute(q, d, "thread_local")) try c.require(.sync, t);
+                },
+                else => unreachable,
+            }
+        }
+
+        /// What `d` may assume: its clauses, its parents' and, in a trait, `Self: Trait`.
+        fn enter(c: *Self, d: Def) !void {
+            var list: std.ArrayList(ty.Arg) = .empty;
+            var from = d;
+            for (0..64) |_| {
+                for (try c.q.predicates(from)) |p| if (!outlives.is(c.ts, p)) try list.append(c.a, .of(.ty, try fold.eraseFree(c.ts, p)));
+                if (c.q.kind(from) == .trait) try list.append(c.a, .of(.ty, try c.ts.make(.{ .is_trait = .{
+                    .regions = 0,
+                    .trait = from,
+                    .args = try fold.erase(c.ts, try c.q.identity(from)),
+                    .polarity = .positive,
+                    .constness = if ((try c.q.trait(from)).flags.const_) .maybe else .not,
+                } })));
+                from = c.q.parent(from) orelse break;
+                switch (c.q.kind(from)) {
+                    .trait, .fn_, .assoc_fn => {},
+                    .impl => if ((try c.q.impl(from)).trait) |tr| {
+                        c.within = from;
+                        c.header = try c.ts.make(.{ .is_trait = .{ .regions = 0, .trait = tr.def, .args = try fold.eraseFree(c.ts, tr.args), .polarity = .positive, .constness = .not } });
+                    },
+                    else => break,
+                }
+            } else return error.PredicateParentDepth;
+            c.env = try c.ts.list(list.items);
+            c.seen.clearRetainingCapacity();
+        }
+
+        fn fields(c: *Self) !void {
+            const adt = try c.q.adt(c.owner);
+            for (adt.variants) |variant| for (variant.fields, 0..) |f, i| {
+                c.at = f;
+                const t = try fold.eraseFree(c.ts, try c.q.typeOf(f));
+                try c.type_(t);
+                const last = adt.kind == .struct_ and i + 1 == variant.fields.len;
+                // Dropping a packed field moves it out first.
+                if (!last or (adt.repr.pack != null and try c.mayDrop(t))) try c.require(.sized, t);
+            };
+        }
+
+        /// An impl is in its trait's crate or in one whose type it names. While a
+        /// macro there has not run, that no impl exists is not known.
+        fn unexpanded(c: *Self, goal: Term) !bool {
+            var walk: struct {
+                c: *Self,
+                found: bool = false,
+                fn crate(w: *@This(), d: Def) void {
+                    const all = w.c.q.db.crates;
+                    if (comptime !@hasDecl(std.meta.Child(std.meta.Elem(@TypeOf(all))), "faults")) return;
+                    for (all[d.crate].faults()) |f| w.found = w.found or f.code == .gap;
+                }
+                pub fn visit(w: *@This(), t: Term) anyerror!Term {
+                    switch (w.c.ts.get(t)) {
+                        inline .adt, .alias, .foreign => |x| w.crate(x.def),
+                        inline .is_trait, .exists_trait => |x| w.crate(x.trait),
+                        else => {},
+                    }
+                    return fold.mapChildren(w.c.ts, t, w);
+                }
+            } = .{ .c = c };
+            _ = try walk.visit(goal);
+            return walk.found;
+        }
+
+        fn mayDrop(c: *Self, t: Term) !bool {
+            var table: infer.Table = .init(c.a, c.ts);
+            table.erased = true;
+            var solver = solve.Solver(Q).init(c.q, &table, try c.q.memory(), c.env);
+            return @import("../types/select.zig").needsDrop(&solver, t) catch |err| switch (err) {
+                error.NonConcreteDropType, error.UnnormalizedDropType, error.UnknownArrayLength => true,
+                else => err,
+            };
+        }
+
+        fn function(c: *Self) !void {
+            const s = try c.q.signature(c.owner);
+            const regions = try c.a.alloc(ty.Arg, s.regions);
+            @memset(regions, .of(.region, .re_erased));
+            const sig = c.ts.get(try fold.eraseFree(c.ts, try fold.open(c.ts, s.sig, try c.ts.list(regions)))).sig;
+            const tys = c.ts.items(sig.tys);
+            for (tys) |t| try c.type_(t.term());
+            const foreign = if (c.q.parent(c.owner)) |p| c.q.kind(p) == .foreign_mod else false;
+            const body = c.q.node(c.owner).item_fn.body != .none;
+            // Without a body nothing passes the values yet.
+            if (body and !hasFeature(c.q, c.root(), "unsized_fn_params")) for (tys[0 .. tys.len - 1]) |t| try c.require(.sized, t.term());
+            if (body or foreign) try c.require(.sized, tys[tys.len - 1].term());
+        }
+
+        fn root(c: *Self) Def {
+            var d = c.owner;
+            while (c.q.parent(d)) |up| d = up;
+            return d;
+        }
+
+        fn implementation(c: *Self) !void {
+            const q = c.q;
+            const imp = try q.impl(c.owner);
+            try c.type_(try fold.eraseFree(c.ts, imp.self));
+            const tr = imp.trait orelse return;
+            const args = try fold.eraseFree(c.ts, tr.args);
+            for (c.ts.items(args)) |x| try c.type_(x.term());
+            c.conditional = tr.constness != .not;
+            for (try q.predicates(tr.def)) |p| try c.declared(p, args);
+            c.conditional = false;
+            // `trait T where Self: U` is a supertrait too, and `predicates` has it already.
+            for ((try q.trait(tr.def)).items) |decl| {
+                if (q.kind(decl) != .assoc_type) continue;
+                const own = imp.provides(q, decl) orelse continue;
+                const count = (try q.generics(decl)).own.len;
+                if (count != (try q.generics(own)).own.len) continue;
+                try c.enter(own);
+                c.at = own;
+                const identity = c.ts.items(try fold.eraseFree(c.ts, try q.identity(own)));
+                const all = try solve.concat(c.ts, c.ts.items(args), identity[identity.len - count ..]);
+                try c.associated(decl, all, try fold.eraseFree(c.ts, try q.typeOf(own)));
+            }
+        }
+
+        fn defaults(c: *Self) !void {
+            for (try c.q.superPredicates(c.owner)) |p| try c.predicate(p);
+            for ((try c.q.trait(c.owner)).items) |decl| {
+                if (c.q.kind(decl) != .assoc_type) continue;
+                try c.enter(decl);
+                c.at = decl;
+                for (try c.q.predicates(decl)) |p| try c.predicate(p);
+                for (try c.q.itemBounds(decl)) |p| try c.predicate(p);
+                if (c.q.node(decl).item_type.ty == .none) continue;
+                try c.associated(decl, try fold.erase(c.ts, try c.q.identity(decl)), try fold.eraseFree(c.ts, try c.q.typeOf(decl)));
+            }
+        }
+
+        /// `value` stands for `decl<args>`, so it needs what the trait promises about it.
+        fn associated(c: *Self, decl: Def, args: Term, value: Term) !void {
+            try c.type_(value);
+            var swap: Value = .{ .ts = c.ts, .from = try c.ts.make(.{ .alias = .{ .kind = .projection, .def = decl, .args = args } }), .to = value };
+            for (try c.q.itemBounds(decl)) |p| {
+                if (outlives.is(c.ts, p)) continue;
+                const need = try fold.eraseFree(c.ts, try fold.subst(c.ts, p, args));
+                try c.prove(try swap.visit(need));
+            }
+        }
+        const Value = struct {
+            ts: ty.Types,
+            from: Term,
+            to: Term,
+            depth: u32 = 0,
+            pub fn visit(w: *Value, t: Term) fold.Error!Term {
+                if (t == w.from) return w.to;
+                if (!w.ts.flags(t).has_alias) return t;
+                if (w.depth == 128) return error.FoldOverflow;
+                w.depth += 1;
+                defer w.depth -= 1;
+                return fold.mapChildren(w.ts, t, w);
+            }
+        };
+
+        /// Inside an impl its own associated types are the ones it writes, however
+        /// many more special impls could replace them elsewhere.
+        const Own = struct {
+            c: *Self,
+            solver: *solve.Solver(Q),
+            depth: u32 = 0,
+            pub fn visit(w: *Own, t: Term) anyerror!Term {
+                const c = w.c;
+                if (!c.ts.flags(t).has_alias) return t;
+                if (w.depth == 128) return error.FoldOverflow;
+                w.depth += 1;
+                defer w.depth -= 1;
+                const k = c.ts.get(t);
+                const header = c.ts.get(c.header).is_trait;
+                if (k == .alias and k.alias.kind == .projection and k.alias.args == header.args and c.q.parent(k.alias.def) == header.trait) {
+                    const own = (try c.q.impl(c.within)).provides(c.q, k.alias.def);
+                    if (own) |d| {
+                        if (!c.q.node(d).item_type.flags.is_default) return fold.eraseFree(c.ts, try c.q.typeOf(d));
+                    } else if (w.solver.inherited(header.trait, header.args, c.within, k.alias.def) catch |err| if (err == error.AmbiguousImpl) null else return err) |from| {
+                        if (!c.q.node(from.def).item_type.flags.is_default) return fold.eraseFree(c.ts, try fold.subst(c.ts, try c.q.typeOf(from.def), from.args));
+                    }
+                }
+                return fold.mapChildren(c.ts, t, w);
+            }
+        };
+
+        /// A clause is assumed, but the types it names are not.
+        fn predicate(c: *Self, p: Term) !void {
+            const erased = try fold.eraseFree(c.ts, p);
+            switch (c.ts.get(erased)) {
+                inline .is_trait, .is_projection => |x, tag| {
+                    const items = c.ts.items(x.args);
+                    for (items) |arg| try c.type_(arg.term());
+                    const tr = if (tag == .is_trait) x.trait else c.q.parent(x.def) orelse return error.MissingProjectionParent;
+                    const n = (try c.q.generics(tr)).count();
+                    if (tag == .is_trait) if (c.q.kind(tr) == .trait_alias) return;
+                    const args = if (n == items.len) x.args else try c.ts.list(items[0..n]);
+                    for (try c.q.predicates(tr)) |need| try c.declared(need, args);
+                    if (tag == .is_projection) try c.type_(x.term.term());
+                },
+                .outlives_ty => |x| try c.type_(x.ty),
+                else => {},
+            }
+        }
+
+        fn type_(c: *Self, t: Term) anyerror!void {
+            _ = try c.visit(t);
+        }
+        pub fn visit(c: *Self, t: Term) anyerror!Term {
+            const k = c.ts.get(t);
+            switch (k) {
+                .prim, .param => return t,
+                else => {},
+            }
+            if ((try c.seen.getOrPut(c.a, t)).found_existing) return t;
+            switch (k) {
+                .adt => |x| for (try c.q.predicates(x.def)) |p| try c.declared(p, x.args),
+                inline .slice, .array => |x| try c.require(.sized, x.elem),
+                .tuple => |x| {
+                    const items = c.ts.items(x.elems);
+                    if (items.len > 1) for (items[0 .. items.len - 1]) |e| try c.require(.sized, e.term());
+                },
+                .alias => |x| {
+                    for (try c.q.predicates(x.def)) |p| try c.declared(p, x.args);
+                    // The new goal has a binder of its own, which would catch the lifetime.
+                    if (x.kind == .projection and c.ts.flags(x.args).outer == 0) {
+                        const tr = c.q.parent(x.def) orelse return error.MissingProjectionParent;
+                        const args = try c.ts.list(c.ts.items(x.args)[0..(try c.q.generics(tr)).count()]);
+                        try c.prove(try c.ts.make(.{ .is_trait = .{ .regions = 0, .trait = tr, .args = args, .polarity = .positive, .constness = .not } }));
+                    }
+                },
+                // A constant's own expression is checked as a body.
+                .ct_unevaluated => return t,
+                else => {},
+            }
+            return fold.mapChildren(c.ts, t, c);
+        }
+
+        fn declared(c: *Self, p: Term, args: Term) !void {
+            if (outlives.is(c.ts, p) or c.ts.tag(p) == .const_has_type) return;
+            try c.prove(try fold.eraseFree(c.ts, try fold.subst(c.ts, p, args)));
+        }
+        fn require(c: *Self, comptime lang: query.LangItem, t: Term) !void {
+            if (c.ts.flags(t).outer != 0) return;
+            const tr = c.q.lang(lang) orelse return;
+            try c.prove(try c.ts.make(.{ .is_trait = .{ .regions = 0, .trait = tr, .args = try c.ts.list(&.{.of(.ty, t)}), .polarity = .positive, .constness = .not } }));
+        }
+
+        fn prove(c: *Self, input: Term) !void {
+            var goal = input;
+            if (!c.conditional) switch (c.ts.get(goal)) {
+                .is_trait => |x| if (x.constness == .maybe) {
+                    var plain = x;
+                    plain.constness = .not;
+                    goal = try c.ts.make(.{ .is_trait = plain });
+                },
+                else => {},
+            };
+            const flags = c.ts.flags(goal);
+            // A lifetime bound further out is chosen by whoever uses the type.
+            if (flags.outer != 0 or flags.has_err) return;
+            if (goal == c.header) return;
+            // The commonest question: an array has a size whatever its length is.
+            if (c.ts.get(goal) == .is_trait and c.ts.get(goal).is_trait.trait == c.q.lang(.sized)) switch (c.ts.get(c.ts.items(c.ts.get(goal).is_trait.args)[0].term())) {
+                .prim => |p| if (p != .str) return,
+                .ref, .ptr, .array, .fn_ptr, .arbitrary_int => return,
+                else => {},
+            };
+            for (c.ts.items(c.env)) |fact| if (fact.term() == goal) return;
+            var table: infer.Table = .init(c.a, c.ts);
+            table.erased = true;
+            var solver = solve.Solver(Q).init(c.q, &table, try c.q.memory(), c.env);
+            // A bound compares its value as written, and an impl can write it another way.
+            var k = c.ts.get(goal);
+            if (k == .is_projection and k.is_projection.regions == 0) {
+                var value = k.is_projection.term.term();
+                if ((try solver.normalize(&value)).status == .yes) {
+                    k.is_projection.term = .of(k.is_projection.term.sort, value);
+                    goal = try c.ts.make(k);
+                }
+            }
+            var answer = try solver.prove(goal);
+            if (answer.status == .ambiguous and c.within != Def.none) {
+                var own: Own = .{ .c = c, .solver = &solver };
+                const settled = try own.visit(goal);
+                if (settled != goal) answer = try solver.prove(settled);
+            }
+            if (answer.status == .no and try c.unexpanded(answer.failed orelse goal)) return error.GapUnexpandedMacro;
+            const text = switch (answer.status) {
+                .yes => return,
+                .no => switch (c.ts.tag(goal)) {
+                    .is_projection => "E0271",
+                    else => "E0277",
+                },
+                .ambiguous => return error.GapWellFormedAmbiguous,
+                .overflow => "E0275",
+            };
+            c.refused = true;
+            const err = c.q.report(c.at, .wrong, text);
+            if (err != error.Reported) return err;
+        }
+    };
+}

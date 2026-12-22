@@ -49,7 +49,8 @@ fn buildBlaze(b: *std.Build) void {
     const try_ = b.addRunArtifact(dev);
     b.step("ladder", "Score the front end over a directory of crates").dependOn(&try_.step);
     const ladder = ladderTool(b, target, "blaze-ladder", .safe);
-    b.step("ladder-score", "Install the optimised, checked ladder that tools/round.sh runs").dependOn(&b.addInstallArtifact(ladder, .{}).step);
+    const score_step = b.step("ladder-score", "Install the optimised, checked ladder that tools/round.sh runs");
+    score_step.dependOn(&b.addInstallArtifact(ladder, .{}).step);
 
     // Run by path inside the build-script sandbox; see src/rust/host/README.md.
     // Checked, never .fast: a wrong answer here silently selects the wrong cfg.
@@ -64,10 +65,15 @@ fn buildBlaze(b: *std.Build) void {
         const worker = b.addExecutable(.{ .name = "blaze-host-worker", .root_module = b.createModule(.{ .target = target, .optimize = .fast, .link_libc = true }) });
         worker.root_module.addCSourceFile(.{ .file = b.path("src/rust/host/worker.c") });
         // --rung=run executes published crates under it.
-        dev_step.dependOn(&b.addInstallArtifact(worker, .{}).step);
+        for ([_]*std.Build.Step{ dev_step, score_step }) |step| step.dependOn(&b.addInstallArtifact(worker, .{}).step);
         try_.addPrefixedArtifactArg("--host-worker=", worker);
         const tools = b.step("host-scripts", "Install blaze-ladder-dev with the worker and probe it needs for --scripts");
         for ([_]*std.Build.Step.Compile{ dev, worker, probe }) |tool| tools.dependOn(&b.addInstallArtifact(tool, .{}).step);
+        // Beside the programs, where --scripts looks for all three.
+        const macros = b.addLibrary(.{ .name = "blaze-macro-host", .linkage = .dynamic, .root_module = b.createModule(.{ .root_source_file = b.path("src/macro_host_main.zig"), .target = target, .optimize = .safe, .link_libc = true }) });
+        const beside = b.addInstallArtifact(macros, .{ .dest_dir = .{ .override = .bin } });
+        tools.dependOn(&beside.step);
+        b.step("host-macros", "Install the library that macro programs open").dependOn(&beside.step);
     }
 
     try_.addPassthruArgs();

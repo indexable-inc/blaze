@@ -31,3 +31,24 @@ test "rust.code clone of tuples, closures and functions" {
     };
     try std.testing.expectEqual(0, failed);
 }
+
+test "rust.code closures as function pointers" {
+    const mono = @import("../../mono/mod.zig");
+    const prelude = mono.closure_fixture[0..comptime std.mem.indexOf(u8, mono.closure_fixture, "#[unsafe(no_mangle)]").?] ++ "#[lang=\"drop\"] trait Dispose {} ";
+    var failed: usize = 0;
+    for ([_][]const u8{
+        "fn f()->i32{let p:fn(i32)->i32=|x|x+1; p(36)}",
+        "fn f()->i32{let p:fn()->i32=||37; p()}",
+        // The same closure behind a safe and an unsafe pointer, and behind generic arguments.
+        "fn f()->i32{let c=|x:i32,y:i32|x-y; let p:fn(i32,i32)->i32=c; let q:unsafe fn(i32,i32)->i32=c; p(40,20)+unsafe{q(20,3)}}",
+        "fn pick<T>(b:bool)->fn(T,T)->T{if b {|x,_|x} else {|_,y|y}} fn f()->i32{pick::<i32>(true)(30,1)+(pick::<u8>(false)(1,7) as i32)}",
+        "struct Big(u64,u64,i32); fn f()->i32{let p:fn(Big,&Big)->Big=|a,b|Big(a.0,b.1,a.2+b.2); p(Big(1,2,30),&Big(3,4,7)).2}",
+        "fn add(n:i32)->i32{n+1} const P:fn(i32)->i32=add; const C:fn(i32)->i32=|x|x+2; fn f()->i32{P(4)+C(30)}",
+        // A captured field has the type that the body names, without the pointer's own lifetimes.
+        "fn id<'a>(x:&'a i32)->&'a i32{x} fn f()->i32{let g:for<'a> fn(&'a i32)->&'a i32=id; let x=37; let c=move||*g(&x); c()}",
+    }) |case| @import("../programs.zig").expectProgram(prelude, case, 37) catch |err| {
+        std.debug.print("case {t}: {s}\n", .{ err, case });
+        failed += 1;
+    };
+    try std.testing.expectEqual(0, failed);
+}

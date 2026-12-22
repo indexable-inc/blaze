@@ -102,7 +102,7 @@ pub fn prologue(allocator: Allocator, scratch: Allocator, code: *std.ArrayListUn
                     .src = .{ .tag = .spill, .val = frame_size + offset },
                 });
             },
-            .fp => {},
+            .fp, .high => {},
         }
     }
     if (mode == .native) try emitParallelMoves(allocator, code, func, mode, entry_moves.items);
@@ -116,6 +116,7 @@ pub fn prologue(allocator: Allocator, scratch: Allocator, code: *std.ArrayListUn
         switch (slots[index]) {
             .gp => continue,
             .fp => |r| try code.append(allocator, enc.precision(enc.fmovDToGpr(dst, r), ty == .f32)),
+            .high => |r| try code.append(allocator, enc.fmovHighToGpr(dst, r)),
             .stack => |offset| {
                 if (ty != .f32) continue;
                 try emit.emitLoadMem(allocator, code, .load32, dst, SP, frame_size + offset);

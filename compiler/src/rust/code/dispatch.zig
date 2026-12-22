@@ -48,6 +48,12 @@ pub fn checkReceiver(ts: ty.Types, t: ty.Ty, receiver: ty.Ty) !void {
     if (ptr.ty != t or ptr.mutability != .mut) return error.InvalidDropSignature;
 }
 
+/// The address of `item` as a value of a function pointer type.
+pub fn pointer(c: *lower.Context, item: ty.Ty) !ssa.ValueId {
+    const instance = (c.instances orelse return error.GapInstance).get(item) orelse return error.GapInstance;
+    return if (instance.symbol) |s| c.b.externAddr(s) else c.b.fnPtr(try instance.pointer());
+}
+
 pub const Functions = struct {
     by_type: IdMap(ty.Ty, memory.Pointer) = .empty,
     by_address: IdMap(u32, ty.Ty) = .empty,
@@ -67,14 +73,15 @@ pub const Functions = struct {
             },
         };
         if (frame.ts.tag(item) != .fn_def or frame.ts.tag(dst.t) != .fn_ptr) return error.GapFunctionItem;
-        const slot = try f.by_type.getOrPut(frame.a, item);
-        if (!slot.found_existing) {
-            const p = try frame.mem.alloc(frame.a, 0, 1);
-            try frame.mem.freeze(p);
-            slot.value_ptr.* = p;
-            try f.by_address.put(frame.a, p.id, item);
-        }
-        try frame.mem.writePointer(dst.address, 8, slot.value_ptr.*);
+        try frame.mem.writePointer(dst.address, dst.by(8), try f.address(frame, item));
+    }
+    pub fn address(f: *Functions, frame: *eval.Frame, item: ty.Ty) !memory.Pointer {
+        if (f.by_type.get(item)) |known| return known;
+        const p = try frame.mem.alloc(frame.a, 0, 1);
+        try frame.mem.freeze(p);
+        try f.by_address.put(frame.a, p.id, item);
+        try f.by_type.put(frame.a, item, p);
+        return p;
     }
     pub fn callee(f: *Functions, frame: *eval.Frame, op: g.Operand) !ty.Ty {
         const src = switch (op) {
@@ -89,7 +96,7 @@ pub const Functions = struct {
             return src.t;
         }
         if (frame.ts.tag(src.t) != .fn_ptr) return error.GapCallee;
-        const ptr = try frame.mem.readPointer(src.address, 8);
+        const ptr = try frame.mem.readPointer(src.address, src.by(8));
         if (ptr.offset != 0) return error.InvalidFunctionAddress;
         try frame.consume(op, src);
         return f.by_address.get(ptr.id) orelse error.InvalidFunctionAddress;
