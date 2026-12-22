@@ -9,6 +9,7 @@ const host = @import("../rust/host/mod.zig");
 const graph = @import("../rust/package/mod.zig");
 const session = @import("../rust/session.zig");
 const names = @import("names.zig");
+const now = @import("../accel/platform.zig").now;
 const Unit = graph.Unit;
 const Io = std.Io;
 const S = []const u8;
@@ -49,7 +50,13 @@ pub const Replay = struct {
     }
 };
 
-const Refusal = struct { script: S, err: anyerror, detail: S, plans: usize = 0 };
+/// `plans` counts packages; `last` is the latest one counted.
+const Refusal = struct { script: S, err: anyerror, detail: S, plans: usize = 0, last: ?usize = null };
+const Wanted = struct { script: S, plans: usize = 1, last: usize, ns: u64 = 0, detail: ?S = null };
+
+/// Compiles in flight. All commit to one store: two took 4 s a script, and six
+/// took 19 s and failed commits.
+const width = 2;
 
 const Live = struct {
     a: A,
@@ -59,36 +66,133 @@ const Live = struct {
     builder: host.images.Builder,
     cache: *host.Cache,
     refusals: std.AutoArrayHashMapUnmanaged([32]u8, Refusal) = .empty,
+    /// Scripts of this wave that no run compiled yet, each once.
+    wanted: std.AutoArrayHashMapUnmanaged([32]u8, Wanted) = .empty,
     ran: std.AutoHashMapUnmanaged([32]u8, void) = .empty,
     units: []const Unit = &.{},
     id: [32]u8 = undefined,
     out_dir: ?S = null,
+    package: usize = 0,
+    waits: bool = false,
+    compiled: usize = 0,
 
     pub fn image(l: *Live, units: []const Unit, index: usize, id: [32]u8) !?host.Image {
         if (l.refusals.getPtr(id)) |r| {
-            r.plans += 1;
+            r.plans += @intFromBool(r.last != l.package);
+            r.last = l.package;
             return null;
         }
         l.units = units;
         l.id = id;
         l.out_dir = null;
-        const result = try l.builder.image(l.a, units, index, id);
+        const result = try l.builder.image(l.a, units, index, id) orelse {
+            const entry = try l.wanted.getOrPut(l.keep, id);
+            if (entry.found_existing) {
+                entry.value_ptr.plans += @intFromBool(entry.value_ptr.last != l.package);
+                entry.value_ptr.last = l.package;
+            } else {
+                errdefer _ = l.wanted.swapRemove(id);
+                try l.builder.prepare(l.a, units, index, id);
+                entry.value_ptr.* = .{ .script = try l.script(units[index]), .last = l.package };
+            }
+            l.waits = true;
+            return null;
+        };
         l.out_dir = result.runtime.out_dir;
         try l.ran.put(l.keep, id, {});
         return result;
     }
 
+    fn script(l: *Live, unit: Unit) !S {
+        return std.fmt.allocPrint(l.keep, "{s}-{s}", .{ unit.package.name, unit.package.version });
+    }
+
+    /// Runs what is compiled and collects what is not. True when a script waits.
+    fn replay(l: *Live, a: A, package: usize, plan: *const session.Session.Plan) !struct { outputs: []const ?host.Output, waits: bool } {
+        l.a = a;
+        l.package = package;
+        l.waits = false;
+        const outputs = try l.cache.collect(a, l.builder.store.compiler, plan.units, plan.needed, l);
+        return .{ .outputs = outputs, .waits = l.waits };
+    }
+
+    /// Compiles everything wanted, first what most packages wait for.
+    fn compile(l: *Live) !void {
+        const Order = struct {
+            values: []const Wanted,
+            pub fn lessThan(o: @This(), x: usize, y: usize) bool {
+                return o.values[x].plans > o.values[y].plans;
+            }
+        };
+        l.wanted.sort(Order{ .values = l.wanted.values() });
+        var crew: Crew = .{ .io = l.io, .builder = &l.builder, .ids = l.wanted.keys(), .work = l.wanted.values() };
+        const start = now();
+        var group: Io.Group = .init;
+        for (0..@min(width, crew.ids.len)) |_| group.async(l.io, Crew.run, .{&crew});
+        try group.await(l.io);
+        if (crew.failed) |err| return err;
+        var ns: u64 = 0;
+        for (crew.ids, crew.work) |id, work| {
+            ns += work.ns;
+            const detail = work.detail orelse continue;
+            try l.refuse(id, .{ .script = work.script, .err = error.BuildScriptDoesNotCompile, .detail = detail });
+        }
+        l.compiled += crew.ids.len;
+        try l.w.print("compiled {d} scripts in {d:.1} s, {d:.1} s one after another\n", .{ crew.ids.len, @as(f64, @floatFromInt(now() - start)) / 1e9, @as(f64, @floatFromInt(ns)) / 1e9 });
+        try l.w.flush();
+        l.wanted.clearRetainingCapacity();
+    }
+
+    fn refuse(l: *Live, id: [32]u8, refusal: Refusal) !void {
+        var r = refusal;
+        r.detail = try l.keep.dupe(u8, r.detail[0..@min(r.detail.len, 300)]);
+        try l.refusals.put(l.keep, id, r);
+        try l.w.print("refused {s}: {t}: {s}\n", .{ r.script, r.err, std.mem.trim(u8, r.detail, " \r\n") });
+        try l.w.flush();
+    }
+
     pub fn refused(l: *Live, index: usize, err: anyerror) !void {
         _ = l.ran.remove(l.id);
         const detail = if (l.out_dir != null) l.cache.runner.diagnostic else l.builder.diagnostic;
-        const package = l.units[index].package;
-        const r = Refusal{ .script = try std.fmt.allocPrint(l.keep, "{s}-{s}", .{ package.name, package.version }), .err = err, .plans = 1, .detail = try l.keep.dupe(u8, detail[0..@min(detail.len, 300)]) };
-        try l.refusals.put(l.keep, l.id, r);
-        try l.w.print("refused {s}: {t}: {s}\n", .{ r.script, err, std.mem.trim(u8, r.detail, " \r\n") });
-        try l.w.flush();
+        try l.refuse(l.id, .{ .script = try l.script(l.units[index]), .err = err, .plans = 1, .last = l.package, .detail = detail });
         // These two name a directory that another run filled.
         if (err == error.ExpectedFreshOutput or err == error.ChangedHostOutput) return;
         if (l.out_dir) |dir| try l.builder.discard(dir);
+    }
+};
+
+/// Workers that take the next script until none is left.
+const Crew = struct {
+    io: Io,
+    builder: *const host.images.Builder,
+    ids: []const [32]u8,
+    work: []Wanted,
+    next: std.atomic.Value(usize) = .init(0),
+    lock: Io.Mutex = .init,
+    arena: std.heap.ArenaAllocator = .init(std.heap.page_allocator),
+    failed: ?anyerror = null,
+
+    fn run(c: *Crew) Io.Cancelable!void {
+        var scratch = std.heap.ArenaAllocator.init(std.heap.page_allocator);
+        defer scratch.deinit();
+        while (true) {
+            const i = c.next.fetchAdd(1, .monotonic);
+            if (i >= c.ids.len) return;
+            _ = scratch.reset(.retain_capacity);
+            const start = now();
+            const answer = c.builder.compile(scratch.allocator(), c.ids[i]);
+            c.work[i].ns = now() - start;
+            try c.lock.lock(c.io);
+            defer c.lock.unlock(c.io);
+            c.keep(i, answer) catch |err| {
+                if (c.failed == null) c.failed = err;
+                c.next.store(c.ids.len, .monotonic);
+            };
+        }
+    }
+
+    fn keep(c: *Crew, i: usize, answer: anyerror!?S) !void {
+        if (try answer) |text| c.work[i].detail = try c.arena.allocator().dupe(u8, text);
     }
 };
 
@@ -115,7 +219,11 @@ pub fn run(gpa: A, io: Io, home: S, limit: usize, top: usize, w: *Io.Writer) !u8
     const base = try session.pinned(keep);
     {
         const plan = try names.sysrootPlan(scratch.allocator(), io, base);
-        const outputs = try cache.collect(scratch.allocator(), builder.store.compiler, plan.units, plan.needed, &live);
+        const outputs = while (true) {
+            const round = try live.replay(scratch.allocator(), std.math.maxInt(usize), &plan);
+            if (!round.waits) break round.outputs;
+            try live.compile();
+        };
         live.builder.publish(keep, base, plan.units, plan.needed, outputs) catch |err| switch (err) {
             error.MissingBuildScriptOutput, error.LibraryScriptWroteFiles => try w.print("no library for compile probes: {t}: {s}\n", .{ err, live.builder.diagnostic }),
             else => return err,
@@ -124,24 +232,36 @@ pub fn run(gpa: A, io: Io, home: S, limit: usize, top: usize, w: *Io.Writer) !u8
     var packages: std.ArrayList(names.Package) = .empty;
     if (!try names.ranked(keep, io, dir, limit, &packages)) return error.ExpectedOneCorpus;
     var registry: graph.Cache = .{ .a = keep, .io = io, .src_dir = packages.items[0].base, .index_dir = try path.join(keep, &.{ dir, "index" }) };
-    for (packages.items) |pkg| {
-        _ = scratch.reset(.{ .retain_with_limit = 64 << 20 });
-        const a = scratch.allocator();
-        // The names rung reports what the graph rung could not plan.
-        const units = graph.plan(a, &registry, pkg.root, .{ .use_lock = false }) catch |err| {
-            if (err == error.OutOfMemory) return err;
-            failed += 1;
-            continue;
-        };
-        const plan = try session.Session.Plan.init(a, units, session.libraryUnit(units, pkg.root) catch |err| switch (err) {
-            error.MissingLibraryTarget => {
+    // A script whose dependencies need the outputs of other scripts has no
+    // identity before those ran, so it joins a later wave.
+    var waiting = try std.ArrayList(usize).initCapacity(keep, packages.items.len);
+    for (0..packages.items.len) |i| waiting.appendAssumeCapacity(i);
+    while (waiting.items.len != 0) {
+        var left: usize = 0;
+        for (waiting.items) |i| {
+            const pkg = packages.items[i];
+            _ = scratch.reset(.{ .retain_with_limit = 64 << 20 });
+            const a = scratch.allocator();
+            // The names rung reports what the graph rung could not plan.
+            const units = graph.plan(a, &registry, pkg.root, .{ .use_lock = false }) catch |err| {
+                if (err == error.OutOfMemory) return err;
                 failed += 1;
                 continue;
-            },
-        });
-        _ = try cache.collect(a, builder.store.compiler, plan.units, plan.needed, &live);
+            };
+            const plan = try session.Session.Plan.init(a, units, session.libraryUnit(units, pkg.root) catch |err| switch (err) {
+                error.MissingLibraryTarget => {
+                    failed += 1;
+                    continue;
+                },
+            });
+            if (!(try live.replay(a, i, &plan)).waits) continue;
+            waiting.items[left] = i;
+            left += 1;
+        }
+        waiting.items.len = left;
+        if (left != 0) try live.compile();
     }
-    try w.print("build scripts: {d} have outputs, {d} refused; {d} started now; {d} of {d} roots not planned\n", .{ live.ran.count(), live.refusals.count(), cache.executions, failed, packages.items.len });
+    try w.print("build scripts: {d} have outputs, {d} refused; {d} compiled and {d} started now; {d} of {d} roots not planned\n", .{ live.ran.count(), live.refusals.count(), live.compiled, cache.executions, failed, packages.items.len });
     const Order = struct {
         fn before(_: void, x: Refusal, y: Refusal) bool {
             return x.plans > y.plans;
