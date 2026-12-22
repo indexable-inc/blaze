@@ -284,8 +284,17 @@ fn constructor(c: anytype, p: h.Pat, t: T, mode: Mode, path: *const h.Path, dept
     const adt = try q.adt(owner);
     const args = if (fixed) |v| c.ts.get(v).adt.args else try calls.freshArgs(c, owner);
     const wanted = try c.ts.make(.{ .adt = .{ .def = owner, .args = args } });
+    // Whatever made a value of a known type owes that the type is well formed. No flow graph names
+    // the types that a pattern only passes through, so nobody could pay it here.
+    const made = c.ts.tag(c.table.shallow(t)) == .adt;
     try expect(c, p, t, wanted);
+    const owed = c.table.owed.items.len;
+    const goals = c.pending.items.len;
     try calls.bounds(c, c.b.value, owner, args);
+    if (made) {
+        c.table.owed.shrinkRetainingCapacity(owed);
+        for (c.pending.items[goals..]) |*g| g.owes = false;
+    }
     const i: u32 = if (adt.kind == .enum_) blk: {
         const name = if (path.rest.len == 1 and variant == owner) path.rest[0] else if (path.rest.len == 0 and variant != owner) q.name(variant) else return error.EnumPatternPath;
         break :blk try variantIndex(c, owner, name) orelse return error.PatternVariant;

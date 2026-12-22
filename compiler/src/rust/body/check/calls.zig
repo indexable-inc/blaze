@@ -16,7 +16,12 @@ const T = ty.Term;
 const Def = ids.Def;
 const Expr = hir.Expr;
 
-pub const Goal = struct { at: Expr, pred: T };
+pub const Goal = struct {
+    at: Expr,
+    pred: T,
+    /// False where another expression owes the same: what the proof ignored about lifetimes is dropped.
+    owes: bool = true,
+};
 
 pub fn environment(c: anytype) !T {
     if (comptime @hasField(@TypeOf(c.*), "env")) if (c.env) |saved| return saved;
@@ -104,9 +109,14 @@ pub fn owed(c: anytype) ![]const typed.Outlives {
                 continue;
             },
             .result => {
-                for (try outlives.formed(c.ts, c.q, o.def, comptime @hasDecl(@TypeOf(c.q.*), "adt"))) |b| {
+                // An operator on a place that is changed calls the mutable method in the end (`operator.mutate`).
+                const def = if (o.at) |at| switch (c.b.exprs[@backingInt(at)]) {
+                    .index, .unary => if (c.resolution[@backingInt(at)] == .item) c.resolution[@backingInt(at)].item.def else o.def,
+                    else => o.def,
+                } else o.def;
+                for (try outlives.formed(c.ts, c.q, def, comptime @hasDecl(@TypeOf(c.q.*), "adt"))) |b| {
                     if (try outlives.judge(c.ts, c.q, env, &c.table.closures, try fold.subst(c.ts, b.subject, args), b.bound) == .proved) continue;
-                    try out.put(c.a, .{ .at = o.at orelse return error.OutlivesUnplaced, .def = o.def, .need = .result, .args = args, .subject = .err, .bound = .re_erased }, {});
+                    try out.put(c.a, .{ .at = o.at orelse return error.OutlivesUnplaced, .def = def, .need = .result, .args = args, .subject = .err, .bound = .re_erased }, {});
                     break;
                 }
                 continue;
@@ -280,7 +290,7 @@ fn settle(c: anytype, s: anytype, i: u32) !void {
     const g = c.waits.slots.items[i].goal;
     // What a proof owes belongs to this goal, however often it is proved.
     const mark = c.table.owed.items.len;
-    defer place(c, mark, g.at);
+    defer if (g.owes) place(c, mark, g.at) else c.table.owed.shrinkRetainingCapacity(mark);
     const reads = s.closure_reads;
     const special = try @import("closure.zig").prove(c, s, g.pred);
     if (special != null and special.?.status == .yes) try s.oweGoal(g.pred, false);
@@ -362,11 +372,11 @@ fn expand(c: anytype, s: anytype) !void {
         const g = slot.goal;
         goals.clearRetainingCapacity();
         const mark = c.table.owed.items.len;
-        defer place(c, mark, g.at);
+        defer if (g.owes) place(c, mark, g.at) else c.table.owed.shrinkRetainingCapacity(mark);
         const found = try s.expand(g.pred, &goals) orelse if (try s.split(g.pred, &goals)) solver.Expansion{} else continue;
         slot.state = .done;
         w.live -= 1;
-        for (goals.items) |pred| try c.pending.append(c.a, .{ .at = g.at, .pred = try fold.eraseFree(c.ts, pred) });
+        for (goals.items) |pred| try c.pending.append(c.a, .{ .at = g.at, .pred = try fold.eraseFree(c.ts, pred), .owes = g.owes });
         const value = found.value orelse continue;
         const actual = try deferProjections(c, g.at, try fold.eraseFree(c.ts, value));
         const wanted = try deferProjections(c, g.at, found.expected);
