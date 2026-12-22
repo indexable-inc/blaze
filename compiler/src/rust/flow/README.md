@@ -17,7 +17,11 @@ results. It checks receiver reservations against two scalar method calls,
 runs a destructor fixture on normal and panic exits, and compares the order
 of scrutinee destruction and the else branch under Rust 2021 and 2024.
 The Zig tests evaluate scalar graphs and inspect cleanup edges directly.
-The evaluator cannot execute destructor calls with unwind edges.
+The evaluator cannot execute destructor calls with unwind edges. The marker
+test also evaluates an instrumented graph. It keeps the generated flag tests,
+records marker digits at drop sites and routes overflow to the cleanup entry.
+The normal result encodes the return value followed by both digits. The panic
+result contains just the digits.
 
 Use `runWithItems` with a per-body arena, the item worker and the erased
 signature output. The root expression can diverge. Its type alone cannot
