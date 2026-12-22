@@ -237,7 +237,9 @@ fn Compare(comptime Q: type) type {
                         switch (answer.status) {
                             .yes => {},
                             .no => return if (try @import("wf.zig").unexpanded(v.q, ts, answer.failed orelse pred)) error.GapUnexpandedMacro else "E0277",
-                            .ambiguous, .overflow => return error.GapTraitOpaque,
+                            // `impl It<Item = u8, Item = u16>` gives two answers, and each clause has its own.
+                            .ambiguous => if (term == null or ts.flags(pred).has_region or (try solver.prove(pred)).status != .yes) return error.GapTraitOpaque else continue,
+                            .overflow => return error.GapTraitOpaque,
                         }
                         const wanted = term orelse continue;
                         var t = wanted.term();

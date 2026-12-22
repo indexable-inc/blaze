@@ -6,6 +6,11 @@ const nesting = @import("nesting.zig");
 /// rustc's, for a crate that does not say.
 pub const default = 128;
 
+/// How many goals may be open at once. rustc's solver goes twice as deep as the crate says below the goal it is asked.
+pub fn goals(limit: usize) usize {
+    return @min(limit * 2 + 1, nesting.limit);
+}
+
 /// Of the crate whose question `q` answers: a dependency's body has the limit of its own crate, whoever asks.
 /// Of the program's root for an instance, which no crate alone decides.
 pub fn of(q: anytype) usize {

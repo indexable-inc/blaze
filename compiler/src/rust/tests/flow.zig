@@ -1238,6 +1238,21 @@ test "rust.flow the signature of a closure proves its own bounds" {
 }
 
 // Every row was run through rustc.
+test "rust.flow a parameter without a size moves where it stands" {
+    const n = " struct V; impl D for V{fn release(&mut self){}} fn g(x:[V]){} fn n(x:[u8]){} fn t(x:str){} fn look<T:?S>(x:&T){} trait Tk{fn take(self);}";
+    try sources(false, [_]struct { []const u8, u16 }{
+        .{ "impl Tk for [V]{fn take(self){look(&self);}}" ++ n, 0 },
+        .{ "fn f(x:[V]) {look(&x); g(x)}" ++ n, 0 },
+        .{ "fn f(x:[V]) {g(x); g(x)}" ++ n, 382 },
+        .{ "fn f(x:[u8]) {n(x); n(x)}" ++ n, 382 },
+        .{ "fn f(x:str) {t(x); look(&x)}" ++ n, 382 },
+        .{ "fn f(x:&[V]) {g(*x)}" ++ n, 508 },
+        .{ "fn f(x:&[u8]) {n(*x)}" ++ n, 508 },
+        .{ "fn f(x:[V]) {let r=&x; g(x); look(r)}" ++ n, 505 },
+    });
+}
+
+// Every row was run through rustc.
 test "rust.flow a wrapper that coerces as its reference does shortens the object behind it" {
     const n = " #[lang=\"coerce_unsized\"] trait CoerceUnsized<T:?S>{} impl<'a,T:?S+Unsize<U>,U:?S> CoerceUnsized<&'a mut U> for &'a mut T{} trait Tr{} struct P<T>(T); struct Q<T>(*mut T); impl<X:CoerceUnsized<Y>,Y> CoerceUnsized<P<Y>> for P<X>{}";
     try sources(false, [_]struct { []const u8, u16 }{
@@ -1257,6 +1272,9 @@ test "rust.flow the value of a const block has the lifetimes that its use needs"
         .{ "fn f<'a,T>(x:&'a T)->O<&'a T> {const{O::N}}" ++ n, 0 },
         .{ "fn f()->O<I<'static>> {const{st()}}" ++ n, 0 },
         .{ "fn f<'a>(x:&'a u8)->&'static u8 {or(const{O::<&u8>::N},x)}" ++ n, 1 },
+        .{ "fn f<T>(x:&mut T)->&mut T {let g=const{ident::<T>}; g(x)} fn ident<T>(x:&mut T)->&mut T{x}" ++ n, 0 },
+        .{ "fn f<T>(x:&mut T)->&mut T {let g=const{if true{one::<T>}else{ident::<T>}}; g(x)} fn one<T>(x:&mut T)->&mut T{x} fn ident<T>(x:&mut T)->&mut T{x}" ++ n, 0 },
+        .{ "fn f<T:'static>(x:&mut T)->&'static mut T {let g=const{if true{one::<T>}else{ident::<T>}}; g(x)} fn one<T>(x:&mut T)->&mut T{x} fn ident<T>(x:&mut T)->&mut T{x}" ++ n, 1 },
     });
     try sources(false, [_]struct { enum { refused }, []const u8, u16 }{
         .{ .refused, "fn f<'a>(x:&'a u8)->O<I<'a>> {const{st()}}" ++ n, 1 },

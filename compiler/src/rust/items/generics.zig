@@ -296,7 +296,8 @@ fn Uses(comptime Q: type) type {
             for (q.children(d)) |child| {
                 if (q.kind(child) != .param_lifetime) continue;
                 const name = q.name(child);
-                if (self.get(name) != null) return q.fail(child, "E0403");
+                // Reading the names has refused a second one.
+                if (self.get(name) != null) continue;
                 if (count > self.small.len) self.spill.putAssumeCapacity(name, .{}) else {
                     self.small[self.len] = .{ .name = name, .value = .{} };
                     self.len += 1;
