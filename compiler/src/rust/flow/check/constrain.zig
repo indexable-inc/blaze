@@ -1141,7 +1141,10 @@ pub fn Constraints(comptime Q: type) type {
             const out = try s.value(t);
             try s.projections.put(s.a, t, out);
             const alias = s.ts.get(t).alias;
-            if (alias.kind == .projection) try s.pay(try s.ts.make(.{ .is_projection = .{ .regions = 0, .def = alias.def, .args = alias.args, .term = .of(.ty, out) } }));
+            // Types keep it as itself where a bound such as `Self: Sub` hides the impl. All that they
+            // compared with it is compared here as `out`, with its lifetimes.
+            if (alias.kind == .projection) for ([_]T{ out, t }) |it|
+                try s.pay(try s.ts.make(.{ .is_projection = .{ .regions = 0, .def = alias.def, .args = alias.args, .term = .of(.ty, it) } }));
             return out;
         }
         fn value(s: *S, t: T) anyerror!T {
