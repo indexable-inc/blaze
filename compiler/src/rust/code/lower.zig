@@ -16,8 +16,8 @@ const arrays = @import("arrays.zig");
 const places = @import("places.zig");
 const values = @import("values.zig");
 const floats = @import("floats.zig");
-// Two limbs and a checked arithmetic flag.
-pub const stride = 3;
+// The words of the widest value that lives in registers.
+pub const stride = 2;
 const V = ssa.ValueId;
 const Builder = ssa.SsaBuilder;
 
@@ -290,7 +290,7 @@ pub const Context = struct {
             const x = r.checked;
             const lhs = try c.operandType(x.lhs);
             if (fields[0].term() != lhs) return error.InvalidCheckedType;
-            if (wide(lhs)) return limbs.checked(c, dest.id, x, lhs == ty.Ty.prim(.i128));
+            if (wide(lhs)) return limbs.checked(c, dest, x, lhs == ty.Ty.prim(.i128));
             const t = try c.integer(x.lhs);
             const a = try c.operand(x.lhs);
             const y = try c.operand(x.rhs);

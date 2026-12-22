@@ -60,11 +60,10 @@ pub fn inMemory(ts: ty.Types, table: ?*const records.Table, t: ty.Ty) !bool {
     };
 }
 
-/// Two integers or thin pointers, or the result of a checked wide operation.
+/// Two integers of at most a word, or thin pointers.
 pub fn registerTuple(ts: ty.Types, table: ?*const records.Table, t: ty.Ty) bool {
     const fields = ts.items(ts.get(t).tuple.elems);
     if (fields.len != 2) return false;
-    if (lower.wide(fields[0].term())) return fields[1].term() == ty.Ty.bool;
     for (fields) |field| {
         const elem = field.term();
         if (places.pointer(ts, elem)) places.thinWith(ts, elem, table) catch return false;
@@ -76,9 +75,6 @@ pub fn registerTuple(ts: ty.Types, table: ?*const records.Table, t: ty.Ty) bool 
 pub fn registerField(ts: ty.Types, t: ty.Ty, size: u64) bool {
     if (places.pointer(ts, t)) return size == 8;
     return if (lower.Integer.of(ts, t)) |_| true else |_| false;
-}
-fn threeWords(ts: ty.Types, t: ty.Ty) bool {
-    return ts.tag(t) == .tuple and lower.wide(ts.items(ts.get(t).tuple.elems)[0].term());
 }
 
 pub fn read(c: *C, op: g.Operand) !Value {
@@ -97,13 +93,11 @@ pub fn read(c: *C, op: g.Operand) !Value {
     const s = switch (op) {
         .copy, .move => |p| try c.slot(p),
         .constant => |k| {
-            if (class != .memory and threeWords(c.ts, t)) return error.GapWideTuple;
             const base = try lower.constants.composite(c, k);
             return if (class == .memory) .{ .memory = base } else load(c, t, base);
         },
     };
     if (class == .memory) return .{ .memory = try s.address(c) };
-    if (threeWords(c.ts, t)) return error.GapWideTuple;
     if (s.projected()) return load(c, t, try s.address(c));
     const lo = try c.read(s.id);
     return if (class == .word) .{ .word = lo } else .{ .pair = .{ .lo = lo, .hi = try c.read(s.id + 1) } };
@@ -176,7 +170,6 @@ pub fn store(c: *C, t: ty.Ty, at: V, offset: u64, value: Value) !void {
                     return c.b.store64(base, p.hi, 8);
                 },
             };
-            if (threeWords(c.ts, t)) return error.GapWideTuple;
             if (rec.enumeration) |e| return enums.store(c, e, base, p);
             for ([_]V{ p.lo, p.hi }, 0..) |v, i| {
                 const home = if (tag == .tuple) try places.Home.init(c, rec.fields[i], base, @intCast(rec.info.offsets[i])) else try records.fieldHome(c, rec, base, i);
