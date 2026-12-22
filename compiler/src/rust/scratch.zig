@@ -1,9 +1,37 @@
-//! Stack memory for one thread. Take a mark, allocate, rewind: everything after the mark goes at once
-//! and its pages serve the next user. Copy results out at their exact size before the rewind.
+//! Memory one thread reuses. Results leave it as copies of their exact size.
 const std = @import("std");
 const Alignment = std.mem.Alignment;
 const A = std.mem.Allocator;
 
+/// A copy with room for `spare` more rows.
+pub fn exact(comptime T: type, keep: A, list: std.MultiArrayList(T), spare: usize) A.Error!std.MultiArrayList(T) {
+    var out: std.MultiArrayList(T) = .empty;
+    try out.setCapacity(keep, list.len + spare);
+    out.len = list.len;
+    const from = list.slice();
+    const to = out.slice();
+    inline for (comptime std.enums.values(std.MultiArrayList(T).Field)) |f| @memcpy(to.items(f), from.items(f));
+    return out;
+}
+
+/// What a crate needs only while it is built.
+pub const Lane = struct {
+    scratch: Scratch,
+    /// Tables that grow until the crate is finished. Reset between crates.
+    work: std.heap.ArenaAllocator,
+
+    pub fn init(child: A) Lane {
+        return .{ .scratch = .init(child), .work = .init(child) };
+    }
+
+    pub fn deinit(l: *Lane) void {
+        l.scratch.deinit();
+        l.work.deinit();
+    }
+};
+
+/// A stack. Take a mark, allocate, rewind: everything after the mark goes at once and its pages serve
+/// the next user.
 pub const Scratch = struct {
     child: A,
     chunks: std.ArrayList([]u8) = .empty,

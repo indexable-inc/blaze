@@ -297,17 +297,16 @@ pub const Tree = struct {
         self.* = undefined;
     }
 
-    /// A copy at its exact size, for a tree built in scratch memory.
-    pub fn exact(self: *const Tree, a: A) A.Error!Tree {
-        var out: Tree = .{};
-        try out.rows.setCapacity(a, self.rows.len);
-        out.rows.len = self.rows.len;
-        const from = self.rows.slice();
-        const to = out.rows.slice();
-        inline for (comptime std.enums.values(std.MultiArrayList(Row).Field)) |f| @memcpy(to.items(f), from.items(f));
-        out.extra = .fromOwnedSlice(try a.dupe(u32, self.extra.items));
-        out.errors = .fromOwnedSlice(try a.dupe(Error, self.errors.items));
-        return out;
+    /// A copy at its exact size, for a tree built in scratch memory, with room for `paths` more
+    /// attributes of one segment.
+    pub fn exact(self: *const Tree, a: A, paths: usize) A.Error!Tree {
+        var extra: std.ArrayList(u32) = try .initCapacity(a, self.extra.items.len + paths * comptime (1 + words(@FieldType(Node, "path")) + words(@FieldType(Node, "attr"))));
+        extra.appendSliceAssumeCapacity(self.extra.items);
+        return .{
+            .rows = try @import("../scratch.zig").exact(Row, a, self.rows, 3 * paths),
+            .extra = extra,
+            .errors = .fromOwnedSlice(try a.dupe(Error, self.errors.items)),
+        };
     }
 
     pub fn tag(self: *const Tree, n: Index) Tag {
