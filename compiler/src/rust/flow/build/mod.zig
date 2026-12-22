@@ -363,6 +363,15 @@ const Builder = struct {
         if (e.unwrap()) |v| return s.into(v, d);
         try s.assign(d, .{ .use = unit }, o);
     }
+    /// `let _ = e`. What the value borrows must still be there.
+    fn ignore(s: *Builder, e: E) anyerror!void {
+        const mark = s.active.items.len;
+        const o = s.h.expr_origins[@backingInt(e)];
+        const value = try s.temp(s.result(e), o);
+        try s.into(e, value);
+        try s.emit(.{ .mention = value }, o);
+        try s.end(mark, o);
+    }
     fn discard(s: *Builder, e: E) anyerror!void {
         const mark = s.active.items.len;
         const o = s.h.expr_origins[@backingInt(e)];
@@ -509,8 +518,8 @@ const Builder = struct {
                                         try s.emit(.{ .mention = try s.place(init) }, at);
                                     } else switch (s.h.exprs[@backingInt(init)]) {
                                         // A place is not moved by `_`, and an owned temporary ends here.
-                                        .path, .field, .index, .unary => if (!try s.copyable(s.result(init), 0)) return error.GapWildcardMove else try s.discard(init),
-                                        else => try s.discard(init),
+                                        .path, .field, .index, .unary => if (!try s.copyable(s.result(init), 0)) return error.GapWildcardMove else try s.ignore(init),
+                                        else => try s.ignore(init),
                                     }
                                 }
                                 continue;
@@ -637,7 +646,7 @@ pub fn inner(a: A, ts: ty.Types, h: *const hir.Body, t: *const typed.Typed, outp
                 const l = @backingInt(b.local);
                 s.map[l] = try s.local(t.local_ty[l], b.mode.is_mut, h.locals[l].name, h.pat_origins[i]);
             },
-            .wild, .tuple, .ref, .tuple_struct, .struct_, .slice, .path => _ = try s.local(if (t.pat_derefs[i].len != 0) t.pat_derefs[i][0] else t.pat_ty[i], false, .empty, h.pat_origins[i]),
+            .wild, .tuple, .ref, .tuple_struct, .struct_, .slice, .path => _ = try s.local(if (t.pat_derefs[i].len != 0) t.pat_derefs[i][0] else t.pat_ty[i], true, .empty, h.pat_origins[i]),
             else => return error.GapParameterPattern,
         }
     }

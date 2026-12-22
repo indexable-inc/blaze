@@ -42,9 +42,15 @@ pub const Scope = struct {
     chain: std.ArrayList(E) = .empty,
     start: usize,
     borrows: IdMap(E, ty.Mutability) = .empty,
+    /// Whether the first dereference is built in: then a pointer is followed, not borrowed.
+    follows: IdMap(E, bool) = .empty,
 
     fn adjustments(s: *Scope, c: anytype) !void {
         for (c.changes.items[s.start..]) |ch| switch (ch.adjustment.kind) {
+            .deref => |overloaded| {
+                const first = try s.follows.getOrPut(c.a, ch.expr);
+                if (!first.found_existing) first.value_ptr.* = overloaded == null;
+            },
             .borrow => |b| try s.borrows.put(c.a, ch.expr, b.mutability),
             .borrow_raw => |m| try s.borrows.put(c.a, ch.expr, m),
             else => {},
@@ -155,6 +161,10 @@ fn capture(c: anytype, s: *Scope, x: *const h.Closure, out: *t.Closure) anyerror
             else => {},
         };
 
+        if (borrow != null and s.follows.get(last) orelse false) switch (c.ts.tag(base)) {
+            .ref, .ptr => indirect = true,
+            else => {},
+        };
         const moved = borrow == null and !try copied(c, base);
         const write = borrow == .mut;
         const access: Mode = if (moved) .value else if (!write) .shared else if (indirect) .unique else .mutable;

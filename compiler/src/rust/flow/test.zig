@@ -303,6 +303,15 @@ test "rust.flow loans through calls, aggregates and stores" {
         .{ "fn f<'a>(x:&'a u8) {let y:Wf<&'static u8>=mk();} struct Wf<T:Get<X=&'static u8>>(T); trait Get{type X;} impl<'a> Get for &'a u8{type X=&'a u8;} fn mk<T>()->T{loop{}}", 0 },
         .{ "fn f<'a>(x:&'a u8) {let y:Own<&'a &'static u8>=mk();} struct Own<T>(T); fn mk<T>()->T{loop{}}", 0 },
         .{ "fn f<'a>(x:&'a u8) {let y:Wf<&u8>=mk();} struct Wf<T:Get<X=&'static u8>>(T); trait Get{type X;} impl<'a> Get for &'a u8{type X=&'a u8;} fn mk<T>()->T{loop{}}", 0 },
+        .{ "fn f((ref mut a,b):(Sv,i32),x:&mut Sv,mut y:Sv) {g(a); g(x); let c=&mut y.n; *c=b; let mut e=move||g(&mut y); e()} struct Sv{n:i32} fn g(s:&mut Sv){s.n=1;}", 0 },
+        .{ "fn f(p:*mut i32,q:&&*mut i32) {unsafe {*p=1; ***q=2; let r=&mut *p; let s=&mut *p; *s=1; *r=1;}}", 0 },
+        .{ "fn f() {let mut x=1; let r=&mut x; let _=x; *r=2;}", 0 },
+        .{ "fn f() {{let a=0; &a};}", 0 },
+        .{ "fn f() {let _={let a=0; a};}", 0 },
+        .{ "fn f(x:Bx) {x; let _=x;} struct Bx{n:i32}", 0 },
+        .{ "fn f() {let _=return;}", 0 },
+        .{ "fn f(x:Bx) {x; match x {_=>{}}} struct Bx{n:i32}", 0 },
+        .{ "fn f() {let mut x=1; let r=&mut x; match x {_=>{}} *r=2;}", 0 },
         .{ "fn f(x:&(dyn P+'static)) {x.put();} trait P{} impl dyn P{fn put(&self){}}", 0 },
     });
     try sources(false, [_]struct { enum { refused }, []const u8, u16 }{
@@ -319,6 +328,25 @@ test "rust.flow loans through calls, aggregates and stores" {
         .{ .refused, "fn f<'a>(x:&'a u8) {let y:&'static &'a u8=mk();} fn mk<T>()->T{loop{}}", 1 },
         .{ .refused, "fn f<'a>(x:&'a u8) {let y:fn(Wf<&'a u8>)=mk();} struct Wf<T:Get<X=&'static u8>>(T); trait Get{type X;} impl<'a> Get for &'a u8{type X=&'a u8;} fn mk<T>()->T{loop{}}", 1 },
         .{ .refused, "fn f<'a>(x:&'a u8) {let y:*const H<&'a u8>=mk();} struct H<T:'static>(T); fn mk<T>()->T{loop{}}", 1 },
+        .{ .refused, "fn f(a:&Sv) {g(&mut *a)} struct Sv{n:i32} fn g(s:&mut Sv){s.n=1;}", 596 },
+        .{ .refused, "fn f(mut a:&Sv) {a.m()} struct Sv{n:i32} impl Sv{fn m(&mut self){self.n=1;}}", 596 },
+        .{ .refused, "fn f(a:&&mut Sv)->i32 {let r=&mut a.n; *r} struct Sv{n:i32}", 596 },
+        .{ .refused, "fn f(x:&i32)->*mut i32 {&raw mut *x}", 596 },
+        .{ .refused, "unsafe fn f(x:*const i32)->*mut i32 {&raw mut *x}", 596 },
+        .{ .refused, "fn f(x:i32)->*mut i32 {&raw mut x}", 596 },
+        .{ .refused, "fn f(a:&&mut i32) {**a=1;}", 594 },
+        .{ .refused, "fn f(a:&(i32,i32)) {a.0=1;}", 594 },
+        .{ .refused, "fn f(a:(i32,i32)) {a.0=1;}", 594 },
+        .{ .refused, "fn f(s:Sv) {let mut c=move||s.m(); c()} struct Sv{n:i32} impl Sv{fn m(&mut self){self.n=1;}}", 596 },
+        .{ .refused, "fn f(x:i32) {let mut c=move||{x=1;}; c()}", 594 },
+        .{ .refused, "fn f(x:&Sv) {let mut c=||x.m(); c()} struct Sv{n:i32} impl Sv{fn m(&mut self){self.n=1;}}", 596 },
+        .{ .refused, "fn f(x:&Sv) {x.m()} static T:Sv=Sv{n:1}; struct Sv{n:i32} impl Sv{fn m(&mut self){self.n=1;}}", 596 },
+        .{ .refused, "fn f() {let _={let a=0; &a};}", 597 },
+        .{ .refused, "fn f() {let _:_={let a=0; &a};}", 597 },
+        .{ .refused, "fn f() {let _:&i32={let a=0; &a};}", 597 },
+        .{ .refused, "fn f() {match {let a=0; &a} {_=>{}}}", 597 },
+        .{ .refused, "fn f(x:&i32) {let _=if *x==1 {x} else {let a=0; &a};}", 597 },
+        .{ .refused, "fn f(x:&i32) {let y; {let a=0; y=&a;} let _=y;}", 597 },
         .{ .refused, "fn f(x:i32) {let y:V<'static>=V{x:&x}; y;} struct V<'a>{x:&'a i32}", 597 },
         .{ .refused, "fn f<'a,'b>(x:&'a i32,_:&'b i32) {let y:V<'b>=V{x}; y;} struct V<'a>{x:&'a i32}", 1 },
         .{ .refused, "fn f(x:i32) {let y:&&'static i32=&&x; y;}", 597 },
@@ -597,6 +625,7 @@ fn sources(comptime execute: bool, cases: anytype) !void {
             try t.expect(out == .fault);
             try t.expectEqual(case[1], @backingInt(out.fault.code));
         } else {
+            if (out == .fault) std.debug.print("refused: {t}\n", .{out.fault.code});
             try t.expect(out == .body);
             if (execute) try t.expectEqual(case[1], try eval(a, ts, &out.body, &.{}));
             try t.expectEqual(r.checked.closures.len, r.children.len);

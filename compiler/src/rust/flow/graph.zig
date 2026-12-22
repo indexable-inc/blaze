@@ -112,6 +112,7 @@ pub const Statement = union(enum) {
     /// The rest exist for the borrow checker and vanish after it.
     fake_read: struct { cause: enum { match_guard, matched_place, guard_binding, let, index, destructure }, place: Place },
     ascribe: struct { place: Place, annotation: u32, variance: enum { invariant, covariant } },
+    /// Uses what the place holds, without reading it.
     mention: Place,
 };
 
@@ -195,6 +196,8 @@ pub const Body = struct {
     promoted: []const *const Body,
     asms: []const @import("../body/hir.zig").Asm,
     annotations: []const ty.Ty,
+    /// Of a closure: the captures held by value whose binding is not `mut`.
+    frozen: []const bool = &.{},
 
     pub fn projection(self: *const Body, p: Place) []const Projection {
         return self.projections[p.path.start..][0..p.path.len];

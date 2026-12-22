@@ -9,6 +9,14 @@ const Subject = struct {
     value: g.Operand,
 
     fn evaluate(s: anytype, e: hir.Expr) anyerror!Subject {
+        const subject = try evaluated(s, e);
+        switch (subject.value) {
+            .copy, .move => |p| try s.emit(.{ .mention = p }, s.h.expr_origins[@backingInt(e)]),
+            .constant => {},
+        }
+        return subject;
+    }
+    fn evaluated(s: anytype, e: hir.Expr) anyerror!Subject {
         const i = @backingInt(e);
         const t = s.t.expr_ty[i];
         if (s.t.adjust_at[i] != s.t.adjust_at[i + 1]) return error.GapAdjustedScrutinee;

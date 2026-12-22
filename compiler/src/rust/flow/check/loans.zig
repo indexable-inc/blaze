@@ -153,7 +153,6 @@ fn Analysis(comptime Q: type) type {
 
         fn borrow(s: *S, at: usize, dest: g.Place, kind: g.BorrowKind, p: g.Place) !void {
             const to = try s.path(p);
-            if ((kind == .mutable or kind == .two_phase) and !try s.shapes.mutable(p)) s.undecided = true;
             try s.events.append(s.a, .{ .local = p.local, .path = to, .access = switch (kind) {
                 .shared, .fake => .shared,
                 .two_phase => .reserve,
@@ -239,7 +238,8 @@ fn Analysis(comptime Q: type) type {
                     try s.read(v.to);
                     try s.read(v.count);
                 },
-                .ascribe, .mention => {},
+                .mention => |p| try s.event(p.local, .use),
+                .ascribe => {},
             };
             switch (block.terminator) {
                 .goto => |to| try s.edge(to),

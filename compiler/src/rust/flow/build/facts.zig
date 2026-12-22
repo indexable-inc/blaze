@@ -248,17 +248,17 @@ pub fn collect(a: std.mem.Allocator, ts: ty.Types, q: anytype, cache: *types.sol
     for (t.closures) |closure| for (closure.captures) |capture| {
         _ = try facts.classify(&solver, capture.ty, 0);
     };
+    if (t.closures.len != 0) {
+        const mutable = try a.alloc(bool, h.locals.len);
+        @memset(mutable, false);
+        for (h.pats) |p| if (p == .bind) {
+            mutable[@backingInt(p.bind.local)] = p.bind.mode.is_mut;
+        };
+        facts.mutable = mutable;
+    }
     for (h.exprs, 0..) |node, i| if (node == .closure and ts.tag(t.expr_ty[i]) == .coroutine) {
         switch (node.closure.kind) {
             .async_block, .gen_block => {
-                if (facts.mutable.len == 0 and h.locals.len != 0) {
-                    const mutable = try a.alloc(bool, h.locals.len);
-                    @memset(mutable, false);
-                    for (h.pats) |p| if (p == .bind) {
-                        mutable[@backingInt(p.bind.local)] = p.bind.mode.is_mut;
-                    };
-                    facts.mutable = mutable;
-                }
                 try facts.behavior.put(a, t.expr_ty[i], .move);
             },
             else => return error.GapCoroutineKind,

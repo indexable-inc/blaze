@@ -253,7 +253,6 @@ const Analysis = struct {
             for (self.body.projection(place)) |step| {
                 if (step == .deref) return;
             }
-            if (!self.body.locals[@backingInt(local)].mutable and self.fault == null) self.fault = .{ .origin = self.origin, .code = .readonly };
             if (id) |field| if (self.moved(field) or self.partial(field)) self.clear(field);
             return;
         }
