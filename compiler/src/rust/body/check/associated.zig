@@ -29,13 +29,15 @@ pub fn attempt(c: anytype, s: anytype, at: Expr, target: T, cand: Candidate, dot
     var args = try calls.freshArgs(c, cand.item);
 
     var sig: T = .err;
-    const required = if (dot) blk: {
+    const written = if (dot) blk: {
         sig = try calls.signature(c, cand.item, args);
         const tys = c.ts.items(c.ts.get(sig).sig.tys);
         if (tys.len < 2) return error.MissingReceiver;
         break :blk tys[0].term();
     } else if (cand.is_trait) c.ts.items(args)[0].term() else try fold.erase(c.ts, try fold.subst(c.ts, (try c.q.impl(cand.parent)).self, args));
-    if (c.ts.flags(required).has_alias) return error.ReceiverAlias;
+    // `impl<R: Try> ControlFlow<R, R::Output>`: a goal of its own compares the associated type.
+    const required = try calls.deferProjections(c, at, written);
+    const goal = c.pending.items.len;
     if (cand.self) |self| if (!try eq(&c.table, c.ts.items(args)[0].term(), self)) return null;
     if (!try eq(&c.table, target, required)) return null;
     var receiver: ?T = null;
@@ -65,7 +67,7 @@ pub fn attempt(c: anytype, s: anytype, at: Expr, target: T, cand: Candidate, dot
         try calls.bounds(c, at, cand.item, args);
     } else if (cand.is_trait and comptime @hasField(@TypeOf(c.*), "method_goals")) {
         const self = c.table.shallow(c.ts.items(args)[0].term());
-        const pred = c.pending.items[n].pred;
+        const pred = c.pending.items[goal].pred;
         if (c.ts.tag(self) == .infer and c.ts.get(self).infer.kind != .general) {
             if (!try numericCandidate(c, s, cand.parent, self, pred)) return null;
         } else if (!try s.mayApply(pred, &c.method_goals)) return null;

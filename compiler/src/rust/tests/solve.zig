@@ -267,3 +267,20 @@ test "rust.body coerce arms, operands and tuple parts to the type that is wanted
         try t.expectEqual(case[1], try check(case[0] ++ defs));
     }
 }
+
+test "rust.body find a method on an opaque type, and behind an associated type in its impl header" {
+    const t = std.testing;
+    const defs = " #[lang=\"sized\"] trait S{} trait P<I>{fn go(&self,_:&I)->u8{0}} trait It{fn go(&self,_:u8)->bool{true}} impl<T:It> It for &T{} struct A<T>(T); impl<T> P<T> for A<T>{} fn a<T>()->A<T>{loop{}}" ++
+        " fn hide<I,F:P<I>>(f:F)->impl P<I>{f} trait Try{type Output;} struct C<B,X>(B,X); impl<R:Try> C<R,R::Output>{fn done(self)->R{loop{}}} impl Try for u8{type Output=bool;}";
+    const cases = [_]struct { []const u8, ?@import("../body/typed.zig").Code }{
+        // Its bounds are all that is known of an opaque type, so `It` is not a candidate.
+        .{ "fn f(i:&u16)->u8{hide(a()).go(i)}", null },
+        .{ "fn f(c:C<u8,bool>)->u8{c.done()}", null },
+        .{ "fn f<R:Try>(c:C<R,R::Output>)->R{c.done()}", null },
+        .{ "fn f(c:C<u8,u8>)->u8{c.done()}", .no_method },
+    };
+    inline for (cases) |case| {
+        errdefer std.debug.print("{s}\n", .{case[0]});
+        try t.expectEqual(case[1], try check(case[0] ++ defs));
+    }
+}

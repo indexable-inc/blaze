@@ -668,8 +668,10 @@ pub fn Solver(comptime Q: type) type {
             return switch (ts.get(t)) {
                 .infer => true,
                 // The goal's aliases are rewritten by now, so a projection
-                // without variables is one that nothing here defines.
-                .alias => |x| x.kind == .opaque_ or ts.flags(t).has_infer,
+                // without variables is one that nothing here defines. Its bounds
+                // are all that anyone but its own function knows of an opaque
+                // type, and there a variable stands for it.
+                .alias => |x| x.kind != .opaque_ and ts.flags(t).has_infer,
                 else => false,
             };
         }
