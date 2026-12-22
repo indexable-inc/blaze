@@ -162,6 +162,11 @@ fn boundTraits(c: anytype, env: T, base: T, buf: []u8) ![]const Def {
             if (args.len == 0 or args[0].term() != base) continue;
             set.put(a, pred.is_trait.trait, {}) catch return error.MethodBoundLimit;
         }
+        if (kind == .alias) for (try c.q.itemBounds(kind.alias.def)) |p| {
+            const pred = c.ts.get(p);
+            if (pred != .is_trait or pred.is_trait.polarity != .positive) continue;
+            set.put(a, pred.is_trait.trait, {}) catch return error.MethodBoundLimit;
+        };
     }
     if (comptime @hasDecl(@TypeOf(c.q.*), "superPredicates")) {
         var i: usize = 0;
@@ -193,7 +198,7 @@ pub fn probe(c: anytype, s: anytype, at: Expr, name: ids.Symbol, base: T, receiv
     const Source = enum { inherent, bound, scope };
     for ([_]Source{ .inherent, .bound, .scope }) |source| {
         if (source == .inherent and (kind == .param or kind == .alias or kind == .infer)) continue;
-        if (source == .bound and kind != .param and kind != .dynamic) continue;
+        if (source == .bound and kind != .param and kind != .dynamic and kind != .alias) continue;
         var buf: [2048]u8 = undefined;
         var chosen: ?Candidate = null;
         const is_trait = source != .inherent;
@@ -236,7 +241,7 @@ pub fn path(c: anytype, e: Expr, p: *const hir.Path) anyerror!T {
     if (p.args.len > 2) return error.ExplicitPathArguments;
     const result = try value(c, e, p);
     for (p.args) |*syntax| {
-        if (syntax.on_owner and p.rest.len == 1) continue;
+        if (syntax.on_owner and p.rest.len != 0) continue;
         const resolution = c.resolution[@backingInt(e)];
         if (resolution != .item) return error.ExplicitPathArguments;
         const def = resolution.item.def;
@@ -245,7 +250,12 @@ pub fn path(c: anytype, e: Expr, p: *const hir.Path) anyerror!T {
             .constructor => try constructorOwner(c.q, def),
             else => return error.ExplicitPathArguments,
         };
-        if (syntax.on_owner and c.q.kind(def) != .constructor) return error.ExplicitPathOwner;
+        if (syntax.on_owner and c.q.kind(def) != .constructor) {
+            const parent = c.q.parent(def) orelse return error.AssociatedParent;
+            if (c.q.kind(parent) != .trait) return error.ExplicitPathOwner;
+            try explicit(c, e, parent, resolution.item.args, syntax);
+            continue;
+        }
         if (c.q.kind(def) == .constructor and p.args.len > 1) return error.DuplicateConstructorArguments;
         try explicit(c, e, owner, resolution.item.args, syntax);
     }
@@ -258,8 +268,7 @@ fn constructorOwner(q: anytype, def: Def) !Def {
 }
 
 fn value(c: anytype, e: Expr, p: *const hir.Path) anyerror!T {
-    if (p.rest.len > 1) return error.AssociatedTypeChain;
-    if (p.rest.len == 1) return lookup(c, e, p, p.rest[0]);
+    if (p.rest.len != 0) return lookup(c, e, p, p.rest[p.rest.len - 1]);
     const def = switch (p.base) {
         .res => |r| switch (r) {
             .def => |d| d,
@@ -409,27 +418,58 @@ fn traitPath(c: anytype, e: Expr, tr: Def, name: ids.Symbol, subject: ?T, p: *co
     return error.TraitValueMember;
 }
 
+/// The type named by all segments of a value path but the last.
+fn chain(c: anytype, e: Expr, p: *const hir.Path) !T {
+    if (comptime !@hasField(@TypeOf(c.q.*), "projection")) return error.ProjectionFacts;
+    const paths = @import("../../items/paths.zig");
+    const names = p.rest[0 .. p.rest.len - 1];
+    var trait: ?paths.TraitRef = null;
+    var self_owner: ?Def = null;
+    var subject: T = switch (p.base) {
+        .qualified => |q| blk: {
+            const self = try c.written(q.self, .{ .expr = e });
+            const args = try calls.freshArgs(c, q.trait);
+            if (!try eq(&c.table, c.ts.items(args)[0].term(), self)) return error.TraitSubject;
+            trait = .{ .def = q.trait, .args = args };
+            break :blk self;
+        },
+        else => try typeBase(c, e, p),
+    };
+    if (p.base == .res and p.base.res == .self_type) self_owner = p.base.res.self_type;
+    for (names, 0..) |name, i| {
+        const m = if (trait) |r| try paths.member(c.q, c.b.owner, r, name) else try paths.inferred(c.q, c.b.owner, try c.table.resolve(subject), name, self_owner);
+        trait = null;
+        self_owner = null;
+        const args = try calls.freshArgs(c, m.def);
+        const prefix = c.ts.items(try fold.erase(c.ts, m.args));
+        for (prefix, c.ts.items(args)[0..prefix.len]) |a, b| if (!try eq(&c.table, a.term(), b.term())) return error.TraitSubject;
+        if (i + 1 == names.len) if (ownerArgs(p)) |syntax| try explicit(c, e, m.def, args, syntax);
+        subject = try c.ts.make(.{ .alias = .{ .kind = .projection, .def = m.def, .args = try c.table.resolve(args) } });
+    }
+    return subject;
+}
+
 fn lookup(c: anytype, e: Expr, p: *const hir.Path, name: ids.Symbol) anyerror!T {
     if (comptime !@hasDecl(@TypeOf(c.q.*), "inherentImpls")) return error.AssociatedFacts;
-    switch (p.base) {
+    if (p.rest.len == 1) switch (p.base) {
         .qualified => |q| return traitPath(c, e, q.trait, name, try c.written(q.self, .{ .expr = e }), p),
         .res => |r| if (r == .def and c.q.kind(r.def) == .trait) return traitPath(c, e, r.def, name, null, p),
         else => {},
-    }
-    if (ownerArgs(p) != null) {
+    };
+    if (p.rest.len == 1 and ownerArgs(p) != null) {
         if (p.base != .res or p.base.res != .def) return error.ExplicitPathOwner;
         switch (c.q.kind(p.base.res.def)) {
             .struct_, .union_, .enum_, .type_alias, .foreign_type => {},
             else => return error.ExplicitPathOwner,
         }
     }
-    const base = c.table.shallow(try typeBase(c, e, p));
+    const written = if (p.rest.len == 1) try typeBase(c, e, p) else try chain(c, e, p);
+    const base = try calls.known(c, try calls.deferProjections(c, e, written));
     switch (c.ts.get(base)) {
         .adt => |a| if (c.q.kind(a.def) == .enum_) {
             if (try constructor(c, e, a.def, a.args, name)) |t| return t;
         },
-        .alias => return error.UnnormalizedPathBase,
-        .infer => return error.InferredPathBase,
+        .infer => |x| if (x.kind == .general) return error.InferredPathBase,
         else => {},
     }
     if (comptime @hasField(@TypeOf(c.q.*), "db")) if (!c.q.db.indexed) return error.MissingImplIndex;
@@ -541,6 +581,18 @@ test "rust.body method forwarding through fields" {
         .{ "mod m{pub trait B{fn b(&self);}} fn g(x:&dyn m::B){x.b()}", null },
         .{ "trait B{fn b(self);} trait A{type X:B;fn f(self)->Self::X;} fn g<T:A>(x:T){x.f().b()}", null },
         .{ "mod m{pub trait B{fn b(&self);}} fn g(x:&dyn m::B){x.other()}", .no_method },
+        .{ "mod m{pub trait B{fn b(&self);}} trait A{type X:m::B;} fn g<T:A>(x:&T::X){x.b()}", null },
+        .{ "mod m{pub trait B{fn b(&self);}} trait A{type X;} fn g<T:A>(x:&T::X){x.b()}", .no_method },
+        .{ "trait B{const N:u8;fn b(&self)->u8;} trait A{type X:B;} fn g<T:A>(x:&T::X)->u8{T::X::b(x);T::X::N}", null },
+        .{ "trait B{const N:u8;} trait A{type X:B;} fn g<T:A>()->bool{T::X::N}", .mismatched_types },
+        .{ "trait B{const N:u8;} trait A{type X;} fn g<T:A>()->u8{T::X::N}", .no_method },
+        .{ "trait B{const N:u8;} trait C{type Y:B;} trait A{type X:C;} fn g<T:A>()->u8{T::X::Y::N}", null },
+        .{ "trait A{type X;fn a()->u8;} struct W;impl W{const N:u8=0;} impl A for W{type X=W;fn a()->u8{Self::X::N}}", null },
+        .{ "trait A{type X;} struct W;impl W{const N:u8=0;} impl A for W{type X=W;} fn g()->u8{<W as A>::X::N}", null },
+        .{ "trait A{type X;} struct W;impl W{const N:u8=0;} impl A for W{type X=u8;} fn g()->u8{<W as A>::X::N}", .no_method },
+        .{ "trait A{type X;} struct W;impl W{const N:u8=0;} impl A for u8{type X=W;} fn g()->u8{<<u8 as A>::X>::N}", null },
+        .{ "trait A<V>{fn a(&self,v:V);} impl A<u8> for u32{fn a(&self,v:u8){}} impl A<bool> for u32{fn a(&self,v:bool){}} fn g(x:&u32){A::<u8>::a(x,1)}", null },
+        .{ "trait A<V>{fn a(&self,v:V);} impl A<u8> for u32{fn a(&self,v:u8){}} impl A<bool> for u32{fn a(&self,v:bool){}} fn g(x:&u32,y:u8){A::<bool>::a(x,y)}", .mismatched_types },
         .{ qualified ++ "impl m::A for Q {fn f(&self)->u8{self.0.f()}}", null },
         .{ qualified ++ "fn g(x:Q)->u8{x.0.f()}", .no_method },
         .{ "struct P; struct Q(P); trait A{fn f(&self);} impl A for Q{fn f(&self){self.0.f()}}", .no_method },

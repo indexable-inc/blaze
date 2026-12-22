@@ -329,9 +329,10 @@ fn proveGoal(c: anytype, s: anytype, pred: T) anyerror!solver.Result {
     if (goal.regions != 0 or goal.term.sort != .ty) return first;
     var rhs = try c.table.resolve(goal.term.term());
     const args = try c.table.resolve(goal.args);
-    // A parameter bound can prove the trait without fixing its associated
-    // type. Preserve that projection when there is no concrete normal form.
-    if (!args.isLocal() and c.ts.items(args).len != 0 and c.ts.tag(c.ts.items(args)[0].term()) == .param) {
+    // A bound on a parameter, or on an associated type of one, can prove the
+    // trait without fixing its associated type. Preserve that projection when
+    // there is no concrete normal form.
+    if (!args.isLocal() and c.ts.items(args).len != 0 and (c.ts.tag(c.ts.items(args)[0].term()) == .param or c.ts.tag(c.ts.items(args)[0].term()) == .alias)) {
         const tr = c.q.parent(goal.def) orelse return error.MissingProjectionParent;
         if ((try c.q.generics(tr)).count() == c.ts.items(args).len) {
             const alias = try c.ts.make(.{ .alias = .{ .kind = .projection, .def = goal.def, .args = args } });
@@ -685,12 +686,11 @@ fn select(c: anytype, e: Expr, x: Method, initial: T) !T {
                 array = base;
                 base = try c.ts.make(.{ .slice = .{ .elem = a.elem } });
             },
-            .adt, .param, .dynamic => {
+            .adt, .param, .dynamic, .alias => {
                 base = try @import("operator.zig").deref(c, &s, base) orelse break;
                 try c.adjust(x.receiver, .{ .deref = .not }, base);
                 overloaded = true;
             },
-            .alias => return error.UnnormalizedReceiver,
             else => break,
         }
     } else return error.MethodDerefDepth;
