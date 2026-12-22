@@ -472,7 +472,7 @@ test "rust.host a compiler probe with a gap anywhere is never rejected" {
     var ctx = Context{ .host = "host", .target = "target", .out_dir = "/out", .read = Input.wrong };
     try t.expectEqualStrings("mismatched_types in fn_ probe::wrong at -:1: pub fn wrong() -> bool { 42u8 }", (try run(a, args, ctx)).rejected);
     ctx.read = Input.both;
-    try t.expectEqualStrings("async opaque definition in fn_ probe::later at -:2: pub async fn later() {}", (try run(a, args, ctx)).gap);
+    try t.expectEqualStrings("GapAsyncProbe in fn_ probe::later at -:2: pub async fn later() {}", (try run(a, args, ctx)).gap);
     // A feature is known when a library declares or enables it.
     const Library = struct {
         fn read(_: A, _: S) !S {

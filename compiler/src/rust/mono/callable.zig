@@ -31,7 +31,7 @@ pub fn find(queue: anytype, key: T) anyerror!bool {
             _ = try b.local(.unit);
             const value = ts.items(f.args)[0].term();
             const self = try b.local(try ts.make(.{ .ref = .{ .ty = value, .mutability = .mut, .region = .re_erased } }));
-            try b.end(.{ .drop = .{ .place = try b.project(self, .deref), .target = @fromBackingInt(1), .unwind = .unreachable_ } });
+            try b.end(.{ .drop = .{ .place = try b.project(self, .deref), .target = @fromBackingInt(1), .unwind = b.unwind } });
             try b.end(.return_);
             try b.finish(queue, key, 1);
             return true;
@@ -72,6 +72,8 @@ const Builder = struct {
     operands: std.ArrayList(g.Operand) = .empty,
     statements: std.ArrayList(g.Statement) = .empty,
     blocks: std.ArrayList(g.BlockInfo) = .empty,
+    /// How a call that owes nothing on the way out unwinds. `unreachable_` where a panic aborts.
+    unwind: g.Unwind,
 
     fn local(b: *Builder, t: T) !g.Local {
         try b.locals.append(b.a, .{ .ty = t, .mutable = true, .origin = b.origin });
@@ -90,6 +92,17 @@ const Builder = struct {
             break :blk last.start + last.len;
         };
         try b.blocks.append(b.a, .{ .origin = b.origin, .terminator = terminator, .statements = .{ .start = from, .len = @intCast(b.statements.items.len - from) } });
+    }
+
+    /// Ends a program point that only a panic reaches: drops `l`, then goes on with the panic at `next`.
+    fn dropUnwinding(b: *Builder, l: g.Local, next: usize) !void {
+        try b.end(.{ .drop = .{ .place = .of(l), .target = @fromBackingInt(@intCast(next)), .unwind = .terminate } });
+        b.blocks.items[b.blocks.items.len - 1].cleanup = true;
+    }
+
+    fn resumeUnwinding(b: *Builder) !void {
+        try b.end(.unwind_resume);
+        b.blocks.items[b.blocks.items.len - 1].cleanup = true;
     }
 
     fn finish(b: *Builder, queue: anytype, key: T, args: u32) !void {
@@ -143,7 +156,7 @@ pub fn byValue(queue: anytype, item: T, source: T) !T {
     try b.operands.append(b.a, .{ .move = try b.project(self, .deref) });
     for (written[1..n]) |t| try b.operands.append(b.a, .{ .move = .of(try b.local(t.term())) });
     const diverges = written[n].term() == T.never;
-    try b.end(.{ .call = .{ .callee = .{ .constant = .{ .ty = item, .value = .zero_sized } }, .args = .{ .start = 0, .len = n }, .dest = .of(out), .target = if (diverges) null else @fromBackingInt(1), .unwind = .unreachable_ } });
+    try b.end(.{ .call = .{ .callee = .{ .constant = .{ .ty = item, .value = .zero_sized } }, .args = .{ .start = 0, .len = n }, .dest = .of(out), .target = if (diverges) null else @fromBackingInt(1), .unwind = b.unwind } });
     if (!diverges) try b.end(.return_);
     try b.finish(queue, key, n);
     return key;
@@ -181,7 +194,7 @@ pub fn pointed(queue: anytype, closure: T, pointer: T) !T {
     for (0..n) |i| try b.operands.append(b.a, .{ .move = .of(@fromBackingInt(@intCast(i + 1))) });
     const target = try ts.make(.{ .fn_def = .{ .def = c.def, .args = c.args } });
     const diverges = types[n].term() == T.never;
-    try b.end(.{ .call = .{ .callee = .{ .constant = .{ .ty = target, .value = .zero_sized } }, .args = .{ .start = 0, .len = n + 1 }, .dest = .of(out), .target = if (diverges) null else @fromBackingInt(1), .unwind = .unreachable_ } });
+    try b.end(.{ .call = .{ .callee = .{ .constant = .{ .ty = target, .value = .zero_sized } }, .args = .{ .start = 0, .len = n + 1 }, .dest = .of(out), .target = if (diverges) null else @fromBackingInt(1), .unwind = b.unwind } });
     if (!diverges) try b.end(.return_);
     try b.finishAs(queue, key, n, sig.flags);
     return key;
@@ -189,7 +202,7 @@ pub fn pointed(queue: anytype, closure: T, pointer: T) !T {
 
 /// A `#[track_caller]` function called from here reports where the library declares the method, as in rustc.
 fn start(queue: anytype, key: T) !Builder {
-    return .{ .a = queue.a, .origin = adapters.definitionSite(queue.q, queue.ts.get(key).fn_def.def).origin };
+    return .{ .a = queue.a, .unwind = if (queue.panic == .unwind) .resume_ else .unreachable_, .origin = adapters.definitionSite(queue.q, queue.ts.get(key).fn_def.def).origin };
 }
 
 fn constructor(queue: anytype, key: T) !void {
@@ -280,7 +293,7 @@ fn clone(queue: anytype, key: T) !bool {
         const new = try b.local(field);
         value.* = .{ .move = .of(new) };
         try b.operands.append(b.a, .{ .copy = .of(ref) });
-        try b.end(.{ .call = .{ .callee = .{ .constant = .{ .ty = item, .value = .zero_sized } }, .args = .{ .start = @intCast(i), .len = 1 }, .dest = .of(new), .target = @fromBackingInt(@intCast(i + 1)), .unwind = .unreachable_ } });
+        try b.end(.{ .call = .{ .callee = .{ .constant = .{ .ty = item, .value = .zero_sized } }, .args = .{ .start = @intCast(i), .len = 1 }, .dest = .of(new), .target = @fromBackingInt(@intCast(i + 1)), .unwind = if (b.unwind == .resume_ and i != 0) .{ .cleanup = @fromBackingInt(@intCast(fields.len + i)) } else b.unwind } });
     }
     try b.operands.appendSlice(b.a, values);
     try b.statements.append(b.a, .{ .assign = .{ .place = .of(out), .value = .{ .aggregate = .{
@@ -288,6 +301,11 @@ fn clone(queue: anytype, key: T) !bool {
         .fields = .{ .start = @intCast(fields.len), .len = @intCast(fields.len) },
     } } } });
     try b.end(.return_);
+    // The clones made before the one that panics, last first. Block `fields.len + i` drops clone `i - 1`.
+    if (b.unwind == .resume_ and fields.len > 1) {
+        for (values[0 .. fields.len - 1], 0..) |value, i| try b.dropUnwinding(value.move.local, if (i == 0) 2 * fields.len else fields.len + i);
+        try b.resumeUnwinding();
+    }
     try b.finish(queue, key, 1);
     return true;
 }
@@ -329,11 +347,17 @@ fn method(queue: anytype, key: T, wanted: ty.ClosureKind, callable: T, tuple: T)
     };
     for (fields, 0..) |t, i| try b.operands.append(b.a, .{ .move = try b.project(args, .{ .field = .{ .index = @intCast(i), .ty = t.term() } }) });
     const diverges = written[2].term() == T.never;
-    try b.end(.{ .call = .{ .callee = callee, .args = .{ .start = 0, .len = @intCast(b.operands.items.len) }, .dest = .of(out), .target = if (diverges) null else @fromBackingInt(1), .unwind = .unreachable_ } });
+    const landing: u32 = if (diverges) 1 else 3;
+    const lands = owned and b.unwind == .resume_;
+    try b.end(.{ .call = .{ .callee = callee, .args = .{ .start = 0, .len = @intCast(b.operands.items.len) }, .dest = .of(out), .target = if (diverges) null else @fromBackingInt(1), .unwind = if (lands) .{ .cleanup = @fromBackingInt(landing) } else b.unwind } });
     if (!diverges) {
         // `call_once` owns the closure, and a body that only borrows it leaves it whole.
-        if (owned) try b.end(.{ .drop = .{ .place = .of(self), .target = @fromBackingInt(2), .unwind = .unreachable_ } });
+        if (owned) try b.end(.{ .drop = .{ .place = .of(self), .target = @fromBackingInt(2), .unwind = b.unwind } });
         try b.end(.return_);
+    }
+    if (lands) {
+        try b.dropUnwinding(self, landing + 1);
+        try b.resumeUnwinding();
     }
     try b.finish(queue, key, 2);
 }

@@ -261,7 +261,6 @@ pub fn needsLocation(ts: ty.Types, body: *const g.Body, opts: Options, block: g.
 }
 
 pub fn emit(c: *Context, call: @FieldType(g.Terminator, "call"), opts: Options) !void {
-    if (call.unwind != .unreachable_) return error.GapCallUnwind;
     const target = if (call.target) |t| try c.blockId(t) else null;
     const dest = try c.slot(call.dest);
     if (target == null and dest.t != ty.Ty.never) return error.InvalidDivergingCall;
@@ -354,6 +353,7 @@ pub fn emit(c: *Context, call: @FieldType(g.Terminator, "call"), opts: Options) 
     var signature = plan.signature();
     signature.variadic = sig.flags.variadic;
     const v = try b.invoke(callee, signature, out.args[0..@min(plan.count, limit)]);
+    try @import("unwind.zig").leave(c, call.unwind);
     if (pair_slot != ssa.NONE) {
         const pair = Pair{ .lo = try b.load64(pair_slot, 0), .hi = try b.load64(pair_slot, 8) };
         try values.put(c, dest, .{ .pair = pair });

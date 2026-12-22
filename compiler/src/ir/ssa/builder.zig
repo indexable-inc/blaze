@@ -730,6 +730,24 @@ pub const SsaBuilder = struct {
         });
     }
 
+    /// Ends the block after the call that was just emitted. `pad` must be new, get no other
+    /// predecessor and start with `caught`.
+    pub fn unwind(self: *SsaBuilder, normal: BlockId, pad: BlockId) !void {
+        const block = &self.blocks.items[self.current_block];
+        std.debug.assert(!block.terminated and self.pending_store.len == 0);
+        const last = self.insts.items(.op)[block.body.items[block.body.items.len - 1]];
+        std.debug.assert(last == .call or last == .call_indirect);
+        try self.addPred(normal, self.current_block);
+        try self.addPred(pad, self.current_block);
+        self.blocks.items[self.current_block].terminated = true;
+        _ = try self.emitBody(.{ .op = .unwind, .ty = .void, .rhs = pad, .aux = normal });
+    }
+
+    pub fn caught(self: *SsaBuilder, landing: Op.Landing) !ValueId {
+        std.debug.assert(self.blocks.items[self.current_block].body.items.len == 0);
+        return self.emitBody(.{ .op = .caught, .ty = .ptr, .aux = @backingInt(landing) });
+    }
+
     pub fn trap(self: *SsaBuilder) !void {
         self.flushPendingStores();
         std.debug.assert(!self.blocks.items[self.current_block].terminated);

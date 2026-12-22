@@ -160,11 +160,12 @@ fn Builder(comptime Names: type) type {
         }
         pub fn child(b: *B, i: I) Error!ids.Def {
             if (!b.scope.indexed) {
-                for (b.names.children(b.scope.owner)) |d| try b.children.put(b.a, b.names.row(d).place, d);
+                // The items of a `const {}` block have a module at the place of the constant.
+                for (b.names.children(b.scope.owner)) |d| if (b.names.row(d).kind != .module) try b.children.put(b.a, b.names.row(d).place, d);
                 b.scope.indexed = true;
             }
             const place = b.placeOf(i);
-            if (b.children.get(place)) |d| if (b.names.row(d).kind != .module) return d;
+            if (b.children.get(place)) |d| return d;
             // A block with declarations has its own module in names.
             if (comptime @TypeOf(b.names.*) == @import("../../names/crate.zig").Crate) {
                 if (b.names.owners.get(place)) |d| if (b.names.row(d).kind != .module or b.tree().tag(i) == .item_mod) return d;

@@ -33,26 +33,28 @@ pub fn attributes(c: *Crate, walk: anytype) !void {
             try @import("attributes.zig").allocatorShim(c, walk, d);
         if (state.alloc_error) |p| if (std.meta.eql(p, row.place))
             try @import("attributes.zig").failureShim(c, walk, d);
+        var copy = false;
         for (c.attrs(d)) |at| {
             const t = c.ast(at.buffer);
             if (t.tag(at.node) != .attr or c.proc(at) != null) continue;
             const attr = t.as(.attr, at.node);
             const derived = state.derives.get(at) orelse try @import("attributes.zig").settleDerive(c, c.scope(d), at);
             if (derived) |is_const| {
-                try list(c, walk, d, at, attr.args, is_const);
+                try list(c, walk, d, at, attr.args, is_const, &copy);
                 continue;
             }
             const path = t.as(.path, attr.path);
             if (path.segments.len != 1 or path.global == .yes) continue;
             const name = c.view(at.buffer).word(@backingInt(t.token(t.list(path.segments)[0])));
             if (!deferred(name)) continue;
-            try list(c, walk, d, at, attr.args, eq(name, "derive_const"));
+            try list(c, walk, d, at, attr.args, eq(name, "derive_const"), &copy);
         }
     }
     try @import("attributes.zig").finish(c);
 }
 
-fn list(c: *Crate, walk: anytype, d: Def, at: Place, args: tree.Range, is_const: bool) !void {
+/// `copy`: whether this list or one before it derives Copy.
+fn list(c: *Crate, walk: anytype, d: Def, at: Place, args: tree.Range, is_const: bool, copy: *bool) !void {
     const v = c.view(at.buffer);
     const tags = v.tokens.tags;
     var i = @backingInt(args.start);
@@ -61,6 +63,7 @@ fn list(c: *Crate, walk: anytype, d: Def, at: Place, args: tree.Range, is_const:
     i += 1;
     const scope = c.scope(d);
     var segments: std.ArrayList(ids.Symbol) = .empty;
+    var found: std.ArrayList(struct { tok: u32, home: *const Crate, name: Str }) = .empty;
     while (i < end - 1) {
         segments.clearRetainingCapacity();
         const outer = i;
@@ -99,6 +102,12 @@ fn list(c: *Crate, walk: anytype, d: Def, at: Place, args: tree.Range, is_const:
             continue;
         };
         const name = c.text(if (key == .empty) c.row(m).name else key);
+        copy.* = copy.* or eq(name, "Copy");
+        try found.append(c.a, .{ .tok = tok, .home = h, .name = name });
+    }
+    for (found.items) |x| {
+        const tok = x.tok;
+        const name = x.name;
         const row = c.row(d);
         if (row.kind == .foreign_type) {
             // An outer attribute receives the entire foreign block, including
@@ -113,7 +122,7 @@ fn list(c: *Crate, walk: anytype, d: Def, at: Place, args: tree.Range, is_const:
             } else try c.fault(at, .invalid_attribute, "derive on foreign type");
             continue;
         }
-        const result = derive(c, h, d, name, v.origin(tok), is_const) catch |err| {
+        const result = derive(c, x.home, d, name, v.origin(tok), is_const, copy.*) catch |err| {
             if (err == error.OutOfMemory) return error.OutOfMemory;
             try c.fault(at, .gap, try std.fmt.allocPrint(c.a, "{s}: {s}", .{ name, @errorName(err) }));
             continue;
@@ -150,7 +159,10 @@ fn packedRepr(c: *const Crate, d: Def) bool {
     return false;
 }
 
-fn derive(c: *Crate, h: *const Crate, d: Def, name: Str, origin: Tokens.Origin, is_const: bool) !Tokens {
+/// Each field's type must have the trait. The impl may be const although the field's is not.
+const check = "if false{const fn __is<T:__Trait+?__Sized>(_:&T){}";
+
+fn derive(c: *Crate, h: *const Crate, d: Def, name: Str, origin: Tokens.Origin, is_const: bool, copies: bool) !Tokens {
     const key = std.meta.stringToEnum(Key, name) orelse return error.UnsupportedDerive;
     const p = c.row(d).place;
     const t = c.ast(p.buffer);
@@ -206,7 +218,11 @@ fn derive(c: *Crate, h: *const Crate, d: Def, name: Str, origin: Tokens.Origin, 
                 .Default => "()->Self {",
                 else => unreachable,
             });
-            try construct.write(c, p, &out, &spans, if (key == .Clone) .clone else if (key == .PartialEq) .equal else .default, is_packed, fun);
+            if (key == .Clone and copies and !union_clone and !generics.types(c, p, g)) {
+                try out.appendSlice(a, check);
+                try construct.write(c, p, &out, &spans, .check, is_packed, fun);
+                try out.appendSlice(a, "}*self");
+            } else try construct.write(c, p, &out, &spans, if (key == .Clone) .clone else if (key == .PartialEq) .equal else .default, is_packed, fun);
             try out.appendSlice(a, "}");
         },
         .Eq => {
@@ -214,7 +230,7 @@ fn derive(c: *Crate, h: *const Crate, d: Def, name: Str, origin: Tokens.Origin, 
                 if (eq(h.text(item.name), "assert_receiver_is_total_eq") and h.row(item.def).parent == trait) break item.def;
             } else return error.MissingEqualityCheck;
             const fun = c.text(c.row(method).name);
-            try out.print(a, "fn {s}(&self){{if false{{", .{fun});
+            try out.print(a, "fn {s}(&self){{{s}", .{ fun, check });
             try construct.write(c, p, &out, &spans, .check, is_packed, fun);
             try out.appendSlice(a, "}}");
         },
@@ -260,6 +276,7 @@ fn derive(c: *Crate, h: *const Crate, d: Def, name: Str, origin: Tokens.Origin, 
     const ds = try c.intern("__Disc");
     const fs = try c.intern("__Fmt");
     const rs = try c.intern("__Return");
+    const zs = try c.intern("__Sized");
     const source = c.view(p.buffer);
     var copied = spans.items;
     for (v.tokens.text, origins, v.tokens.starts.?, 0..) |s, *o, offset, i| {
@@ -273,7 +290,7 @@ fn derive(c: *Crate, h: *const Crate, d: Def, name: Str, origin: Tokens.Origin, 
         o.* = origin;
         o.joint = v.origin(@intCast(i)).joint;
         if (s == .empty or v.tokens.tags[i] == .raw_ident) continue;
-        const def = if (s == ts) (if (v.tokens.tags[i + 1] == .colon_colon) method else trait) else if (s == es) equality else if (s == ps) copy else if (s == ms) marker else if (s == hs) state else if (s == os) ordering else if (s == qs) option else if (s == ds) try discriminant(c, h) else if (s == fs) helpers.receiver else if (s == rs) helpers.result else continue;
+        const def = if (s == ts) (if (v.tokens.tags[i + 1] == .colon_colon) method else trait) else if (s == es) equality else if (s == ps) copy else if (s == ms) marker else if (s == hs) state else if (s == os) ordering else if (s == qs) option else if (s == ds) try discriminant(c, h) else if (s == fs) helpers.receiver else if (s == rs) helpers.result else if (s == zs) lang(c, h, "sized") orelse return error.MissingSized else continue;
         if (def == Def.none) return error.DeriveBindingCollision;
         try c.direct.put(a, .{ .buffer = target, .token = @intCast(i) }, def);
     }
@@ -324,6 +341,7 @@ test "rust.builtin ten field expansion" {
         fn read(_: std.mem.Allocator, _: Str) anyerror!Str {
             return
             \\#[rustc_diagnostic_item="Clone"] trait Duplicate {fn dup(&self)->Self;}
+            \\#[lang="sized"] trait Size {}
             \\pub struct Record(u8,u8,u8,u8,u8,u8,u8,u8,u8,u8);
             ;
         }
@@ -341,11 +359,15 @@ test "rust.builtin ten field expansion" {
     const now = @import("../../../accel/platform.zig").now;
     const fast = @import("builtin").mode == .fast;
     const n = if (fast) 4096 else 1;
-    const warm = try derive(&c, &c, d, "Clone", origin, false);
+    const warm = try derive(&c, &c, d, "Clone", origin, false, false);
     try t.expectEqual(10, std.mem.countScalar(ids.Symbol, warm.text, try c.intern("dup")) - 1);
+    // A type that is Copy is read in one piece. Its fields are only checked, as they are not const in a const impl.
+    const whole = try derive(&c, &c, d, "Clone", origin, true, true);
+    try t.expectEqual(1, std.mem.countScalar(ids.Symbol, whole.text, try c.intern("dup")));
+    try t.expectEqual(11, std.mem.countScalar(ids.Symbol, whole.text, try c.intern("__is")));
     const start = now();
     for (0..n) |_| {
-        const tokens = try derive(&c, &c, d, "Clone", origin, false);
+        const tokens = try derive(&c, &c, d, "Clone", origin, false, false);
         std.mem.doNotOptimizeAway(tokens);
     }
     if (fast) std.debug.print("ten fields: {d} ns per token expansion\n", .{(now() - start) / n});
