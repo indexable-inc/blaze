@@ -51,7 +51,17 @@ pub const Location = struct {
     text: ?S,
 };
 
+pub const Diagnostic = struct {
+    level: enum(u8) { err, warning, note, help },
+    message: S,
+    spans: []const b.Span,
+    parent: ?usize,
+};
+
 pub const Server = struct {
+    diagnostics: std.ArrayList(Diagnostic) = .empty,
+    saved: std.ArrayList(b.Span) = .empty,
+
     a: std.mem.Allocator,
     spans: []const Location,
     env: Map(?S) = .empty,
@@ -65,6 +75,35 @@ pub const Server = struct {
     streams: std.ArrayList(Trees) = .empty,
     shared: std.ArrayList(bool) = .empty,
     remaining: usize = 2_000_000,
+
+    fn diagnostic(s: *Server, r: *b.Reader, parent: ?usize, depth: u8) anyerror!void {
+        if (depth > 64 or s.diagnostics.items.len >= 65536) return error.MacroDiagnosticLimit;
+        const level = try r.number(u8);
+        if (level > 3) return error.InvalidDiagnosticLevel;
+        const message = try s.a.dupe(u8, try r.text());
+        const count = try r.number(u64);
+        if (count > r.rest.len / 4) return error.TruncatedBridgeFrame;
+        const spans = try s.a.alloc(b.Span, @intCast(count));
+        for (spans) |*id| {
+            id.* = try r.handle(b.Span);
+            _ = try s.location(id.*);
+        }
+        const index = s.diagnostics.items.len;
+        try s.diagnostics.append(s.a, .{ .level = @fromBackingInt(level), .message = message, .parent = parent, .spans = spans });
+        const children = try r.number(u64);
+        if (children > r.rest.len / 25) return error.TruncatedBridgeFrame;
+        for (0..@as(usize, @intCast(children))) |_| try s.diagnostic(r, index, depth + 1);
+    }
+
+    fn identifier(w: *b.Writer, text: S) !void {
+        var valid = text.len != 0;
+        for (text, 0..) |ch, i| {
+            if (ch >= 128) return error.UnsupportedMacroIdentifierNormalization;
+            if (ch != '_' and !std.ascii.isAlphabetic(ch) and !(i != 0 and std.ascii.isDigit(ch))) valid = false;
+        }
+        try w.flag(!valid);
+        if (valid) try w.text(text);
+    }
 
     fn charge(s: *Server, n: usize) !void {
         s.remaining = std.math.sub(usize, s.remaining, n) catch return error.MacroTokenBudgetExceeded;
@@ -230,7 +269,20 @@ pub const Server = struct {
                     else => unreachable,
                 }
             },
-            .literal_from_str, .emit_diagnostic, .ts_expand_expr, .ts_from_str, .ts_to_string, .span_debug, .span_start, .span_end, .span_join, .span_subspan, .span_resolved_at, .span_save_span, .span_recover_proc_macro_span, .symbol_normalize_and_validate_ident => {
+            .emit_diagnostic => try s.diagnostic(&r, null, 0),
+            .symbol_normalize_and_validate_ident => try identifier(&w, try r.text()),
+            .span_save_span => {
+                const span = try r.handle(b.Span);
+                _ = try s.location(span);
+                try w.number(u64, s.saved.items.len);
+                try s.saved.append(s.a, span);
+            },
+            .span_recover_proc_macro_span => {
+                const index = try r.number(u64);
+                if (index >= s.saved.items.len) return error.UnknownSavedSpan;
+                try w.handle(s.saved.items[@intCast(index)]);
+            },
+            .literal_from_str, .ts_expand_expr, .ts_from_str, .ts_to_string, .span_debug, .span_start, .span_end, .span_join, .span_subspan, .span_resolved_at => {
                 s.refused = @tagName(op);
                 return error.UnsupportedBridgeMethod;
             },
