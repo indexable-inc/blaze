@@ -901,13 +901,11 @@ pub fn Constraints(comptime Q: type) type {
                 try s.pass(items[1].term(), sig);
                 return sig.output;
             };
-            if (try s.select(tr, header, 0)) |inst| {
-                const imp = try s.q.impl(inst.def);
-                const item = imp.provides(s.q, alias.def);
-                const given = try s.q.typeOf(item orelse alias.def);
-                const with = if (item != null) try solve.concat(s.ts, s.ts.items(inst.args), items[count..]) else args;
-                return s.land(try fold.subst(s.ts, given, with), .unknown);
-            }
+            // An item that the impl leaves out is found below.
+            if (try s.select(tr, header, 0)) |inst| if ((try s.q.impl(inst.def)).provides(s.q, alias.def)) |item| {
+                const with = try solve.concat(s.ts, s.ts.items(inst.args), items[count..]);
+                return s.land(try fold.subst(s.ts, try s.q.typeOf(item), with), .unknown);
+            };
             const before = try s.erase(t);
             var after = before;
             const snap = s.table.snapshot();

@@ -50,8 +50,9 @@ pub fn resolveInstance(s: anytype, method: Def, args: Term) !Instance {
     if (impl.provides(s.q, method)) |id| {
         return .{ .def = id, .args = try join(s.table.a, ts, ts.items(chosen.args), all[n..]) };
     }
-    // A missing item can also come from a less specialized impl.
-    if ((try s.q.trait(parent)).flags.specialization) return error.InheritedSpecializedItem;
+    if (comptime @hasDecl(std.meta.Child(@TypeOf(s)), "inherited")) if (try s.inherited(parent, trait_args, chosen.def, method)) |from| {
+        return .{ .def = from.def, .args = try join(s.table.a, ts, ts.items(from.args), all[n..]) };
+    };
     return .{ .def = method, .args = args };
 }
 

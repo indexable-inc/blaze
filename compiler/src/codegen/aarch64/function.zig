@@ -23,6 +23,7 @@ const RodataPatch = types.RodataPatch;
 const BranchPatch = types.BranchPatch;
 const Move = types.Move;
 const regalloc = @import("regalloc.zig");
+const check = @import("regalloc_decode.zig");
 const arithmetic = @import("arithmetic.zig");
 const emit = @import("emit.zig");
 const dstRegOr = emit.dstRegOr;
@@ -107,6 +108,7 @@ pub fn compileFunction(
     var fuel_trap_patches: std.ArrayListUnmanaged(u32) = .empty;
     var phi_moves: std.ArrayListUnmanaged(Move) = .empty;
 
+    var marks: std.ArrayListUnmanaged(check.Mark) = .empty;
     const calls: Calls = .{ .allocator = allocator, .code = code, .func = func, .mode = mode, .locs = locs };
 
     for (func.blocks.items, 0..) |blk, b_idx_usize| {
@@ -114,8 +116,14 @@ pub fn compileFunction(
         block_word_off[b_idx] = @intCast(code.items.len);
 
         var i: u32 = blk.inst_start + 1;
-        if (mode == .native and blk.inst_end - i == 4 and try emitByteFill(allocator, code, func, allocation, b_idx, i)) i += 3;
+        const fill: u32 = @intCast(code.items.len);
+        if (mode == .native and blk.inst_end - i == 4 and try emitByteFill(allocator, code, func, allocation, b_idx, i)) {
+            // The loop bound comes from the header's compare, not from an operand.
+            if (check.on) try marks.append(scratch, .{ .inst = i, .pos = fill, .extra = rhss[rhss[i] + 1] });
+            i += 3;
+        }
         while (i < blk.inst_end) : (i += 1) {
+            if (check.on) try marks.append(scratch, .{ .inst = i, .pos = @intCast(code.items.len) });
             const op = ops[i];
             const dst = locs[i];
             if (scalars.len != 0) switch (scalars[i]) {
@@ -492,6 +500,19 @@ pub fn compileFunction(
     }
 
     try frame.finish(allocator, code, mode, &allocation, div_trap_patches.items, fuel_trap_patches.items, branch_patches.items, block_word_off);
+    if (check.on) try check.verify(scratch, func, mode, &allocation, callee_clobbers, .{
+        .code = code.items,
+        .marks = marks.items,
+        .starts = block_word_off,
+        .vectors = vectors,
+        .branches = branch_patches.items,
+        .trapped = div_trap_patches.items.len + fuel_trap_patches.items.len != 0,
+        .calls = call_patches.items,
+        .functions = fn_addr_patches.items,
+        .rodata = rodata_patches.items,
+        .globals = global_patches.items,
+        .externs = extern_patches.items,
+    }, syscall_target == .linux_jit);
     if (cold.len != 0) @import("branch.zig").hintCold(cold, code.items, branch_patches.items);
     if (mode == .native) code.items.len = try @import("peephole.zig").optimize(scratch, code.items, .strict, .{
         .last_use = last_use.items,
