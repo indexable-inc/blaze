@@ -266,7 +266,7 @@ fn package(name: S, file: S) struct { S, S } {
 fn covered(rung: Rung) bool {
     return switch (rung) {
         .lex, .syntax, .graph, .names, .items, .bodies, .flow => true,
-        .code, .run, .reject => false,
+        .code, .run, .reject, .tests => false,
     };
 }
 

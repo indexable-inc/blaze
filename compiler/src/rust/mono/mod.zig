@@ -62,7 +62,6 @@ pub const Root = struct { name: S, scalar: tys.Prim, arity: ?usize = null };
 
 pub const Product = struct {
     roots: []const Root = &.{},
-    test_mode: bool = false,
     /// Makes every instance that the library shares once more, and refuses the program at a difference.
     compare: bool = false,
     /// The C convention of the machine that runs the program. Null refuses every C function by name.
@@ -1603,7 +1602,6 @@ pub fn fromDatabase(a: A, db: *DB, root: *const names.Crate, workers: ?*work.Wor
         return queue.measure(m.backing, m.coverage, workers, root);
     };
     if (out.roots.len != 0) {
-        if (out.test_mode) return error.ConflictingRoots;
         for (out.roots, 0..) |request, i| {
             const path = [_]ids.Symbol{try root.intern(request.name)};
             const found = root.table.resolve(root.table.root, .values, &path, .scope) orelse return error.MissingRoot;
@@ -1623,22 +1621,22 @@ pub fn fromDatabase(a: A, db: *DB, root: *const names.Crate, workers: ?*work.Wor
         if (queue.sections.begins()) return error.GapLinkSection;
         return;
     }
-    if (out.test_mode) return @import("test_program.zig").build(&queue, root, workers);
     var wrap = false;
     {
         // The entry point can be private. Export lookup hides it.
-        const path = [_]ids.Symbol{try root.intern("main")};
-        const found = root.table.resolve(root.table.root, .values, &path, .scope) orelse return error.MissingMain;
-        if (found.unresolved != 0) return error.InvalidMain;
-        const res = found.res;
-        if (res != .def or q.kind(res.def) != .fn_) return error.InvalidMain;
-        const d = res.def;
+        const d = if (root.harness != Def.none) root.harness else named: {
+            const path = [_]ids.Symbol{try root.intern("main")};
+            const found = root.table.resolve(root.table.root, .values, &path, .scope) orelse return error.MissingMain;
+            if (found.unresolved != 0) return error.InvalidMain;
+            if (found.res != .def or q.kind(found.res.def) != .fn_) return error.InvalidMain;
+            break :named found.res.def;
+        };
         if ((try q.generics(d)).count() != 0) return error.GenericMain;
         const sig = queue.ts.get((try q.signature(d)).sig).sig;
 
         const params = queue.ts.items(sig.tys);
         if (sig.flags.variadic) return error.GapMainAbi;
-        if (has(&q, root.table.root, .no_main)) {
+        if (root.harness == Def.none and has(&q, root.table.root, .no_main)) {
             // The C runtime passes the arguments in any case.
             const plain = switch (params.len) {
                 1 => true,

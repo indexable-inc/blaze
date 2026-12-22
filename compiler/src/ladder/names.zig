@@ -689,7 +689,7 @@ pub fn covers(stage: Stage, rung: Rung) bool {
         .bodies => .bodies,
         .flow => .flow,
         .code => .code,
-        .run, .reject => return false,
+        .run, .reject, .tests => return false,
     };
     return @backingInt(stage) >= @backingInt(first);
 }
@@ -741,7 +741,7 @@ fn record(a: A, part: *parts.Part, group: ledger.Group, pkg: Package, r: *Result
             .bodies => .{ .measured = true, .done = r.bodies.done(), .total = r.bodies.total(), .ns = r.bodies.ns, .instructions = r.bodies.instructions },
             .flow => .{ .measured = true, .done = r.flow.done(), .total = r.flow.total(), .ns = r.flow.ns, .instructions = r.flow.instructions },
             .code => .{ .measured = true, .done = r.code.stats.count, .total = r.code.total, .ns = r.code.ns, .instructions = r.code.instructions },
-            .run, .reject => unreachable,
+            .run, .reject, .tests => unreachable,
         });
     };
     const shown = @import("../rust/paths.zig").shown;
