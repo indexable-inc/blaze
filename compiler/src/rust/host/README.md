@@ -139,8 +139,6 @@ A macro reads the manifest first and, if that fails, the package that calls it a
 The program only opens the library, so a change of how macros run compiles none of them again.
 A script's key has the digest of what its macros gave (`Cache.asks`, `Cache.with`), not of the library that ran them:
 a new library asks again, and the same answers start no script. `HOST/<asks>/answers` holds that digest.
-`--macros-native` compares its answers with those of the programs that the older compiler left. Those
-are used only where ours does not compile.
 
 A probe answer that is wrong selects the wrong flag without a message. After a change to `probe.zig`,
 `names/gates.zig` or `names/stability.zig`, run `zig build ladder-score && python3 -I

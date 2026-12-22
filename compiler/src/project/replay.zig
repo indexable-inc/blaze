@@ -21,7 +21,7 @@ fn storeOf(a: A, io: Io, home: S) !?host.images.Store {
 
 /// The programs of the store that a plan asked for. While they are the same, so are the outputs that it got.
 pub const Uses = struct {
-    programs: []const struct { id: [32]u8, by: ?host.images.Compiler } = &.{},
+    programs: []const struct { id: [32]u8, by: ?[32]u8 } = &.{},
     /// Set when a program was there and its output was not: then any later run can bring it.
     unsettled: ?S = null,
 
@@ -194,25 +194,24 @@ test "project the library is read again only for programs that it asked for" {
     const store: host.images.Store = .{ .io = t.io, .home = home, .tools = "", .count = 3, .native = native };
     var later = store;
     later.count = 4;
-    const Compiler = host.images.Compiler;
     const Program = std.meta.Elem(@FieldType(Uses, "programs"));
-    const asked = [_]Program{ .{ .id = @splat(1), .by = .{ .native = native } }, .{ .id = @splat(2), .by = null } };
+    const asked = [_]Program{ .{ .id = @splat(1), .by = native }, .{ .id = @splat(2), .by = null } };
     const add = struct {
-        fn add(mem: A, s: host.images.Store, id: [32]u8, by: Compiler) !void {
+        fn add(mem: A, s: host.images.Store, id: [32]u8, by: [32]u8) !void {
             const file = try s.program(mem, id, by);
             try Io.Dir.cwd().createDirPath(s.io, path.dirname(file).?);
             try Io.Dir.cwd().writeFile(s.io, .{ .sub_path = file, .data = "" });
         }
     }.add;
-    try add(a, store, @splat(1), .{ .native = native });
+    try add(a, store, @splat(1), native);
     const settled: Uses = .{ .programs = &asked };
     const waiting: Uses = .{ .programs = &asked, .unsettled = try store.readyText(a) };
     try t.expect(try settled.same(a, store) and try waiting.same(a, store));
     // Another crate's script has run.
-    try add(a, store, @splat(3), .{ .native = native });
+    try add(a, store, @splat(3), native);
     try t.expectEqualStrings(try store.makers(a), try later.makers(a));
     try t.expect(try settled.same(a, later) and !try waiting.same(a, later));
     // One that the library waits for.
-    try add(a, store, @splat(2), .{ .native = native });
+    try add(a, store, @splat(2), native);
     try t.expect(!try settled.same(a, later));
 }

@@ -66,7 +66,6 @@ pub const Macros = struct {
     why: []const S = &.{},
     /// Set when a macro was given every file of the package that calls it.
     wide: *std.atomic.Value(bool),
-    twin: ?Twin = null,
     /// Collects the answers of the plan.
     given: ?*Given = null,
 
@@ -93,15 +92,6 @@ pub const Macros = struct {
             for (g.list.items) |one| h.update(&one);
             return cache.finish(&h);
         }
-    };
-
-    /// Runs a second program of the same macro crate on every packet, to compare what two compilers made.
-    pub const Twin = struct {
-        context: *anyopaque,
-        /// Null when there is no second program.
-        program: *const fn (*anyopaque, A, Digest) anyerror!?S,
-        /// `other` is null when the second program failed, and `why` says how.
-        compared: *const fn (*anyopaque, Digest, usize, S, ?S, S) anyerror!void,
     };
 
     pub fn stored(a: A, store: images.Store, records: Dir, keys: []const ?Digest) !Macros {
@@ -508,17 +498,6 @@ const Run = struct {
         var runner: host.Runner = .{ .io = m.io, .worker = m.worker, .limits = .macros, .reads = reads, .program = .{ .library = m.library } };
         defer detail.* = runner.diagnostic;
         const ran = try runner.expand(a, works[0].home.program, g.source, out, try r.within(seen, works[0].wide, out), packet);
-        if (m.twin) |twin| if (try twin.program(twin.context, a, works[0].home.id)) |second| {
-            const beside = try join(a, &.{ out, "twin" });
-            try Dir.cwd().createDirPath(m.io, beside);
-            var again = runner;
-            again.diagnostic = "";
-            const other: ?S = if (again.expand(a, second, g.source, beside, try r.within(seen, works[0].wide, beside), packet)) |x| x.stdout else |err| blk: {
-                again.diagnostic = try std.fmt.allocPrint(a, "{t}: {s}", .{ err, again.diagnostic });
-                break :blk null;
-            };
-            try twin.compared(twin.context, works[0].home.id, works.len, ran.stdout, other, again.diagnostic);
-        };
         var reading: batch.Reading = .{ .bytes = .{ .rest = ran.stdout } };
         const done = try a.alloc(batch.Reading.One, requests.len);
         for (done, requests) |*one, q| one.* = try reading.next(a, q);
