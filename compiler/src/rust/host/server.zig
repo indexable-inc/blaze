@@ -289,6 +289,12 @@ pub const Server = struct {
         return value;
     }
 
+    fn made(s: *Server, r: *b.Reader) !b.Tree {
+        const tree = try r.tree();
+        if (tree == .group and tree.group.delimiter == .fragment) return error.InvalidBridgeTag;
+        return s.importTree(tree);
+    }
+
     pub fn input(s: *Server, items: []const b.Tree) !b.Stream {
         try s.charge(items.len);
         var list = try Trees.initCapacity(s.a, items.len);
@@ -337,13 +343,19 @@ pub const Server = struct {
                     for (trees) |tree| {
                         var value = tree;
                         if (value == .group) {
+                            if (value.group.delimiter == .fragment) value.group.delimiter = .none;
                             if (value.group.stream) |inner| value.group.stream = try s.expose(@backingInt(inner));
                         }
                         try w.tree(value);
                     }
                 }
             },
-            .ts_from_token_tree => try w.handle(try s.input(&.{try r.tree()})),
+            .ts_from_token_tree => {
+                try s.charge(1);
+                var list = try Trees.initCapacity(s.a, 1);
+                list.appendAssumeCapacity(try s.made(&r));
+                try w.handle(try s.store(list));
+            },
             .ts_concat_trees, .ts_concat_streams => {
                 var list: Trees = .empty;
                 if (!try r.flag()) {
@@ -361,7 +373,7 @@ pub const Server = struct {
                 for (0..@as(usize, @intCast(count))) |_| {
                     if (op == .ts_concat_trees) {
                         try s.charge(1);
-                        try list.append(s.a, try s.importTree(try r.tree()));
+                        try list.append(s.a, try s.made(&r));
                     } else {
                         const index = try s.resolve(try r.handle(b.Stream), true);
                         try s.charge(s.streams.items[index].items.len);
