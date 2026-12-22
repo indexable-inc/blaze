@@ -58,6 +58,10 @@ scores() {
 }
 ladder=$out/build/bin/blaze-ladder
 if [ "$judge" ]; then scores; finish; fi
+# Without it "a program that uses std runs" skips on a Mac, and two failures of it once reached CI.
+std=$(rg -No '"library", "([0-9a-f]{64})"' -r '$1' src/rust/front.zig) || { echo "join-check: src/rust/front.zig names no library" >&2; exit 1; }
+export BLAZE_STD="${BLAZE_STD:-$HOME/.blaze/library/$std/library}"
+[ -f "$BLAZE_STD/std/src/lib.rs" ] || { echo "join-check: no standard library in $BLAZE_STD" >&2; exit 1; }
 pids=()
 for t in native x86_64-linux aarch64-linux x86_64-windows; do zig build check -Dtarget=$t > "$out/check-$t" 2>&1 & pids+=($!); done
 stage "check on four systems" "${pids[@]}"
