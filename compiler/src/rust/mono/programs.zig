@@ -136,6 +136,20 @@ pub const whole = [_]Program{
     \\#[cfg(target_arch = "aarch64")] fn main() { unsafe { vendor::run() } }
     \\#[cfg(not(target_arch = "aarch64"))] fn main() {}
     },
+    // `stringify!` shows how a doc comment is spelled as an attribute.
+    .{ .name = "doc_spelling", .body =
+    \\macro_rules! shown { ($($t:tt)*) => { stringify!($($t)*) }; }
+    \\fn main() {
+    \\    println!("{}", shown!(
+    \\        /// a \\ b
+    \\        struct S;
+    \\    ));
+    \\    println!("{}", shown!(
+    \\        /// "quotes" and "#hashes"##
+    \\        struct S;
+    \\    ));
+    \\}
+    },
 };
 pub const all = [_]Program{
     .{ .name = "object_impls", .body =
