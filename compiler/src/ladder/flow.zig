@@ -57,7 +57,7 @@ pub const Counts = struct {
                 const args = ts.items(ts.get(sig.sig).sig.tys);
                 break :blk args[args.len - 1].term();
             },
-            .const_, .assoc_const, .static => try q.typeOf(d),
+            .const_, .assoc_const, .anon_const, .static => try q.typeOf(d),
             else => return error.UnexpectedBodyOwner,
         };
         const erased = try rust.types.fold.erase(ts, output);

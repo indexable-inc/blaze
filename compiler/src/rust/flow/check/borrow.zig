@@ -374,7 +374,7 @@ const Analysis = struct {
                 try s.unwind(v.unwind);
             },
             .drop => |v| {
-                try s.place(v.place, .move);
+                try s.place(v.place, if (v.with == null and v.place.path.len != 0) .write else .move);
                 if (v.with) |w| if (w == .call) try s.place(w.call.context, if (w.call.by) |kind| (if (kind == .mutable) .mutable else .shared) else .read);
                 try s.edge(v.target);
                 try s.unwind(v.unwind);
