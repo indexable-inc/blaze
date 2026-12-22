@@ -23,6 +23,15 @@ pub fn check(q: anytype, d: Def) query.Error!void {
     if (c.refused) return error.Reported;
 }
 
+/// Whether the crate of `d` has a macro that did not run.
+pub fn waits(q: anytype, d: Def) bool {
+    const all = q.db.crates;
+    if (comptime !@hasDecl(std.meta.Child(std.meta.Elem(@TypeOf(all))), "faults")) return false;
+    return for (all[d.crate].faults()) |f| {
+        if (f.code == .gap) break true;
+    } else false;
+}
+
 /// An impl is in its trait's crate or in one whose type it names. While a
 /// macro there has not run, that no impl exists is not known.
 pub fn unexpanded(q: anytype, ts: ty.Types, goal: Term) !bool {
@@ -31,9 +40,7 @@ pub fn unexpanded(q: anytype, ts: ty.Types, goal: Term) !bool {
         ts: ty.Types,
         found: bool = false,
         fn crate(w: *@This(), d: Def) void {
-            const all = w.q.db.crates;
-            if (comptime !@hasDecl(std.meta.Child(std.meta.Elem(@TypeOf(all))), "faults")) return;
-            for (all[d.crate].faults()) |f| w.found = w.found or f.code == .gap;
+            w.found = w.found or waits(w.q, d);
         }
         pub fn visit(w: *@This(), t: Term) anyerror!Term {
             switch (w.ts.get(t)) {
