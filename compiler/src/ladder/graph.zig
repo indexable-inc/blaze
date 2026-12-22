@@ -257,7 +257,7 @@ test "rust.package graph ladder counts missing roots and repeats a warm plan" {
         try t.expect(std.mem.indexOf(u8, out.written(), part) != null);
 }
 
-pub fn complete(a: A, io: Io, base: S, unlocked: bool, w: *Io.Writer) !void {
+pub fn complete(a: A, io: Io, base: S, w: *Io.Writer) !void {
     for ([_]S{ "crates", "src", "index" }) |sub| try Io.Dir.cwd().createDirPath(io, try std.fs.path.join(a, &.{ base, sub }));
     const guard = try Io.Dir.cwd().createFile(io, try std.fs.path.join(a, &.{ base, "fetch.lock" }), .{ .truncate = false, .lock = .exclusive });
     defer guard.close(io);
@@ -265,21 +265,21 @@ pub fn complete(a: A, io: Io, base: S, unlocked: bool, w: *Io.Writer) !void {
     const src = try std.fs.path.join(a, &.{ base, "src" });
     const index = try std.fs.path.join(a, &.{ base, "index" });
     const cases = try list(a, io, base, src);
-    try fill(io, base, src, index, cases, .{ .use_lock = !unlocked }, w);
+    try fill(io, base, src, index, cases, w);
 }
 
 const Set = std.StringArrayHashMapUnmanaged(void);
-fn fill(io: Io, base: S, src: S, index: S, cases: []const Case, opts: p.Options, w: *Io.Writer) !void {
+fn fill(io: Io, base: S, src: S, index: S, cases: []const Case, w: *Io.Writer) !void {
     const alloc = std.heap.smp_allocator;
     var keep = Arena.init(alloc);
     defer keep.deinit();
     var cache: p.Cache = .{ .io = io, .a = keep.allocator(), .src_dir = src, .index_dir = index };
     var scratch = Arena.init(alloc);
     defer scratch.deinit();
-    var pending: Set = .empty;
-    for (cases) |case| try pending.put(cache.a, case.dir, {});
+    var pending: std.ArrayList(struct { dir: S, opts: p.Options }) = .empty;
     var roots = true;
-    while (roots or pending.count() != 0) {
+    var planned = false;
+    while (!planned or pending.items.len != 0) {
         var wave = Arena.init(alloc);
         defer wave.deinit();
         const a = wave.allocator();
@@ -300,23 +300,39 @@ fn fill(io: Io, base: S, src: S, index: S, cases: []const Case, opts: p.Options,
             }
             roots = false;
         } else {
-            var i: usize = 0;
-            while (i < pending.count()) {
-                const dir = pending.keys()[i];
+            // A score plans a crate again as docs.rs builds it when it does not build with its defaults.
+            if (!planned) for (cases) |case| {
                 _ = scratch.reset(.retain_capacity);
-                const missing = p.missingSources(scratch.allocator(), &cache, dir, opts) catch |err| switch (err) {
+                const file = try std.fs.path.join(scratch.allocator(), &.{ case.dir, "Cargo.toml" });
+                const manifest = try Io.Dir.cwd().readFileAlloc(io, file, cache.a, .limited(16 << 20));
+                // A score does not use the lock file, and the rungs that run alone do.
+                for ([_]bool{ true, false }) |use_lock| {
+                    const opts: p.Options = .{ .use_lock = use_lock };
+                    try pending.append(cache.a, .{ .dir = case.dir, .opts = opts });
+                    if (try docsOptions(cache.a, manifest, try cache.readPublished(case.dir), opts)) |docs| try pending.append(cache.a, .{ .dir = case.dir, .opts = docs });
+                }
+            };
+            planned = true;
+            var i: usize = 0;
+            while (i < pending.items.len) {
+                const dir = pending.items[i].dir;
+                _ = scratch.reset(.retain_capacity);
+                const missing = p.missingSources(scratch.allocator(), &cache, dir, pending.items[i].opts) catch |err| switch (err) {
                     error.MissingIndex => {
                         try names.put(a, cache.last_missing orelse return error.MissingIndex, {});
                         i += 1;
                         continue;
                     },
+                    error.OutOfMemory => return err,
+                    // The rungs name what has no plan. The others still need their sources.
                     else => {
-                        std.debug.print("{s}: {s}\n", .{ dir, @errorName(err) });
-                        return err;
+                        try w.print("no plan {s}: {t}\n", .{ std.fs.path.basename(dir), err });
+                        _ = pending.swapRemove(i);
+                        continue;
                     },
                 };
                 if (missing.len == 0) {
-                    pending.swapRemoveAt(i);
+                    _ = pending.swapRemove(i);
                     continue;
                 }
                 for (missing) |key| if (!keys.contains(key)) {

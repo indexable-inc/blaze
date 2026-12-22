@@ -3,7 +3,9 @@
 const std = @import("std");
 const commands = @import("../project/commands.zig");
 const confined = @import("../project/confined.zig");
-const native = @import("../rust/mono/native.zig");
+const Library = @import("../project/library.zig").Library;
+const snapshot = @import("../rust/host/cache.zig").snapshot;
+const rustc = @import("oracle.zig");
 const Unit = @import("../rust/package/mod.zig").Unit;
 const Plan = @import("../rust/session.zig").Session.Plan;
 const Panic = @import("../rust/package/cfg.zig").Panic;
@@ -32,46 +34,46 @@ fn manifest(a: A, source: S) !S {
 }
 
 /// False after `w` says what differs or what cannot be built.
-pub fn run(a: A, io: Io, name: S, source: S, panic: Panic, pool: *WorkPool, w: *Io.Writer) !bool {
+pub fn run(a: A, io: Io, lib: *const Library, oracles: rustc.Oracles, name: S, source: S, panic: Panic, pool: *WorkPool, w: *Io.Writer) !bool {
     const cwd = Io.Dir.cwd();
-    const top = try native.scratchDir(a, io);
+    const top = try rustc.scratchDir(a, io);
     defer cwd.deleteTree(io, top) catch |err| std.log.err("remove {s}: {t}", .{ top, err });
     const app = try join(a, &.{ top, "app" });
     try cwd.createDirPath(io, try join(a, &.{ app, "src" }));
-    try cwd.writeFile(io, .{ .sub_path = try join(a, &.{ app, "Cargo.toml" }), .data = try manifest(a, source) });
+    const wants = try manifest(a, source);
+    try cwd.writeFile(io, .{ .sub_path = try join(a, &.{ app, "Cargo.toml" }), .data = wants });
     try cwd.writeFile(io, .{ .sub_path = try join(a, &.{ app, "src", "main.rs" }), .data = source });
-    const home = try join(a, &.{ top, "home" });
-    try cwd.createDir(io, home, .default_dir);
-    var made: commands.Made = undefined;
-    // The first build finds no machine code of an earlier one. The second finds all of it.
-    for ([_]S{ "\u{1f9ca}", "\u{1f505}" }) |mark| {
-        made = try commands.make(a, io, home, .{ .dir = app }, pool, w);
-        if (made.status != 0) return false;
-        const t = made.times;
-        try w.print("run: {s} {s} {d:.2}s: read {d:.2}, check {d:.2} (borrow {d:.2}), lower {d:.2}, native {d:.2}, write {d:.2}\n", .{ name, mark, seconds(t.total()), seconds(t.read), seconds(t.check), seconds(t.borrow), seconds(t.lower), seconds(t.native), seconds(t.write) });
-    }
-    const oracle = try link(a, io, made.plan.?, top, app, panic);
-    const expected = try confined.capture(a, io, app, oracle);
-    const actual = try confined.capture(a, io, app, made.programs[0]);
+    const made = try commands.make(a, io, try commands.userHome(), lib, .{ .dir = app }, pool, w);
+    if (made.status != 0) return false;
+    const t = made.times;
+    try w.print("run: {s} {d:.2}s: read {d:.2}, check {d:.2} (borrow {d:.2}), lower {d:.2}, native {d:.2}, write {d:.2}\n", .{ name, seconds(t.total()), seconds(t.read), seconds(t.check), seconds(t.borrow), seconds(t.lower), seconds(t.native), seconds(t.write) });
+    const theirs = try link(a, made.plan.?, top, app, panic);
+    var inputs: std.ArrayList(S) = .empty;
+    try inputs.appendSlice(a, &.{ wants, source });
+    for (made.plan.?.units) |u| if (!std.mem.eql(u8, u.package.dir, app)) try inputs.append(a, try a.dupe(u8, &try snapshot(a, io, u.package.dir)));
+    const id = try rustc.digest(a, top, theirs.commands, inputs.items);
+    const expected = try oracles.load(a, io, id) orelse blk: {
+        try cwd.createDir(io, try join(a, &.{ top, "rustc" }), .default_dir);
+        for (theirs.commands) |argv| try rustc.build(a, io, argv);
+        const said = try confined.capture(a, io, app, theirs.program);
+        try oracles.keep(a, io, id, said);
+        break :blk said;
+    };
     // Silence would match silence, so the program has to say something.
     if (expected.stdout.len == 0) return error.SilentProgram;
-    native.match(expected, actual) catch |err| {
-        try w.print("{t}: rustc's {f}, ours {f}\n--- rustc's stdout, stderr\n{s}\n{s}\n--- ours\n{s}\n{s}\n", .{ err, expected.term, actual.term, expected.stdout, expected.stderr, actual.stdout, actual.stderr });
-        return false;
-    };
-    return true;
+    return rustc.agree(expected, try confined.capture(a, io, app, made.programs[0]), w);
 }
 
 fn seconds(ns: u64) f64 {
     return @as(f64, @floatFromInt(ns)) / 1e9;
 }
 
-/// rustc's program from the units of our own plan, so that both read the same files with the same cfg.
-fn link(a: A, io: Io, plan: Plan, top: S, app: S, panic: Panic) !S {
+/// How rustc makes the program from the units of our own plan, so that both read the same files with the same cfg.
+fn link(a: A, plan: Plan, top: S, app: S, panic: Panic) !struct { commands: []const []const S, program: S } {
     const libs = try a.alloc(?S, plan.units.len);
     @memset(libs, null);
     const path = try join(a, &.{ top, "rustc" });
-    try Io.Dir.cwd().createDir(io, path, .default_dir);
+    var argvs: std.ArrayList([]const S) = .empty;
     var last: ?S = null;
     for (plan.units, 0..) |given, i| {
         // Build scripts ran confined before, and only their stored output is used.
@@ -91,10 +93,10 @@ fn link(a: A, io: Io, plan: Plan, top: S, app: S, panic: Panic) !S {
             const lib = libs[dep.unit] orelse return error.GapOracleMacro;
             try args.appendSlice(a, &.{ "--extern", try std.fmt.allocPrint(a, "{s}={s}", .{ dep.extern_name, lib }) });
         }
-        try native.rustc(a, io, panic, args.items, u.env);
+        try argvs.append(a, try rustc.command(a, panic, args.items, u.env));
         if (program) last = out else libs[i] = out;
     }
-    return last orelse error.NoTargets;
+    return .{ .commands = argvs.items, .program = last orelse return error.NoTargets };
 }
 
 test "rust.mono a program's first lines are its dependencies" {

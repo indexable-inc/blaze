@@ -147,6 +147,10 @@ pub const Crate = struct {
     pub fn empty(a: A, symbols: *Symbols) !Crate {
         return .{ .a = a, .scratch = undefined, .work = a, .files = undefined, .options = .{ .symbols = symbols, .file = "", .name = "", .id = @fromBackingInt(0), .read = unread, .edition = .rust2015 }, .symbols = symbols, .table = undefined };
     }
+    /// The crate's own module. An empty crate has none.
+    pub fn rootModule(c: *const Crate) ?Def {
+        return if (c.rows.len == 0) null else c.table.root;
+    }
     fn unread(_: A, _: Str) anyerror!Str {
         return error.NoSource;
     }
@@ -320,8 +324,19 @@ pub const Crate = struct {
     pub fn proc(c: *const Crate, p: Place) ?Tokens {
         return (c.provided.get(p) orelse return null).tokens;
     }
+    /// Whether `#[cfg]` keeps the node. A macro called as an element is gone when what it gives is.
     pub fn active(c: *const Crate, p: Place) bool {
-        return !c.inactive.contains(p);
+        var at = p;
+        while (true) {
+            if (c.inactive.contains(at)) return false;
+            if (at.node == .none) return true;
+            const written = c.ast(at.buffer);
+            switch (written.tag(at.node)) {
+                .expr_macro => at = c.output(at) orelse return true,
+                .expr_attrs => at.node = written.as(.expr_attrs, at.node).value,
+                else => return true,
+            }
+        }
     }
     pub fn output(c: *const Crate, p: Place) ?Place {
         return c.outputs.get(p);
@@ -500,7 +515,7 @@ pub const Crate = struct {
         var parsed = if (kind == .file or kind == .items or kind == .impl_items or kind == .trait_items or kind == .foreign_items) try parser.parseFull(a, &tokens.tokens) else try parser.parse(a, &tokens.tokens, kind, 0);
         // Fragment parsing leaves nested functions as outlines. Complete their
         // bodies in the same tree so every place keeps its buffer and index.
-        if (kind == .stmts or kind == .whole_expr or kind == .whole_ty or kind == .whole_pat) {
+        if (kind == .stmts or kind == .whole_expr or kind == .called_expr or kind == .whole_ty or kind == .whole_pat) {
             for (0..parsed.tree.rows.len) |i| {
                 const n: tree.Index = @fromBackingInt(@as(u32, @intCast(i)));
                 if (parsed.tree.tag(n) != .lazy_body) continue;

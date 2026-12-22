@@ -159,23 +159,6 @@ pub const Runner = struct {
     }
 };
 
-/// Bind the installed worker, never an executable chosen by a package.
-/// mono passes the image and the two grants in that order.
-pub fn Confined(comptime worker: S) type {
-    return struct {
-        pub fn run(a: A, io: std.Io, argv: []const S, timeout: std.Io.Timeout) anyerror!std.process.RunResult {
-            if (argv.len != 3) return error.ExpectedHostImageSourceAndOutput;
-            var runner = Runner{ .io = io, .worker = worker };
-            return runner.spawn(a, argv[0], argv[1], argv[2], &.{}, timeout);
-        }
-    };
-}
-
-test "rust.host runner requires explicit grants" {
-    const runner = @import("../mono/native.zig").Runner{ .confined = &Confined("/worker").run };
-    try std.testing.expectError(error.ExpectedHostImageSourceAndOutput, runner.run(std.testing.allocator, std.testing.io, &.{}));
-}
-
 test "rust.host confined program runs only itself and the probe" {
     const t = std.testing;
     if (builtin.os.tag != .macos) return error.SkipZigTest;

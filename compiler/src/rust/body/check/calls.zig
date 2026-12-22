@@ -588,7 +588,8 @@ fn passArgument(c: anytype, a: Expr, param: T, hint: T) !void {
     _ = try c.expr(a, c.table.shallow(param));
 }
 
-fn unsized(c: anytype, t: T) !bool {
+/// Such a type is only a hint for a value: `Box::new(if b { f } else { g })` for a `Box<dyn Fn()>`.
+pub fn unsized(c: anytype, t: T) !bool {
     var v = c.table.shallow(t);
     for (0..64) |_| switch (c.ts.get(v)) {
         .prim => |p| return p == .str,
@@ -715,7 +716,8 @@ fn callable(c: anytype, e: Expr, x: @FieldType(hir.Node, "call"), callee: T, exp
         try solve(c, false);
         break;
     };
-    const all = try solver.concat(c.ts, elems, &.{.of(.ty, out)});
+    // The object's signature names lifetimes, as a function pointer's does. Flow judges those.
+    const all = try fold.erase(c.ts, try c.table.resolve(try solver.concat(c.ts, elems, &.{.of(.ty, out)})));
     const sig = try c.ts.make(.{ .sig = .{ .tys = all, .flags = .{}, .abi = .empty } });
     return try arguments(c, e, x.args, sig, false, 0, expected);
 }

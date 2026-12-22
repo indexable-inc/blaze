@@ -207,7 +207,11 @@ fn isConstant(c: anytype, path: *const h.Path) !bool {
             .prim => return true,
             else => return false,
         },
-        .ty, .qualified => return true,
+        .ty => |node| blk: {
+            const t = c.ts.get(try calls.normalized(c, try c.lowered(node)));
+            break :blk if (t == .adt) t.adt.def else return true;
+        },
+        .qualified => return true,
         .lang, .expected => return false,
     };
     if (path.rest.len != 1) return path.rest.len != 0;
@@ -276,7 +280,17 @@ fn target(c: anytype, p: h.Pat, t: T, path: *const h.Path) !Target {
             fixed = try @import("expected.zig").adt(c, c.b.pat_origins[@backingInt(p)], path.rest, t);
             break :blk c.ts.get(fixed.?).adt.def;
         },
-        else => return error.QualifiedPattern,
+        // `<$path>::Variant` in a macro.
+        .ty => |node| blk: {
+            var root = c.b.owner;
+            while (c.q.parent(root)) |up| root = up;
+            if (c.b.pats[@backingInt(p)] != .path and !@import("../../items/data.zig").hasFeature(c.q, root, "more_qualified_paths")) return report(c, p, .other, t, .err);
+            const self = try calls.known(c, try c.written(node, .{ .pat = p }));
+            if (c.ts.tag(self) != .adt) return error.PatternKind;
+            fixed = self;
+            break :blk c.ts.get(self).adt.def;
+        },
+        .qualified => return error.QualifiedPattern,
     };
     const variant = if (q.kind(d) == .constructor) q.parent(d) orelse return error.ConstructorParent else d;
     const owner = switch (q.kind(variant)) {
