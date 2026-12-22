@@ -337,6 +337,7 @@ test "rust.flow closure environment and captured loan lifetime" {
     try symbols.init(a);
     const ts = try types(a);
     const cases = [_]struct { []const u8, u16 }{
+        .{ "fn f(x:&&i32)->i32 {let y=&1i32; **x+*y}", 0 },
         .{ "fn f(x:&mut i32)->i32 {let y=&*x; let z=&*y; *z}", 0 },
         .{ "fn f(x:&mut i32)->i32 {let y=&*x; *x=3; *y}", 506 },
         .{ "fn f(x:&mut i32)->i32 {let y=&mut *x; *y=3; *x}", 0 },
