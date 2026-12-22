@@ -1,198 +1,192 @@
-//! The worker grants two driver entry points, never the Zig binary or PATH.
-//! The broker runs argv inside confinement. This module performs no execution.
+//! Which C toolchain commands a build script gets, and how each becomes a call
+//! of the pinned Zig. The confinement bounds what a call can reach. This list
+//! keeps out what would change the tool itself, and a flag that nobody looked
+//! at is refused by name: a script takes a failed status for an answer.
 const std = @import("std");
-const Env = @import("../package/model.zig").Env;
 const S = []const u8;
 const A = std.mem.Allocator;
 
-pub const Language = enum { c, cpp };
-pub const Mode = enum { link, object, preprocess };
+/// Names that the shim is installed under. Clang is what answers to all of them.
+pub const names = [_]S{ "cc", "c++", "clang", "clang++", "gcc", "g++", "ar", "ranlib" };
 
-pub const Request = struct {
-    language: Language,
-    mode: Mode,
-    input: S,
-    output: S,
-    depfile: S,
-    flags: []const S = &.{},
+/// One command as the shim wrote it down. The script can write anything here.
+pub const Request = struct { program: S, cwd: S, args: []const S };
+
+pub const Call = struct {
+    /// `TARGET` of the script.
+    target: S,
+    source: S,
+    out: S,
 };
 
-/// The installer supplies the measured digest of the immutable tool tree
-/// (driver, libraries, wrappers and sysroot), independent of the expected pin.
-pub const Grant = struct {
-    pin: [32]u8,
-    measured: [32]u8,
-    zig: S,
-    cc: S,
-    cxx: S,
-    sysroot: S,
-    rust_target: S,
-    zig_target: S,
+pub const Refused = error{ OutOfMemory, UnknownNativeTool, UnsupportedNativeFlag, UnsupportedNativeTarget, InvalidNativeArgument, NativeOutputOutsideOutDir };
 
-    fn validate(g: Grant) !void {
-        if (!std.mem.eql(u8, &g.pin, &g.measured)) return error.NativeToolPinMismatch;
-        for ([_]S{ g.zig, g.cc, g.cxx, g.sysroot }) |path| try absolute(path);
-        if (std.mem.eql(u8, g.cc, g.cxx) or std.mem.eql(u8, g.cc, g.zig) or std.mem.eql(u8, g.cxx, g.zig)) return error.NativeToolAlias;
-        for ([_]S{ g.rust_target, g.zig_target }) |target| {
-            if (target.len == 0 or target[0] == '-') return error.InvalidNativeTarget;
-            for (target) |c| if (!std.ascii.isAlphanumeric(c) and std.mem.findScalar(u8, "_-.", c) == null) return error.InvalidNativeTarget;
-        }
+/// What follows `zig`. `why` names the argument of a refusal.
+pub fn argv(a: A, call: Call, r: Request, why: *S) Refused![]const S {
+    why.* = r.program;
+    const index = for (names, 0..) |name, i| {
+        if (std.mem.eql(u8, name, r.program)) break i;
+    } else return error.UnknownNativeTool;
+    for (r.args) |arg| {
+        why.* = arg;
+        // The tool would read more arguments from a file that nobody checked.
+        if (std.mem.findScalar(u8, arg, 0) != null or std.mem.startsWith(u8, arg, "@")) return error.InvalidNativeArgument;
     }
-
-    pub fn environment(g: Grant, a: A, host: S, target: S) ![]const Env {
-        try g.validate();
-        if (!std.mem.eql(u8, target, g.rust_target)) return error.NativeToolTargetMismatch;
-        const scope: S = if (std.mem.eql(u8, host, target)) "HOST" else "TARGET";
-        const suffix = try std.mem.replaceOwned(u8, a, target, "-", "_");
-        var out: std.ArrayList(Env) = .empty;
-        for ([_]S{ "CC", "CXX" }, [_]S{ g.cc, g.cxx }) |key, path| {
-            try out.append(a, .{ .name = key, .value = path });
-            try out.append(a, .{ .name = try std.fmt.allocPrint(a, "{s}_{s}", .{ scope, key }), .value = path });
-            try out.append(a, .{ .name = try std.fmt.allocPrint(a, "{s}_{s}", .{ key, target }), .value = path });
-            if (!std.mem.eql(u8, target, suffix)) try out.append(a, .{ .name = try std.fmt.allocPrint(a, "{s}_{s}", .{ key, suffix }), .value = path });
-        }
-        return out.items;
-    }
-};
-
-fn absolute(path: S) !void {
-    if (path.len < 2 or path[0] != '/' or std.mem.findScalar(u8, path, 0) != null) return error.InvalidNativePath;
-    var it = std.mem.splitScalar(u8, path[1..], '/');
-    while (it.next()) |part| {
-        if (part.len == 0 or std.mem.eql(u8, part, ".") or std.mem.eql(u8, part, "..")) return error.InvalidNativePath;
-    }
+    return switch (index) {
+        0, 2, 4 => compiler(a, "cc", call, r, why),
+        1, 3, 5 => compiler(a, "c++", call, r, why),
+        6, 7 => archiver(a, names[index], call, r, why),
+        else => unreachable,
+    };
 }
 
-/// The broker resolves input and output paths against its grants before calling.
-/// Link probes use the driver's own linker selection on every target.
-pub fn argv(a: A, grant: ?Grant, r: Request) ![]const S {
-    const g = grant orelse return error.NativeToolNotGranted;
-    try g.validate();
-    if (!std.mem.eql(u8, r.input, "-")) try absolute(r.input);
-    try absolute(r.output);
-    try absolute(r.depfile);
+fn starts(arg: S, list: []const S) ?S {
+    for (list) |prefix| if (std.mem.startsWith(u8, arg, prefix)) return prefix;
+    return null;
+}
+
+fn equals(arg: S, list: []const S) bool {
+    for (list) |item| if (std.mem.eql(u8, arg, item)) return true;
+    return false;
+}
+
+fn compiler(a: A, mode: S, call: Call, r: Request, why: *S) Refused![]const S {
+    var target = call.target;
+    var version: S = "";
+    var out: std.ArrayList(S) = .empty;
+    var i: usize = 0;
+    while (i < r.args.len) : (i += 1) {
+        const arg = r.args[i];
+        why.* = arg;
+        // A command line names the target in clang's words, and Zig has its own.
+        if (equals(arg, &.{ "-target", "--target", "-arch" })) {
+            i += 1;
+            if (i == r.args.len) return error.InvalidNativeArgument;
+            why.* = r.args[i];
+            if (std.mem.eql(u8, arg, "-arch")) {
+                const same: S = if (std.mem.startsWith(u8, target, "aarch64-") or std.mem.startsWith(u8, target, "arm64")) "arm64" else "x86_64";
+                if (!std.mem.eql(u8, r.args[i], same)) return error.UnsupportedNativeTarget;
+            } else target = r.args[i];
+        } else if (starts(arg, &.{"--target="})) |prefix| {
+            target = arg[prefix.len..];
+        } else if (starts(arg, &.{ "-mmacosx-version-min=", "-mmacos-version-min=" })) |prefix| {
+            version = arg[prefix.len..];
+        } else if (equals(arg, &.{"-o"})) {
+            i += 1;
+            if (i == r.args.len) return error.InvalidNativeArgument;
+            why.* = r.args[i];
+            if (!try within(a, call.out, r.cwd, r.args[i])) return error.NativeOutputOutsideOutDir;
+            try out.appendSlice(a, &.{ "-o", r.args[i] });
+        } else if (equals(arg, &.{ "-I", "-isystem", "-iquote", "-idirafter", "-include", "-imacros", "-x", "-MF", "-MT", "-MQ", "-D", "-U", "-L" })) {
+            i += 1;
+            if (i == r.args.len) return error.InvalidNativeArgument;
+            try out.appendSlice(a, &.{ arg, r.args[i] });
+        } else if (equals(arg, &.{ "-c", "-E", "-S", "-w", "-pipe", "-pthread", "-nostdinc", "-nostdinc++", "-nostdlib", "-MD", "-MMD", "-MP", "-MG", "-M", "-MM", "-v", "-?", "--version", "-dumpversion", "-dumpmachine", "-dM", "-P", "-C", "-ansi", "-pedantic", "-pedantic-errors", "-Wa,--noexecstack" }) or (arg.len != 0 and arg[0] != '-')) {
+            try out.append(a, arg);
+        } else {
+            // Each names a program, a plugin, or a second set of flags.
+            if (starts(arg, &.{ "-Wl,", "-Wa,", "-Wp,", "-fplugin", "-fpass-plugin", "-fuse-ld", "-fmodule", "-fprofile", "-fsanitize-", "-fcrash", "-ftrain", "-fembed", "-mllvm", "-mlinker" }) != null) return error.UnsupportedNativeFlag;
+            if (starts(arg, &.{ "-O", "-W", "-f", "-m", "-g", "-std=", "-stdlib=", "-D", "-U", "-I", "-isystem", "-l", "-L" }) == null) return error.UnsupportedNativeFlag;
+            try out.append(a, arg);
+        }
+    }
+    why.* = target;
     var args: std.ArrayList(S) = .empty;
-    try args.appendSlice(a, &.{ g.zig, if (r.language == .c) "cc" else "c++", "-target", g.zig_target, "--sysroot", g.sysroot, "-MD", "-MF", r.depfile });
-    switch (r.mode) {
-        .link => {},
-        .object => try args.append(a, "-c"),
-        .preprocess => try args.append(a, "-E"),
-    }
-    next: for (r.flags) |arg| {
-        if (std.mem.findScalar(u8, arg, 0) != null) return error.InvalidNativeArgument;
-        for ([_]S{ "-O0", "-O1", "-O2", "-O3", "-Os", "-Oz", "-g", "-fPIC", "-Wall", "-Wextra", "-Werror", "-Wno-unused-parameter" }) |allowed| {
-            if (std.mem.eql(u8, arg, allowed)) {
-                try args.append(a, arg);
-                continue :next;
-            }
-        }
-        for ([_]S{ "-D", "-U", "-std=" }) |prefix| {
-            if (arg.len > prefix.len and std.mem.startsWith(u8, arg, prefix)) {
-                try args.append(a, arg);
-                continue :next;
-            }
-        }
-        return error.UnsupportedNativeFlag;
-    }
-    try args.appendSlice(a, &.{ "-x", if (r.language == .c) "c" else "c++", r.input, "-o", r.output });
+    try args.appendSlice(a, &.{
+        mode,
+        "-target",
+        try zigTarget(a, target, version),
+        // Zig turns it on, and clang does not.
+        "-fno-sanitize=undefined",
+        // Two runs in two directories give the same bytes.
+        try std.mem.concat(a, u8, &.{ "-ffile-prefix-map=", call.out, "=out" }),
+        try std.mem.concat(a, u8, &.{ "-ffile-prefix-map=", call.source, "=src" }),
+    });
+    try args.appendSlice(a, out.items);
     return args.items;
 }
 
-/// Record keys only. Callers resolve actual reads beneath the immutable root
-/// separately, since lexical normalization cannot enforce symlink confinement.
-pub fn headerKey(a: A, root: S, path: S) !S {
-    try absolute(root);
-    if (!std.mem.startsWith(u8, path, root) or path.len <= root.len or path[root.len] != '/') return error.HeaderOutsideSysroot;
-    if (std.mem.findScalar(u8, path, 0) != null) return error.InvalidNativePath;
-    const relative = path[root.len + 1 ..];
-    const buf = try a.alloc(u8, relative.len);
-    errdefer a.free(buf);
-    var n: usize = 0;
-    var parts = std.mem.tokenizeScalar(u8, relative, '/');
-    while (parts.next()) |part| {
-        if (std.mem.eql(u8, part, ".")) continue;
-        if (std.mem.eql(u8, part, "..")) {
-            if (n == 0) return error.HeaderOutsideSysroot;
-            n = std.mem.findScalarLast(u8, buf[0..n], '/') orelse 0;
-            continue;
-        }
-        if (n != 0) {
-            buf[n] = '/';
-            n += 1;
-        }
-        @memcpy(buf[n..][0..part.len], part);
-        n += part.len;
+fn archiver(a: A, mode: S, call: Call, r: Request, why: *S) Refused![]const S {
+    var args: std.ArrayList(S) = .empty;
+    try args.append(a, mode);
+    var files = r.args;
+    if (std.mem.eql(u8, mode, "ar")) {
+        if (files.len == 0) return error.InvalidNativeArgument;
+        why.* = files[0];
+        if (std.mem.eql(u8, files[0], "--version")) return a.dupe(S, &.{ "ar", "--version" });
+        for (std.mem.trimStart(u8, files[0], "-")) |c| if (std.mem.findScalar(u8, "rcqsuvDUS", c) == null) return error.UnsupportedNativeFlag;
+        try args.append(a, files[0]);
+        files = files[1..];
     }
-    if (n == 0) return error.EmptyNativeHeader;
-    return a.realloc(buf, n);
+    for (files, 0..) |file, i| {
+        why.* = file;
+        if (file.len == 0 or file[0] == '-') return error.UnsupportedNativeFlag;
+        if (i == 0 and !try within(a, call.out, r.cwd, file)) return error.NativeOutputOutsideOutDir;
+        try args.append(a, file);
+    }
+    return args.items;
 }
 
-test "rust.host native tool plans C link, Linux C++ headers and host macro dependency" {
+fn within(a: A, root: S, cwd: S, path: S) error{OutOfMemory}!bool {
+    const full = try std.fs.path.resolvePosix(a, &.{ cwd, path });
+    return std.mem.startsWith(u8, full, root) and full.len > root.len and full[root.len] == '/';
+}
+
+/// Only targets whose headers the pinned Zig brings with it.
+fn zigTarget(a: A, triple: S, version: S) Refused!S {
+    var parts = std.mem.splitScalar(u8, triple, '-');
+    const arch = parts.first();
+    const cpu: S = if (equals(arch, &.{ "aarch64", "arm64" })) "aarch64" else if (std.mem.eql(u8, arch, "x86_64")) "x86_64" else return error.UnsupportedNativeTarget;
+    if (!std.mem.eql(u8, parts.next() orelse "", "apple")) return error.UnsupportedNativeTarget;
+    const os = parts.next() orelse "";
+    const prefix = starts(os, &.{ "darwin", "macosx", "macos" }) orelse return error.UnsupportedNativeTarget;
+    if (parts.next() != null) return error.UnsupportedNativeTarget;
+    // A number after darwin counts kernels, not releases.
+    const release = if (version.len != 0) version else if (std.mem.eql(u8, prefix, "darwin")) "" else os[prefix.len..];
+    for (release) |c| if (!std.ascii.isDigit(c) and c != '.') return error.UnsupportedNativeTarget;
+    return std.mem.concat(a, u8, &.{ cpu, "-macos", if (release.len == 0) "" else ".", release });
+}
+
+test "rust.host native tool passes known flags in Zig's words and refuses the rest" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
-    const mac = "aarch64-apple-darwin";
-    const linux = "aarch64-unknown-linux-gnu";
-    const cases = [_]struct { program: S, language: Language, mode: Mode, target: S, key: S, flags: []const S }{
-        .{ .program = "int main(void) {return 0;}", .language = .c, .mode = .link, .target = mac, .key = "CC", .flags = &.{ "-O3", "-Wno-unused-parameter" } },
-        .{ .program = "#include <vector>\nint f(){return std::vector<int>{5}.front();}", .language = .cpp, .mode = .object, .target = linux, .key = "TARGET_CXX", .flags = &.{"-std=c++17"} },
-        .{ .program = "int add(int n){return n+1;}", .language = .c, .mode = .object, .target = mac, .key = "CC_aarch64_apple_darwin", .flags = &.{"-fPIC"} },
+    const t = std.testing;
+    const call: Call = .{ .target = "aarch64-apple-darwin", .source = "/s", .out = "/o" };
+    const head = "-fno-sanitize=undefined -ffile-prefix-map=/o=out -ffile-prefix-map=/s=src";
+    const good = [_]struct { S, S, S }{
+        .{ "cc", "-O3 -I include -DX=1 --target=arm64-apple-macosx -mmacosx-version-min=11.0 -c a.c -o /o/a.o", "cc -target aarch64-macos.11.0 " ++ head ++ " -O3 -I include -DX=1 -c a.c -o /o/a.o" },
+        .{ "clang++", "-arch arm64 -std=c++17 -E x.cc", "c++ -target aarch64-macos " ++ head ++ " -std=c++17 -E x.cc" },
+        .{ "cc", "--target=x86_64-apple-macosx10.12 -c a.c", "cc -target x86_64-macos.10.12 " ++ head ++ " -c a.c" },
+        .{ "ar", "cqD /o/liba.a /o/a.o", "ar cqD /o/liba.a /o/a.o" },
+        .{ "ranlib", "/o/liba.a", "ranlib /o/liba.a" },
     };
-    for (cases) |c| {
-        var g: Grant = .{
-            .pin = @splat(1),
-            .measured = @splat(1),
-            .zig = "/tools/zig",
-            .cc = "/proxy/cc",
-            .cxx = "/proxy/c++",
-            .sysroot = "/usr",
-            .rust_target = c.target,
-            .zig_target = if (std.mem.eql(u8, c.target, mac)) "aarch64-macos" else "aarch64-linux-gnu",
-        };
-        const env = try g.environment(a, mac, c.target);
-        for (env) |entry| {
-            if (std.mem.eql(u8, entry.name, c.key)) {
-                try std.testing.expectEqualStrings(if (c.language == .c) g.cc else g.cxx, entry.value);
-                break;
-            }
-        } else return error.MissingCompiler;
-        var r = Request{ .language = c.language, .mode = c.mode, .input = "-", .output = "/out/test", .depfile = "/out/test.d", .flags = c.flags };
-        const args = try argv(a, g, r);
-        try std.testing.expectEqualStrings(g.zig, args[0]);
-        try std.testing.expectEqualStrings(if (c.language == .c) "cc" else "c++", args[1]);
-        try std.testing.expectEqualStrings(g.zig_target, args[3]);
-        try std.testing.expectEqualStrings(g.sysroot, args[5]);
-        try std.testing.expectEqualStrings(r.depfile, args[8]);
-        try std.testing.expectEqual(std.mem.startsWith(u8, c.program, "int main"), !std.mem.eql(u8, args[9], "-c"));
-        for (args) |arg| try std.testing.expect(!std.mem.startsWith(u8, arg, "-fuse-ld="));
-        if (@import("builtin").os.tag == .macos) if (std.testing.environ.getPosix("BLAZE_HOST_FIXTURE")) |root| {
-            var actual = g;
-            actual.zig = std.testing.environ.getPosix("BLAZE_HOST_ZIG") orelse return error.MissingFixtureCompiler;
-            actual.sysroot = std.testing.environ.getPosix(if (c.language == .cpp) "BLAZE_HOST_LIBC" else "BLAZE_HOST_SDK") orelse return error.MissingFixtureSysroot;
-            const io = std.testing.io;
-            const dir = std.Io.Dir.cwd();
-            var request = r;
-            request.input = try std.fs.path.join(a, &.{ root, c.key });
-            request.output = try std.mem.concat(a, u8, &.{ request.input, ".bin" });
-            request.depfile = try std.mem.concat(a, u8, &.{ request.input, ".d" });
-            try dir.writeFile(io, .{ .sub_path = request.input, .data = c.program, .flags = .{ .exclusive = true } });
-            const run = try std.process.run(a, io, .{ .argv = try argv(a, actual, request) });
-            if (!run.term.success()) {
-                std.debug.print("native driver {s} {s}\n", .{ c.key, run.stderr });
-                return error.FixtureCompileFailed;
-            }
-            const output = try dir.readFileAlloc(io, request.output, a, .limited(8 << 20));
-            try std.testing.expect(std.mem.startsWith(u8, output, if (c.language == .cpp) "\x7fELF" else "\xcf\xfa\xed\xfe"));
-            const dependencies = try dir.readFileAlloc(io, request.depfile, a, .limited(4 << 20));
-            try std.testing.expect(std.mem.find(u8, dependencies, request.input) != null);
-            if (c.language == .cpp) try std.testing.expect(std.mem.find(u8, dependencies, "/vector") != null);
-        };
-        try std.testing.expectError(error.NativeToolNotGranted, argv(a, null, r));
-        r.flags = &.{"@options"};
-        try std.testing.expectError(error.UnsupportedNativeFlag, argv(a, g, r));
-        g.measured[0] = 2;
-        try std.testing.expectError(error.NativeToolPinMismatch, argv(a, g, r));
+    var why: S = "";
+    for (good) |case| {
+        const args = try argv(a, call, .{ .program = case[0], .cwd = "/s", .args = try words(a, case[1]) }, &why);
+        try t.expectEqualStrings(case[2], try std.mem.join(a, " ", args));
     }
-    try std.testing.expectEqualStrings("include/aarch64-linux-gnu/c++/13/bits/c++allocator.h", try headerKey(a, "/usr", "/usr/lib/gcc/aarch64-linux-gnu/13/../../../../include/aarch64-linux-gnu/c++/13/bits/c++allocator.h"));
-    for ([_]S{ "/usr2/h", "/usr/../usr/h", "/usr/lib/../../h", "include/h" }) |path| try std.testing.expectError(error.HeaderOutsideSysroot, headerKey(a, "/usr", path));
+    const bad = [_]struct { S, S, anyerror }{
+        .{ "ld", "", error.UnknownNativeTool },
+        .{ "cc", "@flags", error.InvalidNativeArgument },
+        .{ "cc", "-c a.c -o ../o/../s/a.o", error.NativeOutputOutsideOutDir },
+        .{ "cc", "-c a.c -o /out/a.o", error.NativeOutputOutsideOutDir },
+        .{ "ar", "cq liba.a a.o", error.NativeOutputOutsideOutDir },
+        .{ "ar", "x /o/liba.a", error.UnsupportedNativeFlag },
+        .{ "cc", "--target=wasm32-unknown-unknown -c a.c", error.UnsupportedNativeTarget },
+        .{ "cc", "-arch x86_64 -c a.c", error.UnsupportedNativeTarget },
+        .{ "cc", "-c -", error.UnsupportedNativeFlag },
+    };
+    for (bad) |case| try t.expectError(case[2], argv(a, call, .{ .program = case[0], .cwd = "/s", .args = try words(a, case[1]) }, &why));
+    for ([_]S{ "-fplugin=x.so", "-Xclang", "-B/bin", "--sysroot=/", "-Wl,-x", "-mllvm", "-fuse-ld=/bin/sh", "-specs=x", "--config=x" }) |flag| {
+        try t.expectError(error.UnsupportedNativeFlag, argv(a, call, .{ .program = "cc", .cwd = "/s", .args = &.{ flag, "-c", "a.c" } }, &why));
+        try t.expectEqualStrings(flag, why);
+    }
+}
+
+fn words(a: A, text: S) ![]const S {
+    var out: std.ArrayList(S) = .empty;
+    var it = std.mem.tokenizeScalar(u8, text, ' ');
+    while (it.next()) |word| try out.append(a, word);
+    return out.items;
 }

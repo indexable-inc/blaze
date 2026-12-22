@@ -219,7 +219,7 @@ pub fn run(gpa: A, io: Io, home: S, limit: usize, compiles_macros: bool, top: us
     defer guard.close(io);
     const user = std.mem.span(@import("../fast/os_fast.zig").getenv("HOME") orelse return error.MissingHome);
     const bin = try std.process.executableDirPathAlloc(io, keep);
-    var builder = try host.images.Builder.install(keep, io, store_dir, try path.join(keep, &.{ user, ".blaze", "bin", "blaze" }), try path.join(keep, &.{ bin, "blaze-host-worker" }), try path.join(keep, &.{ bin, "blaze-rustc" }), try path.join(keep, &.{ bin, "libblaze-macro-host.dylib" }));
+    var builder = try host.images.Builder.install(keep, io, store_dir, try path.join(keep, &.{ user, ".blaze", "bin", "blaze" }), try path.join(keep, &.{ bin, "blaze-host-worker" }), try path.join(keep, &.{ bin, "blaze-rustc" }), try path.join(keep, &.{ bin, "libblaze-macro-host.dylib" }), try path.join(keep, &.{ bin, "blaze-host-tool" }), try path.join(keep, &.{ user, ".local", "zig" }));
     builder.store.native = try host_program.Compiler.digest(keep);
     var cache = try builder.store.cached(keep, false);
     // The library and the unpacked crates never change under a finished path.

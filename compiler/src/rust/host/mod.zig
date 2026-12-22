@@ -48,8 +48,9 @@ pub const Output = struct {
 
 /// The image is an executable, not a library exporting blaze_entry. It may
 /// start one other executable, the compiler probe, under the same confinement,
-/// and open one library.
-pub const Program = struct { rustc: ?S = null, library: ?S = null };
+/// and open one library. With `tools` it may ask for the pinned C toolchain,
+/// which runs confined on its own.
+pub const Program = struct { rustc: ?S = null, library: ?S = null, tools: ?tool_broker.Tools = null };
 
 /// The probe leaves the reason here when it cannot answer. A failed exit alone
 /// would read as "the compiler rejects this" and select the wrong branch.
@@ -111,6 +112,9 @@ pub const Runner = struct {
                 try args.appendSlice(a, &.{ option, path });
             }
         }
+        var broker: ?tool_broker.Broker = if (self.program) |program| if (program.tools) |tools| try .init(a, self.io, .{ .worker = self.worker, .tools = tools, .source = source, .out = out, .reads = self.reads, .env = env }) else null else null;
+        defer if (broker) |*b| b.deinit();
+        if (broker) |b| try args.appendSlice(a, &.{ "+tools", b.o.tools.shims, b.dir });
         for ([_]S{ source, image, self.worker }) |path| {
             if (std.mem.eql(u8, path, out) or (std.mem.startsWith(u8, path, out) and std.fs.path.isSep(path[out.len]))) return error.OverlappingHostPaths;
         }
@@ -133,7 +137,16 @@ pub const Runner = struct {
         defer clean.deinit();
         self.diagnostic = self.worker;
         const launch = if (builtin.os.tag == .linux) @import("spawn.zig").run else std.process.run;
-        const result = try launch(a, self.io, .{ .argv = args.items, .timeout = timeout, .environ_map = &clean, .stdout_limit = .limited(4 << 20), .stderr_limit = .limited(1 << 20) });
+        if (broker) |*b| try b.start();
+        const ran = launch(a, self.io, .{ .argv = args.items, .timeout = timeout, .environ_map = &clean, .stdout_limit = .limited(4 << 20), .stderr_limit = .limited(1 << 20) });
+        if (broker) |*b| {
+            b.finish();
+            if (b.failed) |err| {
+                self.diagnostic = b.why;
+                return err;
+            }
+        }
+        const result = try ran;
         if (self.program != null) {
             const gap = try std.fs.path.join(a, &.{ out, probe_gap });
             if (std.Io.Dir.cwd().readFileAlloc(self.io, gap, a, .limited(4096))) |reason| {
@@ -142,7 +155,13 @@ pub const Runner = struct {
             } else |err| if (err != error.FileNotFound) return err;
         }
         self.diagnostic = result.stderr;
-        switch (result.term) {
+        try ended(result.term);
+        return result;
+    }
+
+    /// What the worker's status says about the guest.
+    pub fn ended(term: std.process.Child.Term) !void {
+        switch (term) {
             .exited => |code| switch (code) {
                 0 => {},
                 71 => return error.HostSupervisorFailed,
@@ -151,11 +170,11 @@ pub const Runner = struct {
                 // Other work on this machine left no room for the guest's probes. A later run can succeed.
                 75 => return error.HostMachineBusy,
                 76 => return error.HostProcessesExceeded,
+                77 => return error.HostToolKilled,
                 else => return error.HostGuestFailed,
             },
             else => return error.HostSupervisorFailed,
         }
-        return result;
     }
 };
 
@@ -213,9 +232,9 @@ test {}
 
 pub const Cache = @import("cache.zig").Cache;
 pub const Image = @import("cache.zig").Image;
-pub const native_tool = @import("native_tool.zig");
+pub const tool_broker = @import("tool_broker.zig");
 test {
-    _ = native_tool;
+    _ = tool_broker;
 }
 pub const modules = @import("modules.zig");
 pub const images = @import("images.zig");

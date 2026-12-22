@@ -77,17 +77,19 @@ attribute takes its item once every `cfg` on it holds, and its answer replaces t
 attribute nothing defines waits until no import or call can bring one. Derives in front of an attribute macro
 run on the item as it stood there (`names/replaced.zig`). `Span::def_site()` is still refused by name.
 
-## Tool grants
+## C compiler of a script
 
-`probe.run` checks status-only requests using an explicit restricted reader.
-`native_tool.Grant` requires matching expected and measured tool tree digests.
-The pin covers Zig, libraries, sysroot and the two driver proxies. Target
-selection comes from the compiler. The driver owns linker selection.
-A broker must validate requested paths against immutable grants, give Zig
-private scratch and cache directories, run the driver under separate
-confinement and collect the object and dependency file. Normalize header
-keys only after verifying access. Include the pin, target, ordered arguments,
-source and header content in artifact identity. The native tool has no live subprocess broker.
+`tool_broker.zig`. A script finds only our shims by name (`cc`, `c++`, `clang`, `gcc`, `ar`, `ranlib`),
+and can start nothing of the machine's own. A shim writes its command line to the script's private
+directory; the driver checks it (`native_tool.zig`) and runs the pinned Zig as a second guest:
+- it reads the package, its dependencies' OUT_DIRs and Zig's library, and writes OUT_DIR and a cache
+  that is deleted with the script. No network, and no program but itself.
+- it has its own limits (`TOOL` in `worker.c`). The script's clock stands still while a request is open.
+- a flag that `native_tool.zig` does not list, a target Zig has no headers for, and a limit that is hit
+  fail the script by name. A compile error is an answer, and the script sees it.
+The digest of Zig and its library is part of the tool set and of each script's inputs.
+Trap: clang stats the files behind its stdout and stderr, so give a guest pipes. A file outside its
+grants fails every compile without a message.
 
 ## Corpus outputs
 

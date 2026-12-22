@@ -2,6 +2,8 @@
 //!   HOME/ready-<scheme>           what a reader uses: compiler and tool digests, how many
 //!                                 scripts have outputs, library path and outputs digest
 //!   HOME/tools-<tools>/{worker,rustc,macros}
+//!   HOME/tools-<tools>/bin/       what a script finds by name: `cc`, `ar` and their other names
+//!   HOME/tools-<tools>/toolchain  the pinned Zig that answers for them, and its digest
 //!   HOME/library-<outputs>/<unit> stdout of each library script
 //!   HOME/<module id>/<Compiler.file>
 //!   HOME/<module id>/out-<compiler, tools and script environment>/
@@ -114,6 +116,20 @@ pub const Store = struct {
         return join(a, &.{ self.home, try std.mem.concat(a, u8, &.{ "tools-", self.tools }), name });
     }
 
+    /// Null for tools that were installed before scripts had a C compiler.
+    fn toolchain(self: Store, a: A) !?host.tool_broker.Tools {
+        const text = Dir.cwd().readFileAlloc(self.io, try self.tool(a, "toolchain"), a, .limited(8192)) catch |err| switch (err) {
+            error.FileNotFound => return null,
+            else => return err,
+        };
+        var lines = std.mem.splitScalar(u8, text, '\n');
+        var tools = host.tool_broker.Tools{ .zig = lines.first(), .shims = try self.tool(a, "bin"), .digest = undefined };
+        const digest = lines.next() orelse return error.CorruptHostStore;
+        if (digest.len != 64) return error.CorruptHostStore;
+        _ = std.fmt.hexToBytes(&tools.digest, digest) catch return error.CorruptHostStore;
+        return tools;
+    }
+
     pub fn program(self: Store, a: A, id: Digest, by: Compiler) !S {
         return join(a, &.{ self.home, try hex(a, id), try by.file(a) });
     }
@@ -183,6 +199,7 @@ pub const Store = struct {
         }
         const out = try std.mem.concat(a, u8, &.{ "out-", (try hex(a, cache.finish(&h)))[0..16] });
         const rustc = try self.tool(a, "rustc");
+        const tools = try self.toolchain(a);
         var reads: std.ArrayList(S) = .empty;
         try reads.appendSlice(a, try host.modules.siblings(a, self.io, unit));
         if (self.library) |library| try reads.appendSlice(a, &.{ library.root, library.outputs });
@@ -197,9 +214,9 @@ pub const Store = struct {
             .library = try self.program(a, id, by),
             .reads = reads.items,
             .source = unit.package.dir,
-            .program = .{ .rustc = rustc },
-            // Only `rustc` exists. The sandbox lets the script start nothing else.
-            .runtime = .{ .library = self.library, .out_dir = try join(a, &.{ self.home, try hex(a, id), out }), .cargo = try self.tool(a, "cargo"), .rustc_probe = rustc, .rustdoc = try self.tool(a, "rustdoc"), .jobs = 1, .debug_info = true, .opt_level = .@"0", .profile = .debug, .rustflags = &.{} },
+            .program = .{ .rustc = rustc, .tools = tools },
+            // The sandbox lets the script start `rustc` and the shims in PATH, nothing else.
+            .runtime = .{ .path = if (tools) |t| t.shims else null, .library = self.library, .out_dir = try join(a, &.{ self.home, try hex(a, id), out }), .cargo = try self.tool(a, "cargo"), .rustc_probe = rustc, .rustdoc = try self.tool(a, "rustdoc"), .jobs = 1, .debug_info = true, .opt_level = .@"0", .profile = .debug, .rustflags = &.{} },
         };
     }
 };
@@ -260,17 +277,26 @@ pub const Builder = struct {
     diagnostic: S = "",
 
     /// Puts the tools beside earlier ones. `Store.commit` makes readers use them. The caller holds HOME/lock.
-    pub fn install(a: A, io: std.Io, home: S, blaze: S, worker: S, rustc: S, library: S) !Builder {
+    /// `zig` is the directory of the pinned toolchain.
+    pub fn install(a: A, io: std.Io, home: S, blaze: S, worker: S, rustc: S, library: S, shim: S, zig: S) !Builder {
         const cwd = Dir.cwd();
         const compiler = try cwd.realPathFileAlloc(io, blaze, a);
         var h = std.crypto.hash.Blake3.init(.{});
-        for ([_]S{ worker, rustc, library }) |path| cache.add(&h, &try cache.fileHash(io, cwd, path));
+        for ([_]S{ worker, rustc, library, shim }) |path| cache.add(&h, &try cache.fileHash(io, cwd, path));
+        const toolchain = try cwd.realPathFileAlloc(io, zig, a);
+        const pinned = try host.tool_broker.Tools.measure(a, io, toolchain);
+        cache.add(&h, toolchain);
+        cache.add(&h, &pinned);
         const tools = try hex(a, cache.finish(&h));
         const store = Store{ .io = io, .home = try cwd.realPathFileAlloc(io, home, a), .compiler = try cache.fileHash(io, cwd, compiler), .tools = tools };
         try cwd.createDirPath(io, try join(a, &.{ store.home, "records" }));
         for ([_]S{ worker, rustc, library }, [_]S{ "worker", "rustc", "macros" }) |from, name| {
             _ = try cwd.updateFile(io, from, cwd, try store.tool(a, name), .{});
         }
+        for (@import("native_tool.zig").names) |name| {
+            _ = try cwd.updateFile(io, shim, cwd, try join(a, &.{ try store.tool(a, "bin"), name }), .{});
+        }
+        try replace(io, try store.tool(a, "toolchain"), try std.mem.concat(a, u8, &.{ toolchain, "\n", try hex(a, pinned), "\n" }));
         return .{ .store = store };
     }
 

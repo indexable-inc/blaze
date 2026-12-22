@@ -1,0 +1,302 @@
+//! Runs the C toolchain that a confined script asks for. The script can start
+//! only a shim (`src/host_tool_main.zig`), which writes a request and waits.
+//! The driver checks it and starts the pinned Zig as a guest of its own, which
+//! reads what the script reads and writes to OUT_DIR and a cache that is
+//! deleted after the script. Neither has a network.
+//!   DIR/ask     the script writes <name>.json here, and nowhere else in DIR
+//!   DIR/answer  <name>.out, <name>.err, and last <name>.status
+//!   DIR/cache   only the tool sees it
+//! A command that is refused, or that hits a limit, fails the script by name.
+//! The script would take a failed status alone for the tool's answer.
+const std = @import("std");
+const host = @import("mod.zig");
+const native_tool = @import("native_tool.zig");
+const cache = @import("cache.zig");
+const Env = @import("../package/model.zig").Env;
+const S = []const u8;
+const A = std.mem.Allocator;
+const Io = std.Io;
+const Dir = Io.Dir;
+const join = std.fs.path.join;
+
+/// The pinned toolchain. `digest` covers the program, its library and the shim.
+pub const Tools = struct {
+    /// Holds `zig` and `lib`.
+    zig: S,
+    /// Holds one shim for each of `native_tool.names`.
+    shims: S,
+    digest: [32]u8,
+
+    pub fn measure(a: A, io: Io, zig: S) ![32]u8 {
+        var h = std.crypto.hash.Blake3.init(.{});
+        cache.add(&h, &try cache.fileHash(io, Dir.cwd(), try join(a, &.{ zig, "zig" })));
+        cache.add(&h, &try cache.snapshot(a, io, try join(a, &.{ zig, "lib" })));
+        return cache.finish(&h);
+    }
+};
+
+pub const Options = struct { worker: S, tools: Tools, source: S, out: S, reads: []const S, env: []const Env };
+
+pub const Broker = struct {
+    a: A,
+    io: Io,
+    o: Options,
+    dir: S,
+    target: S,
+    ask: Dir,
+    answer: Dir,
+    done: std.atomic.Value(bool) = .init(false),
+    task: ?Io.Future(void) = null,
+    failed: ?anyerror = null,
+    why: S = "",
+    arena: std.heap.ArenaAllocator,
+
+    const suffix = ".json";
+
+    pub fn init(a: A, io: Io, o: Options) !Broker {
+        const target = for (o.env) |v| {
+            if (std.mem.eql(u8, v.name, "TARGET")) break v.value;
+        } else return error.MissingTarget;
+        const dir = try std.mem.concat(a, u8, &.{ o.out, ".tools" });
+        // One that is left belongs to a run that was stopped.
+        try Dir.cwd().deleteTree(io, dir);
+        for ([_]S{ "ask", "answer", "cache" }) |name| try Dir.cwd().createDirPath(io, try join(a, &.{ dir, name }));
+        return .{
+            .a = a,
+            .io = io,
+            .o = o,
+            .dir = dir,
+            .target = target,
+            .ask = try Dir.cwd().openDir(io, try join(a, &.{ dir, "ask" }), .{ .iterate = true }),
+            .answer = try Dir.cwd().openDir(io, try join(a, &.{ dir, "answer" }), .{}),
+            .arena = .init(std.heap.smp_allocator),
+        };
+    }
+
+    pub fn deinit(b: *Broker) void {
+        b.finish();
+        b.ask.close(b.io);
+        b.answer.close(b.io);
+        Dir.cwd().deleteTree(b.io, b.dir) catch |err| std.debug.print("{s}: {t}\n", .{ b.dir, err });
+        b.arena.deinit();
+    }
+
+    pub fn start(b: *Broker) !void {
+        b.task = try b.io.concurrent(serve, .{b});
+    }
+
+    /// Returns once no tool runs.
+    pub fn finish(b: *Broker) void {
+        b.done.store(true, .release);
+        if (b.task) |*task| task.await(b.io);
+        b.task = null;
+    }
+
+    fn serve(b: *Broker) void {
+        while (!b.done.load(.acquire)) {
+            const found = b.next() catch |err| {
+                b.fail(err, "requests");
+                // Else the script's clock stands still until the last limit.
+                b.ask.deleteTree(b.io, ".") catch {};
+                return;
+            };
+            // Without an answer the script waits, and its supervisor would too.
+            if (!found) Io.sleep(b.io, .fromMilliseconds(1), .awake) catch return;
+        }
+    }
+
+    fn fail(b: *Broker, err: anyerror, why: S) void {
+        if (b.failed != null) return;
+        b.failed = err;
+        b.why = b.a.dupe(u8, why[0..@min(why.len, 4096)]) catch "";
+    }
+
+    fn next(b: *Broker) !bool {
+        _ = b.arena.reset(.retain_capacity);
+        const a = b.arena.allocator();
+        var it = b.ask.iterate();
+        while (try it.next(b.io)) |entry| {
+            if (!std.mem.endsWith(u8, entry.name, suffix)) continue;
+            const file = try a.dupe(u8, entry.name);
+            const name = file[0 .. file.len - suffix.len];
+            var why: S = file;
+            const status: S = if (b.answered(a, file, name, &why)) |code| code else |err| blk: {
+                b.fail(err, why);
+                break :blk "1";
+            };
+            try b.write(a, name, ".status", status);
+            // The script's clock runs again from here.
+            try b.ask.deleteFile(b.io, file);
+            return true;
+        }
+        return false;
+    }
+
+    /// The script writes every byte of a request, so nothing in it is followed or trusted.
+    fn answered(b: *Broker, a: A, file: S, name: S, why: *S) !S {
+        // Later commands of a script that failed already.
+        if (b.failed != null) return "1";
+        const text = blk: {
+            const f = try b.ask.openFile(b.io, file, .{ .follow_symlinks = false });
+            defer f.close(b.io);
+            const info = try f.stat(b.io);
+            if (info.kind != .file or info.size > 4 << 20) return error.InvalidToolRequest;
+            const bytes = try a.alloc(u8, @intCast(info.size));
+            if (try f.readPositionalAll(b.io, bytes, 0) != bytes.len) return error.InvalidToolRequest;
+            break :blk bytes;
+        };
+        const request = std.json.parseFromSliceLeaky(native_tool.Request, a, text, .{}) catch return error.InvalidToolRequest;
+        why.* = request.cwd;
+        if (!try b.granted(a, request.cwd)) return error.ToolOutsideGrants;
+        const command = try native_tool.argv(a, .{ .target = b.target, .source = b.o.source, .out = b.o.out }, request, why);
+        why.* = request.program;
+        const ran = try b.run(a, request.cwd, command);
+        host.Runner.ended(ran.term) catch |err| {
+            why.* = try std.fmt.allocPrint(a, "{s}: {s}", .{ request.program, ran.stderr });
+            if (err != error.HostGuestFailed) return err;
+        };
+        try b.write(a, name, ".out", ran.stdout);
+        try b.write(a, name, ".err", ran.stderr);
+        return if (ran.term.exited == 0) "0" else "1";
+    }
+
+    pub fn run(b: *Broker, a: A, cwd: S, command: []const S) !std.process.RunResult {
+        const zig = try join(a, &.{ b.o.tools.zig, "zig" });
+        const lib = try join(a, &.{ b.o.tools.zig, "lib" });
+        const store = try join(a, &.{ b.dir, "cache" });
+        var args: std.ArrayList(S) = .empty;
+        try args.appendSlice(a, &.{ b.o.worker, zig, b.o.source, b.o.out, "+tool", store, cwd, lib });
+        try args.appendSlice(a, b.o.reads);
+        for ([_]S{ "ZIG_GLOBAL_CACHE_DIR", "ZIG_LOCAL_CACHE_DIR", "ZIG_LIB_DIR" }, [_]S{ store, store, lib }) |name, value| {
+            try args.append(a, try std.mem.concat(a, u8, &.{ name, "=", value }));
+        }
+        // The worker puts the program's own name in its place.
+        try args.append(a, "--");
+        try args.appendSlice(a, command);
+        var clean = std.process.Environ.Map.init(a);
+        return std.process.run(a, b.io, .{ .argv = args.items, .environ_map = &clean, .stdout_limit = .limited(64 << 20), .stderr_limit = .limited(8 << 20) });
+    }
+
+    fn granted(b: *Broker, a: A, path: S) !bool {
+        if (path.len < 2 or path[0] != '/' or std.mem.findScalar(u8, path, 0) != null) return false;
+        if (!std.mem.eql(u8, path, Dir.cwd().realPathFileAlloc(b.io, path, a) catch return false)) return false;
+        const roots = try std.mem.concat(a, S, &.{ &.{ b.o.source, b.o.out }, b.o.reads });
+        for (roots) |root| if (std.mem.startsWith(u8, path, root) and (path.len == root.len or path[root.len] == '/')) return true;
+        return false;
+    }
+
+    /// The shim reads a file once it is whole.
+    fn write(b: *Broker, a: A, name: S, kind: S, text: S) !void {
+        const part = try std.mem.concat(a, u8, &.{ name, kind, ".part" });
+        try b.answer.writeFile(b.io, .{ .sub_path = part, .data = text, .flags = .{ .exclusive = true } });
+        try b.answer.rename(part, b.answer, try std.mem.concat(a, u8, &.{ name, kind }), b.io);
+    }
+};
+
+const testing = std.testing;
+
+/// `tool` is the toolchain's directory: the pinned one, or the hostile fixture as `zig`.
+const Fixture = struct {
+    arena: std.heap.ArenaAllocator,
+    root: S,
+    runner: host.Runner,
+    count: usize = 0,
+    secret: S,
+
+    fn init(f: *Fixture, tool: S) !void {
+        if (@import("builtin").os.tag != .macos) return error.SkipZigTest;
+        const root = testing.environ.getPosix("BLAZE_HOST_FIXTURE") orelse return error.SkipZigTest;
+        f.* = .{ .arena = .init(testing.allocator), .root = root, .runner = undefined, .secret = undefined };
+        const a = f.arena.allocator();
+        f.secret = try join(a, &.{ root, "secret" });
+        const zig = if (tool.len != 0) try join(a, &.{ root, tool }) else std.fs.path.dirname(testing.environ.getPosix("BLAZE_HOST_ZIG").?).?;
+        f.runner = .{ .io = testing.io, .worker = try join(a, &.{ root, "worker" }), .program = .{ .tools = .{ .zig = zig, .shims = try join(a, &.{ root, "shims" }), .digest = @splat(0) } } };
+    }
+
+    fn out(f: *Fixture, name: S) !S {
+        f.count += 1;
+        const path = try std.fmt.allocPrint(f.arena.allocator(), "{s}/tool-{s}-{d}", .{ f.root, name, f.count });
+        try Dir.cwd().createDir(testing.io, path, .default_dir);
+        return path;
+    }
+
+    fn script(f: *Fixture, case: S) !struct { S, @typeInfo(@typeInfo(@TypeOf(host.Runner.run)).@"fn".return_type.?).error_union.payload } {
+        const a = f.arena.allocator();
+        const dir = try f.out(case);
+        const env = [_]Env{ .{ .name = "CASE", .value = case }, .{ .name = "TARGET", .value = "aarch64-apple-darwin" }, .{ .name = "PATH", .value = f.runner.program.?.tools.?.shims }, .{ .name = "SECRET", .value = f.secret }, .{ .name = "ZIG", .value = try join(a, &.{ f.runner.program.?.tools.?.zig, "zig" }) } };
+        const result = try f.runner.run(a, try join(a, &.{ f.root, "tool_fixture" }), try join(a, &.{ f.root, "csrc" }), dir, &env);
+        try testing.expectError(error.FileNotFound, Dir.cwd().access(testing.io, try std.mem.concat(a, u8, &.{ dir, ".tools" }), .{}));
+        return .{ dir, result };
+    }
+};
+
+test "rust.host a confined script compiles C, twice with the same bytes" {
+    var f: Fixture = undefined;
+    try f.init("");
+    defer f.arena.deinit();
+    const a = f.arena.allocator();
+    var made: [2][2]S = undefined;
+    for (&made) |*files| {
+        const dir, const result = f.script("build") catch |err| {
+            std.debug.print("{s}\n", .{f.runner.diagnostic});
+            return err;
+        };
+        try testing.expectEqualStrings("cc=1\ncc=0\nar=0\n", result.stdout);
+        for (files, [_]S{ "t.o", "libt.a" }) |*file, name| file.* = try Dir.cwd().readFileAlloc(testing.io, try join(a, &.{ dir, name }), a, .limited(1 << 20));
+        try testing.expect(files[0].len > 0 and std.mem.find(u8, files[0], f.root) == null);
+    }
+    for (made[0], made[1]) |one, two| try testing.expectEqualStrings(one, two);
+}
+
+test "rust.host a refused command or a limit fails the script by name" {
+    var f: Fixture = undefined;
+    try f.init("");
+    defer f.arena.deinit();
+    for ([_]struct { S, anyerror, S }{
+        .{ "flag", error.UnsupportedNativeFlag, "-fplugin=x.so" },
+        .{ "outside", error.NativeOutputOutsideOutDir, "t.o" },
+        .{ "limit", error.HostToolKilled, "cc" },
+        .{ "junk", error.InvalidToolRequest, "x.json" },
+        // The tool may not read it, and says so.
+        .{ "secret", error.HostGuestFailed, "Operation not permitted" },
+    }) |case| {
+        try testing.expectError(case[1], f.script(case[0]));
+        errdefer std.debug.print("{s}: {s}\n", .{ case[0], f.runner.diagnostic });
+        try testing.expect(std.mem.find(u8, f.runner.diagnostic, case[2]) != null);
+        try testing.expect(std.mem.find(u8, f.runner.diagnostic, "SECRET") == null);
+    }
+}
+
+test "rust.host neither a script nor its tool reaches past its grants" {
+    var f: Fixture = undefined;
+    try f.init("hostile");
+    defer f.arena.deinit();
+    const a = f.arena.allocator();
+    const eperm = "1";
+    for ([_]S{ "connect", "exec", "zig", "read", "write", "fifo", "link", "answer" }) |case| {
+        _, const result = try f.script(case);
+        const said = std.mem.trimEnd(u8, result.stdout, "\n");
+        errdefer std.debug.print("script {s}: {s}\n", .{ case, said });
+        try testing.expect(std.mem.endsWith(u8, said, " " ++ eperm));
+    }
+    const src = try join(a, &.{ f.root, "csrc" });
+    const dir = try f.out("direct");
+    var b = try Broker.init(a, testing.io, .{ .worker = f.runner.worker, .tools = f.runner.program.?.tools.?, .source = src, .out = dir, .reads = &.{}, .env = &.{.{ .name = "TARGET", .value = "aarch64-apple-darwin" }} });
+    defer b.deinit();
+    const inside = try join(a, &.{ dir, "x" });
+    for ([_]struct { S, S, S }{
+        .{ "connect", "", eperm },
+        .{ "exec", "/bin/ls", eperm },
+        .{ "exec", b.o.worker, eperm },
+        .{ "read", f.secret, eperm },
+        .{ "write", try join(a, &.{ src, "x" }), eperm },
+        .{ "write", try join(a, &.{ b.dir, "answer", "x" }), eperm },
+        .{ "write", inside, "0" },
+        .{ "read", inside, "0" },
+    }) |case| {
+        const ran = try b.run(a, src, &.{ case[0], case[1] });
+        errdefer std.debug.print("tool {s} {s}: {s}{s}\n", .{ case[0], case[1], ran.stdout, ran.stderr });
+        try testing.expectEqualStrings(try std.fmt.allocPrint(a, "{s} {s}\n", .{ case[0], case[2] }), ran.stdout);
+    }
+    try testing.expectError(error.HostProcessesExceeded, host.Runner.ended((try b.run(a, src, &.{"forks"})).term));
+}

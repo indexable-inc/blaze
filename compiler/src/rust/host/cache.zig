@@ -129,7 +129,7 @@ pub const Cache = struct {
         return digest;
     }
 
-    fn inputs(self: *Cache, a: A, library: S, source: S, out: S, env: []const Env, pin: ?Digest) !Digest {
+    fn inputs(self: *Cache, a: A, library: S, source: S, out: S, env: []const Env) !Digest {
         var h = Hash.init(.{});
         for ([_]S{ self.runner.worker, library }) |path| {
             add(&h, path);
@@ -141,6 +141,7 @@ pub const Cache = struct {
                 add(&h, path);
                 add(&h, &try self.hashed(a, path, .file));
             };
+            if (program.tools) |tools| for ([_]S{ tools.zig, tools.shims, &tools.digest }) |part| add(&h, part);
         }
         add(&h, source);
         add(&h, &try self.hashed(a, source, .tree));
@@ -152,7 +153,6 @@ pub const Cache = struct {
             add(&h, &try self.hashed(a, path, .tree));
         }
         add(&h, out);
-        add(&h, if (pin) |id| &id else "");
         for (env) |v| {
             add(&h, v.name);
             add(&h, v.value);
@@ -178,7 +178,7 @@ pub const Cache = struct {
         var identity = Hash.init(.{});
         add(&identity, version);
         add(&identity, &image.module_id);
-        add(&identity, &try self.inputs(a, image.library, image.source, out, env, if (image.runtime.native) |native| native.pin else null));
+        add(&identity, &try self.inputs(a, image.library, image.source, out, env));
         const key = finish(&identity);
         if (self.records.get(key)) |record| {
             const generated = try snapshot(a, io, out);
@@ -310,6 +310,17 @@ pub const Cache = struct {
         const image = try supply.image(units, index, keys, outputs) orelse return null;
         if (!std.mem.eql(u8, &keys[index], &image.module_id)) return error.StaleHostModule;
         if (!std.mem.eql(u8, unit.package.dir, image.source)) return error.ManifestGrantMismatch;
-        return try self.script(image, try @import("environment.zig").ofScript(a, unit, image.runtime, metadata[0..index]));
+        var granted = image;
+        // It gets these scripts' variables, and they name files that those wrote.
+        var reads: std.ArrayList(S) = .empty;
+        try reads.appendSlice(a, image.reads);
+        for (unit.metadata_sources) |src| {
+            const dir = outputs[src.script].?.out_dir;
+            for (reads.items) |read| {
+                if (std.mem.eql(u8, read, dir)) break;
+            } else try reads.append(a, dir);
+        }
+        granted.reads = reads.items;
+        return try self.script(granted, try @import("environment.zig").ofScript(a, unit, image.runtime, metadata[0..index]));
     }
 };
