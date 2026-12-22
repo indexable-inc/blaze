@@ -220,7 +220,7 @@ fn isConstant(c: anytype, e: h.Expr, path: *const h.Path) !bool {
             else => return false,
         },
         .ty => |node| blk: {
-            const t = c.ts.get(try calls.normalized(c, try c.lowered(node)));
+            const t = c.ts.get(try calls.normalized(c, try c.lowered(node, null)));
             break :blk if (t == .adt) t.adt.def else return true;
         },
         .qualified => return true,

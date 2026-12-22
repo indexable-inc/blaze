@@ -701,6 +701,8 @@ pub fn Constraints(comptime Q: type) type {
             if (entry.found_existing) return s.equate(t, entry.value_ptr.*);
             // A bound can name the type itself, so the value comes first.
             entry.value_ptr.* = t;
+            // Its user sees only the bounds, so nothing else asks whether it is well formed.
+            try s.formed(t, 0);
             const own_args = try query.front(s.q, s.ts, def, args);
             var from: std.ArrayList(Node) = .empty;
             for (s.ts.items(own_args)) |arg| if (arg.sort == .region) {
