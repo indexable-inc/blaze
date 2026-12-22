@@ -5,6 +5,7 @@
 //! the chunk directory, which stays in L1, and the item itself. Finding an item
 //! that exists takes no lock, whatever other threads insert.
 const std = @import("std");
+const dense = @import("../store/dense.zig");
 const Lock = @import("../fast/sync.zig").Lock;
 const A = std.mem.Allocator;
 const Atomic = std.atomic.Value;
@@ -124,7 +125,7 @@ pub fn Interner(comptime T: type, comptime known: []const []const T, comptime sh
             const start = try w.room((n - 1) * chunk, @alignOf(u32));
             for (1..n) |i| {
                 const to = start + (i - 1) * chunk;
-                @memcpy(w.bytes.items[to..][0..chunk], std.mem.sliceAsBytes(self.chunks[i].load(.monotonic).?[0..chunk_words]));
+                @memcpy(w.bytes.items[to..][0..chunk], dense.bytes(self.chunks[i].load(.monotonic).?[0..chunk_words]));
                 w.point(at + @offsetOf(Self, "chunks") + i * @sizeOf(usize), to);
             }
         }
@@ -136,7 +137,7 @@ pub fn Interner(comptime T: type, comptime known: []const []const T, comptime sh
             return @as(u64, @truncate(r)) ^ @as(u64, @truncate(r >> 64));
         }
         fn hash(item: []const T) u64 {
-            if (T != u32) return std.hash.Wyhash.hash(0, std.mem.sliceAsBytes(item));
+            if (T != u32) return std.hash.Wyhash.hash(0, dense.bytes(item));
             // Terms are a few words long, where a general hash is mostly set-up.
             var h: u64 = item.len *% k1;
             var i: usize = 0;

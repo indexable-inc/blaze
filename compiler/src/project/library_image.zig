@@ -3,6 +3,7 @@
 //! One file for everything, and not a record for each body: reading the names again would cost a build as much as all
 //! the bodies that it needs, and records would leave that.
 const std = @import("std");
+const dense = @import("../store/dense.zig");
 const builtin = @import("builtin");
 const heap_image = @import("../store/heap_image.zig");
 const session = @import("../rust/session.zig");
@@ -59,14 +60,14 @@ pub const Place = struct {
         for ([_]S{ dir, o.host, o.target, scripts }) |s| text(&h, s);
         for (o.features) |s| text(&h, s);
         h.update(&.{ @intFromBool(o.default_features), @intFromBool(o.testing), @intFromBool(o.use_lock) });
-        h.update(std.mem.asBytes(&try tree(a, io, dir)));
+        h.update(dense.one(&try tree(a, io, dir)));
         var key: heap_image.Key = undefined;
         h.final(&key);
         return .{ .io = io, .home = home, .key = key };
     }
 
     fn text(h: *std.crypto.hash.Blake3, s: S) void {
-        h.update(std.mem.asBytes(&@as(u64, s.len)));
+        h.update(dense.one(&@as(u64, s.len)));
         h.update(s);
     }
 
@@ -118,7 +119,7 @@ fn tree(a: A, io: Io, dir: S) !u128 {
         if (stat.kind == .sym_link) return error.LibraryHasLink;
         var h = std.crypto.hash.Blake3.init(.{});
         h.update(entry.path);
-        for ([_]i128{ stat.size, stat.inode, stat.mtime.nanoseconds, stat.ctime.nanoseconds }) |n| h.update(std.mem.asBytes(&n));
+        for ([_]i128{ stat.size, stat.inode, stat.mtime.nanoseconds, stat.ctime.nanoseconds }) |n| h.update(dense.one(&n));
         var out: [16]u8 = undefined;
         h.final(&out);
         sum +%= @bitCast(out);

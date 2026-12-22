@@ -1,6 +1,7 @@
 //! Relocatable ARM64 images and individual functions before JIT installation.
 //! The caller owns a scratch arena. decode and decodeFn own copies. readMappedFn borrows aligned words.
 const std = @import("std");
+const dense = @import("../store/dense.zig");
 const types = @import("aarch64/types.zig");
 const DataPointer = @import("common.zig").DataPointer;
 const ssa = @import("../ir/ssa/mod.zig");
@@ -46,7 +47,7 @@ pub fn get(r: *std.Io.Reader) !u32 {
 
 fn writeSlice(w: *std.Io.Writer, items: anytype) !void {
     try put(w, items.len);
-    try w.writeAll(std.mem.sliceAsBytes(items));
+    try w.writeAll(dense.bytes(items));
 }
 
 fn readSlice(comptime T: type, a: Allocator, r: *std.Io.Reader) ![]T {
@@ -161,7 +162,7 @@ fn writeBody(w: *std.Io.Writer, value: anytype) !void {
     try writeSlice(w, value.target_tag);
     if (single) {
         try w.writeAll(&value.compiled_key);
-        try w.writeAll(std.mem.asBytes(&value.summary));
+        try w.writeAll(dense.one(&value.summary));
         try put(w, value.frame_size);
         try writeSlice(w, value.words);
         try writePatches(w, value.calls, "callee");

@@ -283,6 +283,7 @@ comptime {
     _ = @import("store/bundle.zig");
     _ = @import("store/compact_index.zig");
     _ = @import("store/daemon.zig");
+    _ = @import("store/dense.zig");
     _ = @import("store/extents.zig");
     _ = @import("store/fn_delta.zig");
     _ = @import("store/fs_caps.zig");

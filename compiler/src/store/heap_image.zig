@@ -11,6 +11,7 @@
 //!
 //! The layout is the compiler's own, so the key must hold the compiler's digest.
 const std = @import("std");
+const dense = @import("dense.zig");
 const builtin = @import("builtin");
 const publication = @import("publication.zig");
 const Io = std.Io;
@@ -265,7 +266,7 @@ pub fn Writer(comptime Above: type) type {
             const at = try w.place(T, root[0..1]);
             while (w.tasks.pop()) |task| for (0..task.count) |i| try task.fix(&w, task.at + i * task.stride);
             const list = try w.room(w.allocators.items.len * 8, 8);
-            @memcpy(w.bytes.items[list..], std.mem.sliceAsBytes(w.allocators.items));
+            @memcpy(w.bytes.items[list..], dense.bytes(w.allocators.items));
             // Whole pages, so that reading past the last object cannot leave the file.
             _ = try w.room(0, page);
             w.view(Header, 0).* = .{ .key = key, .len = w.bytes.items.len, .root = at, .allocators = list, .allocators_len = w.allocators.items.len };
@@ -302,7 +303,7 @@ fn sealName(buf: *SealName, name: []const u8) ![]const u8 {
 fn seal(io: Io, dir: Io.Dir, name: []const u8, file: Io.File, right: u64) !void {
     var buf: SealName = .{};
     const it: Seal = try .of(io, file, right);
-    try publication.write(io, dir, try sealName(&buf, name), &.{std.mem.asBytes(&it)}, .{ .kind = .private });
+    try publication.write(io, dir, try sealName(&buf, name), &.{dense.one(&it)}, .{ .kind = .private });
 }
 
 fn sealed(io: Io, dir: Io.Dir, name: []const u8, file: Io.File, right: u64) !bool {
@@ -313,7 +314,7 @@ fn sealed(io: Io, dir: Io.Dir, name: []const u8, file: Io.File, right: u64) !boo
         else => return err,
     };
     const it: Seal = try .of(io, file, right);
-    return std.mem.eql(u8, found, std.mem.asBytes(&it));
+    return std.mem.eql(u8, found, dense.one(&it));
 }
 
 fn container(comptime T: type, comptime name: []const u8) bool {
