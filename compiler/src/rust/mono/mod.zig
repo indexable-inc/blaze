@@ -1,6 +1,7 @@
 //! Instance identity is the interned function item type. Queue order is SSA
 //! function order, so recursive edges need no fixups.
 const std = @import("std");
+const general = @import("../../fast/general.zig").general;
 const IdMap = @import("../map.zig").Map;
 const items = @import("../items/mod.zig");
 const ids = @import("../ids.zig");
@@ -40,7 +41,6 @@ pub const record = @import("record.zig");
 const places = @import("../code/places.zig");
 const slices = @import("../code/slices.zig");
 const witness = @import("../types/witness.zig");
-pub const native = @import("native.zig");
 pub const unlinked = @import("linked.zig").unlinked;
 pub const foreign_fixture = @embedFile("foreign.rs");
 pub const start_fixture = @embedFile("start.rs");
@@ -329,6 +329,16 @@ pub const Queue = struct {
         bodies: code.evaluator.Bodies = .empty,
         depth: u32,
 
+        fn tracked(context: *anyopaque, d: Def) anyerror!bool {
+            const p: *Program = @ptrCast(@alignCast(context));
+            return adapters.tracked(p.queue.q, d);
+        }
+        fn located(context: *anyopaque, site: code.constants.Site) anyerror!code.constants.ImageId {
+            const p: *Program = @ptrCast(@alignCast(context));
+            try p.queue.locations.at(p.queue, site, true);
+            return p.queue.pool.locations.get(site).?;
+        }
+
         fn load(context: *anyopaque, key: T) anyerror!*const Body {
             const p: *Program = @ptrCast(@alignCast(context));
             const self = p.queue;
@@ -358,7 +368,7 @@ pub const Queue = struct {
         defer self.program = previous;
         self.program = &program;
         const g = try instancing.make(self, generic, args, depth);
-        return code.evaluator.image(self.scratch, self.ts, &g, &program.bodies, code.evaluator.limit, .{ .source = .{ .context = &program, .load = Program.load }, .pool = &self.pool, .table = &self.records, .vtables = &self.dispatch.vtables, .intrinsics = &self.dispatch.intrinsics, .drops = &self.drops }, &self.pool);
+        return code.evaluator.image(self.scratch, self.ts, &g, &program.bodies, code.evaluator.limit, .{ .source = .{ .context = &program, .load = Program.load, .tracked = Program.tracked, .located = Program.located }, .pool = &self.pool, .table = &self.records, .vtables = &self.dispatch.vtables, .intrinsics = &self.dispatch.intrinsics, .drops = &self.drops }, &self.pool);
     }
 
     pub fn evaluate(self: *Queue, key: Item) anyerror!void {
@@ -414,30 +424,30 @@ pub const Queue = struct {
         defer self.asks = held;
         const thread = has(self.q, d, "thread_local");
         if (thread and self.program != null) return error.ThreadLocalInConstant;
-        const linked = has(self.q, d, "linkage");
+        const linkage = adapters.linkage(self.q, d);
+        if (linkage != .extern_weak and has(self.q, d, "linkage")) return error.GapLinkage;
         const node = self.q.node(d);
         if (node != .item_static) return error.GapBodyOrigin;
         const mutable = node.item_static.flags.is_mut;
         if (mutable and self.program != null) return error.MutableStaticInConstant;
-        if (linked and (node.item_static.value != .none or mutable or thread or self.program != null or adapters.linkage(self.q, d) != .extern_weak)) return error.GapLinkage;
         if (self.pool.statics.contains(d) or self.pool.threads.contains(d)) return;
         if (node.item_static.value == .none) {
             const owner = self.q.parent(d) orelse return error.GapExternalSymbol;
             if (thread or self.q.kind(owner) != .foreign_mod or has(self.q, d, "link_ordinal")) return error.GapForeignStatic;
             errdefer self.outside = true;
-            if (linked) {
-                if ((try self.layout.get(try self.represent(try self.q.typeOf(d), T.no_args))).size != 8) return error.GapLinkage;
-                const name = try std.mem.concat(self.scratch, u8, &.{ ssa.Import.weak_mark, try adapters.importName(self, owner, d) });
-                return self.pool.weakStatic(d, try self.out.module.internExternSym(self.a, name));
-            }
+            if (linkage == .extern_weak) return self.weakStatic(d, owner, depth);
             if (try Sections.bound(self, d.crate, adapters.symbolName(self.q, d))) |home| return self.pool.boundary(d, home);
             if (try self.dispatch.static(self, d)) |own| {
                 try self.bind(own, depth);
                 return self.pool.statics.put(self.pool.allocator, d, self.pool.statics.get(own) orelse return error.GapForeignStatic);
             }
             const name = try adapters.importName(self, owner, d);
-            return self.pool.foreignStatic(d, try self.out.module.internExternSym(self.a, name));
+            const t = try self.represent(try self.q.typeOf(d), T.no_args);
+            const opaque_type = self.ts.tag(t) == .foreign;
+            const shape = if (opaque_type) null else try self.layout.get(t);
+            return self.pool.foreignStatic(d, try self.out.module.internExternSym(self.a, name), if (shape) |x| x.size else 0, if (shape) |x| x.alignment else 1);
         }
+        if (linkage == .extern_weak) return error.GapLinkage;
         errdefer if (self.out.constant == Def.none) {
             self.out.constant = d;
         };
@@ -455,6 +465,22 @@ pub const Queue = struct {
         try self.pool.begin(d, shape.size, shape.alignment, writable);
         self.pool.images.items[@backingInt(self.pool.statics.get(d).?)].reserved = self.sections.reserved.get(d);
         try self.pool.end(d, self.run(body, T.no_args, depth + 1));
+    }
+
+    /// The static is not the symbol but a word that holds its address, or zero where no library has it.
+    fn weakStatic(self: *Queue, d: Def, owner: Def, depth: u32) !void {
+        const shape = try self.layout.get(try self.represent(try self.q.typeOf(d), T.no_args));
+        if (shape.size != 8) return error.GapLinkage;
+        const target = if (try self.dispatch.static(self, d)) |own| blk: {
+            try self.bind(own, depth + 1);
+            break :blk self.pool.statics.get(own) orelse return error.GapForeignStatic;
+        } else blk: {
+            if (try self.globals.demand(self, try adapters.linkName(self.q, d), depth) != null) return error.GapLinkage;
+            const name = try std.fmt.allocPrint(self.a, "{s}?", .{try adapters.importName(self, owner, d)});
+            break :blk try self.pool.imported(try self.out.module.internExternSym(self.a, name), 0, 1);
+        };
+        const value = try self.pool.holding(&@as([8]u8, @splat(0)), 8, &.{.{ .offset = 0, .target = target }});
+        return self.pool.static(d, value, false);
     }
 
     pub fn staticLayout(self: *Queue, d: Def) !struct { size: u64, alignment: u32 } {
@@ -1334,7 +1360,7 @@ pub const Queue = struct {
         self.out.owners = owners;
         if (workers != null and n >= 2) {
             const arenas = try self.a.alloc(std.heap.ArenaAllocator, workers.?.threadCount());
-            for (arenas) |*arena| arena.* = .init(std.heap.smp_allocator);
+            for (arenas) |*arena| arena.* = .init(general);
             defer for (arenas) |*arena| arena.deinit();
             const batch: Batch = .{ .queue = self, .arenas = arenas };
             workers.?.parallelFor(n, &batch, Batch.emitOne);
@@ -1463,7 +1489,7 @@ pub fn fromDatabase(a: A, db: *DB, root: *const names.Crate, workers: ?*work.Wor
         if (queue.sections.starts.len != 0) return error.GapLinkSection;
         return;
     }
-    if (out.test_mode) return native.tests(&queue, root, workers);
+    if (out.test_mode) return @import("test_program.zig").build(&queue, root, workers);
     var wrap = false;
     {
         // The entry point can be private. Export lookup hides it.
@@ -1542,6 +1568,5 @@ test {
     _ = @import("vectors.zig");
     _ = @import("intrinsics.zig");
     _ = @import("callable.zig");
-    _ = native;
     _ = @import("effects/mod.zig");
 }

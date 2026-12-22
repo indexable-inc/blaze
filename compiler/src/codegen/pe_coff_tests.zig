@@ -323,6 +323,12 @@ test "linked PE32+ relocates the addresses in its data" {
     }) |wrong| try testing.expectError(error.InvalidPatch, pe.emitLinkedPe(alloc, .{ .code = code, .rodata = message, .globals = &globals, .data_pointers = wrong }));
 }
 
+test "linked PE32+ refuses what the import table cannot say" {
+    var globals: [8]u8 = @splat(0);
+    try testing.expectError(error.UnsupportedImportPointer, pe.emitLinkedPe(alloc, .{ .code = "\xc3", .globals = &globals, .extern_syms = &.{"abs"}, .data_pointers = &.{.{ .at = 0, .target = .{ .external = .{ .sym = 0 } } }} }));
+    try testing.expectError(error.UnsupportedWeakImport, pe.emitLinkedPe(alloc, .{ .code = "\xc3", .extern_syms = &.{"abs?"} }));
+}
+
 test "linked PE32+ omits unused imports and rejects invalid patches" {
     const exe = try pe.emitLinkedPe(alloc, .{ .code = "\xc3", .entry_offset = 0, .rodata = message });
     defer alloc.free(exe);

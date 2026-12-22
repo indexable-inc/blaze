@@ -208,6 +208,28 @@ test "rust.code constants read and write packed fields" {
     try std.testing.expectEqual(0, failed);
 }
 
+// rustc gives each the same answer.
+test "rust.code an integer in a constant holds neither a pointer nor nothing" {
+    const programs = @import("../programs.zig");
+    const head = programs.items ++ "#[lang=\"copy\"] trait Copy{} impl Copy for u32{} impl Copy for usize{} #[lang=\"drop\"] trait Drop{fn drop(&mut self);} #[lang=\"drop_glue\"] unsafe fn glue<T:PointeeSized>(_:&mut T){} #[lang=\"sync\"] unsafe auto trait Sync{} #[rustc_intrinsic] const unsafe fn transmute<T,U>(x:T)->U; union Maybe{no:(),yes:u32} static X:i32=37; ";
+    inline for (.{
+        .{ "const K:u32=unsafe{let n:u32=transmute(Maybe{yes:37}); let m=n; m};", null },
+        .{ "const K:u32=unsafe{let n:u32=transmute(Maybe{no:()}); 37};", null },
+        .{ "const K:u32=unsafe{let n:u32=transmute(Maybe{no:()}); n+1};", "Uninitialized" },
+        .{ "const K:u32=unsafe{let n:usize=transmute(&raw const X); 37};", null },
+        .{ "const K:u32=unsafe{let n:usize=transmute(&raw const X); (n+1) as u32};", "PointerAsInteger" },
+    }) |row| {
+        var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+        defer arena.deinit();
+        errdefer std.debug.print("{s}\n", .{row[0]});
+        if (@as(?[]const u8, row[1])) |fault| {
+            var product: @import("../../mono/mod.zig").Product = .{};
+            const made = @import("../../compile.zig").singleEdition(arena.allocator(), head ++ row[0] ++ "#[unsafe(no_mangle)] pub extern \"C\" fn main()->i32{K as i32}", null, &product, .rust2024);
+            if (made) |_| return error.TestUnexpectedResult else |err| try std.testing.expectEqualStrings(fault, @errorName(err));
+        } else try programs.expectProgram(head, row[0] ++ " fn f()->i32{K as i32}", 37);
+    }
+}
+
 // The results are the ones of rustc.
 test "rust.code the fields of a packed value end where a reference may point" {
     const items = "#[lang=\"copy\"] trait Copy{} #[lang=\"drop\"] trait Drop{fn drop(&mut self);} #[lang=\"drop_glue\"] unsafe fn glue<T:PointeeSized>(_:&mut T){} impl<T:PointeeSized> Copy for *mut T{} " ++

@@ -6,6 +6,7 @@ const A = std.mem.Allocator;
 pub const Error = A.Error || error{
     AllocationTooLarge,
     ConstantCycle,
+    ForeignStaticInConstant,
     TooManyAllocations,
     InvalidAlignment,
     InvalidScalarWidth,
@@ -40,8 +41,8 @@ const Allocation = struct {
     below: u32,
     state: enum { live, resting, dead } = .live,
     frozen: bool = false,
-    /// A static that is still being evaluated. It has an address and no value.
-    pending: bool = false,
+    /// Why it has an address and no value: a static still being evaluated, or one that another image holds.
+    closed: ?Error = null,
 };
 
 // Tag each byte so that copying a packed pointer in pieces preserves it.
@@ -154,7 +155,7 @@ pub const Memory = struct {
         if (p.offset > info.size or size > info.size - p.offset) return error.OutOfBounds;
         if (info.alignment < alignment or p.offset % alignment != 0) return error.Misaligned;
         if (writing and info.frozen and size != 0) return error.ReadOnly;
-        if (info.pending and size != 0) return error.ConstantCycle;
+        if (size != 0) if (info.closed) |why| return why;
         return info.start + @as(usize, @intCast(p.offset));
     }
 
@@ -169,9 +170,10 @@ pub const Memory = struct {
         return base;
     }
 
-    pub fn pending(self: *Memory, a: A, size: u64, alignment: u32) Error!Pointer {
+    /// A place to point at, with nothing to read or write.
+    pub fn closed(self: *Memory, a: A, size: u64, alignment: u32, why: Error) Error!Pointer {
         const base = try self.alloc(a, size, alignment);
-        self.allocations.items[base.id - 1].pending = true;
+        self.allocations.items[base.id - 1].closed = why;
         return base;
     }
 

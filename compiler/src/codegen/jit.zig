@@ -269,12 +269,11 @@ pub const JitArena = struct {
     }
 
     // Split names as the PE linker does, so a run and a build bind the same export.
-    fn importSymbol(name: [:0]const u8) ?*anyopaque {
+    fn importSymbol(import: ssa.Import, export_name: [*:0]const u8) ?*anyopaque {
         const pe = @import("pe_coff.zig");
-        const import = pe.Import.parse(name) catch return null;
-        const export_name = name[name.len - import.name.len ..].ptr;
+        const place = pe.Import.of(import) catch return null;
         inline for (pe.libraries, 0..) |library, group| {
-            if (import.group == group) return os_fast.moduleSymbol(library, export_name);
+            if (place.group == group) return os_fast.moduleSymbol(library, export_name);
         }
         return null;
     }
@@ -287,13 +286,9 @@ pub const JitArena = struct {
     }
 
     fn lookup(allocator: Allocator, sym: []const u8) JitError!usize {
-        const import = ssa.Import.parse(sym) catch return error.UnresolvedExternSymbol;
-        return find(allocator, import, if (import.weak) sym[ssa.Import.weak_mark.len..] else sym) catch |err| if (import.weak and err == error.UnresolvedExternSymbol) 0 else err;
-    }
-    fn find(allocator: Allocator, parsed: ssa.Import, sym: []const u8) JitError!usize {
         const is_darwin = comptime builtin.os.tag.isDarwin();
         const rtld_default: ?*anyopaque = if (is_darwin) @ptrFromInt(@as(usize, @bitCast(@as(isize, -2)))) else null;
-        const import = if (comptime builtin.os.tag == .windows) ssa.Import{ .name = sym } else parsed;
+        const import = ssa.Import.parse(sym) catch return error.UnresolvedExternSymbol;
         var name = import.name;
         if (name.len != 0 and name[0] == 1) {
             name = name[1..];
@@ -308,9 +303,10 @@ pub const JitArena = struct {
         }
         const c_name = try allocator.dupeSentinel(u8, name, 0);
         defer allocator.free(c_name);
-        const found = if (comptime builtin.os.tag == .windows) importSymbol(c_name) else os_fast.dlsym(if (import.library) |path| try openLibrary(allocator, path) else rtld_default, c_name.ptr);
+        const found = if (comptime builtin.os.tag == .windows) importSymbol(import, c_name.ptr) else os_fast.dlsym(if (import.library) |path| try openLibrary(allocator, path) else rtld_default, c_name.ptr);
         const address = found orelse {
-            if (builtin.is_test and !parsed.weak) std.debug.print("unresolved JIT symbol {s}\n", .{name});
+            if (import.weak) return 0;
+            if (builtin.is_test) std.debug.print("unresolved JIT symbol {s}\n", .{name});
             return error.UnresolvedExternSymbol;
         };
         return @intFromPtr(address);
@@ -370,12 +366,11 @@ pub const JitArena = struct {
         defer if (lazy == null) allocator.free(addresses);
         errdefer if (lazy != null) allocator.free(addresses);
         for (names, addresses) |sym, *address| address.* = try lookup(allocator, sym);
-
         for (compiled.data_pointers) |p| {
             const address = switch (p.target) {
+                .external => |to| if (to.sym < names.len) addresses[to.sym] +% @as(usize, @bitCast(@as(isize, to.distance))) else return error.FnOutOfBounds,
                 .image => |offset| @intFromPtr(mem.ptr) + offset,
                 .global => |offset| @intFromPtr(globals.ptr) + offset,
-                .import => |sym| if (sym < addresses.len) addresses[sym] else return error.FnOutOfBounds,
             };
             std.mem.writeInt(u64, globals[p.at..][0..8], address, .little);
         }

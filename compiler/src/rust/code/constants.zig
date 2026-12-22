@@ -44,6 +44,8 @@ pub const Image = struct {
     missing: ?anyerror = null,
     /// The foreign static, by its symbol in the module, that this stands for. Another image holds its bytes.
     external: ?u32 = null,
+    /// How many bytes the type of an external one has.
+    extent: u64 = 0,
 
     pub const Link = struct { offset: u32, target: ImageId };
     /// Read-only data cannot hold an address, so an image with pointers is a global that `Pool.finish` completes.
@@ -192,21 +194,14 @@ pub const Pool = struct {
         try pool.vtables.put(pool.allocator, view.offset(), id);
         return id;
     }
-    pub fn foreignStatic(pool: *Pool, def: ids.Def, sym: u32) !void {
-        const id = try pool.add(.{ .bytes = &.{}, .alignment = 1, .writable = true, .external = sym, .home = .{ .offset = 0 } });
-        try pool.statics.put(pool.allocator, def, id);
-        if (pool.traced) try pool.owners.put(pool.allocator, id, def);
+    /// What `sym` names, wherever the loader finds it.
+    pub fn imported(pool: *Pool, sym: u32, extent: u64, alignment: u32) !ImageId {
+        return pool.add(.{ .bytes = &.{}, .alignment = alignment, .writable = true, .external = sym, .extent = extent, .home = .{ .offset = 0 } });
     }
-    /// `#[linkage = "extern_weak"]`: the static holds the address of its symbol, or null where no library has it.
-    pub fn weakStatic(pool: *Pool, def: ids.Def, sym: u32) !void {
-        const symbol = try pool.add(.{ .bytes = &.{}, .alignment = 1, .writable = true, .external = sym, .home = .{ .offset = 0 } });
-        const id = try pool.plain(&@as([8]u8, @splat(0)), 8);
-        const it = &pool.images.items[@backingInt(id)];
-        it.pointers = try pool.allocator.dupe(Image.Link, &.{.{ .offset = 0, .target = symbol }});
-        it.static = true;
+    pub fn foreignStatic(pool: *Pool, def: ids.Def, sym: u32, extent: u64, alignment: u32) !void {
+        const id = try pool.imported(sym, extent, alignment);
         try pool.statics.put(pool.allocator, def, id);
         if (pool.traced) try pool.owners.put(pool.allocator, id, def);
-        try pool.place(id, false);
     }
     /// A foreign static that stands for an address in the module.
     pub fn boundary(pool: *Pool, def: ids.Def, home: Image.Home) !void {
@@ -280,8 +275,8 @@ pub const Pool = struct {
                     continue;
                 }
                 if (pool.image(p.target).external) |sym| {
-                    if (try it.word(p.offset) != 0) return error.GapForeignStaticPointer;
-                    try pool.module.addDataPointer(pool.allocator, .{ .at = it.home.?.offset + p.offset, .target = .{ .import = sym } });
+                    const distance = std.math.cast(i32, @as(i64, @bitCast(try it.word(p.offset)))) orelse return error.GapForeignStaticPointer;
+                    try pool.module.addDataPointer(pool.allocator, .{ .at = it.home.?.offset + p.offset, .target = .{ .external = .{ .sym = sym, .distance = distance } } });
                     continue;
                 }
                 const to = pool.image(p.target).home orelse return error.UnplacedConstant;
@@ -540,8 +535,8 @@ pub const Loaded = struct {
             return p;
         }
         try frame.charge(it.bytes.len);
-        if (it.missing != null) {
-            const p = try frame.mem.pending(frame.a, it.bytes.len, it.alignment);
+        if (it.missing != null or it.external != null) {
+            const p = if (it.missing != null) try frame.mem.closed(frame.a, it.bytes.len, it.alignment, error.ConstantCycle) else try frame.mem.closed(frame.a, it.extent, it.alignment, error.ForeignStaticInConstant);
             try state.images.put(frame.a, id, p);
             try state.sources.put(frame.a, p.id, id);
             return p;

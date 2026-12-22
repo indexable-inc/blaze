@@ -4,7 +4,7 @@ const graph = @import("../rust/package/mod.zig");
 const session = @import("../rust/session.zig");
 const files = @import("files.zig");
 const Library = @import("library.zig").Library;
-const Replay = @import("scripts.zig").Replay;
+const Replay = @import("replay.zig").Replay;
 const WorkPool = @import("../fast/work_pool.zig").WorkPool;
 const check = @import("../rust/check.zig");
 const names = @import("../rust/names/crate.zig");
@@ -33,8 +33,11 @@ pub const Options = struct {
     unless: u64 = 0,
 };
 
+/// Where the outputs of build scripts and the programs of macros come from.
+pub const Scripts = union(enum) { stored: *Replay, made: *@import("scripts.zig").Command };
+
 pub const Package = struct {
-    plan: session.Session.Plan,
+    plan: session.Plan,
     front: session.Session,
     /// `session.mainUnits` with `Options.goal` `.main`, otherwise every target.
     roots: []const usize,
@@ -42,9 +45,11 @@ pub const Package = struct {
     graph_instructions: u64,
     /// Equal when its crate and all that it depends on are built from the same.
     inputs: u64,
+    /// By unit of the plan.
+    keys: []const session.Key,
 
     /// `lib` is null only in tests that have no library.
-    pub fn open(a: A, lib: ?*const Library, cache: *graph.Cache, replay: ?*Replay, o: Options) !Package {
+    pub fn open(a: A, lib: ?*const Library, cache: *graph.Cache, scripts: ?Scripts, o: Options) !Package {
         const start = now();
         const meter = Meter.start(.thread);
         const units = if (o.file) |name| try a.dupe(Unit, &.{try alone(a, o.dir, name, o.graph.target)}) else try graph.plan(a, cache, o.dir, o.graph);
@@ -57,7 +62,7 @@ pub const Package = struct {
                 break :blk all;
             },
         };
-        var plan = try session.Session.Plan.init(a, units, main);
+        var plan = try session.Plan.init(a, units, main);
         if (o.goal == .targets) {
             // Cargo runs rustc in the workspace's directory, so its own files have paths from there.
             plan.printed = .{ .dir = if (o.file == null) try graph.workspaceDir(a, cache, o.dir) else o.dir, .as = "" };
@@ -76,10 +81,16 @@ pub const Package = struct {
                 try roots.append(a, try std.Io.Dir.cwd().realPathFileAlloc(cache.io, u.package.dir, a));
             }
         }
-        if (replay) |r| {
-            _ = try r.outputs(a, &plan);
-            try roots.append(a, r.store.home);
-        }
+        if (scripts) |from| switch (from) {
+            .stored => |r| {
+                _ = try r.outputs(a, &plan);
+                try roots.append(a, r.store.home);
+            },
+            .made => |c| {
+                try c.outputs(a, &plan);
+                try roots.appendSlice(a, try c.roots(a));
+            },
+        };
         var front = if (lib) |l| try l.program(a) else try session.Session.init(a, &.{});
         const keys = try plan.keys(a);
         var whole = std.hash.Wyhash.init(0);
@@ -87,7 +98,7 @@ pub const Package = struct {
         const inputs = whole.final();
         if (o.unless != 0 and inputs == o.unless) return error.Unchanged;
         if (o.held) |held| try held.shared.build(&plan, keys, &front, .{ .io = cache.io, .roots = roots.items }, held) else _ = try files.build(&plan, &front, .{ .io = cache.io, .roots = roots.items }, o.pool);
-        return .{ .plan = plan, .front = front, .roots = main, .graph_ns = planned, .graph_instructions = instructions, .inputs = inputs };
+        return .{ .plan = plan, .front = front, .roots = main, .graph_ns = planned, .graph_instructions = instructions, .inputs = inputs, .keys = keys };
     }
 
     /// The system libraries that are not here, for `roots`.
@@ -101,7 +112,8 @@ pub const Package = struct {
     pub fn crates(p: *const Package, a: A) ![]const check.Root {
         var out: std.ArrayList(check.Root) = .empty;
         for (p.plan.built, 0..) |c, i| if (c) |crate| {
-            try out.append(a, .{ .crate = crate, .whole = !p.plan.missingOutput(i) });
+            const why = if (p.plan.units[i].build_script) |script| (if (script < p.plan.why.len) p.plan.why[script] else "") else "";
+            try out.append(a, .{ .crate = crate, .whole = !p.plan.missingOutput(i), .why = why });
         };
         return out.items;
     }

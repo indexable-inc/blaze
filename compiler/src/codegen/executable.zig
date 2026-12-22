@@ -80,7 +80,7 @@ pub fn publish(a: A, io: Io, path: S, bytes: []const u8) !void {
     const tmp_path = try std.fmt.allocPrint(a, "{s}.blaze-tmp.{d}", .{ path, pid });
     defer a.free(tmp_path);
 
-    // `path` can be relative: it is what `-o` says.
+    // `path` can be relative, like the user's `-o`.
     const cwd = Io.Dir.cwd();
     {
         const file = try cwd.createFile(io, tmp_path, .{

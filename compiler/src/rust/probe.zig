@@ -253,7 +253,7 @@ pub fn run(a: A, args: []const S, context: Context) !Result {
     });
     var verdict: Verdict = .{ .a = mem, .crates = session.crates.items, .root = root.options.id };
     const top = try ids.Def.init(root.options.id, 0);
-    for (root.faults()) |fault| try verdict.note(fault.code != .gap, try std.fmt.allocPrint(mem, "{t} {s}", .{ fault.code, fault.text }), top, fault.place, @backingInt(fault.token));
+    for (root.faults()) |fault| try verdict.note(fault.code != .gap, if (fault.code == .feature_gate) try std.fmt.allocPrint(mem, "E0658 {s}", .{fault.text}) else try std.fmt.allocPrint(mem, "{t} {s}", .{ fault.code, fault.text }), top, fault.place, @backingInt(fault.token));
     if (root.faults().len != 0) return verdict.result(a);
     var db = try session.queries(1);
     var q = db.worker(mem, 0);

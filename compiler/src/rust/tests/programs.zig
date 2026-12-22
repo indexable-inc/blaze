@@ -310,36 +310,6 @@ test "rust.code a library that a block names is loaded by its own path" {
     }
 }
 
-test "rust.code data holds the address of a foreign static, and a weak one's symbol can be missing" {
-    if (@import("builtin").os.tag != .macos or @import("builtin").cpu.arch != .aarch64) return error.SkipZigTest;
-    const t = std.testing;
-    const start = mono.fixture[0..comptime std.mem.indexOf(u8, mono.fixture, "fn leaf").?];
-    const weak = "unsafe extern \"C\" { #[linkage=\"extern_weak\"] static abs: *const u8; #[linkage=\"extern_weak\"] static blaze_no_such_symbol: *const u8; } ";
-    inline for (.{
-        .{ weak ++ "fn run()->i32{ unsafe { (abs as usize != 0) as i32 * 30 + (blaze_no_such_symbol as usize == 0) as i32 * 7 } }", 37, null },
-        .{ weak ++ "static P: &*const u8 = unsafe { &abs }; fn run()->i32{ (*P as usize != 0) as i32 }", 0, error.GapLinkage },
-        .{ "unsafe extern \"C\" { #[linkage=\"extern_weak\"] static abs: u32; } fn run()->i32{ unsafe { abs as i32 } }", 0, error.GapLinkage },
-        .{ "unsafe extern \"C\" { static environ: usize; } static E: &usize = unsafe { &environ }; fn run()->i32{ unsafe { (*E == environ && environ != 0) as i32 } }", 1, null },
-    }) |case| {
-        var arena = std.heap.ArenaAllocator.init(t.allocator);
-        defer arena.deinit();
-        const a = arena.allocator();
-        var out: mono.Product = .{};
-        errdefer std.debug.print("{s}: {?s}\n", .{ case[0], out.fault });
-        const answer = compile.single(a, start ++ case[0] ++ " #[unsafe(no_mangle)] pub extern \"C\" fn main()->i32 { run() }", null, &out);
-        if (@as(?anyerror, case[2])) |fault| {
-            try t.expectError(fault, answer);
-            continue;
-        }
-        try answer;
-        var code = try @import("../../codegen/aarch64.zig").compileForTest(a, &out.module);
-        var image = try @import("../../codegen/jit.zig").JitArena.load(a, &code);
-        defer image.deinit();
-        const run = try image.getFn(*const fn () callconv(.c) i32, out.entry);
-        try t.expectEqual(case[1], run());
-    }
-}
-
 test "rust.code statics lie in the sections they name, and start functions run before main" {
     if (@import("builtin").os.tag != .macos or @import("builtin").cpu.arch != .aarch64) return error.SkipZigTest;
     const t = std.testing;
