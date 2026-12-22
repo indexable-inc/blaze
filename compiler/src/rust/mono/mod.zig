@@ -1206,7 +1206,7 @@ fn retain(a: A, f: *ssa.Function) !void {
 pub const Step = enum { items, bodies, flow, code };
 
 pub const Coverage = struct {
-    /// `why`: the item that was refused before and is the cause.
+    /// `why`: the fault of the item that is the cause, now or before.
     pub const Failure = struct { def: Def, step: Step, state: @import("../state.zig").State, reason: []const u8, why: ?Fault = null };
     const Fault = @import("../types/cache.zig").Fault;
     root: ids.Crate,
@@ -1251,7 +1251,7 @@ pub const Coverage = struct {
         // Without a fault of its own, the query met something that was refused before.
         const refused = err == error.Reported or err == error.Cycle;
         const step = q.out.step orelse if (query or refused) Step.items else .code;
-        try c.failures.append(q.a, .{ .def = d, .step = step, .state = if (query) q.q.faults.items[prior].state else .of(err), .reason = reason, .why = if (refused and !query) q.q.why else null });
+        try c.failures.append(q.a, .{ .def = d, .step = step, .state = if (query) q.q.faults.items[prior].state else .of(err), .reason = reason, .why = if (query) q.q.faults.items[prior] else if (refused) q.q.why else null });
         q.out.fault = null;
         q.out.step = null;
         q.out.constant = Def.none;

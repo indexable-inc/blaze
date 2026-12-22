@@ -115,6 +115,7 @@ const Set = struct {
                 inline .assoc_eq, .assoc_bound => |binding, tag| {
                     const name = src.tokens.text[@backingInt(binding.name)];
                     const m = try paths.member(q, d, tr, name);
+                    if (try paths.uninferred(q, d, m.args)) return q.gap(d, "constraint through a higher-ranked supertrait");
                     const args = try paths.args(q, d, c, m.def, binding.args, m.args);
                     if (tag == .assoc_eq) {
                         if (t.tag(binding.value) == .arg_const) return q.gap(d, "associated const equality");

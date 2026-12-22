@@ -44,8 +44,8 @@ pub const Enum = struct {
         switch (result.info.tag) {
             // Its tag is no register word.
             .direct => |width| result.memory = width > 8,
-            // An explicit value beside fields needs a fixed representation, which has no niche.
-            .niche => if (explicit) return error.GapEnumNiche,
+            // E0732: a declared value beside fields needs a fixed representation, which has no niche.
+            .niche => if (explicit) return error.InvalidEnum,
             .single, .none => {},
         }
         if (!result.memory) for (variants, 0..) |types, i| {

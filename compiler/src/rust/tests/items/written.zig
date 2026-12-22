@@ -46,6 +46,37 @@ test "rust.items a Copy impl needs every field to be Copy" {
     }) |case| try expectItems(.rust2024, defs ++ case[0], case[1]);
 }
 
+test "rust.items a declared value beside a variant with fields needs a named tag type" {
+    inline for (.{
+        .{ "enum E{A=1,B(u8)}", "E0732" },
+        .{ "enum E{A=1,B()}", "E0732" },
+        .{ "enum E{A()=1}", "E0732" },
+        .{ "enum E{A=1,B{}}", "E0732" },
+        .{ "#[repr(C)] enum E{A=1,B(u8)}", "E0732" },
+        .{ "#[repr(u8)] enum E{A=1,B(u8)=4}", null },
+        .{ "#[repr(C,u8)] enum E{A=1,B(u8)}", null },
+        .{ "enum E{A=1,B}", null },
+        .{ "enum E{A,B(u8)}", null },
+    }) |case| try expectItems(.rust2024, lang ++ case[0], case[1]);
+}
+
+test "rust.items an associated type through a higher-ranked bound" {
+    const defs = lang ++ "trait P<'a>:Q{type X;} trait Q{type Y;} trait S:for<'a> P<'a>{type Z;} trait V<A>{type W;} trait H{type I:for<'a> P<'a>;} ";
+    inline for (.{
+        .{ "fn f<T:for<'a> P<'a>>(x:&T::X){}", "E0212" },
+        .{ "fn f<T>(x:&T::X)where for<'a> T:P<'a>{}", "E0212" },
+        .{ "fn f<T:S>(x:&T::X){}", "E0212" },
+        .{ "fn f<T:H>(x:&<T::I as S>::Z)where T::I:S{}", null },
+        .{ "fn f<T:H>(x:&<T::I as P<'static>>::X){}", null },
+        .{ "fn f<T:S>(x:&T::Y,y:&T::Z){}", null },
+        .{ "fn f<T:for<'a> P<'a>>(x:&T::Y){}", null },
+        .{ "trait R:V<u8>+for<'a> V<&'a u8>{} fn f<T:R>(x:&T::W){}", "E0221" },
+        .{ "fn f<T:for<'a> P<'a>>(x:&T)where T::X:Copy{}", "E0212" },
+    }) |case| try expectItems(.rust2024, defs ++ case[0], case[1]);
+    // A body infers the lifetime.
+    try t.expectEqual(null, try source.checkIn(.rust2024, "fn some<A>()->*const A{loop{}} fn f<T:for<'a> P<'a>>(x:&T){let y=some::<T::X>();let z:*const T::X=some();}" ++ defs));
+}
+
 test "rust.items elided lifetimes inside an object and behind a wrapped self" {
     const defs = lang ++ "trait I{type X;} struct Pin<P>(P); #[lang=\"fn_once\"] #[rustc_paren_sugar] trait O<A>{#[lang=\"fn_once_output\"] type Output;} struct S; ";
     inline for (.{
