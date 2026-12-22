@@ -48,6 +48,7 @@ const profile =
     \\(allow signal (target self))
 ;
 
+const retired = @import("../fast/meter.zig").retired;
 pub const Limit = enum { slow, loud };
 /// `end` is how the program ended, or the limit that ended it. The text is what it said until then.
 pub const Said = struct { end: union(enum) { term: std.process.Child.Term, limit: Limit }, stdout: []u8, stderr: []u8 };
@@ -56,9 +57,13 @@ pub const Said = struct { end: union(enum) { term: std.process.Child.Term, limit
 /// With `at_home` it starts in the package, as Cargo starts tests.
 pub fn capture(a: A, io: Io, package: S, real: S, args: []const S, at_home: bool, env: *const std.process.Environ.Map) !Said {
     if (builtin.os.tag != .macos) return error.GapConfinedRunner;
-    // Our choice. Silence says that a test hangs, and the other two end one that is never silent.
+    // Our choices. A program hangs that is silent for `silence` and either did nothing in it or ran `busy` instructions
+    // since it last spoke, about ten seconds of one core: time alone would count what else the machine does.
+    // The other two end one that is never silent.
     const silence: Io.Timeout = .{ .duration = .{ .clock = .awake, .raw = .fromSeconds(10) } };
     const whole = 300;
+    const busy = 200_000_000_000;
+    const idle = 1_000_000;
     const most = 1 << 20;
     var child = try std.process.spawn(io, .{
         .argv = try wrapped(a, package, real, args),
@@ -74,7 +79,17 @@ pub fn capture(a: A, io: Io, package: S, real: S, args: []const S, at_home: bool
     both.init(a, io, buffer.toStreams(), &.{ child.stdout.?, child.stderr.? });
     defer both.deinit();
     const from = @import("../accel/platform.zig").now();
-    const limit: ?Limit = while (both.fill(4096, silence)) |_| {
+    var spoke: u64 = 0;
+    var before: u64 = 0;
+    const limit: ?Limit = while (both.fill(4096, silence) catch |err| wait: {
+        if (err != error.Timeout) break :wait err;
+        const ran = retired(child.id.?) orelse break :wait err;
+        if (ran - spoke >= busy or ran - before < idle) break :wait err;
+        before = ran;
+        break :wait {};
+    }) |_| {
+        spoke = retired(child.id.?) orelse 0;
+        before = spoke;
         if (@max(both.reader(0).buffered().len, both.reader(1).buffered().len) > most) break .loud;
         if ((@import("../accel/platform.zig").now() - from) / std.time.ns_per_s >= whole) break .slow;
     } else |err| switch (err) {

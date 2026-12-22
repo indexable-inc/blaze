@@ -810,7 +810,7 @@ test "rust.builtin registered tools, macro_escape and unregistered paths" {
     }
 }
 
-test "rust.names what only a procedural macro uses to run is not part of the program" {
+test "rust.names what no path names, or only a procedural macro uses to run, is not part of the program" {
     const testing = std.testing;
     const front = @import("crate.zig");
     const fixture = struct {
@@ -827,13 +827,14 @@ test "rust.names what only a procedural macro uses to run is not part of the pro
     const Made = struct { name: Str, text: Str = "", deps: []const usize = &.{}, sees: ?bool = null };
     const crates = [_]Made{
         .{ .name = "used", .text = "pub struct S;" },
-        .{ .name = "macros", .text = "#[proc_macro] pub fn build(i: S) -> S { i }", .deps = &.{0}, .sees = true },
-        .{ .name = "plain", .deps = &.{0}, .sees = true },
-        .{ .name = "only", .deps = &.{1}, .sees = false },
-        .{ .name = "above", .deps = &.{3}, .sees = false },
-        .{ .name = "first", .deps = &.{ 1, 2 }, .sees = true },
-        .{ .name = "direct", .deps = &.{ 1, 0 }, .sees = true },
-        .{ .name = "last", .deps = &.{ 2, 4 }, .sees = true },
+        .{ .name = "macros", .text = "use used::S; #[proc_macro] pub fn build(i: S) -> S { i }", .deps = &.{0}, .sees = true },
+        .{ .name = "plain", .text = "fn f() { let _ = used::S; }", .deps = &.{0}, .sees = true },
+        .{ .name = "only", .text = "use macros::build;", .deps = &.{1}, .sees = false },
+        .{ .name = "above", .text = "extern crate only;", .deps = &.{3}, .sees = false },
+        .{ .name = "first", .text = "use macros::build; use plain as p;", .deps = &.{ 1, 2 }, .sees = true },
+        .{ .name = "direct", .text = "use macros::build; type T = ::used::S;", .deps = &.{ 1, 0 }, .sees = true },
+        .{ .name = "last", .text = "use {plain as p, above as a};", .deps = &.{ 2, 4 }, .sees = true },
+        .{ .name = "idle", .text = "mod used { pub struct S; } type T = used::S;", .deps = &.{ 0, 2 }, .sees = false },
     };
     var built: [crates.len]Crate = undefined;
     for (crates, &built, 0..) |x, *c, i| {

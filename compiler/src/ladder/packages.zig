@@ -396,7 +396,12 @@ pub fn link(a: A, plan: Plan, top: S, app: S, panic: Panic) !struct { commands: 
         const program = u.target.kind == .bin or u.harness;
         const macro = u.target.kind == .proc_macro and !u.harness;
         // A macro and what it needs run in rustc. The program can need the same crate with other features.
-        const form: S, const version = if (u.host) .{ if (macro) "proc-macro" else "rlib", try std.fmt.allocPrint(a, "{s}-host", .{u.package.version}) } else .{ if (program) "bin" else "rlib", if (u.harness) try std.fmt.allocPrint(a, "{s}-{t}-tests", .{ u.package.version, u.target.kind }) else u.package.version };
+        const form: S, const plain = if (u.host) .{ if (macro) "proc-macro" else "rlib", try std.fmt.allocPrint(a, "{s}-host", .{u.package.version}) } else .{ if (program) "bin" else "rlib", if (u.harness) try std.fmt.allocPrint(a, "{s}-{t}-tests", .{ u.package.version, u.target.kind }) else u.package.version };
+        // The package under test can stand beside its published copy.
+        const again = for (plan.units[0..i]) |x| {
+            if (!u.harness and !x.harness and x.host == u.host and x.target.kind == u.target.kind and std.mem.eql(u8, x.crate_name, u.crate_name) and std.mem.eql(u8, x.package.version, u.package.version)) break true;
+        } else false;
+        const version = if (again) try std.fmt.allocPrint(a, "{s}-{d}", .{ plain, i }) else plain;
         const out = try join(a, &.{ path, if (u.harness) try std.fmt.allocPrint(a, "{s}-{t}-tests", .{ u.crate_name, u.target.kind }) else if (program) "app" else try std.fmt.allocPrint(a, "lib{s}-{s}.{s}", .{ u.crate_name, version, if (macro) "dylib" else "rlib" }) });
         var args: std.ArrayList(S) = .empty;
         try args.appendSlice(a, &.{ "--cap-lints=allow", if (u.harness) "--test" else try std.fmt.allocPrint(a, "--crate-type={s}", .{form}), "--crate-name", u.crate_name, "--edition", @tagName(u.edition)["rust".len..], u.root, "-o", out, "-L", path });

@@ -46,8 +46,8 @@ pub const Names = struct {
     };
 };
 
-/// A crate is its name, version, features and what it is built from. One package can be planned twice, for the
-/// host and for the target: those two agree, and no program holds both.
+/// A crate is its name, version, features, what it is built from and whether it was published. One package can be
+/// planned twice, for the host and for the target: those two agree, and no program holds both.
 fn crates(a: std.mem.Allocator, keep: std.mem.Allocator, all: anytype) ![]const Names.Crate {
     const known = try a.alloc(?u128, all.len);
     defer a.free(known);
@@ -75,6 +75,7 @@ fn crate(a: std.mem.Allocator, all: anytype, known: []?u128, i: usize) error{Out
         if (std.mem.eql(u8, v.key, "CARGO_PKG_VERSION")) break v.value;
     } else "";
     h.bytes(version);
+    h.word(@intFromBool(options.published));
     const parts = try a.alloc(u128, @max(options.cfg.features.len, options.deps.len));
     defer a.free(parts);
     for (options.cfg.features, parts[0..options.cfg.features.len]) |feature, *part| {
