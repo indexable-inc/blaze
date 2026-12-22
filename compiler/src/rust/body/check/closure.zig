@@ -448,7 +448,11 @@ const Places = struct {
         var id = start;
         const local = p.nodes.items[id].key.local;
         for (c.pat_derefs[i]) |ref| {
-            if (precise and !by_move) {
+            if (c.ts.tag(ref) == .adt) {
+                // Which member the union holds is read from the whole value.
+                p.record(id, out, .shared, by_move);
+                precise = false;
+            } else if (precise and !by_move) {
                 id = try p.intern(c.a, .{ .local = local, .parent = id, .field = null }, c.ts.get(ref).ref.ty);
             } else {
                 precise = false;

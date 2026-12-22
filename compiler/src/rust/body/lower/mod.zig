@@ -266,7 +266,7 @@ fn Builder(comptime Names: type) type {
                         }
                         break :blk .{ .ty = try b.tyNode(n) };
                     },
-                    .ty_ref, .ty_ptr, .ty_slice, .ty_array, .ty_tuple, .ty_paren, .ty_never, .ty_impl, .ty_dyn, .ty_fn, .ty_macro, .ty_typeof, .ty_unsafe_binder, .ty_pattern => .{ .ty = try b.tyNode(n) },
+                    .ty_ref, .ty_ptr, .ty_slice, .ty_array, .ty_tuple, .ty_union, .ty_via, .ty_paren, .ty_never, .ty_impl, .ty_dyn, .ty_fn, .ty_macro, .ty_typeof, .ty_unsafe_binder, .ty_pattern => .{ .ty = try b.tyNode(n) },
                     else => return error.GenericArguments,
                 };
             }
@@ -460,7 +460,12 @@ fn Builder(comptime Names: type) type {
                 .expr_path => |x| try b.pathExpr(x.path),
                 .lit => .{ .lit = try sugar.literal(b.a, b.symbols, b.source(), tr.token(i)) },
                 .expr_binary => |x| .{ .binary = .{ .lhs = try b.expr(x.lhs), .rhs = try b.expr(x.rhs), .op = x.op } },
-                .expr_unary => |x| .{ .unary = .{ .value = try b.expr(x.value), .op = x.op } },
+                .expr_unary => |x| blk: {
+                    const value = try b.expr(x.value);
+                    const operand_node = &b.exprs.items[@backingInt(value)];
+                    if (x.op == .neg and operand_node.* == .lit and operand_node.lit == .int) operand_node.lit.int.negated = true;
+                    break :blk .{ .unary = .{ .value = value, .op = x.op } };
+                },
                 .expr_assign => |x| try sugar.assignment(b, x),
                 .expr_assign_op => |x| .{ .assign_op = .{ .lhs = try b.expr(x.lhs), .rhs = try b.expr(x.rhs), .op = x.op } },
                 .expr_borrow => |x| .{ .borrow = .{ .value = try b.expr(x.value), .raw = x.raw != .not, .mutability = if (x.raw == .raw_mut or x.mutability == .mut) .mut else .not } },

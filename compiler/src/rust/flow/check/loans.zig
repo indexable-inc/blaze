@@ -410,6 +410,8 @@ fn Analysis(comptime Q: type) type {
                 },
                 .drop => |v| {
                     try s.touch(v.place, .move);
+                    // Neither side holds a loan: `teardown.zig` refuses the rest.
+                    if (v.with) |w| if (w == .call) try s.touch(w.call.context, if (w.call.by) |kind| (if (kind == .mutable) .exclusive else .shared) else .read);
                     try s.edge(v.target);
                     try s.unwind(v.unwind);
                 },

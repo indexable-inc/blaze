@@ -10,7 +10,7 @@ pub fn word(e: Effect) []const u8 {
     return @tagName(e);
 }
 pub const cycle = bit(.diverge) | bit(.unbounded);
-const Mark = enum { noalloc, nonblocking, nopanic, pure, sans_io };
+const Mark = enum { noalloc, nonblocking, nopanic, pure, sans_io, linear, consumes, must_handle, drop_with };
 pub fn mark(name: []const u8) ?Mark {
     return std.meta.stringToEnum(Mark, name);
 }
@@ -21,30 +21,33 @@ fn limit(m: Mark) Row {
         .nopanic => ~bit(.panic),
         .pure => bit(.panic) | bit(.alloc) | cycle,
         .sans_io => ~bit(.io),
+        .linear, .consumes, .must_handle, .drop_with => all,
     };
 }
 
 const Q = rust.session.Database.Worker;
 const Def = rust.ids.Def;
-fn marks(q: *Q, d: Def, inherited: bool) !Row {
-    var allowed: Row = all;
+pub fn attributes(q: anytype, d: Def) !std.EnumSet(Mark) {
+    var result: std.EnumSet(Mark) = .empty;
     for (q.attrs(d)) |place| {
         const tree = &q.src(d, place).tree;
         if (tree.tag(place.node) != .attr) continue;
         const attr = tree.as(.attr, place.node);
         const segments = tree.list(tree.as(.path, attr.path).segments);
         if (segments.len != 2) continue;
-        const v = q.db.crates[d.crate].view(place.buffer);
-        if (!std.mem.eql(u8, v.word(@backingInt(tree.token(segments[0]))), "blaze")) continue;
-        const m = mark(v.word(@backingInt(tree.token(segments[1])))) orelse continue;
-        if (inherited and m != .sans_io) continue;
+        const words = q.src(d, place).tokens.text;
+        if (!std.mem.eql(u8, q.text(words[@backingInt(tree.token(segments[0]))]), "blaze")) continue;
+        const m = mark(q.text(words[@backingInt(tree.token(segments[1]))])) orelse continue;
+
         if (attr.args.start != attr.args.end) return error.GapEffectArguments;
-        allowed &= limit(m);
+        result.insert(m);
     }
-    return allowed;
+    return result;
 }
 pub fn declared(q: *Q, d: Def, foreign: bool) !Row {
-    var allowed = try marks(q, d, false);
+    var allowed: Row = all;
+    var iter = (try attributes(q, d)).iterator();
+    while (iter.next()) |m| allowed &= limit(m);
     const node = q.node(d);
     if (node == .item_fn) {
         const range = node.item_fn.effects;
@@ -65,7 +68,9 @@ pub fn declared(q: *Q, d: Def, foreign: bool) !Row {
     }
     if (!foreign) {
         var parent = q.parent(d);
-        while (parent) |p| : (parent = q.parent(p)) allowed &= try marks(q, p, true);
+        while (parent) |p| : (parent = q.parent(p)) {
+            if ((try attributes(q, p)).contains(.sans_io)) allowed &= limit(.sans_io);
+        }
     }
     return allowed;
 }

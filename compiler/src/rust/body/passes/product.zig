@@ -8,6 +8,7 @@ const Span = patterns.Span;
 const Matrix = patterns.Matrix;
 const bounds = patterns.bounds;
 const flat = patterns.flat;
+const unions = @import("../../ext/types/unions.zig");
 
 // For products, split only at endpoints observed in a projected field.
 // The same projection in different arms must share a coordinate. Fields
@@ -66,8 +67,19 @@ pub const Product = struct {
         }
     }
 
-    fn compile(z: *Product, q: anytype, p: hir.Pat, col: u32, depth: u32) anyerror!void {
+    fn compile(z: *Product, q: anytype, p: hir.Pat, at: u32, depth: u32) anyerror!void {
         if (depth > 256) return error.PatternDepth;
+        var col = at;
+        const held = unions.tested(z.b, z.ts, z.t, p);
+        if (held) |m| {
+            try z.testField(at, .{ .lo = 0, .end = m.count }, .{ .lo = m.index, .end = @as(i130, m.index) + 1 });
+            col = try z.project(at, m.index, 0);
+        }
+        try z.constructor(q, p, col, depth);
+        if (held != null) try z.code.append(z.a, .and_);
+    }
+
+    fn constructor(z: *Product, q: anytype, p: hir.Pat, col: u32, depth: u32) anyerror!void {
         const i = @backingInt(p);
         const n = z.b.pats[i];
         const t = z.t.pat_ty[i];

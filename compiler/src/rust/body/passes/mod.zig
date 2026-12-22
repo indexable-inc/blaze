@@ -167,31 +167,11 @@ fn constCall(c: anytype, resolution: typed.Resolution) !bool {
     if (comptime !@hasField(@TypeOf(c.*), "table")) return false;
     if (resolution != .item) return false;
     const item = resolution.item;
-    if (c.q.kind(item.def) != .assoc_fn) return false;
-    const parent = c.q.parent(item.def) orelse return error.MissingMethodOwner;
-    const args = c.ts.items(item.args);
-    const count = (try c.q.generics(parent)).count();
-    if (count > args.len) return error.MissingTraitArguments;
-    const subst = try c.ts.list(args[0..count]);
-    var tr = parent;
-    var trait_args = subst;
-    if (c.q.kind(parent) == .impl) {
-        const header = (try c.q.impl(parent)).trait orelse return false;
-        if (header.constness != .const_) return false;
-        tr = header.def;
-        trait_args = try @import("../../types/fold.zig").subst(c.ts, header.args, subst);
-    }
-    if (c.q.kind(tr) != .trait or !(try c.q.trait(tr)).flags.const_) return false;
-    const goal = try c.ts.make(.{ .is_trait = .{
-        .trait = tr,
-        .args = trait_args,
-        .regions = 0,
-        .polarity = .positive,
-        .constness = if (c.q.kind(c.b.owner) == .fn_ or c.q.kind(c.b.owner) == .assoc_fn) .maybe else .const_,
-    } });
+    const condition: ty.Constness = if (c.q.kind(c.b.owner) == .fn_ or c.q.kind(c.b.owner) == .assoc_fn) .maybe else .const_;
     const env = try @import("../check/calls.zig").environment(c);
     var solver = @import("../../types/solve/root.zig").Solver(@TypeOf(c.q)).init(c.q, &c.table, c.cache, env);
-    return switch ((try solver.prove(goal)).status) {
+    const rule = @import("../../types/solve/builtin.zig").constItem;
+    return switch ((try rule(&solver, item.def, item.args, condition, ty.Term.err)).status) {
         .yes => true,
         .no => false,
         .ambiguous => error.ConditionalConst,
