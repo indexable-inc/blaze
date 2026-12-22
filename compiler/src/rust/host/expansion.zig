@@ -137,8 +137,17 @@ pub fn tokens(a: A, symbols: *tt.Symbols, frame: S, spans: []const Tokens.Origin
                 };
                 text[written] = try symbols.intern(v.symbol);
             },
-            .literal => |v| {
+            .literal => |value| {
+                var v = value;
                 from[written] = try originFor(spans, v.span);
+                // `Literal::i32_unsuffixed(-1)` is one tree and two tokens.
+                if ((v.kind == .integer or v.kind == .float) and std.mem.startsWith(u8, v.symbol, "-")) {
+                    tags[written] = .minus;
+                    text[written] = .empty;
+                    written += 1;
+                    from[written] = from[written - 1];
+                    v.symbol = v.symbol[1..];
+                }
                 tags[written] = try literal(a, &scratch, v);
                 text[written] = try symbols.intern(scratch.items);
             },
@@ -235,6 +244,9 @@ test "rust.host literal spellings and joint operator origins" {
         try t.expectEqualStrings(case[2], symbols.get(out.text[0]));
         try t.expectEqualDeep(origin, out.origin.?[0]);
     }
+    const negative = try tokens(a, symbols, try b.encode(&bytes, &.{.{ .literal = .{ .kind = .integer, .symbol = "-1", .suffix = "i8", .span = id } }}), &.{origin}, origin);
+    try t.expectEqualSlices(TokenTag, &.{ .minus, .int_lit, .eof }, negative.tags);
+    try t.expectEqualStrings("1i8", symbols.get(negative.text[1]));
     const frame = try b.encode(&bytes, &.{
         .{ .punct = .{ .ch = '>', .joint = true, .span = id } },
         .{ .punct = .{ .ch = '>', .joint = true, .span = id } },
