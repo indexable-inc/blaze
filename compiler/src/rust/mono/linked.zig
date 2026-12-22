@@ -42,10 +42,14 @@ const own = std.StaticStringMap(void).initComptime(.{ .{"c"}, .{"m"}, .{"pthread
 
 /// The first import that names a library which is not known here, as one of `kind = "static"`, for which the build
 /// script makes an archive. No image can hold it.
-pub fn unlinked(symbols: anytype) !?Import {
-    for (symbols) |symbol| {
+pub fn unlinked(module: *const @import("../../ir/ssa/mod.zig").Module) !?Import {
+    for (module.extern_syms.items, 0..) |symbol, i| {
         const import = try Import.parse(symbol);
-        if (!import.found()) return import;
+        if (import.found()) continue;
+        // An archive gave it.
+        for (module.definitions.items) |d| {
+            if (d.sym == i) break;
+        } else return import;
     }
     return null;
 }

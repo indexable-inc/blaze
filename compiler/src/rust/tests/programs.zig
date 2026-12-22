@@ -271,7 +271,7 @@ test "rust.code a framework import reaches the library its block names" {
             continue;
         }
         try answer;
-        const missing = try @import("../mono/linked.zig").unlinked(out.module.extern_syms.items);
+        const missing = try @import("../mono/linked.zig").unlinked(&out.module);
         if (@as(?[]const u8, case[1])) |library| {
             // It has code, and no image.
             try t.expectEqualStrings(library, missing.?.library.?);

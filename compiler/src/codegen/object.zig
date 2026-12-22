@@ -225,14 +225,14 @@ fn macho(r: Reader, whole: bool) Error!Object {
         }
     }
     const sections = try r.a.alloc(Section, if (whole) found.items.len else 0);
-    for (sections, found.items) |*to, s| {
+    for (sections, found.items[0..sections.len]) |*to, s| {
         const kind = try mach.kind(r, s);
         to.* = .{ .name = s.name, .kind = kind, .size = s.size, .alignment = if (kind == .ignored) 1 else try alignment(s.shift), .address = s.address };
         if (kind == .ignored) continue;
         if (kind != .zero) to.bytes = try r.span(s.offset, s.size);
     }
     // An address without a symbol names its section, so that all of them have to be there.
-    for (sections, found.items) |*to, s| if (to.kind != .ignored) {
+    for (sections, found.items[0..sections.len]) |*to, s| if (to.kind != .ignored) {
         if (s.count != 0 and machine != .aarch64) return r.refuse(error.GapObjectMachine, "relocations of Mach-O for x86-64", .{});
         to.relocations = try machoRelocations(r, sections, symbols, to.*, s.relocations, s.count);
     };
