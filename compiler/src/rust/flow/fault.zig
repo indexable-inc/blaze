@@ -35,6 +35,8 @@ pub const Code = enum(u16) {
     /// What a closure captured by reference ends before the closure does.
     captured_escape = 373,
     escape = 515,
+    /// What the end of a value ends has no end.
+    unending = 320,
     readonly = 594,
     borrow_mut = 596,
     dangling = 597,

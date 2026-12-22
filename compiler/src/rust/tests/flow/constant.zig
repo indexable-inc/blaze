@@ -11,6 +11,7 @@ const items =
     \\ enum Option<T> { None, Some(T) } struct D; impl Drop for D { fn drop(&mut self) {} } struct S(D); struct K; const impl Drop for K { fn drop(&mut self) {} }
     \\ const N: Option<D> = Option::None; const M: Option<D> = Option::Some(D); const E: Option<Cell<u8>> = Option::None; const H: Cell<u8> = Cell { v: 1 };
     \\ const fn keep<T>(x: T) -> T { x }
+    \\ struct Holds<T>(T); impl<T> Drop for Holds<T> { fn drop(&mut self) {} } const fn see<T>(_: &T) {} const fn change<T>(_: &mut T) {} const fn forget<T>(_x: T) {}
 ;
 
 threadlocal var source: []const u8 = "";
@@ -54,6 +55,14 @@ test "rust.flow a constant runs no destructor of its own and keeps no borrow tha
         .{ "const fn f<K>(e: Option<&mut K>) -> bool { match e { Option::Some(_) => true, Option::None => false } }", 0 },
         .{ "const fn f<K>(e: Option<(&mut K, u8)>) -> u8 { match e { Option::Some((_, n)) => n, Option::None => 0 } }", 0 },
         .{ "const fn f<K>(e: Option<(u8, K)>) -> u8 { match e { Option::Some((n, _)) => n, Option::None => 0 } }", 493 },
+        .{ "const fn f<T>(x: Holds<T>) { see(&x.0); forget(x); }", 0 },
+        .{ "const fn f<T>(mut x: T) -> T { change(&mut x); x }", 0 },
+        .{ "const fn f(mut x: S) -> S { change(&mut x); let y = x; y }", 0 },
+        .{ "const fn f(mut x: S, c: bool) -> S { if c { change(&mut x) } else { change(&mut x) } x }", 0 },
+        .{ "const fn f(mut x: S) { change(&mut x); }", 493 },
+        .{ "const fn f(mut x: S) -> S { let _r = &mut x; x }", 493 },
+        .{ "const fn f(mut x: (S, u8)) -> (S, u8) { let _r = &mut x.1; x }", 0 },
+        .{ "const fn f<T>(x: Holds<T>) -> Holds<T> { let _r = &x.0; x }", 493 },
         .{ "const F: u8 = { let _d = D; 1 };", 493 },
         .{ "static F: u8 = (D, 3u8).1;", 493 },
         .{ "const F: &Cell<u8> = &Cell { v: 1 };", 492 },

@@ -273,12 +273,9 @@ const Judge = struct {
     fn ask(j: *const Judge, a: A, plan: @import("../rust/session.zig").Plan, argvs: []const []const S, needed: []const bool, top: S) ![]const ?S {
         const io = j.io;
         try Io.Dir.cwd().createDirPath(io, try join(a, &.{ top, "rustc" }));
-        var reads: std.ArrayList(S) = .empty;
-        for (plan.units) |u| try reads.append(a, try Io.Dir.cwd().realPathFileAlloc(io, u.package.dir, a));
-        for (plan.scripts) |script| if (script) |done| try reads.append(a, try Io.Dir.cwd().realPathFileAlloc(io, done.out_dir, a));
         var build: Build = .{
             .io = io,
-            .oracle = try .init(a, io, top, reads.items),
+            .oracle = try .of(a, io, top, plan),
             .units = plan.units,
             .argvs = argvs,
             .state = try a.alloc(Build.Step, argvs.len),

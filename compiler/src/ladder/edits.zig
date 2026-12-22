@@ -298,7 +298,15 @@ fn edited(a: A, random: std.Random, kind: Edit, text: S, first: S) A.Error!?S {
         },
         .item => {
             const to = itemFrom(text, at) orelse return null;
-            return try put(a, text, to, to, try std.fmt.allocPrint(a, "fn blaze_item_{d}() -> u32 {{ {d} }}\n", .{ random.uintLessThan(u32, 1000), random.uintLessThan(u32, 10) }));
+            // Few names, so that one is there twice now and then, and calls find one often.
+            const name, const other = .{ random.uintLessThan(u32, 40), random.uintLessThan(u32, 40) };
+            return try put(a, text, to, to, try switch (random.uintLessThan(u8, 6)) {
+                0, 1 => std.fmt.allocPrint(a, "fn blaze_item_{d}() -> u32 {{ {d} }}\n", .{ name, other }),
+                2 => std.fmt.allocPrint(a, "/// Said.\npub fn blaze_item_{d}() -> u32 {{ blaze_item_{d}() }}\n", .{ name, other }),
+                3 => std.fmt.allocPrint(a, "pub(crate) fn blaze_item_{d}() -> u32 {{ let f = |x: u32| x + crate::blaze_item_{d}(); f(1) }}\n", .{ name, other }),
+                4 => std.fmt.allocPrint(a, "const fn blaze_item_{d}<T: Copy, const N: usize>(x: T) -> [T; N] {{ [x; N] }}\n", .{name}),
+                else => std.fmt.allocPrint(a, "fn blaze_item_{d}(x: &str) -> u32 {{ x }}\n", .{name}),
+            });
         },
         .undo => return if (std.mem.eql(u8, text, first)) null else first,
         // Without a dependency, a feature, or a word that the format needs.

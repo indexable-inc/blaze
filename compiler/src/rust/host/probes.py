@@ -9,6 +9,8 @@ import subprocess
 import sys
 import tempfile
 
+RUSTC = str(Path(__file__).resolve().parents[4] / "tools/pinned-rustc")
+
 here = Path(__file__).resolve().parent
 word = sys.argv[1] if len(sys.argv) > 1 else ""
 triple = "aarch64-apple-darwin"
@@ -19,7 +21,7 @@ cases = [case for case in cases if word in case[0]]
 
 def rustc(case):
     with tempfile.TemporaryDirectory() as tmp:
-        return subprocess.run(["rustc", "+nightly-2026-11-15", "--out-dir", tmp, *base], input=case[1], capture_output=True, text=True, timeout=60)
+        return subprocess.run([RUSTC, "--out-dir", tmp, *base], input=case[1], capture_output=True, text=True, timeout=60)
 
 
 asked = "".join(json.dumps({"host": triple, "target": triple, "args": base, "files": [{"name": "-", "text": text}]}) + "\n" for _, text in cases)

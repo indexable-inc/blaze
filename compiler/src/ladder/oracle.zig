@@ -8,6 +8,7 @@ const S = []const u8;
 pub const Result = std.process.RunResult;
 const Panic = @import("../rust/package/cfg.zig").Panic;
 const Env = @import("../rust/package/model.zig").Env;
+const Plan = @import("../rust/session.zig").Plan;
 
 fn after(io: Io, seconds: i64) Io.Timeout {
     const timeout: Io.Timeout = .{ .duration = .{ .clock = .awake, .raw = .fromSeconds(seconds) } };
@@ -209,11 +210,74 @@ pub fn scratchDir(a: A, io: Io) !S {
     return dir;
 }
 
-const nightly = "+nightly-2026-11-15";
+const nightly = "nightly-2026-11-15";
+/// Under Rosetta this program is an x86_64 one and the toolchain is still the machine's, so its own processor names none.
+const triples: []const S = switch (@import("builtin").os.tag) {
+    .macos => &.{ "aarch64-apple-darwin", "x86_64-apple-darwin" },
+    .windows => &.{@tagName(@import("builtin").cpu.arch) ++ "-pc-windows-msvc"},
+    else => &.{@tagName(@import("builtin").cpu.arch) ++ "-unknown-linux-gnu"},
+};
 
-/// The rustc command for `build`. `env` is what the source can read, beside this process's own.
+/// The folder of the pinned toolchain. Nothing here starts rustup: its `rustc` loads a toolchain that it does not find
+/// from the network, and with another HOME it finds none. So a missing one is an error, and a person installs it.
+pub fn toolchain(a: A, io: Io) !S {
+    const os = @import("../fast/os_fast.zig");
+    var homes: std.ArrayList(S) = .empty;
+    if (os.getenv("RUSTUP_HOME")) |set| try homes.append(a, std.mem.span(set)) else {
+        for ([_][*:0]const u8{ "HOME", "USERPROFILE" }) |name| if (os.getenv(name)) |home| try homes.append(a, try std.fs.path.join(a, &.{ std.mem.span(home), ".rustup" }));
+        // A run with a HOME of its own still has the person's toolchains.
+        if (@import("builtin").os.tag == .macos) if (std.c.getpwuid(std.c.getuid())) |person| if (person.dir) |home| try homes.append(a, try std.fs.path.join(a, &.{ std.mem.span(home), ".rustup" }));
+    }
+    return installed(a, io, homes.items) catch |err| {
+        if (err == error.MissingToolchain) std.log.err("{s} is not in the toolchains of {f}; a person installs it: rustup toolchain install {s}", .{ nightly, std.json.fmt(homes.items, .{}), nightly });
+        return err;
+    };
+}
+
+fn installed(a: A, io: Io, homes: []const S) !S {
+    for (homes) |home| for (triples) |triple| {
+        const dir = try std.fs.path.join(a, &.{ home, "toolchains", try std.mem.concat(a, u8, &.{ nightly, "-", triple }) });
+        return Io.Dir.cwd().realPathFileAlloc(io, dir, a) catch |err| switch (err) {
+            error.FileNotFound => continue,
+            else => |e| return e,
+        };
+    };
+    return error.MissingToolchain;
+}
+
+test "rust.ladder a missing toolchain is an error, and no search installs one" {
+    const t = std.testing;
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var tmp = t.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    const home = try tmp.dir.realPathFileAlloc(t.io, ".", a);
+    try t.expectError(error.MissingToolchain, installed(a, t.io, &.{}));
+    try t.expectError(error.MissingToolchain, installed(a, t.io, &.{ home, "/nowhere" }));
+    var entries = tmp.dir.iterate();
+    try t.expectEqual(null, try entries.next(t.io));
+    for (triples) |triple| {
+        const dir = try std.fs.path.join(a, &.{ "toolchains", try std.mem.concat(a, u8, &.{ nightly, "-", triple }) });
+        try tmp.dir.createDirPath(t.io, dir);
+        try t.expectEqualStrings(try std.fs.path.join(a, &.{ home, dir }), try installed(a, t.io, &.{ "/nowhere", home }));
+        try tmp.dir.deleteTree(t.io, "toolchains");
+    }
+}
+
+/// Where the words `rustc +nightly` of a `command` are in it.
+fn compiler(argv: []const S) !usize {
+    for (argv, 0..) |arg, i| if (std.mem.eql(u8, arg, "rustc")) {
+        std.debug.assert(std.mem.eql(u8, argv[i + 1], "+" ++ nightly));
+        return i;
+    };
+    return error.NotRustc;
+}
+
+/// The rustc command for `build`, in words that name the toolchain and not its place, since they are part of the key of a
+/// kept answer. `env` is what the source can read, beside this process's own.
 pub fn command(a: A, panic: Panic, args: []const S, env: []const Env) ![]const S {
-    const fixed = [_]S{ "rustc", nightly, switch (panic) {
+    const fixed = [_]S{ "rustc", "+" ++ nightly, switch (panic) {
         .abort => "-Cpanic=abort",
         .unwind => "-Cpanic=unwind",
     }, "-Ccodegen-units=1" };
@@ -225,22 +289,19 @@ pub fn command(a: A, panic: Panic, args: []const S, env: []const Env) ![]const S
     return argv.items;
 }
 
-pub fn build(a: A, io: Io, argv: []const S) !void {
-    const text = try refusal(a, io, argv) orelse return;
-    std.log.err("rustc {s}", .{text});
-    return error.OracleCompilationFailed;
-}
-
-/// How rustc ended and what it said, or null when it built what `argv` asks for.
-pub fn refusal(a: A, io: Io, argv: []const S) !?S {
+/// Builds a source of the compiler's own, unconfined. For a package there is `Confined`: its macros run in rustc.
+fn build(a: A, io: Io, argv: []const S) !void {
+    const at = try compiler(argv);
+    const program = try std.fs.path.join(a, &.{ try toolchain(a, io), "bin", "rustc" });
     const done = try std.process.run(a, io, .{
-        .argv = argv,
+        .argv = try std.mem.concat(a, S, &.{ argv[0..at], &.{program}, argv[at + 2 ..] }),
         .timeout = after(io, 120),
         .stdout_limit = .limited(1 << 20),
         .stderr_limit = .limited(1 << 20),
     });
-    if (done.term.success()) return null;
-    return try std.fmt.allocPrint(a, "{f}: {s}", .{ done.term, done.stderr });
+    if (done.term.success()) return;
+    std.log.err("rustc {f}: {s}", .{ done.term, done.stderr });
+    return error.OracleCompilationFailed;
 }
 
 /// rustc for the code of packages. It and their macros read the toolchain, the system and `reads`,
@@ -250,20 +311,26 @@ pub const Confined = struct {
     toolchain: S,
     profile: S,
 
+    /// For the packages of `plan`. `top` is canonical.
+    pub fn of(a: A, io: Io, top: S, plan: Plan) !Confined {
+        var reads: std.ArrayList(S) = .empty;
+        for (plan.units) |u| try reads.append(a, try Io.Dir.cwd().realPathFileAlloc(io, u.package.dir, a));
+        for (plan.scripts) |script| if (script) |done| try reads.append(a, try Io.Dir.cwd().realPathFileAlloc(io, done.out_dir, a));
+        return .init(a, io, top, reads.items);
+    }
+
     /// The paths are canonical.
-    pub fn init(a: A, io: Io, top: S, reads: []const S) !Confined {
+    fn init(a: A, io: Io, top: S, reads: []const S) !Confined {
         if (@import("builtin").os.tag != .macos) return error.GapConfinedRunner;
-        const said = try std.process.run(a, io, .{ .argv = &.{ "rustc", nightly, "--print", "sysroot" }, .timeout = after(io, 30) });
-        if (!said.term.success()) return error.MissingToolchain;
-        const toolchain = std.mem.trimEnd(u8, said.stdout, "\n");
+        const home = try toolchain(a, io);
         var text: std.ArrayList(u8) = .empty;
         try text.appendSlice(a, fixed);
-        for ([_][]const S{ &.{ toolchain, top }, reads }) |list| for (list) |path| {
+        for ([_][]const S{ &.{ home, top }, reads }) |list| for (list) |path| {
             for (path) |c| if (c == '"' or c == '\\' or c == '\n') return error.UnsupportedPath;
             try text.print(a, "(allow file-read* (subpath \"{s}\"))\n", .{path});
         };
-        try text.print(a, "(allow process-exec (subpath \"{s}\"))\n(allow file-write* (subpath \"{s}\"))\n", .{ toolchain, top });
-        return .{ .top = top, .toolchain = toolchain, .profile = text.items };
+        try text.print(a, "(allow process-exec (subpath \"{s}\"))\n(allow file-write* (subpath \"{s}\"))\n", .{ home, top });
+        return .{ .top = top, .toolchain = home, .profile = text.items };
     }
 
     // The Command Line Tools, unlike Xcode, link without reading the settings of a person.
@@ -286,7 +353,7 @@ pub const Confined = struct {
         \\
     ;
 
-    /// `argv` is of `command`. rustup, which its first words ask, would read more than rustc does.
+    /// `argv` is of `command`.
     pub fn build(c: Confined, a: A, io: Io, argv: []const S) !void {
         const text = try c.refusal(a, io, argv) orelse return;
         std.log.err("rustc {s}", .{text});
@@ -295,10 +362,7 @@ pub const Confined = struct {
 
     /// How rustc ended and what it said, or null when it built what `argv` asks for.
     pub fn refusal(c: Confined, a: A, io: Io, argv: []const S) !?S {
-        const at = for (argv, 0..) |arg, i| {
-            if (std.mem.eql(u8, arg, "rustc")) break i;
-        } else return error.NotRustc;
-        std.debug.assert(std.mem.eql(u8, argv[at + 1], nightly));
+        const at = try compiler(argv);
         const program = try std.fs.path.join(a, &.{ c.toolchain, "bin", "rustc" });
         // The linker has two architectures, and would take that of a translated parent, whose translator it cannot read.
         const real = try std.mem.concat(a, S, &.{ &.{ "/usr/bin/arch", "-arm64", "/usr/bin/sandbox-exec", "-p", c.profile, program }, argv[at + 2 ..] });
