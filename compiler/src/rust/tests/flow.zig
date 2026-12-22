@@ -1033,6 +1033,52 @@ test "rust.flow what a goal without lifetimes rests on is proved with it" {
 }
 
 // Every row was run through rustc.
+test "rust.flow types that hold each other are proved once" {
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    // Without the answers under an open goal, the paths between them are more than any limit.
+    var many: std.ArrayList(u8) = .empty;
+    try many.appendSlice(a, " auto trait Au{} trait Cl{} struct N; impl !Au for N{} struct P<T>(*const T); fn need<T:Au>(){}");
+    for ("TU") |kind| for (0..14) |i| {
+        try many.print(a, " struct {c}{d}(", .{ kind, i });
+        for (0..14) |j| if (i != j) try many.print(a, "P<{c}{d}>,", .{ kind, j });
+        try many.appendSlice(a, if (kind == 'U' and i == 13) "N);" else "u8);");
+    };
+    const small = " auto trait Au{} trait Cl{} struct N; impl !Au for N{} struct P<T>(*const T); fn need<T:Au>(){} struct Ka(P<Kb>); struct Kb(P<Ka>); struct Kd(P<Ka>,P<Ke>); struct Ke(P<Kd>,P<Ka>,N);";
+    try sources(false, [_]struct { []const u8, u16 }{
+        .{ try std.mem.concat(a, u8, &.{ "fn f() {need::<T0>()}", many.items }), 0 },
+        .{ "fn f() {need::<Ka>()}" ++ small, 0 },
+    });
+    try sources(false, [_]struct { void, []const u8, u16 }{
+        .{ {}, try std.mem.concat(a, u8, &.{ "fn f() {need::<U0>()}", many.items }), 277 },
+        .{ {}, "fn f() {need::<Kd>()}" ++ small, 277 },
+        // A goal between them that a cycle does not prove keeps its error, though `Kg: Au` held before it.
+        .{ {}, "fn f() {need::<Kx>()}" ++ small ++ " struct Kg(P<Kx>); struct Kx; struct Kw; impl Au for Kx where Kg:Au, Kw:Cl {} impl Cl for Kw where Kg:Au {}", 275 },
+    });
+}
+
+test "rust.flow a trait can have any number of supertraits" {
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var head: std.ArrayList(u8) = .empty;
+    var tail: std.ArrayList(u8) = .empty;
+    for (0..1100) |i| {
+        try head.print(a, "{s}S{d}", .{ if (i == 0) "" else "+", i });
+        try tail.print(a, " trait S{d}{{}}", .{i});
+    }
+    try tail.appendSlice(a, " trait Last{fn last(&self);} fn need<T:Last>(x:&T){}");
+    try sources(false, [_]struct { []const u8, u16 }{
+        .{ try std.mem.concat(a, u8, &.{ "fn f<T:All>(x:&T) {need(x);x.last()} trait All:", head.items, "+Last{}", tail.items }), 0 },
+    });
+    // One without end is refused, not followed.
+    try sources(false, [_]struct { void, []const u8, u16 }{
+        .{ {}, "fn f<T:G<u8>>(x:T) {need(x)} trait G<T>:G<V<T>>{} struct V<T>(T); trait Q{} fn need<T:Q>(x:T){}", 391 },
+    });
+}
+
+// Every row was run through rustc.
 test "rust.flow the signature of a closure proves its own bounds" {
     const n = " fn id<T>(x:&mut T)->&mut T{x} fn d<T,F:FnOnce(&mut T)->&mut T>(f:F){} fn two<T,F:FnOnce(&mut T)->(&mut T,u8)>(f:F){} fn need<'a,T:'a>(x:&'a u8){}";
     try sources(false, [_]struct { []const u8, u16 }{

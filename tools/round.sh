@@ -72,7 +72,7 @@ for rung in names items bodies flow code; do "$ladder" --blockers "$out/ledger" 
 code=0
 "$ladder" src/rust/mono --rung=run "$jobs" > "$out/run" 2>&1 || code=$?
 { echo "run: $(rg -c '^run: .* rustc$' "$out/run" || echo 0) programs as rustc's"; rg '^run: .* FAILED' "$out/run" || true; } | tee -a "$out/score"
-rg -q '^[0-9]+ instances, ' "$out/run" || { worse=1; { echo "run stopped with exit $code:"; tail -3 "$out/run"; } | tee -a "$out/score"; }
+rg -q '^run: [0-9]+/[0-9]+ programs' "$out/run" || { worse=1; { echo "run stopped with exit $code:"; tail -3 "$out/run"; } | tee -a "$out/score"; }
 if [ -f "$out/before/run" ]; then
     ran() { sed -nE 's/^run: ([^ ]+) .* rustc$/\1/p' "$1" | sort -u; }
     comm -23 <(ran "$out/before/run") <(ran "$out/run") | sed 's/^/run lost: /' > "$out/worse.run"
