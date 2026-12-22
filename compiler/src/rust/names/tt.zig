@@ -76,7 +76,7 @@ pub fn index(a: A, symbols: *Symbols, tokens: Tokens, buffer: ids.Buffer) !View 
 }
 
 fn closer(tag: Tag) ?Tag {
-    if (@hasField(Tag, "open_none") and tag == .open_none) return .close_none;
+    if (tag == .open_none) return .close_none;
     return switch (tag) {
         .l_paren => .r_paren,
         .l_brace => .r_brace,
@@ -86,7 +86,7 @@ fn closer(tag: Tag) ?Tag {
 }
 
 fn isClose(tag: Tag) bool {
-    if (@hasField(Tag, "close_none") and tag == .close_none) return true;
+    if (tag == .close_none) return true;
     return tag == .r_paren or tag == .r_brace or tag == .r_bracket;
 }
 

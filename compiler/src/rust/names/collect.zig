@@ -181,6 +181,7 @@ const Walk = struct {
                 const target = if (name == c.table.self_kw) c.table.root else c.table.externs.get(name) orelse return c.fault(p, .unresolved_import, c.text(name));
                 const alias = if (x.rename.unwrap()) |tok| c.symbol(p, tok) else name;
                 try c.table.define(scope, .types, alias, target, vis);
+                if (scope == c.table.root and alias != c.table.underscore) try c.table.external(alias, target);
                 if (m.macro_use) for (c.table.names(target)) |key| {
                     if (key.ns == .macros) if (c.lookup(target, .macros, key.name)) |r| try c.table.define(scope, .macros, key.name, r.def, .{ .restricted = scope });
                 };

@@ -204,10 +204,16 @@ pub const Crate = struct {
             return .{ .res = .err };
         }
         const global = q.global == .yes;
-        const scope_id = c.scope(owner);
+        var scope_id = c.scope(owner);
         const tok = t.token(t.list(q.segments)[0]);
         const v = c.view(p.buffer);
         const ctx = v.tokens.context(@backingInt(tok));
+        if (ctx != .root and @backingInt(ctx) <= c.contexts.items.len) {
+            const d = c.contexts.items[@backingInt(ctx) - 1];
+            const h = c.home(d);
+            const at = h.row(d).place;
+            if (h.ast(at.buffer).tag(at.node) == .item_macro) scope_id = h.scope(d);
+        }
         if (ctx != .root and @backingInt(ctx) <= c.contexts.items.len and v.tokens.tags[@backingInt(tok)] == .kw_crate) {
             const root = c.home(c.contexts.items[@backingInt(ctx) - 1]).table.root;
             if (seg.len == 1) return .{ .res = .{ .def = root } };
@@ -215,7 +221,7 @@ pub const Crate = struct {
             try c.fault(p, .unresolved_path, c.text(seg[1]));
             return .{ .res = .err };
         }
-        if (!global) {
+        if (!global and scope_id == c.scope(owner)) {
             if (first orelse c.candidate(owner, seg[0], if (seg.len > 1) .types else ns)) |r| {
                 if (seg.len == 1 or r != .def or !c.table.modules.contains(r.def)) return .{ .res = r, .unresolved = @intCast(seg.len - 1) };
             }
@@ -332,4 +338,34 @@ test "rust.names crate resolves an expanded item in a signature and a parameter 
     const s = try c.intern("A");
     try std.testing.expectEqual(defs.Kind.struct_, c.row(c.lookup(c.table.root, .types, s).?.def).kind);
     try std.testing.expectEqual(defs.Kind.constructor, c.row(c.lookup(c.table.root, .values, s).?.def).kind);
+}
+
+test "rust.names prelude, module attributes, opaque expressions and exported constructors" {
+    const fixture = struct {
+        fn read(_: A, file: Str) anyerror!Str {
+            if (std.mem.eql(u8, file, "src/lib.rs")) return
+            \\#[cfg_attr(enabled,path="other.rs")] mod nested;
+            \\#[prelude_import] use crate::nested::*;
+            \\#[cfg(disabled)] mod absent;
+            \\macro_rules! pick { ($x:expr) => { $x } }
+            \\mod user { pub fn pass(x:Arg)->Arg { pick!(x) } }
+            ;
+            if (std.mem.eql(u8, file, "src/other.rs")) return
+            \\macro_rules! make { ($v:vis,$name:ident) => { $v struct $name; } }
+            \\make!(pub,Arg);
+            ;
+            return error.FileNotFound;
+        }
+    };
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const syms = try a.create(Symbols);
+    try syms.init(a);
+    const c = try build(a, .{ .symbols = syms, .id = @fromBackingInt(0), .name = "sample", .file = "src/lib.rs", .read = fixture.read, .edition = .rust2024, .cfg = .{ .flags = &.{"enabled"} } });
+    for (c.faults()) |f| std.debug.print("{s} {s}\n", .{ @tagName(f.code), f.text });
+    try std.testing.expectEqual(0, c.faults().len);
+    try std.testing.expectEqual(4, c.sources().len);
+    try std.testing.expectEqual(c.total, c.resolved);
+    try std.testing.expect(c.lookup(c.table.prelude.?, .values, try c.intern("Arg")) != null);
 }

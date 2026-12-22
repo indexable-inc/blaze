@@ -21,7 +21,6 @@ const Error = A.Error || error{
     InvalidMetavariableDepth,
     UnknownMetavariableExpression,
     InvalidConcat,
-    OpaqueFragmentUnsupported,
     TranscriptionLimit,
 };
 
@@ -144,22 +143,22 @@ const State = struct {
     }
 
     fn splice(s: *State, f: anytype, i: u32) Error!void {
+        // A visibility in front of an item is part of that item. In another
+        // macro's argument list it must still match as one nonterminal.
         const opaque_group = switch (f.kind) {
             .tt, .lifetime, .ident => false,
-            .expr, .expr_2021, .ty, .pat, .pat_param, .stmt, .block, .path, .meta, .vis, .literal, .item => true,
+            .vis => switch (s.template.tokens.tags[i + 1]) {
+                .kw_struct, .kw_enum, .kw_union, .kw_fn, .kw_mod, .kw_type, .kw_const, .kw_static, .kw_trait, .kw_use, .kw_unsafe, .kw_extern => false,
+                else => true,
+            },
+            .expr, .expr_2021, .ty, .pat, .pat_param, .stmt, .block, .path, .meta, .literal, .item => true,
         };
-        if (opaque_group) {
-            if (comptime @hasField(Tag, "open_none")) {
-                try s.append(.open_none, .empty, s.mark(i));
-            } else return error.OpaqueFragmentUnsupported;
-        }
+        if (opaque_group) try s.append(.open_none, .empty, s.mark(i));
         var k = f.start;
         while (k < f.end) : (k += 1) {
             try s.append(s.input.tokens.tags[k], s.input.tokens.text[k], s.input.origin(k));
         }
-        if (comptime @hasField(Tag, "close_none")) {
-            if (opaque_group) try s.append(.close_none, .empty, s.mark(i));
-        }
+        if (opaque_group) try s.append(.close_none, .empty, s.mark(i));
     }
 
     fn iterations(s: *State, first: u32, end: u32, depth: usize) Error!u32 {
