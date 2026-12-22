@@ -73,7 +73,14 @@ pub const Path = struct {
     args: []const Args,
     rest: []const ids.Symbol,
 
-    pub const Args = struct { segment: u32, explicit: []const Arg, inferred_lifetimes: bool };
+    pub const Args = struct {
+        segment: u32,
+        // Resolution removes module prefixes, so the ordinal alone cannot
+        // distinguish arguments on an owner from those on its member.
+        on_owner: bool = false,
+        explicit: []const Arg,
+        inferred_lifetimes: bool,
+    };
     pub const Arg = union(enum) { ty: TyNode, const_: Def, lifetime: names.Res, infer };
 };
 
