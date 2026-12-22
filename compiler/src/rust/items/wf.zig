@@ -18,9 +18,41 @@ const Term = ty.Term;
 pub fn check(q: anytype, d: Def) query.Error!void {
     var arena = std.heap.ArenaAllocator.init(q.query_scratch orelse q.types.allocator());
     defer arena.deinit();
-    var c: Checker(@TypeOf(q)) = .{ .q = q, .a = arena.allocator(), .owner = d, .at = d };
+    var c: Checker(@TypeOf(q), void) = .{ .q = q, .a = arena.allocator(), .owner = d, .at = d, .body = {} };
     c.item() catch |err| return propagate(q, c.at, err);
     if (c.refused) return error.Reported;
+}
+
+/// Whether the crate of `d` has a macro that did not run.
+pub fn waits(q: anytype, d: Def) bool {
+    const all = q.db.crates;
+    if (comptime !@hasDecl(std.meta.Child(std.meta.Elem(@TypeOf(all))), "faults")) return false;
+    return for (all[d.crate].faults()) |f| {
+        if (f.code == .gap) break true;
+    } else false;
+}
+
+/// Judges the types that a body writes, each once.
+pub fn writtenIn(c: anytype, env: Term) !void {
+    var w: Checker(@TypeOf(c.q), @TypeOf(c)) = .{ .q = c.q, .a = c.a, .owner = c.b.owner, .at = c.b.owner, .ts = c.ts, .env = env, .body = c };
+    // These types have no lifetimes left: flow has them in `annotations`.
+    const owed = c.table.owed.items.len;
+    defer c.table.owed.shrinkRetainingCapacity(owed);
+    // rustc judges what a closure returns by its uses alone. Results come in the order of their nodes.
+    var skipped: usize = 0;
+    std.mem.sort(@TypeOf(c.closure_results.items[0]), c.closure_results.items, {}, struct {
+        fn less(_: void, a: @TypeOf(c.closure_results.items[0]), b: @TypeOf(c.closure_results.items[0])) bool {
+            return @backingInt(a) < @backingInt(b);
+        }
+    }.less);
+    for (c.ty_nodes, 0..) |t, i| {
+        if (skipped < c.closure_results.items.len and @backingInt(c.closure_results.items[skipped]) == i) {
+            skipped += 1;
+            continue;
+        }
+        w.node = i;
+        try w.type_(t);
+    }
 }
 
 /// An impl is in its trait's crate or in one whose type it names. While a
@@ -31,9 +63,7 @@ pub fn unexpanded(q: anytype, ts: ty.Types, goal: Term) !bool {
         ts: ty.Types,
         found: bool = false,
         fn crate(w: *@This(), d: Def) void {
-            const all = w.q.db.crates;
-            if (comptime !@hasDecl(std.meta.Child(std.meta.Elem(@TypeOf(all))), "faults")) return;
-            for (all[d.crate].faults()) |f| w.found = w.found or f.code == .gap;
+            w.found = w.found or waits(w.q, d);
         }
         pub fn visit(w: *@This(), t: Term) anyerror!Term {
             switch (w.ts.get(t)) {
@@ -48,7 +78,8 @@ pub fn unexpanded(q: anytype, ts: ty.Types, goal: Term) !bool {
     return walk.found;
 }
 
-fn Checker(comptime Q: type) type {
+/// `Body` is void for an item, or the check of a body, whose table knows its closures.
+fn Checker(comptime Q: type, comptime Body: type) type {
     return struct {
         const Self = @This();
         q: Q,
@@ -56,6 +87,9 @@ fn Checker(comptime Q: type) type {
         owner: Def,
         /// The definition that a fault names.
         at: Def,
+        body: Body,
+        /// The body's node that a fault names.
+        node: usize = 0,
         ts: ty.Types = undefined,
         env: Term = .no_args,
         refused: bool = false,
@@ -92,8 +126,11 @@ fn Checker(comptime Q: type) type {
                     const t = try fold.eraseFree(c.ts, try q.typeOf(d));
                     try c.type_(t);
                     // A trait may leave the value, and with it the size, to its impls.
+                    // Another language declares and shares a foreign static, and its type may be foreign as well.
+                    const foreign = if (q.parent(d)) |owner| q.kind(owner) == .foreign_mod else false;
+                    if (foreign and c.ts.tag(t) == .foreign) return;
                     if (q.kind(d) != .assoc_const or q.node(d).item_const.value != .none) try c.require(.sized, t);
-                    if (q.node(d) == .item_static) if (!q.node(d).item_static.flags.is_mut and !hasAttribute(q, d, "thread_local")) try c.require(.sync, t);
+                    if (!foreign and q.node(d) == .item_static) if (!q.node(d).item_static.flags.is_mut and !hasAttribute(q, d, "thread_local")) try c.require(.sync, t);
                 },
                 else => unreachable,
             }
@@ -297,7 +334,8 @@ fn Checker(comptime Q: type) type {
             if ((try c.seen.getOrPut(c.a, t)).found_existing) return t;
             switch (k) {
                 .adt => |x| for (try c.q.predicates(x.def)) |p| try c.declared(p, x.args),
-                .dynamic => if (try @import("object.zig").unusable(c.q, c.ts, t) != null) {
+                // `check/mod.zig` asks this of a body's types.
+                .dynamic => if (Body == void) if (try @import("object.zig").unusable(c.q, c.ts, t) != null) {
                     c.refused = true;
                     const err = c.q.report(c.at, .wrong, "E0038");
                     return if (err == error.Reported) t else err;
@@ -354,9 +392,13 @@ fn Checker(comptime Q: type) type {
                 else => {},
             };
             for (c.ts.items(c.env)) |fact| if (fact.term() == goal) return;
-            var table: infer.Table = .init(c.a, c.ts);
-            table.erased = true;
-            var solver = solve.Solver(Q).init(c.q, &table, try c.q.memory(), c.env);
+            var fresh: infer.Table = undefined;
+            if (Body == void) {
+                fresh = .init(c.a, c.ts);
+                fresh.erased = true;
+            }
+            const table = if (Body == void) &fresh else &c.body.table;
+            var solver = solve.Solver(Q).init(c.q, table, if (Body == void) try c.q.memory() else c.body.cache, c.env);
             // A bound compares its value as written, and an impl can write it another way.
             var k = c.ts.get(goal);
             if (k == .is_projection and k.is_projection.regions == 0) {
@@ -373,6 +415,12 @@ fn Checker(comptime Q: type) type {
                 if (settled != goal) answer = try solver.prove(settled);
             }
             if (answer.status == .no and try unexpanded(c.q, c.ts, answer.failed orelse goal)) return error.GapUnexpandedMacro;
+            if (Body != void) switch (answer.status) {
+                .yes => return,
+                .no => return c.body.report(c.body.b.ty_nodes[c.node], .unsatisfied_bound, goal, answer.failed orelse .err),
+                .ambiguous => return error.GapWellFormedAmbiguous,
+                .overflow => return error.ObligationOverflow,
+            };
             const text = switch (answer.status) {
                 .yes => return,
                 .no => switch (c.ts.tag(goal)) {

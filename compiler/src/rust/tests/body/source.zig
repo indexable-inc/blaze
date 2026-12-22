@@ -56,6 +56,12 @@ test "rust.body source to erased columns and rustc UI codes" {
         .{ "fn f()->u8{let [a,b]=some();a+b} fn some<const N:usize>()->[u8;N]{loop{}}", null },
         .{ "fn f(){let [a,b]=same([1u8;3]);} fn same<const N:usize>(x:[u8;N])->[u8;N]{x}", .array_pattern_length },
         .{ "fn f(){let [a,..]:[u8;_]=some();} fn some<const N:usize>()->[u8;N]{loop{}}", .array_pattern_open },
+        // `O::N::<T>` and `O::<T>::N` both give the arguments of the enum.
+        .{ "fn f(x:O<u8>)->bool{match x{O::N::<u8> =>true,O::<u8>::S(_)=>false}} enum O<T>{N,S(T)} #[lang=\"sized\"] trait Z{}", null },
+        .{ "fn f(x:O<u8>)->bool{match x{N::<_> =>true,S::<u8>(_)=>false}} enum O<T>{N,S(T)} use O::{N,S}; #[lang=\"sized\"] trait Z{}", null },
+        .{ "fn f(x:P<u8>)->u8{let P::<u8>{v}=x;v} struct P<T>{v:T} #[lang=\"sized\"] trait Z{}", null },
+        .{ "fn f(x:O<u8>)->bool{match x{O::N::<u16> =>true,_=>false}} enum O<T>{N,S(T)} #[lang=\"sized\"] trait Z{}", .mismatched_types },
+        .{ "fn f(x:O<u8>)->bool{match x{O::N::<u8,u8> =>true,_=>false}} enum O<T>{N,S(T)} #[lang=\"sized\"] trait Z{}", .wrong_generic_count },
         .{ "fn f<const N:usize>(x:[u8;N]){let [a]=x;}", .mismatched_types },
         .{ "fn f<const N:usize>(x:[u8;N]){let [a,..]=x;}", .array_pattern_open },
         .{ "fn f()->S{S{x:1,x:2}}struct S{x:u8}", .duplicate_field },
@@ -63,6 +69,10 @@ test "rust.body source to erased columns and rustc UI codes" {
         .{ "fn f(a:&[u8;2],b:&[u8;3]){let _: &[&[u8]]=&[a,b];}", null },
         .{ "fn f()->[u8;6]{macro_rules! a{($n:expr)=>{[1;$n*2]}} a!(3)}", null },
         .{ "fn f()->[u8;2]{macro_rules! a{()=>{[1;3]}} a!()}", .mismatched_types },
+        // A captured statement keeps its value: at the end it is the block's, and before that it must be ().
+        .{ "fn f()->u8{macro_rules! t{($s:stmt)=>{{$s}}} macro_rules! one{()=>{7}} t!(one!())}", null },
+        .{ "fn f(){macro_rules! m{($s:stmt)=>{$s;}} m!(g());} fn g(){}", null },
+        .{ "fn f(){macro_rules! m{($s:stmt)=>{$s;}} m!(g());} fn g()->u8{1}", .mismatched_types },
         .{ "fn f(x:bool)->u8{let g:_=if x {a}else{b};g()}fn a()->u8{1}fn b()->u8{2}", null },
         .{ "fn f(x:bool)->u8{let g=if x {|n:u8|n} else {|n:u8|n+1};g(5)}", null },
         .{ "fn f(x:u8)->u8{let g=[a,|n:u8|n+1];g[0](x)} fn a(n:u8)->u8{n}", null },
@@ -361,6 +371,10 @@ test "rust.body expanded functions use item signatures" {
             \\impl<T:'static> Lasting for T {}
             \\fn lasting<T:Lasting>(x:T)->T { x }
             \\fn lasts()->u32 { lasting(1u32) }
+            \\trait Seg {}
+            \\impl Seg for usize {}
+            \\impl<T:?S+Seg> Seg for &T {}
+            \\fn segments(a:&usize)->[&dyn Seg;2] { [a,&7] }
             ;
         }
     };
@@ -405,5 +419,5 @@ test "rust.body expanded functions use item signatures" {
         try std.testing.expectEqual(0, result.faults.len);
         checked += 1;
     }
-    try std.testing.expectEqual(56, checked);
+    try std.testing.expectEqual(57, checked);
 }

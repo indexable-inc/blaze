@@ -44,8 +44,8 @@ fn functions(a: A, w: *Io.Writer, roots: *const ledger.Roots, steps: usize) !voi
         var others = false;
         for (root.rows.bad.items) |row| {
             const b = blame(row) orelse continue;
-            // Its path is the item that waits, not the one it waits for.
-            if (!b.waits or row.rung == .items or row.rung == .bodies or row.rung == .flow) {
+            // Its path is the item that waits, not the one it waits for, or empty when the cause is in the crate itself.
+            if (!b.waits or row.path.len == 0 or row.rung == .items or row.rung == .bodies or row.rung == .flow) {
                 others = true;
                 continue;
             }

@@ -906,7 +906,7 @@ pub fn conditional(s: anytype, e: hir.Expr, d: g.Place) anyerror!void {
     const no = try s.block();
     const join = try s.block();
     const mark = s.active.items.len;
-    const legacy = s.edition != .rust2024 and s.edition != .blaze;
+    const legacy = s.h.longTemporaries(o);
     var keep = mark;
     try condition(s, v.cond, yes, no, if (legacy) &keep else null, 0);
     s.start(yes);
@@ -968,6 +968,7 @@ fn condition(s: anytype, e: hir.Expr, yes: g.Block, no: g.Block, legacy: ?*usize
 pub fn letElse(s: anytype, p: hir.Pat, value: hir.Expr, other: hir.Expr, o: hir.Origin) anyerror!void {
     const mark = s.active.items.len;
     try @import("adjust.zig").extends(s, p, value);
+    const base = s.active.items.len;
     const subject = try Subject.evaluate(s, value);
     const enter = try s.block();
     const failure = try s.block();
@@ -975,10 +976,16 @@ pub fn letElse(s: anytype, p: hir.Pat, value: hir.Expr, other: hir.Expr, o: hir.
     s.start(failure);
     const saved = try s.a.dupe(@TypeOf(s.active.items[0]), s.active.items[mark..]);
     try s.end(mark, o);
-    try s.into(other, try s.temp(.unit, o));
+    try s.into(other, try s.temp(s.result(other), o));
     try s.end(mark, o);
     try s.active.appendSlice(s.a, saved);
     s.finish(.unreachable_, o);
     s.start(enter);
+    const before = s.active.items.len;
     try subject.bind(s, p, .{ .tested = true }, 0);
+    // The other temporaries end with the statement, before what comes after it.
+    const bindings = s.active.items[before..];
+    s.active.items.len = before;
+    try s.end(base, o);
+    for (bindings) |id| try s.activate(id, o);
 }

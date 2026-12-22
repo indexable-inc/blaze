@@ -9,9 +9,17 @@ const Hash = std.crypto.hash.Blake3;
 const add = @import("cache.zig").add;
 const finish = @import("cache.zig").finish;
 
+/// Names the way in which module keys are made. What compiled a program names its file (images.zig), so no compiler
+/// belongs here: an update of one would give every script and macro crate a new id. These bytes keep the ids that
+/// exist. Other bytes compile and run everything again.
+const scheme: Digest = blk: {
+    var bytes: Digest = undefined;
+    _ = std.fmt.hexToBytes(&bytes, "2928cc12084437dad23aa08339b46d0daa2dde0bd3dff891b7139cc867515728") catch unreachable;
+    break :blk bytes;
+};
+
 pub const Inputs = struct {
     sources: Digest,
-    compiler: Digest,
     // Ordered directives, generated tree and all probe answers.
     script_result: ?Digest = null,
 };
@@ -19,7 +27,7 @@ pub const Inputs = struct {
 pub fn module(unit: Unit, inputs: Inputs, earlier: []const Digest) !Digest {
     var h = Hash.init(.{});
     add(&h, "host-module-v1");
-    add(&h, &inputs.compiler);
+    add(&h, &scheme);
     add(&h, &inputs.sources);
     for ([_]S{ unit.package.dir, unit.package.name, unit.package.version, unit.root, unit.crate_name, @tagName(unit.target.kind), unit.edition.name() }) |v| add(&h, v);
     h.update(&.{ @intFromBool(unit.host), @intFromBool(unit.harness) });
@@ -78,7 +86,6 @@ pub const Planner = struct {
     roots: std.StringHashMapUnmanaged(Digest) = .empty,
     /// By unit.
     macro_units: std.AutoHashMapUnmanaged(usize, void) = .empty,
-    compiler: Digest,
     io: std.Io,
     a: A,
     /// The cache may already hold the tree digests of earlier packages.
@@ -111,13 +118,13 @@ pub const Planner = struct {
             break;
         };
         if (unit.target.kind == .proc_macro) try self.macro_units.put(self.a, earlier.len, {});
-        return module(unit, .{ .compiler = self.compiler, .sources = sources, .script_result = script_result }, earlier);
+        return module(unit, .{ .sources = sources, .script_result = script_result }, earlier);
     }
 };
 
-pub fn plan(a: A, io: std.Io, units: []const Unit, compiler: Digest, results: []const ?Digest) ![]const Digest {
+pub fn plan(a: A, io: std.Io, units: []const Unit, results: []const ?Digest) ![]const Digest {
     if (results.len != units.len) return error.InvalidHostResultCount;
-    var planner = Planner{ .a = a, .io = io, .compiler = compiler };
+    var planner = Planner{ .a = a, .io = io };
     const keys = try a.alloc(Digest, units.len);
     for (units, 0..) |unit, index| {
         const result = if (unit.build_script) |id| blk: {
@@ -159,15 +166,14 @@ test "rust.host 3377 3399 4500 nested host modules follow source and script edit
         try dir.dir.writeFile(t.io, .{ .sub_path = "owner/owner.rs", .data = "pub struct Generated;" });
         owner.target.kind = if (case.script) .proc_macro else .build;
         if (case.script) owner.build_script = 0 else owner.dependencies = &.{.{ .extern_name = "helper", .unit = 0 }};
-        const compiler = digest("toolchain");
         var before: ?Digest = null;
         for ([_]S{ case.src, case.edited }, 0..) |source, i| {
             try std.Io.Dir.cwd().writeFile(t.io, .{ .sub_path = file, .data = source });
             const pair = [_]Unit{ helper, owner };
             const results = [_]?Digest{ if (case.script) digest(source) else null, null };
-            const keys = try plan(a, t.io, &pair, compiler, &results);
+            const keys = try plan(a, t.io, &pair, &results);
             if (i == 0) before = keys[1] else try t.expect(!std.mem.eql(u8, &before.?, &keys[1]));
-            if (case.script) try t.expectError(error.MissingBuildScriptOutput, plan(a, t.io, &pair, compiler, &.{ null, null }));
+            if (case.script) try t.expectError(error.MissingBuildScriptOutput, plan(a, t.io, &pair, &.{ null, null }));
         }
     }
 }

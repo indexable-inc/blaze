@@ -432,7 +432,7 @@ test "rust.code.eval a register behaves as its place in memory" {
                 .{ .origin = origin, .statements = .{ .len = n }, .terminator = .return_ },
                 .{ .origin = origin, .statements = .{ .start = n, .len = taken.len }, .terminator = .return_ },
             },
-            .statements = all[0 .. if (exposed) all.len else n],
+            .statements = all[0..if (exposed) all.len else n],
             .statement_origins = &@as([16]@TypeOf(origin), @splat(origin)),
             .projections = &.{ .{ .field = .{ .index = 0, .ty = .i32 } }, .{ .field = .{ .index = 1, .ty = .bool } } },
             .targets = &.{},

@@ -1,4 +1,5 @@
-//! Fails when a part of the compiler imports a part above it. Usage: layers SRC
+//! Fails when a part of the compiler imports a part above it, or a line keeps the address of a list
+//! element while a call can move the list (`stale`). Usage: layers SRC
 const std = @import("std");
 const S = []const u8;
 
@@ -23,8 +24,8 @@ const order = [_]S{
 /// Files beside the folders.
 const single = std.StaticStringMap(S).initComptime(.{
     .{ "cpu_features.zig", "fast" },        .{ "cas.zig", "store" },                 .{ "l1_frontier.zig", "ir" },
-    .{ "main.zig", "main" },                .{ "ladder_main.zig", "main" },          .{ "host_rustc_main.zig", "main" },
-    .{ "macro_host_main.zig", "main" },     .{ "all_tests.zig", "main" },            .{ "bench_tests.zig", "main" },
+    .{ "main.zig", "main" },                .{ "ladder_main.zig", "main" },          .{ "macro_host_main.zig", "main" },
+    .{ "host_tool_main.zig", "main" },      .{ "all_tests.zig", "main" },            .{ "bench_tests.zig", "main" },
     .{ "x86_64_tests.zig", "main" },        .{ "rust/edition.zig", "rust/base" },    .{ "rust/effect.zig", "rust/base" },
     .{ "rust/ids.zig", "rust/base" },       .{ "rust/intern.zig", "rust/base" },     .{ "rust/map.zig", "rust/base" },
     .{ "rust/scratch.zig", "rust/base" },   .{ "rust/state.zig", "rust/base" },      .{ "rust/paths.zig", "rust/base" },
@@ -39,6 +40,21 @@ fn rank(path: S) ?usize {
     };
     for (order, 0..) |o, i| if (std.mem.eql(u8, o, name)) return i;
     return null;
+}
+
+/// Zig takes the address on the left of `=` before it runs the right side. When that side makes the
+/// list grow, the value goes to the memory that the list has left, and nothing reports it.
+fn stale(line: S) bool {
+    const at = std.mem.indexOf(u8, line, " = ") orelse return false;
+    const target = std.mem.trim(u8, line[0..at], " ");
+    return std.mem.indexOfScalar(u8, target, ' ') == null and std.mem.indexOf(u8, target, ".items[") != null and std.mem.indexOf(u8, line[at..], "try ") != null;
+}
+
+test stale {
+    const t = std.testing;
+    try t.expect(stale("    u.exprs.items[id].value = try u.node(x);"));
+    try t.expect(!stale("    const v = u.exprs.items[try u.at(x)];"));
+    try t.expect(!stale("    u.exprs.items[id].value = made;"));
 }
 
 pub fn main(init: std.process.Init) !u8 {
@@ -65,6 +81,10 @@ pub fn main(init: std.process.Init) !u8 {
         while (lines.next()) |line| {
             const code = std.mem.trimStart(u8, line, " ");
             if (std.mem.startsWith(u8, code, "//") or std.mem.startsWith(u8, code, "\\\\")) continue;
+            if (stale(line)) {
+                std.debug.print("layers: src/{s} keeps an element's address while a call can move its list: put the value in a constant first: {s}\n", .{ path, code });
+                bad = true;
+            }
             var rest = line;
             while (std.mem.indexOf(u8, rest, "@import(\"")) |at| {
                 rest = rest[at + 9 ..];

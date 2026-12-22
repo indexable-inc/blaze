@@ -264,7 +264,8 @@ fn overlaps(q: anytype, first: Def, second: Def) anyerror!bool {
             .overflow => overflowed = true,
             .ambiguous => {
                 if (try solver.disjoint(goal, first) or try denied(q, &solver, first, goal, given)) return false;
-                goals.items[left] = try table.resolve(goal);
+                const resolved = try table.resolve(goal);
+                goals.items[left] = resolved;
                 left += 1;
             },
         };

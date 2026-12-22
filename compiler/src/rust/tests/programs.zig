@@ -60,8 +60,20 @@ test "rust.code reify a function item from a lowered source program" {
     try expectSource("fn leaf()->i32 {41} fn pass(p:fn()->i32)->fn()->i32{p} fn f()->i32{pass(leaf)()}", 41);
 }
 
+test "rust.body statement macros that end in themselves are flat" {
+    // One statement a round: more rounds than a body may nest, and a `let` that the next round and `n` see.
+    const ones: [600]u8 = @bitCast(@as([300][2]u8, @splat(" 1".*)));
+    try expectProgram("#![recursion_limit=\"400\"]" ++ items, "macro_rules! put { ($v:ident) => {}; ($v:ident $t:tt $($r:tt)*) => { let $v=$t; put!($v $($r)*); } } fn f()->i32{let n=2; put!(n" ++ ones ++ " 37); n}", 37);
+}
+
+test "rust.names a captured path needs no `::` before its arguments, also after another macro handed it on" {
+    try expectSource("struct V<T,U>{t:T,u:U} impl V<u8,u16>{fn new(n:i32)->i32{n}} macro_rules! comma{(,)=>{u16}} macro_rules! call{($p:path)=>{$p(37)}} macro_rules! hand{($($t:tt)*)=>{$($t)*(0)}} macro_rules! on{($p:path)=>{hand!($p)}} fn f()->i32{on!(V<u8,u16>::new); call!(V<u8,comma![,]>::new)}", 37);
+}
+
 test "rust.code a place without a value stands for one of any type" {
     try expectSource("#[lang=\"copy\"] trait Duplicable {} #[lang=\"drop\"] trait Dispose {} enum Way{Known(i32),Gone(!)} struct Big(i64,i64,i64); fn big(x:&!)->Big{*x} fn open(w:&Way)->i32{match w{Way::Known(n)=>*n,Way::Gone(x)=>if big(x).1==0{*x}else{let y: ! = *x;y}}} fn f()->i32{open(&Way::Known(37))}", 37);
+    // A variant without values has no tag when it comes before the ones that have, and code can still name it.
+    try expectSource("#[lang=\"copy\"] trait Duplicable {} #[lang=\"drop\"] trait Dispose {} enum W<T>{Gone(T),Two(bool),N} fn make<T:Duplicable>(x:&T)->W<T>{W::Gone(*x)} fn code<T>(w:W<T>)->i32{match w{W::Two(true)=>37,W::Two(false)=>1,W::N=>2,W::Gone(_)=>3}} enum Way{Known(i32),Gone(!)} fn open(w:&Way)->i32{match w{Way::Known(n)=>*n,Way::Gone(x)=>code(make(x))}} fn f()->i32{code(W::<!>::Two(true))+code(W::<!>::N)-2+open(&Way::Known(0))}", 37);
 }
 
 test "rust.code an enum behind pointers and elements that no step names" {
@@ -232,6 +244,7 @@ test "rust.code a framework import reaches the library its block names" {
     inline for (.{
         .{ "#[link(name=\"CoreFoundation\", kind=\"framework\")]", null },
         .{ "#[link(kind=\"framework\", name=\"CoreFoundation\",)]", null },
+        .{ "#[link(name=\"z\", modifiers=\"+verbatim\")]", error.GapLinkedLibrary },
         .{ "#[link(name=\"c\")] #[link(name=\"CoreFoundation\", kind=\"framework\")]", null },
         .{ "#[link(name=\"nowhere\")]", error.GapLinkedLibrary },
         .{ "#[link(name=\"z\")] #[link(name=\"objc\", kind=\"dylib\")]", error.GapLinkedLibrary },
@@ -255,5 +268,31 @@ test "rust.code a framework import reaches the library its block names" {
         defer image.deinit();
         const run = try image.getFn(*const fn () callconv(.c) i32, out.entry);
         try t.expectEqual(65001, run());
+    }
+}
+
+test "rust.code a library that a block names is loaded by its own path" {
+    if (@import("builtin").os.tag != .macos or @import("builtin").cpu.arch != .aarch64) return error.SkipZigTest;
+    const t = std.testing;
+    const start = mono.fixture[0..comptime std.mem.indexOf(u8, mono.fixture, "fn leaf").?];
+    inline for (.{
+        .{ "#[link(name=\"z\")] unsafe extern \"C\" { fn zlibCompileFlags()->u64; } fn run()->i32{unsafe{(zlibCompileFlags()!=0) as i32*37}}", "/usr/lib/libz.1.dylib!zlibCompileFlags" },
+        .{ "#[link(name=\"objc\", kind=\"dylib\")] unsafe extern \"C\" { fn objc_autoreleasePoolPush()->*mut u8; fn objc_autoreleasePoolPop(p:*mut u8); } fn run()->i32{unsafe{objc_autoreleasePoolPop(objc_autoreleasePoolPush());} 37}", "/usr/lib/libobjc.A.dylib!objc_autoreleasePoolPop" },
+        .{ "#[link(name=\"m\")] unsafe extern \"C\" { fn abs(x:i32)->i32; } fn run()->i32{unsafe{abs(-37)}}", "abs" },
+    }) |case| {
+        var arena = std.heap.ArenaAllocator.init(t.allocator);
+        defer arena.deinit();
+        const a = arena.allocator();
+        var out: mono.Product = .{};
+        errdefer std.debug.print("{s}: {?s}\n", .{ case[0], out.fault });
+        try compile.single(a, start ++ case[0] ++ " #[unsafe(no_mangle)] pub extern \"C\" fn main()->i32 { run() }", null, &out);
+        for (out.module.extern_syms.items) |name| {
+            if (std.mem.eql(u8, name, case[1])) break;
+        } else return error.ImportMissing;
+        var code = try @import("../../codegen/aarch64.zig").compileForTest(a, &out.module);
+        var image = try @import("../../codegen/jit.zig").JitArena.load(a, &code);
+        defer image.deinit();
+        const run = try image.getFn(*const fn () callconv(.c) i32, out.entry);
+        try t.expectEqual(37, run());
     }
 }

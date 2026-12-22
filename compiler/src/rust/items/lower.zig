@@ -277,7 +277,7 @@ pub fn constant(q: anytype, d: Def, c: *Context, n: Index, expected: ty.Ty) Erro
     const outer = if (tr.tag(n) == .arg_const) tr.as(.arg_const, n).value else n;
     try q.expectConst(d, outer, expected);
     if (n != outer) try q.expectConst(d, n, expected);
-    const value = unparen(tr, outer);
+    const value = braced(q, d, unparen(tr, outer));
     switch (tr.get(value)) {
         .ty_infer, .expr_infer => return c.hole(q, d, .const_),
         .lit => return literal(q, d, value, expected, false),
@@ -312,6 +312,19 @@ pub fn constant(q: anytype, d: Def, c: *Context, n: Index, expected: ty.Ty) Erro
     // The default of a parameter can name only the ones before it.
     const args = if (c.generics) |g| try @import("generics.zig").parameters(q, g) else try q.identity(d);
     return q.types.make(.{ .ct_unevaluated = .{ .def = target, .args = args } });
+}
+
+/// `{ N }` for a parameter is the parameter. Any other block is a constant of its own.
+fn braced(q: anytype, d: Def, n: Index) Index {
+    const tr = &q.source(d).tree;
+    if (n == .none or tr.tag(n) != .block) return n;
+    const block = tr.as(.block, n);
+    const stmts = tr.list(block.stmts);
+    if (block.kind != .plain or block.label != .none or stmts.len != 1 or tr.tag(stmts[0]) != .stmt_expr) return n;
+    const tail = tr.as(.stmt_expr, stmts[0]);
+    if (tail.semi == .yes or tr.tag(tail.value) != .expr_path) return n;
+    const r = q.path(d, tr.as(.expr_path, tail.value).path) orelse return n;
+    return if (r.res == .def and r.unresolved == 0 and q.kind(r.res.def) == .param_const) tail.value else n;
 }
 
 fn literal(q: anytype, d: Def, n: Index, expected: ty.Ty, negative: bool) Error!ty.Const {
@@ -398,6 +411,7 @@ const Captures = struct {
             inline .bound_use, .bound_trait, .path, .segment, .angle_args, .paren_args, .assoc_eq, .assoc_bound, .ty_path, .ty_ptr, .ty_slice, .ty_array, .ty_union, .ty_via, .ty_tuple, .ty_paren, .ty_impl, .ty_dyn, .ty_fn, .param => |x, tag| {
                 const binds = self.binds;
                 defer self.binds = binds;
+                if (tag == .path and @import("generics.zig").omitted(q, d, n) != 0) try self.add(q, try q.symbol("'_"));
                 if (tag == .paren_args or tag == .ty_fn) self.binds = true;
                 inline for (comptime std.meta.fieldNames(@TypeOf(x))) |field| {
                     const child = @field(x, field);
@@ -431,7 +445,12 @@ pub fn opaqueType(q: anytype, d: Def, c: *Context, target: Def) Error!ty.Ty {
     const src = q.source(target);
     const node = q.row(target).place.node;
     const edition = src.tokens.editionAt(@backingInt(src.tree.token(node)));
-    var all = edition == .rust2024 or edition == .blaze or q.kind(d) == .assoc_fn and ofTrait(q, d);
+    // The value of an alias or of an associated type may name each lifetime declared there, in every edition.
+    var all = edition == .rust2024 or edition == .blaze or switch (q.kind(d)) {
+        .type_alias, .assoc_type => true,
+        .assoc_fn => ofTrait(q, d),
+        else => false,
+    };
     var set: Captures = .{};
     defer set.names.deinit(q.a);
     switch (src.tree.get(node)) {

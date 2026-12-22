@@ -116,6 +116,12 @@ pub fn owed(c: anytype) ![]const typed.Outlives {
             .goal => |g| {
                 const goal = try outlives.key(c.ts, try c.table.resolve(g));
                 if (goal.isLocal()) return error.OutlivesUndecided;
+                // Who asked for the value of a projection and got the projection itself assumed nothing.
+                if (c.ts.tag(g) == .is_projection and c.ts.tag(c.ts.get(g).is_projection.term.term()) == .infer) {
+                    const p = c.ts.get(goal).is_projection;
+                    const value = c.ts.get(p.term.term());
+                    if (value == .alias and value.alias.def == p.def and value.alias.args == p.args) continue;
+                }
                 if (o.open and !outlives.mentions(c.ts, goal)) continue;
                 try out.put(c.a, .{ .at = o.at orelse c.b.value, .def = .none, .need = .{ .goal = goal }, .args = .no_args, .subject = .err, .bound = .re_erased }, {});
                 continue;
@@ -187,6 +193,8 @@ pub const Waits = struct {
     restless: std.ArrayList(u32) = .empty,
     /// Position in the table's journal.
     seen: usize = 0,
+    /// Closures left open now have their captures, which writes no variable.
+    closed: bool = false,
     live: usize = 0,
     /// The goal that stands for all equal ones of an expression. A projection counts without its value: it has
     /// one, so `<A as P>::X == ?1` and `<A as P>::X == ?2` are one goal with ?1 = ?2. An impl's trait goal and
@@ -328,7 +336,8 @@ pub const Waits = struct {
             var at = head.value;
             while (at != end) : (at = w.links.items[at].next) try w.wake(c.a, w.links.items[at].slot);
         }
-        if (w.seen != before) {
+        if (w.seen != before or w.closed) {
+            w.closed = false;
             for (w.restless.items) |i| try w.wake(c.a, i);
             w.restless.clearRetainingCapacity();
             // Oldest first: with `E: From<F>` in scope, `E: From<?X>` takes F for ?X, but an earlier goal
@@ -408,7 +417,7 @@ fn settle(c: anytype, s: anytype, i: u32) !void {
     defer if (g.owes) place(c, mark, g.at) else c.table.owed.shrinkRetainingCapacity(mark);
     const reads = s.closure_reads;
     const special = try @import("closure.zig").prove(c, s, g.pred);
-    if (special != null and special.?.status == .yes) try s.oweGoal(g.pred, false);
+    if (special != null and special.?.status == .yes) try s.oweGoal(try s.table.resolve(g.pred), false);
     const result = special orelse try s.prove(g.pred);
     switch (result.status) {
         .yes => {
@@ -743,7 +752,7 @@ pub fn call(c: anytype, e: Expr, x: @FieldType(hir.Node, "call"), expected: ?T) 
             inline .closure, .coroutine_closure => |cl| {
                 const found = try c.lambda.get(cl.def);
                 const m: ty.Mutability = if (found.kind == .fn_mut) .mut else .not;
-                if (found.kind != .fn_once) try borrowCallee(c, e, x.callee, callee, m);
+                if (found.known != .all) try @import("closure.zig").calledLater(c, cl.def, e, x.callee, callee) else if (found.kind != .fn_once) try borrowCallee(c, e, x.callee, callee, m);
                 c.resolution[@backingInt(e)] = .{ .item = .{ .def = cl.def, .args = cl.args } };
                 return arguments(c, e, x.args, found.signature.sig, false, 0, expected);
             },
@@ -768,7 +777,7 @@ pub fn call(c: anytype, e: Expr, x: @FieldType(hir.Node, "call"), expected: ?T) 
     return error.CallDerefDepth;
 }
 
-fn borrowCallee(c: anytype, e: Expr, callee: Expr, t: T, m: ty.Mutability) !void {
+pub fn borrowCallee(c: anytype, e: Expr, callee: Expr, t: T, m: ty.Mutability) !void {
     if (comptime @hasField(@TypeOf(c.*), "changes") and @hasField(@TypeOf(c.q.*), "db")) if (m == .mut) {
         var s = solver.Solver(@TypeOf(c.q)).init(c.q, &c.table, c.cache, try environment(c));
         try @import("operator.zig").mutate(c, &s, e, callee, c.changes.items.len);

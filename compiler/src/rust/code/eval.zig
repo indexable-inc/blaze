@@ -455,7 +455,7 @@ pub const Frame = struct {
                 },
             },
             inline .binary, .unchecked, .checked => |b, kind| {
-                if (b.op == .offset and kind != .checked) return arrays.evalOffset(self, dst, b.lhs, b.rhs);
+                if (b.op == .offset and kind != .checked) return arrays.evalOffset(self, dst, b.lhs, b.rhs, kind == .unchecked);
                 const x = try self.operand(b.lhs);
                 const y = try self.operand(b.rhs);
                 if (Float.of(x.t)) |float| {
@@ -613,11 +613,9 @@ pub const Frame = struct {
     /// Bytes keep their provenance, so a pointer may pass through any layout.
     /// False leaves two scalars to the checked path.
     fn reinterpret(self: *Frame, dst: Slot, op: graph.Operand) !bool {
-        const p = switch (op) {
-            .copy, .move => |p| p,
-            .constant => return false,
-        };
-        const src = try self.place(p);
+        // The bits of a primitive constant need no place.
+        if (op == .constant and self.ts.tag(op.constant.ty) == .prim) return false;
+        const src = try self.slotOperand(op);
         if (self.ts.tag(src.t) == .prim and self.ts.tag(dst.t) == .prim) return false;
         const from = try self.shape(src.t);
         const to = try self.shape(dst.t);
