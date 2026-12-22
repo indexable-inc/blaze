@@ -492,6 +492,19 @@ const Builder = struct {
         defer s.depth -= 1;
         const adj = s.adjustments(e);
         if (adj.len != 0 and !(adj.len == 1 and adj[0].kind == .never_to_any)) return adjust.apply(s, e, d, adj);
+        const i = @backingInt(e);
+        const reads = switch (s.h.exprs[i]) {
+            .path, .local, .field, .index => true,
+            .unary => |u| u.op == .deref,
+            else => false,
+        };
+        if (adj.len != 0 and reads and s.t.expr_ty[i] == T.never) {
+            // Unlike a call or a loop, reading a value of `!` does not end the block by itself.
+            const o = s.h.expr_origins[i];
+            try s.rawValue(e, try s.temp(T.never, o));
+            s.finish(.unreachable_, o);
+            return s.start(try s.block());
+        }
         return s.rawValue(e, d);
     }
     pub fn dispatch(s: *Builder, i: usize, d: P, args: g.Range) anyerror!void {
