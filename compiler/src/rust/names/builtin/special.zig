@@ -178,7 +178,9 @@ test "rust.builtin generator closure and direct const retain operand spans" {
 
 test "rust.builtin diagnostic events are ordered and scoped to the invoking crate" {
     const fixture = struct {
-        fn read(_: A, _: Str) anyerror!Str {
+        fn read(_: A, file: Str) anyerror!Str {
+            if (std.mem.endsWith(u8, file, "helpers.rs")) return "#![macro_use] macro_rules! exported {()=>{5}}";
+            if (!std.mem.endsWith(u8, file, "lib.rs")) return error.FileNotFound;
             return
             \\#[rustc_builtin_macro(log_syntax)] macro_rules! emit { () => {} }
             \\#[rustc_builtin_macro(trace_macros)] macro_rules! trace_it { () => {} }
@@ -187,7 +189,12 @@ test "rust.builtin diagnostic events are ordered and scoped to the invoking crat
             \\macro_rules! pick { [$]=>{1}; [($)]=>{2}; [other]=>{3} }
             \\macro_rules! forward { ()=>{pick![$]} }
             \\const TOKENS:[usize;3]=[forward!(),pick![($)],pick![other]];
+            \\macro_rules! member { () => {fn get()->u32{5}} }
+            \\fn build() {struct Local; impl Local { member!(); } }
+            \\macro_rules! member { (later) => {} }
+            \\mod helpers;
             \\mod nested {
+            \\    const FILE:u32=exported!();
             \\    macro_rules! helper {()=>{22}}
             \\    const VALUE:(u32,u32)=outer!(helper);
             \\}
