@@ -185,6 +185,7 @@ pub const Key = struct {
         return .{ .def = d, .args = args };
     }
 };
+const Question = struct { term: T, args: T };
 const Narrow = struct { key: Key, in_const: bool };
 pub const Queue = struct {
     a: A,
@@ -221,6 +222,8 @@ pub const Queue = struct {
     hidden: IdMap(T, T) = .empty,
     type_names: types.digest.Names = .{},
     records: code.records_api.Table = .empty,
+    /// What `represent` answered. The instances with one list of arguments ask the same again and again.
+    represented: IdMap(Question, T) = .empty,
     layout: layouts.Cache(*DB.Worker),
 
     panic: @import("../package/cfg.zig").Panic = .abort,
@@ -467,7 +470,11 @@ pub const Queue = struct {
     /// The type a value has in code. A function item keeps the name the program gives it, wherever it
     /// stands, so that one type has one form. `demand` finds what runs under that name.
     pub fn represent(self: *Queue, term: T, args: T) anyerror!T {
-        return self.settled(try witness.represent(self.ts, try self.concrete(term, args)));
+        const key: Question = .{ .term = term, .args = if (self.ts.flags(term).has_param) args else T.no_args };
+        if (self.represented.get(key)) |known| return known;
+        const t = try self.settled(try witness.represent(self.ts, try self.concrete(term, args)));
+        try self.represented.put(self.a, key, t);
+        return t;
     }
 
     /// Follows the parts `witness.represent` follows.
