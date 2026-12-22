@@ -240,7 +240,7 @@ fn inferred(q: anytype, d: Def, subject: ty.Ty, name: ids.Symbol, self_owner: ?D
         if (q.kind(item) == .impl and self_owner == item) {
             const trait_node = q.node(item).item_impl.trait;
             if (trait_node != .none) {
-                var ctx: Context = .{};
+                var ctx: Context = .{ .impl_region = @import("generics.zig").implSelfRegions(q, item) };
                 try s.bound(q, item, &ctx, trait_node, subject);
             }
         }
