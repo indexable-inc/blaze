@@ -55,7 +55,7 @@ pub const Entry = struct {
         if (c.b.ret_type == .void) return c.b.ret(null);
         var v = try c.read(0);
         const t = c.body.locals[0].ty;
-        if (floats.kind(t) != null) v = try floats.bits(c.b, v, c.b.ret_type) else if (e.c_abi and !places.pointer(c.ts, t)) v = try (try Integer.of(c.ts, t)).extend(c.b, v);
+        if (floats.kind(t) != null) v = try floats.bits(c.b, v, c.b.ret_type) else if (e.c_abi and !places.pointer(c.ts, t)) v = try floats.bits(c.b, try (try Integer.of(c.ts, t)).extend(c.b, v), c.b.ret_type);
         try c.b.ret(v);
     }
 };
@@ -171,12 +171,11 @@ const Out = struct {
     plan: *const Plan,
     area: V = ssa.NONE,
 
-    fn cArgument(o: *Out, c: *Context, cursor: *Cursor, item: ty.Ty, operand: g.Operand) !void {
+    fn cArgument(o: *Out, c: *Context, cursor: *Cursor, item: ty.Ty, value: values.Value) !void {
         const b = c.b;
         const passed = try cursor.next(c.ts, c.records, item);
         defer o.index += passed.count();
         const args = o.args[o.index..];
-        const value = try values.read(c, operand);
         if (value == .memory) {
             const info = (try records_api.lookup(c.records, item)).info;
             if (passed == .stack) return arrays.copyBytes(c, try b.add(o.area, try b.constU64(passed.stack.offset)), value.memory, info.size);
@@ -316,8 +315,8 @@ pub fn emit(c: *Context, call: @FieldType(g.Terminator, "call"), opts: Options) 
         } else {
             if (i == fixed) plan.c.?.cursor.variadic();
             if (c.ts.tag(actual) == .prim) switch (c.ts.get(actual).prim) {
-                .i8, .i16, .u8, .u16, .bool, .f32 => return error.UnpromotedVariadicArgument,
-                .i128, .u128 => return error.GapWideVararg,
+                .i8, .i16, .u8, .u16, .bool, .f16, .f32 => return error.UnpromotedVariadicArgument,
+                .i128, .u128, .f128 => return error.GapWideVararg,
                 else => {},
             } else if (!places.pointer(c.ts, actual)) return error.GapAggregateVararg;
         }
@@ -338,7 +337,7 @@ pub fn emit(c: *Context, call: @FieldType(g.Terminator, "call"), opts: Options) 
         if (method != null and i == 0) {
             try out.push(b, (try virtual.receiver(c, method.?, op)).lo);
         } else if (is_c) {
-            try out.cArgument(c, &cursor.?, item, op);
+            try out.cArgument(c, &cursor.?, item, try values.read(c, op));
         } else switch (try values.read(c, op)) {
             .none => {},
             .word => |v| try out.push(b, v),
@@ -361,8 +360,28 @@ pub fn emit(c: *Context, call: @FieldType(g.Terminator, "call"), opts: Options) 
     } else if (plan.result == 1 and !plan.indirect and records_api.nominal(c.ts, dest.t)) {
         try values.put(c, dest, .{ .word = v });
     } else if (plan.result == 1 and !plan.indirect) {
-        const bits = if (floats.kind(dest.t)) |ft| try floats.bits(b, v, ft) else if (is_c and !places.pointer(c.ts, dest.t)) try (try Integer.of(c.ts, dest.t)).narrow(b, v) else v;
+        const bits = if (floats.kind(dest.t)) |ft| try floats.bits(b, v, ft) else if (is_c and !places.pointer(c.ts, dest.t)) try (try Integer.of(c.ts, dest.t)).narrow(b, try floats.bits(b, v, .u64)) else v;
         try dest.put(c, bits);
     }
     if (target) |next| try b.jump(next) else try b.trap();
+}
+
+/// Calls a library routine that takes and returns primitives.
+pub fn routine(c: *Context, instance: Instance, args: []const values.Value) !values.Value {
+    const b = c.b;
+    const types = c.ts.items(c.ts.get(instance.signature).sig.tys);
+    if (types.len != args.len + 1 or instance.location) return error.InvalidSignature;
+    const result = types[args.len].term();
+    var plan = try Plan.init(c.ts, result, true, .{ .records = c.records, .target = c.target });
+    for (types[0..args.len]) |t| try plan.add(c.ts, t.term());
+    var out: Out = .{ .plan = &plan };
+    if (plan.bytes() != 0) out.area = try b.argumentArea(.outgoing, plan.bytes());
+    const slot = if (plan.output.isPair() or plan.indirect_pair) try b.stackAlloc(16, 16) else ssa.NONE;
+    if (slot != ssa.NONE) try out.push(b, try floats.bits(b, slot, plan.params[0]));
+    var cursor = plan.c.?.start;
+    for (types[0..args.len], args) |t, arg| try out.cArgument(c, &cursor, t.term(), arg);
+    const v = try b.invoke(try instance.callee(b), plan.signature(), out.args[0..plan.count]);
+    if (slot != ssa.NONE) return .{ .pair = .{ .lo = try b.load64(slot, 0), .hi = try b.load64(slot, 8) } };
+    if (floats.kind(result)) |f| return .{ .word = try floats.bits(b, v, f) };
+    return .{ .word = try (try Integer.of(c.ts, result)).narrow(b, try floats.bits(b, v, .u64)) };
 }

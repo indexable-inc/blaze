@@ -294,6 +294,8 @@ fn float(w: u32) ?Step {
     const d = vec(w);
     const n = vec(w >> 5);
     const m = vec(w >> 16);
+    if (w & 0xFFFFFC00 == 0x9EAF0000) return .{ .kind = .op, .rd = d, .a = d, .b = gpr(w >> 5), .order = .arith, .joins = true };
+    if (w & 0xFFFFFC00 == 0x9EAE0000) return .{ .kind = .op, .rd = gpr(w), .a = n, .upper = true };
     if (w & 0x7F20FC00 == 0x1E200000) return switch (w >> 16 & 31) {
         6 => .{ .kind = .move, .rd = gpr(w), .a = n },
         7 => .{ .kind = .move, .rd = d, .a = gpr(w >> 5) },

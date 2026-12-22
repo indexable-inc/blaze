@@ -40,6 +40,10 @@ pub const Step = struct {
     width: u8 = 8,
     /// `a` and `b` cannot be exchanged.
     order: Order = .none,
+    /// The low words of `a` and `b` become the two words of vector register `rd`.
+    joins: bool = false,
+    /// The high word of vector register `a` moves to the low word of `rd`.
+    upper: bool = false,
     /// An access of the shared address of an operation that also has a private one.
     shared: bool = false,
     flags_in: bool = false,
@@ -153,7 +157,7 @@ fn report(f: *const ssa.Function, in: Input, fault: Fault) void {
 
 pub const Error = error{ WrongAllocation, OutOfMemory };
 
-const Tag = enum(u4) { junk, in, id, temp, res, constant, addr, mem, entry, arg, object, undef };
+const Tag = enum(u4) { junk, in, id, temp, res, constant, addr, mem, entry, arg, object, undef, joined };
 /// `deps`: operands of the current group this value was computed from.
 pub const Cell = packed struct(u64) {
     tag: Tag,
@@ -218,6 +222,8 @@ pub fn For(comptime Isa: type) type {
         in_edge: bool = false,
 
         consts: List(u64) = .empty,
+        /// Words of the vector registers that calls, returns and entry code fill by halves.
+        joined: List([2]Cell) = .empty,
         deferred: []bool,
         group_deps: []u28,
 
@@ -411,13 +417,27 @@ pub fn For(comptime Isa: type) type {
         }
 
         fn expect(c: *Self, loc: u32, want: Cell, kind: @FieldType(Fault, "kind")) Error!void {
-            const cell = c.at(loc);
+            return c.expectCell(loc, c.at(loc), want, kind);
+        }
+
+        fn expectCell(c: *Self, loc: u32, cell: Cell, want: Cell, kind: @FieldType(Fault, "kind")) Error!void {
             if (c.holds(cell, want)) |ok| return if (ok) {} else c.fail(kind, loc, want.val, cell);
             try c.need(c.block, cell.val, want);
         }
 
         fn id(v: u32) Cell {
             return .{ .tag = .id, .val = v };
+        }
+
+        fn join(c: *Self, words: [2]Cell) Error!Cell {
+            try c.joined.append(c.a, words);
+            return .{ .tag = .joined, .val = @intCast(c.joined.items.len - 1) };
+        }
+
+        /// One word of a vector register whose halves are known.
+        fn word(c: *const Self, r: u8, half: u1) ?Cell {
+            if (r < FP or r >= FLAGS or c.s.regs[r].tag != .joined) return null;
+            return c.joined.items[c.s.regs[r].val][half];
         }
 
         fn constant(c: *Self, v: u64) Error!Cell {
@@ -465,7 +485,7 @@ pub fn For(comptime Isa: type) type {
                     for (c.ids[0..c.n], 0..) |v, k| if (c.holds(cell, id(v)) == true) break :blk @as(u28, 1) << @intCast(k);
                     return c.fail(.wrong_value, r, NONE, cell);
                 },
-                .undef, .junk, .entry, .arg => return c.fail(.wrong_value, r, NONE, cell),
+                .undef, .junk, .entry, .arg, .joined => return c.fail(.wrong_value, r, NONE, cell),
             };
             c.seen |= deps;
             return deps;
@@ -634,7 +654,7 @@ pub fn For(comptime Isa: type) type {
         fn step(c: *Self, s: Step) Error!void {
             switch (s.kind) {
                 .nop, .jump, .cond, .ret, .trap, .call, .call_reg, .syscall => {},
-                .move => c.write(s.rd, if (s.a >= FP and s.a < FLAGS and c.ops[c.first] == .memchr) c.temp(0, 0) else try c.raw(s.a)),
+                .move => c.write(s.rd, if (s.a >= FP and s.a < FLAGS and c.ops[c.first] == .memchr) c.temp(0, 0) else if (s.rd < FP) c.word(s.a, 0) orelse try c.raw(s.a) else try c.raw(s.a)),
                 .imm => {
                     c.write(s.rd, try c.constant(s.imm));
                     if (s.flags_out) c.s.regs[FLAGS] = c.temp(0, 0);
@@ -681,16 +701,18 @@ pub fn For(comptime Isa: type) type {
                     if (s.flags_out) c.s.regs[FLAGS] = c.temp(d, 1);
                 },
                 .op => {
+                    if (s.upper) if (c.word(s.a, 1)) |cell| return c.write(s.rd, cell);
+                    if (s.joins and c.block != NONE) switch (c.ops[c.last - 1]) {
+                        .call, .call_indirect, .ret => return c.write(s.rd, try c.join(.{ try c.raw(s.a), try c.raw(s.b) })),
+                        else => {},
+                    };
                     if (c.block == NONE) return c.convertArgument(s);
                     const d0 = try c.read(s.a);
                     const d1 = try c.read(s.b);
                     try c.ordered(s.order, d0, d1);
                     var d = d0 | d1 | try c.read(s.c);
                     if (s.flags_in) d |= try c.read(FLAGS);
-                    const words = if (s.a < FLAGS and s.b < FLAGS) [2]Cell{ c.s.regs[s.a], c.s.regs[s.b] } else @as([2]Cell, @splat(.junk));
-                    // Win64 returns both words of a pair in one register.
-                    const joins = words[0].tag == .mem and words[1].tag == .mem and words[1].val == words[0].val + 8;
-                    if (s.rd != NO) c.write(s.rd, if (joins) words[0] else c.temp(d, 0));
+                    if (s.rd != NO) c.write(s.rd, c.temp(d, 0));
                     if (s.rd2 != NO) c.write(s.rd2, c.temp(d, 1));
                     if (s.flags_out) c.s.regs[FLAGS] = c.temp(d, 1);
                 },
@@ -785,7 +807,7 @@ pub fn For(comptime Isa: type) type {
 
         // ---- calls and returns ----
 
-        const Place = union(enum) { reg: u8, stack: u32 };
+        const Place = union(enum) { reg: u8, high: u8, stack: u32 };
         const Cursor = struct {
             abi: *const Abi,
             gp: usize = 0,
@@ -793,7 +815,8 @@ pub fn For(comptime Isa: type) type {
             stack: u32 = 0,
             fn next(k: *Cursor, ty: ssa.IrType) Place {
                 if (ty == .arm_result) return .{ .reg = k.abi.sret };
-                const float = ty.isFloat();
+                if (ty == .quad_hi) return .{ .high = @intCast(FP + k.fp - 1) };
+                const float = ty.isFloat() or ty == .quad_lo;
                 const n = if (k.abi.shared) k.gp + k.fp else if (float) k.fp else k.gp;
                 if (n < if (float and !k.abi.shared) 8 else k.abi.args.len) {
                     if (float) k.fp += 1 else k.gp += 1;
@@ -829,7 +852,11 @@ pub fn For(comptime Isa: type) type {
             if (s.kind == .call) try c.patched("call", c.aux[i]) else try c.expect(s.a, id(c.aux[i]), .wrong_argument);
             var cursor = Cursor{ .abi = &c.in.abi, .stack = c.in.abi.shadow };
             for (c.in.f.physicalArgs(i)) |v| switch (cursor.next(if (c.in.sfi) .u64 else tys[v])) {
-                .reg => |r| try c.expect(r, id(v), .wrong_argument),
+                .reg => |r| if (tys[v] == .quad_lo and !c.in.sfi)
+                    try c.expectCell(r, c.word(r, 0) orelse return c.fail(.wrong_argument, r, v, c.s.regs[r]), id(v), .wrong_argument)
+                else
+                    try c.expect(r, id(v), .wrong_argument),
+                .high => |r| try c.expectCell(r, c.word(r, 1) orelse return c.fail(.wrong_argument, r, v, c.s.regs[r]), id(v), .wrong_argument),
                 .stack => |o| try c.expect(SLOTS + (c.slotOf(o) orelse return c.fail(.wrong_argument, o, v, .junk)), id(v), .wrong_argument),
             };
             var lost = c.in.abi.volatiles;
@@ -864,6 +891,8 @@ pub fn For(comptime Isa: type) type {
                 .pair_ff => 8 + @as(u4, half),
                 .pair_if => if (half == 0) 0 else 8,
                 .pair_fi => if (half == 0) 8 else 0,
+                // No register holds the high word alone: it must have been moved out.
+                .pair_quad => if (half == 0) 8 else 15,
                 else => half,
             };
         }
@@ -875,6 +904,7 @@ pub fn For(comptime Isa: type) type {
             const cell = c.s.regs[r];
             if (half > 1 or (cell.tag != .res and !(cell.tag == .temp and cell.deps & FROM_CALL != 0)) or
                 (cell.tag == .res and cell.val & 15 != if (c.in.abi.shared and half == 0) 8 else halfRegister(ty, @intCast(half)))) return c.fail(.wrong_argument, r, NONE, cell);
+            if (ty == .pair_quad and half == 0 and cell.tag != .res) return c.fail(.wrong_argument, r, NONE, cell);
             _ = try c.read(r);
             c.halves |= @as(u2, 1) << @intCast(half);
         }
@@ -886,13 +916,16 @@ pub fn For(comptime Isa: type) type {
             const ty = c.in.f.ret_type;
             if (ty.isPair()) {
                 const base = c.in.locs[c.lhs[i]].val;
-                for (0..2) |half| {
+                // Win64 packs both words in one vector register, and so does every 128-bit float.
+                if (c.in.abi.shared or ty == .pair_quad) {
+                    for (0..2) |half| {
+                        const cell = c.word(FP, @intCast(half)) orelse return c.fail(.wrong_return, FP, NONE, c.s.regs[FP]);
+                        if (cell.tag != .mem or cell.val != base + 8 * half) return c.fail(.wrong_return, FP, NONE, cell);
+                    }
+                } else for (0..2) |half| {
                     const k = halfRegister(ty, @intCast(half));
                     const r: u8 = if (k >= 8) FP + @as(u8, k) - 8 else c.in.abi.result[k];
                     const cell = c.s.regs[r];
-                    // Win64 packs both words in one vector register.
-                    const joined = c.s.regs[FP];
-                    if (c.in.abi.shared and (joined.tag != .mem or joined.val != base)) return c.fail(.wrong_return, FP, NONE, joined);
                     if (cell.tag != .mem or cell.val != base + 8 * half) return c.fail(.wrong_return, r, NONE, cell);
                 }
             } else if (c.lhs[i] != NONE) {
@@ -961,7 +994,7 @@ pub fn For(comptime Isa: type) type {
                     };
                     break :blk null;
                 },
-                .junk, .entry, .arg, .undef => null,
+                .junk, .joined, .entry, .arg, .undef => null,
             };
         }
 
@@ -1112,7 +1145,11 @@ pub fn For(comptime Isa: type) type {
             while (m != 0) : (m &= m - 1) c.s.regs[@ctz(m)] = .{ .tag = .entry, .val = @ctz(m) };
             var cursor = Cursor{ .abi = &c.in.abi };
             for (c.in.f.param_types[0..c.in.f.param_count], 0..) |ty, i| switch (cursor.next(if (c.in.sfi) .u64 else ty)) {
-                .reg => |r| c.s.regs[r] = .{ .tag = .arg, .val = @intCast(i) },
+                .reg => |r| {
+                    const cell = Cell{ .tag = .arg, .val = @intCast(i) };
+                    c.s.regs[r] = if (ty == .quad_lo and !c.in.sfi) try c.join(.{ cell, .junk }) else cell;
+                },
+                .high => |r| c.joined.items[c.s.regs[r].val][1] = .{ .tag = .arg, .val = @intCast(i) },
                 .stack => |o| try c.setSlot(c.slotOf(c.in.incoming + o) orelse return c.fail(.frame_overlap, o, NONE, .junk), .{ .tag = .arg, .val = @intCast(i) }),
             };
             while (c.pos < c.in.starts[0]) {

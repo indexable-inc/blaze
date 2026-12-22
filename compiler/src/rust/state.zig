@@ -175,6 +175,7 @@ pub const Gap = error{
     GapFloatCast,
     GapFloatLiteral,
     GapFloatOverflow,
+    GapFloatRoutine,
     GapFloatRvalue,
     GapForeignAbi,
     GapForeignName,
