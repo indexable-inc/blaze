@@ -36,7 +36,10 @@ def dispatch():
 
 def audit(report, names):
     counts = Counter()
-    for line in report.read_text().splitlines():
+    text = report.read_text()
+    if not re.search(r"(?m)^names: \d+/\d+ crates", text) or not re.search(r"(?m)^wall ", text):
+        raise ValueError(f"{report} has no names summary")
+    for line in text.splitlines():
         hit = re.search(r"(\d+) faults: (?:gap|unresolved_macro|no_rule_matched): (\w+)\b", line)
         if hit and hit[2] in names:
             counts[hit[2]] += int(hit[1])
