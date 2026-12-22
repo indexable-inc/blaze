@@ -409,7 +409,7 @@ pub fn Solver(comptime Q: type) type {
                         return error.ConstTypeUnavailable;
                     },
                     .ct_unevaluated => |v| blk: {
-                        const declared = try fold.subst(ts, try s.q.typeOf(v.def), v.args);
+                        const declared = try s.asCompared(try fold.subst(ts, try s.q.typeOf(v.def), v.args));
                         break :blk if (try eq(s.table, declared, p.ty)) yes else no(g);
                     },
                     else => error.ConstTypeUnavailable,
@@ -441,6 +441,12 @@ pub fn Solver(comptime Q: type) type {
                 }
             };
             if (try bounds.search(s, g, t)) |r| return r;
+            // Only the last field decides a size. The arguments' own values may need it:
+            // `struct S(Cell<<*mut S as P>::X>)`, where `impl<T: Sized> P for *mut T`.
+            if (kind == .is_trait and ts.flags(args).has_alias) if (s.q.langOf(kind.is_trait.trait)) |l| if (l == .sized or l == .meta_sized) switch (ts.tag(t)) {
+                .adt, .tuple => if (try builtin.evaluate(s, g)) |answer| return answer,
+                else => {},
+            };
             if (ts.flags(args).has_alias) {
                 var normalized = args;
                 const answer = try s.normalize(&normalized);
@@ -792,14 +798,13 @@ pub fn Solver(comptime Q: type) type {
         /// The item that `child` leaves out and the impl it specializes has,
         /// with that impl's arguments. It comes before the trait's default.
         pub fn inherited(s: *Self, tr: Def, args: Term, child: Def, item: Def) anyerror!?Instance {
-            if ((try s.q.impl(child)).has_defaults) return null;
             const key = query.SelfKey.of(s.ts, s.ts.items(args)[0].term());
             var it = s.q.implsOf(tr, key);
             var found: ?Instance = null;
             var parent: ?Def = null;
             while (it.next()) |id| {
                 const imp = try s.q.impl(id);
-                if (!imp.has_defaults) continue;
+                if (!imp.has_defaults or id == child) continue;
                 const member = imp.provides(s.q, item) orelse continue;
                 const snap = s.table.snapshot();
                 defer s.table.rollback(snap);

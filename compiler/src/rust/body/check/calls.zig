@@ -49,7 +49,7 @@ pub fn environment(c: anytype) !T {
                 try list.append(c.a, .of(.ty, pred));
                 d = parent;
             },
-            .impl, .fn_, .assoc_fn => d = parent,
+            .impl, .fn_, .assoc_fn, .anon_const => d = parent,
             else => break,
         }
     } else return error.PredicateParentDepth;
