@@ -169,8 +169,15 @@ const Regions = struct {
             .re_bound => |r| if (r.depth >= self.depth) {
                 self.add(try self.ts.make(.{ .re_bound = .{ .depth = r.depth - self.depth, .index = r.index } }));
             },
+            .dynamic => |x| {
+                self.depth += 1;
+                defer self.depth -= 1;
+                // `&dyn Any` says one lifetime: the `'static` comes from the trait or from no reference around it.
+                if (x.region != ty.Term.re_static) _ = try self.visit(x.region);
+                _ = try self.visit(x.preds);
+            },
             else => {
-                const enters = kind == .fn_ptr or kind == .dynamic;
+                const enters = kind == .fn_ptr;
                 self.depth += @intFromBool(enters);
                 defer self.depth -= @intFromBool(enters);
                 _ = try fold.mapChildren(self.ts, t, self);

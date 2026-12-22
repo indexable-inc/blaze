@@ -117,10 +117,10 @@ pub fn compute(q: *Worker, d: Def) query.Error!query.Stored {
     defer room.depth -= 1;
     // An outer check may have lent the worker its own interner.
     const crate = q.current;
-    const terms = q.types;
+    const lender = q.types;
     defer {
         q.current = crate;
-        q.types = terms;
+        q.types = lender;
     }
     q.current = d.owner();
     q.types = q.db.types;

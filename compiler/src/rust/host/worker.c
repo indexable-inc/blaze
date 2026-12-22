@@ -28,9 +28,10 @@ static int guest(int argc, char **argv) {
     }
     enum { MAX_ROOTS = 128 };
     // Options come before the roots. "+exec" runs IMAGE as a program,
-    // "+rustc" also lets it start one named compiler probe.
+    // "+rustc" also lets it start one named compiler probe, "+library" open one
+    // named library.
     int first = 4, program = 0;
-    const char *probe = argv[1];
+    const char *probe = argv[1], *library = argv[1];
     if (first < argc && !strcmp(argv[first], "+exec")) {
         program = 1;
         first++;
@@ -38,8 +39,12 @@ static int guest(int argc, char **argv) {
             probe = argv[first+1];
             first += 2;
         }
+        if (first + 1 < argc && !strcmp(argv[first], "+library")) {
+            library = argv[first+1];
+            first += 2;
+        }
     }
-    const char *params[9+2*MAX_ROOTS] = {"IMAGE", argv[1], "SOURCE", argv[2], "OUT", argv[3], "PROBE", probe};
+    const char *params[11+2*MAX_ROOTS] = {"IMAGE", argv[1], "SOURCE", argv[2], "OUT", argv[3], "PROBE", probe, "LIBRARY", library};
     char names[MAX_ROOTS][16], profile[16384] =
         "(version 1)(deny default)"
         "(allow file-read* (subpath (param \"SOURCE\")) (subpath (param \"OUT\")) (literal (param \"IMAGE\")))"
@@ -55,14 +60,15 @@ static int guest(int argc, char **argv) {
         // std aligns its stack guard to the page size.
         "(allow sysctl-read (sysctl-name \"hw.pagesize_compat\") (sysctl-name \"hw.pagesize\"))");
     if (probe != argv[1]) strcat(profile, "(allow process-fork)");
+    if (library != argv[1]) strcat(profile, "(allow file-read* file-map-executable (literal (param \"LIBRARY\")))");
     size_t pos = strlen(profile);
     const int roots = first;
     while (first < argc && argv[first][0] == '/') {
         int i = first - roots;
         if (i >= MAX_ROOTS) return 64;
         snprintf(names[i], sizeof(names[i]), "DEP%d", i);
-        params[8+2*i] = names[i];
-        params[9+2*i] = argv[first++];
+        params[10+2*i] = names[i];
+        params[11+2*i] = argv[first++];
         int n = snprintf(profile+pos, sizeof(profile)-pos,
                          "(allow file-read* (subpath (param \"%s\")))", names[i]);
         if (n < 0 || (size_t)n >= sizeof(profile)-pos) return 64;

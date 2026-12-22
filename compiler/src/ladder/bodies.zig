@@ -357,9 +357,9 @@ fn one(fault: *?Fault, a: A, ts: ty.Types, q: *DB.Worker, d: rust.ids.Def, cache
             fault.* = f;
             return @tagName(f.code);
         },
-        .refused => |x| {
-            try x.recall(q, prior);
-            return x.err;
+        .refused => |no| {
+            try no.recall(q, prior);
+            return no.err;
         },
     };
     if (is_fn) {
