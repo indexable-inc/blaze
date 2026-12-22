@@ -18,8 +18,6 @@ const Word = struct {
     drop: u64 = 0,
     stuck: u64 = 0,
     cell: u64 = 0,
-    /// A pointer that can change it was made, so a move does not empty it.
-    lent: u64 = 0,
     /// Has storage, maybe.
     live: u64 = 0,
 
@@ -167,6 +165,10 @@ fn Check(comptime Q: type) type {
         open: bool,
         condition: ty.Constness,
         kept: []u64 = &.{},
+        /// A pointer that can give the local such a value was made in this block, so a move does not empty it. rustc
+        /// loses this at most edges between blocks, and programs rely on that, so here no edge has it: a value that
+        /// was moved out runs no destructor.
+        lent: [2]IdMap(g.Local, void) = @splat(.empty),
         reporting: bool = false,
         fault: ?Fault = null,
         known: [3]IdMap(ty.Ty, bool) = @splat(.empty),
@@ -313,10 +315,12 @@ fn Check(comptime Q: type) type {
         }
         fn moved(c: *C, op: g.Operand) void {
             if (op != .move or op.move.path.len != 0) return;
-            const w = c.word(op.move.local);
-            const mask = bit(op.move.local);
-            if (w.lent & mask != 0) return;
-            inline for (comptime std.meta.fieldNames(Keeps)) |name| @field(w, name) &= ~mask;
+            const l = op.move.local;
+            const w = c.word(l);
+            inline for (.{ Trait.drop, Trait.stuck }, &c.lent) |trait, *lent| {
+                if (!lent.contains(l)) @field(w, @tagName(trait)) &= ~bit(l);
+            }
+            w.cell &= ~bit(l);
         }
         fn range(c: *C, r: g.Range) void {
             for (c.b.operands[r.start..][0..r.len]) |op| c.moved(op);
@@ -330,7 +334,10 @@ fn Check(comptime Q: type) type {
         fn lend(c: *C, p: g.Place) !void {
             if (!c.direct(p)) return;
             try c.assign(p, null);
-            c.word(p.local).lent |= bit(p.local);
+            const t = try c.place(p);
+            inline for (.{ Trait.drop, Trait.stuck }, &c.lent) |trait, *lent| {
+                if (try c.byType(trait, t)) try lent.put(c.a, p.local, {});
+            }
         }
         fn borrow(c: *C, p: g.Place, changes: bool, origin: @FieldType(Fault, "origin")) !void {
             if (c.constant and c.reporting and c.fault == null and c.direct(p) and c.kept[@backingInt(p.local) / 64] & bit(p.local) != 0) {
@@ -342,6 +349,7 @@ fn Check(comptime Q: type) type {
         }
 
         fn block(c: *C, id: g.Block) !void {
+            for (&c.lent) |*lent| if (lent.count() != 0) lent.clearRetainingCapacity();
             const at = &c.b.blocks[@backingInt(id)];
             const r = at.statements;
             for (c.b.statements[r.start..][0..r.len], c.b.statement_origins[r.start..][0..r.len]) |st, origin| switch (st) {
@@ -369,6 +377,7 @@ fn Check(comptime Q: type) type {
                 .storage_dead => |l| {
                     const w = c.word(l);
                     inline for (comptime std.meta.fieldNames(Word)) |name| @field(w, name) &= ~bit(l);
+                    for (&c.lent) |*lent| _ = lent.remove(l);
                 },
                 .assume => |op| c.moved(op),
                 .copy_nonoverlapping => |x| {
