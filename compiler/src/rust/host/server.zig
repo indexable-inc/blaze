@@ -1,0 +1,272 @@
+//! One expansion arena. Discard the expansion on any error.
+//! Tags follow with_api! in the pinned bridge/mod.rs, in declaration order.
+const std = @import("std");
+const b = @import("bridge.zig");
+const S = []const u8;
+const Trees = std.ArrayList(b.Tree);
+const Map = std.StringHashMapUnmanaged;
+const Op = enum(u8) {
+    track_env_var,
+    track_path,
+    literal_from_str,
+    emit_diagnostic,
+    ts_drop,
+    ts_clone,
+    ts_is_empty,
+    ts_expand_expr,
+    ts_from_str,
+    ts_to_string,
+    ts_from_token_tree,
+    ts_concat_trees,
+    ts_concat_streams,
+    ts_into_trees,
+    span_debug,
+    span_parent,
+    span_source,
+    span_byte_range,
+    span_start,
+    span_end,
+    span_line,
+    span_column,
+    span_file,
+    span_local_file,
+    span_join,
+    span_subspan,
+    span_resolved_at,
+    span_source_text,
+    span_save_span,
+    span_recover_proc_macro_span,
+    symbol_normalize_and_validate_ident,
+};
+
+pub const Location = struct {
+    file: S,
+    local: ?S,
+    start: u64,
+    end: u64,
+    line: u64,
+    column: u64,
+    parent: ?b.Span,
+    source: b.Span,
+    text: ?S,
+};
+
+pub const Server = struct {
+    a: std.mem.Allocator,
+    spans: []const Location,
+    env: Map(?S) = .empty,
+    paths: Map(void) = .empty,
+    tracked_env: Map(void) = .empty,
+    tracked_paths: Map(void) = .empty,
+    refused: S = "",
+    // A consumed handle stays dead. Nested groups keep the underlying
+    // stream index and get fresh handles whenever exposed to the client.
+    handles: std.ArrayList(?u32) = .empty,
+    streams: std.ArrayList(Trees) = .empty,
+    shared: std.ArrayList(bool) = .empty,
+    remaining: usize = 2_000_000,
+
+    fn charge(s: *Server, n: usize) !void {
+        s.remaining = std.math.sub(usize, s.remaining, n) catch return error.MacroTokenBudgetExceeded;
+    }
+
+    fn expose(s: *Server, index: u32) !b.Stream {
+        if (s.handles.items.len >= std.math.maxInt(u32)) return error.TooManyBridgeHandles;
+        try s.handles.append(s.a, index);
+        return @fromBackingInt(@as(u32, @intCast(s.handles.items.len)));
+    }
+
+    fn store(s: *Server, trees: Trees) !b.Stream {
+        const index = std.math.cast(u32, s.streams.items.len) orelse return error.TooManyBridgeStreams;
+        try s.streams.append(s.a, trees);
+        try s.shared.append(s.a, false);
+        return s.expose(index);
+    }
+
+    fn resolve(s: *Server, id: b.Stream, consume: bool) !u32 {
+        const n = @backingInt(id);
+        if (n == 0 or n > s.handles.items.len) return error.UnknownBridgeStream;
+        const ptr = &s.handles.items[n - 1];
+        const index = ptr.* orelse return error.ConsumedBridgeStream;
+        if (consume) ptr.* = null;
+        return index;
+    }
+
+    fn location(s: *Server, span: b.Span) !Location {
+        const n = @backingInt(span);
+        if (n == 0 or n > s.spans.len) return error.UnknownBridgeSpan;
+        return s.spans[n - 1];
+    }
+
+    fn importTree(s: *Server, tree: b.Tree) !b.Tree {
+        var value = tree;
+        switch (value) {
+            .group => |*g| {
+                _ = try s.location(g.open);
+                _ = try s.location(g.close);
+                _ = try s.location(g.entire);
+                if (g.stream) |id| {
+                    const index = try s.resolve(id, true);
+                    s.shared.items[index] = true;
+                    g.stream = @fromBackingInt(index);
+                }
+            },
+            .punct => |p| _ = try s.location(p.span),
+            .ident => |*i| {
+                _ = try s.location(i.span);
+                i.symbol = try s.a.dupe(u8, i.symbol);
+            },
+            .literal => |*l| {
+                _ = try s.location(l.span);
+                l.symbol = try s.a.dupe(u8, l.symbol);
+                if (l.suffix) |suffix| l.suffix = try s.a.dupe(u8, suffix);
+            },
+        }
+        return value;
+    }
+
+    pub fn input(s: *Server, items: []const b.Tree) !b.Stream {
+        try s.charge(items.len);
+        var list = try Trees.initCapacity(s.a, items.len);
+        for (items) |tree| list.appendAssumeCapacity(try s.importTree(tree));
+        return s.store(list);
+    }
+
+    fn optionalText(w: *b.Writer, value: ?S) !void {
+        try w.flag(value == null);
+        if (value) |text| try w.text(text);
+    }
+
+    pub fn dispatch(s: *Server, request: S, output: []u8) !S {
+        var r = b.Reader{ .rest = request };
+        var w = b.Writer{ .rest = output };
+        const tag = try r.number(u8);
+        if (tag >= std.meta.fieldNames(Op).len) return error.UnknownBridgeMethod;
+        const op: Op = @fromBackingInt(tag);
+        try w.number(u8, 0); // Result::Ok
+        switch (op) {
+            .track_env_var => {
+                const key = try r.text();
+                s.refused = key;
+                const expected = s.env.getEntry(key) orelse return error.UndeclaredMacroEnvironment;
+                const value: ?S = if (try r.flag()) null else try r.text();
+                if ((value == null) != (expected.value_ptr.* == null) or (value != null and !std.mem.eql(u8, value.?, expected.value_ptr.*.?))) return error.MacroEnvironmentMismatch;
+                try s.tracked_env.put(s.a, expected.key_ptr.*, {});
+            },
+            .track_path => {
+                const path = try r.text();
+                s.refused = path;
+                const entry = s.paths.getEntry(path) orelse return error.UndeclaredMacroPath;
+                try s.tracked_paths.put(s.a, entry.key_ptr.*, {});
+            },
+            .ts_drop => _ = try s.resolve(try r.handle(b.Stream), true),
+            .ts_clone, .ts_is_empty, .ts_into_trees => {
+                const index = try s.resolve(try r.handle(b.Stream), op == .ts_into_trees);
+                const trees = s.streams.items[index].items;
+                if (op == .ts_is_empty) {
+                    try w.flag(trees.len == 0);
+                } else if (op == .ts_clone) {
+                    s.shared.items[index] = true;
+                    try w.handle(try s.expose(index));
+                } else {
+                    try w.number(u64, trees.len);
+                    for (trees) |tree| {
+                        var value = tree;
+                        if (value == .group) {
+                            if (value.group.stream) |inner| value.group.stream = try s.expose(@backingInt(inner));
+                        }
+                        try w.tree(value);
+                    }
+                }
+            },
+            .ts_from_token_tree => try w.handle(try s.input(&.{try r.tree()})),
+            .ts_concat_trees, .ts_concat_streams => {
+                var list: Trees = .empty;
+                if (!try r.flag()) {
+                    const index = try s.resolve(try r.handle(b.Stream), true);
+                    if (s.shared.items[index]) {
+                        try s.charge(s.streams.items[index].items.len);
+                        list = try s.streams.items[index].clone(s.a);
+                    } else {
+                        list = s.streams.items[index];
+                        s.streams.items[index] = .empty;
+                    }
+                }
+                const count = try r.number(u64);
+                if (count > r.rest.len / 4) return error.TruncatedBridgeFrame;
+                for (0..@as(usize, @intCast(count))) |_| {
+                    if (op == .ts_concat_trees) {
+                        try s.charge(1);
+                        try list.append(s.a, try s.importTree(try r.tree()));
+                    } else {
+                        const index = try s.resolve(try r.handle(b.Stream), true);
+                        try s.charge(s.streams.items[index].items.len);
+                        try list.appendSlice(s.a, s.streams.items[index].items);
+                    }
+                }
+                try w.handle(try s.store(list));
+            },
+            .span_parent, .span_source, .span_byte_range, .span_line, .span_column, .span_file, .span_local_file, .span_source_text => {
+                const loc = try s.location(try r.handle(b.Span));
+                switch (op) {
+                    .span_parent => {
+                        try w.flag(loc.parent == null);
+                        if (loc.parent) |id| try w.handle(id);
+                    },
+                    .span_source => try w.handle(loc.source),
+                    .span_byte_range => {
+                        try w.number(u64, loc.start);
+                        try w.number(u64, loc.end);
+                    },
+                    .span_line => try w.number(u64, loc.line),
+                    .span_column => try w.number(u64, loc.column),
+                    .span_file => try w.text(loc.file),
+                    .span_local_file => try optionalText(&w, loc.local),
+                    .span_source_text => try optionalText(&w, loc.text),
+                    else => unreachable,
+                }
+            },
+            .literal_from_str, .emit_diagnostic, .ts_expand_expr, .ts_from_str, .ts_to_string, .span_debug, .span_start, .span_end, .span_join, .span_subspan, .span_resolved_at, .span_save_span, .span_recover_proc_macro_span, .symbol_normalize_and_validate_ident => {
+                s.refused = @tagName(op);
+                return error.UnsupportedBridgeMethod;
+            },
+        }
+        if (r.rest.len != 0) return error.TrailingBridgeData;
+        s.refused = "";
+        return output[0 .. output.len - w.rest.len];
+    }
+};
+
+test "rust.host bridge streams consume handles and validate tracked inputs" {
+    const t = std.testing;
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const span: b.Span = @fromBackingInt(1);
+    var s = Server{ .a = arena.allocator(), .spans = &.{.{ .start = 4, .end = 5, .line = 2, .column = 3, .source = span, .parent = null, .file = "input", .local = null, .text = "+" }} };
+    var bytes: [512]u8 = undefined;
+    const one = "\x01\x00\x00\x00";
+    const two = "\x02\x00\x00\x00";
+    const count = one ++ "\x00\x00\x00\x00";
+    const punct = "\x01+\x00" ++ one;
+    try t.expectEqualSlices(u8, "\x00" ++ one, try s.dispatch("\x0a" ++ punct, &bytes));
+    try t.expectEqualSlices(u8, "\x00" ++ two, try s.dispatch("\x05" ++ one, &bytes));
+    _ = try s.dispatch("\x0b\x00" ++ one ++ count ++ punct, &bytes);
+    try t.expectError(error.ConsumedBridgeStream, s.dispatch("\x04" ++ one, &bytes));
+    try t.expectEqualSlices(u8, "\x00" ++ count ++ punct, try s.dispatch("\x0d" ++ two, &bytes));
+    const group = try s.input(&.{.{ .group = .{ .open = span, .close = span, .entire = span, .stream = @fromBackingInt(3), .delimiter = .paren } }});
+    try t.expectEqual(4, @backingInt(group));
+    const frame = try s.dispatch("\x0d\x04\x00\x00\x00", &bytes);
+    var items: [2]b.Tree = undefined;
+    const decoded = try b.decode(frame[1..], &items);
+    try t.expectEqual(5, @backingInt(decoded[0].group.stream.?));
+    try t.expectEqual(2, (try b.decode((try s.dispatch("\x0d\x05\x00\x00\x00", &bytes))[1..], &items)).len);
+    try t.expectEqualSlices(u8, "\x00\x00" ++ count ++ "+", try s.dispatch("\x1b" ++ one, &bytes));
+    try t.expectError(error.UnknownBridgeSpan, s.dispatch("\x1b" ++ two, &bytes));
+    try t.expectError(error.UndeclaredMacroPath, s.dispatch("\x01" ++ count ++ "x", &bytes));
+    try t.expectError(error.UndeclaredMacroEnvironment, s.dispatch("\x00" ++ count ++ "v\x01", &bytes));
+    try s.env.put(s.a, "v", null);
+    try s.paths.put(s.a, "x", {});
+    _ = try s.dispatch("\x00" ++ count ++ "v\x01", &bytes);
+    _ = try s.dispatch("\x01" ++ count ++ "x", &bytes);
+    try t.expect(s.tracked_env.contains("v") and s.tracked_paths.contains("x"));
+}

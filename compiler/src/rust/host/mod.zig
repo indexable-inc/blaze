@@ -131,3 +131,7 @@ test "rust.host supervised fixture" {
     try t.expectError(error.HostMemoryExceeded, runner.run(a, image, src, out, &.{.{ .name = "CASE", .value = "memory" }}));
     try t.expectError(error.HostWallTimeExceeded, runner.run(a, image, src, out, &.{.{ .name = "CASE", .value = "timeout" }}));
 }
+pub const server = @import("server.zig");
+test {
+    _ = server;
+}
