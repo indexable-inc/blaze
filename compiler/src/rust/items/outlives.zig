@@ -49,7 +49,7 @@ pub fn check(q: anytype, d: Def) !?Reason {
                     if (!outlives.is(c.ts, p)) continue;
                     const x = try outlives.instance(c.ts, p, args);
                     if (x.binder) return .{ .state = .gap, .text = "quantified outlives bound" };
-                    const itself = c.ts.tag(x.subject) == .alias and c.ts.get(x.subject).alias.def == decl;
+                    const itself = c.ts.tag(x.subject) == .alias and c.ts.field(x.subject, .alias, .def) == decl;
                     if (try at.holds(if (itself) try q.typeOf(item) else x.subject, x.bound)) |code| return code;
                 }
             }
@@ -224,7 +224,7 @@ fn Checker(comptime Q: type) type {
             for (0..64) |_| {
                 switch (c.q.kind(d)) {
                     .fn_, .assoc_fn => {
-                        const tys = c.ts.items(c.ts.get((try c.q.signature(d)).sig).sig.tys);
+                        const tys = c.ts.items(c.ts.field((try c.q.signature(d)).sig, .sig, .tys));
                         for (tys) |t| _ = try walk.visit(t.term());
                     },
                     .impl => {

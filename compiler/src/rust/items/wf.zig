@@ -409,7 +409,7 @@ fn Checker(comptime Q: type, comptime Body: type) type {
             if (flags.outer != 0 or flags.has_err) return;
             if (goal == c.header) return;
             // The commonest question: an array has a size whatever its length is.
-            if (c.ts.get(goal) == .is_trait and c.ts.get(goal).is_trait.trait == c.q.lang(.sized)) switch (c.ts.get(c.ts.items(c.ts.get(goal).is_trait.args)[0].term())) {
+            if (c.ts.get(goal) == .is_trait and c.ts.field(goal, .is_trait, .trait) == c.q.lang(.sized)) switch (c.ts.get(c.ts.items(c.ts.field(goal, .is_trait, .args))[0].term())) {
                 .prim => |p| if (p != .str) return,
                 .ref, .ptr, .array, .fn_ptr, .arbitrary_int => return,
                 else => {},

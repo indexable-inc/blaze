@@ -181,6 +181,8 @@ fn run(comptime what: enum { body, flow, coherence }, in: In, source: []const u8
     const out = try rust.body.checkCached(a, ts, &q, &body, in.edition, &answers);
     // An answer that another body left in the cache owes what it owed there.
     if (what == .flow) try std.testing.expectEqualDeep(out.outlives, (try rust.body.checkCached(a, ts, &q, &body, in.edition, &answers)).outlives);
+    // Each definition of a closure has its answer in the body.
+    if (out.faults.len == 0) for (db.definitions) |d| if (d.crate == @backingInt(home.options.id) and q.kind(d) == .closure) try q.answer(d);
     const accepted = out.faults.len == 0 and what == .flow and blk: {
         const tys = ts.items(ts.get((try q.signature(body.owner)).sig).sig.tys);
         const output = try rust.types.fold.erase(ts, tys[tys.len - 1].term());
@@ -2150,6 +2152,29 @@ test "rust.body a goal about a closure waits for the variables of its signature"
     // Each goal is tried once or twice. Their number still grows faster than the program: a call around a nest
     // asks about all of it for a new variable.
     try t.expect(count[1] < 3 * count[0] and count[2] < 3 * count[1]);
+}
+
+// The type of each adapter is whole here, and only the signatures of the closures are the body's own. Each call asked
+// about the whole chain before it again.
+test "rust.body a chain of adapters asks about each one a fixed number of times" {
+    const decl =
+        \\ #[lang="sized"] trait Sized{} #[lang="copy"] trait Copy{} impl Copy for u8{}
+        \\ #[lang="fn_once"] #[rustc_paren_sugar] trait FnOnce<A>{#[lang="fn_once_output"] type Output;} #[lang="fn_mut"] #[rustc_paren_sugar] trait FnMut<A>:FnOnce<A>{}
+        \\ trait Iter{type Item; fn map<B,F>(self,f:F)->Map<Self,F> where Self:Sized,F:FnMut(Self::Item)->B{loop{}} fn count(self)->u8 where Self:Sized{loop{}}}
+        \\ struct Map<P,F>(P,F); struct Few; impl Iter for Few{type Item=u8;} impl<B,P:Iter,F:FnMut(P::Item)->B> Iter for Map<P,F>{type Item=B;}
+    ;
+    const t = std.testing;
+    var count: [3]usize = undefined;
+    for ([_]usize{ 8, 16, 32 }, &count) |depth, *n| {
+        var src: std.ArrayList(u8) = .empty;
+        defer src.deinit(t.allocator);
+        try src.appendSlice(t.allocator, "fn f()->u8{Few");
+        for (0..depth) |_| try src.appendSlice(t.allocator, ".map(|x| x)");
+        try src.appendSlice(t.allocator, ".count()}" ++ decl);
+        n.* = (try tries(src.items)).proofs;
+    }
+    errdefer std.debug.print("proofs {any}\n", .{count});
+    try t.expect(count[2] - count[1] < 5 * (count[1] - count[0]) / 2);
 }
 
 test "rust.body a function's signature names its own associated types, an object has impls, and a deref waits for what a goal says" {

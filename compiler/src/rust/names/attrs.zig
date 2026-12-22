@@ -50,6 +50,7 @@ pub const Asked = enum {
     rustc_reallocator,
     rustc_std_internal_symbol,
     should_panic,
+    target_feature,
     @"test",
     thread_local,
     track_caller,

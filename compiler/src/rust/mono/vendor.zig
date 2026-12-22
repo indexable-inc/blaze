@@ -6,6 +6,7 @@ const ty = @import("../types/ty.zig");
 const code = @import("../code/lower.zig");
 const assembly = @import("assembly.zig");
 const asmr = @import("../../codegen/assembler.zig");
+const data = @import("../items/data.zig");
 const maker = @import("../../codegen/inline_asm.zig");
 const vendor = @import("../../codegen/vendor.zig");
 const Rewrite = @import("intrinsics.zig").Rewrite;
@@ -48,7 +49,13 @@ pub fn call(queue: anytype, r: *Rewrite, index: usize, depth: u32) !void {
             try slots.append(a, try assembly.slot(queue, t, @intCast(i)));
         }
     };
-    const made = row.call(a, shapes, results.items) catch |err| switch (err) {
+    // Only the function around the call says which processor it is for.
+    const vex = if (row.older()) |feature| blk: {
+        if (data.targetFeature(queue.q, r.owner, feature)) break :blk true;
+        if (!data.targetFeature(queue.q, r.owner, "avx512vl")) return refuse(queue, link, " without a processor that has it");
+        break :blk false;
+    } else false;
+    const made = row.call(a, shapes, results.items, vex) catch |err| switch (err) {
         error.OutOfMemory => return err,
         error.InvalidVendorIntrinsic => return refuse(queue, link, " with these types"),
     };

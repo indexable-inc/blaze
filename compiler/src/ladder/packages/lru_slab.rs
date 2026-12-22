@@ -1,0 +1,2 @@
+//! lru-slab = "=0.1.3"
+fn main() { let mut s = lru_slab::LruSlab::with_capacity(4); let k: Vec<u32> = (0..6).map(|i| s.insert(i * 10)).collect(); println!("{k:?} {:?}", s.lru()); s.get_mut(k[0]); println!("{:?} {:?}", s.lru(), s.remove(k[1])); println!("{:?} {}", s.iter().collect::<Vec<_>>().len(), s.insert(99)); while let Some(i) = s.lru() { print!("{} ", s.remove(i)); } println!("{}", s.is_empty()); }

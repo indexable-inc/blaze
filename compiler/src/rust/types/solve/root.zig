@@ -142,12 +142,24 @@ pub const Sources = struct {
     variance: [512]Ref,
     reach: [512]Ref,
     orders: [256]Ref,
+    picks: [1024]Ref,
+
+    // An answer that is taken from a table without its sources is a read that no later check knows of.
+    comptime {
+        for (@typeInfo(Cache).@"struct".field_names, @typeInfo(Cache).@"struct".field_types) |name, T| {
+            const table = switch (T) {
+                Variance, Orders => T,
+                else => if (@typeInfo(T) == .array) T else continue,
+            };
+            if (!@hasField(Sources, name)) @compileError("the table '" ++ name ++ "' of Cache, a " ++ @typeName(table) ++ ", needs a field of that name in Sources, and met() and made()");
+        }
+    }
 
     pub fn create(a: std.mem.Allocator, size: enum { small, wide }) error{OutOfMemory}!*Sources {
         const s = try a.create(Sources);
         s.slots = try a.alloc(Ref, if (size == .wide) 1 << Wide.slot_bits else @typeInfo(@FieldType(Cache, "slots")).array.len);
         s.forms = try a.alloc(Ref, if (size == .wide) 1 << Wide.form_bits else @typeInfo(@FieldType(Cache, "forms")).array.len);
-        inline for (.{ s.slots, s.forms, &s.variance, &s.reach, &s.orders }) |list| @memset(list, .faulty);
+        inline for (.{ s.slots, s.forms, &s.variance, &s.reach, &s.orders, &s.picks }) |list| @memset(list, .faulty);
         return s;
     }
 };
@@ -197,9 +209,9 @@ pub const Cache = struct {
     fn slot(c: *Cache, k: u64) *std.atomic.Value(u64) {
         return if (c.wide) |w| &w.slots[c.slotAt(k)] else &c.slots[c.slotAt(k)];
     }
-    fn pick(c: *Cache, k: u128) *Pick {
+    fn pickAt(k: u128) usize {
         const h = (@as(u64, @truncate(k)) ^ @as(u64, @truncate(k >> 64))) *% 0x9e3779b97f4a7c15;
-        return &c.picks[h >> 54];
+        return h >> 54;
     }
     fn form(c: *Cache, k: u64) *Normal {
         return if (c.wide) |w| &w.forms[c.formAt(k)] else &c.forms[c.formAt(k)];
@@ -517,10 +529,12 @@ pub fn Solver(comptime Q: type) type {
                 break :blk try c.visit(g);
             } else g;
             // A placeholder belongs to a binder that ends with the trial.
-            const shared = !global and again != null and !s.ts.flags(g).has_placeholder;
+            const open = again != null and !s.ts.flags(g).has_placeholder;
+            const shared = open and !global;
             // An adapter with a closure asks for the parser inside it once per condition. A trial that is undone
             // forgets `answers`, and without these the work doubles with every adapter.
-            const own = shared and s.table.loops.items.items.len == 0;
+            // One about a closure of this body needs them even without a variable: no search after this one has its answer.
+            const own = open and s.table.loops.items.items.len == 0 and (!global or s.table.closures.count() + s.table.coroutines.count() != 0);
             const view: infer.View = .{ .env = if (s.env.isLocal()) null else s.env, .cache = s.cache };
             const own_key = if (own) try s.ownForm(g, g) else g;
             if (shared) if (s.table.form(key, view)) |status| return switch (status) {
@@ -560,8 +574,8 @@ pub fn Solver(comptime Q: type) type {
             // From here up, a cycle back to a goal proves it.
             var proves = s.depth;
             var i = s.depth;
-            var open = s.stack;
-            while (open) |above| : (open = above.above) {
+            var next = s.stack;
+            while (next) |above| : (next = above.above) {
                 i -= 1;
                 all = all and above.cycle != .fails;
                 if (all) proves = i;
@@ -789,7 +803,7 @@ pub fn Solver(comptime Q: type) type {
         }
         /// Gives `g`, whose answer has the key `k`, the value that `found` has.
         fn same(s: *Self, k: Term, found: Term, g: Term) !bool {
-            return k == g or try eq(s.table, s.ts.get(found).is_projection.term.term(), s.ts.get(g).is_projection.term.term());
+            return k == g or try eq(s.table, s.ts.field(found, .is_projection, .term).term(), s.ts.field(g, .is_projection, .term).term());
         }
         pub fn ignored(s: *Self, g: Term) !void {
             s.regional = true;
@@ -941,7 +955,7 @@ pub fn Solver(comptime Q: type) type {
                     return (try builtin.evaluate(s, g)) orelse ambiguous;
                 }
                 // A bound such as `T: Sized` must not choose T for the variable.
-                if (ts.get(t).infer.kind == .general) return ambiguous;
+                if (ts.field(t, .infer, .kind) == .general) return ambiguous;
             }
             // `<?S as Tr>::X: Sn` waits for S, which a bound on `<T as Tr>::X` must not choose either.
             var of = t;
@@ -949,14 +963,14 @@ pub fn Solver(comptime Q: type) type {
                 const alias = ts.get(of).alias;
                 if (alias.kind != .projection) break;
                 of = s.table.shallow(ts.items(alias.args)[0].term());
-                if (ts.tag(of) == .infer and ts.get(of).infer.kind == .general) return ambiguous;
+                if (ts.tag(of) == .infer and ts.field(of, .infer, .kind) == .general) return ambiguous;
             }
             if (comptime witness.known(Q)) if (s.trace) |trace| if (kind == .is_projection or kind.is_trait.polarity == .positive) {
                 const tr = if (kind == .is_trait) kind.is_trait.trait else s.q.parent(kind.is_projection.def) orelse return error.MissingProjectionParent;
                 const mark = trace.found.items.len;
                 if (try trace.replace(s, tr, t)) |via| {
                     switch (kind) {
-                        inline .is_trait, .is_projection => |*p| p.args = try witness.wrap(ts, args, t, ts.get(via).via.witness),
+                        inline .is_trait, .is_projection => |*p| p.args = try witness.wrap(ts, args, t, ts.field(via, .via, .witness)),
                         else => unreachable,
                     }
                     const r = try s.rewrite(try ts.make(kind));
@@ -1027,7 +1041,7 @@ pub fn Solver(comptime Q: type) type {
                 s.uniform = true;
                 return answer;
             }
-            if (comptime witness.known(Q)) if (ts.tag(t) == .via) switch (try witness.source(s.q, s.table.a, tr, ts.get(t).via.witness)) {
+            if (comptime witness.known(Q)) if (ts.tag(t) == .via) switch (try witness.source(s.q, s.table.a, tr, ts.field(t, .via, .witness))) {
                 .refused => return no(g),
                 .fixed => {
                     if (!try witness.agreesAll(s, tr, trait_args)) return no(g);
@@ -1324,10 +1338,14 @@ pub fn Solver(comptime Q: type) type {
         pub fn selection(s: *Self, tr: Def, args: Term, debts: enum { kept, ignored }) anyerror!?Instance {
             const shared = !args.isLocal() and !s.env.isLocal() and s.trace == null;
             const key = @as(u128, @as(u32, @bitCast(tr))) << 64 | @as(u64, @backingInt(s.env)) << 32 | @backingInt(args);
-            if (shared) if (s.cache.pick(key).get(key)) |hit| if (!hit.owes or debts == .ignored) {
+            const at = Cache.pickAt(key);
+            if (shared) if (s.cache.picks[at].get(key)) |hit| if (!hit.owes or debts == .ignored) {
+                s.cache.met(s.q, .picks, at);
                 s.regional = s.regional or hit.ignores;
                 return hit.inst;
             };
+            const making: Making = .start(s.q, s.cache);
+            defer making.end();
             const outside = s.regional;
             s.regional = false;
             defer s.regional = s.regional or outside;
@@ -1335,8 +1353,10 @@ pub fn Solver(comptime Q: type) type {
             const cycles = s.cycles;
             const owed = s.table.owed.items.len;
             const inst = try s.selected(tr, args);
-            if (shared and reads == s.closure_reads and cycles == s.cycles and (inst == null or !inst.?.args.isLocal()))
-                s.cache.pick(key).put(key, .{ .inst = inst, .ignores = s.regional, .owes = s.table.owed.items.len != owed });
+            if (shared and reads == s.closure_reads and cycles == s.cycles and (inst == null or !inst.?.args.isLocal())) {
+                s.cache.picks[at].put(key, .{ .inst = inst, .ignores = s.regional, .owes = s.table.owed.items.len != owed });
+                s.cache.made(s.q, .picks, at);
+            }
             return inst;
         }
         fn selected(s: *Self, tr: Def, args: Term) anyerror!?Instance {
@@ -1632,13 +1652,13 @@ pub fn Solver(comptime Q: type) type {
                 // What the object lists comes first, below. Besides, `impl AsRef<A> for dyn Tr` is an impl like any.
                 .dynamic => if (s.q.langOf(tr) != null) return null,
                 // Only an impl for all types fits one, and its own bounds come first, below.
-                .alias => if (ts.get(self).alias.kind != .opaque_ or s.q.langOf(tr) != null and s.q.langOf(tr) != .unsize) return null,
+                .alias => if (ts.field(self, .alias, .kind) != .opaque_ or s.q.langOf(tr) != null and s.q.langOf(tr) != .unsize) return null,
                 .adt => {},
                 // `n + x` with `x: u32` fits one impl, so a literal's `n` is that u32 and not
                 // the default. The language's own impls for `uN` take `uN` alone. `&0 as &dyn Tr` asks
                 // for `Tr`, which one integer type may have.
                 .infer => {
-                    if (ts.get(self).infer.kind == .general) return null;
+                    if (ts.field(self, .infer, .kind) == .general) return null;
                     if (s.q.langOf(tr)) |lang| if (lang != .unsize and (items.len < 2 or ts.flags(items[1].term()).has_infer or ts.tag(items[1].term()) == .arbitrary_int)) return null;
                 },
                 // The language supplies impls that the index does not list.
@@ -1684,7 +1704,7 @@ pub fn Solver(comptime Q: type) type {
             var it = s.q.implsOf(tr, query.SelfKey.of(ts, self));
             var receiver = false;
             if (comptime witness.known(Q)) if (ts.tag(self) == .via) {
-                const w = ts.get(self).via.witness;
+                const w = ts.field(self, .via, .witness);
                 switch (try witness.source(s.q, s.table.a, tr, w)) {
                     .refused, .fixed => return null,
                     .witness => it = s.q.witnessImpls(s.q.parent(w) orelse .none, s.q.name(w)),
@@ -1822,7 +1842,7 @@ pub fn Solver(comptime Q: type) type {
             const self = s.ts.items(args)[0].term();
             var named: ?Def = null;
             if (comptime witness.known(Q)) if (s.ts.tag(self) == .via) {
-                const w = s.ts.get(self).via.witness;
+                const w = s.ts.field(self, .via, .witness);
                 switch (try witness.source(s.q, s.table.a, tr, w)) {
                     .refused => return no(try s.traitGoal(tr, args)),
                     .fixed => {
@@ -1837,7 +1857,7 @@ pub fn Solver(comptime Q: type) type {
             // self type. Inference variables still need the unrestricted iterator.
             var it = if (comptime @hasField(@TypeOf(s.q.*), "db")) switch (s.ts.tag(self)) {
                 .param, .placeholder, .alias => s.q.blanketImpls(tr),
-                .via => switch (s.ts.tag(s.ts.get(self).via.ty)) {
+                .via => switch (s.ts.tag(s.ts.field(self, .via, .ty))) {
                     // What T gets from a bound may be a blanket impl.
                     .param, .placeholder, .alias => s.q.blanketImpls(tr),
                     else => s.q.implsOf(tr, query.SelfKey.of(s.ts, self)),
@@ -1960,7 +1980,7 @@ pub fn Solver(comptime Q: type) type {
             var pattern = imp.trait.?.args;
             if (comptime witness.known(Q)) {
                 const self = s.ts.items(args)[0].term();
-                if (s.ts.tag(self) == .via and witness.direct(s.q, id, imp)) pattern = try witness.wrap(s.ts, pattern, imp.self, s.ts.get(self).via.witness);
+                if (s.ts.tag(self) == .via and witness.direct(s.q, id, imp)) pattern = try witness.wrap(s.ts, pattern, imp.self, s.ts.field(self, .via, .witness));
             }
             const gen = try s.q.generics(id);
             const n = gen.count();

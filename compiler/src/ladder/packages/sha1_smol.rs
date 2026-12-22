@@ -1,0 +1,2 @@
+//! sha1_smol = "=1.0.1"
+fn main() { let d: Vec<u8> = (0..300u32).map(|i| (i * 7) as u8).collect(); for n in [0, 1, 55, 56, 63, 64, 65, 300] { println!("{n} {}", sha1_smol::Sha1::from(&d[..n]).digest()); } let mut s = sha1_smol::Sha1::new(); for c in d.chunks(17) { s.update(c); } println!("{:?} {}", s.digest().bytes(), s.digest()); println!("{:?}", "a9993e364706816aba3e25717850c26c9cd0d89d".parse::<sha1_smol::Digest>().unwrap()); println!("{}", "xyz".parse::<sha1_smol::Digest>().is_err()); }

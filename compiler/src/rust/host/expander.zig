@@ -505,7 +505,7 @@ const Run = struct {
         var reads: []const S = &.{};
         if (r.caller.output) |o| reads = try a.dupe(S, &.{o.out_dir});
         const packet = try batch.encode(a, requests, g.source, if (r.caller.output) |o| o.out_dir else null, reads, seen);
-        var runner: host.Runner = .{ .io = m.io, .worker = m.worker, .reads = reads, .program = .{ .library = m.library } };
+        var runner: host.Runner = .{ .io = m.io, .worker = m.worker, .limits = .macros, .reads = reads, .program = .{ .library = m.library } };
         defer detail.* = runner.diagnostic;
         const ran = try runner.expand(a, works[0].home.program, g.source, out, try r.within(seen, works[0].wide, out), packet);
         if (m.twin) |twin| if (try twin.program(twin.context, a, works[0].home.id)) |second| {
@@ -585,18 +585,22 @@ const Run = struct {
 
     fn tokens(r: *Run, w: *const Work, e: batch.Expansion) !Tokens {
         const site = w.origins[@backingInt(call_site) - 1];
-        var out = try expansion.tokens(r.c.a, r.c.symbols, e.frame, try expansion.allOrigins(r.a, w.origins, e.derived), site);
-        const from = out.origin.loose;
-        for (from, out.tags) |o, tag| {
+        // The longest answer that the frame allows is twice as long as the usual one.
+        const top = r.c.scratch.mark();
+        defer r.c.scratch.rewind(top);
+        const read = try expansion.tokens(r.c.scratch.allocator(), r.c.symbols, e.frame, try expansion.allOrigins(r.a, w.origins, e.derived), site);
+        const from = read.origin.loose;
+        for (from, read.tags) |o, tag| {
             if (o.context == unnamed and (tt.ident(tag) or tag == .lifetime)) return error.UnsupportedDefinitionSite;
         }
-        const origins = try r.c.a.dupe(Tokens.Origin, from);
+        // `Crate.source` copies them again, so they go with the crate's tables.
+        const a = r.c.work;
+        const origins = try a.dupe(Tokens.Origin, from);
         // Hygiene says nothing about punctuation and literals.
         for (origins) |*o| if (o.context == unnamed) {
             o.context = site.context;
         };
-        out.origin = .{ .loose = origins };
-        return out;
+        return .{ .tags = try a.dupe(std.meta.Child(@TypeOf(read.tags)), read.tags), .text = .{ .all = try a.dupe(ids.Symbol, read.text.all) }, .origin = .{ .loose = origins }, .edition = read.edition };
     }
 
     /// The way to the call through the calls that wrote it, so that an edit in another file leaves it as it is.

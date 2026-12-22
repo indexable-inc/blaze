@@ -38,7 +38,7 @@ fn sizeOf(letter: u8) ?u8 {
     };
 }
 
-pub fn instruction(o: *asmr.Output, name: []const u8, text: []const u8) Error!void {
+pub fn instruction(o: *asmr.Output, name: []const u8, text: []const u8, prefixed: evex.Extra) Error!void {
     if (text.len == 0) {
         // Intel's names of these are no names here, or name something else.
         for (alone) |r| if (eql(u8, name, r[1]) and !eql(u8, name, "leave")) return error.UnknownInstruction;
@@ -59,7 +59,7 @@ pub fn instruction(o: *asmr.Output, name: []const u8, text: []const u8) Error!vo
 
     var list: [6]Operand = undefined;
     var count: usize = 0;
-    var extra: evex.Extra = .{};
+    var extra = prefixed;
     var i = lows.len;
     while (i > 0) {
         i -= 1;
