@@ -421,7 +421,7 @@ test "rust.names forward nonterminals and desugar documentation before matching"
     const emit = try tt.lex(a, symbols, "$($x)*", .rust2021);
     for ([_][]const u8{ "/// xyz\npub fn f() {} u8 i8", "#[allow(dead_code)] fn g() {}", "fn h() {}" }) |source| {
         const raw = try tt.lex(a, symbols, source, .rust2021);
-        const input = try tt.macroInput(a, raw, 0, @intCast(raw.tokens.tags.len - 1));
+        const input = try tt.macroInput(a, raw, 0, @intCast(raw.tokens.tags.len - 1), .raw);
         const first = (try matcher.match(a, input.view, input.start, input.end, parse)).?;
         const nested = try run(a, a, forward, 0, @intCast(forward.tokens.tags.len - 1), input.view, first, @fromBackingInt(1));
         const view = try tt.index(a, symbols, nested, @fromBackingInt(1));

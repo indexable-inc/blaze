@@ -46,6 +46,90 @@ test "rust.items a Copy impl needs every field to be Copy" {
     }) |case| try expectItems(.rust2024, defs ++ case[0], case[1]);
 }
 
+test "rust.items a declared value beside a variant with fields needs a named tag type" {
+    inline for (.{
+        .{ "enum E{A=1,B(u8)}", "E0732" },
+        .{ "enum E{A=1,B()}", "E0732" },
+        .{ "enum E{A()=1}", "E0732" },
+        .{ "enum E{A=1,B{}}", "E0732" },
+        .{ "#[repr(C)] enum E{A=1,B(u8)}", "E0732" },
+        .{ "#[repr(u8)] enum E{A=1,B(u8)=4}", null },
+        .{ "#[repr(C,u8)] enum E{A=1,B(u8)}", null },
+        .{ "enum E{A=1,B}", null },
+        .{ "enum E{A,B(u8)}", null },
+    }) |case| try expectItems(.rust2024, lang ++ case[0], case[1]);
+}
+
+test "rust.items an associated type through a higher-ranked bound" {
+    const defs = lang ++ "trait P<'a>:Q{type X;} trait Q{type Y;} trait S:for<'a> P<'a>{type Z;} trait V<A>{type W;} trait H{type I:for<'a> P<'a>;} ";
+    inline for (.{
+        .{ "fn f<T:for<'a> P<'a>>(x:&T::X){}", "E0212" },
+        .{ "fn f<T>(x:&T::X)where for<'a> T:P<'a>{}", "E0212" },
+        .{ "fn f<T:S>(x:&T::X){}", "E0212" },
+        .{ "fn f<T:H>(x:&<T::I as S>::Z)where T::I:S{}", null },
+        .{ "fn f<T:H>(x:&<T::I as P<'static>>::X){}", null },
+        .{ "fn f<T:S>(x:&T::Y,y:&T::Z){}", null },
+        .{ "fn f<T:for<'a> P<'a>>(x:&T::Y){}", null },
+        .{ "trait R:V<u8>+for<'a> V<&'a u8>{} fn f<T:R>(x:&T::W){}", "E0221" },
+        .{ "fn f<T:for<'a> P<'a>>(x:&T)where T::X:Copy{}", "E0212" },
+        // A supertrait's arguments name an item of another supertrait.
+        .{ "trait M:Q+for<'a> V<&'a Self::Y>{fn m(x:&Self::Y,y:&Self::W);}", "E0212" },
+        .{ "trait M:Q+for<'a> V<&'a Self::Y>{fn m(x:&Self::Y);}", null },
+        .{ "trait M:Q+V<Self::Y>{fn m(x:&Self::Y,y:&Self::W);} fn f<T:M>(x:&T::W){}", null },
+        // The trait that declares the item is met again above a bound.
+        .{ "trait M{type U;fn m(x:&Self::U)where Self:N;} trait N:M{}", null },
+        // A bound on the item of a supertrait is not a supertrait.
+        .{ "trait G{type U;} trait I:Q<Y:G>{type U;type L:I<U=Self::U>;} fn f<T:I>(x:&T::U){}", null },
+        .{ "trait G{type U;} trait I:Q<Y:G>{} fn f<T:I>(x:&T::U){}", "E0220" },
+        // Hundreds of supertraits, of which one path leads to the item.
+        .{ "trait B0<A>{} trait B1<A>:B0<A>+B0<(A,)>+B0<[A;0]>+B0<&'static A>{} trait B2<A>:B1<A>+B1<(A,)>+B1<[A;0]>+B1<&'static A>{} trait B3<A>:B2<A>+B2<(A,)>+B2<[A;0]>+B2<&'static A>{} trait B4<A>:B3<A>+B3<(A,)>+B3<[A;0]>+B3<&'static A>{} trait B5<A>:B4<A>+B4<(A,)>+B4<[A;0]>+B4<&'static A>+Q{} fn f<T:B5<u8>>(x:&T::Y){}", null },
+        .{ "trait M where Self:Q,Self:V<Self::Y>{fn m(x:&Self::Y,y:&Self::W);}", null },
+    }) |case| try expectItems(.rust2024, defs ++ case[0], case[1]);
+    // A constraint on the trait that declares the item is read to find it, a bound on it is not.
+    const above = defs ++ "trait D{type A;type B;} trait DD:D{} ";
+    inline for (.{
+        "trait T:Q<Y=Self::Y>{}",
+        "trait T:DD<A=Self::B>{}",
+        "trait T where Self:D<A=Self::B>{}",
+        "trait T:D<A=Self::Y>+Q<Y=Self::A>{}",
+        "fn f<T:D<A=T::B>>(){}",
+    }) |case| try t.expectError(error.Cycle, source.itemsIn(.rust2024, above ++ case));
+    inline for (.{
+        "trait T:D<A=u8>+Q<Y=Self::A>{}",
+        "trait T:D<A=Self::Y>+Q{}",
+        "trait T:D<A=<Self as D>::B>{}",
+        "trait T:Q<Y=Self::Z>{type Z;}",
+        "trait T:Q<Y:V<Self::Y>>{}",
+        "trait T{type Z:Q<Y=Self::Z>;}",
+    }) |case| try expectItems(.rust2024, above ++ case, null);
+    // A constraint through the supertrait's binder holds for each of its lifetimes.
+    const pair = "trait K<'b>:for<'a> O<'a,'b>{} trait O<'a,'b>{type J;} " ++ defs;
+    inline for (.{
+        .{ "fn f<T:S<X=u8>>(x:<T as P<'static>>::X)->u8{x}", null },
+        .{ "fn f<T:S<X=u8>>(x:<T as P<'static>>::X)->u16{x}", .mismatched_types },
+        .{ "fn f<T:for<'b> K<'b,J=u8>>(x:<T as O<'static,'static>>::J)->u8{x}", null },
+        .{ "fn f<T:S<X:Copy>>(){c::<<T as P<'static>>::X>()} fn c<A:Copy>(){}", null },
+        .{ "fn f<T:S>(){c::<<T as P<'static>>::X>()} fn c<A:Copy>(){}", .unsatisfied_bound },
+        .{ "fn f(x:&dyn S<X=u8,Z=u8>){}", null },
+    }) |case| try t.expectEqual(@as(?@import("../../body/typed.zig").Code, case[1]), try source.checkIn(.rust2024, case[0] ++ pair));
+    // A body infers the lifetime.
+    try t.expectEqual(null, try source.checkIn(.rust2024, "fn some<A>()->*const A{loop{}} fn f<T:for<'a> P<'a>>(x:&T){let y=some::<T::X>();let z:*const T::X=some();}" ++ defs));
+}
+
+test "rust.items an object is its trait where what it lists meets the bounds of the items" {
+    const defs = lang ++ " trait Super{type Y:Copy;} trait X:Super{} trait Is{type T;} impl<U> Is for U{type T=U;} trait O{type U:Is<T=Self::V>;type V;} trait L{type W:?Sized;} struct N; fn x<A:X+?Sized>(){} fn s<A:Super+?Sized>(){} fn o<A:O+?Sized>(){} fn l<A:L+?Sized>(){}";
+    inline for (.{
+        .{ "fn f(){x::<dyn X<Y=u8>>();s::<dyn X<Y=u8>>()}", null },
+        .{ "fn f(){x::<dyn X<Y=N>>()}", .unsatisfied_bound },
+        .{ "fn f(){s::<dyn X<Y=N>>()}", .unsatisfied_bound },
+        .{ "fn f<B:Copy>(){s::<dyn Super<Y=B>>()}", null },
+        .{ "fn f<B>(){s::<dyn Super<Y=B>>()}", .unsatisfied_bound },
+        .{ "fn f<B>()where dyn Super<Y=B>:Super{s::<dyn Super<Y=B>>()}", null },
+        .{ "fn f(){o::<dyn O<U=u8,V=u8>>();l::<dyn L<W=str>>()}", null },
+        .{ "fn f(){o::<dyn O<U=u8,V=N>>()}", .unsatisfied_bound },
+    }) |case| try t.expectEqual(@as(?@import("../../body/typed.zig").Code, case[1]), try source.checkIn(.rust2024, case[0] ++ defs));
+}
+
 test "rust.items elided lifetimes inside an object and behind a wrapped self" {
     const defs = lang ++ "trait I{type X;} struct Pin<P>(P); #[lang=\"fn_once\"] #[rustc_paren_sugar] trait O<A>{#[lang=\"fn_once_output\"] type Output;} struct S; ";
     inline for (.{
@@ -89,6 +173,8 @@ test "rust.items a _ in a body's type is a variable and in a declaration is refu
         try t.expectEqual(case[1], try source.check(text));
     }
     try expectItems(.rust2024, defs ++ "fn f(x:W<_>){}", "E0121");
+    // A closure takes what its annotation leaves out from the body around it.
+    inline for (.{ "fn f(){let c=||->W<_>{W(1u8)};}", "fn f(){let c=|x:W<_>|->u8{x.0};}" }) |text| try expectItems(.rust2024, defs ++ text, null);
 }
 
 test "rust.items a const fn belongs in an inherent impl, not in a trait or its impl" {

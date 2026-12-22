@@ -13,6 +13,9 @@ const floats = @import("floats.zig");
 const values = @import("values.zig");
 pub const Pair = struct { lo: V, hi: V };
 
+pub fn constant(b: *Builder, x: u128) !Pair {
+    return .{ .lo = try b.constU64(@truncate(x)), .hi = try b.constU64(@intCast(x >> 64)) };
+}
 pub fn minus(b: *Builder, x: Pair, y: Pair) !Pair {
     const borrow = try b.cmp(.cmp_ult, x.lo, y.lo);
     return .{ .lo = try b.sub(x.lo, y.lo), .hi = try b.sub(try b.sub(x.hi, y.hi), borrow) };
@@ -105,6 +108,7 @@ fn whole(c: *Context, r: graph.Rvalue, t: lower.Integer) !Pair {
     const signed = t.signed;
     switch (r) {
         .use => |x| return c.pair(x),
+        .discriminant => |src| return @import("enums.zig").discriminant(c, src),
         .unary => |x| {
             const v = try c.pair(x.value);
             switch (x.op) {

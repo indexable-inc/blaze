@@ -267,6 +267,8 @@ const Lane = struct {
     fn measure(lane: *Lane, pkg: Package, result: *Result) void {
         _ = lane.scratch.reset(.{ .retain_with_limit = 8 << 20 });
         if (lane.held) |*h| h.release();
+        // What the crate before it had is given back by now.
+        if (lane.budget) |b| b.high.store(b.used(), .monotonic);
         lane.planned(pkg, result) catch |err| {
             if (err == error.MissingRegistrySource and lane.cache.?.last_missing != null) {
                 const keep = lane.keep.allocator();
@@ -355,8 +357,6 @@ const Batch = struct {
         defer slot.end();
         result.slot = slot;
         lane.unless = part.unless[i];
-        const budget = lane.budget.?;
-        budget.high.store(budget.used(), .monotonic);
         lane.measure(self.packages[i], result);
         if (result.failed) |err| if (err == error.Unchanged) {
             var same: ledger.Root = .{ .dir = self.packages[i].root, .age = 1 };
@@ -368,7 +368,7 @@ const Batch = struct {
             result.* = .{ .slot = slot };
             result.whole(lane.keep.allocator(), slot.at(), .gap, "memory") catch |e| return part.fail(e);
         };
-        result.peak = budget.peak();
+        result.peak = lane.budget.?.peak();
         record(lane.keep.allocator(), part, .corpus, self.packages[i], result) catch |err| part.fail(err);
         // The journal has it all.
         result.* = .{};

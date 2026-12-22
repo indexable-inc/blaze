@@ -184,7 +184,7 @@ pub fn declarative(c: *Crate, d: Def, source: tt.View, raw_first: u32, raw_last:
     const mark = c.scratch.mark();
     defer c.scratch.rewind(mark);
     const scratch = c.scratch.allocator();
-    const normalized = try tt.macroInput(scratch, source, raw_first, raw_last);
+    const normalized = try tt.macroInput(scratch, source, raw_first, raw_last, .raw);
     const input = normalized.view;
     var whole: @import("../match.zig").Input = .{ .view = input, .first = normalized.start, .last = normalized.end };
     const v = h.view(r.place.buffer);

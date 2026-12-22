@@ -47,7 +47,7 @@ fn threads() !u32 {
     return n;
 }
 
-fn load(a: A, io: Io, given: S, target: Target, workers: *pool.WorkPool, w: *Io.Writer) !Loaded {
+fn load(a: A, io: Io, shared: ?*const Library, given: S, target: Target, workers: *pool.WorkPool, w: *Io.Writer) !Loaded {
     const backing = std.heap.smp_allocator;
     const start = now();
     const real = try Io.Dir.cwd().realPathFileAlloc(io, given, a);
@@ -57,10 +57,10 @@ fn load(a: A, io: Io, given: S, target: Target, workers: *pool.WorkPool, w: *Io.
     errdefer if (cache.last_missing) |name| w.print("not found among the fetched sources: {s}\n", .{name}) catch {};
     const options: @import("../rust/package/mod.zig").Options = .{ .host = checked.triple(), .target = target.triple() };
     // Tests write packages that need no library.
-    const lib: ?Library = if (builtin.is_test) null else try Library.load(a, backing, io, options, workers);
+    const lib: ?Library = if (builtin.is_test or shared != null) null else try Library.load(a, backing, io, options, workers);
     var replay: ?Replay = if (builtin.is_test) null else try Replay.open(a, io, try files.corpus(a));
     defer if (replay) |*r| r.close();
-    var p = try project.Package.open(a, if (lib) |*l| l else null, &cache, if (replay) |*r| r else null, .{ .dir = dir, .file = file, .goal = .targets, .graph = options, .pool = workers });
+    var p = try project.Package.open(a, shared orelse if (lib) |*l| l else null, &cache, if (replay) |*r| r else null, .{ .dir = dir, .file = file, .goal = .targets, .graph = options, .pool = workers });
     const db = try a.create(session.Database);
     db.* = try p.front.queries(@intCast(workers.threadCount()));
     const built = now();
@@ -88,7 +88,7 @@ pub fn check(io: Io, dir: S, w: *Io.Writer) !u8 {
     const a = arena.allocator();
     const lease = try pool.acquirePool(io, try threads());
     defer lease.release();
-    const l = load(a, io, dir, checked, lease.pool, w) catch |err| {
+    const l = load(a, io, null, dir, checked, lease.pool, w) catch |err| {
         try w.print("not checked: {s}: {t}\n", .{ dir, err });
         return 2;
     };
@@ -137,7 +137,7 @@ pub fn build(io: Io, o: BuildOptions, w: *Io.Writer) !u8 {
     const a = arena.allocator();
     const lease = try pool.acquirePool(io, try threads());
     defer lease.release();
-    const made = try make(a, io, try store(o), o, lease.pool, w);
+    const made = try make(a, io, try store(o), null, o, lease.pool, w);
     for (made.programs) |file| try w.print("built {s}\n", .{file});
     return made.status;
 }
@@ -152,7 +152,7 @@ pub fn run(io: Io, o: BuildOptions, args: []const S, w: *Io.Writer) !u8 {
     const made = blk: {
         const lease = try pool.acquirePool(io, try threads());
         defer lease.release();
-        break :blk try make(a, io, try store(o), o, lease.pool, w);
+        break :blk try make(a, io, try store(o), null, o, lease.pool, w);
     };
     if (made.status != 0) return made.status;
     if (made.programs.len != 1) {
@@ -171,10 +171,10 @@ fn store(o: BuildOptions) !S {
     return if (builtin.is_test) (if (std.mem.endsWith(u8, o.dir, ".rs")) std.fs.path.dirname(o.dir).? else o.dir) else userHome();
 }
 
-/// `home` holds the machine code of earlier builds.
-pub fn make(a: A, io: Io, home: S, o: BuildOptions, workers: *pool.WorkPool, w: *Io.Writer) !Made {
+/// `home` holds the machine code of earlier builds. Without `lib`, for this machine, it loads the library.
+pub fn make(a: A, io: Io, home: S, lib: ?*const Library, o: BuildOptions, workers: *pool.WorkPool, w: *Io.Writer) !Made {
     const target = o.target orelse Target.host orelse return error.GapNativeTarget;
-    const l = load(a, io, o.dir, target, workers, w) catch |err| {
+    const l = load(a, io, lib, o.dir, target, workers, w) catch |err| {
         try w.print("not built: {s}: {t}\n", .{ o.dir, err });
         return .{ .status = 2 };
     };
@@ -351,6 +351,7 @@ test "rust.check a single file is a program" {
     try tmp.dir.writeFile(t.io, .{ .sub_path = "Cargo.toml", .data = "not a manifest" });
     for ([_]struct { S, S, u8, S }{
         .{ "one-file.rs", "mod part; fn main() { part::f(); }", 0, "" },
+        .{ "target.rs", "#[cfg(not(any(panic = \"abort\", panic = \"unwind\")))] const NONE: u8 = \"\"; fn main() {}", 0, "" },
         .{ "wrong.rs", "fn main() { let x: bool = 1u8; }", 1, " --> wrong.rs:1:27\n" },
         .{ "a.b.rs", "fn main() {}", 2, "FileNameIsNoCrateName" },
     }) |case| {

@@ -5,6 +5,7 @@ const ssa = @import("../../ir/ssa/mod.zig");
 const g = @import("../flow/graph.zig");
 const lower = @import("lower.zig");
 const places = @import("places.zig");
+const floats = @import("floats.zig");
 const values = @import("values.zig");
 const lanes = @import("lanes.zig");
 const constants = @import("constants.zig");
@@ -75,7 +76,7 @@ pub fn emit(c: *C, op: Op, dest: places.Slot, args: []const g.Operand) !void {
     };
     if (args.len != arity) return error.CallArity;
     if (op.kind == .splat) {
-        const v = try repeated(c, try @import("floats.zig").bits(b, try c.operand(args[0]), .u64), op.lane);
+        const v = try repeated(c, try floats.bits(b, try c.operand(args[0]), .u64), op.lane);
         const base = try dest.address(c);
         var i: u32 = 0;
         while (i < op.size) : (i += 16) _ = try b.vector(.vsplat64, v, ssa.NONE, try at(c, base, i));
@@ -85,12 +86,15 @@ pub fn emit(c: *C, op: Op, dest: places.Slot, args: []const g.Operand) !void {
     if (op.kind == .direct and !op.kind.direct.vectorResult()) return dest.put(c, try b.vector(op.kind.direct, x, ssa.NONE, ssa.NONE));
     if (op.kind == .sqrt) {
         const base = try dest.address(c);
-        const lane: ssa.IrType = if (op.lane == 4) .f32 else .f64;
+        // A root rounded to a single and then to a half is the root rounded once.
+        const half = op.lane == 2;
+        const lane: ?ssa.IrType = if (half) null else if (op.lane == 4) .f32 else .f64;
         var i: u32 = 0;
         while (i < op.size) : (i += op.lane) {
             const home: places.Home = .{ .base = base, .offset = i, .size = @intCast(op.lane), .float = lane };
             const from: places.Home = .{ .base = x, .offset = i, .size = @intCast(op.lane), .float = lane };
-            try home.store(b, try b.fsqrt(try from.load(b)));
+            const v = try from.load(b);
+            try home.store(b, if (half) try b.resizeHalf(try b.fsqrt(try b.resizeHalf(try floats.bits(b, v, .u16), .f32)), .u16) else try b.fsqrt(v));
         }
         return;
     }
@@ -104,6 +108,17 @@ pub fn emit(c: *C, op: Op, dest: places.Slot, args: []const g.Operand) !void {
             const sum = try temporary(c);
             var i: u32 = 0;
             while (i < op.size) : (i += 16) {
+                if (op.size - i < 16) {
+                    // One lane, with zeros beside it.
+                    const factors = [2]V{ try temporary(c), try temporary(c) };
+                    for ([3]V{ sum, factors[0], factors[1] }, [3]V{ z, x, y }) |to, from| {
+                        try b.store64(to, try b.load64(from, i), 0);
+                        try b.store64(to, try b.constU64(0), 8);
+                    }
+                    _ = try b.vector(.vmla_f64x2, factors[0], factors[1], sum);
+                    try b.store64(base, try b.load64(sum, 0), i);
+                    break;
+                }
                 _ = try b.vector(.vload128, try at(c, z, i), ssa.NONE, sum);
                 _ = try b.vector(.vmla_f64x2, try at(c, x, i), try at(c, y, i), sum);
                 _ = try b.vector(.vload128, sum, ssa.NONE, try at(c, base, i));

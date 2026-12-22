@@ -1,5 +1,9 @@
 const std = @import("std");
 
+/// Without an instruction, a conversion of a half calls a routine that an x86-64 Mac passes a half another way
+/// (`ir/ssa/convention.zig`), and a fused sum of doubles has no code.
+const fused_halves = @import("builtin").cpu.arch == .aarch64;
+
 test "rust.code vector lanes, instructions and the evaluator agree" {
     const dispatch = @import("../programs.zig");
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
@@ -21,7 +25,7 @@ test "rust.code vector lanes, instructions and the evaluator agree" {
         "0x80017f00ff028180u64,0x7fffffff7fffffffu64,0x0107030a05000708u64,0x0000000100000002u64",
     };
     // Ordinary numbers for floats: exact, so both sides round alike.
-    const floats = [2][]const u8{ "3.5,-2.0,0.0,1024.0,-0.0,7.0,100.0,-9.25", "0.5,-2.0,4.0,-3.0,8.0,7.0,-1.0,2.0" };
+    const floats = [2][]const u8{ "3.5,-2.0,0.0,1024.0,-0.0,7.0,100.0,-9.25,2.5,-3.5,0.5,-0.5,12.75,1023.5,-6.0,1.0", "0.5,-2.0,4.0,-3.0,8.0,7.0,-1.0,2.0,-0.5,4.0,2.0,0.25,16.0,-1.0,8.0,1.0" };
     var failed: usize = 0;
     const Case = struct { ops: []const u8, types: []const u8, sizes: []const u32 = &.{ 8, 16, 32 }, form: enum { three, two, one, mask, count } = .two };
     for ([_]Case{
@@ -29,16 +33,17 @@ test "rust.code vector lanes, instructions and the evaluator agree" {
         .{ .ops = "eq ne lt le gt ge", .types = "u8 i8 u16 i16 u32 i32 u64 i64", .form = .mask },
         .{ .ops = "neg bswap bitreverse", .types = "i8 i16 i32 i64", .form = .one, .sizes = &.{16} },
         .{ .ops = "ctlz cttz ctpop", .types = "u8 u16 i32 u64", .form = .one, .sizes = &.{16} },
-        .{ .ops = "add sub mul div", .types = "f32 f64" },
+        .{ .ops = "add sub mul div", .types = "f16 f32 f64" },
         .{ .ops = "eq ne lt le gt ge", .types = "f32 f64", .form = .mask, .sizes = &.{16} },
-        .{ .ops = "neg fabs", .types = "f32 f64", .form = .one },
-        .{ .ops = "trunc floor ceil round round_ties_even", .types = "f32 f64", .form = .one },
-        .{ .ops = "fma", .types = "f32", .form = .three },
-        .{ .ops = "relaxed_fma", .types = "f32 f64", .form = .three },
+        .{ .ops = "neg fabs", .types = "f16 f32 f64", .form = .one },
+        .{ .ops = "trunc floor ceil round round_ties_even", .types = "f16 f32 f64", .form = .one },
+        .{ .ops = "fma", .types = "f16 f32", .form = .three },
+        .{ .ops = "relaxed_fma", .types = "f16 f32 f64", .form = .three },
         .{ .ops = "bitmask", .types = "i8 u8", .form = .count, .sizes = &.{ 8, 16 } },
     }) |case| {
         var types = std.mem.tokenizeScalar(u8, case.types, ' ');
         while (types.next()) |t| for (case.sizes) |size| {
+            if (std.mem.eql(u8, t, "f16") and !fused_halves) continue;
             const float = t[0] == 'f';
             const width = try std.fmt.parseInt(u32, t[1..], 10) / 8;
             const n = size / width;
@@ -175,11 +180,55 @@ test "rust.code vector square roots, fused sums and rounding at the edges" {
         "let v:S<f64,4> =simd_floor(S([-0.5,4503599627370497.0,38.5,-0.0])); if v.0[1]==4503599627370497.0&&transmute::<f64,u64>(v.0[3])==1<<63 {(v.0[0]+v.0[2]) as i32} else {0}",
         "let x:S<f32,4> =S([2.5,-2.5,3.5,0.49999997]); let v=simd_round(x); let w=simd_round_ties_even(x); v.0[0] as i32*9+w.0[0] as i32*4+(v.0[1]+w.0[1]) as i32+v.0[2] as i32+w.0[2] as i32+v.0[3] as i32-1",
         "let n=transmute::<u32,f32>(0x7fc00001); let v:S<f32,4> =simd_floor(S([n,1.0e30,-1.0e30,37.9])); if transmute::<f32,u32>(v.0[0])==0x7fc00001&&v.0[1]==1.0e30&&v.0[2]== -1.0e30 {v.0[3] as i32} else {0}",
-    }) |case| dispatch.expectSource(try std.mem.concat(a, u8, &.{ prelude, "fn f()->i32{unsafe{", case, "}}" }), 37) catch |err| {
+    } ++ if (fused_halves) [_][]const u8{
+        // One double, whose product keeps its last bits: (1+3*2^-52)^2-1 is 6*2^-52+9*2^-104.
+        "let e=transmute::<u64,f64>(0x3ff0000000000003); let v:S<f64,1> =simd_fma(S([e]),S([e]),S([-1.0])); if transmute::<f64,u64>(v.0[0])==0x3cd8000000000002 {37} else {0}",
+    } else [_][]const u8{}) |case| dispatch.expectSource(try std.mem.concat(a, u8, &.{ prelude, "fn f()->i32{unsafe{", case, "}}" }), 37) catch |err| {
         std.debug.print("vector case {t}: {s}\n", .{ err, case });
         failed += 1;
     };
     try std.testing.expectEqual(0, failed);
+}
+
+test "rust.code half vectors round once, as Zig's halves do" {
+    if (!fused_halves) return error.SkipZigTest;
+    const n = 256;
+    const table = struct {
+        fn of(a: std.mem.Allocator, values: []const f16) ![]const u8 {
+            var text: std.Io.Writer.Allocating = .init(a);
+            for (values) |v| try text.writer.print("{d},", .{@as(u16, @bitCast(v))});
+            return text.written();
+        }
+    }.of;
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var prng = std.Random.DefaultPrng.init(16);
+    const rng = prng.random();
+    var in: [3][n]f16 = undefined;
+    var fused: [n]f16 = undefined;
+    var root: [n]f16 = undefined;
+    var near: [n]f16 = undefined;
+    for (0..n) |i| {
+        // NaNs keep no one payload, so they stay out. Every second sum nearly cancels.
+        while (true) {
+            for (&in) |*v| v[i] = @bitCast(rng.int(u16));
+            if (i & 1 != 0) in[2][i] = @bitCast(@as(u16, @bitCast(-(in[0][i] * in[1][i]))) ^ rng.uintLessThan(u16, 4));
+            fused[i] = @mulAdd(f16, in[0][i], in[1][i], in[2][i]);
+            if (fused[i] == fused[i] and in[0][i] == in[0][i]) break;
+        }
+        root[i] = @sqrt(@abs(in[0][i]));
+        near[i] = @round(in[0][i]);
+    }
+    try @import("../programs.zig").expectSource(try std.fmt.allocPrint(a,
+        \\#[lang="copy"] trait Duplicable {{}} #[lang="drop"] trait Dispose {{}} #[lang="drop_glue"] fn drop_glue<T>(_: &mut T) {{}} #[lang="panic_bounds_check"] fn bounds(i:usize,n:usize)->!{{loop{{}}}}
+        \\#[rustc_intrinsic] const unsafe fn transmute<T,U>(x:T)->U; #[rustc_intrinsic] unsafe fn simd_fsqrt<T>(x:T)->T; #[rustc_intrinsic] const unsafe fn simd_fabs<T>(x:T)->T;
+        \\#[rustc_intrinsic] const unsafe fn simd_fma<T>(x:T,y:T,z:T)->T; #[rustc_intrinsic] const unsafe fn simd_round<T>(x:T)->T;
+        \\#[repr(simd)] struct S([f16;{0d}]); impl Duplicable for S {{}}
+        \\fn same(v:S,w:[u16;{0d}])->i32{{let v=unsafe{{transmute::<S,[u16;{0d}]>(v)}}; let mut n=0; let mut i=0; while i<{0d} {{if v[i]==w[i] {{n+=1}} i+=1;}} n}}
+        \\fn f()->i32{{unsafe{{let x=transmute::<[u16;{0d}],S>([{1s}]); let y=transmute::<[u16;{0d}],S>([{2s}]); let z=transmute::<[u16;{0d}],S>([{3s}]);
+        \\  same(simd_fma(x,y,z),[{4s}])+same(simd_fsqrt(simd_fabs(x)),[{5s}])+same(simd_round(x),[{6s}])}}}}
+    , .{ n, try table(a, &in[0]), try table(a, &in[1]), try table(a, &in[2]), try table(a, &fused), try table(a, &root), try table(a, &near) }), 3 * n);
 }
 
 test "rust.code masked and scattered vector memory" {

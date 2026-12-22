@@ -36,11 +36,15 @@ const Builder = struct {
     text: std.ArrayList(ids.Symbol) = .empty,
     origins: std.ArrayList(Tokens.Origin) = .empty,
 
+    /// A token of the builtin's own, resolved as the one at `at` is.
     fn one(b: *Builder, tag: tokens.Tag, sym: ids.Symbol, at: u32) !void {
+        const span = b.mark();
         try b.tags.append(b.c.a, tag);
         try b.text.append(b.c.a, sym);
         var o = b.v.origin(at);
         o.joint = false;
+        // Nobody wrote it, so its place is the call and not the argument.
+        o.span = span;
         try b.origins.append(b.c.a, o);
     }
     fn copy(b: *Builder, start: u32, end: u32) !void {
@@ -454,7 +458,7 @@ test "rust.builtin nested offset fields and pattern types" {
     try std.testing.expectEqualSlices(ids.Symbol, &.{ try c.intern("0"), try c.intern("1") }, value.fields);
 }
 
-/// Where a token was written. A token of an expansion counts as its outermost call.
+/// A token's place in a file, by `Crate.whence`.
 pub const Position = struct {
     buffer: ids.Buffer,
     file: Str,
@@ -474,18 +478,12 @@ pub const Position = struct {
 };
 
 pub fn position(c: *const Crate, buf: ids.Buffer, at: u32) !Position {
-    var b = buf;
-    var tok = at;
-    while (!c.builtins.files.contains(b) and c.sources()[@backingInt(b)].from == .call) {
-        const site = c.sources()[@backingInt(b)].from.call;
-        b = site.buffer;
-        tok = @backingInt(c.ast(b).token(site.node));
-    }
-    const file = c.sources()[@backingInt(b)];
-    const loc = c.builtins.files.get(b) orelse Included{ .file = file.from.file, .source = c.data.items[@backingInt(b)].src };
+    const w = try c.whence(buf, at);
+    const file = c.sources()[@backingInt(w.buffer)];
+    const loc = c.builtins.files.get(w.buffer) orelse Included{ .file = file.from.file, .source = c.data.items[@backingInt(w.buffer)].src };
     const starts = file.tokens.starts orelse return error.MissingLocation;
-    if (tok >= starts.len or starts[tok] > loc.source.len) return error.InvalidOffset;
-    return .{ .buffer = b, .file = loc.file, .source = loc.source, .byte = starts[tok] };
+    if (w.token >= starts.len or starts[w.token] > loc.source.len) return error.InvalidOffset;
+    return .{ .buffer = w.buffer, .file = loc.file, .source = loc.source, .byte = starts[w.token] };
 }
 
 pub fn lineStarts(a: A, source: Str) ![]const u32 {

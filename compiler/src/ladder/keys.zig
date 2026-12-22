@@ -9,7 +9,11 @@ const Rung = @import("mod.zig").Rung;
 const Io = std.Io;
 const A = std.mem.Allocator;
 const S = []const u8;
+const Fault = rust.items.Fault;
 const hash = std.hash.Wyhash.hash;
+
+/// A refusal whose cause we lost. The plan lists the crates that have one.
+pub const unexplained = "uses a refused item";
 
 /// What one unit cost on one rung.
 pub const Spent = struct { def: Def, rung: Rung, instructions: u64 };
@@ -66,6 +70,23 @@ pub const Keys = struct {
 
     pub const At = struct { place: rust.defs.Place, token: ?u32 = null };
 
+    /// The words of an item's own row. Everything that waits for the item repeats them, so that the plan
+    /// counts one cause.
+    pub fn cause(k: *const Keys, a: A, f: Fault) !S {
+        const c = k.crates[f.def.crate];
+        const item = c.row(f.def);
+        const node = c.ast(item.place.buffer).get(item.place.node);
+        return std.fmt.allocPrint(a, "{s} ({t}/{t})", .{ f.reason, item.kind, std.meta.activeTag(node) });
+    }
+
+    /// What a row says whose item uses one that was refused before. Names have their own rows, in this
+    /// crate and for each one it needs.
+    pub fn waits(k: *const Keys, a: A, why: ?Fault) !S {
+        const f = why orelse return unexplained;
+        if (f.state == .blocked) return a.dupe(u8, f.reason);
+        return std.fmt.allocPrint(a, "blocked by items: {s}", .{try k.cause(a, f)});
+    }
+
     /// `at` is where the reason applies; without it, the item itself.
     pub fn row(k: *Keys, a: A, d: Def, rung: Rung, mark: ledger.Mark, reason: S, at: ?At) !ledger.Row {
         const c = k.crates[d.crate];
@@ -96,15 +117,17 @@ pub const Keys = struct {
             slot.value_ptr.instructions += s.instructions;
             slot.value_ptr.n += 1;
         }
-        const Order = struct {
-            values: @TypeOf(sums.values()),
-            pub fn lessThan(o: @This(), x: usize, y: usize) bool {
-                return o.values[x].instructions > o.values[y].instructions;
+        // The map's own sort inserts one by one, which is quadratic: 20 s for 100,000 functions.
+        const order = try scratch.alloc(u32, sums.count());
+        defer scratch.free(order);
+        for (order, 0..) |*x, i| x.* = @intCast(i);
+        std.mem.sortUnstable(u32, order, sums.values(), struct {
+            fn before(values: @TypeOf(sums.values()), x: u32, y: u32) bool {
+                return if (values[x].instructions != values[y].instructions) values[x].instructions > values[y].instructions else x < y;
             }
-        };
-        sums.sort(Order{ .values = sums.values() });
-        const n = @min(ledger.Cost.kept, sums.count());
-        for (sums.keys()[0..n], sums.values()[0..n]) |unit, sum| {
+        }.before);
+        for (order[0..@min(ledger.Cost.kept, order.len)]) |i| {
+            const unit, const sum = .{ sums.keys()[i], sums.values()[i] };
             const at = try bodies.excerpt(k.crates[unit.def.crate], k.crates[unit.def.crate].row(unit.def).place, null, .{});
             try out.append(a, .{ .rung = unit.rung, .path = try k.path(a, unit.def), .file = try a.dupe(u8, at.path), .line = at.line, .instructions = sum.instructions, .n = sum.n });
         }

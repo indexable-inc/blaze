@@ -16,7 +16,14 @@ pub fn length(types: ty.Types, term: ty.Const) !u64 {
     return @as(u64, n.w1) << 32 | n.w0;
 }
 
-pub const Normalizer = struct { context: *anyopaque, run: *const fn (*anyopaque, ty.Term) anyerror!ty.Term };
+/// What the fields of a coroutine are; see `flow/graph.zig`. The first is its state.
+pub const Frame = struct { fields: []const ty.Ty, states: u32 };
+pub const Normalizer = struct {
+    context: *anyopaque,
+    run: *const fn (*anyopaque, ty.Term) anyerror!ty.Term,
+    /// Null where nothing has the bodies that say it.
+    frame: ?*const fn (*anyopaque, ty.Ty) anyerror!Frame = null,
+};
 
 fn integer(n: anytype) u128 {
     return @as(u128, n.w3) << 96 | @as(u128, n.w2) << 64 | @as(u128, n.w1) << 32 | n.w0;
@@ -100,7 +107,20 @@ pub fn Cache(comptime Q: type) type {
                     }
                     return layout.record(self.arena, fields, .{});
                 },
-                .coroutine => return error.GapCoroutineState,
+                .coroutine => {
+                    const own = try self.frame(t);
+                    const fields = try self.arena.alloc(Layout, own.fields.len);
+                    for (own.fields, fields) |part, *field| {
+                        field.* = try self.get(part);
+                        if (field.metadata != .none) return error.UnsizedCapture;
+                        // Only the state always holds a value.
+                        field.niche = .{};
+                        field.uninhabited = false;
+                    }
+                    var out = try layout.record(self.arena, fields, .{});
+                    out.niche = .{ .offset = out.offsets[0], .width = 4, .start = 0, .end = own.states - 1 };
+                    return out;
+                },
                 .alias => return error.GapUnnormalizedAlias,
                 .arbitrary_int => |v| return @import("widths.zig").integer(v.value.bits, v.value.signed),
                 .pattern => return self.pattern(t),
@@ -291,6 +311,11 @@ pub fn Cache(comptime Q: type) type {
 
         pub fn fieldType(self: *Self, id: Def, args: ty.List) anyerror!ty.Ty {
             return self.normal(try self.substitute(try self.items.typeOf(id), args));
+        }
+
+        pub fn frame(self: *Self, t: ty.Ty) anyerror!Frame {
+            const n = self.normalizer orelse return error.GapCoroutineState;
+            return (n.frame orelse return error.GapCoroutineState)(n.context, t);
         }
 
         /// The types a closure's fields have, in the order its body names them.
