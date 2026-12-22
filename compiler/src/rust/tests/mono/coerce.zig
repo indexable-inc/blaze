@@ -233,6 +233,8 @@ test "rust.code a constant comes from an impl for a static lifetime" {
     var failed: usize = 0;
     for ([_][]const u8{
         "struct Name<'a>(&'a i32); trait Kind{const K:i32;} impl Kind for Name<'static>{const K:i32=37;} fn kind<T:Kind>()->i32{T::K} fn f()->i32{kind::<Name<'static>>()}",
+        "#[lang=\"tuple_trait\"] trait Tu{} #[lang=\"fn_once\"] #[rustc_paren_sugar] trait FnOnce<A:Tu>{#[lang=\"fn_once_output\"] type Output; extern \"rust-call\" fn call_once(self,a:A)->Self::Output;} trait Give{type G;} impl<B,F:FnOnce(i32)->B> Give for F{type G=B;} trait Same<T>{fn same(&self)->i32;} impl<I:Give<G=T>,T> Same<T> for I{fn same(&self)->i32{37}} trait Show<'a>{} fn call<I:Give>(i:I)->i32{Same::<I::G>::same(&i)} fn none()->&'static dyn for<'a> Show<'a>{loop{}} fn f()->i32{call(|_:i32|none())}",
+        "trait Size{const N:i32;} trait Show<'a>{} impl Size for &'static dyn for<'a> Show<'a>{const N:i32=30;} impl Size for for<'a> fn(&'a i32){const N:i32=7;} fn n<T:Size>()->i32{T::N} fn f()->i32{n::<&'static dyn for<'a> Show<'a>>()+n::<for<'a> fn(&'a i32)>()}",
         "struct Name<'a>(&'a i32); trait Read{fn read()->i32;} trait Kind:Read{const K:i32;} impl<T:Kind> Read for T{fn read()->i32{Self::K}} impl Kind for Name<'static>{const K:i32=37;} fn f()->i32{Name::read()}",
     }) |case| @import("../programs.zig").expectSource(case, 37) catch |err| {
         std.debug.print("case {t}: {s}\n", .{ err, case });
