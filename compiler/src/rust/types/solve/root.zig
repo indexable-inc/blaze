@@ -163,7 +163,7 @@ const Canonical = struct {
         return value;
     }
 };
-/// The value of the selected impl's associated type, and what it must equal.
+/// A type that the goal's answer fixes, and what it must equal.
 pub const Expansion = struct { value: ?Term = null, expected: Term = .err };
 pub fn Solver(comptime Q: type) type {
     return struct {
@@ -823,6 +823,19 @@ pub fn Solver(comptime Q: type) type {
             if (kind == .is_projection and ts.tag(self) != .infer) if (try bounds.pending(s, g, self)) |value| {
                 if (s.sensitive(g)) try s.oweGoal(g, true);
                 return .{ .value = value, .expected = kind.is_projection.term.term() };
+            };
+            // A function has one signature, so what its aliases wait for does not matter.
+            if (ts.tag(self) == .fn_def) if (s.q.langOf(tr)) |lang| if (lang == .@"fn" or lang == .fn_mut or lang == .fn_once) {
+                const f = ts.get(self).fn_def;
+                const sig = try s.q.signature(f.def);
+                // Flow checks the binder's regions.
+                const raw = ts.get(try fold.erase(ts, try fold.subst(ts, sig.sig, f.args))).sig;
+                if (raw.flags.is_unsafe or raw.flags.variadic) return null;
+                const tys = ts.items(raw.tys);
+                if (tys.len == 0) return error.InvalidSignature;
+                if (s.sensitive(g)) try s.oweGoal(g, true);
+                if (kind == .is_projection) return .{ .value = tys[tys.len - 1].term(), .expected = kind.is_projection.term.term() };
+                return .{ .value = try ts.make(.{ .tuple = .{ .elems = try ts.list(tys[0 .. tys.len - 1]) } }), .expected = items[1].term() };
             };
             switch (ts.tag(self)) {
                 .alias, .param, .placeholder, .dynamic => return null,

@@ -370,7 +370,7 @@ fn expand(c: anytype, s: anytype) !void {
         const value = found.value orelse continue;
         const actual = try deferProjections(c, g.at, try fold.eraseFree(c.ts, value));
         const wanted = try deferProjections(c, g.at, found.expected);
-        if (!try eq(&c.table, actual, wanted)) return c.fault(g.at, .projection_mismatch, g.pred, .err);
+        if (!try eq(&c.table, actual, wanted)) return if (c.ts.tag(g.pred) == .is_projection) c.fault(g.at, .projection_mismatch, g.pred, .err) else c.fault(g.at, .unsatisfied_bound, g.pred, .err);
     }
 }
 

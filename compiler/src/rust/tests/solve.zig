@@ -331,6 +331,7 @@ test "rust.body inference learns from every goal that has one answer" {
         \\ trait Two<A>{fn two(&self);} impl<T> Two<u8> for Vec<T>{default fn two(&self){}} impl<T> Two<u16> for Vec<T>{default fn two(&self){}} fn two<T,A>(v:Vec<T>) where Vec<T>:Two<A>{}
         \\ trait Tag{type A;type B;} impl<T> Tag for Vec<T>{default type A=u32;default type B=u32;} impl<T:Copy> Tag for Vec<T>{default type A=u16;} impl Tag for Vec<u8>{}
         \\ trait Prim{type Raw;} impl<T> Prim for Own<T>{type Raw=T;} struct Cell<T>(T); struct Atom<T:Prim>(Cell<T::Raw>); struct Node{next:Atom<Own<Node>>} fn sized<T>(t:&T){}
+        \\ fn last<U:Iterator>(l:Option<U::Item>,i:U)->Option<U::Item>{l} fn call<A,F:FnOnce<A>>(f:F,a:A)->F::Output{loop{}}
         \\ fn drive<I:Iterator,F:FnMut<(I::Item,),Output=R>,R:Try<Output=()>>(i:I,f:F)->R{loop{}}
     ;
     const sound = [_][]const u8{
@@ -357,6 +358,8 @@ test "rust.body inference learns from every goal that has one answer" {
         // An item that the chosen impl leaves out comes from the nearest one that has it.
         "fn f(a:<Vec<u8> as Tag>::A)->u16{a}",
         "fn f(b:<Vec<u8> as Tag>::B)->u32{b}",
+        // A function's signature names an alias of its own open parameter.
+        "fn f<I:Iterator>(i:I,a:I::Item)->Option<I::Item>{call(last,(Some(a),i))}",
         // The type holds itself behind an alias.
         "fn f(n:Node){sized(&n)}",
     };
@@ -368,6 +371,7 @@ test "rust.body inference learns from every goal that has one answer" {
         "fn f(b:Bytes)->Option<u8>{drive(b,|x| Flow::Go(x)).stop()}",
         // The finer impl alone says u8, and two impls without an order say two things.
         "fn f(v:Vec<u8>){any(v)}",
+        "fn f<I:Iterator>(i:I)->Option<I::Item>{call(last,(Some(1u8),i))}",
         "fn f(v:Vec<u8>){two(v)}",
         "fn f(a:<Vec<u8> as Tag>::A)->u32{a}",
     };
