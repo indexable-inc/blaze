@@ -33,6 +33,10 @@ pub fn family(a: std.mem.Allocator, ts: ty.Types, q: anytype, cache: *Cache, h: 
     var paid: Paid = .empty;
     const out = try members(a, ts, q, cache, h, t, declared, edition, checks, children, part, if (t.outlives.len == 0 or part == .instance) null else &paid, false);
     if (out == .fault or part == .instance) return out;
+    if (try @import("endless.zig").find(a, ts, q, cache, h.owner, t)) |d| {
+        const at = q.row(d).place;
+        return .{ .fault = .{ .code = .endless, .origin = .{ .place = at, .token = q.db.crates[d.crate].ast(at.buffer).token(at.node) } } };
+    }
     const Debts = @import("debts.zig").Debts(@TypeOf(q));
     const none: Debts = .{ .a = a, .ts = ts, .q = q, .cache = cache, .paid = &paid, .generic = t.args == ty.List.no_args, .owner = h.owner };
     var debts = none;

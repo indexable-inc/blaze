@@ -329,3 +329,31 @@ test "rust.flow coroutine of an async closure borrows from it what the closure o
         .{ {}, "fn f(mut i:i32) {calls_mut(async||{i=1;})}" ++ tasks ++ calls, 0 },
     });
 }
+
+test "rust.flow a coroutine that holds itself has no size" {
+    const more =
+        \\ struct Bx<T:?S>(*const T); impl<T:Future+?S> Future for Bx<T>{type Output=T::Output; fn poll(s:Pin<&mut Self>,c:&mut Cx<'_>)->Poll<T::Output>{loop{}}}
+        \\ struct Hold<F>(F); impl<F:Future> Future for Hold<F>{type Output=F::Output; fn poll(s:Pin<&mut Self>,c:&mut Cx<'_>)->Poll<F::Output>{loop{}}}
+        \\ async fn other(){f().await} async fn leaf(){tick().await}
+        \\ trait Fst{type Two:Snd; async fn first(self)->Self::Two;} trait Snd{async fn second(self);} struct Aa; struct Bb;
+        \\ impl Fst for Aa{type Two=Aa; async fn first(self)->Aa{Aa}} impl<C:Fst> Snd for C{async fn second(self){self.first().await.second().await;}}
+        \\ impl Fst for Bb{type Two=u8; async fn first(self)->u8{1}} impl Snd for u8{async fn second(self){tick().await}}
+        \\ trait Walk{async fn walk(&self);} impl Walk for u8{async fn walk(&self){tick().await}} impl<T:Walk> Walk for (T,){async fn walk(&self){self.0.walk().await}}
+    ;
+    // What rustc 1.102 says of each, in edition 2024.
+    try @import("../flow.zig").sources(false, [_]struct { []const u8, u16 }{
+        .{ "async fn f(){f().await}" ++ tasks ++ more, 733 },
+        .{ "async fn f(){other().await}" ++ tasks ++ more, 733 },
+        .{ "async fn f(){Hold(f()).await}" ++ tasks ++ more, 733 },
+        .{ "async fn f(){let x=(f(),1u8); tick().await; use_(x)}" ++ tasks ++ more, 733 },
+        .{ "fn f()->impl Future<Output=()> {async {f().await}}" ++ tasks ++ more, 733 },
+        .{ "async fn f(){let g=async {f().await}; g.await}" ++ tasks ++ more, 733 },
+        .{ "fn f(){let x=async {Aa.first().await.second().await;}; use_(x)}" ++ tasks ++ more, 733 },
+        .{ "fn f(){let x=async {Bb.first().await.second().await;}; use_(x)}" ++ tasks ++ more, 0 },
+        .{ "async fn f(){((1u8,),).walk().await}" ++ tasks ++ more, 0 },
+        .{ "async fn f(){Bx(&f() as *const _).await}" ++ tasks ++ more, 733 },
+        .{ "async fn f(){let x=b(f()); x.await} fn b<T>(x:T)->Bx<T>{loop{}}" ++ tasks ++ more, 0 },
+        .{ "async fn f(){use_(f()); leaf().await}" ++ tasks ++ more, 0 },
+        .{ "async fn f(){leaf().await; leaf().await}" ++ tasks ++ more, 0 },
+    });
+}

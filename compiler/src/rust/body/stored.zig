@@ -51,6 +51,8 @@ pub const Checked = union(enum) {
         /// Whether the type of a part names a projection, which only the arguments decide.
         projects: bool,
         opaque_defs: []const typed.Opaque,
+        /// The opaque types that its expressions name. See `flow/endless.zig`.
+        hides: []const Def,
 
         /// The body in the memory of `a`.
         pub fn open(k: *const Kept, a: A) A.Error!Body {
@@ -226,8 +228,28 @@ fn pack(a: A, scratch: A, ts: ty.Types, b: Checked.Body) A.Error!Checked.Kept {
     } else false;
     var w: squeeze.Writer = .{ .a = scratch };
     try w.one(Checked.Body, &kept);
-    return .{ .bytes = try a.dupe(u8, w.bytes.items), .unrolled = kept.h.unrolled, .projects = projects, .opaque_defs = try a.dupe(typed.Opaque, kept.t.opaque_defs) };
+    return .{ .bytes = try a.dupe(u8, w.bytes.items), .unrolled = kept.h.unrolled, .projects = projects, .opaque_defs = try a.dupe(typed.Opaque, kept.t.opaque_defs), .hides = try hidden(a, scratch, ts, &kept.t) };
 }
+
+/// The opaque types that the expressions of a body name, each once: what `Kept.hides` is.
+fn hidden(a: A, scratch: A, ts: ty.Types, t: *const typed.Typed) A.Error![]const Def {
+    if (t.closures.len == 0 and t.opaque_defs.len == 0) return &.{};
+    var names: Names = .{ .a = scratch, .ts = ts };
+    for (t.expr_ty) |x| _ = names.visit(x) catch return error.OutOfMemory;
+    return a.dupe(Def, names.found.keys());
+}
+const Names = struct {
+    a: A,
+    ts: ty.Types,
+    seen: std.AutoHashMapUnmanaged(ty.Term, void) = .empty,
+    found: std.array_hash_map.Auto(Def, void) = .empty,
+
+    pub fn visit(n: *Names, t: ty.Term) anyerror!ty.Term {
+        if (!n.ts.flags(t).has_alias or (try n.seen.getOrPut(n.a, t)).found_existing) return t;
+        if (n.ts.tag(t) == .alias and n.ts.get(t).alias.kind == .opaque_) try n.found.put(n.a, n.ts.get(t).alias.def, {});
+        return @import("../types/fold.zig").mapChildren(n.ts, t, n);
+    }
+};
 
 /// Whether `v` names a term of the check's own interner.
 pub fn lent(v: anytype) bool {
