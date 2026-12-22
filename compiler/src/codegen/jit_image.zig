@@ -1,6 +1,7 @@
 //! Relocatable ARM64 images and individual functions before JIT installation.
 //! The caller owns a scratch arena. decode and decodeFn own copies. readMappedFn borrows aligned words.
 const std = @import("std");
+const dense = @import("../store/dense.zig");
 const types = @import("aarch64/types.zig");
 const DataPointer = @import("common.zig").DataPointer;
 const ssa = @import("../ir/ssa/mod.zig");
@@ -46,7 +47,7 @@ pub fn get(r: *std.Io.Reader) !u32 {
 
 fn writeSlice(w: *std.Io.Writer, items: anytype) !void {
     try put(w, items.len);
-    try w.writeAll(std.mem.sliceAsBytes(items));
+    try w.writeAll(dense.bytes(items));
 }
 
 fn readSlice(comptime T: type, a: Allocator, r: *std.Io.Reader) ![]T {
@@ -119,6 +120,7 @@ pub fn writeFn(w: *std.Io.Writer, entry: FnEntry) !void {
 /// The globals before any address is in them: `JitArena.load` fills in the addresses of its own mapping,
 /// and only then makes the block of each thread from the last bytes.
 fn writeData(w: *std.Io.Writer, m: types.CompiledModule) !void {
+    if (ssa.Section.needLoader(m.sections)) return error.NeedsLoader;
     try writeSlice(w, m.globals);
     try put(w, m.globals_alignment);
     try put(w, m.data_pointers.len);
@@ -144,6 +146,8 @@ fn readData(a: Allocator, r: *std.Io.Reader, m: *types.CompiledModule) !void {
         const limit, const offset = switch (p.target) {
             .image => |offset| .{ m.words.items.len * 4, offset },
             .global => |offset| .{ m.globals.len, offset },
+            // The names come later, and are checked there.
+            .external => |sym| .{ std.math.maxInt(u32), sym },
         };
         if (@as(u64, p.at) + 8 > m.globals.len or offset > limit) return error.Corrupt;
     }
@@ -161,7 +165,7 @@ fn writeBody(w: *std.Io.Writer, value: anytype) !void {
     try writeSlice(w, value.target_tag);
     if (single) {
         try w.writeAll(&value.compiled_key);
-        try w.writeAll(std.mem.asBytes(&value.summary));
+        try w.writeAll(dense.one(&value.summary));
         try put(w, value.frame_size);
         try writeSlice(w, value.words);
         try writePatches(w, value.calls, "callee");
@@ -272,6 +276,7 @@ fn readBody(comptime T: type, a: Allocator, r: *std.Io.Reader, comptime mapped: 
             .global => {},
             .thread => |number| _ = out.compiled.threads.offset(number) catch return error.Corrupt,
         };
+        for (out.compiled.data_pointers) |p| if (p.target == .external and p.target.external >= symbols) return error.Corrupt;
         out.compiled.extern_syms = .fromOwnedSlice(names);
         out.compiled.global_patches = .fromOwnedSlice(globals);
         out.compiled.extern_patches = .fromOwnedSlice(externs);

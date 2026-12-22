@@ -113,6 +113,7 @@ test "rust.types.solve integer traits compare ranges on every target" {
         .{ param, @"u3", .no, .no },
         .{ fresh, @"u3", .ambiguous, .ambiguous },
         .{ .prim(.u8), literal, .no, .no },
+        .{ .prim(.u8), fresh, .ambiguous, .ambiguous },
         .{ @"u24", literal, .ambiguous, .ambiguous },
     }) |case| {
         try t.expectEqual(case[2], decide(ts, .int_from, &.{ case[0], case[1] }));

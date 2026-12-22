@@ -44,6 +44,9 @@ test "rust.body outlives obligations are proved from types or handed to flow" {
         .{ .owed = 0, .source = "fn f(x:u8){want(x); any(Own(x))}" },
         .{ .owed = 0, .source = "fn f<T:'static>(x:T){want(Own(x))}" },
         .{ .owed = 0, .source = "fn f<T:Longer>(x:T){want(x)}" },
+        // Each type around another asks for the one inside several times, and its debt is one all the same.
+        .{ .owed = 1, .source = "fn f<'a>(x:&'a u8){deep::<&'a u8>()} trait Tr{type O;type E;} struct Leaf<T>(T); impl<T:'static> Tr for Leaf<T>{type O=T;type E=u8;} struct Or<A,B>(A,B); impl<A:Tr,B:Tr<O=A::O,E=A::E>> Tr for Or<A,B>{type O=A::O;type E=A::E;} struct By<A>(A); trait Fit{} impl Fit for u8{} impl<A:Tr> Tr for By<A> where A::E:Fit{type O=A::O;type E=A::E;} type Two<A>=By<Or<By<A>,A>>; fn deep<T>() where Two<Two<Two<Two<Two<Two<Leaf<T>>>>>>>:Tr{}" },
+        .{ .owed = 0, .source = "fn f(x:u8){deep::<u8>()} trait Tr{type O;type E;} struct Leaf<T>(T); impl<T:'static> Tr for Leaf<T>{type O=T;type E=u8;} struct Or<A,B>(A,B); impl<A:Tr,B:Tr<O=A::O,E=A::E>> Tr for Or<A,B>{type O=A::O;type E=A::E;} struct By<A>(A); trait Fit{} impl Fit for u8{} impl<A:Tr> Tr for By<A> where A::E:Fit{type O=A::O;type E=A::E;} type Two<A>=By<Or<By<A>,A>>; fn deep<T>() where Two<Two<Two<Two<Two<Two<Leaf<T>>>>>>>:Tr{}" },
         // A goal that waits for its type owes once, at its own place.
         .{ .owed = 1, .source = "fn f(x:&u8){let o=none(); any(get(&o)); put(&o,x)}" },
         .{ .owed = 2, .source = "fn f(x:&u8){let o=none(); any(get(&o)); any(get(&o)); put(&o,x)}" },

@@ -211,8 +211,8 @@ pub fn Solver(comptime Q: type) type {
         goal_limit: usize = 8192,
         remaining: usize = 0,
         cycles: usize = 0,
-        /// The cycles that proved nothing.
-        blind: usize = 0,
+        /// The outermost open goal that a cycle came back to without proving anything.
+        blind: usize = settled,
         /// The lowest goal of the stack that the proofs since the last goal began rest on.
         low: usize = settled,
         /// Without these, types that hold each other are proved again on every path between them.
@@ -320,9 +320,13 @@ pub fn Solver(comptime Q: type) type {
             // Each condition of an adapter asks for the inner iterator's item again: without this, the
             // work doubles or worse with every adapter.
             const again: ?Term = if (s.trace != null) null else if (global) g else try s.answerKey(g);
+            if (again) |k2| if (s.table.proof(k2)) |found| if (try s.same(k2, found.goal, g)) {
+                try s.table.oweAgain(found);
+                s.regional = s.regional or found.regional;
+                return yes;
+            };
             if (again) |k2| if (s.table.answer(k2)) |found| {
-                const holds = found.status != .yes or k2 == g or try eq(s.table, s.ts.get(found.goal).is_projection.term.term(), s.ts.get(g).is_projection.term.term());
-                if (holds) {
+                if (found.status != .yes or try s.same(k2, found.goal, g)) {
                     if (found.reads) s.closure_reads +%= 1;
                     s.regional = s.regional or found.regional;
                     return switch (found.status) {
@@ -373,7 +377,7 @@ pub fn Solver(comptime Q: type) type {
                         s.low = @min(s.low, i);
                         return yes;
                     }
-                    s.blind +%= 1;
+                    s.blind = @min(s.blind, i);
                     return ambiguous;
                 }
                 guarded = guarded or above.cycle == .holds;
@@ -387,11 +391,13 @@ pub fn Solver(comptime Q: type) type {
             };
             const reads = s.closure_reads;
             const before = s.cycles;
-            const blind = s.blind;
             const place = s.depth;
             const below = s.low;
             s.low = settled;
             defer s.low = @min(s.low, below);
+            const unknown = s.blind;
+            s.blind = settled;
+            defer s.blind = @min(s.blind, unknown);
             const inside = s.held.count();
             errdefer s.held.shrinkRetainingCapacity(inside);
             defer if (place == 0) s.held.clearAndFree(s.table.a);
@@ -407,9 +413,21 @@ pub fn Solver(comptime Q: type) type {
             s.regional = false;
             s.uniform = false;
             defer s.regional = s.regional or outside;
-            var result = s.evaluate(g) catch |err| switch (err) {
+            const last = s.trace == null and s.concrete(g);
+            const impls = if (last) s.table.snapshot() else undefined;
+            var result = s.evaluate(g, !last) catch |err| switch (err) {
                 error.InferenceOverflow, error.FoldOverflow, error.BinderOverflow => overflow(g),
-                else => return err,
+                else => {
+                    if (last) s.table.rollback(impls);
+                    return err;
+                },
+            };
+            if (last) if (result.status == .yes) s.table.commit(impls) else {
+                s.table.rollback(impls);
+                if (try bounds.search(s, g, s.table.shallow(try bounds.subject(s, g)))) |found| if (found.status == .yes) {
+                    s.uniform = false;
+                    result = found;
+                };
             };
             const inner = s.regional;
             const regional = result.status == .yes and (inner or (!s.uniform and s.sensitive(g)));
@@ -417,6 +435,16 @@ pub fn Solver(comptime Q: type) type {
             const independent = reads == s.closure_reads;
             // The cache has no room for a debt, so a proof that owes one runs again.
             const indebted = s.table.owed.items.len != snap.owed;
+            // A cycle that ends at this goal or below it leaves nothing open, so a no is final. A yes is that only
+            // where no goal below went without an answer: it can have one where it is asked for next.
+            if (s.low >= place and switch (result.status) {
+                .yes => s.blind == settled,
+                .no => s.blind >= place,
+                .ambiguous, .overflow => false,
+            }) {
+                s.blind = settled;
+                s.cycles = before;
+            }
             if (result.status != .yes) {
                 s.held.shrinkRetainingCapacity(inside);
                 // The next goal at this depth is another one.
@@ -429,7 +457,6 @@ pub fn Solver(comptime Q: type) type {
                 };
                 s.held.shrinkRetainingCapacity(inside);
                 s.low = settled;
-                if (s.blind == blind) s.cycles = before;
             } else {
                 for (s.held.values()[inside..]) |*by| {
                     by.low = @min(by.low, s.low);
@@ -467,7 +494,7 @@ pub fn Solver(comptime Q: type) type {
                 const goal = if (status == .yes) try s.table.resolve(g) else g;
                 if (shared and independent and !indebted and !regional and goal == g) {
                     try s.table.rememberForm(key, status);
-                } else try s.table.remember(.{ .key = k2, .goal = goal, .failed = result.failed, .status = status, .regional = regional, .reads = !independent });
+                } else if (!(indebted and independent and status == .yes and !s.env.isLocal() and try s.table.rememberProof(k2, goal, regional, snap.owed))) try s.table.remember(.{ .key = k2, .goal = goal, .failed = result.failed, .status = status, .regional = regional, .reads = !independent });
             };
             return result;
         }
@@ -479,6 +506,10 @@ pub fn Solver(comptime Q: type) type {
             if (value != .infer or value.infer.kind != .general) return g;
             k.is_projection.term = .of(.ty, .err);
             return s.ts.make(k);
+        }
+        /// Gives `g`, whose answer has the key `k`, the value that `found` has.
+        fn same(s: *Self, k: Term, found: Term, g: Term) !bool {
+            return k == g or try eq(s.table, s.ts.get(found).is_projection.term.term(), s.ts.get(g).is_projection.term.term());
         }
         pub fn ignored(s: *Self, g: Term) !void {
             s.regional = true;
@@ -555,7 +586,28 @@ pub fn Solver(comptime Q: type) type {
             }
             try s.table.owed.append(s.table.a, .{ .def = def, .need = .{ .predicate = @intCast(predicate) }, .args = args });
         }
-        fn evaluate(s: *Self, input: Term) anyerror!Result {
+        /// Whether the bounds in scope are asked after the impls: `u8: Tr` and `<u8 as Tr>::X` name nothing
+        /// that they are about. To compare them with `<T as X>::Y: Tr` takes the value of `T::Y`, whose proof
+        /// can need the same of the next such type. Those that are open already leave the answer provisional,
+        /// so it is found again each time.
+        fn concrete(s: *Self, g: Term) bool {
+            if (s.env == Term.no_args) return false;
+            const args = switch (s.ts.get(g)) {
+                .is_trait => |p| if (p.polarity == .positive and p.regions == 0) p.args else return false,
+                .is_projection => |p| if (p.regions == 0) p.args else return false,
+                else => return false,
+            };
+            const flags = s.ts.flags(args);
+            if (flags.has_param or flags.has_infer or flags.has_placeholder or flags.has_err) return false;
+            // These have bounds of their own, which come first.
+            return switch (s.ts.get(s.ts.items(args)[0].term())) {
+                .dynamic => false,
+                .alias => |a| a.kind == .projection,
+                else => true,
+            };
+        }
+        /// `in_scope`: ask the bounds in scope too.
+        fn evaluate(s: *Self, input: Term, in_scope: bool) anyerror!Result {
             const ts = s.ts;
             const g = try instantiate(s, input, true);
             if (ts.flags(g).has_err) return yes;
@@ -632,7 +684,7 @@ pub fn Solver(comptime Q: type) type {
                     return s.prove(try ts.make(kind));
                 }
             }
-            if (try bounds.search(s, g, t)) |r| return r;
+            if (in_scope) if (try bounds.search(s, g, t)) |r| return r;
             // Only the last field decides a size. The arguments' own values may need it:
             // `struct S(Cell<<*mut S as P>::X>)`, where `impl<T: Sized> P for *mut T`.
             if (kind == .is_trait and ts.flags(args).has_alias) if (s.q.langOf(kind.is_trait.trait)) |l| if (l == .sized or l == .meta_sized) switch (ts.tag(t)) {

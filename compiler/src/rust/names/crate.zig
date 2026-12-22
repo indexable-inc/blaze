@@ -137,6 +137,8 @@ pub const Crate = struct {
     /// Some type here is `blaze::linear` or `blaze::must_handle`.
     obligations: bool = false,
     bytes: usize = 0,
+    /// Names the text of the files that macros read inside another macro's arguments. No buffer shows that text.
+    included: [32]u8 = @splat(0),
     total: usize = 0,
     resolved: usize = 0,
     buffers: List(defs.Source) = .empty,
@@ -424,6 +426,20 @@ pub const Crate = struct {
     }
     pub fn fault(c: *Crate, p: Place, code: defs.Code, msg: Str) !void {
         try c.issues.append(c.a, .{ .place = p, .token = c.ast(p.buffer).token(p.node), .code = code, .text = msg });
+    }
+    /// Refuse the predicates that a `cfg` at `p` asked without the feature for them.
+    pub fn gate(c: *Crate, p: Place, asked: *const @import("cfg.zig").Needs) !void {
+        var each = @constCast(asked).iterator();
+        while (each.next()) |x| {
+            const token: tree.Token = @fromBackingInt(x.value.*);
+            const name = @tagName(x.key);
+            const feature = try c.symbols.intern(name);
+            if (c.enables(feature) or @import("stability.zig").allowed(c, p, token, feature)) continue;
+            // An item's attributes can be read more than once.
+            for (c.issues.items) |f| {
+                if (f.code == .feature_gate and std.meta.eql(f.place, p) and f.token == token) break;
+            } else try c.issues.append(c.a, .{ .place = p, .token = token, .code = .feature_gate, .text = name });
+        }
     }
     pub fn record(c: *Crate, p: Place, r: defs.Partial) !void {
         const old = try c.owners.record(c.a, p, c.ast(p.buffer).rows.len, r);
@@ -802,7 +818,7 @@ test "rust.names prelude, module attributes, opaque expressions and exported con
     try std.testing.expect(c.lookup(c.table.prelude.?, .values, try c.intern("Arg")) != null);
 }
 
-test "rust.names a const closure needs its feature before the blaze edition" {
+test "rust.names a const closure and an unstable cfg need their feature" {
     const fixture = struct {
         threadlocal var text: Str = "";
         fn read(_: A, _: Str) anyerror!Str {
@@ -815,6 +831,13 @@ test "rust.names a const closure needs its feature before the blaze edition" {
         .{ ids.Edition.rust2024, "#![feature(const_closures)] " ++ plain, 0 },
         .{ ids.Edition.blaze, plain, 0 },
         .{ ids.Edition.rust2024, "fn f() { let x = const { || {} }; }", 0 },
+        .{ ids.Edition.rust2024, "#[cfg(version(\"1.42\"))] fn f() {} #[cfg(any(true, target(os = \"x\")))] fn g() {}", 2 },
+        .{ ids.Edition.rust2024, "#[cfg(not(version(\"1.42\")))] fn f() {} struct A { #[cfg_attr(false, x)] a: u8, #[cfg(fmt_debug = \"full\")] b: u8 }", 2 },
+        .{ ids.Edition.rust2024, "macro_rules! m { () => { #[cfg(target_object_format = \"elf\")] fn f() {} } } m!{}", 1 },
+        .{ ids.Edition.rust2024, "#[cfg(ub_checks)] fn f() {} #[cfg(overflow_checks)] fn g() {}", 2 },
+        .{ ids.Edition.rust2024, "#[cfg(false)] mod a { #[cfg(version(\"1.42\"))] fn f() {} }", 0 },
+        .{ ids.Edition.rust2024, "#![feature(cfg_version)] #[cfg(version(\"1.42\"))] fn f() {}", 0 },
+        .{ ids.Edition.rust2024, "#![cfg_attr(version(\"1.42\"), feature(cfg_version))] #[cfg(version(\"1\"))] fn f() {}", 0 },
     }) |case| {
         var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
         defer arena.deinit();

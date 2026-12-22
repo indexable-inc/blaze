@@ -2,6 +2,7 @@
 //! records, constants index local rodata. Global offsets retain producer ABI.
 //! Use scratch arenas. Registry borrows must not outlive the mapping.
 const std = @import("std");
+const general = @import("../fast/general.zig").general;
 const pool = @import("../fast/work_pool.zig");
 const jit = @import("jit_image.zig");
 const summary = @import("fn_summary.zig");
@@ -227,7 +228,7 @@ pub const Build = struct {
     const Shard = struct {
         config: Config,
         pack: ?Pack = null,
-        scratch: std.heap.ArenaAllocator = .init(std.heap.smp_allocator),
+        scratch: std.heap.ArenaAllocator = .init(general),
         indices: std.ArrayList(usize) = .empty,
         failure: ?anyerror = null,
         records: std.ArrayList(Record) = .empty,

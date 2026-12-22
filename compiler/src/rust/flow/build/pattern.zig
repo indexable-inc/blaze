@@ -395,6 +395,12 @@ const Subject = struct {
     }
 };
 
+/// Whether a type in a constant is a struct. Of an enum, `facts` may know only the variants that constants have.
+fn undivided(s: anytype, t: ty.Ty) bool {
+    const first = s.facts.variants.get(.{ .t = t, .index = 0 }) orelse return false;
+    return first.tag == null;
+}
+
 /// What `same` tests, for a guard.
 fn watchConstant(s: anytype, p: g.Place, v: ty.Term, out: *Fakes, depth: usize) anyerror!void {
     if (depth >= nesting.limit) return error.GapPatternDepth;
@@ -411,8 +417,7 @@ fn watchConstant(s: anytype, p: g.Place, v: ty.Term, out: *Fakes, depth: usize) 
         .tuple => |x| for (s.ts.items(x.elems), parts, 0..) |elem, item, i|
             try watchConstant(s, try s.project(p, .{ .field = .{ .index = @intCast(i), .ty = elem.term() } }), item.term(), out, depth + 1),
         .adt => {
-            const first = s.facts.variants.get(.{ .t = t, .index = 0 }) orelse return error.GapConstantPatternPart;
-            const whole = first.tag == null;
+            const whole = undivided(s, t);
             const index: u32 = if (whole) 0 else s.ts.get(parts[0].term()).ct_int.w0;
             const info = s.facts.variants.get(.{ .t = t, .index = index }) orelse return error.GapConstantPatternPart;
             const down = if (whole) p else try s.project(p, .{ .downcast = index });
@@ -495,7 +500,7 @@ fn same(s: anytype, o: hir.Origin, p: g.Place, v: ty.Term, no: g.Block, depth: u
         .tuple => |x| for (s.ts.items(x.elems), parts, 0..) |elem, item, i|
             try same(s, o, try s.project(p, .{ .field = .{ .index = @intCast(i), .ty = elem.term() } }), item.term(), no, depth + 1),
         .adt => {
-            const whole = s.facts.variants.contains(.{ .t = t, .index = 0 }) and s.facts.variants.get(.{ .t = t, .index = 0 }).?.tag == null;
+            const whole = undivided(s, t);
             const index: u32 = if (whole) 0 else s.ts.get(parts[0].term()).ct_int.w0;
             const info = s.facts.variants.get(.{ .t = t, .index = index }) orelse return error.GapConstantPatternPart;
             const down = try within(s, o, p, info, index, no);
@@ -880,6 +885,7 @@ pub fn match(s: anytype, e: hir.Expr, d: g.Place) anyerror!void {
     const o = s.h.expr_origins[i];
     // What the matched value left lives until the enclosing statement ends, since an arm can lend from it.
     const subject = try Subject.evaluate(s, m.value);
+    const scope = s.open();
     var fakes: Fakes = .{};
     for (s.h.list(m.arms)) |arm| {
         if (arm.guard == .none) continue;
@@ -898,6 +904,7 @@ pub fn match(s: anytype, e: hir.Expr, d: g.Place) anyerror!void {
         }
         try s.into(arm.body, d);
         try s.end(arm_mark, o);
+        s.written = null;
         s.finish(.{ .goto = join }, o);
         s.start(next);
     }
@@ -905,6 +912,7 @@ pub fn match(s: anytype, e: hir.Expr, d: g.Place) anyerror!void {
     // The matched value and its temporaries live as long as the statement around the match.
     s.finish(.unreachable_, o);
     s.start(join);
+    try s.close(scope, o);
 }
 
 pub fn scrutinee(s: anytype, e: hir.Expr) anyerror!g.Operand {
@@ -966,6 +974,7 @@ fn condition(s: anytype, e: hir.Expr, yes: g.Block, no: g.Block, legacy: ?*usize
         try subject.bind(s, l.pat, .{ .tested = true }, 0);
         s.finish(.{ .goto = yes }, o);
     } else {
+        s.root = e;
         const cond = try s.operand(e);
         if (s.active.items.len == mark) return s.branch(cond, .bool, 1, yes, no, o);
         const pass = try s.block();

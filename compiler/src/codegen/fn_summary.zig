@@ -1,5 +1,6 @@
 //! Per-function identity and the smaller set of facts observable by callers.
 const std = @import("std");
+const dense = @import("../store/dense.zig");
 const CpuFeatures = @import("../cpu_features.zig").CpuFeatures;
 const ssa = @import("../ir/ssa/mod.zig");
 const Blake3 = std.crypto.hash.Blake3;
@@ -46,13 +47,13 @@ fn put(h: *Blake3, bytes: []const u8) void {
 pub fn summarize(m: *const ssa.Module, f: *const ssa.Function, words: []const u32) FnSummary {
     var h = Blake3.init(.{});
     h.update(&.{ @backingInt(f.ret_type), @backingInt(f.convention) });
-    put(&h, std.mem.sliceAsBytes(f.param_types[0..f.param_count]));
+    put(&h, dense.bytes(f.param_types[0..f.param_count]));
     inline for (.{ .op, .ty, .lhs, .rhs, .aux }) |column|
-        put(&h, std.mem.sliceAsBytes(f.insts.items(column)));
-    put(&h, std.mem.sliceAsBytes(f.blocks.items));
-    put(&h, std.mem.sliceAsBytes(f.block_preds.items));
-    put(&h, std.mem.sliceAsBytes(f.phi_incomings.items));
-    put(&h, std.mem.sliceAsBytes(f.call_args.items));
+        put(&h, dense.bytes(f.insts.items(column)));
+    put(&h, dense.bytes(f.blocks.items));
+    put(&h, dense.bytes(f.block_preds.items));
+    put(&h, dense.bytes(f.phi_incomings.items));
+    put(&h, dense.bytes(f.call_args.items));
 
     var flags: Flags = .{ .is_pure = true, .is_leaf = true, .is_inline_candidate = f.insts.len <= 48 };
     var constant: ?u64 = null;
@@ -96,7 +97,7 @@ pub fn summarize(m: *const ssa.Module, f: *const ssa.Function, words: []const u3
 /// Non-inlined bodies are private. Only publish the observable suffix.
 pub fn summaryHash(s: FnSummary) [32]u8 {
     var h = Blake3.init(.{});
-    h.update(std.mem.asBytes(&s)[@offsetOf(FnSummary, "inline_body_hash")..]);
+    h.update(dense.one(&s)[@offsetOf(FnSummary, "inline_body_hash")..]);
     return finish(&h);
 }
 
@@ -108,7 +109,7 @@ pub fn compiledKey(fn_valid: FnValId, callee_summary_hashes: []const [32]u8, cpu
     std.mem.writeInt(u64, &mask, cpu.mask(), .little);
     h.update(&mask);
     h.update(&fn_valid);
-    put(&h, std.mem.sliceAsBytes(callee_summary_hashes));
+    put(&h, dense.bytes(callee_summary_hashes));
     h.update(&.{tier});
     h.update(target_tag);
     return finish(&h);
