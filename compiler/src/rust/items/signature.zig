@@ -6,6 +6,7 @@ const ty = @import("../types/ty.zig");
 const fold = @import("../types/fold.zig");
 const query = @import("../types/query.zig");
 const Context = @import("context.zig").Context;
+const Said = @import("context.zig").Said;
 const lower = @import("lower.zig");
 const Def = ids.Def;
 const Error = query.Error;
@@ -79,6 +80,9 @@ fn function(q: anytype, d: Def, c: *Context, flags: tree.FnFlags, abi: ids.Symbo
     const args = if (count < buf.len) buf[0 .. count + 1] else try q.a.alloc(ty.Arg, count + 1);
     var has_self = false;
     c.input = true;
+    var said: Said = .{};
+    c.said = &said;
+    c.said_depth = 0;
     for (params[0..count], 0..) |param, i| {
         const input = switch (tr.get(param)) {
             .param_self => |p| blk: {
@@ -97,10 +101,13 @@ fn function(q: anytype, d: Def, c: *Context, flags: tree.FnFlags, abi: ids.Symbo
             },
             else => return q.fail(d, "parameter syntax"),
         };
+        // A receiver says what its reference to Self says, or nothing.
+        if (has_self and i == 0) said = .{};
         args[i] = .of(.ty, input);
     }
     c.input = false;
-    if (ret != .none) c.output = try elidedOutput(q, d, has_self, args[0..count]);
+    c.said = null;
+    c.output = if (has_self) try borrowed(q, d, args[0].term(), said) else said.output();
     const result_ty = if (ret != .none) try lower.lower(q, d, c, ret) else ty.Term.unit;
     args[count] = .of(.ty, if (flags.is_async) try asyncOutput(q, d, c) else result_ty);
     return .{
@@ -108,6 +115,7 @@ fn function(q: anytype, d: Def, c: *Context, flags: tree.FnFlags, abi: ids.Symbo
         .regions = c.regions,
         .constness = if (flags.is_const) .const_ else .not,
         .has_self = has_self,
+        .elided = c.output,
         .is_async = flags.is_async,
     };
 }
@@ -134,71 +142,6 @@ fn constructor(q: anytype, d: Def) Error!query.Signature {
     args[count] = .of(.ty, try q.types.make(.{ .adt = .{ .def = adt, .args = try q.identity(adt) } }));
     return .{ .regions = 0, .sig = try q.types.make(.{ .sig = .{ .tys = try q.types.list(args[0 .. count + 1]), .abi = .empty, .flags = .{} } }), .has_self = false, .constness = .const_ };
 }
-
-// Only lifetimes free at the outer binder count. In particular,
-// fn(&'a T, for<'b> fn(&'b T, &'a T)) -> &T returns &'a T.
-fn outputRegion(q: anytype, d: Def, args: []const ty.Arg) Error!?ty.Region {
-    var scan = Regions{ .ts = q.types };
-    defer scan.spill.deinit(q.types.allocator());
-    for (args) |arg| {
-        _ = scan.visit(arg.term()) catch |err| switch (err) {
-            error.OutOfMemory => return error.OutOfMemory,
-            error.TooDeep => return q.gap(d, "elision nesting"),
-        };
-        if (scan.ambiguous) return null;
-    }
-    return scan.only;
-}
-
-const Regions = struct {
-    ts: ty.Types,
-    depth: u32 = 0,
-    nesting: u32 = 0,
-    only: ?ty.Region = null,
-    ambiguous: bool = false,
-    seen: [16]u64 = undefined,
-    used: usize = 0,
-    spill: IdMap(u64, void) = .empty,
-
-    pub fn visit(self: *Regions, t: ty.Term) error{ OutOfMemory, TooDeep }!ty.Term {
-        if (self.ambiguous or !self.ts.flags(t).has_region) return t;
-        // An alias may duplicate an entire subtree at each expansion.
-        const key = (@as(u64, self.depth) << 32) | @backingInt(t);
-        for (self.seen[0..self.used]) |other| if (other == key) return t;
-        if (self.used < self.seen.len) {
-            self.seen[self.used] = key;
-            self.used += 1;
-        } else if ((try self.spill.getOrPut(self.ts.allocator(), key)).found_existing) return t;
-        if (self.nesting == 256) return error.TooDeep;
-        self.nesting += 1;
-        defer self.nesting -= 1;
-        const kind = self.ts.get(t);
-        switch (kind) {
-            .re_param, .re_static => self.add(t),
-            .re_bound => |r| if (r.depth >= self.depth) {
-                self.add(try self.ts.make(.{ .re_bound = .{ .depth = r.depth - self.depth, .index = r.index } }));
-            },
-            .dynamic => |x| {
-                self.depth += 1;
-                defer self.depth -= 1;
-                // `&dyn Any` says one lifetime: the `'static` comes from the trait or from no reference around it.
-                if (x.region != ty.Term.re_static) _ = try self.visit(x.region);
-                _ = try self.visit(x.preds);
-            },
-            else => {
-                const enters = kind == .fn_ptr;
-                self.depth += @intFromBool(enters);
-                defer self.depth -= @intFromBool(enters);
-                _ = try fold.mapChildren(self.ts, t, self);
-            },
-        }
-        return t;
-    }
-    fn add(self: *Regions, r: ty.Region) void {
-        if (self.only != null and self.only.? != r) self.ambiguous = true;
-        self.only = r;
-    }
-};
 
 pub const Closure = struct {
     def: Def,
@@ -289,53 +232,20 @@ const SelfBorrow = struct {
     }
 };
 
-pub fn elidedOutput(q: anytype, d: Def, has_self: bool, inputs: []const ty.Arg) Error!?ty.Region {
-    if (has_self) {
-        // In `self: Pin<&mut Self>` it is the reference to Self that counts.
-        var borrow: SelfBorrow = .{ .ts = q.types, .self = try lower.selfType(q, d) };
-        _ = borrow.visit(inputs[0].term()) catch |err| switch (err) {
-            error.OutOfMemory => return error.OutOfMemory,
-            error.TooDeep => return q.gap(d, "elision nesting"),
-        };
-        if (borrow.several) return null;
-        if (borrow.region) |r| return r;
-        // A by-value self parameter spells no lifetimes, even if expanding
-        // Self would expose regions from the enclosing impl.
-        const tr = &q.source(d).tree;
-        const first = (try q.active(d, q.node(d).item_fn.params))[0];
-        if (tr.tag(tr.as(.param_self, first).ty) == .ty_self_implicit) return outputRegion(q, d, inputs[1..]);
-    }
-    return outputRegion(q, d, inputs);
+/// In `self: Pin<&mut Self>` it is the reference to Self that counts, whatever else the inputs say.
+fn borrowed(q: anytype, d: Def, receiver: ty.Ty, said: Said) Error!?ty.Region {
+    var borrow: SelfBorrow = .{ .ts = q.types, .self = try lower.selfType(q, d) };
+    _ = borrow.visit(receiver) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        error.TooDeep => return q.gap(d, "elision nesting"),
+    };
+    return if (borrow.several) null else borrow.region orelse said.output();
 }
 
 pub fn declared(q: anytype, d: Def) Error!ty.Ty {
     const f = q.node(d).item_fn;
     if (f.ret == .none) return .unit;
     const sig = try q.signature(d);
-    const terms = q.types.items(q.types.get(sig.sig).sig.tys);
-    const inputs = terms[0 .. terms.len - 1];
-    var c = Context{ .regions = sig.regions };
-    c.output = try elidedOutput(q, d, sig.has_self, inputs);
+    var c = Context{ .regions = sig.regions, .output = sig.elided };
     return lower.lower(q, d, &c, f.ret);
-}
-
-test "rust.items elision visits shared terms under each binder" {
-    const t = std.testing;
-    const global = try t.allocator.create(ty.Global);
-    defer t.allocator.destroy(global);
-    try global.init(t.allocator);
-    defer global.deinit();
-    const ts = ty.Types{ .global = global };
-    const region = try ts.make(.{ .re_bound = .{ .depth = 0, .index = 0 } });
-    const reference = try ts.make(.{ .ref = .{ .ty = .bool, .region = region, .mutability = .not } });
-    const sig = try ts.make(.{ .sig = .{ .tys = try ts.list(&.{ .of(.ty, reference), .of(.ty, .unit) }), .flags = .{}, .abi = .empty } });
-    const ptr = try ts.make(.{ .fn_ptr = .{ .regions = 1, .sig = sig } });
-    var scan = Regions{ .ts = ts };
-    defer scan.spill.deinit(t.allocator);
-    _ = try scan.visit(ptr);
-    try t.expect(scan.only == null);
-    _ = try scan.visit(reference);
-    try t.expectEqual(region, scan.only.?);
-    _ = try scan.visit(.re_static);
-    try t.expect(scan.ambiguous);
 }
