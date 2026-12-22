@@ -173,7 +173,8 @@ fn closure(a: std.mem.Allocator, ts: ty.Types, q: anytype, h: *const hir.Body, t
     };
     if (facts.coroutine == null) return .{ .bodies = try a.dupe(g.Body, &.{done}) };
     const owned = facts.behavior.get(done.locals[1].ty) == .drop;
-    const pair = if (facts.coroutine.?.kind == .gen) try coroutine.generator(a, ts, &done, c.record.yield_ty, owned) else try coroutine.future(a, ts, &done, owned);
+    const payload = if (facts.coroutine.?.kind == .gen) c.record.yield_ty else done.locals[0].ty;
+    const pair = try coroutine.machine(a, ts, &done, c.ty, try future.answer(a, ts, q, &facts, c.ty, payload, h.expr_origins[if (c.record.def == h.owner) @backingInt(h.value) else c.expr]), owned);
     return .{ .bodies = try a.dupe(g.Body, &.{ try expand(a, ts, q, facts, &pair.resume_body), try expand(a, ts, q, facts, &pair.drop_body) }) };
 }
 /// Every drop stays a question about its type. See `stored.zig`.
@@ -189,7 +190,7 @@ pub fn finish(a: std.mem.Allocator, ts: ty.Types, built: *const g.Body, q: anyty
     const plan = try @import("linear.zig").plan(a, ts, built, proven);
     // Where a linear obligation depends on the arguments, this runs again for each of them.
     if (try @import("check/init.zig").check(a, ts, built, plan)) |f| return .{ .fault = f };
-    const settled = try @import("teardown.zig").settle(a, built, plan.reached);
+    var settled = try @import("teardown.zig").settle(a, built, plan.reached);
     const b = &settled;
     if (proven.part != .instance) if (try checked(a, ts, b, q, proven)) |f| return .{ .fault = f };
     // What the graph drops depends on the values of opaque types, and nothing below is proved of them.
@@ -198,16 +199,21 @@ pub fn finish(a: std.mem.Allocator, ts: ty.Types, built: *const g.Body, q: anyty
     const body = try @import("drops/mod.zig").elaborate(a, ts, q, b, facts);
     try validate(&body);
     if (facts.coroutine != null) return .{ .body = body };
-    if (body.phase == .checked) return .{ .body = try coroutine.transform(a, ts, &body) };
     if (comptime @TypeOf(q) != @TypeOf(null)) {
         return .{ .body = try expand(a, ts, q, facts, &body) };
     }
     return .{ .body = body };
 }
-fn checked(a: std.mem.Allocator, ts: ty.Types, b: *const g.Body, q: anytype, facts: @import("build/facts.zig").Facts) !?Fault {
+fn checked(a: std.mem.Allocator, ts: ty.Types, b: *g.Body, q: anytype, facts: @import("build/facts.zig").Facts) !?Fault {
     if (try @import("check/access.zig").check(a, ts, b)) |f| return f;
     if (comptime @TypeOf(q) != @TypeOf(null)) {
-        const proof = try @import("check/loans.zig").prove(a, ts, q, facts.cache orelse return error.MissingSolverCache, b, &facts);
+        const prove = @import("check/loans.zig").prove;
+        const cache = facts.cache orelse return error.MissingSolverCache;
+        var proof = try prove(a, ts, q, cache, b, &facts);
+        if (!proof.held and proof.fault == null and q.kind(b.owner) == .anon_const) {
+            b.eternal = true;
+            proof = try prove(a, ts, q, cache, b, &facts);
+        }
         if (proof.loans == .fault) return proof.loans.fault;
         if (!proof.held) return proof.fault orelse error.GapRegionConstraint;
         if (proof.loans == .gap) return proof.loans.gap;

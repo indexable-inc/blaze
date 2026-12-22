@@ -110,11 +110,11 @@ const Compile = struct {
             i += 1;
             if (tt.ident(tags[i])) {
                 if (last - i < 3 or tags[i + 1] != .colon) return error.InvalidMatcher;
-                const name: Symbol = if (std.mem.eql(u8, self.pat.word(i), "_")) .empty else try self.pat.symbols.intern(self.pat.word(i));
+                const name = try self.pat.symbols.intern(self.pat.word(i));
                 const kind = std.meta.stringToEnum(Fragment, self.pat.word(i + 2)) orelse return error.UnknownFragment;
                 for (self.slots.items) |s| if (s.name == name) return error.DuplicateBinding;
-                const slot: u32 = if (name == .empty) none else @intCast(self.slots.items.len);
-                if (slot != none) try self.slots.append(self.a, .{ .name = name, .path = try self.keep.dupe(u32, self.groups[0..level]) });
+                const slot: u32 = @intCast(self.slots.items.len);
+                try self.slots.append(self.a, .{ .name = name, .path = try self.keep.dupe(u32, self.groups[0..level]) });
                 try self.emit(.{ .capture = .{ .slot = slot, .kind = kind, .at = i } });
                 i += 3;
                 if (kind != .vis) nullable = false;
@@ -640,6 +640,12 @@ test "rust.names NFA empty nested captures, separator forks and local ambiguity"
         const invalid = try tt.lex(a, symbols, src, .rust2021);
         try t.expectError(error.InvalidFragmentFollower, compile(a, a, invalid, 0, @intCast(invalid.tokens.tags.len - 1)));
     }
+    // `_` is a name like another: `$_:tt` takes the `$` that a macro in the body needs.
+    const dollar = try tt.lex(a, symbols, "$_:tt", .rust2021);
+    const taken = (try run(a, dollar, 0, 4, try tt.lex(a, symbols, "$", .rust2021), 0, 1, null)).?;
+    try t.expectEqual(0, taken.depth(try symbols.intern("_")).?);
+    const twice = try tt.lex(a, symbols, "$_:tt $_:tt", .rust2021);
+    try t.expectError(error.DuplicateBinding, compile(a, a, twice, 0, 8));
     const noted = try tt.lex(a, symbols, "a /// said of b\n b", .rust2021);
     const plain = try tt.lex(a, symbols, "a b", .rust2021);
     try t.expect(try run(a, noted, 0, @intCast(noted.tokens.tags.len - 1), plain, 0, 2, null) != null);

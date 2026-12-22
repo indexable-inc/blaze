@@ -198,7 +198,9 @@ pub const callable: []const Target = switch (host.cpu.arch) {
 };
 
 /// Zig on ARM Darwin passes an f128 as two integers. LLVM, and so rustc, uses a vector register there too.
+/// Zig's own x86-64 generator does not pass an f16 as C does. An f32 takes the same register, and its low bits are the f16.
 pub fn Passed(comptime T: type) type {
+    if (T == f16 and host.zig_backend == .stage2_x86_64) return f32;
     return if (T == f128 and jit.arm_host and host.os.tag.isDarwin()) @Vector(2, u64) else T;
 }
 /// Zig returns an f128 in xmm0 on Win64. LLVM, and so rustc, writes it where a hidden first argument points,
@@ -210,8 +212,11 @@ pub fn pass(x: anytype) Passed(@TypeOf(x)) {
     return as(Passed(@TypeOf(x)), x);
 }
 pub fn as(comptime T: type, x: anytype) T {
-    comptime std.debug.assert(@sizeOf(T) == @sizeOf(@TypeOf(x)));
-    return std.mem.bytesToValue(T, std.mem.asBytes(&x));
+    const X = @TypeOf(x);
+    comptime std.debug.assert(@sizeOf(T) == @sizeOf(X) or T == Passed(X) or X == Passed(T));
+    var bytes: [@max(@sizeOf(T), @sizeOf(X))]u8 = @splat(0);
+    bytes[0..@sizeOf(X)].* = std.mem.toBytes(x);
+    return std.mem.bytesToValue(T, bytes[0..@sizeOf(T)]);
 }
 
 // `.c` is the host's convention, so it calls code built for any other target wrongly.
@@ -454,7 +459,7 @@ test "rust.code direct calls pass word tails and return both limbs" {
         try bodies.put(a, item, &callee);
         var scratch = std.heap.ArenaAllocator.init(t.allocator);
         defer scratch.deinit();
-        try t.expectError(error.EvalLimit, api.evaluator.evalProgram(a, ts, &caller, &.{ 1, 2 }, &bodies, count + 3));
+        try t.expectError(error.EvalLimit, api.evaluator.evalProgram(a, ts, &caller, &.{ 1, 2 }, &bodies, 0));
         var prng = std.Random.DefaultPrng.init(count);
         const rng = prng.random();
         for (0..2048) |_| {

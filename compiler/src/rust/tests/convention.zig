@@ -241,7 +241,11 @@ fn build(types: *Types, comptime s: Signature, def: u32) !Built {
 fn fill(rng: std.Random, value: anytype) void {
     switch (@typeInfo(@TypeOf(value.*))) {
         .int => value.* = rng.int(@TypeOf(value.*)),
-        .float => value.* = @floatCast(rng.float(f64)),
+        // Every bit but one that no infinity or NaN is without.
+        .float => |f| {
+            const Bits = @Int(.unsigned, f.bits);
+            value.* = @bitCast(rng.int(Bits) & ~(@as(Bits, 1) << (f.bits - 2)));
+        },
         .@"struct" => |info| inline for (info.field_names) |field| fill(rng, &@field(value, field)),
         else => comptime unreachable,
     }
@@ -410,8 +414,6 @@ test "rust.code convention rows place arguments and results as their documents s
 
 fn agree(comptime target: Target, comptime system: Target, comptime s: Signature, a: A, types: *Types, built: *const Built, rng: std.Random) !bool {
     const ts = types.ts;
-    // Zig's own x86-64 generator, which tools/fast.sh builds with, does not pass f16 as C does.
-    if (host.zig_backend == .stage2_x86_64 and (s.result == .f16 or comptime std.mem.findScalar(Kind, &s.args, .f16) != null)) return false;
     if (target == .sysv and host.zig_backend == .stage2_llvm) {
         // Zig 0.17.1 through LLVM gives two floats on the stack 16 bytes. Clang and Zig's own x86
         // backend give them 8, as the rows above do. Debug builds use LLVM on Windows, not on Linux.

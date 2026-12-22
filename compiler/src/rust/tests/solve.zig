@@ -1335,3 +1335,77 @@ test "rust.body branches, casts and repeats convert as their place asks" {
     t.row("fn f(s:&[u16;4]){let a:&[&[u8];2]=&[s;2];}", .mismatched_types);
     try t.end();
 }
+
+test "rust.body a cast that only a coercion can make says what its operand is" {
+    var t: Table = .{ .after = " #[lang=\"sized\"] trait Z{} trait A<T:?Z>{fn a(&self)->&T;} struct S; impl A<u8> for S{fn a(&self)->&u8{loop{}}} impl A<u16> for S{fn a(&self)->&u16{loop{}}} trait Q{} fn u<T:Q>(t:&T){} fn w<T>(t:&T){} trait M{const D:Self;} struct B<X,Y>{x:X,y:Y} impl<X,Y> B<X,Y>{const D:Self=loop{}; fn n()->Self{loop{}}} enum R<T,E>{Ok(T),Err(E)}" ++
+        " #[lang=\"tuple_trait\"] trait Tu{} #[lang=\"fn_once\"] #[rustc_paren_sugar] trait FnOnce<A:Tu>{#[lang=\"fn_once_output\"] type Output;} #[lang=\"fn_mut\"] #[rustc_paren_sugar] trait FnMut<A:Tu>:FnOnce<A>{} #[lang=\"fn\"] #[rustc_paren_sugar] trait Fn<A:Tu>:FnMut<A>{} trait Fs:Z{type E; fn from_str(s:&u8)->R<Self,Self::E>;} impl Fs for u16{type E=u32; fn from_str(s:&u8)->R<u16,u32>{loop{}}} impl Fs for u64{type E=u8; fn from_str(s:&u8)->R<u64,u8>{loop{}}} fn pf<F,T,E>(f:F)->R<T,E> where F:Fn(&u8)->R<T,E>{loop{}}" };
+    t.row("fn f(s:&S)->&u8{s.a() as &u8}", null);
+    t.row("fn f(s:&S)->&u32{s.a() as &u32}", .unsatisfied_bound);
+    t.row("fn f(){let x=&[] as &[u8];}", null);
+    t.row("fn f()->*const u8{&[] as *const _}", null);
+    t.row("fn f(){let _=&[] as *const u8;}", null);
+    t.row("fn f(){let _=&[] as *const L;} struct L([u8]);", .invalid_cast);
+    t.row("fn f(){let _=&[0u32;0] as *const L;} struct L([u8]);", .invalid_cast);
+    t.row("fn f(){let _=&[] as *const str;}", .invalid_cast);
+    t.row("fn f(){const{let _=&[] as *const str;}}", .invalid_cast);
+    t.row("fn f(){let _=&[0;3] as *const u8;}", .invalid_cast);
+    t.row("fn f<T:?Z>(){let _=&[] as *const T;}", .invalid_cast);
+    t.row("fn f<T:Q>(s:&T){u(s as _)}", null);
+    t.row("fn f<T>(s:&T){u(s as _)}", .unsatisfied_bound);
+    t.row("fn f(){w(&1u8 as _)}", null);
+    t.row("fn f(s:&u8){let p=s as _;}", .type_annotations_needed);
+    t.row("fn f(x:u8)->S{x as S}", .non_primitive_cast);
+    t.row("fn f<T>(x:u8)->T{x as T}", .non_primitive_cast);
+    t.row("fn f(x:u8)->[u8;1]{x as [u8;1]}", .non_primitive_cast);
+    t.row("fn f<X,Y>(x:X)->B<X,Y>{B{x,..B::D}}", null);
+    t.row("fn f<X,Y>(x:X)->B<X,Y>{B{x,..B::n()}}", null);
+    t.row("fn f<X,Y>(x:X)->B<X,Y>{let B{y,..}=B::n(); B{x,y}}", .type_annotations_needed);
+    t.row("fn f()->R<u16,u32>{pf(Fs::from_str)}", null);
+    t.row("fn f()->R<u16,u8>{pf(Fs::from_str)}", .projection_mismatch);
+    t.row("fn f(){pf(Fs::from_str);}", .type_annotations_needed);
+    try t.end();
+}
+
+test "rust.body a called object takes a value for its own dyn parameter" {
+    var t: Table = .{ .after = " #[lang=\"sized\"] trait Z{} #[lang=\"unsize\"] trait Un<T:?Z>{} #[lang=\"tuple_trait\"] trait Tu{} #[lang=\"fn_once\"] #[rustc_paren_sugar] trait FnOnce<A:Tu>{#[lang=\"fn_once_output\"] type Output; fn call_once(self,a:A)->Self::Output;} #[lang=\"fn_mut\"] #[rustc_paren_sugar] trait FnMut<A:Tu>:FnOnce<A>{fn call_mut(&mut self,a:A)->Self::Output;} #[lang=\"fn\"] #[rustc_paren_sugar] trait Fn<A:Tu>:FnMut<A>{fn call(&self,a:A)->Self::Output;} trait D{} struct J<'a>(&'a u8); impl<'a> D for J<'a>{} struct N;" };
+    t.row("fn f(c:&dyn Fn(&mut dyn D)->u8,j:&mut J<'_>)->u8{c(j)}", null);
+    t.row("fn f(c:&dyn Fn(&mut dyn D)->u8,j:&mut N)->u8{c(j)}", .unsatisfied_bound);
+    t.row("fn f(c:&dyn Fn(&mut dyn D)->u8,j:&mut J<'_>)->u16{c(j)}", .mismatched_types);
+    try t.end();
+}
+
+test "rust.body a shift through a reference has the type of its left side, and an undecided binding unsizes" {
+    var shift: Table = .{ .after = " #[lang=\"sized\"] trait Z{} #[lang=\"shl\"] trait Shl<R>{type Output; fn shl(self,r:R)->Self::Output;} impl Shl<u8> for u16{type Output=u16; fn shl(self,r:u8)->u16{0}} impl<'a> Shl<&'a u8> for u16{type Output=u16; fn shl(self,r:&'a u8)->u16{0}} impl<'a> Shl<&'a u8> for i32{type Output=i32; fn shl(self,r:&'a u8)->i32{0}} impl<'a> Shl<&'a u8> for u8{type Output=u8; fn shl(self,r:&'a u8)->u8{0}}" };
+    shift.row("fn f(x:&u8)->u16{1<<x}", null);
+    shift.row("fn f(x:&u8)->u8{let y=1; let z=y<<x; z}", null);
+    shift.row("fn f(x:&u8)->u8{let y=1u16<<x; y}", .mismatched_types);
+    shift.row("fn f(x:&u8)->bool{1<<x}", .mismatched_types);
+    try shift.end();
+    var object: Table = .{ .after = " #[lang=\"sized\"] trait Z{} #[lang=\"unsize\"] trait Un<T:?Z>{} #[lang=\"coerce_unsized\"] trait Cu<T>{} trait D{} impl D for u8{} struct N; #[lang=\"owned_box\"] struct Rc<T:?Z>(*const T); impl<T:?Z+Un<U>,U:?Z> Cu<Rc<U>> for Rc<T>{} trait M<'i>{type T:?Z;} struct C; impl<'i> M<'i> for C{type T=dyn D+'i;} struct P<'i,C:M<'i>>(Rc<C::T>); impl<'i,C:M<'i>> P<'i,C>{fn en(&self,r:Rc<C::T>){}} fn any<T>()->T{loop{}} fn same<T>(a:T,b:T){}" };
+    object.row("fn f(p:&P<'_,C>,r:Rc<u8>){p.en(r)}", null);
+    object.row("fn f(p:&P<'_,C>,r:Rc<N>){p.en(r)}", .unsatisfied_bound);
+    object.row("fn f(b:u8){let a=any(); let d:&dyn D=&a; same(a,b)}", null);
+    object.row("fn f(b:N){let a=any(); let d:&dyn D=&a; same(a,b)}", .unsatisfied_bound);
+    try object.end();
+test "rust.body an element that a macro gives with a false cfg is gone" {
+    const t = std.testing;
+    const head = "macro_rules! m { ($(#[$a:meta])* { $e:expr }) => { $(#[$a])* { $e } } } ";
+    try t.expect(try accepts(head ++ "fn f() -> [u8; 2] { [m!(#[cfg(any())] { Gone::A }), m!(#[cfg(all())] { 1 }), #[cfg(all())] m!({ 2 }), #[cfg(all())] m!(#[cfg(any())] { Gone::B })] }"));
+    try t.expect(try accepts(head ++ "fn f() { g(m!(#[cfg(any())] { Gone::A }), m!({ 1 })) } fn g(_: u8) {}"));
+    try t.expect(!try accepts(head ++ "fn f() -> [u8; 2] { [m!(#[cfg(any())] { 1 }), m!(#[cfg(all())] { 1 })] }"));
+}
+
+test "rust.body a variant behind a written type matches through a reference, and a closure for any lifetime can name one" {
+    var path: Table = .{ .after = " #[lang=\"sized\"] trait Z{} enum H{P,Q,V(u8)} type A=H; impl H{const K:u8=1;}" };
+    path.row("fn f(h:&H)->u8{match h{<H>::P=>1,<A>::Q=>2,_=>3}}", null);
+    path.row("fn f(h:H)->u8{match h{<H>::P=>1,_=>3}}", null);
+    path.row("fn f(h:u8)->u8{match h{<H>::K=>1,_=>3}}", null);
+    path.row("fn f(h:&u8)->u8{match h{<H>::K=>1,_=>3}}", .mismatched_types);
+    path.row("fn f(h:&u8)->u8{match h{<H>::P=>1,_=>3}}", .mismatched_types);
+    path.row("fn f(h:&H)->u8{match h{<H>::V(x)=>1,_=>3}}", true);
+    try path.end();
+    var closure: Table = .{ .after = " #[lang=\"sized\"] trait Z{} #[lang=\"tuple_trait\"] trait Tu{} #[lang=\"fn_once\"] #[rustc_paren_sugar] trait FnOnce<A:Tu>{#[lang=\"fn_once_output\"] type Output;} #[lang=\"fn_mut\"] #[rustc_paren_sugar] trait FnMut<A:Tu>:FnOnce<A>{} #[lang=\"fn\"] #[rustc_paren_sugar] trait Fn<A:Tu>:FnMut<A>{} fn g<'s,F:Fn(&u8,&'s u8)->&'s u8>(f:F){}" };
+    closure.row("fn f<'a>(s:&'a u8){g(|x:&u8,y:&'a u8|->&'a u8{s})}", null);
+    closure.row("fn f<'a>(s:&'a u8){g(|x:&u8,y:&'a u16|->&'a u8{s})}", .unsatisfied_bound);
+    try closure.end();
+}

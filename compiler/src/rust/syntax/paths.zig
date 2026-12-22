@@ -53,8 +53,11 @@ pub fn path(p: *P, mode: Mode) E!t.Index {
         _ = try p.expect(.lt);
         qself = try types.ty(p);
         if (p.eat(.kw_as)) {
+            // `<T as $t>::x` with `$t:ty`: a captured type that is a path is the whole trait.
+            const captured = p.eat(.open_none);
             global = p.eat(.colon_colon);
             try segments(p, .ty);
+            if (captured) _ = try p.expect(.close_none);
             trait_len = @intCast(p.mark() - mark);
         }
         _ = try p.expect(.gt);

@@ -67,7 +67,9 @@ pub fn print(a: A, w: *Io.Writer, table: *const ledger.Table, top: usize) !void 
     if (skipped != 0) try w.print(" ({d} more were not scored)", .{skipped});
     try w.writeAll(". The crates with the most:\n");
     for (crates.items[0..@min(top, crates.items.len)]) |c| {
-        try w.print("{d:>8.2} G {d:>3}%  {s}:", .{ giga(c.sum), c.sum * 100 / total, c.name });
+        var ns: u64 = 0;
+        for (c.root.cells.values) |cell| ns += cell.ns;
+        try w.print("{d:>8.2} G {d:>3}% {d:>6.2} s {d:>5} MiB  {s}:", .{ giga(c.sum), c.sum * 100 / total, giga(ns), c.root.peak >> 20, c.name });
         for (std.enums.values(Rung)) |rung| {
             const cell = c.root.cells.get(rung);
             if (cell.instructions == 0) continue;
@@ -115,7 +117,7 @@ test "rust.session slow names the dearest crates and functions and leaves out wh
     try print(a, &out.writer, &table, 1);
     for ([_]S{
         "4.0 G instructions in 2 crates (1 more were not scored)",
-        "3.00 G  75%  big: code 3.00 (1500000 k each)\n",
+        "3.00 G  75%   0.00 s     0 MiB  big: code 3.00 (1500000 k each)\n",
         "1.500 G  code core::f  lib.rs:7  2 instances  in big\n",
         "2.000 G  in 2 crates: code core::f\n",
     }) |text| try t.expect(std.mem.indexOf(u8, out.written(), text) != null);

@@ -17,7 +17,7 @@ pub fn call(queue: anytype, r: *Rewrite, index: usize, depth: u32) !void {
     const block = &r.blocks[index];
     const c = block.terminator.call;
     const a = r.a;
-    const link = try @import("dispatch.zig").linkName(queue.a, queue.q, queue.ts.get(c.callee.constant.ty).fn_def.def);
+    const link = try @import("dispatch.zig").linkName(queue.q, queue.ts.get(c.callee.constant.ty).fn_def.def);
     const target = queue.out.target orelse return error.GapAssemblyTarget;
     const row = (if (target == .aapcs64 or target == .apple_arm64) arm.find(link) else null) orelse return refuse(queue, link, "");
 

@@ -4,8 +4,6 @@
 //! still in it, and a local that was moved out whole holds nothing.
 const std = @import("std");
 const g = @import("graph.zig");
-const order = @import("order.zig");
-const Next = order.Next;
 const ty = @import("../types/ty.zig");
 const query = @import("../types/query.zig");
 const Def = @import("../ids.zig").Def;
@@ -13,6 +11,9 @@ const Worker = @import("../items/mod.zig").CrateDatabase.Worker;
 const Held = @import("../items/signature.zig").Held;
 const A = std.mem.Allocator;
 const Set = std.DynamicBitSetUnmanaged;
+const Order = @import("order.zig").Order;
+const Work = @import("order.zig").Work;
+const Next = @import("order.zig").Next;
 
 /// For each coroutine in the body of `owner`.
 pub fn compute(q: *Worker, owner: Def) query.Error![]const Held {
@@ -46,22 +47,33 @@ fn examine(q: *Worker, owner: Def) anyerror![]const Held {
 const Row = struct { live: Set, stored: Set, borrowed: Set };
 
 fn types(a: A, ts: ty.Types, b: *const g.Body, captures: anytype) !ty.List {
-    const n = b.locals.len;
-    const rows = try a.alloc(Row, b.blocks.len);
-    for (rows) |*row| row.* = .{ .live = try .initEmpty(a, n), .stored = try .initEmpty(a, n), .borrowed = try .initEmpty(a, n) };
     // Whether a local is only a name for something else, which no thread boundary sees: the
     // address of a static, or a borrow that exists for the check of a match.
-    var named: Set = try .initEmpty(a, n);
+    var named: Set = try .initEmpty(a, b.locals.len);
     for (b.statements) |st| if (st == .assign and st.assign.place.path.len == 0) switch (st.assign.value) {
         .use => |op| if (op == .constant and op.constant.value == .static) named.set(@backingInt(st.assign.place.local)),
         .ref => |r| if (r.kind == .fake) named.set(@backingInt(st.assign.place.local)),
         else => {},
     };
-    var s: Scan = .{ .b = b, .rows = rows, .row = .{ .live = try .initEmpty(a, n), .stored = try .initEmpty(a, n), .borrowed = try .initEmpty(a, n) } };
-    try s.solve(a);
-
     var set: std.array_hash_map.Auto(ty.Ty, void) = .empty;
     for (captures) |cap| try set.put(a, cap.ty, {});
+    const kept = try across(a, b);
+    for (b.locals[b.args + 1 ..], b.args + 1..) |info, l| {
+        if (kept.isSet(l) and (info.name != .empty or !named.isSet(l))) try set.put(a, info.ty, {});
+    }
+    const args = try a.alloc(ty.Arg, set.count());
+    for (args, set.keys()) |*arg, t| arg.* = .of(.ty, t);
+    return ts.list(args);
+}
+
+/// The locals whose value some suspension has to keep.
+pub fn across(a: A, b: *const g.Body) !Set {
+    const n = b.locals.len;
+    const rows = try a.alloc(Row, b.blocks.len);
+    for (rows) |*row| row.* = .{ .live = try .initEmpty(a, n), .stored = try .initEmpty(a, n), .borrowed = try .initEmpty(a, n) };
+    var s: Scan = .{ .b = b, .rows = rows, .row = .{ .live = try .initEmpty(a, n), .stored = try .initEmpty(a, n), .borrowed = try .initEmpty(a, n) } };
+    try s.solve(a);
+    var out: Set = try .initEmpty(a, n);
     for (b.blocks, 0..) |block, i| {
         const y = switch (block.terminator) {
             .yield => |y| y,
@@ -71,27 +83,17 @@ fn types(a: A, ts: ty.Types, b: *const g.Body, captures: anytype) !ty.List {
         s.forward(i);
         // What the yielded value was moved from is gone.
         s.operand(y.value);
-        const after = &rows[@backingInt(y.resume_at)].live;
-        for (b.locals[b.args + 1 ..], b.args + 1..) |info, l| {
-            if (!s.row.stored.isSet(l) or info.name == .empty and named.isSet(l)) continue;
-            const live = l != @backingInt(y.resume_arg.local) and after.isSet(l) or
-                if (y.on_drop) |to| rows[@backingInt(to)].live.isSet(l) else false;
-            if (live or s.row.borrowed.isSet(l)) try set.put(a, info.ty, {});
-        }
+        const after = &s.row.live;
+        after.unsetAll();
+        after.setUnion(rows[@backingInt(y.resume_at)].live);
+        // The resumption writes it first.
+        if (y.resume_arg.path.len == 0) after.unset(@backingInt(y.resume_arg.local));
+        if (y.on_drop) |to| after.setUnion(rows[@backingInt(to)].live);
+        after.setUnion(s.row.borrowed);
+        after.setIntersection(s.row.stored);
+        out.setUnion(after.*);
     }
-    const args = try a.alloc(ty.Arg, set.count());
-    for (args, set.keys()) |*arg, t| arg.* = .of(.ty, t);
-    return ts.list(args);
-}
-
-/// Adds `from` to `into`, and says whether anything was new.
-fn join(into: *Set, from: Set) bool {
-    var new: Set.MaskInt = 0;
-    for (into.masks[0 .. (into.bit_length + @bitSizeOf(Set.MaskInt) - 1) / @bitSizeOf(Set.MaskInt)], from.masks) |*to, bits| {
-        new |= bits & ~to.*;
-        to.* |= bits;
-    }
-    return new != 0;
+    return out;
 }
 
 /// `live` in a row is what a block needs on entry. The others are what it is entered with.
@@ -101,45 +103,52 @@ const Scan = struct {
     row: Row,
 
     fn solve(s: *Scan, a: A) !void {
-        var work: order.Worklist = try .init(a, s.b);
-        const seen = try a.alloc(bool, s.rows.len);
+        const order: Order = try .init(a, s.b);
+        const n = order.blocks.len;
+        const seen = try a.alloc(bool, n);
         @memset(seen, false);
         seen[0] = true;
-        work.push(.entry);
-        while (work.pop()) |block| {
-            const i = @backingInt(block);
+        var work: Work = try .init(a, n, .forward);
+        work.put(0);
+        while (work.pop()) |at| {
+            const i = @backingInt(order.blocks[at]);
             s.enter(i);
             s.forward(i);
-            const written = s.leave(i);
-            var next: Next = .{ .b = s.b, .t = s.b.blocks[i].terminator };
+            s.leave(i);
+            var next: Next = .of(s.b, order.blocks[at]);
             while (next.next()) |to| {
-                const j = @backingInt(to);
-                const into = &s.rows[j];
-                var changed = join(&into.stored, s.row.stored);
-                changed = join(&into.borrowed, s.row.borrowed) or changed;
-                // Only this edge has what the terminator writes.
-                if (written) |w| if (w.to == to and !into.stored.isSet(w.local)) {
-                    into.stored.set(w.local);
+                const into = &s.rows[@backingInt(to)];
+                const j = order.at[@backingInt(to)];
+                var changed = grow(&into.stored, s.row.stored);
+                changed = grow(&into.borrowed, s.row.borrowed) or changed;
+                if (s.written(i, to)) |l| if (!into.stored.isSet(l)) {
+                    into.stored.set(l);
                     changed = true;
                 };
-                if (changed or !seen[j]) work.push(to);
+                if (changed or !seen[j]) work.put(j);
                 seen[j] = true;
             }
         }
-        var again = true;
-        while (again) {
-            again = false;
-            var at = work.order.len;
-            while (at != 0) {
-                at -= 1;
-                const i = @backingInt(work.order[at]);
-                s.row.live.unsetAll();
-                var next: Next = .{ .b = s.b, .t = s.b.blocks[i].terminator };
-                while (next.next()) |to| s.row.live.setUnion(s.rows[@backingInt(to)].live);
-                s.backward(i);
-                if (join(&s.rows[i].live, s.row.live)) again = true;
-            }
+        work = try .init(a, n, .backward);
+        for (0..n) |at| work.put(at);
+        while (work.pop()) |at| {
+            const i = @backingInt(order.blocks[at]);
+            s.row.live.unsetAll();
+            var next: Next = .of(s.b, order.blocks[at]);
+            while (next.next()) |to| s.row.live.setUnion(s.rows[@backingInt(to)].live);
+            s.backward(i);
+            if (grow(&s.rows[i].live, s.row.live)) for (order.before(at)) |from| work.put(from);
         }
+    }
+
+    fn grow(into: *Set, from: Set) bool {
+        const words = (into.bit_length + 63) / 64;
+        var new: u64 = 0;
+        for (into.masks[0..words], from.masks[0..words]) |*x, y| {
+            new |= y & ~x.*;
+            x.* |= y;
+        }
+        return new != 0;
     }
 
     fn enter(s: *Scan, i: usize) void {
@@ -167,23 +176,27 @@ const Scan = struct {
         };
     }
 
-    /// What the end of block `i` does on every way out, and the local that it writes on one of them.
-    fn leave(s: *Scan, i: usize) ?struct { to: g.Block, local: usize } {
+    /// What the end of block `i` does on its way to every other.
+    fn leave(s: *Scan, i: usize) void {
         switch (s.b.blocks[i].terminator) {
             .call => |x| {
                 s.operand(x.callee);
                 for (s.b.operands[x.args.start..][0..x.args.len]) |op| s.operand(op);
-                return if (x.target) |to| .{ .to = to, .local = @backingInt(x.dest.local) } else null;
             },
-            .yield => |x| {
-                s.operand(x.value);
-                return .{ .to = x.resume_at, .local = @backingInt(x.resume_arg.local) };
-            },
+            .yield => |x| s.operand(x.value),
             .switch_int => |x| s.operand(x.value),
             .assert => |x| s.operand(x.cond),
             else => {},
         }
-        return null;
+    }
+
+    /// The local that the end of block `i` writes on its way to `to` only.
+    fn written(s: *const Scan, i: usize, to: g.Block) ?u32 {
+        return switch (s.b.blocks[i].terminator) {
+            .call => |x| if (x.target == to) @backingInt(x.dest.local) else null,
+            .yield => |x| if (x.resume_at == to) @backingInt(x.resume_arg.local) else null,
+            else => null,
+        };
     }
 
     /// A value moved out whole leaves nothing, unless a borrow can still reach where it was.

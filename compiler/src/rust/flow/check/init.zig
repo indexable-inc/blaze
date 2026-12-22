@@ -3,11 +3,12 @@
 const std = @import("std");
 const IdMap = @import("../../map.zig").Map;
 const g = @import("../graph.zig");
-const Worklist = @import("../order.zig").Worklist;
 const ty = @import("../../types/ty.zig");
 const Key = @import("../paths.zig").Key;
 const Origin = @import("../../body/hir.zig").Origin;
 const Fault = @import("../fault.zig").Fault;
+const Order = @import("../order.zig").Order;
+const Work = @import("../order.zig").Work;
 
 const Word = struct {
     unavailable: u64 = 0,
@@ -101,9 +102,10 @@ const Analysis = struct {
     state: []Word,
     /// The obligation words before a switch narrows them for one edge.
     saved: []Word,
-    /// By block, whether control reaches it.
+    order: Order,
+    /// By position.
     seen: []bool,
-    work: Worklist,
+    work: Work,
     origin: Origin,
     fault: ?Fault = null,
     reporting: bool = false,
@@ -123,13 +125,14 @@ const Analysis = struct {
     }
     fn flow(self: *Analysis, target: g.Block, len: usize) void {
         if (self.reporting) return;
-        const seen = &self.seen[@backingInt(target)];
-        var changed = !seen.*;
-        seen.* = true;
+        const at = self.order.at[@backingInt(target)];
+        var changed = !self.seen[at];
         for (self.input(target)[0..len], self.state[0..len]) |*dest, src| {
             if (dest.join(src)) changed = true;
         }
-        if (changed) self.work.push(target);
+        if (!changed) return;
+        self.seen[at] = true;
+        self.work.put(at);
     }
 
     fn unwind(self: *Analysis, action: g.Unwind) void {
@@ -444,7 +447,7 @@ const Analysis = struct {
                         try self.operand(m.found);
                     },
                     .invalid_enum => |op| try self.operand(op),
-                    .overflow, .overflow_neg, .div_by_zero, .rem_by_zero, .null_pointer, .resumed_after_return, .resumed_after_panic, .resumed_after_drop => {},
+                    .overflow, .overflow_neg, .div_by_zero, .rem_by_zero, .null_pointer, .resumed => {},
                 }
                 self.unwind(v.unwind);
             },
@@ -489,16 +492,18 @@ pub fn check(a: std.mem.Allocator, ts: ty.Types, b: *const g.Body, plan: Plan) !
     const inputs = try a.alloc(Word, std.math.mul(usize, n, width) catch return error.OutOfMemory);
     defer a.free(inputs);
     @memset(inputs, .{});
-    const seen = try a.alloc(bool, n);
+    const order: Order = try .init(a, b);
+    defer order.deinit(a);
+    const seen = try a.alloc(bool, order.blocks.len);
     defer a.free(seen);
     @memset(seen, false);
+    const work: Work = try .init(a, order.blocks.len, .forward);
+    defer work.deinit(a);
     const state = try a.alloc(Word, width);
     defer a.free(state);
     const saved = try a.alloc(Word, plan.width());
     defer a.free(saved);
     @memset(state, .{ .unavailable = ~@as(u64, 0) });
-    var scratch: std.heap.ArenaAllocator = .init(a);
-    defer scratch.deinit();
     var analysis: Analysis = .{
         .plan = plan,
         .ts = ts,
@@ -507,8 +512,9 @@ pub fn check(a: std.mem.Allocator, ts: ty.Types, b: *const g.Body, plan: Plan) !
         .inputs = inputs,
         .state = state,
         .saved = saved,
+        .order = order,
         .seen = seen,
-        .work = try .init(scratch.allocator(), b),
+        .work = work,
         .origin = b.blocks[0].origin,
     };
 
@@ -518,14 +524,14 @@ pub fn check(a: std.mem.Allocator, ts: ty.Types, b: *const g.Body, plan: Plan) !
         if (!plan.consumes) plan.arrive(state, l);
     }
     analysis.edge(.entry);
-    while (analysis.work.pop()) |id| try analysis.transfer(id);
+    while (analysis.work.pop()) |at| try analysis.transfer(order.blocks[at]);
     // An additional predecessor can change E0381 to E0382. Only revisit
     // rejected bodies, in stable block order, after all loops converge.
     if (analysis.fault == null) return null;
     analysis.reporting = true;
     analysis.fault = null;
-    for (seen, 0..) |reached, i| {
-        if (!reached) continue;
+    for (order.at, 0..) |at, i| {
+        if (at == @import("../order.zig").none or !seen[at]) continue;
         try analysis.transfer(@fromBackingInt(@as(u32, @intCast(i))));
         if (analysis.fault) |fault| return fault;
     }
