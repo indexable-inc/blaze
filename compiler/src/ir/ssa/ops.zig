@@ -1,4 +1,5 @@
 //! Opcode semantics and operand layout for columnar SSA.
+const std = @import("std");
 pub const IrType = enum(u8) {
     void = 0,
     i1 = 1,
@@ -337,6 +338,30 @@ pub const Op = enum(u8) {
     argument_area = 79,
     trap = 80,
 
+    /// Ends the block of the `call` or `call_indirect` right before it: `aux` runs when the call
+    /// returns, `rhs` when it unwinds. The result of the call exists only on the first edge.
+    unwind = 81,
+    /// The exception pointer. First instruction of a landing pad, the block an `unwind` names in
+    /// `rhs`. A pad has that one predecessor and no phis, so its edge never needs a move.
+    caught = 82,
+
+    pub const Terminator = enum { jump, branch, unwind, ret, trap };
+
+    /// Null for an instruction that does not end a block.
+    pub fn terminator(self: Op) ?Terminator {
+        return switch (self) {
+            .jump => .jump,
+            .branch => .branch,
+            .unwind => .unwind,
+            .ret => .ret,
+            .trap => .trap,
+            else => {
+                std.debug.assert(!self.isTerminator());
+                return null;
+            },
+        };
+    }
+
     // Only these positions carry ValueIds. All other fields are immediates
     // or indices into separate tables (phi inputs are visited by block).
     pub const Operands = enum { none, lhs, pair, triple, arguments, indirect };
@@ -346,11 +371,12 @@ pub const Op = enum(u8) {
 
     fn info(self: Op) Info {
         return switch (self) {
-            .jump, .trap => .{ .operands = .none, .kind = .terminator },
+            .jump, .trap, .unwind => .{ .operands = .none, .kind = .terminator },
             .branch, .ret => .{ .operands = .lhs, .kind = .terminator },
             .block, .atomic_fence => .{ .operands = .none, .kind = .statement },
             .store8, .store16, .store32, .store64, .sfi_store8, .sfi_store64, .atomic_store => .{ .operands = .pair, .kind = .statement },
             .atomic_load => .{ .operands = .lhs, .kind = .effectful },
+            .caught => .{ .operands = .none, .kind = .effectful },
             .atomic_rmw_add, .atomic_rmw_sub, .atomic_rmw_xchg, .atomic_rmw_and, .atomic_rmw_or, .atomic_rmw_xor => .{ .operands = .pair, .kind = .effectful },
             .atomic_cas => .{ .operands = .triple, .kind = .effectful },
             .call, .syscall => .{ .operands = .arguments, .kind = .effectful },

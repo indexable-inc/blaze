@@ -260,8 +260,8 @@ const Graph = struct {
                 const a = g.f.callArgsOf(i);
                 try w.inst(14, dst, if (a.len > 0) try g.use(a[0], i) else dst, if (a.len > 1) try g.use(a[1], i) else dst, @intCast(a.len), x.aux);
             },
-            .block, .trap, .jump, .branch, .ret, .nop => return error.BadLayout,
-            .str_ptr, .fn_ptr, .global_addr, .extern_addr, .argument_area, .stack_alloc, .udiv, .sdiv, .urem, .asr, .select, .syscall, .memchr, .subs_b, .call_indirect, .fadd, .fsub, .fmul, .fdiv, .fcmp_eq, .fcmp_ne, .fcmp_lt, .fcmp_le, .reinterpret, .float_resize, .fneg, .fsqrt, .u64_to_f64, .i64_to_f64, .f64_to_u64, .f64_to_i64, .atomic_load, .atomic_store, .atomic_rmw_add, .atomic_rmw_sub, .atomic_rmw_xchg, .atomic_rmw_and, .atomic_rmw_or, .atomic_rmw_xor, .atomic_cas, .atomic_fence => return error.UnsupportedOperation,
+            .block, .trap, .jump, .branch, .unwind, .ret, .nop => return error.BadLayout,
+            .caught, .str_ptr, .fn_ptr, .global_addr, .extern_addr, .argument_area, .stack_alloc, .udiv, .sdiv, .urem, .asr, .select, .syscall, .memchr, .subs_b, .call_indirect, .fadd, .fsub, .fmul, .fdiv, .fcmp_eq, .fcmp_ne, .fcmp_lt, .fcmp_le, .reinterpret, .float_resize, .fneg, .fsqrt, .u64_to_f64, .i64_to_f64, .f64_to_u64, .f64_to_i64, .atomic_load, .atomic_store, .atomic_rmw_add, .atomic_rmw_sub, .atomic_rmw_xchg, .atomic_rmw_and, .atomic_rmw_or, .atomic_rmw_xor, .atomic_cas, .atomic_fence => return error.UnsupportedOperation,
         }
     }
 
@@ -279,9 +279,16 @@ const Graph = struct {
             next = blk.inst_end;
             const pos = next - 1;
             const term = g.f.insts.get(pos);
-            if (!term.op.isTerminator()) return error.MissingTerminator;
-            if (term.op != .ret) try g.edge(b, term.aux, pos);
-            if (term.op == .branch) try g.edge(b, term.rhs, pos);
+            switch (term.op.terminator() orelse return error.MissingTerminator) {
+                .ret => {},
+                .jump => try g.edge(b, term.aux, pos),
+                .branch => {
+                    try g.edge(b, term.aux, pos);
+                    try g.edge(b, term.rhs, pos);
+                },
+                // The wire format has neither.
+                .unwind, .trap => return error.MissingTerminator,
+            }
             for (blk.inst_start..next) |i| {
                 g.calls[i] = last_call;
                 if (!have_void_operand and ops[i].producesValue()) {
@@ -313,7 +320,7 @@ const Graph = struct {
             const count = try narrow(u16, (w.bytes.items.len - at - 2) / 16);
             std.mem.writeInt(u16, w.bytes.items[at..][0..2], count, .little);
             const t = g.f.insts.get(pos);
-            switch (t.op) {
+            switch (t.op.terminator() orelse return error.MissingTerminator) {
                 .ret => {
                     try w.put(u8, 0);
                     try w.put(u16, if (t.lhs == ssa.NONE) void_operand else try g.use(t.lhs, pos));
@@ -331,7 +338,7 @@ const Graph = struct {
                     try g.args(b, t.rhs, pos);
                     try g.args(b, t.aux, pos);
                 },
-                else => return error.MissingTerminator,
+                .unwind, .trap => return error.MissingTerminator,
             }
         }
     }

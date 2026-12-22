@@ -152,7 +152,7 @@ pub fn optimizePass(comptime level: OptLevel, allocator: Allocator, func: *Funct
             const ty = tys[i];
             defer if (!release and ops[i] == .const_u64) scalar.shareConst(i, ty, &dev_consts);
             switch (op) {
-                .load8, .load16, .load32, .load64, .sfi_load8, .sfi_load64, .udiv, .sdiv, .urem, .branch, .trap, .jump, .ret => try stores.flush(),
+                .load8, .load16, .load32, .load64, .sfi_load8, .sfi_load64, .udiv, .sdiv, .urem, .branch, .trap, .jump, .unwind, .ret => try stores.flush(),
                 .atomic_load, .atomic_store, .atomic_rmw_add, .atomic_rmw_sub, .atomic_rmw_xchg, .atomic_rmw_and, .atomic_rmw_or, .atomic_rmw_xor, .atomic_cas, .atomic_fence => {
                     try stores.flush();
                     stores.clear();
@@ -245,7 +245,7 @@ pub fn optimizePass(comptime level: OptLevel, allocator: Allocator, func: *Funct
                         a.* = canonical[a.*];
                     }
                 },
-                .param, .argument_area, .stack_alloc, .block, .trap, .jump, .atomic_fence, .nop => {},
+                .param, .argument_area, .stack_alloc, .block, .trap, .jump, .unwind, .caught, .atomic_fence, .nop => {},
             }
 
             const width = op.accessWidth();

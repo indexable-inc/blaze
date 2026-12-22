@@ -129,7 +129,7 @@ pub const Batch = struct {
                     }
                     cursor += count;
                 } else b.args[j] = switch (x.op) {
-                    .const_u64, .param, .fn_ptr, .str_ptr, .global_addr, .extern_addr, .argument_area, .stack_alloc, .block, .trap, .jump, .atomic_fence, .nop, .phi, .call, .syscall => ssa.NONE,
+                    .const_u64, .param, .fn_ptr, .str_ptr, .global_addr, .extern_addr, .argument_area, .stack_alloc, .block, .trap, .jump, .unwind, .caught, .atomic_fence, .nop, .phi, .call, .syscall => ssa.NONE,
                     .atomic_load, .load8, .load16, .load32, .load64, .sfi_load8, .sfi_load64, .reinterpret, .float_resize, .fneg, .fsqrt, .u64_to_f64, .i64_to_f64, .f64_to_u64, .f64_to_i64, .branch, .ret, .copy => pair(x.lhs, none),
                     else => pair(x.lhs, x.rhs),
                 };
