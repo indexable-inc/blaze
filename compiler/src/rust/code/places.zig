@@ -360,7 +360,7 @@ pub fn reserve(c: *C, a: std.mem.Allocator, glue: ?*const @import("dispatch.zig"
     for (c.body.blocks) |block| if (block.terminator == .drop) {
         const p = block.terminator.drop.place;
         const s = try Slot.of(c, p);
-        if (try @import("dispatch.zig").resolve(glue, s.t) != .trivial) try reservePlace(c, a, p);
+        if (try @import("dispatch.zig").resolve(glue, s.t, block.terminator.drop) != .trivial) try reservePlace(c, a, p);
     };
 }
 

@@ -116,7 +116,7 @@ const Machine = struct {
 const no_runtime = @import("builtin").os.tag == .windows;
 
 const prelude = mono.closure_fixture[0..std.mem.indexOf(u8, mono.closure_fixture, "#[unsafe(no_mangle)]").?] ++
-    \\#[lang="drop"] trait Dispose {fn drop(&mut self);}
+    \\#[lang="drop"] trait Dispose {fn drop(&mut self);} #[lang="drop_glue"] fn drop_glue<T>(_: &mut T) {}
     \\#[lang="clone"] trait Dup:Sized {fn clone(&self)->Self;}
     \\#[lang="panic_bounds_check"] fn bounds(i:usize,n:usize)->!{raise()}
     \\#[lang="panic_cannot_unwind"] fn cannot()->!{unsafe{stop()}}

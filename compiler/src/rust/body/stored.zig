@@ -70,13 +70,13 @@ pub fn checked(q: *Worker, d: Def) query.Error!*const Checked {
 
 /// Memory that a worker's checks share. A check can need the value of a constant, whose body is
 /// checked meanwhile, so it is emptied only between outermost checks.
-const Room = struct {
+pub const Room = struct {
     solved: Solved,
     arena: std.heap.ArenaAllocator,
     local: ty.Types.Local,
     depth: u32,
 
-    fn enter(q: *Worker) A.Error!*Room {
+    pub fn enter(q: *Worker) A.Error!*Room {
         const room: *Room = if (q.checker) |known| @ptrCast(@alignCast(known)) else new: {
             const backing = q.query_scratch orelse q.a;
             const room = try q.a.create(Room);
@@ -189,7 +189,7 @@ fn pack(a: A, b: Checked.Body) A.Error!Checked.Body {
 }
 
 /// Whether `v` names a term of the check's own interner.
-fn lent(v: anytype) bool {
+pub fn lent(v: anytype) bool {
     const V = @TypeOf(v);
     if (V == ty.Term) return @backingInt(v) & ty.local_bit != 0;
     switch (@typeInfo(V)) {
@@ -243,7 +243,7 @@ fn points(comptime V: type) bool {
 }
 
 /// The same value in memory of its own, without room to grow.
-fn copy(a: A, v: anytype) A.Error!@TypeOf(v) {
+pub fn copy(a: A, v: anytype) A.Error!@TypeOf(v) {
     const V = @TypeOf(v);
     if (comptime !points(V)) return v;
     switch (@typeInfo(V)) {

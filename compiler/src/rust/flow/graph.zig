@@ -229,6 +229,8 @@ pub const Body = struct {
     written: []const Written = &.{},
     /// Of a promoted constant, which has no statements that only the borrow check reads.
     claims: []const Claim = &.{},
+    /// The locals from here on belong to drops: flags, tags and what a teardown borrows.
+    owing: u32 = std.math.maxInt(u32),
     /// Of a closure: the captures held by value whose binding is not `mut`.
     frozen: []const bool = &.{},
 
@@ -246,7 +248,8 @@ pub fn placeType(ts: ty.Types, locals: []const LocalInfo, projections: []const P
 
 pub fn stepType(ts: ty.Types, t: ty.Ty, step: Projection) !ty.Ty {
     return switch (step) {
-        .deref => switch (ts.get(t)) {
+        // The pointer in a box has a pattern that says it is not null.
+        .deref => switch (ts.get(ts.bare(t))) {
             inline .ref, .ptr => |x| x.ty,
             // Only a box is dereferenced without its trait, and its contents are its first argument.
             .adt => |x| ts.items(x.args)[0].term(),

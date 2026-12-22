@@ -81,7 +81,7 @@ test "rust.mono recursion, repeated demands, scalar data and named failures" {
         .{ "fn leaf()->i32 { let x=37; let f=|| x; f() }", 3 },
         .{ "fn leaf()->i32 { let x=34; let y=3; let f=move || x+y; f() }", 3 },
         .{ "fn leaf()->i32 { let x=34; let y=3; let f=|| x+y; f() }", 3 },
-        .{ "#[lang=\"drop\"] trait D{} #[lang=\"copy\"] trait C{} struct Own(i32); fn take(x:Own)->Own { let f=move || x; f() } fn leaf()->i32 { take(Own(37)).0 }", 4 },
+        .{ "#[lang=\"drop\"] trait D{} #[lang=\"drop_glue\"] fn drop_glue<T>(_: &mut T) {} #[lang=\"copy\"] trait C{} struct Own(i32); fn take(x:Own)->Own { let f=move || x; f() } fn leaf()->i32 { take(Own(37)).0 }", 4 },
         .{ "fn f()->i32{37} fn leaf()->i32 { let p:fn()->i32=f; p() }", 3 },
         .{ "trait Get { fn get(&self)->i32; } impl Get for i32 { fn get(&self)->i32{37} } fn leaf()->i32{ 3i32.get() }", 3 },
         .{ "#[lang=\"unsize\"] trait Widen<T:PointeeSized>:PointeeSized{} trait Get { fn get(&self)->i32; } impl Get for i32 { fn get(&self)->i32{37} } fn call(x:&dyn Get)->i32{x.get()} fn leaf()->i32{let n=3i32; call(&n)}", 4 },
@@ -91,7 +91,7 @@ test "rust.mono recursion, repeated demands, scalar data and named failures" {
         .{ "fn length(_: &str)->i32{37} fn leaf()->i32{length(\"a\\nb\")}", 3 },
         .{ "mod local { #[unsafe(no_mangle)] pub extern \"C\" fn handle(x:i32)->i32{x} } unsafe extern \"C\" { #[link_name=\"handle\"] fn request(x:i32)->i32; } fn leaf()->i32 { unsafe { request(37) } }", 3 },
         .{ "mod provider { #[rustc_std_internal_symbol] pub unsafe fn work(x:i32)->i32{x} } unsafe extern \"Rust\" { #[rustc_std_internal_symbol] fn work(x:i32)->i32; } fn leaf()->i32 { unsafe { work(37) } }", 3 },
-        .{ "#[lang=\"drop\"] trait D{} #[lang=\"copy\"] trait C{} struct One(i32); mod provider { #[rustc_std_internal_symbol] pub unsafe extern \"C\" fn __rdl_work(x:i32)->i32{x} } unsafe extern \"Rust\" { #[rustc_std_internal_symbol] fn __rust_work(x:One)->i32; } fn leaf()->i32 { unsafe { __rust_work(One(37)) } }", 4 },
+        .{ "#[lang=\"drop\"] trait D{} #[lang=\"drop_glue\"] fn drop_glue<T>(_: &mut T) {} #[lang=\"copy\"] trait C{} struct One(i32); mod provider { #[rustc_std_internal_symbol] pub unsafe extern \"C\" fn __rdl_work(x:i32)->i32{x} } unsafe extern \"Rust\" { #[rustc_std_internal_symbol] fn __rust_work(x:One)->i32; } fn leaf()->i32 { unsafe { __rust_work(One(37)) } }", 4 },
         .{ "mod provider { #[panic_handler] fn stop(x:i32)->i32{x} } unsafe extern \"Rust\" { #[lang=\"panic_impl\"] fn hook(x:i32)->i32; } fn leaf()->i32 { unsafe { hook(37) } }", 3 },
         .{ "#[rustc_intrinsic] fn rotate_left<T>(x:T,n:u32)->T; fn leaf()->i32{rotate_left(1u128,3u32) as i32}", 2 },
         .{ "const K:i32=42; fn leaf()->i32{ K }", 2 },
@@ -128,7 +128,7 @@ test "rust.mono constants and statics keep their memory from evaluation to nativ
         \\#[lang="meta_sized"] pub trait MetaSized: PointeeSized {}
         \\#[lang="sized"] pub trait Sized: MetaSized {}
         \\#[lang="copy"] trait Copy {} impl Copy for i32 {} impl Copy for u8 {} impl Copy for u16 {} impl<T> Copy for &T {}
-        \\#[lang="freeze"] unsafe auto trait Freeze {} #[lang="sync"] unsafe auto trait Sync {} #[lang="drop"] trait Drop { fn drop(&mut self); }
+        \\#[lang="freeze"] unsafe auto trait Freeze {} #[lang="sync"] unsafe auto trait Sync {} #[lang="drop"] trait Drop { fn drop(&mut self); } #[lang="drop_glue"] fn drop_glue<T>(_: &mut T) {}
         \\#[lang="panic_bounds_check"] fn failed(_: usize, _: usize) -> ! { loop {} }
         \\#[lang="unsafe_cell"] struct Cell<T>{v:T}
         \\#[lang="unsize"] trait Unsize<T: PointeeSized>: PointeeSized {} #[lang="coerce_unsized"] trait CoerceUnsized<T> {}

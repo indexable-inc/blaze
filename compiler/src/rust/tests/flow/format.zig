@@ -14,7 +14,7 @@ test "rust.flow format uses the resolved constructor per piece and borrows its i
             \\fn f(x:i32,n:usize){x+n;}
             \\#[lang="sized"] trait S {}
             \\#[lang="copy"] trait C {}
-            \\#[lang="drop"] trait D {}
+            \\#[lang="drop"] trait D {} #[lang="drop_glue"] fn drop_glue<T>(_: &mut T) {}
             \\#[lang="format_argument"] struct Slot<'a>(&'a u8);
             \\#[lang="format_arguments"] struct Packet<'a>(&'a u8);
             \\impl<'a> Slot<'a> {

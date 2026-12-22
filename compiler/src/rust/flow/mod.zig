@@ -5,7 +5,9 @@ const typed = @import("../body/typed.zig");
 const ty = @import("../types/ty.zig");
 const ids = @import("../ids.zig");
 const g = @import("graph.zig");
+pub const stored = @import("stored.zig");
 pub const coroutine = @import("drops/coroutine.zig");
+pub const tidy = @import("drops/tidy.zig");
 pub const build = @import("build/mod.zig").build;
 pub const validate = @import("validate.zig").validate;
 pub const Part = @import("build/facts.zig").Part;
@@ -127,21 +129,18 @@ pub fn lower(a: std.mem.Allocator, ts: ty.Types, b: *const g.Body) !Result {
 pub fn finish(a: std.mem.Allocator, ts: ty.Types, built: *const g.Body, q: anytype, facts: @import("build/facts.zig").Facts) !Result {
     try validate(built);
     const plan = try @import("linear.zig").plan(a, ts, built, facts);
-    // What an instance owes depends on its types, so this runs for each one.
+    // Where a linear obligation depends on the arguments, this runs again for each of them.
     if (try @import("check/init.zig").check(a, ts, built, plan)) |f| return .{ .fault = f };
     const settled = try @import("teardown.zig").settle(a, built, plan.reached);
     const b = &settled;
     if (facts.part != .instance) if (try checked(a, ts, b, q, facts)) |f| return .{ .fault = f };
-    // What runs a task is made from the finished graph, and its own checks come after that.
-    if (facts.part == .proof and facts.context == null and !facts.generator) return .{ .body = b.* };
     const body = try @import("drops/mod.zig").elaborate(a, ts, q, b, facts);
     try validate(&body);
     if (facts.context != null or facts.generator) return .{ .body = body };
     if (body.phase == .checked) return .{ .body = try coroutine.transform(a, ts, &body) };
     if (comptime @TypeOf(q) != @TypeOf(null)) {
-        const expanded = try @import("drops/glue.zig").expand(a, ts, q, facts.cache orelse return error.MissingSolverCache, &body);
-        if (expanded.blocks.ptr != body.blocks.ptr) try validate(&expanded);
-        return .{ .body = expanded };
+        const lowered = try @import("drops/boxes.zig").lower(a, ts, q, facts.cache orelse return error.MissingSolverCache, &body);
+        return .{ .body = try tidy.tidy(a, lowered) };
     }
     return .{ .body = body };
 }

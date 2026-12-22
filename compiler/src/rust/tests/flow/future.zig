@@ -18,7 +18,7 @@ test "rust.flow async context on initial poll and after pending" {
             \\async fn immediate()->bool {true}
             \\#[lang="sized"] trait S {}
             \\#[lang="copy"] trait C {}
-            \\#[lang="drop"] trait D {}
+            \\#[lang="drop"] trait D {} #[lang="drop_glue"] fn drop_glue<T>(_: &mut T) {}
             \\#[lang="future_trait"] trait F { #[lang="future_output"] type O; }
             \\#[lang="pin"] struct Holder<T>(T);
             \\#[lang="Context"] struct Task;

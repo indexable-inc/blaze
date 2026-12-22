@@ -3,7 +3,7 @@ const std = @import("std");
 test "rust.code atomics of every width and pointers, and addresses as numbers" {
     const dispatch = @import("../programs.zig");
     const prelude =
-        \\#[lang="copy"] trait Duplicable {} #[lang="drop"] trait Dispose {} #[lang="panic_bounds_check"] fn bounds(i:usize,n:usize)->!{loop{}}
+        \\#[lang="copy"] trait Duplicable {} #[lang="drop"] trait Dispose {} #[lang="drop_glue"] fn drop_glue<T>(_: &mut T) {} #[lang="panic_bounds_check"] fn bounds(i:usize,n:usize)->!{loop{}}
         \\enum O{Relaxed,Release,Acquire,AcqRel,SeqCst}
         \\#[rustc_intrinsic] unsafe fn atomic_load<T,const R:O,const V:bool>(p:*const T)->T;
         \\#[rustc_intrinsic] unsafe fn atomic_store<T,const R:O,const V:bool>(p:*mut T,v:T);
@@ -86,7 +86,7 @@ test "rust.code atomics of every width and pointers, and addresses as numbers" {
 test "rust.code three way comparison gives the ordering enum" {
     const dispatch = @import("../programs.zig");
     try dispatch.expectSource(
-        \\#[lang="copy"] trait Duplicable {} #[lang="drop"] trait Dispose {}
+        \\#[lang="copy"] trait Duplicable {} #[lang="drop"] trait Dispose {} #[lang="drop_glue"] fn drop_glue<T>(_: &mut T) {}
         \\#[repr(i8)] enum Order{Less=-1,Equal=0,Greater=1}
         \\#[rustc_intrinsic] const fn three_way_compare<T>(x:T,y:T)->Order;
         \\const fn digit(o:Order)->i32{match o {Order::Less=>1,Order::Equal=>2,Order::Greater=>3}}
@@ -102,7 +102,7 @@ test "rust.code three way comparison gives the ordering enum" {
 test "rust.code fills, overlapping copies and volatile accesses" {
     const dispatch = @import("../programs.zig");
     const prelude =
-        \\#[lang="copy"] trait Duplicable {} #[lang="drop"] trait Dispose {} #[lang="panic_bounds_check"] const fn bounds(i:usize,n:usize)->!{loop{}}
+        \\#[lang="copy"] trait Duplicable {} #[lang="drop"] trait Dispose {} #[lang="drop_glue"] fn drop_glue<T>(_: &mut T) {} #[lang="panic_bounds_check"] const fn bounds(i:usize,n:usize)->!{loop{}}
         \\#[rustc_intrinsic] const unsafe fn write_bytes<T>(d:*mut T,v:u8,n:usize);
         \\#[rustc_intrinsic] const unsafe fn copy<T>(s:*const T,d:*mut T,n:usize);
         \\#[rustc_intrinsic] const unsafe fn volatile_set_memory<T>(d:*mut T,v:u8,n:usize);
@@ -143,7 +143,7 @@ test "rust.code fills, overlapping copies and volatile accesses" {
 }
 
 const reflective =
-    \\#[lang="copy"] trait Duplicable {} #[lang="drop"] trait Dispose {} #[lang="panic_bounds_check"] fn bounds(i:usize,n:usize)->!{loop{}}
+    \\#[lang="copy"] trait Duplicable {} #[lang="drop"] trait Dispose {} #[lang="drop_glue"] fn drop_glue<T>(_: &mut T) {} #[lang="panic_bounds_check"] fn bounds(i:usize,n:usize)->!{loop{}}
     \\#[lang="panic_nounwind"] const fn quiet(s:&'static str)->!{unsafe{unreachable()}}
     \\#[rustc_intrinsic] const unsafe fn unreachable()->!;
     \\#[rustc_intrinsic] const fn type_id<T:PointeeSized>()->Id;
@@ -231,7 +231,7 @@ test "rust.code a type's identity does not depend on what else a build holds" {
 test "rust.code places of fields, counts, masks, boxes and caught panics" {
     const dispatch = @import("../programs.zig");
     const prelude =
-        \\#[lang="copy"] trait Duplicable {} #[lang="drop"] trait Dispose {}
+        \\#[lang="copy"] trait Duplicable {} #[lang="drop"] trait Dispose {} #[lang="drop_glue"] fn drop_glue<T>(_: &mut T) {}
         \\#[rustc_intrinsic] #[lang="offset_of"] const fn offset_of<T:PointeeSized>(variant:u32,field:u32)->usize;
         \\#[rustc_intrinsic] const fn variant_count<T>()->usize;
         \\#[rustc_intrinsic] const fn blaze_int_cast<S,D>(x:S)->D;
@@ -303,7 +303,7 @@ test "rust.code refuses the filled values that rustc refuses" {
 
 test "rust.code a niche of sixteen bytes in each half and across both" {
     try @import("../programs.zig").expectSource(
-        \\#[lang="copy"] trait Duplicable {} #[lang="drop"] trait Dispose {}
+        \\#[lang="copy"] trait Duplicable {} #[lang="drop"] trait Dispose {} #[lang="drop_glue"] fn drop_glue<T>(_: &mut T) {}
         \\#[rustc_builtin_macro(pattern_type)] macro_rules! pattern_type {($($t:tt)*)=>{}} #[rustc_intrinsic] const fn size_of<T>()->usize; #[rustc_intrinsic] const unsafe fn transmute<T,U>(x:T)->U;
         \\struct Low(pattern_type!(u128 is 1..)); struct High(pattern_type!(u128 is 0..=0xffffffffffffffff_fffffffffffffffc)); struct Mid(pattern_type!(u128 is 0..=0xfffffffffffffffe));
         \\enum One{Empty,Full(Low)} enum Two{A,Full(High),B} enum Three{A,B,Full(Mid)} struct Held(u8,Two);
@@ -342,7 +342,7 @@ test "rust.code barriers and hints are the instructions that rustc emits" {
     const native: std.meta.Tag(@FieldType(Barrier.Row, "code")) = if (@import("builtin").cpu.arch == .aarch64) .aarch64 else .x86_64;
     var declared: std.ArrayList(u8) = .empty;
     var calls: std.ArrayList(u8) = .empty;
-    try declared.appendSlice(a, "#[lang=\"copy\"] trait Duplicable {} #[lang=\"drop\"] trait Dispose {} const SY:i32=15; unsafe extern \"llvm-intrinsic\"{");
+    try declared.appendSlice(a, "#[lang=\"copy\"] trait Duplicable {} #[lang=\"drop\"] trait Dispose {} #[lang=\"drop_glue\"] fn drop_glue<T>(_: &mut T) {} const SY:i32=15; unsafe extern \"llvm-intrinsic\"{");
     for (Barrier.rows) |row| if (row.code == native) {
         const n = Barrier.options(row.kind);
         try declared.print(a, "#[link_name=\"{s}\"] fn {t}({s});", .{ row.link, row.kind, if (n == 0) "" else "_:i32" });

@@ -670,28 +670,4 @@ pub const Promotions = struct {
         for (self.entries.items) |body| try @import("../validate.zig").validate(body);
         return self.entries.items;
     }
-
-    /// The same constants in memory of `a`, for a body that outlives the arena it was built in.
-    pub fn dupe(a: std.mem.Allocator, all: []const *const g.Body) ![]const *const g.Body {
-        const out = try a.alloc(*const g.Body, all.len);
-        for (all, out) |from, *to| {
-            const body = try a.create(g.Body);
-            body.* = try columns(a, from.*);
-            // The check is over by then, and only it reads them.
-            body.written = &.{};
-            body.claims = &.{};
-            body.promoted = out;
-            to.* = body;
-        }
-        return out;
-    }
 };
-
-pub fn columns(a: std.mem.Allocator, body: g.Body) !g.Body {
-    var out = body;
-    inline for (.{ "locals", "blocks", "statements", "statement_origins", "operands", "projections", "targets", "annotations" }) |field| {
-        const slice = @field(body, field);
-        @field(out, field) = try a.dupe(std.meta.Elem(@TypeOf(slice)), slice);
-    }
-    return out;
-}

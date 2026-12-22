@@ -118,6 +118,7 @@ pub fn Database(comptime Names: type) type {
         /// Answers that need a checked body, given by the parts above. Null in tests of items alone.
         pub const Above = struct {
             checked: *const fn (*Worker, Def) Error!query.Stored,
+            graph: *const fn (q: *Worker, d: Def, in_const: bool) Error!query.Stored,
             closures: *const fn (*Worker, Def) Error![]const @import("signature.zig").Closure,
             /// The value of a constant that a type names, for arguments without regions and inference variables.
             constant: *const fn (*Worker, Def, ty.Term) A.Error!query.Answer,
@@ -292,6 +293,14 @@ pub fn Database(comptime Names: type) type {
             /// `body/stored.zig` gives it its type.
             pub fn checked(q: *Q, d: Def) Error!*const anyopaque {
                 return (try cache.ask(q, d, .checked, query.Stored, @import("signature.zig").checked)).body;
+            }
+            /// `flow/stored.zig` gives it its type.
+            pub fn graph(q: *Q, d: Def) Error!*const anyopaque {
+                return (try cache.ask(q, d, .graph, query.Stored, @import("signature.zig").graph)).body;
+            }
+            /// The graph of a function where a constant calls it.
+            pub fn graphInConst(q: *Q, d: Def) Error!*const anyopaque {
+                return (try cache.ask(q, d, .graphInConst, query.Stored, @import("signature.zig").graphInConst)).body;
             }
             pub fn callable(q: *Q, d: Def) Error!query.Callable {
                 if (!q.db.indexed) return q.fail(d, "closure requires impl index");

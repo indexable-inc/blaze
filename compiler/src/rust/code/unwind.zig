@@ -68,7 +68,7 @@ pub fn entered(c: *Context, a: std.mem.Allocator, opts: Options) !?[]const bool 
             },
             .drop => |x| {
                 next[0] = x.target;
-                if (try dispatch.resolve(opts.drops, (try c.slot(x.place)).t) == .item) next[1] = pad(x.unwind);
+                if (try dispatch.resolve(opts.drops, (try c.slot(x.place)).t, x) == .item) next[1] = pad(x.unwind);
             },
             .assert => |x| next = .{ x.target, pad(x.unwind) },
             .return_, .unreachable_, .tail_call, .unwind_resume, .unwind_terminate => {},

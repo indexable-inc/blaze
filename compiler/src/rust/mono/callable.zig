@@ -9,31 +9,49 @@ const typing = @import("../types/mod.zig");
 const adapters = @import("dispatch.zig");
 const T = ty.Ty;
 
-/// Adds the body of `key` when it is one of these. A closure's own body comes from its owner,
-/// which a caller can reach later than the closure.
+/// A body that has no item of its own, and its type.
+pub const Made = struct { body: g.Body, signature: T };
+
+/// Adds the body of `key` when it is one of these. A closure's own body comes with its owner's graph.
 pub fn find(queue: anytype, key: T) anyerror!bool {
     const q = queue.q;
     const ts = queue.ts;
-    if (queue.closures.items.contains(key)) return true;
+    if (queue.made.contains(key)) return true;
     const f = ts.get(key).fn_def;
     if (f.def.crate >= q.db.crates.len) return false;
     switch (q.kind(f.def)) {
         .closure => {
             var owner = q.parent(f.def) orelse return error.GapClosureOwner;
             while (q.kind(owner) == .closure) owner = q.parent(owner) orelse return error.GapClosureOwner;
-            _ = try queue.graph(try .complete(queue, owner, try query.front(q, ts, owner, f.args)));
-            if (!queue.closures.items.contains(key)) return error.GapClosureOwner;
-            return true;
+            const args = try query.front(q, ts, owner, f.args);
+            const family = try queue.graph(try .complete(queue, owner, args));
+            // The copies of an `inline for` share their closures, and only the arguments tell them apart.
+            for (family.children) |*child| if (child.owner == f.def) {
+                if (child.args == 0 or child.locals.len <= child.args) return error.InvalidClosureBody;
+                const receiver = ts.get(child.locals[1].ty);
+                const closure = if (receiver == .ref) ts.get(receiver.ref.ty) else receiver;
+                if (closure != .closure or closure.closure.def != f.def) return error.InvalidClosureReceiver;
+                if (try queue.concrete(closure.closure.args, args) != f.args) continue;
+                try queue.made.put(queue.a, key, .{ .body = child.*, .signature = try signature(queue, child, args, .{}) });
+                return true;
+            };
+            return error.GapClosureOwner;
         },
         .fn_ => {
             if (q.langOf(f.def) != .drop_glue) return false;
+            const args = ts.items(f.args);
             var b = try start(queue, key);
             _ = try b.local(.unit);
-            const value = ts.items(f.args)[0].term();
+            const value = args[0].term();
             const self = try b.local(try ts.make(.{ .ref = .{ .ty = value, .mutability = .mut, .region = .re_erased } }));
             try b.end(.{ .drop = .{ .place = try b.project(self, .deref), .target = @fromBackingInt(1), .unwind = b.unwind } });
             try b.end(.return_);
-            try b.finish(queue, key, 1);
+            var table = typing.infer.Table.init(queue.scratch, ts);
+            defer table.deinit();
+            table.erased = true;
+            var solver = typing.solve.Solver(@TypeOf(q)).init(q, &table, &queue.solve_cache, T.no_args);
+            const body = try @import("glue.zig").expand(queue.scratch, ts, &solver, &try b.body(queue, key, 1), if (args.len == 2) .shell else .whole);
+            try queue.made.put(queue.a, key, .{ .signature = try signature(queue, &body, T.no_args, .{}), .body = try @import("../body/stored.zig").copy(queue.a, body) });
             return true;
         },
         .constructor => {
@@ -110,9 +128,14 @@ const Builder = struct {
     }
 
     fn finishAs(b: *Builder, queue: anytype, key: T, args: u32, flags: ty.SigFlags) !void {
+        const made = try b.body(queue, key, args);
+        try queue.made.put(queue.a, key, .{ .signature = try signature(queue, &made, T.no_args, flags), .body = made });
+    }
+
+    fn body(b: *Builder, queue: anytype, key: T, args: u32) !g.Body {
         const origins = try b.a.alloc(@TypeOf(b.origin), b.statements.items.len);
         @memset(origins, b.origin);
-        const body: g.Body = .{
+        return .{
             .phase = .lowered,
             .owner = queue.ts.get(key).fn_def.def,
             .args = args,
@@ -127,14 +150,15 @@ const Builder = struct {
             .asms = &.{},
             .annotations = &.{},
         };
-        const ts = queue.ts;
-        const parts = try queue.scratch.alloc(ty.Arg, args + 1);
-        for (parts[0..args], b.locals.items[1..][0..args]) |*part, info| part.* = .of(.ty, try queue.represent(info.ty, T.no_args));
-        parts[args] = .of(.ty, try queue.represent(b.locals.items[0].ty, T.no_args));
-        const signature = try ts.make(.{ .sig = .{ .tys = try ts.list(parts), .flags = flags, .abi = .empty } });
-        try queue.closures.items.put(queue.a, key, .{ .signature = signature, .body = try @import("../flow/drops/glue.zig").expand(queue.a, ts, queue.q, &queue.solve_cache, &body) });
     }
 };
+
+fn signature(queue: anytype, b: *const g.Body, args: T, flags: ty.SigFlags) !T {
+    const parts = try queue.scratch.alloc(ty.Arg, b.args + 1);
+    for (parts[0..b.args], b.locals[1..][0..b.args]) |*part, info| part.* = .of(.ty, try queue.represent(info.ty, args));
+    parts[b.args] = .of(.ty, try queue.represent(b.locals[0].ty, args));
+    return queue.ts.make(.{ .sig = .{ .tys = try queue.ts.list(parts), .flags = flags, .abi = .empty } });
+}
 
 /// The vtable entry of a method that takes `self` by value: it takes a pointer and moves the value out.
 /// One argument more than the method has makes its key, so no written item has the same one.
@@ -146,7 +170,7 @@ pub fn byValue(queue: anytype, item: T, source: T) !T {
     @memcpy(extended[0..args.len], args);
     extended[args.len] = .of(.ty, source);
     const key = try ts.make(.{ .fn_def = .{ .def = f.def, .args = try ts.list(extended) } });
-    if (queue.closures.items.contains(key)) return key;
+    if (queue.made.contains(key)) return key;
     const written = ts.items(ts.get(try queue.concrete((try queue.q.signature(f.def)).sig, f.args)).sig.tys);
     const n: u32 = @intCast(written.len - 1);
     if (n == 0 or written[0].term() != source) return error.InvalidVtableReceiver;
@@ -174,7 +198,7 @@ pub fn pointed(queue: anytype, closure: T, pointer: T) !T {
     @memcpy(extended[0..args.len], args);
     extended[args.len] = .of(.ty, pointer);
     const key = try ts.make(.{ .fn_def = .{ .def = c.def, .args = try ts.list(extended) } });
-    if (queue.closures.items.contains(key)) return key;
+    if (queue.made.contains(key)) return key;
     const sig = ts.get(ts.get(pointer).fn_ptr.sig).sig;
     if (sig.flags.variadic or sig.abi != .empty) return error.InvalidClosurePointer;
     const types = ts.items(sig.tys);

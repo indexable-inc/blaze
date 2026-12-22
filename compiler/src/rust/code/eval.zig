@@ -553,7 +553,7 @@ pub const Frame = struct {
 
     fn drop(self: *Frame, d: @FieldType(graph.Terminator, "drop"), bodies: *const Bodies, fuel: *u64, depth: u8) anyerror!graph.Block {
         const place_to_drop = try self.place(d.place);
-        const glue = try dispatch.resolve(self.drops, place_to_drop.t);
+        const glue = try dispatch.resolve(self.drops, place_to_drop.t, d);
         if (glue == .item) {
             if (d.unwind != .unreachable_) return error.GapDropUnwind;
             const callee = try self.bodyOf(bodies, glue.item);
