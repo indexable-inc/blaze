@@ -7,6 +7,8 @@
 //! Saved to --ledger=FILE, or ~/.blaze/ladder-{300,5000}.ledger beside the one it replaces.
 //! zig build ladder -- --compare OLD NEW
 //! What was ok in ledger OLD and is not in NEW, by cause, with places. Exit 1 when there is any.
+//! zig build ladder -- RUSTC/tests/ui --rung=reject [--ledger=FILE]
+//! Programs that rustc refuses: refused with the same code and line, or accepted. See reject.zig.
 //! zig build host-scripts && zig-out/bin/blaze-ladder-dev --scripts ~/.blaze/corpus [--all]
 //! Run that first, for build-script outputs. See scripts.zig.
 //! --failures adds path, one-based line and zero-based byte offset per failure.
@@ -25,7 +27,7 @@ const now = @import("../accel/platform.zig").now;
 const Allocator = std.mem.Allocator;
 const Io = std.Io;
 
-pub const Rung = enum { lex, syntax, graph, names, items, bodies, flow, code, run };
+pub const Rung = enum { lex, syntax, graph, names, items, bodies, flow, code, run, reject };
 
 const File = struct { crate: u32, edition: Edition, path: []const u8 };
 
@@ -164,7 +166,7 @@ pub fn command(a: Allocator, io: Io, args: []const []const u8, w: *Io.Writer) !u
         if (score or roots.items.len != 2) return error.ExpectedTwoLedgers;
         return @import("compare.zig").run(a, io, roots.items[0], roots.items[1], w);
     }
-    if (output != null and !score) return error.LedgerRequiresScore;
+    if (output != null and !score and opts.rung != .reject) return error.LedgerRequiresScore;
     if (score) {
         if (fetch or explicit_rung or opts.oracle or opts.names_root != null or opts.all_files or roots.items.len != 0) return error.ScoreUsesPinnedInputs;
         return @import("score.zig").run(a, io, if (all) 5000 else 300, if (opts.jobs == 0) 4 else opts.jobs, output, w);
@@ -182,6 +184,7 @@ pub fn command(a: Allocator, io: Io, args: []const []const u8, w: *Io.Writer) !u
         opts.rung = .graph;
     }
     if (roots.items.len == 0) return error.MissingCorpus;
+    if (opts.rung == .reject) return @import("reject.zig").run(a, io, roots.items, opts, output, w);
     return run(a, io, roots.items, opts, w);
 }
 
@@ -408,6 +411,7 @@ test {
     _ = @import("graph.zig");
     _ = @import("score.zig");
     _ = @import("compare.zig");
+    _ = @import("reject.zig");
     _ = @import("items.zig");
 }
 
