@@ -386,12 +386,12 @@ const Builder = struct {
         if (s.simple(p)) try s.ascribe(p, .of(l), o);
     }
     /// The binding has the type of the value that the pattern takes.
-    fn simple(s: *const Builder, p: hir.Pat) bool {
+    pub fn simple(s: *const Builder, p: hir.Pat) bool {
         const x = s.h.pats[@backingInt(p)];
         return x == .bind and x.bind.sub == .none and s.t.pat_mode[@backingInt(p)] == .move;
     }
     /// The source gives what `p` takes, found at `at`, a type.
-    fn ascribe(s: *Builder, p: hir.Pat, at: ?g.Place, o: O) !void {
+    pub fn ascribe(s: *Builder, p: hir.Pat, at: ?g.Place, o: O) !void {
         const index = s.annotations.patterns.get(p) orelse return;
         try s.emit(.{ .ascribe = .{ .place = at orelse return error.GapPatternAnnotation, .annotation = index, .variance = .covariant } }, o);
     }
@@ -496,11 +496,13 @@ const Builder = struct {
         try s.assign(d, .{ .use = unit }, o);
     }
     /// `let _ = e`. What the value borrows must still be there.
-    fn ignore(s: *Builder, e: E) anyerror!void {
+    /// `let _ = e;` of a value: it dies at the end of the statement.
+    fn ignore(s: *Builder, p: hir.Pat, e: E, at: O) anyerror!void {
         const mark = s.active.items.len;
         const o = s.h.expr_origins[@backingInt(e)];
         const value = try s.temp(s.result(e), o);
         try s.into(e, value);
+        try s.ascribe(p, value, at);
         try s.emit(.{ .mention = value }, o);
         try s.end(mark, o);
     }
@@ -689,7 +691,6 @@ const Builder = struct {
                             continue;
                         }
                         if (l.else_.unwrap()) |other| {
-                            if (!s.simple(l.pat)) try s.ascribe(l.pat, null, at);
                             try pattern.letElse(s, l.pat, l.init.unwrap() orelse return error.MissingInitializer, other, at);
                         } else {
                             if (s.h.pats[@backingInt(l.pat)] == .wild) {
@@ -705,10 +706,7 @@ const Builder = struct {
                                         const looked = try s.place(init);
                                         try s.ascribe(l.pat, looked, at);
                                         try s.emit(.{ .mention = looked }, at);
-                                    } else {
-                                        try s.ascribe(l.pat, null, at);
-                                        try s.ignore(init);
-                                    }
+                                    } else try s.ignore(l.pat, init, at);
                                 }
                                 continue;
                             }
