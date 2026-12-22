@@ -261,7 +261,7 @@ pub fn optimizePass(comptime level: OptLevel, allocator: Allocator, func: *Funct
                 .fcmp_lt,
                 .fcmp_le,
                 => try scalar.binary(i, op, ty),
-                .fneg, .fsqrt, .u64_to_f64, .i64_to_f64, .f64_to_u64, .f64_to_i64 => try scalar.unary(i, op, ty),
+                .reinterpret, .float_resize, .fneg, .fsqrt, .u64_to_f64, .i64_to_f64, .f64_to_u64, .f64_to_i64 => try scalar.unary(i, op, ty),
                 .select => {
                     const c = canonical[lhss[i]];
                     const t = canonical[rhss[i]];
@@ -348,7 +348,7 @@ pub fn optimizePass(comptime level: OptLevel, allocator: Allocator, func: *Funct
                         a.* = canonical[a.*];
                     }
                 },
-                .param, .stack_alloc, .block, .jump, .atomic_fence, .nop => {},
+                .param, .argument_area, .stack_alloc, .block, .jump, .atomic_fence, .nop => {},
             }
 
             const width = op.accessWidth();

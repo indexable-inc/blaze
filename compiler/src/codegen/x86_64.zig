@@ -350,6 +350,10 @@ const Lower = struct {
         if (extra != 0) for (allocation.locs) |*loc| {
             if (loc.tag == .spill or loc.tag == .stack_obj) loc.val += extra;
         };
+        for (c.f.insts.items(.op), 0..) |op, i| {
+            if (op != .argument_area) continue;
+            allocation.locs[i].val = c.shadow() + if (c.f.insts.items(.aux)[i] == @backingInt(ssa.Area.incoming)) allocation.frame_size + extra + 16 else @as(u32, 0);
+        }
         c.save_offset = home + allocation.outgoing_bytes;
         c.use_count = allocation.use_count;
         c.loc = allocation.locs;
@@ -443,7 +447,7 @@ const Lower = struct {
                     if (fused != null) continue;
                 }
                 switch (x.op) {
-                    .block, .param, .nop, .stack_alloc, .phi => continue,
+                    .block, .param, .nop, .argument_area, .stack_alloc, .phi => continue,
                     .jump => try c.edge(id, x.aux),
                     .branch => {
                         var unordered_false: ?usize = null;
@@ -472,12 +476,27 @@ const Lower = struct {
                         try c.edge(id, x.aux);
                     },
                     .ret => {
-                        if (x.lhs != ssa.NONE) try c.read(x.lhs, .rax);
+                        if (c.f.ret_type.isPair()) {
+                            if (c.strict or !c.f.pairSlot(x.lhs)) return error.UnsupportedOp;
+                            const slot = c.loc[x.lhs];
+                            if (slot.tag != .stack_obj) return error.UnsupportedOp;
+                            if (c.f.ret_type != .pair64) {
+                                if (c.mode == .native_win64) return error.UnsupportedOp;
+                                try scalar.returnPair(c, c.f.ret_type, slot.val);
+                            } else {
+                                try enc.loadRsp64(b, a, .rax, @intCast(slot.val));
+                                try enc.loadRsp64(b, a, .rdx, @intCast(slot.val + 8));
+                                if (c.mode == .native_win64) {
+                                    try scalar.toXmm(c, 0, .f64);
+                                    try b.appendSlice(a, "\x66\x48\x0f\x6e\xca\x66\x0f\x6c\xc1");
+                                }
+                            }
+                        } else if (x.lhs != ssa.NONE) try c.read(x.lhs, .rax);
                         if (c.f.ret_type.isFloat()) try scalar.toXmm(c, 0, c.f.ret_type);
                         try c.finish();
                     },
                     .load8, .load16, .load32, .load64, .store8, .store16, .store32, .store64, .sfi_load8, .sfi_load64, .sfi_store8, .sfi_store64 => try memoryOp(c, x),
-                    .fadd, .fsub, .fmul, .fdiv, .fcmp_eq, .fcmp_ne, .fcmp_lt, .fcmp_le, .fneg, .fsqrt, .u64_to_f64, .i64_to_f64, .f64_to_u64, .f64_to_i64 => if (c.strict) return error.UnsupportedOp else try floats.emit(c, x),
+                    .fadd, .fsub, .fmul, .fdiv, .fcmp_eq, .fcmp_ne, .fcmp_lt, .fcmp_le, .reinterpret, .float_resize, .fneg, .fsqrt, .u64_to_f64, .i64_to_f64, .f64_to_u64, .f64_to_i64 => if (c.strict) return error.UnsupportedOp else try floats.emit(c, x),
                     .adds_c, .subs_b, .atomic_fence => if (c.strict) return error.UnsupportedOp else try ops.emit(c, x),
                     .atomic_load, .atomic_store, .atomic_rmw_add, .atomic_rmw_sub, .atomic_rmw_xchg, .atomic_rmw_and, .atomic_rmw_or, .atomic_rmw_xor, .atomic_cas, .memchr => if (c.strict) return error.UnconfinedMemForbiddenInSfi else try ops.emit(c, x),
                     .fn_ptr, .str_ptr, .global_addr, .extern_addr => {
@@ -493,7 +512,10 @@ const Lower = struct {
                         });
                     },
                     .call, .call_indirect, .syscall => {
-                        const args = c.f.callArgsOf(i);
+                        const all = c.f.callArgsOf(i);
+                        const pair = x.ty.isPair();
+                        if (pair and (x.op == .syscall or all.len == 0 or !c.f.pairSlot(all[0]))) return error.UnsupportedOp;
+                        const args = all[@intFromBool(pair)..];
                         if (x.op == .syscall) {
                             if (x.aux == ssa.SMULH) {
                                 if (args.len != 2) return error.UnsupportedOp;
@@ -511,7 +533,8 @@ const Lower = struct {
                         }
                         const regs = if (x.op == .syscall) Config.ARG_REGS else c.argRegs();
                         if (x.op == .call_indirect) try c.read(x.aux, .r11);
-                        try scalar.arguments(c, args, regs, c.shadow(), x.op == .syscall);
+                        const variadic = x.op == .call_indirect and c.f.insts.items(.ty)[x.aux] == .variadic_ptr;
+                        try scalar.arguments(c, args, regs, c.shadow(), x.op == .syscall, variadic);
                         if (x.op == .syscall) {
                             try enc.movImm32(b, a, .rax, x.aux);
                             try enc.syscall(b, a);
@@ -521,6 +544,22 @@ const Lower = struct {
                             try enc.callRel32(b, a, 0);
                             const at = std.math.cast(u32, b.items.len) orelse return error.BranchOutOfRange;
                             try c.refs.append(a, .{ .call = .{ .word_idx = at - 4, .callee = x.aux } });
+                        }
+                        if (pair) {
+                            const slot = c.loc[all[0]];
+                            if (slot.tag != .stack_obj) return error.UnsupportedOp;
+                            if (x.ty != .pair64) {
+                                if (c.mode == .native_win64) return error.UnsupportedOp;
+                                try scalar.receivePair(c, x.ty, slot.val);
+                                continue;
+                            }
+                            if (c.mode == .native_win64) {
+                                try scalar.fromXmm(c, 0, .f64);
+                                try b.appendSlice(a, "\x66\x0f\x73\xd8\x08\x66\x48\x0f\x7e\xc2");
+                            }
+                            try enc.storeRsp64(b, a, .rax, @intCast(slot.val));
+                            try enc.storeRsp64(b, a, .rdx, @intCast(slot.val + 8));
+                            continue;
                         }
                         if (x.ty.isFloat()) try scalar.fromXmm(c, 0, x.ty);
                     },

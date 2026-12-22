@@ -21,7 +21,8 @@ def aapcs(work, source, names):
     text = [".text", ".p2align 2"]
     for name in names:
         body = asm.split(f"\n{name}:", 1)[1].split(".Lfunc_end", 1)[0]
-        instructions = [line for line in body.splitlines() if re.match(r"^\s+[a-z]", line)]
+        instructions = [line.replace(".LBB","LBB") for line in body.splitlines()
+                        if re.match(r"^(?:\s+[a-z]|\.LBB[0-9_]+:)", line)]
         if not instructions or instructions[-1].strip() != "ret" or any(
             re.search(r"\b(?:bl|blr|svc|x18|w18)\b|\.L", line) for line in instructions
         ):
@@ -36,32 +37,103 @@ def oracle(work, abi):
     target = ["-target", "x86_64-macos" if x86 else "aarch64-macos"]
     attr = "__attribute__((ms_abi)) " if abi == "win64" else ""
     random = Random(0x1221)
-    header = ["typedef unsigned long long U;"]
+    header = ["typedef unsigned __int128 u128;", "typedef unsigned long long U;", "typedef float f32;", "typedef double f64;"]
     widths = [f"{s}{w}" for s in "iu" for w in (8, 16, 32, 64)]
     header.extend(f"typedef {'signed' if t[0]=='i' else 'unsigned'} {base} {t};"
                   for t, base in zip(widths, ["char", "short", "int", "long long"] * 2))
+    pairs = [("u64","u64"),("f64","f64"),("u64","f64"),("f64","u64")]
+    for k,(left,right) in enumerate(pairs):
+        header.append(f"typedef struct {{ {left} a; {right} b; }} Pair{k};")
+    for width in (3, 4, 7):
+        header.append(f"typedef struct {{ U a[{width}]; }} Record{width};")
     c = header.copy()
     declarations = header.copy()
     zig = ['const std = @import("std");', 'const ty = @import("rust/types/ty.zig");',
            'const check = @import("rust/code/native_test.zig").checkC;',
+           'const mixed = @import("rust/code/float_oracle.zig").check;',
            'extern fn callee(i: usize) callconv(.c) usize;',
            'test "rust.code generated C signatures" {',
            'const global = try std.testing.allocator.create(ty.Global);',
            'defer std.testing.allocator.destroy(global);',
            'try global.init(std.testing.allocator); defer global.deinit();']
     names = []
-    for i in range(66):
-        n = i % 33
+    for i in range(69):
+        n = i % 33 if i < 66 else (33, 64, 129)[i - 66]
         types = random.choices(widths, k=n)
         args = ", ".join(f"{t} x{j}" for j, t in enumerate(types)) or "void"
-        names.append(f"f{i}")
-        signature = f"{attr}U f{i}({args})"
+        names.append(f"probe{i}")
+        signature = f"{attr}U probe{i}({args})"
         declarations.append(signature + ";")
         c.append(signature + " { U v=1;")
         c.extend(f"v=v*31+(U)x{j};" for j in range(n))
         c.append("return v; }")
         flags = ",".join("." + t for t in types)
         zig.append(f"try check(.{abi},.{{.global=global}},callee({i}),&.{{{flags}}},{i});")
+    signatures = [
+        ["f64"] * 97, ["f32"] * 32, ["f64"] * 32,
+        ["f32", "u8", "f64", "u16"] * 8,
+        ["u32"] * 10 + ["f64"] * 8,
+        ["f32"] * 10 + ["u64"] * 8,
+    ]
+    for n in range(1, 33):
+        signatures.append(random.choices(["u8", "u16", "u32", "u64", "f32", "f64"],
+                                         weights=[1, 1, 1, 1, 3, 3], k=n))
+    for n in range(13):
+        signatures.append(["u64"] * n + ["u128", "u64", "u128", "u64"])
+    for types in signatures:
+        i = len(names)
+        result = "u128" if "u128" in types else "f32" if i % 2 == 0 else "f64"
+        names.append(f"probe{i}")
+        args = ", ".join(f"{t} x{j}" for j, t in enumerate(types))
+        signature = f"{attr}{result} probe{i}({args})"
+        declarations.append(signature + ";")
+        c.append(signature + (" { u128 v=1;" if result=="u128" else " { U v=1;"))
+        for j, kind in enumerate(types):
+            bits = f"__builtin_bit_cast(u{kind[1:]}, x{j})" if kind.startswith("f") else f"x{j}"
+            c.append(f"v=v*31+{bits};")
+        bits = "(u32)(v ^ (v >> 32))" if result == "f32" else "v"
+        c.append("return v; }" if result=="u128" else f"return __builtin_bit_cast({result}, {bits}); }}")
+        flags = ",".join("." + t for t in types)
+        zig.append(f"try mixed(.{abi},.{{.global=global}},callee({i}),&.{{{flags}}},.{result},{i},false);")
+    for k, (left, right) in enumerate(pairs):
+        for n in range(14):
+            i = len(names)
+            names.append(f"probe{i}")
+            args = ", ".join([f"U x{j}" for j in range(n)] + [f"Pair{k} p", "U y"])
+            signature = f"{attr}Pair{k} probe{i}({args})"
+            declarations.append(signature + ";")
+            c.append(signature + " { U v=1;")
+            c.extend(f"v=v*31+x{j};" for j in range(n))
+            c.append("U a=__builtin_bit_cast(U,p.a)+v, b=__builtin_bit_cast(U,p.b)*3+y;")
+            c.append(f"return (Pair{k}){{__builtin_bit_cast({left},a),__builtin_bit_cast({right},b)}}; }}")
+            zig.append(f'try @import("rust/code/records.zig").check(.{abi},.{{.global=global}},callee({i}),{n},.{{.{left},.{right}}});')
+    for width in (3, 4, 7):
+        for n in range(12):
+            i = len(names)
+            names.append(f"probe{i}")
+            args = ", ".join([f"U x{j}" for j in range(n)] + [f"Record{width} p", "U y"])
+            signature = f"{attr}Record{width} probe{i}({args})"
+            declarations.append(signature + ";")
+            c.append(signature + " { U v=1;")
+            c.extend(f"v=v*31+x{j};" for j in range(n))
+            c.append("volatile U *data=p.a;")
+            c.extend(f"data[{j}]=data[{j}]*{j+1}+v+y;" for j in range(width))
+            c.append("return p; }")
+            zig.append(f'try @import("rust/code/large_oracle.zig").check(.{abi},.{{.global=global}},callee({i}),{n},{width});')
+    for n in (0, 1, 2, 3, 5, 8, 13, 17, 31):
+        types = ["u64"] + random.choices(["u64", "f64"], k=n)
+        i = len(names)
+        names.append(f"probe{i}")
+        noopt = "__attribute__((optnone)) " if abi == "aapcs64" else ""
+        signature = f"{noopt}{attr}double probe{i}(U x, ...)"
+        declarations.append(signature + ";")
+        va = "__builtin_ms_va" if abi == "win64" else "__builtin_va"
+        c.append(signature + f" {{ {va}_list ap; {va}_start(ap,x); U v=31+x;")
+        for j,t in enumerate(types[1:]):
+            c.append(f"{t} a{j}=__builtin_va_arg(ap,{t}); v=v*31+__builtin_bit_cast(U,a{j});")
+        c.append(f"{va}_end(ap); return __builtin_bit_cast(double,v); }}")
+        flags = ",".join("." + t for t in types)
+        zig.append(f"try mixed(.{abi},.{{.global=global}},callee({i}),&.{{{flags}}},.f64,{i},true);")
     extra = []
     if abi == "aapcs64":
         extra = aapcs(work, c, names)
