@@ -8,7 +8,20 @@ const View = tt.View;
 const Tag = @import("../syntax/tokens.zig").Tag;
 const Str = []const u8;
 
-pub const Range = struct { start: u32, end: u32 };
+pub const Range = struct {
+    start: u32,
+    end: u32,
+
+    // A forwarded fragment must fill exactly one grammar slot.
+    pub fn ungroup(self: Range, v: View) Range {
+        var r = self;
+        while (r.start < r.end and v.tokens.tags[r.start] == .open_none and v.mate[r.start] == r.end - 1) {
+            r.start += 1;
+            r.end -= 1;
+        }
+        return r;
+    }
+};
 pub const Value = struct { key: Str, value: Str };
 pub const Set = struct {
     flags: []const Str = &.{},
@@ -125,10 +138,14 @@ const Cursor = struct {
     }
 
     fn literal(self: *Cursor, buf: []u8) Error!Str {
-        const tag = self.peek();
+        const last = if (self.peek() == .open_none) self.view.mate[self.at] else self.at;
+        if (last >= self.end) return error.InvalidCfg;
+        const r = (Range{ .start = self.at, .end = last + 1 }).ungroup(self.view);
+        if (r.end - r.start != 1) return error.InvalidCfg;
+        const tag = self.view.tokens.tags[r.start];
         if (tag != .str_lit and tag != .raw_str_lit) return error.InvalidCfg;
-        const raw = self.view.word(self.at);
-        self.at += 1;
+        const raw = self.view.word(r.start);
+        self.at = last + 1;
         const start = std.mem.indexOfScalar(u8, raw, '"') orelse return error.InvalidCfg;
         const end = std.mem.lastIndexOfScalar(u8, raw, '"') orelse return error.InvalidCfg;
         if (start == end or raw.len - end - 1 != start -| 1) return error.InvalidCfg;
@@ -158,6 +175,11 @@ const Cursor = struct {
 
     fn predicate(self: *Cursor, target: bool, depth: u32) Error!bool {
         if (depth >= 128) return error.CfgRecursionLimit;
+        if (self.eat(.open_none)) {
+            const yes = try self.predicate(target, depth + 1);
+            if (!self.eat(.close_none)) return error.InvalidCfg;
+            return yes;
+        }
         if (self.eat(.kw_true)) return true;
         if (self.eat(.kw_false)) return false;
         if (!tt.ident(self.peek())) return error.InvalidCfg;
@@ -203,6 +225,11 @@ const Expansion = struct {
     fn attr(self: *Expansion, start: u32, end: u32, depth: u32) ExpandError!bool {
         if (depth >= 128) return error.CfgRecursionLimit;
         if (start >= end or end > self.view.tokens.tags.len) return error.InvalidCfg;
+        if (self.view.tokens.tags[start] == .open_none) {
+            const r = (Range{ .start = start, .end = end }).ungroup(self.view);
+            if (r.start == start) return error.InvalidCfg;
+            return self.attr(r.start, r.end, depth + 1);
+        }
         const name = self.view.word(start);
         const nested = eq(name, "cfg_attr");
         const tags = self.view.tokens.tags;
@@ -216,7 +243,7 @@ const Expansion = struct {
                     const first = p.at;
                     while (p.at < p.end and p.peek() != .comma) : (p.at += 1) {
                         switch (p.peek()) {
-                            .l_paren, .l_brace, .l_bracket => {
+                            .l_paren, .l_brace, .l_bracket, .open_none => {
                                 const close = self.view.mate[p.at];
                                 if (close <= p.at or close >= p.end) return error.InvalidCfg;
                                 p.at = close;

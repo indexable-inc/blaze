@@ -19,8 +19,10 @@ pub const Attrs = struct {
     path: ?Str = null,
     lang: ?ids.Symbol = null,
     diagnostic: ?ids.Symbol = null,
+    deferred: bool = false,
     no_std: bool = false,
     no_core: bool = false,
+    arbitrary_ints: bool = false,
     no_implicit_prelude: bool = false,
     prelude_import: bool = false,
     macro_use: bool = false,
@@ -158,7 +160,10 @@ fn inspect(c: *Crate, t: *tree.Tree, v: tt.View, at: Place, out: *Attrs) !void {
     const end = @backingInt(attr.args.end);
     const tags = v.tokens.tags;
     if (segments.len != 1 or path.global == .yes) {
-        if (isTool(name)) {
+        if (path.global == .no and attr.inner == .inner and segments.len == 2 and eq(name, "blaze") and eq(v.word(@backingInt(t.token(segments[1]))), "arbitrary_ints") and start == end) {
+            out.arbitrary_ints = true;
+            try c.record(.{ .buffer = at.buffer, .node = attr.path }, .{ .res = .tool });
+        } else if (isTool(name)) {
             try c.record(.{ .buffer = at.buffer, .node = attr.path }, .{ .res = .tool });
         } else if (c.proc(at) == null) {
             try c.fault(at, .gap, v.word(@backingInt(t.token(segments[segments.len - 1]))));
@@ -166,10 +171,15 @@ fn inspect(c: *Crate, t: *tree.Tree, v: tt.View, at: Place, out: *Attrs) !void {
         return;
     }
     if (eq(name, "path") or eq(name, "lang") or eq(name, "rustc_diagnostic_item")) {
-        if (end < start or end - start != 2 or tags[start] != .eq or
-            (tags[start + 1] != .str_lit and tags[start + 1] != .raw_str_lit))
+        if (end <= start or tags[start] != .eq) return c.fault(at, .invalid_attribute, name);
+        const r = (cfg.Range{ .start = start + 1, .end = end }).ungroup(v);
+        if (r.end - r.start != 1 and !eq(name, "path")) {
+            out.deferred = true;
+            return;
+        }
+        if (r.end - r.start != 1 or (tags[r.start] != .str_lit and tags[r.start] != .raw_str_lit))
             return c.fault(at, .invalid_attribute, name);
-        const value = lexer.unescapeStringLit(c.a, v.word(start + 1), @fromBackingInt(@backingInt(tags[start + 1]))) catch |e| switch (e) {
+        const value = lexer.unescapeStringLit(c.a, v.word(r.start), @fromBackingInt(@backingInt(tags[r.start]))) catch |e| switch (e) {
             error.OutOfMemory => return error.OutOfMemory,
             error.InvalidLiteral => return c.fault(at, .invalid_attribute, name),
         };
@@ -220,6 +230,11 @@ fn isInert(name: Str) bool {
 }
 
 const Inert = enum {
+    coverage,
+    needs_allocator,
+    needs_panic_runtime,
+    default_lib_allocator,
+    unstable_removed,
     cfg,
     allow,
     warn,
@@ -311,5 +326,92 @@ test "rust.names generated attributes preserve paths, arguments and safety" {
         try testing.expectEqualStrings(name, v.word(@backingInt(t.token(segments[segments.len - 1]))));
         try testing.expectEqual(i == 1, attr.args.start == attr.args.end);
         try testing.expect(isInert(name) or isTool(v.word(r.start)));
+    }
+}
+
+test "rust.names forwarded meta and literal fragments in conditional attributes" {
+    const fixture = struct {
+        fn source(_: A, _: Str) anyerror!Str {
+            return
+            \\#[rustc_builtin_macro(stringify)] #[macro_export] macro_rules! spelling { () => {} }
+            \\#[rustc_builtin_macro(concat)] #[macro_export] macro_rules! join { () => {} }
+            \\macro_rules! prefix { ($s:expr) => { join!("prefix", $s) } }
+            \\#[lang = spelling!(example)]
+            \\#[rustc_diagnostic_item = join!(spelling!(example), "_tag")]
+            \\fn tagged() { let _ = prefix!("suffix"); }
+            \\macro_rules! declare {
+            \\    ($pred:meta, $width:literal, $key:literal) => {
+            \\        #[cfg(all($pred, target_pointer_width = $width))]
+            \\        #[cfg_attr($pred, rustc_diagnostic_item = $key)]
+            \\        pub struct Item;
+            \\    }
+            \\}
+            \\declare!(not(windows), "64", "kept");
+            \\declare!(windows, "64", "wrong_platform");
+            \\declare!(unix, "32", "wrong_width");
+            ;
+        }
+    };
+    const t = std.testing;
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const symbols = try a.create(tt.Symbols);
+    try symbols.init(a);
+    defer symbols.deinit();
+    const c = try @import("crate.zig").build(a, .{
+        .symbols = symbols,
+        .id = @fromBackingInt(0),
+        .name = "sample",
+        .file = "lib.rs",
+        .read = fixture.source,
+        .edition = .rust2021,
+        .cfg = cfg.appleSilicon,
+    });
+    try t.expectEqual(0, c.faults().len);
+    try t.expectEqual(1, c.langItems().len);
+    try t.expectEqualStrings("example", c.text(c.langItems()[0].name));
+    try t.expectEqual(2, c.diagnosticItems().len);
+    for (c.diagnosticItems()) |entry| {
+        const expected = if (entry.def == c.langItems()[0].def) "example_tag" else "kept";
+        try t.expectEqualStrings(expected, c.text(entry.name));
+    }
+}
+
+// Macro imports need the completed item scope. Literal attributes remain
+// available during collection, including for builtins used by item macros.
+pub fn finish(c: *Crate, d: ids.Def) !void {
+    const m = &c.metadata.items[d.index];
+    if (!m.deferred) return;
+    m.deferred = false;
+    for (m.places) |at| {
+        const t = c.ast(at.buffer);
+        if (t.tag(at.node) != .attr) continue;
+        const attr = t.as(.attr, at.node);
+        const path = t.as(.path, attr.path);
+        if (path.global != .no or path.segments.len != 1) continue;
+        const v = c.view(at.buffer);
+        const name = v.word(@backingInt(t.token(t.list(path.segments)[0])));
+        const lang = eq(name, "lang");
+        if (!lang and !eq(name, "rustc_diagnostic_item")) continue;
+        const start = @backingInt(attr.args.start);
+        const end = @backingInt(attr.args.end);
+        if (start >= end or v.tokens.tags[start] != .eq) continue;
+        const r = (cfg.Range{ .start = start + 1, .end = end }).ungroup(v);
+        if (r.end - r.start == 1) continue;
+        const slot = if (lang) &m.lang else &m.diagnostic;
+        if (slot.* != null) {
+            try c.fault(at, .duplicate, name);
+            continue;
+        }
+        const value = @import("builtin/input.zig").message(c, c.scope(d), v, r.start, r.end) catch |err| {
+            if (err == error.OutOfMemory) return error.OutOfMemory;
+            try c.fault(at, .gap, @errorName(err));
+            continue;
+        };
+        const sym = try c.intern(value);
+        slot.* = sym;
+        const entries = if (lang) &c.langs else &c.diagnostics;
+        try entries.append(c.a, .{ .name = sym, .def = d });
     }
 }
