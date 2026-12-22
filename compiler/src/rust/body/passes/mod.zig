@@ -167,7 +167,8 @@ fn constness(ts: ty.Types, q: anytype, b: *const hir.Body, t: *const typed.Typed
         };
         switch (n) {
             .closure => return error.ConstClosure,
-            .pin_mut, .task_context, .asm_, .yield_, .become_, .format => return error.ConstOperation,
+            .format => |x| if (x.args.len != 0) return error.ConstFormatting,
+            .pin_mut, .task_context, .asm_, .yield_, .become_ => return error.ConstOperation,
             .cast => |x| {
                 const source = ts.tag(adjusted(t, x.value));
                 if ((source == .ptr or source == .fn_ptr) and ts.tag(t.expr_ty[i]) == .prim)

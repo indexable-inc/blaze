@@ -98,7 +98,14 @@ pub fn freshArgs(c: anytype, def: Def) !T {
 
 pub fn bounds(c: anytype, at: Expr, def: Def, args: T) !void {
     for (try c.q.predicates(def)) |pred| {
-        const goal = try fold.eraseFree(c.ts, try fold.subst(c.ts, pred, args));
+        var goal = try fold.eraseFree(c.ts, try fold.subst(c.ts, pred, args));
+        if (comptime @hasField(@TypeOf(c.*), "const_context")) {
+            var k = c.ts.get(goal);
+            if (k == .is_trait and k.is_trait.constness == .maybe) {
+                k.is_trait.constness = if (c.const_context) .const_ else .not;
+                goal = try c.ts.make(k);
+            }
+        }
         try c.pending.append(c.a, .{ .at = at, .pred = goal });
     }
 }
@@ -251,7 +258,11 @@ const reference = @import("ops.zig").reference;
 pub fn method(c: anytype, e: Expr, x: Method, expected: ?T) anyerror!T {
     if (comptime !@hasDecl(@TypeOf(c.q.*), "inherentImpls")) return error.MethodFacts;
     if (comptime @hasField(@TypeOf(c.q.*), "db")) if (!c.q.db.indexed) return error.MissingImplIndex;
-    const initial = c.table.shallow(try c.expr(x.receiver, null));
+    var initial = c.table.shallow(try c.expr(x.receiver, null));
+    if (c.ts.tag(initial) == .infer and c.pending.items.len != 0) {
+        try solve(c, false);
+        initial = c.table.shallow(initial);
+    }
     const sig = try select(c, e, x, initial);
     return arguments(c, e, x.args, sig, true, expected);
 }

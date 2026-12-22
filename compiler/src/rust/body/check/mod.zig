@@ -135,6 +135,7 @@ pub fn Context(comptime Q: type) type {
         suspension: ?@import("coroutine.zig").Frame = null,
         nested: std.ArrayList(*C) = .empty,
         nesting: u8 = 0,
+        const_context: bool = false,
         hidden: std.ArrayList(t.Opaque) = .empty,
         lambda: @import("closure.zig").State = .{},
         depth: u32 = 0,
@@ -160,9 +161,13 @@ pub fn Context(comptime Q: type) type {
         }
         fn run(c: *C) !void {
             switch (c.q.kind(c.b.owner)) {
-                .const_, .assoc_const, .static, .anon_const => c.output = try types.fold.erase(c.ts, try c.q.typeOf(c.b.owner)),
+                .const_, .assoc_const, .static, .anon_const => {
+                    c.const_context = true;
+                    c.output = try types.fold.erase(c.ts, try c.q.typeOf(c.b.owner));
+                },
                 .fn_, .assoc_fn => {
                     const s = try c.q.signature(c.b.owner);
+                    c.const_context = s.constness == .const_;
                     const args = c.ts.items(c.ts.get(try types.fold.erase(c.ts, s.sig)).sig.tys);
                     if (args.len != c.b.params.len + 1) return error.BodySignatureArity;
                     c.output = try @import("opaque.zig").output(c, args[args.len - 1].term(), s.is_async);
@@ -192,6 +197,7 @@ pub fn Context(comptime Q: type) type {
             const child = try c.a.create(C);
             child.* = try initContext(c.a, c.ts, c.q, b, c.edition, c.cache);
             child.nesting = c.nesting + 1;
+            child.const_context = true;
             child.output = expected orelse try c.fresh(.general);
             child.table = c.table;
             defer c.table = child.table;
@@ -418,7 +424,7 @@ pub fn fieldIndex(c: anytype, d: ids.Def, fs: []const ids.Def, name: ids.Symbol)
 
 pub fn fieldType(c: anytype, d: ids.Def, args: T) !T {
     const value = try types.fold.erase(c.ts, try types.fold.subst(c.ts, try c.q.typeOf(d), args));
-    if (c.ts.flags(value).has_alias) return error.FieldAlias;
+    if (c.ts.flags(value).has_alias) return calls.deferProjections(c, c.b.value, value);
     return value;
 }
 

@@ -240,7 +240,9 @@ fn direct(c: anytype, e: Expr, def: Def, subject: ?T) !T {
                     try traitBound(c, e, parent, args);
                     if (subject) |t| if (!try eq(&c.table, c.ts.items(args)[0].term(), t)) return error.TraitSubject;
                 },
-                .impl => {
+                .impl => impl: {
+                    // A lang item already identifies the exact inherent member.
+                    if (c.q.langOf(def) != null) break :impl;
                     if (comptime !@hasDecl(@TypeOf(c.q.*), "identity")) return error.ImplIdentity;
                     if (c.q.parent(c.b.owner) != parent) return error.UnqualifiedImplMember;
                     const fixed = c.ts.items(try fold.erase(c.ts, try c.q.identity(parent)));
