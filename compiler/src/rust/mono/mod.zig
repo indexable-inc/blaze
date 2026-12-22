@@ -643,6 +643,7 @@ pub const Queue = struct {
         const ts = self.ts;
         var result = if (args == T.no_args) term else try fold.subst(ts, term, args);
         const open = ts.flags(result);
+        if (!(open.has_param or open.has_infer or open.has_placeholder or open.has_unevaluated or open.has_alias or open.has_region or open.has_err)) return result;
         if (open.has_param or open.has_infer or open.has_placeholder) {
             result = try fold.eraseAll(ts, result);
             const left = ts.flags(result);
