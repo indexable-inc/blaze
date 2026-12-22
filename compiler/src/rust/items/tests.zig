@@ -311,6 +311,57 @@ test "rust.items a lifetime that no header fixes is in no associated type" {
     }
 }
 
+// rustc says the same of each.
+test "rust.items a type uses its parameters and an alias keeps them" {
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const recursive = "parameter that only the type itself uses";
+    // One more than the variance of a type holds.
+    var many: std.ArrayList(u8) = .empty;
+    try many.appendSlice(a, "struct D<");
+    for (0..34) |n| try many.print(a, "P{d},", .{n});
+    try many.appendSlice(a, ">(u8");
+    for (0..33) |n| try many.print(a, ",*const P{d}", .{n});
+    for ([_]struct { []const u8, []const u8 }{
+        .{ "struct D<T>;", "E0392" },
+        .{ "struct D<'a>(u8);", "E0392" },
+        .{ "struct D<'a,T>(&'a T);", "" },
+        .{ "struct D<'a,T,U>(u8);", "E0392 E0392 E0392" },
+        .{ "enum D<T>{}", "E0392" },
+        .{ "struct D<const N:usize>;", "" },
+        .{ "struct D<T>(Owns<T>);", "" },
+        .{ "struct D<T>(fn(T));", "" },
+        // Only in itself.
+        .{ "struct D<T>(*const D<T>);", recursive },
+        .{ "struct D<T>(*const E<T>); struct E<T>(*const D<T>);", recursive },
+        .{ "struct D<T>(D<T>);", "E0072 " ++ recursive },
+        .{ "struct D<T:A>(T::X);", "" },
+        .{ "struct D<I:A<X=T>,T>(I);", "" },
+        .{ "struct D<I:A<X=T>,T>(T);", "E0392" },
+        .{ try std.mem.concat(a, u8, &.{ many.items, ",*const P33);" }), "" },
+        .{ try std.mem.concat(a, u8, &.{ many.items, ");" }), "E0392" },
+        .{ "type D<T>=u8;", "E0091" },
+        .{ "type D<T,U>=(U,);", "E0091" },
+        .{ "type D<T>=E<T>; type E<T>=u8;", "E0091" },
+        .{ "type D<T>=*const T;", "" },
+        .{ "type D<T>=<T as A>::X;", "" },
+        .{ "type D<'a,const N:usize>=u8;", "" },
+    }) |row| {
+        var db = try database(a, try std.mem.concat(a, u8, &.{ row[0], " #[lang=\"sized\"] trait S {} #[lang=\"phantom_data\"] struct Owns<T>; trait A {type X;}" }));
+        var q = db.worker(a, 0);
+        errdefer std.debug.print("{s}\n", .{row[0]});
+        try q.buildIndex();
+        const d = for (db.definitions) |d| {
+            if (std.mem.eql(u8, q.text(q.name(d)), "D")) break d;
+        } else unreachable;
+        items.check.wellFormed(&q, d) catch {};
+        var got: std.ArrayList(u8) = .empty;
+        for (q.faults.items, 0..) |f, i| try got.print(a, "{s}{s}", .{ if (i == 0) "" else " ", q.text(f.reason) });
+        try t.expectEqualStrings(row[1], got.items);
+    }
+}
+
 test "rust.items associated type equalities constrain impl parameters in dependency order" {
     var arena = std.heap.ArenaAllocator.init(t.allocator);
     defer arena.deinit();

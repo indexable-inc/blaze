@@ -35,8 +35,10 @@ pub const Way = enum(u2) {
 
 pub const Ways = struct {
     bits: u64,
+    /// Every parameter from here on counts as exact.
+    pub const known = 32;
     pub fn at(w: Ways, i: usize) Way {
-        return if (i < 32) @fromBackingInt(@as(u2, @truncate(w.bits >> @intCast(2 * i)))) else .exact;
+        return if (i < known) @fromBackingInt(@as(u2, @truncate(w.bits >> @intCast(2 * i)))) else .exact;
     }
 };
 
@@ -84,7 +86,7 @@ fn Fixpoint(comptime Q: type) type {
         changed: bool = true,
 
         fn mark(s: *S, i: u32, w: Way) void {
-            if (i >= 32) return;
+            if (i >= Ways.known) return;
             const slot = &s.open.values()[s.owner];
             const next = slot.* | @as(u64, @backingInt(w)) << @intCast(2 * i);
             s.changed = s.changed or next != slot.*;
