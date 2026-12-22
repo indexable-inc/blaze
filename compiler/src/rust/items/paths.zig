@@ -280,6 +280,18 @@ const Search = struct {
         try probe.visit(q, d, .{ .def = target, .args = try q.identity(target) });
         if (probe.found == null) return;
         const written = try traitRef(q, d, c, n, subject);
+        // What a bound that contributes says of its items is part of the answer: `T: Iterator<Item = T::Item>` is a cycle.
+        const tr = &q.source(d).tree;
+        const segments = tr.list(tr.as(.path, n).segments);
+        const given = tr.as(.segment, segments[segments.len - 1]).args;
+        if (given != .none and tr.tag(given) == .angle_args) for (tr.list(tr.as(.angle_args, given).args)) |child| {
+            if (tr.tag(child) != .assoc_eq) continue;
+            const value = tr.as(.assoc_eq, child).value;
+            if (tr.tag(value) == .arg_const) continue;
+            var ctx = c.*;
+            ctx.object = .re_static;
+            _ = try lo.lower(q, d, &ctx, value);
+        };
         try s.visit(q, d, .{ .def = written.def, .args = try unbound(q, d, c.regions, written.args, null) });
     }
 

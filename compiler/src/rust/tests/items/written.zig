@@ -85,6 +85,23 @@ test "rust.items an associated type through a higher-ranked bound" {
         .{ "trait B0<A>{} trait B1<A>:B0<A>+B0<(A,)>+B0<[A;0]>+B0<&'static A>{} trait B2<A>:B1<A>+B1<(A,)>+B1<[A;0]>+B1<&'static A>{} trait B3<A>:B2<A>+B2<(A,)>+B2<[A;0]>+B2<&'static A>{} trait B4<A>:B3<A>+B3<(A,)>+B3<[A;0]>+B3<&'static A>{} trait B5<A>:B4<A>+B4<(A,)>+B4<[A;0]>+B4<&'static A>+Q{} fn f<T:B5<u8>>(x:&T::Y){}", null },
         .{ "trait M where Self:Q,Self:V<Self::Y>{fn m(x:&Self::Y,y:&Self::W);}", null },
     }) |case| try expectItems(.rust2024, defs ++ case[0], case[1]);
+    // A constraint on the trait that declares the item is read to find it, a bound on it is not.
+    const above = defs ++ "trait D{type A;type B;} trait DD:D{} ";
+    inline for (.{
+        "trait T:Q<Y=Self::Y>{}",
+        "trait T:DD<A=Self::B>{}",
+        "trait T where Self:D<A=Self::B>{}",
+        "trait T:D<A=Self::Y>+Q<Y=Self::A>{}",
+        "fn f<T:D<A=T::B>>(){}",
+    }) |case| try t.expectError(error.Cycle, source.itemsIn(.rust2024, above ++ case));
+    inline for (.{
+        "trait T:D<A=u8>+Q<Y=Self::A>{}",
+        "trait T:D<A=Self::Y>+Q{}",
+        "trait T:D<A=<Self as D>::B>{}",
+        "trait T:Q<Y=Self::Z>{type Z;}",
+        "trait T:Q<Y:V<Self::Y>>{}",
+        "trait T{type Z:Q<Y=Self::Z>;}",
+    }) |case| try expectItems(.rust2024, above ++ case, null);
     // A constraint through the supertrait's binder holds for each of its lifetimes.
     const pair = "trait K<'b>:for<'a> O<'a,'b>{} trait O<'a,'b>{type J;} " ++ defs;
     inline for (.{
@@ -97,6 +114,20 @@ test "rust.items an associated type through a higher-ranked bound" {
     }) |case| try t.expectEqual(@as(?@import("../../body/typed.zig").Code, case[1]), try source.checkIn(.rust2024, case[0] ++ pair));
     // A body infers the lifetime.
     try t.expectEqual(null, try source.checkIn(.rust2024, "fn some<A>()->*const A{loop{}} fn f<T:for<'a> P<'a>>(x:&T){let y=some::<T::X>();let z:*const T::X=some();}" ++ defs));
+}
+
+test "rust.items an object is its trait where what it lists meets the bounds of the items" {
+    const defs = lang ++ " trait Super{type Y:Copy;} trait X:Super{} trait Is{type T;} impl<U> Is for U{type T=U;} trait O{type U:Is<T=Self::V>;type V;} trait L{type W:?Sized;} struct N; fn x<A:X+?Sized>(){} fn s<A:Super+?Sized>(){} fn o<A:O+?Sized>(){} fn l<A:L+?Sized>(){}";
+    inline for (.{
+        .{ "fn f(){x::<dyn X<Y=u8>>();s::<dyn X<Y=u8>>()}", null },
+        .{ "fn f(){x::<dyn X<Y=N>>()}", .unsatisfied_bound },
+        .{ "fn f(){s::<dyn X<Y=N>>()}", .unsatisfied_bound },
+        .{ "fn f<B:Copy>(){s::<dyn Super<Y=B>>()}", null },
+        .{ "fn f<B>(){s::<dyn Super<Y=B>>()}", .unsatisfied_bound },
+        .{ "fn f<B>()where dyn Super<Y=B>:Super{s::<dyn Super<Y=B>>()}", null },
+        .{ "fn f(){o::<dyn O<U=u8,V=u8>>();l::<dyn L<W=str>>()}", null },
+        .{ "fn f(){o::<dyn O<U=u8,V=N>>()}", .unsatisfied_bound },
+    }) |case| try t.expectEqual(@as(?@import("../../body/typed.zig").Code, case[1]), try source.checkIn(.rust2024, case[0] ++ defs));
 }
 
 test "rust.items elided lifetimes inside an object and behind a wrapped self" {
