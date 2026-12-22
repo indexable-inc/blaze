@@ -20,7 +20,8 @@ if [ -f "$out/ledger" ] || [ ! -d "$out/before" ]; then
     for f in score ledger worse reject reject.ledger names items bodies flow code; do [ ! -f "$out/$f" ] || mv "$out/$f" "$out/before/"; done
 fi
 cd "$here/compiler"
-{ git log -1 --format='%h %cd %s'; zig build ladder-score 2>&1; zig-out/bin/blaze-ladder --score ${ALL:+--all} --ledger="$out/ledger" "$jobs" 2>&1; } | tee "$out/score"
+# ZIG_SLOT: every worker waits for this score, so its build does not queue behind theirs.
+{ git log -1 --format='%h %cd %s'; ZIG_SLOT=1 zig build ladder-score 2>&1; zig-out/bin/blaze-ladder --score ${ALL:+--all} --ledger="$out/ledger" "$jobs" 2>&1; } | tee "$out/score"
 ladder=zig-out/bin/blaze-ladder
 worse=0
 if [ -f "$out/before/ledger" ]; then
