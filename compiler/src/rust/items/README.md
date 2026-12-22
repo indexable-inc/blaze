@@ -30,6 +30,10 @@ For a subset, use a directory with the first 300 rows of the corpus
 definition and syntax kind. Missing registry sources include the package
 selected by the planner when available. Answers count completed queries.
 An incomplete index or failed checks still prevent crate completion.
+Both corpus rungs charge arena reservations and symbol storage against a shared
+6 GB budget. A rejected allocation can surface as `CorpusMemoryLimit`.
+Registry caches above 64 MiB are recycled between roots. Use `/usr/bin/time -l`
+on the ReleaseFast ladder executable for peak RSS including allocator overhead.
 
 ## Ownership
 

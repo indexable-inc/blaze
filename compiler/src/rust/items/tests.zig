@@ -20,12 +20,12 @@ test "rust.items signatures and definitions through parser tables" {
     const a = arena.allocator();
     var db = try database(a,
         \\#[lang="sized"] trait S {}
-        \\trait A { type X; fn get(&self) -> Self::X; }
+        \\trait A<T> { type X; fn get(&self) -> Self::X; fn pair(&self) -> (Self::X,u8); }
         \\#[repr(C)] struct B<T,U=T>(T,U);
         \\type C = B<u8>;
         \\fn f<'a>(x:&'a u8)->&u8 { x }
-        \\impl A for C { type X=u8; fn get(&self)->u8 {0} }
-        \\fn g<T:A>(x:T)->T::X { x.get() }
+        \\impl A<&u8> for C { type X=u8; fn get(&self)->Self::X {0} fn pair(&self)->(u8,u8) {loop{}} }
+        \\fn g<T:A<u8>>(x:T)->T::X { x.get() }
     );
     var q = db.worker(a, 0);
     const c = db.crates[0];
@@ -206,6 +206,8 @@ test "rust.items inline constants keep their syntactic expectation after expansi
             \\macro_rules! check { () => { 1 } }
             \\struct Wrapper<const N:usize>([u8; N]);
             \\fn custom<T,const B:bool>() {}
+            \\const fn fill<const N:usize>() -> [u8; N] { [1; N] }
+            \\type Bytes = [u8; ((5 - 2))];
             \\fn f() {
             \\    const { check!(); };
             \\    if const { true } {}
@@ -214,6 +216,8 @@ test "rust.items inline constants keep their syntactic expectation after expansi
             \\custom::<_,{true}>();
             \\    let _ = const { 3 as u32 };
             \\    let _ = const { Wrapper([1, 2, 3]) };
+            \\    let _ = const { Wrapper([1; 3]) };
+            \\    let _ = const { Wrapper(fill::<3>()) };
             \\}
             ;
         }
@@ -232,13 +236,17 @@ test "rust.items inline constants keep their syntactic expectation after expansi
     const expected = [_]?ty.Term{ .unit, .bool, .usize, null, .bool, .prim(.u32) };
     var count: usize = 0;
     for (db.definitions) |d| {
-        if (q.kind(d) != .anon_const or q.kind(q.row(d).parent) != .fn_) continue;
-        if (count == expected.len) {
+        if (q.kind(d) != .anon_const or q.kind(q.row(d).parent) != .fn_ or q.name(q.row(d).parent) != try q.symbol("f")) continue;
+        if (count >= expected.len) {
             const result = q.types.get(try q.typeOf(d)).adt;
             const n = q.types.items(result.args)[0].term();
             try t.expectEqual(3, q.types.get(n).ct_int.w0);
         } else if (expected[count]) |term| try t.expectEqual(term, try q.typeOf(d)) else try t.expectError(error.Reported, q.typeOf(d));
         count += 1;
     }
-    try t.expectEqual(expected.len + 1, count);
+    try t.expectEqual(expected.len + 3, count);
+    for (db.definitions) |d| if (q.kind(d) == .type_alias) {
+        const len = q.types.get(try q.typeOf(d)).array.len;
+        try t.expectEqual(.anon_const, q.kind(q.types.get(len).ct_unevaluated.def));
+    };
 }

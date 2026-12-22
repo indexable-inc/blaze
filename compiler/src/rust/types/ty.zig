@@ -60,6 +60,7 @@ pub const AliasKind = enum(u32) { projection, inherent, opaque_, free };
 pub const ClosureKind = enum(u32) { fn_, fn_mut, fn_once };
 pub const Polarity = enum(u32) { positive, negative };
 pub const Constness = enum(u32) { not, const_, maybe };
+pub const PatternKind = enum(u32) { half_open, closed, alternatives };
 
 pub const SigFlags = packed struct(u32) { is_unsafe: bool = false, variadic: bool = false, _: u30 = 0 };
 
@@ -89,7 +90,8 @@ pub const Kind = union(enum(u8)) {
     param: struct { index: u32, name: ids.Symbol },
     /// `args` cover the parent and the item's own generics.
     alias: struct { kind: AliasKind, def: Def, args: List },
-    pattern: struct { ty: Ty, start: Const, end: Const },
+    /// Missing endpoints are `no_args`. Alternatives are pattern types with the same base.
+    pattern: struct { ty: Ty, kind: PatternKind, start: Const = .no_args, end: Const = .no_args, alternatives: List = .no_args },
     infer: struct { kind: InferKind, id: u32 },
     /// Stands for any type while a binder is entered.
     placeholder: struct { universe: u32, id: u32 },
