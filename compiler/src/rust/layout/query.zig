@@ -154,7 +154,11 @@ pub fn Cache(comptime Q: type) type {
         fn pattern(self: *Self, t: ty.Ty) anyerror!Layout {
             const p = self.types.get(t).pattern;
             var out = try self.get(p.ty);
-            if (p.kind == .non_null) return layout.pointer(true, try self.metadata(self.types.get(p.ty).ptr.ty));
+            if (p.kind == .non_null) {
+                const base = self.types.get(p.ty);
+                if (base != .ptr) return error.InvalidPatternBase;
+                return layout.pointer(true, try self.metadata(base.ptr.ty));
+            }
             if (self.types.tag(p.ty) != .prim or out.size == 0) return error.InvalidPatternBase;
             const range = if (p.kind == .alternatives) try self.widest(p.alternatives, out) else try self.interval(t, out);
             out.niche = .{ .width = @intCast(out.size), .start = range.start, .end = range.end };
