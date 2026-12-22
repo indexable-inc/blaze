@@ -16,11 +16,7 @@ const supported = (arm or builtin.cpu.arch == .x86_64) and (darwin or builtin.os
 pub const Error = error{ TooManyThreadLocalImages, UnsupportedThreadLocal, OutOfMemory };
 pub const thunk_len = 80;
 
-const kernel32 = struct {
-    extern "kernel32" fn TlsAlloc() callconv(.winapi) u32;
-    extern "kernel32" fn TlsFree(u32) callconv(.winapi) i32;
-    extern "kernel32" fn TlsSetValue(u32, ?*anyopaque) callconv(.winapi) i32;
-};
+const kernel32 = @import("../store/os_fast.zig").Win;
 
 /// A word per thread for each image. Darwin and Windows clear a key in every thread when it is deleted.
 /// Linux keeps no such word at a place that generated code could know, so this executable owns some:
@@ -132,7 +128,7 @@ pub const Blocks = struct {
     /// Returns the block in the result register, and changes nothing else that `thread_addr` promises to keep.
     pub fn thunk(self: *const Blocks, out: *[thunk_len]u8) Error!void {
         if (comptime !supported) return error.UnsupportedThreadLocal;
-        const slow = @intFromPtr(&blaze_thread_block);
+        const slow = @intFromPtr(&firstUse);
         var w = std.Io.Writer.fixed(out);
         (if (comptime arm) self.thunkArm(&w, slow) else self.thunkX86(&w, slow)) catch |err| switch (err) {
             error.UnsupportedThreadLocal => return error.UnsupportedThreadLocal,
@@ -209,73 +205,79 @@ pub const Blocks = struct {
 
 /// Takes the image's `Blocks` in the result register. The caller's live values are in registers that
 /// an ordinary call may change, so all of them are kept.
-extern fn blaze_thread_block() callconv(.c) void;
-comptime {
-    if (supported) {
-        @export(&Blocks.grow, .{ .name = "blaze_thread_grow" });
-        const p = if (darwin) "_" else "";
-        asm (".text\n.p2align 4\n.globl " ++ p ++ "blaze_thread_block\n" ++ p ++ "blaze_thread_block:\n" ++ if (arm)
-                \\ stp x29, x30, [sp, #-400]!
-                \\ mov x29, sp
-                \\ stp x1, x2, [sp, #16]
-                \\ stp x3, x4, [sp, #32]
-                \\ stp x5, x6, [sp, #48]
-                \\ stp x7, x8, [sp, #64]
-                \\ stp x9, x10, [sp, #80]
-                \\ stp x11, x12, [sp, #96]
-                \\ stp x13, x14, [sp, #112]
-                \\ str x15, [sp, #128]
-                \\ stp q0, q1, [sp, #144]
-                \\ stp q2, q3, [sp, #176]
-                \\ stp q4, q5, [sp, #208]
-                \\ stp q6, q7, [sp, #240]
-                \\ stp q8, q9, [sp, #272]
-                \\ stp q10, q11, [sp, #304]
-                \\ stp q12, q13, [sp, #336]
-                \\ stp q14, q15, [sp, #368]
-                \\
-            ++ " bl " ++ p ++ "blaze_thread_grow\n" ++
-                \\ ldp q14, q15, [sp, #368]
-                \\ ldp q12, q13, [sp, #336]
-                \\ ldp q10, q11, [sp, #304]
-                \\ ldp q8, q9, [sp, #272]
-                \\ ldp q6, q7, [sp, #240]
-                \\ ldp q4, q5, [sp, #208]
-                \\ ldp q2, q3, [sp, #176]
-                \\ ldp q0, q1, [sp, #144]
-                \\ ldr x15, [sp, #128]
-                \\ ldp x13, x14, [sp, #112]
-                \\ ldp x11, x12, [sp, #96]
-                \\ ldp x9, x10, [sp, #80]
-                \\ ldp x7, x8, [sp, #64]
-                \\ ldp x5, x6, [sp, #48]
-                \\ ldp x3, x4, [sp, #32]
-                \\ ldp x1, x2, [sp, #16]
-                \\ ldp x29, x30, [sp], #400
-                \\ ret
-            else
-                // The image may be entered with a stack that is aligned for nothing. Windows wants 32 bytes of home space.
-                " pushq %rbp\n movq %rsp, %rbp\n" ++ x86Gp("pushq", .{ "rdx", "rsi", "rdi", "r8", "r9", "r10", "r11" }) ++
-                    " subq $304, %rsp\n andq $-16, %rsp\n" ++ x86Vectors(true) ++
-                    (if (windows) " movq %rax, %rcx\n" else " movq %rax, %rdi\n") ++
-                    " callq " ++ p ++ "blaze_thread_grow\n" ++ x86Vectors(false) ++
-                    " leaq -56(%rbp), %rsp\n" ++ x86Gp("popq", .{ "r11", "r10", "r9", "r8", "rdi", "rsi", "rdx" }) ++
-                    " popq %rbp\n retq\n");
-    }
-}
-
-fn x86Gp(comptime op: []const u8, comptime names: anytype) []const u8 {
-    comptime var out: []const u8 = "";
-    inline for (names) |name| out = out ++ " " ++ op ++ " %" ++ name ++ "\n";
-    return out;
-}
-fn x86Vectors(comptime save: bool) []const u8 {
-    @setEvalBranchQuota(100_000);
-    comptime var out: []const u8 = "";
-    inline for (0..16) |k| {
-        const slot = std.fmt.comptimePrint("{d}(%rsp)", .{32 + 16 * k});
-        const vector = std.fmt.comptimePrint("%xmm{d}", .{k});
-        out = out ++ " movups " ++ (if (save) vector ++ ", " ++ slot else slot ++ ", " ++ vector) ++ "\n";
-    }
-    return out;
+fn firstUse() callconv(.naked) void {
+    if (comptime !supported) unreachable;
+    if (comptime arm) asm volatile (
+        \\ stp x29, x30, [sp, #-400]!
+        \\ mov x29, sp
+        \\ stp x1, x2, [sp, #16]
+        \\ stp x3, x4, [sp, #32]
+        \\ stp x5, x6, [sp, #48]
+        \\ stp x7, x8, [sp, #64]
+        \\ stp x9, x10, [sp, #80]
+        \\ stp x11, x12, [sp, #96]
+        \\ stp x13, x14, [sp, #112]
+        \\ str x15, [sp, #128]
+        \\ stp q0, q1, [sp, #144]
+        \\ stp q2, q3, [sp, #176]
+        \\ stp q4, q5, [sp, #208]
+        \\ stp q6, q7, [sp, #240]
+        \\ stp q8, q9, [sp, #272]
+        \\ stp q10, q11, [sp, #304]
+        \\ stp q12, q13, [sp, #336]
+        \\ stp q14, q15, [sp, #368]
+        \\ bl %[grow]
+        \\ ldp q14, q15, [sp, #368]
+        \\ ldp q12, q13, [sp, #336]
+        \\ ldp q10, q11, [sp, #304]
+        \\ ldp q8, q9, [sp, #272]
+        \\ ldp q6, q7, [sp, #240]
+        \\ ldp q4, q5, [sp, #208]
+        \\ ldp q2, q3, [sp, #176]
+        \\ ldp q0, q1, [sp, #144]
+        \\ ldr x15, [sp, #128]
+        \\ ldp x13, x14, [sp, #112]
+        \\ ldp x11, x12, [sp, #96]
+        \\ ldp x9, x10, [sp, #80]
+        \\ ldp x7, x8, [sp, #64]
+        \\ ldp x5, x6, [sp, #48]
+        \\ ldp x3, x4, [sp, #32]
+        \\ ldp x1, x2, [sp, #16]
+        \\ ldp x29, x30, [sp], #400
+        \\ ret
+        :
+        : [grow] "X" (&Blocks.grow),
+    ) else
+    // The image may be entered with a stack that is aligned for nothing. Windows wants 32 bytes of home
+    // space. One instruction keeps all vector registers: Zig's own x86 assembler has no `movups` to memory.
+    asm volatile (
+        \\ pushq %%rbp
+        \\ movq %%rsp, %%rbp
+        \\ pushq %%rdx
+        \\ pushq %%rsi
+        \\ pushq %%rdi
+        \\ pushq %%r8
+        \\ pushq %%r9
+        \\ pushq %%r10
+        \\ pushq %%r11
+        \\ subq $544, %%rsp
+        \\ andq $-16, %%rsp
+        \\ fxsave64 32(%%rsp)
+        \\
+    ++ (if (windows) " movq %%rax, %%rcx\n" else " movq %%rax, %%rdi\n") ++
+        \\ callq %[grow:P]
+        \\ fxrstor64 32(%%rsp)
+        \\ leaq -56(%%rbp), %%rsp
+        \\ popq %%r11
+        \\ popq %%r10
+        \\ popq %%r9
+        \\ popq %%r8
+        \\ popq %%rdi
+        \\ popq %%rsi
+        \\ popq %%rdx
+        \\ popq %%rbp
+        \\ retq
+        :
+        : [grow] "X" (&Blocks.grow),
+    );
 }

@@ -117,9 +117,9 @@ const Arm = struct {
         std.mem.writeInt(u32, buf[off + 8 ..][0..4], aarch64.enc.movk(rd, @truncate(addr >> 32), 2), .little);
         std.mem.writeInt(u32, buf[off + 12 ..][0..4], aarch64.enc.movk(rd, @truncate(addr >> 48), 3), .little);
     }
-    /// `thunk` returns the thread's block in x0 and may change x16.
-    fn patchThread(buf: []u8, word_idx: u32, thunk: usize, offset: u32) error{OutOfRange}!void {
-        const delta = @as(i64, @intCast(thunk / 4)) - word_idx;
+    /// `thunk` returns the thread's block in x0 and may change x16. `buf` goes to `base` in the mapping of the thunk.
+    fn patchThread(buf: []u8, base: usize, word_idx: u32, thunk: usize, offset: u32) error{OutOfRange}!void {
+        const delta = @as(i64, @intCast(thunk / 4)) - @as(i64, @intCast(base / 4)) - word_idx;
         for ([_]u32{
             enc.bl(std.math.cast(i26, delta) orelse return error.OutOfRange),
             enc.movz(16, @truncate(offset), 0),
@@ -376,7 +376,7 @@ pub const JitArena = struct {
             for (gp_list, 0..) |gp, i| {
                 switch (gp.target) {
                     .global => |offset| if (x86) try X86.indirect(mem, code_len, gp.word_idx, raw_bytes.len + (i) * 8, @intFromPtr(globals.ptr) + offset) else Arm.patchAddress(mem, gp.word_idx, gp.rd, @intFromPtr(globals.ptr) + offset),
-                    .thread => |number| if (x86) try X86.thread(mem, code_len, gp.word_idx, thunk, try threads.offset(number)) else try Arm.patchThread(mem, gp.word_idx, thunk, try threads.offset(number)),
+                    .thread => |number| if (x86) try X86.thread(mem, code_len, gp.word_idx, thunk, try threads.offset(number)) else try Arm.patchThread(mem, 0, gp.word_idx, thunk, try threads.offset(number)),
                 }
             }
             if (blocks) |b| try b.thunk(mem[thunk..][0..jit_threads.thunk_len]);
@@ -390,6 +390,8 @@ pub const JitArena = struct {
             l.mem = mem;
             l.globals = globals;
             l.externs = addresses;
+            l.thunk = thunk;
+            l.cursor = image_size;
         }
         return .{
             .symbols = .{ .base = @intFromPtr(mem.ptr), .len = code_len, .offsets = offsets, .functions = if (module) |m| m.functions.items else &.{} },
@@ -554,6 +556,8 @@ pub const Lazy = struct {
     };
     copied: usize = 0,
     vtables: usize = 0,
+    /// Where the image's `Blocks.thunk` lies, when the module has thread-locals.
+    thunk: usize = 0,
 
     allocator: Allocator,
     module: *const ssa.Module,
@@ -561,6 +565,7 @@ pub const Lazy = struct {
     // Runtime helpers can be discovered after globals have escaped.
     global_size: usize = ssa.Module.runtime_globals_size,
     initial_globals_len: usize = 0,
+    initial_threads: usize = 0,
     mem: []u8 = &.{},
     globals: []u8 = &.{},
     externs: []usize = &.{},
@@ -579,11 +584,10 @@ pub const Lazy = struct {
 
     pub fn prepare(self: *Lazy, a: Allocator, m: *const ssa.Module) !CompiledModule {
         if (!supported_host) return error.UnsupportedPlatform;
-        if (m.threads.offsets.len != 0) return error.UnsupportedThreadLocal;
         const n = m.functions.items.len;
-        if (n > data_base / stride) return error.BranchOutOfRange;
+        if (n > (data_base - 16 - jit_threads.thunk_len) / stride) return error.BranchOutOfRange;
         comptime std.debug.assert(ssa.Module.runtime_globals_size >= @import("runtime.zig").ALLOC_BUMP_END_OFF + 64);
-        self.* = .{ .allocator = a, .module = m, .cursor = n * stride, .initial_globals_len = m.globals.items.len };
+        self.* = .{ .allocator = a, .module = m, .cursor = n * stride, .initial_globals_len = m.globals.items.len, .initial_threads = m.threads.offsets.len };
         errdefer self.deinit();
         var out: CompiledModule = .{ .code_words = @intCast(self.cursor / 4) };
         errdefer out.deinit(a);
@@ -595,6 +599,7 @@ pub const Lazy = struct {
             const slot = try self.newSlot(off);
             stubWords(out.words.items[off / 4 ..][0..6], slot);
         }
+        try out.linkData(a, m, data_base);
         return out;
     }
 
@@ -616,6 +621,8 @@ pub const Lazy = struct {
         const m = self.module;
         // Published global pointers prevent moving this allocation.
         if (m.globals.items.len != self.initial_globals_len) return error.LateGlobalInitializer;
+        // A thread that has its block already would not get the new one.
+        if (m.threads.offsets.len != self.initial_threads) return error.LateThreadLocal;
         while (self.slots.items.len < m.functions.items.len) {
             if (self.cursor + stride > data_base) return error.BranchOutOfRange;
             const slot = try self.newSlot(self.cursor);
@@ -649,6 +656,11 @@ pub const Lazy = struct {
 
     pub fn load(self: *Lazy, a: Allocator, image: *const CompiledModule) !JitArena {
         return JitArena.loadReserved(a, image, null, self, &.{});
+    }
+
+    /// `words` go to `base` in the image.
+    pub fn patchThread(self: *const Lazy, words: []u32, base: usize, word_idx: u32, number: u32) !void {
+        try Arm.patchThread(std.mem.sliceAsBytes(words), base, word_idx, self.thunk, try self.module.threads.offset(number));
     }
 
     fn patch(self: *Lazy, site: usize, target: usize, link: bool) void {
@@ -686,7 +698,10 @@ pub const Lazy = struct {
         const base = self.cursor;
         const bytes = std.mem.sliceAsBytes(words.items);
         if (bytes.len > data_base - base) return error.BranchOutOfRange;
-        for (globals.items) |p| if (try p.global() > self.globals.len - 64) return error.FnOutOfBounds;
+        for (globals.items) |p| switch (p.target) {
+            .global => |offset| if (offset > self.globals.len - 64) return error.FnOutOfBounds,
+            .thread => |number| _ = try self.module.threads.offset(number),
+        };
         for (calls.items) |p| {
             const callee = self.slots.items[p.callee];
             const target = if (p.callee == id) base else callee.body orelse blk: {
@@ -698,7 +713,10 @@ pub const Lazy = struct {
         }
         for (pointers.items) |p| Arm.address(words.items, base, p.word_idx, p.rd, self.slots.items[p.target_fn].stub);
         for (constants.items) |p| Arm.address(words.items, base, p.word_idx, p.rd, data_base + p.rodata_offset);
-        for (globals.items) |p| Arm.patchAddress(bytes, p.word_idx, p.rd, @intFromPtr(self.globals.ptr) + try p.global());
+        for (globals.items) |p| switch (p.target) {
+            .global => |offset| Arm.patchAddress(bytes, p.word_idx, p.rd, @intFromPtr(self.globals.ptr) + offset),
+            .thread => |number| try self.patchThread(words.items, base, p.word_idx, number),
+        };
         for (externs.items) |p| Arm.patchAddress(bytes, p.word_idx, p.rd, self.externs[p.sym_id]);
         const dest = self.mem[base..][0..bytes.len];
         executable.publish(dest, bytes);
