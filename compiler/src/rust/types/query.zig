@@ -62,7 +62,7 @@ pub const Generics = struct {
 };
 
 /// `sig` is a `ty.sig` under a binder of `regions`.
-pub const Signature = struct { regions: u32, sig: ty.Sig, constness: ty.Constness, has_self: bool, is_async: bool = false };
+pub const Signature = struct { regions: u32, sig: ty.Sig, constness: ty.Constness, has_self: bool, is_async: bool = false, implicit: u32 = 0 };
 
 pub const Callable = struct { kind: ty.ClosureKind, signature: Signature, captures: ty.List };
 pub const Coroutine = struct { kind: enum { future, gen, async_gen, plain }, resume_ty: ty.Term, yield_ty: ty.Term, output: ty.Term, fields: ty.List };
@@ -337,4 +337,13 @@ pub const LangItem = enum {
     blaze_variant,
     blaze_variant_of,
     blaze_variant_representing_type,
+};
+
+/// What evaluating a constant in a type gives.
+pub const Answer = union(enum) {
+    value: ty.Term,
+    /// The body needs a parameter that has no argument yet.
+    open,
+    cycle,
+    fault: @import("../state.zig").Reason,
 };

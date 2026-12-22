@@ -2,7 +2,10 @@
 const std = @import("std");
 const host = @import("builtin");
 const mono = @import("../rust/mono/mod.zig");
+const compile = @import("../rust/compile.zig");
 const names = @import("names.zig");
+const ledger = @import("ledger.zig");
+const Keys = @import("keys.zig").Keys;
 const library = @import("library.zig");
 const arm = @import("../codegen/aarch64.zig");
 const jit = @import("../codegen/jit.zig");
@@ -36,8 +39,8 @@ pub fn worker(a: A, file: S) !u8 {
     const source = for (fixtures) |sample| {
         if (std.mem.eql(u8, sample.file, file)) break sample.source;
     } else return error.UnknownFixture;
-    try mono.single(a, source, null, &product);
-    var image = try arm.compileModule(a, &product.module, .native);
+    try compile.single(a, source, null, &product);
+    var image = try arm.compileModule(a, &product.module, .native, .native());
     defer image.deinit(a);
     var code = try jit.JitArena.loadNamed(a, &image, &product.module);
     defer code.deinit();
@@ -58,7 +61,7 @@ pub fn native(a: A, io: Io, argv: []const S, w: *Io.Writer, home: S) !u8 {
     const src = try Io.Dir.cwd().readFileAlloc(io, args[0], a, .limited(64 << 20));
     const start = now();
     var out: mono.Product = .{ .test_mode = test_mode };
-    mono.single(a, src, null, &out) catch |err| {
+    compile.single(a, src, null, &out) catch |err| {
         if (out.constant != @import("../rust/ids.zig").Def.none) try w.print("constant {d} used by ", .{out.constant.index});
         if (out.at != @import("../rust/ids.zig").Def.none) try w.print("definition {d}: ", .{out.at.index});
         try w.print("{s}\n", .{out.fault orelse @errorName(err)});
@@ -113,12 +116,12 @@ pub fn run(a: A, io: Io, roots: []const S, opts: ladder.Options, w: *Io.Writer) 
             if (!std.mem.eql(u8, src, sample.source)) return error.GapConfinedRunner;
             const start = now();
             var product: mono.Product = .{};
-            mono.single(a, sample.source, pool, &product) catch |err| {
+            compile.single(a, sample.source, pool, &product) catch |err| {
                 failed += 1;
                 try w.print("run: {s} FAILED {s} at definition {d}\n", .{ sample.file, product.fault orelse @errorName(err), product.at.index });
                 continue;
             };
-            var image = try arm.compileModule(a, &product.module, .native);
+            var image = try arm.compileModule(a, &product.module, .native, .native());
             defer image.deinit(a);
             stats.add(product, start);
             try mono.native.compare(a, io, sample.source, &.{ try std.process.executablePathAlloc(io, a), flag, sample.file }, &image, product.entry);
@@ -135,7 +138,7 @@ pub fn run(a: A, io: Io, roots: []const S, opts: ladder.Options, w: *Io.Writer) 
                 try w.print("run: {s} FAILED {s} at {f}\n", .{ p.name, product.fault orelse @errorName(err), At{ .lib = &lib, .def = product.at } });
                 continue;
             };
-            var image = try arm.compileModule(a, &product.module, .native);
+            var image = try arm.compileModule(a, &product.module, .native, .native());
             defer image.deinit(a);
             stats.add(product, start);
             // A JIT worker would load the whole library again for each program.
@@ -155,7 +158,7 @@ pub fn run(a: A, io: Io, roots: []const S, opts: ladder.Options, w: *Io.Writer) 
                 try w.print("run: {s} FAILED {s} at {f}\n", .{ p.package, product.fault orelse @errorName(err), At{ .lib = &lib, .def = product.at } });
                 continue;
             };
-            var image = try arm.compileModule(a, &product.module, .native);
+            var image = try arm.compileModule(a, &product.module, .native, .native());
             defer image.deinit(a);
             stats.add(product, start);
             const worker_path = opts.host_worker orelse try std.fs.path.join(a, &.{ try std.process.executableDirPathAlloc(io, a), "blaze-host-worker" });
@@ -163,7 +166,7 @@ pub fn run(a: A, io: Io, roots: []const S, opts: ladder.Options, w: *Io.Writer) 
                 try w.print("no confined worker at {s}: zig build ladder-dev installs it\n", .{worker_path});
                 return err;
             };
-            mono.native.compareConfined(a, io, guard, p.extern_name, unit, source, &image, product.entry) catch |err| {
+            @import("../rust/host/compare.zig").compareConfined(a, io, guard, p.extern_name, unit, source, &image, product.entry) catch |err| {
                 failed += 1;
                 try w.print("run: {s} FAILED {t}\n", .{ p.package, err });
                 continue;
@@ -193,10 +196,8 @@ pub fn isWorker(args: []const S) bool {
 pub const Counts = struct {
     total: usize = 0,
     offered: usize = 0,
-    examples: std.ArrayList(S) = .empty,
     ns: u64 = 0,
     stats: Stats = .{},
-    faults: std.StringArrayHashMapUnmanaged(usize) = .empty,
     failed: std.EnumArray(mono.Step, usize) = .initFill(0),
     pub fn add(c: *Counts, o: Counts) void {
         c.total += o.total;
@@ -216,11 +217,11 @@ pub const Counts = struct {
     }
 };
 
-pub fn score(db: *@import("../rust/session.zig").Database, keep: A, scratch: A, targets: []const ?*names.Result, standalone: bool, workers: ?*work.WorkPool) !void {
+pub fn score(db: *@import("../rust/session.zig").Database, keep: A, scratch: A, targets: []const ?*names.Result, standalone: bool, workers: ?*work.WorkPool, keys: *Keys) !void {
     for (targets, 0..) |target, i| {
         const r = target orelse continue;
         if (!db.indexed or db.index.unplaced.items.len != 0) {
-            try r.code.faults.put(keep, "blocked by items: incomplete impl index", 1);
+            try r.whole(keep, .code, .blocked, "incomplete impl index");
             if (!db.indexed) continue;
         }
         const root = db.crates[i];
@@ -232,32 +233,35 @@ pub fn score(db: *@import("../rust/session.zig").Database, keep: A, scratch: A, 
         var out: mono.Product = .{ .bytes = root.bytes };
         var coverage: mono.Coverage = .{ .root = root.options.id };
         try mono.fromDatabase(a, db, root, workers, &out, .{ .backing = scratch, .coverage = &coverage });
-        r.code.stats = .{ .count = coverage.done, .chain = out.chain, .bytes = root.bytes, .ns = now() - start };
-        r.code.total = coverage.done;
+        r.code.stats = .{ .count = coverage.done.items.len, .chain = out.chain, .bytes = root.bytes, .ns = now() - start };
+        r.code.total = coverage.done.items.len + coverage.failures.items.len;
         r.code.offered = coverage.offered;
-        for (std.meta.tags(mono.Step)) |step| {
-            const found = coverage.failures.get(step);
-            for (found.keys(), found.values()) |reason, f| {
-                const key = if (step == .code) try keep.dupe(u8, reason) else try std.fmt.allocPrint(keep, "blocked by {s}: {s}", .{ @tagName(step), reason });
-                try r.code.faults.put(keep, key, f.count);
-                r.code.total += f.count;
-                r.code.failed.getPtr(step).* += f.count;
-                if (standalone) {
-                    try r.count(keep, key);
-                    r.counts.getPtr(key).?.* += f.count - 1;
-                    const home = db.crates[f.example.crate];
-                    const row = home.row(f.example);
-                    const p = row.place;
-                    const src = home.sources()[@backingInt(p.buffer)];
-                    const token = @backingInt(src.tree.token(p.node));
-                    const file = if (src.from == .file) src.from.file else home.options.file;
-                    try r.code.examples.append(keep, try std.fmt.allocPrint(keep, "{s}: {s} {s} token {d}", .{ key, file, home.text(row.name), token }));
-                }
+        // Instances of one function that fail alike are one row.
+        var rows: std.AutoArrayHashMapUnmanaged(struct { def: Def, reason: [*]const u8, len: usize, step: mono.Step }, ledger.Row) = .empty;
+        for (coverage.failures.items) |f| {
+            r.code.failed.getPtr(f.step).* += 1;
+            const reason = try coverage.text(a, f);
+            const slot = try rows.getOrPut(a, .{ .def = f.def, .reason = reason.ptr, .len = reason.len, .step = f.step });
+            if (slot.found_existing) {
+                slot.value_ptr.n += 1;
+            } else {
+                const mark: ledger.Mark = if (f.step == .code) .of(f.state) else .blocked;
+                // Glue and shims belong to no crate, so they have no path that another run could find.
+                slot.value_ptr.* = if (f.def.crate < db.crates.len) try keys.row(keep, f.def, .code, mark, reason, null) else .{
+                    .key = std.hash.Wyhash.hash(0, reason),
+                    .rung = .code,
+                    .mark = mark,
+                    .reason = try keep.dupe(u8, reason),
+                    .detail = "in a function that the compiler makes",
+                };
             }
+            if (standalone) try r.count(keep, reason);
         }
-        // `counts` starts with what the names rung reported, so a standalone run already lists these.
-        for (r.counts.keys()[0..r.name_faults], r.counts.values()[0..r.name_faults]) |reason, n|
-            try r.code.faults.put(keep, try std.fmt.allocPrint(keep, "blocked by names: {s}", .{reason}), n);
+        try r.rows.bad.appendSlice(keep, rows.values());
+        const ok = r.rows.ok.getPtr(.code);
+        try ok.ensureUnusedCapacity(keep, coverage.done.items.len);
+        for (coverage.done.items) |d| if (d.crate < db.crates.len) ok.appendAssumeCapacity(try keys.of(d));
+        if (r.name_faults != 0) try r.whole(keep, .code, .blocked, "blocked by names");
         if (r.name_faults == 0 and r.resolved != r.total) return error.UnreportedPath;
     }
 }

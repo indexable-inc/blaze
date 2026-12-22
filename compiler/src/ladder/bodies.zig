@@ -19,9 +19,6 @@ pub const Counts = struct {
     success_ns: u64 = 0,
     faults: std.StringArrayHashMapUnmanaged(usize) = .empty,
     snippets: std.StringArrayHashMapUnmanaged(Example) = .empty,
-    /// One line per body that failed, for `--failures`. The definition number
-    /// comes first, so sorted lists of two builds can be compared.
-    every: std.ArrayList(Str) = .empty,
 
     pub fn done(self: Counts) usize {
         return self.checked + self.initialized;
@@ -67,12 +64,7 @@ pub const Counts = struct {
 
     pub fn join(self: *Counts, keep: A, part: *const Counts) !void {
         self.add(part.*);
-        for (part.every.items) |line| try self.every.append(keep, try keep.dupe(u8, line));
         for (part.faults.keys(), part.faults.values()) |key, n| try self.noteMany(keep, key, n, part.snippets.get(key) orelse .{});
-    }
-
-    fn listed(self: *Counts, keep: A, d: rust.ids.Def, reason: Str, x: Example) !void {
-        try self.every.append(keep, try std.fmt.allocPrint(keep, "{x:0>12} {s} {s}:{d}: {s} [{s} / {s}]", .{ d.raw(), reason, x.path, x.line, x.text[0 .. std.mem.indexOfScalar(u8, x.text, '\n') orelse x.text.len], x.left, x.right }));
     }
 
     pub fn print(self: Counts, w: *std.Io.Writer, wall: u64, threads: usize) !void {
@@ -124,6 +116,8 @@ const Str = []const u8;
 const Cache = @import("../rust/types/solve/root.zig").Cache;
 const DB = rust.session.Database;
 const Team = @import("team.zig").Team;
+const Keys = @import("keys.zig").Keys;
+const ledger = @import("ledger.zig");
 pub const Example = struct {
     offset: u32 = 0,
     path: Str = "",
@@ -215,12 +209,12 @@ const Lane = struct {
 
     fn check(lanes: *Shared, lane: usize, i: usize) void {
         const l = &lanes.lanes[lane];
-        if (l.failed == null) l.body(lanes.db, lanes.targets[i], lanes.flow) catch |err| {
+        if (l.failed == null) l.body(lanes.db, lanes.targets[i], lanes.flow, lanes.keys) catch |err| {
             l.failed = err;
         };
     }
 
-    fn body(l: *Lane, db: *DB, target: Target, flow: bool) !void {
+    fn body(l: *Lane, db: *DB, target: Target, flow: bool, keys: *Keys) !void {
         const keep = l.notes.allocator();
         const root = db.crates[target.def.crate];
         const r = &l.results[target.def.crate];
@@ -230,38 +224,59 @@ const Lane = struct {
         const typed = r.flow.typed;
         const ts: ty.Types = .{ .global = db.types.global, .local = &l.local };
         var fault: ?rust.typed.Fault = null;
+        var mark: ledger.Mark = .wrong;
         const reason = one(&fault, l.scratch.allocator(), ts, &l.q, root, target.def, &l.cache, r, target.x, target.is_fn, flow) catch |err| switch (err) {
             error.OutOfMemory => return err,
-            else => if (l.q.faults.items.len > prior) l.q.faults.items[prior].reason else @errorName(err),
-        } orelse return;
+            // Without a fault of its own, the query met something that was refused before.
+            error.Reported, error.Cycle => if (l.q.faults.items.len > prior) blk: {
+                mark = .of(l.q.faults.items[prior].state);
+                break :blk l.q.faults.items[prior].reason;
+            } else blk: {
+                mark = .blocked;
+                break :blk "uses a refused item";
+            },
+            else => blk: {
+                mark = .of(.of(err));
+                break :blk @errorName(err);
+            },
+        } orelse {
+            if (r.checking) return;
+            try r.rows.ok.getPtr(.bodies).append(keep, keys.get(target.def));
+            if (flow) try r.rows.ok.getPtr(.flow).append(keep, keys.get(target.def));
+            return;
+        };
+        if (fault) |f| mark = .of(f.code.state());
         if (r.checking) {
-            if (fault == null and r.flow.fault == null or (fault != null and fault.?.code == .gap)) r.incomplete = true;
+            if (mark != .wrong or (fault == null and r.flow.fault == null)) r.incomplete = true;
             const origin = if (fault) |f| f.origin else if (r.flow.fault) |f| f.origin else null;
             r.flow.fault = null;
             try r.countAt(keep, reason, root, if (origin) |o| o.place else root.row(target.def).place, if (origin) |o| @backingInt(o.token) else null);
             return;
         }
         try r.count(keep, reason);
-        const place = root.row(target.def).place;
-        if (r.flow.typed != typed) {
-            // A gap has no place of its own, so its line is the body's.
-            const at = if (r.flow.fault) |f| try excerpt(root, f.origin.place, @backingInt(f.origin.token), target.x) else if (target.x.line != 0) target.x else try excerpt(root, place, null, target.x);
-            r.flow.fault = null;
-            try r.bodies.listed(keep, target.def, reason, at);
-            return r.flow.note(keep, reason);
+        const flowed = r.flow.typed != typed;
+        const origin = if (fault) |f| f.origin else if (r.flow.fault) |f| f.origin else null;
+        r.flow.fault = null;
+        var row = try keys.row(keep, target.def, if (flowed) .flow else .bodies, mark, reason, if (origin) |o| .{ .place = o.place, .token = @backingInt(o.token) } else null);
+        if (flowed) {
+            try r.rows.ok.getPtr(.bodies).append(keep, row.key);
+            try r.rows.bad.append(keep, row);
+            return;
         }
+        const place = root.row(target.def).place;
         var sample = if (fault) |f| try excerpt(root, f.origin.place, null, target.x) else if (target.x.line != 0) target.x else try excerpt(root, place, null, target.x);
         if (fault) |f| {
             if (f.a != ty.Term.err) sample.left = try label(l.scratch.allocator(), ts, &l.q, f.a);
             if (sample.left.len != 0 and f.b != ty.Term.err) sample.right = try label(l.scratch.allocator(), ts, &l.q, f.b);
         }
         try r.bodies.note(keep, reason, sample);
-        try r.bodies.listed(keep, target.def, reason, sample);
+        if (sample.left.len != 0) row.detail = try std.fmt.allocPrint(keep, "{s} [{s} / {s}]", .{ row.detail, sample.left, sample.right });
+        try r.rows.bad.append(keep, row);
     }
 };
-const Shared = struct { db: *DB, lanes: []Lane, targets: []const Target, flow: bool };
+const Shared = struct { db: *DB, lanes: []Lane, targets: []const Target, flow: bool, keys: *Keys };
 
-pub fn score(s: *rust.session.Session, db: *DB, keep: A, backing: A, results: []const ?*names.Result, flow: bool, team: Team) !void {
+pub fn score(s: *rust.session.Session, db: *DB, keep: A, backing: A, results: []const ?*names.Result, flow: bool, team: Team, keys: *Keys) !void {
     var files = std.heap.ArenaAllocator.init(backing);
     defer files.deinit();
     var targets: std.ArrayList(Target) = .empty;
@@ -281,7 +296,7 @@ pub fn score(s: *rust.session.Session, db: *DB, keep: A, backing: A, results: []
                 inline .item_const, .item_static => |x| if (x.value == .none) continue,
                 else => {
                     try r.count(keep, "unexpected body origin");
-                    try r.bodies.note(keep, "unexpected body origin", .{});
+                    if (!r.checking) try r.rows.bad.append(keep, try keys.row(keep, d, .bodies, .wrong, "unexpected body origin", null));
                     continue;
                 },
             };
@@ -318,7 +333,7 @@ pub fn score(s: *rust.session.Session, db: *DB, keep: A, backing: A, results: []
         try l.local.init(backing);
         ready += 1;
     }
-    var shared: Shared = .{ .db = db, .lanes = lanes, .targets = targets.items, .flow = flow };
+    var shared: Shared = .{ .db = db, .lanes = lanes, .targets = targets.items, .flow = flow, .keys = keys };
     team.each(targets.items.len, &shared, Lane.check);
     for (lanes) |*l| {
         if (l.failed) |err| return err;
@@ -384,7 +399,9 @@ test "rust.body rust.session body and flow measurements share one database and s
     var worker = db.worker(a, 0);
     try worker.buildIndex();
     var r: names.Result = .{};
-    try score(&session, &db, a, t.allocator, &.{&r}, true, .{});
+    var keys = try Keys.init(a, db.crates, &.{});
+    try keys.make(0);
+    try score(&session, &db, a, t.allocator, &.{&r}, true, .{}, &keys);
     try t.expectEqual(2, r.bodies.total());
     try t.expectEqual(1, r.bodies.done());
     try t.expectEqual(1, r.bodies.faults.count());
@@ -395,5 +412,6 @@ test "rust.body rust.session body and flow measurements share one database and s
     try t.expectEqualStrings("bool", sample.right);
     try t.expectEqual(2, r.flow.total());
     try t.expectEqual(1, r.flow.done());
-    try t.expectEqual(0, r.flow.faults.count());
+    try t.expectEqual(1, r.rows.bad.items.len);
+    try t.expectEqualDeep(ledger.Row{ .key = keys.made[0].?[2], .rung = .bodies, .mark = .wrong, .path = "sample::bad", .reason = "mismatched_types", .file = "lib.rs", .line = 3, .detail = "42u8 [u8 / bool]" }, r.rows.bad.items[0]);
 }

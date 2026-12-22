@@ -10,7 +10,7 @@ const Error = query.Error;
 
 const hasAttribute = @import("data.zig").hasAttribute;
 
-const witness = @import("../ext/types/witness.zig");
+const witness = @import("../types/witness.zig");
 const overlap = @import("coherence.zig");
 pub const orphan = overlap.orphan;
 pub const coherence = overlap.coherence;
@@ -267,6 +267,7 @@ fn checkMethod(q: anytype, member: Def, decl: Def, args: ty.List, projections: a
     const x = q.types.get(sig.sig).sig;
     const y = q.types.get(expected.sig).sig;
     if (q.types.items(x.tys).len != q.types.items(y.tys).len) return q.fail(member, "E0050");
+    if (sig.implicit != expected.implicit) return q.fail(member, "the trait and the impl hide different parameters behind `using`");
     if (x.flags.is_unsafe != y.flags.is_unsafe or x.abi != y.abi or x.flags.variadic != y.flags.variadic) return q.fail(member, "E0053");
     // The caller proves the hazards the trait names, and no others.
     const named = q.node(decl).item_fn;
@@ -337,7 +338,7 @@ fn checkImpl(q: anytype, d: Def) Error!void {
         } else return q.fail(d, "E0199");
     }
     if (!unsafe_ and trait.flags.unsafe_) return q.fail(d, "E0200");
-    const args = if (witness.named(q, d)) try witness.header(q, d, i) else tr.args;
+    const args = if (witness.named(q, d)) try @import("witness.zig").header(q, d, i) else tr.args;
     var projections: MethodTypes(@TypeOf(q)) = .{ .q = q, .owner = d, .trait = tr.def, .args = args, .members = &members };
     defer projections.seen.deinit(a);
     var inherited: Members = .empty;
@@ -351,7 +352,7 @@ fn checkImpl(q: anytype, d: Def) Error!void {
                     searched = true;
                 }
                 if (inherited.contains(Member.key(q, decl))) continue;
-                if (trait.flags.specialization) return q.fail(d, "inherited specialized member");
+                if (trait.flags.specialization) return q.gap(d, "inherited specialized member");
                 return q.fail(d, "E0046");
             }
             continue;
@@ -420,7 +421,7 @@ pub fn wellFormed(q: anytype, d: Def) Error!void {
         .const_, .static => if (unsized(q.types, try q.typeOf(d))) return q.fail(d, "E0277"),
         else => {},
     }
-    if (@import("outlives.zig").check(q, d) catch |err| return propagate(q, d, err)) |reason| return q.fail(d, reason);
+    if (@import("outlives.zig").check(q, d) catch |err| return propagate(q, d, err)) |r| return q.report(d, r.state, r.text);
 }
 
 test "rust.items impl method lifetime instantiation preserves repeated and rigid regions" {

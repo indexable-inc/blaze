@@ -103,8 +103,8 @@ pub fn hintCold(cold: []const bool, words: []u32, patches: []const types.BranchP
 }
 
 // Classify once, even when many guards share the same exit.
-pub fn coldBlocks(scratch: Allocator, func: *const ssa.Function) ![]const bool {
-    if (!enc.hasHbc() or func.blocks.items.len < 2 or std.mem.indexOfScalar(ssa.Op, func.insts.items(.op), .syscall) == null) return &.{};
+pub fn coldBlocks(scratch: Allocator, func: *const ssa.Function, cpu: types.CpuFeatures) ![]const bool {
+    if (!cpu.hbc or func.blocks.items.len < 2 or std.mem.indexOfScalar(ssa.Op, func.insts.items(.op), .syscall) == null) return &.{};
     const cold = try scratch.alloc(bool, func.blocks.items.len);
     for (cold, 0..) |*slot, i| slot.* = func.isColdBlock(@intCast(i), null);
     return cold;

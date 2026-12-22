@@ -99,10 +99,14 @@ pub fn array(elem: Layout, len: u64) !Layout {
     if (elem.metadata != .none) return error.UnsizedElement;
     return .{ .size = try bounded(@as(u128, elem.size) * len), .alignment = elem.alignment, .niche = if (len == 0) .{} else elem.niche, .uninhabited = len != 0 and elem.uninhabited };
 }
-pub fn vector(elem: Layout, len: u64) !Layout {
+/// The size rounds up to a power of two, which is also the alignment.
+/// `packed` keeps the size of the array when its length is no power of two.
+pub fn vector(elem: Layout, len: u64, is_packed: bool) !Layout {
     const size = (try array(elem, len)).size;
-    if (elem.class != .scalar or (size != 8 and size != 16)) return error.UnsupportedVector;
-    return .{ .size = size, .alignment = @intCast(size), .class = .vector };
+    if (elem.class != .scalar or size == 0 or len > 1 << 15) return error.UnsupportedVector;
+    if (is_packed and !std.math.isPowerOfTwo(len)) return .{ .size = size, .alignment = elem.alignment, .class = .vector };
+    const whole = std.math.ceilPowerOfTwoAssert(u64, size);
+    return .{ .size = whole, .alignment = @intCast(whole), .class = .vector };
 }
 pub fn validate(r: Repr) !void {
     if (r.scalable or r.simd) return error.UnsupportedVector;
@@ -279,7 +283,7 @@ test "rust.layout oracle A through S and overflow" {
     const e = try record(a, &.{ .{}, wide }, .{ .transparent = true });
     try t.expectEqual(Class.scalar, e.class);
     try t.expectEqual(8, e.size);
-    const f = try vector(word, 4);
+    const f = try vector(word, 4, false);
     try t.expectEqual(16, f.size);
     try t.expectEqual(16, f.alignment);
     const k = try record(a, &.{ byte, try array(byte, 8), word }, .{});

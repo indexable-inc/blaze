@@ -88,7 +88,7 @@ test "1. Braun SSA + aegraph opt + linear validator reduces redundant IR and pre
 
     // Compile to native AArch64 and verify live in MAP_JIT: ((x + 0) * 8 + (x * 8)) == x * 16!
     const fn_id = try mod.addFunction(allocator, func);
-    var compiled = try aarch64.compileModule(allocator, &mod, .native);
+    var compiled = try aarch64.compileModule(allocator, &mod, .native, .native());
     defer compiled.deinit(allocator);
 
     try fixture.requireArmJit();
@@ -141,7 +141,7 @@ test "dev flattens both users of a forward select chain to their dominating root
     _ = try opt.optimizeFuncDev(a, f);
     try opt.validateModule(a, &m);
     try testing.expect(std.mem.findScalar(ssa.Op, f.insts.items(.op), .select) == null);
-    var code = try aarch64.compileModule(a, &m, .native);
+    var code = try aarch64.compileModule(a, &m, .native, .native());
     defer code.deinit(a);
     try fixture.requireArmJit();
     var arena = try jit.JitArena.load(a, &code);
@@ -246,7 +246,7 @@ test "native IPRA drops a save only across a direct internal leaf call" {
         _ = try m.addFunction(a, try b.finish());
     }
     try opt.validateModule(a, &m);
-    var code = try aarch64.compileModule(a, &m, .native);
+    var code = try aarch64.compileModule(a, &m, .native, .native());
     defer code.deinit(a);
     // FP/LR alone vs FP/LR plus an aligned callee-save slot.
     try testing.expectEqualSlices(u32, &.{ 16, 32, 32 }, code.fn_frame_sizes.items[1..]);
@@ -281,7 +281,7 @@ test "native ten argument call preserves register and stack argument order" {
     try caller.ret(try caller.call(id, .u64, &args));
     const entry = try m.addFunction(a, try caller.finish());
     try opt.validateModule(a, &m);
-    var code = try aarch64.compileModule(a, &m, .native);
+    var code = try aarch64.compileModule(a, &m, .native, .native());
     defer code.deinit(a);
     try fixture.requireArmJit();
     var arena = try jit.JitArena.load(a, &code);
@@ -445,7 +445,7 @@ test "MAP_JIT OOD scalar loops and optimized loops agree across vector boundarie
         const bound = std.mem.findScalar(ssa.Op, f.insts.items(.op), .cmp_ult).?;
         f.insts.items(.op)[bound] = .cmp_lt;
         try opt.validateModule(a, &mod);
-        var baseline = try aarch64.compileModule(a, &mod, .native);
+        var baseline = try aarch64.compileModule(a, &mod, .native, .native());
         defer baseline.deinit(a);
         try fixture.requireArmJit();
         var before = try jit.JitArena.load(a, &baseline);
@@ -453,7 +453,7 @@ test "MAP_JIT OOD scalar loops and optimized loops agree across vector boundarie
         f.insts.items(.op)[bound] = .cmp_ult;
         _ = try opt.optimizeModule(a, &mod);
         try opt.validateModule(a, &mod);
-        var optimized = try aarch64.compileModule(a, &mod, .native);
+        var optimized = try aarch64.compileModule(a, &mod, .native, .native());
         defer optimized.deinit(a);
         // Only the transformed kernel should load 16 bytes (LDR Q).
         for (baseline.words.items) |word| try testing.expect(word & 0xffc00000 != 0x3dc00000);
@@ -548,7 +548,7 @@ test "MAP_JIT OOD byte fill preserves canaries and paired loads count equal lane
     }
     _ = try opt.optimizeModule(a, &mod);
     try opt.validateModule(a, &mod);
-    var compiled = try aarch64.compileModule(a, &mod, .native);
+    var compiled = try aarch64.compileModule(a, &mod, .native, .native());
     defer compiled.deinit(a);
     for ([_]u32{ 0x3d800000, 0x3dc00000 }) |opcode| {
         for (compiled.words.items) |word| {

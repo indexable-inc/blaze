@@ -13,6 +13,7 @@
 const types = @import("aarch64/types.zig");
 pub const CodegenMode = types.CodegenMode;
 pub const CodegenError = types.CodegenError;
+pub const CpuFeatures = types.CpuFeatures;
 pub const Cond = types.Cond;
 pub const FP = types.FP;
 pub const LR = types.LR;
@@ -37,7 +38,7 @@ test {
 pub fn compileForTest(a: @import("std").mem.Allocator, module: *const @import("../ir/ssa/mod.zig").Module) !CompiledModule {
     const host = @import("builtin");
     const mode: CodegenMode = if (host.os.tag == .linux and host.cpu.arch == .aarch64) .linux_jit else .native;
-    return compileModule(a, module, mode) catch |err| switch (err) {
+    return compileModule(a, module, mode, .native()) catch |err| switch (err) {
         error.UnsupportedDarwinSyscall => return error.SkipZigTest,
         else => return err,
     };

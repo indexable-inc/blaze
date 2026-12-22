@@ -26,7 +26,7 @@ test "rust.ext_effects instances and witnesses" {
         const a = arena.allocator();
         var out: mono.Product = .{};
         const src = try std.mem.concat(a, u8, &.{ header, case[0] });
-        const result = if (std.mem.indexOf(u8, src, "/ {") != null) mono.singleEdition(a, src, null, &out, .blaze) else mono.single(a, src, null, &out);
+        const result = if (std.mem.indexOf(u8, src, "/ {") != null) rust.compile.singleEdition(a, src, null, &out, .blaze) else rust.compile.single(a, src, null, &out);
         errdefer std.debug.print("{s} {s}\n", .{ case[0], out.fault orelse "" });
         if (case[1]) |expected| {
             try std.testing.expectError(error.EffectViolation, result);
@@ -78,6 +78,6 @@ test "rust.ext_effects bounds assertions include the panic handler's foreign cal
     const a = arena.allocator();
     var out: mono.Product = .{};
     const src = try std.mem.replaceOwned(u8, a, mono.bounds_fixture, "fn get(", "#[blaze::noalloc] fn get(");
-    try std.testing.expectError(error.EffectViolation, mono.single(a, src, null, &out));
+    try std.testing.expectError(error.EffectViolation, rust.compile.single(a, src, null, &out));
     try std.testing.expectEqualStrings("Forbidden effect alloc in get -> <bounds> -> failed -> exit", out.fault.?);
 }

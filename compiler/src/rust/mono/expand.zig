@@ -65,11 +65,12 @@ pub fn unroll(queue: anytype, a: std.mem.Allocator, h: *const hir.Body, t: *cons
         if (count != 0) last = try all.name(queue.q, count - 1);
         const annotations = try u.take("annotations", loop);
         const outlives = try u.take("outlives", loop);
+        const given = try u.take("given", loop);
         const steps = try a.alloc(hir.Stmt, count + 1);
         steps[0] = .{ .expr = .{ .value = loop.domain, .semi = true } };
         for (steps[1..], 0..) |*step, k| {
             const m = try all.at(u.ts, queue.q, @intCast(k));
-            step.* = .{ .expr = .{ .value = try u.copy(.{ .loop = loop, .label = @fromBackingInt(@as(u32, @intCast(i))), .own = own, .to = .{ .key = m.key, .value = try queue.concrete(m.value, T.no_args) }, .field = @intCast(k), .variant = if (all.kind == .fields) all.kind.fields.variant else null, .annotations = annotations, .outlives = outlives }), .semi = true } };
+            step.* = .{ .expr = .{ .value = try u.copy(.{ .loop = loop, .label = @fromBackingInt(@as(u32, @intCast(i))), .own = own, .to = .{ .key = m.key, .value = try queue.concrete(m.value, T.no_args) }, .field = @intCast(k), .variant = if (all.kind == .fields) all.kind.fields.variant else null, .annotations = annotations, .outlives = outlives, .given = given }), .semi = true } };
         }
         u.exprs.items[i] = .{ .block = .{ .stmts = try u.append(hir.Stmt, "stmts", steps), .tail = .none, .is_unsafe = false, .labelled = true } };
         u.retire(loop);
@@ -87,7 +88,7 @@ const columns = .{
     .{ "field_pats", true },      .{ "extra", true },        .{ "expr_ty", false },  .{ "adjust_at", false },
     .{ "adjusts", false },        .{ "resolution", false },  .{ "pat_ty", false },   .{ "pat_derefs", false },
     .{ "pat_resolution", false }, .{ "pat_mode", false },    .{ "local_ty", false }, .{ "annotations", false },
-    .{ "outlives", false },
+    .{ "outlives", false },       .{ "given", false },
 };
 
 const Step = struct {
@@ -102,6 +103,7 @@ const Step = struct {
     /// Those of the template.
     annotations: []const typed.Typed.Annotation,
     outlives: []const typed.Outlives,
+    given: []const typed.Given,
     /// First row of the copy, per column.
     at: hir.Unroll.Mark = undefined,
     block: E = undefined,
@@ -155,6 +157,8 @@ const Unroller = struct {
     local_ty: List(T),
     annotations: List(typed.Typed.Annotation),
     outlives: List(typed.Outlives),
+    /// Stays sorted by call: the ids of a copy are the highest.
+    given: List(typed.Given),
 
     fn append(u: *Unroller, comptime V: type, comptime column: []const u8, items: []const V) !hir.Range(V) {
         const start = @field(u, column).items.len;
@@ -179,7 +183,7 @@ const Unroller = struct {
         var out: @TypeOf(list.*) = .empty;
         var kept: usize = 0;
         for (list.items) |row| {
-            const inside = if (comptime std.mem.eql(u8, column, "outlives")) loop.holds(row.at) else switch (row.on) {
+            const inside = if (comptime std.mem.eql(u8, column, "outlives")) loop.holds(row.at) else if (comptime std.mem.eql(u8, column, "given")) loop.holds(row.call) else switch (row.on) {
                 .pat => |p| @backingInt(p) >= loop.first.pat and @backingInt(p) < loop.last.pat,
                 .expr => |e| loop.holds(e),
             };
@@ -244,6 +248,7 @@ const Unroller = struct {
         };
         for (s.annotations) |row| try u.annotations.append(u.a, try u.move(&s, row));
         for (s.outlives) |row| try u.outlives.append(u.a, try u.move(&s, row));
+        for (s.given) |row| try u.given.append(u.a, try u.move(&s, row));
         const stmts = try u.append(hir.Stmt, "stmts", &.{
             .{ .let = .{ .pat = s.shiftPat(s.loop.pat), .ty = .none, .init = .of(value), .else_ = .none } },
             .{ .expr = .{ .value = s.shift(s.loop.body), .semi = true } },
@@ -340,7 +345,7 @@ const Unroller = struct {
 
 comptime {
     // A new column must be copied too, or named here as one that is not.
-    const skipped = .{ "owner", "ty_nodes", "params", "value", "unrolled", "args", "closures", "opaque_defs", "faults" };
+    const skipped = .{ "owner", "ty_nodes", "params", "value", "unrolled", "capabilities", "args", "closures", "opaque_defs", "faults" };
     @setEvalBranchQuota(20000);
     const known = blk: {
         var names: []const []const u8 = &.{};

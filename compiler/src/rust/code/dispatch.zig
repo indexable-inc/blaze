@@ -28,7 +28,7 @@ pub fn emit(c: *lower.Context, d: Drop, opts: calls.Options) !void {
         if (d.unwind != .unreachable_) return error.GapDropUnwind;
         const instances = opts.instances orelse return error.GapInstance;
         const instance = instances.get(glue.item) orelse return error.GapInstance;
-        if (instance.location) return error.InvalidDropSignature;
+        if (instance.location or instance.symbol != null) return error.InvalidDropSignature;
         if (c.ts.tag(instance.signature) != .sig) return error.InvalidSignature;
         const sig = c.ts.get(instance.signature).sig;
         const types = c.ts.items(sig.tys);
@@ -201,7 +201,7 @@ pub fn assertion(c: *lower.Context, block: g.Block, check: @FieldType(g.Terminat
     }
     if (instance.location) words[args.len] = try c.callerLocation();
     const n = args.len + @intFromBool(instance.location);
-    _ = try b.invoke(.{ .direct = instance.id }, .{ .params = (&[_]ssa.IrType{ .u64, .u64, .u64 })[0..n], .result = .void }, words[0..n]);
+    _ = try b.invoke(try instance.callee(b), .{ .params = (&[_]ssa.IrType{ .u64, .u64, .u64 })[0..n], .result = .void }, words[0..n]);
     try b.trap();
 }
 
@@ -260,87 +260,6 @@ test "rust.code assert shims and diverging calls have no return edge" {
     try bodies.put(a, item, &shim);
     blocks[0].terminator = .{ .goto = @fromBackingInt(2) };
     try std.testing.expectError(error.UnreachableExecuted, eval.evalProgram(a, ts, &caller, &.{ 1, 2 }, &bodies, 50));
-}
-
-/// Add the coordinator's reduced program as a call to expectSource. Supply
-/// an f() -> i32 and any additional declarations its body needs.
-pub fn expectSource(source: []const u8, expected: i32) !void {
-    return expectEdition(source, expected, .rust2024);
-}
-
-pub fn expectEdition(source: []const u8, expected: i32, edition: Edition) !void {
-    const mono = @import("../mono/mod.zig");
-    return expect(mono.fixture[0..comptime std.mem.indexOf(u8, mono.fixture, "fn leaf").?], source, expected, edition);
-}
-
-/// `prefix` declares the lang items.
-pub fn expectProgram(prefix: []const u8, source: []const u8, expected: i32) !void {
-    return expect(prefix, source, expected, .rust2024);
-}
-
-const Edition = @import("../ids.zig").Edition;
-fn expect(prefix: []const u8, source: []const u8, expected: i32, edition: Edition) !void {
-    const mono = @import("../mono/mod.zig");
-    const entry = "#[unsafe(no_mangle)] pub extern \"C\" fn main()->i32{ f() }";
-    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
-    defer arena.deinit();
-    const a = arena.allocator();
-    var product: mono.Product = .{};
-    errdefer std.debug.print("source {s} fault {?s}\n", .{ source, product.fault });
-    try mono.singleEdition(a, try std.mem.concat(a, u8, &.{ prefix, source, entry }), null, &product, edition);
-    var code = try @import("native_test.zig").publish(a, &product.module);
-    defer code.deinit();
-    const run = try code.getFn(*const fn () callconv(.c) i32, 0);
-    try std.testing.expectEqual(expected, run());
-}
-
-test "rust.code reify a function item from a lowered source program" {
-    try expectSource("fn leaf()->i32 {37} fn f()->i32{let p:fn()->i32=leaf; p()}", 37);
-    try expectSource("fn leaf()->i32 {41} fn pass(p:fn()->i32)->fn()->i32{p} fn f()->i32{pass(leaf)()}", 41);
-}
-
-test "rust.code an assignment inside another value ends the old one first" {
-    const prefix = "#[lang=\"copy\"] trait Copy{} #[lang=\"drop\"] trait Drop{fn drop(&mut self);} struct R(*mut i32,i32); impl Drop for R{fn drop(&mut self){unsafe{*self.0=*self.0*10+self.1}}} struct W<T>{a:T,b:i32} struct G<T>{a:T} impl<T> Drop for G<T>{fn drop(&mut self){}} ";
-    inline for (.{
-        // Behind a reference, then the owner.
-        .{ "fn put<T>(x:&mut T,y:T){*x=y} fn g(n:*mut i32){let mut x=R(n,1); put(&mut x,R(n,2));}", 12 },
-        .{ "fn put<T>(x:&mut W<T>,y:T){x.a=y} fn g(n:*mut i32){let mut x=W{a:R(n,1),b:0}; put(&mut x,R(n,2));}", 12 },
-        // In a value with a destructor.
-        .{ "fn g(n:*mut i32){let mut x=G{a:R(n,1)}; x.a=R(n,2);}", 12 },
-        // Moved out first, so there is nothing to end.
-        .{ "fn g(n:*mut i32){let mut x=W{a:R(n,1),b:0}; let y=x.a; x.a=R(n,2);}", 12 },
-        .{ "fn take<T>(x:W<T>)->T{x.a} fn g(n:*mut i32){let y=take(W{a:R(n,3),b:0}); R(n,4);}", 43 },
-    }) |row| try expectSource(prefix ++ row[0] ++ " fn f()->i32{let mut n=0; g(&raw mut n); n}", row[1]);
-}
-
-test "rust.code patterns with alternatives, nested bindings and slice rests run" {
-    const prefix = "#[lang=\"copy\"] trait Copy{} #[lang=\"drop\"] trait Drop{fn drop(&mut self);} enum O{A(i32),B(i32),C} ";
-    inline for (.{
-        .{ "fn g(x:O)->i32{match x{O::A(y)|O::B(y)=>y,O::C=>5}} fn f()->i32{g(O::A(100))+g(O::B(20))+g(O::C)}", 125 },
-        .{ "fn g(x:i32,y:i32)->i32{match (x,y){(1,z)|(z,1)=>z,_=>0}} fn f()->i32{g(1,40)+g(2,1)+g(3,3)}", 42 },
-        .{ "fn g(x:i32)->i32{match x{-5..=-2=>1,-1=>2,y@(3|4)=>y*10,_=>0}} fn f()->i32{g(-5)+g(-1)+g(4)+g(-6)}", 43 },
-        .{ "fn g(x:&[i32])->i32{match x{[a,m@..,b]=>*a+*b+g(m),[a]=>*a*100,[]=>0}} fn f()->i32{g(&[1,2,3,4,5])}", 312 },
-    }) |row| try expectSource(prefix ++ row[0], row[1]);
-}
-
-test "rust.code closures over parts of a place run" {
-    const prefix = "#[lang=\"drop\"] trait Dispose {} struct V{a:i32,b:(i32,i32)} fn once<F:FnOnce()->i32>(f:F)->i32{f()} ";
-    const mono = @import("../mono/mod.zig");
-    const callable = mono.closure_fixture[0..comptime std.mem.indexOf(u8, mono.closure_fixture, "#[unsafe(no_mangle)]").?];
-    inline for (.{
-        .{ "fn g(s:&mut V)->i32{let mut k=||{s.b.1+=s.a; s.b.0}; k()+k()} fn f()->i32{let mut v=V{a:3,b:(10,1)}; let r=g(&mut v); r+v.b.1}", 27 },
-        .{ "fn g(s:&V)->i32{let k=||{let h=||s.a*s.b.1; h()+s.b.0}; k()} fn f()->i32{g(&V{a:3,b:(10,4)})}", 22 },
-        .{ "fn g(s:&V)->i32{once(move||s.a+once(||s.b.1))} fn f()->i32{g(&V{a:3,b:(10,4)})}", 7 },
-    }) |row| try expectProgram(callable, prefix ++ row[0], row[1]);
-}
-
-test "rust.code borrowed constants, struct updates and repeated constants run" {
-    const prefix = "#[lang=\"copy\"] trait Copy{} #[lang=\"drop\"] trait Drop{fn drop(&mut self);} struct W(i32); enum E{A,B(i32),C{x:W}} ";
-    inline for (.{
-        .{ "fn g()->&'static [E;3]{&[E::A,E::B(3),E::C{x:W(-1)}]} fn v(e:&E)->i32{match e{E::A=>10,E::B(n)=>*n,E::C{x}=>x.0}} fn f()->i32{let [a,b,c]=g(); v(a)+v(b)+v(c)}", 12 },
-        .{ "struct P{a:W,b:W,c:i32} fn g(p:P)->P{P{b:W(5),..p}} fn f()->i32{let p=g(P{a:W(1),b:W(20),c:300}); p.a.0+p.b.0+p.c}", 306 },
-        .{ "fn f()->i32{const N:W=W(4); let [a,_,c]=[N;3]; a.0+c.0}", 8 },
-    }) |row| try expectSource(prefix ++ row[0], row[1]);
 }
 
 pub fn throughTemporary(a: std.mem.Allocator, ts: ty.Types, native_caller: *g.Body, item: ty.Ty, sig: ty.Sig) !void {

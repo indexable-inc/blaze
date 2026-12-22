@@ -4,6 +4,9 @@
 //! of others. A worker that crashes or hangs costs that one test: it is reported by name and
 //! the worker is replaced. Tests share no memory across workers, and may not rely on order.
 //!
+//! Each `--filter=TEXT` that the tests were compiled with must match a named test. Zig always
+//! compiles unnamed test blocks, so a misspelled filter would otherwise pass with those alone.
+//!
 //! BLAZE_TEST_JOBS sets the number of workers (default: one per CPU, at most 12).
 //! BLAZE_TEST_LIMIT sets the seconds one test may take (default 120).
 const std = @import("std");
@@ -20,10 +23,22 @@ const times_path = ".zig-cache/blaze-test-times";
 pub fn main(init: std.process.Init) !u8 {
     const args = try init.minimal.args.toSlice(init.arena.allocator());
     for (args[1..]) |arg| if (std.mem.eql(u8, arg, "--worker")) return work(init);
-    return supervise(init);
+    var unmatched = false;
+    for (args[1..]) |arg| {
+        const filter = std.mem.cutPrefix(u8, arg, "--filter=") orelse continue;
+        for (builtin.test_functions) |t| {
+            if (std.mem.find(u8, t.name, ".test.") != null and std.mem.find(u8, t.name, filter) != null) break;
+        } else {
+            unmatched = true;
+            std.debug.print("no test has \"{s}\" in its name; a name is the file's path under src with dots, .test. and the title (src/all_tests.zig must import the file)\n", .{filter});
+        }
+    }
+    return if (unmatched) 1 else supervise(init);
 }
 
 var errors_logged: usize = 0;
+/// What a checker under test asks once the test is over. An error fails the test.
+pub var after: std.atomic.Value(?*const fn () anyerror!void) = .init(null);
 
 fn log(comptime level: std.log.Level, comptime scope: @EnumLiteral(), comptime format: []const u8, args: anytype) void {
     if (level == .err) errors_logged += 1;
@@ -51,7 +66,11 @@ fn runOne(init: std.process.Init, index: usize) Verdict {
     testing.log_level = .warn;
     errors_logged = 0;
     var verdict: Verdict = .pass;
-    builtin.test_functions[index].func() catch |err| switch (err) {
+    var result = builtin.test_functions[index].func();
+    if (after.swap(null, .monotonic)) |check| check() catch |err| if (result) |_| {
+        result = err;
+    } else |_| {};
+    result catch |err| switch (err) {
         error.SkipZigTest => verdict = .skip,
         else => {
             verdict = .fail;
