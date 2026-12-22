@@ -119,6 +119,11 @@ const State = struct {
             const written = s.template.origin(i).context;
             origin.context = if (written == .root) s.marks.crate_keyword else try s.bound(written);
         }
+        switch (s.template.tokens.tags[i]) {
+            .l_paren, .r_paren, .l_brace, .r_brace, .l_bracket => {},
+            // rustc forgets it after a bracket too.
+            else => origin.spacing = .alone,
+        }
         try s.append(s.template.tokens.tags[i], s.template.tokens.text[i], origin);
     }
 
@@ -151,6 +156,7 @@ const State = struct {
                 .kw_crate => {
                     var origin = try s.mark(i);
                     origin.context = s.marks.dollar_crate;
+                    origin.dollar = true;
                     try s.append(.kw_crate, s.template.tokens.text[i], origin);
                 },
                 .l_brace => {
@@ -172,7 +178,7 @@ const State = struct {
                     const n = try s.iterations(i + 1, close, depth);
                     switch (tags[op]) {
                         .plus => if (n == 0) return error.InconsistentRepetition,
-                        .question => if (sep != op or n > 1) return error.InconsistentRepetition,
+                        .question => if (sep != op) return error.InconsistentRepetition,
                         .star => {},
                         else => return error.InvalidTemplate,
                     }
@@ -218,22 +224,34 @@ const State = struct {
         }
         // A tt capture can relay a nonterminal through arbitrarily many calls.
         // Only the final syntax consumer can discard its forwarding delimiters.
-        const grouped = grouping == .syntax or (grouping == .forward and forwarded);
+        // A statement keeps its group: no `;` has to follow it.
+        const grouped = grouping == .syntax or (grouping == .forward and (forwarded or f.kind == .stmt));
         var marker = try s.mark(i);
         marker.forward_only = grouping == .forward;
         if (grouped) try s.append(.open_none, .empty, marker);
         var k = start;
         var opaque_until: u32 = 0;
+        var enclosed: u32 = 0;
         while (k < end) : (k += 1) {
             const tags = s.input.tokens.tags;
             if (k >= opaque_until and k > start and tags[k - 1] == .bang and (tags[k] == .l_paren or tags[k] == .l_brace or tags[k] == .l_bracket)) opaque_until = s.input.mate[k];
             if (!forwarded and k >= opaque_until and (tags[k] == .open_none or tags[k] == .close_none) and s.input.origin(k).forward_only) continue;
             if (!forwarded and k >= opaque_until and f.kind != .tt and matching.literalGroup(s.input, k)) {
-                try s.append(tags[k + 1], s.input.tokens.text[k + 1], s.input.origin(k + 1));
+                var origin = s.input.origin(k + 1);
+                if (k + 3 >= end) origin.spacing = .alone;
+                try s.append(tags[k + 1], s.input.tokens.text[k + 1], origin);
                 k += 2;
                 continue;
             }
-            try s.append(s.input.tokens.tags[k], s.input.tokens.text[k], s.input.origin(k));
+            var origin = s.input.origin(k);
+            // Inside of delimiters `<` can compare.
+            if ((f.kind == .path or f.kind == .ty) and k >= enclosed) switch (tags[k]) {
+                .l_paren, .l_brace, .l_bracket => enclosed = s.input.mate[k],
+                .lt, .shl => origin.arguments = origin.arguments or (k > start and tt.ident(tags[k - 1])),
+                else => {},
+            };
+            if (f.kind != .tt and k + 1 == end) origin.spacing = if (f.kind == .ident) .captured else .alone;
+            try s.append(s.input.tokens.tags[k], s.input.tokens.text[k], origin);
         }
         if (f.tail) |prefix| {
             var origin = s.input.origin(end);

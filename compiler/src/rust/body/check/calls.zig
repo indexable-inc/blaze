@@ -114,6 +114,12 @@ pub fn owed(c: anytype) ![]const typed.Outlives {
             .goal => |g| {
                 const goal = try outlives.key(c.ts, try c.table.resolve(g));
                 if (goal.isLocal()) return error.OutlivesUndecided;
+                // Who asked for the value of a projection and got the projection itself assumed nothing.
+                if (c.ts.tag(g) == .is_projection and c.ts.tag(c.ts.get(g).is_projection.term.term()) == .infer) {
+                    const p = c.ts.get(goal).is_projection;
+                    const value = c.ts.get(p.term.term());
+                    if (value == .alias and value.alias.def == p.def and value.alias.args == p.args) continue;
+                }
                 if (o.open and !outlives.mentions(c.ts, goal)) continue;
                 try out.put(c.a, .{ .at = o.at orelse c.b.value, .def = .none, .need = .{ .goal = goal }, .args = .no_args, .subject = .err, .bound = .re_erased }, {});
                 continue;
@@ -307,7 +313,7 @@ fn settle(c: anytype, s: anytype, i: u32) !void {
     defer if (g.owes) place(c, mark, g.at) else c.table.owed.shrinkRetainingCapacity(mark);
     const reads = s.closure_reads;
     const special = try @import("closure.zig").prove(c, s, g.pred);
-    if (special != null and special.?.status == .yes) try s.oweGoal(g.pred, false);
+    if (special != null and special.?.status == .yes) try s.oweGoal(try s.table.resolve(g.pred), false);
     const result = special orelse try s.prove(g.pred);
     switch (result.status) {
         .yes => {

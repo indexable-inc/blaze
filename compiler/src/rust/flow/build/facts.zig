@@ -34,6 +34,8 @@ pub const Facts = struct {
     /// See `check/loans.zig`.
     args: ty.List = .no_args,
     paid: ?*@import("../check/constrain.zig").Paid = null,
+    /// Prove also what mentions no lifetime.
+    thorough: bool = false,
     needs: ?*@import("../check/constrain.zig").Needs = null,
     part: Part = .whole,
     mutable: []const bool = &.{},
@@ -642,6 +644,7 @@ pub fn indirect(s: anytype, callee: hir.Expr, args: hir.Range(hir.Expr), res: ty
         const fields = try operands(s, args, null);
         const tuple = try s.temp(input, o);
         try s.assign(tuple, .{ .aggregate = .{ .kind = .tuple, .fields = fields } }, o);
+        try s.taken(tuple.local);
         break :blk try s.read(input, tuple);
     };
     s.operands.items[at..][0..2].* = .{ self, packed_args };

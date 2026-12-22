@@ -342,7 +342,10 @@ fn inspect(c: *Crate, t: *tree.Tree, v: tt.View, place: Place, at: Place, out: *
                 out.macro_use = true;
                 return;
             }
-            if (c.ast(place.buffer).tag(place.node) != .item_extern_crate or tags[start] != .l_paren or v.mate[start] != end - 1)
+            const target = c.ast(place.buffer).tag(place.node);
+            // Only warned about elsewhere.
+            if (target != .item_extern_crate and target != .item_mod) return;
+            if (target == .item_mod or tags[start] != .l_paren or v.mate[start] != end - 1)
                 return c.fault(at, .invalid_attribute, name);
             var i = start + 1;
             while (i < end - 1) : (i += 2) {

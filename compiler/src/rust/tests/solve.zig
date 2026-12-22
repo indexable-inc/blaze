@@ -703,6 +703,10 @@ test "rust.body an object with for<'a> takes what holds for every lifetime" {
         .{ "fn f()->u8{call(&long)}", .unsatisfied_bound },
         .{ "fn f<'x>(p:fn(&'x u8)->u8)->u8{call(&p)}", .unsatisfied_bound },
         .{ "fn f(p:fn(&u8)->u8)->u8{call(&p)}", null },
+        // Two closures meet in a pointer, which keeps what each says of its lifetimes.
+        .{ "fn f(c:u8)->u8{let g=match c{0=>|x:&u8|*x,_=>|x:&u8|1u8}; call(&g)}", null },
+        .{ "fn f(c:u8)->u8{let g=match c{0=>|x:&u8|*x,_=>get}; call(&g)}", null },
+        .{ "fn f(c:u8)->u8{let g=match c{0=>|x:&'static u8|*x,_=>|x:&'static u8|1u8}; call(&g)}", .unsatisfied_bound },
         .{ "fn f()->u8{two(&half)}", null },
         .{ "fn f()->u8{two(&both)}", .unsatisfied_bound },
         .{ "fn f<'x>()->u8{by(&own2::<'x>)}", null },
@@ -1162,6 +1166,9 @@ test "rust.body the opaque type of an alias has its value where `define_opaque` 
     t.row("#[define_opaque(L)] fn f()->L<3>{1u8} type L<const N:usize>=impl Z;", true);
     t.row("#[define_opaque(L)] fn f(a:&'static u8)->L<'static>{M(a,g)} type L<'a>=impl Z;", true);
     t.row("#[define_opaque(L)] fn f<A>(a:A)->L{||1u8} type L=impl FnOnce()->u8;", true);
+    // Before 2024 the type of a function names what it captures, but an alias captures all.
+    t.in.edition = .rust2021;
+    t.row("#[define_opaque(L)] fn f<'a>(c:&'a u8)->L<'a>{M(c,g)} type L<'a>=M<'a,impl FnOnce()->u8>;", null);
     try t.end();
 }
 
@@ -1457,12 +1464,18 @@ test "rust.body a shift through a reference has the type of its left side, and a
     try object.end();
 }
 
-test "rust.body an element that a macro gives with a false cfg is gone" {
+test "rust.body an element or a last expression that a macro gives with a false cfg is gone" {
     const t = std.testing;
     const head = "macro_rules! m { ($(#[$a:meta])* { $e:expr }) => { $(#[$a])* { $e } } } ";
     try t.expect(try accepts(head ++ "fn f() -> [u8; 2] { [m!(#[cfg(any())] { Gone::A }), m!(#[cfg(all())] { 1 }), #[cfg(all())] m!({ 2 }), #[cfg(all())] m!(#[cfg(any())] { Gone::B })] }"));
     try t.expect(try accepts(head ++ "fn f() { g(m!(#[cfg(any())] { Gone::A }), m!({ 1 })) } fn g(_: u8) {}"));
     try t.expect(!try accepts(head ++ "fn f() -> [u8; 2] { [m!(#[cfg(any())] { 1 }), m!(#[cfg(all())] { 1 })] }"));
+    // The last expression of a block is optional too.
+    try t.expect(try accepts(head ++ "macro_rules! n { () => { m!(#[cfg(any())] { Gone::A }) } } fn f(x: u8) { m!(#[cfg(any())] { Gone::A }) } fn g(x: u8) { if true { n!() } }"));
+    try t.expect(try accepts(head ++ "fn f(x: u8) -> u8 { return 1; m!(#[cfg(any())] { Gone::A }) } fn g(x: u8) -> u8 { m!(#[cfg(all())] { 1 }) }"));
+    try t.expect(!try accepts(head ++ "fn f(x: u8) -> u8 { 1u8; m!(#[cfg(any())] { Gone::A }) }"));
+    // An element keeps its `#[cfg]` through `$e:expr`, as in `vec!`.
+    try t.expect(try accepts(head ++ "macro_rules! l { ($($e:expr),*) => { [$($e),*] } } fn f() -> [u8; 2] { l!(1, #[cfg(any())] Gone::A, #[cfg(all())] 2) }"));
 }
 
 test "rust.body a variant behind a written type matches through a reference, and a closure for any lifetime can name one" {

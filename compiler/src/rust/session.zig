@@ -34,9 +34,16 @@ fn upstreamCommit(record: Str) !Str {
     return error.InvalidLibraryRecord;
 }
 
-pub fn libraryUnit(units: []const graph.Unit, root: []const u8) !usize {
-    for (units, 0..) |u, i| if (std.mem.eql(u8, u.package.dir, root) and (u.target.kind == .lib or u.target.kind == .proc_macro) and !u.harness) return i;
-    return error.MissingLibraryTarget;
+/// What a package in `dir` is judged by: its library, or its programs where it has none.
+pub fn mainUnits(a: A, units: []const graph.Unit, dir: []const u8) ![]const usize {
+    var programs: std.ArrayList(usize) = .empty;
+    for (units, 0..) |u, i| if (!u.harness and std.mem.eql(u8, u.package.dir, dir)) switch (u.target.kind) {
+        .lib, .proc_macro => return a.dupe(usize, &.{i}),
+        .bin => try programs.append(a, i),
+        .build => {},
+    };
+    if (programs.items.len == 0) return error.NoTargets;
+    return programs.items;
 }
 
 // Outputs reviewed against the exact bytes of a script and of the files it includes.
@@ -197,7 +204,7 @@ pub const Session = struct {
     pub fn sysroot(a: A, io: std.Io, base: Str, o: graph.Options, read: Read) !Plan {
         const aggregate = try std.fs.path.join(a, &.{ base, "sysroot" });
         const units = try Session.vendored(a, io, base, aggregate, o, read);
-        var plan = try Plan.init(a, units, try libraryUnit(units, aggregate));
+        var plan = try Plan.init(a, units, try mainUnits(a, units, aggregate));
         plan.reviewed = &ScriptFacts.reviewed;
         plan.printed = .{ .dir = base, .as = try std.fmt.allocPrint(a, "/rustc/{s}/library", .{try upstreamCommit(try read(a, try std.fs.path.join(a, &.{ base, "UPSTREAM" })))}) };
         return plan;
@@ -235,12 +242,15 @@ pub const Session = struct {
         reviewed: []const ScriptFacts = &.{},
         printed: ?names.Printed = null,
 
-        pub fn init(a: A, units: []const Unit, root: usize) !Plan {
-            if (root >= units.len) return error.InvalidBuildOrder;
-            const need = try a.alloc(bool, root + 1);
+        /// Builds the `roots` and all that they depend on.
+        pub fn init(a: A, units: []const Unit, roots: []const usize) !Plan {
+            if (roots.len == 0) return error.InvalidBuildOrder;
+            const end = std.mem.max(usize, roots);
+            if (end >= units.len) return error.InvalidBuildOrder;
+            const need = try a.alloc(bool, end + 1);
             @memset(need, false);
-            need[root] = true;
-            var n = root + 1;
+            for (roots) |root| need[root] = true;
+            var n = need.len;
             while (n != 0) {
                 n -= 1;
                 if (!need[n]) continue;
@@ -257,9 +267,9 @@ pub const Session = struct {
             return .{ .units = units[0..need.len], .needed = need, .built = built, .ns = ns, .instructions = instructions };
         }
 
-        pub fn prepareHost(p: *Plan, a: A, cache: *@import("host/mod.zig").Cache, compiler: [32]u8, images: []const ?@import("host/mod.zig").Image) !void {
+        pub fn prepareHost(p: *Plan, a: A, cache: *@import("host/mod.zig").Cache, images: []const ?@import("host/mod.zig").Image) !void {
             if (p.cursor != 0) return error.HostPlanAlreadyStarted;
-            p.scripts = try cache.execute(a, compiler, p.units, p.needed, images);
+            p.scripts = try cache.execute(a, p.units, p.needed, images);
         }
 
         pub fn missingOutput(p: *const Plan, index: usize) bool {
@@ -548,7 +558,7 @@ test "rust.session plans host macros, skips unrelated targets and shares item qu
     try t.expectEqualStrings("Y", example.env[0].name);
     try t.expectEqualStrings("supplied", example.env[0].value);
     units[1].build_script = 0;
-    var partial = try Session.Plan.init(a, &units, 1);
+    var partial = try Session.Plan.init(a, &units, &.{1});
     var measured = try Session.init(a, &.{});
     try t.expectError(error.MissingBuildScriptOutput, partial.next(&measured, Fixture.read));
     partial.scoring = true;
@@ -557,7 +567,7 @@ test "rust.session plans host macros, skips unrelated targets and shares item qu
     units[2].target.kind = .proc_macro;
     units[2].cfgs = &.{"proc_macro"};
     units[2].dependencies = &.{.{ .extern_name = "dep", .unit = 1 }};
-    var p = try Session.Plan.init(a, &units, 2);
+    var p = try Session.Plan.init(a, &units, &.{2});
     var s = try Session.init(a, &.{});
     const dep = (try p.next(&s, Fixture.read)).?;
     var prefix = try s.queries(1);
@@ -586,7 +596,7 @@ test "rust.session plans host macros, skips unrelated targets and shares item qu
     const input = q.types.items(q.types.get(sig.sig).sig.tys)[0].term();
     try t.expectEqual(dep.children(dep.table.root)[0], q.types.get(input).adt.def);
     units[2].dependencies = &.{.{ .extern_name = "cycle", .unit = 2 }};
-    try t.expectError(error.InvalidBuildOrder, Session.Plan.init(a, &units, 2));
+    try t.expectError(error.InvalidBuildOrder, Session.Plan.init(a, &units, &.{2}));
 }
 
 test "rust.session sibling closures share an inferred parent signature table" {
@@ -684,7 +694,7 @@ test "rust.session threads build the same crates in the plan's order" {
         const a = arena.allocator();
         var s = try Session.init(a, &.{});
         defer s.lane.deinit();
-        var p = try Session.Plan.init(a, &units, 4);
+        var p = try Session.Plan.init(a, &units, &.{4});
         if (round != 0) try p.all(&s, pool, Source.read, Source{});
         while (try p.next(&s, Source.read)) |_| {}
         try t.expectEqual(4, s.crates.items.len);
@@ -713,7 +723,7 @@ test "rust.session a procedural macro crate sees the proc_macro library, another
         var s = try Session.init(a, &.{library});
         defer s.lane.deinit();
         const units = [_]Unit{.{ .package = .{ .name = "m", .version = "1.0.0" }, .target = .{ .kind = if (macros) .proc_macro else .lib, .name = "m", .path = "m" }, .crate_name = "m", .root = "m", .edition = .rust2018, .features = &.{}, .cfgs = &.{}, .env = &.{}, .run_env = &.{}, .dependencies = &.{}, .build_script = null, .host = true, .harness = false }};
-        var p = try Session.Plan.init(a, &units, 0);
+        var p = try Session.Plan.init(a, &units, &.{0});
         const c = (try p.next(&s, Source.read)).?;
         try t.expectEqual(macros, c.faults().len == 0);
     }

@@ -56,6 +56,8 @@ pub const Captures = struct {
 const none = std.math.maxInt(u32);
 const Op = union(enum) {
     literal: u32,
+    /// The `crate` of a `$crate`.
+    dollar_crate: u32,
     capture: struct { slot: u32, kind: Fragment, at: u32 },
     branch: struct { left: u32, right: u32 },
     enter: u32,
@@ -108,9 +110,8 @@ const Compile = struct {
                 continue;
             }
             i += 1;
-            // `$crate` is no binding: it stands for itself, as an argument that holds one is spelled.
             if (tags[i] == .kw_crate) {
-                try self.emit(.{ .literal = i });
+                try self.emit(.{ .dollar_crate = i });
                 nullable = false;
                 i += 1;
                 continue;
@@ -206,7 +207,7 @@ const Follow = enum(u3) {
 
     fn allows(self: Follow, op: Op, view: View) bool {
         switch (op) {
-            .literal => |at| {
+            .literal, .dollar_crate => |at| {
                 const tag = view.tokens.tags[at];
                 switch (tag) {
                     .r_paren, .r_bracket, .r_brace, .comma => return true,
@@ -261,7 +262,7 @@ fn checkFollowers(a: A, code: []const Op, view: View) !void {
                     if (b.left > pc) try work.append(a, b.left);
                     if (b.left != b.right and b.right > pc) try work.append(a, b.right);
                 },
-                .accept, .literal, .capture => if (!follow.allows(code[pc], view)) return error.InvalidFragmentFollower,
+                .accept, .literal, .dollar_crate, .capture => if (!follow.allows(code[pc], view)) return error.InvalidFragmentFollower,
             }
         }
     }
@@ -312,9 +313,14 @@ pub const Matcher = struct {
                         if (b.left != b.right) try ready.append(a, .{ .pc = b.right, .history = state.history });
                     },
                     .literal => |tok| {
-                        if (at < last and pattern.tokens.tags[tok] == (rest orelse input.tokens.tags[at]) and (rest != null or pattern.tokens.text[tok] == input.tokens.text[at])) {
+                        if (at < last and pattern.tokens.tags[tok] == (rest orelse input.tokens.tags[at]) and (rest != null or pattern.tokens.text[tok] == input.tokens.text[at]) and
+                            (pattern.tokens.tags[tok] != .kw_crate or pattern.origin(tok).dollar == input.origin(at).dollar))
+                        {
                             try next.append(a, .{ .pc = pc + 1, .history = state.history });
                         }
+                    },
+                    .dollar_crate => if (at < last and rest == null and input.tokens.tags[at] == .kw_crate and input.origin(at).dollar) {
+                        try next.append(a, .{ .pc = pc + 1, .history = state.history });
                     },
                     .capture => |cap| {
                         const tag = rest orelse if (at < last) input.tokens.tags[at] else Tag.eof;
@@ -418,7 +424,7 @@ pub const Matcher = struct {
                 .capture => |c| if (c.slot != none) {
                     values[starts[c.slot] + parent] = .{ .start = e.start, .end = e.end, .kind = c.kind, .tail = e.tail };
                 },
-                .literal, .branch, .accept => unreachable,
+                .literal, .dollar_crate, .branch, .accept => unreachable,
             }
             next = e.prev;
         }
@@ -622,7 +628,7 @@ fn consumePlain(whole: *Input, a: A, kind: Fragment, edition: ids.Edition, at: u
     return end;
 }
 
-test "rust.names a matcher holds $crate and the arrow <- as tokens" {
+test "rust.names a matcher holds crate and the arrow <- as tokens" {
     const t = std.testing;
     var arena = std.heap.ArenaAllocator.init(t.allocator);
     defer arena.deinit();
@@ -631,7 +637,7 @@ test "rust.names a matcher holds $crate and the arrow <- as tokens" {
     try symbols.init(a);
     defer symbols.deinit();
     for ([_][3][]const u8{
-        .{ "@parse $crate::$x:ident", "@parse crate::Ix0", "@parse self::Ix0" },
+        .{ "@parse crate::$x:ident", "@parse crate::Ix0", "@parse self::Ix0" },
         .{ "m $t:tt", "m <-", "m < -" },
         .{ "<- $t:tt", "<- 1", "< 1" },
     }) |row| {
@@ -642,6 +648,10 @@ test "rust.names a matcher holds $crate and the arrow <- as tokens" {
             try t.expectEqual(i == 0, caps != null);
         }
     }
+    // Only a `$crate` that another macro wrote matches one, as in rustc.
+    const pattern = try tt.lex(a, symbols, "$crate", .rust2021);
+    const input = try tt.lex(a, symbols, "crate", .rust2021);
+    try t.expectEqual(null, try run(a, pattern, 0, @intCast(pattern.tokens.tags.len - 1), input, 0, @intCast(input.tokens.tags.len - 1), null));
 }
 
 test "rust.names NFA empty nested captures, separator forks and local ambiguity" {
