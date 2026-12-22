@@ -250,21 +250,19 @@ pub const Waits = struct {
     }
 
     /// Whether an equal goal answers for this one from now on.
-    fn repeats(w: *Waits, c: anytype, i: u32, pred: T) !bool {
+    fn repeats(w: *Waits, c: anytype, i: u32) !bool {
         const goal = w.slots.items[i].goal;
-        // A value that is written as a projection has to be normalized first: the proof does it.
-        switch (c.ts.get(goal.pred)) {
-            .is_projection => |p| if (c.ts.flags(p.term.term()).has_alias) return false,
-            else => {},
-        }
-        var key = pred;
-        const value: ?T = switch (c.ts.get(pred)) {
-            .is_projection => |p| if (p.regions == 0 and p.term.sort == .ty) blk: {
+        var key = goal.pred;
+        const value: ?T = switch (c.ts.get(goal.pred)) {
+            .is_projection => |p| blk: {
+                // A value that is written as a projection has to be normalized first: the proof does it.
+                if (c.ts.flags(p.term.term()).has_alias) return false;
+                if (p.regions != 0 or p.term.sort != .ty) break :blk null;
                 var bare = p;
                 bare.term = .of(.ty, .err);
                 key = try c.ts.make(.{ .is_projection = bare });
                 break :blk p.term.term();
-            } else null,
+            },
             else => null,
         };
         const slot = try w.first.getOrPut(c.a, key);
@@ -450,10 +448,11 @@ pub fn solve(c: anytype, final: bool) anyerror!void {
 
 fn settle(c: anytype, s: anytype, i: u32) !void {
     const slot = &c.waits.slots.items[i];
+    // What it reads of the variables stays: the proof, an expansion and the next turn read the same.
+    slot.goal.pred = try c.table.resolve(slot.goal.pred);
     const g = slot.goal;
     // One without variables is proved from a cache, and then owes at its own expression.
-    const pred = try c.table.resolve(g.pred);
-    if (c.ts.flags(pred).has_infer and try c.waits.repeats(c, i, pred)) {
+    if (g.pred.isLocal() and try c.waits.repeats(c, i)) {
         slot.state = .done;
         c.waits.live -= 1;
         return;
