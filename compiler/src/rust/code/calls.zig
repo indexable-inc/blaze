@@ -26,10 +26,7 @@ pub const Options = struct {
 fn words(ts: ty.Types, t: ty.Ty, c: bool) !u2 {
     if (t == ty.Ty.unit) return 0;
     if (floats.kind(t) != null or ts.tag(t) == .fn_ptr) return 1;
-    if (lower.wide(t)) {
-        if (c) return error.GapCWideInteger;
-        return 2;
-    }
+    if (lower.wide(t)) return 2;
     if (ts.tag(t) == .tuple) {
         if (c) return error.GapCAggregate;
         const fields = ts.items(ts.get(t).tuple.elems);
@@ -71,6 +68,36 @@ const Cursor = struct {
     gp: u8 = 0,
     fp: u8 = 0,
     bytes: u32 = 0,
+
+    const Wide = union(enum) {
+        regs: bool,
+        stack: u32,
+        indirect: ?Stack,
+
+        fn count(w: Wide) u32 {
+            return switch (w) {
+                .regs => |pad| if (pad) @as(u32, 3) else 2,
+                .stack => 0,
+                .indirect => |slot| @intFromBool(slot == null),
+            };
+        }
+    };
+
+    fn wide(cur: *Cursor, target: Target, ts: ty.Types) !Wide {
+        if (target == .win64) return .{ .indirect = try cur.next(target, ts, .prim(.u64)) };
+        const max: u8 = if (target == .sysv) 6 else 8;
+        const pad = target == .aapcs64 and cur.gp % 2 != 0;
+        if (cur.gp + @as(u8, @intFromBool(pad)) + 2 <= max) {
+            cur.gp += 2 + @as(u8, @intFromBool(pad));
+            return .{ .regs = pad };
+        }
+        // SysV rolls back an incomplete assignment. AAPCS closes the bank.
+        if (target != .sysv) cur.gp = max;
+        if (cur.bytes > std.math.maxInt(u24) - 32) return error.ArgumentAreaTooLarge;
+        const offset = std.mem.alignForward(u32, cur.bytes, 16);
+        cur.bytes = offset + 16;
+        return .{ .stack = offset };
+    }
 
     fn next(cur: *Cursor, target: Target, ts: ty.Types, t: ty.Ty) !?Stack {
         const f = floats.kind(t);
@@ -117,6 +144,10 @@ const Plan = struct {
         const n = try words(ts, t, p.c);
         if (n == 0 and p.c) return error.GapCUnitArgument;
         if (p.c) {
+            if (n == 2) {
+                p.count += (try p.cursor.wide(p.target.?, ts)).count();
+                return;
+            }
             if (try p.cursor.next(p.target.?, ts, t) == null) {
                 p.params[p.count] = floats.kind(t) orelse .u64;
                 p.count += 1;
@@ -171,6 +202,28 @@ pub fn parameters(c: *Context, plan: *const Plan) !Entry {
     var index: u32 = first;
     for (c.body.locals[1..][0..c.body.args], 1..) |local, i| {
         const n = try words(c.ts, local.ty, plan.c);
+        if (plan.c and n == 2) {
+            const w = try cursor.wide(plan.target.?, c.ts);
+            const id: u32 = @intCast(i * 2);
+            switch (w) {
+                .regs => |pad| {
+                    const start = index + @as(u32, @intFromBool(pad));
+                    try c.write(id, args[start]);
+                    try c.write(id + 1, args[start + 1]);
+                },
+                .stack => |off| {
+                    try c.write(id, try c.b.load64(area, off));
+                    try c.write(id + 1, try c.b.load64(area, off + 8));
+                },
+                .indirect => |slot| {
+                    const ptr = if (slot) |s| try s.load(c.b, area) else args[index];
+                    try c.write(id, try c.b.load64(ptr, 0));
+                    try c.write(id + 1, try c.b.load64(ptr, 8));
+                },
+            }
+            index += w.count();
+            continue;
+        }
         for (0..n) |j| {
             const stack = if (plan.c) try cursor.next(plan.target.?, c.ts, local.ty) else null;
             var v = if (stack) |slot| try slot.load(c.b, area) else blk: {
@@ -192,6 +245,30 @@ const Out = struct {
     area: V = ssa.NONE,
     fn cArgument(o: *Out, c: *Context, item: ty.Ty, operand: g.Operand) !void {
         const b = c.b;
+        if (lower.wide(item)) {
+            const pair = try c.pair(operand);
+            const w = try o.cursor.wide(o.plan.target.?, c.ts);
+            switch (w) {
+                .regs => |pad| {
+                    if (pad) o.args[o.index] = try b.constU64(0);
+                    const start = o.index + @as(u32, @intFromBool(pad));
+                    o.args[start] = pair.lo;
+                    o.args[start + 1] = pair.hi;
+                },
+                .stack => |off| {
+                    try b.store64(o.area, pair.lo, off);
+                    try b.store64(o.area, pair.hi, off + 8);
+                },
+                .indirect => |slot| {
+                    const ptr = try b.stackAlloc(16, 16);
+                    try b.store64(ptr, pair.lo, 0);
+                    try b.store64(ptr, pair.hi, 8);
+                    if (slot) |s| try s.store(b, o.area, ptr) else o.args[o.index] = try b.reinterpret(ptr, .u64);
+                },
+            }
+            o.index += w.count();
+            return;
+        }
         var v = try c.operand(operand);
         if (try o.cursor.next(o.plan.target.?, c.ts, item)) |slot| return slot.store(b, o.area, try floats.bits(b, v, .u64));
         if (floats.kind(item) == null and c.ts.tag(item) != .fn_ptr) v = try (try Integer.of(c.ts, item)).extend(b, v);

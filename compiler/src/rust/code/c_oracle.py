@@ -36,7 +36,7 @@ def oracle(work, abi):
     target = ["-target", "x86_64-macos" if x86 else "aarch64-macos"]
     attr = "__attribute__((ms_abi)) " if abi == "win64" else ""
     random = Random(0x1221)
-    header = ["typedef unsigned long long U;", "typedef float f32;", "typedef double f64;"]
+    header = ["typedef unsigned __int128 u128;", "typedef unsigned long long U;", "typedef float f32;", "typedef double f64;"]
     widths = [f"{s}{w}" for s in "iu" for w in (8, 16, 32, 64)]
     header.extend(f"typedef {'signed' if t[0]=='i' else 'unsigned'} {base} {t};"
                   for t, base in zip(widths, ["char", "short", "int", "long long"] * 2))
@@ -72,19 +72,21 @@ def oracle(work, abi):
     for n in range(1, 33):
         signatures.append(random.choices(["u8", "u16", "u32", "u64", "f32", "f64"],
                                          weights=[1, 1, 1, 1, 3, 3], k=n))
+    for n in range(13):
+        signatures.append(["u64"] * n + ["u128", "u64", "u128", "u64"])
     for types in signatures:
         i = len(names)
-        result = "f32" if i % 2 == 0 else "f64"
+        result = "u128" if "u128" in types else "f32" if i % 2 == 0 else "f64"
         names.append(f"probe{i}")
         args = ", ".join(f"{t} x{j}" for j, t in enumerate(types))
         signature = f"{attr}{result} probe{i}({args})"
         declarations.append(signature + ";")
-        c.append(signature + " { U v=1;")
+        c.append(signature + (" { u128 v=1;" if result=="u128" else " { U v=1;"))
         for j, kind in enumerate(types):
             bits = f"__builtin_bit_cast(u{kind[1:]}, x{j})" if kind.startswith("f") else f"x{j}"
-            c.append(f"v=v*31+(U){bits};")
+            c.append(f"v=v*31+{bits};")
         bits = "(u32)(v ^ (v >> 32))" if result == "f32" else "v"
-        c.append(f"return __builtin_bit_cast({result}, {bits}); }}")
+        c.append("return v; }" if result=="u128" else f"return __builtin_bit_cast({result}, {bits}); }}")
         flags = ",".join("." + t for t in types)
         zig.append(f"try mixed(.{abi},.{{.global=global}},callee({i}),&.{{{flags}}},.{result},{i});")
     extra = []

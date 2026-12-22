@@ -49,9 +49,10 @@ pub fn check(comptime convention: api.calls.Target, ts: ty.Types, target: usize,
         try statements.append(a, switch (kind) {
             .f32 => cast(dst, 4, .transmute, term),
             .f64 => cast(dst, 2, .transmute, term),
-            .u8, .u16, .u32, .u64 => cast(dst, 2, .int_to_int, term),
+            .u8, .u16, .u32, .u64, .u128 => cast(dst, 2, .int_to_int, term),
             else => return error.BadOracleType,
         });
+        if (kind == .u128) try statements.append(a, assign(dst, .{ .binary = .{ .op = .mul, .lhs = copy(dst), .rhs = copy(dst) } }));
     }
     types[kinds.len] = .of(.ty, .prim(result));
     const abi: @import("../ids.zig").Symbol = @fromBackingInt(1);
@@ -64,6 +65,10 @@ pub fn check(comptime convention: api.calls.Target, ts: ty.Types, target: usize,
             try statements.append(a, cast(0, 4, .int_to_int, .prim(.u64)));
         },
         .f64 => try statements.append(a, cast(0, 5, .transmute, .prim(.u64))),
+        .u128 => {
+            locals[0].ty = .prim(.u128);
+            try statements.append(a, assign(0, .{ .use = copy(5) }));
+        },
         else => return error.BadOracleResult,
     }
     const origins = try a.alloc(Origin, statements.items.len);
@@ -96,17 +101,20 @@ pub fn check(comptime convention: api.calls.Target, ts: ty.Types, target: usize,
     const id = try module.addFunction(a, try api.lowerWith(a, ts, &caller, .{ .c_abi = abi, .target = convention }));
     var code = try @import("native_test.zig").publishAbi(a, &module, convention);
     defer code.deinit();
-    const run = try code.getFn(*const fn (usize, u64, u64) callconv(if (convention == .win64) .{ .x86_64_win = .{} } else .c) u64, id);
+    const cc: std.lang.CallingConvention = if (convention == .win64) .{ .x86_64_win = .{} } else .c;
+    const run = try code.getFn(*const fn (usize, u64, u64) callconv(cc) u64, id);
+    const wide = try code.getFn(*const fn (usize, u64, u64) callconv(cc) u128, id);
     var prng = std.Random.DefaultPrng.init(seed);
     const rng = prng.random();
     for (0..2048) |_| {
         const x = rng.int(u64);
         const y = rng.int(u64) | 1;
-        var expected: u64 = 1;
+        var expected: u128 = 1;
         var bits = x;
         for (kinds) |kind| {
             bits +%= y;
-            const word = switch (kind) {
+            const word: u128 = switch (kind) {
+                .u128 => @as(u128, bits) * bits,
                 .u8 => bits & 255,
                 .u16 => bits & 65535,
                 .u32, .f32 => bits & 0xffffffff,
@@ -115,6 +123,11 @@ pub fn check(comptime convention: api.calls.Target, ts: ty.Types, target: usize,
             };
             expected = expected *% 31 +% word;
         }
+        if (result == .u128) {
+            try t.expectEqual(expected, wide(target, x, y));
+            continue;
+        }
+        expected &= std.math.maxInt(u64);
         if (result == .f32) expected = (expected ^ (expected >> 32)) & 0xffffffff;
         try t.expectEqual(expected, run(target, x, y));
     }
