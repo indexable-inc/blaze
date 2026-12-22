@@ -60,7 +60,11 @@ pub const Parser = struct {
             .file, .items, .trait_items, .impl_items, .foreign_items => blk: {
                 const start = p.at();
                 const inner = if (entry == .file) try attrs.attrs(p, true) else t.List{};
-                const list = try items.items(p);
+                const list = try items.items(p, switch (entry) {
+                    .trait_items, .impl_items => .associated,
+                    .foreign_items => .foreign,
+                    else => .module,
+                });
                 const root = try p.add(start, .{ .root = .{ .attrs = inner, .items = list } });
                 p.tree.rows.set(0, p.tree.rows.get(@backingInt(root)));
                 p.tree.rows.len -= 1;
@@ -313,5 +317,40 @@ test "rust.syntax editions and unstable item and expression forms" {
         }
         errdefer std.debug.print("printing {s}\n", .{sample[1]});
         _ = try @import("printer.zig").print(a, &result.tree, &tokens);
+    }
+}
+
+test "rust.syntax a trait, an impl and an extern block refuse items of other kinds at the item" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const s = try a.create(symbols.Symbols);
+    try s.init(a);
+    defer s.deinit();
+    // The bar is where the fault is.
+    for ([_]struct { []const u8, en.Entry }{
+        .{ "impl T { fn f(); const C: u8; type A; m!(); m! {} pub(crate) fn g() {} } trait T { fn f(); const C: u8; type A; m!(); }", .file },
+        .{ "extern { fn f(); static S: u8; type A; m!(); } mod m { struct S; }", .file },
+        // Its own `Self` was the parent of `S`, and the borrow checker never came to an end.
+        .{ "impl<T> S<T> { fn f() {} #[a] |pub struct S<T>(T); }", .file },
+        .{ "trait T { |struct S; }", .file },
+        .{ "impl T { |static S: u8 = 1; }", .file },
+        .{ "impl T { #[cfg(no)] |mod m {} }", .file },
+        .{ "impl T { |use a::b; }", .file },
+        .{ "impl T { |macro_rules! m { () => {} } }", .file },
+        .{ "extern { |const C: u8 = 1; }", .file },
+        .{ "extern { |struct S; }", .file },
+        .{ "fn f() {} |enum E {}", .impl_items },
+        .{ "fn f(); |impl T {}", .trait_items },
+        .{ "fn f(); |trait T {}", .foreign_items },
+        .{ "struct S; trait T {}", .items },
+    }) |sample| {
+        errdefer std.debug.print("{s}\n", .{sample[0]});
+        const bar = std.mem.findScalar(u8, sample[0], '|');
+        const text = if (bar) |i| try std.mem.concat(a, u8, &.{ sample[0][0..i], sample[0][i + 1 ..] }) else sample[0];
+        const tokens = try @import("source.zig").lex(a, s, text, .rust2021);
+        const found = (try parse(a, &tokens, sample[1], 0)).tree.errors.items;
+        try std.testing.expectEqual(@as(usize, if (bar == null) 0 else 1), found.len);
+        if (bar) |i| try std.testing.expectEqual(i, tokens.starts.?.at(@backingInt(found[0].token)));
     }
 }
