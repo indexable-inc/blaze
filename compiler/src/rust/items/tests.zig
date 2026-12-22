@@ -380,6 +380,51 @@ test "rust.items conditional const impl bounds permit ordinary overlap" {
     try t.expectEqualStrings("E0119", q.faults.items[0].reason);
 }
 
+test "rust.items compare impl headers around the associated types in them" {
+    const prefix =
+        \\#[lang="sized"] trait Sized {}
+        \\struct Point<T>(T); struct W<T>(T);
+        \\trait Copy {} trait Fun {} impl Fun for W<u16> {}
+        \\trait Tr { type X; }
+        \\impl<T:Copy> Tr for &[T] { type X=Point<T>; }
+        \\impl<T:Tr> Tr for W<T> { type X=Point<T::X>; }
+        \\impl Tr for u8 { type X=u8; }
+        \\trait Off<S=Self> {} trait P<O> {}
+        \\
+    ;
+    const Case = struct { []const u8, ?[]const u8 };
+    for ([_]Case{
+        // The value is known though `T: Copy` is open.
+        .{ "impl<T> Off for &[T] {} impl<T:Copy> Off<<&[T] as Tr>::X> for &[T] {}", null },
+        .{ "impl<T> Off<Point<T>> for &[T] {} impl<T:Copy> Off<<&[T] as Tr>::X> for &[T] {}", "AmbiguousOverlap" },
+        .{ "impl<T:Tr> Off for W<T> {} impl<T:Tr> Off<<W<T> as Tr>::X> for W<T> {}", null },
+        // The value is open, and the bound on `F` keeps the impls apart.
+        .{ "impl<F:Fun,O> P<O> for F {} impl<I:Tr> P<I::X> for Point<I> {}", null },
+        .{ "impl<F:Fun,O> P<O> for F {} impl<I:Tr> P<I::X> for W<I> {}", "AmbiguousOverlap" },
+        // What the rest of the header says gives the value.
+        .{ "impl<I:Tr> P<I::X> for W<I> {} impl P<u16> for W<u8> {}", null },
+        .{ "impl<I:Tr> P<I::X> for W<I> {} impl P<u8> for W<u8> {}", "E0119" },
+    }) |case| {
+        var arena = std.heap.ArenaAllocator.init(t.allocator);
+        defer arena.deinit();
+        const a = arena.allocator();
+        var db = try database(a, try std.mem.concat(a, u8, &.{ prefix, case[0] }));
+        var q = db.worker(a, 0);
+        errdefer std.debug.print("{s}\n", .{case[0]});
+        errdefer for (q.faults.items) |f| std.debug.print("{s}\n", .{f.reason});
+        try q.buildIndex();
+        var last = db.definitions[0];
+        for (db.definitions) |d| if (q.kind(d) == .impl) {
+            last = d;
+        };
+        const result = items.check.coherence(&q, last);
+        if (case[1]) |reason| {
+            try t.expectError(error.Reported, result);
+            try t.expectEqualStrings(reason, q.faults.items[0].reason);
+        } else try result;
+    }
+}
+
 test "rust.items strict specialization inherits methods and forbids final overrides" {
     var arena = std.heap.ArenaAllocator.init(t.allocator);
     defer arena.deinit();
