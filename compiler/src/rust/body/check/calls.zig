@@ -415,6 +415,8 @@ fn settle(c: anytype, s: anytype, i: u32) !void {
     // What a proof owes belongs to this goal, however often it is proved.
     const mark = c.table.owed.items.len;
     defer if (g.owes) place(c, mark, g.at) else c.table.owed.shrinkRetainingCapacity(mark);
+    const born = c.table.rows.len;
+    const moved = c.table.journal.items.len;
     const reads = s.closure_reads;
     const special = try @import("closure.zig").prove(c, s, g.pred);
     if (special != null and special.?.status == .yes) try s.oweGoal(try s.table.resolve(g.pred), false);
@@ -440,6 +442,14 @@ fn settle(c: anytype, s: anytype, i: u32) !void {
         .ambiguous => {
             // The next proof owes all of it again.
             c.table.owed.shrinkRetainingCapacity(mark);
+            // Nobody waits for a variable that this proof made: with its writes, a goal that read a closure
+            // would wake itself without end.
+            var kept = moved;
+            for (c.table.journal.items[moved..]) |id| if (id < born) {
+                c.table.journal.items[kept] = id;
+                kept += 1;
+            };
+            c.table.journal.shrinkRetainingCapacity(kept);
             if (try c.waits.repeats(c, i)) {
                 c.waits.slots.items[i].state = .done;
                 c.waits.live -= 1;

@@ -1033,6 +1033,19 @@ test "rust.flow what a goal without lifetimes rests on is proved with it" {
 }
 
 // Every row was run through rustc.
+test "rust.flow a closure's bound waits for the type that only the expected result says" {
+    const items = " trait Yk<'a>{type Out;} struct Ca<'a>(&'a u8); struct Cb; impl<'a> Yk<'a> for Ca<'static>{type Out=Ca<'a>;} impl<'a> Yk<'a> for Cb{type Out=&'a u8;} struct Yo<Y,C>(Y,C); trait De{type Tg;} struct Bx; impl De for Bx{type Tg=u8;}" ++
+        " fn att<Y:for<'a> Yk<'a>,C:De,F:for<'d> FnOnce(&'d <C as De>::Tg)-><Y as Yk<'d>>::Out>(c:C,f:F)->Yo<Y,C>{loop{}} fn def<T>()->T{loop{}}";
+    try sources(false, [_]struct { []const u8, u16 }{
+        .{ "fn f(b:Bx)->Yo<Ca<'static>,Bx> {let y=att(b,|t|Ca(t)); let v=def(); if v {loop{}} y}" ++ items, 0 },
+        .{ "fn f(b:Bx)->Yo<Cb,Bx> {let y=att(b,|t|t); let v=def(); if v {loop{}} y}" ++ items, 0 },
+    });
+    try sources(false, [_]struct { void, []const u8, u16 }{
+        .{ {}, "fn f(b:Bx)->Yo<Ca<'static>,Bx> {let y=att(b,|t|t); let v=def(); if v {loop{}} y}" ++ items, 271 },
+    });
+}
+
+// Every row was run through rustc.
 test "rust.flow types that hold each other are proved once" {
     var arena = std.heap.ArenaAllocator.init(t.allocator);
     defer arena.deinit();

@@ -704,14 +704,7 @@ pub fn Solver(comptime Q: type) type {
                     return yes;
                 }
                 const p = kind.is_projection;
-                const imp = try s.q.impl(inst.def);
-                const own = imp.provides(s.q, p.def);
-                const from: ?Instance = if (own) |d| .{ .def = d, .args = inst.args } else s.inherited(tr, trait_args, inst.def, p.def) catch |err| return if (err == error.AmbiguousImpl) ambiguous else err;
-                // A more special impl may still apply, but not replace an item that is given for good.
-                if (ts.flags(args).has_param and imp.has_defaults) {
-                    const giver = if (from) |i| s.q.parent(i.def) orelse return error.MissingImplParent else inst.def;
-                    if (!(try s.q.impl(giver)).settles(s.q, giver, if (from) |i| i.def else null)) return ambiguous;
-                }
+                const from = s.given(tr, trait_args, inst, p.def, args) catch |err| return if (err == error.AmbiguousImpl) ambiguous else err;
                 const subst = if (from) |i| try concat(ts, ts.items(i.args), items[ts.items(trait_args).len..]) else args;
                 var value = try s.asCompared(try fold.subst(ts, try s.q.typeOf(if (from) |i| i.def else p.def), subst));
                 // An impl's region that nothing fixes matters only where the value names it.
@@ -880,6 +873,36 @@ pub fn Solver(comptime Q: type) type {
         fn sees(s: *Self, id: Def) bool {
             const home = s.table.home orelse return true;
             return if (comptime @hasDecl(@TypeOf(s.q.*), "sees")) s.q.sees(home, id) else true;
+        }
+        /// What the chosen impl has for the item `d` of `tr`. Null means the trait's default.
+        fn given(s: *Self, tr: Def, trait_args: Term, inst: Instance, d: Def, args: Term) anyerror!?Instance {
+            const imp = try s.q.impl(inst.def);
+            const from: ?Instance = if (imp.provides(s.q, d)) |own| .{ .def = own, .args = inst.args } else try s.inherited(tr, trait_args, inst.def, d);
+            // A more special impl may still apply, but not replace an item that is given for good.
+            if (s.ts.flags(args).has_param and imp.has_defaults) {
+                const giver = if (from) |i| s.q.parent(i.def) orelse return error.MissingImplParent else inst.def;
+                if (!(try s.q.impl(giver)).settles(s.q, giver, if (from) |i| i.def else null)) return error.AmbiguousImpl;
+            }
+            return from;
+        }
+        /// The body that a trait's method has for `args`, which can be open: an impl's or the trait's own.
+        /// Null where a bound, an object or the language implements the trait.
+        pub fn provider(s: *Self, method: Def, args: Term) anyerror!?Instance {
+            const ts = s.ts;
+            const tr = s.q.parent(method) orelse return error.NotTraitMethod;
+            const trait_args = try query.front(s.q, ts, tr, args);
+            const flags = ts.flags(trait_args);
+            // As in `rigid`, a bound hides every impl.
+            if (flags.has_param or flags.has_alias or flags.has_placeholder)
+                if (try bounds.search(s, try s.traitGoal(tr, trait_args), ts.items(trait_args)[0].term())) |bound| switch (bound.status) {
+                    .yes => return null,
+                    .no => {},
+                    .ambiguous => return error.AmbiguousImpl,
+                    .overflow => return error.SolverOverflow,
+                };
+            const inst = try s.selectImpl(tr, trait_args) orelse return null;
+            const from = try s.given(tr, trait_args, inst, method, args) orelse return .{ .def = method, .args = args };
+            return .{ .def = from.def, .args = try concat(ts, ts.items(from.args), ts.items(args)[ts.items(trait_args).len..]) };
         }
         pub fn selectImpl(s: *Self, tr: Def, args: Term) anyerror!?Instance {
             var chosen: ?Instance = null;
