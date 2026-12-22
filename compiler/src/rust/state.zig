@@ -265,7 +265,6 @@ pub const Gap = error{
     GapPanicRuntime,
     GapParameterOwnership,
     GapPatternAlternatives,
-    GapPatternAnnotation,
     GapPatternBound,
     GapPatternConstantDeref,
     GapPatternDepth,
