@@ -229,6 +229,20 @@ const Lately = struct {
     }
 };
 const Narrow = struct { key: Key, in_const: bool };
+const Pages = struct {
+    /// Has room for all that were made.
+    free: std.ArrayList([]u8) = .empty,
+    made: usize = 0,
+
+    fn take(self: *Pages, a: A) ![]u8 {
+        if (self.free.pop()) |known| return known;
+        try self.free.ensureTotalCapacity(a, self.made + 1);
+        const new = try a.alloc(u8, 512 << 10);
+        self.made += 1;
+        return new;
+    }
+};
+
 pub const Queue = struct {
     a: A,
     ts: tys.Types,
@@ -286,8 +300,8 @@ pub const Queue = struct {
     /// the constants of all types, so a body is made and decoded once and not for each.
     called: code.evaluator.Bodies = .empty,
     known: ?code.evaluator.Known = null,
-    /// For the next evaluation, unless one is running.
-    pages: ?[]u8 = null,
+    /// Of evaluations that ended, for the next ones. One runs inside another, so there are as many as were ever open at once.
+    pages: Pages = .{},
     /// Set when only types ask this queue. Nothing in scratch then outlives the outermost constant.
     arena: ?*std.heap.ArenaAllocator = null,
     answers: IdMap(Item, Answer) = .empty,
@@ -471,9 +485,8 @@ pub const Queue = struct {
         const outer = self.scratch;
         defer self.scratch = outer;
         // Only the image outlives an evaluation. Most need little, and pages used before cost nothing to touch again.
-        const pages = self.pages orelse try self.a.alloc(u8, 512 << 10);
-        self.pages = null;
-        defer self.pages = pages;
+        const pages = try self.pages.take(self.a);
+        defer self.pages.free.appendAssumeCapacity(pages);
         var first: std.heap.BufferFirstAllocator = .init(pages, self.q.query_scratch orelse self.a);
         var arena: std.heap.ArenaAllocator = .init(first.allocator());
         defer arena.deinit();
@@ -1801,4 +1814,18 @@ test {
     _ = @import("intrinsics.zig");
     _ = @import("callable.zig");
     _ = @import("effects/mod.zig");
+}
+
+test "rust.mono evaluations inside each other share the pages of those that ended" {
+    const t = std.testing;
+    var arena: std.heap.ArenaAllocator = .init(t.allocator);
+    defer arena.deinit();
+    var pages: Pages = .{};
+    for (0..9) |_| {
+        const outer = try pages.take(arena.allocator());
+        for (0..9) |_| pages.free.appendAssumeCapacity(try pages.take(arena.allocator()));
+        pages.free.appendAssumeCapacity(outer);
+    }
+    try t.expectEqual(2, pages.made);
+    try t.expectEqual(2, pages.free.items.len);
 }
