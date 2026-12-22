@@ -215,12 +215,12 @@ pub fn verifyPe32Plus(bytes: []const u8) PeVerifyError!VerifiedPeInfo {
 
 pub const Patch = @import("elf64.zig").Patch;
 pub const LinkInput = @import("elf64.zig").LinkInput;
-const libraries = [_][]const u8{ dll, "ucrtbase.dll" };
+pub const libraries = [_][]const u8{ dll, "ucrtbase.dll" };
 
-const Import = struct {
+pub const Import = struct {
     group: usize,
     name: []const u8,
-    fn parse(s: []const u8) !Import {
+    pub fn parse(s: []const u8) !Import {
         if (s.len == 0 or std.mem.findScalar(u8, s, 0) != null) return error.InvalidSymbol;
         if (std.mem.findScalar(u8, s, '!')) |i| {
             if (i + 1 < s.len) for (libraries, 0..) |lib, g| {
