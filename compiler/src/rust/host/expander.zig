@@ -262,6 +262,7 @@ const Run = struct {
             for ([_]u64{ p.start, p.end, p.line, p.column }) |n| cache.add(&h, std.mem.asBytes(&n));
             cache.add(&h, p.text orelse "");
             cache.add(&h, std.mem.asBytes(&p.context));
+            cache.add(&h, std.mem.asBytes(&p.call));
         }
         w.key = cache.finish(&h);
     }
@@ -411,12 +412,29 @@ const Run = struct {
         return out;
     }
 
+    /// The way to the call through the calls that wrote it, so that an edit in another file leaves it as it is.
+    fn numbered(r: *Run, call: @import("../names/defs.zig").Place) u64 {
+        var h = std.hash.Wyhash.init(0);
+        var at = call;
+        while (true) {
+            h.update(std.mem.asBytes(&@backingInt(at.node)));
+            at = switch (r.c.sources()[@backingInt(at.buffer)].from) {
+                .file => |file| {
+                    h.update(file);
+                    return @max(1, h.final());
+                },
+                .call => |by| by,
+            };
+        }
+    }
+
     /// Where each span stands. A token that another macro wrote stands where the call does.
     fn locate(r: *Run, w: *const Work) ![]const Location {
         const at = r.calls[w.call].at;
         const call = try r.c.find(at, null) orelse return error.MacroCallWithoutPlace;
         const list = try r.a.alloc(Location, w.origins.len);
         var cursor: Cursor = .{};
+        const number = r.numbered(at);
         for (list, w.origins, w.until, 1..) |*loc, o, until, own| {
             const spot = (if (own > 3 and o.context == .root) try r.c.find(.{ .buffer = o.span.buffer, .node = .none }, o.span.token) else null) orelse call;
             var end = spot.offset + spot.len;
@@ -429,7 +447,7 @@ const Run = struct {
             end = @min(end, spot.bytes.len);
             cursor.move(spot.bytes, spot.offset);
             const context: u32 = if (own <= host.server.mixed_context) @intCast(own) else if (o.context == .root) 0 else try std.math.add(u32, host.server.mixed_context, @backingInt(o.context));
-            loc.* = .{ .context = context, .file = spot.file, .local = spot.file, .start = spot.offset, .end = end, .line = cursor.line, .column = cursor.column, .parent = null, .source = @fromBackingInt(@as(u32, @intCast(own))), .text = spot.bytes[spot.offset..end] };
+            loc.* = .{ .context = context, .call = if (own <= host.server.mixed_context) number else 0, .file = spot.file, .local = spot.file, .start = spot.offset, .end = end, .line = cursor.line, .column = cursor.column, .parent = null, .source = @fromBackingInt(@as(u32, @intCast(own))), .text = spot.bytes[spot.offset..end] };
         }
         return list;
     }

@@ -54,6 +54,8 @@ pub const Location = struct {
     /// Spans with the same number have the same hygiene. 0 is that of the source as written, 1 to 3 are of the
     /// spans that every call gets, and what macros wrote is above.
     context: u32,
+    /// Tells the call apart from every other call of its crate, for the spans that every call gets. Else 0.
+    call: u64 = 0,
 };
 
 pub const Diagnostic = struct {
@@ -199,6 +201,7 @@ pub const Server = struct {
             const from = s.spans[@backingInt(o.context) - 1];
             loc.parent = from.parent;
             loc.context = from.context;
+            loc.call = from.call;
             loc.source = if (from.source == o.context) span else from.source;
         }
         return loc;
@@ -349,7 +352,7 @@ pub const Server = struct {
                 }
                 try w.handle(try s.store(list));
             },
-            .span_parent, .span_source, .span_byte_range, .span_line, .span_column, .span_file, .span_local_file, .span_source_text => {
+            .span_debug, .span_parent, .span_source, .span_byte_range, .span_line, .span_column, .span_file, .span_local_file, .span_source_text => {
                 const span = try r.handle(b.Span);
                 const loc = try s.location(span);
                 switch (op) {
@@ -358,6 +361,13 @@ pub const Server = struct {
                         if (loc.parent) |id| try w.handle(id);
                     },
                     .span_source => try w.handle(loc.source),
+                    // As rustc writes it. Macros hash it to name what one call makes (defmt), so no two calls of a
+                    // crate have the same: rustc counts bytes over all files, and here the file is in the number.
+                    .span_debug => {
+                        const base = (std.hash.Wyhash.hash(0, loc.file) >> 32) << 28;
+                        const number = if (loc.call != 0) loc.call else loc.context;
+                        try w.text(try std.fmt.allocPrint(s.a, "#{d} bytes({d}..{d})", .{ number, base + loc.start, base + loc.end }));
+                    },
                     .span_byte_range => {
                         try w.number(u64, loc.start);
                         try w.number(u64, loc.end);
@@ -409,7 +419,7 @@ pub const Server = struct {
                 try w.flag(span == null);
                 if (span) |id| try w.handle(id);
             },
-            .ts_expand_expr, .span_debug, .span_start, .span_end, .span_subspan => {
+            .ts_expand_expr, .span_start, .span_end, .span_subspan => {
                 s.refused = @tagName(op);
                 return error.UnsupportedBridgeMethod;
             },
@@ -474,6 +484,25 @@ test "rust.host bridge streams consume handles and validate tracked inputs" {
     places[1].file = "g";
     try t.expectEqualSlices(u8, "\x00\x01", try placed.dispatch(join ++ one ++ two, &bytes));
     try t.expectError(error.MacroNeedsPositions, unplaced.dispatch("\x14" ++ one, &bytes));
+    // Two calls at one place differ, and so does one place in two files.
+    var seen: [4]S = undefined;
+    for (&seen, [_]u64{ 7, 8, 7, 7 }, [_]S{ "f", "f", "g", "f" }) |*text, call, file| {
+        places[0].call = call;
+        places[0].file = file;
+        text.* = try arena.allocator().dupe(u8, (try placed.dispatch("\x0e" ++ one, &bytes))[9..]);
+    }
+    try t.expectEqualStrings(seen[0], seen[3]);
+    try t.expect(!std.mem.eql(u8, seen[0], seen[1]) and !std.mem.eql(u8, seen[0], seen[2]));
+    try t.expect(std.mem.startsWith(u8, seen[0], "#7 bytes("));
+    for ([_]S{ "\u{d9e}", "\u{e9}1", "1\u{e9}", "\u{b7}a", "a\u{b7}" }, [_]bool{ true, true, false, false, true }) |name, valid| {
+        var ask = b.Writer{ .rest = try arena.allocator().alloc(u8, 32) };
+        const all_of = ask.rest;
+        try ask.number(u8, @backingInt(Op.symbol_normalize_and_validate_ident));
+        try ask.text(name);
+        const answer = try s.dispatch(all_of[0 .. all_of.len - ask.rest.len], &bytes);
+        try t.expectEqual(!valid, answer[1] != 0);
+        if (valid) try t.expectEqualStrings(name, answer[10..]);
+    }
     try t.expectError(error.UndeclaredMacroPath, s.dispatch("\x01" ++ count ++ "x", &bytes));
     try t.expectError(error.UndeclaredMacroEnvironment, s.dispatch("\x00" ++ count ++ "v\x01", &bytes));
     s.roots = &.{"/root"};
