@@ -248,6 +248,8 @@ fn sentence(w: *Io.Writer, f: check.Fault) Io.Writer.Error!void {
                 .naked_parameter => return w.writeAll("a parameter of a naked function is a plain name"),
                 .naked_body => return w.writeAll("the body of a naked function is one `naked_asm!` and nothing else"),
                 .naked_attribute => return w.writeAll("this function has an attribute that a naked function cannot have"),
+                .fixed_borrow => return w.writeAll("this cannot be borrowed as `&mut`: the type before it gives only shared access"),
+                .fixed_assignment => return w.writeAll("this cannot be assigned: the type before it gives only shared access"),
                 .invalid_place, .invalid_changed_place => return w.writeAll("this cannot be assigned to"),
                 .needs_unsafe => return w.writeAll("this needs an `unsafe` block"),
                 .wildcard_enum_arm => return w.writeAll("name every variant of the enum: in the blaze edition `_` does not stand for them"),

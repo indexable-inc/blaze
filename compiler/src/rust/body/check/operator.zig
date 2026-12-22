@@ -365,7 +365,7 @@ pub fn mutable(c: anytype, e: E, base: T) !void {
 }
 
 /// The place that `e` is a part of or is reached through.
-fn beneath(c: anytype, e: E) ?E {
+pub fn beneath(c: anytype, e: E) ?E {
     return switch (c.b.exprs[@backingInt(e)]) {
         .field => |x| x.value,
         .member => |x| x.value,
