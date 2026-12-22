@@ -164,7 +164,7 @@ pub fn Context(comptime Q: type) type {
             switch (c.q.kind(c.b.owner)) {
                 .const_, .assoc_const, .static, .anon_const => {
                     c.const_context = true;
-                    c.output = try types.fold.erase(c.ts, try c.q.typeOf(c.b.owner));
+                    c.output = try @import("opaque.zig").constants(c, try types.fold.erase(c.ts, try c.q.typeOf(c.b.owner)));
                 },
                 .fn_, .assoc_fn => {
                     const s = try c.q.signature(c.b.owner);
