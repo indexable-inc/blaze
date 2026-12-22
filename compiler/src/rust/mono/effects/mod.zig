@@ -20,7 +20,7 @@ const Sink = struct {
         if (op != .constant) return self.unknown();
         if (self.intrinsics.get(op.constant.ty)) |intrinsic| return switch (intrinsic) {
             .simple => |simple| switch (simple) {
-                .rotate_left, .rotate_right, .caller_location, .pointer_distance => {},
+                .rotate_left, .rotate_right, .caller_location, .pointer_distance, .value_size, .value_alignment => {},
                 .volatile_load, .volatile_store, .unaligned_volatile_load, .unaligned_volatile_store => self.seed(.state),
                 .va_arg, .widen_add_pairs, .byte_sign_mask => error.GapIntrinsicAbi,
             },

@@ -8,6 +8,7 @@ const h = @import("../hir.zig");
 const t = @import("../typed.zig");
 const calls = @import("calls.zig");
 const ops = @import("ops.zig");
+const Join = @import("join.zig").Join;
 const pattern = @import("pattern.zig").pattern;
 const scope = @import("scope.zig");
 const comptime_check = @import("comptime.zig");
@@ -193,7 +194,7 @@ pub fn Context(comptime Q: type) type {
             switch (c.q.kind(c.b.owner)) {
                 .const_, .assoc_const, .static, .anon_const => {
                     c.const_context = .const_;
-                    c.output = try @import("opaque.zig").constants(c, try types.fold.erase(c.ts, try c.q.typeOf(c.b.owner)));
+                    c.output = try @import("opaque.zig").declared(c, try types.fold.erase(c.ts, try c.q.typeOf(c.b.owner)));
                 },
                 .fn_, .assoc_fn => {
                     const s = try c.q.signature(c.b.owner);
@@ -201,7 +202,7 @@ pub fn Context(comptime Q: type) type {
                     const args = c.ts.items(c.ts.get(try types.fold.erase(c.ts, s.sig)).sig.tys);
                     if (args.len != c.b.params.len + 1) return error.BodySignatureArity;
                     c.output = try @import("opaque.zig").output(c, args[args.len - 1].term(), s.is_async);
-                    for (c.b.params, 0..) |p, i| try pattern(c, p, try @import("opaque.zig").constants(c, args[i].term()), .move);
+                    for (c.b.params, 0..) |p, i| try pattern(c, p, try @import("opaque.zig").declared(c, args[i].term()), .move);
                 },
                 else => return error.BodyOwner,
             }
@@ -315,6 +316,24 @@ pub fn Context(comptime Q: type) type {
             try comptime_check.contained(c);
         }
         pub fn written(c: *C, id: h.TyNode, on: @FieldType(t.Typed.Annotation, "on")) !T {
+            const raw = try c.lowered(id);
+            if (c.ts.tag(raw) != .infer) try c.annotate(raw, on);
+            return c.ty_nodes[@backingInt(id)];
+        }
+        /// Keeps the lifetimes that the source gives, which types erase.
+        pub fn annotate(c: *C, raw: T, on: @FieldType(t.Typed.Annotation, "on")) !void {
+            if (c.ts.flags(raw).has_region) try c.annotations.append(c.a, .{ .ty = raw, .on = on });
+        }
+        pub fn lifetime(c: *C, place: @import("../../names/defs.zig").Place) !T {
+            var context: @import("../../items/context.zig").Context = .{ .output = .re_erased };
+            const saved = c.q.expansion;
+            defer c.q.expansion = saved;
+            c.q.expansion = .{ .owner = c.b.owner, .depth = c.q.stack.items.len, .buffer = place.buffer };
+            const token = c.q.src(c.b.owner, place).tree.token(place.node);
+            return @import("../../items/lower.zig").lifetime(c.q, c.b.owner, &context, @fromBackingInt(@backingInt(token)));
+        }
+        /// The written type with its lifetimes. `ty_nodes` gets it without them.
+        pub fn lowered(c: *C, id: h.TyNode) !T {
             const i = @backingInt(id);
             const place = c.b.ty_nodes[i].place;
 
@@ -330,9 +349,8 @@ pub fn Context(comptime Q: type) type {
             c.q.types = c.ts;
             c.q.expansion = .{ .owner = c.b.owner, .depth = c.q.stack.items.len, .buffer = place.buffer };
             const raw = try @import("../../items/lower.zig").lower(c.q, c.b.owner, &context, place.node);
-            try c.annotations.append(c.a, .{ .ty = raw, .on = on });
-            c.ty_nodes[i] = try @import("opaque.zig").constants(c, try types.fold.erase(c.ts, raw));
-            return c.ty_nodes[i];
+            c.ty_nodes[i] = try @import("opaque.zig").declared(c, try types.fold.erase(c.ts, raw));
+            return raw;
         }
         pub fn expr(c: *C, e: E, expected: ?T) anyerror!T {
             const value = try c.hinted(e, expected);
@@ -435,10 +453,11 @@ pub fn Context(comptime Q: type) type {
                         }
                         const first = try c.expr(x.then, null);
                         const second = try c.expr(other, null);
-                        const target = try ops.join(c, other, first, second);
-                        _ = try ops.coerce(c, x.then, first, target);
-                        _ = try ops.coerce(c, other, second, target);
-                        return target;
+                        var both: Join = .{ .ty = first };
+                        try both.add(c, other, second);
+                        _ = try ops.coerce(c, x.then, first, both.ty);
+                        _ = try ops.coerce(c, other, second, both.ty);
+                        return both.ty;
                     }
                     _ = try c.expr(x.then, .unit);
                     return .unit;
@@ -449,7 +468,7 @@ pub fn Context(comptime Q: type) type {
                 },
                 .match => |x| {
                     const v = try c.expr(x.value, null);
-                    var target: T = expected orelse .never;
+                    var joined: Join = .{};
                     const arms = c.b.list(x.arms);
                     var covered: @import("../unions.zig").Covered = .{};
                     for (arms) |arm| {
@@ -457,12 +476,12 @@ pub fn Context(comptime Q: type) type {
                         if (c.union_patterns) try covered.arm(c, arm);
                         if (arm.guard.unwrap()) |guard| _ = try c.expr(guard, .bool);
                         const value = try c.expr(arm.body, expected);
-                        if (expected == null) target = try ops.join(c, arm.body, target, value);
+                        if (expected == null) try joined.add(c, arm.body, value);
                     }
                     if (expected == null) for (arms) |arm| {
-                        _ = try ops.coerce(c, arm.body, c.expr_ty[@backingInt(arm.body)], target);
+                        _ = try ops.coerce(c, arm.body, c.expr_ty[@backingInt(arm.body)], joined.ty);
                     };
-                    return if (arms.len == 0) .never else target;
+                    return if (arms.len == 0) .never else expected orelse joined.ty;
                 },
                 .loop => |x| {
                     try c.loops.append(c.a, .{ .label = e, .ty = expected orelse try c.fresh(.general) });
@@ -549,6 +568,7 @@ fn record(c: anytype, e: E, x: @FieldType(h.Node, "struct_"), expected: ?T) anye
     const path = x.path;
     if (path.rest.len > 1 or path.args.len > 1) return error.RecordPath;
     var fixed: ?T = null;
+    const associated = @import("associated.zig");
     const target = switch (path.base) {
         .res => |r| switch (r) {
             .def => |item| item,
@@ -556,6 +576,7 @@ fn record(c: anytype, e: E, x: @FieldType(h.Node, "struct_"), expected: ?T) anye
                 if (c.q.kind(impl) != .impl) return error.AbstractSelfRecord;
                 fixed = try types.fold.erase(c.ts, try c.q.typeOf(impl));
                 if (c.ts.tag(fixed.?) != .adt) return error.NonAdtSelfRecord;
+                try associated.given(c, e, try c.q.typeOf(impl));
                 break :blk c.ts.get(fixed.?).adt.def;
             },
             else => return error.RecordResolution,
@@ -572,8 +593,9 @@ fn record(c: anytype, e: E, x: @FieldType(h.Node, "struct_"), expected: ?T) anye
     var d = if (c.q.kind(target) == .variant) c.q.parent(target) orelse return error.VariantParent else target;
     if (c.q.kind(d) == .type_alias) {
         const subst = try calls.freshArgs(c, d);
-        if (path.args.len != 0) try @import("associated.zig").explicit(c, e, d, subst, &path.args[0]);
+        const raw = if (path.args.len != 0) try associated.explicit(c, e, d, subst, &path.args[0]) else subst;
         try calls.bounds(c, e, d, subst);
+        try associated.given(c, e, try types.fold.subst(c.ts, try c.q.typeOf(d), raw));
         fixed = try fieldType(c, d, subst);
         if (c.ts.tag(fixed.?) != .adt) return error.RecordAlias;
         d = c.ts.get(fixed.?).adt.def;
@@ -585,7 +607,7 @@ fn record(c: anytype, e: E, x: @FieldType(h.Node, "struct_"), expected: ?T) anye
     const adt = try c.q.adt(d);
     if (adt.kind != .enum_ and adt.flags.non_exhaustive and d.crate != c.b.owner.crate) return error.NonExhaustiveConstruction;
     const args = if (fixed) |v| c.ts.get(v).adt.args else try calls.freshArgs(c, d);
-    if (path.args.len != 0 and fixed == null) try @import("associated.zig").explicit(c, e, d, args, &path.args[0]);
+    if (path.args.len != 0 and fixed == null) try c.annotate(try associated.explicit(c, e, d, args, &path.args[0]), .{ .args = e });
     const result = try c.ts.make(.{ .adt = .{ .def = d, .args = args } });
     if (expected) |hint| _ = try types.relate.eq(&c.table, result, hint);
     try calls.bounds(c, e, d, args);

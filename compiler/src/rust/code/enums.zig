@@ -93,6 +93,12 @@ pub const Enum = struct {
         if (index >= e.count) return error.InvalidVariant;
         return if (e.values.len == 0) index else @bitCast(e.values[@intCast(index)]);
     }
+    /// The variant that `value` gives these bits.
+    pub fn variantOf(e: Enum, bits: u128) !u32 {
+        if (e.values.len == 0) return if (bits < e.count) @intCast(bits) else error.InvalidDiscriminant;
+        for (e.values, 0..) |v, i| if (@as(u128, @bitCast(v)) == bits) return @intCast(i);
+        return error.InvalidDiscriminant;
+    }
     /// Whether the tag's bytes sign-extend to the declared values.
     fn signed(e: Enum) bool {
         for (e.values) |v| if (v < 0) return true;

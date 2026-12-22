@@ -25,7 +25,6 @@ const fold = types.fold;
 const Body = cfg.Body;
 const adapters = @import("dispatch.zig");
 const intrinsics = @import("intrinsics.zig");
-const coerce = @import("coerce.zig");
 const calls = code.calls;
 const unrolling = @import("expand.zig");
 const places = @import("../code/places.zig");
@@ -115,6 +114,25 @@ fn constantOf(q: *DB.Worker, d: Def, args: T) A.Error!Answer {
     return (Queue.evaluator(q) catch return error.OutOfMemory).constant(d, args);
 }
 
+/// What a body is instantiated with: one argument for each generic of its owner. Only these two
+/// functions make one, so whoever records an item without its arguments is named before anything is replaced.
+pub const Key = struct {
+    def: Def,
+    args: T,
+
+    pub fn closed(queue: *Queue, d: Def, args: T) !Key {
+        const f = queue.ts.flags(args);
+        if (f.has_err or f.has_infer or f.has_placeholder or f.has_param) return error.GapOpenInstance;
+        return Key.complete(queue, d, args);
+    }
+
+    /// For a constant: one that uses none of the parameters in scope has a value while they are open,
+    /// and `concrete` refuses the first use of one.
+    pub fn complete(queue: *Queue, d: Def, args: T) !Key {
+        if (queue.ts.items(args).len != (try queue.q.generics(d)).count()) return error.InstanceArity;
+        return .{ .def = d, .args = args };
+    }
+};
 pub const Queue = struct {
     a: A,
     ts: tys.Types,
@@ -214,7 +232,7 @@ pub const Queue = struct {
             if (self.q.kind(f.def) != .fn_ and self.q.kind(f.def) != .assoc_fn) return error.GapConstantShim;
             if (!try self.constCallable(target)) return error.NonConstCall;
             const body = try self.scratch.create(Body);
-            body.* = try self.specialize(try self.graph(f.def, f.args), f.args, p.depth);
+            body.* = try self.specialize(try self.named(target), f.args, p.depth);
             try p.bodies.put(self.scratch, key, body);
             return body;
         }
@@ -259,7 +277,7 @@ pub const Queue = struct {
                 return self.pool.item(key, value.t, value.image);
             }
         }
-        const generic = try self.graph(key.def, key.args);
+        const generic = try self.graph(try .complete(self, key.def, key.args));
         const image = try self.run(generic, key.args, self.evaluating.count());
         try self.pool.item(key, try self.represent(generic.locals[0].ty, key.args), image);
     }
@@ -286,7 +304,7 @@ pub const Queue = struct {
             self.out.constant = d;
         };
         if (depth >= 128) return error.ConstantDepth;
-        const body = try self.graph(d, T.no_args);
+        const body = try self.graph(try .closed(self, d, T.no_args));
         const image = try self.run(body, T.no_args, depth + 1);
         try self.pool.static(d, image, mutable or !try self.frozen(try self.represent(body.locals[0].ty, T.no_args)));
     }
@@ -463,11 +481,16 @@ pub const Queue = struct {
         return err;
     }
 
-    pub fn graph(self: *Queue, d: Def, args: T) anyerror!Body {
-        if (self.closures.items.count() != 0) {
-            const key = try self.ts.make(.{ .fn_def = .{ .def = d, .args = args } });
-            if (self.closures.items.get(key)) |cl| return cl.body;
-        }
+    /// The body that runs under the name `key`: one made for it, or its owner's, instantiated.
+    fn named(self: *Queue, key: T) anyerror!Body {
+        if (self.closures.items.get(key)) |cl| return cl.body;
+        const f = self.ts.get(key).fn_def;
+        return self.graph(try .closed(self, f.def, f.args));
+    }
+
+    pub fn graph(self: *Queue, key: Key) anyerror!Body {
+        const d = key.def;
+        const args = key.args;
         const home = self.q.db.crates[d.crate];
         const q = self.q;
         const prev = q.current;
@@ -590,11 +613,17 @@ pub const Queue = struct {
             // The vtable would hold T's impl: a represented type no longer names its witness.
             const seen = try self.concrete(from, args);
             const plain = try witness.represent(self.ts, seen);
-            if (try self.dispatch.cast(self, try coerce.pointers(self, plain, r.cast.ty), depth) and seen != plain) return error.GapWitnessObject;
+            if (self.ts.tag(r.cast.ty) == .adt) {
+                if (seen != plain) return error.GapWitnessObject;
+                continue;
+            }
+            const object = try places.pointee(self.ts, r.cast.ty);
+            if (self.ts.tag(object) == .dynamic and seen != plain) return error.GapWitnessObject;
+            try self.dispatch.vtable(self, try places.pointee(self.ts, plain), object, depth);
         };
         var rewrite: intrinsics.Rewrite = .{ .a = self.scratch, .ts = self.ts, .b = &g, .blocks = blocks };
+        try @import("coerce.zig").structs(self, &rewrite, depth);
         for (blocks, 0..) |*block, i| {
-            try coerce.expand(&rewrite, self, block);
             if (block.terminator != .call) continue;
             const rule = try self.dispatch.rule(self, block.terminator.call.callee) orelse continue;
             if (rule == .symbol) continue;
@@ -696,7 +725,7 @@ pub const Queue = struct {
         if (job.external == null and job.bounds == null and job.shim == null and job.forward == null) {
             const f = self.ts.get(job.key).fn_def;
             self.out.at = f.def;
-            const g = try self.specialize(try self.graph(f.def, f.args), f.args, job.depth);
+            const g = try self.specialize(try self.named(job.key), f.args, job.depth);
             const assertions = try adapters.assertions(self, g, job.depth);
             self.jobs.items[i].assertions = assertions;
             self.jobs.items[i].body = g;

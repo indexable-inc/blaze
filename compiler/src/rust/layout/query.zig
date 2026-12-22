@@ -77,7 +77,8 @@ pub fn Cache(comptime Q: type) type {
                     out.metadata = .length;
                     return out;
                 },
-                .dynamic => return error.GapDynamicSize,
+                // The size and alignment stand in the vtable. A record adds only what precedes the object.
+                .dynamic => return .{ .metadata = .vtable },
                 .foreign => return error.GapForeignSize,
                 .tuple => |tuple| {
                     const elems = ts.items(tuple.elems);

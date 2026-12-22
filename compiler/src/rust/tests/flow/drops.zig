@@ -67,6 +67,9 @@ test "rust.flow temporaries of a block tail end where the edition says" {
         .{ "fn go(l:*mut i32,c:bool){let _a=D(l,1); if c {let b=D(l,2); peek(&D(l,3)); peek(&D(l,4)); } else {let b=D(l,5); peek(&D(l,6));}}", .{ 651, 3421, 651, 3421 } },
         .{ "fn go(l:*mut i32,c:bool){let a=D(l,1); match if c {E::One(D(l,2))} else {E::No} {E::One(d)=>{peek(&D(l,3)); drop(d)}, E::Two(..)=>{}, E::No=>{}}}", .{ 1, 321, 1, 321 } },
         .{ "fn go(l:*mut i32,c:bool){inner(l,c); unsafe{*l=*l*10+7;}} fn inner(l:*mut i32,c:bool)->i32{let a=D(l,1); peek(&D(l,2))}", .{ 127, 127, 217, 217 } },
+        .{ "fn go(l:*mut i32,c:bool){let _a=D(l,1); if let E::Two(..)=(if c {E::Two(D(l,2),D(l,3))} else {E::One(D(l,4))}) {peek(&D(l,5));} else {peek(&D(l,6));} peek(&D(l,7));}", .{ 6471, 52371, 4671, 52371 } },
+        .{ "fn go(l:*mut i32,c:bool){let _a=D(l,1); let x=if let 8=peek(&D(l,2)) {if c {peek(&D(l,3))} else {4}} else {5}; peek(&D(l,6));}", .{ 261, 3261, 261, 3261 } },
+        .{ "fn go(l:*mut i32,c:bool){let _a=D(l,1); if let 9=peek(&D(l,2)) {} else if let 8=peek(&D(l,3)) {if c {return;} peek(&D(l,4));}}", .{ 4312, 312, 2431, 231 } },
     }) |row| {
         inline for (.{ skip, run, skip, run }, [_]@import("../../ids.zig").Edition{ .rust2021, .rust2021, .rust2024, .rust2024 }, row[1]) |end, edition, expected| try @import("../programs.zig").expectSourceIn(edition, traits ++ row[0] ++ end, expected);
     }
@@ -89,6 +92,10 @@ test "rust.flow a value moved or replaced in part drops the rest once" {
         .{ "struct P{a:D,b:D} fn go(l:*mut i32,c:bool){let p=(P{a:D(l,1),b:D(l,2)},D(l,3)); if c {drop(p.0.b);} else {drop(p.1);} unsafe{*l=*l*10+6;}}", 3612, 2613 },
         .{ "fn go(l:*mut i32,c:bool){let p=[D(l,1),D(l,2),D(l,3)]; if c {let [_,b,_]=p; unsafe{*l=*l*10+5;}} unsafe{*l=*l*10+6;}}", 6123, 52613 },
         .{ "fn look(d:&D,c:bool)->bool{unsafe{*d.0=*d.0*10+8;} c} fn go(l:*mut i32,c:bool){let o=E::Two(D(l,1),D(l,2)); match o {E::Two(a,_) if look(&a,c)=>{unsafe{*l=*l*10+5;}}, E::Two(_,b)=>drop(b), _=>{}} unsafe{*l=*l*10+6;}}", 8261, 85162 },
+        // One path takes the whole enum, another a part of one variant: the other variants end whole.
+        .{ "fn go(l:*mut i32,c:bool){let o=if c {E::One(D(l,3))} else {E::Two(D(l,1),D(l,2))}; let mut i=0; if c {drop(o);} else {match o {E::Two(a,_)=>drop(a), E::One(_)=>{i=1;}, E::No=>{}}} unsafe{*l=*l*10+6+i;}}", 162, 36 },
+        .{ "fn go(l:*mut i32,c:bool){let o=E::Two(D(l,1),D(l,2)); if c {if let E::One(a)=o {drop(a);}} else {drop(o);} unsafe{*l=*l*10+6;}}", 126, 612 },
+        .{ "fn go(l:*mut i32,c:bool){let o=E::Two(D(l,1),D(l,2)); let n=unsafe{*l}; if n==9 {match o {E::One(a)=>drop(a), E::Two(_,b)=>drop(b), E::No=>{}}} else if c {drop(o);} else if n==8 {if let E::One(a)=o {drop(a);}} unsafe{*l=*l*10+6;}}", 612, 126 },
         .{ "union U{a:u32,b:u8} fn go(l:*mut i32,c:bool){let u=if c {U{b:3}} else {U{a:259}}; unsafe{*l=*l*10+u.b as i32;}}", 3, 3 },
     }) |row| {
         inline for (.{ skip, run }, .{ row[1], row[2] }) |end, expected| try @import("../programs.zig").expectSourceIn(.rust2024, traits ++ row[0] ++ end, expected);
