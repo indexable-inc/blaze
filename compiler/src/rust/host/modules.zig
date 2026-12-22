@@ -52,6 +52,28 @@ pub fn module(unit: Unit, inputs: Inputs, earlier: []const Digest) !Digest {
     return finish(&h);
 }
 
+/// Sibling directories that a script's root file reaches with
+/// `#[path = "../name/..."]`. They are inputs like the package itself.
+/// A deeper escape stays outside every grant and fails to compile.
+pub fn siblings(a: A, io: std.Io, unit: Unit) ![]const S {
+    if (unit.target.kind != .build) return &.{};
+    const text = try std.Io.Dir.cwd().readFileAlloc(io, unit.root, a, .limited(16 << 20));
+    var found: std.ArrayList(S) = .empty;
+    var rest: S = text;
+    const start = "#[path = \"../";
+    while (std.mem.find(u8, rest, start)) |at| {
+        rest = rest[at + start.len ..];
+        const end = std.mem.findAny(u8, rest, "/\"\n") orelse break;
+        if (rest[end] != '/' or end == 0 or std.mem.eql(u8, rest[0..end], "..")) return error.OutsideSourceRoot;
+        const parent = std.fs.path.dirname(unit.package.dir) orelse return error.OutsideSourceRoot;
+        const dir = try std.fs.path.join(a, &.{ parent, rest[0..end] });
+        for (found.items) |old| {
+            if (std.mem.eql(u8, old, dir)) break;
+        } else try found.append(a, dir);
+    }
+    return found.items;
+}
+
 pub const Planner = struct {
     roots: std.StringHashMapUnmanaged(Digest) = .empty,
     compiler: Digest,
@@ -65,7 +87,18 @@ pub const Planner = struct {
         if (!std.fs.path.isAbsolute(path) or path.len < 2) return error.MissingHostPackageDirectory;
         const root = try self.roots.getOrPut(self.a, path);
         if (!root.found_existing) root.value_ptr.* = if (self.cache) |cache| try cache.hashed(self.a, path, .tree) else try @import("cache.zig").snapshot(self.a, self.io, path);
-        return module(unit, .{ .compiler = self.compiler, .sources = root.value_ptr.*, .script_result = script_result }, earlier);
+        var sources = root.value_ptr.*;
+        const extra = try siblings(self.a, self.io, unit);
+        if (extra.len != 0) {
+            var h = Hash.init(.{});
+            add(&h, &sources);
+            for (extra) |dir| {
+                add(&h, dir);
+                add(&h, &if (self.cache) |cache| try cache.hashed(self.a, dir, .tree) else try @import("cache.zig").snapshot(self.a, self.io, dir));
+            }
+            sources = finish(&h);
+        }
+        return module(unit, .{ .compiler = self.compiler, .sources = sources, .script_result = script_result }, earlier);
     }
 };
 

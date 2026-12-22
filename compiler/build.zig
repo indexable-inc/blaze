@@ -43,10 +43,11 @@ fn buildBlaze(b: *std.Build) void {
     b.step("ladder-score", "Install the optimised, checked ladder that tools/round.sh runs").dependOn(&b.addInstallArtifact(ladder, .{}).step);
 
     // Run by path inside the build-script sandbox; see src/rust/host/README.md.
+    // Checked, never .fast: a wrong answer here silently selects the wrong cfg.
     const probe = b.addExecutable(.{ .name = "blaze-rustc", .root_module = b.createModule(.{
         .root_source_file = b.path("src/host_rustc_main.zig"),
         .target = target,
-        .optimize = .fast,
+        .optimize = .safe,
         .link_libc = true,
     }) });
     b.step("host-rustc", "Install the compiler probe that confined build scripts call").dependOn(&b.addInstallArtifact(probe, .{}).step);
@@ -56,12 +57,8 @@ fn buildBlaze(b: *std.Build) void {
         // --rung=run executes published crates under it.
         dev_step.dependOn(&b.addInstallArtifact(worker, .{}).step);
         try_.addPrefixedArtifactArg("--host-worker=", worker);
-        const scripts = b.addRunArtifact(ladder);
-        scripts.addArg("--scripts");
-        scripts.addPrefixedArtifactArg("--host-worker=", worker);
-        scripts.addPrefixedArtifactArg("--host-rustc=", probe);
-        scripts.addPassthruArgs();
-        b.step("host-scripts", "Compile and run, confined, the build scripts a corpus needs").dependOn(&scripts.step);
+        const tools = b.step("host-scripts", "Install blaze-ladder-dev with the worker and probe it needs for --scripts");
+        for ([_]*std.Build.Step.Compile{ dev, worker, probe }) |tool| tools.dependOn(&b.addInstallArtifact(tool, .{}).step);
     }
 
     try_.addPassthruArgs();

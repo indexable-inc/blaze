@@ -230,6 +230,31 @@ pub fn unionLayout(fields: []const Layout, r: Repr) !Layout {
     out.size = try round(out.size, out.alignment);
     return out;
 }
+/// The first byte of a struct or union that some field leaves unset, given
+/// that no field has such a byte inside itself.
+pub fn gap(a: A, whole: Layout, fields: []const Layout, is_union: bool) !?u64 {
+    if (whole.metadata != .none) return error.UnsizedValue;
+    if (whole.class == .vector) return null;
+    if (is_union) {
+        for (fields) |f| if (f.size != whole.size) return f.size;
+        return null;
+    }
+    const order = try a.alloc(usize, fields.len);
+    defer a.free(order);
+    for (order, 0..) |*i, k| i.* = k;
+    std.mem.sortUnstable(usize, order, whole.offsets, struct {
+        fn before(offsets: []const u64, x: usize, y: usize) bool {
+            return offsets[x] < offsets[y];
+        }
+    }.before);
+    var end: u64 = 0;
+    for (order) |i| {
+        if (fields[i].size == 0) continue;
+        if (whole.offsets[i] != end) return end;
+        end += fields[i].size;
+    }
+    return if (end == whole.size) null else end;
+}
 test "rust.layout oracle A through S and overflow" {
     const t = std.testing;
     var arena = std.heap.ArenaAllocator.init(t.allocator);

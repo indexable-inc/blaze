@@ -22,6 +22,9 @@ rustc +nightly-2026-11-15 -Ccodegen-units=1 --edition 2021 src/rust/host/program
 zig build host-rustc -j2 -p "$root/tools"
 mv "$root/tools/bin/blaze-rustc" "$root/rustc"
 rustc +nightly-2026-11-15 -vV >"$root/version"
+for pair in aarch64-unknown-linux-gnu:aarch64 x86_64-unknown-linux-gnu:x86 i686-unknown-linux-gnu:x86; do
+    rustc +nightly-2026-11-15 --print target-features --target "${pair%:*}" | cmp - "src/rust/host/target_features/${pair#*:}.txt"
+done
 export BLAZE_HOST_FIXTURE=$root
 export BLAZE_HOST_ZIG="$(command -v zig)"
 export BLAZE_HOST_LIBC="$HOME/.local/zig/lib/libc"

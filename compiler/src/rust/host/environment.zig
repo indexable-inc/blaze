@@ -39,7 +39,12 @@ pub fn planned(a: A, n: m.Node, opts: m.Options) ![]const m.Env {
 
 pub const Source = struct { links: S, script: usize };
 
+/// What the compiler probe needs to check source: the pinned library and the
+/// recorded output of each library script, named by unit number.
+pub const Library = struct { root: S, outputs: S };
+
 pub const Runtime = struct {
+    library: ?Library = null,
     out_dir: S,
     cargo: S,
     rustc_probe: S,
@@ -91,6 +96,10 @@ pub fn complete(a: A, base: []const m.Env, r: Runtime, sources: []const Source, 
         const host = vars.table.get("HOST") orelse return error.MissingHost;
         const target = vars.table.get("TARGET") orelse return error.MissingTarget;
         for (try grant.environment(a, host, target)) |v| try vars.put(v.name, v.value);
+    }
+    if (r.library) |library| {
+        try vars.tool("BLAZE_LIBRARY", library.root);
+        try vars.tool("BLAZE_LIBRARY_OUTPUTS", library.outputs);
     }
     try vars.put("OUT_DIR", r.out_dir);
     try vars.tool("CARGO", r.cargo);
