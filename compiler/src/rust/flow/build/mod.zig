@@ -699,7 +699,7 @@ const Builder = struct {
                 };
                 const tail = s.active.items.len;
                 const jumps = s.exits.items.len;
-                const legacy = !v.early;
+                const legacy = s.h.longTemporaries(o);
                 const waits = legacy and for (s.active.items[begin..]) |l| {
                     if (s.drops(l)) break true;
                 } else false;

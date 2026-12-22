@@ -105,7 +105,7 @@ const Fixture = struct {
                 const field = try f.expr(.i32, .{ .field = .{ .value = temp, .name = .empty } });
                 try f.pats.append(f.a, .{ .value = try f.literal(1) });
                 const cond = try f.expr(.bool, .{ .let_ = .{ .pat = @fromBackingInt(1), .value = field } });
-                return f.expr(.i32, .{ .if_ = .{ .cond = cond, .then = try f.literal(1), .else_ = .of(try f.literal(2)), .early = count == 1 } });
+                return f.expr(.i32, .{ .if_ = .{ .cond = cond, .then = try f.literal(1), .else_ = .of(try f.literal(2)) } });
             },
             .repeated => {
                 const len = try ts.make(.{ .ct_int = .{ .ty = .usize, .w0 = @intCast(count), .w1 = 0, .w2 = 0, .w3 = 0 } });
@@ -1968,9 +1968,8 @@ test "rust.flow temporaries of a macro's block end by the edition of the crate t
         try t.expectEqual(0, app.faults().len);
         const h = try rust.body.lower(a, &app, app.children(app.table.root)[0], symbols);
         var counts: [2]usize = @splat(0);
-        for (h.exprs) |x| switch (x) {
-            .if_ => |v| counts[@intFromBool(v.early)] += 1,
-            .block => |v| counts[@intFromBool(v.early)] += 1,
+        for (h.exprs, h.expr_origins) |x, o| switch (x) {
+            .if_, .block => counts[@intFromBool(!h.longTemporaries(o))] += 1,
             else => {},
         };
         // The macros write a block, an `if` and its two arms. The caller writes `{1}` and the body.
@@ -2090,7 +2089,8 @@ test "rust.flow failed if let drops the scrutinee before else starting in 2024" 
     const a = arena.allocator();
     const ts = try types(a);
     for ([_]bool{ false, true }) |early| {
-        const input = try fixture(a, ts, .rescope, @intFromBool(early));
+        var input = try fixture(a, ts, .rescope, 0);
+        input.h.edition = if (early) .rust2024 else .rust2021;
         var facts: @import("../flow/build/facts.zig").Facts = .{};
         try facts.behavior.put(a, input.types.local_ty[0], .drop);
         const b = try @import("../flow/build/mod.zig").withFacts(a, ts, &input.h, &input.types, .i32, true, facts);

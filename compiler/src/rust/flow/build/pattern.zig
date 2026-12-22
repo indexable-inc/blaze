@@ -906,8 +906,9 @@ pub fn conditional(s: anytype, e: hir.Expr, d: g.Place) anyerror!void {
     const no = try s.block();
     const join = try s.block();
     const mark = s.active.items.len;
+    const legacy = s.h.longTemporaries(o);
     var keep = mark;
-    try condition(s, v.cond, yes, no, if (!v.early) &keep else null, 0);
+    try condition(s, v.cond, yes, no, if (legacy) &keep else null, 0);
     s.start(yes);
     try s.into(v.then, d);
     // Earlier editions keep what the scrutinee made in the enclosing statement.
