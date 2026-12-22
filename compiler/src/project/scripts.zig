@@ -160,6 +160,7 @@ pub const Command = struct {
         var self: Command = .{ .published = published, .making = making };
         if (try host.images.Store.open(a, io, try making.directory())) |found| {
             var store = madeBy(found, native);
+            if (store.library == null) try store.bring(a, try self.published.store.macroLibrary(a));
             store.known = known;
             self.own = try .open(a, store);
         }
@@ -449,7 +450,7 @@ pub const Live = struct {
             l.compiling[0] += @intCast(now() - start);
             l.compiling[1] += (processor(.own) orelse 0) - used;
         }
-        const dir = path.dirname(try store.program(a, id, .older)).?;
+        const dir = try store.of(a, id);
         try Io.Dir.cwd().createDirPath(l.io, dir);
         var given: host.expander.Macros.Given = .{ .a = a, .io = l.io };
         const stored = try expanders(a, l.published, l.own, l.base, units, needed_crates, &.{}, if (seed != null) &given else null);
@@ -527,7 +528,7 @@ pub const Live = struct {
         l.release();
         for (l.ran.keys(), l.ran.values()) |id, *r| if (r.unit) |i| {
             if (l.cache.reruns) |reruns| if (found.outputs[i]) |output| {
-                const name = try path.join(a, &.{ path.dirname(try l.at(units[i]).store.program(a, id, .older)).?, "sources" });
+                const name = try path.join(a, &.{ try l.at(units[i]).store.of(a, id), "sources" });
                 // Without it nobody knows what the program is made of.
                 if (Io.Dir.cwd().readFileAlloc(l.io, name, a, .limited(16 << 20))) |text| {
                     var list: std.ArrayList(S) = .empty;
