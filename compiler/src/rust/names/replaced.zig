@@ -187,7 +187,7 @@ test "rust.names derives of the compiler before an attribute macro bind their ow
         if (row.kind != .impl) continue;
         const x = c.ast(row.place.buffer).as(.item_impl, row.place.node);
         const trait = c.path(.{ .buffer = row.place.buffer, .node = x.trait }).?.res.def;
-        try impls.append(a, c.text(c.row(trait).name));
+        try impls.append(a, c.text(c.column(trait, .name)));
         const self = c.ast(row.place.buffer).as(.ty_path, x.self).path;
         const target = c.path(.{ .buffer = row.place.buffer, .node = self }).?.res.def;
         try t.expectEqual(target, c.lookup(c.table.root, .types, try c.symbols.intern("E")).?.def);

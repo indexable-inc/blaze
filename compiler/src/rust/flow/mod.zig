@@ -136,7 +136,7 @@ pub fn suspended(a: std.mem.Allocator, ts: ty.Types, q: anytype, h: *const hir.B
 /// this from the program it is in.
 pub fn overflows(q: anytype, d: ids.Def) bool {
     if (comptime !@import("../body/written.zig").known(@TypeOf(q))) return false;
-    return q.db.crates[d.crate].options.cfg.overflow() or @import("../items/data.zig").hasAttribute(q, d, "rustc_inherit_overflow_checks");
+    return q.db.crates[d.crate].options.cfg.overflow() or @import("../items/data.zig").hasAttribute(q, d, .rustc_inherit_overflow_checks);
 }
 fn members(a: std.mem.Allocator, ts: ty.Types, q: anytype, cache: *Cache, h: *const hir.Body, t: *const typed.Typed, declared: ty.Ty, edition: ids.Edition, checks: bool, children: ?*std.ArrayList(g.Body), part: Part, paid: ?*Paid, thorough: bool) !Result {
     // Evaluation never runs a closure, so what a constant checks is no concern of the closures in it.

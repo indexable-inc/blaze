@@ -220,6 +220,7 @@ test "rust.flow coroutine is Send when a projection in what it holds stands for 
         \\ fn op<'a>(x:&'a u8)->impl It<V=u8>{Pw(x)} struct Pq<'a>(&'a u8); impl<'a> It for Pq<'a>{type V=N;} fn on<'a>(x:&'a u8)->impl It<V=N>{Pq(x)}
         \\ struct Hi<'a>(&'a u8); impl<'a> Sv for Hi<'a>{type V=&'a u8;} struct Fl<I,G>(I,G); trait Pk{type V;} impl<I:Sv,G:FnOnce(I::V)->bool> Pk for Fl<I,G>{type V=I;} struct Hq<X:Pk>(X::V); impl<X:Pk> Az for Hq<X>{} fn hq<X:Pk>(x:X)->Hq<X>{loop{}} struct Hn<'a>(&'a u8,N); impl<'a> Sv for Hn<'a>{type V=&'a u8;}
     ;
+    const ever = " struct Ck<X,Y>(X,Y); impl<X,T:'static> Sv for Ck<X,T>{type V=T;} impl<A:Sv> Sv for &mut A{type V=A::V;} struct Hc<X:Sv>(X::V); fn hc<X:Sv>(x:X)->Hc<X>{loop{}}";
     // What rustc 1.102 says of each, in edition 2024.
     try @import("../flow.zig").sources(false, [_]struct { []const u8, u16 }{
         .{ "fn f() {send(async {let x=mk::<Hd<dyn It<V=R<u8,u8>>>>(); tick().await; use_(x)})}" ++ tasks ++ kinds ++ items, 0 },
@@ -243,12 +244,17 @@ test "rust.flow coroutine is Send when a projection in what it holds stands for 
         .{ "fn f<'a>(z:&'a u8) {send(async move {let x=hv(on(z)); tick().await; use_(x)})}" ++ tasks ++ kinds ++ items, 277 },
         // One projection stands for another.
         .{ "fn f<'a>(z:&'a u8) {send(async move {let x=hz(Hw(|x:u8|Hy(z))); tick().await; use_(x)})} struct Hw<F>(F); impl<F:Ap<u8>> Sv for Hw<F>{type V=F::V;} struct Hz<X:Sv>(<X::V as Sv>::V) where X::V:Sv; fn hz<X:Sv>(x:X)->Hz<X> where X::V:Sv{loop{}}" ++ tasks ++ kinds ++ items, 0 },
+        // An impl for a parameter that outlives every lifetime.
+        .{ "fn f<'a,T:Send+'static>(z:&'a u8,k:T) {send(async move {let mut c=Ck(z,k); let x=hc(&mut c); tick().await; use_(x)})}" ++ tasks ++ kinds ++ items ++ ever, 0 },
+        .{ "fn f<'a,T:Send+'static>(z:&'a u8,k:T) {send(async move {let x=hc(Ck(z,k)); tick().await; use_(x)})}" ++ tasks ++ kinds ++ items ++ ever, 0 },
+        .{ "fn f<'a,T:'static>(z:&'a u8) {send(async move {let x=hc(mk::<Ck<&'a u8,T>>()); tick().await; use_(x)})}" ++ tasks ++ kinds ++ items ++ ever, 277 },
         // The body that made an opaque type proved the projections in it.
         .{ "fn f<'a>(z:&'a u8) {send(async move {let x=hide(z); tick().await; use_(x)})} fn hide<'r,'a:'r>(z:&'a u8)->impl Az+'r{hq(Fl(Hi(z),move|r:&'a u8|true))}" ++ tasks ++ kinds ++ items, 0 },
         .{ "fn f<'a>(z:&'a u8) {send(async move {let x=hide(z); tick().await; use_(x)})} fn hide<'r,'a:'r>(z:&'a u8)->impl Az+'r{hq(Fl(Hn(z,N(1)),move|r:&'a u8|true))}" ++ tasks ++ kinds ++ items, 277 },
     });
     // The impl is only for an object that lives for ever, or the parameter has one lifetime. Nobody outside knows those of a local.
     try @import("../flow.zig").sources(false, [_]struct { void, []const u8, u16 }{
+        .{ {}, "fn f<'a,T:Send+'a>(z:&'a u8,k:T) {send(async move {let x=hc(Ck(z,k)); tick().await; use_(x)})}" ++ tasks ++ kinds ++ items ++ ever, 310 },
         .{ {}, "fn f() {send(async {let x=mk::<Hd<dyn Az>>(); tick().await; use_(x)})}" ++ tasks ++ kinds ++ items, 1 },
         .{ {}, "fn f() {send(async {let x=mk::<Hd<Bx<dyn Az>>>(); tick().await; use_(x)})}" ++ tasks ++ kinds ++ items, 1 },
         .{ {}, "fn f<'a>(z:&'a u8) {send(async move {let x=hf::<&'static u8,_>(st); tick().await; use_(x)})}" ++ tasks ++ kinds ++ items, 1 },

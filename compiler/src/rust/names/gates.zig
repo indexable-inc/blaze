@@ -135,7 +135,7 @@ const Walk = struct {
         const r = w.c.path(w.at) orelse return;
         if (r.res != .def or path.segments.len == 0) return;
         const h = w.c.home(r.res.def);
-        if (h.row(r.res.def).kind != .trait) return;
+        if (h.column(r.res.def, .kind) != .trait) return;
         const t = w.c.ast(w.at.buffer);
         const segments = t.list(path.segments);
         const segment = segments[segments.len - 1 - @min(r.unresolved, segments.len - 1)];

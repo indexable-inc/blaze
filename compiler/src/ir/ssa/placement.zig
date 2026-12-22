@@ -99,7 +99,7 @@ const Solver = struct {
             m.joins = epoch;
             if (m.written != epoch) try s.work.append(s.a, y);
         };
-        const ty = s.b.typeOf(v.id);
+        const ty = try s.b.typeOf(v.id);
         for (v.reads.items) |r| {
             const value = try s.start(r.block, epoch, ty);
             if (value != r.phi) try graph.forward(s.b, r.phi, value);
@@ -276,6 +276,39 @@ const Tree = struct {
         return x;
     }
 };
+
+test "ir.ssa a float that is read before a later block writes it is a float, and an undeclared one is refused" {
+    const t = std.testing;
+    for ([_]bool{ true, false }) |declared| {
+        var b: SsaBuilder = try .init(t.allocator, "f", &.{}, .f64);
+        defer b.deinit();
+        for (0..3) |_| _ = try b.createBlock();
+        if (declared) try b.declareVar(0, .f64);
+        b.switchToBlock(0);
+        try b.jump(2);
+        b.switchToBlock(1);
+        const read = try b.readVar(0, 1);
+        try t.expectEqual(@as(ssa.IrType, if (declared) .f64 else .u64), b.insts.items(.ty)[read]);
+        try b.ret(read);
+        b.switchToBlock(2);
+        const wrote = b.writeVar(0, 2, try b.constTyped(.f64, 7));
+        try if (declared) wrote else t.expectError(error.VariableChangesType, wrote);
+    }
+}
+
+test "ir.ssa a variable keeps its class of register and its width" {
+    const t = std.testing;
+    const types = [_]ssa.IrType{ .u8, .u16, .u32, .u64, .ptr, .f32, .f64, .u8x8, .u8x16, .u32x4, .f32x4, .f64x2, .quad_lo, .quad_hi, .pair64, .pair_ff };
+    for (types) |first| for (types) |second| {
+        var b: SsaBuilder = try .init(t.allocator, "f", &.{ first, second }, .void);
+        defer b.deinit();
+        b.switchToBlock(try b.createBlock());
+        try b.writeVar(0, 0, try b.param(0));
+        const wrote = b.writeVar(0, 0, try b.param(1));
+        const words = (first == .u64 or first == .ptr) and (second == .u64 or second == .ptr);
+        try if (first == second or words) wrote else t.expectError(error.VariableChangesType, wrote);
+    };
+}
 
 test "ir.ssa reads through random graphs see the last write, and memory grows with the reads" {
     const t = std.testing;

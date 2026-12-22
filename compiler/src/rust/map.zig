@@ -6,7 +6,7 @@ pub fn Map(comptime K: type, comptime V: type) type {
     return std.HashMapUnmanaged(K, V, Context(K), std.hash_map.default_max_load_percentage);
 }
 
-fn Context(comptime K: type) type {
+pub fn Context(comptime K: type) type {
     const size = @sizeOf(K);
     // Padding or a union has no single bit pattern to hash.
     if (!std.meta.hasUniqueRepresentation(K) or size == 0 or size > 16 or size % 4 != 0) return std.hash_map.AutoContext(K);
