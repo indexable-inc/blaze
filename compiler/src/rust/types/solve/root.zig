@@ -407,9 +407,17 @@ pub fn Solver(comptime Q: type) type {
             s.regional = false;
             s.uniform = false;
             defer s.regional = s.regional or outside;
-            var result = s.evaluate(g) catch |err| switch (err) {
+            const last = global and s.concrete(g);
+            var result = s.evaluate(g, !last) catch |err| switch (err) {
                 error.InferenceOverflow, error.FoldOverflow, error.BinderOverflow => overflow(g),
                 else => return err,
+            };
+            if (last and result.status != .yes) if (try bounds.search(s, g, s.ts.items(s.ts.get(g).is_trait.args)[0].term())) |found| {
+                if (found.status == .yes) {
+                    s.table.owed.shrinkRetainingCapacity(snap.owed);
+                    s.uniform = false;
+                    result = found;
+                }
             };
             const inner = s.regional;
             const regional = result.status == .yes and (inner or (!s.uniform and s.sensitive(g)));
@@ -555,7 +563,21 @@ pub fn Solver(comptime Q: type) type {
             }
             try s.table.owed.append(s.table.a, .{ .def = def, .need = .{ .predicate = @intCast(predicate) }, .args = args });
         }
-        fn evaluate(s: *Self, input: Term) anyerror!Result {
+        /// Whether the bounds in scope are asked after the impls: `u8: Tr` names nothing that they are about.
+        /// To compare it with `<T as X>::Y: Tr` takes the value of `T::Y`, whose proof can need the same of
+        /// the next such type, and so on through all of them.
+        fn concrete(s: *Self, g: Term) bool {
+            if (s.env == Term.no_args) return false;
+            const k = s.ts.get(g);
+            if (k != .is_trait or k.is_trait.polarity != .positive or k.is_trait.regions != 0) return false;
+            const flags = s.ts.flags(k.is_trait.args);
+            return !(flags.has_param or flags.has_alias or flags.has_placeholder or flags.has_err) and switch (s.ts.tag(s.ts.items(k.is_trait.args)[0].term())) {
+                .dynamic => false,
+                else => true,
+            };
+        }
+        /// `in_scope`: ask the bounds in scope too.
+        fn evaluate(s: *Self, input: Term, in_scope: bool) anyerror!Result {
             const ts = s.ts;
             const g = try instantiate(s, input, true);
             if (ts.flags(g).has_err) return yes;
@@ -632,7 +654,7 @@ pub fn Solver(comptime Q: type) type {
                     return s.prove(try ts.make(kind));
                 }
             }
-            if (try bounds.search(s, g, t)) |r| return r;
+            if (in_scope) if (try bounds.search(s, g, t)) |r| return r;
             // Only the last field decides a size. The arguments' own values may need it:
             // `struct S(Cell<<*mut S as P>::X>)`, where `impl<T: Sized> P for *mut T`.
             if (kind == .is_trait and ts.flags(args).has_alias) if (s.q.langOf(kind.is_trait.trait)) |l| if (l == .sized or l == .meta_sized) switch (ts.tag(t)) {
