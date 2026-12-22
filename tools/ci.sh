@@ -3,7 +3,7 @@
 # No regex: every job's state, each failed test once with the jobs it failed in, then what each
 # printed before its error, once. A failed job without failed tests: its build errors, or its last 25 lines.
 # --wait: first wait until every job has ended (50 minutes at most).
-# Regex: matching log lines from every finished job. BRANCH defaults to the current one and
+# Regex: matching log lines from every finished job; '^SKIP' lists the tests that each job skipped. BRANCH defaults to the current one and
 # means the newest run of each workflow at its newest commit. Exit: 0 passed, 1 failed, 2 no run,
 # 3 still running, whatever has failed so far.
 set -euo pipefail
