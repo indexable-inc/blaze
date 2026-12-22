@@ -275,14 +275,18 @@ pub fn Context(comptime Q: type) type {
             return c.ty_nodes[i];
         }
         pub fn expr(c: *C, e: E, expected: ?T) anyerror!T {
+            const value = try c.hinted(e, expected);
+            if (expected) |to| return ops.coerce(c, e, value, to);
+            return c.table.shallow(value);
+        }
+        pub fn hinted(c: *C, e: E, expected: ?T) anyerror!T {
             if (c.depth >= 256) return error.BodyDepth;
             c.stack[c.depth] = e;
             c.depth += 1;
             defer c.depth -= 1;
             const value = try c.infer(e, expected);
             c.expr_ty[@backingInt(e)] = value;
-            if (expected) |to| return ops.coerce(c, e, value, to);
-            return c.table.shallow(value);
+            return value;
         }
         fn infer(c: *C, e: E, expected: ?T) anyerror!T {
             const i = @backingInt(e);

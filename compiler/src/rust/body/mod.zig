@@ -234,6 +234,7 @@ test "rust.body expanded functions use item signatures" {
             \\fn slice<T:?S+Widen<U>,U:?S>(x:&T)->&U { x }
             \\#[lang="CStr"] struct Terminated([u8]);
             \\fn terminated()->&'static Terminated { c"abc" }
+            \\fn dyn_arg(y:u32) { let _: &dyn Invoke(u32)->u32 = &|x| x + y; }
             \\fn qualified()->Pair{ <Pair as Build<u32>>::make(7) }
             ;
         }
@@ -279,5 +280,5 @@ test "rust.body expanded functions use item signatures" {
         try std.testing.expectEqual(0, result.faults.len);
         checked += 1;
     }
-    try std.testing.expectEqual(21, checked);
+    try std.testing.expectEqual(22, checked);
 }
