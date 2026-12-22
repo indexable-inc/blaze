@@ -1509,6 +1509,27 @@ test "rust.flow a call whose result needs a parameter to be 'static finds that i
     });
 }
 
+test "rust.flow a function as a pointer owes nothing about the lifetimes that its binder names" {
+    try sources(false, [_]struct { []const u8, u16 }{
+        .{ "fn f<I,T>()->fn(&[T])->&W<I,[T]> {k} struct W<I,T:?S>(*const I,T); fn k<I,T>(x:&[T])->&W<I,[T]>{loop{}}", 0 },
+        .{ "fn f<I,T>()->M<fn(&[T])->&W<I,[T]>> {M(k)} struct M<F>(F); struct W<I,T:?S>(*const I,T); fn k<I,T>(x:&[T])->&W<I,[T]>{loop{}}", 0 },
+        .{ "fn f<'a,T>() {let p:fn()->*const &'a T=k::<'a,T>;} fn k<'x:'x,T>()->*const &'x T{loop{}}", 1 },
+    });
+}
+
+test "rust.flow in a closure, a projection's own bound holds beside what the function was promised" {
+    try sources(false, [_]struct { []const u8, u16 }{
+        .{ "fn f<'i,X:Nt<'i>>(x:&&X::Ty){ap(x,|y|y.id())} trait Nd<'i>:'i{fn id(&self);} trait Nt<'i>{type Ty:?S+Nd<'i>;} fn ap<T:?S,F:Fn(&&T)>(x:&&T,f:F){}", 0 },
+    });
+}
+
+test "rust.flow a bound that names a constant is the one with its value" {
+    try sources(false, [_]struct { []const u8, u16 }{
+        .{ "fn f<'a,T:Dz<'a,[u8;Ln]>>(x:&'a i32)->T::O {T::d(x)} const Ln:usize=4; trait Dz<'a,A>{type O; fn d(x:&'a i32)->Self::O;}", 0 },
+        .{ "fn f<'a,T:Dz<'a,[u8;Ln]>>(x:&i32)->T::O {T::d(x)} const Ln:usize=4; trait Dz<'a,A>{type O; fn d(x:&'a i32)->Self::O;}", 1 },
+    });
+}
+
 test "rust.flow a type that names no lifetime sends as its fields say" {
     try sources(false, [_]struct { []const u8, u16 }{
         .{ "fn f(b:B)->X<U> {X::<U>::n(b)} auto trait Snd{} struct B; struct U(&'static dyn Q); trait Q:Snd{} struct X<E:Snd+'static>(*const E); impl<E:Snd+'static> X<E>{fn n(b:B)->X<U>{loop{}}}", 0 },
