@@ -26,4 +26,14 @@ test "rust.mono code rung scores shared demands once in a package" {
     errdefer std.debug.print("{s}", .{out.written()});
     try t.expectEqual(0, try ladder.command(a, t.io, &.{ root, "--rung=code", "--jobs=1" }, &out.writer));
     try t.expect(std.mem.indexOf(u8, out.written(), "3 instances") != null);
+    try tmp.dir.writeFile(t.io, .{ .sub_path = "root.rs", .data =
+        \\fn broken() -> i32 { false }
+        \\fn leaf() -> i32 { 37 }
+        \\pub fn left() -> i32 { leaf() }
+        \\pub fn right() -> i32 { leaf() }
+    });
+    out = std.Io.Writer.Allocating.init(a);
+    try t.expectEqual(1, try ladder.command(a, t.io, &.{ root, "--rung=code", "--jobs=1", "--failures" }, &out.writer));
+    try t.expect(std.mem.indexOf(u8, out.written(), "4 demands, 3 instances") != null);
+    try t.expect(std.mem.indexOf(u8, out.written(), "broken token") != null);
 }
