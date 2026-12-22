@@ -35,7 +35,7 @@ fn columns(f: *const ssa.Function) Columns {
     comptime {
         if (@import("builtin").cpu.arch.endian() != .little or
             @sizeOf(ssa.BlockInfo) != 16 or @sizeOf(ssa.PhiIncoming) != 8 or
-            @typeInfo(ssa.Function).@"struct".field_names.len != 11 or
+            @typeInfo(ssa.Function).@"struct".field_names.len != 12 or
             @typeInfo(ssa.Inst).@"struct".field_names.len != 5)
             @compileError("review SSA body key layout");
     }
@@ -109,6 +109,10 @@ pub fn deduplicateModule(a: Allocator, module: *ssa.Module, options: Options) !R
             if (id >= funcs.len) return error.InvalidFunctionReference;
             if (edges.ops[index] == .fn_ptr) pinned[id] = true;
         }
+        if (f.machine) |m| for (m.refs) |*r| if (r.target()) |id| {
+            if (id.* >= funcs.len) return error.InvalidFunctionReference;
+            if (r.kind == .function) pinned[id.*] = true;
+        };
     }
 
     const result = try fold(a, module, pinned, options.code_sizes, null, null, null);
@@ -183,6 +187,9 @@ fn fold(a: Allocator, module: *ssa.Module, pinned: []bool, sizes_opt: ?[]const u
             var edges = Edges{ .ops = insts.items(.op) };
             const targets = insts.items(.aux);
             while (edges.next(true)) |index| targets[index] = self.ids[targets[index]];
+            if (self.funcs[i].machine) |m| for (m.refs) |*r| if (r.target()) |id| {
+                id.* = self.ids[id.*];
+            };
         }
         fn run(self: *@This(), i: usize, _: *pool.WorkerCtx) void {
             self.one(i);

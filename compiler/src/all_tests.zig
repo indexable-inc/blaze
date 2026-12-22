@@ -28,6 +28,7 @@ comptime {
     _ = @import("codegen/assembler.zig");
     _ = @import("codegen/elf64.zig");
     _ = @import("codegen/executable_memory.zig");
+    _ = @import("codegen/inline_asm.zig");
     _ = @import("codegen/macho.zig");
     _ = @import("codegen/macho_layout.zig");
     _ = @import("codegen/pe_coff_tests.zig");

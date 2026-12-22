@@ -99,6 +99,35 @@ pub const MAX_PARAMS: usize = 32;
 pub const Signature = struct { params: []const IrType, result: IrType, variadic: bool = false };
 pub const Callee = union(enum) { direct: FnId, indirect: ValueId };
 
+/// Code that already is machine code of the host, such as inline assembly with its register moves. It keeps the
+/// host's calling convention. No pass looks inside, so whatever it names is in `refs`.
+pub const Machine = struct {
+    code: []const u8,
+    refs: []Ref,
+    frame: u32,
+
+    pub const Ref = struct {
+        /// The byte where the instruction (aarch64) or its four-byte field (x86-64) starts.
+        at: u32,
+        kind: union(enum) {
+            call: FnId,
+            /// The rest put an address into a register: on aarch64 `register`, with two instructions.
+            function: FnId,
+            rodata: u32,
+            global: u32,
+            external: u32,
+        },
+        register: u5 = 0,
+
+        pub fn target(r: *Ref) ?*FnId {
+            return switch (r.kind) {
+                .call, .function => |*id| id,
+                .rodata, .global, .external => null,
+            };
+        }
+    };
+};
+
 pub const Function = struct {
     pub fn physicalArgs(self: *const Function, i: usize) []const ValueId {
         return self.callArgsOf(i)[@intFromBool(self.insts.items(.ty)[i].isPair())..];
@@ -115,6 +144,8 @@ pub const Function = struct {
     // Bit i certifies that pointer parameter i is exclusive for the call.
     param_noalias_mask: u32 = 0,
     name: []const u8,
+    /// Set instead of instructions and blocks. Never inlined, folded or cached. Borrowed, like the name.
+    machine: ?*const Machine = null,
     attrs: Attributes = .{},
     param_types: [MAX_PARAMS]IrType = @splat(.void),
     param_count: u8 = 0,

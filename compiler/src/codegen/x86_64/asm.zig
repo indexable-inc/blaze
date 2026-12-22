@@ -332,6 +332,31 @@ fn fixedBytes(name: []const u8) ?[]const u8 {
     return null;
 }
 
+/// The general register of this name.
+pub fn general(name: []const u8) ?struct { n: u4, size: u8 } {
+    const r = register(name) orelse return null;
+    // Two operands could hold halves of one register, which no caller tells apart.
+    return if (r.class != .gp or r.high) null else .{ .n = r.n, .size = r.size };
+}
+
+pub fn generalName(a: std.mem.Allocator, n: u4, size: u8) Error![]const u8 {
+    if (n > 7) return std.fmt.allocPrint(a, "r{d}{s}", .{ n, switch (size) {
+        1 => "b",
+        2 => "w",
+        4 => "d",
+        8 => "",
+        else => return error.InvalidOperands,
+    } });
+    const old = [_][]const u8{ "ax", "cx", "dx", "bx", "sp", "bp", "si", "di" };
+    return switch (size) {
+        1 => if (n < 4) std.fmt.allocPrint(a, "{c}l", .{old[n][0]}) else std.fmt.allocPrint(a, "{s}l", .{old[n]}),
+        2 => old[n],
+        4 => std.fmt.allocPrint(a, "e{s}", .{old[n]}),
+        8 => std.fmt.allocPrint(a, "r{s}", .{old[n]}),
+        else => error.InvalidOperands,
+    };
+}
+
 pub const Target = struct {
     pub const word = 2;
     pub const align_is_power = false;
@@ -996,8 +1021,8 @@ test "codegen.x86_64.asm branches, symbols and refusals" {
     try t.expectEqual(asmr.Ref{ .at = 7, .symbol = 4, .kind = .call }, o.refs.items[0]);
     try t.expectEqual(asmr.Ref{ .at = 33, .symbol = 5, .kind = .{ .address = 0 } }, o.refs.items[1]);
     inline for (.{
-        .{ "frobnicate rax", error.UnknownInstruction },    .{ "add rax, ebx", error.InvalidOperands },      .{ "mov [rax], 5", error.InvalidOperands },
-        .{ "add rax, 0x80000000", error.ImmediateRange },   .{ "mov ah, sil", error.InvalidOperands },       .{ "mov rax, [rbx + rsp*2]", error.InvalidOperands },
+        .{ "frobnicate rax", error.UnknownInstruction },       .{ "add rax, ebx", error.InvalidOperands },      .{ "mov [rax], 5", error.InvalidOperands },
+        .{ "add rax, 0x80000000", error.ImmediateRange },      .{ "mov ah, sil", error.InvalidOperands },       .{ "mov rax, [rbx + rsp*2]", error.InvalidOperands },
         .{ "vmovdqu64 zmm0, zmm1", error.UnknownInstruction }, .{ ".section .text", error.UnknownInstruction }, .{ "mov rax, [\x013]", error.InvalidOperands },
     }) |bad| {
         o = .{ .a = arena.allocator() };
