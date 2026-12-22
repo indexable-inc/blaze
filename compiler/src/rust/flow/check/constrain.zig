@@ -22,7 +22,7 @@ const solve = @import("../../types/solve/root.zig");
 const evidence = @import("../../types/solve/bounds.zig");
 const outlives = @import("../../types/outlives.zig");
 const query = @import("../../types/query.zig");
-const variance = @import("variance.zig");
+const variance = @import("../../types/variance.zig");
 const Way = variance.Way;
 const Def = ids.Def;
 const T = ty.Term;
@@ -912,7 +912,21 @@ pub fn Constraints(comptime Q: type) type {
                     try preds.append(s.a, try evidence.existential(s, t, p.term(), 0)),
                 else => {},
             }
-            const list = try s.rows(preds.items);
+            var list = try s.rows(preds.items);
+            // The value written in an object's type comes first and hides the one of a supertrait,
+            // which is owed only where the object is made.
+            if (s.ts.tag(t) == .dynamic) {
+                var once: std.ArrayList(Row) = .empty;
+                next: for (list) |row| {
+                    const k = s.ts.get(row.pred);
+                    if (k == .is_projection) for (once.items) |old| if (old.def == row.def) {
+                        const p = s.ts.get(old.pred).is_projection;
+                        if (p.args == k.is_projection.args and p.regions == k.is_projection.regions) continue :next;
+                    };
+                    try once.append(s.a, row);
+                }
+                list = once.items;
+            }
             try s.sources.put(s.a, t, list);
             return list;
         }
@@ -1152,8 +1166,8 @@ pub fn Constraints(comptime Q: type) type {
                     .is_trait => |v| {
                         if (s.q.langOf(v.trait)) |item| if (item == .sized or item == .meta_sized or item == .pointee_sized) continue;
                         const inner = try s.erase(try fold.subst(s.ts, v.args, args));
-                        // The solver proved it already, and it has no lifetime to depend on.
-                        if (try s.quiet(inner)) continue;
+                        // The solver proved it, and it names nothing that a lifetime could change.
+                        if (v.regions == 0 and !s.ts.flags(inner).has_param and try s.quiet(inner)) continue;
                         if (!(try s.q.trait(v.trait)).flags.auto) return false;
                         if (!try s.structural(v.trait, s.ts.items(inner)[0].term(), depth)) return false;
                     },
@@ -1473,8 +1487,6 @@ pub fn Constraints(comptime Q: type) type {
                     },
                     // `args` has those that the closure has.
                     .signature => {
-                        // Nothing would tie a closure's signature to a lifetime that this one cannot name.
-                        if (s.guess) return error.GapRegionAnnotation;
                         const given = s.ts.items(wanted);
                         const have = s.ts.items(args);
                         if (given.len != have.len) return error.InvalidAnnotation;
@@ -1839,7 +1851,7 @@ pub fn Constraints(comptime Q: type) type {
                 .re_infer, .re_static => try s.known.append(s.a, .{ .at = s.at, .from = try s.free(t), .to = r }),
                 .param => try s.known.append(s.a, .{ .at = s.at, .from = try s.subject(t), .to = r }),
                 // Its arguments may live shorter than its value.
-                .alias => |v| if (v.kind != .projection) {
+                .alias => |v| if (v.kind != .projection or s.ts.flags(t).outer != 0) {
                     s.vague = true;
                 } else {
                     const slot = try s.promised.getOrPut(s.a, try s.erase(t));
@@ -1850,12 +1862,6 @@ pub fn Constraints(comptime Q: type) type {
                 .ref => |v| {
                     try s.promise(v.region, r, above + 1);
                     try s.promise(v.ty, r, above + 1);
-                },
-                // Every free lifetime it names, its own included.
-                .dynamic, .fn_ptr, .fn_def => {
-                    const f = s.ts.flags(t);
-                    if (f.has_param or f.has_alias) s.vague = true;
-                    for (try s.all(t)) |p| try s.known.append(s.a, .{ .at = s.at, .from = p.node, .to = r });
                 },
                 // Only what a value captures matters.
                 .closure => for (s.ts.items(try s.captured(t))) |arg| try s.promise(arg.term(), r, above + 1),
@@ -1868,9 +1874,22 @@ pub fn Constraints(comptime Q: type) type {
                 inline .slice, .array => |v| try s.promise(v.elem, r, above + 1),
                 .tuple => |v| for (s.ts.items(v.elems)) |arg| try s.promise(arg.term(), r, above + 1),
                 .adt => |v| for (s.ts.items(v.args)) |arg| if (arg.sort != .const_) try s.promise(arg.term(), r, above + 1),
-                else => {},
+                // `outlive` asks this of every part too, in an object's bounds and a signature.
+                else => {
+                    var w: Promise = .{ .s = s, .r = r, .depth = above + 1 };
+                    _ = try fold.mapChildren(s.ts, t, &w);
+                },
             }
         }
+        const Promise = struct {
+            s: *S,
+            r: Node,
+            depth: usize,
+            pub fn visit(w: *Promise, t: T) anyerror!T {
+                try w.s.promise(t, w.r, w.depth);
+                return t;
+            }
+        };
         /// A type in the signature is well formed, which proves its own bounds.
         fn implied(s: *S, t: T, above: usize) anyerror!void {
             if (above == 128) return error.GapRegionDepth;

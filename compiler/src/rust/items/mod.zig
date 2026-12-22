@@ -342,6 +342,9 @@ pub fn Database(comptime Names: type) type {
             pub fn attrs(q: *Q, d: Def) []const defs.Place {
                 return q.db.crates[d.crate].attrs(d);
             }
+            pub fn links(q: *Q, from: Def, item: Def) bool {
+                return if (comptime @hasDecl(Names, "links")) q.db.crates[from.crate].links(item) else true;
+            }
             pub fn gated(q: *Q, from: Def, item: Def) bool {
                 return q.db.crates[from.crate].gated(item);
             }
