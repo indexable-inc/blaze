@@ -326,9 +326,12 @@ test "rust.names ladder groups inputs missing workspace configuration" {
     const t = std.testing;
     var tmp = t.tmpDir(.{});
     defer tmp.cleanup();
+    try tmp.dir.writeFile(t.io, .{ .sub_path = "Cargo.toml", .data = "[workspace]\nmembers = ['a', 'b']\n" });
     for ([_][]const u8{ "b", "a" }) |name| {
         var dir = try tmp.dir.createDirPathOpen(t.io, name, .{});
         defer dir.close(t.io);
+        try dir.createDirPath(t.io, "src");
+        try dir.writeFile(t.io, .{ .sub_path = "src/lib.rs", .data = "" });
         try dir.writeFile(t.io, .{
             .sub_path = "Cargo.toml",
             .data =
