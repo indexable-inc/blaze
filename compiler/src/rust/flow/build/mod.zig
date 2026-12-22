@@ -125,9 +125,11 @@ const Builder = struct {
         try s.active.append(s.a, l);
     }
     fn destroy(s: *Builder, l: g.Local, remaining: usize, o: O) !void {
-        if (!s.drops(l)) return;
+        if (s.drops(l)) try s.destroyPlace(.of(l), remaining, o);
+    }
+    fn destroyPlace(s: *Builder, p: P, remaining: usize, o: O) !void {
         const next = try s.block();
-        s.finish(.{ .drop = .{ .place = .of(l), .target = next, .unwind = s.unwind(remaining) } }, o);
+        s.finish(.{ .drop = .{ .place = p, .target = next, .unwind = s.unwind(remaining) } }, o);
         s.start(next);
     }
     pub fn live(s: *Builder, l: g.Local, o: O) !void {
@@ -389,8 +391,17 @@ const Builder = struct {
             .assign => |v| {
                 const rhs = try s.operand(v.rhs);
                 const lhs = try s.place(v.lhs);
-                if (lhs.path.len != 0 and s.drops(lhs.local)) return error.GapProjectedDrop;
-                try s.destroy(lhs.local, s.active.items.len, o);
+                if (lhs.path.len == 0) {
+                    try s.destroy(lhs.local, s.active.items.len, o);
+                } else if (s.facts.behavior.get(s.result(v.lhs)) == .drop) {
+                    var parent = s.locals.items[@backingInt(lhs.local)].ty;
+                    for (s.projections.items[lhs.path.start..][0..lhs.path.len]) |step| {
+                        if (step != .field or s.ts.tag(parent) != .tuple) return error.GapProjectedDrop;
+                        parent = step.field.ty;
+                    }
+                    if (!s.drops(lhs.local)) return error.GapUntrackedDrop;
+                    try s.destroyPlace(lhs, s.active.items.len, o);
+                }
                 try s.assign(lhs, .{ .use = rhs }, o);
                 try s.assign(d, .{ .use = unit }, o);
             },

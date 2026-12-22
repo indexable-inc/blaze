@@ -480,5 +480,16 @@ test "rust.flow partial tuple move clears one flag and panic drops the live suff
         try t.expect(d.unwind == .terminate);
         unwind = d.target;
     }
+    var overwrite = b;
+    var blocks = b.blocks[0..2].*;
+    blocks[0].terminator.drop.place.path.len = 1;
+    overwrite.blocks = &blocks;
+    const replaced = try elaborateWithFacts(a, ts, &overwrite, facts);
+    try @import("../validate.zig").validate(&replaced);
+    const guard = replaced.blocks[0].terminator.switch_int;
+    try t.expectEqual(3, @backingInt(guard.value.copy.local));
+    const drop = replaced.blocks[@backingInt(replaced.targets[guard.targets.start].block)].terminator.drop;
+    try t.expectEqual(2, replaced.projection(drop.place)[0].field.index);
+    try t.expectEqual(1, @backingInt(drop.target));
     try t.expect(out.blocks[@backingInt(unwind)].terminator == .unwind_resume);
 }
