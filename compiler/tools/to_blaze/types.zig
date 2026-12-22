@@ -27,6 +27,12 @@ pub const Int = struct {
         if (value < 0) return self.signed and (bits >= 127 or value >= -(@as(i128, 1) << @intCast(bits)));
         return bits >= 127 or value < @as(i128, 1) << @intCast(bits);
     }
+    /// The least and greatest value; the greatest of `u128` is cut to what `i128` holds.
+    pub fn range(self: Int) [2]i128 {
+        const bits: u7 = @intCast(@min(self.width() - @intFromBool(self.signed), 127));
+        const high = @as(i128, std.math.maxInt(i128)) >> (127 - bits);
+        return .{ if (self.signed) -high - 1 else 0, high };
+    }
     /// Whether every value of `self` is a value of `to`.
     pub fn fits(self: Int, to: Int) bool {
         if (self.signed and !to.signed) return false;
@@ -124,6 +130,8 @@ pub const Decl = struct {
     /// Helpers the converted code calls; written after the file is done.
     needs_name: bool = false,
     needs_from: bool = false,
+    needs_try: bool = false,
+    needs_all: bool = false,
     emitted: bool = false,
     /// Made by `@Enum`: it is an enum, and which names it has is not known here.
     computed: bool = false,
@@ -433,7 +441,11 @@ pub const Types = struct {
             },
             .array_access => {
                 const t = try self.of(scope, data.node_and_node[0]);
-                if (t.place() == .tuple) return .unknown;
+                if (t.place() == .tuple) {
+                    const items = t.place().tuple;
+                    const i = (try self.int(scope, data.node_and_node[1])) orelse return .unknown;
+                    return if (i >= 0 and i < items.len) items[@intCast(i)] else .unknown;
+                }
                 return t.element();
             },
             .slice, .slice_open, .slice_sentinel => return self.sliceOf(scope, node),
@@ -492,7 +504,15 @@ pub const Types = struct {
             },
             .fn_proto_simple, .fn_proto_multi, .fn_proto_one, .fn_proto => return self.metaOf(.{ .fn_ptr = .{ .scope = scope, .node = node } }),
             .container_decl, .container_decl_trailing, .container_decl_two, .container_decl_two_trailing, .container_decl_arg, .container_decl_arg_trailing, .tagged_union, .tagged_union_trailing, .tagged_union_two, .tagged_union_two_trailing, .tagged_union_enum_tag, .tagged_union_enum_tag_trailing => {
-                return self.metaOf(.{ .inst = try self.instantiate(scope, node, "") });
+                const inst = try self.instantiate(scope, node, "");
+                // `struct { A, B }` with nothing else is Blaze's tuple.
+                const d = inst.decl;
+                if (d.kind == .@"struct" and !d.@"packed" and !d.@"extern" and d.fields.count() != 0 and d.members.count() == 0 and std.ascii.isDigit(d.fields.keys()[0][0])) {
+                    const items = try self.a.alloc(Ty, d.fields.count());
+                    for (items, d.fields.keys()) |*to, name| to.* = (try self.fieldType(inst, name)) orelse .unknown;
+                    return self.metaOf(.{ .tuple = items });
+                }
+                return self.metaOf(.{ .inst = inst });
             },
             .builtin_call, .builtin_call_comma, .builtin_call_two, .builtin_call_two_comma => return self.builtinOf(scope, node),
             .call, .call_comma, .call_one, .call_one_comma => {

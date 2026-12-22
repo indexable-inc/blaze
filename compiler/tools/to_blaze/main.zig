@@ -71,6 +71,7 @@ fn convert(a: std.mem.Allocator, p: *program.Program, out: *std.Io.Writer, dir: 
         }
     }
     if (dir.len != 0) try write(a, p.io, try std.fmt.allocPrint(a, "{s}/src/errors.rs", .{dir}), try c.errorsFile());
+    if (dir.len != 0 and c.support.count() != 0) try write(a, p.io, try std.fmt.allocPrint(a, "{s}/src/zig.rs", .{dir}), try c.supportFile());
     try c.report(out, p, top);
     if (places) try out.writeAll(c.places.items);
 }
