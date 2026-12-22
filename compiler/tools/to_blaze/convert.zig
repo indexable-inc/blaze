@@ -61,7 +61,7 @@ pub const Options = struct {
     released: bool = false,
 };
 
-pub const AnyKind = enum { @"one concrete type", @"fixed set of methods", @"rows or comptime literals", @"asks for the type", @"any type, operators only", @"no call seen", @"caller not resolved" };
+pub const AnyKind = enum { @"one concrete type", @"fixed set of methods", @"rows or comptime literals", @"asks for the type", @"a function", @"any type, operators only", @"no call seen", @"caller not resolved" };
 
 pub const Converter = struct {
     a: A,
@@ -2109,7 +2109,16 @@ pub const Converter = struct {
             return .{ .text = try self.print("{s}({s})", .{ head, out.items }), .ty = try self.types.of(s, node) };
         }
         if (args.len == 0 and std.mem.endsWith(u8, s.file.text(callee), "builtin.os.tag.isDarwin")) return .{ .text = "cfg!(target_vendor = \"apple\")", .ty = .bool };
-        if (ct != .func) return self.gap("call of an unresolved name", node);
+        if (ct != .func) {
+            // Each function the parameter stands for is called with these arguments.
+            if (!self.final and tree.nodeTag(callee) == .identifier) switch (try self.types.lookup(s, s.file.token(tree.nodeMainToken(callee)))) {
+                .local => |l| for (l.funcs) |t| for (try self.types.params(t.func.file, t.func.node), 0..) |p, n| {
+                    if (p.is_any and n < args.len) try self.site(t.func, n, try self.types.of(s, args[n]));
+                },
+                else => {},
+            };
+            return self.gap("call of an unresolved name", node);
+        }
         const f = ct.func;
         const back = try self.types.returnOf(f, s, args);
         if (back == .meta) return .{ .text = try self.tyText(back.meta.*, "", node), .ty = back };
@@ -2577,6 +2586,7 @@ pub const Converter = struct {
                 const kind, const t = try self.anyKind(f, i);
                 l.ty = t;
                 l.why = try self.print("anytype, {s}", .{@tagName(kind)});
+                if (kind == .@"a function") l.funcs = self.sites.get(types.Types.place(f, i)).?.items;
                 if (kind == .@"any type, operators only") l.ty = .{ .param = .{ .name = try self.print("P{d}", .{i}) } };
                 if (kind == .@"fixed set of methods" or kind == .@"asks for the type") if (self.sites.get(types.Types.place(f, i))) |list| for (list.items) |given| {
                     // The caller is generic too, and its parameter's name means nothing here.
@@ -2615,6 +2625,9 @@ pub const Converter = struct {
         }
         if (list.len == 1 and list[0].known() and list[0] != .param and list[0] != .comptime_int and list[0] != .meta and list[0] != .enum_literal and list[0] != .null) return .{ .@"one concrete type", list[0] };
         if (list.len == 0) return .{ .@"no call seen", .unknown };
+        if (for (list) |x| {
+            if (x != .func) break false;
+        } else true) return .{ .@"a function", .unknown };
         for (list) |x| if (x == .param and x.param.like == null) return .{ .@"any type, operators only", .unknown };
         for (list) |x| if (x == .unknown) return .{ .@"caller not resolved", .unknown };
         for (list) |x| if (x == .tuple or x == .comptime_int or x == .enum_literal or x == .null) return .{ if (asks) .@"asks for the type" else .@"rows or comptime literals", .unknown };

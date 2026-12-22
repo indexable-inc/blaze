@@ -175,6 +175,8 @@ pub const Local = struct {
     is_comptime: bool = false,
     is_allocator: bool = false,
     value: ?Ref = null,
+    /// The functions an `anytype` parameter is given, when it is given only functions.
+    funcs: []const Ty = &.{},
     /// Why `ty` is unknown.
     why: []const u8 = "",
 };
