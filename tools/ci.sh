@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # CI state and readable logs. Usage: tools/ci.sh [BRANCH | RUN_ID | JOB_ID] [REGEX]
-# No regex: every job's state, then the last 25 lines before the error of each failed job.
+# No regex: every job's state, then each failed job's `FAIL` lines with the test source lines
+# that failed, or its last 25 lines when it has none.
 # Regex: matching log lines from every finished job. BRANCH defaults to the current one and
 # means the newest run of each workflow at its newest commit. Exit: 0 passed, 1 failed, 3 running.
 set -euo pipefail
@@ -38,7 +39,11 @@ while IFS=$'\t' read -r id _ _ name; do
         { rg -- "$regex" "$dir/$id" || true; } | cut -c1-400 | sed "s|^|$name: |"
     else
         printf '\n== %s (tools/ci.sh %s REGEX)\n' "$name" "$id"
-        tail -25 "$dir/$id" | cut -c1-400
+        if rg -q '^FAIL ' "$dir/$id"; then
+            rg -B1 -A4 -- '^FAIL |^expected|\) in test\.|0x[0-9a-f]+ in test\.|: Test[A-Z]\w+$' "$dir/$id" | cut -c1-300 | tail -40
+        else
+            tail -25 "$dir/$id" | cut -c1-400
+        fi
     fi
 done <<< "$jobs"
 case $jobs in *$'\tfailure\t'* | *$'\ttimed_out\t'*) exit 1 ;; *$'\tqueued\t'* | *$'\tin_progress\t'*) exit 3 ;; esac
