@@ -89,6 +89,10 @@ test "rust.body source to erased columns and rustc UI codes" {
         .{ "fn f(x:&[bool]) {match x {[]=>(),[true,..]=>(),[..,false]=>()}}", .non_exhaustive },
         .{ "fn f(p:(bool,u8))->u8 {let g=||{let (_,last)=p;last};g()}", null },
         .{ "fn f(p:P)->u8 {let g=||{let P{last,..}=p;last};g()} struct P{first:bool,last:u8}", null },
+        // An overloaded dereference borrows the whole field, and a box is a place of its own.
+        .{ "fn f(p:P)->u16 {let g=||(*p.last).b;g()} struct P{first:bool,last:D} #[lang=\"deref\"] trait Deref{#[lang=\"deref_target\"] type Target; fn deref(&self)->&Self::Target;} struct D(T); struct T{a:u8,b:u16} impl Deref for D{type Target=T;fn deref(&self)->&T{&self.0}}", null },
+        .{ "fn f(p:P)->u16 {let g=||p.last.b;g()} struct P{first:bool,last:D} #[lang=\"deref\"] trait Deref{#[lang=\"deref_target\"] type Target; fn deref(&self)->&Self::Target;} struct D(T); struct T{a:u8,b:u16} impl Deref for D{type Target=T;fn deref(&self)->&T{&self.0}}", null },
+        .{ "fn f(boxed:Box<P>)->u8 {let g=||boxed.v;g()} struct P{a:bool,v:u8} #[lang=\"owned_box\"] struct Box<T>(*const T);", null },
         .{ "fn f(p:P)->fn(){move ||{let _=p;}} struct P;", .mismatched_types },
         .{ "fn f()-><P as A>::X { 5u8 } trait A { type X; } struct P; impl A for P {type X=u8;}", null },
         .{ "fn f(mut a:u8,mut b:u8)->u8 {(a,b)=(b,a); _=b; a}", null },
@@ -196,6 +200,13 @@ test "rust.body source to erased columns and rustc UI codes" {
                 try t.expectEqual(1, caps.len);
                 try t.expectEqual(1, caps[0].path.len);
                 try t.expectEqual(1, caps[0].path[0].field.index);
+            }
+            if (std.mem.indexOf(u8, case[0], "last:D") != null) try t.expect(out.closures[0].captures[0].mode.by_ref == .shared);
+            if (std.mem.indexOf(u8, case[0], "boxed") != null) {
+                const path = out.closures[0].captures[0].path;
+                try t.expectEqual(2, path.len);
+                try t.expect(path[0] == .deref);
+                try t.expectEqual(1, path[1].field.index);
             }
             if (std.mem.indexOf(u8, case[0], "mut inc") != null) {
                 try t.expectEqual(ty.ClosureKind.fn_mut, out.closures[0].kind);
