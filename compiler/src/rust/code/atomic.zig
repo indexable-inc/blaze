@@ -6,6 +6,7 @@ const g = @import("../flow/graph.zig");
 const lower = @import("lower.zig");
 const eval = @import("eval.zig");
 const places = @import("places.zig");
+const floats = @import("floats.zig");
 const ssa = @import("../../ir/ssa/mod.zig");
 const V = ssa.ValueId;
 
@@ -38,6 +39,7 @@ pub const Spec = struct {
             const fields = ts.items(ts.get(dest).tuple.elems);
             if (fields.len != 2 or fields[0].term() != elem or fields[1].term() != ty.Ty.bool) return error.CallResultType;
         } else if (s.kind != .store and elem != dest) return error.CallResultType;
+        if (places.pointer(ts, elem)) return .{ .bits = 64 };
         if (elem == ty.Ty.bool or elem == ty.Ty.prim(.char) or lower.wide(elem)) return error.GapAtomicType;
         return lower.Integer.of(ts, elem);
     }
@@ -80,8 +82,14 @@ pub fn emit(c: *lower.Context, s: Spec, dest: places.Slot, args: []const g.Opera
     const t = try s.integer(c.ts, elem, dest.t);
     const size = try width(t);
     const ptr = try c.operand(args[0]);
-    for (args[1..]) |arg| if (try c.operandType(arg) != elem) return error.CallArgumentType;
-    const x = if (args.len > 1) try c.operand(args[1]) else ssa.NONE;
+    const address = places.pointer(c.ts, elem);
+    if (address) try places.thinWith(c.ts, elem, c.records);
+    for (args[1..]) |arg| {
+        const found = try c.operandType(arg);
+        // Arithmetic on a pointer takes the other side as a number.
+        if (found != elem and !(address and found == ty.Ty.prim(.usize))) return error.CallArgumentType;
+    }
+    const x = if (args.len > 1) try floats.bits(b, try c.operand(args[1]), .u64) else ssa.NONE;
     const result = switch (s.kind) {
         .load => try b.atomicLoad(size, ptr),
         .store => {
@@ -99,7 +107,7 @@ pub fn emit(c: *lower.Context, s: Spec, dest: places.Slot, args: []const g.Opera
         .nand, .min, .max => try retry(b, s.kind, t, ptr, x),
         .compare_exchange => {
             if (dest.derefs != 0 or dest.offset != null or dest.index != null) return error.GapNestedPair;
-            const old = try b.atomicCas(size, ptr, x, try c.operand(args[2]));
+            const old = try b.atomicCas(size, ptr, x, try floats.bits(b, try c.operand(args[2]), .u64));
             return dest.writePair(c, .{ .lo = old, .hi = try b.cmp(.cmp_eq, old, x) });
         },
     };
@@ -113,6 +121,8 @@ pub fn evaluate(f: *eval.Frame, s: Spec, dest: eval.Slot, args: []const g.Operan
     const src = try f.pointerOperand(args[0]);
     const elem = try f.pointee(src.t);
     const t = try s.integer(f.ts, elem, dest.t);
+    // Reading the bits as a number would lose what the pointer may reach.
+    if (places.pointer(f.ts, elem)) return error.GapAtomicPointer;
     const bytes = t.bits / 8;
     const address = try f.mem.readPointer(src.address, 8);
     try f.consume(args[0], src);

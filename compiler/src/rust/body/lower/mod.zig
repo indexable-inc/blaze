@@ -144,6 +144,14 @@ fn Builder(comptime Names: type) type {
         pub fn text(b: *B, tok: t.Token) ids.Symbol {
             return b.source().tokens.text[@backingInt(tok)];
         }
+        /// `t.0.1` has one token for both indexes.
+        fn fieldName(b: *B, tok: t.Token, part: @FieldType(@FieldType(t.Node, "expr_field"), "part")) !ids.Symbol {
+            const name = b.text(tok);
+            if (part == .whole) return name;
+            const both = b.symbols.get(name);
+            const dot = std.mem.indexOfScalar(u8, both, '.') orelse return error.InvalidField;
+            return b.symbols.intern(if (part == .first) both[0..dot] else both[dot + 1 ..]);
+        }
         pub fn enter(b: *B, def: ids.Def) Scope {
             const saved = b.scope;
             b.scope = .{ .owner = def };
@@ -535,7 +543,7 @@ fn Builder(comptime Names: type) type {
                 .expr_cast => |x| .{ .cast = .{ .value = try b.expr(x.value), .ty = try b.tyNode(x.ty) } },
                 .expr_call => |x| return b.call(i, .{ .call = .{ .callee = try b.expr(x.callee), .args = try b.sequence(E, x.args, false) } }),
                 .expr_method => |x| return b.call(i, .{ .method = .{ .receiver = try b.expr(x.receiver), .name = b.text(x.name), .args_generic = if (x.generics == .none) null else &(try b.genericArgs(x.generics, 0))[0], .args = try b.sequence(E, x.args, false) } }),
-                .expr_field => |x| .{ .field = .{ .value = try b.expr(x.value), .name = if (x.part == .whole) b.text(x.name) else return error.InvalidField } },
+                .expr_field => |x| .{ .field = .{ .value = try b.expr(x.value), .name = try b.fieldName(x.name, x.part) } },
                 .expr_member => |x| .{ .member = .{ .value = try b.expr(x.value), .member = try b.expr(x.member) } },
                 .expr_index => |x| .{ .index = .{ .value = try b.expr(x.value), .index = try b.expr(x.index) } },
                 .expr_if => |x| .{ .if_ = .{ .cond = try b.expr(x.cond), .then = try b.expr(x.then), .else_ = try b.opt(x.else_) } },
