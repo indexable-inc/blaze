@@ -70,7 +70,7 @@ pub fn Auto(comptime Q: type) type {
                 const args = try s.table.resolve(inst.args);
                 if (s.ts.flags(args).has_infer) return false;
                 const imp = try s.q.impl(inst.def);
-                var seen: outlives.Repeats = .{ .ts = s.ts };
+                var seen: outlives.Repeats = .{ .ts = s.ts, .args = s.ts.items(args) };
                 _ = try seen.visit(imp.trait.?.args);
                 if (seen.sensitive) return false;
                 for (try s.q.predicates(inst.def)) |p| switch (s.ts.get(p)) {
