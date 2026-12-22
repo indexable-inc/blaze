@@ -156,8 +156,10 @@ pub fn bangPath(c: *Crate, scope: Def, site: ?Def, seg: []const Symbol, global: 
 pub fn markedPath(c: *Crate, scope: Def, site: ?Def, seg: []const Symbol, global: bool) ?defs.Partial {
     if (site) |d| {
         const h = c.home(d);
-        if (seg[0] == c.table.crate_kw) return c.table.fromRoot(scope, h.table.root, .macros, seg);
-        if (transparency(c, d) == .@"opaque") return h.table.resolve(h.scope(d), .macros, seg, global);
+        const own = transparency(c, d) == .@"opaque";
+        // What such a macro names is private or not from where the macro is, also below its crate's root.
+        if (seg[0] == c.table.crate_kw) return if (own) h.table.fromRoot(h.scope(d), h.table.root, .macros, seg) else c.table.fromRoot(scope, h.table.root, .macros, seg);
+        if (own) return h.table.resolve(h.scope(d), .macros, seg, global);
     }
     return c.table.resolve(scope, .macros, seg, global);
 }
