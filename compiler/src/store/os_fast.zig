@@ -11,6 +11,34 @@ pub const munmap = std.posix.munmap;
 pub const msync = std.c.msync;
 pub const getenv = std.c.getenv;
 
+const Mapping = []align(std.heap.page_size_min) const u8;
+
+pub fn releaseMapping(mapping: Mapping) void {
+    if (os == .windows) std.heap.page_allocator.free(mapping) else munmap(mapping);
+}
+
+pub fn mapReadOnly(file: std.Io.File, io: std.Io, size: usize) !Mapping {
+    if (os != .windows) return mmap(null, size, .{ .READ = true }, .{ .TYPE = .PRIVATE }, file.handle, 0);
+    const data = try std.heap.page_allocator.alignedAlloc(u8, .fromByteUnits(std.heap.page_size_min), size);
+    errdefer std.heap.page_allocator.free(data);
+    const n = file.readPositionalAll(io, data, 0) catch return error.IoError;
+    if (n != size) return error.TruncatedObject;
+    return data;
+}
+
+pub fn readSource(dir: Io.Dir, io: Io, alloc: std.mem.Allocator, path: []const u8) ![]u8 {
+    return dir.readFileAlloc(io, path, alloc, .limited(32 * 1024 * 1024));
+}
+
+pub fn lookupEnv(environ: std.process.Environ, comptime name: [:0]const u8) ?[]const u8 {
+    if (os != .windows) return environ.getPosix(name) orelse envVar(name);
+    return envVar(name) orelse if (comptime std.mem.eql(u8, name, "HOME")) envVar("USERPROFILE") else null;
+}
+
+pub fn envVar(name: [*:0]const u8) ?[]const u8 {
+    return std.mem.span(getenv(name) orelse return null);
+}
+
 /// Linux opens non-iterable directories with O_PATH. Such a descriptor
 /// supports relative lookup but fsync returns EBADF. Open the same directory
 /// for reading through the caller's handle, even if it was renamed.

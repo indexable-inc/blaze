@@ -481,7 +481,6 @@ pub const Lazy = struct {
         body: ?usize = null,
         callers: std.ArrayList(u32) = .empty,
     };
-    lowering: ?struct { ctx: *anyopaque, request: *const fn (*anyopaque, Allocator, FnId) anyerror!void } = null,
     copied: usize = 0,
     vtables: usize = 0,
 
@@ -596,7 +595,6 @@ pub const Lazy = struct {
         defer self.lock.unlock();
         const slot = self.slots.items[id];
         if (@atomicLoad(usize, &slot.target, .acquire) != @intFromPtr(&blaze_lazy_enter)) return;
-        if (self.lowering) |l| try l.request(l.ctx, self.allocator, id);
         try self.syncModule();
         var scratch = std.heap.ArenaAllocator.init(std.heap.smp_allocator);
         defer scratch.deinit();
