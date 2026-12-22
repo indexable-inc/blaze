@@ -11,6 +11,7 @@ pub const Variant = struct { def: ids.Def, tag: ?ty.Ty, elems: ty.List };
 const Constructor = struct { index: u32, count: usize, owner: ids.Def };
 pub const Destructors = std.AutoHashMapUnmanaged(ty.Ty, void);
 pub const Facts = struct {
+    cache: ?*types.solve.Cache = null,
     destructors: Destructors = .empty,
     deref: [2]?ids.Def = .{ null, null },
     projected: std.AutoHashMapUnmanaged(ids.Def, ty.Mutability) = .empty,
@@ -59,7 +60,15 @@ pub const Facts = struct {
         const ts = solver.ts;
         const mode: Behavior = switch (ts.get(v)) {
             .prim, .arbitrary_int, .fn_def, .fn_ptr, .ptr => .copy,
-            .param => .drop,
+            // The bound can come through a supertrait.
+            .param => blk: {
+                const copy = solver.q.lang(.copy) orelse break :blk .drop;
+                break :blk switch ((try solver.require(copy, v)).status) {
+                    .yes => .copy,
+                    .no => .drop,
+                    .ambiguous, .overflow => return null,
+                };
+            },
             .ref => |r| if (r.mutability == .mut) .move else .copy,
             .tuple => |tuple| blk: {
                 var result: Behavior = .copy;
@@ -179,11 +188,10 @@ fn copyBounds(facts: *Facts, a: std.mem.Allocator, ts: ty.Types, q: anytype, own
     return ts.list(preds.items);
 }
 
-pub fn collect(a: std.mem.Allocator, ts: ty.Types, q: anytype, h: *const hir.Body, t: *const typed.Typed, output: ty.Ty) !Facts {
-    var facts: Facts = .{ .missing_index = !q.db.indexed, .missing_copy = q.lang(.copy) == null, .missing_drop = q.lang(.drop) == null };
+pub fn collect(a: std.mem.Allocator, ts: ty.Types, q: anytype, cache: *types.solve.Cache, h: *const hir.Body, t: *const typed.Typed, output: ty.Ty) !Facts {
+    var facts: Facts = .{ .cache = cache, .missing_index = !q.db.indexed, .missing_copy = q.lang(.copy) == null, .missing_drop = q.lang(.drop) == null };
     var table = types.infer.Table.init(a, ts);
-    var cache: types.solve.Cache = .{};
-    var solver = types.solve.Solver(@TypeOf(q)).init(q, &table, &cache, .no_args);
+    var solver = types.solve.Solver(@TypeOf(q)).init(q, &table, cache, .no_args);
     const columns = [_][]const ty.Ty{ &.{output}, t.local_ty, t.expr_ty, t.pat_ty };
     scan: for (columns) |col| for (col) |v| {
         if (ts.flags(v).has_param) {
@@ -219,6 +227,12 @@ pub fn collect(a: std.mem.Allocator, ts: ty.Types, q: anytype, h: *const hir.Bod
         const mut = adj.kind.deref orelse continue;
         const slot = &facts.deref[@backingInt(mut)];
         if (slot.* == null) slot.* = try @import("adjust.zig").method(ts, q, mut);
+    }
+    for (h.exprs, t.resolution) |node, res| {
+        if (node != .call or res != .item or q.kind(res.item.def) != .assoc_fn) continue;
+        const args = ts.items(res.item.args);
+        if (args.len != 2 or args[1].sort != .ty or ts.tag(args[1].term()) != .tuple) continue;
+        _ = try facts.classify(&solver, args[1].term(), 0);
     }
     var indexed: std.AutoHashMapUnmanaged(ids.Def, void) = .empty;
     for (h.exprs, t.expr_ty, t.resolution) |node, value, res| {
@@ -327,6 +341,30 @@ pub fn operands(s: anytype, r: hir.Range(hir.Expr), receiver: ?hir.Expr) anyerro
     return evaluate(s, s.h.list(r), receiver);
 }
 
+/// A closure takes its arguments as they are written. A method of the
+/// `Fn` family takes them in one tuple.
+pub fn indirect(s: anytype, callee: hir.Expr, args: hir.Range(hir.Expr), res: typed.Resolution, o: hir.Origin) anyerror!struct { g.Operand, g.Range } {
+    if (res != .item) return error.GapIndirectCall;
+    const item = res.item;
+    const ft = try s.ts.make(.{ .fn_def = .{ .def = item.def, .args = item.args } });
+    const method: g.Operand = .{ .constant = .{ .ty = ft, .value = .zero_sized } };
+    const receiver = s.ts.get(s.result(callee));
+    if (receiver == .closure or (receiver == .ref and s.ts.tag(receiver.ref.ty) == .closure))
+        return .{ method, try operands(s, args, callee) };
+    const at = std.math.cast(u32, s.operands.items.len) orelse return error.TooManyOperands;
+    _ = try s.operands.addManyAsSlice(s.a, 2);
+    const self = try s.operand(callee);
+    const input = s.ts.items(item.args)[1].term();
+    const value: g.Operand = if (input == ty.Ty.unit) .{ .constant = .{ .ty = .unit, .value = .zero_sized } } else blk: {
+        const fields = try operands(s, args, null);
+        const tuple = try s.temp(input, o);
+        try s.assign(tuple, .{ .aggregate = .{ .kind = .tuple, .fields = fields } }, o);
+        break :blk try s.read(input, tuple);
+    };
+    s.operands.items[at..][0..2].* = .{ self, value };
+    return .{ method, .{ .start = at, .len = 2 } };
+}
+
 fn evaluate(s: anytype, exprs: []const hir.Expr, receiver: ?hir.Expr) anyerror!g.Range {
     const at = std.math.cast(u32, s.operands.items.len) orelse return error.TooManyOperands;
     const count = try std.math.add(u32, @intCast(exprs.len), @intFromBool(receiver != null));
@@ -420,9 +458,10 @@ test "rust.flow overloaded index returns a borrowed place and assignment reserve
     try q.buildIndex();
     const h = try rust.body.lower(a, &names, names.children(names.table.root)[0], symbols);
     const checked = try rust.body.check(a, ts, &q, &h, .rust2024);
-    const facts = try collect(a, ts, &q, &h, &checked, .prim(.u32));
+    var cache: types.solve.Cache = .{};
+    const facts = try collect(a, ts, &q, &cache, &h, &checked, .prim(.u32));
     const built = try @import("mod.zig").withFacts(a, ts, &h, &checked, .prim(.u32), .rust2024, true, facts);
-    const out = try @import("../mod.zig").runWithItems(a, ts, &q, &h, &checked, .prim(.u32), .rust2024, true);
+    const out = try @import("../mod.zig").runWithItems(a, ts, &q, &cache, &h, &checked, .prim(.u32), .rust2024, true);
     try std.testing.expect(out == .body);
     var calls: usize = 0;
     for (out.body.blocks) |block| {

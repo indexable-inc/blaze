@@ -47,7 +47,7 @@ pub const Counts = struct {
         for (part.faults.keys(), part.faults.values()) |key, n| try c.noteMany(keep, key, n);
     }
 
-    pub fn lower(c: *Counts, a: A, ts: rust.ty.Types, q: *rust.session.Database.Worker, d: rust.ids.Def, h: *const rust.hir.Body, t: *const rust.typed.Typed) !?S {
+    pub fn lower(c: *Counts, a: A, ts: rust.ty.Types, q: *rust.session.Database.Worker, cache: *rust.flow.Cache, d: rust.ids.Def, h: *const rust.hir.Body, t: *const rust.typed.Typed) !?S {
         c.typed += 1;
         const start = now();
         defer c.ns += now() - start;
@@ -62,7 +62,7 @@ pub const Counts = struct {
         };
         const erased = try rust.types.fold.erase(ts, output);
         const edition = q.db.crates[d.crate].options.edition;
-        const result = try rust.flow.runWithItems(a, ts, q, h, t, erased, edition, true);
+        const result = try rust.flow.runWithItems(a, ts, q, cache, h, t, erased, edition, true);
         if (result == .fault) {
             c.fault = result.fault;
             return @tagName(result.fault.code);

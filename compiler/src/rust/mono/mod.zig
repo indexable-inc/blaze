@@ -232,7 +232,7 @@ const Queue = struct {
             else => return error.GapGraphOwner,
         };
         var children: std.ArrayList(Body) = .empty;
-        const result = try rust.flow.family(self.scratch, self.ts, q, &checked.h, &typed, try self.concrete(output, args), home.options.edition, self.program != null or (q.kind(d) != .fn_ and q.kind(d) != .assoc_fn), &children);
+        const result = try rust.flow.family(self.scratch, self.ts, q, &self.solve_cache, &checked.h, &typed, try self.concrete(output, args), home.options.edition, self.program != null or (q.kind(d) != .fn_ and q.kind(d) != .assoc_fn), &children);
         if (result == .fault) {
             self.out.fault = @tagName(result.fault.code);
             return error.FlowFault;
