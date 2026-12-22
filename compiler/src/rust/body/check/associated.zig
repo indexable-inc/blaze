@@ -486,14 +486,16 @@ fn ownerArgs(p: *const hir.Path) ?*const hir.Path.Args {
     return if (p.args.len != 0 and p.args[0].on_owner) &p.args[0] else null;
 }
 
+/// `<T as Tr>` gives omitted arguments their defaults; `Tr::f` infers them.
+const none: hir.Path.Args = .{ .segment = 0, .on_owner = true, .explicit = &.{}, .inferred_lifetimes = true };
+
 fn traitPath(c: anytype, e: Expr, tr: Def, name: ids.Symbol, subject: ?T, p: *const hir.Path) !T {
     for ((try c.q.trait(tr)).items) |d| {
         if (c.q.name(d) != name or !isValue(c.q, d)) continue;
         const result = try direct(c, e, d, subject);
         const args = c.resolution[@backingInt(e)].item.args;
-        // `<T as Tr>` gives omitted arguments their defaults; `Tr::f` infers them.
-        const none: hir.Path.Args = .{ .segment = 0, .on_owner = true, .explicit = &.{}, .inferred_lifetimes = true };
-        const syntax = ownerArgs(p) orelse if (p.base == .qualified) &none else return result;
+
+        const syntax = if (p.base == .qualified) p.base.qualified.args orelse &none else ownerArgs(p) orelse return result;
         try c.annotate(try explicit(c, e, tr, args, syntax), .{ .args = e });
         return result;
     }
@@ -512,6 +514,7 @@ fn chain(c: anytype, e: Expr, p: *const hir.Path) !T {
             const self = try c.written(q.self, .{ .expr = e });
             const args = try calls.freshArgs(c, q.trait);
             if (!try eq(&c.table, c.ts.items(args)[0].term(), self)) return error.TraitSubject;
+            try c.annotate(try explicit(c, e, q.trait, args, q.args orelse &none), .{ .expr = e });
             trait = .{ .def = q.trait, .args = args };
             break :blk self;
         },

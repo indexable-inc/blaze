@@ -259,6 +259,10 @@ fn Builder(comptime Names: type) type {
             for (segs, 0..) |seg, j| {
                 const suffix = tr.as(.segment, seg).args;
                 if (suffix == .none) continue;
+                if (base == .qualified and j + 1 == x.trait_len) {
+                    base.qualified.args = &(try b.genericArgs(suffix, @intCast(j)))[0];
+                    continue;
+                }
                 if (j + 2 < segs.len) return error.GenericArguments;
                 const owner = j + 1 != segs.len;
                 if (owner and b.generics.len < 2) b.generics = try b.a.alloc(h.Path.Args, 8);

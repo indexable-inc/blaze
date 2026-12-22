@@ -1122,3 +1122,22 @@ test "rust.body what follows an expression that never ends need not be const" {
     for (cases) |case| if (case[1]) |_| t.row(case[0], .not_const) else t.row(case[0], null);
     try t.end();
 }
+
+test "rust.body a path through a qualified trait keeps the trait's arguments, and an opaque type meets the impl for all types" {
+    var t: Table = .{ .after = " #[lang=\"sized\"] trait Z{} trait Fe<I>{fn mk(i:I)->Self;} trait Pa<I=u8>{type E:Fe<I>; fn n(&self)->I;} trait Q{type G<T>:Fe<T>;} impl Fe<u8> for u16{fn mk(i:u8)->u16{1}} struct S; impl Pa<u8> for S{type E=u16; fn n(&self)->u8{1}}" };
+    t.row("fn f<I,F:Pa<I>>(i:I)->F::E{<F as Pa<I>>::E::mk(i)}", null);
+    t.row("fn f<I,J,F:Pa<I>+Pa<J>>(i:I)-><F as Pa<I>>::E{<F as Pa<I>>::E::mk(i)}", null);
+    t.row("fn f<I,J,F:Pa<I>+Pa<J>>(i:I)-><F as Pa<I>>::E{<F as Pa<J>>::E::mk(i)}", true);
+    t.row("fn f(i:u8)->u16{<S as Pa>::E::mk(i)}", null);
+    t.row("fn f(i:u8)->u16{<S as Pa<u8>>::E::mk(i)}", null);
+    t.row("fn f(i:u8)->u16{<S as Pa<u16>>::E::mk(i)}", true);
+    t.row("fn f<T,F:Q>(i:T)->F::G<T>{<F as Q>::G::<T>::mk(i)}", null);
+    t.row("fn f(s:S)->u8{<S as Pa<u8>>::n(&s)}", null);
+    try t.end();
+
+    // A function's opaque result meets the impl for all functions, which says what its arguments are.
+    var own: Table = .{ .after = " #[lang=\"sized\"] trait Z{} trait En<I>{} trait Ca<A>{type O; fn go(&self,a:A)->Self::O;} trait P<I>{type E:En<I>; fn p(&self,i:I)->Self::E;} struct W<I,E>(I,E); impl<I,E> Ca<I> for W<I,E>{type O=E; fn go(&self,i:I)->E{loop{}}} impl<I,E:En<I>,F:Ca<I,O=E>> P<I> for F{type E=E; fn p(&self,i:I)->E{loop{}}} fn tag<I,E:En<I>>()->impl Ca<I,O=E>{W::<I,E>(loop{},loop{})}" };
+    own.row("fn f<T,E:En<T>>(i:T)->E{tag().p(i)}", null);
+    own.row("fn f<T,U,E:En<T>>(i:T,u:U)->U{tag().p(i)}", true);
+    try own.end();
+}
