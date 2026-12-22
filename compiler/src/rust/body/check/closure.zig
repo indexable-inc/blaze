@@ -248,6 +248,7 @@ pub fn infer(c: anytype, e: E, x: *const h.Closure, hint: ?T) anyerror!T {
     var outside = false;
     var own: Own = .{ .ts = c.ts };
     const quantified = try c.a.alloc(ty.Arg, args.len);
+    const raw = try c.a.alloc(ty.Arg, args.len);
     for (x.params, 0..) |p, i| {
         const v = if (p.ty.unwrap()) |node| blk: {
             const before = c.annotations.items.len;
@@ -256,15 +257,24 @@ pub fn infer(c: anytype, e: E, x: *const h.Closure, hint: ?T) anyerror!T {
             const names = c.annotations.items.len > before and c.ts.flags(c.annotations.items[before].ty).has_region;
             outside = outside or names;
             quantified[i] = .of(.ty, try own.visit(if (names) c.annotations.items[before].ty else written));
+            raw[i] = .of(.ty, if (names) c.annotations.items[before].ty else written);
             break :blk written;
         } else if (expected.len != 0) expected[i].term() else try c.fresh(.general);
         args[i] = .of(.ty, v);
-        if (p.ty == .none) quantified[i] = args[i];
+        if (p.ty == .none) {
+            quantified[i] = args[i];
+            raw[i] = args[i];
+        }
         try pattern(c, p.pat, v, .move);
     }
     const saved = c.output;
     defer c.output = saved;
-    c.output = if (x.ret.unwrap()) |node| try annotation(c, node, .{ .expr = e }, regions) else if (expected.len != 0) expected[x.params.len].term() else try c.fresh(.general);
+    var result_raw: ?T = null;
+    c.output = if (x.ret.unwrap()) |node| blk: {
+        result_raw = try c.lowered(node);
+        if (regions != 0 and c.ts.flags(result_raw.?).has_region) return error.HigherRankedClosureAnnotation;
+        break :blk c.ty_nodes[@backingInt(node)];
+    } else if (expected.len != 0) expected[x.params.len].term() else try c.fresh(.general);
     const saved_frame = c.suspension;
     defer c.suspension = saved_frame;
     c.suspension = try @import("coroutine.zig").begin(c, x, args);
@@ -277,6 +287,9 @@ pub fn infer(c: anytype, e: E, x: *const h.Closure, hint: ?T) anyerror!T {
     _ = try c.expr(x.body, c.output);
     args[x.params.len] = .of(.ty, c.output);
     quantified[x.params.len] = args[x.params.len];
+    raw[x.params.len] = .of(.ty, result_raw orelse c.output);
+    // Only the body around the closure knows the lifetimes that it names.
+    if (outside or result_raw != null) try c.annotate(try c.ts.list(raw), .{ .signature = e });
     if (regions == 0 and outside) {
         elided = own.count;
         named = try c.ts.list(quantified);

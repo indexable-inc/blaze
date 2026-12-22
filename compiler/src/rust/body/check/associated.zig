@@ -374,7 +374,7 @@ pub fn constructor(c: anytype, e: Expr, owner: Def, args: T, name: ?ids.Symbol) 
 /// The type whose constructor `e` names, with the lifetimes that the source gives.
 pub fn given(c: anytype, e: Expr, raw: T) !void {
     const k = c.ts.get(raw);
-    try if (k == .adt) c.annotate(k.adt.args, .{ .args = e }) else c.annotate(raw, .{ .expr = e });
+    try if (k == .adt) c.annotate(k.adt.args, .{ .args = e }) else c.annotate(raw, .{ .owner = e });
 }
 
 fn selfType(c: anytype, owner: Def) !T {
@@ -501,38 +501,53 @@ fn traitPath(c: anytype, e: Expr, tr: Def, name: ids.Symbol, subject: ?T, p: *co
 }
 
 /// The type named by all segments of a value path but the last.
-fn chain(c: anytype, e: Expr, p: *const hir.Path) !T {
+fn chain(c: anytype, e: Expr, p: *const hir.Path) !Base {
     if (comptime !@hasField(@TypeOf(c.q.*), "projection")) return error.ProjectionFacts;
     const paths = @import("../../items/paths.zig");
     const names = p.rest[0 .. p.rest.len - 1];
     var trait: ?paths.TraitRef = null;
     var self_owner: ?Def = null;
-    var subject: T = switch (p.base) {
+    var named: ?paths.TraitRef = null;
+    var subject: Base = switch (p.base) {
         .qualified => |q| blk: {
-            const self = try c.written(q.self, .{ .expr = e });
+            const self: Base = .{ .raw = try c.lowered(q.self), .ty = c.ty_nodes[@backingInt(q.self)] };
             const args = try calls.freshArgs(c, q.trait);
-            if (!try eq(&c.table, c.ts.items(args)[0].term(), self)) return error.TraitSubject;
+            if (!try eq(&c.table, c.ts.items(args)[0].term(), self.ty)) return error.TraitSubject;
             trait = .{ .def = q.trait, .args = args };
+            named = .{ .def = q.trait, .args = try replaced(c, args, &.{.of(.ty, self.raw)}) };
             break :blk self;
         },
         else => blk: {
-            const base = try typeBase(c, e, p);
-            try c.annotate(base.raw, .{ .expr = e });
-            break :blk base.ty;
+            break :blk try typeBase(c, e, p);
         },
     };
     if (p.base == .res and p.base.res == .self_type) self_owner = p.base.res.self_type;
     for (names, 0..) |name, i| {
-        const m = if (trait) |r| try paths.member(c.q, c.b.owner, r, name) else try paths.inferred(c.q, c.b.owner, try c.table.resolve(subject), name, self_owner);
+        const ty_ = try c.table.resolve(subject.ty);
+        const raw = try c.table.resolve(subject.raw);
+        const m = if (trait) |r| try paths.member(c.q, c.b.owner, r, name) else try paths.inferred(c.q, c.b.owner, ty_, name, self_owner);
+        const from = if (named) |r| try paths.member(c.q, c.b.owner, r, name) else if (raw == ty_) m else try paths.inferred(c.q, c.b.owner, raw, name, self_owner);
+        if (from.def != m.def) return error.TraitSubject;
         trait = null;
+        named = null;
         self_owner = null;
         const args = try calls.freshArgs(c, m.def);
         const prefix = c.ts.items(try fold.erase(c.ts, m.args));
         for (prefix, c.ts.items(args)[0..prefix.len]) |a, b| if (!try eq(&c.table, a.term(), b.term())) return error.TraitSubject;
-        if (i + 1 == names.len) if (ownerArgs(p)) |syntax| try c.annotate(try explicit(c, e, m.def, args, syntax), .{ .expr = e });
-        subject = try c.ts.make(.{ .alias = .{ .kind = .projection, .def = m.def, .args = try c.table.resolve(args) } });
+        const own = if (i + 1 == names.len) if (ownerArgs(p)) |syntax| try explicit(c, e, m.def, args, syntax) else args else args;
+        subject = .{
+            .ty = try c.ts.make(.{ .alias = .{ .kind = .projection, .def = m.def, .args = try c.table.resolve(args) } }),
+            .raw = try c.ts.make(.{ .alias = .{ .kind = .projection, .def = m.def, .args = try c.table.resolve(try replaced(c, own, c.ts.items(from.args))) } }),
+        };
     }
     return subject;
+}
+
+/// `args` with its first ones replaced.
+fn replaced(c: anytype, args: T, first: []const ty.Arg) !T {
+    const out = try c.a.dupe(ty.Arg, c.ts.items(args));
+    @memcpy(out[0..first.len], first);
+    return c.ts.list(out);
 }
 
 fn lookup(c: anytype, e: Expr, p: *const hir.Path, name: ids.Symbol) anyerror!T {
@@ -553,7 +568,7 @@ fn lookup(c: anytype, e: Expr, p: *const hir.Path, name: ids.Symbol) anyerror!T 
             else => return error.ExplicitPathOwner,
         }
     }
-    const written: Base = if (p.rest.len == 1) try typeBase(c, e, p) else .both(try chain(c, e, p));
+    const written: Base = if (p.rest.len == 1) try typeBase(c, e, p) else try chain(c, e, p);
     const base = try calls.known(c, try calls.deferProjections(c, e, written.ty));
     switch (c.ts.get(base)) {
         .adt => |a| if (c.q.kind(a.def) == .enum_) {

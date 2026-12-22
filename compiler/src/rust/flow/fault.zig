@@ -18,6 +18,7 @@ pub const Code = enum(u16) {
     borrowed_content = 507,
     indexed_move = 508,
     destructor_move = 509,
+    tested = 510,
     escape = 515,
     readonly = 594,
     borrow_mut = 596,

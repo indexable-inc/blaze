@@ -396,46 +396,6 @@ fn emitImage(allocator: Allocator, compiled: *const CompiledModule, entry_fn: Fn
     return img;
 }
 
-/// Emits a signed Mach-O binary and writes it to `path` with executable permissions (`0o755`).
-pub fn writeExecutableFile(
-    allocator: Allocator,
-    io: std.Io,
-    path: []const u8,
-    compiled: *const CompiledModule,
-    entry_fn: FnId,
-    identifier: []const u8,
-) !void {
-    const bytes = try emitExecutable(allocator, compiled, entry_fn, identifier);
-    defer allocator.free(bytes);
-
-    try publishImage(allocator, io, path, bytes);
-}
-
-pub fn publishImage(allocator: Allocator, io: std.Io, path: []const u8, bytes: []const u8) !void {
-    // Write to a fresh sibling temporary file and atomically rename into `path`.
-    // This preserves any existing binary on failure AND guarantees a brand-new inode
-    // so macOS never reuses a stale kernel code-signature (`csblob`) cache entry.
-    const pid = @import("../store/gc.zig").processId();
-    const tmp_path = try std.fmt.allocPrint(allocator, "{s}.blaze-tmp.{d}", .{ path, pid });
-    defer allocator.free(tmp_path);
-
-    {
-        const file = try std.Io.Dir.createFileAbsolute(io, tmp_path, .{
-            .exclusive = true,
-            .permissions = if (@import("builtin").os.tag == .windows) .default_file else .fromMode(0o755),
-        });
-        errdefer std.Io.Dir.deleteFileAbsolute(io, tmp_path) catch {};
-        defer file.close(io);
-        try file.writeStreamingAll(io, bytes);
-        // Creation normally supplied the final mode. Only change metadata
-        // when the caller's umask removed permissions.
-        if (builtin.os.tag != .windows and (try file.stat(io)).permissions.toMode() & 0o7777 != 0o755)
-            try file.setPermissions(io, .fromMode(0o755));
-    }
-    errdefer std.Io.Dir.deleteFileAbsolute(io, tmp_path) catch {};
-    try std.Io.Dir.renameAbsolute(tmp_path, path, io);
-}
-
 /// Trusted metadata for one cold image and its descendants. Deltas retain
 /// the base UUID and all addresses. Relocation or data changes require a cold link.
 pub const DeltaLayout = struct {
@@ -459,7 +419,7 @@ pub fn writeDeltaBase(allocator: Allocator, io: std.Io, path: []const u8, compil
     const bytes = try emitImage(allocator, compiled, entry_fn, identifier, &layout);
     defer allocator.free(bytes);
     errdefer layout.deinit(allocator);
-    try publishImage(allocator, io, path, bytes);
+    try @import("executable.zig").publish(allocator, io, path, bytes);
     return layout;
 }
 

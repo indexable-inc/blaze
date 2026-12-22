@@ -342,29 +342,18 @@ pub fn borrow(s: anytype, b: anytype, p: g.Place, d: g.Place, o: h.Origin) !void
 
 pub const Annotations = struct {
     types: @import("std").ArrayList(ty.Ty) = .empty,
-    /// The type of a binding that takes the whole value: its local has it.
+    /// A binding of the whole value has the type on its local; any other pattern on the value that it takes apart.
     patterns: IdMap(h.Pat, u32) = .empty,
-    /// The type of any other pattern: the value that it takes apart has it.
-    values: IdMap(h.Pat, u32) = .empty,
     casts: IdMap(h.Expr, u32) = .empty,
     written: @import("std").ArrayList(g.Written) = .empty,
     items: IdMap(h.Expr, g.WrittenRange) = .empty,
-
-    pub fn value(self: *const Annotations, s: anytype, p: h.Pat, v: ?g.Operand, o: h.Origin) !void {
-        const index = self.values.get(p) orelse return;
-        switch (v orelse return error.GapPatternAnnotation) {
-            .copy, .move => |taken| try s.emit(.{ .ascribe = .{ .place = taken, .annotation = index, .variance = .covariant } }, o),
-            else => return error.GapPatternAnnotation,
-        }
-    }
 
     pub fn collect(self: *Annotations, s: anytype) !void {
         for (s.t.annotations) |ann| {
             if (unconstrained(s, ann)) continue;
             switch (ann.on) {
                 .pat => |p| {
-                    const simple = s.h.pats[@backingInt(p)] == .bind and s.t.pat_mode[@backingInt(p)] == .move;
-                    try (if (simple) &self.patterns else &self.values).put(s.a, p, @intCast(self.types.items.len));
+                    try self.patterns.put(s.a, p, @intCast(self.types.items.len));
                     try self.types.append(s.a, ann.ty);
                 },
                 .expr => |e| {
@@ -373,7 +362,7 @@ pub const Annotations = struct {
                     try self.types.append(s.a, ann.ty);
                 },
                 // What one path says is recorded together, unless a block among its arguments has paths.
-                inline .args, .owner => |e, is| {
+                inline .args, .owner, .signature => |e, is| {
                     const slot = try self.items.getOrPut(s.a, e);
                     const end: u32 = @intCast(self.written.items.len);
                     if (!slot.found_existing) slot.value_ptr.* = .{ .start = end };
@@ -382,6 +371,7 @@ pub const Annotations = struct {
                     try self.written.append(s.a, .{ .ty = ann.ty, .is = switch (is) {
                         .args => .args,
                         .owner => .owner,
+                        .signature => .signature,
                         else => comptime unreachable,
                     } });
                 },

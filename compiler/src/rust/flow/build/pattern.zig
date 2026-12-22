@@ -4,6 +4,7 @@ const hir = @import("../../body/hir.zig");
 const ty = @import("../../types/ty.zig");
 const g = @import("../graph.zig");
 const adjust = @import("adjust.zig");
+const Fakes = @import("fake.zig").Fakes;
 const Variant = @import("facts.zig").Variant;
 const patterns = @import("../../body/passes/patterns.zig");
 
@@ -261,6 +262,59 @@ const Subject = struct {
         try settle(s, o, flag, mark, yes, no);
     }
 
+    /// The places that `decide` tests and `bind` goes through. Emits nothing.
+    fn watch(raw: Subject, s: anytype, p: hir.Pat, out: *Fakes, depth: usize) anyerror!void {
+        if (depth == 128) return error.GapPatternDepth;
+        const i = @backingInt(p);
+        const node = s.h.pats[i];
+        var self = raw;
+        if (node != .bind or nested(s, p) != null) for (s.t.pat_derefs[i]) |on| {
+            const at = self.where() orelse return;
+            if (s.ts.tag(on) == .ref) {
+                self = try self.through(s, s.ts.get(on).ref.ty);
+                continue;
+            }
+            if (s.ts.tag(on) != .adt) return error.InvalidPatternAdjustment;
+            try out.add(s, at);
+            // The members that are left move into a value of their own.
+            if (@import("../../types/unions.zig").position(s.ts, on, s.t.pat_ty[i]) == null) return;
+            self = .{ .t = s.t.pat_ty[i], .value = try @import("../unions.zig").enter(s, at, on, p, null) };
+        };
+        const at = self.where() orelse return;
+        switch (node) {
+            .wild, .rest => {},
+            .bind => {
+                try out.pointers(s, at);
+                if (nested(s, p)) |sub| try self.watch(s, sub, out, depth + 1);
+            },
+            .value => |e| if (s.facts.values.get(e)) |v| try watchConstant(s, at, self.t, v, out, 0) else try out.add(s, at),
+            .range => try out.add(s, at),
+            .tuple => |r| {
+                var fields = try Fields.init(s, self, r);
+                while (try fields.next(s)) |field| try field.subject.watch(s, field.pat, out, depth + 1);
+            },
+            .or_ => |r| for (s.h.list(r)) |alt| try self.watch(s, alt, out, depth + 1),
+            .ref => |r| try (try self.through(s, s.t.pat_ty[@backingInt(r.pat)])).watch(s, r.pat, out, depth + 1),
+            .path, .tuple_struct, .struct_, .slice => {
+                if (constant(s, p)) |e| return if (s.facts.values.get(e)) |v| watchConstant(s, at, self.t, v, out, 0) else out.add(s, at);
+                const res = s.t.pat_resolution[i];
+                const tested = if (node == .slice) s.ts.tag(self.t) == .slice else res == .variant and
+                    if (s.facts.variants.get(.{ .t = self.t, .index = res.variant })) |info| info.tag != null else false;
+                if (tested) try out.add(s, at);
+                var fields = try Fields.aggregate(s, self, p, null);
+                while (try fields.next(s)) |field| try field.subject.watch(s, field.pat, out, depth + 1);
+            },
+            // `decide` refuses these by name.
+            .guard, .deref, .box, .never, .err => {},
+        }
+    }
+    fn where(self: Subject) ?g.Place {
+        return switch (self.value) {
+            .copy, .move => |p| p,
+            .constant => null,
+        };
+    }
+
     fn decide(raw: Subject, s: anytype, p: hir.Pat, yes: g.Block, no: g.Block, depth: usize) anyerror!void {
         if (depth == 128) return error.GapPatternDepth;
         const i = @backingInt(p);
@@ -315,6 +369,34 @@ const Subject = struct {
         }
     }
 };
+
+/// What `same` tests, for a guard.
+fn watchConstant(s: anytype, p: g.Place, declared: ty.Ty, v: ty.Term, out: *Fakes, depth: usize) anyerror!void {
+    if (depth >= 128) return error.GapPatternDepth;
+    try out.add(s, p);
+    const k = s.ts.get(v);
+    if (k != .ct_tree) return;
+    const t = if (s.ts.tag(declared) != .alias) declared else k.ct_tree.ty;
+    const parts = s.ts.items(k.ct_tree.fields);
+    switch (s.ts.get(t)) {
+        // Nothing behind a shared reference can change.
+        .ref => {},
+        inline .array, .slice => |x| for (parts, 0..) |item, i|
+            try watchConstant(s, try s.project(p, .{ .constant_index = .{ .offset = @intCast(i), .min_len = @intCast(parts.len), .from_end = false } }), x.elem, item.term(), out, depth + 1),
+        .tuple => |x| for (s.ts.items(x.elems), parts, 0..) |elem, item, i|
+            try watchConstant(s, try s.project(p, .{ .field = .{ .index = @intCast(i), .ty = elem.term() } }), elem.term(), item.term(), out, depth + 1),
+        .adt => {
+            const first = s.facts.variants.get(.{ .t = t, .index = 0 }) orelse return error.GapConstantPatternPart;
+            const whole = first.tag == null;
+            const index: u32 = if (whole) 0 else s.ts.get(parts[0].term()).ct_int.w0;
+            const info = s.facts.variants.get(.{ .t = t, .index = index }) orelse return error.GapConstantPatternPart;
+            const down = if (whole) p else try s.project(p, .{ .downcast = index });
+            for (s.ts.items(info.elems), parts[@intFromBool(!whole)..], 0..) |elem, item, i|
+                try watchConstant(s, try s.project(down, .{ .field = .{ .index = @intCast(i), .ty = elem.term() } }), elem.term(), item.term(), out, depth + 1);
+        },
+        else => return error.GapConstantPatternPart,
+    }
+}
 
 /// Ends the temporaries of a test on both ways out.
 fn settle(s: anytype, o: hir.Origin, flag: g.Place, mark: usize, yes: g.Block, no: g.Block) anyerror!void {
@@ -676,6 +758,13 @@ pub fn match(s: anytype, e: hir.Expr, d: g.Place) anyerror!void {
     const o = s.h.expr_origins[i];
     const mark = s.active.items.len;
     const subject = try Subject.evaluate(s, m.value);
+    var fakes: Fakes = .{};
+    for (s.h.list(m.arms)) |arm| {
+        if (arm.guard == .none) continue;
+        for (s.h.list(m.arms)) |every| try subject.watch(s, every.pat, &fakes, 0);
+        try fakes.take(s, o);
+        break;
+    }
     const join = try s.block();
     for (s.h.list(m.arms)) |arm| {
         const enter = try s.block();
@@ -699,6 +788,7 @@ pub fn match(s: anytype, e: hir.Expr, d: g.Place) anyerror!void {
             s.finish(.{ .goto = next }, go);
             s.start(success);
             try s.end(before, go);
+            try fakes.release(s, .match_guard, go);
             s.binding = .take;
             try subject.bind(s, arm.pat, .{ .tested = true }, 0);
             s.binding = .all;

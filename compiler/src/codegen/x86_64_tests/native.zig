@@ -136,9 +136,9 @@ test "x86 native module covers every SSA opcode and rebases address patches" {
     try expect(std.mem.allEqual(u8, c.asBytes()[thread.word_idx..][0..x_module.thread_site], 0x90));
     const ext = c.extern_patches.items[0];
     try expect(try global.global() == 24 and ext.sym_id == sym);
-    for ([_]u32{ global.word_idx, ext.word_idx }) |at| {
+    for ([_]u32{ global.word_idx, ext.word_idx }, [_][]const u8{ "\x48\x8d\x05\x00\x00\x00\x00", "\x48\x8b\x05\x00\x00\x00\x00" }) |at, site| {
         try expect(at >= c.fn_byte_offsets.items[id] + 3);
-        try std.testing.expectEqualSlices(u8, "\x48\x8d\x05\x00\x00\x00\x00", c.asBytes()[at - 3 ..][0..7]);
+        try std.testing.expectEqualSlices(u8, site, c.asBytes()[at - 3 ..][0..7]);
     }
 }
 

@@ -57,7 +57,7 @@ fn samePanics(expected: S, actual: S) bool {
 /// The caller supplies a built-in source. An empty worker command skips the
 /// JIT and compares only the linked executable. No path from a package is allowed here.
 /// `panic` is what the image does.
-pub fn compare(a: A, io: Io, source: S, worker_argv: []const S, image: *const @import("../../codegen/aarch64.zig").CompiledModule, entry: u32, panic: Panic) !void {
+pub fn compare(a: A, io: Io, source: S, worker_argv: []const S, image: *const Image, entry: u32, panic: Panic) !void {
     var arena = std.heap.ArenaAllocator.init(a);
     defer arena.deinit();
     const tmp = arena.allocator();
@@ -71,7 +71,7 @@ pub fn compare(a: A, io: Io, source: S, worker_argv: []const S, image: *const @i
     const oracle = try Runner.fixture(tmp, io, &.{exe});
     if (worker_argv.len != 0) try match(oracle, try Runner.fixture(tmp, io, worker_argv));
     const linked = try std.fs.path.join(tmp, &.{ dir, "linked" });
-    try @import("../../codegen/macho.zig").writeExecutableFile(tmp, io, linked, image, entry, "fixture");
+    try image.write(tmp, io, linked, entry, "fixture");
     const ours = try Runner.fixture(tmp, io, &.{linked});
     match(oracle, ours) catch |err| {
         std.log.err("{t}: rustc's {f}, ours {f}\n--- rustc's stdout, stderr\n{s}\n{s}\n--- ours\n{s}\n{s}", .{ err, oracle.term, ours.term, oracle.stdout, oracle.stderr, ours.stdout, ours.stderr });
@@ -133,7 +133,9 @@ const dep = @import("../../codegen/dep_fn_cache.zig");
 const summary = @import("../../codegen/fn_summary.zig");
 const artifact = @import("../../store/artifact_cache.zig");
 const arm = @import("../../codegen/aarch64/module.zig");
-const Image = @import("../../codegen/aarch64/types.zig").CompiledModule;
+const types = @import("../../codegen/aarch64/types.zig");
+const executable = @import("../../codegen/executable.zig");
+const Image = executable.Image;
 
 // Build.consider hashes the physical signature and every SSA column. Include
 // the remaining function metadata in the shard key. Bucket by code shape so
@@ -148,15 +150,25 @@ fn shard(f: *const ssa.Function) summary.FnValId {
     return key;
 }
 
-pub fn compile(a: A, io: std.Io, home: []const u8, module: *const ssa.Module, hits: *usize) !Image {
-    const compiler = summary.depKey(try artifact.compilerId(io), "rust.mono.aarch64-macos.native.v1", @splat(0), "", 0);
+/// `hits` counts functions that an earlier build left in the store. Only arm64 has one.
+pub fn compile(a: A, io: std.Io, home: []const u8, target: executable.Target, module: *const ssa.Module, hits: *usize) !Image {
+    return switch (target) {
+        .aarch64_macos => .{ .aarch64_macos = try leaves(a, io, home, .native, target.features(), module, hits) },
+        .aarch64_linux => .{ .aarch64_linux = try leaves(a, io, home, .linux, target.features(), module, hits) },
+        .x86_64_linux => .{ .x86_64_linux = try @import("../../codegen/x86_64.zig").compileModule(a, module, .native) },
+    };
+}
+
+fn leaves(a: A, io: std.Io, home: []const u8, mode: types.CodegenMode, cpu: types.CpuFeatures, module: *const ssa.Module, hits: *usize) !types.CompiledModule {
+    const compiler = summary.depKey(try artifact.compilerId(io), "rust.mono.aarch64.v1", @splat(0), "", 0);
     var arena = std.heap.ArenaAllocator.init(a);
     defer arena.deinit();
     const scratch = arena.allocator();
     var cache: dep.Build = .{
         .store = .{ .io = io, .dir = try dep.openDir(io, home) },
         .compiler = compiler,
-        .cpu = .native(),
+        .mode = mode,
+        .cpu = cpu,
         .arena = scratch,
         .tier = 0,
     };
@@ -213,9 +225,9 @@ test "rust.mono native leaves survive renaming and reordering but invalidate on 
         if (case.first) _ = try m.addFunction(a, f);
         _ = try m.addFunction(a, try caller.finish());
         if (!case.first) _ = try m.addFunction(a, f);
-        const expected = try arm.compileModule(a, &m, .native, .native());
+        const expected = try arm.compileModule(a, &m, .native, executable.Target.aarch64_macos.features());
         var hits: usize = 0;
-        const actual = try compile(a, t.io, home, &m, &hits);
+        const actual = (try compile(a, t.io, home, .aarch64_macos, &m, &hits)).aarch64_macos;
         try t.expectEqual(case.hits, hits);
         try t.expectEqualStrings(case.name, m.functions.items[id].name);
         try t.expectEqualSlices(u32, expected.words.items, actual.words.items);
