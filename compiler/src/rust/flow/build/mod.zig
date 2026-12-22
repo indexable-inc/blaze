@@ -304,28 +304,38 @@ const Builder = struct {
         switch (s.h.pats[i]) {
             .wild => {},
             .bind => |b| {
-                if (b.sub != .none) return error.GapNestedBinding;
-                const at = @backingInt(b.local);
-                if (s.map[at] != null) return error.DuplicateBinding;
-                const info = s.h.locals[at];
-                const l = try s.local(s.t.local_ty[at], b.mode.is_mut, info.name, info.origin);
-                s.map[at] = l;
-                try s.live(l, o);
-                if (s.annotations.patterns.get(p)) |index| if (s.env != null) return error.GapRegionAnnotation else try s.emit(.{ .ascribe = .{ .place = .of(l), .annotation = index, .variance = .covariant } }, o);
-                if (v) |value| switch (s.t.pat_mode[i]) {
-                    .move => try s.assign(.of(l), .{ .use = value }, o),
-                    .ref => |mut| {
-                        const src = switch (value) {
-                            .copy, .move => |src| src,
-                            .constant => return error.GapRefTemporary,
-                        };
-                        s.region += 1;
-                        try s.assign(.of(l), .{ .ref = .{ .kind = if (mut == .mut) .mutable else .shared, .region = @fromBackingInt(s.region), .place = src } }, o);
-                    },
-                };
+                if (b.sub != .none) return pattern.destructure(s, p, v, o);
+                try s.declare(p, o);
+                if (v) |value| try s.initialize(p, value, o);
             },
-            .tuple, .ref, .tuple_struct, .struct_, .slice, .path => try pattern.destructure(s, p, v orelse return error.GapUninitializedTuple, o),
-            .rest, .never, .value, .range, .deref, .box, .or_, .guard, .err => return error.GapDestructuringBinding,
+            .tuple, .ref, .tuple_struct, .struct_, .slice, .path, .or_ => try pattern.destructure(s, p, v, o),
+            .rest, .never, .value, .range, .deref, .box, .guard, .err => return error.GapDestructuringBinding,
+        }
+    }
+    /// Starts the storage of a binding.
+    pub fn declare(s: *Builder, p: hir.Pat, o: O) !void {
+        const b = s.h.pats[@backingInt(p)].bind;
+        const at = @backingInt(b.local);
+        if (s.map[at] != null) return error.DuplicateBinding;
+        const info = s.h.locals[at];
+        const l = try s.local(s.t.local_ty[at], b.mode.is_mut, info.name, info.origin);
+        s.map[at] = l;
+        try s.live(l, o);
+        if (s.annotations.patterns.get(p)) |index| if (s.env != null) return error.GapRegionAnnotation else try s.emit(.{ .ascribe = .{ .place = .of(l), .annotation = index, .variance = .covariant } }, o);
+    }
+    pub fn initialize(s: *Builder, p: hir.Pat, value: g.Operand, o: O) !void {
+        const i = @backingInt(p);
+        const l = s.map[@backingInt(s.h.pats[i].bind.local)] orelse return error.UnboundLocal;
+        switch (s.t.pat_mode[i]) {
+            .move => try s.assign(.of(l), .{ .use = value }, o),
+            .ref => |mut| {
+                const src = switch (value) {
+                    .copy, .move => |src| src,
+                    .constant => return error.GapRefTemporary,
+                };
+                s.region += 1;
+                try s.assign(.of(l), .{ .ref = .{ .kind = if (mut == .mut) .mutable else .shared, .region = @fromBackingInt(s.region), .place = src } }, o);
+            },
         }
     }
     pub fn copyable(s: *Builder, t: T, depth: u32) anyerror!bool {

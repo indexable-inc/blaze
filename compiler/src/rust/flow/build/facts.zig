@@ -165,6 +165,10 @@ pub const Facts = struct {
                 if (elem != .drop) break :blk elem;
                 const len = ts.get(array.len);
                 if (len == .ct_param) break :blk .drop;
+                if (ts.flags(array.len).has_unevaluated or ts.flags(array.len).has_alias) {
+                    var concrete = v;
+                    if ((try solver.normalize(&concrete)).status == .yes and concrete != v) break :blk try f.classify(solver, concrete, depth + 1) orelse return null;
+                }
                 if (len != .ct_int) return null;
                 const n = len.ct_int;
                 break :blk if (n.w0 | n.w1 | n.w2 | n.w3 == 0) .move else .drop;

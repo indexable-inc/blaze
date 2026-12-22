@@ -313,6 +313,16 @@ test "rust.code an assignment inside another value ends the old one first" {
     }) |row| try expectSource(prefix ++ row[0] ++ " fn f()->i32{let mut n=0; g(&raw mut n); n}", row[1]);
 }
 
+test "rust.code patterns with alternatives, nested bindings and slice rests run" {
+    const prefix = "#[lang=\"copy\"] trait Copy{} #[lang=\"drop\"] trait Drop{fn drop(&mut self);} enum O{A(i32),B(i32),C} ";
+    inline for (.{
+        .{ "fn g(x:O)->i32{match x{O::A(y)|O::B(y)=>y,O::C=>5}} fn f()->i32{g(O::A(100))+g(O::B(20))+g(O::C)}", 125 },
+        .{ "fn g(x:i32,y:i32)->i32{match (x,y){(1,z)|(z,1)=>z,_=>0}} fn f()->i32{g(1,40)+g(2,1)+g(3,3)}", 42 },
+        .{ "fn g(x:i32)->i32{match x{-5..=-2=>1,-1=>2,y@(3|4)=>y*10,_=>0}} fn f()->i32{g(-5)+g(-1)+g(4)+g(-6)}", 43 },
+        .{ "fn g(x:&[i32])->i32{match x{[a,m@..,b]=>*a+*b+g(m),[a]=>*a*100,[]=>0}} fn f()->i32{g(&[1,2,3,4,5])}", 312 },
+    }) |row| try expectSource(prefix ++ row[0], row[1]);
+}
+
 pub fn throughTemporary(a: std.mem.Allocator, ts: ty.Types, native_caller: *g.Body, item: ty.Ty, sig: ty.Sig) !void {
     const origin = native_caller.locals[0].origin;
     const ptr = try ts.make(.{ .fn_ptr = .{ .regions = 0, .sig = sig } });
