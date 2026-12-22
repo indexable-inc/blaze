@@ -62,6 +62,12 @@ pub fn join(c: anytype, e: E, a: T, b: T) !T {
     const y = c.ts.get(c.table.shallow(b));
     if (x == .ref and y == .ref and c.ts.tag(x.ref.ty) == .array and c.ts.tag(y.ref.ty) == .array and !try eq(&c.table, x.ref.ty, y.ref.ty))
         return c.fault(e, .mismatched_types, b, a);
+    if (x == .ptr and y == .ptr and x.ptr.mutability != y.ptr.mutability and try eq(&c.table, x.ptr.ty, y.ptr.ty))
+        return if (x.ptr.mutability == .not) a else b;
+    if (x == .ptr and y == .ref and (x.ptr.mutability == .not or y.ref.mutability == .mut) and try eq(&c.table, x.ptr.ty, y.ref.ty))
+        return a;
+    if (x == .ref and y == .ptr and (y.ptr.mutability == .not or x.ref.mutability == .mut) and try eq(&c.table, x.ref.ty, y.ptr.ty))
+        return b;
     const both_callable = (x == .closure or x == .fn_ptr or x == .fn_def) and (y == .closure or y == .fn_ptr or y == .fn_def);
     const left = if (both_callable) try reifyClosure(c, a) else a;
     const right = if (both_callable) try reifyClosure(c, b) else b;
