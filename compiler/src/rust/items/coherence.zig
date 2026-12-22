@@ -299,7 +299,8 @@ fn denied(q: anytype, solver: anytype, d: Def, goal: ty.Term, given: []const ty.
         const vars = try specialize.fresh(q, id, table);
         var aliases: std.ArrayList(types.relate.Deferred) = .empty;
         defer aliases.deinit(table.a);
-        const head = try types.relate.generalize(table, try types.fold.eraseFree(solver.ts, try types.fold.subst(solver.ts, header.args, vars)), &aliases, .refuse);
+        // Its lifetimes stay: `&'static T` says nothing about `&T`.
+        const head = try types.relate.generalize(table, try types.fold.subst(solver.ts, header.args, vars), &aliases, .refuse);
         if (aliases.items.len != 0 or !try types.relate.eq(table, head, g.is_trait.args)) continue;
         bounds: for (try q.predicates(id)) |bound| {
             const one = try table.resolve(try types.fold.subst(solver.ts, bound, vars));

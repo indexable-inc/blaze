@@ -830,6 +830,7 @@ test "rust.items impls are apart only when a condition fails" {
         .{ denies ++ "impl !T for [u8]{} impl T for [u16]{} impl<X:T+?Z> G for X{} impl<X> G for [X]{}", "E0119" },
         .{ denies ++ "impl<X:Er> G for X{} impl<'a> G for &'a str{}", null },
         .{ denies ++ "impl<X:Er> G for X{} impl G for u8{}", "IntercrateOverlap" },
+        .{ denies ++ "impl<X> !T for &'static X{} impl<X:T> G for X{} impl<X> G for &X{}", "IntercrateOverlap" },
         .{ "use dep::*; trait G{} impl<X:Er> G for X{} impl<'a> G for &'a str{}", "IntercrateOverlap" },
         // What that impl asks of X holds wherever the two would meet, unless neither of them asks it.
         .{ denies ++ "impl<X:Se+?Z> G for X{} impl<X> G for [X]{}", null },
