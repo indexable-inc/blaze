@@ -271,3 +271,29 @@ test "rust.code a written cast adjusts its operand once" {
     }) |row| rows.check(@import("../programs.zig").expectSource(items ++ row, 37));
     try rows.end();
 }
+
+test "rust.code a whole and copies of its parts are bound together" {
+    var rows: @import("../programs.zig").Rows = .{};
+    const items = "#[lang=\"copy\"] trait Copy {} #[lang=\"panic_bounds_check\"] fn bounds(i:usize,n:usize)->!{loop{}} #[lang=\"drop\"] trait Drop{fn drop(&mut self);} #[lang=\"drop_glue\"] unsafe fn glue<T:?Sized>(_:&mut T){} impl<T:?Sized> Copy for *mut T{} " ++
+        "struct C([i32;3]); struct D(*mut i32,i32); impl Drop for D{fn drop(&mut self){unsafe{*self.0=*self.0*10+self.1;}}} enum O{A(D,i32),B} ";
+    inline for (.{
+        "fn f()->i32{let x@C([_,a,b])=C([1,2,4]); let C([p,q,r])=x; p+q*a+b*r+q*b+r*2}",
+        "fn whole(x@C([a,_,b]):C)->i32{let C([p,q,r])=x; a*10+b+p+q+r} fn f()->i32{whole(C([2,3,6]))}",
+        // The part was copied before the reference changed it.
+        "fn f()->i32{let mut v=C([3,4,5]); let ref mut x@C([a,..])=v; x.0=[34,0,0]; a+v.0[0]}",
+        // The guard sees both, and the value ends once.
+        "fn go(l:*mut i32,o:O)->i32{match o{w@O::A(_,n) if n>7=>{let k=w; n},O::A(_,n)=>n*2,O::B=>0}} fn f()->i32{let mut n=0; let a=go(&mut n,O::A(D(&mut n,2),8)); let b=go(&mut n,O::A(D(&mut n,1),4)); a+b+n}",
+    }) |row| rows.check(@import("../programs.zig").expectSource(items ++ row, 37));
+    try rows.end();
+}
+
+test "rust.code a float literal beyond its type is infinity" {
+    var rows: @import("../programs.zig").Rows = .{};
+    const items = "#[lang=\"neg\"] trait Neg{type Output; fn neg(self)->Self::Output;} fn is(b:bool)->i32{if b{37}else{0}} ";
+    inline for (.{
+        "fn f()->i32{let m=1e+16; let x:f16=65504.0; is(x<m)}",
+        "fn f()->i32{let m=1e39_f32; let x:f32=3.4e38; is(x<m && m==m+x)}",
+        "fn f()->i32{let m=1e400_f64; let x:f64=1.7e308; is(x<m && m==m+x)}",
+    }) |row| rows.check(@import("../programs.zig").expectSource(items ++ row, 37));
+    try rows.end();
+}

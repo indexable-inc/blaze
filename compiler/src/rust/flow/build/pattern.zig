@@ -85,20 +85,27 @@ const Subject = struct {
                 const value = if (self.value == .move and s.t.pat_mode[i] == .move) try s.read(self.t, self.value.move) else self.value;
                 const moved = value == .move and s.t.pat_mode[i] == .move;
                 const l = s.h.pats[i].bind.local;
+                const inner = if (nested(s, p)) |sub| if (binds(s, sub)) sub else null else null;
+                if (inner) |sub| {
+                    // What takes the value, or may change it, leaves only copies of its parts.
+                    const alone = moved or switch (s.t.pat_mode[i]) {
+                        .move => false,
+                        .ref => |mut| mut == .mut,
+                    };
+                    if (!try looks(s, sub, !alone, 0) or (moved and s.facts.linear.holds(self.t))) return error.GapNestedBinding;
+                }
+                const looking = s.binding == .look and moved;
                 switch (s.binding) {
-                    .all => {},
-                    .look => if (moved) return look(s, l, self.t, value.move, s.h.pat_origins[i]),
+                    .all, .look => {},
                     .take => if (moved) {
                         _ = s.looks.remove(l);
                     } else return,
                 }
-                if (!mode.declared) try s.declare(p, s.h.pat_origins[i]);
+                if (!looking and !mode.declared) try s.declare(p, s.h.pat_origins[i]);
+                // The parts are copied before the whole can move. A guard has their copies already.
+                if (inner) |sub| if (s.binding != .take) try self.bind(s, sub, mode, depth + 1);
+                if (looking) return look(s, l, self.t, value.move, s.h.pat_origins[i]);
                 try s.initialize(p, value, s.h.pat_origins[i]);
-                const sub = nested(s, p) orelse return;
-                if (!binds(s, sub)) return;
-                // Bindings on both sides may only look at the value.
-                if (moved or !try looks(s, p, 0)) return error.GapNestedBinding;
-                try self.bind(s, sub, mode, depth + 1);
             },
             .ref => |r| try (try self.through(s, s.t.pat_ty[@backingInt(r.pat)])).bind(s, r.pat, mode, depth + 1),
             .wild => {},
@@ -689,16 +696,16 @@ fn look(s: anytype, l: hir.Local, t: ty.Ty, from: g.Place, o: hir.Origin) !void 
     try s.looks.put(s.a, l, try s.project(r, .deref));
 }
 
-/// Every binding copies or borrows shared.
-fn looks(s: anytype, p: hir.Pat, depth: usize) anyerror!bool {
+/// Every binding copies, or borrows shared where `refs` allows it.
+fn looks(s: anytype, p: hir.Pat, refs: bool, depth: usize) anyerror!bool {
     if (depth >= 128) return error.GapPatternDepth;
     const at = @backingInt(p);
     if (s.h.pats[at] == .bind) switch (s.t.pat_mode[at]) {
         .move => if (!try s.copyable(s.t.local_ty[@backingInt(s.h.pats[at].bind.local)], 0)) return false,
-        .ref => |mut| if (mut == .mut) return false,
+        .ref => |mut| if (!refs or mut == .mut) return false,
     };
     var i: usize = 0;
-    while (part(s, p, i)) |child| : (i += 1) if (!try looks(s, child, depth + 1)) return false;
+    while (part(s, p, i)) |child| : (i += 1) if (!try looks(s, child, refs, depth + 1)) return false;
     return true;
 }
 
