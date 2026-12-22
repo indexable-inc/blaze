@@ -106,6 +106,8 @@ pub const Result = struct {
     /// The root uses a name that is not there, and no missing output explains it.
     misses: bool = false,
     class: ledger.Class = .ours,
+    /// Some crate of the plan, or the root, has no output of its build script.
+    starved: bool = false,
     /// The root's features that turn on what a dependency with a compile error needs.
     requests: []const S = &.{},
     docs_retry: bool = false,
@@ -288,13 +290,10 @@ const Lane = struct {
         const defaults: graph.Options = .{ .use_lock = !l.unlocked and !own, .target = l.target };
         r.show_sites = l.part == null and (l.stage == .items or l.stage == .names);
         try l.attempt(pkg, r, defaults);
-        const stopped = r.compile_error or r.requests.len != 0;
-        if (!stopped and !r.misses) return;
-        const a = l.scratch.allocator();
-        const docs = try documented(a, cache, pkg.base, pkg.root, try cache.readPublished(pkg.root), defaults);
-        if (docs == null and r.requests.len == 0) return;
-        var opts = docs orelse defaults;
-        opts.features = try std.mem.concat(a, S, &.{ opts.features, r.requests });
+        const stopped = r.compile_error or r.requests.len != 0 and !r.starved;
+        if (!stopped and !r.misses and !r.starved) return;
+        const starved = r.starved;
+        const opts = try otherwise(l.scratch.allocator(), cache, pkg.root, r.requests, defaults) orelse return;
         var retry: Result = .{ .docs_retry = true, .slot = r.slot, .show_sites = r.show_sites };
         const inputs = r.inputs;
         r.docs_retry = stopped;
@@ -305,9 +304,9 @@ const Lane = struct {
             r.class = .tried_features;
             return;
         };
-        retry.class = if (retry.name_faults == 0) .other_features else .tried_features;
+        retry.class = if (retry.name_faults != 0 or retry.starved) .tried_features else if (starved) .script_features else .other_features;
         // Only features differ between the two. A name that both lack is not a matter of features.
-        if (!stopped and retry.class != .other_features) {
+        if (!stopped and retry.class == .tried_features) {
             r.class = retry.class;
             return;
         }
@@ -316,23 +315,22 @@ const Lane = struct {
         r.* = retry;
     }
 
-    fn requests(l: *Lane, pkg: Package, plan: *const Plan, roots: []const usize, defaults: graph.Options) ![]const S {
+    fn requests(l: *Lane, plan: *const Plan, roots: []const usize, defaults: graph.Options) ![]const S {
         const a = l.scratch.allocator();
-        var found: std.StringArrayHashMapUnmanaged(void) = .empty;
+        var stops: std.ArrayList(Stop) = .empty;
         for (plan.built, 0..) |built, i| {
             const c = built orelse continue;
+            if (plan.missingOutput(i)) {
+                try stops.append(a, .{ .unit = i, .script = true });
+                continue;
+            }
             if (std.mem.findScalar(usize, roots, i) != null) continue;
             for (c.faults()) |f| {
                 if (f.code == .compile_error) break;
             } else continue;
-            const stopped = plan.units[i].package;
-            const docs = try documented(a, &l.cache.?, pkg.base, stopped.dir, stopped, defaults) orelse continue;
-            var search: Requests = .{ .a = a, .units = plan.units, .stopped = i, .wanted = docs.features };
-            for (roots) |root| for (plan.units[root].package.features) |feature| {
-                if (try search.reaches(root, feature.name)) try found.put(a, feature.name, {});
-            };
+            try stops.append(a, .{ .unit = i, .script = false });
         }
-        return found.keys();
+        return featuresFor(a, &l.cache.?, plan.units, roots, stops.items, defaults);
     }
 
     fn measure(lane: *Lane, pkg: Package, result: *Result) void {
@@ -393,7 +391,8 @@ const Lane = struct {
             r.total += c.total;
             try r.report(keep, c, lacks[i], i);
         }
-        if (!r.docs_retry) r.requests = try l.requests(pkg, &p.plan, p.roots, opts);
+        for (p.plan.built, 0..) |built, i| r.starved = r.starved or built != null and p.plan.missingOutput(i);
+        if (!r.docs_retry) r.requests = try l.requests(&p.plan, p.roots, opts);
         r.name_faults = r.counts.count();
         r.roots = roots;
         if (l.stage == .names) return;
@@ -405,9 +404,47 @@ const Lane = struct {
     }
 };
 
+/// A crate that does not build with its defaults. `script`: because its build script gave no output.
+pub const Stop = struct { unit: usize, script: bool };
+
+/// By these names a crate builds the library that it binds from its own sources, and asks the system for none.
+const from_source = [_]S{ "vendored", "bundled" };
+
+/// The features of the roots that turn on what a stopped crate needs: those with which docs.rs builds it, or its
+/// library built from source.
+pub fn featuresFor(a: A, cache: *graph.Cache, units: []const graph.Unit, roots: []const usize, stops: []const Stop, defaults: graph.Options) ![]const S {
+    var found: std.StringArrayHashMapUnmanaged(void) = .empty;
+    for (stops) |stop| {
+        const package = units[stop.unit].package;
+        var wanted: std.ArrayList(S) = .empty;
+        // The root's own are in `otherwise`.
+        if (std.mem.findScalar(usize, roots, stop.unit) == null) {
+            if (try documented(a, cache, package.dir, package, defaults)) |docs| try wanted.appendSlice(a, docs.features);
+        }
+        if (stop.script) for (from_source) |name| {
+            for (package.features) |f| if (std.mem.eql(u8, f.name, name)) try wanted.append(a, name);
+        };
+        if (wanted.items.len == 0) continue;
+        var search: Requests = .{ .a = a, .units = units, .stopped = stop.unit, .wanted = wanted.items };
+        for (roots) |root| for (units[root].package.features) |feature| {
+            if (try search.reaches(root, feature.name)) try found.put(a, feature.name, {});
+        };
+    }
+    return found.keys();
+}
+
+/// The second plan of a root that does not build with its defaults: as docs.rs builds it, and with `requests`.
+pub fn otherwise(a: A, cache: *graph.Cache, root: S, requests: []const S, defaults: graph.Options) !?graph.Options {
+    const docs = try documented(a, cache, root, try cache.readPublished(root), defaults);
+    if (docs == null and requests.len == 0) return null;
+    var opts = docs orelse defaults;
+    opts.features = try std.mem.concat(a, S, &.{ opts.features, requests });
+    return opts;
+}
+
 /// How docs.rs builds the package in `dir`, when not with its defaults.
-pub fn documented(a: A, cache: *graph.Cache, base: S, dir: S, published: @import("../rust/package/model.zig").Package, defaults: graph.Options) !?graph.Options {
-    const reader: files.Reader = .{ .io = cache.io, .roots = &.{ base, cache.src_dir } };
+pub fn documented(a: A, cache: *graph.Cache, dir: S, published: @import("../rust/package/model.zig").Package, defaults: graph.Options) !?graph.Options {
+    const reader: files.Reader = .{ .io = cache.io, .roots = &.{ dir, cache.src_dir } };
     const file = try reader.canonical(a, try path.join(a, &.{ dir, "Cargo.toml" }));
     const doc = try Io.Dir.cwd().readFileAlloc(cache.io, file, a, .limited(16 << 20));
     return @import("graph.zig").docsOptions(a, doc, published, defaults);
@@ -866,6 +903,40 @@ test "rust.builtin compile errors of a root and of its dependencies request one 
     try t.expect(std.mem.indexOf(u8, out.written(), "fifth-1.0.0 (docs.rs): resolved") != null);
     try t.expect(std.mem.indexOf(u8, out.written(), "sixth-1.0.0") != null and std.mem.indexOf(u8, out.written(), "sixth-1.0.0 (docs.rs)") == null);
     try t.expect(std.mem.indexOf(u8, out.written(), "  1 compile_error: blocked") != null);
+}
+
+test "rust.session a crate whose script needs a system library asks its root for the one built from source" {
+    const t = std.testing;
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    for ([_][2]S{ .{ "z-sys", "[features]\nvendored=[]\nextra=[]\n[package.metadata.docs.rs]\nfeatures=['extra']\n" }, .{ "app", "[features]\nstatic=['z-sys/vendored']\nshow=['z-sys/extra']\nother=[]\n[dependencies]\nz-sys='1'\n" } }) |crate| {
+        const dir = try std.fmt.allocPrint(a, "src/{s}-1.0.0", .{crate[0]});
+        try tmp.dir.createDirPath(t.io, try path.join(a, &.{ dir, "src" }));
+        try tmp.dir.writeFile(t.io, .{ .sub_path = try path.join(a, &.{ dir, "Cargo.toml" }), .data = try std.fmt.allocPrint(a, "[package]\nname='{s}'\nversion='1.0.0'\n[workspace]\n{s}", .{ crate[0], crate[1] }) });
+        try tmp.dir.writeFile(t.io, .{ .sub_path = try path.join(a, &.{ dir, "src", "lib.rs" }), .data = "" });
+    }
+    try tmp.dir.createDirPath(t.io, "index");
+    try tmp.dir.writeFile(t.io, .{ .sub_path = "index/z-sys", .data = "{\"name\":\"z-sys\",\"vers\":\"1.0.0\",\"deps\":[],\"features\":{\"vendored\":[],\"extra\":[]},\"yanked\":false}\n" });
+    const base = try tmp.dir.realPathFileAlloc(t.io, ".", a);
+    var cache: graph.Cache = .{ .a = a, .io = t.io, .src_dir = try path.join(a, &.{ base, "src" }), .index_dir = try path.join(a, &.{ base, "index" }) };
+    const root = try path.join(a, &.{ base, "src", "app-1.0.0" });
+    const defaults: graph.Options = .{ .use_lock = false };
+    const units = try graph.plan(a, &cache, root, defaults);
+    try t.expectEqual(2, units.len);
+    for ([_]bool{ true, false }, [_][]const S{ &.{ "static", "show" }, &.{"show"} }) |script, want| {
+        const found = try featuresFor(a, &cache, units, &.{1}, &.{.{ .unit = 0, .script = script }}, defaults);
+        try t.expectEqual(want.len, found.len);
+        for (want) |name| {
+            for (found) |f| {
+                if (std.mem.eql(u8, f, name)) break;
+            } else return error.MissingFeature;
+        }
+    }
+    // The crate itself is a root too.
+    try t.expectEqualDeep(@as([]const S, &.{"vendored"}), try featuresFor(a, &cache, units, &.{0}, &.{.{ .unit = 0, .script = true }}, defaults));
 }
 
 test "rust.session directory and explicit workspace select the same dependency closure" {
