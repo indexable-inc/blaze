@@ -13,6 +13,7 @@ const T = rust.ty.Term;
 const fold = rust.types.fold;
 const Body = rust.graph.Body;
 const calls = rust.code.calls;
+pub const cache = @import("cache.zig");
 pub const runner = @import("runner.zig");
 pub const fixture = @embedFile("entry.rs");
 pub const reduced = @embedFile("reduced.rs");
@@ -369,6 +370,7 @@ pub fn single(a: A, src: S, workers: ?*work.WorkPool, out: *Product) !void {
 }
 
 test "rust.mono reachable function items share dense ids and ignore dead bodies" {
+    _ = cache;
     _ = runner;
     _ = @import("score_test.zig");
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);

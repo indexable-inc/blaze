@@ -34,7 +34,7 @@ pub fn worker(a: A, file: S) !u8 {
     return @truncate(@as(u32, @bitCast(entry())));
 }
 
-pub fn native(a: A, io: Io, args: []const S, w: *Io.Writer) !u8 {
+pub fn native(a: A, io: Io, args: []const S, w: *Io.Writer, home: S) !u8 {
     if (!supported) return error.GapNativeTarget;
     if (args.len != 3 or !std.mem.eql(u8, args[1], "-o")) return error.ExpectedSourceAndOutput;
     const src = try Io.Dir.cwd().readFileAlloc(io, args[0], a, .limited(64 << 20));
@@ -46,12 +46,14 @@ pub fn native(a: A, io: Io, args: []const S, w: *Io.Writer) !u8 {
         try w.print("{s}\n", .{out.fault orelse @errorName(err)});
         return 1;
     };
-    var image = try arm.compileModule(a, &out.module, .native);
+    var hits: usize = 0;
+    var image = try mono.cache.compile(a, io, home, &out.module, &hits);
     defer image.deinit(a);
     var stats: Stats = .{};
     stats.add(out, start);
     try @import("../codegen/macho.zig").writeExecutableFile(a, io, args[2], &image, 0, "entry");
     try stats.print(w);
+    try w.print("{d} reused native leaves\n", .{hits});
     return 0;
 }
 
