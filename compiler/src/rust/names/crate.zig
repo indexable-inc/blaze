@@ -39,11 +39,13 @@ pub const Proc = struct {
 };
 pub const Printed = struct {
     dir: Str,
+    /// Empty leaves the path below `dir`.
     as: Str,
 
     pub fn file(p: Printed, a: A, path: Str) !Str {
         const below = paths.below(p.dir, path) orelse return path;
         const rest = try paths.slashed(a, below);
+        if (p.as.len == 0) return rest;
         defer a.free(rest);
         return std.mem.concat(a, u8, &.{ p.as, "/", rest });
     }
@@ -133,7 +135,7 @@ pub const Crate = struct {
     frames: List(Frame) = .empty,
     sites: List(Snapshot) = .empty,
     history: Map(Key, List(Change)) = .empty,
-    contexts: List(Def) = .empty,
+    contexts: List(ids.Mark) = .empty,
     /// Valid only while the crate is being built.
     macros: proc_mod.State = .{},
 
@@ -146,6 +148,10 @@ pub const Crate = struct {
     /// Has no definition. It stands for a number that a session does not use.
     pub fn empty(a: A, symbols: *Symbols) !Crate {
         return .{ .a = a, .scratch = undefined, .work = a, .files = undefined, .options = .{ .symbols = symbols, .file = "", .name = "", .id = @fromBackingInt(0), .read = unread, .edition = .rust2015 }, .symbols = symbols, .table = undefined };
+    }
+    /// The crate's own module. An empty crate has none.
+    pub fn rootModule(c: *const Crate) ?Def {
+        return if (c.rows.len == 0) null else c.table.root;
     }
     fn unread(_: A, _: Str) anyerror!Str {
         return error.NoSource;
@@ -293,26 +299,41 @@ pub const Crate = struct {
     pub fn diagnosticItems(c: *const Crate) []const Item {
         return c.diagnostics.items;
     }
-    /// Where a person finds `place`. What a macro made lies at its outermost call.
-    pub fn find(c: *const Crate, place: Place, first: ?u32) !?Spot {
-        var p = place;
-        var explicit = first;
+    /// Where a person wrote a token. An argument of a macro is at its own place, and what a macro
+    /// adds is at its call, which another macro can have added in turn.
+    pub fn whence(c: *const Crate, buffer: ids.Buffer, token: u32) error{ InvalidOffset, ExpansionTraceDepth }!ids.Span {
+        var at: ids.Span = .{ .buffer = buffer, .token = token };
         for (0..256) |_| {
-            const i = @backingInt(p.buffer);
-            if (i >= c.sources().len) return null;
-            const src = &c.sources()[i];
-            if (src.from == .call) {
-                explicit = null;
-                p = src.from.call;
-                continue;
+            if (@backingInt(at.buffer) >= c.sources().len) return error.InvalidOffset;
+            const src = &c.sources()[@backingInt(at.buffer)];
+            if (src.from != .call or c.builtins.files.contains(at.buffer)) return at;
+            if (src.tokens.origin) |origins| {
+                if (at.token >= origins.len) return error.InvalidOffset;
+                const o = origins[at.token];
+                if (o.context == .root and o.span.buffer != at.buffer) {
+                    at = o.span;
+                    continue;
+                }
             }
-            const starts = src.tokens.starts orelse return null;
-            const bytes = c.data.items[i].src;
-            const token = explicit orelse if (p.node != .none) @backingInt(src.tree.token(p.node)) else return null;
-            if (token >= starts.len or starts[token] >= bytes.len) return null;
-            return .{ .file = src.from.file, .bytes = bytes, .offset = starts[token], .len = c.view(p.buffer).word(token).len, .expanded = p.buffer != place.buffer };
+            const site = src.from.call;
+            at = .{ .buffer = site.buffer, .token = @backingInt(c.ast(site.buffer).token(site.node)) };
         }
         return error.ExpansionTraceDepth;
+    }
+
+    /// Where a person finds `place`, or its token `first`.
+    pub fn find(c: *const Crate, place: Place, first: ?u32) !?Spot {
+        const token = first orelse if (place.node != .none) @backingInt(c.ast(place.buffer).token(place.node)) else return null;
+        const at = c.whence(place.buffer, token) catch |err| return if (err == error.InvalidOffset) null else err;
+        const src = &c.sources()[@backingInt(at.buffer)];
+        if (src.from == .call) return null;
+        const starts = src.tokens.starts orelse return null;
+        const bytes = c.data.items[@backingInt(at.buffer)].src;
+        if (at.token >= starts.len or starts[at.token] >= bytes.len) return null;
+        // An argument is where the person wrote it, whatever macro it went through.
+        const o = c.view(place.buffer).origin(token);
+        const added = place.buffer != at.buffer and (o.context != .root or o.span.buffer == place.buffer);
+        return .{ .file = src.from.file, .bytes = bytes, .offset = starts[at.token], .len = c.view(at.buffer).word(at.token).len, .expanded = added };
     }
     pub fn faults(c: *const Crate) []const defs.Fault {
         return c.issues.items;
@@ -320,8 +341,19 @@ pub const Crate = struct {
     pub fn proc(c: *const Crate, p: Place) ?Tokens {
         return (c.provided.get(p) orelse return null).tokens;
     }
+    /// Whether `#[cfg]` keeps the node. A macro called as an element is gone when what it gives is.
     pub fn active(c: *const Crate, p: Place) bool {
-        return !c.inactive.contains(p);
+        var at = p;
+        while (true) {
+            if (c.inactive.contains(at)) return false;
+            if (at.node == .none) return true;
+            const written = c.ast(at.buffer);
+            switch (written.tag(at.node)) {
+                .expr_macro => at = c.output(at) orelse return true,
+                .expr_attrs => at.node = written.as(.expr_attrs, at.node).value,
+                else => return true,
+            }
+        }
     }
     pub fn output(c: *const Crate, p: Place) ?Place {
         return c.outputs.get(p);
@@ -413,7 +445,7 @@ pub const Crate = struct {
         if (ctx == .root or @backingInt(ctx) > c.contexts.items.len or scope_id == c.table.root) return name;
         const outer = c.row(scope_id);
         if (outer.kind != .module or outer.name != .empty) return name;
-        if (@import("collect.zig").transparency(c, c.contexts.items[@backingInt(ctx) - 1]) != .@"opaque") return name;
+        if (@import("collect.zig").transparency(c, c.contexts.items[@backingInt(ctx) - 1].macro) != .@"opaque") return name;
         if (c.wrote(scope_id) == ctx) return name;
         var buf: [256]u8 = undefined;
         const word = c.text(name);
@@ -438,7 +470,7 @@ pub const Crate = struct {
         if (c.direct.get(.{ .buffer = p.buffer, .token = @backingInt(tok) })) |target| return .{ .res = .{ .def = target } };
         const ctx = v.tokens.context(@backingInt(tok));
         if (ctx != .root and @backingInt(ctx) <= c.contexts.items.len) {
-            const d = c.contexts.items[@backingInt(ctx) - 1];
+            const d = c.contexts.items[@backingInt(ctx) - 1].macro;
             const h = c.home(d);
             if (@import("collect.zig").transparency(c, d) == .@"opaque") {
                 // What this expansion wrote into the blocks around precedes its definition site.
@@ -459,7 +491,7 @@ pub const Crate = struct {
             }
         }
         if (ctx != .root and @backingInt(ctx) <= c.contexts.items.len and v.tokens.tags[@backingInt(tok)] == .kw_crate) {
-            const root = c.home(c.contexts.items[@backingInt(ctx) - 1]).table.root;
+            const root = c.home(c.contexts.items[@backingInt(ctx) - 1].macro).table.root;
             if (seg.len == 1) return .{ .res = .{ .def = root } };
             if (c.table.fromRoot(scope_id, root, ns, seg)) |r| return r;
             try c.fault(p, .unresolved_path, c.text(seg[1]));
@@ -500,7 +532,7 @@ pub const Crate = struct {
         var parsed = if (kind == .file or kind == .items or kind == .impl_items or kind == .trait_items or kind == .foreign_items) try parser.parseFull(a, &tokens.tokens) else try parser.parse(a, &tokens.tokens, kind, 0);
         // Fragment parsing leaves nested functions as outlines. Complete their
         // bodies in the same tree so every place keeps its buffer and index.
-        if (kind == .stmts or kind == .whole_expr or kind == .whole_ty or kind == .whole_pat) {
+        if (kind == .stmts or kind == .whole_expr or kind == .called_expr or kind == .whole_ty or kind == .whole_pat) {
             for (0..parsed.tree.rows.len) |i| {
                 const n: tree.Index = @fromBackingInt(@as(u32, @intCast(i)));
                 if (parsed.tree.tag(n) != .lazy_body) continue;
@@ -838,4 +870,7 @@ test "rust.names a printed path replaces only the directory it stands for" {
         defer if (got.ptr != @as(Str, case[0]).ptr) t.allocator.free(got);
         try t.expectEqualStrings(case[1], got);
     }
+    const own = try (Printed{ .dir = "/a/app", .as = "" }).file(t.allocator, "/a/app/src/main.rs");
+    defer t.allocator.free(own);
+    try t.expectEqualStrings("src/main.rs", own);
 }

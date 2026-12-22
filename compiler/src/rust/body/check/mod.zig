@@ -155,7 +155,7 @@ pub fn Context(comptime Q: type) type {
         defaults: std.ArrayList(T) = .empty,
         diverging: std.ArrayList(T) = .empty,
         /// Operand and target types of pointer casts that inference has not closed.
-        casts: std.ArrayList([2]T) = .empty,
+        casts: std.ArrayList(struct { T, T, h.Origin }) = .empty,
         /// Casts such as `f as _`, whose kind waits for a type that a later use gives.
         late_casts: std.ArrayList(struct { value: E, source: T, target: T }) = .empty,
         loops: std.ArrayList(struct { label: E, ty: T, used: bool = false }) = .empty,
@@ -241,10 +241,13 @@ pub fn Context(comptime Q: type) type {
                     else => continue,
                 };
                 // `&[] as *const [u8]` unsizes, so the elements are of one type. Two pointees
-                // that differ make another kind of cast, which writeback judges.
+                // that differ make another kind of cast, `&[] as *const u8` one to an element, which writeback judges.
                 const x = c.ts.get(c.table.shallow(from));
                 const y = c.ts.get(c.table.shallow(to));
-                _ = if (x == .array and y == .slice) try types.relate.eq(&c.table, x.array.elem, y.slice.elem) else try types.relate.eq(&c.table, from, to);
+                const element = x == .array and y != .array and y != .slice and y != .infer;
+                // `&[] as *const Data` with an unsized `Data`: no array has such elements.
+                if (element and !try ops.knownThin(c, to)) return c.report(pair[2], .invalid_cast, c.table.shallow(pair[0]), c.table.shallow(pair[1]));
+                _ = if (element or y == .slice and x == .array) try types.relate.eq(&c.table, x.array.elem, if (y == .slice) y.slice.elem else to) else try types.relate.eq(&c.table, from, to);
             }
             try c.lateCasts();
             try c.writeback();
@@ -253,9 +256,14 @@ pub fn Context(comptime Q: type) type {
         /// A function's own arguments follow from the pointer that it became.
         fn lateCasts(c: *C) anyerror!void {
             for (c.late_casts.items) |x| {
+                // What the defaults settled can still name the target.
+                if (c.ts.tag(c.table.shallow(x.target)) == .infer) try calls.solve(c, false);
                 const from = c.table.shallow(x.source);
                 const to = c.table.shallow(x.target);
-                if (castCoerces(c.ts.get(from), c.ts.get(to))) _ = try ops.coerce(c, x.value, from, to);
+                const k = c.ts.get(to);
+                // Nothing coerces the operand after this, so a target named later would go unchecked.
+                if (k == .infer and k.infer.kind == .general) return c.fault(x.value, .type_annotations_needed, to, .err);
+                if (coerces(k)) _ = try castInto(c, x.value, from, to);
             }
             for (c.nested.items) |child| {
                 c.lend(child);
@@ -266,10 +274,23 @@ pub fn Context(comptime Q: type) type {
                 try child.lateCasts();
             }
         }
-        /// Whether a cast between these types is a coercion, which can still teach a variable.
-        fn castCoerces(from: ty.Kind, to: ty.Kind) bool {
-            return (to == .fn_ptr and (from == .fn_def or from == .closure or from == .fn_ptr)) or
-                (from == .adt and to == .adt and from.adt.def == to.adt.def);
+        /// Whether a cast to this type is always a coercion: `x.as_ref() as &str` says what `as_ref` gives.
+        /// Such a cast is coerced once, where it is checked or in `lateCasts`; the end judges only the others.
+        pub fn coerces(to: ty.Kind) bool {
+            return switch (to) {
+                .ref, .fn_ptr, .adt, .array, .tuple, .param => true,
+                .alias => |a| a.kind == .projection,
+                else => false,
+            };
+        }
+
+        fn castInto(c: *C, value: E, from: T, to: T) anyerror!T {
+            return ops.coerce(c, value, from, to) catch |err| {
+                if (c.failure) |*f| if (f.code == .mismatched_types) {
+                    f.code = .non_primitive_cast;
+                };
+                return err;
+            };
         }
 
         /// An inline constant shares its parent's variables. What it owes names its own
@@ -370,7 +391,7 @@ pub fn Context(comptime Q: type) type {
                 cl.yield_ty = try c.finish(cl.yield_ty);
                 cl.signature.sig = try c.finish(cl.signature.sig);
                 // What inference or an annotation made different is not what the bound says.
-                const named = try c.table.resolve(cl.signature.bound);
+                const named = try valued(c, try c.table.resolve(cl.signature.bound));
                 cl.signature.bound = if (try @import("../../types/fold.zig").erase(c.ts, named) == c.ts.get(cl.signature.sig).sig.tys) named else .no_args;
                 for (@constCast(cl.captures)) |*cap| {
                     cap.ty = try c.finish(cap.ty);
@@ -381,6 +402,17 @@ pub fn Context(comptime Q: type) type {
             }
             try ops.validate(c);
             try comptime_check.contained(c);
+        }
+        /// A bound can say `&<I as Iterator>::Item`, whose value can name the binder's lifetimes.
+        fn valued(c: *C, bound: T) !T {
+            if (comptime !@hasField(@TypeOf(c.q.*), "db")) return bound;
+            if (!c.ts.flags(bound).has_alias) return bound;
+            var s = types.solve.Solver(Q).init(c.q, &c.table, c.cache, try calls.environment(c));
+            const mark = c.table.owed.items.len;
+            defer c.table.owed.shrinkRetainingCapacity(mark);
+            var out = bound;
+            const answer = s.normalize(&out) catch |err| return if (err == error.EscapingAliasBinder or err == error.UnevaluatedConstant) bound else err;
+            return if (answer.status == .yes) c.table.resolve(out) else bound;
         }
         /// Every object type in a body is one that it writes, or that an item with a check of its own names.
         fn objects(c: *C) !void {
@@ -482,16 +514,20 @@ pub fn Context(comptime Q: type) type {
             c.expr_ty[@backingInt(e)] = value;
             return value;
         }
+        /// What the parts of an expression coerce to. No value has an unsized type, so the parts take
+        /// a type of their own and the whole coerces, as in `Box::new(f()?)` for a `Box<dyn Error>`.
+        pub fn demand(c: *C, expected: ?T) !?T {
+            return if (try calls.unsized(c, expected orelse return null)) null else expected;
+        }
+        /// A branch or a tail, which without a target still knows what is hoped for.
+        pub fn part(c: *C, e: E, expected: ?T, to: ?T) anyerror!T {
+            return if (to == null and expected != null) c.hinted(e, expected) else c.expr(e, expected);
+        }
         fn infer(c: *C, e: E, expected: ?T) anyerror!T {
             const i = @backingInt(e);
             switch (c.b.exprs[i]) {
-                .yield_ => |x| {
-                    if (x == .none and c.depth >= 2) {
-                        const parent = c.b.exprs[@backingInt(c.stack[c.depth - 2])];
-                        if (parent == .match and parent.match.source == .await_) return .unit;
-                    }
-                    return @import("coroutine.zig").yieldValue(c, e, x);
-                },
+                .yield_ => |x| return @import("coroutine.zig").yieldValue(c, e, x),
+                .suspend_ => return .unit,
                 .closure => |x| return @import("closure.zig").infer(c, e, x, expected),
                 .local => |l| {
                     if (c.lambda.scope) |closure| try closure.use(c, l, e);
@@ -505,17 +541,20 @@ pub fn Context(comptime Q: type) type {
                 .call => |x| return calls.call(c, e, x, expected),
                 .method => |x| return calls.method(c, e, x, expected),
                 .cast => |x| {
-                    const source = try c.expr(x.value, null);
                     const target = try c.written(x.ty, .{ .expr = e });
+                    if (coerces(c.ts.get(try calls.known(c, target)))) {
+                        return castInto(c, x.value, try c.hinted(x.value, target), target);
+                    }
+                    const source = try c.expr(x.value, null);
                     const left = c.ts.get(c.table.shallow(source));
                     const right = c.ts.get(c.table.shallow(target));
-                    if (right == .ptr and (c.ts.flags(target).has_infer or c.ts.flags(source).has_infer)) try c.casts.append(c.a, .{ source, target });
-                    if (castCoerces(left, right)) return ops.coerce(c, x.value, source, target);
+                    if (right == .ptr and (c.ts.flags(target).has_infer or c.ts.flags(source).has_infer)) try c.casts.append(c.a, .{ source, target, c.b.expr_origins[@backingInt(e)] });
                     if (left == .infer or right == .infer) try c.late_casts.append(c.a, .{ .value = x.value, .source = source, .target = target });
                     return target;
                 },
                 .block => |x| {
-                    const target = if (x.labelled) expected orelse try c.fresh(.general) else expected;
+                    const sized = try c.demand(expected);
+                    const target = if (x.labelled) sized orelse try c.fresh(.general) else sized;
                     if (x.labelled) try c.loops.append(c.a, .{ .label = e, .ty = target.? });
                     defer if (x.labelled) {
                         _ = c.loops.pop();
@@ -539,7 +578,7 @@ pub fn Context(comptime Q: type) type {
                     };
                     if (x.with) |with| try scope.enter(c, e, with);
                     defer if (x.with != null) scope.leave(c);
-                    if (x.tail.unwrap()) |tail| return c.expr(tail, target);
+                    if (x.tail.unwrap()) |tail| return if (x.labelled) c.expr(tail, target) else c.part(tail, expected, target);
                     if (x.labelled) {
                         if (!diverges) try c.exitValue(e, .none, target.?);
                         if (c.loops.items[c.loops.items.len - 1].used or !diverges) return target.?;
@@ -549,13 +588,13 @@ pub fn Context(comptime Q: type) type {
                 .if_ => |x| {
                     _ = try c.expr(x.cond, .bool);
                     if (x.else_.unwrap()) |other| {
-                        if (expected) |target| {
+                        if (try c.demand(expected)) |target| {
                             _ = try c.expr(x.then, target);
                             _ = try c.expr(other, target);
                             return target;
                         }
-                        const first = try c.expr(x.then, null);
-                        const second = try c.expr(other, null);
+                        const first = try c.part(x.then, expected, null);
+                        const second = try c.part(other, expected, null);
                         var both: Join = .{ .ty = first };
                         try both.add(c, other, second);
                         _ = try ops.coerce(c, x.then, first, both.ty);
@@ -573,27 +612,28 @@ pub fn Context(comptime Q: type) type {
                 .match => |x| {
                     const v = try c.expr(x.value, null);
                     var joined: Join = .{};
+                    const target = try c.demand(expected);
                     const arms = c.b.list(x.arms);
                     var covered: @import("../unions.zig").Covered = .{};
                     for (arms) |arm| {
                         try scrutinee(c, arm.pat, x.value, v);
                         if (c.union_patterns) try covered.arm(c, arm);
                         if (arm.guard.unwrap()) |guard| _ = try c.expr(guard, .bool);
-                        const value = try c.expr(arm.body, expected);
-                        if (expected == null) try joined.add(c, arm.body, value);
+                        const value = try c.part(arm.body, expected, target);
+                        if (target == null) try joined.add(c, arm.body, value);
                     }
                     if (c.lambda.scope) |closure| {
                         const pats = try c.a.alloc(h.Pat, arms.len);
                         for (pats, arms) |*to, arm| to.* = arm.pat;
                         try closure.patterns.put(c.a, x.value, pats);
                     }
-                    if (expected == null) for (arms) |arm| {
+                    if (target == null) for (arms) |arm| {
                         _ = try ops.coerce(c, arm.body, c.expr_ty[@backingInt(arm.body)], joined.ty);
                     };
-                    return if (arms.len == 0) .never else expected orelse joined.ty;
+                    return if (arms.len == 0) .never else target orelse joined.ty;
                 },
                 .loop => |x| {
-                    try c.loops.append(c.a, .{ .label = e, .ty = expected orelse try c.fresh(.general) });
+                    try c.loops.append(c.a, .{ .label = e, .ty = try c.demand(expected) orelse try c.fresh(.general) });
                     _ = try c.expr(x.body, .unit);
                     const frame = c.loops.pop().?;
                     return if (frame.used) frame.ty else .never;
@@ -710,7 +750,7 @@ fn record(c: anytype, e: E, x: @FieldType(h.Node, "struct_"), expected: ?T) anye
         const subst = try calls.freshArgs(c, d);
         const raw = if (path.args.len != 0) try associated.explicit(c, e, d, subst, &path.args[0]) else subst;
         try associated.given(c, e, try types.fold.subst(c.ts, try c.q.typeOf(d), raw));
-        fixed = try fieldType(c, d, subst);
+        fixed = try c.table.resolve(try fieldType(c, d, subst));
         if (c.ts.tag(fixed.?) != .adt) return error.RecordAlias;
         d = c.ts.get(fixed.?).adt.def;
     }
@@ -752,7 +792,8 @@ fn record(c: anytype, e: E, x: @FieldType(h.Node, "struct_"), expected: ?T) anye
         .value => |base| {
             var original = try calls.known(c, try c.hinted(base, result));
             // `..Default::default()` says nothing about its own type.
-            if (c.ts.tag(original) == .infer and try types.relate.eq(&c.table, original, result)) original = c.table.shallow(result);
+            // `..BitPtr::DANGLING` has parameters that only the result decides.
+            if (c.ts.flags(try c.table.resolve(original)).has_infer and try types.relate.eq(&c.table, original, result)) original = c.table.shallow(result);
             const k = c.ts.get(original);
             if (k != .adt or k.adt.def != d) return c.fault(base, .mismatched_types, original, result);
             for (fs, seen) |f, explicit| {

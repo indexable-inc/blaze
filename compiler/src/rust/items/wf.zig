@@ -114,7 +114,7 @@ fn Checker(comptime Q: type) type {
                 } })));
                 from = c.q.parent(from) orelse break;
                 switch (c.q.kind(from)) {
-                    .trait, .fn_, .assoc_fn => {},
+                    .trait, .fn_, .assoc_fn, .opaque_type => {},
                     .impl => if ((try c.q.impl(from)).trait) |tr| {
                         c.within = from;
                         c.header = try c.ts.make(.{ .is_trait = .{ .regions = 0, .trait = tr.def, .args = try fold.eraseFree(c.ts, tr.args), .polarity = .positive, .constness = .not } });
@@ -128,6 +128,16 @@ fn Checker(comptime Q: type) type {
 
         fn fields(c: *Self) !void {
             const adt = try c.q.adt(c.owner);
+            if (adt.kind == .enum_ and adt.repr.int == null) {
+                // Declared values are read from a tag, and without a named type for it there may be none.
+                var valued = false;
+                var plain = true;
+                for (adt.variants) |variant| {
+                    valued = valued or variant.discriminant == .explicit;
+                    plain = plain and variant.shape == .unit;
+                }
+                if (valued and !plain) return c.q.fail(c.owner, "E0732");
+            }
             for (adt.variants) |variant| for (variant.fields, 0..) |f, i| {
                 c.at = f;
                 const t = try fold.eraseFree(c.ts, try c.q.typeOf(f));
@@ -262,7 +272,8 @@ fn Checker(comptime Q: type) type {
             switch (c.ts.get(erased)) {
                 inline .is_trait, .is_projection => |x, tag| {
                     const items = c.ts.items(x.args);
-                    for (items) |arg| try c.type_(arg.term());
+                    // rustc takes `fn f() -> impl P<N<u8>>` where `N<u8>` breaks a bound of `N`.
+                    if (c.q.kind(c.owner) != .opaque_type) for (items) |arg| try c.type_(arg.term());
                     const tr = if (tag == .is_trait) x.trait else c.q.parent(x.def) orelse return error.MissingProjectionParent;
                     if (tag == .is_trait) if (c.q.kind(tr) == .trait_alias) return;
                     const args = try query.front(c.q, c.ts, tr, x.args);

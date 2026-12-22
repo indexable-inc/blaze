@@ -257,7 +257,7 @@ pub fn command(a: Allocator, io: Io, args: []const []const u8, w: *Io.Writer) !u
         if (roots.items.len > 1) return error.ExpectedOneCorpus;
         const graph = @import("graph.zig");
         if (roots.items.len == 0) try roots.append(a, try @import("../project/files.zig").corpus(a));
-        try graph.complete(a, io, roots.items[0], opts.unlocked, w);
+        try graph.complete(a, io, roots.items[0], w);
         opts.rung = .graph;
     }
     if (roots.items.len == 0) return error.MissingCorpus;

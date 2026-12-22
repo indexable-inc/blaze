@@ -135,11 +135,14 @@ const Builder = struct {
             if (s.q.kind(item) != .assoc_fn or try sizedOnly(s, item)) continue;
             const sig = try s.q.signature(item);
             if (!sig.has_self or sig.is_async) return error.NonDispatchableMethod;
+            var args = tr.args;
+            // A lifetime that a where clause names is a parameter, and one table serves every lifetime.
             for ((try s.q.generics(item)).own) |param| {
                 if (param.sort != .region) return error.GenericObjectMethod;
+                args = try join(s.table.a, s.ts, s.ts.items(args), &.{.of(.region, .re_erased)});
             }
             try methods.append(b.a, @intCast(b.methods.items.len));
-            try b.methods.append(b.a, .{ .def = item, .args = tr.args });
+            try b.methods.append(b.a, .{ .def = item, .args = args });
         }
         const id: u32 = @intCast(b.shapes.items.len);
         try b.shapes.append(b.a, .{ .trait = tr, .methods = methods.items, .supers = supers.items });

@@ -6,6 +6,7 @@
 const std = @import("std");
 const ledger = @import("ledger.zig");
 const Rung = @import("mod.zig").Rung;
+const unexplained = @import("keys.zig").unexplained;
 const Io = std.Io;
 const A = std.mem.Allocator;
 const S = []const u8;
@@ -18,10 +19,11 @@ const Crate = struct { name: S, open: Set, done: bool = false };
 /// and that function's own cause is not a row of this crate. A row that waits for a row here says nothing new.
 const Blame = struct { rung: Rung, reason: S, waits: bool };
 fn blame(row: ledger.Row) ?Blame {
-    if (row.mark != .blocked) return .{ .rung = row.rung, .reason = row.reason, .waits = false };
-    if (std.mem.startsWith(u8, row.reason, "gap: ")) return .{ .rung = row.rung, .reason = row.reason["gap: ".len..], .waits = false };
     const prefix = "blocked by ";
-    if (!std.mem.startsWith(u8, row.reason, prefix)) return null;
+    const waits = std.mem.startsWith(u8, row.reason, prefix);
+    if (row.mark != .blocked and !waits) return .{ .rung = row.rung, .reason = row.reason, .waits = false };
+    if (std.mem.startsWith(u8, row.reason, "gap: ")) return .{ .rung = row.rung, .reason = row.reason["gap: ".len..], .waits = false };
+    if (!waits) return null;
     const rest = row.reason[prefix.len..];
     const colon = std.mem.indexOf(u8, rest, ": ") orelse return null;
     return .{ .rung = std.meta.stringToEnum(Rung, rest[0..colon]) orelse return null, .reason = rest[colon + 2 ..], .waits = true };
@@ -42,7 +44,8 @@ fn functions(a: A, w: *Io.Writer, roots: *const ledger.Roots, steps: usize) !voi
         var others = false;
         for (root.rows.bad.items) |row| {
             const b = blame(row) orelse continue;
-            if (!b.waits) {
+            // Its path is the item that waits, not the one it waits for.
+            if (!b.waits or row.rung == .items or row.rung == .bodies or row.rung == .flow) {
                 others = true;
                 continue;
             }
@@ -91,12 +94,20 @@ pub fn print(a: A, w: *Io.Writer, table: *const ledger.Table, steps: usize) !voi
     var crates: std.ArrayList(Crate) = .empty;
     var whole: usize = 0;
     var silent: usize = 0;
+    var lost: usize = 0;
     for (roots.keys(), roots.values()) |name, *root| {
         var open: Set = try .initEmpty(a, causes.count());
         for (root.rows.bad.items) |row| {
             const b = blame(row) orelse continue;
             open.set(causes.getIndex(try std.fmt.allocPrint(a, "{t} {s}", .{ b.rung, b.reason })).?);
         }
+        for (root.rows.bad.items) |row| if (std.mem.eql(u8, row.reason, unexplained)) {
+            lost += 1;
+            try w.print("LOST CAUSE {s}: {t} {s} uses an item that was refused, and the row does not say why", .{ name, row.rung, row.path });
+            try row.place(w);
+            try w.writeByte('\n');
+            break;
+        };
         if (open.count() != 0) {
             try crates.append(a, .{ .name = name, .open = open });
         } else if (root.clean(last)) {
@@ -107,6 +118,7 @@ pub fn print(a: A, w: *Io.Writer, table: *const ledger.Table, steps: usize) !voi
         }
     }
     try w.print("{d} of {d} crates are whole up to {t}. {d} causes stop {d}, {d} have no cause. A fix can show a hidden cause: counts are upper bounds.\n", .{ whole, roots.count(), last, causes.count(), crates.items.len, silent });
+    if (lost != 0) try w.print("{d} crates have a row whose cause is lost, so their causes can be too few.\n", .{lost});
     if (skipped != 0) try w.print("{d} more crates were not scored this time and are not counted: they were whole when last scored.\n", .{skipped});
     try functions(a, w, roots, steps);
     var fixed: usize = 0;
@@ -173,6 +185,7 @@ test "rust.session plan takes the causes that finish the most crates" {
     // This one waits for a function of the library, which has x.
     var root: ledger.Root = .{ .dir = "/x" };
     try root.rows.bad.append(a, .{ .key = 3, .rung = .code, .mark = .blocked, .path = "core::g", .reason = "blocked by flow: x" });
+    try root.rows.bad.append(a, .{ .key = 4, .rung = .bodies, .mark = .blocked, .path = "f", .reason = unexplained });
     try table.getPtr(.corpus).put(a, "waiter", root);
     try table.getPtr(.corpus).put(a, "skipped", .{ .dir = "/x", .age = 2 });
     var out = Io.Writer.Allocating.init(a);
@@ -184,6 +197,8 @@ test "rust.session plan takes the causes that finish the most crates" {
         "1 of 8 crates are whole up to code. 6 causes stop 6, 1 have no cause.",
         "1. 1 fixes -> +3 crates, 4 whole after 1 fixes: a b waiter\n",
         "1 functions and crates are waited for:\n    1 crates, 1 of them only for this: flow: x",
+        "LOST CAUSE waiter: bodies f",
+        "1 crates have a row whose cause is lost",
         "wrong flow y (stops 3)",
         "7 whole after 6 fixes",
     }) |text| try t.expect(std.mem.indexOf(u8, out.written(), text) != null);

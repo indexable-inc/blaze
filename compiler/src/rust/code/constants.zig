@@ -232,7 +232,7 @@ pub const Pool = struct {
     pub fn reach(pool: *Pool, ts: ty.Types, k: g.Constant) !void {
         const value = try find(pool, k) orelse return;
         switch (ts.tag(k.ty)) {
-            .adt, .closure, .tuple, .array => try pool.place(value.image, false),
+            .adt, .closure, .coroutine, .tuple, .array => try pool.place(value.image, false),
             else => for (pool.image(value.image).pointers) |p| if (pool.image(p.target).home == null) try pool.place(p.target, false),
         }
     }
@@ -453,7 +453,7 @@ pub const Loaded = struct {
             try state.sources.put(frame.a, p.id, id);
             return p;
         }
-        try frame.charge(it.bytes.len / 8);
+        try frame.charge(it.bytes.len);
         if (it.missing != null) {
             const p = try frame.mem.pending(frame.a, it.bytes.len, it.alignment);
             try state.images.put(frame.a, id, p);

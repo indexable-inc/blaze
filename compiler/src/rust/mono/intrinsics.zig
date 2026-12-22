@@ -194,6 +194,7 @@ const rules = std.StaticStringMap(Rule).initComptime(.{
     .{ "atomic_fence", Rule{ .atomic = .fence } },
     .{ "atomic_singlethreadfence", Rule{ .atomic = .compiler_fence } },
     .{ "three_way_compare", .three_way },
+    .{ "breakpoint", Rule{ .barrier = .breakpoint } },
     .{ "compare_bytes", Rule{ .symbol = "memcmp" } },
     .{ "arith_offset", Rule{ .binary = .offset } },
     .{ "simd_add", Rule{ .vector = .{ .binary = .add } } },
@@ -259,18 +260,24 @@ const rules = std.StaticStringMap(Rule).initComptime(.{
 /// Operations of one processor, which its vendor's headers and the library declare under these link names.
 const barriers = std.StaticStringMap(Rule).initComptime(rows: {
     const Barrier = @import("../../ir/ssa/mod.zig").Barrier;
-    var out: [Barrier.rows.len]struct { []const u8, Rule } = undefined;
-    for (Barrier.rows, &out) |row, *o| o.* = .{ row.link, .{ .barrier = row.kind } };
+    var out: []const struct { []const u8, Rule } = &.{};
+    for (Barrier.rows) |row| if (row.link) |link| {
+        out = out ++ .{.{ link, Rule{ .barrier = row.kind } }};
+    };
     break :rows out;
 });
+
+/// These join and split vectors whose size only the processor knows.
+const scalable = std.StaticStringMap(void).initComptime(.{ .{"sve_tuple_create2"}, .{"sve_tuple_create3"}, .{"sve_tuple_create4"}, .{"sve_tuple_get"}, .{"sve_tuple_set"} });
 
 /// Null means an ordinary function, including an intrinsic whose library body is its definition.
 pub fn find(q: anytype, d: Def) !?Rule {
     if (q.kind(d) == .fn_) if (q.parent(d)) |owner| if (q.kind(owner) == .foreign_mod and std.mem.eql(u8, q.text(q.types.get((try q.signature(d)).sig).sig.abi), "llvm-intrinsic"))
-        return barriers.get(try @import("dispatch.zig").linkName(q.types.allocator(), q, d)) orelse .vendor;
+        return barriers.get(try @import("dispatch.zig").linkName(q, d)) orelse .vendor;
     if (q.kind(d) != .fn_ or !@import("../items/data.zig").hasAttribute(q, d, "rustc_intrinsic")) return null;
     if (rules.get(q.text(q.name(d)))) |rule| return rule;
     if (q.node(d) == .item_fn and q.node(d).item_fn.body != .none) return null;
+    if (scalable.has(q.text(q.name(d)))) return error.GapScalableVector;
     return error.GapIntrinsic;
 }
 
@@ -675,7 +682,7 @@ pub const Rewrite = struct {
 
     fn fact(r: *Rewrite, queue: anytype, kind: @FieldType(Rule, "fact"), t: T, dest: T) !g.Rvalue {
         if (kind == .drops) {
-            var table = types.infer.Table.init(r.a, r.ts);
+            var table = types.infer.Table.codegen(r.a, r.ts);
             defer table.deinit();
             var solver = types.solve.Solver(@TypeOf(queue.q)).init(queue.q, &table, &queue.solve_cache, T.no_args);
             return number(r.ts, dest, @intFromBool(try types.select.needsDrop(&solver, t)));

@@ -512,6 +512,9 @@ fn arguments(c: anytype, e: Expr, args: hir.Range(Expr), sig: T, receiver: bool,
     const inputs = all[@intFromBool(receiver) .. all.len - 1 - hidden];
     if (if (s.flags.variadic) args.len < inputs.len else args.len != inputs.len)
         return c.fault(e, if (s.flags.variadic) .variadic_argument_count else .argument_count, .err, .err);
+    // `Pin::set(value: P::Target)`: an argument can need the type that the projection has already.
+    if (c.ts.flags(sig).has_alias) for (inputs, c.ts.items(c.ts.get(sig).sig.tys)[@intFromBool(receiver)..][0..inputs.len]) |x, declared|
+        if (c.ts.tag(declared.term()) == .alias and c.ts.tag(c.table.shallow(x.term())) == .infer) break try solve(c, false);
     // The expected result only suggests argument types: the result itself
     // can still coerce, as `Box::new(f)` does for `Box<dyn Fn()>`.
     const hints = try c.a.alloc(T, inputs.len);
@@ -588,7 +591,8 @@ fn passArgument(c: anytype, a: Expr, param: T, hint: T) !void {
     _ = try c.expr(a, c.table.shallow(param));
 }
 
-fn unsized(c: anytype, t: T) !bool {
+/// Such a type is only a hint for a value: `Box::new(if b { f } else { g })` for a `Box<dyn Fn()>`.
+pub fn unsized(c: anytype, t: T) !bool {
     var v = c.table.shallow(t);
     for (0..64) |_| switch (c.ts.get(v)) {
         .prim => |p| return p == .str,
@@ -715,7 +719,8 @@ fn callable(c: anytype, e: Expr, x: @FieldType(hir.Node, "call"), callee: T, exp
         try solve(c, false);
         break;
     };
-    const all = try solver.concat(c.ts, elems, &.{.of(.ty, out)});
+    // The object's signature names lifetimes, as a function pointer's does. Flow judges those.
+    const all = try fold.erase(c.ts, try c.table.resolve(try solver.concat(c.ts, elems, &.{.of(.ty, out)})));
     const sig = try c.ts.make(.{ .sig = .{ .tys = all, .flags = .{}, .abi = .empty } });
     return try arguments(c, e, x.args, sig, false, 0, expected);
 }

@@ -24,7 +24,6 @@ const Use = struct {
 pub const State = struct {
     closures: std.ArrayList(t.Closure) = .empty,
     index: IdMap(ids.Def, usize) = .empty,
-    coroutines: IdMap(ids.Def, @import("../../types/query.zig").Coroutine.Kind) = .empty,
     scope: ?*Scope = null,
     mentioned: IdMap(ids.Def, void) = .empty,
     copy_status: IdMap(ids.Def, enum { active, yes, no }) = .empty,
@@ -167,7 +166,20 @@ fn capture(c: anytype, s: *Scope, x: *const h.Closure, out: *t.Closure) anyerror
             continue;
         }
         const last = s.chain.items[use.start];
-        for (0..if (s.derefs.get(last)) |d| d.n else 0) |_| {
+        var borrow = s.borrows.get(last);
+        var follows: usize = if (s.derefs.get(last)) |d| d.n else 0;
+        // A cast from a reference to a pointer lends what the reference points at.
+        if (follows == 0 and borrow == null and c.ts.tag(base) == .ref) if (use.parent) |parent| switch (c.b.exprs[@backingInt(parent)]) {
+            .cast => |as| switch (c.ts.get(c.table.shallow(c.expr_ty[@backingInt(parent)]))) {
+                .ptr => |to| if (as.value == last) {
+                    follows = 1;
+                    borrow = to.mutability;
+                },
+                else => {},
+            },
+            else => {},
+        };
+        for (0..follows) |_| {
             // A pointer is followed, not borrowed, and no place behind it is captured.
             if (c.ts.tag(base) == .ptr) indirect = true;
             if (c.ts.tag(base) != .ref) break;
@@ -186,7 +198,6 @@ fn capture(c: anytype, s: *Scope, x: *const h.Closure, out: *t.Closure) anyerror
                 continue;
             }
         }
-        var borrow = s.borrows.get(last);
         if (use.parent) |parent| switch (c.b.exprs[@backingInt(parent)]) {
             inline .assign, .assign_op => |op| if (op.lhs == last) {
                 borrow = .mut;
@@ -209,15 +220,13 @@ fn capture(c: anytype, s: *Scope, x: *const h.Closure, out: *t.Closure) anyerror
     out.captures = try places.emit(c, s.outer);
 }
 
-/// `raw` keeps the lifetimes that the source names; those it leaves out are erased in both.
+/// `raw` keeps the lifetimes that the source names; those it leaves out are erased in both. The closure keeps the
+/// signature that its place expects: flow equates what is written with it, so no named lifetime meets a bound one.
 const Said = struct { value: T, raw: T };
-fn annotation(c: anytype, node: h.TyNode, on: @FieldType(t.Typed.Annotation, "on"), regions: u32) !Said {
+fn annotation(c: anytype, node: h.TyNode, on: @FieldType(t.Typed.Annotation, "on")) !Said {
     const before = c.annotations.items.len;
     const value = try c.written(node, on);
     const raw = if (c.annotations.items.len > before) c.annotations.items[before].ty else value;
-    // Elisions inherit the expected binder. Explicit regions need a
-    // higher-ranked relation before erasure can discard their identity.
-    if (regions != 0 and c.ts.flags(raw).has_region) return error.HigherRankedClosureAnnotation;
     return .{ .value = value, .raw = raw };
 }
 
@@ -258,7 +267,7 @@ pub fn infer(c: anytype, e: E, x: *const h.Closure, hint: ?T) anyerror!T {
     const raw = try c.a.alloc(ty.Arg, x.params.len + 1);
     var outside = false;
     for (x.params, 0..) |p, i| {
-        const said: ?Said = if (p.ty.unwrap()) |node| try annotation(c, node, .{ .pat = p.pat }, regions) else null;
+        const said: ?Said = if (p.ty.unwrap()) |node| try annotation(c, node, .{ .pat = p.pat }) else null;
         const v = if (said) |w| w.value else if (expected.len != 0) expected[i].term() else try c.fresh(.general);
         args[i] = .of(.ty, v);
         quantified[i] = if (said) |w| .of(.ty, try fold.eraseFree(c.ts, try elided.visit(try fold.open(c.ts, w.raw, try c.ts.list(around))))) else args[i];
@@ -271,7 +280,6 @@ pub fn infer(c: anytype, e: E, x: *const h.Closure, hint: ?T) anyerror!T {
     var result_raw: ?T = null;
     c.output = if (x.ret.unwrap()) |node| blk: {
         result_raw = try c.lowered(node);
-        if (regions != 0 and c.ts.flags(result_raw.?).has_region) return error.HigherRankedClosureAnnotation;
         break :blk c.ty_nodes[@backingInt(node)];
     } else if (expected.len != 0) expected[x.params.len].term() else try c.fresh(.general);
     const saved_frame = c.suspension;
@@ -342,7 +350,6 @@ const solve = @import("../../types/solve/root.zig");
 
 pub fn prove(c: anytype, s: anytype, pred: T) anyerror!?Result {
     if (comptime !@hasField(@TypeOf(c.*), "lambda")) return null;
-    if (try @import("coroutine.zig").prove(c, pred)) |ok| return if (ok) solve.yes else solve.no(pred);
     const quantified = switch (c.ts.get(pred)) {
         inline .is_trait, .is_projection => |p| blk: {
             // The solver decides whether a closure is const.
