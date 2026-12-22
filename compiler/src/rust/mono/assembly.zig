@@ -313,7 +313,7 @@ fn register(queue: anytype, m: *const ssa.Machine, sig: T, depth: u32) !T {
     const def = try ids.Def.init(@fromBackingInt(@intCast(queue.q.db.crates.len)), n + 1);
     const key = try queue.ts.make(.{ .fn_def = .{ .def = def, .args = T.no_args } });
     try queue.ids.put(queue.a, key, .{ .id = n, .signature = sig });
-    try queue.jobs.append(queue.a, .{ .key = key, .depth = depth + 1, .machine = m, .c = false });
+    try queue.jobs.append(queue.a, .{ .key = key, .depth = depth + 1, .machine = m });
     queue.out.chain = @max(queue.out.chain, depth + 1);
     return key;
 }

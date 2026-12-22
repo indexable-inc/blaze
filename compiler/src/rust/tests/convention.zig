@@ -247,11 +247,12 @@ fn fill(rng: std.Random, value: anytype) void {
     }
 }
 
-fn Convention(comptime target: Target, comptime s: Signature) type {
+/// `target` is what the signature names, and `system` is what the code around the call is for.
+fn Convention(comptime target: Target, comptime system: Target, comptime s: Signature) type {
     return struct {
         const cc = native.callerConvention(target);
         const F = Frame(s);
-        const Caller = *const fn (usize, *F) callconv(cc) void;
+        const Caller = *const fn (usize, *F) callconv(native.callerConvention(system)) void;
 
         fn call(p: *F, callee: usize) void {
             const run: *const @TypeOf(Callee(s, target).run) = @ptrFromInt(callee);
@@ -398,7 +399,7 @@ test "rust.code convention rows place arguments and results as their documents s
     }) |row| {
         var out: std.Io.Writer.Allocating = .init(a);
         for (std.enums.values(Target), 0..) |target, i| {
-            const plan = try abi.Plan.init(types.ts, try types.of(row[0]), true, .{ .records = &types.table, .target = target });
+            const plan = try abi.Plan.init(types.ts, try types.of(row[0]), target, .{ .records = &types.table, .target = target });
             if (i != 0) try out.writer.writeByte(' ');
             try out.writer.print("{s}{t}", .{ if (plan.indirect or plan.indirect_pair) "*" else "", plan.output });
         }
@@ -407,8 +408,10 @@ test "rust.code convention rows place arguments and results as their documents s
     }
 }
 
-fn agree(comptime target: Target, comptime s: Signature, a: A, types: *Types, built: *const Built, rng: std.Random) !bool {
+fn agree(comptime target: Target, comptime system: Target, comptime s: Signature, a: A, types: *Types, built: *const Built, rng: std.Random) !bool {
     const ts = types.ts;
+    // Zig's own x86-64 generator, which tools/fast.sh builds with, does not pass f16 as C does.
+    if (host.zig_backend == .stage2_x86_64 and (s.result == .f16 or comptime std.mem.findScalar(Kind, &s.args, .f16) != null)) return false;
     if (target == .sysv and host.zig_backend == .stage2_llvm) {
         // Zig 0.17.1 through LLVM gives two floats on the stack 16 bytes. Clang and Zig's own x86
         // backend give them 8, as the rows above do. Debug builds use LLVM on Windows, not on Linux.
@@ -424,12 +427,12 @@ fn agree(comptime target: Target, comptime s: Signature, a: A, types: *Types, bu
         for (&args, ts.items(ts.get(built.sig).sig.tys)[0 .. arity + 1]) |*arg, item| arg.* = item.term();
         if (!std.mem.eql(u8, try describe(a, ts, &types.table, .aapcs64, &args, 99), try describe(a, ts, &types.table, .apple_arm64, &args, 99))) return false;
     }
-    errdefer std.debug.print("{t} args {any} result {t}\n", .{ target, s.args, s.result });
-    const C = Convention(target, s);
+    errdefer std.debug.print("{t} on {t} args {any} result {t}\n", .{ target, system, s.args, s.result });
+    const C = Convention(target, system, s);
     const zig_callee = @intFromPtr(&Callee(s, target).run);
-    const opts: abi.Options = .{ .records = &types.table, .c_abi = .only(c_symbol), .target = target };
+    const opts: abi.Options = .{ .records = &types.table, .c_abi = .only(c_symbol, if (target == system) "C" else if (target == .sysv) "sysv64" else "win64"), .target = system };
     var exported = opts;
-    exported.export_c = true;
+    exported.export_c = target;
     var module: ssa.Module = .{};
     const caller = try module.addFunction(a, try lower.lowerWith(a, ts, &built.caller, opts));
     const callee = try module.addFunction(a, try lower.lowerWith(a, ts, &built.callee, exported));
@@ -442,7 +445,7 @@ fn agree(comptime target: Target, comptime s: Signature, a: A, types: *Types, bu
     };
     const thunk = try module.addFunction(a, forward);
     for (module.functions.items) |*f| try @import("../../ir/opt/validate.zig").validateFunc(a, f, &module);
-    var code = try native.publishAbi(a, &module, target);
+    var code = try native.publishAbi(a, &module, system);
     defer code.deinit();
     const run = try code.getFn(C.Caller, caller);
     const exported_at = @intFromPtr(try code.getFn(*const fn () callconv(.c) void, callee));
@@ -455,8 +458,6 @@ fn agree(comptime target: Target, comptime s: Signature, a: A, types: *Types, bu
 }
 
 test "rust.code convention calls, exports and thunks agree with Zig in both directions" {
-    // Zig's own x86-64 generator, which tools/fast.sh builds with, does not pass f16 as C does.
-    if (@import("builtin").zig_backend == .stage2_x86_64) return error.SkipZigTest;
     if (native.callable.len == 0) return error.SkipZigTest;
     var random = std.Random.DefaultPrng.init(0x1221);
     const rng = random.random();
@@ -468,7 +469,10 @@ test "rust.code convention calls, exports and thunks agree with Zig in both dire
         var types = try setup(a);
         defer types.ts.global.deinit();
         const built = try build(&types, s, 1);
-        inline for (native.callable) |target| ran += @intFromBool(try agree(target, s, a, &types, &built, rng));
+        inline for (native.callable) |target| inline for (native.callable) |system| {
+            // Only x86-64 code can name the convention of another system.
+            if (target == system or @import("builtin").cpu.arch == .x86_64) ran += @intFromBool(try agree(target, system, s, a, &types, &built, rng));
+        };
     }
     try t.expect(ran >= signatures.len);
 }

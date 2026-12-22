@@ -45,7 +45,7 @@ fn put(h: *Blake3, bytes: []const u8) void {
 /// capacities or struct padding. Bind only referenced module data.
 pub fn summarize(m: *const ssa.Module, f: *const ssa.Function, words: []const u32) FnSummary {
     var h = Blake3.init(.{});
-    h.update(&.{@backingInt(f.ret_type)});
+    h.update(&.{ @backingInt(f.ret_type), @backingInt(f.convention) });
     put(&h, std.mem.sliceAsBytes(f.param_types[0..f.param_count]));
     inline for (.{ .op, .ty, .lhs, .rhs, .aux }) |column|
         put(&h, std.mem.sliceAsBytes(f.insts.items(column)));
