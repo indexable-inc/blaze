@@ -49,8 +49,10 @@ pub fn score(s: *rust.session.Session, keep: A, targets: []const ?*ladder.Result
         r.query_ns = elapsed / count;
     };
     for (q.faults.items) |f| {
-        if (targets[f.def.crate]) |r| try r.count(keep, f.reason) else {
-            for (targets) |target| if (target) |r| try r.count(keep, f.reason);
+        var buffer: [512]u8 = undefined;
+        const key = std.fmt.bufPrint(&buffer, "{s} ({s}/{s})", .{ f.reason, @tagName(q.kind(f.def)), @tagName(q.node(f.def)) }) catch return error.OversizedDiagnostic;
+        if (targets[f.def.crate]) |r| try r.count(keep, key) else {
+            for (targets) |target| if (target) |r| try r.count(keep, key);
         }
     }
 }
