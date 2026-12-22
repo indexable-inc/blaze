@@ -14,8 +14,13 @@ const layout = @import("../../layout/mod.zig");
 const Facts = @import("facts.zig").Facts;
 const E = hir.Expr;
 
+/// Whether flow/check follows the lifetimes in `Body.promoted`. While it does not, a value with
+/// bounds that a lifetime could break stays a temporary, where they are checked.
+pub const followed = false;
+
 /// `traps`: an overflow check in the value still has to run where the borrow stands.
-pub const Root = struct { traps: bool = false, mutability: ty.Mutability = .not };
+/// `effects`: so do the statements of a block whose tail is the value.
+pub const Root = struct { traps: bool = false, effects: bool = false, mutability: ty.Mutability = .not };
 pub const Roots = struct {
     /// By borrowed expression: its value, adjustments included.
     whole: IdMap(E, Root) = .empty,
@@ -29,7 +34,8 @@ pub fn collect(facts: *Facts, solver: anytype, h: *const hir.Body, t: *const typ
     var w: Search(@TypeOf(solver)) = .{ .facts = facts, .solver = solver, .h = h, .t = t };
     for (t.annotations) |ann| switch (ann.on) {
         .pat => {},
-        inline .expr, .args, .owner => |e| if (solver.ts.flags(ann.ty).has_region) try w.annotated.put(a, e, {}),
+        .args, .owner => |e| if (!followed and solver.ts.flags(ann.ty).has_region) try w.annotated.put(a, e, {}),
+        .expr => |e| if (solver.ts.flags(ann.ty).has_region) try w.annotated.put(a, e, {}),
     };
     switch (solver.q.kind(h.owner)) {
         .static, .const_, .assoc_const => _ = try w.always(h.value, 0),
@@ -39,6 +45,16 @@ pub fn collect(facts: *Facts, solver: anytype, h: *const hir.Body, t: *const typ
         const e: E = @fromBackingInt(@as(u32, @intCast(i)));
         const steps = w.adjustments(e);
         if (steps.len != 0 and steps[0].kind == .borrow) try w.based(e, steps[0].kind.borrow.mutability);
+        switch (node) {
+            .match => |m| for (h.list(m.arms)) |arm| {
+                if (!try w.lends(m.value, arm.pat, false)) break;
+            } else try w.lent(m.value, h.list(m.arms)),
+            .let_ => |l| if (try w.lends(l.value, l.pat, true)) try w.based(l.value, .not),
+            .block => |b| for (h.list(b.stmts)) |st| if (st == .let) if (st.let.init.unwrap()) |v| {
+                if (try w.lends(v, st.let.pat, true)) try w.based(v, .not);
+            },
+            else => {},
+        }
         if (node != .borrow or node.borrow.raw) continue;
         const v = node.borrow.value;
         if (w.adjustments(v).len == 0 and w.projects(v)) {
@@ -46,9 +62,50 @@ pub fn collect(facts: *Facts, solver: anytype, h: *const hir.Body, t: *const typ
             continue;
         }
         w.traps = false;
+        w.effects = false;
         const fits = if (node.borrow.mutability == .mut) w.empty(v) else try w.adjusted(v, 0) and try w.inert(v, 0);
-        if (fits) try facts.promoted.whole.put(a, v, .{ .traps = w.traps, .mutability = node.borrow.mutability });
+        if (fits) try facts.promoted.whole.put(a, v, .{ .traps = w.traps, .effects = w.effects, .mutability = node.borrow.mutability });
     }
+    switch (solver.q.kind(h.owner)) {
+        .const_, .assoc_const, .anon_const => {
+            for (h.exprs) |node| if (node == .block) for (h.list(node.block.stmts)) |st| if (st == .let) {
+                const pat = h.pats[@backingInt(st.let.pat)];
+                if (pat != .bind or pat.bind.mode.is_mut or st.let.else_ != .none) continue;
+                try w.lets.put(a, pat.bind.local, st.let.init.unwrap() orelse continue);
+            };
+            facts.inert = try w.inert(h.value, 0);
+        },
+        else => {},
+    }
+}
+
+const Worker = @import("../../items/mod.zig").CrateDatabase.Worker;
+
+/// Whether the value that a constant's own body makes owes no drop and holds nothing that a shared
+/// reference can write to, for all of its arguments. The answer of `Worker.inert`.
+pub fn inertConstant(q: *Worker, d: ids.Def) @import("../../types/query.zig").Error!bool {
+    return examine(q, d) catch |err| switch (err) {
+        error.OutOfMemory, error.Cycle, error.Reported => |e| e,
+        else => q.failed(d, err),
+    };
+}
+fn examine(q: *Worker, d: ids.Def) anyerror!bool {
+    const bodies = @import("../../body/mod.zig");
+    const home = q.db.crates[d.crate];
+    var arena = std.heap.ArenaAllocator.init(q.query_scratch orelse q.a);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const h = try bodies.lower(a, home, d, home.symbols);
+    const local = try a.create(ty.Types.Local);
+    try local.init(a);
+    const ts: ty.Types = .{ .global = q.db.types.global, .local = local };
+    const saved = q.current;
+    defer q.current = saved;
+    q.current = d.owner();
+    const t = try bodies.check(a, ts, q, &h, home.options.edition);
+    if (t.faults.len != 0) return q.report(d, t.faults[0].code.state(), @tagName(t.faults[0].code));
+    var cache: @import("../../types/mod.zig").solve.Cache = .{};
+    return (try @import("facts.zig").collect(a, ts, q, &cache, &h, &t, t.expr_ty[@backingInt(h.value)])).inert;
 }
 
 fn Search(comptime S: type) type {
@@ -63,7 +120,10 @@ fn Search(comptime S: type) type {
         annotated: IdMap(E, void) = .empty,
         /// Calls that a constant or static makes whenever it is evaluated.
         certain: IdMap(E, void) = .empty,
+        /// In a constant: what each binding that never changes starts as.
+        lets: IdMap(hir.Local, E) = .empty,
         traps: bool = false,
+        effects: bool = false,
         named: bool = false,
 
         fn adjustments(w: *W, e: E) []const typed.Adjust {
@@ -101,11 +161,53 @@ fn Search(comptime S: type) type {
         fn based(w: *W, e: E, mut: ty.Mutability) !void {
             const at = try w.root(e) orelse return;
             w.traps = false;
+            w.effects = false;
             w.named = false;
             if (!(if (mut == .mut) at == e and w.hollow(at) else try w.constant(at, 0) and try w.unowned(at, 0))) return;
             // The constant forgets the lifetimes that the source names, so this stays a temporary, where they are checked.
             if (w.named) return;
-            try w.facts.promoted.base.put(w.solver.table.a, at, .{ .traps = w.traps, .mutability = mut });
+            try w.facts.promoted.base.put(w.solver.table.a, at, .{ .traps = w.traps, .effects = w.effects, .mutability = mut });
+        }
+        /// Some arm borrows from the matched value, and none asks for more than a constant can give.
+        fn lent(w: *W, e: E, arms: []const hir.Arm) !void {
+            for (arms) |arm| if (try w.lends(e, arm.pat, true)) return w.based(e, .not);
+        }
+        /// Whether the pattern can look at `e` through a shared reference: it moves nothing out and
+        /// borrows nothing to change it. With `wanted`, some binding also has to borrow.
+        fn lends(w: *W, e: E, p: hir.Pat, wanted: bool) !bool {
+            if (w.adjustments(e).len != 0) return false;
+            var found = false;
+            return try w.looks(p, &found, 0) and (found or !wanted);
+        }
+        fn looks(w: *W, p: hir.Pat, found: *bool, depth: usize) anyerror!bool {
+            if (depth >= limit) return error.GapPatternDepth;
+            const i = @backingInt(p);
+            for (w.t.pat_derefs[i]) |t| if (w.solver.ts.tag(t) != .ref) return false;
+            // What a reference refers to is no part of the value.
+            if (w.t.pat_derefs[i].len != 0) return true;
+            const next = depth + 1;
+            const list = switch (w.h.pats[i]) {
+                .wild, .rest, .never, .path, .value, .range, .ref => return true,
+                .deref, .box, .err => return false,
+                .bind => |b| {
+                    switch (w.t.pat_mode[i]) {
+                        .ref => |m| if (m == .mut) return false else {
+                            found.* = true;
+                        },
+                        .move => if (try w.facts.classify(w.solver, w.t.local_ty[@backingInt(b.local)], 0) != .copy) return false,
+                    }
+                    return w.looks(b.sub.unwrap() orelse return true, found, next);
+                },
+                .guard => |x| return w.looks(x.pat, found, next),
+                .struct_ => |x| {
+                    for (w.h.list(x.fields)) |f| if (!try w.looks(f.pat, found, next)) return false;
+                    return true;
+                },
+                .tuple_struct => |x| x.elems,
+                inline .tuple, .slice, .or_ => |x| x,
+            };
+            for (w.h.list(list)) |x| if (!try w.looks(x, found, next)) return false;
+            return true;
         }
         /// `[]` is the only value that a mutable reference can have forever.
         fn hollow(w: *W, e: E) bool {
@@ -158,6 +260,7 @@ fn Search(comptime S: type) type {
         /// Nothing about the type depends on a lifetime. The checker does not see how a promoted
         /// value is made, so a step whose bounds could fail for some lifetime stays outside.
         fn timeless(w: *W, t: ty.Ty) bool {
+            if (followed) return true;
             const ts = w.solver.ts;
             const v = switch (ts.get(t)) {
                 inline .ref, .ptr => |x| x.ty,
@@ -169,10 +272,11 @@ fn Search(comptime S: type) type {
             return !flags.has_param and !flags.has_alias and !flags.has_region and w.unnamed(v);
         }
         fn unnamed(w: *W, t: ty.Term) bool {
-            return (@import("../../body/check/closure.zig").erasedRegions(w.solver.ts, t) catch 1) == 0;
+            return followed or (@import("../../body/check/closure.zig").erasedRegions(w.solver.ts, t) catch 1) == 0;
         }
         /// The body has no lifetime that a closure in it could name.
         fn nameless(w: *W) !bool {
+            if (followed) return true;
             const q = w.solver.q;
             if (q.kind(w.h.owner) == .closure) return false;
             const generics = try q.generics(w.h.owner);
@@ -291,7 +395,10 @@ fn Search(comptime S: type) type {
                 },
                 .block => |b| blk: {
                     if (b.labelled or b.with != null) break :blk false;
-                    for (w.h.list(b.stmts)) |st| if (st != .item) break :blk false;
+                    // The value names nothing that they make, so they can run on their own.
+                    for (w.h.list(b.stmts)) |st| if (st != .item) {
+                        w.effects = true;
+                    };
                     break :blk try w.adjusted(b.tail.unwrap() orelse break :blk false, next);
                 },
                 .closure => |cl| ts.tag(w.t.expr_ty[i]) == .closure and w.t.closures[w.facts.closures.get(cl.def) orelse return error.GapClosureInfo].captures.len == 0 and try w.nameless(),
@@ -356,7 +463,10 @@ fn Search(comptime S: type) type {
         }
 
         fn inert(w: *W, e: E, depth: usize) anyerror!bool {
-            return if (w.adjustments(e).len == 0) w.unowned(e, depth) else w.plain(w.result(e));
+            const steps = w.adjustments(e);
+            // Without a value there is nothing to owe.
+            if (steps.len != 0 and steps[0].kind == .never_to_any) return true;
+            return if (steps.len == 0) w.unowned(e, depth) else w.plain(w.result(e));
         }
         /// No value of the type owes a drop or can change behind a shared reference.
         fn plain(w: *W, t: ty.Ty) !bool {
@@ -373,26 +483,50 @@ fn Search(comptime S: type) type {
             const t = w.t.expr_ty[i];
             if (try w.plain(t)) return true;
             const next = depth + 1;
+            const res = w.t.resolution[i];
             const fields: []const E = switch (w.h.exprs[i]) {
                 .array, .tuple => |r| w.h.list(r),
                 .repeat => |r| return w.inert(r.value, next),
-                .block => |b| return if (b.tail.unwrap()) |tail| w.inert(tail, next) else false,
-                .path => &.{},
-                .call => |c| w.h.list(c.args),
+                .block => |b| return if (b.labelled) false else if (b.tail.unwrap()) |tail| w.inert(tail, next) else false,
+                .if_ => |x| return try w.inert(x.then, next) and try w.inert(x.else_.unwrap() orelse return false, next),
+                .match => |m| {
+                    for (w.h.list(m.arms)) |arm| if (!try w.inert(arm.body, next)) return false;
+                    return true;
+                },
+                .const_block => |d| return w.kept(d),
+                .local => |l| return w.inert(w.lets.get(l) orelse return false, next),
+                .path => {
+                    if (res == .local) return w.inert(w.lets.get(res.local) orelse return false, next);
+                    if (res == .item and w.facts.constants.contains(res.item.def)) return w.kept(res.item.def);
+                    return w.passive(res, t);
+                },
+                inline .field, .index => |x| return w.projects(e) and w.adjustments(x.value).len == 0 and try w.unowned(x.value, next),
+                .call => |c| if (try w.passive(w.t.resolution[@backingInt(c.callee)], t)) w.h.list(c.args) else return false,
                 .struct_ => |x| {
-                    if (x.base != .none or !try w.passive(w.t.resolution[i], t)) return false;
+                    if (x.base == .rest or !try w.passive(res, t)) return false;
+                    if (x.base == .value and !(w.adjustments(x.base.value).len == 0 and try w.unowned(x.base.value, next))) return false;
                     for (w.h.list(x.fields)) |f| if (!try w.inert(f.value, next)) return false;
                     return true;
                 },
                 else => return false,
             };
-            switch (w.h.exprs[i]) {
-                .path => if (!try w.passive(w.t.resolution[i], t)) return false,
-                .call => |c| if (!try w.passive(w.t.resolution[@backingInt(c.callee)], t)) return false,
-                else => {},
-            }
             for (fields) |x| if (!try w.inert(x, next)) return false;
             return true;
+        }
+        /// The same of a constant's value. What a trait's constant is depends on the impl.
+        fn kept(w: *W, d: ids.Def) !bool {
+            const q = w.solver.q;
+            if (q.kind(d) == .assoc_const) {
+                const above = q.parent(d) orelse return false;
+                if (q.kind(above) == .trait or (try q.impl(above)).trait != null) return false;
+            }
+            // A constant that cannot be read has its own report. Its value is not known here.
+            const faults = q.faults.items.len;
+            return q.inert(d) catch |err| {
+                if (err == error.OutOfMemory) return err;
+                q.faults.shrinkRetainingCapacity(faults);
+                return false;
+            };
         }
         /// A constructor of a type that adds nothing to what its fields owe and allow.
         fn passive(w: *W, res: typed.Resolution, t: ty.Ty) !bool {
@@ -482,7 +616,7 @@ pub const Promotions = struct {
     }
 
     fn make(self: *Promotions, s: anytype, e: E, pointee: ty.Ty, t: ty.Ty, r: Root, bare: bool, o: hir.Origin) !g.Operand {
-        if (r.traps and s.overflow) {
+        if ((r.traps and s.overflow) or (r.effects and !s.forever)) {
             const checked = try s.temp(pointee, o);
             if (bare) try s.rawValue(e, checked) else try s.into(e, checked);
         }
@@ -496,11 +630,13 @@ pub const Promotions = struct {
         try made.assign(.of(.ret), .{ .ref = .{ .place = p, .region = .erased, .kind = if (r.mutability == .mut) .mutable else .shared } }, o);
         made.finish(.return_, o);
         // Its regions are erased, so nothing would check a lifetime that the source names in it.
-        for (made.operands.items) |x| if (written(x)) return error.GapRegionAnnotation;
-        for (made.blocks.items) |x| if (x.terminator == .call and written(x.terminator.call.callee)) return error.GapRegionAnnotation;
+        if (!followed) {
+            for (made.operands.items) |x| if (written(x)) return error.GapRegionAnnotation;
+            for (made.blocks.items) |x| if (x.terminator == .call and written(x.terminator.call.callee)) return error.GapRegionAnnotation;
+        }
         for (made.statements.items) |*x| switch (x.*) {
             .assign => |*v| {
-                if (names(v.value)) return error.GapRegionAnnotation;
+                if (!followed and names(v.value)) return error.GapRegionAnnotation;
                 if (v.value == .ref) v.value.ref.region = .erased;
             },
             .ascribe => return error.GapRegionAnnotation,
@@ -526,8 +662,11 @@ pub const Promotions = struct {
     }
 
     /// Every promoted body can refer to every other one of the same owner.
-    pub fn finish(self: *Promotions) ![]const *const g.Body {
-        for (self.entries.items) |body| body.promoted = self.entries.items;
+    pub fn finish(self: *Promotions, said: []const g.Written) ![]const *const g.Body {
+        for (self.entries.items) |body| {
+            body.promoted = self.entries.items;
+            body.written = said;
+        }
         for (self.entries.items) |body| try @import("../validate.zig").validate(body);
         return self.entries.items;
     }
