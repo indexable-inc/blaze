@@ -454,7 +454,7 @@ pub const Rewrite = struct {
                 // Two types that differ only in their impls would pass a downcast.
                 if (try @import("../types/witness.zig").represent(r.ts, t) != t) return error.GapWitnessObject;
                 const wide: T = .prim(.u128);
-                const n = try constant(r.ts, wide, try types.digest.of(r.a, r.ts, queue.q, t));
+                const n = try constant(r.ts, wide, try types.digest.of(r.a, queue.a, r.ts, queue.q, &queue.type_names, t));
                 break :blk try r.transmute(queue, .{ .constant = .{ .ty = wide, .value = .{ .term = n } } }, dest);
             },
             .type_name => .{ .use = try queue.string(try typeName(queue, generics[0].term()), dest) },

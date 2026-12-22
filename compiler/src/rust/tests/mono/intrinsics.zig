@@ -175,6 +175,8 @@ test "rust.code types have identities and names" {
         "id::<(u8,u16)>()!=id::<(u16,u8)>() && id::<((u8,),u8)>()!=id::<(u8,(u8,))>() && id::<dyn Shape>()!=id::<W<u8>>()",
         // A lifetime that a pointer binds is part of its type.
         "id::<for<'a> fn(&'a u8)>()!=id::<fn(&'static u8)>() && id::<for<'a,'b> fn(&'a u8,&'b u8)>()!=id::<for<'a> fn(&'a u8,&'a u8)>()",
+        // Two items with one name, in two blocks of one function.
+        "({struct L;id::<L>()})!=({struct L;id::<L>()})",
     }) |case| {
         dispatch.expectSource(try std.mem.concat(a, u8, &.{ reflective, "const K:bool=", case, "; fn f()->i32{if K&&", case, "{37} else {0}}" }), 37) catch |err| {
             std.debug.print("case {t}: {s}\n", .{ err, case });
@@ -206,6 +208,24 @@ test "rust.code types have identities and names" {
         failed += 1;
     };
     try std.testing.expectEqual(0, failed);
+}
+
+test "rust.code a type's identity does not depend on what else a build holds" {
+    const mono = @import("../../mono/mod.zig");
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var ids: [2]i32 = undefined;
+    for (&ids, [_][]const u8{ "auto trait X{} auto trait Y{}", "struct Extra; mod other{pub struct Deep;} auto trait Y{} auto trait X{} impl Shape for Extra{}" }) |*id, items| {
+        const main = " #[unsafe(no_mangle)] pub extern \"C\" fn main()->i32{struct L; id::<(W<inner::Deep>,&'static (dyn Shape+X+Y),L,Opt<u8>)>() as i32}";
+        var product: mono.Product = .{};
+        errdefer std.debug.print("{?s}: {s}\n", .{ product.fault, items });
+        try @import("../../compile.zig").single(a, try std.mem.concat(a, u8, &.{ mono.fixture[0..comptime std.mem.indexOf(u8, mono.fixture, "fn leaf").?], items, reflective, main }), null, &product);
+        var code = try @import("../../code/native_test.zig").publish(a, &product.module);
+        defer code.deinit();
+        id.* = (try code.getFn(*const fn () callconv(.c) i32, 0))();
+    }
+    try std.testing.expectEqual(ids[0], ids[1]);
 }
 
 test "rust.code refuses the filled values that rustc refuses" {
