@@ -79,6 +79,7 @@ fn capture(c: anytype, s: *Scope, x: *const h.Closure, out: *t.Closure) anyerror
         var id = try places.intern(c.a, .{ .local = use.local, .parent = null, .field = null }, base);
         var precise = c.edition == .rust2021 or c.edition == .rust2024 or c.edition == .blaze;
         var indirect = false;
+        var raw = false;
         if (use.nested) |inner| {
             // Constructing the inner closure consumes its final captures,
             // regardless of how often its body uses the same place.
@@ -112,7 +113,11 @@ fn capture(c: anytype, s: *Scope, x: *const h.Closure, out: *t.Closure) anyerror
                 }
                 base = target;
                 if (op == .unary) break;
-            } else if (op == .unary) return error.RawDerefCapture;
+            } else if (op == .unary) {
+                if (c.ts.tag(base) != .ptr) return error.TraitDerefCapture;
+                raw = true;
+                break;
+            }
             if (op == .index) precise = false;
             if (precise and op == .field) {
                 if (c.ts.tag(base) == .adt) {
@@ -122,6 +127,10 @@ fn capture(c: anytype, s: *Scope, x: *const h.Closure, out: *t.Closure) anyerror
                 if (precise) id = try places.intern(c.a, .{ .local = use.local, .parent = id, .field = c.resolution[idx].field }, value);
             }
             base = value;
+        }
+        if (raw) {
+            places.record(id, out, .shared, x.by_move);
+            continue;
         }
         const last = s.chain.items[use.start];
         var borrow = s.borrows.get(last);

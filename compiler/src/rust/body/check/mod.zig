@@ -113,6 +113,7 @@ pub fn Context(comptime Q: type) type {
         table: types.infer.Table,
         cache: *types.solve.Cache,
         env: ?T = null,
+        scope: ?std.AutoHashMapUnmanaged(ids.Def, void) = null,
         expr_ty: []T,
         pat_ty: []T,
         local_ty: []T,
@@ -297,7 +298,11 @@ pub fn Context(comptime Q: type) type {
                     return c.written(x.ty, .{ .expr = e });
                 },
                 .block => |x| {
-                    if (x.labelled) return error.LabelledBlock;
+                    const target = if (x.labelled) expected orelse try c.fresh(.general) else expected;
+                    if (x.labelled) try c.loops.append(c.a, .{ .label = e, .ty = target.? });
+                    defer if (x.labelled) {
+                        _ = c.loops.pop();
+                    };
                     var diverges = false;
                     for (c.b.list(x.stmts)) |stmt| switch (stmt) {
                         .let => |l| {
@@ -312,7 +317,11 @@ pub fn Context(comptime Q: type) type {
                         },
                         .item => return error.BlockItem,
                     };
-                    if (x.tail.unwrap()) |tail| return c.expr(tail, expected);
+                    if (x.tail.unwrap()) |tail| return c.expr(tail, target);
+                    if (x.labelled) {
+                        if (!diverges) try c.exitValue(e, .none, target.?);
+                        if (c.loops.items[c.loops.items.len - 1].used or !diverges) return target.?;
+                    }
                     return if (diverges) .never else .unit;
                 },
                 .if_ => |x| {

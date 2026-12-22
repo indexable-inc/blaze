@@ -67,7 +67,11 @@ fn safety(a: A, ts: ty.Types, q: anytype, b: *const hir.Body, t: *const typed.Ty
             },
             .path => blk: {
                 const r = t.resolution[i];
-                if (r == .item and q.kind(r.item.def) == .static) return error.StaticSafety;
+                if (r == .item and q.kind(r.item.def) == .static) {
+                    if (comptime !@hasDecl(@TypeOf(q.*), "node")) return error.StaticSafety;
+                    const x = q.node(r.item.def).item_static;
+                    break :blk x.flags.is_mut or x.flags.is_unsafe or (x.value == .none and !x.flags.is_safe);
+                }
                 break :blk false;
             },
             .asm_ => true,
@@ -83,7 +87,7 @@ fn safety(a: A, ts: ty.Types, q: anytype, b: *const hir.Body, t: *const typed.Ty
         const i = @backingInt(v.e);
         const n = b.exprs[i];
         if (hazards[i] and
-            !(v.use == .raw_address and n == .unary) and
+            !(v.use == .raw_address and (n == .unary or n == .path)) and
             !(v.use == .write and n == .field))
             return .{ .code = .needs_unsafe, .origin = b.expr_origins[i] };
         switch (n) {

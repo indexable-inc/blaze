@@ -57,7 +57,9 @@ pub fn probe(c: anytype, s: anytype, at: Expr, name: ids.Symbol, base: T, receiv
             }
         };
     }
-    const origin = c.b.expr_origins[@backingInt(at)];
+    // Method nodes have no path resolution entry. The enclosing item
+    // carries the module scope shared by its expression buffers.
+    const indexed = comptime @hasField(@TypeOf(c.*), "scope") and @hasDecl(@TypeOf(c.q.*), "traitsWithMember");
     const Source = enum { inherent, bound, scope };
     for ([_]Source{ .inherent, .bound, .scope }) |source| {
         if (source == .inherent and kind == .param) continue;
@@ -66,7 +68,7 @@ pub fn probe(c: anytype, s: anytype, at: Expr, name: ids.Symbol, base: T, receiv
         const is_trait = source != .inherent;
         const parents: []const Def = switch (source) {
             .inherent => c.q.inherentImpls(.of(c.ts, base)),
-            .scope => c.q.traitsInScope(origin.place),
+            .scope => if (indexed) c.q.traitsWithMember(name) else c.q.traitsInScope(c.b.expr_origins[@backingInt(at)].place),
             .bound => &.{},
         };
         const env: []const ty.Arg = if (source == .bound) c.ts.items(s.env) else &.{};
@@ -78,6 +80,15 @@ pub fn probe(c: anytype, s: anytype, at: Expr, name: ids.Symbol, base: T, receiv
                 if (args.len == 0 or args[0].term() != base) continue;
                 break :blk pred.is_trait.trait;
             } else parents[i];
+            if (indexed and source == .scope) {
+                if (c.scope == null) {
+                    c.scope = .empty;
+                    const traits = c.q.traitsInScope(c.q.row(c.b.owner).place);
+                    try c.scope.?.ensureTotalCapacity(c.a, @intCast(traits.len));
+                    for (traits) |tr| c.scope.?.putAssumeCapacity(tr, {});
+                }
+                if (!c.scope.?.contains(parent)) continue;
+            }
             const items = if (comptime @hasDecl(@TypeOf(c.q.*), "children")) c.q.children(parent) else if (is_trait) (try c.q.trait(parent)).items else (try c.q.impl(parent)).items;
             for (items) |item| {
                 if (c.q.name(item) != name or !isValue(c.q, item)) continue;
@@ -224,9 +235,20 @@ fn direct(c: anytype, e: Expr, def: Def, subject: ?T) !T {
     switch (c.q.kind(def)) {
         .assoc_fn, .assoc_const => {
             const parent = c.q.parent(def) orelse return error.AssociatedParent;
-            if (c.q.kind(parent) != .trait) return error.UnqualifiedImplMember;
-            try traitBound(c, e, parent, args);
-            if (subject) |t| if (!try eq(&c.table, c.ts.items(args)[0].term(), t)) return error.TraitSubject;
+            switch (c.q.kind(parent)) {
+                .trait => {
+                    try traitBound(c, e, parent, args);
+                    if (subject) |t| if (!try eq(&c.table, c.ts.items(args)[0].term(), t)) return error.TraitSubject;
+                },
+                .impl => {
+                    if (comptime !@hasDecl(@TypeOf(c.q.*), "identity")) return error.ImplIdentity;
+                    if (c.q.parent(c.b.owner) != parent) return error.UnqualifiedImplMember;
+                    const fixed = c.ts.items(try fold.erase(c.ts, try c.q.identity(parent)));
+                    if (fixed.len > c.ts.items(args).len) return error.ImplArgumentCount;
+                    for (fixed, c.ts.items(args)[0..fixed.len]) |a, b| if (!try eq(&c.table, a.term(), b.term())) return error.ImplArguments;
+                },
+                else => return error.AssociatedParent,
+            }
             try calls.bounds(c, e, parent, args);
         },
         .constructor => {
