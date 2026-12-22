@@ -403,6 +403,11 @@ test "rust.body method forwarding through fields" {
     const qualified = "mod m {pub trait A {fn f(&self)->u8;}} struct P; struct Q(P); impl m::A for P{fn f(&self)->u8{0}} ";
     const cases = [_]struct { []const u8, ?@import("../typed.zig").Code }{
         .{ "trait A{fn f(self)->usize where Self:S;} struct W<I>{it:I} impl<I:A> A for W<I>{fn f(self)->usize{self.it.f()}}", null },
+        .{ "trait A{type X;fn f(self)->Self::X;} fn g<T:A>(x:T)->T::X{x.f()}", null },
+        .{ "trait A{type X;fn f(self)->Self::X;} fn g<T:A>(x:T)->u8{x.f()}", .projection_mismatch },
+        .{ "trait A{type X;fn f(self)->Self::X;} fn g<T:A,U:A>(x:T)->U::X{x.f()}", .projection_mismatch },
+        .{ "trait A{type X;fn f(self)->Self::X;} fn g<T:A<X=u8>>(x:T)->u8{x.f()}", null },
+        .{ "trait A{type X;fn f(self)->Self::X;} fn g<T:A>(x:T){let _=x.f();}", null },
         .{ qualified ++ "impl m::A for Q {fn f(&self)->u8{self.0.f()}}", null },
         .{ qualified ++ "fn g(x:Q)->u8{x.0.f()}", .no_method },
         .{ "struct P; struct Q(P); trait A{fn f(&self);} impl A for Q{fn f(&self){self.0.f()}}", .no_method },
