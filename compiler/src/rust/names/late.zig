@@ -366,8 +366,10 @@ const Walk = struct {
                     try w.c.owners.put(w.c.a, w.at, t.rows.len, w.owner);
             },
             .expr_closure => |x| {
-                const edition = w.c.view(w.at.buffer).tokens.editionAt(@backingInt(t.token(n)));
-                if (x.flags.is_const and !@import("../edition.zig").enabled(.const_closures, edition) and !w.c.enables(known("const_closures")))
+                const token = t.token(n);
+                const old = !@import("../edition.zig").enabled(.const_closures, w.c.view(w.at.buffer).tokens.editionAt(@backingInt(token)));
+                const feature = known("const_closures");
+                if (x.flags.is_const and old and !w.c.enables(feature) and !@import("stability.zig").allowed(w.c, w.at, token, feature))
                     try w.c.fault(w.at, .feature_gate, "const_closures");
                 w.enclosing = try w.nested(n, .closure);
             },

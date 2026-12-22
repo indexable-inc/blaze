@@ -19,6 +19,7 @@ const compactAndDce = @import("dce_layout.zig").compactAndDce;
 const OptStats = @import("driver.zig").OptStats;
 const OptLevel = @import("driver.zig").OptLevel;
 const Scalar = @import("scalar.zig").Scalar;
+const DevConst = @import("scalar.zig").DevConst;
 
 // ============================================================================
 // Dominator-Scoped Acyclic E-Graph (aegraph) + GVN / Fold / Strength-Red / DCE
@@ -42,14 +43,9 @@ pub fn optimizePass(comptime level: OptLevel, allocator: Allocator, func: *Funct
 
     // Flat per-value metadata (indexed by ValueId; hoisted constants get ids >= orig_n).
     const cap_vals = orig_n + max_hoisted;
-    const canonical = try scratch.alloc(ValueId, cap_vals);
     const is_const = try l1.DenseBitset.init(scratch, cap_vals);
     const is_bool = if (release) try l1.DenseBitset.init(scratch, cap_vals) else {};
     const const_val = try scratch.alloc(u64, cap_vals);
-
-    for (0..cap_vals) |i| {
-        canonical[i] = @intCast(i);
-    }
 
     var hoisted_consts: std.ArrayListUnmanaged(Inst) = .empty;
 
@@ -97,12 +93,14 @@ pub fn optimizePass(comptime level: OptLevel, allocator: Allocator, func: *Funct
     const scalar: Scalar(release) = .{
         .func = func,
         .scratch = scratch,
-        .canonical = canonical,
+        .canonical = try Scalar(release).identity(scratch, cap_vals),
         .is_const = is_const,
         .const_val = const_val,
+        .hoisted = &hoisted_consts,
         .stats = &stats,
-        .gvn = if (release) .{ .slots = gvn_slots, .undo = &undo_slots, .is_bool = is_bool, .hoisted = &hoisted_consts, .small = &small_const_ids } else {},
+        .gvn = if (release) .{ .slots = gvn_slots, .undo = &undo_slots, .is_bool = is_bool, .small = &small_const_ids } else {},
     };
+    const canonical: []const ValueId = scalar.canonical;
     // Compute escapes before copies and derived addresses disappear.
     const empty: l1.DenseBitset = .{ .words = &.{}, .bit_len = 0 };
     const local = if (has_stack_alloc) try l1.DenseBitset.init(scratch, cap_vals) else empty;
@@ -131,8 +129,7 @@ pub fn optimizePass(comptime level: OptLevel, allocator: Allocator, func: *Funct
     }
     if (release and has_store) _ = @import("dse.zig").run(func, forwarding_local);
     const slot_has_narrow = if (has_stack_alloc) try l1.DenseBitset.init(scratch, orig_n) else empty;
-    var stores: StoreTable = .{ .allocator = scratch, .local = forwarding_local, .slot_has_narrow = slot_has_narrow, .func = func, .canonical = canonical, .is_const = is_const, .const_val = const_val };
-    var narrow_masks: [3]ValueId = @splat(NONE);
+    var stores: StoreTable = .{ .allocator = scratch, .local = forwarding_local, .slot_has_narrow = slot_has_narrow, .func = func, .canonical = scalar.canonical, .is_const = is_const, .const_val = const_val };
 
     const Scope = struct { last: u32, mark: usize };
     var scopes: std.ArrayListUnmanaged(Scope) = .empty;
@@ -146,7 +143,6 @@ pub fn optimizePass(comptime level: OptLevel, allocator: Allocator, func: *Funct
             try scopes.append(scratch, .{ .last = dom.tout[block], .mark = undo_slots.items.len });
         }
 
-        const DevConst = struct { val: u64 = 0, ty: IrType = .void, id: ValueId = NONE };
         var dev_consts: [64]DevConst = if (release) undefined else @splat(.{});
         stores.clear();
         const blk = func.blocks.items[block];
@@ -154,17 +150,7 @@ pub fn optimizePass(comptime level: OptLevel, allocator: Allocator, func: *Funct
         while (i < blk.inst_end) : (i += 1) {
             const op = ops[i];
             const ty = tys[i];
-            defer {
-                if (!release and ops[i] == .const_u64) {
-                    const c = const_val[i];
-                    const slot = @as(usize, @truncate(c ^ (c >> 17) ^ @as(u64, @backingInt(ty)) *% 0x9e3779b9)) & 63;
-                    const entry = &dev_consts[slot];
-                    if (entry.id != NONE and entry.ty == ty and entry.val == c) {
-                        canonical[i] = entry.id;
-                        stats.cse_hits += 1;
-                    } else entry.* = .{ .val = c, .ty = ty, .id = i };
-                }
-            }
+            defer if (!release and ops[i] == .const_u64) scalar.shareConst(i, ty, &dev_consts);
             switch (op) {
                 .load8, .load16, .load32, .load64, .sfi_load8, .sfi_load64, .udiv, .sdiv, .urem, .branch, .trap, .jump, .ret => try stores.flush(),
                 .atomic_load, .atomic_store, .atomic_rmw_add, .atomic_rmw_sub, .atomic_rmw_xchg, .atomic_rmw_and, .atomic_rmw_or, .atomic_rmw_xor, .atomic_cas, .atomic_fence => {
@@ -197,40 +183,8 @@ pub fn optimizePass(comptime level: OptLevel, allocator: Allocator, func: *Funct
                     const key: GvnKey = .{ .op = @backingInt(op), .ty = @backingInt(ty), .lhs = lhss[i], .rhs = rhss[i], .aux = auxs[i] };
                     _ = try scalar.intern(i, key);
                 },
-                .copy => {
-                    const src = canonical[lhss[i]];
-                    canonical[i] = src;
-                    if (is_const.get(src)) {
-                        is_const.set(i);
-                        const_val[i] = const_val[src];
-                    }
-                },
-                .phi => {
-                    const start = lhss[i];
-                    const count = rhss[i];
-                    const incs = func.phi_incomings.items[start .. start + count];
-                    var same: ValueId = NONE;
-                    var trivial = true;
-                    for (incs) |*inc| {
-                        // Only canonicalize values that are already strictly dominated/processed;
-                        // back-edge values have canonical[v] == v initially so this is always safe.
-                        inc.value = canonical[inc.value];
-                        if (inc.value == i or inc.value == same) continue;
-                        if (same == NONE) {
-                            same = inc.value;
-                        } else {
-                            trivial = false;
-                        }
-                    }
-                    if (trivial and same != NONE) {
-                        canonical[i] = same;
-                        if (is_const.get(same)) {
-                            is_const.set(i);
-                            const_val[i] = const_val[same];
-                        }
-                        stats.folded += 1;
-                    }
-                },
+                .copy => scalar.copy(i),
+                .phi => scalar.phi(i),
                 .add,
                 .sub,
                 .mul,
@@ -262,68 +216,11 @@ pub fn optimizePass(comptime level: OptLevel, allocator: Allocator, func: *Funct
                 .fcmp_le,
                 => try scalar.binary(i, op, ty),
                 .reinterpret, .float_resize, .fneg, .fsqrt, .u64_to_f64, .i64_to_f64, .f64_to_u64, .f64_to_i64 => try scalar.unary(i, op, ty),
-                .select => {
-                    const c = canonical[lhss[i]];
-                    const t = canonical[rhss[i]];
-                    const f = canonical[auxs[i]];
-                    lhss[i] = c;
-                    rhss[i] = t;
-                    auxs[i] = f;
-                    if (is_const.get(c)) {
-                        const chosen = if (const_val[c] != 0) t else f;
-                        canonical[i] = chosen;
-                        if (is_const.get(chosen)) {
-                            is_const.set(i);
-                            const_val[i] = const_val[chosen];
-                        }
-                        stats.folded += 1;
-                    } else if (t == f) {
-                        canonical[i] = t;
-                        if (is_const.get(t)) {
-                            is_const.set(i);
-                            const_val[i] = const_val[t];
-                        }
-                        stats.folded += 1;
-                    } else {
-                        if (!release) continue;
-                        if ((is_bool.get(t) or (is_const.get(t) and const_val[t] <= 1)) and
-                            (is_bool.get(f) or (is_const.get(f) and const_val[f] <= 1))) is_bool.set(i);
-                        const key: GvnKey = .{ .op = @backingInt(op), .ty = @backingInt(ty), .lhs = c, .rhs = t, .aux = f };
-                        _ = try scalar.intern(i, key);
-                    }
-                },
-                .gep => {
-                    const base = canonical[lhss[i]];
-                    const idx_v = canonical[rhss[i]];
-                    lhss[i] = base;
-                    rhss[i] = idx_v;
-                    if (is_const.get(idx_v) and const_val[idx_v] == 0) {
-                        canonical[i] = base;
-                        stats.folded += 1;
-                    } else {
-                        if (!release) continue;
-                        const key: GvnKey = .{ .op = @backingInt(op), .ty = @backingInt(ty), .lhs = base, .rhs = idx_v, .aux = auxs[i] };
-                        _ = try scalar.intern(i, key);
-                    }
-                },
-                .load8, .load16, .load32, .load64, .store8, .store16, .store32, .store64 => {
-                    const is_store = op.isStore();
-                    const offset = if (is_store) &auxs[i] else &rhss[i];
-                    var ptr = canonical[lhss[i]];
-                    var hops: usize = 0;
-                    while (hops < 4 and ptr < orig_n and ops[ptr] == .gep) : (hops += 1) {
-                        const g_idx = rhss[ptr];
-                        if (!is_const.get(g_idx)) break;
-                        // Widen before scaling so negative index bit patterns and
-                        // oversized displacements cannot wrap into a u32 offset.
-                        const new_off = @as(u128, const_val[g_idx]) * auxs[ptr] + offset.*;
-                        if (new_off > std.math.maxInt(u32)) break;
-                        ptr = canonical[lhss[ptr]];
-                        offset.* = @intCast(new_off);
-                        stats.folded += 1;
-                    }
-                    lhss[i] = ptr;
-                    if (is_store) rhss[i] = canonical[rhss[i]];
+                inline .select, .gep => |o| try scalar.ternary(i, o, ty),
+                .load8, .load16, .load32, .load64 => scalar.address(i, &rhss[i]),
+                .store8, .store16, .store32, .store64 => {
+                    scalar.address(i, &auxs[i]);
+                    rhss[i] = canonical[rhss[i]];
                 },
                 .atomic_load, .sfi_load8, .sfi_load64, .branch => {
                     lhss[i] = canonical[lhss[i]];
@@ -356,60 +253,13 @@ pub fn optimizePass(comptime level: OptLevel, allocator: Allocator, func: *Funct
             if (op.isStore()) {
                 try stores.store(i, width);
             } else if (width != 0 and ptr < orig_n and ops[ptr] == .stack_alloc and @as(u64, rhss[i]) + width <= lhss[ptr]) {
-                if (stores.get(ptr, rhss[i], width)) |v| {
-                    const mask: u64 = if (width == 1) 0xff else if (width == 2) 0xffff else 0xffffffff;
-                    if (width == 8 or (is_const.get(v) and const_val[v] <= mask)) {
-                        canonical[i] = v;
-                        if (is_const.get(v)) {
-                            is_const.set(i);
-                            const_val[i] = const_val[v];
-                        }
-                    } else if (is_const.get(v)) {
-                        const_val[i] = const_val[v] & mask;
-                        is_const.set(i);
-                        func.insts.set(i, Inst.makeConst(ty, const_val[i]));
-                    } else {
-                        const m = &narrow_masks[@ctz(width)];
-                        if (m.* == NONE) {
-                            if (hoisted_consts.items.len == max_hoisted) continue;
-                            m.* = @intCast(orig_n + hoisted_consts.items.len);
-                            try hoisted_consts.append(scratch, Inst.makeConst(.u64, mask));
-                            is_const.set(m.*);
-                            const_val[m.*] = mask;
-                        }
-                        ops[i] = .bit_and;
-                        lhss[i] = v;
-                        rhss[i] = m.*;
-                    }
-                    stats.folded += 1;
-                }
+                if (stores.get(ptr, rhss[i], width)) |v| try scalar.loaded(i, v, width, ty);
             }
         }
         try stores.flush();
     }
 
-    // Reuse the dead constant flags as traversal marks.
-    const visited = is_const;
-    visited.clearAll();
-    var path: std.ArrayListUnmanaged(ValueId) = .empty;
-    // Forward block references can leave chains. Flatten once before DCE.
-    for (canonical[0..orig_n], 0..) |parent, id| {
-        if (parent == id) continue;
-        var root: ValueId = @intCast(id);
-        // Unreachable cycles of trivial phis may have no external value.
-        while (canonical[root] != root and !visited.get(root)) {
-            visited.set(root);
-            try path.append(scratch, root);
-            root = canonical[root];
-        }
-        if (visited.get(root)) canonical[root] = root;
-        for (path.items) |v| {
-            canonical[v] = root;
-            visited.clear(v);
-        }
-        path.clearRetainingCapacity();
-    }
-    for (func.phi_incomings.items) |*inc| inc.value = canonical[inc.value];
+    try scalar.flatten();
 
     if (has_candidate) {
         escapes.canon = canonical;

@@ -11,32 +11,41 @@ const A = std.mem.Allocator;
 
 pub fn expand(a: A, ts: ty.Types, q: anytype, cache: *types.solve.Cache, b: *const g.Body) !g.Body {
     if (b.phase != .lowered) return error.ExpectedLoweredDropGlue;
-    for (b.blocks) |block| {
-        if (block.terminator != .drop) continue;
-        var table = types.infer.Table.init(a, ts);
-        table.erased = true;
-        var solver = types.solve.Solver(@TypeOf(q)).init(q, &table, cache, .no_args);
-        return apply(a, ts, &solver, b);
-    }
-    return b.*;
+    const drops = for (b.blocks) |block| {
+        if (block.terminator == .drop) break true;
+    } else false;
+    const derefs = for (b.projections) |step| {
+        if (step == .deref) break true;
+    } else false;
+    if (!drops and !derefs) return b.*;
+    var table = types.infer.Table.init(a, ts);
+    table.erased = true;
+    var solver = types.solve.Solver(@TypeOf(q)).init(q, &table, cache, .no_args);
+    const out = if (drops) try apply(a, ts, &solver, b) else b.*;
+    return @import("boxes.zig").lower(a, ts, &solver, &out);
 }
 
 pub fn needsDrop(solver: anytype, t: ty.Ty) !bool {
     var s = Glue{ .a = solver.table.a, .ts = solver.ts };
-    return !(try s.plan(solver, t, 0)).empty();
+    const p = try s.plan(solver, t, 0);
+    return if (p.open) error.GapOpaqueDropGlue else !p.empty();
 }
 
-const Action = struct { place: g.Place, callee: ty.Ty, receiver: ty.Ty };
 const Field = struct { variant: u32 = 0, projection: g.Projection, t: ty.Ty };
+const Callee = struct { item: ty.Ty, receiver: ty.Ty };
 const Plan = struct {
-    method: ?struct { callee: ty.Ty, receiver: ty.Ty } = null,
+    method: ?Callee = null,
+    /// What a box owns ends first, out of line: its type can contain the box.
+    contents: ?Callee = null,
     fields: g.Range = .{},
     tag: ?ty.Ty = null,
-    array: ?struct { elem: ty.Ty, len: ty.Const } = null,
+    array: ?struct { elem: ty.Ty, len: ?ty.Const } = null,
     calls: u32 = 0,
     height: usize = 0,
+    /// An opaque type below hides what it owes. The instance that names it drops it.
+    open: bool = false,
     fn empty(p: Plan) bool {
-        return p.method == null and p.fields.len == 0 and p.array == null;
+        return p.method == null and p.contents == null and p.fields.len == 0 and p.array == null and !p.open;
     }
 };
 
@@ -114,7 +123,13 @@ const Glue = struct {
             .alias => {
                 if (comptime !@hasDecl(@TypeOf(solver.*), "normalize")) return error.GapDropAlias;
                 var concrete = t;
-                if ((try solver.normalize(&concrete)).status != .yes or concrete == t) return error.GapDropAlias;
+                if ((try solver.normalize(&concrete)).status != .yes) return error.GapDropAlias;
+                if (concrete == t) {
+                    if (s.ts.get(t).alias.kind != .opaque_) return error.GapDropAlias;
+                    p.open = true;
+                    s.plans.getPtr(t).?.* = p;
+                    return p;
+                }
                 const nested = try s.plan(solver, concrete, depth + 1);
                 s.plans.getPtr(t).?.* = nested;
                 return nested;
@@ -130,22 +145,39 @@ const Glue = struct {
                 for (fields, 0..) |arg, i| try s.field(solver, &p, i, arg.term(), depth);
             },
             .array => |array| {
-                const n = s.ts.get(array.len);
-                if (n != .ct_int) return error.GapDropArrayLength;
-                const count = n.ct_int;
-                if (count.w0 | count.w1 | count.w2 | count.w3 != 0 and !(try s.plan(solver, array.elem, depth + 1)).empty()) {
+                if (!(try s.plan(solver, array.elem, depth + 1)).empty()) blk: {
+                    const n = s.ts.get(array.len);
+                    if (n != .ct_int) return error.GapDropArrayLength;
+                    const count = n.ct_int;
+                    if (count.w0 | count.w1 | count.w2 | count.w3 == 0) break :blk;
                     if (count.w2 | count.w3 != 0) return error.GapDropArrayLength;
                     p.array = .{ .elem = array.elem, .len = array.len };
+                    p.open = s.plans.get(array.elem).?.?.open;
                     p.height = s.plans.get(array.elem).?.?.height + 1;
                     if (p.height >= 96) return error.GapDropGlueDepth;
                 }
             },
+            .slice => |slice| if (!(try s.plan(solver, slice.elem, depth + 1)).empty()) {
+                p.array = .{ .elem = slice.elem, .len = null };
+                p.open = s.plans.get(slice.elem).?.?.open;
+                p.height = s.plans.get(slice.elem).?.?.height + 1;
+                if (p.height >= 96) return error.GapDropGlueDepth;
+            },
             .adt => |adt| blk: {
                 const info = try solver.q.adt(adt.def);
                 if (info.flags.manually_drop) break :blk;
-                if (info.flags.owned_box) return error.GapOwnedPointeeDrop;
+                if (info.flags.owned_box) {
+                    const held = s.ts.items(adt.args)[0].term();
+                    switch (s.ts.tag(held)) {
+                        .prim, .arbitrary_int, .ref, .ptr, .fn_ptr, .fn_def => {},
+                        else => p.contents = .{
+                            .item = try s.ts.make(.{ .fn_def = .{ .def = solver.q.lang(.drop_glue) orelse return error.GapDropGlueLangItem, .args = try s.ts.list(&.{.of(.ty, held)}) } }),
+                            .receiver = try s.ts.make(.{ .ref = .{ .ty = held, .mutability = .mut, .region = .re_erased } }),
+                        },
+                    }
+                }
                 if (try s.destructor(solver, t)) |callee| p.method = .{
-                    .callee = callee,
+                    .item = callee,
                     .receiver = try s.ts.make(.{ .ref = .{ .ty = t, .mutability = .mut, .region = .re_erased } }),
                 };
                 if (info.kind == .union_) break :blk;
@@ -171,9 +203,10 @@ const Glue = struct {
         }
         // A compact type DAG can describe an exponentially large unrolled
         // ladder. Bound expansion before reserving any call blocks.
-        p.calls = if (p.array) |arr| s.plans.get(arr.elem).?.?.calls else @intFromBool(p.method != null);
+        p.calls = if (p.array) |arr| s.plans.get(arr.elem).?.?.calls else @as(u32, @intFromBool(p.method != null)) + @intFromBool(p.contents != null);
         for (s.fields.items[p.fields.start..][0..p.fields.len]) |child| {
             const nested = s.plans.get(child.t).?.?;
+            p.open = p.open or nested.open;
             p.height = @max(p.height, nested.height + 1);
             if (p.height >= 96) return error.GapDropGlueDepth;
             p.calls += nested.calls;
@@ -195,16 +228,16 @@ const Glue = struct {
         return @fromBackingInt(id);
     }
 
-    fn call(s: *Glue, action: Action, target: g.Block, unwind: g.Unwind, o: Origin, cleanup: bool) !g.Block {
+    fn call(s: *Glue, p: g.Place, callee: Callee, target: g.Block, unwind: g.Unwind, o: Origin, cleanup: bool) !g.Block {
         if (s.unit == null) s.unit = try s.temp(.unit, o);
-        const receiver = g.Place.of(try s.temp(action.receiver, o));
+        const receiver = g.Place.of(try s.temp(callee.receiver, o));
         const r: g.Range = .{ .start = @intCast(s.statements.items.len), .len = 1 };
-        try s.statements.append(s.a, .{ .assign = .{ .place = receiver, .value = .{ .ref = .{ .kind = .mutable, .region = .erased, .place = action.place } } } });
+        try s.statements.append(s.a, .{ .assign = .{ .place = receiver, .value = .{ .ref = .{ .kind = .mutable, .region = .erased, .place = p } } } });
         try s.origins.append(s.a, o);
         const args: g.Range = .{ .start = @intCast(s.operands.items.len), .len = 1 };
         try s.operands.append(s.a, .{ .move = receiver });
         return s.block(.{ .call = .{
-            .callee = .{ .constant = .{ .ty = action.callee, .value = .zero_sized } },
+            .callee = .{ .constant = .{ .ty = callee.item, .value = .zero_sized } },
             .args = args,
             .dest = .of(s.unit.?),
             .target = target,
@@ -213,6 +246,15 @@ const Glue = struct {
     }
 
     const Tail = struct { target: g.Block, unwind: g.Unwind };
+
+    fn prepend(s: *Glue, p: g.Place, callee: Callee, next: Tail, source: g.BlockInfo, earlier: bool) !Tail {
+        var out = next;
+        out.target = try s.call(p, callee, next.target, next.unwind, source.origin, source.cleanup);
+        if (earlier and !source.cleanup) if (try s.cleanupTail(next.unwind, source.origin)) |target| {
+            out.unwind = .{ .cleanup = try s.call(p, callee, target, .terminate, source.origin, true) };
+        };
+        return out;
+    }
 
     fn place(s: *Glue, l: g.Local, path: []const g.Projection) !g.Place {
         if (path.len > std.math.maxInt(u32) - s.projections.items.len) return error.TooManyDropProjections;
@@ -250,7 +292,7 @@ const Glue = struct {
     }
 
     const Loop = struct { head: g.Block, step: g.Block };
-    fn loop(s: *Glue, cursor: g.Place, current: g.Place, len: ty.Const, done: g.Block, o: Origin, cleanup: bool) !Loop {
+    fn loop(s: *Glue, cursor: g.Place, current: g.Place, len: g.Operand, done: g.Block, o: Origin, cleanup: bool) !Loop {
         // Advance before calling the element destructor. Its unwind edge
         // resumes at the next element even if the first call panics.
         const index: g.Operand = .{ .copy = cursor };
@@ -259,43 +301,54 @@ const Glue = struct {
         step_range.len = 2;
         const step = try s.block(.unreachable_, step_range, o, cleanup);
         const more = g.Place.of(try s.temp(.bool, o));
-        const cond = try s.write(more, .{ .binary = .{ .op = .lt, .lhs = index, .rhs = .{ .constant = .{ .ty = .usize, .value = .{ .term = len } } } } }, o);
+        const cond = try s.write(more, .{ .binary = .{ .op = .lt, .lhs = index, .rhs = len } }, o);
         const at = s.targets.items.len;
         try s.targets.append(s.a, .{ .value = 1, .block = step });
         const head = try s.block(.{ .switch_int = .{ .value = .{ .copy = more }, .ty = .bool, .targets = .{ .start = @intCast(at), .len = 1 }, .otherwise = done } }, cond, o, cleanup);
         return .{ .head = head, .step = step };
     }
 
-    fn arrayLoop(s: *Glue, elem: ty.Ty, len: ty.Const, l: g.Local, path: *std.ArrayList(g.Projection), tail: Tail, source: g.BlockInfo, earlier: bool) anyerror!Tail {
+    fn arrayLoop(s: *Glue, elem: ty.Ty, count: ?ty.Const, l: g.Local, path: *std.ArrayList(g.Projection), tail: Tail, source: g.BlockInfo, earlier: bool) anyerror!Tail {
         const o = source.origin;
         const cursor = g.Place.of(try s.temp(.usize, o));
         const current = g.Place.of(try s.temp(.usize, o));
+        const size = if (count == null) g.Place.of(try s.temp(.usize, o)) else null;
+        const len: g.Operand = if (count) |n| .{ .constant = .{ .ty = .usize, .value = .{ .term = n } } } else .{ .copy = size.? };
         const main = try s.loop(cursor, current, len, tail.target, o, source.cleanup);
         const cleanup = if (source.cleanup) null else try s.cleanupTail(tail.unwind, o);
         const panic = if (cleanup) |dest| try s.loop(cursor, current, len, dest, o, true) else null;
         try path.append(s.a, .{ .index = current.local });
-        const element = try s.ladder(elem, l, path, .{ .target = main.head, .unwind = if (panic) |u| .{ .cleanup = u.head } else tail.unwind }, source, panic != null);
+        const element = try s.ladder(elem, l, path, .{ .target = main.head, .unwind = if (panic) |u| .{ .cleanup = u.head } else tail.unwind }, source, false, panic != null);
         _ = path.pop();
         s.blocks.items[@backingInt(main.step)].terminator = .{ .goto = element.target };
-        const zero: g.Rvalue = .{ .use = try s.literal(0) };
-        var result = Tail{ .target = try s.block(.{ .goto = main.head }, try s.write(cursor, zero, o), o, source.cleanup), .unwind = tail.unwind };
+        const from: u32 = @intCast(s.statements.items.len);
+        _ = try s.write(cursor, .{ .use = try s.literal(0) }, o);
+        if (size) |dest| {
+            // The length of a slice is beside the pointer that reaches it.
+            if (path.items.len == 0 or path.items[path.items.len - 1] != .deref) return error.GapUnsizedFieldDrop;
+            _ = try s.write(dest, .{ .unary = .{ .op = .ptr_metadata, .value = .{ .copy = try s.place(l, path.items[0 .. path.items.len - 1]) } } }, o);
+        }
+        const init: g.Range = .{ .start = from, .len = @as(u32, @intCast(s.statements.items.len)) - from };
+        var result = Tail{ .target = try s.block(.{ .goto = main.head }, init, o, source.cleanup), .unwind = tail.unwind };
         if (panic) |u| {
             s.blocks.items[@backingInt(u.step)].terminator = .{ .goto = element.unwind.cleanup };
-            if (earlier) result.unwind = .{ .cleanup = try s.block(.{ .goto = u.head }, try s.write(cursor, zero, o), o, true) };
+            if (earlier) result.unwind = .{ .cleanup = try s.block(.{ .goto = u.head }, init, o, true) };
         }
         return result;
     }
 
     // Build both continuations together. A nested enum branches once per
     // exit, even when its own destructor can unwind into its fields.
-    fn ladder(s: *Glue, t: ty.Ty, l: g.Local, path: *std.ArrayList(g.Projection), tail: Tail, source: g.BlockInfo, earlier: bool) anyerror!Tail {
+    // `shell`: something else ended what this box owned.
+    fn ladder(s: *Glue, t: ty.Ty, l: g.Local, path: *std.ArrayList(g.Projection), tail: Tail, source: g.BlockInfo, shell: bool, earlier: bool) anyerror!Tail {
         const plan_info = s.plans.get(t).?.?;
         if (plan_info.array) |arr| return s.arrayLoop(arr.elem, arr.len, l, path, tail, source, earlier);
         const o = source.origin;
         const fields = s.fields.items[plan_info.fields.start..][0..plan_info.fields.len];
         var next = tail;
         var end = fields.len;
-        const need_cleanup = !source.cleanup and (earlier or plan_info.method != null);
+        const contents = if (shell) null else plan_info.contents;
+        const need_cleanup = !source.cleanup and (earlier or plan_info.method != null or contents != null);
         const fallback = if (plan_info.tag != null and need_cleanup) try s.cleanupTail(tail.unwind, o) else null;
         var normal: g.Range = .{ .start = @intCast(s.targets.items.len) };
         var panic: g.Range = .{};
@@ -319,7 +372,7 @@ const Glue = struct {
                 const child = fields[end];
                 try path.append(s.a, child.projection);
                 const prior = end != 0 and fields[end - 1].variant == v;
-                branch = try s.ladder(child.t, l, path, branch, source, need_cleanup or prior);
+                branch = try s.ladder(child.t, l, path, branch, source, false, need_cleanup or prior);
                 _ = path.pop();
             }
             if (plan_info.tag != null) {
@@ -329,18 +382,19 @@ const Glue = struct {
                 if (fallback != null) s.targets.items[panic.start + slot] = .{ .value = v, .block = branch.unwind.cleanup };
             } else next = branch;
         }
-        if (plan_info.tag != null or plan_info.method != null) {
+        if (plan_info.tag != null or plan_info.method != null or contents != null) {
             const p = try s.place(l, path.items);
             if (plan_info.tag) |tag| {
                 next.target = try s.dispatch(p, tag, normal, tail.target, o, source.cleanup);
                 if (fallback) |target| next.unwind = .{ .cleanup = try s.dispatch(p, tag, panic, target, o, true) };
             }
             if (plan_info.method) |method| {
-                const action: Action = .{ .place = p, .callee = method.callee, .receiver = method.receiver };
-                next.target = try s.call(action, next.target, next.unwind, o, source.cleanup);
-                if (earlier and !source.cleanup) {
-                    if (try s.cleanupTail(next.unwind, o)) |target| next.unwind = .{ .cleanup = try s.call(action, target, .terminate, o, true) };
-                }
+                next = try s.prepend(p, method, next, source, earlier or contents != null);
+            }
+            if (contents) |callee| {
+                try path.append(s.a, .deref);
+                next = try s.prepend(try s.place(l, path.items), callee, next, source, earlier);
+                _ = path.pop();
             }
         }
         return next;
@@ -360,27 +414,15 @@ fn apply(a: A, ts: ty.Types, solver: anytype, b: *const g.Body) !g.Body {
     for (b.blocks, 0..) |source, i| {
         if (source.terminator != .drop) continue;
         const p = source.terminator.drop.place;
-        var t = b.locals[@backingInt(p.local)].ty;
-        for (b.projection(p)) |step| switch (step) {
-            .field => |f| t = f.ty,
-            .deref => switch (ts.get(t)) {
-                inline .ref, .ptr => |ptr| t = ptr.ty,
-                else => return error.GapDropDeref,
-            },
-            .index, .constant_index => switch (ts.get(t)) {
-                inline .slice, .array => |arr| t = arr.elem,
-                else => return error.GapDropIndex,
-            },
-            .downcast => {},
-            .subslice => return error.GapDropProjection,
-        };
+        for (b.projection(p)) |step| if (step == .subslice) return error.GapDropProjection;
+        const t = try g.placeType(ts, b.locals, b.projections, p);
         // Keep the flag-guarded operation until substitution selects the glue.
         if (ts.flags(t).has_param) continue;
-        _ = try s.plan(solver, t, 0);
+        if ((try s.plan(solver, t, 0)).open) continue;
         path.clearRetainingCapacity();
         try path.appendSlice(a, b.projection(p));
         const drop = source.terminator.drop;
-        const next = try s.ladder(t, p.local, &path, .{ .target = drop.target, .unwind = drop.unwind }, source, false);
+        const next = try s.ladder(t, p.local, &path, .{ .target = drop.target, .unwind = drop.unwind }, source, drop.shell, false);
         s.blocks.items[i].terminator = .{ .goto = next.target };
     }
     var out = b.*;

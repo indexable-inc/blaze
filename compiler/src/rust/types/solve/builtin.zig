@@ -148,7 +148,7 @@ fn tail(s: anytype, k: ty.Kind) anyerror!?Term {
             if (adt.kind != .struct_) return null;
             const fields = adt.variants[0].fields;
             if (fields.len == 0) return null;
-            return try fold.subst(s.ts, try s.q.typeOf(fields[fields.len - 1]), a.args);
+            return try s.asCompared(try fold.subst(s.ts, try s.q.typeOf(fields[fields.len - 1]), a.args));
         },
         .pattern => |p| return p.ty,
         else => return null,
@@ -282,11 +282,11 @@ fn structural(s: anytype, req: Requirement, k: ty.Kind) anyerror!?Result {
         .tuple => |x| return try all(s, req, x.elems),
         inline .closure, .coroutine_closure => |c| {
             const captures = (try s.closure(c.def)).captures;
-            return try all(s, req, try fold.subst(s.ts, captures, c.args));
+            return try all(s, req, try s.asCompared(try fold.subst(s.ts, captures, c.args)));
         },
         .coroutine => |c| {
             const fields = (try s.q.coroutine(c.def)).fields;
-            return try all(s, req, try fold.subst(s.ts, fields, c.args));
+            return try all(s, req, try s.asCompared(try fold.subst(s.ts, fields, c.args)));
         },
         inline .ptr, .ref, .pattern => |p| return try req.prove(s, p.ty),
         inline .array, .slice => |a| return try req.prove(s, a.elem),
@@ -388,8 +388,7 @@ fn callable(s: anytype, item: query.LangItem, k: ty.Kind, goal: Term, args: []co
     if (written.status != .yes) return written;
     // A closure's signature has no regions left. Its binder says whether
     // it is general; flow checks the regions themselves.
-    // A body erases what a function pointer's binder names, too.
-    const erased = k == .closure or k == .coroutine_closure or (k == .fn_ptr and s.table.erased and sig.regions != 0);
+    const erased = k == .closure or k == .coroutine_closure;
     const wanted = if (erased) try fold.erase(s.ts, args[1].term()) else args[1].term();
     if (erased and sig.regions == 0 and s.ts.flags(args[1].term()).has_placeholder) return error.HigherRankedClosure;
     if (!try relate.eq(s.table, wanted, input)) return check(false, goal);

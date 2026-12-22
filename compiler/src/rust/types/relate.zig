@@ -8,7 +8,7 @@ const infer = @import("infer.zig");
 const Table = infer.Table;
 const Term = ty.Term;
 const Bounds = std.ArrayList(ty.Pred);
-pub const Error = infer.Error || error{ RelationOverflow, HigherRankedSubtype, MissingAdtVariance, EscapingAliasBinder };
+pub const Error = infer.Error || fold.Error || error{ RelationOverflow, HigherRankedSubtype, MissingAdtVariance, EscapingAliasBinder };
 
 pub fn eq(table: *Table, a: Term, b: Term) Error!bool {
     if (a == b) return true;
@@ -57,6 +57,9 @@ fn relate(table: *Table, left: Term, right: Term, bounds: ?*Bounds, depth: u32) 
     if (tag != ts.tag(b)) return false;
     const x = ts.get(a);
     const y = ts.get(b);
+    // One pointer type is a subtype of another by its binder. A body leaves that to flow.
+    if (tag == .fn_ptr and table.erased and x.fn_ptr.regions != 0 and x.fn_ptr.regions == y.fn_ptr.regions)
+        return relate(table, try fold.erase(ts, x.fn_ptr.sig), try fold.erase(ts, y.fn_ptr.sig), bounds, depth + 1);
     if (bounds) |out| switch (x) {
         .ref => |p| {
             const q = y.ref;
@@ -135,73 +138,6 @@ fn outlives(table: *Table, out: *Bounds, a: Term, b: Term) !void {
     try out.append(table.a, try table.ts.make(.{ .outlives_region = .{ .regions = 0, .a = a, .b = b } }));
 }
 
-/// Body coercion sites, where no region is left, bound ones included. Reify only when the function identities disagree.
-pub fn lub(table: *Table, q: anytype, left: Term, right: Term) anyerror!?Term {
-    const snap = table.snapshot();
-    errdefer table.rollback(snap);
-    const result = try join(table, q, left, right);
-    if (result != null) table.commit(snap) else table.rollback(snap);
-    return result;
-}
-
-fn join(table: *Table, q: anytype, left: Term, right: Term) anyerror!?Term {
-    const ts = table.ts;
-    const a = try fold.erase(ts, try table.resolve(left));
-    const b = try fold.erase(ts, try table.resolve(right));
-    if (a == Term.never or a == Term.err) return b;
-    if (b == Term.never or b == Term.err) return a;
-    if (try eq(table, a, b)) return try table.resolve(a);
-    const x = ts.get(a);
-    const y = ts.get(b);
-    if (x == .ref and y == .ref) {
-        const mutability: ty.Mutability = if (x.ref.mutability == y.ref.mutability) x.ref.mutability else .not;
-        const elem = try joinPointees(table, x.ref.ty, y.ref.ty) orelse return null;
-        return try ts.make(.{ .ref = .{ .region = .re_erased, .ty = elem, .mutability = mutability } });
-    }
-    const f = try reify(ts, q, a) orelse return null;
-    const g = try reify(ts, q, b) orelse return null;
-    if (f.regions != g.regions) return error.HigherRankedCoercion;
-    const unsafe_ = ts.get(f.sig).sig.flags.is_unsafe or ts.get(g.sig).sig.flags.is_unsafe;
-    const first = try pointer(ts, f, unsafe_);
-    const second = try pointer(ts, g, unsafe_);
-    if (!try eq(table, first, second)) return null;
-    return try table.resolve(first);
-}
-
-fn joinPointees(table: *Table, a: Term, b: Term) anyerror!?Term {
-    if (try eq(table, a, b)) return try table.resolve(a);
-    const ts = table.ts;
-    const u = switch (ts.get(a)) {
-        inline .slice, .array => |x| x.elem,
-        else => return null,
-    };
-    const v = switch (ts.get(b)) {
-        inline .slice, .array => |x| x.elem,
-        else => return null,
-    };
-    if (!try eq(table, u, v)) return null;
-    return try ts.make(.{ .slice = .{ .elem = try table.resolve(u) } });
-}
-
-const Function = struct { sig: Term, regions: u32 };
-
-fn reify(ts: ty.Types, q: anytype, t: Term) !?Function {
-    switch (ts.get(t)) {
-        .fn_ptr => |p| return .{ .sig = p.sig, .regions = p.regions },
-        .fn_def => |p| {
-            const s = try q.signature(p.def);
-            return .{ .sig = try fold.erase(ts, try fold.subst(ts, s.sig, p.args)), .regions = s.regions };
-        },
-        else => return null,
-    }
-}
-
-fn pointer(ts: ty.Types, f: Function, unsafe_: bool) !Term {
-    var s = ts.get(f.sig).sig;
-    s.flags.is_unsafe = unsafe_;
-    return ts.make(.{ .fn_ptr = .{ .regions = f.regions, .sig = try ts.make(.{ .sig = s }) } });
-}
-
 pub const Deferred = struct { alias: Term, target: Term };
 
 /// Break a potential occurs cycle through aliases. The replacement must
@@ -254,7 +190,7 @@ const Generalizer = struct {
     }
 };
 
-test "rust.types relations rollback, region variance, function joins and alias obligations" {
+test "rust.types relations rollback, region variance and alias obligations" {
     const testing = std.testing;
     const a = testing.allocator;
     const global = try a.create(ty.Global);
@@ -294,26 +230,6 @@ test "rust.types relations rollback, region variance, function joins and alias o
     try testing.expectEqual(region, ts.get(bounds.items[1]).outlives_region.a);
     try testing.expect(try eq(&table, r, s));
     try testing.expectEqual(Term.re_static, table.shallow(region));
-
-    const Def = @import("../ids.zig").Def;
-    const Q = struct {
-        sig: Term,
-        pub fn signature(self: @This(), _: Def) !@import("query.zig").Signature {
-            return .{ .sig = self.sig, .regions = 0, .constness = .not, .has_self = false };
-        }
-    };
-    const q = Q{ .sig = try ts.make(.{ .sig = .{ .tys = right, .flags = .{}, .abi = .empty } }) };
-    const f = try ts.make(.{ .fn_def = .{ .def = .fromRaw(1), .args = .no_args } });
-    const g = try ts.make(.{ .fn_def = .{ .def = .fromRaw(2), .args = .no_args } });
-    try testing.expectEqual(f, (try lub(&table, q, .never, f)).?);
-    try testing.expectEqual(q.sig, ts.get((try lub(&table, q, f, g)).?).fn_ptr.sig);
-
-    const len = try ts.make(.{ .ct_int = .{ .ty = .usize, .w0 = 4, .w1 = 0, .w2 = 0, .w3 = 0 } });
-    const array = try ts.make(.{ .array = .{ .elem = .i32, .len = len } });
-    const slice = try ts.make(.{ .slice = .{ .elem = .i32 } });
-    const borrow = try ts.make(.{ .ref = .{ .region = .re_erased, .ty = array, .mutability = .mut } });
-    const view = try ts.make(.{ .ref = .{ .region = .re_erased, .ty = slice, .mutability = .not } });
-    try testing.expectEqual(view, (try lub(&table, q, view, borrow)).?);
 
     var pending: std.ArrayList(Deferred) = .empty;
     defer pending.deinit(a);

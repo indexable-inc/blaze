@@ -15,7 +15,7 @@ zig build ladder -j2 -- "$fixture" --rung=flow --jobs=1
 Use one small crate for `$fixture`. During coordinated rounds read the shared
 flow score for library and corpus results.
 
-The oracle reads literal fixture rows from `test.zig`. It checks parameterized
+The oracle reads literal fixture rows from `tests/flow.zig`. It checks parameterized
 functions and visitor impls as libraries and runs the zero-argument functions with expected
 results. It checks receiver reservations against two scalar method calls,
 runs a destructor fixture on normal and panic exits, and compares the order

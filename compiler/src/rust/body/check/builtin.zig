@@ -134,6 +134,8 @@ pub fn format(c: anytype, x: *const h.Format) anyerror!T {
 
 pub fn offset(c: anytype, e: h.Expr, x: @FieldType(h.Node, "offset_of")) anyerror!T {
     var value = try c.written(x.ty, .{ .expr = e });
+    var root = c.b.owner;
+    while (c.q.parent(root)) |up| root = up;
     for (c.b.list(x.fields)) |name| {
         switch (c.ts.get(value)) {
             .adt => |a| {
@@ -150,6 +152,11 @@ pub fn offset(c: anytype, e: h.Expr, x: @FieldType(h.Node, "offset_of")) anyerro
             },
             else => return error.OffsetOfBase,
         }
+        // A slice's alignment is known, so its place is too.
+        const slice = c.ts.tag(value) == .slice or value == T.prim(.str);
+        if (slice and @import("../../items/data.zig").hasFeature(c.q, root, "offset_of_slice")) continue;
+        const tr = c.q.lang(.sized) orelse continue;
+        try c.pending.append(c.a, .{ .at = e, .pred = try c.ts.make(.{ .is_trait = .{ .regions = 0, .trait = tr, .args = try c.ts.list(&.{.of(.ty, value)}), .polarity = .positive, .constness = .not } }) });
     }
     return .usize;
 }

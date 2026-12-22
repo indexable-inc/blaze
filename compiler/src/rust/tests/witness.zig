@@ -66,9 +66,9 @@ test "rust.ext_types named impls are refused by name" {
         .{ "impl W:Show for T{fn show(&self){}}", "impls of one witness are for different types" },
         .{ "impl C:Show for S{}", "E0046" },
         .{ "impl C:Show for S{fn show(&self,x:u8){}}", "E0050" },
-        .{ "trait All{fn all(&self)->Set<Self>;} impl C:All for S{fn all(&self)->Set<S>{loop{}}}", "E0053" },
-        .{ "trait All{fn all(&self)->Set<Self>;} impl C:All for S{fn all(&self)->Set<S via C>{loop{}}}", null },
-        .{ "trait All{fn all<X:Into<Self>>(&self,x:X);} trait Into<X>{} impl C:All for S{fn all<X:Into<S>>(&self,x:X){}}", "named impl `C` cannot supply, because of where it uses `Self`: `all`" },
+        .{ "trait All:Sized{fn all(&self)->Set<Self>;} impl C:All for S{fn all(&self)->Set<S>{loop{}}}", "E0053" },
+        .{ "trait All:Sized{fn all(&self)->Set<Self>;} impl C:All for S{fn all(&self)->Set<S via C>{loop{}}}", null },
+        .{ "trait All:Sized{fn all<X:Into<Self>>(&self,x:X);} trait Into<X>{} impl C:All for S{fn all<X:Into<S>>(&self,x:X){}}", "named impl `C` cannot supply, because of where it uses `Self`: `all`" },
         .{ "impl Show for S via W{fn show(&self){}}", "impl for a witness type" },
         .{ "fn g(x:T via W){}", "the witness is for another type" },
         .{ "fn g(x:S via T){}", "a witness must be a named impl" },
@@ -99,10 +99,10 @@ test "rust.ext_types witness conversions keep ownership, loans and drops" {
         .{ "fn f(x:&mut S)->u8{let y:&S via W=x; x.0=3; let z:&S=y; z.0}", 506, 0 },
         .{ "fn f()->&'static S via W{let x=S(1); &x}", 515, 0 },
         // T's `drop` runs on the same paths, whichever witness the value carries.
-        .{ "fn f(x:D){}", 0, 2 },
-        .{ "fn f(x:D via V){}", 0, 2 },
-        .{ "fn f(x:D)->D{x}", 0, 2 },
-        .{ "fn f(x:D)->D via V{x}", 0, 2 },
+        .{ "fn f(x:D){}", 0, 1 },
+        .{ "fn f(x:D via V){}", 0, 1 },
+        .{ "fn f(x:D)->D{x}", 0, 0 },
+        .{ "fn f(x:D)->D via V{x}", 0, 0 },
     }) |case| {
         errdefer std.debug.print("{s}\n", .{case[0]});
         var arena = std.heap.ArenaAllocator.init(std.testing.allocator);

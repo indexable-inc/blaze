@@ -13,7 +13,8 @@ const C = lower.Context;
 const Slot = places.Slot;
 
 /// What a pointer carries beside its address.
-pub fn meta(ts: ty.Types, table: ?*const records.Table, t: ty.Ty) !@import("../layout/mod.zig").Metadata {
+pub fn meta(ts: ty.Types, table: ?*const records.Table, whole: ty.Ty) !@import("../layout/mod.zig").Metadata {
+    const t = ts.bare(whole);
     const p = switch (ts.get(t)) {
         inline .ptr, .ref => |r| r.ty,
         else => return .none,
@@ -59,6 +60,14 @@ pub fn metadata(c: *C, op: g.Operand) !V {
     return (try src.readPair(c)).hi;
 }
 
+/// A pointer cast moves the word beside the address, so it must mean the same on both sides.
+fn keeps(ts: ty.Types, table: ?*const records.Table, from: ty.Ty, to: ty.Ty) !void {
+    const a = try records.tail(ts, table, from);
+    const b = try records.tail(ts, table, to);
+    // Another list of traits can have another table.
+    if ((ts.tag(a) == .dynamic or ts.tag(b) == .dynamic) and a != b) return error.GapDynCast;
+}
+
 const Slice = struct { data: V, len: V };
 pub fn assign(c: *C, dest: Slot, r: g.Rvalue) !void {
     const b = c.b;
@@ -78,19 +87,20 @@ pub fn assign(c: *C, dest: Slot, r: g.Rvalue) !void {
         .cast => |x| blk: {
             const src = try c.operandType(x.value);
             const from = try places.pointee(c.ts, src);
-            if (x.kind == .unsize and c.ts.tag(pointee) == .dynamic) {
-                const t = try virtual.table(c.vtables, from, pointee);
-                const ptr = try b.strPtr(t.offset, @intCast(t.entries.len * 4));
+            const ends: records.Unsized = if (x.kind == .unsize) try records.unsized(c.ts, c.records, from, pointee) else undefined;
+            if (x.kind == .unsize and c.ts.tag(ends.to) == .dynamic) {
+                const t = try virtual.table(c.vtables, ends.from, ends.to);
+                const ptr = try b.strPtr(t.offset, virtual.bytes(t));
                 break :blk .{ .data = try c.operand(x.value), .len = try b.reinterpret(ptr, .u64) };
             }
             const beside = try meta(c.ts, c.records, src);
-            if (beside == .vtable or try meta(c.ts, c.records, dest.t) == .vtable) return error.GapDynCast;
-            if (x.kind == .unsize and c.ts.tag(from) == .array and c.ts.tag(pointee) == .slice) {
-                const arr = c.ts.get(from).array;
-                if (arr.elem != c.ts.get(pointee).slice.elem) return error.PointerTypeMismatch;
+            if (x.kind == .unsize and c.ts.tag(ends.from) == .array and c.ts.tag(ends.to) == .slice) {
+                const arr = c.ts.get(ends.from).array;
+                if (arr.elem != c.ts.get(ends.to).slice.elem) return error.PointerTypeMismatch;
                 break :blk .{ .data = try c.operand(x.value), .len = try b.constU64(try arrays.length(c.ts, arr.len)) };
             }
-            if (x.kind == .ptr_to_ptr and beside == .length) {
+            if (x.kind == .ptr_to_ptr and (beside == .length or beside == .vtable)) {
+                try keeps(c.ts, c.records, from, pointee);
                 const s = try source(c, x.value);
                 const pair = try s.readPair(c);
                 break :blk .{ .data = pair.lo, .len = pair.hi };
@@ -119,16 +129,17 @@ pub fn assign(c: *C, dest: Slot, r: g.Rvalue) !void {
 const eval = @import("eval.zig");
 pub fn evalCast(self: *eval.Frame, dst: eval.Slot, c: @FieldType(g.Rvalue, "cast")) !void {
     const src = try self.pointerOperand(c.value);
-    const ptr = try self.mem.readPointer(src.address, 8);
+    const ptr = try self.mem.readPointer(src.address, src.by(8));
     var len: ?u64 = null;
     if (c.kind == .unsize) {
-        const from = try self.pointee(src.t);
-        const to = try self.pointee(dst.t);
+        const ends = try records.unsized(self.ts, self.table, try self.pointee(src.t), try self.pointee(dst.t));
+        const from = ends.from;
+        const to = ends.to;
         if (self.ts.tag(to) == .dynamic) {
             const vtable = try self.vtables.metadata(self, from, to);
             try self.consume(c.value, src);
-            try self.mem.writePointer(dst.address, 8, ptr);
-            return self.mem.writePointer(try self.mem.offset(dst.address, 8), 8, vtable);
+            try self.mem.writePointer(dst.address, dst.by(8), ptr);
+            return self.mem.writePointer(try self.mem.offset(dst.address, 8), dst.by(8), vtable);
         }
         if (self.ts.tag(from) != .array or self.ts.tag(to) != .slice) return error.GapSliceCast;
         const arr = try self.array(from);
@@ -136,17 +147,24 @@ pub fn evalCast(self: *eval.Frame, dst: eval.Slot, c: @FieldType(g.Rvalue, "cast
         len = arr.len;
     } else if (fat(self.ts, self.table, dst.t)) {
         if (!fat(self.ts, self.table, src.t)) return error.InvalidSlice;
-        len = @intCast(try self.mem.read(try self.mem.offset(src.address, 8), 8, 8));
+        try keeps(self.ts, self.table, try self.pointee(src.t), try self.pointee(dst.t));
+        if (try meta(self.ts, self.table, dst.t) == .vtable) {
+            const vtable = try self.mem.readPointer(try self.mem.offset(src.address, 8), src.by(8));
+            try self.consume(c.value, src);
+            try self.mem.writePointer(dst.address, dst.by(8), ptr);
+            return self.mem.writePointer(try self.mem.offset(dst.address, 8), dst.by(8), vtable);
+        }
+        len = @intCast(try self.mem.read(try self.mem.offset(src.address, 8), 8, src.by(8)));
     }
     try self.consume(c.value, src);
-    try self.mem.writePointer(dst.address, 8, ptr);
-    if (len) |n| try self.mem.write(try self.mem.offset(dst.address, 8), 8, 8, n);
+    try self.mem.writePointer(dst.address, dst.by(8), ptr);
+    if (len) |n| try self.mem.write(try self.mem.offset(dst.address, 8), 8, dst.by(8), n);
 }
 pub fn evalLen(self: *eval.Frame, op: g.Operand) !u128 {
     const src = try self.pointerOperand(op);
     if (!fat(self.ts, self.table, src.t)) return error.GapPointerMetadata;
     if (try meta(self.ts, self.table, src.t) == .vtable) return error.GapDynMetadata;
-    const len = try self.mem.read(try self.mem.offset(src.address, 8), 8, 8);
+    const len = try self.mem.read(try self.mem.offset(src.address, 8), 8, src.by(8));
     try self.consume(op, src);
     return len;
 }
@@ -156,12 +174,12 @@ pub fn evalRaw(self: *eval.Frame, dst: eval.Slot, ag: @FieldType(g.Rvalue, "aggr
     const args = try lower.range(g.Operand, self.body.operands, ag.fields);
     const src = try self.pointerOperand(args[0]);
     if (self.ts.tag(src.t) != .ptr or fat(self.ts, self.table, src.t)) return error.InvalidRawPointer;
-    const data = try self.mem.readPointer(src.address, 8);
+    const data = try self.mem.readPointer(src.address, src.by(8));
     try self.consume(args[0], src);
     const len = try self.operand(args[1]);
     if (len.t != ty.Ty.prim(.usize)) return error.InvalidRawPointer;
-    try self.mem.writePointer(dst.address, 8, data);
-    try self.mem.write(try self.mem.offset(dst.address, 8), 8, 8, len.bits);
+    try self.mem.writePointer(dst.address, dst.by(8), data);
+    try self.mem.write(try self.mem.offset(dst.address, 8), 8, dst.by(8), len.bits);
 }
 test "rust.code array unsizing, slice metadata and indexed subslices" {
     const native = @import("native_test.zig");

@@ -411,6 +411,7 @@ fn collectAll(a: Allocator, io: Io, root: []const u8, crates: *std.ArrayList([]c
 test {
     _ = @import("reduce.zig");
     _ = @import("graph.zig");
+    _ = @import("meter.zig");
     _ = @import("score.zig");
     _ = @import("compare.zig");
     _ = @import("reject.zig");

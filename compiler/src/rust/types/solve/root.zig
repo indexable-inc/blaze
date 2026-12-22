@@ -110,7 +110,11 @@ pub fn instantiate(s: anytype, g: Term, rigid: bool) anyerror!Term {
 }
 const Instance = struct { def: Def, args: Term };
 const Attempt = struct { result: Result, args: Term = .no_args };
-const Frame = struct { key: Term, co: bool };
+/// What a goal that needs itself through this one may conclude: a coinductive trait holds. A projection has no value
+/// from itself, yet passes the question on, as in `struct S(AtomicPtr<S>)`: `S: Sized` needs `<*mut S as P>::Storage`,
+/// whose impl needs `S: Sized`.
+const Cycle = enum { fails, passes, holds };
+const Frame = struct { key: Term, cycle: Cycle };
 const Canonical = struct {
     ts: ty.Types,
     ids: IdMap(Term, Term) = .empty,
@@ -242,26 +246,32 @@ pub fn Solver(comptime Q: type) type {
                 defer c.ids.deinit(s.ts.allocator());
                 break :blk try c.visit(g);
             } else g;
-            const co = switch (s.ts.get(g)) {
+            const cycle: Cycle = switch (s.ts.get(g)) {
                 .is_trait => |p| blk: {
                     const f = (try s.q.trait(p.trait)).flags;
-                    break :blk p.polarity == .positive and (f.auto or f.coinductive);
+                    break :blk if (p.polarity == .positive and (f.auto or f.coinductive)) .holds else .fails;
                 },
-                else => false,
+                .is_projection => .passes,
+                else => .fails,
             };
-            var all = co;
+            var all = cycle == .holds;
+            var guarded = false;
             var i = s.depth;
             while (i > 0) {
                 i -= 1;
-                all = all and s.stack[i].co;
-                if (s.stack[i].key == key) {
+                const above = s.stack[i];
+                all = all and above.cycle != .fails;
+                if (above.key == key) {
+                    // Going round again ends at the trait goal in between.
+                    if (cycle == .passes and guarded) break;
                     s.cycles +%= 1;
                     return if (all and !g.isLocal() and !s.env.isLocal()) yes else ambiguous;
                 }
+                guarded = guarded or above.cycle == .holds;
             }
             const reads = s.closure_reads;
             const before = s.cycles;
-            s.stack[s.depth] = .{ .key = key, .co = co };
+            s.stack[s.depth] = .{ .key = key, .cycle = cycle };
             s.depth += 1;
             defer s.depth -= 1;
             const snap = s.table.snapshot();
@@ -399,7 +409,7 @@ pub fn Solver(comptime Q: type) type {
                         return error.ConstTypeUnavailable;
                     },
                     .ct_unevaluated => |v| blk: {
-                        const declared = try fold.subst(ts, try s.q.typeOf(v.def), v.args);
+                        const declared = try s.asCompared(try fold.subst(ts, try s.q.typeOf(v.def), v.args));
                         break :blk if (try eq(s.table, declared, p.ty)) yes else no(g);
                     },
                     else => error.ConstTypeUnavailable,
@@ -431,6 +441,12 @@ pub fn Solver(comptime Q: type) type {
                 }
             };
             if (try bounds.search(s, g, t)) |r| return r;
+            // Only the last field decides a size. The arguments' own values may need it:
+            // `struct S(Cell<<*mut S as P>::X>)`, where `impl<T: Sized> P for *mut T`.
+            if (kind == .is_trait and ts.flags(args).has_alias) if (s.q.langOf(kind.is_trait.trait)) |l| if (l == .sized or l == .meta_sized) switch (ts.tag(t)) {
+                .adt, .tuple => if (try builtin.evaluate(s, g)) |answer| return answer,
+                else => {},
+            };
             if (ts.flags(args).has_alias) {
                 var normalized = args;
                 const answer = try s.normalize(&normalized);
@@ -488,6 +504,7 @@ pub fn Solver(comptime Q: type) type {
             };
             var chosen: ?Instance = null;
             var refused: ?Result = null;
+            const reads = s.closure_reads;
             const r = try s.choose(tr, trait_args, neg, constness, &chosen, &refused);
             if (chosen) |inst| {
                 const uniform = !s.sensitive(g) or try s.takesAny(inst.def);
@@ -503,7 +520,8 @@ pub fn Solver(comptime Q: type) type {
                 const subst = if (from) |i| try concat(ts, ts.items(i.args), items[n..]) else args;
                 var value = try s.asCompared(try fold.subst(ts, try s.q.typeOf(if (from) |i| i.def else p.def), subst));
                 // An impl's region that nothing fixes matters only where the value names it.
-                if (value.isLocal() and !args.isLocal()) return ambiguous;
+                // A closure's signature brings variables of its own.
+                if (value.isLocal() and !args.isLocal() and reads == s.closure_reads) return ambiguous;
                 var expected = p.term.term();
                 // Learning the value compares nothing.
                 const learns = uniform and ts.tag(s.table.shallow(expected)) == .infer;
@@ -823,14 +841,13 @@ pub fn Solver(comptime Q: type) type {
         /// The item that `child` leaves out and the impl it specializes has,
         /// with that impl's arguments. It comes before the trait's default.
         pub fn inherited(s: *Self, tr: Def, args: Term, child: Def, item: Def) anyerror!?Instance {
-            if ((try s.q.impl(child)).has_defaults) return null;
             const key = query.SelfKey.of(s.ts, s.ts.items(args)[0].term());
             var it = s.q.implsOf(tr, key);
             var found: ?Instance = null;
             var parent: ?Def = null;
             while (it.next()) |id| {
                 const imp = try s.q.impl(id);
-                if (!imp.has_defaults) continue;
+                if (!imp.has_defaults or id == child) continue;
                 const member = imp.provides(s.q, item) orelse continue;
                 const snap = s.table.snapshot();
                 defer s.table.rollback(snap);

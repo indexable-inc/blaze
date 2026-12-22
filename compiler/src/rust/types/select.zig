@@ -176,7 +176,13 @@ fn dropInner(s: anytype, t: Term, seen: *IdMap(Term, bool), depth: usize) anyerr
         .slice => |slice| return dropInner(s, slice.elem, seen, depth + 1),
         inline .pattern, .via => |p| return dropInner(s, p.ty, seen, depth + 1),
         .tuple, .closure, .coroutine_closure, .coroutine, .adt => {},
-        .alias => return error.UnnormalizedDropType,
+        .alias => {
+            if (comptime !@hasDecl(@TypeOf(s.*), "normalize")) return error.UnnormalizedDropType;
+            var concrete = t;
+            if ((try s.normalize(&concrete)).status != .yes) return error.UnnormalizedDropType;
+            if (concrete == t) return if (ts.get(t).alias.kind == .opaque_) true else error.UnnormalizedDropType;
+            return dropInner(s, concrete, seen, depth + 1);
+        },
         else => return error.NonConcreteDropType,
     }
     const entry = try seen.getOrPut(s.table.a, t);

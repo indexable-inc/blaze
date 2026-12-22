@@ -68,6 +68,7 @@ const words = blk: {
         "rustc_coherence_is_core",
         "rustc_coinductive",
         "rustc_comptime",
+        "rustc_const_unstable",
         "rustc_deny_explicit_impl",
         "rustc_diagnostic_item",
         "rustc_do_not_const_check",

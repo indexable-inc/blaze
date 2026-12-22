@@ -374,18 +374,6 @@ fn checkImpl(q: anytype, d: Def) Error!void {
     };
 }
 
-fn unsized(ts: ty.Types, t: ty.Term) bool {
-    return switch (ts.get(t)) {
-        .prim => |p| p == .str,
-        .slice, .dynamic, .foreign => true,
-        .tuple => |tuple| blk: {
-            const elems = ts.items(tuple.elems);
-            break :blk elems.len != 0 and unsized(ts, elems[elems.len - 1].term());
-        },
-        else => false,
-    };
-}
-
 fn checkData(q: anytype, d: Def) Error!void {
     const adt = try q.adt(d);
     if (adt.kind == .union_ and adt.variants[0].fields.len == 0) return q.fail(d, "union without fields");
@@ -398,13 +386,9 @@ fn checkData(q: anytype, d: Def) Error!void {
     defer names.deinit(a);
     for (adt.variants) |variant| {
         names.clearRetainingCapacity();
-        for (variant.fields, 0..) |field, n| {
+        for (variant.fields) |field| {
             if (variant.shape == .record and (try names.getOrPut(a, q.name(field))).found_existing)
                 return q.fail(field, "E0124");
-            const t = try q.typeOf(field);
-            const allow_dst = adt.kind == .struct_ and n + 1 == variant.fields.len;
-            if (!allow_dst and unsized(q.types, t)) return q.fail(field, "E0277");
-            if (q.types.tag(t) == .adt and q.types.get(t).adt.def == d) return q.fail(field, "E0072");
         }
     }
 }
@@ -412,19 +396,21 @@ fn checkData(q: anytype, d: Def) Error!void {
 pub fn wellFormed(q: anytype, d: Def) Error!void {
     switch (q.kind(d)) {
         .impl => try checkImpl(q, d),
-        .struct_, .union_, .enum_ => try checkData(q, d),
-        .fn_, .assoc_fn => {
-            if (q.kind(d) == .assoc_fn and q.node(d).item_fn.flags.is_const) {
+        .assoc_fn => {
+            const n = q.node(d);
+            if (n == .item_fn and n.item_fn.flags.is_const) {
                 const owner = q.parent(d).?;
                 if (q.kind(owner) != .impl or (try q.impl(owner)).trait != null) return q.fail(d, "E0379");
             }
-            const sig = try q.signature(d);
-            const types_list = q.types.items(q.types.get(sig.sig).sig.tys);
-            if (unsized(q.types, types_list[types_list.len - 1].term())) return q.fail(d, "E0277");
         },
-        .const_, .static => if (unsized(q.types, try q.typeOf(d))) return q.fail(d, "E0277"),
+        .struct_, .union_, .enum_ => {
+            try checkData(q, d);
+            // Every later question about a type without a size could run forever.
+            try @import("sizes.zig").check(q, d);
+        },
         else => {},
     }
+    try @import("wf.zig").check(q, d);
     if (@import("outlives.zig").check(q, d) catch |err| return propagate(q, d, err)) |r| return q.report(d, r.state, r.text);
 }
 

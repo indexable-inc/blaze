@@ -16,8 +16,8 @@ const arrays = @import("arrays.zig");
 const places = @import("places.zig");
 const values = @import("values.zig");
 const floats = @import("floats.zig");
-// Two limbs and a checked arithmetic flag.
-pub const stride = 3;
+// The words of the widest value that lives in registers.
+pub const stride = 2;
 const V = ssa.ValueId;
 const Builder = ssa.SsaBuilder;
 
@@ -25,7 +25,8 @@ pub const Integer = struct {
     bits: u8,
     signed: bool = false,
 
-    pub fn of(ts: ty.Types, t: ty.Ty) !Integer {
+    pub fn of(ts: ty.Types, whole: ty.Ty) !Integer {
+        const t = ts.bare(whole);
         if (ts.tag(t) != .prim) return error.GapNonScalar;
         const p = ts.get(t).prim;
         const signed = switch (p) {
@@ -290,7 +291,7 @@ pub const Context = struct {
             const x = r.checked;
             const lhs = try c.operandType(x.lhs);
             if (fields[0].term() != lhs) return error.InvalidCheckedType;
-            if (wide(lhs)) return limbs.checked(c, dest.id, x, lhs == ty.Ty.prim(.i128));
+            if (wide(lhs)) return limbs.checked(c, dest, x, lhs == ty.Ty.prim(.i128));
             const t = try c.integer(x.lhs);
             const a = try c.operand(x.lhs);
             const y = try c.operand(x.rhs);
@@ -346,7 +347,8 @@ pub const Context = struct {
             .ref, .raw_ref => return error.GapAddress,
             .thread_local => return error.GapThreadLocal,
             .discriminant => |src| try t.narrow(b, try enums.discriminant(c, src)),
-            inline .size_of, .align_of => |item, kind| blk: {
+            inline .size_of, .align_of => |whole, kind| blk: {
+                const item = c.ts.bare(whole);
                 const l: layout.Layout = if (item == ty.Ty.unit) .{} else switch (c.ts.get(item)) {
                     .prim => |prim| layout.primitive(prim),
                     .fn_def => .{},

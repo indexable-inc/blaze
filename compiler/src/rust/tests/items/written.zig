@@ -53,6 +53,8 @@ test "rust.items elided lifetimes inside an object and behind a wrapped self" {
         .{ "fn f(x:&dyn I<X=&u8>)->&u8{loop{}}", "E0106" },
         .{ "static A:&dyn I<X=&u8>=loop{};", null },
         .{ "fn f(x:*const dyn O(u8)->&u8){}", "E0106" },
+        .{ "trait L:'static{} fn f(x:&dyn L)->&u8{loop{}}", null },
+        .{ "trait L:'static{} fn f(x:*const dyn L)->&u8{loop{}}", "E0106" },
         .{ "impl S{fn f(self:Pin<&mut Self>,x:&u8)->&u8{loop{}}}", null },
         .{ "impl S{fn f(x:&u8,y:&u8)->&u8{loop{}}}", "E0106" },
     }) |case| try expectItems(.rust2024, defs ++ case[0], case[1]);

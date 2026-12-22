@@ -93,29 +93,10 @@ pub fn lower(a: std.mem.Allocator, ts: ty.Types, b: *const g.Body) !Result {
 pub fn finish(a: std.mem.Allocator, ts: ty.Types, built: *const g.Body, q: anytype, facts: @import("build/facts.zig").Facts) !Result {
     try validate(built);
     const plan = try @import("linear.zig").plan(a, ts, built, facts);
-    if (try @import("check/init.zig").check(a, built, plan)) |f| return .{ .fault = f };
+    if (try @import("check/init.zig").check(a, ts, built, plan)) |f| return .{ .fault = f };
     const settled = try @import("teardown.zig").settle(a, built, plan.reached);
     const b = &settled;
-    for (b.statements, b.statement_origins) |st, o| {
-        if (st != .assign or st.assign.place.path.len == 0) continue;
-        const p = st.assign.place;
-        var t = b.locals[@backingInt(p.local)].ty;
-        for (b.projection(p)) |step| switch (step) {
-            .deref => switch (ts.get(t)) {
-                inline .ref, .ptr => |v| {
-                    if (v.mutability == .not) return .{ .fault = .{ .origin = o, .code = .readonly } };
-                    t = v.ty;
-                },
-                else => return error.GapDerefWrite,
-            },
-            .field => |f| t = f.ty,
-            .index => switch (ts.get(t)) {
-                inline .array, .slice => |v| t = v.elem,
-                else => return error.GapIndexWrite,
-            },
-            .constant_index, .subslice, .downcast => return error.GapProjectedWrite,
-        };
-    }
+    if (try @import("check/access.zig").check(a, ts, b)) |f| return .{ .fault = f };
     const regions = @import("check/regions.zig");
     var calls: regions.Calls = if (comptime @TypeOf(q) != @TypeOf(null)) try regions.callsFor(a, ts, q, b) else .empty;
     if (facts.formats.sources.count() != 0) for (b.blocks, 0..) |block, i| {
@@ -139,6 +120,8 @@ pub fn finish(a: std.mem.Allocator, ts: ty.Types, built: *const g.Body, q: anyty
         if (proof.fault) |f| if (proof.lifetimes == .broken or proof.loans == .stored) return .{ .fault = f };
         if (proof.loans == .stored) return error.GapCallStoresLoan;
         if (proof.lifetimes == .broken) return error.GapRegionConstraint;
+        // The older check does not know what a path says.
+        if (b.written.len != 0) return if (proof.fault) |f| .{ .fault = f } else error.GapRegionAnnotation;
         // Exact for a returned reference and for annotations.
         const found = regions.check(a, ts, q, b, calls) catch |err| {
             return .{ .fault = proof.fault orelse return err };
@@ -149,7 +132,7 @@ pub fn finish(a: std.mem.Allocator, ts: ty.Types, built: *const g.Body, q: anyty
     if (comptime @TypeOf(q) == @TypeOf(null)) {
         if (b.annotations.len != 0) return error.GapRegionSignature;
     }
-    const body = try @import("drops/mod.zig").elaborateWithFacts(a, ts, b, facts);
+    const body = try @import("drops/mod.zig").elaborate(a, ts, q, b, facts);
     try validate(&body);
     if (facts.context != null or facts.generator) return .{ .body = body };
     if (body.phase == .checked) return .{ .body = try coroutine.transform(a, ts, &body) };
@@ -180,7 +163,13 @@ const Reveal = struct {
         w.depth += 1;
         defer w.depth -= 1;
         const result = switch (w.ts.get(t)) {
-            .alias => |v| if (v.kind == .opaque_) try w.visit(w.defs.get(v.def) orelse return error.GapOpaqueDefinition) else return error.GapOpaqueAlias,
+            .alias => |v| blk: {
+                if (v.kind != .opaque_) return error.GapOpaqueAlias;
+                if (w.defs.get(v.def)) |hidden| break :blk try w.visit(hidden);
+                // Another item's opaque type stays closed here. Only its arguments can name a region.
+                if (w.ts.flags(t).has_region) return error.GapOpaqueMemberConstraint;
+                break :blk try @import("../types/fold.zig").mapChildren(w.ts, t, w);
+            },
             .ref, .re_erased, .closure, .coroutine, .coroutine_closure, .param => return error.GapOpaqueMemberConstraint,
             else => if (w.ts.flags(t).has_region) return error.GapOpaqueMemberConstraint else try @import("../types/fold.zig").mapChildren(w.ts, t, w),
         };
