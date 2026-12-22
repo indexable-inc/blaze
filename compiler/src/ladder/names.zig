@@ -19,6 +19,7 @@ const names = @import("../rust/names/crate.zig");
 
 const Session = @import("../rust/session.zig").Session;
 const items = @import("items.zig");
+const Team = @import("team.zig").Team;
 const Reader = struct {
     io: Io,
     base: []const u8,
@@ -125,6 +126,15 @@ pub const Result = struct {
         } else try self.counts.put(keep, try keep.dupe(u8, key), 1);
     }
 
+    /// Adds what one lane measured of this package's bodies.
+    pub fn join(self: *Result, keep: A, part: *const Result) !void {
+        try self.bodies.join(keep, &part.bodies);
+        try self.flow.join(keep, &part.flow);
+        for (part.counts.keys(), part.counts.values()) |key, n| {
+            if (self.counts.getPtr(key)) |old| old.* += n else try self.counts.put(keep, try keep.dupe(u8, key), n);
+        }
+    }
+
     fn report(self: *Result, keep: A, c: *const names.Crate) !void {
         self.definitions = c.rows.len;
         for (c.faults()) |fault| {
@@ -150,6 +160,7 @@ const Lane = struct {
     cache: ?graph.Cache = null,
     libraries: []const *const names.Crate = &.{},
     unlocked: bool = false,
+    team: Team = .{},
     stage: Stage,
     report: ?*scoring.Report = null,
 
@@ -212,8 +223,8 @@ const Lane = struct {
                 const targets = try a.alloc(?*Result, frontend.crates.items.len);
                 @memset(targets, null);
                 targets[targets.len - 1] = r;
-                var db = try frontend.queries(1);
-                try items.score(&frontend, &db, keep, l.scratch.child_allocator, targets, l.stage);
+                var db = try frontend.queries(l.team.size());
+                try items.score(&frontend, &db, keep, l.scratch.child_allocator, targets, l.stage, l.team);
             }
         }
     }
@@ -326,6 +337,9 @@ fn execute(io: Io, roots: []const S, top: usize, boundary: ?S, jobs: u32, unlock
     defer shared.deinit();
     var libraries: []const *const names.Crate = &.{};
     var prefix: ?*Database = null;
+    const lease = try pool.acquirePool(io, jobs);
+    defer lease.release();
+    const whole: Team = .{ .pool = lease.pool };
     if (vendored or !@import("builtin").is_test) {
         const dir = if (vendored) base.? else try session_mod.pinned(a);
         const previous = current;
@@ -384,9 +398,9 @@ fn execute(io: Io, roots: []const S, top: usize, boundary: ?S, jobs: u32, unlock
         const sys = results[0..pkgs.items.len];
         if (stage != .names) {
             const db = try a.create(Database);
-            db.* = try front.queries(1);
+            db.* = try front.queries(whole.size());
             if (report != null or (vendored and corpus == null)) {
-                try items.score(&front, db, a, backing, targets[0..libraries.len], stage);
+                try items.score(&front, db, a, backing, targets[0..libraries.len], stage, whole);
             } else {
                 var q = db.worker(a, 0);
                 q.query_scratch = backing;
@@ -402,19 +416,19 @@ fn execute(io: Io, roots: []const S, top: usize, boundary: ?S, jobs: u32, unlock
             r.graph_ns = @max(1, graph_ns / sys.len);
             try record(out, .sysroot, pkg, r);
         };
-        if (vendored and corpus == null) return items.summarize(a, pkgs.items, sys, now() - started, 1, stage, true, false, budget.exceeded(), top, failures, w);
+        if (vendored and corpus == null) return items.summarize(a, pkgs.items, sys, now() - started, if (stage == .names) 1 else whole.size(), stage, true, false, budget.exceeded(), top, failures, w);
     }
     if (corpus == null) for (roots) |root| {
         try collect(a, io, root, &packages);
     };
     if (packages.items.len == 0) return error.EmptyCorpus;
-    const lease = try pool.acquirePool(io, jobs);
-    defer lease.release();
     const lanes = try a.alloc(Lane, lease.pool.threadCount());
     for (lanes) |*lane| lane.* = .{ .stage = stage, .report = report, .scratch = .init(backing), .keep = .init(backing), .registry = .init(backing) };
     const dir = corpus orelse try @import("graph.zig").defaultHome(a);
     for (lanes) |*lane| {
         lane.unlocked = unlocked;
+        // One package runs on the calling thread, so it may use the pool itself.
+        lane.team = if (packages.items.len == 1) whole else .{};
         lane.libraries = libraries;
         lane.base = prefix;
         lane.cache = .{ .a = lane.registry.allocator(), .io = io, .src_dir = if (corpus != null) packages.items[0].base else try path.join(a, &.{ dir, "src" }), .index_dir = try path.join(a, &.{ dir, "index" }) };

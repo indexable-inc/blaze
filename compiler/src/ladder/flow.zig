@@ -34,7 +34,16 @@ pub const Counts = struct {
     }
 
     pub fn note(c: *Counts, keep: A, reason: S) !void {
-        if (c.faults.getPtr(reason)) |n| n.* += 1 else try c.faults.put(keep, try keep.dupe(u8, reason), 1);
+        return c.noteMany(keep, reason, 1);
+    }
+
+    fn noteMany(c: *Counts, keep: A, reason: S, many: usize) !void {
+        if (c.faults.getPtr(reason)) |n| n.* += many else try c.faults.put(keep, try keep.dupe(u8, reason), many);
+    }
+
+    pub fn join(c: *Counts, keep: A, part: *const Counts) !void {
+        c.add(part.*);
+        for (part.faults.keys(), part.faults.values()) |key, n| try c.noteMany(keep, key, n);
     }
 
     pub fn lower(c: *Counts, a: A, ts: rust.ty.Types, q: *rust.session.Database.Worker, d: rust.ids.Def, h: *const rust.hir.Body, t: *const rust.typed.Typed) !?S {
