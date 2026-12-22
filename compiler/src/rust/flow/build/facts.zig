@@ -590,7 +590,7 @@ pub fn collect(a: std.mem.Allocator, ts: ty.Types, q: anytype, cache: *types.sol
         .static => {
             const node = q.node(r.item.def);
             if (node != .item_static) return error.GapStaticOrigin;
-            const thread = @import("../../items/data.zig").hasAttribute(q, r.item.def, "thread_local");
+            const thread = @import("../../items/data.zig").hasAttribute(q, r.item.def, .thread_local);
             try facts.statics.put(a, r.item.def, .{ .mutability = if (node.item_static.flags.is_mut) .mut else .not, .thread = thread });
         },
         .const_, .assoc_const => try facts.constants.put(a, r.item.def, {}),

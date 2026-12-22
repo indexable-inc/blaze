@@ -150,7 +150,7 @@ fn checkImpl(q: anytype, d: Def) Error!void {
     }
     if (unsafe_ and !trait.flags.unsafe_) {
         for (q.children(d)) |child| {
-            if (hasAttribute(q, child, "may_dangle")) break;
+            if (hasAttribute(q, child, .may_dangle)) break;
         } else return q.fail(d, "E0199");
     }
     if (!unsafe_ and trait.flags.unsafe_) return q.fail(d, "E0200");

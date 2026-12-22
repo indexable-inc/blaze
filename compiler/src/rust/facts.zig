@@ -246,7 +246,7 @@ const Shared = struct {
             own[@backingInt(Part.scope)] = out.end();
         }
         if (!item(c, d)) return;
-        _ = arena.reset(.{ .retain_with_limit = 1 << 20 });
+        _ = arena.reset(.{ .retain_with_limit = @import("../fast/arena.zig").scratch_kept });
         var walk: Walk(*Shared) = .{ .a = arena.allocator(), .f = s.f, .c = c, .d = d, .part = .shell, .to = s };
         try walk.shell();
         own[@backingInt(Part.shell)] = walk.out.end();

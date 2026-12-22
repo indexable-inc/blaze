@@ -61,6 +61,9 @@ pub const Crate = struct {
     pub fn attrs(c: *const Crate, d: Def) []const Place {
         return c.entries.items[d.index].attrs.items;
     }
+    pub fn askedOf(c: *const Crate, d: Def) @import("../names/attrs.zig").AskedSet {
+        return @import("../names/attrs.zig").asked(c.sources(), c.attrs(d));
+    }
     pub fn gated(_: *const Crate, _: Def) bool {
         return false;
     }

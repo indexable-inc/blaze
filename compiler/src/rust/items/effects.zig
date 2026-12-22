@@ -77,7 +77,7 @@ pub fn unwritten(q: anytype, d: Def) Row {
 
 /// `#[test]`, or below `#[cfg(test)]`.
 fn tested(q: anytype, d: Def) bool {
-    if (data.hasAttribute(q, d, "test")) return true;
+    if (data.hasAttribute(q, d, .@"test")) return true;
     var at: ?Def = d;
     while (at) |x| : (at = q.parent(x)) if (data.underTest(q, x)) return true;
     return false;

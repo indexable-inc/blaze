@@ -316,6 +316,9 @@ pub const Crate = struct {
         const h = c.home(d);
         return h.written.get(d.index) orelse h.metadata.items[d.index].places;
     }
+    pub fn askedOf(c: *const Crate, d: Def) attrs_mod.AskedSet {
+        return c.home(d).metadata.items[d.index].asked;
+    }
     pub fn gated(c: *const Crate, item: Def) bool {
         return c.needs(item) != null;
     }
@@ -711,7 +714,10 @@ pub const Crate = struct {
         var n: usize = 0;
         for (all) |m| n += @intFromBool(m.places.len != 0);
         var places: Sparse([]const Place).Builder = try .init(c.a, all.len, n);
-        for (all, 0..) |m, i| if (m.places.len != 0) places.put(@intCast(i), m.places);
+        for (all, 0..) |m, i| if (m.places.len != 0) {
+            places.put(@intCast(i), m.places);
+            m.asked = attrs_mod.asked(c.buffers.items, m.places);
+        };
         c.written = places.finish();
         c.metadata = .fromOwnedSlice(try attrs_mod.Attrs.share(c.a, c.work, all));
         c.buffers = .fromOwnedSlice(try c.a.dupe(defs.Source, c.buffers.items));
