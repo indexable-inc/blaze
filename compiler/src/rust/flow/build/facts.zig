@@ -66,6 +66,7 @@ pub const Facts = struct {
             .coroutine, .coroutine_closure => error.GapCoroutineOwnership,
             .pattern => error.GapPatternOwnership,
             .param => error.GapParameterOwnership,
+            .closure => error.GapCaptureOwnership,
             else => error.GapCopyAndDropQuery,
         };
     }
@@ -101,6 +102,17 @@ pub const Facts = struct {
                     if (@backingInt(field) > @backingInt(result)) result = field;
                 }
                 if (!complete) return null;
+                break :blk result;
+            },
+            // Captures by reference are references, so the types say all there is to know.
+            .closure => |closure| blk: {
+                const captures = try types.fold.erase(ts, try types.fold.subst(ts, (try solver.closure(closure.def)).captures, closure.args));
+                var result: Behavior = .copy;
+                for (ts.items(captures)) |capture| {
+                    const field = try f.classify(solver, capture.term(), depth + 1) orelse return null;
+                    if (@backingInt(field) > @backingInt(result)) result = field;
+                }
+                if (result == .drop) try f.drop_fields.put(solver.table.a, v, captures);
                 break :blk result;
             },
             .array => |array| blk: {
@@ -224,8 +236,16 @@ pub fn collect(a: std.mem.Allocator, ts: ty.Types, q: anytype, cache: *types.sol
             break :scan;
         }
     };
+    // The solver asks the closure's own item for any other closure.
+    for (t.closures, 0..) |closure, index| {
+        try facts.closures.put(a, closure.def, index);
+        try table.recordClosure(closure);
+    }
     for (columns) |col| for (col) |v| {
         _ = try facts.classify(&solver, v, 0);
+    };
+    for (t.closures) |closure| for (closure.captures) |capture| {
+        _ = try facts.classify(&solver, capture.ty, 0);
     };
     for (h.exprs, 0..) |node, i| if (node == .closure and ts.tag(t.expr_ty[i]) == .coroutine) {
         switch (node.closure.kind) {
@@ -340,23 +360,6 @@ pub fn collect(a: std.mem.Allocator, ts: ty.Types, q: anytype, cache: *types.sol
         slot.value_ptr.* = .{ .def = variant.def, .tag = if (info.kind == .enum_) tag.value_ptr.* else null, .elems = try ts.list(elems) };
     }
     for (t.adjusts) |adj| _ = try facts.classify(&solver, adj.target, 0);
-    for (t.closures, 0..) |closure, index| {
-        try facts.closures.put(a, closure.def, index);
-        for (closure.captures) |capture| _ = try facts.classify(&solver, capture.ty, 0);
-    }
-    for (h.exprs, t.expr_ty) |node, value| {
-        if (node != .closure or ts.tag(value) != .closure) continue;
-        const index = facts.closures.get(node.closure.def) orelse return error.GapClosureInfo;
-        const captures = t.closures[index].captures;
-        for (captures) |cap| {
-            if (cap.mode != .by_value or facts.behavior.get(cap.ty) != .drop) continue;
-            const fields = try a.alloc(ty.Arg, captures.len);
-            for (captures, fields) |capture, *field| field.* = .of(.ty, capture.ty);
-            try facts.drop_fields.put(a, value, try ts.list(fields));
-            try facts.behavior.put(a, value, .drop);
-            break;
-        }
-    }
     for (h.exprs) |node| if (node == .const_block) {
         facts.generics = try types.fold.erase(ts, try q.identity(h.owner));
         break;
