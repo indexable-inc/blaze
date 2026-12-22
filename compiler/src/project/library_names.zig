@@ -1,0 +1,210 @@
+//! The names of the library: its crates as the sources give them, before anybody asks about an item. Most edits of the
+//! compiler change nothing here, so they have an image of their own, on which the answers lie; see library_image.zig.
+const std = @import("std");
+const dense = @import("../store/dense.zig");
+const builtin = @import("builtin");
+const heap_image = @import("../store/heap_image.zig");
+const front = @import("../rust/front.zig");
+const names = @import("../rust/names/crate.zig");
+const graph = @import("../rust/package/mod.zig");
+const files = @import("files.zig");
+const Replay = @import("scripts.zig").Replay;
+const Uses = @import("scripts.zig").Uses;
+const WorkPool = @import("../fast/work_pool.zig").WorkPool;
+const now = @import("../accel/platform.zig").now;
+const Meter = @import("../fast/meter.zig").Meter;
+const sources = @import("sources");
+const Io = std.Io;
+const A = std.mem.Allocator;
+const S = []const u8;
+
+/// Newest first, of each kind. More than one compiler and target share a home, and each image is large.
+const kept = 2;
+
+pub const Root = struct {
+    symbols: *names.Symbols,
+    uses: Uses = .{},
+    // The last one is copied first: the others point to parts of crates.
+    crates: []const *const names.Crate,
+};
+/// What a value of the library can hold: every error that its makers name, and those of the standard library's numbers
+/// and memory.
+pub const usual_errors = A.Error || std.fmt.ParseIntError || error{ Overflow, Underflow, DivisionByZero, NegativeDenominator, UnexpectedRemainder };
+pub const Image = heap_image.Image(Root, sources.names_errors || usual_errors, 0);
+
+/// What the library in `dir` is built from. Its missing script outputs are reported, not refused.
+pub fn plan(a: A, io: std.Io, dir: S, o: graph.Options) !front.Plan {
+    const previous = files.enter(.{ .io = io, .roots = &.{dir} });
+    defer _ = files.enter(previous);
+    var p = try front.Names.sysroot(a, io, dir, o, files.Reader.read);
+    p.scoring = true;
+    return p;
+}
+
+/// The crates in memory.
+pub const Read = struct {
+    front: front.Names,
+    plan: ?front.Plan,
+    /// The outputs of scripts that it was read with.
+    uses: Uses = .{},
+    graph_ns: u64 = 0,
+    graph_instructions: u64 = 0,
+    /// Of all crates together.
+    instructions: u64 = 0,
+};
+
+/// Every crate of the library in `dir` with its names. `home` holds outputs of its build scripts.
+pub fn read(a: A, backing: A, io: Io, dir: S, o: graph.Options, home: ?S, pool: ?*WorkPool) !Read {
+    const start = now();
+    const meter = Meter.start(.thread);
+    var units = try plan(a, io, dir, o);
+    var roots: []const S = &.{dir};
+    var uses: Uses = .{};
+    var replay = if (home) |h| try Replay.open(a, io, h) else null;
+    defer if (replay) |*r| r.close();
+    if (replay) |*r| {
+        uses = try r.outputs(a, &units);
+        roots = try a.dupe(S, &.{ dir, r.store.home });
+    }
+    const planned = now() - start;
+    const instructions = meter.spent();
+    var out = try build(a, backing, io, units, roots, pool);
+    out.uses = uses;
+    out.graph_ns = planned;
+    out.graph_instructions = instructions;
+    return out;
+}
+
+/// The library that `units` describes. The outputs of its scripts are below `roots`, as its sources are.
+pub fn build(a: A, backing: A, io: Io, given: front.Plan, roots: []const S, pool: ?*WorkPool) !Read {
+    var units = given;
+    var made = try front.Names.init(a, &.{});
+    made.lane = .init(backing);
+    errdefer made.lane.deinit();
+    const spent = try files.build(&units, &made, .{ .io = io, .roots = roots }, pool);
+    return .{ .front = made, .plan = units, .instructions = spent };
+}
+
+/// Where an image lies.
+pub const Place = struct {
+    io: Io,
+    home: S,
+    key: heap_image.Key,
+    kind: enum { names, library } = .names,
+
+    /// `scripts` names what makes the outputs of the library's scripts; which there are is in `Root.uses`. Taken
+    /// before the library is read, so what changes meanwhile has another key at the next build.
+    pub fn of(a: A, io: Io, home: S, dir: S, o: graph.Options, scripts: S) !Place {
+        var h = std.crypto.hash.Blake3.init(.{});
+        h.update("library names 1");
+        // Not the program: another one with the same sources writes the same image.
+        h.update(&sources.names);
+        text(&h, heap_image.layout_rules);
+        for ([_]S{ dir, o.host, o.target, scripts }) |s| text(&h, s);
+        for (o.features) |s| text(&h, s);
+        h.update(&.{ @intFromBool(o.default_features), @intFromBool(o.testing), @intFromBool(o.use_lock) });
+        h.update(dense.one(&try tree(a, io, dir)));
+        var key: heap_image.Key = undefined;
+        h.final(&key);
+        return .{ .io = io, .home = home, .key = key };
+    }
+
+    fn text(h: *std.crypto.hash.Blake3, s: S) void {
+        h.update(dense.one(&@as(u64, s.len)));
+        h.update(s);
+    }
+
+    pub const Name = struct { bytes: [80]u8 = undefined };
+    pub fn name(p: Place, buf: *Name) S {
+        return std.fmt.bufPrint(&buf.bytes, "{x}.{t}", .{ p.key, p.kind }) catch unreachable;
+    }
+
+    pub fn open(p: Place) !Io.Dir {
+        const parent = try Io.Dir.openDirAbsolute(p.io, p.home, .{});
+        defer parent.close(p.io);
+        return parent.createDirPathOpen(p.io, ".blaze/store/library", .{ .open_options = .{ .iterate = true } });
+    }
+
+    /// `a` serves all that the library learns from now on.
+    pub fn load(p: Place, a: A) !?Image {
+        const dir = try p.open();
+        defer dir.close(p.io);
+        var buf: Name = .{};
+        return Image.open(p.io, dir, p.name(&buf), p.key, a);
+    }
+
+    /// `strange` gets the error that a value holds and no source names.
+    pub fn save(p: Place, strange: *?anyerror, backing: A, r: *const Read) !void {
+        // `load` refuses there too, so that nothing below is part of that compiler.
+        if (builtin.os.tag == .windows) return error.GapImageMapping;
+        const dir = try p.open();
+        defer dir.close(p.io);
+        var buf: Name = .{};
+        const root: Root = .{ .symbols = r.front.symbols, .uses = r.uses, .crates = r.front.crates.items };
+        _ = try Image.save({}, strange, &.{}, backing, p.io, dir, p.name(&buf), p.key, &root, if (builtin.is_test) 0 else 512 << 20);
+        try prune(p.io, dir, ".names");
+    }
+};
+
+/// Every name, size and time below `dir`. A file cannot change and keep its `ctime`.
+fn tree(a: A, io: Io, dir: S) !u128 {
+    const root = try Io.Dir.openDirAbsolute(io, dir, .{ .iterate = true });
+    defer root.close(io);
+    var walk = try root.walk(a);
+    defer walk.deinit();
+    // The order of a directory is the system's.
+    var sum: u128 = 0;
+    while (try walk.next(io)) |entry| {
+        if (entry.kind == .directory) continue;
+        const stat = try entry.dir.statFile(io, entry.basename, .{ .follow_symlinks = false });
+        if (stat.kind == .sym_link) return error.LibraryHasLink;
+        var h = std.crypto.hash.Blake3.init(.{});
+        h.update(entry.path);
+        for ([_]i128{ stat.size, stat.inode, stat.mtime.nanoseconds, stat.ctime.nanoseconds }) |n| h.update(dense.one(&n));
+        var out: [16]u8 = undefined;
+        h.final(&out);
+        sum +%= @bitCast(out);
+    }
+    return sum;
+}
+
+pub fn prune(io: Io, dir: Io.Dir, kind: S) !void {
+    var times: [kept]i96 = @splat(std.math.minInt(i96));
+    for (0..2) |round| {
+        var it = dir.iterate();
+        while (try it.next(io)) |entry| {
+            if (!std.mem.endsWith(u8, entry.name, kind)) continue;
+            // Another build can remove it first.
+            const stat = dir.statFile(io, entry.name, .{}) catch |err| if (err == error.FileNotFound) continue else return err;
+            const time = stat.mtime.nanoseconds;
+            if (round == 0) {
+                const oldest = std.mem.findMin(i96, &times);
+                times[oldest] = @max(times[oldest], time);
+            } else if (time < std.mem.min(i96, &times)) {
+                var seal: [256]u8 = undefined;
+                for ([_]S{ entry.name, try std.fmt.bufPrint(&seal, "{s}.seal", .{entry.name}) }) |old| dir.deleteFile(io, old) catch |err| if (err != error.FileNotFound) return err;
+            }
+        }
+    }
+}
+
+test "rust.mono old images of the library are removed" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    const t = std.testing;
+    var tmp = t.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    for (0..7) |i| {
+        var name: [16]u8 = undefined;
+        const file = try std.fmt.bufPrint(&name, "{d}.library", .{i});
+        try tmp.dir.writeFile(t.io, .{ .sub_path = file, .data = "" });
+        try tmp.dir.setTimestamps(t.io, file, .{ .modify_timestamp = .{ .new = .{ .nanoseconds = @as(i96, @intCast((i * 5) % 7)) * std.time.ns_per_s } } });
+    }
+    try tmp.dir.writeFile(t.io, .{ .sub_path = "other.names", .data = "" });
+    try prune(t.io, tmp.dir, ".library");
+    var n: usize = 0;
+    var it = tmp.dir.iterate();
+    while (try it.next(t.io)) |_| n += 1;
+    try t.expectEqual(kept + 1, n);
+    // The times 0 to 4.
+    for ([_]S{ "0.library", "3.library", "6.library" }) |old| try t.expectError(error.FileNotFound, tmp.dir.access(t.io, old, .{}));
+}
