@@ -544,17 +544,6 @@ fn constness(c: anytype, t: *const typed.Typed, const_body: bool) !?Fault {
     return null;
 }
 
-fn privacy(ts: ty.Types, q: anytype, b: *const hir.Body, t: *const typed.Typed) !?Fault {
-    for (b.exprs, 0..) |n, i| {
-        const r = t.resolution[i];
-        const def = switch (n) {
-            .field => |x| blk: {
-                const base = ts.get(adjusted(t, x.value));
-                if (base == .tuple) continue;
-                if (base != .adt or r != .field) return error.FieldVisibility;
-                const adt = try q.adt(base.adt.def);
-                if (adt.kind == .enum_) return error.VariantField;
-                break :blk adt.variants[0].fields[r.field];
 /// Whether `d` is the destructor of a type, which runs once, when the value goes. Only the trait's own default calls one.
 fn destructor(q: anytype, owner: ids.Def, d: ids.Def) !bool {
     if (comptime !@hasDecl(@TypeOf(q.*), "lang")) return false;
@@ -566,6 +555,17 @@ fn destructor(q: anytype, owner: ids.Def, d: ids.Def) !bool {
 }
 
 /// Whether the body may name each item that it names.
+fn privacy(ts: ty.Types, q: anytype, b: *const hir.Body, t: *const typed.Typed) !?Fault {
+    for (b.exprs, 0..) |n, i| {
+        const r = t.resolution[i];
+        const def = switch (n) {
+            .field => |x| blk: {
+                const base = ts.get(adjusted(t, x.value));
+                if (base == .tuple) continue;
+                if (base != .adt or r != .field) return error.FieldVisibility;
+                const adt = try q.adt(base.adt.def);
+                if (adt.kind == .enum_) return error.VariantField;
+                break :blk adt.variants[0].fields[r.field];
             },
             .struct_ => |x| {
                 if (r != .item) return error.StructVisibility;
@@ -586,6 +586,7 @@ fn destructor(q: anytype, owner: ids.Def, d: ids.Def) !bool {
             },
             else => continue,
         };
+        if (try destructor(q, b.owner, def)) return .{ .origin = b.expr_origins[i], .code = .explicit_destructor };
         if (!try @import("../visibility.zig").visible(q, def, b.owner)) return .{ .origin = b.expr_origins[i], .code = .private_item };
     }
     return null;
@@ -597,7 +598,6 @@ fn run(a: A, ts: ty.Types, q: anytype, b: *const hir.Body, t: *const typed.Typed
 
 pub fn checked(c: anytype, t: *const typed.Typed) !?Fault {
     const a = c.a;
-        if (try destructor(q, b.owner, def)) return .{ .origin = b.expr_origins[i], .code = .explicit_destructor };
     const ts = c.ts;
     const q = c.q;
     const b = c.b;
