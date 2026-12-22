@@ -484,6 +484,9 @@ test "rust.flow loans through calls, aggregates and stores" {
         .{ "fn f(m:&mut Rp)->Option<&i32> {m.d.as_ref().map(|x| &x.n)} struct Rp{d:Option<Bx>} struct Bx{n:i32} enum Option<T>{N,Y(T)} impl<T> Option<T>{fn as_ref(&self)->Option<&T>{loop{}} fn map<U,F:FnOnce(T)->U>(self,g:F)->Option<U>{loop{}}}", 0 },
         .{ "fn f(x:&(i32,i32))->i32 {let c=|p:&(i32,i32)| p.0; c(x)+c(&(1,2))}", 0 },
         .{ "fn f<'a>(x:&'a (i32,i32))->&'a i32 {let c=|| &x.1; c()}", 0 },
+        .{ "fn f(x:&[i32],y:&(&[i32],i32))->bool {let c=|i:usize| x[i]==y.0[i]; c(1)}", 0 },
+        .{ "fn f(x:&mut [i32]) {let mut c=|i:usize| {x[i]=1;}; c(1); c(2); x[0]=2;}", 0 },
+        .{ "fn f(x:&mut [i32]) {let mut c=|i:usize| {x[i]=1;}; x[0]=2; c(1);}", 503 },
         .{ "fn f(x:&(dyn P+'static)) {x.put();} trait P{} impl dyn P{fn put(&self){}}", 0 },
         // The impl owes, and the method has generics of its own.
         .{ "fn f<T>(x:&(dyn P+'static)) {x.put::<T>();} trait P{} impl dyn P{fn put<T>(&self){}}", 0 },
