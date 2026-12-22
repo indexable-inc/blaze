@@ -304,6 +304,26 @@ test "rust.body expanded functions use item signatures" {
             \\fn named(p:&Pair)->u32 { apply(first_x,Each(p)) }
             \\fn first_x(e:Each)-><u32 as Assoc>::X { e.0.x }
             \\impl Assoc for u32 { type X=u32; }
+            \\enum Either<A,B> { Left(A), Right(B) }
+            \\trait Attempt { type Good; fn good(self)->Self::Good; }
+            \\impl<A,B> Attempt for Either<A,B> { type Good=A; fn good(self)->A { loop {} } }
+            \\fn guess<F:Assoc>()->Either<F,F::X> { loop {} }
+            \\fn good<T:Attempt>(x:T)->T::Good { x.good() }
+            \\fn settled()->u32 { let n:u32=good(guess()); n }
+            \\struct Own<T:?S>(*const T);
+            \\impl<T:?S+Widen<U>,U:?S> Convert<Own<U>> for Own<T> {}
+            \\impl<T:?S> Project for Own<T> { type View=T; fn deref(&self)->&T { loop {} } }
+            \\fn own<T>(x:T)->Own<T> { loop {} }
+            \\impl Parent for Pair {}
+            \\fn erased(p:Pair)->Own<dyn Parent> { own(p) }
+            \\fn erased_call()->Own<dyn Invoke(u32)->u32> { own(|v| v) }
+            \\fn invoked(f:Own<dyn Invoke(u32)->u32>)->u32 { f(1) }
+            \\fn carried<T>(x:&T)->&T { let y=good(wrapped(x)); y }
+            \\fn wrapped<A>(x:A)->Either<A,u8> { loop {} }
+            \\trait Lasting: 'static {}
+            \\impl<T:'static> Lasting for T {}
+            \\fn lasting<T:Lasting>(x:T)->T { x }
+            \\fn lasts()->u32 { lasting(1u32) }
             ;
         }
     };
@@ -348,5 +368,5 @@ test "rust.body expanded functions use item signatures" {
         try std.testing.expectEqual(0, result.faults.len);
         checked += 1;
     }
-    try std.testing.expectEqual(43, checked);
+    try std.testing.expectEqual(56, checked);
 }
