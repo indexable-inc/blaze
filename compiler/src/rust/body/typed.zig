@@ -49,7 +49,7 @@ pub const Capture = struct {
 pub const Closure = struct {
     def: Def,
     kind: ty.ClosureKind,
-    signature: struct { regions: u32, sig: ty.Sig },
+    signature: struct { regions: u32, sig: ty.Sig, constness: ty.Constness = .not },
     captures: []const Capture,
     /// For coroutines.
     yield_ty: ty.Ty = .unit,

@@ -107,7 +107,7 @@ pub fn rangeExpr(b: anytype, x: @FieldType(t.Node, "expr_range")) Error!h.Node {
 }
 pub fn closure(b: anytype, i: I, x: @FieldType(t.Node, "expr_closure")) Error!h.Node {
     if (x.binder.len != 0) return error.ClosureBinder;
-    if (x.flags.is_static or x.flags.is_const or x.flags.is_gen) return error.ClosureFlags;
+    if (x.flags.is_static or x.flags.is_gen) return error.ClosureFlags;
     const def = try b.child(i);
     const saved = b.enter(def);
     defer b.scope = saved;
@@ -116,7 +116,7 @@ pub fn closure(b: anytype, i: I, x: @FieldType(t.Node, "expr_closure")) Error!h.
         const p = b.tree().as(.param, n);
         out.* = .{ .pat = try b.pat(p.pat, true), .ty = try b.optType(p.ty) };
     }
-    return store(b, .{ .def = def, .params = params, .ret = try b.optType(x.ret), .body = try b.expr(x.body), .by_move = x.flags.is_move, .kind = if (x.flags.is_async) .async_closure else .closure });
+    return store(b, .{ .def = def, .params = params, .ret = try b.optType(x.ret), .body = try b.expr(x.body), .by_move = x.flags.is_move, .is_const = x.flags.is_const, .kind = if (x.flags.is_async) .async_closure else .closure });
 }
 fn store(b: anytype, data: h.Closure) Error!h.Node {
     if (b.closures.len == 0) b.closures = try b.a.alloc(h.Closure, 8);

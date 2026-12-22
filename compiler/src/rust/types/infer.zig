@@ -58,7 +58,7 @@ pub const Table = struct {
         for (args, cl.captures) |*arg, cap| arg.* = .of(.ty, cap.ty);
         try self.closures.put(self.a, cl.def, .{
             .kind = cl.kind,
-            .signature = .{ .regions = cl.signature.regions, .sig = cl.signature.sig, .constness = .not, .has_self = false },
+            .signature = .{ .regions = cl.signature.regions, .sig = cl.signature.sig, .constness = cl.signature.constness, .has_self = false },
             .captures = try self.ts.list(args),
         });
     }

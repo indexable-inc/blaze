@@ -211,10 +211,16 @@ pub fn infer(c: anytype, e: E, x: *const h.Closure, hint: ?T) anyerror!T {
     const saved_frame = c.suspension;
     defer c.suspension = saved_frame;
     c.suspension = try @import("coroutine.zig").begin(c, x, args);
+    const calls_const = comptime @hasField(@TypeOf(c.*), "const_context");
+    const saved_const = if (calls_const) c.const_context;
+    defer if (calls_const) {
+        c.const_context = saved_const;
+    };
+    if (calls_const) c.const_context = if (x.is_const) .maybe else .not;
     _ = try c.expr(x.body, c.output);
     args[x.params.len] = .of(.ty, c.output);
     const sig = try c.ts.make(.{ .sig = .{ .tys = try c.ts.list(args), .flags = .{}, .abi = .empty } });
-    var out: t.Closure = .{ .def = x.def, .kind = .fn_, .signature = .{ .regions = if (regions != 0) regions else elided, .sig = sig }, .captures = &.{} };
+    var out: t.Closure = .{ .def = x.def, .kind = .fn_, .signature = .{ .regions = if (regions != 0) regions else elided, .sig = sig, .constness = if (x.is_const) .const_ else .not }, .captures = &.{} };
     try capture(c, &scope, x, &out);
     const result = try @import("coroutine.zig").resultType(c, x, &out);
     try c.lambda.index.put(c.a, x.def, c.lambda.closures.items.len);
@@ -268,7 +274,7 @@ pub fn prove(c: anytype, s: anytype, pred: T) anyerror!?Result {
     if (try @import("coroutine.zig").prove(c, pred)) |ok| return if (ok) solve.yes else solve.no(pred);
     const quantified = switch (c.ts.get(pred)) {
         inline .is_trait, .is_projection => |p| blk: {
-            // Whether a closure is const is not decided here.
+            // The solver decides whether a closure is const.
             if (comptime @hasField(@TypeOf(p), "constness")) if (p.constness != .not) return null;
             const args = c.ts.items(p.args);
             if (args.len != 2 or c.ts.tag(c.table.shallow(args[0].term())) != .closure) return null;
