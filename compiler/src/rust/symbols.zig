@@ -97,6 +97,7 @@ const words = blk: {
         "rustfmt",
         "should_panic",
         "stable",
+        "target_feature",
         "test",
         "thread_local",
         "used",

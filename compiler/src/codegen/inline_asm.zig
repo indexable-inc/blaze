@@ -85,7 +85,7 @@ const Maker = struct {
     comments: asmr.Comments,
     /// One for each operand. Null for what is no register, or one that only a clobber names.
     places: []?Place,
-    /// Through which general register a narrow mask passes: one that holds nothing when masks move.
+    /// Through which general register a value goes that `passes`: one that holds nothing then.
     passing: u5 = 0,
     /// Taken while the inputs are read, and while the outputs are written.
     early: Set = .{},
@@ -157,7 +157,7 @@ const Maker = struct {
             // Only the names of ymm and zmm registers say that the processor has 32 and 64 bytes.
             if (!m.arm and p.file == .vector and ((n == 32 and op.name[0] != 'x') or (n == 64 and op.name[0] == 'z'))) continue;
             const whole = n == 1 or n == 2 or n == 4 or n == 8 or n == 16;
-            const ok = whole and if (p.file == .mask) n <= 8 else if (p.file == .vector) n <= 16 and (m.arm or n >= 4) else if (m.arm) n <= 8 else if (byte) n == 1 else n >= 2 and n <= 8;
+            const ok = whole and if (p.file == .mask) n <= 8 else if (p.file == .vector) n <= 16 and n >= 2 else if (m.arm) n <= 8 else if (byte) n == 1 else n >= 2 and n <= 8;
             if (!ok) return error.RegisterOperand;
         }
     }
@@ -269,6 +269,11 @@ const Maker = struct {
 
     // Code.
 
+    /// Whether it goes through a general register, or may.
+    fn passes(m: *const Maker, p: Place, slot: Slot) bool {
+        return p.file == .mask or (!m.arm and p.file == .vector and slot.size == 2);
+    }
+
     fn move(m: *Maker, p: Place, slot: Slot, base: u5, load: bool) Error!void {
         const from = try m.registerName(.{ .file = .gp, .n = base }, 8);
         if (m.arm) {
@@ -283,6 +288,15 @@ const Maker = struct {
             }
             // The upper half has only the names of AVX-512.
             const v = if (p.n > 15) "v" else "";
+            if (slot.size == 2) {
+                // Only new processors move two bytes between memory and a vector.
+                const through: Place = .{ .file = .gp, .n = m.passing };
+                if (load) try m.move(through, slot, base, true);
+                const word = try m.registerName(through, 4);
+                if (load) return m.say("{s}movd xmm{d}, {s}", .{ v, p.n, word });
+                try m.say("{s}movd {s}, xmm{d}", .{ v, word, p.n });
+                return m.move(through, slot, base, false);
+            }
             const op = switch (slot.size) {
                 4 => "movss",
                 8 => "movsd",
@@ -365,13 +379,13 @@ const Maker = struct {
         if (m.arm) try m.say("sub sp, sp, #{d}", .{size}) else try m.say("sub rsp, {d}", .{size});
         for (saved.items) |row| try m.stack(row[0], row[1], width, sp, false);
         if (outputs) try m.stack(.{ .file = .gp, .n = out_base }, 0, 8, sp, false);
-        // Masks come first, since one passes through `rax`, which no convention has for a pointer.
-        for (m.b.operands, m.places) |op, place| if (op == .reg and op.reg.in != null and place.?.file == .mask) try m.move(place.?, op.reg.in.?, in_base, true);
+        // These come first, since they go through `rax`, which no convention has for a pointer.
+        for (m.b.operands, m.places) |op, place| if (op == .reg) if (op.reg.in) |slot| if (m.passes(place.?, slot)) try m.move(place.?, slot, in_base, true);
         // The register with their address comes last.
         for ([_]bool{ false, true }) |last| for (m.b.operands, m.places) |op, place| {
             if (op != .reg or op.reg.in == null) continue;
             const p = place.?;
-            if (p.file == .mask) continue;
+            if (m.passes(p, op.reg.in.?)) continue;
             if ((p.file == .gp and p.n == in_base) == last) try m.move(p, op.reg.in.?, in_base, true);
         };
 
@@ -392,12 +406,12 @@ const Maker = struct {
                 try m.o.bind(std.fmt.comptimePrint("{c}exit", .{asmr.target_mark}));
             }
             if (outputs) try m.stack(.{ .file = .gp, .n = free[0] }, 0, 8, sp, true);
-            for (m.b.operands, m.places) |op, place| if (op == .reg and place != null and place.?.file != .mask) if (op.reg.out) |slot| try m.move(place.?, slot, free[0], false);
+            for (m.b.operands, m.places) |op, place| if (op == .reg) if (op.reg.out) |slot| if (!m.passes(place.?, slot)) try m.move(place.?, slot, free[0], false);
             // Every general register but these two is stored by now.
             m.passing = for ([_]u5{ 0, 1, 2 }) |n| {
                 if (n != free[0] and n != free[1]) break n;
             } else unreachable;
-            for (m.b.operands, m.places) |op, place| if (op == .reg and place != null and place.?.file == .mask) if (op.reg.out) |slot| try m.move(place.?, slot, free[0], false);
+            for (m.b.operands, m.places) |op, place| if (op == .reg) if (op.reg.out) |slot| if (m.passes(place.?, slot)) try m.move(place.?, slot, free[0], false);
             if (m.b.exit) |at| try m.move(.{ .file = .gp, .n = free[1] }, .{ .offset = at, .size = 8 }, free[0], false);
             // Upper halves that hold something make the SSE code of the caller slow.
             for (m.b.operands) |op| if (op == .reg) {
@@ -543,6 +557,10 @@ test "codegen.inline_asm the registers and the frame of a block" {
                 .{ .reg = .{ .name = "k0", .explicit = true, .written = true, .late = true } },
             },
         }, .same = "sub rsp,24; mov [rsp],rsi; movzx eax,word ptr [rdi]; kmovw k1,eax; kmovq k3,[rdi+8]; vmovups zmm5,[rdi+64]; vmovsd xmm20,[rdi+16]; vpaddd zmm5 {k1},zmm20,zmm5; vmovdqa ymm5,ymm1; mov r11,[rsp]; vmovups [r11],zmm5; kmovw eax,k1; mov [r11+64],ax; vzeroupper; add rsp,24; ret" },
+        .{ .target = .sysv, .block = .{
+            .template = &.{.{ .text = "nop" }},
+            .operands = &.{ .{ .reg = .{ .name = "xmm_reg", .written = true, .in = .{ .offset = 6, .size = 2 }, .out = .{ .offset = 0, .size = 2 } } }, .{ .reg = .{ .name = "eax", .explicit = true, .written = true, .in = .{ .offset = 0, .size = 4 }, .out = .{ .offset = 4, .size = 4 } } } },
+        }, .same = "sub rsp,24; mov [rsp],rsi; movzx eax,word ptr [rdi+6]; movd xmm5,eax; mov eax,[rdi]; nop; mov r11,[rsp]; mov [r11+4],eax; movd eax,xmm5; mov [r11],ax; add rsp,24; ret" },
         // A label leaves with its number.
         .{ .target = .aapcs64, .block = .{ .template = &.{ .{ .text = "b " }, .{ .operand = .{ .index = 0 } } }, .operands = &.{.{ .label = 0 }}, .exit = 0 }, .same = "sub sp,sp,#16; str x30,[sp,#8]; str x0,[sp]; b 7f; mov w17,0; b 8f; 7: mov w17,1; b 8f; 8: ldr x16,[sp]; str x17,[x16]; ldr x30,[sp,#8]; add sp,sp,#16; ret" },
     }) |row| {
