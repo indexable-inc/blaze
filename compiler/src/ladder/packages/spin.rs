@@ -1,0 +1,3 @@
+//! spin = "=0.12.3"
+use spin::{Barrier, Lazy, Mutex, Once, RwLock};
+fn main() { static L: Lazy<Vec<u8>> = Lazy::new(|| { println!("init"); vec![1, 2] }); static O: Once<u8> = Once::new(); println!("{} {} {:?} {} {:?}", L.len(), L[1], O.get(), O.call_once(|| 4), O.get()); let m = Mutex::new(0); let b = Barrier::new(3); let n: usize = std::thread::scope(|s| (0..3).map(|_| s.spawn(|| { for _ in 0..500 { *m.lock() += 1; } b.wait().is_leader() as usize })).collect::<Vec<_>>().into_iter().map(|h| h.join().unwrap()).sum()); println!("{} {n}", m.lock()); let r = RwLock::new(1); let a = r.read(); println!("{:?} {}", r.try_write().is_none(), r.reader_count()); drop(a); *r.write() = 9; println!("{r:?}"); }

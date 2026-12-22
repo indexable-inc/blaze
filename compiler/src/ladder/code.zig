@@ -105,6 +105,7 @@ const Stats = struct {
 pub fn run(a: A, io: Io, roots: []const S, opts: ladder.Options, w: *Io.Writer) !u8 {
     if (opts.rung == .code) {
         if (opts.oracle or opts.all_files) return error.CodeRequiresPackageRoots;
+        if (opts.stored) |dir| return names.runStored(io, roots, opts.top, opts.jobs, opts.target, dir, w);
         return names.runStage(a, io, roots, opts.top, opts.names_root, opts.jobs, opts.unlocked, opts.target, if (opts.twice) .twice else .code, opts.failures, w);
     }
     if (!supported) return error.GapNativeTarget;
@@ -122,7 +123,6 @@ pub fn run(a: A, io: Io, roots: []const S, opts: ladder.Options, w: *Io.Writer) 
     const start = now();
     const meter = @import("../fast/meter.zig").Meter.start(.process);
     var lib = try library.Library.load(a, std.heap.smp_allocator, io, .{}, lease.pool);
-    defer @import("../project/commands.zig").keep(&lib, w);
     const loaded = now() - start;
     var batch: Batch = .{
         .io = io,
@@ -134,7 +134,7 @@ pub fn run(a: A, io: Io, roots: []const S, opts: ladder.Options, w: *Io.Writer) 
     lease.pool.parallelForSteal(samples.items.len, &batch, Batch.one);
     if (batch.unwritten) |err| return err;
     var steady = true;
-    if (chosen.items.len != 0) batch.matched += try packages.run(std.heap.smp_allocator, io, &lib, batch.oracles, chosen.items, try library_cfg.panic(), lease.pool, if (opts.twice or opts.only == null) &steady else null, w);
+    if (chosen.items.len != 0) batch.matched += try packages.run(std.heap.smp_allocator, io, &lib, batch.oracles, chosen.items, try library_cfg.panic(), lease.pool, if (opts.twice) &steady else null, w);
     try w.print("run: {d}/{d} programs match rustc, {d:.1}s, of which the library {d:.1}s, {d:.0} G instructions\n", .{ batch.matched, total, @as(f64, @floatFromInt(now() - start)) / 1e9, @as(f64, @floatFromInt(loaded)) / 1e9, @as(f64, @floatFromInt(meter.spent())) / 1e9 });
     return @intFromBool(batch.matched != total or !steady);
 }

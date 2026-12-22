@@ -22,7 +22,8 @@ library. macOS only. The worker applies the same profile, then replaces itself
 with exactly that image. `Program.library` is the one library it may open. `Program.tools` lets it start
 our shims, which only ask the driver: see "Programs that a script starts". The memory limit samples the
 script process, not its children. A child that leaves the process group can outlive the script, still
-confined, until its CPU limit. Processor time bounds the script's work; the clock (60 s) only ends one that
+confined, until its CPU limit. The driver gives every limit (`Limits`), and
+no key holds one: a run that met one is reported with its name and size and never stored. Processor time bounds the script's work; the clock (60 s) only ends one that
 sleeps for ever, so a loaded machine refuses nothing.
 
 Only use these workers with compiler fixtures pending platform validation.
@@ -76,6 +77,15 @@ attribute takes its item once every `cfg` on it holds, and its answer replaces t
 attribute nothing defines waits until no import or call can bring one. Derives in front of an attribute macro
 run on the item as it stood there (`names/replaced.zig`). `Span::def_site()` is still refused by name.
 
+## What a script reads
+
+Its package, its dependencies' OUT_DIRs, and the package of each direct dependency whose `links` metadata it
+gets (`Image.published`): cxx-build links the headers that `DEP_CXXBRIDGE1_HEADER` names. That last grant is only for
+packages of the registry. `corpus.intact` holds the directory against the archive before the script starts, and refuses
+one with a file more, less or other than the checksum covers. The checksum is in `modules.run`.
+A link in OUT_DIR to anything else is refused with its name, before the first C command and each time their number
+doubles, not only after the whole build.
+
 ## Programs that a script starts
 
 `tool_broker.zig`. A script finds only our shims by name (`rustc`, `pkg-config`, `cc`, `c++`, `clang`, `gcc`, `ar`,
@@ -89,9 +99,9 @@ status as "feature missing". The records name what each script asked. A new comp
 questions again, and only a script whose answers changed runs again.
 
 The C toolchain: the driver checks the command (`native_tool.zig`) and runs the pinned Zig as a second guest:
-- it reads the package, its dependencies' OUT_DIRs and Zig's library, and writes OUT_DIR and a cache
+- it reads what the script reads and Zig's library, and writes OUT_DIR and a cache
   that is deleted with the script. No network, and no program but itself.
-- it has its own limits (`TOOL` in `worker.c`).
+- it has its own limits (`Limits.tool` in `mod.zig`).
 - a flag that `native_tool.zig` does not list, a target Zig has no headers for, and a limit that is hit
   fail the script by name. A compile error is an answer, and the script sees it.
 The digest of Zig and its library is part of the tool set and of each script's inputs.
@@ -115,7 +125,7 @@ it says as an output for checking only: `Output.without` names the libraries, al
 the scripts of the top 300 (`--all`: 5,000) into `<corpus>/host/`; the ladder then replays them and
 never runs one. It also compiles the program of each macro crate that a root needs. A script it cannot run is refused by name and its crate keeps `gap: build outputs`.
 The scripts of all roots are collected first (`ladder/script_queue.zig`). Each distinct program compiles
-once, by this compiler, in one of four processes, the one that most roots wait for first. A crash costs its
+once, by this compiler, in one of four processes, the one that most roots wait for first. A crash, or a compile that passes `longest` (`ladder/scripts.zig`), costs its
 own script. A run that stops goes on from there when it is started again.
 Checkouts share the store. A run writes beside what is there and moves readers to its outputs by
 replacing one file, `ready-<scheme>`, never to fewer outputs than they had. The scheme is computed from

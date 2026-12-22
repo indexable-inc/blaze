@@ -80,7 +80,7 @@ pub const World = struct {
         const r = &w.rows[w.end];
         var it = std.mem.tokenizeScalar(u8, rule, ' ');
         const h = w.ts.get(try w.goal(it.next().?)).is_trait;
-        r.im = .{ .trait = .{ .def = h.trait, .args = h.args, .polarity = h.polarity, .constness = h.constness }, .self = w.ts.items(h.args)[0].term(), .items = if (h.trait == id('J')) &.{comptime id('$')} else &.{}, .has_defaults = false };
+        r.im = .{ .trait = .{ .def = h.trait, .args = h.args, .polarity = h.polarity, .constness = h.constness, .any_lifetimes = try @import("../outlives.zig").takesAny(w.ts, h.args) }, .self = w.ts.items(h.args)[0].term(), .items = if (h.trait == id('J')) &.{comptime id('$')} else &.{}, .has_defaults = false };
         for (&r.bound) |*b| b.* = try w.goal(it.next() orelse break);
         if (it.next() != null) return error.BadRule;
         r.g = gens(if (contains(rule, '1')) 2 else if (contains(rule, '0')) 1 else 0);
@@ -450,7 +450,8 @@ test "rust.types adapter chain throughput and recursion limits" {
         std.debug.print("adapter bytes={d} cold_ns={d} cached_ns={d} samples={d}\n", .{ text.len, cold, elapsed, n });
     }
     try std.testing.expect((try s.prove(try w.goal("Wi"))).status == .ambiguous);
-    // rustc goes 128 goals deep. Of a deeper chain nothing is known, whatever its end is.
+    s.limit = 128;
+    // Of a deeper chain nothing is known, whatever its end is.
     const hundred = adapters ++ adapters ++ adapters ++ adapters ++ adapters;
     try std.testing.expect((try s.prove(try w.goal("I" ++ hundred ++ adapters ++ adapters ++ "b"))).status == .overflow);
     try std.testing.expect((try s.prove(try w.goal("I" ++ hundred ++ "b"))).status == .no);
@@ -459,7 +460,7 @@ test "rust.types adapter chain throughput and recursion limits" {
     s.limit = 20;
     try std.testing.expect((try s.prove(try w.goal("I" ++ adapters ++ adapters ++ "0"))).status == .overflow);
     s.limit = 128;
-    const actual = try s.selectImpl(id('M'), ts.get(try w.goal("Mi")).is_trait.args);
+    const actual = try s.selectImpl(id('M'), ts.field(try w.goal("Mi"), .is_trait, .args));
     try std.testing.expectEqual(id(concrete), actual.?.def);
     var nested = try w.parse("t%m%i");
     const rows = table.rows.len;
@@ -473,7 +474,8 @@ test "rust.types adapter chain throughput and recursion limits" {
     try std.testing.expect((try other.normalize(&again)).status == .yes);
     try std.testing.expectEqual(nested, again);
     try std.testing.expectEqual(builds, cache.normalizations.load(.monotonic));
-    // A finished closure's proof is kept, in either size of cache. One that this table still infers is asked again.
+    // A finished closure's proof is kept, in either size of cache. One that this table still infers is asked again
+    // when the closure learns something.
     for ([_]struct { bool, bool, usize }{ .{ false, false, 1 }, .{ true, false, 1 }, .{ true, true, 2 } }) |case| {
         const wide, const open, const asked = case;
         var kept: root.Cache = .{};
@@ -483,7 +485,10 @@ test "rust.types adapter chain throughput and recursion limits" {
         defer s.cache = &cache;
         if (open) try table.setClosure(id('h'), try w.callable(id('h')));
         defer _ = table.closures.remove(id('h'));
-        for (0..2) |_| try std.testing.expectEqual(.yes, (try s.prove(try w.goal("Ch"))).status);
+        for (0..2) |_| {
+            for (0..2) |_| try std.testing.expectEqual(.yes, (try s.prove(try w.goal("Ch"))).status);
+            if (open) try table.setClosure(id('h'), try w.callable(id('h')));
+        }
         try std.testing.expectEqual(asked, kept.evaluations.load(.monotonic));
     }
     const x = try table.fresh(.ty, .general);

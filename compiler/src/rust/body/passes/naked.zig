@@ -33,7 +33,7 @@ pub fn check(q: anytype, b: *const hir.Body) !?Fault {
         return .{ .code = .naked_attribute, .origin = b.expr_origins[@backingInt(b.value)] };
     }
     // The text would rely on a convention that is not written down. rustc wants a feature for it.
-    if (q.types.get((try q.signature(b.owner)).sig).sig.abi == .empty) return error.GapNakedRustAbi;
+    if (q.types.field((try q.signature(b.owner)).sig, .sig, .abi) == .empty) return error.GapNakedRustAbi;
     return null;
 }
 

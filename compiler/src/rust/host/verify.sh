@@ -36,7 +36,7 @@ printf '#include <stdio.h>\n#ifndef __linux__\n#error host\n#endif\nint g(void) 
 echo 'char big[1500000000] = {1};' >"$root/csrc/big.c"
 sed '/^#\[proc_macro/d' src/rust/host/fixture_macros.rs >"$root/macros.rs"
 { echo '#![feature(proc_macro_span)]'; cat src/rust/host/macro_program.rs -; } >"$root/macro_program.rs" <<'RUST'
-static ENTRIES: [Entry; 13] = [
+static ENTRIES: [Entry; 14] = [
     Entry { client: Client::expand1(macros::same), attribute: 0 },
     Entry { client: Client::expand1(macros::opens), attribute: 0 },
     Entry { client: Client::expand1(macros::show), attribute: 0 },
@@ -50,6 +50,7 @@ static ENTRIES: [Entry; 13] = [
     Entry { client: Client::expand1(macros::real), attribute: 0 },
     Entry { client: Client::expand1(macros::keeps), attribute: 0 },
     Entry { client: Client::expand1(macros::tells), attribute: 0 },
+    Entry { client: Client::expand1(macros::counts), attribute: 0 },
 ];
 mod macros;
 RUST
@@ -66,7 +67,7 @@ export BLAZE_HOST_SDK="$(xcrun --show-sdk-path)"
 python3 -I src/rust/host/startup.py "$root"
 zig build check -j2
 BLAZE_TEST_JOBS=2 zig build test -j2 -Dfilter=rust.host
-env -i "$root/worker" "$root/client.dylib" "$root/src" "$root/macros" "$root/dependency" >/dev/null
+env -i "$root/worker" 5,67108864,5000000000,900000000000,268435456 "$root/client.dylib" "$root/src" "$root/macros" "$root/dependency" >/dev/null
 zig run -j2 -O ReleaseFast src/rust/host/bench.zig
 cd src/rust/host
 printf 'test { _ = @import("src_compiler/rust/host/spawn.zig"); }\n' >"$root/spawn_test.zig"

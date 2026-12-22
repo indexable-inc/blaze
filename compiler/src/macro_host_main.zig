@@ -14,15 +14,18 @@ export fn blaze_macro_answer(entries: [*]const Entry, count: usize, packet: [*]c
 }
 
 fn serve(entries: []const Entry, packet: []const u8, refused: batch.Refused) !void {
+    // What a macro prints goes to the messages: the compiler reads only answers from descriptor 1.
+    const answers = std.c.dup(1);
+    if (answers < 0 or std.c.dup2(2, 1) < 0) return error.OutputUnavailable;
     var arena = std.heap.ArenaAllocator.init(std.heap.c_allocator);
     defer arena.deinit();
     const a = arena.allocator();
     const registry = try a.alloc(batch.Registration, entries.len);
     for (registry, entries) |*r, e| r.* = .{ .entry = e.client, .attribute = e.attribute != 0 };
     var statics: @import("rust/host/statics.zig").Statics = try .of(a, entries.ptr);
-    var rest: []const u8 = try batch.serve(a, registry, packet, refused, &statics, quiet);
+    var rest: []const u8 = try batch.serve(a, std.heap.c_allocator, registry, packet, refused, &statics, quiet);
     while (rest.len != 0) {
-        const n = std.c.write(1, rest.ptr, rest.len);
+        const n = std.c.write(answers, rest.ptr, rest.len);
         if (n <= 0) return error.WriteFailed;
         rest = rest[@intCast(n)..];
     }
@@ -30,5 +33,6 @@ fn serve(entries: []const Entry, packet: []const u8, refused: batch.Refused) !vo
 
 /// Macros often panic on no tokens, which says nothing to anybody.
 fn quiet() void {
+    _ = std.c.close(1);
     _ = std.c.close(2);
 }
