@@ -6,6 +6,7 @@ const std = @import("std");
 const IdMap = @import("../map.zig").Map;
 const ty = @import("ty.zig");
 const fold = @import("fold.zig");
+const query = @import("query.zig");
 const Def = @import("../ids.zig").Def;
 const Expr = @import("../ids.zig").Expr;
 const Term = ty.Term;
@@ -247,6 +248,19 @@ pub fn formed(ts: ty.Types, q: anytype, def: Def, comptime fields: bool) ![]cons
     return kept.toOwnedSlice(ts.allocator());
 }
 
+/// The bounds that the trait of a projection puts on its own parameters: whoever names the item owes them.
+pub fn behind(ts: ty.Types, q: anytype, alias: @FieldType(ty.Kind, "alias")) ![]const Bound {
+    if (alias.kind != .projection) return &.{};
+    const tr = q.parent(alias.def) orelse return error.MissingProjectionParent;
+    const args = try query.front(q, ts, tr, alias.args);
+    var list: std.ArrayList(Bound) = .empty;
+    for (try q.predicates(tr)) |p| if (is(ts, p)) {
+        const said = try instance(ts, p, args);
+        if (!said.binder) try list.append(ts.allocator(), .{ .subject = said.subject, .bound = said.bound });
+    };
+    return list.items;
+}
+
 /// What the regions and parameters of `terms` satisfy if each of them is well formed.
 pub fn granted(ts: ty.Types, q: anytype, terms: []const Term) ![]const Bound {
     var walk: Formed(@TypeOf(q), true) = .{ .ts = ts, .q = q };
@@ -286,7 +300,11 @@ fn Formed(comptime Q: type, comptime fields: bool) type {
                         for (variant.fields) |f| _ = try w.visit(try fold.subst(w.ts, try w.q.typeOf(f), x.args));
                     };
                 },
-                .alias, .fn_ptr, .dynamic => return t,
+                .alias => |x| {
+                    for (try behind(w.ts, w.q, x)) |b| try w.need(b.subject, b.bound);
+                    return t;
+                },
+                .fn_ptr, .dynamic => return t,
                 else => {},
             }
             return fold.mapChildren(w.ts, t, w);
