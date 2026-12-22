@@ -30,8 +30,8 @@ fn unsizes(c: anytype, e: E, from: T, to: T) !bool {
     if (structural and try eq(&c.table, a, b)) return false;
     // `&1` is a `&dyn Debug` whichever integer it turns out to be.
     if ((y == .dynamic or structural or x == .param) and !(x == .infer and x.infer.kind == .general) and y != .infer and a != b) {
-        if (x == .param and y != .dynamic and y != .param and y != .slice and y != .adt) return false;
-        if (x == .param and y != .dynamic and c.q.lang(.unsize) == null) return false;
+        // Only a bound makes a parameter unsize to such a type. Without one, `&T` can still deref to it.
+        if (x == .param and y != .dynamic and !try @import("join.zig").proves(c, .unsize, a, b)) return false;
         const tr = c.q.lang(.unsize) orelse return error.MissingUnsize;
         const args = try c.ts.list(&.{ .of(.ty, a), .of(.ty, b) });
         const pred = try c.ts.make(.{ .is_trait = .{ .trait = tr, .args = args, .regions = 0, .constness = .not, .polarity = .positive } });
