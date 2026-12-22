@@ -179,7 +179,7 @@ sldt r10w; sldt eax; sldt r9; sldt [rax]; sldt word ptr [r10]; str r10w; str ecx
     for i in "eq lt le neq nlt nle".split(): out += [f"vpcmp{i}ud k1, zmm1, zmm2", f"vpcmp{i}uq k1, zmm1, [rax]"] + [f"vpcmp{i}{c} k3, zmm1, zmm2" for c in "bwdq" if i != "eq"]
     out += ["vpclmulqdq ymm0, ymm1, ymm9, 0x11", "vpshufd ymm0, ymm9, 0xe4", "vpalignr ymm0, ymm1, ymm2, 8", "vshufps ymm0, ymm1, [rax], 1"]
     for i in "permilps permilpd psrlvd psrlvq psravd psllvd psllvq pdpbssd pdpbssds pdpbsud pdpbsuds pdpbuud pdpbuuds pdpwsud pdpwsuds pdpwusd pdpwusds pdpwuud pdpwuuds".split(): out += three(i)
-    out += ["vpermd ymm0, ymm9, ymm2", "vpermps ymm8, ymm1, [rax]", "vtestps xmm0, xmm9", "vtestps ymm9, ymm0", "vtestpd ymm0, [rax]"]
+    out += ["vpermd ymm0, ymm9, ymm2", "vpermps ymm8, ymm1, [rax]", "vtestps xmm0, xmm9", "vtestps ymm9, ymm0", "vtestpd ymm0, [rax]", "{evex} vpaddd xmm0, xmm1, xmm2", "{vex} vpaddd xmm0, xmm1, xmm2"]
     # The bytes of an element and of an index.
     for i, e, x in (("pgatherdd", 4, 4), ("pgatherdq", 8, 4), ("pgatherqd", 4, 8), ("pgatherqq", 8, 8), ("gatherdps", 4, 4), ("gatherdpd", 8, 4), ("gatherqps", 4, 8), ("gatherqpd", 8, 8)):
         for wide in (16, 32):
@@ -222,7 +222,7 @@ def evex():
             gather = any(k[-1] in "xyz" and k[0].isdigit() for some in kinds for k in some)
             # An instruction that reads a register twice, or a gather whose registers meet, is no case.
             if len(set(re.sub("[xyz]mm", "", p) for p in parts if "mm" in p and "[" not in p)) < sum("mm" in p and "[" not in p for p in parts): continue
-            if form == "v": parts = [re.sub(r"mm(\d+)", lambda m: f"mm{int(m[1]) % 16}", p) for p in parts]
+            if form in "vx": parts = [re.sub(r"mm(\d+)", lambda m: f"mm{int(m[1]) % 16}", p) for p in parts]
             # LLVM has two forms of these, and takes the shorter.
             if name.startswith("vmov") and form == "v" and not isa: continue
             if name.startswith("v") and form == "e" and not isa and all("mm" not in p or int(re.search(r"mm(\d+)", p)[1]) < 16 and p[0] != "z" for p in parts): continue
@@ -234,9 +234,9 @@ def evex():
             if not isa and n % 2 and form == "e":
                 last = "{%s-sae}" % ["rn", "rd", "ru", "rz"][n // 2 % 4] if "e" in flags else "{sae}" if "s" in flags else ""
                 if last: parts.insert(len(parts) - (kinds[-1][0] in "idq" and len(kinds) > 2), last)
-            out.append(name + " " + ", ".join(parts))
+            out.append("{vex} " * (form == "x") + name + " " + ", ".join(parts))
     for line in open(os.path.join(ROOT, "x86_64", "vendor_texts.txt")):
-        for t in line.split("|")[1].strip().replace("#", "4").replace("@", "").replace("$", "").split(";"): out.append(t)
+        for t in re.sub(r"^\{\w+\}", "", line.split("|")[1].strip()).replace("#", "4").replace("@", "").replace("$", "").split(";"): out.append(t)
     return sorted(set(out))
 
 def text(path):
@@ -266,7 +266,7 @@ mov %rax, %cr0; movq %cr3, %rax; mov %rax, %dr7; mov %ax, %ds; movw %ax, %ds; mo
 movl %fs:(%r11d), %r10d; movq %gs:8(%eax,%ecx,4), %rax; leal (%edi), %eax; sldtw %r10w; sldt %r10w; strq %rax; str (%rax); vmreadq %r11, %r10; vmread %r11, (%r10); vmwrite %r11, %r10; vmptrld (%r10); mov 0x1a8 (% rdi), % r8; vaddps %zmm1, %zmm2, %zmm3 {% k1}
 fnstenv (%r8); stmxcsr 0x18(%r8); ldmxcsr (%rsp); fldl (%rax); flds (%rax); fldt (%rax); fstpl (%rax); fstps (%rsp); fstpt 16(%rax); fnstcw (%rsp); fldcw 2(%rsp); fxsave (%rax); fxsave64 (%rax); xsave64 (%rdi); fnstsw %ax; clflush (%rax); prefetchnta (%rax); prefetcht0 64(%rax)
 movq %rax, %xmm0; movq %xmm3, %r8; movq %xmm1, %xmm0; movq (%rax), %xmm0; movq %xmm0, (%rax); movd %eax, %xmm0; movss (%rax), %xmm1; movsd %xmm1, 8(%rsp); movups %xmm0, (%rax); movaps %xmm6, 0x10(%rsp); movdqa (%rsi), %xmm0; pshufd $0xe4, %xmm1, %xmm0; pslldq $8, %xmm1; paddq %xmm1, %xmm2; vpaddd %ymm1, %ymm2, %ymm3; vpxor (%rax), %xmm9, %xmm8; cvtsi2sdq %rax, %xmm0; cvtsi2sdl (%rax), %xmm0; cvtsi2sd %eax, %xmm1; cvtsi2ssq (%rax), %xmm9; cvttsd2si %xmm0, %rax; vextracti128 $1, %ymm0, %xmm1; vinserti128 $1, %xmm0, %ymm1, %ymm2; vfmadd231ps %ymm0, %ymm1, %ymm2; vcvtpd2dqx (%rax), %xmm0; vcvtpd2dqy (%rax), %xmm0; vcvtpd2dq %ymm0, %xmm1; vzeroupper; sha256rnds2 %xmm0, %xmm2, %xmm1; vpgatherdd %ymm2, (%rdi,%ymm1,4), %ymm0
-vaddps %zmm1, %zmm2, %zmm3 {%k1}; vaddps %zmm1, %zmm2, %zmm3 {%k1} {z}; vaddps (%rax){1to16}, %zmm2, %zmm3{%k7}{z}; vaddps {rn-sae}, %zmm1, %zmm2, %zmm3; vmovdqu64 %zmm0, 64(%rax); vmovdqu64 %zmm17, 32(%rax) {%k2}; kmovq %k1, %rax; kmovw %eax, %k2; vpternlogq $0xff, %zmm0, %zmm0, %zmm0; vcmpps $1, {sae}, %zmm1, %zmm2, %k3
+vaddps %zmm1, %zmm2, %zmm3 {%k1}; vaddps %zmm1, %zmm2, %zmm3 {%k1} {z}; vaddps (%rax){1to16}, %zmm2, %zmm3{%k7}{z}; vaddps {rn-sae}, %zmm1, %zmm2, %zmm3; vmovdqu64 %zmm0, 64(%rax); vmovdqu64 %zmm17, 32(%rax) {%k2}; kmovq %k1, %rax; kmovw %eax, %k2; vpternlogq $0xff, %zmm0, %zmm0, %zmm0; vcmpps $1, {sae}, %zmm1, %zmm2, %k3; {vex} vpdpbusd (%rax), %xmm9, %xmm0; {evex} vpaddd %xmm1, %xmm2, %xmm3
 .byte 0x0f, 0x0b; .long 7"""
     out = [x for l in more.split("\n") for x in l.split("; ")]
     # `lock;` stands alone before its instruction.
@@ -299,6 +299,6 @@ def make(name, target, cases, features, options="raw", file="asm_cases.txt"):
     print(name, file, len(cases))
 
 make("aarch64", "aarch64-unknown-none", arm() + simd(), "+v9a,+rcpc3,+jsconv,+i8mm,+fcma,+frintts,+dotprod,+rdm,+faminmax,+fp8,+lse128,+aes,+sha2,+sha3,+sm4,+crc,+fp16,+rand,+ssbs,+mte,+dit,+paca,+pacg,+ecv,+sb,+dpb,+sve")
-X86 = "+avx512f,+avx512cd,+avx512vl,+avx512dq,+avx512bw,+avx512vbmi,+avx512vbmi2,+avx512vnni,+avx512ifma,+avx512bitalg,+avx512bf16,+avx512fp16,+avx512vpopcntdq,+avx512vp2intersect,+avx2,+fma,+fma4,+aes,+vaes,+sha,+bmi,+bmi2,+adx,+sse4.2,+popcnt,+sse4a,+gfni,+f16c,+vpclmulqdq,+avxvnniint8,+avxvnniint16,+xsaves,+crc32"
+X86 = "+avx512f,+avx512cd,+avx512vl,+avx512dq,+avx512bw,+avx512vbmi,+avx512vbmi2,+avx512vnni,+avx512ifma,+avx512bitalg,+avx512bf16,+avx512fp16,+avx512vpopcntdq,+avx512vp2intersect,+avx2,+fma,+fma4,+aes,+vaes,+sha,+bmi,+bmi2,+adx,+sse4.2,+popcnt,+sse4a,+gfni,+f16c,+vpclmulqdq,+avxvnni,+avxifma,+avxneconvert,+avxvnniint8,+avxvnniint16,+xsaves,+crc32"
 make("x86_64", "x86_64-unknown-none", x86() + evex(), X86)
 make("x86_64", "x86_64-unknown-none", att(), X86, "raw,att_syntax", "att_cases.txt")

@@ -229,7 +229,8 @@ fn derive(c: *Crate, h: *const Crate, d: Def, name: Str, origin: Tokens.Origin, 
     const marker = if (key == .PartialEq) lang(c, h, "structural_peq") orelse return error.MissingStructuralMarker else Def.none;
     var spans: construct.SourceMap = .empty;
     var out: Bytes = .empty;
-    const a = c.a;
+    // `Crate.source` copies what it gives.
+    const a = c.work;
     const ty = c.text(c.column(d, .name));
     for (0..@as(usize, if (marker == Def.none) 1 else 2)) |i| {
         const structural = marker != Def.none and i == 0;
@@ -339,7 +340,7 @@ fn derive(c: *Crate, h: *const Crate, d: Def, name: Str, origin: Tokens.Origin, 
         if (s == .empty or v.tokens.tags[i] == .raw_ident) continue;
         const def = if (s == ts) (if (v.tokens.tags[i + 1] == .colon_colon) method else trait) else if (s == es) equality else if (s == ps) copy else if (s == ms) marker else if (s == hs) state else if (s == os) ordering else if (s == qs) option else if (s == ds) try discriminant(c, h) else if (s == fs) helpers.receiver else if (s == rs) helpers.result else if (s == zs) lang(c, h, "sized") orelse return error.MissingSized else continue;
         if (def == Def.none) return error.DeriveBindingCollision;
-        try c.direct.put(a, .{ .buffer = target, .token = @intCast(i) }, def);
+        try c.direct.put(c.a, .{ .buffer = target, .token = @intCast(i) }, def);
     }
     if (copied.len != 0) return error.InvalidDeriveSpan;
     return .{ .tags = v.tokens.tags, .text = v.tokens.text, .origin = .{ .loose = origins }, .edition = origin.edition };
@@ -401,6 +402,8 @@ test "rust.builtin ten field expansion" {
     try syms.init(a);
     defer syms.deinit();
     var c = try @import("../crate.zig").build(a, .{ .symbols = syms, .id = @fromBackingInt(0), .name = "sample", .file = "src/lib.rs", .read = fixture.read, .edition = .rust2024 });
+    // A finished crate has none.
+    c.work = a;
     const d = (c.lookup(c.table.root, .types, try c.intern("Record")) orelse return error.MissingRecord).def;
     const origin = c.view(@fromBackingInt(0)).origin(0);
     const now = @import("../../../accel/platform.zig").now;

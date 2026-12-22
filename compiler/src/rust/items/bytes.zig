@@ -106,9 +106,9 @@ fn uniform(q: anytype, cache: anytype, fields: []const Def, args: ty.List) !bool
     var one: ?ty.Term = null;
     for (fields) |field| {
         var t = try cache.fieldType(field, args);
-        if (ts.tag(t) == .adt and (try q.adt(ts.get(t).adt.def)).flags.phantom_data) continue;
+        if (ts.tag(t) == .adt and (try q.adt(ts.field(t, .adt, .def))).flags.phantom_data) continue;
         if ((try q.adt(q.parent(field).?)).kind == .struct_) while (ts.tag(t) == .array) {
-            t = ts.get(t).array.elem;
+            t = ts.field(t, .array, .elem);
         };
         if (one) |known| if (known != t) return false;
         one = t;

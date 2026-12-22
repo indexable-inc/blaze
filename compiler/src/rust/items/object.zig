@@ -44,7 +44,7 @@ pub fn refused(q: anytype, a: std.mem.Allocator, ts: ty.Types, t: Term, seen: *s
 
 /// The trait of the object type `t` that rules it out.
 pub fn unusable(q: anytype, ts: ty.Types, t: Term) Error!?Def {
-    for (ts.items(ts.get(t).dynamic.preds)) |p| switch (ts.get(p.term())) {
+    for (ts.items(ts.field(t, .dynamic, .preds))) |p| switch (ts.get(p.term())) {
         .exists_trait => |x| if (!try q.objectSafe(x.trait)) return x.trait,
         else => {},
     };
@@ -140,7 +140,7 @@ fn Judge(comptime Q: type) type {
             const sig = try q.signature(item);
             if (!sig.has_self or sig.is_async) return true;
             for ((try q.generics(item)).own) |p| if (p.sort != .region) return true;
-            const tys = c.ts.items(c.ts.get(sig.sig).sig.tys);
+            const tys = c.ts.items(c.ts.field(sig.sig, .sig, .tys));
             for (tys[1..]) |t| if (try c.names(t.term(), true)) return true;
             const me = try c.self(c.trait);
             for (try q.predicates(item)) |p| {

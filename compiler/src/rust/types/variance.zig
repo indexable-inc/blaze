@@ -13,7 +13,9 @@ pub const Way = enum(u2) {
     contra,
     exact,
 
+    /// Behind an exact place both ways are fixed, also for what is not used there.
     pub fn of(outer: Way, inner: Way) Way {
+        if (outer == .exact) return .exact;
         return switch (inner) {
             .unused => .unused,
             .co => outer,
@@ -35,8 +37,10 @@ pub const Way = enum(u2) {
 
 pub const Ways = struct {
     bits: u64,
+    /// Every parameter from here on counts as exact.
+    pub const known = 32;
     pub fn at(w: Ways, i: usize) Way {
-        return if (i < 32) @fromBackingInt(@as(u2, @truncate(w.bits >> @intCast(2 * i)))) else .exact;
+        return if (i < known) @fromBackingInt(@as(u2, @truncate(w.bits >> @intCast(2 * i)))) else .exact;
     }
 };
 
@@ -84,7 +88,7 @@ fn Fixpoint(comptime Q: type) type {
         changed: bool = true,
 
         fn mark(s: *S, i: u32, w: Way) void {
-            if (i >= 32) return;
+            if (i >= Ways.known) return;
             const slot = &s.open.values()[s.owner];
             const next = slot.* | @as(u64, @backingInt(w)) << @intCast(2 * i);
             s.changed = s.changed or next != slot.*;
@@ -121,7 +125,7 @@ fn Fixpoint(comptime Q: type) type {
                     for (s.ts.items(x.args), 0..) |arg, i| try s.visit(arg.term(), w.of(ways.at(i)), depth);
                 },
                 .fn_ptr => |x| {
-                    const tys = s.ts.items(s.ts.get(x.sig).sig.tys);
+                    const tys = s.ts.items(s.ts.field(x.sig, .sig, .tys));
                     for (tys[0 .. tys.len - 1]) |arg| try s.visit(arg.term(), w.flip(), depth);
                     try s.visit(tys[tys.len - 1].term(), w, depth);
                 },

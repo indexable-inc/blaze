@@ -271,7 +271,11 @@ pub const Facts = struct {
         if (depth >= 64) return null;
         const ts = solver.ts;
         const mode: Behavior = switch (ts.get(v)) {
-            .prim, .arbitrary_int, .fn_def, .fn_ptr, .ptr => .copy,
+            .prim => |p| if (p == .str) blk: {
+                try f.unsized.put(solver.table.a, v, {});
+                break :blk .move;
+            } else .copy,
+            .arbitrary_int, .fn_def, .fn_ptr, .ptr => .copy,
             // The bound can come through a supertrait.
             .param => blk: {
                 if (solver.q.lang(.sized)) |sized| if ((try solver.require(sized, v)).status != .yes) try f.unsized.put(solver.table.a, v, {});
@@ -282,6 +286,11 @@ pub const Facts = struct {
             .dynamic => blk: {
                 try f.unsized.put(solver.table.a, v, {});
                 break :blk .drop;
+            },
+            .slice => |slice| blk: {
+                const elem = try f.classify(solver, slice.elem, depth + 1) orelse return null;
+                try f.unsized.put(solver.table.a, v, {});
+                break :blk if (elem == .drop) .drop else .move;
             },
             inline .pattern, .via => |p| try f.within(solver, v, p.ty, depth) orelse return null,
             .tuple => |tuple| blk: {

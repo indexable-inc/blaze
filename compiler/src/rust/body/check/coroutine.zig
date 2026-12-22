@@ -32,7 +32,7 @@ pub fn function(c: anytype, opaque_def: Def, written: T) anyerror!void {
         .flags = .{},
         .abi = .empty,
     } });
-    const inputs = c.ts.items(c.ts.get(try fold.erase(c.ts, (try c.q.signature(owner)).sig)).sig.tys);
+    const inputs = c.ts.items(c.ts.field(try fold.erase(c.ts, (try c.q.signature(owner)).sig), .sig, .tys));
     if (inputs.len != c.b.params.len + 1) return error.BodySignatureArity;
     const captures = try c.a.alloc(typed.Capture, c.b.params.len);
     // Function arguments enter the future by value, even when unused.
@@ -138,7 +138,7 @@ test "rust.body async return and generator suspension have separate outputs" {
     var q = db.worker(a, 0);
     const owner = source.named("f");
     const sig = try q.signature(owner);
-    const result = ts.items(ts.get(sig.sig).sig.tys)[2].term();
+    const result = ts.items(ts.field(sig.sig, .sig, .tys))[2].term();
     const body = try @import("../lower/mod.zig").lower(a, &source, owner, symbols);
     var c: @import("mod.zig").Context(@TypeOf(&q)) = undefined;
     c.a = a;
@@ -159,7 +159,7 @@ test "rust.body async return and generator suspension have separate outputs" {
     try t.expectEqual(T.bool, captures[1].ty);
     try t.expectEqual(2, body.exprs[@backingInt(body.value)].block.stmts.len);
     const future = c.hidden.items[0].ty;
-    try t.expectEqual(owner, ts.get(future).coroutine.def);
+    try t.expectEqual(owner, ts.field(future, .coroutine, .def));
     try t.expectEqual(T.bool, c.table.coroutines.get(owner).?.output);
     const f: h.Closure = .{ .kind = .gen_block, .params = &.{}, .body = body.value, .by_move = false, .ret = .none, .def = Def.fromRaw(90) };
     c.output = try c.fresh(.general);
@@ -170,7 +170,7 @@ test "rust.body async return and generator suspension have separate outputs" {
     out.def = f.def;
     c.suspension.?.yielded = true;
     const value = try resultType(&c, &f, &out);
-    try t.expectEqual(f.def, ts.get(value).coroutine.def);
+    try t.expectEqual(f.def, ts.field(value, .coroutine, .def));
     try t.expectEqual(T.i32, c.table.shallow(out.yield_ty));
     try t.expectEqual(T.unit, out.return_ty);
 }

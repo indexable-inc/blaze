@@ -16,6 +16,20 @@ const Options = struct {
 };
 
 pub fn write(io: Io, dir: Io.Dir, path: []const u8, parts: []const []const u8, options: Options) !void {
+    var tmp = try stage(io, dir, path, parts, options);
+    defer tmp.deinit(io);
+    switch (options.mode) {
+        .immutable => {
+            if (options.sync != .none) try order(io, tmp.file);
+            try tmp.link(io);
+        },
+        .replace => try replace(io, &tmp, options.sync != .none),
+    }
+}
+
+/// The first half of `write`: all bytes under a name of their own. A process that ends here leaves only that file.
+/// `path` outlives the result.
+pub fn stage(io: Io, dir: Io.Dir, path: []const u8, parts: []const []const u8, options: Options) !Io.File.Atomic {
     var tmp = try dir.createFileAtomic(io, path, .{
         .replace = options.mode == .replace,
         .permissions = switch (options.kind) {
@@ -25,16 +39,10 @@ pub fn write(io: Io, dir: Io.Dir, path: []const u8, parts: []const []const u8, o
         },
         .make_path = options.make_path,
     });
-    defer tmp.deinit(io);
+    errdefer tmp.deinit(io);
     for (parts) |part| try tmp.file.writeStreamingAll(io, part);
     if (!windows and options.kind == .executable) try tmp.file.setPermissions(io, .fromMode(0o755));
-    switch (options.mode) {
-        .immutable => {
-            if (options.sync != .none) try order(io, tmp.file);
-            try tmp.link(io);
-        },
-        .replace => try replace(io, &tmp, options.sync != .none),
-    }
+    return tmp;
 }
 
 pub fn replace(io: Io, tmp: *Io.File.Atomic, sync: bool) !void {

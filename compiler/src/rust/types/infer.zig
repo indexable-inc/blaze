@@ -4,7 +4,7 @@ const IdMap = @import("../map.zig").Map;
 const ty = @import("ty.zig");
 const fold = @import("fold.zig");
 const Term = ty.Term;
-pub const Error = error{ OutOfMemory, TypeMismatch, OccursCheck, UniverseLeak, InferenceOverflow, MissingLocalInterner };
+pub const Error = ty.Error || error{ TypeMismatch, OccursCheck, UniverseLeak, InferenceOverflow, MissingLocalInterner };
 pub fn mismatch(err: anyerror) bool {
     return switch (err) {
         error.TypeMismatch, error.OccursCheck, error.UniverseLeak => true,
@@ -449,7 +449,7 @@ const Walk = struct {
     memo: IdMap(Term, Term) = .empty,
 
     pub inline fn skips(self: *const Walk, t: Term) bool {
-        return !t.isLocal() and (self.needle == null or !t.isMoving());
+        return !t.isLocal() and self.needle == null;
     }
     pub fn visit(self: *Walk, t: Term) Error!Term {
         const tab = self.table;
@@ -545,8 +545,8 @@ test "rust.types inference nested probes, numeric constraints and universes" {
     try t.expect(!concrete.isLocal());
     const r = ts.get(concrete).ref;
     try t.expectEqual(Term.re_static, r.region);
-    try t.expectEqual(n, ts.get(r.ty).array.len);
-    try t.expectEqual(Term.bool, ts.get(r.ty).array.elem);
+    try t.expectEqual(n, ts.field(r.ty, .array, .len));
+    try t.expectEqual(Term.bool, ts.field(r.ty, .array, .elem));
     tab.rollback(probe);
 
     const binder = tab.snapshot();

@@ -27,7 +27,7 @@ pub fn assembly(c: anytype, x: *const h.Asm) anyerror!T {
         },
         .const_ => |d| {
             const value = if (c.q.kind(d) == .anon_const) c.table.shallow(try c.anonymous(d, null)) else try c.q.typeOf(d);
-            if (c.ts.tag(value) == .infer and c.ts.get(value).infer.kind == .int) continue;
+            if (c.ts.tag(value) == .infer and c.ts.field(value, .infer, .kind) == .int) continue;
             if (!ops.integer(ops.class(c.ts, value))) return error.AssemblyConstantType;
         },
         .sym => |p| {
@@ -90,12 +90,10 @@ const ids = @import("../../ids.zig");
 pub fn formatConstructor(q: anytype, name: ids.Symbol) !ids.Def {
     const owner = q.lang(.format_argument) orelse return error.MissingFormatArgument;
     var found: ?ids.Def = null;
-    for (q.inherentImpls(.{ .def = owner })) |parent| {
-        for (q.children(parent)) |item| {
-            if (q.kind(item) != .assoc_fn or q.name(item) != name) continue;
-            if (found != null) return error.AmbiguousFormatConstructor;
-            found = item;
-        }
+    for (q.inherentItems(.{ .def = owner }, name)) |item| {
+        if (q.kind(item) != .assoc_fn) continue;
+        if (found != null) return error.AmbiguousFormatConstructor;
+        found = item;
     }
     return found orelse error.MissingFormatConstructor;
 }
@@ -125,7 +123,7 @@ pub fn format(c: anytype, x: *const h.Format) anyerror!T {
                 const at = x.args[count.arg];
                 // The library's constructor takes a `&usize`, so `width` can be any reference to one.
                 var actual = try calls.known(c, c.expr_ty[@backingInt(at)]);
-                while (c.ts.get(actual) == .ref) actual = try calls.known(c, c.ts.get(actual).ref.ty);
+                while (c.ts.get(actual) == .ref) actual = try calls.known(c, c.ts.field(actual, .ref, .ty));
                 // An overloaded `Deref` coerces too.
                 if (c.ts.tag(actual) == .adt) return error.GapFormatCountDeref;
                 if (!try @import("../../types/relate.zig").eq(&c.table, actual, .usize)) return c.fault(at, .mismatched_types, actual, .usize);

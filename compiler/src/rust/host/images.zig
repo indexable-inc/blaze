@@ -10,7 +10,7 @@
 //!   HOME/<module id>/<Compiler.file>
 //!   HOME/<module id>/<Compiler.file>.same
 //!                                 instead of a program: the compiler of ours that made these bytes first
-//!   HOME/<module id>/out-<compiler, tools, script environment and what the scripts before it gave>/
+//!   HOME/<module id>/out-<modules.run>/
 //!   HOME/records/<transcript key>
 //! A reader never compiles or runs anything. Only the holder of HOME/lock writes.
 //! Checkouts share HOME. `ready` changes only once the outputs it names exist, and
@@ -22,6 +22,9 @@ const cache = @import("cache.zig");
 const Known = @import("known.zig").Known;
 const macros = @import("macros.zig");
 const Unit = @import("../package/units.zig").Unit;
+const Env = @import("../package/model.zig").Env;
+const environment = @import("environment.zig");
+const Runtime = environment.Runtime;
 const S = []const u8;
 const A = std.mem.Allocator;
 const Digest = [32]u8;
@@ -221,25 +224,6 @@ pub const Store = struct {
     /// The image of one compiler's program, for example to compare two of them.
     pub fn imageBy(self: Store, a: A, units: []const Unit, index: usize, id: Digest, outputs: []const ?host.Output, by: Compiler) !cache.Image {
         const unit = units[index];
-        var h = std.crypto.hash.Blake3.init(.{});
-        cache.add(&h, self.tools);
-        switch (by) {
-            .older => {},
-            .native => |digest| cache.add(&h, &digest),
-        }
-        for (unit.run_env) |v| {
-            cache.add(&h, v.name);
-            cache.add(&h, v.value);
-        }
-        // The same script over other outputs is another run, and one directory cannot hold what both wrote.
-        // Two programs of one crate can say the same from two directories, and what is built over them names the directory.
-        for (unit.metadata_sources) |src| {
-            const said = outputs[src.script] orelse return error.MissingScriptOutput;
-            cache.add(&h, &said.digest);
-            cache.add(&h, std.fs.path.basename(std.fs.path.dirname(said.out_dir) orelse ""));
-            cache.add(&h, std.fs.path.basename(said.out_dir));
-        }
-        const out = try std.mem.concat(a, u8, &.{ "out-", (try hex(a, cache.finish(&h)))[0..16] });
         const tools = try self.toolchain(a) orelse return error.CorruptHostStore;
         var reads: std.ArrayList(S) = .empty;
         try reads.appendSlice(a, try host.modules.siblings(a, self.io, unit));
@@ -249,14 +233,46 @@ pub const Store = struct {
                 if (std.mem.eql(u8, dir, units[i].package.dir)) break;
             } else try reads.append(a, units[i].package.dir);
         }
+        var runtime: Runtime = .{ .path = tools.shims, .out_dir = self.home, .cargo = try self.tool(a, "cargo"), .rustc_probe = try join(a, &.{ tools.shims, "rustc" }), .rustdoc = try self.tool(a, "rustdoc"), .jobs = 1, .debug_info = true, .opt_level = .@"0", .profile = .debug, .rustflags = &.{} };
+        const metadata = try a.alloc(?[]const Env, index);
+        @memset(metadata, null);
+        const before = try a.alloc(host.modules.Before, unit.metadata_sources.len);
+        // Metadata often names files of the package, such as headers. It comes from direct dependencies alone.
+        var published: std.ArrayList(cache.Published) = .empty;
+        for (before, unit.metadata_sources) |*one, src| {
+            const output = outputs[src.script] orelse return error.MissingScriptOutput;
+            metadata[src.script] = try output.metadata(a);
+            // Two of the same content can lie apart, and this script may read both.
+            var h = std.crypto.hash.Blake3.init(.{});
+            cache.add(&h, &output.digest);
+            cache.add(&h, output.out_dir);
+            const package = units[src.script].package;
+            one.* = .{ .given = cache.finish(&h), .package = host.modules.published(package) };
+            const checksum = package.checksum orelse continue;
+            for (reads.items) |dir| {
+                if (std.mem.eql(u8, dir, package.dir)) break;
+            } else for (published.items) |old| {
+                if (std.mem.eql(u8, old.dir, package.dir)) break;
+            } else try published.append(a, .{ .dir = package.dir, .checksum = checksum });
+        }
+        var h = std.crypto.hash.Blake3.init(.{});
+        for ([_]S{ &id, self.tools, switch (by) {
+            .older => "",
+            .native => |*digest| digest,
+        } }) |part| cache.add(&h, part);
+        // Its own directory is the one thing that it is told and that follows from the rest.
+        const run = host.modules.run(cache.finish(&h), try environment.ofScript(a, unit, runtime, metadata), before);
+        runtime.out_dir = try join(a, &.{ self.home, try hex(a, id), try std.mem.concat(a, u8, &.{ "out-", (try hex(a, run))[0..16] }) });
         return .{
             .module_id = id,
+            .run = run,
             .library = try self.program(a, id, by),
             .reads = reads.items,
+            .published = published.items,
             .source = unit.package.dir,
             .program = .{ .tools = tools },
             // The sandbox lets the script start the shims in PATH, nothing else.
-            .runtime = .{ .path = tools.shims, .out_dir = try join(a, &.{ self.home, try hex(a, id), out }), .cargo = try self.tool(a, "cargo"), .rustc_probe = try join(a, &.{ tools.shims, "rustc" }), .rustdoc = try self.tool(a, "rustdoc"), .jobs = 1, .debug_info = true, .opt_level = .@"0", .profile = .debug, .rustflags = &.{} },
+            .runtime = runtime,
         };
     }
 };
@@ -299,7 +315,7 @@ fn ready(a: A) !S {
     for (try @import("../package/units.zig").emit(a, &nodes, .{})) |unit| {
         if (unit.target.kind != .build) continue;
         cache.add(&h, &try host.modules.module(unit, .{ .sources = @splat(0) }, &.{}));
-        const env = try @import("environment.zig").ofScript(a, unit, .{ .out_dir = absolute, .cargo = absolute, .rustc_probe = absolute, .rustdoc = absolute, .jobs = 1, .debug_info = true, .opt_level = .@"0", .profile = .debug, .rustflags = &.{} }, &.{});
+        const env = try environment.ofScript(a, unit, .{ .out_dir = absolute, .cargo = absolute, .rustc_probe = absolute, .rustdoc = absolute, .jobs = 1, .debug_info = true, .opt_level = .@"0", .profile = .debug, .rustflags = &.{} }, &.{});
         for (env) |v| {
             cache.add(&h, v.name);
             cache.add(&h, v.value);
@@ -472,6 +488,48 @@ test "rust.host an image may read its libraries, and a reader sees only finished
     try t.expectEqualDeep(done, (try Store.open(a, t.io, base)).?);
 }
 
+test "rust.host a script gets the package of a direct dependency from the registry whose metadata it reads" {
+    const t = std.testing;
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    const base = try tmp.dir.realPathFileAlloc(t.io, ".", a);
+    const store = Store{ .io = t.io, .home = base, .tools = "0" };
+    try withTools(a, store);
+    // Each reads the metadata of the one before.
+    var units: [3]Unit = undefined;
+    for (&units, [_]S{ "far", "near", "app" }, 0..) |*unit, name, i| {
+        const dir = try join(a, &.{ base, name });
+        try tmp.dir.createDirPath(t.io, name);
+        try tmp.dir.writeFile(t.io, .{ .sub_path = try join(a, &.{ name, "build.rs" }), .data = "" });
+        unit.* = .{ .package = .{ .dir = dir, .name = name, .version = "1.0.0", .checksum = @splat(@intCast(i)) }, .target = .{ .kind = .build, .name = "build", .path = "build.rs" }, .root = try join(a, &.{ dir, "build.rs" }), .crate_name = "build", .edition = .rust2021, .features = &.{}, .cfgs = &.{}, .env = &.{}, .run_env = &.{}, .dependencies = &.{}, .build_script = null, .host = true, .harness = false };
+    }
+    units[1].metadata_sources = &.{.{ .script = 0, .links = "far" }};
+    units[2].metadata_sources = &.{.{ .script = 1, .links = "near" }};
+    const given: host.Output = .{ .digest = @splat(1), .out_dir = "", .ordered = &.{}, .stdout = "", .stderr = "" };
+    const outputs = [_]?host.Output{ given, given, null };
+    const first = try store.imageBy(a, &units, 2, @splat(2), &outputs, .older);
+    try t.expectEqual(0, first.reads.len);
+    try t.expectEqualDeep(@as([]const cache.Published, &.{.{ .dir = units[1].package.dir, .checksum = @splat(1) }}), first.published);
+    var runs: [4]Digest = .{ first.run, undefined, undefined, undefined };
+    const near = &units[1].package;
+    const old = near.*;
+    for (runs[1..], 0..) |*run, i| {
+        near.* = old;
+        switch (i) {
+            0 => near.checksum = @splat(9),
+            1 => near.version = "1.0.1",
+            else => near.checksum = null,
+        }
+        const image = try store.imageBy(a, &units, 2, @splat(2), &outputs, .older);
+        try t.expectEqual(@as(usize, if (i == 2) 0 else 1), image.published.len);
+        run.* = image.run;
+    }
+    for (runs, 0..) |x, i| for (runs[0..i]) |y| try t.expect(!std.mem.eql(u8, &x, &y));
+}
+
 test "rust.host two compilers never share a program or an output directory" {
     const t = std.testing;
     var arena = std.heap.ArenaAllocator.init(t.allocator);
@@ -527,12 +585,15 @@ test "rust.host two compilers never share a program or an output directory" {
     fed[1].metadata_sources = &.{.{ .script = 0, .links = "x" }};
     var given = [_]?host.Output{ .{ .digest = @splat(1), .out_dir = "", .ordered = &.{}, .stdout = "", .stderr = "" }, null };
     const before = try store.imageBy(a, &fed, 1, id, &given, .older);
-    given[0].?.digest = @splat(2);
-    try t.expect(!std.mem.eql(u8, before.runtime.out_dir, (try store.imageBy(a, &fed, 1, id, &given, .older)).runtime.out_dir));
-    given[0].?.digest = @splat(1);
-    try t.expectEqualStrings(before.runtime.out_dir, (try store.imageBy(a, &fed, 1, id, &given, .older)).runtime.out_dir);
-    given[0].?.out_dir = "/home/another/out-1";
-    try t.expect(!std.mem.eql(u8, before.runtime.out_dir, (try store.imageBy(a, &fed, 1, id, &given, .older)).runtime.out_dir));
+    const first = given[0].?;
+    var other = [_]host.Output{ first, first, first };
+    other[0].digest = @splat(2);
+    other[1].out_dir = "/elsewhere";
+    other[2].ordered = &.{.{ .metadata = .{ .name = "root", .value = "/r" } }};
+    for (other) |o| {
+        given[0] = o;
+        try t.expect(!std.mem.eql(u8, before.runtime.out_dir, (try store.imageBy(a, &fed, 1, id, &given, .older)).runtime.out_dir));
+    }
 }
 
 test "rust.host a new macro library keeps the tools and the output directories of scripts" {

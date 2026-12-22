@@ -35,7 +35,7 @@ pub const Loop = struct {
     value: T,
 
     pub fn container(l: Loop, ts: ty.Types) T {
-        return ts.items(ts.get(l.domain).adt.args)[0].term();
+        return ts.items(ts.field(l.domain, .adt, .args))[0].term();
     }
 };
 /// Lives in the inference table, which every solver of a body already has.
@@ -101,7 +101,7 @@ pub fn variant(ts: ty.Types, q: anytype, t: T, which: enum { blaze_variant_of, b
     const args = ts.items(x.args);
     if (args.len != 2 or args[0].sort != .ty or args[1].sort != .const_) return error.MemberDomainArguments;
     if (ts.tag(args[1].term()) != .ct_int) return null;
-    return .{ .base = args[0].term(), .index = ts.get(args[1].term()).ct_int.w0 };
+    return .{ .base = args[0].term(), .index = ts.field(args[1].term(), .ct_int, .w0) };
 }
 
 /// What a domain ranges over, in declaration order: the fields of a struct, a
@@ -281,7 +281,7 @@ pub fn implements(s: anytype, t: T, base: T, view: ?T) !?bool {
     if (!try eq(s.table, base, v.base)) return false;
     const expected = view orelse return true;
     const def = s.q.lang(.blaze_variant_of) orelse return error.MissingVariantView;
-    return try eq(s.table, expected, try s.ts.make(.{ .adt = .{ .def = def, .args = s.ts.get(t).adt.args } }));
+    return try eq(s.table, expected, try s.ts.make(.{ .adt = .{ .def = def, .args = s.ts.field(t, .adt, .args) } }));
 }
 
 /// Whether a value of `t` can be read as any of its variants.
