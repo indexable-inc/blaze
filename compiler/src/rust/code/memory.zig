@@ -65,11 +65,16 @@ pub const Memory = struct {
     tags: std.ArrayList(u32) = .empty,
     /// The last allocation whose bytes are kept, or zero.
     top: u32 = 0,
+    /// Places that only the running statement needs.
+    temporaries: std.ArrayList(Pointer) = .empty,
+    /// Where a number is built whose own local has no place.
+    desk: Pointer = .{},
 
     pub fn deinit(self: *Memory, a: A) void {
         self.allocations.deinit(a);
         self.bytes.deinit(a);
         self.tags.deinit(a);
+        self.temporaries.deinit(a);
         self.* = undefined;
     }
 
@@ -99,6 +104,24 @@ pub const Memory = struct {
         const info = self.allocations.items[p.id - 1];
         if (info.state != .live) return error.DanglingPointer;
         return info;
+    }
+
+    pub fn temporary(self: *Memory, a: A, size: u64, alignment: u32) Error!Pointer {
+        try self.temporaries.ensureUnusedCapacity(a, 1);
+        const p = try self.alloc(a, size, alignment);
+        self.temporaries.appendAssumeCapacity(p);
+        return p;
+    }
+    /// The statement is over.
+    pub fn sweep(self: *Memory) Error!void {
+        while (self.temporaries.pop()) |p| try self.free(p);
+    }
+
+    /// Room for any number, without a value. The next call takes it away. One at the bottom, made by the first
+    /// call, keeps nothing above it from going.
+    pub fn number(self: *Memory, a: A) Error!Pointer {
+        if (self.desk.id == 0) self.desk = try self.alloc(a, 16, 16) else @memset(self.tags.items[self.allocations.items[self.desk.id - 1].start..][0..16], uninitialized);
+        return self.desk;
     }
 
     pub fn free(self: *Memory, p: Pointer) Error!void {

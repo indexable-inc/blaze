@@ -213,7 +213,7 @@ pub const Int = struct {
     }
 
     pub fn mask(self: Int) u128 {
-        return @as(u128, std.math.maxInt(u128)) >> @as(u7, @intCast(128 - self.bytes * 8));
+        return if (self.bytes > 8) std.math.maxInt(u128) else @as(u64, std.math.maxInt(u64)) >> @intCast(64 - self.bytes * 8);
     }
 
     pub fn extend(self: Int, bits: u128) u128 {
@@ -228,6 +228,7 @@ pub const Int = struct {
 
     /// The low bits as the storage holds them.
     pub fn word(self: Int, bits: u128) u128 {
+        if (self.spare == 0) return bits & self.mask();
         const v = self.low(bits);
         const sign = (self.mask() >> @intCast(self.spare)) +% 1 >> 1;
         return if (self.signed and self.spare != 0 and v & sign != 0) (v | ~(sign - 1)) & self.mask() else v;
