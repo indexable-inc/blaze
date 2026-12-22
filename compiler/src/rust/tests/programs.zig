@@ -253,6 +253,9 @@ test "rust.code a framework import reaches the library its block names" {
         .{ "#[link(wasm_import_module=\"env\")] #[link(name=\"CoreFoundation\", kind=\"framework\")]", null },
         .{ "#[link(name=\"z\")] #[link(name=\"objc\", kind=\"dylib\")]", "libz.1.dylib or libobjc.A.dylib" },
         .{ "#[link(name=\"CoreFoundation\", kind=\"static\")]", "CoreFoundation" },
+        .{ "#[cfg_attr(all(), link(name=\"nowhere\"))]", "nowhere" },
+        // As psm has it.
+        .{ "macro_rules! item { ($($t:tt)+) => { unsafe extern \"C\" $($t)+ } } item! { { #![cfg_attr(all(), link(name=\"nowhere\"))] #[link_name=\"CFStringConvertEncodingToWindowsCodepage\"] fn page(x:u32)->i32; } } #[unsafe(no_mangle)] pub extern \"C\" fn main()->i32 { unsafe { page(134217984) } }", "nowhere" },
         .{ "#[link(name=\"z\", kind=\"own\")]", error.GapLinkedLibrary },
         .{ "#[link(kind=\"framework\")]", error.GapLinkedLibrary },
     }) |case| {
@@ -261,7 +264,8 @@ test "rust.code a framework import reaches the library its block names" {
         const a = arena.allocator();
         var out: mono.Product = .{};
         errdefer std.debug.print("{s}: {?s}\n", .{ case[0], out.fault });
-        const answer = compile.single(a, head ++ case[0] ++ tail, null, &out);
+        const written = comptime std.mem.startsWith(u8, case[0], "macro_rules!");
+        const answer = compile.single(a, head ++ case[0] ++ if (written) "" else tail, null, &out);
         if (@TypeOf(case[1]) == @TypeOf(error.GapLinkedLibrary)) {
             try t.expectError(case[1], answer);
             continue;
