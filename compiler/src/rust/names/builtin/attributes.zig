@@ -13,6 +13,8 @@ const Str = []const u8;
 const Decision = enum { keep, remove, ordinary };
 const Key = enum { derive, derive_const, @"test", bench, test_case, cfg_eval, cfg_accessible, define_opaque, contract_test, global_allocator, alloc_error_handler, contracts_ensures, contracts_requires, eii, unsafe_eii, eii_declaration, autodiff_forward, autodiff_reverse, offload_kernel };
 const Import = struct { scope: ids.Def, name: ids.Symbol };
+const Derive = struct { scope: ids.Def, at: Place };
+const Before = struct { scope: ids.Def, places: []const Place };
 const Pending = struct { item: Place, attr: Place, scope: ids.Def };
 pub const State = struct {
     recursion_limit: ?usize = null,
@@ -25,6 +27,8 @@ pub const State = struct {
     /// Names of the compiler's attributes that an import in a scope binds. The import comes first,
     /// and it is not resolved yet when the items of its scope are declared.
     imported: std.AutoHashMapUnmanaged(Import, void) = .empty,
+    /// By an attribute whose macro replaced its item, behind a derive: the attributes before it.
+    before: IdMap(Place, Before) = .empty,
     /// The scopes with a glob import, while a dependency has a name in `renamed`.
     globs: std.AutoHashMapUnmanaged(ids.Def, void) = .empty,
     /// Names of the compiler's attributes that mean another macro somewhere in the crate, so a glob
@@ -266,10 +270,10 @@ pub const Gate = struct {
     /// a macro when an import or an expansion brings one, else a helper or an error.
     path: ?Path,
     /// A derive before `attr` whose macros are not all known yet: one of them can claim the name.
-    derive: ?Place = null,
+    derive: ?Derive = null,
 
     pub fn ready(g: Gate, c: *Crate) !bool {
-        if (g.derive) |at| return try derive.claims(c, g.scope, at, sole(c, g.attr).?) != null;
+        if (g.derive) |by| return try derive.claims(c, by.scope, by.at, sole(c, g.attr).?) != null;
         const path = g.path orelse {
             const r = try named(c, g.scope, g.attr) orelse return false;
             return builtin(c, g.attr, r) == null or !awaited(c, g.scope, g.attr);
@@ -315,11 +319,38 @@ fn sole(c: *const Crate, at: Place) ?ids.Symbol {
     return c.symbol(at, t.token(t.list(path.segments)[0]));
 }
 
-/// Whether `at` is a derive. Without a prelude nothing resolves one.
-fn derives(c: *const Crate, at: Place, resolved: ?Resolved) bool {
-    if (resolved) |r| return r.kind == .derive or r.kind == .derive_const;
+/// Whether `at` is a derive that no other macro stands for. Without a prelude nothing resolves one.
+fn derives(c: *Crate, scope: ids.Def, at: Place) !bool {
     if (c.ast(at.buffer).tag(at.node) != .attr) return false;
+    if (try named(c, scope, at)) |r| {
+        const x = builtin(c, at, r) orelse return false;
+        return x.kind == .derive or x.kind == .derive_const;
+    }
     return derive.deferred(c.text(sole(c, at) orelse return false));
+}
+
+const Helper = union(enum) { yes, no, unknown: Derive };
+
+/// Whether a derive claims the attribute `name` of `item`. It stands before it, in `places`, or
+/// before the attribute macro that gave the item: it is not in what that macro gets.
+fn helper(c: *Crate, scope: ids.Def, item: Place, places: []const Place, name: ids.Symbol) !Helper {
+    var out: Helper = .no;
+    var seen: Before = .{ .scope = scope, .places = places };
+    var buffer = item.buffer;
+    while (true) {
+        for (seen.places) |at| {
+            if (!try derives(c, seen.scope, at)) continue;
+            if (try derive.claims(c, seen.scope, at, name)) |yes| {
+                if (yes) return .yes;
+            } else out = .{ .unknown = .{ .scope = seen.scope, .at = at } };
+        }
+        if (c.builtins.attributes.before.count() == 0) return out;
+        seen = while (c.sources()[@backingInt(buffer)].from == .call) {
+            const by = c.sources()[@backingInt(buffer)].from.call;
+            buffer = by.buffer;
+            if (c.builtins.attributes.before.get(by)) |x| break x;
+        } else return out;
+    }
 }
 
 /// Attributes act in order, once every `cfg` among them holds. `last`: a name that is still
@@ -332,10 +363,7 @@ pub fn guard(c: *Crate, scope: ids.Def, item: Place, places: []const Place, resu
     var derived = false;
     for (places, results, 0..) |at, *slot, n| {
         const t = c.ast(at.buffer);
-        if (t.tag(at.node) != .attr) {
-            slot.* = null;
-            continue;
-        }
+        if (t.tag(at.node) != .attr) continue;
         const found = try named(c, scope, at);
         slot.* = if (found) |r| builtin(c, at, r) else null;
         const imported = macros and awaited(c, scope, at);
@@ -343,20 +371,19 @@ pub fn guard(c: *Crate, scope: ids.Def, item: Place, places: []const Place, resu
         const resolved = slot.* orelse {
             const x = t.as(.attr, at.node);
             // Without a prelude nothing resolves a derive, and it stays one.
-            if (found == null and derives(c, at, null)) derived = true;
+            if (found == null and try derives(c, scope, at)) derived = true;
             if (!macros or x.inner == .inner or c.proc(at) != null or (!imported and @import("../attrs.zig").own(c, at))) continue;
             const r = found orelse if (last) continue else return .{ .wait = .{ .scope = scope, .attr = at, .path = null } };
             const d = r.res.def;
             if (!proc.of(c, d, .attribute)) continue;
             // A derive before it that claims the name has it as its helper.
-            if (derived) if (sole(c, at)) |name| if (for (places[0..n], results[0..n]) |before, result| {
-                if (!derives(c, before, result)) continue;
-                if (try derive.claims(c, scope, before, name) orelse {
-                    if (last) continue;
-                    return .{ .wait = .{ .scope = scope, .attr = at, .path = null, .derive = before } };
-                }) break true;
-            } else false) continue;
+            if (sole(c, at)) |name| switch (try helper(c, scope, item, places[0..n], name)) {
+                .yes => continue,
+                .no => {},
+                .unknown => |by| if (!last) return .{ .wait = .{ .scope = scope, .attr = at, .path = null, .derive = by } },
+            };
             try c.record(.{ .buffer = at.buffer, .node = x.path }, r);
+            if (derived) try c.builtins.attributes.before.put(c.a, at, .{ .scope = scope, .places = try c.a.dupe(Place, places[0..n]) });
             const call = if (derived and !@import("../replaced.zig").derivable(c, item)) error.InvalidDeriveTarget else proc.attribute(c, d, item, at, places);
             return .{ .call = .{ .derives = if (derived) try c.work.dupe(Place, places) else null, .call = call catch |err| {
                 if (err == error.OutOfMemory) return error.OutOfMemory;

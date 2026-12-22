@@ -533,6 +533,7 @@ test "rust.names procedural macros run in batches, and see their input after cfg
         .{ "use m::wrap as show; #[derive(m::Show)] #[show(x)] struct A;", 1, &.{"# [ show ( x ) ] struct A ;"}, &.{} },
         .{ "use m::wrap as show; #[show(x)] #[derive(m::Show)] #[show(y)] struct A;", 2, &.{ "x => # [ derive ( m :: Show ) ] # [ show ( y ) ] struct A ;", "# [ show ( y ) ] struct A ;" }, &.{} },
         .{ "use m::wrap as show; #[derive(Late)] #[show] struct A; m::build!{ use m::Show as Late; }", 2, &.{ "use m :: Show as Late ;", "# [ show ] struct A ;" }, &.{} },
+        .{ "use m::{wrap as show, wrap as visited}; #[derive(m::Show)] #[show(x)] #[visited] struct A;", 2, &.{ "=> # [ show ( x ) ] struct A ;", "# [ show ( x ) ] # [ visited ] struct A ;" }, &.{} },
         // `$crate::word` would find nothing: the answer's `word!` is not of the template.
         .{ "macro_rules! word {()=>{struct W;}} #[macro_export(local_inner_macros)] macro_rules! outer {()=>{m::placed!{word!{}}}} outer!{} type T = W;", 1, &.{"word ! { }"}, &.{} },
         .{ "m::broken!{}", 1, &.{""}, &.{"broken panicked: no"} },
