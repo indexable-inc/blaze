@@ -19,6 +19,9 @@ pub const Counts = struct {
     success_ns: u64 = 0,
     faults: std.StringArrayHashMapUnmanaged(usize) = .empty,
     snippets: std.StringArrayHashMapUnmanaged(Example) = .empty,
+    /// One line per body that failed, for `--failures`. The definition number
+    /// comes first, so sorted lists of two builds can be compared.
+    every: std.ArrayList(Str) = .empty,
 
     pub fn done(self: Counts) usize {
         return self.checked + self.initialized;
@@ -64,6 +67,7 @@ pub const Counts = struct {
 
     pub fn join(self: *Counts, keep: A, part: *const Counts) !void {
         self.add(part.*);
+        for (part.every.items) |line| try self.every.append(keep, try keep.dupe(u8, line));
         for (part.faults.keys(), part.faults.values()) |key, n| try self.noteMany(keep, key, n, part.snippets.get(key) orelse .{});
     }
 
@@ -242,6 +246,7 @@ const Lane = struct {
             if (sample.left.len != 0 and f.b != ty.Term.err) sample.right = try label(l.scratch.allocator(), ts, &l.q, f.b);
         }
         try r.bodies.note(keep, reason, sample);
+        try r.bodies.every.append(keep, try std.fmt.allocPrint(keep, "{x:0>12} {s} {s}:{d}: {s} [{s} / {s}]", .{ target.def.raw(), reason, sample.path, sample.line, sample.text[0 .. std.mem.indexOfScalar(u8, sample.text, '\n') orelse sample.text.len], sample.left, sample.right }));
     }
 };
 const Shared = struct { db: *DB, lanes: []Lane, targets: []const Target, flow: bool };

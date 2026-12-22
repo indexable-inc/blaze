@@ -79,9 +79,20 @@ pub fn join(c: anytype, e: E, a: T, b: T) !T {
     return try @import("../../types/relate.zig").lub(&c.table, c.q, left, right) orelse c.fault(e, .mismatched_types, b, a);
 }
 
+// A coercion depends on both outer types. Comparing with a variable would
+// choose it, although a waiting goal can already say what it is.
+fn outer(c: anytype, term: T) !T {
+    const t = try calls.known(c, term);
+    switch (c.ts.get(t)) {
+        inline .ref, .ptr => |r| _ = try calls.known(c, r.ty),
+        else => {},
+    }
+    return t;
+}
+
 pub fn coerce(c: anytype, e: E, from: T, to: T) anyerror!T {
-    const a = c.table.shallow(from);
-    const b = c.table.shallow(to);
+    const a = try outer(c, from);
+    const b = try outer(c, to);
     if (a == ty.Term.never and a != b) {
         if (c.ts.tag(b) == .infer) try c.diverging.append(c.a, b);
         try c.adjust(e, .never_to_any, b);

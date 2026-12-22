@@ -228,7 +228,7 @@ pub const Projection = struct {
 
 // Reading predicates here would cycle for T: A<B = T::X>. Read only trait
 // headers with this subject, leaving equality constraints to the predicate query.
-fn inferred(q: anytype, d: Def, subject: ty.Ty, name: ids.Symbol, self_owner: ?Def) Error!TraitRef {
+pub fn inferred(q: anytype, d: Def, subject: ty.Ty, name: ids.Symbol, self_owner: ?Def) Error!TraitRef {
     var s: Search = .{ .name = name };
     var cursor = q.projection;
     while (cursor) |frame| : (cursor = frame.parent) {

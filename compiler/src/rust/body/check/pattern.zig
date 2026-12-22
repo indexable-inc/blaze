@@ -44,7 +44,9 @@ fn visit(c: anytype, p: h.Pat, input: T, inherited: Mode, depth: u32) anyerror!v
     if (depth >= 256) return error.PatternDepth;
     const index = @backingInt(p);
     const node = c.b.pats[index];
-    var t = c.table.shallow(input);
+    // Only these say nothing about the type that they match.
+    const open = node == .wild or node == .bind or node == .rest or node == .or_ or node == .guard;
+    var t = if (open) c.table.shallow(input) else try calls.known(c, input);
     var mode = inherited;
     if (adjusts(c.b, node) and c.ts.tag(t) == .ref) {
         var chain: std.ArrayList(T) = .empty;
@@ -53,7 +55,7 @@ fn visit(c: anytype, p: h.Pat, input: T, inherited: Mode, depth: u32) anyerror!v
             try chain.append(c.a, t);
             const r = c.ts.get(t).ref;
             if (mode == .move or r.mutability == .not) mode = .{ .ref = r.mutability };
-            t = c.table.shallow(r.ty);
+            t = try calls.known(c, r.ty);
         }
         c.pat_derefs[index] = chain.items;
     }
