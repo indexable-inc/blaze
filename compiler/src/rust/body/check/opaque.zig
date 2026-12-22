@@ -89,7 +89,12 @@ test "rust.body opaque signatures stay nominal while hidden types must prove bou
             \\impl M for bool {}
             \\fn good() -> impl M { true }
             \\fn bad() -> impl M { 1i32 }
-            \\fn suspended() { let f = async |x: bool| x; }
+            \\#[lang="pin"] struct Holder<T>(T);
+            \\#[lang="Context"] struct Task;
+            \\enum Step { #[lang="Ready"] Done(bool), #[lang="Pending"] Wait }
+            \\#[lang="into_future"] fn start(x:bool)->bool { x }
+            \\#[lang="poll"] fn advance(x: Holder<&mut bool>, t:&mut Task)->Step { loop{} }
+            \\fn suspended() { let f = async |x: bool| x.await; }
             ;
         }
     };
@@ -100,7 +105,7 @@ test "rust.body opaque signatures stay nominal while hidden types must prove bou
     try q.buildIndex();
     var checked: usize = 0;
     for (db.definitions) |d| {
-        if (q.kind(d) != .fn_) continue;
+        if (q.kind(d) != .fn_ or q.langOf(d) != null) continue;
         const b = try @import("../lower/mod.zig").lower(a, &names, d, symbols);
         const result = try @import("mod.zig").check(a, ts, &q, &b, .rust2024);
         if (std.mem.eql(u8, q.text(q.name(d)), "suspended")) {

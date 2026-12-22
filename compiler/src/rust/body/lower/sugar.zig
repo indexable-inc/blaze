@@ -299,3 +299,26 @@ test "rust.body coroutine frames own nested const definitions" {
         try testing.expectEqual(9, ct.exprs[@backingInt(value)].lit.int.value);
     }
 }
+
+pub fn awaitExpr(b: anytype, i: I, operand: I) Error!h.Node {
+    const future = try call(b, i, .into_future, try b.expr(operand));
+    const slot = try temp(b, i, true);
+    const loop = try b.push(i, .err);
+    const pin = try b.push(i, .{ .pin_mut = slot.value });
+    const context = try b.push(i, .task_context);
+    const args = try reserve(u32, b.a, &b.words, 2);
+    b.words.items[args] = @backingInt(pin);
+    b.words.items[args + 1] = @backingInt(context);
+    const poll = try b.push(i, .{ .call = .{ .callee = try b.push(i, .{ .path = try lang(b, .poll) }), .args = .{ .start = args, .len = 2 } } });
+    const output = try temp(b, i, false);
+    const ready = try variant(b, i, .Ready, output.pat_id);
+    const pending = try b.pushPat(i, .{ .path = try lang(b, .Pending) });
+    const exit = try b.push(i, .{ .break_ = .{ .label = loop, .value = .of(output.value) } });
+    const suspend_ = try b.push(i, .{ .yield_ = .none });
+    const arms = try twoArms(b, ready, exit, pending, suspend_);
+    const body = try b.push(i, .{ .match = .{ .value = poll, .arms = arms, .source = .await_ } });
+    b.exprs.items[@backingInt(loop)] = .{ .loop = .{ .body = body, .source = .loop } };
+    const start = try reserve(h.Arm, b.a, &b.arms, 1);
+    b.arms.items[start] = .{ .pat = slot.pat_id, .guard = .none, .body = loop };
+    return .{ .match = .{ .value = future, .arms = .{ .start = start, .len = 1 }, .source = .await_ } };
+}

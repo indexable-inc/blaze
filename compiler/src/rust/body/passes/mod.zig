@@ -104,6 +104,8 @@ fn safety(a: A, ts: ty.Types, q: anytype, b: *const hir.Body, t: *const typed.Ty
                 };
                 try v.optional(a, &stack, x.tail);
             },
+            .task_context => {},
+            .pin_mut => |e| try v.push(a, &stack, e),
             .borrow => |x| try stack.append(a, .{ .e = x.value, .use = if (x.raw) .raw_address else .read }),
             .assign => |x| {
                 try stack.append(a, .{ .e = x.lhs, .use = .write });
@@ -165,7 +167,7 @@ fn constness(ts: ty.Types, q: anytype, b: *const hir.Body, t: *const typed.Typed
         };
         switch (n) {
             .closure => return error.ConstClosure,
-            .asm_, .yield_, .become_, .format => return error.ConstOperation,
+            .pin_mut, .task_context, .asm_, .yield_, .become_, .format => return error.ConstOperation,
             .cast => |x| {
                 const source = ts.tag(adjusted(t, x.value));
                 if ((source == .ptr or source == .fn_ptr) and ts.tag(t.expr_ty[i]) == .prim)

@@ -227,7 +227,23 @@ pub fn infer(c: anytype, e: E, expected: ?T) anyerror!T {
         .assign_pat => return error.DestructuringAssignment,
         .const_block => |d| return c.anonymous(d, expected),
         .become_ => return error.TailCall,
-        .yield_ => return error.CoroutineYield,
+        .pin_mut => |child| {
+            const d = c.q.lang(.pin) orelse return error.MissingPin;
+            if ((try c.q.generics(d)).count() != 1) return error.PinParameters;
+            const borrow = try reference(c.ts, try c.expr(child, null), .mut);
+            const args = try c.ts.list(&.{.of(.ty, borrow)});
+            try @import("calls.zig").bounds(c, e, d, args);
+            return c.ts.make(.{ .adt = .{ .def = d, .args = args } });
+        },
+        .task_context => {
+            const state = c.suspension orelse return error.AwaitOutsideAsync;
+            if (state.kind != .future and state.kind != .async_gen) return error.AwaitOutsideAsync;
+            const d = c.q.lang(.Context) orelse return error.MissingTaskContext;
+            for ((try c.q.generics(d)).own) |p| if (p.sort != .region) return error.TaskContextParameters;
+            const args = try @import("calls.zig").freshArgs(c, d);
+            return reference(c.ts, try c.ts.make(.{ .adt = .{ .def = d, .args = args } }), .mut);
+        },
+        .yield_ => return error.BodyExpressionDispatch,
         .closure => return error.BodyExpressionDispatch,
         .repeat => |x| {
             const place_ = c.q.row(x.len).place;

@@ -48,7 +48,6 @@ pub const Error = A.Error || error{
     ClosureFlags,
     InvalidField,
     AssignmentPattern,
-    Await,
     RangeExpression,
     CoroutineBlock,
 };
@@ -499,7 +498,7 @@ fn Builder(comptime Names: type) type {
                 .expr_yeet => return error.YeetExpression,
                 .expr_for => |x| try sugar.forLoop(b, i, x),
                 .expr_try => |x| try sugar.question(b, i, x.value),
-                .expr_await => return error.Await,
+                .expr_await => |x| try sugar.awaitExpr(b, i, x.value),
                 .expr_builtin => |x| try builtin.lower(b, i, x),
                 .expr_infer => return error.AssignmentPattern,
                 .expr_range => |x| try sugar.rangeExpr(b, x),
