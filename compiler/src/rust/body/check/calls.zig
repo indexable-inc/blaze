@@ -447,7 +447,9 @@ test "rust.body method dereferences, probes, borrows and discharges bounds" {
             return error.Reported;
         }
         const Iter = struct {
+            want: @import("../../types/match.zig").Shape = .{},
             remaining: ?Def,
+            pub fn learn(_: *Iter, _: @import("../../types/match.zig").Shape) void {}
             pub fn next(it: *@This()) ?Def {
                 defer it.remaining = null;
                 return it.remaining;
