@@ -103,7 +103,7 @@ pub fn generics(q: anytype, d: Def) E!G {
     }
     if (defaults) {
         // A default can reference the prefix without asking for its own unfinished query.
-        var c: Context = .{ .generics = &g };
+        var c: Context = .{ .generics = &g, .named = true };
         for (params[0..len], 0..) |*p, i| {
             g.own = params[0..i];
             switch (q.node(p.def)) {
