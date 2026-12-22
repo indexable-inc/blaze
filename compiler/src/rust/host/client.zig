@@ -40,7 +40,10 @@ fn buffer(bytes: []const u8) Buffer {
 }
 fn dispatch(state: *State, request: Buffer) callconv(.c) Buffer {
     defer request.drop(request);
-    const bytes = state.server.dispatch(request.data[0..request.len], state.scratch) catch |err| fail(err);
+    const bytes = state.server.dispatch(request.data[0..request.len], state.scratch) catch |err| {
+        std.debug.print("refused {s}\n", .{state.server.refused});
+        fail(err);
+    };
     return buffer(bytes);
 }
 

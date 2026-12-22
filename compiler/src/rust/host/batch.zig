@@ -6,6 +6,7 @@ const client = @import("client.zig");
 const api = @import("server.zig");
 const S = []const u8;
 const A = std.mem.Allocator;
+pub const Response = struct { frames: []const S, diagnostics: []const []const api.Diagnostic };
 pub const Request = struct {
     index: u32,
     globals: [3]b.Span,
@@ -29,10 +30,23 @@ fn optional(out: *std.ArrayList(u8), a: A, v: ?S) !void {
     try out.append(a, @intFromBool(v == null));
     if (v) |bytes| try blob(out, a, bytes);
 }
-pub fn encode(a: A, requests: []const Request) !S {
+pub fn encode(a: A, requests: []const Request, source: S, out_dir: S, reads: []const S, env: anytype) !S {
     if (requests.len == 0 or requests.len > 4096) return error.InvalidMacroBatch;
     var out: std.ArrayList(u8) = .empty;
     try field(&out, a, u32, @intCast(requests.len));
+    if (reads.len > 128 or env.len > 65536) return error.TooManyMacroGrants;
+    try field(&out, a, u32, @intCast(reads.len + 1));
+    try blob(&out, a, source);
+    for (reads) |root| try blob(&out, a, root);
+    try field(&out, a, u32, @intCast(env.len + 2));
+    for (env) |v| {
+        try blob(&out, a, v.name);
+        try blob(&out, a, v.value);
+    }
+    try blob(&out, a, "CARGO_MANIFEST_DIR");
+    try blob(&out, a, source);
+    try blob(&out, a, "OUT_DIR");
+    try blob(&out, a, out_dir);
     for (requests) |request| {
         try field(&out, a, u32, request.index);
         for (request.globals) |span| {
@@ -55,19 +69,25 @@ pub fn encode(a: A, requests: []const Request) !S {
     return out.items;
 }
 
-fn stream(s: *api.Server, frame: S) !b.Stream {
-    var r = b.Reader{ .rest = frame };
-    const n = try r.number(u64);
-    if (n > frame.len / 7 or n > 2_000_000) return error.InvalidMacroFrameSize;
-    return s.input(try b.decode(frame, try s.a.alloc(b.Tree, @intCast(n))));
-}
-
+const groups = @import("groups.zig");
 pub const Registration = struct { entry: client.Client, attribute: bool };
 pub fn serve(a: A, registry: []const Registration, packet: S) !S {
     var r = b.Reader{ .rest = packet };
     const count = try r.number(u32);
     if (count == 0 or count > 4096) return error.InvalidMacroBatch;
     var out: std.ArrayList(u8) = .empty;
+    var base = api.Server{ .a = a, .spans = &.{} };
+    const roots = try r.number(u32);
+    if (roots == 0 or roots > 129) return error.InvalidMacroRoots;
+    const dirs = try a.alloc(S, roots);
+    for (dirs) |*dir| dir.* = try r.text();
+    base.roots = dirs;
+    const vars = try r.number(u32);
+    if (vars > 65538) return error.TooManyMacroGrants;
+    for (0..vars) |_| {
+        const name = try r.text();
+        try base.env.put(a, name, try r.text());
+    }
     const scratch = try a.alloc(u8, 4 << 20);
     for (0..count) |_| {
         var tmp = std.heap.ArenaAllocator.init(a);
@@ -94,19 +114,19 @@ pub fn serve(a: A, registry: []const Registration, packet: S) !S {
             loc.line = try r.number(u64);
             loc.column = try r.number(u64);
         }
-        var s = api.Server{ .a = mem, .spans = spans };
+        var s = api.Server{ .a = mem, .spans = spans, .roots = base.roots, .env = base.env };
         const attr = !try r.flag();
         if (attr != reg.attribute) return error.InvalidMacroArity;
         var ids: [2]b.Stream = undefined;
         const args = ids[if (attr) @as(usize, 0) else 1..];
-        for (args) |*id| id.* = try stream(&s, try r.take(try r.number(u64)));
+        for (args) |*id| id.* = try groups.input(&s, try r.take(try r.number(u64)));
         const result = try client.expand(&s, reg.entry, scratch, globals, args);
-        if (s.diagnostics.items.len != 0) return error.MacroDiagnosticsRequireTransport;
+        const diagnostics = try @import("diagnostics.zig").encode(mem, s.diagnostics.items);
         const trees = if (result) |id| try s.finish(id) else &.{};
-        for (trees) |tree| if (tree == .group and tree.group.stream != null) return error.MissingMacroGroupFrame;
-        const response = try b.encode(scratch, trees);
-        if (response.len + 8 + out.items.len > 4 << 20) return error.MacroBatchTooLarge;
+        const response = try groups.encode(&s, scratch, trees);
+        if (response.len + diagnostics.len + 16 + out.items.len > 4 << 20) return error.MacroBatchTooLarge;
         try blob(&out, a, response);
+        try blob(&out, a, diagnostics);
     }
     if (r.rest.len != 0) return error.TrailingBridgeData;
     return out.items;
