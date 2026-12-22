@@ -198,9 +198,10 @@ pub fn Front(comptime Above: type) type {
                 list[0] = .{ .version = try @import("package/semver.zig").Version.parse(pkg.version), .text = pkg.version, .line = doc, .yanked = false };
                 slot.value_ptr.* = list;
             }
-            // The library's one default feature is the panic runtime that unwinds. A program holds one runtime.
+            // Its one default feature is the panic runtime that unwinds. A target that aborts has it too, because
+            // macros and build scripts unwind there. Each program takes one of the two: `mono/dispatch.zig`.
             var opts = o;
-            opts.default_features = try @import("package/cfg.zig").panic(o.target, .target) == .unwind;
+            opts.default_features = true;
             // As in the library that rustc ships. Without it a panic does not name RUST_BACKTRACE.
             if (o.features.len == 0) opts.features = &.{"backtrace"};
             return graph.plan(a, &cache, aggregate, opts);
