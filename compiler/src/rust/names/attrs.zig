@@ -14,6 +14,7 @@ const A = std.mem.Allocator;
 const Index = tree.Index;
 const Str = []const u8;
 const builtin_attrs = @import("builtin/attributes.zig");
+const proc = @import("proc.zig");
 const Attr = @FieldType(tree.Node, "attr");
 
 pub const Transparency = enum { transparent, semiopaque, @"opaque" };
@@ -38,8 +39,8 @@ pub const Attrs = struct {
     stability: union(enum) { inherited, stable, unstable: ids.Symbol } = .inherited,
     local_inner_macros: bool = false,
     builtin: ?ids.Symbol = null,
-    /// The function is a procedural macro. Its derive's name, or `.empty` for its own.
-    procedural: ?ids.Symbol = null,
+    /// The function is a procedural macro.
+    procedural: ?proc.Macro = null,
 };
 
 const known = @import("../symbols.zig").known;
@@ -121,8 +122,8 @@ pub fn readIn(c: *Crate, place: Place, list: tree.List, scope: ?ids.Def, gate: ?
     for (places.items, 0..) |at, i| {
         if (t.tag(at.node) == .doc) continue;
         if (c.provided.count() != 0) {
-            if (c.provided.get(at)) |proc| {
-                if (proc.derive_helpers) |names| for (names) |name| try helpers.put(temp, name, {});
+            if (c.provided.get(at)) |given| {
+                if (given.derive_helpers) |names| for (names) |name| try helpers.put(temp, name, {});
                 continue;
             }
             if (helpers.count() != 0) {
@@ -341,12 +342,28 @@ fn inspect(c: *Crate, t: *tree.Tree, v: tt.View, place: Place, at: Place, out: *
         if (out.procedural != null) return c.fault(at, .duplicate, name);
         if (word != known("proc_macro_derive")) {
             if (start != end) return c.fault(at, .invalid_attribute, name);
-            out.procedural = .empty;
+            out.procedural = if (word == known("proc_macro")) .function else .attribute;
             return;
         }
-        if (end < start or end - start < 3 or tags[start] != .l_paren or v.mate[start] != end - 1 or !tt.ident(tags[start + 1]) or (end - start > 3 and tags[start + 2] != .comma))
+        if (end < start or end - start < 3 or tags[start] != .l_paren or v.mate[start] != end - 1 or !tt.ident(tags[start + 1]))
             return c.fault(at, .invalid_attribute, name);
-        out.procedural = try c.symbols.intern(v.word(start + 1));
+        var helpers: std.ArrayList(ids.Symbol) = .empty;
+        var i = start + 2;
+        if (i < end - 1) {
+            if (tags[i] != .comma) return c.fault(at, .invalid_attribute, name);
+            i += 1;
+        }
+        if (i < end - 1) {
+            if (!eq(v.word(i), "attributes") or tags[i + 1] != .l_paren) return c.fault(at, .invalid_attribute, name);
+            const close = v.mate[i + 1];
+            if (close != end - 2 and !(close == end - 3 and tags[end - 2] == .comma)) return c.fault(at, .invalid_attribute, name);
+            i += 2;
+            while (i < close) : (i += 2) {
+                if (!tt.ident(tags[i]) or (i + 1 < close and tags[i + 1] != .comma)) return c.fault(at, .invalid_attribute, name);
+                try helpers.append(c.a, v.tokens.text[i]);
+            }
+        }
+        out.procedural = .{ .derive = .{ .name = try c.symbols.intern(v.word(start + 1)), .helpers = helpers.items } };
         return;
     }
     if (isInert(name) or c.proc(at) != null) return;
@@ -358,6 +375,8 @@ fn unresolved(c: *Crate, p: Place, at: Place, name: Str) !void {
     const tag = c.ast(p.buffer).tag(p.node);
     if (tag == .item_struct or tag == .item_enum or tag == .item_union)
         return c.builtins.attributes.unresolved.put(c.a, at, name);
+    if (c.options.expander != null and (tag == .field or tag == .variant or tag == .param_type or tag == .param_const or tag == .param_lifetime))
+        return proc.candidate(c, p, at, name);
     if (tag == .item_foreign_mod) {
         const entry = try c.builtins.attributes.foreign_attrs.getOrPut(c.a, p);
         if (!entry.found_existing) entry.value_ptr.* = at;

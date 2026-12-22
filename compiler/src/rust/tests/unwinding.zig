@@ -112,7 +112,7 @@ const Machine = struct {
     }
 };
 
-/// Windows raises structured exceptions, which have no routine that resumes one.
+/// Windows raises structured exceptions, so no landing pad is made there.
 const no_runtime = @import("builtin").os.tag == .windows;
 
 const prelude = mono.closure_fixture[0..std.mem.indexOf(u8, mono.closure_fixture, "#[unsafe(no_mangle)]").?] ++

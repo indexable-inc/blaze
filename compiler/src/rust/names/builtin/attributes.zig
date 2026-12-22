@@ -19,7 +19,8 @@ pub const State = struct {
     allocator: ?Place = null,
     alloc_error: ?Place = null,
     derives: IdMap(Place, bool) = .empty,
-    defaults: IdMap(Place, void) = .empty,
+    /// By the attribute: its variant.
+    defaults: IdMap(Place, Place) = .empty,
     opaque_items: std.ArrayList(Pending) = .empty,
     opaque_defs: IdMap(Place, []const ids.Def) = .empty,
 };
@@ -53,15 +54,20 @@ fn resolve(c: *Crate, scope: ids.Def, at: Place) !?Resolved {
 
 // A module may precede the extern declaration or re-export used in its
 // attribute path. Only derive expansion is still valid after collection.
-pub fn settleDerive(c: *Crate, scope: ids.Def, at: Place) !?bool {
+pub fn settleDerive(c: *Crate, scope: ids.Def, item: Place, at: Place) !?bool {
     const entry = c.builtins.attributes.unresolved.fetchRemove(at) orelse return null;
     if (try resolve(c, scope, at)) |r| {
         if (r.kind == .derive or r.kind == .derive_const) {
             try c.record(r.path, r.result);
+            try c.builtins.attributes.derives.put(c.a, at, r.kind == .derive_const);
             return r.kind == .derive_const;
         }
     }
-    try c.fault(at, .gap, entry.value);
+    const t = c.ast(at.buffer);
+    const q = t.as(.path, t.as(.attr, at.node).path);
+    if (c.options.expander != null and q.segments.len == 1 and q.global == .no) {
+        try @import("../proc.zig").candidate(c, item, at, entry.value);
+    } else try c.fault(at, .gap, entry.value);
     return null;
 }
 
@@ -72,7 +78,7 @@ pub fn attribute(c: *Crate, scope: ids.Def, place: Place, at: Place, resolved: ?
     const q = t.as(.path, attr.path);
     if (try @import("extra.zig").helper(c, scope, place, at)) return .keep;
     if (q.segments.len == 1 and q.global == .no and t.tag(place.node) == .variant and c.view(at.buffer).tokens.text[@backingInt(t.token(t.list(q.segments)[0]))] == @import("../../symbols.zig").known("default")) {
-        try c.builtins.attributes.defaults.put(c.a, at, {});
+        try c.builtins.attributes.defaults.put(c.a, at, place);
         return .keep;
     }
     const r = resolved orelse return .ordinary;
@@ -410,8 +416,11 @@ pub fn failureShim(c: *Crate, walk: anytype, d: ids.Def) !void {
 
 pub fn finish(c: *Crate) !void {
     const state = &c.builtins.attributes;
-    var it = state.defaults.keyIterator();
-    while (it.next()) |at| try c.fault(at.*, .invalid_attribute, "default outside resolved derive");
+    var it = state.defaults.iterator();
+    while (it.next()) |x| {
+        if (@import("../proc.zig").claimed(c, x.value_ptr.*, @import("../../symbols.zig").known("default"))) continue;
+        try c.fault(x.key_ptr.*, .invalid_attribute, "default outside resolved derive");
+    }
     state.defaults.clearRetainingCapacity();
     for (state.opaque_items.items) |x| {
         const defs = opaqueDefs(c, x) catch |err| {

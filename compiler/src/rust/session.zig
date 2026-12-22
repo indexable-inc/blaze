@@ -184,7 +184,7 @@ pub const Session = struct {
         }
         // The library's one default feature is the panic runtime that unwinds. A program holds one runtime.
         var opts: @import("package/model.zig").Options = .{};
-        opts.default_features = try @import("package/cfg.zig").panic(opts.target) == .unwind;
+        opts.default_features = try @import("package/cfg.zig").panic(opts.target, .target) == .unwind;
         return graph.plan(a, &cache, aggregate, opts);
     }
 
@@ -222,7 +222,8 @@ pub const Session = struct {
         instructions: []u64,
         cursor: usize = 0,
         scripts: []const ?@import("host/mod.zig").Output = &.{},
-        expansions: []const []const names.Proc = &.{},
+        /// Runs the procedural macros that crates call. Without it each call is a gap.
+        macros: ?*const @import("host/mod.zig").expander.Macros = null,
         // The ladder goes on without a script's output, and reports that crate as blocked.
         scoring: bool = false,
         reviewed: []const ScriptFacts = &.{},
@@ -361,9 +362,11 @@ pub const Session = struct {
         /// Reads only what `index` depends on, so any thread can ask once those are built.
         fn options(p: *Plan, s: *Session, index: usize, id: usize, read: Read) !names.Options {
             var u = p.units[index];
+            var given: ?@import("host/mod.zig").Output = null;
             if (u.build_script) |script| {
                 if (script >= index or p.units[script].target.kind != .build) return error.InvalidBuildOrder;
                 const output = if (script < p.scripts.len) p.scripts[script] else null;
+                given = output;
                 if (output) |o| {
                     u = try o.apply(s.a, u);
                 } else if (!p.scoring) {
@@ -404,7 +407,7 @@ pub const Session = struct {
                 .cfg = .{ .flags = flags.items, .values = values.items, .features = u.features },
                 .deps = deps.items,
                 .env = env,
-                .outputs = if (index < p.expansions.len) p.expansions[index] else &.{},
+                .expander = if (p.macros) |m| try m.expander(a, p.units, p.built, index, u.env, given) else null,
                 .name = u.crate_name,
             };
         }

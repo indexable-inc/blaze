@@ -47,18 +47,49 @@ pub fn defined(a: A, io: std.Io, unit: Unit) ![]const Macro {
     try symbols.init(a);
     const c = try a.create(names.Crate);
     c.* = try names.build(a, .{ .symbols = symbols, .id = @fromBackingInt(0), .name = unit.crate_name, .file = unit.root, .read = read, .edition = unit.edition, .cfg = .{ .flags = flags.items, .values = values.items, .features = unit.features } });
-    var out: std.ArrayList(Macro) = .empty;
+    const list = try registered(a, c);
+    const out = try a.alloc(Macro, list.len);
+    for (out, list) |*m, found| {
+        const row = c.row(found.def);
+        const spot = try c.find(row.place, null) orelse return error.MacroWithoutPlace;
+        m.* = .{ .name = c.text(row.name), .kind = found.kind, .location = locate(spot.file, spot.bytes, spot.offset, spot.offset, def_site) };
+    }
+    return out;
+}
+
+/// Whether the crate alone says what `buffer` holds. The older compiler and
+/// `defined` see nothing that a macro of a dependency writes.
+fn selfMade(c: *const names.Crate, buffer: ids.Buffer) bool {
+    var at = buffer;
+    while (true) switch (c.sources()[@backingInt(at)].from) {
+        .file => return true,
+        .call => |call| {
+            const t = c.ast(call.buffer);
+            if (t.tag(call.node) != .item_macro_call) return false;
+            const by = c.path(.{ .buffer = call.buffer, .node = t.as(.item_macro_call, call.node).path }) orelse return false;
+            if (by.res != .def or by.res.def.owner() != c.options.id) return false;
+            at = call.buffer;
+        },
+    };
+}
+
+/// Raise it when `source` writes another program for the same crate.
+pub const version = "macro-program-v1";
+
+pub const Registered = struct { def: ids.Def, kind: Kind };
+
+/// In the order that numbers them in the program, however much of the crate resolved.
+pub fn registered(a: A, c: *const names.Crate) ![]const Registered {
+    var out: std.ArrayList(Registered) = .empty;
     for (c.rows.items(.kind), 0..) |kind, i| {
-        const d = try ids.Def.init(@fromBackingInt(0), @intCast(i));
+        const d = try ids.Def.init(c.options.id, @intCast(i));
         const row = c.row(d);
         if (kind != .fn_ or row.parent != c.table.root) continue;
         const found: Kind = for ([_]struct { S, Kind }{ .{ "proc_macro", .bang }, .{ "proc_macro_attribute", .attribute }, .{ "proc_macro_derive", .derive } }) |pair| {
             if (stability.attribute(c, d, pair[0]) != null) break pair[1];
         } else continue;
-        if (row.place.buffer != @as(ids.Buffer, @fromBackingInt(0))) return error.GeneratedMacroDefinition;
-        const start = c.view(row.place.buffer).tokens.starts.?[@backingInt(c.ast(row.place.buffer).token(row.place.node))];
-        const text = try read(a, unit.root);
-        try out.append(a, .{ .name = c.text(row.name), .kind = found, .location = locate(unit.root, text, start, start, def_site) });
+        if (!selfMade(c, row.place.buffer)) return error.GeneratedMacroDefinition;
+        try out.append(a, .{ .def = d, .kind = found });
     }
     return out.items;
 }
@@ -241,13 +272,15 @@ fn locate(file: S, text: S, start: usize, end: usize, own: b.Span) host.server.L
 }
 
 /// The expansion as text that means the same where the call stood.
-pub fn spelled(a: A, frame: S, spans: usize, edition: ids.Edition) !S {
+pub fn spelled(a: A, answer: host.batch.Expansion, spans: usize, edition: ids.Edition) !S {
     const symbols = try a.create(tt.Symbols);
     try symbols.init(a);
-    const origins = try a.alloc(Tokens.Origin, spans);
-    // The token of an origin is the number of its span here.
-    for (origins, 1..) |*origin, i| origin.* = .{ .context = .root, .edition = edition, .span = .{ .buffer = @fromBackingInt(0), .token = @intCast(i) } };
-    const tokens = try host.expansion.tokens(a, symbols, frame, origins, origins[0]);
+    const sent = try a.alloc(Tokens.Origin, spans);
+    // The token of an origin is the number of the span whose hygiene it has.
+    for (sent, 1..) |*origin, i| origin.* = .{ .context = .root, .edition = edition, .span = .{ .buffer = @fromBackingInt(0), .token = @intCast(i) } };
+    const origins = try std.mem.concat(a, Tokens.Origin, &.{ sent, try a.alloc(Tokens.Origin, answer.derived.len) });
+    for (origins[spans..], answer.derived) |*origin, d| origin.* = sent[@backingInt(d.context) - 1];
+    const tokens = try host.expansion.tokens(a, symbols, answer.frame, origins, origins[0]);
     const v = try tt.index(a, symbols, tokens, @fromBackingInt(0));
     var out: std.ArrayList(u8) = .empty;
     // An expansion is one operand, whatever operators it holds.
@@ -321,7 +354,8 @@ test "rust.host script macro calls become text and other uses are refused" {
             .{ .punct = .{ .ch = '-', .joint = false, .span = def_site } },
             .{ .literal = .{ .kind = .integer, .symbol = "1", .suffix = null, .span = call_site } },
         });
-        if (case[1]) |want| try t.expectEqualStrings(want, try spelled(a, frame, 3, .rust2021)) else |err| try t.expectError(err, spelled(a, frame, 3, .rust2021));
+        const answer = host.batch.Expansion{ .frame = frame, .derived = &.{}, .diagnostics = &.{} };
+        if (case[1]) |want| try t.expectEqualStrings(want, try spelled(a, answer, 3, .rust2021)) else |err| try t.expectError(err, spelled(a, answer, 3, .rust2021));
     }
 }
 
@@ -332,7 +366,7 @@ test "rust.host macro crates list the functions their flags leave" {
     const a = arena.allocator();
     var tmp = t.tmpDir(.{});
     defer tmp.cleanup();
-    try tmp.dir.writeFile(t.io, .{ .sub_path = "lib.rs", .data = "extern crate proc_macro; use proc_macro::TokenStream;\n#[cfg(not(old))] #[proc_macro] pub fn cfg(i: TokenStream) -> TokenStream { i }\n#[cfg(old)] #[proc_macro] pub fn gone(i: TokenStream) -> TokenStream { i }\n#[proc_macro_attribute] pub fn at(_: TokenStream, i: TokenStream) -> TokenStream { i } fn plain() {}" });
+    try tmp.dir.writeFile(t.io, .{ .sub_path = "lib.rs", .data = "extern crate proc_macro; use proc_macro::TokenStream;\n#[cfg(not(old))] #[proc_macro] pub fn cfg(i: TokenStream) -> TokenStream { i }\n#[cfg(old)] #[proc_macro] pub fn gone(i: TokenStream) -> TokenStream { i }\nmacro_rules! made { ($n:ident) => { #[proc_macro_attribute] pub fn $n(_: TokenStream, i: TokenStream) -> TokenStream { i } } }\nmade!(at); fn plain() {}" });
     const root = try tmp.dir.realPathFileAlloc(t.io, "lib.rs", a);
     const unit = Unit{ .package = .{ .dir = std.fs.path.dirname(root).?, .name = "m", .version = "1.0.0" }, .target = .{ .kind = .proc_macro, .name = "m", .path = "lib.rs" }, .root = root, .crate_name = "m", .edition = .rust2018, .features = &.{}, .cfgs = &.{"proc_macro"}, .env = &.{}, .run_env = &.{}, .dependencies = &.{}, .build_script = null, .host = true, .harness = false };
     const list = try defined(a, t.io, unit);
@@ -366,13 +400,12 @@ test "rust.host confined macro program expands the calls of a script" {
     const src = try at(a, root, "src");
     const out = try at(a, root, "macro_out");
     try std.Io.Dir.cwd().createDir(t.io, out, .default_dir);
-    const packet = try host.batch.encode(a, requests, src, out, &.{}, &.{});
+    const packet = try host.batch.encode(a, requests, src, null, &.{}, &.{});
     const ran = runner.expand(a, try at(a, root, "macro_program"), src, out, &.{.{ .name = "BLAZE_MACRO_HOST", .value = library }}, packet) catch |err| {
         std.debug.print("{s}\n", .{runner.diagnostic});
         return err;
     };
-    const response = try host.Runner.response(a, ran.stdout, requests);
     const answers = try a.alloc(S, requests.len);
-    for (answers, response.frames, requests) |*answer, frame, r| answer.* = try spelled(a, frame, r.spans.len, .rust2021);
+    for (answers, try host.batch.answers(a, ran.stdout, requests), requests) |*text, answer, r| text.* = try spelled(a, answer.expanded, r.spans.len, .rust2021);
     try t.expectEqualStrings("fn main() { if (1 == [ r#fn , 'a' ] [ 0 ]) { (false) } }", try script.replaced(a, answers));
 }
