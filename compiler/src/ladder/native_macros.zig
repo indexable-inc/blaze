@@ -190,9 +190,9 @@ const Live = struct {
             }
             const text = try Dir.cwd().readFileAlloc(l.io, try path.join(a, &.{ row.dir, "refused" }), a, .limited(16 << 20));
             const list = try host_program.causes(a, text);
-            try out.writer.print("{s}\n", .{list[0]});
+            try out.writer.print("{f}\n", .{list[0]});
             for (list) |line| {
-                const cause = line[(std.mem.findScalar(u8, line, ' ') orelse return error.NoReason) + 1 ..];
+                const cause = line.name;
                 const g = try causes.getOrPut(a, cause);
                 if (!g.found_existing) g.value_ptr.* = .{ .text = cause, .first = row.name };
                 g.value_ptr.crates += 1;

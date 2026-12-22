@@ -174,7 +174,7 @@ const Live = struct {
                 continue;
             }
             const text = try Dir.cwd().readFileAlloc(l.io, try std.fmt.allocPrint(a, "{s}/{s}-{s}/refused", .{ l.o.out, s.name, hex[0..8] }), a, .limited(16 << 20));
-            for (try host_program.causes(a, text)) |line| try l.blame(s, line[(std.mem.findScalar(u8, line, ' ') orelse return error.NoReason) + 1 ..]);
+            for (try host_program.causes(a, text)) |cause| try l.blame(s, cause.name);
         };
         const scripts = l.scripts.values();
         var tried: usize = 0;
