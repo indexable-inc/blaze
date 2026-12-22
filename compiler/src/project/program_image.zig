@@ -149,6 +149,12 @@ pub const Program = struct {
             }
         };
         if (texts.count() != 0 and found == 0) return error.NotSpliced;
+        var methods: std.ArrayList(@import("../rust/items/index.zig").New) = .empty;
+        for (added.items) |d| {
+            const row = db.crates[d.crate].row(d);
+            if (row.kind == .assoc_fn) try methods.append(a, .{ .impl = row.parent, .item = d, .name = row.name });
+        }
+        const sought = try db.index.extend(a, methods.items) orelse return error.NotSpliced;
         // Nothing fails from here on but for memory.
         for (root.files) |file| if (!texts.contains(file.path)) {
             const row = compared.files.get(file.path).?;
@@ -164,7 +170,7 @@ pub const Program = struct {
         if (at != own.len) return error.InvalidCrateOrder;
         try front.crates.appendSlice(front.a, own);
         front.global = root.global;
-        p.own.edit = .{ .base = &root.base, .edited = edited.items, .added = added.items, .gone = gone.items, .around = around.items };
+        p.own.edit = .{ .base = &root.base, .edited = edited.items, .added = added.items, .gone = gone.items, .around = around.items, .sought = sought };
     }
 
     /// Whether the next check gets more from a new image. Not while those below it are about to change.
@@ -190,6 +196,9 @@ pub const Program = struct {
         // They come from terms.
         for (fresh.index.shapes) |*shape| shape.store(0, .monotonic);
         fresh.indexed = true;
+        // So that a new method does not copy all.
+        fresh.index.ranges = try db.index.ranges.clone(a);
+        try fresh.index.ranges.ensureUnusedCapacity(a, 2 * most);
         // An edited closure stands elsewhere, and growing copies all.
         try fresh.places.ensureUnusedCapacity(a, 1024);
         const list = try a.alloc(File, p.witness.files.count());
@@ -411,6 +420,20 @@ test "rust.reuse a check of new functions in the image of a program says the sam
         .{ .lib = lib ++ " pub fn more()->i32 {1}", .part = part, .main = "use app::*; fn main() {let _y=more();}", .edited = null },
     };
     try compareSteps(&steps);
+    // In an impl, with what is around it, called through a pointer and before an impl of a trait.
+    const own = "mod part; pub struct One<T>(pub T); impl<T> One<T> { pub const N:i32=1; pub fn get(&self)->i32 {1}";
+    const rest = " } pub trait Of { fn of(&self)->i32; fn or(&self)->i32 {1} } impl<T> Of for One<T> { fn of(&self)->i32 {1} } macro_rules! late { ()=>{2} } pub struct Two; impl Two { fn two(self)->i32 {";
+    try compareSteps(&.{
+        .{ .lib = own ++ rest ++ "1} }", .part = "use super::*; pub fn inner(x:&One<i32>)->i32 {x.get()}", .edited = null },
+        .{ .lib = own ++ rest ++ "One(1).get()} }", .part = "use super::*; pub fn inner(x:&One<i32>)->i32 {x.get()}", .edited = null },
+        .{ .lib = own ++ " fn more(self)->T {self.0}" ++ rest ++ "One(1).more()} }", .part = "use super::*; pub fn inner(x:&One<i32>)->i32 {x.get()}", .edited = 2 },
+        .{ .lib = own ++ " pub fn more<'q>(&'q self)->&'q T where T:Of {let k=|| &self.0; k()}" ++ rest ++ "Self::later()+*One(1).more()} fn later()->i32 {late!()} }", .part = "use super::*; pub fn inner(x:&One<i32>)->i32 {One(One(3)).more().get()}", .edited = 4 },
+        .{ .lib = own ++ " fn more(&self)->Self {Self(self.0)}" ++ rest ++ "1} }", .part = "use super::*; pub fn inner(x:&One<i32>)->i32 {x.more().get()}", .edited = 3 },
+        .{ .lib = own ++ rest ++ "One(1).more()} }", .part = "use super::*; pub fn inner(x:&One<i32>)->i32 {x.get()}", .edited = 1 },
+        .{ .lib = own ++ " fn more(&self)->i32 {2} fn more(&self)->i32 {2}" ++ rest ++ "1} }", .part = "use super::*; pub fn inner(x:&One<i32>)->i32 {x.get()}", .edited = 3 },
+        // A method of a trait has the name, and the new one hides it.
+        .{ .lib = own ++ " pub fn or(&self)->i32 {2}" ++ rest ++ "One(1).or()} }", .part = "use super::*; pub fn inner(x:&One<i32>)->i32 {x.get()}", .edited = null },
+    });
     // Before and after items that are not there for this system, and before and after a macro and a call.
     const off = "#[cfg(no)] mod off {} use super::*; pub fn inner()->i32 {last()} macro_rules! own { ()=>{5} } macro_rules! none { ()=>{} } none!{} ";
     try compareSteps(&.{
