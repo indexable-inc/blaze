@@ -22,6 +22,7 @@ pub fn main(init: std.process.Init) !u8 {
 fn execute(init: std.process.Init, argv: []const Bytes, stdout: *std.Io.Writer, stderr: *std.Io.Writer) !u8 {
     if (argv.len == 0) return diagnose("missing command, see blaze --help", .{});
     const cmd = argv[0];
+    if (@import("builtin").os.tag == .windows and eq(cmd, @import("cli/worker/windows.zig").marker)) return @import("cli/worker/windows.zig").entry(init.io);
     const args = argv[1..];
     const a = init.arena.allocator();
     const io = init.io;
