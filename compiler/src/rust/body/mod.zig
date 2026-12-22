@@ -21,6 +21,8 @@ test "rust.body source to erased columns and rustc UI codes" {
     try ts.local.?.init(a);
     const cases = [_]struct { []const u8, ?typed.Code }{
         .{ "fn f() {}", null },
+        .{ "fn encode()->[u8;WIDTH]{pack([1,2,3])} const WIDTH:usize=SIZE; const SIZE:usize=3; fn pack(x:[u8;WIDTH])->[u8;SIZE]{x}", null },
+        .{ "fn count(x:&Entry)->u8{match x{Entry::Func(_)=>1,_=>0}} enum Entry<'a>{Func(&'a Entry<'a>),List(&'a [Entry<'a>]),End}", null },
         .{ "fn leaf()->i32{take([1,2,3])} const N:usize=3; fn take(x:[u8;N])->i32{7}", null },
         .{ "fn leaf()->i32{take([1,2])} const N:usize=3; fn take(x:[u8;N])->i32{7}", .mismatched_types },
         .{ "fn f(p:P)-><Q as A>::X{p.get()} trait A{type X;fn get(self)->Self::X;} struct P;struct Q;impl A for P{type X=u8;fn get(self)->u8{1}} impl A for Q{type X=u8;fn get(self)->u8{2}}", null },
@@ -98,8 +100,11 @@ test "rust.body source to erased columns and rustc UI codes" {
         var db = try rust.items.Database(rust.names.Crate).init(a, symbols, ts.global, &.{&names}, &.{names.rows.len}, 1);
         var q = db.worker(a, 0);
         try q.buildIndex();
-        const b = try lower(a, &names, names.children(names.table.root)[0], symbols);
-        const out = try check(a, ts, &q, &b, .rust2024);
+        var scratch = std.heap.ArenaAllocator.init(t.allocator);
+        defer scratch.deinit();
+        const b = try lower(scratch.allocator(), &names, names.children(names.table.root)[0], symbols);
+        const out = try check(scratch.allocator(), ts, &q, &b, .rust2024);
+        try t.expect(scratch.queryCapacity() < 1024 * 1024);
         if (case[1]) |code| {
             try t.expectEqual(1, out.faults.len);
             try t.expectEqual(code, out.faults[0].code);
