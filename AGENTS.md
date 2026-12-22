@@ -28,7 +28,7 @@ Future agents inherit your tools, not your effort. Spend now so that they do not
 |---|---|
 | `blaze know <path\|words>` | facts about an area |
 | `tools/land.sh "Title" body.md` | merge main in, gate, PR, merge |
-| `zig build ladder -- DIR --rung=R` (in `compiler/`) | score the new front end over real crates; clusters failures |
+| `zig build ladder -- DIR --rung=R` (in `compiler/`) | score the front end over real crates and group failures |
 | `export PATH=<checkout>/tools/bin:$PATH` | `zig` that runs at most two heavy builds on this Mac at a time (`HEAVY=n`); the rest wait |
 | `tools/round.sh OUT` | one scoring round over all merged branches: every stage, library + top 300 (`ALL=1`: 5,000), regressions, blockers with places |
 | `tools/worker.sh BRIEF.md SLOT [rounds]` | Codex worker, resumed until its brief is done or blocked |
@@ -38,7 +38,8 @@ Future agents inherit your tools, not your effort. Spend now so that they do not
 
 | path | is |
 |---|---|
-| `compiler/` | native compiler, Zig 0.17.1; new compiler work |
+| `compiler/` | native compiler, Zig 0.17.1 |
+| `compiler/src/rust/` | [front end](compiler/src/rust/README.md) for native check and ladder |
 | `crates/blaze-std` | `bstd`; parts in `crates/blaze-*` |
 | `crates/` rest | older Rust compiler + tools; still ships releases, runs repo scripts |
 | `library/` | vendored Rust std; edit → regenerate digest |
@@ -60,7 +61,7 @@ Future agents inherit your tools, not your effort. Spend now so that they do not
 - Editing: `zig build check`; `zig build test -Dfilter=<topic>`. Full gate: `zig build gate` (tests, format, Linux and Windows checks in one parallel run); `land.sh` runs it, once.
 - Codegen or kernels: + `zig build test-bench`. OS, install, release: + ReleaseFast.
 - CI: every PR, macOS + Linux + Windows. Draft PR = how to test a system you lack. Diff failures against `main`.
-- Rust code: `blaze`, never `cargo`; `rustc` only as an oracle. Native `blaze check`: exit 0 = checked, exit 2 = some bodies skipped. [Focused runs](.agents/skills/blaze/SKILL.md#focus-a-run).
+- Rust code: `blaze`, never `cargo`; `rustc` only as an oracle. Native `blaze check`: exit 0 = checked, 1 = program errors, 2 = incomplete. [Focused runs](.agents/skills/blaze/SKILL.md#focus-a-run).
 - Mac: ≤2 heavy builds; 0 on battery (use CI). Never wait idle on a build.
 
 ## Code
