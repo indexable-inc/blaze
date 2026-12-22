@@ -10,7 +10,7 @@ pub fn operands(inst: *ssa.Inst, map: []const ssa.ValueId) void {
     switch (inst.op) {
         .phi, .call, .syscall => {},
         .call_indirect => inst.aux = value(map, inst.aux),
-        .const_u64, .param, .fn_ptr, .str_ptr, .global_addr, .extern_addr, .argument_area, .stack_alloc, .block, .trap, .jump, .unwind, .caught, .atomic_fence, .nop => {},
+        .const_u64, .param, .fn_ptr, .str_ptr, .global_addr, .extern_addr, .thread_addr, .argument_area, .stack_alloc, .block, .trap, .jump, .unwind, .caught, .atomic_fence, .nop => {},
         .add,
         .sub,
         .mul,

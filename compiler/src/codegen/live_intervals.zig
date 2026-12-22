@@ -281,7 +281,7 @@ pub fn analyze(scratch: Allocator, func: *const Function, native: bool, callee_c
                 if (i > iv_end[i]) iv_end[i] = i;
             }
 
-            if (op == .call or op == .call_indirect or slowClobber(op)) try call_positions.append(scratch, i);
+            if (op == .call or op == .call_indirect or op == .thread_addr or slowClobber(op)) try call_positions.append(scratch, i);
             const operands = op.operands();
             switch (operands) {
                 .none => if (op == .phi) {

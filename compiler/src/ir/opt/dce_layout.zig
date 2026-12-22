@@ -213,7 +213,7 @@ pub fn compactAndDce(
             }
         }
         switch (ops[id]) {
-            .const_u64, .param, .fn_ptr, .str_ptr, .global_addr, .extern_addr, .argument_area, .stack_alloc, .block, .trap, .jump, .unwind, .caught, .atomic_fence, .nop => {},
+            .const_u64, .param, .fn_ptr, .str_ptr, .global_addr, .extern_addr, .thread_addr, .argument_area, .stack_alloc, .block, .trap, .jump, .unwind, .caught, .atomic_fence, .nop => {},
             .add,
             .sub,
             .mul,
@@ -406,7 +406,7 @@ fn emitCompact(allocator: Allocator, scratch: Allocator, func: *Function, hoiste
             else => {},
         }
         switch (n_ops[idx]) {
-            .const_u64, .param, .fn_ptr, .str_ptr, .global_addr, .extern_addr, .argument_area, .stack_alloc, .block, .trap, .jump, .unwind, .caught, .atomic_fence, .nop => {},
+            .const_u64, .param, .fn_ptr, .str_ptr, .global_addr, .extern_addr, .thread_addr, .argument_area, .stack_alloc, .block, .trap, .jump, .unwind, .caught, .atomic_fence, .nop => {},
             .add,
             .sub,
             .mul,

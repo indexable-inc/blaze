@@ -253,6 +253,7 @@ fn ArchConfig(comptime win: bool) type {
         pub const MAX_PARAMS = std.math.maxInt(u8);
         const row = ssa.convention.of(if (win) .win64 else .sysv);
         pub const LINK_REGISTER = false;
+        pub const THREAD_LOST: ?u16 = null;
         pub const REMAT_CONSTANTS = false;
         pub const NATIVE_CALLER_REGS = CALLER_REGS;
         pub const MAX_FRAME = std.math.maxInt(u24);
@@ -329,7 +330,7 @@ const Lower = struct {
                 const aux = c.f.insts.items(.aux)[i];
                 if (aux != ssa.SMULH and ssa.Neon.decode(aux) == null) c.has_syscall = true;
             },
-            .global_addr, .extern_addr => if (c.strict) return error.UnconfinedMemForbiddenInSfi,
+            .global_addr, .extern_addr, .thread_addr => if (c.strict) return error.UnconfinedMemForbiddenInSfi,
             else => {},
         };
         return if (c.mode == .native_win64) c.allocate(Win) else c.allocate(Config);
@@ -544,12 +545,18 @@ const Lower = struct {
                         try enc.leaRipRel32(b, a, .rax, 0);
                         const at = std.math.cast(u32, b.items.len) orelse return error.RipOutOfRange;
                         try c.refs.append(a, switch (x.op) {
-                            .global_addr => .{ .global = .{ .word_idx = at - 4, .offset = x.lhs, .rd = 0 } },
+                            .global_addr => .{ .global = .{ .word_idx = at - 4, .target = .{ .global = x.lhs }, .rd = 0 } },
                             .extern_addr => .{ .external = .{ .word_idx = at - 4, .sym_id = x.lhs, .rd = 0 } },
                             .str_ptr => .{ .data = .{ .word_idx = at - 4, .rodata_offset = x.lhs, .rd = 0 } },
                             .fn_ptr => .{ .function = .{ .word_idx = at - 4, .target_fn = x.aux, .rd = 0 } },
                             else => unreachable,
                         });
+                    },
+                    .thread_addr => {
+                        if (c.strict) return error.UnsupportedOp;
+                        const at = std.math.cast(u32, b.items.len) orelse return error.RipOutOfRange;
+                        try b.appendNTimes(a, 0x90, image.thread_site); // NOP
+                        try c.refs.append(a, .{ .global = .{ .word_idx = at, .target = .{ .thread = x.lhs }, .rd = 0 } });
                     },
                     .call, .call_indirect, .syscall => {
                         const all = c.f.callArgsOf(i);

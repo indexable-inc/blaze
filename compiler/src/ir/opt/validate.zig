@@ -149,7 +149,7 @@ pub fn validateFuncWithScratch(scratch: Allocator, func: *const Function, module
             switch (op) {
                 .block, .nop => {},
                 .atomic_fence => if (ty != .void) return error.TypeMismatch,
-                .const_u64, .str_ptr, .global_addr, .extern_addr, .stack_alloc => {},
+                .const_u64, .str_ptr, .global_addr, .extern_addr, .thread_addr, .stack_alloc => {},
                 .argument_area => if (ty != .ptr or lhss[i] == 0 or auxs[i] > 1) return error.TypeMismatch,
                 .param => {
                     if (auxs[i] >= func.param_count) return error.InvalidParamIndex;

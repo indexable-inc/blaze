@@ -1,6 +1,7 @@
 const std = @import("std");
 const ssa = @import("../../ir/ssa/mod.zig");
 const x = @import("../x86_64.zig");
+const x_module = @import("../x86_64/module.zig");
 const a = std.testing.allocator;
 const expect = std.testing.expect;
 const Builder = ssa.SsaBuilder;
@@ -20,6 +21,7 @@ test "x86 native module covers every SSA opcode and rebases address patches" {
     const ptr = try b.stackAlloc(32, 16);
     _ = try b.strPtr(try m.addRodata(a, "x"), 1);
     _ = try b.globalAddr(24);
+    _ = try b.threadAddr(2);
     const sym = try m.internExternSym(a, "symbol");
     _ = try b.externAddr(sym);
     _ = try b.gep(ptr, d, 2);
@@ -77,6 +79,24 @@ test "x86 native module covers every SSA opcode and rebases address patches" {
     const fault_id = try m.addFunction(a, try fault.finish());
     var covered: std.EnumSet(ssa.Op) = .{};
     for (m.functions.items) |f| for (f.insts.items(.op)) |op| covered.insert(op);
+    // A landing pad compiles, but its module needs tables that nothing writes yet.
+    var pads: ssa.Module = .{};
+    defer pads.deinit(a);
+    var caller = try builder("caller");
+    defer caller.deinit();
+    const returned = try caller.call(0, .u64, &.{try caller.param(0)});
+    const normal = try caller.createBlock();
+    const pad = try caller.createBlock();
+    try caller.unwind(normal, pad);
+    try caller.sealBlock(normal);
+    try caller.sealBlock(pad);
+    caller.switchToBlock(normal);
+    try caller.ret(returned);
+    caller.switchToBlock(pad);
+    try caller.ret(try caller.reinterpret(try caller.caught(), .u64));
+    _ = try pads.addFunction(a, try caller.finish());
+    for (pads.functions.items[0].insts.items(.op)) |op| covered.insert(op);
+    try std.testing.expectError(error.NoUnwindTables, x.compileModule(a, &pads, .native));
     try std.testing.expectEqual(std.EnumSet(ssa.Op).len, covered.count());
     var c = try x.compileModule(a, &m, .native);
     defer c.deinit(a);
@@ -109,10 +129,13 @@ test "x86 native module covers every SSA opcode and rebases address patches" {
         "\x2e\xc8\x0f\x93",                 "\x48\x0f\xba\xe8\x3f", "\xf2\x0f\x58\xc0",
     }) |seq| try expect(has(code, seq));
     for ([_]u8{ 0x21, 0x09, 0x31 }) |opcode| try expect(has(code, &.{ 0x4c, opcode, 0xd9, 0xf0, 0x49, 0x0f, 0xb1, 0x0a, 0x75 }));
-    try expect(c.global_patches.items.len == 1 and c.extern_patches.items.len == 1);
+    try expect(c.global_patches.items.len == 2 and c.extern_patches.items.len == 1);
     const global = c.global_patches.items[0];
+    const thread = c.global_patches.items[1];
+    try std.testing.expectEqual(2, thread.target.thread);
+    try expect(std.mem.allEqual(u8, c.asBytes()[thread.word_idx..][0..x_module.thread_site], 0x90));
     const ext = c.extern_patches.items[0];
-    try expect(global.offset == 24 and ext.sym_id == sym);
+    try expect(try global.global() == 24 and ext.sym_id == sym);
     for ([_]u32{ global.word_idx, ext.word_idx }) |at| {
         try expect(at >= c.fn_byte_offsets.items[id] + 3);
         try std.testing.expectEqualSlices(u8, "\x48\x8d\x05\x00\x00\x00\x00", c.asBytes()[at - 3 ..][0..7]);
@@ -159,7 +182,7 @@ test "x86 parallel layout preserves function order and fuses single-use comparis
     defer c.deinit(a);
     try expect(c.global_patches.items.len == 18);
     for (c.global_patches.items, 0..) |p, i| {
-        try expect(p.offset == i * 8);
+        try expect(try p.global() == i * 8);
         try expect(p.word_idx >= c.fn_byte_offsets.items[i]);
         try expect(p.word_idx + 4 <= c.fn_byte_offsets.items[i + 1]);
     }

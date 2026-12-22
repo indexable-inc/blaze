@@ -93,7 +93,8 @@ fn busy(a: std.mem.Allocator) !ssa.Module {
 }
 
 /// A call of itself with a landing pad. All but the result is live only into the pad, more of it
-/// than there are callee-saved registers.
+/// than there are callee-saved registers. Both blocks compute with what they receive: a value that
+/// is only copied stays in two registers, and a fault that reads the other one is no fault.
 fn cleanup(a: std.mem.Allocator) !ssa.Module {
     var m = ssa.Module{};
     errdefer m.deinit(a);
@@ -113,11 +114,11 @@ fn cleanup(a: std.mem.Allocator) !ssa.Module {
     try b.unwind(normal, pad);
     b.switchToBlock(normal);
     try b.sealBlock(normal);
-    try b.ret(result);
+    try b.ret(try b.sub(result, try b.constU64(7)));
     b.switchToBlock(pad);
     try b.sealBlock(pad);
-    var sum = try b.reinterpret(try b.caught(), .u64);
-    for (v) |one| sum = try b.sub(sum, one);
+    var sum = try b.sub(try b.caught(), v[0]);
+    for (v[1..]) |one| sum = try b.sub(sum, one);
     try b.ret(sum);
     _ = try m.addFunction(a, try b.finish());
     return m;
@@ -435,5 +436,30 @@ fn callForms(a: std.mem.Allocator, callee: ssa.FnId) !void {
             if (callee == 0) try testing.expect(std.mem.startsWith(u8, seen[1].code, seen[0].code));
             try testing.expectEqual(0, seen[2].kept & seen[2].volatiles);
         }
+    }
+}
+
+test "two equal constants from earlier blocks keep a register each" {
+    const a = testing.allocator;
+    var m = ssa.Module{};
+    defer m.deinit(a);
+    var b = try ssa.SsaBuilder.init(a, "twins", &.{}, .u64);
+    defer b.deinit();
+    var at: [3]u32 = undefined;
+    for (&at) |*x| x.* = try b.createBlock();
+    var eight: [2]u32 = undefined;
+    for (&eight, 0..) |*x, i| {
+        b.switchToBlock(at[i]);
+        x.* = try b.constU64(8);
+        try b.jump(at[i + 1]);
+        try b.sealBlock(at[i]);
+    }
+    b.switchToBlock(at[2]);
+    try b.sealBlock(at[2]);
+    try b.ret(try b.add(eight[0], eight[1]));
+    _ = try m.addFunction(a, try b.finish());
+    for ([_]x86.CodegenMode{ .native, .native_win64 }) |mode| {
+        var out = try x86.compileModule(a, &m, mode);
+        out.deinit(a);
     }
 }

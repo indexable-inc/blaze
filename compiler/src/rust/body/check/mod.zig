@@ -256,8 +256,8 @@ pub fn Context(comptime Q: type) type {
                 if (castCoerces(c.ts.get(from), c.ts.get(to))) _ = try ops.coerce(c, x.value, from, to);
             }
             for (c.nested.items) |child| {
-                child.table = c.table;
-                defer c.table = child.table;
+                c.lend(child);
+                defer c.reclaim(child);
                 errdefer if (child.failure) |f| {
                     c.failure = f;
                 };
@@ -268,6 +268,19 @@ pub fn Context(comptime Q: type) type {
         fn castCoerces(from: ty.Kind, to: ty.Kind) bool {
             return (to == .fn_ptr and (from == .fn_def or from == .closure or from == .fn_ptr)) or
                 (from == .adt and to == .adt and from.adt.def == to.adt.def);
+        }
+
+        /// An inline constant shares its parent's variables. What it owes names its own
+        /// expressions, so each body keeps its own debts.
+        fn lend(c: *C, child: *C) void {
+            const own = child.table.owed;
+            child.table = c.table;
+            child.table.owed = own;
+        }
+        fn reclaim(c: *C, child: *C) void {
+            const own = c.table.owed;
+            c.table = child.table;
+            c.table.owed = own;
         }
 
         // Inline constants have separate locals and safety scopes, but their
@@ -282,9 +295,9 @@ pub fn Context(comptime Q: type) type {
             child.const_context = .const_;
             child.scopes = .{ .now = c.scopes.now, .chosen = c.scopes.chosen };
             child.output = expected orelse try c.fresh(.general);
-            child.table = c.table;
+            c.lend(child);
             child.waits.seen = c.table.journal.items.len;
-            defer c.table = child.table;
+            defer c.reclaim(child);
             errdefer if (child.failure) |f| {
                 c.failure = f;
             };
@@ -300,8 +313,8 @@ pub fn Context(comptime Q: type) type {
         fn writeback(c: *C) anyerror!void {
             try calls.solve(c, true);
             for (c.nested.items) |child| {
-                child.table = c.table;
-                defer c.table = child.table;
+                c.lend(child);
+                defer c.reclaim(child);
                 errdefer if (child.failure) |f| {
                     c.failure = f;
                 };
@@ -352,6 +365,9 @@ pub fn Context(comptime Q: type) type {
                 cl.return_ty = try c.finish(cl.return_ty);
                 cl.yield_ty = try c.finish(cl.yield_ty);
                 cl.signature.sig = try c.finish(cl.signature.sig);
+                // What inference or an annotation made different is not what the bound says.
+                const named = try c.table.resolve(cl.signature.bound);
+                cl.signature.bound = if (try @import("../../types/fold.zig").erase(c.ts, named) == c.ts.get(cl.signature.sig).sig.tys) named else .no_args;
                 for (@constCast(cl.captures)) |*cap| {
                     cap.ty = try c.finish(cap.ty);
                     for (@constCast(cap.path)) |*step| if (step.* == .field) {
@@ -388,8 +404,13 @@ pub fn Context(comptime Q: type) type {
         }
         pub fn written(c: *C, id: h.TyNode, on: @FieldType(t.Typed.Annotation, "on")) !T {
             const raw = try c.lowered(id);
+            const v = c.ty_nodes[@backingInt(id)];
             if (c.ts.tag(raw) != .infer) try c.annotate(raw, on);
-            return c.ty_nodes[@backingInt(id)];
+            // `<i32 as O>::X` names no lifetime, but its value can.
+            const f = c.ts.flags(raw);
+            const typed = on == .pat or on == .expr and c.b.exprs[@backingInt(on.expr)] == .cast;
+            if (typed and f.has_alias and !f.has_region and c.ts.flags(v).has_hidden) try c.annotations.append(c.a, .{ .ty = raw, .on = on });
+            return v;
         }
         /// Keeps the lifetimes that the source gives, which types erase.
         pub fn annotate(c: *C, raw: T, on: @FieldType(t.Typed.Annotation, "on")) !void {

@@ -40,7 +40,7 @@ test "rust.types.solve the bodies of a const trait and its const impls run in co
     const t = std.testing;
     const solve = @import("../solve.zig");
     const defs = " #[lang=\"sized\"] trait S{} const trait A{fn n(&self)->u8;} struct V; struct W<T>(T); fn r()->u8{1} const fn c()->u8{1}" ++
-        " #[lang=\"deref\"] const trait Deref{#[lang=\"deref_target\"] type Target:?Sized; fn deref(&self)->&Self::Target;} struct D(V); struct E(V); impl V{const fn k(&self)->u8{1}}" ++
+        " #[lang=\"deref\"] const trait Deref{#[lang=\"deref_target\"] type Target:?S; fn deref(&self)->&Self::Target;} struct D(V); struct E(V); impl V{const fn k(&self)->u8{1}}" ++
         " const impl Deref for D{type Target=V;fn deref(&self)->&V{&self.0}} impl Deref for E{type Target=V;fn deref(&self)->&V{&self.0}}" ++
         " const trait M{#[rustc_non_const_trait_method] fn n(&self)->u8{1} fn m(&self)->u8{1}} const impl M for V{} ";
     const cases = [_]struct { []const u8, ?@import("../../body/typed.zig").Code }{

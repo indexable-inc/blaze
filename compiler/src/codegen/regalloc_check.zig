@@ -59,7 +59,7 @@ pub const Step = struct {
 pub const Mark = struct { inst: u32, pos: u32, extra: u32 = NONE };
 pub const Jump = struct { pos: u32, target: u32 };
 pub const Patch = struct { pos: u32, rd: u8 = NO, value: u32 };
-pub const Patches = struct { call: []const Patch = &.{}, fn_ptr: []const Patch = &.{}, str_ptr: []const Patch = &.{}, global_addr: []const Patch = &.{}, extern_addr: []const Patch = &.{} };
+pub const Patches = struct { call: []const Patch = &.{}, fn_ptr: []const Patch = &.{}, str_ptr: []const Patch = &.{}, global_addr: []const Patch = &.{}, extern_addr: []const Patch = &.{}, thread_addr: []const Patch = &.{} };
 
 /// The calling convention, stated again on purpose instead of shared.
 pub const Abi = struct {
@@ -76,6 +76,8 @@ pub const Abi = struct {
     pinned: u64 = 0,
     /// Always lost at a call, whatever the callee's mask says.
     linker: u64 = 0,
+    /// Lost where a thread-local's address is made, with the flags.
+    thread: u64 = 0,
     syscall_args: []const u8,
     syscall_number: u8,
     memchr: [3]u8,
@@ -264,7 +266,7 @@ pub fn For(comptime Isa: type) type {
         block: u32 = NONE,
         jump: usize = 0,
         landing: usize = 0,
-        used: [5]usize = @splat(0),
+        used: [@typeInfo(Patches).@"struct".field_names.len]usize = @splat(0),
         ever: u64 = 0,
 
         // Frame split: tracked below `lo` and from `hi`, objects between.
@@ -290,6 +292,9 @@ pub fn For(comptime Isa: type) type {
         const_begin: u32 = 0,
         ids: [27]u32 = undefined,
         n: u5 = 0,
+        /// Constants equal to an earlier operand, whose bit they share. Each has a home of its own.
+        twins: [27]struct { v: u32, bit: u28 } = undefined,
+        n_twins: usize = 0,
         const_leaves: u28 = 0,
         must: u28 = 0,
         seen: u28 = 0,
@@ -526,6 +531,11 @@ pub fn For(comptime Isa: type) type {
                         c.s.regs[r] = want;
                         break :blk @as(u28, 1) << @intCast(k);
                     }
+                    if (c.twin(cell.val)) |t| {
+                        try c.need(c.block, cell.val, id(t.v));
+                        c.s.regs[r] = id(t.v);
+                        break :blk t.bit;
+                    }
                     return c.fail(.wrong_value, r, NONE, cell);
                 },
                 .object => c.leaf(cell.val) orelse return c.fail(.wrong_value, r, NONE, cell),
@@ -556,6 +566,12 @@ pub fn For(comptime Isa: type) type {
             return null;
         }
 
+        /// The bit of an equal constant whose home is `loc`, which must hold it.
+        fn twin(c: *const Self, loc: u32) ?@TypeOf(c.twins[0]) {
+            for (c.twins[0..c.n_twins]) |t| if (c.home(t.v) == loc) return t;
+            return null;
+        }
+
         // ---- group description, from SSA only ----
 
         fn operand(c: *Self, v: u32) Error!u28 {
@@ -571,7 +587,14 @@ pub fn For(comptime Isa: type) type {
                 try c.describe(v, l, r, 0);
                 return l | r;
             }
-            if (c.leaf(v)) |bit| return bit;
+            if (c.leaf(v)) |bit| {
+                if (c.ops[v] == .const_u64 and c.twin(c.home(v) orelse return bit) == null) {
+                    if (c.n_twins == c.twins.len) return c.fail(.unsupported, NONE, v, .junk);
+                    c.twins[c.n_twins] = .{ .v = v, .bit = bit };
+                    c.n_twins += 1;
+                }
+                return bit;
+            }
             if (c.n == c.ids.len) return c.fail(.unsupported, NONE, v, .junk);
             c.ids[c.n] = v;
             const bit = @as(u28, 1) << c.n;
@@ -1025,6 +1048,10 @@ pub fn For(comptime Isa: type) type {
                         try c.need(c.block, cell.val, id(v));
                         break :blk @as(u28, 1) << @intCast(k);
                     };
+                    if (c.twin(cell.val)) |t| {
+                        try c.need(c.block, cell.val, id(t.v));
+                        break :blk t.bit;
+                    }
                     break :blk null;
                 },
                 .junk, .joined, .entry, .arg, .undef => null,
@@ -1275,6 +1302,7 @@ pub fn For(comptime Isa: type) type {
             c.begin = c.pos;
             c.const_begin = @intCast(c.consts.items.len);
             c.n = 0;
+            c.n_twins = 0;
             c.const_leaves = 0;
             c.must = 0;
             c.seen = 0;
@@ -1303,6 +1331,10 @@ pub fn For(comptime Isa: type) type {
             var fixed: ?[3]u8 = if (op == .memchr) c.in.abi.memchr else if (op == .select or op == .gep) c.in.abi.staged else if (op == .atomic_cas and c.in.abi.x86) c.in.abi.cas else if (atomic) c.in.abi.atomic else null;
             switch (op) {
                 .fn_ptr => try c.patched("fn_ptr", c.aux[first]),
+                .thread_addr => {
+                    c.clobber(c.in.abi.thread);
+                    try c.patched("thread_addr", c.lhs[first]);
+                },
                 inline .str_ptr, .global_addr, .extern_addr => |tag| try c.patched(@tagName(tag), c.lhs[first]),
                 else => {},
             }

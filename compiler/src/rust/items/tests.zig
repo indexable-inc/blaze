@@ -396,11 +396,13 @@ test "rust.items compare impl headers around the associated types in them" {
     for ([_]Case{
         // The value is known though `T: Copy` is open.
         .{ "impl<T> Off for &[T] {} impl<T:Copy> Off<<&[T] as Tr>::X> for &[T] {}", null },
-        .{ "impl<T> Off<Point<T>> for &[T] {} impl<T:Copy> Off<<&[T] as Tr>::X> for &[T] {}", "AmbiguousOverlap" },
+        .{ "impl<T> Off<Point<T>> for &[T] {} impl<T:Copy> Off<<&[T] as Tr>::X> for &[T] {}", "E0119" },
         .{ "impl<T:Tr> Off for W<T> {} impl<T:Tr> Off<<W<T> as Tr>::X> for W<T> {}", null },
         // The value is open, and the bound on `F` keeps the impls apart.
         .{ "impl<F:Fun,O> P<O> for F {} impl<I:Tr> P<I::X> for Point<I> {}", null },
-        .{ "impl<F:Fun,O> P<O> for F {} impl<I:Tr> P<I::X> for W<I> {}", "AmbiguousOverlap" },
+        // `W<I>: Fun` makes I the type u16, which has no `Tr`.
+        .{ "impl<F:Fun,O> P<O> for F {} impl<I:Tr> P<I::X> for W<I> {}", null },
+        .{ "impl Fun for W<u8> {} impl<F:Fun,O> P<O> for F {} impl<I:Tr> P<I::X> for W<I> {}", "E0119" },
         // What the rest of the header says gives the value.
         .{ "impl<I:Tr> P<I::X> for W<I> {} impl P<u16> for W<u8> {}", null },
         .{ "impl<I:Tr> P<I::X> for W<I> {} impl P<u8> for W<u8> {}", "E0119" },

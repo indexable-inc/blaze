@@ -9,8 +9,21 @@ const FnId = ssa.FnId;
 pub const DataPointer = struct { at: u32, target: union(enum) { image: u32, global: u32 } };
 pub const GlobalPatch = struct {
     word_idx: u32,
-    offset: u32,
+    target: union(enum) {
+        /// An offset in the globals.
+        global: u32,
+        /// The number of a thread-local. Each code generator says how long the site is and what it may change.
+        thread: u32,
+    },
     rd: u5,
+
+    /// For an image that has no place for thread-locals.
+    pub fn global(p: GlobalPatch) error{UnsupportedThreadLocal}!u32 {
+        return switch (p.target) {
+            .global => |offset| offset,
+            .thread => error.UnsupportedThreadLocal,
+        };
+    }
 };
 
 pub const ExternPatch = struct {
