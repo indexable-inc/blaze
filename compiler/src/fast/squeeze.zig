@@ -25,6 +25,16 @@ fn points(comptime T: type) bool {
     };
 }
 
+/// Checked builds put this before each list and each value behind a pointer, so that a reader which is out of step stops
+/// there and says at which type.
+const marked = std.debug.runtime_safety;
+fn mark(comptime T: type) u32 {
+    return comptime blk: {
+        @setEvalBranchQuota(100_000);
+        break :blk @truncate(std.hash.Wyhash.hash(@sizeOf(T), @typeName(T)));
+    };
+}
+
 pub const Writer = struct {
     a: A,
     /// For `Reader`.
@@ -33,10 +43,20 @@ pub const Writer = struct {
     pub fn all(w: *Writer, items: anytype) A.Error!void {
         @setEvalBranchQuota(20_000);
         const T = std.meta.Elem(@TypeOf(items));
-        for (items) |*x| try w.one(T, x);
+        try w.note(T);
+        for (items) |*x| try w.next(T, x);
+    }
+
+    fn note(w: *Writer, comptime T: type) A.Error!void {
+        if (marked) try w.bytes.appendSlice(w.a, std.mem.asBytes(&mark(T)));
     }
 
     pub fn one(w: *Writer, comptime T: type, x: *const T) A.Error!void {
+        try w.note(T);
+        try w.next(T, x);
+    }
+
+    fn next(w: *Writer, comptime T: type, x: *const T) A.Error!void {
         @setEvalBranchQuota(20_000);
         {
             try w.bytes.ensureUnusedCapacity(w.a, comptime most(T));
@@ -120,8 +140,19 @@ pub const Reader = struct {
 
     /// A `T` that the writer was given by `one`, with what it points at in the memory of `a`.
     pub fn one(r: *Reader, a: A, comptime T: type) A.Error!T {
+        r.note(T);
+        return r.next(a, T);
+    }
+
+    fn note(r: *Reader, comptime T: type) void {
+        if (!marked) return;
+        if (r.bytes.len < 4 or std.mem.readInt(u32, r.bytes[0..4], @import("builtin").cpu.arch.endian()) != comptime mark(T)) std.debug.panic("the squeezed bytes do not go on with a {s}, {d} bytes before their end", .{ @typeName(T), r.bytes.len });
+        r.bytes = r.bytes[4..];
+    }
+
+    fn next(r: *Reader, a: A, comptime T: type) A.Error!T {
         var out: [1]T = undefined;
-        r.all(T, &out);
+        r.values(T, &out);
         if (comptime points(T)) try r.behind(a, T, &out[0]);
         return out[0];
     }
@@ -132,7 +163,8 @@ pub const Reader = struct {
             .pointer => |p| if (p.size == .slice) {
                 const out = try a.alloc(p.child, v.len);
                 if (comptime points(p.child)) {
-                    for (out) |*x| x.* = try r.one(a, p.child);
+                    r.note(p.child);
+                    for (out) |*x| x.* = try r.next(a, p.child);
                 } else r.all(p.child, out);
                 v.* = out;
             } else {
@@ -151,6 +183,11 @@ pub const Reader = struct {
 
     /// Without what the values point at. `out` has the types and lengths, in order, that the writer was given.
     pub fn all(r: *Reader, comptime T: type, out: []T) void {
+        r.note(T);
+        r.values(T, out);
+    }
+
+    fn values(r: *Reader, comptime T: type, out: []T) void {
         @setEvalBranchQuota(20_000);
         var at = r.bytes.ptr;
         for (out) |*x| value(&at, T, x);
@@ -169,10 +206,20 @@ pub const Reader = struct {
         switch (@typeInfo(T)) {
             .void => {},
             .bool, .int => to.* = take(at, T),
-            // Not a place yet: `behind` gives it one.
-            .pointer => |p| to.* = if (p.size == .slice) @as([*]p.child, undefined)[0..take(at, u32)] else undefined,
+            // `behind` gives it a place. Until then it is some address and not `undefined`, which can be zero: an
+            // optional pointer would be absent, and what it points at would be read as the next value.
+            .pointer => |p| {
+                const nowhere: [*]p.child = @ptrFromInt(@alignOf(p.child));
+                to.* = if (p.size == .slice) nowhere[0..take(at, u32)] else &nowhere[0];
+            },
             .@"enum" => |x| to.* = @fromBackingInt(@as(x.tag_type, @truncate(take(at, @Int(.unsigned, @sizeOf(T) * 8))))),
             .optional => |x| if (take(at, bool)) {
+                if (@typeInfo(x.child) == .pointer) {
+                    var known: x.child = undefined;
+                    value(at, x.child, &known);
+                    to.* = known;
+                    return;
+                }
                 to.* = @as(x.child, undefined);
                 value(at, x.child, &to.*.?);
             } else {
@@ -237,17 +284,20 @@ test "fast.squeeze values of every size come back" {
     var paths: [2]Path = undefined;
     var read: Reader = .{ .bytes = small.bytes.items };
     read.all(Path, &paths);
-    try std.testing.expectEqual(5 + 13, small.bytes.items.len);
+    try std.testing.expectEqual(5 + 13 + if (marked) 4 else 0, small.bytes.items.len);
     try std.testing.expectEqual(4, paths[1].rest.start);
     try std.testing.expectEqual(0, paths[0].rest.len);
     // Pointers inside pointers, an absent one and an empty list.
-    const Deep = struct { names: []const []const u32, next: ?*const Path, kind: union(enum) { none, at: *const u32 } };
+    const Deep = struct { names: []const []const u32, next: ?*const Path, kind: union(enum) { none, at: *const u32, some: ?[]const u8 } };
     const deep: Deep = .{ .names = &.{ &.{ 1, 2 }, &.{}, &.{3} }, .next = &paths[1], .kind = .{ .at = &8 } };
     var many: Writer = .{ .a = arena.allocator() };
-    try many.all(&[_]Deep{ .{ .names = &.{}, .next = null, .kind = .none }, deep });
+    for (&[_]Deep{ .{ .names = &.{}, .next = null, .kind = .none }, deep, .{ .names = &.{&.{4}}, .next = &paths[0], .kind = .{ .some = &.{} } }, .{ .names = &.{}, .next = null, .kind = .{ .some = "ab" } } }) |*x| try many.one(Deep, x);
     var again: Reader = .{ .bytes = many.bytes.items };
     const none = try again.one(arena.allocator(), Deep);
     try std.testing.expect(none.next == null and none.names.len == 0 and none.kind == .none);
     try std.testing.expectEqualDeep(deep, try again.one(arena.allocator(), Deep));
+    const empty = try again.one(arena.allocator(), Deep);
+    try std.testing.expect(empty.next.?.from == paths[0].from and empty.kind.some.?.len == 0);
+    try std.testing.expectEqualStrings("ab", (try again.one(arena.allocator(), Deep)).kind.some.?);
     try std.testing.expectEqual(0, again.bytes.len);
 }
