@@ -228,3 +228,65 @@ test "ARM JIT chooses Linux anonymous mapping without changing Darwin code" {
     defer mac.deinit(a);
     try t.expectEqual(2, std.mem.countScalar(u32, mac.words.items[0..mac.code_words], enc.svc(0x80)));
 }
+
+test "rust.code aarch64 halfword addressing and atomic width" {
+    if (builtin.cpu.arch != .aarch64 or !builtin.os.tag.isDarwin()) return error.SkipZigTest;
+    const a = std.testing.allocator;
+    var module: Module = .{};
+    defer module.deinit(a);
+    var b = try ssa.SsaBuilder.init(a, "half", &.{ .ptr, .u64, .u64 }, .u64);
+    defer b.deinit();
+    b.switchToBlock(try b.createBlock());
+    const base = try b.param(0);
+    const input = try b.param(1);
+    const index = try b.param(2);
+    const offsets = [_]u32{ 3, 258, 8191, 8194 };
+    var sum = try b.constU64(0);
+    for (offsets) |offset| {
+        try b.store16(base, input, offset);
+        sum = try b.add(sum, try b.load16(base, offset));
+    }
+    try b.store16(try b.gep(base, index, 2), input, 0);
+    sum = try b.add(sum, try b.load16(try b.gep(base, index, 2), 0));
+    try b.atomicStore(.u16, base, input);
+    const one = try b.constU64(1);
+    const old = try b.atomicCas(.u16, base, input, one);
+    const replaced = try b.atomicRmwAdd(.u16, base, input);
+    const result = try b.atomicLoad(.u16, base);
+    try b.ret(try b.add(try b.add(sum, old), try b.add(replaced, result)));
+    _ = try module.addFunction(a, try b.finish());
+    var image = try compileModule(a, &module, .native);
+    defer image.deinit(a);
+    for ([_]u64{ 0, 0xabcd1234, 0xffff_ffff_ffff_ffff }) |value| {
+        var bytes: [8197]u8 align(2) = @splat(0x55);
+        const low: u16 = @truncate(value);
+        const got = try jit.runJitRaw(image.words.items, @intFromPtr(&bytes), value, 7);
+        try std.testing.expectEqual(6 * @as(u64, low) + 1 + (low +% 1), got);
+        var want: [8197]u8 = @splat(0x55);
+        for (offsets ++ [_]u32{14}) |at| std.mem.writeInt(u16, want[at..][0..2], low, .little);
+        std.mem.writeInt(u16, want[0..2], low +% 1, .little);
+        try std.testing.expectEqualSlices(u8, &want, &bytes);
+    }
+}
+
+test "rust.code aarch64 single precision arithmetic rounds at each operation" {
+    if (builtin.cpu.arch != .aarch64 or !builtin.os.tag.isDarwin()) return error.SkipZigTest;
+    const a = std.testing.allocator;
+    var module: Module = .{};
+    defer module.deinit(a);
+    var b = try ssa.SsaBuilder.init(a, "single", &.{ .f32, .f32 }, .f32);
+    defer b.deinit();
+    b.switchToBlock(try b.createBlock());
+    const x = try b.param(0);
+    const y = try b.param(1);
+    const delta = try b.fsub(try b.fadd(x, y), x);
+    try b.ret(try b.fneg(try b.fsqrt(try b.fdiv(try b.fmul(delta, y), y))));
+    _ = try module.addFunction(a, try b.finish());
+    var image = try compileModule(a, &module, .native);
+    defer image.deinit(a);
+    for ([_]f32{ 16777216, 0, 3.5 }, [_]f32{ 1, 9, 0.125 }) |lhs, rhs| {
+        const expected: f32 = -@sqrt(((lhs + rhs) - lhs) * rhs / rhs);
+        const actual = try jit.runJitRaw(image.words.items, @as(u32, @bitCast(lhs)), @as(u32, @bitCast(rhs)), 0);
+        try std.testing.expectEqual(@as(u64, @as(u32, @bitCast(expected))), actual);
+    }
+}

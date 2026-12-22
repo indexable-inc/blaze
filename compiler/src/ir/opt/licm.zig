@@ -108,13 +108,13 @@ pub fn runLicmWithScratch(allocator: Allocator, func: *ssa.Function, scratch: Al
                     .add, .sub, .mul, .umulh, .bit_and, .bit_or, .bit_xor, .shl, .lsr, .asr, .cmp_eq, .cmp_ne, .cmp_lt, .cmp_le, .cmp_ult, .cmp_ule, .gep => !inside.get(owner[inst.lhs]) and !inside.get(owner[inst.rhs]),
                     .select => !inside.get(owner[inst.lhs]) and !inside.get(owner[inst.rhs]) and !inside.get(owner[inst.aux]),
                     .udiv, .sdiv, .urem => read_only and b == mandatory and !inside.get(owner[inst.lhs]) and !inside.get(owner[inst.rhs]),
-                    .load8, .load32, .load64 => read_only and b == mandatory and !inside.get(owner[inst.lhs]),
+                    .load8, .load16, .load32, .load64 => read_only and b == mandatory and !inside.get(owner[inst.lhs]),
                     else => false,
                 };
                 if (!invariant) {
                     // Preserve the first observable fault.
                     switch (inst.op) {
-                        .udiv, .sdiv, .urem, .load8, .load32, .load64, .sfi_load8, .sfi_load64 => mandatory = NONE,
+                        .udiv, .sdiv, .urem, .load8, .load16, .load32, .load64, .sfi_load8, .sfi_load64 => mandatory = NONE,
                         else => {},
                     }
                     continue;

@@ -142,8 +142,8 @@ pub const EscapeScan = struct {
             switch (op) {
                 .param, .stack_alloc, .block, .atomic_fence, .nop, .jump, .const_u64, .str_ptr, .fn_ptr, .global_addr, .extern_addr => {},
 
-                .load8, .load32, .load64 => if (final) self.use(a),
-                .store8, .store32, .store64 => {
+                .load8, .load16, .load32, .load64 => if (final) self.use(a),
+                .store8, .store16, .store32, .store64 => {
                     if (final) self.use(a);
                     self.use(b);
                 },

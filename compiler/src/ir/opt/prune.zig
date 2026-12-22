@@ -30,13 +30,14 @@ const Lane = struct {
         self.addresses.clearRetainingCapacity();
         for (insts.items(.op), 0..) |op, i| switch (op) {
             .call, .fn_ptr => try refs.append(a, if (op == .call) .{ .call = insts.items(.aux)[i] } else .{ .pointer = insts.items(.aux)[i] }),
-            .str_ptr, .gep, .load8, .load32, .load64 => {
+            .str_ptr, .gep, .load8, .load16, .load32, .load64 => {
                 if (!self.has_slots) continue;
                 const ops = insts.items(.op);
                 const lhs = insts.items(.lhs);
                 const rhs = insts.items(.rhs);
                 const width: u64 = switch (op) {
                     .str_ptr => @max(rhs[i], 1),
+                    .load16 => 2,
                     .load32 => 4,
                     .load64 => 8,
                     else => 1,

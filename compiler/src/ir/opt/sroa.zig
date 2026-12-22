@@ -40,17 +40,8 @@ fn directSlots(a: Allocator, f: *Function) !Bits {
     return local;
 }
 
-fn accessWidth(op: ssa.Op) u32 {
-    return switch (op) {
-        .store8, .load8 => 1,
-        .store32, .load32 => 4,
-        .store64, .load64 => 8,
-        else => 0,
-    };
-}
-fn isStore(op: ssa.Op) bool {
-    return op == .store8 or op == .store32 or op == .store64;
-}
+const accessWidth = ssa.Op.accessWidth;
+const isStore = ssa.Op.isStore;
 
 // One lookup per touched word, including both halves of unaligned accesses.
 // unique is the only writer in the whole function, latest is block-local.
@@ -177,7 +168,7 @@ fn forwardSlots(a: Allocator, f: *Function, scratch: Allocator) !bool {
     }
     const ops = f.insts.items(.op);
     for (ops, f.insts.items(.lhs)) |op, ptr| {
-        if ((op == .load8 or op == .load32 or op == .load64) and local.get(ptr)) break;
+        if ((op == .load8 or op == .load16 or op == .load32 or op == .load64) and local.get(ptr)) break;
     } else return promoted;
 
     var table: Table = .empty;
@@ -264,7 +255,7 @@ fn forwardSlots(a: Allocator, f: *Function, scratch: Allocator) !bool {
                 if (width == 8 or bytes.get(value)) {
                     _ = try plan.emit(.{ .op = .copy, .ty = inst.ty, .lhs = value });
                 } else {
-                    _ = try plan.immediate(.bit_and, value, if (width == 1) 255 else 0xffffffff);
+                    _ = try plan.immediate(.bit_and, value, if (width == 1) 255 else if (width == 2) 65535 else 0xffffffff);
                 }
             }
             try plan.edits.append(scratch, .{ .target = i, .end = plan.code.items.len });

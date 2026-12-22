@@ -387,3 +387,47 @@ test "byte search and sum reject loop-carried stores" {
         }
     }
 }
+
+test "rust.code halfword forwarding truncates and keeps overlapping accesses" {
+    const a = std.testing.allocator;
+    for ([_]bool{ false, true }) |overlap| {
+        var b = try ssa.SsaBuilder.init(a, "halfword", &.{.u64}, .u64);
+        defer b.deinit();
+        b.attrs = .{ .cold = true, .inlining = .never };
+        b.switchToBlock(try b.createBlock());
+        const x = try b.param(0);
+        const slot = try b.stackAlloc(8, 8);
+        try b.store16(slot, try b.constU64(0xfeed1234), 1);
+        try b.store16(slot, x, if (overlap) 2 else 3);
+        try b.ret(try b.load16(slot, 1));
+        var f = try b.finish();
+        defer f.deinit(a);
+        _ = try opt.optimizeFunc(a, &f);
+        try opt.validateFunc(a, &f, null);
+        try std.testing.expect(f.attrs.cold and f.attrs.inlining == .never);
+        const result = f.insts.get(f.insts.items(.lhs)[f.insts.len - 1]);
+        if (overlap) {
+            try std.testing.expectEqual(Op.load16, result.op);
+        } else {
+            try std.testing.expectEqual(Op.const_u64, result.op);
+            try std.testing.expectEqual(@as(u64, 0x1234), result.constVal());
+        }
+    }
+}
+
+test "rust.code floating arithmetic preserves lane type through optimization" {
+    const a = std.testing.allocator;
+    for ([_]ssa.IrType{ .f32, .f64 }) |ty| {
+        var b = try ssa.SsaBuilder.init(a, "arithmetic", &.{ ty, ty }, ty);
+        defer b.deinit();
+        b.switchToBlock(try b.createBlock());
+        try b.ret(try b.fneg(try b.fadd(try b.param(0), try b.param(1))));
+        var f = try b.finish();
+        defer f.deinit(a);
+        _ = try opt.optimizeFunc(a, &f);
+        try opt.validateFunc(a, &f, null);
+        const result = f.insts.get(f.insts.items(.lhs)[f.insts.len - 1]);
+        try std.testing.expectEqual(ty, result.ty);
+        try std.testing.expectEqual(ty, f.insts.items(.ty)[result.lhs]);
+    }
+}
