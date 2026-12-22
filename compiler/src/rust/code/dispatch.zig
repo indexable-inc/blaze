@@ -103,9 +103,9 @@ pub const Functions = struct {
         }
         if (frame.ts.tag(src.t) != .fn_ptr) return error.GapCallee;
         const ptr = try frame.mem.readPointer(src.address, src.by(8));
-        if (ptr.offset != 0) return error.InvalidFunctionAddress;
+        if (ptr.offset != 0) return error.NotAFunction;
         try frame.consume(op, src);
-        return f.by_address.get(ptr.id) orelse error.InvalidFunctionAddress;
+        return f.by_address.get(ptr.id) orelse error.NotAFunction;
     }
 };
 

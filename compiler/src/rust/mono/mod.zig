@@ -349,7 +349,7 @@ pub const Queue = struct {
                 self.q.cycles += 1;
                 break :cycle .cycle;
             },
-            else => .{ .fault = if (self.q.behind(err)) |f| .{ .state = f.state, .reason = f.reason } else .{ .state = .of(err), .reason = try self.q.symbol(try @import("judge.zig").words(self.scratch, err, self.out.fault)) } },
+            else => .{ .fault = if (self.q.behind(err)) |f| .{ .state = f.state, .reason = f.reason } else .{ .state = .of(err), .reason = try self.q.symbol(try @import("refusals.zig").words(self.scratch, err, self.out.fault)) } },
         };
         self.q.forget(mark);
         self.out.fault = fault;

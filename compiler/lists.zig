@@ -3,6 +3,7 @@
 //! - `src/all_tests.zig` imports every file with a named test: Zig collects a file's tests only
 //!   once something analysed imports it.
 //! - `Gap` in `src/rust/state.zig` names every `Gap*` and `Unsupported*` error that `src/rust` raises.
+//! That `rust/mono/refusals.zig` says of each error of the evaluator whose fault it is.
 //! And where `extern` may stand:
 //! - `src/fast/os_fast.zig` declares every function of an operating system.
 //! - A `blaze_*` stub has its code in file-scope `asm`, which Zig's own code generator for x86-64
@@ -32,6 +33,7 @@ pub fn main(init: std.process.Init) !void {
     var tests: Names = .empty;
     var gaps: Names = .empty;
     var misplaced = false;
+    const refusals = try dir.readFileAlloc(io, "rust/mono/refusals.zig", a, .unlimited);
     var walk = try dir.walk(a);
     while (try walk.next(io)) |file| {
         if (file.kind != .file) continue;
@@ -45,6 +47,7 @@ pub fn main(init: std.process.Init) !void {
         // It keeps the words for the keys of its answers, and starts the program by path.
         if (!std.mem.eql(u8, path, "ladder/oracle.zig")) misplaced = rustup(path, text) or misplaced;
         if (std.mem.startsWith(u8, path, "rust/")) try raised(a, &gaps, text);
+        if (!std.mem.endsWith(u8, path, "test.zig") and (std.mem.startsWith(u8, path, "rust/code/") or std.mem.eql(u8, path, "rust/mono/mod.zig"))) misplaced = unclassed(path, text, refusals) or misplaced;
         const bench = for (benches) |prefix| {
             if (std.mem.startsWith(u8, path, prefix)) break true;
         } else false;
@@ -89,14 +92,38 @@ fn externs(a: std.mem.Allocator, path: []const u8, text: []const u8) !bool {
     }
 }
 
+/// True when the file raises an error that the evaluator's table does not have.
+fn unclassed(path: []const u8, text: []const u8, table: []const u8) bool {
+    var bad = false;
+    var rest = text;
+    while (nextError(&rest)) |name| {
+        if (name.len == 0 or !std.ascii.isUpper(name[0]) or std.mem.startsWith(u8, name, "Gap") or std.mem.eql(u8, name, "OutOfMemory")) continue;
+        var from: usize = 0;
+        const known = while (std.mem.findPos(u8, table, from, name)) |at| {
+            from = at + name.len;
+            if (table[at - 1] == ' ' and table[from] == ',') break true;
+        } else false;
+        if (known) continue;
+        bad = true;
+        std.debug.print("lists: src/{s} raises error.{s}: list it in `Program` or `Ours` of rust/mono/refusals.zig\n", .{ path, name });
+    }
+    return bad;
+}
+
+/// The next `error.Name` of the text, which then starts behind it.
+fn nextError(rest: *[]const u8) ?[]const u8 {
+    const at = std.mem.find(u8, rest.*, "error.") orelse return null;
+    const text = rest.*[at + "error.".len ..];
+    const end = for (text, 0..) |c, i| {
+        if (!std.ascii.isAlphanumeric(c)) break i;
+    } else text.len;
+    rest.* = text[end..];
+    return text[0..end];
+}
+
 fn raised(a: std.mem.Allocator, gaps: *Names, text: []const u8) !void {
     var rest = text;
-    while (std.mem.find(u8, rest, "error.")) |at| {
-        rest = rest[at + "error.".len ..];
-        const end = for (rest, 0..) |c, i| {
-            if (!std.ascii.isAlphanumeric(c)) break i;
-        } else rest.len;
-        const name = rest[0..end];
+    while (nextError(&rest)) |name| {
         if (!std.mem.startsWith(u8, name, "Gap") and !std.mem.startsWith(u8, name, "Unsupported")) continue;
         try gaps.put(a, try std.fmt.allocPrint(a, "    {s},\n", .{name}), {});
     }
