@@ -108,13 +108,24 @@ pub fn item(p: *P, outer: L) E!I {
         const params = try types.parameters(p, &ff, false);
         const ret: I = if (p.eat(.arrow)) try types.ty(p) else .none;
         const generics = try g.finish(p);
+        const start_row = p.at();
+        if (p.tag() == .slash and p.tokens.editionAt(p.pos) == .blaze) {
+            _ = p.bump();
+            _ = try p.expect(.l_brace);
+            while (p.tag() != .r_brace) {
+                _ = try p.name();
+                if (!p.eat(.comma)) break;
+            }
+            _ = try p.expect(.r_brace);
+        }
+        const body_row = p.at();
         const body: I = if (p.eat(.semi)) .none else if (p.full) try stmts.block(p, .plain, .none) else blk: {
             const start = p.at();
             if (p.tag() != .l_brace) return p.fail("expected function body");
             _ = try p.group();
             break :blk try p.add(start, .{ .lazy_body = .{ .body = .{ .start = start, .end = p.at() } } });
         };
-        return p.add(at, .{ .item_fn = .{ .attrs = attrs, .vis = vis, .flags = ff, .name = name, .abi = abi, .generics = generics, .params = params, .ret = ret, .body = body } });
+        return p.add(at, .{ .item_fn = .{ .attrs = attrs, .vis = vis, .flags = ff, .name = name, .abi = abi, .generics = generics, .params = params, .ret = ret, .effects = .{ .start = start_row, .end = body_row }, .body = body } });
     }
     if (ff.is_async or ff.is_gen or ff.is_extern) return p.fail("expected function after qualifiers");
     if (p.eat(.kw_mod)) {
