@@ -122,6 +122,8 @@ pub fn tries(source: []const u8) !struct { goals: usize, proofs: usize } {
     return if (out.code == null) .{ .goals = out.tries, .proofs = out.proofs } else error.Refused;
 }
 
+/// The most goals that the last check of a crate's items had open at once.
+threadlocal var deepest: usize = 0;
 fn run(comptime what: enum { body, flow, coherence }, in: In, source: []const u8) !(if (what == .coherence) ?[]const u8 else struct { code: ?typed.Code, outlives: usize, goals: usize, tries: usize, proofs: usize, accepted: bool, normalized: usize }) {
     said.clearRetainingCapacity();
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
@@ -155,6 +157,8 @@ fn run(comptime what: enum { body, flow, coherence }, in: In, source: []const u8
         for (db.index.unplaced.items) |d| if (d.crate == @backingInt(home.options.id)) return err;
     };
     if (what == .coherence) {
+        q.deepest = 0;
+        defer deepest = q.deepest;
         for (db.definitions) |d| {
             inline for (.{ rust.items.check.coherence, rust.items.check.wellFormed }) |pass| pass(&q, d) catch |err| switch (err) {
                 error.Reported => return std.heap.page_allocator.dupe(u8, q.text(q.faults.items[q.faults.items.len - 1].reason)) catch unreachable,
@@ -1079,6 +1083,24 @@ test "rust.items impls are apart only when a condition fails" {
     var table: Table = .{ .in = .{ .dep = dep } };
     for (cases) |case| table.items(case[0], case[1]);
     try table.end();
+}
+
+fn nest(comptime n: usize) []const u8 {
+    return if (n == 0) "" else "L<" ++ nest(n - 1);
+}
+
+test "rust.items a condition is searched deep only when no other keeps two impls apart" {
+    const decl = "use dep::*; trait G{} trait Num{} impl Num for u8{} trait Up{} struct W<T>(T); struct L<T>(T); ";
+    const in: In = .{ .dep = "#[lang=\"sized\"] pub trait Z{}" };
+    // The first condition asks for ever longer types, and the second fails at once.
+    try std.testing.expectEqual(null, try run(.coherence, in, decl ++ "impl<T> Up for W<T> where W<L<T>>:Up{} impl<T> G for T where T:Up,T:Num{} impl<T> G for W<T>{}"));
+    try std.testing.expectEqual(16, deepest);
+    // Only the 40th step of the one condition fails.
+    const chain = decl ++ "impl<T:Up> Up for L<T>{} impl<T> G for T where T:Up{} impl G for " ++ comptime nest(40);
+    const close: [40]u8 = @splat('>');
+    try std.testing.expectEqual(null, try run(.coherence, in, chain ++ "bool" ++ close ++ "{}"));
+    try std.testing.expect(deepest >= 40);
+    try std.testing.expectEqualStrings("E0119", (try run(.coherence, in, chain ++ "u8" ++ close ++ "{} impl Up for u8{}")).?);
 }
 
 test "rust.items the sealed traits of integers and function pointers keep impls apart" {
@@ -2251,4 +2273,21 @@ test "rust.solve the only impl that is left gives another value" {
     t.row("fn f(a:&A)->M{se(a)}", null);
     t.row("fn f(a:&A){se(a);}", .undecided_bound);
     try t.end();
+}
+
+test "rust.types.solve a refutation that runs out takes steps in proportion to the limit" {
+    // typenum's division: every round asks for a longer remainder, and which impl goes on waits for a value that is open.
+    const source =
+        \\ fn f(){let n=any(); last(&n); let _:u8=n;}
+        \\ #[lang="sized"] trait Sized{} struct U<T>(T); struct V<T>(T); struct Less; struct Equal; struct Greater; struct Done;
+        \\ trait Cmp{type O;} impl Cmp for u8{type O=Done;} impl Cmp for u16{type O=Less;}
+        \\ trait Div<N,R>{} trait If<N,R,C>{} impl<N:Cmp,R> Div<N,R> for () where ():If<N,U<R>,<N as Cmp>::O>{}
+        \\ impl<N:Cmp,R> If<N,R,Less> for () where ():Div<N,R>{} impl<N:Cmp,R> If<N,R,Equal> for () where ():Div<N,V<R>>{}
+        \\ impl<N:Cmp,R> If<N,R,Greater> for () where ():Div<N,(R,)>{} impl<N,R> If<N,R,Done> for (){}
+        \\ fn any<T>()->T{loop{}} fn last<N:Cmp>(_:&N) where ():Div<N,()>{}
+    ;
+    const short = try tries("#![recursion_limit=\"16\"]" ++ source);
+    const long = try tries("#![recursion_limit=\"64\"]" ++ source);
+    try std.testing.expectEqual(short.goals, long.goals);
+    try std.testing.expect(long.proofs < 6 * short.proofs);
 }
