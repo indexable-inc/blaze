@@ -3,6 +3,8 @@
 //! overwritten, half written or damaged equals no key.
 const std = @import("std");
 const session = @import("../rust/session.zig");
+const check = @import("../rust/check.zig");
+const sources = @import("sources");
 const Crate = @import("../rust/names/crate.zig").Crate;
 const Team = @import("../fast/team.zig").Team;
 const Io = std.Io;
@@ -57,9 +59,32 @@ pub const Verdicts = struct {
     }
 };
 
-/// By unit: everything that decides whether its crate is right. `plan_keys` are `plan.keys`, `base` names the compiler
-/// and the library.
-pub fn keys(a: A, plan: *const session.Session.Plan, plan_keys: []const session.Key, base: Key, team: Team) ![]const Key {
+/// Where the verdicts lie, and the key of the library that the crates were checked on.
+pub const At = struct { home: []const u8, base: Key };
+
+/// Checks what no earlier run found right on the same library. `roots` are all built crates of `plan`, in its order.
+/// Without `at` nothing is stored.
+pub fn judge(a: A, backing: A, io: Io, db: *session.Database, roots: []const check.Root, plan: *const session.Plan, plan_keys: []const session.Key, at: ?At, team: Team) !check.Report {
+    const place = at orelse return check.program(a, backing, db, roots, team);
+    const stored = try Verdicts.open(io, place.home);
+    defer stored.close();
+    const all = try keys(a, plan, plan_keys, place.base, team);
+    const asked = try a.dupe(check.Root, roots);
+    const mine = try a.alloc(Key, roots.len);
+    var n: usize = 0;
+    for (plan.built, all) |crate, key| if (crate != null) {
+        mine[n] = key;
+        asked[n].known = try stored.has(key);
+        n += 1;
+    };
+    const found = try check.program(a, backing, db, asked, team);
+    for (mine, asked, found.clean) |key, root, clean| if (clean and !root.known) try stored.put(key);
+    return found;
+}
+
+/// By unit: everything that decides whether its crate is right. `plan_keys` are `plan.keys`, `base` names the
+/// library. The checker is named here: it is more than what the library is made with.
+pub fn keys(a: A, plan: *const session.Plan, plan_keys: []const session.Key, base: Key, team: Team) ![]const Key {
     const out = try a.alloc(Key, plan.units.len);
     const Hashing = struct {
         built: []const ?*const Crate,
@@ -71,7 +96,8 @@ pub fn keys(a: A, plan: *const session.Session.Plan, plan_keys: []const session.
     team.each(out.len, Hashing{ .built = plan.built, .out = out }, Hashing.one);
     for (plan.units, plan.built, out, 0..) |unit, built, *key, i| {
         var h = Blake3.init(.{});
-        h.update("checked crate 1");
+        h.update("checked crate 2");
+        h.update(&sources.verdicts);
         h.update(&base);
         if (built != null) {
             h.update(&plan_keys[i]);

@@ -19,6 +19,7 @@ const graph = @import("../rust/package/mod.zig");
 const names = @import("../rust/names/crate.zig");
 
 const Session = @import("../rust/session.zig").Session;
+const Plan = @import("../rust/session.zig").Plan;
 const items = @import("items.zig");
 const ledger = @import("ledger.zig");
 const Keys = @import("keys.zig").Keys;
@@ -300,7 +301,7 @@ const Lane = struct {
         return @import("graph.zig").docsOptions(a, doc, published, defaults);
     }
 
-    fn requests(l: *Lane, pkg: Package, plan: *const Session.Plan, roots: []const usize, defaults: graph.Options) ![]const S {
+    fn requests(l: *Lane, pkg: Package, plan: *const Plan, roots: []const usize, defaults: graph.Options) ![]const S {
         const a = l.scratch.allocator();
         var found: std.StringArrayHashMapUnmanaged(void) = .empty;
         for (plan.built, 0..) |built, i| {
@@ -433,7 +434,7 @@ const Requests = struct {
 
 /// The crates that need one without its script's output. Their faults may be for want of it, and
 /// that crate has a row, so they are not named as a cause.
-fn wanting(a: A, plan: *const Session.Plan) ![]const bool {
+fn wanting(a: A, plan: *const Plan) ![]const bool {
     const out = try a.alloc(bool, plan.units.len);
     for (plan.units, out, 0..) |unit, *needs, i| {
         needs.* = for (unit.dependencies) |dep| {
@@ -474,7 +475,7 @@ fn missesName(f: defs.Fault) bool {
     };
 }
 
-fn lacking(a: A, plan: *const Session.Plan) ![]const ?Lack {
+fn lacking(a: A, plan: *const Plan) ![]const ?Lack {
     const out = try a.alloc(?Lack, plan.units.len);
     for (plan.units, out, 0..) |unit, *lack, i| {
         lack.* = null;

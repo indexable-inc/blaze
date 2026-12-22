@@ -51,10 +51,10 @@ pub const Compiler = struct {
         return c.linked(a, try c.resolved(a, units, index, scripts, macros, seen), index, to);
     }
 
-    const Resolved = struct { plan: *session.Session.Plan, front: *session.Session };
+    const Resolved = struct { plan: *session.Plan, front: *session.Session };
 
     fn resolved(c: Compiler, a: A, units: []const Unit, index: usize, scripts: []const ?host.Output, macros: *const host.expander.Macros, seen: ?*files.Reader.Seen) !Resolved {
-        const plan = try a.create(session.Session.Plan);
+        const plan = try a.create(session.Plan);
         plan.* = try .init(a, units, &.{index});
         plan.scripts = scripts;
         plan.macros = macros;
