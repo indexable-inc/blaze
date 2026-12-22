@@ -117,7 +117,7 @@ pub const Record = struct {
         if (adt.variants.len != 1) return error.InvalidRecord;
         const ids = adt.variants[0].fields;
         const fields = try cache.arena.alloc(ty.Ty, ids.len);
-        for (ids, fields) |id, *field| field.* = try @import("../types/fold.zig").erase(ts, try cache.fieldType(id, a.args));
+        for (ids, fields) |id, *field| field.* = try @import("../types/fold.zig").eraseAll(ts, try cache.fieldType(id, a.args));
         var info = try cache.get(t);
         const overlay = adt.kind == .union_;
         // Neither layout lists offsets, and in both every field is at zero.
@@ -211,6 +211,9 @@ const Database = struct {
     fields: [2]ty.Ty,
     pub fn adt(self: *const Database, _: Def) !*const items.Adt {
         return &self.definition;
+    }
+    pub fn unsizedTail(_: *const Database, _: Def) !bool {
+        return false;
     }
     pub fn typeOf(db: *const Database, id: Def) !ty.Ty {
         return db.fields[id.index];
@@ -376,6 +379,29 @@ pub fn lookup(table: ?*const Table, t: ty.Ty) !Record {
     const rec = (table orelse return error.GapRecordLayout).get(t) orelse return error.GapRecordLayout;
     if (rec.fault) |err| return err;
     return rec;
+}
+
+/// Behind a pointer that becomes wide, structs differ in their last field alone. This is
+/// that field, down to the array or value on one side and the slice or object on the other.
+pub const Unsized = struct { from: ty.Ty, to: ty.Ty };
+pub fn unsized(ts: ty.Types, table: ?*const Table, from: ty.Ty, to: ty.Ty) !Unsized {
+    var at: Unsized = .{ .from = from, .to = to };
+    while (at.from != at.to and ts.tag(at.from) == .adt and ts.tag(at.to) == .adt) {
+        if (ts.get(at.from).adt.def != ts.get(at.to).adt.def) return error.InvalidUnsize;
+        at = .{ .from = try last(table, at.from), .to = try last(table, at.to) };
+    }
+    return at;
+}
+/// The slice, `str` or object that decides what a pointer to `t` carries.
+pub fn tail(ts: ty.Types, table: ?*const Table, t: ty.Ty) !ty.Ty {
+    var at = t;
+    while (ts.tag(at) == .adt or ts.tag(at) == .tuple) at = try last(table, at);
+    return at;
+}
+fn last(table: ?*const Table, t: ty.Ty) !ty.Ty {
+    const rec = try lookup(table, t);
+    if (rec.enumeration != null or rec.overlay or rec.fields.len == 0) return error.InvalidUnsize;
+    return rec.fields[rec.fields.len - 1];
 }
 
 /// Every C convention here passes these records by the same rules. Float

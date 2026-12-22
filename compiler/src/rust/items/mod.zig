@@ -178,6 +178,9 @@ pub fn Database(comptime Names: type) type {
             pub fn adt(q: *Q, d: Def) Error!*const query.Adt {
                 return (try cache.ask(q, d, .adt, query.Adt, @import("data.zig").adt));
             }
+            pub fn unsizedTail(q: *Q, d: Def) Error!bool {
+                return (try cache.ask(q, d, .unsizedTail, bool, @import("tail.zig").unsizedTail)).*;
+            }
             pub fn trait(q: *Q, d: Def) Error!*const query.Trait {
                 return (try cache.ask(q, d, .trait, query.Trait, @import("data.zig").trait));
             }

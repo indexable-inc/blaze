@@ -67,6 +67,7 @@ comptime {
     _ = @import("ladder/graph.zig");
     _ = @import("ladder/items.zig");
     _ = @import("ladder/ledger.zig");
+    _ = @import("ladder/meter.zig");
     _ = @import("ladder/mod.zig");
     _ = @import("ladder/names.zig");
     _ = @import("ladder/reject.zig");
@@ -106,7 +107,6 @@ comptime {
     _ = @import("rust/flow/check/regions.zig");
     _ = @import("rust/flow/drops/coroutine.zig");
     _ = @import("rust/flow/drops/glue.zig");
-    _ = @import("rust/flow/drops/mod.zig");
     _ = @import("rust/flow/validate.zig");
     _ = @import("rust/host/bridge.zig");
     _ = @import("rust/host/diagnostics.zig");
@@ -196,6 +196,7 @@ comptime {
     _ = @import("rust/tests/body/pattern.zig");
     _ = @import("rust/tests/body/scope.zig");
     _ = @import("rust/tests/body/source.zig");
+    _ = @import("rust/tests/code/dispatch.zig");
     _ = @import("rust/tests/comptime.zig");
     _ = @import("rust/tests/convention.zig");
     _ = @import("rust/tests/effects.zig");
@@ -215,6 +216,8 @@ comptime {
     _ = @import("rust/tests/linear.zig");
     _ = @import("rust/tests/mono.zig");
     _ = @import("rust/tests/mono/callable.zig");
+    _ = @import("rust/tests/mono/coerce.zig");
+    _ = @import("rust/tests/mono/dispatch.zig");
     _ = @import("rust/tests/mono/intrinsics.zig");
     _ = @import("rust/tests/mono/vectors.zig");
     _ = @import("rust/tests/programs.zig");

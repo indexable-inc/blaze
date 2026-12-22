@@ -9,28 +9,20 @@ const Term = ty.Term;
 const Result = root.Result;
 const Set = std.array_hash_map.Auto(Term, void);
 
-pub fn existential(s: anytype, t: Term, p: Term) anyerror!Term {
-    const first = [_]ty.Arg{.of(.ty, t)};
+/// What `t` has to satisfy to be the object that lists `p`. The object's `for<..>` becomes the goal's own.
+pub fn existential(s: anytype, t: Term, p: Term, regions: u32) anyerror!Term {
+    const first = [_]ty.Arg{.of(.ty, try fold.shift(s.ts, t, 1))};
     return switch (s.ts.get(p)) {
-        .exists_trait => |x| s.traitGoal(x.trait, try root.concat(s.ts, &first, s.ts.items(x.args))),
+        .exists_trait => |x| s.ts.make(.{ .is_trait = .{ .regions = regions, .trait = x.trait, .args = try root.concat(s.ts, &first, s.ts.items(x.args)), .constness = .not, .polarity = .positive } }),
         .exists_auto => |x| s.traitGoal(x.trait, try s.ts.list(&first)),
-        .exists_projection => |x| s.ts.make(.{ .is_projection = .{ .regions = 0, .def = x.def, .args = try root.concat(s.ts, &first, s.ts.items(x.args)), .term = x.term } }),
+        .exists_projection => |x| s.ts.make(.{ .is_projection = .{ .regions = regions, .def = x.def, .args = try root.concat(s.ts, &first, s.ts.items(x.args)), .term = x.term } }),
         else => error.InvalidExistential,
     };
 }
 
 fn addObject(s: anytype, set: *Set, t: Term) anyerror!void {
     const d = s.ts.get(t).dynamic;
-    // The object's binder becomes each bound's own, which would catch a lifetime of `t`.
-    if (d.regions != 0 and s.ts.flags(t).outer != 0) return error.HigherRankedObject;
-    for (s.ts.items(d.preds)) |p| {
-        var bound = s.ts.get(try existential(s, t, p.term()));
-        switch (bound) {
-            inline .is_trait, .is_projection => |*x| x.regions = d.regions,
-            else => return error.InvalidExistential,
-        }
-        try set.put(s.table.a, try s.ts.make(bound), {});
-    }
+    for (s.ts.items(d.preds)) |p| try set.put(s.table.a, try existential(s, t, p.term(), d.regions), {});
 }
 
 const Def = @import("../../ids.zig").Def;
@@ -124,6 +116,8 @@ pub fn implied(ts: ty.Types, parent: @FieldType(ty.Kind, "is_trait"), sup: Term)
 const Search = struct {
     choice: ?Term = null,
     answer: ?Term = null,
+    /// The bounds are those that the alias or object itself declares.
+    own: bool = false,
 
     fn visit(m: *Search, s: anytype, source: Term, g: Term) anyerror!?Result {
         const cache = &s.table.bounds;
@@ -151,7 +145,12 @@ const Search = struct {
             const candidate = try root.instantiate(s, row.pred, false);
             const snap = s.table.snapshot();
             defer s.table.rollback(snap);
-            if (!try matches(s, g, candidate)) continue;
+            const regional = s.regional;
+            if ((m.own and !try about(s, g, candidate)) or !try matches(s, g, candidate)) {
+                // It fails whatever the lifetimes are.
+                s.regional = regional;
+                continue;
+            }
             const resolved = try s.table.resolve(g);
             if (m.answer != null and m.answer.? != resolved) return root.ambiguous;
             m.answer = resolved;
@@ -174,14 +173,38 @@ fn lookup(s: anytype, g: Term, t: Term, env: Term) anyerror!?Result {
     defer if (commit) s.table.commit(start) else s.table.rollback(start);
     var m: Search = .{};
     if (env != Term.no_args) if (try m.visit(s, env, g)) |r| return r;
-    if (extra and (m.choice == null or s.ts.flags(g).has_infer)) if (try m.visit(s, t, g)) |r| return r;
+    if (extra and (m.choice == null or s.ts.flags(g).has_infer)) {
+        m.own = true;
+        // `type A: Id<This: Copy>` declares the bound of `<A as Id>::This` on A.
+        var of = t;
+        while (true) {
+            if (try m.visit(s, of, g)) |r| return r;
+            if (m.choice != null or s.ts.tag(of) != .alias or s.ts.get(of).alias.kind != .projection) break;
+            of = s.table.shallow(s.ts.items(s.ts.get(of).alias.args)[0].term());
+            if (s.ts.tag(of) != .alias) break;
+        }
+    }
     const selected = m.choice orelse return null;
     if (!try matches(s, g, selected)) return error.InconsistentBound;
     commit = true;
     return root.yes;
 }
 
-/// A declared bound can name an alias that another bound defines:
+/// `type A: Id<This: Copy>` says that `<A as Id>::This` is Copy. A bound in scope that makes
+/// it `A` does not turn that into a fact about `A`.
+fn about(s: anytype, g: Term, candidate: Term) anyerror!bool {
+    const args = [2]Term{ g, candidate };
+    var self: [2]Term = undefined;
+    for (args, &self) |p, *to| to.* = switch (s.ts.get(p)) {
+        inline .is_trait, .is_projection => |x| s.ts.items(x.args)[0].term(),
+        else => return error.InvalidBoundGoal,
+    };
+    const snap = s.table.snapshot();
+    defer s.table.rollback(snap);
+    return relate.eq(s.table, self[0], self[1]);
+}
+
+/// A bound can name an alias that another bound defines:
 /// `T: IntoIterator<Item = u8>` makes `T::IntoIter::Item` a u8.
 fn written(s: anytype, t: Term) anyerror!Term {
     if (!s.ts.flags(t).has_alias) return t;
@@ -219,17 +242,12 @@ fn matches(s: anytype, g: Term, candidate: Term) anyerror!bool {
             if (c != .is_projection or c.is_projection.def != p.def) return false;
             const x = c.is_projection;
             if (p.regions != x.regions or p.term.sort != x.term.sort or !try arguments(s, p.args, x.args)) return false;
-            if (try s.table.resolve(p.term.term()) == x.term.term()) return true;
+            const wanted = try s.table.resolve(p.term.term());
+            if (wanted == x.term.term()) return true;
             const value = try written(s, x.term.term());
-            if (!s.ts.flags(p.term.term()).has_alias) return relate.eq(s.table, p.term.term(), value);
-            const snap = s.table.snapshot();
-            if (try relate.eq(s.table, p.term.term(), value)) {
-                s.table.commit(snap);
-                return true;
-            }
-            s.table.rollback(snap);
-            // `J: P<T = X>` asked as `J: P<T = <I as P>::T>`, where I's is X too.
-            return relate.eq(s.table, try written(s, p.term.term()), value);
+            if (try relate.eq(s.table, wanted, value)) return true;
+            // `G::E == F::E` holds where both are bound to one type.
+            return s.ts.flags(wanted).has_alias and try relate.eq(s.table, try written(s, wanted), value);
         },
         else => return error.InvalidBoundGoal,
     }
@@ -237,10 +255,8 @@ fn matches(s: anytype, g: Term, candidate: Term) anyerror!bool {
 
 pub fn object(s: anytype, t: Term, target: Term) anyerror!Result {
     const dst = s.ts.get(target).dynamic;
-    if (dst.regions != 0) return error.HigherRankedObject;
     const src = s.ts.get(t);
     if (src == .dynamic) {
-        if (src.dynamic.regions != 0) return error.HigherRankedObject;
         if (dst.region != Term.re_erased and src.dynamic.region != Term.re_static and dst.region != src.dynamic.region) return error.ObjectOutlives;
     } else {
         const sized = s.q.lang(.sized) orelse return error.MissingSized;
@@ -249,10 +265,10 @@ pub fn object(s: anytype, t: Term, target: Term) anyerror!Result {
         if (dst.region != Term.re_erased) return error.ObjectOutlives;
     }
     for (s.ts.items(dst.preds)) |p| {
-        const goal = try existential(s, t, p.term());
+        const goal = try existential(s, t, p.term(), dst.regions);
         // Upcasting requires evidence on the object itself. Blanket impls
         // cannot supply a missing vtable segment.
-        const result = if (src == .dynamic) (try lookup(s, goal, t, .no_args)) orelse return root.no(goal) else try s.prove(goal);
+        const result = if (src == .dynamic) (try lookup(s, try root.instantiate(s, goal, true), t, .no_args)) orelse return root.no(goal) else try s.prove(goal);
         if (result.status != .yes) return result;
     }
     return root.yes;

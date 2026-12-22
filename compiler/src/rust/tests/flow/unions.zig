@@ -16,8 +16,8 @@ test "rust.ext_types member match reaches the held value" {
         .{ "fn f(x:A|B)->B{match x{A(_)=>loop{},b=>b}}", 1, 0 },
         .{ "fn f(x:&(A|B))->&B{match x{A(_)=>loop{},b=>b}}", 1, 0 },
         .{ "fn f(x:A|B|D)->B|D{match x{A(_)=>loop{},rest=>rest}}", 2, 2 },
-        // The normal and the unwind drop of `x` each read the member and call its `drop`.
-        .{ "fn f(x:A|C)->u8{match x{A(v)=>v,C(v)=>v}}", 4, 2 },
+        // Nothing unwinds while `x` is live, so only its normal drop reads the member.
+        .{ "fn f(x:A|C)->u8{match x{A(v)=>v,C(v)=>v}}", 3, 1 },
     }) |case| {
         errdefer std.debug.print("{s}\n", .{case[0]});
         var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
