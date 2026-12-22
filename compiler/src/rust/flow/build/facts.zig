@@ -97,6 +97,8 @@ pub const Facts = struct {
             // The bound can come through a supertrait.
             .param => if (solver.q.lang(.copy) == null) .drop else try abstract(solver, v) orelse return null,
             .ref => |r| if (r.mutability == .mut) .move else .copy,
+            // Only its vtable knows what it owns.
+            .dynamic => .drop,
             inline .pattern, .via => |p| try f.classify(solver, p.ty, depth + 1) orelse return null,
             .tuple => |tuple| blk: {
                 var result: Behavior = .copy;

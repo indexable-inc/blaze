@@ -80,7 +80,7 @@ pub fn assign(c: *C, dest: Slot, r: g.Rvalue) !void {
             const from = try places.pointee(c.ts, src);
             if (x.kind == .unsize and c.ts.tag(pointee) == .dynamic) {
                 const t = try virtual.table(c.vtables, from, pointee);
-                const ptr = try b.strPtr(t.offset, @intCast(t.entries.len * 4));
+                const ptr = try b.strPtr(t.offset, virtual.bytes(t));
                 break :blk .{ .data = try c.operand(x.value), .len = try b.reinterpret(ptr, .u64) };
             }
             const beside = try meta(c.ts, c.records, src);

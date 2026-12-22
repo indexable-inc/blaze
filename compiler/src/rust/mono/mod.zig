@@ -561,16 +561,20 @@ pub const Queue = struct {
             }
             if (r != .cast or r.cast.kind != .unsize) continue;
             const old = body.statements[i].assign.value.cast;
-            const from = switch (old.value) {
-                .constant => |k| k.ty,
-                .copy, .move => |p| body.locals[@backingInt(p.local)].ty,
-            };
+            const from = try rust.graph.operandType(self.ts, body.locals, body.projections, old.value);
             // The vtable would hold T's impl: a represented type no longer names its witness.
             const seen = try self.concrete(from, args);
-            if (self.ts.tag(try places.pointee(self.ts, r.cast.ty)) == .dynamic and seen != try witness.represent(self.ts, seen)) return error.GapWitnessObject;
-            try self.dispatch.cast(self, g, r.cast, depth);
+            const plain = try witness.represent(self.ts, seen);
+            if (self.ts.tag(r.cast.ty) == .adt) {
+                if (seen != plain) return error.GapWitnessObject;
+                continue;
+            }
+            const object = try places.pointee(self.ts, r.cast.ty);
+            if (self.ts.tag(object) == .dynamic and seen != plain) return error.GapWitnessObject;
+            try self.dispatch.vtable(self, try places.pointee(self.ts, plain), object, depth);
         };
         var rewrite: intrinsics.Rewrite = .{ .a = self.scratch, .ts = self.ts, .b = &g, .blocks = blocks };
+        try @import("coerce.zig").structs(self, &rewrite, depth);
         for (blocks, 0..) |*block, i| {
             if (block.terminator != .call) continue;
             const rule = try self.dispatch.rule(self, block.terminator.call.callee) orelse continue;

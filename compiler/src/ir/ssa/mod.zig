@@ -294,21 +294,25 @@ pub const Module = struct {
         return offset;
     }
 
-    pub fn addVtable(self: *Module, allocator: Allocator, callees: []const FnId) !u32 {
-        const start = std.mem.alignForward(usize, self.rodata.items.len, 4);
+    /// The bytes of `header`, then the entries. Returns where the header starts, on eight bytes.
+    pub fn addVtable(self: *Module, allocator: Allocator, header: []const u8, callees: []const FnId) !u32 {
+        const at = std.mem.alignForward(usize, self.rodata.items.len, 8);
+        const start = std.mem.alignForward(usize, at + header.len, 4);
         if (start > NONE or callees.len > (NONE - start) / 4) return error.RodataTooLarge;
         const end = start + callees.len * 4;
         try self.vtable_entries.ensureUnusedCapacity(allocator, callees.len);
         const old_len = self.rodata.items.len;
         try self.rodata.resize(allocator, end);
         @memset(self.rodata.items[old_len..], 0);
+        @memcpy(self.rodata.items[at..][0..header.len], header);
+        self.rodata_alignment = @max(self.rodata_alignment, 8);
         for (callees, 0..) |callee, i| {
             self.vtable_entries.appendAssumeCapacity(.{
                 .rodata_offset = @intCast(start + i * 4),
                 .callee = callee,
             });
         }
-        return @intCast(start);
+        return @intCast(at);
     }
 
     pub fn addFunction(self: *Module, allocator: Allocator, func: Function) !FnId {

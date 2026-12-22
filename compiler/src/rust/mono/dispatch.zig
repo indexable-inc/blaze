@@ -137,6 +137,13 @@ pub const Dispatch = struct {
         if (ts.tag(key) != .fn_def or queue.closures.items.contains(key)) return key;
         const f = ts.get(key).fn_def;
         if (self.resolved.get(key)) |t| return t;
+        if (queue.q.langOf(f.def) == .drop_glue) {
+            const dropped = ts.items(f.args)[0].term();
+            if (ts.tag(dropped) == .dynamic) {
+                _ = try self.interface(queue, dropped);
+                return key;
+            }
+        }
         if (try @import("callable.zig").find(queue, key)) return key;
         if (queue.q.kind(f.def) != .assoc_fn) return self.internal(queue, key);
         const owner = queue.q.parent(f.def) orelse return error.MissingMethodOwner;
@@ -168,14 +175,14 @@ pub const Dispatch = struct {
         var solver = Solver.init(queue.q, &infer, &queue.solve_cache, T.no_args);
         const slots = try rust.types.select.vtable(&solver, object);
         defer queue.scratch.free(slots);
-        // The native ABI stores only method displacements. Drop and layout metadata must never be
-        // interpreted as relative function pointers, and a supertrait's own table has a reader
-        // only in an upcast, which `cast` refuses.
+        // A supertrait's own table has a reader only in an upcast, which `vtable` refuses.
         var methods: std.ArrayList(rust.types.select.Instance) = .empty;
         defer methods.deinit(queue.scratch);
         for (slots) |slot| switch (slot) {
             .method => |m| try methods.append(queue.scratch, m),
-            .drop, .size, .alignment, .super_vptr => {},
+            // The glue of an object is a method that runs the glue of the value behind it.
+            .drop => if (queue.q.lang(.drop_glue)) |glue| try methods.append(queue.scratch, .{ .def = glue, .args = try ts.list(&.{.of(.ty, object)}) }),
+            .size, .alignment, .super_vptr => {},
         };
         if (methods.items.len == 0) return error.GapEmptyVtable;
         const keys = try queue.a.alloc(T, methods.items.len);
@@ -196,16 +203,10 @@ pub const Dispatch = struct {
         return keys;
     }
 
-    pub fn cast(self: *Dispatch, queue: anytype, body: rust.graph.Body, cast_value: @FieldType(rust.graph.Rvalue, "cast"), depth: u32) anyerror!void {
+    /// The table that a pointer to `source` carries once it points to `object`.
+    pub fn vtable(self: *Dispatch, queue: anytype, source: T, object: T, depth: u32) anyerror!void {
         const ts = queue.ts;
-        const places = @import("../code/places.zig");
-        const object = try places.pointee(ts, cast_value.ty);
         if (ts.tag(object) != .dynamic) return;
-        const pointer = switch (cast_value.value) {
-            .constant => |k| k.ty,
-            .copy, .move => |p| if (p.path.len == 0) body.locals[@backingInt(p.local)].ty else return error.GapProjectedUnsize,
-        };
-        const source = try places.pointee(ts, pointer);
         if (ts.tag(source) == .dynamic) return error.GapObjectUpcast;
         if (self.vtables.tables.contains(.{ .interface = object, .source = source })) return;
         const keys = try self.interface(queue, object);
@@ -223,9 +224,10 @@ pub const Dispatch = struct {
             try queue.demand(entry.*, depth + 1);
             if (!method.location) try queue.addressed(entry.*, depth + 1);
         }
+        const info = try queue.layout.get(source);
         const module = &queue.out.module;
         try module.functions.resize(queue.a, queue.jobs.items.len);
-        try self.vtables.bind(queue.a, ts, module, &queue.ids, source, object, keys, entries);
+        try self.vtables.bind(queue.a, ts, module, &queue.ids, source, .{ .size = info.size, .alignment = info.alignment }, object, keys, entries);
     }
 };
 

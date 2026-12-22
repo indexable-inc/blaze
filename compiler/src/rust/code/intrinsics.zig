@@ -14,7 +14,8 @@ const convention = @import("../../ir/ssa/convention.zig");
 
 pub const atomic = @import("atomic.zig");
 const vectors = @import("vectors.zig");
-pub const Op = enum { va_arg, widen_add_pairs, byte_sign_mask, rotate_left, rotate_right, caller_location, pointer_distance, volatile_load, volatile_store };
+const measure = @import("measure.zig");
+pub const Op = enum { va_arg, widen_add_pairs, byte_sign_mask, rotate_left, rotate_right, caller_location, pointer_distance, volatile_load, volatile_store, value_size, value_alignment };
 pub const Binding = union(enum) { simple: Op, atomic: atomic.Spec, vector: vectors.Op };
 pub const Table = struct {
     entries: IdMap(Ty, Binding) = .empty,
@@ -124,6 +125,8 @@ pub fn emit(c: *C, binding: Binding, dest: Slot, args: []const g.Operand) !void 
             const ptr = try c.operand(args[0]);
             if (op == .volatile_load) try values.readVolatile(c, dest, ptr) else try values.writeVolatile(c, elem, ptr, args[1]);
         },
+        .value_size => try measure.emit(c, .size, dest, args),
+        .value_alignment => try measure.emit(c, .alignment, dest, args),
         .va_arg => {
             if (args.len != 0) return error.CallArity;
             try next(c, dest);
@@ -187,6 +190,8 @@ pub fn evaluate(f: *eval.Frame, binding: Binding, dest: eval.Slot, args: []const
             try f.charge(info.size);
             try f.mem.copy(dest.address, at, info.size, info.alignment, false);
         },
+        .value_size => try measure.evaluate(f, .size, dest, args),
+        .value_alignment => try measure.evaluate(f, .alignment, dest, args),
         .va_arg => {
             if (args.len != 0) return error.CallArity;
             const values = f.varargs orelse return error.MissingVariadicFrame;
