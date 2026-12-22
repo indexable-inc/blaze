@@ -299,3 +299,26 @@ test "rust.items associated type equalities constrain impl parameters in depende
         }
     }
 }
+
+test "rust.items disjoint impl heads need no array length evaluation" {
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var db = try database(a,
+        \\#[lang="sized"] trait S {}
+        \\trait A<T> {}
+        \\impl<T> A<T> for T {}
+        \\impl A<[u8; 1 + 2]> for u32 {}
+        \\impl A<u32> for [u8; 1 + 2] {}
+    );
+    var q = db.worker(a, 0);
+    errdefer for (q.faults.items) |f| std.debug.print("{s}\n", .{f.reason});
+    try q.buildIndex();
+    var count: usize = 0;
+    for (db.definitions) |d| {
+        if (q.kind(d) != .impl) continue;
+        try items.check.coherence(&q, d);
+        count += 1;
+    }
+    try t.expectEqual(3, count);
+}

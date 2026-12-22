@@ -124,12 +124,28 @@ fn overlaps(q: anytype, first: Def, second: Def) anyerror!bool {
         const i = try q.impl(d);
         substitutions[n] = try instantiate(q, d, &table);
         const head = if (i.trait) |tr| tr.args else i.self;
-        var term = try types.fold.subst(ts, head, substitutions[n]);
-        if (ts.flags(term).has_alias and (try solver.normalize(&term)).status != .yes)
-            return error.OverlapNormalization;
-        // Different named regions cannot prove disjointness.
-        heads[n] = try types.fold.eraseFree(ts, term);
+        heads[n] = try types.fold.subst(ts, head, substitutions[n]);
     }
+    if (ts.flags(heads[0]).has_alias or ts.flags(heads[1]).has_alias) {
+        // If even fresh variables cannot unify the heads, no evaluation
+        // of their constants or projections can make them overlap.
+        {
+            const snap = table.snapshot();
+            defer table.rollback(snap);
+            var obligations: std.ArrayList(types.relate.Deferred) = .empty;
+            defer obligations.deinit(a);
+            var shapes: [2]ty.Term = undefined;
+            for (heads, &shapes) |head, *shape| {
+                shape.* = try types.relate.generalize(&table, try types.fold.eraseFree(ts, head), &obligations);
+            }
+            if (!try types.relate.eq(&table, shapes[0], shapes[1])) return false;
+        }
+        for (&heads) |*head| {
+            if ((try solver.normalize(head)).status != .yes) return error.OverlapNormalization;
+        }
+    }
+    // Different named regions cannot prove disjointness.
+    for (&heads) |*head| head.* = try types.fold.eraseFree(ts, head.*);
     if (!try types.relate.eq(&table, heads[0], heads[1])) return false;
     var ambiguous = false;
     for (defs, substitutions) |d, args| {
