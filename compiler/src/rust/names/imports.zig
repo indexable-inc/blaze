@@ -252,7 +252,7 @@ pub const Table = struct {
         return false;
     }
 
-    fn wider(t: *const Table, a: Vis, b: Vis) bool {
+    pub fn wider(t: *const Table, a: Vis, b: Vis) bool {
         return a == .public or (b == .restricted and t.visible(a, b.restricted));
     }
 

@@ -204,6 +204,13 @@ pub const whole = [_]Program{
     \\#[cfg(target_arch = "aarch64")] fn main() { unsafe { vendor::run() } }
     \\#[cfg(not(target_arch = "aarch64"))] fn main() {}
     },
+    // A constructor that takes private fields is not imported, so its name is free for a parameter.
+    .{ .name = "private_constructor", .body =
+    \\mod half { #[allow(non_camel_case_types)] #[derive(Clone, Copy, Debug)] pub struct h16(u16); pub fn one() -> h16 { h16(1) } }
+    \\mod other { #[allow(non_snake_case)] pub fn h16() -> u8 { 7 } }
+    \\mod user { use crate::half::*; use crate::other::*; #[derive(Debug)] pub enum S { F(h16) } pub fn a(h16: h16) -> S { S::F(h16) } pub fn b() -> u8 { h16() } }
+    \\fn main() { println!("{:?} {}", user::a(half::one()), user::b()); }
+    },
     // A pattern's constant comes from a trait that only the function's own block imports.
     .{ .name = "block_trait", .body =
     \\mod props {

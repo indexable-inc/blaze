@@ -239,6 +239,18 @@ const Walk = struct {
     fn statement(w: *const Walk, ctx: Context) bool {
         return w.boundary != Def.none and ctx.parent == w.boundary;
     }
+    /// Who sees every field sees the function that takes them. An import passes over it for others.
+    fn constructorVisibility(w: *Walk, ctor: Def) Vis {
+        const c = w.c;
+        const all = c.rows.slice();
+        const parent = all.items(.parent)[ctor.index];
+        var vis = all.items(.vis)[ctor.index];
+        for (all.items(.kind)[ctor.index + 1 ..], all.items(.parent)[ctor.index + 1 ..], all.items(.vis)[ctor.index + 1 ..]) |kind, of, own| {
+            if (kind == .field and of == parent and c.table.wider(vis, own)) vis = own;
+        }
+        all.items(.vis)[ctor.index] = vis;
+        return vis;
+    }
     fn visibility(w: *Walk, ctx: Context, p: Place, n: tree.Index) !Vis {
         const c = w.c;
         // An item in a block is private to the module around the block.
@@ -475,15 +487,16 @@ const Walk = struct {
             .item_enum => |x| try w.list(sub, p.buffer, x.variants),
             inline .item_struct, .item_union, .variant => |x| {
                 const data = c.ast(p.buffer).get(x.data);
-                if (data == .data_unit or data == .data_tuple) {
-                    const ctor = try c.add(.{ .kind = .constructor, .name = name, .parent = d, .place = p, .vis = vis }, .{});
-                    try c.table.define(scope, .values, bound, ctor, vis);
-                }
+                const ctor: ?Def = if (data == .data_unit or data == .data_tuple)
+                    try c.add(.{ .kind = .constructor, .name = name, .parent = d, .place = p, .vis = vis }, .{})
+                else
+                    null;
                 switch (data) {
                     inline .data_record, .data_tuple => |f| try w.list(sub, p.buffer, f.fields),
                     .data_unit => {},
                     else => try c.fault(p, .syntax, "invalid fields"),
                 }
+                if (ctor) |f| try c.table.define(scope, .values, bound, f, w.constructorVisibility(f));
             },
             else => {},
         }
