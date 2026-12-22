@@ -20,6 +20,11 @@ fn table(cases: []const struct { []const u8, ?[]const u8 }) !void {
     }
 }
 
+test "rust.items a trait whose bound on an associated type needs the trait itself has no end" {
+    // The query of the trait itself says E0391 for it, as rustc does.
+    try table(&.{.{ "trait Up{type T;} trait Down:Up<T:Down>{}", "E0275" }});
+}
+
 // Every row was run through rustc.
 test "rust.items a lifetime of a binder that its result names is one that its inputs decide" {
     const more = " #[lang=\"future_trait\"] trait Fut{#[lang=\"future_output\"] type Output;} #[rustc_builtin_macro(define_opaque)] macro define_opaque($t:tt){} trait N<Y>{type O;} struct V<T>(T); impl<T,Y> N<Y> for V<T>{type O=u8;}" ++
@@ -50,6 +55,11 @@ test "rust.items a lifetime of a binder that its result names is one that its in
         .{ "type C=for<'a> fn(Ty<'a>)->&'a u8;", "E0581" },
         .{ "fn f(x:&dyn for<'a> N<u8,O=&'a u8>){}", "E0582" },
         .{ "fn f(x:&dyn for<'a> N<&'a u8,O=&'a u8>){}", null },
+        .{ "fn f(x:&dyn for<'a> Up<&'a u8>){} trait Up<Y>:N<u8,O=Y>{}", "E0582" },
+        .{ "fn f(x:&dyn for<'a> Up<&'a u8>){} trait Mid<Y>:N<u8,O=Y>{} trait Up<Y>:Mid<Y>{}", "E0582" },
+        .{ "fn f(x:&dyn for<'a> Up<&'a u8>){} trait Up<Y>:N<Y,O=Y>{}", null },
+        .{ "fn f<'a>(x:&dyn Up<&'a u8>){} trait Up<Y>:N<u8,O=Y>{}", null },
+        .{ "fn f(x:&dyn for<'a> Up<&'a u8>){} trait Up<Y>:for<'b> N<&'b Y,O=&'b u8>{}", null },
         .{ "fn f<T:for<'a> N<u8,O=&'a u8>>(){}", "E0582" },
         .{ "fn f<T>() where for<'a> &'a T:N<u8,O=&'a u8>{}", null },
         .{ "fn f<T>() where for<'a> T:N<u8,O=&'a u8>{}", "E0582" },

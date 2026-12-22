@@ -1064,9 +1064,13 @@ test "rust.flow a bound about a parameter's type is not asked for a type without
         .{ "fn f<P:Pa>(x:<" ++ big ++ " as Le>::L) where <" ++ big ++ " as Mul<P::K>>::O:Nat+Le, <<" ++ big ++ " as Mul<P::K>>::O as Mul<P::K>>::O:Nat {put(x);}" ++ items, 0 },
         // Here only the bound says it.
         .{ "fn f<P:Pa<K=W>>() where P::K:Nat {need::<W>()} struct W;" ++ items, 0 },
+        .{ "fn f<P>(x:<E as Le>::L)->*const P where E:Le<L=*const P> {x}" ++ items, 0 },
     });
     try sources(false, [_]struct { void, []const u8, u16 }{
         .{ {}, "fn f<P:Pa>() where P::K:Nat {need::<W>()} struct W;" ++ items, 277 },
+        // What a bound says of an associated type hides the impl's value.
+        .{ {}, "fn f(x:<E as Le>::L)->E where E:Le<L=W> {x} struct W;" ++ items, 308 },
+        .{ {}, "fn f(x:E)-><E as Le>::L where E:Le<L=W> {x} struct W;" ++ items, 308 },
     });
 }
 
