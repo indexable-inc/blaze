@@ -53,6 +53,8 @@ fn inherentOwner(q: anytype, d: Def, i: *const query.Impl) Error!void {
         var root = d;
         while (q.parent(root)) |p| root = p;
         if (hasAttribute(q, root, "rustc_coherence_is_core")) return;
+        // In compiler-internal crates permission is checked on each member.
+        if (i.items.len == 0 and @import("data.zig").hasFeature(q, root, "rustc_attrs")) return;
         break :blk "E0390";
     };
     if (i.items.len == 0) return q.fail(d, code);

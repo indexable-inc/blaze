@@ -511,3 +511,28 @@ test "rust.items infer inline constant types from the enclosing body" {
     }
     try t.expectEqual(2, count);
 }
+
+test "rust.items compiler attributes permit empty primitive impls only" {
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var db = try database(a,
+        \\#![feature(never_type, rustc_attrs)]
+        \\impl () {}
+        \\impl ! {}
+        \\impl u8 { #[rustc_allow_incoherent_impl] fn permitted() {} }
+        \\impl i8 { fn denied() {} }
+    );
+    var q = db.worker(a, 0);
+    errdefer for (q.faults.items) |f| std.debug.print("{s}\n", .{f.reason});
+    var count: usize = 0;
+    for (db.definitions) |d| {
+        if (q.kind(d) != .impl) continue;
+        if (count == 3) {
+            try t.expectError(error.Reported, items.check.orphan(&q, d));
+            try t.expectEqualStrings("E0390", q.faults.items[0].reason);
+        } else try items.check.orphan(&q, d);
+        count += 1;
+    }
+    try t.expectEqual(4, count);
+}
