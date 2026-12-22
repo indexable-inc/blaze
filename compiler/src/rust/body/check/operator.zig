@@ -88,6 +88,8 @@ pub fn unary(c: anytype, e: E, x: @FieldType(h.Node, "unary"), value: T) anyerro
 }
 
 pub fn index(c: anytype, e: E, x: @FieldType(h.Node, "index"), base: T, idx: T) anyerror!T {
+    const mark = c.table.owed.items.len;
+    defer calls.place(c, mark, e);
     var current = base;
     const mut = mutating(c, e);
     for (0..64) |_| {
@@ -302,6 +304,8 @@ pub fn makeMutable(c: anytype, e: E, initial: T, start: usize) !void {
 const solver = @import("../../types/solve/root.zig");
 
 pub fn field(c: anytype, e: E, x: @FieldType(h.Node, "field"), initial: T) anyerror!T {
+    const mark = c.table.owed.items.len;
+    defer calls.place(c, mark, e);
     var base = initial;
     const mut = mutating(c, e);
     for (0..64) |_| {

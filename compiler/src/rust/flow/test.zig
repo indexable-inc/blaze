@@ -263,6 +263,7 @@ test "rust.flow callable parameters take one argument tuple" {
         .{ .refused, "fn f<'a,F:FnMut(&'a i32)>(mut g:F,x:i32) {g(&x)}", 597 },
         .{ .refused, "fn f<'a,T:P<'a>>(mut t:T,x:i32) {t.put(&x)} trait P<'a>{fn put(&mut self,x:&'a i32);}", 597 },
         .{ .refused, "fn f<'a,T:Q<V=&'a i32>>(mut t:T,x:i32) {t.put(&x)} trait Q{type V; fn put(&mut self,x:Self::V);}", 597 },
+        .{ .refused, "fn f(mut t:U,x:i32) {t.put(&x)} struct U; trait P<'a>{fn put(&mut self,x:&'a i32);} impl P<'static> for U{fn put(&mut self,x:&'static i32){}}", 597 },
         .{ .refused, "fn f<F:FnMut(&'static i32)>(mut g:F,x:i32) {g(&x)}", 597 },
         .{ .refused, "fn f<F:Fn(&mut i32,&i32)>(g:F,mut x:i32) {g(&mut x,&x)}", 502 },
     });
@@ -282,6 +283,8 @@ test "rust.flow loans through calls, aggregates and stores" {
         .{ "fn f(mut v:W)->i32 {v.put(v.get()); v.get()} struct W(i32); impl W{fn put(&mut self,x:i32){self.0=x;} fn get(&self)->i32{self.0}}", 0 },
         .{ "fn f(w:&mut W)->i32 {w.put(w.get()); w.get()} struct W(i32); impl W{fn put(&mut self,x:i32){self.0=x;} fn get(&self)->i32{self.0}}", 0 },
         .{ "fn f(o:O)->i32 {match o {O::A(ref x)=>*x, O::B=>0}} enum O{A(i32),B}", 0 },
+        .{ "fn f<'a>(x:&'a i32)->&'a u8 {cast(x)} fn cast<A,B>(_:A)->B{loop{}}", 0 },
+        .{ "fn f(mut x:i32)->i32 {let r:&i32=cast(&x); x=2; *r} fn cast<A,B>(_:A)->B{loop{}}", 0 },
     });
     try sources(false, [_]struct { enum { refused }, []const u8, u16 }{
         .{ .refused, "fn f(mut x:i32)->i32 {let v=wrap(&x); x=2; *v.x} struct V<'a>{x:&'a i32} fn wrap<'a>(x:&'a i32)->V<'a>{V{x}}", 506 },
@@ -299,6 +302,8 @@ test "rust.flow loans through calls, aggregates and stores" {
         .{ .refused, "fn f(mut w:W)->i32 {let v=short(&w); w.0=2; *v} struct W(i32); fn short<'a,'b:'a>(w:&'b W)->&'a i32{&w.0}", 506 },
         .{ .refused, "fn f(y:i32)->i32 {let mut n=N{x:&y,y:1}; tie(&mut n); n.y} struct N<'a>{x:&'a i32,y:i32} fn tie<'a>(n:&'a mut N<'a>){n.x=&n.y;}", 503 },
         .{ .refused, "fn f(mut x:i32)->i32 {let v:U=turn(V(&x)); x=2; *v.0} struct V<'a>(&'a i32); struct U<'a>(&'a i32); trait Turn<T>{fn turn(self)->T;} impl<'a> Turn<U<'a>> for V<'a>{fn turn(self)->U<'a>{U(self.0)}} fn turn<A:Turn<B>,B>(_:A)->B{loop{}}", 506 },
+        .{ .refused, "fn f(mut x:i32)->i32 {let r:&i32=turn(&x); x=2; *r} trait Turn<T>{} impl<'a> Turn<&'a i32> for &'a i32{} fn turn<A:Turn<B>,B>(_:A)->B{loop{}}", 506 },
+        .{ .refused, "fn f(y:i32)->&'static i32 {turn(&y)} trait Turn<T>{} impl<'a> Turn<&'a i32> for &'a i32{} fn turn<A:Turn<B>,B>(_:A)->B{loop{}}", 515 },
     });
 }
 
@@ -433,6 +438,9 @@ test "rust.flow typed bodies including 4711 continue and 4498 impl outlives" {
         .{ "fn f(x:&i32)->&i32 {keep(x)} fn keep(x:&i32)->&i32{x}", 0 },
         .{ "fn f(mut x:i32)->i32 {let y=keep(&x); x=3; *y} fn keep(x:&i32)->&i32{x}", 506 },
         .{ "fn f(x:i32)->&'static i32 {keep(&x)} fn keep(x:&i32)->&i32{x}", 515 },
+        .{ "fn f()->&'static i32 {let x=1; &x}", 515 },
+        .{ "fn f()->&'static i32 {let x=1; let y=&x; &*y}", 515 },
+        .{ "fn f()->i32 {let y; {let x=1; y=&x;} *y}", 597 },
         .{ "fn f(mut x:i32)->i32 {let p=pair(&x); x=1; p.0+x} fn pair(x:&i32)->(i32,i32){(*x,1)}", 0 },
         .{ "fn f(x:&i32)->i32 {x+2i32}", 0 },
         .{ "fn f(x:&[i32])->i32 {match x { [a,..,b]=>*a+*b, [a]=>*a, []=>0 }}", 0 },
@@ -473,37 +481,54 @@ const callables =
     \\ #[lang="fn_mut"] #[rustc_paren_sugar] trait FnMut<A>:FnOnce<A> {fn call_mut(&mut self,a:A)->Self::Output;}
     \\ #[lang="fn"] #[rustc_paren_sugar] trait Fn<A>:FnMut<A> {fn call(&self,a:A)->Self::Output;}
 ;
-fn sources(comptime execute: bool, cases: anytype) !void {
+const Lowered = struct { checked: typed.Typed, children: []const @import("graph.zig").Body, out: anyerror!flow.Result };
+
+/// Runs the first function of a source, or the first method of a leading impl or trait, through flow.
+pub fn lowered(a: A, ts: ty.Types, symbols: anytype, text: []const u8) !Lowered {
     const rust = @import("../mod.zig");
+    Input.source = text;
+    const names = try a.create(rust.names.Crate);
+    names.* = try rust.names.build(a, .{ .symbols = symbols, .id = @fromBackingInt(0), .name = "sample", .file = "flow.rs", .read = Input.read, .edition = .rust2024 });
+    try t.expectEqual(0, names.faults().len);
+    var db = try rust.items.Database(rust.names.Crate).init(a, symbols, ts.global, &.{names}, &.{names.rows.len}, 1);
+    var q = db.worker(a, 0);
+    try q.buildIndex();
+    const item = names.children(names.table.root)[0];
+    const owner = if (q.kind(item) == .impl or q.kind(item) == .trait) for (names.children(item)) |child| {
+        if (q.kind(child) == .assoc_fn) break child;
+    } else return error.MissingMethod else item;
+    const h = try rust.body.lower(a, names, owner, symbols);
+    const checked = try rust.body.check(a, ts, &q, &h, .rust2024);
+    try t.expectEqual(0, checked.faults.len);
+    var children: std.ArrayList(rust.graph.Body) = .empty;
+    const sig = try q.signature(h.owner);
+    const terms = ts.items(ts.get(sig.sig).sig.tys);
+    const output = try rust.types.fold.erase(ts, terms[terms.len - 1].term());
+    var cache: flow.Cache = .{};
+    const out = flow.family(a, ts, &q, &cache, &h, &checked, output, .rust2024, true, &children);
+    return .{ .checked = checked, .children = children.items, .out = out };
+}
+
+/// One source in tables of its own.
+pub fn single(a: A, text: []const u8) !Lowered {
+    const symbols = try a.create(@import("../mod.zig").names.Symbols);
+    try symbols.init(a);
+    return lowered(a, try types(a), symbols, text);
+}
+
+fn sources(comptime execute: bool, cases: anytype) !void {
     var arena = std.heap.ArenaAllocator.init(t.allocator);
     defer arena.deinit();
     const a = arena.allocator();
-    const symbols = try a.create(rust.names.Symbols);
+    const symbols = try a.create(@import("../mod.zig").names.Symbols);
     try symbols.init(a);
     const ts = try types(a);
     for (cases) |row| {
         const refused = @TypeOf(row[0]) != []const u8;
         const case = if (refused) .{ row[1], row[2] } else row;
         errdefer std.debug.print("source: {s}\n", .{case[0]});
-        Input.source = if (execute) case[0] else try std.mem.concat(a, u8, &.{ case[0], " #[lang=\"sized\"] trait S {} #[lang=\"copy\"] trait C {} #[lang=\"drop\"] trait D {fn release(&mut self);} #[lang=\"add\"] trait A<R>{fn add(self,r:R)->i32;} impl A<i32> for &i32{fn add(self,r:i32)->i32{*self+r}}" ++ callables });
-        const names = try rust.names.build(a, .{ .symbols = symbols, .id = @fromBackingInt(0), .name = "sample", .file = "flow.rs", .read = Input.read, .edition = .rust2024 });
-        try t.expectEqual(0, names.faults().len);
-        var db = try rust.items.Database(rust.names.Crate).init(a, symbols, ts.global, &.{&names}, &.{names.rows.len}, 1);
-        var q = db.worker(a, 0);
-        try q.buildIndex();
-        const item = names.children(names.table.root)[0];
-        const owner = if (q.kind(item) == .impl or q.kind(item) == .trait) for (names.children(item)) |child| {
-            if (q.kind(child) == .assoc_fn) break child;
-        } else return error.MissingMethod else item;
-        const h = try rust.body.lower(a, &names, owner, symbols);
-        const checked = try rust.body.check(a, ts, &q, &h, .rust2024);
-        try t.expectEqual(0, checked.faults.len);
-        var children: std.ArrayList(rust.graph.Body) = .empty;
-        const sig = try q.signature(h.owner);
-        const terms = ts.items(ts.get(sig.sig).sig.tys);
-        const output = try rust.types.fold.erase(ts, terms[terms.len - 1].term());
-        var cache: flow.Cache = .{};
-        const out = flow.family(a, ts, &q, &cache, &h, &checked, output, .rust2024, true, &children) catch |e| {
+        const r = try lowered(a, ts, symbols, if (execute) case[0] else try std.mem.concat(a, u8, &.{ case[0], " #[lang=\"sized\"] trait S {} #[lang=\"copy\"] trait C {} #[lang=\"drop\"] trait D {fn release(&mut self);} #[lang=\"add\"] trait A<R>{fn add(self,r:R)->i32;} impl A<i32> for &i32{fn add(self,r:i32)->i32{*self+r}}" ++ callables }));
+        const out = r.out catch |e| {
             if (refused) continue;
             return e;
         };
@@ -517,10 +542,10 @@ fn sources(comptime execute: bool, cases: anytype) !void {
         } else {
             try t.expect(out == .body);
             if (execute) try t.expectEqual(case[1], try eval(a, ts, &out.body, &.{}));
-            try t.expectEqual(checked.closures.len, children.items.len);
-            if (children.items.len == 0) continue;
-            try t.expectEqual(checked.closures[0].def, children.items[0].owner);
-            try t.expectEqual(.lowered, children.items[0].phase);
+            try t.expectEqual(r.checked.closures.len, r.children.len);
+            if (r.children.len == 0) continue;
+            try t.expectEqual(r.checked.closures[0].def, r.children[0].owner);
+            try t.expectEqual(.lowered, r.children[0].phase);
         }
     }
 }
