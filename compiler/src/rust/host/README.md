@@ -29,7 +29,7 @@ Only use these workers with compiler fixtures pending platform validation.
 Windows requires a private copy and does not accept extra read roots.
 Mac monitors resident memory by sampling. It has no hard address-space cap.
 
-Call `Session.Plan.prepareHost` before the first target unit with images
+Call `Plan.prepareHost` before the first target unit with images
 indexed by unit. It visits only scripts required by the plan, including
 metadata sources and build dependencies. Give each script its own immutable
 dependency grants in `Image.reads`. Macro calls use `Runner.reads`. Keep cache storage and the outputs alive together. A cold

@@ -22,7 +22,7 @@ const ladder = @import("mod.zig");
 const session = rust.session;
 const now = @import("../accel/platform.zig").now;
 const Library = @import("../project/library.zig").Library;
-const Replay = @import("../project/scripts.zig").Replay;
+const Replay = @import("../project/replay.zig").Replay;
 const project = @import("../project/package.zig");
 const Crate = rust.names.Crate;
 const Def = rust.ids.Def;
@@ -665,7 +665,7 @@ const Whole = struct {
         var cache = try project.registry(a, io);
         var replay = try Replay.open(a, io, std.fs.path.dirname(cache.src_dir).?);
         defer if (replay) |*r| r.close();
-        const p = try project.Package.open(a, lib, &cache, if (replay) |*r| r else null, .{ .dir = dir, .roots = &.{ std.fs.path.dirname(dir) orelse dir, cache.src_dir }, .goal = .main });
+        const p = try project.Package.open(a, lib, &cache, if (replay) |*r| .{ .stored = r } else null, .{ .dir = dir, .backing = std.heap.smp_allocator, .roots = &.{ std.fs.path.dirname(dir) orelse dir, cache.src_dir }, .goal = .main });
         w.front = p.front;
         w.root = p.plan.built[p.roots[0]].?;
         w.db = try a.create(session.Database);

@@ -2,6 +2,7 @@
 //! unwinds, and asks that each owned part ends exactly once. Tests run it on
 //! every body they lower, because no test program can run an unwind path.
 const std = @import("std");
+const dense = @import("../../../store/dense.zig");
 const g = @import("../graph.zig");
 const ty = @import("../../types/ty.zig");
 const Key = @import("../paths.zig").Key;
@@ -23,6 +24,11 @@ pub const Reason = enum { states, drop_with };
 pub const Counts = std.enums.EnumFieldStruct(Reason, u32, 0);
 /// Since the last `expect`. The test runner fails a test that ends with any left here.
 var unaudited: [std.enums.values(Reason).len]std.atomic.Value(u32) = @splat(.init(0));
+
+/// For a test whose number of bodies with more than `max_states` depends on the system.
+pub fn allowStates() void {
+    unaudited[@backingInt(Reason.states)].store(0, .monotonic);
+}
 
 pub fn skip(reason: Reason) void {
     _ = unaudited[@backingInt(reason)].fetchAdd(1, .monotonic);
@@ -247,16 +253,16 @@ fn Audit(comptime Pass: type) type {
         }
 
         fn save(s: *S) ![]const u8 {
-            return std.mem.concat(s.a, u8, &.{ std.mem.sliceAsBytes(s.parts), std.mem.sliceAsBytes(s.values) });
+            return std.mem.concat(s.a, u8, &.{ dense.bytes(s.parts), dense.bytes(s.values) });
         }
         fn load(s: *S, state: []const u8) void {
-            const n = std.mem.sliceAsBytes(s.parts).len;
+            const n = dense.bytes(s.parts).len;
             @memcpy(std.mem.sliceAsBytes(s.parts), state[0..n]);
             @memcpy(std.mem.sliceAsBytes(s.values), state[n..]);
         }
         fn to(s: *S, block: g.Block) !void {
             const state = try s.save();
-            const slot = try s.seen.getOrPut(s.a, try std.mem.concat(s.a, u8, &.{ std.mem.asBytes(&block), state }));
+            const slot = try s.seen.getOrPut(s.a, try std.mem.concat(s.a, u8, &.{ dense.one(&block), state }));
             if (!slot.found_existing) try s.work.append(s.a, .{ .block = block, .state = state });
         }
         fn unwind(s: *S, u: g.Unwind) !void {

@@ -121,7 +121,7 @@ pub const Store = struct {
     }
 
     /// Null for tools that were installed before scripts had a C compiler.
-    fn toolchain(self: Store, a: A) !?host.tool_broker.Tools {
+    pub fn toolchain(self: Store, a: A) !?host.tool_broker.Tools {
         const raw = Dir.cwd().readFileAlloc(self.io, try self.tool(a, "toolchain"), a, .limited(8192)) catch |err| switch (err) {
             error.FileNotFound => return null,
             else => return err,
@@ -286,13 +286,42 @@ pub fn macroProgram(id: Digest) Digest {
     return cache.finish(&h);
 }
 
+/// What confines a script and answers it. `zig` is the directory of the pinned toolchain.
+pub const Parts = struct {
+    worker: S,
+    library: S,
+    shim: S,
+    parents: S,
+    zig: S,
+
+    /// Those that were installed with this program, whether they are there or not. `home` is the person's.
+    pub fn beside(a: A, io: std.Io, home: S) !Parts {
+        const bin = try std.process.executableDirPathAlloc(io, a);
+        return .{ .worker = try join(a, &.{ bin, "blaze-host-worker" }), .library = try join(a, &.{ bin, "libblaze-macro-host.dylib" }), .shim = try join(a, &.{ bin, "blaze-host-tool" }), .parents = try join(a, &.{ bin, parents_name }), .zig = try join(a, &.{ home, ".local", "zig" }) };
+    }
+
+    /// Those of `store`. Null for tools that were installed before scripts had a C compiler.
+    pub fn installed(a: A, store: Store) !?Parts {
+        const chain = try store.toolchain(a) orelse return null;
+        return .{ .worker = try store.tool(a, "worker"), .library = try store.macroLibrary(a), .shim = try join(a, &.{ chain.shims, "rustc" }), .parents = try join(a, &.{ chain.shims, parents_name }), .zig = chain.zig };
+    }
+
+    /// Whether `store` has these, and all of them.
+    pub fn same(self: Parts, a: A, store: Store) !bool {
+        const other = try installed(a, store) orelse return false;
+        for ([_][2]S{ .{ self.worker, other.worker }, .{ self.library, other.library }, .{ self.shim, other.shim }, .{ self.parents, other.parents } }) |pair| {
+            const there = cache.fileHash(store.io, Dir.cwd(), pair[1]) catch |err| if (err == error.FileNotFound) return false else return err;
+            if (!std.mem.eql(u8, &try cache.fileHash(store.io, Dir.cwd(), pair[0]), &there)) return false;
+        }
+        for (host.tool_broker.Tools.names) |name| if (!try exists(store.io, try join(a, &.{ try store.tool(a, "bin"), name }))) return false;
+        return true;
+    }
+};
+const parents_name = "libblaze-host-parents.dylib";
+
 /// Fills the store. Only the holder of HOME/lock has one.
 pub const Builder = struct {
     store: Store,
-    diagnostic: S = "",
-
-    /// `zig` is the directory of the pinned toolchain.
-    pub const Parts = struct { worker: S, library: S, shim: S, parents: S, zig: S };
 
     /// Puts the tools beside earlier ones. `Store.commit` makes readers use them. The caller holds HOME/lock.
     pub fn install(a: A, io: std.Io, home: S, from: Parts) !Builder {
@@ -310,7 +339,7 @@ pub const Builder = struct {
         for (host.tool_broker.Tools.names) |name| {
             _ = try cwd.updateFile(io, shim, cwd, try join(a, &.{ try store.tool(a, "bin"), name }), .{});
         }
-        _ = try cwd.updateFile(io, from.parents, cwd, try join(a, &.{ try store.tool(a, "bin"), "libblaze-host-parents.dylib" }), .{});
+        _ = try cwd.updateFile(io, from.parents, cwd, try join(a, &.{ try store.tool(a, "bin"), parents_name }), .{});
         try replace(io, try store.tool(a, "toolchain"), try std.mem.concat(a, u8, &.{ toolchain, "\n", try hex(a, pinned), "\n" }));
         return .{ .store = store };
     }
@@ -325,8 +354,7 @@ pub const Builder = struct {
     }
 
     /// The stored image with its output directory. Null when nothing compiled it yet.
-    pub fn image(self: *Builder, a: A, units: []const Unit, index: usize, id: Digest) !?cache.Image {
-        self.diagnostic = "";
+    pub fn image(self: *const Builder, a: A, units: []const Unit, index: usize, id: Digest) !?cache.Image {
         const result = try self.store.image(a, units, index, id) orelse return null;
         try Dir.cwd().createDirPath(self.store.io, result.runtime.out_dir);
         return result;
@@ -346,11 +374,6 @@ pub const Builder = struct {
             }
         };
         try Dir.cwd().rename(path, Dir.cwd(), to, io);
-    }
-
-    /// The next attempt needs a fresh directory.
-    pub fn discard(self: *Builder, out_dir: S) !void {
-        try Dir.cwd().deleteTree(self.store.io, out_dir);
     }
 };
 
@@ -484,8 +507,8 @@ test "rust.host a new macro library keeps the tools and the output directories o
     const home = try join(a, &.{ base, "home" });
     const Made = struct {
         fn with(b: A, root: S, library: S, shim: S, zig: S) !Store {
-            var from = Builder.Parts{ .worker = "worker", .library = library, .shim = shim, .parents = "parents", .zig = zig };
-            inline for (comptime std.meta.fieldNames(Builder.Parts)) |name| @field(from, name) = try join(b, &.{ root, @field(from, name) });
+            var from = Parts{ .worker = "worker", .library = library, .shim = shim, .parents = "parents", .zig = zig };
+            inline for (comptime std.meta.fieldNames(Parts)) |name| @field(from, name) = try join(b, &.{ root, @field(from, name) });
             return (try Builder.install(b, t.io, try join(b, &.{ root, "home" }), from)).store;
         }
     };

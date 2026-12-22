@@ -392,9 +392,11 @@ fn Pass(comptime Q: type) type {
                     },
                     .drop => |x| {
                         const found = try s.find(x.place, false);
+                        // `end` leaves nothing that could unwind of a value that is gone on every path.
+                        const runs = found.node == none or s.bitOf("live", s.nodes.items[found.node].bit);
                         if (found.node != none) try s.turn(found.node, false, undefined);
                         queue.flow(s, x.target);
-                        queue.unwind(s, x.unwind);
+                        if (runs) queue.unwind(s, x.unwind);
                     },
                     .call => |x| {
                         queue.unwind(s, x.unwind);

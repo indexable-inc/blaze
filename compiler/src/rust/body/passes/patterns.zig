@@ -126,6 +126,16 @@ pub fn textual(ts: ty.Types, t: ty.Ty) bool {
     return ts.tag(t) == .ref and ts.get(t).ref.ty == ty.Ty.prim(.str);
 }
 
+/// Whether a value has a string in it, which only a call compares.
+pub fn spells(ts: ty.Types, v: ty.Term, depth: u32) error{PatternDepth}!bool {
+    if (depth > nesting.limit) return error.PatternDepth;
+    if (ts.tag(v) != .ct_tree) return false;
+    const x = ts.get(v).ct_tree;
+    if (textual(ts, x.ty)) return true;
+    for (ts.items(x.fields)) |f| if (try spells(ts, f.term(), depth + 1)) return true;
+    return false;
+}
+
 /// Whether a value has a NaN in it, which `==` never finds.
 fn unordered(ts: ty.Types, v: ty.Term, depth: u32) error{PatternDepth}!bool {
     if (depth > nesting.limit) return error.PatternDepth;

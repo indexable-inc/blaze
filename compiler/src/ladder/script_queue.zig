@@ -4,6 +4,7 @@ const std = @import("std");
 const host = @import("../rust/host/mod.zig");
 const graph = @import("../rust/package/mod.zig");
 const now = @import("../accel/platform.zig").now;
+const here = (graph.Options{}).target;
 const Unit = graph.Unit;
 const Io = std.Io;
 const S = []const u8;
@@ -11,13 +12,32 @@ const A = std.mem.Allocator;
 
 /// What a lane answers. `scripts.zig` writes it.
 const Refusal = struct { id: S, script: S, err: S, detail: S };
-const Done = struct { good: bool, ran: []const S, refused: []const Refusal, compiled: usize, executions: usize };
+const Done = struct { good: bool, ran: []const S, checking: []const S, refused: []const Refusal, compiled: usize, executions: usize, spent: Spent = .{} };
+
+/// Nanoseconds in the lanes, and of processor time: for scripts that of every process that was waited for.
+pub const Spent = struct {
+    compiling: [2]u64 = @splat(0),
+    running: [2]u64 = @splat(0),
+    /// Planning, reading and comparing.
+    other: [2]u64 = @splat(0),
+};
+
+fn onSystem(id: [32]u8, target: S) [32]u8 {
+    var h = std.crypto.hash.Blake3.init(.{});
+    h.update(&id);
+    h.update(target);
+    var out: [32]u8 = undefined;
+    h.final(&out);
+    return out;
+}
 
 const Item = struct {
     name: S,
     /// Where it was seen first, and as which unit there.
     root: S,
     unit: usize,
+    /// The triple that the root is built for.
+    target: S,
     /// Tasks before it whose outputs it needs.
     needs: []const u32,
     roots: usize = 0,
@@ -39,18 +59,19 @@ pub const Queue = struct {
     items: std.AutoArrayHashMapUnmanaged([32]u8, Item) = .empty,
     /// By root: its tasks.
     plans: std.ArrayList([]const u32) = .empty,
-    /// The scripts that have outputs, by id.
-    ran: std.StringArrayHashMapUnmanaged(void) = .empty,
+    /// The scripts that have outputs, by id. True for those that are for checking only, as a system library is missing.
+    ran: std.StringArrayHashMapUnmanaged(bool) = .empty,
     order: []u32 = &.{},
     lock: Io.Mutex = .init,
     changed: Io.Condition = .init,
     compiled: usize = 0,
     executions: usize = 0,
+    spent: Spent = .{},
     failed: ?anyerror = null,
     settled: usize = 0,
     said: u64 = 0,
 
-    pub fn add(q: *Queue, a: A, cache: *host.Cache, root: S, units: []const Unit, needed: []const bool, macros: bool) !void {
+    pub fn add(q: *Queue, a: A, cache: *host.Cache, root: S, target: S, units: []const Unit, needed: []const bool, macros: bool) !void {
         const need = try host.Cache.required(a, units, needed);
         var planner = host.modules.Planner{ .a = a, .io = q.io, .cache = cache };
         const ids = try a.alloc([32]u8, units.len);
@@ -69,14 +90,15 @@ pub const Queue = struct {
                 return;
             };
             if (unit.target.kind != .build and !(macros and unit.target.kind == .proc_macro)) continue;
-            const g = try q.items.getOrPut(q.a, ids[i]);
+            // A script runs once for each system, and its program is the same.
+            const g = try q.items.getOrPut(q.a, if (unit.target.kind == .build and !std.mem.eql(u8, target, here)) onSystem(ids[i], target) else ids[i]);
             task[i] = @intCast(g.index);
             if (!g.found_existing) {
                 only[i] = true;
                 defer only[i] = false;
                 var needs: std.ArrayList(u32) = .empty;
                 for (try host.Cache.required(a, units, only), 0..) |up, k| if (up and k != i and units[k].target.kind == .build) try needs.append(q.a, task[k].?);
-                g.value_ptr.* = .{ .name = try std.fmt.allocPrint(q.a, "{s}{s}-{s}", .{ if (unit.target.kind == .build) "" else "the macros of ", unit.package.name, unit.package.version }), .root = try q.a.dupe(u8, root), .unit = i, .needs = needs.items };
+                g.value_ptr.* = .{ .name = try std.fmt.allocPrint(q.a, "{s}{s}-{s}", .{ if (unit.target.kind == .build) "" else "the macros of ", unit.package.name, unit.package.version }), .root = try q.a.dupe(u8, root), .unit = i, .target = target, .needs = needs.items };
             }
             g.value_ptr.roots += 1;
             try mine.append(q.a, @intCast(g.index));
@@ -131,7 +153,7 @@ pub const Queue = struct {
             }
             const item = q.items.values()[i];
             const answer = blk: {
-                child.?.stdin.?.writeStreamingAll(q.io, try std.fmt.allocPrint(a, "{f}\n", .{std.json.fmt(.{ .root = item.root, .unit = item.unit }, .{})})) catch break :blk null;
+                child.?.stdin.?.writeStreamingAll(q.io, try std.fmt.allocPrint(a, "{f}\n", .{std.json.fmt(.{ .root = item.root, .unit = item.unit, .target = item.target }, .{})})) catch break :blk null;
                 break :blk from.interface.takeDelimiter('\n') catch null;
             };
             if (answer) |line| {
@@ -142,7 +164,7 @@ pub const Queue = struct {
             const term = try child.?.wait(q.io);
             child = null;
             const how = try std.fmt.allocPrint(a, "{any}", .{term});
-            try q.finish(i, .{ .good = false, .ran = &.{}, .refused = &.{.{ .id = "", .script = item.name, .err = "CompilerDied", .detail = how }}, .compiled = 0, .executions = 0 });
+            try q.finish(i, .{ .good = false, .ran = &.{}, .checking = &.{}, .refused = &.{.{ .id = "", .script = item.name, .err = "CompilerDied", .detail = how }}, .compiled = 0, .executions = 0 });
         }
     }
 
@@ -186,8 +208,13 @@ pub const Queue = struct {
         q.settled += 1;
         q.compiled += done.compiled;
         q.executions += done.executions;
+        inline for (comptime std.meta.fieldNames(Spent)) |name| for (&@field(q.spent, name), @field(done.spent, name)) |*sum, n| {
+            sum.* += n;
+        };
         const before = q.ran.count();
-        for (done.ran) |id| if (!q.ran.contains(id)) try q.ran.put(q.a, try q.a.dupe(u8, id), {});
+        for ([_][]const S{ done.ran, done.checking }, [_]bool{ false, true }) |ids, checking| {
+            for (ids) |id| if (!q.ran.contains(id)) try q.ran.put(q.a, try q.a.dupe(u8, id), checking);
+        }
         if (!done.good) {
             // Another script can have failed in its place, such as one that its own needs share.
             const why: Refusal = if (done.refused.len != 0) done.refused[done.refused.len - 1] else .{ .id = "", .script = "", .err = "NoOutput", .detail = "" };
@@ -235,13 +262,19 @@ pub const Queue = struct {
                 if (items[i].state != .good) break;
             } else whole += 1;
         }
+        var checking: usize = 0;
+        for (q.ran.values()) |only| checking += @intFromBool(only);
         var refused: usize = 0;
         var blocked: usize = 0;
         for (items) |item| {
             refused += @intFromBool(item.state == .refused);
             blocked += @intFromBool(item.state == .blocked);
         }
-        try q.w.print("build scripts: {d} have outputs, {d} refused, {d} wait for a refused one; {d} compiled and {d} started now\n", .{ q.ran.count(), refused, blocked, q.compiled, q.executions });
+        try q.w.print("build scripts: {d} have outputs, {d} are for checking only, {d} refused, {d} wait for a refused one; {d} compiled and {d} started now\n", .{ q.ran.count() - checking, checking, refused, blocked, q.compiled, q.executions });
+        inline for (comptime std.meta.fieldNames(Spent)) |name| {
+            const wall, const processor = @field(q.spent, name);
+            try q.w.print("{s}: {d} s in the lanes, {d} s of processor\n", .{ name, wall / std.time.ns_per_s, processor / std.time.ns_per_s });
+        }
         try q.w.print("roots: {d} of {d} have all they need, {d} not planned\n", .{ whole, q.plans.items.len, q.unplanned });
         var left = top;
         for (q.order) |i| {

@@ -7,6 +7,7 @@ const std = @import("std");
 const IdMap = @import("../map.zig").Map;
 const graph = @import("../flow/graph.zig");
 const ty = @import("../types/ty.zig");
+const ids = @import("../ids.zig");
 const layout = @import("../layout/mod.zig");
 const arrays = @import("arrays.zig");
 const numbers = @import("numbers.zig");
@@ -83,6 +84,8 @@ const Locals = struct {
     /// Found where a local first lives: a type may have no layout and its local no life.
     shapes: []?Shape,
     numbers: numbers.Numbers,
+    /// What each block calls, once it is known to be the same at every call.
+    calls: []Callee,
 
     fn create(a: A, ts: ty.Types, pool: ?*const constants.Pool, body: *const graph.Body) !*Locals {
         const n = body.locals.len;
@@ -97,6 +100,9 @@ const Locals = struct {
         @memset(self.shapes, null);
         self.numbers = try .create(a, ts, pool, body);
         errdefer self.numbers.destroy(a);
+        self.calls = try a.alloc(Callee, body.blocks.len);
+        errdefer a.free(self.calls);
+        @memset(self.calls, .unknown);
         for (body.statements) |stmt| switch (stmt) {
             .storage_live => |l| {
                 const i = @backingInt(l);
@@ -114,6 +120,7 @@ const Locals = struct {
         return self;
     }
     fn destroy(self: *Locals, a: A) void {
+        a.free(self.calls);
         self.numbers.destroy(a);
         a.free(self.shapes);
         self.exposed.deinit(a);
@@ -128,9 +135,20 @@ const Locals = struct {
     }
 };
 
+const Callee = union(enum) {
+    unknown,
+    intrinsic: @import("intrinsics.zig").Binding,
+    /// The types and the number of the arguments agree with the call.
+    body: struct { body: *const graph.Body, about: *Locals, variadic: bool },
+};
+
 pub const Bodies = IdMap(ty.Ty, *const graph.Body);
 /// Makes the body of a call when the call runs, so that a branch not taken needs none.
 pub const Source = struct {
+    /// Whether the body of a definition reports the place of its call as its own.
+    tracked: *const fn (*anyopaque, ids.Def) anyerror!bool,
+    /// The library's record of a place.
+    located: *const fn (*anyopaque, constants.Site) anyerror!constants.ImageId,
     context: *anyopaque,
     load: *const fn (*anyopaque, ty.Ty) anyerror!*const graph.Body,
 };
@@ -158,6 +176,9 @@ pub const Frame = struct {
     fuel: *u64,
     known: *Known,
     source: ?Source = null,
+    caller: ?*const Frame = null,
+    /// The block that runs.
+    at: graph.Block = .entry,
     elements: std.ArrayList(u128) = .empty,
 
     const Array = struct {
@@ -625,6 +646,24 @@ pub const Frame = struct {
         return true;
     }
 
+    /// What `Location::caller` is in this frame.
+    pub fn callerLocation(self: *Frame, dest: Slot) !void {
+        const source = self.source orelse return error.GapCallerLocation;
+        var frame: *const Frame = self;
+        while (try source.tracked(source.context, frame.body.owner)) {
+            frame = frame.caller orelse return error.GapCallerLocation;
+            const end = frame.body.blocks[@backingInt(frame.at)].terminator;
+            // Behind a pointer the place is the callee's own definition.
+            if (end != .call) return error.GapCallerLocation;
+            const item = try graph.operandType(self.ts, frame.body.locals, frame.body.projections, end.call.callee);
+            if (self.ts.tag(item) != .fn_def) return error.GapCallerLocation;
+            if (try virtual.method(self.vtables.registry, item)) |method| if (!method.location) return error.GapCallerLocation;
+        }
+        const site: constants.Site = .{ .crate = frame.body.owner.crate, .origin = frame.body.blocks[@backingInt(frame.at)].origin };
+        const to = try self.loaded.load(self, try source.located(source.context, site));
+        try self.mem.writePointer(dest.address, dest.by(8), to);
+    }
+
     fn execute(self: *Frame, stmt: graph.Statement) !void {
         switch (stmt) {
             .assign => |s| try self.assign(try self.place(s.place), s.value),
@@ -658,12 +697,25 @@ pub const Frame = struct {
         return source.load(source.context, item);
     }
 
-    fn invoke(self: *Frame, call: @FieldType(graph.Terminator, "call"), bodies: *const Bodies, fuel: *u64, depth: u8) anyerror!graph.Block {
+    fn invoke(self: *Frame, call: @FieldType(graph.Terminator, "call"), known: *Callee, bodies: *const Bodies, fuel: *u64, depth: u8) anyerror!graph.Block {
+        switch (known.*) {
+            .unknown => {},
+            .intrinsic => |op| {
+                try @import("intrinsics.zig").evaluate(self, op, try self.place(call.dest), try range(graph.Operand, self.body.operands, call.args));
+                return call.target orelse error.InvalidDivergingCall;
+            },
+            .body => |callee| {
+                const dest = try self.place(call.dest);
+                try self.callBody(callee.body, callee.about, try range(graph.Operand, self.body.operands, call.args), dest, null, callee.variadic, bodies, fuel, depth);
+                return if (dest.t == ty.Ty.never) error.UnreachableExecuted else call.target.?;
+            },
+        }
         if (call.unwind != .unreachable_) return error.GapCallUnwind;
         const item = try self.functions.callee(self, call.callee);
         if (self.ts.tag(item) != .fn_def) return error.GapCallee;
         const operands = try range(graph.Operand, self.body.operands, call.args);
         if (self.intrinsics) |table| if (table.get(item)) |op| {
+            if (call.callee == .constant) known.* = .{ .intrinsic = op };
             try @import("intrinsics.zig").evaluate(self, op, try self.place(call.dest), operands);
             return call.target orelse error.InvalidDivergingCall;
         };
@@ -675,10 +727,14 @@ pub const Frame = struct {
         const dest = try self.place(call.dest);
         if (call.target == null and dest.t != ty.Ty.never) return error.InvalidDivergingCall;
         if (dest.t != callee.locals[0].ty) return error.CallResultType;
+        const about = try self.known.localsOf(self.a, self.ts, self.loaded.pool, callee);
         if (resolved) |v| {
             if ((try virtual.behind(self.ts, self.table, callee.locals[1].ty, v.declared)).from != v.receiver.t) return error.InvalidVtableReceiver;
-            try self.callBody(callee, operands[1..], dest, v.receiver, false, bodies, fuel, depth);
-        } else try self.callBody(callee, operands, dest, null, variadic, bodies, fuel, depth);
+            try self.callBody(callee, about, operands[1..], dest, v.receiver, false, bodies, fuel, depth);
+        } else {
+            if (call.callee == .constant) known.* = .{ .body = .{ .body = callee, .about = about, .variadic = variadic } };
+            try self.callBody(callee, about, operands, dest, null, variadic, bodies, fuel, depth);
+        }
         return if (dest.t == ty.Ty.never) error.UnreachableExecuted else call.target.?;
     }
 
@@ -690,12 +746,12 @@ pub const Frame = struct {
             const callee = try self.bodyOf(bodies, glue.item);
             if (callee.args != 1 or callee.locals.len < 2 or callee.locals[0].ty != ty.Ty.unit) return error.InvalidDropSignature;
             try dispatch.checkReceiver(self.ts, place_to_drop.t, callee.locals[1].ty);
-            try self.callBody(callee, &.{}, null, place_to_drop, false, bodies, fuel, depth);
+            try self.callBody(callee, try self.known.localsOf(self.a, self.ts, self.loaded.pool, callee), &.{}, null, place_to_drop, false, bodies, fuel, depth);
         }
         return d.target;
     }
 
-    fn callBody(self: *Frame, callee: *const graph.Body, operands: []const graph.Operand, dest: ?Slot, receiver: ?Slot, variadic: bool, bodies: *const Bodies, fuel: *u64, depth: u8) anyerror!void {
+    fn callBody(self: *Frame, callee: *const graph.Body, about: *Locals, operands: []const graph.Operand, dest: ?Slot, receiver: ?Slot, variadic: bool, bodies: *const Bodies, fuel: *u64, depth: u8) anyerror!void {
         if (depth >= 63) return error.EvalDepthLimit;
         try self.step(1);
         if (callee.phase != .lowered) return error.NotLowered;
@@ -706,11 +762,10 @@ pub const Frame = struct {
         const resting = try self.a.alloc(Pointer, callee.locals.len);
         defer self.a.free(resting);
         @memset(resting, .{});
-        const about = try self.known.localsOf(self.a, self.ts, self.loaded.pool, callee);
         const registers = try self.a.alloc(numbers.Register, about.numbers.count);
         defer self.a.free(registers);
         @memset(registers, .{});
-        var child: Frame = .{ .a = self.a, .ts = self.ts, .body = callee, .locals = locals, .resting = resting, .registers = registers, .about = about, .mem = self.mem, .table = self.table, .loaded = self.loaded, .vtables = self.vtables, .drops = self.drops, .instances = self.instances, .intrinsics = self.intrinsics, .checks = self.checks, .functions = self.functions, .fuel = fuel, .known = self.known, .source = self.source };
+        var child: Frame = .{ .a = self.a, .ts = self.ts, .body = callee, .locals = locals, .resting = resting, .registers = registers, .about = about, .mem = self.mem, .table = self.table, .loaded = self.loaded, .vtables = self.vtables, .drops = self.drops, .instances = self.instances, .intrinsics = self.intrinsics, .checks = self.checks, .functions = self.functions, .fuel = fuel, .known = self.known, .source = self.source, .caller = self };
         defer child.elements.deinit(self.a);
         var whole = about.whole.iterator(.{});
         while (whole.next()) |i| try child.live(i);
@@ -748,6 +803,7 @@ pub const Frame = struct {
         while (true) {
             if (@backingInt(current) >= self.body.blocks.len) return error.InvalidBlock;
             const block = self.body.blocks[@backingInt(current)];
+            self.at = current;
             const statements = try range(graph.Statement, self.body.statements, block.statements);
             for (statements, self.about.numbers.steps[block.statements.start..][0..statements.len]) |*stmt, *known| switch (known.*) {
                 .compute => |*c| try numbers.run(self, c),
@@ -773,7 +829,7 @@ pub const Frame = struct {
                     break :blk check.target;
                 },
                 .unreachable_ => return error.UnreachableExecuted,
-                .call => |call| try self.invoke(call, bodies, fuel, depth),
+                .call => |call| try self.invoke(call, &self.about.calls[@backingInt(current)], bodies, fuel, depth),
                 .tail_call => return error.GapTailCall,
                 .drop => |d| try self.drop(d, bodies, fuel, depth),
                 .unwind_terminate => return error.ConstantAborted,
@@ -830,7 +886,10 @@ fn leaf(frame: *Frame, s: Slot) anyerror!ty.Term {
     var out: std.ArrayList(ty.Arg) = .empty;
     defer out.deinit(frame.a);
     switch (ts.get(ts.bare(s.t))) {
-        .prim => return number(ts, s.t, try frame.read(s)),
+        .prim => |p| if (p == .str) {
+            const len = std.math.cast(usize, s.len orelse return error.InvalidSlice) orelse return error.GapStructuralConstant;
+            for (0..len) |i| try out.append(frame.a, .of(.const_, try leaf(frame, .{ .t = .prim(.u8), .address = try frame.mem.offset(s.address, @intCast(i)) })));
+        } else return number(ts, s.t, try frame.read(s)),
         // As in rustc, an address that was made from a number is a value, and one of an object is not.
         .ptr => {
             switch (try slices.meta(ts, frame.table, s.t)) {
@@ -861,8 +920,8 @@ fn leaf(frame: *Frame, s: Slot) anyerror!ty.Term {
         },
         // Equal contents are equal values, wherever they are.
         .ref => |r| {
-            if (r.mutability == .mut or r.ty == ty.Ty.prim(.str) or ts.tag(r.ty) == .dynamic) return error.GapStructuralReference;
-            const len: ?u64 = if (ts.tag(r.ty) == .slice) @intCast(try frame.mem.read(try frame.mem.offset(s.address, 8), 8, s.by(8))) else null;
+            if (r.mutability == .mut or ts.tag(r.ty) == .dynamic) return error.GapStructuralReference;
+            const len: ?u64 = if (ts.tag(r.ty) == .slice or r.ty == ty.Ty.prim(.str)) @intCast(try frame.mem.read(try frame.mem.offset(s.address, 8), 8, s.by(8))) else null;
             try out.append(frame.a, .of(.const_, try leaf(frame, .{ .t = r.ty, .address = try frame.mem.readPointer(s.address, s.by(8)), .len = len })));
         },
         else => return error.GapStructuralConstant,

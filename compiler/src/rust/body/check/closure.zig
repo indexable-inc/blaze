@@ -303,8 +303,8 @@ pub fn infer(c: anytype, e: E, x: *const h.Closure, hint: ?T) anyerror!T {
             if (regions != 0) named = c.ts.get(c.ts.get(try fold.eraseFree(c.ts, c.table.shallow(v))).fn_ptr.sig).sig.tys;
             break :blk c.ts.items(c.ts.get(try fold.erase(c.ts, p.sig)).sig.tys);
         },
-        .infer => try expectations(c, e, c.table.shallow(v), &regions, &asked, &named),
-        .dynamic => |obj| try objectSignature(c, obj, &regions, &named),
+        .infer => try expectations(c, e, x.kind == .async_closure, c.table.shallow(v), &regions, &asked, &named),
+        .dynamic => try objectSignature(c, e, c.table.shallow(v), &regions, &named),
         .alias => return error.UnnormalizedClosureExpectation,
         else => &.{},
     } else &.{};
@@ -325,6 +325,8 @@ pub fn infer(c: anytype, e: E, x: *const h.Closure, hint: ?T) anyerror!T {
     for (x.params, 0..) |p, i| {
         const said: ?Said = if (p.ty.unwrap()) |node| try annotation(c, node, .{ .pat = p.pat }) else null;
         const v = if (said) |w| w.value else if (expected.len != 0) expected[i].term() else try c.fresh(.general);
+        // `|m: HashMap<_, _>|` leaves the holes to the bound. A failure is reported where the closure is passed.
+        if (said != null and expected.len != 0) _ = try eq(&c.table, v, expected[i].term());
         args[i] = .of(.ty, v);
         quantified[i] = if (said) |w| .of(.ty, try fold.eraseFree(c.ts, try elided.visit(try fold.open(c.ts, w.raw, try c.ts.list(around))))) else args[i];
         raw[i] = .of(.ty, if (said) |w| w.raw else v);
@@ -339,7 +341,7 @@ pub fn infer(c: anytype, e: E, x: *const h.Closure, hint: ?T) anyerror!T {
         try c.closure_results.append(c.a, node);
         const said = c.ty_nodes[@backingInt(node)];
         // `fold(0, |n, c| -> usize { n.f() })`: the bound's result is also the type of an input. A failure is reported where the closure is passed.
-        if (expected.len != 0) _ = try @import("../../types/relate.zig").eq(&c.table, said, expected[x.params.len].term());
+        if (expected.len != 0) _ = try eq(&c.table, said, expected[x.params.len].term());
         break :blk said;
     } else if (expected.len != 0) expected[x.params.len].term() else try c.fresh(.general);
     const saved_frame = c.suspension;
@@ -411,7 +413,8 @@ pub fn close(c: anytype) anyerror!void {
 }
 
 const eq = @import("../../types/relate.zig").eq;
-const Bound = struct { self: T, input: T, output: ?T, kind: ty.ClosureKind };
+/// With `is_async`, `output` is what the future gives that a call returns.
+const Bound = struct { self: T, input: T, output: ?T, kind: ty.ClosureKind, is_async: bool };
 
 // A call can instantiate a quantified environment predicate. Proving a
 // quantified obligation still requires the solver's rigid placeholders.
@@ -430,25 +433,42 @@ fn bound(c: anytype, pred: T) ?Bound {
     if (comptime !@hasDecl(@TypeOf(c.q.*), "lang")) return null;
     var output: ?T = null;
     var kind: ty.ClosureKind = .fn_once;
+    var is_async = false;
     const args = c.ts.items(switch (c.ts.get(pred)) {
         .is_trait => |g| blk: {
             if (g.regions != 0 or g.polarity != .positive) return null;
-            if (g.trait == c.q.lang(.@"fn")) kind = .fn_ else if (g.trait == c.q.lang(.fn_mut)) kind = .fn_mut else if (g.trait != c.q.lang(.fn_once)) return null;
+            switch (c.q.langOf(g.trait) orelse return null) {
+                .@"fn" => kind = .fn_,
+                .fn_mut => kind = .fn_mut,
+                .fn_once => {},
+                .async_fn => {
+                    kind = .fn_;
+                    is_async = true;
+                },
+                .async_fn_mut => {
+                    kind = .fn_mut;
+                    is_async = true;
+                },
+                .async_fn_once => is_async = true,
+                else => return null,
+            }
             break :blk g.args;
         },
         .is_projection => |g| blk: {
-            if (g.regions != 0 or g.def != c.q.lang(.fn_once_output)) return null;
+            if (g.regions != 0) return null;
+            if (g.def == c.q.lang(.async_fn_once_output)) is_async = true else if (g.def != c.q.lang(.fn_once_output)) return null;
             output = g.term.term();
             break :blk g.args;
         },
         else => return null,
     });
     if (args.len != 2) return null;
-    return .{ .self = c.table.shallow(args[0].term()), .input = c.table.shallow(args[1].term()), .output = output, .kind = kind };
+    return .{ .self = c.table.shallow(args[0].term()), .input = c.table.shallow(args[1].term()), .output = output, .kind = kind, .is_async = is_async };
 }
 
 const Result = @import("../../types/solve/root.zig").Result;
 const solve = @import("../../types/solve/root.zig");
+const bounds = @import("../../types/solve/bounds.zig");
 
 pub fn prove(c: anytype, s: anytype, pred: T) anyerror!?Result {
     if (comptime !@hasField(@TypeOf(c.*), "lambda")) return null;
@@ -463,6 +483,7 @@ pub fn prove(c: anytype, s: anytype, pred: T) anyerror!?Result {
         else => return null,
     };
     var b = try useBound(c, pred) orelse return null;
+    if (b.is_async) return null;
     const cl = try c.lambda.get(c.ts.get(b.self).closure.def);
     if (@backingInt(cl.kind) > @backingInt(b.kind)) return solve.no(pred);
     const sig = c.ts.items(c.ts.get(cl.signature.sig).sig.tys);
@@ -500,17 +521,17 @@ const Elided = struct {
                 var out = v;
                 out.region = try w.visit(v.region);
                 var object = w.ts.get(v.ty).dynamic;
-                // `&dyn P` is `&'a (dyn P + 'a)`: one lifetime, not two.
-                if (object.region == T.re_erased) object.region = out.region;
+                // `&dyn P` is `&'a (dyn P + 'a)`: one lifetime, not two. The object's binder encloses it.
+                if (object.region == T.re_erased) object.region = try fold.shift(w.ts, out.region, 1);
                 out.ty = try w.visit(try w.ts.make(.{ .dynamic = object }));
                 return w.ts.make(.{ .ref = out });
             },
             .dynamic => |v| {
                 if (!w.bind) return x;
                 var out = v;
-                out.region = try w.visit(v.region);
                 w.depth += 1;
                 defer w.depth -= 1;
+                out.region = try w.visit(v.region);
                 out.preds = try w.visit(v.preds);
                 return w.ts.make(.{ .dynamic = out });
             },
@@ -527,26 +548,80 @@ pub fn erasedRegions(ts: ty.Types, v: T) !u32 {
     return w.n;
 }
 
-// The existential projection omits Self. It supplies an expectation
-// without turning a borrowing closure into a function pointer.
-fn objectSignature(c: anytype, obj: @FieldType(ty.Kind, "dynamic"), regions: *u32, named: *ty.List) ![]const ty.Arg {
+/// What a bound says about calls, itself or through its supertraits: `trait Filter: Fn(&str) -> bool`.
+const Callable = struct {
+    list: std.ArrayList(T) = .empty,
+    next: usize = 0,
+    seen: IdMap(T, void) = .empty,
+
+    fn start(w: *Callable, c: anytype, pred: T) !void {
+        w.list.clearRetainingCapacity();
+        w.seen.clearRetainingCapacity();
+        w.next = 0;
+        try w.list.append(c.a, pred);
+    }
+    fn deinit(w: *Callable, a: std.mem.Allocator) void {
+        w.list.deinit(a);
+        w.seen.deinit(a);
+    }
+    fn callable(c: anytype, pred: T) bool {
+        return switch (c.ts.get(pred)) {
+            .is_trait => |p| switch (c.q.langOf(p.trait) orelse return false) {
+                .@"fn", .fn_mut, .fn_once, .async_fn, .async_fn_mut, .async_fn_once => true,
+                else => false,
+            },
+            .is_projection => |p| p.def == c.q.lang(.fn_once_output) or p.def == c.q.lang(.async_fn_once_output),
+            else => false,
+        };
+    }
+    fn step(w: *Callable, c: anytype) !?T {
+        while (w.next < w.list.items.len) {
+            const pred = w.list.items[w.next];
+            w.next += 1;
+            if (callable(c, pred)) return pred;
+            if (comptime !@hasDecl(@TypeOf(c.q.*), "superPredicates")) continue;
+            const k = c.ts.get(pred);
+            if (k != .is_trait or k.is_trait.polarity != .positive) continue;
+            if ((try w.seen.getOrPut(c.a, pred)).found_existing) continue;
+            if (w.seen.count() == bounds.long and try bounds.endless(c.a, c.ts, c.q, w.list.items[0..1])) return error.BoundOverflow;
+            for (try c.q.superPredicates(k.is_trait.trait)) |sup| switch (c.ts.tag(sup)) {
+                .is_trait, .is_projection => try w.list.append(c.a, try fold.eraseFree(c.ts, try bounds.implied(c.ts, k.is_trait, sup))),
+                else => {},
+            };
+        }
+        return null;
+    }
+};
+
+// The object supplies an expectation without turning a borrowing closure into a function pointer.
+fn objectSignature(c: anytype, e: E, object: T, regions: *u32, named: *ty.List) ![]const ty.Arg {
     const output = c.q.lang(.fn_once_output) orelse return &.{};
-    const erased = try c.a.alloc(ty.Arg, obj.regions);
-    @memset(erased, .of(.region, .re_erased));
-    const preds = if (obj.regions == 0) obj.preds else try fold.open(c.ts, obj.preds, try c.ts.list(erased));
-    for (c.ts.items(preds), 0..) |arg, i| {
-        const k = c.ts.get(arg.term());
-        if (k != .exists_projection or k.exists_projection.def != output) continue;
-        const p = k.exists_projection;
-        const args = c.ts.items(p.args);
-        if (args.len != 1 or c.ts.tag(args[0].term()) != .tuple or p.term.sort != .ty) return error.CallableObjectSignature;
-        const inputs = c.ts.items(c.ts.get(args[0].term()).tuple.elems);
-        const values = try c.a.alloc(ty.Arg, inputs.len + 1);
-        @memcpy(values[0..inputs.len], inputs);
-        values[inputs.len] = p.term;
-        regions.* = obj.regions;
-        if (obj.regions != 0) named.* = try bySelf(c, c.ts.items(obj.preds)[i].term());
-        return values;
+    const obj = c.ts.get(object).dynamic;
+    var walk: Callable = .{};
+    defer walk.deinit(c.a);
+    for (c.ts.items(obj.preds)) |arg| {
+        if (c.ts.tag(arg.term()) == .exists_auto) continue;
+        try walk.start(c, try bounds.existential(c, object, arg.term(), obj.regions));
+        while (try walk.step(c)) |pred| {
+            if (c.ts.tag(pred) != .is_projection) continue;
+            const p = c.ts.get(pred).is_projection;
+            if (p.def != output) continue;
+            const erased = try c.a.alloc(ty.Arg, p.regions);
+            @memset(erased, .of(.region, .re_erased));
+            const said = try c.ts.list(erased);
+            const args = c.ts.items(try fold.open(c.ts, p.args, said));
+            if (args.len != 2 or c.ts.tag(args[1].term()) != .tuple or p.term.sort != .ty) return error.CallableObjectSignature;
+            const inputs = c.ts.items(c.ts.get(args[1].term()).tuple.elems);
+            const values = try c.a.alloc(ty.Arg, inputs.len + 1);
+            @memcpy(values[0..inputs.len], inputs);
+            values[inputs.len] = .of(.ty, try fold.open(c.ts, p.term.term(), said));
+            for (values) |*v| if (c.ts.flags(v.term()).has_alias) {
+                v.* = .of(.ty, try @import("calls.zig").deferProjections(c, e, v.term()));
+            };
+            regions.* = p.regions;
+            if (p.regions != 0) named.* = try bySelf(c, pred);
+            return values;
+        }
     }
     return &.{};
 }
@@ -554,7 +629,7 @@ fn objectSignature(c: anytype, obj: @FieldType(ty.Kind, "dynamic"), regions: *u3
 /// The inputs and the result that a projection of a callable's output gives, under its binder.
 fn bySelf(c: anytype, pred: T) !ty.List {
     const args, const output = switch (c.ts.get(pred)) {
-        inline .is_projection, .exists_projection => |p| .{ c.ts.items(p.args), p.term },
+        .is_projection => |p| .{ c.ts.items(p.args), p.term },
         else => return .no_args,
     };
     const tuple = c.ts.get(c.table.shallow(args[args.len - 1].term()));
@@ -568,23 +643,31 @@ fn bySelf(c: anytype, pred: T) !ty.List {
 
 /// `kind`: what the bounds ask at most. `F: FnOnce()` makes a closure that one call uses up,
 /// whatever its body does.
-fn expectations(c: anytype, e: E, self: T, regions: *u32, kind: *?ty.ClosureKind, named: *ty.List) ![]const ty.Arg {
+fn expectations(c: anytype, e: E, is_async: bool, self: T, regions: *u32, kind: *?ty.ClosureKind, named: *ty.List) ![]const ty.Arg {
     var found: ?Bound = null;
     var asked: ?ty.ClosureKind = null;
     const calls = @import("calls.zig");
     try calls.solve(c, false);
     var it = c.waits.on(c.table.root(self) orelse return &.{});
+    var walk: Callable = .{};
+    defer walk.deinit(c.a);
     while (it.next()) |goal| {
-        const b = try useBound(c, goal.pred) orelse continue;
-        if (self != b.self or c.ts.tag(b.input) != .tuple) continue;
-        if (c.ts.tag(goal.pred) == .is_trait and (asked == null or @backingInt(b.kind) < @backingInt(asked.?))) asked = b.kind;
-        if (found != null and found.?.output != null) continue;
-        found = b;
-        named.* = if (b.output != null) try bySelf(c, goal.pred) else .no_args;
-        regions.* = @max(regions.*, switch (c.ts.get(goal.pred)) {
-            inline .is_trait, .is_projection => |p| p.regions,
-            else => unreachable,
-        });
+        try walk.start(c, goal.pred);
+        while (try walk.step(c)) |pred| {
+            var b = try useBound(c, pred) orelse continue;
+            // As in rustc, `AsyncFn` says nothing of a plain closure. `Fn() -> F` says what an async one returns, not what its body gives.
+            if (b.is_async and !is_async) continue;
+            if (b.is_async != is_async) b.output = null;
+            if (self != b.self or c.ts.tag(b.input) != .tuple) continue;
+            if (c.ts.tag(pred) == .is_trait and (asked == null or @backingInt(b.kind) < @backingInt(asked.?))) asked = b.kind;
+            if (found != null and found.?.output != null) continue;
+            found = b;
+            named.* = if (b.output != null) try bySelf(c, pred) else .no_args;
+            regions.* = @max(regions.*, switch (c.ts.get(pred)) {
+                inline .is_trait, .is_projection => |p| p.regions,
+                else => unreachable,
+            });
+        }
     }
     kind.* = asked;
     const b = found orelse return &.{};

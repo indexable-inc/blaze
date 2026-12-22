@@ -1,6 +1,7 @@
 //! Answers what a build script asks `rustc`, with the library that the driver holds. It opens no file: the question
 //! brings its sources.
 const std = @import("std");
+const general = @import("../fast/general.zig").general;
 const probe = @import("../rust/probe.zig");
 const cfg = @import("../rust/package/cfg.zig");
 const probes = @import("../rust/host/mod.zig").probes;
@@ -76,8 +77,8 @@ fn declares(context: *const anyopaque, a: A, name: S) !bool {
         defer walk.deinit();
         while (try walk.next(p.io)) |item| {
             if (item.kind != .file or !std.mem.endsWith(u8, item.path, ".rs")) continue;
-            const text = try dir.readFileAlloc(p.io, item.path, std.heap.smp_allocator, .limited(16 << 20));
-            defer std.heap.smp_allocator.free(text);
+            const text = try dir.readFileAlloc(p.io, item.path, general, .limited(16 << 20));
+            defer general.free(text);
             if (std.mem.find(u8, text, attribute) != null) return true;
         }
     }
@@ -94,7 +95,7 @@ pub fn command(a: A, io: std.Io, w: *std.Io.Writer) !u8 {
     var buffer: [4096]u8 = undefined;
     var in = std.Io.File.stdin().readerStreaming(io, &buffer);
     const lib = try a.create(Library);
-    lib.* = try .load(a, std.heap.smp_allocator, io, .{}, null);
+    lib.* = try .load(a, general, io, .{}, null);
     const prober = Prober{ .io = io, .source = try @import("../rust/session.zig").pinned(a), .context = lib, .library = Held.library };
     while (try in.interface.takeDelimiter('\n')) |line| {
         const q = try std.json.parseFromSliceLeaky(probes.Question, a, line, .{ .allocate = .alloc_always });
