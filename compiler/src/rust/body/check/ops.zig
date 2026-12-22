@@ -1,0 +1,315 @@
+//! Primitive operators constrain inference now. Legality follows numeric fallback.
+const std = @import("std");
+const ty = @import("../../types/ty.zig");
+const fold = @import("../../types/fold.zig");
+const eq = @import("../../types/relate.zig").eq;
+const h = @import("../hir.zig");
+const T = ty.Term;
+const E = h.Expr;
+
+pub fn reference(ts: ty.Types, v: T, m: ty.Mutability) !T {
+    return ts.make(.{ .ref = .{ .ty = v, .region = .re_erased, .mutability = m } });
+}
+
+fn pointer(ts: ty.Types, v: T, m: ty.Mutability) !T {
+    return ts.make(.{ .ptr = .{ .ty = v, .mutability = m } });
+}
+
+fn unsizes(c: anytype, a: T, b: T) !bool {
+    const x = c.ts.get(c.table.shallow(a));
+    const y = c.ts.get(c.table.shallow(b));
+    return x == .array and y == .slice and try eq(&c.table, x.array.elem, y.slice.elem);
+}
+
+pub fn coerce(c: anytype, e: E, from: T, to: T) anyerror!T {
+    const a = c.table.shallow(from);
+    const b = c.table.shallow(to);
+    if (a == ty.Term.never and a != b) {
+        if (c.ts.tag(b) == .infer) try c.diverging.append(c.a, b);
+        try c.adjust(e, .never_to_any, b);
+        return b;
+    }
+    const x = c.ts.get(a);
+    const y = c.ts.get(b);
+    if (x == .ref and (y == .ref or y == .ptr)) {
+        const m = if (y == .ref) y.ref.mutability else y.ptr.mutability;
+        const target = if (y == .ref) y.ref.ty else y.ptr.ty;
+        var v = a;
+        var mutable = true;
+        var count: usize = 0;
+        while (c.ts.get(v) == .ref) {
+            const r = c.ts.get(v).ref;
+            mutable = mutable and r.mutability == .mut;
+            if (!mutable and m == .mut) break;
+            v = c.table.shallow(r.ty);
+            count += 1;
+            const unsize = try unsizes(c, v, target);
+            if (!unsize and !try eq(&c.table, v, target)) continue;
+            if (count == 1 and !unsize and y == .ref and m == .not and x.ref.mutability == .not) return b;
+            var current = a;
+            for (0..count) |_| {
+                current = c.table.shallow(c.ts.get(current).ref.ty);
+                try c.adjust(e, .{ .deref = null }, current);
+            }
+            if (y == .ref) try c.adjust(e, .{ .borrow = .{ .mutability = m, .two_phase = false } }, try reference(c.ts, v, m)) else try c.adjust(e, .{ .borrow_raw = m }, try pointer(c.ts, v, m));
+            if (unsize) try c.adjust(e, .unsize, b);
+            return b;
+        }
+    }
+    if (x == .ptr and y == .ptr and (x.ptr.mutability == .mut or y.ptr.mutability == .not)) {
+        const unsize = try unsizes(c, x.ptr.ty, y.ptr.ty);
+        if (unsize or try eq(&c.table, x.ptr.ty, y.ptr.ty)) {
+            if (x.ptr.mutability != y.ptr.mutability) try c.adjust(e, .mut_to_const_ptr, try pointer(c.ts, x.ptr.ty, .not));
+            if (unsize) try c.adjust(e, .unsize, b);
+            return b;
+        }
+    }
+    if (x == .closure and y == .fn_ptr) {
+        const cl = try c.lambda.get(x.closure.def);
+        if (cl.captures.len != 0) return c.fault(e, .mismatched_types, a, b);
+        const target = c.ts.get(y.fn_ptr.sig).sig;
+        var actual = c.ts.get(cl.signature.sig).sig;
+        actual.flags.is_unsafe = target.flags.is_unsafe;
+        if (y.fn_ptr.regions != 0 or !try eq(&c.table, try c.ts.make(.{ .sig = actual }), y.fn_ptr.sig)) return c.fault(e, .mismatched_types, a, b);
+        try c.adjust(e, .{ .closure_fn = .{ .is_unsafe = target.flags.is_unsafe } }, b);
+        return b;
+    }
+    if (x == .fn_def and y == .fn_ptr) {
+        const sig = try c.q.signature(x.fn_def.def);
+        const actual = try fold.erase(c.ts, try fold.subst(c.ts, sig.sig, x.fn_def.args));
+        const reified = try c.ts.make(.{ .fn_ptr = .{ .regions = sig.regions, .sig = actual } });
+        try c.adjust(e, .reify_fn, reified);
+        return coerce(c, e, reified, b);
+    }
+    if (x == .fn_ptr and y == .fn_ptr) {
+        var sig = c.ts.get(x.fn_ptr.sig).sig;
+        if (!sig.flags.is_unsafe and c.ts.get(y.fn_ptr.sig).sig.flags.is_unsafe) {
+            sig.flags.is_unsafe = true;
+            if (try eq(&c.table, try c.ts.make(.{ .fn_ptr = .{ .regions = x.fn_ptr.regions, .sig = try c.ts.make(.{ .sig = sig }) } }), b)) {
+                try c.adjust(e, .unsafe_fn, b);
+                return b;
+            }
+        }
+    }
+    if (try eq(&c.table, a, b)) return c.table.shallow(b);
+    if (x == .ref and y == .ref and (c.ts.tag(x.ref.ty) == .adt or c.ts.tag(y.ref.ty) == .adt)) return error.TraitDerefCoercion;
+    if (x == .adt or y == .adt or c.ts.flags(a).has_alias or c.ts.flags(b).has_alias) return error.UserCoercion;
+    return c.fault(e, .mismatched_types, a, b);
+}
+
+fn comparison(op: h.Op) bool {
+    return switch (op) {
+        .eq, .ne, .lt, .le, .gt, .ge => true,
+        else => false,
+    };
+}
+
+fn place(c: anytype, e: E) !void {
+    switch (c.b.exprs[@backingInt(e)]) {
+        .local, .field, .index, .path => return,
+        .unary => |x| if (x.op == .deref) return,
+        else => {},
+    }
+    return c.fault(e, .invalid_place, .err, .err);
+}
+
+fn array(ts: ty.Types, elem: T, n: u32) !T {
+    const len = try ts.make(.{ .ct_int = .{ .ty = .usize, .w0 = n, .w1 = 0, .w2 = 0, .w3 = 0 } });
+    return ts.make(.{ .array = .{ .elem = elem, .len = len } });
+}
+
+fn autoderef(c: anytype, base: E) anyerror!T {
+    var v = try c.expr(base, null);
+    while (c.ts.get(v) == .ref) {
+        v = c.table.shallow(c.ts.get(v).ref.ty);
+        try c.adjust(base, .{ .deref = null }, v);
+    }
+    return v;
+}
+
+pub fn infer(c: anytype, e: E, expected: ?T) anyerror!T {
+    const hint = if (expected) |v| c.ts.get(c.table.shallow(v)) else null;
+    switch (c.b.exprs[@backingInt(e)]) {
+        .lit => |lit| return switch (lit) {
+            .bool => .bool,
+            .char => .prim(.char),
+            .byte => .prim(.u8),
+            .int => |x| if (x.suffix) |p| .prim(p) else try c.fresh(.int),
+            .float => |x| if (x.suffix) |p| .prim(p) else try c.fresh(.float),
+            .str => try reference(c.ts, .prim(.str), .not),
+            .byte_str => |s| blk: {
+                const n = std.math.cast(u32, c.q.text(s).len) orelse return error.ByteStringLength;
+                break :blk try reference(c.ts, try array(c.ts, .prim(.u8), n), .not);
+            },
+            .c_str => error.CStringLanguageItem,
+        },
+        .unary => |x| {
+            const v = try c.expr(x.value, null);
+            if (x.op == .deref) return switch (c.ts.get(v)) {
+                .ptr => |r| r.ty,
+                .ref => |r| r.ty,
+                .prim => c.fault(e, .not_dereferencable, v, .err),
+                else => error.OverloadedDeref,
+            };
+            if (c.ts.tag(v) == .ref) return error.OverloadedUnary;
+            return v;
+        },
+        inline .binary, .assign_op => |x, tag| {
+            const assign = tag == .assign_op;
+            if (assign) try place(c, x.lhs);
+            const logical = x.op == .and_ or x.op == .or_;
+            const left = try c.expr(x.lhs, if (logical) .bool else null);
+            if (c.ts.tag(left) != .prim and c.ts.tag(left) != .infer) return error.OverloadedBinary;
+            const right = try c.expr(x.rhs, if (logical) .bool else null);
+            if (c.ts.tag(right) != .prim and c.ts.tag(right) != .infer) return error.OverloadedBinary;
+            if (x.op != .shl and x.op != .shr and !try eq(&c.table, left, right)) return c.fault(e, .mismatched_types, right, left);
+            return if (assign) .unit else if (comparison(x.op)) .bool else left;
+        },
+        .assign => |x| {
+            try place(c, x.lhs);
+            _ = try c.expr(x.rhs, try c.expr(x.lhs, null));
+            return .unit;
+        },
+        .borrow => |x| {
+            if (x.raw) try place(c, x.value);
+            const v = try c.expr(x.value, null);
+            if (x.raw) return pointer(c.ts, v, x.mutability);
+            return reference(c.ts, v, x.mutability);
+        },
+        .tuple => |r| {
+            const xs = c.b.list(r);
+            const args = try c.a.alloc(ty.Arg, xs.len);
+            const hints: []const ty.Arg = if (hint != null and hint.? == .tuple) c.ts.items(hint.?.tuple.elems) else &.{};
+            for (xs, args, 0..) |child, *arg, i| arg.* = .of(.ty, try c.expr(child, if (hints.len == xs.len) hints[i].term() else null));
+            return c.ts.make(.{ .tuple = .{ .elems = try c.ts.list(args) } });
+        },
+        .array => |r| {
+            const elem = if (hint != null and hint.? == .array) hint.?.array.elem else try c.fresh(.general);
+            for (c.b.list(r)) |child| _ = try c.expr(child, elem);
+            return array(c.ts, elem, r.len);
+        },
+        .field => |x| {
+            const v = try autoderef(c, x.value);
+            if (c.ts.tag(v) == .adt) return @import("mod.zig").project(c, e, v, x.name);
+            if (c.ts.tag(v) != .tuple) return error.RecordField;
+
+            const text = c.q.text(x.name);
+            if (text.len > 1 and text[0] == '0') return c.fault(e, .no_field, v, .err);
+            for (text) |d| if (!std.ascii.isDigit(d)) return c.fault(e, .no_field, v, .err);
+            const field = std.fmt.parseInt(u32, text, 10) catch return c.fault(e, .no_field, v, .err);
+            const elems = c.ts.items(c.ts.get(v).tuple.elems);
+            if (field >= elems.len) return c.fault(e, .no_field, v, .err);
+            c.resolution[@backingInt(e)] = .{ .field = field };
+            return elems[field].term();
+        },
+        .index => |x| {
+            const v = try autoderef(c, x.value);
+            const elem = switch (c.ts.get(v)) {
+                .array => |arr| arr.elem,
+                .slice => |s| s.elem,
+                else => return error.OverloadedIndex,
+            };
+            _ = try c.expr(x.index, .usize);
+            return elem;
+        },
+        .use_temp => |child| return c.expr(child, expected),
+        .assign_pat => return error.DestructuringAssignment,
+        .const_block => return error.InlineConst,
+        .become_ => return error.TailCall,
+        .yield_ => return error.CoroutineYield,
+        .closure => return error.BodyExpressionDispatch,
+        .repeat => return error.ArrayRepeat,
+        .struct_ => return error.RecordConstruction,
+        .offset_of => return error.OffsetOf,
+        .format => return error.FormatArguments,
+        .asm_ => return error.InlineAssembly,
+        .err => return error.LoweringFault,
+        .local, .path, .call, .method, .cast, .block, .if_, .let_, .match, .loop, .break_, .continue_, .return_ => return error.BodyExpressionDispatch,
+    }
+}
+
+const Class = enum { signed, unsigned, float, bool, char, other };
+fn class(ts: ty.Types, v: T) Class {
+    const k = ts.get(v);
+    if (k != .prim) return .other;
+    return switch (k.prim) {
+        .i8, .i16, .i32, .i64, .i128, .isize => .signed,
+        .u8, .u16, .u32, .u64, .u128, .usize => .unsigned,
+        .f16, .f32, .f64, .f128 => .float,
+        .bool => .bool,
+        .char => .char,
+        .str, .never => .other,
+    };
+}
+fn integer(k: Class) bool {
+    return k == .signed or k == .unsigned;
+}
+fn numeric(k: Class) bool {
+    return integer(k) or k == .float;
+}
+
+fn thin(ts: ty.Types, pointee: T) bool {
+    return switch (ts.get(pointee)) {
+        .prim => |p| p != .str,
+        .ref, .ptr, .array, .fn_ptr, .fn_def => true,
+        else => false,
+    };
+}
+
+fn pointerCast(ts: ty.Types, a: T, b: T) bool {
+    const x = ts.get(a);
+    const y = ts.get(b);
+    if (y == .ptr) {
+        if (x == .ref) return (x.ref.mutability == .mut or y.ptr.mutability == .not) and x.ref.ty == y.ptr.ty;
+        if (x == .ptr and x.ptr.ty == y.ptr.ty) return true;
+        return thin(ts, y.ptr.ty) and (x == .ptr or integer(class(ts, a)) or x == .fn_ptr);
+    }
+    if (!integer(class(ts, b))) return false;
+    return x == .fn_ptr or (x == .ptr and thin(ts, x.ptr.ty));
+}
+
+pub fn validate(c: anytype) !void {
+    for (c.b.exprs, 0..) |node, i| {
+        const e: E = @fromBackingInt(@as(u32, @intCast(i)));
+        switch (node) {
+            .cast => |x| {
+                const a = c.expr_ty[@backingInt(x.value)];
+                const b = c.expr_ty[i];
+                const from = class(c.ts, a);
+                const to = class(c.ts, b);
+                if (from == .other or to == .other) {
+                    if (pointerCast(c.ts, a, b)) continue;
+                    return error.NonScalarCast;
+                }
+                if (a == b or (numeric(from) and numeric(to)) or ((from == .bool or from == .char) and integer(to)) or (a == T.prim(.u8) and to == .char)) continue;
+                if (to == .char or to == .bool) return error.RestrictedCast;
+                return c.fault(e, .invalid_cast, a, b);
+            },
+            .unary => |x| {
+                if (x.op == .deref) continue;
+                const a = c.expr_ty[@backingInt(x.value)];
+                const k = class(c.ts, a);
+                if (k == .other) return error.OverloadedUnary;
+                if (x.op == .neg and (k == .signed or k == .float)) continue;
+                if (x.op == .not and (integer(k) or k == .bool)) continue;
+                return c.fault(e, .not_iterable, a, .err);
+            },
+            inline .binary, .assign_op => |x| {
+                const a = c.expr_ty[@backingInt(x.lhs)];
+                const b = c.expr_ty[@backingInt(x.rhs)];
+                const k = class(c.ts, a);
+                const rhs = class(c.ts, b);
+                if (k == .other or rhs == .other) return error.OverloadedBinary;
+                const valid = switch (x.op) {
+                    .shl, .shr => integer(k) and integer(rhs),
+                    .and_, .or_ => k == .bool,
+                    .eq, .ne, .lt, .le, .gt, .ge => true,
+                    .bit_and, .bit_or, .bit_xor => integer(k) or k == .bool,
+                    .add, .sub, .mul, .div, .rem => numeric(k),
+                };
+                if (!valid) return c.fault(e, .invalid_operand, a, b);
+            },
+            else => {},
+        }
+    }
+}
