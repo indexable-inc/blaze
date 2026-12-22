@@ -74,16 +74,13 @@ const Flow = struct {
     output: T,
     overflow: bool,
 
-    fn run(f: Flow, h: *const hir.Body, t: *const typed_tree.Typed, children: *std.ArrayList(Body)) !flows.Result {
+    fn run(f: Flow, h: *const hir.Body, t: *const typed_tree.Typed, children: ?*std.ArrayList(Body), part: flows.Part) !flows.Result {
         const s = f.queue;
-        return flows.family(s.scratch, s.ts, s.q, &s.solve_cache, h, t, f.output, f.home.options.edition, f.overflow, children);
+        return flows.family(s.scratch, s.ts, s.q, &s.solve_cache, h, t, f.output, f.home.options.edition, f.overflow, children, part);
     }
-    fn body(f: Flow, h: *const hir.Body, t: *const typed_tree.Typed, children: *std.ArrayList(Body)) !Body {
-        const result = f.run(h, t, children) catch |err| return f.queue.refused(.flow, err);
-        if (result == .fault) {
-            f.queue.out.fault = @tagName(result.fault.code);
-            return f.queue.refused(.flow, error.FlowFault);
-        }
+    fn body(f: Flow, h: *const hir.Body, t: *const typed_tree.Typed, children: *std.ArrayList(Body), part: flows.Part) !Body {
+        const result = f.run(h, t, children, part) catch |err| return f.queue.refused(.flow, err);
+        if (result == .fault) return f.queue.flowFault(result.fault);
         if (children.items.len != 0) try f.queue.closures.add(f.queue, children.items);
         return result.body;
     }
@@ -488,6 +485,11 @@ pub const Queue = struct {
         return self.graph(try .closed(self, f.def, f.args));
     }
 
+    fn flowFault(self: *Queue, fault: flows.Fault) anyerror {
+        self.out.fault = @tagName(fault.code);
+        return self.refused(.flow, error.FlowFault);
+    }
+
     pub fn graph(self: *Queue, key: Key) anyerror!Body {
         const d = key.def;
         const args = key.args;
@@ -496,6 +498,16 @@ pub const Queue = struct {
         const prev = q.current;
         defer q.current = prev;
         q.current = d.owner();
+        const output = switch (q.kind(d)) {
+            .fn_, .assoc_fn => blk: {
+                const sig = try q.signature(d);
+                const list = self.ts.items(self.ts.get(sig.sig).sig.tys);
+                break :blk list[list.len - 1].term();
+            },
+            .const_, .assoc_const, .anon_const, .static => try q.typeOf(d),
+            else => return error.GapGraphOwner,
+        };
+        const checks = self.program != null or (q.kind(d) != .fn_ and q.kind(d) != .assoc_fn);
         const checked = if (self.checked.get(d)) |known| known orelse return self.refused(.bodies, error.BodyNeedsItself) else checked: {
             try self.checked.put(self.a, d, null);
             errdefer _ = self.checked.remove(d);
@@ -514,34 +526,31 @@ pub const Queue = struct {
                 if (f.member) self.out.member = home.symbols.get(f.name);
                 return self.refused(.bodies, if (f.code.state() == .gap) error.GapBody else error.BodyFault);
             }
+            // A borrow is proved here, where lifetimes still have names. An instance has only erased ones.
+            if (args != T.no_args and h.unrolled == 0) {
+                const generic: Flow = .{ .queue = self, .home = home, .output = try fold.erase(self.ts, output), .overflow = checks };
+                const proof = generic.run(&h, &t, null, .proof) catch |err| return self.refused(.flow, err);
+                if (proof == .fault) return self.flowFault(proof.fault);
+            }
             const done = try keep.create(Checked);
             done.* = .{ .h = h, .t = t };
             self.checked.putAssumeCapacity(d, done);
             break :checked done;
         };
         // Flow needs concrete ownership facts before it can elaborate drops.
-        const output = switch (q.kind(d)) {
-            .fn_, .assoc_fn => blk: {
-                const sig = try q.signature(d);
-                const list = self.ts.items(self.ts.get(sig.sig).sig.tys);
-                break :blk list[list.len - 1].term();
-            },
-            .const_, .assoc_const, .anon_const, .static => try q.typeOf(d),
-            else => return error.GapGraphOwner,
-        };
-        const flow: Flow = .{ .queue = self, .home = home, .output = try self.concrete(output, args), .overflow = self.program != null or (q.kind(d) != .fn_ and q.kind(d) != .assoc_fn) };
+        const flow: Flow = .{ .queue = self, .home = home, .output = try self.concrete(output, args), .overflow = checks };
         var children: std.ArrayList(Body) = .empty;
         if (checked.h.unrolled == 0) {
             var typed = if (args == T.no_args) checked.t else try self.visit(checked.t, args, 0, null);
             typed.args = args;
-            return flow.body(&checked.h, &typed, &children);
+            return flow.body(&checked.h, &typed, &children, if (args == T.no_args) .whole else .instance);
         }
         const base = (try q.generics(d)).count();
         const instance = try unrolling.arguments(self.scratch, self.ts, args, base, checked.h.unrolled);
         var typed = try self.visit(checked.t, instance, 0, null);
         typed.args = instance;
         const all = try unrolling.unroll(self, self.scratch, &checked.h, &typed, base, std.math.maxInt(u32));
-        return flow.body(&all.h, &all.t, &children) catch |err| {
+        return flow.body(&all.h, &all.t, &children, .whole) catch |err| {
             if (err != error.FlowFault) return err;
             // A fault stays when copies are added, so its first copy is a binary search.
             const fault = self.out.fault.?;
@@ -550,7 +559,7 @@ pub const Queue = struct {
             while (low < high) {
                 const most = low + (high - low) / 2;
                 const some = try unrolling.unroll(self, self.scratch, &checked.h, &typed, base, most);
-                const same = if (flow.run(&some.h, &some.t, &children)) |r| r == .fault and std.mem.eql(u8, @tagName(r.fault.code), fault) else |_| false;
+                const same = if (flow.run(&some.h, &some.t, &children, .whole)) |r| r == .fault and std.mem.eql(u8, @tagName(r.fault.code), fault) else |_| false;
                 if (same) high = most else low = most + 1;
             }
             self.out.member = home.symbols.get((try unrolling.unroll(self, self.scratch, &checked.h, &typed, base, low)).last);

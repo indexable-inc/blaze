@@ -275,9 +275,9 @@ pub const all = [_]Program{
     \\    let mut n = if unsafe { raw_eq(&x, &y) } { 1 } else { 0 };
     \\    let mut i = 0;
     \\    while i < N {
-    \\        x[i] = 9;
+    \\        unsafe { *x.as_mut_ptr().add(i) = 9; }
     \\        if unsafe { !raw_eq(&x, &y) } { n += 1; }
-    \\        x[i] = 7;
+    \\        unsafe { *x.as_mut_ptr().add(i) = 7; }
     \\        i += 1;
     \\    }
     \\    n
