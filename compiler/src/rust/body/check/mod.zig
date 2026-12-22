@@ -256,8 +256,8 @@ pub fn Context(comptime Q: type) type {
                 if (castCoerces(c.ts.get(from), c.ts.get(to))) _ = try ops.coerce(c, x.value, from, to);
             }
             for (c.nested.items) |child| {
-                child.table = c.table;
-                defer c.table = child.table;
+                c.lend(child);
+                defer c.reclaim(child);
                 errdefer if (child.failure) |f| {
                     c.failure = f;
                 };
@@ -268,6 +268,19 @@ pub fn Context(comptime Q: type) type {
         fn castCoerces(from: ty.Kind, to: ty.Kind) bool {
             return (to == .fn_ptr and (from == .fn_def or from == .closure or from == .fn_ptr)) or
                 (from == .adt and to == .adt and from.adt.def == to.adt.def);
+        }
+
+        /// An inline constant shares its parent's variables. What it owes names its own
+        /// expressions, so each body keeps its own debts.
+        fn lend(c: *C, child: *C) void {
+            const own = child.table.owed;
+            child.table = c.table;
+            child.table.owed = own;
+        }
+        fn reclaim(c: *C, child: *C) void {
+            const own = c.table.owed;
+            c.table = child.table;
+            c.table.owed = own;
         }
 
         // Inline constants have separate locals and safety scopes, but their
@@ -282,9 +295,9 @@ pub fn Context(comptime Q: type) type {
             child.const_context = .const_;
             child.scopes = .{ .now = c.scopes.now, .chosen = c.scopes.chosen };
             child.output = expected orelse try c.fresh(.general);
-            child.table = c.table;
+            c.lend(child);
             child.waits.seen = c.table.journal.items.len;
-            defer c.table = child.table;
+            defer c.reclaim(child);
             errdefer if (child.failure) |f| {
                 c.failure = f;
             };
@@ -300,8 +313,8 @@ pub fn Context(comptime Q: type) type {
         fn writeback(c: *C) anyerror!void {
             try calls.solve(c, true);
             for (c.nested.items) |child| {
-                child.table = c.table;
-                defer c.table = child.table;
+                c.lend(child);
+                defer c.reclaim(child);
                 errdefer if (child.failure) |f| {
                     c.failure = f;
                 };
