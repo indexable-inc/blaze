@@ -358,3 +358,38 @@ test "explain preserves executable bytes for every goal and selects symbols" {
         try t.expectEqual(0, log.bytes.len);
     }
 }
+
+test "explain filtered caller includes the leaf before inlining and follows joins" {
+    const t = std.testing;
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var m: ssa.Module = .{};
+    var b = try ssa.SsaBuilder.init(a, "twice", &.{.u64}, .u64);
+    b.switchToBlock(try b.createBlock());
+    const p = try b.param(0);
+    try b.ret(try b.add(p, p));
+    var leaf = try b.finish();
+    leaf.attrs.inlining = .hint;
+    _ = try m.addFunction(a, leaf);
+    var caller = try ssa.SsaBuilder.init(a, "caller", &.{.u64}, .u64);
+    caller.switchToBlock(try caller.createBlock());
+    const next = try caller.createBlock();
+    const v = try caller.call(0, .u64, &.{try caller.param(0)});
+    try caller.jump(next);
+    caller.switchToBlock(next);
+    try caller.ret(v);
+    _ = try m.addFunction(a, try caller.finish());
+    var hits: usize = 0;
+    for (std.enums.values(executable.Target)) |target| {
+        const opts: saved.Options = .{ .name = "caller", .goal = .size };
+        var log = Explanation{ .symbols = &.{ "twice", "caller" }, .filter = "caller" };
+        const plain = try build(a, t.io, null, target, &m, &hits, opts);
+        const traced = try buildExplained(a, t.io, null, target, &m, &hits, opts, &log);
+        try t.expectEqualSlices(u8, try plain.link(a, 1, "caller"), try traced.link(a, 1, "caller"));
+        const row = try std.json.parseFromSliceLeaky(std.json.Value, a, log.bytes, .{});
+        try t.expectEqual(1, row.object.get("inlines").?.array.items.len);
+        try t.expect(row.object.get("words").?.array.items.len != 0);
+        if (target == .aarch64_macos) try @import("../../ir/explain_test.zig").check(a, log.bytes, false);
+    }
+}

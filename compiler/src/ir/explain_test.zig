@@ -72,6 +72,7 @@ const Node = struct { v: V, parent: Id, bits: ?u64 = null };
 const Checker = struct {
     a: A,
     nodes: std.AutoHashMapUnmanaged(Id, Node) = .empty,
+    row: V,
 
     fn add(c: *Checker, v: V) !void {
         const entry = try c.nodes.getOrPut(c.a, id(v));
@@ -134,6 +135,41 @@ const Checker = struct {
                 try require(try c.same(v, id(y)));
             }
             try require(seen and eq(op(x), "phi"));
+        } else if (eq(kind, "cfg")) {
+            // The interpreter admits only chains. Check both destinations
+            // when an adjacent join changes the block number.
+            const stage = try number(r[1]);
+            try require(stage > 0 and stage <= items(field(c.row, "stages")).len);
+            const map = items(field(field(c.row, "roots"), "maps"))[stage - 1];
+            const blocks = items(field(map, "blocks"));
+            if (eq(op(x), "jump")) {
+                const target = try number(raw(x)[2]);
+                try require(eq(op(y), "jump") and target < blocks.len and raw(y)[2].integer == blocks[target].integer);
+            } else try require(eq(op(x), "ret") and try c.congruent(x, y));
+        } else if (eq(kind, "inline")) {
+            const sites = items(field(c.row, "inlines"));
+            const k = try number(r[1]);
+            try require(k < sites.len and eq(op(x), "call"));
+            const site = sites[k];
+            try require(raw(x)[2].integer == field(site, "callee").integer);
+            const range = items(field(site, "range"));
+            try require(range[0].integer == field(site, "result").integer and range[1].integer == range[0].integer + 1);
+            for ([_]S{ "before", "body" }) |key| {
+                const g = items(field(site, key));
+                try require(g.len == 1 and items(field(g[0], "phis")).len == 0);
+                const body = items(field(g[0], "instructions"));
+                try require(body.len == args(x).len + 1);
+                const result = body[body.len - 1];
+                const term = field(g[0], "terminator");
+                try require(eq(op(term), "ret") and args(term)[0].integer == id(result));
+                try require(eq(op(result), op(y)) and args(result).len == args(y).len);
+                for (args(result), args(y)) |param, actual| {
+                    const p = try number(param);
+                    try require(p != 0 and p < body.len and eq(op(body[p - 1]), "param"));
+                    const index = try number(raw(body[p - 1])[2]);
+                    try require(index < args(x).len and try c.same(args(x)[index].integer, actual.integer));
+                }
+            }
         } else if (eq(kind, "rule")) {
             try require(r.len == 3);
             try c.rule(x, y, r[1].string, r[2]);
@@ -160,8 +196,7 @@ const Checker = struct {
         const guard = parts.next() orelse "";
         const a = if (field(b, "A") == .null) 0 else try number(field(b, "A"));
         const d = if (field(b, "B") == .null) 0 else try number(field(b, "B"));
-        const ok = if (guard.len == 0) true else if (eq(guard, "pow2(A)")) a != 0 and a & (a - 1) == 0 else if (eq(guard, "A+1<W")) a < 63 else if (eq(guard, "A+B<W")) a < 64 and d < 64 and a + d < 64 else if (eq(guard, "A,B<W<=A+B")) a < 64 and d < 64 and a + d >= 64 else if (eq(guard, "A+B=W")) a < 64 and d < 64 and a + d == 64 else if (eq(guard, "A<B")) a < d else if (eq(guard, "A<=B")) a <= d else if (eq(guard, "A!=0")) a != 0 else false;
-        try require(ok);
+        try require(allowed(guard, a, d));
         for ([_]V{ x, y }, [_]S{ lhs, rhs }) |v, expr| {
             var rest = expr;
             try c.match(v, &rest, b, a, d);
@@ -188,35 +223,93 @@ const Checker = struct {
             try require(binding == .integer and try c.same(id(v), binding.integer));
             if (eq(name, "f")) try require(std.mem.startsWith(u8, op(v), "cmp_") or ((try c.root(id(v))).bits orelse 2) <= 1);
         } else {
-            const expected: u64 = if (eq(name, "0")) 0 else if (eq(name, "1")) 1 else if (eq(name, "A")) try number(field(b, "A")) else if (eq(name, "B")) try number(field(b, "B")) else if (eq(name, "ones")) std.math.maxInt(u64) else if (eq(name, "sign")) 1 << 63 else if (eq(name, "A+B")) a +% d else if (eq(name, "A&B")) a & d else if (eq(name, "A-1")) a -% 1 else if (eq(name, "A+1")) a +% 1 else if (eq(name, "log2A")) @ctz(a) else return error.Unsupported;
-            try require(try c.constant(id(v)) == expected);
+            try require(try c.constant(id(v)) == try literalTerm(name, b, a, d));
         }
     }
 };
 
-fn returned(g: V, roots: V) Error!Id {
-    try require(items(g).len == 1 and items(roots).len == 1);
-    const term = field(items(g)[0], "terminator");
-    const block = items(items(roots)[0]);
-    try require(block[0].integer == 0 and items(block[1]).len == 1);
-    const event = items(items(block[1])[0]);
-    try require(eq(op(term), "ret") and event[0].integer == id(term) and items(event[1]).len == 1);
-    try require(items(event[1])[0].integer == args(term)[0].integer);
-    return args(term)[0].integer;
+fn allowed(guard: S, a: u64, d: u64) bool {
+    if (guard.len == 0) return true;
+    if (eq(guard, "pow2(A)")) return a != 0 and a & (a - 1) == 0;
+    if (eq(guard, "A+1<W")) return a < 63;
+    if (eq(guard, "A<B")) return a < d;
+    if (eq(guard, "A<=B")) return a <= d;
+    if (eq(guard, "A!=0")) return a != 0;
+    if (a >= 64 or d >= 64) return false;
+    if (eq(guard, "A+B<W")) return a + d < 64;
+    if (eq(guard, "A,B<W<=A+B")) return a + d >= 64;
+    return eq(guard, "A+B=W") and a + d == 64;
 }
 
-fn run(g: V, input: u64) Error!u64 {
-    var values: [256]?u64 = @splat(null);
-    const b = items(g)[0];
-    const body = items(field(b, "instructions"));
-    if (body.len >= values.len or items(field(b, "phis")).len != 0) return error.Unsupported;
-    for (body) |v| {
-        const name = op(v);
-        const operands = args(v);
-        const a = if (operands.len == 0) 0 else values[@abs(operands[0].integer)] orelse return error.InvalidProof;
-        values[@abs(id(v))] = if (eq(name, "const_u64")) literal(v) else if (eq(name, "param")) input else if (eq(name, "copy")) a else if (operands.len == 2) try calc(name, a, values[@abs(operands[1].integer)] orelse return error.InvalidProof) else return error.Unsupported;
+fn literalTerm(name: S, b: V, a: u64, d: u64) Error!u64 {
+    if (eq(name, "0")) return 0;
+    if (eq(name, "1")) return 1;
+    if (eq(name, "A") or eq(name, "B")) return number(field(b, name));
+    if (eq(name, "ones")) return std.math.maxInt(u64);
+    if (eq(name, "sign")) return 1 << 63;
+    if (eq(name, "A+B")) return a +% d;
+    if (eq(name, "A&B")) return a & d;
+    if (eq(name, "A-1")) return a -% 1;
+    if (eq(name, "A+1")) return a +% 1;
+    if (eq(name, "log2A")) return @ctz(a);
+    return error.Unsupported;
+}
+
+fn returned(g: V, roots: V) Error!Id {
+    try require(items(g).len == items(roots).len);
+    for (items(g), items(roots), 0..) |b, block, k| {
+        const events = items(items(block)[1]);
+        try require(items(block)[0].integer == k and events.len > 0);
+        var j: usize = 0;
+        for (items(field(b, "instructions"))) |v| if (eq(op(v), "call")) {
+            try require(j < events.len and items(events[j])[0].integer == id(v));
+            j += 1;
+        };
+        try require(events.len == j + 1);
+        const term = field(b, "terminator");
+        const event = items(events[j]);
+        try require(event[0].integer == id(term) and items(event[1]).len == args(term).len);
+        if (k + 1 < items(g).len) {
+            try require(eq(op(term), "jump") and raw(term)[2].integer == k + 1);
+        } else {
+            try require(eq(op(term), "ret") and args(term).len == 1 and items(event[1])[0].integer == args(term)[0].integer);
+            return args(term)[0].integer;
+        }
     }
-    return values[@abs(args(field(b, "terminator"))[0].integer)] orelse error.InvalidProof;
+    return error.InvalidProof;
+}
+fn valueIndex(i: Id) Error!usize {
+    const n = @abs(i);
+    if (n >= 256) return error.Unsupported;
+    return @intCast(n);
+}
+fn run(g: V, input: u64, sites: []const V) Error!u64 {
+    var values: [256]?u64 = @splat(null);
+    for (items(g)) |b| {
+        if (items(field(b, "phis")).len != 0) return error.Unsupported;
+        for (items(field(b, "instructions"))) |v| {
+            const name = op(v);
+            const operands = args(v);
+            const a = if (operands.len == 0) 0 else values[try valueIndex(operands[0].integer)] orelse return error.InvalidProof;
+            const dst = &values[try valueIndex(id(v))];
+            if (eq(name, "const_u64")) {
+                dst.* = literal(v);
+            } else if (eq(name, "param")) {
+                dst.* = input;
+            } else if (eq(name, "copy")) {
+                dst.* = a;
+            } else if (eq(name, "call")) {
+                try require(sites.len == 1 and operands.len == 1 and raw(v)[2].integer == field(sites[0], "callee").integer);
+                dst.* = try run(field(sites[0], "before"), a, &.{});
+            } else if (operands.len == 2) {
+                dst.* = try calc(name, a, values[try valueIndex(operands[1].integer)] orelse return error.InvalidProof);
+            } else return error.Unsupported;
+        }
+        const term = field(b, "terminator");
+        if (eq(op(term), "ret")) return values[try valueIndex(args(term)[0].integer)] orelse error.InvalidProof;
+        if (!eq(op(term), "jump")) return error.Unsupported;
+    }
+    return error.InvalidProof;
 }
 
 // The single word argument arrives in x0. Follow register copies in the
@@ -242,7 +335,7 @@ fn home(row: V) Error!void {
 }
 
 fn verify(a: A, row: V) !void {
-    var c = Checker{ .a = a };
+    var c = Checker{ .a = a, .row = row };
     try require(field(row, "version").integer == 1);
     const x = field(row, "before");
     const y = field(row, "after");
@@ -254,11 +347,11 @@ fn verify(a: A, row: V) !void {
     const roots = field(row, "roots");
     try require(try c.same(try returned(x, field(roots, "before")), try returned(y, field(roots, "after"))));
     try home(row);
-    for ([_]u64{ 0, 1, 2, 63, 64, 1 << 63, (1 << 63) - 1, std.math.maxInt(u64) }) |n| try require(try run(x, n) == try run(y, n));
+    for ([_]u64{ 0, 1, 2, 63, 64, 1 << 63, (1 << 63) - 1, std.math.maxInt(u64) }) |n| try require(try run(x, n, items(field(row, "inlines"))) == try run(y, n, &.{}));
     var prng = std.Random.DefaultPrng.init(0x4578);
     for (0..256) |_| {
         const n = prng.random().int(u64);
-        try require(try run(x, n) == try run(y, n));
+        try require(try run(x, n, items(field(row, "inlines"))) == try run(y, n, &.{}));
     }
 }
 
@@ -291,7 +384,11 @@ pub fn check(a: A, bytes: S, mutate: bool) !void {
             try plant(a, row, slot, items(step)[2]);
         } else if (eq(r[0].string, "fold")) {
             folds += 1;
-            try plant(a, row, &items(step)[1], items(step)[0]);
+            const target = items(step)[1].integer;
+            for (items(field(row, "stages"))) |graph| for (items(graph)) |b| for (items(field(b, "instructions"))) |v| if (id(v) == target) {
+                const low = &raw(v)[0];
+                try plant(a, row, low, .{ .integer = low.integer ^ 1 });
+            };
         }
     }
     try require(rules != 0 and folds != 0);
