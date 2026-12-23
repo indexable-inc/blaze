@@ -58,7 +58,6 @@ harness-proto.workspace = true
 # Learn, the home: courses, spaced memory and the lesson walk (src/app/learn.rs).
 harness-learn.workspace = true
 harness-ghostty-config.workspace = true
-png.workspace = true
 libc.workspace = true
 
 # The Mac's shell (src/window.rs): AppKit's window, events, menus and pasteboard.
