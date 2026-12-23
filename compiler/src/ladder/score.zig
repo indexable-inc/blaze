@@ -335,6 +335,16 @@ pub const Ranks = struct {
     pub fn name(r: Ranks, a: A) !S {
         return if (r.first == 1) std.fmt.allocPrint(a, "{d}", .{r.last}) else std.fmt.allocPrint(a, "{d}-{d}", .{ r.first, r.last });
     }
+
+    pub fn packagesIn(r: Ranks, a: A, io: Io, corpus: S) ![]const names.Package {
+        var packages: std.ArrayList(names.Package) = .empty;
+        if (!try names.ranked(a, io, corpus, r.last, &packages) or packages.items.len != r.last) return error.IncompleteCorpus;
+        var seen: std.StringHashMapUnmanaged(void) = .empty;
+        for (packages.items) |pkg| {
+            if ((try seen.getOrPut(a, std.fs.path.basename(pkg.root))).found_existing) return error.DuplicateCorpusPackage;
+        }
+        return packages.items[r.first - 1 ..];
+    }
 };
 
 /// Of `packages` those that `text` names, a line each; `#` begins a comment. A name that is not there is an error.
@@ -424,9 +434,7 @@ pub fn run(a: A, io: Io, opts: Options, w: *Io.Writer) !u8 {
     for ([_]?S{ opts.since, opts.from }) |other| if (other) |from| if (!std.mem.eql(u8, &builds, &try ledger.buildsOf(io, from))) return error.OtherBuilds;
     const old = try std.fmt.allocPrint(a, "{s}.before", .{file});
     const since: ?ledger.Table = if (opts.since) |from| try ledger.load(a, io, from) else null;
-    var packages: std.ArrayList(names.Package) = .empty;
-    if (!try names.ranked(a, io, corpus, opts.ranks.last, &packages) or packages.items.len != opts.ranks.last) return error.IncompleteCorpus;
-    const in_ranks = packages.items[opts.ranks.first - 1 ..];
+    const in_ranks = try opts.ranks.packagesIn(a, io, corpus);
     const chosen = if (opts.crates) |list| try listed(a, in_ranks, try Io.Dir.cwd().readFileAlloc(io, list, a, .limited(1 << 20)), w) else in_ranks;
     const all = try a.alloc(S, chosen.len);
     for (all, chosen) |*name, pkg| name.* = std.fs.path.basename(pkg.root);
