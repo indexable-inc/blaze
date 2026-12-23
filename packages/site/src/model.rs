@@ -195,6 +195,7 @@ pub struct PageModel<A: Allocator + Copy> {
 // Only the model, ECS component and entity handles outlive their construction scopes.
 // Each owns its storage allocator. Nested rows share that allocator throughout teardown.
 impl<A: Allocator + Copy> Drop for PageModel<A> {
+    #[blaze::consumes]
     fn drop(&mut self) {
         let storage = Erased::new(self.storage);
         let alloc = storage.handle();
@@ -208,6 +209,7 @@ impl<A: Allocator + Copy> Drop for PageModel<A> {
 }
 
 impl<A: Allocator + Copy> Drop for SiteEcsHandles<A> {
+    #[blaze::consumes]
     fn drop(&mut self) {
         let storage = Erased::new(self.storage);
         replace_linear(&mut self.link_entities, Vec::new()).drop_with(storage.handle());
@@ -216,6 +218,7 @@ impl<A: Allocator + Copy> Drop for SiteEcsHandles<A> {
 }
 
 impl<A: Allocator + Copy> Drop for EcsWords<A> {
+    #[blaze::consumes]
     fn drop(&mut self) {
         replace_linear(&mut self.0, Vec::new()).drop_with_alloc_elems(Erased::new(self.1).handle());
     }

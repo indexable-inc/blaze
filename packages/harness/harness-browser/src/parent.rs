@@ -1,8 +1,6 @@
 //! The host lives only as long as its daemon: a kqueue `EVFILT_PROC` / `NOTE_EXIT` on `HARNESS_DAEMON_PID`, waited on by
 //! one named thread, which asks the UI thread to quit when it fires.
-//!
-//! A thin driver over libc's kqueue: bstd has no process watch (the gap in the report).
-use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+use blaze_sys::posix::io::{self, Filter, Kevent, KeventFlags, NoteFlags};
 
 use blaze_text::{Put, PutDisplay, Show, Writes};
 
@@ -36,18 +34,15 @@ impl Show for WatchError {
     }
 }
 
-/// All watch operations return a negative value on error. Keep the last errno on a signal storm.
-fn retry_interrupted(mut call: impl FnMut() -> i32) -> std::io::Result<i32> {
+/// Keep the last errno on a signal storm.
+fn retry_interrupted<T>(mut call: impl FnMut() -> Result<T, blaze_sys::Errno>) -> std::io::Result<T> {
     let mut remaining = 10_000;
     loop {
-        let n = call();
-        if n >= 0 {
-            return Ok(n);
-        }
-        let error = std::io::Error::last_os_error();
         remaining -= 1;
-        if error.kind() != std::io::ErrorKind::Interrupted || remaining == 0 {
-            return Err(error);
+        match call() {
+            Ok(value) => return Ok(value),
+            Err(blaze_sys::Errno::Intr) if remaining > 0 => continue,
+            Err(error) => return Err(std::io::Error::from_raw_os_error(i32::from(error.raw()))),
         }
     }
 }
@@ -61,34 +56,30 @@ pub fn watch(pid: i32, poster: Poster, alloc: Al) -> Result<(), WatchError> {
     if pid <= 0 {
         return Err(WatchError::InvalidPid { pid });
     }
-    // SAFETY: kqueue takes no arguments and returns a new descriptor on success.
-    let kq = retry_interrupted(|| unsafe { libc::kqueue() }).map_err(|error| WatchError::Kqueue { pid, error })?;
-    // SAFETY: kqueue returned a fresh nonnegative fd. Transfer sole ownership to the watch thread on spawn.
-    let kq = unsafe { OwnedFd::from_raw_fd(kq) };
-    // SAFETY: kq owns the fresh descriptor and F_SETFD takes an int flag argument.
-    retry_interrupted(|| unsafe { libc::fcntl(kq.as_raw_fd(), libc::F_SETFD, libc::FD_CLOEXEC) })
+    let kq = retry_interrupted(io::kqueue).map_err(|error| WatchError::Kqueue { pid, error })?;
+    retry_interrupted(|| io::set_close_on_exec(kq.fd(), true))
         .map_err(|error| WatchError::CloseOnExec { pid, error })?;
-    let change = libc::kevent {
-        ident: libc::uintptr_t::try_from(pid).map_err(|error| WatchError::PidWidth { pid, error })?,
-        filter: libc::EVFILT_PROC,
-        flags: libc::EV_ADD | libc::EV_ONESHOT,
-        fflags: libc::NOTE_EXIT,
+    let change = Kevent {
+        ident: usize::try_from(pid).map_err(|error| WatchError::PidWidth { pid, error })?,
+        filter: Filter::PROC,
+        flags: KeventFlags::ADD.with(KeventFlags::ONESHOT),
+        fflags: NoteFlags::EXIT,
         data: 0,
-        udata: core::ptr::null_mut(),
+        udata: 0,
     };
-    // SAFETY: one live change, no events out, no timeout. Repeating EV_ADD updates the same watch.
-    retry_interrupted(|| unsafe { libc::kevent(kq.as_raw_fd(), &change, 1, core::ptr::null_mut(), 0, core::ptr::null()) })
+    // Repeating EV_ADD updates the same watch.
+    retry_interrupted(|| io::kevent(kq.fd(), &[change], &mut [], None))
         .map_err(|error| WatchError::Register { pid, error })?;
     std::thread::Builder::new()
         .name("harness-browser.parent-watch".into())
         .spawn(move || {
             // Waits for: the daemon (pid) to exit. Ends when it does, or when kevent fails (which also quits: a host
             // that cannot tell when its daemon is gone must not outlive it). EINTR passes are bounded.
-            let mut out = libc::kevent { ident: 0, filter: 0, flags: 0, fflags: 0, data: 0, udata: core::ptr::null_mut() };
-            // SAFETY: the thread owns kq, with no changes and one exclusive event output for each wait.
-            let event = retry_interrupted(|| unsafe { libc::kevent(kq.as_raw_fd(), core::ptr::null(), 0, &mut out, 1, core::ptr::null()) });
+            let mut out = [change];
+            let event = retry_interrupted(|| io::kevent(kq.fd(), &[], &mut out, None));
+            let [out] = out;
             let why = blaze_text::text_in(alloc, |o| match event {
-                Ok(1) if out.flags & libc::EV_ERROR != 0 => {
+                Ok(1) if out.flags.contains(KeventFlags::ERROR) => {
                     let error = i32::try_from(out.data)
                         .map(std::io::Error::from_raw_os_error)
                         .unwrap_or_else(|_| std::io::ErrorKind::InvalidData.into());
@@ -103,4 +94,25 @@ pub fn watch(pid: i32, poster: Poster, alloc: Al) -> Result<(), WatchError> {
         })
         .map(drop)
         .map_err(|error| WatchError::Spawn { pid, error })
+}
+
+#[test]
+fn daemon_watch_retries_only_interruptions_and_stops_at_the_limit() {
+    let mut calls = 0;
+    let result = retry_interrupted(|| {
+        calls += 1;
+        if calls < 3 { Err(blaze_sys::Errno::Intr) } else { Ok(7) }
+    });
+    assert_eq!(result.ok(), Some(7));
+    assert_eq!(calls, 3);
+
+    for (error, limit) in [(blaze_sys::Errno::Intr, 10_000), (blaze_sys::Errno::Io, 1)] {
+        calls = 0;
+        let result = retry_interrupted::<()>(|| {
+            calls += 1;
+            Err(error)
+        });
+        assert_eq!(calls, limit);
+        assert_eq!(result.err().and_then(|e| e.raw_os_error()), Some(i32::from(error.raw())));
+    }
 }

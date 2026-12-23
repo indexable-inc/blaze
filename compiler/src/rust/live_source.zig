@@ -150,14 +150,14 @@ pub fn syntaxMessage(a: A, input: S, cli: bool) !S {
 /// The caller owns the arena. A transient result is borrowed for Debug in
 /// one statement, before its temporaries go away.
 pub fn generateWithTransient(a: A, cells: []const S, prelude: S, transient: []const bool) !Source {
-    return body(a, cells, prelude, transient, false);
+    return body(a, cells, prelude, transient, false, &.{}, null);
 }
 
 pub fn generateCli(a: A, cells: []const S, prelude: S, transient: []const bool) !Source {
-    return body(a, cells, prelude, transient, true);
+    return body(a, cells, prelude, transient, true, &.{}, null);
 }
 
-fn body(a: A, cells: []const S, prelude: S, transient: []const bool, cli: bool) !Source {
+pub fn body(a: A, cells: []const S, prelude: S, transient: []const bool, cli: bool, numbers: []const u32, probe: ?u32) !Source {
     if (cells.len == 0 or (transient.len != 0 and transient.len != cells.len)) return error.InvalidCellSyntax;
     if (cells.len > limit / @sizeOf(Source.Range) or prelude.len > limit) return error.SessionTooLarge;
     const symbols = try a.create(Symbols);
@@ -209,7 +209,7 @@ fn body(a: A, cells: []const S, prelude: S, transient: []const bool, cli: bool) 
         try out.appendSlice(a, text[0..split]);
         ranges[i] = .{ .len = @intCast(text.len), .split = split, .inserted = 0 };
         if (cell.tail != null) {
-            const name = try std.fmt.allocPrint(a, "r{d}", .{i + 1});
+            const name = try std.fmt.allocPrint(a, "r{d}", .{if (numbers.len == 0) i + 1 else numbers[i]});
             if (newest) result = name;
             const temporary = transient.len != 0 and transient[i];
             // An ordinary let can extend the lifetime of a temporary in &expr.
@@ -222,6 +222,7 @@ fn body(a: A, cells: []const S, prelude: S, transient: []const bool, cli: bool) 
         }
         try out.appendSlice(a, if (cell.semi) "\n;\n" else "\n");
     }
+    if (probe) |n| try out.print(a, "__blaze_show(__blaze_report, &r{d});\n", .{n});
     try out.appendSlice(a, if (cli) "__blaze_end(mut __blaze_complete)\n" else "__blaze_end();\n0\n");
     if (out.items.len > limit or depth > limit - out.items.len) return error.SessionTooLarge;
     try out.appendNTimes(a, '}', depth);
@@ -258,4 +259,13 @@ test "rust.live source confines input to one cell" {
     try t.expectError(error.ReservedCellName, generate(a, &.{"r#__blaze_end()"}, ""));
     const source = try generateWithTransient(a, &.{"vec![1].first()"}, "", &.{true});
     try t.expect(std.mem.find(u8, source.text, "&(vec![1].first()") != null);
+}
+
+test "rust.live result names survive gaps and undo" {
+    const t = std.testing;
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const src = try body(arena.allocator(), &.{ "41", "r2 + 1" }, "", &.{}, true, &.{ 2, 5 }, null);
+    try t.expectEqualStrings("r5", src.result.?);
+    try t.expect(std.mem.find(u8, src.text, "let r2 = ") != null);
 }

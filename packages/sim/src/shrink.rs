@@ -1,5 +1,5 @@
 //! The shrinker: from a failing tape to the simplest tape that still fails the same way
-//! (docs/plan/design/sim.md, "The design").
+//! (packages/sim/sim.md, "The design").
 //!
 //! A tape is simpler when it is shorter, and of two of one length, when its value at the first
 //! difference is smaller ([`simpler`]); trailing zeros do not count, since a calm tail gives
@@ -221,6 +221,7 @@ fn rebuild<'a>(
 }
 
 impl<A: Allocator> Drop for ShrinkerIn<A> {
+    #[blaze::consumes]
     fn drop(&mut self) {
         let alloc = handle(&self.alloc);
         replace_linear(&mut self.best, Vec::new()).drop_with(alloc);

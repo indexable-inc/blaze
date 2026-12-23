@@ -58,6 +58,7 @@ pub(super) struct RawWorkspace<'a> {
 }
 
 impl Drop for RawWorkspace<'_> {
+    #[blaze::consumes]
     fn drop(&mut self) {
         let alloc = *self.globs.allocator();
         take_option(&mut self.members).drop_with(alloc);
@@ -222,6 +223,7 @@ pub(super) struct RawPackage<'a> {
 }
 
 impl Drop for RawPackage<'_> {
+    #[blaze::consumes]
     fn drop(&mut self) {
         replace_linear(&mut self.bins, CapVec::new()).drop_with(self.alloc);
         replace_linear(&mut self.extras, CapVec::new()).drop_with(self.alloc);

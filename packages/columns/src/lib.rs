@@ -1,5 +1,4 @@
-//! Columns of rows in memory, in place of Arrow's arrays and record batches
-//! (docs/plan/third-party.md, "The profile's file"): what blaze-parquet writes and reads,
+//! Columns of rows in memory, in place of Arrow's arrays and record batches: what blaze-parquet writes and reads,
 //! and blaze-arrow-ipc sends to the explorer and the live feed's clients.
 //!
 //! A [`Column`] is one plain buffer of values ([`Values`]: numbers, text as offsets into one
@@ -40,7 +39,7 @@ use blaze_own::{AllocFailure, String, Vec};
 
 pub mod elias_fano;
 pub use elias_fano::{EliasFanoError, EliasFanoView};
-/// Lightweight encodings read in place (docs/plan/design/columns.md).
+/// Lightweight encodings read in place (packages/columns/columns.md).
 pub mod enc;
 /// SoCal-style factored multi-buffer recursive tree SoA.
 pub mod factored_tree;

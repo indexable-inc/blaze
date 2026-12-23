@@ -1,0 +1,25 @@
+# blaze's proofs that need real analysis (packages/proofs/formal-verification.md,
+# "Derivatives"): a package of its own, so `packages/proofs/` stays core Lean only and builds as fast as
+# before. It reuses `packages/proofs/`'s library by path (`Blaze.Scalar` is the `i32` of a `powi` exponent)
+# and takes Mathlib at the commit its tag `v4.35.0` names, the Mathlib built for the pinned Lean
+# (lean-toolchain here equals packages/proofs/lean-toolchain). Build: `lake exe cache get` (Mathlib's
+# prebuilt oleans; never compile Mathlib), then `lake build`.
+name = "blazeAnalysis"
+defaultTargets = ["BlazeDiff"]
+
+[[require]]
+name = "mathlib"
+git = "https://github.com/leanprover-community/mathlib4"
+rev = "56a005855ea17e0b0958f73ec801ae140b0a1679"
+
+[[require]]
+name = "blaze"
+path = ".."
+
+# blaze-diff's symbolic differentiator and simplifier, over the reals.
+# and `Rewrites.lean` are generated from crates/blaze-diff/rules.json by
+[[lean_lib]]
+name = "BlazeDiff"
+# Mathlib is on Lean's module system and `packages/proofs/` is not yet; a module cannot import a file
+# that is not one, so these files stay as they are and say so.
+allowNonModules = true

@@ -36,6 +36,12 @@ pub const Footprint = enum {
     file_time,
     inode,
     descriptor,
+    native_process,
+    child_input,
+    child_stream,
+    file_fd,
+    take_fd,
+    release_fd,
     other_metadata,
 };
 pub const Mark = enum { noalloc, nonblocking, nopanic, pure, sans_io, linear, consumes, must_handle, drop_with, reflect, module, footprint };

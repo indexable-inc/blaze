@@ -280,7 +280,7 @@ pub fn generate_c_interop_scaffold(crate_name: &str, info: &CInteropInfo) -> Str
         out.push_str(&comment_text(tool));
     }
     out.push_str("`).\n");
-    out.push_str("//! Built on blaze's pinned C/C++ toolchain (`docs/plan/design/c.md`, decisions D174/D176):\n");
+    out.push_str("//! Built on blaze's pinned C/C++ toolchain (`packages/c/c.md`, decisions D174/D176):\n");
     out.push_str("//! - No `build.rs`, no host `libclang`/`bindgen`, and no host `cc`/`cmake`/`pkg-config`.\n");
     out.push_str("//! - Declarations are cached as content-addressed records keyed by the headers read.\n");
     format_into(&mut out, format_args!("//! - {lang} source units in `[package.metadata.blaze.c]` compile per file, lazily on demand.\n"

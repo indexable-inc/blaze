@@ -1,4 +1,4 @@
-//! The syntax tree of one statement of the subset (docs/plan/design/sql.md, "The SQL
+//! The syntax tree of one statement of the subset (packages/sql/sql.md, "The SQL
 //! subset"). Names and literals are slices of the source text; lists and boxes live in the
 //! allocator the parser was handed. A tree holds no types: [`crate::infer`] adds them.
 //!

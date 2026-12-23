@@ -1,4 +1,4 @@
-//! Memory is explicit (docs/plan/design/std.md, "Memory is explicit"): what bstd hands back
+//! Memory is explicit (packages/bstd/std.md, "Memory is explicit"): what bstd hands back
 //! is made in an allocator its caller handed in.
 //!
 //! | allocator | from | lives |
@@ -75,15 +75,7 @@ pub use fast::{
 use blaze_own::{AllocFailure, Vec};
 use crate::{Plant, Stopped, io::Io};
 
-/// Byte count of the refused layout, or the saturated request when it overflowed.
-pub(crate) fn allocation_bytes<T>(error: AllocFailure) -> usize {
-    match error {
-        AllocFailure::Refused { layout, .. } => layout.size(),
-        AllocFailure::CapacityOverflow { len, additional, .. } => {
-            len.saturating_add(additional).saturating_mul(size_of::<T>())
-        }
-    }
-}
+pub(crate) use blaze_own::allocation_bytes;
 
 /// Report the actual allocation request, saturating when no layout could be formed.
 pub(crate) fn scratch_oom(error: AllocFailure, arena: &'static str) -> Stopped {
@@ -371,7 +363,7 @@ impl Mem {
     pub fn arena(&self, name: &'static str, limit: usize) -> Result<Arena, Stopped> {
         let reserve = match self.io.plant() {
             Plant::ArenaUnlimited => TASK_FRAME,
-            Plant::None | Plant::SubdirKeepsParent | Plant::OpenCreates | Plant::LexicalParent | Plant::WaitIgnoresDeadline | Plant::UntilWidens | Plant::WaitIgnoresCancel | Plant::SyncSkipped | Plant::EnvOnlyReplaces | Plant::CancelSkipsWait | Plant::CloseSkipsSync | Plant::JoinDropsFailure | Plant::OffersIgnored | Plant::OnlyWidens | Plant::KvPutUnsynced | Plant::LocalDropsChunk | Plant::HttpOnlyIgnored | Plant::BudgetCheckedAfter | Plant::KeyIgnoresLast | Plant::MemoNeverEvicts | Plant::MemoSharesPoints | Plant::NestedUnderGrandparent | Plant::PublishBeforeRename | Plant::DurableSkipsNameSync | Plant::UnsyncedRenameSyncs | Plant::FlushedBeforeFlush | Plant::StaleFlushedCloned | Plant::ParJoinsInRunOrder | Plant::FreezeLeaks | Plant::SwapFreesAtOnce | Plant::FlightComputesTwice | Plant::ChanPassesCapacity | Plant::PublishOnceOverwrites | Plant::OrderTokenTwice | Plant::TaskMigrates | Plant::AncestorsUnbounded | Plant::SharedTemporary | Plant::ReplaceOnPublish => limit,
+            Plant::None | Plant::SubdirKeepsParent | Plant::OpenCreates | Plant::LexicalParent | Plant::WaitIgnoresDeadline | Plant::UntilWidens | Plant::WaitIgnoresCancel | Plant::SyncSkipped | Plant::EnvOnlyReplaces | Plant::CancelSkipsWait | Plant::CloseSkipsSync | Plant::JoinDropsFailure | Plant::OffersIgnored | Plant::OnlyWidens | Plant::KvPutUnsynced | Plant::LocalDropsChunk | Plant::HttpOnlyIgnored | Plant::BudgetCheckedAfter | Plant::KeyIgnoresLast | Plant::MemoNeverEvicts | Plant::MemoSharesPoints | Plant::NestedUnderGrandparent | Plant::PublishBeforeRename | Plant::DurableSkipsNameSync | Plant::UnsyncedRenameSyncs | Plant::FlushedBeforeFlush | Plant::StaleFlushedCloned | Plant::ParJoinsInRunOrder | Plant::SwapFreesAtOnce | Plant::FlightComputesTwice | Plant::ChanPassesCapacity | Plant::OrderTokenTwice | Plant::TaskMigrates | Plant::AncestorsUnbounded | Plant::SharedTemporary | Plant::ReplaceOnPublish => limit,
         };
         let frame = Frame::with_reserve(reserve, Tag::Other)
             .map_err(|_| Stopped::OutOfMemory { arena: name, asked: limit })?;
@@ -528,3 +520,6 @@ fn arena_fallible_copies_share_the_frame_limit() {
     assert_eq!(&*text, "é");
     assert_eq!(&*bytes, &[1u8, 2]);
 }
+
+impl blaze_module_region::OwnedMarker for Heap {}
+impl blaze_module_region::StableBacking for Arena {}

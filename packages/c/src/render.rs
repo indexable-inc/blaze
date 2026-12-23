@@ -110,6 +110,7 @@ pub struct Rendered<'a> {
 }
 
 impl Drop for Rendered<'_> {
+    #[blaze::consumes]
     fn drop(&mut self) {
         replace_linear(&mut self.rust, String::new()).drop_with(self.alloc);
         with alloc = self.alloc {

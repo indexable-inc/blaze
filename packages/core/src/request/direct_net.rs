@@ -1,7 +1,7 @@
 //! Zero-`Effect`/`Done`-bridge direct stream networking backend seam ([`DirectNetBackend`]),
 //! deterministic in-memory loopback backend ([`InMemoryDirectNet`]), real OS TCP loopback backend
 //! ([`NativeDirectNet`]), and generational-handle handler ([`DirectNetHandler<'io, 'b, B>`])
-//! (`docs/plan/design/sans-io-machines.md`).
+//! (`packages/machine/sans-io-machines.md`).
 //!
 //! Mirrors `request/direct.rs` for stream networking:
 //! - Zero `Effect`/`Done` enum translation on both [`InMemoryDirectNet`] and [`NativeDirectNet`].
@@ -108,6 +108,7 @@ impl DropWith<Alloc<'_>> for MemConn {
 }
 
 impl Drop for InMemoryDirectNet<'_> {
+    #[blaze::consumes]
     fn drop(&mut self) {
         replace_linear(&mut self.listeners, Vec::new()).drop_with_alloc_elems(self.alloc);
         replace_linear(&mut self.conns, Vec::new()).drop_with_alloc_elems(self.alloc);
@@ -700,6 +701,7 @@ pub struct DirectNetHandler<'io, 'b, B: DirectNetBackend> {
 }
 
 impl<B: DirectNetBackend> Drop for DirectNetHandler<'_, '_, B> {
+    #[blaze::consumes]
     fn drop(&mut self) {
         replace_linear(&mut self.listener_addrs, Vec::new()).drop_with(self.alloc);
         // An early return can bypass finish_checked. The backend outlives the handler.

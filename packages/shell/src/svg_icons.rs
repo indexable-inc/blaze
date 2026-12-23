@@ -1,10 +1,10 @@
 //! Open-source IntelliJ New UI file icons (`packages/harness/harness-native-render/icons/files/`)
-//! and the two-tone macOS blue folder icon (`site/static/logos/folder.svg`), parsed directly
+//! and the two-tone macOS blue folder icon (`packages/site-web/static/logos/folder.svg`), parsed directly
 //! from SVG and rasterized on demand at native Retina resolution into an RGBA8 Metal icon atlas.
 //!
 //! Two halves: the SVG reader ([`parse_svg`], [`icon_name_for_file`]) is sans-IO logic on
 //! blaze-own with the allocator handed in and a typed [`SvgError`]; [`IconAtlas`] is the macOS
-//! driver that rasterizes with CoreGraphics (objc2 framework calls, the app's driver boundary).
+//! driver that rasterizes with CoreGraphics (native framework calls, the app's driver boundary).
 
 #[cfg(target_os = "macos")]
 use std::collections::HashMap;
@@ -1250,14 +1250,14 @@ fn rasterize_svg_art_rgba(
         return None;
     }
 
-    use objc2_core_graphics::{CGContext, CGLineCap, CGLineJoin};
+    use crate::graphics::{self as cg, CGContext};
     let width = f64::from(u32::try_from(w_px).ok()?);
     let height = f64::from(u32::try_from(h_px).ok()?);
     crate::image_atlas::with_rgba_bitmap(w_px, h_px, |ctx| {
-        CGContext::set_should_antialias(Some(ctx), true);
-        CGContext::set_allows_antialiasing(Some(ctx), true);
-        CGContext::set_line_cap(Some(ctx), CGLineCap::Round);
-        CGContext::set_line_join(Some(ctx), CGLineJoin::Round);
+        cg::CGContextSetShouldAntialias(ctx, true);
+        cg::CGContextSetAllowsAntialiasing(ctx, true);
+        cg::CGContextSetLineCap(ctx, cg::ROUND_CAP);
+        cg::CGContextSetLineJoin(ctx, cg::ROUND_JOIN);
 
         let s = (width / vw).min(height / vh);
         let ox = (width - vw * s) * 0.5 - vx * s;
@@ -1275,29 +1275,29 @@ fn rasterize_svg_art_rgba(
         };
         for layer in art.layers.iter() {
             let emit_path = |ctx: &CGContext| {
-                CGContext::begin_path(Some(ctx));
+                cg::CGContextBeginPath(ctx);
                 for seg in layer.segs.iter() {
                     match *seg {
                         Seg::Move(p) => {
                             let (x, y) = map(p);
-                            CGContext::move_to_point(Some(ctx), x, y);
+                            cg::CGContextMoveToPoint(ctx, x, y);
                         }
                         Seg::Line(p) => {
                             let (x, y) = map(p);
-                            CGContext::add_line_to_point(Some(ctx), x, y);
+                            cg::CGContextAddLineToPoint(ctx, x, y);
                         }
                         Seg::Quad(c, p) => {
                             let (cx, cy) = map(c);
                             let (x, y) = map(p);
-                            CGContext::add_quad_curve_to_point(Some(ctx), cx, cy, x, y);
+                            cg::CGContextAddQuadCurveToPoint(ctx, cx, cy, x, y);
                         }
                         Seg::Cubic(c1, c2, p) => {
                             let (x1, y1) = map(c1);
                             let (x2, y2) = map(c2);
                             let (x, y) = map(p);
-                            CGContext::add_curve_to_point(Some(ctx), x1, y1, x2, y2, x, y);
+                            cg::CGContextAddCurveToPoint(ctx, x1, y1, x2, y2, x, y);
                         }
-                        Seg::Close => CGContext::close_path(Some(ctx)),
+                        Seg::Close => cg::CGContextClosePath(ctx),
                     }
                 }
             };
@@ -1305,19 +1305,19 @@ fn rasterize_svg_art_rgba(
             if let Some(ink) = layer.fill {
                 emit_path(ctx);
                 let [r, g, b, a] = color(ink);
-                CGContext::set_rgb_fill_color(Some(ctx), r, g, b, a);
+                cg::CGContextSetRGBFillColor(ctx, r, g, b, a);
                 if layer.even_odd {
-                    CGContext::eo_fill_path(Some(ctx));
+                    cg::CGContextEOFillPath(ctx);
                 } else {
-                    CGContext::fill_path(Some(ctx));
+                    cg::CGContextFillPath(ctx);
                 }
             }
             if let Some((ink, w)) = layer.stroke {
                 emit_path(ctx);
                 let [r, g, b, a] = color(ink);
-                CGContext::set_rgb_stroke_color(Some(ctx), r, g, b, a);
-                CGContext::set_line_width(Some(ctx), (w * s).max(0.75));
-                CGContext::stroke_path(Some(ctx));
+                cg::CGContextSetRGBStrokeColor(ctx, r, g, b, a);
+                cg::CGContextSetLineWidth(ctx, (w * s).max(0.75));
+                cg::CGContextStrokePath(ctx);
             }
         }
     })

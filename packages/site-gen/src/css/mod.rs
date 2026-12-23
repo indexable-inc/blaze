@@ -1,6 +1,6 @@
 //! Typed Blaze CSS stylesheet builder (`#![no_std]`, zero hand-written `.css` files).
 //!
-//! Generates every stylesheet shipped in `site/dist/`:
+//! Generates every stylesheet shipped in `packages/site-web/dist/`:
 //! - `site.css` (fonts + design tokens + syntax roles + docs base/blocks/shell)
 //! - `blaze-home.css` (fonts + homepage & charter isometric pixel-art manual system)
 //! - `explore/explore.css` (WebGPU timeline/explorer canvas chrome)

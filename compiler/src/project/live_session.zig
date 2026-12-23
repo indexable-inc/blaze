@@ -4,6 +4,7 @@ const std = @import("std");
 const cell = @import("../rust/mono/cell.zig");
 const source = @import("../rust/live_source.zig");
 const driver = @import("live_build.zig");
+const Ask = @import("events.zig").Ask;
 const A = std.mem.Allocator;
 const S = []const u8;
 const Arena = std.heap.ArenaAllocator;
@@ -30,6 +31,8 @@ pub const Fault = struct {
     related: ?u32 = null,
     related_offset: ?u32 = null,
     message: S,
+    code: ?S = null,
+    end: ?u32 = null,
 };
 
 pub const Ready = struct {
@@ -54,6 +57,8 @@ pub const Proposal = union(enum) { ready: Ready, faults: []const Fault };
 const State = struct {
     memory: Arena,
     cells: []const S,
+    numbers: []const u32 = &.{},
+    results: []const ?u32 = &.{},
     transient: []const bool,
     record: cell.Record,
 };
@@ -67,6 +72,7 @@ pub const Session = struct {
     /// Optional repair budget and owned results for the next proposal only.
     rows: ?*@import("rows.zig").Rows = null,
     serial: u64 = 0,
+    next_number: ?u32 = null,
     current: ?State = null,
     // Match the host's retained parents. The first parent is the empty session.
     parents: [8]?State = @splat(null),
@@ -112,6 +118,14 @@ pub const Session = struct {
         return if (s.current) |state| state.cells.len else 0;
     }
 
+    pub fn number(s: *const Session, index: u32) u32 {
+        return s.current.?.numbers[index - 1];
+    }
+
+    pub fn cellSource(s: *const Session, index: u32) S {
+        return s.current.?.cells[index - 1];
+    }
+
     pub fn previous(s: *const Session, a: A) !S {
         const state = s.current orelse return "";
         return std.mem.join(a, "\n", state.cells);
@@ -127,6 +141,24 @@ pub const Session = struct {
     /// Ready metadata lives until abandoned or superseded by a commit. Faults
     /// last until the next proposal. No allocation is needed after execution.
     pub fn add(s: *Session, input: S) !Proposal {
+        return s.propose(input, null, .{});
+    }
+
+    /// Only the generated borrow follows __blaze_begin. A probe returns 3
+    /// so the host discards its fork even if describe changed interior state.
+    pub fn addSample(s: *Session, id: u32, ask: Ask) !Proposal {
+        const state = s.current orelse return error.MissingResultBinding;
+        const i = std.mem.indexOfScalar(u32, state.numbers, id) orelse return error.MissingResultBinding;
+        const slot = state.results[i] orelse return error.MissingResultBinding;
+        var buf: [16]u8 = undefined;
+        const name = try std.fmt.bufPrint(&buf, "r{d}", .{id});
+        for (state.record.bindings) |b| if (b.id > slot and std.mem.eql(u8, name, b.name)) return error.MissingResultBinding;
+        return s.propose("", id, ask);
+    }
+
+    fn propose(s: *Session, input: S, probe: ?u32, ask: Ask) !Proposal {
+        const assigned = s.next_number;
+        s.next_number = null;
         const rows = s.rows;
         s.rows = null;
         if (s.pending != null) return error.CellPending;
@@ -134,13 +166,18 @@ pub const Session = struct {
         errdefer memory.deinit();
         const a = memory.allocator();
         const old = if (s.current) |state| state.cells.len else 0;
-        const number = std.math.cast(u32, old + 1) orelse return error.SessionTooLarge;
+        const index = std.math.cast(u32, old + 1) orelse return error.SessionTooLarge;
         if (input.len > 64 << 20) return error.SessionTooLarge;
-        const cells = try a.alloc(S, number);
-        const transient = try a.alloc(bool, number);
+        const cells = try a.alloc(S, index);
+        const numbers = try a.alloc(u32, index);
+        numbers[old] = assigned orelse index;
+        const results = try a.alloc(?u32, index);
+        const transient = try a.alloc(bool, index);
         if (s.current) |state| {
             for (state.cells, cells[0..old]) |prev, *dest| dest.* = try a.dupe(u8, prev);
             @memcpy(transient[0..old], state.transient);
+            @memcpy(results[0..old], state.results);
+            @memcpy(numbers[0..old], state.numbers);
         }
         cells[old] = try a.dupe(u8, input);
         transient[old] = false;
@@ -148,13 +185,13 @@ pub const Session = struct {
         const before: cell.Record = if (s.current) |state| state.record else .{};
         const serial = try std.math.add(u64, s.serial, 1);
         const path = try std.fs.path.join(a, &.{ s.dir, try std.fmt.allocPrint(a, "cell-{d}.dylib", .{serial}) });
-        var render = false;
+        const head = if (s.cli) try cliPrelude(a, ask, probe != null) else prelude;
         while (true) {
             var scratch = Arena.init(s.backing);
             defer scratch.deinit();
             const temp = scratch.allocator();
             const src = (if (s.cli)
-                source.generateCli(temp, cells, cli_prelude, transient)
+                source.body(temp, cells, head, transient, true, numbers, probe)
             else
                 source.generateWithTransient(temp, cells, prelude, transient)) catch |err| {
                 if (err == error.OutOfMemory) return err;
@@ -167,44 +204,32 @@ pub const Session = struct {
                     "Remove the file header or inner attributes from this cell."
                 else
                     @errorName(err);
-                faults[0] = .{ .cell = number, .message = why };
+                faults[0] = .{ .cell = index, .message = why };
                 s.refused = memory;
                 return .{ .faults = faults };
             };
             var plan: cell.Cell = .{ .before = before, .fallible = s.cli };
             var product: @import("../rust/mono/mod.zig").Product = .{ .cell = &plan };
-            if (s.base == null) s.base = try driver.Base.open(s.backing, s.io);
+            if (s.base == null) s.base = try driver.Base.open(s.backing, s.io, s.cli);
             const retry_temporary = !transient[old] and src.result != null;
-            const repairs: ?driver.Repairs = if (render) null else if (rows) |dest| .{ .rows = dest, .input = input, .src = src, .retry_temporary = retry_temporary } else null;
+            const repairs: ?driver.Repairs = if (rows) |dest| .{ .rows = dest, .input = input, .src = src, .retry_temporary = retry_temporary } else null;
             const errors = try driver.build(&s.base.?.lib, temp, s.backing, s.io, src.text, &product, s.dir, path, s.cli, repairs);
             if (errors.len != 0) {
                 if (retry_temporary and errors[0].temporary) {
                     transient[old] = true;
                     continue;
                 }
-                // Some displays consume their input (for example a lazy scan).
-                // Try Show only for a fault in the generated Debug call, before
-                // executing anything. Keep the statements before the tail.
-                if (s.cli and !render and src.result != null and errors.len == 1) {
-                    const r = src.ranges[old];
-                    const end = src.starts[old] + r.inserted + r.len;
-                    if (errors[0].start) |at| {
-                        if (at >= end and at < (std.mem.findPos(u8, src.text, end, "__blaze_end(") orelse end)) {
-                            cells[old] = try std.fmt.allocPrint(a, "{s}let r{d} = ::blaze_rows::Show::show({{ {s}\n}})?;", .{ input[0..r.split], number, input[r.split..] });
-                            render = true;
-                            continue;
-                        }
-                    }
-                }
                 const faults = try a.alloc(Fault, errors.len);
                 for (errors, faults) |e, *fault| {
-                    const here = locate(src, e.start, number);
-                    const other = if (here != number) number else locate(src, e.related, number);
+                    const here = locate(src, e.start, index);
+                    const other = if (here != index) index else locate(src, e.related, index);
                     fault.* = .{
                         .message = try a.dupe(u8, e.message),
                         .cell = here,
+                        .code = if (e.code) |name| try a.dupe(u8, name) else null,
+                        .end = if (e.end) |pos| src.offset(here - 1, pos) orelse if (src.offset(here - 1, pos -| 1)) |last| last + 1 else null else null,
                         .offset = if (e.start) |pos| src.offset(here - 1, pos) else null,
-                        .related = if (other != here) other else null,
+                        .related = if (other != here or e.related != null) other else null,
                         .related_offset = if (e.related) |pos| src.offset(other - 1, pos) else null,
                     };
                 }
@@ -221,7 +246,8 @@ pub const Session = struct {
                 if (shown == null) return error.MissingResultBinding;
             };
             const type_name = if (plan.shown_type) |name| try a.dupe(u8, name) else null;
-            s.pending = .{ .memory = memory, .cells = cells, .transient = transient, .record = record };
+            results[old] = shown;
+            s.pending = .{ .memory = memory, .results = results, .cells = cells, .numbers = numbers, .transient = transient, .record = record };
             return .{ .ready = .{ .path = path, .new_slots = record.slots[before.slots.len..], .bindings = record.bindings, .shown = shown, .type_name = type_name, .size = plan.shown_size } };
         }
     }
@@ -275,24 +301,62 @@ const prelude = common("unsafe") ++ "\n" ++
 // a prefix whose remaining locals have already been dropped.
 const cli_prelude = common("unsafe(contract)") ++ "\n" ++
     \\use blaze_rows::prelude::*;
-    \\fn __blaze_show<T: std::fmt::Debug>(report: *mut __BlazeReport, value: &T) {
-    \\    use std::fmt::Write;
+    \\use blaze_session::{Ask, Describe, Sample, Step};
+    \\fn __blaze_show<T: Describe>(report: *mut __BlazeReport, value: &T) {
     \\    let out = unsafe(ptr) { &mut *report };
-    \\    if writeln!(out, "{:?}", value).is_err() { out.len = out.capacity + 1; }
+    \\    let sample = Describe::describe(value, __blaze_ask());
+    \\    if sample.report(mut *out).is_err() { out.len = out.capacity + 1; }
     \\}
     \\fn __blaze_end(mut complete: bool) -> Result<(), blaze_rows::Error> {
     \\    complete = true;
     \\    Ok(())
     \\}
     \\pub unsafe(ptr) extern "C" fn cell(slots: *const *mut u8, report: *mut __BlazeReport) -> u32 {
+    \\    use std::fmt::Write;
     \\    let mut complete = false;
-    \\    match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| __blaze_body(slots, report, &mut complete))) {
-    \\        Ok(Ok(())) => if complete { 0 } else { 1 },
-    \\        Ok(Err(e)) => { eprintln!("{:?}", e); 1 },
-    \\        Err(_) => 1,
-    \\    }
+    \\    let code = match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| __blaze_body(slots, report, &mut complete))) {
+    \\        Ok(Ok(())) => if complete { __blaze_success() } else { 1 },
+    \\        Ok(Err(e)) => {
+    \\            let out = unsafe(ptr) { &mut *report };
+    \\            if write!(out, "{:?}", e).is_err() { out.len = out.capacity + 1; }
+    \\            2
+    \\        },
+    \\        Err(payload) => {
+    \\            let out = unsafe(ptr) { &mut *report };
+    \\            out.len = 0;
+    \\            let message = if let Some(text) = payload.downcast_ref::<&str>() { *text }
+    \\                else if let Some(text) = payload.downcast_ref::<String>() { text.as_str() }
+    \\                else { "" };
+    \\            if out.write_str(message).is_err() { out.len = out.capacity + 1; }
+    \\            1
+    \\        },
+    \\    };
+    \\    let out = unsafe(ptr) { &mut *report };
+    \\    if out.len <= out.capacity && std::__blaze_effects::finish(out).is_err() { out.len = out.capacity + 1; }
+    \\    code
     \\}
 ;
+
+fn cliPrelude(a: A, ask: Ask, probe: bool) !S {
+    if (ask.path.len > 4096) return error.SessionTooLarge;
+    var buf: std.ArrayList(u8) = .empty;
+    try buf.appendSlice(a, cli_prelude);
+    try buf.print(a, "\nfn __blaze_success() -> u32 {{ {d} }}\n", .{@as(u32, if (probe) 3 else 0)});
+    try buf.appendSlice(a, "fn __blaze_ask() -> Ask { let mut path = Vec::new();\n");
+    for (ask.path) |step| switch (step) {
+        .Item => |i| try buf.print(a, "path.push(Step::Item({d}u64));\n", .{i}),
+        .Field => |name| {
+            if (name.len > 64 << 10 or buf.items.len > 64 << 20) return error.SessionTooLarge;
+            try buf.appendSlice(a, "path.push(Step::Field(\"");
+            // Path components are data, never source tokens.
+            var chars = (try std.unicode.Utf8View.init(name)).iterator();
+            while (chars.nextCodepoint()) |ch| try buf.print(a, "\\u{{{x}}}", .{ch});
+            try buf.appendSlice(a, "\".to_string()));\n");
+        },
+    };
+    try buf.print(a, "Ask {{ path, skip: {d}u64, items: {d}u32, text: {d}u32, depth: {d}u32 }} }}\n", .{ ask.skip, ask.items, ask.text, ask.depth });
+    return buf.items;
+}
 
 test "rust.live compiler history stops at the host's oldest parent" {
     const t = std.testing;
@@ -311,4 +375,24 @@ test "rust.live compiler history stops at the host's oldest parent" {
     const text = try session.previous(t.allocator);
     defer t.allocator.free(text);
     try t.expectEqualStrings("1\n1", text);
+}
+
+test "rust.live ask borrows the saved result after the cut and never injects a path" {
+    const t = std.testing;
+    var arena = Arena.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const hostile = "\"); should_not_run(); //";
+    const head = try cliPrelude(a, .{
+        .path = &.{ .{ .Field = hostile }, .{ .Item = 4 } },
+        .skip = std.math.maxInt(u64),
+    }, true);
+    try t.expect(std.mem.find(u8, head, "should_not_run") == null);
+    try t.expect(std.mem.find(u8, head, "Step::Item(4u64)") != null);
+    try t.expect(std.mem.find(u8, head, "18446744073709551615u64") != null);
+    const src = try source.body(a, &.{ "side_effect()", "" }, head, &.{}, true, &.{ 7, 8 }, 7);
+    const start = std.mem.find(u8, src.text, "__blaze_begin();") orelse return error.TestUnexpectedResult;
+    try t.expect(std.mem.find(u8, src.text[start..], "side_effect()") == null);
+    try t.expect(std.mem.find(u8, src.text[start..], "__blaze_show(__blaze_report, &r7)") != null);
+    try t.expect(src.result == null);
 }

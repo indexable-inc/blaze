@@ -115,7 +115,7 @@ fn packageTable(a: A, tables: []const Table, workspace: []const Table) !Table {
     return .{ .path = pkg.path, .fields = fields.items };
 }
 
-fn environment(a: A, p: m.Package, t: Table) ![]const m.Env {
+pub fn environment(a: A, p: m.Package, t: Table) ![]const m.Env {
     var out: std.ArrayList(m.Env) = .empty;
     try out.append(a, .{ .name = "CARGO_MANIFEST_DIR", .value = p.dir });
     try out.append(a, .{ .name = "CARGO_MANIFEST_PATH", .value = try std.fs.path.join(a, &.{ p.dir, "Cargo.toml" }) });

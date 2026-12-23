@@ -1,4 +1,4 @@
-//! The tape: the one source of a case's choices (docs/plan/design/sim.md, "The design").
+//! The tape: the one source of a case's choices (packages/sim/sim.md, "The design").
 //!
 //! A tape hands out a prefix of given values, then a tail that is calm (zeros) or the stream of
 //! a seed. Every draw goes through one private function, `Tape::draw`, which takes the value
@@ -298,6 +298,7 @@ struct State {
 }
 
 impl Drop for State {
+    #[blaze::consumes]
     fn drop(&mut self) {
         let alloc = crate::root_alloc();
         replace_linear(&mut self.prefix, CapVec::new()).drop_with(alloc);

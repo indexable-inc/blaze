@@ -39,15 +39,13 @@ harness-native-ui-inline.workspace = true
 harness-native-ui-motion-api.workspace = true
 harness-native-ui-draw-api.workspace = true
 harness-native-ui-draw.workspace = true
-bytemuck.workspace = true
 png.workspace = true
-libc.workspace = true
-# den's typesetter: HarfRust shapes, read-fonts reads, ICU4X breaks, unicode-bidi orders. Pinned exactly as den pins them.
+# den's typesetter: HarfRust shapes, read-fonts reads, ICU4X breaks, blaze-bidi orders UTF-16 runs.
 harfrust.workspace = true
 read-fonts.workspace = true
 icu_segmenter.workspace = true
 icu_properties.workspace = true
-unicode-bidi.workspace = true
+blaze-bidi = { path = "../../bidi" }
 # LaTeX math (math.rs): RaTeX, a pure-Rust port of KaTeX's parser and layout, gives a display list of positioned
 # glyphs, rules and outlines that the painter draws itself. Pinned exactly: it is 0.x and its layout moves between patch releases.
 # Only the four crates the typesetter's API is in are named; their own (ratex-lexer and a few small ones) come with them.
@@ -64,7 +62,7 @@ objc2-quartz-core.workspace = true
 objc2-core-text.workspace = true
 objc2-core-graphics.workspace = true
 objc2-core-foundation.workspace = true
-dispatch2.workspace = true
+blaze-dispatch = { path = "../../dispatch" }
 block2.workspace = true
 # The embedded browser's frames (media/browser.rs): IOSurfaces over Mach ports.
 harness-mach.workspace = true

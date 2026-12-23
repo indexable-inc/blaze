@@ -62,6 +62,7 @@ pub struct SimOs<'a> {
 }
 
 impl Drop for SimOs<'_> {
+    #[blaze::consumes]
     fn drop(&mut self) {
         replace_linear(&mut self.files, Vec::new()).drop_with_alloc_elems(self.alloc);
     }
@@ -173,6 +174,7 @@ pub struct SimPort<'s, 'o, 'a> {
 }
 
 impl Drop for SimPort<'_, '_, '_> {
+    #[blaze::consumes]
     fn drop(&mut self) {
         replace_linear(&mut self.rule_text, Vec::new()).drop_with(self.alloc);
         replace_linear(&mut self.rules, Vec::new()).drop_with(self.alloc);

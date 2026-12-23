@@ -1,4 +1,4 @@
-//! Name ordering for determinism (docs/plan.md, "Sorting and ordering"). With the `radix` feature:
+//! Name ordering for determinism. With the `radix` feature:
 //! a radix sort of each name's [`order_key`], then the bytes only within a run of one key.
 //!
 //! Names that are interned symbols carry their order key already (`intern::Symbol::cmp_order`);

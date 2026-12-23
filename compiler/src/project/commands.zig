@@ -1,4 +1,5 @@
 //! `blaze check`, `blaze build` and `blaze run` for a package or a single source file on disk.
+// TODO: Let check, build and test select named features, all features or no defaults through the same options as world.
 const std = @import("std");
 const Arena = @import("../fast/arena.zig");
 const general = @import("../fast/general.zig").general;
@@ -27,7 +28,7 @@ const ids = @import("../rust/ids.zig");
 const Def = ids.Def;
 const archives = @import("archives.zig");
 const mono = @import("../rust/mono/mod.zig");
-const native = @import("../rust/mono/native.zig");
+const native = @import("../codegen/native.zig");
 const confined = @import("confined.zig");
 const TestOutput = @import("test_image.zig").Output;
 const passed = @import("passed.zig");
@@ -334,7 +335,7 @@ fn openQueries(a: A, io: Io, shared: ?*Library, given: S, target: Target, worker
             try witness.note(try std.fs.path.join(a, &.{ root, "blaze.lock" }));
         }
         // Macros read it.
-        for (ready.plan.units) |u| if (file == null) try witness.note(try std.fs.path.join(a, &.{ u.package.dir, "Cargo.toml" }));
+        for (ready.plan.units) |u| if (file == null) for ([_]S{ "Cargo.toml", "package.bl" }) |of_package| try witness.note(try std.fs.path.join(a, &.{ u.package.dir, of_package }));
         settling = .{ .record = record, .compared = compared, .witness = witness };
     };
     var own: Own = .{};
@@ -661,7 +662,21 @@ fn done(l: *Library, w: *Io.Writer, stays: bool) void {
     if (active != null) l.leave() else if (stays) l.close();
 }
 
+const samples = @import("../ir/opt/profile.zig");
+const Optimization = struct {
+    goal: native.Goal,
+    counts: ?S = null,
+    map: ?*S = null,
+
+    fn identity(opt: Optimization, a: A, key: S) !S {
+        const data = opt.counts orelse return key;
+        return std.fmt.allocPrint(a, "samples {x} {s}", .{ std.hash.Wyhash.hash(0, data), key });
+    }
+};
+
 pub const BuildOptions = struct {
+    profile: ?S = null,
+    profile_map: ?S = null,
     goal: native.Goal = .build,
     limits: []const caps.Limit = &.{},
     caps_default: ?u16 = null,
@@ -710,6 +725,12 @@ pub const BuildOptions = struct {
                 o.target = Target.parse(args[i]) orelse return null;
                 continue;
             }
+            if (std.mem.eql(u8, arg, "--profile") or std.mem.eql(u8, arg, "--profile-map")) {
+                i += 1;
+                if (i == args.len or o.profile != null or o.profile_map != null or args[i].len == 0 or args[i][0] == '-') return null;
+                if (std.mem.eql(u8, arg, "--profile")) o.profile = args[i] else o.profile_map = args[i];
+                continue;
+            }
             const value: *?S = if (std.mem.eql(u8, arg, "--bin")) &o.bin else if (std.mem.eql(u8, arg, "--module")) &o.module else if (std.mem.eql(u8, arg, "-o")) &o.output else {
                 if (given or std.mem.startsWith(u8, arg, "-")) return null;
                 given = true;
@@ -720,6 +741,7 @@ pub const BuildOptions = struct {
             if (i == args.len or value.* != null) return null;
             value.* = args[i];
         }
+        if ((o.profile != null or o.profile_map != null) and (o.goal != .speed or o.module != null)) return null;
         return if (o.bin != null and o.module != null) null else o;
     }
 
@@ -831,6 +853,7 @@ pub const RunOptions = struct {
         }
         if (saved and (net or inherit_stdin or read.items.len != 0 or write.items.len != 0 or env.items.len != 0 or member != null)) return null;
         var opts = BuildOptions.parseArgs(rest.items, member == null) orelse return null;
+        if (opts.profile != null or opts.profile_map != null) return null;
         opts.limits = limits.items;
         opts.caps_default = caps_default;
         return .{ .build = opts, .member = member, .net = net, .read = read.items, .write = write.items, .env = env.items, .stdin = inherit_stdin, .saved = saved };
@@ -858,8 +881,7 @@ fn memberDir(a: A, io: Io, dir: S, name: S, w: *Io.Writer) !?S {
     var cache: graph.Cache = .{ .a = a, .io = io, .index_dir = "", .src_dir = "", .until = null };
     if (try graph.locateProject(a, &cache, dir)) |location| {
         errdefer if (cache.clash.len != 0) w.print("{s}\n", .{cache.clash}) catch {};
-        const members = try @import("../rust/package/discover.zig").members(a, io, location.root, &cache.clash);
-        for (members) |member| if (std.mem.eql(u8, member.name, name)) return member.dir;
+        if ((try graph.Project.open(a, &cache, location.root)).find(name)) |member| return member.dir;
         try w.print("no package named `{s}` in this project\n", .{name});
         return null;
     }
@@ -976,14 +998,20 @@ pub fn runTestsRows(io: Io, asked: TestOptions, args: []const S, w: *Io.Writer, 
 }
 
 fn runMade(a: A, io: Io, made: Made, asked: TestOptions, args: []const S, w: *Io.Writer) !u8 {
+    if (asked.why) for (made.started) |exe| try passed.explainProgram(a, io, exe, w);
     var status: u8 = 0;
     for (made.programs) |file| {
         var env = try confined.environment(a);
         _ = try confined.programPaths(a, io, &env, made.started);
         const guard = try passed.lock(a, io, file);
         defer guard.close(io);
-        const p = try passed.plan(a, io, file, args, &env, asked.rerun, if (made.alone) "." else made.dir, asked.build.goal);
-        if (asked.why) if (p) |x| for (x.record.tests) |t| if (t.outside) |why| try w.print("{s} runs every time: {s}\n", .{ t.path, why });
+        var p = try passed.plan(a, io, file, args, &env, asked.rerun, if (made.alone) "." else made.dir, asked.build.goal);
+        if (asked.why) if (p) |*x| {
+            x.why = w;
+            for (x.record.tests, x.takes) |t, takes| if (takes) {
+                if (t.outside) |why| try w.print("{s} runs every time: {s}\n", .{ t.path, why });
+            };
+        };
         if (p) |x| if (x.left != 0) {
             try w.print("{d} {s} not run in {s}: passed before, and nothing they use has changed (--rerun runs them)\n", .{ x.left, if (x.left == 1) "test" else "tests", std.fs.path.basename(file) });
             if (x.rest == 0) continue;
@@ -998,6 +1026,10 @@ fn runMade(a: A, io: Io, made: Made, asked: TestOptions, args: []const S, w: *Io
             const launch = now();
             var may: confined.May = .{ .package = if (made.alone) null else made.dir, .test_of = made.started, .told = folder, .quiet = asked.quiet, .input = if (asked.build.rows) |rows| (if (rows.count_only) null else "") else null };
             const said = if (asked.capture) |out| try runCaptured(a, io, &may, folder, file, args, out, w) else try confined.run(a, io, may, file, args);
+            if (asked.why) {
+                const why = Io.Dir.cwd().readFileAlloc(io, try std.fs.path.join(a, &.{ folder, "outside" }), a, .limited(1 << 20)) catch |err| if (err == error.FileNotFound) "" else return err;
+                try w.writeAll(why);
+            }
             if (timing()) std.debug.print("us confined program {d}\n", .{(now() - launch) / 1000});
             if (said == 86) if (try retries.retry(a, io, file, p, folder)) |name| {
                 try w.print("{s} will run every time because the fixed scheduler could not safely switch threads. Retrying with the system scheduler.\n", .{name});
@@ -1068,6 +1100,7 @@ pub const TestOptions = struct {
             flag.* = true;
         }
         o.build = BuildOptions.parse(rest.items) orelse return null;
+        if (o.build.profile != null or o.build.profile_map != null) return null;
         return o;
     }
 };
@@ -1103,11 +1136,20 @@ fn store(o: BuildOptions) !S {
 /// `home` holds the machine code of earlier builds. Without `lib`, for this machine, it loads the library.
 pub fn make(a: A, io: Io, home: S, lib: ?*Library, o: BuildOptions, workers: *pool.WorkPool, w: *Io.Writer) !Made {
     const target = o.target orelse Target.host orelse return error.GapNativeTarget;
-    var built: Built = .{ .what = try o.identity(a, target) };
+    var map: S = "";
+    var optimization = Optimization{ .goal = o.goal, .map = if (o.profile_map != null) &map else null };
+    if (o.profile != null or o.profile_map != null) {
+        if (o.goal != .speed or o.module != null or o.tests or (o.profile != null and o.profile_map != null)) return error.InvalidProfileOptions;
+        if (o.profile) |file| optimization.counts = Io.Dir.cwd().readFileAlloc(io, file, a, .limited(samples.max_bytes)) catch |err| {
+            try notDone(a, w, "read", file, err);
+            return .{ .status = 2 };
+        };
+    }
+    var built: Built = .{ .what = try optimization.identity(a, try o.identity(a, target)) };
     // The library of a caller has no record of what it used, and `-o` is a place from the current directory.
     // A reused executable has no per-instance capability evidence.
     const audit_caps = o.limits.len != 0 or o.caps_default != null;
-    const from: From = if (lib == null and o.output == null and !audit_caps) .{ .built = &built } else .verdicts;
+    const from: From = if (lib == null and o.output == null and o.profile_map == null and !audit_caps) .{ .built = &built } else .verdicts;
     const l = load(a, io, lib, o.dir, target, workers, w, .{ .rows = o.rows, .from = from, .depth = .graph, .single_package = o.single_package, .tests = o.tests, .stored_macros = o.stored_macros, .until = o.until }) catch |err| {
         if (err == error.Unchanged) return .{ .status = 0, .dir = built.dir, .alone = built.alone, .programs = built.programs.made, .started = built.programs.started, .modules = built.programs.modules };
         if (o.rows) |result| try result.add(.{ .file = o.dir, .code = "incomplete", .message = @errorName(err) });
@@ -1148,6 +1190,10 @@ pub fn make(a: A, io: Io, home: S, lib: ?*Library, o: BuildOptions, workers: *po
         if (asked == 0) return .{ .status = 2, .plan = l.package.plan, .library = l.library };
         entries = &.{};
     }
+    if ((o.profile != null or o.profile_map != null) and (asked != 1 or entries.len != 0)) {
+        try w.writeAll("A profile describes one program. Select it with --bin NAME.\n");
+        return .{ .status = 1, .library = l.library };
+    }
     if (o.output != null and asked + entries.len != 1) {
         try w.writeAll("-o names one file, but the package has several: add --bin NAME or --module NAME\n");
         return .{ .status = 1, .library = l.library };
@@ -1171,7 +1217,7 @@ pub fn make(a: A, io: Io, home: S, lib: ?*Library, o: BuildOptions, workers: *po
             break :blk try placeFor(a, io, l.dir, try @import("../rust/package/units.zig").program(a, l.dir, place, target.triple()));
         };
         var dest: TestOutput = .{ .file = out, .name = name, .goal = o.goal };
-        const p = try checkedProgram(a, io, home, target, l.db, l.package.plan.built[i].?, workers, w, &stopped, &shelf, policy, o.goal, null, if (o.tests and at < asked and o.output == null) &dest else null) orelse {
+        const p = try checkedProgram(a, io, home, target, l.db, l.package.plan.built[i].?, workers, w, &stopped, &shelf, policy, at >= asked, optimization, null, if (o.tests and at < asked and o.output == null) &dest else null) orelse {
             status = 2;
             continue;
         };
@@ -1180,8 +1226,26 @@ pub fn make(a: A, io: Io, home: S, lib: ?*Library, o: BuildOptions, workers: *po
         times.native += p.native_ns;
         if (timing()) std.debug.print("us native {d}\n", .{p.native_ns / 1000});
         const start = now();
-        if (p.image) |*image| try dest.write(a, io, image, p.product.entry);
-        if (at < asked and o.tests) try passed.note(a, io, out, p.tests);
+        if (p.image) |*image| {
+            if (o.profile_map) |file| {
+                // Use the bytes just installed. Another build may replace the file.
+                const bytes = try image.install(a, io, out, p.product.entry, name);
+                defer a.free(bytes);
+                if (image.* == .aarch64_macos) {
+                    const layout = try @import("../codegen/macho.zig").debugLayout(bytes);
+                    // Do not charge samples from private specializations to the final source function.
+                    const offsets = image.aarch64_macos.fn_byte_offsets.items;
+                    const owners = p.product.module.functions.items.len;
+                    const end = if (owners < offsets.len) offsets[owners] else layout.text_size;
+                    map = try samples.machMap(a, map, layout.uuid, layout.text_offset, end, offsets[0..owners]);
+                }
+                writeProfileMap(io, file, map) catch |err| {
+                    try notDone(a, w, "write", file, err);
+                    return .{ .status = 2, .library = l.library };
+                };
+            } else try dest.write(a, io, image, p.product.entry);
+        }
+        if (o.tests) try passed.note(a, io, out, p.tests);
         times.write += now() - start;
         try (if (at < asked) &made else &started).append(a, out);
     }
@@ -1189,7 +1253,7 @@ pub fn make(a: A, io: Io, home: S, lib: ?*Library, o: BuildOptions, workers: *po
     for (entries) |d| {
         const root = l.db.crates[d.crate];
         const name = try std.fmt.allocPrint(a, "{s}.{s}", .{ root.options.name, root.text(root.row(d).name) });
-        const p = try checkedProgram(a, io, home, target, l.db, root, workers, w, &stopped, &shelf, null, o.goal, d, null) orelse {
+        const p = try checkedProgram(a, io, home, target, l.db, root, workers, w, &stopped, &shelf, null, false, .{ .goal = o.goal }, d, null) orelse {
             status = 2;
             continue;
         };
@@ -1204,6 +1268,10 @@ pub fn make(a: A, io: Io, home: S, lib: ?*Library, o: BuildOptions, workers: *po
     // Nobody notes the archives and the system's libraries that a script asked for.
     if (status == 0 and !linked) if (l.settling) |s| s.record.keep(a, l.library.?.uses, s.witness, &.{}, .{ .made = made.items, .started = started.items, .modules = modules.items }) catch |err| try w.print("the next build makes all of this again, because its record is not written: {t}\n", .{err});
     return .{ .status = status, .stopped = stopped.items, .dir = l.dir, .alone = l.alone, .programs = made.items, .started = started.items, .modules = modules.items, .plan = l.package.plan, .times = times, .library = l.library };
+}
+
+fn writeProfileMap(io: Io, file: S, map: S) !void {
+    try Io.Dir.cwd().writeFile(io, .{ .sub_path = file, .data = map, .flags = .{ .exclusive = true } });
 }
 
 /// What a build read or looked for, one file on each line: its size, inode, and times of change in nanoseconds, or `-`
@@ -1295,10 +1363,10 @@ pub const Program = struct { tests: []const mono.footprint.Test = &.{}, image: ?
 /// Machine code of everything that `main` reaches, or null after naming each function that has none, also in `stopped`.
 /// The commands and the ladder's run rung both end here.
 pub fn program(a: A, io: Io, home: S, target: Target, db: *session.Database, root: *const names.Crate, workers: ?*pool.WorkPool, w: *Io.Writer, stopped: ?*std.ArrayList(report.Where), shelf: ?*instances.Shelf) !?Program {
-    return checkedProgram(a, io, home, target, db, root, workers, w, stopped, shelf, null, .build, null, null);
+    return checkedProgram(a, io, home, target, db, root, workers, w, stopped, shelf, null, false, .{ .goal = .build }, null, null);
 }
 
-fn checkedProgram(a: A, io: Io, home: S, target: Target, db: *session.Database, root: *const names.Crate, workers: ?*pool.WorkPool, w: *Io.Writer, stopped: ?*std.ArrayList(report.Where), shelf: ?*instances.Shelf, policy: ?caps.Policy, goal: native.Goal, entry: ?Def, dest: ?*TestOutput) !?Program {
+fn checkedProgram(a: A, io: Io, home: S, target: Target, db: *session.Database, root: *const names.Crate, workers: ?*pool.WorkPool, w: *Io.Writer, stopped: ?*std.ArrayList(report.Where), shelf: ?*instances.Shelf, policy: ?caps.Policy, child: bool, optimization: Optimization, entry: ?Def, dest: ?*TestOutput) !?Program {
     const lacks = try names.without(a, &.{root});
     if (lacks.len != 0) {
         try w.print("not built: `{s}`: `{s}` links {s}, which is not on this machine\n", .{ root.options.name, lacks[0].crate, lacks[0].library });
@@ -1307,7 +1375,7 @@ fn checkedProgram(a: A, io: Io, home: S, target: Target, db: *session.Database, 
     const start = now();
     var absent: ?archives.Missing = null;
     const linked = try archives.find(a, io, root, target.convention(), &absent);
-    var product: mono.Product = .{ .target = target.convention(), .archives = linked.archives, .audit_caps = policy != null, .loads = if (entry) |d| .{ .entry = d } else null };
+    var product: mono.Product = .{ .target = target.convention(), .archives = linked.archives, .test_child = child, .audit_caps = policy != null, .loads = if (entry) |d| .{ .entry = d } else null };
     if (absent) |x| {
         if (x.static) {
             try w.print("not built: `{s}`: the build script of `{s}` asks for lib{s}.a, which is in none of the directories that it names\n", .{ root.options.name, x.crate, x.library });
@@ -1347,9 +1415,10 @@ fn checkedProgram(a: A, io: Io, home: S, target: Target, db: *session.Database, 
     }
     var q = db.worker(a, 0);
     const footprint = now();
-    const tests: []const mono.footprint.Test = if (root.harness == ids.Def.none) &.{} else try mono.footprint.of(a, &q, root, &product.module, product.owners, product.spans, product.threads, product.begins);
+    const tests: []const mono.footprint.Test = if (!child and root.harness == ids.Def.none) &.{} else try mono.footprint.of(a, &q, root, &product.module, product.owners, product.spans, product.threads, product.begins);
     const lowered = now();
     if (timing()) std.debug.print("us prepare {d} mono {d} save and verify {d} test footprints {d}\n", .{ (prepared - start) / 1000, (lowered_code - prepared) / 1000, (footprint - lowered_code) / 1000, (lowered - footprint) / 1000 });
+    const goal = optimization.goal;
     const symbols: []const S = if (goal == .size) &.{} else try @import("../rust/mono/symbols.zig").of(a, &q, product.owners, product.module.functions.items.len);
     if (target == .aarch64_macos) for (linked.crates) |c| try @import("../rust/mono/linked.zig").named(a, &q, @backingInt(c.options.id), target.convention(), linked.libraries);
     const external = linked.archives.len != 0 or linked.libraries.count() != 0;
@@ -1360,10 +1429,17 @@ fn checkedProgram(a: A, io: Io, home: S, target: Target, db: *session.Database, 
         }
     };
     var hits: usize = 0;
-    var image = try native.build(a, io, home, target, &product.module, &hits, .{ .goal = goal, .name = if (dest) |d| d.file else root.options.name });
+    const measured: samples.Program = .{ .module = &product.module, .target = target.triple(), .symbols = symbols };
+    if (optimization.map) |out| out.* = try measured.template(a);
+    const input = if (optimization.counts) |counts| measured.apply(a, counts) catch |err| {
+        if (err == error.OutOfMemory) return err;
+        try w.print("Cannot use profile ({t}). Rebuild with --opt speed --profile-map NEW_FILE and fill in fresh sample counts.\n", .{err});
+        return null;
+    } else product.module;
+    var image = try native.build(a, io, home, target, &input, &hits, .{ .goal = goal, .name = if (dest) |d| d.file else root.options.name });
     if (timing()) std.debug.print("native hits {d}/{d}\n", .{ hits, product.module.functions.items.len });
     switch (image) {
-        inline else => |*machine| machine.names = symbols,
+        inline else => |*machine| machine.names = try @import("../rust/mono/symbols.zig").expanded(a, symbols, machine.fn_byte_offsets.items.len),
     }
     if (image == .aarch64_macos) {
         const machine = &image.aarch64_macos;
@@ -1437,6 +1513,24 @@ test "rust.check build options name one directory, one program and one output" {
     try t.expectEqual(.aarch64_linux, BuildOptions.parse(&.{ "--target", "aarch64-unknown-linux-gnu" }).?.target.?);
     try t.expectEqualStrings("step", BuildOptions.parse(&.{ "app", "--module", "step" }).?.module.?);
     for ([_][]const S{ &.{ "--bin", "x", "--module", "y" }, &.{ "a", "b" }, &.{"--bin"}, &.{"--release"}, &.{ "--target", "wasm32-wasip1" }, &.{ "-o", "x", "-o", "y" } }) |bad| try t.expect(BuildOptions.parse(bad) == null);
+}
+
+test "native samples belong to a single speed build and key the whole executable" {
+    const t = std.testing;
+    var mem = std.heap.ArenaAllocator.init(t.allocator);
+    defer mem.deinit();
+    const a = mem.allocator();
+    const args = &.{ "--opt", "speed", "--profile", "counts" };
+    try t.expectEqualStrings("counts", BuildOptions.parse(args).?.profile.?);
+    try t.expectEqualStrings("map", BuildOptions.parse(&.{ "--profile-map", "map", "--opt", "speed" }).?.profile_map.?);
+    try t.expectEqual(null, try TestOptions.parse(a, args));
+    try t.expectEqual(null, try RunOptions.parse(a, args));
+    try t.expectEqual(null, BuildOptions.parse(&.{ "--opt", "size", "--profile", "f" }));
+    try t.expectEqual(null, BuildOptions.parse(&.{ "--opt", "speed", "--profile", "f", "--profile-map", "g" }));
+    var opt: Optimization = .{ .goal = .speed, .counts = "first" };
+    const key = try opt.identity(a, "program");
+    opt.counts = "second";
+    try t.expect(!std.mem.eql(u8, key, try opt.identity(a, "program")));
 }
 
 test "native optimization goals select distinct executable records across build, run and test" {
@@ -2031,6 +2125,21 @@ test "rust.check a program that uses std runs" {
     }
 }
 
+test "project.world a crate that does no input or output can be tested" {
+    const t = std.testing;
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    var trial: Trial = undefined;
+    try trial.open(arena.allocator());
+    defer trial.close();
+    var out = Io.Writer.Allocating.init(arena.allocator());
+    errdefer std.debug.print("{s}", .{out.written()});
+    const head = "#![feature(register_tool, custom_inner_attributes)] #![register_tool(blaze)] #![blaze::sans_io] ";
+    const made = try trial.build(head ++ "pub fn twice(n: u32) -> u32 { n.wrapping_mul(2) } #[test] fn doubles() { assert!(twice(2) == 4); }", &out.writer);
+    try t.expectEqual(1, made.programs.len);
+    try t.expectEqual(0, try runMade(arena.allocator(), t.io, made, .{ .quiet = true }, &.{}, &out.writer));
+}
+
 /// A package whose tests are built and run here, with the library open for all its builds.
 const Trial = struct {
     a: A,
@@ -2071,8 +2180,13 @@ const Trial = struct {
         try std.testing.expectEqual(0, made.status);
         return made;
     }
+    fn selection(t: *Trial, made: Made) !passed.Plan {
+        var env = try confined.environment(t.a);
+        _ = try confined.programPaths(t.a, std.testing.io, &env, made.started);
+        return (try passed.plan(t.a, std.testing.io, made.programs[0], &.{}, &env, false, made.dir, .build)) orelse error.SkipZigTest;
+    }
     fn outcomes(t: *Trial, made: Made, prefix: S, count: usize) !S {
-        const p = (try passed.plan(t.a, std.testing.io, made.programs[0], &.{}, &try confined.environment(t.a), false, made.dir, .build)).?;
+        const p = try t.selection(made);
         var orders: std.ArrayList(S) = .empty;
         for (p.record.passed) |pass| for (pass.inputs) |q| {
             if (std.mem.startsWith(u8, q.given, prefix)) try orders.append(t.a, q.given);
@@ -2127,7 +2241,7 @@ const Trial = struct {
     }
     /// The tests that would run are `names`, in any order.
     fn runs(t: *Trial, made: Made, wants: []const S) !void {
-        const p = (try passed.plan(t.a, std.testing.io, made.programs[0], &.{}, &try confined.environment(t.a), false, made.dir, .build)) orelse return error.SkipZigTest;
+        const p = try t.selection(made);
         var ran: std.ArrayList(S) = .empty;
         for (p.record.tests, p.leave) |x, leave| if (!leave) try ran.append(t.a, x.path);
         var wanted: std.ArrayList(S) = .empty;
@@ -2226,6 +2340,223 @@ test "rust.check tests run again only when something they can reach changed, and
         // Even "ok" is incomplete without its record of inputs.
         try trial.runs(made, &.{ always, "t_add t_dyn t_word" });
         try t.expectEqual(0, try runMade(a, t.io, made, .{ .quiet = true }, &.{}, &out.writer));
+    }
+}
+
+test "rust.check tests run again when a package program or its input changes" {
+    if (comptime Target.host == null) return error.SkipZigTest;
+    const t = std.testing;
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var trial: Trial = undefined;
+    try trial.open(a);
+    defer trial.close();
+    const dir = trial.tmp.dir;
+    try dir.createDirPath(t.io, "app/tests");
+    try dir.writeFile(t.io, .{ .sub_path = "app/Cargo.toml", .data =
+        \\[package]
+        \\name='app'
+        \\version='1.0.0'
+        \\edition='2024'
+        \\[[bin]]
+        \\name='app'
+        \\path='src/main.rs'
+        \\test=false
+    });
+    try dir.writeFile(t.io, .{ .sub_path = "app/input", .data = "one" });
+    const binary_text =
+        \\use std::{env, fs, thread, sync::Mutex, time::{SystemTime, UNIX_EPOCH}};
+        \\#[cfg(target_os = "macos")]
+        \\fn contents() -> String {
+        \\    use std::os::fd::AsRawFd;
+        \\    unsafe extern "C" {
+        \\        fn mmap(addr: *mut u8, len: usize, prot: i32, flags: i32, fd: i32, off: i64) -> *mut u8;
+        \\        fn munmap(addr: *mut u8, len: usize) -> i32;
+        \\        fn sysconf(query: i32) -> i64;
+        \\    }
+        \\    let f = fs::File::open("input").unwrap();
+        \\    // Both fixture versions have three bytes. Copy before unmapping.
+        \\    unsafe {
+        \\        assert!(sysconf(29) > 0);
+        \\        let p = mmap(std::ptr::null_mut(), 3, 1, 2, f.as_raw_fd(), 0);
+        \\        assert_ne!(p as isize, -1);
+        \\        let bytes = std::slice::from_raw_parts(p, 3).to_vec();
+        \\        assert_eq!(munmap(p, 3), 0);
+        \\        String::from_utf8(bytes).unwrap()
+        \\    }
+        \\}
+        \\#[cfg(not(target_os = "macos"))]
+        \\fn contents() -> String { fs::read_to_string("input").unwrap() }
+        \\fn main() {
+        \\    use std::{io::{self, IsTerminal}, os::fd::{AsFd, FromRawFd, IntoRawFd}};
+        \\    assert!(!io::stderr().is_terminal());
+        \\    let input = fs::File::from(io::stdin().as_fd().try_clone_to_owned().unwrap());
+        \\    assert!(!input.metadata().unwrap().is_file());
+        \\    let output = unsafe { fs::File::from_raw_fd(1) };
+        \\    assert!(!output.metadata().unwrap().is_file());
+        \\    let _ = output.into_raw_fd();
+        \\    let vars: Vec<_> = env::vars().collect();
+        \\    assert_eq!(vars.len(), 1);
+        \\    let temp = std::path::PathBuf::from(env::var("ROOM").unwrap());
+        \\    let data = fs::read(temp.join("from-test")).unwrap();
+        \\    fs::write(temp.join("from-child"), data).unwrap();
+        \\    let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap();
+        \\    assert_eq!(now.as_secs(), 1_767_225_607);
+        \\    let map: std::collections::HashMap<i32, i32> = (0..16).map(|i| (i, i)).collect();
+        \\    let order = Mutex::new(String::new());
+        \\    thread::scope(|s| {
+        \\        for c in ['a', 'b'] {
+        \\            let order = &order;
+        \\            s.spawn(move || for _ in 0..6 {
+        \\                order.lock().unwrap().push(c);
+        \\                thread::yield_now();
+        \\            });
+        \\        }
+        \\    });
+        \\    print!("{}-{}-{:?}-{}-{}-{}", version(), vars[0].0, map.keys().collect::<Vec<_>>(),
+        \\        now.as_nanos(), order.into_inner().unwrap(), contents());
+        \\}
+    ;
+    const tests =
+        \\use std::{fs, process::Command};
+        \\#[test] fn child() {
+        \\    std::thread::sleep(std::time::Duration::from_secs(7));
+        \\    let room = std::env::temp_dir();
+        \\    fs::write(room.join("from-test"), "hello").unwrap();
+        \\    let out = Command::new(env!("CARGO_BIN_EXE_app")).env_clear().env("ROOM", &room).output().unwrap();
+        \\    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+        \\    assert_eq!(fs::read_to_string(room.join("from-child")).unwrap(), "hello");
+        \\    let text = String::from_utf8(out.stdout).unwrap();
+        \\    assert!(!fs::exists(format!("answer-{text}")).unwrap());
+        \\}
+        \\#[test] fn shell() { let _ = Command::new("/bin/sh").arg("-c").arg("exit 0").status(); }
+        \\#[test] fn local() { assert!(value() > 0); }
+    ;
+    var out = Io.Writer.Allocating.init(a);
+    errdefer std.debug.print("{s}", .{out.written()});
+    for (0..3) |step| {
+        try dir.writeFile(t.io, .{ .sub_path = "app/src/main.rs", .data = try std.mem.concat(a, u8, &.{ binary_text, if (step == 0) "fn version()->u8{1}" else "fn version()->u8{2}" }) });
+        try dir.writeFile(t.io, .{ .sub_path = "app/tests/start.rs", .data = try std.mem.concat(a, u8, &.{ tests, if (step < 2) "fn value()->u8{1}" else "fn value()->u8{2}" }) });
+        const made = try make(a, t.io, trial.dir, &trial.lib, .{ .dir = trial.dir, .tests = true, .target = trial.host }, trial.lease.pool, &out.writer);
+        try t.expectEqual(0, made.status);
+        try t.expectEqual(1, made.programs.len);
+        try trial.runs(made, &.{switch (step) {
+            0 => "child local shell",
+            1 => "child shell",
+            else => "local shell",
+        }});
+        try t.expectEqual(0, try runMade(a, t.io, made, .{ .quiet = true, .why = true }, &.{}, &out.writer));
+        try trial.runs(made, &.{"shell"});
+        if (step != 0) continue;
+        try t.expect(std.mem.find(u8, out.written(), "/bin/sh") != null);
+        const answer = try trial.outcomes(made, "answer-", 1);
+        try t.expect(std.mem.endsWith(u8, answer, "-one"));
+        for (1..20) |_| {
+            try t.expectEqual(0, try runMade(a, t.io, made, .{ .quiet = true, .rerun = true }, &.{}, &out.writer));
+            try t.expectEqualStrings(answer, try trial.outcomes(made, "answer-", 1));
+        }
+        try dir.writeFile(t.io, .{ .sub_path = "app/other", .data = "two" });
+        try trial.runs(made, &.{"shell"});
+        try dir.writeFile(t.io, .{ .sub_path = "app/input", .data = "two" });
+        try trial.runs(made, &.{"child shell"});
+        try t.expectEqual(0, try runMade(a, t.io, made, .{ .quiet = true }, &.{}, &out.writer));
+        try t.expect(std.mem.endsWith(u8, try trial.outcomes(made, "answer-", 1), "-two"));
+        try trial.runs(made, &.{"shell"});
+    }
+    // A discarded descriptor and a number observed by user code differ.
+    try dir.writeFile(t.io, .{ .sub_path = "app/src/main.rs", .data =
+        \\use std::os::fd::AsRawFd;
+        \\fn main() {
+        \\    let f = std::fs::File::open("input").unwrap();
+        \\    println!("{} {:?}", f.as_raw_fd(), f.metadata().unwrap().modified());
+        \\}
+    });
+    const unknown = try make(a, t.io, trial.dir, &trial.lib, .{ .dir = trial.dir, .tests = true, .target = trial.host }, trial.lease.pool, &out.writer);
+    try t.expectEqual(0, unknown.status);
+    var reasons = Io.Writer.Allocating.init(a);
+    try passed.explainProgram(a, t.io, unknown.started[0], &reasons.writer);
+    for ([_]S{ "raw file descriptor", "file time" }) |why| try t.expect(std.mem.find(u8, reasons.written(), why) != null);
+
+    // Each side writes more than a pipe holds before reading anything.
+    try dir.writeFile(t.io, .{ .sub_path = "app/src/main.rs", .data =
+        \\use std::io::{self, Read, Write};
+        \\fn main() {
+        \\    io::stdout().write_all(&vec![1; 500000]).unwrap();
+        \\    io::stderr().write_all(&vec![2; 500000]).unwrap();
+        \\    let mut buf = Vec::new();
+        \\    io::stdin().read_to_end(&mut buf).unwrap();
+        \\    io::stdout().write_all(&buf).unwrap();
+        \\}
+    });
+    try dir.writeFile(t.io, .{ .sub_path = "app/tests/start.rs", .data =
+        \\use std::{io::Write, process::{Child, Command, Stdio}, sync::Mutex, thread, time::Duration};
+        \\fn start() -> Child {
+        \\    Command::new(env!("CARGO_BIN_EXE_app")).stdin(Stdio::piped())
+        \\        .stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().unwrap()
+        \\}
+        \\fn feed(byte: u8, delay: Duration) {
+        \\    let mut child = start();
+        \\    let mut input = child.stdin.take().unwrap();
+        \\    let writer = thread::spawn(move || {
+        \\        if !delay.is_zero() { thread::sleep(delay); }
+        \\        input.write_all(&vec![byte; 1 << 20]).unwrap();
+        \\    });
+        \\    let out = child.wait_with_output().unwrap();
+        \\    writer.join().unwrap();
+        \\    assert!(out.status.success());
+        \\    assert_eq!(out.stdout.len(), 500000 + (1 << 20));
+        \\    assert_eq!(out.stderr.len(), 500000);
+        \\    assert!(out.stdout[500000..].iter().all(|b| *b == byte));
+        \\}
+        \\#[test] fn full() { feed(3, Duration::ZERO); }
+        \\#[test] fn two_feeders() {
+        \\    let first = thread::spawn(|| feed(3, Duration::ZERO));
+        \\    feed(4, Duration::ZERO);
+        \\    first.join().unwrap();
+        \\}
+        \\#[test] fn sleeping_writer() { feed(5, Duration::from_millis(1)); }
+        \\#[test] fn race_two_children() {
+        \\    let (tx, rx) = std::sync::mpsc::channel();
+        \\    for i in 0..3 {
+        \\        let tx = tx.clone();
+        \\        thread::spawn(move || {
+        \\            assert!(start().wait_with_output().unwrap().status.success());
+        \\            tx.send(i).unwrap();
+        \\        });
+        \\    }
+        \\    drop(tx);
+        \\    let order = rx.iter().collect::<Vec<_>>();
+        \\    assert_eq!(order, [0, 1, 2]);
+        \\    assert!(!std::fs::exists(format!("delivery-{order:?}")).unwrap());
+        \\}
+        \\#[test] fn race_child_and_thread() {
+        \\    let count = Mutex::new(0);
+        \\    thread::scope(|s| {
+        \\        s.spawn(|| for _ in 0..2000 {
+        \\            *count.lock().unwrap() += 1;
+        \\            thread::yield_now();
+        \\        });
+        \\        assert!(start().wait_with_output().unwrap().status.success());
+        \\        assert_eq!(*count.lock().unwrap(), 2000);
+        \\    });
+        \\}
+        \\#[test] fn killed() {
+        \\    let mut child = start();
+        \\    child.kill().unwrap();
+        \\    assert!(!child.wait().unwrap().success());
+        \\}
+    });
+    const pipes = try make(a, t.io, trial.dir, &trial.lib, .{ .dir = trial.dir, .tests = true, .target = trial.host }, trial.lease.pool, &out.writer);
+    try t.expectEqual(0, pipes.status);
+    for ((try trial.selection(pipes)).record.tests) |row| try t.expect(row.fixed);
+    try t.expectEqual(0, try runMade(a, t.io, pipes, .{ .quiet = true }, &.{}, &out.writer));
+    try trial.runs(pipes, &.{"killed sleeping_writer"});
+    try t.expect(std.mem.find(u8, out.written(), "sleeping_writer will run every time") != null);
+    const order = try trial.outcomes(pipes, "delivery-", 1);
+    for (0..5) |_| {
+        try t.expectEqual(0, try runMade(a, t.io, pipes, .{ .quiet = true, .rerun = true }, &.{}, &out.writer));
+        try t.expectEqualStrings(order, try trial.outcomes(pipes, "delivery-", 1));
     }
 }
 

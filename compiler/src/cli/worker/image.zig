@@ -70,7 +70,9 @@ pub fn compile(a: Allocator, module: *const ssa.Module) !arm.CompiledModule {
             f.insts.set(i, .{ .op = .extern_addr, .ty = .ptr, .lhs = try input.internExternSym(tmp, &name) });
         }
     }
-    return arm.compileModule(a, &input, if (builtin.os.tag == .linux) .linux else .native, .native());
+    const native = @import("../../codegen/native.zig");
+    const target = comptime if (builtin.os.tag == .linux) .aarch64_linux else .aarch64_macos;
+    return @field(try native.emit(a, target, &input, .build), @tagName(target));
 }
 
 fn relocate(m: *arm.CompiledModule) !void {

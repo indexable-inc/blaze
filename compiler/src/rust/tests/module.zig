@@ -1,4 +1,4 @@
-//! docs/plan/design/live-code.md: what a module may share with the program that loads it, and what its code may do.
+//! packages/live/live-code.md: what a module may share with the program that loads it, and what its code may do.
 const std = @import("std");
 const rust = @import("../mod.zig");
 const mono = rust.mono;

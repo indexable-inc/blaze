@@ -14,8 +14,7 @@
 //! | the same process on an older kernel | [`Aux::from_proc`] | read `self/auxv` beneath a verified procfs root into a stack buffer |
 //! | any process on macOS | [`Aux::from_system`] | `sysconf(_SC_PAGESIZE)`; `CLK_TCK`, 100 |
 //!
-//! The top-level process's two rows are a selection by a probed fact, not a fallback (D185,
-//! end-state.md): [`Aux::for_top_level`] takes `KernelFacts::get_auxv` (lane K1's probe, made
+//! The top-level process's two rows are a selection by a probed fact, not a fallback: [`Aux::for_top_level`] takes `KernelFacts::get_auxv` (lane K1's probe, made
 //! before any of these calls and printed with the kernel's facts) and calls exactly one of
 //! them. Neither constructor tries the other; each error names its source.
 //!

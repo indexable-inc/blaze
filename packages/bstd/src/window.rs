@@ -1,4 +1,4 @@
-//! Windows (docs/plan/design/std.md, "The rest of the set", `Window`): a surface to draw
+//! Windows (packages/bstd/std.md, "The rest of the set", `Window`): a surface to draw
 //! on and the input sent to it. Narrowed to one window by [`Window::only`], which never
 //! widens. Input to *other* applications' windows is [`crate::automation::Automation`].
 //!

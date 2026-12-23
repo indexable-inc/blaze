@@ -28,6 +28,32 @@ pub fn of(a: A, q: *Worker, owners: []const Def, count: usize) A.Error![]const S
     return names;
 }
 
+// Specializations are appended after the source owners and sampler rows.
+// Preserve every original index and give each private copy its own name.
+pub fn expanded(a: A, names: []const S, count: usize) ![]const S {
+    if (names.len == 0 or names.len == count) return names;
+    if (count < names.len) return error.InvalidSymbol;
+    const all = try a.alloc(S, count);
+    @memcpy(all[0..names.len], names);
+    for (all[names.len..], names.len..) |*name, i| {
+        name.* = try std.fmt.allocPrint(a, "_ZN{s}17h{x:0>16}E", .{ part("specialized"), i });
+    }
+    return all;
+}
+
+test "specialized symbols extend source names without enabling stripped names" {
+    const t = std.testing;
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const names = try expanded(a, &.{"entry"}, 3);
+    try t.expectEqual(3, names.len);
+    try t.expectEqualStrings("entry", names[0]);
+    try t.expect(!std.mem.eql(u8, names[1], names[2]));
+    try t.expectEqual(0, (try expanded(a, &.{}, 3)).len);
+    try t.expectError(error.InvalidSymbol, expanded(a, names, 2));
+}
+
 fn part(comptime text: S) S {
     return std.fmt.comptimePrint("{d}{s}", .{ text.len, text });
 }

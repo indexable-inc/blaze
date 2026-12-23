@@ -58,7 +58,7 @@ impl ParserFlags {
     /// Whether `fn` bodies are skipped as lazy nodes ([`crate::outline`]).
     const OUTLINE: Self = Self(1 << 1);
     /// Whether a path type followed by the contextual `is` is a bare pattern type `T is PAT`
-    /// (`#![blaze::pattern_types]`, docs/plan/design/edition.md, section 8). True for a
+    /// (`#![blaze::pattern_types]`, compiler/design/edition.md, section 8). True for a
     /// whole file or expansion, where `T is` was never valid; false for a macro fragment
     /// (`$t:ty`), so a `macro_rules!` matcher takes exactly the tokens it took before.
     const BARE_PATTERN_TYPES: Self = Self(1 << 2);
@@ -298,7 +298,7 @@ impl<'t, S: Sink> Parser<'t, S> {
 
     /// Whether the current token, a `{`, is of a crate that says `#![blaze::records]`: only then
     /// does the grammar read it as a record type, value or pattern
-    /// (docs/plan/design/records.md). A `{` another crate wrote (a macro's own, expanded
+    /// (compiler/design/records.md). A `{` another crate wrote (a macro's own, expanded
         /// here) is Rust's.
     pub(crate) fn records_gate(&self) -> bool {
         self.inp.extensions_at(self.pos).records()

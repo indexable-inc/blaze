@@ -1,4 +1,4 @@
-//! A row speaks of the function's own code. What its caller gave it goes to the caller's row: docs/plan/design/effects.md.
+//! A row speaks of the function's own code. What its caller gave it goes to the caller's row: compiler/design/effects.md.
 const std = @import("std");
 const effect = @import("../effect.zig");
 const rust = @import("../mod.zig");
@@ -137,6 +137,10 @@ test "rust.ext_effects a bound hides which method runs, and an impl that the fun
         // Which impl a specialized trait has is the caller's choice where the bounds do not say it.
         .{ "trait Any { fn any(&self)->i32; } impl<T> Any for T { default fn any(&self)->i32 { grows() } } impl<T:Step> Any for T { fn any(&self)->i32 { self.step() } } fn f<T>(x:&T)->i32 / {alloc} { x.any() } " ++ entry ++ "/ {io} { let x=Loud; f(&x) }", .{ .row = io } },
         .{ "trait Any { fn any(&self)->i32; } impl<T> Any for T { default fn any(&self)->i32 { grows() } } impl<T:Step> Any for T { fn any(&self)->i32 { self.step() } } fn f<T>(x:&T)->i32 / {} { x.any() } " ++ entry ++ "{ f(&3) }", .{ .fault = "Forbidden effect alloc in f -> any -> grows -> grow" } },
+        // Another type's impl says nothing about this one, also where nobody knows what that impl does.
+        .{ "trait Any { fn any(&self)->i32; } impl<T> Any for T { default fn any(&self)->i32 { 3 } } impl<T:Step> Any for T { fn any(&self)->i32 { let p:fn()->i32=waits; p() } } fn f<T,F:Fn()->i32>(x:&T,f:F)->i32 / {} { x.any() ^ f() } " ++ entry ++ "/ {io} { f(&3,||reads()) }", .{ .row = io } },
+        // A method that the caller gave can call another method with a type of its own. Only what the program has then counts.
+        .{ "trait Any { fn any(&self)->i32; } impl<T> Any for T { default fn any(&self)->i32 { 3 } } impl<T:Step> Any for T { fn any(&self)->i32 { let p:fn()->i32=waits; p() } } trait Sink { fn sink<X>(&self,x:&X)->i32; } struct Hole; impl Sink for Hole { fn sink<X>(&self,x:&X)->i32 { x.any() } } trait Pour { fn pour<S:Sink>(&self,s:&S)->i32; } impl Pour for i32 { fn pour<S:Sink>(&self,s:&S)->i32 { s.sink(self) ^ reads() } } fn f<T:Pour>(x:&T)->i32 / {} { let h=Hole; x.pour(&h) } " ++ entry ++ "/ {io} { f(&3) }", .{ .row = io } },
         // Each such impl is known, so what it does by itself is the function's. A closure of the function is too.
         .{ "trait Any { fn any(&self)->i32; } impl<T> Any for T { default fn any(&self)->i32 { 3 } } impl Any for i32 { fn any(&self)->i32 { reads() } } fn f<T>(x:&T)->i32 / {} { x.any() } " ++ entry ++ "{ f(&3) }", .{ .fault = "Forbidden effect io in f -> any -> reads -> read" } },
         .{ "trait Any { fn any(&self)->i32; } impl<T> Any for T { default fn any(&self)->i32 { 3 } } impl Any for i32 { fn any(&self)->i32 { reads() } } fn f<T>(x:&T)->i32 / {} { x.any() } " ++ entry ++ "/ {} { let x=3u8; f(&x) }", .{ .row = 0 } },

@@ -1,5 +1,5 @@
-//! An item's keys from its tokens, not its bytes (docs/plan/design/token-keys.md, plan row
-//! X4): re-formatting a lexically valid item, or adding, removing or editing a plain comment in it, moves no
+//! Readers of plain comments must key on those comments separately or use the source bytes.
+//! Reformatting a valid item or editing a plain comment moves no
 //! [`token_digest`]; what reads spacing (`stringify!`, `assert!`'s message, a proc macro
 //! printing tokens) reads [`adjacency_digest`] as well, and what reads lines and columns
 //! (`line!()`, `column!()`, a line table) [`line_map_digest`]; and a place kept in a record is a [`TokenPlace`], turned

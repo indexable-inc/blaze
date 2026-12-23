@@ -2,7 +2,102 @@
 //! modifiers, and composed UTF-8 text.
 
 use blaze_vt::input::key::{Action, Key, KeyEvent, Mods};
-use objc2_app_kit::{NSEvent, NSEventModifierFlags};
+use blaze_objc::{Id, Owned, Bool, NO, msg0, sel};
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct Point {
+    pub x: f64,
+    pub y: f64,
+}
+
+#[derive(Clone, Copy)]
+pub struct Modifiers(usize);
+
+impl Modifiers {
+    pub const CAPS_LOCK: usize = 1 << 16;
+    pub const SHIFT: usize = 1 << 17;
+    pub const CONTROL: usize = 1 << 18;
+    pub const OPTION: usize = 1 << 19;
+    pub const COMMAND: usize = 1 << 20;
+
+    pub fn contains(self, mask: usize) -> bool {
+        self.0 & mask == mask
+    }
+}
+
+pub struct Event(Owned);
+
+impl Event {
+    pub const LEFT_MOUSE_DOWN: usize = 1;
+    pub const LEFT_MOUSE_UP: usize = 2;
+    pub const MOUSE_MOVED: usize = 5;
+    pub const LEFT_MOUSE_DRAGGED: usize = 6;
+    pub const MOUSE_EXITED: usize = 9;
+    pub const KEY_DOWN: usize = 10;
+    pub const SCROLL_WHEEL: usize = 22;
+
+    /// # Safety
+    /// The object must be a live NSEvent from the AppKit event queue.
+    pub unsafe fn from_native(object: Owned) -> Self {
+        Self(object)
+    }
+
+    pub fn as_ptr(&self) -> Id {
+        self.0.as_ptr()
+    }
+
+    // AppKit getters on a retained NSEvent. Key-only messages are sent by the key branch.
+    pub fn kind(&self) -> usize {
+        unsafe { msg0::<usize>(self.as_ptr(), sel(c"type")) }
+    }
+
+    pub fn modifiers(&self) -> Modifiers {
+        Modifiers(unsafe { msg0::<usize>(self.as_ptr(), sel(c"modifierFlags")) })
+    }
+
+    pub fn key_code(&self) -> u16 {
+        unsafe { msg0::<u16>(self.as_ptr(), sel(c"keyCode")) }
+    }
+
+    pub fn is_repeat(&self) -> bool {
+        (unsafe { msg0::<Bool>(self.as_ptr(), sel(c"isARepeat")) }) != NO
+    }
+
+    pub fn location(&self) -> Point {
+        unsafe { msg0::<Point>(self.as_ptr(), sel(c"locationInWindow")) }
+    }
+
+    pub fn window_number(&self) -> isize {
+        unsafe { msg0::<isize>(self.as_ptr(), sel(c"windowNumber")) }
+    }
+
+    pub fn click_count(&self) -> isize {
+        unsafe { msg0::<isize>(self.as_ptr(), sel(c"clickCount")) }
+    }
+
+    pub fn precise_scroll(&self) -> bool {
+        (unsafe { msg0::<Bool>(self.as_ptr(), sel(c"hasPreciseScrollingDeltas")) }) != NO
+    }
+
+    pub fn scroll_x(&self) -> f64 {
+        unsafe { msg0::<f64>(self.as_ptr(), sel(c"scrollingDeltaX")) }
+    }
+
+    pub fn scroll_y(&self) -> f64 {
+        unsafe { msg0::<f64>(self.as_ptr(), sel(c"scrollingDeltaY")) }
+    }
+
+    pub fn characters(&self) -> Option<String> {
+        let text = unsafe { msg0::<Id>(self.as_ptr(), sel(c"characters")) };
+        unsafe { blaze_objc::utf8(text) }.map(String::from)
+    }
+
+    pub fn unmodified(&self) -> Option<String> {
+        let text = unsafe { msg0::<Id>(self.as_ptr(), sel(c"charactersIgnoringModifiers")) };
+        unsafe { blaze_objc::utf8(text) }.map(String::from)
+    }
+}
 
 pub fn key_of(code: u16) -> Key {
     use Key as K;
@@ -85,30 +180,38 @@ pub fn key_of(code: u16) -> Key {
     }
 }
 
-pub fn mods_of(flags: NSEventModifierFlags) -> Mods {
+pub fn mods_of(flags: Modifiers) -> Mods {
     let mut m = Mods::NONE;
-    if flags.contains(NSEventModifierFlags::Shift) {
+    if flags.contains(Modifiers::SHIFT) {
         m = m | Mods::SHIFT;
     }
-    if flags.contains(NSEventModifierFlags::Control) {
+    if flags.contains(Modifiers::CONTROL) {
         m = m | Mods::CTRL;
     }
-    if flags.contains(NSEventModifierFlags::Option) {
+    if flags.contains(Modifiers::OPTION) {
         m = m | Mods::ALT;
     }
-    if flags.contains(NSEventModifierFlags::Command) {
+    if flags.contains(Modifiers::COMMAND) {
         m = m | Mods::SUPER;
     }
-    if flags.contains(NSEventModifierFlags::CapsLock) {
+    if flags.contains(Modifiers::CAPS_LOCK) {
         m = m | Mods::CAPS_LOCK;
     }
     m
 }
 
+#[test]
+fn appkit_flags_keep_chords_and_ignore_device_bits() {
+    let flags = Modifiers((1 << 17) | (1 << 20) | 1);
+    assert!(flags.contains(Modifiers::SHIFT | Modifiers::COMMAND));
+    assert!(!flags.contains(Modifiers::SHIFT | Modifiers::OPTION));
+    assert!(mods_of(flags) == Mods::SHIFT | Mods::SUPER);
+}
+
 /// Composed printable text carried by `ev` (empty for control characters and AppKit private-use
 /// function keys).
-pub fn text_of(ev: &NSEvent) -> String {
-    let s = ev.characters().map(|s| s.to_string()).unwrap_or_default();
+pub fn text_of(ev: &Event) -> String {
+    let s = ev.characters().unwrap_or_default();
     if s.chars()
         .any(|c| c < ' ' || c == '\u{7f}' || ('\u{F700}'..='\u{F8FF}').contains(&c))
     {
@@ -117,8 +220,8 @@ pub fn text_of(ev: &NSEvent) -> String {
     s
 }
 
-pub fn unshifted_of(ev: &NSEvent) -> Option<char> {
-    let s = ev.charactersIgnoringModifiers()?.to_string();
+pub fn unshifted_of(ev: &Event) -> Option<char> {
+    let s = ev.unmodified()?;
     let c = s.chars().next()?;
     if c < ' ' || ('\u{F700}'..='\u{F8FF}').contains(&c) {
         None
@@ -127,8 +230,8 @@ pub fn unshifted_of(ev: &NSEvent) -> Option<char> {
     }
 }
 
-pub fn event<'a>(ev: &NSEvent, text: &'a str) -> KeyEvent<'a> {
-    let mods = mods_of(ev.modifierFlags());
+pub fn event<'a>(ev: &Event, text: &'a str) -> KeyEvent<'a> {
+    let mods = mods_of(ev.modifiers());
     let mut consumed = Mods::NONE;
     if !text.is_empty() {
         for m in [Mods::SHIFT, Mods::ALT] {
@@ -138,8 +241,8 @@ pub fn event<'a>(ev: &NSEvent, text: &'a str) -> KeyEvent<'a> {
         }
     }
     KeyEvent {
-        action: if ev.isARepeat() { Action::Repeat } else { Action::Press },
-        key: key_of(ev.keyCode()),
+        action: if ev.is_repeat() { Action::Repeat } else { Action::Press },
+        key: key_of(ev.key_code()),
         mods,
         consumed_mods: consumed,
         composing: false,

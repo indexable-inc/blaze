@@ -58,6 +58,7 @@ struct World {
 }
 
 impl Drop for World {
+    #[blaze::consumes]
     fn drop(&mut self) {
         replace_linear(&mut self.down, cap::VecDeque::new()).drop_with(heap().alloc());
         replace_linear(&mut self.up, cap::VecDeque::new()).drop_with(heap().alloc());

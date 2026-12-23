@@ -1,4 +1,4 @@
-//! The host (docs/plan/design/std.md, `Host`): the process id, the cores it may use, the
+//! The host (packages/bstd/std.md, `Host`): the process id, the cores it may use, the
 //! host's name, and exiting with a status.
 //!
 //! The facts are the world's, read when it was made: the simulation's are chosen by the test,
@@ -16,7 +16,7 @@ use crate::{
 };
 
 /// Another program's linker id from its file's first bytes (`rt::image`): the roster's test that
-/// the file at an entry's path is still the binary it names (remote-read.md section 3).
+/// the file at an entry's path is still the binary it names.
 pub use crate::rt::image::build_id_in;
 
 /// This running image's linker id, read in place from its mapped header (`LC_UUID` on macOS,
@@ -41,8 +41,7 @@ pub struct HostFacts {
     /// The running image's linker id; `None` when it was linked without one.
     pub build_id: Option<BuildId>,
     /// The running program's own file, as the kernel names it (macOS `_NSGetExecutablePath`,
-    /// Linux `/proc/self/exe`); `None` when the host cannot say. The roster (blaze-cli
-    /// roster.rs, remote-read.md section 3) keys a binary's entry by it.
+    /// Linux `/proc/self/exe`); `None` when the host cannot say.
     pub exe: Option<Arc<str>>,
 }
 

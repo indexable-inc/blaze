@@ -1,4 +1,4 @@
-//! Shapes of collections and sequences (docs/plan/design/test.md, "End state: the search
+//! Shapes of collections and sequences (compiler/src/project/test.md, "End state: the search
 //! itself", piece S2; decision D95), behind blaze-sim's feature `edge-first` until the harvest
 //! (S8) makes it the default.
 //!
@@ -178,6 +178,7 @@ pub(crate) struct Shaping {
 
 #[cfg(feature = "edge-first")]
 impl Drop for Shaping {
+    #[blaze::consumes]
     fn drop(&mut self) {
         let alloc = crate::root_alloc();
         replace_linear(&mut self.taken, CapVec::new()).drop_with(alloc);

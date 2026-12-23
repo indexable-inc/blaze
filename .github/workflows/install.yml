@@ -4,7 +4,7 @@ name: install
 on:
   # These reach users as soon as they are on main, so they are tested before the merge. archive.yml tests the tools.
   pull_request:
-    paths: ['site/install.sh', 'tools/ci/install-test.sh', '.github/workflows/install.yml']
+    paths: ['packages/site-web/install.sh', 'compiler/tools/ci/install-test.sh', '.github/workflows/install.yml']
   workflow_call:
     inputs:
       version:
@@ -19,7 +19,7 @@ jobs:
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      - run: for shell in dash bash; do echo "== $shell"; sh tools/ci/install-test.sh $shell; done
+      - run: for shell in dash bash; do echo "== $shell"; sh compiler/tools/ci/install-test.sh $shell; done
 
   install:
     strategy:
@@ -34,7 +34,7 @@ jobs:
       - name: Without a version, the latest
         run: echo "VERSION=${ASKED:-$(curl -fsS https://blaze-releases.ix.dev/channels/stable)}" >> "$GITHUB_ENV"
       - name: Install
-        run: time sh site/install.sh --version "$VERSION"
+        run: time sh packages/site-web/install.sh --version "$VERSION"
       - uses: ./.github/actions/zig
       - name: Use it as a new user does, on a small program and on ripgrep
         working-directory: compiler

@@ -1,4 +1,9 @@
 //! A folder of packages/ with a `package.bl` names one pinned GitHub binary. The others hold source and are skipped. Only the user supplies arguments.
+//! Verify the upstream owner, commit, manifest and binary source independently of the metadata.
+//! Compare pins on updates. Get consent before listing maintainers. Include the exact pin,
+//! platform, sandboxed smoke command and result in the PR. Labels grant no access or merge rights.
+//! For selection changes, give a catalog entry, directory and workspace member the same name
+//! and different outputs. Check which runs for each spelling.
 const std = @import("std");
 const remote = @import("src/rust/package/gh_fetch.zig");
 const S = []const u8;
@@ -39,19 +44,15 @@ fn slug(s: S) bool {
     return true;
 }
 
-/// Bootstrap accepts one named Blaze literal. It never evaluates calls, macros or spreads.
-fn literal(a: A, bytes: S) !Package {
-    var r = try @import("src/rust/package/literal.zig").start(a, bytes, "Package", error.ExpectedPackage);
-    const Field = enum { source, bin, summary };
-    var seen = std.EnumArray(Field, bool).initFill(false);
-    var values = std.EnumArray(Field, ?S).initFill(null);
-    while (try r.field(Field, &seen, null)) |field| {
-        values.set(field, try r.string());
-        try r.comma();
+/// Null where package.bl only has facts about source in its folder.
+fn literal(a: A, bytes: S) !?Package {
+    const p = try @import("src/rust/package/package_file.zig").parse(a, bytes, null);
+    if (p.source == null) {
+        if (p.bin != null) return error.MissingSource;
+        return null;
     }
-    if (values.get(.bin)) |bin| if (bin.len == 0) return error.InvalidBin;
-    try r.finish(values.get(.bin) == null, error.ExpectedEndOfPackage);
-    return .{ .source = values.get(.source) orelse return error.MissingSource, .summary = values.get(.summary) orelse return error.MissingSummary, .bin = values.get(.bin) orelse "" };
+    if (p.edition != null or p.features.len + p.default.len + p.@"test".len != 0) return error.FactsOfPinnedPackage;
+    return .{ .source = p.source.?, .summary = p.summary orelse return error.MissingSummary, .bin = p.bin orelse "" };
 }
 
 fn owners(data: S) !void {
@@ -79,7 +80,7 @@ fn load(a: A, io: Io, root: Io.Dir, key: S) !Package {
     while (try it.next(io)) |entry| {
         if (entry.kind != .file) return error.ExpectedRegularFile;
         if (std.mem.eql(u8, entry.name, "package.bl")) {
-            pkg = try literal(a, try dir.readFileAlloc(io, "package.bl", a, .limited(16384)));
+            pkg = try literal(a, try dir.readFileAlloc(io, "package.bl", a, .limited(package_limit)));
         } else if (std.mem.eql(u8, entry.name, "maintainers")) {
             try owners(try dir.readFileAlloc(io, "maintainers", a, .limited(1024)));
         } else return error.UnexpectedPackageFile;
@@ -101,11 +102,13 @@ pub fn emit(a: A, io: Io, path: S, text: *std.ArrayList(u8)) !void {
     try generate(a, io, path, text, false);
 }
 
-fn pinned(io: Io, root: Io.Dir, key: S) !bool {
+const package_limit = 64 << 10;
+
+fn pinned(a: A, io: Io, root: Io.Dir, key: S) !bool {
     var dir = try root.openDir(io, key, .{ .follow_symlinks = false });
     defer dir.close(io);
-    _ = dir.statFile(io, "package.bl", .{}) catch |err| return if (err == error.FileNotFound) false else err;
-    return true;
+    const bytes = dir.readFileAlloc(io, "package.bl", a, .limited(package_limit)) catch |err| return if (err == error.FileNotFound) false else err;
+    return try literal(a, bytes) != null;
 }
 
 /// Embed a sorted snapshot. Never load a catalog from the runner's working directory.
@@ -116,7 +119,11 @@ fn generate(a: A, io: Io, path: S, text: *std.ArrayList(u8), list: bool) !void {
     var it = root.iterate();
     while (try it.next(io)) |e| {
         if (e.kind != .directory) continue;
-        if (!try pinned(io, root, e.name)) continue;
+        const pin = pinned(a, io, root, e.name) catch |err| {
+            std.debug.print("packages/{s}: {s}\n", .{ e.name, @errorName(err) });
+            return err;
+        };
+        if (!pin) continue;
         if (!slug(e.name)) return error.ExpectedLowercasePackageFolder;
         try keys.append(a, try a.dupe(u8, e.name));
     }
@@ -212,7 +219,9 @@ test "catalog accepts a single Package literal and requires defaults when bin is
     const a = arena.allocator();
     const fields = "source: \"github:owner/repo@aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\", summary: \"Example\"";
     const valid = "Package { " ++ fields ++ ", .. }";
-    const p = try literal(a, valid);
+    const p = (try literal(a, valid)).?;
+    try t.expect(try literal(a, "Package { summary: \"Source is here\", .. }") == null);
+    try t.expectError(error.FactsOfPinnedPackage, literal(a, "Package { " ++ fields ++ ", edition: \"2021\", .. }"));
     try t.expectEqualStrings("github:owner/repo@aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", p.source);
     try t.expectEqualStrings("Example", p.summary);
     try t.expectEqualStrings("", p.bin);

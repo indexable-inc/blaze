@@ -77,6 +77,7 @@ impl<'a> FormulaText<'a> {
 }
 
 impl Drop for FormulaText<'_> {
+    #[blaze::consumes]
     fn drop(&mut self) {
         replace_linear(&mut self.text, cap::String::new()).drop_with(self.alloc);
     }

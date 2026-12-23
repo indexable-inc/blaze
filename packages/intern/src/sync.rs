@@ -1,6 +1,6 @@
 //! The synchronization types of [`crate::arena`] and the stores of [`crate::intern`] and
 //! [`crate::intern_slice`]: std's atomics and `blaze_core::lock`'s named lock, or the model checker's
-//! in a model build (docs/plan/design/model-checker.md, "The switch").
+//! in a model build.
 
 #[cfg(not(blaze_check))]
 pub(crate) use blaze_core::lock::{Lock, LockGuard};

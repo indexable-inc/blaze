@@ -128,7 +128,7 @@ fn pin(text: &str) -> Result<(), String<Alloc<'static>>> {
 #[test]
 fn the_checked_in_cef_pin_reads_with_its_tree_pending() -> TestResult {
     let alloc = blaze_own::testing::heap().alloc();
-    let read = NativePin::read(include_bytes!("../../../../tools/pins/cef.json"), alloc)?;
+    let read = NativePin::read(include_bytes!("../../../pins/data/cef.json"), alloc)?;
     let archive = read.archive("aarch64-apple-darwin").ok_or("missing Mac archive")?;
     assert_eq!(archive.size, 135_024_501);
     assert_eq!(archive.sha256[..4], [0xa2, 0x7f, 0x1d, 0x85]);

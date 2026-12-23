@@ -22,6 +22,7 @@ impl Payload {
 }
 
 impl Drop for Payload {
+    #[blaze::consumes]
     fn drop(&mut self) {
         replace_linear(&mut self.bytes, Vec::new()).drop_with(self.alloc.local());
     }
@@ -127,8 +128,12 @@ mod tests {
         }
     }
 
-    #[tokio::test]
-    async fn read_handles_eof_truncation_oversized_and_eintr() -> io::Result<()> {
+    #[test]
+    fn read_handles_eof_truncation_oversized_and_eintr() -> io::Result<()> {
+        tokio::runtime::Builder::new_current_thread().enable_all().build()?.block_on(check_frame_reads())
+    }
+
+    async fn check_frame_reads() -> io::Result<()> {
         let alloc = blaze_own::testing::heap().shared();
 
         // Clean EOF returns Ok(None).

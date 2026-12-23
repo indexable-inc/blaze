@@ -42,7 +42,6 @@ pub const Request = struct {
         return std.fmt.allocPrint(a, "let project = blaze_rows::project::Project::new({s}, &mut {s});\nproject.{s}({s})?{s}{s}", .{ input, storage, @tagName(self.call), arg, self.chain, finish });
     }
 
-    pub const live_suffix = "\n})?;";
     pub fn liveExpression(self: Request, a: A, path: S) !S {
         // Bytes in the caller's home path must never become source.
         var file: Io.Writer.Allocating = .init(a);
@@ -50,7 +49,7 @@ pub const Request = struct {
         for (path) |byte| try file.writer.print("\\x{x:0>2}", .{byte});
         try file.writer.writeAll("\").map_err(|_| std::io::Error::from(std::io::ErrorKind::InvalidInput))?)?");
         const body = try self.withInput(a, file.written(), "answer_storage");
-        return std.fmt.allocPrint(a, "Show::show({{ let mut answer_storage = [0u8; {d}];\n{s}{s}", .{ capacity, body, live_suffix });
+        return std.fmt.allocPrint(a, "let mut answer_storage = [0u8; {d}];\n{s}", .{ capacity, body });
     }
 
     pub fn run(self: Request, a: A, io: Io, w: *Io.Writer) !struct { status: u8, input: S } {
@@ -58,7 +57,8 @@ pub const Request = struct {
         const status = switch (self.call) {
             .check => try commands.checkRows(io, ".", .kept, w, &rows, true),
             .build => |bin| try commands.buildRows(io, .{ .bin = bin, .stays = true }, w, &rows),
-            .@"test" => |filter| try commands.runTestsRows(io, .{ .build = .{ .stays = true } }, if (filter) |f| &.{f} else &.{}, w, &rows),
+            // This process's own stdout is not for test programs: `blaze mcp` reads the session there.
+            .@"test" => |filter| try commands.runTestsRows(io, .{ .capture = w, .build = .{ .stays = true } }, if (filter) |f| &.{f} else &.{}, w, &rows),
             .sig => |path| try @import("sig_cmd.zig").collect(a, io, path, w, &rows),
         };
         if (status != 0 and rows.items.items.len == 0) return error.ProjectCommandFailed;

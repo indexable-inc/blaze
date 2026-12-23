@@ -394,7 +394,7 @@ fn start(mtm: MainThreadMarker, scene: &UIWindowScene) -> Result<(), String> {
     window.makeKeyAndVisible();
 
     let wake: crate::app::Wake = Arc::new(|| {
-        dispatch2::DispatchQueue::main().exec_async(|| {
+        crate::main_queue::post(|| {
             let _ = callback(|| with(|st| st.app.poke()));
         });
     });

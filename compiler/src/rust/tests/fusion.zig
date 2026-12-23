@@ -1,6 +1,6 @@
 const std = @import("std");
 test "rust.mono adjacent byte maps fuse" {
-    const native = @import("../mono/native.zig");
+    const native = @import("../../codegen/native.zig");
     const mono = @import("../mono/mod.zig");
     const compile = @import("../compile.zig");
     const source = @import("programs.zig").items ++
@@ -70,7 +70,7 @@ test "rust.mono exclusive array output vectorizes a separate input" {
     const a = arena.allocator();
     var product: @import("../mono/mod.zig").Product = .{};
     try @import("../compile.zig").single(a, source, null, &product);
-    const view = try @import("../mono/native.zig").prepare(a, a, &product.module);
+    const view = try @import("../../codegen/native.zig").prepare(a, a, &product.module);
     var stores: usize = 0;
     for (view.functions.items) |*f| {
         try @import("../../ir/opt/validate.zig").validateFunc(a, f, &view);
@@ -84,7 +84,7 @@ test "rust.mono exclusive array output vectorizes a separate input" {
     try std.testing.expectEqual(1, stores);
     // Without the proof the same loads may overlap the stores by one byte.
     for (product.module.functions.items) |*f| f.param_noalias_mask = 0;
-    const unknown = try @import("../mono/native.zig").prepare(a, a, &product.module);
+    const unknown = try @import("../../codegen/native.zig").prepare(a, a, &product.module);
     for (unknown.functions.items) |*f| {
         for (f.insts.items(.op), f.insts.items(.aux)) |op, aux| {
             try std.testing.expect(op != .syscall or ssa.VectorOp.decode(aux) != .vstore128);

@@ -512,6 +512,7 @@ pub struct Layout<'a> {
 }
 
 impl Drop for Layout<'_> {
+    #[blaze::consumes]
     fn drop(&mut self) {
         let alloc = self.alloc;
         replace_linear(&mut self.manifests, CapVec::new()).drop_with(alloc);
@@ -753,6 +754,7 @@ struct TargetIndex<'a, 'id> {
 }
 
 impl Drop for TargetIndex<'_, '_> {
+    #[blaze::consumes]
     fn drop(&mut self) {
         replace_linear(&mut self.inferred, BrandedVec::new()).free(&self.scratch);
         replace_linear(&mut self.ambiguous, BrandedVec::new()).free(&self.scratch);

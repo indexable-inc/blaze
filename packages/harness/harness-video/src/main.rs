@@ -119,6 +119,7 @@ fn diagnostic(
 
 #[cfg(target_os = "macos")]
 impl Drop for Text {
+    #[blaze::consumes]
     fn drop(&mut self) {
         replace_linear(&mut self.value, cap::String::new()).drop_with(self.heap);
     }
@@ -152,6 +153,7 @@ impl<T> Scratch<T> {
 
 #[cfg(target_os = "macos")]
 impl<T> Drop for Scratch<T> {
+    #[blaze::consumes]
     fn drop(&mut self) {
         replace_linear(&mut self.values, cap::Vec::new()).drop_with(self.alloc);
     }

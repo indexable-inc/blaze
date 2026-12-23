@@ -1,3 +1,5 @@
+//! Check effect rows against the generic function’s own code. The instance summary
+//! also includes effects of calling or dropping values supplied by the caller.
 const std = @import("std");
 const code = @import("../../code/lower.zig");
 const ends = @import("../../code/dispatch.zig");
@@ -174,7 +176,7 @@ fn split(queue: anytype, defs: *Definitions, starts: []const usize, edges: []con
         if ((try declaration(queue.q, f.def, false)).seeds != 0) continue;
         if (all == null) all = try graph.settle(row.Row, a, starts, edges, local, row.cycle);
         if (all.?[i] & mask.* == 0) continue;
-        const targets = (try defs.givenTo(f.def, f.args)).vertices orelse {
+        const targets = (try defs.givenTo(@intCast(i))).vertices orelse {
             mask.* = 0;
             continue;
         };
@@ -313,7 +315,7 @@ pub fn check(queue: anytype) !void {
     @memset(pure, false);
     for (sink.pure.items) |target| pure[target] = true;
     if (queue.out.loads != null) try @import("../module.zig").closed(queue, starts, sink.edges.items, names);
-    var defs: Definitions = .init(queue);
+    var defs: Definitions = .init(queue, starts, sink.edges.items);
     const calls: Split = try split(queue, &defs, starts, sink.edges.items, local, trusted, names) orelse
         .{ .starts = starts, .edges = sink.edges.items, .local = local, .trusted = trusted, .names = names };
     const rows = try graph.settleMasked(row.Row, a, calls.starts, calls.edges, calls.local, row.cycle, calls.trusted);
@@ -332,15 +334,21 @@ pub fn check(queue: anytype) !void {
     if (defs.roots.count() != 0) try defs.settle(rows);
     for (rows[0..n], allowed, pure, suspect, 0..) |actual, limit, whole, generic, i| {
         const d = if (i < jobs.len) queue.ts.get(jobs[i].key).fn_def.def else queue.foreign.items[i - jobs.len];
-        const forbidden = actual & (if (whole) row.all else ~limit) & (if (generic) defs.of(d) else row.all);
+        var forbidden = actual & (if (whole) row.all else ~limit) & (if (generic) defs.of(defs.whole, d) else row.all);
         if (forbidden == 0) continue;
+        var seen = defs.whole;
+        if (generic) {
+            seen = try defs.instance(@intCast(i), rows);
+            forbidden &= defs.of(seen, d);
+            if (forbidden == 0) continue;
+        }
         queue.out.at = d;
         const effect: row.Effect = @fromBackingInt(@intCast(@ctz(forbidden)));
         var msg: std.ArrayList(u8) = .empty;
         try msg.print(queue.a, "Forbidden effect {s} in {s}", .{ row.word(effect), names[i] });
         var from: ?u32 = @intCast(i);
         if (generic) {
-            const way = try defs.witness(d, row.bit(effect));
+            const way = try defs.witness(seen, d, row.bit(effect));
             for (way.defs[1..]) |x| try follows(queue, &msg, try label(queue, x));
             from = way.vertex;
             if (from) |v| try follows(queue, &msg, names[v]);

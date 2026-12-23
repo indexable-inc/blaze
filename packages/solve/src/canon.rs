@@ -1,4 +1,4 @@
-//! Canonical forms (solve.md, "Responses" and (b)): a goal or a response as `u32` words, with
+//! Canonical forms: a goal or a response as `u32` words, with
 //! its inference variables replaced by canonical variables numbered by first occurrence
 //! (rustc_next_trait_solver canonical/canonicalizer.rs, `Canonicalizer`), and the way back
 //! (canonical/mod.rs `instantiate_canonical`, `instantiate_and_apply_query_response`).
@@ -687,6 +687,7 @@ struct DecodeStacks<'a> {
 }
 
 impl Drop for DecodeStacks<'_> {
+    #[blaze::consumes]
     fn drop(&mut self) {
         replace_linear(&mut self.slots, cap::Vec::new()).drop_with(self.alloc);
         replace_linear(&mut self.tys, cap::Vec::new()).drop_with(self.alloc);
@@ -1088,6 +1089,7 @@ impl<'a> Pool<'a> {
 }
 
 impl Drop for Pool<'_> {
+    #[blaze::consumes]
     fn drop(&mut self) {
         replace_linear(&mut self.words, cap::Vec::new()).drop_with(self.alloc);
         replace_linear(&mut self.rows, cap::Vec::new()).drop_with(self.alloc);

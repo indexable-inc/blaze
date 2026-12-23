@@ -61,6 +61,7 @@ struct TermMemo<'a> {
 }
 
 impl Drop for TermMemo<'_> {
+    #[blaze::consumes]
     fn drop(&mut self) {
         replace_linear(&mut self.slots, cap::Vec::new()).drop_with(self.alloc);
     }
@@ -266,6 +267,7 @@ pub struct Scratch<'a> {
 }
 
 impl Drop for Scratch<'_> {
+    #[blaze::consumes]
     fn drop(&mut self) {
         replace_linear(&mut self.stacks, WalkStacks::new()).drop_with(self.memo.alloc);
     }
@@ -1011,6 +1013,7 @@ pub(crate) struct VisitDag<'a> {
 }
 
 impl Drop for VisitDag<'_> {
+    #[blaze::consumes]
     fn drop(&mut self) {
         replace_linear(&mut self.work, cap::Vec::new()).drop_with(self.seen.alloc);
     }

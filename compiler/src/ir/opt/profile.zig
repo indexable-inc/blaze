@@ -1,0 +1,125 @@
+//! External sampler counts for one native program. Rows stay in linker symbol
+//! order, since the same source definition can have multiple instances.
+const std = @import("std");
+const ssa = @import("../ssa/mod.zig");
+const digest = @import("../ssa/digest.zig");
+const A = std.mem.Allocator;
+const S = []const u8;
+
+pub const max_bytes = 64 << 20;
+
+const mach_prefix = "blaze-macho-v1 ";
+
+/// Relative PCs survive ASLR and symbol stripping. Keep the sampler metadata
+/// on a separate line so the same template also accepts manual counts.
+pub fn machMap(a: A, template: S, uuid: [16]u8, start: u32, size: u64, offsets: []const u32) !S {
+    var text: std.Io.Writer.Allocating = .init(a);
+    try text.writer.print(mach_prefix ++ "{s} {x}", .{ std.fmt.bytesToHex(uuid, .lower), try std.math.add(u64, start, size) });
+    for (offsets) |offset| try text.writer.print(" {x}", .{@as(u64, start) + offset});
+    try text.writer.writeByte('\n');
+    if (text.written().len > max_bytes -| template.len) return error.ProfileTooLarge;
+    try text.writer.writeAll(template);
+    return text.written();
+}
+
+pub const Program = struct {
+    module: *const ssa.Module,
+    target: S,
+    symbols: []const S,
+
+    fn header(p: Program, a: A) !S {
+        var key = std.hash.Wyhash.init(digest.data(p.module));
+        digest.add(&key, p.module.functions.items);
+        digest.add(&key, p.symbols);
+        return std.fmt.allocPrint(a, "blaze-samples-v1 {s} {x:0>16}", .{ p.target, key.final() });
+    }
+
+    pub fn template(p: Program, a: A) !S {
+        var text: std.Io.Writer.Allocating = .init(a);
+        try text.writer.print("{s}\n", .{try p.header(a)});
+        for (p.symbols) |name| {
+            if (std.mem.findScalar(u8, name, '\n') != null) return error.InvalidProfileSymbol;
+            try text.writer.print("-\t{s}\n", .{name});
+            if (text.written().len > max_bytes) return error.ProfileTooLarge;
+        }
+        return text.written();
+    }
+
+    // Only the headers can change. Never dirty the stored lowering on a
+    // malformed profile, a successful build or a subsequent unprofiled build.
+    pub fn apply(p: Program, a: A, text: S) !ssa.Module {
+        var lines = std.mem.splitScalar(u8, text, '\n');
+        const first = lines.first();
+        const key = if (std.mem.startsWith(u8, first, mach_prefix)) lines.next() orelse return error.IncompleteProfile else first;
+        if (!std.mem.eql(u8, key, try p.header(a))) return error.StaleProfile;
+        var view = p.module.*;
+        view.functions = try p.module.functions.clone(a);
+        var measured = false;
+        for (p.symbols, view.functions.items) |name, *f| {
+            const line = lines.next() orelse return error.IncompleteProfile;
+            const split = std.mem.findScalar(u8, line, '\t') orelse return error.InvalidProfileRow;
+            if (!std.mem.eql(u8, name, line[split + 1 ..])) return error.StaleProfile;
+            const field = line[0..split];
+            if (std.mem.eql(u8, field, "-")) continue;
+            for (field) |c| if (!std.ascii.isDigit(c)) return error.InvalidSampleCount;
+            const count = std.fmt.parseInt(u64, field, 10) catch return error.InvalidSampleCount;
+            measured = measured or count != 0;
+            f.attrs.cold = count == 0;
+        }
+        if (lines.next()) |tail| if (tail.len != 0 or lines.next() != null) return error.InvalidProfileRow;
+        if (!measured) return error.EmptyProfile;
+        return view;
+    }
+};
+
+test "native samples reject stale bodies and keep unmeasured functions unchanged" {
+    const t = std.testing;
+    var mem = std.heap.ArenaAllocator.init(t.allocator);
+    defer mem.deinit();
+    const a = mem.allocator();
+    var m: ssa.Module = .{};
+    var b = try ssa.SsaBuilder.init(a, "f", &.{}, .u64);
+    defer b.deinit();
+    b.switchToBlock(try b.createBlock());
+    try b.ret(try b.constU64(41));
+    _ = try m.addFunction(a, try b.finish());
+    _ = try m.addFunction(a, .{ .name = "g", .attrs = .{ .cold = true } });
+    _ = try m.addFunction(a, .{ .name = "h", .attrs = .{ .cold = true } });
+    var p: Program = .{ .module = &m, .target = "arm", .symbols = &.{ "f", "g", "h" } };
+    const key = try p.header(a);
+    try t.expectError(error.EmptyProfile, p.apply(a, try p.template(a)));
+    const counts = try std.mem.concat(a, u8, &.{ key, "\n0\tf\n30\tg\n-\th\n" });
+    const mapped = try machMap(a, counts, @splat(0xab), 0x4000, 0x30, &.{ 0, 16, 32 });
+    try t.expect(std.mem.startsWith(u8, mapped, "blaze-macho-v1 abababababababababababababababab 4030 4000 4010 4020\n"));
+    const view = try p.apply(a, mapped);
+    try t.expect(view.functions.items[0].attrs.cold);
+    try t.expect(!view.functions.items[1].attrs.cold);
+    try t.expect(view.functions.items[2].attrs.cold);
+    try t.expect(!m.functions.items[0].attrs.cold and m.functions.items[1].attrs.cold);
+
+    var caller = try ssa.SsaBuilder.init(a, "sampled", &.{.u64}, .u64);
+    defer caller.deinit();
+    const entry = try caller.createBlock();
+    const rare = try caller.createBlock();
+    const common = try caller.createBlock();
+    caller.switchToBlock(entry);
+    try caller.branch(try caller.param(0), common, rare);
+    caller.switchToBlock(rare);
+    try caller.ret(try caller.call(0, .u64, &.{}));
+    caller.switchToBlock(common);
+    try caller.ret(try caller.call(1, .u64, &.{}));
+    var f = try caller.finish();
+    const layout = @import("dce_layout.zig").orderHotColdBlocks;
+    try t.expect(!try layout(a, &f, &m));
+    try t.expect(try layout(a, &f, &view));
+    try t.expectEqual(@as(ssa.BlockId, 1), f.terminator(0).rhs);
+
+    try t.expectError(error.InvalidSampleCount, p.apply(a, try std.mem.concat(a, u8, &.{ key, "\n18446744073709551616\tf" })));
+    try t.expectError(error.StaleProfile, p.apply(a, try std.mem.concat(a, u8, &.{ key, "\n1\tg" })));
+    try t.expectError(error.IncompleteProfile, p.apply(a, try std.mem.concat(a, u8, &.{ key, "\n1\tf" })));
+    p.target = "x86";
+    try t.expectError(error.StaleProfile, p.apply(a, counts));
+    p.target = "arm";
+    m.functions.items[0].insts.items(.lhs)[1] = 42;
+    try t.expectError(error.StaleProfile, p.apply(a, counts));
+}

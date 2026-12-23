@@ -54,6 +54,8 @@ mod slots;
 mod ui;
 
 #[cfg(target_os = "macos")]
+use blaze_sys::posix::thread::{self as loader, RtldFlags};
+#[cfg(target_os = "macos")]
 use blaze_text::{Put, PutDisplay, Show, Writes};
 #[cfg(target_os = "macos")]
 use cef::*;
@@ -230,42 +232,39 @@ struct SandboxLibrary(*mut c_void);
 impl Drop for SandboxLibrary {
     fn drop(&mut self) {
         // SAFETY: we own one successful dlopen. Any initialized context was destroyed before this drop.
-        unsafe { libc::dlclose(self.0) };
+        unsafe { loader::dlclose(self.0) };
     }
 }
 
-/// Initialise the macOS sandbox before the framework loads, with `libcef_sandbox.dylib` beside the framework. libc's
-/// dlopen: bstd has none (a gap in the report).
+/// Initialise the macOS sandbox before the framework loads, with `libcef_sandbox.dylib` beside the framework.
 #[cfg(target_os = "macos")]
 fn sandbox(exe: &Path, args: &MainArgs) -> Result<Sandbox, MainError> {
     let lib = parent(exe)?.join("../../../Chromium Embedded Framework.framework/Libraries/libcef_sandbox.dylib");
     let Ok(c) = CString::new(lib.as_os_str().as_bytes()) else { return Err(MainError::Nul { lib }) };
     // SAFETY: c is a live NUL-terminated path and both flags are valid on macOS.
-    let h = unsafe { libc::dlopen(c.as_ptr(), libc::RTLD_NOW | libc::RTLD_LOCAL) };
+    let h = unsafe { loader::dlopen(c.as_ptr(), RtldFlags::NOW.with(RtldFlags::LOCAL).bits()) };
     if h.is_null() {
         // SAFETY: dlerror takes no arguments. Its non-null thread-local C string is copied immediately.
         let why = unsafe {
-            let message = libc::dlerror();
+            let message = loader::dlerror();
             if message.is_null() { c"dlopen failed without a diagnostic".to_owned() } else { core::ffi::CStr::from_ptr(message).to_owned() }
         };
         return Err(MainError::SandboxLoad { lib, why });
     }
     let library = SandboxLibrary(h);
     // SAFETY: library owns the live handle and the static symbol name is NUL-terminated.
-    let sym = unsafe { libc::dlsym(library.0, c"cef_sandbox_initialize".as_ptr()) };
-    if sym.is_null() {
+    let Some(sym) = (unsafe { loader::symbol(library.0, c"cef_sandbox_initialize") }) else {
         return Err(MainError::NoSandboxInit { lib });
-    }
+    };
     // SAFETY: the live library handle owns both symbols. Resolve cleanup before creating a context.
-    let destroy = unsafe { libc::dlsym(library.0, c"cef_sandbox_destroy".as_ptr()) };
-    if destroy.is_null() {
+    let Some(destroy) = (unsafe { loader::symbol(library.0, c"cef_sandbox_destroy") }) else {
         return Err(MainError::NoSandboxDestroy { lib });
-    }
+    };
     // SAFETY: cef_sandbox_destroy takes the opaque context pointer and returns void (cef_sandbox.h).
-    let destroy: unsafe extern "C" fn(*mut c_void) = unsafe { core::mem::transmute(destroy) };
+    let destroy: unsafe extern "C" fn(*mut c_void) = unsafe { core::mem::transmute(destroy.as_ptr()) };
     // SAFETY: cef_sandbox.h specifies this ABI. The library and CEF's argument storage are live through the call.
     let ctx = unsafe {
-        let init: unsafe extern "C" fn(c_int, *mut *mut c_char) -> *mut c_void = core::mem::transmute(sym);
+        let init: unsafe extern "C" fn(c_int, *mut *mut c_char) -> *mut c_void = core::mem::transmute(sym.as_ptr());
         init(args.argc, args.argv)
     };
     if ctx.is_null() {

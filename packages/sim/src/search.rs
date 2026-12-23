@@ -1,4 +1,4 @@
-//! The search: the sans-IO engine of a check (docs/plan/design/sim.md, "The design").
+//! The search: the sans-IO engine of a check (packages/sim/sim.md, "The design").
 //!
 //! A [`Search`] proposes the cases of a run and takes back what each drew and how it ended; it
 //! runs nothing itself. It runs a given tape alone, or a given seed alone, or the seeds
@@ -589,6 +589,7 @@ pub struct Search {
 }
 
 impl Drop for Search {
+    #[blaze::consumes]
     fn drop(&mut self) {
         let alloc = crate::root_alloc();
         replace_linear(&mut self.reached, CapVec::new()).drop_with(alloc);

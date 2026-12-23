@@ -17,13 +17,18 @@ const Map = @import("../../map.zig").Map;
 pub const Definitions = struct {
     queue: *Queue,
     effects: reach.Effects,
+    /// The calls of the program, by vertex.
+    starts: []const usize,
+    edges: []const u32,
     roots: Map(Def, reach.Node) = .empty,
-    /// By number in `effects`, once `settle` ran.
-    local: []row.Row = &.{},
-    rows: []const row.Row = &.{},
+    /// Once `settle` ran.
+    whole: View = .{},
 
-    pub fn init(queue: *Queue) Definitions {
-        return .{ .queue = queue, .effects = .{
+    /// What each function does by itself and in all, by number in `effects`.
+    const View = struct { starts: []const usize = &.{}, edges: []const u32 = &.{}, local: []row.Row = &.{}, rows: []const row.Row = &.{} };
+
+    pub fn init(queue: *Queue, starts: []const usize, edges: []const u32) Definitions {
+        return .{ .queue = queue, .starts = starts, .edges = edges, .effects = .{
             .a = queue.scratch,
             .q = queue.q,
             .ts = queue.ts,
@@ -56,8 +61,9 @@ pub const Definitions = struct {
         /// What else runs, by number in `effects`.
         rest: []const u32,
     };
-    pub fn givenTo(s: *Definitions, d: Def, args: T) !Given {
+    pub fn givenTo(s: *Definitions, job: u32) !Given {
         const e = &s.effects;
+        const d, const args = s.function(job);
         try s.add(d);
         const seen = try e.a.alloc(bool, e.owns.items.len);
         @memset(seen, false);
@@ -66,6 +72,7 @@ pub const Definitions = struct {
         var rest: std.ArrayList(u32) = .empty;
         var known = true;
         const root = @backingInt(s.roots.get(d).?);
+        const absent = try s.absentIn(job);
         seen[root] = true;
         try left.append(e.a, root);
         while (left.pop()) |i| {
@@ -81,13 +88,78 @@ pub const Definitions = struct {
             };
             try rest.append(e.a, i);
             if (own.lost) known = false;
-            for (e.edges.items[e.starts.items[i]..e.starts.items[i + 1]]) |to| {
-                if (seen[to]) continue;
+            for (e.edges.items[e.starts.items[i]..e.starts.items[i + 1]], e.starts.items[i]..) |to, at| {
+                if (seen[to] or absent.contains(@intCast(at))) continue;
                 seen[to] = true;
                 try left.append(e.a, to);
             }
         }
         return .{ .vertices = if (known) out.items else null, .rest = rest.items };
+    }
+
+    fn function(s: *const Definitions, job: u32) struct { Def, T } {
+        const f = s.queue.ts.get(s.queue.jobs.items[job].key).fn_def;
+        return .{ f.def, f.args };
+    }
+
+    /// The definitions of all that an instance leads to in the program.
+    fn reached(s: *const Definitions, job: u32) !Map(Def, void) {
+        const a = s.effects.a;
+        var out: Map(Def, void) = .empty;
+        const seen = try a.alloc(bool, s.starts.len - 1);
+        @memset(seen, false);
+        var left: std.ArrayList(u32) = .empty;
+        seen[job] = true;
+        try left.append(a, job);
+        while (left.pop()) |v| {
+            if (v < s.queue.jobs.items.len) try out.put(a, s.function(v)[0], {});
+            for (s.edges[s.starts[v]..s.starts[v + 1]]) |to| {
+                if (seen[to]) continue;
+                seen[to] = true;
+                try left.append(a, to);
+            }
+        }
+        return out;
+    }
+
+    /// The edges to impls that do not run in an instance: it leads to none of that definition, or the program has another
+    /// one there.
+    fn absentIn(s: *Definitions, job: u32) !Map(u32, void) {
+        const e = &s.effects;
+        var out: Map(u32, void) = .empty;
+        if (e.choices.items.len == 0) return out;
+        const d, const args = s.function(job);
+        const runs = try s.reached(job);
+        for (e.choices.items) |choice| for (e.edges.items[choice.first..choice.end], choice.first..) |to, at| {
+            if (!runs.contains(e.ts.get(e.keys.items[to].?.term).fn_def.def)) try out.put(e.a, @intCast(at), {});
+        };
+        const seen = try e.a.alloc(bool, e.owns.items.len);
+        @memset(seen, false);
+        var left: std.ArrayList(u32) = .empty;
+        const root = @backingInt(s.roots.get(d).?);
+        seen[root] = true;
+        try left.append(e.a, root);
+        while (left.pop()) |i| {
+            const start = e.starts.items[i];
+            const end = e.starts.items[i + 1];
+            for (e.choices.items) |choice| {
+                if (choice.first < start or choice.end > end) continue;
+                var nothing: std.ArrayList(u32) = .empty;
+                var found = false;
+                for (e.edges.items[choice.first..choice.end], choice.first..) |to, at| switch (try s.placed(e.keys.items[to].?.term, args)) {
+                    .nothing => try nothing.append(e.a, @intCast(at)),
+                    .unknown => {},
+                    .vertex => found = true,
+                };
+                if (found) for (nothing.items) |at| try out.put(e.a, at, {});
+            }
+            for (e.edges.items[start..end], start..) |to, at| {
+                if (seen[to] or out.contains(@intCast(at))) continue;
+                seen[to] = true;
+                try left.append(e.a, to);
+            }
+        }
+        return out;
     }
 
     /// Whether each effect of every generic instance is one of its definition or of what its caller gave. For tests.
@@ -103,11 +175,11 @@ pub const Definitions = struct {
         for (made, 0..) |job, i| {
             const f = queue.ts.get(job.key).fn_def;
             if (trusted[i] != 0 or !s.roots.contains(f.def)) continue;
-            const given = try s.givenTo(f.def, f.args);
+            const given = try s.givenTo(@intCast(i));
             // Two functions that call each other can do so through what was given.
             var sum: row.Row = row.cycle;
             for (given.vertices orelse continue) |v| sum |= rows[v];
-            for (given.rest) |n| sum |= s.local[n];
+            for (given.rest) |n| sum |= s.whole.local[n];
             const left = rows[i] & ~sum;
             if (left == 0) continue;
             queue.out.at = f.def;
@@ -164,24 +236,43 @@ pub const Definitions = struct {
 
     /// `rows` are those of the program, by vertex.
     pub fn settle(s: *Definitions, rows: []const row.Row) !void {
+        s.whole = try s.view(rows, s.effects.starts.items, s.effects.edges.items);
+    }
+    fn view(s: *Definitions, rows: []const row.Row, starts: []const usize, edges: []const u32) !View {
         const e = &s.effects;
         const trusted = try e.a.alloc(row.Row, e.owns.items.len);
-        s.local = try e.a.alloc(row.Row, trusted.len);
-        for (e.owns.items, s.local, trusted) |own, *to, *mask| {
+        const local = try e.a.alloc(row.Row, trusted.len);
+        for (e.owns.items, local, trusted) |own, *to, *mask| {
             to.* = if (own.vertex) |v| rows[v] else own.whole();
             mask.* = own.trusted;
         }
-        s.rows = try graph.settleMasked(row.Row, e.a, e.starts.items, e.edges.items, s.local, row.cycle, trusted);
+        return .{ .starts = starts, .edges = edges, .local = local, .rows = try graph.settleMasked(row.Row, e.a, starts, edges, local, row.cycle, trusted) };
+    }
+    /// The same for one instance, without the impls that others have.
+    pub fn instance(s: *Definitions, job: u32, rows: []const row.Row) !View {
+        const e = &s.effects;
+        const absent = try s.absentIn(job);
+        if (absent.count() == 0) return s.whole;
+        const starts = try e.a.alloc(usize, e.starts.items.len);
+        var edges: std.ArrayList(u32) = .empty;
+        for (starts[0 .. starts.len - 1], 0..) |*start, i| {
+            start.* = edges.items.len;
+            for (e.edges.items[e.starts.items[i]..e.starts.items[i + 1]], e.starts.items[i]..) |to, at| {
+                if (!absent.contains(@intCast(at))) try edges.append(e.a, to);
+            }
+        }
+        starts[starts.len - 1] = edges.items.len;
+        return s.view(rows, starts, edges.items);
     }
 
-    pub fn of(s: *const Definitions, d: Def) row.Row {
-        return s.rows[@backingInt(s.roots.get(d).?)];
+    pub fn of(s: *const Definitions, seen: View, d: Def) row.Row {
+        return seen.rows[@backingInt(s.roots.get(d).?)];
     }
 
     /// A way from `d` to what has the effect `mask`: definitions, then maybe a vertex of the program that has it or leads on.
-    pub fn witness(s: *const Definitions, d: Def, mask: row.Row) !struct { defs: []const Def, vertex: ?u32 } {
+    pub fn witness(s: *const Definitions, seen: View, d: Def, mask: row.Row) !struct { defs: []const Def, vertex: ?u32 } {
         const e = &s.effects;
-        const path = try graph.witness(e.a, e.starts.items, e.edges.items, s.local, s.rows, @backingInt(s.roots.get(d).?), mask);
+        const path = try graph.witness(e.a, seen.starts, seen.edges, seen.local, seen.rows, @backingInt(s.roots.get(d).?), mask);
         const vertex = e.owns.items[path[path.len - 1]].vertex;
         var defs: std.ArrayList(Def) = .empty;
         const q = s.queue.q;

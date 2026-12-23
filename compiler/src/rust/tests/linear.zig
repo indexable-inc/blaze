@@ -74,7 +74,7 @@ const cases = [_]Case{
     .{ "linear_drop", "fn f(b: bool)->Result<(), i32> { let g = Guard(1); if b { return Ok(()); } close(g); Ok(()) }", "match f(true) { Ok(_) => 1, Err(n) => n }" },
     .{ "linear_drop", "fn f(b: bool)->Result<(), i32> { let g = Token(1); if b { return Err(1); } consume(g); Ok(()) }", "match f(true) { Ok(_) => 1, Err(n) => n }" },
     // A place that does not own its contents would lose the value.
-    .{ "linear_lost", "", "let _k = Keep { value: open() }; 0" },
+    .{ "linear_drop", "", "let _k = Keep { value: open() }; 0" },
     .{ "linear_overwrite", "fn set(p: &mut Token) { *p = Token(2); }", "let mut t = open(); set(&mut t); end(t)" },
     .{ null, "fn peek(p: &Token)->i32 { p.0 }", "let t = open(); let n = peek(&t); consume(t); n" },
     .{ "linear_drop", "struct V<T> { p: *const T, o: Owns<T> } fn ends(v: V<Token>)->i32 { 0 }", "0" },
@@ -91,7 +91,7 @@ const instances = [_]Case{
     .{ "conflict", contexts ++ "fn f<T>(h: &mut Heap, value: T) -> &i32 { &h.0 }", "let mut h = Heap(0); *f(&mut h, Buf(1))" },
     .{ "linear_drop", "", "drop(open()); 0" },
     .{ "linear_drop", "", "drop(Wrap { t: open(), n: 1 }); 0" },
-    .{ "linear_lost", "fn forget<T>(x: T) { let _k = Keep { value: x }; }", "forget(open()); 0" },
+    .{ "linear_drop", "fn forget<T>(x: T) { let _k = Keep { value: x }; }", "forget(open()); 0" },
     .{ null, "fn pass<T>(x: T)->T { let y = x; y }", "end(pass(open()))" },
 };
 

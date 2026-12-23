@@ -1,6 +1,6 @@
 //! Zero-`Effect`/`Done`-bridge native `io_uring` SQE planner ([`UringSqePlan`]) and direct
 //! filesystem handler seam ([`DirectFsHandler<'io, 'b, B>`])
-//! (`docs/plan/design/sans-io-machines.md`).
+//! (`packages/machine/sans-io-machines.md`).
 //!
 //! This module proves two structural properties without touching the legacy `Effect`/`Done` enum:
 //! 1. [`UringSqePlan`] lowers typed linear requests (`ReadInto`, `WriteFrom`, `Flush`,
@@ -567,6 +567,7 @@ impl DropWith<Alloc<'_>> for DurableFile {
 }
 
 impl Drop for InMemoryDirectFs<'_> {
+    #[blaze::consumes]
     fn drop(&mut self) {
         replace_linear(&mut self.live, Vec::new()).drop_with_alloc_elems(self.alloc);
         replace_linear(&mut self.durable, Vec::new()).drop_with_alloc_elems(self.alloc);

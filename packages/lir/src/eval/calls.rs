@@ -1,5 +1,4 @@
-//! Calls in the reference evaluator (docs/plan/design/backend-next.md, "Evidence, gap and
-//! pieces", C1): a direct `call` whose callee [`Bodies`] gives is run, so a function with a
+//! Calls in the reference evaluator: a direct `call` whose callee [`Bodies`] gives is run, so a function with a
 //! callee inlined into it can be compared with itself before the inlining.
 //!
 //! The run keeps a stack of the callers waiting on a call, never Rust's own stack: a call

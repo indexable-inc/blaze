@@ -89,6 +89,7 @@ pub struct Marks<'a> {
 }
 
 impl Drop for Marks<'_> {
+    #[blaze::consumes]
     fn drop(&mut self) {
         replace_linear(&mut self.marks, cap::Vec::new()).drop_with(self.alloc);
         replace_linear(&mut self.curves, cap::Vec::new()).drop_with(self.alloc);

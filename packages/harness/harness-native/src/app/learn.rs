@@ -75,6 +75,7 @@ impl Saved {
 }
 
 impl Drop for Saved {
+    #[blaze::consumes]
     fn drop(&mut self) {
         replace_linear(&mut self.courses, cap::Vec::new()).drop_with(self.a.local());
     }

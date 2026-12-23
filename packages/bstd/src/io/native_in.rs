@@ -47,7 +47,7 @@ impl Io {
 }
 
 /// The heap of the old form [`Io::native_in`] (its one caller: blaze-launcher's `main`):
-/// AMBIENT, the one such call left in this file; it goes with it (tools/switches.txt).
+/// AMBIENT, the one such call left in this file; it goes with it (compiler/tools/dev/switches.txt).
 #[cfg(any(target_os = "linux", target_os = "macos", windows))]
 fn until_switched() -> blaze_own::SharedAlloc<'static> {
     blaze_own::SharedAlloc::global()

@@ -2,7 +2,7 @@
 //! `ByteLen`, `MaxBytes`), `#[blaze::args]` `*Opts` builders, owned DMA buffers (`DmaBuf`), and
 //! generic [`DriverHandler<'io, 'd, D>`] driving machines over any [`crate::Driver`] (`Native`,
 //! `Threads`, `Kqueue`, `Uring`, or `Sim`)
-//! (`docs/plan/design/sans-io-machines.md`, sections 3–4).
+//! (`packages/machine/sans-io-machines.md`, sections 3–4).
 //!
 //! Key guarantees:
 //! - Every DMA request (`ReadInto`, `WriteFrom`, `ReadAll`, `WriteDurable`, `SendFrom`,
@@ -101,6 +101,7 @@ pub struct DmaBuf<'a> {
 }
 
 impl Drop for DmaBuf<'_> {
+    #[blaze::consumes]
     fn drop(&mut self) {
         replace_linear(&mut self.bytes, Vec::new()).drop_with(self.alloc);
     }

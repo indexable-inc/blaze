@@ -1,4 +1,4 @@
-//! docs/language/ownership.md. Every pair shares its inputs and expected result.
+//! packages/site-web/guides/ownership.md. Every pair shares its inputs and expected result.
 const std = @import("std");
 const rust = @import("../mod.zig");
 const programs = @import("programs.zig");

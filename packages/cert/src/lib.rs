@@ -1,5 +1,4 @@
-//! A trait goal's check result as a checkable certificate (docs/plan/design/certificates.md;
-//! plan rows V1 and X2 of docs/plan/design/runtime.md).
+//! A trait goal's check result as a checkable certificate.
 //!
 //! | module | what |
 //! |---|---|

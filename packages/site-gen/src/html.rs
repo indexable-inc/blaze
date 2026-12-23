@@ -225,8 +225,35 @@ impl<'a> Citations<'a> {
 }
 
 impl Drop for Citations<'_> {
+    #[blaze::consumes]
     fn drop(&mut self) {
         replace_linear(&mut self.order, Vec::new()).drop_with(self.alloc);
+    }
+}
+
+/// Guide siblings are site pages. Checkout files live on GitHub.
+fn write_inline_href(out: &mut RenderBuffer<'_>, served: Served, href: &str) {
+    let href = crate::href::safe_href(href);
+    let (file, _) = href.split_once('#').unwrap_or((href, ""));
+    if file.is_empty() || file.starts_with('/') || file.contains(':') {
+        write_href(out, served, href);
+    } else if file.ends_with(".md") && !file.contains('/') {
+        write_escaped(out, file.trim_end_matches(".md"));
+        write_escaped(out, &href[file.len()..]);
+    } else {
+        out.push_str("https://github.com/indexable-inc/blaze/");
+        out.push_str(if file.ends_with('/') { "tree/main/" } else { "blob/main/" });
+        let (base, tail) = if let Some(rest) = href.strip_prefix("../../../") {
+            ("", rest)
+        } else if let Some(rest) = href.strip_prefix("../../") {
+            ("packages/", rest)
+        } else if let Some(rest) = href.strip_prefix("../") {
+            ("packages/site-web/", rest)
+        } else {
+            ("packages/site-web/guides/", href)
+        };
+        out.push_str(base);
+        write_escaped(out, tail);
     }
 }
 
@@ -335,7 +362,7 @@ fn render_inline_at<'a>(
                     if let Some((href, end)) = closing(text, after + 1, ")", &mut next_paren) {
                         let external = href.starts_with("https://") || href.starts_with("http://");
                         out.push_str("<a href=\"");
-                        write_href(out, served, href);
+                        write_inline_href(out, served, href);
                         out.push('"');
                         if external {
                             out.push_str(" target=\"_blank\" rel=\"noopener noreferrer\"");

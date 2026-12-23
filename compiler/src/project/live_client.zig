@@ -32,6 +32,10 @@ pub const Client = struct {
     frame: *wire.Frame,
     slots: []Slot,
     requester: ?c_int = null,
+    observer: ?struct {
+        context: *anyopaque,
+        output: *const fn (*anyopaque, @import("events.zig").Stream, []const u8) anyerror!void,
+    } = null,
 
     /// Keep the arena alive through close. Include the module directory in may.read.
     pub fn start(a: std.mem.Allocator, io: std.Io, may: confined.May, blaze: []const u8) !Client {
@@ -64,13 +68,20 @@ pub const Client = struct {
     fn receive(self: *Client) !Reply {
         const f = self.frame;
         if (!try f.receive(self.output)) return error.HostPipe;
-        const r: Reply = .{ .status = try f.tag(wire.Status), .depth = try f.get(u32), .memory = try f.get(u64), .slots = try f.slots(self.slots), .shown = try f.string(), .output = try f.string() };
+        var r: Reply = .{ .status = try f.tag(wire.Status), .depth = try f.get(u32), .memory = try f.get(u64), .slots = try f.slots(self.slots), .code = try f.get(u32) };
+        const signal = try f.get(u32);
+        if (signal != 0) r.signal = signal;
+        const exit = try f.get(u16);
+        if (exit != 256) r.exit_status = std.math.cast(u8, exit) orelse return error.HostFrame;
+        r.shown = try f.string();
+        r.output = try f.string();
+        r.stderr = try f.string();
         try f.finish();
         return r;
     }
     pub fn run(self: *Client, path: []const u8, slots: []const Slot, limits: Limits) !Reply {
         if (self.requester) |fd| if (try disconnected(fd, -1, 0)) return error.CellCancelled;
-        try self.request(if (self.requester == null) .run else .trial);
+        try self.request(if (self.requester == null) .run else if (self.observer != null) .watch else .trial);
         const f = self.frame;
         try f.putString(path);
         try f.putSlots(slots);
@@ -80,12 +91,32 @@ pub const Client = struct {
         try f.put(u32, limits.output);
         const fd = self.requester orelse return self.exchange();
         try f.send(self.input);
-        const lost = try disconnected(fd, self.output, -1);
-        if (lost) {
-            try self.request(.cancel);
-            try f.send(self.input);
+        return self.guarded(fd);
+    }
+    fn guarded(self: *Client, fd: c_int) !Reply {
+        const f = self.frame;
+        var lost = false;
+        var failure: ?anyerror = null;
+        const first = while (true) {
+            if (!lost and (failure != null or try disconnected(fd, self.output, -1))) {
+                lost = true;
+                try self.request(.cancel);
+                try f.send(self.input);
+            }
+            const r = try self.receive();
+            if (r.status != .piece) break r;
+            const observer = self.observer orelse return error.HostFrame;
+            if (failure == null) {
+                const err = r.stderr.len != 0;
+                observer.output(observer.context, if (err) .Err else .Out, if (err) r.stderr else r.output) catch |why| {
+                    failure = why;
+                };
+            }
+        };
+        if (failure) |why| {
+            if (first.status == .prepared) _ = try self.receive();
+            return why;
         }
-        const first = try self.receive();
         if (first.status != .prepared) return first;
         if (lost) return self.receive();
         try self.request(if (try disconnected(fd, -1, 0)) .cancel else .commit);

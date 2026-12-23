@@ -6,6 +6,8 @@ const S = []const u8;
 const A = std.mem.Allocator;
 
 pub const Project = struct {
+    /// The code can write `NAME_json` for the package in the folder `json`. It is also the whole name of its crate.
+    name: S = "",
     edition: S = "blaze-2027",
     uses: []const Use = &.{},
     packages: []const Override = &.{},
@@ -18,6 +20,7 @@ pub const Use = struct {
     default_features: bool = true,
 };
 
+/// Features of a package here that this project turns on, for each program that uses it.
 pub const Override = struct {
     name: S,
     features: []const S = &.{},
@@ -25,18 +28,26 @@ pub const Override = struct {
 
 pub fn parse(a: A, bytes: S, why: *S) !Project {
     var r = try Reader.start(a, bytes, "Project", error.ExpectedProject);
-    const Field = enum { edition, uses, packages };
+    const Field = std.meta.FieldEnum(Project);
     var seen = std.EnumArray(Field, bool).initFill(false);
     var result: Project = .{};
     while (try r.field(Field, &seen, why)) |field| {
         switch (field) {
+            .name => {
+                result.name = try r.string();
+                for (result.name) |c| if (!std.ascii.isAlphanumeric(c) and c != '_' and c != '-') return error.InvalidPackageName;
+                if (result.name.len == 0) return error.InvalidPackageName;
+            },
             .edition => result.edition = try r.string(),
             .uses => result.uses = try table(&r, Use, why),
             .packages => result.packages = try table(&r, Override, why),
         }
         try r.comma();
     }
-    try r.finish(!seen.get(.edition) or !seen.get(.uses) or !seen.get(.packages), error.ExpectedEndOfProject);
+    const all = for (std.enums.values(Field)) |field| {
+        if (!seen.get(field)) break false;
+    } else true;
+    try r.finish(!all, error.ExpectedEndOfProject);
     return result;
 }
 
@@ -44,10 +55,7 @@ fn table(r: *Reader, comptime Entry: type, why: *S) ![]const Entry {
     if (!r.take(.l_brace)) return error.ExpectedTable;
     var entries: std.StringArrayHashMapUnmanaged(Entry) = .empty;
     while (!r.take(.r_brace)) {
-        const name = if (r.take(.ident)) r.lexed.slice(r.bytes, r.i - 1) else try r.string();
-        if (name.len == 0) return error.InvalidPackageName;
-        for (name) |c| if (!std.ascii.isAlphanumeric(c) and c != '_' and c != '-') return error.InvalidPackageName;
-        if (!r.take(.colon)) return error.ExpectedColon;
+        const name = try r.key();
         const entry = try entries.getOrPut(r.a, name);
         if (entry.found_existing) return error.DuplicateField;
         entry.value_ptr.* = if (Entry == Use) try dependency(r, name, why) else try package(r, name, why);
@@ -64,7 +72,7 @@ fn dependency(r: *Reader, name: S, why: *S) !Use {
         while (try r.field(Field, &seen, why)) |field| {
             switch (field) {
                 .version => dep.version = try r.string(),
-                .features => dep.features = try features(r),
+                .features => dep.features = try r.strings(),
                 .default_features => dep.default_features = if (r.take(.kw_true)) true else if (r.take(.kw_false)) false else return error.ExpectedBoolean,
             }
             try r.comma();
@@ -91,23 +99,13 @@ fn package(r: *Reader, name: S, why: *S) !Override {
     var result: Override = .{ .name = name };
     while (try r.field(Field, &seen, why)) |field| {
         switch (field) {
-            .features => result.features = try features(r),
+            .features => result.features = try r.strings(),
         }
         try r.comma();
     }
     _ = r.take(.dot_dot);
     if (!r.take(.r_brace)) return error.ExpectedEndOfTable;
     return result;
-}
-
-fn features(r: *Reader) ![]const S {
-    if (!r.take(.l_bracket)) return error.ExpectedFeatureList;
-    var list: std.ArrayList(S) = .empty;
-    while (!r.take(.r_bracket)) {
-        try list.append(r.a, try r.string());
-        if (r.tag() != .r_bracket and !r.take(.comma)) return error.ExpectedComma;
-    }
-    return list.items;
 }
 
 test "project.bl reads external pins and package features" {

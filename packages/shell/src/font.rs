@@ -4,12 +4,9 @@
 //! incrementally to Metal.
 
 use std::collections::HashMap;
-use core::ptr::NonNull;
 
 use blaze_ui::shaders::GlyphInst;
-use objc2_core_foundation::{CFRange, CFRetained, CFString, CGPoint, CGSize};
-use objc2_core_graphics::CGContext;
-use objc2_core_text::{CTFont, CTFontOrientation, CTFontUIFontType};
+use crate::graphics::{self as cg, CFRange, Cf, CFString, CGPoint, CGSize, CTFont};
 
 use crate::{count_f32, finite_f32, pixel_count};
 use crate::view::{CellMetrics, FontSetId, TextFace, TextRun};
@@ -72,12 +69,12 @@ pub struct Slot {
 }
 
 struct Fonts {
-    mono: [CFRetained<CTFont>; 4],
-    mono_small: [CFRetained<CTFont>; 2],
-    ui: [CFRetained<CTFont>; 2],
-    ui_small: [CFRetained<CTFont>; 2],
-    heading: CFRetained<CTFont>,
-    chrome: [CFRetained<CTFont>; 2],
+    mono: [Cf<CTFont>; 4],
+    mono_small: [Cf<CTFont>; 2],
+    ui: [Cf<CTFont>; 2],
+    ui_small: [Cf<CTFont>; 2],
+    heading: Cf<CTFont>,
+    chrome: [Cf<CTFont>; 2],
     metrics: Metrics,
     mono_small_m: FaceMetrics,
     mono_small_cell_w: usize,
@@ -148,30 +145,26 @@ impl GlyphAtlas {
     }
 }
 
-fn pick_font(names: &[&str], px: f64) -> CFRetained<CTFont> {
+fn pick_font(names: &[&str], px: f64) -> Cf<CTFont> {
     for name in names {
-        let s = CFString::from_str(name);
+        let Some(s) = CFString::new(name) else { continue };
         // SAFETY: valid font PostScript name and positive size, null transform matrix.
-        let f = unsafe { CTFont::with_name(&s, px, core::ptr::null()) };
-        // SAFETY: plain CoreText getter on a live `CTFont`.
-        let got = unsafe { f.post_script_name() }.to_string();
+        let f = unsafe { cg::CTFontCreateWithName(&s, px, core::ptr::null()) };
+        let got = cg::CTFontCopyPostScriptName(&f).to_string();
         if got.eq_ignore_ascii_case(name) {
             return f;
         }
     }
-    let s = CFString::from_str("Menlo-Regular");
+    let s = CFString::new("Menlo-Regular").unwrap_or_else(|| {
+        extern crate alloc;
+        alloc::alloc::handle_alloc_error(core::alloc::Layout::new::<[u8; 13]>())
+    });
     // SAFETY: valid fallback system font name and positive size, null matrix.
-    unsafe { CTFont::with_name(&s, px, core::ptr::null()) }
+    unsafe { cg::CTFontCreateWithName(&s, px, core::ptr::null()) }
 }
 
-fn pick_ui_font(px: f64, bold: bool) -> CFRetained<CTFont> {
-    let ui_type = if bold {
-        CTFontUIFontType::EmphasizedSystem
-    } else {
-        CTFontUIFontType::System
-    };
-    // SAFETY: valid `CTFontUIFontType` and positive size, null language string -> native Apple SF Pro.
-    if let Some(f) = unsafe { CTFont::new_ui_font_for_language(ui_type, px, None) } {
+fn pick_ui_font(px: f64, bold: bool) -> Cf<CTFont> {
+    if let Some(f) = cg::ui_font(px, bold) {
         return f;
     }
     if bold {
@@ -189,33 +182,22 @@ fn glyph_of(f: &CTFont, ch: char) -> Option<u16> {
     let mut glyphs = [0u16; 2];
     // SAFETY: both buffers hold two UTF-16/glyph slots; at most `n <= 2` are read/written.
     let found = unsafe {
-        f.glyphs_for_characters(
-            NonNull::from(&mut units).cast(),
-            NonNull::from(&mut glyphs).cast(),
-            n,
-        )
+        cg::CTFontGetGlyphsForCharacters(f, units.as_ptr(), glyphs.as_mut_ptr(), n) != 0
     };
     glyphs.first().copied().filter(|&g| found && g != 0)
 }
 
 fn advance_of(f: &CTFont, g: u16) -> f64 {
-    let mut gg = g;
     let mut adv = CGSize { width: 0.0, height: 0.0 };
     // SAFETY: single glyph and single advance output pointer on a live `CTFont`.
     unsafe {
-        f.advances_for_glyphs(
-            CTFontOrientation::Default,
-            NonNull::from(&mut gg),
-            &mut adv,
-            1,
-        );
+        cg::CTFontGetAdvancesForGlyphs(f, 0, &g, &mut adv, 1);
     }
     adv.width.max(1.0).min(f64::from(count_f32(ATLAS)))
 }
 
 fn measure_face_metrics(f: &CTFont, mono_baseline: f64) -> FaceMetrics {
-    // SAFETY: plain metric getters on a live `CTFont`.
-    let (ascent, descent, leading) = unsafe { (f.ascent(), f.descent(), f.leading()) };
+    let (ascent, descent, leading) = (cg::CTFontGetAscent(f), cg::CTFontGetDescent(f), cg::CTFontGetLeading(f));
     let h = pixel_count((ascent + descent + leading).ceil().max(1.0)).min(ATLAS);
     let baseline = (ascent + leading / 2.0).round();
     let space_adv = glyph_of(f, ' ')
@@ -284,8 +266,7 @@ impl Fonts {
             ),
         ];
         let [f, bold_font, ..] = &mono;
-        // SAFETY: plain metric getters on a live `CTFont`.
-        let (ascent, descent, leading) = unsafe { (f.ascent(), f.descent(), f.leading()) };
+        let (ascent, descent, leading) = (cg::CTFontGetAscent(f), cg::CTFontGetDescent(f), cg::CTFontGetLeading(f));
         let g = glyph_of(f, 'M').unwrap_or(0);
         let cell_w = pixel_count(advance_of(f, g).round().max(1.0));
         let cell_h = pixel_count((ascent + descent + leading).ceil().max(1.0)).min(ATLAS);
@@ -295,10 +276,8 @@ impl Fonts {
         // Compact `0.84×` monospace of the exact same primary font family for scrollback table
         // headers, badges, and metadata pills (keeps the scrollback canvas 100% unified monospace!).
         let mono_small_px = px * 0.84;
-        // SAFETY: `post_script_name` is a plain getter on a live, retained `CTFont`.
-        let mono_small_reg_name = unsafe { f.post_script_name() }.to_string();
-        // SAFETY: `post_script_name` is a plain getter on a live, retained `CTFont`.
-        let mono_small_bold_name = unsafe { bold_font.post_script_name() }.to_string();
+        let mono_small_reg_name = cg::CTFontCopyPostScriptName(f).to_string();
+        let mono_small_bold_name = cg::CTFontCopyPostScriptName(bold_font).to_string();
         let mono_small = [
             pick_font(&[mono_small_reg_name.as_str(), "SFMono-Regular", "Menlo-Regular"], mono_small_px),
             pick_font(&[mono_small_bold_name.as_str(), "SFMono-Bold", "Menlo-Bold"], mono_small_px),
@@ -582,10 +561,10 @@ impl Fonts {
         let (font, glyph) = match glyph_of(&base_font, key.ch) {
             Some(g) => (base_font, g),
             None => {
-                let s = CFString::from_str(key.ch.encode_utf8(&mut [0; 4]));
+                let s = CFString::new(key.ch.encode_utf8(&mut [0; 4]))?;
                 // SAFETY: live `CTFont` and a valid UTF-16 range inside `s`.
                 let fb = unsafe {
-                    base_font.for_string(&s, CFRange { location: 0, length: s.length() })
+                    cg::CTFontCreateForString(&base_font, &s, CFRange { location: 0, length: cg::CFStringGetLength(&s) })
                 };
                 let g = glyph_of(&fb, key.ch)?;
                 (fb, g)
@@ -609,15 +588,14 @@ impl Fonts {
         let (x, y) = atlas.reserve(w, h)?;
 
         let buf = crate::image_atlas::with_gray_bitmap(w, h, |ctx| {
-            CGContext::set_should_antialias(Some(ctx), true);
-            CGContext::set_allows_font_smoothing(Some(ctx), false);
-            CGContext::set_gray_fill_color(Some(ctx), 1.0, 1.0);
-            let mut g = glyph;
+            cg::CGContextSetShouldAntialias(ctx, true);
+            cg::CGContextSetAllowsFontSmoothing(ctx, false);
+            cg::CGContextSetGrayFillColor(ctx, 1.0, 1.0);
             // CoreGraphics origin is bottom-left; baseline sits `descent` above bottom.
-            let mut at = CGPoint { x: pad_l, y: f64::from(count_f32(h)) - baseline };
+            let at = CGPoint { x: pad_l, y: f64::from(count_f32(h)) - baseline };
             // SAFETY: one glyph and one point; `ctx` is a valid bitmap context.
             unsafe {
-                font.draw_glyphs(NonNull::from(&mut g), NonNull::from(&mut at), 1, ctx);
+                cg::CTFontDrawGlyphs(&font, &glyph, &at, 1, ctx);
             }
         })?;
         if buf.iter().all(|&a| a == 0) {

@@ -62,6 +62,7 @@ pub struct OwnedVec<T, A: Allocator> {
 }
 
 impl<T, A: Allocator> Drop for OwnedVec<T, A> {
+    #[blaze::consumes]
     fn drop(&mut self) {
         let storage = Erased::new(&self.alloc);
         replace_linear(&mut self.values, cap::Vec::new()).drop_with(storage.handle());

@@ -15,8 +15,7 @@ doctest = false
 
 # Adapters to crates from outside the workspace, which the crates above turn on (the root
 # manifest's `blaze-hash` entry): with none on, this crate's dependencies are blaze-own and
-# blaze-swiss, workspace crates with no dependency from outside it (docs/plan/design/bottom.md,
-# "Also decided on 2026-11-15").
+# blaze-swiss, workspace crates with no dependency from outside it.
 [features]
 # (`serde`, serde's forms of `Map` and `Set`, was removed on 2026-11-20: `hash_set` says why.)
 # `SharedMap`, `SharedSet` and `SharedByHash`: sharded tables read with no lock (`shared`),
@@ -39,7 +38,7 @@ blaze-own = { workspace = true, features = ["std", "testing"] }
 blaze-sim.workspace = true
 # What `fold` is a port of: `fold_is_foldhash` holds it to this, and `hash_cost` measures its
 # random-seeded form.
-foldhash.workspace = true
+foldhash = { package = "blaze-foldhash", path = "../foldhash" }
 
 [lints]
 workspace = true

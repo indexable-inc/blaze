@@ -1,4 +1,4 @@
-//! The simulated disk's ledger (docs/plan/design/std.md, "Files: whether bytes reached the
+//! The simulated disk's ledger (packages/bstd/std.md, "Files: whether bytes reached the
 //! disk is in the type"): what blaze-core's simulation does not model and a test of file code
 //! must be able to assert.
 //!

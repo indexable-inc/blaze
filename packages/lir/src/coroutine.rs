@@ -1,4 +1,4 @@
-//! The coroutine pass (decision D73; docs/plan/design/coroutines.md): one body with
+//! The coroutine pass: one body with
 //! `suspend`s in, the state's layout and two ordinary functions out.
 //!
 //! # In
@@ -458,6 +458,7 @@ impl<A: Allocator> OwnedLayout<A> {
 }
 
 impl<A: Allocator> Drop for OwnedLayout<A> {
+    #[blaze::consumes]
     fn drop(&mut self) {
         let arena = Erased::new(&self.alloc);
         let empty = self.layout.empty();

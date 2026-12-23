@@ -39,8 +39,14 @@ fn exercise(client: *Client, paths: []const []const u8, quit: bool) !void {
     try equal("A", first.shown);
     try equal("log", first.output);
     if (quit) {
-        try expect((try client.run(paths[1], &.{.{ .id = 1, .size = 8, .alignment = 8 }}, .{})).status == .panic_cell);
-        try expect((try client.run(paths[2], &.{}, .{})).status == .crash);
+        const probe = try client.run(paths[1], &.{.{ .id = 1, .size = 8, .alignment = 8 }}, .{});
+        try expect(probe.status == .panic_cell and probe.code == 3);
+        try equal("B", probe.shown);
+        const crash = try client.run(paths[2], &.{}, .{});
+        try expect(crash.status == .crash and crash.signal != null);
+        try equal("did: PermissionDenied\né", crash.output);
+        try equal("half", crash.stderr);
+        try equal("", crash.shown);
         try expect((try client.run(paths[3], &.{}, .{ .cpu_ms = 100 })).status == .cpu);
         try expect((try client.run(paths[4], &.{}, .{ .output = 2 })).status == .output_limit);
         try expect((try client.run(paths[4], &.{}, .{ .output = 3 })).status == .output_limit);

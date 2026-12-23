@@ -1,4 +1,4 @@
-//! blaze's sans-IO core (docs/plan.md section 3, docs/plan.md).
+//! blaze's sans-IO core.
 //!
 //! A state machine of blaze's (the build's plane, a journal, the store's index) does no IO,
 //! reads no clock and starts no thread. It asks for IO by pushing [`Effect`]s, each with a
@@ -17,7 +17,7 @@
 //!
 //! On Windows [`iocp::Iocp`]. Each target's is its [`Native`] driver.
 //!
-//! Unsafe code (docs/plan/design/unsafe.md): each
+//! Unsafe code (compiler/src/rust/unsafe.md): each
 //! driver of a kernel interface is one module allowed it below, as are `fs::mapped`,
 //! `process::spawn`, `raw`'s single calls and `name_text`'s packed Arc. The rest of the crate,
 //! the threads driver and the simulation with it, is safe Rust.
@@ -1131,7 +1131,7 @@ pub enum Effect {
     /// `file` made (or cut, or grown) to exactly `len` zero bytes and mapped read-write and
     /// shared: completes with [`Done::MappedWrite`], whose [`MappingWrite::bytes_mut`] are the
     /// file's bytes. How a task writes a large record once, straight into the file that will
-    /// hold it (docs/plan/design/fetch.md, "Writing a record in place"; [`reserve`] is the
+    /// hold it ([`reserve`] is the
     /// protocol over it).
     ///
     /// What is written through it is the file's, but durable only once a [`Effect::Sync`] of
@@ -1970,7 +1970,7 @@ pub enum Sandbox {
 }
 
 /// What a sandboxed process read, recorded by its sandbox: its result is keyed by exactly
-/// these (docs/plan.md section 6.5), so the paths are as the process named them.
+/// these, so the paths are as the process named them.
 #[derive(Clone, Default, PartialEq, Eq, Debug)]
 pub struct Traced(std::sync::Arc<TraceData>);
 
@@ -2307,7 +2307,7 @@ impl fmt::Display for Access {
 /// The effects themselves still say it in their names ([`Effect::Write`] and
 /// [`Effect::Rename`] are `Yes`, [`Effect::WriteUnsynced`] and [`Effect::RenameUnsynced`]
 /// `No`, [`Effect::WriteBack`] after either `Started`); one argument on each is bstd's shape
-/// (docs/plan/design/std.md, "Files: whether bytes reached the disk is in the type"), and
+/// (packages/bstd/std.md, "Files: whether bytes reached the disk is in the type"), and
 /// folding the variants is a port of every constructor in the workspace of its own.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Durable {
@@ -3009,8 +3009,7 @@ fn some<T>(option: Option<T>) -> T {
 #[cfg(test)]
 mod tests;
 
-/// Counts each test thread's allocations, for the allocation-budget tests
-/// (docs/plan.md).
+/// Counts each test thread's allocations, for the allocation-budget tests.
 #[cfg(test)]
 #[global_allocator]
 static ALLOC: blaze_alloc_count::Counting = blaze_alloc_count::Counting;

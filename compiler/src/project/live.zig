@@ -1,4 +1,4 @@
-//! Modules on disk and `packages/live`, which loads them: docs/plan/design/live-code.md.
+//! Modules on disk and `packages/live`, which loads them: packages/live/live-code.md.
 const std = @import("std");
 const commands = @import("commands.zig");
 const confined = @import("confined.zig");

@@ -1,5 +1,5 @@
 //! A directory's listing with every entry's stamp from `getattrlistbulk`, macOS's one call for
-//! names and attributes together ([`crate::Effect::Entries`]; docs/macos.md, "File operations").
+//! names and attributes together ([`crate::Effect::Entries`]).
 //!
 //! The listing was `readdir` and one `fstatat` per entry: a system call per name. One
 //! `getattrlistbulk` fills a buffer with as many entries as fit, each its name and the

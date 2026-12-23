@@ -1,6 +1,6 @@
 //! The entry on the simulation ([`crate::entry::run_in`]): a program's `main` run in a
 //! simulated world with no process, which is how a program of the blaze edition is tested
-//! (docs/plan/design/std.md, "The blaze edition: opting in"). The process's side
+//! (packages/bstd/std.md, "The blaze edition: opting in"). The process's side
 //! ([`crate::entry::run`]: the native world, standard error, the exit status) needs a real
 //! process and is crates/blaze-engine/tests/repro.rs's.
 

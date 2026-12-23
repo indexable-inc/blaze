@@ -1,6 +1,5 @@
 //! Pools: a slab per type with free lists, a cache per worker in front, refilled and returned
-//! 64 objects at a time (docs/plan/design/memory.md, "fixed-size objects that come and
-//! go").
+//! 64 objects at a time.
 //!
 //! A [`Pool<T>`] owns a reserved region of slots that never moves, so a slot's address and its
 //! `u32` index are stable. Each worker allocates and frees through a [`Cache`] of its own: a
@@ -697,8 +696,7 @@ struct Retired {
 }
 
 /// Objects of one pool that were unlinked while readers may still hold them, each kept in its
-/// slot until its grace has passed (docs/plan/design/end-state.md D179: task boundaries
-/// reclaim memory), then dropped and its slot returned directly to the pool. For
+/// slot until its grace has passed, then dropped and its slot returned directly to the pool. For
 /// one owner (a writer of the table they were unlinked from).
 ///
 /// Graces are held in start order, so the passed ones are a prefix and [`Limbo::collect`]

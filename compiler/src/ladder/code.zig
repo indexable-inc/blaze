@@ -10,8 +10,7 @@ const Spent = @import("keys.zig").Spent;
 const library = @import("../project/library.zig");
 const packages = @import("packages.zig");
 const oracle = @import("../rust/rustc.zig");
-const Image = @import("../codegen/executable.zig").Image;
-const arm = @import("../codegen/aarch64.zig");
+const pipeline = @import("../codegen/native.zig");
 const jit = @import("../codegen/jit.zig");
 const work = @import("../fast/work_pool.zig");
 const ladder = @import("mod.zig");
@@ -47,7 +46,7 @@ pub fn worker(a: A, file: S) !u8 {
         if (std.mem.eql(u8, sample.file, file)) break sample.source;
     } else return error.UnknownFixture;
     try compile.single(a, source, null, &product);
-    var image = try arm.compileModule(a, &product.module, .native, .native());
+    var image = (try pipeline.emit(a, .aarch64_macos, &product.module, .build)).aarch64_macos;
     defer image.deinit(a);
     var code = try jit.JitArena.loadNamed(a, &image, &product.module);
     defer code.deinit();
@@ -73,7 +72,7 @@ pub fn native(a: A, io: Io, args: []const S, w: *Io.Writer, home: S) !u8 {
         return 1;
     };
     var hits: usize = 0;
-    var image = try @import("../rust/mono/native.zig").compile(a, io, home, .aarch64_macos, &out.module, &hits);
+    var image = try pipeline.compile(a, io, home, .aarch64_macos, &out.module, &hits);
     defer image.deinit(a);
     var stats: Stats = .{};
     stats.add(out, start);
@@ -182,7 +181,7 @@ const Batch = struct {
             try w.print("{s} at definition {d}\n", .{ product.fault orelse @errorName(err), product.at.index });
             return err;
         };
-        const image: Image = .{ .aarch64_macos = try arm.compileModule(a, &product.module, .native, .native()) };
+        const image = try pipeline.emit(a, .aarch64_macos, &product.module, .build);
         // A core of its own, without a panic runtime.
         return oracle.compare(a, io, b.oracles, f.source, &.{ try std.process.executablePathAlloc(io, a), flag, f.file }, &image, product.entry, .abort, w);
     }

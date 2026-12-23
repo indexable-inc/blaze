@@ -1,10 +1,10 @@
 diff --git a/DIGEST b/DIGEST
 new file mode 100644
-index 0000000000000000000000000000000000000000..7370ccbfe2950c45c3cc35d0bd1d4a1c376055cd
+index 0000000000000000000000000000000000000000..67f2362546942803645941d1ed5d192af6ea3718
 --- /dev/null
 +++ b/DIGEST
 @@ -0,0 +1 @@
-+eb28cd12fe904e91c42968e344d5ec0456297f7ed84814b6e10094211d80f79a
++a48021be01c8b03580d4f0f56c51fa926efd6ab719e3c73ff2402a91d5baf94f
 diff --git a/UPSTREAM b/UPSTREAM
 new file mode 100644
 index 0000000000000000000000000000000000000000..48880a38211485ecce31f4c4bb513591d999e730
@@ -514,6 +514,19 @@ index 4974f62f15bcd89e391716f51b1b256afb86cbeb..cc0da5ac3671a6299d87370ee8b18288
  pub mod index;
  pub mod marker;
  pub mod ops;
+diff --git a/core/src/mem/manually_drop.rs b/core/src/mem/manually_drop.rs
+index 3fb844c7c2927876ad082f2ba904e51d520a0f1e..3a5ed5e0eac3e8c46b29f0872a39b69c32274936 100644
+--- a/core/src/mem/manually_drop.rs
++++ b/core/src/mem/manually_drop.rs
+@@ -154,6 +154,8 @@ use crate::ptr;
+ #[repr(transparent)]
+ #[rustc_pub_transparent]
+ pub struct ManuallyDrop<T: ?Sized> {
++    // Whoever holds the wrapper ends the value, so nobody owes it.
++    #[blaze::consumes]
+     value: T,
+ }
+ 
 diff --git a/core/src/num/arbitrary.rs b/core/src/num/arbitrary.rs
 new file mode 100644
 index 0000000000000000000000000000000000000000..c75641005fd87b28fbbbed0a9f4b13a60b45801a
@@ -2580,10 +2593,23 @@ index b9c21ab2d6a650c00f9963eccb9207b3153bb08e..392b96ed1ecde8d3fa623beda2fe0ff4
          // simply always called `rand::thread_rng().gen()` twice. In #31356 it
          // was discovered, however, that because we re-seed the thread-local RNG
 diff --git a/std/src/io/stdio.rs b/std/src/io/stdio.rs
-index f72a55366bfdd8b08b7dddc599f7647158a70413..70688e9786917ae93fdc34c93a015e9f605762cf 100644
+index f72a55366bfdd8b08b7dddc599f7647158a70413..83886b68fc6606ccc8a6e5516d107f4783893614 100644
 --- a/std/src/io/stdio.rs
 +++ b/std/src/io/stdio.rs
-@@ -340,6 +340,7 @@ pub struct StdinLock<'a> {
+@@ -127,10 +127,12 @@ impl Read for StdinRaw {
+         handle_ebadf(self.0.read_buf_exact(buf), || Err(io::Error::READ_EXACT_EOF))
+     }
+ 
++    #[blaze::footprint(child_input, trusted = "the parent supplies the streams and complete input")]
+     fn read_to_end(&mut self, buf: &mut Vec<u8>) -> io::Result<usize> {
+         handle_ebadf(self.0.read_to_end(buf), || Ok(0))
+     }
+ 
++    #[blaze::footprint(child_input, trusted = "the parent supplies the streams and complete input")]
+     fn read_to_string(&mut self, buf: &mut String) -> io::Result<usize> {
+         handle_ebadf(self.0.read_to_string(buf), || Ok(0))
+     }
+@@ -340,6 +342,7 @@ pub struct StdinLock<'a> {
  #[stable(feature = "rust1", since = "1.0.0")]
  pub fn stdin() -> Stdin {
      static INSTANCE: OnceLock<Mutex<BufReader<StdinRaw>>> = OnceLock::new();
@@ -2591,7 +2617,7 @@ index f72a55366bfdd8b08b7dddc599f7647158a70413..70688e9786917ae93fdc34c93a015e9f
      Stdin {
          inner: INSTANCE.get_or_init(|| {
              Mutex::new(BufReader::with_capacity(stdio::STDIN_BUF_SIZE, stdin_raw()))
-@@ -373,6 +374,7 @@ impl Stdin {
+@@ -373,6 +376,7 @@ impl Stdin {
      pub fn lock(&self) -> StdinLock<'static> {
          // Locks this handle with 'static lifetime. This depends on the
          // implementation detail that the underlying `Mutex` is static.
@@ -2599,7 +2625,44 @@ index f72a55366bfdd8b08b7dddc599f7647158a70413..70688e9786917ae93fdc34c93a015e9f
          StdinLock { inner: self.inner.lock().unwrap_or_else(|e| e.into_inner()) }
      }
  
-@@ -714,6 +716,7 @@ static STDOUT: OnceLock<ReentrantLock<RefCell<LineWriter<StdoutRaw>>>> = OnceLoc
+@@ -457,9 +461,11 @@ impl Read for Stdin {
+     fn is_read_vectored(&self) -> bool {
+         self.lock().is_read_vectored()
+     }
++    #[blaze::footprint(child_input, trusted = "the parent supplies the streams and complete input")]
+     fn read_to_end(&mut self, buf: &mut Vec<u8>) -> io::Result<usize> {
+         self.lock().read_to_end(buf)
+     }
++    #[blaze::footprint(child_input, trusted = "the parent supplies the streams and complete input")]
+     fn read_to_string(&mut self, buf: &mut String) -> io::Result<usize> {
+         self.lock().read_to_string(buf)
+     }
+@@ -486,9 +492,11 @@ impl Read for &Stdin {
+     fn is_read_vectored(&self) -> bool {
+         self.lock().is_read_vectored()
+     }
++    #[blaze::footprint(child_input, trusted = "the parent supplies the streams and complete input")]
+     fn read_to_end(&mut self, buf: &mut Vec<u8>) -> io::Result<usize> {
+         self.lock().read_to_end(buf)
+     }
++    #[blaze::footprint(child_input, trusted = "the parent supplies the streams and complete input")]
+     fn read_to_string(&mut self, buf: &mut String) -> io::Result<usize> {
+         self.lock().read_to_string(buf)
+     }
+@@ -527,10 +535,12 @@ impl Read for StdinLock<'_> {
+         self.inner.is_read_vectored()
+     }
+ 
++    #[blaze::footprint(child_input, trusted = "the parent supplies the streams and complete input")]
+     fn read_to_end(&mut self, buf: &mut Vec<u8>) -> io::Result<usize> {
+         self.inner.read_to_end(buf)
+     }
+ 
++    #[blaze::footprint(child_input, trusted = "the parent supplies the streams and complete input")]
+     fn read_to_string(&mut self, buf: &mut String) -> io::Result<usize> {
+         self.inner.read_to_string(buf)
+     }
+@@ -714,6 +724,7 @@ static STDOUT: OnceLock<ReentrantLock<RefCell<LineWriter<StdoutRaw>>>> = OnceLoc
  #[stable(feature = "rust1", since = "1.0.0")]
  #[cfg_attr(not(test), rustc_diagnostic_item = "io_stdout")]
  pub fn stdout() -> Stdout {
@@ -2607,7 +2670,7 @@ index f72a55366bfdd8b08b7dddc599f7647158a70413..70688e9786917ae93fdc34c93a015e9f
      Stdout {
          inner: STDOUT
              .get_or_init(|| ReentrantLock::new(RefCell::new(LineWriter::new(stdout_raw())))),
-@@ -766,6 +769,7 @@ impl Stdout {
+@@ -766,6 +777,7 @@ impl Stdout {
          // Locks this handle with 'static lifetime. This depends on the
          // implementation detail that the underlying `ReentrantMutex` is
          // static.
@@ -2615,7 +2678,7 @@ index f72a55366bfdd8b08b7dddc599f7647158a70413..70688e9786917ae93fdc34c93a015e9f
          StdoutLock { inner: self.inner.lock() }
      }
  }
-@@ -995,6 +999,7 @@ impl Stderr {
+@@ -995,6 +1007,7 @@ impl Stderr {
          // Locks this handle with 'static lifetime. This depends on the
          // implementation detail that the underlying `ReentrantMutex` is
          // static.
@@ -2623,7 +2686,7 @@ index f72a55366bfdd8b08b7dddc599f7647158a70413..70688e9786917ae93fdc34c93a015e9f
          StderrLock { inner: self.inner.lock() }
      }
  }
-@@ -1170,6 +1175,7 @@ fn print_to_buffer_if_capture_used(args: fmt::Arguments<'_>) -> bool {
+@@ -1170,6 +1183,7 @@ fn print_to_buffer_if_capture_used(args: fmt::Arguments<'_>) -> bool {
              // our printing recursively panics/prints, so the recursive
              // panic/print goes to the global sink instead of our local sink.
              s.take().map(|w| {
@@ -2631,7 +2694,23 @@ index f72a55366bfdd8b08b7dddc599f7647158a70413..70688e9786917ae93fdc34c93a015e9f
                  let _ = w.lock().unwrap_or_else(|e| e.into_inner()).write_fmt(args);
                  s.set(Some(w));
              })
-@@ -1265,6 +1271,7 @@ impl_is_terminal!(File, Stdin, StdinLock<'_>, Stdout, StdoutLock<'_>, Stderr, St
+@@ -1241,6 +1255,7 @@ pub impl(crate) trait IsTerminal {
+     /// [`Stdin`]: crate::io::Stdin
+     #[doc(alias = "isatty", alias = "atty")]
+     #[stable(feature = "is_terminal", since = "1.70.0")]
++    #[blaze::footprint(child_stream, trusted = "the test supplies the queried stream")]
+     fn is_terminal(&self) -> bool;
+ }
+ 
+@@ -1249,6 +1264,7 @@ macro_rules! impl_is_terminal {
+         #[stable(feature = "is_terminal", since = "1.70.0")]
+         impl IsTerminal for $t {
+             #[inline]
++            #[blaze::footprint(child_input, trusted = "the parent supplies the streams and complete input")]
+             fn is_terminal(&self) -> bool {
+                 crate::sys::io::is_terminal(self)
+             }
+@@ -1265,6 +1281,7 @@ impl_is_terminal!(File, Stdin, StdinLock<'_>, Stdout, StdoutLock<'_>, Stderr, St
  )]
  #[doc(hidden)]
  #[cfg(not(test))]
@@ -2639,7 +2718,7 @@ index f72a55366bfdd8b08b7dddc599f7647158a70413..70688e9786917ae93fdc34c93a015e9f
  pub fn _print(args: fmt::Arguments<'_>) {
      print_to(args, stdout, "stdout");
  }
-@@ -1276,6 +1283,7 @@ pub fn _print(args: fmt::Arguments<'_>) {
+@@ -1276,6 +1293,7 @@ pub fn _print(args: fmt::Arguments<'_>) {
  )]
  #[doc(hidden)]
  #[cfg(not(test))]
@@ -2799,10 +2878,34 @@ index b41391f19dccf4e344466b437073fdca7fcda4e0..55bc17164d91ccd31375b2431d841164
          let qspare = self.as_inner().as_inner().st_qspare;
          [qspare[0] as u64, qspare[1] as u64]
 diff --git a/std/src/os/fd/owned.rs b/std/src/os/fd/owned.rs
-index dd6336748db2c0042b7139f0349595060bd13f24..ebee7eed6ddf8027b227e676048725b8b2ecae12 100644
+index dd6336748db2c0042b7139f0349595060bd13f24..3f21b55b80a0ec05532d80b6b89fe9665b6a74ce 100644
 --- a/std/src/os/fd/owned.rs
 +++ b/std/src/os/fd/owned.rs
-@@ -225,6 +225,7 @@ impl FromRawFd for OwnedFd {
+@@ -136,6 +136,7 @@ impl BorrowedFd<'_> {
+         target_os = "motor"
+     )))]
+     #[stable(feature = "io_safety", since = "1.63.0")]
++    #[blaze::footprint(child_input, trusted = "duplication preserves the underlying stream")]
+     pub fn try_clone_to_owned(&self) -> io::Result<OwnedFd> {
+         // We want to atomically duplicate this file descriptor and set the
+         // CLOEXEC flag, and currently that's done via F_DUPFD_CLOEXEC. This
+@@ -163,6 +164,7 @@ impl BorrowedFd<'_> {
+         target_os = "trusty"
+     ))]
+     #[stable(feature = "io_safety", since = "1.63.0")]
++    #[blaze::footprint(child_input, trusted = "duplication preserves the underlying stream")]
+     pub fn try_clone_to_owned(&self) -> io::Result<OwnedFd> {
+         Err(io::Error::UNSUPPORTED_PLATFORM)
+     }
+@@ -171,6 +173,7 @@ impl BorrowedFd<'_> {
+     /// description as the existing `BorrowedFd` instance.
+     #[cfg(target_os = "motor")]
+     #[stable(feature = "io_safety", since = "1.63.0")]
++    #[blaze::footprint(child_input, trusted = "duplication preserves the underlying stream")]
+     pub fn try_clone_to_owned(&self) -> io::Result<OwnedFd> {
+         let fd = moto_rt::fs::duplicate(self.as_raw_fd()).map_err(crate::sys::map_motor_error)?;
+         Ok(unsafe { OwnedFd::from_raw_fd(fd) })
+@@ -225,6 +228,7 @@ impl FromRawFd for OwnedFd {
  #[stable(feature = "io_safety", since = "1.63.0")]
  impl Drop for OwnedFd {
      #[inline]
@@ -2810,6 +2913,106 @@ index dd6336748db2c0042b7139f0349595060bd13f24..ebee7eed6ddf8027b227e676048725b8
      fn drop(&mut self) {
          unsafe {
              // Note that errors are ignored when closing a file descriptor. According to POSIX 2024,
+@@ -253,6 +257,7 @@ impl Drop for OwnedFd {
+ 
+ #[stable(feature = "io_safety", since = "1.63.0")]
+ impl fmt::Debug for BorrowedFd<'_> {
++    #[blaze::footprint(native_process, trusted = "formatting exposes the descriptor number")]
+     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+         f.debug_struct("BorrowedFd").field("fd", &self.fd).finish()
+     }
+@@ -260,6 +265,7 @@ impl fmt::Debug for BorrowedFd<'_> {
+ 
+ #[stable(feature = "io_safety", since = "1.63.0")]
+ impl fmt::Debug for OwnedFd {
++    #[blaze::footprint(native_process, trusted = "formatting exposes the descriptor number")]
+     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+         f.debug_struct("OwnedFd").field("fd", &self.fd).finish()
+     }
+@@ -365,6 +371,7 @@ impl From<OwnedFd> for fs::File {
+     /// Returns a [`File`](fs::File) that takes ownership of the given
+     /// file descriptor.
+     #[inline]
++    #[blaze::footprint(child_input, trusted = "the conversion preserves the tracked handle")]
+     fn from(owned_fd: OwnedFd) -> Self {
+         Self::from_inner(FromInner::from_inner(FromInner::from_inner(owned_fd)))
+     }
+@@ -562,6 +569,7 @@ impl<T: AsFd + ?Sized, A: Allocator> AsFd for Box<T, A> {
+ #[stable(feature = "io_safety", since = "1.63.0")]
+ impl AsFd for io::Stdin {
+     #[inline]
++    #[blaze::footprint(child_stream, trusted = "the child borrows a supplied stream")]
+     fn as_fd(&self) -> BorrowedFd<'_> {
+         unsafe { BorrowedFd::borrow_raw(0) }
+     }
+@@ -570,6 +578,7 @@ impl AsFd for io::Stdin {
+ #[stable(feature = "io_safety", since = "1.63.0")]
+ impl<'a> AsFd for io::StdinLock<'a> {
+     #[inline]
++    #[blaze::footprint(child_stream, trusted = "the child borrows a supplied stream")]
+     fn as_fd(&self) -> BorrowedFd<'_> {
+         // SAFETY: user code should not close stdin out from under the standard library
+         unsafe { BorrowedFd::borrow_raw(0) }
+@@ -579,6 +588,7 @@ impl<'a> AsFd for io::StdinLock<'a> {
+ #[stable(feature = "io_safety", since = "1.63.0")]
+ impl AsFd for io::Stdout {
+     #[inline]
++    #[blaze::footprint(child_stream, trusted = "the child borrows a supplied stream")]
+     fn as_fd(&self) -> BorrowedFd<'_> {
+         unsafe { BorrowedFd::borrow_raw(1) }
+     }
+@@ -587,6 +597,7 @@ impl AsFd for io::Stdout {
+ #[stable(feature = "io_safety", since = "1.63.0")]
+ impl<'a> AsFd for io::StdoutLock<'a> {
+     #[inline]
++    #[blaze::footprint(child_stream, trusted = "the child borrows a supplied stream")]
+     fn as_fd(&self) -> BorrowedFd<'_> {
+         // SAFETY: user code should not close stdout out from under the standard library
+         unsafe { BorrowedFd::borrow_raw(1) }
+@@ -596,6 +607,7 @@ impl<'a> AsFd for io::StdoutLock<'a> {
+ #[stable(feature = "io_safety", since = "1.63.0")]
+ impl AsFd for io::Stderr {
+     #[inline]
++    #[blaze::footprint(child_stream, trusted = "the child borrows a supplied stream")]
+     fn as_fd(&self) -> BorrowedFd<'_> {
+         unsafe { BorrowedFd::borrow_raw(2) }
+     }
+@@ -604,6 +616,7 @@ impl AsFd for io::Stderr {
+ #[stable(feature = "io_safety", since = "1.63.0")]
+ impl<'a> AsFd for io::StderrLock<'a> {
+     #[inline]
++    #[blaze::footprint(child_stream, trusted = "the child borrows a supplied stream")]
+     fn as_fd(&self) -> BorrowedFd<'_> {
+         // SAFETY: user code should not close stderr out from under the standard library
+         unsafe { BorrowedFd::borrow_raw(2) }
+diff --git a/std/src/os/fd/raw.rs b/std/src/os/fd/raw.rs
+index 4d7b6a3e5fb53d192b6d1b1bda98fcda2f04183a..2340563b09afb874465ba29cd77de90c31c3d680 100644
+--- a/std/src/os/fd/raw.rs
++++ b/std/src/os/fd/raw.rs
+@@ -172,6 +172,7 @@ impl FromRawFd for RawFd {
+ #[cfg(not(target_os = "trusty"))]
+ impl AsRawFd for fs::File {
+     #[inline]
++    #[blaze::footprint(file_fd, trusted = "the opened file was recorded before lending its descriptor")]
+     fn as_raw_fd(&self) -> RawFd {
+         self.as_inner().as_raw_fd()
+     }
+@@ -180,6 +181,7 @@ impl AsRawFd for fs::File {
+ #[cfg(not(target_os = "trusty"))]
+ impl FromRawFd for fs::File {
+     #[inline]
++    #[blaze::footprint(take_fd, trusted = "only a standard stream supplied by the parent is known")]
+     unsafe fn from_raw_fd(fd: RawFd) -> fs::File {
+         unsafe { fs::File::from(OwnedFd::from_raw_fd(fd)) }
+     }
+@@ -188,6 +190,7 @@ impl FromRawFd for fs::File {
+ #[cfg(not(target_os = "trusty"))]
+ impl IntoRawFd for fs::File {
+     #[inline]
++    #[blaze::footprint(release_fd, trusted = "discarding the result observes no descriptor number")]
+     fn into_raw_fd(self) -> RawFd {
+         self.into_inner().into_inner().into_raw_fd()
+     }
 diff --git a/std/src/os/linux/fs.rs b/std/src/os/linux/fs.rs
 index 0e8fa0a15da09f9d1c4c38568ec5a86e0d21e2e2..33de1e55361023890440c76e6af4d9156b6fbad8 100644
 --- a/std/src/os/linux/fs.rs
@@ -2995,6 +3198,26 @@ index 6edb464b949d58ed28f0c193ee8e2aba7f90bc2c..e7925cbbaa97c611827534b87094f8ea
      fn ino(&self) -> u64 {
          self.as_inner().ino()
      }
+diff --git a/std/src/os/unix/process.rs b/std/src/os/unix/process.rs
+index edd7d8dfb092d708fed63feced9c5beb89800053..4f7eca9d79b70ceb5c79b7b1ceb15e2ff3a52490 100644
+--- a/std/src/os/unix/process.rs
++++ b/std/src/os/unix/process.rs
+@@ -107,6 +107,7 @@ pub impl(self) trait CommandExt {
+     /// [`Error::new`]: ../../../io/struct.Error.html#method.new
+     /// [`Error::other`]: ../../../io/struct.Error.html#method.other
+     #[stable(feature = "process_pre_exec", since = "1.34.0")]
++    #[blaze::footprint(process, trusted = "arbitrary code may run between fork and exec")]
+     unsafe fn pre_exec<F>(&mut self, f: F) -> &mut process::Command
+     where
+         F: FnMut() -> io::Result<()> + Send + Sync + 'static;
+@@ -267,6 +268,7 @@ impl CommandExt for process::Command {
+         self
+     }
+ 
++    #[blaze::footprint(process, trusted = "arbitrary code may run between fork and exec")]
+     unsafe fn pre_exec<F>(&mut self, f: F) -> &mut process::Command
+     where
+         F: FnMut() -> io::Result<()> + Send + Sync + 'static,
 diff --git a/std/src/panicking.rs b/std/src/panicking.rs
 index 4a66d2c1d55f5cb4cf7018bdab958e356508694b..89818741fb9c82d37e0c29c434cc54acf333c5a4 100644
 --- a/std/src/panicking.rs
@@ -3135,18 +3358,194 @@ index 4a66d2c1d55f5cb4cf7018bdab958e356508694b..89818741fb9c82d37e0c29c434cc54ac
      crate::intrinsics::abort_immediate();
  }
 diff --git a/std/src/process.rs b/std/src/process.rs
-index feed6e1ad55a07c720b0cb3f76bb9d0ac7d7c315..93a3e06eee151e30c2ffacf32911c1c87ad5904c 100644
+index feed6e1ad55a07c720b0cb3f76bb9d0ac7d7c315..cca4534e70541cc5f4f7b76ff829af4a23816da5 100644
 --- a/std/src/process.rs
 +++ b/std/src/process.rs
-@@ -683,6 +683,7 @@ impl Command {
-     /// [`arg`]: Self::arg
-     /// [`args`]: Self::args
-     #[stable(feature = "process", since = "1.0.0")]
-+    #[blaze::footprint(process, trusted = "program lookup can depend on the host before spawn")]
-     pub fn new<S: AsRef<OsStr>>(program: S) -> Command {
-         Command { inner: imp::Command::new(program.as_ref()) }
+@@ -323,10 +323,17 @@ pub struct ChildStdin {
+ 
+ #[stable(feature = "process", since = "1.0.0")]
+ impl Write for ChildStdin {
++    #[blaze::footprint(scheduled, trusted = "the test world records the program and schedules complete pipe transfers")]
++    fn write_all(&mut self, buf: &[u8]) -> io::Result<()> {
++        (&*self).write_all(buf)
++    }
++
++    #[blaze::footprint(scheduled, trusted = "the test world records the program and schedules complete pipe transfers")]
+     fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+         (&*self).write(buf)
      }
-@@ -2635,6 +2636,7 @@ pub fn exit(code: i32) -> ! {
+ 
++    #[blaze::footprint(scheduled, trusted = "the test world records the program and schedules complete pipe transfers")]
+     fn write_vectored(&mut self, bufs: &[IoSlice<'_>]) -> io::Result<usize> {
+         (&*self).write_vectored(bufs)
+     }
+@@ -343,11 +350,29 @@ impl Write for ChildStdin {
+ 
+ #[stable(feature = "write_mt", since = "1.48.0")]
+ impl Write for &ChildStdin {
++    #[blaze::footprint(scheduled, trusted = "the test world records the program and schedules complete pipe transfers")]
++    fn write_all(&mut self, mut buf: &[u8]) -> io::Result<()> {
++        let _child = crate::sys::world::schedule::child(true);
++        while !buf.is_empty() {
++            match self.inner.write(buf) {
++                Ok(0) => return Err(io::Error::WRITE_ALL_EOF),
++                Ok(n) => buf = &buf[n..],
++                Err(ref e) if e.kind() == io::ErrorKind::Interrupted => {}
++                Err(e) => return Err(e),
++            }
++        }
++        Ok(())
++    }
++
++    #[blaze::footprint(scheduled, trusted = "the test world records the program and schedules complete pipe transfers")]
+     fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
++        let _child = crate::sys::world::schedule::child(true);
+         self.inner.write(buf)
+     }
+ 
++    #[blaze::footprint(scheduled, trusted = "the test world records the program and schedules complete pipe transfers")]
+     fn write_vectored(&mut self, bufs: &[IoSlice<'_>]) -> io::Result<usize> {
++        let _child = crate::sys::world::schedule::child(true);
+         self.inner.write_vectored(bufs)
+     }
+ 
+@@ -409,15 +434,21 @@ pub struct ChildStdout {
+ 
+ #[stable(feature = "process", since = "1.0.0")]
+ impl Read for ChildStdout {
++    #[blaze::footprint(native_process, trusted = "partial reads and process state can depend on native timing")]
+     fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
++        let _child = crate::sys::world::schedule::child(false);
+         self.inner.read(buf)
+     }
+ 
++    #[blaze::footprint(native_process, trusted = "partial reads and process state can depend on native timing")]
+     fn read_buf(&mut self, buf: BorrowedCursor<'_, u8>) -> io::Result<()> {
++        let _child = crate::sys::world::schedule::child(false);
+         self.inner.read_buf(buf)
+     }
+ 
++    #[blaze::footprint(native_process, trusted = "partial reads and process state can depend on native timing")]
+     fn read_vectored(&mut self, bufs: &mut [IoSliceMut<'_>]) -> io::Result<usize> {
++        let _child = crate::sys::world::schedule::child(false);
+         self.inner.read_vectored(bufs)
+     }
+ 
+@@ -426,7 +457,9 @@ impl Read for ChildStdout {
+         self.inner.is_read_vectored()
+     }
+ 
++    #[blaze::footprint(scheduled, trusted = "the test world records the program and schedules complete pipe transfers")]
+     fn read_to_end(&mut self, buf: &mut Vec<u8>) -> io::Result<usize> {
++        let _child = crate::sys::world::schedule::child(false);
+         self.inner.read_to_end(buf)
+     }
+ }
+@@ -479,15 +512,21 @@ pub struct ChildStderr {
+ 
+ #[stable(feature = "process", since = "1.0.0")]
+ impl Read for ChildStderr {
++    #[blaze::footprint(native_process, trusted = "partial reads and process state can depend on native timing")]
+     fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
++        let _child = crate::sys::world::schedule::child(false);
+         self.inner.read(buf)
+     }
+ 
++    #[blaze::footprint(native_process, trusted = "partial reads and process state can depend on native timing")]
+     fn read_buf(&mut self, buf: BorrowedCursor<'_, u8>) -> io::Result<()> {
++        let _child = crate::sys::world::schedule::child(false);
+         self.inner.read_buf(buf)
+     }
+ 
++    #[blaze::footprint(native_process, trusted = "partial reads and process state can depend on native timing")]
+     fn read_vectored(&mut self, bufs: &mut [IoSliceMut<'_>]) -> io::Result<usize> {
++        let _child = crate::sys::world::schedule::child(false);
+         self.inner.read_vectored(bufs)
+     }
+ 
+@@ -496,7 +535,9 @@ impl Read for ChildStderr {
+         self.inner.is_read_vectored()
+     }
+ 
++    #[blaze::footprint(scheduled, trusted = "the test world records the program and schedules complete pipe transfers")]
+     fn read_to_end(&mut self, buf: &mut Vec<u8>) -> io::Result<usize> {
++        let _child = crate::sys::world::schedule::child(false);
+         self.inner.read_to_end(buf)
+     }
+ }
+@@ -1092,6 +1133,7 @@ impl Command {
+     ///     .expect("ls command should start");
+     /// ```
+     #[stable(feature = "process", since = "1.0.0")]
++    #[blaze::footprint(scheduled, trusted = "the test world records the program and schedules complete pipe transfers")]
+     pub fn spawn(&mut self) -> io::Result<Child> {
+         self.inner.spawn(imp::Stdio::Inherit, true).map(Child::from_inner)
+     }
+@@ -1135,6 +1177,7 @@ impl Command {
+     /// # io::Result::Ok(())
+     /// ```
+     #[stable(feature = "process", since = "1.0.0")]
++    #[blaze::footprint(scheduled, trusted = "the test world records the program and schedules complete pipe transfers")]
+     pub fn output(&mut self) -> io::Result<Output> {
+         let (status, stdout, stderr) = imp::output(&mut self.inner)?;
+         Ok(Output { status: ExitStatus(status), stdout, stderr })
+@@ -1173,6 +1216,7 @@ impl Command {
+     /// assert!(status.success());
+     /// ```
+     #[stable(feature = "process", since = "1.0.0")]
++    #[blaze::footprint(scheduled, trusted = "the test world records the program and schedules complete pipe transfers")]
+     pub fn status(&mut self) -> io::Result<ExitStatus> {
+         self.inner
+             .spawn(imp::Stdio::Inherit, true)
+@@ -2345,6 +2389,7 @@ impl Child {
+     /// [`InvalidInput`]: io::ErrorKind::InvalidInput
+     #[stable(feature = "process", since = "1.0.0")]
+     #[cfg_attr(not(test), rustc_diagnostic_item = "child_kill")]
++    #[blaze::footprint(native_process, trusted = "partial reads and process state can depend on native timing")]
+     pub fn kill(&mut self) -> io::Result<()> {
+         self.handle.kill()
+     }
+@@ -2366,6 +2411,7 @@ impl Child {
+     #[must_use]
+     #[stable(feature = "process_id", since = "1.3.0")]
+     #[cfg_attr(not(test), rustc_diagnostic_item = "child_id")]
++    #[blaze::footprint(native_process, trusted = "partial reads and process state can depend on native timing")]
+     pub fn id(&self) -> u32 {
+         self.handle.id()
+     }
+@@ -2393,6 +2439,7 @@ impl Child {
+     /// }
+     /// ```
+     #[stable(feature = "process", since = "1.0.0")]
++    #[blaze::footprint(scheduled, trusted = "the test world records the program and schedules complete pipe transfers")]
+     pub fn wait(&mut self) -> io::Result<ExitStatus> {
+         drop(self.stdin.take());
+         self.handle.wait().map(ExitStatus)
+@@ -2432,6 +2479,7 @@ impl Child {
+     /// # std::io::Result::Ok(())
+     /// ```
+     #[stable(feature = "process_try_wait", since = "1.18.0")]
++    #[blaze::footprint(native_process, trusted = "partial reads and process state can depend on native timing")]
+     pub fn try_wait(&mut self) -> io::Result<Option<ExitStatus>> {
+         Ok(self.handle.try_wait()?.map(ExitStatus))
+     }
+@@ -2469,6 +2517,7 @@ impl Child {
+     /// ```
+     ///
+     #[stable(feature = "process", since = "1.0.0")]
++    #[blaze::footprint(scheduled, trusted = "the test world records the program and schedules complete pipe transfers")]
+     pub fn wait_with_output(mut self) -> io::Result<Output> {
+         drop(self.stdin.take());
+ 
+@@ -2568,6 +2617,7 @@ impl Child {
+ /// [C-exit]: https://en.cppreference.com/w/c/program/exit
+ #[stable(feature = "rust1", since = "1.0.0")]
+ #[cfg_attr(not(test), rustc_diagnostic_item = "process_exit")]
++#[blaze::footprint(scheduled, trusted = "the test world records the program and schedules complete pipe transfers")]
+ pub fn exit(code: i32) -> ! {
+     crate::rt::cleanup();
+     crate::sys::exit::exit(code)
+@@ -2635,6 +2685,7 @@ pub fn exit(code: i32) -> ! {
  #[cold]
  #[cfg_attr(not(test), rustc_diagnostic_item = "process_abort")]
  #[cfg_attr(miri, track_caller)] // even without panics, this helps for Miri backtraces
@@ -3154,14 +3553,31 @@ index feed6e1ad55a07c720b0cb3f76bb9d0ac7d7c315..93a3e06eee151e30c2ffacf32911c1c8
  pub fn abort() -> ! {
      crate::sys::abort_internal();
  }
+@@ -2654,6 +2705,7 @@ pub use core::process::abort_immediate;
+ /// ```
+ #[must_use]
+ #[stable(feature = "getpid", since = "1.26.0")]
++#[blaze::footprint(native_process, trusted = "partial reads and process state can depend on native timing")]
+ pub fn id() -> u32 {
+     imp::getpid()
+ }
 diff --git a/std/src/rt.rs b/std/src/rt.rs
-index 35d17d56ddd493c06676ca69f22e410a195a05f4..6d9b29a451a4ba168c9f4de10655d1cbd15ce06a 100644
+index 35d17d56ddd493c06676ca69f22e410a195a05f4..bfa1965ca14d28ba711cef75daa8abc53299f9a3 100644
 --- a/std/src/rt.rs
 +++ b/std/src/rt.rs
-@@ -137,6 +137,7 @@ pub(crate) fn thread_cleanup() {
+@@ -109,6 +109,7 @@ fn handle_rt_panic<T>(e: Box<dyn Any + Send>) -> T {
+ // `compiler/rustc_session/src/config/sigpipe.rs`.
+ #[cfg_attr(test, allow(dead_code))]
+ unsafe fn init(argc: isize, argv: *const *const u8, sigpipe: u8) {
++    crate::sys::world::child::begin();
+     // Remember the main thread ID to give it the correct name.
+     // SAFETY: this is the only time and place where we call this function.
+     unsafe { main_thread::set(thread::current_id()) };
+@@ -137,6 +138,8 @@ pub(crate) fn thread_cleanup() {
  // Runs after `main` or at program exit.
  // NOTE: this is not guaranteed to run, for example when the program aborts.
  pub(crate) fn cleanup() {
++    crate::sys::world::child::end();
 +    let _native = crate::sys::world::schedule::native();
      static CLEANUP: Once = Once::new();
      CLEANUP.call_once(|| unsafe {
@@ -3218,6 +3634,33 @@ index a34eabbccb1fc39b82393c62720b6d923c3a1fd0..4c03d6a7234c017a3312f449541f89dd
          match &self.flavor {
              ReceiverFlavor::Array(chan) => chan.recv(Some(deadline)),
              ReceiverFlavor::List(chan) => chan.recv(Some(deadline)),
+diff --git a/std/src/sync/mpmc/waker.rs b/std/src/sync/mpmc/waker.rs
+index de913f0d421cc3a345f032e98124a9bd6b0347e3..168a3e78091f2758391e15916018db485553a5a8 100644
+--- a/std/src/sync/mpmc/waker.rs
++++ b/std/src/sync/mpmc/waker.rs
+@@ -185,6 +185,10 @@ impl SyncWaker {
+     /// Notifies all threads that the channel is disconnected.
+     #[inline]
+     pub(crate) fn disconnect(&self) {
++        // Publish the final disconnect and release the waker lock together.
++        // Otherwise the receiver can finish while the last sender is still
++        // in its destructor, making a completed worker look detached.
++        let _process = crate::sys::world::schedule::process();
+         let mut inner = self.inner.lock().unwrap();
+         inner.disconnect();
+         self.is_empty
+diff --git a/std/src/sys/args/unix.rs b/std/src/sys/args/unix.rs
+index 197931d8cc8d214c482cc23e1bd0123ac34d983e..b130d1d69b95fd8106f696b00d01131bec7229e8 100644
+--- a/std/src/sys/args/unix.rs
++++ b/std/src/sys/args/unix.rs
+@@ -18,6 +18,7 @@ pub unsafe fn init(argc: isize, argv: *const *const u8) {
+ }
+ 
+ /// Returns the command line arguments
++#[blaze::footprint(child_input, trusted = "the parent supplies the program arguments")]
+ pub fn args() -> Args {
+     let (argc, argv) = imp::argc_argv();
+ 
 diff --git a/std/src/sys/env/unix.rs b/std/src/sys/env/unix.rs
 index f9ecec0c7304f362606e1accbc73b4c1278bcedf..e7f8849629e351ef47d1e413c66d5fb6ee0c8c30 100644
 --- a/std/src/sys/env/unix.rs
@@ -4074,7 +4517,7 @@ index 13bf3096bb04c6b114080482f25d5a48d0dae136..afa94b7df793a92f1a84ea4550ae2377
      }
  }
 diff --git a/std/src/sys/paths/unix.rs b/std/src/sys/paths/unix.rs
-index cee799c36c79b5bb5a668d5e6552f4ac54c959bd..a710bc9dffe77d7fcf5a59ca61ef82234473bd4a 100644
+index cee799c36c79b5bb5a668d5e6552f4ac54c959bd..1315a22dba6447e8f0c82754de7d955177831470 100644
 --- a/std/src/sys/paths/unix.rs
 +++ b/std/src/sys/paths/unix.rs
 @@ -14,12 +14,20 @@ use crate::{fmt, io, iter, mem, ptr, slice, str};
@@ -4098,7 +4541,119 @@ index cee799c36c79b5bb5a668d5e6552f4ac54c959bd..a710bc9dffe77d7fcf5a59ca61ef8223
      let mut buf = Vec::with_capacity(512);
      loop {
          unsafe {
-@@ -439,7 +447,9 @@ fn darwin_temp_dir() -> PathBuf {
+@@ -130,6 +138,7 @@ impl fmt::Display for JoinPathsError {
+ impl crate::error::Error for JoinPathsError {}
+ 
+ #[cfg(target_os = "aix")]
++#[blaze::footprint(world_files, trusted = "the pass key includes the executable path")]
+ pub fn current_exe() -> io::Result<PathBuf> {
+     #[cfg(test)]
+     use realstd::env;
+@@ -168,6 +177,7 @@ pub fn current_exe() -> io::Result<PathBuf> {
+ }
+ 
+ #[cfg(any(target_os = "freebsd", target_os = "dragonfly"))]
++#[blaze::footprint(world_files, trusted = "the pass key includes the executable path")]
+ pub fn current_exe() -> io::Result<PathBuf> {
+     unsafe {
+         let mut mib = [
+@@ -206,6 +216,7 @@ pub fn current_exe() -> io::Result<PathBuf> {
+ }
+ 
+ #[cfg(target_os = "netbsd")]
++#[blaze::footprint(world_files, trusted = "the pass key includes the executable path")]
+ pub fn current_exe() -> io::Result<PathBuf> {
+     fn sysctl() -> io::Result<PathBuf> {
+         unsafe {
+@@ -252,6 +263,7 @@ pub fn current_exe() -> io::Result<PathBuf> {
+ }
+ 
+ #[cfg(target_os = "openbsd")]
++#[blaze::footprint(world_files, trusted = "the pass key includes the executable path")]
+ pub fn current_exe() -> io::Result<PathBuf> {
+     unsafe {
+         let mut mib = [libc::CTL_KERN, libc::KERN_PROC_ARGS, libc::getpid(), libc::KERN_PROC_ARGV];
+@@ -294,6 +306,7 @@ pub fn current_exe() -> io::Result<PathBuf> {
+     target_os = "nuttx",
+     target_os = "emscripten"
+ ))]
++#[blaze::footprint(world_files, trusted = "the pass key includes the executable path")]
+ pub fn current_exe() -> io::Result<PathBuf> {
+     match crate::fs::read_link("/proc/self/exe") {
+         Err(ref e) if e.kind() == io::ErrorKind::NotFound => Err(io::const_error!(
+@@ -305,6 +318,7 @@ pub fn current_exe() -> io::Result<PathBuf> {
+ }
+ 
+ #[cfg(any(target_os = "nto", target_os = "qnx"))]
++#[blaze::footprint(world_files, trusted = "the pass key includes the executable path")]
+ pub fn current_exe() -> io::Result<PathBuf> {
+     let mut e = crate::fs::read("/proc/self/exefile")?;
+     // Current versions of QNX SDP provide a null-terminated path.
+@@ -316,6 +330,7 @@ pub fn current_exe() -> io::Result<PathBuf> {
+ }
+ 
+ #[cfg(target_vendor = "apple")]
++#[blaze::footprint(world_files, trusted = "the pass key includes the executable path")]
+ pub fn current_exe() -> io::Result<PathBuf> {
+     unsafe {
+         let mut sz: u32 = 0;
+@@ -336,6 +351,7 @@ pub fn current_exe() -> io::Result<PathBuf> {
+ }
+ 
+ #[cfg(any(target_os = "solaris", target_os = "illumos"))]
++#[blaze::footprint(world_files, trusted = "the pass key includes the executable path")]
+ pub fn current_exe() -> io::Result<PathBuf> {
+     if let Ok(path) = crate::fs::read_link("/proc/self/path/a.out") {
+         Ok(path)
+@@ -357,6 +373,7 @@ pub fn current_exe() -> io::Result<PathBuf> {
+ }
+ 
+ #[cfg(target_os = "haiku")]
++#[blaze::footprint(world_files, trusted = "the pass key includes the executable path")]
+ pub fn current_exe() -> io::Result<PathBuf> {
+     let mut name = vec![0; libc::PATH_MAX as usize];
+     unsafe {
+@@ -378,21 +395,25 @@ pub fn current_exe() -> io::Result<PathBuf> {
+ }
+ 
+ #[cfg(target_os = "redox")]
++#[blaze::footprint(world_files, trusted = "the pass key includes the executable path")]
+ pub fn current_exe() -> io::Result<PathBuf> {
+     crate::fs::read_to_string("/scheme/sys/exe").map(PathBuf::from)
+ }
+ 
+ #[cfg(target_os = "rtems")]
++#[blaze::footprint(world_files, trusted = "the pass key includes the executable path")]
+ pub fn current_exe() -> io::Result<PathBuf> {
+     crate::fs::read_to_string("sys:exe").map(PathBuf::from)
+ }
+ 
+ #[cfg(target_os = "l4re")]
++#[blaze::footprint(world_files, trusted = "the pass key includes the executable path")]
+ pub fn current_exe() -> io::Result<PathBuf> {
+     Err(io::const_error!(io::ErrorKind::Unsupported, "not yet implemented!"))
+ }
+ 
+ #[cfg(target_os = "vxworks")]
++#[blaze::footprint(world_files, trusted = "the pass key includes the executable path")]
+ pub fn current_exe() -> io::Result<PathBuf> {
+     #[cfg(test)]
+     use realstd::env;
+@@ -406,11 +427,13 @@ pub fn current_exe() -> io::Result<PathBuf> {
+ }
+ 
+ #[cfg(any(target_os = "espidf", target_os = "horizon", target_os = "vita"))]
++#[blaze::footprint(world_files, trusted = "the pass key includes the executable path")]
+ pub fn current_exe() -> io::Result<PathBuf> {
+     crate::sys::pal::unsupported()
+ }
+ 
+ #[cfg(target_os = "fuchsia")]
++#[blaze::footprint(world_files, trusted = "the pass key includes the executable path")]
+ pub fn current_exe() -> io::Result<PathBuf> {
+     #[cfg(test)]
+     use realstd::env;
+@@ -439,7 +462,9 @@ fn darwin_temp_dir() -> PathBuf {
          })
  }
  
@@ -4108,8 +4663,67 @@ index cee799c36c79b5bb5a668d5e6552f4ac54c959bd..a710bc9dffe77d7fcf5a59ca61ef8223
      crate::env::var_os("TMPDIR").map(PathBuf::from).unwrap_or_else(|| {
          cfg_select! {
              target_vendor = "apple" => darwin_temp_dir(),
+diff --git a/std/src/sys/process/mod.rs b/std/src/sys/process/mod.rs
+index e0d52a6c5c295719ffdf8aefb3ce977778a50754..1afa94832b02626ccb4df9130a9f19a98e9c40d3 100644
+--- a/std/src/sys/process/mod.rs
++++ b/std/src/sys/process/mod.rs
+@@ -59,10 +59,12 @@ pub fn output(cmd: &mut Command) -> crate::io::Result<(ExitStatus, Vec<u8>, Vec<
+     match (pipes.stdout.take(), pipes.stderr.take()) {
+         (None, None) => {}
+         (Some(out), None) => {
++            let _child = crate::sys::world::schedule::child(false);
+             let res = out.read_to_end(&mut stdout);
+             res.unwrap();
+         }
+         (None, Some(err)) => {
++            let _child = crate::sys::world::schedule::child(false);
+             let res = err.read_to_end(&mut stderr);
+             res.unwrap();
+         }
+diff --git a/std/src/sys/process/unix/common.rs b/std/src/sys/process/unix/common.rs
+index 4f281a4d627518a5fc777d6bed42dd0c6530f017..3425393868e505cf8cc775d5375422affe8c3f31 100644
+--- a/std/src/sys/process/unix/common.rs
++++ b/std/src/sys/process/unix/common.rs
+@@ -341,6 +341,13 @@ impl Command {
+     }
+ 
+     pub fn capture_env(&mut self) -> Option<CStringArray> {
++        if crate::sys::world::current().is_some() {
++            let mut env = self.env.capture();
++            if let Some(plan) = crate::sys::world::child::start(self.get_program()) {
++                env.insert(crate::sys::world::child::KEY.into(), plan);
++            }
++            return Some(construct_envp(env, &mut self.saw_nul));
++        }
+         let maybe_env = self.env.capture_if_changed();
+         maybe_env.map(|env| construct_envp(env, &mut self.saw_nul))
+     }
+@@ -365,6 +372,15 @@ impl Command {
+         let stdin = self.stdin.as_ref().unwrap_or(default_stdin);
+         let stdout = self.stdout.as_ref().unwrap_or(&default);
+         let stderr = self.stderr.as_ref().unwrap_or(&default);
++        // An inherited stream may belong to the caller of the harness.
++        if matches!(stdin, Stdio::Inherit | Stdio::StaticFd(_)) {
++            crate::sys::world::unsupported();
++        } else if crate::sys::world::current().is_some()
++            && [stdout, stderr].iter().any(|s| matches!(s, Stdio::Inherit | Stdio::StaticFd(_)))
++        {
++            // Inheritance matters only if the program inspects its output streams.
++            crate::sys::world::observe(b'i', crate::path::Path::new(self.get_program()), Ok(&[]));
++        }
+         let (their_stdin, our_stdin) = stdin.to_child_stdio(true)?;
+         let (their_stdout, our_stdout) = stdout.to_child_stdio(false)?;
+         let (their_stderr, our_stderr) = stderr.to_child_stdio(false)?;
+@@ -643,6 +659,7 @@ pub fn read_output(
+     err: ChildPipe,
+     stderr: &mut Vec<u8>,
+ ) -> io::Result<()> {
++    let _child = crate::sys::world::schedule::child(false);
+     // Set both pipes into nonblocking mode as we're gonna be reading from both
+     // in the `select` loop below, and we wouldn't want one to block the other!
+     out.set_nonblocking(true)?;
 diff --git a/std/src/sys/process/unix/unix.rs b/std/src/sys/process/unix/unix.rs
-index ab02c05ea49a957d0282087558d2b17c59c41b4b..bf62b1a54be6683b1f3b15f4573d21d71fc7707e 100644
+index ab02c05ea49a957d0282087558d2b17c59c41b4b..1567f56b18330350ce7430d103215a318b391619 100644
 --- a/std/src/sys/process/unix/unix.rs
 +++ b/std/src/sys/process/unix/unix.rs
 @@ -37,6 +37,7 @@ cfg_select! {
@@ -4142,6 +4756,30 @@ index ab02c05ea49a957d0282087558d2b17c59c41b4b..bf62b1a54be6683b1f3b15f4573d21d7
  
          if self.saw_nul() {
              return io::const_error!(ErrorKind::InvalidInput, "nul byte found in provided data");
+@@ -999,6 +1008,7 @@ impl Process {
+     }
+ 
+     pub fn kill(&self) -> io::Result<()> {
++        crate::sys::world::unsupported();
+         self.send_signal(libc::SIGKILL)
+     }
+ 
+@@ -1031,6 +1041,7 @@ impl Process {
+     }
+ 
+     pub fn wait(&mut self) -> io::Result<ExitStatus> {
++        let _child = crate::sys::world::schedule::child(false);
+         use crate::sys::cvt_r;
+         if let Some(status) = self.status {
+             return Ok(status);
+@@ -1048,6 +1059,7 @@ impl Process {
+     }
+ 
+     pub fn try_wait(&mut self) -> io::Result<Option<ExitStatus>> {
++        crate::sys::world::unsupported();
+         if let Some(status) = self.status {
+             return Ok(Some(status));
+         }
 diff --git a/std/src/sys/random/apple.rs b/std/src/sys/random/apple.rs
 index 417198c9d850aceb7954a3d6e0b95dcee10b827e..f1d26f62187df296996beda30fbd79dd42c8a473 100644
 --- a/std/src/sys/random/apple.rs
@@ -4866,217 +5504,130 @@ index d84256df0cd53a723d85512b25b7aff64b01e811..a0fd0ce3a7ae0b8ae4dfd8bd28f55d4b
          // https://pubs.opengroup.org/onlinepubs/9799919799/functions/clock_getres.html
          Instant { t: Timespec::now(Self::CLOCK_ID) }
      }
-diff --git a/std/src/sys/world.rs b/std/src/sys/world.rs
+diff --git a/std/src/sys/world/child.rs b/std/src/sys/world/child.rs
 new file mode 100644
-index 0000000000000000000000000000000000000000..042d5a7ae01743cc57d897d78d22745fc7efe2fd
+index 0000000000000000000000000000000000000000..343bd5b1ec402e928c86f61268bf20711ae7bfb6
 --- /dev/null
-+++ b/std/src/sys/world.rs
-@@ -0,0 +1,199 @@
-+//! Inputs of one test. Only the harness installs a world, after the compiler has
-+//! ruled out effects that could observe the difference between its clock and the OS.
-+use crate::cell::RefCell;
-+use crate::ffi::{OsStr, OsString};
-+use crate::hash::{DefaultHasher, Hash, Hasher};
-+use crate::sync::{Arc, Mutex};
-+use crate::time::{Duration, Instant};
-+use crate::io;
++++ b/std/src/sys/world/child.rs
+@@ -0,0 +1,112 @@
++//! Only the parent folds completed child logs into its own, in start order.
++use super::*;
++use crate::{env, fs};
 +
-+#[blaze::footprint(scheduled, trusted = "the test scheduler controls thread identity and execution order")]
-+pub(crate) mod schedule;
++pub(crate) const KEY: &str = "__BLAZE_TEST_START";
 +
-+type Environment = Vec<(OsString, OsString)>;
-+
-+pub(crate) struct World {
-+    files: Mutex<Files>,
-+    seed: Mutex<u64>,
-+    schedule: schedule::Schedule,
-+    env: Mutex<Environment>,
++pub(super) struct Starts {
++    name: String,
++    folder: PathBuf,
++    programs: Vec<PathBuf>,
++    report: Option<PathBuf>,
++    sequence: Mutex<(u64, Vec<PathBuf>)>,
 +}
 +
-+thread_local! {
-+    static CURRENT: RefCell<Option<Arc<World>>> = const { RefCell::new(None) };
-+}
++impl Starts {
++    pub(super) fn test(name: &str, env: &[(OsString, OsString)], folder: PathBuf, seed: u64) -> Self {
++        let programs = env.iter().filter(|(k, _)| k.as_encoded_bytes().starts_with(b"CARGO_BIN_EXE_"))
++            .map(|(_, v)| PathBuf::from(v)).collect();
++        Self { name: name.into(), folder, programs, report: None, sequence: Mutex::new((seed, Vec::new())) }
++    }
 +
-+#[blaze::footprint(scheduled, trusted = "the test scheduler controls thread identity and execution order")]
-+pub(crate) fn current() -> Option<Arc<World>> {
-+    // std can also be called by a TLS destructor after this slot is gone.
-+    CURRENT.try_with(|slot| slot.borrow().clone()).ok().flatten()
-+}
-+
-+#[blaze::footprint(scheduled, trusted = "the test scheduler controls thread identity and execution order")]
-+pub(crate) fn enter(world: Option<Arc<World>>) {
-+    CURRENT.with(|slot| slot.replace(world));
-+}
-+
-+#[doc(hidden)]
-+#[unstable(feature = "blaze_test_world", issue = "none")]
-+pub fn blaze_test_world(test: Option<(&str, &[(OsString, OsString)], PathBuf)>) -> Option<Vec<u8>> {
-+    let previous = current();
-+    let test_is_fixed = test.is_some();
-+    enter(test.map(|(name, env, folder)| {
-+        let mut hash = DefaultHasher::new();
-+        name.hash(&mut hash);
-+        Arc::new(World {
-+            files: Mutex::new(Files { temp: folder.join(format!("tmp-{:016x}", hash.finish())), made: false, log: Some(Vec::new()) }),
-+            seed: Mutex::new(hash.finish()),
-+            schedule: schedule::Schedule::new(name, hash.finish(), folder),
-+            env: Mutex::new(env.to_vec()),
-+        })
-+    }));
-+    schedule::root(test_is_fixed);
-+    let world = previous?;
-+    if !world.schedule.finish() { return None; }
-+    let mut files = world.files.lock().ok()?;
-+    if files.made {
-+        match crate::fs::remove_dir_all(&files.temp) {
-+            Err(e) if e.kind() != io::ErrorKind::NotFound => return None,
-+            _ => {}
++    pub(super) fn collect(&self, mut log: Vec<u8>) -> Option<Vec<u8>> {
++        for path in &self.sequence.lock().ok()?.1 {
++            let mut part = fs::read(path).ok()?;
++            if part.pop() != Some(0) || part.len() + log.len() > 64 << 20 { return None; }
++            log.extend_from_slice(&part);
 +        }
++        Some(log)
 +    }
-+    files.log.take()
 +}
 +
-+// SplitMix64. This stream is for repeatable tests only.
-+fn next(seed: &mut u64) -> u64 {
-+    *seed = seed.wrapping_add(0x9e3779b97f4a7c15);
-+    let x = (*seed ^ (*seed >> 30)).wrapping_mul(0xbf58476d1ce4e5b9);
-+    let x = (x ^ (x >> 27)).wrapping_mul(0x94d049bb133111eb);
-+    x ^ (x >> 31)
-+}
-+
-+#[blaze::footprint(world_random, trusted = "the test path seeds the random stream")]
-+pub(crate) fn keys() -> Option<(u64, u64)> {
++pub(crate) fn start(program: &OsStr) -> Option<OsString> {
 +    let world = current()?;
-+    let mut seed = world.seed.lock().unwrap();
-+    Some((next(&mut seed), next(&mut seed)))
-+}
-+
-+pub(crate) fn fill_bytes(bytes: &mut [u8]) -> Option<()> {
-+    let world = current()?;
-+    let mut seed = world.seed.lock().unwrap();
-+    for chunk in bytes.chunks_mut(8) {
-+        chunk.copy_from_slice(&next(&mut seed).to_le_bytes()[..chunk.len()]);
-+    }
-+    Some(())
-+}
-+
-+pub(crate) fn now() -> Option<Duration> { schedule::now() }
-+
-+pub(crate) fn sleep(dur: Duration) -> Option<()> { schedule::sleep(dur) }
-+
-+#[cfg(any(target_os = "linux", target_vendor = "apple"))]
-+pub(crate) fn sleep_until(deadline: Instant) -> Option<()> {
-+    let time = deadline.into_inner().into_timespec();
-+    schedule::until(time.sub_timespec(&crate::sys::time::UNIX_EPOCH.t).unwrap_or_default())
-+}
-+
-+pub(crate) fn env() -> Option<Environment> {
-+    Some(current()?.env.lock().unwrap().clone())
-+}
-+
-+pub(crate) fn getenv(key: &OsStr) -> Option<Option<OsString>> {
-+    let world = current()?;
-+    let vars = world.env.lock().unwrap();
-+    Some(vars.iter().find(|(k, _)| k == key).map(|(_, v)| v.clone()))
-+}
-+
-+pub(crate) fn change(key: &OsStr, value: Option<&OsStr>) -> Option<io::Result<()>> {
-+    let world = current()?;
-+    let bytes = key.as_encoded_bytes();
-+    if bytes.is_empty() || bytes.contains(&b'=') || bytes.contains(&0)
-+        || value.is_some_and(|v| v.as_encoded_bytes().contains(&0))
++    let starts = &world.children;
++    let time = now()?;
++    let temp = temp_dir()?;
++    let _native = schedule::native();
++    enter(None);
++    let path = Path::new(program);
++    let real = if path.is_absolute() { fs::canonicalize(path).ok() } else { None };
++    let Some(exe) = real.filter(|p| starts.programs.contains(p)) else {
++        let why = format!("{} runs every time: it starts {:?}\n", starts.name, program);
++        let _ = fs::OpenOptions::new().create(true).append(true).open(starts.folder.join("outside"))
++            .and_then(|mut f| io::Write::write_all(&mut f, why.as_bytes()));
++        enter(Some(world));
++        unsupported();
++        return None;
++    };
++    let mut state = starts.sequence.lock().unwrap();
++    let seed = next(&mut state.0);
++    let request = starts.folder.join(format!("start-{seed:016x}"));
++    state.1.push(request.with_extension("done"));
++    drop(state);
++    let mut data = format!("{seed} {} {}", time.as_secs(), time.subsec_nanos()).into_bytes();
++    for value in [OsStr::new(&starts.name), temp.as_os_str()].into_iter()
++        .chain(starts.programs.iter().map(|p| p.as_os_str()))
 +    {
-+        return Some(Err(io::Error::from_raw_os_error(libc::EINVAL)));
++        data.push(0);
++        data.extend_from_slice(value.as_encoded_bytes());
 +    }
-+    let mut vars = world.env.lock().unwrap();
-+    vars.retain(|(k, _)| k != key);
-+    if let Some(v) = value {
-+        vars.push((key.to_owned(), v.to_owned()));
-+    }
-+    Some(Ok(()))
++    let sent = fs::write(&request, data).is_ok();
++    enter(Some(world));
++    if path != exe { observe(b'c', path, Ok(exe.as_os_str().as_encoded_bytes())); }
++    observe(b'p', &exe, Ok(&[]));
++    sent.then(|| request.into_os_string())
 +}
 +
-+use crate::path::{Component, Path, PathBuf};
-+
-+struct Files {
-+    temp: PathBuf,
-+    made: bool,
-+    log: Option<Vec<u8>>,
-+}
-+
-+pub(crate) fn temp_dir() -> Option<PathBuf> {
-+    let world = current()?;
-+    let mut files = world.files.lock().unwrap();
-+    if !files.made {
-+        let dir = files.temp.clone();
-+        drop(files);
-+        // Do not hold the hook lock across a call back into sys::fs.
-+        let ok = crate::fs::create_dir(&dir).is_ok();
-+        files = world.files.lock().unwrap();
-+        files.made = ok;
-+        if !ok { files.log = None; }
-+    }
-+    Some(files.temp.clone())
-+}
-+
-+// Linking and renaming from outside invalidate the whole observation.
-+pub(crate) fn private(path: &Path) -> bool {
-+    let Some(world) = current() else { return false };
-+    let files = world.files.lock().unwrap();
-+    path.starts_with(&files.temp) && !path.components().any(|c| c == Component::ParentDir)
-+}
-+
-+pub(crate) fn unsupported() {
-+    if let Some(world) = current() {
-+        world.files.lock().unwrap().log = None;
++pub(crate) fn begin() {
++    #[cfg(unix)]
++    if let Some(path) = env::var_os(KEY) {
++        use crate::os::unix::ffi::OsStrExt;
++        let request = PathBuf::from(path);
++        if !request.is_absolute() || !request.parent().is_some_and(|p| p.extension() == Some(OsStr::new("world"))) { return; }
++        if !request.file_name().is_some_and(|n| n.as_bytes().starts_with(b"start-")) { return; }
++        let Ok(data) = fs::read(&request) else { return };
++        let mut fields = data.split(|&b| b == 0);
++        let Some(header) = fields.next().and_then(|v| crate::str::from_utf8(v).ok()) else { return };
++        let mut numbers = header.split(' ');
++        let Some(seed) = numbers.next().and_then(|v| v.parse::<u64>().ok()) else { return };
++        let Some(secs) = numbers.next().and_then(|v| v.parse::<u64>().ok()) else { return };
++        let Some(ns) = numbers.next().and_then(|v| v.parse::<u32>().ok()) else { return };
++        let Some(name) = fields.next().and_then(|v| crate::str::from_utf8(v).ok()) else { return };
++        let Some(temp) = fields.next() else { return };
++        let programs: Vec<_> = fields.map(|p| PathBuf::from(OsStr::from_bytes(p))).collect();
++        if !env::current_exe().and_then(fs::canonicalize).is_ok_and(|p| programs.contains(&p)) { return; }
++        // SAFETY: runtime startup, before user threads.
++        unsafe { env::remove_var(KEY) };
++        let folder = request.parent().unwrap().to_owned();
++        let schedule = schedule::Schedule::new(name, seed, folder.clone());
++        schedule.resume(Duration::new(secs, ns));
++        enter(Some(Arc::new(World {
++            children: Starts { name: name.into(), folder, programs, report: Some(request.with_extension("done")),
++                sequence: Mutex::new((seed, Vec::new())) },
++            files: Mutex::new(Files { temp: PathBuf::from(OsStr::from_bytes(temp)), made: true, log: Some(Vec::new()) }),
++            seed: Mutex::new(seed), schedule, env: Mutex::new(env::vars_os().collect()),
++        })));
++        schedule::root(true);
 +    }
 +}
 +
-+pub(crate) fn write(path: &Path) {
-+    if !private(path) { unsupported(); }
-+}
-+
-+pub(crate) fn cwd(result: &io::Result<PathBuf>) {
-+    match result {
-+        Ok(dir) => observe(b'w', dir, Ok(&[])),
-+        Err(_) => unsupported(),
-+    }
-+}
-+
-+// Frame raw bytes so names can contain newlines. Only digests survive learning.
-+pub(crate) fn observe(kind: u8, path: &Path, result: Result<&[u8], &io::Error>) {
++pub(crate) fn end() {
 +    let Some(world) = current() else { return };
-+    if private(path) { return; }
-+    let absolute = if path.is_absolute() {
-+        path.to_owned()
-+    } else if let Ok(dir) = crate::env::current_dir() {
-+        dir.join(path)
-+    } else {
-+        return unsupported();
-+    };
-+    let (missing, bytes) = match result {
-+        Ok(bytes) => (0, bytes),
-+        Err(e) if e.raw_os_error() == Some(libc::ENOENT) => (1, &[][..]),
-+        Err(_) => return unsupported(),
-+    };
-+    let mut files = world.files.lock().unwrap();
-+    let Some(log) = files.log.as_mut() else { return };
-+    log.extend_from_slice(&[kind, missing]);
-+    for field in [path.as_os_str().as_encoded_bytes(), absolute.as_os_str().as_encoded_bytes(), bytes] {
-+        if field.len() > (32 << 20) || log.len() > (64 << 20) {
-+            files.log = None;
-+            return;
-+        }
-+        log.extend_from_slice(&(field.len() as u32).to_le_bytes());
-+        log.extend_from_slice(field);
++    let Some(path) = &world.children.report else { return };
++    enter(None);
++    schedule::root(false);
++    if !world.schedule.finish() { return; }
++    let Some(log) = world.files.lock().unwrap().log.take() else { return };
++    if let Some(mut log) = world.children.collect(log) {
++        log.push(0);
++        let _ = fs::write(path, log);
 +    }
 +}
 diff --git a/std/src/sys/world/schedule.rs b/std/src/sys/world/schedule.rs
 new file mode 100644
-index 0000000000000000000000000000000000000000..8f708c27ebd448baaf37eb61fea8cfb4847674a5
+index 0000000000000000000000000000000000000000..25dc35833929b7d5b08cf4275ac9e3dabc91f41b
 --- /dev/null
 +++ b/std/src/sys/world/schedule.rs
-@@ -0,0 +1,555 @@
+@@ -0,0 +1,607 @@
 +//! Only the owner runs user code. Native wake order never enters a choice,
 +//! even when a child starts late. Slots stay in spawn order.
 +use super::{Duration, Mutex, PathBuf, next};
@@ -5157,6 +5708,7 @@ index 0000000000000000000000000000000000000000..8f708c27ebd448baaf37eb61fea8cfb4
 +
 +#[derive(Clone, Copy, PartialEq, Eq)]
 +enum Wait {
++    Child(bool),
 +    Ready,
 +    Sleep,
 +    Join(usize),
@@ -5211,6 +5763,16 @@ index 0000000000000000000000000000000000000000..8f708c27ebd448baaf37eb61fea8cfb4
 +            }
 +        }
 +        if ready == 0 {
++            // Select a native call before advancing time. A writer gets
++            // to close stdin before a reader waits for EOF.
++            if let Some((i, _)) = self.threads.iter().enumerate()
++                .filter(|(_, t)| matches!(t.wait, Wait::Child(_)))
++                .min_by_key(|(_, t)| t.wait != Wait::Child(true))
++            {
++                self.owner = i;
++                self.epoch = self.epoch.wrapping_add(1);
++                return;
++            }
 +            let Some(d) = first else { self.deadlock() };
 +            self.clock = self.clock.max(d);
 +        }
@@ -5254,6 +5816,7 @@ index 0000000000000000000000000000000000000000..8f708c27ebd448baaf37eb61fea8cfb4
 +                    format!("{kind} #{id}")
 +                }
 +                Wait::Sleep => "sleep".to_owned(),
++                Wait::Child(_) => continue,
 +                Wait::Done | Wait::Ready => continue,
 +            };
 +            text.push_str(&format!("  thread #{i} {} waits for {why}\n", t.name));
@@ -5267,6 +5830,10 @@ index 0000000000000000000000000000000000000000..8f708c27ebd448baaf37eb61fea8cfb4
 +}
 +
 +impl Schedule {
++    pub(super) fn resume(&self, time: Duration) {
++        self.state.lock().unwrap().clock = time;
++    }
++
 +    pub(super) fn new(name: &str, seed: u64, folder: PathBuf) -> Self {
 +        Self {
 +            state: Mutex::new(State {
@@ -5297,7 +5864,8 @@ index 0000000000000000000000000000000000000000..8f708c27ebd448baaf37eb61fea8cfb4
 +            if timeout.timed_out() && epoch == state.epoch && !state.ended && !state.outside {
 +                // A long computation with everyone else waiting on it
 +                // cannot be helped by retrying with a different scheduler.
-+                if !state.threads.iter().enumerate().any(|(i, t)| {
++                if !matches!(state.threads[state.owner].wait, Wait::Child(_))
++                    && !state.threads.iter().enumerate().any(|(i, t)| {
 +                    i != state.owner && (t.wait == Wait::Ready || t.deadline.is_some())
 +                }) {
 +                    continue;
@@ -5597,6 +6165,41 @@ index 0000000000000000000000000000000000000000..8f708c27ebd448baaf37eb61fea8cfb4
 +    true
 +}
 +
++// A pipe can need another slot in this same world to drain or feed it.
++// Release the baton across the OS call and reacquire it before user code.
++pub(crate) struct Child(usize);
++
++pub(crate) fn child(writing: bool) -> Option<Child> {
++    if SLOT.get() >= SINGLE {
++        return None;
++    }
++    let concurrent = with(|s, mut state, me| {
++        if !state.threads.iter().enumerate().any(|(i, t)| i != me && t.wait != Wait::Done) {
++            return false;
++        }
++        if PROCESS.get() != 0 || state.held.iter().any(|&(_, process)| process) {
++            s.retry(&state);
++        }
++        state.threads[me].wait = Wait::Child(writing);
++        state.choose();
++        s.changed.notify_all();
++        true
++    })?;
++    if !concurrent {
++        return None;
++    }
++    Some(Child(SLOT.replace(INSIDE)))
++}
++
++impl Drop for Child {
++    fn drop(&mut self) {
++        SLOT.set(self.0);
++        with(|s, state, me| {
++            s.await_turn(state, me).threads[me].wait = Wait::Ready;
++        });
++    }
++}
++
 +// Native contention is not a spin. Reset the watchdog interval on return
 +// without drawing a seed value or changing the runnable set.
 +pub(crate) struct Outside(usize);
@@ -5631,6 +6234,220 @@ index 0000000000000000000000000000000000000000..8f708c27ebd448baaf37eb61fea8cfb4
 +    return unsafe { crate::sys::c::GetCurrentThreadId() } as usize;
 +    #[cfg(not(windows))]
 +    return unsafe { libc::pthread_self() } as usize;
++}
+diff --git a/std/src/sys/world.rs b/std/src/sys/world.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..f260a6f4a4b83af6ad02adcf951232609ec46e4c
+--- /dev/null
++++ b/std/src/sys/world.rs
+@@ -0,0 +1,208 @@
++//! Inputs of one test. Only the harness installs a world, after the compiler has
++//! ruled out effects that could observe the difference between its clock and the OS.
++use crate::cell::RefCell;
++use crate::ffi::{OsStr, OsString};
++use crate::hash::{DefaultHasher, Hash, Hasher};
++use crate::sync::{Arc, Mutex};
++use crate::time::{Duration, Instant};
++use crate::io;
++
++#[blaze::footprint(scheduled, trusted = "the test scheduler controls thread identity and execution order")]
++pub(crate) mod schedule;
++pub(crate) mod child;
++
++type Environment = Vec<(OsString, OsString)>;
++
++pub(crate) struct World {
++    children: child::Starts,
++    files: Mutex<Files>,
++    seed: Mutex<u64>,
++    schedule: schedule::Schedule,
++    env: Mutex<Environment>,
++}
++
++thread_local! {
++    static CURRENT: RefCell<Option<Arc<World>>> = const { RefCell::new(None) };
++}
++
++#[blaze::footprint(scheduled, trusted = "the test scheduler controls thread identity and execution order")]
++pub(crate) fn current() -> Option<Arc<World>> {
++    // std can also be called by a TLS destructor after this slot is gone.
++    CURRENT.try_with(|slot| slot.borrow().clone()).ok().flatten()
++}
++
++#[blaze::footprint(scheduled, trusted = "the test scheduler controls thread identity and execution order")]
++pub(crate) fn enter(world: Option<Arc<World>>) {
++    CURRENT.with(|slot| slot.replace(world));
++}
++
++#[doc(hidden)]
++#[unstable(feature = "blaze_test_world", issue = "none")]
++pub fn blaze_test_world(test: Option<(&str, &[(OsString, OsString)], PathBuf)>) -> Option<Vec<u8>> {
++    let previous = current();
++    let test_is_fixed = test.is_some();
++    enter(test.map(|(name, env, folder)| {
++        let mut hash = DefaultHasher::new();
++        name.hash(&mut hash);
++        Arc::new(World {
++            children: child::Starts::test(name, env, folder.clone(), hash.finish()),
++            files: Mutex::new(Files { temp: folder.join(format!("tmp-{:016x}", hash.finish())), made: false, log: Some(Vec::new()) }),
++            seed: Mutex::new(hash.finish()),
++            schedule: schedule::Schedule::new(name, hash.finish(), folder),
++            env: Mutex::new(env.to_vec()),
++        })
++    }));
++    schedule::root(test_is_fixed);
++    let world = previous?;
++    if !world.schedule.finish() { return None; }
++    let mut files = world.files.lock().ok()?;
++    if files.made {
++        match crate::fs::remove_dir_all(&files.temp) {
++            Err(e) if e.kind() != io::ErrorKind::NotFound => return None,
++            _ => {}
++        }
++    }
++    world.children.collect(files.log.take()?)
++}
++
++// SplitMix64. This stream is for repeatable tests only.
++fn next(seed: &mut u64) -> u64 {
++    *seed = seed.wrapping_add(0x9e3779b97f4a7c15);
++    let x = (*seed ^ (*seed >> 30)).wrapping_mul(0xbf58476d1ce4e5b9);
++    let x = (x ^ (x >> 27)).wrapping_mul(0x94d049bb133111eb);
++    x ^ (x >> 31)
++}
++
++#[blaze::footprint(world_random, trusted = "the test path seeds the random stream")]
++pub(crate) fn keys() -> Option<(u64, u64)> {
++    let world = current()?;
++    let mut seed = world.seed.lock().unwrap();
++    Some((next(&mut seed), next(&mut seed)))
++}
++
++pub(crate) fn fill_bytes(bytes: &mut [u8]) -> Option<()> {
++    let world = current()?;
++    let mut seed = world.seed.lock().unwrap();
++    for chunk in bytes.chunks_mut(8) {
++        chunk.copy_from_slice(&next(&mut seed).to_le_bytes()[..chunk.len()]);
++    }
++    Some(())
++}
++
++pub(crate) fn now() -> Option<Duration> { schedule::now() }
++
++pub(crate) fn sleep(dur: Duration) -> Option<()> { schedule::sleep(dur) }
++
++#[cfg(any(target_os = "linux", target_vendor = "apple"))]
++pub(crate) fn sleep_until(deadline: Instant) -> Option<()> {
++    let time = deadline.into_inner().into_timespec();
++    schedule::until(time.sub_timespec(&crate::sys::time::UNIX_EPOCH.t).unwrap_or_default())
++}
++
++pub(crate) fn env() -> Option<Environment> {
++    Some(current()?.env.lock().unwrap().clone())
++}
++
++pub(crate) fn getenv(key: &OsStr) -> Option<Option<OsString>> {
++    let world = current()?;
++    let vars = world.env.lock().unwrap();
++    Some(vars.iter().find(|(k, _)| k == key).map(|(_, v)| v.clone()))
++}
++
++pub(crate) fn change(key: &OsStr, value: Option<&OsStr>) -> Option<io::Result<()>> {
++    let world = current()?;
++    let bytes = key.as_encoded_bytes();
++    if bytes.is_empty() || bytes.contains(&b'=') || bytes.contains(&0)
++        || value.is_some_and(|v| v.as_encoded_bytes().contains(&0))
++    {
++        return Some(Err(io::Error::from_raw_os_error(libc::EINVAL)));
++    }
++    let mut vars = world.env.lock().unwrap();
++    vars.retain(|(k, _)| k != key);
++    if let Some(v) = value {
++        vars.push((key.to_owned(), v.to_owned()));
++    }
++    Some(Ok(()))
++}
++
++use crate::path::{Component, Path, PathBuf};
++
++struct Files {
++    temp: PathBuf,
++    made: bool,
++    log: Option<Vec<u8>>,
++}
++
++pub(crate) fn temp_dir() -> Option<PathBuf> {
++    let world = current()?;
++    // No other slot may try to create the same directory while the
++    // reentrant filesystem hook needs the files lock released.
++    let _native = schedule::native();
++    let mut files = world.files.lock().unwrap();
++    if !files.made {
++        let dir = files.temp.clone();
++        drop(files);
++        // Do not hold the hook lock across a call back into sys::fs.
++        let ok = crate::fs::create_dir(&dir).is_ok();
++        files = world.files.lock().unwrap();
++        files.made = ok;
++        if !ok { files.log = None; }
++    }
++    Some(files.temp.clone())
++}
++
++// Linking and renaming from outside invalidate the whole observation.
++pub(crate) fn private(path: &Path) -> bool {
++    if path.is_relative() && current().is_some() {
++        return crate::env::current_dir().is_ok_and(|dir| private(&dir.join(path)));
++    }
++    let Some(world) = current() else { return false };
++    let files = world.files.lock().unwrap();
++    path.starts_with(&files.temp) && !path.components().any(|c| c == Component::ParentDir)
++}
++
++pub(crate) fn unsupported() {
++    if let Some(world) = current() {
++        world.files.lock().unwrap().log = None;
++    }
++}
++
++pub(crate) fn write(path: &Path) {
++    if !private(path) { unsupported(); }
++}
++
++pub(crate) fn cwd(result: &io::Result<PathBuf>) {
++    match result {
++        Ok(dir) => observe(b'w', dir, Ok(&[])),
++        Err(_) => unsupported(),
++    }
++}
++
++// Frame raw bytes so names can contain newlines. Only digests survive learning.
++pub(crate) fn observe(kind: u8, path: &Path, result: Result<&[u8], &io::Error>) {
++    let Some(world) = current() else { return };
++    if private(path) { return; }
++    let absolute = if path.is_absolute() {
++        path.to_owned()
++    } else if let Ok(dir) = crate::env::current_dir() {
++        dir.join(path)
++    } else {
++        return unsupported();
++    };
++    let (missing, bytes) = match result {
++        Ok(bytes) => (0, bytes),
++        Err(e) if e.raw_os_error() == Some(libc::ENOENT) => (1, &[][..]),
++        Err(_) => return unsupported(),
++    };
++    let mut files = world.files.lock().unwrap();
++    let Some(log) = files.log.as_mut() else { return };
++    log.extend_from_slice(&[kind, missing]);
++    for field in [path.as_os_str().as_encoded_bytes(), absolute.as_os_str().as_encoded_bytes(), bytes] {
++        if field.len() > (32 << 20) || log.len() > (64 << 20) {
++            files.log = None;
++            return;
++        }
++        log.extend_from_slice(&(field.len() as u32).to_le_bytes());
++        log.extend_from_slice(field);
++    }
 +}
 diff --git a/std/src/thread/current.rs b/std/src/thread/current.rs
 index 3512f04868303e188ed3994a69a29c79012953ee..73639bcc6365ce352936a29cd733c4f2f290956a 100644

@@ -51,6 +51,8 @@ pub const Edit = struct {
 };
 
 pub const Fix = struct {
+    leaves: u32 = 0,
+    adds: u32 = 0,
     producer: enum { imports, question, wrap, borrow, clone, other } = .other,
     name: S,
     kind: enum { sure, choice },

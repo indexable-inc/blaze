@@ -1,4 +1,4 @@
-//! Pruned SSA promotion for private, uniformly accessed stack words.
+//! Pruned SSA promotion for disjoint, uniformly accessed words.
 const std = @import("std");
 const ssa = @import("../ssa/mod.zig");
 const l1 = @import("../../l1_frontier.zig");
@@ -24,7 +24,7 @@ const State = struct {
 };
 const Phi = struct { inst: ssa.Inst, next: u32 };
 
-pub fn run(allocator: Allocator, func: *ssa.Function, local: l1.DenseBitset, scratch: Allocator) !bool {
+pub fn run(allocator: Allocator, func: *ssa.Function, tracked: l1.DenseBitset, scratch: Allocator) !bool {
     const blocks = func.blocks.items;
     const n = func.insts.len;
     if (blocks.len < 2 or func.predsOf(0).len != 0) return false;
@@ -38,7 +38,7 @@ pub fn run(allocator: Allocator, func: *ssa.Function, local: l1.DenseBitset, scr
     var slots: std.array_hash_map.Auto(Field, Slot) = .empty;
     defer slots.deinit(scratch);
     for (ops, 0..) |op, i| {
-        if (op != .load64 or rhs[i] & 7 != 0 or !local.get(lhs[i])) continue;
+        if (op != .load64 or rhs[i] & 7 != 0 or !tracked.get(lhs[i])) continue;
         const entry = try slots.getOrPut(scratch, .{ .addr = lhs[i], .word = rhs[i] >> 3 });
         if (!entry.found_existing) entry.value_ptr.* = .{ .ty = tys[i] };
         if (entry.value_ptr.ty != tys[i]) entry.value_ptr.valid = false;
@@ -57,7 +57,7 @@ pub fn run(allocator: Allocator, func: *ssa.Function, local: l1.DenseBitset, scr
             const store = ops[i].isStore();
             if (!store and (ops[i] != .load64 or rhs[i] & 7 != 0)) continue;
             const addr = lhs[i];
-            if (!local.get(addr)) continue;
+            if (!tracked.get(addr)) continue;
             const off = if (store) aux[i] else rhs[i];
             const field: Field = .{ .addr = addr, .word = off >> 3 };
             if (store and (ops[i] != .store64 or off & 7 != 0)) {
@@ -101,7 +101,7 @@ pub fn run(allocator: Allocator, func: *ssa.Function, local: l1.DenseBitset, scr
     defer scratch.free(replacement);
     @memset(replacement, NONE);
     var changed = false;
-    // Bound total frontier visits on large functions with many private words.
+    // Bound total frontier visits on large functions with many fields.
     var fuel = 32 * (n + blocks.len + func.block_preds.items.len);
     const cost = blocks.len + func.block_preds.items.len;
     candidates: for (slots.keys(), slots.values()) |field, slot| {

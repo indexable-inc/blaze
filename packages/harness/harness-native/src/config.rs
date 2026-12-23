@@ -268,6 +268,7 @@ struct Values {
 }
 
 impl Drop for Values {
+    #[blaze::consumes]
     fn drop(&mut self) {
         let alloc = self.heap.local();
         for slot in &mut self.slots {

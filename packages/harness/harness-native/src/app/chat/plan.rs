@@ -204,6 +204,7 @@ pub(in crate::app) struct ShotPlan {
 }
 
 impl Drop for ShotPlan {
+    #[blaze::consumes]
     fn drop(&mut self) {
         replace_linear(&mut self.windows, cap::Vec::new()).drop_with(self.alloc.local());
     }

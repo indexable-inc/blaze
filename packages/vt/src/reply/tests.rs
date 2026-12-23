@@ -1,7 +1,6 @@
 //! Replies: ghostty's encoder tests by name (device_attributes.zig, device_status.zig,
 //! size_report.zig, modes.zig, Terminal.zig printAttributes, Source.zig xtgettcap map, the
-//! reply halves of stream_terminal.zig), one test per vt-inventory.md §12 row this module
-//! owns, and properties.
+//! reply halves of stream_terminal.zig) and properties.
 
 use alloc::vec::Vec as StdVec;
 

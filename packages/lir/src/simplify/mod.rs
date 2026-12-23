@@ -1,4 +1,4 @@
-//! The linear simplify stage (docs/plan/design/backend-next.md, D100 point 1): blaze's own
+//! The linear simplify stage: blaze's own
 //! LIR-to-LIR passes in front of the Fast tier, each one walk. After the trivial inliner has
 //! spliced `next` or `deref` in, the `Option`, the range and the iterator still live in stack
 //! slots; these passes put them in values, propagate copies and constants, and drop dead code,
@@ -225,6 +225,7 @@ impl fmt::Write for CapStrWriter<'_> {
 
 #[cfg(any(test, feature = "cert"))]
 impl Drop for CapStrWriter<'_> {
+    #[blaze::consumes]
     fn drop(&mut self) {
         replace_linear(&mut self.0, cap::String::new()).drop_with(self.1);
     }

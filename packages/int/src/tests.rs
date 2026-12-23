@@ -162,13 +162,20 @@ fn assert_message(error: Narrowed, expected: &str) {
 fn conversions_are_const() {
     const NARROWED: u32 = Cast::<u64, u32>::narrow_or_stop(7);
     const WIDE: u64 = Cast::<u32, u64>::widen(u32::MAX);
+    const SIGNED: i128 = Cast::<i64, i128>::widen(i64::MIN);
+    const UNSIGNED: i128 = Cast::<u64, i128>::widen(u64::MAX);
+    assert_eq!(SIGNED, -9_223_372_036_854_775_808);
+    assert_eq!(UNSIGNED, 18_446_744_073_709_551_615);
     const LOW: u8 = Cast::<u32, u8>::truncate(0x1234);
     const CLAMPED: i8 = Cast::<i64, i8>::saturate(-1000);
     assert_eq!((NARROWED, WIDE, LOW, CLAMPED), (7, 4_294_967_295, 0x34, -128));
     #[cfg(any(target_pointer_width = "32", target_pointer_width = "64"))]
     {
-        const INDEX: usize = crate::idx(3);
-        assert_eq!(INDEX, 3);
+        const INDEX: usize = crate::idx(u32::MAX);
+        const LENGTH: u64 = Cast::<usize, u64>::widen(INDEX);
+        const OFFSET: isize = Cast::<i32, isize>::widen(i32::MIN);
+        assert_eq!(LENGTH, 4_294_967_295);
+        assert_eq!(OFFSET, -2_147_483_648);
     }
     const MAX_LEN: Result<u32, Narrowed> = len32(usize::MAX);
     #[cfg(target_pointer_width = "64")]

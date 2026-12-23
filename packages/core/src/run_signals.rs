@@ -1,5 +1,4 @@
-//! The run parent's own signals while the program it started runs (decision D103; run.md piece
-//! 6). `blaze run` is a shell's foreground job for the user's program: the program stays in the
+//! The run parent's own signals while the program it started runs. `blaze run` is a shell's foreground job for the user's program: the program stays in the
 //! command's process group, so the terminal's Ctrl-C (SIGINT) and Ctrl-\ (SIGQUIT) reach it
 //! directly, and the parent must not die of them while the program decides what they mean; a
 //! SIGTERM sent to the parent (a supervisor, `kill <blaze's pid>`) ends the program first, then

@@ -1,7 +1,6 @@
 //! The terminal: two screens, the modes, the scrolling region, tab stops and the state of a
 //! session, driven by the parser as its [`Sink`](crate::parser::Sink). Ports ghostty's
-//! Terminal.zig and the dispatch of stream.zig / stream_terminal.zig (vt-inventory.md §2–5,
-//! §11, §12).
+//! Terminal.zig and the dispatch of stream.zig / stream_terminal.zig.
 //!
 //! Sans-IO: [`Terminal::feed`] takes bytes and returns nothing. What the program asked to have
 //! written back (device attributes, cursor reports, mode reports, colour and kitty replies) is
@@ -114,6 +113,7 @@ pub struct Effects<'a> {
 }
 
 impl Drop for Effects<'_> {
+    #[blaze::consumes]
     fn drop(&mut self) {
         replace_linear(&mut self.list, Vec::new()).drop_with(self.alloc);
         replace_linear(&mut self.bytes, Vec::new()).drop_with(self.alloc);
@@ -363,6 +363,7 @@ struct StringBuf<'a> {
 }
 
 impl Drop for StringBuf<'_> {
+    #[blaze::consumes]
     fn drop(&mut self) {
         replace_linear(&mut self.bytes, Vec::new()).drop_with(self.alloc);
     }
@@ -437,6 +438,7 @@ pub struct Terminal<'a, P: Planted<VtPlant> = NoPlant> {
 }
 
 impl<P: Planted<VtPlant>> Drop for Terminal<'_, P> {
+    #[blaze::consumes]
     fn drop(&mut self) {
         replace_linear(&mut self.tabstops, Vec::new()).drop_with(self.alloc);
         replace_linear(&mut self.title, Vec::new()).drop_with(self.alloc);
