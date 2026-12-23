@@ -3694,6 +3694,10 @@ test "rust.check a test program has empty folders of its own, and a refused writ
         \\edition='2024'
         \\[package.metadata.blaze]
         \\test-writes=['shared/made']
+        \\[[bin]]
+        \\name='app'
+        \\path='src/main.rs'
+        \\test=false
     });
     try dir.writeFile(t.io, .{ .sub_path = "app/src/main.rs", .data = "fn main() {}\n" });
     // The first is in a world of its own. A program that the second one starts sees the folders too.

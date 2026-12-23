@@ -79,13 +79,8 @@ test "rust.package only a member says where its tests write, and only by a plain
         try t.expect(fault == null or fault.?.len == 0);
         for (units) |u| {
             const given = u.package.test_writes.paths;
-            if (fault != null) for (given) |path| {
-                // A package apart is its own workspace, and so may name what is in its own folder.
-                try t.expect(@import("workspace.zig").within(whole, path));
-            } else {
-                try t.expectEqual(2, given.len);
-                try t.expectEqualStrings(try std.fs.path.join(a, &.{ root, "out/deep" }), given[0]);
-            };
+            try t.expectEqual(@as(usize, if (fault == null) 2 else 0), given.len);
+            if (fault == null) try t.expectEqualStrings(try std.fs.path.join(a, &.{ root, "out/deep" }), given[0]);
         }
     }
 }
