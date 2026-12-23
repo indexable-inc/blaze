@@ -324,7 +324,6 @@ older: (
     "2026.11": [
         "c",
         "cad-poly",
-        "defmerge",
         "diag-parse",
         "dust",
         "ecs",
