@@ -5,9 +5,12 @@ mod layout;
 mod problems;
 pub mod reader;
 
+/// How long a text is for the reader, in its own unit.
+pub type Count = fn(&str) -> usize;
+
 pub struct View {
     pub budget: usize,
-    pub count: fn(&str) -> usize,
+    pub count: Count,
     told: Vec<problems::Key>,
 }
 
@@ -197,8 +200,8 @@ impl Parts {
 }
 
 impl View {
-    pub fn new(budget: usize, count: fn(&str) -> usize) -> Self {
-        Self { budget, count: move count, told: Vec::new() }
+    pub fn new(budget: usize, count: Count) -> Self {
+        Self { budget, count, told: Vec::new() }
     }
 
     /// A complete cell reports a fresh set of diagnostics, possibly empty.
