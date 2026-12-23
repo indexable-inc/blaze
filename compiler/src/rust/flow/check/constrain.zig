@@ -2485,18 +2485,6 @@ pub fn Constraints(comptime Q: type) type {
                 n += 1;
             };
             list.items.len = n;
-            // `impl Tr<Out: 'a>` says it of its `Out`.
-            if (v.kind == .projection) {
-                const base = s.ts.items(v.args)[0];
-                if (base.sort == .ty and s.ts.tag(base.term()) == .alias) {
-                    const b = s.ts.get(base.term()).alias;
-                    const base_args = try query.front(s.q, s.ts, b.def, b.args);
-                    for (try s.q.itemBounds(b.def)) |p| if (s.ts.tag(p) == .outlives_ty) if (try s.longest(try fold.subst(s.ts, p, base_args))) |bound| {
-                        const x = s.ts.get(bound).outlives_ty;
-                        if (try s.land(x.ty, .unknown) == t) try list.append(s.a, x.region);
-                    };
-                }
-            }
             try s.lasting.put(s.a, t, list.items);
             return list.items;
         }

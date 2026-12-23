@@ -555,7 +555,7 @@ test "rust.flow loans through calls, aggregates and stores" {
         // A field's projection, fn pointer or object needs its arguments well formed, which bounds the type's own lifetimes.
         .{ "fn f<'a,'b>(_:V<'a,'b>,y:&'b u8)->&'a u8 {y} struct V<'a,'b>(<&'a &'b u8 as P>::O); trait P{type O;} impl<T> P for T{type O=T;}", 0 },
         .{ "fn f<'a,'b>(_:V<'a,'b>,y:&'b u8)->&'a u8 {y} struct V<'a,'b>(for<'x> fn(&'x &'b u8,&'a &'b u8));", 0 },
-        .{ "fn f<'a,'b>(_:V<'a,'b>,y:&'b u8)->&'a u8 {y} struct V<'a,'b>(&'static dyn P<&'a &'b u8>); trait P<X>{}", 0 },
+        .{ "fn f<'a,'b>(_:V<'a,'b>,y:&'b u8)->&'a u8 {y} struct V<'a,'b>(K<dyn P<&'a &'b u8>>); struct K<T:?S>(*const T); trait P<X>{}", 0 },
         .{ "fn f<'a,'b>(_:V<'a,'b>,y:&'b u8)->&'a u8 {y} struct V<'a,'b>(&'a (dyn P+'b)); trait P{}", 0 },
         .{ "fn f<'a,'b>(_:V<'a,'b>,y:&'b u8)->&'a u8 {y} struct V<'a,'b>(&'a dyn P<'b>); trait P<'x>{}", 0 },
         .{ "fn f<'a,'b>(_:V<'a,'b>,y:&'b u8)->&'a u8 {y} struct V<'a,'b>(&'a fn(&'b u8));", 0 },
@@ -2022,7 +2022,7 @@ test "rust.flow a let checks its written type where the pattern keeps no value" 
 }
 
 test "rust.flow a projection in a field says what its trait and its value need" {
-    const by_trait = " enum Q<'a,T:P<'a,X>,X>{N,F(T::V),R(&'a i32)} trait P<'a,X>:?S where X:'a{type V:'a;} struct W<'a,X>(&'a Q<'a,W<'a,X>,X>); impl<'a,X> P<'a,X> for W<'a,X>{type V=&'a i32;} fn mk<'a,X>()->W<'a,X>{loop{}}";
+    const by_trait = " enum Q<'a,T:P<'a,X>,X>{N,F(T::V),R(&'a i32)} trait P<'a,X> where X:'a{type V:'a;} struct W<'a,X>(&'a Q<'a,W<'a,X>,X>); impl<'a,X> P<'a,X> for W<'a,X>{type V=&'a i32;} fn mk<'a,X>()->W<'a,X>{loop{}}";
     const by_value = " trait R{type V;} trait H<X>{type O;} struct U; impl<X:R> H<X> for U{type O=X::V;} struct E<'b,T>(&'b T); struct G<'b,X,Y:H<X>>{f:E<'b,Y::O>,p:fn(Y)} impl<X> R for (X,){type V=X;} fn mk<'b,X:R>()->G<'b,X,U>{loop{}}";
     try sources(false, [_]struct { []const u8, u16 }{
         .{ "fn f<'a,X>()->W<'a,X>{mk()}" ++ by_trait, 0 },
@@ -2110,10 +2110,12 @@ test "rust.flow an object serves each lifetime of its binder" {
     });
 }
 
-test "rust.flow an opaque type's bound gives its item, and what that outlives" {
+test "rust.flow an opaque type's bound gives its item, and nothing of how long that lasts" {
     const more = " trait P{type O;} trait Q:P<O=(Self::V,)>{type V;} impl<F:P<O=(X,)>,X> Q for F{type V=X;} trait M{fn m<'a,'b>(&'a self,_:&'b i32)->impl Q<V:'a>;} fn o<T:P>(_:&T)->T::O{loop{}} fn v<T:Q>(_:&T)->T::V{loop{}} fn sa<'a,T:'a>(_:&'a i32,_:T){}";
     try sources(false, [_]struct { []const u8, u16 }{
-        .{ "fn f<'a,'b,T:M>(m:&'a T,x:&'a i32,y:&'b i32){let q=m.m(y);sa::<'a,_>(x,v(&q));sa::<'a,_>(x,o(&q).0)}" ++ more, 0 },
+        .{ "fn f<'a,'b,T:M>(m:&'a T,x:&'a i32,y:&'b i32){let q=m.m(y);sa::<'a,_>(x,v(&q))}" ++ more, 1 },
+        .{ "fn f<'a,'b,T:M>(m:&'a T,x:&'a i32,y:&'b i32){let q=m.m(y);sa::<'a,_>(x,o(&q).0)}" ++ more, 1 },
+        .{ "fn f<'a,T:M>(m:&'a T,x:&'a i32){let q=m.m(x);sa::<'a,_>(x,v(&q));sa::<'a,_>(x,o(&q).0)}" ++ more, 0 },
         .{ "fn f<'a,'b,T:M>(m:&'a T,y:&'b i32){let q=m.m(y);sa::<'b,_>(y,v(&q))}" ++ more, 1 },
     });
 }
@@ -2594,7 +2596,7 @@ test "rust.flow a borrowed constant lives forever" {
         .{ "fn f()->&'static i32 {&if true {1} else {2}}", 515 },
         .{ "fn f()->&'static usize {&(&4 as *const i32 as usize)}", 515 },
         .{ "fn f()->&'static i32 {&g()} const fn g()->i32{1}", 515 },
-        .{ " fn f()->&'static i32 {&g()} #[rustc_promotable] const fn g()->i32{1}", 0 },
+        .{ "#![feature(staged_api)] #![stable(feature=\"q\",since=\"1.0.0\")] fn f()->&'static i32 {&g()} #[rustc_promotable] #[rustc_const_stable(feature=\"q\",since=\"1.0.0\")] #[stable(feature=\"q\",since=\"1.0.0\")] const fn g()->i32{1}", 0 },
         // What the value holds decides, not what its type could hold.
         .{ "fn f()->&'static Option<Own> {&Option::None} enum Option<T>{None,Some(T)} struct Own(i32); impl D for Own{fn release(&mut self){}}", 0 },
         .{ "fn f()->&'static W {&W(O::N,1)} struct W(O,i32); enum O{N,S(Own)} struct Own(i32); impl D for Own{fn release(&mut self){}}", 0 },
