@@ -26,3 +26,16 @@ flags and measurement scope. A failed fixture causes a nonzero exit even without
 
 Strict additionally fails for ties, losses or any package without a fixture. Append one
 fixture name after the compiler paths to restrict the verdict to that workload.
+
+### Scope of the additional pairs
+
+- `image` reverses the low 1–16 bits of Huffman codes using Blood's image entropy
+  writer and Blaze's DEFLATE tables. The sum weights each result by the input plus one.
+- `lz4` computes XXH32 frame checksums on 0, 1, 3 and 26-byte alphabet prefixes
+  with seed zero. The expected digests come from the pinned LZ4 test vectors.
+- `snappy` masks framing checksums with both halves set to the same 16-bit word.
+  XOR with the input word before summing. This excludes CRC calculation and compression.
+- `regex` sums ASCII word characters across all 128 byte values. Blood's Unicode
+  predicate and Blaze's byte predicate agree in this domain.
+- `vt` sums private-use code points over 32 sweeps of U+0000 through U+10FFFF.
+  The runner stages the VT package's `ui.tokens` dependency from the same checkout.

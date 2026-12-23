@@ -133,6 +133,15 @@ pub fn Scalar(comptime release: bool) type {
             base.* = self.canonical[base.*];
             const known = self.facts();
             for (0..4) |_| {
+                // Inlined calls pass stack homes through word registers.
+                // Both types are valid memory bases, even when other uses
+                // still require the integer representation.
+                const v = base.*;
+                if (v < known.ops.len and known.ops[v] == .reinterpret and known.tys[v] == .u64 and known.lhs[v] < known.tys.len and known.tys[known.lhs[v]] == .ptr) {
+                    base.* = self.canonical[known.lhs[v]];
+                    self.stats.folded += 1;
+                    continue;
+                }
                 const found = rules.rewrite(&known, .address, .{ base.*, disp.*, NONE }) orelse return;
                 base.* = self.canonical[found.address.base];
                 disp.* = found.address.disp;
@@ -317,6 +326,22 @@ pub fn Scalar(comptime release: bool) type {
             const const_val = self.const_val;
             const a = canonical[lhss[i]];
             lhss[i] = a;
+            // A forwarded scalar field may still carry its storage mask.
+            // Reinterpreting the bits as f32 observes only the low word.
+            if (op == .reinterpret and ty.isFloat() and a < self.func.insts.len) {
+                const ops = self.func.insts.items(.op);
+                const tys = self.func.insts.items(.ty);
+                var bits = a;
+                if (ty == .f32 and ops[bits] == .bit_and) {
+                    const mask = self.func.insts.items(.rhs)[bits];
+                    if (is_const.get(mask) and const_val[mask] == 0xffffffff) bits = lhss[bits];
+                }
+                if (bits < ops.len and ops[bits] == .reinterpret and tys[bits] == .u64 and lhss[bits] < tys.len and tys[lhss[bits]] == ty) {
+                    self.alias(i, lhss[bits]);
+                    self.stats.folded += 1;
+                    return;
+                }
+            }
             if (ty == .f32) return;
             if (is_const.get(a)) {
                 const cv = const_val[a];
@@ -348,4 +373,26 @@ pub fn Scalar(comptime release: bool) type {
             _ = try self.intern(i, key);
         }
     };
+}
+
+test "inliner recovers field addresses and exact float bits after word argument casts" {
+    const a = std.testing.allocator;
+    for ([_]u64{ 0xffffffff, 0x7fffffff }) |mask| {
+        var b = try ssa.SsaBuilder.init(a, "field", &.{ .ptr, .f32 }, .f32);
+        defer b.deinit();
+        b.switchToBlock(try b.createBlock());
+        const base = try b.param(0);
+        const x = try b.param(1);
+        const word = try b.reinterpret(x, .u64);
+        try b.store32(try b.reinterpret(base, .u64), word, 4);
+        try b.ret(try b.reinterpret(try b.bitAnd(word, try b.constU64(mask)), .f32));
+        var f = try b.finish();
+        defer f.deinit(a);
+        _ = try @import("driver.zig").optimizeFunc(a, &f);
+        try @import("validate.zig").validateFunc(a, &f, null);
+        const store = std.mem.findScalar(Op, f.insts.items(.op), .store32).?;
+        try std.testing.expectEqual(Op.param, f.insts.get(f.insts.get(store).lhs).op);
+        const result = f.insts.get(f.insts.get(f.insts.len - 1).lhs);
+        try std.testing.expectEqual(mask == 0xffffffff, result.op == .param);
+    }
 }
