@@ -22,7 +22,7 @@ pub fn mapReadOnly(file: std.Io.File, io: std.Io, size: usize) !Mapping {
     if (os != .windows) return mmap(null, size, .{ .READ = true }, .{ .TYPE = .PRIVATE }, file.handle, 0);
     const data = try std.heap.page_allocator.alignedAlloc(u8, .fromByteUnits(std.heap.page_size_min), size);
     errdefer std.heap.page_allocator.free(data);
-    const n = file.readPositionalAll(io, data, 0) catch return error.IoError;
+    const n = try file.readPositionalAll(io, data, 0);
     if (n != size) return error.TruncatedObject;
     return data;
 }
