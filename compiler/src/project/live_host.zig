@@ -12,13 +12,37 @@ const Report = extern struct { ptr: [*]u8, capacity: usize, len: usize };
 const Cell = *const fn ([*]const [*]u8, *Report) callconv(.c) u32;
 const Shared = struct {
     floor: u64,
-    output: [wire.max_output]u8,
-    count: usize,
+    streams: [2][wire.max_output]u8,
+    counts: [2]usize,
+    shown: [wire.max_output]u8,
+    len: usize,
+    code: u32,
+    failed: ?Status,
     result: u8,
+
+    fn count(s: *const Shared) usize {
+        return s.counts[0] + s.counts[1];
+    }
+
+    fn append(s: *Shared, stream: usize, bytes: []const u8, limit: usize) bool {
+        const n = @min(bytes.len, limit - s.count());
+        @memcpy(s.streams[stream][s.counts[stream]..][0..n], bytes[0..n]);
+        s.counts[stream] += n;
+        return n == bytes.len;
+    }
+
+    fn captured(s: *const Shared, status: Status) wire.Reply {
+        return .{
+            .status = status,
+            .output = s.streams[0][0..s.counts[0]],
+            .stderr = s.streams[1][0..s.counts[1]],
+            .code = s.code,
+            .shown = if (status == .ok or status == .panic_cell) s.shown[0..s.len] else "",
+        };
+    }
 };
 var shared: *Shared = undefined;
 var frame: wire.Frame = undefined;
-var shown: [wire.max_output]u8 = undefined;
 var descriptors: [wire.max_slots]wire.Slot = undefined;
 var slots: [wire.max_slots][*]u8 = undefined;
 var used: usize = 0;
@@ -121,10 +145,6 @@ fn reply(result: wire.Reply) !void {
     try frame.reply(r);
 }
 
-fn captured(status: Status, value: []const u8) !void {
-    try reply(.{ .status = status, .shown = value, .output = shared.output[0..shared.count] });
-}
-
 fn serve() !void {
     while (try frame.receive(0)) {
         const op = try frame.tag(wire.Op);
@@ -189,6 +209,7 @@ fn execute(path: [:0]const u8, added: []const wire.Slot, cap: wire.Limits, repor
     in_cell = true;
     const entry = open(path) orelse return .module;
     const rc = entry(&slots, report);
+    shared.code = rc;
     if (c.getpid() != pid) c._exit(1);
     // A surviving thread may own a stdio lock.
     limits.single() catch return .threads;
@@ -207,23 +228,28 @@ fn prune() void {
     while (first < shared.floor) : (first += 1) close(ancestors[first % history]);
 }
 
-fn child(path: [:0]const u8, added: []const wire.Slot, cap: wire.Limits, out: c_int, control: c_int, ack: c_int) !void {
+fn child(path: [:0]const u8, added: []const wire.Slot, cap: wire.Limits, out: c_int, err: c_int, control: c_int, ack: c_int) !void {
     var saved: [3]c_int = undefined;
     for (&saved, 0..) |*fd, i| {
         fd.* = c.dup(@intCast(i));
         if (fd.* < 0) return error.HostPipe;
     }
-    // A cell sees EOF on stdin. Its stdout and stderr share one bounded pipe.
+    // A cell sees EOF on stdin. Its stdout and stderr share one budget.
     const empty = try pipe();
     close(empty[1]);
     try redirect(empty[0], 0);
     close(empty[0]);
     try redirect(out, 1);
-    try redirect(out, 2);
+    try redirect(err, 2);
     close(out);
-    var report: Report = .{ .ptr = &shown, .capacity = cap.output, .len = 0 };
+    close(err);
+    var report: Report = .{ .ptr = &shared.shown, .capacity = cap.output, .len = 0 };
     const status = execute(path, added, cap, &report);
-    if (status != .ok) c._exit(64 + @as(c_int, @backingInt(status)));
+    shared.len = report.len;
+    if (status != .ok) {
+        shared.failed = status;
+        c._exit(1);
+    }
     for (saved, 0..) |fd, i| {
         try redirect(fd, @intCast(i));
         close(fd);
@@ -232,7 +258,7 @@ fn child(path: [:0]const u8, added: []const wire.Slot, cap: wire.Limits, out: c_
     var b: [1]u8 = undefined;
     if (!try wire.read(ack, &b)) c._exit(1);
     close(ack);
-    if (shared.count > cap.output - report.len) c._exit(64 + @as(c_int, @backingInt(Status.output_limit)));
+    if (shared.count() > cap.output - report.len) c._exit(64 + @as(c_int, @backingInt(Status.output_limit)));
     if (generation - shared.floor == history) {
         try byte(ancestors[first % history], 2);
         shared.floor += 1;
@@ -240,7 +266,7 @@ fn child(path: [:0]const u8, added: []const wire.Slot, cap: wire.Limits, out: c_
     }
     ancestors[generation % history] = control;
     generation += 1;
-    try captured(.ok, shown[0..report.len]);
+    try reply(shared.captured(.ok));
 }
 
 fn decision() !wire.Op {
@@ -250,45 +276,52 @@ fn decision() !wire.Op {
     return op;
 }
 
-fn capture(pid: c_int, fd: c_int, cap: wire.Limits, guarded: bool) !?Status {
-    shared.count = 0;
+fn capture(pid: c_int, out: c_int, stderr: c_int, cap: wire.Limits, guarded: bool) !?Status {
     var buf: [8192]u8 = undefined;
-    while (true) {
-        var fds = [_]c.pollfd{ .{ .fd = fd, .events = c.POLL.IN, .revents = 0 }, .{ .fd = 0, .events = c.POLL.IN, .revents = 0 } };
-        const n = c.poll(&fds, 2, if (@import("builtin").os.tag == .macos) 10 else -1);
+    var fds = [_]c.pollfd{
+        .{ .fd = out, .events = c.POLL.IN, .revents = 0 },
+        .{ .fd = stderr, .events = c.POLL.IN, .revents = 0 },
+        .{ .fd = 0, .events = c.POLL.IN, .revents = 0 },
+    };
+    while (fds[0].fd >= 0 or fds[1].fd >= 0) {
+        const n = c.poll(&fds, fds.len, if (@import("builtin").os.tag == .macos) 10 else -1);
         if (n < 0) {
             if (c.errno(n) == .INTR) continue;
             return error.HostPipe;
         }
-        if (fds[1].revents != 0) {
+        if (fds[2].revents != 0) {
             if (guarded and try decision() == .cancel) return .cancelled;
             return error.HostPipe;
         }
-        if (fds[0].revents == 0) {
-            if (try limits.over(pid, cap.memory)) return .memory;
-            continue;
+        for (fds[0..2], 0..) |*fd, stream| {
+            if (fd.revents == 0) continue;
+            const got = c.read(fd.fd, &buf, buf.len);
+            if (got < 0) {
+                if (c.errno(got) == .INTR) continue;
+                return error.HostPipe;
+            }
+            if (got == 0) fd.fd = -1;
+            if (!shared.append(stream, buf[0..@intCast(got)], cap.output)) return .output_limit;
         }
-        const got = c.read(fd, &buf, buf.len);
-        if (got < 0) {
-            if (c.errno(got) == .INTR) continue;
-            return error.HostPipe;
-        }
-        if (got == 0) return null;
-        const len: usize = @intCast(got);
-        const take = @min(len, cap.output - shared.count);
-        @memcpy(shared.output[shared.count..][0..take], buf[0..take]);
-        shared.count += take;
-        if (take < len) return .output_limit;
         if (try limits.over(pid, cap.memory)) return .memory;
     }
+    return null;
 }
 
-fn failure(code: u32) Status {
+fn failure(code: u32, cap: wire.Limits) wire.Reply {
     if (c.W.IFEXITED(code)) {
-        const n = c.W.EXITSTATUS(code);
-        if (n > 64 and n <= 64 + @as(u8, @backingInt(Status.system))) return @fromBackingInt(n - 64);
-    } else if (c.W.TERMSIG(code) == .PROF or c.W.TERMSIG(code) == .ALRM) return .cpu;
-    return .crash;
+        if (shared.failed) |status| {
+            if (status == .panic_cell and shared.len > cap.output - shared.count()) return shared.captured(.output_limit);
+            return shared.captured(status);
+        }
+        var r = shared.captured(.crash);
+        r.exit_status = @intCast(c.W.EXITSTATUS(code));
+        return r;
+    }
+    const sig = c.W.TERMSIG(code);
+    var r = shared.captured(if (sig == .PROF or sig == .ALRM) .cpu else .crash);
+    r.signal = @intCast(@backingInt(sig));
+    return r;
 }
 fn stop(pid: c_int) !void {
     if (c.kill(pid, .KILL) != 0 and c.errno(-1) != .SRCH) return error.HostPipe;
@@ -299,42 +332,43 @@ fn trial(path: [:0]const u8, added: []const wire.Slot, cap: wire.Limits, guarded
     try limits.single();
     if (os.fflush(null) != 0) return error.HostPipe;
     const out = try pipe();
+    const stderr = try pipe();
     const control = try pipe();
     const ack = try pipe();
+    shared.counts = .{ 0, 0 };
+    shared.len = 0;
+    shared.code = 0;
+    shared.failed = null;
     const pid = c.fork();
     if (pid < 0) return error.HostPipe;
     if (pid == 0) {
         close(out[0]);
+        close(stderr[0]);
         close(control[0]);
         close(ack[1]);
-        child(path, added, cap, out[1], control[1], ack[0]) catch c._exit(1);
+        child(path, added, cap, out[1], stderr[1], control[1], ack[0]) catch c._exit(1);
         return;
     }
     close(out[1]);
+    close(stderr[1]);
     close(control[1]);
     close(ack[0]);
     defer close(control[0]);
-    const forced = capture(pid, out[0], cap, guarded) catch |err| {
+    const forced = capture(pid, out[0], stderr[0], cap, guarded) catch |err| {
         try stop(pid);
         return err;
     };
     close(out[0]);
+    close(stderr[0]);
     if (forced) |status| {
         close(ack[1]);
         try stop(pid);
-        return captured(status, "");
+        return reply(shared.captured(status));
     }
     var b: [1]u8 = undefined;
     if (!try wire.read(control[0], &b)) {
         close(ack[1]);
-        const code = try wait(pid);
-        const status = failure(code);
-        if (status == .crash and c.W.IFEXITED(code)) {
-            var message: [32]u8 = undefined;
-            const text = try std.fmt.bufPrint(&message, "exit status {d}\n", .{c.W.EXITSTATUS(code)});
-            if (text.len <= cap.output - shared.count) return captured(status, text);
-        }
-        return captured(status, "");
+        return reply(failure(try wait(pid), cap));
     }
     if (guarded) {
         // No mutation becomes visible until the requester is still there
@@ -348,13 +382,13 @@ fn trial(path: [:0]const u8, added: []const wire.Slot, cap: wire.Limits, guarded
         if (op == .cancel) {
             try stop(pid);
             close(ack[1]);
-            return reply(.{ .status = .cancelled });
+            return reply(shared.captured(.cancelled));
         }
         if (op != .commit) return error.HostFrame;
     }
     byte(ack[1], 1) catch {
         close(ack[1]);
-        return captured(failure(try wait(pid)), "");
+        return reply(failure(try wait(pid), cap));
     };
     close(ack[1]);
     // An eviction arrives on this pipe. Otherwise EOF means the entire
@@ -363,7 +397,7 @@ fn trial(path: [:0]const u8, added: []const wire.Slot, cap: wire.Limits, guarded
     const code = try wait(pid);
     if (!c.W.IFEXITED(code)) c._exit(1);
     const exit = c.W.EXITSTATUS(code);
-    if (exit == 64 + @as(u8, @backingInt(Status.output_limit))) return captured(.output_limit, "");
+    if (exit == 64 + @as(u8, @backingInt(Status.output_limit))) return reply(shared.captured(.output_limit));
     if (exit != undo_code) c._exit(exit);
     prune();
     try reply(.{ .status = .ok });

@@ -64,7 +64,14 @@ pub const Client = struct {
     fn receive(self: *Client) !Reply {
         const f = self.frame;
         if (!try f.receive(self.output)) return error.HostPipe;
-        const r: Reply = .{ .status = try f.tag(wire.Status), .depth = try f.get(u32), .memory = try f.get(u64), .slots = try f.slots(self.slots), .shown = try f.string(), .output = try f.string() };
+        var r: Reply = .{ .status = try f.tag(wire.Status), .depth = try f.get(u32), .memory = try f.get(u64), .slots = try f.slots(self.slots), .code = try f.get(u32) };
+        const signal = try f.get(u32);
+        if (signal != 0) r.signal = signal;
+        const exit = try f.get(u16);
+        if (exit != 256) r.exit_status = std.math.cast(u8, exit) orelse return error.HostFrame;
+        r.shown = try f.string();
+        r.output = try f.string();
+        r.stderr = try f.string();
         try f.finish();
         return r;
     }
