@@ -19,6 +19,7 @@ A package of the project never has a row in the lock. An outside crate keeps its
 | edition | Derived: `.rs` is Rust 2024, `.bl` is blaze-2027. `package.bl` names an exception |
 | dependencies | Derived from paths, `use`, `extern crate` and `#[path]`, under the conditions that hold |
 | dev and build dependencies | Derived: only named by tests, or by `build.rs` |
+| build script | `blaze-2027` refuses `build.rs` and `build.bl` before execution. Rust packages and outside Rust crates keep their sandboxed scripts, including under a Blaze root |
 | optional dependencies | Derived: named under a condition that a feature turns on |
 | dependencies of one target | Derived from `#[cfg(...)]` |
 | proc-macro | Derived from `#[proc_macro]`, `#[proc_macro_derive]` and `#[proc_macro_attribute]` |
