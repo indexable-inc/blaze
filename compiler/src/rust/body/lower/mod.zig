@@ -514,8 +514,8 @@ fn Builder(comptime Names: type) type {
             defer b.a.free(entries);
             for (nodes, entries, 0..) |n, *entry, i| {
                 const f = if (T == P) b.tree().as(.pat_field, n) else b.tree().as(.expr_struct_field, n);
-                const child = if (T == P) try b.pat(f.pat, context) else try b.expr(f.value);
-                entry.* = .{ .name = b.symbols.get(b.text(f.name)), .child = @backingInt(child), .written = i };
+                const member_id = if (T == P) try b.pat(f.pat, context) else try b.expr(f.value);
+                entry.* = .{ .name = b.symbols.get(b.text(f.name)), .child = @backingInt(member_id), .written = i };
             }
             std.mem.sort(Entry, entries, {}, Entry.before);
             const len: u32 = @intCast(entries.len);
