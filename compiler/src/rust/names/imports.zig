@@ -571,6 +571,13 @@ pub const Table = struct {
             .root, .root_or_extern => scope = t.root,
             .@"extern" => scope = .none,
         }
+        return t.tail(q, scope, i, lexical);
+    }
+
+    fn tail(t: *const Table, q: Search, start_scope: Def, consumed: usize, lexical: bool) A.Error!Answer {
+        const first = q.path[0];
+        var i = consumed;
+        var scope = start_scope;
         var found: Binding = .{ .def = scope, .vis = .public };
         while (i < q.path.len) : (i += 1) {
             const ns = if (i + 1 == q.path.len) q.ns else Ns.types;
