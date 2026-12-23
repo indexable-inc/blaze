@@ -2826,6 +2826,18 @@ test "rust.flow an opaque result captures and the temporaries of a tail live on 
         .{ "fn f(mut s:u8){let x=e(&s,1); s=2; let y=x;} fn e<F:G>(s:&u8,f:F)->impl N<V=fn(&u8)>{0u8} trait G{} trait N{type V;} impl N for u8{type V=fn(&u8);} impl G for i32{}", true, false },
         // An operand ends with the call that takes it, not with the statement.
         .{ "fn f(m:M)->u8 {let k=m; two(k.g(),mk())}" ++ guard, true, true },
+    // What a closure names it captures in 2018, though nothing reads it.
+    for ([_]Row{
+        .{ "fn f(x:&()) {on(|| {let _=x;})} fn on<F:FnOnce()+'static>(_:F){}", false, true },
+        .{ "fn f(x:&()) {on(move|| {let _=x;})} fn on<F:FnOnce()+'static>(_:F){}", false, true },
+        .{ "fn f(x:(M,M)) {let g=|| {let _=x.0;}; let y=x; g()} struct M;", false, true },
+        .{ "fn f(x:M) {let g=|| {let _=&x;}; g(); let y=x;} struct M;", true, true },
+    }) |row| for ([_]@import("../ids.zig").Edition{ .rust2018, .rust2021 }, [_]bool{ row[1], row[2] }) |edition, accepted| {
+        const r = try loweredIn(edition, .whole, a, ts, symbols, try std.mem.concat(a, u8, &.{ row[0], markers }));
+        const right = if (r.out) |out| (out == .body) == accepted else |_| false;
+        if (!right) std.debug.print("row failed: {t} accepted {}, got {any}: {s}\n", .{ edition, accepted, if (r.out) |out| std.meta.activeTag(out) else |e| e, row[0] });
+        failed = failed or !right;
+    };
         .{ "fn f(m:M)->u8 {let k=m; two(k.g(),return 1)}" ++ guard, true, true },
         .{ "fn f(m:M)->u8 {let k=m; (k.g(),mk()).1}" ++ guard, false, true },
     }) |row| for ([_]@import("../ids.zig").Edition{ .rust2021, .rust2024 }, [_]bool{ row[1], row[2] }) |edition, accepted| {

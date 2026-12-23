@@ -152,6 +152,8 @@ fn capture(c: anytype, e: E, s: *Scope, changes: *Changes, x: *const h.Closure, 
         var raw = false;
         // An impl of `Deref` or `Index` borrows what it is called on, and gives no place inside it.
         var called = false;
+        // Before 2021 a closure captures each variable that it names, also where nothing reads it.
+        if (!precise and use.nested == null) try places.record(c, id, out, .shared, x.by_move);
         if (use.nested) |inner| {
             // Constructing the inner closure consumes its final captures,
             // regardless of how often its body uses the same place.
