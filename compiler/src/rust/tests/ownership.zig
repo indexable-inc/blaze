@@ -76,6 +76,33 @@ test "rust.ownership an upstream generic copies a caller-defined type during ins
     try programs.expectAcross(library, caller ++ entry, .{ .rust2024, .rust2024 }, 37);
 }
 
+test "rust.ownership an upstream generic ends a caller-defined value with a borrowed context" {
+    const library = base ++
+        \\#[blaze::drop_with] pub trait With<C> { #[blaze::consumes] fn end(self, cx: C); }
+        \\pub struct Context<'a>(pub &'a i32);
+        \\impl Duplicable for Context<'_> {}
+        \\pub fn finish<T>(cx: Context<'_>, value: T) {}
+    ;
+    const caller = imports ++
+        \\#[blaze::linear] struct Ticket<'a>(&'a mut i32);
+        \\impl With<Context<'_>> for Ticket<'_> {
+        \\    fn end(self, cx: Context<'_>) {
+        \\        let Ticket(out) = self;
+        \\        *out = *out + *cx.0;
+        \\    }
+        \\}
+        \\fn f() -> i32 {
+        \\    let delta = 7;
+        \\    let mut total = 30;
+        \\    finish(Context(&delta), Ticket(&mut total));
+        \\    total
+        \\}
+    ;
+    try programs.expectAcross(library, caller ++ entry, .{ .rust2024, .rust2024 }, 37);
+    // Only finish<Ticket> needs contextual drop. Its effect is checked by the returned total.
+    try @import("../flow/drops/audit.zig").expect(.{ .drop_with = 1 });
+}
+
 test "rust.ownership cart and a parser whose result survives the next call" {
     var rows: programs.Rows = .{};
     runPair(&rows, .{
