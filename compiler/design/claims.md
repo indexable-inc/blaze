@@ -79,5 +79,5 @@ parameters are primitive and the whole expression translates to bounded
 operations with no calls, loops or drops. This proves all five questions
 together. Guards can run code, so a function with clauses is still open
 for these questions. Next, let individual analyses answer independently
-and attach their premises. Trait implementation obligations still need
-a row per specialization. Report counts cover the sites read successfully.
+and attach their premises. Trait implementation obligations point to
+the declaration that owns their clause indices. Report counts cover the sites read successfully.

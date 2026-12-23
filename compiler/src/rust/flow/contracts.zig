@@ -722,7 +722,15 @@ const Fold = struct {
     }
 };
 
-pub const Obligation = struct { declaration: Def, finding: Finding };
+pub fn premises(a: A, body: *const h.Body) A.Error![]const u32 {
+    var indices: std.ArrayList(u32) = .empty;
+    for (body.contracts, 0..) |c, i| {
+        if (c.native and !c.ensures) try indices.append(a, @intCast(i));
+    }
+    return indices.items;
+}
+
+pub const Obligation = struct { declaration: Def, finding: Finding, assumes: []const u32 };
 
 /// Check the trait's original predicate even if the impl shadows it. Only
 /// substitute bare Self slots. A generic term, associated type or unresolved
@@ -759,7 +767,7 @@ pub fn obligations(a: A, scratch: A, ts: ty.Types, q: anytype, d: Def) ![]const 
         t.pat_ty = pat;
         q.current = d.owner();
         for (try searchFor(a, scratch, ts, q, &body.h, &t, q.text(q.name(item)), imp)) |finding| {
-            if (finding.law) try out.append(a, .{ .declaration = item, .finding = finding });
+            if (finding.law) try out.append(a, .{ .declaration = item, .finding = finding, .assumes = try premises(a, &body.h) });
         }
     }
     return out.items;

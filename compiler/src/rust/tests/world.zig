@@ -1105,3 +1105,25 @@ test "rust.world editing only the helper invalidates a law" {
     try std.testing.expect(std.mem.indexOf(u8, again.text, "valid(9)") != null);
     try std.testing.expectEqualStrings((try Run.inEdition(a, changed, null, .blaze2027)).text, again.text);
 }
+
+test "rust.world a broken default law belongs to the implementation" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const r: Records = try .inEdition(arena.allocator(),
+        \\trait Check: Sized {
+        \\    fn valid(x: Self) -> bool;
+        \\    #[blaze::law]
+        \\    fn accepts(x: Self) -> bool { Self::valid(x) }
+        \\}
+        \\impl Check for u8 { fn valid(x: u8) -> bool { x != 7 } }
+    , .blaze2027);
+    for (r.lines) |line| {
+        const kind = line.object.get("kind") orelse continue;
+        if (!std.mem.eql(u8, kind.string, "impl")) continue;
+        const law = line.object.get("claims").?.array.items[0].object;
+        try std.testing.expectEqualStrings("crate::Check::accepts", law.get("declaration").?.string);
+        try std.testing.expectEqualStrings("accepts(7)", law.get("call").?.string);
+        return;
+    }
+    try std.testing.expect(false);
+}

@@ -37,6 +37,7 @@ pub const Claim = struct {
     assumes: ?[]const u32 = null,
     allowed: ?[]const S = null,
     site: ?S = null,
+    declaration: ?S = null,
     state: flows.contracts.Finding.State = .open,
     rank: ?usize = null,
     dependents: ?usize = null,
@@ -44,6 +45,17 @@ pub const Claim = struct {
     samples: ?u32 = null,
     seed: ?u32 = null,
     call: ?S = null,
+
+    fn decide(c: *Claim, f: flows.contracts.Finding, assumptions: []const u32) void {
+        c.state = f.state();
+        if (assumptions.len != 0) c.assumes = assumptions;
+        if (f.proof) |method| c.proof = @tagName(method);
+        if (c.state == .tested) {
+            c.samples = f.tried;
+            c.seed = f.seed;
+        }
+        if (c.state == .broken) c.call = f.call;
+    }
 };
 
 pub const Name = enum {
@@ -212,6 +224,10 @@ pub const Bodies = struct {
                     else => try b.unread(d, "head", @errorName(err)),
                 };
                 try b.hazard(owner, d);
+                if (b.q.kind(d) == .impl) b.implementation(scratch, owner, d) catch |err| switch (err) {
+                    error.OutOfMemory => return error.OutOfMemory,
+                    else => try b.unread(d, "laws", @errorName(err)),
+                };
             },
             .body => b.one(scratch, cache, d) catch |err| switch (err) {
                 error.OutOfMemory => return error.OutOfMemory,
@@ -342,14 +358,20 @@ pub const Bodies = struct {
         for (children.items) |*child| try b.graph(scratch, owner, env, child);
     }
 
+    fn implementation(b: *Bodies, scratch: A, owner: u32, d: Def) !void {
+        for (try flows.contracts.obligations(b.a, scratch, b.ts, b.q, d)) |o| {
+            b.loose = true;
+            var claim: Claim = .{ .kind = .law, .declaration = try b.o.names.get(o.declaration), .clause = o.finding.index };
+            claim.decide(o.finding, o.assumes);
+            try b.claims[owner].append(b.a, claim);
+        }
+    }
+
     /// Only flow saves the evidence. A restored world must ask it again,
     /// since a helper can change without changing this item's words.
     fn clauses(b: *Bodies, owner: u32, h: *const hir.Body) !void {
         b.loose = true;
-        var premises: std.ArrayList(u32) = .empty;
-        for (h.contracts, 0..) |c, i| {
-            if (c.native and !c.ensures and !c.law) try premises.append(b.a, @intCast(i));
-        }
+        const premises = try flows.contracts.premises(b.a, h);
         const answer = try flows.contracts.ask(b.q, h.owner);
         for (h.contracts, 0..) |c, i| {
             const token = b.position(owner, c.origin.place.buffer, @backingInt(c.origin.token));
@@ -360,14 +382,7 @@ pub const Bodies = struct {
             };
             for (answer.findings) |f| {
                 if (f.index != i) continue;
-                claim.state = f.state();
-                if (premises.items.len != 0) claim.assumes = premises.items;
-                if (f.proof) |method| claim.proof = @tagName(method);
-                if (claim.state == .tested) {
-                    claim.samples = f.tried;
-                    claim.seed = f.seed;
-                }
-                if (claim.state == .broken) claim.call = f.call;
+                claim.decide(f, premises);
                 break;
             }
             try b.claims[owner].append(b.a, claim);
