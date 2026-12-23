@@ -33,7 +33,7 @@ pub fn h1(input: &[u8]) -> Scalar {
 /// Computes binding factor `rho_i = H1(group_pk || H4(msg) || H5(commitments) || id)` without
 /// allocating an intermediate buffer (RFC 9591 Section 4.4).
 #[must_use]
-pub(crate) fn h1_binding_factor(rho_input_prefix: &[u8; 160], id: ParticipantId) -> Scalar {
+pub(crate) fn h1_binding_factor(rho_input_prefix: &[u8; 160], move id: ParticipantId) -> Scalar {
     let mut hasher = Sha512::new();
     hasher.update(CONTEXT_STRING);
     hasher.update(b"rho");
@@ -140,7 +140,7 @@ pub(crate) fn h5_commitments(commitments: &[SigningCommitments]) -> [u8; 64] {
 /// `HDKG(SerializeScalar(id) || SerializeElement(C_0) || SerializeElement(R))`.
 #[must_use]
 pub fn h_dkg_challenge(
-    id: ParticipantId,
+    move id: ParticipantId,
     commitment_0: &GroupElement,
     r: &GroupElement,
 ) -> Scalar {
@@ -162,7 +162,7 @@ pub fn h_dkg_challenge(
 pub(crate) fn derive_nonzero_scalar(
     domain: &[u8],
     seed: &[u8; 32],
-    secret_binding: Option<&Scalar>,
+    move secret_binding: Option<&Scalar>,
     participant: u16,
     index: u32,
 ) -> Scalar {

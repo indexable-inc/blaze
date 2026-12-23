@@ -30,6 +30,7 @@ Any stderr triggers it. Trust the exit code and "Build Summary".
 
 ## New internal crates may not use Rust's std
 about: packages, std
+holds: packages/AGENTS.md has `## Write or adopt, never depend`
 Use our packages, or `core` alone.
 
 ## Our std is Rust's source with compiler/library.patch
@@ -56,10 +57,6 @@ Overwriting in place gets every running copy killed for a bad signature. `rm`, t
 ## /tmp is a symlink on macOS
 seen: 2026-11-30
 Store paths open with `O_NOFOLLOW`. Pass `/private/tmp/...`.
-
-## rustc_lexer is overwritten on every toolchain bump
-about: packages/rustc_lexer
-Edits there are lost unless the bump script changes too.
 
 ## Every done extension links to a named Zig test
 about: compiler/src/rust/extensions.md
@@ -99,7 +96,7 @@ about: compiler/src/rust/names compiler/src/rust/items
 holds: compiler/src/rust/items/mod.zig has `.nothing = &.{`
 The build stops with "outlives a question: name it once in `keeps`". `.nothing` is for a field that no answer depends on.
 
-## Native Blaze refuses user macros only in blaze-2027 because blaze-2026.11 tests still use broke! and plants!
+## Native Blaze refuses user macros only in blaze-2027 because blaze-2026.11 tests still use plants!
 about: compiler/src/rust/names, compiler/src/rust/edition.zig, macros
 holds: compiler/src/rust/edition.zig has `.no_user_macros => ed == .blaze2027`
 
@@ -143,6 +140,11 @@ zsh execs it without forking, so it inherits the shell's birth time. A 1.2 ms ch
 about: compiler, linear, drop
 holds: compiler/src/rust/tests/linear.zig has `#[blaze::consumes]`
 Add `Drop` only if abandoning the value on an error exit is valid. Never panic in `Drop`.
+
+## Count package macro definitions separately from parser input and documentation
+about: packages, macros, compiler/design/without-macros.md
+holds: compiler/design/without-macros.md has `### Missing general operations`
+The package inventory gives a source query, caller dependencies and examples of the missing language operations.
 
 ## The x86 archive tests check Linux and Windows relocation bytes on a Mac
 about: compiler/src/codegen/object.zig, compiler/src/rust/mono/natives.zig, compiler/tools/release/main.zig

@@ -16,7 +16,41 @@ const Writer = std.Io.Writer;
 const A = std.mem.Allocator;
 const S = []const u8;
 
+pub const machine = @import("machine.zig");
+pub const Decision = @import("keep.zig").Decision;
+pub const hasBody = bodies.hasBody;
+pub const fact = @import("fact.zig");
+
 pub const version = 1;
+pub const Claim = bodies.Claim;
+
+/// Index all selected crates together, in world order. A match is evidence
+/// for review, never permission to merge two declarations.
+pub const Copies = struct {
+    const Item = struct { package: S, id: S };
+    groups: std.AutoArrayHashMapUnmanaged(digest.Pair, std.ArrayList(Item)) = .empty,
+
+    pub fn collect(c: *Copies, a: A, package: S, w: *const World) !void {
+        for (w.used, 0..) |used, i| {
+            const key = digest.content(w.outline, @intCast(i), used) orelse continue;
+            const slot = try c.groups.getOrPut(a, key);
+            if (!slot.found_existing) slot.value_ptr.* = .empty;
+            try slot.value_ptr.append(a, .{ .package = package, .id = w.outline.definitions[i].id });
+        }
+    }
+
+    pub fn write(c: *const Copies, to: *Writer) !void {
+        for (c.groups.values()) |group| {
+            if (group.items.len < 2) continue;
+            try to.writeByte('[');
+            for (group.items, 0..) |item, i| {
+                if (i != 0) try to.writeByte(',');
+                try list(to, &.{ item.package, item.id });
+            }
+            try to.writeAll("]\n");
+        }
+    }
+};
 
 /// `program` is the name of one, `tests` of the one that runs those of this crate.
 pub const Header = struct { name: S, version: S, edition: S, target: S, program: ?S = null, tests: ?S = null };
@@ -28,10 +62,11 @@ pub const Asked = struct {
     c: *const Crate,
     dir: S,
     read: Read,
+    request: ?fact.Request = null,
     made: anyerror!World = error.NotAsked,
 
     pub fn run(x: *Asked, db: *Database, keeping: ?reuse.Keeping) A.Error!void {
-        x.made = World.of(x.a, x.backing, db, x.c, x.dir, x.read, keeping);
+        x.made = World.query(x.a, x.backing, db, x.c, x.dir, x.read, keeping, x.request);
         _ = x.made catch |err| if (err == error.OutOfMemory) return error.OutOfMemory;
     }
 };
@@ -43,18 +78,98 @@ pub const World = struct {
     digests: []const digest.Pair,
     /// By definition, then by place.
     facts: []const bodies.Fact,
+    table: []const fact.Row = &.{},
+    claims: []const std.ArrayList(Claim),
+    unsafe_count: usize,
     /// By `keep.What`, how many bodies and functions were read, and not taken from an earlier run. Null where nothing is kept.
     made: ?@FieldType(Keep, "made") = null,
 
     /// `a` keeps all of it, and `backing` has what one body needs. Files are shown from `dir`.
     pub fn of(a: A, backing: A, db: *Database, c: *const Crate, dir: S, read: Read, keeping: ?reuse.Keeping) !World {
+        return query(a, backing, db, c, dir, read, keeping, null);
+    }
+
+    pub fn query(a: A, backing: A, db: *Database, c: *const Crate, dir: S, read: Read, keeping: ?reuse.Keeping, request: ?fact.Request) !World {
         const o = try a.create(outline.Outline);
         o.* = try .of(a, c, dir, read);
         var uses: Uses = try .of(a, o);
         var kept: ?Keep = if (keeping) |x| try .of(a, undefined, db.symbols, x, &uses) else null;
-        const facts = try bodies.Bodies.of(a, backing, db, &uses, if (kept) |*k| k else null);
+        var table: std.ArrayList(fact.Row) = .empty;
+        const claims = try a.alloc(std.ArrayList(Claim), o.definitions.len);
+        @memset(claims, .empty);
+        const facts = try bodies.Bodies.of(a, backing, db, &uses, if (kept) |*k| k else null, claims, request, &table);
+        var unsafe_count: usize = 0;
+        for (facts) |f| {
+            if (f.name == .unsafe) unsafe_count += 1;
+        }
         const used = try grouped(a, o, &uses);
-        return .{ .outline = o, .uses = uses, .used = used, .digests = try digest.all(a, o, used), .facts = facts, .made = if (kept) |*k| k.made else null };
+        return .{ .outline = o, .uses = uses, .used = used, .digests = try digest.all(a, o, used), .facts = facts, .table = table.items, .claims = claims, .unsafe_count = unsafe_count, .made = if (kept) |*k| k.made else null };
+    }
+
+    pub const Rename = union(enum) { edits: []const @import("../check.zig").Edit, refusal: S };
+
+    /// A private free function in one checked crate. An unused spelling in
+    /// every source scope rules out capture even when the types would agree.
+    pub fn rename(w: *const World, a: A, id: S, label: S) !Rename {
+        const o = w.outline;
+        const x = for (o.definitions) |item| {
+            if (std.mem.eql(u8, item.id, id)) break item;
+        } else return .{ .refusal = "no such definition in this crate" };
+        if (x.def == Def.none or !o.isSource(x.place.buffer) or o.c.column(x.def, .kind) != .fn_)
+            return .{ .refusal = "select a free function written in source" };
+        const tr = o.c.ast(x.place.buffer);
+        if (tr.tag(x.place.node) != .item_fn) return .{ .refusal = "expected a function declaration" };
+        const f = tr.as(.item_fn, x.place.node);
+        if (f.vis != .none or f.flags.is_extern or std.mem.eql(u8, x.name, "main"))
+            return .{ .refusal = "cannot establish all external uses of this function" };
+        var lex = try @import("../syntax/lexer.zig").lex(a, label);
+        defer lex.deinit(a);
+        if (lex.invalid_count != 0 or lex.tokens.len != 2 or lex.tokens.items(.tag)[0] != .ident or
+            lex.slice(label, 0).len != label.len or std.mem.eql(u8, label, "_"))
+            return .{ .refusal = "choose one non-keyword identifier" };
+        var edits: std.ArrayList(@import("../check.zig").Edit) = .empty;
+        const link = try std.fmt.allocPrint(a, "[`{s}`]", .{id});
+        const short = try std.fmt.allocPrint(a, "[`{s}`]", .{x.name});
+        var declaration = false;
+        for (o.files, 0..) |file, index| {
+            const b = file.buffer;
+            const path = o.c.texts.get(b).?.file;
+            const v = o.c.view(b);
+            for (v.tokens.tags, 0..) |tag, i| {
+                const token: u32 = @intCast(i);
+                if (tag == .doc_outer or tag == .doc_inner) {
+                    const doc = o.spelling(b, token);
+                    const owner = o.definitions[o.owner(b, token)];
+                    const local = tag == .doc_outer and owner.parent == x.parent;
+                    for ([_]S{ link, short }, 0..) |needle, k| {
+                        if (k == 1 and !local) continue;
+                        var it = std.mem.splitSequence(u8, doc, needle);
+                        while (it.next()) |_| {
+                            const end = it.index orelse break;
+                            const pos = o.start(b, token) + end - 2 - x.name.len;
+                            try edits.append(a, .{ .file = path, .original = file.bytes, .start = pos, .end = pos + x.name.len, .text = label });
+                        }
+                    }
+                    continue;
+                }
+                if (tag != .ident and tag != .raw_ident) continue;
+                const word = v.word(token);
+                if (std.mem.eql(u8, word, label)) return .{ .refusal = try std.fmt.allocPrint(a, "{s} is already used in {s} at byte {d}", .{ label, path, o.start(b, token) }) };
+                if (!std.mem.eql(u8, word, x.name)) continue;
+                switch (w.uses.meaning(@intCast(index), token)) {
+                    .item => |d| if (d != x.def) continue,
+                    .nothing => continue,
+                    .off, .dead, .typed, .several, .unknown => return .{ .refusal = "an occurrence is inactive or unresolved" },
+                }
+                if (w.uses.shorthand.contains(.{ .buffer = b, .token = token }))
+                    return .{ .refusal = "a shorthand field needs an explicit binding" };
+                if (b == x.place.buffer and token == @backingInt(f.name)) declaration = true;
+                const pos = o.start(b, token);
+                try edits.append(a, .{ .file = path, .original = file.bytes, .start = pos, .end = pos + o.spelling(b, token).len, .text = label });
+            }
+        }
+        if (!declaration) return .{ .refusal = "the declaration has no unique source location" };
+        return .{ .edits = edits.items };
     }
 
     /// One proposal covering every direct call in this
@@ -122,6 +237,17 @@ pub const World = struct {
         return .{ .kind = .choice, .name = "name the arguments at all calls", .edits = edits.items };
     }
 
+    pub fn writeFacts(w: *const World, to: *Writer) !void {
+        for (w.table) |row| {
+            try std.json.Stringify.value(row, .{}, to);
+            try to.writeByte('\n');
+        }
+        for (w.outline.unread.items) |x| {
+            try std.json.Stringify.value(.{ .unread = x }, .{}, to);
+            try to.writeByte('\n');
+        }
+    }
+
     pub fn write(w: *const World, a: A, header: Header, to: *Writer) !void {
         const o = w.outline;
         try to.print("{{\"world\":{d},\"package\":", .{version});
@@ -134,7 +260,7 @@ pub const World = struct {
             try to.writeAll(",\"" ++ f ++ "\":");
             try string(to, x);
         };
-        try to.writeAll(",\"known\":[");
+        try to.print(",\"unsafe_count\":{d},\"known\":[", .{w.unsafe_count});
         for (bodies.Name.known(o.c.harness != Def.none), 0..) |x, i| try to.print("{s}\"{t}\"", .{ if (i == 0) "" else ",", x });
         try to.writeAll("],\"cfg\":");
         try list(to, try active(a, o.c.options.cfg));
@@ -243,7 +369,9 @@ pub const World = struct {
             }
             for (lost, std.enums.values(Lost)) |yes, why| if (yes) try unread.append(a, .{ .id = x.id, .why = why.text() });
         }
-        try to.writeAll("],\"facts\":[");
+        try to.writeAll("],\"claims\":");
+        try std.json.Stringify.value(w.claims[i].items, .{ .emit_null_optional_fields = false }, to);
+        try to.writeAll(",\"facts\":[");
         for (facts, 0..) |f, k| {
             try to.print("{s}{{\"fact\":\"{t}\",\"at\":", .{ if (k == 0) "" else ",", f.name });
             if (f.at) |at| try to.print("[{d},{d}]", .{ at[0], at[1] }) else try to.writeAll("null");
@@ -351,4 +479,46 @@ fn list(to: *Writer, names: []const S) !void {
 fn reference(to: *Writer, o: *const outline.Outline, i: u32) !void {
     if (i == outline.none) return to.writeAll("null");
     try string(to, o.definitions[i].id);
+}
+
+pub const OpenClaim = struct {
+    unit: usize,
+    owner: u32,
+    claim: *Claim,
+    dependents: usize,
+
+    fn before(_: void, x: OpenClaim, y: OpenClaim) bool {
+        return x.dependents > y.dependents;
+    }
+};
+
+/// All selected packages of one check share definition IDs. A use in the
+/// signature and another in the body belong to the same dependent.
+pub fn openClaims(a: A, units: []const Asked) ![]const OpenClaim {
+    var counts: std.AutoHashMapUnmanaged(Def, usize) = .empty;
+    defer counts.deinit(a);
+    for (units) |unit| {
+        const w = try unit.made;
+        var it = w.uses.all.keyIterator();
+        while (it.next()) |use| {
+            if (use.hidden != 0 and w.uses.all.contains(.{ .owner = use.owner, .hidden = 0, .target = use.target })) continue;
+            const count = try counts.getOrPut(a, use.target);
+            if (!count.found_existing) count.value_ptr.* = 0;
+            count.value_ptr.* += 1;
+        }
+    }
+    var rows: std.ArrayList(OpenClaim) = .empty;
+    for (units, 0..) |unit, i| {
+        const w = try unit.made;
+        for (w.claims, w.outline.definitions, 0..) |group, item, owner| {
+            if (group.items.len == 0) continue;
+            const dependents = counts.get(item.def) orelse 0;
+            for (group.items) |*claim| {
+                if (claim.state != .open) continue;
+                try rows.append(a, .{ .unit = i, .owner = @intCast(owner), .claim = claim, .dependents = dependents });
+            }
+        }
+    }
+    std.mem.sort(OpenClaim, rows.items, {}, OpenClaim.before);
+    return rows.items;
 }

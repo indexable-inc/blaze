@@ -38,6 +38,15 @@ const checking = @import("check/mod.zig");
 const A = std.mem.Allocator;
 const Str = []const u8;
 
+/// The error argument after inference, including an inferred union.
+pub fn failure(q: *Worker, ts: ty.Types, output: ty.Ty) ?ty.Ty {
+    if (ts.tag(output) != .adt) return null;
+    const adt = ts.get(output).adt;
+    if (adt.def != (error_set.result(q) orelse return null)) return null;
+    const args = ts.items(adt.args);
+    return if (args.len == 2) args[1].term() else null;
+}
+
 pub const Checked = union(enum) {
     body: Kept,
     /// The program is wrong here, or uses something the checker has no support for. Never empty, the first found first.
@@ -336,7 +345,8 @@ pub fn compute(q: *Worker, d: Def) query.Error!query.Stored {
 /// The faults of a body for which `errors` was refused, which are why its check ended with `err`.
 fn unsaid(a: A, ts: ty.Types, q: *Worker, d: Def, solved: *Solved, err: anyerror) A.Error!?[]const typed.Fault {
     if (err != error.Reported or q.kind(d) != .fn_ and q.kind(d) != .assoc_fn) return null;
-    if ((error_set.hole(q, d) catch return null) == null) return null;
+    const hole = error_set.hole(q, d) catch |e| return if (e == error.OutOfMemory) error.OutOfMemory else null;
+    if (hole == null) return null;
     const found = leave(a, ts, q, d, solved) catch |e| return if (e == error.OutOfMemory) error.OutOfMemory else null;
     return switch (found) {
         .faults => |faults| faults,
@@ -513,7 +523,7 @@ pub fn twice(q: *Worker, d: Def) bool {
 fn owing(q: *Worker, d: Def, b: Checked.Body, judged: bool) Checked.Readers {
     return .of(.{
         .judge = judged,
-        .contracts = b.h.contracts.len != 0,
+        .contracts = b.h.hasContracts(),
         .graph = true,
         // The first graph takes this back where one serves both: whether it does is not asked for each body.
         .graph_in_const = q.kind(d) == .fn_ or q.kind(d) == .assoc_fn,
@@ -650,7 +660,7 @@ fn pack(a: A, passing: A, scratch: A, ts: ty.Types, b: Checked.Body) A.Error!Che
     } else false;
     var w: squeeze.Writer = .{ .by = {}, .a = scratch };
     try w.one(Checked.Body, &kept);
-    return .{ .bytes = try passing.dupe(u8, w.bytes.items), .has_contracts = kept.h.contracts.len != 0, .unrolled = kept.h.unrolled, .projects = projects, .closures = kept.t.closures.len != 0, .opaque_defs = try a.dupe(typed.Opaque, kept.t.opaque_defs), .hides = try hidden(a, scratch, ts, &kept.t) };
+    return .{ .bytes = try passing.dupe(u8, w.bytes.items), .has_contracts = kept.h.hasContracts(), .unrolled = kept.h.unrolled, .projects = projects, .closures = kept.t.closures.len != 0, .opaque_defs = try a.dupe(typed.Opaque, kept.t.opaque_defs), .hides = try hidden(a, scratch, ts, &kept.t) };
 }
 
 /// The constants inside `d` that have a type from their use, in the order of the source.

@@ -80,14 +80,14 @@ impl<'t> RelPath<'t> {
         if let Some(at) = text.bytes().position(|b| b == b'\\' || b == 0) {
             return Err(PlaceError::Byte { at: position(at)? });
         }
-        let mut start = 0;
+        let mut start = 0usize;
         for part in text.split('/') {
             match part {
                 ".." => return Err(PlaceError::Parent { at: position(start)? }),
                 "" | "." => return Err(PlaceError::NotCanonical { at: position(start)? }),
                 _ => {}
             }
-            start += part.len() + 1;
+            start = start.checked_add(part.len()).and_then(|end| end.checked_add(1)).ok_or(PlaceError::TooLong)?;
         }
         Ok(RelPath(text))
     }

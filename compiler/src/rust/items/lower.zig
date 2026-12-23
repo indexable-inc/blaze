@@ -314,7 +314,13 @@ pub fn lower(q: anytype, d: Def, c: *Context, n: Index) Error!ty.Ty {
         .ty_typeof => return q.fail(d, "E0516"),
         .ty_unsafe_binder => return q.gap(d, "unsafe type binder"),
         .ty_pattern => |x| {
-            const base = try lower(q, d, c, x.ty);
+            // The inequality belongs to the binding. Its value travels as a count.
+            if (tr.measure(n) != null) {
+                const first = q.source(d).tokens.text.at(@backingInt(tr.token(n)));
+                if (!std.mem.eql(u8, q.text(first), "0")) return q.fail(d, "start a measured count range at 0");
+                return .usize;
+            }
+            const base: ty.Ty = if (x.ty == .none) .usize else try lower(q, d, c, x.ty);
             if (x.non_null.unwrap() != null) {
                 // A parameter gets its pointer from the instance: layout checks it there.
                 switch (q.types.tag(base)) {

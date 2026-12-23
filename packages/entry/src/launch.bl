@@ -44,7 +44,7 @@ use blaze_runtime::{
 /// written nowhere.
 pub fn run_with_heap_at<R: Outcome>(
     os: &'static blaze_core::Os,
-    level: fn(&crate::args::Args) -> blaze_telemetry::Level,
+    level: fn(&blaze_args::Args) -> blaze_telemetry::Level,
     main: impl FnOnce(&Cx, Io, Heap) -> R,
 ) -> Exit {
     run_from_start(os, || process_start(os), level, main)
@@ -53,7 +53,7 @@ pub fn run_with_heap_at<R: Outcome>(
 fn run_from_start<R: Outcome>(
     os: &'static blaze_core::Os,
     start: impl FnOnce() -> Result<&'static block::Block, String>,
-    level: fn(&crate::args::Args) -> blaze_telemetry::Level,
+    level: fn(&blaze_args::Args) -> blaze_telemetry::Level,
     main: impl FnOnce(&Cx, Io, Heap) -> R,
 ) -> Exit {
     #[cfg(any(target_os = "linux", target_os = "macos"))]
@@ -62,7 +62,7 @@ fn run_from_start<R: Outcome>(
     let world = start().and_then(|block| {
         let args = ArgList::process(block);
         // clone: the arguments' list (a borrow of the start block), read once by `level`.
-        let chosen = level(&crate::args::Args::from_list(args.clone()));
+        let chosen = level(&blaze_args::Args::from_list(args.clone()));
         let alloc = heap.shared();
         let io = open_native_with_telemetry(
             os,
@@ -98,7 +98,7 @@ pub unsafe fn run_with_argv<R: Outcome>(
     os: &'static blaze_core::Os,
     argc: core::ffi::c_int,
     argv: *const *const core::ffi::c_char,
-    level: fn(&crate::args::Args) -> blaze_telemetry::Level,
+    level: fn(&blaze_args::Args) -> blaze_telemetry::Level,
     main: impl FnOnce(&Cx, Io, Heap) -> R,
 ) -> Exit {
     // SAFETY: the caller promises program-lifetime strings and a readable vector.

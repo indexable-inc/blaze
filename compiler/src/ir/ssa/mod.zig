@@ -177,13 +177,21 @@ pub const Attributes = packed struct(u8) {
     nounwind: bool = false,
     removable: bool = false,
 
-    /// Only inferred batch facts qualify. A returning, memory-independent
-    /// expression can run zero or more times, including before a guard.
-    pub fn movable(facts: []const Attributes, f: *const Function, i: usize) bool {
+    pub const CallOrder = enum { barrier, repeat_only, free };
+
+    /// A dominating equal call proves return for this input only. Moving
+    /// before a guard or dropping the first call requires totality.
+    pub fn callOrder(facts: []const Attributes, f: *const Function, i: usize) CallOrder {
+        std.debug.assert(f.insts.items(.op)[i] == .call);
         const target = f.insts.items(.aux)[i];
-        if (target >= facts.len or f.insts.items(.ty)[i].isPair() or f.unwinds(i)) return false;
+        if (target >= facts.len or f.insts.items(.ty)[i].isPair() or f.unwinds(i)) return .barrier;
         const proof = facts[target];
-        return proof.pure and proof.nounwind and proof.removable;
+        if (!proof.pure or !proof.nounwind or proof.noreturn_) return .barrier;
+        return if (proof.removable) .free else .repeat_only;
+    }
+
+    pub fn movable(facts: []const Attributes, f: *const Function, i: usize) bool {
+        return callOrder(facts, f, i) == .free;
     }
 };
 
@@ -805,3 +813,43 @@ pub const Module = struct {
 
 /// GPU archive profiles depend on the entire SSA implementation.
 pub const source_bytes = @embedFile("mod.zig") ++ @embedFile("ops.zig") ++ @embedFile("builder.zig") ++ @embedFile("graph.zig");
+/// A piece of the module's data that belongs together. Whoever has an address in it can read all of it.
+pub fn DataSpan(comptime Label: type, comptime empty: Label) type {
+    return struct {
+        const Span = @This();
+        at: u32,
+        len: u32,
+        global: bool,
+        kind: Kind,
+        /// The static that it is.
+        def: Label = empty,
+        alignment: u32 = 1,
+        thread_writable: bool = false,
+
+        pub const Kind = enum {
+            data,
+            /// The program can write to it, so tests can see each other through it: see `footprint.Test`.
+            shared,
+            /// Each thread has its own, and so each test.
+            thread,
+            /// What `Location::caller` gives. Every line above moves it.
+            location,
+        };
+
+        pub fn less(_: void, x: Span, y: Span) bool {
+            if (x.global != y.global) return y.global;
+            if (x.at != y.at) return x.at < y.at;
+            // The one that says the most is the last, which `Graph.span` finds.
+            if (x.len != y.len) return x.len < y.len;
+            return @backingInt(order(x.kind)) < @backingInt(order(y.kind));
+        }
+        fn order(k: Kind) enum(u2) { location, data, thread, shared } {
+            return switch (k) {
+                .location => .location,
+                .data => .data,
+                .thread => .thread,
+                .shared => .shared,
+            };
+        }
+    };
+}

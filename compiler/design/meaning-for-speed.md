@@ -88,7 +88,8 @@ and rewrites at most one per function. Fields sharing their deepest reading loop
 together, with depth capped at 16. Function samples can exclude cold functions but cannot
 rank loops within one function. At most 32 cells fit the analysis. Indexed rows need a
 power-of-two stride up to 256 bytes, at least eight rows, an address formed in the reading
-block and loop reads covering at most half the cells.
+block and loop reads covering at most half the cells on average per indexed
+row address per block.
 
 For row i and cell j the new byte offset is
 `(rank[j] * row_count + i) * cell_width`. Ranks are a permutation. Fixed offsets use
@@ -106,9 +107,9 @@ the saved cache traffic.
 [Explicit columns](/packages/own/src/soa.bl) model growth in a library.
 [Encoded columns](/packages/columns) serve a different storage contract. Making the
 caller choose another collection would lose the ordinary program as the optimization
-target. The native compiler needs a general fact about a fresh allocation, its extent
-and the operations that transfer or end its ownership. An allocation effect alone
-does not identify the returned buffer.
+target. [Fixed heap tables](/compiler/design/heap-layout.md) use the resolved
+runtime allocator and release with literal size and alignment. An allocation
+effect alone does not identify the returned buffer.
 
 For example, after `rows.push(row)`, a loop summing `rows[i].price` can read a
 column only if every writer uses that mapping too. At a capacity change each column
@@ -116,7 +117,7 @@ must move to its new base. A prefix copy would leave all but the first at old of
 Prove or rewrite initialization, moves, copies, drops and unwind paths. A slice, raw
 pointer, escaping field borrow, opaque call or whole-row address with unknown uses
 stops the rewrite. These facts should apply equally to a user buffer, a growable vector
-and an arena segment. Heap storage keeps its row layout today.
+and an arena segment. Growth and unknown ownership transfers still keep rows.
 
 ### Five package probes for a combined build
 

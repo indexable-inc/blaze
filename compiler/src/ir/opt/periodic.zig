@@ -186,10 +186,13 @@ const AccInfo = struct {
     init_incoming_idx: u32,
 };
 
+const max_latches = 8;
+
 const Match = struct {
     header: u32,
     pre: u32,
-    latch: u32,
+    latches: [max_latches]u32,
+    latch_count: usize,
     exit: u32,
     iv: Id,
     guard: Id,
@@ -244,17 +247,54 @@ fn bodyIsReadOnly(f: *const F, members: []const u32, inside: l1.DenseBitset, hea
 fn matchLoop(f: *const F, h: u32, tree: *const dom.DomInfo, callees: ssa.CalleeFacts, scratch: A) !?Match {
     const blocks = f.blocks.items;
     const ops = f.insts.items(.op);
-    const l = scev.analyze(f, h) orelse return null;
-    if (l.stride != 1 or l.predicate != .cmp_ult) return null;
-    if ((literal(f, l.init) orelse return null) != 0) return null;
-    if (tree.rpo_num[l.pre] == NONE or tree.dominates(h, l.pre)) return null;
-    if (f.terminator(l.pre).op != .jump or f.terminator(l.pre).aux != h) return null;
-    if (blocks[l.exit].preds_len != 1) return null;
-    if (ops[blocks[l.exit].inst_start + 1] == .phi) return null;
-    const guard = f.terminator(h).lhs;
-    if (guard <= blocks[h].inst_start or guard >= blocks[h].inst_end) return null;
+    if (blocks[h].preds_len < 2 or blocks[h].preds_len > max_latches + 1) return null;
+    const br = f.terminator(h);
+    if (br.op != .branch or br.rhs == br.aux) return null;
+    const guard_id = br.lhs;
+    if (guard_id <= blocks[h].inst_start or guard_id >= blocks[h].inst_end) return null;
+    const guard_inst = f.insts.get(guard_id);
+    if (guard_inst.op != .cmp_ult) return null;
+    const iv = guard_inst.lhs;
+    const bound = guard_inst.rhs;
+    const exit = br.aux;
+    const p_iv = f.insts.get(iv);
+    if (p_iv.op != .phi or p_iv.aux != h or p_iv.rhs != blocks[h].preds_len or p_iv.ty != .u64) return null;
 
-    // Collect natural loop blocks (all blocks dominated by h that can reach l.latch).
+    var pre: u32 = NONE;
+    var init_val: Id = NONE;
+    var next_val: Id = NONE;
+    var latches: [max_latches]u32 = undefined;
+    var latch_count: usize = 0;
+    for (f.phiArgsOf(iv)) |inc| {
+        if (tree.rpo_num[inc.block] == NONE) return null;
+        if (!tree.dominates(h, inc.block)) {
+            if (pre != NONE) return null;
+            pre = inc.block;
+            init_val = inc.value;
+        } else {
+            if (latch_count == max_latches) return null;
+            if (next_val == NONE) {
+                next_val = inc.value;
+            } else if (next_val != inc.value) {
+                return null;
+            }
+            latches[latch_count] = inc.block;
+            latch_count += 1;
+        }
+    }
+    if (pre == NONE or latch_count == 0 or next_val == NONE) return null;
+    if ((literal(f, init_val) orelse return null) != 0) return null;
+    // Verify iv increments by stride 1 (`iv + 1`).
+    const step_inst = f.insts.get(next_val);
+    if (step_inst.op != .add or step_inst.ty != .u64) return null;
+    const step_other = if (step_inst.lhs == iv) step_inst.rhs else if (step_inst.rhs == iv) step_inst.lhs else return null;
+    if ((literal(f, step_other) orelse return null) != 1) return null;
+
+    if (f.terminator(pre).op != .jump or f.terminator(pre).aux != h) return null;
+    if (blocks[exit].preds_len != 1) return null;
+    if (ops[blocks[exit].inst_start + 1] == .phi) return null;
+
+    // Collect natural loop blocks (all blocks dominated by h that can reach any latch).
     var inside = try l1.DenseBitset.init(scratch, blocks.len);
     defer inside.deinit(scratch);
     const members_buf = try scratch.alloc(u32, blocks.len);
@@ -262,9 +302,11 @@ fn matchLoop(f: *const F, h: u32, tree: *const dom.DomInfo, callees: ssa.CalleeF
     inside.set(h);
     members_buf[0] = h;
     var count: usize = 1;
-    if (!inside.testAndSet(l.latch)) {
-        members_buf[count] = l.latch;
-        count += 1;
+    for (latches[0..latch_count]) |lat| {
+        if (!inside.testAndSet(lat)) {
+            members_buf[count] = lat;
+            count += 1;
+        }
     }
     var cursor: usize = 1;
     while (cursor < count) : (cursor += 1) {
@@ -280,23 +322,23 @@ fn matchLoop(f: *const F, h: u32, tree: *const dom.DomInfo, callees: ssa.CalleeF
     const members = members_buf[0..count];
 
     // Check that non-constant bound dominates h (is outside loop).
-    if (literal(f, l.bound) == null) {
+    if (literal(f, bound) == null) {
         for (members) |b| {
             const blk = blocks[b];
-            if (l.bound >= blk.inst_start and l.bound < blk.inst_end) return null;
+            if (bound >= blk.inst_start and bound < blk.inst_end) return null;
         }
     }
 
     // Check period of all uses of iv inside the loop.
-    const period = loopPeriod(f, members, l.iv, .{ .guard = guard, .step = l.next }, 0) orelse return null;
+    const period = loopPeriod(f, members, iv, .{ .guard = guard_id, .step = next_val }, 0) orelse return null;
     if (period == 0) return null;
-    if (literal(f, l.bound)) |n_const| {
+    if (literal(f, bound)) |n_const| {
         if (n_const < 2 * period) return null;
     } else {
         if (period > max_dynamic_period) return null;
     }
 
-    // Check all other phis in h are linear-additive u64 accumulators.
+    // Check all other phis in h are linear-additive u64 accumulators across every backedge.
     var taint = try l1.DenseBitset.init(scratch, f.insts.len);
     defer taint.deinit(scratch);
     var accs: [4]AccInfo = undefined;
@@ -304,24 +346,32 @@ fn matchLoop(f: *const F, h: u32, tree: *const dom.DomInfo, callees: ssa.CalleeF
     const hblk = blocks[h];
     var pid = hblk.inst_start + 1;
     while (pid < hblk.inst_end and ops[pid] == .phi) : (pid += 1) {
-        if (pid == l.iv) continue;
+        if (pid == iv) continue;
         const p = f.insts.get(pid);
-        if (p.ty != .u64 or p.rhs != 2 or acc_count == accs.len) return null;
+        if (p.ty != .u64 or p.rhs != blocks[h].preds_len or acc_count == accs.len) return null;
         const args = f.phiArgsOf(pid);
-        const back_i: usize = @intFromBool(args[0].block != l.latch);
-        if (args[back_i].block != l.latch or args[1 - back_i].block != l.pre) return null;
-        if (!isLinearAdditive(f, members, inside, pid, args[back_i].value, taint)) return null;
+        var acc_init: Id = NONE;
+        var acc_init_idx: u32 = NONE;
+        for (args, 0..) |inc, ai| {
+            if (inc.block == pre) {
+                acc_init = inc.value;
+                acc_init_idx = p.lhs + @as(u32, @intCast(ai));
+            } else {
+                if (!isLinearAdditive(f, members, inside, pid, inc.value, taint)) return null;
+            }
+        }
+        if (acc_init == NONE) return null;
         accs[acc_count] = .{
             .phi = pid,
-            .init = args[1 - back_i].value,
-            .init_incoming_idx = p.lhs + @as(u32, @intCast(1 - back_i)),
+            .init = acc_init,
+            .init_incoming_idx = acc_init_idx,
         };
         acc_count += 1;
     }
     if (acc_count == 0) return null;
 
     // Verify no loop-body instructions have external side effects.
-    if (!bodyIsReadOnly(f, members, inside, h, l.exit, callees)) return null;
+    if (!bodyIsReadOnly(f, members, inside, h, exit, callees)) return null;
 
     // Only completed accumulators may cross the exit. Reuse the taint
     // storage to index loop definitions once rather than rescan each block.
@@ -337,7 +387,7 @@ fn matchLoop(f: *const F, h: u32, tree: *const dom.DomInfo, callees: ssa.CalleeF
             while (inputs.next()) |use| {
                 if (!taint.get(use.value)) continue;
                 const site = use.block orelse @as(u32, @intCast(b));
-                if (tree.rpo_num[site] == NONE or !tree.dominates(l.exit, site)) return null;
+                if (tree.rpo_num[site] == NONE or !tree.dominates(exit, site)) return null;
                 for (accs[0..acc_count]) |acc| {
                     if (use.value == acc.phi) break;
                 } else return null;
@@ -347,12 +397,13 @@ fn matchLoop(f: *const F, h: u32, tree: *const dom.DomInfo, callees: ssa.CalleeF
 
     return .{
         .header = h,
-        .pre = l.pre,
-        .latch = l.latch,
-        .exit = l.exit,
-        .iv = l.iv,
-        .guard = guard,
-        .bound = l.bound,
+        .pre = pre,
+        .latches = latches,
+        .latch_count = latch_count,
+        .exit = exit,
+        .iv = iv,
+        .guard = guard_id,
+        .bound = bound,
         .period = period,
         .accs = accs,
         .acc_count = acc_count,
@@ -437,13 +488,14 @@ pub fn runWithFacts(a: A, f: *F, scratch: A, callees: ssa.CalleeFacts) !bool {
         // Insert rem_acc phis at header start and snapshot
         // `rem_next = select(iv == r, acc, rem_acc)` before the guard.
         const header_first_phi = blocks[m.header].inst_start + 1;
+        const incomings_per_phi = 1 + m.latch_count;
         var rem_phis: [4]Id = undefined;
         var rem_phi_starts: [4]u32 = undefined;
         const old_phi_len = f.phi_incomings.items.len;
         for (0..m.acc_count) |idx| {
-            const start: u32 = @intCast(old_phi_len + idx * 2);
+            const start: u32 = @intCast(old_phi_len + idx * incomings_per_phi);
             rem_phi_starts[idx] = start;
-            rem_phis[idx] = try plan.emit(.{ .op = .phi, .ty = .u64, .lhs = start, .rhs = 2, .aux = m.header });
+            rem_phis[idx] = try plan.emit(.{ .op = .phi, .ty = .u64, .lhs = start, .rhs = @intCast(incomings_per_phi), .aux = m.header });
         }
         try plan.stage(header_first_phi, .insert);
 
@@ -464,12 +516,14 @@ pub fn runWithFacts(a: A, f: *F, scratch: A, callees: ssa.CalleeFacts) !bool {
         }
         try plan.stage(exit_first, .insert);
 
-        try f.phi_incomings.ensureUnusedCapacity(a, m.acc_count * 2);
+        try f.phi_incomings.ensureUnusedCapacity(a, m.acc_count * incomings_per_phi);
         const prepared = try plan.prepare(a, f);
         defer prepared.deinit();
         for (0..m.acc_count) |idx| {
             f.phi_incomings.appendAssumeCapacity(.{ .block = m.pre, .value = zero });
-            f.phi_incomings.appendAssumeCapacity(.{ .block = m.latch, .value = rem_nexts[idx] });
+            for (m.latches[0..m.latch_count]) |lat| {
+                f.phi_incomings.appendAssumeCapacity(.{ .block = lat, .value = rem_nexts[idx] });
+            }
         }
         for (m.accs[0..m.acc_count]) |acc| {
             f.phi_incomings.items[acc.init_incoming_idx].value = zero;

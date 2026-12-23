@@ -15,9 +15,8 @@
 //!   nothing ambient (rule 75). `Vec<u32, _>` is spelled with `_` for the allocator: the
 //!   [`test!(@body …)`](crate::test!) arm makes a fresh closure each start, whose `_` is inferred as
 //!   that start's `&Frame` (a `_` in a `fn` signature is E0121; in a closure's it is inferred).
-//!   `Vec<u32, &Frame>` written out is the same type. Behind runtime's feature `sim-draws`, which
-//!   a crate turns on in its `[dev-dependencies]`: a program that writes no test never
-//!   compiles the test engine, and under blaze's own build only what a test reaches is built.
+//!   `Vec<u32, &Frame>` written out is the same type. A program that writes no
+//!   test never compiles the test engine: only what a test reaches is built.
 //!
 //! Disjoint by coherence: a capability is a type DEFINED in runtime (all listed capabilities
 //! are; none is re-exported from another crate), so `Clock: AnyIn<_>` can only be written in
@@ -26,20 +25,17 @@
 //! type that is neither is refused at the test's signature by [`Param`]'s message, which names
 //! both traits.
 
-#[cfg(any(test, feature = "sim-draws"))]
 use core::{cell::RefCell, fmt};
 use core::marker::PhantomData;
 
-#[cfg(any(test, feature = "sim-draws"))]
 use blaze_own::String;
 
-#[cfg(any(test, feature = "sim-draws"))]
 use crate::grant::LaunchAlloc;
 use blaze_runtime::cx::Cx;
 use crate::{
-    fs::{Dir, ReadOnly, ReadWrite},
     grant::{self, Alternatives, Checking, Form, Grant, Kind, Many, Maybe, Narrow, OneOf},
 };
+use blaze_file_system::{Dir, ReadOnly, ReadWrite};
 
 /// Where a parameter comes from, by its type.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -127,7 +123,6 @@ mod sealed {
     }
 
     pub struct Granted;
-    #[cfg(any(test, feature = "sim-draws"))]
     pub struct Drawn;
 
     pub trait Source<'f, T> {
@@ -144,22 +139,11 @@ use sealed::{Granted, Sealed, Source};
 
 /// One parameter of a test after `cx`: checked with the others before any is made (a
 /// capability's grant, as `main`'s), then made for one start.
-#[cfg_attr(
-    any(test, feature = "sim-draws"),
-    diagnostic::on_unimplemented(
+#[diagnostic::on_unimplemented(
         message = "`{Self}` is neither a capability nor a drawn value, so a `#[blaze_entry::test]` cannot take it",
         label = "neither `blaze_entry::grant::Grant` (a capability) nor `blaze_sim::AnyIn<&Frame>` + `Debug` (a drawn value)",
         note = "a parameter after `cx` is a capability (`Clock`, `Dir<ReadWrite>`, `Net`, `Env`, `Out`, ...: `blaze_entry::grant::Grant`) or a value drawn from the tape (`blaze_sim::AnyIn<&Frame>` and `Debug`: a user's type with no allocator in it gets `blaze_sim::any_in_by_any!(Type);`); a whole `Io` is neither"
-    )
-)]
-#[cfg_attr(
-    not(any(test, feature = "sim-draws")),
-    diagnostic::on_unimplemented(
-        message = "`{Self}` is not a capability (`blaze_entry::grant::Grant`), and drawn values (`blaze_sim::AnyIn<&Frame>`) are off: turn on runtime's feature `sim-draws` in [dev-dependencies]",
-        label = "neither `blaze_entry::grant::Grant` nor, with `sim-draws` off, `blaze_sim::AnyIn<&Frame>`",
-        note = "`[dev-dependencies] blaze-entry = { workspace = true, features = [\"sim-draws\"] }`: a drawn parameter needs blaze's test engine, which a build without tests never compiles"
-    )
-)]
+    )]
 pub trait Param<'f>: Sized + sealed::Sealed<'f> {
     /// Where it comes from: the attribute's const plan counts drawn values and reads kinds.
     const FROM: From;
@@ -204,9 +188,7 @@ impl<'f> Making<'f> {
 /// report's run, where each value's `Debug` form is shown. A test with no drawn parameter is
 /// started with [`Draws::NONE`].
 pub struct Draws<'t> {
-    #[cfg(any(test, feature = "sim-draws"))]
     tape: Option<&'t blaze_sim::Tape>,
-    #[cfg(any(test, feature = "sim-draws"))]
     shown: Option<&'t RefCell<String<LaunchAlloc>>>,
     _tape: PhantomData<&'t ()>,
 }
@@ -214,15 +196,12 @@ pub struct Draws<'t> {
 impl Draws<'static> {
     /// No tape: a test whose parameters are all capabilities.
     pub const NONE: Draws<'static> = Draws {
-        #[cfg(any(test, feature = "sim-draws"))]
         tape: None,
-        #[cfg(any(test, feature = "sim-draws"))]
         shown: None,
         _tape: PhantomData,
     };
 }
 
-#[cfg(any(test, feature = "sim-draws"))]
 impl<'t> Draws<'t> {
     /// Draws from `tape`; with `shown`, each value's `Debug` form is written there as made.
     pub fn of(tape: &'t blaze_sim::Tape, shown: Option<&'t RefCell<String<LaunchAlloc>>>) -> Draws<'t> {
@@ -231,11 +210,9 @@ impl<'t> Draws<'t> {
 }
 
 /// The most characters of one drawn value's `Debug` form a report shows.
-#[cfg(any(test, feature = "sim-draws"))]
 pub const SHOWN_MOST: usize = 240;
 
 /// `  name = <Debug, at most SHOWN_MOST characters>\n` into `out`.
-#[cfg(any(test, feature = "sim-draws"))]
 fn show(out: &mut String<LaunchAlloc>, name: &str, value: &dyn fmt::Debug) {
     use fmt::Write as _;
     let _ = out.write_str("  ");
@@ -254,14 +231,12 @@ fn show(out: &mut String<LaunchAlloc>, name: &str, value: &dyn fmt::Debug) {
 }
 
 /// A writer that takes at most `left` characters, then refuses.
-#[cfg(any(test, feature = "sim-draws"))]
 struct Capped<'o> {
     out: &'o mut String<LaunchAlloc>,
     left: usize,
     cut: bool,
 }
 
-#[cfg(any(test, feature = "sim-draws"))]
 impl fmt::Write for Capped<'_> {
     fn write_str(&mut self, text: &str) -> fmt::Result {
         for c in text.chars() {
@@ -276,13 +251,11 @@ impl fmt::Write for Capped<'_> {
     }
 }
 
-#[cfg(any(test, feature = "sim-draws"))]
 impl<'f, T: blaze_sim::AnyIn<&'f blaze_runtime::mem::Frame> + fmt::Debug> Sealed<'f> for T {
     type Provider = sealed::Drawn;
 }
 
 /// Every drawn value: from the case's tape, in the start's frame.
-#[cfg(any(test, feature = "sim-draws"))]
 impl<'f, T: blaze_sim::AnyIn<&'f blaze_runtime::mem::Frame> + fmt::Debug> Source<'f, T> for sealed::Drawn {
     const FROM: From = From::Drawn;
 
@@ -335,47 +308,46 @@ impl<'f, T: Sealed<'f>> Param<'f> for T {
 }
 
 // Keep the allowed capability list explicit. A whole Io is never a test parameter.
-impl<'f> Sealed<'f> for crate::out::Out { type Provider = Granted; }
-impl<'f> Sealed<'f> for crate::args::Args { type Provider = Granted; }
-impl<'f> Sealed<'f> for crate::clock::Clock { type Provider = Granted; }
+impl<'f> Sealed<'f> for blaze_output::out::Out { type Provider = Granted; }
+impl<'f> Sealed<'f> for blaze_args::Args { type Provider = Granted; }
+impl<'f> Sealed<'f> for blaze_clock::Clock { type Provider = Granted; }
 impl<'f> Sealed<'f> for blaze_runtime::mem::Mem { type Provider = Granted; }
 impl<'f> Sealed<'f> for blaze_runtime::mem::Heap { type Provider = Granted; }
 impl<'f> Sealed<'f> for grant::Spec { type Provider = Granted; }
 impl<'f> Sealed<'f> for Dir<ReadOnly> { type Provider = Granted; }
 impl<'f> Sealed<'f> for Dir<ReadWrite> { type Provider = Granted; }
-impl<'f> Sealed<'f> for crate::net::Net { type Provider = Granted; }
-impl<'f> Sealed<'f> for crate::env::Env { type Provider = Granted; }
-impl<'f> Sealed<'f> for crate::input::In { type Provider = Granted; }
-impl<'f> Sealed<'f> for crate::fs::Fs { type Provider = Granted; }
-impl<'f> Sealed<'f> for crate::rng::Rng { type Provider = Granted; }
-impl<'f> Sealed<'f> for crate::host::Host { type Provider = Granted; }
-impl<'f> Sealed<'f> for crate::streams::Streams { type Provider = Granted; }
-impl<'f> Sealed<'f> for crate::term::Term { type Provider = Granted; }
-impl<'f> Sealed<'f> for crate::keys::Keys { type Provider = Granted; }
-impl<'f> Sealed<'f> for crate::roots::Roots { type Provider = Granted; }
+impl<'f> Sealed<'f> for blaze_net::Net { type Provider = Granted; }
+impl<'f> Sealed<'f> for blaze_env::Env { type Provider = Granted; }
+impl<'f> Sealed<'f> for blaze_input::In { type Provider = Granted; }
+impl<'f> Sealed<'f> for blaze_file_system::Fs { type Provider = Granted; }
+impl<'f> Sealed<'f> for blaze_random::Rng { type Provider = Granted; }
+impl<'f> Sealed<'f> for blaze_process::host::Host { type Provider = Granted; }
+impl<'f> Sealed<'f> for blaze_streams::Streams { type Provider = Granted; }
+impl<'f> Sealed<'f> for blaze_output::term::Term { type Provider = Granted; }
+impl<'f> Sealed<'f> for blaze_keys::Keys { type Provider = Granted; }
+impl<'f> Sealed<'f> for blaze_trust_roots::Roots { type Provider = Granted; }
 impl<'f> Sealed<'f> for blaze_locale::Locale { type Provider = Granted; }
-impl<'f> Sealed<'f> for crate::user::User { type Provider = Granted; }
-impl<'f> Sealed<'f> for crate::code::Code { type Provider = Granted; }
-impl<'f> Sealed<'f> for crate::window::Window { type Provider = Granted; }
-impl<'f> Sealed<'f> for crate::automation::Automation { type Provider = Granted; }
-impl<'f> Sealed<'f> for crate::opener::Opener { type Provider = Granted; }
-impl<'f> Sealed<'f> for crate::power::Power { type Provider = Granted; }
-impl<'f> Sealed<'f> for crate::audio::Audio { type Provider = Granted; }
-impl<'f> Sealed<'f> for crate::device::Camera { type Provider = Granted; }
-impl<'f> Sealed<'f> for crate::device::Screen { type Provider = Granted; }
-impl<'f> Sealed<'f> for crate::device::Location { type Provider = Granted; }
-impl<'f> Sealed<'f> for crate::device::Bluetooth { type Provider = Granted; }
-impl<'f> Sealed<'f> for crate::device::Usb { type Provider = Granted; }
-impl<'f> Sealed<'f> for crate::device::Serial { type Provider = Granted; }
-impl<'f> Sealed<'f> for crate::device::Clipboard { type Provider = Granted; }
-impl<'f> Sealed<'f> for crate::device::Notify { type Provider = Granted; }
-impl<'f> Sealed<'f> for crate::audio::AudioOut { type Provider = Granted; }
-impl<'f> Sealed<'f> for crate::audio::AudioIn { type Provider = Granted; }
+impl<'f> Sealed<'f> for blaze_user::User { type Provider = Granted; }
+impl<'f> Sealed<'f> for blaze_code::Code { type Provider = Granted; }
+impl<'f> Sealed<'f> for blaze_window::Window { type Provider = Granted; }
+impl<'f> Sealed<'f> for blaze_automation::Automation { type Provider = Granted; }
+impl<'f> Sealed<'f> for blaze_opener::Opener { type Provider = Granted; }
+impl<'f> Sealed<'f> for blaze_power::Power { type Provider = Granted; }
+impl<'f> Sealed<'f> for blaze_audio::Audio { type Provider = Granted; }
+impl<'f> Sealed<'f> for blaze_device::Camera { type Provider = Granted; }
+impl<'f> Sealed<'f> for blaze_device::Screen { type Provider = Granted; }
+impl<'f> Sealed<'f> for blaze_device::Location { type Provider = Granted; }
+impl<'f> Sealed<'f> for blaze_device::Bluetooth { type Provider = Granted; }
+impl<'f> Sealed<'f> for blaze_device::Usb { type Provider = Granted; }
+impl<'f> Sealed<'f> for blaze_device::Serial { type Provider = Granted; }
+impl<'f> Sealed<'f> for blaze_device::Clipboard { type Provider = Granted; }
+impl<'f> Sealed<'f> for blaze_device::Notify { type Provider = Granted; }
+impl<'f> Sealed<'f> for blaze_audio::AudioOut { type Provider = Granted; }
+impl<'f> Sealed<'f> for blaze_audio::AudioIn { type Provider = Granted; }
 impl<'f> Sealed<'f> for blaze_gpu_device::Gpu { type Provider = Granted; }
 impl<'f> Sealed<'f> for grant::Connect { type Provider = Granted; }
 impl<'f> Sealed<'f> for grant::Listen { type Provider = Granted; }
-#[cfg(feature = "requests")]
-impl<'f> Sealed<'f> for crate::requests::Http { type Provider = Granted; }
+impl<'f> Sealed<'f> for blaze_requests::Http { type Provider = Granted; }
 
 impl<'f, G: Grant> Sealed<'f> for Maybe<G> { type Provider = Granted; }
 impl<'f, T: Alternatives> Sealed<'f> for OneOf<T> { type Provider = Granted; }

@@ -38,10 +38,14 @@ comptime {
     _ = @import("cli/env_cmd.zig");
     _ = @import("cli/eval_cmd.zig");
     _ = @import("cli/explain.zig");
+    _ = @import("cli/import.zig");
     _ = @import("cli/launchers.zig");
     _ = @import("cli/mcp.zig");
     _ = @import("cli/mcp_cmd.zig");
     _ = @import("cli/mcp_text.zig");
+    _ = @import("cli/pipe.zig");
+    _ = @import("cli/release.zig");
+    _ = @import("cli/release_github.zig");
     _ = @import("cli/removed.zig");
     _ = @import("cli/render.zig");
     _ = @import("cli/repl_cmd.zig");
@@ -109,6 +113,7 @@ comptime {
     _ = @import("fast/work_pool.zig");
     _ = @import("ir/opt.zig");
     _ = @import("ir/opt/autovec.zig");
+    _ = @import("ir/opt/call_graph.zig");
     _ = @import("ir/opt/dse.zig");
     _ = @import("ir/opt/fast_math.zig");
     _ = @import("ir/opt/inliner.zig");
@@ -117,6 +122,7 @@ comptime {
     _ = @import("ir/opt/mem2reg.zig");
     _ = @import("ir/opt/pack.zig");
     _ = @import("ir/opt/periodic.zig");
+    _ = @import("ir/opt/peval.zig");
     _ = @import("ir/opt/profile.zig");
     _ = @import("ir/opt/range.zig");
     _ = @import("ir/opt/reductions.zig");
@@ -210,6 +216,7 @@ comptime {
     _ = @import("project/test_image.zig");
     _ = @import("project/verdicts.zig");
     _ = @import("project/wrappers.zig");
+    _ = @import("project_io_test.zig");
     _ = @import("rust/body/check/calls.zig");
     _ = @import("rust/body/check/coroutine.zig");
     _ = @import("rust/body/check/ops.zig");
@@ -476,6 +483,7 @@ comptime {
     _ = @import("rust/types/solve/integer.zig");
     _ = @import("rust/types/solve/world.zig");
     _ = @import("rust/types/ty.zig");
+    _ = @import("store/artifact_cache.zig");
     _ = @import("store/bundle.zig");
     _ = @import("store/compact_index.zig");
     _ = @import("store/dense.zig");
@@ -487,8 +495,10 @@ comptime {
     _ = @import("store/heap_image.zig");
     _ = @import("store/journal.zig");
     _ = @import("store/near.zig");
+    _ = @import("store/publication.zig");
     _ = @import("store/sparse.zig");
     _ = @import("store/store_tests/cache.zig");
     _ = @import("store/store_tests/lifecycle.zig");
     _ = @import("store/store_tests/system.zig");
+    _ = @import("store/tree.zig");
 }

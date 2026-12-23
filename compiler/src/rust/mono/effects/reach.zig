@@ -14,6 +14,7 @@ const glue = @import("../glue.zig");
 const intrinsics = @import("../intrinsics.zig");
 const dispatch = @import("../dispatch.zig");
 const mono = @import("mod.zig");
+pub const allocator = mono.allocator;
 const editions = @import("../../body/written.zig");
 const flow = @import("../../flow/effects.zig");
 const settle = @import("graph.zig").settle;
@@ -42,10 +43,11 @@ pub fn bit(e: symbols.Effect) Row {
 pub const Node = enum(u32) { _ };
 pub const Called = struct { term: T, env: T };
 /// What a function does by itself, and what it calls and ends.
-pub const Function = struct { yes: Row, perhaps: Row, calls: []const Node };
+pub const Function = struct { yes: Row, perhaps: Row, calls: []const Node, target: Def = Def.none };
 /// What the body of one function does. `bits` are what `Rows` has no word for: loops, shared state and suspension.
 pub const Own = struct {
     rows: Rows = .{},
+    target: Def = Def.none,
     bits: row.Row = 0,
     /// What a caller does not hear of, because the source vouches for it.
     trusted: row.Row = 0,
@@ -416,6 +418,7 @@ pub const Effects = struct {
             var own: Own = .{};
             const name = if (i < limit) e.names.items[i] else null;
             if (if (name) |x| try e.keep.?.take(e.keep.?.context, x, e) else null) |f| {
+                own.target = f.target;
                 own.rows = .{ .yes = f.yes, .perhaps = f.perhaps };
                 for (f.calls) |n| try e.edges.append(e.a, @backingInt(n));
             } else if (i >= limit) {
@@ -446,7 +449,7 @@ pub const Effects = struct {
                 };
                 if (name) |x| {
                     const calls: []const Node = @ptrCast(e.edges.items[e.starts.items[i]..]);
-                    try e.keep.?.put(e.keep.?.context, x, from, e.names.items, .{ .term = key.term, .env = key.env }, &.{ .yes = own.rows.yes, .perhaps = own.rows.perhaps, .calls = calls });
+                    try e.keep.?.put(e.keep.?.context, x, from, e.names.items, .{ .term = key.term, .env = key.env }, &.{ .yes = own.rows.yes, .perhaps = own.rows.perhaps, .calls = calls, .target = own.target });
                 }
             }
             try e.owns.append(e.a, own);
@@ -488,6 +491,11 @@ const One = struct {
 
     fn unknown(o: *One) void {
         o.own.rows.perhaps = all;
+    }
+
+    /// It calls a pointer or an object. Whoever made that has what it can do, which `world` does not look for.
+    fn pointed(o: *One) void {
+        if (o.e.question == .world) o.unknown() else o.own.bits |= row.bit(.given);
     }
 
     /// Nobody here can say what it calls.
@@ -673,6 +681,9 @@ const One = struct {
             .fn_, .assoc_fn => {},
             else => return o.lose(),
         }
+        if (q.parent(f.def)) |parent| {
+            if (q.kind(parent) != .trait) o.own.target = f.def;
+        }
         if (q.langOf(f.def) == .drop_glue) return o.end(f.args);
         // Even a driver that switches stacks without a syscall can wait.
         if (q.langOf(f.def) == .wait_future) {
@@ -710,7 +721,7 @@ const One = struct {
             .trait => given: {
                 if (o.e.question != .world and try o.objects(f)) {
                     if (try o.written(f.def, false)) return;
-                    return o.unknown();
+                    return o.pointed();
                 }
                 const found = o.solver.provider(f.def, f.args) catch |err| {
                     if (err != error.AmbiguousImpl or o.e.question == .world) return err;
@@ -735,6 +746,7 @@ const One = struct {
                     }
                     return o.language(parent, f);
                 };
+                o.own.target = from.def;
                 if (from.def != f.def) return o.edge(from.def, from.args);
             },
             else => {},
@@ -768,7 +780,7 @@ const One = struct {
                     if (lang == .fn_once and (try q.callable(x.def)).kind != .fn_once)
                         try o.ended(self, .whole);
                 },
-                .fn_ptr => o.unknown(),
+                .fn_ptr => o.pointed(),
                 else => o.lose(),
             },
             else => o.lose(),
@@ -802,7 +814,7 @@ const One = struct {
             return;
         }
         // The table of the object says how it ends.
-        if (ts.tag(given[0].term()) == .dynamic) return o.unknown();
+        if (ts.tag(given[0].term()) == .dynamic) return o.pointed();
         const self = try ts.make(.{ .ref = .{ .ty = given[0].term(), .mutability = .mut, .region = .re_erased } });
         const item = o.e.q.lang(.drop_glue).?;
         const origin = dispatch.definitionSite(o.e.q, item).origin;
@@ -837,7 +849,7 @@ const One = struct {
 
         pub fn call(c: Calls, op: g.Operand) !void {
             const o = c.one;
-            const callee = direct(o.e.ts, op) orelse return o.unknown();
+            const callee = direct(o.e.ts, op) orelse return if (op == .constant and op.constant.value == .assembly) o.unknown() else o.pointed();
             try o.e.edges.append(o.e.a, @backingInt(try o.e.node(try o.instance(callee, c.args), o.env)));
         }
 
@@ -899,8 +911,27 @@ const One = struct {
             return c.one.instance(t, c.args) catch |err| if (err == error.OutOfMemory) error.OutOfMemory else null;
         }
 
-        /// The build holds a function to the type it becomes. To become a pointer has no effect.
-        pub fn reify(_: Calls, _: *const g.Body, _: @FieldType(g.Rvalue, "cast")) !void {}
+        /// To make a pointer or an object counts as all that a call through it can do.
+        pub fn cast(c: Calls, body: *const g.Body, x: @FieldType(g.Rvalue, "cast")) !void {
+            const o = c.one;
+            const all_types = c.ts();
+            const from = try c.whole(try g.operandType(all_types, body.locals, body.projections, x.value)) orelse return o.unknown();
+            const to = try c.whole(x.ty) orelse return o.unknown();
+            switch (x.kind) {
+                .reify_fn, .closure_fn => try o.callableEdge(from),
+                .unsize => try o.object(from, to),
+                .transmute => if (flow.conjures(all_types, from, to)) o.unknown(),
+                else => {},
+            }
+        }
+        /// Nobody evaluates it here, so one that can hold a function may hold any.
+        pub fn constant(c: Calls, k: g.Constant) !void {
+            const o = c.one;
+            if (k.value == .bytes or k.value == .assembly or c.ts().tag(k.ty) == .fn_def) return;
+            const t = try c.whole(k.ty) orelse return o.unknown();
+            var seen: Map(T, void) = .empty;
+            if (try o.holds(t, &seen)) o.unknown();
+        }
 
         pub fn drop(c: Calls, body: *const g.Body, x: @FieldType(g.Terminator, "drop")) !void {
             const o = c.one;
@@ -946,8 +977,67 @@ const One = struct {
         return error.UnknownCallee;
     }
 
+    /// What the table of the object has: the methods for the type behind it, and its end.
+    fn object(o: *One, from: T, to: T) !void {
+        const ts = o.e.ts;
+        const ends = o.behind(from, to) orelse return;
+        for ((try types.select.vtable(&o.solver, o.a, ends.object)).methods) |m| {
+            const args = try o.a.dupe(ty.Arg, ts.items(m.args));
+            args[0] = .of(.ty, ends.value);
+            try o.edge(m.def, try ts.list(args));
+        }
+        try o.ended(ends.value, .whole);
+    }
+
+    /// The type that `from` shows and the object that `to` has in its place. Null where no object is new.
+    fn behind(o: *One, from: T, to: T) ?struct { value: T, object: T } {
+        const ts = o.e.ts;
+        if (from == to) return null;
+        if (ts.tag(to) == .dynamic) return if (ts.tag(from) == .dynamic) null else .{ .value = from, .object = to };
+        const a, const b = switch (ts.get(to)) {
+            inline .ref, .ptr => |y| return switch (ts.get(from)) {
+                inline .ref, .ptr => |x| o.behind(x.ty, y.ty),
+                else => null,
+            },
+            .adt => |y| if (ts.tag(from) == .adt) .{ ts.get(from).adt.args, y.args } else return null,
+            .tuple => |y| if (ts.tag(from) == .tuple) .{ ts.get(from).tuple.elems, y.elems } else return null,
+            else => return null,
+        };
+        for (ts.items(a), ts.items(b)) |x, y| if (x.sort == .ty) if (o.behind(x.term(), y.term())) |found| return found;
+        return null;
+    }
+
+    /// Whether a value of type `t` or what it points at can hold a function without a name. One that a type parameter
+    /// brings is the caller's.
+    fn holds(o: *One, t: T, seen: *Map(T, void)) anyerror!bool {
+        const ts = o.e.ts;
+        const q = o.e.q;
+        if ((try seen.getOrPut(o.a, t)).found_existing) return false;
+        if (seen.count() > 512) return true;
+        switch (ts.get(t)) {
+            .fn_ptr => |x| return !ts.field(x.sig, .sig, .flags).pure,
+            .dynamic, .coroutine => return true,
+            inline .ref, .ptr => |x| return o.holds(x.ty, seen),
+            inline .array, .slice => |x| return o.holds(x.elem, seen),
+            inline .pattern, .via => |x| return o.holds(x.ty, seen),
+            .tuple => |x| for (ts.items(x.elems)) |e| {
+                if (try o.holds(e.term(), seen)) return true;
+            },
+            .adt => |x| for ((try q.adt(x.def)).variants) |v| for (v.fields) |field| {
+                const inner = o.instance(try q.typeOf(field), x.args) catch |err| return if (err == error.OutOfMemory) err else true;
+                if (try o.holds(inner, seen)) return true;
+            },
+            inline .closure, .coroutine_closure => |x| for (ts.items(try types.fold.substErase(ts, (try q.callable(x.def)).captures, x.args))) |field| {
+                if (try o.holds(field.term(), seen)) return true;
+            },
+            else => {},
+        }
+        return false;
+    }
+
     fn callableEdge(o: *One, t: T) !void {
         const kind = o.e.ts.get(t);
+        if (kind == .fn_ptr) return o.pointed();
         if (kind == .fn_def) return o.edge(kind.fn_def.def, kind.fn_def.args);
         if (kind == .closure) return o.edge(kind.closure.def, kind.closure.args);
         if (try o.theirs(t)) {
@@ -997,8 +1087,7 @@ const One = struct {
             .heap => {},
             // What the C library computes is a number.
             .float => {},
-            // It calls a pointer.
-            .catch_panic => o.unknown(),
+            .catch_panic => o.pointed(),
             // Its arguments, a function for the compiler, and the one that a program calls.
             .select_eval => {
                 const given = o.e.ts.items(args);

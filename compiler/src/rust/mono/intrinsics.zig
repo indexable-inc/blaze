@@ -167,6 +167,7 @@ const rules = std.StaticStringMap(Rule).initComptime(.{
     .{ "type_name", .type_name },
     .{ "blaze_code_of", Rule{ .code_of = .typed } },
     .{ "blaze_source_of", Rule{ .code_of = .source } },
+    .{ "blaze_function_digest", Rule{ .code_of = .function_digest } },
     .{ "blaze_text_template", Rule{ .code_of = .template } },
     .{ "blaze_module_type", .module_type },
     .{ "blaze_code_run", .code_run },

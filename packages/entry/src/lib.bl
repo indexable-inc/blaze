@@ -59,55 +59,8 @@
 // `fs` (std.md, "Contracts"); each `ensures` names only its return and by-value arguments.
 extern crate alloc;
 
-/// File and process sources checked by the confinement audit.
-pub const CONFINEMENT_SOURCE: &[&[u8]] = &[
-    include_bytes!("fs.bl"),
-    include_bytes!("procs.bl"),
-    include_bytes!("procs/linked.bl"),
-    include_bytes!("procs/linked/run.bl"),
-    include_bytes!("procs/hermetic.bl"),
-    include_bytes!("procs/hermetic/execution.bl"),
-    include_bytes!("procs/hermetic/inode_record.bl"),
-    include_bytes!("procs/hermetic/native.bl"),
-    include_bytes!("procs/hermetic/landlock.bl"),
-    include_bytes!("procs/hermetic/seatbelt.bl"),
-];
-
-pub mod args;
-/// Sound: `AudioOut` and `AudioIn`, PCM streams pulled by the device.
-pub mod audio;
-/// Driving other applications: `Automation`, narrowed to one.
-pub mod automation;
-pub mod clock;
-/// Turning data into instructions: `Code`, executable memory and native modules.
-pub mod code;
-/// The device capabilities: `Camera`, `Screen`, `Location`, `Bluetooth`, `Usb`, `Serial`,
-/// `Clipboard`, `Notify`.
-pub mod device;
 pub mod entry;
-pub mod env;
-/// Macro-free formatting to text, byte sinks and output streams.
-pub mod fmt;
-pub mod fs;
-#[expect(
-    unsafe_code,
-    reason = "two calls of `Workers::each_made`, whose contract `&mut Gathered` (the only key, lent only to `with`) meets, each with its SAFETY"
-)]
-pub mod gathered;
-pub mod host;
-/// Standard input: `In`, the byte stream a program was started with.
-pub mod input;
-/// The keychain: `Keys`, by named key, and the `Secret` a fetch gives.
-pub mod keys;
-pub mod net;
-/// The whole network, a `main` grant narrowed by the program itself (`Network`, D104 B1).
-pub mod network;
-pub mod par;
-/// Handing a URL to the user's default application: `Opener`, narrowed to a scheme.
-pub mod opener;
-pub mod out;
 // `main`'s parameters as grants, and the run spec that grants them.
-pub mod gpu;
 pub mod grant;
 pub mod spec;
 #[expect(
@@ -117,35 +70,14 @@ pub mod spec;
 pub mod hosting;
 // The `dry` and `ask` layers and the `fake` providers, at the host's seam.
 pub mod layers;
-/// Power: the battery, and keeping the machine awake.
-pub mod power;
-/// Other processes: `Procs`, from `Host`, narrowed to one.
-pub mod procs;
-/// Making requests: `Http`, one type over a `Net`, the host or a handler. Behind `requests`.
-#[cfg(feature = "requests")]
-pub mod requests;
-/// Name lookup alone: `Resolver`, from a `Net`, with no connect.
-pub mod resolver;
-pub mod rng;
-/// Whom TLS trusts: `Roots`, a set of trust anchors.
-pub mod roots;
 /// `#[blaze_entry::test]`: a test shaped like `main`, run on the simulation under many seeds with its
 /// faults on. Its items are [`test`]'s.
 mod simtest;
-/// Streams to an origin: `Streams`, from the host or a handler.
-pub mod streams;
 /// Writing a telemetry report to a granted file or stream.
 pub mod report_sink;
-/// The terminal as a device: `Term`, its size, raw mode, styled text and keys.
-pub mod term;
-/// Who is running: `User`, its name, ids and home directory.
-pub mod user;
-/// The program's windows: `Window`, a surface's size and its events.
-pub mod window;
 mod launch;
 pub use blaze_runtime::{Cx, Io, guest};
 pub use blaze_wire as wire;
-pub use out::{eprint, panic, print, todo, unreachable};
 #[cfg(test)]
 mod tests;
 
@@ -155,11 +87,10 @@ mod tests;
 /// seed and the line that replays it ([`test::granted`]; packages/entry/sim-test.md).
 /// Then blaze-core's seeded simulation itself ([`test::Sim`]: a virtual clock, shuffled
 /// completions, failures, crashes), allocation counting
-/// (`test::Counting`, `test::measure` with `batteries`).
+/// (`test::Counting`, `test::measure`).
 /// A property test over generated inputs is `blaze_sim::check`, a direct dev-dependency
 /// (packages/sim/sim.md), not re-exported here: it is blaze's own tests' engine.
 pub mod test {
-    #[cfg(feature = "batteries")]
     pub use blaze_alloc_count::{Counting, Used, assert_at_most, installed, measure};
     pub use blaze_core::sim::{
         Faults, Journal, KILLED, Program, Ran, Sim, SimAbove,
@@ -167,7 +98,6 @@ pub mod test {
     };
 
     pub use blaze_runtime::rt::BUDGET;
-    pub use crate::simtest::{Outcome, disk, seeded};
     /// `#[blaze_entry::test]` with grants (D109): the attribute's setup, the plan by parameter kind,
     /// the test entry, and its one-block report.
     pub use crate::simtest::granted::{
@@ -178,22 +108,7 @@ pub mod test {
     pub use crate::simtest::param::{
         Draws, DrawnReport, From, Making, Param, Slot, drawn, grant_count, grants, slot,
     };
-    /// The drawn half (D109), with runtime's feature `sim-draws`.
-    #[cfg(any(test, feature = "sim-draws"))]
+    /// The drawn half (D109).
     pub use crate::simtest::drawn::{CASES, CASES_MOST, DrawnGiven, TAPE_SALT, cases};
-    #[cfg(feature = "sim-draws")]
     pub use blaze_sim::{Any, AnyIn};
 }
-
-pub use crate::{
-    clock::Clock,
-    env::{EnvVar, VarName},
-    fmt::{
-        ByteSink, DebugVal, FmtArg, FmtArgs, FmtArity, FmtError, FmtInput, FmtSpec, FmtSpecError,
-        PlaceholderKind, PrintError, dbg, format, format_into, format_to, format_to_bytes,
-        println, validate_fmt,
-    },
-    net::HostPort,
-};
-#[cfg(feature = "requests")]
-pub use crate::requests::Http;

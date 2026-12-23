@@ -104,7 +104,6 @@ pub fn check<'s, A: Allocator + Copy>(
 
 /// [`check`] with a planted bug in inference, for the controls of tests that hold inference to
 /// an engine (`the_oracle_catches_..`). Never called by shipping code.
-#[cfg(feature = "plant")]
 #[blaze::noalloc]
 #[blaze::nonblocking]
 pub fn check_planted<'s, A: Allocator + Copy>(

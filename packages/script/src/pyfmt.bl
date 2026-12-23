@@ -249,9 +249,9 @@ mod tests {
         assert_eq!(repr_str("it's"), "\"it's\"");
         assert_eq!(repr_str("'\""), "'\\'\"'");
         assert_eq!(repr_str("a\tb\\\u{1}é\u{2028}"), "'a\\tb\\\\\\x01é\\u2028'");
-        assert_eq!(repr(&json!({"a": [1, 2.5, null, true, "x"]})), "{'a': [1, 2.5, None, True, 'x']}");
-        assert_eq!(py_str(&json!("x")), "x");
-        assert_eq!(py_str(&json!(null)), "None");
+        assert_eq!(repr(&json::parse(r#"{"a": [1, 2.5, null, true, "x"]}"#).unwrap()), "{'a': [1, 2.5, None, True, 'x']}");
+        assert_eq!(py_str(&json::text("x")), "x");
+        assert_eq!(py_str(&json::Value::Null), "None");
         assert_eq!(repr_strs(&["a", "b"]), "['a', 'b']");
     }
 }

@@ -339,12 +339,9 @@ fn reading_is_strict_by_default() {
     assert_eq!(ok(Cursor::root(&red, heap()).one_of(&["red", "blue"])), 0);
 }
 
-/// Exercise the same depths on the runner stack and, with the std adapter, on 64 KiB.
+/// Exercise the same depths on a stack of 64 KiB.
 pub(crate) fn deep_case(body: impl FnOnce() + Send + 'static) {
-    #[cfg(feature = "std")]
     crate::std_types::on_small_stack(body);
-    #[cfg(not(feature = "std"))]
-    body();
 }
 
 /// A value `n` deep, lists and maps by turns, built without recursion.

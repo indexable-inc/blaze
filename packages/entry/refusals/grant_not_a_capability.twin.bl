@@ -2,7 +2,8 @@
 #![feature(macro_attr)]
 
 use blaze_runtime::Cx;
-use blaze_entry::{clock::Clock, out::Out};
+use blaze_clock::Clock;
+use blaze_output::out::Out;
 
 #[blaze_entry::main]
 pub fn main(_cx: &Cx, out: Out, count: Clock) {

@@ -40,7 +40,7 @@ const BlockOrder = struct {
     }
 };
 
-fn coldBlocks(scratch: Allocator, func: *const Function, callees: ssa.CalleeFacts, rpo: []const BlockId, queue: []BlockId) !l1.DenseBitset {
+fn coldBlocks(scratch: Allocator, func: *const Function, callees: ssa.CalleeFacts, rpo: []const BlockId, queue: []BlockId, sink_returns: bool) !l1.DenseBitset {
     const edges = @import("cfg.zig").edges;
     const blocks = func.blocks.items;
     const cold = try l1.DenseBitset.init(scratch, blocks.len);
@@ -52,7 +52,7 @@ fn coldBlocks(scratch: Allocator, func: *const Function, callees: ssa.CalleeFact
             cold.set(term.rhs);
             seeded = true;
         }
-        if (b != 0 and (term.op == .trap or func.isColdBlock(b, callees))) {
+        if (b != 0 and (term.op == .trap or (sink_returns and term.op == .ret) or func.isColdBlock(b, callees))) {
             cold.set(b);
             seeded = true;
         }
@@ -101,7 +101,7 @@ fn coldBlocks(scratch: Allocator, func: *const Function, callees: ssa.CalleeFact
     return cold;
 }
 
-fn computeHotColdBlockOrder(scratch: Allocator, func: *const Function, callees: ssa.CalleeFacts, dom_opt: ?DomInfo) !BlockOrder {
+fn computeHotColdBlockOrder(scratch: Allocator, func: *const Function, callees: ssa.CalleeFacts, dom_opt: ?DomInfo, sink_returns: bool) !BlockOrder {
     const n = func.blocks.items.len;
     if (n < 2) return .{};
     const order = try scratch.alloc(BlockId, n);
@@ -112,7 +112,7 @@ fn computeHotColdBlockOrder(scratch: Allocator, func: *const Function, callees: 
         const len = try computeRpo(scratch, func, ids, nums);
         break :blk ids[0..len];
     };
-    const cold = try coldBlocks(scratch, func, callees, rpo, order);
+    const cold = try coldBlocks(scratch, func, callees, rpo, order, sink_returns);
     var cursor: usize = 0;
     for ([_]bool{ false, true }) |tail| {
         for (rpo) |b| {
@@ -135,10 +135,16 @@ fn computeHotColdBlockOrder(scratch: Allocator, func: *const Function, callees: 
 }
 
 pub fn orderHotColdBlocks(allocator: Allocator, func: *Function, callees: ssa.CalleeFacts) !bool {
+    return orderBlocks(allocator, func, callees, false);
+}
+
+/// In a state cycle a return executes at most once per activation.
+/// Keep paths that can take another transition together in RPO.
+pub fn orderBlocks(allocator: Allocator, func: *Function, callees: ssa.CalleeFacts, sink_returns: bool) !bool {
     var slab = try l1.L1ScratchSlab.init(allocator);
     defer slab.deinit(allocator);
     const scratch = slab.allocator();
-    const layout = try computeHotColdBlockOrder(scratch, func, callees, null);
+    const layout = try computeHotColdBlockOrder(scratch, func, callees, null, sink_returns);
     if (layout.order.len == 0) return false;
     const canonical = try scratch.alloc(ValueId, func.insts.len);
     const live = try l1.DenseBitset.init(scratch, func.insts.len);
@@ -195,10 +201,13 @@ pub fn compactAndDce(
     // Keep potential traps observable even when their results are dead.
     for (0..orig_n) |i| {
         const op = ops[i];
-        // A paired call writes a hidden result slot. An unwind terminator
-        // needs its preceding call even when its normal result is unused.
-        if (op == .call and auxs[i] < callees.len and callees[auxs[i]].removable and
-            !func.insts.items(.ty)[i].isPair() and !func.unwinds(i)) continue;
+        // Only dominator-scoped GVN redirects a call. Keep the original
+        // trap or loop live even when all uses of its result disappear.
+        if (op == .call) switch (ssa.Attributes.callOrder(callees, func, i)) {
+            .free => continue,
+            .repeat_only => if (canonical[i] != i) continue,
+            .barrier => {},
+        };
         const store_width: u32 = if (op.isStore()) op.accessWidth() else 0;
         if (store_width != 0 and has_stack_alloc and local.get(lhss[i]) and @as(u64, auxs[i]) + store_width <= lhss[lhss[i]]) {
             links[i] = links[lhss[i]];
@@ -263,7 +272,7 @@ pub fn compactAndDce(
         }
     }
 
-    const layout: BlockOrder = if (hot_cold_layout) try computeHotColdBlockOrder(scratch, func, callees, dom_opt) else .{};
+    const layout: BlockOrder = if (hot_cold_layout) try computeHotColdBlockOrder(scratch, func, callees, dom_opt, false) else .{};
     if (layout.order.len != 0) stats.blocks_reordered += 1;
     return emitCompact(allocator, scratch, func, hoisted_consts, canonical, live, layout, trace);
 }
