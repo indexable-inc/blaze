@@ -2768,8 +2768,9 @@ test "rust.check a confined program changes a file by its path only where it may
         \\        unlink(a.link);
         \\        if link(a.outside, a.link) == 0 && chmod(a.link, 511) == 0 { return 12; }
         \\        unlink(a.link);
-        \\        if chmod(a.own, 2541) == 0 { return 13; }
         \\        close(creat(a.set, 2541));
+        \\        close(creat(a.set, 448));
+        \\        chmod(a.set, 2541);
         \\        let mut id = 0usize;
         \\        if pthread_create(&mut id, null, swap, args) != 0 { return 14; }
         \\        let mut changed = 0;
@@ -2796,8 +2797,8 @@ test "rust.check a confined program changes a file by its path only where it may
         try t.expectEqual(before.permissions.toMode(), after.permissions.toMode());
         try t.expectEqual(before.mtime, after.mtime);
         try t.expectEqual(0o700, (try tmp.dir.statFile(t.io, "app/own", .{})).permissions.toMode() & 0o7777);
-        // Refused, or made without the right.
-        if (tmp.dir.statFile(t.io, "app/set", .{})) |made| try t.expectEqual(0, made.permissions.toMode() & 0o6000) else |err| try t.expectEqual(error.FileNotFound, err);
+        // Linux refuses the right to run as another user, and macOS leaves it out.
+        try t.expectEqual(0, (try tmp.dir.statFile(t.io, "app/set", .{})).permissions.toMode() & 0o6000);
         for (inside) |path| Io.Dir.cwd().deleteFile(t.io, path) catch |err| if (err != error.FileNotFound) return err;
     }
 }
