@@ -15,15 +15,19 @@ const prelude = @import("../programs.zig").items ++
     \\
 ;
 
-/// The codes, in the order of the reports.
-fn expectCodes(a: std.mem.Allocator, more: S, source: S, want: []const u16) !void {
-    const t = std.testing;
-    errdefer std.debug.print("{s}\n", .{source});
+fn report(a: std.mem.Allocator, more: S, source: S) !check.Report {
     text = try std.mem.concat(a, u8, &.{ prelude, more, source });
     var s: Session = try .init(a, &.{});
     const c = try s.add(.{ .symbols = s.symbols, .id = @fromBackingInt(0), .name = "small", .file = "small.rs", .read = read, .edition = .rust2024 });
     var db = try s.queries(1);
-    const found = try check.program(a, t.allocator, &db, &.{.{ .crate = c }}, .{}, null, .flow, null);
+    return check.program(a, std.testing.allocator, &db, &.{.{ .crate = c }}, .{}, null, .flow, null);
+}
+
+/// The codes, in the order of the reports.
+fn expectCodes(a: std.mem.Allocator, more: S, source: S, want: []const u16) !void {
+    const t = std.testing;
+    errdefer std.debug.print("{s}\n", .{source});
+    const found = try report(a, more, source);
     errdefer for (found.faults) |f| std.debug.print("{t} {s}\n", .{ f.cause, f.reason });
     var codes: std.ArrayList(u16) = .empty;
     // `cut` repeats that a body was refused.
