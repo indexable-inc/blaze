@@ -858,14 +858,15 @@ pub const fn field_witness<T>(_: &T) -> core::marker::PhantomData<fn(T) -> T> {
 /// ```
 #[macro_export]
 macro_rules! impl_pod {
-    ($ty:path { $($field:ident : $fty:ty),* $(,)? }) => {
+    // A path fragment would try to parse Block(bytes: T) as a parenthesized type path.
+    ($ty:ident ( $($bind:ident : $fty:ty),* $(,)? )) => {
         const _: () = {
             const fn assert_pod<T: $crate::pod::Pod>() {}
             const fn assert_copy<T: ::core::marker::Copy + 'static>() {}
             fn assert_fields(v: $ty) {
-                let $ty { $($field),* } = v;
+                let $ty($($bind),*) = v;
                 $(
-                    let witness = $crate::pod::field_witness(&$field);
+                    let witness = $crate::pod::field_witness(&$bind);
                     let _: ::core::marker::PhantomData<fn($fty) -> $fty> = witness;
                 )*
             }
@@ -887,14 +888,14 @@ macro_rules! impl_pod {
         // SAFETY: the Copy + 'static struct consists entirely of Pod fields with no gaps.
         unsafe impl $crate::pod::Pod for $ty {}
     };
-    ($ty:ident ( $($bind:ident : $fty:ty),* $(,)? )) => {
+    ($ty:path { $($field:ident : $fty:ty),* $(,)? }) => {
         const _: () = {
             const fn assert_pod<T: $crate::pod::Pod>() {}
             const fn assert_copy<T: ::core::marker::Copy + 'static>() {}
             fn assert_fields(v: $ty) {
-                let $ty($($bind),*) = v;
+                let $ty { $($field),* } = v;
                 $(
-                    let witness = $crate::pod::field_witness(&$bind);
+                    let witness = $crate::pod::field_witness(&$field);
                     let _: ::core::marker::PhantomData<fn($fty) -> $fty> = witness;
                 )*
             }
@@ -942,6 +943,11 @@ mod tests {
     struct AlignedBlock([u8; 16]);
     impl_pod!(AlignedBlock(bytes: [u8; 16]));
 
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    struct Pair(u16, u16);
+    impl_pod!(Pair(left: u16, right: u16));
+
     #[test]
     fn exact_field_types() {
         const BYTE: &'static u8 = &1;
@@ -951,6 +957,8 @@ mod tests {
         };
         assert_eq!(zeroed::<Header>().magic, 0);
         assert_eq!(zeroed::<AlignedBlock>().0, [0; 16]);
+        let Pair(left, right) = zeroed::<Pair>();
+        assert_eq!((left, right), (0, 0));
     }
 
     #[repr(u8)]
