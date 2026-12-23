@@ -414,7 +414,7 @@ pub fn inlineActive(allocator: Allocator, module: *Module, max_insts: usize, mod
         if (insts.len > 8192) continue;
         var stable = true;
         var added: usize = 0;
-        var available = @min(budget, call_graph.growth_limit);
+        var available: usize = @min(budget, call_graph.growth_limit);
         if (work) |w| available = @min(available, w.remaining[id]);
         const initial = available;
         var selected: std.ArrayList(u16) = .empty;
@@ -683,7 +683,7 @@ pub const Decision = struct {
 /// just another scalar argument. Only count a check when its outcome is known.
 fn estimate(c: Call, d: *Decision) void {
     const f = c.callee;
-    if (f.insts.len > max_graph_insts or f.ret_type.isPair()) return;
+    if (f.insts.len > max_graph_insts or f.ret_type.isPair() or f.blocks.items.len == 0 or f.blocks.items.len > 64) return;
     const args = c.caller.callArgsOf(c.site);
     var known: [max_graph_insts]?u64 = undefined;
     @memset(known[0..f.insts.len], null);
@@ -744,6 +744,7 @@ pub fn why_inlined(c: Call) Decision {
         .callee_samples = f.profile_count,
     };
     estimate(c, &d);
+    if (d.callee_samples > 0 and d.callee_samples >= d.caller_samples) d.limit +|= c.limit / 2;
     if (c.uses == 1) d.limit +|= c.limit / 2;
     if (d.direct != 0 or d.checks != 0 or d.folded != 0) d.limit +|= c.limit / 2;
     if (f.attrs.inlining == .hint) d.limit *|= 2;
@@ -1236,5 +1237,38 @@ test "inliner charges only the reachable arm of a known length check" {
     try std.testing.expectEqual(1, try inlineActive(a, &m, 155, null, false, null, &work));
     try std.testing.expectEqual(0, work.program_remaining.?);
     try std.testing.expectEqual(1, std.mem.countScalar(ssa.Op, m.functions.items[1].insts.items(.op), .call));
+    try @import("validate.zig").validateModule(a, &m);
+}
+
+test "inliner resolves a known callback but keeps an unknown callback behind the wrapper" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var m: Module = .{};
+    var leaf = try ssa.SsaBuilder.init(a, "value", &.{}, .u64);
+    defer leaf.deinit();
+    leaf.switchToBlock(try leaf.createBlock());
+    try leaf.ret(try leaf.constU64(37));
+    const value = try m.addFunction(a, try leaf.finish());
+    var wrapper = try ssa.SsaBuilder.init(a, "apply", &.{.ptr}, .u64);
+    defer wrapper.deinit();
+    wrapper.switchToBlock(try wrapper.createBlock());
+    try wrapper.ret(try wrapper.callIndirect(try wrapper.param(0), .u64, &.{}));
+    const apply = try m.addFunction(a, try wrapper.finish());
+    var b = try ssa.SsaBuilder.init(a, "caller", &.{.ptr}, .u64);
+    defer b.deinit();
+    b.switchToBlock(try b.createBlock());
+    const x = try b.call(apply, .u64, &.{try b.param(0)});
+    const y = try b.call(apply, .u64, &.{try b.fnPtr(value)});
+    try b.ret(try b.add(x, y));
+    const id = try m.addFunction(a, try b.finish());
+    const site = std.mem.findLastScalar(ssa.Op, m.functions.items[id].insts.items(.op), .call).?;
+    const why = why_inlined(.{ .caller = &m.functions.items[id], .site = site, .callee = &m.functions.items[apply], .uses = 2, .limit = 32, .available = 64, .room = 64, .raw = 4 });
+    try std.testing.expectEqual(1, why.direct);
+    try std.testing.expect(why.reason == .accept);
+    try std.testing.expectEqual(1, try inlineSmallFunctions(a, &m, 32));
+    try std.testing.expectEqual(1, try @import("devirt.zig").promote(a, &m, id, false));
+    const caller = &m.functions.items[id];
+    try std.testing.expectEqual(2, std.mem.countScalar(ssa.Op, caller.insts.items(.op), .call));
     try @import("validate.zig").validateModule(a, &m);
 }
