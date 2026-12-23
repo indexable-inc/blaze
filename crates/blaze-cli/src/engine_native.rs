@@ -891,16 +891,12 @@ struct PreparedCrates<'r, 's> {
     crates: blaze_run::guarded::GuardedVec<'s, CrateIn<'s>>,
 }
 
-/// Gathers the program's link-closure crates in link order, runs any deferred C tasks on macOS,
-/// and reads each crate's link table into `scratch`. Shared by [`image_for`] (`run`/`test`) and
-/// [`export_native_for`] (`export`).
-fn prepare_crates<'r: 's, 'm: 's, 's>(
+fn platform_sdk<'r, 'c>(
     cx: &Cx,
-    standing: &mut Standing<'r, 'm>,
-    closure: &[CrateAt],
-    watch: &dyn blaze_screen::Watch,
-    scratch: &'s Frame,
-) -> Result<PreparedCrates<'r, 's>, NativeError<'r>> {
+    standing: &mut Standing<'r, '_>,
+    closure: &'c [CrateAt],
+    scratch: &Frame,
+) -> Result<(&'c CrateAt, Platform, Option<blaze_apple_sdk::Sdk<'r>>), NativeError<'r>> {
     let target = standing.target;
     let platform = match native_image::platform_for(target) {
         Some(platform) => platform,
@@ -911,11 +907,6 @@ fn prepare_crates<'r: 's, 'm: 's, 's>(
     // here (at most once per command via `Standing::resolve_sdk`, reusing the open `~/.blaze` dir
     // or resolving `BLAZE_SYSROOT_AARCH64_APPLE_DARWIN` / `~/.blaze/sysroots/aarch64-apple-darwin`
     // when cross-compiling from Linux!) instead of eagerly during `Standing` construction.
-    let use_pinned_darwin = !target.is_host()
-        || standing
-            .place
-            .darwin_sysroot_env
-            .map_or(false, |v| !v.trim_end_matches('/').is_empty());
     // The returned SDK lives for the command. Only the C tasks borrow the digest cache.
     let sdk: Option<blaze_apple_sdk::Sdk<'r>> = match platform {
         Platform::MacosArm64 => Some(standing.resolve_sdk(cx).map_err(|why| NativeError::Sdk {
@@ -923,6 +914,26 @@ fn prepare_crates<'r: 's, 'm: 's, 's>(
         })?),
         Platform::LinuxArm64 | Platform::LinuxX86_64 => None,
     };
+    Ok((first, platform, sdk))
+}
+
+/// Gathers the program's link-closure crates in link order, runs any deferred C tasks on macOS,
+/// and reads each crate's link table into `scratch`. Shared by [`image_for`] (`run`/`test`) and
+/// [`export_native_for`] (`export`).
+fn prepare_crates<'r: 's, 'm: 's, 's>(
+    cx: &Cx,
+    standing: &mut Standing<'r, 'm>,
+    closure: &[CrateAt],
+    watch: &dyn blaze_screen::Watch,
+    scratch: &'s Frame,
+) -> Result<PreparedCrates<'r, 's>, NativeError<'r>> {
+    let (first, platform, sdk) = platform_sdk(cx, standing, closure, scratch)?;
+    let target = standing.target;
+    let use_pinned_darwin = !target.is_host()
+        || standing
+            .place
+            .darwin_sysroot_env
+            .map_or(false, |v| !v.trim_end_matches('/').is_empty());
     let target_sdk = match sdk {
         Some(sdk) if use_pinned_darwin => crate::native_runner_c::TargetSdk::PinnedDarwin(sdk, &standing.native.sdk_tree),
         Some(sdk) => crate::native_runner_c::TargetSdk::Macos(sdk, &standing.native.sdk_tree),

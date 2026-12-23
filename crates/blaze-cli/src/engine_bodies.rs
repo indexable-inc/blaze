@@ -11369,6 +11369,13 @@ where
     // The setup's marks (D168 (2) (e)): what the stretch does before its first body begins.
     let set_began = clock.now();
     let g = shared.heap.alloc();
+    // These stack owners must outlive the records, body tables and closures that
+    // share their borrow through BodyFrame. Their heap-backed buffers need Drop.
+    let stretch_heads;
+    let import_cache;
+    let freeze_exhausted = core::cell::Cell::new(None);
+    let failures;
+    let seed_owner;
     // The stretch's frame as an allocator: what is placed in the frame (which runs no drop)
     // allocates its lists in the frame too, so they end with the stretch's reset. Before, the
     // impl table's notes, the evaluator's sink and the constants' lists were placed in the frame
@@ -11498,7 +11505,7 @@ where
     let open_owners = || crate::engine_heads::Owners::for_bodies(
         &shared.subject_digests, group.crates.scope(shared.by_need), shared.listings, g, &frozen_scope.first_by_prefix,
     );
-    let stretch_heads = shared.seeds.map(|table| crate::engine_seeds::StretchHeads::new(
+    stretch_heads = shared.seeds.map(|table| crate::engine_seeds::StretchHeads::new(
         table, shared.stage.heads_failed, opened.records, open_owners(), g,
     ));
     let set_heads = clock.now();
@@ -11607,21 +11614,17 @@ where
     let mut eval = EvalReads { placed: 0, ids: Covariant::new(CapVec::new(), fa) };
     // Held on the stretch's stack in `g` so it leaves 0 bytes in `frame` and drops cleanly with
     // the stretch; shares verified fn-text proofs across stretches via `shared.verified_texts`.
-    let import_cache = blaze_ladder::front2::tables::head::FrozenImportCache::with_shared_verified(g, shared.verified_texts);
-    let freeze_exhausted: core::cell::Cell<Option<(usize, usize)>> = core::cell::Cell::new(None);
+    import_cache = blaze_ladder::front2::tables::head::FrozenImportCache::with_shared_verified(g, shared.verified_texts);
     // The same preparation table serves bodies and their dependency constants. ScopedBy
     // calls Tables::macro_at (including the definition text read) before probing this table.
     let prepared = PreparedStretch::new(stretch_bump);
-    // Frame allocation gives the seeder the records' lifetime. The failure map owns
-    // heap allocations, so keep it on the stack where it drops when the stretch ends.
-    let failures;
     let seed = if let Some(table) = &stretch_heads {
         failures = core::cell::RefCell::new(blaze_hash::Map::new(blaze_hash::MapOpts {
             hasher: blaze_hash::FixedState,
             alloc: g,
             capacity: None,
         }));
-        Some(&*frame.alloc(LazyBodySeed {
+        seed_owner = LazyBodySeed {
             names: opened.records,
             heads: table,
             dep_flights: shared.dep_flights,
@@ -11642,7 +11645,8 @@ where
             lang_refused: core::cell::Cell::new(None),
             inner: core::cell::OnceCell::new(),
             failures: &failures,
-        }))
+        };
+        Some(&seed_owner)
     } else {
         None
     };
