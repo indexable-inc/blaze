@@ -411,11 +411,7 @@ fn Search(comptime S: type) type {
             var at = e;
             while (w.projects(at)) at = switch (w.h.exprs[@backingInt(at)]) {
                 .field => |x| x.value,
-                .index => {
-                    const ts = w.solver.ts;
-                    const tr = w.solver.q.lang(.copy) orelse return true;
-                    return try w.solver.selectImpl(tr, try ts.list(&.{.of(.ty, w.t.expr_ty[@backingInt(e)])})) == null;
-                },
+                .index => return try w.facts.classify(w.solver, w.t.expr_ty[@backingInt(e)], 0) != .copy,
                 else => unreachable,
             };
             return false;
