@@ -172,16 +172,17 @@ const Set = struct {
     }
 
     fn fieldBounds(s: *Set, q: anytype, d: Def, b: @FieldType(tree.Node, "where_bound"), field: tree.Tree.FieldBinder) Error!void {
-        if (q.kind(d) != .fn_ and q.kind(d) != .assoc_fn) return q.gap(d, "field bound outside a function");
+        if (q.kind(d) != .fn_ and q.kind(d) != .assoc_fn and q.kind(d) != .impl) return q.gap(d, "field bound outside a function or impl");
         const t = &q.source(d).tree;
         var cx: Context = .{ .named = true };
-        const container = if (field.path.unwrap()) |path| blk: {
-            const tr = try paths.traitRef(q, d, &cx, path, .unit);
-            if (q.lang(.blaze_field) != tr.def) return q.gap(d, "non-lifetime binder");
-            const args = q.types.items(tr.args);
-            if (args.len != 2 or args[1].sort != .ty) return q.gap(d, "non-lifetime binder");
-            break :blk args[1].term();
-        } else try lower.lower(q, d, &cx, field.container);
+        // Resolve the written domain before erasing the binder name. The
+        // predicate keeps only the container and the trait's free arguments.
+        if (field.path.unwrap()) |path| {
+            const r = try paths.resolved(q, d, path, "unresolved binder domain");
+            if (r.unresolved != 0 or r.res != .def or q.lang(.blaze_field) != r.res.def)
+                return q.gap(d, "non-finite binder domain");
+        }
+        const container = try lower.lower(q, d, &cx, field.container);
         var one: Set = .{};
         defer one.sizedness.deinit(q.a);
         defer one.preds.deinit(q.a);

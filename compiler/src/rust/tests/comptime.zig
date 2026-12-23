@@ -195,6 +195,8 @@ test "rust.ext_comptime each field implements Debug" {
     const start = "let mut out = Output(\"\", \"\", \"\"); ";
     const finish = " check(out)";
     for ([_]Case{
+        .{ 103, "fn score<T>(v: G<T>) -> i32 where for<K: Field<G<T>>> K::Type: Weigh { let mut n = 0; inline for f in fields_of(v) { n |= v.[f].weigh(); } n }", "score(G { x: true, y: 3 })" },
+        .{ 0, "fn check<T>() where each T: Weigh {} fn pass<T>() where for<K: Field<G<T>>> K::Type: Weigh { check::<G<T>>(); }", "pass::<bool>(); 0" },
         .{ 0, "fn check<T>() where for<K: Field<T>> K::Type: Weigh {}", "check::<U>(); 0" },
         .{ 0, "trait Mark {} impl Mark for bool {} impl<T: Mark> Mark for G<T> {} impl Mark for i32 {} fn check<T>() where for<K: Field<T>> K::Type: Mark {}", "check::<G<G<bool>>>(); 0" },
         .{ 1, print_fields, start ++ "forward((3i32, true, 7u8), &mut out);" ++ finish },
