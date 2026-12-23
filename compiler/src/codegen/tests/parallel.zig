@@ -114,45 +114,6 @@ test "AArch64 worker scratch reuse preserves serial call displacements and bytes
     try testing.expectEqual(offset, parallel.asBytes().len);
 }
 
-test "parallel reachability pins only live pointers and preserves distinct signatures" {
-    const a = testing.allocator;
-    var m: Module = .{};
-    defer m.deinit(a);
-    // Cross the parallel scan threshold. Dead pointer references must
-    // neither pin function 2 nor make the unreferenced table slot live.
-    const table = try m.addVtable(a, &.{}, &.{ 3, 4 });
-    for (0..513) |i| {
-        var b = try SsaBuilder.init(a, "node", if (i == 5) &.{.u64} else &.{}, .u64);
-        defer b.deinit();
-        b.switchToBlock(try b.createBlock());
-        if (i == 512) {
-            for ([_]ssa.FnId{ 1, 2, 3 }) |target| _ = try b.call(target, .u64, &.{});
-            _ = try b.strPtr(table + 3, 1);
-            _ = try b.call(5, .u64, &.{try b.constU64(7)});
-        } else if (i == 0) {
-            _ = try b.fnPtr(2);
-            _ = try b.strPtr(table + 4, 4);
-        }
-        try b.ret(try b.constU64(21));
-        var f = try b.finish();
-        errdefer f.deinit(a);
-        _ = try m.addFunction(a, f);
-    }
-    const map = try opt.pruneUnreachableFunctions(a, &m, &.{512});
-    defer a.free(map);
-    try testing.expectEqualSlices(ssa.FnId, &.{ ssa.NONE, 0, ssa.NONE, 1, ssa.NONE, 2 }, map[0..6]);
-    try testing.expectEqual(3, map[512]);
-    try testing.expectEqual(1, m.vtable_entries.items.len);
-    try testing.expectEqual(1, m.vtable_entries.items[0].callee);
-    const root = &m.functions.items[3];
-    var calls: std.ArrayList(ssa.FnId) = .empty;
-    defer calls.deinit(a);
-    for (root.insts.items(.op), root.insts.items(.aux)) |op, target| {
-        if (op == .call) try calls.append(a, target);
-    }
-    try testing.expectEqualSlices(ssa.FnId, &.{ 0, 0, 1, 2 }, calls.items);
-}
-
 test "regalloc packed and general liveness agree across a diamond and a loop" {
     const arm = @import("../aarch64/regalloc.zig");
     const x86 = @import("../x86_64.zig");

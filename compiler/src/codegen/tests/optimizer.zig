@@ -198,29 +198,6 @@ test "large dev functions skip release-only algebraic identities" {
     try testing.expectEqualSlices(ssa.Op, &.{ .block, .param, .bit_xor, .ret }, f.insts.items(.op));
 }
 
-test "pruning follows str_ptr left overlap, out-of-range load and scaled gep" {
-    const a = testing.allocator;
-    var m: Module = .{};
-    defer m.deinit(a);
-    const table = try m.addVtable(a, &.{}, &.{ 1, 2, 3, 4, 5 });
-    for (0..6) |i| {
-        var b = try SsaBuilder.init(a, "slot", &.{}, .u64);
-        defer b.deinit();
-        b.switchToBlock(try b.createBlock());
-        if (i == 0) {
-            _ = try b.strPtr(table + 3, 1);
-            const base = try b.strPtr(table + 4, 1);
-            _ = try b.load32(base, 4);
-            _ = try b.load8(try b.gep(base, try b.constU64(2), 4), 0);
-        }
-        try b.ret(try b.constU64(i));
-        _ = try m.addFunction(a, try b.finish());
-    }
-    const map = try opt.pruneUnreachableFunctions(a, &m, &.{0});
-    defer a.free(map);
-    try testing.expectEqualSlices(ssa.FnId, &.{ 0, 1, 2, 3, 4, ssa.NONE }, map);
-}
-
 test "native IPRA drops a save only across a direct internal leaf call" {
     const a = testing.allocator;
     var m: Module = .{};

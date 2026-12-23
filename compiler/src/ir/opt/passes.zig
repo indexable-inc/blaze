@@ -24,6 +24,8 @@ pub const Pass = enum {
     divisions,
     hoisting,
     // A module.
+    reach,
+    settled,
     evaluation,
     inlining,
     transfers,
@@ -37,6 +39,8 @@ pub const Pass = enum {
     reductions,
     byte_search,
     rotation,
+    renames,
+    register_wishes,
 };
 
 pub const Set = std.EnumSet(Pass);

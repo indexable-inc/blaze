@@ -2431,7 +2431,8 @@ pub fn fromDatabase(a: A, db: *DB, root: *const names.Crate, workers: ?*work.Wor
             try queue.seed(d);
         } else {
             if (sig.abi != .empty or sig.flags.is_unsafe or params.len != 1) return error.InvalidMain;
-            const hook = q.lang(.start) orelse return error.GapStartRuntime;
+            // A program that a test starts looks for the request of its harness first.
+            const hook = (if (out.test_child) q.lang(.blaze_test_start) else null) orelse q.lang(.start) orelse return error.GapStartRuntime;
             const ty = queue.ts;
             const result = params[0].term();
             const generics = try q.generics(hook);

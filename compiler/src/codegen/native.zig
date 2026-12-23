@@ -56,6 +56,8 @@ fn generate(a: A, target: executable.Target, input: *const ssa.Module, goal: Goa
         out = .init(a);
         try @import("explain_module.zig").write(scratch, &out.writer, log, input, target);
         source.traces = try scratch.alloc(explain.Trace, log.symbols.len);
+        // It shows every function that was asked for, also one that the program does without.
+        source.entries = null;
         for (source.traces.?, log.symbols, 0..) |*t, name, i| t.* = .{ .enabled = std.mem.find(u8, name, log.filter) != null, .original = if (i < input.functions.items.len) &input.functions.items[i] else null };
     }
     defer if (source.traces) |ts| {
@@ -274,20 +276,33 @@ pub fn inspect(a: A, temp: A, input: *const ssa.Module, selected: []const bool, 
 }
 
 const Session = @import("optimized.zig").Session;
+/// `a` is an arena.
 fn optimizeCached(a: A, temp: A, input: *const ssa.Module, goal: Goal, reuse: ?*Session) !ssa.Module {
     var view = switch (goal) {
-        .build => return prepare(a, temp, input),
-        .speed => try prepare(a, temp, input),
+        .build, .speed => try prepare(a, temp, input),
         // Substituting tiny marked leaves often removes a whole call sequence.
         .size => try opt.inlineSingle(a, input),
     };
+    if (goal == .build) {
+        try opt.reach(a, &view, .all);
+        return view;
+    }
+    try opt.reach(a, &view, .functions);
+    _ = try opt.settle(&view);
     try explain.Trace.capture(&view, "inline");
+    const constants = view.rodata.items.len;
     const kept = if (reuse) |s| s.kept() else null;
     if (goal == .speed) {
         _ = try opt.optimizeModuleWithOptions(a, &view, .{ .kept = kept, .borrowed = true });
     } else {
         try opt.compactModule(a, &view, kept);
     }
+    // The tables that the optimizer made.
+    const tables = std.mem.alignForward(usize, constants, 8);
+    if (view.entries != null and view.rodata.items.len > tables)
+        try view.pieces.append(a, .{ .at = @intCast(tables), .len = @intCast(view.rodata.items.len - tables), .alignment = 8, .global = false });
+    try opt.reach(a, &view, .all);
+    try @import("forward.zig").run(a, &view);
     return view;
 }
 test "rust.mono optimization goals keep the stored program intact" {
