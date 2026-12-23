@@ -2763,6 +2763,8 @@ test "rust.items implied bounds resolve associated types in the header" {
     cases.items("impl<I> Wrapper<I>{fn total()->I::Item{loop{}}}", null);
     cases.items("impl<I> Source<I> for Local<I>{}", null);
     cases.items("struct N<const K:usize>; trait Inspect{fn inspect(n:N<_>);} impl Inspect for u8{fn inspect(n:N<_>){}}", null);
+    cases.items("#![feature(adt_const_params,generic_const_parameter_types)] struct N<T,const K:T>(T); fn inspect(n:N<u8,_>){}", null);
+    cases.items("fn arrays(a:&[u8;_],b:&[u8;_]){}", null);
     cases.items("trait Child<I>:Source<I>{fn total()->I::Item;}", null);
     cases.items("fn f<I>(a:&Wrapper<I>,b:&Wrapper<I>)->I::Item{loop{}}", null);
     cases.items("fn f<I>(a:&Wrapper<I>,b:&Second<I>)->I::Item{loop{}}", "E0221");

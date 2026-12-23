@@ -69,6 +69,7 @@ pub fn generics(q: anytype, d: Def) E!G {
     count += elided;
     var holes = Uses(@TypeOf(q)).init(q, d);
     defer holes.anonymous.deinit(q.a);
+    defer holes.dependent.deinit(q.a);
     if ((fun or q.kind(d) == .impl) and try q.anonParams(d)) {
         try holes.header(.anonymous);
         count += holes.anonymous.items.len;
@@ -131,6 +132,21 @@ pub fn generics(q: anytype, d: Def) E!G {
     }
     @memcpy(params[len..][0..holes.anonymous.items.len], holes.anonymous.items);
     g.own = params[0 .. len + holes.anonymous.items.len];
+    // The type of a const slot can name an earlier placeholder. Number
+    // them all before instantiating that type in the receiving header.
+    for (holes.dependent.items) |dep| {
+        const p = &params[len + dep.index];
+        const saved = q.expansion;
+        defer q.expansion = saved;
+        q.expansion = .{ .owner = d, .depth = q.stack.items.len, .buffer = p.hole.?.buffer };
+        var ctx: Context = .{ .generics = &g, .input = fun, .regions = g.late_regions };
+        const paths = @import("paths.zig");
+        const target = try q.generics(dep.target);
+        const prefix = if (target.has_self) try q.types.list(&.{.of(.ty, if (fun) .err else try lowering.lower(q, d, &ctx, q.node(d).item_impl.self))}) else ty.Term.no_args;
+        const actual = try paths.args(q, d, &ctx, dep.target, dep.args, prefix);
+        p.const_ty = try paths.subst(q, d, p.const_ty.?, actual);
+        if (q.types.flags(p.const_ty.?).has_err) return q.fail(d, "E0770");
+    }
     return g;
 }
 
@@ -333,6 +349,7 @@ fn Uses(comptime Q: type) type {
         owner: Def,
         elided: u32 = 0,
         anonymous: std.ArrayList(G.Param) = .empty,
+        dependent: std.ArrayList(struct { index: usize, target: Def, args: tree.Index }) = .empty,
         search: ?*@import("paths.zig").Search = null,
         subject: ty.Term = .err,
         failure: ?E = null,
@@ -442,10 +459,10 @@ fn Uses(comptime Q: type) type {
 
         /// Read the declared slots only for a direct underscore. Asking for
         /// the full signature here would need the parameters being numbered.
-        fn arguments(self: *Self, path: tree.Index, args: tree.List) E!void {
+        fn arguments(self: *Self, path: tree.Index, args: tree.Index) E!void {
             const q = self.worker;
             var slot: usize = 0;
-            for (self.t.list(args)) |n| {
+            for (self.t.list(self.t.as(.angle_args, args).args)) |n| {
                 if (self.t.tag(n) == .lifetime) continue;
                 defer slot += 1;
                 if (self.t.tag(n) != .ty_infer) {
@@ -461,7 +478,7 @@ fn Uses(comptime Q: type) type {
                         if (index == slot) {
                             if (k == .param_const) {
                                 const declared = try q.typeOf(child);
-                                if (q.types.flags(declared).has_param) return q.gap(self.owner, "anonymous const with a dependent parameter type");
+                                if (q.types.flags(declared).has_param) try self.dependent.append(q.a, .{ .index = self.anonymous.items.len, .target = r.res.def, .args = args });
                                 expected = declared;
                             }
                             break;
@@ -542,7 +559,7 @@ fn Uses(comptime Q: type) type {
                             const a = self.t.as(.segment, seg).args;
                             if (a == .none) continue;
                             if (self.t.tag(a) == .angle_args) {
-                                self.arguments(n, self.t.as(.angle_args, a).args) catch |err| {
+                                self.arguments(n, a) catch |err| {
                                     self.failure = err;
                                 };
                             } else self.walk(a, pos);
