@@ -1028,6 +1028,8 @@ pub fn prove(gpa: A, ts: ty.Types, q: anytype, b: *const g.Body, strict: anytype
             break :blk known == x.assert.expected;
         };
         if (holds == true) {
+            const root = @import("root");
+            if (@hasDecl(root, "keep_bounds") and root.keep_bounds and x.assert.message == .bounds) continue;
             out[i].terminator = .{ .goto = x.assert.target };
             uncheck(out, statements, i, x.assert);
             continue;

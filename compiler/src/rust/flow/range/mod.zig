@@ -12,6 +12,16 @@ const effects = @import("../../items/effects.zig");
 
 const row = @import("../../effect.zig");
 const range = @import("prove.zig");
+const root = @import("root");
+
+fn subscripts(b: *const g.Body) u64 {
+    var count: u64 = 0;
+    for (b.blocks) |block| {
+        const term = block.terminator;
+        if (term == .assert and term.assert.message == .bounds and term.assert.message.bounds.site == .subscript) count += 1;
+    }
+    return count;
+}
 
 /// Whether the flow graph of `owner` is proved. Constants run at compile time,
 /// where a failed check is an error already.
@@ -23,7 +33,13 @@ pub fn proves(q: anytype, owner: ids.Def, edition: ids.Edition) bool {
 /// The graph without the checks that cannot fail, or the first that may.
 pub fn guard(a: std.mem.Allocator, ts: ty.Types, q: anytype, owner: ids.Def, edition: ids.Edition, b: *const g.Body) !range.Result {
     if (comptime !written.known(@TypeOf(q))) return .{ .body = b.* };
-    if (!proves(q, owner, edition)) return .{ .body = b.* };
+    if (!proves(q, owner, edition)) {
+        if (@hasDecl(root, "countBounds") and root.count_bounds) {
+            const n = subscripts(b);
+            root.countBounds(n, n);
+        }
+        return .{ .body = b.* };
+    }
     const Source = struct {
         q: @TypeOf(q),
         owner: ids.Def,
@@ -32,5 +48,7 @@ pub fn guard(a: std.mem.Allocator, ts: ty.Types, q: anytype, owner: ids.Def, edi
         }
     };
     const contract = try effects.contract(q, owner, false);
-    return range.prove(a, ts, q, b, Source{ .q = q, .owner = owner }, (contract.allowed | contract.trusted) & row.bit(.panic) != 0);
+    const result = try range.prove(a, ts, q, b, Source{ .q = q, .owner = owner }, (contract.allowed | contract.trusted) & row.bit(.panic) != 0);
+    if (@hasDecl(root, "countBounds") and root.count_bounds and result == .body) root.countBounds(subscripts(b), subscripts(&result.body));
+    return result;
 }

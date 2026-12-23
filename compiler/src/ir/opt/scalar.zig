@@ -287,7 +287,8 @@ pub fn Scalar(comptime release: bool) type {
                     }
                 }
             }
-            if (cur_op == .cmp_ult and a < orig_n and tys[a] == .u64 and is_const.get(b) and known.below(a, const_val[b]))
+            const root = @import("root");
+            if (!(@hasDecl(root, "keep_bounds") and root.keep_bounds) and cur_op == .cmp_ult and a < orig_n and tys[a] == .u64 and is_const.get(b) and known.below(a, const_val[b]))
                 return self.constant(i, ty, 1);
             if (cur_op == .bit_and and ty == .u64 and is_const.get(b) and known.fitsMask(a, const_val[b])) {
                 self.alias(i, a);

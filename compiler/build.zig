@@ -23,6 +23,7 @@ fn buildBlaze(b: *std.Build) void {
     digests.addDirectoryArg(b.path("src"));
     const digest_file = digests.addOutputFileArg("sources.zig");
     digests.addArg(b.option([]const u8, "version", "The release's version, which blaze --version prints") orelse "0.0.0-dev");
+    if (b.option(bool, "keep-bounds", "Keep proved subscript assertions for differential runs") orelse false) digests.addArg("--keep-bounds");
     digests.has_side_effects = true;
     const sources: std.Build.Module.Import = .{ .name = "sources", .module = b.createModule(.{ .root_source_file = digest_file }) };
 
