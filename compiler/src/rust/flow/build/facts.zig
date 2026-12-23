@@ -35,6 +35,9 @@ pub const Facts = struct {
     pub const Linear = linear.Facts;
     cache: ?*types.solve.Cache = null,
     destructors: Destructors = .empty,
+    /// Subset of .drop whose only observable work is freeing storage.
+    frees_only: Destructors = .empty,
+    classify_frees: bool = false,
     deref: [2]?ids.Def = .{ null, null },
     projected: IdMap(ids.Def, ty.Mutability) = .empty,
     /// The body is this coroutine. It runs on the tuple of what the coroutine captured, so its parts
@@ -331,6 +334,74 @@ pub const Facts = struct {
         return mode;
     }
 
+    fn quiet(f: *Facts, solver: anytype, v: ty.Ty, depth: usize) anyerror!bool {
+        const mode = try f.classify(solver, v, depth + 1) orelse return false;
+        return mode != .drop or f.frees_only.contains(v);
+    }
+
+    /// Number of owned type arguments before the allocator. Zero for
+    /// strings, which have neither type arguments nor an allocator argument.
+    fn ownedArgs(q: anytype, def: ids.Def, global: ids.Def) ?usize {
+        const name = q.text(q.name(def));
+        if (def.crate == global.crate) {
+            if (q.lang(.String) == def or std.mem.eql(u8, name, "CString")) return 0;
+            if (q.lang(.owned_box) == def) return 1;
+            for ([_][]const u8{ "Vec", "VecDeque", "BTreeSet", "BinaryHeap", "LinkedList" }) |item| {
+                if (std.mem.eql(u8, name, item)) return 1;
+            }
+            if (std.mem.eql(u8, name, "BTreeMap")) return 2;
+        }
+        // Hash tables own their hash builder too.
+        if (q.lang(.termination)) |std_item| {
+            if (def.crate == std_item.crate) {
+                if (std.mem.eql(u8, name, "HashMap")) return 3;
+                if (std.mem.eql(u8, name, "HashSet")) return 2;
+            }
+        }
+        return null;
+    }
+
+    /// A toolchain container owns its elements even where its fields are raw pointers.
+    fn freesOnly(f: *Facts, solver: anytype, v: ty.Ty, depth: usize) anyerror!bool {
+        const ts = solver.ts;
+        if (ts.flags(v).has_param or ts.flags(v).has_alias) return false;
+        const k = ts.get(v);
+        if (k == .array) return f.quiet(solver, k.array.elem, depth);
+        if (k == .slice) return f.quiet(solver, k.slice.elem, depth);
+        if (k == .adt) {
+            const q = solver.q;
+            const def = k.adt.def;
+            if (q.lang(.global_alloc_ty)) |global| {
+                if (ownedArgs(q, def, global)) |n| {
+                    const args = ts.items(k.adt.args);
+                    if (n == 0) return args.len == 0;
+                    if (args.len != n + 1 or args[n].sort != .ty) return false;
+                    const allocator = ts.get(args[n].term());
+                    if (allocator != .adt or allocator.adt.def != global) return false;
+                    for (args[0..n]) |arg| {
+                        if (arg.sort != .ty or !try f.quiet(solver, arg.term(), depth)) return false;
+                    }
+                    return true;
+                }
+            }
+            if (f.destructors.contains(v)) return false;
+            const info = try q.adt(def);
+            if (info.kind == .enum_) {
+                for (info.variants) |variant_info| {
+                    for (variant_info.fields) |field| {
+                        if (!try f.quiet(solver, try held(solver, field, k.adt.args), depth)) return false;
+                    }
+                }
+                return true;
+            }
+        }
+        const parts_list = f.parts(ts, v) orelse return false;
+        for (ts.items(parts_list)) |field| {
+            if (!try f.quiet(solver, field.term(), depth)) return false;
+        }
+        return true;
+    }
+
     pub fn classify(f: *Facts, solver: anytype, v: ty.Ty, depth: usize) anyerror!?Behavior {
         if (f.behavior.get(v)) |mode| return mode;
         if (depth >= 64) return null;
@@ -428,6 +499,11 @@ pub const Facts = struct {
             else => return null,
         };
         try f.behavior.put(solver.table.a, v, mode);
+        // A recursive owner seen again before this proof finishes stays scoped.
+        if (comptime @hasField(std.meta.Child(@TypeOf(solver.q)), "db")) {
+            if (f.classify_frees and mode == .drop and try f.freesOnly(solver, v, depth))
+                try f.frees_only.put(solver.table.a, v, {});
+        }
         return mode;
     }
 };
@@ -466,6 +542,13 @@ pub fn copyBounds(facts: *Facts, a: std.mem.Allocator, ts: ty.Types, q: anytype,
 
 pub fn collect(a: std.mem.Allocator, ts: ty.Types, q: anytype, cache: *types.solve.Cache, h: *const hir.Body, t: *const typed.Typed, output: ty.Ty, part: Part) !Facts {
     var facts: Facts = .{ .part = part, .cache = cache, .args = t.args, .missing_index = !q.db.indexed, .missing_copy = q.lang(.copy) == null, .missing_drop = q.lang(.drop) == null, .offset_of = q.lang(.offset_of) };
+    facts.classify_frees = h.edition == .blaze2027;
+    if (!facts.classify_frees) for (h.foreign) |token| {
+        if (token.edition == .blaze2027) {
+            facts.classify_frees = true;
+            break;
+        }
+    };
     // Source can only rely on upstream impls. Substitution can introduce a caller's
     // type, whose Copy and Drop impls are invisible from the generic definition.
     var table = switch (part) {

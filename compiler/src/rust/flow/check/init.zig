@@ -344,6 +344,11 @@ const Analysis = struct {
                 }
                 if (refused == .borrowed_content and self.ts.tag(parent) == .slice) refused = .indexed_move;
                 if (refused) |code| {
+                    const local = self.body.locals[@backingInt(p.local)];
+                    if (local.head == .ends and self.fault == null) {
+                        self.fault = .{ .code = .head_temporary, .origin = local.origin };
+                        return;
+                    }
                     self.moveFault(p, code, parent);
                     return;
                 }
