@@ -884,3 +884,108 @@ test "rust.ownership only omitted exits with known Try and unit output succeed" 
         try t.expectEqual(.missing_return_value, try check(ed, "fn f()->Exit<i32,()>{return;}" ++ old));
     }
 }
+
+pub const ending = base ++
+    \\impl<T:PointeeSized> Duplicable for *mut T {}
+    \\#[lang="end"] pub trait End: Sized {
+    \\    #[lang="end_error"] type Error = !;
+    \\    #[lang="end_fn"] fn end(self)->Result<(),Self::Error>;
+    \\    #[lang="abandon"] fn abandon(self);
+    \\}
+    \\pub enum Route<B,C> { #[lang="Break"] Stop(B), #[lang="Continue"] Go(C) }
+    \\#[lang="Try"] pub trait Try {
+    \\    type Output;
+    \\    type Residual;
+    \\    #[lang="branch"] fn branch(self)->Route<Self::Residual,Self::Output>;
+    \\    #[lang="from_output"] fn from_output(x:Self::Output)->Self;
+    \\}
+    \\pub trait Recover<R> { #[lang="from_residual"] fn recover(r:R)->Self; }
+    \\impl<T,E> Try for Result<T,E> {
+    \\    type Output=T;
+    \\    type Residual=Result<!,E>;
+    \\    fn branch(self)->Route<Result<!,E>,T> {
+    \\        match self { Ok(x)=>Route::Go(x), Err(e)=>Route::Stop(Err(e)) }
+    \\    }
+    \\    fn from_output(x:T)->Self { Ok(x) }
+    \\}
+    \\impl<T,E> Recover<Result<!,E>> for Result<T,E> {
+    \\    fn recover(r:Result<!,E>)->Self { match r { Err(e)=>Err(e), Ok(x)=>x } }
+    \\}
+    \\pub fn record(p:*mut i32,d:i32) { unsafe { *p=*p*10+d; } }
+    \\
+;
+
+// Each digit identifies a call. Abandon adds five to distinguish it from end.
+pub const guard = imports ++
+    \\struct Guard(*mut i32,i32,bool);
+    \\impl End for Guard {
+    \\    type Error=i32;
+    \\    fn end(move self)->Result<(),i32> {
+    \\        record(self.0,self.1);
+    \\        if self.2 { Err(self.1) } else { Ok(()) }
+    \\    }
+    \\    fn abandon(move self) { record(self.0,sum(self.1,5)); }
+    \\}
+    \\
+;
+
+test "rust.ownership End runs once on each exit and the first error wins" {
+    const start = guard ++ "fn work(move p:*mut i32,move take:bool)->Result<(),i32>{";
+    const finish = "} fn f()->i32{let mut n=0; let p=&raw mut n; ";
+    const read = "match move work(p,true){Ok(())=>n,Err(e)=>{record(p,e);n}}}" ++ entry;
+    var rows: programs.Rows = .{};
+    inline for (.{
+        .{ "let a=Guard(p,1,false); let b=Guard(p,2,false); Ok(())", 21 },
+        .{ "let a=Guard(p,1,false); {let b=Guard(p,2,false);} record(p,3); return Ok(());", 231 },
+        .{ "let a=Guard(p,1,true); let b=Guard(p,2,true); return Ok(());", 262 },
+        .{ "let a=Guard(p,1,true); let b=Guard(p,2,true); Err(4)", 764 },
+        .{ "let a=Guard(p,1,true); let b=Guard(p,2,true); b.end()?; record(p,3); Ok(())", 262 },
+        .{ "let a=Guard(p,1,false); a.end()?; record(p,2); Ok(())", 12 },
+        .{ "let a=Guard(p,1,false); loop {let b=Guard(p,2,false); break;} record(p,3); Ok(())", 231 },
+        .{ "let mut go=true; loop {let a=Guard(p,1,false); if go {go=false;continue;} record(p,2);break;} Ok(())", 121 },
+        .{ "let mut a=Guard(p,1,false); a=Guard(p,2,false); record(p,3); Ok(())", 132 },
+        .{ "let mut a=Guard(p,1,true); a=Guard(p,2,false); record(p,3); Ok(())", 171 },
+    }) |case| rows.check(programs.expectAcross(ending, start ++ case[0] ++ finish ++ read, .{ .rust2024, .blaze2027 }, case[1]));
+    rows.check(programs.expectAcross(ending, start ++
+        "let a=Guard(p,1,false); if take {let b=a; b.end()?;} record(p,2); Ok(())" ++ finish ++
+        "let _x=work(p,false);" ++ read, .{ .rust2024, .blaze2027 }, 2112));
+    try rows.end();
+}
+
+test "rust.ownership a failed End abandons the value already made for return" {
+    try programs.expectAcross(ending, guard ++
+        \\fn make(move p:*mut i32)->Guard { record(p,3); Guard(p,2,false) }
+        \\fn work(move p:*mut i32)->Result<Guard,i32> {
+        \\    let a=Guard(p,1,true);
+        \\    return Ok(make(p));
+        \\}
+        \\fn f()->i32 {
+        \\    let mut n=0;
+        \\    match move work(&raw mut n) { Ok(g)=>{g.abandon();0}, Err(e)=>{record(&raw mut n,e);n} }
+        \\}
+    ++ entry, .{ .rust2024, .blaze2027 }, 3171);
+}
+
+test "rust.ownership End uses Try on a user return type" {
+    const library = ending ++
+        \\pub enum Exit { Done, Lost(i32) }
+        \\impl Try for Exit {
+        \\    type Output=();
+        \\    type Residual=Result<!,i32>;
+        \\    fn branch(self)->Route<Result<!,i32>,()> {
+        \\        match self { Exit::Done=>Route::Go(()), Exit::Lost(e)=>Route::Stop(Err(e)) }
+        \\    }
+        \\    fn from_output(_:())->Self { Exit::Done }
+        \\}
+        \\impl Recover<Result<!,i32>> for Exit {
+        \\    fn recover(r:Result<!,i32>)->Self { match r { Err(e)=>Exit::Lost(e), Ok(x)=>x } }
+        \\}
+    ;
+    try programs.expectAcross(library, guard ++
+        \\fn work(move p:*mut i32)->Exit { let a=Guard(p,1,true); Exit::Lost(4) }
+        \\fn f()->i32 {
+        \\    let mut n=0;
+        \\    match move work(&raw mut n) { Exit::Done=>0, Exit::Lost(e)=>{record(&raw mut n,e);n} }
+        \\}
+    ++ entry, .{ .rust2024, .blaze2027 }, 64);
+}
