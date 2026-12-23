@@ -431,7 +431,7 @@ fn reflect(a: A, ts: ty.Types, q: anytype, b: *const h.Body, t: *const Typed, sl
         const k = ts.get(v);
         if (k == .adt) {
             const def = k.adt.def;
-            if (q.parent(def) != q.parent(b.owner) or k.adt.args != .no_args or q.attrs(def).len != 0) return null;
+            if (q.parent(def) != q.parent(b.owner) or k.adt.args != @import("../types/ty.zig").Term.no_args or q.attrs(def).len != 0) return null;
             const info = try q.adt(def);
             if (info.kind != .struct_ or info.sealed or info.flags.unsafe_fields or info.variants[0].shape != .record) return null;
             const fields = info.variants[0].fields;
@@ -496,7 +496,7 @@ fn helpers(a: A, ts: ty.Types, q: anytype, b: *const h.Body, t: *const Typed, im
             if (receiver != .param or receiver.param.index != 0) continue;
             break :blk imp.provides(q, target) orelse continue;
         } else blk: {
-            if (ty_.fn_def.args != .no_args or target.crate != b.owner.crate or q.kind(target) != .fn_) continue;
+            if (ty_.fn_def.args != ty.Term.no_args or target.crate != b.owner.crate or q.kind(target) != .fn_) continue;
             break :blk target;
         };
         if (d == b.owner) continue;

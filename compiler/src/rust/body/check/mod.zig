@@ -319,7 +319,7 @@ pub fn Context(comptime Q: type) type {
             for (if (c.leaving == null) c.b.contracts else &.{}) |clause| {
                 const e = clause.condition;
                 if (clause.law) {
-                    if (c.output != .bool) return c.fault(e, .mismatched_types, c.output, .bool);
+                    if (c.output != @import("../../types/ty.zig").Term.bool) return c.fault(e, .mismatched_types, c.output, .bool);
                     continue;
                 }
                 if (!clause.ensures) {
