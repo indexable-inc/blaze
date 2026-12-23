@@ -189,7 +189,7 @@ pub const Machine = struct {
         const content = .{.{ .type = "text", .text = text }};
         const edits = @import("render.zig").Edits{ .items = did };
         if (sample) |value| {
-            try m.reply(id, .{ .content = content, .isError = failed, .structuredContent = .{ .did = edits, .sample = value } });
+            try m.reply(id, .{ .content = content, .isError = failed, .structuredContent = .{ .did = edits, .sample = @import("render.zig").JsonSample{ .data = value } } });
         } else {
             try m.reply(id, .{ .content = content, .isError = failed, .structuredContent = .{ .did = edits } });
         }

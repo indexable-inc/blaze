@@ -20,6 +20,16 @@ pub fn resultSample(result: engine.Result) ?e.Sample {
     return null;
 }
 
+// Keep the event encoding for byte arrays and variants without payloads.
+pub const JsonSample = struct {
+    data: e.Sample,
+    pub fn jsonStringify(self: JsonSample, writer: *std.json.Stringify) std.json.Stringify.Error!void {
+        try writer.beginWriteRaw();
+        e.write(writer.writer, self.data, false) catch return error.WriteFailed;
+        writer.endWriteRaw();
+    }
+};
+
 pub fn emit(result: engine.Result, json: bool, out: *Writer, err: *Writer) !u8 {
     if (!json) {
         try render(result, out, err, .terminal);
@@ -32,11 +42,11 @@ pub fn emit(result: engine.Result, json: bool, out: *Writer, err: *Writer) !u8 {
     try render(result, &output.writer, &diagnostics.writer, .json);
     try std.json.Stringify.value(.{
         .status = result.status,
-        .sample = resultSample(result),
+        .sample = if (resultSample(result)) |s| JsonSample{ .data = s } else null,
         .did = Edits{ .items = result.did },
         .output = try valid(&output),
         .diagnostics = try valid(&diagnostics),
-    }, .{}, out);
+    }, .{ .emit_null_optional_fields = false }, out);
     try out.writeByte('\n');
     return result.status;
 }
