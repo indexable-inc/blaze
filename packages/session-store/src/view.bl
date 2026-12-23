@@ -1,0 +1,88 @@
+//! Bind the compiler's written refs (including the declaration) to store
+//! identities at import. Ranges are relative to the lossless item, including
+//! its leading gap. A new syntax digest requires a fresh set of bindings.
+type Id = code_store::Id;
+type Digest = code_store::Digest;
+
+#[derive(Clone, Copy)]
+pub struct Binding<'a> {
+    pub start: usize,
+    pub spelling: &'a [u8],
+    pub target: Id,
+    pub shorthand: bool,
+}
+
+/// No scanning for words. A token can rewrite only its own spelling.
+/// The shorthand field and the value it was initialized from may diverge.
+pub fn print<'a>(text: &[u8], bindings: &[Binding<'_>],
+    move mut name: impl FnMut(Id) -> Result<&'a [u8],store::Error>,
+    move mut write: impl FnMut(&[u8]) -> Result<(),store::Error>) -> Result<(),store::Error>
+{
+    let mut cursor = 0;
+    for b in bindings {
+        let end = b.start.checked_add(b.spelling.len()).ok_or(store::Error::Corrupt)?;
+        if b.spelling.is_empty() || text.get(b.start..end) != Some(b.spelling) {
+            return Err(store::Error::Corrupt);
+        }
+        write(text.get(cursor..b.start).ok_or(store::Error::Corrupt)?)?;
+        let current = name(b.target)?;
+        write(current)?;
+        if b.shorthand && current != b.spelling {
+            write(b": ")?;
+            write(b.spelling)?;
+        }
+        cursor = end;
+    }
+    write(text.get(cursor..).ok_or(store::Error::Corrupt)?)
+}
+
+impl<'s> super::State<'s> {
+    /// Materialize only on request. Keep the view as the base for saves.
+    /// Callers provide labels interned by digest and compiler bindings
+    /// keyed by identity AND syntax, refusing incomplete resolution.
+    pub fn project<'a,'b>(self, cx: &runtime::Cx, db: &store::Store<'_>,
+        rows: &mut [code_store::Row], scratch: &mut [code_store::Row],
+        refs: impl Fn(Id,Digest) -> Result<&'b [Binding<'b>],store::Error>,
+        label: impl Fn(Digest) -> Result<&'b [u8],store::Error>)
+        -> Result<git_view::State<'a>,git_view_store::Error> using alloc: own::Alloc<'a>
+    {
+        let rows = rows.get_mut(..self.rows.len()).ok_or(git_view_store::Error::Scratch)?;
+        for (out,(id,value)) in rows.iter_mut().zip(self.rows.iter()) {
+            *out = code_store::Row { id, value: Some(value) };
+        }
+        let snapshot = code_store::Snapshot { head: self.root, read: self.root, rows, concurrent: 0 };
+        git_view_store::project(cx, db, &snapshot, mut scratch, |id, _, text, out| {
+            let Some(code_store::Value::Definition { syntax, .. }) = self.get(id) else {
+                return Err(store::Error::Corrupt);
+            };
+            let bindings = refs(id, syntax)?;
+            print(text, bindings, |target| {
+                let Some(code_store::Value::Definition { name, .. }) = self.get(target) else {
+                    return Err(store::Error::Corrupt);
+                };
+                label(name)
+            }, |bytes| {
+                with alloc = alloc { out.try_extend_from_slice(bytes) }.map_err(|_| store::Error::Scratch)
+            })
+        })
+    }
+}
+
+#[test]
+fn rename_only_bound_words() {
+    let input = b"f(); // f";
+    let binding = Binding { start: 0, spelling: b"f", target: 7, shorthand: false };
+    let mut result = [0u8; 14];
+    let mut n = 0;
+    print(input, &[binding], |id| {
+        assert_eq!(id, 7);
+        Ok(b"longer")
+    }, |bytes| {
+        result[n..n + bytes.len()].copy_from_slice(bytes);
+        n += bytes.len();
+        Ok(())
+    }).unwrap();
+    assert_eq!(&result, b"longer(); // f");
+    assert!(print(b"g()", &[binding], |_| Ok(b"x"), |_| Ok(())).is_err());
+    assert!(print(input, &[binding,binding], |_| Ok(b"x"), |_| Ok(())).is_err());
+}

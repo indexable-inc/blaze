@@ -137,3 +137,4 @@ impl<'b,'a> Definition<'b,'a> {
 
 #[cfg(test)]
 mod tests;
+pub mod view;
