@@ -6,28 +6,28 @@ const S = []const u8;
 
 /// The only documentation that a model gets. `zig build test-mcp` runs each line of the examples.
 pub const description =
-    \\Run one cell of Blaze, a Rust with checked arithmetic. Returns what it prints, or the compiler's errors. Use it instead of a shell or Python to compute, query files and ask about the project in the working directory.
+    \\Run one Blaze cell (Rust with checked arithmetic) to compute, query files or inspect the project. Returns output and diagnostics.
     \\
-    \\A cell is one expression, whose value is printed, or one declaration: fn, struct, enum, trait, impl, type, const, use, or `let` with a literal. Several statements go in a block: { let v = f(); v.len() }. Examples, one cell each:
+    \\An expression prints its value. A declaration (fn, struct, enum, trait, impl, type, const or literal let) stays for later cells. Group statements in { let v = f(); v.len() }. Examples, one cell each:
     \\
     \\
 ++ examples ++
     \\
     \\
-    \\Declarations stay for later calls; computed values do not. A failed cell changes nothing.
+    \\Leave out `use` and `?`. Blaze checks edits and reports them in `did:`. Enter `behavior` for settings. If asked, send `yes` for one choice or its letter as the next cell.
     \\
     \\Unlike Rust: + - * never wrap; a result that does not fit stops the cell with a panic, in every build. Methods take `self`, `mut self` or `move self`, never `&self`. A parameter only looks at its argument unless marked: fn f(mut a: A, move b: B), called f(mut a, move b).
     \\
     \\Project, one direct call each: project.check() has a row for each error, project.build(), project.test("name") runs tests whose name has that text, project.sig("module::item") shows a signature. Narrow rows with .where(.code == "E0507"), .sort(.line), .take(20). ls(dir) and walk(dir) have name, path, size, is_dir.
     \\
-    \\A cell reads the working directory, writes nothing, has no network or environment variables and starts no program. If one needs more, the result names the grant that the person can add; no cell can.
+    \\Cells read the working directory, write nothing, have no network or environment variables and start no program. Only the person starting Blaze can add grants.
 ;
 
 pub const examples =
     \\fn double(x: i32) -> Option<i32> { x.checked_mul(2) }
     \\double(21)
     \\walk("src").where(.name.ends_with(".rs")).sort(-.size).take(5)
-    \\std::fs::read_to_string("Cargo.toml")?.lines().filter(|l| l.contains("version")).count()
+    \\std::fs::read_to_string("Cargo.toml").lines().filter(|l| l.contains("version")).count()
 ;
 
 /// The description, and how this server was started.

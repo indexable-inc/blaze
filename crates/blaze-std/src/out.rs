@@ -62,9 +62,9 @@
 use alloc::string::String;
 use core::fmt;
 
-use blaze_text::Show;
+use blaze_text::{Show, Text};
 
-pub use crate::fmt::{print, println};
+pub use crate::fmt::println;
 use crate::{Stopped, cx::Cx, io::Io};
 
 /// The most bytes one `line` or `write` formats on the stack before appending them to the
@@ -596,6 +596,18 @@ pub struct Writer<'a> {
 }
 
 impl Writer<'_> {
+    /// Append without a line feed. As with `write_str`, `finish` retains the cause.
+    pub fn write<T: Text + Show>(&mut self, text: T) -> fmt::Result {
+        if self.failed.is_some() {
+            return Err(fmt::Error);
+        }
+        text.show(self);
+        match self.failed {
+            Some(_) => Err(fmt::Error),
+            None => Ok(()),
+        }
+    }
+
     /// The first write of this writer that failed, with why; none when every write was made.
     /// After a failure the writer writes nothing more.
     pub fn failed(&self) -> Option<&OutError> {
@@ -649,4 +661,67 @@ impl blaze_text::Put for Writer<'_> {
     fn put_str(&mut self, text: &str) {
         let _ = self.take(text.as_bytes());
     }
+}
+
+/// Write a line to the standard output capability in scope.
+pub fn print<T: Text + Show>(text: T) -> Result<(), OutError>
+using out: &Out, cx: &Cx {
+    line_on(out, cx, Stream::Out, text)
+}
+
+/// Write a line to the standard error capability in scope.
+pub fn eprint<T: Text + Show>(text: T) -> Result<(), OutError>
+using out: &Out, cx: &Cx {
+    line_on(out, cx, Stream::Err, text)
+}
+
+// The two grants have the same type. Never redirect to a different stream via Io.
+fn line_on(out: &Out, cx: &Cx, stream: Stream, text: impl Show) -> Result<(), OutError> {
+    if out.stream() != stream {
+        return Err(OutError { stream, why: OutWhy::Sink("supply the requested output stream") });
+    }
+    out.line(cx, text)
+}
+
+#[track_caller]
+pub fn panic<T: Text + Show>(text: T) -> ! {
+    core::panic!("{}", blaze_text::Shown(text))
+}
+
+#[track_caller]
+pub fn todo<T: Text + Show>(text: T) -> ! {
+    core::panic!("not yet implemented: {}", blaze_text::Shown(text))
+}
+
+#[track_caller]
+pub fn unreachable<T: Text + Show>(text: T) -> ! {
+    core::panic!("entered unreachable code: {}", blaze_text::Shown(text))
+}
+
+#[cfg(test)]
+#[test]
+fn typed_lines_respect_stream_grants_and_writer_boundaries() {
+    let io = Io::sim(41);
+    let Ok(cx) = io.cx(core::time::Duration::from_secs(1), crate::mem::TASK_FRAME) else {
+        panic!("simulation requires a context")
+    };
+    let (Some(stdout), Some(stderr)) = (io.out(), io.err()) else {
+        panic!("simulation requires both streams")
+    };
+    with cx = &cx {
+        with out = &stdout {
+            assert_eq!(print((|| "{{{}}} {:>4}", (&"λ", &7u32))), Ok(()));
+            assert!(eprint("wrong grant").is_err());
+        }
+        with out = &stderr {
+            assert_eq!(eprint("failure {}"), Ok(()));
+            assert!(print("wrong grant").is_err());
+        }
+    }
+    let mut writer = stdout.with(&cx);
+    assert_eq!(writer.write((|| "n={}", (&3u32,))), Ok(()));
+    assert_eq!(writer.write("!"), Ok(()));
+    assert_eq!(writer.finish(), Ok(()));
+    assert_eq!(io.script(|host| host.out.as_slice() == "{λ}    7\nn=3!".as_bytes()), Some(true));
+    assert_eq!(io.script(|host| host.err.as_slice() == b"failure {}\n"), Some(true));
 }

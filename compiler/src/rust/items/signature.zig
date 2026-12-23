@@ -16,6 +16,8 @@ const Error = query.Error;
 
 pub fn signature(q: anytype, d: Def) Error!query.Signature {
     if (q.kind(d) == .constructor) return constructor(q, d);
+    // A code argument has the source of the expression the caller wrote.
+    if (q.kind(d) == .closure and q.node(d) != .expr_closure) return (try q.callable(d)).signature;
     if (try error_set.hole(q, d) == null) return header(q, d, .none);
     var whole = try q.outline(d);
     // An async function gives a future, whose bounds have the errors: see `declared`.

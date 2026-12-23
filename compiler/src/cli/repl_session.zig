@@ -24,6 +24,13 @@ pub fn declaration(a: A, text: S) !?S {
     if (tags.len == 0) return null;
     if (tags.len >= 2 and tags[1] == .l_brace and oneOf(tags[0], &.{ .kw_async, .kw_const, .kw_unsafe })) return null;
     if (tags[0] == .kw_let) {
+        // A binding followed by another statement belongs to this run only.
+        var depth: usize = 0;
+        for (tags[0 .. tags.len - 1]) |tag| {
+            if (tag == .semi and depth == 0) return null;
+            if (oneOf(tag, &.{ .l_brace, .l_bracket, .l_paren })) depth += 1;
+            if (oneOf(tag, &.{ .r_brace, .r_bracket, .r_paren })) depth -|= 1;
+        }
         if (tags.len < 4 or tags[1] != .ident or tags[2] != .eq) return error.UnsupportedReplBinding;
         const semi = tags[tags.len - 1] == .semi;
         for (tags[3 .. tags.len - @intFromBool(semi)]) |tag| {
@@ -35,6 +42,7 @@ pub fn declaration(a: A, text: S) !?S {
     const maybe = tags[0] == .kw_use or tags[0] == .pound;
     if (!maybe and !oneOf(tags[0], &.{ .kw_fn, .kw_struct, .kw_enum, .kw_impl, .kw_trait, .kw_type, .kw_const, .kw_pub, .kw_async, .kw_unsafe })) return null;
     const item = try @import("../rust/syntax/parse.zig").parse(temp, &tokens, .item, 0);
+    if (item.node != .none and item.tree.faults().len == 0 and item.end < tags.len and item.remainder == null) return null;
     const whole = item.node != .none and item.tree.faults().len == 0 and item.end == tags.len and item.remainder == null;
     if (maybe and !whole) return null;
     if (item.node == .none or item.tree.faults().len != 0) return error.BrokenReplItem;
@@ -100,8 +108,10 @@ test "repl snapshots exclude effects and mixed cells" {
     try t.expect(try declaration(a, "twice(x)") == null);
     try t.expect(try declaration(a, "const { 1 }") == null);
     try t.expectError(error.CannotReplayLet, declaration(a, "let x = print!();"));
-    try t.expectError(error.CannotReplayLet, declaration(a, "let x = 1; run();"));
-    try t.expectError(error.ExpectedOneReplItem, declaration(a, "fn f() {} f();"));
+    try t.expect(try declaration(a, "let r = f(); r.is_err()") == null);
+    try t.expect(try declaration(a, "fn f() {} f();") == null);
+    try t.expectError(error.InvalidSession, restore(a, try append(a, "", "let x = 1; run();")));
+    try t.expectError(error.CannotReplayLet, declaration(a, "let r = { run(); 1 };"));
     for ([_]S{ "use std::fmt;", "#[derive(Clone)]\nstruct P { x: i32 }", "impl P { fn x(self) -> i32 { self.x } }" }) |kept| try t.expectEqualStrings(kept, (try declaration(a, kept)).?);
     for ([_]S{ "use std::fmt; f()", "#[allow(unused)] { 1 }", "#[derive(Clone)] struct P; f()" }) |ran| try t.expectEqual(null, try declaration(a, ran));
     try t.expectError(error.BrokenReplItem, declaration(a, "impl P { fn x(&self) -> i32 { self.x } }"));

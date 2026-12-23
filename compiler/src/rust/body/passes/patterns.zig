@@ -51,14 +51,14 @@ pub fn listed(ts: ty.Types, t: ty.Ty) bool {
     return domain(ts, t) != null;
 }
 
-fn width(p: ty.Prim) u8 {
+pub fn width(p: ty.Prim) u8 {
     return switch (p) {
         .u8, .i8 => 8,
         .u16, .i16 => 16,
         .u32, .i32 => 32,
         .u64, .i64, .usize, .isize => 64,
         .u128, .i128 => 128,
-        else => 0,
+        .bool, .char, .str, .never, .f16, .f32, .f64, .f128 => 0,
     };
 }
 

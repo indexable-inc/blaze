@@ -3,7 +3,7 @@ status: plan
 summary: "2040 Pure-Blaze Config (`blaze.rs`/`home.rs`/`system.rs`) and unified `blazeOS` declarative state engine: replaces TOML, Starlark, direnv, Home Manager, nix-darwin, and NixOS with one statically typed `#[blaze::pure]` graph, mandatory `BLZENV01` repo lockfiles, sub-ms built-in direnv, 0-ms-RTT outdated-Blaze warnings, and atomic `BLZGEN01` generations with O(1) rollback."
 date: 2026-12-04
 phase: partial
-built: [crates/blaze-env, crates/blaze-tool-env, crates/blaze-cli/src/env_cmd.rs]
+built: [crates/blaze-tool-env]
 ---
 
 # 2040 Pure-Blaze Config & Unified `blazeOS` Declarative State Engine
