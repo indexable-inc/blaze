@@ -1,8 +1,8 @@
-//! Declarative `bstd::cli` command specification for `bgit` — single source of truth for
+//! Declarative `blaze_cli` command specification for `bgit` — single source of truth for
 //! argument parsing, aliases, typo suggestions, `--version`, ANSI-styled `--help`, and
 //! `blaze-shell` Tab completions / zero-Tab live hints.
 
-use bstd::cli::{CommandSpec, FlagSpec, OptSpec, PositionalSpec, SubcommandSpec};
+use blaze_cli::{CommandSpec, FlagSpec, OptSpec, PositionalSpec, SubcommandSpec};
 
 const STATUS_SPEC: CommandSpec<'static> = CommandSpec {
     name: "status",

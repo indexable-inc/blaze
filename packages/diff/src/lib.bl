@@ -158,9 +158,9 @@ impl fmt::Display for DiffError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match *self {
             DiffError::BudgetExceeded { steps } => {
-                write!(f, "bstd::diff: edit search exceeded its step budget ({steps} steps)")
+                write!(f, "diff: edit search exceeded its step budget ({steps} steps)")
             }
-            DiffError::Alloc(err) => write!(f, "bstd::diff: allocation failed ({err})"),
+            DiffError::Alloc(err) => write!(f, "diff: allocation failed ({err})"),
         }
     }
 }
@@ -199,7 +199,7 @@ pub enum ParseWhy {
 
 impl fmt::Display for ParsePatchError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "bstd::diff: patch line {}: ", self.line)?;
+        write!(f, "diff: patch line {}: ", self.line)?;
         match self.why {
             ParseWhy::InputTooLarge { bytes, limit } => {
                 write!(f, "patch size {bytes} bytes exceeds limit {limit}")
@@ -255,22 +255,22 @@ impl fmt::Display for ApplyPatchError {
             ApplyPatchError::HunkMismatch { hunk, expected_line } => {
                 write!(
                     f,
-                    "bstd::diff: hunk #{} failed to apply at line {expected_line}",
+                    "diff: hunk #{} failed to apply at line {expected_line}",
                     hunk + 1
                 )
             }
             ApplyPatchError::InvalidHunkStart { hunk, start } => {
-                write!(f, "bstd::diff: hunk #{} has invalid start line {start}", hunk + 1)
+                write!(f, "diff: hunk #{} has invalid start line {start}", hunk + 1)
             }
             ApplyPatchError::Parse(err) => write!(f, "{err}"),
-            ApplyPatchError::Alloc(err) => write!(f, "bstd::diff: allocation failed ({err})"),
+            ApplyPatchError::Alloc(err) => write!(f, "diff: allocation failed ({err})"),
         }
     }
 }
 
 impl core::error::Error for ApplyPatchError {}
 
-/// Test-only planted bugs for verifying our property-test oracles (`bstd` skill).
+/// Test-only planted bugs for verifying our property-test oracles (simulation tests).
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(crate) enum DiffPlant {
     None,
@@ -452,7 +452,7 @@ pub(crate) fn create_patch_planted<A: Allocator + Copy>(
     let mut out = String::new_in(alloc);
     if patch::write_patch_hunks(old_name, new_name, built.as_slice(), &mut out, plant).is_err() {
         return Err(DiffError::Alloc(AllocFailure::CapacityOverflow {
-            what: "bstd::diff::create_patch",
+            what: "blaze_diff::create_patch",
             len: out.len(),
             additional: 1,
         }));
@@ -478,7 +478,7 @@ pub fn write_patch<A: Allocator + Copy, W: fmt::Write>(
 pub fn format_patch_ansi<A: Allocator>(patch_text: &str, alloc: A) -> Result<String<A>, AllocFailure> {
     let mut out = String::try_with_capacity_in(patch_text.len(), alloc)?;
     format_patch_ansi_into(patch_text, &mut out).map_err(|_| AllocFailure::CapacityOverflow {
-        what: "bstd::diff::format_patch_ansi",
+        what: "blaze_diff::format_patch_ansi",
         len: out.len(),
         additional: 1,
     })?;
@@ -499,7 +499,7 @@ pub fn format_patch_ansi_inline<A: Allocator + Copy>(
     let mut out = String::try_with_capacity_in(patch_text.len(), alloc)?;
     format_patch_ansi_inline_into(patch_text, alloc, &mut out).map_err(|_| {
         AllocFailure::CapacityOverflow {
-            what: "bstd::diff::format_patch_ansi_inline",
+            what: "blaze_diff::format_patch_ansi_inline",
             len: out.len(),
             additional: 1,
         }

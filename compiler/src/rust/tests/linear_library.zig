@@ -121,29 +121,67 @@ test "rust.ext_effects allocator alias scoped to construction leaves one teardow
 const carrier =
     \\struct Carry<T> { #[blaze::consumes] value: T, n: i32 }
     \\fn carry<T>(value: T) -> Carry<T> { Carry { value, n: 1 } }
+    \\impl<T> Carry<T> {
+    \\    unsafe fn take(slot: &mut Carry<T>) -> T { loop {} }
+    \\    unsafe fn copy(slot: &Carry<T>) -> T { loop {} }
+    \\    unsafe fn leave(slot: &mut Carry<T>) {}
+    \\    unsafe fn look(slot: &Carry<T>) -> i32 { slot.n }
+    \\    fn touch(slot: &mut Carry<T>) {}
+    \\}
     \\
 ;
 
-test "rust.ext_effects a field that consumes carries a linear value for its owner" {
-    const guard =
-        \\struct Guarded<T> { inner: Carry<T> }
-        \\impl<T> D for Guarded<T> { fn drop(&mut self) {} }
-        \\
-    ;
+test "rust.ext_effects a field that consumes is owed until unsafe code takes it out" {
     try linear.run(&.{
-        .{ null, carrier, "let c = carry(open()); c.n" },
-        .{ null, carrier ++ guard, "let _g = Guarded { inner: carry(open()) }; 0" },
-        .{ null, carrier ++ guard, "let mut g = Some(Guarded { inner: carry(open()) }); g = None; 0" },
-        .{ null, "enum Slot<T> { Empty, Full(#[blaze::consumes] T) }", "let mut s = Slot::Full(open()); s = Slot::Empty; 0" },
-        // Out of the field, it is owed again.
-        .{ "linear_drop", carrier, "let c = carry(open()); let _t = c.value; 0" },
+        .{ "linear_drop", carrier, "let c = carry(open()); c.n" },
+        .{ null, carrier, "let c = carry(1i32); c.n" },
+        .{ "linear_drop", "enum Slot<T> { Empty, Full(#[blaze::consumes] T) }", "let mut s = Slot::Full(open()); s = Slot::Empty; 0" },
+        .{ "linear_drop", carrier, "let mut c = carry(open()); c.value = open(); 0" },
+        .{ "linear_drop", "struct Two { #[blaze::consumes] a: Token, b: Token }", "let t = Two { a: open(), b: open() }; consume(t.a); 0" },
+        // Moved out, it is owed as before.
         .{ null, carrier, "let c = carry(open()); consume(c.value); 0" },
-        .{ "linear_drop", carrier, "let Carry { value, n } = carry(open()); n" },
-        .{ null, carrier, "let Carry { value, n } = carry(open()); consume(value); n" },
-        // A write there forgets what was in it.
-        .{ "linear_overwrite", carrier, "let mut c = carry(open()); c.value = open(); 0" },
-        // Only the marked field answers.
-        .{ "linear_drop", "struct Two { #[blaze::consumes] a: Token, b: Token }", "let _t = Two { a: open(), b: open() }; 0" },
-        .{ "linear_drop", "struct Plain<T> { value: T }", "let _p = Plain { value: open() }; 0" },
+        .{ "linear_drop", carrier, "let c = carry(open()); let _t = c.value; 0" },
+        // Taken through a borrow, by a call whose author vouches for it.
+        .{ null, carrier, "let mut c = carry(open()); let t = unsafe { Carry::take(&mut c) }; consume(t); 0" },
+        .{ null, carrier, "let c = carry(open()); let t = unsafe { Carry::copy(&c) }; consume(t); 0" },
+        .{ null, carrier, "let mut c = carry(open()); unsafe { Carry::leave(&mut c) }; 0" },
+        .{ "linear_drop", carrier, "let mut c = carry(open()); let _t = unsafe { Carry::take(&mut c) }; 0" },
+        .{ "linear_drop", carrier, "let c = carry(open()); unsafe { Carry::look(&c) }" },
+        .{ "linear_drop", carrier, "let mut c = carry(open()); Carry::touch(&mut c); 0" },
+        .{ "linear_drop", carrier ++ "fn some(b: bool) { let mut c = carry(open()); if b { unsafe { Carry::leave(&mut c) }; } }", "some(true); 0" },
+        // Only a field that says so. A borrow of a linear value alone lets nobody end it.
+        .{ "linear_drop", "unsafe fn leave<T>(slot: &mut T) {}", "let mut t = open(); unsafe { leave(&mut t) }; 0" },
+        .{ "linear_drop", "struct Plain<T> { value: T } unsafe fn leave<T>(slot: &mut T) {}", "let mut p = Plain { value: open() }; unsafe { leave(&mut p) }; 0" },
     }, false);
+}
+
+test "rust.ext_effects an owner takes over what a field carries, and its drop must end it" {
+    const guard = "struct Held { inner: Carry<Token> }\n";
+    const drops = "impl D for Held { fn drop(&mut self) { let t = unsafe { Carry::take(&mut self.inner) }; consume(t); } }";
+    try linear.run(&.{
+        .{ null, carrier ++ guard ++ drops, "let _h = Held { inner: carry(open()) }; 0" },
+        .{ null, carrier ++ guard ++ drops, "let mut h = Some(Held { inner: carry(open()) }); h = None; 0" },
+        // A second name for the borrow changes nothing.
+        .{ null, carrier ++ guard ++ "impl D for Held { fn drop(&mut self) { let slot = &mut self.inner; let t = unsafe { Carry::take(slot) }; consume(t); } }", "let _h = Held { inner: carry(open()) }; 0" },
+        .{ "linear_drop", carrier ++ guard ++ "impl D for Held { fn drop(&mut self) {} }", "0" },
+        .{ "linear_drop", carrier ++ guard ++ "impl D for Held { fn drop(&mut self) { let _t = unsafe { Carry::take(&mut self.inner) }; } }", "0" },
+        .{ "linear_drop", carrier ++ guard ++ "impl D for Held { fn drop(&mut self) { if self.inner.n == 0 { return; } let t = unsafe { Carry::take(&mut self.inner) }; consume(t); } }", "0" },
+        .{ "linear_drop", carrier ++ guard, "let _h = Held { inner: carry(open()) }; 0" },
+        // The marker of ownership beside the field speaks of the same value.
+        .{ null, carrier ++ "struct Known { inner: Carry<Token>, owns: Owns<Token> } impl D for Known { fn drop(&mut self) { let t = unsafe { Carry::take(&mut self.inner) }; consume(t); } }", "let _k = Known { inner: carry(open()), owns: Owns }; 0" },
+        .{ "linear_drop", carrier ++ "struct Known { inner: Carry<Token>, owns: Owns<Wrap> } impl D for Known { fn drop(&mut self) { let t = unsafe { Carry::take(&mut self.inner) }; consume(t); } }", "let _k = Known { inner: carry(open()), owns: Owns }; 0" },
+        // It takes over nothing else.
+        .{ "linear_drop", carrier ++ "struct Both { inner: Carry<Token>, t: Token } impl D for Both { fn drop(&mut self) { let t = unsafe { Carry::take(&mut self.inner) }; consume(t); } }", "let _b = Both { inner: carry(open()), t: open() }; 0" },
+    }, false);
+}
+
+test "rust.ext_effects a generic owner's drop is judged in each instance" {
+    const guard = "struct Guarded<T> { inner: Carry<T>, n: i32 } fn guard<T>(value: T) -> Guarded<T> { Guarded { inner: carry(value), n: 0 } }\n";
+    try linear.run(&.{
+        .{ "linear_drop", carrier ++ "fn forget<T>(x: T) { let _ = carry(x); }", "forget(open()); 0" },
+        .{ null, carrier ++ "fn forget<T>(x: T) { let _ = carry(x); }", "forget(1i32); 0" },
+        .{ null, carrier ++ guard ++ "impl<T> D for Guarded<T> { fn drop(&mut self) {} }", "let g = guard(1i32); g.n" },
+        .{ "linear_drop", carrier ++ guard ++ "impl<T> D for Guarded<T> { fn drop(&mut self) {} }", "let g = guard(open()); g.n" },
+        .{ null, carrier ++ guard ++ "impl<T> D for Guarded<T> { fn drop(&mut self) { unsafe { Carry::leave(&mut self.inner) } } }", "let g = guard(open()); g.n" },
+    }, true);
 }

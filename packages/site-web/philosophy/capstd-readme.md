@@ -16,7 +16,7 @@ A `Dir` stands for an open directory, and files are opened only beneath it, even
 contains `..` or a link that leads out. On new Linux kernels one system call does the whole check.
 The project says plainly that this is no sandbox: any code can still call `std::fs` or use `unsafe`.
 
-bstd has the same [`Dir`](/packages/runtime/std.md#capabilities) with the same system call, and adds
+The runtime has the same [`Dir`](/packages/runtime/std.md#capabilities) with the same system call, and adds
 the permission to its type, as in `Dir<ReadOnly>`.
 
 What cap-std cannot do is take the old door away. Blaze owns the compiler, so it can [refuse ambient

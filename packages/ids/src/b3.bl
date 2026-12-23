@@ -383,10 +383,8 @@ pub use blaze_blake3::{
 /// [`crate::ContentId::of_many_into`]'s way through what [`crate::many`]'s last blocks don't
 /// cover: every block of a one-chunk input before its last in [`crate::many::leading_lanes`],
 /// a lane each, and an input longer than a chunk through [`derive_key_with`].
-#[cfg(feature = "radix")]
 pub(crate) struct Many;
 
-#[cfg(feature = "radix")]
 impl crate::many::Leading for Many {
     fn leading_blocks(
         key: &[u32; 8],

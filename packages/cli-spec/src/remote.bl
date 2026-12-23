@@ -735,7 +735,7 @@ fn detect_blaze<'s>(
     active_text: &'s str,
 ) -> Option<(RemoteProvider, &'s str, usize)> using alloc: Alloc<'_> {
     use crate::blaze_app::{CompleteTarget, resolve_blaze_target};
-    use bstd::cli::ValueCompleter;
+    use blaze_cli::ValueCompleter;
 
     if !active_text.contains(':') {
         return None;

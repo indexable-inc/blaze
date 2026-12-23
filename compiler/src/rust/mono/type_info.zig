@@ -326,7 +326,11 @@ pub fn describe(queue: anytype, d: Def, value: ty.Term, path: []const u8) DescEr
     const tag = ts.get(row[0].term());
     if (tag != .ct_int) return q.fail(d, "invalid type description tag");
     const payload = row[1].term();
-    if (tag.ct_int.w0 == 2) return q.fail(d, try textOf(q, d, payload));
+    if (tag.ct_int.w0 == 2) {
+        const msg = try std.fmt.allocPrint(q.a, "E0080 {s}{s}", .{ path, try textOf(q, d, payload) });
+        defer q.a.free(msg);
+        return q.fail(d, msg);
+    }
     const inner = only(ts, payload) orelse return q.fail(d, "invalid type description payload");
     if (tag.ct_int.w0 == 0) {
         const key = ts.get(inner);
@@ -346,7 +350,7 @@ pub fn describe(queue: anytype, d: Def, value: ty.Term, path: []const u8) DescEr
         var lexed = try @import("../syntax/lexer.zig").lex(q.a, name);
         defer lexed.deinit(q.a);
         if (lexed.tokens.len != 2 or !lexed.tokens.items(.tag)[0].isIdentLike() or lexed.tokens.items(.len)[0] != name.len) {
-            const msg = try std.fmt.allocPrint(q.a, "{s}Record[{d}].name: invalid field `{s}`", .{ path, i, name });
+            const msg = try std.fmt.allocPrint(q.a, "E0080 {s}Record[{d}].name: invalid field `{s}`", .{ path, i, name });
             defer q.a.free(msg);
             return q.fail(d, msg);
         }

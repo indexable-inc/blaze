@@ -1,7 +1,7 @@
 //! Source positions and item-relative byte ranges for incremental caches.
 #![forbid(unsafe_code)]
 
-/// An absolute byte position in a source file. For filesystem I/O use `bstd::fs::FileOffset`.
+/// An absolute byte position in a source file. For filesystem I/O use `blaze_entry::fs::FileOffset`.
 ///
 /// Deliberately omits `Hash` so incremental cache keys cannot accidentally depend on
 /// an item's position in the file. Hash a [`RelSpan`] relative to the item instead.

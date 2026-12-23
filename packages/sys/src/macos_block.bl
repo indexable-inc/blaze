@@ -56,7 +56,7 @@ unsafe fn ask<T: Copy>(fd: Fd, request: c_ulong, zero: T) -> Result<T, Errno> {
 
 /// `fcntl(F_PREALLOCATE)`: `len` bytes allocated past the file's physical end, all or none
 /// (`F_ALLOCATEALL`), not contiguous. The length is unchanged: `ftruncate` after sets it,
-/// and APFS then reads the allocated range as zeros without writing them. Used by bstd's
+/// and APFS then reads the allocated range as zeros without writing them. Used by the runtime's
 /// block `OverFile` at its making.
 #[blaze::noalloc]
 #[blaze::nopanic]

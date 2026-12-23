@@ -168,7 +168,6 @@ fn written_and_inherited_editions_preserve_package_policy() -> Result<(), Layout
         for member in units.members.iter() {
             let edition = member.edition;
             assert_eq!(edition, expected, "{written}");
-            assert_eq!(edition.std_crate(), if blaze.is_some() { "bstd" } else { "std" });
             let policy = [
                 edition.is_blaze_safe_by_default(),
                 edition.forbids_unsafe_by_default(),
@@ -370,7 +369,6 @@ fn a_workspace_from_a_member() -> Result<(), LayoutError<'static>> {
 
     let app = &units.members[0];
     assert_eq!(app.dir.as_str(), "ws/crates/app");
-    assert_eq!(app.edition.std_crate(), "bstd");
     assert_eq!(app.edition_span.and_then(|at| spanned(&units, &tree, at)), Some("edition = \"blaze-2026.11\""));
     assert_eq!(spanned(&units, &tree, app.span), Some("[package]"));
     let Some(lib) = &app.lib else { panic!("missing app library") };

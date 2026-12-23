@@ -41,7 +41,8 @@ use blaze_hash::{BuildKeyHasher, Map, MapOpts};
 use blaze_git_fetch::{Kind as ObjectKind, Oid, PackLimits, store as git_store};
 use blaze_own::cap::{BrandedVec, Vec as CapVec};
 use blaze_own::{Alloc, BrandedAlloc, DropWith, Erased, LinearGuard, Vec as OwnVec};
-use bstd::{int::{Cast, Int}, safety::ScopeGuard};
+use blaze_int::{Cast, Int};
+use blaze_safety::ScopeGuard;
 
 use crate::{check_dir, check_file, read_bounded, read_bounded_text, valid_path};
 use crate::error::{BgitError, FsOp, GitOp, fs_err, git_err, remove_file_if_present};

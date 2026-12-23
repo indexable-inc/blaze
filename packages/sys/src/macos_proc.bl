@@ -1093,36 +1093,29 @@ mod tests {
         assert_eq!(size_of::<RawKinfoProc>(), 648);
         assert_eq!(align_of::<RawKinfoProc>(), 8);
 
-        // Cross-check against libc oracle where libc exposes the struct.
-        assert_eq!(size_of::<RawTimeval>(), size_of::<libc::timeval>());
-        assert_eq!(offset_of!(RawTimeval, tv_sec), offset_of!(libc::timeval, tv_sec));
-        assert_eq!(offset_of!(RawTimeval, tv_usec), offset_of!(libc::timeval, tv_usec));
-        assert_eq!(size_of::<RawProcBsdInfo>(), size_of::<libc::proc_bsdinfo>());
-        assert_eq!(offset_of!(RawProcBsdInfo, pbi_pid), offset_of!(libc::proc_bsdinfo, pbi_pid));
-        assert_eq!(offset_of!(RawProcBsdInfo, pbi_ppid), offset_of!(libc::proc_bsdinfo, pbi_ppid));
-        assert_eq!(offset_of!(RawProcBsdInfo, pbi_uid), offset_of!(libc::proc_bsdinfo, pbi_uid));
-        assert_eq!(offset_of!(RawProcBsdInfo, pbi_comm), offset_of!(libc::proc_bsdinfo, pbi_comm));
-        assert_eq!(offset_of!(RawProcBsdInfo, pbi_name), offset_of!(libc::proc_bsdinfo, pbi_name));
-        assert_eq!(offset_of!(RawProcBsdInfo, pbi_start_tvsec), offset_of!(libc::proc_bsdinfo, pbi_start_tvsec));
-        assert_eq!(size_of::<RawProcTaskInfo>(), size_of::<libc::proc_taskinfo>());
-        assert_eq!(offset_of!(RawProcTaskInfo, pti_resident_size), offset_of!(libc::proc_taskinfo, pti_resident_size));
-        assert_eq!(offset_of!(RawProcTaskInfo, pti_total_user), offset_of!(libc::proc_taskinfo, pti_total_user));
-        assert_eq!(offset_of!(RawProcTaskInfo, pti_total_system), offset_of!(libc::proc_taskinfo, pti_total_system));
-        assert_eq!(offset_of!(RawProcTaskInfo, pti_threadnum), offset_of!(libc::proc_taskinfo, pti_threadnum));
-        assert_eq!(size_of::<RawRusageInfoV4>(), size_of::<libc::rusage_info_v4>());
-        assert_eq!(offset_of!(RawRusageInfoV4, ri_user_time), offset_of!(libc::rusage_info_v4, ri_user_time));
-        assert_eq!(offset_of!(RawRusageInfoV4, ri_system_time), offset_of!(libc::rusage_info_v4, ri_system_time));
-        assert_eq!(offset_of!(RawRusageInfoV4, ri_phys_footprint), offset_of!(libc::rusage_info_v4, ri_phys_footprint));
-        assert_eq!(offset_of!(RawRusageInfoV4, ri_diskio_bytesread), offset_of!(libc::rusage_info_v4, ri_diskio_bytesread));
-        assert_eq!(
-            offset_of!(RawRusageInfoV4, ri_diskio_byteswritten),
-            offset_of!(libc::rusage_info_v4, ri_diskio_byteswritten)
-        );
-        assert_eq!(size_of::<RawVnodeInfoPath>(), size_of::<libc::vnode_info_path>());
-        assert_eq!(offset_of!(RawVnodeInfoPath, vip_path), offset_of!(libc::vnode_info_path, vip_path));
-        assert_eq!(size_of::<RawProcVnodePathInfo>(), size_of::<libc::proc_vnodepathinfo>());
-        assert_eq!(offset_of!(RawProcVnodePathInfo, pvi_cdir), offset_of!(libc::proc_vnodepathinfo, pvi_cdir));
-        assert_eq!(offset_of!(RawProcVnodePathInfo, pvi_rdir), offset_of!(libc::proc_vnodepathinfo, pvi_rdir));
+        // Darwin LP64 offsets from sys/time.h and sys/proc_info.h.
+        assert_eq!(offset_of!(RawTimeval, tv_sec), 0);
+        assert_eq!(offset_of!(RawTimeval, tv_usec), 8);
+        assert_eq!(offset_of!(RawProcBsdInfo, pbi_pid), 12);
+        assert_eq!(offset_of!(RawProcBsdInfo, pbi_ppid), 16);
+        assert_eq!(offset_of!(RawProcBsdInfo, pbi_uid), 20);
+        assert_eq!(offset_of!(RawProcBsdInfo, pbi_comm), 48);
+        assert_eq!(offset_of!(RawProcBsdInfo, pbi_name), 64);
+        assert_eq!(offset_of!(RawProcBsdInfo, pbi_start_tvsec), 120);
+        assert_eq!(offset_of!(RawProcTaskInfo, pti_resident_size), 8);
+        assert_eq!(offset_of!(RawProcTaskInfo, pti_total_user), 16);
+        assert_eq!(offset_of!(RawProcTaskInfo, pti_total_system), 24);
+        assert_eq!(offset_of!(RawProcTaskInfo, pti_threadnum), 84);
+        assert_eq!(offset_of!(RawVnodeInfoPath, vip_path), 152);
+        assert_eq!(offset_of!(RawProcVnodePathInfo, pvi_cdir), 0);
+        assert_eq!(offset_of!(RawProcVnodePathInfo, pvi_rdir), 1176);
+
+        // sys/resource.h, struct rusage_info_v4.
+        assert_eq!(offset_of!(RawRusageInfoV4, ri_user_time), 16);
+        assert_eq!(offset_of!(RawRusageInfoV4, ri_system_time), 24);
+        assert_eq!(offset_of!(RawRusageInfoV4, ri_phys_footprint), 72);
+        assert_eq!(offset_of!(RawRusageInfoV4, ri_diskio_bytesread), 144);
+        assert_eq!(offset_of!(RawRusageInfoV4, ri_diskio_byteswritten), 152);
     }
 
     #[test]

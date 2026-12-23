@@ -44,19 +44,22 @@ jobs:
           test -z "$(find packages/site-web -name '*.css' -not -path 'packages/site-web/dist/*')"
           test -z "$(find packages/site-web -name '*.html' -not -path 'packages/site-web/dist/*')"
           test -z "$(find packages/site-web -name '*.flecs')"
-      # Native Wasm exports require a single source file. This client needs a package build.
-      - uses: ./
-        with:
-          version: '0.20261202.0'
+      - uses: ./.github/actions/zig
+      - name: Build the compiler of this tree
+        run: |
+          set -euo pipefail
+          (cd compiler && zig build)
+          echo "$PWD/compiler/zig-out/bin" >> "$GITHUB_PATH"
+      # This fails until the compiler builds a package for wasm32: today it builds one source file.
       - name: Build Blaze client WASM (`blaze-site-wasm`)
         run: |
           set -euo pipefail
-          blaze build --target wasm32-unknown-unknown -p blaze-site-wasm -o packages/site-web/static/blaze_site.wasm
+          blaze build packages/site-wasm --target wasm32-unknown-unknown -o packages/site-web/static/blaze_site.wasm
           node packages/site-web/verify-wasm.mjs packages/site-web/static/blaze_site.wasm
       - name: Generate site with Blaze (`blaze-site-gen`)
         run: |
           set -euo pipefail
-          blaze run -p blaze-site-gen -- --out packages/site-web/dist --gen packages/site-web/.gen --wasm packages/site-web/static/blaze_site.wasm
+          blaze run ./packages/site-gen -- --out packages/site-web/dist --gen packages/site-web/.gen --wasm packages/site-web/static/blaze_site.wasm
           cmp packages/site-web/static/blaze_site.wasm packages/site-web/dist/blaze_site.wasm
           test -s packages/site-web/dist/index.html
           test -s packages/site-web/dist/blaze_shim.js

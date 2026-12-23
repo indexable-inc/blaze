@@ -26,7 +26,7 @@ pub enum Exit {
 
 /// What a wait by a deadline found: the child's end (it is reaped, and the child is gone), or
 /// the child given back, still running, when the deadline came first. `E` is what an end
-/// carries ([`Exit`] here; bstd's served run adds its channel's end).
+/// carries ([`Exit`] here; the runtime's served run adds its channel's end).
 #[must_use = "a running child given back is the caller's to wait for or kill"]
 #[derive(Debug)]
 pub enum Waited<C, E = Exit> {
@@ -116,7 +116,7 @@ impl LinkOp {
 }
 
 /// Formats a raw OS error number as `std::io::Error::from_raw_os_error` displays it, for
-/// `#![no_std]` callers (`bstd::procs`).
+/// `#![no_std]` callers (`blaze_entry::procs`).
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct OsError(pub i32);
 

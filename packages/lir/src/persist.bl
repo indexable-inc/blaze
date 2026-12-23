@@ -1,11 +1,11 @@
-//! A kept LIR: one blaze-format buffer whose root ([`LirRoot`]) holds every column of the
+//! A kept LIR: one blaze-format-core buffer whose root ([`LirRoot`]) holds every column of the
 //! function as a [`Slice`], the same bytes a [`Func`] holds in memory. A consumer reads it in
 //! place ([`read`] gives a [`View`]) with no decoding into another structure.
 //!
 //! The schema hash covers the root's every field, every table row's layout, LIR's
 //! [`crate::VERSION`] and the operation table ([`crate::op::table_code`]), so a LIR of another
 //! encoding reads as a schema mismatch, never as another function. [`read`] checks the buffer
-//! as blaze-format does, then every tag, length and index of the function
+//! as blaze-format-core does, then every tag, length and index of the function
 //! ([`crate::verify::structure`]), so a reader may index the view it gets without checking.
 //!
 //! [`encode_packed`] writes the compressed BZLP01 representation. [`read_to_func_in`] accepts
@@ -18,12 +18,11 @@
 
 use core::mem::size_of;
 
-use blaze_format::{
+use blaze_format_core::{
     FormatError, Part, Persist, Placed, Record, SchemaHash, Slice, Writer, WriterIn, open_as, schema_of,
 };
 
-use blaze_format::SpanRef;
-use blaze_format::declared::{Fields, Reflected, assert_declared};
+use blaze_format_core::SpanRef;
 
 use crate::func::{
     AsmOperandRec, AsmPieceRec, AsmRec, CompoundRec, DataPositionRec, DataRec, DataRelocRec, InlinedRec, IntrinsicRec,
@@ -36,68 +35,50 @@ use crate::{
     verify::{self, VerifyError},
 };
 
-/// A kept LIR function, with its head followed by the columns in record order.
-#[derive(Clone, Copy)]
-#[repr(C)]
-pub struct LirRoot {
-    pub head: Head,
-    pub ops: Slice<u8>,
-    pub flags: Slice<u8>,
-    pub tys: Slice<u16>,
-    pub data: Slice<u32>,
-    pub extra: Slice<u32>,
-    pub attrs: Slice<u32>,
-    pub locs: Slice<u32>,
-    pub block_starts: Slice<u32>,
-    pub block_kinds: Slice<u8>,
-    pub compounds: Slice<CompoundRec>,
-    pub compound_tys: Slice<u16>,
-    pub sigs: Slice<SigRec>,
-    pub sig_params: Slice<ParamRec>,
-    pub param_facts: Slice<ParamFactsRec>,
-    pub mem_attrs: Slice<MemAttrsRec>,
-    pub ranges: Slice<RangeRec>,
-    pub refs: Slice<RefRec>,
-    pub datas: Slice<DataRec>,
-    pub data_bytes: Slice<u8>,
-    pub data_relocs: Slice<DataRelocRec>,
-    pub data_positions: Slice<DataPositionRec>,
-    pub intrinsics: Slice<IntrinsicRec>,
-    pub slots: Slice<SlotRec>,
-    pub asms: Slice<AsmRec>,
-    pub asm_pieces: Slice<AsmPieceRec>,
-    pub asm_operands: Slice<AsmOperandRec>,
-    pub names: Slice<u8>,
-    pub asm_text: Slice<u8>,
-    pub spans: Slice<SpanRef>,
-    pub span_scopes: Slice<u32>,
-    pub span_inlined: Slice<u32>,
-    pub variables: Slice<VarRec>,
-    pub scope_parents: Slice<u32>,
-    pub inlined: Slice<InlinedRec>,
-    pub features: Slice<u8>,
+blaze_format_core::record! {
+    /// A kept LIR function, with its head followed by the columns in record order.
+    #[derive(Clone, Copy)]
+    pub struct LirRoot: 1 {
+        pub head: Head,
+        pub ops: Slice<u8>,
+        pub flags: Slice<u8>,
+        pub tys: Slice<u16>,
+        pub data: Slice<u32>,
+        pub extra: Slice<u32>,
+        pub attrs: Slice<u32>,
+        pub locs: Slice<u32>,
+        pub block_starts: Slice<u32>,
+        pub block_kinds: Slice<u8>,
+        pub compounds: Slice<CompoundRec>,
+        pub compound_tys: Slice<u16>,
+        pub sigs: Slice<SigRec>,
+        pub sig_params: Slice<ParamRec>,
+        pub param_facts: Slice<ParamFactsRec>,
+        pub mem_attrs: Slice<MemAttrsRec>,
+        pub ranges: Slice<RangeRec>,
+        pub refs: Slice<RefRec>,
+        pub datas: Slice<DataRec>,
+        pub data_bytes: Slice<u8>,
+        pub data_relocs: Slice<DataRelocRec>,
+        pub data_positions: Slice<DataPositionRec>,
+        pub intrinsics: Slice<IntrinsicRec>,
+        pub slots: Slice<SlotRec>,
+        pub asms: Slice<AsmRec>,
+        pub asm_pieces: Slice<AsmPieceRec>,
+        pub asm_operands: Slice<AsmOperandRec>,
+        pub names: Slice<u8>,
+        pub asm_text: Slice<u8>,
+        pub spans: Slice<SpanRef>,
+        pub span_scopes: Slice<u32>,
+        pub span_inlined: Slice<u32>,
+        pub variables: Slice<VarRec>,
+        pub scope_parents: Slice<u32>,
+        pub inlined: Slice<InlinedRec>,
+        pub features: Slice<u8>,
+    }
 }
 
-// Each alias starts at the named field and includes the rest of the record.
-type HeadFields = (Head, (Slice<u8>, (Slice<u8>, (Slice<u16>, DataFields))));
-type DataFields = (Slice<u32>, (Slice<u32>, (Slice<u32>, (Slice<u32>, BlockStartsFields))));
-type BlockStartsFields = (Slice<u32>, (Slice<u8>, (Slice<CompoundRec>, (Slice<u16>, SigsFields))));
-type SigsFields = (Slice<SigRec>, (Slice<ParamRec>, (Slice<ParamFactsRec>, (Slice<MemAttrsRec>, RangesFields))));
-type RangesFields = (Slice<RangeRec>, (Slice<RefRec>, (Slice<DataRec>, (Slice<u8>, DataRelocsFields))));
-type DataRelocsFields = (Slice<DataRelocRec>, (Slice<DataPositionRec>, (Slice<IntrinsicRec>, (Slice<SlotRec>, AsmsFields))));
-type AsmsFields = (Slice<AsmRec>, (Slice<AsmPieceRec>, (Slice<AsmOperandRec>, (Slice<u8>, AsmTextFields))));
-type AsmTextFields = (Slice<u8>, (Slice<SpanRef>, (Slice<u32>, (Slice<u32>, VariablesFields))));
-type VariablesFields = (Slice<VarRec>, (Slice<u32>, (Slice<InlinedRec>, (Slice<u8>, ()))));
-
-impl blaze_format::declared::Declared for LirRoot {
-    type Layout = Fields<HeadFields>;
-    const SCHEMA: blaze_format::SchemaHash =
-        Self::Layout::schema::<Self, { Reflected::<Self>::SCHEMA_PARTS }>("LirRoot", 1);
-}
-
-const _: () = assert_declared::<LirRoot>();
-
-// The declared layout requires repr(C) without padding. Advance by the concrete field type.
+// record! requires repr(C) without padding. Advance by the concrete field type.
 fn next_slice<T>(column: Placed, field: &mut u64, error: RootPlacementError) -> Result<Slice<T>, RootPlacementError> {
     let at = *field;
     *field = at.checked_add(crate::size64(size_of::<Slice<T>>())).ok_or(error)?;
@@ -186,9 +167,9 @@ pub fn try_write<P: WriterIn>(view: &View<'_>, out: &mut Writer<P>) -> Result<u6
     if field - written != crate::size64(size_of::<LirRoot>()) {
         return Err(error);
     }
-    blaze_format::WriteBuffer::extend_from_slice(
+    blaze_format_core::WriteBuffer::extend_from_slice(
         &mut out.bytes,
-        blaze_format::bytes_of_slice(core::slice::from_ref(&root)),
+        blaze_format_core::bytes_of_slice(core::slice::from_ref(&root)),
     );
     if written != expected {
         return Err(error);
@@ -295,9 +276,9 @@ pub fn write<P: WriterIn>(view: &View<'_>, out: &mut Writer<P>) -> u64 {
 
 /// `view` encoded into an explicit caller allocator (`blaze_own::Vec<u8, A>`).
 pub fn to_bytes_in<A: core::alloc::Allocator>(view: &View<'_>, alloc: A) -> blaze_own::Vec<u8, A> {
-    let mut out = Writer::new(blaze_format::WriterOpts {
+    let mut out = Writer::new(blaze_format_core::WriterOpts {
         schema: SCHEMA,
-        alloc: blaze_format::Own(alloc),
+        alloc: blaze_format_core::Own(alloc),
         capacity: None,
     });
     let root = write(view, &mut out);
@@ -331,7 +312,7 @@ pub fn decode_packed<A: core::alloc::Allocator + Copy>(
 }
 
 /// Decodes BZLP01 directly into `alloc`. Uncompressed records are read in place when
-/// 16-byte aligned (`blaze_format::ALIGN`) and copied into aligned scratch otherwise.
+/// 16-byte aligned (`blaze_format_core::ALIGN`) and copied into aligned scratch otherwise.
 pub fn read_to_func_in<A: core::alloc::Allocator + Copy>(
     buffer: &[u8],
     alloc: A,
@@ -339,10 +320,10 @@ pub fn read_to_func_in<A: core::alloc::Allocator + Copy>(
     if buffer.starts_with(pack_wire::MAGIC) {
         return decode_packed(buffer, alloc);
     }
-    if buffer.as_ptr().addr() % blaze_format::ALIGN == 0 {
+    if buffer.as_ptr().addr() % blaze_format_core::ALIGN == 0 {
         return Ok(read(buffer)?.to_func_in(alloc));
     }
-    let aligned = blaze_format::AlignedIn::copy_from(buffer, alloc);
+    let aligned = blaze_format_core::AlignedIn::copy_from(buffer, alloc);
     Ok(read(&aligned)?.to_func_in(alloc))
 }
 
@@ -371,8 +352,8 @@ impl<A: core::alloc::Allocator + Send + Sync + 'static> Persist for Func<A> {
 
 // ---- 16-byte-aligned zero-copy section table container (`BLZLIR03`) --------------------------
 
-/// Required alignment of every section in a persisted LIR container (`blaze_format::ALIGN` = 16).
-pub const SECTION_ALIGN: usize = blaze_format::ALIGN;
+/// Required alignment of every section in a persisted LIR container (`blaze_format_core::ALIGN` = 16).
+pub const SECTION_ALIGN: usize = blaze_format_core::ALIGN;
 
 /// Header size in bytes for a container with `N` sections:
 /// `magic (8B) | section_count (u32) | flags (u32) | N × (offset: u64, len: u64)`.
@@ -774,7 +755,7 @@ mod tests {
                 |v: blaze_own::cap::Vec<u8>| with alloc = arena { v.free() },
             );
             let offset =
-                usize::from(shifted.as_ptr().addr() % blaze_format::ALIGN == 0);
+                usize::from(shifted.as_ptr().addr() % blaze_format_core::ALIGN == 0);
             with alloc = arena {
                 shifted.resize(offset, 0);
                 shifted.extend_from_slice(bytes);

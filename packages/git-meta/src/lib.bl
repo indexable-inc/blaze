@@ -1,3 +1,5 @@
+//! Parse Git output and resolve avatar identities. Use git-status to inspect a checkout.
+//!
 //! Pure `#![no_std]`, zero-unsafe, sans-IO git metadata parsers & GitHub avatar identity resolver
 //! with borrowed scratch indexes and owned results for the shell.
 //!

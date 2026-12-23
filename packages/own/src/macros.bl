@@ -214,7 +214,7 @@ macro_rules! impl_owner_traits {
 /// variant of an enum without hand-writing repetitive `impl From<...> for ...` blocks.
 ///
 /// Lives in `blaze-own` so every leaf crate can use `blaze_own::enum_from!` without depending on
-/// `blaze-std` (which re-exports it as `bstd::enum_from!`).
+/// `blaze-std` (which re-exports it as `blaze_enum_int::enum_from!`).
 ///
 /// # Examples
 /// ```ignore

@@ -137,27 +137,21 @@ pub fn Cache(comptime Q: type) type {
                     return layout.unsizable(scratch, fields, .{});
                 },
                 .adt => |a| return self.adtLayout(scratch, a.def, a.args),
-                .closure, .coroutine_closure => {
-                    const captured = try self.captures(t);
+                inline .closure, .coroutine_closure, .coroutine => |_, kind| {
+                    const frame_info = if (kind == .coroutine) try self.frame(t) else null;
+                    const captured = if (kind == .coroutine) frame_info.fields else try self.captures(t);
                     const fields = try scratch.alloc(Layout, captured.len);
                     for (captured, fields) |capture, *field| {
                         field.* = (try self.get(capture)).*;
                         if (field.metadata != .none) return error.UnsizedCapture;
-                    }
-                    return layout.record(scratch, fields, .{});
-                },
-                .coroutine => {
-                    const own = try self.frame(t);
-                    const fields = try scratch.alloc(Layout, own.fields.len);
-                    for (own.fields, fields) |part, *field| {
-                        field.* = (try self.get(part)).*;
-                        if (field.metadata != .none) return error.UnsizedCapture;
-                        // Only the state always holds a value.
-                        field.niche = .{};
-                        field.uninhabited = false;
+                        if (kind == .coroutine) {
+                            // Only the state always holds a value.
+                            field.niche = .{};
+                            field.uninhabited = false;
+                        }
                     }
                     var out = try layout.record(scratch, fields, .{});
-                    out.niche = .{ .offset = out.offsets[0], .width = @intCast(fields[0].size), .start = 0, .end = own.states - 1 };
+                    if (kind == .coroutine) out.niche = .{ .offset = out.offsets[0], .width = @intCast(fields[0].size), .start = 0, .end = frame_info.states - 1 };
                     return out;
                 },
                 .alias => return error.GapUnnormalizedAlias,

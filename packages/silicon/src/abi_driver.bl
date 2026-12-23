@@ -19,7 +19,7 @@
 //!   out-of-range/misaligned `GpuAddr`s, exhausted wave budgets, and non-macOS hosts return typed
 //!   [`SiliconError`]s.
 
-use bstd::safety::Align;
+use blaze_safety::Align;
 
 use crate::abi::{
     BarrierCmd, FrameAllocError, GpuAddr, GpuFrameAlloc, PipelineKey, Pod, RootPtr, UnifiedCmd,

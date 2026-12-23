@@ -1,5 +1,5 @@
 //! Safe `'module` Unload Capability, `OwnedMarker` / `StableBacking` Traits, and `Pin`-Free
-//! `SelfCell` / `RelPtr` Helpers (`bstd::module_region`).
+//! `SelfCell` / `RelPtr` Helpers (`blaze_module_region`).
 //!
 //! Provides the runtime & library half of Blaze's unified region lattice
 //! (`'program > 'module > 'actor > 'region > 'self > 'a`) with **zero `unsafe`**, zero ambient

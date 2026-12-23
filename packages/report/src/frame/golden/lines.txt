@@ -1,6 +1,6 @@
 src/main.rs:2:18: error[not-supported-yet]: the `?` operator is not supported by this build of blaze yet
 src/main.rs:2:45: error[not-supported-yet]: the `?` operator is not supported by this build of blaze yet
-Cargo.toml:7:1: error[dependency-not-read]: this build of blaze cannot read the dependency `bstd` yet
+Cargo.toml:7:1: error[dependency-not-read]: this build of blaze cannot read the dependency `ints` yet
 src/total.rs:3:11: error[resolve:unknown]: cannot find `undefined_name` here
 src/main.rs:2:18: warning[syntax:semicolon]: a `;` is missing after this statement
 src/run.rs:2:22: error[ladder:async]: an `async` block is not supported by this build of blaze yet

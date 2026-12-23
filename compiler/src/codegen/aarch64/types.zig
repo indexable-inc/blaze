@@ -5,6 +5,7 @@ const BlockId = ssa.BlockId;
 const common = @import("../common.zig");
 const tables = @import("../unwind_tables.zig");
 
+pub const AtomicWidth = ssa.IrType.AtomicWidth;
 /// What the machine that runs the code may execute. Emitters never ask the host.
 pub const CpuFeatures = @import("../../cpu_features.zig").CpuFeatures;
 

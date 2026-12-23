@@ -19,13 +19,13 @@
 //! A block's scheme is chosen by its exact size: every scheme within the policy's `get` bound
 //! sizes the block in one pass of arithmetic, no bytes written, and the smallest wins, a tie
 //! going to the cheaper `get` ([`Scheme::ALL`]'s order). The dictionary is chosen the same way
-//! against the column of blocks: built (hashing each value once, blaze-kit's [`Dict`]), sized,
+//! against the column of blocks: built (hashing each value once, this package’s [`Dict`]), sized,
 //! kept only when strictly smaller. For blocks of 1,024 an exact plan is a handful of passes
 //! over 8 KiB, cheaper than sampling would be; sampling is where a trial is dear (FSST's
 //! table, in [`super::strs`]).
 
 use blaze_int::Int;
-use blaze_kit::Dict;
+use crate::Dict;
 use blaze_own::{Alloc, LinearGuard, cap::Vec};
 
 use super::bits::{BLOCK, PAD};
@@ -220,7 +220,7 @@ pub struct Blocks<'a> {
 impl<'a> Blocks<'a> {
     /// The column of blocks at the start of `bytes`, every block's entry checked; the bytes
     /// it takes. `at` is its place, for errors.
-    fn open(bytes: &'a [u8], at: usize) -> Result<(Blocks<'a>, usize), EncError> {
+    fn open(bytes: &'a [u8], at: usize, max_get: GetCost) -> Result<(Blocks<'a>, usize), EncError> {
         let corrupt = |what, off: usize| EncError::Corrupt { what, at: at.saturating_add(off) };
         if read8(bytes, 0, "a column's kind")? != KIND_BLOCKS {
             return Err(corrupt("not a column of blocks", 0));
@@ -243,7 +243,7 @@ impl<'a> Blocks<'a> {
                 return Err(corrupt("a block that does not start where the one before ends", place));
             }
             let n = (len - b * BLOCK).min(BLOCK);
-            end = e.at + block::check(&e, rest, n, at.saturating_add(place))?;
+            end = e.at + block::check(&e, rest, n, at.saturating_add(place), max_get)?;
         }
         let size = data + end + PAD;
         let bodies = bytes.get(data..size).ok_or(corrupt("a column without its padding", data + end))?;
@@ -297,12 +297,16 @@ pub enum IntView<'a> {
 }
 
 impl<'a> IntView<'a> {
-    /// The column at the start of `bytes`, and the bytes it takes; `at` is its place in a
+    /// The random-access column at the start of `bytes`, and the bytes it takes; `at` is its place in a
     /// larger column, for errors.
     pub fn open_at(bytes: &'a [u8], at: usize) -> Result<(IntView<'a>, usize), EncError> {
+        Self::prefix(bytes, at, IntPolicy::RECORD.max_get)
+    }
+
+    fn prefix(bytes: &'a [u8], at: usize, max_get: GetCost) -> Result<(IntView<'a>, usize), EncError> {
         match read8(bytes, 0, "a column's kind")? {
             KIND_BLOCKS => {
-                let (blocks, size) = Blocks::open(bytes, at)?;
+                let (blocks, size) = Blocks::open(bytes, at, max_get)?;
                 Ok((IntView::Blocks(blocks), size))
             }
             KIND_DICT => {
@@ -310,29 +314,58 @@ impl<'a> IntView<'a> {
                 let values_size = blaze_int::idx(read32(bytes, 5, "a dictionary's values size")?);
                 let values_at = at.saturating_add(9);
                 let rest = bytes.get(9..).ok_or(EncError::Corrupt { what: "missing dictionary values", at: values_at })?;
-                let (values, size) = Blocks::open(rest, values_at)?;
+                let (values, size) = Blocks::open(rest, values_at, max_get)?;
                 if size != values_size {
                     return Err(EncError::Corrupt { what: "a dictionary's values of another size", at: at.saturating_add(5) });
                 }
                 let codes_at = values_at.saturating_add(size);
                 let encoded = rest.get(size..).ok_or(EncError::Corrupt { what: "missing dictionary codes", at: codes_at })?;
-                let (codes, codes_size) = Blocks::open(encoded, codes_at)?;
-                if codes.len != len || (values.len == 0 && len > 0) {
+                let (codes, codes_size) = Blocks::open(encoded, codes_at, max_get)?;
+                if codes.len != len {
                     return Err(EncError::Corrupt { what: "a dictionary's codes of another length", at: at.saturating_add(1) });
                 }
+                IntView::Blocks(codes).check_codes(values.len, codes_at)?;
                 Ok((IntView::Dict { values, codes }, 9 + size + codes_size))
             }
             _ => Err(EncError::Corrupt { what: "an unknown column kind", at }),
         }
     }
 
-    /// The column that is all of `bytes`.
+    /// A stored field supports independent row reads, including both sides of a dictionary.
+    pub fn open_record(bytes: &'a [u8]) -> Result<IntView<'a>, EncError> {
+        Self::whole(bytes, IntPolicy::RECORD.max_get)
+    }
+
+    /// The column that is all of `bytes`, including sequential delta streams.
     pub fn open(bytes: &'a [u8]) -> Result<IntView<'a>, EncError> {
-        let (view, size) = IntView::open_at(bytes, 0)?;
+        Self::whole(bytes, GetCost::Block)
+    }
+
+    fn whole(bytes: &'a [u8], max_get: GetCost) -> Result<IntView<'a>, EncError> {
+        let (view, size) = Self::prefix(bytes, 0, max_get)?;
         if size != bytes.len() {
             return Err(EncError::Corrupt { what: "bytes after the column", at: size });
         }
         Ok(view)
+    }
+
+    /// Check integer, byte-string and fixed-width dictionary indices with one linear scan.
+    pub(super) fn check_codes(&self, distinct: usize, at: usize) -> Result<(), EncError> {
+        if distinct > self.len() {
+            return Err(EncError::Corrupt { what: "more dictionary values than rows", at });
+        }
+        self.check_range(distinct.widen_to::<u64>(), at)
+    }
+
+    pub(super) fn check_range(&self, limit: u64, at: usize) -> Result<(), EncError> {
+        let mut block = [0u64; BLOCK];
+        for b in 0..self.blocks() {
+            let n = self.decode_block_scalar(b, &mut block);
+            if block.iter().take(n).any(|&code| code >= limit) {
+                return Err(EncError::Corrupt { what: "a code outside its domain", at });
+            }
+        }
+        Ok(())
     }
 
     pub fn len(&self) -> usize {
@@ -356,7 +389,7 @@ impl<'a> IntView<'a> {
             IntView::Blocks(blocks) => blocks.get(i),
             IntView::Dict { values, codes } => {
                 if i >= codes.len { return 0; }
-                values.get(code_index(codes.get(i), values.len))
+                values.get(code_index(codes.get(i)))
             }
         }
     }
@@ -403,7 +436,7 @@ impl<'a> IntView<'a> {
                 }
                 let n = codes.decode_block(b, out, vector);
                 for v in out.iter_mut().take(n) {
-                    *v = values.get(code_index(*v, values.len));
+                    *v = values.get(code_index(*v));
                 }
                 n
             }
@@ -411,9 +444,38 @@ impl<'a> IntView<'a> {
     }
 }
 
-/// A code as an index into `len` values, clamped: a code past them is a corrupt column the
-/// record's digest refuses, never a read past the values.
+/// Opened codes fit usize. A hand-assembled public variant can still pair unrelated
+/// blocks, in which case an oversized index gets the same treatment as any missing row.
 #[inline(always)]
-fn code_index(code: u64, len: usize) -> usize {
-    usize::try_from(code).unwrap_or(usize::MAX).min(len.saturating_sub(1))
+fn code_index(code: u64) -> usize {
+    usize::try_from(code).unwrap_or(usize::MAX)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{DictUse, GetCost, IntPolicy, IntView, Scheme, encode_ints, read32};
+    use crate::enc::tests::{buffer, global};
+
+    #[test]
+    fn a_code_equal_to_the_table_length_fails_at_open() {
+        let mut bytes = buffer();
+        let policy = IntPolicy { dict: DictUse::Always, ..IntPolicy::CONSTANT };
+        with alloc = global() { encode_ints(&[7, 7], policy, &mut bytes) }.unwrap();
+        assert_eq!(IntView::open_record(&bytes).unwrap().get(1), 7);
+        let codes = 9 + blaze_int::idx(read32(&bytes, 5, "values size").unwrap());
+        bytes[codes + 5] = 1; // frame base, the only code in a zero-width block
+        assert!(IntView::open(&bytes).is_err());
+    }
+
+    #[test]
+    fn records_exclude_prefix_sums() {
+        for scheme in [Scheme::Delta, Scheme::Delta2] {
+            let mut bytes = buffer();
+            let policy = IntPolicy { max_get: GetCost::Block, dict: DictUse::Never, only: Some(scheme) };
+            with alloc = global() { encode_ints(&[4, 8, 17], policy, &mut bytes) }.unwrap();
+            assert_eq!(IntView::open(&bytes).unwrap().get(2), 17);
+            assert!(IntView::open_record(&bytes).is_err());
+            assert!(IntView::open_at(&bytes, 0).is_err());
+        }
+    }
 }

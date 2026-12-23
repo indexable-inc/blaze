@@ -48,17 +48,17 @@ impl fmt::Display for CidrError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match *self {
             CidrError::MissingSlash => {
-                f.write_str("bstd::cidr: CIDR notation requires `<address>/<prefix>`")
+                f.write_str("cidr: CIDR notation requires `<address>/<prefix>`")
             }
-            CidrError::InvalidAddress => f.write_str("bstd::cidr: invalid IP address"),
+            CidrError::InvalidAddress => f.write_str("cidr: invalid IP address"),
             CidrError::InvalidPrefixLen => {
-                f.write_str("bstd::cidr: invalid prefix length (expected canonical decimal digits)")
+                f.write_str("cidr: invalid prefix length (expected canonical decimal digits)")
             }
             CidrError::PrefixTooLong { prefix, max } => {
-                write!(f, "bstd::cidr: prefix length /{prefix} exceeds maximum /{max}")
+                write!(f, "cidr: prefix length /{prefix} exceeds maximum /{max}")
             }
             CidrError::NonZeroHostBits => {
-                f.write_str("bstd::cidr: address has non-zero host bits for prefix length")
+                f.write_str("cidr: address has non-zero host bits for prefix length")
             }
         }
     }

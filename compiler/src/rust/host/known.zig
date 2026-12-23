@@ -138,7 +138,11 @@ test "rust.host a file is read once until it changes" {
         errdefer std.debug.print("case {d}\n", .{i});
         switch (case[0]) {
             .none => {},
-            .write => |text| try tmp.dir.writeFile(t.io, .{ .sub_path = "app/src/b", .data = text }),
+            .write => |text| {
+                // This test turns `step` off, so two writes must not share one step of the clock. Windows counts in 16 ms.
+                try t.io.sleep(.fromMilliseconds(50), .awake);
+                try tmp.dir.writeFile(t.io, .{ .sub_path = "app/src/b", .data = text });
+            },
             .replace => |text| {
                 try tmp.dir.writeFile(t.io, .{ .sub_path = "new", .data = text });
                 try tmp.dir.rename("new", tmp.dir, "app/src/b", t.io);

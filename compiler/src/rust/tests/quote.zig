@@ -130,3 +130,17 @@ test "rust.code source tokens and decoded text belong to the closure type" {
         \\}
     , 37);
 }
+
+test "rust.code a function item has a digest while its pointer does not" {
+    try programs.expectProgram(header,
+        \\#[rustc_intrinsic] const fn blaze_function_digest<F>() -> &'static str;
+        \\fn digest<F>(_: &F) -> &'static str { blaze_function_digest::<F>() }
+        \\fn first() {}
+        \\fn second() {}
+        \\fn f() -> i32 {
+        \\    if same(digest(&first), "") || same(digest(&first), digest(&second)) { return 1; }
+        \\    if !same(digest(&(first as fn())), "") { return 2; }
+        \\    37
+        \\}
+    , 37);
+}

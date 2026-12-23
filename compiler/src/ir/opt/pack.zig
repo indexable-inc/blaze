@@ -17,13 +17,63 @@ const Io = std.Io;
 pub const Goal = enum { build, speed, size };
 
 pub const Options = struct {
+    files: if (builtin.is_test) ?*Files else void = if (builtin.is_test) null else {},
     goal: Goal = .build,
     name: S,
     omit_instructions: if (builtin.is_test) bool else void = if (builtin.is_test) false else {},
 };
 
+/// Test storage below the wire format. Readers own a snapshot even when
+/// another optimization round replaces the same slot.
+pub const Files = struct {
+    a: A,
+    contents: std.StringHashMapUnmanaged(S) = .empty,
+
+    pub fn deinit(files: *Files) void {
+        var it = files.contents.iterator();
+        while (it.next()) |entry| {
+            files.a.free(entry.key_ptr.*);
+            files.a.free(entry.value_ptr.*);
+        }
+        files.contents.deinit(files.a);
+    }
+
+    fn write(files: *Files, path: S, sum_bytes: Key, bytes: S) A.Error!void {
+        const next = try std.mem.concat(files.a, u8, &.{ &sum_bytes, bytes });
+        errdefer files.a.free(next);
+        if (files.contents.getPtr(path)) |old| {
+            files.a.free(old.*);
+            old.* = next;
+            return;
+        }
+        const name = try files.a.dupe(u8, path);
+        errdefer files.a.free(name);
+        try files.contents.put(files.a, name, next);
+    }
+};
+
 const Row = struct { bytes: S, base: bool };
 const limit = 64 << 20;
+
+// Slot names and test storage choose where bytes live. Only code and encoding inputs travel.
+fn namespace(options: Options, target: S, cpu: @import("../../cpu_features.zig").CpuFeatures, personality: bool, round: ?usize) Key {
+    var h = Hash.init(.{});
+    h.update("blaze.pack.v2");
+    h.update(&@import("sources").native);
+    add(&h, @as(S, builtin.zig_version_string));
+    add(&h, .{ builtin.cpu.arch.endian(), @as(u8, @bitSizeOf(usize)), builtin.mode, builtin.is_test, target, cpu.mask(), personality, options.goal, round });
+    if (builtin.is_test) add(&h, options.omit_instructions);
+    return h.finalResult();
+}
+
+test "native pack domain ignores output paths and topology but distinguishes instructions" {
+    const a = namespace(.{ .name = "/a/out" }, "aarch64_macos", .{}, false, null);
+    const b = namespace(.{ .name = "/b/out" }, "aarch64_macos", .{ .perflevel0_cpus = 4, .l1d_bytes = 65536 }, false, null);
+    const c = namespace(.{ .name = "/a/out" }, "aarch64_macos", .{ .crc32 = true }, false, null);
+    try std.testing.expectEqualSlices(u8, &a, &b);
+    try std.testing.expect(!std.mem.eql(u8, &a, &c));
+}
+
 pub const Store = struct {
     a: A,
     io: Io,
@@ -35,15 +85,16 @@ pub const Store = struct {
     hits: usize = 0,
 
     pub fn openPack(a: A, io: Io, home: S, options: Options, target: []const u8, cpu: @import("../../cpu_features.zig").CpuFeatures, m: *const ssa.Module, round: ?usize) !Store {
-        var h = Hash.init(.{});
-        h.update(&@import("sources").native);
-        h.update(builtin.zig_version_string);
-        add(&h, .{ builtin.cpu.arch, builtin.os.tag, builtin.mode, builtin.is_test, target, cpu, m.personality != null, options, round });
+        const domain = namespace(options, target, cpu, m.personality != null, round);
         const slot: u8 = @truncate(std.hash.Wyhash.hash(0, options.name));
         const path = if (round) |r| try std.fmt.allocPrint(a, "{s}/.blaze/store/opt-1/{x:0>2}.{s}.{d}", .{ home, slot, @tagName(options.goal), r }) else try std.fmt.allocPrint(a, "{s}/.blaze/store/native-1/{x:0>2}", .{ home, slot });
-        var s: Store = .{ .a = a, .io = io, .options = options, .domain = h.finalResult(), .paths = .{ path, try std.mem.concat(a, u8, &.{ path, ".changes" }) }, .keys = try a.alloc(?Key, m.functions.items.len) };
+        var s: Store = .{ .a = a, .io = io, .options = options, .domain = domain, .paths = .{ path, try std.mem.concat(a, u8, &.{ path, ".changes" }) }, .keys = try a.alloc(?Key, m.functions.items.len) };
         @memset(s.keys, null);
         for (s.paths, 0..) |file, i| {
+            if (builtin.is_test) if (options.files) |files| {
+                try s.read(try a.dupe(u8, files.contents.get(file) orelse continue), i == 0);
+                continue;
+            };
             const bytes = Io.Dir.cwd().readFileAlloc(io, file, a, .limited(limit)) catch |err| switch (err) {
                 error.FileNotFound, error.StreamTooLong => continue,
                 else => return err,
@@ -95,6 +146,8 @@ pub const Store = struct {
         const replace = outside > s.keys.len / 8;
         var w: squeeze.Writer = .{ .by = {}, .a = s.a };
         var seen: std.AutoHashMapUnmanaged(Key, void) = .empty;
+        var misses: usize = 0;
+        var payload_bytes: usize = 0;
         for (s.keys, results) |maybe, *result| {
             const key = maybe orelse continue;
             const old = s.rows.get(key);
@@ -105,12 +158,129 @@ pub const Store = struct {
             try w.bytes.appendNTimes(s.a, 0, 4);
             if (old) |row| {
                 try w.bytes.appendSlice(s.a, row.bytes);
-            } else if (!try encode(&w, result)) return;
+            } else {
+                if (!try encode(&w, result)) return;
+                misses += 1;
+                payload_bytes += w.bytes.items.len - pos - 4;
+            }
             if (w.bytes.items.len > limit - 32) return;
             std.mem.writeInt(u32, w.bytes.items[pos..][0..4], @intCast(w.bytes.items.len - pos - 4), .little);
         }
-        publication.write(s.io, Io.Dir.cwd(), s.paths[@intFromBool(!replace)], &.{ &s.sum(w.bytes.items), w.bytes.items }, .{ .kind = .private, .make_path = true }) catch |err| {
+        if (@import("../../accel/platform.zig").timing()) {
+            std.debug.print("pack {s} missing functions {d} distinct {d} key bytes {d} payload bytes {d}\n", .{ s.paths[0], made, misses, misses * @sizeOf(Key), payload_bytes });
+        }
+        const path = s.paths[@intFromBool(!replace)];
+        const checksum = s.sum(w.bytes.items);
+        if (builtin.is_test) if (s.options.files) |files| return files.write(path, checksum, w.bytes.items);
+        publication.write(s.io, Io.Dir.cwd(), path, &.{ &checksum, w.bytes.items }, .{ .kind = .private, .make_path = true }) catch |err| {
             std.debug.print("could not keep native code for the next build ({t})\n", .{err});
         };
     }
 };
+
+/// Borrowed messages. A transport authenticates each (domain, key, bytes)
+/// before delivery. Absence costs a retry or a local compile, never a
+/// negative cache entry. One batch is bounded by one pack.
+pub const Request = struct { domain: Key, keys: []const Key };
+pub const Answer = struct { domain: Key, key: Key, bytes: S };
+pub const batch_max = limit / 36;
+
+/// Read only from a validated pack in the requested namespace. The caller
+/// owns the answer slots and keeps the pack alive through transmission.
+pub fn answer(store: *const Store, request: Request, out: []Answer) []Answer {
+    if (!std.mem.eql(u8, &store.domain, &request.domain)) return out[0..0];
+    if (request.keys.len > batch_max) return out[0..0];
+    var left: usize = limit - @sizeOf(Key);
+    var count: usize = 0;
+    for (request.keys) |key| {
+        if (count == out.len) break;
+        const row = store.rows.get(key) orelse continue;
+        if (left < 36 or row.bytes.len > left - 36) break;
+        left -= 36 + row.bytes.len;
+        out[count] = .{ .domain = store.domain, .key = key, .bytes = row.bytes };
+        count += 1;
+    }
+    return out[0..count];
+}
+
+pub const Batch = struct {
+    domain: Key,
+    wanted: std.AutoArrayHashMapUnmanaged(Key, ?S) = .empty,
+    left: usize = limit - @sizeOf(Key),
+
+    /// Add in function order. Equal bodies share both request and result.
+    pub fn want(b: *Batch, a: A, key: Key) !void {
+        if (b.wanted.contains(key)) return;
+        if (b.wanted.count() == batch_max) return error.StreamTooLong;
+        try b.wanted.put(a, key, null);
+    }
+
+    /// A fresh request after loss contains just the unanswered keys.
+    pub fn ask(b: *const Batch, out: []Key) Request {
+        var n: usize = 0;
+        for (b.wanted.keys(), b.wanted.values()) |key, value| {
+            if (n == out.len) break;
+            if (value != null) continue;
+            out[n] = key;
+            n += 1;
+        }
+        return .{ .domain = b.domain, .keys = out[0..n] };
+    }
+
+    /// Borrow authenticated bytes until the batch is consumed.
+    pub fn acceptVerified(b: *Batch, row: Answer) bool {
+        if (!std.mem.eql(u8, &b.domain, &row.domain)) return false;
+        const slot = b.wanted.getPtr(row.key) orelse return false;
+        if (slot.* != null or b.left < 36 or row.bytes.len > b.left - 36) return false;
+        b.left -= 36 + row.bytes.len;
+        slot.* = row.bytes;
+        return true;
+    }
+
+    /// Keep reply storage alive for the lifetime of the receiving pack.
+    /// No concurrent lookups until the whole merge has finished.
+    pub fn install(b: *const Batch, dest: *Store) A.Error!void {
+        std.debug.assert(std.mem.eql(u8, &b.domain, &dest.domain));
+        for (b.wanted.keys(), b.wanted.values()) |key, maybe| {
+            const bytes = maybe orelse continue;
+            const slot = try dest.rows.getOrPut(dest.a, key);
+            if (!slot.found_existing) slot.value_ptr.* = .{ .bytes = bytes, .base = false };
+        }
+    }
+};
+
+test "native pack exchange loses repeats and reorders replies" {
+    const t = std.testing;
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const domain = @as(Key, @splat(8));
+    var peer: Store = .{ .a = a, .io = t.io, .options = .{ .name = "peer" }, .domain = domain, .paths = .{ "", "" }, .keys = &.{} };
+    var batch: Batch = .{ .domain = domain };
+    const values = [_]S{ "first", "second", "third" };
+    for (values, 0..) |bytes, i| {
+        const key = @as(Key, @splat(@intCast(i)));
+        try peer.rows.put(a, key, .{ .bytes = bytes, .base = true });
+        try batch.want(a, key);
+        try batch.want(a, key);
+    }
+    var keys: [4]Key = undefined;
+    var rows: [4]Answer = undefined;
+    const sent = answer(&peer, batch.ask(&keys), &rows);
+    try t.expectEqual(3, sent.len);
+    var wrong = sent[1];
+    wrong.domain[0] ^= 1;
+    try t.expect(!batch.acceptVerified(wrong));
+    for ([_]usize{ 2, 2, 0 }) |i| _ = batch.acceptVerified(sent[i]);
+    const retry = answer(&peer, batch.ask(&keys), &rows);
+    try t.expectEqual(1, retry.len);
+    try t.expect(batch.acceptVerified(retry[0]));
+    try t.expectEqual(0, batch.ask(&keys).keys.len);
+    var local_keys: [values.len]?Key = @splat(null);
+    var local: Store = .{ .a = a, .io = t.io, .options = .{ .name = "local" }, .domain = domain, .paths = .{ "", "" }, .keys = &local_keys };
+    try batch.install(&local);
+    for (values, 0..) |expected, i| {
+        const got = local.lookup(i, @splat(@intCast(i))) orelse return error.TestUnexpectedResult;
+        try t.expectEqualSlices(u8, expected, got.bytes);
+    }
+}

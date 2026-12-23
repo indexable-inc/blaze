@@ -28,7 +28,7 @@ use blaze_git::{
 };
 use blaze_git_fetch::{Kind as ObjectKind, Lines, Oid, Pkt, store::Commit};
 use blaze_own::Alloc;
-use bstd::safety::ScopeGuard;
+use blaze_safety::ScopeGuard;
 
 use crate::{
     error::{BgitError, GitOp, git_err},

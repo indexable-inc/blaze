@@ -331,6 +331,8 @@ test "rust.host native tool passes known flags in Zig's words and refuses the re
     const call: Call = .{ .host = "aarch64-apple-darwin", .source = "/s", .out = "/o", .nowhere = "/n" };
     const head = "-fno-sanitize=undefined -ffile-prefix-map=/o=out -ffile-prefix-map=/s=src";
     const good = [_]struct { S, S, S }{
+        // Feature probes link a program. Leave linker selection to the pinned compiler (#3378).
+        .{ "clang", "-O3 /s/probe.c -Wno-unused-parameter -o /o/probe", "cc -target aarch64-macos " ++ head ++ " -O3 /s/probe.c -Wno-unused-parameter -o /o/probe" },
         .{ "cc", "-O3 -I include -include/s/x.h -DX=1 --target=arm64-apple-macosx -mmacosx-version-min=11.0 -c a.c -o /o/a.o", "cc -target aarch64-macos.11.0 " ++ head ++ " -O3 -I include -include/s/x.h -DX=1 -c a.c -o /o/a.o" },
         .{ "clang++", "-arch arm64 -std=c++17 -E x.cc", "c++ -target aarch64-macos " ++ head ++ " -std=c++17 -E x.cc" },
         .{ "cc", "--target=x86_64-apple-macosx10.12 -c a.c", "cc -target x86_64-macos.10.12 " ++ head ++ " -c a.c" },

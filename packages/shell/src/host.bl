@@ -153,7 +153,14 @@ pub fn run_command_line(src: &str, state: EngineState<'static>, opts: RunOpts<'_
         return cancelled_line(state, Vec::new(), String::new(), Vec::new(), None);
     }
     let alloc = Alloc::global();
-    let mut machine = Machine::new(src, state.fork());
+    let cell;
+    let line = if rust_cell::command_cell(src) {
+        cell = format!(":rs {}", src.trim());
+        cell.as_str()
+    } else {
+        src
+    };
+    let mut machine = Machine::new(line, state.fork());
     let mut streamed_lines: Vec<String> = Vec::new();
     let mut current_line = String::new();
     let mut stream_left = MAX_STDOUT_BYTES;

@@ -1,0 +1,10 @@
+//! refused: no method named `create` found
+// A folder granted read only cannot be written: `create` is on `Dir<ReadWrite>` only, so a
+// `main` that takes `data: Dir<ReadOnly>` (blaze_entry::grant) cannot make a file in it.
+use blaze_path::Path;
+use blaze_runtime::Cx;
+use blaze_entry::fs::{Dir, ReadOnly};
+
+pub fn run(cx: &Cx, data: Dir<ReadOnly>, at: &Path) {
+    let _ = data.create(cx, at);
+}

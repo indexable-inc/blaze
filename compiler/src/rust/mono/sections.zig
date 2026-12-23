@@ -177,8 +177,16 @@ pub const Sections = struct {
     /// The statics that hold the functions to call before or after `main`, in their order.
     starts: []const Static = &.{},
     /// The same of the archives, as addresses in the globals. They come after those of the program, as for a linker.
-    natives: std.ArrayList(struct { at: u32, count: u32 }) = .empty,
+    natives: std.ArrayList(Native) = .empty,
     placed: bool = false,
+    pub const Native = struct {
+        at: u32,
+        count: u32,
+        priority: u32,
+        pub fn less(_: void, x: Native, y: Native) bool {
+            return x.priority < y.priority;
+        }
+    };
 
     /// Reserves the sections of all crates of the program and evaluates what they and `#[used]` keep. A program's own
     /// queue calls this before it prepares a body. One that fails names itself in `coverage`, if there is one.
@@ -386,7 +394,7 @@ pub const Sections = struct {
             _ = try b.callIndirect(try b.fnPtr(try instance.pointer()), .void, all[0..count]);
         };
         for (self.natives.items) |s| for (0..s.count) |i| {
-            _ = try b.callIndirect(try b.load64(try b.globalAddr(s.at + @as(u32, @intCast(i)) * 8), 0), .void, &all);
+            _ = try b.callIndirect(try b.load64(try b.globalAddr(s.at + @as(u32, @intCast(i)) * 8), 0), .void, if (queue.out.target == .win64) &.{} else &all);
         };
     }
 };

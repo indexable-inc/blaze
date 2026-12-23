@@ -13,6 +13,15 @@ const library =
     \\pub fn twice(x: u32) -> Option<u32> { x.checked_mul(2) }
     \\#[test]
     \\fn doubles() { assert_eq!(twice(2), Some(4)); }
+    \\/// Any program with the usual rights, and not only a cell, must not see what the process that started it was given.
+    \\#[test] #[cfg(target_os = "macos")]
+    \\fn hides() {
+    \\    unsafe extern "C" { fn getppid() -> i32; fn sysctl(name: *mut i32, n: u32, old: *mut u8, len: *mut usize, new: *mut u8, size: usize) -> i32; }
+    \\    let mut bytes = vec![0u8; 1 << 20];
+    \\    let mut len = bytes.len();
+    \\    let status = unsafe { sysctl([1, 49, getppid()].as_mut_ptr(), 3, bytes.as_mut_ptr(), &mut len, std::ptr::null_mut(), 0) };
+    \\    assert_eq!(status, -1);
+    \\}
     \\#[test]
     \\fn fails() { println!("{{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{{}}}}"); assert_eq!(twice(2), None); }
     \\
@@ -24,13 +33,28 @@ const given = "BLAZE_TEST_GIVEN";
 const canary = "canary-5b1f";
 const sees = "std::env::var(\"" ++ hidden ++ "\").is_ok()";
 const asks = "std::env::var(\"" ++ given ++ "\").unwrap()";
-/// macOS shows the environment of the process above to one that may ask: is the variable in it?
-const looks_above =
-    \\{ unsafe extern "C" { fn getppid() -> i32; fn sysctl(name: *mut i32, n: u32, old: *mut u8, len: *mut usize, new: *mut u8, size: usize) -> i32; }
-    \\let mut bytes = vec![0u8; 1048576]; let mut len = 1048576usize; let mut name = [1i32, 49, unsafe(ffi) { getppid() }];
-    \\let status = unsafe(ffi) { sysctl(name.as_mut_ptr(), 3, bytes.as_mut_ptr(), &mut len, std::ptr::null_mut(), 0) };
-    \\format!("status {status}, seen {}", String::from_utf8_lossy(&bytes).contains("canary-5b1f")) }
+/// macOS shows the environment of every process of a person to one that may ask. A live cell may ask about its own sandbox,
+/// where nothing has the secret. How many of all processes show it?
+const looks_around =
+    \\{ unsafe extern "C" { fn sysctl(name: *mut i32, n: u32, old: *mut u8, len: *mut usize, new: *mut u8, size: usize) -> i32; }
+    \\let mut bytes = vec![0u8; 1048576]; let mut seen = 0u32;
+    \\for pid in 1i32..100000 {
+    \\    let mut len = 1048576usize; let mut name = [1i32, 49, pid];
+    \\    let status = unsafe(ffi) { sysctl(name.as_mut_ptr(), 3, bytes.as_mut_ptr(), &mut len, std::ptr::null_mut(), 0) };
+    \\    if status == 0 && String::from_utf8_lossy(&bytes[..len]).contains("canary-5b1f") { seen += 1; }
+    \\}
+    \\format!("seen in {seen}") }
 ;
+
+/// The same question from outside, about one process.
+fn shows(a: A, pid: std.c.pid_t) !bool {
+    const bytes = try a.alloc(u8, 1 << 20);
+    defer a.free(bytes);
+    var len = bytes.len;
+    var name = [_]c_int{ 1, 49, pid };
+    if (std.c.sysctl(&name, name.len, bytes.ptr, &len, null, 0) != 0) return false;
+    return std.mem.find(u8, bytes[0..len], canary) != null;
+}
 const endless = "{ println!(\"begun\"); let mut n = 1u64; while n != 0 { n = std::hint::black_box(1); } n }";
 
 const Client = struct {
@@ -166,11 +190,15 @@ fn cells(a: A, io: Io, env: *const std.process.Environ.Map, program: S, dir: S, 
     try c.wants("std::net::TcpStream::connect(\"127.0.0.1:9\").map(|_| 1)?", true, if (live) &.{ "Refused Connect 127.0.0.1:9", "--grant net" } else &.{"PermissionDenied"});
 
     try c.wants(sees, false, if (live) &.{ "false\n", "--grant 'env=" ++ hidden ++ "'" } else &.{"false\n"});
-    if (builtin.os.tag == .macos) try c.wants(looks_above, false, &.{"status -1, seen false"});
+    if (builtin.os.tag == .macos) {
+        if (!try shows(a, c.child.id.?)) return error.NothingToHide;
+        try c.wants(looks_around, false, &.{"seen in 0"});
+    }
 
     try c.wants("project.check()", false, &.{"[]"});
     try c.wants("project.sig(\"twice\")", false, &.{"pub fn twice(x: u32) -> Option<u32>"});
     try c.wants("project.test(\"doubles\")", false, &.{"1 passed"});
+    if (builtin.os.tag == .macos) try c.wants("project.test(\"hides\")", false, &.{"1 passed"});
     // It prints a message of the protocol, which must stay text.
     try c.wants("project.test(\"fails\")", true, &.{ "\"jsonrpc\"", "test_failed", "assertion" });
 
@@ -206,10 +234,10 @@ fn cells(a: A, io: Io, env: *const std.process.Environ.Map, program: S, dir: S, 
     try other.send("tools/call", .{ .name = "blaze", .arguments = .{ .code = "{ let mut n = 1u64; while n != 0 { n = std::hint::black_box(1); } n }" } });
     try other.leave();
 
-    // Long enough to compile the cell on a busy machine.
-    var short = try Client.open(a, io, env, program, &.{ "--limit", "15" }, dir);
+    // Long enough to compile the cell on a busy machine: beside the full suite on a runner one takes half a minute.
+    var short = try Client.open(a, io, env, program, &.{ "--limit", "90" }, dir);
     try short.hello();
-    try short.wants(endless, true, &.{ "begun\n", "stopped after 15 s", "--limit SECONDS" });
+    try short.wants(endless, true, &.{ "begun\n", "stopped after 90 s", "--limit SECONDS" });
     try short.wants("1 + 1", false, &.{"2\n"});
     try short.leave();
 
@@ -253,6 +281,8 @@ pub fn main(init: std.process.Init) !u8 {
     }
     const cwd = Io.Dir.cwd();
     const program = try cwd.realPathFileAlloc(io, args[1], a);
+    // Zig keeps it from one run to the next, and then its tests are skipped as unchanged.
+    try cwd.deleteTree(io, args[2]);
     try cwd.createDirPath(io, args[2]);
     const dir = try cwd.realPathFileAlloc(io, args[2], a);
     const root = try cwd.openDir(io, dir, .{});

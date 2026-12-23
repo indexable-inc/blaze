@@ -12,7 +12,7 @@
 //!   followed by a deterministic smooth `tanh` soft limiter guaranteeing `|sample| <= 1.0` and
 //!   zero NaN/Inf.
 
-use bstd::math::{cosf, expf, sinf, sqrtf};
+use blaze_math::{cosf, expf, sinf, sqrtf};
 use blaze_own::{Alloc, DropWith, LinearGuard, cap::CompactVec};
 
 use crate::{

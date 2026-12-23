@@ -94,5 +94,7 @@ jobs:
               file = Path(raw.decode("utf-8"))
               require(safe_path(str(file)) and not file.is_symlink() and file.is_file(), "invalid package file")
               print(f"Checking {file}", flush=True)
-              verify(*index[file.parent.name])
+              # Without a pin the source is in this repository.
+              if file.parent.name in index:
+                  verify(*index[file.parent.name])
           PY

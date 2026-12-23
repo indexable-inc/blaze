@@ -1,9 +1,7 @@
 //! The named atomics against a model, in the order the tape draws: a `PublishOnce` keeps its
 //! first value and gives every later one back, a `Counter` totals its adds and `take` empties
 //! it, a `Flag` says whether it was set, and a `Seq` steps up by one from each step taken.
-//! These are their meanings, on one thread; their memory orderings, chosen inside each type,
-//! are argued in its doc and not tested here (bstd's simulation runs one thread; blaze-check's
-//! interleaving of atomics is not wired into bstd).
+//! Under `blaze_check`, weak-memory tests also exercise publication, snapshots and handoff.
 //!
 //! Plant: [`Plant::PublishOnceOverwrites`], a second `set` that replaces the published value.
 
@@ -103,4 +101,86 @@ fn the_oracle_catches_a_publish_once_that_overwrites() {
         let plan = plan(tape);
         run(&plan, plant).map_err(|why| Broke::Oracle(format!("{why}\nplan {plan:?}")))
     });
+}
+
+#[cfg(blaze_check)]
+mod sharing {
+    use crate::{PublishOnce, Slot};
+    use blaze_check::{Builder, sync::Arc, thread};
+
+    fn all(run: impl Fn() + 'static) {
+        let mut model = Builder::new();
+        model.max_preemptions = None;
+        model.random = None;
+        model.replay = None;
+        model.check(run);
+    }
+
+    #[test]
+    fn a_torn_pair_never_escapes() {
+        all(|| {
+            let cell = Arc::new(crate::Snapshot::new([0, 255]));
+            let writer = Arc::clone(&cell);
+            let child = thread::spawn(move || writer.replace(&[255, 0]));
+            assert!(matches!(cell.read(), None | Some([0, 255]) | Some([255, 0])));
+            assert_eq!(child.join().unwrap(), Ok(()));
+            assert_eq!(cell.read(), Some([255, 0]));
+        });
+    }
+
+    #[test]
+    fn publication_is_complete_and_permanent() {
+        all(|| {
+            let cell = Arc::new(PublishOnce::new());
+            let writer = Arc::clone(&cell);
+            let child = thread::spawn(move || writer.set(23u32));
+            let seen = cell.get().copied();
+            let mine = cell.set(41);
+            let other = child.join().unwrap();
+            assert_ne!(mine.is_ok(), other.is_ok());
+            let winner = if mine.is_ok() { 41 } else { 23 };
+            assert_eq!(cell.get(), Some(&winner));
+            if let Some(first) = seen {
+                assert_eq!(first, winner);
+            }
+        });
+    }
+
+    #[test]
+    fn either_taker_can_win_and_release_the_slot_for_reuse() {
+        all(|| {
+            let slot = Arc::new(Slot::empty());
+            let peer = Arc::clone(&slot);
+            let child = thread::spawn(move || {
+                let put = peer.put(1u32);
+                (put.err(), peer.take())
+            });
+            let rejected = slot.put(2).err();
+            let taken = slot.take();
+            let (other, theirs) = child.join().unwrap();
+            let values = [rejected, taken, other, theirs, slot.take()];
+            for word in [1, 2] {
+                assert_eq!(values.iter().filter(|v| **v == Some(word)).count(), 1);
+            }
+        });
+    }
+}
+
+#[test]
+fn shared_inputs_match_an_optional_value_across_reuse() {
+    let words = [0u64, 1, u64::MAX, 1 << 63];
+    let slot = crate::Slot::empty();
+    let mut old = None;
+    let mut seed = 37u64;
+    for i in 0..1024 {
+        seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1);
+        let word = &words[i % words.len()];
+        if seed >> 63 == 0 {
+            let expected = if old.is_some() { Err(word) } else { old = Some(word); Ok(()) };
+            assert_eq!(slot.put(word), expected);
+        } else {
+            assert_eq!(slot.take(), old.take());
+        }
+    }
+    assert_eq!(slot.take(), old);
 }

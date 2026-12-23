@@ -1,5 +1,5 @@
-//! The `Threads` layout (std.md, "`Threads`: the runtime of every bstd program"): a
-//! thread-per-core pool that every bstd program, and the compiler's driver, runs its tasks on.
+//! The `Threads` layout (std.md, "`Threads`: the runtime of every runtime program"): a
+//! thread-per-core pool that every runtime program, and the compiler's driver, runs its tasks on.
 //!
 //! - **Workers.** At most one OS thread per core the [`Topology`] names, started and stopped
 //!   by `crate::rt` (the only module that names std's threads); this module is the pool's
@@ -11,7 +11,7 @@
 //!   workers start in proportion to queued work).
 //! - **Queues** (all bounded, never grown: std.md's backpressure rule). Each worker has a
 //!   one-task LIFO slot that only it reads, a Chase-Lev deque of [`DEQUE`] slots
-//!   (task/deque.bl) that the others steal from, a mailbox `must_overlap` hands a reserved
+//!   (/packages/work-queue/src/deque.bl) that the others steal from, a mailbox `must_overlap` hands a reserved
 //!   worker its task through, and a small pinned queue for a task that must run on that worker
 //!   ([`crate::task::PerWorker::fold`]'s visits). Each group of workers sharing a last-level
 //!   cache has two injection queues of [`INJECT`] each, foreground and background, for tasks
@@ -21,14 +21,14 @@
 //!   runs its task inline, at once (never waits for room, never drops).
 //! - **Search order** of a foreground worker: its mailbox, its pinned queue, its LIFO slot (at
 //!   most [`LIFO_RUN`] times in a row), its deque, its group's foreground queue; then, counted as
-//!   a searcher (task/idle.bl), half of each victim's deque in its own group, then in the
+//!   a searcher (/packages/work-queue/src/idle.bl), half of each victim's deque in its own group, then in the
 //!   others, the other groups' foreground queues, and only then the background queues, its own
 //!   group's first. A background worker looks at the background queues before the foreground
 //!   ones. So a background task never starts on a foreground worker while foreground work is
 //!   queued where that worker looks.
 //! - **Idle.** A worker that finds nothing spins [`SPIN_ROUNDS`] looks, then parks on its
 //!   `Parker` for at most [`PARK_SLICE`] (a heartbeat: rule 18), by the protocol of
-//!   task/idle.bl that loses no wake and wakes at most one worker per spawn.
+//!   /packages/work-queue/src/idle.bl that loses no wake and wakes at most one worker per spawn.
 //! - **Per-worker state** is padded to [`LINE`], the target's cache line.
 
 use alloc::{alloc::Global, boxed::Box};
@@ -52,24 +52,19 @@ use blaze_own::{Arc, Vec, VecDeque};
 
 use super::{
     TaskError,
-    claim::{Claim, ClaimPlant, Start},
-    deque::{Deque, DequePlant, Steal},
-    idle::{BITMAP_WORDS, Idle, IdlePlant, Mark, Woke},
-    ring::{self, PoolPlant, RingEnd},
-    seat::{Current, Named, Seats},
+    ring,
+    seat::{Current, Named},
 };
 use crate::cx::{Canceller, Here};
 use blaze_int::idx;
-
-/// Cache-line isolation stride: 128 bytes unconditionally across Apple Silicon, EPYC, and Graviton 5
-/// so adjacent-line spatial prefetchers never false-share hot atomics or per-group queues at 128 cores.
-pub(crate) const LINE: usize = 128;
-
-/// A value alone on its 128-byte cache-line pair ([`LINE`]).
-#[repr(align(128))]
-pub(crate) struct Padded<T>(pub(crate) T);
-
-const _: () = assert!(align_of::<Padded<u8>>() == LINE, "Padded's alignment is the target's line");
+use blaze_work_queue::{
+    CachePadded, LINE,
+    claim::{Claim, ClaimPlant, Start},
+    deque::{Deque, DequePlant, Steal},
+    idle::{BITMAP_WORDS, Idle, IdlePlant, Mark, Woke},
+    ring::{PoolPlant, RingEnd, end_task},
+    seat::Seats,
+};
 
 /// How many times in a row a worker runs the task in its LIFO slot before it looks at its
 /// deque: a spawn-then-join pair ping-pongs through the slot without touching the deque, and
@@ -179,7 +174,7 @@ mod find_tests;
 /// The type-erased head of every queued task (a [`Job`]): what a queue holds a pointer to.
 #[repr(C)]
 pub(crate) struct Header {
-    /// Who may start it, and whether it ended (task/claim.bl): a worker, or for an open task
+    /// Who may start it, and whether it ended (/packages/work-queue/src/claim.bl): a worker, or for an open task
     /// its joiner running it inline; never the joiner of a reserved (`must_overlap`) one.
     claim: Claim,
     /// Runs the claimed task's body on `Here` and marks it done.
@@ -189,7 +184,7 @@ pub(crate) struct Header {
     /// Gives up one reference to the job.
     release: unsafe fn(NonNull<Header>),
     pub(crate) name: &'static str,
-    /// The ring of the batch whose spawn made it (task/ring.bl): it ends into it. Written at
+    /// The ring of the batch whose spawn made it (/packages/work-queue/src/ring.bl): it ends into it. Written at
     /// the making, before the job is published.
     ring: Option<RingEnd<Header>>,
     /// Its index in its batch, set by the batch on the scope's thread after the spawn and read
@@ -246,7 +241,7 @@ impl JobPtr {
 /// What a scope shares with the threads that run its tasks.
 pub(crate) struct Tally {
     /// Its tasks queued or running away from the scope's thread, not yet done.
-    running: Padded<AtomicUsize>,
+    running: CachePadded<AtomicUsize>,
     /// The failure of the lowest spawn index: the one `Inline` would have kept, since it runs
     /// tasks in spawn order (so a scope fails the same under every layout).
     failed: Lock<Option<(u32, TaskError)>>,
@@ -256,10 +251,10 @@ pub(crate) struct Tally {
     policy: super::FailurePolicy,
     /// The scope's thread parks here while it waits for a task; only that thread parks on it,
     /// isolated onto its own 128-byte line away from `joins`.
-    owner: Padded<Parker>,
+    owner: CachePadded<Parker>,
     /// What the scope's joins did, and how many of its tasks ended (task/help.bl), padded onto
     /// its own 128-byte line so concurrent task completions never false-share with `owner`.
-    joins: Padded<super::help::Joins>,
+    joins: CachePadded<super::help::Joins>,
 }
 
 const _: () = assert!(core::mem::offset_of!(Tally, owner) % LINE == 0);
@@ -276,12 +271,12 @@ impl Tally {
     ) -> Arc<Tally, Global> {
         Arc::new_in(
             Tally {
-                running: Padded(AtomicUsize::new(0)),
-                failed: Lock::new("bstd.task.failed", None),
+                running: CachePadded(AtomicUsize::new(0)),
+                failed: Lock::new("runtime.task.failed", None),
                 cancel,
                 policy,
-                owner: Padded(Parker::new()),
-                joins: Padded(super::help::Joins::new()),
+                owner: CachePadded(Parker::new()),
+                joins: CachePadded(super::help::Joins::new()),
             },
             Global,
         )
@@ -382,7 +377,7 @@ impl<T> Queued<T> {
     }
 
     /// Takes the task to run it on this thread, if no worker started it and it is not reserved
-    /// for one (task/claim.bl): `Some` with what it made.
+    /// for one (/packages/work-queue/src/claim.bl): `Some` with what it made.
     pub(crate) fn run_here(&self, here: Here) -> Option<Ran<T>> {
         let header = self.header();
         if !header.claim.by_joiner() {
@@ -436,20 +431,20 @@ impl<T> Queued<T> {
 
     /// Drops what it made, if it is still held: once [`Queued::done`].
     pub(crate) fn drop_out(&self) {
-        assert!(self.done(), "bstd::task::threads: a task's result dropped before it ended");
+        assert!(self.done(), "blaze_runtime::task::threads: a task's result dropped before it ended");
         // SAFETY: as `take`'s.
         drop(unsafe { (*self.head.as_ref().out.get()).take() });
     }
 
     /// What it made, once [`Queued::done`].
     pub(crate) fn take(&self) -> Ran<T> {
-        assert!(self.done(), "bstd::task::threads: a task's result taken before it ended");
+        assert!(self.done(), "blaze_runtime::task::threads: a task's result taken before it ended");
         // SAFETY: done, so the runner wrote the result before its `Release` store of `DONE`,
         // which `done`'s `Acquire` saw; nothing writes it after, and only this handle reads it.
         let out = unsafe { (*self.head.as_ref().out.get()).take() };
         match out {
             Some(ran) => ran,
-            None => unreachable!("bstd::task::threads: a task's result was taken twice"),
+            None => unreachable!("blaze_runtime::task::threads: a task's result was taken twice"),
         }
     }
 }
@@ -515,7 +510,7 @@ where
     // SAFETY: claimed, so this thread alone touches the body, once.
     let body = unsafe { (*job.body.get()).take() };
     let Some(body) = body else {
-        unreachable!("bstd::task::threads {}: a claimed task had no body", job.head.header.name)
+        unreachable!("blaze_runtime::task::threads {}: a claimed task had no body", job.head.header.name)
     };
     let ran = body(here);
     // SAFETY: claimed and not yet done: this thread alone touches the result until the store
@@ -523,7 +518,7 @@ where
     unsafe { *job.head.out.get() = Some(ran) };
     // SAFETY: a ring is its batch's, which holds this job's handle (and so finishes this task)
     // before the ring drops.
-    unsafe { ring::end_task(job.head.header.ring, header, PoolPlant::None, || job.head.header.claim.finish(), || job.head.tally.ended()) };
+    unsafe { end_task(job.head.header.ring, header, PoolPlant::None, || job.head.header.claim.finish(), || job.head.tally.ended()) };
 }
 
 /// Drops a claimed job's body unrun and marks it done, with no result.
@@ -537,7 +532,7 @@ unsafe fn discard<F, T>(header: NonNull<Header>) {
     // SAFETY: claimed, so this thread alone touches the body.
     drop(unsafe { (*job.body.get()).take() });
     // SAFETY: as in `run`.
-    unsafe { ring::end_task(job.head.header.ring, header, PoolPlant::None, || job.head.header.claim.finish(), || job.head.tally.ended()) };
+    unsafe { end_task(job.head.header.ring, header, PoolPlant::None, || job.head.header.claim.finish(), || job.head.tally.ended()) };
 }
 
 /// Gives up one reference to a job.
@@ -597,8 +592,8 @@ struct GroupState {
     class: Class,
     /// Lock-free mirrored queue lengths (updated under each queue's lock) so `take` fast-paths
     /// empty queues and `Pool::visible` checks all groups with zero mutex acquisitions at 128 cores.
-    fg_len: Padded<AtomicUsize>,
-    bg_len: Padded<AtomicUsize>,
+    fg_len: CachePadded<AtomicUsize>,
+    bg_len: CachePadded<AtomicUsize>,
     foreground: Lock<VecDeque<JobPtr, Global>>,
     background: Lock<VecDeque<JobPtr, Global>>,
 }
@@ -616,7 +611,7 @@ struct FoundJob {
 /// The pool's shared state, made from the machine's topology when the pool is first asked
 /// anything about its workers ([`Pool::shared`]).
 struct Shared {
-    workers: Vec<Padded<Worker>, Global>,
+    workers: Vec<CachePadded<Worker>, Global>,
     groups: Vec<GroupState, Global>,
     /// Indices of `Class::Foreground` groups (or all groups if none is foreground), cached inline
     /// up to [`FG_GROUPS_INLINE`] so outside foreground spawns stay on P-core groups on hybrid
@@ -626,14 +621,14 @@ struct Shared {
     idle: Idle,
     /// Monotonic bitmap of started worker threads (up to 512 workers): paired with
     /// [`Idle::parked_mask`] so [`Pool::notify`] wakes a started parked worker in O(1).
-    started_mask: [Padded<AtomicU64>; BITMAP_WORDS],
-    stop: Padded<AtomicBool>,
+    started_mask: [CachePadded<AtomicU64>; BITMAP_WORDS],
+    stop: CachePadded<AtomicBool>,
     /// The group an outside spawn goes to next (round robin).
-    next_group: Padded<AtomicU32>,
+    next_group: CachePadded<AtomicU32>,
     /// Whether each thread pins itself to its core (Linux) or sets its class's QoS (macOS).
     pin: bool,
-    /// The seats of joiners outside the pool that steal (task/seat.bl).
-    seats: Padded<Seats>,
+    /// The seats of joiners outside the pool that steal (/packages/work-queue/src/seat.bl).
+    seats: CachePadded<Seats>,
 }
 
 /// A joiner outside the pool's seat ([`Pool::adopt`]): while held, it steals from the workers'
@@ -670,7 +665,7 @@ struct Lazy {
     /// Where a stop waits for the last worker to leave.
     stopper: Parker,
     /// How many workers' threads have reached their loops: a test waits for all, since an
-    /// unstarted worker is counted parked too (task/idle.bl).
+    /// unstarted worker is counted parked too (/packages/work-queue/src/idle.bl).
     #[cfg(test)]
     arrived: AtomicU32,
 }
@@ -696,7 +691,7 @@ pub(crate) type Reader = fn() -> Topology;
 
 /// A handle on the pool: cloned into every context that spawns on it.
 #[derive(Clone)] // clone: an `Arc` handle
-pub(crate) struct Pool(Arc<Lazy, Global>);
+pub struct Pool(Arc<Lazy, Global>);
 
 const _: () = {
     const fn crosses<T: Send + Sync>() {}
@@ -722,7 +717,7 @@ pub struct Stuck {
 
 impl fmt::Display for Hung {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "bstd::task::threads: the pool stopped with workers that did not (rule bounded-progress):")?;
+        write!(f, "blaze_runtime::task::threads: the pool stopped with workers that did not (rule bounded-progress):")?;
         for stuck in &self.stuck {
             match &stuck.broken {
                 Some(why) => write!(f, " worker {} broke: {why};", stuck.worker)?,
@@ -743,7 +738,7 @@ pub(crate) struct Full(pub(crate) JobPtr);
 impl Pool {
     /// The pool of `topology`, its tables made now and no thread of it started: `starter`
     /// starts each worker's at the first wake that reaches it, and until then the worker is
-    /// parked (task/idle.bl, "A worker whose thread has not started is parked"). A test's pool.
+    /// parked (/packages/work-queue/src/idle.bl, "A worker whose thread has not started is parked"). A test's pool.
     pub(crate) fn new(topology: &Topology, clock: Monotonic, plants: Plants, starter: Starter) -> Pool {
         let made = Box::into_raw_with_allocator(Box::new_in(Pool::make(topology, plants), Global)).0;
         Pool::with(AtomicPtr::new(made), None, clock, plants, starter)
@@ -820,13 +815,13 @@ impl Pool {
             let len = u32::try_from(group.cpus.len()).unwrap_or(u32::MAX);
             let at = u32::try_from(at).unwrap_or(u32::MAX);
             for &cpu in group.cpus.iter() {
-                workers.push(Padded(Worker {
+                workers.push(CachePadded(Worker {
                     cpu,
                     lifo: AtomicPtr::new(ptr::null_mut()),
                     lifo_run: AtomicU32::new(0),
                     deque: Deque::new(plants.deque),
                     mailbox: AtomicPtr::new(ptr::null_mut()),
-                    pinned: Lock::new("bstd.task.pinned", VecDeque::with_capacity_in(PINNED, Global)),
+                    pinned: Lock::new("runtime.task.pinned", VecDeque::with_capacity_in(PINNED, Global)),
                     pinned_count: AtomicU32::new(0),
                     mark: Mark::unstarted(),
                     parker: Parker::new(),
@@ -835,7 +830,7 @@ impl Pool {
                     current: Current::new(),
                     thread: AtomicBool::new(false),
                     exited: AtomicBool::new(false),
-                    broken: Lock::new("bstd.task.broken", None),
+                    broken: Lock::new("runtime.task.broken", None),
                     stole_near: AtomicU64::new(0),
                     stole_far: AtomicU64::new(0),
                     steal_cursor: AtomicU32::new(cpu.wrapping_mul(0x9E37_79B1)),
@@ -845,10 +840,10 @@ impl Pool {
                 first,
                 len,
                 class: group.class,
-                fg_len: Padded(AtomicUsize::new(0)),
-                bg_len: Padded(AtomicUsize::new(0)),
-                foreground: Lock::new("bstd.task.inject", VecDeque::with_capacity_in(INJECT, Global)),
-                background: Lock::new("bstd.task.inject.background", VecDeque::with_capacity_in(INJECT, Global)),
+                fg_len: CachePadded(AtomicUsize::new(0)),
+                bg_len: CachePadded(AtomicUsize::new(0)),
+                foreground: Lock::new("runtime.task.inject", VecDeque::with_capacity_in(INJECT, Global)),
+                background: Lock::new("runtime.task.inject.background", VecDeque::with_capacity_in(INJECT, Global)),
             });
             first += len;
         }
@@ -879,11 +874,11 @@ impl Pool {
             fg_groups,
             fg_group_count,
             idle: Idle::unstarted_for(count, group_count, plants.idle),
-            started_mask: [const { Padded(AtomicU64::new(0)) }; BITMAP_WORDS],
-            stop: Padded(AtomicBool::new(false)),
-            next_group: Padded(AtomicU32::new(0)),
+            started_mask: [const { CachePadded(AtomicU64::new(0)) }; BITMAP_WORDS],
+            stop: CachePadded(AtomicBool::new(false)),
+            next_group: CachePadded(AtomicU32::new(0)),
             pin: topology.pin,
-            seats: Padded(Seats::new()),
+            seats: CachePadded(Seats::new()),
         }
     }
 
@@ -891,7 +886,7 @@ impl Pool {
     /// `Reserved`), and starts its thread if it has none: the first caller for that worker, of
     /// any thread, calls the starter, once (the compare-and-swap); every other only unparks.
     /// The unpark comes first and is a token, so a thread started after it, or still starting,
-    /// finds its wake: its first act reads the mark as after a park (task/idle.bl).
+    /// finds its wake: its first act reads the mark as after a park (/packages/work-queue/src/idle.bl).
     fn rouse(&self, at: usize) {
         let shared = self.shared();
         let Some(slot) = shared.workers.get(at) else {
@@ -949,7 +944,7 @@ impl Pool {
             if until.passed(lazy.clock.now()) {
                 return Ok(false);
             }
-            lazy.stopper.park("bstd.rt.pool.stop", Some(until), &lazy.clock)?;
+            lazy.stopper.park("runtime.rt.pool.stop", Some(until), &lazy.clock)?;
         }
         Ok(true)
     }
@@ -1238,7 +1233,7 @@ impl Pool {
     }
 
     /// Runs a task [`Pool::lend`] gave, on the joining thread `here`, if nobody started it
-    /// since (the joiner's claim: task/claim.bl), then gives up the queue's reference: whether
+    /// since (the joiner's claim: /packages/work-queue/src/claim.bl), then gives up the queue's reference: whether
     /// it ran here. Its body catches its own error or panic and records it in its own scope, so
     /// a failure is that task's, never this thread's.
     pub(crate) fn run_lent(&self, here: Here, job: JobPtr) -> bool {
@@ -1257,7 +1252,7 @@ impl Pool {
     }
 
     /// A seat for a joiner outside the pool, if one is free and the pool's tables are made
-    /// (task/seat.bl): held for the join's length, given back before it parks.
+    /// (/packages/work-queue/src/seat.bl): held for the join's length, given back before it parks.
     pub(crate) fn adopt(&self) -> Option<Seat<'_>> {
         let shared = self.made()?;
         let at = shared.seats.0.take()?;
@@ -1333,7 +1328,7 @@ impl Pool {
         let shared = self.shared();
         let at_idx = usize::try_from(at).unwrap_or(0);
         let worker = &shared.workers[idx(at)].0;
-        // The thread was parked before it existed (task/idle.bl): it comes back as from a
+        // The thread was parked before it existed (/packages/work-queue/src/idle.bl): it comes back as from a
         // park, a searcher if a spawn woke it, its mailbox first if it was reserved.
         let mut searching = shared.idle.back_at(at_idx, &worker.mark) == Woke::Searching;
         #[cfg(test)]
@@ -1403,7 +1398,7 @@ impl Pool {
                 continue;
             }
             searching = false;
-            // The re-check after the fence: every queue once more (task/idle.bl).
+            // The re-check after the fence: every queue once more (/packages/work-queue/src/idle.bl).
             let woke = if self.visible(at) {
                 shared.idle.abort_park_at(at_idx, &worker.mark, was_searching)
             } else if shared.stop.0.load(Ordering::Acquire) {
@@ -1413,7 +1408,7 @@ impl Pool {
                 // sleep (avoiding per-park madvise/re-fault thrashing during active parallel waves).
                 blaze_mem::frame::settle_spare();
                 let clock = &self.0.clock;
-                let parked = worker.parker.park_for("bstd.task.worker.idle", PARK_SLICE, clock);
+                let parked = worker.parker.park_for("runtime.task.worker.idle", PARK_SLICE, clock);
                 let woke = shared.idle.back_at(at_idx, &worker.mark);
                 if let Err(why) = parked {
                     *worker.broken.lock() = Some(why);
@@ -1438,7 +1433,7 @@ impl Pool {
         worker.mark.took_mailbox();
         match NonNull::new(job) {
             Some(job) => self.run_job(at, JobPtr(job)),
-            None => unreachable!("bstd::task::threads worker {at}: reserved with an empty mailbox"),
+            None => unreachable!("blaze_runtime::task::threads worker {at}: reserved with an empty mailbox"),
         }
     }
 
@@ -1698,7 +1693,7 @@ impl Drop for Shared {
         for job in left {
             // SAFETY: the queue's reference, taken out of its queue here.
             let head = unsafe { job.0.as_ref() };
-            assert!(!head.claim.by_worker(), "bstd::task::threads: the pool stopped with task {} never run", head.name);
+            assert!(!head.claim.by_worker(), "blaze_runtime::task::threads: the pool stopped with task {} never run", head.name);
             // SAFETY: the queue's reference, given up once.
             unsafe { (head.release)(job.0) };
         }

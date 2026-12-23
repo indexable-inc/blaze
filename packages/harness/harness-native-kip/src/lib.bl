@@ -21,7 +21,7 @@ use model::{MAX_INKS, MAX_PARTS, Model, Vertex, VoxelsError};
 use rig::{Affine, Pose, Rig};
 // The one std seam left: Kip's character is parsed once into a process static (`Character::kip`), which W3's
 // harness-native-render reads from its systems. It becomes a field of render's mascot state, built once from the heap
-// grant, when `Model` moves onto blaze-own (the harness-bstd report lists the steps).
+// grant, when `Model` moves onto blaze-own (the harness-runtime report lists the steps).
 use std::sync::{Arc, OnceLock};
 
 /// Kip, as checked in.

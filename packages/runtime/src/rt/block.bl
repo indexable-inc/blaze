@@ -2,7 +2,7 @@
 //! (packages/runtime/std.md, "What a program pays for at start"). Nothing is copied: the
 //! arguments are checked to be UTF-8 and kept as `&'static str`s over the kernel's bytes, and the
 //! environment's pointer array is taken as `&'static CStr`s; a variable is found by a scan when
-//! asked ([`crate::env::Env`]).
+//! asked.
 //!
 //! Where each comes from:
 //! - macOS: a C entry supplies its own arguments, which can differ from the host's in a JIT.
@@ -17,7 +17,7 @@
 //! The environment's pointer array is copied here (pointers only), so a later change of the
 //! array is not seen. The one assumption: no code in the process replaced a variable before this
 //! snapshot with a string it later frees (`setenv`/`putenv` from a library's constructor, or
-//! Rust's `set_var`, which is `unsafe` for this reason and which bstd never calls).
+//! Rust's `set_var`, which is `unsafe` for this reason and which runtime never calls).
 
 use alloc::{boxed::Box, format, string::String, vec::Vec};
 use core::ffi::CStr;
@@ -25,8 +25,9 @@ use core::ffi::CStr;
 use core::ffi::{c_char, c_int};
 
 /// The command line and environment the process was started with, for its whole life.
-pub(crate) struct Block {
-    pub(crate) args: Box<[&'static str]>,
+pub struct Block {
+    /// Arguments in their original order.
+    pub args: Box<[&'static str]>,
     pub(crate) env: Box<[&'static CStr]>,
 }
 
@@ -91,14 +92,14 @@ fn raw() -> Result<(c_int, *const *const c_char, *const *const c_char), String> 
 fn raw() -> Result<(c_int, *const *const c_char, *const *const c_char), String> {
     glibc::get().ok_or_else(|| {
         // alloc: an error's message.
-        String::from("bstd::rt: glibc never called the start block's `.init_array` entry, so the command line is not known")
+        String::from("runtime::rt: glibc never called the start block's `.init_array` entry, so the command line is not known")
     })
 }
 
 #[cfg(not(any(target_os = "macos", windows, all(target_os = "linux", target_env = "gnu"))))]
 fn raw() -> Result<(c_int, *const *const c_char, *const *const c_char), String> {
     // alloc: an error's message.
-    Err(String::from("bstd::rt: this target's start block is not read yet (macOS and Linux with glibc are)"))
+    Err(String::from("runtime::rt: this target's start block is not read yet (macOS and Linux with glibc are)"))
 }
 
 /// Parses a Windows UTF-16 command line (`GetCommandLineW`) using Win32 `CommandLineToArgvW`
@@ -235,23 +236,14 @@ pub(crate) fn read() -> Result<&'static Block, String> {
     decode()
 }
 
-/// Like [`crate::entry::run_with_heap_at`], using the C entry's arguments even when
-/// libSystem belongs to a different program hosting this one.
+/// Reads a C entry's arguments with libSystem's process environment.
 ///
 /// # Safety
-/// `argc` must be nonnegative and `argv` must contain that many pointers to immutable
-/// NUL-terminated strings that remain valid for the lifetime of this program.
+/// The vector must have `argc` entries and its strings must live until exit.
 #[cfg(target_os = "macos")]
-pub unsafe fn run_with_argv<R: crate::entry::Outcome>(
-    os: &'static blaze_core::Os,
-    argc: c_int,
-    argv: *const *const c_char,
-    level: fn(&crate::args::Args) -> crate::telemetry::Level,
-    main: impl FnOnce(&crate::cx::Cx, crate::io::Io, crate::mem::Heap) -> R,
-) -> super::Exit {
+pub unsafe fn read_argv(argc: c_int, argv: *const *const c_char) -> Result<&'static Block, String> {
     // SAFETY: the caller supplies main's vector. libSystem owns the environment as in raw().
-    let start = || unsafe { decode(argc, argv, (*darwin::_NSGetEnviron()).cast_const().cast()) };
-    super::run_from_start(os, start, level, main)
+    unsafe { decode(argc, argv, (*darwin::_NSGetEnviron()).cast_const().cast()) }
 }
 
 /// The vectors must be readable during this call and their strings must live until exit.
@@ -301,7 +293,7 @@ fn decode() -> Result<&'static Block, String> {
     let mut env = Vec::new();
     let mut bad_arg = None;
     {
-        let shared = crate::entry::process_heap().shared();
+        let shared = super::process_heap(blaze_own::Heap::process()).shared();
         let mut slab = blaze_own::Vec::<u8, _>::new_in(shared);
         let mut arg_spans = blaze_own::Vec::<(usize, usize), _>::new_in(shared);
         let mut env_spans = blaze_own::Vec::<(usize, usize), _>::new_in(shared);
@@ -396,17 +388,17 @@ fn decode() -> Result<&'static Block, String> {
             args.reserve(arg_spans.len());
             for &(start, len) in arg_spans.iter() {
                 let bytes = static_bytes.get(start..).and_then(|tail| tail.get(..len))
-                    .ok_or_else(|| String::from("bstd::rt: invalid Windows argument span"))?;
+                    .ok_or_else(|| String::from("runtime::rt: invalid Windows argument span"))?;
                 let text = core::str::from_utf8(bytes)
-                    .map_err(|_| String::from("bstd::rt: invalid UTF-8 in decoded Windows argument"))?;
+                    .map_err(|_| String::from("runtime::rt: invalid UTF-8 in decoded Windows argument"))?;
                 args.push(text);
             }
             env.reserve(env_spans.len());
             for &(start, len) in env_spans.iter() {
                 let bytes = static_bytes.get(start..).and_then(|tail| tail.get(..len))
-                    .ok_or_else(|| String::from("bstd::rt: invalid Windows environment span"))?;
+                    .ok_or_else(|| String::from("runtime::rt: invalid Windows environment span"))?;
                 let entry = CStr::from_bytes_with_nul(bytes)
-                    .map_err(|_| String::from("bstd::rt: invalid NUL in decoded Windows environment entry"))?;
+                    .map_err(|_| String::from("runtime::rt: invalid NUL in decoded Windows environment entry"))?;
                 env.push(entry);
             }
         }
@@ -427,7 +419,7 @@ fn finish(
         };
         // alloc: an error's message.
         return Err(format!(
-            "bstd::entry: argument {at} of the command line is not UTF-8 at byte {offset} ({}): `Args` holds text",
+            "blaze_runtime::rt: argument {at} of the command line is not UTF-8 at byte {offset} ({}): `Args` holds text",
             shown.to_string_lossy()
         ));
     }
@@ -462,10 +454,9 @@ mod tests {
         let path = super::super::std::env::var("PATH").expect("a test runs with PATH set");
         let found = block.env.iter().find_map(|it| it.to_bytes().strip_prefix(b"PATH=")).expect("PATH in the block");
         assert_eq!(found, path.as_bytes());
-        let env = crate::env::Env::new(crate::env::Vars::process(block), crate::Plant::None);
-        let name = crate::env::VarName::new("PATH").expect("a name");
-        assert_eq!(env.get(&name), Ok(Some(path.as_str())), "`Env` finds it by a scan of the block");
-        let args = crate::args::Args::new(crate::args::ArgList::process(block));
+        let env = crate::io::Vars::process(block);
+        assert_eq!(env.get("PATH"), Some(path.as_str()));
+        let args = crate::io::ArgList::process(block);
         assert_eq!(args.get(0), std_args.first().map(alloc::string::String::as_str));
     }
 

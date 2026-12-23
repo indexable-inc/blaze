@@ -1,4 +1,4 @@
-//! Decode the private report trailer written by std in live_effects.rs.
+//! Decode the private report trailer written by the session report.
 //! No byte of stdout or stderr is ever passed here.
 const std = @import("std");
 const events = @import("../project/events.zig");

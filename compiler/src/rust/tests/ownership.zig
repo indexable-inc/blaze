@@ -19,6 +19,8 @@ const base = closure[0..std.mem.indexOf(u8, closure, "#[unsafe(no_mangle)]").?] 
     \\pub enum Result<T,E> { #[lang="Ok"] Ok(T), #[lang="Err"] Err(E) }
     \\pub use Result::*;
     \\#[lang="iterator"] pub trait Iterator { type Item; #[lang="next"] fn next(&mut self) -> Option<Self::Item>; }
+    \\#[lang="panic_const_add_overflow"] fn add_overflow()->!{loop{}}
+    \\#[lang="panic_const_sub_overflow"] fn sub_overflow()->!{loop{}}
     \\pub fn sum(a:i32,b:i32)->i32 { a+b }
     \\pub fn tick(n:&mut i32)->i32 { *n = *n+1; *n }
     \\
@@ -59,7 +61,7 @@ fn runPair(rows: *programs.Rows, comptime pair: Pair) void {
 }
 
 test "rust.ownership an upstream generic copies a caller-defined type during instance flow" {
-    // A linear type in the dependency enables instance checks, as in bstd.
+    // A linear type in the dependency enables instance checks, as in blaze_runtime.
     const library = base ++
         \\#[blaze::linear] pub struct Token(pub i32);
         \\pub fn copied<T: Duplicable>(value: &T) -> T { *value }
@@ -774,7 +776,7 @@ test "rust.ownership text keeps typed holes and a constant template without allo
         \\#[macro_export] #[rustc_diagnostic_item="format_macro"]
         \\macro_rules! format { ($($arg:tt)*) => { $crate::render!($($arg)*) } }
         \\#[rustc_intrinsic] const fn blaze_text_template<F>() -> &'static str;
-        \\#[rustc_intrinsic] const unsafe fn transmute<T,U>(x:T)->U;
+        \\#[rustc_intrinsic] fn size_of_val<T: PointeeSized>(v: &T) -> usize;
         \\#[rustc_diagnostic_item="blaze_text"]
         \\pub trait Text { type Holes; const TEMPLATE: &'static str; fn holes(&self)->&Self::Holes; }
         \\impl<F,H> Text for (F,H) {
@@ -784,7 +786,7 @@ test "rust.ownership text keeps typed holes and a constant template without allo
         \\}
         \\pub struct Id(pub i32);
         \\pub fn sql<'a,T:Text<Holes=(&'a Id,&'a i32)>>(t:T)->i32 {
-        \\    let (_,len): (*const u8,usize) = unsafe { transmute(T::TEMPLATE) };
+        \\    let len = size_of_val(T::TEMPLATE);
         \\    if len != 17 { return 1; }
         \\    sum(t.holes().0.0, *t.holes().1)
         \\}

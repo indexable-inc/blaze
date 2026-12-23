@@ -181,7 +181,7 @@ impl PrimListKind {
     }
 
     /// Resolves a bare or standard-qualified constant path (e.g. `"PRIM_TYPES"`,
-    /// `"bstd::comptime::PRIM_TYPES"`, `"blaze_comptime::prim_lists::INT_TYPES"`) to its
+    /// `"blaze_comptime::prim_lists::PRIM_TYPES"`, `"blaze_comptime::prim_lists::INT_TYPES"`) to its
     /// [`PrimListKind`]. Returns `None` for any unknown constant or non-standard module path.
     pub fn from_name(raw: &str) -> Option<Self> {
         let trimmed = raw.trim();
@@ -233,7 +233,7 @@ impl PrimListKind {
 }
 
 /// Checks whether a module path prefix names one of Blaze's standard comptime namespaces
-/// (whitespace-tolerant around `::`, e.g. `bstd :: comptime`).
+/// (whitespace-tolerant around `::`, e.g. `blaze_comptime :: prim_lists`).
 fn is_standard_prim_list_prefix(prefix: &str) -> bool {
     let mut segs = [""; 3];
     let mut len = 0usize;
@@ -249,13 +249,13 @@ fn is_standard_prim_list_prefix(prefix: &str) -> bool {
         1 => matches!(segs[0], "comptime" | "prim_lists" | "blaze_comptime"),
         2 => matches!(
             (segs[0], segs[1]),
-            ("bstd" | "std" | "core" | "blaze", "comptime")
+            ("std" | "core" | "blaze", "comptime")
                 | ("blaze_comptime", "prim_lists")
                 | ("comptime", "prim_lists")
         ),
         3 => matches!(
             (segs[0], segs[1], segs[2]),
-            ("bstd" | "std" | "core" | "blaze", "comptime", "prim_lists")
+            ("std" | "core" | "blaze", "comptime", "prim_lists")
         ),
         _ => false,
     }
@@ -305,11 +305,11 @@ mod tests {
         assert_eq!(PrimListKind::from_name("FLOAT_TYPES"), Some(PrimListKind::FloatTypes));
         assert_eq!(PrimListKind::from_name("NUMERIC_TYPES"), Some(PrimListKind::NumericTypes));
         assert_eq!(
-            PrimListKind::from_name("bstd::comptime::PRIM_TYPES"),
+            PrimListKind::from_name("blaze_comptime::prim_lists::PRIM_TYPES"),
             Some(PrimListKind::PrimTypes)
         );
         assert_eq!(
-            PrimListKind::from_name("::bstd::comptime::INT_TYPES"),
+            PrimListKind::from_name("::blaze_comptime::prim_lists::INT_TYPES"),
             Some(PrimListKind::IntTypes)
         );
         assert_eq!(

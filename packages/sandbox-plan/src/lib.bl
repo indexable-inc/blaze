@@ -1,0 +1,1126 @@
+//! Validated sandbox specifications, confinement rules and run state transitions.
+//! The executable proof is borrowed and opaque. Only the driver knows how to launch it.
+
+#![cfg_attr(not(test), no_std)]
+#![deny(unsafe_code)]
+#![warn(blaze::default_policy)]
+#![cfg_attr(blaze, feature(blaze_comptime, blaze_const_exprs, blaze_verify, lang_items))]
+#![feature(
+    allocator_ext,
+    atomic_internals,
+    auto_traits,
+    coerce_unsized,
+    const_cmp,
+    const_trait_impl,
+    contracts,
+    core_intrinsics,
+    custom_inner_attributes,
+    default_field_values,
+    fn_static,
+    freeze,
+    generic_atomic,
+    intrinsics,
+    macro_attr,
+    marker_trait_attr,
+    negative_impls,
+    portable_simd,
+    register_tool,
+    rustc_attrs,
+    specialization,
+    thread_local,
+    type_info,
+    unsize
+)]
+#![allow(
+    internal_features,
+    reason = "`core_intrinsics` for the one reflection intrinsic `own::raw` asks directly \
+              (`type_id_vtable`, of an unsized type); `atomic_internals` for the bound of \
+              `Atomic<T>` (`AtomicPrimitive`), which `own`'s one `Owns` impl for every atomic \
+              has to name; `rustc_attrs` for `#[rustc_comptime]` on `own`'s walk, which calls \
+              reflection's compile-time-only functions and so is compile-time-only itself"
+)]
+#![allow(
+    incomplete_features,
+    reason = "`contracts`: nightly's `#[core::contracts::ensures]`, the one contract form both \
+              builders read"
+)]
+#![register_tool(blaze)]
+
+use core::time::Duration;
+use blaze_core::{linked::Exit, wait::Deadline};
+use blaze_own::{Alloc, DropWith, LinearGuard, cap::Vec};
+use blaze_roots::{Checked, Digest, Full, Mount, Mounts, Outside, RelPath, RootId, Roots, Seen, Unmounted};
+
+pub mod machine;
+pub mod plan;
+pub mod report;
+#[cfg(target_os = "linux")]
+pub mod landlock;
+
+pub use machine::{Effect, Event, HermeticMachine, MachineOpts, State, Stream, Usage};
+pub use plan::{Access, Plan, PlanOpts, Why};
+pub use report::{ReportError, ReportParser};
+
+/// The most bytes of a read report.
+pub const MOST_REPORT: u32 = 16 << 20;
+
+/// Source inputs that determine the confinement policy and its state transitions.
+pub const CONFINEMENT_SOURCE: &[&[u8]] = &[
+    include_bytes!("lib.bl"),
+    include_bytes!("machine.bl"),
+    include_bytes!("plan.bl"),
+    include_bytes!("report.bl"),
+    include_bytes!("landlock.bl"),
+];
+
+/// Why a backend cannot run anything today.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Absent {
+    /// The piece it runs on is not built: `piece` names it.
+    NotBuilt { piece: &'static str },
+    /// The owner has not allowed it to run on this machine.
+    OwnerHasNotAllowed,
+}
+
+/// What runs.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Program<'a> {
+    /// An executable in the shelf or the store, named by its content's digest; `path` is the
+    /// absolute host path the store keeps it at (read-only), which the plan lets the child run
+    /// and read, and nothing else of its folder.
+    Stored { name: &'a str, digest: Digest, path: &'a str },
+    /// A program blaze built, as its code records (D175): only [`Level::Execution`] runs one
+    /// (blaze's launcher against a host-call system layer), never an OS process here.
+    Records { name: &'a str, code: Digest },
+}
+
+impl<'a> Program<'a> {
+    /// The name errors give it.
+    pub fn name(&self) -> &'a str {
+        match *self {
+            Program::Stored { name, .. } | Program::Records { name, .. } => name,
+        }
+    }
+
+    /// Its identity: the executable's digest, or its code records'.
+    pub fn digest(&self) -> Digest {
+        match *self {
+            Program::Stored { digest, .. } => digest,
+            Program::Records { code, .. } => code,
+        }
+    }
+}
+
+/// What the child's clock says.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum ClockSpec {
+    /// A fixed time, seconds since the Unix epoch. At [`Level::Inputs`] it is given to the
+    /// program as `SOURCE_DATE_EPOCH`, which the spec's `env` must hold with this value (the
+    /// environment is exactly the pairs given: nothing is added); a call to the host's clock
+    /// is not intercepted, so a program that ignores the variable is not determined. At
+    /// [`Level::Execution`] the system layer answers every clock call with it.
+    Fixed { unix_secs: u64 },
+    /// The program never asks. At [`Level::Inputs`] that is the caller's promise, checked by
+    /// nothing; the env must then hold no `SOURCE_DATE_EPOCH`. At [`Level::Execution`] a clock
+    /// call is refused and ends the run.
+    NeverAsks,
+    /// The caller explicitly supplied a malformed or out-of-range `SOURCE_DATE_EPOCH` at
+    /// [`Level::Inputs`] and wants the child process (e.g., Clang) to see that exact environment
+    /// value and produce its normal diagnostic rather than rejecting the spec pre-launch.
+    /// Accepted ONLY at [`Level::Inputs`] when `SOURCE_DATE_EPOCH` is present and fails `u64`
+    /// parsing.
+    InvalidEnv,
+}
+
+impl ClockSpec {
+    /// Derives the `ClockSpec` for a caller-supplied `SOURCE_DATE_EPOCH` value using the exact
+    /// same parser that [`HermeticSpec::new`] validates (`parse_u64`), so leading-zero (`01`),
+    /// non-numeric, or out-of-range values resolve to [`ClockSpec::InvalidEnv`] and never fail
+    /// pre-launch with [`Fault::ClockNotInEnv`].
+    pub fn from_source_date_epoch(value: &str) -> Self {
+        match parse_u64(value) {
+            Some(unix_secs) => ClockSpec::Fixed { unix_secs },
+            None => ClockSpec::InvalidEnv,
+        }
+    }
+}
+
+/// What the child may use. Every cap is required (there is no default budget).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct Budget {
+    /// CPU time, user and system, every thread and helper of the child's group. Linux: held by
+    /// the kernel (`RLIMIT_CPU`, rounded up to whole seconds) and metered. macOS: metered
+    /// (`proc_pid_rusage` every [`machine::METER_EVERY`]), the group killed when it is passed.
+    pub cpu: Duration,
+    /// Bytes of memory. Linux: address space (`RLIMIT_AS`), held by the kernel, and the
+    /// footprint metered. macOS: the physical footprint, metered (xnu enforces no `RLIMIT_AS`).
+    pub memory: u64,
+    /// Steps of the program, where they can be metered: only at [`Level::Execution`] (the
+    /// launcher counts them). `Some` at [`Level::Inputs`] is refused ([`Fault::StepsNotMetered`]).
+    pub steps: Option<u64>,
+}
+
+/// What becomes of one of the child's output streams. Its input is always empty (`/dev/null`).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Capture {
+    /// Written to `/dev/null`.
+    Null,
+    /// Kept, at most `most` bytes; more stops the run ([`Stop::Stream`]): never cut short.
+    Keep { most: u32 },
+}
+
+/// The child's two output streams.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct HermeticStreams {
+    pub stdout: Capture,
+    pub stderr: Capture,
+}
+
+/// How far a run is determined (module docs).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Level {
+    /// OS-confined to its roots, with its reads reported.
+    Inputs,
+    /// The run itself determined.
+    Execution,
+}
+
+/// Where the read list comes from.
+#[derive(Clone, Copy)]
+pub enum ReportSpec<'a> {
+    /// The program's own report, the file `file` it writes under the output root, read by
+    /// `parser` (a C compiler's depfile: the C driver's parser). Each path it names must be
+    /// under a mount; the list is checked by `ReadList::under` against the roots.
+    Program { file: RelPath<'a>, parser: &'a dyn ReportParser },
+    /// No report: each package root's every admitted file is the read ([`Reads::WholeRoots`]);
+    /// a tree root is covered by its digest, which is in the roots' identity.
+    WholeRoots,
+}
+
+/// Everything a hermetic run is given. Made only by [`HermeticSpec::new`], which checks it.
+#[derive(Clone, Copy)]
+pub struct HermeticSpec<'a, E = ()> {
+    program: Program<'a>,
+    args: &'a [&'a str],
+    env: &'a [(&'a str, &'a str)],
+    roots: Roots<'a>,
+    mounts: &'a [Mount<'a>],
+    cwd: &'a str,
+    helpers: &'a [&'a str],
+    helper_folders: &'a [&'a str],
+    channels: &'a [&'a str],
+    clock: ClockSpec,
+    seed: u64,
+    budget: Budget,
+    deadline: Deadline,
+    streams: HermeticStreams,
+    level: Level,
+    report: ReportSpec<'a>,
+    #[cfg(target_os = "linux")]
+    arg0: Option<&'a str>,
+    verified_exec: Option<&'a E>,
+}
+
+/// The fields of a [`HermeticSpec`], every one required.
+pub struct HermeticOpts<'a> {
+    pub program: Program<'a>,
+    /// `argv[1..]`; `argv[0]` is the program's path.
+    pub args: &'a [&'a str],
+    /// The child's whole environment: exactly these pairs, keys in strictly ascending byte
+    /// order (so one spec has one spelling), nothing inherited. Empty, the child gets an empty
+    /// environment: no `PATH` (a helper is run by its absolute path or not at all), no `HOME`
+    /// (a program looking for a dotfile finds none), no `TMPDIR` (a program that makes a
+    /// temporary file then tries `/tmp`, which the plan refuses: give it a folder under the
+    /// output root), no `LANG` or `LC_*` (the POSIX "C" locale), no `TZ` (UTC: the zone
+    /// files are outside every root and refused).
+    pub env: &'a [(&'a str, &'a str)],
+    /// What the child may read, and the one folder it writes (the output root).
+    pub roots: Roots<'a>,
+    /// Where each root is on this host: an absolute spelling a root (blaze-roots `Mounts`).
+    pub mounts: &'a [Mount<'a>],
+    /// The child's directory: an absolute host spelling under a mount.
+    pub cwd: &'a str,
+    /// Absolute paths of the programs the child may start (none: it starts none). A C driver
+    /// passes `-fintegrated-cc1` (clang then runs its `-cc1` in its own process) and `-c` (no
+    /// linker), and names no helper.
+    pub helpers: &'a [&'a str],
+    /// Absolute folders beneath which any program may be started (and read): only a folder
+    /// under the output root, whose programs the run built itself (a configure script's test
+    /// programs, D112), so what runs there is the run's own output, never a host program.
+    /// Empty for nearly every run. Anything else is [`Fault::HelperFolderOutside`].
+    pub helper_folders: &'a [&'a str],
+    /// Absolute paths outside every root the child may open to read and write, which carry
+    /// neither an input nor an output of the run: a jobserver's fifo (tokens, never data), a log
+    /// folder the caller reads back itself. Each is the caller's promise that nothing read
+    /// there decides what the run makes; a path under a mount is
+    /// [`Fault::ChannelUnderRoot`] (a root's rules already say what may be done there).
+    pub channels: &'a [&'a str],
+    pub clock: ClockSpec,
+    /// The seed of every random answer. At [`Level::Inputs`] it is part of the run's identity
+    /// and given to nothing (the child's own randomness is not intercepted); at
+    /// [`Level::Execution`] it seeds the system layer's random answers.
+    pub seed: u64,
+    pub budget: Budget,
+    /// When the run is stopped, on the driver's clock (a value: nothing reads a clock here).
+    pub deadline: Deadline,
+    pub streams: HermeticStreams,
+    pub level: Level,
+    pub report: ReportSpec<'a>,
+}
+
+impl<'a, E> HermeticSpec<'a, E> {
+    /// The spec, checked: the environment's spelling, the clock against it, the steps against
+    /// the level, an output root and its mount, and the directory under a mount.
+    pub fn new(opts: HermeticOpts<'a>) -> Result<HermeticSpec<'a, E>, HermeticError<'a>> {
+        let refuse = |fault| Err(HermeticError::new(opts.program.name(), fault));
+        let mut last: Option<&str> = None;
+        let mut epoch: Option<&str> = None;
+        for (at, &(key, value)) in opts.env.iter().enumerate() {
+            let at = u32::try_from(at).unwrap_or(u32::MAX);
+            if key.is_empty() || key.bytes().any(|b| b == b'=' || b == 0) || value.bytes().any(|b| b == 0) {
+                return refuse(Fault::EnvSpelling { at });
+            }
+            if last.is_some_and(|last| last.as_bytes() >= key.as_bytes()) {
+                return refuse(Fault::EnvNotSorted { at });
+            }
+            last = Some(key);
+            if key == "SOURCE_DATE_EPOCH" {
+                epoch = Some(value);
+            }
+        }
+        match (opts.clock, epoch) {
+            (ClockSpec::Fixed { unix_secs }, Some(value)) if parse_u64(value) == Some(unix_secs) => {}
+            (ClockSpec::NeverAsks, None) => {}
+            (ClockSpec::InvalidEnv, Some(value)) if opts.level == Level::Inputs && parse_u64(value).is_none() => {}
+            (ClockSpec::Fixed { .. } | ClockSpec::InvalidEnv, Some(_) | None)
+            | (ClockSpec::NeverAsks, Some(_)) => return refuse(Fault::ClockNotInEnv),
+        }
+        if opts.level == Level::Inputs && opts.budget.steps.is_some() {
+            return refuse(Fault::StepsNotMetered);
+        }
+        let Some(output) = opts.roots.output() else {
+            return refuse(Fault::NoOutputRoot);
+        };
+        if !opts.mounts.iter().any(|mount| mount.root == output) {
+            return refuse(Fault::Unmounted { root: output });
+        }
+        if Mounts::new(opts.mounts, None, &opts.roots).is_err() {
+            return refuse(Fault::MountsRefused);
+        }
+        if mount_under(opts.mounts, opts.cwd.as_bytes()).is_none() {
+            return refuse(Fault::CwdUnmounted);
+        }
+        for (at, folder) in opts.helper_folders.iter().enumerate() {
+            if mount_under(opts.mounts, folder.as_bytes()).map_or(true, |(root, _)| root != output) {
+                return refuse(Fault::HelperFolderOutside { at: u32::try_from(at).unwrap_or(u32::MAX) });
+            }
+        }
+        for (at, channel) in opts.channels.iter().enumerate() {
+            if !channel.starts_with('/') || mount_under(opts.mounts, channel.as_bytes()).is_some() {
+                return refuse(Fault::ChannelUnderRoot { at: u32::try_from(at).unwrap_or(u32::MAX) });
+            }
+        }
+        Ok(HermeticSpec {
+            program: opts.program,
+            args: opts.args,
+            env: opts.env,
+            roots: opts.roots,
+            mounts: opts.mounts,
+            cwd: opts.cwd,
+            helpers: opts.helpers,
+            helper_folders: opts.helper_folders,
+            channels: opts.channels,
+            clock: opts.clock,
+            seed: opts.seed,
+            budget: opts.budget,
+            deadline: opts.deadline,
+            streams: opts.streams,
+            level: opts.level,
+            report: opts.report,
+            #[cfg(target_os = "linux")]
+            arg0: None,
+            verified_exec: None,
+        })
+    }
+
+    /// Overrides the child's `argv[0]` on Linux (where `Landlock` launches the target directly via
+    /// `execve` / `execveat` without a wrapper binary) while keeping the executed binary bound to
+    /// `program` (or `verified_exec`). Used so driver aliases (`cc`, `c++`, `gcc`) emit diagnostics
+    /// under the requested driver spelling without rewriting captured output streams.
+    #[cfg(target_os = "linux")]
+    pub fn with_arg0(mut self, arg0: &'a str) -> Self {
+        self.arg0 = Some(arg0);
+        self
+    }
+
+    #[cfg(target_os = "linux")]
+    pub fn arg0(&self) -> Option<&'a str> {
+        self.arg0
+    }
+
+    /// Borrows the executable proof supplied by the launch backend for this run.
+    pub fn with_verified_exec(mut self, exec: &'a E) -> Self {
+        self.verified_exec = Some(exec);
+        self
+    }
+
+    /// Returns the supplied proof without inspecting or opening the executable.
+    pub fn verified_exec(&self) -> Option<&'a E> {
+        self.verified_exec
+    }
+
+    pub fn program(&self) -> Program<'a> {
+        self.program
+    }
+    pub fn args(&self) -> &'a [&'a str] {
+        self.args
+    }
+    pub fn env(&self) -> &'a [(&'a str, &'a str)] {
+        self.env
+    }
+    pub fn roots(&self) -> Roots<'a> {
+        self.roots
+    }
+    pub fn mounts(&self) -> &'a [Mount<'a>] {
+        self.mounts
+    }
+    pub fn cwd(&self) -> &'a str {
+        self.cwd
+    }
+    pub fn helpers(&self) -> &'a [&'a str] {
+        self.helpers
+    }
+    pub fn helper_folders(&self) -> &'a [&'a str] {
+        self.helper_folders
+    }
+    pub fn channels(&self) -> &'a [&'a str] {
+        self.channels
+    }
+    /// Whether the child may start any program (a helper, or one under a helper folder): the
+    /// seccomp filter and the profile let it make processes only then.
+    pub fn starts_programs(&self) -> bool {
+        !self.helpers.is_empty() || !self.helper_folders.is_empty()
+    }
+    pub fn clock(&self) -> ClockSpec {
+        self.clock
+    }
+    pub fn seed(&self) -> u64 {
+        self.seed
+    }
+    pub fn budget(&self) -> Budget {
+        self.budget
+    }
+    pub fn deadline(&self) -> Deadline {
+        self.deadline
+    }
+    pub fn streams(&self) -> HermeticStreams {
+        self.streams
+    }
+    pub fn level(&self) -> Level {
+        self.level
+    }
+    pub fn report(&self) -> ReportSpec<'a> {
+        self.report
+    }
+
+    /// The spelling of `root`'s mount, if it has one.
+    pub fn mount_of(&self, root: RootId) -> Option<&'a [u8]> {
+        self.mounts.iter().find(|mount| mount.root == root).map(|mount| mount.spelling)
+    }
+}
+
+/// The root whose mount holds the absolute spelling `path` (the longest such mount), and the
+/// rest of `path` beneath it (no leading `/`).
+pub(crate) fn mount_under<'p>(mounts: &[Mount<'_>], path: &'p [u8]) -> Option<(RootId, &'p [u8])> {
+    let mut best: Option<(usize, RootId)> = None;
+    for mount in mounts {
+        let spelling = mount.spelling;
+        let under = path.starts_with(spelling) && (path.len() == spelling.len() || path[spelling.len()] == b'/' || spelling == b"/");
+        if under && best.map_or(true, |(len, _)| spelling.len() > len) {
+            best = Some((spelling.len(), mount.root));
+        }
+    }
+    best.map(|(len, root)| {
+        let rest = &path[len..];
+        (root, rest.strip_prefix(b"/").unwrap_or(rest))
+    })
+}
+
+/// A decimal `u64`, or `None` (the clock's check: no allocation, no `parse` of std's).
+fn parse_u64(text: &str) -> Option<u64> {
+    if text.is_empty() || (text.len() > 1 && text.starts_with('0')) {
+        return None;
+    }
+    let mut value: u64 = 0;
+    for b in text.bytes() {
+        let digit = b.checked_sub(b'0').filter(|d| *d < 10)?;
+        value = value.checked_mul(10)?.checked_add(u64::from(digit))?;
+    }
+    Some(value)
+}
+
+/// What a run read, and how that was learned.
+pub enum Reads<'a> {
+    /// The program's own report, every path in it under its roots.
+    Exact(Checked<'a>),
+    /// No report (or a crash, whose report is not whole): every admitted file of every package
+    /// root, each with its digest.
+    WholeRoots(Checked<'a>),
+}
+
+impl<'a> Reads<'a> {
+    /// The checked list, however it was learned.
+    pub fn checked(&self) -> &Checked<'a> {
+        match self {
+            Reads::Exact(checked) | Reads::WholeRoots(checked) => checked,
+        }
+    }
+}
+
+/// One file the run left in its output root.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct Output<'o> {
+    pub path: RelPath<'o>,
+    pub digest: Digest,
+    pub len: u64,
+}
+
+/// The output root's files, in byte order of their paths.
+#[blaze::linear]
+pub struct Outputs {
+    text: Vec<u8>,
+    rows: Vec<(usize, usize, Digest, u64)>,
+}
+
+impl DropWith<Alloc<'_>> for Outputs {
+    #[blaze::consumes]
+    fn drop_with(self, alloc: Alloc<'_>) {
+        self.text.drop_with(alloc);
+        self.rows.drop_with(alloc);
+    }
+}
+
+impl Outputs {
+    pub(crate) fn new() -> Outputs {
+        Outputs { text: Vec::new(), rows: Vec::new() }
+    }
+
+    pub(crate) fn push(&mut self, path: RelPath<'_>, digest: Digest, len: u64, most: u32) -> Result<(), Fault> using alloc: Alloc<'_> {
+        if self.rows.len() >= blaze_int::idx(most) {
+            return Err(Fault::OutputsOver { most });
+        }
+        let at = self.text.len();
+        let bytes = path.as_str().as_bytes();
+        self.text.try_extend_from_slice(bytes).map_err(|_| Fault::OutOfMemory)?;
+        self.rows.try_push((at, self.text.len(), digest, len)).map_err(|_| Fault::OutOfMemory)?;
+        Ok(())
+    }
+
+    pub(crate) fn sort(&mut self) {
+        let text = &self.text;
+        self.rows.sort_unstable_by(|a, b| {
+            text[a.0..a.1].cmp(&text[b.0..b.1])
+        });
+    }
+
+    pub(crate) fn clear(&mut self) {
+        self.text.clear();
+        self.rows.clear();
+    }
+
+    pub fn len(&self) -> usize {
+        self.rows.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.rows.is_empty()
+    }
+
+    /// Each file, in byte order of its path.
+    pub fn entries(&self) -> impl Iterator<Item = Output<'_>> + '_ {
+        self.rows.iter().map(|&(at, end, digest, size)| {
+            let bytes = &self.text[at..end];
+            // The text was a `RelPath`'s when pushed: valid by construction.
+            let path = RelPath::from_bytes(bytes, u32::MAX).expect("blaze-runtime hermetic outputs: a row's text was a `RelPath` when pushed");
+            Output { path, digest, len: size }
+        })
+    }
+
+    /// The listing's identity: BLAKE3 over each (path, NUL, digest, length), in order.
+    pub fn digest(&self) -> Digest {
+        let mut hasher = blaze_digest::Blake3::new();
+        for output in self.entries() {
+            hasher.update(output.path.as_str().as_bytes());
+            hasher.update(&[0]);
+            hasher.update(&output.digest.0);
+            hasher.update(&output.len.to_le_bytes());
+        }
+        Digest(hasher.finalize())
+    }
+}
+
+/// What came back of a run that ended.
+#[blaze::linear]
+pub struct HermeticRun<'a> {
+    pub exit: Exit,
+    /// The output root's files (empty when the child was ended by a signal: what it left is
+    /// partial and removed).
+    pub outputs: Outputs,
+    pub stdout: Vec<u8>,
+    pub stderr: Vec<u8>,
+    pub reads: Reads<'a>,
+}
+
+impl DropWith<Alloc<'_>> for HermeticRun<'_> {
+    #[blaze::consumes]
+    fn drop_with(self, alloc: Alloc<'_>) {
+        self.outputs.drop_with(alloc);
+        self.stdout.drop_with(alloc);
+        self.stderr.drop_with(alloc);
+    }
+}
+
+/// The rule a refusal is by.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Rule {
+    /// 9 sandbox-everything: where no sandbox can be made, blaze stops.
+    SandboxEverything,
+    /// 18 bounded-progress: a deadline, a budget, a cap.
+    BoundedProgress,
+    /// 21 keys-cover-every-input: a read outside the roots leaves the run with no whole key.
+    KeysCoverEveryInput,
+    /// 25 deterministic-output: one spec has one spelling.
+    DeterministicOutput,
+    /// 75 nothing-ambient: the clock and the environment are values of the spec.
+    NothingAmbient,
+    /// 3 no-fallback: a host call that failed, named.
+    NoFallback,
+}
+
+/// Why a run stopped before its end.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Stop {
+    /// The spec's deadline passed.
+    Deadline,
+    /// A cap of the budget was passed.
+    Budget(Over),
+    /// A kept stream passed its cap.
+    Stream { stream: Stream, most: u32 },
+}
+
+/// Which cap of the [`Budget`] was passed.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Over {
+    Cpu { used: Duration, most: Duration },
+    Memory { used: u64, most: u64 },
+    Steps { used: u64, most: u64 },
+}
+
+/// What failed.
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub enum Fault {
+    /// No backend gives `level` on this host: `backend` is absent, for `why`.
+    LevelUnavailable { level: Level, backend: &'static str, why: Absent },
+    /// This OS has no [`Level::Inputs`] backend.
+    NoBackend { os: &'static str },
+    /// A start was asked with no plan to confine the child by: refused, never run unconfined.
+    StartUnconfined,
+    /// Linux: the kernel's Landlock ABI is older than the least that confines a child.
+    LandlockAbi { abi: u32, least: u32 },
+    /// A [`Program::Records`] at [`Level::Inputs`]: only blaze's launcher runs code records.
+    RecordsNeedExecution,
+    EnvSpelling { at: u32 },
+    EnvNotSorted { at: u32 },
+    /// The clock and the env's `SOURCE_DATE_EPOCH` disagree ([`ClockSpec`]).
+    ClockNotInEnv,
+    StepsNotMetered,
+    NoOutputRoot,
+    Unmounted { root: RootId },
+    MountsRefused,
+    CwdUnmounted,
+    /// A helper folder (`at`) not under the output root: what runs there would be a host
+    /// program no digest names.
+    HelperFolderOutside { at: u32 },
+    /// A channel (`at`) under a mount, or not absolute ([`HermeticOpts::channels`]).
+    ChannelUnderRoot { at: u32 },
+    /// A host path in the plan is not one spelling of one absolute path, or holds a byte the
+    /// profile cannot quote (a quote, a backslash, a control byte): `at` its rule.
+    PathRefused { at: u32 },
+    PlanOver { most: u32 },
+    /// The run was stopped; nothing it wrote is kept.
+    Stopped(Stop),
+    /// A read the report names is under no mount: outside every root.
+    ReadUnmounted(Unmounted),
+    /// A read is under a mount and outside what its root admits.
+    ReadOutside(Outside),
+    ReadListFull(Full),
+    Report(ReportError),
+    OutputsOver { most: u32 },
+    /// The caller's files ([`RootFiles`]) failed.
+    Files(FilesError),
+    /// A host call failed (rule 3: named, never retried).
+    Host { call: &'static str, code: u16 },
+    /// A host wait or allocation stopped before completing (rule 18 & rule 19: preserves the exact
+    /// [`blaze_stop::Stopped`] reason — deadline, cancellation, stall, or OOM — instead of collapsing
+    /// into an opaque errno).
+    HostStopped { call: &'static str, why: blaze_stop::Stopped },
+    /// A start or a wait of blaze's linked child failed.
+    Run(blaze_process_effects::RunError),
+    OutOfMemory,
+    /// An event the machine's state does not take: a driver's bug, named.
+    Machine { state: State, event: &'static str },
+}
+
+impl Fault {
+    /// The rule this fault is a refusal by.
+    pub fn rule(&self) -> Rule {
+        match self {
+            Fault::LevelUnavailable { .. }
+            | Fault::NoBackend { .. }
+            | Fault::StartUnconfined
+            | Fault::LandlockAbi { .. }
+            | Fault::RecordsNeedExecution => {
+                Rule::SandboxEverything
+            }
+            Fault::PathRefused { .. }
+            | Fault::Unmounted { .. }
+            | Fault::MountsRefused
+            | Fault::CwdUnmounted
+            | Fault::NoOutputRoot
+            | Fault::HelperFolderOutside { .. }
+            | Fault::ChannelUnderRoot { .. } => {
+                Rule::SandboxEverything
+            }
+            Fault::EnvSpelling { .. } | Fault::EnvNotSorted { .. } => Rule::DeterministicOutput,
+            Fault::ClockNotInEnv => Rule::NothingAmbient,
+            Fault::StepsNotMetered
+            | Fault::Stopped(_)
+            | Fault::HostStopped { .. }
+            | Fault::PlanOver { .. }
+            | Fault::OutputsOver { .. }
+            | Fault::ReadListFull(_) => {
+                Rule::BoundedProgress
+            }
+            Fault::ReadUnmounted(_) | Fault::ReadOutside(_) | Fault::Report(_) => Rule::KeysCoverEveryInput,
+            Fault::Files(_) | Fault::Host { .. } | Fault::Run(_) | Fault::OutOfMemory | Fault::Machine { .. } => Rule::NoFallback,
+        }
+    }
+}
+
+/// A hermetic run refused or failed: the program, the rule and what.
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub struct HermeticError<'a> {
+    pub program: &'a str,
+    pub rule: Rule,
+    pub fault: Fault,
+}
+
+impl<'a> HermeticError<'a> {
+    pub fn new(program: &'a str, fault: Fault) -> HermeticError<'a> {
+        HermeticError { program, rule: fault.rule(), fault }
+    }
+}
+
+impl core::fmt::Display for HermeticError<'_> {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        write!(f, "{}: a hermetic run was refused by {:?}: {:?}", self.program, self.rule, self.fault)
+    }
+}
+
+/// The planted bugs of the proof (tests.bl): shipped code passes `NoPlant`.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum HermeticPlant {
+    None,
+    /// The plan lets the child read the whole host (`/`): a read outside the roots succeeds.
+    HoleInPlan,
+    /// The read report is not checked against the roots: an undeclared read is accepted.
+    ReportUnchecked,
+    /// The child is given the host's `PATH` beside the spec's pairs.
+    EnvInherited,
+    /// The child's `SOURCE_DATE_EPOCH` is the driver's clock, not the spec's.
+    ClockLeaks,
+    /// A stopped run's output folder is not cleared.
+    PartialKept,
+    /// The read list loses the report's last read.
+    ReadDropped,
+    /// The child is started without its confinement (the start's confine step dropped).
+    ConfineDropped,
+}
+
+impl blaze_own::planted::Plants for HermeticPlant {}
+
+/// Which side of the caller's files failed.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum FilesOp {
+    PackageFiles,
+    Seen,
+    ReadOutput,
+    ListOutput,
+    ClearOutput,
+}
+
+/// The caller's files failed ([`RootFiles`]).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct FilesError {
+    pub op: FilesOp,
+    pub root: RootId,
+    /// The OS's error number where there was one, else 0.
+    pub code: u16,
+}
+
+/// The roots' files, as their owner (the store, a workspace's record view) knows them: the run
+/// names files by root and relative path and never opens a host path of the caller's itself.
+pub trait RootFiles {
+    /// Every file of the package root `root` its globs admit, in byte order of path.
+    fn package_files(&self, root: RootId, each: &mut dyn FnMut(RelPath<'_>, Digest, u64) -> Result<(), Fault>) -> Result<(), Fault>;
+    /// What `path` under `root` is now.
+    fn seen(&self, root: RootId, path: RelPath<'_>) -> Result<Seen, Fault>;
+    /// The bytes of `path` under the output root (a read report), at most `most`.
+    fn read_output(&self, path: RelPath<'_>, most: u32, into: &mut Vec<u8>) -> Result<(), Fault> using alloc: Alloc<'_>;
+    /// Every file under the output root, in any order, with its digest and length.
+    fn list_output(&self, each: &mut dyn FnMut(RelPath<'_>, Digest, u64) -> Result<(), Fault>) -> Result<(), Fault>;
+    /// Everything under the output root removed (a stopped or crashed run's partial output).
+    fn clear_output(&self) -> Result<(), Fault>;
+}
+
+/// What this host's backend confines `spec`'s child by, as text, rebuilt from the spec the way
+/// the run builds it (one plan, one rendering): on macOS the SBPL profile `sandbox-exec -p` is
+/// given; on Linux one line a Landlock rule, then the limits and whether processes may start. A
+/// failed run's error carries its [`confinement_digest`], and a test or a driver prints this
+/// text with it (rule 19: what confined a child that said nothing is part of what happened).
+pub fn confinement<'a, 's, E>(spec: &'s HermeticSpec<'s, E>, files: &'s dyn RootFiles, alloc: Alloc<'a>) -> Result<Vec<u8>, Fault> {
+    #[cfg(target_os = "macos")]
+    {
+        let plan = Plan::new(PlanOpts { spec, system: &blaze_roots::seatbelt::MACOS_SYSTEM, files, alloc }, blaze_own::planted::NoPlant)?;
+        let plan = LinearGuard::new(plan, move |p| p.drop_with(alloc));
+        let text = plan::profile(&plan, alloc)?;
+        // The NUL that ends the C string (always the last byte); the text is what is before it.
+        with alloc = alloc { Vec::try_from_slice(&text[..text.len() - 1]) }.map_err(|_| Fault::OutOfMemory)
+    }
+    #[cfg(target_os = "linux")]
+    {
+        let plan = Plan::new(PlanOpts { spec, system: &landlock::SYSTEM, files, alloc }, blaze_own::planted::NoPlant)?;
+        let plan = LinearGuard::new(plan, move |p| p.drop_with(alloc));
+        let mut text = LinearGuard::new(Vec::new(), move |v: Vec<u8>| v.drop_with(alloc));
+        let mut put = |bytes: &[u8]| {
+            with alloc = alloc { text.try_extend_from_slice(bytes) }.map_err(|_| Fault::OutOfMemory)
+        };
+        for rule in plan.rules() {
+            let access: &[u8] = match rule.access {
+                Access::Exec => b"exec ",
+                Access::Read => b"read ",
+                Access::Write => b"write",
+            };
+            put(access)?;
+            let extent: &[u8] = if rule.subtree { b" beneath " } else { b" file    " };
+            put(extent)?;
+            put(rule.path.as_bytes())?;
+            put(b"\n")?;
+        }
+        let budget = spec.budget();
+        let mut digits = [0u8; 20];
+        put(b"RLIMIT_CPU ")?;
+        // As landlock.rs's `prepare` sets it: whole seconds, rounded up, at least one.
+        let seconds = budget.cpu.as_secs().saturating_add(u64::from(budget.cpu.subsec_nanos() > 0));
+        put(machine::decimal(seconds.max(1), &mut digits).as_bytes())?;
+        put(b" s each process; RLIMIT_AS ")?;
+        put(machine::decimal(budget.memory, &mut digits).as_bytes())?;
+        put(b" bytes each process; RLIMIT_CORE 0\n")?;
+        let processes: &[u8] = if spec.starts_programs() { b"processes: may start the helpers\n" } else { b"processes: none (fork and clone refused)\n" };
+        put(processes)?;
+        Ok(LinearGuard::dismiss(text))
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    {
+        let _ = (spec, files, alloc);
+        Err(Fault::NoBackend { os: "neither Linux nor macOS" })
+    }
+}
+
+/// The identity of a [`confinement`] text: BLAKE3 of its bytes.
+pub fn confinement_digest(text: &[u8]) -> Digest {
+    let mut hasher = blaze_digest::Blake3::new();
+    hasher.update(text);
+    Digest(hasher.finalize())
+}
+
+/// Maps hermetic child capabilities (`allow_net`, `allow_procs`) into a minimal
+/// [`blaze_sys::effects::DomainMask`] covering baseline filesystem/clock/rng/vm/stat/sync
+/// authority while omitting `NET` and `PROC` unless explicitly requested.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[blaze::noalloc]
+#[blaze::nopanic]
+pub const fn domain_mask_for_hermetic(
+    allow_net: bool,
+    allow_procs: bool,
+) -> blaze_sys::effects::DomainMask {
+    use blaze_sys::effects::DomainMask;
+    let mut mask = DomainMask::CLOCK
+        .union(DomainMask::RNG)
+        .union(DomainMask::VM)
+        .union(DomainMask::STAT)
+        .union(DomainMask::FS)
+        .union(DomainMask::SYNC);
+    if allow_net {
+        mask = mask.union(DomainMask::NET);
+    }
+    if allow_procs {
+        mask = mask.union(DomainMask::PROC);
+    }
+    mask
+}
+
+/// Renders a default-deny macOS Seatbelt SBPL profile for `mask` directly into `out` via
+/// [`blaze_sys::effects::synthesize_seatbelt_sbpl`] with zero heap allocation.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+pub fn render_effect_seatbelt_sbpl(
+    mask: blaze_sys::effects::DomainMask,
+    out: &mut impl core::fmt::Write,
+) -> core::fmt::Result {
+    blaze_sys::effects::synthesize_seatbelt_sbpl(mask, out)
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+impl<'a, E> HermeticSpec<'a, E> {
+    /// Returns the minimal [`blaze_sys::effects::DomainMask`] required by this hermetic spec:
+    /// never grants `NET`, and grants `PROC` only when [`Self::starts_programs`] is true.
+    #[blaze::noalloc]
+    #[blaze::nopanic]
+    pub const fn domain_mask(&self) -> blaze_sys::effects::DomainMask {
+        domain_mask_for_hermetic(false, !self.helpers.is_empty() || !self.helper_folders.is_empty())
+    }
+
+    /// Renders a default-deny macOS Seatbelt SBPL profile for this spec's [`Self::domain_mask`]
+    /// directly into `out` via [`blaze_sys::effects::synthesize_seatbelt_sbpl`] with zero heap
+    /// allocation.
+    pub fn seatbelt_sbpl(&self, out: &mut impl core::fmt::Write) -> core::fmt::Result {
+        render_effect_seatbelt_sbpl(self.domain_mask(), out)
+    }
+
+    /// Compiles a Linux Classic-BPF seccomp filter enforcing this spec's [`Self::domain_mask`] on
+    /// `arch` via [`blaze_sys::effects::compile_seccomp_bpf`] with zero heap allocation.
+    #[blaze::noalloc]
+    #[blaze::nopanic]
+    pub const fn seccomp_bpf(
+        &self,
+        arch: blaze_sys::effects::SeccompArch,
+    ) -> blaze_sys::effects::BpfProgram {
+        blaze_sys::effects::compile_seccomp_bpf(self.domain_mask(), arch)
+    }
+}
+
+#[cfg(all(test, any(target_os = "linux", target_os = "macos")))]
+mod effect_policy_tests {
+    use core::time::Duration;
+
+    use blaze_core::wait::Deadline;
+    use blaze_own::FixedString;
+    use blaze_roots::{Digest, Mount, Root, RootId, RootKind, Roots};
+    use blaze_sys::effects::{
+        BpfVerdict, DomainMask, SeccompArch, audit_arch, eval_seccomp_bpf, linux_syscall_nr,
+    };
+
+    use super::{
+        Budget, Capture, ClockSpec, HermeticOpts, HermeticSpec, HermeticStreams, Level, Program,
+        ReportSpec, domain_mask_for_hermetic, render_effect_seatbelt_sbpl,
+    };
+
+    #[test]
+    fn hermetic_domain_mask_default_omits_net_and_proc_and_renders_default_deny_sbpl() {
+        let mask = domain_mask_for_hermetic(false, false);
+        assert!(!mask.contains(DomainMask::NET), "default hermetic mask must omit NET");
+        assert!(!mask.contains(DomainMask::PROC), "default hermetic mask must omit PROC");
+        assert!(mask.contains(DomainMask::FS));
+        assert!(mask.contains(DomainMask::CLOCK));
+        assert!(mask.contains(DomainMask::RNG));
+        assert!(mask.contains(DomainMask::VM));
+        assert!(mask.contains(DomainMask::STAT));
+        assert!(mask.contains(DomainMask::SYNC));
+
+        let mut sbpl = FixedString::<2048>::new();
+        assert_eq!(render_effect_seatbelt_sbpl(mask, &mut sbpl), Ok(()));
+        let text = sbpl.text().expect("SBPL profile fits in 2048 bytes");
+        assert!(
+            text.starts_with("(version 1)\n(deny default)\n"),
+            "missing default-deny header:\n{text}"
+        );
+        assert!(
+            !text.contains("network*"),
+            "default hermetic SBPL must not permit network*:\n{text}"
+        );
+        assert!(
+            !text.contains("process-fork"),
+            "default hermetic SBPL must not permit process-fork:\n{text}"
+        );
+        assert!(
+            !text.contains("process-exec"),
+            "default hermetic SBPL must not permit process-exec:\n{text}"
+        );
+
+        let net_mask = domain_mask_for_hermetic(true, false);
+        assert!(net_mask.contains(DomainMask::NET));
+        assert!(!net_mask.contains(DomainMask::PROC));
+        let mut net_sbpl = FixedString::<2048>::new();
+        assert_eq!(render_effect_seatbelt_sbpl(net_mask, &mut net_sbpl), Ok(()));
+        let net_text = net_sbpl.text().expect("net SBPL fits");
+        assert!(net_text.contains("(allow network*)"), "missing network*:\n{net_text}");
+        assert!(!net_text.contains("process-fork"), "unexpected process-fork:\n{net_text}");
+
+        let proc_mask = domain_mask_for_hermetic(false, true);
+        assert!(!proc_mask.contains(DomainMask::NET));
+        assert!(proc_mask.contains(DomainMask::PROC));
+        let mut proc_sbpl = FixedString::<2048>::new();
+        assert_eq!(render_effect_seatbelt_sbpl(proc_mask, &mut proc_sbpl), Ok(()));
+        let proc_text = proc_sbpl.text().expect("proc SBPL fits");
+        assert!(!proc_text.contains("network*"), "unexpected network*:\n{proc_text}");
+        assert!(
+            proc_text.contains("(allow process-fork process-exec)"),
+            "missing process-fork/exec:\n{proc_text}"
+        );
+    }
+
+    #[test]
+    fn hermetic_domain_mask_compiles_seccomp_bpf_for_both_arches() {
+        let root_list = [Root { name: "out", kind: RootKind::Output }];
+        let roots = Roots::new(&root_list).expect("valid output root");
+        let mounts = [Mount { spelling: b"/o", root: RootId(0) }];
+
+        let make_spec = |helpers: &'static [&'static str]| {
+            HermeticSpec::<()>::new(HermeticOpts {
+                program: Program::Stored {
+                    name: "cc",
+                    digest: Digest([1; 32]),
+                    path: "/t/bin/cc",
+                },
+                args: &[],
+                env: &[],
+                roots,
+                mounts: &mounts,
+                cwd: "/o",
+                helpers,
+                helper_folders: &[],
+                channels: &[],
+                clock: ClockSpec::NeverAsks,
+                seed: 1,
+                budget: Budget {
+                    cpu: Duration::from_secs(1),
+                    memory: 1 << 28,
+                    steps: None,
+                },
+                deadline: Deadline::at(Duration::from_secs(5)),
+                streams: HermeticStreams { stdout: Capture::Null, stderr: Capture::Null },
+                level: Level::Inputs,
+                report: ReportSpec::WholeRoots,
+            })
+            .expect("valid hermetic spec")
+        };
+
+        let no_proc_spec = make_spec(&[]);
+        assert!(!no_proc_spec.domain_mask().contains(DomainMask::NET));
+        assert!(!no_proc_spec.domain_mask().contains(DomainMask::PROC));
+        assert!(no_proc_spec.domain_mask().contains(DomainMask::CLOCK));
+
+        let mut sbpl = FixedString::<2048>::new();
+        assert_eq!(no_proc_spec.seatbelt_sbpl(&mut sbpl), Ok(()));
+        let sbpl_text = sbpl.text().expect("SBPL fits");
+        assert!(!sbpl_text.contains("network*"));
+        assert!(!sbpl_text.contains("process-exec"));
+
+        let with_proc_spec = make_spec(&["/t/bin/helper"]);
+        assert!(!with_proc_spec.domain_mask().contains(DomainMask::NET));
+        assert!(with_proc_spec.domain_mask().contains(DomainMask::PROC));
+        assert!(with_proc_spec.domain_mask().contains(DomainMask::CLOCK));
+
+        for arch in [SeccompArch::Aarch64, SeccompArch::X86_64] {
+            let arch_word = audit_arch(arch);
+            let wrong_arch = match arch {
+                SeccompArch::Aarch64 => audit_arch(SeccompArch::X86_64),
+                SeccompArch::X86_64 => audit_arch(SeccompArch::Aarch64),
+            };
+            let sys_socket = linux_syscall_nr("socket", arch).expect("socket syscall nr");
+            let sys_clock_gettime =
+                linux_syscall_nr("clock_gettime", arch).expect("clock_gettime syscall nr");
+            let sys_execve = linux_syscall_nr("execve", arch).expect("execve syscall nr");
+
+            // 1. Default hermetic spec denies NET (socket) and PROC (execve), allows CLOCK.
+            let prog = no_proc_spec.seccomp_bpf(arch);
+            assert!(!prog.is_empty());
+            assert_eq!(
+                eval_seccomp_bpf(&prog, wrong_arch, sys_clock_gettime),
+                BpfVerdict::KillProcess,
+                "wrong arch must kill process on {arch:?}"
+            );
+            assert_eq!(
+                eval_seccomp_bpf(&prog, arch_word, sys_socket),
+                BpfVerdict::DenyErrno(1),
+                "SYS_SOCKET must be rejected with EPERM when NET is denied on {arch:?}"
+            );
+            assert_eq!(
+                eval_seccomp_bpf(&prog, arch_word, sys_execve),
+                BpfVerdict::DenyErrno(1),
+                "SYS_EXECVE must be rejected with EPERM when PROC is denied on {arch:?}"
+            );
+            assert_eq!(
+                eval_seccomp_bpf(&prog, arch_word, sys_clock_gettime),
+                BpfVerdict::Allow,
+                "SYS_CLOCK_GETTIME must be allowed when CLOCK is permitted on {arch:?}"
+            );
+
+            // 2. Spec with helpers permits PROC (execve) and CLOCK, still denies NET (socket).
+            let proc_prog = with_proc_spec.seccomp_bpf(arch);
+            assert_eq!(
+                eval_seccomp_bpf(&proc_prog, arch_word, sys_socket),
+                BpfVerdict::DenyErrno(1),
+                "SYS_SOCKET must remain denied even when helpers are allowed on {arch:?}"
+            );
+            assert_eq!(
+                eval_seccomp_bpf(&proc_prog, arch_word, sys_execve),
+                BpfVerdict::Allow,
+                "SYS_EXECVE must be allowed when helpers enable PROC on {arch:?}"
+            );
+            assert_eq!(
+                eval_seccomp_bpf(&proc_prog, arch_word, sys_clock_gettime),
+                BpfVerdict::Allow,
+                "SYS_CLOCK_GETTIME must remain allowed on {arch:?}"
+            );
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use blaze_roots::{Root, RootKind};
+
+    #[test]
+    fn a_spec_has_one_spelling() {
+        let list = [Root { name: "out", kind: RootKind::Output }];
+        let roots = Roots::new(&list).unwrap();
+        let mounts = [Mount { spelling: b"/o", root: RootId(0) }];
+        let opts = |env: &'static [(&'static str, &'static str)], clock, steps| HermeticOpts {
+            program: Program::Stored { name: "cc", digest: Digest([9; 32]), path: "/o/cc" },
+            args: &[],
+            env,
+            roots,
+            mounts: &mounts,
+            cwd: "/o",
+            helpers: &[],
+            helper_folders: &[],
+            channels: &[],
+            clock,
+            seed: 0,
+            budget: Budget { cpu: Duration::from_secs(1), memory: 1 << 30, steps },
+            deadline: Deadline::at(Duration::from_secs(1)),
+            streams: HermeticStreams { stdout: Capture::Null, stderr: Capture::Null },
+            level: Level::Inputs,
+            report: ReportSpec::WholeRoots,
+        };
+        let fault = |opts| HermeticSpec::<()>::new(opts).err().map(|e| e.fault);
+        assert_eq!(fault(opts(&[("B", "1"), ("A", "2")], ClockSpec::NeverAsks, None)), Some(Fault::EnvNotSorted { at: 1 }));
+        assert_eq!(fault(opts(&[("A=B", "1")], ClockSpec::NeverAsks, None)), Some(Fault::EnvSpelling { at: 0 }));
+        assert_eq!(fault(opts(&[], ClockSpec::Fixed { unix_secs: 5 }, None)), Some(Fault::ClockNotInEnv));
+        assert_eq!(fault(opts(&[("SOURCE_DATE_EPOCH", "6")], ClockSpec::Fixed { unix_secs: 5 }, None)), Some(Fault::ClockNotInEnv));
+        assert_eq!(fault(opts(&[], ClockSpec::NeverAsks, Some(1))), Some(Fault::StepsNotMetered));
+        assert_eq!(fault(opts(&[("SOURCE_DATE_EPOCH", "5")], ClockSpec::Fixed { unix_secs: 5 }, None)), None);
+    }
+}

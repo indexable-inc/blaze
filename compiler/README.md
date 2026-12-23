@@ -26,7 +26,43 @@ Tests must be independent. Bound loops by input size or charge fuel for each ste
 cache hits or work counts. Measure speed in `test-bench`. Native Zig has no instruction meter, so a
 deadlock needs external cancellation. An interrupted run has no test verdict.
 
+### Reuse samples across executables
+
+For a macOS speed build, generate a map with `blaze build --opt speed --profile-map MAP`.
+Collect a report with `sample PID 10 -file REPORT` while the sandboxed program runs.
+Run `dev profile MAP REPORT .blaze-samples` in the package directory with a fresh output path.
+The converter checks the image UUID. The rows carry the sample count, body digest and symbol.
+You can concatenate converted reports. Matching counts add with saturation.
+
+Directory builds with `--opt speed` read that file once and include its digest in the build key.
+On Apple silicon, a live session in a package directory also saves its latest 256 samples in
+`.blaze/live-samples`. A successful cell contributes at most 256 samples, taken every 10 ms
+of user CPU time. Three hits on a body select speed optimization for the next cell containing
+that body. Old pointers continue to refer to the images that created them.
+On Apple silicon, package tests and unrestricted local package runs that are still
+running after 100 ms also request a one-second sample at 10 ms intervals. Size builds
+skip sampling. The runner checks the UUID against the executable's `.sample-map`
+and saves counts from successful runs in `.blaze/test-samples` or `.blaze/run-samples`.
+Each file holds the latest batch that yielded samples. Sampling is best effort.
+Speed builds combine these files with the latest session window and imported reports.
+Unmatched bodies and zero counts leave the compiler's estimates intact. Use `--profile none`
+to ignore project samples or `--profile FILE` to require an exact program match, including
+zero counts as cold. Generating a map also ignores project samples.
+
+### Inspect an inline decision
+
+For a relocatable direct call, `ir/opt.zig` exposes `why_inlined(call)`. Pass an
+`InlineCall` with the original SSA site, caller and callee, reference count, size limit,
+remaining budget, raw clone size and space left in the caller. The speed pass uses this
+same query. Inspect `reason`, `cost`, `folded`, `checks`, `direct` and both sample counts
+before rewriting changes instruction numbers. The cost is an estimate in SSA operations.
+
 The runner prints each skipped test by name. The randomized edit suites default to 160 edits
+with the cache simulation also comparing diagnostics and world records through a re-export.
+`zig build quick` runs eight cache edits with seed 5087. Main prints a new seed and runs
+1000 edits per suite. Replay the cache case with `BLAZE_SEED=5087 BLAZE_EDIT_FUEL=8 zig build test -Dfilter="rust.world cache simulation"`.
+The unchanged replay counts include refused answers. A mismatch prints the reduced edit tape and sources.
+Local runs start
 with seed 1. Set `BLAZE_EDIT_FUEL` and `BLAZE_SEED` to replay a run. On Mac, `dev fast random 160 1`
 runs the reuse suite. Append package directories to attempt that many edits per package.
 Use `BLAZE_EDIT_FUEL=1000 zig build test -j3 -Dfilter='rust.mono native edits'` to compare
@@ -139,17 +175,32 @@ Before a new experiment, search the recorded facts and dead ends: `blaze know <t
 Set `BLAZE_TIMES=1 BLAZE_JOBS=3` on `blaze world` or `blaze test` to print microseconds to stderr.
 Package parse and names are part of read. World includes the outline, facts and digests inside check.
 Read and parse lines are per file and can overlap. Types and flow sum worker times.
-Lower includes preparation, monomorphization, saving and test footprints. For each test
-program, subtract native hits from the function count to get functions compiled. A line
-ending in `kept NAME` means the entire executable matched and no link or write ran.
-Native time includes the call signature check. Register proof time sums workers. Link
+Lower includes preparation, monomorphization, saving and test footprints. The mono lines
+split discovery, effect checks, data, emission and slices. The instance counts separate
+new bodies from those made by an earlier program of the same build. Footprint lines
+split indexing, walks from tests and grouping. Subtract native hits from the function
+count to get functions compiled. Native time includes optimization, opening the store
+and generation with call signature checks. Register proof time sums workers. Link
 includes signing. Write counts executable bytes only. Main excludes startup and teardown.
 
 The function store checks the generator sources, target, CPU, build mode, unwind policy,
 SSA after optimization and Arm callee register masks. A hit still goes through relocation.
-Reusing a whole test executable also requires matching all module data, names, entry,
-compiler identity and the bytes on disk. Both paths compute test footprints afresh.
+For a test program, `mono 0` with `kept NAME` means Blaze reused the executable and test
+footprints before lowering. Its instance reads, declarations and reached bodies must
+still match. If the program embeds caller locations from the package, Blaze also
+checks source positions. The receipt binds the read graph, target, build goal,
+compiler, footprints and executable bytes. Blaze still checks which tests must run.
+Without a complete graph, `native hits` ending in `kept NAME` means Blaze lowered the
+program and matched the whole module, names, entry and executable before linking.
 
 For `zig build test -j3 -Dfilter='rust.check tests run again'` on macOS, set `BLAZE_STD` to
 the unpacked library named by `src/store/pins.zig` and unset `RUST_BACKTRACE`,
 `RUST_LIB_BACKTRACE` and `RUST_TEST_THREADS`. Otherwise the rerun checks can skip.
+### Audit subscript checks
+
+Set `BLAZE_COUNT_BOUNDS=1` on a fresh check to count builtin subscripts entering flow and
+how many disappear there. Counts include dependencies that run flow, exclude cached bodies,
+and count a body again if it is rebuilt. Discard totals from incomplete or failed checks.
+For a differential build use `zig build -Dkeep-bounds`. It keeps proven bounds assertions
+in flow and disables the dedicated SSA bounds folds. Other optimizations can still simplify
+branches. Compare emitted code separately. The two builds use distinct store keys.

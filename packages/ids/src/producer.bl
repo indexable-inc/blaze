@@ -408,7 +408,7 @@ pub struct Producers {
 }
 
 impl Producers {
-    /// Every row from the running binary's build id (bstd's `Host::build_id`), each under its
+    /// Every row from the running binary's build id (the runtime's `Host::build_id`), each under its
     /// row's name. A rebuilt blaze has new ids for every producer, so nothing is stale and nothing
     /// is shared between builds.
     pub fn of_build(build_id: &[u8]) -> Producers {

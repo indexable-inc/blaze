@@ -146,43 +146,43 @@ impl From<AllocFailure> for ZstdError {
 impl fmt::Display for ZstdError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match *self {
-            ZstdError::BadMagic => write!(f, "bstd::zstd: bad frame magic"),
-            ZstdError::Truncated => write!(f, "bstd::zstd: unexpected end of input"),
-            ZstdError::ReservedBitSet => write!(f, "bstd::zstd: reserved header bit is set"),
+            ZstdError::BadMagic => write!(f, "zstd: bad frame magic"),
+            ZstdError::Truncated => write!(f, "zstd: unexpected end of input"),
+            ZstdError::ReservedBitSet => write!(f, "zstd: reserved header bit is set"),
             ZstdError::UnsupportedDictionary { dict_id } => {
-                write!(f, "bstd::zstd: unsupported dictionary id 0x{dict_id:08x}")
+                write!(f, "zstd: unsupported dictionary id 0x{dict_id:08x}")
             }
             ZstdError::WindowTooLarge { window_bytes, limit } => write!(
                 f,
-                "bstd::zstd: frame window ({window_bytes} bytes) exceeds limit ({limit} bytes)"
+                "zstd: frame window ({window_bytes} bytes) exceeds limit ({limit} bytes)"
             ),
             ZstdError::OutputTooLarge { limit } => {
-                write!(f, "bstd::zstd: decompressed output exceeds limit ({limit} bytes)")
+                write!(f, "zstd: decompressed output exceeds limit ({limit} bytes)")
             }
             ZstdError::TooManyFrames { limit } => {
-                write!(f, "bstd::zstd: frame count exceeds limit ({limit})")
+                write!(f, "zstd: frame count exceeds limit ({limit})")
             }
-            ZstdError::BadBlockType => write!(f, "bstd::zstd: reserved block type 3"),
+            ZstdError::BadBlockType => write!(f, "zstd: reserved block type 3"),
             ZstdError::BlockTooLarge { size } => {
-                write!(f, "bstd::zstd: block size ({size} bytes) exceeds frame window or 128 KiB")
+                write!(f, "zstd: block size ({size} bytes) exceeds frame window or 128 KiB")
             }
-            ZstdError::CorruptLiterals => write!(f, "bstd::zstd: corrupt literals section"),
-            ZstdError::CorruptHuffman => write!(f, "bstd::zstd: corrupt Huffman stream or table"),
-            ZstdError::CorruptFse => write!(f, "bstd::zstd: corrupt FSE table or header"),
-            ZstdError::CorruptSequences => write!(f, "bstd::zstd: corrupt sequences section"),
+            ZstdError::CorruptLiterals => write!(f, "zstd: corrupt literals section"),
+            ZstdError::CorruptHuffman => write!(f, "zstd: corrupt Huffman stream or table"),
+            ZstdError::CorruptFse => write!(f, "zstd: corrupt FSE table or header"),
+            ZstdError::CorruptSequences => write!(f, "zstd: corrupt sequences section"),
             ZstdError::BadOffset { offset, available } => write!(
                 f,
-                "bstd::zstd: invalid match offset {offset} with {available} bytes available"
+                "zstd: invalid match offset {offset} with {available} bytes available"
             ),
             ZstdError::ContentSizeMismatch { expected, actual } => write!(
                 f,
-                "bstd::zstd: frame content size mismatch (declared {expected}, decoded {actual})"
+                "zstd: frame content size mismatch (declared {expected}, decoded {actual})"
             ),
             ZstdError::ChecksumMismatch { expected, actual } => write!(
                 f,
-                "bstd::zstd: content checksum mismatch (expected 0x{expected:08x}, got 0x{actual:08x})"
+                "zstd: content checksum mismatch (expected 0x{expected:08x}, got 0x{actual:08x})"
             ),
-            ZstdError::Alloc(err) => write!(f, "bstd::zstd: allocation failed ({err})"),
+            ZstdError::Alloc(err) => write!(f, "zstd: allocation failed ({err})"),
         }
     }
 }

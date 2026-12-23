@@ -20,6 +20,7 @@ later.
 Blaze gives [bounds an owner](/packages/mem/bounds-have-parents.md) and works out a floor
 before measuring.
 
-An assertion finds the bug at run time. Blaze ranks it below a type or a contract. It does not fix
-memory at startup, since a compiler cannot know its input. TigerStyle also has numbers such as 70
-lines per function, which help people more than they help an agent.
+An assertion finds the bug at run time. Blaze ranks it below a type or a contract. Its own compiler
+is written in Zig, where many of those are missing, so there [TigerStyle is the rule](/compiler/AGENTS.md#tigerstyle).
+Two things differ: memory is bounded for each phase and not fixed at startup, since a compiler
+cannot know its input, and 70 lines are a sign to look for a second idea, not a hard limit.

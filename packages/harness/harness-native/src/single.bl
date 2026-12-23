@@ -2,7 +2,7 @@
 //! or `select <session id>`) and exits.
 //!
 //! The asks ([`Ask`]: their line and its reading) are a core; [`claim`], [`serve`] and [`Socket`] are a driver over
-//! Unix sockets and a thread (std's `os::unix::net` and `thread` until bstd's `Net` and `Scope` reach the app: a stated
+//! Unix sockets and a thread (std's `os::unix::net` and `thread` until the runtime's `Net` and `Scope` reach the app: a stated
 //! gap).
 use blaze_own::FixedString;
 use blaze_text::{Put, Show, Writes};

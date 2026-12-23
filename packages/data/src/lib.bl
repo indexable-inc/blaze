@@ -68,7 +68,6 @@ mod plant;
 pub mod pointer;
 pub mod reflect;
 mod traits;
-#[cfg(feature = "std")]
 mod std_types;
 mod value;
 mod walk;

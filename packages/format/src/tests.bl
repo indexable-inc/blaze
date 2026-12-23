@@ -5,10 +5,11 @@ use blaze_format_core::derive_record::usize_to_u64;
 use blaze_ids::ContentId;
 use blaze_own::{Alloc, SharedAlloc};
 
-use crate::test_writer::{TestBytes, TestHeap};
-use crate::{
+use blaze_format_core::test_writer::{TestBytes, TestHeap};
+use crate::{must_err, must_ok, must_some};
+use blaze_format_core::{
     AlignedIn, FormatError, HEADER_LEN, Part, Persist, Record, Rel, SchemaHash, Slice, SpanRef,
-    Str, WriteBuffer, Writer, WriterIn, WriterOpts, buffer_id, header, must_err, must_ok, must_some,
+    Str, WriteBuffer, Writer, WriterIn, WriterOpts, buffer_id, header,
     open, open_as, open_verified, read_verified, schema, schema_of, to_bytes,
 };
 
@@ -35,14 +36,14 @@ fn aligned(bytes: &[u8]) -> Aligned {
 #[test]
 fn plain_records_are_checked_by_their_bounds() {
     const { assert!(<u32 as Record>::PLAIN && <[u8; 7] as Record>::PLAIN) };
-    const { assert!(<crate::RelSpan as Record>::PLAIN && <SpanRef as Record>::PLAIN) };
+    const { assert!(<blaze_format_core::RelSpan as Record>::PLAIN && <SpanRef as Record>::PLAIN) };
     const { assert!(<ContentId as Record>::PLAIN && <[ContentId; 2] as Record>::PLAIN) };
     const { assert!(!<bool as Record>::PLAIN && !<[bool; 2] as Record>::PLAIN) };
     const { assert!(!<Leaf as Record>::PLAIN && !<Root as Record>::PLAIN) };
     const { assert!(!<Rel<u32> as Record>::PLAIN && !<Slice<u32> as Record>::PLAIN) };
     const { assert!(<Rel<Leaf> as Record>::SHALLOW_PLAIN && <Slice<Leaf> as Record>::SHALLOW_PLAIN) };
     const { assert!(<Root as Record>::SHALLOW_PLAIN && <[Rel<Leaf>; 2] as Record>::SHALLOW_PLAIN) };
-    const { assert!(<u32 as Record>::SHALLOW_PLAIN && <crate::RelSpan as Record>::SHALLOW_PLAIN) };
+    const { assert!(<u32 as Record>::SHALLOW_PLAIN && <blaze_format_core::RelSpan as Record>::SHALLOW_PLAIN) };
     const { assert!(!<Leaf as Record>::SHALLOW_PLAIN && !<bool as Record>::SHALLOW_PLAIN) };
     const { assert!(!<[Leaf; 2] as Record>::SHALLOW_PLAIN && !<Counted as Record>::SHALLOW_PLAIN) };
     let buffer = aligned(&written(1));
@@ -58,7 +59,7 @@ fn plain_records_are_checked_by_their_bounds() {
 fn a_verified_open_reads_only_the_buffer_its_key_names() {
     let buffer = aligned(&written(1));
     let key = buffer_id(&buffer);
-    assert_eq!(key, ContentId::of(crate::BUFFER_DOMAIN, &buffer));
+    assert_eq!(key, ContentId::of(blaze_format_core::BUFFER_DOMAIN, &buffer));
     let root = must_ok(open_verified::<Root>(&buffer, Root::SCHEMA, key), "open_verified");
     assert_eq!(root.numbers.get(&buffer), &[1, 2, 3]);
 
@@ -212,7 +213,7 @@ fn a_buffer_reads_in_place() {
     assert_eq!(root.none.get(&buffer), None);
     assert!(root.leaves.get(&buffer).iter().map(|it| it.value).eq([1, 2]));
     assert_eq!(must_ok(header(&buffer), "read header").len, usize_to_u64(buffer.len()));
-    assert_eq!(buffer.len() % crate::ALIGN, 0);
+    assert_eq!(buffer.len() % blaze_format_core::ALIGN, 0);
 }
 
 #[test]
@@ -224,10 +225,10 @@ fn equal_values_are_equal_bytes() {
 fn a_slice_of_records_is_its_little_endian_bytes() {
     let words = [1u32, 0x0102_0304, u32::MAX];
     let le = words.into_iter().flat_map(u32::to_le_bytes);
-    assert!(crate::bytes_of_slice(&words).iter().copied().eq(le));
-    let spans = [crate::RelSpan { start: 3, len: 4 }];
-    assert_eq!(crate::bytes_of_slice(&spans), &[3, 0, 0, 0, 4, 0, 0, 0]);
-    assert!(crate::bytes_of_slice::<u64>(&[]).is_empty());
+    assert!(blaze_format_core::bytes_of_slice(&words).iter().copied().eq(le));
+    let spans = [blaze_format_core::RelSpan { start: 3, len: 4 }];
+    assert_eq!(blaze_format_core::bytes_of_slice(&spans), &[3, 0, 0, 0, 4, 0, 0, 0]);
+    assert!(blaze_format_core::bytes_of_slice::<u64>(&[]).is_empty());
 }
 
 std::thread_local! {
@@ -250,7 +251,7 @@ struct Counted(u32);
 // count visits. The default `check_shallow` calls `check`, which verifies size and
 // alignment without constructing a typed reference or relying on the surrounding buffer.
 unsafe impl Record for Counted {
-    const SCHEMA: crate::SchemaHash = schema("Counted");
+    const SCHEMA: blaze_format_core::SchemaHash = schema("Counted");
     fn check(bytes: &[u8], _: &[u8]) -> Result<(), FormatError> {
         // Only a test observation. Wrapping cannot affect which bytes are accepted.
         CHECKS.with(|it| it.set(it.get().wrapping_add(1)));
@@ -454,7 +455,7 @@ fn a_reference_that_leaves_is_refused() {
     });
     assert!(matches!(open::<Root>(&too_long), Err(FormatError::OutOfBounds { .. })));
     let root_out = with_root(|bytes, _| {
-        let at = offset_of!(crate::Header, root);
+        let at = offset_of!(blaze_format_core::Header, root);
         bytes[at..at + 8].copy_from_slice(&(usize_to_u64(HEADER_LEN) - 8).to_le_bytes());
     });
     assert!(matches!(open::<Root>(&root_out), Err(FormatError::OutOfBounds { .. })));

@@ -16,8 +16,8 @@ use core::cell::Cell;
 use core::cmp::Ordering;
 
 use blaze_own::{Alloc, DropWith, Erased, LinearGuard, cap::Vec, replace_linear};
-use bstd::digest::Blake3;
-use bstd::storage::{BLOCK_SIZE, Block4K, BlockDriver};
+use blaze_digest::Blake3;
+use blaze_storage::{BLOCK_SIZE, Block4K, BlockDriver};
 
 use crate::error::DbError;
 use crate::pager::{PageRef, Pager};
@@ -1328,7 +1328,7 @@ mod tests {
         scan_all, write_internal_node,
     };
     use blaze_own::{Erased, cap::Vec, testing::{TestHeap, heap}};
-    use bstd::storage::{Block4K, SimBlockVol};
+    use blaze_storage::{Block4K, SimBlockVol};
     use crate::{DbError, DriverRef, PageRef, Pager, must_ok};
 
     #[test]

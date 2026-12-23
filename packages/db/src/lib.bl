@@ -1,4 +1,6 @@
-//! Pure-Blaze embedded SQL database engine directly over raw 4 KiB [`bstd::storage::BlockDriver`]
+//! Run SQL on a native B+tree. Use sqlite for SQLite files and storage for block transactions.
+//!
+//! Pure-Blaze embedded SQL database engine directly over raw 4 KiB [`blaze_storage::BlockDriver`]
 //! pages — zero `libsqlite3-sys`, zero C FFI, zero second SQL parser.
 //!
 //! Reuses [`blaze_sql`] directly for lexing, parsing, and schema type-checking
@@ -64,8 +66,8 @@ use blaze_own::planted::{NoPlant, Planted};
 use blaze_sql::Checked;
 use blaze_sql::ast::Statement;
 use blaze_sql::schema::{Schema, Table};
-use bstd::storage::BlockDriver;
-use bstd::safety::ScopeGuard;
+use blaze_storage::BlockDriver;
+use blaze_safety::ScopeGuard;
 
 pub use crate::catalog::{Catalog, CatalogColumn, CatalogIndex, CatalogTable};
 pub use crate::error::DbError;

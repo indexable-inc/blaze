@@ -24,8 +24,8 @@ use core::{fmt, num::NonZero};
 
 use blaze_text::{Put, PutDisplay as _, Show, Writes as _};
 
+use blaze_stop::Stopped;
 use crate::{
-    Stopped,
     cx::Cx,
     sync::{Lock, Signal, wait_ready},
 };
@@ -245,7 +245,8 @@ mod tests {
     use core::{num::NonZero, time::Duration};
 
     use super::{Arrival, Arrived, Barrier, BarrierCore, BarrierOpts, BarrierPlant, Withdrawal};
-    use crate::{Stopped, cx::Cx, io::Io, mem::TASK_FRAME};
+    use blaze_stop::Stopped;
+    use crate::{cx::Cx, io::Io, mem::TASK_FRAME};
 
     /// Longer than any wait here: only the deadlines the tests set end them.
     const BUDGET: Duration = Duration::from_secs(3600);
@@ -326,10 +327,9 @@ mod tests {
     fn a_stopped_waiter_takes_its_arrival_back() {
         let io = Io::sim(3);
         let cx = root(&io);
-        let clock = io.need_clock().expect("the simulation has a clock");
         let phase = Barrier::new(BarrierOpts { name: "test.barrier.stop", parties: three() });
         assert!(matches!(phase.arrive_for_test(), Arrival::Waits { .. }));
-        let short = cx.until(clock.after(Duration::from_millis(5)));
+        let short = cx.until(cx.deadline_after(Duration::from_millis(5)));
         let stopped = phase.wait(&short).expect_err("two of three arrived");
         assert_eq!((stopped.barrier, stopped.parties, stopped.arrived), ("test.barrier.stop", 3, 1));
         assert!(matches!(stopped.stopped, Stopped::Deadline { .. }), "{stopped:?}");

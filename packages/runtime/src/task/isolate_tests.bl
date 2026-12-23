@@ -13,13 +13,8 @@ use blaze_core::wait::Deadline;
 use blaze_mem::{Frame, Tag};
 
 use super::{NotAWorker, PoolWorker, TaskWhy, THREAD_PREFIX, isolate, threads::{Plants, Topology}};
-use crate::{
-    Cx,
-    host::Exit,
-    io::{Io, Limits, NativeWorld},
-    mem::TASK_FRAME,
-    rt::pool,
-};
+use crate::{Cx, io::{Io, Limits, NativeWorld}, mem::TASK_FRAME, rt::pool};
+use crate::io::Exit;
 
 fn sim_cx() -> Cx {
     Io::sim(7).cx(Duration::from_secs(5), TASK_FRAME).expect("a root context")
@@ -88,8 +83,8 @@ fn an_inline_root_is_not_a_worker() {
 #[test]
 fn a_thread_name_is_the_prefix_and_the_index() {
     let worker = PoolWorker::new(12);
-    assert_eq!(worker.thread_name().as_str(), "bstd-worker-12");
-    assert_eq!(PoolWorker::new(u32::MAX).thread_name().as_str(), "bstd-worker-4294967295");
+    assert_eq!(worker.thread_name().as_str(), "runtime-worker-12");
+    assert_eq!(PoolWorker::new(u32::MAX).thread_name().as_str(), "runtime-worker-4294967295");
     assert!(worker.thread_name().as_str().starts_with(THREAD_PREFIX));
 }
 
@@ -98,8 +93,8 @@ fn native() -> Io {
     let world = NativeWorld {
         root: &root,
         threads: 2,
-        env: crate::env::Vars::given(std::vec::Vec::new()),
-        args: crate::args::ArgList::given(std::vec::Vec::new()),
+        env: crate::io::Vars::given(std::vec::Vec::new()),
+        args: crate::io::ArgList::given(std::vec::Vec::new()),
         host_name: Arc::from(""),
         seed: Some(7),
         above: 0,

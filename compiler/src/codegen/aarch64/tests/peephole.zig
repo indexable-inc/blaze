@@ -30,12 +30,14 @@ fn refused(in: proof.Input) !bool {
 }
 
 /// Flips that keep the meaning where flags or the new target are dead: a
-/// branch's hint, SUB to SUBS, and a compare that also writes its difference.
-/// Offset zero has a scaled and an unscaled spelling.
+/// branch's hint, ADD/SUB to ADDS/SUBS, MOV (ORR xzr) to ADDS xzr, and a
+/// compare that also writes its difference. Offset zero has a scaled and an
+/// unscaled spelling.
 pub fn harmless(word: u32, bit: u5) bool {
     if (word >> 24 == 0x54) return bit == 4;
     if (word & 0xFFBFFC00 == 0xF9000000) return bit == 24;
-    if (word >> 24 == 0xCB or word >> 23 == 0x1A2) return bit == 29;
+    if (word & 0xFFE0FFE0 == 0xAA0003E0) return bit == 24;
+    if (word >> 24 == 0x8B or word >> 24 == 0xCB or ((word >> 23 == 0x122 or word >> 23 == 0x1A2) and word & 31 != 31)) return bit == 29;
     return word & 0x9F00001F == 0x9100001F and word >> 29 & 1 == 1 and bit < 5 or
         word & 0xFF80001F == 0xF200001F and bit < 5 or word & 0xFF20001F == 0xEB00001F and bit < 5;
 }
@@ -55,6 +57,17 @@ const rewrites = [_]Rewrite{
     .{ .name = "csel", .old = &.{ enc.cmpImm(3, 7), enc.bCond(.cc, 3), enc.movReg(0, 1), enc.b(2), enc.movReg(0, 2), enc.RET } },
     .{ .name = "cset", .old = &.{ enc.cmpImm(3, 7), enc.bCond(.cc, 3), enc.movz(0, 0, 0), enc.b(2), enc.movz(0, 1, 0), enc.RET } },
     .{ .name = "back edge", .old = &.{ enc.cbz(0, 4), enc.subImm(0, 0, 1, false), enc.movReg(1, 1), enc.b(-3), enc.RET } },
+    .{ .name = "add overflow branch", .old = &.{ enc.addReg(0, 1, 2), enc.cmpReg(0, 1), enc.bCond(.cc, 2), enc.RET, enc.brk(1) } },
+    .{ .name = "add imm overflow branch", .old = &.{ enc.addImm(0, 1, 7, false), enc.cmpReg(0, 1), enc.bCond(.cc, 2), enc.RET, enc.brk(1) } },
+    .{ .name = "add imm overflow self", .old = &.{ enc.addImm(0, 0, 7, false), enc.cmpImm(0, 7), enc.bCond(.cc, 2), enc.RET, enc.brk(1) } },
+    .{ .name = "add overflow cset", .live = returned | 1 << 9, .old = &.{ enc.addReg(9, 1, 2), enc.cmpReg(9, 2), enc.cset(0, .cc), enc.RET } },
+    .{ .name = "sub compare", .live = returned | 1 << 9, .old = &.{ enc.subReg(9, 1, 2), enc.cmpReg(1, 2), enc.cset(0, .cc), enc.RET } },
+    .{ .name = "sub imm compare", .live = returned | 1 << 9, .old = &.{ enc.subImm(9, 1, 5, false), enc.cmpImm(1, 5), enc.cset(0, .cc), enc.RET } },
+    .{ .name = "add32", .old = &.{ enc.addReg(9, 1, 2), enc.andImm(0, 9, enc.LogicalImm64.lowMask(0xffff_ffff).?), enc.RET } },
+    .{ .name = "sub32", .old = &.{ enc.subReg(0, 1, 2), enc.andImm(0, 0, enc.LogicalImm64.lowMask(0xffff_ffff).?), enc.RET } },
+    .{ .name = "add32 imm", .old = &.{ enc.addImm(0, 1, 13, false), enc.andImm(0, 0, enc.LogicalImm64.lowMask(0xffff_ffff).?), enc.RET } },
+    .{ .name = "mul32", .old = &.{ enc.mulReg(0, 1, 2), enc.andImm(0, 0, enc.LogicalImm64.lowMask(0xffff_ffff).?), enc.RET } },
+    .{ .name = "madd32", .old = &.{ enc.mulReg(9, 1, 2), enc.addReg(9, 3, 9), enc.andImm(0, 9, enc.LogicalImm64.lowMask(0xffff_ffff).?), enc.RET } },
     // AND; CBZ; ADD shifted; ADD; MOV; B; LSR; MOV in a counted loop.
     // Where word 3 counts, word 2 has just made both of its sources equal.
     .{ .name = "shifted diamond", .live = returned | 3 << 9, .same = 0x9100_054b, .old = &.{
@@ -408,4 +421,72 @@ test "peephole selects shifted arms only with dead flags and a single entry" {
     alias[4] = enc.movReg(9, 10);
     alias[7] = alias[4];
     try expectStream(&alias, &alias);
+}
+
+test "native SSA compiles unsigned add overflow to ADDS+B.CS and 32-bit arithmetic to W ALU" {
+    const t = std.testing;
+    const a = t.allocator;
+    // 1. Unsigned add overflow branch -> ADDS + B.CS (no separate CMP).
+    {
+        var module: Module = .{};
+        defer module.deinit(a);
+        var b = try ssa.SsaBuilder.init(a, "checked_add", &.{ .u64, .u64 }, .u64);
+        defer b.deinit();
+        const entry = try b.createBlock();
+        const ov = try b.createBlock();
+        const ok = try b.createBlock();
+        b.switchToBlock(entry);
+        const x = try b.param(0);
+        const y = try b.param(1);
+        const sum = try b.add(x, y);
+        try b.branch(try b.cmp(.cmp_ult, sum, x), ov, ok);
+        b.switchToBlock(ov);
+        try b.trap();
+        b.switchToBlock(ok);
+        try b.ret(sum);
+        _ = try module.addFunction(a, try b.finish());
+
+        var image = try compileModule(a, &module, .native, .{});
+        defer image.deinit(a);
+        const words = image.words.items[0..image.code_words];
+        var saw_adds = false;
+        var saw_cmp = false;
+        for (words) |w| {
+            if (w & 0xffe0_fc00 == enc.addsReg(0, 0, 0)) saw_adds = true;
+            if (w & 0xffe0_fc1f == enc.cmpReg(0, 0)) saw_cmp = true;
+        }
+        try t.expect(saw_adds);
+        try t.expect(!saw_cmp);
+    }
+    // 2. 32-bit masked multiply-add and add -> single MADD W / ADD W without AND #0xffffffff.
+    {
+        var module: Module = .{};
+        defer module.deinit(a);
+        var b = try ssa.SsaBuilder.init(a, "alu32", &.{ .u64, .u64, .u64 }, .u64);
+        defer b.deinit();
+        b.switchToBlock(try b.createBlock());
+        const x = try b.param(0);
+        const y = try b.param(1);
+        const z = try b.param(2);
+        const mask = try b.constU64(0xffff_ffff);
+        const m = try b.bitAnd(try b.add(try b.mul(x, y), z), mask);
+        const r = try b.bitAnd(try b.add(m, try b.constU64(7)), mask);
+        try b.ret(r);
+        _ = try module.addFunction(a, try b.finish());
+
+        var image = try compileModule(a, &module, .native, .{});
+        defer image.deinit(a);
+        const words = image.words.items[0..image.code_words];
+        var saw_madd_w = false;
+        var saw_add_w_imm = false;
+        var saw_and32 = false;
+        for (words) |w| {
+            if (w & 0xffe0_8000 == 0x1b00_0000 and (w >> 10) & 31 != 31) saw_madd_w = true;
+            if (w & 0xff80_0000 == 0x1100_0000) saw_add_w_imm = true;
+            if (w & 0xffff_fc00 == 0x9240_7c00) saw_and32 = true;
+        }
+        try t.expect(saw_madd_w);
+        try t.expect(saw_add_w_imm);
+        try t.expect(!saw_and32);
+    }
 }

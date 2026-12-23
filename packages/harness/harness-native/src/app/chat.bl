@@ -1204,7 +1204,7 @@ fn item_rows(t: &Transcript, n: usize, shows: Shows<'_>, out: &mut Vec<(String, 
             Some(&k) => {
                 // A whole block can replace streamed bytes or reuse a block ID.
                 // Only the current text determines which byte offsets are UTF-8 boundaries.
-                blocks(bstd::safety::truncate_utf8(text.as_str(), k), true, &mut part, shows.fx);
+                blocks(blaze_safety::truncate_utf8(text.as_str(), k), true, &mut part, shows.fx);
             }
             None => blocks(text, !done, &mut part, shows.fx),
         },

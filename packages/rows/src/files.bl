@@ -10,28 +10,28 @@ use std::ops::Neg;
 use std::path::{Path, PathBuf};
 
 #[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
-pub struct Size(pub u64);
+pub type Size(pub u64)
 
 impl PartialEq<u64> for Size {
-    fn eq(&self, other: &u64) -> bool {
+    fn eq(self, other: &u64) -> bool {
         self.0 == *other
     }
 }
 
 impl PartialOrd<u64> for Size {
-    fn partial_cmp(&self, other: &u64) -> Option<Ordering> {
+    fn partial_cmp(self, other: &u64) -> Option<Ordering> {
         Some(self.0.cmp(other))
     }
 }
 
 impl PartialEq<Size> for u64 {
-    fn eq(&self, other: &Size) -> bool {
-        *self == other.0
+    fn eq(self, other: &Size) -> bool {
+        self == other.0
     }
 }
 
 impl PartialOrd<Size> for u64 {
-    fn partial_cmp(&self, other: &Size) -> Option<Ordering> {
+    fn partial_cmp(self, other: &Size) -> Option<Ordering> {
         Some(self.cmp(&other.0))
     }
 }
@@ -39,7 +39,7 @@ impl PartialOrd<Size> for u64 {
 impl core::ops::Div<Size> for u64 {
     type Output = u64;
 
-    fn div(self, rhs: Size) -> u64 {
+    fn div(move self, move rhs: Size) -> u64 {
         self / rhs.0
     }
 }
@@ -47,13 +47,13 @@ impl core::ops::Div<Size> for u64 {
 impl Neg for Size {
     type Output = Reverse<Self>;
 
-    fn neg(self) -> Self::Output {
+    fn neg(move self) -> Self::Output {
         Reverse(self)
     }
 }
 
 impl fmt::Display for Size {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+    fn fmt(self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         let mut unit = "B";
         let mut scale = 1u64;
         for next in ["kB", "MB", "GB", "TB", "PB", "EB"] {
@@ -64,12 +64,12 @@ impl fmt::Display for Size {
             unit = next;
         }
         if scale == 1 {
-            fmt::Display::fmt(&self.0, f)?;
+            fmt::Display::fmt(&self.0, mut f)?;
         } else {
             let tenths = (u128::from(self.0) * 10 + u128::from(scale / 2)) / u128::from(scale);
-            fmt::Display::fmt(&(tenths / 10), f)?;
+            fmt::Display::fmt(&(tenths / 10), mut f)?;
             f.write_str(".")?;
-            fmt::Display::fmt(&(tenths % 10), f)?;
+            fmt::Display::fmt(&(tenths % 10), mut f)?;
         }
         f.write_str(" ")?;
         f.write_str(unit)
@@ -77,31 +77,31 @@ impl fmt::Display for Size {
 }
 
 #[derive(Debug)]
-pub struct File {
+pub type File(
     pub name: String,
     pub path: String,
     pub size: Size,
     pub is_dir: bool,
-}
+)
 
-pub struct Entry<H = ()> {
+pub type Entry<H = ()>(
     pub name: String,
     pub is_dir: bool,
     pub handle: H,
-}
+)
 
 pub trait Disk {
     type Handle;
-    fn list(&self, path: &Path) -> Result<Vec<Entry<Self::Handle>>, Error>;
-    fn stat(&self, entry: &Entry<Self::Handle>) -> Result<u64, Error>;
+    fn list(self, path: &Path) -> Result<Vec<Entry<Self::Handle>>, Error>;
+    fn stat(self, entry: &Entry<Self::Handle>) -> Result<u64, Error>;
 }
 
 #[derive(Clone, Copy)]
-pub struct RealDisk;
+pub type RealDisk()
 
 impl Disk for RealDisk {
     type Handle = fs::DirEntry;
-    fn list(&self, path: &Path) -> Result<Vec<Entry<Self::Handle>>, Error> {
+    fn list(self, path: &Path) -> Result<Vec<Entry<Self::Handle>>, Error> {
         if !fs::symlink_metadata(path)?.is_dir() {
             return Err(Error::new(
                 ErrorKind::NotADirectory,
@@ -117,44 +117,44 @@ impl Disk for RealDisk {
                         String::from("non-UTF-8 entry ") + &name.to_string_lossy(),
                     )
                 })?;
-                let is_dir = entry.file_type().map_err(|error| at(&entry.path(), error))?.is_dir();
+                let is_dir = entry.file_type().map_err(|error| at(&entry.path(), move error))?.is_dir();
                 Ok(Entry { name, is_dir, handle: entry })
             })
             .collect()
     }
 
-    fn stat(&self, entry: &Entry<Self::Handle>) -> Result<u64, Error> {
+    fn stat(self, entry: &Entry<Self::Handle>) -> Result<u64, Error> {
         Ok(entry.handle.metadata()?.len())
     }
 }
 
-pub(crate) fn at(path: &Path, error: Error) -> Error {
+pub(crate) fn at(path: &Path, move error: Error) -> Error {
     Error::new(error.kind(), path.display().to_string() + ": " + &error.to_string())
 }
 
-pub fn ls(path: impl AsRef<Path>) -> Query<Files<RealDisk>> {
-    Query::new(Files::new(RealDisk, path, false))
+pub fn ls(move path: impl AsRef<Path>) -> Query<Files<RealDisk>> {
+    Query::new(Files::new(RealDisk(), move path, false))
 }
 
-pub fn walk(path: impl AsRef<Path>) -> Query<Files<RealDisk>> {
-    Query::new(Files::new(RealDisk, path, true))
+pub fn walk(move path: impl AsRef<Path>) -> Query<Files<RealDisk>> {
+    Query::new(Files::new(RealDisk(), move path, true))
 }
 
-pub struct Files<D> {
+pub type Files<D>(
     pub(crate) disk: D,
     root: PathBuf,
     recursive: bool,
-}
+)
 
 impl<D> Files<D> {
-    pub fn new(disk: D, path: impl AsRef<Path>, recursive: bool) -> Self {
+    pub fn new(move disk: D, move path: impl AsRef<Path>, recursive: bool) -> Self {
         Self { disk, root: path.as_ref().to_owned(), recursive }
     }
 }
 
-enum Pending<H> {
-    List(PathBuf),
-    Visit(PathBuf, Vec<Entry<H>>),
+type Pending<H> {
+    List(PathBuf) |
+    Visit(PathBuf, Vec<Entry<H>>)
 }
 
 impl<D: Disk> Source for Files<D> {
@@ -169,29 +169,29 @@ impl<D: Disk> Source for Files<D> {
         row.size
     }
 
-    fn ordered(&self) -> Option<usize> {
+    fn ordered(self) -> Option<usize> {
         (!self.recursive).then_some(0)
     }
 
-    fn explain(&self) -> String {
+    fn explain(self) -> String {
         let mut plan = String::from(if self.recursive { "walk " } else { "list " });
         plan.push_str(&self.root.to_string_lossy());
         plan
     }
 
     fn scan(
-        self,
+        move self,
         tests: &impl Checks<Self>,
         cutoff: &Cell<Option<Size>>,
-        mut emit: impl FnMut(File) -> bool,
+        move mut emit: impl FnMut(File) -> bool,
     ) -> Result<(), Error> {
         let mut pending = Vec::from([Pending::List(self.root)]);
         while let Some(step) = pending.last_mut() {
-            match step {
+            match move step {
                 Pending::List(dir) => {
-                    let mut entries = self.disk.list(dir).map_err(|error| at(dir, error))?;
+                    let mut entries = self.disk.list(dir).map_err(|error| at(dir, move error))?;
                     entries.sort_unstable_by(|a, b| b.name.cmp(&a.name));
-                    *step = Pending::Visit(core::mem::take(dir), entries);
+                    *step = Pending::Visit(core::mem::take(mut dir), entries);
                 }
                 Pending::Visit(dir, entries) => {
                     let Some(entry) = entries.pop() else {
@@ -221,7 +221,7 @@ impl<D: Disk> Source for Files<D> {
                             Size(
                                 self.disk
                                     .stat(&entry)
-                                    .map_err(|error| at(&dir.join(&entry.name), error))?,
+                                    .map_err(|error| at(&dir.join(&entry.name), move error))?,
                             )
                         };
                         // Ties lose to earlier rows. Never skip an observable check.
@@ -238,11 +238,11 @@ impl<D: Disk> Source for Files<D> {
                     } else {
                         None
                     };
-                    if let Some(dir) = child {
+                    if let Some(dir) = move child {
                         pending.push(Pending::List(dir));
                     }
-                    if let Some(row) = row {
-                        if tests.row(&row) && !emit(row) {
+                    if let Some(row) = move row {
+                        if tests.row(&row) && !emit(move row) {
                             break;
                         }
                     }

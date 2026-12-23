@@ -1,3 +1,5 @@
+//! Render and parse values. Use strx for string transformations and text-size for offsets.
+//!
 //! Text out and in without `core::fmt` (packages/runtime/std.md, "What Rust's std got
 //! wrong": "typed writers straight into a string", and "`FromStr` cannot borrow from its
 //! input").
@@ -43,7 +45,7 @@
 //! | `f.debug_list().entries(it).finish()`, `debug_set` | `out.debug_list(\|l\| l.entries(it))`, `out.debug_set(..)` |
 //! | `f.debug_map().entries(it).finish()` | `out.debug_map(\|m\| m.entries(it))` |
 //! | `{:?}` of a type borrowing (`struct S<'a> { name: &'a str }`) | `.debug(&s)`: reflection asks no `'static` |
-//! | `println!(..)` | bstd's `out.line_with(cx, \|o\| o.str(..))?` |
+//! | `println!(..)` | the runtime's `out.line_with(cx, \|o\| o.str(..))?` |
 //!
 //! # An error type: `impl Show`, and `Shown` at the border
 //!
@@ -172,7 +174,6 @@ pub mod parse;
 pub mod put;
 pub mod show;
 mod interpolation;
-#[path = "../template/src/lib.bl"]
 mod template;
 pub use interpolation::Text;
 pub use template::Parts;

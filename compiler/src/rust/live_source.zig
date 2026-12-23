@@ -9,13 +9,79 @@ const A = std.mem.Allocator;
 const S = []const u8;
 const limit = 64 << 20;
 
+pub const edition = @import("edition.zig").cell;
+pub const main_file = "src/main.bl";
+
+pub fn manifest(comptime name: S) S {
+    return "[package]\nname = \"" ++ name ++ "\"\nversion = \"0.1.0\"\nedition = \"" ++ edition.name() ++ "\"\n";
+}
+
+/// Parse a whole template even if its branch is disabled on the test host.
+pub fn expectTemplate(a: A, path: S, text: S) !void {
+    const symbols = try a.create(Symbols);
+    try symbols.init(a);
+    defer symbols.deinit();
+    const tokens = try lex(a, symbols, text, edition);
+    const tree = try @import("syntax/parse.zig").parseFull(a, &tokens);
+    for (tree.tree.faults()) |fault| std.debug.print("{s}: {s}\n", .{ path, fault.message });
+    // Whole files store their root at index zero. Only fragments return a node.
+    try std.testing.expect(tree.tree.faults().len == 0);
+    try std.testing.expect(tree.tree.tag(.none) == .root);
+    try std.testing.expectEqual(tokens.tags.len - 1, tree.end);
+}
+
+pub const Start = struct {
+    const live = "\nfn __blaze_body(__blaze_slots: *const *mut u8, __blaze_report: *mut __BlazeReport, mut __blaze_complete: bool) -> Result<(), blaze_rows::Error> {\n";
+    const raw = "\nfn __blaze_body(__blaze_slots: *const *mut u8, __blaze_report: *mut __BlazeReport) -> u32 {\n";
+
+    pub fn eval(comptime capacity: ?usize) S {
+        const storage = if (capacity) |n| std.fmt.comptimePrint("let mut __blaze_answer_storage = [0u8; {d}]; ", .{n}) else "";
+        return "use blaze_rows::prelude::*; fn main() -> Result<(), blaze_rows::Error> { " ++ storage ++ "Show::show({\n";
+    }
+
+    pub const call =
+        \\mod arguments;
+        \\use arguments::Text as _;
+        \\mod view;
+        \\use target::*;
+        \\fn main() -> std::process::ExitCode {
+        \\    arguments::exit(invoke())
+        \\}
+        \\fn invoke() -> Result<u8, arguments::Error> {
+        \\
+    ;
+};
+
 pub const Source = struct {
     text: S,
     result: ?S,
     starts: []const u32,
     ranges: []const Range,
 
-    const Range = struct { len: u32, split: u32, inserted: u32 };
+    copies: []const Copy = &.{},
+    const Copy = struct { start: u32, len: u32, original: Point };
+    pub const Point = struct { cell: u32, offset: u32 };
+
+    pub fn origin(src: Source, byte: u32) ?Point {
+        for (src.copies) |copy| {
+            if (byte >= copy.start and byte - copy.start < copy.len)
+                return .{ .cell = copy.original.cell, .offset = copy.original.offset + (byte - copy.start) };
+        }
+        var i = src.starts.len;
+        while (i != 0) {
+            i -= 1;
+            if (byte < src.starts[i]) continue;
+            const r = src.ranges[i];
+            const cell: u32 = @intCast(i + 1);
+            if (src.offset(i, byte)) |at| return .{ .cell = cell, .offset = at };
+            // Both the binding and the display call stand for the tail expression.
+            if (r.inserted != 0 and byte < r.show_end) return .{ .cell = cell, .offset = r.split };
+            return null;
+        }
+        return null;
+    }
+
+    const Range = struct { len: u32, split: u32, inserted: u32, show_end: u32 = 0 };
 
     /// Generated punctuation and copies of functions have no user offset.
     pub fn offset(source: Source, cell_index: usize, generated_byte: u32) ?u32 {
@@ -99,9 +165,9 @@ const Cell = struct {
     tail: ?u32 = null,
     items: std.ArrayList(Item) = .empty,
 
-    fn read(a: A, symbols: *Symbols, text: S, index: usize, cli: bool) !Cell {
+    fn read(a: A, symbols: *Symbols, text: S, index: usize) !Cell {
         if (std.mem.startsWith(u8, text, "#!") or std.mem.startsWith(u8, text, "\xef\xbb\xbf")) return error.UnsupportedCellHeader;
-        var tokens = try lex(a, symbols, text, if (cli) .blaze2027 else .rust2024);
+        var tokens = try lex(a, symbols, text, edition);
         for (tokens.tags, 0..) |tag, i| {
             if (tag != .ident and tag != .raw_ident) continue;
             const name = symbols.get(tokens.text.at(i));
@@ -111,7 +177,7 @@ const Cell = struct {
         var parsed = try parse(a, &tokens, .stmts, 0);
         if (parsed.node == .none or parsed.tree.faults().len != 0) {
             // Accept a final let without a semicolon. The newline ends any line comment.
-            tokens = try lex(a, symbols, try std.mem.concat(a, u8, &.{ text, "\n;" }), if (cli) .blaze2027 else .rust2024);
+            tokens = try lex(a, symbols, try std.mem.concat(a, u8, &.{ text, "\n;" }), edition);
             parsed = try parse(a, &tokens, .stmts, 0);
             cell.semi = true;
         }
@@ -136,19 +202,19 @@ const Cell = struct {
     }
 };
 
-pub fn syntaxMessage(a: A, input: S, cli: bool) !S {
+pub fn syntaxMessage(a: A, input: S) !S {
     const symbols = try a.create(Symbols);
     try symbols.init(a);
     defer symbols.deinit();
-    const tokens = try lex(a, symbols, input, if (cli) .blaze2027 else .rust2024);
+    const tokens = try lex(a, symbols, input, edition);
     const parsed = try parse(a, &tokens, .stmts, 0);
     const faults = parsed.tree.faults();
     if (faults.len != 0) return faults[0].message;
     return "Write complete statements and optionally a final expression.";
 }
 
-/// The caller owns the arena. A transient result is borrowed for Debug in
-/// one statement, before its temporaries go away.
+/// The caller owns the arena. A transient result is borrowed for sampling inside
+/// the match, before the scrutinee's temporaries go away.
 pub fn generateWithTransient(a: A, cells: []const S, prelude: S, transient: []const bool) !Source {
     return body(a, cells, prelude, transient, false, &.{}, null);
 }
@@ -165,16 +231,17 @@ pub fn body(a: A, cells: []const S, prelude: S, transient: []const bool, cli: bo
     defer symbols.deinit();
     const starts = try a.alloc(u32, cells.len);
     const ranges = try a.alloc(Source.Range, cells.len);
+    var copies: std.ArrayList(Source.Copy) = .empty;
     var active: std.ArrayList(Item) = .empty;
     var indices: std.AutoHashMapUnmanaged(Key, usize) = .empty;
     var out: std.ArrayList(u8) = .empty;
     try out.appendSlice(a, prelude);
-    try out.appendSlice(a, if (cli) "\nfn __blaze_body(__blaze_slots: *const *mut u8, __blaze_report: *mut __BlazeReport, mut __blaze_complete: bool) -> Result<(), blaze_rows::Error> {\n" else "\nfn __blaze_body(__blaze_slots: *const *mut u8, __blaze_report: *mut __BlazeReport) -> u32 {\n");
+    try out.appendSlice(a, if (cli) Start.live else Start.raw);
     var depth: usize = 1;
     var result: ?S = null;
     for (cells, 0..) |text, i| {
         if (out.items.len > limit or text.len > limit - out.items.len) return error.SessionTooLarge;
-        const cell = try Cell.read(a, symbols, text, i, cli);
+        const cell = try Cell.read(a, symbols, text, i);
         if (cell.scope and i != 0) {
             try out.appendSlice(a, "{\n");
             depth += 1;
@@ -198,6 +265,11 @@ pub fn body(a: A, cells: []const S, prelude: S, transient: []const bool, cli: bo
             if (f.cell == i) continue;
             if (f.key.kind != .value and !fresh.contains(f.key.name)) continue;
             if (out.items.len >= limit or f.text.len >= limit - out.items.len) return error.SessionTooLarge;
+            try copies.append(a, .{
+                .start = @intCast(out.items.len),
+                .len = @intCast(f.text.len),
+                .original = .{ .cell = @intCast(f.cell + 1), .offset = @intCast(@intFromPtr(f.text.ptr) - @intFromPtr(cells[f.cell].ptr)) },
+            });
             try out.appendSlice(a, f.text);
             try out.append(a, '\n');
         };
@@ -219,6 +291,7 @@ pub fn body(a: A, cells: []const S, prelude: S, transient: []const bool, cli: bo
             try out.appendSlice(a, text[split..]);
             if (temporary) try out.appendSlice(a, "\n))") else try out.print(a, "\n); __blaze_show(__blaze_report, &{s})", .{name});
             try out.append(a, ';');
+            ranges[i].show_end = @intCast(out.items.len);
         }
         try out.appendSlice(a, if (cell.semi) "\n;\n" else "\n");
     }
@@ -226,7 +299,7 @@ pub fn body(a: A, cells: []const S, prelude: S, transient: []const bool, cli: bo
     try out.appendSlice(a, if (cli) "__blaze_end(mut __blaze_complete)\n" else "__blaze_end();\n0\n");
     if (out.items.len > limit or depth > limit - out.items.len) return error.SessionTooLarge;
     try out.appendNTimes(a, '}', depth);
-    return .{ .text = out.items, .result = result, .starts = starts, .ranges = ranges };
+    return .{ .text = out.items, .result = result, .starts = starts, .ranges = ranges, .copies = copies.items };
 }
 
 test "rust.live source maps a tail after a statement and keeps the old callers" {
@@ -245,6 +318,8 @@ test "rust.live source maps a tail after a statement and keeps the old callers" 
     try t.expectEqualStrings("r5", source.result.?);
     try t.expectEqual(@as(usize, 2), std.mem.count(u8, source.text, caller));
     try t.expectEqual(@as(usize, 1), std.mem.count(u8, source.text, "__blaze_begin();"));
+    const copy = std.mem.lastIndexOf(u8, source.text, caller).?;
+    try t.expectEqualDeep(Source.Point{ .cell = 2, .offset = 3 }, source.origin(@intCast(copy + 3)).?);
     const byte = std.mem.find(u8, source.text, "x + 1").?;
     try t.expectEqual(@as(?u32, "let x = g(); ".len), source.offset(4, @intCast(byte)));
     try t.expect(source.offset(4, @intCast(byte - 1)) == null);

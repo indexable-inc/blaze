@@ -1,5 +1,5 @@
-;; std-to-core: mechanical Stage-3 codemod (packages/bstd-convert/std-bstd-bridge.md).
-;; Covers a subset of STD_TO_CORE_MODULES in packages/bstd-convert/src/catalog.rs.
+;; std-to-core: mechanical Stage-3 codemod (packages/std-convert/bridge.md).
+;; Covers a subset of STD_TO_CORE_MODULES in packages/std-convert/src/catalog.bl.
 ;;
 ;; Rewrites Rust `use` paths and qualified `scoped_identifier` / `scoped_type_identifier` paths
 ;; rooted at `std::` whose second segment is one of the 25 pure `core` modules:

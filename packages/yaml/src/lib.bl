@@ -84,7 +84,7 @@ impl fmt::Display for YamlError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(
             f,
-            "bstd::yaml: line {}, col {} (byte {}): ",
+            "yaml: line {}, col {} (byte {}): ",
             self.line, self.col, self.offset
         )?;
         match self.why {
@@ -131,10 +131,10 @@ impl fmt::Display for YamlWriteError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match *self {
             YamlWriteError::UnsupportedBytes => {
-                f.write_str("bstd::yaml: Value::Bytes cannot be encoded in YAML 1.2 Core Schema")
+                f.write_str("yaml: Value::Bytes cannot be encoded in YAML 1.2 Core Schema")
             }
-            YamlWriteError::Fmt => f.write_str("bstd::yaml: output writer returned fmt::Error"),
-            YamlWriteError::Alloc(err) => write!(f, "bstd::yaml: allocation failed ({err})"),
+            YamlWriteError::Fmt => f.write_str("yaml: output writer returned fmt::Error"),
+            YamlWriteError::Alloc(err) => write!(f, "yaml: allocation failed ({err})"),
         }
     }
 }

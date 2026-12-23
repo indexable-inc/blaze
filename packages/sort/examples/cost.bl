@@ -12,8 +12,8 @@
 use core::cmp::Ordering;
 use core::fmt::Debug;
 use core::hint::black_box;
-// Std's, the program's edge: bstd's facade depends on blaze-sort (`bstd::sort`), so an example
-// on bstd would link two copies of this crate. Left: the clock and the command line (and the
+// Std's, the program's edge: the runtime depends on blaze-sort (`blaze_sort`), so an example
+// on the runtime would link two copies of this crate. Left: the clock and the command line (and the
 // standard library's stable `sort_by`, the column it is measured against).
 use std::time::{Duration, Instant};
 

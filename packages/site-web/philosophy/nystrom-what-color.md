@@ -17,7 +17,7 @@ them, and helpers that take a function must exist twice. `await` makes the calls
 the split. Languages where a whole call stack can be suspended, such as Go, do not have it.
 
 The Blaze edition [drops `async` and `await`](/compiler/design/edition.md#what-the-edition-removes). A
-wait in bstd is an ordinary call that [takes the task's
+wait in the runtime is an ordinary call that [takes the task's
 context](/packages/runtime/std.md#tasks-and-waiting), so there is one version of each function.
 
 The article is glad when the difference disappears from view. Blaze keeps it as a fact: whether a

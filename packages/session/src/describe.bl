@@ -28,20 +28,48 @@ fn number(value: impl ToString, ask: Ask) -> Sample {
     Sample::Number(value.to_string())
 }
 
-impl Describe for u8 { fn describe(self, ask: Ask) -> Sample { number(self, ask) } }
-impl Describe for u16 { fn describe(self, ask: Ask) -> Sample { number(self, ask) } }
-impl Describe for u32 { fn describe(self, ask: Ask) -> Sample { number(self, ask) } }
-impl Describe for u64 { fn describe(self, ask: Ask) -> Sample { number(self, ask) } }
-impl Describe for u128 { fn describe(self, ask: Ask) -> Sample { number(self, ask) } }
-impl Describe for usize { fn describe(self, ask: Ask) -> Sample { number(self, ask) } }
-impl Describe for i8 { fn describe(self, ask: Ask) -> Sample { number(self, ask) } }
-impl Describe for i16 { fn describe(self, ask: Ask) -> Sample { number(self, ask) } }
-impl Describe for i32 { fn describe(self, ask: Ask) -> Sample { number(self, ask) } }
-impl Describe for i64 { fn describe(self, ask: Ask) -> Sample { number(self, ask) } }
-impl Describe for i128 { fn describe(self, ask: Ask) -> Sample { number(self, ask) } }
-impl Describe for isize { fn describe(self, ask: Ask) -> Sample { number(self, ask) } }
-impl Describe for f32 { fn describe(self, ask: Ask) -> Sample { number(self, ask) } }
-impl Describe for f64 { fn describe(self, ask: Ask) -> Sample { number(self, ask) } }
+impl Describe for u8 {
+    fn describe(self, ask: Ask) -> Sample { number(self, ask) }
+}
+impl Describe for u16 {
+    fn describe(self, ask: Ask) -> Sample { number(self, ask) }
+}
+impl Describe for u32 {
+    fn describe(self, ask: Ask) -> Sample { number(self, ask) }
+}
+impl Describe for u64 {
+    fn describe(self, ask: Ask) -> Sample { number(self, ask) }
+}
+impl Describe for u128 {
+    fn describe(self, ask: Ask) -> Sample { number(self, ask) }
+}
+impl Describe for usize {
+    fn describe(self, ask: Ask) -> Sample { number(self, ask) }
+}
+impl Describe for i8 {
+    fn describe(self, ask: Ask) -> Sample { number(self, ask) }
+}
+impl Describe for i16 {
+    fn describe(self, ask: Ask) -> Sample { number(self, ask) }
+}
+impl Describe for i32 {
+    fn describe(self, ask: Ask) -> Sample { number(self, ask) }
+}
+impl Describe for i64 {
+    fn describe(self, ask: Ask) -> Sample { number(self, ask) }
+}
+impl Describe for i128 {
+    fn describe(self, ask: Ask) -> Sample { number(self, ask) }
+}
+impl Describe for isize {
+    fn describe(self, ask: Ask) -> Sample { number(self, ask) }
+}
+impl Describe for f32 {
+    fn describe(self, ask: Ask) -> Sample { number(self, ask) }
+}
+impl Describe for f64 {
+    fn describe(self, ask: Ask) -> Sample { number(self, ask) }
+}
 
 impl Describe for () {
     fn describe(self, ask: Ask) -> Sample {

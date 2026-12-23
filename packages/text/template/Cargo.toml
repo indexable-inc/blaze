@@ -1,8 +1,0 @@
-[package]
-name = "text-template"
-version = "0.1.0"
-edition = "2024"
-publish = false
-
-# Exercise the same constant parser without building the output drivers.
-[workspace]

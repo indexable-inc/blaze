@@ -93,63 +93,63 @@ impl fmt::Display for XmlError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match *self {
             XmlError::InputTooLarge { bytes, limit } => {
-                write!(f, "bstd::xml: input size {bytes} bytes exceeds limit {limit}")
+                write!(f, "xml: input size {bytes} bytes exceeds limit {limit}")
             }
             XmlError::DepthLimitExceeded { limit, offset } => {
-                write!(f, "bstd::xml: byte {offset}: nesting depth exceeds limit {limit}")
+                write!(f, "xml: byte {offset}: nesting depth exceeds limit {limit}")
             }
             XmlError::TooManyAttrs { limit, offset } => {
-                write!(f, "bstd::xml: byte {offset}: attribute count exceeds limit {limit}")
+                write!(f, "xml: byte {offset}: attribute count exceeds limit {limit}")
             }
             XmlError::TooManyEvents { limit, offset } => {
-                write!(f, "bstd::xml: byte {offset}: event count exceeds limit {limit}")
+                write!(f, "xml: byte {offset}: event count exceeds limit {limit}")
             }
             XmlError::EntityDeclForbidden => {
-                f.write_str("bstd::xml: <!ENTITY declarations are forbidden")
+                f.write_str("xml: <!ENTITY declarations are forbidden")
             }
             XmlError::UnknownEntity { offset } => {
-                write!(f, "bstd::xml: byte {offset}: unknown named XML entity")
+                write!(f, "xml: byte {offset}: unknown named XML entity")
             }
             XmlError::InvalidEntity { offset } => {
-                write!(f, "bstd::xml: byte {offset}: malformed or invalid XML entity reference")
+                write!(f, "xml: byte {offset}: malformed or invalid XML entity reference")
             }
             XmlError::UnexpectedEof { offset } => {
-                write!(f, "bstd::xml: byte {offset}: unexpected end of input")
+                write!(f, "xml: byte {offset}: unexpected end of input")
             }
             XmlError::InvalidName { offset } => {
-                write!(f, "bstd::xml: byte {offset}: invalid XML name")
+                write!(f, "xml: byte {offset}: invalid XML name")
             }
             XmlError::InvalidAttr { offset } => {
-                write!(f, "bstd::xml: byte {offset}: invalid XML attribute")
+                write!(f, "xml: byte {offset}: invalid XML attribute")
             }
             XmlError::DuplicateAttr { offset } => {
-                write!(f, "bstd::xml: byte {offset}: duplicate attribute name")
+                write!(f, "xml: byte {offset}: duplicate attribute name")
             }
             XmlError::MismatchedEndTag { offset } => {
-                write!(f, "bstd::xml: byte {offset}: closing tag does not match open element")
+                write!(f, "xml: byte {offset}: closing tag does not match open element")
             }
             XmlError::UnexpectedEndTag { offset } => {
-                write!(f, "bstd::xml: byte {offset}: unexpected closing tag with no open element")
+                write!(f, "xml: byte {offset}: unexpected closing tag with no open element")
             }
             XmlError::UnclosedElement { depth, offset } => {
-                write!(f, "bstd::xml: byte {offset}: {depth} unclosed element(s) remaining")
+                write!(f, "xml: byte {offset}: {depth} unclosed element(s) remaining")
             }
             XmlError::InvalidComment { offset } => {
-                write!(f, "bstd::xml: byte {offset}: invalid XML comment")
+                write!(f, "xml: byte {offset}: invalid XML comment")
             }
             XmlError::InvalidCData { offset } => {
-                write!(f, "bstd::xml: byte {offset}: invalid XML CDATA section")
+                write!(f, "xml: byte {offset}: invalid XML CDATA section")
             }
             XmlError::InvalidPi { offset } => {
-                write!(f, "bstd::xml: byte {offset}: invalid XML processing instruction")
+                write!(f, "xml: byte {offset}: invalid XML processing instruction")
             }
             XmlError::InvalidDoctype { offset } => {
-                write!(f, "bstd::xml: byte {offset}: invalid XML DOCTYPE declaration")
+                write!(f, "xml: byte {offset}: invalid XML DOCTYPE declaration")
             }
             XmlError::UnexpectedSyntax { offset } => {
-                write!(f, "bstd::xml: byte {offset}: unexpected XML syntax")
+                write!(f, "xml: byte {offset}: unexpected XML syntax")
             }
-            XmlError::Alloc(err) => write!(f, "bstd::xml: allocation failed ({err})"),
+            XmlError::Alloc(err) => write!(f, "xml: allocation failed ({err})"),
         }
     }
 }

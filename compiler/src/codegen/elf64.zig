@@ -21,6 +21,8 @@ pub const Patch = struct { offset: u32, target: u32, rd: u5 = 0, part: ssa.Machi
 /// Internal references are resolved. The literals follow the code at once.
 pub const LinkInput = struct {
     code: []const u8,
+    fields: []const ssa.Machine.Field = &.{},
+    failed_field: ?*?ssa.Machine.Field.Origin = null,
     rodata: []const u8 = "",
     globals: []const u8 = "",
     globals_alignment: u32 = 1,
@@ -485,6 +487,11 @@ pub fn emitLinkedElf(a: Allocator, machine: Machine, input: LinkInput) ![]u8 {
     const globals = input.globals[0..if (tls != null) input.threads.at else input.globals.len];
     // The kernel clears what follows the filled bytes.
     var filled = std.mem.trimEnd(u8, globals, "\x00").len;
+    for (input.fields) |f| if (f.data) {
+        const end = @as(usize, f.at) + f.width();
+        if (end > globals.len) return error.InvalidPatch;
+        filled = @max(filled, end);
+    };
     var bound: usize = 0;
     for (input.data_pointers) |p| {
         const end = @as(usize, p.at) + 8;
@@ -785,6 +792,17 @@ pub fn emitLinkedElf(a: Allocator, machine: Machine, input: LinkInput) ![]u8 {
             try site.write(machine, text[p.offset..][0..len], p.rd, l.address(.text) + p.offset, target);
         }
     }
+    if (input.fields.len != 0) {
+        const layout: @import("x86_64/fields.zig").Layout = .{
+            .failed = input.failed_field,
+            .code = l.address(.text),
+            .data = l.address(.data),
+            .got = if (linked) l.address(.got) else 0,
+            .threads = input.threads,
+            .tp = if (tls) |t| t.fromPointer(machine) else 0,
+        };
+        try layout.apply(input.fields, text, b[l.at(.data)..][0..filled]);
+    }
     // The image always loads at its base, so the addresses are final.
     var bind: usize = imports;
     for (input.data_pointers) |p| {
@@ -846,6 +864,8 @@ pub fn emitExecutable(a: Allocator, compiled: Compiled, entry_fn: ssa.FnId) ![]u
             }
             return emitLinkedElf(a, machine, .{
                 .functions = functions,
+                .fields = if (machine == .x86_64) c.fields.items else &.{},
+                .failed_field = if (machine == .x86_64) c.failed_field else null,
                 .unwind = c.unwind,
                 .code = bytes[0..code_len],
                 .rodata = bytes[code_len..],

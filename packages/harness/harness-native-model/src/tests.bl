@@ -1,7 +1,7 @@
 //! The daemon's records as the model reads them: fixtures in the wire shape the daemon writes today (a session of
 //! `list`, harness-native's app tests; a run of `runs`, harness/src/runs.rs's record).
 use blaze_json::Limits;
-use bstd::test::expect_ok;
+use blaze_assert::test_asserts::expect_ok;
 
 use crate::{Record, RUN_KEYS, STAGE_KEYS, bridge, fingerprint, session_name};
 

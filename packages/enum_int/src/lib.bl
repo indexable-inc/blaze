@@ -1,4 +1,4 @@
-//! Checked discriminant conversions and little-endian wire encoding for `bstd::archive`.
+//! Checked discriminant conversions and little-endian wire encoding.
 
 #![cfg_attr(not(test), no_std)]
 #![warn(blaze::default_policy)]

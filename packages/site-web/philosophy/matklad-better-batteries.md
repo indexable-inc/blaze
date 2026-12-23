@@ -16,9 +16,9 @@ Whether a standard library should be small or large is the wrong question. Pytho
 uneven, Go's is large and good, and Rust's began very well but its team now has little capacity for
 new design. The useful question is which organization produces good interfaces over many years.
 
-Blaze's answer is [bstd](/packages/runtime/std.md), written by the team that owns the compiler and
+Blaze's answer is [a set of packages](/packages/runtime/std.md), written by the team that owns the compiler and
 changed together with all of its users.
 
 The author sees design capacity as the scarce thing, and agents do not obviously supply it. They
 make it cheap to rewrite every caller after a bad choice, which is a different thing from choosing
-well. A large bstd could still become uneven.
+well. A large standard library could still become uneven.

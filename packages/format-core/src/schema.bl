@@ -32,7 +32,7 @@ pub enum Part<'a> {
     Schema(SchemaHash),
 }
 
-/// The schema hash of a record made of `parts` framed from a struct's
+/// The schema hash of a record made of `parts`: what [`crate::record!`] makes from a struct's
 /// name, version, and each field's name, offset and schema.
 pub const fn schema_of(parts: &[Part<'_>]) -> SchemaHash {
     SchemaHash(ContentId(derive_key(SCHEMA_DOMAIN, Input::Parts(parts))))

@@ -10,7 +10,7 @@
 //! [`Transcript::feed`] takes the bytes of a chat attach stream (its event frames, harness-proto's `T_EVENT`) in any
 //! pieces and returns what it skipped ([`Fed`]) for its driver to say; [`Transcript::apply`] one typed event.
 //!
-//! Sans-IO, on bstd: a transcript holds everything in the allocator it was made with ([`Transcript::new_in`]); the free
+//! Sans-IO, on the runtime: a transcript holds everything in the allocator it was made with ([`Transcript::new_in`]); the free
 //! functions that make text take theirs.
 #![no_std]
 #![forbid(unsafe_code)]
@@ -678,7 +678,7 @@ pub fn main_arg<B: Allocator>(input: &Value<B>) -> impl core::fmt::Display + '_ 
 mod tests {
     use super::*;
     use blaze_own::testing::TestHeap;
-    use bstd::test::expect_ok;
+    use blaze_assert::test_asserts::expect_ok;
 
     fn s(text: &str) -> String<TestHeap> {
         String::from_str_in(text, TestHeap)

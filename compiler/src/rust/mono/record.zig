@@ -258,6 +258,10 @@ pub const From = union(enum) { made: struct { lane: usize, ref: @import("../type
 /// Who keeps the instances of a program's own crates from one build to the next: `rust/kept.zig`.
 pub const Keeper = struct {
     of: *anyopaque,
+    /// Lanes of the check and earlier programs precede this program's.
+    first_lane: usize,
+    /// Whether the program embeds caller positions from its own sources.
+    positions: *bool,
     /// By thread, what hears all that its lane reads. `main` is for the program itself.
     lanes: []const *Reads,
     main: *Reads,
@@ -354,7 +358,7 @@ pub const Ahead = struct {
             k.begin(k.of, worker.worker_id, key);
             const made = lane.make(key);
             const from = r.close();
-            w.found[i] = .{ .record = made catch return, .from = .{ .made = .{ .lane = worker.worker_id, .ref = from } } };
+            w.found[i] = .{ .record = made catch return, .from = .{ .made = .{ .lane = k.first_lane + worker.worker_id, .ref = from } } };
         }
     };
 };

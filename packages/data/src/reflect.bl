@@ -1,7 +1,7 @@
 //! Single home for deterministic compile-time field & type reflection metadata (`TypeTag`,
 //! `FieldDesc`, `TypeReflect`, `ReflectType`).
 //!
-//! Shared across `bstd::reflect`, `bstd::ecs::reflect`, and zero-copy V1 -> V2 schema derivation
+//! Shared across `blaze_reflect`, `blaze_ecs::reflect`, and zero-copy V1 -> V2 schema derivation
 //! so field offsets, sizes, alignments, and type tags have one canonical
 //! representation (Rule 30).
 
@@ -291,8 +291,8 @@ impl FieldDesc {
 
 /// Deterministic comptime reflection metadata for a `#[blaze::reflect]` type.
 ///
-/// Consumed directly by `inline for`, `bstd::ecs::reflect` (Flecs Explorer schemas), and
-/// zero-copy V1 -> V2 schema derivation (`bstd::storage`).
+/// Consumed directly by `inline for`, `blaze_ecs::reflect` (Flecs Explorer schemas), and
+/// zero-copy V1 -> V2 schema derivation (`blaze_storage`).
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
 pub struct TypeReflect {
     /// Short type name (e.g. `"Transform2D"`).
@@ -301,7 +301,7 @@ pub struct TypeReflect {
     pub size: usize,
     /// Required byte alignment of the type (`core::mem::align_of::<T>()`).
     pub align: usize,
-    /// Deterministic 128-bit structural schema hash (from `bstd::reflect::type_schema_hash_u128`
+    /// Deterministic 128-bit structural schema hash (from `blaze_reflect::type_schema_hash_u128`
     /// or `0` when uncomputed).
     pub schema_hash: u128,
     /// Reflected fields in declaration order.

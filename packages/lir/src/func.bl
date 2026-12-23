@@ -5,7 +5,7 @@
 //!
 //! `View::lengths` lists the columns in the order used by both persistence formats.
 //!
-//! The tables' rows are blaze-format records, the same bytes in a `Func`'s `Vec` as in a
+//! The tables' rows are blaze-format-core records, the same bytes in a `Func`'s `Vec` as in a
 //! kept record. An index into a table that may name nothing is 0 for none and 1 + the row
 //! otherwise (`attrs`, `locs`, a parameter's facts, a range); one that is a parent or an
 //! optional place is [`NONE`] for none.
@@ -14,8 +14,7 @@ use core::{fmt, ops::Range};
 use alloc::{alloc::Global, vec::Vec};
 use core::alloc::Allocator;
 
-use blaze_format::SpanRef;
-use blaze_format::declared::{Fields, Reflected, assert_declared};
+use blaze_format_core::SpanRef;
 use blaze_ids::ContentId;
 
 use crate::{
@@ -225,25 +224,18 @@ impl BlockKind {
     }
 }
 
-/// What a function is besides its columns.
-#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug, Default)]
-#[repr(C)]
-pub struct Head {
-    /// The target's pointer width in bits, 32 or 64: the width of `ptr_addr`'s integer.
-    pub ptr_bits: u32,
-    /// The function's own signature, a row of `sigs`.
-    pub sig: u32,
-    /// Its attributes ([`FnAttrs`]).
-    pub attrs: u32,
+blaze_format_core::record! {
+    /// What a function is besides its columns.
+    #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug, Default)]
+    pub struct Head: 1 {
+        /// The target's pointer width in bits, 32 or 64: the width of `ptr_addr`'s integer.
+        pub ptr_bits: u32,
+        /// The function's own signature, a row of `sigs`.
+        pub sig: u32,
+        /// Its attributes ([`FnAttrs`]).
+        pub attrs: u32,
+    }
 }
-
-impl blaze_format::declared::Declared for Head {
-    type Layout = Fields<(u32, (u32, (u32, ())))>;
-    const SCHEMA: blaze_format::SchemaHash =
-        Self::Layout::schema::<Self, { Reflected::<Self>::SCHEMA_PARTS }>("Head", 1);
-}
-
-const _: () = assert_declared::<Head>();
 
 /// A function's attributes, as rustc gives LLVM them: `-> !`, nounwind (panic=abort, an
 /// `extern "C"` without `-unwind`), `#[cold]`, `#[inline]`'s three forms, `#[optimize]`.
@@ -335,21 +327,14 @@ impl Inline {
     }
 }
 
-/// A compound type's members: `compound_tys[first..first + len]`.
-#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug, Default)]
-#[repr(C)]
-pub struct CompoundRec {
-    pub first: u32,
-    pub len: u32,
+blaze_format_core::record! {
+    /// A compound type's members: `compound_tys[first..first + len]`.
+    #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug, Default)]
+    pub struct CompoundRec: 1 {
+        pub first: u32,
+        pub len: u32,
+    }
 }
-
-impl blaze_format::declared::Declared for CompoundRec {
-    type Layout = Fields<(u32, (u32, ()))>;
-    const SCHEMA: blaze_format::SchemaHash =
-        Self::Layout::schema::<Self, { Reflected::<Self>::SCHEMA_PARTS }>("CompoundRec", 1);
-}
-
-const _: () = assert_declared::<CompoundRec>();
 
 /// A calling convention. A Rust-ABI function uses its target's C convention over its lowered
 /// signature, so stencil code, LLVM code and C call each other with no adapter.
@@ -452,28 +437,21 @@ impl Conv {
     }
 }
 
-/// A lowered signature: `sig_params[first..first + params]` its parameters, then
-/// `rets` returns after them.
-#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug, Default)]
-#[repr(C)]
-pub struct SigRec {
-    pub first: u32,
-    pub params: u16,
-    pub rets: u16,
-    /// A [`Conv`].
-    pub conv: u8,
-    /// [`SigRec::VARIADIC`].
-    pub bits: u8,
-    pub pad: [u8; 2],
+blaze_format_core::record! {
+    /// A lowered signature: `sig_params[first..first + params]` its parameters, then
+    /// `rets` returns after them.
+    #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug, Default)]
+    pub struct SigRec: 1 {
+        pub first: u32,
+        pub params: u16,
+        pub rets: u16,
+        /// A [`Conv`].
+        pub conv: u8,
+        /// [`SigRec::VARIADIC`].
+        pub bits: u8,
+        pub pad: [u8; 2],
+    }
 }
-
-impl blaze_format::declared::Declared for SigRec {
-    type Layout = Fields<(u32, (u16, (u16, (u8, (u8, ([u8; 2], ()))))))>;
-    const SCHEMA: blaze_format::SchemaHash =
-        Self::Layout::schema::<Self, { Reflected::<Self>::SCHEMA_PARTS }>("SigRec", 1);
-}
-
-const _: () = assert_declared::<SigRec>();
 
 impl SigRec {
     /// C's `...`: the call passes more arguments than the parameters.
@@ -561,53 +539,39 @@ impl ParamKind {
     }
 }
 
-/// A parameter or return of a signature.
-#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug, Default)]
-#[repr(C)]
-pub struct ParamRec {
-    /// 0, or 1 + its row of `param_facts`.
-    pub facts: u32,
-    pub ty: u16,
-    /// An [`Ext`].
-    pub ext: u8,
-    /// A [`ParamKind`].
-    pub kind: u8,
+blaze_format_core::record! {
+    /// A parameter or return of a signature.
+    #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug, Default)]
+    pub struct ParamRec: 1 {
+        /// 0, or 1 + its row of `param_facts`.
+        pub facts: u32,
+        pub ty: u16,
+        /// An [`Ext`].
+        pub ext: u8,
+        /// A [`ParamKind`].
+        pub kind: u8,
+    }
 }
 
-impl blaze_format::declared::Declared for ParamRec {
-    type Layout = Fields<(u32, (u16, (u8, (u8, ()))))>;
-    const SCHEMA: blaze_format::SchemaHash =
-        Self::Layout::schema::<Self, { Reflected::<Self>::SCHEMA_PARTS }>("ParamRec", 1);
+blaze_format_core::record! {
+    /// What rustc tells LLVM of a parameter or return (`arg_attrs_for_rust_scalar`,
+    /// `rustc_codegen_llvm::abi`), each a promise.
+    #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug, Default)]
+    pub struct ParamFactsRec: 1 {
+        /// `dereferenceable(n)` (`dereferenceable_or_null(n)` with [`ParamFactsRec::DEREF_OR_NULL`]);
+        /// 0 for none.
+        pub deref: u64,
+        /// The pointee's size of a `byval` or `sret` parameter, 0 for another.
+        pub size: u32,
+        /// 0, or 1 + a row of `ranges`: the scalar's valid range (`range`).
+        pub range: u32,
+        /// The log2 of the pointee's alignment (`align`), 0 for none: a `byval`'s stack
+        /// alignment, a reference's or an `sret`'s pointee's.
+        pub align: u8,
+        pub bits: u8,
+        pub pad: [u8; 6],
+    }
 }
-
-const _: () = assert_declared::<ParamRec>();
-
-/// What rustc tells LLVM of a parameter or return (`arg_attrs_for_rust_scalar`,
-/// `rustc_codegen_llvm::abi`), each a promise.
-#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug, Default)]
-#[repr(C)]
-pub struct ParamFactsRec {
-    /// `dereferenceable(n)` (`dereferenceable_or_null(n)` with [`ParamFactsRec::DEREF_OR_NULL`]);
-    /// 0 for none.
-    pub deref: u64,
-    /// The pointee's size of a `byval` or `sret` parameter, 0 for another.
-    pub size: u32,
-    /// 0, or 1 + a row of `ranges`: the scalar's valid range (`range`).
-    pub range: u32,
-    /// The log2 of the pointee's alignment (`align`), 0 for none: a `byval`'s stack
-    /// alignment, a reference's or an `sret`'s pointee's.
-    pub align: u8,
-    pub bits: u8,
-    pub pad: [u8; 6],
-}
-
-impl blaze_format::declared::Declared for ParamFactsRec {
-    type Layout = Fields<(u64, (u32, (u32, (u8, (u8, ([u8; 6], ()))))))>;
-    const SCHEMA: blaze_format::SchemaHash =
-        Self::Layout::schema::<Self, { Reflected::<Self>::SCHEMA_PARTS }>("ParamFactsRec", 1);
-}
-
-const _: () = assert_declared::<ParamFactsRec>();
 
 impl ParamFactsRec {
     pub const NONNULL: u8 = 1 << 0;
@@ -631,32 +595,25 @@ impl ParamFactsRec {
     ];
 }
 
-/// What a load, store, atomic or bulk memory operation is told of its memory
-/// (`rustc_codegen_llvm`'s load metadata and access alignment), each a promise: a row of
-/// `mem_attrs`, named by the instruction's `attrs` word. An access with none is of
-/// alignment 1 and claims nothing.
-#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug, Default)]
-#[repr(C)]
-pub struct MemAttrsRec {
-    /// 0, or 1 + a row of `ranges`: the loaded scalar's valid range (`!range`).
-    pub range: u32,
-    /// The log2 of the access's alignment (`align n`); for a `memcpy`/`memmove`, the
-    /// destination's.
-    pub align: u8,
-    /// The log2 of a `memcpy`/`memmove`'s source alignment, 0 for another operation.
-    pub src_align: u8,
-    /// The log2 of a loaded pointer's pointee alignment (`!align`), 0 for none.
-    pub pointee_align: u8,
-    pub bits: u8,
+blaze_format_core::record! {
+    /// What a load, store, atomic or bulk memory operation is told of its memory
+    /// (`rustc_codegen_llvm`'s load metadata and access alignment), each a promise: a row of
+    /// `mem_attrs`, named by the instruction's `attrs` word. An access with none is of
+    /// alignment 1 and claims nothing.
+    #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug, Default)]
+    pub struct MemAttrsRec: 1 {
+        /// 0, or 1 + a row of `ranges`: the loaded scalar's valid range (`!range`).
+        pub range: u32,
+        /// The log2 of the access's alignment (`align n`); for a `memcpy`/`memmove`, the
+        /// destination's.
+        pub align: u8,
+        /// The log2 of a `memcpy`/`memmove`'s source alignment, 0 for another operation.
+        pub src_align: u8,
+        /// The log2 of a loaded pointer's pointee alignment (`!align`), 0 for none.
+        pub pointee_align: u8,
+        pub bits: u8,
+    }
 }
-
-impl blaze_format::declared::Declared for MemAttrsRec {
-    type Layout = Fields<(u32, (u8, (u8, (u8, (u8, ())))))>;
-    const SCHEMA: blaze_format::SchemaHash =
-        Self::Layout::schema::<Self, { Reflected::<Self>::SCHEMA_PARTS }>("MemAttrsRec", 1);
-}
-
-const _: () = assert_declared::<MemAttrsRec>();
 
 impl MemAttrsRec {
     /// A loaded pointer is not null (`!nonnull`).
@@ -673,22 +630,15 @@ impl MemAttrsRec {
     ];
 }
 
-/// A scalar's valid range, as rustc's `WrappingRange`: `start..=end`, wrapping past the
-/// type's maximum when `start > end`, in the type's width.
-#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug, Default)]
-#[repr(C)]
-pub struct RangeRec {
-    pub start: u128,
-    pub end: u128,
+blaze_format_core::record! {
+    /// A scalar's valid range, as rustc's `WrappingRange`: `start..=end`, wrapping past the
+    /// type's maximum when `start > end`, in the type's width.
+    #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug, Default)]
+    pub struct RangeRec: 1 {
+        pub start: u128,
+        pub end: u128,
+    }
 }
-
-impl blaze_format::declared::Declared for RangeRec {
-    type Layout = Fields<(u128, (u128, ()))>;
-    const SCHEMA: blaze_format::SchemaHash =
-        Self::Layout::schema::<Self, { Reflected::<Self>::SCHEMA_PARTS }>("RangeRec", 1);
-}
-
-const _: () = assert_declared::<RangeRec>();
 
 /// What a row of `refs` refers to.
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
@@ -748,46 +698,32 @@ impl RefKind {
     }
 }
 
-/// Something the function refers to, by place, never by identity: two instances whose
-/// code differs only in what they call are equal LIR.
-#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug, Default)]
-#[repr(C)]
-pub struct RefRec {
-    pub place: u32,
-    /// A [`RefKind`].
-    pub kind: u32,
+blaze_format_core::record! {
+    /// Something the function refers to, by place, never by identity: two instances whose
+    /// code differs only in what they call are equal LIR.
+    #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug, Default)]
+    pub struct RefRec: 1 {
+        pub place: u32,
+        /// A [`RefKind`].
+        pub kind: u32,
+    }
 }
 
-impl blaze_format::declared::Declared for RefRec {
-    type Layout = Fields<(u32, (u32, ()))>;
-    const SCHEMA: blaze_format::SchemaHash =
-        Self::Layout::schema::<Self, { Reflected::<Self>::SCHEMA_PARTS }>("RefRec", 1);
+blaze_format_core::record! {
+    /// Data of the function's own, by content: `data_bytes[bytes_first..][..bytes_len]`,
+    /// aligned to `1 << align`, with `data_relocs[relocs_first..][..relocs_len]` the addresses
+    /// in it and `data_positions[positions_first..][..positions_len]` the source positions.
+    #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug, Default)]
+    pub struct DataRec: 1 {
+        pub bytes_first: u32,
+        pub bytes_len: u32,
+        pub relocs_first: u32,
+        pub relocs_len: u32,
+        pub align: u32,
+        pub positions_first: u32,
+        pub positions_len: u32,
+    }
 }
-
-const _: () = assert_declared::<RefRec>();
-
-/// Data of the function's own, by content: `data_bytes[bytes_first..][..bytes_len]`,
-/// aligned to `1 << align`, with `data_relocs[relocs_first..][..relocs_len]` the addresses
-/// in it and `data_positions[positions_first..][..positions_len]` the source positions.
-#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug, Default)]
-#[repr(C)]
-pub struct DataRec {
-    pub bytes_first: u32,
-    pub bytes_len: u32,
-    pub relocs_first: u32,
-    pub relocs_len: u32,
-    pub align: u32,
-    pub positions_first: u32,
-    pub positions_len: u32,
-}
-
-impl blaze_format::declared::Declared for DataRec {
-    type Layout = Fields<(u32, (u32, (u32, (u32, (u32, (u32, (u32, ())))))))>;
-    const SCHEMA: blaze_format::SchemaHash =
-        Self::Layout::schema::<Self, { Reflected::<Self>::SCHEMA_PARTS }>("DataRec", 1);
-}
-
-const _: () = assert_declared::<DataRec>();
 
 /// Which number of a source position a [`DataPositionRec`] fills.
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
@@ -829,29 +765,22 @@ impl PositionField {
     }
 }
 
-/// A source position in data (rule 71: records hold item-relative positions): at byte
-/// `offset`, a little-endian `u32` that placement fills with the line or the column
-/// (`field`, a [`PositionField`]) of byte `site` of item `item`'s text, counted from the
-/// item's first byte. `item` is the item's key, 16 bytes little-endian. The bytes there hold
-/// 0 until placed, so the function's record does not change when the item moves in its
-/// file: only placement, which knows where the item is now, writes the number.
-#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug, Default)]
-#[repr(C)]
-pub struct DataPositionRec {
-    pub item: [u8; 16],
-    pub offset: u32,
-    pub site: u32,
-    /// A [`PositionField`].
-    pub field: u32,
+blaze_format_core::record! {
+    /// A source position in data (rule 71: records hold item-relative positions): at byte
+    /// `offset`, a little-endian `u32` that placement fills with the line or the column
+    /// (`field`, a [`PositionField`]) of byte `site` of item `item`'s text, counted from the
+    /// item's first byte. `item` is the item's key, 16 bytes little-endian. The bytes there hold
+    /// 0 until placed, so the function's record does not change when the item moves in its
+    /// file: only placement, which knows where the item is now, writes the number.
+    #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug, Default)]
+    pub struct DataPositionRec: 1 {
+        pub item: [u8; 16],
+        pub offset: u32,
+        pub site: u32,
+        /// A [`PositionField`].
+        pub field: u32,
+    }
 }
-
-impl blaze_format::declared::Declared for DataPositionRec {
-    type Layout = Fields<([u8; 16], (u32, (u32, (u32, ()))))>;
-    const SCHEMA: blaze_format::SchemaHash =
-        Self::Layout::schema::<Self, { Reflected::<Self>::SCHEMA_PARTS }>("DataPositionRec", 1);
-}
-
-const _: () = assert_declared::<DataPositionRec>();
 
 impl DataPositionRec {
     /// The item's key.
@@ -860,40 +789,26 @@ impl DataPositionRec {
     }
 }
 
-/// An address in data: at byte `offset`, the address of `refs[target]` plus `addend`.
-#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug, Default)]
-#[repr(C)]
-pub struct DataRelocRec {
-    pub addend: i64,
-    pub offset: u32,
-    pub target: u32,
+blaze_format_core::record! {
+    /// An address in data: at byte `offset`, the address of `refs[target]` plus `addend`.
+    #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug, Default)]
+    pub struct DataRelocRec: 1 {
+        pub addend: i64,
+        pub offset: u32,
+        pub target: u32,
+    }
 }
 
-impl blaze_format::declared::Declared for DataRelocRec {
-    type Layout = Fields<(i64, (u32, (u32, ())))>;
-    const SCHEMA: blaze_format::SchemaHash =
-        Self::Layout::schema::<Self, { Reflected::<Self>::SCHEMA_PARTS }>("DataRelocRec", 1);
+blaze_format_core::record! {
+    /// A target intrinsic (`core::arch`'s `link_name = "llvm.*"`): its name in `names` and
+    /// its signature, a row of `sigs`.
+    #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug, Default)]
+    pub struct IntrinsicRec: 1 {
+        pub name_first: u32,
+        pub name_len: u32,
+        pub sig: u32,
+    }
 }
-
-const _: () = assert_declared::<DataRelocRec>();
-
-/// A target intrinsic (`core::arch`'s `link_name = "llvm.*"`): its name in `names` and
-/// its signature, a row of `sigs`.
-#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug, Default)]
-#[repr(C)]
-pub struct IntrinsicRec {
-    pub name_first: u32,
-    pub name_len: u32,
-    pub sig: u32,
-}
-
-impl blaze_format::declared::Declared for IntrinsicRec {
-    type Layout = Fields<(u32, (u32, (u32, ())))>;
-    const SCHEMA: blaze_format::SchemaHash =
-        Self::Layout::schema::<Self, { Reflected::<Self>::SCHEMA_PARTS }>("IntrinsicRec", 1);
-}
-
-const _: () = assert_declared::<IntrinsicRec>();
 
 /// What a stack slot holds.
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
@@ -950,46 +865,32 @@ impl SlotKind {
     }
 }
 
-/// A stack slot: `size` bytes aligned to `1 << align` (any power of two).
-#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug, Default)]
-#[repr(C)]
-pub struct SlotRec {
-    pub size: u32,
-    pub align: u8,
-    /// A [`SlotKind`].
-    pub kind: u8,
-    pub pad: [u8; 2],
+blaze_format_core::record! {
+    /// A stack slot: `size` bytes aligned to `1 << align` (any power of two).
+    #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug, Default)]
+    pub struct SlotRec: 1 {
+        pub size: u32,
+        pub align: u8,
+        /// A [`SlotKind`].
+        pub kind: u8,
+        pub pad: [u8; 2],
+    }
 }
 
-impl blaze_format::declared::Declared for SlotRec {
-    type Layout = Fields<(u32, (u8, (u8, ([u8; 2], ()))))>;
-    const SCHEMA: blaze_format::SchemaHash =
-        Self::Layout::schema::<Self, { Reflected::<Self>::SCHEMA_PARTS }>("SlotRec", 1);
+blaze_format_core::record! {
+    /// An `asm!` block: its template's pieces, its operands, its options and the ABIs it
+    /// clobbers (`clobber_abi`, comma-separated in `asm_text`).
+    #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug, Default)]
+    pub struct AsmRec: 1 {
+        pub pieces_first: u32,
+        pub pieces_len: u32,
+        pub operands_first: u32,
+        pub operands_len: u32,
+        pub options: u32,
+        pub clobbers_first: u32,
+        pub clobbers_len: u32,
+    }
 }
-
-const _: () = assert_declared::<SlotRec>();
-
-/// An `asm!` block: its template's pieces, its operands, its options and the ABIs it
-/// clobbers (`clobber_abi`, comma-separated in `asm_text`).
-#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug, Default)]
-#[repr(C)]
-pub struct AsmRec {
-    pub pieces_first: u32,
-    pub pieces_len: u32,
-    pub operands_first: u32,
-    pub operands_len: u32,
-    pub options: u32,
-    pub clobbers_first: u32,
-    pub clobbers_len: u32,
-}
-
-impl blaze_format::declared::Declared for AsmRec {
-    type Layout = Fields<(u32, (u32, (u32, (u32, (u32, (u32, (u32, ())))))))>;
-    const SCHEMA: blaze_format::SchemaHash =
-        Self::Layout::schema::<Self, { Reflected::<Self>::SCHEMA_PARTS }>("AsmRec", 1);
-}
-
-const _: () = assert_declared::<AsmRec>();
 
 impl AsmRec {
     pub const PURE: u32 = 1 << 0;
@@ -1017,23 +918,16 @@ impl AsmRec {
     ];
 }
 
-/// A piece of an `asm!` template: text (`kind` 0, `asm_text[a..][..b]`), or an operand
-/// (`kind` 1, operand `a` of the block, `b` its modifier character or 0).
-#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug, Default)]
-#[repr(C)]
-pub struct AsmPieceRec {
-    pub kind: u32,
-    pub a: u32,
-    pub b: u32,
+blaze_format_core::record! {
+    /// A piece of an `asm!` template: text (`kind` 0, `asm_text[a..][..b]`), or an operand
+    /// (`kind` 1, operand `a` of the block, `b` its modifier character or 0).
+    #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug, Default)]
+    pub struct AsmPieceRec: 1 {
+        pub kind: u32,
+        pub a: u32,
+        pub b: u32,
+    }
 }
-
-impl blaze_format::declared::Declared for AsmPieceRec {
-    type Layout = Fields<(u32, (u32, (u32, ())))>;
-    const SCHEMA: blaze_format::SchemaHash =
-        Self::Layout::schema::<Self, { Reflected::<Self>::SCHEMA_PARTS }>("AsmPieceRec", 1);
-}
-
-const _: () = assert_declared::<AsmPieceRec>();
 
 impl AsmPieceRec {
     pub const TEXT: u32 = 0;
@@ -1125,71 +1019,50 @@ impl AsmOperandKind {
     }
 }
 
-/// An `asm!` operand: its register or register class (`asm_text[reg_first..][..reg_len]`, empty
-/// for `sym` and `label`), and `aux` as its kind says.
-#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug, Default)]
-#[repr(C)]
-pub struct AsmOperandRec {
-    pub reg_first: u32,
-    pub reg_len: u32,
-    pub aux: u32,
-    /// An [`AsmOperandKind`].
-    pub kind: u8,
-    /// 0 an explicit register (`"rax"`), 1 a class (`reg`).
-    pub class: u8,
-    pub pad: [u8; 2],
+blaze_format_core::record! {
+    /// An `asm!` operand: its register or register class (`asm_text[reg_first..][..reg_len]`, empty
+    /// for `sym` and `label`), and `aux` as its kind says.
+    #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug, Default)]
+    pub struct AsmOperandRec: 1 {
+        pub reg_first: u32,
+        pub reg_len: u32,
+        pub aux: u32,
+        /// An [`AsmOperandKind`].
+        pub kind: u8,
+        /// 0 an explicit register (`"rax"`), 1 a class (`reg`).
+        pub class: u8,
+        pub pad: [u8; 2],
+    }
 }
 
-impl blaze_format::declared::Declared for AsmOperandRec {
-    type Layout = Fields<(u32, (u32, (u32, (u8, (u8, ([u8; 2], ()))))))>;
-    const SCHEMA: blaze_format::SchemaHash =
-        Self::Layout::schema::<Self, { Reflected::<Self>::SCHEMA_PARTS }>("AsmOperandRec", 1);
+blaze_format_core::record! {
+    /// A named local, for debug info: today's `side::Variable`.
+    #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug, Default)]
+    pub struct VarRec: 1 {
+        /// Its binding, by index in the store of the body it is written in.
+        pub binding: u32,
+        /// Its slot, a row of `slots`.
+        pub slot: u32,
+        /// [`NONE`], or how far from the address the slot holds the local is.
+        pub pointer: u32,
+        /// [`NONE`] (all of the function, as a parameter's), or its row of `scope_parents`.
+        pub scope: u32,
+        /// 1 for a parameter, 0 otherwise.
+        pub param: u32,
+        /// Its type by content.
+        pub ty: ContentId,
+    }
 }
 
-const _: () = assert_declared::<AsmOperandRec>();
-
-/// A named local, for debug info: today's `side::Variable`.
-#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug, Default)]
-#[repr(C)]
-pub struct VarRec {
-    /// Its binding, by index in the store of the body it is written in.
-    pub binding: u32,
-    /// Its slot, a row of `slots`.
-    pub slot: u32,
-    /// [`NONE`], or how far from the address the slot holds the local is.
-    pub pointer: u32,
-    /// [`NONE`] (all of the function, as a parameter's), or its row of `scope_parents`.
-    pub scope: u32,
-    /// 1 for a parameter, 0 otherwise.
-    pub param: u32,
-    /// Its type by content.
-    pub ty: ContentId,
+blaze_format_core::record! {
+    /// A body the MIR optimizer inlined into the function, inside `parent` (a row of
+    /// `inlined`, [`NONE`] for the function's own), called at `call_site`.
+    #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+    pub struct InlinedRec: 1 {
+        pub parent: u32,
+        pub call_site: SpanRef,
+    }
 }
-
-impl blaze_format::declared::Declared for VarRec {
-    type Layout = Fields<(u32, (u32, (u32, (u32, (u32, (ContentId, ()))))))>;
-    const SCHEMA: blaze_format::SchemaHash =
-        Self::Layout::schema::<Self, { Reflected::<Self>::SCHEMA_PARTS }>("VarRec", 1);
-}
-
-const _: () = assert_declared::<VarRec>();
-
-/// A body the MIR optimizer inlined into the function, inside `parent` (a row of
-/// `inlined`, [`NONE`] for the function's own), called at `call_site`.
-#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
-#[repr(C)]
-pub struct InlinedRec {
-    pub parent: u32,
-    pub call_site: SpanRef,
-}
-
-impl blaze_format::declared::Declared for InlinedRec {
-    type Layout = Fields<(u32, (SpanRef, ()))>;
-    const SCHEMA: blaze_format::SchemaHash =
-        Self::Layout::schema::<Self, { Reflected::<Self>::SCHEMA_PARTS }>("InlinedRec", 1);
-}
-
-const _: () = assert_declared::<InlinedRec>();
 
 /// A span's scope (`span_scopes`): of the scope of the code before it, of none, or of a row
 /// of `scope_parents`.

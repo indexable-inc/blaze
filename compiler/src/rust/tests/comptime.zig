@@ -2,7 +2,8 @@ const std = @import("std");
 const rust = @import("../mod.zig");
 const mono = rust.mono;
 
-const header = mono.reduced[0..std.mem.indexOf(u8, mono.reduced, "pub const fn identity").?] ++
+const header = mono.reduced[0..std.mem.indexOf(u8, mono.reduced, "#[lang=\"freeze\"]").?] ++
+    \\#[lang="freeze"] pub unsafe auto trait Frozen {}
     \\#[lang="drop"] trait D { fn drop(&mut self); } #[lang="drop_glue"] fn drop_glue<T>(_: &mut T) {}
     \\#[lang="phantom_data"] struct Owns<T>;
     \\#[lang="add"] trait Add<R = Self> { type Output; fn add(self, r: R) -> Self::Output; }
@@ -74,7 +75,6 @@ const active_fields =
 const Case = struct { i32, []const u8, []const u8 };
 /// Result, items, body of `main`.
 const accepted = [_]Case{
-    .{ 103, "fn borrowed<T: Struct>(x: &T) -> i32 where each T: Weigh { let mut n = 0; inline for f in fields::<T>() { let item = &x.[f]; n += item.weigh(); } n }", "borrowed(&p())" },
     .{ 100, "fn bytes(s: &'static str) -> &'static [u8] { unsafe(ptr) { &*(s as *const str as *const [u8]) } } fn named<E: Enum>(x: &E) -> i32 { inline for arm in x { let fields = arm.payload; inline for f in fields { if let [b's',b'o',b'l',b'i',b'd'] = bytes(f.name) { return f.weigh(); } } } 0 }", "named(&Shape::Box { w: 3, solid: true })" },
     .{ 229, active_fields, "score(&Shape::Dot) + score(&Shape::Line(5)) + score(&Shape::Box { w: 8, solid: true })" },
     // Fields of different types, each with its own impl.
@@ -220,6 +220,7 @@ test "rust.ext_comptime each field implements Debug" {
         .{ 1, print_fields, start ++ "forward(((3i32, true), 7u8), &mut out);" ++ finish },
         .{ 1, print_fields, start ++ "forward(p(), &mut out); forward((), &mut out); forward((7u8,), &mut out);" ++ finish },
         .{ 1, print_fields, start ++ "forward(Shown { a: 3 }, &mut out); forward((true, 7u8), &mut out);" ++ finish },
+        .{ 103, "#[rustc_intrinsic] const fn wrapping_add<T>(x:T,y:T)->T; fn borrowed<T: Struct>(x: &T) -> i32 where each T: Weigh { let mut n = 0; inline for f in fields::<T>() { let item = &x.[f]; n = wrapping_add(n, item.weigh()); } n }", "borrowed(&p())" },
         .{ 103, "fn score<T: Struct>(v: T) -> i32 where each T: Weigh { let mut n = 0; inline for f in fields_of(v) { n |= v.[f].weigh(); } n }", "score(p())" },
         .{ 103, "fn score<T: Struct>(v: &T) -> i32 where each T: Weigh + Sized { let mut n = 0; inline for f in fields_of(v) { n |= v.[f].weigh(); } n }", "score(&p())" },
         .{ 3, "fn sized<V: Sized>(_: &V) -> i32 { 1 } fn count<T: Struct>(v: T) -> i32 { let mut n = 0; inline for f in fields_of(v) { n = n << 1 | sized(&v.[f]); } n }", "count((3i32, false))" },
@@ -583,20 +584,21 @@ test "rust.ext_comptime line descriptions give the same record as a written type
         \\}
         \\const ROW: TypeDesc = TypeDesc::Record(&[line(b"y: bool"), line(b"x: i32")]);
         \\pub type Row = const { ROW };
+        \\#[rustc_intrinsic] const fn wrapping_add<T>(x:T,y:T)->T;
         \\pub fn score(row: Row) -> i32 {
         \\    let mut total = 0;
-        \\    inline for f in all(&row) { total += row.[f].weigh(); }
+        \\    inline for f in all(&row) { total = wrapping_add(total, row.[f].weigh()); }
         \\    total
         \\}
     ;
     const caller =
         \\#![feature(no_core)] #![no_core] #![no_main]
         \\extern crate dep;
-        \\fn make() -> { x: i32, y: bool } { { y: true, x: 3 } }
+        \\fn make() -> (x: i32, y: bool) { (y: true, x: 3) }
         \\#[unsafe(no_mangle)] pub extern "C" fn main() -> i32 {
         \\    let row: dep::Row = make();
-        \\    let { y, x } = row;
-        \\    if y { dep::score({ x, y }) } else { row.x }
+        \\    let (y:, x:) = row;
+        \\    if y { dep::score((x:, y:)) } else { row.x }
         \\}
     ;
     try @import("programs.zig").expectAcross(schema, caller, .{ .blaze, .blaze }, 103);
@@ -620,4 +622,17 @@ test "rust.ext_comptime a type description waits for the type argument of the al
         \\fn f() -> i32 { take(37, true) }
     ;
     try @import("programs.zig").expectProgramIn(.blaze, "#![feature(adt_const_params,generic_const_exprs)]" ++ header ++ descriptions, user, 37);
+}
+
+test "rust.contracts native clauses see parameters and a borrowed result" {
+    const solve = @import("solve.zig");
+    try std.testing.expectEqual(null, try solve.checkIn(.blaze2027,
+        \\#[blaze::requires(x)]
+        \\#[blaze::ensures(|out| *out && x)]
+        \\fn f(x: bool) -> bool { x }
+    ));
+    try std.testing.expectEqual(.mismatched_types, try solve.checkIn(.blaze2027,
+        \\#[blaze::requires(x)]
+        \\fn f(x: u8) -> u8 { x }
+    ));
 }

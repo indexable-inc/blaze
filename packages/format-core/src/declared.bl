@@ -1,4 +1,4 @@
-//! A record declared in safe code: [`Declared`], and the
+//! A record declared in safe code: [`Declared`], which [`crate::record!`] implements, and the
 //! one `unsafe impl` of [`Record`] over it, which lives here.
 //!
 //! # Why a crate that declares records holds no `unsafe`
@@ -12,7 +12,8 @@
 //! are all valid is a valid struct, as Rust's validity of a struct is the validity of its
 //! fields, and with no padding every byte belongs to some field.
 //!
-//! The declaring crate implements
+//! The old `record!` wrote the `unsafe impl` into the declaring crate, so that crate held
+//! `unsafe` and could not `forbid(unsafe_code)`. Now the declaring crate implements
 //! [`Declared`], a safe trait, and names its fields' types as a list ([`Fields`]); the one
 //! `unsafe impl<T: Declared> Record for T` is below. A safe trait can be implemented by hand,
 //! so the impl can't trust what a `Declared` impl says: it checks it. [`Layout::VERDICT`] reads
@@ -23,7 +24,8 @@
 //! is the `F: Record` bound of each list entry. Every place in this crate that turns bytes into
 //! a `&T` or a `T` into bytes (`raw.bl`) first names [`Record::VERIFIED`], which for a
 //! declared `T` is the verdict's assertion: a declaration that lies does not compile into any
-//! program that views it. Call [`assert_declared`] beside the type to check it immediately.
+//! program that views it. `record!` also asserts the verdict where it declares the struct, so
+//! the mistake is reported there, at `cargo check` time, with the struct's name.
 //!
 //! [`Layout`] and [`FieldList`] are sealed (their supertrait is unnameable outside this crate)
 //! and `unsafe`, so the only layouts are the two here: a struct's [`Fields`], and a fieldless
@@ -42,7 +44,8 @@ use crate::{
 };
 
 /// A record declared in safe code: its schema, and its layout, which the format checks against
-/// the type itself (the module's comment says how).
+/// the type itself (the module's comment says how). [`crate::record!`] implements it; so may a
+/// hand, for a shape the macro doesn't spell.
 pub trait Declared: Copy + 'static {
     /// The schema hash, as [`Record::SCHEMA`].
     const SCHEMA: SchemaHash;
@@ -50,20 +53,15 @@ pub trait Declared: Copy + 'static {
     type Layout: Layout<Self>;
 }
 
-/// Asserts at compile time that `T`'s declaration is its type's.
+/// Asserts at compile time that `T`'s declaration is its type's: what [`crate::record!`] writes
+/// beside the struct, so a wrong declaration is refused there and at `cargo check`.
 pub const fn assert_declared<T: Declared>() {
     let () = <T as Record>::VERIFIED;
 }
 
 mod sealed {
     pub trait Sealed<S> {}
-    pub struct Entry {
-        pub schema: crate::SchemaHash,
-        pub next: Option<&'static Entry>,
-    }
-    pub trait List<S> {
-        const HEAD: Option<&'static Entry>;
-    }
+    pub trait List<S> {}
 }
 
 /// Whether a declaration is its type's, found by reflection: one answer per way it can fail.
@@ -108,13 +106,13 @@ impl Verdict {
     }
 }
 
-/// Compile-time field metadata for schemas and verified projections.
+/// Compile-time field metadata for the record and projection macros. Keep the
+/// reflection feature inside this crate, even when the macro expands elsewhere.
 #[doc(hidden)]
 pub struct Reflected<S>(core::marker::PhantomData<S>);
 
 impl<S: 'static> Reflected<S> {
     pub const COUNT: usize = TypeId::of::<S>().fields(0);
-    pub const SCHEMA_PARTS: usize = 2 + 3 * Self::COUNT;
 
     /// Use with `N = Self::COUNT` in a record's schema constants. A missing field
     /// must fail the declaration before its offset enters the schema.
@@ -149,7 +147,7 @@ impl<S: 'static> Reflected<S> {
             }
             remaining = rest;
         }
-        // Both checked_offset and the projection's FieldAt reject this at compile time.
+        // Both record! and the projection's FieldAt reject this at compile time.
         usize::MAX
     }
 }
@@ -175,42 +173,9 @@ pub unsafe trait Layout<S>: sealed::Sealed<S> {
     ) -> Result<(), ColumnError>;
 }
 
-/// A struct's layout: its fields' types, in order, as a list `(F0, (F1, (.. , ())))`. Offsets are not declared: they are read from the struct.
+/// A struct's layout: its fields' types, in order, as a list `(F0, (F1, (.. , ())))`, which
+/// [`crate::record!`] spells. Offsets are not declared: they are read from the struct.
 pub struct Fields<L>(L);
-
-impl<L> Fields<L> {
-    /// Frame the name and version, then each field's name, byte offset and schema.
-    /// Pass `Reflected::<S>::SCHEMA_PARTS` for N so the array has exactly the required size.
-    pub const fn schema<S: Declared<Layout = Self>, const N: usize>(
-        name: &'static str,
-        version: u64,
-    ) -> SchemaHash
-    where
-        L: FieldList<S>,
-    {
-        use crate::Part;
-        let mut parts = const {
-            assert!(N == Reflected::<S>::SCHEMA_PARTS);
-            assert!(L::LEN == Reflected::<S>::COUNT);
-            let mut parts = [Part::U64(0); N];
-            let mut entry = <L as sealed::List<S>>::HEAD;
-            let mut i = 0;
-            while let Some(head) = entry {
-                let field = TypeId::of::<S>().field(0, i);
-                let at = 2 + 3 * i;
-                parts[at] = Part::Str(field.name());
-                parts[at + 1] = Part::U64(crate::derive_record::usize_to_u64(field.offset()));
-                parts[at + 2] = Part::Schema(head.schema);
-                entry = head.next;
-                i += 1;
-            }
-            parts
-        };
-        parts[0] = Part::Str(name);
-        parts[1] = Part::U64(version);
-        crate::schema_of(&parts)
-    }
-}
 
 /// A list of field types of the struct `S`, `(F, rest)` or `()`. Implemented only here.
 ///
@@ -235,9 +200,7 @@ pub unsafe trait FieldList<S>: sealed::List<S> {
     ) -> Result<(), ColumnError>;
 }
 
-impl<S> sealed::List<S> for () {
-    const HEAD: Option<&'static sealed::Entry> = None;
-}
+impl<S> sealed::List<S> for () {}
 
 // SAFETY: no types and nothing checked: the last 0 fields of any struct.
 unsafe impl<S> FieldList<S> for () {
@@ -261,12 +224,7 @@ unsafe impl<S> FieldList<S> for () {
     }
 }
 
-impl<S, F: Record, R: FieldList<S>> sealed::List<S> for (F, R) {
-    const HEAD: Option<&'static sealed::Entry> = Some(&sealed::Entry {
-        schema: F::SCHEMA,
-        next: <R as sealed::List<S>>::HEAD,
-    });
-}
+impl<S, F, R: FieldList<S>> sealed::List<S> for (F, R) {}
 
 /// Which of `S`'s fields a list entry is: the one `rest` fields before the end, as reflection
 /// numbers them (source order, which is the layout's for `#[repr(C)]`).
@@ -459,7 +417,7 @@ unsafe impl<S: FromByte> Layout<S> for ByteEnum {
 // and every read of a record's bytes in this crate (`raw.bl`) names first, so no `T` is viewed
 // unless its declaration is its type's; then `Layout`'s contract is `Record`'s. `check` and
 // `check_shallow` return early exactly where `PLAIN` and `SHALLOW_PLAIN` say any bytes are a
-// value.
+// value, as the old `record!` did.
 unsafe impl<T: Declared> Record for T {
     const SCHEMA: SchemaHash = <T as Declared>::SCHEMA;
     const PLAIN: bool = <T::Layout as Layout<T>>::PLAIN;
@@ -493,4 +451,74 @@ unsafe impl<T: Declared> Record for T {
         }
         <T::Layout as Layout<T>>::columns(bytes, buffer, out)
     }
+}
+
+/// The list type of field types `$ty, ..` for [`Fields`]: `($ty0, ($ty1, (.., ())))`.
+#[doc(hidden)]
+#[macro_export]
+macro_rules! __record_fields {
+    () => { () };
+    ($head:ty $(, $rest:ty)*) => { ($head, $crate::__record_fields!($($rest),*)) };
+}
+
+/// Declares a `#[repr(C)]` struct of [`Record`] fields and makes it a record by [`Declared`],
+/// in safe code (the module [`crate::declared`] says why that is sound): its schema from its
+/// name, its version (the number after the name), and each field's name, offset and schema;
+/// its check field by field. Fails to compile if the struct has padding: order the fields by
+/// alignment, or spell the padding out as a `[u8; N]` field. The struct must derive `Clone`
+/// and `Copy`. The expansion names `::core` and this crate only, so a `#![no_std]` crate that
+/// forbids `unsafe_code` declares records with it.
+///
+/// ```ignore
+/// blaze_format_core::record! {
+///     #[derive(Clone, Copy, Debug)]
+///     pub struct Node: 1 {
+///         pub kind: u32,
+///         pub children: Slice<u32>,
+///     }
+/// }
+/// ```
+#[macro_export]
+macro_rules! record {
+    (
+        $(#[$meta:meta])*
+        $vis:vis struct $name:ident: $version:literal {
+            $( $(#[$field_meta:meta])* $field_vis:vis $field:ident: $ty:ty ),* $(,)?
+        }
+    ) => {
+        $(#[$meta])*
+        #[repr(C)]
+        $vis struct $name {
+            $( $(#[$field_meta])* $field_vis $field: $ty, )*
+        }
+
+        const _: () = ::core::assert!(
+            ::core::mem::size_of::<$name>() == 0 $( + ::core::mem::size_of::<$ty>() )*,
+            ::core::concat!(::core::stringify!($name), " has padding: order its fields by alignment"),
+        );
+
+        impl $crate::declared::Declared for $name {
+            const SCHEMA: $crate::SchemaHash = $crate::schema_of(&[
+                $crate::Part::Str(::core::stringify!($name)),
+                $crate::Part::U64($version),
+                $(
+                    $crate::Part::Str(::core::stringify!($field)),
+                    $crate::Part::U64({
+                        let offset = $crate::declared::Reflected::<$name>::offset::<{
+                            $crate::declared::Reflected::<$name>::COUNT
+                        }>(::core::stringify!($field));
+                        ::core::assert!(
+                            offset != ::core::primitive::usize::MAX,
+                            ::core::concat!("missing reflected field ", ::core::stringify!($field)),
+                        );
+                        $crate::derive_record::usize_to_u64(offset)
+                    }),
+                    $crate::Part::Schema(<$ty as $crate::Record>::SCHEMA),
+                )*
+            ]);
+            type Layout = $crate::declared::Fields<$crate::__record_fields!($($ty),*)>;
+        }
+
+        const _: () = $crate::declared::assert_declared::<$name>();
+    };
 }

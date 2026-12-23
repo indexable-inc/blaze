@@ -677,3 +677,18 @@ fn padded_matches_the_reference() {
         }
     });
 }
+
+#[test]
+fn continuation_past_bit_31_is_overflow_without_a_terminator() {
+    let bytes = [0x80; MAX_LEN];
+    for count in 1..MAX_LEN {
+        let mut at = 1;
+        let error = if count < PADDED { LebError::Truncated } else { LebError::Overflow };
+        assert_eq!(read_u32(&bytes[..=count], &mut at), Err(error));
+        assert_eq!(at, 1);
+        assert_eq!(read_i32(&bytes[..=count], &mut at), Err(error));
+        assert_eq!(at, 1);
+    }
+    assert_eq!(read_u32(&padded_u32(1), &mut 0), Ok(1));
+    assert_eq!(read_i32(&padded_i32(-1), &mut 0), Ok(-1));
+}

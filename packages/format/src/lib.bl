@@ -1,22 +1,18 @@
+//! Encode frames and attach source spans. Use format-core for record layouts and checked reads.
+//!
 //! blaze v2's data format: **the bytes in memory are the
 //! bytes on disk**.
-//!
-//! The format itself (records, their views, [`Writer`], [`declared::Declared`]) is blaze-format-core's,
-//! on `core` alone so a `#![no_std]` crate defines and reads records; this crate re-exports all
-//! of it at the paths it always had, and adds the [`cursor`] codec and the
-//! span side table ([`Spans`]). LEB128 is blaze-leb128's and hex blaze-hex's, the one homes. It
-//! brings no third-party package. See blaze-format-core's crate docs for the format.
 //!
 //! Spans are never in a record that is hashed: they sit in a side table ([`Spans`]), and a
 //! record names one by [`SpanRef`].
 //!
-//! # `core` only, and the `std` feature
+//! # `core` only
 //!
 //! The crate is `#![no_std]`. Use [`cursor::Put`] with `(&mut cap::Vec<u8>, Alloc<'_>)`.
 //! [`Persist`] takes its writer explicitly. [`Spans`] owns the allocator used to grow and
-//! free its capability vector. The default `std` feature keeps the deprecated global heap
-//! forms available until their callers migrate (D170), including `Put` for `std`'s `Vec<u8>`.
-// Tests use std's collections and printing; the crate itself sees `std` only under its feature.
+//! free its capability vector. The deprecated global heap forms
+//! stay until their callers migrate (D170), including `Put` for `std`'s `Vec<u8>`.
+// Tests use std's collections and printing.
 #![cfg_attr(not(test), no_std)]
 #![cfg_attr(not(test), forbid(unsafe_code))]
 #![feature(register_tool, custom_inner_attributes)]
@@ -24,7 +20,7 @@
 #![blaze::sans_io]
 #![deny(blaze::sans_io_core)]
 
-#[cfg(all(feature = "std", not(test)))]
+#[cfg(not(test))]
 extern crate std;
 
 pub mod cursor;
@@ -39,19 +35,10 @@ use blaze_format_core::derive_record::usize_to_u64;
 use blaze_ids::ContentId;
 use blaze_own::{Erased, cap};
 
-// Every public item of blaze-format-core, named one by one: a path of this crate is a promise
-// to the hundred crates that use it, so none appears or goes by a glob.
-pub use blaze_format_core::{
-    ALIGN, AlignedIn, BUFFER_DOMAIN, ColumnError, FormatError, HEADER_LEN, Header, Items, MAGIC, Offset, Own,
-    Part, Persist, Placed, Record, Rel, RelSpan, SCHEMA_DOMAIN, SchemaHash, Slice, SpanRef, Str,
-    Text, Unfit, Verified, WRITER_CAPACITY, WordTable, WordTables, WriteBuffer, Writer, WriterIn,
-    WriterOpts, buffer_id, bytes_of_slice, check_field, check_field_shallow, declared,
-    field_columns, header, open, open_as, open_verified, read_verified, record_at, reopen,
-    row_words, rows, schema, schema_of, to_bytes,
+use blaze_format_core::{
+    FormatError, Part, Persist, Record, RelSpan, SchemaHash, Slice, SpanRef,
+    WriteBuffer, Writer, WriterIn, declared, Verified, open_as, schema_of,
 };
-/// DEPRECATED (the `std` feature): a copy on the global heap; `AlignedIn` takes the allocator.
-#[cfg(feature = "std")]
-pub use blaze_format_core::Aligned;
 
 /// A [`Spans`] buffer's root.
 #[derive(Clone, Copy)]
@@ -181,12 +168,11 @@ impl SpansRef<'_> {
 pub const SPANS_SCHEMA: SchemaHash =
     schema_of(&[Part::Str("Spans"), Part::U64(1), Part::Schema(SpansRoot::SCHEMA)]);
 
-/// A [`Spans`] buffer read in place: with no `std` feature too.
+/// A [`Spans`] buffer read in place.
 pub fn read_spans(buffer: &[u8]) -> Result<SpansRef<'_>, FormatError> {
     let root = open_as::<SpansRoot>(buffer, SPANS_SCHEMA)?;
     let spans = Verified::<SpansRoot>::field::<_, { SpansRoot::SPANS }>(root, |record| &record.spans)
-        .items()
-        .as_slice();
+        .items().as_slice();
     Ok(SpansRef { anchor: root.anchor, spans })
 }
 
@@ -232,9 +218,6 @@ impl<A: Allocator + Send + Sync + 'static> Persist for Spans<A> {
 mod own_tests;
 #[cfg(test)]
 mod placed_tests;
-#[cfg(test)]
-#[path = "../../format-core/src/test_writer.bl"]
-mod test_writer;
 #[cfg(test)]
 mod tests;
 

@@ -2358,7 +2358,7 @@ struct Stack {
 }
 
 // D171: this shelf is per-worker state held by the thread, the form the workers' cells
-// (bstd's `workers`) replace. It moves when its callers can reach a worker cell: the shelf
+// (the runtime's `workers`) replace. It moves when its callers can reach a worker cell: the shelf
 // becomes a `Shelf` value in the worker's own fields, `task` and `heap_of` take `&Shelf`
 // handed by their driver (`cx.on_worker(|w| frame::task_on(w.shelf(), tag, ..))`), and this
 // `thread_local!` is deleted with the last caller. The global allocator's hook (`heap_of`'s

@@ -12,7 +12,7 @@
 //!
 //! FORBIDDEN MIXES (`Length + Angle`, `Length<A> + Length<B>`, `Nanos<Wall> + Nanos<Cpu>`,
 //! `Length + f64`, `f64 -> Length` without a unit) do not compile because no impl exists. They
-//! are not checked by `compile_fail` doctests: the crate sets `doctest = false` as every bstd
+//! are not checked by `compile_fail` doctests: the crate sets `doctest = false` as every runtime
 //! crate does, and no other compile-fail harness exists in the tree. The list is kept here so a
 //! harness can take it when one does.
 

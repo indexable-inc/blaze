@@ -11,7 +11,7 @@
 //! or `clonefile`).
 
 /// Sixteen bytes on a sixteen-byte boundary: an image's records need their buffer that aligned
-/// (`blaze_format::ALIGN`), as a mapped file's page is.
+/// (`blaze_format_core::ALIGN`), as a mapped file's page is.
 #[derive(Clone, Copy)]
 #[repr(C, align(16))]
 struct Block([u8; 16]);

@@ -340,8 +340,7 @@ pub fn Constraints(comptime Q: type) type {
         }
         /// The same, for one use of the closure in the body around it.
         fn used(s: *S, t: T) !T {
-            const late = try s.a.alloc(Arg, (try s.q.callable((try madeOf(s.ts.get(t))).def)).signature.regions);
-            for (late) |*arg| arg.* = .of(.region, try s.fresh());
+            const late = try s.boundRegions((try s.q.callable((try madeOf(s.ts.get(t))).def)).signature.regions, .fresh);
             return s.land(try s.signed(t, try s.ts.list(late)), .fresh);
         }
         /// One call of an async closure. With `every`,
@@ -352,8 +351,7 @@ pub fn Constraints(comptime Q: type) type {
             const moved = if (lent == .given) c.moved else null;
             const def = moved orelse it.def;
             const info = try s.q.coroutine(def);
-            const late = try s.a.alloc(Arg, c.signature.regions);
-            for (late) |*arg| arg.* = .of(.region, try s.term(if (how == .some) try s.node() else try s.placeholder(.lifetime)));
+            const late = try s.boundRegions(c.signature.regions, if (how == .some) .fresh else .every);
             const terms = s.ts.items(try s.land(try s.signed(t, try s.ts.list(late)), if (how == .some) .fresh else .every));
             const inputs = terms[0 .. terms.len - 1];
             const awaited = terms[terms.len - 1].term();
@@ -891,19 +889,23 @@ pub fn Constraints(comptime Q: type) type {
         /// What stands for a bound lifetime: one to choose, any at all, or the longest, which is
         /// the strongest reading of a bound that names it on the right only. `typed` is any at all in
         /// the binder of a type, which promises nothing about it, not even that the type is well formed.
-        const Opening = enum { fresh, every, typed, static };
+        const Opening = enum { fresh, universal, every, typed, static };
         fn open(s: *S, t: T, regions: u32, how: Opening) !T {
             if (regions == 0) return t;
+            return fold.open(s.ts, t, try s.ts.list(try s.boundRegions(regions, how)));
+        }
+        fn boundRegions(s: *S, regions: u32, how: Opening) ![]const Arg {
             const args = try s.a.alloc(Arg, regions);
             for (args) |*arg| {
                 arg.* = .of(.region, try s.term(switch (how) {
                     .fresh => try s.node(),
+                    .universal => try s.universal(),
                     .every => try s.placeholder(.lifetime),
                     .typed => try s.placeholder(.mismatched),
                     .static => static,
                 }));
             }
-            return fold.open(s.ts, t, try s.ts.list(args));
+            return args;
         }
         /// For a type of the body: a projection in it that named the binder has a value only now.
         fn unbind(s: *S, t: T, regions: u32, how: Opening) !T {
@@ -2254,8 +2256,11 @@ pub fn Constraints(comptime Q: type) type {
                 if (p == .dynamic) {
                     try s.relate(p.dynamic.region, k.dynamic.region, .co, 0);
                 } else try s.outlive(x, try s.free(k.dynamic.region), 0);
-                const preds = try s.open(k.dynamic.preds, k.dynamic.regions, .every);
-                for (s.ts.items(preds)) |pred| try s.prove(try evidence.existential(s, x, pred.term(), 0), depth + 1);
+                // The solver owes the quantified predicate. Let prove record it before opening its binder.
+                for (s.ts.items(k.dynamic.preds)) |pred| {
+                    const goal = try evidence.existential(s, x, pred.term(), k.dynamic.regions);
+                    try s.prove(goal, depth + 1);
+                }
                 return;
             }
             switch (p) {
@@ -2453,8 +2458,7 @@ pub fn Constraints(comptime Q: type) type {
             // relation between them to the body around it.
             switch (s.q.kind(item)) {
                 .fn_, .assoc_fn => {
-                    const late = try s.a.alloc(Arg, (try s.q.signature(item)).regions);
-                    for (late) |*arg| arg.* = .of(.region, try s.term(try s.universal()));
+                    const late = try s.boundRegions((try s.q.signature(item)).regions, .universal);
                     s.late = try s.ts.list(late);
                 },
                 else => {},
@@ -2744,8 +2748,7 @@ pub fn Constraints(comptime Q: type) type {
                         s.out = .returned;
                         return s.sub(ret, terms[0].term());
                     }
-                    const late = try s.a.alloc(Arg, (try s.q.callable(owner)).signature.regions);
-                    for (late) |*arg| arg.* = .of(.region, try s.term(try s.universal()));
+                    const late = try s.boundRegions((try s.q.callable(owner)).signature.regions, .universal);
                     const tys = s.ts.items(try s.signed(try s.ts.make(self), try s.ts.list(late)));
                     if (tys.len != params.len) return error.GapRegionSignature;
                     for (tys[0 .. tys.len - 1], params[1..]) |x, y| {

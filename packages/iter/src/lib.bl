@@ -1,3 +1,5 @@
+//! Generate, zip and reduce sequences. Use own to retain elements in a collection.
+//!
 //! [Generator steps](from_step), [associative reduction](reduce_assoc), and exact-length
 //! lockstep iterators.
 //!
@@ -565,6 +567,9 @@ impl<A, B> DoubleEndedIterator for ZipExactMutLeft<'_, '_, A, B> {
 
 impl<A, B> ExactSizeIterator for ZipExactMutLeft<'_, '_, A, B> {}
 impl<A, B> FusedIterator for ZipExactMutLeft<'_, '_, A, B> {}
+
+#[cfg(test)]
+mod zip_tests;
 
 #[cfg(test)]
 mod tests {

@@ -3,10 +3,10 @@
 //! edits with the real parser. Check styled rows on narrow terminals with wide characters.
 //!
 //! ```text
-//! error  this build of blaze cannot read the dependency `bstd` yet
+//! error  this build of blaze cannot read the dependency `ints` yet
 //!   ╭─ Cargo.toml:7:1
 //! 6 │ [dependencies]
-//! 7 │ bstd = { package = "blaze-std", path = "/Volumes/Projects/blaze-macbuild-1…
+//! 7 │ ints = { package = "blaze-int", path = "/Volumes/Projects/blaze-macbuild-1…
 //!   │ ╰─ nothing this package gets from it is checked
 //!   ╰─ blaze explain dependency-not-read
 //! ```
@@ -975,7 +975,7 @@ pub const fn lint_fix_box(rule: &str) -> Option<FixBox<'static>> {
             file_hint: "",
             command: "",
             code_lines: &[
-                "actor Inbox<M> (bstd::actors), per-worker local buffer merged at end,",
+                "actor Inbox<M> (blaze_actors), per-worker local buffer merged at end,",
                 "immutable snapshot + atomic swap, or SPSC/MPSC ring",
             ],
         },
@@ -1223,10 +1223,10 @@ const fn edition_fix_box(rule: &str) -> Option<FixBox<'static>> {
     ];
     const EXTERNAL_CRATE_DEP: &[FixOption<'static>] = &[
         FixOption {
-            label: "Use built-in `bstd` batteries or `blaze-sys` instead of an external crate",
+            label: "Use workspace packages or `blaze-sys` instead of an external crate",
             file_hint: "src/lib.rs",
             command: "",
-            code_lines: &["use bstd::json;", "use bstd::mem::Frame;"],
+            code_lines: &["use blaze_json;", "use blaze_mem::Frame;"],
         },
         FixOption {
             label: "Or depend on a workspace crate",

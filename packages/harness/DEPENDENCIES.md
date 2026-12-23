@@ -52,8 +52,8 @@ The macOS arm64 framework is a finished download. The [loader](vendor/cef-dll-sy
 resolves its C API when the browser opens the framework.
 
 Choice 2 awaits the other worker's Apple bindings. Left unchanged in the
-[app](harness-native/Cargo.toml), [renderer](harness-native-render/Cargo.toml),
-[browser](harness-browser/Cargo.toml) and [video](harness-video/Cargo.toml) are
+[app](harness-native/), [renderer](harness-native-render/),
+[browser](harness-browser/) and [video](harness-video/) are
 block2, objc2, objc2-app-kit, objc2-ui-kit, objc2-foundation, objc2-core-foundation,
 objc2-metal, objc2-quartz-core, objc2-core-text, objc2-core-graphics,
 objc2-io-surface, objc2-av-foundation, objc2-avf-audio, objc2-core-audio-types,

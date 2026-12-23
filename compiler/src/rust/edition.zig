@@ -2,6 +2,8 @@
 const std = @import("std");
 const Allocator = std.mem.Allocator;
 
+pub const cell: Edition = .blaze2027;
+
 pub const Edition = enum(u8) {
     rust2015,
     rust2018,

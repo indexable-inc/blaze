@@ -204,7 +204,7 @@ test "rust.sig 2026 keeps parameters by value and shows inferred effects" {
 }
 
 test "rust.sig 2027 qualifies a type found in a sibling module" {
-    try packageGoldens("blaze-2027", ownership_traits ++ "mod parser; fn consume(move x: Token) {}", "pub struct Token;", &.{.{ .path = "consume", .expected =
+    try packageGoldens("blaze-2027", ownership_traits ++ "mod parser; fn consume(move x: Token) {}", "pub type Token()", &.{.{ .path = "consume", .expected =
         \\src/lib.rs:1
         \\blaze  fn consume(move x: crate::parser::Token) / {}
         \\rust   pub fn consume(x: crate::parser::Token)
@@ -214,8 +214,8 @@ test "rust.sig 2027 qualifies a type found in a sibling module" {
 
 test "rust.sig shows the binding that ends at the brace and omits a transferred value" {
     try packageGoldens("blaze-2027", ownership_traits ++ "mod parser;",
-        \\struct Token;
-        \\enum Outcome<T,E> { #[lang="Ok"] Yes(T), #[lang="Err"] No(E) }
+        \\type Token()
+        \\type Outcome<T,E> { #[lang="Ok"] Yes(T) | #[lang="Err"] No(E) }
         \\#[lang="end"] trait Finish {
         \\    #[lang="end_error"] type Error;
         \\    #[lang="end_fn"] fn finish(move self) -> Outcome<(),Self::Error>;
@@ -263,20 +263,35 @@ test "rust.sig shows the errors that a body says in place of the hole" {
     });
 }
 
+test "rust.sig 2027 stops at each type and keeps defaults and tags" {
+    try packageGoldens("blaze-2027", ownership_traits ++ "mod parser;",
+        \\type Token()
+        \\type Size(n: u8 = 1)
+        \\#[repr(u8)] type State { Start | End = 4 }
+        \\type Never {}
+        \\fn after() {}
+    , &.{
+        .{ .path = "Token", .source_only = true, .expected = "blaze  type Token()" },
+        .{ .path = "Size", .source_only = true, .expected = "blaze  type Size(n: u8 = 1)" },
+        .{ .path = "State", .source_only = true, .expected = "blaze  type State { Start | End = 4 }" },
+        .{ .path = "Never", .source_only = true, .expected = "blaze  type Never {}" },
+    });
+}
+
 test "rust.sig 2027 expands modes and follows a borrow into a field" {
     try packageGoldens("blaze-2027", "mod parser;",
-        \\pub struct Parser { text: &str }
+        \\pub type Parser(text: &str)
         \\impl Parser {
         \\    pub fn word(mut self) -> &str from self.text { self.text }
         \\}
         \\fn total(items: [u32], mut n: u32, move x: u32) -> u32 { x }
-        \\sealed struct Buffer { pub len: u32 }
+        \\sealed type Buffer(len: u32)
         \\fn double(x: u32) -> u32 { x + x }
         \\fn next(x: u32) -> u32 { x % 8 + 1 }
     , &.{
         .{ .path = "Buffer", .expected =
         \\src/parser.rs:6
-        \\blaze  sealed struct Buffer { len: u32 }
+        \\blaze  sealed type Buffer(len: u32)
         \\rust   pub struct Buffer { len: u32 } // crate::parser::Buffer
         \\layout size 4, align 4
         \\
@@ -289,13 +304,14 @@ test "rust.sig 2027 expands modes and follows a borrow into a field" {
         },
         .{ .path = "Parser", .expected =
         \\src/parser.rs:1
+        \\blaze  type Parser(text: &str)
         \\rust   pub struct Parser<'a> { pub text: &'a str } // crate::parser::Parser
         \\layout size 16, align 8
         \\variance 'a covariant
         \\
         },
         .{ .path = "Parser", .json = true, .expected =
-        \\{"items":[{"file":"src/parser.rs","line":1,"source":null,"rust":"pub struct Parser<'a> { pub text: &'a str } // crate::parser::Parser","effects":null,"layout":"size 16, align 8","variance":"'a covariant","traits":null}]}
+        \\{"items":[{"file":"src/parser.rs","line":1,"source":"type Parser(text: &str)","rust":"pub struct Parser<'a> { pub text: &'a str } // crate::parser::Parser","effects":null,"layout":"size 16, align 8","variance":"'a covariant","traits":null}]}
         \\
         },
         .{ .path = "total", .expected =
@@ -308,13 +324,13 @@ test "rust.sig 2027 expands modes and follows a borrow into a field" {
         .{ .path = "double", .expected =
         \\src/parser.rs:7
         \\blaze  fn double(x: u32) -> u32 / {panic}
-        \\rust   pub fn double(x: u32) -> u32 // crate::parser::total
+        \\rust   pub fn double(x: u32) -> u32 // crate::parser::double
         \\
         },
         .{ .path = "next", .expected =
         \\src/parser.rs:8
         \\blaze  fn next(x: u32) -> u32 / {}
-        \\rust   pub fn next(x: u32) -> u32 // crate::parser::total
+        \\rust   pub fn next(x: u32) -> u32 // crate::parser::next
         \\
         },
     });
@@ -333,7 +349,7 @@ test "rust.sig names anonymous type and const arguments and identifies the decla
     try tmp.dir.writeFile(t.io, .{ .sub_path = "src/lib.rs", .data =
         \\#[lang="sized"] trait Sized {}
         \\trait Mark {}
-        \\struct Batch<T: Mark, const N: usize>([T; N]);
+        \\type Batch<T: Mark, const N: usize>([T; N])
         \\fn inspect(x: &Batch<_, _>) {}
     });
     var out: W.Allocating = .init(a);
@@ -393,7 +409,7 @@ test "rust.sig 2027 explains written, blanket and field impls and asks for the s
         \\#[blaze::given(compare)] trait Compare<R> {}
         \\#[blaze::given(hash_fields)] trait Key {}
         \\#[blaze::no(Show)]
-        \\pub struct Secret(u8);
+        \\pub type Secret(u8)
         \\impl Show for Secret {}
         \\impl Compare<Secret> for Secret {}
         \\impl<T: Show> Key for T {}
@@ -402,6 +418,7 @@ test "rust.sig 2027 explains written, blanket and field impls and asks for the s
     , "", &.{
         .{ .path = "Secret", .expected =
         \\src/lib.rs:7
+        \\blaze  type Secret(u8)
         \\rust   pub struct Secret(pub u8);
         \\layout size 1, align 1
         \\traits Show (impl), Compare (impl), Key (impl), Label (fields), no(Show)

@@ -1,5 +1,5 @@
 //! Locks below every lock: [`SpinMutex`] and [`OnceCell`], for code that sits beneath blaze-core's
-//! parking locks and bstd's `Lock`/`Once` (blaze-mem's allocator, its size classes and chunk
+//! parking locks and the runtime's `Lock`/`Once` (blaze-mem's allocator, its size classes and chunk
 //! spaces), so cannot park: there is nothing beneath it to park on. Both are const-constructible
 //! (a `static` table of them is a constant) and `#![no_std]`.
 //!
@@ -312,7 +312,7 @@ pub enum OnceCellError<E> {
 
 /// A value made once, by its first asker, below every parking lock: std's `OnceLock` with
 /// bounded spinning in place of parking (see the module). Safe to share across threads (the
-/// plain name, std.md's naming rule); bstd's `Once` is the one that waits under a `Cx`.
+/// plain name, std.md's naming rule); the runtime's `Once` is the one that waits under a `Cx`.
 /// One byte of state beside the value.
 pub struct OnceCell<T, Y: Yield> {
     state: AtomicU8,

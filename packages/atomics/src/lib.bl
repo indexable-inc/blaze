@@ -1,25 +1,33 @@
+//! See [sharing](/packages/atomics/sharing.md) for the protocol inventory and memory model.
+//!
 //! The named atomics: one type per use, each with its memory ordering chosen inside and the
 //! reason in its doc (std.md, "Concurrency: what to reach for"). The generic one is
-//! `bstd::sync::raw::Atomic`, for what none of these says.
+//! `blaze_runtime::sync::raw::Atomic`, for what none of these says.
 //!
 //! | type | for | ordering |
 //! |---|---|---|
 //! | [`Counter`] | a count read for its total (statistics, a budget spent) | relaxed |
 //! | [`Flag`] | "it happened", and what was written before it | release set, acquire read |
 //! | [`PublishOnce`] | a value set once and read many times, never waiting | acquire/release on its state |
+//! | [`Slot`] | move one value at a time between threads | release and acquire in each direction |
+//! | [`Snapshot`] | read a whole byte array or detect a concurrent replacement | sequence lock |
 //! | [`Seq`] | a sequence number that publishes what came before each step | acquire/release |
 //!
-//! None of them waits: a reader that wants to wait for a flag or a value waits on a `bstd::sync::Chan`
-//! or a `bstd::sync::Flight`, whose waits take `cx`.
+//! None of them waits: a reader that wants to wait for a flag or a value waits on a `blaze_runtime::sync::Chan`
+//! or a `blaze_runtime::sync::Flight`, whose waits take `cx`.
 
 #![cfg_attr(not(test), no_std)]
-#![expect(unsafe_code, reason = "`PublishOnce`'s one slot, written once before it is published, with its SAFETY")]
+#![expect(unsafe_code, reason = "Exclusive writes and moves in Slot and PublishOnce")]
 #![warn(blaze::default_policy)]
 #![cfg_attr(blaze, feature(blaze_comptime, blaze_const_exprs, blaze_verify, lang_items))]
 #![feature(allocator_ext, custom_inner_attributes, register_tool)]
 #![register_tool(blaze)]
 
 mod publication;
+mod slot;
+mod snapshot;
+pub use snapshot::{Snapshot, WriteRefused};
+pub use slot::Slot;
 #[cfg(test)]
 mod tests;
 
@@ -202,12 +210,13 @@ impl<T> PublishOnce<T> {
     }
 
     fn set_as(&self, value: T, _plant: Plant) -> Result<(), T> {
-        // Acquire on the win: nothing of the slot is read before it, but it orders this
-        // writer after a racing loser's load, which has nothing to publish.
-        match self.state.compare_exchange(EMPTY, WRITING, Ordering::Acquire, Ordering::Relaxed) {
+        // No previous owner to acquire from. Only the winner touches the bytes.
+        match self.state.compare_exchange(EMPTY, WRITING, Ordering::Relaxed, Ordering::Relaxed) {
             Ok(_) => {
                 // SAFETY: the state moved from `EMPTY` to `WRITING` here, once: this call
                 // alone writes the slot, and no reader reads it before `READY`.
+                #[cfg(blaze_check)]
+                blaze_check::cell::write(self.slot.get().cast(), core::mem::size_of::<T>());
                 unsafe { (*self.slot.get()).write(value) };
                 // Release: the value's bytes before any reader that sees `READY`.
                 self.state.store(READY, Ordering::Release);
@@ -217,6 +226,8 @@ impl<T> PublishOnce<T> {
             Err(READY) if _plant == Plant::PublishOnceOverwrites => {
                 // The planted bug: the value readers saw is replaced (and the old one leaked).
                 // SAFETY: a test's only: it holds no borrow of the slot across a `set`.
+                #[cfg(blaze_check)]
+                blaze_check::cell::write(self.slot.get().cast(), core::mem::size_of::<T>());
                 unsafe { (*self.slot.get()).write(value) };
                 Ok(())
             }
@@ -232,7 +243,11 @@ impl<T> PublishOnce<T> {
         match self.state.load(Ordering::Acquire) {
             // SAFETY: `READY` was stored, with release, after the slot was written, and this
             // load acquired it; the slot is never written again.
-            READY => Some(unsafe { (*self.slot.get()).assume_init_ref() }),
+            READY => {
+                #[cfg(blaze_check)]
+                blaze_check::cell::read(self.slot.get().cast(), core::mem::size_of::<T>());
+                Some(unsafe { (*self.slot.get()).assume_init_ref() })
+            }
             _ => None,
         }
     }

@@ -53,7 +53,7 @@ expensive one. Never leave out what changes the answer, the safety or a limit on
 
 **The best is something to measure, not to claim.** No compiler can find the best code for every
 program. So compare with the best known version of the same work, on the same input, and say how far
-away we are. A change to the language, `bstd` or the optimizer should bring one of the two numbers
+away we are. A change to the language, packages or the optimizer should bring one of the two numbers
 down, tokens or distance, and leave the other alone.
 
 **When a program is too long or too slow, do not patch the program.** Find the part that let it
@@ -138,7 +138,7 @@ because they are in our library.
 
 ## 4. One standard library that people enjoy
 
-`bstd` should be the only library most programs need: large, consistent, and small in the parts
+Blaze packages should be the only libraries most programs need: large, consistent, and small in the parts
 you use. The test is whether someone can guess the right call, and gets a useful error when the
 guess is wrong.
 

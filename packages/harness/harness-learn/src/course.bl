@@ -151,7 +151,7 @@ impl<A: Allocator> core::fmt::Display for CourseError<A> {
     }
 }
 
-/// The `Debug` bound of `core::error::Error`: the same text. (Tests need none: `bstd::test::expect_ok` prints by
+/// The `Debug` bound of `core::error::Error`: the same text. (Tests need none: `blaze_assert::test_asserts::expect_ok` prints by
 /// reflection.)
 impl<A: Allocator> core::fmt::Debug for CourseError<A> {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
@@ -555,7 +555,7 @@ mod tests {
     use super::*;
     use blaze_json::{KeyOrder, WriteOptions};
     use blaze_own::testing::TestHeap;
-    use bstd::test::{expect_err, expect_ok};
+    use blaze_assert::test_asserts::{expect_err, expect_ok};
 
     const H: TestHeap = TestHeap;
 

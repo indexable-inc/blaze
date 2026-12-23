@@ -1,3 +1,5 @@
+//! Probe control bytes or index concurrent integer keys. Use hash for a general map.
+//!
 //! The SwissTable group probe every interner's table shares: `intern`'s arena store and mapped index, and the query engine's
 //! interned key map. `blaze-mem` re-exports it as `blaze_mem::swiss` and `intern` as
 //! `intern::swiss`; it is a crate of its own with no dependencies, so `blaze-ids`, at the bottom

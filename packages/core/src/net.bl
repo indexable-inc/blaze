@@ -115,7 +115,7 @@ impl Listener {
 }
 
 /// The second wall of a Unix socket blaze listens on (the first: the folder it is made in is
-/// the user's alone, bstd's private-folder check, and the socket is 0600 before its name
+/// the user's alone, the runtime's private-folder check, and the socket is 0600 before its name
 /// appears, [`listen`]): the connecting process's effective uid, as the kernel recorded it at
 /// its connect, is `user`'s, or the connection is refused before any byte of it is read.
 /// macOS: `getpeereid` (`LOCAL_PEERCRED`'s uid); Linux: `SO_PEERCRED`. A peer whose uid cannot
@@ -470,8 +470,12 @@ impl Socket {
         let most = most.min(RECV_MOST);
         // alloc: none once `into` has room for `most` more, as a reused buffer has.
         into.reserve(most);
-        let spare = into.spare_capacity_mut().get_mut(..most)
-            .ok_or_else(|| io::Error::other("insufficient socket receive capacity"))?;
+        crate::fs::Source::Socket(self).append(into, most)
+    }
+
+    /// The receive call initializes exactly the returned prefix, including
+    /// the empty prefix on reset. The caller checks the count before publishing.
+    pub(crate) fn receive_spare(&self, spare: &mut [core::mem::MaybeUninit<u8>]) -> io::Result<usize> {
         loop {
             #[cfg(target_os = "linux")]
             let res = blaze_sys::linux::recvmsg(
@@ -481,20 +485,12 @@ impl Socket {
             );
             #[cfg(target_os = "macos")]
             let res = {
-                // SAFETY: `spare` has `most` writable bytes. `recv` initializes only the returned count.
+                // SAFETY: the destination is writable for the supplied length.
                 let got = unsafe { sys::c::recv(self.fd(), spare.as_mut_ptr().cast(), spare.len(), 0) };
                 usize::try_from(got).map_err(|_| blaze_sys::posix::signal::errno())
             };
             match res {
-                Ok(got) if got > most => {
-                    return Err(io::Error::new(io::ErrorKind::InvalidData, "recv exceeded its buffer"));
-                }
-                Ok(got) => {
-                    // SAFETY: the call wrote `got` bytes, at most `most`, from the start of the
-                    // spare room, right after `into`'s length.
-                    unsafe { into.set_len(into.len() + got) };
-                    return Ok(got);
-                }
+                Ok(got) => return Ok(got),
                 Err(Errno::Intr) => continue,
                 // The peer reset it: as good as hung up, for a reader.
                 Err(Errno::ConnReset) => return Ok(0),

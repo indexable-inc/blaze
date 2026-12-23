@@ -5,7 +5,7 @@ const Attrs = ssa.Attributes;
 
 /// An explicit stack bounds depth even for long call chains. An edge to an
 /// unfinished ancestor sees no guarantees, so cycles cannot prove themselves.
-pub fn infer(a: std.mem.Allocator, module: *const ssa.Module) ![]const Attrs {
+pub fn infer(a: std.mem.Allocator, module: *const ssa.Module) !ssa.CalleeFacts {
     const funcs = module.functions.items;
     const facts = try a.alloc(Attrs, funcs.len);
     errdefer a.free(facts);
@@ -45,7 +45,7 @@ pub fn infer(a: std.mem.Allocator, module: *const ssa.Module) ![]const Attrs {
     return facts;
 }
 
-fn analyze(f: *const ssa.Function, facts: []const Attrs, unknown: Attrs) Attrs {
+fn analyze(f: *const ssa.Function, facts: ssa.CalleeFacts, unknown: Attrs) Attrs {
     if (f.machine != null or f.blocks.items.len == 0 or f.convention != .system or f.ret_type.isPair()) return unknown;
     var out = unknown;
     out.pure = true;
@@ -65,38 +65,236 @@ fn analyze(f: *const ssa.Function, facts: []const Attrs, unknown: Attrs) Attrs {
                     if (target != ssa.NONE and (target <= index or target >= f.blocks.items.len)) out.removable = false;
                 }
             },
-            .unwind, .trap => return unknown,
+            .trap => {
+                out.pure = false;
+                out.nounwind = false;
+                out.removable = false;
+            },
+            .unwind => return unknown,
         }
     }
-    for (ops, f.insts.items(.aux)) |op, target| switch (op) {
-        .block, .branch, .jump, .ret, .phi, .param, .nop, .copy, .const_u64, .reinterpret, .select, .gep => {},
-        .add, .sub, .mul, .umulh, .smulh, .adds_c, .subs_b, .bit_and, .bit_or, .bit_xor, .shl, .lsr, .asr => {},
-        .cmp_eq, .cmp_ne, .cmp_lt, .cmp_le, .cmp_ult, .cmp_ule => {},
-        .call => {
-            if (target >= facts.len) return unknown;
-            const callee = facts[target];
-            out.pure = out.pure and callee.pure;
-            out.readonly = out.readonly and callee.readonly;
-            out.nounwind = out.nounwind and callee.nounwind;
-            out.removable = out.removable and callee.removable;
-        },
-        .load8, .load16, .load32, .load64, .memchr => {
-            out.pure = false;
-            out.removable = false;
-        },
-        .store8, .store16, .store32, .store64 => {
-            out.pure = false;
-            out.readonly = false;
-            out.removable = false;
-        },
-        // Division can trap even though it neither unwinds nor touches memory.
-        .udiv, .sdiv, .urem => out.removable = false,
-        .stack_alloc, .argument_area, .str_ptr, .global_addr, .extern_addr, .thread_addr, .fn_ptr => return unknown,
-        .trap, .caught, .unwind, .call_indirect, .syscall, .sfi_load8, .sfi_load64, .sfi_store8, .sfi_store64 => return unknown,
-        .atomic_load, .atomic_store, .atomic_cas, .atomic_fence, .atomic_rmw_xchg => return unknown,
-        .atomic_rmw_add, .atomic_rmw_sub, .atomic_rmw_and, .atomic_rmw_or, .atomic_rmw_xor => return unknown,
-        .fadd, .fsub, .fmul, .fdiv, .fcmp_eq, .fcmp_ne, .fcmp_lt, .fcmp_le, .fneg, .fsqrt => return unknown,
-        .u64_to_f64, .i64_to_f64, .f64_to_u64, .f64_to_i64, .float_resize => return unknown,
-    };
+    for (f.blocks.items) |block| {
+        const is_trap_blk = ops[block.inst_end - 1] == .trap;
+        for (block.inst_start..block.inst_end) |idx| {
+            const op = ops[idx];
+            const lhs = f.insts.items(.lhs)[idx];
+            const target = f.insts.items(.aux)[idx];
+            switch (op) {
+                .block, .branch, .jump, .ret, .phi, .param, .nop, .copy, .const_u64, .reinterpret, .select, .gep => {},
+                .str_ptr, .global_addr, .fn_ptr, .stack_alloc => {},
+                .v128, .add, .sub, .mul, .umulh, .smulh, .adds_c, .subs_b, .bit_and, .bit_or, .bit_xor, .shl, .lsr, .asr => {},
+                .cmp_eq, .cmp_ne, .cmp_lt, .cmp_le, .cmp_ult, .cmp_ule => {},
+                .fadd, .fsub, .fmul, .fdiv, .fcmp_eq, .fcmp_ne, .fcmp_lt, .fcmp_le, .fneg, .fsqrt => {},
+                .u64_to_f64, .i64_to_f64, .f64_to_u64, .f64_to_i64, .float_resize => {},
+                .trap => {
+                    out.pure = false;
+                    out.nounwind = false;
+                    out.removable = false;
+                },
+                .call => {
+                    if (is_trap_blk) {
+                        out.pure = false;
+                        out.nounwind = false;
+                        out.removable = false;
+                        continue;
+                    }
+                    if (target >= facts.len) return unknown;
+                    const callee = facts[target];
+                    if (callee.noreturn_) {
+                        out.pure = false;
+                        out.nounwind = false;
+                        out.removable = false;
+                    } else {
+                        out.pure = out.pure and callee.pure;
+                        out.readonly = out.readonly and callee.readonly;
+                        out.nounwind = out.nounwind and callee.nounwind;
+                        out.removable = out.removable and callee.removable;
+                    }
+                },
+                .load8, .load16, .load32, .load64, .memchr => {
+                    out.pure = false;
+                    out.removable = false;
+                },
+                .store8, .store16, .store32, .store64 => {
+                    out.pure = false;
+                    out.removable = false;
+                    var base = lhs;
+                    var hops: u8 = 0;
+                    while (hops < 4 and base < ops.len and (ops[base] == .gep or ops[base] == .copy)) : (hops += 1) {
+                        base = f.insts.items(.lhs)[base];
+                    }
+                    if (base >= ops.len or ops[base] != .stack_alloc) out.readonly = false;
+                },
+                .vector => {
+                    out.pure = false;
+                    out.readonly = false;
+                    out.removable = false;
+                },
+                // Division can trap even though it neither unwinds nor touches memory.
+                .udiv, .sdiv, .urem => out.removable = false,
+                .argument_area, .extern_addr, .thread_addr => return unknown,
+                .caught, .unwind, .call_indirect, .syscall, .sfi_load8, .sfi_load64, .sfi_store8, .sfi_store64 => return unknown,
+                .atomic_load, .atomic_store, .atomic_cas, .atomic_fence, .atomic_rmw_xchg => return unknown,
+                .atomic_rmw_add, .atomic_rmw_sub, .atomic_rmw_and, .atomic_rmw_or, .atomic_rmw_xor => return unknown,
+            }
+        }
+    }
     return out;
 }
+
+const Access = @import("memory_ssa.zig").Access;
+const Id = ssa.ValueId;
+
+/// The instruction ids refer to the unmodified function. A barrier names
+/// a missing proof, not a claim that every execution observes both effects.
+pub const Edge = struct {
+    before: Id,
+    after: Id,
+    reason: enum { value, overlap, possible_alias, fault, call, capability, row, control, floating_environment, observable },
+};
+
+pub const Answer = union(enum) {
+    ordered: []const Edge,
+    independent,
+    missing_line,
+    control_flow,
+    limit,
+};
+
+/// Query the implicit graph without building a quadratic table. The caller
+/// owns an ordered path. Zero is reserved for instructions without a line.
+pub fn whyOrdered(a: std.mem.Allocator, module: *const ssa.Module, function: ssa.FnId, lines: []const u32, left: u32, right: u32) !Answer {
+    return explain(a, module, &module.functions.items[function], lines, left, right, .{});
+}
+
+/// Source observations can veto motion. Empty rows never certify a call.
+pub const Observations = struct {
+    rows: []const u9 = &.{},
+    capabilities: []const u16 = &.{},
+};
+
+pub fn explain(a: std.mem.Allocator, module: *const ssa.Module, f: *const ssa.Function, lines: []const u32, left: u32, right: u32, observations: Observations) !Answer {
+    std.debug.assert(f.insts.len == lines.len);
+    if (left == 0 or right == 0 or left == right) return .missing_line;
+    var first: usize = lines.len;
+    var last: usize = 0;
+    var found_left = false;
+    var found_right = false;
+    for (lines, 0..) |line, i| {
+        if (line != left and line != right) continue;
+        first = @min(first, i);
+        last = i;
+        found_left = found_left or line == left;
+        found_right = found_right or line == right;
+    }
+    if (!found_left or !found_right) return .missing_line;
+    if (last - first >= 1024) return .limit;
+    for (f.blocks.items, 0..) |block, index| {
+        if (block.inst_end <= first or block.inst_end > last) continue;
+        const term = f.insts.get(block.inst_end - 1);
+        if (term.op != .jump or term.aux != index + 1 or f.blocks.items[index + 1].preds_len != 1) return .control_flow;
+    }
+    const facts = try infer(a, module);
+    defer a.free(facts);
+    const graph = Graph{ .f = f, .facts = facts, .lines = lines[first .. last + 1], .base = @intCast(first), .observations = observations };
+    const parents = try a.alloc(?Edge, graph.lines.len);
+    defer a.free(parents);
+    if (try graph.path(a, parents, left, right)) |p| return .{ .ordered = p };
+    if (try graph.path(a, parents, right, left)) |p| return .{ .ordered = p };
+    return .independent;
+}
+
+const Graph = struct {
+    f: *const ssa.Function,
+    facts: []const Attrs,
+    observations: Observations,
+    lines: []const u32,
+    base: Id,
+
+    fn path(g: Graph, a: std.mem.Allocator, parents: []?Edge, from: u32, to: u32) !?[]const Edge {
+        @memset(parents, null);
+        for (g.lines, 0..) |line, j| {
+            if (line == from) continue;
+            for (g.lines[0..j], 0..) |prior, i| {
+                if (prior != from and parents[i] == null) continue;
+                parents[j] = g.edge(g.base + @as(Id, @intCast(i)), g.base + @as(Id, @intCast(j))) orelse continue;
+                if (line != to) break;
+                var count: usize = 0;
+                var k = j;
+                while (parents[k]) |e| {
+                    std.debug.assert(e.before < e.after);
+                    k = e.before - g.base;
+                    count += 1;
+                }
+                const result = try a.alloc(Edge, count);
+                k = j;
+                while (parents[k]) |e| {
+                    count -= 1;
+                    result[count] = e;
+                    k = e.before - g.base;
+                }
+                return result;
+            }
+        }
+        return null;
+    }
+
+    fn edge(g: Graph, i: Id, j: Id) ?Edge {
+        const x = g.f.insts.get(i);
+        const y = g.f.insts.get(j);
+        const uses = switch (y.op.operands()) {
+            .none => false,
+            .lhs => y.lhs == i,
+            .pair => y.lhs == i or y.rhs == i,
+            .triple => y.lhs == i or y.rhs == i or y.aux == i,
+            .arguments, .indirect => (y.op == .call_indirect and y.aux == i) or std.mem.findScalar(Id, g.f.callArgsOf(j), i) != null,
+        };
+        var result = Edge{ .before = i, .after = j, .reason = .value };
+        if (uses) return result;
+        const before = g.effect(i, x) orelse return null;
+        const after = g.effect(j, y) orelse return null;
+        result.reason = if (before == .observable) after else before;
+        if (x.op.accessWidth() != 0 and y.op.accessWidth() != 0) {
+            const p = address(g.f, x);
+            const q = address(g.f, y);
+            if ((x.op.isStore() or y.op.isStore()) and p.overlaps(q, g.f)) {
+                result.reason = if (p.ptr == q.ptr) .overlap else .possible_alias;
+            } else if (safe(g.f, p) and safe(g.f, q)) return null else result.reason = .fault;
+        }
+        return result;
+    }
+
+    fn address(f: *const ssa.Function, inst: ssa.Inst) Access {
+        return Access.init(f, inst.lhs, if (inst.op.isStore()) inst.aux else inst.rhs, inst.op.accessWidth());
+    }
+
+    fn safe(f: *const ssa.Function, addr: Access) bool {
+        if (addr.base == .slot) return true;
+        const proof = f.borrow(addr.ptr) orelse return false;
+        return @as(u64, addr.offset) + addr.width <= proof.bytes;
+    }
+
+    fn effect(g: Graph, i: Id, inst: ssa.Inst) ?@FieldType(Edge, "reason") {
+        return switch (inst.op) {
+            .block, .jump, .phi, .param, .nop, .copy, .const_u64, .reinterpret, .select, .gep, .v128 => null,
+            .add, .sub, .mul, .umulh, .smulh, .adds_c, .subs_b, .bit_and, .bit_or, .bit_xor, .shl, .lsr, .asr => null,
+            .cmp_eq, .cmp_ne, .cmp_lt, .cmp_le, .cmp_ult, .cmp_ule => null,
+            .str_ptr, .global_addr, .extern_addr, .thread_addr, .fn_ptr => null,
+            .branch, .ret, .unwind, .trap => .control,
+            .call => blk: {
+                const obs = g.observations;
+                if (inst.aux < obs.capabilities.len and obs.capabilities[inst.aux] != 0) break :blk .capability;
+                if (inst.aux < obs.rows.len and obs.rows[inst.aux] != 0) break :blk .row;
+                break :blk if (Attrs.movable(g.facts, g.f, i)) null else .call;
+            },
+            .call_indirect => .call,
+            .udiv, .sdiv, .urem, .memchr, .sfi_load8, .sfi_load64, .sfi_store8, .sfi_store64 => .fault,
+            .load8, .load16, .load32, .load64, .store8, .store16, .store32, .store64 => .observable,
+            .stack_alloc, .argument_area, .vector, .caught, .syscall => .observable,
+            .atomic_load, .atomic_store, .atomic_cas, .atomic_fence, .atomic_rmw_xchg => .observable,
+            .atomic_rmw_add, .atomic_rmw_sub, .atomic_rmw_and, .atomic_rmw_or, .atomic_rmw_xor => .observable,
+            .fadd, .fsub, .fmul, .fdiv, .fcmp_eq, .fcmp_ne, .fcmp_lt, .fcmp_le, .fneg, .fsqrt => .floating_environment,
+            .u64_to_f64, .i64_to_f64, .f64_to_u64, .f64_to_i64, .float_resize => .floating_environment,
+        };
+    }
+};

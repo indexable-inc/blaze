@@ -1,9 +1,11 @@
+//! Describe external commands for shell help and completion. Use cli for argument parsing.
+//!
 //! Pure `#![no_std]`, zero-unsafe, sans-IO CLI schema, help/usage renderer, and
 //! flag/subcommand completion spec parser built on `blaze-own` explicit allocators
-//! (`Alloc<'a>`, `cap::Vec`, `cap::String`) and `bstd::cli::CommandSpec`.
+//! (`Alloc<'a>`, `cap::Vec`, `cap::String`) and `blaze_cli::CommandSpec`.
 //!
 //! Combines five pure parsing/data layers with zero OS IO:
-//! 1. **Blaze CLI single source of truth** ([`blaze_app`]) — `bstd::cli::CommandSpec` for commands, flags, help, man pages, and shell completions
+//! 1. **Blaze CLI single source of truth** ([`blaze_app`]) — `blaze_cli::CommandSpec` for commands, flags, help, man pages, and shell completions
 //! 2. **Curated manual specs** ([`manual`]) for popular CLIs & tools with non-standard help
 //! 3. **`--help` / `-h` parser** ([`help_parser`]) across clap, commander (`claude`), cobra, GNU, argparse
 //! 4. **Fish completion & `man` page parsers** ([`man_parser`])

@@ -53,7 +53,7 @@ pub use crate::config::{
     StyleEdition, Verbosity, Version, load_config,
 };
 
-pub use crate::format_report_formatter::{FormatReportFormatter, FormatReportFormatterBuilder};
+pub use crate::format_report_formatter::FormatReportFormatter;
 
 pub use crate::rustfmt_diff::{ModifiedChunk, ModifiedLines};
 
@@ -360,14 +360,11 @@ impl FormatReport {
     }
 }
 
-/// Deprecated - Use FormatReportFormatter instead
-// https://github.com/rust-lang/rust/issues/78625
-// https://github.com/rust-lang/rust/issues/39935
+/// Display the report without terminal colors.
 impl fmt::Display for FormatReport {
     // Prints all the formatting errors.
     fn fmt(&self, fmt: &mut fmt::Formatter<'_>) -> Result<(), fmt::Error> {
-        write!(fmt, "{}", FormatReportFormatterBuilder::new(self).build())?;
-        Ok(())
+        fmt::Display::fmt(&FormatReportFormatter { report: self, enable_colors: false }, fmt)
     }
 }
 

@@ -490,7 +490,7 @@ const Analysis = struct {
                 }
             },
             .call => |v| {
-                self.owe(self.plan.give(self.states, v.callee, v.args));
+                self.owe(self.plan.give(self.states, v.callee, v.args, v.dest));
                 try self.operand(v.callee);
                 try self.operands(v.args);
                 try self.unwind(v.unwind);
@@ -502,7 +502,7 @@ const Analysis = struct {
             },
             .tail_call => |v| {
                 try self.operand(v.callee);
-                self.owe(self.plan.give(self.states, v.callee, v.args));
+                self.owe(self.plan.give(self.states, v.callee, v.args, null));
                 try self.operands(v.args);
                 self.owe(self.plan.exit(self.states));
             },
@@ -618,7 +618,7 @@ fn pass(a: std.mem.Allocator, ts: ty.Types, b: *const g.Body, plan: Plan, ends: 
     for (0..b.args) |i| {
         const l: g.Local = @fromBackingInt(@intCast(i + 1));
         analysis.write(.of(l));
-        if (!plan.consumes) plan.arrive(&states, l);
+        if (!plan.consumes or plan.receiver == l) plan.arrive(&states, l);
     }
     try analysis.edge(.entry);
     try analysis.run();
