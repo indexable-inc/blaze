@@ -14,6 +14,7 @@ const glue = @import("../glue.zig");
 const intrinsics = @import("../intrinsics.zig");
 const dispatch = @import("../dispatch.zig");
 const mono = @import("mod.zig");
+pub const allocator = mono.allocator;
 const editions = @import("../../body/written.zig");
 const flow = @import("../../flow/effects.zig");
 const settle = @import("graph.zig").settle;

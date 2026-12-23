@@ -578,6 +578,14 @@ pub const Bodies = struct {
             };
             switch (block.terminator) {
                 inline .call, .tail_call => |x| {
+                    if (b.request) |r| {
+                        if (r.wants(.allocation)) {
+                            if (effects.direct(b.ts, x.callee)) |t| {
+                                const d = b.ts.get(t).fn_def.def;
+                                if (!d.isMade() and effects.allocator(b.q, d)) try b.detail(owner, block.origin, .{ .allocation = .{} });
+                            }
+                        }
+                    }
                     try b.operand(owner, body, x.callee, block.origin);
                     for (body.operands[x.args.start..][0..x.args.len], 0..) |y, i| {
                         if (b.request) |r| {
@@ -670,6 +678,16 @@ pub const Bodies = struct {
     }
 
     fn operand(b: *Bodies, owner: u32, body: *const g.Body, x: g.Operand, at: hir.Origin) !void {
+        if (b.request) |r| {
+            if (r.wants(.copy) and x == .copy) {
+                const name = if (body.locals[@backingInt(x.copy.local)].name == .empty)
+                    try b.typeText(try g.placeType(b.ts, body.locals, body.projections, x.copy))
+                else
+                    try b.placeText(body, x.copy);
+                try b.detail(owner, at, .{ .copy = .{ .value = name } });
+            }
+            return;
+        }
         if (x != .move or body.locals[@backingInt(x.move.local)].name == .empty) return;
         try b.say(owner, .move, at, try b.placeText(body, x.move));
     }
