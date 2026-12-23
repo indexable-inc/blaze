@@ -12,7 +12,23 @@ const budget = 256;
 const terms = @import("../flow/range/terms.zig");
 const stored = @import("stored.zig");
 
-pub const Finding = struct { index: u32, origin: h.Origin, tried: u32, call: []const u8 };
+const laws = @import("../../laws.zig");
+
+pub const Finding = struct {
+    index: u32,
+    origin: h.Origin,
+    tried: u32,
+    call: []const u8,
+    law: bool = false,
+    proved: bool = false,
+
+    pub fn evidence(f: Finding) ?laws.Evidence {
+        if (f.call.len != 0) return .{ .broken = f.call };
+        if (f.proved) return .proven;
+        if (f.tried != 0) return .{ .tested = f.tried };
+        return null;
+    }
+};
 
 /// A proved comparison of the returned scalar with a literal. Never
 /// export a test result, nor a comparison through a user-defined operator.
@@ -233,6 +249,7 @@ const Model = struct {
             if (!accepted) return .excluded;
         }
         m.out = m.eval(m.b.value, 64) orelse return .unknown;
+        if (clause.law) return if (m.out == 1) .pass else .fail;
         const closure = m.b.exprs[@backingInt(clause.condition)].closure;
         const pat = m.b.pats[@backingInt(closure.params[0].pat)];
         if (pat != .bind and pat != .wild) return .unknown;
@@ -344,6 +361,10 @@ const Proof = struct {
             if (!try p.table.assume(&p.facts, id, 1, true)) return false;
         }
         p.output = try p.term(b.value, 64) orelse return false;
+        if (clause.law) {
+            p.table.ask();
+            return p.table.decide(&p.facts, p.output.?) == true;
+        }
         const closure = b.exprs[@backingInt(clause.condition)].closure;
         const pat = b.pats[@backingInt(closure.params[0].pat)];
         if (pat == .bind) p.binding = pat.bind.local else if (pat != .wild) return false;
@@ -447,7 +468,7 @@ fn helpers(a: A, ts: ty.Types, q: anytype, b: *const h.Body, t: *const Typed) A.
 
 pub fn search(a: A, scratch: A, ts: ty.Types, q: anytype, b: *const h.Body, t: *const Typed, name: []const u8) A.Error![]const Finding {
     for (b.contracts) |c| {
-        if (c.native and c.ensures) break;
+        if (c.law or (c.native and c.ensures)) break;
     } else return &.{};
     var findings: std.ArrayList(Finding) = .empty;
     const slots = try scratch.alloc(Input, 8);
@@ -461,14 +482,21 @@ pub fn search(a: A, scratch: A, ts: ty.Types, q: anytype, b: *const h.Body, t: *
     }
     var model: Model = .{ .args = args, .b = b, .t = t };
     for (b.contracts, 0..) |clause, index_of_clause| {
-        if (!clause.native or !clause.ensures) continue;
+        if (!clause.law and (!clause.native or !clause.ensures)) continue;
+        var finding: Finding = .{ .law = clause.law, .index = @intCast(index_of_clause), .origin = clause.origin, .tried = 0, .call = "" };
         var proof: Proof = .{ .m = &model, .table = .{ .a = scratch } };
-        if (supported and (proof.proves(clause) catch |err| if (err == error.OutOfMemory) return error.OutOfMemory else false)) continue;
+        if (supported and (proof.proves(clause) catch |err| if (err == error.OutOfMemory) return error.OutOfMemory else false)) {
+            if (clause.law) {
+                finding.proved = true;
+                try findings.append(a, finding);
+            }
+            continue;
+        }
         if (supported and model.calls.len == 0) model.calls = try helpers(scratch, ts, q, b, t);
         if (supported) for (args) |*p| {
             if (p.len == 0) p.generate(b);
         };
-        var finding: Finding = .{ .index = @intCast(index_of_clause), .origin = clause.origin, .tried = 0, .call = "" };
+
         var complete = supported and total <= budget;
         // Keep inputs opening a new edge. Change one argument at a time
         // around them without disturbing exhaustive mixed-radix traversal.
@@ -508,7 +536,8 @@ pub fn search(a: A, scratch: A, ts: ty.Types, q: anytype, b: *const h.Body, t: *
                 },
             }
         };
-        if (!complete or finding.call.len != 0) try findings.append(a, finding);
+        finding.proved = complete and finding.call.len == 0;
+        if (clause.law or !finding.proved) try findings.append(a, finding);
     }
     return findings.items;
 }

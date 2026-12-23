@@ -249,7 +249,8 @@ pub const Walk = struct {
         w.phase = .body;
         if (f.body == .none) try w.unnamed(f.params);
         if (w.c.builtins.attributes.contracts.count() != 0) for (w.c.attrs(w.owner)) |at| {
-            if (!w.c.builtins.attributes.contracts.contains(at)) continue;
+            const clause = w.c.builtins.attributes.contracts.get(at) orelse continue;
+            if (clause.law) continue;
             const range = w.c.ast(at.buffer).as(.attr, at.node).args;
             const tokens = try @import("builtin/input.zig").slice(w.c.work, w.c.view(at.buffer), @backingInt(range.start) + 1, @backingInt(range.end) - 1);
             const view = try @import("tt.zig").index(w.c.work, w.c.symbols, tokens, at.buffer);

@@ -234,7 +234,7 @@ pub const LocalInfo = struct { name: ids.Symbol, origin: Origin, kind: enum { pa
 
 /// Closures are part of the body that contains them. Everything lives in one arena.
 pub const Body = struct {
-    pub const Contract = struct { condition: Expr, origin: Origin, ensures: bool, native: bool, proved: bool = false };
+    pub const Contract = struct { condition: Expr, origin: Origin, ensures: bool, native: bool, law: bool = false, proved: bool = false };
 
     owner: Def,
     exprs: []const Node,

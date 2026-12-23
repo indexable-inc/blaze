@@ -316,6 +316,10 @@ pub fn Context(comptime Q: type) type {
             const before = if (c.choices) |choices| choices.widen.count() else 0;
             for (if (c.leaving == null) c.b.contracts else &.{}) |clause| {
                 const e = clause.condition;
+                if (clause.law) {
+                    if (c.output != .bool) return c.fault(e, .mismatched_types, c.output, .bool);
+                    continue;
+                }
                 if (!clause.ensures) {
                     _ = try c.expr(e, .bool);
                     continue;
@@ -350,7 +354,7 @@ pub fn Context(comptime Q: type) type {
                 try calls.solve(c, false);
                 return @import("ending.zig").collect(c);
             }
-            for (c.b.contracts) |clause| if (clause.ensures) {
+            for (c.b.contracts) |clause| if (clause.ensures and !clause.law) {
                 const e = clause.condition;
                 const def = c.b.exprs[@backingInt(e)].closure.def;
                 const predicate = try c.lambda.get(def);

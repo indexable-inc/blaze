@@ -116,6 +116,7 @@ pub fn lowerWithChoices(a: A, names: anytype, owner: ids.Def, symbols: *Symbols,
     };
     const body = n.unwrap() orelse return error.MissingBody;
     var contracts: List(h.Body.Contract) = .empty;
+    var law: ?h.Origin = null;
     if (comptime @TypeOf(names.*) == @import("../../names/crate.zig").Crate) {
         const clauses = &names.builtins.attributes.contracts;
         if (clauses.count() != 0) for (names.attrs(owner)) |attr| {
@@ -124,12 +125,17 @@ pub fn lowerWithChoices(a: A, names: anytype, owner: ids.Def, symbols: *Symbols,
             defer b.buffer = saved;
             b.buffer = attr.buffer;
             const origin = b.origin(attr.node);
+            if (clause.law) {
+                law = origin;
+                continue;
+            }
             const condition = try b.expr(try b.expand(attr.node));
             try contracts.append(a, .{ .condition = condition, .origin = origin, .ensures = clause.ensures, .native = clause.native });
         };
     }
     const inner = try b.expr(body);
     const value = if (deferred.len == 0) inner else try b.push(body, .{ .block = .{ .stmts = deferred, .tail = .of(inner), .is_unsafe = false, .labelled = false } });
+    if (law) |origin| try contracts.append(a, .{ .condition = value, .origin = origin, .ensures = true, .native = false, .law = true });
     std.mem.sortUnstable(h.Body.Foreign, b.foreign.items, {}, h.Body.Foreign.before);
     // Blocks and loops reserve their id before their children. Each operand has one parent.
     std.mem.sortUnstable(h.Pass, b.passes.items, {}, passBefore);

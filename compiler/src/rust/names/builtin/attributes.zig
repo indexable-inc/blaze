@@ -36,7 +36,7 @@ pub const State = struct {
     renamed: std.AutoHashMapUnmanaged(ids.Symbol, void) = .empty,
     /// Those that `#[macro_use]` on an `extern crate` can bring to every module.
     everywhere: std.AutoHashMapUnmanaged(ids.Symbol, void) = .empty,
-    contracts: IdMap(Place, struct { ensures: bool, native: bool }) = .empty,
+    contracts: IdMap(Place, struct { ensures: bool, native: bool, law: bool = false }) = .empty,
     /// By the attribute: its variant.
     defaults: IdMap(Place, Place) = .empty,
     opaque_items: std.ArrayList(Pending) = .empty,

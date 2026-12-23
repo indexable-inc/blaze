@@ -3089,3 +3089,10 @@ test "rust.contracts search can interpret a user predicate" {
         \\fn allowed(n: u8) -> bool { n != 7 }
     ));
 }
+
+test "rust.laws shrink a false Boolean function" {
+    _ = try told(run(.body, .{ .edition = .blaze2027, .expected_failure = "identity(7)" },
+        \\#[blaze::law]
+        \\fn identity(x: u8) -> bool { x != 7 }
+    ));
+}

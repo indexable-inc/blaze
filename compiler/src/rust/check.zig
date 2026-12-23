@@ -322,7 +322,7 @@ const Lane = struct {
         return fixes;
     }
 
-    fn regression(l: *Lane, d: Def, call: S, index: u32) ![]const Fix {
+    fn regression(l: *Lane, d: Def, call: S, index: u32, law: bool) ![]const Fix {
         if (call.len == 0 or l.q.kind(d) != .fn_ or l.q.kind(l.q.parent(d) orelse return &.{}) != .module) return &.{};
         const c = l.q.db.crates.forReport(d.crate);
         const place = c.column(d, .place);
@@ -334,7 +334,7 @@ const Lane = struct {
         const last = try c.find(place, end) orelse return &.{};
         if (last.expanded) return &.{};
         const pos = last.offset + last.len;
-        const text = try std.fmt.allocPrint(l.keep, "\n\n#[test]\nfn {s}_contract_{d}() {{\n    let _ = {s};\n}}", .{ l.q.text(l.q.name(d)), index, call });
+        const text = try std.fmt.allocPrint(l.keep, "\n\n#[test]\nfn {s}_contract_{d}() {{\n    {s}{s}{s};\n}}", .{ l.q.text(l.q.name(d)), index, if (law) "assert!(" else "let _ = ", call, if (law) ")" else "" });
         const edits = try l.keep.alloc(Edit, 1);
         edits[0] = .{ .file = last.file, .start = pos, .end = pos, .text = text };
         const fixes = try l.keep.alloc(Fix, 1);
@@ -353,17 +353,21 @@ const Lane = struct {
         }
         switch (try check.body(l.scratch.allocator(), l.ts, &l.q, &l.cache, d, l.depth, &cost)) {
             .ok => {
-                if (cost.findings.len == 0) l.checked += 1;
+                const before = l.faults.items.len;
                 for (cost.findings) |finding| {
+                    if (finding.law) {
+                        if (finding.evidence()) |e| if (e != .broken) continue;
+                    }
                     const code: typed_tree.Code = if (finding.call.len == 0) .unproved else .counterexample;
                     try l.faults.append(l.keep, .{
                         .cause = .{ .typed = code },
-                        .fixes = try l.regression(d, finding.call, finding.index),
+                        .fixes = try l.regression(d, finding.call, finding.index, finding.law),
                         .state = code.state(),
-                        .reason = if (finding.call.len == 0) try std.fmt.allocPrint(l.keep, "not proved, {d} inputs tried", .{finding.tried}) else try std.fmt.allocPrint(l.keep, "postcondition fails for {s}", .{finding.call}),
+                        .reason = if (finding.call.len == 0) try std.fmt.allocPrint(l.keep, "not proved, {d} inputs tried", .{finding.tried}) else try std.fmt.allocPrint(l.keep, "{s} fails for {s}", .{ if (finding.law) "law" else "postcondition", finding.call }),
                         .at = .{ .crate = c, .place = finding.origin.place, .token = @backingInt(finding.origin.token) },
                     });
                 }
+                if (l.faults.items.len == before) l.checked += 1;
             },
             .typed => |fs| {
                 try l.refused.append(l.keep, .{ .crate = @backingInt(c.options.id), .place = c.column(d, .place), .reason = @tagName(fs[0].code) });
