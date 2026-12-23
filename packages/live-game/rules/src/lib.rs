@@ -8,7 +8,7 @@ const ROCK: u8 = b'@';
 const REWARD: i64 = 5;
 
 #[blaze::module]
-pub fn step(world: &mut World, input: Input) / {alloc, panic, diverge} {
+pub fn step(world: &mut World, input: Input) / {alloc, panic, diverge, unbounded} {
     simulate(mut world, input);
 }
 

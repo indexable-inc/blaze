@@ -190,7 +190,7 @@ must be made again.
 
 ## Documents
 
-Except for the generated [index](README.md) and upstream copies, each Markdown file opens
+Each Markdown file opens
 with `status` and a one-line `summary`. Quote a summary containing `: ` or ` #` in double
 quotes. A `current` doc describes the live tree. Plans, records and superseded docs require
 `date: YYYY-MM-DD`. A superseded doc also names its replacement in `superseded_by` and
@@ -201,8 +201,8 @@ New plans declare `phase: unstarted`, `partial` or `unwired`. The last two requi
 headings. List proposed paths under `unbuilt` and mention them in backticks. In that section
 keep them under a `Not built:` or `Unbuilt:` bullet. Move a path out of `unbuilt` once it exists.
 
-`dev docs check` checks front matter and the index. Update affected docs with the change,
-verify links and paths, then regenerate the index with `dev docs write`.
+`dev docs check` checks front matter. Update affected docs with the change,
+and verify links and paths.
 
 ## Working in parallel
 

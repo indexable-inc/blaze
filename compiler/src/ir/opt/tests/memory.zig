@@ -480,3 +480,27 @@ test "rust.code floating arithmetic preserves lane type through optimization" {
         try std.testing.expectEqual(ty, f.insts.items(.ty)[result.lhs]);
     }
 }
+
+test "private stack fields survive unrelated calls but escaped fields reload" {
+    const a = std.testing.allocator;
+    for ([_]bool{ false, true }) |escape| {
+        var b = try ssa.SsaBuilder.init(a, "field", &.{.u64}, .u64);
+        defer b.deinit();
+        b.switchToBlock(try b.createBlock());
+        const input = try b.param(0);
+        const slot = try b.stackAlloc(24, 8);
+        const field = try b.gep(slot, try b.constU64(1), 8);
+        try b.store64(field, input, 8);
+        _ = try b.call(0, .u64, if (escape) &.{field} else &.{});
+        try b.ret(try b.load64(slot, 16));
+        var f = try b.finish();
+        defer f.deinit(a);
+        _ = try opt.optimizeFuncDev(a, &f);
+        try opt.validateFunc(a, &f, null);
+        const ops = f.insts.items(.op);
+        try std.testing.expect(std.mem.findScalar(ssa.Op, ops, .call) != null);
+        try std.testing.expectEqual(escape, std.mem.findScalar(ssa.Op, ops, .stack_alloc) != null);
+        const result = f.insts.items(.lhs)[ops.len - 1];
+        try std.testing.expectEqual(if (escape) ssa.Op.load64 else ssa.Op.param, ops[result]);
+    }
+}
