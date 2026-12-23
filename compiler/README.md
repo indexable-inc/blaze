@@ -124,7 +124,7 @@ A write grant is the right to change all that lies below its directory: what a f
 only the bytes and names, so Blaze itself makes the other changes (`rust/host/linux_answers.zig`): it opens the file,
 judges the path that the kernel gives for what it opened, and changes that file. A file elsewhere keeps its mode, whether the
 program names it by a path, a link or an open file. No program can give a file to another user, or make one setuid or
-setgid, with one exception on Linux: `openat2` can create a setuid file where the program may write. A script made
+setgid. On Linux `openat2` is therefore answered as by an old kernel: its mode lies where the filter cannot see it. A script made
 executable still does not start: that is a separate right, which only the package's own programs have, in tests.
 
 `ladder/` runs the stages over many crates and scores them. Its run rung calls the same function as

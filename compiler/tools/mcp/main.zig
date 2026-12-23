@@ -29,6 +29,8 @@ const library =
 
 /// In the environment of every blaze that this starts. No cell may see the first one.
 const hidden = "BLAZE_TEST_HIDDEN";
+/// A compiler built without optimization takes half a minute for a cell, and longer on a slow machine.
+const patience = "300";
 const given = "BLAZE_TEST_GIVEN";
 const canary = "canary-5b1f";
 const sees = "std::env::var(\"" ++ hidden ++ "\").is_ok()";
@@ -212,7 +214,7 @@ fn cells(a: A, io: Io, env: *const std.process.Environ.Map, program: S, dir: S, 
 
     // Another server knows nothing of this one, and has what it was given.
     const grant = try std.fmt.allocPrint(a, "fs=rw:{s}", .{dir});
-    var other = try Client.open(a, io, env, program, &.{ "--grant", grant, "--grant", "env=" ++ given, "--behavior", "wrap=ask" }, dir);
+    var other = try Client.open(a, io, env, program, &.{ "--limit", patience, "--grant", grant, "--grant", "env=" ++ given, "--behavior", "wrap=ask" }, dir);
     try other.hello();
     try other.wants("struct Sample { n: i32 }", false, &.{});
     try other.wants("fn sample() -> Option<Sample> { Sample { n: 42 } }", true, &.{"accept: yes"});
@@ -295,7 +297,7 @@ pub fn main(init: std.process.Init) !u8 {
     try env.put(hidden, canary);
     try env.put(given, canary);
     const start = Io.Timestamp.now(io, .awake);
-    var c = try Client.open(a, io, &env, program, &.{}, dir);
+    var c = try Client.open(a, io, &env, program, &.{ "--limit", patience }, dir);
     defer c.child.kill(io);
     try c.hello();
     print("{d:>7.1} ms  from the start of the process to the answer of initialize\n", .{since(io, start)});
