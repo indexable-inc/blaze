@@ -148,7 +148,7 @@ pub const OrderQuery = struct {
         if (body.statement_origins.len == statements.len) {
             for (statements, body.statement_origins) |*dest, origin| dest.* = try query.line(root, origin);
         }
-        for (terms, body.blocks) |*dest, block| dest.* = try query.line(root, block.origin);
+        for (terms, body.blocks) |*dest, block| dest.* = if (block.crate == null) try query.line(root, block.origin) else 0;
         // Trace a separate lowering so that store packing and generated
         // code are identical with and without the diagnostic.
         var map: ssa.SsaBuilder.Lines = .{};
@@ -1314,7 +1314,7 @@ pub const Queue = struct {
     }
 
     /// The body that runs under the name `key`: one made for it, or its owner's, instantiated.
-    fn named(self: *Queue, key: T) anyerror!*const Stored {
+    pub fn named(self: *Queue, key: T) anyerror!*const Stored {
         if (self.madeOf(key)) |cl| return cl.body;
         const f = self.ts.get(key).fn_def;
         return &(try self.graph(try .closed(self, f.def, f.args))).body;

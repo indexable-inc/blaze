@@ -55,7 +55,14 @@ pub const FnFlags = packed struct(u32) {
     pure: bool = false,
     callback_limit: bool = false,
     code_params: bool = false,
-    _: u19 = 0,
+    /// `yields T` stands where `-> T` would. It says what `is_gen` says, in the words of the blaze editions.
+    yields: bool = false,
+    _: u18 = 0,
+
+    /// Whether a call only makes a value that runs the body later: a future, or a walk.
+    pub fn suspends(f: FnFlags) bool {
+        return f.is_async or f.is_gen;
+    }
 };
 pub const ItemFlags = packed struct(u32) {
     is_unsafe: bool = false,

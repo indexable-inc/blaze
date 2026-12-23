@@ -83,7 +83,6 @@ pub fn lowerWithChoices(a: A, names: anytype, owner: ids.Def, symbols: *Symbols,
     var deferred: h.Range(h.Stmt) = .{};
     const n = if (row.kind == .anon_const or row.kind == .global_asm) place.node else switch (tr.get(place.node)) {
         .item_fn => |x| blk: {
-            if (x.flags.is_gen) return error.CoroutineFunction;
             const nodes = try b.active(x.params);
             params = try a.alloc(P, nodes.len);
             const hidden = tr.hidden(x, nodes);
@@ -117,7 +116,7 @@ pub fn lowerWithChoices(a: A, names: anytype, owner: ids.Def, symbols: *Symbols,
                 try bounds.append(a, .{ .pat = pat, .limit = try b.expr(limit) });
             }
             if (tr.measure(x.ret)) |limit| output_limit = .of(try b.expr(limit));
-            if (looks != null or x.flags.is_async) deferred = try sugar.deferredParameters(&b, params, looks, x.flags.is_async);
+            if (looks != null or x.flags.suspends()) deferred = try sugar.deferredParameters(&b, params, looks, x.flags.suspends());
             if (b.edition == .blaze2027) try b.lengths(nodes, params, &contracts, &deferred);
             if (hidden != 0) {
                 const values = try a.alloc(h.Local, hidden);

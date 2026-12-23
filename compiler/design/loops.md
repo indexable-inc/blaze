@@ -1,6 +1,6 @@
 # Loops
 
-Not built. State on 23 December 2026.
+State on 23 December 2026: `yields` and `for` over it are written, see [what there is](#what-there-is).
 
 A `for` loop does not ask for the next value. **The collection runs the loop and the body stands in it.**
 
@@ -68,6 +68,33 @@ compiled, so the compiler chooses between a compare, a table and a vector.
 - One block for the body with one way in, and a counter where there is a length. So a check on an index and an overflow of the counter are gone by construction.
 - The body of a `filter`ed loop is an `if`, which becomes a mask.
 - No state that lives across turns except what the program itself keeps.
+
+## What there is
+
+- `fn f(..) yields T`, `yield`, and `for` over it. The function's body stands in place of the loop and the loop's body at each `yield`. `break`, `return`, `?` and a panic
+  end the body's values first and then the walk's, once each.
+- An iterator that is a type of its own takes part with `impl Walk for It { fn run(self) yields T { .. } }` beside `next`. Slices, windows, chunks, characters, bytes, lines
+  and the adapters `map`, `filter`, `filter_map`, `enumerate`, `take`, `skip`, their `_while` forms, `chain`, `flatten`, `cloned`, `copied` and `inspect` have one.
+  Whatever has none is asked with `next`, as before.
+- Which to write: a function that yields, unless callers need the length before the walk, the back end, or a copy of where it stands. Only a type has those.
+
+A walk holds no borrow of its own values across a `yield`: that is refused (E0626) with what to do instead. Four things wait for that:
+
+- lending one buffer for each turn, and `mut` rows one after the other,
+- a walk under a lock that it took itself, such as that of the shared map, which keeps its `for_each` until then,
+- a walk that calls itself,
+- `steps()`. A walk is still an `Iterator`, so `next()` works on it.
+
+The programs written by hand in this form, in millions of cycles on one core of an M-series Mac:
+
+| | Blood | asks for the next | runs the body |
+|---|---|---|---|
+| ordered map walk | 1178 | 3994 | 1871 |
+| words | 244 | 330 | 341 |
+| lines of a 50 MB file | 107 | 216 | 146 |
+| TOML | 142 | 635 | 520 |
+
+The form alone does not win: words got no faster. What is left there is in the optimizer.
 
 ## Order
 

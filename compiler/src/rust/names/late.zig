@@ -289,8 +289,8 @@ pub const Walk = struct {
         w.phase = .output;
         try w.visit(f.ret);
         for (w.ast().list(f.from)) |source| try w.fromSource(source, f.params);
-        // The future that a call returns is a type of its own.
-        if (f.flags.is_async) _ = try w.nested(w.at.node, .opaque_type);
+        // The future or the walk that a call returns is a type of its own.
+        if (f.flags.suspends()) _ = try w.nested(w.at.node, .opaque_type);
         var next: u32 = 0;
         for (w.regions.items) |*r| {
             if (!r.in_bounds and (r.constrained or !r.returned)) {

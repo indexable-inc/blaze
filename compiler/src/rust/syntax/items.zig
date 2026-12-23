@@ -96,6 +96,24 @@ pub fn item(p: *P, outer: L) E!I {
     return itemIn(p, outer, .module);
 }
 
+/// `fn f(..) yields T`. The word is a name everywhere else, and no other name can stand here.
+fn atYields(p: *P) bool {
+    return p.word("yields") and p.tokens.editionAt(p.pos).isBlaze();
+}
+
+/// What each turn of a loop over a call gets. The body gives it with `yield`, and ends without a value.
+fn yields(p: *P, flags: *t.FnFlags) E!I {
+    if (flags.is_async) return p.fail("remove async before fn: a function that yields can wait");
+    if (flags.is_extern or flags.variadic) return p.fail("remove extern: only a function with Rust's own convention can yield");
+    if (flags.is_const) return p.fail("remove const before fn: a function that yields runs only in the program");
+    _ = p.bump();
+    flags.is_gen = true;
+    flags.yields = true;
+    const each = try types.bindingType(p);
+    if (p.tag() == .arrow) return p.fail("remove the result: a function that yields ends without a value, so yield the last one or write it into a `mut` parameter");
+    return each;
+}
+
 fn sources(p: *P) E!L {
     _ = p.bump();
     const mark = p.mark();
@@ -190,7 +208,7 @@ fn itemIn(p: *P, outer: L, home: Home) E!I {
         const name = try p.name();
         const g = try G.begin(p);
         var params = try types.parameters(p, &ff, if (home == .foreign) .foreign else .item, abi);
-        const ret: I = if (p.eat(.arrow)) try types.bindingType(p) else .none;
+        const ret: I = if (p.eat(.arrow)) try types.bindingType(p) else if (atYields(p)) try yields(p, &ff) else .none;
         const from: L = if (ret != .none and p.word("from") and @import("../edition.zig").enabled(.modes, p.tokens.editionAt(p.pos))) try sources(p) else .{};
         var generics: ?I = if (p.tag() == .kw_where) try g.finish(p) else null;
         const using: t.OptToken = if (paths.atUsing(p)) p.opt(p.bump()) else .none;

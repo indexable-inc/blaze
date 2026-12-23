@@ -89,10 +89,10 @@ pub fn lifetime(q: anytype, d: Def, c: *Context, t: tree.OptToken) Error!ty.Regi
     return noted(q, d, c, t, false);
 }
 
-/// Whether `d` is an `async fn` with a body: see `Context.shown`.
+/// Whether `d` is an `async fn` or one that yields, with a body: see `Context.shown`.
 pub fn shows(q: anytype, d: Def) bool {
     const n = q.node(d);
-    return n == .item_fn and n.item_fn.flags.is_async and n.item_fn.body != .none;
+    return n == .item_fn and n.item_fn.flags.suspends() and n.item_fn.body != .none;
 }
 
 /// The lifetime that a path does not show: `R` for `R<'_>`.

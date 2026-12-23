@@ -419,7 +419,7 @@ const Lane = struct {
         const view = c.view(place.buffer);
         if (view.tokens.origin != .file) return &.{};
         const f = l.q.node(d).item_fn;
-        if (f.flags.is_unsafe or f.flags.is_async or f.flags.is_gen or f.flags.variadic) return &.{};
+        if (f.flags.is_unsafe or f.flags.suspends() or f.flags.variadic) return &.{};
         const end = view.mate(@backingInt(c.ast(place.buffer).token(f.body)));
         const last = try c.find(place, end) orelse return &.{};
         if (last.expanded) return &.{};

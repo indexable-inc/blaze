@@ -358,6 +358,8 @@ fn once(q: *Worker, d: Def) !bool {
     // A later quote can still reach this graph through any callee's effect row.
     if (q.db.quotes) return false;
     if (q.kind(d) != .fn_ and q.kind(d) != .assoc_fn) return false;
+    // Each loop over a walk puts the walk's graph into its own: see `mono/walk.zig`.
+    if ((try q.signature(d)).is_gen) return false;
     const params = try q.generics(d);
     for (0..params.count()) |i| if (params.at(@intCast(i)).sort != .region) return false;
     // Any number of constants can call it.

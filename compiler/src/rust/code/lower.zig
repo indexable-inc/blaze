@@ -155,7 +155,7 @@ pub fn lowerLocated(a: std.mem.Allocator, ts: ty.Types, body: *const graph.Body,
     if (opts.variadic_definition != .none) try @import("intrinsics.zig").start(&c, &plan);
     if (prologue) try b.jump(1);
     for (body.blocks, 0..) |block, i| {
-        c.site = .{ .crate = body.owner.crate, .origin = block.origin };
+        c.site = .{ .crate = body.crateOf(block), .origin = block.origin };
         c.block = @fromBackingInt(@as(u32, @intCast(i)));
         if (i != 0 or prologue) b.switchToBlock(@intCast(i + c.block_base));
         if (entered) |x| if (!x[i]) {

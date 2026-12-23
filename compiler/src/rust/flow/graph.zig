@@ -226,6 +226,9 @@ pub const BlockInfo = struct {
     origin: Origin,
     /// Runs while unwinding.
     cleanup: bool = false,
+    /// The crate whose source `origin` is in, null for that of the body. Only an instance has blocks of other
+    /// functions in it: see `mono/walk.zig`.
+    crate: ?u16 = null,
 };
 
 pub const Phase = enum {
@@ -288,6 +291,11 @@ pub const Body = struct {
 
     pub fn projection(self: *const Body, p: Place) []const Projection {
         return self.projections[p.path.start..][0..p.path.len];
+    }
+
+    /// The crate whose source the origin of `block` is in.
+    pub fn crateOf(self: *const Body, block: BlockInfo) u32 {
+        return block.crate orelse self.owner.crate;
     }
 };
 

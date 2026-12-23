@@ -19,7 +19,7 @@ const words = blk: {
         "do",      "final",     "is",      "macro",       "override",          "priv",             "reuse",    "safe",   "typeof",
         "unsized", "virtual",   "yield",   "yeet",        "contract_requires", "contract_ensures", "null",     "bounds", "ptr",
         "ffi",     "transmute", "uninit",  "union_field", "inline_asm",        "sync",             "contract", "via",    "with",
-        "using",   "inline",    "pure",    "f",           "from",              "sealed",           "each",     "code",
+        "using",   "inline",    "pure",    "f",           "from",              "sealed",           "each",     "code",   "yields",
     } ++ [_][]const u8{
         // Attributes and tools the front end compares by identity.
         // One a line, sorted: branches add words all the time.
