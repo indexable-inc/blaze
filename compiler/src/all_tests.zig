@@ -118,6 +118,7 @@ comptime {
     _ = @import("ir/opt/dse.zig");
     _ = @import("ir/opt/fast_math.zig");
     _ = @import("ir/opt/inliner.zig");
+    _ = @import("ir/opt/transfers.zig");
     _ = @import("ir/opt/licm.zig");
     _ = @import("ir/opt/loops.zig");
     _ = @import("ir/opt/mem2reg.zig");
