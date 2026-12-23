@@ -1152,131 +1152,155 @@ impl<A: Allocator + Clone> SearchEngine<A> {
         }
 
         // Score all candidates and accumulate facet counts across all matches.
-        let total_matched = candidates.len();
         let mut kind_counts = [0usize; 9];
         let mut script_counts = [0usize; 9];
         let mut ns_counts = Map::<&str, usize>::new();
 
+        // Here, because this map belongs to `alloc` and the response to `output`.
+        for (&doc_id, _) in candidates.iter() {
+            if self.index.doc_ids.get_index(doc_id.index()).is_none() {
+                continue;
+            }
+            let Some(rec) = self.index.docs.get(doc_id.index()) else {
+                continue;
+            };
+
+            // Facet statistics count each candidate at most once.
+            if let Some(c) = kind_counts.get_mut(rec.kind.index()) {
+                *c = c.saturating_add(1);
+            }
+            if let Some(c) = script_counts.get_mut(rec.script.index()) {
+                *c = c.saturating_add(1);
+            }
+            let count = ns_counts.entry(rec.namespace.as_str()).or_insert(0);
+            *count = count.saturating_add(1);
+        }
+
         with alloc = *output {
-            let w = query.weights;
-            let mut scored = cap::Vec::with_capacity(total_matched.min(MAX_INITIAL_ROWS));
+            self.respond(query, authority_slice, rrf_k, &candidates, &query_sigs, &kind_counts, &script_counts, &ns_counts)
+        }
+    }
 
-            for (&doc_id, cand) in candidates.iter() {
-                let Some((uri, _)) = self.index.doc_ids.get_index(doc_id.index()) else {
-                    continue;
-                };
-                let Some(rec) = self.index.docs.get(doc_id.index()) else {
-                    continue;
-                };
+    /// The hits and facets of a query. A function of its own, so that a panic finds one allocator to free them with.
+    fn respond<T: core::ops::Deref<Target: core::ops::Deref<Target = [u32]>>>(
+        &self,
+        query: &SearchQuery<'_>,
+        authority_slice: &[f32],
+        rrf_k: f32,
+        candidates: &Map<DocId, CandidateAcc<T>>,
+        query_sigs: &OrderSet<u64>,
+        kind_counts: &[usize; 9],
+        script_counts: &[usize; 9],
+        ns_counts: &Map<&str, usize>,
+    ) -> SearchResponse using alloc: Alloc<'_> {
+        let w = query.weights;
+        let mut scored = cap::Vec::with_capacity(candidates.len().min(MAX_INITIAL_ROWS));
 
-                // Facet statistics count each candidate at most once.
-                if let Some(c) = kind_counts.get_mut(rec.kind.index()) {
-                    *c = c.saturating_add(1);
-                }
-                if let Some(c) = script_counts.get_mut(rec.script.index()) {
-                    *c = c.saturating_add(1);
-                }
-                let count = ns_counts.entry(rec.namespace.as_str()).or_insert(0);
-                *count = count.saturating_add(1);
+        for (&doc_id, cand) in candidates.iter() {
+            let Some((uri, _)) = self.index.doc_ids.get_index(doc_id.index()) else {
+                continue;
+            };
+            let Some(rec) = self.index.docs.get(doc_id.index()) else {
+                continue;
+            };
 
-                let pr = authority_slice.get(doc_id.index()).copied().unwrap_or(1.0);
-                let raw_frecency =
-                    self.ledger
-                        .frecency_score(doc_id, query.now_ms, query.frecency_half_life_ms);
-                let mut raw_navboost = 0.0f32;
-                for &sig in query_sigs.iter() {
-                    raw_navboost += self.ledger.navboost_score(
-                        sig,
-                        doc_id,
-                        query.now_ms,
-                        query.navboost_half_life_ms,
-                    );
-                }
-                raw_navboost = raw_navboost.clamp(-5.0, 5.0);
-                let raw_recency =
-                    decay_factor(rec.updated_ms, query.now_ms, query.recency_half_life_ms);
-
-                // Wide products prevent finite branch and signal weights overflowing
-                // before the log or cancelling in the sum as infinity - infinity.
-                let weighted = |weight: f32, value: f64| {
-                    if weight.is_finite() { f64::from(weight) * value } else { 0.0 }
-                };
-                let lexical = weighted(w.lexical, blaze_math::ln(1.0 + cand.lexical_raw));
-                let rrf = weighted(w.lexical, cand.rrf_raw * (f64::from(rrf_k) + 1.0));
-                let graph_authority = weighted(w.graph_authority, f64::from(authority_boost(pr)));
-                let frecency = weighted(w.frecency, f64::from(signed_log1p(raw_frecency)));
-                let navboost_vote = weighted(w.navboost_vote, f64::from(raw_navboost));
-                let recency = weighted(w.recency, f64::from(raw_recency));
-                let external = weighted(w.external, f64::from(cand.external_raw));
-                let total = narrow(
-                    lexical + rrf + graph_authority + frecency + navboost_vote + recency + external,
-                );
-                // Signed zero and underflow must tie by document ID.
-                let total = if total.is_normal() { total } else { 0.0 };
-
-                let mut matched_terms = cap::Vec::with_capacity(cand.matched_term_ids.len().min(MAX_INITIAL_ROWS));
-                for &tid in cand.matched_term_ids.iter() {
-                    if let Some((t, _)) = self.index.terms.get_index(usize::try_from(tid).unwrap_or(usize::MAX)) {
-                        matched_terms.push(cap::String::from_str(t.as_str()));
-                    }
-                }
-                matched_terms.sort_unstable_by(|a, b| a.as_str().cmp(b.as_str()));
-
-                scored.push(SearchHit {
+            let pr = authority_slice.get(doc_id.index()).copied().unwrap_or(1.0);
+            let raw_frecency =
+                self.ledger
+                    .frecency_score(doc_id, query.now_ms, query.frecency_half_life_ms);
+            let mut raw_navboost = 0.0f32;
+            for &sig in query_sigs.iter() {
+                raw_navboost += self.ledger.navboost_score(
+                    sig,
                     doc_id,
-                    uri: cap::String::from_str(uri.as_str()),
-                    namespace: cap::String::from_str(rec.namespace.as_str()),
-                    kind: rec.kind,
-                    script: rec.script,
-                    score: total,
-                    breakdown: ScoreBreakdown {
-                        lexical: narrow(lexical),
-                        rrf: narrow(rrf),
-                        graph_authority: narrow(graph_authority),
-                        frecency: narrow(frecency),
-                        navboost_vote: narrow(navboost_vote),
-                        recency: narrow(recency),
-                        external: narrow(external),
-                        total,
-                    },
-                    matched_terms,
-                });
+                    query.now_ms,
+                    query.navboost_half_life_ms,
+                );
             }
+            raw_navboost = raw_navboost.clamp(-5.0, 5.0);
+            let raw_recency =
+                decay_factor(rec.updated_ms, query.now_ms, query.recency_half_life_ms);
 
-            scored.sort_unstable_by(|a, b| {
-                cmp_f32_desc(a.score, b.score).then_with(|| a.doc_id.cmp(&b.doc_id))
-            });
-            // Truncating the backing vector alone would leak each discarded hit's strings.
-            while scored.len() > query.limit {
-                scored.pop().drop_with(*output);
-            }
-
-            let top_kinds = build_enum_facets(
-                DocKind::ALL.iter().map(|k| (k.as_str(), kind_counts.get(k.index()).copied().unwrap_or(0))),
+            // Wide products prevent finite branch and signal weights overflowing
+            // before the log or cancelling in the sum as infinity - infinity.
+            let weighted = |weight: f32, value: f64| {
+                if weight.is_finite() { f64::from(weight) * value } else { 0.0 }
+            };
+            let lexical = weighted(w.lexical, blaze_math::ln(1.0 + cand.lexical_raw));
+            let rrf = weighted(w.lexical, cand.rrf_raw * (f64::from(rrf_k) + 1.0));
+            let graph_authority = weighted(w.graph_authority, f64::from(authority_boost(pr)));
+            let frecency = weighted(w.frecency, f64::from(signed_log1p(raw_frecency)));
+            let navboost_vote = weighted(w.navboost_vote, f64::from(raw_navboost));
+            let recency = weighted(w.recency, f64::from(raw_recency));
+            let external = weighted(w.external, f64::from(cand.external_raw));
+            let total = narrow(
+                lexical + rrf + graph_authority + frecency + navboost_vote + recency + external,
             );
-            let top_scripts = build_enum_facets(
-                ScriptKind::ALL
-                    .iter()
-                    .map(|s| (s.as_str(), script_counts.get(s.index()).copied().unwrap_or(0))),
-            );
-            let mut top_namespaces =
-                cap::Vec::with_capacity(ns_counts.len().min(MAX_INITIAL_ROWS));
-            for (&ns, &count) in ns_counts.iter() {
-                top_namespaces.push(FacetCount {
-                    label: cap::String::from_str(ns),
-                    count,
-                });
-            }
-            top_namespaces.sort_unstable_by(|a, b| {
-                b.count.cmp(&a.count).then_with(|| a.label.as_str().cmp(b.label.as_str()))
-            });
+            // Signed zero and underflow must tie by document ID.
+            let total = if total.is_normal() { total } else { 0.0 };
 
-            SearchResponse {
-                hits: scored,
-                facets: SearchFacets { top_kinds, top_namespaces, top_scripts },
-                total_matched,
-                elapsed_us: 0,
+            let mut matched_terms = cap::Vec::with_capacity(cand.matched_term_ids.len().min(MAX_INITIAL_ROWS));
+            for &tid in cand.matched_term_ids.iter() {
+                if let Some((t, _)) = self.index.terms.get_index(usize::try_from(tid).unwrap_or(usize::MAX)) {
+                    matched_terms.push(cap::String::from_str(t.as_str()));
+                }
             }
+            matched_terms.sort_unstable_by(|a, b| a.as_str().cmp(b.as_str()));
+
+            scored.push(SearchHit {
+                doc_id,
+                uri: cap::String::from_str(uri.as_str()),
+                namespace: cap::String::from_str(rec.namespace.as_str()),
+                kind: rec.kind,
+                script: rec.script,
+                score: total,
+                breakdown: ScoreBreakdown {
+                    lexical: narrow(lexical),
+                    rrf: narrow(rrf),
+                    graph_authority: narrow(graph_authority),
+                    frecency: narrow(frecency),
+                    navboost_vote: narrow(navboost_vote),
+                    recency: narrow(recency),
+                    external: narrow(external),
+                    total,
+                },
+                matched_terms,
+            });
+        }
+
+        scored.sort_unstable_by(|a, b| {
+            cmp_f32_desc(a.score, b.score).then_with(|| a.doc_id.cmp(&b.doc_id))
+        });
+        // Truncating the backing vector alone would leak each discarded hit's strings.
+        while scored.len() > query.limit {
+            scored.pop().drop_with(alloc);
+        }
+
+        let top_kinds = build_enum_facets(
+            DocKind::ALL.iter().map(|k| (k.as_str(), kind_counts.get(k.index()).copied().unwrap_or(0))),
+        );
+        let top_scripts = build_enum_facets(
+            ScriptKind::ALL
+                .iter()
+                .map(|s| (s.as_str(), script_counts.get(s.index()).copied().unwrap_or(0))),
+        );
+        let mut top_namespaces =
+            cap::Vec::with_capacity(ns_counts.len().min(MAX_INITIAL_ROWS));
+        for (&ns, &count) in ns_counts.iter() {
+            top_namespaces.push(FacetCount {
+                label: cap::String::from_str(ns),
+                count,
+            });
+        }
+        top_namespaces.sort_unstable_by(|a, b| {
+            b.count.cmp(&a.count).then_with(|| a.label.as_str().cmp(b.label.as_str()))
+        });
+
+        SearchResponse {
+            hits: scored,
+            facets: SearchFacets { top_kinds, top_namespaces, top_scripts },
+            total_matched: candidates.len(),
+            elapsed_us: 0,
         }
     }
 }
