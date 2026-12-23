@@ -952,13 +952,7 @@ test "rust.ownership a returned value widens through Try on either exit" {
     try programs.expectAcross(library, source, .{ .rust2024, .blaze2027 }, 37);
 }
 
-pub const ending = base ++
-    \\impl<T:PointeeSized> Duplicable for *mut T {}
-    \\#[lang="end"] pub trait End: Sized {
-    \\    #[lang="end_error"] type Error = !;
-    \\    #[lang="end_fn"] fn end(self)->Result<(),Self::Error>;
-    \\    #[lang="abandon"] fn abandon(self);
-    \\}
+const endingSupport =
     \\pub enum Route<B,C> { #[lang="Break"] Stop(B), #[lang="Continue"] Go(C) }
     \\#[lang="Try"] pub trait Try {
     \\    type Output;
@@ -981,6 +975,45 @@ pub const ending = base ++
     \\pub fn record(p:*mut i32,d:i32) { unsafe { *p=*p*10+d; } }
     \\
 ;
+
+pub const ending = base ++
+    \\impl<T:PointeeSized> Duplicable for *mut T {}
+    \\#[lang="end"] pub trait End: Sized {
+    \\    #[lang="end_error"] type Error = !;
+    \\    #[lang="end_fn"] fn end(self)->Result<(),Self::Error>;
+    \\    #[lang="abandon"] fn abandon(self);
+    \\}
+++ endingSupport;
+
+test "rust.ownership End takes a provider on both success and failure" {
+    const library = base ++
+        \\impl<T:PointeeSized> Duplicable for *mut T {}
+        \\#[lang="end"] pub trait End: Sized {
+        \\    #[lang="end_error"] type Error = !;
+        \\    type With = ();
+        \\    #[lang="end_fn"] fn end(self, cx:Self::With)->Result<(),Self::Error>;
+        \\    #[lang="abandon"] fn abandon(self, cx:Self::With);
+        \\}
+    ++ endingSupport;
+    const source = imports ++
+        \\struct Ticket(i32);
+        \\impl End for Ticket {
+        \\    type Error=i32;
+        \\    type With=*mut i32;
+        \\    fn end(move self,move p:*mut i32)->Result<(),i32>{record(p,self.0);Err(self.0)}
+        \\    fn abandon(move self,move p:*mut i32){record(p,sum(self.0,5));}
+        \\}
+        \\fn work(move p:*mut i32)->Result<(),i32>{
+        \\    let pair=(Ticket(1),Ticket(2));
+        \\    Ok(())
+        \\}
+        \\fn f()->i32{
+        \\    let mut n=0;
+        \\    match move work(&raw mut n){Ok(())=>0,Err(e)=>{record(&raw mut n,e);n}}
+        \\}
+    ++ entry;
+    try programs.expectAcross(library, source, .{ .rust2024, .blaze2027 }, 171);
+}
 
 // Each digit identifies a call. Abandon adds five to distinguish it from end.
 pub const guard = imports ++

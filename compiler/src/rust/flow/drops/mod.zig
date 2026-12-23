@@ -107,7 +107,7 @@ pub fn forLoans(a: A, ts: ty.Types, b: *const g.Body, facts: Facts) !g.Body {
             try s.operands.appendSlice(a, b.operands);
         }
         s.origin = b.locals[@backingInt(d.place.local)].origin;
-        const call = try s.once(d.place, with, false, d.target, d.unwind, block.cleanup);
+        const call = try s.contextCall(d.place, with.call, d.target, d.unwind, block.cleanup);
         s.blocks.items[i].terminator = .{ .goto = call };
     }
     if (s.blocks.items.len == 0) return b.*;
@@ -696,10 +696,10 @@ fn Pass(comptime Q: type) type {
 
         // The new body.
 
-        fn cursor(s: *const S) u32 {
+        pub fn cursor(s: *const S) u32 {
             return @intCast(s.stmts.items.len);
         }
-        fn since(s: *const S, start: u32) g.Range {
+        pub fn since(s: *const S, start: u32) g.Range {
             return .{ .start = start, .len = s.cursor() - start };
         }
         fn emit(s: *S, stmt: g.Statement, o: Origin) !void {
@@ -836,7 +836,7 @@ fn Pass(comptime Q: type) type {
             return out;
         }
 
-        fn contextOperand(s: *S, c: @FieldType(g.Teardown, "call")) !g.Operand {
+        pub fn contextOperand(s: *S, c: @FieldType(g.Teardown, "call")) !g.Operand {
             var context: g.Operand = .{ .copy = c.context };
             if (c.by) |kind| {
                 const r = try s.fresh(c.ty);
@@ -847,12 +847,24 @@ fn Pass(comptime Q: type) type {
         }
 
         fn once(s: *S, place: g.Place, with: ?g.Teardown, shell: bool, target: g.Block, unwind: g.Unwind, cleanup: bool) !g.Block {
+            // Keep the selected provider until the exit decides between end and abandon.
+            if (with) |w| {
+                const t = try g.placeType(s.ts, s.locals.items, s.projections.items, place);
+                if (!s.facts.contexts.contains(t)) return s.contextCall(place, w.call, target, unwind, cleanup);
+            }
+            return s.append(.{ .drop = .{ .place = place, .target = target, .unwind = unwind, .shell = shell, .with = with } }, .{}, cleanup);
+        }
+
+        fn contextCall(s: *S, place: g.Place, c: @FieldType(g.Teardown, "call"), target: g.Block, unwind: g.Unwind, cleanup: bool) !g.Block {
             const start = s.cursor();
-            const c = (with orelse return s.append(.{ .drop = .{ .place = place, .target = target, .unwind = unwind, .shell = shell } }, .{}, cleanup)).call;
+            const t = try g.placeType(s.ts, s.locals.items, s.b.projections, place);
+            const item = s.facts.endings.get(t);
+            const callee = if (item != null and cleanup) item.?.abandon else c.callee;
+            const result = if (item != null and !cleanup) item.?.result else ty.Ty.unit;
             const context = try s.contextOperand(c);
             const at: u32 = @intCast(s.operands.items.len);
             try s.operands.appendSlice(s.a, &.{ .{ .move = place }, context });
-            return s.append(.{ .call = .{ .callee = .{ .constant = .{ .ty = c.callee, .value = .zero_sized } }, .args = .{ .start = at, .len = 2 }, .dest = try s.fresh(.unit), .target = target, .unwind = unwind } }, s.since(start), cleanup);
+            return s.append(.{ .call = .{ .callee = .{ .constant = .{ .ty = callee, .value = .zero_sized } }, .args = .{ .start = at, .len = 2 }, .dest = try s.fresh(result), .target = target, .unwind = unwind } }, s.since(start), cleanup);
         }
 
         fn parts(s: *S, id: u32, exit: Exit, earlier: bool) anyerror!Exit {

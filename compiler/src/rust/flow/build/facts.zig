@@ -44,7 +44,8 @@ pub const Part = enum {
 };
 pub const Facts = struct {
     pub const Linear = linear.Facts;
-    pub const Ending = struct { err: ty.Ty, finish: ty.Ty, abandon: ty.Ty, result: ty.Ty };
+    pub const Ending = struct { err: ty.Ty, finish: ty.Ty, abandon: ty.Ty, result: ty.Ty, context: ?ty.Ty };
+    contexts: Destructors = .empty,
     cache: ?*types.solve.Cache = null,
     endings: IdMap(ty.Ty, Ending) = .empty,
     end_parts: @import("../../types/ending.zig").Parts = .{},
@@ -421,10 +422,23 @@ pub const Facts = struct {
         const args = try ts.list(&.{.of(.ty, v)});
         const sig = try types.fold.substErase(ts, (try q.signature(finish)).sig, args);
         const terms = ts.items(ts.field(sig, .sig, .tys));
-        if (terms.len != 2) return error.GapOperatorSignature;
-        var result = terms[1].term();
+        if (terms.len != 2 and terms.len != 3) return error.GapOperatorSignature;
+        var result = terms[terms.len - 1].term();
         if ((try solver.normalize(&result)).status != .yes) return error.GapOperatorSignature;
+        var context: ?ty.Ty = null;
+        if (terms.len == 3) {
+            var wanted = terms[1].term();
+            if ((try solver.normalize(&wanted)).status != .yes) return error.GapOperatorSignature;
+            const other = try types.fold.substErase(ts, (try q.signature(abandon)).sig, args);
+            const inputs = ts.items(ts.field(other, .sig, .tys));
+            if (inputs.len != 3 or inputs[2].term() != ty.Ty.unit) return error.GapOperatorSignature;
+            var release = inputs[1].term();
+            if ((try solver.normalize(&release)).status != .yes or release != wanted) return error.GapOperatorSignature;
+            context = wanted;
+            if (wanted != ty.Ty.unit) try f.contexts.put(solver.table.a, v, {});
+        }
         try f.endings.put(solver.table.a, v, .{
+            .context = context,
             .err = err,
             .finish = try ts.make(.{ .fn_def = .{ .def = finish, .args = args } }),
             .abandon = try ts.make(.{ .fn_def = .{ .def = abandon, .args = args } }),
@@ -801,7 +815,7 @@ pub fn collect(a: std.mem.Allocator, ts: ty.Types, q: anytype, cache: *types.sol
         else => {},
     }
     try @import("promote.zig").collect(&facts, &solver, h, t);
-    facts.linear = try .collect(&solver, &facts.behavior, t.resolution, h.owner, output, t.local_ty);
+    facts.linear = try .collect(&solver, &facts, t.resolution, h.owner, output, t.local_ty);
     facts.settle();
     return facts;
 }

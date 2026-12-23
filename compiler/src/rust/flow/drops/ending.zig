@@ -65,8 +65,19 @@ pub fn lower(s: anytype, b: *const g.Body) !void {
 }
 
 fn invoke(s: anytype, method: T, d: Drop, dest: g.Place, target: g.Block, unwind: g.Unwind, cleanup: bool) !g.Terminator {
-    _ = cleanup;
-    return call(s, method, d.place, dest, target, unwind);
+    var term = try call(s, method, d.place, dest, target, unwind);
+    const t = try g.placeType(s.ts, s.locals.items, s.projections.items, d.place);
+    const wanted = s.facts.endings.get(t).?.context orelse return term;
+    const start = s.cursor();
+    const context: g.Operand = if (wanted == T.unit)
+        .{ .constant = .{ .ty = .unit, .value = .zero_sized } }
+    else
+        try s.contextOperand((d.with orelse return error.GapTeardownPart).call);
+    try s.operands.append(s.a, context);
+    term.call.args.len = 2;
+    const statements = s.since(start);
+    if (statements.len == 0) return term;
+    return .{ .goto = try s.append(term, statements, cleanup) };
 }
 
 fn call(s: anytype, method: T, arg: g.Place, dest: g.Place, target: g.Block, unwind: g.Unwind) !g.Terminator {

@@ -19,12 +19,14 @@ const Key = struct { value: Ty, binding: Ty };
 pub const Ways = IdMap(Key, ?Way);
 
 /// Each type with an impl meets each distinct binding type of the body once.
-pub fn collect(solver: anytype, behavior: anytype, held: anytype, bindings: []const Ty, ends: *IdMap(Ty, void)) !Ways {
+pub fn collect(solver: anytype, build: anytype, held: anytype, bindings: []const Ty, ends: *IdMap(Ty, void)) !Ways {
+    const behavior = &build.behavior;
     const q = solver.q;
     const ts = solver.ts;
     const a = solver.table.a;
     var out: Ways = .empty;
-    const tr = q.lang(.drop_with) orelse return out;
+    const legacy = q.lang(.drop_with);
+    if (legacy == null and build.contexts.count() == 0) return out;
     var method: ?Def = null;
     var it = behavior.iterator();
     while (it.next()) |entry| {
@@ -32,8 +34,11 @@ pub fn collect(solver: anytype, behavior: anytype, held: anytype, bindings: []co
         if (ts.tag(value) != .adt) continue;
         const id = held.find(value) orelse continue;
         if (!held.nodes.items[id].bits().linear) continue;
-        var impls = q.implsOf(solver.table.home, tr, query.SelfKey.of(ts, value));
-        if (impls.next() == null) continue;
+        const ending = build.endings.get(value);
+        if (ending == null) {
+            var impls = q.implsOf(solver.table.home, legacy orelse continue, query.SelfKey.of(ts, value));
+            if (impls.next() == null) continue;
+        } else if (!build.contexts.contains(value)) continue;
         try ends.put(a, value, {});
         for (bindings) |binding| {
             const f = ts.flags(binding);
@@ -56,6 +61,14 @@ pub fn collect(solver: anytype, behavior: anytype, held: anytype, bindings: []co
             var found: ?Way = null;
             var several = false;
             for (ways[0..n]) |*way| {
+                if (ending) |item| {
+                    if (way.context != item.context.?) continue;
+                    way.callee = item.finish;
+                    if (found != null) several = true;
+                    found = way.*;
+                    continue;
+                }
+                const tr = legacy.?;
                 const args = try ts.list(&.{ .of(.ty, value), .of(.ty, way.context) });
                 const chosen = try solver.selectImpl(tr, args) orelse continue;
                 const header = (try q.impl(chosen.def)).trait.?;

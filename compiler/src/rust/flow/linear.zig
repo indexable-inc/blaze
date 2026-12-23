@@ -50,18 +50,23 @@ pub const Facts = struct {
             if (h.nodes.items[id].bits().linear) return error.GapLinearCapture;
         };
     }
-    pub fn collect(solver: anytype, behavior: anytype, resolutions: anytype, owner: Def, output: Ty, locals: []const Ty) !Facts {
+    pub fn collect(solver: anytype, build: *const Build, resolutions: anytype, owner: Def, output: Ty, locals: []const Ty) !Facts {
         const q = solver.q;
-        if (!q.db.obligations) return .{};
-        const h = &q.holding;
-        try h.collect(solver, behavior, @import("check/reach.zig").consumesFields);
+        if (!q.db.obligations and build.contexts.count() == 0) return .{};
+        const h = if (build.contexts.count() == 0) &q.holding else local: {
+            const graph = try solver.table.a.create(holding.Holding);
+            graph.* = .{ .contexts = build.contexts };
+            break :local graph;
+        };
+        try h.collect(solver, &build.behavior, @import("check/reach.zig").consumesFields);
         for (resolutions) |r| if (r == .item) switch (q.kind(r.item.def)) {
             .fn_, .assoc_fn => try h.callee(q, r.item.def),
             else => {},
         };
         var out: Facts = .{ .types = h, .residual = q.lang(.from_residual) };
         if ((try q.marks(owner)).contains(.consumes)) out.consumer = owner;
-        out.teardown = try teardown.collect(solver, behavior, h, locals, &out.ends);
+        out.teardown = try teardown.collect(solver, build, h, locals, &out.ends);
+        if (owner == build.end_receiver) out.consumer = owner;
         // The impl of the teardown is what ends its receiver.
         if (q.lang(.drop_with)) |tr| if (q.parent(owner)) |p| if (q.kind(p) == .impl) if ((try q.impl(p)).trait) |t| if (t.def == tr) {
             out.consumer = owner;
