@@ -84,3 +84,192 @@ test "rust.items infer inline constant types from the enclosing body" {
     }
     try t.expectEqual(2, count);
 }
+
+const Edition = @import("../../ids.zig").Edition;
+const sessions = @import("../../session.zig");
+const modesLang = "#[lang=\"sized\"] trait Sized{} ";
+
+const ModesInput = struct {
+    threadlocal var source: []const u8 = "";
+    fn read(_: std.mem.Allocator, file: []const u8) ![]const u8 {
+        if (std.mem.eql(u8, file, "dep.rs")) return "pub trait Compare { fn cmp(&self, other:&Self)->u8; }";
+        return source;
+    }
+
+    fn database(a: std.mem.Allocator, edition: Edition, text: []const u8) !sessions.Database {
+        source = text;
+        var s = try sessions.Session.init(a, &.{});
+        const dep = try s.add(.{ .symbols = s.symbols, .id = @fromBackingInt(0), .file = "dep.rs", .name = "dep", .read = read, .edition = .rust2024 });
+        const root = try s.add(.{ .symbols = s.symbols, .id = @fromBackingInt(1), .file = "input.rs", .name = "input", .read = read, .edition = edition, .deps = &.{.{ .name = "dep", .crate = dep }} });
+        try t.expectEqual(0, dep.faults().len);
+        try t.expectEqual(0, root.faults().len);
+        return s.queries(1);
+    }
+};
+
+// Parse the expected Rust spelling as a function pointer. Compare the whole interned signature,
+// including binder indices, default object lifetimes and mutability.
+fn expectSignature(edition: Edition, source: []const u8, expected: []const u8) !void {
+    errdefer std.debug.print("{t} {s} -> {s}\n", .{ edition, source, expected });
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const text = try std.mem.concat(a, u8, &.{ modesLang, "struct X; type Number=u32; trait Tr{} ", source, " type Expected=", expected, ";" });
+    var db = try ModesInput.database(a, edition, text);
+    var q = db.worker(a, 0);
+    errdefer for (q.faults.items) |f| std.debug.print("{s}\n", .{q.text(f.reason)});
+    try q.buildIndex();
+    const want = for (db.definitions) |d| {
+        if (std.mem.eql(u8, q.text(q.name(d)), "Expected")) break q.types.get(try q.typeOf(d)).fn_ptr;
+    } else return error.MissingExpectedType;
+    for (db.definitions) |d| {
+        if (!std.mem.eql(u8, q.text(q.name(d)), "f")) continue;
+        const got = try q.signature(d);
+        try t.expectEqual(want.regions, got.regions);
+        try t.expectEqual(want.sig, got.sig);
+        return;
+    }
+    return error.MissingFunction;
+}
+
+test "rust.items modes parameter and result signatures" {
+    const p = "struct P { text:&str } ";
+    for ([_][2][]const u8{
+        .{ "fn f(a:X,mut b:X,move c:X,move mut d:X){}", "fn(&X,&mut X,X,X)" },
+        .{ "fn f(a:u32,b:f32,c:bool,d:char,e:(),g:!,h:&X,i:*const X,j:fn(X)){}", "fn(u32,f32,bool,char,(),!,&X,*const X,fn(X))" },
+        .{ "fn f(a:Number, mut b:u8, c:(X,X)){}", "fn(&u32,&mut u8,&(X,X))" },
+        .{ "fn f(a:str,b:[u8],c:dyn Tr){}", "fn(&str,&[u8],&dyn Tr)" },
+        .{ "extern \"C\" fn f(x:X){}", "extern \"C\" fn(X)" },
+        .{ "impl X{fn f(self,x:X)->&X{loop{}}}", "for<'a,'b> fn(&'a X,&'b X)->&'a X" },
+        .{ "impl X{fn f(mut self,x:X)->&X from self{loop{}}}", "for<'a,'b> fn(&'a mut X,&'b X)->&'a X" },
+        .{ "impl X{fn f(self,x:X)->&X from x{loop{}}}", "for<'a,'b> fn(&'a X,&'b X)->&'b X" },
+        .{ "impl X{fn f(move self,x:X)->&X{loop{}}}", "fn(X,&X)->&X" },
+        .{ "fn f(a:X, mut b:X, c:&X)->(&X,&X){loop{}}", "for<'a> fn(&'a X,&'a mut X,&'a X)->(&'a X,&'a X)" },
+        .{ "fn f(a:X,b:X)->&'static X{loop{}}", "for<'a,'b> fn(&'a X,&'b X)->&'static X" },
+        .{ "fn f(a:X,b:X)->&X from a{loop{}}", "for<'a,'b> fn(&'a X,&'b X)->&'a X" },
+        .{ "fn f(a:X,b:X,c:X)->&X from a,c{loop{}}", "for<'a,'b> fn(&'a X,&'b X,&'a X)->&'a X" },
+        .{ p ++ "fn f(a:P,b:&str)->&str{loop{}}", "for<'a,'b> fn(&'a P<'b>,&'a str)->&'a str" },
+        .{ p ++ "fn f(move a:P<'_>,move b:P)->&str{loop{}}", "for<'a> fn(P<'a>,P<'a>)->&'a str" },
+        .{ p ++ "fn f(a:P)->&str from a.text{loop{}}", "for<'a,'b> fn(&'a P<'b>)->&'b str" },
+    }) |row| try expectSignature(.blaze2027, row[0], row[1]);
+    for ([_]Edition{ .rust2024, .blaze }) |edition| {
+        try expectSignature(edition, "fn f(a:X,mut b:X,c:Number){}", "fn(X,X,u32)");
+        try expectSignature(edition, "impl X{fn f(mut self,x:X){}}", "fn(X,X)");
+    }
+}
+
+test "rust.items modes trait method agrees with a Rust trait and an opaque input stays Sized" {
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var db = try ModesInput.database(a, .blaze2027, modesLang ++
+        \\struct X;
+        \\impl dep::Compare for X { fn cmp(self,other:Self)->u8{0} }
+        \\trait Local { fn cmp(self,other:Self)->u8; }
+        \\trait Tr{}
+        \\fn opaque(x:impl Tr){}
+    );
+    var q = db.worker(a, 0);
+    errdefer for (q.faults.items) |f| std.debug.print("{s}\n", .{q.text(f.reason)});
+    try q.buildIndex();
+    var methods: usize = 0;
+    var sized_input = false;
+    for (db.definitions) |d| {
+        if (q.kind(d) == .impl) try items.check.wellFormed(&q, d);
+        if (q.kind(d) == .assoc_fn) {
+            const sig = try q.signature(d);
+            try t.expectEqual(2, sig.regions);
+            const args = q.types.items(q.types.get(sig.sig).sig.tys);
+            const lhs = q.types.get(args[0].term()).ref;
+            const rhs = q.types.get(args[1].term()).ref;
+            try t.expectEqual(lhs.ty, rhs.ty);
+            try t.expectEqual(.not, lhs.mutability);
+            try t.expectEqual(.not, rhs.mutability);
+            methods += 1;
+        }
+        if (q.kind(d) != .fn_) continue;
+        const sig = try q.signature(d);
+        const input = q.types.items(q.types.get(sig.sig).sig.tys)[0].term();
+        const underlying = q.types.get(input).ref.ty;
+        try t.expectEqual(.param, q.types.tag(underlying));
+        for (try q.predicates(d)) |pred| {
+            const k = q.types.get(pred);
+            if (k == .is_trait and std.mem.eql(u8, q.text(q.name(k.is_trait.trait)), "Sized")) {
+                try t.expectEqual(underlying, q.types.items(k.is_trait.args)[0].term());
+                sized_input = true;
+            }
+        }
+    }
+    try t.expectEqual(3, methods);
+    try t.expect(sized_input);
+}
+
+test "rust.items modes hidden region precedes type parameters and survives constructors and impls" {
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var db = try ModesInput.database(a, .blaze2027, modesLang ++
+        \\struct Parser { text:&str, tail:&str }
+        \\struct Wrapper(Parser<'_>);
+        \\struct P<T>{x:&T}
+        \\enum E { One(&str), Two(&str) }
+        \\union U { text:&str }
+        \\impl Parser { fn word(mut self)->&str from self.text {loop{}} }
+        \\trait Tr {}
+        \\impl Tr for Parser {}
+    );
+    var q = db.worker(a, 0);
+    errdefer for (q.faults.items) |f| std.debug.print("{s}\n", .{q.text(f.reason)});
+    try q.buildIndex();
+    var cache: @import("../../types/mod.zig").solve.Cache = .{};
+    var types: usize = 0;
+    var impls: usize = 0;
+    var constructors: usize = 0;
+    var word = false;
+    for (db.definitions) |d| {
+        const kind = q.kind(d);
+        if (kind == .struct_ or kind == .enum_ or kind == .union_) {
+            types += 1;
+            const own = (try q.generics(d)).own;
+            try t.expect(own[0].synthetic and own[0].sort == .region);
+            const ways = try @import("../../types/variance.zig").of(a, q.types, &q, &cache, d);
+            try t.expectEqual(.co, ways.at(0));
+            if (std.mem.eql(u8, q.text(q.name(d)), "P")) {
+                try t.expectEqual(2, own.len);
+                try t.expectEqual(.co, ways.at(1));
+                const inferred = try q.inferredOutlives(d);
+                try t.expectEqual(1, inferred.len);
+                const bound = q.types.get(inferred[0]).outlives_ty;
+                try t.expectEqual(0, q.types.get(bound.region).re_param.index);
+                try t.expectEqual(1, q.types.get(bound.ty).param.index);
+            }
+        }
+        if (kind == .constructor) {
+            const sig = try q.signature(d);
+            const args = q.types.items(q.types.get(sig.sig).sig.tys);
+            const arg = q.types.get(args[0].term());
+            const region = if (arg == .ref) arg.ref.region else q.types.items(arg.adt.args)[0].term();
+            try t.expectEqual(region, q.types.items(q.types.get(args[1].term()).adt.args)[0].term());
+            try t.expectEqual(0, q.types.get(region).re_param.index);
+            constructors += 1;
+        }
+        if (kind == .impl) {
+            const self = (try q.impl(d)).self;
+            try t.expectEqual(0, q.types.get(q.types.items(q.types.get(self).adt.args)[0].term()).re_param.index);
+            impls += 1;
+        }
+        if (kind == .assoc_fn and std.mem.eql(u8, q.text(q.name(d)), "word")) {
+            const sig = try q.signature(d);
+            const args = q.types.items(q.types.get(sig.sig).sig.tys);
+            const receiver = q.types.get(args[0].term()).ref;
+            const result = q.types.get(args[1].term()).ref;
+            try t.expect(result.region != receiver.region);
+            try t.expectEqual(q.types.items(q.types.get(receiver.ty).adt.args)[0].term(), result.region);
+            word = true;
+        }
+    }
+    try t.expectEqual(5, types);
+    try t.expectEqual(3, constructors);
+    try t.expectEqual(2, impls);
+    try t.expect(word);
+}
