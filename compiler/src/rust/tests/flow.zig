@@ -2489,6 +2489,49 @@ test "rust.flow who proves a trait by an impl owes the lifetimes that every trai
     });
 }
 
+test "rust.flow a type written in a body is well formed" {
+    try sources(false, [_]struct { []const u8, u16 }{
+        .{ "fn f<T>(){let _=O::N::<W<T>>;} struct W<T:'static>(T); enum O<T>{N,Y(T)}", 1 },
+        .{ "fn f<T>(){let x=O::N::<W<T>>;} struct W<T:'static>(T); enum O<T>{N,Y(T)}", 1 },
+        .{ "fn f<T>(){let x:O<W<T>>=O::N;} struct W<T:'static>(T); enum O<T>{N,Y(T)}", 1 },
+        .{ "fn f<T>(){let _:O<W<T>>=O::N;} struct W<T:'static>(T); enum O<T>{N,Y(T)}", 1 },
+        .{ "fn f<T>(){let x:O<W<T>>;} struct W<T:'static>(T); enum O<T>{N,Y(T)}", 1 },
+        .{ "fn f<T>(){O::N::<W<T>>;} struct W<T:'static>(T); enum O<T>{N,Y(T)}", 1 },
+        .{ "fn f<'a>(x:&'a u8){let _=O::N::<W<&'a u8>>;} struct W<T:'static>(T); enum O<T>{N,Y(T)}", 1 },
+        .{ "fn f<'a>(x:&'a u8){let _=O::N::<W<&'a u8>>;} struct W<T:'static>(T); enum O<T>{N,Y(T)}", 1 },
+        .{ "fn f<'a>(x:&'a u8){let _=O::<W<&'a u8>>::N;} struct W<T:'static>(T); enum O<T>{N,Y(T)}", 1 },
+        .{ "fn f<'a>(x:&'a u8){let _=O::Y::<W<&'a u8>>;} struct W<T:'static>(T); enum O<T>{N,Y(T)}", 1 },
+        .{ "fn f<T>(x:T){let _=Q::<T,W<T>>{x,y:O::N};} struct W<T:'static>(T); struct Q<T,U>{x:T,y:O<U>} enum O<T>{N,Y(T)}", 1 },
+        .{ "fn f<T>(x:T){Q::<T,W<T>>{x,y:O::N};} struct W<T:'static>(T); struct Q<T,U>{x:T,y:O<U>} enum O<T>{N,Y(T)}", 1 },
+        .{ "fn f<'a>(x:&'a u8){let _=P::<W<&'a u8>>;} struct W<T:'static>(T); struct P<T>(*const T);", 1 },
+        .{ "fn f<T>(){let _=P::<W<T>>;} struct W<T:'static>(T); struct P<T>(*const T);", 1 },
+        .{ "fn f<T>(){let _=(P::<W<T>>,1);} struct W<T:'static>(T); struct P<T>(*const T);", 1 },
+        .{ "fn f<T>(){match P::<W<T>> {_=>{}}} struct W<T:'static>(T); struct P<T>(*const T);", 1 },
+        .{ "fn f<T>(){let _=p::<W<T>>;} struct W<T:'static>(T); fn p<T>(){}", 1 },
+        .{ "fn f<T>(){let _=P::<W<T>>::C;} struct W<T:'static>(T); struct P<T>(T); impl<T> P<T>{const C:u8=1;}", 1 },
+        .{ "fn f<T>(){let _=0 as *const W<T>;} struct W<T:'static>(T);", 1 },
+        .{ "fn f<T>(){0 as *const W<T>;} struct W<T:'static>(T);", 1 },
+        .{ "fn f<T:'static>(){let x:O<W<T>>=O::N; let _=P::<W<T>>;} struct W<T:'static>(T); enum O<T>{N,Y(T)} struct P<T>(*const T);", 0 },
+        .{ "fn f<T:B>(){let x:O<W<T>>=O::N;} trait B:'static{} struct W<T:'static>(T); enum O<T>{N,Y(T)}", 0 },
+        .{ "fn f(){let x:O<W<u8>>=O::N; let y:O<W<_>>=O::Y(W(1u8));} struct W<T:'static>(T); enum O<T>{N,Y(T)}", 0 },
+        .{ "fn f<T:'static>(t:T){let y:O<W<_>>=O::Y(W(t));} struct W<T:'static>(T); enum O<T>{N,Y(T)}", 0 },
+        .{ "fn f<'a,T:'a>(t:&'a T){let x:O<R<T>>=O::Y(R(t));} struct R<'a,T:'a>(&'a T); enum O<T>{N,Y(T)}", 0 },
+        .{ "fn f<T>(t:T){let x:O<R<T>>=O::Y(R(&t));} struct R<'a,T:'a>(&'a T); enum O<T>{N,Y(T)}", 0 },
+        .{ "fn f<T:I>(){let x:O<W<T::X>>=O::N;} trait I{type X:'static;} struct W<T:'static>(T); enum O<T>{N,Y(T)}", 0 },
+        .{ "fn f<T:I>(){let x:O<W<T::X>>=O::N;} trait I{type X;} struct W<T:'static>(T); enum O<T>{N,Y(T)}", 1 },
+        .{ "fn f<T>(t:&T){let g=|x:O<W<T>>|{};} struct W<T:'static>(T); enum O<T>{N,Y(T)}", 0 },
+        .{ "fn f<T>(){let g=||->O<W<T>>{loop{}};} struct W<T:'static>(T); enum O<T>{N,Y(T)}", 0 },
+        .{ "fn f<T>(){let g=||->O<W<T>>{loop{}}; g();} struct W<T:'static>(T); enum O<T>{N,Y(T)}", 1 },
+        .{ "fn f<T>(){let g=||{let y:O<W<T>>=O::N;};} struct W<T:'static>(T); enum O<T>{N,Y(T)}", 1 },
+        .{ "fn f<T>(){let g=|x|{let y:O<W<T>>=x;};} struct W<T:'static>(T); enum O<T>{N,Y(T)}", 0 },
+        .{ "fn f<'a>(){let g=|x:O<W<&'a u8>>|{};} struct W<T:'static>(T); enum O<T>{N,Y(T)}", 1 },
+        .{ "fn f<T>(){let g:fn(O<W<T>>);} struct W<T:'static>(T); enum O<T>{N,Y(T)}", 1 },
+        .{ "fn f<T>(x:T){let _=Q::<T,T>{x,y:O::N};} struct Q<T,U>{x:T,y:O<U>} enum O<T>{N,Y(T)}", 0 },
+        .{ "fn f<T>(x:T){let _=Q{x,y:O::N::<u8>};} struct Q<T,U>{x:T,y:O<U>} enum O<T>{N,Y(T)}", 0 },
+        .{ "fn f<T>(x:T){let _=Q::<T,u8>{x:x,y:O::N};} struct Q<T,U>{x:T,y:O<U>} enum O<T>{N,Y(T)}", 0 },
+    });
+}
+
 test "rust.flow an object owes the bounds of the items that it lists" {
     try sources(false, [_]struct { []const u8, u16 }{
         .{ "fn f(p:&mut dyn Pa<U=Bx<dyn Un>>)->u8 {p.go()} trait Un:'static{} struct Bx<T:?S>(*const T); impl Un for Bx<dyn Un>{} trait Pa{type U:Un; fn go(&mut self)->u8;}", 0 },
