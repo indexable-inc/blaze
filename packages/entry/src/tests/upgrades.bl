@@ -8,7 +8,6 @@
 //! - Linear group-commit file transactions (`Dir::txn`)
 
 use std::{
-    net::{IpAddr, Ipv4Addr, SocketAddr},
     num::NonZeroU32,
     sync::{
         Arc,
@@ -25,7 +24,7 @@ use blaze_runtime::{
     mem::{Bytes, TASK_FRAME},
     sync::{Lock, RwLock, read_lock, write_lock},
 };
-use crate::net::{Addr, HostPort, NetKind};
+use blaze_net::{Addr, HostPort};
 use blaze_file_system::{Content, Unsynced};
 
 #[test]
@@ -94,78 +93,6 @@ fn cx_scratch_allocates_in_local_frame_and_inherits_cancellation() {
     });
     assert!(outcome.is_ok());
     assert!(!ran, "scratch closure must not run when cx is already cancelled");
-}
-
-#[test]
-fn resolver_uses_effect_resolve_and_simhost_override_and_lookup_into() {
-    let io = world(4, Plant::None);
-    let cx = root(&io);
-    let net = crate::net::Net::need(&io).expect("sim has net");
-    let resolver = net.resolver();
-
-    let ip1 = IpAddr::V4(Ipv4Addr::new(10, 0, 0, 1));
-    let ip2 = IpAddr::V4(Ipv4Addr::new(10, 0, 0, 2));
-    let ip_override = IpAddr::V4(Ipv4Addr::new(192, 168, 1, 9));
-
-    // Register multiple addresses on the simulated driver (`Effect::Resolve`).
-    io.with_sim(|sim| {
-        sim.name("multi.example", &[ip1, ip2]);
-    });
-
-    let hp = HostPort::new("multi.example", 443).expect("valid host:port");
-    let alloc = blaze_own::Alloc::of(cx.frame());
-    let mut out = blaze_own::LinearGuard::new(blaze_own::cap::Vec::new(), move |v| blaze_own::DropWith::drop_with(v, alloc));
-    let n = with alloc = alloc { resolver.lookup_into(&cx, &hp, &mut out) }.expect("resolves via Effect::Resolve");
-    assert_eq!(n, 2);
-    assert_eq!(out.as_slice(), &[SocketAddr::new(ip1, 443), SocketAddr::new(ip2, 443)]);
-    assert_eq!(resolver.lookup(&cx, &hp).expect("first addr"), SocketAddr::new(ip1, 443));
-
-    // Unknown name returns NoSuchName.
-    let missing = HostPort::new("missing.example", 80).expect("valid host:port");
-    let err = resolver.lookup(&cx, &missing).expect_err("unknown host");
-    assert_eq!(err.kind, NetKind::NoSuchName);
-
-    // SimHost::names overrides Effect::Resolve when configured.
-    io.script(|host| {
-        host.names.push(("override.example".to_owned(), ip_override));
-    });
-    let ov = HostPort::new("override.example", 8080).expect("valid host:port");
-    assert_eq!(resolver.lookup(&cx, &ov).expect("simhost override"), SocketAddr::new(ip_override, 8080));
-}
-
-#[test]
-fn conn_send_vectored_and_zero_alloc_pending_round_trip() {
-    let io = world(5, Plant::None);
-    let cx = root(&io);
-    let net = crate::net::Net::need(&io).expect("sim has net");
-    let addr = Addr::Tcp(HostPort::new("127.0.0.1", 9091).expect("valid host:port"));
-
-    let mut listener = match net.listen(&cx, &addr) {
-        Ok(l) => l,
-        Err(e) => panic!("listen: {e}"),
-    };
-    let client = match net.connect(&cx, &addr) {
-        Ok(c) => c,
-        Err(e) => panic!("connect: {e}"),
-    };
-    let server = match listener.accept(&cx) {
-        Ok(conn) => conn,
-        Err(e) => panic!("accept: {e}"),
-    };
-
-    // Send multiple slices via `send_vectored` (skips empty slices cleanly).
-    let sent = client.send_vectored(&cx, &[b"blaze-", b"", b"vectored-", b"io"]);
-    let mut recv = [0u8; 32];
-    let pending = server.read_into(&mut recv);
-    let n = pending.wait(&cx);
-
-    let _ = client.finish(&cx);
-    let _ = server.finish(&cx);
-    let _ = listener.close(&cx);
-
-    sent.expect("send_vectored succeeds");
-    let n = n.expect("read_into succeeds");
-    assert_eq!(&recv[..n], b"blaze-vectored-io");
 }
 
 #[test]
@@ -258,11 +185,11 @@ fn rwlock_respects_deadlines_and_locks_wake_promptly_on_cancellation() {
 
 #[test]
 fn net_connect_with_and_open_native_quiet_limits() {
-    use crate::net::{Ask, Linger, Tcp, TcpOptions};
+    use blaze_net::{Ask, Linger, Tcp, TcpOptions};
 
     let io = world(10, Plant::None);
     let cx = root(&io);
-    let net = crate::net::Net::need(&io).expect("net");
+    let net = blaze_net::Net::need(&io).expect("net");
     let addr = Addr::Tcp(HostPort::new("127.0.0.1", 9092).expect("valid host:port"));
     let opts = Tcp::new(TcpOptions { linger: Ask::WhereAvailable(Linger::Reset), ..TcpOptions::DEFAULT });
 
@@ -361,7 +288,7 @@ fn pending_wait_set_multiplexes_n_ops_and_conn_recv_skips_zero_fill() {
     }
 
     // 2. Verify `Conn::recv` (zero-memset path) round-trips with exact byte budget refund.
-    let net = crate::net::Net::need(&io).expect("net").limit(64);
+    let net = blaze_net::Net::need(&io).expect("net").limit(64);
     let addr = Addr::Tcp(HostPort::new("127.0.0.1", 9093).expect("addr"));
     let mut listener = match net.listen(&cx, &addr) {
         Ok(l) => l,

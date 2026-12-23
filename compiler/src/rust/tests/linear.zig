@@ -26,6 +26,8 @@ const header = mono.reduced[0..std.mem.indexOf(u8, mono.reduced, "pub const fn i
 ;
 const entry = "#[unsafe(no_mangle)] pub extern \"C\" fn main()->i32 ";
 
+const either = "enum B { P(Token, bool), Q(Token, bool) } ";
+
 /// Null accepts every instance. A name is the one fault or error reported.
 const Case = struct { ?[]const u8, []const u8, []const u8 };
 const cases = [_]Case{
@@ -58,6 +60,12 @@ const cases = [_]Case{
     .{ null, "fn maybe(o: Option<Token>)->i32 { if let Some(t) = o { end(t) } else { 0 } }", "maybe(Some(open()))" },
     .{ null, "", "let _n: Option<Token> = None; 0" },
     .{ null, "", "let mut o: Option<Token> = None; o = Some(open()); match o { Some(t) => end(t), None => 0 }" },
+    // So does each side of a `|`, also when a part next to the value has a test of its own.
+    .{ null, either ++ "fn f(b: B)->i32 { match b { B::P(t, true) | B::Q(t, _) => end(t), B::P(t, _) => 9 + end(t) } }", "f(B::P(open(), false)) + f(B::P(open(), true)) + f(B::Q(open(), false))" },
+    .{ "linear_drop", either ++ "fn f(b: B)->i32 { if let B::P(t, true) | B::Q(t, _) = b { end(t) } else { 0 } }", "f(B::Q(open(), false))" },
+    .{ null, either ++ "fn f(b: B, c: bool)->i32 { match (b, c) { (B::P(t, true) | B::Q(t, _), true) => end(t), (B::P(t, _) | B::Q(t, _), _) => end(t) } }", "f(B::P(open(), true), false)" },
+    .{ null, either ++ "fn f(x: (B, B))->i32 { match x { (B::P(a, _) | B::Q(a, _), B::P(b, _) | B::Q(b, _)) => end(a) + end(b) } }", "f((B::P(open(), true), B::Q(open(), true)))" },
+    .{ "linear_drop", either ++ "fn f(b: B)->i32 { match b { B::P(t, true) | B::Q(t, _) => end(t), B::P(_, _) => 0 } }", "f(B::P(open(), false))" },
     // Errors are matched by variant, passed up, or refused.
     .{ null, "", "match fails(true) { Ok(_) => 1, Err(E::Lost) => 0, Err(E::Busy(n)) => n }" },
     .{ null, "", "match fails(true) { Ok(_) => 1, Err(E::Lost | E::Busy(_)) => 0 }" },
@@ -128,7 +136,7 @@ const teardowns = [_]Case{
     // A hidden binding is no second choice.
     .{ null, "fn f(h: &Heap) { let h = h; let _s = Slot(1); }", "f(&Heap(0)); 0" },
     .{ null, "", "let mut g = Heap(0); let mut g = Heap(0); let _b = Buf(1); 0" },
-    .{ "linear_context", "fn f(g: &Heap, h: &Heap) { let g = h; let _s = Slot(1); }", "0" },
+    .{ "linear_context", "fn f(g: &Heap, h: &Heap, k: &Heap) { let g = h; let _s = Slot(1); }", "0" },
     .{ null, "fn f(g: &mut Heap, h: &mut Heap) { let b = Buf(1); free(b, g); }", "0" },
     // The context is used where the value ends, and only if it is still owed.
     .{ "moved", "fn eat(_h: Heap) {}", "let mut h = Heap(0); let _b = Buf(1); eat(h); 0" },
@@ -343,6 +351,31 @@ test "rust.ext_effects glue cannot settle an ambiguous context" {
     }, false);
 }
 
+test "rust.ext_effects nothing is owed where a call cannot panic" {
+    const setup = contexts ++
+        \\#[blaze::nopanic] fn calm() {}
+        \\fn loud() {}
+        \\trait Says { #[blaze::nopanic] fn say(&self); } impl Says for i32 { fn say(&self) {} }
+        \\
+    ;
+    const two = "let mut g=Heap(0); let mut h=Heap(0); let v=Buf(1); ";
+    const guard = "struct Latch(i32); impl D for Latch { fn drop(&mut self) {} } #[blaze::nopanic] fn unlock(_l: Latch) -> Buf { Buf(1) } ";
+    try run(&.{
+        .{ null, setup, two ++ "calm(); v.end(&mut h); 0" },
+        .{ "linear_context", setup, two ++ "calm(); loud(); v.end(&mut h); 0" },
+        .{ "linear_context", setup, two ++ "5i32.say(); v.end(&mut h); 0" },
+        // The end of the scope is still an end.
+        .{ "linear_context", setup, two ++ "calm(); 0" },
+        // The same for what a new value or a `let` took, also with a part that ends itself.
+        .{ null, setup ++ guard, "let mut g=Heap(0); let mut h=Heap(0); let p=(Latch(1), Buf(1)); let (l, v)=p; v.end(&mut h); 0" },
+        .{ null, setup ++ guard, "struct Both { l: Latch, v: Buf } let mut g=Heap(0); let mut h=Heap(0); let p=Both { l: Latch(1), v: Buf(1) }; let Both { l, v }=p; v.end(&mut h); 0" },
+        .{ "linear_context", setup ++ guard, "let mut g=Heap(0); let mut h=Heap(0); let p=(Latch(1), Buf(1)); loud(); let (l, v)=p; v.end(&mut h); 0" },
+        // What a call took is not ended after it, also where the call is the tail of a block.
+        .{ null, setup ++ guard, "let mut g=Heap(0); let mut h=Heap(0); let l=Latch(1); let v=if true { unlock(l) } else { Buf(2) }; v.end(&mut h); 0" },
+        .{ "linear_context", setup ++ guard, "let mut g=Heap(0); let mut h=Heap(0); let l=Latch(1); let v=if true { let _l=l; Buf(1) } else { Buf(2) }; v.end(&mut h); 0" },
+    }, false);
+}
+
 test "rust.ext_effects a borrowed rollback handle leaves one by-value unwind context" {
     const setup = contexts ++
         \\impl Duplicable for Heap {}
@@ -351,7 +384,11 @@ test "rust.ext_effects a borrowed rollback handle leaves one by-value unwind con
     ;
     try run(&.{
         .{ null, setup, "let rollback = &Heap(0); let alloc = *rollback; let t = open(); call(); t.end(alloc); 0" },
-        .{ "linear_context", setup, "let rollback = Heap(0); let alloc = rollback; let t = open(); call(); t.end(alloc); 0" },
+        // Two names for one value leave nothing to choose, unless one of them can change.
+        .{ null, setup, "let rollback = Heap(0); let alloc = rollback; let t = open(); call(); t.end(alloc); 0" },
+        .{ null, setup, "let first = Heap(0); let scratch = Heap(1); { let first = scratch; let t = open(); call(); t.end(first); } 0" },
+        .{ "linear_context", setup, "let mut rollback = Heap(0); let alloc = rollback; rollback = Heap(1); let t = open(); call(); t.end(alloc); 0" },
+        .{ "linear_context", setup, "let first = Heap(0); let scratch = Heap(1); let alloc = scratch; let t = open(); call(); t.end(alloc); 0" },
     }, false);
-    try audit.expect(.{ .drop_with = 1 });
+    try audit.expect(.{ .drop_with = 3 });
 }

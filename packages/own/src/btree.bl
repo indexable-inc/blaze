@@ -87,20 +87,11 @@ const WHAT: &str = "BTreeMap";
 struct Node<K, V>(NonNull<Leaf<K, V>>);
 
 // Copy the handle, never the entries. Deriving these impls would require K and V to be Copy.
-macro_rules! copy_tree_handle {
-    ($handle:ty) => {
-        impl<K, V> Clone for $handle {
-            #[inline]
-            fn clone(&self) -> Self {
-                *self
-            }
-        }
-
-        impl<K, V> Copy for $handle {}
-    };
+impl<K, V> Copy for Node<K, V> {}
+impl<K, V> Clone for Node<K, V> {
+    #[inline]
+    fn clone(&self) -> Self { *self }
 }
-
-copy_tree_handle!(Node<K, V>);
 
 impl<K, V> PartialEq for Node<K, V> {
     #[inline]
@@ -736,7 +727,11 @@ struct NodeRef<'a, K, V> {
     _borrow: PhantomData<&'a (K, V)>,
 }
 
-copy_tree_handle!(NodeRef<'_, K, V>);
+impl<K, V> Copy for NodeRef<'_, K, V> {}
+impl<K, V> Clone for NodeRef<'_, K, V> {
+    #[inline]
+    fn clone(&self) -> Self { *self }
+}
 
 impl<'a, K, V> NodeRef<'a, K, V> {
     #[inline]
@@ -986,7 +981,11 @@ struct At<K, V> {
     idx: usize,
 }
 
-copy_tree_handle!(At<K, V>);
+impl<K, V> Copy for At<K, V> {}
+impl<K, V> Clone for At<K, V> {
+    #[inline]
+    fn clone(&self) -> Self { *self }
+}
 
 /// A place between two entries in order: edge `idx` of a leaf. Each place has exactly one gap,
 /// so two gaps are the same place exactly when they are equal.
@@ -995,7 +994,11 @@ struct Gap<K, V> {
     idx: usize,
 }
 
-copy_tree_handle!(Gap<K, V>);
+impl<K, V> Copy for Gap<K, V> {}
+impl<K, V> Clone for Gap<K, V> {
+    #[inline]
+    fn clone(&self) -> Self { *self }
+}
 
 impl<K, V> PartialEq for Gap<K, V> {
     fn eq(&self, other: &Self) -> bool {
@@ -1052,7 +1055,11 @@ struct SpanRef<'a, K, V> {
     _borrow: PhantomData<&'a (K, V)>,
 }
 
-copy_tree_handle!(SpanRef<'_, K, V>);
+impl<K, V> Copy for SpanRef<'_, K, V> {}
+impl<K, V> Clone for SpanRef<'_, K, V> {
+    #[inline]
+    fn clone(&self) -> Self { *self }
+}
 
 impl<'a, K, V> SpanRef<'a, K, V> {
     fn new(front: Gap<K, V>, back: Gap<K, V>) -> Self {
@@ -2351,44 +2358,28 @@ impl<K, V> Clone for Iter<'_, K, V> {
     }
 }
 
-macro_rules! btree_entries {
-    ($iter:ident<$lt:lifetime>, $value:ty) => {
-        impl<$lt, K: $lt, V: $lt> Iterator for $iter<$lt, K, V> {
-            type Item = (&$lt K, $value);
+impl<'a, K, V> Iterator for Iter<'a, K, V> {
+    type Item = (&'a K, &'a V);
 
-            fn next(&mut self) -> Option<(&$lt K, $value)> {
-                if self.left == 0 {
-                    return None;
-                }
-                self.left -= 1;
-                self.span.as_mut()?.next()
-            }
+    fn next(&mut self) -> Option<Self::Item> {
+        self.left = self.left.checked_sub(1)?;
+        self.span.as_mut()?.next()
+    }
 
-            fn size_hint(&self) -> (usize, Option<usize>) {
-                (self.left, Some(self.left))
-            }
-        }
-
-        impl<$lt, K: $lt, V: $lt> DoubleEndedIterator for $iter<$lt, K, V> {
-            fn next_back(&mut self) -> Option<(&$lt K, $value)> {
-                if self.left == 0 {
-                    return None;
-                }
-                self.left -= 1;
-                self.span.as_mut()?.next_back()
-            }
-        }
-
-        impl<$lt, K: $lt, V: $lt> ExactSizeIterator for $iter<$lt, K, V> {}
-
-        // SAFETY: `size_hint` is `left`, the entries left, which each `next` and `next_back` lowers by one.
-        unsafe impl<K, V> core::iter::TrustedLen for $iter<'_, K, V> {}
-
-        impl<$lt, K: $lt, V: $lt> FusedIterator for $iter<$lt, K, V> {}
-    };
+    fn size_hint(&self) -> (usize, Option<usize>) { (self.left, Some(self.left)) }
 }
 
-btree_entries!(Iter<'a>, &'a V);
+impl<K, V> DoubleEndedIterator for Iter<'_, K, V> {
+    fn next_back(&mut self) -> Option<Self::Item> {
+        self.left = self.left.checked_sub(1)?;
+        self.span.as_mut()?.next_back()
+    }
+}
+
+impl<K, V> ExactSizeIterator for Iter<'_, K, V> {}
+impl<K, V> FusedIterator for Iter<'_, K, V> {}
+// SAFETY: each end decrements the exact remaining entry count once per item.
+unsafe impl<K, V> core::iter::TrustedLen for Iter<'_, K, V> {}
 
 /// The entries in order, values borrowed mutably; from either end.
 pub struct IterMut<'a, K, V> {
@@ -2401,7 +2392,28 @@ unsafe impl<K: Sync, V: Send> Send for IterMut<'_, K, V> {}
 // SAFETY: `&IterMut` gives nothing.
 unsafe impl<K: Sync, V: Sync> Sync for IterMut<'_, K, V> {}
 
-btree_entries!(IterMut<'a>, &'a mut V);
+impl<'a, K, V> Iterator for IterMut<'a, K, V> {
+    type Item = (&'a K, &'a mut V);
+
+    fn next(&mut self) -> Option<Self::Item> {
+        self.left = self.left.checked_sub(1)?;
+        self.span.as_mut()?.next()
+    }
+
+    fn size_hint(&self) -> (usize, Option<usize>) { (self.left, Some(self.left)) }
+}
+
+impl<K, V> DoubleEndedIterator for IterMut<'_, K, V> {
+    fn next_back(&mut self) -> Option<Self::Item> {
+        self.left = self.left.checked_sub(1)?;
+        self.span.as_mut()?.next_back()
+    }
+}
+
+impl<K, V> ExactSizeIterator for IterMut<'_, K, V> {}
+impl<K, V> FusedIterator for IterMut<'_, K, V> {}
+// SAFETY: each end decrements the exact remaining entry count once per item.
+unsafe impl<K, V> core::iter::TrustedLen for IterMut<'_, K, V> {}
 
 /// The keys in order.
 pub struct Keys<'a, K, V> {
@@ -2414,36 +2426,21 @@ impl<K, V> Clone for Keys<'_, K, V> {
     }
 }
 
-macro_rules! btree_projection {
-    ($iter:ident<$lt:lifetime>, $item:ty, $project:expr) => {
-        impl<$lt, K: $lt, V: $lt> Iterator for $iter<$lt, K, V> {
-            type Item = $item;
+impl<'a, K, V> Iterator for Keys<'a, K, V> {
+    type Item = &'a K;
 
-            fn next(&mut self) -> Option<$item> {
-                self.inner.next().map($project)
-            }
-
-            fn size_hint(&self) -> (usize, Option<usize>) {
-                self.inner.size_hint()
-            }
-        }
-
-        impl<$lt, K: $lt, V: $lt> DoubleEndedIterator for $iter<$lt, K, V> {
-            fn next_back(&mut self) -> Option<$item> {
-                self.inner.next_back().map($project)
-            }
-        }
-
-        impl<$lt, K: $lt, V: $lt> ExactSizeIterator for $iter<$lt, K, V> {}
-
-        // SAFETY: each inner entry yields one item, preserving the exact size hint.
-        unsafe impl<K, V> core::iter::TrustedLen for $iter<'_, K, V> {}
-
-        impl<$lt, K: $lt, V: $lt> FusedIterator for $iter<$lt, K, V> {}
-    };
+    fn next(&mut self) -> Option<Self::Item> { self.inner.next().map(|(k, _)| k) }
+    fn size_hint(&self) -> (usize, Option<usize>) { self.inner.size_hint() }
 }
 
-btree_projection!(Keys<'a>, &'a K, |(k, _)| k);
+impl<K, V> DoubleEndedIterator for Keys<'_, K, V> {
+    fn next_back(&mut self) -> Option<Self::Item> { self.inner.next_back().map(|(k, _)| k) }
+}
+
+impl<K, V> ExactSizeIterator for Keys<'_, K, V> {}
+impl<K, V> FusedIterator for Keys<'_, K, V> {}
+// SAFETY: the projection yields one item for every inner entry.
+unsafe impl<K, V> core::iter::TrustedLen for Keys<'_, K, V> {}
 
 /// The values in their keys' order.
 pub struct Values<'a, K, V> {
@@ -2456,14 +2453,42 @@ impl<K, V> Clone for Values<'_, K, V> {
     }
 }
 
-btree_projection!(Values<'a>, &'a V, |(_, v)| v);
+impl<'a, K, V> Iterator for Values<'a, K, V> {
+    type Item = &'a V;
+
+    fn next(&mut self) -> Option<Self::Item> { self.inner.next().map(|(_, v)| v) }
+    fn size_hint(&self) -> (usize, Option<usize>) { self.inner.size_hint() }
+}
+
+impl<K, V> DoubleEndedIterator for Values<'_, K, V> {
+    fn next_back(&mut self) -> Option<Self::Item> { self.inner.next_back().map(|(_, v)| v) }
+}
+
+impl<K, V> ExactSizeIterator for Values<'_, K, V> {}
+impl<K, V> FusedIterator for Values<'_, K, V> {}
+// SAFETY: the projection yields one item for every inner entry.
+unsafe impl<K, V> core::iter::TrustedLen for Values<'_, K, V> {}
 
 /// The values in their keys' order, borrowed mutably.
 pub struct ValuesMut<'a, K, V> {
     inner: IterMut<'a, K, V>,
 }
 
-btree_projection!(ValuesMut<'a>, &'a mut V, |(_, v)| v);
+impl<'a, K, V> Iterator for ValuesMut<'a, K, V> {
+    type Item = &'a mut V;
+
+    fn next(&mut self) -> Option<Self::Item> { self.inner.next().map(|(_, v)| v) }
+    fn size_hint(&self) -> (usize, Option<usize>) { self.inner.size_hint() }
+}
+
+impl<K, V> DoubleEndedIterator for ValuesMut<'_, K, V> {
+    fn next_back(&mut self) -> Option<Self::Item> { self.inner.next_back().map(|(_, v)| v) }
+}
+
+impl<K, V> ExactSizeIterator for ValuesMut<'_, K, V> {}
+impl<K, V> FusedIterator for ValuesMut<'_, K, V> {}
+// SAFETY: the projection yields one item for every inner entry.
+unsafe impl<K, V> core::iter::TrustedLen for ValuesMut<'_, K, V> {}
 
 /// The entries of a range of keys, in order; from either end.
 pub struct Range<'a, K, V> {
@@ -2481,27 +2506,17 @@ impl<K, V> Clone for Range<'_, K, V> {
     }
 }
 
-macro_rules! btree_range {
-    ($iter:ident<$lt:lifetime>, $value:ty) => {
-        impl<$lt, K: $lt, V: $lt> Iterator for $iter<$lt, K, V> {
-            type Item = (&$lt K, $value);
+impl<'a, K, V> Iterator for Range<'a, K, V> {
+    type Item = (&'a K, &'a V);
 
-            fn next(&mut self) -> Option<(&$lt K, $value)> {
-                self.span.as_mut()?.next()
-            }
-        }
-
-        impl<$lt, K: $lt, V: $lt> DoubleEndedIterator for $iter<$lt, K, V> {
-            fn next_back(&mut self) -> Option<(&$lt K, $value)> {
-                self.span.as_mut()?.next_back()
-            }
-        }
-
-        impl<$lt, K: $lt, V: $lt> FusedIterator for $iter<$lt, K, V> {}
-    };
+    fn next(&mut self) -> Option<Self::Item> { self.span.as_mut()?.next() }
 }
 
-btree_range!(Range<'a>, &'a V);
+impl<K, V> DoubleEndedIterator for Range<'_, K, V> {
+    fn next_back(&mut self) -> Option<Self::Item> { self.span.as_mut()?.next_back() }
+}
+
+impl<K, V> FusedIterator for Range<'_, K, V> {}
 
 /// The entries of a range of keys, values borrowed mutably.
 pub struct RangeMut<'a, K, V> {
@@ -2513,7 +2528,17 @@ unsafe impl<K: Sync, V: Send> Send for RangeMut<'_, K, V> {}
 // SAFETY: `&RangeMut` gives nothing.
 unsafe impl<K: Sync, V: Sync> Sync for RangeMut<'_, K, V> {}
 
-btree_range!(RangeMut<'a>, &'a mut V);
+impl<'a, K, V> Iterator for RangeMut<'a, K, V> {
+    type Item = (&'a K, &'a mut V);
+
+    fn next(&mut self) -> Option<Self::Item> { self.span.as_mut()?.next() }
+}
+
+impl<K, V> DoubleEndedIterator for RangeMut<'_, K, V> {
+    fn next_back(&mut self) -> Option<Self::Item> { self.span.as_mut()?.next_back() }
+}
+
+impl<K, V> FusedIterator for RangeMut<'_, K, V> {}
 
 /// The entries in order, owned; from either end. Each node is freed as both ends have left it.
 pub struct IntoIter<K, V, A: Allocator> {

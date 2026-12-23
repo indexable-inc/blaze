@@ -1,8 +1,7 @@
 //! Shared repository script support.
 //!
 //! - [`input`]: typed JSON input.
-//! - [`json`]: JSON read and written by blaze-json over blaze-data's value, and the [`json!`]
-//!   macro.
+//! - [`json`]: JSON read and written by blaze-json over blaze-data's value.
 //! - [`pyjson`]: JSON written as Python's `json.dumps` writes it, so a generated file comes out
 //!   byte for byte as the Python script wrote it.
 //! - [`run`], [`git`], [`run_shown`], [`run_within`]: a program run, its output captured or

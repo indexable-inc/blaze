@@ -6,7 +6,7 @@
 use std::path::{Path, PathBuf};
 
 /// The names that reach the system, each matched where it starts a path (not inside a longer
-/// name: `blaze_entry::net` is not `std::net`).
+/// name: `blaze_net` is not `std::net`).
 ///
 /// What this cannot see: a reach through a name imported under another (`use std::io as x`
 /// and `x::stdout()`), through a macro that builds the path, through another crate's function
@@ -55,7 +55,7 @@ fn allowed(file: &str, reach: &str) -> bool {
             // The run spec a parent hands over before there is a world: one variable, one descriptor.
             "entry/launch.bl" => reach == "std::env::" || reach == "std::fs::",
             // A layout check at compile time (`SOCKET_PATH_MOST`), no call.
-            "entry/net/local.bl" => reach == "blaze_sys::",
+            "net/local.bl" => reach == "blaze_sys::",
             "process/linked/run.bl" => reach == "blaze_sys::",
             // `sandbox/sim.bl` is the simulated side: it is not listed, so it may name none.
             "sandbox/lib.bl" | "sandbox/inode_record.bl" | "sandbox/landlock.bl" | "sandbox/native.bl"
@@ -106,7 +106,7 @@ fn sources(dir: &Path, into: &mut Vec<PathBuf>) {
 /// Packages without a capability of their own that still run beside one.
 const ALSO: [&str; 2] = ["parallel", "sandbox"];
 
-/// The walk finds the packages itself: one that makes a capability from a world (`need(io: &Io)`)
+/// The walk finds the packages itself: one that names a capability it may be `Missing`
 /// is held to the rule from its first day, wherever it is.
 #[test]
 fn no_file_but_the_backends_names_a_reach() {
@@ -131,7 +131,7 @@ fn no_file_but_the_backends_names_a_reach() {
                 continue;
             }
             let text = std::fs::read_to_string(path).expect("a source file is UTF-8");
-            offers |= text.contains("fn need(io: &Io)");
+            offers |= text.contains("capability: \"");
             texts.push((file, text));
         }
         if offers {
@@ -139,7 +139,7 @@ fn no_file_but_the_backends_names_a_reach() {
             checked.push(name);
         }
     }
-    for expected in ["clock", "entry", "file-system", "parallel", "process", "runtime", "sandbox"] {
+    for expected in ["clock", "entry", "file-system", "net", "parallel", "process", "runtime", "sandbox"] {
         assert!(checked.iter().any(|it| it == expected), "the walk did not find {expected}: {checked:?}");
     }
     assert!(found.is_empty(), "reaches outside the driver's backends: {found:?}");
@@ -152,7 +152,7 @@ fn a_bypass_put_back_is_found() {
     let planted = "fn f() {\n    let _ = std::io::stdout().write_all(b\"x\");\n}\n";
     assert_eq!(bypasses("output/out.bl", planted), vec![("output/out.bl".to_owned(), 2, "std::io::stdout")]);
     assert_eq!(bypasses("runtime/rt.bl", planted), vec![], "the runtime is a backend");
-    assert_eq!(bypasses("runtime/io.bl", "use blaze_entry::net::Net; // std::fs::read\n"), vec![]);
+    assert_eq!(bypasses("runtime/io.bl", "use blaze_net::Net; // std::fs::read\n"), vec![]);
     assert_eq!(bypasses("entry/guest.bl", "let seed = std::random::random(..);\n"), vec![("entry/guest.bl".to_owned(), 1, "std::random")]);
     // The sandbox's native side may name blaze-sys and nothing else; its simulated side may not.
     let sys = "let t = blaze_sys::macos::timebase();\n";

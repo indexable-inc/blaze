@@ -1,0 +1,22 @@
+//! A test's file or directory on the real disk, gone when the test ends.
+
+use std::{fs, io, path::PathBuf, thread};
+
+/// Removes what is at its path when it is dropped, also when the test fails. A path with nothing
+/// there is fine: a test may have removed or moved it itself.
+pub(crate) struct Removed(pub(crate) PathBuf);
+
+impl Drop for Removed {
+    fn drop(&mut self) {
+        let gone = match fs::symlink_metadata(&self.0) {
+            Ok(at) if at.is_dir() => fs::remove_dir_all(&self.0),
+            Ok(_) => fs::remove_file(&self.0),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
+            Err(error) => Err(error),
+        };
+        // A second panic would end the process and hide the first.
+        if !thread::panicking() {
+            gone.expect("a test's own path is removed");
+        }
+    }
+}

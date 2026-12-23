@@ -1,0 +1,25 @@
+use blaze_core::Effect;
+use blaze_runtime::Io;
+
+#[test]
+fn cancelled_close_submits_one_cleanup_per_socket() {
+    use crate::{Addr, DgramOptions, HostPort};
+    let io = Io::sim(7);
+    let cx = io.cx(core::time::Duration::from_secs(10), blaze_runtime::mem::TASK_FRAME).expect("root");
+    let net = crate::Net::need(&io).expect("net");
+    let hp = HostPort::parse("127.0.0.1:7100").expect("address");
+    let udp = net.bind_datagrams(&cx, &hp, &DgramOptions::default()).expect("udp");
+    let addr = Addr::Tcp(hp);
+    let mut listener = net.listen(&cx, &addr).expect("listen");
+    let client = net.connect(&cx, &addr).expect("connect");
+    let server = listener.accept(&cx).expect("accept");
+    listener.close(&cx).expect("unlisten");
+    server.finish(&cx).expect("finish server");
+    let source = blaze_runtime::cx::CancelSource::new();
+    let cx = cx.with_cancel_token(&source.token());
+    source.cancel();
+    io.record();
+    assert!(udp.close(&cx).is_err());
+    assert!(client.finish(&cx).is_err());
+    assert!(matches!(io.asked().as_slice(), [Effect::Unbind { .. }, Effect::Hangup { .. }]));
+}

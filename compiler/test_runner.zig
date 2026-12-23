@@ -1,9 +1,8 @@
 //! Dispatch tests to parallel workers. Report in declaration order.
 //! Replace crashed workers. Tests must be independent. Bound variable work with fuel.
 //!
-//! Each `--filter=TEXT` must match a named test, and only the named tests that one of them matches
-//! run. So a program with every test can run a few. Zig always compiles unnamed test blocks and they
-//! always run, so a misspelled filter would otherwise pass with those alone.
+//! With `--filter=TEXT` only the named tests with a filter's text in their name run, also when the
+//! program was compiled with all of them. Each filter must match one, so a misspelled one fails.
 //!
 //! Without a filter every test runs but those of `hardware`.
 //!
@@ -34,13 +33,17 @@ pub fn main(init: std.process.Init) !u8 {
         const filter = std.mem.cutPrefix(u8, arg, "--filter=") orelse continue;
         try filters.append(init.arena.allocator(), filter);
         for (builtin.test_functions) |t| {
-            if (std.mem.find(u8, t.name, ".test.") != null and std.mem.find(u8, t.name, filter) != null) break;
+            if (matches(t.name, filter)) break;
         } else {
             unmatched = true;
             std.debug.print("no test has \"{s}\" in its name; a name is the file's path under src with dots, .test. and the title (src/all_tests.zig must import the file)\n", .{filter});
         }
     }
     return if (unmatched) 1 else supervise(init, filters.items);
+}
+
+fn matches(name: []const u8, filter: []const u8) bool {
+    return std.mem.find(u8, name, ".test.") != null and std.mem.find(u8, name, filter) != null;
 }
 
 var errors_logged: usize = 0;
@@ -161,12 +164,6 @@ fn setting(init: std.process.Init, name: []const u8, default: u32) !u32 {
     return value;
 }
 
-fn matches(name: []const u8, filters: []const []const u8) bool {
-    if (std.mem.find(u8, name, ".test.") == null) return true;
-    for (filters) |filter| if (std.mem.find(u8, name, filter) != null) return true;
-    return false;
-}
-
 fn supervise(init: std.process.Init, filters: []const []const u8) !u8 {
     const io = init.io;
     const arena = init.arena.allocator();
@@ -174,10 +171,12 @@ fn supervise(init: std.process.Init, filters: []const []const u8) !u8 {
     const jobs = @min(tests.len, try setting(init, "BLAZE_TEST_JOBS", @intCast(@min(12, std.Thread.getCpuCount() catch 1))));
     var chosen: std.ArrayList(u32) = try .initCapacity(arena, tests.len);
     for (tests, 0..) |t, i| {
-        const left_out = if (filters.len != 0) !matches(t.name, filters) else for (hardware) |prefix| {
-            if (std.mem.startsWith(u8, t.name, prefix)) break true;
-        } else false;
-        if (!left_out) chosen.appendAssumeCapacity(@intCast(i));
+        const wanted = if (filters.len != 0) for (filters) |filter| {
+            if (matches(t.name, filter)) break true;
+        } else false else for (hardware) |prefix| {
+            if (std.mem.startsWith(u8, t.name, prefix)) break false;
+        } else true;
+        if (wanted) chosen.appendAssumeCapacity(@intCast(i));
     }
     const order = chosen.items;
     const results = try arena.alloc(Outcome, tests.len);
