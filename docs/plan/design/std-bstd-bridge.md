@@ -89,12 +89,12 @@ gates noted where heavy optional stacks apply):
 | **Formats & data** | `serde_json`, `jsonptr` | `bstd::json`, `bstd::data`, `bstd::pointer` | `blaze-json`, `blaze-data` |
 | | `toml`, `toml_edit` | `bstd::toml` | `blaze-toml` |
 | | `ciborium`, `serde_cbor` | `bstd::cbor` | `blaze-cbor` |
-| | `serde_yaml` | `bstd::yaml` | `packages/bstd/src/yaml.rs` |
-| | `csv` | `bstd::csv` | `packages/bstd/src/csv.rs` |
+| | `serde_yaml` | `bstd::yaml` | `packages/yaml/src/lib.rs` |
+| | `csv` | `bstd::csv` | `packages/csv/src/lib.rs` |
 | | `quick-xml`, `roxmltree` | `bstd::xml` | `packages/bstd/src/xml.rs` |
-| | `dotenvy` | `bstd::dotenv` | `packages/bstd/src/dotenv.rs` |
+| | `dotenvy` | `bstd::dotenv` | `packages/dotenv/src/lib.rs` |
 | | `pulldown-cmark` | `bstd::markdown` | `packages/bstd/src/markdown` |
-| | `handlebars`, `tera`, `mustache` | `bstd::template` | `packages/bstd/src/template.rs` |
+| | `handlebars`, `tera`, `mustache` | `bstd::template` | `packages/template/src/lib.rs` |
 | | `rkyv`, `capnp` | `bstd::record` | `blaze-format` |
 | | `arrow-ipc` | `bstd::arrow`, `bstd::columns` | `blaze-arrow-ipc`, `blaze-columns` |
 | | structured LLM tables | `bstd::tab` | `blaze-tab` |
@@ -104,14 +104,14 @@ gates noted where heavy optional stacks apply):
 | | `lz4_flex`, `lz4` | `bstd::lz4` | `packages/bstd/src/lz4.rs` |
 | | `snap` | `bstd::snappy` | `packages/bstd/src/snappy.rs`, `blaze-leb128` |
 | | `tar` | `bstd::tar` | `blaze-tar` |
-| | `zip` | `bstd::zip` | `packages/bstd/src/zip.rs` |
+| | `zip` | `bstd::zip` | `packages/zip/src/lib.rs` |
 | **Encoding & identifiers** | `base64` | `bstd::base64` | `blaze-base64` |
 | | `hex` | `bstd::hex` | `blaze-hex` |
 | | `data-encoding` (Base32), `pem`, `totp-rs` | `bstd::otp`, `bstd::base32`, `bstd::pem` | `packages/bstd/src/otp.rs`, `blaze-sha1` |
 | | `uuid` | `bstd::uuid` | `packages/bstd/src/uuid.rs` |
 | | `semver` | `bstd::semver` | `blaze-semver` |
-| | `chrono`, `time` (civil / RFC 3339) | `bstd::time` | `packages/bstd/src/time.rs` |
-| | `cron` | `bstd::cron` | `packages/bstd/src/cron.rs` |
+| | `chrono`, `time` (civil / RFC 3339) | `bstd::time` | `packages/time/src/lib.rs` |
+| | `cron` | `bstd::cron` | `packages/cron/src/lib.rs` |
 | **Crypto & hashing** | `blake3` | `bstd::digest::{Blake3, blake3}` | `blaze-ids` |
 | | `sha2`, `hmac`, `subtle` | `bstd::digest::{Sha256, sha256, sha512, HmacSha256, ct_eq}` | `blaze-sha256`, `blaze-ed25519` |
 | | `sha3` | `bstd::digest::{Sha3_256, Sha3_512, Shake128, Shake256}` | `blaze-pqc` |
@@ -122,23 +122,23 @@ gates noted where heavy optional stacks apply):
 | | `jsonwebtoken` | `bstd::jwt` | `packages/bstd/src/jwt.rs` |
 | | `rand` (seeded PRNG) | `bstd::rng` | `blaze-rng` |
 | **Search & text** | `memchr` | `bstd::search` | `blaze-memchr` |
-| | `regex`, `aho-corasick` | `bstd::regex`, `bstd::automaton` | `packages/regex/src/lib.rs`, `packages/bstd/src/automaton.rs` |
+| | `regex`, `aho-corasick` | `bstd::regex`, `bstd::automaton` | `packages/regex/src/lib.rs`, `packages/automaton/src/lib.rs` |
 | | `glob`, `globset` | `bstd::glob` | `blaze-glob`, `packages/bstd/src/glob.rs` |
 | | `similar`, `diffy` | `bstd::diff` | `packages/bstd/src/diff` |
 | | `unicode-width`, `unicode-segmentation`, `unicode-ident` | `bstd::unicode` | `blaze-unicode` |
 | | `ammonia`, `html-escape` | `bstd::html` | `packages/bstd/src/html.rs` |
 | | `strip-ansi-escapes`, `owo-colors`, `textwrap`, `comfy-table`, `heck` | `bstd::ansi`, `bstd::table`, `bstd::strx` | `packages/bstd/src/ansi.rs`, `packages/bstd/src/table.rs`, `packages/bstd/src/strx.rs` |
-| **Protocols & web** | `url`, `percent-encoding`, `form_urlencoded`, `multer` | `bstd::url`, `bstd::query` | `blaze-url`, `packages/bstd/src/query.rs` |
+| **Protocols & web** | `url`, `percent-encoding`, `form_urlencoded`, `multer` | `bstd::url`, `bstd::query` | `blaze-url`, `packages/query/src/lib.rs` |
 | | `httparse`, `http` | `bstd::http::h1`, `bstd::requests` (feature `requests` / `net`) | `blaze-h1` |
 | | `h2` | `bstd::h2` | `blaze-h2` |
 | | `quinn-proto`, HTTP/3, WebTransport | `bstd::quic`, `bstd::http` (feature `net`) | `blaze-http` |
-| | `tungstenite` | `bstd::ws` | `packages/bstd/src/ws.rs`, `blaze-sha1` |
+| | `tungstenite` | `bstd::ws` | `packages/ws/src/lib.rs`, `blaze-sha1` |
 | | `cookie` | `bstd::cookie` | `packages/bstd/src/cookie.rs` |
-| | `matchit` | `bstd::router` | `packages/bstd/src/router.rs` |
-| | `eventsource-stream` | `bstd::sse` | `packages/bstd/src/sse.rs` |
-| | `hickory-proto` (DNS wire) | `bstd::dns` | `packages/bstd/src/dns.rs` |
-| | `ipnet`, `ipnetwork` | `bstd::cidr` | `packages/bstd/src/cidr.rs` |
-| | `governor`, `backoff` | `bstd::rate` | `packages/bstd/src/rate.rs` |
+| | `matchit` | `bstd::router` | `packages/router/src/lib.rs` |
+| | `eventsource-stream` | `bstd::sse` | `packages/sse/src/lib.rs` |
+| | `hickory-proto` (DNS wire) | `bstd::dns` | `packages/dns/src/lib.rs` |
+| | `ipnet`, `ipnetwork` | `bstd::cidr` | `packages/cidr/src/lib.rs` |
+| | `governor`, `backoff` | `bstd::rate` | `packages/rate/src/lib.rs` |
 | **Core data & parallelism** | `bitflags` | `bstd::bitflags`, `bstd::view` | `blaze-bitflags` |
 | | `bytemuck` | `bstd::pod` | `blaze-own` |
 | | `hashbrown`, `indexmap`, `ahash` | `bstd::map`, `bstd::set`, `bstd::hash` | `blaze-hash`, `blaze-own` |

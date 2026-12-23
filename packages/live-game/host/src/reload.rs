@@ -2,7 +2,7 @@ use blaze_live::{Live, Refresh};
 use state::{Input, World};
 
 pub struct Game {
-    code: Live<fn(&mut World, Input)>,
+    code: Live<fn(&mut World, &Input)>,
     generation: u64,
     error: Option<String>,
     paused: bool,
@@ -46,7 +46,7 @@ impl Game {
 
         // Publish only a complete frame. A panic may leave any column half updated.
         let mut next = *world;
-        let result: Result<(), _> = self.code.call((&mut next, input));
+        let result: Result<(), _> = self.code.call((&mut next, &input));
         if result.is_err() {
             self.paused = true;
             return false;

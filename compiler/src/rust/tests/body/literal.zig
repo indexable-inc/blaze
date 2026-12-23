@@ -74,7 +74,7 @@ test "rust.items literal requires a unique inherent constructor per kind" {
     inline for (.{
         .{ "impl P{#[blaze::literal] const fn a(_: &'static str)->Self{P}} impl P{#[blaze::literal] const fn b(_: &'static str)->Self{P}}", "duplicate #[blaze::literal] for type" },
         .{ "#[blaze::literal] const fn a(_: &'static str)->P{P}", "#[blaze::literal] " ++ method },
-        .{ "impl P{#[blaze::literal] unsafe fn a(_: &'static str)->Self{P}}", "#[blaze::literal] " ++ method },
+        .{ "impl P{#[blaze::literal] unsafe(ptr) fn a(_: &'static str)->Self{P}}", "#[blaze::literal] " ++ method },
         .{ "impl P{#[blaze::literal] fn a(_: f32)->Self{P}}", "#[blaze::literal] " ++ signature },
         .{ "impl P{#[blaze::literal] fn a(move x:[u8;2])->Self{P}}", "#[blaze::literal] " ++ signature },
         .{ "impl P{#[blaze::literal] fn a(_:u8)->Self{P} #[blaze::literal] fn b(_:i32)->Self{P}}", "duplicate #[blaze::literal] for type" },
@@ -241,7 +241,7 @@ test "rust.body literal promotes numbers and lists with their inferred length" {
         \\     #[blaze::literal] const fn number(n:i32)->Self { Score(n) }
         \\     #[blaze::literal] const fn size<const N:usize>(move xs:[u8;N])->Self { Score(N as i32) }
         \\ }
-        \\ fn f()->i32 { let n:Score=32; let a:Score=[1,2]; let b:Score=[4;3]; n.0 + a.0 + b.0 }
+        \\ fn f()->i32 { let n:Score=32; let a:Score=[1,2,3,4]; let b:Score=[4;1]; n.0 ^ a.0 ^ b.0 }
     , 37);
     const known = "struct Size; impl Size { #[blaze::literal] const fn count<const N:usize>(move xs:[u8;N])->Self {Size} }";
     try t.expectEqual(.not_const, try solve.checkIn(.blaze2027, "fn f(n:u8)->Size{[n]}" ++ defs ++ known));

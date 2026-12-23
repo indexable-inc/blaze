@@ -507,13 +507,8 @@ fn localStack(f: *ssa.Function) bool {
     var storage: [1024]u8 = undefined;
     var buffer = std.heap.FixedBufferAllocator.init(&storage);
     const a = buffer.allocator();
-    var slots = l1.DenseBitset.init(a, f.insts.len) catch return false;
-    const candidates = l1.DenseBitset.init(a, f.insts.len) catch return false;
-    for (f.insts.items(.op), 0..) |op, i| if (op == .stack_alloc) {
-        slots.set(i);
-    };
-    const scan = @import("store_forward.zig").EscapeScan{ .slots = slots, .candidate = candidates, .base = f.insts.items(.lhs), .canon = null, .f = f };
-    scan.scan(false);
+    const slots = l1.DenseBitset.init(a, f.insts.len) catch return false;
+    @import("store_forward.zig").EscapeScan.direct(f, slots);
     for (f.insts.items(.op), 0..) |op, i| if (op == .stack_alloc and !slots.get(i)) return false;
     return true;
 }

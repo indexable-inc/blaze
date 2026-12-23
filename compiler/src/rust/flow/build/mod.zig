@@ -577,7 +577,13 @@ const Builder = struct {
                 return s.project(root, .{ .index = index.local });
             },
             .lit, .binary, .assign, .assign_op, .assign_pat, .borrow, .cast, .call, .method, .if_, .let_, .match, .loop, .block, .const_block, .break_, .continue_, .return_, .become_, .yield_, .suspend_, .closure, .tuple, .array, .repeat, .struct_, .offset_of, .format, .asm_, .use_temp, .pin_mut, .task_context, .zero_sized, .err => return error.GapTemporaryPlace,
-            .inline_for, .member => return error.GapMemberLoop,
+            // A field of a type parameter, whichever it is: two of them can be the same one.
+            .member => |x| {
+                const base = try s.place(x.value);
+                if (s.ts.tag(try g.placeType(s.ts, s.locals.items, s.projections.items, base)) != .param) return error.GapMemberLoop;
+                return s.project(base, .{ .field = .{ .index = 0, .ty = s.t.expr_ty[i] } });
+            },
+            .inline_for => return error.GapMemberLoop,
         }
     }
 
@@ -800,7 +806,7 @@ const Builder = struct {
         }
         const i = @backingInt(e);
         const reads = switch (s.h.exprs[i]) {
-            .path, .local, .field, .index => true,
+            .path, .local, .field, .member, .index => true,
             .unary => |u| u.op == .deref,
             else => false,
         };
@@ -1276,7 +1282,7 @@ const Builder = struct {
                 s.start(exit);
                 _ = s.labels.pop();
             },
-            .member => return error.GapMemberLoop,
+            .member => try s.readInto(e, t, d, o),
             .err => return error.GapErrorExpression,
         }
     }

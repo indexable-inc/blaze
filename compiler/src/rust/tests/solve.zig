@@ -192,9 +192,11 @@ fn run(comptime what: enum { body, flow, coherence }, in: In, source: []const u8
             else => {},
         };
     } else return error.MissingItem;
-    const body = try rust.body.lower(a, home, owner, symbols);
+
     var answers: rust.types.solve.Cache = .{};
-    const out = try rust.body.checkCached(a, ts, &q, &body, &answers);
+    const checked = try rust.body.stored.run(a, ts, &q, owner, &answers);
+    const body = checked.h;
+    const out = checked.t;
     if (in.implied_by) |name| {
         try std.testing.expect(out.faults.len != 0);
         const source_def = out.faults[0].implied_by;
@@ -2819,13 +2821,14 @@ test "rust.names found names leave scoped names and pattern bindings alone" {
     table.row("fn f()->N{N} mod a{pub type N=u8;} mod b{pub const N:u8=7;}", null);
     table.row("fn f(_:Array<WIDTH>){} struct Array<const N:usize>; mod a{pub const WIDTH:usize=7;}", null);
     table.row("fn f()->u8{pick()} mod a{pub fn pick()->u8{1}} mod b{pub use crate::a::pick;}", null);
-    table.row("fn f()->u8{pick()} mod a{fn pick()->u8{1}}", error.NameFault);
+    table.row("fn f()->u8{pick()} mod a{pub(self) fn pick()->u8{1}}", error.NameFault);
     table.row("fn f()->u8{pick()} mod a{pub(crate) fn pick()->u8{1}}", null);
     table.row("fn f()->u8{pick()} mod a{pub fn pick()->u8{1}} mod b{#[deprecated] pub fn pick()->bool{true}}", null);
     table.row("fn f()->u8{pick()} mod a{pub fn original()->u8{1}} mod b{#[doc(hidden)] pub use crate::a::original as pick;}", error.NameFault);
     table.row("fn f()->u8{fs::read()} mod a{pub mod fs{pub fn read()->u8{1}}}", null);
     table.row("fn f()->u8{Map::new()} mod a{pub struct Map; impl Map{pub fn new()->u8{1}}}", null);
-    table.row("fn f()->u8{number!()} mod a{pub macro number(){7u8}}", null);
+    // The name is found, and the edition refuses the call.
+    table.row("fn f()->u8{number!()} mod a{pub macro number(){7u8}}", error.NameFault);
     table.row("fn f()->u8{number!()} mod a{pub macro number(){7u8}} mod b{pub macro number(){9u8}}", error.NameFault);
     table.row("fn f()->u8{fs::read()} mod a{pub mod fs{pub fn read()->u8{1}}} mod b{pub mod fs{}}", error.NameFault);
     table.row("fn f()->u8{fs::read()} mod fs{} mod a{pub mod fs{pub fn read()->u8{1}}}", error.NameFault);

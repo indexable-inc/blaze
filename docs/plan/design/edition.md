@@ -163,6 +163,7 @@ changes the meaning of existing signatures.
 | 15 | **A panic ends the task.** Nothing catches it further up. | half-changed data, poisoned locks | [panics](panic-ends-the-task.md) | large |
 | 16 | **Found names.** In `blaze-2027`, a missing name resolves if exactly one importable item fits. | `use` lines for unambiguous names | [found names](found-names.md) | medium |
 | 17 | **Open and sealed.** In `blaze-2027` items are public by default. Only the defining module and its descendants can build a sealed type or change its fields directly. | `pub` on declarations and fields | [open and sealed](open-and-sealed.md) | medium |
+| 18 | **[Traits given by fields](given-traits.md).** Clone, Debug, PartialEq, Eq and Hash follow from the fields in 2027 (pending). | repeated derives | [given traits](given-traits.md) | large |
 
 These gates let a crate opt in. In `blaze-2027`, implied bounds and anonymous parameters
 are always on.

@@ -16,20 +16,7 @@ pub fn runSroa(a: Allocator, f: *Function) !bool {
 fn directSlots(a: Allocator, f: *Function) !Bits {
     var local = try Bits.init(a, f.insts.len);
     errdefer local.deinit(a);
-    var candidate = try Bits.init(a, f.insts.len);
-    defer candidate.deinit(a);
-    for (f.insts.items(.op), 0..) |op, i| {
-        if (op == .stack_alloc) local.set(i);
-    }
-    // An empty candidate set makes every GEP an escape.
-    const scan = @import("store_forward.zig").EscapeScan{
-        .f = f,
-        .slots = local,
-        .candidate = candidate,
-        .base = f.insts.items(.lhs),
-        .canon = null,
-    };
-    scan.scan(false);
+    @import("store_forward.zig").EscapeScan.direct(f, local);
     const lhs = f.insts.items(.lhs);
     for (f.insts.items(.op), 0..) |op, i| {
         const width = accessWidth(op);

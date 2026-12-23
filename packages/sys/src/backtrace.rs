@@ -5,7 +5,7 @@
 //! calling thread's own registers and its own stack.
 //!
 //! What it can see is what the chain holds: blaze is built with frame pointers
-//! (`.cargo/config.toml`, `-C force-frame-pointers=yes`), so every blaze frame has its record;
+//! (on Linux with `-C force-frame-pointers=yes`), so every blaze frame has its record;
 //! a frame of code built without them (a C library's leaf, a vendored object) is skipped or
 //! ends the chain, and the [`Captured::stop`] says which rule ended it. No other source is
 //! tried (no unwind tables, no guess): that is the "best effort" and the only one.

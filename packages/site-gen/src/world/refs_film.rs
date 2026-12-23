@@ -51,7 +51,7 @@ pub const ALL_REFS: &[RefEntry] = &[
     // blaze
     RefEntry { key: "fn_cache", href: "https://github.com/indexable-inc/blaze/blob/main/docs/fn-cache.md", label: "blaze: the function cache", note: "#[blaze::cache], and what makes a function ineligible." },
     RefEntry { key: "sandbox", href: "https://github.com/indexable-inc/blaze/issues/147", label: "indexable-inc/blaze#147: sandbox build scripts and proc macros", note: "" },
-    RefEntry { key: "borrowck", href: "https://github.com/indexable-inc/blaze/blob/main/docs/v2/plan/design/flow.md", label: "blaze: borrow checking", note: "" },
+    RefEntry { key: "borrowck", href: "https://github.com/indexable-inc/blaze/tree/main/compiler/src/rust/flow", label: "blaze: borrow checking", note: "" },
     RefEntry { key: "salsa", href: "https://github.com/salsa-rs/salsa", label: "salsa", note: "" },
     // Rust and Lean
     RefEntry { key: "verus", href: "https://github.com/verus-lang/verus", label: "Verus", note: "Verified Rust: specs and proofs in the Rust file, checked by an SMT solver." },

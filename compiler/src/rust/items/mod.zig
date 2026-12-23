@@ -629,6 +629,16 @@ pub fn Database(comptime Names: type) type {
             pub fn name(q: *Q, d: Def) ids.Symbol {
                 return q.db.crates[d.crate].column(d, .name);
             }
+            pub fn recipe(q: *Q, tr: Def, d: Def) ?@import("../names/attrs.zig").Given {
+                if (comptime !@hasField(Names, "metadata") or !@hasField(Names, "options")) return null;
+                q.read(tr, .shell);
+                const op = q.db.crates[tr.crate].metadata.items[tr.index].given orelse return null;
+                q.read(d, .shell);
+                const c = q.db.crates[d.crate];
+                if (c.options.edition != .blaze2027) return null;
+                for (c.metadata.items[d.index].no_given) |name_| if (name_ == q.name(tr)) return null;
+                return op;
+            }
             pub fn children(q: *Q, d: Def) []const Def {
                 q.read(d, .children);
                 return q.db.crates[d.crate].children(d);
