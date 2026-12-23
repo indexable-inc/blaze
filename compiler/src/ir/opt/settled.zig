@@ -174,7 +174,7 @@ const Settled = struct {
 
 fn loads(op: ssa.Op) bool {
     return switch (op) {
-        .load8, .load16, .load32, .load64, .atomic_load => true,
+        .load8, .load16, .load32, .load64, .load128, .atomic_load => true,
         else => false,
     };
 }
