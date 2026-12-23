@@ -58,10 +58,13 @@ pub const Session = struct {
     current: ?State = null,
     pending: ?State = null,
     refused: ?Arena = null,
+    base: ?*driver.Base = null,
 
     pub fn deinit(s: *Session) void {
         s.abandon();
         if (s.current) |*state| state.memory.deinit();
+        if (s.base) |base| base.close(s.backing);
+        s.base = null;
         s.current = null;
     }
 
@@ -114,7 +117,8 @@ pub const Session = struct {
             };
             var plan: cell.Cell = .{ .before = before };
             var product: @import("mono/mod.zig").Product = .{ .cell = &plan };
-            const errors = try driver.build(temp, s.backing, s.io, src.text, &product, path);
+            if (s.base == null) s.base = try driver.Base.open(s.backing, s.io);
+            const errors = try driver.build(&s.base.?.lib, temp, s.backing, s.io, src.text, &product, path);
             if (errors.len != 0) {
                 if (!transient[old] and src.result != null and errors[0].temporary) {
                     transient[old] = true;

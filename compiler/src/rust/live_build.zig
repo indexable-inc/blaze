@@ -55,13 +55,33 @@ fn diagnostics(a: A, root: *const names.Crate, result: check.Report) ![]const Fa
     return faults.items;
 }
 
-/// Keep the library in the same arena as the generated code. Its symbols and literals
-/// can still be referenced while emitting the library.
-pub fn build(a: A, backing: A, io: std.Io, source: S, out: *mono.Product, path: S) ![]const Fault {
+/// Program queries live for one proposal. The library below them keeps its
+/// own symbols and instances, including across a refused proposal.
+pub const Base = struct {
+    arena: std.heap.ArenaAllocator,
+    lib: Library,
+
+    pub fn open(backing: A, io: std.Io) !*Base {
+        const base = try backing.create(Base);
+        errdefer backing.destroy(base);
+        base.arena = .init(backing);
+        errdefer base.arena.deinit();
+        const a = base.arena.allocator();
+        base.lib = try Library.open(a, backing, io, try @import("session.zig").pinned(a), .own, null, null);
+        errdefer base.lib.close();
+        _ = try base.lib.index(a, backing, 1);
+        return base;
+    }
+
+    pub fn close(base: *Base, backing: A) void {
+        base.lib.close();
+        base.arena.deinit();
+        backing.destroy(base);
+    }
+};
+
+pub fn build(lib: *const Library, a: A, backing: A, io: std.Io, source: S, out: *mono.Product, path: S) ![]const Fault {
     if (source.len > 64 << 20) return error.SessionTooLarge;
-    var lib = try Library.open(a, backing, io, try @import("session.zig").pinned(a), .own, null, null);
-    defer lib.close();
-    _ = try lib.index(a, backing, 1);
     var front = try lib.program(a, backing);
     defer front.lane.deinit();
     var flags: std.ArrayList(S) = .empty;
