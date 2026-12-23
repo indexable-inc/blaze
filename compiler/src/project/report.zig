@@ -336,6 +336,7 @@ fn sentence(w: *Io.Writer, f: check.Fault) Io.Writer.Error!void {
                 .not_iterable => return if (one) w.print("`{s}` is not an iterator", .{l}) else w.writeAll("this cannot be iterated over"),
                 .private, .private_member => return w.writeAll("this field is private"),
                 .private_item => return w.writeAll("this function or constant is private"),
+                .sealed_field => return if (one) w.print("this field is sealed. Methods that change it include {s}", .{l}) else w.writeAll("only the defining module and its children can build or change a sealed value or access a field with interior mutability"),
                 .private_constructor => return w.writeAll("a field of this struct is private, so its constructor is too"),
                 .non_exhaustive => return w.writeAll("this `match` leaves out some values"),
                 .refutable => return w.writeAll("this pattern leaves out some values: use `if let` or `let ... else`"),
