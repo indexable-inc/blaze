@@ -36,9 +36,22 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - name: Without a version, the latest
-        run: echo "VERSION=${ASKED:-$(curl -fsS https://blaze-releases.ix.dev/channels/stable)}" >> "$GITHUB_ENV"
+        id: selected
+        run: |
+          version=${ASKED:-$(curl -fsS https://blaze-releases.ix.dev/channels/stable)}
+          [[ "$version" =~ ^0\.20[0-9]{6}\.[0-9]+$ ]]
+          echo "VERSION=$version" >> "$GITHUB_ENV"
+          echo "version=$version" >> "$GITHUB_OUTPUT"
       - name: Install
         run: time sh packages/site-web/install.sh --version "$VERSION"
+      # The PR installer must install stable. Its package syntax and tests belong to that tag.
+      # Release and archive jobs keep the candidate checkout and all its new tests.
+      - name: Use the matching stable compiler fixtures
+        if: github.event_name == 'pull_request'
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: refs/tags/v${{ steps.selected.outputs.version }}
+          persist-credentials: false
       - uses: ./.github/actions/zig
       - name: Use it as a new user does, on a small program and on ripgrep
         working-directory: compiler
