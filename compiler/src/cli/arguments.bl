@@ -20,15 +20,54 @@ pub enum Error {
 impl fmt::Display for Error {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::NoText(name, ty) => write!(f, "{name}: {ty} has no text form. Call this function from code."),
-            Self::Invalid(name, ty) => write!(f, "{name}: expected {ty}"),
-            Self::Missing(name) => write!(f, "missing value for --{name}"),
-            Self::Unknown(name) => write!(f, "unknown argument {name:?}"),
-            Self::Ambiguous(name) => write!(f, "ambiguous argument {name:?}. Use --parameter.field"),
-            Self::Duplicate(name) => write!(f, "more than one value for {name}"),
-            Self::Literal(name) => write!(f, "{name}: expected {{field: value, ...}}"),
+            Self::NoText(name, ty) => {
+                f.write_str(name)?;
+                f.write_str(": ")?;
+                f.write_str(ty)?;
+                f.write_str(" has no text form. Call this function from code.")
+            }
+            Self::Invalid(name, ty) => {
+                f.write_str(name)?;
+                f.write_str(": expected ")?;
+                f.write_str(ty)
+            }
+            Self::Missing(name) => {
+                f.write_str("missing value for --")?;
+                f.write_str(name)
+            }
+            Self::Unknown(name) => {
+                f.write_str("unknown argument ")?;
+                fmt::Debug::fmt(name, f)
+            }
+            Self::Ambiguous(name) => {
+                f.write_str("ambiguous argument ")?;
+                fmt::Debug::fmt(name, f)?;
+                f.write_str(". Use --parameter.field")
+            }
+            Self::Duplicate(name) => {
+                f.write_str("more than one value for ")?;
+                f.write_str(name)
+            }
+            Self::Literal(name) => {
+                f.write_str(name)?;
+                f.write_str(": expected {field: value, ...}")
+            }
             Self::Extra => f.write_str("too many positional arguments"),
             Self::Encoding => f.write_str("arguments must be UTF-8"),
+        }
+    }
+}
+
+pub fn exit(result: Result<u8, Error>) -> std::process::ExitCode {
+    match result {
+        Ok(code) => std::process::ExitCode::from(code),
+        Err(error) => {
+            let mut message = error.to_string();
+            message.push('\n');
+            match std::io::Write::write_all(&mut std::io::stderr(), message.as_bytes()) {
+                Ok(()) => std::process::ExitCode::from(2),
+                Err(_) => std::process::ExitCode::FAILURE,
+            }
         }
     }
 }
@@ -37,8 +76,21 @@ impl fmt::Display for Error {
 // Checking for a reader must not run a user conversion.
 pub struct Probe<T>(pub PhantomData<T>);
 
-pub trait Text<'a, T> {
+pub fn probe<T>() -> Probe<T> {
+    Probe(PhantomData)
+}
+
+pub trait Text<'a, T>: Sized {
     fn reader(self, name: Name) -> Result<fn(Name, &'a str) -> Result<T, Error>, Error>;
+
+    fn check_text(self, name: Name) -> Result<(), Error> {
+        self.reader(name).map(|_| ())
+    }
+
+    fn read_text(self, name: Name, text: &'a str) -> Result<T, Error> {
+        let read = self.reader(name)?;
+        read(name, text)
+    }
 }
 
 impl<'a, T: FromStr> Text<'a, T> for &&&Probe<T> {
@@ -57,21 +109,6 @@ impl<'a> Text<'a, &'a str> for &&Probe<&'a str> {
     fn reader(self, _: Name) -> Result<fn(Name, &'a str) -> Result<&'a str, Error>, Error> {
         Ok(|_, text| Ok(text))
     }
-}
-
-macro_rules! check_text {
-    ($ty:ty, $name:expr) => {{
-        use $crate::arguments::Text as _;
-        (&&&$crate::arguments::Probe::<$ty>(::std::marker::PhantomData)).reader($name).map(|_| ())
-    }};
-}
-
-macro_rules! read_text {
-    ($ty:ty, $name:expr, $text:expr) => {{
-        use $crate::arguments::Text as _;
-        let reader = (&&&$crate::arguments::Probe::<$ty>(::std::marker::PhantomData)).reader($name)?;
-        reader($name, $text)
-    }};
 }
 
 #[derive(Default)]
@@ -100,8 +137,10 @@ impl Arguments {
                 let value = if let Some(v) = inline {
                     v.to_owned()
                 } else {
-                    if matches!(words.peek(), Some(Ok(next)) if next.starts_with("--")) {
-                        return Err(Error::Missing(field.unwrap_or(param.0)));
+                    if let Some(Ok(next)) = words.peek() {
+                        if next.starts_with("--") {
+                            return Err(Error::Missing(field.unwrap_or(param.0)));
+                        }
                     }
                     words.next().ok_or(Error::Missing(field.unwrap_or(param.0)))??
                 };

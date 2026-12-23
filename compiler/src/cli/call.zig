@@ -243,14 +243,12 @@ const Request = struct {
 
 fn generate(w: *W, name: S, params: []const Param, grants: bool, count: usize) !void {
     try w.writeAll(
-        \\#[macro_use] mod arguments;
+        \\mod arguments;
+        \\use arguments::Text as _;
         \\mod view;
         \\use target::*;
         \\fn main() -> std::process::ExitCode {
-        \\    match invoke() {
-        \\        Ok(code) => std::process::ExitCode::from(code),
-        \\        Err(e) => { eprintln!("{}", e); std::process::ExitCode::from(2) }
-        \\    }
+        \\    arguments::exit(invoke())
         \\}
         \\fn invoke() -> Result<u8, arguments::Error> {
         \\
@@ -258,10 +256,10 @@ fn generate(w: *W, name: S, params: []const Param, grants: bool, count: usize) !
     for (params, 0..) |p, i| {
         if (p.kind != .data) continue;
         if (p.fields.len == 0) {
-            try w.print("check_text!({s}, \"{s}\")?;\n", .{ p.text, p.name });
+            try w.print("(&&&arguments::probe::<{s}>()).check_text(\"{s}\")?;\n", .{ p.text, p.name });
         } else {
-            try w.print("let scalar{d} = check_text!({s}, \"{s}\").is_ok(); if !scalar{d} {{\n", .{ i, p.text, p.name, i });
-            for (p.fields) |f| try w.print("check_text!({s}, \"{s}.{s}\")?;\n", .{ f.text, p.name, f.name });
+            try w.print("let scalar{d} = (&&&arguments::probe::<{s}>()).check_text(\"{s}\").is_ok(); if !scalar{d} {{\n", .{ i, p.text, p.name, i });
+            for (p.fields) |f| try w.print("(&&&arguments::probe::<{s}>()).check_text(\"{s}.{s}\")?;\n", .{ f.text, p.name, f.name });
             try w.writeAll("}\n");
         }
     }
@@ -279,7 +277,7 @@ fn generate(w: *W, name: S, params: []const Param, grants: bool, count: usize) !
         if (p.kind != .data) continue;
         try w.print("let p{d} = ", .{i});
         if (p.fields.len != 0) try w.print("if scalar{d} {{ ", .{i});
-        try w.print("read_text!({s}, \"{s}\", args.get(\"{s}\")?)?", .{ p.text, p.name, p.name });
+        try w.print("(&&&arguments::probe::<{s}>()).read_text(\"{s}\", args.get(\"{s}\")?)?", .{ p.text, p.name, p.name });
         if (p.fields.len != 0) {
             try w.print(" }} else {{ let mut record: {s} = {s} {{\n", .{ p.text, p.text[0 .. std.mem.findScalar(u8, p.text, '<') orelse p.text.len] });
             var defaults = false;
@@ -288,11 +286,11 @@ fn generate(w: *W, name: S, params: []const Param, grants: bool, count: usize) !
                     defaults = true;
                     continue;
                 }
-                try w.print("{s}: read_text!({s}, \"{s}\", args.field(\"{s}\", \"{s}\").ok_or(arguments::Error::Missing(\"{s}\"))?)?,\n", .{ f.name, f.text, f.name, p.name, f.name, f.name });
+                try w.print("{s}: (&&&arguments::probe::<{s}>()).read_text(\"{s}\", args.field(\"{s}\", \"{s}\").ok_or(arguments::Error::Missing(\"{s}\"))?)?,\n", .{ f.name, f.text, f.name, p.name, f.name, f.name });
             }
             if (defaults) try w.writeAll("..");
             try w.writeAll("};\n");
-            for (p.fields) |f| if (f.default) try w.print("if let Some(s) = args.field(\"{s}\", \"{s}\") {{ record.{s} = read_text!({s}, \"{s}\", s)?; }}\n", .{ p.name, f.name, f.name, f.text, f.name });
+            for (p.fields) |f| if (f.default) try w.print("if let Some(s) = args.field(\"{s}\", \"{s}\") {{ record.{s} = (&&&arguments::probe::<{s}>()).read_text(\"{s}\", s)?; }}\n", .{ p.name, f.name, f.name, f.text, f.name });
             try w.writeAll("record }");
         }
         try w.writeAll(";\n");
@@ -330,12 +328,12 @@ fn prepare(a: A, io: Io, target: Target, count: usize, err: *W) !?S {
     try source.writer.writeAll("#![feature(default_field_values)]\n#![allow(unused, incomplete_features)]\n");
     const request: Request = .{ .io = io, .function = target.function, .cargo = &cargo.writer, .source = &source.writer, .grant_count = count };
     if (try commands.inspect(a, io, dir, null, err, request) != 0) return null;
-    const arguments = @embedFile("arguments.rs");
+    const arguments = @embedFile("arguments.bl");
     const view = @import("sources").view[0].text;
     return try cell.publish(a, io, &.{
         .{ .path = "Cargo.toml", .text = cargo.written() },
         .{ .path = "src/main.rs", .text = source.written() },
-        .{ .path = "src/arguments.rs", .text = arguments },
+        .{ .path = "src/arguments.bl", .text = arguments },
         .{ .path = "src/view.rs", .text = view },
     }, @import("../store/bundle.zig").keyedDomainHash("package function", &.{ cargo.written(), source.written(), arguments, view }));
 }

@@ -18,7 +18,7 @@ available with `blaze run DIR`.
 [The compiler](/compiler/src/cli/call.zig) looks up the signature and reflects the
 parameter names, types and record fields. It builds a small start with a path
 dependency on the library. Argument values travel in argv and do not change
-the generated source. The [shared reader](/compiler/src/cli/arguments.rs) checks
+the generated source. The [shared reader](/compiler/src/cli/arguments.bl) checks
 for text readers before decoding data. Implement `FromStr` to give a type
 its own spelling, for example `3d` for an interval. Borrowed text can use
 `&str`. A whole-type reader takes precedence over reading fields.
