@@ -202,6 +202,13 @@ macro_rules! test {
         $(#[$meta:meta])*
         $vis:vis fn $name:ident($cx:ident : $cxty:ty $(, $param:ident : $ty:ty)* $(,)?) $(-> $returns:ty)? $body:block
     ) => {
+        $crate::test! {
+            @granted ($($arg)*) $(#[$meta])* $vis fn $name($cx: $cxty $(, $param: $ty)*) $(-> $returns)? $body
+        }
+    };
+    (@granted ($($arg:tt)*) $(#[$meta:meta])*
+        $vis:vis fn $name:ident($cx:ident : $cxty:ty $(, $param:ident : $ty:ty)*) $(-> $returns:ty)? $body:block
+    ) => {
         // The attribute checked against the parameters as the crate compiles, in every build
         // (a `#[test]` function is compiled only under `--test`; this item always is).
         const _: $crate::test::Planned = {
