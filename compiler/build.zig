@@ -66,7 +66,7 @@ fn buildBlaze(b: *std.Build) void {
     const user_step = b.step("user", "Install the optimised, checked blaze that dev commands judges, with the tools that confine scripts");
     user_step.dependOn(&b.addInstallArtifact(user, .{}).step);
 
-    // What a script needs of Blaze lies beside it.
+    // What a script needs of Blaze lies beside it. The big two are unoptimised here: the one script compiles no C.
     const usable = b.addWriteFiles();
     const asked = usable.addCopyFile(exe.getEmittedBin(), exe.out_filename);
     if (target.result.os.tag == .macos or target.result.os.tag == .linux) {
@@ -92,6 +92,10 @@ fn buildBlaze(b: *std.Build) void {
         // Beside the programs, where --scripts and blaze look for them.
         const macros = b.addLibrary(.{ .name = "blaze-macro-host", .linkage = .dynamic, .root_module = b.createModule(.{ .root_source_file = b.path("src/macro_host_main.zig"), .imports = &.{sources}, .target = target, .optimize = .safe, .link_libc = true, .strip = true }) });
         if (mac) macros.root_module.addCSourceFile(.{ .file = b.path("src/rust/host/macro_parents.c") });
+        const quick_shim = b.addExecutable(.{ .name = "blaze-host-tool", .root_module = b.createModule(.{ .root_source_file = b.path("src/host_tool_main.zig"), .imports = &.{sources}, .target = target, .optimize = .debug, .link_libc = true }) });
+        const quick_macros = b.addLibrary(.{ .name = "blaze-macro-host", .linkage = .dynamic, .root_module = b.createModule(.{ .root_source_file = b.path("src/macro_host_main.zig"), .imports = &.{sources}, .target = target, .optimize = .debug, .link_libc = true }) });
+        if (mac) quick_macros.root_module.addCSourceFile(.{ .file = b.path("src/rust/host/macro_parents.c") });
+        for ([_]*std.Build.Step.Compile{ quick_shim, quick_macros }) |part| _ = usable.addCopyFile(part.getEmittedBin(), part.out_filename);
         const beside = b.addInstallArtifact(macros, .{ .dest_dir = .{ .override = .bin } });
         tools.dependOn(&beside.step);
         user_step.dependOn(&beside.step);
