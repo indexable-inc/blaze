@@ -63,7 +63,8 @@ const Cell = struct {
         const last = statements[statements.len - 1];
         if (cell.semi and tree.tag(last) != .stmt_let) return error.InvalidCellSyntax;
         const starts = tokens.starts.?;
-        if (tree.tag(last) == .stmt_expr and tree.as(.stmt_expr, last).semi == .no)
+        if ((tree.tag(last) == .stmt_expr and tree.as(.stmt_expr, last).semi == .no) or
+            (tree.tag(last) == .stmt_macro and tree.as(.stmt_macro, last).semi == .no))
             cell.tail = starts.at(@backingInt(tree.token(last)));
         for (statements) |n| {
             if (std.mem.startsWith(u8, @tagName(tree.tag(n)), "item_")) cell.scope = true;
@@ -93,7 +94,7 @@ pub fn generateWithTransient(a: A, cells: []const S, prelude: S, transient: []co
     var indices: std.AutoHashMapUnmanaged(Symbol, usize) = .empty;
     var out: std.ArrayList(u8) = .empty;
     try out.appendSlice(a, prelude);
-    try out.appendSlice(a, "\npub extern \"C\" fn cell(__blaze_slots: *const *mut u8, __blaze_report: *mut __BlazeReport) -> u32 {\n");
+    try out.appendSlice(a, "\nfn __blaze_body(__blaze_slots: *const *mut u8, __blaze_report: *mut __BlazeReport) -> u32 {\n");
     var depth: usize = 1;
     var result: ?S = null;
     for (cells, 0..) |text, i| {

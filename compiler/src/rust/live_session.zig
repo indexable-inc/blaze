@@ -1,0 +1,189 @@
+//! One outstanding module at a time. The host commits only after the entry
+//! returned zero in a process it can keep. Failed children own all their writes.
+const std = @import("std");
+const cell = @import("mono/cell.zig");
+const source = @import("live_source.zig");
+const driver = @import("live_build.zig");
+const A = std.mem.Allocator;
+const S = []const u8;
+const Arena = std.heap.ArenaAllocator;
+pub const Slot = cell.Slot;
+pub const Binding = cell.Binding;
+
+pub const Report = extern struct {
+    ptr: [*]u8,
+    capacity: usize,
+    len: usize,
+
+    pub fn init(buffer: []u8) Report {
+        return .{ .ptr = buffer.ptr, .capacity = buffer.len, .len = 0 };
+    }
+
+    pub fn text(r: Report) S {
+        return r.ptr[0..r.len];
+    }
+};
+
+pub const Fault = struct {
+    cell: u32,
+    offset: ?u32 = null,
+    related: ?u32 = null,
+    related_offset: ?u32 = null,
+    message: S,
+};
+
+pub const Ready = struct {
+    path: S,
+    new_slots: []const Slot,
+    bindings: []const Binding,
+    shown: ?u32,
+    type_name: ?S,
+    size: ?usize,
+};
+pub const Proposal = union(enum) { ready: Ready, faults: []const Fault };
+
+const State = struct {
+    memory: Arena,
+    cells: []const S,
+    transient: []const bool,
+    record: cell.Record,
+};
+
+pub const Session = struct {
+    backing: A,
+    io: std.Io,
+    /// A private directory for this session. The caller removes it after host exit.
+    dir: S,
+    serial: u64 = 0,
+    current: ?State = null,
+    pending: ?State = null,
+    refused: ?Arena = null,
+
+    pub fn deinit(s: *Session) void {
+        s.abandon();
+        if (s.current) |*state| state.memory.deinit();
+        s.current = null;
+    }
+
+    pub fn commit(s: *Session) void {
+        const next = s.pending.?;
+        if (s.current) |*old| old.memory.deinit();
+        s.current = next;
+        s.pending = null;
+    }
+
+    pub fn abandon(s: *Session) void {
+        if (s.pending) |*state| state.memory.deinit();
+        if (s.refused) |*arena| arena.deinit();
+        s.pending = null;
+        s.refused = null;
+    }
+
+    /// Ready metadata lives until abandoned or superseded by a commit. Faults
+    /// last until the next proposal. No allocation is needed after execution.
+    pub fn add(s: *Session, input: S) !Proposal {
+        if (s.pending != null) return error.CellPending;
+        var memory = Arena.init(s.backing);
+        errdefer memory.deinit();
+        const a = memory.allocator();
+        const old = if (s.current) |state| state.cells.len else 0;
+        const number = std.math.cast(u32, old + 1) orelse return error.SessionTooLarge;
+        if (input.len > 64 << 20) return error.SessionTooLarge;
+        const cells = try a.alloc(S, number);
+        const transient = try a.alloc(bool, number);
+        if (s.current) |state| {
+            for (state.cells, cells[0..old]) |prev, *dest| dest.* = try a.dupe(u8, prev);
+            @memcpy(transient[0..old], state.transient);
+        }
+        cells[old] = try a.dupe(u8, input);
+        transient[old] = false;
+        s.abandon();
+        const before: cell.Record = if (s.current) |state| state.record else .{};
+        const serial = try std.math.add(u64, s.serial, 1);
+        const path = try std.fs.path.join(a, &.{ s.dir, try std.fmt.allocPrint(a, "cell-{d}.dylib", .{serial}) });
+        while (true) {
+            var scratch = Arena.init(s.backing);
+            defer scratch.deinit();
+            const temp = scratch.allocator();
+            const src = source.generateWithTransient(temp, cells, prelude, transient) catch |err| {
+                if (err == error.OutOfMemory) return err;
+                const faults = try a.alloc(Fault, 1);
+                faults[0] = .{ .cell = number, .message = @errorName(err) };
+                s.refused = memory;
+                return .{ .faults = faults };
+            };
+            var plan: cell.Cell = .{ .before = before };
+            var product: @import("mono/mod.zig").Product = .{ .cell = &plan };
+            const errors = try driver.build(temp, s.backing, s.io, src.text, &product, path);
+            if (errors.len != 0) {
+                if (!transient[old] and src.result != null and errors[0].temporary) {
+                    transient[old] = true;
+                    continue;
+                }
+                const faults = try a.alloc(Fault, errors.len);
+                for (errors, faults) |e, *fault| {
+                    const here = locate(src, e.start, number);
+                    const other = if (here != number) number else locate(src, e.related, number);
+                    fault.* = .{
+                        .message = try a.dupe(u8, e.message),
+                        .cell = here,
+                        .offset = if (e.start) |pos| src.offset(here - 1, pos) else null,
+                        .related = if (other != here) other else null,
+                        .related_offset = if (e.related) |pos| src.offset(other - 1, pos) else null,
+                    };
+                }
+                s.refused = memory;
+                return .{ .faults = faults };
+            }
+            s.serial = serial;
+            const record = try plan.after.copy(a);
+            var shown: ?u32 = null;
+            if (src.result) |name| if (!transient[old]) {
+                for (record.bindings[before.bindings.len..]) |b| {
+                    if (std.mem.eql(u8, b.name, name)) shown = b.id;
+                }
+                if (shown == null) return error.MissingResultBinding;
+            };
+            const type_name = if (plan.shown_type) |name| try a.dupe(u8, name) else null;
+            s.pending = .{ .memory = memory, .cells = cells, .transient = transient, .record = record };
+            return .{ .ready = .{ .path = path, .new_slots = record.slots[before.slots.len..], .bindings = record.bindings, .shown = shown, .type_name = type_name, .size = plan.shown_size } };
+        }
+    }
+};
+
+fn locate(src: source.Source, pos: ?u32, current: u32) u32 {
+    const byte = pos orelse return current;
+    var i = current;
+    while (i > 0) : (i -= 1) if (src.starts[i - 1] <= byte) return i;
+    return current;
+}
+
+// Report is host-owned. It grants exactly capacity writable bytes for this
+// call. End formatting on the first short write, even inside a collection.
+const prelude =
+    \\#[repr(C)]
+    \\pub struct __BlazeReport { ptr: *mut u8, capacity: usize, len: usize }
+    \\impl std::fmt::Write for __BlazeReport {
+    \\    fn write_str(&mut self, s: &str) -> std::fmt::Result {
+    \\        let mut n = s.len().min(self.capacity - self.len);
+    \\        while !s.is_char_boundary(n) { n -= 1; }
+    \\        if n != 0 {
+    \\            unsafe { std::ptr::copy_nonoverlapping(s.as_ptr(), self.ptr.add(self.len), n); }
+    \\            self.len += n;
+    \\        }
+    \\        if n == s.len() { Ok(()) } else { Err(std::fmt::Error) }
+    \\    }
+    \\}
+    \\fn __blaze_show<T: std::fmt::Debug>(report: *mut __BlazeReport, value: &T) {
+    \\    use std::fmt::Write;
+    \\    let _ = write!(unsafe { &mut *report }, "{:?}", value);
+    \\}
+    \\fn __blaze_begin() {}
+    \\fn __blaze_end() {}
+    \\pub unsafe extern "C" fn cell(slots: *const *mut u8, report: *mut __BlazeReport) -> u32 {
+    \\    match std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || __blaze_body(slots, report))) {
+    \\        Ok(code) => code,
+    \\        Err(_) => 1,
+    \\    }
+    \\}
+;
