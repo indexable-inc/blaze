@@ -43,6 +43,10 @@ const Sink = struct {
     pub fn ts(self: *const Sink) @import("../../types/ty.zig").Types {
         return self.types;
     }
+    /// The code of an instance has the parts already.
+    pub fn rebuilds(_: *const Sink, _: @import("../../types/ty.zig").Ty) !bool {
+        return false;
+    }
     pub fn isNonNull(self: *const Sink, d: Def) bool {
         return self.non_null == d;
     }
@@ -169,7 +173,7 @@ fn split(queue: anytype, defs: *Definitions, starts: []const usize, edges: []con
         if ((try declaration(queue.q, f.def, false)).seeds != 0) continue;
         if (all == null) all = try graph.settle(row.Row, a, starts, edges, local, row.cycle);
         if (all.?[i] & mask.* == 0) continue;
-        const targets = try defs.givenTo(f.def, f.args) orelse {
+        const targets = (try defs.givenTo(f.def, f.args)).vertices orelse {
             mask.* = 0;
             continue;
         };
@@ -314,6 +318,7 @@ pub fn check(queue: anytype) !void {
         const settled = try graph.settle(u16, a, starts, sink.edges.items, bits, 0);
         queue.out.capabilities = settled[0..jobs.len];
     }
+    if (queue.out.audit_rows) try defs.audit(rows, trusted);
     // A generic function may go beyond its row through what it was given. Its definition says what it does by itself.
     const suspect = try a.alloc(bool, n);
     for (rows[0..n], allowed, pure, suspect, 0..) |actual, limit, whole, *to, i| {

@@ -50,14 +50,21 @@ pub const Definitions = struct {
         try s.effects.follow(s.queue.q.query_scratch orelse s.queue.a);
     }
 
-    /// The functions of the program that an instance of `d` calls only because its caller gave them. Null where not all are known.
-    pub fn givenTo(s: *Definitions, d: Def, args: T) !?[]const u32 {
+    const Given = struct {
+        /// The functions of the program that an instance calls only because its caller gave them. Null where not all are known.
+        vertices: ?[]const u32,
+        /// What else runs, by number in `effects`.
+        rest: []const u32,
+    };
+    pub fn givenTo(s: *Definitions, d: Def, args: T) !Given {
         const e = &s.effects;
         try s.add(d);
         const seen = try e.a.alloc(bool, e.owns.items.len);
         @memset(seen, false);
         var left: std.ArrayList(u32) = .empty;
         var out: std.ArrayList(u32) = .empty;
+        var rest: std.ArrayList(u32) = .empty;
+        var known = true;
         const root = @backingInt(s.roots.get(d).?);
         seen[root] = true;
         try left.append(e.a, root);
@@ -66,20 +73,51 @@ pub const Definitions = struct {
             if (own.given) switch (try s.placed(e.keys.items[i].?.term, args)) {
                 // Its vertex has all that it calls.
                 .nothing => continue,
-                .unknown => return null,
+                .unknown => known = false,
                 .vertex => |v| {
                     try out.append(e.a, v);
                     continue;
                 },
             };
-            if (own.lost) return null;
+            try rest.append(e.a, i);
+            if (own.lost) known = false;
+            for (e.special.items) |call| if (call[0] == i and !seen[call[1]]) {
+                seen[call[1]] = true;
+                try left.append(e.a, call[1]);
+            };
             for (e.edges.items[e.starts.items[i]..e.starts.items[i + 1]]) |to| {
                 if (seen[to]) continue;
                 seen[to] = true;
                 try left.append(e.a, to);
             }
         }
-        return out.items;
+        return .{ .vertices = if (known) out.items else null, .rest = rest.items };
+    }
+
+    /// Whether each effect of every generic instance is one of its definition or of what its caller gave. For tests.
+    pub fn audit(s: *Definitions, rows: []const row.Row, trusted: []const row.Row) !void {
+        const queue = s.queue;
+        const made = queue.jobs.items;
+        for (made) |job| {
+            const f = queue.ts.get(job.key).fn_def;
+            if (job.made == .source and queue.q.langOf(f.def) != .drop_glue and try s.open(f.def)) try s.add(f.def);
+        }
+        if (s.roots.count() == 0) return;
+        try s.settle(rows);
+        for (made, 0..) |job, i| {
+            const f = queue.ts.get(job.key).fn_def;
+            if (trusted[i] != 0 or !s.roots.contains(f.def)) continue;
+            const given = try s.givenTo(f.def, f.args);
+            // Two functions that call each other can do so through what was given.
+            var sum: row.Row = row.cycle;
+            for (given.vertices orelse continue) |v| sum |= rows[v];
+            for (given.rest) |n| sum |= s.local[n];
+            const left = rows[i] & ~sum;
+            if (left == 0) continue;
+            queue.out.at = f.def;
+            queue.out.fault = try std.fmt.allocPrint(queue.a, "Nobody answers for {s} in {s}", .{ row.word(@fromBackingInt(@intCast(@ctz(left)))), queue.q.text(queue.q.name(f.def)) });
+            return error.EffectViolation;
+        }
     }
 
     const Placed = union(enum) { nothing, unknown, vertex: u32 };
@@ -95,6 +133,11 @@ pub const Definitions = struct {
         }
         const vertex = numbered(queue, key) catch |err| return if (err == error.OutOfMemory) error.OutOfMemory else .unknown;
         if (vertex) |v| return .{ .vertex = v };
+        const parts = queue.ts.items(f.args);
+        if (parts.len != 0 and parts[0].sort == .ty) {
+            const self = queue.ts.tag(parts[0].term());
+            if (self == .fn_ptr or self == .dynamic) return .unknown;
+        }
         // No code calls it by name. What the compiler puts in place of a call has its effects in the caller's own.
         return if (intrinsics.find(queue.q, f.def) catch return .unknown) |_| .unknown else .nothing;
     }

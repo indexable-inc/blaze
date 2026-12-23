@@ -117,6 +117,10 @@ const Glue = struct {
         const args = try s.ts.list(&.{.of(.ty, t)});
         if (try solver.selectImpl(tr, args) == null) return null;
         const id = try dropMethod(s.ts, solver.q, tr);
+        if (comptime @hasDecl(@TypeOf(solver.*), "provider")) if (s.form == .open) {
+            const from = try solver.provider(id, args) orelse return error.GapMissingDestructorImpl;
+            return try s.ts.make(.{ .fn_def = .{ .def = from.def, .args = from.args } });
+        };
         const inst = try types.select.resolveInstance(solver, id, args);
         if (inst.def == id) {
             const node = solver.q.node(id);

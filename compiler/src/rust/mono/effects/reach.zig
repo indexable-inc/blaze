@@ -152,6 +152,8 @@ pub const Effects = struct {
     /// World records do not cache what a signature adds.
     question: Question = .world,
     program: ?Program = null,
+    /// Calls from the first to the second that happen only when the caller picks a certain type.
+    special: std.ArrayList([2]u32) = .empty,
     /// Bodies that traits give, asked about themselves.
     bodies: Map(Node, void) = .empty,
     filter: ?flow.Filter = null,
@@ -478,6 +480,14 @@ const One = struct {
         o.unknown();
     }
 
+    /// Whether a call of `f` asks an object, though an impl for all types would fit it too.
+    fn objects(o: *One, f: Item) !bool {
+        const args = o.e.ts.items(f.args);
+        if (args.len == 0 or args[0].sort != .ty or o.e.ts.tag(args[0].term()) != .dynamic) return false;
+        for ((try types.select.vtable(&o.solver, o.a, args[0].term())).methods) |m| if (m.def == f.def) return true;
+        return false;
+    }
+
     /// Whether only the caller of the generic function knows which type `t` is.
     fn theirs(o: *One, t: T) !bool {
         const ts = o.e.ts;
@@ -674,7 +684,26 @@ const One = struct {
                 return o.known(try dispatch.linkName(q, f.def));
             },
             .trait => given: {
-                const from = try o.solver.provider(f.def, f.args) orelse {
+                if (o.e.question != .world and try o.objects(f)) {
+                    if (try o.written(f.def, false)) return;
+                    return o.unknown();
+                }
+                const found = o.solver.provider(f.def, f.args) catch |err| {
+                    if (err != error.AmbiguousImpl or o.e.question == .world) return err;
+                    // A specialized impl can fit too, once the caller has chosen the types.
+                    var several: std.ArrayList(Solver.Body) = .empty;
+                    if (!try o.solver.providers(f.def, f.args, &several)) return err;
+                    for (several.items) |x| {
+                        if (!x.special) {
+                            try o.edge(x.from.def, x.from.args);
+                            continue;
+                        }
+                        const to = try o.e.node(try o.e.ts.make(.{ .fn_def = .{ .def = x.from.def, .args = x.from.args } }), o.env);
+                        try o.e.special.append(o.e.a, .{ @intCast(o.e.owns.items.len), @backingInt(to) });
+                    }
+                    return;
+                };
+                const from = found orelse {
                     if (o.e.ts.tag(o.e.ts.items(f.args)[0].term()) == .dynamic) {
                         if (try o.written(f.def, false)) return;
                         return o.unknown();
@@ -811,6 +840,12 @@ const One = struct {
         pub fn ts(c: Calls) ty.Types {
             return c.one.e.ts;
         }
+        /// Code moves the parts of a wrapped pointer one by one, and casts some.
+        pub fn rebuilds(c: Calls, t: T) !bool {
+            if (c.one.e.question != .contract) return false;
+            const made = try c.whole(t) orelse return true;
+            return c.ts().tag(made) != .ref and c.ts().tag(made) != .ptr;
+        }
         pub fn isNonNull(c: Calls, d: Def) bool {
             return c.one.e.q.langOf(d) == .non_null;
         }
@@ -888,7 +923,22 @@ const One = struct {
                 if (ts.tag(words) != .tuple) return o.callableEdge(words);
                 for (ts.items(ts.get(words).tuple.elems)) |word| try o.callableEdge(word.term());
             },
-            .bits, .vector, .binary, .unchecked, .checked, .fact, .value_fact, .field_offset, .table_fact, .check, .read, .write, .transmute, .use, .skip, .box_write, .mask, .type_id, .reflection, .type_name, .code_of, .float_to_int, .int_to_int, .discriminant, .metadata, .raw_ptr, .element, .copy, .swap, .assume, .unreachable_, .caller_location, .vendor, .distance, .raw_equal, .three_way, .va_arg => {},
+            .bits, .binary, .unchecked, .checked, .fact, .value_fact, .field_offset, .table_fact, .check, .read, .write, .use, .skip, .reflection, .type_name, .code_of, .float_to_int, .int_to_int, .discriminant, .element, .swap, .assume, .unreachable_, .caller_location, .distance, .raw_equal, .va_arg => {},
+            // The code of a program has a cast or a copy in place of each, and `flow.zig` counts those.
+            .vector, .vendor, .box_write, .mask, .type_id, .metadata, .copy, .three_way => if (o.e.question == .contract) {
+                o.own.bits |= row.bit(.state);
+            },
+            .transmute, .raw_ptr => if (o.e.question == .contract) {
+                const ts = o.e.ts;
+                const given = ts.items(args);
+                const from, const to, const same = if (rule == .transmute)
+                    .{ given[0].term(), given[1].term(), true }
+                else
+                    .{ given[1].term(), given[0].term(), given[2].term() == T.unit };
+                if (rule == .raw_ptr and given[2].term() == T.usize) return;
+                const calls: Calls = .{ .one = o, .args = T.no_args };
+                if (!same or !flow.shows(calls, from, to)) o.own.bits |= row.bit(.state);
+            },
             .barrier, .volatile_load, .volatile_store, .unaligned_volatile_load, .unaligned_volatile_store, .transfer, .atomic => {
                 o.own.bits |= row.bit(.state);
             },

@@ -88,6 +88,10 @@ build holds, so nothing that is given gets lost. The check compares the two only
 one: then `own.zig` walks the definition with its parameters open. So a record needs no second row, and a program whose rows
 hold for every instance pays nothing.
 
+An impl that is more special than the bounds in scope say runs only when the caller picks such a type, so what it does counts
+for the caller. `Product.audit_rows` checks in tests that every effect of a generic instance is the definition's own or of
+something given.
+
 Where the walk cannot tell (a coroutine, a body that does not lower, an impl that is ambiguous while the types are open) the
 instance's whole row counts as the function's own.
 

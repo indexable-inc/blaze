@@ -32,7 +32,7 @@ fn expect(case: Case) !void {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
-    var out: mono.Product = .{};
+    var out: mono.Product = .{ .audit_rows = true };
     errdefer std.debug.print("{s}\n  {s}\n", .{ case[0], out.fault orelse "" });
     const result = rust.compile.singleEdition(a, try std.mem.concat(a, u8, &.{ header, case[0] }), null, &out, .blaze);
     switch (case[1]) {
@@ -134,6 +134,9 @@ test "rust.ext_effects a bound hides which method runs, and an impl that the fun
         .{ "trait Own { fn one(&self)->i32 / {} { self.two() } fn two(&self)->i32 { 3 } } impl Own for i32 { fn two(&self)->i32 { reads() } } " ++ entry ++ "/ {io} { 3i32.one() }", .{ .row = io } },
         .{ "struct Q; impl Step for Q { fn step(&self)->i32 / {alloc} { reads() } } fn f<T:Step>(x:&T)->i32 / {} { x.step() } " ++ entry ++ "{ f(&Q) }", .{ .fault = "Forbidden effect io in step -> reads -> read" } },
         .{ "trait Any { fn any(&self)->i32; } impl<T> Any for T { fn any(&self)->i32 { reads() } } fn f<T>(x:&T)->i32 / {} { x.any() } " ++ entry ++ "{ f(&3) }", .{ .fault = "Forbidden effect io in f -> any -> reads -> read" } },
+        // Which impl a specialized trait has is the caller's choice where the bounds do not say it.
+        .{ "#![feature(specialization)] trait Any { fn any(&self)->i32; } impl<T> Any for T { default fn any(&self)->i32 { grows() } } impl<T:Step> Any for T { fn any(&self)->i32 { self.step() } } fn f<T>(x:&T)->i32 / {alloc} { x.any() } " ++ entry ++ "/ {io} { let x=Loud; f(&x) }", .{ .row = io } },
+        .{ "#![feature(specialization)] trait Any { fn any(&self)->i32; } impl<T> Any for T { default fn any(&self)->i32 { grows() } } impl<T:Step> Any for T { fn any(&self)->i32 { self.step() } } fn f<T>(x:&T)->i32 / {} { x.any() } " ++ entry ++ "{ f(&3) }", .{ .fault = "Forbidden effect alloc in f -> any -> grows -> grow" } },
         .{ "trait Make { type Out:Step; fn make(&self)->Self::Out; } impl Make for i32 { type Out=Loud; fn make(&self)->Loud { Loud } } fn f<T:Make>(x:&T)->i32 / {} { x.make().step() } " ++ entry ++ "/ {io} { f(&3) }", .{ .row = io } },
     });
 }
