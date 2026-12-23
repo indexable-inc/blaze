@@ -492,7 +492,7 @@ const Lane = struct {
                 .state = f.code.state(),
                 .codes = try flowCodes(l.keep, f.code),
                 .left = if (f.code == .head_temporary) try headText(l.keep, c, f.origin) else "",
-                .right = if (f.lengths) |pair| try lengthGuard(l.keep, c, f.origin, pair) else if (f.code == .index_may_be_outside) try indexGuard(l.keep, c, f.origin) else "",
+                .right = if (f.lengths) |pair| try lengthGuard(l.keep, c, f.origin, .{ pair.left, pair.right }) else if (f.code == .index_may_be_outside) try indexGuard(l.keep, c, f.origin) else "",
                 .through = if (f.through == .empty) "" else l.q.text(f.through),
                 .look_param = f.look_param,
                 .operation = f.operation,

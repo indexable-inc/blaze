@@ -1243,7 +1243,7 @@ pub fn prove(gpa: A, ts: ty.Types, q: anytype, b: *const g.Body, strict: anytype
         }
         if (x == .call and measured and w.entry[i] != null) {
             try w.walk(i);
-            if (w.mismatch) |pair| return .{ .fault = .{ .code = .length_mismatch, .origin = b.blocks[i].origin, .lengths = pair, .zip = w.zip_blocks.contains(i) } };
+            if (w.mismatch) |pair| return .{ .fault = .{ .code = .length_mismatch, .origin = b.blocks[i].origin, .lengths = .{ .left = pair[0], .right = pair[1] }, .zip = w.zip_blocks.contains(i) } };
             if (w.missing_input and strict.at(b.blocks[i].origin))
                 return .{ .fault = .{ .code = .index_may_be_outside, .origin = b.blocks[i].origin } };
         }

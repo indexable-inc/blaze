@@ -16,7 +16,7 @@ pub const Fault = struct {
     binding: ?Origin = null,
     through: @import("../ids.zig").Symbol = .empty,
     look_param: bool = false,
-    lengths: ?[2]u32 = null,
+    lengths: ?struct { left: u32, right: u32 } = null,
     zip: bool = false,
     /// The arithmetic whose result may not fit, or never fits.
     operation: ?Operation = null,
