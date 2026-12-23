@@ -5,7 +5,7 @@ The code is the list of what a package depends on. A file says only what code ca
 | File | Holds | Needed when |
 |---|---|---|
 | `project.bl` at the root | name, default edition, versions of outside crates, features this project turns on | always |
-| `packages/NAME/package.bl` | facts about one package: `edition`, `features`, `default`, `test`, `summary`; or the pin of a tool outside | it has such a fact |
+| `packages/NAME/package.bl` | facts about one package: `edition`, `limit`, `features`, `default`, `test`, `summary`; or the pin of a tool outside | it has such a fact |
 | `blaze.lock` at the root | one sorted line for each outside crate: name, version, digest | an outside crate is used |
 
 A package of the project never has a row in the lock. An outside crate keeps its own Cargo.toml.
