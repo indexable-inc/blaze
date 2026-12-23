@@ -362,7 +362,7 @@ pub const Supervisor = struct {
     }
 
     fn setMode(_: Supervisor, found: Found, mode: u64) Answer {
-        if (mode & (foreign_rights | sticky) != 0) return .{ .refused = .PERM };
+        if (mode & foreign_rights != 0) return .{ .refused = .PERM };
         switch (found) {
             .refused => |e| return .{ .refused = e },
             .above => return .{ .refused = .PERM },
@@ -462,7 +462,6 @@ pub const Stat = [if (builtin.cpu.arch == .x86_64) 144 else 128]u8;
 pub const mode_at = if (builtin.cpu.arch == .x86_64) 24 else 16;
 const directory = 0o40755;
 const foreign_rights = rules.foreign_rights;
-const sticky = 0o1000;
 
 /// The path of a file that this process has open. Empty where it has none that could be granted.
 fn whereabouts(fd: Fd, to: *[4096]u8) S {

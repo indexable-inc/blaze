@@ -652,7 +652,7 @@ const answers = @import("../rust/host/linux_answers.zig");
 const calls =
     \\read write readv writev pread64 pwrite64 preadv pwritev preadv2 pwritev2 openat2 close
     \\close_range lseek stat fstat lstat newfstatat statx statfs fstatfs access faccessat faccessat2 readlink
-    \\readlinkat getcwd chdir fchdir getdents getdents64 mkdir mkdirat rmdir unlink unlinkat rename renameat
+    \\readlinkat getcwd chdir fchdir getdents getdents64 rmdir unlink unlinkat rename renameat
     \\renameat2 link linkat symlink symlinkat truncate ftruncate fallocate fsync fdatasync sync_file_range fadvise64
     \\readahead copy_file_range sendfile splice tee flock dup dup2 dup3 pipe pipe2 umask
     \\fgetxattr getxattr listxattr flistxattr
@@ -911,6 +911,10 @@ test "rust.check the filter of a confined program answers each call" {
         .{ .openat, .{ 0, 0, 0x41, 0o2755 }, refused },
         .{ .openat, .{ 0, 0, 0x410001, 0o4755 }, refused }, // O_TMPFILE
         .{ .openat, .{ 0, 0, 0x200000, 0o4755 }, allow }, // O_PATH
+        .{ .openat, .{ 0, 0, 0x41, 0o1755 }, refused },
+        .{ .mkdirat, .{ 0, 0, 0o777, 0 }, allow },
+        .{ .mkdirat, .{ 0, 0, 0o1777, 0 }, refused },
+        .{ .mkdirat, .{ 0, 0, 0o2755, 0 }, refused },
         .{ .clone, .{ linux.CLONE.THREAD | linux.CLONE.VM, 0, 0, 0 }, allow },
         .{ .clone, .{ linux.CLONE.VM, 0, 0, 0 }, refused },
         .{ .clone3, .{ 0, 0, 0, 0 }, linux.SECCOMP.RET.ERRNO | 38 },

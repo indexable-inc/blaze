@@ -177,9 +177,9 @@ pub const changes =
     \\chmod fchmod fchmodat fchmodat2 chown lchown fchown fchownat utimensat
     \\setxattr lsetxattr fsetxattr removexattr lremovexattr fremovexattr
 ;
-/// Setuid and setgid: others would run the file with this person's rights.
-pub const foreign_rights = 0o6000;
-/// Lets a program open and create files, but never one with `foreign_rights`. `place` is the answer for a file that is open
+/// Setuid, setgid and sticky. With the first two others would run the file with this person's rights.
+pub const foreign_rights = 0o7000;
+/// Lets a program open and create files and make directories, but never one with `foreign_rights`. `place` is the answer for a file that is open
 /// as a mere place. `openat2` has its mode in memory, where no filter sees it.
 pub fn opening(a: A, out: *std.ArrayList(Filter), place: Filter) !void {
     const path: u32 = @bitCast(linux.O{ .PATH = true });
@@ -195,7 +195,13 @@ pub fn opening(a: A, out: *std.ArrayList(Filter), place: Filter) !void {
         .deny,
         place,
     });
-    if (@hasField(linux.SYS, "creat")) try out.appendSlice(a, &.{ Filter.call(@field(linux.SYS, "creat"), 4), .argument(1), .{ .code = Filter.any, .yes = 1, .value = foreign_rights }, .allow, .deny });
+    inline for (.{ .{ "creat", 1 }, .{ "mkdir", 1 }, .{ "mkdirat", 2 } }) |call| if (@hasField(linux.SYS, call[0])) try out.appendSlice(a, &.{
+        Filter.call(@field(linux.SYS, call[0]), 4),
+        .argument(call[1]),
+        .{ .code = Filter.any, .yes = 1, .value = foreign_rights },
+        .allow,
+        .deny,
+    });
 }
 /// Would send a signal of the program's choice to any process of this person, once a file is ready.
 fn quiet(a: A, out: *std.ArrayList(Filter)) !void {
@@ -236,7 +242,7 @@ pub fn descriptors(a: A, out: *std.ArrayList(Filter), net: bool) !void {
 /// go around this filter. What no list names is refused.
 const free =
     \\read write readv writev pread64 pwrite64 preadv pwritev preadv2 pwritev2 close
-    \\close_range lseek fstat fchdir getcwd getdents getdents64 mkdir mkdirat rmdir unlink unlinkat rename renameat
+    \\close_range lseek fstat fchdir getcwd getdents getdents64 rmdir unlink unlinkat rename renameat
     \\renameat2 link linkat symlink symlinkat truncate ftruncate fallocate fsync fdatasync sync_file_range fadvise64
     \\readahead copy_file_range sendfile splice tee flock dup dup2 dup3 pipe pipe2 umask fstatfs
     \\fgetxattr flistxattr
