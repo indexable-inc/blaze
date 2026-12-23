@@ -60,6 +60,10 @@ pub const Times = struct {
     }
 };
 
+fn timing() bool {
+    return !builtin.is_test and @import("../fast/os_fast.zig").envVar("BLAZE_TIMES") != null;
+}
+
 fn threads() !u32 {
     if (builtin.is_test) return 2;
     const value = @import("../fast/os_fast.zig").envVar("BLAZE_JOBS") orelse return @intCast(try std.Thread.getCpuCount());
@@ -146,7 +150,13 @@ const Records = struct {
 
     fn each(of: *anyopaque, db: *session.Database, keeping: ?reuse.Keeping) A.Error!void {
         const x: *Records = @ptrCast(@alignCast(of));
-        for (x.asked) |*one| try one.run(db, keeping);
+        for (x.asked) |*one| {
+            const start = now();
+            try one.run(db, keeping);
+            if (timing()) if (one.made) |result| {
+                std.debug.print("world us {d} made {any}\n", .{ (now() - start) / 1000, result.made });
+            } else |_| {};
+        }
     }
 };
 const Opened = struct {
@@ -182,6 +192,7 @@ fn load(a: A, io: Io, shared: ?*Library, given: S, target: Target, workers: *poo
     judged.* = .{};
     const found = try verdicts.judge(a, backing, io, db, try p.crates(a), &p.plan, p.keys, at, if (opened.program) |x| &x.own else judged, .{ .pool = workers }, how.depth, if (relief) |*r| r.pause() else null, also);
     const whole = now() - built;
+    if (timing()) std.debug.print("us read through names {d} check incl world {d} worker types {d} flow {d} bodies made {d}\n", .{ (built - start) / 1000, whole / 1000, found.typed_ns / 1000, found.flow_ns / 1000, db.memo.bodies.load(.monotonic) });
     const share = @as(f64, @floatFromInt(found.flow_ns)) / @as(f64, @floatFromInt(@max(1, found.typed_ns + found.flow_ns)));
     return .{
         .dir = dir,
@@ -291,6 +302,7 @@ fn openQueries(a: A, io: Io, shared: ?*Library, given: S, target: Target, worker
             above.program = image;
         };
     }
+    const reading = now();
     var p = try ready.open(a, all, io, above, if (settling != null) witness else null);
     errdefer p.release();
     if (p.plan.macros) |m| if (m.sawAll()) {
@@ -306,6 +318,7 @@ fn openQueries(a: A, io: Io, shared: ?*Library, given: S, target: Target, worker
         break :blk db;
     };
     const built = now();
+    if (timing()) std.debug.print("us package parse and names {d}\n", .{(built - reading) / 1000});
     return .{
         .dir = dir,
         .name = std.fs.path.stem(real),
@@ -526,6 +539,8 @@ pub fn world(io: Io, o: WorldOptions, out: *Io.Writer, w: *Io.Writer) !u8 {
         return 2;
     };
     defer if (l.library) |x| keep(x, w);
+    const printing = now();
+    defer if (timing()) std.debug.print("us print {d}\n", .{(now() - printing) / 1000});
     if (asking.units.len == 0) return 2;
     for (asking.units, 0..) |i, n| {
         const unit = l.package.plan.units[i];
@@ -700,7 +715,9 @@ pub fn runTests(io: Io, asked: TestOptions, args: []const S, w: *Io.Writer) !u8 
         try w.print("not run: `{s}` has its own test harness\n", .{name});
         status = 2;
     };
+    const running = now();
     const said = try runMade(a, io, made, asked, args, w);
+    if (timing()) std.debug.print("us lower {d} native {d} link and write {d} run {d}\n", .{ made.times.lower / 1000, made.times.native / 1000, made.times.write / 1000, (now() - running) / 1000 });
     return if (status == 0) said else status;
 }
 
@@ -933,6 +950,7 @@ pub fn program(a: A, io: Io, home: S, target: Target, db: *session.Database, roo
     const lowered = now();
     var hits: usize = 0;
     var image = try @import("../rust/mono/native.zig").compile(a, io, home, target, &product.module, &hits);
+    if (timing()) std.debug.print("native hits {d}/{d}\n", .{ hits, product.module.functions.items.len });
     switch (image) {
         inline else => |*machine| machine.names = try @import("../rust/mono/symbols.zig").of(a, &q, product.owners, machine.fn_byte_offsets.items.len),
     }
