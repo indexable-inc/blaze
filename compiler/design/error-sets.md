@@ -111,7 +111,8 @@ builders would address those directly. Across all prefixes, 1,277 mention
 `heap()`, 657 mention `TestHeap`, 69 acquire a capability with `::need(`,
 32 mention `Io::simulated`, 33 mention `SimWorld::`, and 38 use `.map_err(`.
 These groups overlap. For seeded disk models, `blaze_runtime::test::disk`
-shares the filesystem grant and latency setup.
+returns the isolated host and its filesystem grant. Pass `None` to keep
+the default delay or `Some(us)` for a tape's latency bound.
 
 | Package | Tests before | Prefix lines before | All Blaze lines before | After |
 |---|---:|---:|---:|---:|
@@ -119,8 +120,15 @@ shares the filesystem grant and latency setup.
 | block | 5 | 31 | 5,298 | 5,310 |
 | vfs | 17 | 31 | 7,935 | 7,912 |
 | storage | 8 | 30 | 9,563 | 9,560 |
-| runtime | 684 | 2,358 | 111,106 | 111,073 |
+| runtime | 684 | 2,358 | 111,106 | 111,062 |
 
 The last two columns count all tracked Blaze source lines in each package,
 including new checks. Shared code and examples in sim grew from 27,741 to
 27,873 lines and assert grew from 401 to 407.
+
+Across the source directories of kv, block, vfs and storage plus runtime's
+tests module and its submodules, literal `.map_err(` sites fell from 443
+to 266 and `::need(` sites from 184 to 170. The latter include tests that
+exercise explicit refusal. A task returning a string as data, such as the
+scope test that compares the joined failure with the task's exact message,
+still needs that payload.
