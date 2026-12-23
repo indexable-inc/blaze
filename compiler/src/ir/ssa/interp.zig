@@ -309,7 +309,14 @@ const Frame = struct {
             .nop => {},
             .const_u64 => return .{ .word = x.constVal() },
             .str_ptr => return .{ .rodata = x.lhs },
-            .copy => return v[x.lhs],
+            .copy => {
+                // One that says what is not so was moved to where it does not hold.
+                if (ssa.Known.decode(x)) |k| if (v[x.lhs] == .word) {
+                    const w = v[x.lhs].word;
+                    if (k.nonzero and w == 0 or k.below != 0 and w >= k.below) return error.Unknown;
+                };
+                return v[x.lhs];
+            },
             .param => return if (x.aux < c.params.len) c.params[x.aux] else error.Unknown,
             .stack_alloc => {
                 if (x.aux != NONE) return error.Unknown;

@@ -124,6 +124,8 @@ pub fn runLicmWithFacts(_: Allocator, func: *ssa.Function, scratch: Allocator, c
                         for (func.callArgsOf(i)) |arg| if (inside.get(owner[arg])) break :movable false;
                         break :movable true;
                     },
+                    // Behind a branch it may say what only holds there.
+                    .copy => (inst.rhs == NONE or b == mandatory) and invariantOperands(inst, owner, inside),
                     else => inst.op.isPureValue() and invariantOperands(inst, owner, inside),
                 };
                 if (!invariant) {
@@ -277,4 +279,37 @@ test "LICM hoists invariant float math and in-bounds local stack loads from guar
     try std.testing.expect(std.mem.findScalar(ssa.Op, pre_ops, .load64) != null);
     try std.testing.expect(std.mem.findScalar(ssa.Op, pre_ops, .u64_to_f64) != null);
     try std.testing.expect(std.mem.findScalar(ssa.Op, pre_ops, .fadd) != null);
+}
+
+test "LICM leaves what is known behind a branch behind it" {
+    const a = std.testing.allocator;
+    for ([_]bool{ false, true }) |always| {
+        var b = try ssa.SsaBuilder.init(a, "known", &.{ .u64, .u64, .ptr }, .u64);
+        defer b.deinit();
+        const entry = try b.createBlock();
+        const header = try b.createBlock();
+        const body = try b.createBlock();
+        const latch = try b.createBlock();
+        const exit = try b.createBlock();
+        b.switchToBlock(entry);
+        const p = try b.param(0);
+        const dest = try b.param(2);
+        try b.jump(header);
+        b.switchToBlock(header);
+        const early = if (always) try b.know(p, .{ .nonzero = true }) else p;
+        try b.branch(p, body, latch);
+        b.switchToBlock(body);
+        try b.store64(dest, if (always) early else try b.know(p, .{ .nonzero = true }), 0);
+        try b.jump(latch);
+        b.switchToBlock(latch);
+        try b.branch(try b.load64(dest, 8), header, exit);
+        b.switchToBlock(exit);
+        try b.ret(p);
+        var f = try b.finish();
+        defer f.deinit(a);
+        _ = try runLicm(a, &f);
+        try ssa.validateFunc(a, &f, null);
+        const at = std.mem.findScalar(ssa.Op, f.insts.items(.op), .copy).?;
+        try std.testing.expectEqual(always, at < f.blocks.items[entry].inst_end);
+    }
 }
