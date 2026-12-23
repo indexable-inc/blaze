@@ -152,7 +152,8 @@ fn prefix(p: *P, r: bool) E!I {
             return p.add(at, .{ .expr_unary = .{ .op = op, .value = try rhs(p, r, cast_prec + 1) } });
         },
         .dot_dot, .dot_dot_eq => return range(p, at, .none, p.bump(), r),
-        .l_paren, .l_bracket => return sequence(p),
+        .l_paren => return if (p.namedElement(1)) record(p, at, .none) else sequence(p),
+        .l_bracket => return sequence(p),
         .open_none => {
             _ = p.bump();
             const value = try expr(p);
@@ -162,7 +163,7 @@ fn prefix(p: *P, r: bool) E!I {
         .l_brace => {
             if (p.tokens.editionAt(p.pos).isBlaze() and
                 ((p.identAt(1) and (p.peek(2) == .colon or p.peek(2) == .comma)) or
-                    (p.peek(1) == .dot_dot and p.peek(2) == .r_brace))) return record(p, at, .none);
+                    (p.peek(1) == .dot_dot and p.peek(2) == .r_brace))) return p.fail("write records with parentheses, as in (a: 1, b:)");
             return @import("stmts.zig").block(p, .plain, .none);
         },
         .kw_if, .kw_let, .kw_match, .kw_while, .kw_for, .kw_loop, .lifetime, .kw_break, .kw_continue, .kw_return, .kw_move, .kw_static, .kw_async, .kw_gen, .kw_try, .kw_unsafe, .kw_const, .pipe, .pipe_pipe => return control.atom(p, r),
@@ -353,11 +354,17 @@ fn postfix(p: *P, at: t.Token, base: I) E!I {
 fn arguments(p: *P) E!t.List {
     _ = try p.expect(.l_paren);
     const mark = p.mark();
+    var named = false;
     while (p.tag() != .r_paren) {
         const saved = p.setRow(false);
         defer p.row = saved;
         const at = p.at();
-        const body = try marked(p, false, 0);
+        const field = p.namedElement(0);
+        const update = named and p.tag() == .dot_dot;
+        if (named and !field and !update) return p.fail("positional arguments must precede named arguments");
+        named = named or field;
+        const shorthand = field and shortField(p);
+        const body = if (field) try fieldValue(p, shorthand, true) else try marked(p, false, 0);
         const arg = if (p.row == true) try p.add(at, .{ .expr_closure = .{
             .binder = .{},
             .flags = .{ .row = true },
@@ -365,7 +372,8 @@ fn arguments(p: *P) E!t.List {
             .ret = .none,
             .body = body,
         } }) else body;
-        try p.push(arg);
+        try p.push(if (field) try namedField(p, at, shorthand, arg) else arg);
+        if (update) break;
         if (!p.eat(.comma)) break;
     }
     _ = try p.expect(.r_paren);
@@ -397,7 +405,28 @@ fn sequence(p: *P) E!I {
     const value = if (array) try p.add(at, .{ .expr_array = .{ .elems = list } }) else try p.add(at, .{ .expr_tuple = .{ .elems = list } });
     return wrap(p, at, inner, value);
 }
+fn shortField(p: *P) bool {
+    return p.peek(2) == .comma or p.peek(2) == .r_paren;
+}
+
+fn fieldValue(p: *P, shorthand: bool, argument: bool) E!I {
+    if (shorthand) {
+        const at = p.at();
+        const path = try paths.path(p, .simple);
+        _ = try p.expect(.colon);
+        return p.add(at, .{ .expr_path = .{ .path = path } });
+    }
+    _ = try p.name();
+    _ = try p.expect(.colon);
+    return if (argument) marked(p, false, 0) else expr(p);
+}
+
+fn namedField(p: *P, name: t.Token, shorthand: bool, value: I) E!I {
+    return p.add(name, .{ .expr_struct_field = .{ .attrs = .{}, .name = name, .value = value, .shorthand = if (shorthand) .yes else .no } });
+}
+
 fn record(p: *P, at: t.Token, path: I) E!I {
+    const close: Tag = if (path == .none) .r_paren else .r_brace;
     const saved = p.setRow(null);
     defer p.row = saved;
     _ = p.bump();
@@ -405,10 +434,18 @@ fn record(p: *P, at: t.Token, path: I) E!I {
     const mark = p.mark();
     var rest = false;
     var base: I = .none;
-    while (p.tag() != .r_brace) {
+    while (p.tag() != close) {
         if (p.eat(.dot_dot)) {
-            if (p.tag() == .r_brace) rest = true else base = try expr(p);
+            if (p.tag() == close) rest = true else base = try expr(p);
             break;
+        }
+        if (path == .none) {
+            if (!p.namedElement(0)) return p.fail("expected a named field such as a:");
+            const name = p.at();
+            const shorthand = shortField(p);
+            try p.push(try namedField(p, name, shorthand, try fieldValue(p, shorthand, false)));
+            if (!p.eat(.comma)) break;
+            continue;
         }
         const start = p.at();
         const outer = try attrs(p, false);
@@ -426,7 +463,7 @@ fn record(p: *P, at: t.Token, path: I) E!I {
         try p.push(try p.add(start, .{ .expr_struct_field = .{ .attrs = outer, .name = name, .value = value, .shorthand = if (shorthand) .yes else .no } }));
         if (!p.eat(.comma)) break;
     }
-    _ = try p.expect(.r_brace);
+    _ = try p.expect(close);
     return wrap(p, at, inner, try p.add(at, .{ .expr_struct = .{ .path = path, .fields = try p.finish(mark), .base = base, .rest = if (rest) .yes else .no } }));
 }
 

@@ -207,6 +207,9 @@ pub const Parser = struct {
         const i = p.pos +| offset;
         return i < p.tokens.tags.len and p.tokens.tags[i] != .raw_ident and p.tokens.text.at(i) == comptime symbols.known(s);
     }
+    pub fn namedElement(p: *const Parser, offset: u1) bool {
+        return p.peek(@as(u32, offset) + 1) == .colon and p.identAt(offset) and p.tokens.editionAt(p.pos).isBlaze();
+    }
     pub fn ident(p: *const Parser) bool {
         return p.identAt(0);
     }

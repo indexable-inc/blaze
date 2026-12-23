@@ -296,3 +296,25 @@ test "rust.syntax sealed qualifies only a Blaze 2027 struct or union" {
         _ = try fixture.read(ed, .file, "struct sealed { sealed: u32 }", null);
     }
 }
+
+test "rust.syntax names distinguish records from tuples and follow positional arguments" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const fixture = try Fixture.init(arena.allocator());
+    const call = try fixture.read(.blaze2027, .whole_expr, "open(p, create:, options: (a:, b: 1))", null);
+    const args = call.tree.list(call.tree.as(.expr_call, call.node).args);
+    try equal(3, args.len);
+    try equal(.expr_path, call.tree.tag(args[0]));
+    try equal(.yes, call.tree.as(.expr_struct_field, args[1]).shorthand);
+    const options = call.tree.as(.expr_struct_field, args[2]).value;
+    try equal(2, call.tree.as(.expr_struct, options).fields.len);
+    const ty = try fixture.read(.blaze2027, .whole_ty, "(a: T, b: U = 1)", null);
+    try equal(.ty_record, ty.tree.tag(ty.node));
+    for ([_][]const u8{ "(a:, b: x, ..)", "S(a:, b: x, ..)", "S { a, b: x, .. }" }) |src| {
+        const pat = try fixture.read(.blaze2027, .whole_pat, src, null);
+        try equal(.yes, pat.tree.as(.pat_struct, pat.node).rest);
+    }
+    _ = try fixture.read(.blaze2027, .whole_expr, "open(create:, p)", "positional arguments");
+    _ = try fixture.read(.blaze2027, .whole_expr, "{ a: 1 }", "parentheses");
+    _ = try fixture.read(.rust2024, .whole_expr, "(a: 1)", "");
+}

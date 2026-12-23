@@ -60,10 +60,12 @@ fn primary(p: *P, plus: bool) E!t.Index {
             _ = try p.expect(.close_none);
             return inner;
         },
-        .l_brace => if (p.tokens.editionAt(p.pos).isBlaze()) {
+        .l_brace => if (p.tokens.editionAt(p.pos).isBlaze()) return p.fail("write record types with parentheses, as in (a: T)"),
+        .l_paren => {
+            if (!p.namedElement(1)) return tuple(p, plus);
             _ = p.bump();
             const mark = p.mark();
-            while (p.tag() != .r_brace) {
+            while (p.tag() != .r_paren) {
                 const name = try p.name();
                 _ = try p.expect(.colon);
                 const field = try ty(p);
@@ -71,7 +73,7 @@ fn primary(p: *P, plus: bool) E!t.Index {
                 try p.push(try p.add(name, .{ .field = .{ .attrs = .{}, .vis = .none, .name = p.opt(name), .flags = .{}, .ty = field, .default = default } }));
                 if (!p.eat(.comma)) break;
             }
-            _ = try p.expect(.r_brace);
+            _ = try p.expect(.r_paren);
             return p.add(at, .{ .ty_record = .{ .elems = try p.finish(mark) } });
         },
         .kw_const => if (p.tokens.editionAt(p.pos).isBlaze() and p.peek(1) == .l_brace) {
@@ -100,7 +102,6 @@ fn primary(p: *P, plus: bool) E!t.Index {
             _ = try p.expect(.r_bracket);
             return p.add(at, .{ .ty_array = .{ .elem = elem, .len = len } });
         },
-        .l_paren => return tuple(p, plus),
         .kw_impl => {
             _ = p.bump();
             return p.add(at, .{ .ty_impl = .{ .bounds = try objectBounds(p, plus) } });
