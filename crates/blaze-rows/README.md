@@ -39,6 +39,19 @@ sort it bounds the heap to n rows. With `-.size`, a file that cannot win needs
 no output path or row unless a check requires it. Listings are buffered separately
 for name order. Statistics and cost estimates are out of scope.
 
+## Channels
+
+`channels()` lists [channels](../blaze-channel/README.md) in name order.
+Each row has `name`, `shape` and `rows`. An empty channel has zero rows.
+Listing an absent directory returns no rows.
+
+```rust
+let jobs = channel("jobs")?;
+jobs.send("build")?;
+let messages = jobs.rows().run()?;
+channels().where(.rows > 0).sort(.rows).show()?;
+```
+
 ## Search and change files
 
 ```rust
