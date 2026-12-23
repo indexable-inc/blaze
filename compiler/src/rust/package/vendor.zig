@@ -125,12 +125,34 @@ pub const Vendor = struct {
 
     pub fn newest(v: *Vendor, name: S, range: S) !?S {
         const req = sv.Req.parse(range) catch return null;
-        const available = v.records(name) catch |err| {
-            if (err == error.MissingIndex) return null;
-            return err;
+        // Suggestions never refresh the index, even in the download pass.
+        const local = try v.candidates(name);
+        for (local.records.items) |r| if (req.matches(r.version)) return r.text;
+        const previous = v.cache.last_missing;
+        defer v.cache.last_missing = previous;
+        const available: []const Record = v.cache.records(name) catch |err| blk: {
+            if (err != error.MissingIndex) return err;
+            break :blk &.{};
         };
-        for (available) |r| if (!r.yanked and req.matches(r.version)) return r.text;
-        return null;
+        var best: ?S = null;
+        for (available) |r| if (!r.yanked and req.matches(r.version)) {
+            best = r.text;
+            break;
+        };
+        const root = std.fs.path.dirname(v.root) orelse return error.InvalidPath;
+        const pins = try @import("project_lock.zig").preferences(v.a, v.cache.io, root);
+        var ids = pins.registry.keyIterator();
+        while (ids.next()) |id| {
+            if (!mem.eql(u8, id.name, name)) continue;
+            const version = sv.Version.parse(id.version) catch continue;
+            if (!req.matches(version)) continue;
+            if (best) |prior| {
+                const order = version.order(try sv.Version.parse(prior));
+                if (order == .lt or (order == .eq and !mem.lessThan(u8, prior, id.version))) continue;
+            }
+            best = id.version;
+        }
+        return best;
     }
 };
 
@@ -154,4 +176,6 @@ test "rust.package vendor suggests the newest matching local version and reads i
     const list = try v.records("a-b");
     try t.expectEqualStrings("2.0.0", (try v.registry("a-b", list[0])).version);
     try t.expect(try v.newest("absent", "*") == null);
+    try tmp.dir.writeFile(t.io, .{ .sub_path = "blaze.lock", .data = "known 2.4.0 " ++ "0000000000000000000000000000000000000000000000000000000000000000" ++ "\n" });
+    try t.expectEqualStrings("2.4.0", (try v.newest("known", "2")).?);
 }
