@@ -1122,6 +1122,25 @@ pub fn method(c: anytype, e: Expr, x: Method, expected: ?T) anyerror!T {
     const receiver = try known(c, try c.expr(x.receiver, null));
     if (receiver == T.err) return callUnknown(c, x.args);
     const sig = try select(c, e, x, receiver);
+    // Receiver lookup selects the declaration. Only retry sites that could
+    // omit fields, and remember the result across retries of the same body.
+    if (comptime @hasField(@TypeOf(c.*), "choices") and @hasDecl(@TypeOf(c.q.*), "source")) {
+        if (c.choices) |choices| {
+            const at = c.b.expr_origins[@backingInt(e)];
+            const target = c.resolution[@backingInt(e)].item.def;
+            if (c.b.editionAt(at).isBlaze() and !target.isMade() and !choices.methods.contains(at.place)) {
+                const parts = c.ts.items(c.ts.get(sig).sig.tys);
+                const partial = for (c.b.list(x.args)) |arg| {
+                    const node = c.b.exprs[@backingInt(arg)];
+                    if (node == .tuple and node.tuple.labels != .empty) break true;
+                } else false;
+                if ((partial or parts.len > x.args.len + 2) and @import("../../items/methods.zig").hasDefaults(c.q, target)) {
+                    try choices.methods.put(c.a, at.place, target);
+                    return error.RelowerBody;
+                }
+            }
+        }
+    }
     return arguments(c, e, x.args, sig, true, try given.implicit(c, c.resolution[@backingInt(e)].item.def), expected);
 }
 

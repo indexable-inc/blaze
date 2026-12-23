@@ -62,6 +62,7 @@ pub const Choices = struct {
     pending: IdMap(E, Site) = .empty,
     borrowed: IdMap(Place, Place) = .empty,
     widen: IdMap(Place, void) = .empty,
+    methods: IdMap(Place, ids.Def) = .empty,
 };
 
 pub fn lowerWithChoices(a: A, names: anytype, owner: ids.Def, symbols: *Symbols, choices: ?*Choices) Error!h.Body {
@@ -756,6 +757,16 @@ fn Builder(comptime Names: type) type {
             }
             return b.sequence(E, x.args, mode);
         }
+        fn methodArguments(b: *B, i: I, list: t.List) Error!h.Range(E) {
+            const mode = b.implicitMode(i);
+            if (comptime @TypeOf(b.names.*) == @import("../../names/crate.zig").Crate) {
+                if (b.choices) |choices| if (choices.methods.get(b.placeOf(i))) |target| {
+                    if (try b.recordArguments(i, list, target, mode, 1)) |args| return args;
+                };
+            }
+            return b.sequence(E, list, mode);
+        }
+
         // Only a resolved declaration can supply defaults. In particular,
         // a function pointer with the same signature has no defaults.
         fn recordArguments(b: *B, i: I, list: t.List, target: ids.Def, mode: t.Mode, receiver: u32) Error!?h.Range(E) {
@@ -781,7 +792,6 @@ fn Builder(comptime Names: type) type {
                 const fields = recordFields(tr, param);
                 if (pos >= nodes.len) {
                     if (fields.len == 0) return null;
-                    for (fields) |field| if (tr.as(.field, field).default == .none) return null;
                     found = true;
                 } else if (fields.len != 0 and b.tree().tag(nodes[pos]) == .expr_struct) found = true;
             }
@@ -972,7 +982,7 @@ fn Builder(comptime Names: type) type {
                     const callee = try b.expr(x.callee);
                     return b.call(i, .{ .call = .{ .callee = callee, .args = try b.callArguments(i, x, callee) } });
                 },
-                .expr_method => |x| return b.call(i, .{ .method = .{ .receiver = try b.expr(x.receiver), .name = b.text(x.name), .args_generic = if (x.generics == .none) null else &(try b.genericArgs(x.generics, 0))[0], .args = try b.sequence(E, x.args, b.implicitMode(i)) } }),
+                .expr_method => |x| return b.call(i, .{ .method = .{ .receiver = try b.expr(x.receiver), .name = b.text(x.name), .args_generic = if (x.generics == .none) null else &(try b.genericArgs(x.generics, 0))[0], .args = try b.methodArguments(i, x.args) } }),
                 .expr_field => |x| .{ .field = .{ .value = try b.expr(x.value), .name = try b.fieldName(x.name, x.part) } },
                 .expr_member => |x| .{ .member = .{ .value = try b.expr(x.value), .member = try b.expr(x.member) } },
                 .expr_index => |x| .{ .index = .{ .value = try b.expr(x.value), .index = try b.expr(x.index) } },
@@ -1017,7 +1027,7 @@ fn Builder(comptime Names: type) type {
                 .expr_repeat => |x| .{ .repeat = .{ .value = try b.expr(x.value), .len = try b.child(x.len) } },
                 .expr_struct => |x| blk: {
                     if (x.path == .none) {
-                        if (x.rest == .yes or x.base != .none) return error.ExpressionSyntax;
+                        if (x.base != .none) return error.ExpressionSyntax;
                         break :blk .{ .tuple = try b.namedTuple(E, try b.active(x.fields), {}) };
                     }
                     const enabled = try b.active(x.fields);

@@ -746,3 +746,14 @@ test "rust.ext_named a default and separate arguments emit the same AArch64 inst
     }
     try std.testing.expectEqualSlices(u32, words[0], words[1]);
 }
+
+test "rust.ext_named a method takes its defaults from the trait" {
+    try expectSourceIn(.blaze,
+        \\trait Read { fn read(&self, opts: { value: i32 = 17 }) -> i32; }
+        \\struct Reader;
+        \\impl Read for Reader {
+        \\    fn read(&self, opts: { value: i32 }) -> i32 { opts.value }
+        \\}
+        \\fn f() -> i32 { Reader.read() }
+    , 17);
+}
