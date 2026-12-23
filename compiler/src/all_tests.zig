@@ -148,6 +148,7 @@ comptime {
     _ = @import("project/inputs.zig");
     _ = @import("project/library_image.zig");
     _ = @import("project/library_names.zig");
+    _ = @import("project/passed.zig");
     _ = @import("project/program_image.zig");
     _ = @import("project/replay.zig");
     _ = @import("project/report.zig");
@@ -226,6 +227,8 @@ comptime {
     _ = @import("rust/host/text.zig");
     _ = @import("rust/host/tool_broker.zig");
     _ = @import("rust/host/undecided.zig");
+    _ = @import("rust/host/windows_acts.zig");
+    _ = @import("rust/host/windows_box.zig");
     _ = @import("rust/ids.zig");
     _ = @import("rust/intern.zig");
     _ = @import("rust/items/generics.zig");

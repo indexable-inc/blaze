@@ -1711,8 +1711,8 @@ pub const Queue = struct {
         if (self.asks) |asks| try asks.add(.personality);
         const asks = self.mute();
         defer self.asks = asks;
-        // Windows raises structured exceptions, which need funclets in place of pads.
-        if (ssa.convention.host == .win64) return error.GapUnwindRuntime;
+        // Windows raises structured exceptions, for which nothing writes tables yet.
+        if (self.out.target == .win64) return error.GapUnwindRuntime;
         if (self.out.module.personality != null) return;
         const d = self.q.lang(.eh_personality) orelse return;
         const key = try self.ts.make(.{ .fn_def = .{ .def = d, .args = T.no_args } });

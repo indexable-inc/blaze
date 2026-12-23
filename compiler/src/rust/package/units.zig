@@ -108,8 +108,9 @@ fn enabled(n: m.Node, t: m.Target) !bool {
 }
 
 /// Where a build writes the program `name` of the package in `dir`.
-pub fn program(a: A, dir: S, name: S) !S {
-    return std.fs.path.join(a, &.{ dir, "target", "blaze", name });
+pub fn program(a: A, dir: S, name: S, triple: S) !S {
+    const file = if (std.mem.find(u8, triple, "-windows-") == null) name else try std.mem.concat(a, u8, &.{ name, ".exe" });
+    return std.fs.path.join(a, &.{ dir, "target", "blaze", file });
 }
 /// With a program's name after it: what tells a test where that program is, as it is compiled and as it runs.
 pub const program_env = "CARGO_BIN_EXE_";
@@ -173,7 +174,7 @@ const Plan = struct {
         try env.append(a, .{ .name = "CARGO_CRATE_NAME", .value = name });
         if (t.kind == .bin) try env.append(a, .{ .name = "CARGO_BIN_NAME", .value = t.name });
         if (t.kind == .@"test") for (n.pkg.targets) |p| if (p.kind == .bin and try enabled(n, p)) {
-            try env.append(a, .{ .name = try std.mem.concat(a, u8, &.{ program_env, p.name }), .value = try program(a, n.pkg.dir, p.name) });
+            try env.append(a, .{ .name = try std.mem.concat(a, u8, &.{ program_env, p.name }), .value = try program(a, n.pkg.dir, p.name, triple) });
         };
         if (n.root) try env.append(a, .{ .name = "CARGO_PRIMARY_PACKAGE", .value = "1" });
         var flags: std.ArrayList(S) = .empty;
@@ -314,7 +315,7 @@ test "rust.package units order scripts, libraries, binaries and dev cycles" {
     var told: usize = 0;
     for (starting[5].env) |v| if (std.mem.startsWith(u8, v.name, program_env)) {
         try std.testing.expectEqualStrings(program_env ++ "run-app", v.name);
-        try std.testing.expectEqualStrings(try program(a, "app", "run-app"), v.value);
+        try std.testing.expectEqualStrings(try program(a, "app", "run-app", m.machine), v.value);
         told += 1;
     };
     try expect(told == 1);
@@ -388,18 +389,20 @@ test "rust.package a package for the host and the program is one crate where bot
     const lib: m.Target = .{ .kind = .lib, .name = "both", .path = "src/lib.rs" };
     const both: m.Package = .{ .name = "both", .version = "1.0.0", .dir = "both", .targets = &.{ lib, .{ .kind = .build, .name = "build-script-build", .path = "build.rs" } } };
     const app: m.Package = .{ .name = "app", .version = "1.0.0", .dir = "app", .deps = &.{ .{ .name = "both", .package = "both" }, .{ .name = "both", .package = "both", .kind = .build } }, .targets = &.{ .{ .kind = .lib, .name = "app", .path = "src/lib.rs" }, .{ .kind = .build, .name = "build-script-build", .path = "build.rs" } } };
-    for ([_][]const S{ &.{}, &.{"more"} }, [_]usize{ 4, 6 }) |features, count| {
+    for ([_][]const S{ &.{}, &.{"more"} }, [_]bool{ true, false }) |features, same| {
+        // Scripts unwind, and a program for this machine may not.
+        const one = same and try cfg.panic(m.machine, .target) == .unwind;
         const nodes = [_]m.Node{
             .{ .pkg = app, .root = true, .host = false, .features = &.{}, .edges = &.{ .{ .dep = 0, .node = 1 }, .{ .dep = 1, .node = 2 } } },
             .{ .pkg = both, .root = false, .host = false, .features = &.{}, .edges = &.{} },
             .{ .pkg = both, .root = false, .host = true, .features = features, .edges = &.{} },
         };
         const units = try emit(a, &nodes, .own);
-        try std.testing.expectEqual(count, units.len);
+        try std.testing.expectEqual(@as(usize, if (one) 4 else 6), units.len);
         const app_lib = units[units.len - 1];
         const own = app_lib.dependencies[0].unit;
         // The name of a compiled script or macro stays the same when the program uses its crates too.
-        try std.testing.expectEqual(features.len == 0, units[own].host);
-        try std.testing.expectEqual(features.len == 0, units[app_lib.build_script.?].dependencies[0].unit == own);
+        try std.testing.expectEqual(one, units[own].host);
+        try std.testing.expectEqual(one, units[app_lib.build_script.?].dependencies[0].unit == own);
     }
 }

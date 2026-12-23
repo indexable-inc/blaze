@@ -1013,7 +1013,7 @@ pub fn make(a: A, io: Io, home: S, lib: ?*Library, o: BuildOptions, workers: *po
         const out = (if (at < asked) o.output else null) orelse blk: {
             // As with Cargo, a test lies in a folder beside the programs: some look for theirs at `../NAME`.
             const place = if (l.package.plan.units[i].harness) try std.fs.path.join(a, &.{ "deps", name }) else name;
-            const file = try @import("../rust/package/units.zig").program(a, l.dir, place);
+            const file = try @import("../rust/package/units.zig").program(a, l.dir, place, target.triple());
             try Io.Dir.cwd().createDirPath(io, std.fs.path.dirname(file).?);
             // The package's own scripts and macros do not depend on what is in there.
             Io.Dir.cwd().writeFile(io, .{ .sub_path = try std.fs.path.join(a, &.{ l.dir, "target", "CACHEDIR.TAG" }), .data = "Signature: 8a477f597d28d172789f06886806bc55\n# blaze and cargo can make all of this again.\n", .flags = .{ .exclusive = true } }) catch |err| if (err != error.PathAlreadyExists) return err;
@@ -1064,7 +1064,7 @@ pub fn testsOf(a: A, t: @FieldType(project.Unit, "target")) !S {
 
 /// Its store keeps the machine code of functions from one build to the next.
 pub fn userHome() !S {
-    return std.mem.span(@import("../fast/os_fast.zig").getenv("HOME") orelse return error.MissingHome);
+    return @import("../fast/os_fast.zig").home() orelse return error.MissingHome;
 }
 
 /// `tests`: those of a harness.
@@ -1439,6 +1439,8 @@ test "rust.check run finds non-default members by package name and refuses ambig
 
 test "rust.check a test starts its package's programs, and they are as confined as it is" {
     confined.supported() catch return error.SkipZigTest;
+    // Its program knows POSIX only. rust/host/windows_acts.zig tries the same there.
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
     if (Target.host == null) return error.SkipZigTest;
     const t = std.testing;
     var tmp = t.tmpDir(.{});
@@ -1518,8 +1520,8 @@ test "rust.check a test starts its package's programs, and they are as confined 
     errdefer std.debug.print("{s}", .{out.written()});
     try t.expectEqual(0, try build(t.io, .{ .dir = root }, &out.writer));
     const units = @import("../rust/package/units.zig");
-    const app = try units.program(a, root, "app");
-    const helper = try units.program(a, root, "helper");
+    const app = try units.program(a, root, "app", checked.triple());
+    const helper = try units.program(a, root, "helper", checked.triple());
     // Before Linux 6.12 it cannot end what it started.
     const all: u8 = if (builtin.os.tag == .linux and !@import("../rust/host/linux_rules.zig").scopes()) 6 else 42;
     const other: S = if (builtin.os.tag == .macos) "/usr/bin/true" else "/bin/true";
@@ -1531,6 +1533,8 @@ test "rust.check a test starts its package's programs, and they are as confined 
 
 test "rust.check run builds a program and confines it" {
     confined.supported() catch return error.SkipZigTest;
+    // Its program knows POSIX only. rust/host/windows_acts.zig tries the same there.
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
     if (Target.host == null) return error.SkipZigTest;
     const t = std.testing;
     var tmp = t.tmpDir(.{});
@@ -1628,11 +1632,13 @@ test "rust.check build writes a program for every target from any machine" {
         \\// Without a library nothing says what a panic does, so this calls no Rust function.
         \\#[cfg(target_os = "macos")] const SYSTEM: i32 = 1;
         \\#[cfg(target_os = "linux")] const SYSTEM: i32 = 2;
+        \\#[cfg(target_os = "windows")] const SYSTEM: i32 = 3;
         \\#[cfg(target_arch = "x86_64")] const MACHINE: i32 = 10;
         \\#[cfg(target_arch = "aarch64")] const MACHINE: i32 = 20;
         \\const CODE: i32 = -SYSTEM - MACHINE;
         \\#[used] #[cfg_attr(target_os = "macos", unsafe(link_section = "__DATA,__mod_init_func"))]
         \\#[cfg_attr(target_os = "linux", unsafe(link_section = ".init_array.00099"))]
+        \\#[cfg_attr(target_os = "windows", unsafe(link_section = ".CRT$XCU"))]
         \\static START: extern "C" fn() = { extern "C" fn start() {} start };
         \\#[unsafe(no_mangle)] extern "C" fn main() -> i32 { unsafe { abs(CODE) } }
     });
@@ -1642,15 +1648,16 @@ test "rust.check build writes a program for every target from any machine" {
     try tmp.dir.writeFile(t.io, .{ .sub_path = "made/Cargo.toml", .data = "[package]\nname='made'\nversion='1.0.0'\nedition='2024'\n[lib]\nproc-macro=true\n[dependencies]\nused={path='../used'}\n" });
     try tmp.dir.writeFile(t.io, .{ .sub_path = "made/src/lib.rs", .data = "#[proc_macro_derive(Give)] pub fn give(i: u8) -> u8 { used::HERE; i }" });
     try tmp.dir.writeFile(t.io, .{ .sub_path = "used/Cargo.toml", .data = "[package]\nname='used'\nversion='1.0.0'\nedition='2024'\n" });
-    const here_only = try std.fmt.allocPrint(a, "#[cfg(all(target_os = \"{s}\", target_arch = \"{s}\"))] pub const HERE: u8 = 1;", .{ if (std.mem.endsWith(u8, checked.triple(), "darwin")) "macos" else "linux", checked.triple()[0..std.mem.findScalar(u8, checked.triple(), '-').?] });
+    const here_only = try std.fmt.allocPrint(a, "#[cfg(all(target_os = \"{s}\", target_arch = \"{s}\"))] pub const HERE: u8 = 1;", .{ if (std.mem.endsWith(u8, checked.triple(), "darwin")) "macos" else if (std.mem.endsWith(u8, checked.triple(), "msvc")) "windows" else "linux", checked.triple()[0..std.mem.findScalar(u8, checked.triple(), '-').?] });
     try tmp.dir.writeFile(t.io, .{ .sub_path = "used/src/lib.rs", .data = here_only });
     const root = try tmp.dir.realPathFileAlloc(t.io, "app", a);
-    for (std.enums.values(Target), [_]S{ "\xcf\xfa\xed\xfe", "\x7fELF", "\x7fELF" }, [_]u8{ 21, 22, 12 }) |target, magic, code| {
-        const file = try std.fs.path.join(a, &.{ root, @tagName(target) });
+    for (std.enums.values(Target), [_]S{ "\xcf\xfa\xed\xfe", "\x7fELF", "\x7fELF", "MZ\x00\x00" }, [_]u8{ 21, 22, 12, 13 }) |target, magic, code| {
+        const name = try std.mem.concat(a, u8, &.{ @tagName(target), target.ending() });
+        const file = try std.fs.path.join(a, &.{ root, name });
         var out = Io.Writer.Allocating.init(a);
         errdefer std.debug.print("{t}: {s}", .{ target, out.written() });
         try t.expectEqual(0, try build(t.io, .{ .dir = root, .output = file, .target = target }, &out.writer));
-        const bytes = try tmp.dir.readFileAlloc(t.io, try std.fs.path.join(a, &.{ "app", @tagName(target) }), a, .unlimited);
+        const bytes = try tmp.dir.readFileAlloc(t.io, try std.fs.path.join(a, &.{ "app", name }), a, .unlimited);
         try t.expectEqualStrings(magic, bytes[0..4]);
         if (target != Target.host) {
             try t.expectError(error.GapConfinedRunner, run(t.io, .{ .build = .{ .dir = root, .target = target } }, &.{}, &out.writer));
@@ -1676,9 +1683,9 @@ test "rust.check a program that uses std runs" {
     // Elsewhere the ladder's run rung builds programs like this one, and this takes long without optimisation.
     const named = @import("../fast/os_fast.zig").envVar("BLAZE_STD");
     if (named == null and builtin.os.tag != .linux) return error.SkipZigTest;
-    const source = named orelse try session.pinned(a);
-    Io.Dir.cwd().access(t.io, source, .{}) catch |err| {
-        std.debug.print("no source of the standard library in {s}: name one in BLAZE_STD, as .github/workflows/ci.yml does\n", .{source});
+    const place = named orelse try session.pinned(a);
+    const source = Io.Dir.cwd().realPathFileAlloc(t.io, place, a) catch |err| {
+        std.debug.print("no source of the standard library in {s}: name one in BLAZE_STD, as .github/workflows/ci.yml does\n", .{place});
         return err;
     };
     var tmp = t.tmpDir(.{});
@@ -1702,12 +1709,7 @@ test "rust.check a program that uses std runs" {
         \\    });
         \\    println!("{:?} {}", named.unwrap().join().unwrap(), receive.recv().unwrap());
         \\    println!("{:?}", std::fs::read("/no/such/file").map_err(|e| e.kind()));
-        \\    std::panic::set_hook(Box::new(|p| println!("panic at line {}", p.location().unwrap().line())));
-        \\    println!("{}", std::panic::catch_unwind(|| deep(2, &[7])).is_err());
-        \\    let e = thread::spawn(|| { let _l = Loud("thread"); panic!("told {}", std::env::args().count()) }).join().unwrap_err();
-        \\    println!("{:?}", e.downcast_ref::<String>());
-        \\    let again = std::panic::catch_unwind(|| { let _l = Loud("outer"); let e = std::panic::catch_unwind(|| panic!("in")).unwrap_err(); std::panic::resume_unwind(e) });
-        \\    println!("{:?}", again.unwrap_err().downcast_ref::<&str>());
+        \\    #[cfg(panic = "unwind")] panics();
         \\    #[cfg(target_arch = "aarch64")]
         \\    {
         \\        use core::arch::aarch64::{vld1q_u8, vpaddlq_u8, vst1q_u16};
@@ -1721,6 +1723,14 @@ test "rust.check a program that uses std runs" {
         \\        println!("vpaddlq_u8 {}", sums[0]);
         \\    }
         \\    std::process::exit(37);
+        \\}
+        \\#[cfg(panic = "unwind")] fn panics() {
+        \\    std::panic::set_hook(Box::new(|p| println!("panic at line {}", p.location().unwrap().line())));
+        \\    println!("{}", std::panic::catch_unwind(|| deep(2, &[7])).is_err());
+        \\    let e = thread::spawn(|| { let _l = Loud("thread"); panic!("told {}", std::env::args().count()) }).join().unwrap_err();
+        \\    println!("{:?}", e.downcast_ref::<String>());
+        \\    let again = std::panic::catch_unwind(|| { let _l = Loud("outer"); let e = std::panic::catch_unwind(|| panic!("in")).unwrap_err(); std::panic::resume_unwind(e) });
+        \\    println!("{:?}", again.unwrap_err().downcast_ref::<&str>());
         \\}
     });
     const dir = try tmp.dir.realPathFileAlloc(t.io, ".", a);
@@ -1738,9 +1748,10 @@ test "rust.check a program that uses std runs" {
     try t.expectEqualStrings("", got.stderr);
     const neon = if (builtin.cpu.arch == .aarch64) "vpaddlq_u8 510\n" else "";
     try t.expectEqualStrings("hello one+two\n328350 1.41\nSome(6) dropped with its thread\nErr(NotFound)\n" ++
-        "panic at line 6\ndrop deep\ndrop deep\ndrop deep\ntrue\n" ++
-        "panic at line 21\ndrop thread\nSome(\"told 3\")\n" ++
-        "panic at line 23\ndrop outer\nSome(\"in\")\n" ++ neon, got.stdout);
+        // A Windows target has no unwinding yet.
+        (if (builtin.os.tag == .windows) "" else "panic at line 6\ndrop deep\ndrop deep\ndrop deep\ntrue\n" ++
+            "panic at line 37\ndrop thread\nSome(\"told 3\")\n" ++
+            "panic at line 39\ndrop outer\nSome(\"in\")\n") ++ neon, got.stdout);
     try @import("../fast/exits.zig").expect(a, file, &.{ "one", "two" }, got.term, 37);
     // Scripts ask about this machine, by its name or without one. What they ask is like the question of anyhow.
     var live: @import("scripts.zig").Live = undefined;
@@ -1770,6 +1781,8 @@ const Trial = struct {
 
     fn open(t: *Trial, a: A) !void {
         const io = std.testing.io;
+        // Every test runs there each time, and nothing goes on after a panic.
+        if (builtin.os.tag == .windows) return error.SkipZigTest;
         confined.supported() catch return error.SkipZigTest;
         const host = Target.host orelse return error.SkipZigTest;
         const named = @import("../fast/os_fast.zig").envVar("BLAZE_STD");

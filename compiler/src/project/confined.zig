@@ -2,6 +2,7 @@
 //! It reads the system's libraries and its package, writes there and in a temporary folder of its own, starts no other
 //! program or process and reaches no other process. `May` says what else it is given. What a test starts has the same
 //! confinement.
+//! On Windows it reaches no address of this machine, also with `net`.
 const std = @import("std");
 const builtin = @import("builtin");
 const linux = std.os.linux;
@@ -16,6 +17,8 @@ pub fn supported() error{ GapConfinedRunner, GapLandlock }!void {
         .linux => {
             if (!rules.supported()) return error.GapLandlock;
         },
+        // Each version that Rust's std runs on has containers.
+        .windows => {},
         else => return error.GapConfinedRunner,
     }
 }
@@ -68,20 +71,23 @@ test "rust.check confined write grants respect protected directory boundaries" {
 
 fn prepareEnvironment(env: *std.process.Environ.Map, isolated: bool, temp: S) !void {
     if (isolated) env.clearRetainingCapacity();
-    try env.put("TMPDIR", temp);
+    for (temps) |name| try env.put(name, temp);
 }
+
+/// What names the folder for temporary files.
+const temps: []const S = if (builtin.os.tag == .windows) &.{ "TMP", "TEMP" } else &.{"TMPDIR"};
 
 test "rust.check confined isolation drops host variables except private scratch" {
     const t = std.testing;
     var env: std.process.Environ.Map = .init(t.allocator);
     defer env.deinit();
     try env.put("HOST_ONLY", "parent");
-    try env.put("TMPDIR", "/parent");
+    try env.put(temps[0], "/parent");
     try prepareEnvironment(&env, false, "/local");
     try t.expectEqualStrings("parent", env.get("HOST_ONLY").?);
     try prepareEnvironment(&env, true, "/private");
-    try t.expect(env.count() == 1);
-    try t.expectEqualStrings("/private", env.get("TMPDIR").?);
+    try t.expectEqual(temps.len, env.count());
+    for (temps) |name| try t.expectEqualStrings("/private", env.get(name).?);
 }
 
 /// getcwd needs a readable directory on macOS. Mirror only explicit descendants of
@@ -144,6 +150,8 @@ test "rust.check confined isolated cwd mirrors grants without their parents or s
 
 /// The program's status, or as in a shell 128 and the signal that ended it.
 pub fn run(a: A, io: Io, may: May, file: S, args: []const S) !u8 {
+    // Nobody has tried on Windows what an isolated program can still reach there.
+    if (builtin.os.tag == .windows and may.isolated) return error.GapConfinedRunner;
     const cwd = Io.Dir.cwd();
     const real = try cwd.realPathFileAlloc(io, file, a);
     var env = try environment(a);
@@ -160,7 +168,7 @@ pub fn run(a: A, io: Io, may: May, file: S, args: []const S) !u8 {
         if (protected) |root| try checkWrite(root, path, builtin.os.tag == .macos);
         try writes.append(a, path);
     }
-    const isolated_home = if (may.isolated) try isolatedCwd(a, io, temp, try cwd.realPathFileAlloc(io, ".", a), reads.items, writes.items) else null;
+    const isolated_home = if (builtin.os.tag != .windows and may.isolated) try isolatedCwd(a, io, temp, try cwd.realPathFileAlloc(io, ".", a), reads.items, writes.items) else null;
     try writes.append(a, temp);
     if (may.told) |f| try writes.append(a, try cwd.realPathFileAlloc(io, f, a));
     if (may.package) |p| try (if (may.keep) &reads else &writes).append(a, try cwd.realPathFileAlloc(io, p, a));
@@ -170,8 +178,14 @@ pub fn run(a: A, io: Io, may: May, file: S, args: []const S) !u8 {
     return switch (builtin.os.tag) {
         .macos => apple(a, io, whole, home, real, args, &env),
         .linux => landlock(a, io, whole, home, real, args, &env),
+        .windows => boxed(a, io, whole, temp, home, real, args, &env),
         else => error.GapConfinedRunner,
     };
+}
+
+fn programName(file: S) S {
+    const name = std.fs.path.basename(file);
+    return if (builtin.os.tag == .windows) std.mem.cutSuffix(u8, name, ".exe") orelse name else name;
 }
 
 /// The harness and the pass key must see the same CARGO_BIN_EXE_* values.
@@ -179,24 +193,42 @@ pub fn programPaths(a: A, io: Io, env: *std.process.Environ.Map, given: []const 
     const starts = try a.alloc(S, given.len);
     for (given, starts) |p, *to| {
         to.* = try Io.Dir.cwd().realPathFileAlloc(io, p, a);
-        try env.put(try std.mem.concat(a, u8, &.{ @import("../rust/package/units.zig").program_env, std.fs.path.basename(p) }), to.*);
+        try env.put(try std.mem.concat(a, u8, &.{ @import("../rust/package/units.zig").program_env, programName(p) }), to.*);
     }
     return starts;
 }
 
-/// This process's own.
-pub fn environment(a: A) !std.process.Environ.Map {
-    const own: std.process.Environ = .{ .block = if (builtin.os.tag == .windows) .global else .{ .slice = @ptrCast(std.mem.span(std.c.environ)) } };
-    return own.createMap(a);
+/// The status of a program that Windows ended is a number that no `u8` holds.
+fn boxed(a: A, io: Io, may: May, temp: S, home: ?S, real: S, args: []const S, env: *const std.process.Environ.Map) !u8 {
+    // A file ends where its bytes do, whether or not the program reads them.
+    const input: ?Io.File = if (may.input) |bytes| given: {
+        const path = try std.fs.path.join(a, &.{ temp, "stdin" });
+        try Io.Dir.cwd().writeFile(io, .{ .sub_path = path, .data = bytes });
+        break :given try Io.Dir.cwd().openFile(io, path, .{});
+    } else null;
+    defer if (input) |f| f.close(io);
+    const code = try @import("../rust/host/windows_box.zig").run(a, io, .{ .program = real, .args = args, .cwd = home, .env = env, .read = may.read, .write = may.write, .net = may.net, .starts = may.test_of, .quiet = may.quiet, .streams = .{ if (input) |f| f.handle else null, if (may.output) |f| f.handle else null, null } });
+    if (std.math.cast(u8, code)) |status| return status;
+    std.debug.print("blaze: the program ended with 0x{x}{s}\n", .{ code, switch (code) {
+        0xC0000005 => ", an access of memory that is not its own",
+        0xC00000FD => ", an overflow of its stack",
+        0xC0000409 => ", an abort",
+        0xC000013A => ", Ctrl-C",
+        0xC0000135, 0xC0000139 => ", a library or function that this Windows lacks",
+        else => "",
+    } });
+    return 255;
 }
+
+pub const environment = @import("../fast/os_fast.zig").environment;
 
 /// A new folder that only this user can open.
 pub fn scratch(a: A, io: Io, env: *const std.process.Environ.Map) !S {
-    const base = env.get("TMPDIR") orelse "/tmp";
+    const base = if (builtin.os.tag == .windows) env.get("TEMP") orelse return error.MissingTemp else env.get("TMPDIR") orelse "/tmp";
     var random: [8]u8 = undefined;
     io.random(&random);
-    const made = try std.fmt.allocPrint(a, "{s}/blaze-run-{s}", .{ std.mem.trimEnd(u8, base, "/"), &std.fmt.bytesToHex(random, .lower) });
-    try Io.Dir.cwd().createDir(io, made, .fromMode(0o700));
+    const made = try std.fmt.allocPrint(a, "{s}" ++ std.fs.path.sep_str ++ "blaze-run-{s}", .{ std.mem.trimEnd(u8, base, std.fs.path.sep_str), &std.fmt.bytesToHex(random, .lower) });
+    try Io.Dir.cwd().createDir(io, made, if (builtin.os.tag == .windows) .default_dir else .fromMode(0o700));
     return Io.Dir.cwd().realPathFileAlloc(io, made, a);
 }
 

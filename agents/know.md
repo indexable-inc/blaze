@@ -179,6 +179,13 @@ Use the corpus build from `tools/bin/dev rustc`. Older nightlies differ. The new
 as deep and often only warns past the limit. `-Znext-solver=no` reproduces E0275. Add files
 the default solver accepts to `decided` in `reject.zig`.
 
+## A Windows container needs a profile to start, and registryRead to open a socket or start a process
+about: compiler/src/rust/host/windows_box.zig, windows
+holds: compiler/src/rust/host/windows_box.zig has `capability("registryRead")`
+Seen on windows-2025, 2026-12-23. Without a profile `CreateProcessW` says 2. Without the right WSAStartup says 10107 and a
+start says 5. An AppContainer that is not less privileged reaches the manager of services, so do not turn that off.
+A draft pull request with only the Windows rows answers such questions: tests in 7 minutes, the archive in 14.
+
 ## Zig 0.17.1 can miss a u128 overflow in its own x86-64 code
 about: compiler
 holds: compiler/src/rust/syntax/scale.zig has `(most - `
