@@ -124,7 +124,7 @@ fn read(cx: &Cx, dir: &Dir<ReadWrite>, name: &str) -> Result<Option<Vec<u8>>, Br
 }
 
 fn run(plan: &Plan, plant: Plant) -> Result<(), Broke> {
-    let io = Io::planted(crate::test::disk(plan.seed, plan.latency_us), plant);
+    let io = Io::planted(crate::simtest::disk_world(plan.seed, Some(plan.latency_us)), plant);
     let cx = root(&io);
     let fs = crate::fs::Fs::need(&io)?;
     let dir = fs.open_dir(&cx, &path("store"))?;

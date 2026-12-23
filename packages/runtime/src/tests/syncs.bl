@@ -213,7 +213,7 @@ fn temp_of(asked: &[Effect]) -> Option<FileName> {
 }
 
 fn run(plan: &Plan, plant: Plant) -> Result<(), Broke> {
-    let io = Io::planted(crate::test::disk(plan.seed, plan.latency_us), plant);
+    let io = Io::planted(crate::simtest::disk_world(plan.seed, Some(plan.latency_us)), plant);
     let cx = root(&io);
     let fs = crate::fs::Fs::need(&io)?;
     let dir = fs.open_dir(&cx, &path(DIR))?;
@@ -310,7 +310,7 @@ fn entries_list_one_level_sorted_by_bytes() {
 #[test]
 fn the_root_lists_and_syncs_as_any_directory() {
     for seed in 0..64 {
-        let io = Io::simulated(crate::test::disk(seed, seed * 7));
+        let io = Io::simulated(crate::simtest::disk_world(seed, Some(seed * 7)));
         let cx = root(&io);
         let fs = crate::fs::Fs::need(&io).expect("Io::sim offers files");
         let top = fs.root();

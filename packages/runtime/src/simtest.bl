@@ -59,11 +59,20 @@ pub const BUDGET: Duration = Duration::from_secs(3600);
 
 /// A model that controls the crash points itself still gets an isolated
 /// disk. The tape supplies the seed and the upper bound on completion delay.
-pub fn disk(seed: u64, latency_us: u64) -> crate::io::SimWorld {
+pub fn disk(seed: u64, latency_us: Option<u64>) -> (Io, crate::fs::Fs) {
+    let io = Io::simulated(disk_world(seed, latency_us));
+    let fs = crate::fs::Fs::need(&io).expect("the disk world offers its filesystem");
+    (io, fs)
+}
+
+/// Runtime controls plant a fault before the host starts.
+pub(crate) fn disk_world(seed: u64, latency_us: Option<u64>) -> crate::io::SimWorld {
     use crate::io::{Limits, Offers, SimWorld};
     let mut world = SimWorld::new(seed, Limits::USUAL);
     world.offers = Offers { fs: true, ..Offers::NONE };
-    world.faults.max_latency = Duration::from_micros(latency_us);
+    if let Some(us) = latency_us {
+        world.faults.max_latency = Duration::from_micros(us);
+    }
     world
 }
 

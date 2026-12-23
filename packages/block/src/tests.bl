@@ -441,10 +441,10 @@ fn on_sim(plan: &Plan, model: BlockModelPlant, plant: BlockPlant) -> Result<(), 
 }
 
 fn on_sim_file(plan: &Plan, plant: BlockPlant) -> Result<(), Broken<Conform>> {
-    let io = Io::sim_with(plan.seed, blaze_runtime::io::Offers { fs: true, ..blaze_runtime::io::Offers::NONE });
+    let (io, fs) = blaze_runtime::test::disk(plan.seed, None);
     let cx = root(&io)?;
     // clone: the world, a refcount.
-    let rig = with fs = Fs::need(&io).harness()? { FileRig::new(io.clone(), &cx, plant, true)? };
+    let rig = with fs = fs { FileRig::new(io.clone(), &cx, plant, true)? };
     run(plan, rig, &cx, plant)
 }
 

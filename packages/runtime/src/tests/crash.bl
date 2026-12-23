@@ -50,7 +50,7 @@ fn plan(tape: &Tape) -> Plan {
 }
 
 fn run(plan: &Plan, plant: Plant) -> Result<(), Broke> {
-    let io = Io::planted(crate::test::disk(plan.seed, plan.latency_us), plant);
+    let io = Io::planted(crate::simtest::disk_world(plan.seed, Some(plan.latency_us)), plant);
     let cx = root(&io);
     let dir = crate::fs::Fs::need(&io)?.open_dir(&cx, &path("data"))?;
     // The file is linear: the acts run in a function of their own, then it is closed whatever

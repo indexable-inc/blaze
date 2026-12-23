@@ -54,7 +54,7 @@ fn plan(tape: &Tape) -> Plan {
 }
 
 fn run(plan: &Plan, plant: Plant) -> Result<(), Broke> {
-    let mut world = crate::test::disk(plan.seed, plan.latency_us);
+    let mut world = crate::simtest::disk_world(plan.seed, Some(plan.latency_us));
     world.offers.clock = true;
     let io = Io::planted(world, plant);
     let cx = root(&io);

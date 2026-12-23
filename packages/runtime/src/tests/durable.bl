@@ -179,7 +179,7 @@ fn took(act: Act, how: How, wanted: How) -> Result<(), Broke> {
 }
 
 fn run(plan: &Plan, plant: Plant) -> Result<(), Broke> {
-    let io = Io::planted(crate::test::disk(plan.seed, plan.latency_us), plant);
+    let io = Io::planted(crate::simtest::disk_world(plan.seed, Some(plan.latency_us)), plant);
     let cx = root(&io);
     let fs = crate::fs::Fs::need(&io)?;
     let dir = fs.open_dir(&cx, &path("data"))?;
@@ -338,7 +338,7 @@ fn barrier_publish_never_tears_through_crashes() {
     let mut kept_old = 0usize;
     let mut kept_new = 0usize;
     for seed in 0..128u64 {
-        let io = Io::simulated(crate::test::disk(seed, seed * 7));
+        let io = Io::simulated(crate::simtest::disk_world(seed, Some(seed * 7)));
         let cx = root(&io);
         let dir = crate::fs::Fs::need(&io).expect("fs").open_dir(&cx, &path("data")).expect("dir");
         dir.publish_synced(&cx, &path("state"), Content::bytes(&initial)).expect("initial synced publish");
