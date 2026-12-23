@@ -58,6 +58,20 @@ pub fn countRange(p: *const P, offset: u32) bool {
         p.tokens.editionAt(p.pos + offset) == .blaze2027;
 }
 
+/// Only a binding or a return has a program point at which to measure a place.
+pub fn bindingType(p: *P) E!t.Index {
+    if (!countRange(p, 0) or p.peek(1) != .dot_dot or p.peek(3) != .dot or
+        !(p.identAt(2) or p.peek(2) == .kw_self)) return ty(p);
+    const at = p.at();
+    const start = try p.add(at, .{ .pat_lit = .{ .value = try expr.literal(p) } });
+    _ = try p.expect(.dot_dot);
+    const end = try expr.rhs(p, true, 14);
+    if (p.tree.tag(end) != .expr_method or p.tree.as(.expr_method, end).args.len != 0)
+        return p.fail("write a measure with no arguments, as in 0..xs.len()");
+    const pat = try p.add(at, .{ .pat_range = .{ .start = start, .end = end, .kind = .half_open } });
+    return p.add(at, .{ .ty_pattern = .{ .ty = .none, .pat = pat } });
+}
+
 fn primary(p: *P, plus: bool) E!t.Index {
     const at = p.at();
     if (countRange(p, 0)) {
@@ -327,7 +341,7 @@ fn parameter(p: *P, attrs: t.List, flags: *t.FnFlags, kind: Signature, modes: bo
     }
     flags.variadic = p.eat(.dot_dot_dot);
     if (flags.variadic and mode == .keep) return p.fail("write `args: ...` without `move`");
-    const typ = if (flags.variadic) t.Index.none else try callback(p, flags, mode, try ty(p));
+    const typ = if (flags.variadic) t.Index.none else try callback(p, flags, mode, if (kind == .item and !flags.is_extern) try bindingType(p) else try ty(p));
     if (code and p.tree.tag(typ) != .ty_path) {
         if (p.tree.tag(typ) != .ty_impl or p.tree.as(.ty_impl, typ).callback == .none or
             p.tree.as(.ty_fn, p.tree.as(.ty_impl, typ).callback).params.len != 0)

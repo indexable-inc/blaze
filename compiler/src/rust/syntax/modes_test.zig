@@ -74,6 +74,9 @@ test "rust.syntax count ranges use the existing pattern type only in 2027" {
     try equal(t.Index.none, refined.ty);
     try equal(t.RangeKind.closed, s.tree.as(.pat_range, refined.pat).kind);
     _ = try fixture.read(.blaze2027, .whole_ty, "Slot<4>", null);
+    const fun = try fixture.read(.blaze2027, .file, "fn f(xs: &[u8], i: 0..xs.len()) -> 0..xs.len() { let j: 0..xs.len() = i; j }", null);
+    try expect(fun.tree.measure(fun.item().ret) != null);
+    try expect(fun.tree.measure(fun.tree.as(.param, fun.tree.list(fun.item().params)[1]).ty) != null);
 }
 
 test "rust.syntax modes parameters and result sources" {

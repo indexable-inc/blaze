@@ -438,6 +438,14 @@ pub const Tree = struct {
         return out;
     }
 
+    pub fn measure(self: *const Tree, n: Index) ?Index {
+        if (n == .none or self.tag(n) != .ty_pattern) return null;
+        const x = self.as(.ty_pattern, n);
+        if (x.ty != .none or self.tag(x.pat) != .pat_range) return null;
+        const end = self.as(.pat_range, x.pat).end;
+        return if (end != .none and self.tag(end) == .expr_method) end else null;
+    }
+
     pub fn tag(self: *const Tree, n: Index) Tag {
         const i = @backingInt(n);
         const kept = self.kept.tags;
