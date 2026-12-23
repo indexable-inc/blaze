@@ -73,7 +73,7 @@ pub fn expand(c: *Crate, p: Place, name: Str, start: u32, end: u32) !Tokens {
     }
 
     const tag = c.ast(p.buffer).tag(p.node);
-    const o = v.origin(start);
+    const o = @import("../builtin.zig").generatedOrigin(v, start);
     return switch (tag) {
         .item_macro_call => .{
             .tags = &.{.eof},
@@ -98,7 +98,7 @@ fn surround(a: A, v: tt.View, start: u32, end: u32, prefix: []const Token, suffi
     const tags = try a.alloc(tokens.Tag, len);
     const text = try a.alloc(ids.Symbol, len);
     const origins = try a.alloc(Tokens.Origin, len);
-    var mark = v.origin(start);
+    var mark = @import("../builtin.zig").generatedOrigin(v, start);
     mark.joint = false;
     @memset(origins, mark);
     for (prefix, 0..) |tok, i| {
