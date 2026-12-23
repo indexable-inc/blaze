@@ -83,60 +83,7 @@ fn byteFacts(a: Allocator, f: *Function) !Bits {
     return bytes;
 }
 
-// Temporary IDs follow the original instruction range. This allows planning
-// expansions before the final positions of forward SSA references are known.
-const Plan = struct {
-    a: Allocator,
-    base: usize,
-    code: std.ArrayList(Inst) = .empty,
-    edits: std.ArrayList(struct { target: Id, end: usize }) = .empty,
-
-    fn emit(p: *Plan, inst: Inst) !Id {
-        const id: Id = @intCast(p.base + p.code.items.len);
-        try p.code.append(p.a, inst);
-        return id;
-    }
-    fn binary(p: *Plan, op: ssa.Op, lhs: Id, rhs: Id) !Id {
-        return p.emit(.{ .op = op, .ty = .u64, .lhs = lhs, .rhs = rhs });
-    }
-    fn immediate(p: *Plan, op: ssa.Op, lhs: Id, value: u64) !Id {
-        return p.binary(op, lhs, try p.emit(Inst.makeConst(.u64, value)));
-    }
-
-    fn apply(p: *Plan, a: Allocator, f: *Function, memory: ?*Memory) !void {
-        const map = try p.a.alloc(Id, p.base + p.code.items.len);
-        defer p.a.free(map);
-        const len = map.len - p.edits.items.len;
-        var out: std.MultiArrayList(Inst) = .{};
-        try out.setCapacity(a, len);
-        if (memory) |m| _ = m.discard();
-        var prev: usize = 0;
-        var generated: usize = 0;
-        for (p.edits.items) |edit| {
-            while (prev < edit.target) : (prev += 1) {
-                map[prev] = @intCast(out.len);
-                out.appendAssumeCapacity(f.insts.get(prev));
-            }
-            while (generated < edit.end) : (generated += 1) {
-                map[p.base + generated] = @intCast(out.len);
-                out.appendAssumeCapacity(p.code.items[generated]);
-            }
-            map[prev] = @intCast(out.len - 1);
-            prev += 1;
-        }
-        while (prev < p.base) : (prev += 1) {
-            map[prev] = @intCast(out.len);
-            out.appendAssumeCapacity(f.insts.get(prev));
-        }
-        for (f.blocks.items) |*b| {
-            if (b.inst_start != 0) b.inst_start = map[b.inst_start - 1] + 1;
-            b.inst_end = map[b.inst_end - 1] + 1;
-        }
-        f.insts.deinit(a);
-        f.insts = out;
-        @import("remap.zig").values(f, map);
-    }
-};
+const Plan = @import("rewrite.zig");
 
 pub fn runSroaWithScratch(a: Allocator, f: *Function, scratch: Allocator) !bool {
     const forwarded = try forwardSlots(a, f, scratch);
@@ -166,8 +113,7 @@ fn forwardSlots(a: Allocator, f: *Function, scratch: Allocator) !bool {
     defer scratch.free(src);
     @memset(src, .{});
     var plan: Plan = .{ .a = scratch, .base = ops.len };
-    defer plan.code.deinit(scratch);
-    defer plan.edits.deinit(scratch);
+    defer plan.deinit();
 
     for (f.blocks.items, 0..) |blk, b| {
         const block: Id = @intCast(b);
@@ -185,11 +131,13 @@ fn forwardSlots(a: Allocator, f: *Function, scratch: Allocator) !bool {
                 memory.retain(writers);
                 continue;
             }
-            try plan.edits.append(scratch, .{ .target = i, .end = plan.code.items.len });
+            try plan.stage(i, .replace);
         }
     }
     if (plan.edits.items.len == 0) return memory.discard() or promoted;
-    try plan.apply(a, f, &memory);
+    try plan.prepare(a, f);
+    _ = memory.discard();
+    plan.apply(f);
     return true;
 }
 
@@ -285,17 +233,17 @@ fn runSwarPacks(a: Allocator, f: *Function, scratch: Allocator) !bool {
     const ops = f.insts.items(.op);
     if (std.mem.findScalar(ssa.Op, ops, .shl) == null or std.mem.findScalar(ssa.Op, ops, .bit_or) == null) return false;
     var plan: Plan = .{ .a = scratch, .base = ops.len };
-    defer plan.code.deinit(scratch);
-    defer plan.edits.deinit(scratch);
+    defer plan.deinit();
     for (ops, 0..) |op, i| {
         if (op != .bit_or) continue;
         const vals = packLanes(f, @intCast(i)) orelse continue;
         if (try tryPackByteEq64(f, &.{}, vals, &plan) or try tryPackShrn4(f, &.{}, vals, &plan)) {
-            try plan.edits.append(scratch, .{ .target = @intCast(i), .end = plan.code.items.len });
+            try plan.stage(@intCast(i), .replace);
         }
     }
     if (plan.edits.items.len == 0) return false;
-    try plan.apply(a, f, null);
+    try plan.prepare(a, f);
+    plan.apply(f);
     return true;
 }
 
