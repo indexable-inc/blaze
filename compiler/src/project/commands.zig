@@ -234,11 +234,13 @@ fn openQueries(a: A, io: Io, shared: ?*Library, given: S, target: Target, worker
     errdefer if (lib orelse if (scripts) |*s| s.making.loaded else null) |l| keep(l, w);
     const o: project.Options = .{ .dir = dir, .backing = backing, .file = file, .goal = how.goal, .member = how.member, .graph = options, .pool = workers };
     const from: ?project.Scripts = if (scripts) |*s| .{ .made = s } else null;
-    var ready: project.Ready = project.Ready.of(a, &cache, from, o) catch |err| switch (err) {
+    const planned = project.Ready.of(a, &cache, from, o);
+    if (cache.note.len != 0) try w.print("{s}\n", .{cache.note});
+    var ready: project.Ready = planned catch |err| switch (err) {
         // The index here may also be older than the lock file.
         error.MissingIndex, error.MissingRegistrySource, error.VersionConflict => blk: {
             // A score asks for what was published by a day, and fetches nothing.
-            if (builtin.is_test or how.until != null) return err;
+            if (builtin.is_test or how.until != null or cache.project_root != null) return err;
             try project.fetchMissing(a, io, dir, options, w);
             cache = try project.registry(a, io, null);
             break :blk try .of(a, &cache, from, o);
@@ -272,6 +274,10 @@ fn openQueries(a: A, io: Io, shared: ?*Library, given: S, target: Target, worker
             .no => null,
             .edited => |x| x,
         };
+        if (cache.project_root) |root| {
+            try witness.note(try std.fs.path.join(a, &.{ root, "project.bl" }));
+            try witness.note(try std.fs.path.join(a, &.{ root, "blaze.lock" }));
+        }
         // Macros read it.
         for (ready.plan.units) |u| if (file == null) try witness.note(try std.fs.path.join(a, &.{ u.package.dir, "Cargo.toml" }));
         settling = .{ .record = record, .compared = compared, .witness = witness };
@@ -787,6 +793,14 @@ pub const RunOptions = struct {
 };
 
 fn memberDir(a: A, io: Io, dir: S, name: S, w: *Io.Writer) !?S {
+    var cache: graph.Cache = .{ .a = a, .io = io, .index_dir = "", .src_dir = "", .until = null };
+    if (try graph.locateProject(a, &cache, dir)) |location| {
+        errdefer if (cache.clash.len != 0) w.print("{s}\n", .{cache.clash}) catch {};
+        const members = try @import("../rust/package/discover.zig").members(a, io, location.root, &cache.clash);
+        for (members) |member| if (std.mem.eql(u8, member.name, name)) return member.dir;
+        try w.print("no package named `{s}` in this project\n", .{name});
+        return null;
+    }
     const workspace = try @import("../rust/package/workspace.zig").readSelected(a, io, dir, .all);
     var found: ?S = null;
     for (workspace.roots) |member| {

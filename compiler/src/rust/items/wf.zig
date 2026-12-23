@@ -115,7 +115,7 @@ pub fn implemented(q: anytype, a: std.mem.Allocator, ts: ty.Types, crate: ids.Cr
     var table: infer.Table = .init(a, ts, crate);
     table.erased = true;
     var solver = solve.Solver(@TypeOf(q)).init(q, &table, try q.memory(), env);
-    return switch ((try solver.prove(try ts.make(.{ .is_trait = .{ .regions = 0, .trait = tr, .args = try ts.list(&.{.of(.ty, t)}), .polarity = .positive, .constness = .not } }))).status) {
+    return switch ((try solver.prove(try ts.traitGoal(tr, try ts.list(&.{.of(.ty, t)})))).status) {
         .yes => true,
         .no => if (try unexpanded(q, ts, t)) error.GapUnexpandedMacro else false,
         .ambiguous, .overflow => error.GapUndecidedTrait,
@@ -184,7 +184,7 @@ fn Checker(comptime Q: type, comptime Body: type) type {
                 if (tr.polarity == .negative) return;
             };
             try c.enter(d);
-            for ((try q.generics(d)).own) |p| if (p.sort == .const_) try c.parameter(p.def);
+            for ((try q.generics(d)).own) |p| if (p.sort == .const_) try c.parameter(p);
             // What an alias names is judged where it is used.
             if (q.kind(d) == .type_alias or q.kind(d) == .assoc_type) return;
             c.giving = q.kind(d) == .impl;
@@ -215,12 +215,12 @@ fn Checker(comptime Q: type, comptime Body: type) type {
         }
 
         /// The type of a constant parameter: which types can have one depends on the features of the crate.
-        fn parameter(c: *Self, p: Def) !void {
+        fn parameter(c: *Self, p: query.Generics.Param) !void {
             const q = c.q;
             const at = c.at;
             defer c.at = at;
-            c.at = p;
-            const t = try fold.eraseFree(c.ts, try q.typeOf(p));
+            c.at = p.def;
+            const t = try fold.eraseFree(c.ts, try p.constType(q));
             const flags = c.ts.flags(t);
             // `Self` is the one name in it that can hide a parameter.
             if (flags.has_param and !try q.enables(c.owner, "generic_const_parameter_types")) return c.refuse("E0770");
@@ -237,7 +237,7 @@ fn Checker(comptime Q: type, comptime Body: type) type {
             if (!try q.enables(c.owner, "unsized_const_params") and unsizes(c.ts, t)) return c.refuse("E0658");
             c.code = "E0741";
             defer c.code = "E0277";
-            try c.prove(try c.ts.make(.{ .is_trait = .{ .regions = 0, .trait = tr, .args = try c.ts.list(&.{.of(.ty, t)}), .polarity = .positive, .constness = .not } }));
+            try c.prove(try c.ts.traitGoal(tr, try c.ts.list(&.{.of(.ty, t)})));
         }
         fn refuse(c: *Self, text: []const u8) !void {
             c.refused = true;
@@ -263,7 +263,7 @@ fn Checker(comptime Q: type, comptime Body: type) type {
                     .trait, .fn_, .assoc_fn, .opaque_type => {},
                     .impl => if ((try c.q.impl(from)).trait) |tr| {
                         c.within = from;
-                        c.header = try c.ts.make(.{ .is_trait = .{ .regions = 0, .trait = tr.def, .args = try fold.eraseFree(c.ts, tr.args), .polarity = .positive, .constness = .not } });
+                        c.header = try c.ts.traitGoal(tr.def, try fold.eraseFree(c.ts, tr.args));
                     },
                     else => break,
                 }
@@ -597,7 +597,7 @@ fn Checker(comptime Q: type, comptime Body: type) type {
                     if (x.kind == .projection and c.ts.flags(x.args).outer == 0) {
                         const tr = c.q.parent(x.def) orelse return error.MissingProjectionParent;
                         const args = try query.front(c.q, c.ts, tr, x.args);
-                        try c.prove(try c.ts.make(.{ .is_trait = .{ .regions = 0, .trait = tr, .args = args, .polarity = .positive, .constness = .not } }));
+                        try c.prove(try c.ts.traitGoal(tr, args));
                     }
                 },
                 // It runs under the clauses that hold where it is written.
@@ -635,7 +635,7 @@ fn Checker(comptime Q: type, comptime Body: type) type {
         fn require(c: *Self, comptime lang: query.LangItem, t: Term) !void {
             if (c.ts.flags(t).outer != 0) return;
             const tr = c.q.lang(lang) orelse return;
-            try c.prove(try c.ts.make(.{ .is_trait = .{ .regions = 0, .trait = tr, .args = try c.ts.list(&.{.of(.ty, t)}), .polarity = .positive, .constness = .not } }));
+            try c.prove(try c.ts.traitGoal(tr, try c.ts.list(&.{.of(.ty, t)})));
         }
 
         fn unconditional(c: *Self, goal: Term) !Term {

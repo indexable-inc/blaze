@@ -30,10 +30,11 @@ comptime {
     _ = @import("cli/deploy_cmd.zig");
     _ = @import("cli/env_cmd.zig");
     _ = @import("cli/eval_cmd.zig");
+    _ = @import("cli/explain.zig");
     _ = @import("cli/mcp.zig");
     _ = @import("cli/mcp_cmd.zig");
     _ = @import("cli/mcp_text.zig");
-    _ = @import("cli/older.zig");
+    _ = @import("cli/removed.zig");
     _ = @import("cli/repl_cmd.zig");
     _ = @import("cli/repl_input.zig");
     _ = @import("cli/repl_project.zig");
@@ -290,6 +291,7 @@ comptime {
     _ = @import("rust/package/build_inputs.zig");
     _ = @import("rust/package/cfg.zig");
     _ = @import("rust/package/corpus.zig");
+    _ = @import("rust/package/discover.zig");
     _ = @import("rust/package/features.zig");
     _ = @import("rust/package/fetch.zig");
     _ = @import("rust/package/gh_fetch.zig");
@@ -300,10 +302,14 @@ comptime {
     _ = @import("rust/package/oracle.zig");
     _ = @import("rust/package/package_source.zig");
     _ = @import("rust/package/profile.zig");
+    _ = @import("rust/package/project.zig");
+    _ = @import("rust/package/project_file.zig");
+    _ = @import("rust/package/project_lock.zig");
     _ = @import("rust/package/semver.zig");
     _ = @import("rust/package/targets.zig");
     _ = @import("rust/package/toml.zig");
     _ = @import("rust/package/units.zig");
+    _ = @import("rust/package/vendor.zig");
     _ = @import("rust/package/workspace.zig");
     _ = @import("rust/paths.zig");
     _ = @import("rust/probe.zig");
@@ -385,6 +391,7 @@ comptime {
     _ = @import("rust/tests/reuse.zig");
     _ = @import("rust/tests/row.zig");
     _ = @import("rust/tests/safe.zig");
+    _ = @import("rust/tests/sealed.zig");
     _ = @import("rust/tests/soft.zig");
     _ = @import("rust/tests/solve.zig");
     _ = @import("rust/tests/splice.zig");

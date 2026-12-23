@@ -37,7 +37,7 @@ pub fn typeOf(q: anytype, d: Def) Error!ty.Ty {
         .opaque_type => {
             const owner = query.definer(q, d) orelse return q.fail(d, "opaque without parent");
             if (q.kind(owner) == .fn_ or q.kind(owner) == .assoc_fn) {
-                const sig = try q.signature(owner);
+                const sig = try q.outline(owner);
                 c.regions = sig.regions;
                 const terms = q.types.items(q.types.field(sig.sig, .sig, .tys));
                 const ret = terms[terms.len - 1].term();
@@ -185,6 +185,20 @@ pub fn reference(q: anytype, d: Def, c: *Context, inner: Index, token: tree.OptT
     return q.types.make(.{ .ref = .{ .region = region, .ty = try lower(q, d, c, inner), .mutability = mutability } });
 }
 
+fn placeholder(q: anytype, d: Def, c: *Context, n: Index, sort: ty.Sort) Error!ty.Term {
+    if (c.holes != null or !try q.anonParams(d)) return c.hole(q, d, n, sort);
+    if (q.kind(d) == .fn_ or q.kind(d) == .assoc_fn or q.kind(d) == .impl) {
+        const g = c.generics orelse try q.generics(d);
+        const buffer = q.bufferOf(d);
+        for (g.own, g.start..) |p, i| {
+            const at = p.hole orelse continue;
+            if (at.node == n and at.buffer == buffer and p.sort == sort) return p.term(q.types, @intCast(i));
+        }
+    }
+    if (!c.input and (q.kind(d) == .fn_ or q.kind(d) == .assoc_fn)) return c.hole(q, d, n, sort);
+    return q.fail(d, "E0121: an anonymous parameter requires a function input or an impl header");
+}
+
 pub fn lower(q: anytype, d: Def, c: *Context, n: Index) Error!ty.Ty {
     const tr = &q.source(d).tree;
     const object = c.object;
@@ -210,7 +224,7 @@ pub fn lower(q: anytype, d: Def, c: *Context, n: Index) Error!ty.Ty {
         },
         .ty_paren => |x| return lower(q, d, c, x.ty),
         .ty_never => return .never,
-        .ty_infer => return c.hole(q, d, .ty),
+        .ty_infer => return if (c.errors != .none and c.errors == n) .never else placeholder(q, d, c, n, .ty),
         .ty_impl => {
             const target = q.find(d, n) orelse return q.fail(d, "E0562");
             return switch (q.kind(target)) {
@@ -220,7 +234,7 @@ pub fn lower(q: anytype, d: Def, c: *Context, n: Index) Error!ty.Ty {
                     // One in a bound of another captures from the signature that has both, not from the binder of the bound.
                     const owner = query.definer(q, target) orelse return q.fail(d, "opaque without parent");
                     var outer = c.*;
-                    outer.regions = if (q.kind(owner) == .fn_ or q.kind(owner) == .assoc_fn) (try q.signature(owner)).regions else 0;
+                    outer.regions = if (q.kind(owner) == .fn_ or q.kind(owner) == .assoc_fn) (try q.outline(owner)).regions else 0;
                     break :blk opaqueType(q, owner, &outer, target);
                 },
                 else => q.fail(d, "E0562"),
@@ -313,7 +327,7 @@ pub fn constant(q: anytype, d: Def, c: *Context, n: Index, expected: ty.Ty) Erro
     if (n != outer) try q.expectConst(d, n, expected);
     const value = braced(q, d, unparen(tr, outer));
     switch (tr.get(value)) {
-        .ty_infer, .expr_infer => return c.hole(q, d, .const_),
+        .ty_infer, .expr_infer => return placeholder(q, d, c, value, .const_),
         .lit => return literal(q, d, value, expected, false),
         .expr_unary => |x| if (x.op == .neg and tr.tag(x.value) == .lit) return literal(q, d, x.value, expected, true),
         .ty_path, .expr_path, .path => {
@@ -474,7 +488,7 @@ const Captures = struct {
 };
 
 /// A method that a trait declares or an impl gives to one.
-fn ofTrait(q: anytype, d: Def) bool {
+pub fn ofTrait(q: anytype, d: Def) bool {
     const owner = q.parent(d) orelse return false;
     return q.kind(owner) == .trait or q.kind(owner) == .impl and q.node(owner).item_impl.trait != .none;
 }

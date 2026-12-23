@@ -8,6 +8,7 @@ const ty = @import("../rust/types/ty.zig");
 const query = @import("../rust/types/query.zig");
 const show = @import("../rust/types/show.zig");
 const facts = @import("sig_facts.zig");
+const error_set = @import("../rust/items/error_set.zig");
 const Def = ids.Def;
 const S = []const u8;
 const A = std.mem.Allocator;
@@ -181,6 +182,14 @@ const Printer = struct {
         }
     }
     fn visibility(p: Printer, d: Def, vis: tree.Index) !void {
+        const q = p.q;
+        if (q.db.crates[d.crate].options.edition == .blaze2027) {
+            if (q.parent(d)) |owner| {
+                const kind = q.kind(owner);
+                if (kind == .variant or kind == .trait or (kind == .impl and q.node(owner).item_impl.trait != .none)) return;
+            }
+            return p.w.writeAll("pub ");
+        }
         if (vis == .none) return;
         const start = @backingInt(p.q.source(d).tree.token(vis));
         try p.spelling(p.w, d, start, p.afterVisibility(d, vis, start));
@@ -215,6 +224,21 @@ const Printer = struct {
                 if (insert != end) try out.writer.writeByte(' ');
                 start = insert;
             }
+        }
+        // The errors that the body says are what a caller has to know.
+        if (try error_set.hole(q, p.d)) |hole| {
+            const at = @backingInt(src.tree.token(hole));
+            try p.spelling(&out.writer, p.d, start, at);
+            if (at != start and !q.db.crates[p.d.crate].view(q.bufferOf(p.d)).adjacent(at - 1)) try out.writer.writeByte(' ');
+            const errors = try q.errorSet(p.d);
+            const one = [_]ty.Arg{.of(.ty, errors)};
+            const members = if (q.lang(.error_union)) |def| @import("../rust/types/unions.zig").members(q.types, def, errors) else null;
+            const to: Printer = .{ .q = q, .d = p.d, .w = &out.writer, .names = p.names };
+            for (members orelse &one, 0..) |member, i| {
+                if (i != 0) try out.writer.writeAll(" | ");
+                try to.term(member.term());
+            }
+            start = at + 1;
         }
         try p.spelling(&out.writer, p.d, start, end);
         try out.writer.writeAll(if (blaze) " / " else " // effects: ");
@@ -253,6 +277,7 @@ const Printer = struct {
 
     fn generics(p: Printer) !void {
         const g = p.names.g;
+        const args = p.q.types.items(try p.q.identity(p.d));
         var first = true;
         for (0..p.names.end) |i| {
             try p.w.writeAll(if (first) "<" else ", ");
@@ -265,10 +290,10 @@ const Printer = struct {
             try p.w.writeAll(if (first) "<" else ", ");
             first = false;
             if (param.sort == .const_) try p.w.writeAll("const ");
-            try p.term(try p.q.param(param.def));
+            try p.term(args[i].term());
             if (param.sort == .const_) {
                 try p.w.writeAll(": ");
-                try p.term(try p.q.typeOf(param.def));
+                try p.term(try param.constType(p.q));
             }
             if (param.default) |arg| {
                 try p.w.writeAll(" = ");
@@ -306,6 +331,11 @@ const Printer = struct {
             try p.w.writeAll(sep.*);
             sep.* = ", ";
             try p.term(pred);
+            if (try p.q.predicateOrigin(d, pred)) |origin| {
+                try p.w.writeAll(" /* implied by ");
+                try show.path(p.w, p.q, origin);
+                try p.w.writeAll(" */");
+            }
         }
     }
 
@@ -375,7 +405,9 @@ const Printer = struct {
             .union_ => q.node(p.d).item_union.vis,
             .enum_ => q.node(p.d).item_enum.vis,
         };
+        // Rust sees a public type with private fields even if the source spells pub on a field.
         try p.visibility(p.d, vis);
+        const start = p.w.buffered().len;
         try p.w.writeAll(switch (info.kind) {
             .struct_ => "struct ",
             .union_ => "union ",
@@ -396,7 +428,7 @@ const Printer = struct {
             });
             for (v.fields, 0..) |field, j| {
                 if (j != 0) try p.w.writeAll(", ");
-                try p.visibility(field, q.node(field).field.vis);
+                if (!info.sealed) try p.visibility(field, q.node(field).field.vis);
                 if (v.shape == .record) try p.w.print("{s}: ", .{q.text(q.name(field))});
                 try p.term(try q.typeOf(field));
             }
@@ -408,6 +440,7 @@ const Printer = struct {
         }
         if (tuple) try p.bounds();
         if (info.kind == .enum_) try p.w.writeAll(" }") else if (info.variants[0].shape != .record) try p.w.writeByte(';');
+        if (info.sealed) r.source = try std.fmt.allocPrint(a, "sealed {s}", .{p.w.buffered()[start..]});
         const layout = try facts.layout(a, q, p.d);
         if (layout.len != 0) r.layout = layout;
         if (p.names.base != 0) {

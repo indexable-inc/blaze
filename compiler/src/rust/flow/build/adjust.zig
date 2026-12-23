@@ -218,6 +218,18 @@ fn declared(s: anytype, e: h.Expr) ?@import("facts.zig").Constructor {
     return s.facts.constructors.get(s.t.resolution[i].item.def);
 }
 
+/// The base expression before projections, including overloaded ones
+/// whose result place starts at a compiler-generated reference.
+pub fn placeRoot(s: anytype, expr: h.Expr) !h.Origin {
+    var e = expr;
+    for (0..nesting.limit) |_| {
+        const i = @backingInt(e);
+        const node = s.h.exprs[i];
+        if (node == .field) e = node.field.value else if (node == .index) e = node.index.value else if (node == .downcast) e = node.downcast.value else if (node == .unary and node.unary.op == .deref) e = node.unary.value else return s.h.expr_origins[i];
+    }
+    return error.GapExpressionDepth;
+}
+
 pub fn borrowed(s: anytype, e: h.Expr) anyerror!g.Place {
     const i = @backingInt(e);
     if (s.t.adjust_at[i] != s.t.adjust_at[i + 1]) return s.place(e);

@@ -1055,6 +1055,7 @@ pub fn build(a: A, o: Options) !Crate {
     {
         const flags = on orelse @as(@typeInfo(@TypeOf(on)).optional.child, .{});
         c.table.old_macros = o.edition == .rust2015;
+        c.table.open_items = o.edition == .blaze2027;
         c.table.modules.getPtr(root).?.bare = flags.no_implicit_prelude;
         if (!flags.no_core) for (o.libraries) |lib| {
             const meta = lib.metadata.items[0];

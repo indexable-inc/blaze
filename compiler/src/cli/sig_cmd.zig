@@ -81,7 +81,7 @@ const Request = struct {
         const records = try a.alloc(Record, found.len);
         for (found, records) |d, *rec| {
             rec.* = try output.describe(a, dir, q, d);
-            if (r.rows) |rows| try rows.add(.{ .crate = q.db.crates[d.crate].options.name, .file = rec.file, .line = rec.line, .code = "sig", .message = rec.rust });
+            if (r.rows) |rows| try rows.add(.{ .crate = q.db.crates[d.crate].options.name, .file = rec.file, .line = rec.line, .code = "sig", .message = if (rec.effects == null) rec.source orelse rec.rust else rec.rust });
         }
         if (r.rows != null) return 0;
         std.mem.sort(Record, records, {}, Record.before);
@@ -194,6 +194,35 @@ test "rust.sig 2026 keeps parameters by value and shows inferred effects" {
     }});
 }
 
+test "rust.sig shows the errors that a body says in place of the hole" {
+    try packageGoldens("blaze-2026.11", "#[lang=\"sized\"] trait Sized {} #[lang=\"copy\"] trait Copy {} #[lang=\"drop\"] trait Drop {} #[lang=\"error_union\"] struct ErrorUnion<M>(M); #[lang=\"error_union_from\"] trait Fits<T> { type Path; } #[lang=\"error_union_widen\"] fn widen<X, Y: Fits<X>>(x: X) -> Y { loop {} } enum Result<T, E> { #[lang=\"Ok\"] Ok(T), #[lang=\"Err\"] Err(E) } mod parser;",
+        \\use super::Result; use super::Result::*;
+        \\pub struct Low; pub struct High;
+        \\pub fn one(n: bool) -> Result<u8, _> { if n { Err(High) } else { Ok(1) } }
+        \\pub fn two(n: bool) -> Result<u8, _> { if n { return Err(High) } Err(Low) }
+        \\fn none() -> Result<u8, _> { Ok(1) }
+    , &.{
+        .{ .path = "one", .expected =
+        \\src/parser.rs:3
+        \\blaze  fn one(n: bool) -> Result<u8, High> / {}
+        \\rust   pub fn one(n: bool) -> Result<u8, High>
+        \\
+        },
+        .{ .path = "two", .expected =
+        \\src/parser.rs:4
+        \\blaze  fn two(n: bool) -> Result<u8, Low | High> / {diverge, unbounded}
+        \\rust   pub fn two(n: bool) -> Result<u8, ErrorUnion<(Low, High)>>
+        \\
+        },
+        .{ .path = "none", .expected =
+        \\src/parser.rs:5
+        \\blaze  fn none() -> Result<u8, !> / {}
+        \\rust   fn none() -> Result<u8, !>
+        \\
+        },
+    });
+}
+
 test "rust.sig 2027 expands modes and follows a borrow into a field" {
     try packageGoldens("blaze-2027", "mod parser;",
         \\pub struct Parser { text: &str }
@@ -201,7 +230,15 @@ test "rust.sig 2027 expands modes and follows a borrow into a field" {
         \\    pub fn word(mut self) -> &str from self.text { self.text }
         \\}
         \\fn total(items: [u32], mut n: u32, move x: u32) -> u32 { x }
+        \\sealed struct Buffer { pub len: u32 }
     , &.{
+        .{ .path = "Buffer", .expected =
+        \\src/parser.rs:6
+        \\blaze  sealed struct Buffer { len: u32 }
+        \\rust   pub struct Buffer { len: u32 }
+        \\layout size 4, align 4
+        \\
+        },
         .{ .path = "parser::Parser::word", .expected =
         \\src/parser.rs:3
         \\blaze  fn word(mut self) -> &str from self.text / {}
@@ -210,22 +247,46 @@ test "rust.sig 2027 expands modes and follows a borrow into a field" {
         },
         .{ .path = "Parser", .expected =
         \\src/parser.rs:1
-        \\rust   pub struct Parser<'a> { text: &'a str }
+        \\rust   pub struct Parser<'a> { pub text: &'a str }
         \\layout size 16, align 8
         \\variance 'a covariant
         \\
         },
         .{ .path = "Parser", .json = true, .expected =
-        \\{"items":[{"file":"src/parser.rs","line":1,"source":null,"rust":"pub struct Parser<'a> { text: &'a str }","effects":null,"layout":"size 16, align 8","variance":"'a covariant"}]}
+        \\{"items":[{"file":"src/parser.rs","line":1,"source":null,"rust":"pub struct Parser<'a> { pub text: &'a str }","effects":null,"layout":"size 16, align 8","variance":"'a covariant"}]}
         \\
         },
         .{ .path = "total", .expected =
         \\src/parser.rs:5
         \\blaze  fn total(items: [u32], mut n: u32, move x: u32) -> u32 / {}
-        \\rust   fn total<'a, 'b>(items: &'a [u32], n: &'b mut u32, x: u32) -> u32
+        \\rust   pub fn total<'a, 'b>(items: &'a [u32], n: &'b mut u32, x: u32) -> u32
         \\
         },
     });
+}
+
+test "rust.sig names anonymous type and const arguments and identifies the declared bound" {
+    const t = std.testing;
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const root = try tmp.dir.realPathFileAlloc(t.io, ".", a);
+    try tmp.dir.writeFile(t.io, .{ .sub_path = "Cargo.toml", .data = "[package]\nname='demo'\nversion='1.0.0'\nedition='blaze-2027'\n" });
+    try tmp.dir.createDirPath(t.io, "src");
+    try tmp.dir.writeFile(t.io, .{ .sub_path = "src/lib.rs", .data =
+        \\#[lang="sized"] trait Sized {}
+        \\trait Mark {}
+        \\struct Batch<T: Mark, const N: usize>([T; N]);
+        \\fn inspect(x: &Batch<_, _>) {}
+    });
+    var out: W.Allocating = .init(a);
+    var err: W.Allocating = .init(a);
+    errdefer std.debug.print("{s}{s}", .{ out.written(), err.written() });
+    try t.expectEqual(0, try execute(a, t.io, .{ .dir = root, .path = "inspect" }, &out.writer, &err.writer));
+    for ([_]S{ "__Arg0, const __Arg1: usize", "Batch<__Arg0, __Arg1>", "__Arg0: Mark /* implied by demo::Batch */" }) |part|
+        try t.expect(std.mem.find(u8, out.written(), part) != null);
 }
 
 test "rust.sig marks specialization on the written callback but leaves pointers alone" {

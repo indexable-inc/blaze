@@ -59,6 +59,7 @@ pub const Code = enum(u16) {
     arithmetic_may_overflow = 60002,
     divisor_may_be_zero = 60003,
     index_may_be_outside = 60004,
+    head_temporary = 60018,
     // Obligations of the language's own marks. Not rustc codes.
     linear_drop = 9001,
     linear_overwrite = 9002,

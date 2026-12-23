@@ -482,13 +482,7 @@ fn Checker(comptime Q: type) type {
             var d = c.owner;
             for (0..64) |_| {
                 for (try c.q.predicates(d)) |p| if (!outlives.is(c.ts, p)) try list.append(c.a, .of(.ty, p));
-                if (c.q.kind(d) == .trait) try list.append(c.a, .of(.ty, try c.ts.make(.{ .is_trait = .{
-                    .regions = 0,
-                    .trait = d,
-                    .args = try c.q.identity(d),
-                    .polarity = .positive,
-                    .constness = .not,
-                } })));
+                if (c.q.kind(d) == .trait) try list.append(c.a, .of(.ty, try c.ts.traitGoal(d, try c.q.identity(d))));
                 d = c.q.parent(d) orelse break;
             } else return error.PredicateParentDepth;
             c.env = try c.ts.list(list.items);

@@ -237,7 +237,36 @@ fn region(q: anytype, d: Def, c: *Context, tok: tree.Token) Error!Term {
     return lower.lifetime(q, d, c, @fromBackingInt(@backingInt(tok)));
 }
 
-pub fn predicates(q: anytype, d: Def) Error![]const ty.Pred {
+pub fn predicates(q: anytype, d: Def) Error!@import("../types/cache.zig").Predicates {
+    const kind = q.kind(d);
+    const trait = kind == .trait or kind == .trait_alias;
+    const written = if (trait) try q.declaredPredicates(d) else try declared(q, d);
+    const bare = @import("../types/cache.zig").Predicates{ .all = written };
+    if (!trait and kind != .impl and kind != .fn_ and kind != .assoc_fn) return bare;
+    if (!try q.impliedBounds(d)) return bare;
+    var header = Header(@TypeOf(q)){ .q = q, .owner = d, .written = written };
+    if (trait) {
+        var supers: Set = .{};
+        try supers.bounds(q, d, .{}, try lower.selfType(q, d), try traitBounds(q, d));
+        for (supers.preds.items) |p| {
+            if (q.types.tag(p) == .is_trait) _ = try header.visit(p);
+        }
+    } else if (kind == .impl) {
+        const block = try q.impl(d);
+        if (block.trait) |tr| {
+            try header.include(tr.def, tr.args);
+            _ = try header.visit(tr.args);
+        } else _ = try header.visit(block.self);
+    } else {
+        const sig = try q.signature(d);
+        _ = try header.visit(sig.sig);
+        if (sig.is_async) _ = try header.visit(try @import("signature.zig").declared(q, d));
+    }
+    if (header.origins.items.len == 0) return bare;
+    return .{ .all = header.all.items, .origins = header.origins.items };
+}
+
+pub fn declared(q: anytype, d: Def) Error![]const ty.Pred {
     switch (q.kind(d)) {
         .trait, .trait_alias, .fn_, .assoc_fn, .assoc_type, .assoc_const, .const_, .impl, .type_alias, .struct_, .union_, .enum_ => {},
         else => return &.{},
@@ -245,7 +274,12 @@ pub fn predicates(q: anytype, d: Def) Error![]const ty.Pred {
     var s: Set = .{};
     const g = try q.generics(d);
     var next: u32 = 0;
-    for (g.own) |p| {
+    for (g.own, g.start..) |p, i| {
+        if (p.hole != null) {
+            const value = try p.term(q.types, @intCast(i));
+            if (p.const_ty) |t| try s.add(q, .{ .const_has_type = .{ .value = value, .ty = t } }) else try s.sized(q, d, value);
+            continue;
+        }
         if (p.def == d) continue;
         switch (q.node(p.def)) {
             .param_type => |x| try s.bounds(q, p.def, .{ .named = true }, try q.param(p.def), x.bounds),
@@ -342,7 +376,7 @@ pub fn itemBounds(q: anytype, d: Def) Error![]const ty.Pred {
     const owner = @import("../types/query.zig").definer(q, d) orelse return q.fail(d, "opaque without parent");
     const raw = try q.typeOf(d);
     const original = q.types.items(q.types.field(raw, .alias, .args));
-    const count = if (q.kind(owner) == .fn_ or q.kind(owner) == .assoc_fn) (try q.signature(owner)).regions else 0;
+    const count = if (q.kind(owner) == .fn_ or q.kind(owner) == .assoc_fn) (try q.outline(owner)).regions else 0;
     const regions = try q.a.alloc(ty.Arg, count);
     @memset(regions, .of(.region, .re_erased));
     const args = try q.a.dupe(ty.Arg, original);
@@ -360,7 +394,7 @@ pub fn itemBounds(q: anytype, d: Def) Error![]const ty.Pred {
         .ty_impl => |x| {
             var ctx: Context = .{ .depth = 1 };
             if (q.kind(owner) == .fn_ or q.kind(owner) == .assoc_fn) {
-                const sig = try q.signature(owner);
+                const sig = try q.outline(owner);
                 if (sig.elided) |r| {
                     ctx.output = @import("../types/fold.zig").shift(q.types, r, 1) catch |err| switch (err) {
                         error.OutOfMemory => return error.OutOfMemory,
@@ -571,4 +605,65 @@ pub fn dynamic(q: anytype, d: Def, c: *Context, nodes: []const tree.Index) Error
         else => return q.fail(d, "object lifetime binder"),
     } else if (c.holes == null) .re_static else .re_erased;
     return q.types.make(.{ .dynamic = .{ .regions = regions, .preds = try q.types.list(out.items), .region = r } });
+}
+
+fn rooted(ts: ty.Types, subject: Term) bool {
+    var t = subject;
+    while (ts.tag(t) == .alias and ts.field(t, .alias, .kind) == .projection)
+        t = ts.items(ts.field(t, .alias, .args))[0].term();
+    return ts.tag(t) == .param;
+}
+
+fn assumption(ts: ty.Types, pred: Term) bool {
+    const k = ts.get(pred);
+    if (ts.flags(pred).outer != 0) return false;
+    if (k == .is_trait) return rooted(ts, ts.items(k.is_trait.args)[0].term());
+    if (k == .is_projection) return rooted(ts, ts.items(k.is_projection.args)[0].term());
+    if (k == .outlives_ty) return rooted(ts, k.outlives_ty.ty);
+    return (k == .outlives_region or k == .const_holds) and ts.flags(pred).has_param;
+}
+
+fn Header(comptime Q: type) type {
+    return struct {
+        q: Q,
+        owner: Def,
+        written: []const Term,
+        all: std.ArrayList(Term) = .empty,
+        origins: std.ArrayList(Def) = .empty,
+        seen: IdMap(Term, void) = .empty,
+        depth: usize = 0,
+
+        fn include(h: *@This(), source: Def, args: Term) Error!void {
+            const q = h.q;
+            for (try q.declaredPredicates(source)) |p| {
+                const pred = try paths.subst(q, h.owner, p, args);
+                if (!assumption(q.types, pred)) continue;
+                if (h.all.items.len == 0) try h.all.appendSlice(q.a, h.written);
+                if (std.mem.findScalar(Term, h.all.items, pred) != null) continue;
+                try h.all.append(q.a, pred);
+                try h.origins.append(q.a, source);
+            }
+        }
+
+        pub fn visit(h: *@This(), term: Term) Error!Term {
+            const q = h.q;
+            const ts = q.types;
+            if (!ts.flags(term).has_param or (try h.seen.getOrPut(q.a, term)).found_existing) return term;
+            if (h.depth == ty.nesting_limit) return q.gap(h.owner, "header nesting limit");
+            h.depth += 1;
+            defer h.depth -= 1;
+            const k = ts.get(term);
+            if (k == .adt) try h.include(k.adt.def, k.adt.args);
+            if (k == .is_trait) try h.include(k.is_trait.trait, k.is_trait.args);
+            if (k == .alias and k.alias.kind == .projection) {
+                const tr = q.parent(k.alias.def) orelse return q.fail(h.owner, "missing associated parent");
+                try h.include(tr, k.alias.args);
+            }
+            if (k == .dynamic) for (ts.items(k.dynamic.preds)) |arg| {
+                const p = ts.get(arg.term());
+                if (p == .exists_trait) try h.include(p.exists_trait.trait, try @import("../types/solve/root.zig").concat(ts, &.{.of(.ty, term)}, ts.items(p.exists_trait.args)));
+            };
+            return @import("../types/fold.zig").mapChildren(ts, term, h);
+        }
+    };
 }

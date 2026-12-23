@@ -233,6 +233,8 @@ pub fn evaluate(a: A, io: Io, cell: Cell) !Result {
             return .{ .status = 2, .diagnostics_text = rendered.written() };
         };
         project_status = answer.status;
+        // An incomplete row carries the error name. The log has the remedy.
+        if (project_status == 2) try rendered.writer.writeAll(log.written());
         run.input = answer.input;
     }
     run.output = if (!cell.stream_stdout and decl == null and @import("builtin").os.tag != .windows) try capture(a, io, run.build.dir) else null;

@@ -33,6 +33,9 @@ const Worker = CrateDatabase.Worker;
 const Solved = @import("../types/solve/root.zig").Cache;
 const lower = @import("lower/mod.zig").lower;
 const checkCached = @import("check/mod.zig").checkCached;
+const leaving = @import("check/mod.zig").leaving;
+const Left = @import("check/mod.zig").Left;
+const error_set = @import("../items/error_set.zig");
 const A = std.mem.Allocator;
 const Str = []const u8;
 
@@ -146,7 +149,7 @@ pub const Checked = union(enum) {
         }
     };
     /// `typed.Fault` with its types as text, because they can name variables of the check.
-    pub const Fault = struct { origin: hir.Origin, code: typed.Code, left: Str, right: Str, name: ids.Symbol, member: bool };
+    pub const Fault = struct { origin: hir.Origin, code: typed.Code, left: Str, right: Str, name: ids.Symbol, member: bool, implied_by: Def = .none };
     pub const Refused = struct {
         err: anyerror,
         /// The first fault that a query reported during the check.
@@ -258,6 +261,29 @@ pub fn dismiss(db: *CrateDatabase) void {
     if (db.above) |above| above.dismiss(db);
 }
 
+/// A check of the body of one definition in the room of a worker.
+const Stay = struct {
+    room: *Room,
+    ts: ty.Types,
+    /// An outer check may have lent the worker its own interner.
+    crate: ids.Crate,
+    lender: ty.Types,
+
+    fn begin(q: *Worker, d: Def) A.Error!Stay {
+        const room = try Room.enter(q);
+        defer {
+            q.current = d.owner();
+            q.types = q.db.types;
+        }
+        return .{ .room = room, .ts = .{ .global = q.db.types.global, .local = &room.local }, .crate = q.current, .lender = q.types };
+    }
+    fn end(s: Stay, q: *Worker) void {
+        q.current = s.crate;
+        q.types = s.lender;
+        s.room.depth -= 1;
+    }
+};
+
 /// Computes the answer of the topic `checked`.
 pub fn compute(q: *Worker, d: Def) query.Error!query.Stored {
     // Who keeps what a check read has to run it.
@@ -268,20 +294,12 @@ pub fn compute(q: *Worker, d: Def) query.Error!query.Stored {
         return .{ .kind = .checked, .body = out, .final = true, .mapped = true };
     };
     if (@import("builtin").is_test) _ = q.db.checks[q.db.position(d)].fetchAdd(1, .monotonic);
-    const room = try Room.enter(q);
-    defer room.depth -= 1;
-    // An outer check may have lent the worker its own interner.
-    const crate = q.current;
-    const lender = q.types;
-    defer {
-        q.current = crate;
-        q.types = lender;
-    }
-    q.current = d.owner();
-    q.types = q.db.types;
+    const at: Stay = try .begin(q, d);
+    defer at.end(q);
+    const room = at.room;
+    const ts = at.ts;
     const mark = q.mark();
     const cycles = q.cycles;
-    const ts: ty.Types = .{ .global = q.db.types.global, .local = &room.local };
     const out = try q.a.create(Checked);
     var final = true;
     if (run(room.arena.allocator(), ts, q, d, &room.solved)) |b| {
@@ -299,18 +317,86 @@ pub fn compute(q: *Worker, d: Def) query.Error!query.Stored {
                 out.* = .{ .body = kept };
             } else out.* = .{ .refused = .{ .err = error.GapUnsettledBody, .cause = null } };
         } else {
-            const faults = try q.a.alloc(Checked.Fault, b.t.faults.len);
-            for (faults, b.t.faults) |*to, f| to.* = .{ .origin = f.origin, .code = f.code, .left = try text(q, ts, f.a), .right = try text(q, ts, f.b), .name = f.name, .member = f.member };
-            out.* = .{ .faults = faults };
+            out.* = .{ .faults = try spelled(q, ts, b.t.faults) };
             final = q.cycles == cycles;
         }
     } else |err| {
         if (err == error.OutOfMemory) return error.OutOfMemory;
-        out.* = .{ .refused = .{ .err = err, .cause = q.since(mark), .why = q.behind(err) } };
+        // A body with a fault says no errors, so there is no signature to check it against.
+        if (try unsaid(room.arena.allocator(), ts, q, d, &room.solved, err)) |faults| {
+            q.forget(mark);
+            out.* = .{ .faults = try spelled(q, ts, faults) };
+        } else out.* = .{ .refused = .{ .err = err, .cause = q.since(mark), .why = q.behind(err) } };
         final = q.cycles == cycles and err != error.Cycle;
     }
     // A failure that met a cycle depends on where the cycle was entered, so it is not remembered.
     return .{ .kind = .checked, .body = out, .final = final };
+}
+
+/// The faults of a body for which `errors` was refused, which are why its check ended with `err`.
+fn unsaid(a: A, ts: ty.Types, q: *Worker, d: Def, solved: *Solved, err: anyerror) A.Error!?[]const typed.Fault {
+    if (err != error.Reported or q.kind(d) != .fn_ and q.kind(d) != .assoc_fn) return null;
+    if ((error_set.hole(q, d) catch return null) == null) return null;
+    const found = leave(a, ts, q, d, solved) catch |e| return if (e == error.OutOfMemory) error.OutOfMemory else null;
+    return switch (found) {
+        .faults => |faults| faults,
+        .errors => null,
+    };
+}
+
+fn spelled(q: *Worker, ts: ty.Types, faults: []const typed.Fault) A.Error![]const Checked.Fault {
+    const out = try q.a.alloc(Checked.Fault, faults.len);
+    for (out, faults) |*to, f| to.* = .{ .origin = f.origin, .code = f.code, .left = if (f.code == .sealed_field) q.text(f.name) else try text(q, ts, f.a), .right = try text(q, ts, f.b), .name = f.name, .member = f.member, .implied_by = f.implied_by };
+    return out;
+}
+
+fn leave(a: A, ts: ty.Types, q: *Worker, d: Def, solved: *Solved) anyerror!Left {
+    q.whole(d);
+    const h = try a.create(hir.Body);
+    h.* = try lower(a, q.db.crates[d.crate], d, q.db.crates[d.crate].symbols);
+    return leaving(a, ts, q, h, solved);
+}
+
+/// The errors that the body of `d` returns, as one type: what `_` in its `Result<T, _>` stands for.
+pub fn errors(q: *Worker, d: Def) query.Error!ty.Ty {
+    const at: Stay = try .begin(q, d);
+    defer at.end(q);
+    const found = leave(at.room.arena.allocator(), at.ts, q, d, &at.room.solved) catch |err| return switch (err) {
+        error.OutOfMemory => error.OutOfMemory,
+        error.Cycle => error.Cycle,
+        else => q.failed(d, err),
+    };
+    const list = switch (found) {
+        .errors => |list| list,
+        .faults => |faults| return q.report(d, faults[0].code.state(), @tagName(faults[0].code)),
+    };
+    for (list) |t| if (try nameless(at.room.arena.allocator(), at.ts, t))
+        return q.failAt(d, try error_set.hole(q, d) orelse .none, "E0121 an error of this function has a type without a name, which no caller can write: give it a type with one");
+    return switch (list.len) {
+        0 => .never,
+        1 => list[0],
+        else => @import("../items/unions.zig").merged(q, d, list),
+    };
+}
+
+/// Whether `t` has the type of a function, a closure or a coroutine in it.
+fn nameless(a: A, ts: ty.Types, t: ty.Ty) A.Error!bool {
+    var walk: struct {
+        a: A,
+        ts: ty.Types,
+        found: bool = false,
+        seen: std.AutoHashMapUnmanaged(ty.Term, void) = .empty,
+        pub fn visit(w: *@This(), x: ty.Term) anyerror!ty.Term {
+            if (w.found or (try w.seen.getOrPut(w.a, x)).found_existing) return x;
+            w.found = switch (w.ts.tag(x)) {
+                .closure, .coroutine, .coroutine_closure, .fn_def => true,
+                else => false,
+            };
+            return if (w.found) x else @import("../types/fold.zig").mapChildren(w.ts, x, w);
+        }
+    } = .{ .a = a, .ts = ts };
+    _ = walk.visit(t) catch return error.OutOfMemory;
+    return walk.found;
 }
 
 /// Whether constants run another graph of `d` than the program does: with the overflow checks that its own code has not.

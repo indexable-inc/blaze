@@ -33,6 +33,20 @@ Each takes a folder or one `.rs` file in place of the current folder. When a pac
 check something, which it names. It never hands a build to cargo ([the rule](no-rustc.md)). An exit code of 2
 on code that rustc accepts is a bug: please open an [issue](https://github.com/indexable-inc/blaze/issues).
 
+## Choose a native optimization goal
+
+Native `build`, `run` and `test` accept the same `--opt` option. The default favors short builds.
+
+| Goal | Use it when |
+|---|---|
+| `--opt build` | You edit and rebuild often. |
+| `--opt speed` | The program runs often enough to justify more compiler work across functions and loops. |
+| `--opt size` | You want a smaller file and can give up local names in backtraces. |
+
+For example, use `blaze test --opt speed` to test the same optimizations as
+`blaze build --opt speed -o app`. Changing the goal keeps test results separate.
+Measure the workload you plan to ship. A smaller file can still take longer to run.
+
 ## Export functions to WebAssembly
 
 Save this as `math.rs`.
@@ -96,12 +110,15 @@ Blaze editions ban `macro_rules!` and procedural macros. `blaze check` does not 
 not rely on them. It also rejects the pipe `|>` and postfix `.match`, which are still planned for it.
 [extensions.md](../compiler/src/rust/extensions.md) says which forms work, each with its test.
 
-## Commands of the older compiler
+## Diagnostics and maintenance
 
-On Apple silicon and Linux ARM64 a release also holds the older compiler ([release.md](release.md#what-an-archive-holds)).
-It serves `ci` (the checks with structured reporting), `inspect` (a file, lines or an item with inline types and
-docs), `why` (why a file or item was rechecked), `explain` (a diagnostic, lint or exit code), `clean`,
-[`gc`](gc.md), `peer`, `toolchain` and `warm-toolchain`. `blaze --old help COMMAND` lists the flags of one.
+`blaze explain E0308` prints the diagnostic and a short example. A number such as `308`
+also works. Use `blaze sig PATH` to inspect a declaration and
+`blaze eval 'project.check()'` to query diagnostics.
+
+Preview [store cleanup](gc.md) with `blaze gc --dry-run` or `blaze clean --dry-run`.
+`blaze toolchain` and `blaze warm-toolchain` show the library pin offline.
+The compiler fetches inputs on first use.
 
 ## Plain `cargo build`
 
@@ -111,8 +128,8 @@ Plain cargo does not build through blaze: `blaze` is the only way in.
 
 - **Platforms.** macOS on Apple silicon, and Linux on ARM64 and x86-64. [Windows x86-64](install.md#windows) runs no build scripts or procedural macros yet. Intel Macs are not supported.
   [What works today](install.md#what-works-today) has what each release must pass.
-- **One Rust version, the latest nightly.** blaze builds with the dated nightly it pins
-  (`tools/pins/toolchain`, bumped by hand) whatever toolchain the project pins. Stable code and
+- **One pinned Rust nightly.** blaze builds with the dated nightly it pins
+  (`compiler/library.patch`, bumped by hand) whatever toolchain the project pins. Stable code and
   `#![feature(...)]` code both build. Code that needs what that nightly lacks, such as a feature
   it removed, fails with blaze's error ([toolchain.md](toolchain.md#what-it-means-for-a-project)).
 - **Correctness.** If a program behaves differently under blaze, that's a bug, and an
