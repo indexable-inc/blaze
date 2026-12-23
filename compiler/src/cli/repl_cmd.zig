@@ -9,7 +9,7 @@ const A = std.mem.Allocator;
 const Io = std.Io;
 
 pub const flag_usage = "[--session NAME] [--limit SECONDS] [--behavior NAME=VALUE] [--json] [--grant net | fs=ro:PATH | fs=rw:PATH | env=NAME]";
-pub const usage = "blaze repl " ++ flag_usage;
+pub const usage = "blaze repl " ++ flag_usage ++ " | blaze repl --launchers DIR";
 const help =
     \\Enter statements and an optional expression. Use rN for result N and undo() to go back. Open delimiters continue a cell.
     \\behavior  behavior.question  behavior.question = ask
@@ -134,6 +134,12 @@ pub const Flags = struct {
 };
 
 pub fn run(a: A, io: Io, args: []const S, out: *Io.Writer, err: *Io.Writer) !u8 {
+    if (args.len == 2 and common.eq(args[0], "--launchers")) {
+        const members = try @import("command_index.zig").members(a, io);
+        const n = try @import("launchers.zig").write(a, io, members, args[1]);
+        try out.print("Wrote {d} launchers\n", .{n});
+        return 0;
+    }
     const given = try @import("eval_cmd.zig").parseFlags(a, args) orelse return common.diagnose("usage: " ++ usage, .{});
     const flags = given.flags;
     var session = try Session.open(a, io, flags.session);
