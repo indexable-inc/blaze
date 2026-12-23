@@ -285,6 +285,7 @@ impl<S: Source, P: Checks<S>, F, const STAGE: u8> Predicate<S, P, F, STAGE> {
                         "state" => "change state",
                         "positions" => "observe positions",
                         "unbounded" => "run without a bound",
+                        "given" => "do what it was handed can do",
                         word => word,
                     });
                 }
@@ -360,8 +361,8 @@ mod tests {
 
     #[test]
     fn every_effect_pair_obeys_both_sides_of_the_rule() {
-        let mut effects = [0u16; 10];
-        for i in 0..9 {
+        let mut effects = [0u16; 11];
+        for i in 0..10 {
             effects[i + 1] = 1 << i;
         }
         for before in move effects {

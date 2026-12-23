@@ -116,7 +116,8 @@ fn split(s: anytype, l: g.Local, place: g.Place, t: Ty, out: *std.ArrayList(Part
     if (s.facts.behavior.get(t) == .drop) try out.append(s.a, .{ .place = place });
 }
 
-/// The one named binding that lives longer than `l` and provides a context.
+/// The one named binding that lives longer than `l` and provides a context. One that is hidden by a later
+/// binding of its name is no choice, just as for a `using` parameter.
 /// No binding leaves the drop out, so a value still owed is refused as before.
 fn find(s: anytype, l: g.Local, value: Ty) !?g.Teardown {
     var out: ?g.Teardown = null;
@@ -140,7 +141,7 @@ fn candidate(s: anytype, value: Ty, c: g.Local, out: *?g.Teardown) !bool {
     if (info.name == .empty) return false;
     const way = (s.facts.linear.teardown.get(.{ .value = value, .binding = info.ty }) orelse return false) orelse return true;
     if (way.by == .mutable and !way.deref and !info.mutable) return false;
-    if (out.* != null) return true;
+    if (out.*) |outer| if (s.locals.items[@backingInt(outer.call.context.local)].name != info.name) return true;
     const place: g.Place = .of(c);
     out.* = .{ .call = .{ .callee = way.callee, .context = if (way.deref) try s.project(place, .deref) else place, .by = way.by, .ty = way.context } };
     return false;
