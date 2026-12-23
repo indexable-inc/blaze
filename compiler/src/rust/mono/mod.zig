@@ -223,19 +223,12 @@ pub const above: DB.Above = .{ .checked = &bodies.compute, .graph = &graphs.comp
 fn described(q: *DB.Worker, d: Def, args: T) @import("../types/query.zig").Error!T {
     const queue = Queue.evaluator(q) catch return error.OutOfMemory;
     const value = switch (try queue.constant(d, args, null)) {
-        .value => |v| queue.ts.get(v),
+        .value => |v| v,
         .open => return q.gap(d, "type description depends on an open parameter"),
         .cycle => return q.fail(d, "cycle evaluating the type description"),
         .fault => |f| return q.repeat(d, f),
     };
-    if (value != .ct_tree) return q.fail(d, "expected TypeDesc");
-    const fields = queue.ts.items(value.ct_tree.fields);
-    if (fields.len != 1) return q.fail(d, "expected one reflected type identity");
-    const field = queue.ts.get(fields[0].term());
-    if (field != .ct_int or field.ct_int.ty != T.prim(.u128)) return q.fail(d, "expected a reflected type identity");
-    const n = field.ct_int;
-    const id = n.w0 | (@as(u128, n.w1) << 32) | (@as(u128, n.w2) << 64) | (@as(u128, n.w3) << 96);
-    return queue.type_ids.get(id) orelse q.fail(d, "unknown reflected type identity");
+    return @import("type_info.zig").describe(queue, d, value, "");
 }
 
 fn constantOf(q: *DB.Worker, d: Def, args: T) A.Error!Answer {

@@ -596,20 +596,34 @@ mod tests {
     }
 }
 
-/// A description of an existing type for a constant block in type position.
+/// A type description for a constant block in type position.
 #[cfg(blaze)]
 #[lang = "blaze_type_desc"]
+pub enum TypeDesc {
+    Existing(TypeKey),
+    Record(&'static [FieldDesc]),
+    Error(&'static str),
+}
+
+/// The private payload prevents constructing an identity from an integer.
+#[cfg(blaze)]
 #[repr(transparent)]
-pub struct TypeDesc(u128);
+pub struct TypeKey(u128);
+
+#[cfg(blaze)]
+pub struct FieldDesc {
+    pub name: &'static str,
+    pub ty: TypeDesc,
+}
 
 #[cfg(blaze)]
 #[rustc_intrinsic]
-const fn type_id<T: ?Sized>() -> TypeDesc;
+const fn type_id<T: ?Sized>() -> TypeKey;
 
 #[cfg(blaze)]
 impl TypeDesc {
     /// Preserve the identity of a concrete type, including its type arguments.
     pub const fn of<T: ?Sized + 'static>() -> Self {
-        type_id::<T>()
+        Self::Existing(type_id::<T>())
     }
 }

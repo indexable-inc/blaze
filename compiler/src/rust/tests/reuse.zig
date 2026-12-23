@@ -252,12 +252,12 @@ test "rust.reuse a computed type reads both the included text and the describing
     const source = prelude ++
         \\#[lang="copy"] trait Copy {} #[lang="drop"] trait Drop { fn drop(&mut self); }
         \\#[rustc_builtin_macro] pub macro include_str($t:tt){}
-        \\#[lang="blaze_type_desc"] struct Desc(u128);
-        \\#[rustc_intrinsic] const fn type_id<T:PointeeSized>() -> Desc;
+        \\#[lang="blaze_type_desc"] enum Desc { Existing(Key) } struct Key(u128);
+        \\#[rustc_intrinsic] const fn type_id<T:PointeeSized>() -> Key;
         \\#[rustc_intrinsic] const fn ptr_metadata<P:PointeeSized,M>(p:*const P)->M;
         \\const fn shape(s: &'static str) -> Desc {
         \\    let n: usize = ptr_metadata(s as *const str);
-        \\    if n == 1 { type_id::<u8>() } else { type_id::<bool>() }
+        \\    if n == 1 { Desc::Existing(type_id::<u8>()) } else { Desc::Existing(type_id::<bool>()) }
         \\}
         \\type Value = const { shape(include_str!("schema")) };
         \\fn consume(x: Value) -> u8 { x }

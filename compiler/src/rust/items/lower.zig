@@ -212,7 +212,7 @@ pub const Column = struct {
 
 /// A leading comma distinguishes an empty record from the unit tuple.
 /// Field names are identifiers and therefore never contain commas.
-pub fn recordType(q: anytype, d: Def, columns: []Column) Error!ty.Ty {
+pub fn recordType(q: anytype, d: Def, columns: []Column, path: []const u8) Error!ty.Ty {
     std.mem.sort(Column, columns, {}, Column.before);
     var names: std.ArrayList(u8) = .empty;
     defer names.deinit(q.a);
@@ -222,7 +222,7 @@ pub fn recordType(q: anytype, d: Def, columns: []Column) Error!ty.Ty {
     for (columns, values, 0..) |column, *arg, i| {
         if (i != 0) {
             if (std.mem.eql(u8, column.name, columns[i - 1].name)) {
-                const msg = try std.fmt.allocPrint(q.a, "Record[{d}].name: duplicate field `{s}`", .{ column.index, column.name });
+                const msg = try std.fmt.allocPrint(q.a, "{s}Record[{d}].name: duplicate field `{s}`", .{ path, column.index, column.name });
                 defer q.a.free(msg);
                 return q.fail(d, msg);
             }
@@ -257,7 +257,7 @@ pub fn lower(q: anytype, d: Def, c: *Context, n: Index) Error!ty.Ty {
                 const name = q.source(d).tokens.text.at(@backingInt(tr.token(child)));
                 field.* = .{ .name = q.text(name), .value = try lower(q, d, c, tr.as(.field, child).ty), .index = i };
             }
-            return recordType(q, d, fields);
+            return recordType(q, d, fields, "");
         },
         .ty_tuple => |x| {
             if (x.elems.len == 0) return .unit;
