@@ -21,10 +21,6 @@ fn transfer(bank: &mut Bank<'_>, from: u64, to: u64, amount: u64) -> Result<(),P
     Ok(())
 }
 
-fn total(bank: &Bank<'_>) -> bool {
-    bank.accounts.values().map(u128::from).sum::<u128>() == 10
-}
-
 #[test]
 fn bank() {
     own::testing::with_arena(|arena| {
@@ -34,7 +30,9 @@ fn bank() {
         let mut local = Bank { accounts };
         let world = crate::World::new(arena);
         let bank = world.name("bank", local).unwrap();
-        let mut bank = bank.always("total", total).unwrap();
+        let bank = bank.always_sum("total", |b| b.accounts, 10).unwrap();
+        let mut bank = bank.always("two accounts", |b| b.accounts.len() == 2).unwrap();
+        assert!(matches!(bank.land(|b| b.accounts.insert(3, 0)), Err(crate::LandError::Broken("two accounts"))));
         assert!(matches!(bank.land(|b| b.accounts.insert(1, 0)), Err(crate::LandError::Broken("total"))));
         assert_eq!(bank.revision(), 0);
         transfer(&mut local, 1, 2, 3).unwrap();

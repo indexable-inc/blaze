@@ -41,17 +41,40 @@ pub struct NoClaims;
 pub struct Also<C,F> { prior: C, claim: &'static str, holds: F }
 
 pub trait Claims<S> {
-    fn broken(self, state: &S) -> Option<&'static str>;
+    fn broken(self, before: &S, state: &S) -> Option<&'static str>;
 }
 
 impl<S> Claims<S> for NoClaims {
-    fn broken(self, _: &S) -> Option<&'static str> { None }
+    fn broken(self, _: &S, _: &S) -> Option<&'static str> { None }
 }
 
 impl<S,C: Claims<S>,F: Fn(&S) -> bool> Claims<S> for Also<C,F> {
-    fn broken(self, state: &S) -> Option<&'static str> {
-        if let Some(name) = self.prior.broken(state) { return Some(name); }
+    fn broken(self, before: &S, state: &S) -> Option<&'static str> {
+        if let Some(name) = self.prior.broken(before, state) { return Some(name); }
         if (self.holds)(state) { None } else { Some(self.claim) }
+    }
+}
+
+pub struct Sum<'a,C,F,K,V> {
+    prior: C,
+    claim: &'static str,
+    field: F,
+    types: core::marker::PhantomData<crate::Map<'a,K,V>>,
+}
+
+impl<'a,S,C: Claims<S>,K: Copy + Ord,V: Copy + Eq + Into<u64>,
+    F: Fn(&S) -> crate::Map<'a,K,V>> Claims<S> for Sum<'a,C,F,K,V>
+{
+    fn broken(self, before: &S, state: &S) -> Option<&'static str> {
+        if let Some(name) = self.prior.broken(before, state) { return Some(name); }
+        // At most usize::MAX rows of at most u64::MAX on a 64-bit target.
+        let mut removed = 0u128;
+        let mut added = 0u128;
+        for edit in (self.field)(before).changes((self.field)(state)) {
+            if let Some(v) = edit.before { removed += u128::from(Into::<u64>::into(v)); }
+            if let Some(v) = edit.after { added += u128::from(Into::<u64>::into(v)); }
+        }
+        if removed == added { None } else { Some(self.claim) }
     }
 }
 
@@ -66,8 +89,19 @@ impl<'a,S:Copy,C:Claims<S>> Named<'a,S,C> {
             claims: Also { prior: self.claims, claim, holds } })
     }
 
+    /// Establish the total once, then compare only changed amounts.
+    pub fn always_sum<K: Copy + Ord, V: Copy + Eq + Into<u64>, F: Fn(&S) -> crate::Map<'a,K,V>>(
+        move self, claim: &'static str, move field: F, total: u128,
+    ) -> Result<Named<'a,S,Sum<'a,C,F,K,V>>,LandError<()>> {
+        let mut actual = 0u128;
+        for value in field(&self.head).values() { actual += u128::from(Into::<u64>::into(value)); }
+        if actual != total { return Err(LandError::Broken(claim)); }
+        Ok(Named { identity: self.identity, head: self.head, history: self.history,
+            claims: Sum { prior: self.claims, claim, field, types: core::marker::PhantomData } })
+    }
+
     fn check<E>(self, state: S) -> Result<(),LandError<E>> {
-        if let Some(claim) = self.claims.broken(&state) { return Err(LandError::Broken(claim)); }
+        if let Some(claim) = self.claims.broken(&self.head, &state) { return Err(LandError::Broken(claim)); }
         Ok(())
     }
 

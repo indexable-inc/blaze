@@ -4,10 +4,6 @@
 #[derive(Clone, Copy)]
 struct Bank<'a> { accounts: transact::Map<'a, Id, Money> }
 
-fn total(bank: &Bank<'_>) -> bool {
-    bank.accounts.values().map(u128::from).sum::<u128>() == TOTAL
-}
-
 fn transfer(bank: &mut Bank<'_>, from: Id, to: Id, amount: Money) -> Result<(), Problem> {
     let left = bank.accounts.get(from).ok_or(Problem::Missing(from))?;
     if left < amount { return Err(Problem::Funds(left)); }
@@ -23,7 +19,7 @@ fn transfer(bank: &mut Bank<'_>, from: Id, to: Id, amount: Money) -> Result<(), 
 
 let mut local = Bank { accounts };
 let bank = world.name("bank", local)?;
-let mut bank = bank.always("total", total)?;
+let mut bank = bank.always_sum("total", |b| b.accounts, 10)?;
 transfer(&mut local, a, b, 3)?;
 bank.land(|b0| transfer(mut b0, a, b, 3))?;
 let p = bank.preview(|b0| transfer(mut b0, a, b, 3))?;
@@ -46,5 +42,5 @@ It reclaims allocations together, including those made by discarded previews.
 
 Drop a preview to cancel or call `bank.commit(move p)` to publish.
 A stale preview runs the function again, so keep effects outside it.
-Claims check the whole candidate. `LandError::Body(e)` carries the
+`always_sum` checks changed amounts after the initial sum. Other predicates check the whole candidate. `LandError::Body(e)` carries the
 function's error. `undo(i)` accepts the most recent zero-based entry.
