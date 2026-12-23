@@ -494,7 +494,7 @@ pub fn checkRows(io: Io, dir: S, from: From, w: *Io.Writer, requested: ?*Rows, s
     defer arena.deinit();
     const a = arena.allocator();
     var local: Rows = .{ .a = a, .count_only = true };
-    const rows: ?*Rows = requested orelse &local;
+    const rows = requested orelse &local;
     const lease = try acquire(io);
     defer lease.release();
     const l = load(a, io, null, dir, checked, lease.pool, w, .{ .rows = rows, .from = from, .depth = .flow }) catch |err| {
@@ -507,15 +507,18 @@ pub fn checkRows(io: Io, dir: S, from: From, w: *Io.Writer, requested: ?*Rows, s
     try report.diagnose(a, w, l.dir, l.name, l.report, rows, l.db);
     const lacks = try l.package.without(a);
     try report.without(w, lacks);
-    if (rows) |result| for (lacks) |lack| try result.add(.{ .crate = lack.crate, .code = "missing_library", .message = lack.library });
-    if (l.report.status() == 0 and lacks.len == 0) if (l.settling) |s| s.record.keep(a, l.library.?.uses, s.witness, try l.package.made(a), null) catch |err| try w.print("the next check reads all of this again, because its record is not written: {t}\n", .{err});
-    if (l.report.status() == 0 and lacks.len == 0) if (l.program) |p| {
-        try w.flush();
-        var front = l.package.front;
-        p.keep(a, general, l.library.?, &front, l.db, &l.report, lease.pool.threadCount()) catch |err| try w.print("the next check reads the package again, because its image is not written: {t}\n", .{err});
-    };
+    for (lacks) |lack| try rows.add(.{ .crate = lack.crate, .code = "missing_library", .message = lack.library });
+    const status = l.report.status();
+    if (status == 0 and lacks.len == 0) {
+        if (l.settling) |s| s.record.keep(a, l.library.?.uses, s.witness, try l.package.made(a), null) catch |err| try w.print("the next check reads all of this again, because its record is not written: {t}\n", .{err});
+        if (l.program) |p| {
+            try w.flush();
+            var front = l.package.front;
+            p.keep(a, general, l.library.?, &front, l.db, &l.report, lease.pool.threadCount()) catch |err| try w.print("the next check reads the package again, because its image is not written: {t}\n", .{err});
+        }
+    }
     try w.flush();
-    return if (l.report.status() == 0 and lacks.len != 0) 2 else l.report.status();
+    return if (status == 0 and lacks.len != 0) 2 else status;
 }
 
 /// Run an item query while the package and the library it borrows are live.
@@ -995,7 +998,7 @@ pub fn runTestsRows(io: Io, asked: TestOptions, args: []const S, w: *Io.Writer, 
     defer arena.deinit();
     const a = arena.allocator();
     var local: Rows = .{ .a = a, .count_only = true };
-    const rows: ?*Rows = requested orelse &local;
+    const rows = requested orelse &local;
     var o = asked.build;
     o.rows = rows;
     o.tests = true;
@@ -1009,7 +1012,7 @@ pub fn runTestsRows(io: Io, asked: TestOptions, args: []const S, w: *Io.Writer, 
     if (made.status != 0) return made.status;
     var status: u8 = 0;
     if (made.plan) |plan| for (try ownHarnesses(a, plan.units, o.dir)) |name| {
-        if (rows) |result| try result.add(.{ .crate = name, .code = "incomplete", .message = "has its own test harness" });
+        try rows.add(.{ .crate = name, .code = "incomplete", .message = "has its own test harness" });
         try w.print("not run: `{s}` has its own test harness\n", .{name});
         status = 2;
     };
