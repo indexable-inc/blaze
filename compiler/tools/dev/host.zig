@@ -93,7 +93,7 @@ const Fixture = struct {
         try f.rust(&.{ "-O", "--crate-type=cdylib", try f.source("client.rs"), "-Clink-arg=oracle.o", "-o", "client.dylib" }, &.{});
         try f.rust(&.{ "--edition=2021", try f.source("program.rs"), "-o", "program" }, &.{});
         try f.d.run(.{ .cwd = f.d.compiler, .argv = &.{ "zig", "build", "host-macros", "-j2", "-p", try f.at("tools") } });
-        try std.Io.Dir.cwd().rename(try f.at("compiler/tools/bin/libblaze-macro-host.dylib"), std.Io.Dir.cwd(), try f.at("macros.dylib"), f.d.io);
+        try std.Io.Dir.cwd().rename(try f.at("tools/bin/libblaze-macro-host.dylib"), std.Io.Dir.cwd(), try f.at("macros.dylib"), f.d.io);
     }
 
     /// The tools that a build script finds, ours and a hostile one, and C sources for them.
