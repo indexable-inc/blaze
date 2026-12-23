@@ -1636,7 +1636,7 @@ fn Analysis(comptime Q: type) type {
                 .live, .dead => return try s.outlived(id),
                 .returned, .unwound, .use, .activate, .issue, .suspended => unreachable,
             };
-            return .{ .code = code, .origin = ev.origin, .of = if (ev.access == .move) g.placeType(s.ts, s.b.locals, s.b.projections, ev.place) catch null else null };
+            return .{ .code = code, .origin = ev.origin, .moved_name = if (ev.access == .move) s.b.locals[@backingInt(ev.place.local)].name else .empty, .of = if (ev.access == .move) g.placeType(s.ts, s.b.locals, s.b.projections, ev.place) catch null else null };
         }
         /// No local survives the body, except in a constant or a static.
         fn leave(s: *S, unwinds: bool) !?Fault {

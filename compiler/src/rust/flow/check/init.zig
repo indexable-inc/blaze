@@ -247,7 +247,7 @@ const Analysis = struct {
     fn moveFault(self: *Analysis, place: g.Place, code: @FieldType(Fault, "code"), t: ?ty.Ty) void {
         if (self.fault != null) return;
         const local = self.body.locals[@backingInt(place.local)];
-        self.fault = .{ .origin = self.origin, .code = code, .of = t, .binding = if (local.name != .empty and (code == .moved or code == .borrowed_content)) local.origin else null };
+        self.fault = .{ .origin = self.origin, .code = code, .of = t, .moved_name = local.name, .binding = if (local.name != .empty and (code == .moved or code == .borrowed_content)) local.origin else null };
         if (code == .moved) if (self.taken) |moves| {
             if (moves[@backingInt(place.local)]) |move| {
                 self.fault.?.taken = move.origin;

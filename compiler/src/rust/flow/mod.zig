@@ -361,6 +361,7 @@ fn recordCopy(a: std.mem.Allocator, ts: ty.Types, q: anytype, cache: *Cache, own
     const origin = if (f.code == .moved) f.taken orelse return else f.origin;
     const value = f.taken_type orelse f.of orelse return;
     f.copy = try cloneInfo(a, ts, q, cache, owner, value, origin);
+    if (f.copy) |*copy| copy.name = f.moved_name;
 }
 
 pub fn cloneInfo(a: std.mem.Allocator, ts: ty.Types, q: anytype, cache: *Cache, owner: ids.Def, value: ty.Ty, origin: hir.Origin) !?@import("fault.zig").Copy {

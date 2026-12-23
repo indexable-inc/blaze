@@ -1,7 +1,9 @@
 const State = @import("../state.zig").State;
 const Origin = @import("../body/hir.zig").Origin;
-pub const Copy = struct { origin: Origin, size: u64 };
+const Symbol = @import("../ids.zig").Symbol;
+pub const Copy = struct { name: Symbol = .empty, origin: Origin, size: u64 };
 pub const Fault = struct {
+    moved_name: Symbol = .empty,
     taken: ?Origin = null,
     taken_type: ?@import("../types/ty.zig").Ty = null,
     copy: ?Copy = null,

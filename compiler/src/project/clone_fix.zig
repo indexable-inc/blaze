@@ -15,12 +15,35 @@ pub fn propose(a: A, f: check.Fault, bytes: S) ![]const check.Fix {
     const view = at.crate.view(place.buffer);
     if (view.tokens.origin != .file) return &.{};
     const spot = try at.crate.find(place, @backingInt(copy.origin.token)) orelse return &.{};
-    return edit(a, at.crate.ast(place.buffer), view, place.node, spot.file, bytes, copy.size);
+    const tree = at.crate.ast(place.buffer);
+    const node = moveSite(tree, view, place.node, copy.name) orelse return &.{};
+    return edit(a, tree, view, node, spot.file, bytes, copy.size);
 }
 
 fn unmarked(tree: *const syntax.Tree, node: syntax.Index) syntax.Index {
     if (node != .none and tree.tag(node) == .expr_mode) return tree.as(.expr_mode, node).value;
     return node;
+}
+
+// A terminator carries the call's origin for all its operands. Only use
+// that origin when the moved local identifies one written argument.
+fn moveSite(tree: *const syntax.Tree, view: tt.View, node: syntax.Index, name: @import("../rust/ids.zig").Symbol) ?syntax.Index {
+    const tag = tree.tag(node);
+    if (tag == .expr_assign) return tree.as(.expr_assign, node).rhs;
+    if (tag == .stmt_let) return tree.as(.stmt_let, node).pat;
+    if (tag != .expr_method and tag != .expr_call) return node;
+    if (name == .empty) return null;
+    const args = tree.list(if (tag == .expr_call) tree.as(.expr_call, node).args else tree.as(.expr_method, node).args);
+    var found: ?syntax.Index = null;
+    const receiver = tag == .expr_method;
+    for (0..args.len + @as(usize, @intFromBool(receiver))) |i| {
+        const arg = if (receiver and i == 0) tree.as(.expr_method, node).receiver else args[i - @as(usize, @intFromBool(receiver))];
+        const value = unmarked(tree, arg);
+        if (view.tokens.text.at(@backingInt(tree.token(value))) != name) continue;
+        if (found != null) return null;
+        found = value;
+    }
+    return found;
 }
 
 fn edit(a: A, tree: *const syntax.Tree, view: tt.View, node: syntax.Index, file: S, bytes: S, size: u64) ![]const check.Fix {
@@ -90,7 +113,7 @@ test "cell clone edits a binding initializer or a row key and asks before change
     const symbols = try a.create(tt.Symbols);
     try symbols.init(a);
     defer symbols.deinit();
-    const bytes = "{ let mut y = move x; y.push(1); rows.sort(.name) }";
+    const bytes = "{ let mut y = move x; y.push(1); rows.sort(.name); take(1, move x) }";
     const view = try tt.lex(a, symbols, bytes, .blaze2027);
     const parsed = try @import("../rust/syntax/parse.zig").parse(a, &view.tokens, .block, 0);
     const tree = &parsed.tree;
@@ -104,6 +127,12 @@ test "cell clone edits a binding initializer or a row key and asks before change
     const key = (try edit(a, tree, view, tree.list(call.args)[0], "cell.rs", bytes, 24))[0];
     try t.expect(key.kind == .sure);
     try t.expectEqualStrings(".name.clone()", key.edits[0].text);
+    const take = tree.as(.stmt_expr, stmts[3]).value;
+    const name = view.tokens.text.at(@backingInt(tree.token(unmarked(tree, binding.init))));
+    const moved = moveSite(tree, view, take, name).?;
+    const arg = (try edit(a, tree, view, moved, "cell.rs", bytes, 24))[0];
+    try t.expectEqualStrings("x.clone()", arg.edits[0].text);
+    try t.expectEqualStrings("x) }", bytes[arg.edits[0].start..]);
 }
 
 test "cell clone requires proof and edits the move instead of the later use" {
