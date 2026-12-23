@@ -135,6 +135,7 @@ impl Live {
 }
 
 impl Drop for Peek {
+    #[blaze::consumes]
     fn drop(&mut self) {
         for (path, file) in core::mem::replace(&mut self.files, ABTreeMap::new_in(self.alloc)) {
             path.drop_with(self.alloc);
@@ -144,6 +145,7 @@ impl Drop for Peek {
 }
 
 impl Drop for Live {
+    #[blaze::consumes]
     fn drop(&mut self) {
         for (_, key) in core::mem::replace(&mut self.keys, ABTreeMap::new_in(self.alloc)) {
             key.drop_with(self.alloc);

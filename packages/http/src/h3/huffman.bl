@@ -1,7 +1,7 @@
 //! HPACK's Huffman code (RFC 7541, appendix B), which QPACK's string literals use (RFC 9204,
 //! 4.1.2). Only decoding: the core writes its strings without Huffman.
 
-#![blaze::sans_io]
+#![blaze::limit(io)]
 #![deny(blaze::sans_io_core)]
 
 use core::fmt;

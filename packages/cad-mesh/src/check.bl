@@ -18,7 +18,7 @@
 //! Topology is read on POSITIONS, not vertex ids: a vertex split for a normal or a UV seam is
 //! one point of the surface, so a shaded mesh verifies as the solid it is.
 
-#![blaze::sans_io]
+#![blaze::limit(io)]
 
 use blaze_own::{Alloc, AllocFailure};
 

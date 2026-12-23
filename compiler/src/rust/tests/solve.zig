@@ -3042,12 +3042,12 @@ test "rust.names the writer's edition and resolved crate decide which macros may
     };
 }
 
-test "rust.names blaze-2027 refuses the same macros from blaze_entry and other dependencies" {
+test "rust.names blaze-2027 refuses the same macros from startup, simulation and other dependencies" {
     const t = std.testing;
     const Fake = @import("../names/proc.zig").Fake;
     const S = []const u8;
     const names = [_]S{ "main", "test", "path", "var", "__bstd_test_assert_eq", "__bstd_test_assert_ne", "id", "newtype", "format_in", "extra" };
-    for ([_]S{ "blaze_entry", "other" }) |provider| {
+    for ([_]S{ "blaze_entry", "blaze_sim_test", "other" }) |provider| {
         var arena = std.heap.ArenaAllocator.init(t.allocator);
         defer arena.deinit();
         const a = arena.allocator();
@@ -3062,6 +3062,8 @@ test "rust.names blaze-2027 refuses the same macros from blaze_entry and other d
         const dep = try rust.names.build(a, .{ .symbols = symbols, .id = @fromBackingInt(0), .name = provider, .file = definitions.items, .read = Fake.read, .edition = .rust2024 });
         try t.expectEqual(0, dep.faults().len);
         for (names) |name| {
+            if (std.mem.eql(u8, provider, "blaze_entry") and std.mem.eql(u8, name, "test")) continue;
+            if (std.mem.eql(u8, provider, "blaze_sim_test") and std.mem.eql(u8, name, "main")) continue;
             var call: std.ArrayList(u8) = .empty;
             if (std.mem.eql(u8, name, "main") or std.mem.eql(u8, name, "test")) {
                 try call.print(a, "#![feature(macro_attr)] #[{s}::{s}] fn f() {{}}", .{ provider, name });

@@ -15,7 +15,6 @@
 //!   cargo +nightly-2026-10-27 run --release -p blaze-cad --example mirror -- target/mirror
 
 #![forbid(unsafe_code)]
-#![feature(default_field_values)]
 
 use std::path::PathBuf;
 use std::time::Instant;

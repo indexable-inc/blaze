@@ -1,13 +1,16 @@
+#![blaze::limit(panic, alloc)]
 //! [`Errno`]: the kernel's error numbers as a typed enum, with each target's numbers as data.
 
 /// The number of a target: Linux's (the same on aarch64 and x86-64) or macOS's.
 #[cfg(not(target_os = "macos"))]
+#[blaze::may(panic, alloc)]
 const fn pick(linux: u16, _macos: u16) -> u16 {
     linux
 }
 
 /// The number of a target: Linux's (the same on aarch64 and x86-64) or macOS's.
 #[cfg(target_os = "macos")]
+#[blaze::may(panic, alloc)]
 const fn pick(_linux: u16, macos: u16) -> u16 {
     macos
 }
@@ -226,14 +229,13 @@ impl Errno {
         Self::NotSup.listed(),
     ];
 
+    #[blaze::may(panic, alloc)]
     const fn listed(self) -> (Self, &'static str, u16) {
         let (number, name, _) = self.details();
         (self, name, number)
     }
 
     #[inline]
-    #[blaze::noalloc]
-    #[blaze::nopanic]
     const fn details(self) -> (u16, &'static str, &'static str) {
         match self {
             Self::Perm => (pick(1, 1), "EPERM", "the operation is not permitted"),
@@ -313,29 +315,21 @@ impl Errno {
     }
 
     /// The error's number on this target.
-    #[blaze::noalloc]
-    #[blaze::nopanic]
     pub const fn raw(self) -> u16 {
         self.details().0
     }
 
     /// The error's C name, or `"E?"` for an unlisted number.
-    #[blaze::noalloc]
-    #[blaze::nopanic]
     pub const fn name(self) -> &'static str {
         self.details().1
     }
 
     /// What the error says.
-    #[blaze::noalloc]
-    #[blaze::nopanic]
     pub const fn what(self) -> &'static str {
         self.details().2
     }
 
     /// Decode a target number, preserving unknown numbers for a lossless round trip.
-    #[blaze::noalloc]
-    #[blaze::nopanic]
     pub const fn from_raw(code: u16) -> Errno {
         let mut rest = Self::LISTED;
         while let [(error, _, number), tail @ ..] = rest {
@@ -349,6 +343,7 @@ impl Errno {
 }
 
 impl core::fmt::Display for Errno {
+    #[blaze::may(panic, alloc)]
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         write!(f, "{} ({}): {}", self.name(), self.raw(), self.what())
     }

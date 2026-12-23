@@ -33,9 +33,6 @@
 //! 10.88, 8 values 15.92 against 32.82, 64 values 105.76 against 145.42: ahead at every size.
 
 #![no_std]
-#![feature(allocator_ext, core_intrinsics)]
-#![feature(register_tool, custom_inner_attributes)]
-#![register_tool(blaze)]
 #![deny(blaze::std_use)]
 #![blaze::trust(unsafe, reason = "InlineVec manages inline slots and heap storage")]
 

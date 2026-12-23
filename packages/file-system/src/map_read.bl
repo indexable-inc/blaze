@@ -33,17 +33,13 @@ impl AsRef<[u8]> for MapRead {
 
 impl MapRead {
     /// Wraps an already-mapped [`Mapping`] with the file name it was mapped from.
-    #[blaze::nopanic]
-    #[blaze::noalloc]
-    #[blaze::nonblocking]
+    #[blaze::limit(panic, alloc, block)]
     pub fn new(name: FileName, mapping: Mapping) -> MapRead {
         MapRead { mapping, name }
     }
 
     /// The mapped file's name under the driver's root.
-    #[blaze::nopanic]
-    #[blaze::noalloc]
-    #[blaze::nonblocking]
+    #[blaze::limit(panic, alloc, block)]
     pub fn name(&self) -> &FileName {
         &self.name
     }
@@ -74,17 +70,13 @@ impl MapRead {
     }
 
     /// The underlying [`Mapping`].
-    #[blaze::nopanic]
-    #[blaze::noalloc]
-    #[blaze::nonblocking]
+    #[blaze::limit(panic, alloc, block)]
     pub fn mapping(&self) -> &Mapping {
         &self.mapping
     }
 
     /// Consumes this wrapper and returns the underlying [`Mapping`].
-    #[blaze::nopanic]
-    #[blaze::noalloc]
-    #[blaze::nonblocking]
+    #[blaze::limit(panic, alloc, block)]
     pub fn into_mapping(self) -> Mapping {
         self.mapping
     }

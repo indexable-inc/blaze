@@ -15,47 +15,6 @@
 #![cfg_attr(not(test), no_std)]
 #![deny(unsafe_code)]
 #![warn(blaze::default_policy)]
-#![cfg_attr(blaze, feature(blaze_comptime, blaze_const_exprs, blaze_verify, lang_items))]
-#![feature(
-    allocator_ext,
-    atomic_internals,
-    auto_traits,
-    coerce_unsized,
-    const_cmp,
-    const_trait_impl,
-    contracts,
-    core_intrinsics,
-    custom_inner_attributes,
-    default_field_values,
-    fn_static,
-    freeze,
-    generic_atomic,
-    intrinsics,
-    macro_attr,
-    marker_trait_attr,
-    negative_impls,
-    portable_simd,
-    register_tool,
-    rustc_attrs,
-    specialization,
-    thread_local,
-    type_info,
-    unsize
-)]
-#![allow(
-    internal_features,
-    reason = "`core_intrinsics` for the one reflection intrinsic `own::raw` asks directly \
-              (`type_id_vtable`, of an unsized type); `atomic_internals` for the bound of \
-              `Atomic<T>` (`AtomicPrimitive`), which `own`'s one `Owns` impl for every atomic \
-              has to name; `rustc_attrs` for `#[rustc_comptime]` on `own`'s walk, which calls \
-              reflection's compile-time-only functions and so is compile-time-only itself"
-)]
-#![allow(
-    incomplete_features,
-    reason = "`contracts`: nightly's `#[core::contracts::ensures]`, the one contract form both \
-              builders read"
-)]
-#![register_tool(blaze)]
 #![expect(unsafe_code, reason = "the image header and notes read where the loader mapped them, each with its SAFETY")]
 
 extern crate alloc;
@@ -74,7 +33,7 @@ pub struct BuildId {
 
 impl BuildId {
     /// `bytes` as an id: `None` when empty or longer than 32 bytes.
-    #[blaze::nonblocking]
+    #[blaze::limit(block)]
     pub fn of(bytes: &[u8]) -> Option<BuildId> {
         let mut out = [0; 32];
         if bytes.is_empty() {
@@ -166,7 +125,7 @@ pub const ELF_MAGIC: [u8; 4] = *b"\x7fELF";
 /// TO VERIFY BY A TEST (`own_file_carries_the_running_image_id`): the linkers blaze is built
 /// with put the load commands (Mach-O) and the build-id note (ELF, `.note.gnu.build-id`, in the
 /// first page) inside a file's first 64 KiB.
-#[blaze::nonblocking]
+#[blaze::limit(block)]
 pub fn build_id_in(file: &[u8]) -> Option<BuildId> {
     const MH_MAGIC_64: [u8; 4] = 0xfeed_facf_u32.to_le_bytes();
     /// `struct mach_header_64`'s size: the load commands follow it.

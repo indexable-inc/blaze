@@ -30,9 +30,7 @@ pub struct Resolver {
 }
 
 impl Resolver {
-    #[blaze::nopanic]
-    #[blaze::noalloc]
-    #[blaze::nonblocking]
+    #[blaze::limit(panic, alloc, block)]
     pub(crate) fn new(io: Io, reach: crate::Allowed) -> Resolver {
         Resolver { io, reach, allowed: Allowed::Any }
     }

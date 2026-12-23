@@ -1,3 +1,4 @@
+#![blaze::limit(panic, alloc)]
 //! Windows process confinement primitives: Job Objects and AppContainer isolation (Wave 4 seam).
 //!
 //! All imports use `#[link(name = "...", kind = "raw-dylib")]` (`kernel32`, `userenv`, `advapi32`).
@@ -154,8 +155,6 @@ pub struct JobLimits {
 impl JobLimits {
     /// Strict default confinement for build scripts and proc macros: kill-on-close, no crash UI,
     /// full UI restrictions, and caller-provided process & memory limits.
-    #[blaze::noalloc]
-    #[blaze::nopanic]
     pub const fn confined(active_processes: u32, job_memory_bytes: usize) -> JobLimits {
         JobLimits {
             kill_on_close: true,
@@ -175,8 +174,6 @@ pub struct JobObject(Handle);
 
 impl JobObject {
     /// Creates an unnamed Windows Job Object via `CreateJobObjectW`.
-    #[blaze::noalloc]
-    #[blaze::nopanic]
     pub fn create() -> Result<JobObject, WinError> {
         // SAFETY: null security attributes and null name create a private unnamed job object.
         let handle = unsafe { CreateJobObjectW(core::ptr::null(), core::ptr::null()) };
@@ -187,8 +184,6 @@ impl JobObject {
     }
 
     /// Creates a new Job Object and immediately applies `limits`.
-    #[blaze::noalloc]
-    #[blaze::nopanic]
     pub fn create_with_limits(limits: JobLimits) -> Result<JobObject, WinError> {
         let job = JobObject::create()?;
         job.apply_limits(limits)?;
@@ -196,8 +191,6 @@ impl JobObject {
     }
 
     /// Applies extended resource limits and optional UI restrictions to this job.
-    #[blaze::noalloc]
-    #[blaze::nopanic]
     pub fn apply_limits(&self, limits: JobLimits) -> Result<(), WinError> {
         let mut flags: u32 = 0;
         if limits.kill_on_close {
@@ -298,31 +291,23 @@ impl JobObject {
     }
 
     /// Assigns `process` (typically spawned `CREATE_SUSPENDED`) to this Job Object.
-    #[blaze::noalloc]
-    #[blaze::nopanic]
     pub fn assign_process(&self, process: Handle) -> Result<(), WinError> {
         // SAFETY: both `self.0` and `process` are kernel handle values; no memory is dereferenced.
         check_bool(unsafe { AssignProcessToJobObject(self.0, process) })
     }
 
     /// Terminates every process in this job with `exit_code`.
-    #[blaze::noalloc]
-    #[blaze::nopanic]
     pub fn terminate(&self, exit_code: u32) -> Result<(), WinError> {
         // SAFETY: `self.0` is an owned live job handle.
         check_bool(unsafe { TerminateJobObject(self.0, exit_code) })
     }
 
     /// Borrows the underlying raw job [`Handle`].
-    #[blaze::noalloc]
-    #[blaze::nopanic]
     pub const fn handle(&self) -> Handle {
         self.0
     }
 
     /// Releases ownership without closing the handle.
-    #[blaze::noalloc]
-    #[blaze::nopanic]
     pub fn into_raw(self) -> Handle {
         let raw = self.0;
         core::mem::forget(self);
@@ -331,6 +316,7 @@ impl JobObject {
 }
 
 impl Drop for JobObject {
+    #[blaze::may(panic, alloc)]
     fn drop(&mut self) {
         // SAFETY: `JobObject` uniquely owns `self.0`.
         unsafe { CloseHandle(self.0) };
@@ -341,8 +327,6 @@ impl Drop for JobObject {
 
 /// Converts a failed `HRESULT` into a [`WinError`] (extracting the embedded Win32 error code when
 /// facility is `FACILITY_WIN32`, i.e. `0x8007_xxxx`, else preserving the raw `HRESULT` bits).
-#[blaze::noalloc]
-#[blaze::nopanic]
 fn win_error_from_hresult(hr: HRESULT) -> WinError {
     let raw = u32::from_ne_bytes(hr.to_ne_bytes());
     if (raw & 0xFFFF_0000) == 0x8007_0000 {
@@ -372,8 +356,6 @@ impl AppContainerSid {
     ///
     /// Every `Sid` in `capabilities` must point to an aligned, valid capability SID,
     /// readable in full and unchanged until the call returns.
-    #[blaze::noalloc]
-    #[blaze::nopanic]
     pub unsafe fn create_profile(
         name: WideCStr<'_>,
         display_name: WideCStr<'_>,
@@ -417,8 +399,6 @@ impl AppContainerSid {
 
     /// Deterministically derives an AppContainer SID from `name` via
     /// `DeriveAppContainerSidFromAppContainerName`.
-    #[blaze::noalloc]
-    #[blaze::nopanic]
     pub fn derive_from_name(name: WideCStr<'_>) -> Result<AppContainerSid, WinError> {
         let mut sid: PSID = core::ptr::null_mut();
         // SAFETY: `name` is NUL-terminated UTF-16 (`WideCStr`) and `sid` is a live output pointer.
@@ -433,8 +413,6 @@ impl AppContainerSid {
     }
 
     /// Deletes an existing AppContainer profile by `name` via `DeleteAppContainerProfile`.
-    #[blaze::noalloc]
-    #[blaze::nopanic]
     pub fn delete_profile(name: WideCStr<'_>) -> Result<(), WinError> {
         // SAFETY: `name` is NUL-terminated UTF-16 (`WideCStr`).
         let hr = unsafe { DeleteAppContainerProfile(name.as_ptr()) };
@@ -446,8 +424,6 @@ impl AppContainerSid {
     }
 
     /// Raw `PSID` pointer borrowed for `SECURITY_CAPABILITIES`.
-    #[blaze::noalloc]
-    #[blaze::nopanic]
     pub const fn as_psid(&self) -> PSID {
         self.0
     }
@@ -456,8 +432,6 @@ impl AppContainerSid {
     ///
     /// The raw record carries no lifetime. Keep `self`, the array and its SIDs alive
     /// and the referenced storage stable until the attribute list is deleted.
-    #[blaze::noalloc]
-    #[blaze::nopanic]
     pub fn security_capabilities(
         &self,
         capabilities: &mut [SID_AND_ATTRIBUTES],
@@ -481,6 +455,7 @@ impl AppContainerSid {
 }
 
 impl Drop for AppContainerSid {
+    #[blaze::may(panic, alloc)]
     fn drop(&mut self) {
         if !self.0.is_null() {
             // SAFETY: `self.0` was allocated by `userenv.dll` and is uniquely owned by `self`.
@@ -500,8 +475,6 @@ impl Drop for AppContainerSid {
 /// AppContainer SID and `CapabilityCount` readable entries (null allowed for zero),
 /// each with a valid SID. Keep the record, array and SIDs disjoint from the list,
 /// aligned, readable and unchanged through `DeleteProcThreadAttributeList`.
-#[blaze::noalloc]
-#[blaze::nopanic]
 pub unsafe fn attach_security_capabilities(
     attr_list: LPPROC_THREAD_ATTRIBUTE_LIST,
     capabilities: *const SECURITY_CAPABILITIES,

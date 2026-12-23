@@ -6,7 +6,7 @@
 //! - [`bisect_mesh`] — exact plane slicing with optional multi-loop / hole-aware planar cap
 //! - [`deform_lattice`] — trilinear 2x2x2 Free-Form Deformation (FFD)
 
-#![blaze::sans_io]
+#![blaze::limit(io)]
 
 use blaze_int::idx;
 use blaze_math::{abs, cos, sin, sqrt};
@@ -14,7 +14,7 @@ use blaze_own::cap::CompactVec;
 use blaze_own::{Alloc, DropWith, LinearGuard};
 use blaze_units::Length;
 
-use crate::PolyError;
+use crate::{PolyError, guard};
 use crate::mesh::{EdgeAdjacency, FaceMeta, FaceTag, MAX_MESH_ITEMS, MatId, PolyMesh};
 use crate::selector::{EdgeSelector, FaceSelector, edge_mask, face_mask};
 use crate::vec3::{
@@ -23,7 +23,7 @@ use crate::vec3::{
 };
 
 #[derive(Clone, Copy)]
-struct VCorner {
+type VCorner(
     v: u32,
     face: u32,
     slot: u32,
@@ -32,7 +32,7 @@ struct VCorner {
     out_edge: u32,
     prev_v: u32,
     next_v: u32,
-}
+)
 
 const EPS: f64 = 1e-9;
 
@@ -46,14 +46,14 @@ const EPS: f64 = 1e-9;
 pub fn extrude_faces(
     mesh: &PolyMesh,
     selector: &FaceSelector<'_>,
-    dist: Length,
-    alloc: Alloc<'_>,
-    scratch: Alloc<'_>,
+    move dist: Length,
+    move alloc: Alloc<'_>,
+    move scratch: Alloc<'_>,
 ) -> Result<PolyMesh, PolyError> {
     let d = dist.as_m();
     let fc = mesh.face_count();
     let vc = mesh.vertex_count();
-    let fmask = face_mask(mesh, selector, scratch)?;
+    let fmask = guard(face_mask(mesh, selector, scratch)?, scratch);
 
     let mut selected_count = 0u32;
     let mut avg_n = [0.0, 0.0, 0.0];
@@ -65,36 +65,22 @@ pub fn extrude_faces(
     }
 
     if selected_count == 0 || dist.as_nm() == 0 {
-        with alloc = scratch {
-            fmask.free();
-        }
         return mesh.clone_in(alloc);
     }
 
     let extrude_dir = match unit(avg_n) {
         Some(n) => n,
         None => {
-            with alloc = scratch {
-                fmask.free();
-            }
             return Err(PolyError::DegenerateFace);
         }
     };
     let delta = scale(extrude_dir, d);
 
-    let adj = match mesh.build_adjacency(scratch) {
-        Ok(a) => a,
-        Err(e) => {
-            with alloc = scratch {
-                fmask.free();
-            }
-            return Err(e);
-        }
-    };
-    let mut v_role: CompactVec<u8> = CompactVec::new();
-    let mut top_map: CompactVec<u32> = CompactVec::new();
-    let mut tmp_ring: CompactVec<u32> = CompactVec::new();
-    let mut out = PolyMesh::new();
+    let adj = guard(mesh.build_adjacency(scratch)?, scratch);
+    let mut v_role = guard(CompactVec::<u8>::new(), scratch);
+    let mut top_map = guard(CompactVec::<u32>::new(), scratch);
+    let mut tmp_ring = guard(CompactVec::<u32>::new(), scratch);
+    let mut out = guard(PolyMesh::new(), alloc);
     out.set_counters(mesh.next_lineage_counter(), mesh.next_op_counter());
 
     // Keep all scratch buffers outside the fallible walk so every exit frees them.
@@ -179,18 +165,8 @@ pub fn extrude_faces(
         }
         Ok(())
     })();
-    with alloc = scratch {
-        tmp_ring.free();
-        top_map.free();
-        v_role.free();
-        fmask.free();
-    }
-    adj.drop_with(scratch);
-    if let Err(err) = result {
-        out.drop_with(alloc);
-        return Err(err);
-    }
-    Ok(out)
+    result?;
+    Ok(LinearGuard::dismiss(move out))
 }
 
 // ============================================================================
@@ -206,28 +182,25 @@ pub fn extrude_faces(
 pub fn inset_faces(
     mesh: &PolyMesh,
     selector: &FaceSelector<'_>,
-    inset_dist: Length,
-    depth: Length,
-    alloc: Alloc<'_>,
-    scratch: Alloc<'_>,
+    move inset_dist: Length,
+    move depth: Length,
+    move alloc: Alloc<'_>,
+    move scratch: Alloc<'_>,
 ) -> Result<PolyMesh, PolyError> {
     if !inset_dist.is_positive() {
         return Err(PolyError::InvalidParameter);
     }
     let d_in = inset_dist.as_m();
     let d_depth = depth.as_m();
-    let fmask = face_mask(mesh, selector, scratch)?;
+    let fmask = guard(face_mask(mesh, selector, scratch)?, scratch);
     if !fmask.as_slice().iter().any(|&selected| selected != 0) {
-        with alloc = scratch {
-            fmask.free();
-        }
         return mesh.clone_in(alloc);
     }
 
-    let mut out = PolyMesh::new();
+    let mut out = guard(PolyMesh::new(), alloc);
     out.set_counters(mesh.next_lineage_counter(), mesh.next_op_counter());
 
-    let mut inset_ring: CompactVec<u32> = CompactVec::new();
+    let mut inset_ring = guard(CompactVec::<u32>::new(), scratch);
     let result = (|| -> Result<(), PolyError> {
         let op = out.alloc_op()?;
         for &p in mesh.vertices() {
@@ -282,15 +255,8 @@ pub fn inset_faces(
         }
         Ok(())
     })();
-    with alloc = scratch {
-        inset_ring.free();
-        fmask.free();
-    }
-    if let Err(err) = result {
-        out.drop_with(alloc);
-        return Err(err);
-    }
-    Ok(out)
+    result?;
+    Ok(LinearGuard::dismiss(move out))
 }
 
 // ============================================================================
@@ -299,7 +265,7 @@ pub fn inset_faces(
 
 /// Computes a smooth circular-fillet arc point at parameter `k / segments` (`0 <= k <= segments`)
 /// between endpoint `a` (tangent to `a - corner_v`) and endpoint `b` (tangent to `b - corner_v`).
-fn bevel_arc_point(corner_v: [f64; 3], a: [f64; 3], b: [f64; 3], k: u32, segments: u32) -> [f64; 3] {
+fn bevel_arc_point(move corner_v: [f64; 3], move a: [f64; 3], move b: [f64; 3], k: u32, segments: u32) -> [f64; 3] {
     if k == 0 {
         return a;
     }
@@ -316,7 +282,7 @@ fn bevel_arc_point(corner_v: [f64; 3], a: [f64; 3], b: [f64; 3], k: u32, segment
 }
 
 /// Computes the point at `slot` offset inward by `w` from both incident edges.
-fn face_corner_miter(mesh: &PolyMesh, fv: &[u32], nrm: [f64; 3], slot: usize, w: f64) -> Option<[f64; 3]> {
+fn face_corner_miter(mesh: &PolyMesh, fv: &[u32], move nrm: [f64; 3], slot: usize, w: f64) -> Option<[f64; 3]> {
     let n = fv.len();
     let p_cur = *mesh.vertices().get(idx(*fv.get(slot)?))?;
     let p_prev = *mesh.vertices().get(idx(*fv.get(if slot == 0 { n - 1 } else { slot - 1 })?))?;
@@ -335,7 +301,7 @@ fn face_corner_miter(mesh: &PolyMesh, fv: &[u32], nrm: [f64; 3], slot: usize, w:
 
 /// Slides `p_cur` along edge `p_cur -> p_other` so that its perpendicular distance from the
 /// adjacent beveled edge `p_cur -> p_bev` in the face plane equals `w`.
-fn slide_along_edge(p_cur: [f64; 3], p_other: [f64; 3], p_bev: [f64; 3], w: f64) -> Option<[f64; 3]> {
+fn slide_along_edge(move p_cur: [f64; 3], move p_other: [f64; 3], move p_bev: [f64; 3], w: f64) -> Option<[f64; 3]> {
     let dir_slide = unit(sub(p_other, p_cur))?;
     let dir_bev = unit(sub(p_bev, p_cur))?;
     let c = dot(dir_slide, dir_bev);
@@ -358,35 +324,25 @@ fn slide_along_edge(p_cur: [f64; 3], p_other: [f64; 3], p_bev: [f64; 3], w: f64)
 pub fn bevel_edges(
     mesh: &PolyMesh,
     edge_selector: &EdgeSelector<'_>,
-    width: Length,
+    move width: Length,
     segments: u32,
-    alloc: Alloc<'_>,
-    scratch: Alloc<'_>,
+    move alloc: Alloc<'_>,
+    move scratch: Alloc<'_>,
 ) -> Result<PolyMesh, PolyError> {
     if !width.is_positive() || segments == 0 {
         return Err(PolyError::InvalidParameter);
     }
     let w = width.as_m();
     let fc = mesh.face_count();
-    let adj = mesh.build_adjacency(scratch)?;
+    let adj = guard(mesh.build_adjacency(scratch)?, scratch);
     let ec = adj.edge_count();
-    let emask = match edge_mask(mesh, &adj, edge_selector, scratch) {
-        Ok(m) => m,
-        Err(e) => {
-            adj.drop_with(scratch);
-            return Err(e);
-        }
-    };
+    let emask = guard(edge_mask(mesh, &adj, edge_selector, scratch)?, scratch);
 
     let mut selected_edges = 0u32;
     for (edge, &selected) in emask.as_slice().iter().enumerate() {
         if selected != 0 {
             let hs = adj.edge_halves(u32_len(edge));
             if !matches!(hs, [a, b] if a.origin == b.target && a.face != b.face) {
-                with alloc = scratch {
-                    emask.free();
-                }
-                adj.drop_with(scratch);
                 return Err(PolyError::NonManifoldEdge);
             }
             selected_edges += 1;
@@ -394,19 +350,15 @@ pub fn bevel_edges(
     }
 
     if selected_edges == 0 {
-        with alloc = scratch {
-            emask.free();
-        }
-        adj.drop_with(scratch);
         return mesh.clone_in(alloc);
     }
 
-    let mut face_corner_start: CompactVec<u32> = CompactVec::new();
-    let mut vcorners: CompactVec<VCorner> = CompactVec::new();
-    let mut corner_vid: CompactVec<u32> = CompactVec::new();
-    let mut extra_range: CompactVec<(u32, u32)> = CompactVec::new();
-    let mut edge_arc_v0: CompactVec<u32> = CompactVec::new();
-    let mut edge_arc_v1: CompactVec<u32> = CompactVec::new();
+    let mut face_corner_start = guard(CompactVec::<u32>::new(), scratch);
+    let mut vcorners = guard(CompactVec::<VCorner>::new(), scratch);
+    let mut corner_vid = guard(CompactVec::<u32>::new(), scratch);
+    let mut extra_range = guard(CompactVec::<(u32, u32)>::new(), scratch);
+    let mut edge_arc_v0 = guard(CompactVec::<u32>::new(), scratch);
+    let mut edge_arc_v1 = guard(CompactVec::<u32>::new(), scratch);
 
     // All tables share the same lifetime and cleanup on allocation failure.
     let setup = with alloc = scratch {
@@ -464,23 +416,23 @@ pub fn bevel_edges(
         })()
     };
 
-    let mut out = PolyMesh::new();
+    let mut out = guard(PolyMesh::new(), alloc);
     out.set_counters(mesh.next_lineage_counter(), mesh.next_op_counter());
-    let mut extra_verts: CompactVec<u32> = CompactVec::new();
-    let mut arc_verts: CompactVec<u32> = CompactVec::new();
+    let mut extra_verts = guard(CompactVec::<u32>::new(), scratch);
+    let mut arc_verts = guard(CompactVec::<u32>::new(), scratch);
 
     // Deferred corner cap faces (flat list of faces to append after vertex processing).
-    let mut cap_verts: CompactVec<u32> = CompactVec::new();
-    let mut cap_ends: CompactVec<u32> = CompactVec::new();
+    let mut cap_verts = guard(CompactVec::<u32>::new(), scratch);
+    let mut cap_ends = guard(CompactVec::<u32>::new(), scratch);
 
     // Process each vertex `v` in `vcorners`.
     let vclen = vcorners.len();
     let mut run_start = 0usize;
-    let mut fan: CompactVec<VCorner> = CompactVec::new();
-    let mut ordered_fan: CompactVec<VCorner> = CompactVec::new();
-    let mut sector_starts: CompactVec<usize> = CompactVec::new();
-    let mut sector_vid: CompactVec<u32> = CompactVec::new();
-    let mut cap_ring: CompactVec<u32> = CompactVec::new();
+    let mut fan = guard(CompactVec::<VCorner>::new(), scratch);
+    let mut ordered_fan = guard(CompactVec::<VCorner>::new(), scratch);
+    let mut sector_starts = guard(CompactVec::<usize>::new(), scratch);
+    let mut sector_vid = guard(CompactVec::<u32>::new(), scratch);
+    let mut cap_ring = guard(CompactVec::<u32>::new(), scratch);
 
     let prepared = (|| -> Result<(), PolyError> {
         setup?;
@@ -954,17 +906,15 @@ pub fn bevel_edges(
 
         Ok(())
     })();
-    with alloc = scratch {
-        fan.free();
-        ordered_fan.free();
-        sector_starts.free();
-        sector_vid.free();
-        cap_ring.free();
-        vcorners.free();
-    }
+    drop(move fan);
+    drop(move ordered_fan);
+    drop(move sector_starts);
+    drop(move sector_vid);
+    drop(move cap_ring);
+    drop(move vcorners);
 
     // Release the fan tables before allocating faces, ribbons and corner caps.
-    let mut ring_buf: CompactVec<u32> = CompactVec::new();
+    let mut ring_buf = guard(CompactVec::<u32>::new(), scratch);
     let result = (|| -> Result<(), PolyError> {
         prepared?;
         let op = out.alloc_op()?;
@@ -1063,26 +1013,9 @@ pub fn bevel_edges(
         }
         Ok(())
     })();
-    with alloc = scratch {
-        ring_buf.free();
-        cap_ends.free();
-        cap_verts.free();
-        arc_verts.free();
-        edge_arc_v1.free();
-        edge_arc_v0.free();
-        extra_range.free();
-        extra_verts.free();
-        corner_vid.free();
-        face_corner_start.free();
-        emask.free();
-    }
-    adj.drop_with(scratch);
 
-    if let Err(err) = result {
-        out.drop_with(alloc);
-        return Err(err);
-    }
-    Ok(out)
+    result?;
+    Ok(LinearGuard::dismiss(move out))
 }
 
 // ============================================================================
@@ -1092,11 +1025,11 @@ pub fn bevel_edges(
 /// Crease sharpness weight on an undirected mesh edge `(v0, v1)` in `[0.0, 1.0]`.
 /// `0.0` is fully smooth Catmull-Clark; `1.0` is infinitely sharp.
 #[derive(Clone, Copy, PartialEq)]
-pub struct EdgeCrease {
+pub type EdgeCrease(
     pub v0: u32,
     pub v1: u32,
     pub weight: f64,
-}
+)
 
 /// Builds a list of [`EdgeCrease`] records for all edges matching `selector`.
 pub fn creases_from_selector(
@@ -1104,7 +1037,7 @@ pub fn creases_from_selector(
     adj: &EdgeAdjacency,
     selector: &EdgeSelector<'_>,
     weight: f64,
-    alloc: Alloc<'_>,
+    move alloc: Alloc<'_>,
 ) -> Result<CompactVec<EdgeCrease>, PolyError> {
     if !weight.is_finite() || weight < 0.0 || weight > 1.0 {
         return Err(PolyError::InvalidParameter);
@@ -1134,7 +1067,7 @@ pub fn creases_from_selector(
 }
 
 #[derive(Clone, Copy, Default)]
-struct VertexSums {
+type VertexSums(
     faces: [f64; 3],
     face_count: u32,
     midpoints: [f64; 3],
@@ -1144,7 +1077,7 @@ struct VertexSums {
     creases: [f64; 3],
     boundary_count: u32,
     boundary: [f64; 3],
-}
+)
 
 /// One level of crease-aware Catmull-Clark subdivision, returning the subdivided mesh and the
 /// propagated child edge creases for the next level.
@@ -1152,25 +1085,24 @@ fn subsurf_one_level(
     mesh: &PolyMesh,
     in_creases: &[EdgeCrease],
     out_creases: &mut CompactVec<EdgeCrease>,
-    alloc: Alloc<'_>,
-    scratch: Alloc<'_>,
+    move alloc: Alloc<'_>,
+    move scratch: Alloc<'_>,
 ) -> Result<PolyMesh, PolyError> {
     let vc = mesh.vertex_count();
     let fc = mesh.face_count();
-    let adj = mesh.build_adjacency(scratch)?;
+    let adj = guard(mesh.build_adjacency(scratch)?, scratch);
     let ec = adj.edge_count();
 
     // New vertex IDs are laid out as old vertices, edge points, then face points.
     if vc.checked_add(ec).and_then(|n| n.checked_add(fc)).map_or(true, |n| idx(n) > MAX_MESH_ITEMS) {
-        adj.drop_with(scratch);
         return Err(PolyError::InvalidParameter);
     }
     // Map input creases onto canonical edge indices `0..ec`.
-    let mut e_weight: CompactVec<f64> = CompactVec::new();
-    let mut face_pts: CompactVec<[f64; 3]> = CompactVec::new();
-    let mut edge_pts: CompactVec<[f64; 3]> = CompactVec::new();
-    let mut sums: CompactVec<VertexSums> = CompactVec::new();
-    let mut out = PolyMesh::new();
+    let mut e_weight = guard(CompactVec::<f64>::new(), scratch);
+    let mut face_pts = guard(CompactVec::<[f64; 3]>::new(), scratch);
+    let mut edge_pts = guard(CompactVec::<[f64; 3]>::new(), scratch);
+    let mut sums = guard(CompactVec::<VertexSums>::new(), scratch);
+    let mut out = guard(PolyMesh::new(), alloc);
     out.set_counters(mesh.next_lineage_counter(), mesh.next_op_counter());
     let result = (|| -> Result<(), PolyError> {
         let op = out.alloc_op()?;
@@ -1287,26 +1219,16 @@ fn subsurf_one_level(
                 let w = item(&e_weight, e)?;
                 if w > 0.0 {
                     let e_vid = vc + u32_len(e);
-                    push_cap(out_creases, EdgeCrease { v0: pe.v0, v1: e_vid, weight: w })?;
-                    push_cap(out_creases, EdgeCrease { v0: pe.v1, v1: e_vid, weight: w })?;
+                    push_cap(mut out_creases, EdgeCrease { v0: pe.v0, v1: e_vid, weight: w })?;
+                    push_cap(mut out_creases, EdgeCrease { v0: pe.v1, v1: e_vid, weight: w })?;
                 }
             }
         }
         Ok(())
     })();
-    with alloc = scratch {
-        sums.free();
-        edge_pts.free();
-        face_pts.free();
-        e_weight.free();
-    }
-    adj.drop_with(scratch);
 
-    if let Err(err) = result {
-        out.drop_with(alloc);
-        return Err(err);
-    }
-    Ok(out)
+    result?;
+    Ok(LinearGuard::dismiss(move out))
 }
 
 /// Applies `levels` iterations of crease-aware Catmull-Clark subdivision (`levels == 0` returns
@@ -1316,8 +1238,8 @@ pub fn subsurf(
     mesh: &PolyMesh,
     levels: u32,
     edge_creases: &[EdgeCrease],
-    alloc: Alloc<'_>,
-    scratch: Alloc<'_>,
+    move alloc: Alloc<'_>,
+    move scratch: Alloc<'_>,
 ) -> Result<PolyMesh, PolyError> {
     for c in edge_creases {
         if c.v0 >= mesh.vertex_count() || c.v1 >= mesh.vertex_count() {
@@ -1332,14 +1254,12 @@ pub fn subsurf(
             if mesh.face_count() == 0 {
                 return Err(PolyError::InvalidParameter);
             }
-            let adj = mesh.build_adjacency(scratch)?;
+            let adj = guard(mesh.build_adjacency(scratch)?, scratch);
             for c in edge_creases {
                 if adj.find_edge(c.v0, c.v1).is_none() {
-                    adj.drop_with(scratch);
                     return Err(PolyError::InvalidParameter);
                 }
             }
-            adj.drop_with(scratch);
         }
         return mesh.clone_in(alloc);
     }
@@ -1353,51 +1273,27 @@ pub fn subsurf(
         return Err(PolyError::InvalidParameter);
     }
 
-    let mut cur_creases: CompactVec<EdgeCrease> = CompactVec::new();
-    let mut next_creases: CompactVec<EdgeCrease> = CompactVec::new();
+    let mut cur_creases = guard(CompactVec::<EdgeCrease>::new(), scratch);
+    let mut next_creases = guard(CompactVec::<EdgeCrease>::new(), scratch);
 
-    let mut cur_mesh = match subsurf_one_level(
+    let mut cur_mesh = guard(subsurf_one_level(
         mesh,
         edge_creases,
         &mut next_creases,
         if levels == 1 { alloc } else { scratch },
         scratch,
-    ) {
-        Ok(m) => m,
-        Err(e) => {
-            with alloc = scratch {
-                cur_creases.free();
-                next_creases.free();
-            }
-            return Err(e);
-        }
-    };
+    )?, if levels == 1 { alloc } else { scratch });
 
     let mut lvl = 1u32;
     while lvl < levels {
-        blaze_own::swap_linear(&mut cur_creases, &mut next_creases);
+        blaze_own::swap_linear(&mut *cur_creases, &mut *next_creases);
         let dst_alloc = if lvl + 1 == levels { alloc } else { scratch };
-        let next_mesh = match subsurf_one_level(&cur_mesh, cur_creases.as_slice(), &mut next_creases, dst_alloc, scratch) {
-            Ok(m) => m,
-            Err(e) => {
-                cur_mesh.drop_with(scratch);
-                with alloc = scratch {
-                    cur_creases.free();
-                    next_creases.free();
-                }
-                return Err(e);
-            }
-        };
-        cur_mesh.drop_with(scratch);
+        let next_mesh = guard(subsurf_one_level(&cur_mesh, cur_creases.as_slice(), &mut next_creases, dst_alloc, scratch)?, dst_alloc);
         cur_mesh = next_mesh;
         lvl += 1;
     }
 
-    with alloc = scratch {
-        cur_creases.free();
-        next_creases.free();
-    }
-    Ok(cur_mesh)
+    Ok(LinearGuard::dismiss(move cur_mesh))
 }
 
 // ============================================================================
@@ -1405,7 +1301,7 @@ pub fn subsurf(
 // ============================================================================
 
 /// Returns `true` if the 3D planar face `fv` is convex along its unit normal `nrm`.
-fn is_face_convex(verts: &[[f64; 3]], fv: &[u32], nrm: [f64; 3]) -> Result<bool, PolyError> {
+fn is_face_convex(verts: &[[f64; 3]], fv: &[u32], move nrm: [f64; 3]) -> Result<bool, PolyError> {
     let n = fv.len();
     if n <= 3 {
         return Ok(true);
@@ -1431,11 +1327,11 @@ fn is_face_convex(verts: &[[f64; 3]], fv: &[u32], nrm: [f64; 3]) -> Result<bool,
 /// watertight manifold mesh.
 pub fn bisect_mesh(
     mesh: &PolyMesh,
-    plane_origin: [f64; 3],
-    plane_normal: [f64; 3],
+    move plane_origin: [f64; 3],
+    move plane_normal: [f64; 3],
     cap: bool,
-    alloc: Alloc<'_>,
-    scratch: Alloc<'_>,
+    move alloc: Alloc<'_>,
+    move scratch: Alloc<'_>,
 ) -> Result<PolyMesh, PolyError> {
     if !is_finite_p3(plane_origin) || !is_finite_p3(plane_normal) {
         return Err(PolyError::NonFiniteCoordinate);
@@ -1498,12 +1394,10 @@ pub fn bisect_mesh(
     // Build deterministic edge-cut lookup for straddling edges `(lo, hi) -> cut_vid`.
     let adj = LinearGuard::new(mesh.build_adjacency(scratch)?, |a| a.drop_with(scratch));
     let ec = adj.edge_count();
-    let mut edge_cut_vid: CompactVec<u32> = with alloc = scratch {
-        CompactVec::try_with_capacity(idx(ec))?
-    };
-    let mut clipped: CompactVec<u32> = CompactVec::new();
-    let mut tris_buf: CompactVec<[u32; 3]> = CompactVec::new();
-    let mut diagonal_cuts: CompactVec<((u32, u32), u32)> = CompactVec::new();
+    let mut edge_cut_vid = guard(with alloc = scratch { CompactVec::<u32>::try_with_capacity(idx(ec))? }, scratch);
+    let mut clipped = guard(CompactVec::<u32>::new(), scratch);
+    let mut tris_buf = guard(CompactVec::<[u32; 3]>::new(), scratch);
+    let mut diagonal_cuts = guard(CompactVec::<((u32, u32), u32)>::new(), scratch);
     let result = (|| -> Result<(), PolyError> {
         for pe in adj.edges() {
             let d0 = item(&dists, idx(pe.v0))?;
@@ -1691,15 +1585,9 @@ pub fn bisect_mesh(
         }
         Ok(())
     })();
-    with alloc = scratch {
-        diagonal_cuts.free();
-        tris_buf.free();
-        clipped.free();
-        edge_cut_vid.free();
-    }
-    drop(adj);
-    drop(keep_map);
-    drop(dists);
+    drop(move adj);
+    drop(move keep_map);
+    drop(move dists);
     result?;
 
     // Cap the planar cut if requested.
@@ -1707,7 +1595,7 @@ pub fn bisect_mesh(
         cap_planar_boundaries(&mut out, plane_origin, n_unit, op, alloc, scratch)?;
     }
 
-    Ok(LinearGuard::dismiss(out))
+    Ok(LinearGuard::dismiss(move out))
 }
 
 /// Finds all open boundary edges of `mesh` lying on `(plane_origin, n_unit)`, traces closed
@@ -1715,17 +1603,17 @@ pub fn bisect_mesh(
 /// and adds exact cap face(s) tagged [`FaceTag::CAP`].
 fn cap_planar_boundaries(
     mesh: &mut PolyMesh,
-    plane_origin: [f64; 3],
-    n_unit: [f64; 3],
-    op: crate::mesh::OpId,
-    alloc: Alloc<'_>,
-    scratch: Alloc<'_>,
+    move plane_origin: [f64; 3],
+    move n_unit: [f64; 3],
+    move op: crate::mesh::OpId,
+    move alloc: Alloc<'_>,
+    move scratch: Alloc<'_>,
 ) -> Result<(), PolyError> {
-    let adj = mesh.build_adjacency(scratch)?;
+    let adj = guard(mesh.build_adjacency(scratch)?, scratch);
     let ec = adj.edge_count();
 
     // Collect directed cap edges `(from, to) = (he.target, he.origin)` for every boundary half-edge on plane.
-    let mut cap_edges: CompactVec<(u32, u32)> = CompactVec::new();
+    let mut cap_edges = guard(CompactVec::<(u32, u32)>::new(), scratch);
     let collected = with alloc = scratch {
         (|| -> Result<(), PolyError> {
             for e in 0..ec {
@@ -1744,20 +1632,17 @@ fn cap_planar_boundaries(
             Ok(())
         })()
     };
-    adj.drop_with(scratch);
+    drop(move adj);
     if collected.is_err() || cap_edges.is_empty() {
-        with alloc = scratch {
-            cap_edges.free();
-        }
         return collected;
     }
 
     // Each boundary edge is consumed at most once, bounding all loop buffers.
     cap_edges.sort_unstable();
     let num_e = cap_edges.len();
-    let mut used: CompactVec<u8> = CompactVec::new();
-    let mut loop_verts: CompactVec<u32> = CompactVec::new();
-    let mut loop_ends: CompactVec<u32> = CompactVec::new();
+    let mut used = guard(CompactVec::<u8>::new(), scratch);
+    let mut loop_verts = guard(CompactVec::<u32>::new(), scratch);
+    let mut loop_ends = guard(CompactVec::<u32>::new(), scratch);
     let traced = with alloc = scratch {
         (|| -> Result<(), PolyError> {
             used.try_resize(num_e, 0)?;
@@ -1791,16 +1676,14 @@ fn cap_planar_boundaries(
             Ok(())
         })()
     };
-    with alloc = scratch {
-        used.free();
-        cap_edges.free();
-    }
+    drop(move used);
+    drop(move cap_edges);
 
-    let mut pts2: CompactVec<[f64; 2]> = CompactVec::new();
-    let mut loop_area: CompactVec<f64> = CompactVec::new();
-    let mut hole_owner: CompactVec<usize> = CompactVec::new();
-    let mut local_idx: CompactVec<usize> = CompactVec::new();
-    let mut cap_tris: CompactVec<[u32; 3]> = CompactVec::new();
+    let mut pts2 = guard(CompactVec::<[f64; 2]>::new(), scratch);
+    let mut loop_area = guard(CompactVec::<f64>::new(), scratch);
+    let mut hole_owner = guard(CompactVec::<usize>::new(), scratch);
+    let mut local_idx = guard(CompactVec::<usize>::new(), scratch);
+    let mut cap_tris = guard(CompactVec::<[u32; 3]>::new(), scratch);
     let result = (|| -> Result<(), PolyError> {
         traced?;
         let (u_ax, v_ax) = plane_basis(n_unit);
@@ -1862,7 +1745,7 @@ fn cap_planar_boundaries(
         }
 
         let indices = local_idx.as_slice();
-        let mut holes: CompactVec<&[usize]> = CompactVec::new();
+        let mut holes = guard(CompactVec::<&[usize]>::new(), scratch);
         let emitted = (|| -> Result<(), PolyError> {
             for (oi, &area) in loop_area.as_slice().iter().enumerate() {
                 if area < 0.0 {
@@ -1899,20 +1782,8 @@ fn cap_planar_boundaries(
             }
             Ok(())
         })();
-        with alloc = scratch {
-            holes.free();
-        }
         emitted
     })();
-    with alloc = scratch {
-        cap_tris.free();
-        local_idx.free();
-        hole_owner.free();
-        loop_area.free();
-        pts2.free();
-        loop_verts.free();
-        loop_ends.free();
-    }
     result
 }
 
@@ -1921,7 +1792,7 @@ fn cap_planar_boundaries(
 // ============================================================================
 
 /// Builds the identity 2x2x2 lattice control cage matching an axis-aligned box `(min, max)`.
-pub fn identity_lattice(aabb_min: [f64; 3], aabb_max: [f64; 3]) -> [[[[f64; 3]; 2]; 2]; 2] {
+pub fn identity_lattice(move aabb_min: [f64; 3], move aabb_max: [f64; 3]) -> [[[[f64; 3]; 2]; 2]; 2] {
     let [x0, y0, z0] = aabb_min;
     let [x1, y1, z1] = aabb_max;
     [x0, x1].map(|x| [y0, y1].map(|y| [z0, z1].map(|z| [x, y, z])))
@@ -1935,7 +1806,7 @@ pub fn identity_lattice(aabb_min: [f64; 3], aabb_max: [f64; 3]) -> [[[[f64; 3]; 
 pub fn deform_lattice(
     mesh: &PolyMesh,
     control_points_2x2x2: &[[[[f64; 3]; 2]; 2]; 2],
-    alloc: Alloc<'_>,
+    move alloc: Alloc<'_>,
 ) -> Result<PolyMesh, PolyError> {
     for &point in control_points_2x2x2.iter().flatten().flatten() {
         if !is_finite_p3(point) {
@@ -1953,8 +1824,8 @@ pub fn deform_lattice(
     // divisors, so the signs certify orientation across the whole cage.
     let [left, right] = control_points_2x2x2;
     let mut sums = [[[0.0f64; 3]; 3]; 3];
-    for (y0, (lo, hi)) in left.iter().zip(right).enumerate() {
-        for (z0, (&a, &b)) in lo.iter().zip(hi).enumerate() {
+    for (y0, (lo, hi)) in left.iter().zip(move right).enumerate() {
+        for (z0, (&a, b)) in lo.iter().zip(move hi).enumerate() {
             let ex = sub(b, a);
             for (x0, [bottom, top]) in control_points_2x2x2.iter().enumerate() {
                 for (z1, (&c, &d)) in bottom.iter().zip(top).enumerate() {
@@ -2023,5 +1894,5 @@ pub fn deform_lattice(
         out.add_face(mesh.face_vertices(f), meta, alloc)?;
     }
 
-    Ok(LinearGuard::dismiss(out))
+    Ok(LinearGuard::dismiss(move out))
 }

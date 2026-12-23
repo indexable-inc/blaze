@@ -128,8 +128,8 @@ pub const Keep = struct {
     /// The value that an earlier run made, if it would be made again. It stands in `around`, items with the same text as then.
     pub fn take(k: *Keep, comptime T: type, name: u128, around: []const u32, nodes: anytype) !?T {
         const bytes = try k.reuse.piece(name) orelse return null;
-        var in: In = .{ .k = k };
-        if (!try in.open(bytes, around)) {
+        var in = try In.read(k, bytes);
+        if (!try in.resolve(around)) {
             k.reuse.drop(name);
             return null;
         }
@@ -141,13 +141,12 @@ pub const Keep = struct {
 
     /// The function that an earlier run read under this name, whether what it said of it holds or not.
     pub fn called(k: *Keep, name: u128) !Called {
-        var in: In = .{ .k = k };
-        // What the record says of the function can name what an edit took away. The function itself cannot.
-        if (!try in.read(k.reuse.last(name) orelse return error.StaleRead)) return error.StaleRead;
+        // An edit can remove the old target while leaving the call intact.
+        // Resolve only the definitions in its input terms before selecting again.
+        var in = try In.read(k, k.reuse.last(name) orelse return error.StaleRead);
         var r: squeeze.ReaderBy(*In) = .{ .by = &in, .bytes = in.rest };
         const raw = (try r.one(k.a, ?Called)) orelse return error.StaleRead;
         try in.make();
-        if (in.lost) return error.StaleRead;
         return .{ .term = in.term(raw.term), .env = in.term(raw.env) };
     }
 
@@ -269,14 +268,12 @@ const Out = struct {
 
 const In = struct {
     k: *Keep,
-    t: Tables = undefined,
-    rest: S = "",
+    t: Tables,
+    rest: S,
     items: []const u32 = &.{},
     defs: []const Def = &.{},
     nodes: []const Node = &.{},
     terms: []const Term = &.{},
-    /// A term names a definition that is gone.
-    lost: bool = false,
 
     pub fn moves(comptime V: type) bool {
         return moved(V);
@@ -291,38 +288,35 @@ const In = struct {
             else => comptime unreachable,
         };
     }
-    fn definition(i: *In, d: Def) Def {
-        if (d == Def.none) return d;
-        const found = i.defs[d.raw()];
-        if (found == Def.none) i.lost = true;
-        return found;
+    fn definition(i: *const In, d: Def) Def {
+        return if (d == Def.none) d else i.defs[d.raw()];
     }
     fn term(i: *const In, t: Term) Term {
         return if (ty.isKnown(t)) t else i.terms[@backingInt(t) - ty.known_terms];
     }
 
-    /// Whether all that it names is here, and its items say what they said.
-    fn open(i: *In, bytes: S, around: []const u32) !bool {
-        if (!try i.read(bytes)) return false;
-        for (around, 0..) |own, n| if (n >= i.items.len or i.items[n] != own) return false;
-        for (i.defs) |d| if (d == Def.none) return false;
-        return true;
+    fn read(k: *Keep, bytes: S) !In {
+        var r: squeeze.Reader = .{ .by = {}, .bytes = bytes };
+        const tables = try r.one(k.a, Tables);
+        return .{ .k = k, .t = tables, .rest = r.bytes };
     }
 
-    /// The same, but a definition that is gone is `none` in `defs`.
-    fn read(i: *In, bytes: S) !bool {
+    fn lookup(i: *const In, name: u128) ?Def {
+        return facts.lower(name) orelse i.k.defs.get(name);
+    }
+
+    /// Reusing an answer requires every definition, including the selected target.
+    fn resolve(i: *In, around: []const u32) !bool {
         const k = i.k;
-        var r: squeeze.Reader = .{ .by = {}, .bytes = bytes };
-        i.t = try r.one(k.a, Tables);
-        i.rest = r.bytes;
         const items = try k.a.alloc(u32, i.t.homes.len);
         for (i.t.homes, items) |x, *to| {
             to.* = k.items.get(x.name) orelse return false;
             if (k.homes[to.*].text != x.text) return false;
         }
+        for (around, 0..) |own, n| if (n >= items.len or items[n] != own) return false;
         i.items = items;
         const defs = try k.a.alloc(Def, i.t.defs.len);
-        for (i.t.defs, defs) |x, *to| to.* = facts.lower(x) orelse k.defs.get(x) orelse Def.none;
+        for (i.t.defs, defs) |x, *to| to.* = i.lookup(x) orelse return false;
         i.defs = defs;
         return true;
     }
@@ -361,14 +355,14 @@ const In = struct {
         }
         i.terms = out.items;
     }
-    fn field(i: *In, comptime F: type, x: u32) !F {
+    fn field(i: *const In, comptime F: type, x: u32) !F {
         return switch (F) {
             Term => i.term(@fromBackingInt(x)),
             ty.Arg => blk: {
                 const arg: ty.Arg = @bitCast([1]u32{x});
                 break :blk .of(arg.sort, i.term(arg.term()));
             },
-            Def => i.definition(.fromRaw(x)),
+            Def => if (x == Def.none.raw()) Def.none else i.lookup(i.t.defs[x]) orelse return error.StaleRead,
             ids.Symbol => try i.k.symbols.intern(i.t.texts[x]),
             else => @bitCast([1]u32{x}),
         };

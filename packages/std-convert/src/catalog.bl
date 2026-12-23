@@ -453,7 +453,7 @@ pub const CRATE_CATALOG: &[CrateMapping] = &[
         rust_ident: "hegeltest",
         disposition: DepDisposition::DirectPackage,
         target: "blaze_sim",
-        summary: "`blaze_entry::test` (`blaze-sim`) replaces `hegeltest` with deterministic tape-shrinking simulation tests.",
+        summary: "`blaze_sim_test::test` (`blaze-sim`) replaces `hegeltest` with deterministic tape-shrinking simulation tests.",
         // Simulation requires a tape and a test harness.
         path_rewrites: &[],
     },
@@ -462,7 +462,7 @@ pub const CRATE_CATALOG: &[CrateMapping] = &[
         rust_ident: "proptest",
         disposition: DepDisposition::DirectPackage,
         target: "blaze_sim",
-        summary: "`blaze_entry::test` (`blaze-sim`) replaces `proptest`.",
+        summary: "`blaze_sim_test::test` (`blaze-sim`) replaces `proptest`.",
         path_rewrites: &[],
     },
     CrateMapping {
@@ -764,7 +764,7 @@ pub const CRATE_CATALOG: &[CrateMapping] = &[
         package: "trybuild",
         rust_ident: "trybuild",
         disposition: DepDisposition::DirectPackage,
-        target: "blaze_entry::test compile_fail / blaze refusals",
+        target: "blaze_sim_test::test compile_fail / blaze refusals",
         summary: "Compile-fail tests run through blaze's refusal harness instead of spawning cargo via `trybuild`.",
         path_rewrites: &[],
     },

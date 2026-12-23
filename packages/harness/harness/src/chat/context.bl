@@ -15,7 +15,7 @@
 //!   (GPT-5's); Claude's is not public, so for claude its counts are labelled estimates.
 //!
 //! Pure functions of what the adapters read; no IO. Every part is built in the allocator handed in.
-#![blaze::sans_io]
+#![blaze::limit(io)]
 
 use super::ContextPart;
 use crate::json::{self, J};

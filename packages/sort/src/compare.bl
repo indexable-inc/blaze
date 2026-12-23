@@ -2,7 +2,7 @@
 //! ([`PlainKey`]); [`is_sorted`], [`dedup`], [`min`] and [`max`] by the images of
 //! [`RadixKey`]s, branch-free over blocks so the compiler vectorizes them.
 
-#![blaze::sans_io]
+#![blaze::limit(io)]
 
 use core::cmp::Ordering;
 use core::simd::{Simd, cmp::SimdPartialEq};

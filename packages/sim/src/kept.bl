@@ -74,9 +74,7 @@ impl File {
         Self::new(body, crate_name)
     }
 
-    #[blaze::nopanic]
-    #[blaze::noalloc]
-    #[blaze::nonblocking]
+    #[blaze::limit(panic, alloc, block)]
     pub const fn new(text: &'static str, krate: &'static str) -> File {
         File { text, krate }
     }
@@ -299,9 +297,7 @@ pub enum KeptRefusal {
 
 impl KeptRefusal {
     /// The refusal of `line` of `file`, when this build does not replay it.
-    #[blaze::nopanic]
-    #[blaze::noalloc]
-    #[blaze::nonblocking]
+    #[blaze::limit(panic, alloc, block)]
     pub fn of(file: File, line: &Line) -> Option<KeptRefusal> {
         match line.version == PRIMITIVES {
             true => None,

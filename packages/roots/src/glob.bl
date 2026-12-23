@@ -8,7 +8,7 @@
 //! form of a [`RelPath`] (no leading `/`, no empty, `.` or `..` segment), so it cannot reach
 //! outside its root either, and `**` mixed into a segment (`a**`) is refused here as ambiguous.
 
-#![blaze::sans_io]
+#![blaze::limit(io)]
 
 use blaze_glob::path::{PathPattern, PathPatternError};
 

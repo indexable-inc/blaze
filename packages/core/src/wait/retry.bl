@@ -5,7 +5,7 @@
 //! ([`drive`]) against every run of answers the blocking call's world allows
 //! ([`a_wait_ends_by_its_deadline`]).
 
-#![blaze::sans_io]
+#![blaze::limit(io)]
 #![deny(blaze::sans_io_core)]
 
 use core::{fmt, time::Duration};

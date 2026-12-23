@@ -39,8 +39,6 @@
 //! switched off (`own`). Everything else is `core`'s.
 
 // `#[expect(blaze::..)]` names blaze's own lints; inert under rustc.
-#![feature(register_tool, custom_inner_attributes)]
-#![register_tool(blaze)]
 #![blaze::trust(
     unsafe,
     reason = "Counting implements GlobalAlloc by forwarding all requests unchanged to System and counting measured allocation requests"

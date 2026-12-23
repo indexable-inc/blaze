@@ -2,7 +2,7 @@
 //!
 //! `blaze_sandbox_plan::plan::profile` uses this profile for every `Level::Inputs` run on macOS.
 
-#![blaze::sans_io]
+#![blaze::limit(io)]
 
 use core::ops::Deref;
 

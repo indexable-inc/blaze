@@ -21,7 +21,7 @@
 //! [`compare_glb_revisions`] renders two `.glb` revisions from the same saved cameras and builds
 //! quantitative `[Previous | Current | Diff]` revision strips and a combined comparison sheet.
 
-#![blaze::sans_io]
+#![blaze::limit(io)]
 
 use blaze_cad_field::{Name, Placement, Scratch, Tape, eval_point};
 use blaze_cad_mesh::{FeatureRegion, MeshView};

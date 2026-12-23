@@ -1,0 +1,104 @@
+use super::*;
+
+fn law<T: Clone + Eq, A: core::alloc::Allocator + Copy,
+    F: Fn(&Bag<i64, A>, &Bag<i64, A>, Option<&Bag<T, A>>) -> Result<Bag<T, A>, Error>>(
+    move a: A, move q: Plan<i64, T, A, F>,
+    move direct: impl Fn(&Bag<i64, A>) -> Result<Bag<T, A>, Error>,
+) -> Result<(), Error> {
+    let mut kept = q.keep(a);
+    let mut facts = Bag::new(a);
+    let mut seen = Bag::new(a);
+    let mut seed = 13u32;
+    let mut counts = [0i64; 12];
+    for _ in 0..150 {
+        let mut changes = Bag::new(a);
+        for _ in 0..4 {
+            seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+            let i = usize::from((seed % 12) as u8);
+            let n = if counts[i] > 0 && seed >> 31 != 0 { -1 } else { 1 };
+            counts[i] += n;
+            changes.add(i as i64, n)?;
+        }
+        facts = facts.union(&changes)?;
+        seen = seen.union(&kept.apply(changes.rows())?)?;
+        assert!(seen.minus(&direct(&facts)?)?.rows().is_empty());
+    }
+    Ok(())
+}
+
+// The harness formats returned errors through an I/O writer. Keep the
+// circuit's no-I/O contract even in its tests.
+#[test]
+fn changes_equal_a_fresh_run() {
+    assert!(compare_plans().is_ok());
+}
+
+fn compare_plans() -> Result<(), Error> {
+    let a = blaze_own::testing::TestHeap;
+    let even = |x: &i64| x % 2 == 0;
+    let key = |x: &i64| x % 3;
+    let pair = |x: &i64, y: &i64| (key(x) == key(y)).then_some(x + y);
+    law(a, input().filter(even), |b| b.filter(even))?;
+    law(a, input().map(key), |b| b.map(key))?;
+    law(a, input().union(input().filter(even)), |b| b.union(&b.filter(even)?))?;
+    law(a, input().minus(input().filter(even)), |b| b.minus(&b.filter(even)?))?;
+    law(a, input().join(input(), pair), |b| b.join(b, pair))?;
+    law(a, input().group(key, |x| *x), |b| b.group(key, |x| *x))?;
+    law(a, input().distinct(), |b| b.distinct())?;
+    law(a, input().fix(16, |facts, reach: &Reach<i64, _>| {
+        facts.union(&reach.filter(|x| *x > 0)?.map(|x| x - 1)?)
+    }), |b| {
+        let mut out = Bag::new(a);
+        for c in b.rows() {
+            for n in 0..=c.row { out.add(n, 1)?; }
+        }
+        out.distinct()
+    })
+}
+
+#[test]
+fn deleting_the_only_exit_retracts_a_cycle() {
+    assert!(cycle().is_ok());
+}
+
+fn cycle() -> Result<(), Error> {
+    type Call = (u8, u8);
+    let a = blaze_own::testing::TestHeap;
+    let mut q = input::<Call, _>().fix(6, |calls, reach: &Reach<u8, _>| {
+        let direct = calls.filter(|e| e.1 == 0)?.map(|e| e.0)?;
+        direct.union(&calls.join(reach, |e, f| (e.1 == *f).then_some(e.0))?)
+    }).keep(a);
+    let cycle = [
+        Change { row: (1, 2), count: 1 },
+        Change { row: (2, 1), count: 1 },
+    ];
+    assert!(q.apply(&cycle)?.rows().is_empty());
+    let mut exit = Change { row: (2, 0), count: 1 };
+    let added = q.apply(&[exit])?;
+    assert!(added.contains(&1) && added.contains(&2));
+    exit.count = -1;
+    assert!(added.union(&q.apply(&[exit])?)?.rows().is_empty());
+    Ok(())
+}
+
+#[test]
+fn failed_step_leaves_group_state_unchanged() {
+    assert!(retry_group().is_ok());
+}
+
+fn retry_group() -> Result<(), Error> {
+    let mut q = input::<i64, _>().group(|_| (), |x| *x).keep(blaze_own::testing::TestHeap);
+    let change = Change { row: 5, count: 1 };
+    let first = q.apply(&[change])?;
+    assert!(matches!(q.apply(&[Change { row: 5, count: -2 }]), Err(Error::NegativeGroup)));
+    let removed = q.apply(&[Change { row: 5, count: -1 }])?;
+    assert!(first.union(&removed)?.rows().is_empty());
+    Ok(())
+}
+
+#[test]
+fn subtraction_widens_before_negation() {
+    let mut b = Bag::new(blaze_own::testing::TestHeap);
+    assert!(b.add(1, i64::MIN).is_ok());
+    assert!(b.minus(&b).is_ok_and(|rows| rows.rows().is_empty()));
+}

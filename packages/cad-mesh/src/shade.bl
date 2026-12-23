@@ -12,7 +12,7 @@
 //! (only basic operations and `sqrt`, for the same bits everywhere). The crease angle is given as
 //! its cosine for the same reason: [`COS_32_DEGREES`] is the CAD exporter's default.
 
-#![blaze::sans_io]
+#![blaze::limit(io)]
 
 use blaze_own::{Alloc, AllocFailure, cap::Vec};
 

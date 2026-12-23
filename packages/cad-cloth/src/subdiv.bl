@@ -11,7 +11,7 @@
 //! - Flat-pattern metric UVs are linearly interpolated so 2K photogrammetry fabric weave and
 //!   ASTRA's Green-Lagrange wrinkle strain stay 100% distortion-free!
 
-#![blaze::sans_io]
+#![blaze::limit(io)]
 
 use blaze_int::idx;
 use blaze_math::Vec3;

@@ -1280,6 +1280,12 @@ const Simulation = struct {
     }
 };
 
+test "rust.world cache reselects a default method when the override disappears" {
+    var sim: Simulation = .{};
+    const overriding: Project = .{ .parts = .initOne(.generic), .flags = .initOne(.implementation) };
+    try std.testing.expectEqual(null, try sim.play(overriding, &.{ .implementation, .undo }, true));
+}
+
 test "rust.world cache simulation" {
     const trial = try edits.EditRun.init();
     std.debug.print("cache BLAZE_SEED={d} BLAZE_EDIT_FUEL={d}\n", .{ trial.seed, trial.count });
