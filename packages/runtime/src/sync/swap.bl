@@ -3,7 +3,7 @@
 //! reach for"). The replacement for a read-write lock.
 //!
 //! ```text
-//! let config = Swap::new_in("bstd.config", Config::load(..), alloc);
+//! let config = Swap::new_in("runtime.config", Config::load(..), alloc);
 //! // a reader, inside a task:
 //! let task = reclaim::enter();
 //! let now: &Config = config.read(&task);       // one acquire load; valid while `task` is

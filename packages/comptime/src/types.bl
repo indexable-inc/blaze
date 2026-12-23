@@ -1,5 +1,5 @@
 //! Typed comptime structural type construction (`comptime fn(T: Type) -> Type` and
-//! `Type::struct_from(.{ fields, repr })`) — single canonical home across `bstd::reflect`,
+//! `Type::struct_from(.{ fields, repr })`) — single canonical home across `blaze_reflect`,
 //! `blaze-zir`, `blaze-typeck`, and `blaze-consteval` (Rule 30).
 //!
 //! Every synthesized struct receives a deterministic content-addressed [`SynthesizedStructKey`]
@@ -1377,7 +1377,7 @@ impl ComptimeTypeArena {
         self.push_type(TypeExprKind::Primitive(prim), prim.type_key())
     }
 
-    /// Interns a named type by canonical path (`"crate::User"`, `"bstd::text::String"`, ...),
+    /// Interns a named type by canonical path (`"crate::User"`, `"blaze_own::String"`, ...),
     /// deduplicating identical `(key, name)` entries without duplicating string pool bytes.
     pub fn named(
         &mut self,
@@ -1401,16 +1401,16 @@ impl ComptimeTypeArena {
         result
     }
 
-    /// Interns the canonical owned Blaze string type (`bstd::text::String` / `String`).
+    /// Interns the canonical owned Blaze string type (`blaze_own::String` / `String`).
     pub fn string(&mut self) -> Result<ComptimeType, TypeSynthesisError> using alloc: Alloc<'_> {
-        self.named(TypeKey::of_named("bstd::text::String"), "String")
+        self.named(TypeKey::of_named("blaze_own::String"), "String")
     }
 
     /// Constructs `Box<inner>` (`Type::box_of(ty)`).
     pub fn box_of(&mut self, inner: ComptimeType) -> Result<ComptimeType, TypeSynthesisError>
     using alloc: Alloc<'_>
     {
-        self.generic_app(TypeKey::of_named("bstd::boxed::Box"), "Box", &[inner])
+        self.generic_app(TypeKey::of_named("blaze_own::Box"), "Box", &[inner])
     }
 
     /// Constructs `Option<inner>` (`Type::option_of(ty)`).
@@ -2195,9 +2195,9 @@ impl ComptimeTypeArena {
                 } else if is_option_ctor(ctor_key) && args_len == 1 {
                     let inner = self.generic_args_of(args_start, args_len)[0];
                     self.option_layout(inner, depth, visits)?
-                } else if ctor_key == TypeKey::of_named("bstd::archive::RelPtr") {
+                } else if ctor_key == TypeKey::of_named("blaze_archive::RelPtr") {
                     (4, 1)
-                } else if ctor_key == TypeKey::of_named("bstd::archive::RelSlice") {
+                } else if ctor_key == TypeKey::of_named("blaze_archive::RelSlice") {
                     (8, 1)
                 } else {
                     (8, 8)
@@ -2217,19 +2217,19 @@ impl ComptimeTypeArena {
                 }
                 if is_string_type(key) {
                     (24, 8)
-                } else if key == TypeKey::of_named("bstd::archive::LeU16")
-                    || key == TypeKey::of_named("bstd::archive::LeI16")
+                } else if key == TypeKey::of_named("blaze_archive::LeU16")
+                    || key == TypeKey::of_named("blaze_archive::LeI16")
                 {
                     (2, 1)
-                } else if key == TypeKey::of_named("bstd::archive::LeU32")
-                    || key == TypeKey::of_named("bstd::archive::LeI32")
-                    || key == TypeKey::of_named("bstd::archive::LeF32")
+                } else if key == TypeKey::of_named("blaze_archive::LeU32")
+                    || key == TypeKey::of_named("blaze_archive::LeI32")
+                    || key == TypeKey::of_named("blaze_archive::LeF32")
                 {
                     (4, 1)
-                } else if key == TypeKey::of_named("bstd::archive::LeU64")
-                    || key == TypeKey::of_named("bstd::archive::LeI64")
-                    || key == TypeKey::of_named("bstd::archive::LeF64")
-                    || key == TypeKey::of_named("bstd::archive::RelStr")
+                } else if key == TypeKey::of_named("blaze_archive::LeU64")
+                    || key == TypeKey::of_named("blaze_archive::LeI64")
+                    || key == TypeKey::of_named("blaze_archive::LeF64")
+                    || key == TypeKey::of_named("blaze_archive::RelStr")
                 {
                     (8, 1)
                 } else {
@@ -2936,7 +2936,7 @@ impl Type {
         arena.named(key, name)
     }
 
-    /// Interns the canonical owned string type (`bstd::text::String`).
+    /// Interns the canonical owned string type (`blaze_own::String`).
     #[inline]
     pub fn string(arena: &mut ComptimeTypeArena) -> Result<ComptimeType, TypeSynthesisError>
     using alloc: Alloc<'_>
@@ -3226,18 +3226,17 @@ pub fn archived_fn_key() -> TypeKey {
 
 // Display names are not identities. A user-defined Box<T> may store T inline.
 fn is_string_type(key: TypeKey) -> bool {
-    ["bstd::text::String", "bstd::cap::String", "bstd::mem::String",
-        "alloc::string::String", "std::string::String"]
+    ["blaze_own::String", "blaze_own::cap::String", "alloc::string::String", "std::string::String"]
         .iter().any(|path| key == TypeKey::of_named(path))
 }
 
 fn is_vec_ctor(key: TypeKey) -> bool {
-    ["bstd::vec::Vec", "bstd::cap::Vec", "alloc::vec::Vec", "std::vec::Vec"]
+    ["blaze_own::Vec", "blaze_own::cap::Vec", "alloc::vec::Vec", "std::vec::Vec"]
         .iter().any(|path| key == TypeKey::of_named(path))
 }
 
 fn is_box_ctor(key: TypeKey) -> bool {
-    ["bstd::boxed::Box", "bstd::cap::Box", "alloc::boxed::Box", "std::boxed::Box"]
+    ["blaze_own::Box", "blaze_own::cap::Box", "alloc::boxed::Box", "std::boxed::Box"]
         .iter().any(|path| key == TypeKey::of_named(path))
 }
 
@@ -3248,8 +3247,8 @@ fn is_option_ctor(key: TypeKey) -> bool {
 fn is_indirect_generic_ctor(key: TypeKey) -> bool {
     is_box_ctor(key)
         || is_vec_ctor(key)
-        || key == TypeKey::of_named("bstd::archive::RelPtr")
-        || key == TypeKey::of_named("bstd::archive::RelSlice")
+        || key == TypeKey::of_named("blaze_archive::RelPtr")
+        || key == TypeKey::of_named("blaze_archive::RelSlice")
 }
 
 /// Evaluates `Borrowed<'a, T>`: rewrites `String -> &'a str`, `Vec<U> -> &'a [U]`,
@@ -3543,14 +3542,14 @@ fn archive_type_bounded(
     };
     match kind {
         TypeExprKind::Primitive(p) => match p {
-            PrimType::U16 => arena.named(TypeKey::of_named("bstd::archive::LeU16"), "LeU16"),
-            PrimType::U32 => arena.named(TypeKey::of_named("bstd::archive::LeU32"), "LeU32"),
-            PrimType::U64 => arena.named(TypeKey::of_named("bstd::archive::LeU64"), "LeU64"),
-            PrimType::I16 => arena.named(TypeKey::of_named("bstd::archive::LeI16"), "LeI16"),
-            PrimType::I32 => arena.named(TypeKey::of_named("bstd::archive::LeI32"), "LeI32"),
-            PrimType::I64 => arena.named(TypeKey::of_named("bstd::archive::LeI64"), "LeI64"),
-            PrimType::F32 => arena.named(TypeKey::of_named("bstd::archive::LeF32"), "LeF32"),
-            PrimType::F64 => arena.named(TypeKey::of_named("bstd::archive::LeF64"), "LeF64"),
+            PrimType::U16 => arena.named(TypeKey::of_named("blaze_archive::LeU16"), "LeU16"),
+            PrimType::U32 => arena.named(TypeKey::of_named("blaze_archive::LeU32"), "LeU32"),
+            PrimType::U64 => arena.named(TypeKey::of_named("blaze_archive::LeU64"), "LeU64"),
+            PrimType::I16 => arena.named(TypeKey::of_named("blaze_archive::LeI16"), "LeI16"),
+            PrimType::I32 => arena.named(TypeKey::of_named("blaze_archive::LeI32"), "LeI32"),
+            PrimType::I64 => arena.named(TypeKey::of_named("blaze_archive::LeI64"), "LeI64"),
+            PrimType::F32 => arena.named(TypeKey::of_named("blaze_archive::LeF32"), "LeF32"),
+            PrimType::F64 => arena.named(TypeKey::of_named("blaze_archive::LeF64"), "LeF64"),
             PrimType::Bool | PrimType::I8 | PrimType::U8 | PrimType::Unit => Ok(ty),
             PrimType::I128
             | PrimType::U128
@@ -3564,7 +3563,7 @@ fn archive_type_bounded(
         },
         TypeExprKind::Named { key, .. } => {
             if is_string_type(key) {
-                arena.named(TypeKey::of_named("bstd::archive::RelStr"), "RelStr")
+                arena.named(TypeKey::of_named("blaze_archive::RelStr"), "RelStr")
             } else if arena.fields_of(ty).is_some() {
                 synthesize_archived_bounded(arena, ty, depth, in_progress, visits)
             } else {
@@ -3574,7 +3573,7 @@ fn archive_type_bounded(
         TypeExprKind::VecOf(inner) => {
             let archived_inner = archive_type_bounded(arena, inner, depth + 1, in_progress, visits)?;
             arena.generic_app(
-                TypeKey::of_named("bstd::archive::RelSlice"),
+                TypeKey::of_named("blaze_archive::RelSlice"),
                 "RelSlice",
                 &[archived_inner],
             )
@@ -3599,7 +3598,7 @@ fn archive_type_bounded(
                     let archived_inner =
                         archive_type_bounded(arena, inner, depth + 1, in_progress, visits)?;
                     return arena.generic_app(
-                        TypeKey::of_named("bstd::archive::RelSlice"),
+                        TypeKey::of_named("blaze_archive::RelSlice"),
                         "RelSlice",
                         &[archived_inner],
                     );
@@ -3608,7 +3607,7 @@ fn archive_type_bounded(
                     let archived_inner =
                         archive_type_bounded(arena, inner, depth + 1, in_progress, visits)?;
                     return arena.generic_app(
-                        TypeKey::of_named("bstd::archive::RelPtr"),
+                        TypeKey::of_named("blaze_archive::RelPtr"),
                         "RelPtr",
                         &[archived_inner],
                     );
@@ -4123,7 +4122,7 @@ mod tests {
             let u64_ty = arena.prim(PrimType::U64).unwrap();
             let f32_ty = arena.prim(PrimType::F32).unwrap();
             let bool_ty = arena.prim(PrimType::Bool).unwrap();
-            let str_ty = arena.named(TypeKey::of_named("bstd::text::String"), "String").unwrap();
+            let str_ty = arena.named(TypeKey::of_named("blaze_own::String"), "String").unwrap();
 
             let user_ty = arena
                 .register_source_struct(
@@ -4680,19 +4679,19 @@ mod tests {
             let a_entry = *arena.get_synthesized_by_ty(archived_ty).unwrap();
             assert_eq!(a_entry.repr, StructRepr::Wire);
 
-            let rel_str = arena.named(TypeKey::of_named("bstd::archive::RelStr"), "RelStr").unwrap();
-            let le_u16 = arena.named(TypeKey::of_named("bstd::archive::LeU16"), "LeU16").unwrap();
-            let le_u32 = arena.named(TypeKey::of_named("bstd::archive::LeU32"), "LeU32").unwrap();
-            let le_u64 = arena.named(TypeKey::of_named("bstd::archive::LeU64"), "LeU64").unwrap();
-            let le_i32 = arena.named(TypeKey::of_named("bstd::archive::LeI32"), "LeI32").unwrap();
-            let le_i64 = arena.named(TypeKey::of_named("bstd::archive::LeI64"), "LeI64").unwrap();
-            let le_f32 = arena.named(TypeKey::of_named("bstd::archive::LeF32"), "LeF32").unwrap();
-            let le_f64 = arena.named(TypeKey::of_named("bstd::archive::LeF64"), "LeF64").unwrap();
+            let rel_str = arena.named(TypeKey::of_named("blaze_archive::RelStr"), "RelStr").unwrap();
+            let le_u16 = arena.named(TypeKey::of_named("blaze_archive::LeU16"), "LeU16").unwrap();
+            let le_u32 = arena.named(TypeKey::of_named("blaze_archive::LeU32"), "LeU32").unwrap();
+            let le_u64 = arena.named(TypeKey::of_named("blaze_archive::LeU64"), "LeU64").unwrap();
+            let le_i32 = arena.named(TypeKey::of_named("blaze_archive::LeI32"), "LeI32").unwrap();
+            let le_i64 = arena.named(TypeKey::of_named("blaze_archive::LeI64"), "LeI64").unwrap();
+            let le_f32 = arena.named(TypeKey::of_named("blaze_archive::LeF32"), "LeF32").unwrap();
+            let le_f64 = arena.named(TypeKey::of_named("blaze_archive::LeF64"), "LeF64").unwrap();
             let rel_slice_u32 = arena
-                .generic_app(TypeKey::of_named("bstd::archive::RelSlice"), "RelSlice", &[le_u32])
+                .generic_app(TypeKey::of_named("blaze_archive::RelSlice"), "RelSlice", &[le_u32])
                 .unwrap();
             let rel_ptr_u64 = arena
-                .generic_app(TypeKey::of_named("bstd::archive::RelPtr"), "RelPtr", &[le_u64])
+                .generic_app(TypeKey::of_named("blaze_archive::RelPtr"), "RelPtr", &[le_u64])
                 .unwrap();
             let opt_rel_str = Type::option_of(&mut arena, rel_str).unwrap();
 

@@ -1,8 +1,8 @@
 // The twin: the same test names the one capability it uses.
 #![feature(macro_attr)]
-use bstd::{Cx, clock::Clock};
+use blaze_runtime::{Cx, clock::Clock};
 
-#[bstd::test]
+#[blaze_runtime::test]
 fn sleeps(_cx: &Cx, clock: Clock) {
     let _ = clock;
 }

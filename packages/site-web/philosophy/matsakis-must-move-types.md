@@ -17,7 +17,7 @@ cannot take arguments, cannot wait, and can be skipped. A value that has to be m
 function returns fixes this. The hard parts are `?`, panics, and generic code that assumes
 everything can be dropped.
 
-Blaze has this as [`#[blaze::linear]`](/compiler/src/rust/flow/linear.zig), and bstd uses it for tasks, reads
+Blaze has this as [`#[blaze::linear]`](/compiler/src/rust/flow/linear.zig), and the runtime uses it for tasks, reads
 in flight and files with unsynced writes
 ([std](/packages/runtime/std.md#values-that-must-be-finished)).
 

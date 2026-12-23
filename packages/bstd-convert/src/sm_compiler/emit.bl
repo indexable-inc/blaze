@@ -1,4 +1,4 @@
-//! Render the state machine, bstd driver and simulation test from the analyzed graph.
+//! Render the state machine, runtime driver and simulation test from the analyzed graph.
 
 use alloc::{
     borrow::ToOwned,
@@ -12,8 +12,8 @@ use syntax::{AstNode, Edition, LexedStr, SourceFile, SyntaxKind, ast};
 use crate::catalog::EffectKind;
 use super::{BlockId, EffectCall, LivenessInfo, SmAllocMode, SmCfg, Terminator, UnwrapMode};
 
-/// Map a plain Rust type (`String`, `Vec<T>`, `Result<String, String>`) into its `bstd` explicit
-/// allocator equivalent when `mode == SmAllocMode::BstdExplicitAlloc`.
+/// Map a plain Rust type (`String`, `Vec<T>`, `Result<String, String>`) into its `runtime` explicit
+/// allocator equivalent when `mode == SmAllocMode::ExplicitAlloc`.
 fn alloc_type(ty: &str, mode: SmAllocMode) -> String {
     if mode == SmAllocMode::PlainAlloc {
         return ty.to_owned();
@@ -34,7 +34,7 @@ pub(super) fn emit_sans_io_machine(
     if p.len().saturating_mul(64) > crate::MAX_SOURCE_BYTES {
         return None;
     }
-    let lt = if alloc_mode == SmAllocMode::BstdExplicitAlloc { "<'a>" } else { "" };
+    let lt = if alloc_mode == SmAllocMode::ExplicitAlloc { "<'a>" } else { "" };
     let str_ty = alloc_type("String", alloc_mode);
     let bytes_ty = alloc_type("Vec<u8>", alloc_mode);
     let ret_ty = alloc_type(&cfg.return_type, alloc_mode);
@@ -53,7 +53,7 @@ pub(super) fn emit_sans_io_machine(
     // cap::Vec needs a grant to clone its storage. It has no ordinary Clone impl.
     let derives = match alloc_mode {
         SmAllocMode::PlainAlloc => "#[derive(Debug, Clone, PartialEq, Eq)]\n",
-        SmAllocMode::BstdExplicitAlloc => "#[derive(Debug, PartialEq, Eq)]\n",
+        SmAllocMode::ExplicitAlloc => "#[derive(Debug, PartialEq, Eq)]\n",
     };
     let mut out = String::new();
 
@@ -63,8 +63,8 @@ pub(super) fn emit_sans_io_machine(
     format_into(&mut out, format_args!("// Dataflow analysis: {} total locals, at most {} saved at any suspension point (allocator: {}).\n",
         liveness.total_locals,
         liveness.max_live_at_suspend,
-        if alloc_mode == SmAllocMode::BstdExplicitAlloc {
-            "explicit `bstd::mem::Alloc<'a>`"
+        if alloc_mode == SmAllocMode::ExplicitAlloc {
+            "explicit `blaze_own::Alloc<'a>`"
         } else {
             "plain `alloc`"
         }
@@ -185,7 +185,7 @@ pub(super) fn emit_sans_io_machine(
             }
         }
     }
-    if alloc_mode == SmAllocMode::BstdExplicitAlloc {
+    if alloc_mode == SmAllocMode::ExplicitAlloc {
         out.push_str("    Done(core::marker::PhantomData<&'a ()>),\n");
     } else {
         out.push_str("    Done,\n");
@@ -195,8 +195,8 @@ pub(super) fn emit_sans_io_machine(
     // 5. Machine struct + `new`, `is_done`, `step`.
     out.push_str("#[derive(Debug)]\n");
     format_into(&mut out, format_args!("{vis}struct {p}Machine{lt} {{\n"));
-    if alloc_mode == SmAllocMode::BstdExplicitAlloc {
-        out.push_str("    alloc: bstd::mem::Alloc<'a>,\n");
+    if alloc_mode == SmAllocMode::ExplicitAlloc {
+        out.push_str("    alloc: blaze_own::Alloc<'a>,\n");
     }
     format_into(&mut out, format_args!("    state: {p}State{lt},\n"));
     out.push_str("}\n\n");
@@ -204,8 +204,8 @@ pub(super) fn emit_sans_io_machine(
     format_into(&mut out, format_args!("impl{lt} {p}Machine{lt} {{\n"));
     format_into(&mut out, format_args!("    {vis}fn new("));
     let mut first_arg = true;
-    if alloc_mode == SmAllocMode::BstdExplicitAlloc {
-        out.push_str("alloc: bstd::mem::Alloc<'a>");
+    if alloc_mode == SmAllocMode::ExplicitAlloc {
+        out.push_str("alloc: blaze_own::Alloc<'a>");
         first_arg = false;
     }
     for (k, ty) in &cfg.params {
@@ -217,7 +217,7 @@ pub(super) fn emit_sans_io_machine(
         format_into(&mut out, format_args!("{k}: {mapped}"));
     }
     out.push_str(") -> Self {\n");
-    let alloc_field = if alloc_mode == SmAllocMode::BstdExplicitAlloc { "alloc, " } else { "" };
+    let alloc_field = if alloc_mode == SmAllocMode::ExplicitAlloc { "alloc, " } else { "" };
     if cfg.params.is_empty() {
         format_into(&mut out, format_args!("        Self {{ {alloc_field}state: {p}State::Start }}\n"));
     } else {
@@ -229,12 +229,12 @@ pub(super) fn emit_sans_io_machine(
     }
     out.push_str("    }\n\n");
 
-    let done_pat = if alloc_mode == SmAllocMode::BstdExplicitAlloc {
+    let done_pat = if alloc_mode == SmAllocMode::ExplicitAlloc {
         format!("{p}State::Done(_)")
     } else {
         format!("{p}State::Done")
     };
-    let done_val = if alloc_mode == SmAllocMode::BstdExplicitAlloc {
+    let done_val = if alloc_mode == SmAllocMode::ExplicitAlloc {
         format!("{p}State::Done(core::marker::PhantomData)")
     } else {
         format!("{p}State::Done")
@@ -245,7 +245,7 @@ pub(super) fn emit_sans_io_machine(
     out.push_str("    }\n\n");
 
     format_into(&mut out, format_args!("    {vis}fn step(&mut self, event: {p}Event{event_lt}) -> {p}Step{step_lt} {{\n"));
-    if alloc_mode == SmAllocMode::BstdExplicitAlloc {
+    if alloc_mode == SmAllocMode::ExplicitAlloc {
         out.push_str("        let alloc = self.alloc;\n        with alloc = alloc {\n");
     }
     format_into(&mut out, format_args!("        let prev = core::mem::replace(&mut self.state, {done_val});\n"));
@@ -330,9 +330,9 @@ pub(super) fn emit_sans_io_machine(
                     (binding, UnwrapMode::UnwrapOrDefault) => {
                         let target = binding.as_deref().unwrap_or("_");
                         let init = match (alloc_mode, effect.kind.ok_payload_type()) {
-                            (SmAllocMode::BstdExplicitAlloc, "String") => "unwrap_or_else(|_| bstd::mem::String::new_in(alloc))",
-                            (SmAllocMode::BstdExplicitAlloc, "Vec<u8>") => "unwrap_or_else(|_| bstd::cap::Vec::new())",
-                            (SmAllocMode::PlainAlloc | SmAllocMode::BstdExplicitAlloc, _) => "unwrap_or_default()",
+                            (SmAllocMode::ExplicitAlloc, "String") => "unwrap_or_else(|_| blaze_own::String::new_in(alloc))",
+                            (SmAllocMode::ExplicitAlloc, "Vec<u8>") => "unwrap_or_else(|_| blaze_own::cap::Vec::new())",
+                            (SmAllocMode::PlainAlloc | SmAllocMode::ExplicitAlloc, _) => "unwrap_or_default()",
                         };
                         format_into(&mut out, format_args!("                let {mkw}{target} = __res.{init};\n"));
                     }
@@ -360,7 +360,7 @@ pub(super) fn emit_sans_io_machine(
     format_into(&mut out, format_args!("            (state, event) => panic!(\"{p}Machine: unexpected event {{event:?}} in state {{state:?}}\"),\n"
     ));
     out.push_str("        }\n");
-    if alloc_mode == SmAllocMode::BstdExplicitAlloc {
+    if alloc_mode == SmAllocMode::ExplicitAlloc {
         out.push_str("        }\n");
     }
     out.push_str("    }\n");
@@ -388,7 +388,7 @@ pub(super) fn portable_machine(code: &str, mode: SmAllocMode) -> bool {
         let qualified = prev == "::" || (before == ":" && prev == ":");
         if lex.error(i).is_some() || lex.kind(i) == SyntaxKind::C_STRING
             || word == "unsafe"
-            || (mode == SmAllocMode::BstdExplicitAlloc && (
+            || (mode == SmAllocMode::ExplicitAlloc && (
                 (word == "Vec" && !(qualified && (before == "cap" || qualifier == "cap")))
                 || (word == "vec" && next == Some("!"))
             ))
@@ -505,7 +505,7 @@ fn emit_block_transition(
             if !crate::source_fits(out) {
                 return None;
             }
-            let code = if alloc_mode == SmAllocMode::BstdExplicitAlloc {
+            let code = if alloc_mode == SmAllocMode::ExplicitAlloc {
                 explicit_alloc_stmt(&stmt.code)?
             } else {
                 stmt.code.clone()
@@ -513,7 +513,7 @@ fn emit_block_transition(
             format_into(out, format_args!("{ipad}{code}\n"));
         }
 
-        let done_val = if alloc_mode == SmAllocMode::BstdExplicitAlloc {
+        let done_val = if alloc_mode == SmAllocMode::ExplicitAlloc {
             format!("{p}State::Done(core::marker::PhantomData)")
         } else {
             format!("{p}State::Done")
@@ -557,7 +557,7 @@ fn emit_block_transition(
             Terminator::Goto(target) => pending.push(Action::Block(*target, inner_indent)),
             Terminator::Return(expr) => {
                 let rewritten;
-                let expr = if alloc_mode == SmAllocMode::BstdExplicitAlloc {
+                let expr = if alloc_mode == SmAllocMode::ExplicitAlloc {
                     rewritten = explicit_alloc_stmt(expr)?;
                     &rewritten
                 } else {
@@ -594,11 +594,11 @@ fn format_path_arg(arg: &str, local_types: &BTreeMap<String, String>, alloc_mode
         is_path(&receiver.text().to_string())
     });
     match (is_pathbuf, alloc_mode) {
-        (true, SmAllocMode::BstdExplicitAlloc) => {
-            format!("bstd::mem::format_in!(alloc, \"{{}}\", ({arg}).display())")
+        (true, SmAllocMode::ExplicitAlloc) => {
+            format!("blaze_own::format_in!(alloc, \"{{}}\", ({arg}).display())")
         }
-        (false, SmAllocMode::BstdExplicitAlloc) => {
-            format!("bstd::mem::format_in!(alloc, \"{{}}\", {arg})")
+        (false, SmAllocMode::ExplicitAlloc) => {
+            format!("blaze_own::format_in!(alloc, \"{{}}\", {arg})")
         }
         (true, SmAllocMode::PlainAlloc) => format!("({arg}).display().to_string()"),
         (false, SmAllocMode::PlainAlloc) => format!("({arg}).to_string()"),
@@ -607,11 +607,11 @@ fn format_path_arg(arg: &str, local_types: &BTreeMap<String, String>, alloc_mode
 
 fn format_str_arg(arg: &str, alloc_mode: SmAllocMode) -> String {
     match alloc_mode {
-        SmAllocMode::BstdExplicitAlloc => {
+        SmAllocMode::ExplicitAlloc => {
             if let Some(rest) = arg.strip_prefix("format!(") {
-                format!("bstd::mem::format_in!(alloc, {rest}")
+                format!("blaze_own::format_in!(alloc, {rest}")
             } else {
-                format!("bstd::mem::format_in!(alloc, \"{{}}\", {arg})")
+                format!("blaze_own::format_in!(alloc, \"{{}}\", {arg})")
             }
         }
         SmAllocMode::PlainAlloc => {
@@ -678,8 +678,8 @@ fn format_effect_ctor(
         }
         EffectKind::NetRead => format!("{pascal}Effect::NetRead {{ conn: 0 }}"),
         EffectKind::NetWrite => {
-            let empty_vec = if alloc_mode == SmAllocMode::BstdExplicitAlloc {
-                "bstd::cap::Vec::new()"
+            let empty_vec = if alloc_mode == SmAllocMode::ExplicitAlloc {
+                "blaze_own::cap::Vec::new()"
             } else {
                 "Vec::new()"
             };
@@ -703,8 +703,8 @@ fn format_effect_ctor(
             format!("{pascal}Effect::{stem} {{ text: {t} }}")
         }
         EffectKind::AwaitFuture => {
-            let lbl = if alloc_mode == SmAllocMode::BstdExplicitAlloc {
-                format!("bstd::mem::String::from_str_in({:?}, alloc)", effect.raw_expr)
+            let lbl = if alloc_mode == SmAllocMode::ExplicitAlloc {
+                format!("blaze_own::String::from_str_in({:?}, alloc)", effect.raw_expr)
             } else {
                 format!("{:?}.to_string()", effect.raw_expr)
             };
@@ -713,7 +713,7 @@ fn format_effect_ctor(
     }
 }
 
-pub(super) fn emit_bstd_driver(
+pub(super) fn emit_runtime_driver(
     cfg: &SmCfg,
     effect_kinds: &BTreeSet<EffectKind>,
     alloc_mode: SmAllocMode,
@@ -721,7 +721,7 @@ pub(super) fn emit_bstd_driver(
     let vis = if cfg.is_pub { "pub " } else { "" };
     let p = &cfg.pascal_name;
     let driver_fn = to_snake_case(p);
-    let lt = if alloc_mode == SmAllocMode::BstdExplicitAlloc { "<'a>" } else { "" };
+    let lt = if alloc_mode == SmAllocMode::ExplicitAlloc { "<'a>" } else { "" };
     let ret_ty = alloc_type(&cfg.return_type, alloc_mode);
     let mut out = String::new();
 
@@ -735,15 +735,15 @@ pub(super) fn emit_bstd_driver(
             caps.remove("fs_ro");
         }
         if key != "async" {
-            caps.insert(key, kind.bstd_capability());
+            caps.insert(key, kind.runtime_capability());
         }
     }
 
-    format_into(&mut out, format_args!("// Thin `bstd` driver for `{p}Machine`: explicit `Cx`, explicit `Alloc`, and narrowed capabilities only.\n"
+    format_into(&mut out, format_args!("// Thin `runtime` driver for `{p}Machine`: explicit `Cx`, explicit `Alloc`, and narrowed capabilities only.\n"
     ));
-    format_into(&mut out, format_args!("{vis}fn {driver_fn}_bstd{lt}(cx: &bstd::Cx"));
-    if alloc_mode == SmAllocMode::BstdExplicitAlloc {
-        out.push_str(", alloc: bstd::mem::Alloc<'a>");
+    format_into(&mut out, format_args!("{vis}fn {driver_fn}_runtime{lt}(cx: &blaze_runtime::Cx"));
+    if alloc_mode == SmAllocMode::ExplicitAlloc {
+        out.push_str(", alloc: blaze_own::Alloc<'a>");
     }
     for cap in caps.values() {
         format_into(&mut out, format_args!(", {cap}"));
@@ -754,13 +754,13 @@ pub(super) fn emit_bstd_driver(
         format_into(&mut out, format_args!(", arg{index}: {mapped}"));
     }
     format_into(&mut out, format_args!(") -> {ret_ty} {{\n"));
-    if alloc_mode == SmAllocMode::BstdExplicitAlloc {
+    if alloc_mode == SmAllocMode::ExplicitAlloc {
         out.push_str("    with alloc = alloc {\n");
     }
     out.push_str("    const MAX_STEPS: usize = 10_000;\n");
     format_into(&mut out, format_args!("    let mut machine = {p}Machine::new("));
     let mut first = true;
-    if alloc_mode == SmAllocMode::BstdExplicitAlloc {
+    if alloc_mode == SmAllocMode::ExplicitAlloc {
         out.push_str("alloc");
         first = false;
     }
@@ -779,15 +779,15 @@ pub(super) fn emit_bstd_driver(
     format_into(&mut out, format_args!("            {p}Step::Need(effect) => {{\n"));
     out.push_str("                event = match effect {\n");
     let err_fmt = |msg: &str| {
-        if alloc_mode == SmAllocMode::BstdExplicitAlloc {
-            format!("bstd::mem::format_in!(alloc, {msg})")
+        if alloc_mode == SmAllocMode::ExplicitAlloc {
+            format!("blaze_own::format_in!(alloc, {msg})")
         } else {
             format!("format!({msg})")
         }
     };
     let str_in = |expr: &str| {
-        if alloc_mode == SmAllocMode::BstdExplicitAlloc {
-            format!("bstd::mem::String::from_str_in({expr}, alloc)")
+        if alloc_mode == SmAllocMode::ExplicitAlloc {
+            format!("blaze_own::String::from_str_in({expr}, alloc)")
         } else {
             format!("({expr}).to_owned()")
         }
@@ -808,29 +808,29 @@ pub(super) fn emit_bstd_driver(
             EffectKind::ReadFileString => {
                 let ef = err_fmt("\"{e}\"");
                 let ok_s = str_in("s");
-                format_into(&mut out, format_args!("                    {p}Effect::ReadFileString {{ path }} => {{ let mut b = cx.bytes(); let r = bstd::Path::new(path.as_str()).map_err(|e| {ef}).and_then(|p| fs.read_all(cx, &p, &mut b).map_err(|e| {ef})).and_then(|_| core::str::from_utf8(b.as_slice()).map(|s| {ok_s}).map_err(|e| {ef})); {p}Event::ReadFileStringDone(r) }}\n"
+                format_into(&mut out, format_args!("                    {p}Effect::ReadFileString {{ path }} => {{ let mut b = cx.bytes(); let r = blaze_runtime::Path::new(path.as_str()).map_err(|e| {ef}).and_then(|p| fs.read_all(cx, &p, &mut b).map_err(|e| {ef})).and_then(|_| core::str::from_utf8(b.as_slice()).map(|s| {ok_s}).map_err(|e| {ef})); {p}Event::ReadFileStringDone(r) }}\n"
                 ));
             }
             EffectKind::ReadFileBytes => {
                 let ef = err_fmt("\"{e}\"");
-                let copied = if alloc_mode == SmAllocMode::BstdExplicitAlloc {
-                    format!("and_then(|_| bstd::cap::Vec::try_from_slice(b.as_slice()).map_err(|e| {ef}))")
+                let copied = if alloc_mode == SmAllocMode::ExplicitAlloc {
+                    format!("and_then(|_| blaze_own::cap::Vec::try_from_slice(b.as_slice()).map_err(|e| {ef}))")
                 } else {
                     "map(|_| b.as_slice().to_vec())".to_owned()
                 };
-                format_into(&mut out, format_args!("                    {p}Effect::ReadFileBytes {{ path }} => {{ let mut b = cx.bytes(); let r = bstd::Path::new(path.as_str()).map_err(|e| {ef}).and_then(|p| fs.read_all(cx, &p, &mut b).map_err(|e| {ef})).{copied}; {p}Event::ReadFileBytesDone(r) }}\n"
+                format_into(&mut out, format_args!("                    {p}Effect::ReadFileBytes {{ path }} => {{ let mut b = cx.bytes(); let r = blaze_runtime::Path::new(path.as_str()).map_err(|e| {ef}).and_then(|p| fs.read_all(cx, &p, &mut b).map_err(|e| {ef})).{copied}; {p}Event::ReadFileBytesDone(r) }}\n"
                 ));
             }
             EffectKind::WriteFile => {
                 let ef = err_fmt("\"{e}\"");
-                format_into(&mut out, format_args!("                    {p}Effect::WriteFile {{ path, data }} => {{ let r = bstd::Path::new(path.as_str()).map_err(|e| {ef}).and_then(|p| bstd::fs::write_atomic(cx, fs, &p, data.as_bytes()).map_err(|e| {ef})); {p}Event::WriteFileDone(r) }}\n"
+                format_into(&mut out, format_args!("                    {p}Effect::WriteFile {{ path, data }} => {{ let r = blaze_runtime::Path::new(path.as_str()).map_err(|e| {ef}).and_then(|p| blaze_runtime::fs::write_atomic(cx, fs, &p, data.as_bytes()).map_err(|e| {ef})); {p}Event::WriteFileDone(r) }}\n"
                 ));
             }
             EffectKind::ReadEnv => {
                 let ef = err_fmt("\"{e}\"");
                 let miss = err_fmt("\"missing env {name}\"");
                 let ok_s = str_in("s");
-                format_into(&mut out, format_args!("                    {p}Effect::ReadEnv {{ name }} => {{ let r = bstd::VarName::new(name.as_str()).map_err(|e| {ef}).and_then(|v| env.get(&v).map_err(|e| {ef})).and_then(|value| value.map(|s| {ok_s}).ok_or_else(|| {miss})); {p}Event::ReadEnvDone(r) }}\n"
+                format_into(&mut out, format_args!("                    {p}Effect::ReadEnv {{ name }} => {{ let r = blaze_runtime::VarName::new(name.as_str()).map_err(|e| {ef}).and_then(|v| env.get(&v).map_err(|e| {ef})).and_then(|value| value.map(|s| {ok_s}).ok_or_else(|| {miss})); {p}Event::ReadEnvDone(r) }}\n"
                 ));
             }
             EffectKind::ReadClock => {
@@ -870,9 +870,9 @@ pub(super) fn emit_bstd_driver(
     out.push_str("            }\n");
     out.push_str("        }\n");
     out.push_str("    }\n");
-    format_into(&mut out, format_args!("    panic!(\"{driver_fn}_bstd: exceeded MAX_STEPS ({{MAX_STEPS}}) without reaching Done (bounded-progress)\");\n"
+    format_into(&mut out, format_args!("    panic!(\"{driver_fn}_runtime: exceeded MAX_STEPS ({{MAX_STEPS}}) without reaching Done (bounded-progress)\");\n"
     ));
-    if alloc_mode == SmAllocMode::BstdExplicitAlloc {
+    if alloc_mode == SmAllocMode::ExplicitAlloc {
         out.push_str("    }\n");
     }
     out.push_str("}\n");
@@ -889,9 +889,9 @@ pub(super) fn emit_sim_test(
     let test_fn = to_snake_case(p);
     let mut out = String::new();
     out.push_str("#[cfg(test)]\n");
-    if alloc_mode == SmAllocMode::BstdExplicitAlloc {
-        out.push_str("#[bstd::test]\n");
-        format_into(&mut out, format_args!("fn {test_fn}_machine_sim_smoke(_cx: &bstd::Cx, heap: bstd::mem::Heap) {{\n"));
+    if alloc_mode == SmAllocMode::ExplicitAlloc {
+        out.push_str("#[blaze_runtime::test]\n");
+        format_into(&mut out, format_args!("fn {test_fn}_machine_sim_smoke(_cx: &blaze_runtime::Cx, heap: blaze_runtime::mem::Heap) {{\n"));
         out.push_str("    let alloc = heap.alloc();\n    with alloc = alloc {\n");
     } else {
         out.push_str("#[test]\n");
@@ -899,7 +899,7 @@ pub(super) fn emit_sim_test(
     }
     format_into(&mut out, format_args!("    let mut m = {p}Machine::new("));
     let mut first = true;
-    if alloc_mode == SmAllocMode::BstdExplicitAlloc {
+    if alloc_mode == SmAllocMode::ExplicitAlloc {
         out.push_str("alloc");
         first = false;
     }
@@ -909,9 +909,9 @@ pub(super) fn emit_sim_test(
         }
         first = false;
         let init = match (alloc_mode, ty.as_str()) {
-            (SmAllocMode::BstdExplicitAlloc, "String") => "bstd::mem::String::new_in(alloc)",
-            (SmAllocMode::BstdExplicitAlloc, t) if t.starts_with("Vec<") => "bstd::cap::Vec::new()",
-            (SmAllocMode::PlainAlloc | SmAllocMode::BstdExplicitAlloc, _) => "Default::default()",
+            (SmAllocMode::ExplicitAlloc, "String") => "blaze_own::String::new_in(alloc)",
+            (SmAllocMode::ExplicitAlloc, t) if t.starts_with("Vec<") => "blaze_own::cap::Vec::new()",
+            (SmAllocMode::PlainAlloc | SmAllocMode::ExplicitAlloc, _) => "Default::default()",
         };
         out.push_str(init);
     }
@@ -922,13 +922,13 @@ pub(super) fn emit_sim_test(
     format_into(&mut out, format_args!("            {p}Step::Done(_) => {{ assert!(m.is_done()); return; }}\n"));
     format_into(&mut out, format_args!("            {p}Step::Need(eff) => {{\n"));
     out.push_str("                let ev = match eff {\n");
-    let empty_str = if alloc_mode == SmAllocMode::BstdExplicitAlloc {
-        "bstd::mem::String::new_in(alloc)"
+    let empty_str = if alloc_mode == SmAllocMode::ExplicitAlloc {
+        "blaze_own::String::new_in(alloc)"
     } else {
         "String::new()"
     };
-    let empty_vec = if alloc_mode == SmAllocMode::BstdExplicitAlloc {
-        "bstd::cap::Vec::new()"
+    let empty_vec = if alloc_mode == SmAllocMode::ExplicitAlloc {
+        "blaze_own::cap::Vec::new()"
     } else {
         "Vec::new()"
     };
@@ -971,7 +971,7 @@ pub(super) fn emit_sim_test(
     out.push_str("            }\n");
     out.push_str("        }\n");
     out.push_str("    }\n");
-    if alloc_mode == SmAllocMode::BstdExplicitAlloc {
+    if alloc_mode == SmAllocMode::ExplicitAlloc {
         out.push_str("    }\n");
     }
     out.push_str("}\n");

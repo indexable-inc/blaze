@@ -2,7 +2,7 @@
 // A key type asserted to be immutable through `&`, which holds a cell (`none::<_, AnyCell>`).
 use std::cell::Cell;
 
-use bstd::own::{AnyCell, none};
+use blaze_reach::{AnyCell, none};
 
 pub struct Key {
     pub id: u64,

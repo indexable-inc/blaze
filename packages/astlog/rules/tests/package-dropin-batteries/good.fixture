@@ -1,0 +1,14 @@
+use blaze_memchr::memchr;
+use blaze_memchr::{memchr2, memrchr, memrchr3};
+use blaze_memchr::memmem::{find, Finder};
+use blaze_unicode::{is_xid_start, is_xid_continue};
+use blaze_ids::crc32c::crc32c;
+
+fn demo(hay: &[u8], c: char) -> (Option<usize>, Option<usize>, bool, u32) {
+    let a = blaze_memchr::memchr2(b'a', b'b', hay);
+    let b = blaze_memchr::memmem::find(hay, b"hi");
+    let ok = blaze_unicode::is_xid_start(c);
+    let h = blaze_ids::crc32c::extend(blaze_ids::crc32c::crc32c(hay), b"!");
+    let _ = (memchr(b'x', hay), memchr2(b'a', b'b', hay), memrchr(b'z', hay), memrchr3(1, 2, 3, hay), find(hay, b"y"), Finder::new(b"z"), is_xid_start(c), is_xid_continue(c), crc32c(hay));
+    (a, b, ok, h)
+}

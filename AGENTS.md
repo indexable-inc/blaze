@@ -27,7 +27,7 @@ Before you search files: `blaze know <path|words>` for checked [facts](compiler/
 ## Never
 
 - **Never special-case.** The compiler knows no library type, function or crate by name, and no rule has a list of exceptions for our own code. What ours can do, a user's can do in the same way. Test a language feature with a type that the test declares. If you need an exception, find the missing primitive and build it.
-- Never depend on crates.io, tests included. [Write or adopt](packages/bstd/packages.md#write-or-adopt-never-depend).
+- Never depend on crates.io, tests included. [Write or adopt](/packages/bstd/packages.md#write-or-adopt-never-depend).
 - Never use AWS. Never start Hypervisor.framework or `hvbox` on a Mac: the kernel panics.
 - Never run user code, build scripts or macros outside the sandbox. Ask before you widen or save a grant.
 - Never put secrets or private code in public output.
@@ -71,7 +71,7 @@ The user should have to say a thing once. An instruction that differs from the w
 ## Map
 
 - `compiler/`: the native compiler, in Zig 0.17.1. Its tools are in `compiler/tools/`.
-- `packages/NAME/`: every package, as source or as a `package.bl` that pins a tool outside. `packages/runtime` hands out every capability. `packages/bstd` only re-exports and goes away: add nothing to it.
+- `packages/NAME/`: every package, as source or as a `package.bl` that pins a tool outside. `packages/runtime` hands out every capability. Name each package you use directly.
 - The root holds only these two. Rules stand in module headers, longer designs beside their code, designs of the whole language in `compiler/design/`, user guides with the website.
 - std is ours: official source plus [`compiler/library.patch`](compiler/src/store/pins.zig). Its public API stays Rust's.
 

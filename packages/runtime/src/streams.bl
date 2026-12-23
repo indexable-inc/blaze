@@ -5,7 +5,7 @@
 //!
 //! **Providers.** Two of the three exist: [`Streams::handler`], a function you pass, and
 //! [`crate::Io::streams`], the host's, which today is the simulation's alone
-//! ([`SimStreams`]). The third, streams made by bstd itself over `quic` from a `Net`'s
+//! ([`SimStreams`]). The third, streams made by runtime itself over `quic` from a `Net`'s
 //! datagram socket, a `Clock` and a `Roots`, is not written: blaze-core has no datagram
 //! effects, so `Net` has no `Datagrams` to make it from.
 //!
@@ -60,7 +60,7 @@ pub struct StreamsError {
 
 impl fmt::Display for StreamsError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "bstd::streams {:?} to {}: {}", self.op, self.origin, self.kind)
+        write!(f, "blaze_runtime::streams {:?} to {}: {}", self.op, self.origin, self.kind)
     }
 }
 
@@ -214,7 +214,7 @@ impl Stream {
     /// handler, whose replies are all there once its send returned, 0 says there is no more.
     pub fn recv(&mut self, cx: &Cx, most: usize, into: &mut Bytes<'_>) -> Result<usize, StreamsError> {
         let received = match &self.provider {
-            Provider::Host(io) => hosted::wait(io, cx, "bstd::streams recv", |host| {
+            Provider::Host(io) => hosted::wait(io, cx, "blaze_runtime::streams recv", |host| {
                 let reply = host.streams.replies.front_mut()?;
                 let take = most.min(reply.len());
                 let taken = into.try_extend(&reply[..take]).map(|()| take).map_err(Refused::Stopped);

@@ -1,6 +1,6 @@
-//! `blaze-bstd-convert`: sans-IO Rust-to-`bstd` converter and explicit state-machine compiler.
+//! `blaze-bstd-convert`: sans-IO Rust-to-Blaze converter and explicit state-machine compiler.
 //!
-//! - [`catalog`]: mappings from Rust `std`, `alloc`, and common third-party crates onto `bstd`,
+//! - [`catalog`]: mappings from Rust `std`, `alloc`, and common third-party crates onto Blaze packages,
 //!   `blaze-*`, and `core`, plus IO/effect classification.
 //! - [`analyze`]: pure sans-IO workspace & Rust 2024 AST analyzer (`syntax` + `blaze-toml`),
 //!   computing external dependency tiers, intra-crate transitive effect closures, implicit-state /
@@ -9,7 +9,7 @@
 //!   `Decisions`) so ambiguous choices are answered explicitly instead of silently guessed.
 //! - [`sm_compiler`]: compiler pass lowering imperative/blocking/async Rust functions into
 //!   explicit `#![blaze::sans_io]` state machines (`Effect`/`Event`/`Step`/`State`/`Machine::step`)
-//!   with exact backward dataflow liveness analysis, plus thin `bstd` drivers, simulation test
+//!   with exact backward dataflow liveness analysis, plus thin `runtime` drivers, simulation test
 //!   skeletons, mixed-IO struct splitting, and custom proc-macro `comptime` reflection scaffolds.
 //! - [`rewrite`]: lossless `Cargo.toml` rewriter (`blaze-toml`) and span-checked Rust AST rewriter.
 //! - [`report`]: Markdown and strict RFC 8259 JSON reports (`blaze-json`).

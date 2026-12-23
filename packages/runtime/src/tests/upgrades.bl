@@ -1,4 +1,4 @@
-//! Tests for the greenfield `bstd` upgrades:
+//! Tests for the greenfield `runtime` upgrades:
 //! - Lock-free trace fast-path (`Limits::QUIET` & full-trace `TraceGate`)
 //! - `Cx::scratch` RAII temporary frame rewind
 //! - `Bytes::with_capacity_in`, `capacity`, `as_mut_slice`
@@ -189,7 +189,7 @@ fn rwlock_respects_deadlines_and_locks_wake_promptly_on_cancellation() {
 
     // 2. Mid-wait cancellation on a held `Lock` and `RwLock` wakes promptly on a real worker
     // pool instead of waiting for the 30s deadline.
-    let dir = std::env::temp_dir().join(format!("bstd-upgrades-cancel-{}", std::process::id()));
+    let dir = std::env::temp_dir().join(format!("runtime-upgrades-cancel-{}", std::process::id()));
     std::fs::create_dir_all(&dir).expect("temp dir");
     let native = crate::test::native(&dir).expect("native io");
 
@@ -405,7 +405,7 @@ fn net_connect_with_and_open_native_quiet_limits() {
     let _ = listener.close(&cx);
 
     // `open_native` uses `Limits::QUIET` by default and `Limits::USUAL` when `BLAZE_TRACE=1`.
-    let dir = std::env::temp_dir().join(format!("bstd-upgrades-limits-{}", std::process::id()));
+    let dir = std::env::temp_dir().join(format!("runtime-upgrades-limits-{}", std::process::id()));
     std::fs::create_dir_all(&dir).expect("temp dir");
     let quiet = crate::rt::open_native_heap(
         blaze_core::testing::os(),
@@ -491,7 +491,7 @@ fn fs_read_all_many_and_vectored_writes_round_trip() {
 
 #[test]
 fn native_readonly_inline_calls_and_quiet_spans_take_zero_world_locks() {
-    let dir = std::env::temp_dir().join(format!("bstd-upgrades-lockfree-{}", std::process::id()));
+    let dir = std::env::temp_dir().join(format!("runtime-upgrades-lockfree-{}", std::process::id()));
     std::fs::create_dir_all(&dir).expect("temp dir");
     std::fs::write(dir.join("hello.txt"), b"lock-free-read").expect("seed file");
 
@@ -543,7 +543,7 @@ fn native_readonly_inline_calls_and_quiet_spans_take_zero_world_locks() {
 #[cfg(unix)]
 #[test]
 fn dir_read_all_confined_blocks_leaf_and_intermediate_symlink_escapes() {
-    let base = std::env::temp_dir().join(format!("bstd-confined-{}", std::process::id()));
+    let base = std::env::temp_dir().join(format!("runtime-confined-{}", std::process::id()));
     let root_path = base.join("root");
     let outside = base.join("outside");
     let _ = std::fs::remove_dir_all(&base);

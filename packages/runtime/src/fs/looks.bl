@@ -137,7 +137,7 @@ impl<P: Rights> Dir<P> {
             DirName::Named(base) => {
                 // The joined name of each path, in one buffer of the task's frame reused for
                 // every path: no `format!` and no `FileName` made a path, as `beneath` makes.
-                let mut joined = Bytes::new_in(cx.frame(), "bstd::fs looks: a name joined beneath its directory");
+                let mut joined = Bytes::new_in(cx.frame(), "blaze_runtime::fs looks: a name joined beneath its directory");
                 let stopped = |stopped| FsError::new(FsOp::Stat, &self.base, FsKind::Stopped(stopped));
                 for path in paths {
                     joined.truncate(0);
@@ -169,9 +169,9 @@ impl<P: Rights> Dir<P> {
 }
 
 /// What a column of [`Facts`] says it is when the caller's frame has no room for it.
-const COLUMNS: &str = "bstd::fs facts_of: a column in the caller's frame";
+const COLUMNS: &str = "blaze_runtime::fs facts_of: a column in the caller's frame";
 /// What the buffer a name is joined in says when the caller's frame has no room for it.
-const JOINED: &str = "bstd::fs facts_of: a name joined beneath its directory";
+const JOINED: &str = "blaze_runtime::fs facts_of: a name joined beneath its directory";
 /// A batch entry that is a listed folder's own name, not an asked path.
 const FOLDER: u32 = u32::MAX;
 
@@ -256,14 +256,14 @@ impl fmt::Display for FactsError {
         match self {
             FactsError::Unsorted { at, before, after } => write!(
                 f,
-                "bstd::fs facts_of: path {at} `{after}` is not after path {} `{before}` by bytes: the paths are asked sorted and each once (the caller sorts; nothing is reordered)",
+                "blaze_runtime::fs facts_of: path {at} `{after}` is not after path {} `{before}` by bytes: the paths are asked sorted and each once (the caller sorts; nothing is reordered)",
                 at - 1
             ),
             FactsError::TooMany { asked, most } => {
-                write!(f, "bstd::fs facts_of of {asked} paths: at most {most} (blaze-core's STAMP_MOST) in one ask; split the column")
+                write!(f, "blaze_runtime::fs facts_of of {asked} paths: at most {most} (blaze-core's STAMP_MOST) in one ask; split the column")
             }
-            FactsError::OutOfMemory(stopped) => write!(f, "bstd::fs facts_of: {stopped}"),
-            FactsError::Fs(error) => write!(f, "bstd::fs facts_of: {error}"),
+            FactsError::OutOfMemory(stopped) => write!(f, "blaze_runtime::fs facts_of: {stopped}"),
+            FactsError::Fs(error) => write!(f, "blaze_runtime::fs facts_of: {error}"),
         }
     }
 }
@@ -471,7 +471,7 @@ impl<P: Rights> Dir<P> {
         // Every effect handed to the driver, then each waited for. On native non-recording worlds
         // with lock-free inline stamp/entries support (Linux direct `statx` into `frame`, macOS
         // `Inline` via `Io::call`), execute on the calling worker thread so parallel sweep workers
-        // never contend on the global `bstd.io.world` lock.
+        // never contend on the global `runtime.io.world` lock.
         let stop = |op, stopped| FactsError::Fs(FsError::new(op, &self.base, FsKind::Stopped(stopped)));
         cx.stopped_by(self.io.now()).map_err(|stopped| stop(FsOp::Stat, stopped))?;
         let asked = batch.len();

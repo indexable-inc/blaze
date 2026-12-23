@@ -25,14 +25,14 @@ use blaze_bstd_convert::{
 };
 
 const USAGE: &str = "\
-blaze-bstd-convert: convert Rust workspaces from std + third-party crates onto bstd & explicit sans-IO state machines
+blaze-bstd-convert: convert Rust workspaces from std + third-party crates onto Blaze packages & explicit sans-IO state machines
 
 USAGE:
   blaze-bstd-convert analyze     <workspace-dir> [--json]
   blaze-bstd-convert questions   <workspace-dir> [--out <decisions.json>] [--md]
   blaze-bstd-convert ask         <workspace-dir> --out <decisions.json>
   blaze-bstd-convert lift        <file.rs> [--fn <name>] [--plain-alloc]
-  blaze-bstd-convert convert     <workspace-dir> --out <dest-dir> [--decisions <decisions.json> | --defaults] [--crate <name>]... [--bstd-path <path>]
+  blaze-bstd-convert convert     <workspace-dir> --out <dest-dir> [--decisions <decisions.json> | --defaults] [--crate <name>]...
   blaze-bstd-convert no-std-core <crate-dir>... [--write]
   blaze-bstd-convert verify      <converted-dir>
 ";
@@ -129,7 +129,7 @@ fn run(args: &[String], alloc: blaze_own::Alloc<'_>) -> Result<(), String> {
             let mode = if plain_alloc {
                 SmAllocMode::PlainAlloc
             } else {
-                SmAllocMode::BstdExplicitAlloc
+                SmAllocMode::ExplicitAlloc
             };
             let src = read_text(Path::new(file), MAX_SOURCE_BYTES)?;
             let machines = with alloc = alloc { compile_file_functions_opts(&src, only_fn, None, mode) }
@@ -139,7 +139,7 @@ fn run(args: &[String], alloc: blaze_own::Alloc<'_>) -> Result<(), String> {
             }
             let mut imports = BTreeSet::new();
             for sm in machines.iter() {
-                for part in [&sm.sans_io_code, &sm.bstd_driver_code, &sm.sim_test_code] {
+                for part in [&sm.sans_io_code, &sm.runtime_driver_code, &sm.sim_test_code] {
                     machine_imports(part, &mut imports);
                 }
             }
@@ -159,7 +159,7 @@ fn run(args: &[String], alloc: blaze_own::Alloc<'_>) -> Result<(), String> {
                 ))?;
                 output_line(format_args!("// ==========================================================================\n"))?;
                 output_line(format_args!("{}", sm.sans_io_code))?;
-                output_line(format_args!("{}", sm.bstd_driver_code))?;
+                output_line(format_args!("{}", sm.runtime_driver_code))?;
                 output_line(format_args!("{}", sm.sim_test_code))?;
             }
             Ok(())
@@ -194,7 +194,6 @@ fn run(args: &[String], alloc: blaze_own::Alloc<'_>) -> Result<(), String> {
                 .ok_or_else(|| "convert requires --out <dest-dir> (non-destructive output)".to_owned())?;
             let decisions_path = flag_value(args, "--decisions");
             let use_defaults = args.iter().any(|a| a == "--defaults");
-            let bstd_path = flag_value(args, "--bstd-path");
             let only_crates = repeated_flag_values(args, "--crate");
 
             let snap = load_analysis_inputs(Path::new(root), alloc)?;
@@ -204,20 +203,17 @@ fn run(args: &[String], alloc: blaze_own::Alloc<'_>) -> Result<(), String> {
             }
             let questions = build_questions(&analysis);
 
-            let mut decisions = if let Some(dpath) = decisions_path {
+            let decisions = if let Some(dpath) = decisions_path {
                 let text = read_text(Path::new(dpath), blaze_json::Limits::SHIPPED.most_bytes)?;
                 Decisions::from_json(&text, alloc).map_err(|e| e.to_string())?
             } else if use_defaults {
                 Decisions::from_recommended(&questions)
             } else {
                 return Err(format!(
-                    "{} conversion decisions are open; pass `--decisions <file.json>`, run `ask` first, or pass `--defaults` for recommended bstd-first choices",
+                    "{} conversion decisions are open; pass `--decisions <file.json>`, run `ask` first, or pass `--defaults` for recommended package-first choices",
                     questions.len()
                 ));
             };
-            if let Some(bp) = bstd_path {
-                decisions.bstd_path = Some(bp.to_owned());
-            }
             for q in &questions {
                 let answer = decisions.get(&q.id).ok_or_else(|| format!("missing decision {}", q.id))?;
                 if !q.options.iter().any(|opt| opt.key == answer) {
@@ -289,7 +285,7 @@ fn validate_args(command: &str, args: &[String]) -> Result<(), String> {
         match (command, arg.as_str()) {
             ("convert", "--defaults") | ("analyze", "--json") | ("questions", "--md")
             | ("lift", "--plain-alloc") => {}
-            ("convert", "--out" | "--decisions" | "--bstd-path" | "--crate")
+            ("convert", "--out" | "--decisions" | "--crate")
             | ("ask" | "questions", "--out") | ("lift", "--fn") => {
                 if !iter.next().is_some_and(|v| !v.is_empty() && !v.starts_with("--")) {
                     return Err(format!("{arg} requires a value"));
@@ -356,7 +352,7 @@ fn run_interactive_qa(questions: &[blaze_bstd_convert::Question]) -> Result<Deci
         answers.insert(q.id.clone(), chosen);
     }
 
-    Ok(Decisions { answers, bstd_path: None })
+    Ok(Decisions { answers })
 }
 
 // The analysis API cannot carry manifest diagnostics. Keep opaque nested
@@ -610,7 +606,7 @@ fn convert_crate_dir_no_std_core(crate_dir: &Path, write: bool, alloc: blaze_own
                 graduated = true;
             }
             // Stage the edition with the library and publish it last. This mode
-            // only targets core + alloc and must not add a bstd dependency.
+            // only targets core + alloc and must not add a runtime dependency.
             let updated = rewrite_manifest(toml, &[], &[], false, None, &[], &[], None, alloc);
             require_modern_edition("Cargo.toml", &updated, alloc)?;
             if &updated != toml {

@@ -1,6 +1,7 @@
 //! refused: is a secret
 // A log record asserted to hold no secret, which holds one (`none::<_, AnySecret>`).
-use bstd::{keys::Secret, own::{AnySecret, none}};
+use blaze_reach::none;
+use blaze_runtime::{keys::Secret, own::AnySecret};
 
 pub struct Event {
     pub at: u64,

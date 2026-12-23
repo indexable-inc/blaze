@@ -28,7 +28,7 @@ pub struct AutomationError {
 
 impl fmt::Display for AutomationError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "bstd::automation press of a key in application {}: {}", self.app, self.kind)
+        write!(f, "blaze_runtime::automation press of a key in application {}: {}", self.app, self.kind)
     }
 }
 
