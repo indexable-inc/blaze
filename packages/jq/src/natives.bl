@@ -1,0 +1,933 @@
+//! The functions of jq's that are not written in jq. Those are in `builtins.jq`.
+
+use std::rc::Rc;
+
+use crate::eval::{At, Code, Compiled, Compiler, Cx, Done, Many, Place, Places, Stop, collect};
+use crate::ops::{change_at, compute, each, fail, index, needs_number, value_at, without};
+use crate::syntax::{Ast, Op};
+use crate::value::{Kind, Map, Value, equal, order};
+
+/// A function of the value at hand and of the values of its arguments.
+type Plain = fn(Cx<'_>, &Value, &[Value]) -> Result<Value, Stop>;
+
+/// The library that is written in jq.
+const LIBRARY: &str = include_str!("builtins.jq");
+
+fn code(mut compiler: Compiler, name: str, args: [Rc<Ast>], at: At) -> Compiled<Option<Code>> {
+    if let Some(plain) = plain(name, args.len()) {
+        let mut codes = Vec::new();
+        for arg in args.iter() {
+            codes.push(compiler.code(arg, at)?);
+        }
+        return Ok(Some(with_values(move codes, plain)));
+    }
+    if let Some(change) = math(name, args.len()) {
+        return Ok(Some(Code::One(Box::new(move |_, dot| Ok(Value::Num(change(needs_number(&dot)?)))))));
+    }
+    if let (Some(change), [a, b]) = (math_of_two(name), &args) {
+        let codes = vec![compiler.code(b, at)?, compiler.code(a, at)?];
+        return Ok(Some(Code::Many(Box::new(move |cx, dot, out| {
+            each_choice(&codes, cx, &dot, &mut Vec::new(), &mut |values| {
+                let [b, a] = values else { return Ok(()) };
+                out(Value::Num(change(needs_number(a)?, needs_number(b)?)))
+            })
+        }))));
+    }
+    let mut code = |place: usize| -> Compiled<Code> {
+        match args.get(place) {
+            Some(arg) => compiler.code(arg, at),
+            None => Ok(Code::One(Box::new(|_, dot| Ok(dot)))),
+        }
+    };
+    let many = |many: Many| Ok(Some(Code::Many(many)));
+    match (&name, args.len()) {
+        ("empty", 0) => many(Box::new(|_, _, _| Ok(()))),
+        ("error", 1) => {
+            let message = code(0)?;
+            many(Box::new(move |cx, dot, _| message.run(cx, move dot, &mut |value| Err(Stop::Error(value)))))
+        }
+        ("select", 1) => {
+            let cond = code(0)?;
+            many(Box::new(move |cx, dot, out| cond.run(cx, dot.clone(), &mut |value| if value.truthy() { out(dot.clone()) } else { Ok(()) })))
+        }
+        ("recurse", 0) => many(Box::new(|cx, dot, out| recurse_all(cx, move dot, mut out))),
+        ("recurse", 1) => {
+            let step = code(0)?;
+            many(Box::new(move |cx, dot, out| recurse(&step, cx, move dot, mut out)))
+        }
+        ("range", 1) => {
+            let end = code(0)?;
+            many(Box::new(move |cx, dot, out| end.run(cx, move dot, &mut |end| range(&Value::Num(0.0), &end, 1.0, mut out))))
+        }
+        ("range", 2) => {
+            let (start, end) = (code(0)?, code(1)?);
+            many(Box::new(move |cx, dot, out| start.run(cx, dot.clone(), &mut |start| end.run(cx, dot.clone(), &mut |end| range(&start, &end, 1.0, mut out)))))
+        }
+        ("range", 3) => {
+            let (start, end, step) = (code(0)?, code(1)?, code(2)?);
+            many(Box::new(move |cx, dot, out| {
+                start.run(cx, dot.clone(), &mut |start| {
+                    end.run(cx, dot.clone(), &mut |end| {
+                        step.run(cx, dot.clone(), &mut |step| {
+                            let step = step.number().ok_or_else(|| fail("Range bounds must be numeric".to_string()))?;
+                            range(&start, &end, step, mut out)
+                        })
+                    })
+                })
+            }))
+        }
+        ("limit", 2) => {
+            let (count, from) = (code(0)?, code(1)?);
+            many(Box::new(move |cx, dot, out| count.run(cx, dot.clone(), &mut |count| limit(&count, cx, &mut |out| from.run(cx, dot.clone(), mut out), mut out))))
+        }
+        ("first", 1) => {
+            let from = code(0)?;
+            many(Box::new(move |cx, dot, out| limit(&Value::Num(1.0), cx, &mut |out| from.run(cx, dot.clone(), mut out), mut out)))
+        }
+        ("last", 1) => {
+            let from = code(0)?;
+            many(Box::new(move |cx, dot, out| {
+                let mut last = None;
+                from.run(cx, move dot, &mut |value| {
+                    last = Some(value);
+                    Ok(())
+                })?;
+                last.map_or(Ok(()), |last| out(move last))
+            }))
+        }
+        ("skip", 2) => {
+            let (count, from) = (code(0)?, code(1)?);
+            many(Box::new(move |cx, dot, out| {
+                count.run(cx, dot.clone(), &mut |count| {
+                    let mut left = needs_number(&count)?;
+                    if left < 0.0 {
+                        return Err(fail("skip doesn't support negative count".to_string()));
+                    }
+                    from.run(cx, dot.clone(), &mut |value| {
+                        if left > 0.0 {
+                            left -= 1.0;
+                            return Ok(());
+                        }
+                        out(move value)
+                    })
+                })
+            }))
+        }
+        ("isempty", 1) => {
+            let from = code(0)?;
+            Ok(Some(Code::One(Box::new(move |cx, dot| {
+                let mut empty = true;
+                cx.run.labelled(&mut |label| {
+                    from.run(cx, dot.clone(), &mut |_| {
+                        empty = false;
+                        Err(Stop::Break(label))
+                    })
+                })?;
+                Ok(Value::Bool(empty))
+            }))))
+        }
+        ("any", 2) => Ok(Some(quantified(code(0)?, code(1)?, true))),
+        ("all", 2) => Ok(Some(quantified(code(0)?, code(1)?, false))),
+        ("while", 2) => {
+            let (cond, step) = (code(0)?, code(1)?);
+            many(Box::new(move |cx, dot, out| repeat_while(&cond, &step, cx, move dot, mut out)))
+        }
+        ("until", 2) => {
+            let (cond, step) = (code(0)?, code(1)?);
+            many(Box::new(move |cx, dot, out| until(&cond, &step, cx, move dot, mut out)))
+        }
+        ("repeat", 1) => {
+            let step = code(0)?;
+            many(Box::new(move |cx, dot, out| {
+                loop {
+                    step.run(cx, dot.clone(), mut out)?;
+                }
+            }))
+        }
+        ("add", 1) => {
+            let from = code(0)?;
+            Ok(Some(Code::One(Box::new(move |cx, dot| add(&from, cx, move dot)))))
+        }
+        ("path", 1) => {
+            let Some(arg) = args.first() else { return Ok(None) };
+            let places = compiler.places(arg, at)?;
+            many(Box::new(move |cx, dot, out| {
+                places(cx, Place { path: Some(Rc::new(Vec::new())), value: dot }, &mut |place| out(Value::Arr(crate::eval::known_path(&place)?)))
+            }))
+        }
+        ("inputs", 0) => many(Box::new(|cx, _, out| {
+            while let Some(value) = cx.run.host.input()? {
+                out(move value)?;
+            }
+            Ok(())
+        })),
+        ("sort_by", 1) => Ok(Some(keyed(code(0)?, "sorted", |rows| Value::list(rows.into_iter().map(|(_, value)| value).collect())))),
+        ("group_by", 1) => Ok(Some(keyed(code(0)?, "grouped", |rows| Value::list(groups(move rows).into_iter().map(Value::list).collect())))),
+        ("unique_by", 1) => Ok(Some(keyed(code(0)?, "grouped", |rows| {
+            Value::list(groups(move rows).into_iter().filter_map(|group| group.into_iter().next()).collect())
+        }))),
+        ("min_by", 1) => Ok(Some(keyed(code(0)?, "iterated over", |rows| rows.into_iter().next().map(|(_, value)| value).unwrap_or_default()))),
+        ("max_by", 1) => Ok(Some(keyed(code(0)?, "iterated over", |rows| rows.into_iter().next_back().map(|(_, value)| value).unwrap_or_default()))),
+        ("match", 2) => {
+            let (pattern, flags) = (code(0)?, code(1)?);
+            many(Box::new(move |cx, dot, out| {
+                flags.run(cx, dot.clone(), &mut |flags| pattern.run(cx, dot.clone(), &mut |pattern| crate::matches::each_match(cx, &dot, &pattern, &flags, mut out)))
+            }))
+        }
+        ("builtins", 0) => {
+            let names = Value::list(compiler.library.iter().map(|def| Value::text(&format!("{}/{}", def.name, def.params.len()))).chain(NAMES.split_whitespace().map(Value::text)).collect());
+            Ok(Some(Code::One(Box::new(move |_, _| Ok(names.clone())))))
+        }
+        ("env", 0) => {
+            let env = compiler.globals.get("ENV").cloned().unwrap_or_default();
+            Ok(Some(Code::One(Box::new(move |_, _| Ok(env.clone())))))
+        }
+        (_, _) => Ok(None),
+    }
+}
+
+/// The names that are found here and not in the library.
+const NAMES: &str = "empty/0 error/0 error/1 select/1 recurse/0 recurse/1 range/1 range/2 range/3 limit/2 first/1 last/1 skip/2 isempty/1 any/2 all/2 while/2 until/2
+repeat/1 add/1 path/1 input/0 inputs/0 sort_by/1 group_by/1 unique_by/1 min_by/1 max_by/1 match/2 test/2 builtins/0 env/0 not/0 length/0 utf8bytelength/0 keys/0
+keys_unsorted/0 has/1 contains/1 to_entries/0 tojson/0 fromjson/0 tostring/0 tonumber/0 toboolean/0 type/0 sort/0 unique/0 min/0 max/0 flatten/1 join/1 split/1
+ascii_downcase/0 ascii_upcase/0 explode/0 implode/0 ltrimstr/1 rtrimstr/1 trimstr/1 startswith/1 endswith/1 trim/0 ltrim/0 rtrim/0 indices/1 transpose/0
+getpath/1 setpath/2 delpaths/1 format/1 abs/0 bsearch/1 infinite/0 nan/0 isinfinite/0 isfinite/0 isnan/0 isnormal/0 now/0 mktime/0 gmtime/0 localtime/0 strftime/1
+strflocaltime/1 strptime/1 halt/0 halt_error/1 debug/0 stderr/0 input_filename/0 input_line_number/0 have_decnum/0 have_literal_numbers/0 get_search_list/0 frexp/0
+modf/0 lgamma_r/0 fma/3 pow/2 atan2/2 fmin/2 fmax/2 fmod/2 fdim/2 hypot/2 copysign/2 drem/2 remainder/2 ldexp/2 scalb/2 scalbln/2 nextafter/2 nexttoward/2
+acos/0 acosh/0 asin/0 asinh/0 atan/0 atanh/0 cbrt/0 ceil/0 cos/0 cosh/0 exp/0 exp10/0 exp2/0 expm1/0 fabs/0 floor/0 gamma/0 lgamma/0 tgamma/0 log/0 log10/0
+log1p/0 log2/0 logb/0 nearbyint/0 rint/0 round/0 significand/0 sin/0 sinh/0 sqrt/0 tan/0 tanh/0 trunc/0";
+
+fn places(mut compiler: Compiler, name: str, args: [Rc<Ast>], at: At) -> Compiled<Option<Places>> {
+    let some = |places: Places| Ok(Some(places));
+    match (&name, &args) {
+        ("empty", []) => some(Box::new(|_, _, _| Ok(()))),
+        ("select", [cond]) => {
+            let cond = compiler.code(cond, at)?;
+            some(Box::new(move |cx, dot, out| {
+                cond.run(cx, dot.value.clone(), &mut |value| if value.truthy() { out(dot.clone()) } else { Ok(()) })
+            }))
+        }
+        ("recurse", []) => some(Box::new(|_, dot, out| places_below(move dot, mut out))),
+        ("recurse", [step]) => {
+            let step = compiler.places(step, at)?;
+            some(Box::new(move |cx, dot, out| recurse_places(&step, cx, move dot, mut out)))
+        }
+        ("first", [from]) => {
+            let from = compiler.places(from, at)?;
+            some(Box::new(move |cx, dot, out| limit_places(1.0, &from, cx, &dot, mut out)))
+        }
+        ("last", [from]) => {
+            let from = compiler.places(from, at)?;
+            some(Box::new(move |cx, dot, out| {
+                let mut last = None;
+                from(cx, move dot, &mut |place| {
+                    last = Some(place);
+                    Ok(())
+                })?;
+                last.map_or(Ok(()), |last| out(move last))
+            }))
+        }
+        ("limit", [count, from]) => {
+            let (count, from) = (compiler.code(count, at)?, compiler.places(from, at)?);
+            some(Box::new(move |cx, dot, out| count.run(cx, dot.value.clone(), &mut |count| limit_places(needs_number(&count)?, &from, cx, &dot, mut out))))
+        }
+        ("getpath", [path]) => {
+            let path = compiler.code(path, at)?;
+            some(Box::new(move |cx, dot, out| {
+                path.run(cx, dot.value.clone(), &mut |path| {
+                    let Value::Arr(keys) = &path else { return Err(fail("Path must be specified as an array".to_string())) };
+                    let mut ways = crate::eval::known_path(&dot)?;
+                    Rc::make_mut(&mut ways).extend(keys.iter().cloned());
+                    let value = value_at(&dot.value, keys).unwrap_or_default();
+                    out(Place { path: Some(ways), value })
+                })
+            }))
+        }
+        (_, _) => Ok(None),
+    }
+}
+
+/// The function of the results of `codes`, for each combination of them. The first varies fastest.
+fn with_values(move codes: Vec<Code>, move plain: Plain) -> Code {
+    let mut codes = codes;
+    if codes.is_empty() {
+        return Code::One(Box::new(move |cx, dot| plain(cx, &dot, &[])));
+    }
+    if codes.iter().all(|code| matches!(code, Code::One(_))) {
+        let mut ones = Vec::new();
+        for code in move codes {
+            if let Code::One(one) = move code {
+                ones.push(move one);
+            }
+        }
+        return Code::One(Box::new(move |cx, dot| {
+            let mut values = Vec::with_capacity(ones.len());
+            for one in ones.iter() {
+                values.push(one(cx, dot.clone())?);
+            }
+            plain(cx, &dot, &values)
+        }));
+    }
+    codes.reverse();
+    Code::Many(Box::new(move |cx, dot, out| each_choice(&codes, cx, &dot, &mut Vec::new(), &mut |values| {
+        let mut values = values.to_vec();
+        values.reverse();
+        out(plain(cx, &dot, &values)?)
+    })))
+}
+
+/// Every combination of one result of each code, the first varying slowest.
+fn each_choice(codes: [Code], cx: Cx<'_>, dot: Value, chosen: &mut Vec<Value>, out: &mut dyn FnMut(&[Value]) -> Done) -> Done {
+    let Some((first, rest)) = codes.split_first() else { return out(chosen) };
+    first.run(cx, dot.clone(), &mut |value| {
+        chosen.push(move value);
+        let done = each_choice(rest, cx, dot, mut chosen, mut out);
+        chosen.pop();
+        done
+    })
+}
+
+fn quantified(move from: Code, move cond: Code, any: bool) -> Code {
+    Code::One(Box::new(move |cx, dot| {
+        let mut found = !any;
+        cx.run.labelled(&mut |label| {
+            from.run(cx, dot.clone(), &mut |value| {
+                cond.run(cx, move value, &mut |value| {
+                    if value.truthy() != any {
+                        return Ok(());
+                    }
+                    found = any;
+                    Err(Stop::Break(label))
+                })
+            })
+        })?;
+        Ok(Value::Bool(found))
+    }))
+}
+
+fn limit(count: Value, cx: Cx<'_>, from: &mut dyn FnMut(&mut dyn FnMut(Value) -> Done) -> Done, out: &mut dyn FnMut(Value) -> Done) -> Done {
+    let mut left = needs_number(count)?;
+    if left < 0.0 {
+        return Err(fail("limit doesn't support negative count".to_string()));
+    }
+    if left == 0.0 {
+        return Ok(());
+    }
+    cx.run.labelled(&mut |label| {
+        from(&mut |value| {
+            left -= 1.0;
+            out(move value)?;
+            if left <= 0.0 { Err(Stop::Break(label)) } else { Ok(()) }
+        })
+    })
+}
+
+fn limit_places(count: f64, from: Places, cx: Cx<'_>, dot: Place, out: &mut dyn FnMut(Place) -> Done) -> Done {
+    let mut left = count;
+    if left <= 0.0 {
+        return Ok(());
+    }
+    cx.run.labelled(&mut |label| {
+        from(cx, dot.clone(), &mut |place| {
+            left -= 1.0;
+            out(move place)?;
+            if left <= 0.0 { Err(Stop::Break(label)) } else { Ok(()) }
+        })
+    })
+}
+
+fn range(start: Value, end: Value, step: f64, out: &mut dyn FnMut(Value) -> Done) -> Done {
+    let (Some(start), Some(end)) = (start.number(), end.number()) else { return Err(fail("Range bounds must be numeric".to_string())) };
+    let mut at = start;
+    while if step > 0.0 { at < end } else { step < 0.0 && at > end } {
+        out(Value::Num(at))?;
+        at += step;
+    }
+    Ok(())
+}
+
+fn recurse_all(cx: Cx<'_>, move dot: Value, out: &mut dyn FnMut(Value) -> Done) -> Done {
+    out(dot.clone())?;
+    if let Kind::Array | Kind::Object = dot.kind() {
+        each(&dot, &mut |_, value| recurse_all(cx, move value, mut out))?;
+    }
+    Ok(())
+}
+
+fn recurse(step: Code, cx: Cx<'_>, move dot: Value, out: &mut dyn FnMut(Value) -> Done) -> Done {
+    out(dot.clone())?;
+    cx.run.deeper(&mut || step.run(cx, dot.clone(), &mut |value| recurse(step, cx, move value, mut out)))
+}
+
+fn places_below(move dot: Place, out: &mut dyn FnMut(Place) -> Done) -> Done {
+    out(dot.clone())?;
+    if let Kind::Array | Kind::Object = dot.value.kind() {
+        let path = crate::eval::known_path(&dot)?;
+        each(&dot.value, &mut |key, value| places_below(Place { path: Some(crate::eval::longer(path.clone(), move key)), value }, mut out))?;
+    }
+    Ok(())
+}
+
+fn recurse_places(step: Places, cx: Cx<'_>, move dot: Place, out: &mut dyn FnMut(Place) -> Done) -> Done {
+    out(dot.clone())?;
+    cx.run.deeper(&mut || step(cx, dot.clone(), &mut |place| recurse_places(step, cx, move place, mut out)))
+}
+
+fn repeat_while(cond: Code, step: Code, cx: Cx<'_>, move dot: Value, out: &mut dyn FnMut(Value) -> Done) -> Done {
+    // One result of a step is the common case, and takes no stack.
+    let mut dot = dot;
+    if let (Code::One(cond), Code::One(step)) = (&cond, &step) {
+        while cond(cx, dot.clone())?.truthy() {
+            out(dot.clone())?;
+            dot = step(cx, std::mem::take(&mut dot))?;
+        }
+        return Ok(());
+    }
+    cond.run(cx, dot.clone(), &mut |value| {
+        if !value.truthy() {
+            return Ok(());
+        }
+        out(dot.clone())?;
+        cx.run.deeper(&mut || step.run(cx, dot.clone(), &mut |value| repeat_while(cond, step, cx, move value, mut out)))
+    })
+}
+
+fn until(cond: Code, step: Code, cx: Cx<'_>, move dot: Value, out: &mut dyn FnMut(Value) -> Done) -> Done {
+    let mut dot = dot;
+    if let (Code::One(cond), Code::One(step)) = (&cond, &step) {
+        while !cond(cx, dot.clone())?.truthy() {
+            dot = step(cx, std::mem::take(&mut dot))?;
+        }
+        return out(move dot);
+    }
+    cond.run(cx, dot.clone(), &mut |value| {
+        if value.truthy() {
+            return out(dot.clone());
+        }
+        cx.run.deeper(&mut || step.run(cx, dot.clone(), &mut |value| until(cond, step, cx, move value, mut out)))
+    })
+}
+
+/// The sum of all results. Texts are joined in one buffer.
+fn add(from: Code, cx: Cx<'_>, move dot: Value) -> Result<Value, Stop> {
+    let mut sum = Value::Null;
+    let mut text: Option<String> = None;
+    from.run(cx, move dot, &mut |value| {
+        if let (Some(text), Value::Str(more)) = (&mut text, &value) {
+            text.push_str(more);
+            return Ok(());
+        }
+        if let (Value::Null, Value::Str(first)) = (&sum, &value) {
+            text = Some(first.to_string());
+            sum = value;
+            return Ok(());
+        }
+        if let Some(text) = text.take() {
+            sum = Value::Str(Rc::from(move text));
+        }
+        sum = compute(Op::Add, std::mem::take(&mut sum), move value)?;
+        Ok(())
+    })?;
+    Ok(match move text {
+        Some(text) => Value::Str(Rc::from(move text)),
+        None => sum,
+    })
+}
+
+/// Orders a list's items by what `key` gives for each, and makes a result of the rows.
+fn keyed(move key: Code, move what: &'static str, move finish: impl Fn(Vec<(Vec<Value>, Value)>) -> Value + 'static) -> Code {
+    Code::One(Box::new(move |cx, dot| {
+        let Value::Arr(items) = &dot else {
+            if let Value::Obj(_) = &dot {
+                return Err(match_failure(&key, cx, &dot, what));
+            }
+            return Err(fail(format!("Cannot iterate over {}", dot.said())));
+        };
+        let mut rows = Vec::with_capacity(items.len());
+        for item in items.iter() {
+            rows.push((collect(&key, cx, item.clone())?, item.clone()));
+        }
+        rows.sort_by(|a, b| order_lists(&a.0, &b.0));
+        Ok(finish(move rows))
+    }))
+}
+
+fn match_failure(key: Code, cx: Cx<'_>, dot: Value, what: &str) -> Stop {
+    let mut stop = None;
+    let done = each(dot, &mut |_, item| collect(key, cx, move item).map(|_| ()));
+    if let Err(first) = move done {
+        stop = Some(first);
+    }
+    stop.unwrap_or_else(|| fail(format!("{} cannot be {what}, as it is not an array", dot.said())))
+}
+
+fn order_lists(a: [Value], b: [Value]) -> std::cmp::Ordering {
+    for (a, b) in a.iter().zip(b.iter()) {
+        let order = order(a, b);
+        if order.is_ne() {
+            return order;
+        }
+    }
+    a.len().cmp(&b.len())
+}
+
+fn groups(move rows: Vec<(Vec<Value>, Value)>) -> Vec<Vec<Value>> {
+    let mut groups: Vec<Vec<Value>> = Vec::new();
+    let mut last: Option<Vec<Value>> = None;
+    for (key, value) in move rows {
+        let same = last.as_ref().is_some_and(|last| order_lists(last, &key).is_eq());
+        match groups.last_mut() {
+            Some(group) if same => group.push(move value),
+            Some(_) | None => groups.push(vec![value]),
+        }
+        last = Some(key);
+    }
+    groups
+}
+
+fn bool_of(value: bool) -> Result<Value, Stop> {
+    Ok(Value::Bool(value))
+}
+
+fn text_of(text: &str) -> Result<Value, Stop> {
+    Ok(Value::text(text))
+}
+
+/// The text of `value`, or an error that ends in `what`.
+fn needs_text(value: Value, what: &str) -> Result<&str, Stop> {
+    match value.as_str() {
+        Some(text) => Ok(text),
+        None => Err(fail(what.to_string())),
+    }
+}
+
+fn plain(name: &str, arity: usize) -> Option<Plain> {
+    Some(match (name, arity) {
+        ("not", 0) => |_, dot, _| bool_of(!dot.truthy()),
+        ("error", 0) => |_, dot, _| Err(Stop::Error(dot.clone())),
+        ("input", 0) => |cx, _, _| cx.run.host.input()?.ok_or_else(|| fail("break".to_string())),
+        ("debug", 0) => |cx, dot, _| {
+            cx.run.host.note(&format!("[\"DEBUG:\",{}]\n", crate::write::compact(dot)));
+            Ok(dot.clone())
+        },
+        ("stderr", 0) => |cx, dot, _| {
+            match dot.as_str() {
+                Some(text) => cx.run.host.note(text),
+                None => cx.run.host.note(&crate::write::compact(dot)),
+            }
+            Ok(dot.clone())
+        },
+        ("input_filename", 0) => |cx, _, _| Ok(cx.run.host.file_name()),
+        ("input_line_number", 0) => |cx, _, _| Ok(Value::count(cx.run.host.line_number())),
+        ("halt", 0) => |_, _, _| Err(Stop::Halt(0)),
+        ("halt_error", 1) => |cx, dot, args| {
+            let code = args.first().and_then(|code| code.number()).ok_or_else(|| fail(format!("{} halt_error/1: number required", dot.said())))?;
+            match dot.as_str() {
+                Some(text) => cx.run.host.note(text),
+                None if dot.kind() == Kind::Null => {}
+                None => cx.run.host.note(&format!("{}\n", crate::write::compact(dot))),
+            }
+            Err(Stop::Halt(code as i32))
+        },
+        ("length", 0) => |_, dot, _| match dot {
+            Value::Null => Ok(Value::Num(0.0)),
+            Value::Bool(_) => Err(fail(format!("{} has no length", dot.said()))),
+            Value::Num(number) => Ok(Value::Num(number.abs())),
+            Value::Lit(literal) => Ok(Value::Num(literal.number.abs())),
+            Value::Str(text) => Ok(Value::count(text.chars().count())),
+            Value::Arr(items) => Ok(Value::count(items.len())),
+            Value::Obj(map) => Ok(Value::count(map.len())),
+        },
+        ("utf8bytelength", 0) => |_, dot, _| match dot.as_str() {
+            Some(text) => Ok(Value::count(text.len())),
+            None => Err(fail(format!("{} only strings have UTF-8 byte length", dot.said()))),
+        },
+        ("keys", 0) => |_, dot, _| keys(dot, true),
+        ("keys_unsorted", 0) => |_, dot, _| keys(dot, false),
+        ("to_entries", 0) => |_, dot, _| {
+            keys(dot, false)?;
+            let mut entries = Vec::new();
+            each(dot, &mut |key, value| {
+                entries.push(Value::map(Map::from_iter([(Rc::from("key"), key), (Rc::from("value"), value)])));
+                Ok(())
+            })?;
+            Ok(Value::list(move entries))
+        },
+        ("has", 1) => |_, dot, args| match (dot, args.first()) {
+            (Value::Obj(map), Some(Value::Str(key))) => bool_of(map.get(key).is_some()),
+            (Value::Arr(items), Some(Value::Num(at))) => bool_of(*at >= 0.0 && *at < items.len() as f64 && at.fract() == 0.0),
+            (_, key) => {
+                let key = key.map_or("null", |key| key.kind().name());
+                Err(fail(format!("Cannot check whether {} has a {key} key", dot.kind().name())))
+            }
+        },
+        ("contains", 1) => |_, dot, args| match args.first() {
+            Some(part) => contains(dot, part).map(Value::Bool),
+            None => Ok(Value::Null),
+        },
+        ("tojson", 0) => |_, dot, _| text_of(&crate::write::compact(dot)),
+        ("tostring", 0) => |_, dot, _| if let Value::Str(_) = dot { Ok(dot.clone()) } else { text_of(&crate::write::compact(dot)) },
+        ("fromjson", 0) => |_, dot, _| match dot.as_str() {
+            Some(text) => from_json(text),
+            None => Err(fail(format!("{} only strings can be parsed", dot.said()))),
+        },
+        ("tonumber", 0) => |_, dot, _| match dot {
+            Value::Num(_) | Value::Lit(_) => Ok(dot.clone()),
+            Value::Str(text) if crate::read::is_number(text) => Ok(crate::value::parse_number(text)),
+            Value::Str(text) if *text == *"nan" => Ok(Value::Num(f64::NAN)),
+            Value::Null | Value::Bool(_) | Value::Str(_) | Value::Arr(_) | Value::Obj(_) => Err(fail(format!("{} cannot be parsed as a number", dot.said()))),
+        },
+        ("toboolean", 0) => |_, dot, _| match (dot, dot.as_str()) {
+            (Value::Bool(value), _) => bool_of(value.clone()),
+            (_, Some("true")) => bool_of(true),
+            (_, Some("false")) => bool_of(false),
+            (_, _) => Err(fail(format!("{} cannot be parsed as a boolean", dot.said()))),
+        },
+        ("type", 0) => |_, dot, _| text_of(dot.kind().name()),
+        ("sort", 0) => |_, dot, _| {
+            let Value::Arr(items) = dot else { return Err(fail(format!("{} cannot be sorted, as it is not an array", dot.said()))) };
+            let mut items = items.to_vec();
+            items.sort_by(|a, b| order(a, b));
+            Ok(Value::list(move items))
+        },
+        ("unique", 0) => |_, dot, _| {
+            let Value::Arr(items) = dot else { return Err(fail(format!("{} cannot be sorted, as it is not an array", dot.said()))) };
+            let mut items = items.to_vec();
+            items.sort_by(|a, b| order(a, b));
+            items.dedup_by(|a, b| equal(a, b));
+            Ok(Value::list(move items))
+        },
+        ("min", 0) => |_, dot, _| extreme(dot, false),
+        ("max", 0) => |_, dot, _| extreme(dot, true),
+        ("flatten", 1) => |_, dot, args| {
+            let depth = args.first().map_or(Ok(0.0), |depth| {
+                depth.number().ok_or_else(|| fail(format!("{} and number (1) cannot be subtracted", depth.said())))
+            })?;
+            if depth < 0.0 {
+                return Err(fail("flatten depth must not be negative".to_string()));
+            }
+            let mut items = Vec::new();
+            flatten(dot, depth, mut items)?;
+            Ok(Value::list(move items))
+        },
+        ("join", 1) => |_, dot, args| join(dot, args.first()),
+        ("split", 1) => |_, dot, args| match (dot, args.first()) {
+            (Value::Str(_), Some(by @ Value::Str(_))) => compute(Op::Div, dot.clone(), by.clone()),
+            (_, _) => Err(fail("split input and separator must be strings".to_string())),
+        },
+        ("ascii_downcase", 0) => |_, dot, _| text_of(&needs_text(dot, "explode input must be a string")?.to_ascii_lowercase()),
+        ("ascii_upcase", 0) => |_, dot, _| text_of(&needs_text(dot, "explode input must be a string")?.to_ascii_uppercase()),
+        ("explode", 0) => |_, dot, _| Ok(Value::list(needs_text(dot, "explode input must be a string")?.chars().map(|ch| Value::Num(f64::from(ch as u32))).collect())),
+        ("implode", 0) => |_, dot, _| {
+            let Value::Arr(items) = dot else { return Err(fail("implode input must be an array".to_string())) };
+            let mut text = String::new();
+            for item in items.iter() {
+                let code = item.number().ok_or_else(|| fail(format!("{} can't be imploded, unicode codepoint needs to be numeric", item.said())))?;
+                let code = if code >= 0.0 && code <= 1_114_111.0 { code as u32 } else { 0xfffd };
+                text.push(char::from_u32(code).unwrap_or('\u{fffd}'));
+            }
+            text_of(&text)
+        },
+        ("ltrimstr", 1) => |_, dot, args| {
+            let (text, cut) = two_texts(dot, args, "startswith")?;
+            text_of(text.strip_prefix(cut).unwrap_or(text))
+        },
+        ("rtrimstr", 1) => |_, dot, args| {
+            let (text, cut) = two_texts(dot, args, "endswith")?;
+            text_of(text.strip_suffix(cut).unwrap_or(text))
+        },
+        ("trimstr", 1) => |_, dot, args| {
+            let (text, cut) = two_texts(dot, args, "startswith")?;
+            let text = text.strip_prefix(cut).unwrap_or(text);
+            text_of(text.strip_suffix(cut).unwrap_or(text))
+        },
+        ("startswith", 1) => |_, dot, args| two_texts(dot, args, "startswith").map(|(text, part)| Value::Bool(text.starts_with(part))),
+        ("endswith", 1) => |_, dot, args| two_texts(dot, args, "endswith").map(|(text, part)| Value::Bool(text.ends_with(part))),
+        ("trim", 0) => |_, dot, _| text_of(needs_text(dot, "trim input must be a string")?.trim()),
+        ("ltrim", 0) => |_, dot, _| text_of(needs_text(dot, "trim input must be a string")?.trim_start()),
+        ("rtrim", 0) => |_, dot, _| text_of(needs_text(dot, "trim input must be a string")?.trim_end()),
+        ("indices", 1) => |_, dot, args| match (dot, args.first()) {
+            (Value::Null, _) => Ok(Value::Null),
+            (Value::Str(text), Some(Value::Str(part))) => {
+                let mut found = Vec::new();
+                let (mut at, mut chars) = (0, 0);
+                while !part.is_empty() {
+                    let Some(next) = text[at..].find(&**part) else { break };
+                    chars += text[at..at + next].chars().count();
+                    found.push(Value::count(chars));
+                    at += next + text[at + next..].chars().next().map_or(1, char::len_utf8);
+                    chars += 1;
+                }
+                Ok(Value::list(move found))
+            }
+            (Value::Arr(_), Some(Value::Arr(part))) if part.is_empty() => Ok(Value::list(Vec::new())),
+            (Value::Arr(_), Some(part @ Value::Arr(_))) => index(dot, part),
+            (Value::Arr(_), Some(part)) => index(dot, &Value::list(vec![part.clone()])),
+            (_, Some(part)) => Err(fail(format!("Cannot index {} with {}", dot.kind().name(), part.said()))),
+            (_, None) => Ok(Value::Null),
+        },
+        ("transpose", 0) => |_, dot, _| {
+            let mut longest = 0;
+            each(dot, &mut |_, row| {
+                longest = longest.max(row.as_list().map_or(0, <[Value]>::len));
+                Ok(())
+            })?;
+            let rows = dot.as_list().unwrap_or(&[]);
+            Ok(Value::list((0..longest).map(|at| Value::list(rows.iter().map(|row| row.as_list().and_then(|row| row.get(at)).cloned().unwrap_or_default()).collect())).collect()))
+        },
+        ("getpath", 1) => |_, dot, args| match args.first() {
+            Some(Value::Arr(path)) => value_at(dot, path),
+            Some(_) | None => Err(fail("Path must be specified as an array".to_string())),
+        },
+        ("setpath", 2) => |_, dot, args| match args {
+            [Value::Arr(path), new] => change_at(dot.clone(), path, &mut |_| Ok(new.clone())),
+            [..] => Err(fail("Path must be specified as an array".to_string())),
+        },
+        ("delpaths", 1) => |_, dot, args| match args.first() {
+            Some(Value::Arr(paths)) => without(dot.clone(), paths.to_vec()),
+            Some(_) | None => Err(fail("Paths must be specified as an array".to_string())),
+        },
+        ("format", 1) => |_, dot, args| match args.first().and_then(|name| name.as_str()) {
+            Some(name) => text_of(&crate::format::format(name, dot)?),
+            None => Err(fail(format!("{} is not a valid format", args.first().map_or(String::new(), |name| name.said())))),
+        },
+        ("test", 2) => |cx, dot, args| {
+            let (pattern, flags) = (args.first().cloned().unwrap_or_default(), args.get(1).cloned().unwrap_or_default());
+            crate::matches::is_match(cx, dot, &pattern, &flags).map(Value::Bool)
+        },
+        ("abs", 0) => |_, dot, _| match dot {
+            Value::Str(_) => Ok(dot.clone()),
+            Value::Num(number) => Ok(Value::Num(number.abs())),
+            Value::Lit(literal) => if literal.number < 0.0 { crate::ops::negate(dot) } else { Ok(dot.clone()) },
+            Value::Null | Value::Bool(_) | Value::Arr(_) | Value::Obj(_) => Err(fail(format!("{} cannot be negated", dot.said()))),
+        },
+        ("bsearch", 1) => |_, dot, args| {
+            let Value::Arr(items) = dot else { return Err(fail(format!("{} cannot be searched from", dot.said()))) };
+            let wanted = args.first().cloned().unwrap_or_default();
+            Ok(Value::Num(match items.binary_search_by(|item| order(item, &wanted)) {
+                Ok(at) => at as f64,
+                Err(at) => -1.0 - at as f64,
+            }))
+        },
+        ("infinite", 0) => |_, _, _| Ok(Value::Num(f64::INFINITY)),
+        ("nan", 0) => |_, _, _| Ok(Value::Num(f64::NAN)),
+        ("isinfinite", 0) => |_, dot, _| needs_number(dot).map(|number| Value::Bool(number.is_infinite())),
+        ("isfinite", 0) => |_, dot, _| needs_number(dot).map(|number| Value::Bool(number.is_finite())),
+        ("isnan", 0) => |_, dot, _| needs_number(dot).map(|number| Value::Bool(number.is_nan())),
+        ("isnormal", 0) => |_, dot, _| needs_number(dot).map(|number| Value::Bool(number.is_normal())),
+        ("now", 0) => |_, _, _| Ok(Value::Num(crate::time::now())),
+        ("mktime", 0) => |_, dot, _| crate::time::mktime(dot).map(Value::Num),
+        ("gmtime", 0) => |_, dot, _| Ok(crate::time::broken_down(needs_number(dot)?, 0)),
+        ("localtime", 0) => |_, dot, _| {
+            let at = needs_number(dot)?;
+            Ok(crate::time::broken_down(at, crate::time::local_offset(at).0))
+        },
+        ("strftime", 1) => |_, dot, args| crate::time::strftime(dot, args, false),
+        ("strflocaltime", 1) => |_, dot, args| crate::time::strftime(dot, args, true),
+        ("strptime", 1) => |_, dot, args| crate::time::strptime(dot, args),
+        ("have_decnum" | "have_literal_numbers", 0) => |_, _, _| bool_of(true),
+        ("get_search_list", 0) => |_, _, _| Ok(Value::list(Vec::new())),
+        ("frexp", 0) => |_, dot, _| {
+            let (part, exponent) = frexp(needs_number(dot)?);
+            Ok(Value::list(vec![Value::Num(part), Value::Num(exponent)]))
+        },
+        ("modf", 0) => |_, dot, _| {
+            let number = needs_number(dot)?;
+            let part = if number.is_infinite() { 0.0 } else { number.fract() };
+            Ok(Value::list(vec![Value::Num(part), Value::Num(number.trunc())]))
+        },
+        ("lgamma_r", 0) => |_, dot, _| {
+            let number = needs_number(dot)?;
+            let sign = if number < 0.0 && number.floor() % 2.0 != 0.0 { -1.0 } else { 1.0 };
+            Ok(Value::list(vec![Value::Num(crate::math::ln_gamma(number)), Value::Num(sign)]))
+        },
+        ("fma", 3) => |_, _, args| match args {
+            [a, b, c] => Ok(Value::Num(needs_number(a)?.mul_add(needs_number(b)?, needs_number(c)?))),
+            [..] => Ok(Value::Null),
+        },
+        (_, _) => return None,
+    })
+}
+
+fn two_texts<'v>(text: &'v Value, args: &'v [Value], name: &str) -> Result<(&'v str, &'v str), Stop> {
+    match (text.as_str(), args.first().and_then(|part| part.as_str())) {
+        (Some(text), Some(part)) => Ok((text, part)),
+        (Some(_) | None, Some(_) | None) => Err(fail(format!("{name}() requires string inputs"))),
+    }
+}
+
+fn from_json(text: &str) -> Result<Value, Stop> {
+    let wrong = |what: &str, at: Option<usize>| {
+        let place = at.map_or(String::new(), |at| format!(" at {}", crate::read::position(&text[..at], 0, 0)));
+        fail(format!("{what}{place} (while parsing '{text}')"))
+    };
+    match crate::read::whole(text) {
+        Ok(Some(value)) => Ok(value),
+        Ok(None) => Err(wrong("Expected JSON value", None)),
+        Err(crate::read::Fault::Short(what)) => Err(wrong(&format!("{what} at EOF"), Some(text.len()))),
+        Err(crate::read::Fault::Wrong { what, at }) => Err(wrong(what, if what.starts_with("Unexpected extra") { None } else { Some((at + 1).min(text.len())) })),
+    }
+}
+
+fn keys(value: Value, sorted: bool) -> Result<Value, Stop> {
+    match value {
+        Value::Arr(items) => Ok(Value::list((0..items.len()).map(Value::count).collect())),
+        Value::Obj(map) if sorted => Ok(Value::list(map.sorted().iter().map(|(key, _)| Value::Str(key.clone())).collect())),
+        Value::Obj(map) => Ok(Value::list(map.iter().map(|(key, _)| Value::Str(key.clone())).collect())),
+        Value::Null | Value::Bool(_) | Value::Num(_) | Value::Lit(_) | Value::Str(_) => Err(fail(format!("{} has no keys", value.said()))),
+    }
+}
+
+fn contains(value: Value, part: Value) -> Result<bool, Stop> {
+    match (&value, &part) {
+        (Value::Obj(map), Value::Obj(part)) => {
+            for (key, part) in part.iter() {
+                let Some(value) = map.get(key) else { return Ok(false) };
+                if !contains(value, part)? {
+                    return Ok(false);
+                }
+            }
+            Ok(true)
+        }
+        (Value::Arr(items), Value::Arr(parts)) => {
+            for part in parts.iter() {
+                let mut found = false;
+                for item in items.iter() {
+                    found |= item.kind() == part.kind() && contains(item, part)?;
+                }
+                if !found {
+                    return Ok(false);
+                }
+            }
+            Ok(true)
+        }
+        (Value::Str(text), Value::Str(part)) => Ok(text.contains(&**part)),
+        (_, _) if value.kind() == part.kind() || value.kind() < Kind::Number && part.kind() < Kind::Number && value.kind() > Kind::Null && part.kind() > Kind::Null => {
+            Ok(equal(value, part))
+        }
+        (_, _) => Err(fail(format!("{} and {} cannot have their containment checked", value.said(), part.said()))),
+    }
+}
+
+fn extreme(value: Value, most: bool) -> Result<Value, Stop> {
+    let Value::Arr(items) = value else { return Err(fail(format!("{} and {} cannot be iterated over", value.said(), value.said()))) };
+    let mut best: Option<&Value> = None;
+    for item in items.iter() {
+        let better = best.is_none_or(|best| if most { order(item, best).is_ge() } else { order(item, best).is_lt() });
+        if better {
+            best = Some(item);
+        }
+    }
+    Ok(best.cloned().unwrap_or_default())
+}
+
+fn flatten(value: Value, depth: f64, mut out: Vec<Value>) -> Result<(), Stop> {
+    each(value, &mut |_, item| {
+        if let (Value::Arr(_), true) = (&item, depth > 0.0) {
+            return flatten(&item, depth - 1.0, mut out);
+        }
+        out.push(move item);
+        Ok(())
+    })
+}
+
+fn join(value: Value, by: Option<&Value>) -> Result<Value, Stop> {
+    let mut text = String::new();
+    let mut first = true;
+    let null = Value::Null;
+    let by = by.unwrap_or(&null);
+    each(value, &mut |_, item| {
+        if !first {
+            match by {
+                Value::Str(by) => text.push_str(by),
+                Value::Null => {}
+                Value::Bool(_) | Value::Num(_) | Value::Lit(_) | Value::Arr(_) | Value::Obj(_) => {
+                    return Err(fail(format!("{} and {} cannot be added", Value::text(&text).said(), by.said())));
+                }
+            }
+        }
+        first = false;
+        match &item {
+            Value::Null => {}
+            Value::Str(item) => text.push_str(item),
+            Value::Bool(_) | Value::Num(_) | Value::Lit(_) => crate::write::write(&item, crate::write::COMPACT, 0, mut text),
+            Value::Arr(_) | Value::Obj(_) => return Err(fail(format!("{} and {} cannot be added", Value::text(&text).said(), item.said()))),
+        }
+        Ok(())
+    })?;
+    text_of(&text)
+}
+
+fn frexp(number: f64) -> (f64, f64) {
+    if number == 0.0 || !number.is_finite() {
+        return (number, 0.0);
+    }
+    let mut exponent = number.abs().log2().floor() + 1.0;
+    let mut part = number / exponent.exp2();
+    if part.abs() >= 1.0 {
+        part /= 2.0;
+        exponent += 1.0;
+    } else if part.abs() < 0.5 {
+        part *= 2.0;
+        exponent -= 1.0;
+    }
+    (part, exponent)
+}
+
+fn math(name: &str, arity: usize) -> Option<fn(f64) -> f64> {
+    if arity != 0 {
+        return None;
+    }
+    Some(match name {
+        "acos" => |x| x.acos(),
+        "acosh" => |x| x.acosh(),
+        "asin" => |x| x.asin(),
+        "asinh" => |x| x.asinh(),
+        "atan" => |x| x.atan(),
+        "atanh" => |x| x.atanh(),
+        "cbrt" => |x| x.cbrt(),
+        "ceil" => |x| x.ceil(),
+        "cos" => |x| x.cos(),
+        "cosh" => |x| x.cosh(),
+        "exp" => |x| x.exp(),
+        "exp10" => |x| 10f64.powf(x),
+        "exp2" => |x| x.exp2(),
+        "expm1" => |x| x.exp_m1(),
+        "fabs" => |x| x.abs(),
+        "floor" => |x| x.floor(),
+        "gamma" | "tgamma" => crate::math::gamma,
+        "lgamma" => crate::math::ln_gamma,
+        "log" => |x| x.ln(),
+        "log10" => |x| x.log10(),
+        "log1p" => |x| x.ln_1p(),
+        "log2" => |x| x.log2(),
+        "logb" => |x| if x == 0.0 { f64::NEG_INFINITY } else { frexp(x).1 - 1.0 },
+        "nearbyint" | "rint" => |x| x.round_ties_even(),
+        "round" => |x| x.round(),
+        "significand" => |x| frexp(x).0 * 2.0,
+        "sin" => |x| x.sin(),
+        "sinh" => |x| x.sinh(),
+        "sqrt" => |x| x.sqrt(),
+        "tan" => |x| x.tan(),
+        "tanh" => |x| x.tanh(),
+        "trunc" => |x| x.trunc(),
+        _ => return None,
+    })
+}
+
+fn math_of_two(name: &str) -> Option<fn(f64, f64) -> f64> {
+    Some(match name {
+        "pow" => |a, b| a.powf(b),
+        "atan2" => |a, b| a.atan2(b),
+        "fmin" => |a, b| a.min(b),
+        "fmax" => |a, b| a.max(b),
+        "fmod" => |a, b| a % b,
+        "fdim" => |a, b| (a - b).max(0.0),
+        "hypot" => |a, b| a.hypot(b),
+        "copysign" => |a, b| a.copysign(b),
+        "drem" | "remainder" => |a, b| a - b * (a / b).round_ties_even(),
+        "ldexp" | "scalb" | "scalbln" => |a, b| a * b.exp2(),
+        "nextafter" | "nexttoward" => |a, b| if a == b || a.is_nan() || b.is_nan() { b } else if a < b { a.next_up() } else { a.next_down() },
+        _ => return None,
+    })
+}

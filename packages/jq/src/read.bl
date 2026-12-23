@@ -1,0 +1,321 @@
+//! JSON text to values, with what jq takes beyond JSON: `nan`, zeros in front of a number, bytes in
+//! a string that should be escaped, and half of a surrogate pair, which is read as U+FFFD.
+
+use std::rc::Rc;
+
+use crate::value::{Map, Value, parse_number, short_integer};
+
+/// Why no value was read.
+#[derive(Clone, PartialEq, Eq, Debug)]
+type Fault {
+    /// The text ended inside of a value, which may go on in what is not read yet. If it does not,
+    /// this is what is wrong.
+    Short(&'static str) |
+    /// What is wrong is known with the byte at `at`.
+    Wrong(what: &'static str, at: usize)
+}
+
+const UNFINISHED: &str = "Unfinished JSON term";
+
+/// `line L, column C` of what comes after `read`, if `lines` lines and then `column` bytes were read
+/// before it.
+fn position(read: &str, lines: usize, column: usize) -> String {
+    let column = read.rfind('\n').map_or(column + read.len(), |line| read.len() - line - 1);
+    format!("line {}, column {column}", lines + lines_in(read) + 1)
+}
+
+fn lines_in(text: &str) -> usize {
+    let bytes = text.as_bytes();
+    let mut lines = 0;
+    for at in 0..bytes.len() {
+        lines += usize::from(bytes[at] == b'\n');
+    }
+    lines
+}
+
+/// The most lists that may be open at once. A map counts twice.
+const MOST_DEPTH: usize = 10_000;
+
+fn is_blank(byte: u8) -> bool {
+    matches!(byte, b' ' | b'\n' | b'\t' | b'\r')
+}
+
+fn after_blanks(text: &str, at: usize) -> usize {
+    let bytes = text.as_bytes();
+    let mut at = at;
+    while bytes.get(at).is_some_and(|byte| is_blank(*byte)) {
+        at += 1;
+    }
+    at
+}
+
+/// The value that starts at `at`, which is no blank, and where it ends.
+fn value(text: &str, at: usize) -> Result<(Value, usize), Fault> {
+    nested(text, at, 0)
+}
+
+/// The one value that `text` is, or nothing if it is blank.
+fn whole(text: &str) -> Result<Option<Value>, Fault> {
+    let at = after_blanks(text, 0);
+    if at == text.len() {
+        return Ok(None);
+    }
+    let (value, end) = value(text, at)?;
+    let end = after_blanks(text, end);
+    if end < text.len() {
+        return Err(Fault::Wrong { what: "Unexpected extra JSON values", at: end });
+    }
+    Ok(Some(value))
+}
+
+fn nested(text: &str, at: usize, depth: usize) -> Result<(Value, usize), Fault> {
+    let bytes = text.as_bytes();
+    let Some(&first) = bytes.get(at) else { return Err(Fault::Short(UNFINISHED)) };
+    if depth > MOST_DEPTH {
+        return Err(Fault::Wrong { what: "Exceeds depth limit for parsing", at });
+    }
+    match first {
+        b'"' => {
+            let (text, end) = string(text, at)?;
+            Ok((Value::Str(text), end))
+        }
+        b'[' => {
+            let mut items = Vec::new();
+            let mut at = after_blanks(text, at + 1);
+            if bytes.get(at) == Some(&b']') {
+                return Ok((Value::list(move items), at + 1));
+            }
+            loop {
+                let (item, end) = nested(text, at, depth + 1)?;
+                items.push(move item);
+                match separator(text, end, false)? {
+                    (true, next) => at = next,
+                    (false, end) => return Ok((Value::list(move items), end)),
+                }
+            }
+        }
+        b'{' => {
+            let mut map = Map::default();
+            let mut at = after_blanks(text, at + 1);
+            if bytes.get(at) == Some(&b'}') {
+                return Ok((Value::map(move map), at + 1));
+            }
+            loop {
+                let (key, start) = key(text, at)?;
+                let (item, end) = nested(text, start, depth + 2)?;
+                map.insert(move key, move item);
+                match separator(text, end, true)? {
+                    (true, next) => at = next,
+                    (false, end) => return Ok((Value::map(move map), end)),
+                }
+            }
+        }
+        b']' | b'}' | b',' | b':' => Err(Fault::Wrong { what: no_value(first), at }),
+        _ => word(text, at),
+    }
+}
+
+fn no_value(byte: u8) -> &'static str {
+    match byte {
+        b']' => "Unmatched ']'",
+        b'}' => "Unmatched '}'",
+        b',' => "Expected value before ','",
+        _ => "Expected string key before ':'",
+    }
+}
+
+/// The key at `at`, and where its value starts.
+fn key(text: &str, at: usize) -> Result<(Rc<str>, usize), Fault> {
+    let bytes = text.as_bytes();
+    let (key, end) = match bytes.get(at) {
+        Some(b'"') => {
+            let (key, end) = string(text, at)?;
+            (Some(key), end)
+        }
+        Some(_) => (None, value(text, at)?.1),
+        None => return Err(Fault::Short(UNFINISHED)),
+    };
+    let at = after_blanks(text, end);
+    match (bytes.get(at), key) {
+        (Some(b':'), Some(key)) => {
+            let start = after_blanks(text, at + 1);
+            if start == text.len() { Err(Fault::Short(UNFINISHED)) } else { Ok((key, start)) }
+        }
+        (Some(b':'), None) => Err(Fault::Wrong { what: "Object keys must be strings", at }),
+        (Some(b'}' | b','), _) => Err(Fault::Wrong { what: "Objects must consist of key:value pairs", at }),
+        (Some(b']'), _) => Err(Fault::Wrong { what: no_value(b']'), at }),
+        (Some(_), _) => two_values(text, at),
+        (None, _) => Err(Fault::Short(UNFINISHED)),
+    }
+}
+
+/// What follows an item of a list or a map that ends at `at`: whether there is another one, and
+/// where it starts or where the whole ends.
+fn separator(text: &str, at: usize, map: bool) -> Result<(bool, usize), Fault> {
+    let at = after_blanks(text, at);
+    let bytes = text.as_bytes();
+    let what = match bytes.get(at) {
+        Some(b',') => {
+            let next = after_blanks(text, at + 1);
+            match (bytes.get(next), map) {
+                (None, _) => return Err(Fault::Short(UNFINISHED)),
+                (Some(b']'), false) => return Err(Fault::Wrong { what: "Expected another array element", at: next }),
+                (Some(b'}'), true) => return Err(Fault::Wrong { what: "Expected another key-value pair", at: next }),
+                (Some(_), _) => return Ok((true, next)),
+            }
+        }
+        Some(b']') if !map => return Ok((false, at + 1)),
+        Some(b'}') if map => return Ok((false, at + 1)),
+        Some(b']') => "Unmatched ']'",
+        Some(b'}') => "Objects must consist of key:value pairs",
+        Some(b':') => "':' not as part of an object",
+        Some(_) => return two_values(text, at),
+        None => return Err(Fault::Short(UNFINISHED)),
+    };
+    Err(Fault::Wrong { what, at })
+}
+
+/// A value where none may be. It is told of when it is read: a string at its last quote, a number
+/// or a name at what follows it.
+fn two_values<T>(text: &str, at: usize) -> Result<T, Fault> {
+    let at = match text.as_bytes().get(at) {
+        Some(b'[' | b'{') => at,
+        Some(b'"') => string(text, at)?.1 - 1,
+        Some(_) => {
+            let end = word(text, at)?.1;
+            if end == text.len() {
+                return Err(Fault::Short(UNFINISHED));
+            }
+            end
+        }
+        None => return Err(Fault::Short(UNFINISHED)),
+    };
+    Err(Fault::Wrong { what: "Expected separator between values", at })
+}
+
+/// A number or a name: everything up to what cannot be in one.
+fn word(text: &str, at: usize) -> Result<(Value, usize), Fault> {
+    let bytes = text.as_bytes();
+    let mut end = at;
+    while bytes.get(end).is_some_and(|byte| !is_blank(*byte) && !matches!(byte, b',' | b':' | b'[' | b']' | b'{' | b'}' | b'"')) {
+        end += 1;
+    }
+    let word = &text[at..end];
+    if let Some(number) = short_integer(word) {
+        return Ok((Value::Num(number), end));
+    }
+    let value = match word {
+        "null" => Value::Null,
+        "true" => Value::Bool(true),
+        "false" => Value::Bool(false),
+        "nan" | "NaN" | "-nan" | "-NaN" => Value::Num(f64::NAN),
+        _ if is_number(word) => parse_number(word),
+        _ => {
+            let what = if word.starts_with('\'') {
+                "Invalid string literal; expected \", but got '"
+            } else if word.starts_with(['t', 'f']) || word.starts_with("nu") {
+                "Invalid literal"
+            } else {
+                "Invalid numeric literal"
+            };
+            return Err(if end == text.len() { Fault::Short(what) } else { Fault::Wrong { what, at: end } });
+        }
+    };
+    Ok((value, end))
+}
+
+/// Digits with a point and an exponent as in JSON, except that zeros may come first and that
+/// digits are needed on one side of the point only.
+fn is_number(word: &str) -> bool {
+    let rest = word.strip_prefix('-').unwrap_or(word);
+    let (mantissa, exponent) = match rest.find(['e', 'E']) {
+        Some(at) => (&rest[..at], Some(&rest[at + 1..])),
+        None => (rest, None),
+    };
+    let digits = |text: &str| text.bytes().all(|byte| byte.is_ascii_digit());
+    let (whole, part) = mantissa.split_once('.').unwrap_or((mantissa, ""));
+    let exponent = exponent.is_none_or(|text| {
+        let text = text.strip_prefix(['+', '-']).unwrap_or(text);
+        !text.is_empty() && digits(text)
+    });
+    digits(whole) && digits(part) && whole.len() + part.len() > 0 && exponent
+}
+
+/// The string whose quote is at `at`, and where it ends.
+fn string(text: &str, at: usize) -> Result<(Rc<str>, usize), Fault> {
+    const UNFINISHED: &str = "Unfinished string";
+    let start = at + 1;
+    let mut end = start;
+    let mut plain = true;
+    loop {
+        match text.as_bytes().get(end) {
+            Some(b'"') => break,
+            Some(b'\\') => {
+                plain = false;
+                end += 2;
+            }
+            Some(0..0x20) => {
+                plain = false;
+                end += 1;
+            }
+            Some(_) => end += 1,
+            None => return Err(Fault::Short(UNFINISHED)),
+        }
+    }
+    if plain {
+        return Ok((Rc::from(&text[start..end]), end + 1));
+    }
+    let mut out = String::new();
+    let mut rest = &text[start..end];
+    while let Some(plain) = rest.find(|ch: char| ch == '\\' || ch < ' ') {
+        out.push_str(&rest[..plain]);
+        let escaped = if rest[plain..].starts_with('\\') { escape(rest, plain) } else { None };
+        let Some((ch, next)) = escaped else {
+            let what = match rest.as_bytes().get(plain..plain + 2) {
+                Some(b"\\u") if unit(rest, plain).is_none() => "Invalid \\uXXXX escape",
+                Some(b"\\u") => "Invalid \\uXXXX\\uXXXX surrogate pair escape",
+                Some([b'\\', _]) => "Invalid escape",
+                Some(_) | None => "Invalid string: control characters from U+0000 through U+001F must be escaped",
+            };
+            return Err(Fault::Wrong { what, at: end });
+        };
+        out.push(ch);
+        rest = &rest[next..];
+    }
+    out.push_str(rest);
+    Ok((Rc::from(move out), end + 1))
+}
+
+/// The character that the escape at `at` stands for, and where the escape ends.
+fn escape(text: &str, at: usize) -> Option<(char, usize)> {
+    let ch = match text.as_bytes().get(at + 1)? {
+        b'"' => '"',
+        b'\\' => '\\',
+        b'/' => '/',
+        b'b' => '\x08',
+        b'f' => '\x0c',
+        b'n' => '\n',
+        b'r' => '\r',
+        b't' => '\t',
+        b'u' => {
+            let first = unit(text, at)?;
+            if (0xd800..0xdc00).contains(&first) {
+                if let Some(second @ 0xdc00..=0xdfff) = unit(text, at + 6) {
+                    let code = 0x10000 + ((first - 0xd800) << 10) + (second - 0xdc00);
+                    return Some((char::from_u32(code)?, at + 12));
+                }
+                // The first half of a character alone. A second half alone is U+FFFD.
+                return None;
+            }
+            return Some((char::from_u32(first).unwrap_or('\u{fffd}'), at + 6));
+        }
+        _ => return None,
+    };
+    Some((ch, at + 2))
+}
+
+/// The four digits of a `\uXXXX` at `at`.
+fn unit(text: &str, at: usize) -> Option<u32> {
+    let digits = text.get(at..at + 6)?.strip_prefix("\\u")?;
+    if digits.bytes().all(|byte| byte.is_ascii_hexdigit()) { u32::from_str_radix(digits, 16).ok() } else { None }
+}

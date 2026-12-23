@@ -1,0 +1,234 @@
+//! Values as text.
+
+use crate::value::{Kind, Value};
+
+/// How a value is laid out.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+type Indent { None | Spaces(usize) | Tab }
+
+#[derive(Clone, Copy, Debug)]
+type Style(indent: Indent, sorted: bool, ascii: bool, colors: Option<&'static Colors>)
+
+/// The SGR codes of `null`, `false`, `true`, numbers, strings, arrays, objects and keys.
+#[derive(Debug)]
+type Colors(kinds: Vec<String>, key: String)
+
+impl Colors {
+    /// The usual codes, with those that `spec` names in their place: codes with `:` between, in the
+    /// order above. Nothing if it is no such list.
+    fn new(spec: &str) -> Option<Colors> {
+        let mut codes: Vec<String> = "0;90:0;39:0;39:0;39:0;32:1;39:1;39:1;34".split(':').map(|code| code.to_string()).collect();
+        for (at, code) in spec.split(':').enumerate() {
+            if !code.bytes().all(|byte| byte.is_ascii_digit() || byte == b';') {
+                return None;
+            }
+            if let Some(place) = codes.get_mut(at) {
+                if !spec.is_empty() {
+                    *place = code.to_string();
+                }
+            }
+        }
+        let key = codes.pop()?;
+        Some(Colors { kinds: codes, key })
+    }
+}
+
+const COMPACT: Style = Style { indent: Indent::None, sorted: false, ascii: false, colors: None };
+
+fn compact(value: Value) -> String {
+    let mut out = String::new();
+    write(value, COMPACT, 0, mut out);
+    out
+}
+
+fn write(value: Value, style: Style, depth: usize, mut out: String) {
+    if let Some(colors) = style.colors {
+        return write_colored(value, style, colors, depth, mut out);
+    }
+    match value {
+        Value::Null => out.push_str("null"),
+        Value::Bool(true) => out.push_str("true"),
+        Value::Bool(false) => out.push_str("false"),
+        Value::Num(plain) => number(plain, mut out),
+        Value::Lit(literal) => out.push_str(&literal.text),
+        Value::Str(text) => quote(text, style.ascii, mut out),
+        Value::Arr(items) => {
+            out.push('[');
+            for (place, item) in items.iter().enumerate() {
+                if place > 0 {
+                    out.push(',');
+                }
+                line(style.indent, depth + 1, mut out);
+                write(item, style, depth + 1, mut out);
+            }
+            if !items.is_empty() {
+                line(style.indent, depth, mut out);
+            }
+            out.push(']');
+        }
+        Value::Obj(map) => {
+            out.push('{');
+            let mut first = true;
+            let mut entry = |key: &str, value: &Value| {
+                if !first {
+                    out.push(',');
+                }
+                first = false;
+                line(style.indent, depth + 1, mut out);
+                quote(key, style.ascii, mut out);
+                out.push(':');
+                if style.indent != Indent::None {
+                    out.push(' ');
+                }
+                write(value, style, depth + 1, mut out);
+            };
+            if style.sorted {
+                for (key, value) in map.sorted() {
+                    entry(key, value);
+                }
+            } else {
+                for (key, value) in map.iter() {
+                    entry(key, value);
+                }
+            }
+            if map.len() > 0 {
+                line(style.indent, depth, mut out);
+            }
+            out.push('}');
+        }
+    }
+}
+
+/// Every mark has its own codes, and blanks have none.
+fn write_colored(value: Value, style: Style, colors: &'static Colors, depth: usize, mut out: String) {
+    let paint = |code: &str, text: &str, out: &mut String| {
+        for part in ["\x1b[", code, "m", text, "\x1b[0m"] {
+            out.push_str(part);
+        }
+    };
+    let code: &str = colors.kinds.get(value.kind() as usize).map_or("0;39", |code| code.as_str());
+    match value {
+        Value::Arr(items) if items.is_empty() => paint(code, "[]", mut out),
+        Value::Arr(items) => {
+            paint(code, "[", mut out);
+            for (place, item) in items.iter().enumerate() {
+                if place > 0 {
+                    paint(code, ",", mut out);
+                }
+                line(style.indent, depth + 1, mut out);
+                write(item, style, depth + 1, mut out);
+            }
+            line(style.indent, depth, mut out);
+            paint(code, "]", mut out);
+        }
+        Value::Obj(map) if map.len() == 0 => paint(code, "{}", mut out),
+        Value::Obj(map) => {
+            paint(code, "{", mut out);
+            let entries = if style.sorted { map.sorted() } else { map.iter().collect() };
+            for (place, (key, value)) in entries.iter().enumerate() {
+                if place > 0 {
+                    paint(code, ",", mut out);
+                }
+                line(style.indent, depth + 1, mut out);
+                let mut quoted = String::new();
+                quote(key, style.ascii, mut quoted);
+                paint(&colors.key, &quoted, mut out);
+                paint(code, ":", mut out);
+                if style.indent != Indent::None {
+                    out.push(' ');
+                }
+                write(value, style, depth + 1, mut out);
+            }
+            line(style.indent, depth, mut out);
+            paint(code, "}", mut out);
+        }
+        Value::Null | Value::Bool(_) | Value::Num(_) | Value::Lit(_) | Value::Str(_) => {
+            let mut text = String::new();
+            write(value, Style { colors: None, ..style }, depth, mut text);
+            paint(code, &text, mut out);
+        }
+    }
+}
+
+fn line(indent: Indent, depth: usize, mut out: String) {
+    let (unit, times) = match indent {
+        Indent::None => return,
+        Indent::Spaces(width) => (' ', width * depth),
+        Indent::Tab => ('\t', depth),
+    };
+    out.push('\n');
+    for _ in 0..times {
+        out.push(unit);
+    }
+}
+
+/// `text` between quotes, with what JSON must escape escaped, and with `ascii` all but ASCII too.
+fn quote(text: &str, ascii: bool, mut out: String) {
+    use std::fmt::Write;
+    out.push('"');
+    let mut done = 0;
+    for (at, byte) in text.bytes().enumerate() {
+        let short = match byte {
+            b'"' => "\\\"",
+            b'\\' => "\\\\",
+            b'\n' => "\\n",
+            b'\t' => "\\t",
+            b'\r' => "\\r",
+            8 => "\\b",
+            12 => "\\f",
+            0..=31 | 127 => "",
+            _ if ascii && byte >= 0xc0 => "",
+            _ => continue,
+        };
+        out.push_str(&text[done..at]);
+        if short.is_empty() {
+            let ch = text[at..].chars().next().unwrap_or(' ');
+            let mut units = [0u16; 2];
+            for unit in ch.encode_utf16(&mut units) {
+                let _ = write!(out, "\\u{unit:04x}");
+            }
+            done = at + ch.len_utf8();
+        } else {
+            out.push_str(short);
+            done = at + 1;
+        }
+    }
+    out.push_str(&text[done..]);
+    out.push('"');
+}
+
+/// The shortest decimal that reads back as `number`, laid out as jq does. `nan` is `null`, and what
+/// is past the largest number is the largest.
+fn number(number: f64, mut out: String) {
+    use std::fmt::Write;
+    if number.is_nan() {
+        out.push_str("null");
+        return;
+    }
+    if number.fract() == 0.0 && number.abs() < 1e15 && (number != 0.0 || number.is_sign_positive()) {
+        let _ = write!(out, "{}", number as i64);
+        return;
+    }
+    let number = number.clamp(f64::MIN, f64::MAX);
+    if number < 0.0 || number == 0.0 {
+        out.push('-');
+    }
+    let spelled = format!("{:e}", number.abs());
+    let (mantissa, exponent) = spelled.split_once('e').unwrap_or((&spelled, "0"));
+    let point = exponent.parse::<i64>().unwrap_or(0) + 1;
+    let digits: String = mantissa.chars().filter(|ch| *ch != '.').collect();
+    let count = digits.len() as i64;
+    if point <= -4 || point > count + 15 {
+        let (first, rest) = digits.split_at(1);
+        let dot = if rest.is_empty() { "" } else { "." };
+        let sign = if point > 0 { '+' } else { '-' };
+        let _ = write!(out, "{first}{dot}{rest}e{sign}{:02}", (point - 1).abs());
+    } else if point <= 0 {
+        let _ = write!(out, "0.{}{digits}", "0".repeat((-point) as usize));
+    } else if point >= count {
+        let _ = write!(out, "{digits}{}", "0".repeat((point - count) as usize));
+    } else {
+        let (whole, part) = digits.split_at(point as usize);
+        let _ = write!(out, "{whole}.{part}");
+    }
+}

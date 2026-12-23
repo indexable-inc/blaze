@@ -30,7 +30,7 @@ comptime {
     std.debug.assert(@sizeOf(Notice) == 80 and @sizeOf(Reply) == 24);
 }
 
-const Call = enum { open, openat, fork, vfork, clone, execve, stat, lstat, newfstatat, statx, access, faccessat, faccessat2, readlink, readlinkat, chdir, chmod, fchmodat, fchmodat2, utimensat, kill, tkill, tgkill };
+const Call = enum { open, openat, fork, vfork, clone, execve, stat, lstat, newfstatat, statx, access, faccessat, faccessat2, readlink, readlinkat, chdir, chmod, fchmod, fchmodat, fchmodat2, chown, lchown, fchown, fchownat, utimensat, setxattr, lsetxattr, fsetxattr, removexattr, lremovexattr, fremovexattr, kill, tkill, tgkill };
 const at_cwd: u64 = @bitCast(@as(i64, linux.AT.FDCWD));
 
 const Answer = union(enum) {
@@ -56,7 +56,8 @@ pub const Supervisor = struct {
     /// What the guest knows by name, canonical. The directories above are there for it, and nothing more.
     known: []const S,
     listener: Fd,
-    tree: *Tree,
+    /// Null where the filter asks about no process.
+    tree: ?*Tree,
 
     pub const Served = enum { served, crowded };
     /// Waits for one call and answers it.
@@ -114,7 +115,7 @@ pub const Supervisor = struct {
         const itself = linux.AT.EMPTY_PATH;
         return switch (call) {
             // Those of a thread do not come here.
-            .fork, .vfork, .clone => if (try s.tree.room()) .proceed else .crowded,
+            .fork, .vfork, .clone => if (try (s.tree orelse return .{ .refused = .PERM }).room()) .proceed else .crowded,
             // Landlock says which. This only refuses one that has the rights of another user, although it would run with
             // the guest's.
             .execve => blk: {
@@ -152,12 +153,23 @@ pub const Supervisor = struct {
                 // A changed path would only be a place from which the next call is judged again.
                 break :blk .proceed;
             },
-            .chmod => s.chmod(n, at_cwd, x[0], x[1], 0),
-            .fchmodat => s.chmod(n, x[0], x[1], x[2], 0),
-            .fchmodat2 => s.chmod(n, x[0], x[1], x[2], x[3]),
+            .chmod => s.setMode(s.find(n, at_cwd, x[0], 0), x[1]),
+            .fchmod => s.setMode(s.held(n, x[0]), x[1]),
+            .fchmodat => s.setMode(s.find(n, x[0], x[1], 0), x[2]),
+            .fchmodat2 => s.setMode(s.find(n, x[0], x[1], x[3]), x[2]),
+            .chown => s.setOwner(s.find(n, at_cwd, x[0], 0), x[1], x[2]),
+            .lchown => s.setOwner(s.find(n, at_cwd, x[0], nofollow), x[1], x[2]),
+            .fchown => s.setOwner(s.held(n, x[0]), x[1], x[2]),
+            .fchownat => s.setOwner(s.find(n, x[0], x[1], x[4]), x[2], x[3]),
+            .setxattr => s.attribute(n, s.find(n, at_cwd, x[0], 0), x[1], .{ .at = x[2], .size = x[3], .flags = x[4] }),
+            .lsetxattr => s.attribute(n, s.find(n, at_cwd, x[0], nofollow), x[1], .{ .at = x[2], .size = x[3], .flags = x[4] }),
+            .fsetxattr => s.attribute(n, s.held(n, x[0]), x[1], .{ .at = x[2], .size = x[3], .flags = x[4] }),
+            .removexattr => s.attribute(n, s.find(n, at_cwd, x[0], 0), x[1], null),
+            .lremovexattr => s.attribute(n, s.find(n, at_cwd, x[0], nofollow), x[1], null),
+            .fremovexattr => s.attribute(n, s.held(n, x[0]), x[1], null),
             // Without a path it changes an open file.
-            .utimensat => if (x[1] == 0) .proceed else blk: {
-                const file = switch (s.find(n, x[0], x[1], x[3] & (nofollow | itself))) {
+            .utimensat => blk: {
+                const file = switch (if (x[1] == 0) s.held(n, x[0]) else s.find(n, x[0], x[1], x[3] & (nofollow | itself))) {
                     .file => |f| f,
                     .above => return .{ .refused = .PERM },
                     .refused => |e| return .{ .refused = e },
@@ -175,7 +187,8 @@ pub const Supervisor = struct {
     fn signal(s: Supervisor, to: i32) Answer {
         if (to == 0) return .proceed;
         if (to == -1 or to == std.math.minInt(i32)) return .{ .refused = .PERM };
-        return if (s.tree.contains(if (to < 0) -to else to)) .proceed else .{ .refused = .PERM };
+        const tree = s.tree orelse return .{ .refused = .PERM };
+        return if (tree.contains(if (to < 0) -to else to)) .proceed else .{ .refused = .PERM };
     }
 
     /// A file that is open as a mere place gives nothing but its name and what `stat` says.
@@ -205,16 +218,18 @@ pub const Supervisor = struct {
     /// The file that the guest names. `flags` are those of the `*at` calls.
     fn find(s: Supervisor, n: Notice, dir: u64, path_at: u64, flags: u64) Found {
         var name: [4096]u8 = undefined;
-        const path = readText(n.pid, path_at, &name) orelse return .{ .refused = .FAULT };
+        var other: [4096]u8 = undefined;
+        const path = theirs(n.pid, readText(n.pid, path_at, &name) orelse return .{ .refused = .FAULT }, &other) orelse return .{ .refused = .NAMETOOLONG };
         const at: i32 = @bitCast(@as(u32, @truncate(dir)));
         var buffer: [64]u8 = undefined;
         if (path.len == 0) {
             if (flags & linux.AT.EMPTY_PATH == 0) return .{ .refused = .NOENT };
-            // What it holds open was judged when it opened it.
+            // What it holds open it may look at, wherever that came from. Changing it is another question.
             const from = if (at == linux.AT.FDCWD) print(&buffer, "/proc/{d}/cwd", .{n.pid}) else print(&buffer, "/proc/{d}/fd/{d}", .{ n.pid, at });
             const opened = linux.open(from, .{ .PATH = true, .CLOEXEC = true }, 0);
             if (linux.errno(opened) != .SUCCESS) return .{ .refused = .BADF };
-            return .{ .file = .{ .fd = @intCast(opened) } };
+            const how = s.judge(whereabouts(@intCast(opened), &name));
+            return .{ .file = .{ .fd = @intCast(opened), .access = if (how == .granted) how.granted else .{} } };
         }
         var base: Fd = linux.AT.FDCWD;
         defer if (base >= 0) {
@@ -229,16 +244,29 @@ pub const Supervisor = struct {
         const opened = linux.openat(base, path, .{ .PATH = true, .CLOEXEC = true, .NOFOLLOW = flags & linux.AT.SYMLINK_NOFOLLOW != 0 }, 0);
         // A missing file is one also where nothing is granted. So it is on macOS.
         if (linux.errno(opened) != .SUCCESS) return .{ .refused = linux.errno(opened) };
-        const fd: Fd = @intCast(opened);
+        return s.judged(n, @intCast(opened));
+    }
+
+    /// The file that the guest has open under this number. That it is open says nothing of what may be done with it: it can
+    /// be open for reading only, or have come from outside, as a file that the shell made its input. The path is that by
+    /// which it was opened, as for Landlock, so a second name elsewhere gives no right, and nothing of the guest's moves a
+    /// file across the border of what it may write. What is judged here is also what is changed, whatever the guest does
+    /// with its number meanwhile.
+    fn held(s: Supervisor, n: Notice, number: u64) Found {
+        var buffer: [64]u8 = undefined;
+        const opened = linux.open(print(&buffer, "/proc/{d}/fd/{d}", .{ n.pid, @as(u32, @truncate(number)) }), .{ .PATH = true, .CLOEXEC = true }, 0);
+        if (linux.errno(opened) != .SUCCESS) return .{ .refused = if (linux.errno(opened) == .NOENT) .BADF else .PERM };
+        return s.judged(n, @intCast(opened));
+    }
+
+    fn judged(s: Supervisor, n: Notice, fd: Fd) Found {
         // The number could be another process's by now.
         if (linux.errno(linux.ioctl(s.listener, alive, @intFromPtr(&n.id))) != .SUCCESS) {
             _ = linux.close(fd);
             return .{ .refused = .PERM };
         }
         var target: [4096]u8 = undefined;
-        const length = linux.readlink(print(&buffer, "/proc/self/fd/{d}", .{fd}), &target, target.len);
-        const real: S = if (linux.errno(length) == .SUCCESS and length < target.len) target[0..length] else "";
-        const how = s.judge(real);
+        const how = s.judge(whereabouts(fd, &target));
         if (how == .granted) return .{ .file = .{ .fd = fd, .access = how.granted } };
         _ = linux.close(fd);
         return if (how == .above) .above else .{ .refused = .PERM };
@@ -333,9 +361,9 @@ pub const Supervisor = struct {
         return if (write(n.pid, to, target[0..given])) .{ .value = @intCast(given) } else .{ .refused = .FAULT };
     }
 
-    fn chmod(s: Supervisor, n: Notice, dir: u64, path: u64, mode: u64, flags: u64) Answer {
+    fn setMode(_: Supervisor, found: Found, mode: u64) Answer {
         if (mode & foreign_rights != 0) return .{ .refused = .PERM };
-        switch (s.find(n, dir, path, flags)) {
+        switch (found) {
             .refused => |e| return .{ .refused = e },
             .above => return .{ .refused = .PERM },
             .file => |f| {
@@ -346,19 +374,125 @@ pub const Supervisor = struct {
             },
         }
     }
+
+    /// To nobody else, also where the person could give a file away.
+    fn setOwner(_: Supervisor, found: Found, user_word: u64, group_word: u64) Answer {
+        const user: u32 = @truncate(user_word);
+        const group: u32 = @truncate(group_word);
+        switch (found) {
+            .refused => |e| return .{ .refused = e },
+            .above => return .{ .refused = .PERM },
+            .file => |f| {
+                defer _ = linux.close(f.fd);
+                const as_is = std.math.maxInt(u32);
+                if (!f.access.writable or (user != as_is and user != linux.geteuid()) or (group != as_is and group != linux.getegid())) return .{ .refused = .PERM };
+                return .of(linux.fchownat(f.fd, "", user, group, linux.AT.EMPTY_PATH));
+            },
+        }
+    }
+
+    /// Only the program's own: the others hold who may read a file, and with whose rights a program runs.
+    /// `null` removes it.
+    fn attribute(_: Supervisor, n: Notice, found: Found, name_at: u64, to: ?struct { at: u64, size: u64, flags: u64 }) Answer {
+        switch (found) {
+            .refused => |e| return .{ .refused = e },
+            .above => return .{ .refused = .PERM },
+            .file => |f| {
+                defer _ = linux.close(f.fd);
+                if (!f.access.writable) return .{ .refused = .PERM };
+                var text: [4096]u8 = undefined;
+                const name = readText(n.pid, name_at, &text) orelse return .{ .refused = .FAULT };
+                if (!std.mem.startsWith(u8, name, "user.")) return .{ .refused = .PERM };
+                var buffer: [64]u8 = undefined;
+                const file = @intFromPtr(print(&buffer, "/proc/self/fd/{d}", .{f.fd}).ptr);
+                const given = to orelse return .of(linux.syscall2(.removexattr, file, @intFromPtr(name.ptr)));
+                // The kernel takes no larger one.
+                var value: [1 << 16]u8 = undefined;
+                if (given.size > value.len) return .{ .refused = .@"2BIG" };
+                const bytes = value[0..@intCast(given.size)];
+                if (bytes.len != 0 and !read(n.pid, given.at, bytes)) return .{ .refused = .FAULT };
+                return .of(linux.syscall5(.setxattr, file, @intFromPtr(name.ptr), @intFromPtr(bytes.ptr), bytes.len, given.flags));
+            },
+        }
+    }
+};
+
+/// Answers a program that this process started, beside what this process does itself, until `end`.
+pub const Beside = struct {
+    thread: std.Thread,
+    stop: Fd,
+
+    /// The listener that the program put into the other end of `from` before it began. The grants stay until `end`.
+    pub fn receive(grants: []const rules.Grant, from: Fd) !Beside {
+        const listener = try receiveFile(from);
+        errdefer _ = linux.close(listener);
+        var ends: [2]Fd = undefined;
+        if (linux.errno(linux.pipe2(&ends, .{ .CLOEXEC = true })) != .SUCCESS) return error.SupervisorPipe;
+        errdefer for (ends) |fd| {
+            _ = linux.close(fd);
+        };
+        return .{ .thread = try .spawn(.{}, answerAll, .{ Supervisor{ .grants = grants, .known = &.{}, .listener = listener, .tree = null }, ends[0] }), .stop = ends[1] };
+    }
+
+    pub fn end(b: Beside) void {
+        _ = linux.close(b.stop);
+        b.thread.join();
+    }
+
+    /// Without a listener the kernel refuses what it would ask, so a fault here gives nothing away and holds nobody up.
+    fn answerAll(s: Supervisor, stopped: Fd) void {
+        defer _ = linux.close(stopped);
+        defer _ = linux.close(s.listener);
+        while (true) {
+            var ready = [_]linux.pollfd{ .{ .fd = s.listener, .events = linux.POLL.IN, .revents = 0 }, .{ .fd = stopped, .events = linux.POLL.IN, .revents = 0 } };
+            const n = linux.poll(&ready, ready.len, -1);
+            if (linux.errno(n) == .INTR) continue;
+            if (linux.errno(n) != .SUCCESS or ready[1].revents != 0) return;
+            if (ready[0].revents & linux.POLL.IN == 0) return;
+            _ = s.serve() catch |err| {
+                std.debug.print("blaze: the program can no longer change the mode of a file: {t}\n", .{err});
+                return;
+            };
+        }
+    }
 };
 
 /// Of the kernel, and where its mode is.
 pub const Stat = [if (builtin.cpu.arch == .x86_64) 144 else 128]u8;
 pub const mode_at = if (builtin.cpu.arch == .x86_64) 24 else 16;
 const directory = 0o40755;
-/// Setuid and setgid.
-const foreign_rights = 0o6000;
+const foreign_rights = rules.foreign_rights;
+
+/// The path of a file that this process has open. Empty where it has none that could be granted.
+fn whereabouts(fd: Fd, to: *[4096]u8) S {
+    var buffer: [64]u8 = undefined;
+    const length = linux.readlink(print(&buffer, "/proc/self/fd/{d}", .{fd}), to, to.len);
+    return if (linux.errno(length) == .SUCCESS and length < to.len) to[0..length] else "";
+}
 
 fn isDirectory(fd: Fd) bool {
     var words: Stat align(8) = undefined;
     const got = linux.syscall4(.newfstatat, fdArg(fd), @intFromPtr(""), @intFromPtr(&words), linux.AT.EMPTY_PATH);
     return linux.errno(got) == .SUCCESS and std.mem.readInt(u32, words[mode_at..][0..4], .native) & 0o170000 == 0o40000;
+}
+
+/// In a path of the guest `self` is the guest, and what it names as open is what it has open. libc changes the mode of a
+/// file that it does not want to follow through such a path.
+fn theirs(pid: u32, path: [:0]const u8, to: *[4096]u8) ?[:0]const u8 {
+    for ([_][2]S{ .{ "/proc/self/", "" }, .{ "/proc/thread-self/", "" }, .{ "/dev/fd/", "fd/" } }) |known| {
+        const rest = std.mem.cutPrefix(u8, path, known[0]) orelse continue;
+        return std.fmt.bufPrintSentinel(to, "/proc/{d}/{s}{s}", .{ pid, known[1], rest }, 0) catch null;
+    }
+    return path;
+}
+
+test "rust.host a path of a guest names the guest's own open files" {
+    const t = std.testing;
+    var buffer: [4096]u8 = undefined;
+    for ([_][2][:0]const u8{ .{ "/proc/self/fd/3", "/proc/77/fd/3" }, .{ "/proc/thread-self/fd/4", "/proc/77/fd/4" }, .{ "/dev/fd/5", "/proc/77/fd/5" }, .{ "/proc/selfish", "/proc/selfish" }, .{ "a/proc/self/fd/3", "a/proc/self/fd/3" } }) |row|
+        try t.expectEqualStrings(row[1], theirs(77, row[0], &buffer).?);
+    const long = "/proc/self/" ++ @as([4090:0]u8, @splat('a'));
+    try t.expectEqual(null, theirs(77, long, &buffer));
 }
 
 fn within(path: S, root: S) bool {
@@ -399,6 +533,27 @@ fn readText(pid: u32, from: u64, to: *[4096]u8) ?[:0]const u8 {
         n += part.len;
     }
     return null;
+}
+
+const Files = extern struct { head: linux.cmsghdr, fd: Fd };
+/// Only one system call, for a child after a fork.
+pub fn sendFile(to: Fd, fd: Fd) usize {
+    const byte = [1]u8{0};
+    const part = [1]std.posix.iovec_const{.{ .base = &byte, .len = 1 }};
+    const files: Files = .{ .head = .{ .len = @offsetOf(Files, "fd") + @sizeOf(Fd), .level = linux.SOL.SOCKET, .type = linux.SCM.RIGHTS }, .fd = fd };
+    return linux.sendmsg(to, &.{ .name = null, .namelen = 0, .iov = &part, .iovlen = 1, .control = &files, .controllen = @sizeOf(Files), .flags = 0 }, linux.MSG.NOSIGNAL);
+}
+fn receiveFile(from: Fd) !Fd {
+    var byte: [1]u8 = undefined;
+    var part = [1]std.posix.iovec{.{ .base = &byte, .len = 1 }};
+    var files: Files = undefined;
+    var message: linux.msghdr = .{ .name = null, .namelen = 0, .iov = &part, .iovlen = 1, .control = &files, .controllen = @sizeOf(Files), .flags = 0 };
+    while (true) {
+        const n = linux.recvmsg(from, &message, linux.MSG.CMSG_CLOEXEC);
+        if (linux.errno(n) == .INTR) continue;
+        if (linux.errno(n) != .SUCCESS or n != 1 or message.controllen < @offsetOf(Files, "fd") + @sizeOf(Fd) or files.head.type != linux.SCM.RIGHTS) return error.NoListener;
+        return files.fd;
+    }
 }
 
 /// What a confined child does with its two ends.
