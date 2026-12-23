@@ -1016,15 +1016,20 @@ pub fn Context(comptime Q: type) type {
                 else => false,
             };
         }
+        pub fn unitResult(c: *C, value: T) ?ids.Def {
+            const output = c.ts.get(c.table.shallow(value));
+            if (output != .adt) return null;
+            const ok = c.q.lang(.Ok) orelse return null;
+            if (c.q.parent(ok) != output.adt.def) return null;
+            const args = c.ts.items(output.adt.args);
+            if (args.len != 2 or args[0].sort != .ty or c.table.shallow(args[0].term()) != .unit) return null;
+            return ok;
+        }
         fn implicitOk(c: *C, e: E) !bool {
             const i = @backingInt(e);
             if (c.success_body == null or !@import("../../edition.zig").enabled(.modes, c.b.editionAt(c.b.expr_origins[i]))) return false;
+            const ok = c.unitResult(c.output) orelse return false;
             const output = c.ts.get(c.table.shallow(c.output));
-            if (output != .adt) return false;
-            const ok = c.q.lang(.Ok) orelse return false;
-            if (c.q.parent(ok) != output.adt.def) return false;
-            const args = c.ts.items(output.adt.args);
-            if (args.len != 2 or args[0].sort != .ty or c.table.shallow(args[0].term()) != .unit) return false;
             for ((try c.q.adt(output.adt.def)).variants) |v| {
                 if (v.def != ok) continue;
                 if (v.fields.len != 1 or try fieldType(c, v.fields[0], output.adt.args) != .unit) return false;

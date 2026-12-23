@@ -713,6 +713,7 @@ test "rust.ownership only omitted values of unit Result bodies give Ok" {
         "fn f()->Result<(),i32>{let x=1;}",
         "async fn f()->Result<(),i32>{}",
         "async fn f()->Result<(),i32>{return;}",
+        "fn f()->impl Future<Output=Result<(),i32>>{async {return;}}",
     }) |src| {
         errdefer std.debug.print("{s}\n", .{src});
         try t.expectEqual(null, try check(.blaze2027, src ++ defs));
