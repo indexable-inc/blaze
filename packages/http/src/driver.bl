@@ -214,6 +214,7 @@ pub struct Loop<'a> {
 }
 
 impl Drop for Loop<'_> {
+    #[blaze::consumes]
     fn drop(&mut self) {
         let told = replace_linear(&mut self.told, cap::VecDeque::new());
         let queued = replace_linear(&mut self.queued, cap::VecDeque::new());

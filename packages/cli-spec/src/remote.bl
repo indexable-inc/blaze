@@ -72,6 +72,7 @@ impl PartialEq for RemoteContext<'_> {
 impl Eq for RemoteContext<'_> {}
 
 impl Drop for RemoteContext<'_> {
+    #[blaze::consumes]
     fn drop(&mut self) {
         replace_linear(&mut self.query, String::new()).drop_with(self.alloc);
     }
@@ -121,6 +122,7 @@ impl PartialEq for RemoteEndpoint<'_> {
 impl Eq for RemoteEndpoint<'_> {}
 
 impl Drop for RemoteEndpoint<'_> {
+    #[blaze::consumes]
     fn drop(&mut self) {
         replace_linear(&mut self.url, String::new()).drop_with(self.alloc);
         take_option(&mut self.gh_api_path).drop_with(self.alloc);
@@ -185,6 +187,7 @@ impl PartialEq for RemoteCandidate<'_> {
 impl Eq for RemoteCandidate<'_> {}
 
 impl Drop for RemoteCandidate<'_> {
+    #[blaze::consumes]
     fn drop(&mut self) {
         replace_linear(&mut self.label, String::new()).drop_with(self.alloc);
         replace_linear(&mut self.insert, String::new()).drop_with(self.alloc);

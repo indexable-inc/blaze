@@ -101,6 +101,7 @@ pub struct Run<A: Allocator> {
 }
 
 impl<A: Allocator> Drop for Run<A> {
+    #[blaze::consumes]
     fn drop(&mut self) {
         let storage = Erased::new(&self.alloc);
         replace_linear(&mut self.items, cap::Vec::new()).drop_with(storage.handle());
