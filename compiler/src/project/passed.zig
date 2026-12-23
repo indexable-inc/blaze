@@ -68,6 +68,13 @@ fn write(a: A, io: Io, program: S, r: Record) !void {
     try publication.write(io, Io.Dir.cwd(), try path(a, program), &.{out.written()}, .{ .kind = .data });
 }
 
+pub fn explainProgram(a: A, io: Io, program: S, w: *Io.Writer) !void {
+    const record = try read(a, io, program);
+    if (record.tests.len != 1 or !std.meta.eql(record.program, try stamp(io, program))) return;
+    if (record.tests[0].outside) |why|
+        try w.print("tests that start {s} run every time because {s}\n", .{ std.fs.path.basename(program), why });
+}
+
 /// After a build wrote `program`.
 pub fn note(a: A, io: Io, program: S, tests: []const footprint.Test) !void {
     const old = try read(a, io, program);
@@ -175,6 +182,35 @@ pub fn plan(a: A, io: Io, program: S, args: []const S, env: *const std.process.E
     return p;
 }
 
+// Use the same four-byte buffer and failure result as Darwin's std_detect.
+fn darwinFeature(h: *std.crypto.hash.Blake3, name: [:0]const u8) void {
+    var value: i32 = 0;
+    var len: usize = @sizeOf(i32);
+    const enabled = std.c.sysctlbyname(name, &value, &len, null, 0) == 0 and value != 0;
+    h.update(&.{@intFromBool(enabled)});
+}
+
+fn darwinMachine(h: *std.crypto.hash.Blake3) !void {
+    var hostname: [256]u8 = undefined;
+    if (std.c.gethostname(&hostname, hostname.len) != 0) return error.HostNameUnavailable;
+    h.update(std.mem.sliceTo(&hostname, 0));
+    h.update("\x00");
+    // Darwin _SC_NPROCESSORS_CONF and _SC_NPROCESSORS_ONLN, distinct from
+    // the number of workers the compiler can use.
+    for ([_]c_int{ 57, 58, 72 }) |query| h.update(std.mem.asBytes(&std.c.sysconf(query)));
+    if (builtin.cpu.arch != .aarch64) return;
+    for ([_][:0]const u8{ "hw.optional.floatingpoint", "hw.optional.AdvSIMD", "hw.optional.arm.AdvSIMD", "hw.optional.armv8_crc32" }) |name| darwinFeature(h, name);
+    // All feature probes in std_detect/src/detect/os/darwin/aarch64.rs.
+    const features = "AES BF16 BTI CRC32 CSSC DIT DotProd DPB DPB2 ECV FCMA FHM FlagM FlagM2 FP16 FRINTTS HBC I8MM JSCVT " ++
+        "LRCPC LRCPC2 LSE LSE2 MTE MTE2 PAuth PMULL RDM SB SHA1 SHA256 SHA3 SHA512 SME SME2 SME2p1 SME_B16B16 " ++
+        "SME_F16F16 SME_F64F64 SME_I16I64 SSBS SVE_B16B16 WFxT";
+    var it = std.mem.tokenizeScalar(u8, features, ' ');
+    while (it.next()) |feature| {
+        var buf: [64]u8 = undefined;
+        darwinFeature(h, try std.fmt.bufPrintSentinel(&buf, "hw.optional.arm.FEAT_{s}", .{feature}, 0));
+    }
+}
+
 /// What a test can depend on without naming it: the compiler, the system with its C library, the processor and the settings of Rust's runtime.
 fn outside(a: A, io: Io, env: *const std.process.Environ.Map, program: S) ![16]u8 {
     var h: std.crypto.hash.Blake3 = .init(.{});
@@ -188,6 +224,8 @@ fn outside(a: A, io: Io, env: *const std.process.Environ.Map, program: S) ![16]u
     inline for (.{ "sysname", "release", "version", "machine" }) |name| h.update(std.mem.sliceTo(&@field(u, name), 0));
     const cpu = @import("builtin").cpu;
     h.update(cpu.model.name);
+    h.update(std.mem.asBytes(&std.heap.pageSize()));
+    if (builtin.os.tag == .macos) try darwinMachine(&h);
     h.update(std.mem.asBytes(&@as(u64, std.Thread.getCpuCount() catch 0)));
     var it = env.iterator();
     var sum: [16]u8 = @splat(0);

@@ -871,6 +871,7 @@ pub fn runTestsRows(io: Io, asked: TestOptions, args: []const S, w: *Io.Writer, 
 }
 
 fn runMade(a: A, io: Io, made: Made, asked: TestOptions, args: []const S, w: *Io.Writer) !u8 {
+    if (asked.why) for (made.started) |exe| try passed.explainProgram(a, io, exe, w);
     var status: u8 = 0;
     for (made.programs) |file| {
         var env = try confined.environment(a);
@@ -2023,7 +2024,35 @@ test "rust.check tests run again when a package program or its input changes" {
     try dir.writeFile(t.io, .{ .sub_path = "app/input", .data = "one" });
     const binary_text =
         \\use std::{env, fs, thread, sync::Mutex, time::{SystemTime, UNIX_EPOCH}};
+        \\#[cfg(target_os = "macos")]
+        \\fn contents() -> String {
+        \\    use std::os::fd::AsRawFd;
+        \\    unsafe extern "C" {
+        \\        fn mmap(addr: *mut u8, len: usize, prot: i32, flags: i32, fd: i32, off: i64) -> *mut u8;
+        \\        fn munmap(addr: *mut u8, len: usize) -> i32;
+        \\        fn sysconf(query: i32) -> i64;
+        \\    }
+        \\    let f = fs::File::open("input").unwrap();
+        \\    // Both fixture versions have three bytes. Copy before unmapping.
+        \\    unsafe {
+        \\        assert!(sysconf(29) > 0);
+        \\        let p = mmap(std::ptr::null_mut(), 3, 1, 2, f.as_raw_fd(), 0);
+        \\        assert_ne!(p as isize, -1);
+        \\        let bytes = std::slice::from_raw_parts(p, 3).to_vec();
+        \\        assert_eq!(munmap(p, 3), 0);
+        \\        String::from_utf8(bytes).unwrap()
+        \\    }
+        \\}
+        \\#[cfg(not(target_os = "macos"))]
+        \\fn contents() -> String { fs::read_to_string("input").unwrap() }
         \\fn main() {
+        \\    use std::{io::{self, IsTerminal}, os::fd::{AsFd, FromRawFd, IntoRawFd}};
+        \\    assert!(!io::stderr().is_terminal());
+        \\    let input = fs::File::from(io::stdin().as_fd().try_clone_to_owned().unwrap());
+        \\    assert!(!input.metadata().unwrap().is_file());
+        \\    let output = unsafe { fs::File::from_raw_fd(1) };
+        \\    assert!(!output.metadata().unwrap().is_file());
+        \\    let _ = output.into_raw_fd();
         \\    let vars: Vec<_> = env::vars().collect();
         \\    assert_eq!(vars.len(), 1);
         \\    let temp = std::path::PathBuf::from(env::var("ROOM").unwrap());
@@ -2043,7 +2072,7 @@ test "rust.check tests run again when a package program or its input changes" {
         \\        }
         \\    });
         \\    print!("{}-{}-{:?}-{}-{}-{}", version(), vars[0].0, map.keys().collect::<Vec<_>>(),
-        \\        now.as_nanos(), order.into_inner().unwrap(), fs::read_to_string("input").unwrap());
+        \\        now.as_nanos(), order.into_inner().unwrap(), contents());
         \\}
     ;
     const tests =

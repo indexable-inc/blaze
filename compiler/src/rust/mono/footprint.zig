@@ -141,8 +141,9 @@ const Graph = struct {
     core: ?u32,
     schedules: bool = false,
     child: bool = false,
+    darwin: bool = false,
 
-    const Role = enum { ordinary, closed, looks, instruction, hooks, traces, sets, file_time, inode, descriptor, native_process, pre_exec, other_metadata, native_thread };
+    const Role = enum { ordinary, closed, looks, instruction, hooks, traces, sets, file_time, inode, descriptor, file_fd, native_process, pre_exec, other_metadata, native_thread };
 
     // Only the operations recorded by sys::world. Keep walking e.g. directory
     // handles (openat), locks and new operations until we can replay them too.
@@ -163,7 +164,8 @@ const Graph = struct {
                 "read",     "read_buf",  "read_at", "read_buf_at", "read_vectored", "read_vectored_at", "write", "write_at", "write_vectored", "write_vectored_at", "flush",
                 "truncate",
             }) |s| if (eql(u8, name, s)) return .closed;
-            if (eql(u8, name, "custom_flags") or eql(u8, name, "as_raw_fd")) return .descriptor;
+            if (eql(u8, name, "as_raw_fd")) return .file_fd;
+            if (eql(u8, name, "custom_flags")) return .descriptor;
         } else if (std.mem.startsWith(u8, module, "std::os::fd::")) {
             // File::from(OwnedFd) and raw conversions need not call C.
             if (eql(u8, module, "std::os::fd::owned") and eql(u8, name, "drop")) return .closed;
@@ -208,6 +210,16 @@ const Graph = struct {
                 if (g.child and g.schedules and std.mem.eql(u8, out.written(), "std::io::stdio") and
                     (std.mem.eql(u8, own, "read_to_end") or std.mem.eql(u8, own, "read_to_string"))) break :role .closed;
                 if (g.schedules and scheduled(out.written(), own)) break :role .closed;
+                if (g.child and g.schedules) {
+                    const module = out.written();
+                    const eql = std.mem.eql;
+                    // IsTerminal is sealed. The parent rules out inherited streams.
+                    if (eql(u8, module, "std::io::stdio") and eql(u8, own, "is_terminal")) break :role .closed;
+                    if (eql(u8, module, "std::os::fd::owned")) {
+                        if (eql(u8, own, "try_clone_to_owned") or eql(u8, own, "from")) break :role .closed;
+                        if (eql(u8, own, "as_fd")) break :role .ordinary;
+                    }
+                }
                 // Debug formatting exposes a descriptor number but does no I/O.
                 if (g.schedules and std.mem.eql(u8, out.written(), "std::os::fd::owned") and std.mem.eql(u8, own, "fmt")) break :role .native_process;
                 if ((std.mem.eql(u8, out.written(), "std::thread::thread") and std.mem.eql(u8, own, "os_id")) or
@@ -328,6 +340,126 @@ const Graph = struct {
 
     const lost = "it uses data that the compiler cannot place";
 
+    // The number must not escape to a store, phi, return or second argument.
+    fn onlyUse(f: *const ssa.Function, value: u32, allowed: ?usize) bool {
+        for (f.phi_incomings.items) |p| if (p.value == value) return false;
+        var found = false;
+        for (0..f.insts.len) |i| {
+            const x = f.insts.get(i);
+            switch (x.op.operands()) {
+                .none => {},
+                .lhs => if (x.lhs == value) return false,
+                .pair, .triple => {
+                    if (x.rhs == value or (x.op.operands() == .triple and x.aux == value)) return false;
+                    if (x.lhs == value) {
+                        if (allowed != i or found) return false;
+                        found = true;
+                    }
+                },
+                .arguments, .indirect => {
+                    if (x.op == .call_indirect and x.aux == value) {
+                        if (allowed != i or found) return false;
+                        found = true;
+                    }
+                    for (f.callArgsOf(i)) |arg| if (arg == value) {
+                        if (allowed != i or found) return false;
+                        found = true;
+                    };
+                },
+            }
+        }
+        return found == (allowed != null);
+    }
+
+    fn constant(f: *const ssa.Function, v: u32) ?u64 {
+        const x = f.insts.get(v);
+        return if (x.op == .const_u64) x.constVal() else null;
+    }
+
+    // Darwin passes a C int sign extended to a machine word.
+    fn intSource(f: *const ssa.Function, v: u32) u32 {
+        const right = f.insts.get(v);
+        if (right.op != .asr or constant(f, right.rhs) != 32) return v;
+        const left = f.insts.get(right.lhs);
+        if (left.op != .shl or constant(f, left.rhs) != 32) return v;
+        return left.lhs;
+    }
+
+    fn definition(g: *Graph, id: u32) ?Def {
+        if (id >= g.owners.len) return null;
+        const d = g.owners[id];
+        return if (d == Def.none or d.isMade() or d.crate != g.std_) null else d;
+    }
+
+    fn importName(g: *Graph, f: *const ssa.Function, id: u32) !S {
+        const x = f.insts.get(id);
+        if (x.op != .extern_addr) return "";
+        return bareName(try ssa.Import.parse(g.m.extern_syms.items[x.lhs]));
+    }
+
+    // File::open already recorded all bytes before it returned. Only accept
+    // a direct borrow from File, never a numeric descriptor or user AsRawFd.
+    fn mappedFile(g: *Graph, f: *const ssa.Function, i: usize) !bool {
+        const args = f.physicalArgs(i);
+        if (args.len != 6 or constant(f, intSource(f, args[2])) != 1 or constant(f, intSource(f, args[3])) != 2) return false;
+        const source = intSource(f, args[4]);
+        if (source != args[4]) {
+            const shift = f.insts.get(args[4]).lhs;
+            if (!onlyUse(f, source, shift) or !onlyUse(f, shift, args[4])) return false;
+        }
+        const fd = f.insts.get(source);
+        if (fd.op != .call or !onlyUse(f, args[4], i)) return false;
+        const d = g.definition(fd.aux) orelse return false;
+        if (try g.role(d) != .descriptor or !std.mem.eql(u8, g.q.text(g.q.name(d)), "as_raw_fd")) return false;
+        const borrow = &g.m.functions.items[fd.aux];
+        for (borrow.insts.items(.op), borrow.insts.items(.aux)) |op, callee| {
+            if (op != .call) continue;
+            const inner = g.definition(callee) orelse continue;
+            if (try g.role(inner) == .file_fd) return true;
+        }
+        return false;
+    }
+
+    fn observedImport(g: *Graph, f: *const ssa.Function, symbol: u32) !bool {
+        if (!g.child or !g.darwin) return false;
+        const name = try g.importName(f, symbol);
+        const eql = std.mem.eql;
+        if (eql(u8, name, "gethostname") or eql(u8, name, "munmap")) return true;
+        if (!eql(u8, name, "mmap") and !eql(u8, name, "sysconf")) return false;
+        for (f.insts.items(.op), f.insts.items(.aux), 0..) |op, callee, i| {
+            if (op != .call_indirect or callee != symbol) continue;
+            if (!onlyUse(f, symbol, i)) return false;
+            if (eql(u8, name, "mmap")) return g.mappedFile(f, i);
+            const args = f.physicalArgs(i);
+            // Darwin page size, configured and online CPUs, hostname limit.
+            return args.len == 1 and switch (constant(f, intSource(f, args[0])) orelse return false) {
+                29, 57, 58, 72 => true,
+                else => false,
+            };
+        }
+        return false;
+    }
+
+    fn descriptorCall(g: *Graph, f: *const ssa.Function, i: u32, owner: Def) !bool {
+        const d = g.definition(f.insts.get(i).aux) orelse return false;
+        if (try g.role(d) != .descriptor) return false;
+        const name = g.q.text(g.q.name(d));
+        if (!g.child or !g.schedules) return false;
+        if (std.mem.eql(u8, name, "into_raw_fd")) return onlyUse(f, i, null);
+        if (g.darwin and std.mem.eql(u8, name, "as_raw_fd")) {
+            for (f.insts.items(.op), f.insts.items(.aux), 0..) |op, callee, j| {
+                if (op != .call_indirect or !std.mem.eql(u8, try g.importName(f, callee), "mmap")) continue;
+                if (try g.mappedFile(f, j) and intSource(f, f.physicalArgs(j)[4]) == i) return true;
+            }
+        }
+        if (std.mem.eql(u8, name, "borrow_raw")) return owner != Def.none and !owner.isMade() and owner.crate == g.std_;
+        if (std.mem.eql(u8, name, "from_raw_fd")) {
+            const args = f.physicalArgs(i);
+            return args.len == 1 and (constant(f, args[0]) orelse return false) <= 2;
+        }
+        return false;
+    }
+
     fn function(g: *Graph, i: u32) !Node {
         const f = &g.m.functions.items[i];
         const owner = if (i < g.owners.len) g.owners[i] else Def.none;
@@ -341,7 +473,7 @@ const Graph = struct {
         out.outside = switch (is) {
             .file_time => "it reads a file time",
             .pre_exec => "it runs code between fork and exec",
-            .descriptor => "it uses a raw file descriptor or custom open flags",
+            .descriptor, .file_fd => "it uses a raw file descriptor or custom open flags",
             .native_thread => "it reads a native thread identifier",
             .ordinary, .closed, .looks, .instruction, .hooks, .traces, .sets, .native_process, .inode, .other_metadata => null,
         };
@@ -358,11 +490,15 @@ const Graph = struct {
         bare.insts = try f.insts.clone(g.a);
         defer bare.insts.deinit(g.a);
         const at = bare.insts.slice();
-        for (at.items(.op), at.items(.lhs), at.items(.aux)) |op, *lhs, *aux| {
+        for (at.items(.op), at.items(.lhs), at.items(.aux), 0..) |op, *lhs, *aux, index| {
             const place = lhs.*;
             const to: ?Edge = switch (op) {
                 .call, .fn_ptr => to: {
                     defer aux.* = 0;
+                    if (op == .call and try g.descriptorCall(f, @intCast(index), owner)) {
+                        digest.add(&h, g.q.text(g.q.name(g.owners[aux.*])));
+                        continue;
+                    }
                     // The library calls its instructions by functions that the compiler makes.
                     if (is == .instruction and op == .call) if (g.m.functions.items[aux.*].machine) |machine| if (machine.refs.len == 0) {
                         digest.add(&h, machine.code);
@@ -376,6 +512,10 @@ const Graph = struct {
                         .str_ptr => g.span(false, lhs.*),
                         .global_addr => g.span(true, lhs.*),
                         .extern_addr => ext: {
+                            if (try g.observedImport(f, @intCast(index))) {
+                                digest.add(&h, g.m.extern_syms.items[lhs.*]);
+                                continue;
+                            }
                             // `std` asks for the size of a page and the number of processors, which are in the salt of every key.
                             const own = owner != Def.none and !owner.isMade() and owner.crate == g.std_;
                             if (!own and std.mem.eql(u8, bareName(try ssa.Import.parse(g.m.extern_syms.items[lhs.*])), "sysconf")) out.outside = "it asks for the limits of the system";
@@ -573,7 +713,8 @@ pub fn of(a: A, q: *Worker, root: *const names.Crate, m: *const ssa.Module, owne
     @memset(nodes, null);
     var g: Graph = .{ .a = work, .q = q, .m = m, .owners = owners, .spans = placed, .threads = threads, .tables = tables, .nodes = nodes, .std_ = null, .core = null };
     for (root.options.cfg.values) |v| if (std.mem.eql(u8, v.key, "target_os")) {
-        g.schedules = std.mem.eql(u8, v.value, "macos") or std.mem.eql(u8, v.value, "linux");
+        g.darwin = std.mem.eql(u8, v.value, "macos");
+        g.schedules = g.darwin or std.mem.eql(u8, v.value, "linux");
         break;
     };
     for (root.options.libraries) |l| {
