@@ -957,6 +957,7 @@ const Builder = struct {
     }
     /// `e` names a place that holds a `t`.
     fn readInto(s: *Builder, e: E, t: T, d: P, o: O) !void {
+        if (try s.copyable(t, 0)) try s.promotions.copies(s, e);
         const value: g.Rvalue = .{ .use = try s.read(t, try s.rawPlace(e)) };
         if (t != T.never or adjust.stepsOf(s.t, e).len == 0) return s.assign(d, value, o);
         // It stands for a value of another type, and no such value exists.
