@@ -2,17 +2,17 @@ use blaze_rows::prelude::*;
 
 #[test]
 fn search() -> Result<(), blaze_rows::Error> {
-    walk("src").where(.name.ends_with(".rs")).lines().where(.text.contains("TODO")).take(5).show()?;
-    walk("src").lines().sort(.number).take(1).show()?;
-    walk("src").lines().count().show()?;
-    read("Cargo.toml").show()?;
+    walk("tests/fixtures").where(.name.ends_with(".txt")).lines().where(.text.contains("TODO")).take(5).show()?;
+    walk("tests/fixtures").lines().sort(.number).take(1).show()?;
+    walk("tests/fixtures").lines().count().show()?;
+    read("tests/fixtures/notes.txt").show()?;
     Ok(())
 }
 
 #[test]
 fn preview() -> Result<(), blaze_rows::Error> {
-    edit("Cargo.toml").replace("0.1.0", "0.2.0").show()?;
-    walk("src").where(.name.ends_with(".rs")).edit().replace_all("TODO", "DONE").show()?;
+    edit("tests/fixtures/notes.txt").replace("draft", "revision").show()?;
+    walk("tests/fixtures").where(.name.ends_with(".txt")).edit().replace_all("TODO", "DONE").show()?;
     Ok(())
 }
 
@@ -21,7 +21,7 @@ fn owned_literals_and_empty_exits() {
     fn done(early: bool) -> Result<(), i32> {
         if early {
             return;
-        }
+        };
     }
 
     let names: Vec<String> = ["a", "bb"];
