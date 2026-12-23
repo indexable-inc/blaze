@@ -81,10 +81,6 @@ pub const Definitions = struct {
             };
             try rest.append(e.a, i);
             if (own.lost) known = false;
-            for (e.special.items) |call| if (call[0] == i and !seen[call[1]]) {
-                seen[call[1]] = true;
-                try left.append(e.a, call[1]);
-            };
             for (e.edges.items[e.starts.items[i]..e.starts.items[i + 1]]) |to| {
                 if (seen[to]) continue;
                 seen[to] = true;

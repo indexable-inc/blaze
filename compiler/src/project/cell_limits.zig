@@ -51,19 +51,21 @@ pub fn memoryUsed() !u64 {
     return rss * 1024;
 }
 
-fn arm(ms: u32) !void {
-    // ITIMER_PROF counts both user and kernel CPU time. A zero value disarms it.
+// ITIMER_PROF counts user and kernel time. ITIMER_REAL also catches blocked
+// calls. Both timers belong to the trial process alone.
+const Timer = enum(c_int) { real = 0, prof = 2 };
+fn arm(which: Timer, ms: u32) !void {
     const timer: @import("../fast/os_fast.zig").CellTimer = .{
         .interval = .{ .sec = 0, .usec = 0 },
         .value = .{ .sec = @intCast(ms / 1000), .usec = @intCast(ms % 1000 * 1000) },
     };
-    if (@import("../fast/os_fast.zig").setitimer(2, &timer, null) != 0) return error.CellTimer;
+    if (@import("../fast/os_fast.zig").setitimer(@backingInt(which), &timer, null) != 0) return error.CellTimer;
 }
 
 var budget: u64 = 0;
 var previous_as: linux.rlimit = undefined;
 
-pub fn begin(cpu_ms: u32, memory: u64) !void {
+pub fn begin(cpu_ms: u32, wall_ms: u32, memory: u64) !void {
     if (cpu_ms == 0 or try memoryUsed() > memory) return error.CellLimit;
     budget = memory;
     if (!mac) {
@@ -74,14 +76,18 @@ pub fn begin(cpu_ms: u32, memory: u64) !void {
     }
     var mask = p.sigemptyset();
     p.sigaction(.PROF, &.{ .handler = .{ .handler = null }, .mask = mask, .flags = 0 }, null);
+    p.sigaction(.ALRM, &.{ .handler = .{ .handler = null }, .mask = mask, .flags = 0 }, null);
     p.sigaddset(&mask, .PROF);
+    p.sigaddset(&mask, .ALRM);
     p.sigprocmask(p.SIG.UNBLOCK, &mask, null);
-    try arm(cpu_ms);
+    try arm(.prof, cpu_ms);
+    try arm(.real, wall_ms);
 }
 
 pub fn end() !void {
     try single();
-    try arm(0);
+    try arm(.real, 0);
+    try arm(.prof, 0);
     if (try memoryUsed() > budget) return error.CellLimit;
     if (!mac and linux.errno(linux.prlimit(0, .AS, &previous_as, null)) != .SUCCESS) return error.CellAddressSpace;
 }

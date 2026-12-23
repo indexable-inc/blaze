@@ -51,9 +51,8 @@
 //!
 //! The walk needs every frame of interest to keep a frame record. arm64 macOS always does (the
 //! platform ABI). On Linux rustc omits them by default: the workspace must build with
-//! `-C force-frame-pointers=yes` (`.cargo/config.toml` `[target.aarch64-unknown-linux-gnu]`
-//! and `[target.x86_64-unknown-linux-gnu]` `rustflags`, and blaze's own codegen must keep the
-//! same setting for the programs it builds); without it the walk ends at the first frame and
+//! `-C force-frame-pointers=yes`, and blaze's own codegen must keep that setting for the
+//! programs it builds; without it the walk ends at the first frame and
 //! only leaves are named. A leaf function with no frame record (`non-leaf`) loses its own
 //! caller: the walk starts at the caller's caller.
 //!

@@ -437,7 +437,7 @@ test "rust.builtin ten field expansion" {
     if (fast) std.debug.print("ten fields: {d} ns per token expansion\n", .{(now() - start) / n});
 }
 
-pub const Helpers = struct { receiver: Def = Def.none, result: Def = Def.none, record: Def = Def.none, tuple: Def = Def.none };
+pub const Helpers = struct { method: Def = Def.none, receiver: Def = Def.none, result: Def = Def.none, record: Def = Def.none, tuple: Def = Def.none };
 
 pub fn typePath(h: *const Crate, owner: Def, p: Place, ty: tree.Index) ?Def {
     const t = h.ast(p.buffer);
@@ -454,19 +454,31 @@ fn singlePath(h: *const Crate, owner: Def, p: Place, n: tree.Index) ?Def {
     return if (r.res == .def and r.unresolved == 0) r.res.def else null;
 }
 
-// Only the two slice overloads on the diagnostic formatter accept arbitrary
-// field counts. Reject ambiguity if the language item's interface changes.
 fn formatting(c: *Crate, h: *const Crate, method: Def) !Helpers {
     if (h.builtins.helpers.get(h.options.id)) |x| return x;
     if (c.builtins.helpers.get(h.options.id)) |x| return x;
+    const result = try formatterHelpers(h, method);
+    try c.builtins.helpers.put(c.a, h.options.id, result);
+    return result;
+}
+
+/// Only the two slice overloads on the method's formatter accept arbitrary
+/// field counts. A recipe can name a different formatter in the same crate.
+pub fn formatterHelpers(h: *const Crate, method: Def) !Helpers {
+    if (h.builtins.helpers.get(h.options.id)) |x| if (x.method == method) return x;
     const p = h.column(method, .place);
-    const f = h.ast(p.buffer).as(.item_fn, p.node);
-    var result: Helpers = .{ .result = typePath(h, method, p, f.ret) orelse return error.MissingFormatResult };
-    for (h.diagnosticItems()) |item| if (eq(h.text(item.name), "Formatter")) {
-        result.receiver = item.def;
-        break;
+    const source = h.ast(p.buffer);
+    const f = source.as(.item_fn, p.node);
+    if (f.params.len != 2) return error.MissingFormatter;
+    const param = source.list(f.params)[1];
+    if (source.tag(param) != .param) return error.MissingFormatter;
+    const ref = source.as(.param, param).ty;
+    if (ref == .none or source.tag(ref) != .ty_ref) return error.MissingFormatter;
+    var result: Helpers = .{
+        .method = method,
+        .receiver = typePath(h, method, p, source.as(.ty_ref, ref).ty) orelse return error.MissingFormatter,
+        .result = typePath(h, method, p, f.ret) orelse return error.MissingFormatResult,
     };
-    if (result.receiver == Def.none) return error.MissingFormatter;
     for (h.rows.items(.kind), 0..) |kind, i| {
         if (kind != .impl) continue;
         const owner = try Def.init(h.options.id, @intCast(i));
@@ -498,7 +510,6 @@ fn formatting(c: *Crate, h: *const Crate, method: Def) !Helpers {
         }
     }
     if (result.record == Def.none or result.tuple == Def.none) return error.MissingFormatHelpers;
-    try c.builtins.helpers.put(c.a, h.options.id, result);
     return result;
 }
 

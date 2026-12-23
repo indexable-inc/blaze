@@ -289,6 +289,35 @@ const Lane = struct {
         l.taken = l.q.faults.items.len;
     }
 
+    /// A change to what a caller sees is always a choice. The project retries it.
+    fn endFix(l: *Lane, d: Def, failure: S) ![]const Fix {
+        const q = &l.q;
+        const c = q.db.crates[d.crate];
+        const place = c.column(d, .place);
+        if (c.view(place.buffer).tokens.origin != .file) return &.{};
+        const node = q.node(d);
+        if (node != .item_fn) return &.{};
+        const f = node.item_fn;
+        const errors = @import("items/error_set.zig");
+        var pos = f.body;
+        var text: S = "-> Result<(), _> ";
+        if (f.ret != .none) {
+            const info = errors.argument(q, d) orelse return &.{};
+            const named = q.path(d, info.path) orelse return &.{};
+            if (named.unresolved != 0 or named.res != .def or named.res.def != errors.result(q) orelse return &.{}) return &.{};
+            pos = info.arg;
+            text = try std.fmt.allocPrint(l.keep, "{s} | ", .{failure});
+        }
+        if (pos == .none) return &.{};
+        const spot = try c.find(.{ .buffer = place.buffer, .node = pos }, null) orelse return &.{};
+        if (spot.expanded) return &.{};
+        const edits = try l.keep.alloc(Edit, 1);
+        edits[0] = .{ .file = spot.file, .start = spot.offset, .end = spot.offset, .text = text };
+        const fixes = try l.keep.alloc(Fix, 1);
+        fixes[0] = .{ .name = try std.fmt.allocPrint(l.keep, "return {s} from this function", .{failure}), .kind = .choice, .edits = edits };
+        return fixes;
+    }
+
     fn body(l: *Lane, d: Def) !void {
         const c = l.q.db.crates[d.crate];
         l.q.current = c.options.id;
@@ -304,6 +333,7 @@ const Lane = struct {
                 try l.refused.append(l.keep, .{ .crate = @backingInt(c.options.id), .place = c.column(d, .place), .reason = @tagName(fs[0].code) });
                 for (fs) |f| try l.faults.append(l.keep, .{
                     .cause = .{ .typed = f.code },
+                    .fixes = if (f.code == .end_error) try l.endFix(d, f.left) else &.{},
                     .state = f.code.state(),
                     .codes = try typedCodes(l.keep, f.code),
                     .reason = if (f.code == .literal_panic) l.q.text(f.name) else @tagName(f.code),

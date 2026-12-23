@@ -9,6 +9,55 @@ const effect = @import("../rust/effect.zig");
 const A = std.mem.Allocator;
 const S = []const u8;
 
+/// Ask about the declaration under its own bounds. A conditional impl may
+/// still apply to a particular instantiation when this proof fails.
+pub fn traits(a: A, q: *Worker, d: Def) !?S {
+    const c = q.db.crates[d.crate];
+    if (c.options.edition != .blaze2027) return null;
+    const blocked = c.metadata.items[d.index].no_given;
+    var arena: std.heap.ArenaAllocator = .init(q.query_scratch orelse a);
+    defer arena.deinit();
+    const scratch = arena.allocator();
+    const defs = try c.givenTraits(scratch);
+    if (defs.len == 0 and blocked.len == 0) return null;
+    var local: ty.Types.Local = undefined;
+    try local.init(scratch);
+    const ts: ty.Types = .{ .global = q.types.global, .local = &local };
+    const predicates = try q.predicates(d);
+    const env = try scratch.alloc(ty.Arg, predicates.len);
+    for (env, predicates) |*arg, pred| arg.* = .of(.ty, try types.fold.eraseFree(ts, pred));
+    const bounds = try ts.list(env);
+    const self = ty.Arg.of(.ty, try types.fold.eraseFree(ts, try q.typeOf(d)));
+    var cache: types.solve.Cache = .{};
+    var out: std.Io.Writer.Allocating = .init(a);
+    const w = &out.writer;
+    var sep: S = "";
+    for (defs) |tr| {
+        const given = q.db.crates[tr.crate].metadata.items[tr.index].given.?;
+        const g = try q.generics(tr);
+        const args: []const ty.Arg = if (given == .compare) &.{ self, self } else &.{self};
+        if (g.count() != args.len) return error.InvalidTraitArity;
+        for (g.own) |param| if (param.sort != .ty) return error.InvalidTraitArity;
+        var table: types.infer.Table = .init(scratch, ts, d.owner());
+        table.erased = true;
+        var solver = types.solve.Solver(*Worker).init(q, &table, &cache, bounds);
+        const list = try ts.list(args);
+        const goal = try solver.traitGoal(tr, list);
+        const suffix: S = switch ((try solver.prove(goal)).status) {
+            .yes => if (table.owed.items.len != 0) "?" else if (try solver.selectImpl(tr, list) != null) " (impl)" else " (fields)",
+            .ambiguous, .overflow => "?",
+            .no => continue,
+        };
+        try w.print("{s}{s}{s}", .{ sep, q.text(q.name(tr)), suffix });
+        sep = ", ";
+    }
+    for (blocked) |name| {
+        try w.print("{s}no({s})", .{ sep, c.text(name) });
+        sep = ", ";
+    }
+    return if (sep.len == 0) null else out.written();
+}
+
 pub fn effects(a: A, q: *Worker, d: Def) !S {
     const f = q.node(d).item_fn;
     if (f.body == .none) {
@@ -23,11 +72,29 @@ pub fn effects(a: A, q: *Worker, d: Def) !S {
     try local.init(backing);
     defer local.deinit();
     var cache: types.solve.Cache = .{};
-    const found = try world.signatureOf(backing, q, .{ .global = q.types.global, .local = &local }, &cache, try q.typeOf(d), d, null);
-    return row(a, found);
+    const ts: ty.Types = .{ .global = q.types.global, .local = &local };
+    const found = try world.signatureOf(backing, q, ts, &cache, try q.typeOf(d), d, null);
+    var exits: std.Io.Writer.Allocating = .init(a);
+    const show = @import("../rust/types/show.zig");
+    for (found.exits, 0..) |x, i| {
+        const w = &exits.writer;
+        if (i != 0) try w.writeAll(", ");
+        try w.writeAll(if (x.failure == null) "abandon " else "end ");
+        if (x.name != .empty) try w.print("{s}: ", .{q.text(x.name)});
+        try show.write(w, ts, q, x.value);
+        if (x.failure) |failure| {
+            try w.writeAll(" -> ");
+            try show.write(w, ts, q, failure);
+        }
+    }
+    return withExits(a, found, exits.written());
 }
 
 fn row(a: A, sig: world.Signature) !S {
+    return withExits(a, sig, "");
+}
+
+fn withExits(a: A, sig: world.Signature, exits: S) !S {
     var out: std.Io.Writer.Allocating = .init(a);
     const w = &out.writer;
     try w.writeByte('{');
@@ -36,6 +103,10 @@ fn row(a: A, sig: world.Signature) !S {
         if (sig.bits & effect.bit(e) == 0) continue;
         try w.writeAll(sep);
         try w.writeAll(effect.word(e));
+        sep = ", ";
+    }
+    if (exits.len != 0) {
+        try w.print("{s}{s}", .{ sep, exits });
         sep = ", ";
     }
     if (sig.unknown) try w.print("{s}?", .{sep});
@@ -68,4 +139,5 @@ test "rust.sig prints unique effects and distinguishes an unknown call from an e
     try t.expectEqualStrings("{}", try row(a, .from(.{}, 0)));
     try t.expectEqualStrings("{?}", try row(a, .from(.{ .perhaps = world.all }, 0)));
     try t.expectEqualStrings("{alloc, io}", try row(a, .from(.{ .yes = world.bit(.network) | world.bit(.allocates) | world.bit(.files) }, 0)));
+    try t.expectEqualStrings("{io, end f: File -> Lost, abandon f: File, ?}", try withExits(a, .from(.{ .yes = world.bit(.files), .perhaps = world.bit(.clock) }, 0), "end f: File -> Lost, abandon f: File"));
 }

@@ -17,7 +17,7 @@ outlives its type, code from memory, and sealed modules.
 ```rust
 // game/src/lib.rs: the part that changes
 #[blaze::module]
-pub fn step(world: &mut World, input: Input) / {alloc, panic} { .. }
+pub fn step(world: &mut World, input: Input) { .. }
 
 // the program that stays
 let mut game = Live::<fn(&mut World, Input)>::open("game", "step")?;
@@ -72,6 +72,9 @@ looks at the whole image, where it knows each function. It refuses a C function 
 know, assembly, linked C code, a thread-local and a static that can change. This also counts code that is never called.
 It leaves out `HashMap::new` (random keys of the thread), `catch_unwind`, `println!` and the clock. The program does those
 and passes the result in.
+
+So an entry needs no row. One without `state` is refused even for `for i in 0..8` in a debug build: std's check of the
+range can panic, and the text of that panic is made with a write through a raw pointer. `x.clamp(1, 5)` fails the same way.
 
 ### One runtime
 

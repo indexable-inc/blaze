@@ -85,7 +85,7 @@ fn visit(b: *const g.Body, block: g.BlockInfo, sink: anytype, filter: ?Filter) !
     switch (block.terminator) {
         inline .call, .tail_call => |c| {
             if (globals(b, c.args)) sink.seed(.state);
-            try sink.invoke(b, c.callee);
+            try sink.invoke(b, c);
         },
         .assert => |c| {
             if (global(c.cond)) sink.seed(.state);

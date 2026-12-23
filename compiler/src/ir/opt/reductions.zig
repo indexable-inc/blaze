@@ -120,89 +120,81 @@ fn build(a: Allocator, f: *const ssa.Function, k: Kernel) !ssa.Function {
     const zero = try b.constU64(0);
     const one = try b.constU64(1);
     const lanes: u64 = 16 / k.scale;
-    const step = try b.constU64(lanes);
-    // Round down so index + lanes cannot wrap even at maxInt(u64).
-    const limit = try b.bitAnd(len, try b.constU64(~(lanes - 1)));
     const pair = k.second != none;
     const count = !k.fill and (k.needle != none or pair);
     const needle = if (k.needle == none) none else if (f.insts.items(.op)[k.needle] == .param) params[f.insts.items(.aux)[k.needle]] else try b.constU64(f.constValueAt(k.needle));
     const mask = if (count) try b.constU64(255) else none;
     const splat = if (count and !pair) try b.neon(.splat, needle, none, try b.stackAlloc(16, 16)) else none;
-    const matches = if (count) try b.stackAlloc(16, 16) else none;
+    var matches: [4]Id = undefined;
+    if (count) for (&matches) |*slot| {
+        slot.* = try b.stackAlloc(16, 16);
+    };
     var prev = entry;
     var index = zero;
     var acc = zero;
-    if (!k.fill and !count) {
-        // Each UADDLV widens 16 bytes exactly. Only the wrapping u64 adds
-        // change order. Round down before stepping so all four loads fit.
+    // Four vectors, one vector, then scalar cleanup. Round down before
+    // stepping so even maxInt(u64) cannot wrap past the last full batch.
+    for ([_]usize{ 4, 1, 0 }) |width| {
+        if (width == 4 and k.fill) continue;
+        const wide = width != 0;
+        const step = if (wide) try b.constU64(lanes * width) else one;
+        const limit = if (wide) try b.bitAnd(len, try b.constU64(~(lanes * width - 1))) else len;
         const head = try b.createBlock();
         const body = try b.createBlock();
         const done = try b.createBlock();
         var sums: [4]Id = undefined;
-        const batch = lanes * sums.len;
-        const end = try b.bitAnd(len, try b.constU64(~(batch - 1)));
-        try b.writeVar(0, entry, zero);
-        for (0..sums.len) |j| try b.writeVar(@intCast(j + 1), entry, zero);
-        try b.jump(head);
-        b.switchToBlock(head);
-        index = try b.readVar(0, head);
-        for (&sums, 0..) |*v, j| v.* = try b.readVar(@intCast(j + 1), head);
-        try b.branch(try b.cmp(.cmp_ult, index, end), body, done);
-        b.switchToBlock(body);
-        try b.sealBlock(body);
-        const ptr = try b.gep(base, index, k.scale);
-        for (sums, 0..) |v, j| {
-            const src = if (j == 0) ptr else try b.gep(ptr, try b.constU64(16 * j), 1);
-            const part = try b.neon(.sum, src, none, none);
-            try b.writeVar(@intCast(j + 1), body, try b.add(v, part));
-        }
-        try b.writeVar(0, body, try b.add(index, try b.constU64(batch)));
-        try b.jump(head);
-        try b.sealBlock(head);
-        b.switchToBlock(done);
-        try b.sealBlock(done);
-        acc = try b.add(try b.add(sums[0], sums[1]), try b.add(sums[2], sums[3]));
-        prev = done;
-    }
-    for ([_]bool{ true, false }) |wide| {
-        const head = try b.createBlock();
-        const body = try b.createBlock();
-        const done = try b.createBlock();
+        const accumulators: usize = if (k.fill) 0 else if (count) 1 else @max(width, 1);
+        const active = sums[0..accumulators];
         try b.writeVar(0, prev, index);
-        if (!k.fill) try b.writeVar(1, prev, acc);
+        for (0..accumulators) |j| try b.writeVar(@intCast(j + 1), prev, if (j == 0) acc else zero);
         try b.jump(head);
         b.switchToBlock(head);
         index = try b.readVar(0, head);
-        if (!k.fill) acc = try b.readVar(1, head);
-        try b.branch(try b.cmp(.cmp_ult, index, if (wide) limit else len), body, done);
+        for (active, 0..) |*v, j| v.* = try b.readVar(@intCast(j + 1), head);
+        try b.branch(try b.cmp(.cmp_ult, index, limit), body, done);
         b.switchToBlock(body);
         try b.sealBlock(body);
         const ptr = try b.gep(base, index, k.scale);
-        var item: Id = undefined;
         const peer = if (pair) try b.gep(params[f.insts.items(.aux)[k.second]], index, 1) else none;
         if (k.fill) {
             if (wide) {
                 _ = try b.neon(.splat, needle, none, ptr);
             } else try b.store8(ptr, needle, 0);
-        } else if (wide) {
-            if (count) {
-                _ = try b.neon(.eq, ptr, if (pair) peer else splat, matches);
-                // Each CMEQ lane contributes -1 or 0 modulo 256.
-                const neg = try b.neon(.sum, matches, none, none);
+        }
+        for (active, 0..) |v, j| {
+            var item: Id = undefined;
+            if (!wide) {
+                item = if (k.scale == 1) try b.load8(ptr, 0) else try b.load32(ptr, 0);
+                if (count) item = try b.cmp(.cmp_eq, item, if (pair) try b.load8(peer, 0) else needle);
+            } else if (count) {
+                for (matches[0..width], 0..) |slot, i| {
+                    const offset = try b.constU64(16 * i);
+                    const lhs = if (i == 0) ptr else try b.gep(ptr, offset, 1);
+                    const rhs = if (!pair) splat else if (i == 0) peer else try b.gep(peer, offset, 1);
+                    _ = try b.neon(.eq, lhs, rhs, slot);
+                }
+                // Each match contributes -1 modulo 256. At most 64 matches
+                // fit in one batch, so one horizontal sum recovers all of them.
+                if (width == 4) {
+                    const lo = try b.vector(.vadd_u8x16, matches[0], matches[1], matches[0]);
+                    const hi = try b.vector(.vadd_u8x16, matches[2], matches[3], matches[2]);
+                    _ = try b.vector(.vadd_u8x16, lo, hi, lo);
+                }
+                const neg = try b.neon(.sum, matches[0], none, none);
                 item = try b.bitAnd(try b.sub(zero, neg), mask);
             } else {
-                item = try b.neon(.sum, ptr, none, none);
+                // UADDLV widens exactly. Only wrapping u64 adds change order.
+                const src = if (j == 0) ptr else try b.gep(ptr, try b.constU64(16 * j), 1);
+                item = try b.neon(.sum, src, none, none);
             }
-        } else {
-            item = if (k.scale == 1) try b.load8(ptr, 0) else try b.load32(ptr, 0);
-            if (count) item = try b.cmp(.cmp_eq, item, if (pair) try b.load8(peer, 0) else needle);
+            try b.writeVar(@intCast(j + 1), body, try b.add(v, item));
         }
-        if (!k.fill) try b.writeVar(1, body, try b.add(acc, item));
-        try b.writeVar(0, body, try b.add(index, if (wide) step else one));
+        try b.writeVar(0, body, try b.add(index, step));
         try b.jump(head);
         try b.sealBlock(head);
         b.switchToBlock(done);
         try b.sealBlock(done);
+        if (!k.fill) acc = if (active.len == 4) try b.add(try b.add(sums[0], sums[1]), try b.add(sums[2], sums[3])) else sums[0];
         prev = done;
     }
     // Splat truncates a dynamic integer. A non-byte cannot match any byte.
