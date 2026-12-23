@@ -1,43 +1,16 @@
 //! Lower an exclusive slice traversal to the same counted loop as indexing.
 const std = @import("std");
 const ssa = @import("../../ir/ssa/mod.zig");
-const Builder = @import("../../ir/ssa/builder.zig").SsaBuilder;
+const byte_map = @import("../../ir/ssa/byte_map.zig");
 const F = ssa.Function;
 
 pub fn counted(a: std.mem.Allocator, f: *const F, op: ssa.Op) !F {
-    var b = try Builder.define(a, f.name, f.signature());
+    var b = try byte_map.start(a, f);
     defer b.deinit();
-    b.attrs = f.attrs;
-    const entry = try b.createBlock();
-    const header = try b.createBlock();
-    const body = try b.createBlock();
-    const exit = try b.createBlock();
-    b.switchToBlock(entry);
-    try b.sealBlock(entry);
     const base = try b.param(0);
     const len = try b.param(1);
     const mask = try b.bitAnd(try b.param(2), try b.constU64(255));
-    const zero = try b.constU64(0);
-    const one = try b.constU64(1);
-    try b.writeVar(0, entry, zero);
-    try b.jump(header);
-    b.switchToBlock(header);
-    const i = try b.readVar(0, header);
-    try b.branch(try b.cmp(.cmp_ult, i, len), body, exit);
-    b.switchToBlock(body);
-    try b.sealBlock(body);
-    const p = try b.gep(base, i, 1);
-    const v = try b.binop(op, .u64, try b.load8(p, 0), mask);
-    try b.store8(p, v, 0);
-    try b.writeVar(0, body, try b.add(i, one));
-    try b.jump(header);
-    try b.sealBlock(header);
-    b.switchToBlock(exit);
-    try b.sealBlock(exit);
-    try b.ret(null);
-    var result = try b.finish();
-    result.param_noalias_mask = f.param_noalias_mask;
-    return result;
+    return byte_map.finish(&b, f, base, len, &.{.{ .op = op, .operand = mask }});
 }
 
 const Queue = @import("mod.zig").Queue;
