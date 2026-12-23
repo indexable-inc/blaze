@@ -9,10 +9,12 @@ pub mod plan;
 #[cfg(test)]
 pub mod project;
 pub mod query;
+pub mod storage;
 
 pub use query::{Error, Query, Source};
 
 pub mod prelude {
+    pub use crate::storage::{read, write};
     pub use crate::files::{File, Size, ls, walk};
     pub use crate::{Query, Show};
 }
@@ -144,5 +146,11 @@ mod tests {
         out.clear();
         Vec::from([Some("a"), None]).render(&mut out).unwrap();
         (out == b"[Some(a), None]").then_some(()).unwrap();
+    }
+}
+
+impl<T: Render> Render for Result<T, Error> {
+    fn render(self, out: &mut dyn Write) -> Result<(), Error> {
+        self?.render(out)
     }
 }
