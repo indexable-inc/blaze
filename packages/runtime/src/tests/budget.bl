@@ -134,7 +134,7 @@ fn net_run(plan: &NetPlan, plant: Plant) -> Result<(), String> {
     let io = world(plan.seed, plant);
     let cx = root(&io);
     let at = Addr::Tcp(HostPort::parse(AT).expect("a test's address"));
-    let net = io.need_net().map_err(|e| format!("harness: {e}"))?.limit(plan.limit);
+    let net = crate::net::Net::need(&io).map_err(|e| format!("harness: {e}"))?.limit(plan.limit);
     let (net, limit) = match plan.inner {
         Some(inner) => (net.limit(inner), plan.limit.min(inner)),
         None => (net, plan.limit),
@@ -224,7 +224,7 @@ fn append(cx: &Cx, limited: &Dir<ReadWrite>, name: &str, len: usize) -> Result<O
 fn quota_run(plan: &QuotaPlan, plant: Plant) -> Result<(), String> {
     let io = world(plan.seed, plant);
     let cx = root(&io);
-    let fs = io.need_fs().map_err(|e| format!("harness: {e}"))?;
+    let fs = crate::fs::Fs::need(&io).map_err(|e| format!("harness: {e}"))?;
     let dir = fs.open_dir(&cx, &path("data")).map_err(|e| format!("harness: {e}"))?;
     let limited = dir.quota(plan.quota);
     let mut used: u64 = 0;

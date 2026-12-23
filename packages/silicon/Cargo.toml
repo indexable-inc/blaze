@@ -16,6 +16,7 @@ doctest = false
 [dependencies]
 blaze-atomics.workspace = true
 blaze-error.workspace = true
+blaze-gpu-device.workspace = true
 blaze-int.workspace = true
 blaze-machine.workspace = true
 blaze-own.workspace = true

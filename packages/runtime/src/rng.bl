@@ -1,6 +1,6 @@
 //! Random numbers (packages/runtime/std.md, `Rng`): blaze's one SplitMix64, forked from
 //! the world's generator. Seeded in the simulation; on a real driver by one `Effect::Random`
-//! of the system's secure source at the first ask ([`crate::io::Io::rng`]). Not for keys or
+//! of the system's secure source at the first ask ([`crate::rng::Rng::of`]). Not for keys or
 //! anything an attacker may predict: every output inverts to the generator's state, and every
 //! generator of a world forks from one stream. A hash key is [`crate::io::Io::sip_key`].
 //!
@@ -25,7 +25,7 @@ impl Rng {
     #[blaze::nopanic]
     #[blaze::noalloc]
     #[blaze::nonblocking]
-    pub(crate) fn new(seed: u64) -> Rng {
+    fn new(seed: u64) -> Rng {
         Rng { draws: SplitMix64::new(seed) }
     }
 
@@ -66,3 +66,17 @@ impl core::fmt::Debug for Rng {
         f.write_str("Rng")
     }
 }
+
+impl Rng {
+    /// Acquire the rng capability if this world offers it.
+    pub fn of(io: &crate::io::Io) -> Option<Self> {
+        io.offered_rng().map(Rng::new)
+    }
+
+    /// Require the rng capability, naming the missing offer on failure.
+    pub fn need(io: &crate::io::Io) -> Result<Self, crate::io::Missing> {
+        Self::of(io).ok_or(crate::io::Missing { capability: "rng" })
+    }
+}
+
+impl blaze_reach::Capability for Rng {}

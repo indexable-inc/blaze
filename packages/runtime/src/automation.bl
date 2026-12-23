@@ -5,7 +5,7 @@
 //!
 //! Kept minimal: the type, its narrowing, and one operation (a key pressed in an application).
 //!
-//! **Provider.** The simulation only ([`crate::hosted::SimHost::apps`]): blaze-core has no
+//! **Provider.** The simulation only ([`SimAutomation`]): blaze-core has no
 //! effect for an accessibility or automation interface.
 
 use core::fmt;
@@ -34,7 +34,7 @@ impl fmt::Display for AutomationError {
 
 impl core::error::Error for AutomationError {}
 
-/// Other applications: from [`Io::automation`].
+/// Other applications: from [`crate::automation::Automation::of`].
 #[derive(Clone)]
 pub struct Automation {
     io: Io,
@@ -45,7 +45,7 @@ impl Automation {
     #[blaze::nopanic]
     #[blaze::noalloc]
     #[blaze::nonblocking]
-    pub(crate) fn new(io: Io) -> Automation {
+    fn new(io: Io) -> Automation {
         Automation { io, allowed: Allowed::Any }
     }
 
@@ -62,11 +62,12 @@ impl Automation {
             return Err(refuse(Refused::NotAllowed));
         }
         hosted::call(&self.io, cx, |host| {
-            if !host.apps.contains(app) {
+            let script = host.script::<SimAutomation>();
+            if !script.apps.contains(app) {
                 return Err(Refused::NotFound);
             }
             // clone: the simulated host's record, a refcount.
-            host.pressed.push((app.clone(), key));
+            script.pressed.push((app.clone(), key));
             Ok(())
         })
         .map_err(refuse)
@@ -77,4 +78,25 @@ impl fmt::Debug for Automation {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(f, "Automation({:?})", self.allowed)
     }
+}
+
+impl Automation {
+    /// Acquire the automation capability if this world offers it.
+    pub fn of(io: &Io) -> Option<Self> {
+        io.capability(|it| it.automation, Automation::new)
+    }
+
+    /// Require the automation capability, naming the missing offer on failure.
+    pub fn need(io: &Io) -> Result<Self, crate::io::Missing> {
+        Self::of(io).ok_or(crate::io::Missing { capability: "automation" })
+    }
+}
+
+/// Scripted answers and recorded operations of the simulated automation provider.
+#[derive(Debug, Default)]
+pub struct SimAutomation {
+    /// The applications that can be driven.
+    pub apps: alloc::vec::Vec<AppName>,
+    /// Every key synthesized into an application, in order.
+    pub pressed: alloc::vec::Vec<(AppName, KeyEvent)>,
 }

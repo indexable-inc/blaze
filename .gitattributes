@@ -13,7 +13,7 @@
 *.md merge=blaze
 *.toml merge=blaze
 blaze.lock merge=blaze
-packages/test-utils/bench_data/** binary
+packages/syntax/src/tests/glorious_old_parser binary
 
 # Two branches that each add a row to a test: keep both. The tests run after every merge.
 compiler/src/rust/tests/** merge=union

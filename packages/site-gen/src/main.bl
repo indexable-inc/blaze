@@ -20,7 +20,7 @@ use blaze_runtime::entry::{Error, Status};
 use blaze_runtime::fs::{Content, Dir, EntryKind, FsError, FsKind, ReadWrite, Unsynced, WalkError, WalkLimits};
 use blaze_runtime::mem::Bytes;
 use blaze_runtime::out::{Out, OutError};
-use blaze_runtime::path::{Path, PathError};
+use blaze_path::{Path, PathError};
 
 const STATIC_WALK_LIMITS: WalkLimits = WalkLimits {
     folders: 4096,

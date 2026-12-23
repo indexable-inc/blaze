@@ -18,8 +18,9 @@ use blaze_sim::{Broke, Config, Tape};
 
 use super::{CONTROL_SEEDS, check, control, root, world};
 use blaze_flat::is_flat;
+use blaze_stop::Stopped;
 use crate::{
-    Plant, Stopped,
+    Plant,
     sync::{
         Chan, RecvError, SendError,
         chan::{Offer, OwnedChan, Queue, Slip, Take, owned},
@@ -100,7 +101,7 @@ fn run(plan: &Plan, plant: Plant) -> Result<(), String> {
 fn waits(seed: u64, capacity: NonZeroUsize, plant: Plant) -> Result<(), String> {
     let io = world(seed, plant);
     let cx = root(&io);
-    let clock = io.need_clock().map_err(|e| format!("harness: {e}"))?;
+    let clock = crate::clock::Clock::need(&io).map_err(|e| format!("harness: {e}"))?;
     let chan: Chan<u32, Global> = Chan::planted("test.chan", capacity, Global, plant);
     let brief = cx.until(clock.after(Duration::from_millis(5)));
     match chan.recv(&brief) {

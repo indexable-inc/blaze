@@ -470,7 +470,7 @@ macro_rules! __record_fields {
 /// forbids `unsafe_code` declares records with it.
 ///
 /// ```ignore
-/// blaze_format::record! {
+/// blaze_format_core::record! {
 ///     #[derive(Clone, Copy, Debug)]
 ///     pub struct Node: 1 {
 ///         pub kind: u32,
