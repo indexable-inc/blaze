@@ -527,11 +527,13 @@ test "rust.code a program links what it needs of an archive" {
         const home = try tmp.dir.realPathFileAlloc(t.io, ".", a);
         const file = try std.fs.path.join(a, &.{ home, "program" });
         var hits: usize = 0;
-        const image = try @import("../../codegen/native.zig").compile(a, t.io, home, .aarch64_macos, &out.module, &hits);
-        // `nobody_calls` is gone then, and only then is anything.
-        const starts = image.aarch64_macos.fn_byte_offsets.items;
+        const native = @import("../../codegen/native.zig");
+        const image = try native.compile(a, t.io, home, .aarch64_macos, &out.module, &hits);
+        // `nobody_calls` is gone then, and only then is anything. Where it was says nothing: what comes after it can
+        // be of the archive, which starts at a round address.
+        const view = try native.optimized(a, t.allocator, &out.module, .speed);
         var gone: usize = 0;
-        for (starts[1..], starts[0 .. starts.len - 1]) |next, start_| gone += @intFromBool(next == start_);
+        for (out.module.functions.items, view.functions.items[0..out.module.functions.items.len]) |*all, *left| gone += @intFromBool(left.absent() and !all.absent());
         try t.expectEqual(case[2], gone != 0);
         try image.write(a, t.io, file, out.entry, "program");
         const got = try std.process.run(a, t.io, .{ .argv = &.{file} });
