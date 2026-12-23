@@ -12,6 +12,7 @@ const Def = ids.Def;
 const A = std.mem.Allocator;
 const S = []const u8;
 const Tag = @import("../syntax/tokens.zig").Tag;
+const keyword = @import("../syntax/lex_scan.zig").keyword;
 
 pub const Kind = enum { mod, @"fn", @"struct", @"enum", @"union", trait, impl, @"const", static, type, use, macro, @"extern", call };
 
@@ -134,6 +135,14 @@ fn spelled(a: A, c: *const Crate, d: Def, kind: Kind) extent.Error!S {
                 .l_brace, .kw_where, .eof => if (depth == 0 or v.tokens.tags[end] == .eof) break,
                 else => {},
             };
+            // What a derive writes names its trait by a word of its own, so the trait itself says its name.
+            const words = if (x.trait != .none and t.tag(x.trait) == .path) t.list(t.as(.path, x.trait).segments) else &.{};
+            if (words.len == 1) if (c.path(.{ .buffer = p.buffer, .node = x.trait })) |r| if (r.unresolved == 0 and r.res == .def) {
+                const word = @backingInt(t.token(words[0]));
+                const name = c.home(r.res.def).text(c.home(r.res.def).column(r.res.def, .name));
+                if (name.len != 0 and !std.mem.eql(u8, name, v.word(word)))
+                    break :blk std.fmt.allocPrint(a, "<impl {s}{s}{s}{s}>", .{ if (x.flags.is_negative) "!" else "", name, if (v.tokens.tags[word + 1] == .lt) "" else " ", try text(a, v, word + 1, end) });
+            };
             break :blk std.fmt.allocPrint(a, "<impl {s}>", .{try text(a, v, from, end)});
         },
         .use => blk: {
@@ -169,11 +178,13 @@ pub fn text(a: A, v: tt.View, from: u32, end: u32) A.Error!S {
             .comma, .semi, .plus, .eq, .arrow, .colon, .kw_as, .kw_dyn, .kw_for, .kw_mut, .kw_const => true,
             else => switch (tag) {
                 .plus, .eq, .arrow => true,
+                .kw_for, .kw_as => before != .lt and before != .l_paren,
                 else => wordy(out.items[out.items.len - 1]) and (wordy(word[0]) or word[0] == '\'' or word[0] == '"'),
             },
         };
         if (spaced) try out.append(a, ' ');
-        if (tag == .raw_ident) try out.appendSlice(a, "r#");
+        // Only a word that means something else without it needs it.
+        if (tag == .raw_ident and keyword(word) != .ident) try out.appendSlice(a, "r#");
         try out.appendSlice(a, word);
         before = tag;
     }

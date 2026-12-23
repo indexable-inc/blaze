@@ -289,3 +289,12 @@ test "rust.world an assertion is left out only when constants decide it" {
     }) |x| try std.testing.expectEqualStrings(x[1], try r.facts(a, x[0]));
     try std.testing.expect(std.mem.indexOf(u8, try r.facts(a, "crate::other"), "division by zero") != null);
 }
+
+test "rust.world an impl is named by its trait, whatever word the source has for it" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const r: Records = try .of(a, "mod m { pub trait Clone<X> {} pub trait Plain {} } use m::Clone as __Trait; use m::Plain as __P; struct V; struct r#type; impl __Trait<i32> for r#V {} impl __P for r#type {} fn run() -> i32 { 1 }");
+    _ = try r.item("crate::<impl Clone<i32> for V>");
+    _ = try r.item("crate::<impl Plain for r#type>");
+}
