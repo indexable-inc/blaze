@@ -35147,15 +35147,6 @@ pub enum cef_color_id_t {
     CEF_UiColorsLast = 65535,
 }
 
-macro_rules! framework {
-    ($($decl:tt)*) => { unsafe extern "C" { $($decl)* } };
-}
-
-unsafe extern "C" {
-    pub fn cef_load_library(path: *const ::std::os::raw::c_char) -> ::std::os::raw::c_int;
-    pub fn cef_unload_library() -> ::std::os::raw::c_int;
-}
-
 framework! {
     #[doc = "\n Configures the CEF API version and returns API hashes for the libcef\n library. The returned string is owned by the library and should not be\n freed. The |version| parameter should be CEF_API_VERSION and any changes to\n this value will be ignored after the first call to this method. The |entry|\n parameter describes which hash value will be returned:\n\n 0 - CEF_API_HASH_PLATFORM\n 1 - CEF_API_HASH_UNIVERSAL (deprecated, same as CEF_API_HASH_PLATFORM)\n 2 - CEF_COMMIT_HASH (from cef_version.h)\n 3 - CEF_SANDBOX_COMPAT_HASH (from cef_version.h, Windows only)\n"]
     pub fn cef_api_hash(
