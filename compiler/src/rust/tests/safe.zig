@@ -145,6 +145,8 @@ test "rust.ext_safe a match on a finite enum names every variant" {
 test "rust.ext_safe measured counts use the current length" {
     const identity = "fn slot(xs: [u8], i: 0..xs.len()) -> 0..xs.len() { i } ";
     try each(.blaze2027, &.{
+        .{ "fn f(xs: [u8], i: usize) -> u8 { xs[i] }", "index_may_be_outside" },
+        .{ "fn f(xs: [u8], i: usize) -> u8 / {panic} { xs[i] }", null },
         .{ identity ++ "fn f(xs: [u8], i: usize) -> u8 / {} { if i < xs.len() { xs[slot(xs, i)] } else { 0 } }", null },
         .{ identity ++ "fn f(xs: [u8]) -> usize { slot(xs, 0) }", "index_may_be_outside" },
         .{ "fn f(xs: &[u8], i: 0..xs.len()) -> u8 / {} { xs[i] }", null },

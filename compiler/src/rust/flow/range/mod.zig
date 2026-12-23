@@ -43,12 +43,24 @@ pub fn guard(a: std.mem.Allocator, ts: ty.Types, q: anytype, owner: ids.Def, edi
     const Source = struct {
         q: @TypeOf(q),
         owner: ids.Def,
+        inferred: bool,
+
+        pub fn needsSlot(s: @This(), o: hir.Origin) bool {
+            return s.inferred and written.edition(s.q, s.owner, o) == .blaze2027;
+        }
+
         pub fn at(s: @This(), o: hir.Origin) bool {
             return written.blaze(s.q, s.owner, o);
         }
     };
     const contract = try effects.contract(q, owner, false);
-    const result = try range.prove(a, ts, q, b, Source{ .q = q, .owner = owner }, (contract.allowed | contract.trusted) & row.bit(.panic) != 0);
+    const item = q.node(owner);
+    const source = Source{
+        .q = q,
+        .owner = owner,
+        .inferred = item == .item_fn and item.item_fn.effects.start == item.item_fn.effects.end,
+    };
+    const result = try range.prove(a, ts, q, b, source, (contract.allowed | contract.trusted) & row.bit(.panic) != 0);
     if (@hasDecl(root, "countBounds") and root.count_bounds and result == .body) root.countBounds(subscripts(b), subscripts(&result.body));
     return result;
 }

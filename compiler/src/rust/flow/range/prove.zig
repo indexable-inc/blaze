@@ -1121,7 +1121,7 @@ pub fn prove(gpa: A, ts: ty.Types, q: anytype, b: *const g.Body, strict: anytype
             .bounds => |bound| switch (bound.site) {
                 // Keep an entry check even for callers without a typed signature.
                 .input => continue,
-                .subscript => if (panics) continue else .index_may_be_outside,
+                .subscript => if (panics and !strict.needsSlot(b.blocks[i].origin)) continue else .index_may_be_outside,
                 .obligation => .index_may_be_outside,
             },
             .misaligned, .null_pointer, .invalid_enum, .resumed => continue,
