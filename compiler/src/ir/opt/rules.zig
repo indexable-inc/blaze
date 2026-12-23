@@ -87,6 +87,7 @@ const table = .{
     .{ "(select 0 x y)", "y" },
     .{ "(select A x y)", "x", "A!=0" },
     .{ "(select x y y)", "y" },
+    .{ "(select f 1 0)", "f" },
     .{ "(gep x 0 A)", "x" },
     .{ "(address (gep x A B) C)", "(address x A*B+C)", "A*B+C<2^(W/2)" },
     .{ "(low8 x)", "(bit_and x 0xff)" },
@@ -304,7 +305,7 @@ const Match = struct {
             .leaf => |leaf| return switch (leaf) {
                 .x => bind(&m.x, id),
                 .y => bind(&m.y, id),
-                .f => m.facts.is_bool.get(id) and bind(&m.x, id),
+                .f => id < m.facts.is_bool.bit_len and m.facts.is_bool.get(id) and bind(&m.x, id),
                 else => m.facts.is_const.get(id) and m.know(leaf, .{ .value = m.facts.values[id], .id = id }),
             },
             .node => |node| {
