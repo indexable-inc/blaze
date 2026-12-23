@@ -780,7 +780,7 @@ mod tests {
     use core::hash::{Hash, Hasher};
 
     pure fn parity(value: &i64) -> i64 {
-        *value % 2
+        if *value < 0 { (*value & 1).wrapping_neg() } else { *value & 1 }
     }
 
     struct Original;
@@ -819,8 +819,7 @@ mod tests {
     fn query_hits_skip_calls_and_code_changes_force_recomputation() {
         let scratch = blaze_own::Inline::<4096>::new();
         let erased = blaze_own::Erased::new(&scratch);
-        let handle = erased.handle();
-        with alloc = handle {
+        with alloc = erased.handle() {
             let mut store = ArenaQueryStore::<QueryRecord<i64, i64>>::new();
             let mut reads = ReadRecorder::new();
             let input = -3_i64;
@@ -842,8 +841,8 @@ mod tests {
             assert_eq!(reads.as_slice(), &[old, old, old, new]);
             assert_eq!(store.reads_of(old), Some([].as_slice()));
             assert_eq!(store.get(new), Some(&QueryRecord { input, output: 1 }));
-            reads.drop_with(handle);
-            store.drop_with(handle);
+            reads.drop_with(alloc);
+            store.drop_with(alloc);
         }
     }
 
@@ -880,8 +879,7 @@ mod tests {
     fn query_store_owns_direct_reads_after_caller_clear() {
         let scratch = blaze_own::Inline::<4096>::new();
         let erased = blaze_own::Erased::new(&scratch);
-        let handle = erased.handle();
-        with alloc = handle {
+        with alloc = erased.handle() {
             let mut child_store = ArenaQueryStore::<QueryRecord<i64, i64>>::new();
             let mut store = ArenaQueryStore::<QueryRecord<ParentInput, i64>>::new();
             let mut children = ReadRecorder::new();
@@ -899,10 +897,10 @@ mod tests {
             assert!(children.is_empty());
             assert_eq!(caller.as_slice(), &[parent]);
             assert_eq!(store.reads_of(parent), Some([child_key].as_slice()));
-            child_store.drop_with(handle);
-            caller.drop_with(handle);
-            children.drop_with(handle);
-            store.drop_with(handle);
+            child_store.drop_with(alloc);
+            caller.drop_with(alloc);
+            children.drop_with(alloc);
+            store.drop_with(alloc);
         }
     }
 
@@ -910,8 +908,7 @@ mod tests {
     fn query_store_reuses_read_capacity_and_preserves_entries_on_failure() {
         let scratch = blaze_own::Inline::<4096>::new();
         let erased = blaze_own::Erased::new(&scratch);
-        let handle = erased.handle();
-        with alloc = handle {
+        with alloc = erased.handle() {
             let mut store = ArenaQueryStore::<i64>::new();
             let parent = QueryKey::from_bytes([1; 32]);
             let child = QueryKey::from_bytes([2; 32]);
@@ -934,7 +931,7 @@ mod tests {
                 assert_eq!(store.reads_of(parent), Some([child, changed].as_slice()));
             }
             assert_eq!(scratch.used(), used);
-            store.drop_with(handle);
+            store.drop_with(alloc);
         }
     }
 
@@ -1001,8 +998,7 @@ mod tests {
     fn query_constant_hash_checks_input_before_reusing_output() {
         let scratch = blaze_own::Inline::<4096>::new();
         let erased = blaze_own::Erased::new(&scratch);
-        let handle = erased.handle();
-        with alloc = handle {
+        with alloc = erased.handle() {
             let mut store = ArenaQueryStore::<QueryRecord<Key, i64>>::new();
             let mut reads = ReadRecorder::new();
             assert_eq!(fingerprint(&Key(1)), fingerprint(&Key(2)));
@@ -1014,8 +1010,8 @@ mod tests {
             }
             assert_eq!(reads.recomputations(), 3);
             assert_eq!(reads.as_slice(), &[key; 4]);
-            reads.drop_with(handle);
-            store.drop_with(handle);
+            reads.drop_with(alloc);
+            store.drop_with(alloc);
         }
     }
 
@@ -1036,8 +1032,7 @@ mod tests {
     fn memo_cell_multi_key_caches_and_invalidates() {
         let scratch = blaze_own::Inline::<4096>::new();
         let erased = blaze_own::Erased::new(&scratch);
-        let handle = erased.handle();
-        with alloc = handle {
+        with alloc = erased.handle() {
             let mut cell = MemoCell::new(parity);
             assert!(cell.is_empty());
             assert_eq!(cell.eval(10), Ok(&0));
@@ -1055,7 +1050,7 @@ mod tests {
             assert_eq!(cell.recomputations(), 3);
             cell.clear();
             assert!(cell.is_empty());
-            cell.drop_with(handle);
+            cell.drop_with(alloc);
         }
     }
 
@@ -1063,8 +1058,7 @@ mod tests {
     fn memo_graph_early_cutoff_skips_downstream_recomputation() {
         let scratch = blaze_own::Inline::<4096>::new();
         let erased = blaze_own::Erased::new(&scratch);
-        let handle = erased.handle();
-        with alloc = handle {
+        with alloc = erased.handle() {
             let mut graph = MemoGraph::new();
             assert_eq!(graph.set_input("A", 10), Ok(true));
             assert_eq!(graph.define_derived("B", &["A"], node_parity), Ok(()));
@@ -1082,7 +1076,7 @@ mod tests {
             assert_eq!(graph.recomputations(&"B"), Some(3));
             assert_eq!(graph.recomputations(&"C"), Some(2));
             assert_eq!(graph.changed_at(&"C"), Some(graph.revision()));
-            graph.drop_with(handle);
+            graph.drop_with(alloc);
         }
     }
 
@@ -1090,8 +1084,7 @@ mod tests {
     fn memo_graph_diamond_dag_computes_shared_node_once() {
         let scratch = blaze_own::Inline::<4096>::new();
         let erased = blaze_own::Erased::new(&scratch);
-        let handle = erased.handle();
-        with alloc = handle {
+        with alloc = erased.handle() {
             let mut graph = MemoGraph::new();
             assert_eq!(graph.set_input("input", 3), Ok(true));
             assert_eq!(graph.define_derived("A", &["input"], sum), Ok(()));
@@ -1102,7 +1095,7 @@ mod tests {
             assert_eq!(graph.eval(&"D"), Ok(&301));
             assert_eq!(graph.recomputations(&"A"), Some(1));
             assert_eq!(graph.recomputations(&"D"), Some(1));
-            graph.drop_with(handle);
+            graph.drop_with(alloc);
         }
     }
 
@@ -1110,8 +1103,7 @@ mod tests {
     fn memo_graph_detects_direct_and_indirect_cycles_without_poisoning() {
         let scratch = blaze_own::Inline::<4096>::new();
         let erased = blaze_own::Erased::new(&scratch);
-        let handle = erased.handle();
-        with alloc = handle {
+        with alloc = erased.handle() {
             let mut graph = MemoGraph::new();
             assert_eq!(graph.define_derived("A", &["A"], sum), Ok(()));
             assert_eq!(graph.eval(&"A"), Err(MemoError::Cycle));
@@ -1123,7 +1115,7 @@ mod tests {
             assert_eq!(graph.eval(&"D"), Ok(&0));
             assert_eq!(graph.set_input("C", 7), Ok(true));
             assert_eq!(graph.eval(&"A"), Ok(&7));
-            graph.drop_with(handle);
+            graph.drop_with(alloc);
         }
     }
 
@@ -1131,8 +1123,7 @@ mod tests {
     fn memo_graph_missing_dependency_returns_typed_error_without_poisoning() {
         let scratch = blaze_own::Inline::<4096>::new();
         let erased = blaze_own::Erased::new(&scratch);
-        let handle = erased.handle();
-        with alloc = handle {
+        with alloc = erased.handle() {
             let mut graph = MemoGraph::new();
             assert_eq!(graph.define_derived("A", &["B"], sum), Ok(()));
             assert_eq!(graph.define_derived("B", &["C"], sum), Ok(()));
@@ -1140,7 +1131,7 @@ mod tests {
             assert_eq!(graph.eval(&"A"), Err(MemoError::MissingNode));
             assert_eq!(graph.set_input("C", 5), Ok(true));
             assert_eq!(graph.eval(&"A"), Ok(&5));
-            graph.drop_with(handle);
+            graph.drop_with(alloc);
         }
     }
 
@@ -1148,8 +1139,7 @@ mod tests {
     fn memo_graph_unchanged_input_does_not_bump_revision() {
         let scratch = blaze_own::Inline::<4096>::new();
         let erased = blaze_own::Erased::new(&scratch);
-        let handle = erased.handle();
-        with alloc = handle {
+        with alloc = erased.handle() {
             let mut graph = MemoGraph::new();
             assert!(graph.is_empty());
             assert_eq!(graph.set_input("A", 10_i64), Ok(true));
@@ -1158,7 +1148,7 @@ mod tests {
             assert_eq!(graph.revision(), first);
             assert_eq!(graph.len(), 1);
             assert_eq!(graph.changed_at(&"A"), Some(first));
-            graph.drop_with(handle);
+            graph.drop_with(alloc);
         }
     }
 
@@ -1166,15 +1156,14 @@ mod tests {
     fn memo_graph_revision_overflow_preserves_input() {
         let scratch = blaze_own::Inline::<4096>::new();
         let erased = blaze_own::Erased::new(&scratch);
-        let handle = erased.handle();
-        with alloc = handle {
+        with alloc = erased.handle() {
             let mut graph = MemoGraph::new();
             graph.revision = Revision(u64::MAX - 1);
             assert_eq!(graph.set_input("A", 1_i64), Ok(true));
             assert_eq!(graph.set_input("A", 2), Err(MemoError::RevisionOverflow));
             assert_eq!(graph.revision(), Revision(u64::MAX));
             assert_eq!(graph.eval(&"A"), Ok(&1));
-            graph.drop_with(handle);
+            graph.drop_with(alloc);
         }
     }
 
@@ -1182,8 +1171,7 @@ mod tests {
     fn memo_graph_mid_traversal_oom_clears_active_nodes_and_keeps_completed_children() {
         let scratch = blaze_own::Inline::<8192>::new();
         let erased = blaze_own::Erased::new(&scratch);
-        let handle = erased.handle();
-        with alloc = handle {
+        with alloc = erased.handle() {
             let mut graph = MemoGraph::new();
             assert_eq!(graph.define_derived(0_u8, &[], sum), Ok(()));
             assert_eq!(graph.define_derived(1, &[0; 128], sum), Ok(()));
@@ -1198,10 +1186,10 @@ mod tests {
             assert!(graph.nodes.as_slice().iter().all(|node| node.state == EvalState::Idle));
             assert_eq!(graph.eval(&0), Ok(&0));
 
-            pressure.drop_with(handle);
+            pressure.drop_with(alloc);
             assert_eq!(graph.eval(&2), Ok(&0));
             assert_eq!(graph.recomputations(&0), Some(1));
-            graph.drop_with(handle);
+            graph.drop_with(alloc);
         }
     }
 
@@ -1209,8 +1197,7 @@ mod tests {
     fn memo_graph_allocation_failures_preserve_definition_and_allow_retry() {
         let scratch = blaze_own::Inline::<4096>::new();
         let erased = blaze_own::Erased::new(&scratch);
-        let handle = erased.handle();
-        with alloc = handle {
+        with alloc = erased.handle() {
             let mut graph = MemoGraph::new();
             assert_eq!(graph.set_input("A", 3), Ok(true));
             assert_eq!(graph.define_derived("B", &["A"], scale), Ok(()));
@@ -1227,9 +1214,9 @@ mod tests {
             let mut pressure = blaze_own::cap::Vec::<u8>::new();
             assert_eq!(pressure.try_reserve_exact(scratch.remaining()), Ok(()));
             assert!(matches!(graph.eval(&"B"), Err(MemoError::Alloc(_))));
-            pressure.drop_with(handle);
+            pressure.drop_with(alloc);
             assert_eq!(graph.eval(&"B"), Ok(&400));
-            graph.drop_with(handle);
+            graph.drop_with(alloc);
         }
     }
 
@@ -1237,8 +1224,7 @@ mod tests {
     fn memo_graph_redefinition_checks_even_empty_deps_and_preserves_cutoff() {
         let scratch = blaze_own::Inline::<4096>::new();
         let erased = blaze_own::Erased::new(&scratch);
-        let handle = erased.handle();
-        with alloc = handle {
+        with alloc = erased.handle() {
             let mut graph = MemoGraph::new();
             assert_eq!(graph.set_input("A", 10), Ok(true));
             assert_eq!(graph.define_derived("B", &["A"], node_parity), Ok(()));
@@ -1253,7 +1239,7 @@ mod tests {
             assert_eq!(graph.define_derived("B", &["A"], sum), Ok(()));
             assert_eq!(graph.eval(&"C"), Ok(&1000));
             assert_eq!(graph.recomputations(&"C"), Some(2));
-            graph.drop_with(handle);
+            graph.drop_with(alloc);
         }
     }
 }
