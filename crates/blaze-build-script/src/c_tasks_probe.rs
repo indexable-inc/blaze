@@ -437,7 +437,7 @@ pub fn table_id(bytes: &[u8]) -> ContentId {
 /// What the table says a probe printed.
 #[derive(Debug, PartialEq, Eq)]
 pub enum Answer<'a> {
-    /// Not yet run by clang_answers.rs.
+    /// No result recorded for the pinned clang.
     Pending,
     Known { code: i32, stdout: GuardedString<'a>, stderr: GuardedString<'a> },
 }
@@ -514,7 +514,7 @@ pub struct ProbeRefused<'a> {
 pub enum ProbeWhy {
     /// No row has this probe's key.
     NoRow,
-    /// Its row has not been answered by clang_answers.rs.
+    /// Its row has no recorded answer.
     Pending,
     /// The probe was given standard input, which no row holds.
     Stdin,
