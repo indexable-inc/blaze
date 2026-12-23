@@ -1,0 +1,15 @@
+/// The content of a framed Snappy file: every chunk decoded, its CRC-32C checked.
+namespace snappy_job;
+
+pub fn main() -> u8 {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemStdio } {
+        try {
+            let input: Vec<u8> = std.sys.Fs.read(std.sys.Env.arg(0u64) ?? "")?
+            let output: Vec<u8> = snappy.decompress_frame(input.view_of(), 1_073_741_824u64)?
+            std.sys.Stdio.write_out(output.view_of())?
+            0u8
+        } catch {
+            e => { let _ = e; 1u8 },
+        }
+    }
+}

@@ -1,0 +1,100 @@
+/// One hash over many keys: `ahash` (aHash 0.8.12 without AES, seeds 0) or `fx` (rustc-hash 2.1.3), written for this
+/// comparison because Blood's library has neither. The file starts with how often to go over it, 8 bytes. Then each key is a
+/// byte that says its length, and its bytes.
+namespace keys_job;
+
+const MULTIPLE: u64 = 6_364_136_223_846_793_005;
+const PAD: u64 = 0x4528_21e6_38d0_1377;
+const START: u64 = 0xbe54_66cf_34e9_0c6c;
+const KEY0: u64 = 0xc0ac_29b7_c97c_50dd;
+const KEY1: u64 = 0x3f84_d5b5_b547_0917;
+
+@inline
+@overflow(wrap)
+fn pair(buffer: u64, low: u64, high: u64) -> u64 {
+    ((buffer + PAD) ^ std.hash.wymix(low ^ KEY0, high ^ KEY1)).rotate_left(23u64)
+}
+
+@inline
+@overflow(wrap)
+fn ahash(d: [u8]) -> u64 {
+    let n: u64 = d.len()
+    let b: u64 = (START + n) * MULTIPLE
+    if n > 16u64 {
+        b = pair(b, std.bytes.load_u64_le(d, n - 16u64), std.bytes.load_u64_le(d, n - 8u64))
+        let at: u64 = 0u64
+        while n - at > 16u64 {
+            b = pair(b, std.bytes.load_u64_le(d, at), std.bytes.load_u64_le(d, at + 8u64))
+            at += 16u64
+        }
+    } else if n > 8u64 {
+        b = pair(b, std.bytes.load_u64_le(d, 0u64), std.bytes.load_u64_le(d, n - 8u64))
+    } else if n >= 4u64 {
+        b = pair(b, std.bytes.load_u32_le(d, 0u64).to_u64(), std.bytes.load_u32_le(d, n - 4u64).to_u64())
+    } else if n >= 2u64 {
+        b = pair(b, d[0u64].to_u64() | (d[1u64].to_u64() << 8u64), d[n - 1u64].to_u64())
+    } else {
+        let only: u64 = if n == 0u64 { 0u64 } else { d[0u64].to_u64() }
+        b = pair(b, only, only)
+    }
+    std.hash.wymix(b, PAD).rotate_left(b & 63u64)
+}
+
+@inline
+@overflow(wrap)
+fn fx(d: [u8]) -> u64 {
+    let n: u64 = d.len()
+    let s0: u64 = 0x243f_6a88_85a3_08d3u64
+    let s1: u64 = 0x1319_8a2e_0370_7344u64
+    if n > 16u64 {
+        let at: u64 = 0u64
+        while n - at > 16u64 {
+            let mixed: u64 = std.hash.wymix(s0 ^ std.bytes.load_u64_le(d, at), 0xa409_3822_299f_31d0u64 ^ std.bytes.load_u64_le(d, at + 8u64))
+            s0 = s1
+            s1 = mixed
+            at += 16u64
+        }
+        s0 = s0 ^ std.bytes.load_u64_le(d, n - 16u64)
+        s1 = s1 ^ std.bytes.load_u64_le(d, n - 8u64)
+    } else if n >= 8u64 {
+        s0 = s0 ^ std.bytes.load_u64_le(d, 0u64)
+        s1 = s1 ^ std.bytes.load_u64_le(d, n - 8u64)
+    } else if n >= 4u64 {
+        s0 = s0 ^ std.bytes.load_u32_le(d, 0u64).to_u64()
+        s1 = s1 ^ std.bytes.load_u32_le(d, n - 4u64).to_u64()
+    } else if n > 0u64 {
+        s0 = s0 ^ d[0u64].to_u64()
+        s1 = s1 ^ ((d[n - 1u64].to_u64() << 8u64) | d[n / 2u64].to_u64())
+    }
+    ((std.hash.wymix(s0, s1) ^ n) * 0xf135_7aea_2e62_a9c5u64).rotate_left(26u64)
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemStdio } {
+        try {
+            let kind: str = std.sys.Env.arg(0u64) ?? ""
+            let file: Vec<u8> = std.sys.Fs.read(std.sys.Env.arg(1u64) ?? "")?
+            let input: [u8] = file.view_of()
+            if input.len() < 8u64 || (kind != "ahash" && kind != "fx") { return 1u8 }
+            let first: bool = kind == "ahash"
+            let sum: u64 = 0u64
+            for _ in 0u64..std.bytes.load_u64_le(input, 0u64) {
+                let at: u64 = 8u64
+                while at < input.len() {
+                    let end: u64 = at + 1u64 + input[at].to_u64()
+                    if end > input.len() { return 1u8 }
+                    let key: [u8] = input[at + 1u64..end]
+                    sum = sum.rotate_left(1u64).wrapping_add(if first { ahash(key) } else { fx(key) })
+                    at = end
+                }
+            }
+            let out: std.bytes.Bytes = std.bytes.Bytes.new()
+            out.push_u64(sum)
+            out.push_byte('\n')
+            std.sys.Stdio.write_out(out.view_of())?
+            0u8
+        } catch {
+            e => { let _ = e; 1u8 },
+        }
+    }
+}

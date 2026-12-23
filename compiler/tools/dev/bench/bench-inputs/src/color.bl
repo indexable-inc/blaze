@@ -1,0 +1,26 @@
+//! The colours of a style sheet: 3, 6 and 8 hex digits in both cases, and the names that mean one colour to CSS and X11.
+fn make(scale: u64) -> Vec<u8> {
+    let mut rng = rng::SplitMix64::new(5);
+    let mut out = String::new();
+    let names = [
+        "aliceblue", "Black", "blanchedalmond", "blue", "BlueViolet", "cadetblue", "coral", "cornflowerblue", "crimson", "darkkhaki",
+        "DarkOliveGreen", "deeppink", "firebrick", "gold", "hotpink", "indigo", "ivory", "lavenderblush", "lightgoldenrodyellow", "lime",
+        "MediumSpringGreen", "midnightblue", "navy", "olive", "orange", "papayawhip", "peru", "rebeccapurple", "red", "seashell",
+        "silver", "SteelBlue", "tan", "teal", "tomato", "turquoise", "violet", "white", "whitesmoke", "yellowgreen",
+    ];
+    for _ in 0..scale * 4_000_000 {
+        let bits = rng.next_u64();
+        match rng.below(8) {
+            0 => out.push_str(&format!("#{:03x}\n", bits & 0xfff)),
+            1 | 2 => out.push_str(&format!("#{:08x}\n", bits & 0xffff_ffff)),
+            3 => out.push_str(&format!("#{:06X}\n", bits & 0xff_ffff)),
+            4 | 5 => {
+                out.push_str(rng.pick(&names).unwrap_or(&"red"));
+                out.push('\n');
+            }
+            _ => out.push_str(&format!("#{:06x}\n", bits & 0xff_ffff)),
+        }
+    }
+    if scale == 0 { out.push_str("#000000\n"); }
+    out.into_bytes()
+}
