@@ -49,7 +49,7 @@ exclude = [
     "crates/intern",
     "crates/syntax",
     "crates/syntax-tree",
-    "harness",
+    "tools/harness",
     # The standard library's own workspace (docs/toolchain.md).
     "library",
 ]

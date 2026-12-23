@@ -26,8 +26,8 @@ one level down:
 
     crates/                   blaze's crates, and the front end's (below)
     library/                  the standard library blaze builds, upstream's sources with blaze's changes
-    harness/                  the test harnesses and their fixtures
-    tools/                    what builds, releases and measures blaze: ratchets/, astlog/, and pgo/
+    tools/                    what builds, releases and measures blaze: ratchets/, astlog/, pins/ (the
+                              pinned toolchain), harness/ (the test harnesses and their fixtures) and pgo/
                               (the pinned PGO profiles)
     docs/                     these documents; docs/plan.md and docs/plan/ the plan, bounds, decisions
                               and design specs; docs/future/ plans not started; fed1eb428d:docs/reports/
@@ -244,7 +244,7 @@ settle, follow the profiling steps in the [compiler skill](../.agents/skills/com
 - Build blaze with the stage-0 release installed [above](#rust-analyzer) using
   `blaze build --release -p blaze-cli`.
 - Run `blaze test -p blaze-engine -p parser -p syntax` from the root and include the crates
-  you changed. Compare failures with `harness/known-failures.toml` ([harness.md](harness.md#ci)).
+  you changed. Compare failures with `tools/harness/known-failures.toml` ([harness.md](harness.md#ci)).
 - For anything that changes numbers in [results.md](results.md): the command, the commit
   and the machine, so the entry can be replaced and not just appended to.
 

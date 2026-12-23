@@ -84,8 +84,8 @@ pinned checksum or the release's `SHA256SUMS`.
 
 ## The smoke corpus
 
-`harness/smoke/` holds small programs that must build and run correctly with `blaze run` and
-`blaze test`, each with the output it must print, and the projects (`smoke.json`). They run by hand with `scripts/src/bin/smoke.rs` (`harness/versus/`).
+`tools/harness/smoke/` holds small programs that must build and run correctly with `blaze run` and
+`blaze test`, each with the output it must print, and the projects (`smoke.json`). They run by hand with `scripts/src/bin/smoke.rs` (`tools/harness/versus/`).
 
 - **std** (no dependencies):
   `HashMap` insert and iterate, `thread::spawn` + `join`, `thread_local!`, `Mutex`/`OnceLock`/

@@ -31,7 +31,7 @@
 //! `current` says how blaze is now and is kept true: its links and anchors resolve, the repository
 //! paths it names in backticks exist, and the BLAZE_* settings it names are in the code. The
 //! other way round, a BLAZE_* setting blaze's own code reads (`reads`: a `"BLAZE_X"` literal in a
-//! non-test source file under crates/ or harness/) is named by some doc under docs/. A `plan`
+//! non-test source file under crates/ or tools/harness/) is named by some doc under docs/. A `plan`
 //! is a design not (fully) built, dated: its links and anchors resolve, and every repo path under
 //! `compiler/`, `crates/`, `scripts/`, `tools/`, `library/`, `.agents/` it names in backticks exists
 //! or is listed under `unbuilt` (a listed path exempts the paths below it too). A listed `unbuilt`
@@ -87,7 +87,8 @@ const PHASES: [&str; 3] = ["unstarted", "partial", "unwired"];
 const FRONT_FIELDS: [&str; 8] =
     ["status", "summary", "date", "superseded_by", "unbuilt", "phase", "built", "switches"];
 /// Top-level directories whose paths a doc names in backticks; anything else in backticks is a
-/// command, a type or a relative path, not checked.
+/// command, a type or a relative path, not checked. The folders that moved below another one
+/// (harness, licenses, scripts-release, vendor) stay, so that a doc with an old path is still refused.
 const TREE: [&str; 11] =
     ["crates", "harness", "tools", "docs", "site", "library", "vendor", ".github", "licenses", "scripts", "scripts-release"];
 /// Top-level repo roots checked in a `plan` doc's body and valid in its `unbuilt` list.
@@ -1246,12 +1247,12 @@ fn plan_ratchet_after(docs: &[Doc], listed: &[String]) -> String {
 }
 
 /// Whether `path` is a source file of blaze itself whose settings a person sets: under crates/
-/// or harness/, and not a test, a bench, an example, a build script or a frontend case (a
+/// or tools/harness/, and not a test, a bench, an example, a build script or a frontend case (a
 /// program blaze builds, whose variables are its own).
 fn own_source(path: &str) -> bool {
     const OUT: [&str; 4] = ["/tests/", "/benches/", "/examples/", "/cases/"];
     path.ends_with(".rs")
-        && (path.starts_with("crates/") || path.starts_with("harness/"))
+        && (path.starts_with("crates/") || path.starts_with("tools/harness/"))
         && !OUT.iter().any(|it| path.contains(it))
         && !path.ends_with("_tests.rs")
         && !path.ends_with("/tests.rs")
@@ -1485,11 +1486,11 @@ fn selftest(p: &Patterns) {
     );
     expect(
         own_source("crates/a/src/lib.rs")
-            && own_source("harness/x/src/main.rs")
+            && own_source("tools/harness/x/src/main.rs")
             && !own_source("crates/a/src/lib_tests.rs")
             && !own_source("crates/a/tests/t.rs")
             && !own_source("crates/a/build.rs")
-            && !own_source("harness/frontend/cases/c/main.rs")
+            && !own_source("tools/harness/frontend/cases/c/main.rs")
             && !own_source("scripts/src/bin/docs.rs"),
         "a setting is read by blaze's own non-test sources",
     );

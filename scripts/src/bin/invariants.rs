@@ -705,7 +705,7 @@ fn claims_json(found: &Found) -> String {
 }
 
 fn find(p: &Patterns, root: &Path) -> Found {
-    let listed = checkout::git(root, &["ls-files", "-z", "--", "crates/*.rs", "harness/*.rs"])
+    let listed = checkout::git(root, &["ls-files", "-z", "--", "crates/*.rs", "tools/harness/*.rs"])
         .unwrap_or_else(|e| fail(SCRIPT, &e));
     let mut listed: Vec<&str> = listed.split_terminator('\0').collect();
     listed.sort_unstable();

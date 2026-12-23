@@ -117,7 +117,7 @@ Zig's version for CI. No workflow runs the checks in `tools/gate.txt`; run those
 What is known to be wrong is written down, says why, and does not fail the run. Once it comes
 out right, it fails the run until it is taken off the list:
 
-- `harness/known-failures.toml`: Rust unit tests that are known to fail, by crate and full name,
+- `tools/harness/known-failures.toml`: Rust unit tests that are known to fail, by crate and full name,
   each with a one-line cause (legacy Python runners `failures.py` and `unittests.py` were removed;
   tests run directly with `blaze test`).
 

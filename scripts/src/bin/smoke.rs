@@ -13,7 +13,7 @@
 //!
 //! By default a final JIT run checks integer conversions, pure CTFE and the tuple Soa layout.
 //! Probes need a safely reusable project home and contribute to the verdict only, keeping v2 stable.
-//! Each canonical project is built in a copy of its fixture (harness/versus/<name>: the manifest and
+//! Each canonical project is built in a copy of its fixture (tools/harness/versus/<name>: the manifest and
 //! lock files; the source is written here) under a fresh `BLAZE_HOME`, and each step is one
 //! child process with a clean environment. Only a confirmed stall ends in a process-group
 //! kill and `TIMEOUT`. A step that fails is reported with what makes it debuggable without a
@@ -32,7 +32,7 @@ A run (the quote on standard output and in <work>/quote.txt; what went wrong on 
 
     blaze     the blaze binary under test (the thin `blaze`, its engine beside it), required
     work      a directory the run may create and delete: absent or empty, required
-    projects  which fixtures of harness/versus, of "hello" and "six" (["hello"])
+    projects  which fixtures of tools/harness/versus, of "hello" and "six" (["hello"])
     tree      the checkout the binary was built from, whose tree the quote names (".")
     jit_regress  also run the isolated Blaze 2026.11 JIT fixture (true, 30 s stall threshold)
 
@@ -101,7 +101,7 @@ const HEADER: &str = "blaze-smoke 2";
 /// The fixtures a run may smoke, each a directory of [`FIXTURES`].
 const PROJECTS: [&str; 2] = ["hello", "six"];
 /// Where the fixtures' manifests and lock files are, in the checkout.
-const FIXTURES: &str = "harness/versus";
+const FIXTURES: &str = "tools/harness/versus";
 /// The files of a fixture copied into its project, when the fixture has them.
 const FIXTURE_FILES: [&str; 3] = ["Cargo.toml", "Cargo.lock", "blaze.lock"];
 
