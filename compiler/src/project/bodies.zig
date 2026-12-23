@@ -1065,3 +1065,33 @@ test "rust.portable a compiler with other later stages asks them again, and refu
         }
     }
 }
+
+test "rust.portable losing law evidence leaves the checked body reusable" {
+    const t = std.testing;
+    const Program = @import("../rust/tests/portable.zig").Program;
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const home = try tmp.dir.realPathFileAlloc(t.io, ".", a);
+    for (0..3) |step| {
+        const p = try Program.init(a, null, "#![no_core] #[blaze::law] fn identity(x: i32) -> bool { x != 7 }");
+        var b = try shelf(a, p, home);
+        defer b.close();
+        var q = p.db.worker(a, 0);
+        defer checked.release(&q);
+        try q.buildIndex();
+        const own = p.front.crates.items[p.keys.len - 1];
+        const d = for (own.children(own.table.root)) |child| {
+            if (q.kind(child) == .fn_) break child;
+        } else return error.MissingItem;
+        if (step == 2) p.db.records[d.crate][@backingInt(Part.contracts)] = null;
+        const evidence = (try law(&q, d)) orelse return error.MissingEvidence;
+        try t.expectEqualStrings("identity(7)", evidence.broken);
+        const at = p.db.position(d);
+        try t.expectEqual(step != 0, p.db.memo.clean(.checked, at).?.mapped);
+        try t.expectEqual(step == 1, p.db.memo.clean(.contracts, at).?.mapped);
+        if (step == 0) _ = try b.keep(t.allocator, .{});
+    }
+}
