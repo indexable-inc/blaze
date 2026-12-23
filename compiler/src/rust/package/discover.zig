@@ -60,7 +60,7 @@ const Entries = struct {
             } else if (entry.kind == .file) {
                 if (eq(entry.name, "project.bl")) out.other = true;
                 if (eq(entry.name, "package.bl")) out.facts = true;
-                if (eq(entry.name, "Cargo.toml")) out.other = out.other or try workspace(a, io, dir);
+                if (eq(entry.name, "Cargo.toml")) out.other = out.other or try workspace(a, io, base);
                 inline for (.{ "lib", "main" }) |what| for (extensions, 0..) |ext, i| {
                     if (!std.mem.startsWith(u8, entry.name, what) or !eq(entry.name[what.len..], ext)) continue;
                     // A `.rs` file is taken before a `.bl` file of the same name.
@@ -71,17 +71,21 @@ const Entries = struct {
         std.mem.sortUnstable(S, out.folders.items, {}, less);
         return out;
     }
-
-    fn workspace(a: A, io: Io, dir: Io.Dir) !bool {
-        const bytes = try dir.readFileAlloc(io, "Cargo.toml", a, .limited(16 << 20));
-        var lines = std.mem.tokenizeAny(u8, bytes, "\r\n");
-        while (lines.next()) |line| {
-            const rest = std.mem.cutPrefix(u8, std.mem.trimStart(u8, line, " \t"), "[workspace") orelse continue;
-            if (rest.len != 0 and (rest[0] == ']' or rest[0] == '.')) return true;
-        }
-        return false;
-    }
 };
+
+/// Whether Cargo has a workspace of its own in `base`, which is then another project.
+pub fn workspace(a: A, io: Io, base: S) !bool {
+    const bytes = Io.Dir.cwd().readFileAlloc(io, try path.join(a, &.{ base, "Cargo.toml" }), a, .limited(16 << 20)) catch |err| {
+        if (err == error.FileNotFound) return false;
+        return err;
+    };
+    var lines = std.mem.tokenizeAny(u8, bytes, "\r\n");
+    while (lines.next()) |line| {
+        const rest = std.mem.cutPrefix(u8, std.mem.trimStart(u8, line, " \t"), "[workspace") orelse continue;
+        if (rest.len != 0 and (rest[0] == ']' or rest[0] == '.')) return true;
+    }
+    return false;
+}
 
 /// Folders of a package that hold its own programs and what they read, never another package.
 const own = [_]S{ "src", "tests", "examples", "benches" };
@@ -131,9 +135,9 @@ test "rust.package discover packages, and no fixture, other project or workspace
     defer tmp.cleanup();
     const io = t.io;
     for ([_]S{
-        "app/src/main.bl",               "app/src/lib.rs",           "app/src/lib.bl",              "app/src/part/lib.rs", "app/package.bl",
-        "app/tests/one/src/lib.rs",      "app/examples/two/main.rs", "app/inner/lib.bl",            "vendor/main.bl",      "nested/project.bl",
-        "nested/lib.bl",                 "other/crates/x/src/lib.rs", "tools/src/bin/run.rs",        "src/deep/lib.bl",     "libs/top-b/main.bl",
+        "app/src/main.bl",              "app/src/lib.rs",            "app/src/lib.bl",       "app/src/part/lib.rs", "app/package.bl",
+        "app/tests/one/src/lib.rs",     "app/examples/two/main.rs",  "app/inner/lib.bl",     "vendor/main.bl",      "nested/project.bl",
+        "nested/lib.bl",                "other/crates/x/src/lib.rs", "tools/src/bin/run.rs", "src/deep/lib.bl",     "libs/top-b/main.bl",
         "libs/plain/src/no_package.rs",
     }) |file| {
         try tmp.dir.createDirPath(io, path.dirname(file).?);

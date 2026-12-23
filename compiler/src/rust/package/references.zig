@@ -422,7 +422,8 @@ test "rust.package references leave out what the crate declares and what its con
     defer tmp.cleanup();
     try tmp.dir.createDirPath(t.io, "deep");
     const files = [_][2]S{
-        .{ "lib.rs",
+        .{
+            "lib.rs",
             \\#![cfg_attr(test, allow(dead_code))]
             \\extern crate alias as short;
             \\use {a::{b, c}, d as renamed, ::e::f};

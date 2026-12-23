@@ -40,7 +40,7 @@ const Conversion = struct {
     facts: std.StringArrayHashMapUnmanaged(Facts) = .empty,
     notes: std.ArrayList(S) = .empty,
 
-    const alias = "{s}: {s} is called {s} here. Write `extern crate {s} as {s};` at the root of the crate.";
+    const renamed = "{s}: {s} is called {s} here. Write `extern crate {s} as {s};` at the root of the crate.";
 
     fn crate(c: *Conversion, name: S) !S {
         return @import("units.zig").normalized(c.a, name);
@@ -137,7 +137,7 @@ const Conversion = struct {
         }
         for (d.features) |feature| try use.features.put(c.a, feature, {});
         use.defaults = use.defaults or d.default_features;
-        if (d.renamed and !eq(d.name, d.package)) try c.note(alias, .{ p.dir, d.package, d.name, try c.crate(d.package), try c.crate(d.name) });
+        if (d.renamed and !eq(d.name, d.package)) try c.note(renamed, .{ p.dir, d.package, d.name, try c.crate(d.package), try c.crate(d.name) });
     }
 
     fn package(c: *Conversion, p: m.Package) !void {
@@ -196,7 +196,7 @@ const Conversion = struct {
             for (d.features) |feature| try (if (d.kind == .dev) &facts.tests else &facts.on).put(c.a, feature, {});
             const folder = try c.crate(path.basename(dir));
             const called = try c.crate(d.name);
-            if (d.renamed and !eq(called, folder) and !eq(d.name, d.package)) try c.note(alias, .{ p.dir, d.package, d.name, folder, called });
+            if (d.renamed and !eq(called, folder) and !eq(d.name, d.package)) try c.note(renamed, .{ p.dir, d.package, d.name, folder, called });
         }
     }
 
@@ -358,6 +358,12 @@ const Differences = struct {
         return eq(x.root, y.root) and x.harness == y.harness and x.host == y.host;
     }
 
+    fn about(u: Unit, only: ?S, apart: []const S) bool {
+        if (only) |dir| return eq(u.package.dir, dir);
+        for (apart) |dir| if (eq(u.package.dir, dir)) return false;
+        return true;
+    }
+
     fn missing(d: *Differences, comptime what: S, u: Unit, from: []const S, in: []const S) !void {
         next: for (from) |name| {
             if (eq(name, "default")) continue;
@@ -366,13 +372,15 @@ const Differences = struct {
         }
     }
 
-    fn compare(d: *Differences, old: []const Unit, new: []const Unit) !void {
+    /// Only units of the package in `only`, or all but those of the packages in `apart`.
+    fn compare(d: *Differences, old: []const Unit, new: []const Unit, only: ?S, apart: []const S) !void {
         for ([_][2][]const Unit{ .{ old, new }, .{ new, old } }, 0..) |side, i| for (side[0]) |u| {
+            if (!about(u, only, apart)) continue;
             for (side[1]) |x| {
                 if (same(u, x)) break;
             } else try d.add("{s}: {s}", .{ try d.shown(u), if (i == 0) "only Cargo has it" else "only the project has it" });
         };
-        for (old) |u| for (new) |x| if (same(u, x)) {
+        for (old) |u| if (about(u, only, apart)) for (new) |x| if (same(u, x)) {
             if (u.edition != x.edition) try d.add("{s}: edition {s}, now {s}", .{ try d.shown(u), u.edition.name(), x.edition.name() });
             if (u.target.kind != x.target.kind) try d.add("{s}: {t}, now {t}", .{ try d.shown(u), u.target.kind, x.target.kind });
             try d.missing("no longer has the feature", u, u.features, x.features);
@@ -393,41 +401,115 @@ const Differences = struct {
     }
 };
 
-/// Plans every package of the project from both, with and without its tests. 0 when nothing differs.
+fn planned(a: A, cache: *graph.Cache, dir: S, testing: bool, cargo: bool, w: *std.Io.Writer) !?[]const Unit {
+    cache.cargo = cargo;
+    defer cache.cargo = false;
+    var opts: m.Options = .own;
+    opts.testing = testing;
+    return graph.plan(a, cache, dir, opts) catch |err| {
+        if (err == error.OutOfMemory) return err;
+        try w.print("{s}{s} from {s}: {t} {s} {s}\n", .{ dir, if (testing) " (tests)" else "", if (cargo) "Cargo.toml" else "project.bl", err, cache.clash, cache.last_missing orelse "" });
+        return null;
+    };
+}
+
+/// Plans the whole project from both, with and without its tests. 0 when nothing differs. One package alone can
+/// get fewer features from Cargo, which turns them on for each build anew.
 pub fn compare(a: A, cache: *graph.Cache, root: S, w: *std.Io.Writer) !u8 {
     const members = (try graph.Project.open(a, cache, root)).members;
     var d: Differences = .{ .a = a, .root = root };
     var failed: usize = 0;
-    var compared: usize = 0;
-    for (members) |member| for ([_]bool{ false, true }) |testing| {
-        if (std.Io.Dir.cwd().access(cache.io, try path.join(a, &.{ member.dir, "Cargo.toml" }), .{})) |_| {} else |_| {
-            if (!testing) try w.print("{s}: no Cargo.toml\n", .{member.name});
+    var units: usize = 0;
+    for ([_]bool{ false, true }) |testing| {
+        const old = try planned(a, cache, root, testing, true, w);
+        const new = try planned(a, cache, root, testing, false, w);
+        if (old == null or new == null) {
+            failed += 1;
             continue;
         }
-        d.from = member.short;
-        var opts: m.Options = .own;
-        opts.testing = testing;
-        var plans: [2]?[]const Unit = .{ null, null };
-        for (&plans, [_]bool{ true, false }) |*plan, cargo| {
-            cache.cargo = cargo;
-            defer cache.cargo = false;
-            plan.* = graph.plan(a, cache, member.dir, opts) catch |err| blk: {
-                if (err == error.OutOfMemory) return err;
-                failed += 1;
-                try w.print("{s}{s} from {s}: {t} {s} {s}\n", .{ member.name, if (testing) " (tests)" else "", if (cargo) "Cargo.toml" else "project.bl", err, cache.clash, cache.last_missing orelse "" });
-                break :blk null;
-            };
+        // What the workspace leaves out is planned alone.
+        var apart: std.ArrayList(S) = .empty;
+        next: for (members) |member| {
+            for (old.?) |u| if (eq(u.package.dir, member.dir)) continue :next;
+            try apart.append(a, member.dir);
         }
-        if (plans[0] != null and plans[1] != null) {
-            compared += 1;
-            try d.compare(plans[0].?, plans[1].?);
-        }
-    };
+        d.from = if (testing) "with tests" else "without tests";
+        units += old.?.len;
+        try d.compare(old.?, new.?, null, apart.items);
+        for (apart.items) |dir| if (try planned(a, cache, dir, testing, true, w)) |alone| {
+            try d.compare(alone, new.?, dir, &.{});
+        } else {
+            failed += 1;
+        };
+    }
     const lines = try sorted(a, d.all.keys());
     for (lines) |line| {
         const x = d.all.get(line).?;
-        try w.print("{s} [{d}, first {s}]\n", .{ line, x.count, x.first });
+        try w.print("{s}{s}\n", .{ line, if (x.count == 2) "" else try std.fmt.allocPrint(a, " ({s})", .{x.first}) });
     }
-    try w.print("{d} packages, {d} plans compared, {d} failed, {d} differences\n", .{ members.len, compared, failed, lines.len });
+    try w.print("{d} packages, {d} crates compared, {d} plans failed, {d} differences\n", .{ members.len, units, failed, lines.len });
     return @intFromBool(lines.len + failed != 0);
+}
+
+test "rust.package a converted workspace plans what its Cargo manifests plan" {
+    const t = std.testing;
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const io = t.io;
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    for ([_][2]S{
+        .{ "Cargo.toml", "[workspace]\nmembers = ['packages/*']\n[workspace.dependencies]\nours-json = { path = 'packages/json', features = ['fast'] }\nours-check = { path = 'packages/check' }\n" },
+        .{ "packages/json/Cargo.toml", "[package]\nname = 'ours-json'\nversion = '1.0.0'\nedition = '2021'\n[features]\ndefault = ['base']\nbase = []\nfast = ['dep:ours-check', 'ours-check/deep']\ntesting = []\n[dependencies]\nours-check = { workspace = true, optional = true }\n[dev-dependencies]\nours-app = { path = '../app' }\n" },
+        .{ "packages/json/src/lib.rs", "#[cfg(feature = \"fast\")] pub use ours_check::Check; #[cfg(test)] use ours_app::x;" },
+        .{ "packages/check/Cargo.toml", "[package]\nname = 'ours-check'\nversion = '1.0.0'\nedition = '2024'\n[features]\ndeep = []\n[lib]\nproc-macro = true\n" },
+        .{ "packages/check/src/lib.rs", "#[proc_macro_derive(Check)] pub fn check(x: proc_macro::TokenStream) -> proc_macro::TokenStream { x }" },
+        .{ "packages/app/Cargo.toml", "[package]\nname = 'ours-app'\nversion = '1.0.0'\nedition = '2024'\n[dependencies]\nours-json.workspace = true\n[dev-dependencies]\nours-json = { path = '../json', features = ['testing'] }\n[[bin]]\nname = 'ours-app'\npath = 'src/bin/ours-app.rs'\n" },
+        .{ "packages/app/src/lib.rs", "pub use ours_json::Check as x;" },
+        .{ "packages/app/src/bin/ours-app.rs", "fn main() { ours_app::run(); }" },
+        .{ "packages/app/tests/run.rs", "use ours_json::Check;" },
+    }) |x| {
+        try tmp.dir.createDirPath(io, path.dirname(x[0]) orelse ".");
+        try tmp.dir.writeFile(io, .{ .sub_path = x[0], .data = x[1] });
+    }
+    const root = try tmp.dir.realPathFileAlloc(io, ".", a);
+    var out: std.Io.Writer.Allocating = .init(a);
+    try convert(a, io, root, &.{}, &out.writer);
+    // Nothing for the user to do by hand.
+    try t.expectEqual(1, std.mem.count(u8, out.written(), "\n"));
+    try t.expectEqualStrings(
+        \\Project {
+        \\    name: "ours",
+        \\    packages: {
+        \\        json: { features: ["fast"] },
+        \\    },
+        \\    ..
+        \\}
+        \\
+    , try tmp.dir.readFileAlloc(io, "project.bl", a, .limited(4096)));
+    try t.expectEqualStrings(
+        \\Package {
+        \\    edition: "2021",
+        \\    features: {
+        \\        base: [],
+        \\        fast: ["check/deep"],
+        \\        testing: [],
+        \\    },
+        \\    default: ["base"],
+        \\    test: ["testing"],
+        \\    ..
+        \\}
+        \\
+    , try tmp.dir.readFileAlloc(io, "packages/json/package.bl", a, .limited(4096)));
+    try t.expectError(error.PathAlreadyExists, convert(a, io, root, &.{}, &out.writer));
+    var cache: graph.Cache = .{ .a = a, .io = io, .until = null, .src_dir = "", .index_dir = root };
+    out.clearRetainingCapacity();
+    try t.expectEqual(0, try compare(a, &cache, root, &out.writer));
+    try t.expectEqualStrings("3 packages, 13 crates compared, 0 plans failed, 0 differences\n", out.written());
+    // Without what the code says, they differ.
+    try tmp.dir.writeFile(io, .{ .sub_path = "packages/app/src/lib.rs", .data = "" });
+    out.clearRetainingCapacity();
+    try t.expectEqual(1, try compare(a, &cache, root, &out.writer));
+    try t.expect(std.mem.find(u8, out.written(), "packages/app/src/lib.rs: does not name ours_json\n") != null);
 }

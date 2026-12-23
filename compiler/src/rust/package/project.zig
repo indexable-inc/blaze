@@ -74,7 +74,8 @@ pub fn locate(a: A, c: *graph.Cache, dir: S) !?Location {
     var here: S = abs;
     while (true) {
         if (try exists(c.io, try path.join(a, &.{ here, "project.bl" }))) return .{ .root = here, .dir = abs };
-        if (eq(path.basename(here), "vendor") or try exists(c.io, try path.join(a, &.{ here, "Cargo.toml" }))) return null;
+        // As in `discover.members`: what the project does not have is not of it.
+        if (eq(path.basename(here), "vendor") or try discover.workspace(a, c.io, here)) return null;
         here = path.dirname(here) orelse return null;
     }
 }
