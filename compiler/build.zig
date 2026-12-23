@@ -252,6 +252,7 @@ fn devTool(b: *std.Build, target: std.Build.ResolvedTarget, users: []const *std.
     const root = b.path("tools/dev/main.zig");
     const host = b.createModule(.{ .root_source_file = root, .target = b.graph.host, .optimize = .safe, .link_libc = true });
     host.addImport("rust_lexer", b.createModule(.{ .root_source_file = b.path("src/dev_lexer.zig"), .target = b.graph.host }));
+    host.addImport("sample_report", b.createModule(.{ .root_source_file = b.path("src/project/sample_report.zig"), .target = b.graph.host }));
     const exe = b.addExecutable(.{ .name = "dev", .root_module = host });
     const put = b.addUpdateSourceFiles();
     const windows = b.graph.host.result.os.tag == .windows;
@@ -263,6 +264,7 @@ fn devTool(b: *std.Build, target: std.Build.ResolvedTarget, users: []const *std.
     const tests = b.addRunArtifact(b.addTest(.{ .name = "dev", .root_module = host }));
     const there = b.createModule(.{ .root_source_file = root, .target = target, .link_libc = true });
     there.addImport("rust_lexer", b.createModule(.{ .root_source_file = b.path("src/dev_lexer.zig"), .target = target }));
+    there.addImport("sample_report", b.createModule(.{ .root_source_file = b.path("src/project/sample_report.zig"), .target = target }));
     tests.step.dependOn(&b.addExecutable(.{ .name = "dev", .root_module = there }).step);
     const rules = b.addRunArtifact(exe);
     rules.addPrefixedDirectoryArg("--root=", b.path(".."));
@@ -347,7 +349,16 @@ fn confining(b: *std.Build, step: *std.Build.Step, sources: std.Build.Module.Imp
 
 fn releaseTool(b: *std.Build, target: std.Build.ResolvedTarget) *std.Build.Module {
     return b.createModule(.{ .root_source_file = b.path("tools/release/main.zig"), .target = target, .optimize = .safe, .imports = &.{
-        .{ .name = "pins", .module = b.createModule(.{ .root_source_file = b.path("src/store/pins.zig"), .target = target }) },
+        .{ .name = "pins", .module = b.createModule(.{ .root_source_file = releasePins(b), .target = target }) },
         .{ .name = "library.patch", .module = b.createModule(.{ .root_source_file = b.path("library.patch") }) },
     } });
+}
+
+// A merge can leave the two generated hashes in conflict before release can run.
+fn releasePins(b: *std.Build) std.Build.LazyPath {
+    const name = "src/store/pins.zig";
+    b.dependOnFileContents(b.path(name));
+    const text = std.Io.Dir.cwd().readFileAlloc(b.graph.io, name, b.allocator, .unlimited) catch return b.path(name);
+    if (std.mem.find(u8, text, "<<<<<<<") == null) return b.path(name);
+    return b.addSystemCommand(&.{ "git", "show", "HEAD:compiler/src/store/pins.zig" }).captureStdOut(.{ .basename = "pins.zig" });
 }

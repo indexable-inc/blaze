@@ -5,16 +5,16 @@
 //! drains a battery with nothing to show for it, so leaving the guard is a compile error and
 //! it ends with [`Awake::end`]. A panic that unwinds past one lets the hold go in its `Drop`.
 //!
-//! **Provider.** The simulation only ([`crate::hosted::SimHost::battery`], `awake`):
+//! **Provider.** The simulation only ([`SimPower`]):
 //! blaze-core has no effect for a power assertion or the battery.
 
 use core::fmt;
 
+use blaze_stop::Unfinished;
 use crate::{
     cx::Cx,
     hosted::{self, Refused},
     io::Io,
-    unfinished::Unfinished,
 };
 
 /// The battery's state.
@@ -42,13 +42,13 @@ pub struct PowerError {
 
 impl fmt::Display for PowerError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "bstd::power {:?} of the machine: {}", self.op, self.kind)
+        write!(f, "blaze_runtime::power {:?} of the machine: {}", self.op, self.kind)
     }
 }
 
 impl core::error::Error for PowerError {}
 
-/// The machine's power: from [`Io::power`].
+/// The machine's power: from [`crate::power::Power::of`].
 #[derive(Clone)]
 pub struct Power {
     io: Io,
@@ -58,19 +58,20 @@ impl Power {
     #[blaze::nopanic]
     #[blaze::noalloc]
     #[blaze::nonblocking]
-    pub(crate) fn new(io: Io) -> Power {
+    fn new(io: Io) -> Power {
         Power { io }
     }
 
     pub fn battery(&self, cx: &Cx) -> Result<Battery, PowerError> {
-        hosted::call(&self.io, cx, |host| Ok(host.battery)).map_err(|kind| PowerError { op: PowerOp::Battery, kind })
+        hosted::call(&self.io, cx, |host| Ok(host.script::<SimPower>().battery)).map_err(|kind| PowerError { op: PowerOp::Battery, kind })
     }
 
     /// The machine kept awake until the guard is ended.
     #[track_caller]
     pub fn keep_awake(&self, cx: &Cx) -> Result<Awake, PowerError> {
         let held = hosted::call(&self.io, cx, |host| {
-            host.awake = host.awake.checked_add(1).ok_or(Refused::Host("too many active wake holds"))?;
+            let script = host.script::<SimPower>();
+            script.awake = script.awake.checked_add(1).ok_or(Refused::Host("too many active wake holds"))?;
             Ok(())
         });
         match held {
@@ -107,7 +108,10 @@ struct Hold {
 impl Hold {
     fn release(&mut self) -> Option<()> {
         self.on = false;
-        self.io.script(|host| host.awake = host.awake.saturating_sub(1))
+        self.io.script(|host| {
+            let script = host.script::<SimPower>();
+            script.awake = script.awake.saturating_sub(1);
+        })
     }
 }
 
@@ -124,7 +128,7 @@ impl Awake {
     #[blaze::consumes]
     pub fn end(mut self, cx: &Cx) -> Result<(), PowerError> {
         self.unfinished.finished();
-        cx.event("bstd::power: hold on sleep ended");
+        cx.event("runtime::power: hold on sleep ended");
         match self.hold.release() {
             Some(()) => Ok(()),
             None => Err(PowerError { op: PowerOp::EndAwake, kind: Refused::NoProvider }),
@@ -135,5 +139,31 @@ impl Awake {
 impl fmt::Debug for Awake {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str("Awake")
+    }
+}
+
+impl Power {
+    /// Acquire the power capability if this world offers it.
+    pub fn of(io: &Io) -> Option<Self> {
+        io.capability(|it| it.power, Power::new)
+    }
+
+    /// Require the power capability, naming the missing offer on failure.
+    pub fn need(io: &Io) -> Result<Self, crate::io::Missing> {
+        Self::of(io).ok_or(crate::io::Missing { capability: "power" })
+    }
+}
+
+/// Scripted answers and recorded operations of the simulated power provider.
+#[derive(Debug)]
+pub struct SimPower {
+    pub battery: Battery,
+    /// How many holds keep the machine awake now.
+    pub awake: u32,
+}
+
+impl Default for SimPower {
+    fn default() -> Self {
+        Self { battery: Battery { percent: 100, charging: true }, awake: 0 }
     }
 }

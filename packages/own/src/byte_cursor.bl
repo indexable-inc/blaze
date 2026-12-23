@@ -2,8 +2,8 @@
 //! ([`RevBitCursor`], [`RevBitSlack8`]), slice writer ([`SliceWriter`]), and SWAR
 //! [`common_prefix_len`].
 //!
-//! Designed for high-throughput compression/decompression (`bstd::zstd`, `bstd::lz4`,
-//! `bstd::snappy`) and serializers using safe slice operations (`get`, `split_at_mut`, `from_le_bytes`,
+//! Designed for high-throughput compression/decompression (`blaze_zstd`, `blaze_lz4`,
+//! `blaze_snappy`) and serializers using safe slice operations (`get`, `split_at_mut`, `from_le_bytes`,
 //! `copy_from_slice`) with zero `unsafe` blocks.
 
 #![forbid(unsafe_code)]
@@ -1375,7 +1375,7 @@ impl<'a> ScratchBuf<'a> {
 
 /// Fast 8-byte SWAR common-prefix length between `input[a..]` and `input[b..limit_end]`.
 ///
-/// Used by LZ77 compressors (`bstd::zstd`, `bstd::lz4`, `bstd::snappy`) to measure match length
+/// Used by LZ77 compressors (`blaze_zstd`, `blaze_lz4`, `blaze_snappy`) to measure match length
 /// in 64-bit chunks using checked little-endian reads.
 #[inline(always)]
 #[must_use]

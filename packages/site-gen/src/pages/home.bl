@@ -555,7 +555,7 @@ fn write_manual_sections<'a>(out: &mut RenderBuffer<'a>, served: Served) {
             "Standard Rust keeps working. When you want stricter checks or a bigger library, add them where you need them.",
             &[
                 "Types that catch more: linear types, value ranges (<code class=\"chip\">u32 is 0..=100</code>) and union errors (<code class=\"chip\">ErrA | ErrB</code>).",
-                "One library, <code class=\"chip\">bstd</code>, for HTTP/3, CLIs, UI, data formats and post-quantum crypto, next to <code class=\"chip\">std</code>.",
+                "Packages for HTTP/3, CLIs, UI, data formats and post-quantum crypto, next to <code class=\"chip\">std</code>.",
                 "Programs name what they may touch. This one can print and read one folder, nothing else.",
             ],
             Some("terminal"),

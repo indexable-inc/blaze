@@ -16,8 +16,8 @@ use core::cell::Cell;
 use core::cmp::Ordering;
 
 use blaze_own::{Alloc, DropWith, Erased, LinearGuard, cap::Vec, replace_linear};
-use bstd::digest::Blake3;
-use bstd::storage::{BLOCK_SIZE, Block4K, BlockDriver};
+use blaze_digest::Blake3;
+use blaze_storage::{BLOCK_SIZE, Block4K, BlockDriver};
 
 use crate::error::DbError;
 use crate::pager::{PageRef, Pager};
@@ -85,6 +85,7 @@ struct LeafNode<'a> {
 }
 
 impl Drop for LeafNode<'_> {
+    #[blaze::consumes]
     fn drop(&mut self) {
         replace_linear(&mut self.entries, Vec::new()).drop_with_alloc_elems(self.alloc);
     }
@@ -98,6 +99,7 @@ struct InternalNode<'a> {
 }
 
 impl Drop for InternalNode<'_> {
+    #[blaze::consumes]
     fn drop(&mut self) {
         replace_linear(&mut self.keys, Vec::new()).drop_with_alloc_elems(self.alloc);
         replace_linear(&mut self.children, Vec::new()).drop_with(self.alloc);
@@ -1326,7 +1328,7 @@ mod tests {
         scan_all, write_internal_node,
     };
     use blaze_own::{Erased, cap::Vec, testing::{TestHeap, heap}};
-    use bstd::storage::{Block4K, SimBlockVol};
+    use blaze_storage::{Block4K, SimBlockVol};
     use crate::{DbError, DriverRef, PageRef, Pager, must_ok};
 
     #[test]

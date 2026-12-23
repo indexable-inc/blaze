@@ -1,13 +1,13 @@
-//! `#[bstd::test]`: a test names what it takes in its signature, as `main` does (D104,
+//! `#[blaze_runtime::test]`: a test names what it takes in its signature, as `main` does (D104,
 //! D109), and is run on the simulation under seeds, with the fault kinds its parameters can
-//! meet on (packages/runtime/bstd-sim-test.md). The simulated world is the default of a
-//! bstd test, as TigerBeetle's VOPR is of TigerBeetle's.
+//! meet on (packages/runtime/sim-test.md). The simulated world is the default of a
+//! runtime test, as TigerBeetle's VOPR is of TigerBeetle's.
 //!
 //! ```ignore
-//! #[bstd::test(data = files("ledger/head" => b"0\n"))]
-//! fn the_ledger_keeps_what_it_committed(cx: &Cx, data: Dir<ReadWrite>, clock: Clock) -> Result<(), FsError> { .. }
+//! #[blaze_runtime::test(data = files("ledger/head" => b"0\n"))]
+//! fn the_ledger_keeps_what_it_committed(cx: &Cx) -> Result<(), FsError> using data: Dir<ReadWrite>, clock: Clock { .. }
 //!
-//! #[bstd::test(without(Crashes))]          // a fault kind its folder meets, left out by name
+//! #[blaze_runtime::test(without(Crashes))]          // a fault kind its folder meets, left out by name
 //! fn a_report_is_rendered(cx: &Cx, out: Out, data: Dir<ReadWrite>) { .. }
 //! ```
 //!
@@ -17,7 +17,7 @@
 //!
 //! - [`Outcome`]: how a test's program ended, by what it returned: `()` is well, a `Result`'s
 //!   error is the program giving up (restarted under faults, a failure once they are healed).
-//! - [`power_lost`]: the unwind of a power cut. [`Io`]'s submit asks the armed simulation
+//! - Power loss: the unwind of a power cut. [`Io`]'s submit asks the armed simulation
 //!   after each effect; on a cut the world crashes ([`Io::crash`], the disk's ledger with it)
 //!   and the program is unwound with an [`Exit`] payload, as the simulated exit unwinds it and
 //!   as scopes pass on. Nothing of the program runs after the cut but its destructors, and
@@ -28,11 +28,11 @@
 //! - The attribute, [`crate::test!`]: a `macro_rules!` attribute rule (`macro_attr`), no proc
 //!   macro. A whole `Io` is refused at the attribute, naming what to write instead.
 
-use alloc::{boxed::Box, format, string::String, string::ToString};
+use alloc::{format, string::String, string::ToString};
 use core::{fmt, panic::AssertUnwindSafe, time::Duration};
 
 use blaze_core::sim::{
-    KILLED, Sim,
+    Sim,
     seeds::{self, Ended, Failed, Given, Name, Passed, Seeds, World},
 };
 
@@ -41,11 +41,11 @@ use crate::{
     host::Exit,
     io::Io,
     mem::TASK_FRAME,
-    rt::{catch_unwind, resume_unwind},
+    rt::catch_unwind,
     task::said,
 };
 
-/// `#[bstd::test]` with grants (D109): the test entry, its setup and its report.
+/// `#[blaze_runtime::test]` with grants (D109): the test entry, its setup and its report.
 pub(crate) mod granted;
 /// What makes one parameter of a test: a capability or a drawn value (D109).
 pub(crate) mod param;
@@ -56,6 +56,29 @@ pub(crate) mod drawn;
 /// The budget of a start's root context, on the simulation's clock: an hour, longer than any
 /// wait a test means to finish, so the deadlines a test sets are the ones that end its waits.
 pub const BUDGET: Duration = Duration::from_secs(3600);
+
+/// A model that controls the crash points itself still gets an isolated
+/// disk. The tape supplies the seed and the upper bound on completion delay.
+pub fn disk(seed: u64, latency_us: Option<u64>) -> (Io, crate::fs::Fs) {
+    planted_disk(seed, latency_us, crate::Plant::None)
+}
+
+pub(crate) fn planted_disk(seed: u64, latency_us: Option<u64>, plant: impl Copy + Send + Sync + 'static) -> (Io, crate::fs::Fs) {
+    let io = Io::planted(disk_world(seed, latency_us), plant);
+    let fs = crate::fs::Fs::need(&io).expect("the disk world offers its filesystem");
+    (io, fs)
+}
+
+/// Runtime controls plant a fault before the host starts.
+pub(crate) fn disk_world(seed: u64, latency_us: Option<u64>) -> crate::io::SimWorld {
+    use crate::io::{Limits, Offers, SimWorld};
+    let mut world = SimWorld::new(seed, Limits::USUAL);
+    world.offers = Offers { fs: true, ..Offers::NONE };
+    if let Some(us) = latency_us {
+        world.faults.max_latency = Duration::from_micros(us);
+    }
+    world
+}
 
 /// How a test's program ended, by what it returned.
 pub trait Outcome {
@@ -91,7 +114,7 @@ where
         let cx = match self.io.cx(BUDGET, TASK_FRAME) {
             Ok(cx) => cx,
             // alloc: a failure's message.
-            Err(stopped) => return Ended::Panicked(format!("bstd::test: a start's root context: {stopped}")),
+            Err(stopped) => return Ended::Panicked(format!("runtime::test: a start's root context: {stopped}")),
         };
         // clone: the program's own handle to its world, as `main` is handed one.
         let io = self.io.clone();
@@ -121,18 +144,9 @@ where
     fn with_sim<T>(&mut self, f: impl FnOnce(&mut Sim) -> T) -> T {
         match self.io.with_sim(f) {
             Some(value) => value,
-            None => panic!("bstd::test requires a simulated world"),
+            None => panic!("blaze_runtime::test requires a simulated world"),
         }
     }
-}
-
-/// The armed simulation cut the power at the effect just handed to it ([`Sim::cut_due`]): the
-/// world crashes and the calling task is unwound with an [`Exit`] payload, which a scope
-/// passes on, so the program's start ends here. Called by [`Io`]'s submit, its lock let go.
-pub(crate) fn power_lost(io: &Io) -> ! {
-    io.crash();
-    // alloc: once a cut, the unwind's payload.
-    resume_unwind(Box::new(Exit { status: KILLED }))
 }
 
 /// The name the test harness lists a test by: its module's path without the crate's name,
@@ -149,7 +163,7 @@ fn listed(module: &str, test: &str) -> String {
 /// `OnDir { io, dir }`), under `seeds`, or under the seed or the count `given` in their place,
 /// as a value. `package` is the test's package and `module` and `test` its path
 /// (`module_path!()` and the function's name), for what a failure says and the line that
-/// replays it. Not a test's form (a `#[bstd::test]` names what it takes, D109); it goes when
+/// replays it. Not a test's form (a `#[blaze_runtime::test]` names what it takes, D109); it goes when
 /// its callers' stores take what they use (batch B1).
 pub fn seeded<P, R>(
     package: &str,
@@ -168,11 +182,11 @@ where
     seeds::run(seeds, given, name, |seed| Program { io: Io::sim(seed), program: &program })
 }
 
-/// The attribute of a simulation test (D109; [`granted`]'s doc): `#[bstd::test]` on a function
+/// The attribute of a simulation test (D109; [`granted`]'s doc): `#[blaze_runtime::test]` on a function
 /// that names what it takes after `cx`, as `main` does, returning `()` or a `Result`:
 ///
 /// ```ignore
-/// #[bstd::test(data = files("ledger/head" => b"0\n"))]
+/// #[blaze_runtime::test(data = files("ledger/head" => b"0\n"))]
 /// fn the_ledger_keeps_what_it_committed(cx: &Cx, data: Dir<ReadWrite>, clock: Clock) -> Result<(), FsError> { .. }
 /// ```
 ///
@@ -199,17 +213,36 @@ macro_rules! test {
         $vis:vis fn $name:ident($cx:ident : $cxty:ty, $io:ident : Io $(, $($rest:tt)*)?) $(-> $returns:ty)? $body:block
     ) => {
         ::core::compile_error!(::core::concat!(
-            "bstd::test: `", ::core::stringify!($name), "` takes a whole `", ::core::stringify!($io), ": Io`, ",
+            "runtime::test: `", ::core::stringify!($name), "` takes a whole `", ::core::stringify!($io), ": Io`, ",
             "and a test cannot take a whole `Io` (D109): name what it uses after `cx`, each by its type, ",
             "e.g. `data: Dir<ReadWrite>, clock: Clock, out: Out, api: Net` ",
             "(a folder's files, an endpoint, the environment are set up in the attribute: ",
-            "`#[bstd::test(data = files(\"a\" => b\"..\"), api = connect(\"host:443\"))]`)"
+            "`#[blaze_runtime::test(data = files(\"a\" => b\"..\"), api = connect(\"host:443\"))]`)"
         ));
+    };
+    // Bind grants in the capability scope as well as by name. Calls inside
+    // the body can then require them without taking explicit arguments.
+    attr($($arg:tt)*) (
+        $(#[$meta:meta])*
+        $vis:vis fn $name:ident($cx:ident : $cxty:ty $(,)?) $(-> $out:ident $(<$($part:ty),+>)?)?
+        using $($param:ident : $ty:ty),+ $(,)? $body:block
+    ) => {
+        $crate::test! {
+            @granted ($($arg)*) $(#[$meta])* $vis fn $name($cx: $cxty $(, $param: $ty)+)
+            $(-> $out $(<$($part),+>)?)? { with $($param = $param),+ { $body } }
+        }
     };
     // A test that names its grants (D109).
     attr($($arg:tt)*) (
         $(#[$meta:meta])*
         $vis:vis fn $name:ident($cx:ident : $cxty:ty $(, $param:ident : $ty:ty)* $(,)?) $(-> $returns:ty)? $body:block
+    ) => {
+        $crate::test! {
+            @granted ($($arg)*) $(#[$meta])* $vis fn $name($cx: $cxty $(, $param: $ty)*) $(-> $returns)? $body
+        }
+    };
+    (@granted ($($arg:tt)*) $(#[$meta:meta])*
+        $vis:vis fn $name:ident($cx:ident : $cxty:ty $(, $param:ident : $ty:ty)*) $(-> $returns:ty)? $body:block
     ) => {
         // The attribute checked against the parameters as the crate compiles, in every build
         // (a `#[test]` function is compiled only under `--test`; this item always is).
@@ -292,7 +325,7 @@ macro_rules! test {
     };
     (@setup $s:expr ; $($other:tt)*) => {
         ::core::compile_error!(::core::concat!(
-            "bstd::test: an argument it does not take: `", ::core::stringify!($($other)*),
+            "runtime::test: an argument it does not take: `", ::core::stringify!($($other)*),
             "`; it takes `seed = N`, `without(IoFailures, Delays, Crashes)`, `real`, `cases = N`, `kept`, ",
             "`<dir> = files(\"path\" => b\"..\", ..)`, `<net> = connect(\"host:port\")` or `listen(..)`, ",
             "`env(NAME = \"value\", ..)`, `args(\"..\", ..)`, `input = b\"..\"`"

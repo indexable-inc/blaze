@@ -35,7 +35,7 @@ struct Cost {
 /// past its end: each read's bytes are the file's, and what the reads alone cost.
 fn reads(io: &Io) -> Cost {
     let cx = root(io);
-    let fs = io.need_fs().expect("a world with files");
+    let fs = crate::fs::Fs::need(&io).expect("a world with files");
     let data: Vec<u8> = (0..4096u32).map(|it| u8::try_from(it % 251).unwrap()).collect();
     fs.root().publish_synced(&cx, &path("pack"), Content::bytes(&data)).expect("the pack is published");
     let file = fs.root().open(&cx, &path("pack")).expect("the pack is opened");
@@ -66,7 +66,7 @@ fn reads(io: &Io) -> Cost {
 #[cfg(target_os = "macos")]
 #[test]
 fn a_native_read_at_hands_nothing_over() {
-    let dir = blaze_core::temp::TempDir::for_test("bstd-read-at-");
+    let dir = blaze_core::temp::TempDir::for_test("runtime-read-at-");
     let io = super::native(&dir);
     let cost = reads(&io);
     assert_eq!(cost.handoffs, 0, "{} of {READS} native reads were handed to the driver's threads", cost.handoffs);

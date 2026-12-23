@@ -108,6 +108,7 @@ impl DropWith<Alloc<'_>> for MemConn {
 }
 
 impl Drop for InMemoryDirectNet<'_> {
+    #[blaze::consumes]
     fn drop(&mut self) {
         replace_linear(&mut self.listeners, Vec::new()).drop_with_alloc_elems(self.alloc);
         replace_linear(&mut self.conns, Vec::new()).drop_with_alloc_elems(self.alloc);
@@ -700,6 +701,7 @@ pub struct DirectNetHandler<'io, 'b, B: DirectNetBackend> {
 }
 
 impl<B: DirectNetBackend> Drop for DirectNetHandler<'_, '_, B> {
+    #[blaze::consumes]
     fn drop(&mut self) {
         replace_linear(&mut self.listener_addrs, Vec::new()).drop_with(self.alloc);
         // An early return can bypass finish_checked. The backend outlives the handler.

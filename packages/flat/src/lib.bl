@@ -19,12 +19,12 @@
 //! /// A job, flat: its input is named by a key, not pointed at.
 //! struct Job { key: [u8; 32], size: u64, retries: u8 }
 //!
-//! let jobs = bstd::sync::chan::bounded::<Job, _>("jobs", NonZeroUsize::new(4).unwrap(), Global);
+//! let jobs = blaze_runtime::sync::chan::bounded::<Job, _>("jobs", NonZeroUsize::new(4).unwrap(), Global);
 //! # let _ = jobs;
 //! ```
 //!
 //! A message with a reference inside is refused when the channel is made (under rustc, by the
-//! `const` assertion in `bstd::sync::chan::bounded`; built by blaze, at the bound):
+//! `const` assertion in `blaze_runtime::sync::chan::bounded`; built by blaze, at the bound):
 //!
 //! ```compile_fail
 //! #![feature(allocator_api)]
@@ -33,7 +33,7 @@
 //! /// A job whose name is borrowed: an address of the sender's memory.
 //! struct Job { name: &'static str, size: u64 }
 //!
-//! let jobs = bstd::sync::chan::bounded::<Job, _>("jobs", NonZeroUsize::new(4).unwrap(), Global);
+//! let jobs = blaze_runtime::sync::chan::bounded::<Job, _>("jobs", NonZeroUsize::new(4).unwrap(), Global);
 //! # let _ = jobs;
 //! ```
 //!
@@ -47,7 +47,7 @@
 //!   address.
 //! - Built by rustc (std.md, "Two builders"), which cannot parse `where const`, `Flat` is held of
 //!   every type, and the walk is asserted where it matters, as a `const` of the instance:
-//!   `bstd::sync::chan::bounded` asserts it for its message type. Weaker, as `Acyclic`'s
+//!   `blaze_runtime::sync::chan::bounded` asserts it for its message type. Weaker, as `Acyclic`'s
 //!   plain form is: generic code that only names the bound checks nothing, and a trusted
 //!   assertion (below) does not stop the use-site assertion from walking the type.
 //!

@@ -19,7 +19,7 @@
 //! removed whichever form made it (blaze-core `sim`, `Sim::names`: "a directory's own name is
 //! durable as it is made, which is looser than a disk"). So the simulation cannot yet tell a
 //! synced make from an unsynced one by a crash; the tests (`tests/dirs.bl`) check the sync by
-//! the disk's ledger ([`crate::disk::DiskCounts::name_syncs`]) instead, until the simulation
+//! the disk's ledger ([`blaze_disk_ledger::DiskCounts::name_syncs`]) instead, until the simulation
 //! journals a made directory's name as it journals a file's.
 //!
 //! Locking a file (`Effect::Lock`) is not here: its release is a linear value (an `Unlock`
@@ -30,7 +30,8 @@ use core::fmt::Write as _;
 use blaze_core::{Done, Effect, FileName, IoError};
 
 use super::{Dir, Durable, FsError, FsKind, FsOp, ReadWrite, Unsynced, call, names_started, stat, sync_names, unexpected};
-use crate::{cx::Cx, path::Path};
+use blaze_path::Path;
+use crate::cx::Cx;
 
 /// The planted bug of the removal's test (`tests/dirs.bl`): the driver's refusal to remove a
 /// directory (one that is full, missing or a file) is taken as done, the "quietly ignored"

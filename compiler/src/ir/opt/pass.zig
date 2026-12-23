@@ -73,7 +73,7 @@ pub fn optimizePass(comptime level: OptLevel, allocator: Allocator, func: *Funct
         if (release) {
             if (op.isStore()) has_store = true;
             // Forwarded scalar loads may become constants before GVN.
-            if (op.isPureValue() or op == .load8 or op == .load16 or op == .load32 or op == .load64) pure_count += 1;
+            if (op.isPureValue() or op == .call or op == .load8 or op == .load16 or op == .load32 or op == .load64) pure_count += 1;
         }
     }
     if (release) {
@@ -113,7 +113,8 @@ pub fn optimizePass(comptime level: OptLevel, allocator: Allocator, func: *Funct
         };
         EscapeScan.direct(func, local);
     }
-    if (release and has_store) _ = @import("dse.zig").run(func, local);
+    const callees: []const ssa.Attributes = if (module_opt) |m| m.callee_attrs else &.{};
+    if (release and has_store) _ = @import("dse.zig").run(func, local, callees);
     const slot_has_narrow = if (has_stack_alloc) try l1.DenseBitset.init(scratch, orig_n) else empty;
     var stores: StoreTable = .{ .allocator = scratch, .local = local, .slot_has_narrow = slot_has_narrow, .func = func, .canonical = scalar.canonical, .is_const = is_const, .const_val = const_val };
 
@@ -143,7 +144,7 @@ pub fn optimizePass(comptime level: OptLevel, allocator: Allocator, func: *Funct
                     try stores.flush();
                     stores.clear();
                 },
-                .call, .call_indirect, .syscall, .memchr, .sfi_store8, .sfi_store64 => {
+                .call, .call_indirect, .syscall, .vector, .memchr, .sfi_store8, .sfi_store64 => {
                     try stores.flush();
                     stores.invalidate();
                 },
@@ -169,6 +170,11 @@ pub fn optimizePass(comptime level: OptLevel, allocator: Allocator, func: *Funct
                     if (!release) continue;
                     const key: GvnKey = .{ .op = @backingInt(op), .ty = @backingInt(ty), .lhs = lhss[i], .rhs = rhss[i], .aux = auxs[i] };
                     _ = try scalar.intern(i, key);
+                },
+                .v128 => {
+                    lhss[i] = canonical[lhss[i]];
+                    rhss[i] = canonical[rhss[i]];
+                    if (release) _ = try scalar.intern(i, .{ .op = @backingInt(op), .ty = @backingInt(ty), .lhs = lhss[i], .rhs = rhss[i], .aux = auxs[i] });
                 },
                 .copy => scalar.copy(i),
                 .phi => scalar.phi(i),
@@ -225,12 +231,14 @@ pub fn optimizePass(comptime level: OptLevel, allocator: Allocator, func: *Funct
                     rhss[i] = canonical[rhss[i]];
                     auxs[i] = canonical[auxs[i]];
                 },
-                .call, .call_indirect, .syscall => {
+                .call, .call_indirect, .syscall, .vector => {
                     if (op == .call_indirect) auxs[i] = canonical[auxs[i]];
-                    const start = lhss[i];
-                    const argc = rhss[i];
-                    for (func.call_args.items[start .. start + argc]) |*a| {
-                        a.* = canonical[a.*];
+                    for (func.mutableCallArgs(i)) |*a| a.* = canonical[a.*];
+                    if (release and op == .call and ty != .void and ssa.Attributes.movable(callees, func, i)) {
+                        // The hash only selects a candidate. Compare every argument in intern.
+                        var hash: u32 = 0;
+                        for (func.callArgsOf(i)) |arg| hash = (hash *% 16777619) ^ arg;
+                        _ = try scalar.intern(i, .{ .op = @backingInt(op), .ty = @backingInt(ty), .lhs = hash, .rhs = rhss[i], .aux = auxs[i] });
                     }
                 },
                 .param, .argument_area, .stack_alloc, .block, .trap, .jump, .unwind, .caught, .atomic_fence, .nop => {},

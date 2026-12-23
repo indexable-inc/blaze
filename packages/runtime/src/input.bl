@@ -1,7 +1,7 @@
 //! Standard input (packages/runtime/std.md, `Out`'s row: "standard input (S5e)"): the bytes
 //! whoever started the program hands it. A program reads them only if it was handed its
 //! [`In`]: as `main`'s parameter `input: In` (a grant that fills itself, as `out: Out` does:
-//! standard input reaches nothing outside the process), or from a world by [`Io::input`].
+//! standard input reaches nothing outside the process), or from a world by [`crate::input::In::of`].
 //!
 //! **A byte stream, read as it comes.** [`In::read`] adds what the stream holds next, at most
 //! the bytes asked, to the caller's [`Bytes`] and says how many; `0` means the input has ended.
@@ -34,8 +34,8 @@ use core::fmt;
 
 use blaze_core::{Done, Effect, IoError, RECV_MOST};
 
+use blaze_stop::Stopped;
 use crate::{
-    Stopped,
     cx::Cx,
     io::Io,
     mem::Bytes,
@@ -71,9 +71,9 @@ pub struct InError {
 impl fmt::Display for InError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match &self.why {
-            InWhy::Stopped(stopped) => write!(f, "bstd::In::read_into: standard input: {stopped}"),
-            InWhy::Host(said) => write!(f, "bstd::In::read_into: standard input: the host refused: {}", said.0),
-            InWhy::Answered(done) => write!(f, "bstd::In::read_into: standard input: the driver answered {done:?}, not a read"),
+            InWhy::Stopped(stopped) => write!(f, "blaze_runtime::input::In::read_into: standard input: {stopped}"),
+            InWhy::Host(said) => write!(f, "blaze_runtime::input::In::read_into: standard input: the host refused: {}", said.0),
+            InWhy::Answered(done) => write!(f, "blaze_runtime::input::In::read_into: standard input: the driver answered {done:?}, not a read"),
         }
     }
 }
@@ -86,7 +86,7 @@ impl From<Stopped> for InError {
     }
 }
 
-/// The process's standard input: from [`Io::input`], or `main`'s parameter `input: In`.
+/// The process's standard input: from [`crate::input::In::of`], or `main`'s parameter `input: In`.
 #[derive(Clone)] // clone: copying authority held adds none
 pub struct In {
     io: Io,
@@ -114,7 +114,7 @@ impl<'buf> pending::Complete<'buf> for ReadInto {
 }
 
 impl In {
-    pub(crate) fn new(io: Io) -> In {
+    fn new(io: Io) -> In {
         In { io }
     }
 
@@ -127,19 +127,19 @@ impl In {
         // alloc: none here, an empty buffer; the driver grows it to what it reads (one global
         // allocation a read, as `Done::Read`'s every reader pays until the page pool).
         let effect = move |tag| Effect::ReadStdin { most, into: Default::default(), tag };
-        pending::start(&self.io, "bstd::in read_into", into, effect, ReadInto { most })
+        pending::start(&self.io, "blaze_runtime::input read_into", into, effect, ReadInto { most })
     }
 
     /// What standard input holds next, at most `most` bytes (and at most [`RECV_MOST`]), added
     /// to `into`; how many, `0` once the input has ended. Its [`In::read_into`], waited for
-    /// under `cx`'s span `bstd.in.read`, until `cx`'s deadline. `into` is as it was on an error.
+    /// under `cx`'s span `runtime.in.read`, until `cx`'s deadline. `into` is as it was on an error.
     pub fn read(&self, cx: &Cx, most: usize, into: &mut Bytes<'_>) -> Result<usize, InError> {
         self.read_in(cx, most, into, InPlant::None)
     }
 
     /// [`In::read`], with the test's planted bug when `plant` says so.
     pub(crate) fn read_in(&self, cx: &Cx, most: usize, into: &mut Bytes<'_>, plant: InPlant) -> Result<usize, InError> {
-        let cx = cx.span("bstd.in.read");
+        let cx = cx.span("runtime.in.read");
         cx.stopped_by(self.io.now())?;
         let start = into.len();
         let asked = most.min(RECV_MOST);
@@ -178,10 +178,32 @@ impl crate::grant::Grant for In {
 
     /// Standard input fills itself: the process's own, as `Out`'s streams are.
     fn grant(from: &crate::grant::Granting<'_>) -> Result<In, crate::grant::Want> {
-        from.process().need_input().map_err(crate::grant::Want::NotOffered)
+        crate::input::In::need(from.process()).map_err(crate::grant::Want::NotOffered)
     }
 
     // `hosted` is the trait's: `None`, as the hosted wire does not carry standard input yet
     // (guest.bl encodes no `Effect::ReadStdin`), so a hosted start that asks for `input` is
     // refused naming it rather than failing at its first read.
+}
+
+impl In {
+    /// Acquire the input capability if this world offers it.
+    pub fn of(io: &Io) -> Option<Self> {
+        io.capability(|it| it.out, In::new)
+    }
+
+    /// Require the input capability, naming the missing offer on failure.
+    pub fn need(io: &Io) -> Result<Self, crate::io::Missing> {
+        Self::of(io).ok_or(crate::io::Missing { capability: "input" })
+    }
+}
+
+/// Standard input: each call one read ([`In::read_into`], waited for), `0` once it ended.
+impl crate::io::ReadSome for &In {
+    type Error = InError;
+
+    fn read_some(&mut self, cx: &Cx, into: &mut [u8]) -> Result<usize, InError> {
+        let input: &In = self;
+        input.read_into(into).wait(cx)
+    }
 }

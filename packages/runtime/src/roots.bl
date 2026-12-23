@@ -5,23 +5,17 @@
 //!
 //! **Provider.** The simulation only ([`crate::hosted::SimHost::roots`]): reading the
 //! machine's store needs an effect blaze-core does not have (blaze-http's `roots` reads it
-//! ambiently, which is why bstd leaves that out).
+//! ambiently, which is why runtime leaves that out).
 
 use alloc::{sync::Arc, vec::Vec};
 use core::fmt;
 
 use blaze_name::Authority;
-use crate::{Plant, narrow::Allowed};
+use crate::{narrow::Plant, narrow::Allowed};
 
-/// One trust anchor: an authority and its certificate.
-#[derive(Clone, PartialEq, Eq, Debug)] // clone: refcounts
-pub struct Anchor {
-    pub name: Authority,
-    /// The certificate, DER.
-    pub der: Arc<[u8]>,
-}
+pub use crate::io::Anchor;
 
-/// A set of trust anchors: from [`crate::Io::roots`], or [`Roots::none`].
+/// A set of trust anchors: from [`crate::roots::Roots::of`], or [`Roots::none`].
 #[derive(Clone)]
 pub struct Roots {
     anchors: Arc<[Anchor]>,
@@ -33,7 +27,7 @@ impl Roots {
     #[blaze::nopanic]
     #[blaze::noalloc]
     #[blaze::nonblocking]
-    pub(crate) fn new(anchors: Arc<[Anchor]>, plant: Plant) -> Roots {
+    fn new(anchors: Arc<[Anchor]>, plant: Plant) -> Roots {
         Roots { anchors, allowed: Allowed::Any, plant }
     }
 
@@ -88,5 +82,22 @@ impl Roots {
 impl fmt::Debug for Roots {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_list().entries(self.each().map(|anchor| &anchor.name)).finish()
+    }
+}
+
+impl Roots {
+    /// Acquire the roots capability if this world offers it.
+    pub fn of(io: &crate::io::Io) -> Option<Self> {
+        if !io.offered(|it| it.roots) {
+            return None;
+        }
+        // clone: the anchors handed out, refcounts; alloc: once per call, their list.
+        let anchors: Arc<[Anchor]> = io.script(|host| host.roots.iter().cloned().collect())?;
+        Some(Roots::new(anchors, io.control()))
+    }
+
+    /// Require the roots capability, naming the missing offer on failure.
+    pub fn need(io: &crate::io::Io) -> Result<Self, crate::io::Missing> {
+        Self::of(io).ok_or(crate::io::Missing { capability: "roots" })
     }
 }

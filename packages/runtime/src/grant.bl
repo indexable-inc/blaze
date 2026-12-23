@@ -3,7 +3,7 @@
 //! NAME the grant's name.
 //!
 //! ```ignore
-//! #[bstd::main]
+//! #[blaze_runtime::main]
 //! fn main(cx: &Cx, out: Out, data: Dir<ReadOnly>, api: Net) -> Result<(), Error> { .. }
 //! ```
 //!
@@ -19,10 +19,10 @@
 //! - **A whole world cannot be asked for** (D104): [`Io`] is not a `Grant`. A `main` names each
 //!   capability it uses, so its manifest says what it reaches and anything else can be withheld;
 //!   `fn main(cx: &Cx, io: Io)` is a compile error at `Io`, whose note names what to write.
-//!   `Io` stays bstd's own world handle (the launcher makes every grant from it) and a test's
+//!   `Io` stays runtime's own world handle (the launcher makes every grant from it) and a test's
 //!   simulated world.
 //! - [`Manifest`] is the program's list of parameters, each one's name and kind: a `static` in
-//!   the binary, printed as JSON when file descriptor 3 asks (`bstd manifest`), so a tool learns
+//!   the binary, printed as JSON when file descriptor 3 asks (the runtime manifest`), so a tool learns
 //!   what a built program takes without running its `main`.
 //! - [`Given`] is the launcher's side: every parameter is made from the spec before `main`
 //!   runs, ONCE: its check is its making, and `main` is handed what the check made
@@ -39,6 +39,7 @@ use blaze_json::WriteOptions;
 use blaze_own::{SharedAlloc, String, Vec};
 use blaze_text::{Writes as _, text_in};
 
+use blaze_path::Path;
 use crate::{
     cx::Cx,
     entry::{Outcome, Status},
@@ -46,7 +47,6 @@ use crate::{
     io::{Io, Missing},
     net::{Addr, HostPort},
     out::Out,
-    path::Path,
     spec::{Granted, Layers, Provider, RunSpec, Scope},
 };
 
@@ -218,7 +218,7 @@ impl Param {
     }
 }
 
-/// A program's manifest: its parameters after `cx`, in order. `#[bstd::main]` makes it a
+/// A program's manifest: its parameters after `cx`, in order. `#[blaze_runtime::main]` makes it a
 /// `static`, so it is data in the binary.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct Manifest {
@@ -388,7 +388,7 @@ impl fmt::Display for Refused {
         // The launcher's allocator, which the problems are in (D102: never one from nowhere).
         let alloc = *self.problems.allocator();
         let text = text_in(alloc, |out| {
-            out.str("bstd: `main` was not started: ").int(self.problems.len());
+            out.str("runtime: `main` was not started: ").int(self.problems.len());
             match self.problems.len() {
                 1 => out.str(" grant is missing or wrong"),
                 _ => out.str(" grants are missing or wrong"),
@@ -513,7 +513,7 @@ impl<'g> Granting<'g> {
             `out: Out` (standard output), `err: Out` (standard error), `args: Args`, `clock: Clock`, \
             `mem: Mem`, `heap: Heap` (the process's heap), `spec: Spec` or `input: In` (standard input), which fill themselves; or, granted by name, `data: Dir<ReadOnly>` \
             or `Dir<ReadWrite>` (a folder), `api: Net` (one endpoint), `env: Env` (named variables), \
-            or a whole capability (`Fs`, `Rng`, `Host`, `Http`, ...) (bstd::grant::Grant)"
+            or a whole capability (`Fs`, `Rng`, `Host`, `Http`, ...) (blaze_runtime::grant::Grant)"
 )]
 pub trait Grant: Sized {
     const KIND: Kind;
@@ -541,15 +541,15 @@ impl Grant for Out {
 
     fn grant(from: &Granting<'_>) -> Result<Out, Want> {
         match from.name {
-            "err" => from.process().need_err().map_err(Want::NotOffered),
-            _ => from.process().need_out().map_err(Want::NotOffered),
+            "err" => crate::out::Out::need_err(from.process()).map_err(Want::NotOffered),
+            _ => crate::out::Out::need(from.process()).map_err(Want::NotOffered),
         }
     }
 
     fn hosted(io: &Io, name: &str) -> Option<Out> {
         match name {
-            "err" => io.err(),
-            _ => io.out(),
+            "err" => crate::out::Out::err(io),
+            _ => crate::out::Out::of(io),
         }
     }
 }
@@ -558,11 +558,11 @@ impl Grant for crate::args::Args {
     const KIND: Kind = Kind::Args;
 
     fn grant(from: &Granting<'_>) -> Result<crate::args::Args, Want> {
-        from.process().need_args().map_err(Want::NotOffered)
+        crate::args::Args::need(from.process()).map_err(Want::NotOffered)
     }
 
     fn hosted(io: &Io, _: &str) -> Option<crate::args::Args> {
-        io.args()
+        crate::args::Args::of(io)
     }
 }
 
@@ -570,11 +570,11 @@ impl Grant for crate::clock::Clock {
     const KIND: Kind = Kind::Clock;
 
     fn grant(from: &Granting<'_>) -> Result<crate::clock::Clock, Want> {
-        from.run_world().need_clock().map_err(Want::NotOffered)
+        crate::clock::Clock::need(from.run_world()).map_err(Want::NotOffered)
     }
 
     fn hosted(io: &Io, _: &str) -> Option<crate::clock::Clock> {
-        io.clock()
+        crate::clock::Clock::of(io)
     }
 }
 
@@ -582,7 +582,7 @@ impl Grant for crate::mem::Mem {
     const KIND: Kind = Kind::Mem;
 
     fn grant(from: &Granting<'_>) -> Result<crate::mem::Mem, Want> {
-        from.run_world().need_mem().map_err(Want::NotOffered)
+        crate::mem::Mem::need(from.run_world()).map_err(Want::NotOffered)
     }
 }
 
@@ -604,7 +604,7 @@ impl Grant for crate::mem::Heap {
         Ok(from.heap())
     }
 
-    /// The hosted run's heap, which its start (`guest::start`) was handed by bstd's entry.
+    /// The hosted run's heap, which its start (`guest::start`) was handed by runtime's entry.
     fn hosted(_io: &Io, _: &str) -> Option<crate::mem::Heap> {
         Some(crate::guest::heap())
     }
@@ -617,7 +617,7 @@ fn granted_dir(from: &Granting<'_>, wants_write: bool) -> Result<Dir<ReadWrite>,
     if wants_write && !*write {
         return Err(Want::Widens);
     }
-    let fs = io.need_fs().map_err(Want::NotOffered)?;
+    let fs = crate::fs::Fs::need(io).map_err(Want::NotOffered)?;
     if path.as_str() == START_FOLDER {
         return Ok(fs.root());
     }
@@ -648,7 +648,7 @@ impl Grant for crate::net::Net {
     fn grant(from: &Granting<'_>) -> Result<crate::net::Net, Want> {
         let (scope, io) = from.scope("net")?;
         let Scope::Net { at, listen } = scope else { return Err(Want::WrongKind { given: scope.kind_name() }) };
-        let net = io.need_net().map_err(Want::NotOffered)?;
+        let net = crate::net::Net::need(io).map_err(Want::NotOffered)?;
         let at = Addr::Tcp(HostPort::parse(at.as_str()).map_err(|why| from.failed(&why))?);
         Ok(match listen {
             true => net.listen_only(&at),
@@ -663,7 +663,7 @@ impl Grant for crate::env::Env {
     fn grant(from: &Granting<'_>) -> Result<crate::env::Env, Want> {
         let (scope, io) = from.scope("env")?;
         let Scope::Env { names } = scope else { return Err(Want::WrongKind { given: scope.kind_name() }) };
-        let env = io.need_env().map_err(Want::NotOffered)?;
+        let env = crate::env::Env::need(io).map_err(Want::NotOffered)?;
         let mut kept = Vec::with_capacity_in(names.len(), from.alloc());
         for name in names.iter() {
             kept.push(crate::env::VarName::new(name.as_str()).map_err(|why| from.failed(&why))?);
@@ -696,7 +696,7 @@ impl Grant for crate::fs::Fs {
     const KIND: Kind = Kind::Whole("fs");
 
     fn grant(from: &Granting<'_>) -> Result<Self, Want> {
-        from.whole(Self::KIND)?.need_fs().map_err(Want::NotOffered)
+        crate::fs::Fs::need(from.whole(Self::KIND)?).map_err(Want::NotOffered)
     }
 }
 
@@ -704,7 +704,7 @@ impl Grant for crate::network::Network {
     const KIND: Kind = Kind::Whole("net");
 
     fn grant(from: &Granting<'_>) -> Result<Self, Want> {
-        from.whole(Self::KIND)?.need_network().map_err(Want::NotOffered)
+        crate::network::Network::need(from.whole(Self::KIND)?).map_err(Want::NotOffered)
     }
 }
 
@@ -712,7 +712,7 @@ impl Grant for crate::rng::Rng {
     const KIND: Kind = Kind::Whole("rng");
 
     fn grant(from: &Granting<'_>) -> Result<Self, Want> {
-        from.whole(Self::KIND)?.need_rng().map_err(Want::NotOffered)
+        crate::rng::Rng::need(from.whole(Self::KIND)?).map_err(Want::NotOffered)
     }
 }
 
@@ -720,7 +720,7 @@ impl Grant for crate::host::Host {
     const KIND: Kind = Kind::Whole("host");
 
     fn grant(from: &Granting<'_>) -> Result<Self, Want> {
-        from.whole(Self::KIND)?.need_host().map_err(Want::NotOffered)
+        crate::host::Host::need(from.whole(Self::KIND)?).map_err(Want::NotOffered)
     }
 }
 
@@ -728,7 +728,7 @@ impl Grant for crate::streams::Streams {
     const KIND: Kind = Kind::Whole("streams");
 
     fn grant(from: &Granting<'_>) -> Result<Self, Want> {
-        from.whole(Self::KIND)?.need_streams().map_err(Want::NotOffered)
+        crate::streams::Streams::need(from.whole(Self::KIND)?).map_err(Want::NotOffered)
     }
 }
 
@@ -736,7 +736,7 @@ impl Grant for crate::term::Term {
     const KIND: Kind = Kind::Whole("term");
 
     fn grant(from: &Granting<'_>) -> Result<Self, Want> {
-        from.whole(Self::KIND)?.need_term().map_err(Want::NotOffered)
+        crate::term::Term::need(from.whole(Self::KIND)?).map_err(Want::NotOffered)
     }
 }
 
@@ -744,7 +744,7 @@ impl Grant for crate::keys::Keys {
     const KIND: Kind = Kind::Whole("keys");
 
     fn grant(from: &Granting<'_>) -> Result<Self, Want> {
-        from.whole(Self::KIND)?.need_keys().map_err(Want::NotOffered)
+        crate::keys::Keys::need(from.whole(Self::KIND)?).map_err(Want::NotOffered)
     }
 }
 
@@ -752,7 +752,7 @@ impl Grant for crate::roots::Roots {
     const KIND: Kind = Kind::Whole("roots");
 
     fn grant(from: &Granting<'_>) -> Result<Self, Want> {
-        from.whole(Self::KIND)?.need_roots().map_err(Want::NotOffered)
+        crate::roots::Roots::need(from.whole(Self::KIND)?).map_err(Want::NotOffered)
     }
 }
 
@@ -768,7 +768,7 @@ impl Grant for crate::user::User {
     const KIND: Kind = Kind::Whole("user");
 
     fn grant(from: &Granting<'_>) -> Result<Self, Want> {
-        from.whole(Self::KIND)?.need_user().map_err(Want::NotOffered)
+        crate::user::User::need(from.whole(Self::KIND)?).map_err(Want::NotOffered)
     }
 }
 
@@ -776,7 +776,7 @@ impl Grant for crate::code::Code {
     const KIND: Kind = Kind::Whole("code");
 
     fn grant(from: &Granting<'_>) -> Result<Self, Want> {
-        from.whole(Self::KIND)?.need_code().map_err(Want::NotOffered)
+        crate::code::Code::need(from.whole(Self::KIND)?).map_err(Want::NotOffered)
     }
 }
 
@@ -784,7 +784,7 @@ impl Grant for crate::window::Window {
     const KIND: Kind = Kind::Whole("windows");
 
     fn grant(from: &Granting<'_>) -> Result<Self, Want> {
-        from.whole(Self::KIND)?.need_windows().map_err(Want::NotOffered)
+        crate::window::Window::need(from.whole(Self::KIND)?).map_err(Want::NotOffered)
     }
 }
 
@@ -792,7 +792,7 @@ impl Grant for crate::automation::Automation {
     const KIND: Kind = Kind::Whole("automation");
 
     fn grant(from: &Granting<'_>) -> Result<Self, Want> {
-        from.whole(Self::KIND)?.need_automation().map_err(Want::NotOffered)
+        crate::automation::Automation::need(from.whole(Self::KIND)?).map_err(Want::NotOffered)
     }
 }
 
@@ -800,7 +800,7 @@ impl Grant for crate::opener::Opener {
     const KIND: Kind = Kind::Whole("opener");
 
     fn grant(from: &Granting<'_>) -> Result<Self, Want> {
-        from.whole(Self::KIND)?.need_opener().map_err(Want::NotOffered)
+        crate::opener::Opener::need(from.whole(Self::KIND)?).map_err(Want::NotOffered)
     }
 }
 
@@ -808,7 +808,7 @@ impl Grant for crate::power::Power {
     const KIND: Kind = Kind::Whole("power");
 
     fn grant(from: &Granting<'_>) -> Result<Self, Want> {
-        from.whole(Self::KIND)?.need_power().map_err(Want::NotOffered)
+        crate::power::Power::need(from.whole(Self::KIND)?).map_err(Want::NotOffered)
     }
 }
 
@@ -816,7 +816,7 @@ impl Grant for crate::audio::Audio {
     const KIND: Kind = Kind::Whole("audio");
 
     fn grant(from: &Granting<'_>) -> Result<Self, Want> {
-        from.whole(Self::KIND)?.need_audio().map_err(Want::NotOffered)
+        crate::audio::Audio::need(from.whole(Self::KIND)?).map_err(Want::NotOffered)
     }
 }
 
@@ -824,7 +824,7 @@ impl Grant for crate::device::Screen {
     const KIND: Kind = Kind::Whole("screen");
 
     fn grant(from: &Granting<'_>) -> Result<Self, Want> {
-        from.whole(Self::KIND)?.need_screen().map_err(Want::NotOffered)
+        crate::device::Screen::need(from.whole(Self::KIND)?).map_err(Want::NotOffered)
     }
 }
 
@@ -832,7 +832,7 @@ impl Grant for crate::device::Location {
     const KIND: Kind = Kind::Whole("location");
 
     fn grant(from: &Granting<'_>) -> Result<Self, Want> {
-        from.whole(Self::KIND)?.need_location().map_err(Want::NotOffered)
+        crate::device::Location::need(from.whole(Self::KIND)?).map_err(Want::NotOffered)
     }
 }
 
@@ -840,7 +840,7 @@ impl Grant for crate::device::Clipboard {
     const KIND: Kind = Kind::Whole("clipboard");
 
     fn grant(from: &Granting<'_>) -> Result<Self, Want> {
-        from.whole(Self::KIND)?.need_clipboard().map_err(Want::NotOffered)
+        crate::device::Clipboard::need(from.whole(Self::KIND)?).map_err(Want::NotOffered)
     }
 }
 
@@ -848,15 +848,15 @@ impl Grant for crate::device::Notify {
     const KIND: Kind = Kind::Whole("notify");
 
     fn grant(from: &Granting<'_>) -> Result<Self, Want> {
-        from.whole(Self::KIND)?.need_notify().map_err(Want::NotOffered)
+        crate::device::Notify::need(from.whole(Self::KIND)?).map_err(Want::NotOffered)
     }
 }
 
-impl Grant for crate::gpu::Gpu {
+impl Grant for blaze_gpu_device::Gpu {
     const KIND: Kind = Kind::Whole("gpu");
 
     fn grant(from: &Granting<'_>) -> Result<Self, Want> {
-        from.whole(Self::KIND)?.need_gpu().map_err(Want::NotOffered)
+        crate::gpu::need(from.whole(Self::KIND)?).map_err(Want::NotOffered)
     }
 }
 
@@ -869,19 +869,19 @@ impl Grant for crate::procs::hermetic::Hermetic {
 
     fn grant(from: &Granting<'_>) -> Result<crate::procs::hermetic::Hermetic, Want> {
         let io = from.whole(Self::KIND)?;
-        let spawner = io.need_host().and_then(|host| host.spawner()).map_err(Want::NotOffered)?;
-        let clock = io.need_clock().map_err(Want::NotOffered)?;
+        let spawner = crate::procs::Spawner::need(io).map_err(Want::NotOffered)?;
+        let clock = crate::clock::Clock::need(io).map_err(Want::NotOffered)?;
         Ok(crate::procs::hermetic::Hermetic::new(crate::procs::hermetic::HermeticCapOpts { spawner, clock }))
     }
 }
 
-// Requests, behind bstd's `net` feature.
+// Requests, behind runtime's `requests` feature.
 #[cfg(feature = "requests")]
 impl Grant for crate::requests::Http {
     const KIND: Kind = Kind::Whole("http");
 
     fn grant(from: &Granting<'_>) -> Result<Self, Want> {
-        from.whole(Self::KIND)?.need_http().map_err(Want::NotOffered)
+        crate::requests::Http::need(from.whole(Self::KIND)?).map_err(Want::NotOffered)
     }
 }
 

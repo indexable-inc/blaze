@@ -12,7 +12,7 @@ use crate::{ComponentId, EntityView, WorldRef};
 use blaze_ecs::{ComponentId as EcsCompId, EcsError, Entity as EcsEntity, Id as EcsId, OnDeletePolicy, OnInstantiate};
 use blaze_ecs::guarded::{GuardedIn, guard_in};
 use blaze_own::Alloc;
-use bstd::safety::ScopeGuard;
+use blaze_safety::ScopeGuard;
 use core::any::{Any, TypeId};
 use core::cell::RefCell;
 use hyperion_layout::layout::{Layout, Recipe};

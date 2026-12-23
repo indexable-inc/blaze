@@ -15,7 +15,7 @@ use crate::{
 /// at `<home>/.blaze/<name>` on the real disk, and nothing under the start folder.
 #[test]
 fn a_native_home_outside_the_start_folder_is_written() {
-    let base = std::env::temp_dir().join(std::format!("bstd-home-{}", std::process::id()));
+    let base = std::env::temp_dir().join(std::format!("runtime-home-{}", std::process::id()));
     let (start, home) = (base.join("proj"), base.join("home"));
     std::fs::create_dir_all(&start).expect("the start folder is made");
     std::fs::create_dir_all(&home).expect("the home is made");
@@ -31,7 +31,7 @@ fn a_native_home_outside_the_start_folder_is_written() {
     })
     .expect("a native world");
     let cx = root(&io);
-    let fs = io.need_fs().expect("fs");
+    let fs = crate::fs::Fs::need(&io).expect("fs");
     let home_text = home.to_str().expect("a UTF-8 temporary path");
     let dir = fs.home(&cx, home_text, &path(blaze_paths::ROOT)).expect("the home's folder");
     write_synced(&cx, &dir, &path("shared/x"), b"made").expect("a file in the home's folder");
@@ -59,7 +59,7 @@ fn a_native_home_outside_the_start_folder_is_written() {
 fn a_simulated_home_is_a_folder_beneath_the_root() {
     let io = Io::simulated(SimWorld::new(11, Limits::USUAL));
     let cx = root(&io);
-    let fs = io.need_fs().expect("fs");
+    let fs = crate::fs::Fs::need(&io).expect("fs");
     let dir = fs.home(&cx, "/home/sim", &path(blaze_paths::ROOT)).expect("the home's folder");
     write_synced(&cx, &dir, &path("x"), b"made").expect("a file in the home's folder");
     let sim_x = std::format!("home/sim/{}/x", blaze_paths::ROOT);
@@ -78,7 +78,7 @@ fn a_simulated_home_is_a_folder_beneath_the_root() {
 fn a_native_home_with_macos_extended_acl_is_refused_with_hint() {
     use std::os::unix::fs::PermissionsExt as _;
 
-    let base = std::env::temp_dir().join(std::format!("bstd-home-acl-{}", std::process::id()));
+    let base = std::env::temp_dir().join(std::format!("runtime-home-acl-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&base);
     let (start, home) = (base.join("proj"), base.join("home"));
     let blaze_dir = home.join(blaze_paths::ROOT);
@@ -98,7 +98,7 @@ fn a_native_home_with_macos_extended_acl_is_refused_with_hint() {
     })
     .expect("native world");
     let cx = root(&io);
-    let fs = io.need_fs().expect("fs");
+    let fs = crate::fs::Fs::need(&io).expect("fs");
     let home_text = home.to_str().expect("utf8");
 
     // Clean 0700 dir passes.

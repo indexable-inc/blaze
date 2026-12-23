@@ -15,10 +15,8 @@ use core::{cell::RefCell, time::Duration};
 use blaze_own::{Alloc, DropWith, LinearGuard, cap::Vec, replace_linear, take_option};
 use blaze_roots::{Digest, RelPath, RootId, RootKind, Seen};
 
-use super::{
-    Access, Event, Fault, FilesError, FilesOp, HermeticSpec, Port, ReportParser, ReportSpec, RootFiles, StartView,
-    Stream, Usage,
-};
+use blaze_sandbox_plan::{Access, Event, Fault, FilesError, FilesOp, HermeticSpec, ReportParser, ReportSpec, RootFiles, Stream, Usage};
+use super::{Port, StartView};
 use blaze_int::{Int, idx};
 use crate::procs::Exit;
 
@@ -62,6 +60,7 @@ pub struct SimOs<'a> {
 }
 
 impl Drop for SimOs<'_> {
+    #[blaze::consumes]
     fn drop(&mut self) {
         replace_linear(&mut self.files, Vec::new()).drop_with_alloc_elems(self.alloc);
     }
@@ -173,6 +172,7 @@ pub struct SimPort<'s, 'o, 'a> {
 }
 
 impl Drop for SimPort<'_, '_, '_> {
+    #[blaze::consumes]
     fn drop(&mut self) {
         replace_linear(&mut self.rule_text, Vec::new()).drop_with(self.alloc);
         replace_linear(&mut self.rules, Vec::new()).drop_with(self.alloc);
@@ -244,7 +244,7 @@ impl<'s, 'o, 'a> SimPort<'s, 'o, 'a> {
         }
         self.rules.iter().any(|&(at, end, subtree, rule)| {
             let granted = matches!((rule, access), (Access::Write, _) | (Access::Exec, Access::Exec | Access::Read) | (Access::Read, Access::Read));
-            granted && super::plan::covers(&self.rule_text[at..end], subtree, path)
+            granted && blaze_sandbox_plan::plan::covers(&self.rule_text[at..end], subtree, path)
         })
     }
 
@@ -369,7 +369,7 @@ impl Port for SimPort<'_, '_, '_> {
                     with alloc = self.alloc { self.rule_text.try_extend_from_slice(rule.path.as_bytes()) }.map_err(|_| Fault::OutOfMemory)?;
                     with alloc = self.alloc { self.rules.try_push((at, self.rule_text.len(), rule.subtree, rule.access)) }.map_err(|_| Fault::OutOfMemory)?;
                 }
-                self.confined = Some(u32::try_from(plan.len()).map_err(|_| Fault::PlanOver { most: super::plan::MOST_RULES })?);
+                self.confined = Some(u32::try_from(plan.len()).map_err(|_| Fault::PlanOver { most: blaze_sandbox_plan::plan::MOST_RULES })?);
             }
             None => self.confined = None,
         }
@@ -424,7 +424,7 @@ impl Port for SimPort<'_, '_, '_> {
 /// The caller's files over the simulated OS: the roots as the spec mounts them.
 pub struct SimFiles<'o, 'a, 's> {
     pub os: &'o RefCell<SimOs<'a>>,
-    pub spec: &'s HermeticSpec<'s>,
+    pub spec: &'s HermeticSpec<'s, super::VerifiedExec>,
     pub alloc: Alloc<'a>,
 }
 

@@ -51,12 +51,14 @@ use blaze_core::wait::Deadline;
 use super::DriverClock;
 use super::{Exit, Spawner, Waited};
 #[cfg(any(unix, windows))]
-use crate::{Stopped, io::Io};
-use crate::{cx::Cx, procs::ProcId};
+use blaze_stop::Stopped;
+use crate::io::Io;
+use crate::cx::Cx;
+use blaze_process_effects::ProcId;
 
 /// The span a run child's waits are named by in a [`Stopped::Deadline`].
 #[cfg(any(unix, windows))]
-const RUN_SPAN: &str = "bstd::procs run child";
+const RUN_SPAN: &str = "blaze_runtime::procs run child";
 
 /// What to start: the program (a path, or a name found on `env`'s `PATH`), its `argv[0]`
 /// where it is not the program's path, its arguments, its whole environment (nothing of this
@@ -124,7 +126,7 @@ pub struct DetachedSpec<'a> {
     pub dir: &'a str,
 }
 
-pub use crate::procs::{RunError, RunFault, RunStep};
+use blaze_process_effects::{RunError, RunFault, RunStep};
 
 /// A child's end: how it ended, and what is left of it ([`RunChild::Left`]: a served child's
 /// channel end, still read for what it wrote before its end; nothing for a simulation's).
@@ -380,7 +382,7 @@ impl Spawner {
             proc: None,
             fault: RunFault::Channel(ChannelError::Unsupported {
                 op: blaze_core::linked::channel::ChannelOp::Pair,
-                what: "bstd::procs::Spawner::start_served requires Unix FD-3/FD-4 socketpair protocol (unsupported on Windows, issue #1389)",
+                what: "blaze_runtime::procs::Spawner::start_served requires Unix FD-3/FD-4 socketpair protocol (unsupported on Windows, issue #1389)",
             }),
         })
     }
@@ -785,7 +787,7 @@ impl Spawner {
             step: RunStep::Start,
             proc: None,
             fault: RunFault::Host {
-                what: "bstd::procs::Spawner::start is not implemented on this OS",
+                what: "blaze_runtime::procs::Spawner::start is not implemented on this OS",
                 os: 0,
             },
         })
@@ -797,7 +799,7 @@ impl Spawner {
             step: RunStep::Start,
             proc: None,
             fault: RunFault::Host {
-                what: "bstd::procs::Spawner::start_detached is not implemented on this OS",
+                what: "blaze_runtime::procs::Spawner::start_detached is not implemented on this OS",
                 os: 0,
             },
         })
@@ -810,7 +812,7 @@ impl Spawner {
             proc: None,
             fault: RunFault::Channel(ChannelError::Unsupported {
                 op: blaze_core::linked::channel::ChannelOp::Pair,
-                what: "bstd::procs::Spawner::start_served is not implemented on this OS",
+                what: "blaze_runtime::procs::Spawner::start_served is not implemented on this OS",
             }),
         })
     }
@@ -943,7 +945,7 @@ mod windows_tests {
     #[test]
     fn windows_host_spawner_runs_cmd_pipes_exit_codes_and_refuses_served() {
         let io = crate::test::native(crate::rt::start_dir()).expect("native Windows world");
-        let spawner = io.need_host().and_then(|host| host.spawner()).expect("Host::spawner on Windows");
+        let spawner = crate::procs::Spawner::need(&io).expect("crate::procs::Spawner::need on Windows");
         let cx = io.cx(Duration::from_secs(30), crate::mem::TASK_FRAME).expect("task cx");
         let bound = Deadline::after(io.now(), Duration::from_secs(20));
 
@@ -1014,7 +1016,7 @@ mod windows_tests {
     #[test]
     fn windows_spawner_kill_on_job_close_cleans_up_dropped_run() {
         let io = crate::test::native(crate::rt::start_dir()).expect("native Windows world");
-        let spawner = io.need_host().and_then(|host| host.spawner()).expect("Host::spawner on Windows");
+        let spawner = crate::procs::Spawner::need(&io).expect("crate::procs::Spawner::need on Windows");
         let cx = io.cx(Duration::from_secs(30), crate::mem::TASK_FRAME).expect("task cx");
         let spec = RunSpec {
             program: "cmd.exe",

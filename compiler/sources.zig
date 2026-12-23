@@ -29,6 +29,7 @@ const entries = [_]Entry{
     .{ .name = "probes", .writer = "project/prober.zig", .apart = &.{ "deploy/", "ladder/", "know/", "cli/", "main.zig" } },
     // What these ask of the stages above them goes through `DB.Above`, and `types/asked.zig` keeps the answers.
     .{ .name = "checked", .writer = "rust/body/stored.zig", .apart = &(above_bodies ++ .{"rust/flow/"}), .also = &.{"project/bodies.zig"} },
+    .{ .name = "contracts", .writer = "rust/flow/contracts.zig", .apart = &above_bodies, .also = &.{"project/bodies.zig"} },
     .{ .name = "graphs", .writer = "rust/flow/stored.zig", .apart = &above_bodies, .also = &.{"project/bodies.zig"} },
     // Which instances a crate needs and what becomes of each. Bodies and graphs reach these stages through `DB.Above`, and
     // `ladder/carry.zig` compares what came through it. The unseen files give them that, and `flow.family` for the bodies
@@ -187,10 +188,17 @@ fn digest(t: *Tree, e: Entry) !?[32]u8 {
     return out;
 }
 
-fn embedCrate(a: std.mem.Allocator, io: std.Io, text: *std.ArrayList(u8), src: S, comptime crate: S, names: []const S) !void {
+fn embedCrate(a: std.mem.Allocator, io: std.Io, text: *std.ArrayList(u8), packages: S, comptime crate: S, names: []const S) !void {
+    // Without an exception the ending of its files says the language.
+    var why: S = "";
+    const facts = try @import("src/rust/package/package_file.zig").read(a, io, try std.fs.path.join(a, &.{ packages, crate }), &why);
+    if (facts) |known| if (known.edition) |edition| {
+        std.debug.print("{s}/{s}/package.bl: an embedded cell dependency has the language of the cell, found edition {s}\n", .{ packages, crate, edition });
+        return error.WrongEmbeddedEdition;
+    };
     try text.print(a, "pub const {s} = [_]struct {{ name: []const u8, text: []const u8 }}{{\n", .{crate});
     for (names) |name| {
-        const path = try std.fs.path.resolve(a, &.{ src, "../../packages/" ++ crate ++ "/src", name });
+        const path = try std.fs.path.join(a, &.{ packages, crate, "src", name });
         const source: S = std.Io.Dir.cwd().readFileAlloc(io, path, a, .limited(64 << 20)) catch |err| {
             std.debug.print("sources: {s}: {t}\n", .{ path, err });
             return err;
@@ -219,12 +227,13 @@ pub fn main(init: std.process.Init) !u8 {
     var text: std.ArrayList(u8) = .empty;
     try text.appendSlice(a, "//! Written by sources.zig.\n");
     try text.print(a, "pub const version = \"{s}\";\n", .{args[3]});
-    try @import("catalog.zig").emit(a, init.io, try std.fs.path.resolve(a, &.{ args[1], "../../packages" }), &text);
+    const packages = try std.fs.path.resolve(a, &.{ args[1], "../../packages" });
+    try @import("catalog.zig").emit(a, init.io, packages, &text);
     // Both build.zig and dev fast run this generator with compiler/src as SRC.
-    try embedCrate(a, init.io, &text, args[1], "session", &.{ "live.bl", "describe.bl", "sample.bl" });
-    try embedCrate(a, init.io, &text, args[1], "rows", &.{ "lib.bl", "code.bl", "query.bl", "files.bl", "project.bl", "plan.bl", "explain.bl", "storage.bl", "lines.bl", "edit.bl", "channel.bl" });
-    try embedCrate(a, init.io, &text, args[1], "channel", &.{ "lib.bl", "codec.bl", "storage.bl", "frame.bl" });
-    try embedCrate(a, init.io, &text, args[1], "view", &.{"call.bl"});
+    try embedCrate(a, init.io, &text, packages, "session", &.{ "live.bl", "describe.bl", "sample.bl", "report.bl", "arguments.bl" });
+    try embedCrate(a, init.io, &text, packages, "rows", &.{ "lib.bl", "code.bl", "query.bl", "files.bl", "project.bl", "plan.bl", "explain.bl", "storage.bl", "lines.bl", "edit.bl", "channel.bl" });
+    try embedCrate(a, init.io, &text, packages, "channel", &.{ "lib.bl", "codec.bl", "storage.bl", "frame.bl" });
+    try embedCrate(a, init.io, &text, packages, "view", &.{"call.bl"});
     var bad = false;
     for (entries) |e| {
         const d = try digest(&tree, e) orelse {

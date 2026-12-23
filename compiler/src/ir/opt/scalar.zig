@@ -48,6 +48,7 @@ pub fn Scalar(comptime release: bool) type {
             const mask = slots.len - 1;
             const existing = gvnLookup(slots, mask, key);
             if (existing != NONE) {
+                if (key.op == @backingInt(Op.call) and !std.mem.eql(ValueId, self.func.callArgsOf(existing), self.func.callArgsOf(i))) return true;
                 self.canonical[i] = existing;
                 self.stats.cse_hits += 1;
                 return false;
@@ -86,6 +87,11 @@ pub fn Scalar(comptime release: bool) type {
         }
 
         pub fn copy(self: *const Self, i: ValueId) void {
+            if (ssa.Borrow.decode(self.func.insts.get(i)) != null) {
+                const source = &self.func.insts.items(.lhs)[i];
+                source.* = self.canonical[source.*];
+                return;
+            }
             self.alias(i, self.canonical[self.func.insts.items(.lhs)[i]]);
         }
 
@@ -272,6 +278,20 @@ pub fn Scalar(comptime release: bool) type {
             if (!release) return;
 
             const known = self.facts();
+            // Rust reference validity excludes zero and fixes low address bits.
+            if (a < orig_n and is_const.get(b) and (cur_op == .cmp_eq or cur_op == .cmp_ne or cur_op == .bit_and)) {
+                if (func.borrow(a)) |proof| {
+                    if (proof.alignment != 0) {
+                        if (cur_op == .bit_and and const_val[b] < proof.alignment) return self.constant(i, ty, 0);
+                        if (cur_op != .bit_and and const_val[b] == 0) return self.constant(i, ty, @intFromBool(cur_op == .cmp_ne));
+                    }
+                }
+            }
+            if (cur_op == .bit_and and ty == .u64 and is_const.get(b) and known.fitsMask(a, const_val[b])) {
+                self.alias(i, a);
+                stats.folded += 1;
+                return;
+            }
             while (rules.apply(&known, cur_op, a, b)) |found| switch (found) {
                 .value => |id| {
                     canonical[i] = id;
@@ -394,5 +414,71 @@ test "inliner recovers field addresses and exact float bits after word argument 
         try std.testing.expectEqual(Op.param, f.insts.get(f.insts.get(store).lhs).op);
         const result = f.insts.get(f.insts.get(f.insts.len - 1).lhs);
         try std.testing.expectEqual(mask == 0xffffffff, result.op == .param);
+    }
+}
+
+test "only a reference folds a null test and the low bits implied by alignment" {
+    const a = std.testing.allocator;
+    for ([_]bool{ false, true }) |known| {
+        var b = try ssa.SsaBuilder.init(a, "address", &.{.u64}, .u64);
+        defer b.deinit();
+        b.switchToBlock(try b.createBlock());
+        const p = try b.param(0);
+        if (known) b.insts.items(.rhs)[p] = @bitCast(ssa.Borrow{ .input = 0, .alignment = 8 });
+        const zero = try b.cmp(.cmp_eq, p, try b.constU64(0));
+        const low = try b.bitAnd(p, try b.constU64(7));
+        try b.ret(try b.select(.u64, zero, try b.constU64(1), low));
+        var f = try b.finish();
+        defer f.deinit(a);
+        _ = try @import("driver.zig").optimizeFunc(a, &f);
+        try @import("validate.zig").validateFunc(a, &f, null);
+        const result = f.insts.get(f.insts.items(.lhs)[f.insts.len - 1]);
+        try std.testing.expectEqual(known, result.op == .const_u64);
+        if (known) try std.testing.expectEqual(0, result.constVal());
+    }
+}
+
+test "select of one and zero needs a proven boolean to reuse its condition" {
+    const a = std.testing.allocator;
+    const driver = @import("driver.zig");
+    for ([_]bool{ false, true }) |release| {
+        for ([_]bool{ false, true }) |proven| {
+            var b = try ssa.SsaBuilder.init(a, "tag", &.{.u64}, .u64);
+            defer b.deinit();
+            b.switchToBlock(try b.createBlock());
+            const value = try b.param(0);
+            const flag = if (proven) try b.cmp(.cmp_ult, value, try b.constU64(42)) else value;
+            try b.ret(try b.select(.u64, flag, try b.constU64(1), try b.constU64(0)));
+            var f = try b.finish();
+            defer f.deinit(a);
+            _ = if (release) try driver.optimizeFunc(a, &f) else try driver.optimizeFuncDev(a, &f);
+            try @import("validate.zig").validateFunc(a, &f, null);
+            const result = f.insts.get(f.insts.get(f.insts.len - 1).lhs);
+            try std.testing.expectEqual(if (release and proven) Op.cmp_ult else Op.select, result.op);
+        }
+    }
+}
+
+test "unsigned bounds remove only redundant low masks" {
+    const a = std.testing.allocator;
+    for ([_]struct { factor: u64, mask: u64, redundant: bool }{
+        .{ .factor = 65537, .mask = 0xffffffff, .redundant = true },
+        .{ .factor = 65538, .mask = 0xffffffff, .redundant = false },
+        .{ .factor = 3, .mask = 0xfffffffe, .redundant = false },
+        .{ .factor = std.math.maxInt(u64), .mask = 0xffffffff, .redundant = false },
+    }) |case| {
+        var b = try ssa.SsaBuilder.init(a, "unsigned", &.{.u64}, .u64);
+        defer b.deinit();
+        b.switchToBlock(try b.createBlock());
+        const word = try b.bitAnd(try b.param(0), try b.constU64(65535));
+        const product = try b.mul(word, try b.constU64(case.factor));
+        const mixed = try b.bitXor(product, word);
+        try b.ret(try b.bitAnd(mixed, try b.constU64(case.mask)));
+        var f = try b.finish();
+        defer f.deinit(a);
+        _ = try @import("driver.zig").optimizeFunc(a, &f);
+        try @import("validate.zig").validateFunc(a, &f, null);
+        const result = f.insts.get(f.insts.get(f.insts.len - 1).lhs);
+        try std.testing.expectEqual(if (case.redundant) Op.bit_xor else Op.bit_and, result.op);
     }
 }

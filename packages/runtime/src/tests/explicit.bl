@@ -1,19 +1,21 @@
 //! "A cost or a guarantee the caller should decide is an argument or a type, never a default"
-//! (packages/runtime/std.md, "The second rule"): one example test for each place bstd used
+//! (packages/runtime/std.md, "The second rule"): one example test for each place runtime used
 //! to decide for its caller, showing that the explicit form does what it says and that what
 //! was implicit is gone. The invariant across crashes is [`super::durable`]'s.
 //!
 //! What only a compiler can show is not here: it is the compile-fail harness
-//! `bstd_the_wrong_call_does_not_compile` (crates/blaze-engine/tests/repro.rs), whose fixtures
-//! are each one call bstd's types refuse (a clone from a `Written`, a `Buffered` dropped, a
+//! `runtime_the_wrong_call_does_not_compile` (crates/blaze-engine/tests/repro.rs), whose fixtures
+//! are each one call runtime's types refuse (a clone from a `Written`, a `Buffered` dropped, a
 //! write through a narrowed handle, a removed name) beside a control that checks.
-//! crates/hir-ty-linear's fixtures mirror bstd's linear types for the check's own tests.
+//! crates/hir-ty-linear's fixtures mirror runtime's linear types for the check's own tests.
 
 use std::{num::NonZero, time::Duration};
 
+use blaze_sim::{Broken, Context};
 use super::{path, root, world, write_synced};
+use blaze_stop::Stopped;
 use crate::{
-    Plant, Stopped,
+    fs::Plant,
     env::VarName,
     fs::{Content, Dir, Durable, File, FsKind, FsOp, How, Placed, Pushed, ReadWrite, Unsynced},
     io::{Io, Limits, SimWorld},
@@ -23,7 +25,7 @@ use crate::{
 
 fn data(io: &Io) -> (crate::Cx, Dir<ReadWrite>) {
     let cx = root(io);
-    let dir = io.need_fs().expect("a file tree").open_dir(&cx, &path("data")).expect("a directory");
+    let dir = crate::fs::Fs::need(&io).expect("a file tree").open_dir(&cx, &path("data")).expect("a directory");
     (cx, dir)
 }
 
@@ -217,31 +219,24 @@ fn a_clone_of_a_flushed_file_forces_nothing_and_one_of_unflushed_bytes_is_charge
 
 /// The invariant: no clone made through a `Flushed` forces writeback, whatever was written
 /// behind it. The oracle is the simulated disk's ledger. `plant` is the bug planted.
-fn stale_clone_forces_nothing(plant: Plant) -> Result<(), String> {
+fn stale_clone_forces_nothing(plant: Plant) -> Result<(), Broken<(u64, bool, bool)>> {
     let io = world(24, plant);
     let (cx, dir) = data(&io);
-    let flushed = dir.publish_synced(&cx, &path("base"), Content::bytes(&[7; 100])).map_err(|error| error.to_string())?.file;
+    let flushed = dir.publish_synced(&cx, &path("base"), Content::bytes(&[7; 100])).harness()?.file;
     // Written behind the `Flushed`, three ways: a publish over the path, an append through
     // another handle, a rename onto it.
-    let file = match dir.open(&cx, &path("base")) {
-        Ok(file) => file,
-        Err(error) => return Err(error.to_string()),
-    };
+    let file = dir.open(&cx, &path("base")).harness()?;
     let appended = file.append_unsynced(&cx, &[8; 60], Unsynced::No);
     let closed = file.close_unsynced(Unsynced::No);
-    appended.map_err(|error| error.to_string())?;
-    closed.map_err(|error| error.to_string())?;
+    appended.harness()?;
+    closed.harness()?;
     // A clone either is refused or forced nothing out.
     let cloned = flushed.clone_to(&cx, &dir, &path("clone"));
     let published = dir.publish_unsynced(&cx, &path("published"), Content::file(&flushed), Unsynced::No);
-    let forced = io.disk().ok_or("no simulated disk")?.forced_writeback;
+    let forced = io.disk().ok_or_else(|| Broken::Harness("no simulated disk".to_owned()))?.forced_writeback;
     match forced {
         0 => Ok(()),
-        forced => Err(format!(
-            "clones of a file written behind its Flushed forced {forced} bytes out (clone_to: {}, publish: {})",
-            cloned.is_ok(),
-            published.is_ok()
-        )),
+        forced => Err(Broken::Oracle((forced, cloned.is_ok(), published.is_ok()))),
     }
 }
 
@@ -253,7 +248,7 @@ fn a_flushed_file_written_behind_is_not_cloned() {
 #[test]
 fn the_oracle_catches_a_stale_flushed_cloned() {
     let why = stale_clone_forces_nothing(Plant::StaleFlushedCloned).expect_err("a stale Flushed was cloned and nothing noticed");
-    assert!(why.contains("forced 60 bytes") || why.contains("forced 120 bytes"), "{why}");
+    assert!(matches!(why, Broken::Oracle((60 | 120, _, _))), "{why:?}");
 }
 
 #[test]
@@ -329,7 +324,7 @@ fn an_env_says_not_allowed_apart_from_not_set() {
     sim.env = vec![("HOME".to_owned(), "/home/sim".to_owned()), ("SECRET".to_owned(), "s3".to_owned())];
     let io = Io::simulated(sim);
     let name = |raw: &str| VarName::new(raw).expect("a test's variable");
-    let env = io.need_env().expect("an environment").only(&[name("HOME"), name("UNSET")]);
+    let env = crate::env::Env::need(&io).expect("an environment").only(&[name("HOME"), name("UNSET")]);
     assert_eq!(env.get(&name("HOME")), Ok(Some("/home/sim")));
     assert_eq!(env.get(&name("UNSET")), Ok(None));
     let refused = env.get(&name("SECRET")).expect_err("narrowed away");
@@ -392,7 +387,7 @@ fn a_buffered_writer_holds_bytes_until_it_is_full_or_finished_and_says_which() {
 }
 
 /// The bounds a world's waits, closes and trace end by are the ones its maker said: there is
-/// no constant bstd picked. A trace told to keep two records keeps two and counts the rest:
+/// no constant runtime picked. A trace told to keep two records keeps two and counts the rest:
 /// the root's opening is a record too, so of five it counts three.
 #[test]
 fn a_worlds_limits_are_the_ones_its_maker_said() {
@@ -453,7 +448,7 @@ fn a_lock_wait_takes_a_context_and_ends_at_its_deadline() {
     use crate::sync::Lock;
     let io = world(23, Plant::None);
     let cx = root(&io);
-    let clock = io.need_clock().expect("a clock");
+    let clock = crate::clock::Clock::need(&io).expect("a clock");
     let lock = Lock::new("a test's lock", 7u32);
     match lock.lock(&cx) {
         Ok(guard) => assert_eq!(*guard, 7),

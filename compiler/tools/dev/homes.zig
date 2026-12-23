@@ -109,9 +109,9 @@ pub fn run(d: *Dev, args: []const S) !r.Exit {
     try d.say("homes switches: ok: {d} unfinished replacements, each side in the tree\n", .{replacements.len});
     const concepts = try rows(d, homes, try d.read(try d.path(&.{ d.root, homes }))) orelse return .fail;
     for (concepts) |row| {
-        const manifest = try d.path(&.{ d.root, row.second, "Cargo.toml" });
-        if (!try d.exists(manifest) or (try std.Io.Dir.cwd().statFile(d.io, manifest, .{})).kind != .file) {
-            try d.note("homes homes: " ++ homes ++ ":{d}: the concept `{s}` names {s}, which holds no Cargo.toml: name the crate's directory from the root\n", .{ row.line, row.first, row.second });
+        const source = try d.path(&.{ d.root, row.second, "src" });
+        if (!try d.exists(source) or (try std.Io.Dir.cwd().statFile(d.io, source, .{})).kind != .directory) {
+            try d.note("homes homes: " ++ homes ++ ":{d}: the concept `{s}` names {s}, which holds no src: name the package's folder from the root\n", .{ row.line, row.first, row.second });
             return .fail;
         }
     }

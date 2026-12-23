@@ -3,7 +3,7 @@
 //! and a JIT hold; nothing else can do either. Narrowed to one module by [`Code::only`], which
 //! never widens: a narrowed one loads that module and makes nothing else executable.
 //!
-//! **Provider.** The simulation only ([`crate::hosted::SimHost::modules`]), which records what
+//! **Provider.** The simulation only ([`SimCode`]), which records what
 //! was loaded and made executable and runs nothing: blaze-core has no effect that changes a
 //! mapping's protection or loads a library.
 
@@ -35,8 +35,8 @@ pub struct CodeError {
 impl fmt::Display for CodeError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match &self.module {
-            Some(module) => write!(f, "bstd::code {:?} of module {module}: {}", self.op, self.kind),
-            None => write!(f, "bstd::code {:?} of a region of memory: {}", self.op, self.kind),
+            Some(module) => write!(f, "blaze_runtime::code {:?} of module {module}: {}", self.op, self.kind),
+            None => write!(f, "blaze_runtime::code {:?} of a region of memory: {}", self.op, self.kind),
         }
     }
 }
@@ -58,7 +58,7 @@ impl Module {
     }
 }
 
-/// Making code: from [`Io::code`].
+/// Making code: from [`crate::code::Code::of`].
 #[derive(Clone)]
 pub struct Code {
     io: Io,
@@ -69,13 +69,13 @@ impl Code {
     #[blaze::nopanic]
     #[blaze::noalloc]
     #[blaze::nonblocking]
-    pub(crate) fn new(io: Io) -> Code {
+    fn new(io: Io) -> Code {
         Code { io, allowed: Allowed::Any }
     }
 
     /// Only the module `module`, if this reaches it already; and no region of memory.
     pub fn only(&self, module: &ModuleName) -> Code {
-        Code { io: self.io.clone(), allowed: self.allowed.one(module, self.io.plant()) }
+        Code { io: self.io.clone(), allowed: self.allowed.one(module, self.io.control()) }
     }
 
     /// The region `code` made executable. Refused by a `Code` narrowed to a module.
@@ -85,7 +85,7 @@ impl Code {
             return Err(refuse(Refused::NotAllowed));
         }
         hosted::call(&self.io, cx, |host| {
-            host.executable.push(code.len());
+            host.script::<SimCode>().executable.push(code.len());
             Ok(())
         })
         .map_err(refuse)
@@ -99,11 +99,12 @@ impl Code {
             return Err(refuse(Refused::NotAllowed));
         }
         hosted::call(&self.io, cx, |host| {
-            if !host.modules.contains(module) {
+            let script = host.script::<SimCode>();
+            if !script.modules.contains(module) {
                 return Err(Refused::NotFound);
             }
             // clone: the simulated host's record and the module's name, refcounts.
-            host.loaded.push(module.clone());
+            script.loaded.push(module.clone());
             Ok(Module { name: module.clone() })
         })
         .map_err(refuse)
@@ -114,4 +115,27 @@ impl fmt::Debug for Code {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(f, "Code({:?})", self.allowed)
     }
+}
+
+impl Code {
+    /// Acquire the code capability if this world offers it.
+    pub fn of(io: &Io) -> Option<Self> {
+        io.capability(|it| it.code, Code::new)
+    }
+
+    /// Require the code capability, naming the missing offer on failure.
+    pub fn need(io: &Io) -> Result<Self, crate::io::Missing> {
+        Self::of(io).ok_or(crate::io::Missing { capability: "code" })
+    }
+}
+
+/// Scripted answers and recorded operations of the simulated code provider.
+#[derive(Debug, Default)]
+pub struct SimCode {
+    /// The modules of native code that can be loaded.
+    pub modules: alloc::vec::Vec<ModuleName>,
+    /// Every module loaded, in order.
+    pub loaded: alloc::vec::Vec<ModuleName>,
+    /// The length of every region made executable, in order.
+    pub executable: alloc::vec::Vec<usize>,
 }

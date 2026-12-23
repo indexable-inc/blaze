@@ -1,3 +1,5 @@
+//! Record spans and events. Use replay_trace to reproduce capability results.
+//!
 //! blaze's spans and events: the one home of tracing in blaze. The `tracing` and `tracing-subscriber`
 //! crates are gone; every crate writes these macros, and a sink the program's entry installs
 //! keeps what they say.
@@ -38,8 +40,8 @@
 //! from its allocator, the clock and the caps in the [`RingConfig`], the sink. A thread a pool or a test spawns reaches the entry's rings and sink with no step
 //! of its own: the flight recorder must see every thread. A task that wants its own record (a
 //! test, a simulation) sets its thread's sink and gets the entry's back when it is done
-//! ([`with_thread_sink`]). bstd's runtime has no thread-local of its own yet; when its
-//! current-worker pointer lands, this state moves into it, and code with a `bstd::Cx` records
+//! ([`with_thread_sink`]). The runtime's runtime has no thread-local of its own yet; when its
+//! current-worker pointer lands, this state moves into it, and code with a `blaze_runtime::cx::Cx` records
 //! through it.
 //!
 //! # What a site costs

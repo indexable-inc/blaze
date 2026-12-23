@@ -1,3 +1,5 @@
+//! Call macOS VideoToolbox directly. Use video-encoder for the frame encoder.
+//!
 //! Native VideoToolbox compression calls. Create results transfer ownership, Get results
 //! borrow their source. All CoreFoundation values built here are immutable.
 #![no_std]

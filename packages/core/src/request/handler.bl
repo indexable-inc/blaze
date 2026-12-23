@@ -125,6 +125,7 @@ impl DriverBuffers<'_> {
 }
 
 impl Drop for DriverBuffers<'_> {
+    #[blaze::consumes]
     fn drop(&mut self) {
         replace_linear(&mut self.scratch, Vec::new()).drop_with(self.alloc);
         replace_linear(&mut self.inbox, Vec::new()).drop_with(self.alloc);

@@ -277,6 +277,20 @@ const Builder = struct {
         return base;
     }
 
+    fn receiver(b: *Builder, ts: ty.Types, t: T, place: g.Place, kind: ty.ClosureKind) !g.Operand {
+        const mutable = kind == .fn_mut;
+        const l = try b.local(try ts.make(.{ .ref = .{ .ty = t, .mutability = if (mutable) .mut else .not, .region = .re_erased } }));
+        try b.statements.append(b.a, .{ .assign = .{ .place = .of(l), .value = .{ .ref = .{ .region = .erased, .kind = if (mutable) .mutable else .shared, .place = place } } } });
+        return .{ .move = .of(l) };
+    }
+
+    fn forward(b: *Builder, target: T, out: g.Local) !void {
+        const diverges = b.locals.items[@backingInt(out)].ty == T.never;
+        const args: g.Range = .{ .len = @intCast(b.operands.items.len) };
+        try b.end(.{ .call = .{ .callee = .{ .constant = .{ .ty = target, .value = .zero_sized } }, .args = args, .dest = .of(out), .target = if (diverges) null else @fromBackingInt(1), .unwind = b.unwind } });
+        if (!diverges) try b.end(.return_);
+    }
+
     /// Ends a block that holds every statement since the last one.
     pub fn end(b: *Builder, terminator: g.Terminator) !void {
         const from = if (b.blocks.items.len == 0) 0 else blk: {
@@ -331,16 +345,21 @@ fn signature(queue: anytype, b: *const g.Head, args: T, flags: ty.SigFlags) !ty.
     return .of(queue.ts, .{ .tys = try queue.ts.list(parts), .flags = flags, .abi = .empty });
 }
 
+/// An extra type argument distinguishes a shim from its written item.
+fn shimKey(queue: anytype, item: anytype, marker: T) !T {
+    const ts = queue.ts;
+    const args = ts.items(item.args);
+    const extended = try queue.scratch.alloc(ty.Arg, args.len + 1);
+    @memcpy(extended[0..args.len], args);
+    extended[args.len] = .of(.ty, marker);
+    return ts.make(.{ .fn_def = .{ .def = item.def, .args = try ts.list(extended) } });
+}
+
 /// The vtable entry of a method that takes `self` by value: it takes a pointer and moves the value out.
-/// One argument more than the method has makes its key, so no written item has the same one.
 pub fn byValue(queue: anytype, item: T, source: T) !T {
     const ts = queue.ts;
     const f = ts.get(item).fn_def;
-    const args = ts.items(f.args);
-    const extended = try queue.scratch.alloc(ty.Arg, args.len + 1);
-    @memcpy(extended[0..args.len], args);
-    extended[args.len] = .of(.ty, source);
-    const key = try ts.make(.{ .fn_def = .{ .def = f.def, .args = try ts.list(extended) } });
+    const key = try shimKey(queue, f, source);
     if (queue.madeOf(key) != null) return key;
     const written = ts.items(ts.get(try queue.concrete((try queue.q.signature(f.def)).sig, f.args)).sig.tys);
     const n: u32 = @intCast(written.len - 1);
@@ -350,23 +369,17 @@ pub fn byValue(queue: anytype, item: T, source: T) !T {
     const self = try b.local(try ts.make(.{ .ptr = .{ .ty = source, .mutability = .mut } }));
     try b.operands.append(b.a, .{ .move = try b.project(self, .deref) });
     for (written[1..n]) |t| try b.operands.append(b.a, .{ .move = .of(try b.local(t.term())) });
-    const diverges = written[n].term() == T.never;
-    try b.end(.{ .call = .{ .callee = .{ .constant = .{ .ty = item, .value = .zero_sized } }, .args = .{ .start = 0, .len = n }, .dest = .of(out), .target = if (diverges) null else @fromBackingInt(1), .unwind = b.unwind } });
-    if (!diverges) try b.end(.return_);
+    try b.forward(item, out);
     try b.finish(queue, key, n);
     return key;
 }
 
 /// The function that a pointer to a method of an object type calls: the method has code only in the vtable, so this
-/// asks it there. The method, one argument more than it has, makes its key.
+/// asks it there.
 pub fn indirect(queue: anytype, item: T) !T {
     const ts = queue.ts;
     const f = ts.get(item).fn_def;
-    const args = ts.items(f.args);
-    const extended = try queue.scratch.alloc(ty.Arg, args.len + 1);
-    @memcpy(extended[0..args.len], args);
-    extended[args.len] = .of(.ty, item);
-    const key = try ts.make(.{ .fn_def = .{ .def = f.def, .args = try ts.list(extended) } });
+    const key = try shimKey(queue, f, item);
     if (queue.madeOf(key) != null) return key;
     const sig = ts.get(try queue.concrete((try queue.q.signature(f.def)).sig, f.args)).sig;
     if (sig.flags.variadic or sig.abi != .empty) return error.GapCallableShim;
@@ -375,25 +388,18 @@ pub fn indirect(queue: anytype, item: T) !T {
     var b = try start(queue, key);
     const out = try b.local(types[n].term());
     for (types[0..n]) |t| try b.operands.append(b.a, .{ .move = .of(try b.local(t.term())) });
-    const diverges = types[n].term() == T.never;
-    try b.end(.{ .call = .{ .callee = .{ .constant = .{ .ty = item, .value = .zero_sized } }, .args = .{ .start = 0, .len = n }, .dest = .of(out), .target = if (diverges) null else @fromBackingInt(1), .unwind = b.unwind } });
-    if (!diverges) try b.end(.return_);
+    try b.forward(item, out);
     try b.finishAs(queue, key, n, sig.flags);
     return key;
 }
 
 /// The function that a pointer to a closure without captures calls: it makes the closure and calls it.
-/// The pointer's type, one argument more than the closure has, makes its key.
 pub fn pointed(queue: anytype, closure: T, pointer: T) !T {
     const ts = queue.ts;
     if (ts.tag(closure) != .closure or ts.tag(pointer) != .fn_ptr) return error.InvalidClosurePointer;
     if ((try queue.layout.captures(closure)).len != 0) return error.InvalidClosurePointer;
     const c = ts.get(closure).closure;
-    const args = ts.items(c.args);
-    const extended = try queue.scratch.alloc(ty.Arg, args.len + 1);
-    @memcpy(extended[0..args.len], args);
-    extended[args.len] = .of(.ty, pointer);
-    const key = try ts.make(.{ .fn_def = .{ .def = c.def, .args = try ts.list(extended) } });
+    const key = try shimKey(queue, c, pointer);
     if (queue.madeOf(key) != null) return key;
     const sig = ts.get(try @import("../types/fold.zig").called(ts, pointer)).sig;
     if (sig.flags.variadic or sig.abi != .empty) return error.InvalidClosurePointer;
@@ -405,17 +411,10 @@ pub fn pointed(queue: anytype, closure: T, pointer: T) !T {
     const self = try b.local(closure);
     try b.statements.append(b.a, .{ .assign = .{ .place = .of(self), .value = .{ .aggregate = .{ .kind = .{ .closure = .{ .def = c.def, .args = c.args } }, .fields = .{} } } } });
     const kind = (try queue.q.callable(c.def)).kind;
-    try b.operands.append(b.a, .{ .move = .of(if (kind == .fn_once) self else borrow: {
-        const mutable = kind == .fn_mut;
-        const l = try b.local(try ts.make(.{ .ref = .{ .ty = closure, .mutability = if (mutable) .mut else .not, .region = .re_erased } }));
-        try b.statements.append(b.a, .{ .assign = .{ .place = .of(l), .value = .{ .ref = .{ .region = .erased, .kind = if (mutable) .mutable else .shared, .place = .of(self) } } } });
-        break :borrow l;
-    }) });
+    try b.operands.append(b.a, if (kind == .fn_once) .{ .move = .of(self) } else try b.receiver(ts, closure, .of(self), kind));
     for (0..n) |i| try b.operands.append(b.a, .{ .move = .of(@fromBackingInt(@intCast(i + 1))) });
     const target = try ts.make(.{ .fn_def = .{ .def = c.def, .args = c.args } });
-    const diverges = types[n].term() == T.never;
-    try b.end(.{ .call = .{ .callee = .{ .constant = .{ .ty = target, .value = .zero_sized } }, .args = .{ .start = 0, .len = n + 1 }, .dest = .of(out), .target = if (diverges) null else @fromBackingInt(1), .unwind = b.unwind } });
-    if (!diverges) try b.end(.return_);
+    try b.forward(target, out);
     try b.finishAs(queue, key, n, sig.flags);
     return key;
 }
@@ -546,12 +545,7 @@ fn method(queue: anytype, key: T, wanted: ty.ClosureKind, callable: T, tuple: T)
                 try b.end(.return_);
                 return b.finish(queue, key, 2);
             };
-            const receiver: g.Operand = if (kind == wanted) .{ .move = .of(self) } else borrow: {
-                const mutable = kind == .fn_mut;
-                const l = try b.local(try ts.make(.{ .ref = .{ .ty = callable, .mutability = if (mutable) .mut else .not, .region = .re_erased } }));
-                try b.statements.append(b.a, .{ .assign = .{ .place = .of(l), .value = .{ .ref = .{ .region = .erased, .kind = if (mutable) .mutable else .shared, .place = value } } } });
-                break :borrow .{ .move = .of(l) };
-            };
+            const receiver: g.Operand = if (kind == wanted) .{ .move = .of(self) } else try b.receiver(ts, callable, value, kind);
             owned = wanted == .fn_once and kind != .fn_once;
             try b.operands.append(b.a, receiver);
             break :blk .{ .constant = .{ .ty = target, .value = .zero_sized } };

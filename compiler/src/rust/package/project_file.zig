@@ -8,7 +8,9 @@ const A = std.mem.Allocator;
 pub const Project = struct {
     /// The code can write `NAME_json` for the package in the folder `json`. It is also the whole name of its crate.
     name: S = "",
-    edition: S = "blaze-2027",
+    license: S = "",
+    authors: []const S = &.{},
+    repository: S = "",
     uses: []const Use = &.{},
     packages: []const Override = &.{},
 };
@@ -38,7 +40,9 @@ pub fn parse(a: A, bytes: S, why: *S) !Project {
                 for (result.name) |c| if (!std.ascii.isAlphanumeric(c) and c != '_' and c != '-') return error.InvalidPackageName;
                 if (result.name.len == 0) return error.InvalidPackageName;
             },
-            .edition => result.edition = try r.string(),
+            .license => result.license = try r.string(),
+            .authors => result.authors = try r.strings(),
+            .repository => result.repository = try r.string(),
             .uses => result.uses = try table(&r, Use, why),
             .packages => result.packages = try table(&r, Override, why),
         }
@@ -124,7 +128,6 @@ test "project.bl reads external pins and package features" {
         \\    ..
         \\}
     , &why);
-    try t.expectEqualStrings("blaze-2027", p.edition);
     try t.expectEqualStrings("derive", p.uses[0].features[0]);
     try t.expect(!p.uses[0].default_features);
     try t.expect(p.uses[1].default_features);
@@ -140,11 +143,11 @@ test "project.bl names unknown fields and refuses code, duplicate names and movi
     const a = arena.allocator();
     var why: S = "";
     try t.expectError(error.UnknownField, parse(a, "Project { deps: {}, .. }", &why));
-    for ([_]S{ "deps", "edition", "uses", "packages" }) |name| try t.expect(std.mem.find(u8, why, name) != null);
+    for ([_]S{ "deps", "license", "uses", "packages" }) |name| try t.expect(std.mem.find(u8, why, name) != null);
     try t.expectError(error.UnknownField, parse(a, "Project { uses: {a: {feature: []}}, .. }", &why));
     try t.expect(std.mem.find(u8, why, "default_features") != null);
     try t.expectError(error.ExpectedEndOfProject, parse(a, "Project { .. }; run()", &why));
-    try t.expectError(error.ExpectedString, parse(a, "Project { edition: run(), .. }", &why));
+    try t.expectError(error.ExpectedString, parse(a, "Project { license: run(), .. }", &why));
     try t.expectError(error.DuplicateField, parse(a, "Project { uses: {a: \"1.0.0\", \"a\": \"2.0.0\"}, .. }", &why));
     try t.expectError(error.ExpectedFullCommit, parse(a, "Project { uses: {a: \"github:user/repo@main\"}, .. }", &why));
 }

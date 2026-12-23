@@ -265,6 +265,7 @@ pub fn Database(comptime Names: type) type {
             /// The errors that the body of a function returns, where its signature leaves them out.
             errors: *const fn (*Worker, Def) Error!ty.Ty,
             /// The value of a constant that a type names, for arguments without regions and inference variables.
+            described: *const fn (*Worker, Def, ty.Term) Error!ty.Ty,
             constant: *const fn (*Worker, Def, ty.Term) A.Error!query.Answer,
             /// The value of a trait's constant that an impl leaves to the trait. `args` can name parameters of the body that has `bounds`.
             left: *const fn (q: *Worker, d: Def, args: ty.Term, bounds: ty.Term) A.Error!query.Answer,
@@ -892,7 +893,7 @@ pub fn Database(comptime Names: type) type {
                         const flags = q.types.flags(declared);
                         if (!flags.has_param and !flags.has_region and !flags.has_alias) return declared;
                     },
-                    .argument => {},
+                    .argument, .record_default => {},
                     .block => return q.fail(d, "a block is no constant"),
                 }
                 const owner = q.parent(d) orelse return q.fail(d, "anonymous constant owner");
@@ -958,7 +959,7 @@ pub fn Database(comptime Names: type) type {
                         _ = try q.typeOf(d);
                     },
                     // An async closure has a second definition in its place, for the future of `call_once`. Few need it.
-                    .closure => if (!q.spare(d)) {
+                    .closure => if (!try @import("signature.zig").made(q, if (q.spare(d)) q.parent(d).? else d)) {} else if (!q.spare(d)) {
                         _ = try q.signature(d);
                     } else if ((try q.callable(q.parent(d).?)).moved != null) {
                         _ = try q.signature(d);

@@ -155,54 +155,54 @@ impl fmt::Display for QueryError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match *self {
             QueryError::InputTooLarge { bytes, limit } => {
-                write!(f, "bstd::query: input size {bytes} bytes exceeds limit {limit}")
+                write!(f, "query: input size {bytes} bytes exceeds limit {limit}")
             }
             QueryError::TooManyParams { limit } => {
-                write!(f, "bstd::query: parameter count exceeds limit {limit}")
+                write!(f, "query: parameter count exceeds limit {limit}")
             }
             QueryError::TruncatedPercent { offset } => {
-                write!(f, "bstd::query: truncated percent-escape at byte {offset}")
+                write!(f, "query: truncated percent-escape at byte {offset}")
             }
             QueryError::InvalidPercentHex { offset } => {
-                write!(f, "bstd::query: invalid hex digits in percent-escape at byte {offset}")
+                write!(f, "query: invalid hex digits in percent-escape at byte {offset}")
             }
             QueryError::InvalidUtf8 { valid_up_to } => {
-                write!(f, "bstd::query: decoded bytes are not valid UTF-8 (valid up to byte {valid_up_to})")
+                write!(f, "query: decoded bytes are not valid UTF-8 (valid up to byte {valid_up_to})")
             }
             QueryError::InvalidBoundary => {
-                f.write_str("bstd::query: multipart boundary must be 1..=70 safe ASCII bytes without CR/LF")
+                f.write_str("query: multipart boundary must be 1..=70 safe ASCII bytes without CR/LF")
             }
             QueryError::MissingBoundary => {
-                f.write_str("bstd::query: multipart payload is missing opening boundary delimiter")
+                f.write_str("query: multipart payload is missing opening boundary delimiter")
             }
             QueryError::MissingClosingBoundary => {
-                f.write_str("bstd::query: multipart payload is missing closing `--boundary--` delimiter")
+                f.write_str("query: multipart payload is missing closing `--boundary--` delimiter")
             }
             QueryError::MalformedBoundary { offset } => {
-                write!(f, "bstd::query: malformed multipart boundary delimiter at byte {offset}")
+                write!(f, "query: malformed multipart boundary delimiter at byte {offset}")
             }
             QueryError::TooManyParts { limit } => {
-                write!(f, "bstd::query: multipart part count exceeds limit {limit}")
+                write!(f, "query: multipart part count exceeds limit {limit}")
             }
             QueryError::TooManyHeaders { limit } => {
-                write!(f, "bstd::query: multipart part header count exceeds limit {limit}")
+                write!(f, "query: multipart part header count exceeds limit {limit}")
             }
             QueryError::UnterminatedHeaders { offset } => {
-                write!(f, "bstd::query: unterminated multipart part headers at byte {offset}")
+                write!(f, "query: unterminated multipart part headers at byte {offset}")
             }
             QueryError::InvalidHeader { offset } => {
-                write!(f, "bstd::query: malformed multipart header at byte {offset}")
+                write!(f, "query: malformed multipart header at byte {offset}")
             }
             QueryError::MissingPartName { offset } => {
-                write!(f, "bstd::query: multipart part at byte {offset} is missing Content-Disposition name")
+                write!(f, "query: multipart part at byte {offset} is missing Content-Disposition name")
             }
             QueryError::InvalidHeaderField { part_index } => {
-                write!(f, "bstd::query: multipart part {part_index} contains forbidden header characters")
+                write!(f, "query: multipart part {part_index} contains forbidden header characters")
             }
             QueryError::BoundaryCollision { part_index } => {
-                write!(f, "bstd::query: multipart part {part_index} body contains boundary delimiter")
+                write!(f, "query: multipart part {part_index} body contains boundary delimiter")
             }
-            QueryError::Alloc(err) => write!(f, "bstd::query: allocation failed ({err})"),
+            QueryError::Alloc(err) => write!(f, "query: allocation failed ({err})"),
         }
     }
 }

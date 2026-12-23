@@ -145,7 +145,9 @@ test "every aarch64 encoder is decoded with the registers that it was given" {
         // Transformations of another word, and lane words: the test of operations has them.
         if (comptime named(name, outside) or named(name, .{ "precision", "neonBinary", "umovHalf", "relink" }) or starts(name, .{"sfi"})) continue;
         const params = @typeInfo(F).@"fn".param_types;
-        for ([_][4]u5{ .{ 1, 2, 3, 4 }, .{ 30, 17, 9, 0 } }) |regs| for ([_]bool{ false, true }) |flag| {
+        const widths = [_]ssa.IrType.AtomicWidth{ .byte, .half, .word, .double };
+        const count = if (params.len != 0 and params[0] == ssa.IrType.AtomicWidth) widths.len else 1;
+        for (widths[0..count]) |width| for ([_][4]u5{ .{ 1, 2, 3, 4 }, .{ 30, 17, 9, 0 } }) |regs| for ([_]bool{ false, true }) |flag| {
             var args: std.meta.ArgsTuple(F) = undefined;
             var given: [4]u8 = undefined;
             var n: usize = 0;
@@ -160,6 +162,7 @@ test "every aarch64 encoder is decoded with the registers that it was given" {
                 },
                 bool => args[k] = flag,
                 arm.Cond => args[k] = .cc,
+                ssa.IrType.AtomicWidth => args[k] = width,
                 arm_enc.Precision => args[k] = if (flag) .double else .half,
                 arm_enc.BitRange => args[k] = arm_enc.BitRange.init(3, 9).?,
                 arm_enc.LogicalImm64 => args[k] = arm_enc.LogicalImm64.lowMask(255).?,
@@ -289,6 +292,7 @@ fn apply(in: *Inputs, op: ssa.Op) anyerror!?u32 {
         },
         .fn_ptr => try b.fnPtr(0),
         .call_indirect => try b.callIndirect(try in.p(2), .u64, &.{ try in.p(0), try in.p(1), try in.p(2) }),
+        .vector, .v128 => return null,
         .syscall => blk: {
             // Old caches carried SMULH in the reserved syscall namespace.
             const id = try b.syscall(0, &.{ try in.p(0), try in.p(1) });

@@ -1,0 +1,4 @@
+Package {
+    edition: "blaze-2027",
+    ..
+}

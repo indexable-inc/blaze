@@ -28,10 +28,11 @@ use blaze_hash::Fnv1a64;
 
 use super::{
     Exit, Waited,
-    run::{ChannelError, Message, PREFIX, Reaped, RunChild, RunError, RunFault, RunStep, RunWaited, whole_messages},
+    run::{ChannelError, Message, PREFIX, Reaped, RunChild, RunWaited, whole_messages},
 };
 use blaze_int::{Int, idx};
-use crate::{Stopped, procs::ProcId};
+use blaze_stop::Stopped;
+use blaze_process_effects::{ProcId, RunError, RunFault, RunStep};
 
 /// The longest a piece of a message takes to arrive after the one before it.
 pub const MOST_DELAY: Duration = Duration::from_millis(3);
@@ -205,7 +206,7 @@ impl<'s> SimChild<'s> {
     /// model refuses (a wait with no deadline is the bug the deadline exists for).
     fn until(&self, step: RunStep, deadline: Deadline) -> Result<Duration, RunError> {
         match deadline == Deadline::NEVER {
-            true => Err(self.error(step, RunFault::Stopped(Stopped::Deadline { span: "bstd::procs sim child: no deadline", at: deadline.get() }))),
+            true => Err(self.error(step, RunFault::Stopped(Stopped::Deadline { span: "blaze_runtime::procs sim child: no deadline", at: deadline.get() }))),
             false => Ok(deadline.get()),
         }
     }

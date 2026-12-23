@@ -1,12 +1,12 @@
-//! The process's side of the launcher `#[bstd::main]` makes (crate::grant): the run spec read
+//! The process's side of the launcher `#[blaze_runtime::main]` makes (crate::grant): the run spec read
 //! from file descriptor 3, the native world made from it, and `main` run on it. Rust std is
 //! named here as in the rest of `rt`: to open the descriptor, to read it with a deadline, and to
 //! hand a path to the driver.
 //!
 //! **File descriptor 3**, read only when
 //! [`SPEC_MARK`] says the parent put the spec there; without it the start is ordinary, and only
-//! what fills itself (and `Io`) is filled. Marked, it must hold `bstd spec\n` and a spec, or
-//! `bstd manifest\n`, written by the parent and closed: anything else, or nothing within
+//! what fills itself (and `Io`) is filled. Marked, it must hold the runtime spec\n` and a spec, or
+//! the runtime manifest\n`, written by the parent and closed: anything else, or nothing within
 //! [`SPEC_WAIT`], is a refusal naming it, never a start without it. It is opened as `/dev/fd/3`
 //! (on Linux a link to `/proc/self/fd/3`), so no `unsafe` adopts a descriptor.
 
@@ -21,12 +21,83 @@ use super::std::{self, io::Read as _};
 use crate::{
     entry::Status,
     grant::{Given, LaunchAlloc, Manifest, Prepared, Refused, main_of, prepare},
-    out::Stream,
+    io::Stream,
     spec::{RunSpec, SPEC_HEADER, SPEC_LIMITS},
 };
 
 use super::{Exit, error_line, open_native_heap, process_start, run_io, start_dir, write_out};
-use crate::{args::ArgList, env::Vars, grant::Started};
+use crate::{grant::Started, io::{ArgList, Vars}};
+
+use super::{AtExit, TelemetryOpts, block, open_native_with_telemetry, run_io_with};
+use crate::{cx::Cx, entry::Outcome, io::Io, mem::Heap};
+
+/// [`super::run_with_heap`] with the run's telemetry level chosen by the program from its arguments
+/// (D178; [`blaze_telemetry`], "Wiring", decision 3): `level` is called once, after the
+/// command line is read and before the world's workers or the pool exist, so every worker's
+/// cell is made at that level and nothing is raised after the start. It is a plain `fn`: it
+/// sees the arguments and nothing else (no environment, no clock; nothing ambient). From
+/// [`Level::Spans`](blaze_telemetry::Level::Spans) the report is written to standard error as
+/// text when the run ends: `main` returned, failed, or panicked; at `Totals` it is kept and
+/// written nowhere.
+pub fn run_with_heap_at<R: Outcome>(
+    os: &'static blaze_core::Os,
+    level: fn(&crate::args::Args) -> blaze_telemetry::Level,
+    main: impl FnOnce(&Cx, Io, Heap) -> R,
+) -> Exit {
+    run_from_start(os, process_start, level, main)
+}
+
+fn run_from_start<R: Outcome>(
+    os: &'static blaze_core::Os,
+    start: impl FnOnce() -> Result<&'static block::Block, String>,
+    level: fn(&crate::args::Args) -> blaze_telemetry::Level,
+    main: impl FnOnce(&Cx, Io, Heap) -> R,
+) -> Exit {
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    let _fault_report = blaze_core::interrupt::FaultReport::install();
+    let heap = crate::entry::process_heap();
+    let world = start().and_then(|block| {
+        let args = ArgList::process(block);
+        // clone: the arguments' list (a borrow of the start block), read once by `level`.
+        let chosen = level(&crate::args::Args::from_list(args.clone()));
+        let alloc = heap.shared();
+        let io = open_native_with_telemetry(
+            os,
+            args,
+            Vars::process(block),
+            start_dir(),
+            u8::MAX,
+            Some(TelemetryOpts { level: chosen, alloc }),
+            heap,
+        )?;
+        Ok((io, AtExit { level: chosen, alloc }))
+    });
+    let (world, at_exit) = match world {
+        Ok((io, at_exit)) => (Ok(io), Some(at_exit)),
+        Err(why) => (Err(why), None),
+    };
+    run_io_with(world, at_exit, move |cx, io| main(cx, io, heap))
+}
+
+/// Like [`crate::entry::run_with_heap_at`], using the C entry's arguments even when
+/// libSystem belongs to a different program hosting this one.
+///
+/// # Safety
+/// `argc` must be nonnegative and `argv` must contain that many pointers to immutable
+/// NUL-terminated strings that remain valid for the lifetime of this program.
+#[cfg(target_os = "macos")]
+#[expect(unsafe_code, reason = "the C entry lends its arguments for the life of the process")]
+pub unsafe fn run_with_argv<R: crate::entry::Outcome>(
+    os: &'static blaze_core::Os,
+    argc: core::ffi::c_int,
+    argv: *const *const core::ffi::c_char,
+    level: fn(&crate::args::Args) -> blaze_telemetry::Level,
+    main: impl FnOnce(&crate::cx::Cx, crate::io::Io, crate::mem::Heap) -> R,
+) -> Exit {
+    // SAFETY: the caller promises program-lifetime strings and a readable vector.
+    let start = || unsafe { block::read_argv(argc, argv) };
+    run_from_start(os, start, level, main)
+}
 
 /// How long the launcher waits for the parent to finish writing the spec and close its end.
 pub(crate) const SPEC_WAIT: Duration = Duration::from_secs(5);
@@ -34,7 +105,7 @@ pub(crate) const SPEC_WAIT: Duration = Duration::from_secs(5);
 /// Where file descriptor 3 is opened from.
 const SPEC_FD: &str = "/dev/fd/3";
 
-/// The process's `main` of a `#[bstd::main]` program: what file descriptor 3 asks, then
+/// The process's `main` of a `#[blaze_runtime::main]` program: what file descriptor 3 asks, then
 /// `main` with every parameter made, or the refusal and [`Status::REFUSED`].
 ///
 /// It reaches the OS's root itself: [`launch_with`], to which the program's entry hands it, is
@@ -48,7 +119,7 @@ pub fn launch<R: crate::entry::Outcome>(
 
 /// [`launch`] with the OS's root handed down by the program's entry, its `fn main`, where
 /// `blaze_core::Os::process()` is taken (D102, plan port27/bstd-capabilities.md P3): `os`
-/// makes the native world. The process's heap is taken here, by bstd's entry
+/// makes the native world. The process's heap is taken here, by runtime's entry
 /// (`entry::process_heap`, D120): every allocation the launcher makes is in it, and a
 /// `heap: Heap` parameter of `main` is handed it.
 pub fn launch_with<R: crate::entry::Outcome>(
@@ -198,7 +269,7 @@ fn launch_process<R: crate::entry::Outcome>(
             return Exit(Status::FAILED);
         }
     };
-    // The process's heap, taken by bstd's entry, once, and handed down (D120).
+    // The process's heap, taken by runtime's entry, once, and handed down (D120).
     let heap = crate::entry::process_heap();
     let alloc: SharedAlloc<'static> = heap.shared();
     // An ordinary start's spec holds no command line, environment or directory: the world reads
@@ -259,7 +330,7 @@ fn read_fd3() -> Result<Option<Vec<u8>>, String> {
             let mut why = String::new();
             let _ = core::fmt::Write::write_fmt(
                 &mut why,
-                format_args!("bstd: {SPEC_MARK} is `{}`, and its one value is `{SPEC_MARK_VALUE}`", mark.to_string_lossy()),
+                format_args!("runtime: {SPEC_MARK} is `{}`, and its one value is `{SPEC_MARK_VALUE}`", mark.to_string_lossy()),
             );
             return Err(why);
         }
@@ -270,7 +341,7 @@ fn read_fd3() -> Result<Option<Vec<u8>>, String> {
             let mut why = String::new();
             let _ = core::fmt::Write::write_fmt(
                 &mut why,
-                format_args!("bstd: {SPEC_MARK} says file descriptor 3 holds the run spec, and it cannot be opened ({error})"),
+                format_args!("runtime: {SPEC_MARK} says file descriptor 3 holds the run spec, and it cannot be opened ({error})"),
             );
             return Err(why);
         }
@@ -279,21 +350,21 @@ fn read_fd3() -> Result<Option<Vec<u8>>, String> {
     let (told, heard) = std::sync::mpsc::channel();
     // The read is on a thread of its own so its wait has a deadline (rule bounded-progress): a
     // parent that never closes its end leaves that thread blocked, and the process refuses.
-    let reader = std::thread::Builder::new().name("bstd-spec".into()).spawn(move || {
+    let reader = std::thread::Builder::new().name("runtime-spec".into()).spawn(move || {
         let mut bytes = Vec::new();
         let read = file.take(most).read_to_end(&mut bytes).map(|_| bytes);
         let _ = told.send(read);
     });
     if let Err(error) = reader {
         let mut why = String::new();
-        let _ = core::fmt::Write::write_fmt(&mut why, format_args!("bstd: the thread that reads the run spec did not start: {error}"));
+        let _ = core::fmt::Write::write_fmt(&mut why, format_args!("runtime: the thread that reads the run spec did not start: {error}"));
         return Err(why);
     }
     match heard.recv_timeout(SPEC_WAIT) {
         Ok(Ok(bytes)) => Ok(Some(bytes)),
         Ok(Err(error)) => {
             let mut why = String::new();
-            let _ = core::fmt::Write::write_fmt(&mut why, format_args!("bstd: file descriptor 3 could not be read: {error}"));
+            let _ = core::fmt::Write::write_fmt(&mut why, format_args!("runtime: file descriptor 3 could not be read: {error}"));
             Err(why)
         }
         Err(_) => {
@@ -301,7 +372,7 @@ fn read_fd3() -> Result<Option<Vec<u8>>, String> {
             let _ = core::fmt::Write::write_fmt(
                 &mut why,
                 format_args!(
-                    "bstd: file descriptor 3 is open and its writer did not close it within {}s: a run spec is written whole and the pipe closed",
+                    "runtime: file descriptor 3 is open and its writer did not close it within {}s: a run spec is written whole and the pipe closed",
                     SPEC_WAIT.as_secs()
                 ),
             );

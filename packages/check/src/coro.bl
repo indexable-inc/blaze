@@ -89,25 +89,30 @@ pub(crate) struct Coroutine {
 impl Coroutine {
     /// The coroutine that runs model thread `index`.
     pub(crate) fn new(stack_size: usize, index: usize) -> Result<Coroutine, String> {
-        // Finish fallible stack/fiber setup before transferring ownership to a raw pointer.
-        let stack = arch::Stack::new(stack_size)?;
-        let mut ctx = arch::Context::default();
-        ctx.prepare(&stack);
+        let task = Self::allocate(stack_size, index)?;
         ALL.with(|all| {
             let slot = all.get(index).ok_or_else(|| {
                 format!("blaze-check: a coroutine past the {MAX_THREADS} a model has")
             })?;
-            // alloc: a coroutine's shared state, once per model thread, kept across executions
-            let shared = Box::into_raw(Box::new(Shared {
-                job: None,
-                ended: None,
-                ctx,
-                index,
-                busy: false,
-            }));
-            slot.set(shared);
-            Ok(Coroutine { shared, stack })
+            slot.set(task.shared);
+            Ok(task)
         })
+    }
+
+    fn allocate(stack_size: usize, index: usize) -> Result<Coroutine, String> {
+        // Finish fallible stack/fiber setup before transferring ownership to a raw pointer.
+        let stack = arch::Stack::new(stack_size)?;
+        let mut ctx = arch::Context::default();
+        ctx.prepare(&stack);
+        // alloc: one stable address across all switches on this stack.
+        let shared = Box::into_raw(Box::new(Shared {
+            job: None,
+            ended: None,
+            ctx,
+            index,
+            busy: false,
+        }));
+        Ok(Coroutine { shared, stack })
     }
 
     /// Gives an idle coroutine its next job; it starts at the next [`Coroutine::resume`] or
@@ -683,5 +688,55 @@ pub(crate) struct Host;
 impl Host {
     pub(crate) fn new() -> Result<Host, String> {
         Ok(Host)
+    }
+}
+
+/// A guarded stack on the calling thread. It has no model thread number and
+/// can only yield to its owner. Drain suspended work before dropping the host.
+pub mod stack {
+    use super::{Coroutine, Job, Ran};
+    use core::task::Poll;
+
+    pub struct Host(super::Host);
+
+    impl Host {
+        pub fn new() -> Result<Self, String> {
+            if super::inside() {
+                return Err(String::from("cannot start a stack host inside a running stack"));
+            }
+            super::Host::new().map(Self)
+        }
+
+        pub fn start(&self, bytes: usize, body: impl FnOnce() + 'static) -> Result<Stack<'_>, String> {
+            let mut task = Coroutine::allocate(bytes, usize::MAX)?;
+            // alloc: the job lives until its stack first runs.
+            task.start(Job::Spawned(Box::new(body)))?;
+            Ok(Stack { task, _host: self })
+        }
+    }
+
+    pub struct Stack<'host> {
+        task: Coroutine,
+        _host: &'host Host,
+    }
+
+    impl Stack<'_> {
+        pub fn resume(&mut self) -> Poll<Result<(), super::Panic>> {
+            match self.task.resume().1 {
+                Ran::Suspended => Poll::Pending,
+                Ran::Finished(result) => Poll::Ready(result),
+            }
+        }
+    }
+
+    /// Outside a hosted job there is no owner to yield to.
+    pub fn suspend() -> bool {
+        let running = super::RUNNING.with(core::cell::Cell::get);
+        // SAFETY: on the running thread RUNNING holds the live stack or null.
+        if running.is_null() || unsafe { (*running).index } != usize::MAX {
+            return false;
+        }
+        super::suspend();
+        true
     }
 }

@@ -288,3 +288,75 @@ pub fn function(queue: anytype, frame: *Frame, dst: Slot, t: ty.Term) !void {
     try frame.write(try field(frame, ptr, 5, 7), 0);
     try frame.write(try field(frame, ptr, 6, 7), 0);
 }
+
+const DescError = @import("../types/query.zig").Error;
+const Def = @import("../ids.zig").Def;
+const lower = @import("../items/lower.zig");
+
+fn descriptionParts(ts: ty.Types, value: ty.Term) ?[]const ty.Arg {
+    const tree = ts.get(value);
+    if (tree != .ct_tree) return null;
+    return ts.items(tree.ct_tree.fields);
+}
+
+fn only(ts: ty.Types, value: ty.Term) ?ty.Term {
+    const row = descriptionParts(ts, value) orelse return null;
+    return if (row.len == 1) row[0].term() else null;
+}
+
+fn textOf(q: anytype, d: Def, value: ty.Term) DescError![]const u8 {
+    const bytes = descriptionParts(q.types, only(q.types, value) orelse return q.fail(d, "expected a string reference")) orelse return q.fail(d, "expected a string");
+    const buf = try q.a.alloc(u8, bytes.len);
+    defer q.a.free(buf);
+    for (bytes, buf) |byte, *out| {
+        const n = q.types.get(byte.term());
+        if (n != .ct_int or n.ct_int.ty != ty.Term.prim(.u8)) return q.fail(d, "expected string bytes");
+        out.* = @truncate(n.ct_int.w0);
+    }
+    return q.text(try q.symbol(buf));
+}
+
+/// Decode the reflection ABI only after ordinary constant evaluation. The
+/// tree already bounds the number and depth of recursive calls.
+pub fn describe(queue: anytype, d: Def, value: ty.Term, path: []const u8) DescError!ty.Term {
+    const q = queue.q;
+    const ts = queue.ts;
+    const row = descriptionParts(ts, value) orelse return q.fail(d, "expected TypeDesc");
+    if (row.len != 2) return q.fail(d, "expected a type description variant");
+    const tag = ts.get(row[0].term());
+    if (tag != .ct_int) return q.fail(d, "invalid type description tag");
+    const payload = row[1].term();
+    if (tag.ct_int.w0 == 2) {
+        const msg = try std.fmt.allocPrint(q.a, "E0080 {s}{s}", .{ path, try textOf(q, d, payload) });
+        defer q.a.free(msg);
+        return q.fail(d, msg);
+    }
+    const inner = only(ts, payload) orelse return q.fail(d, "invalid type description payload");
+    if (tag.ct_int.w0 == 0) {
+        const key = ts.get(inner);
+        if (key != .ct_int or key.ct_int.ty != ty.Term.prim(.u128)) return q.fail(d, "expected a reflected type identity");
+        const n = key.ct_int;
+        const id = n.w0 | (@as(u128, n.w1) << 32) | (@as(u128, n.w2) << 64) | (@as(u128, n.w3) << 96);
+        return queue.type_ids.get(id) orelse q.fail(d, "unknown reflected type identity");
+    }
+    if (tag.ct_int.w0 != 1) return q.fail(d, "invalid type description variant");
+    const fields = descriptionParts(ts, inner) orelse return q.fail(d, "expected a slice of fields");
+    const columns = try q.a.alloc(lower.Column, fields.len);
+    defer q.a.free(columns);
+    for (fields, columns, 0..) |item, *column, i| {
+        const pair = descriptionParts(ts, item.term()) orelse return q.fail(d, "expected a field description");
+        if (pair.len != 2) return q.fail(d, "expected a field name and type");
+        const name = try textOf(q, d, pair[0].term());
+        var lexed = try @import("../syntax/lexer.zig").lex(q.a, name);
+        defer lexed.deinit(q.a);
+        if (lexed.tokens.len != 2 or !lexed.tokens.items(.tag)[0].isIdentLike() or lexed.tokens.items(.len)[0] != name.len) {
+            const msg = try std.fmt.allocPrint(q.a, "E0080 {s}Record[{d}].name: invalid field `{s}`", .{ path, i, name });
+            defer q.a.free(msg);
+            return q.fail(d, msg);
+        }
+        const child = try std.fmt.allocPrint(q.a, "{s}Record[{d}].ty.", .{ path, i });
+        defer q.a.free(child);
+        column.* = .{ .name = name, .index = i, .value = try describe(queue, d, pair[1].term(), child) };
+    }
+    return lower.recordType(q, d, columns, path);
+}

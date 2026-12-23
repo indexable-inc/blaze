@@ -11,14 +11,14 @@ use blaze_core::{Completion, Done, Driver, Effect, FileName, LockMode, Tag};
 
 use super::{LendPlant, LentDriver};
 use crate::io::Io;
-use crate::path::Path;
+use blaze_path::Path;
 
 fn name(text: &str) -> FileName {
     FileName::new(text).expect("a name")
 }
 
 fn lent(io: &Io, plant: LendPlant) -> LentDriver {
-    let root = io.need_fs().expect("files").root();
+    let root = crate::fs::Fs::need(&io).expect("files").root();
     root.lend(&Path::new("store").expect("a path")).planted(plant)
 }
 

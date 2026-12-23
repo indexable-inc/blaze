@@ -8,7 +8,8 @@ use core::time::Duration;
 
 use blaze_core::{Done, Effect, wait::Deadline};
 
-use crate::{Stopped, cx::Cx, io::Io};
+use blaze_stop::Stopped;
+use crate::{cx::Cx, io::Io};
 
 /// A moment on the driver's monotonic clock, from when the driver began.
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Debug)]
@@ -99,16 +100,7 @@ impl Wall {
     }
 }
 
-/// When the process began against the driver's clock, read once as the world is made
-/// ([`crate::host::HostFacts::born`]).
-#[derive(Clone, PartialEq, Eq, Debug)] // clone: a test's description of a world
-pub enum Born {
-    /// The driver's clock began this long after the process did: 0 in the simulation, whose
-    /// process begins with its clock.
-    Before(Duration),
-    /// The system would not say when the process began: what it said.
-    Unknown(Arc<str>),
-}
+pub use crate::io::Born;
 
 /// [`Clock::since_process_start`] on a system that would not say when the process began.
 #[derive(Clone, PartialEq, Eq, Debug)] // clone: an error
@@ -118,13 +110,13 @@ pub struct ProcessStartUnknown {
 
 impl core::fmt::Display for ProcessStartUnknown {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
-        write!(f, "bstd::clock: when the process began is not known: {}", self.said)
+        write!(f, "runtime::clock: when the process began is not known: {}", self.said)
     }
 }
 
 impl core::error::Error for ProcessStartUnknown {}
 
-/// Reads the driver's clock: from [`Io::clock`].
+/// Reads the driver's clock: from [`crate::clock::Clock::of`].
 #[blaze::capability]
 #[derive(Clone)]
 pub struct Clock {
@@ -142,9 +134,9 @@ pub enum SleepError {
 impl core::fmt::Display for SleepError {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         match self {
-            SleepError::Stopped(stopped) => write!(f, "bstd::clock sleep: {stopped}"),
+            SleepError::Stopped(stopped) => write!(f, "blaze_runtime::clock sleep: {stopped}"),
             SleepError::Driver { span, said } => {
-                write!(f, "bstd::clock sleep of {span}: the driver said {said}")
+                write!(f, "blaze_runtime::clock sleep of {span}: the driver said {said}")
             }
         }
     }
@@ -166,7 +158,7 @@ impl Clock {
     #[blaze::nopanic]
     #[blaze::noalloc]
     #[blaze::nonblocking]
-    pub(crate) fn new(io: Io) -> Clock {
+    fn new(io: Io) -> Clock {
         Clock { io }
     }
 
@@ -253,3 +245,17 @@ mod tests {
         assert_eq!(late.since_epoch(), Duration::new(3, 500_000_000));
     }
 }
+
+impl Clock {
+    /// Acquire the clock capability if this world offers it.
+    pub fn of(io: &crate::io::Io) -> Option<Self> {
+        io.capability(|it| it.clock, Clock::new)
+    }
+
+    /// Require the clock capability, naming the missing offer on failure.
+    pub fn need(io: &crate::io::Io) -> Result<Self, crate::io::Missing> {
+        Self::of(io).ok_or(crate::io::Missing { capability: "clock" })
+    }
+}
+
+impl blaze_reach::Capability for Clock {}

@@ -7,9 +7,9 @@
 use std::time::Duration;
 
 use blaze_mem::Frame;
-use blaze_sim::{Config, Tape};
+use blaze_sim::{Broke, Config, Tape};
 
-use super::{check, control, root, world};
+use super::{control_case, root, world};
 use crate::{Plant, cx::Cx};
 
 /// A task's frame in this test: small, as its tasks allocate nothing.
@@ -51,9 +51,9 @@ fn plan(tape: &Tape) -> Plan {
     Plan { seed, makes }
 }
 
-fn run(plan: &Plan, plant: Plant) -> Result<(), String> {
+fn run(plan: &Plan, plant: Plant) -> Result<(), Broke> {
     let io = world(plan.seed, plant);
-    let clock = io.need_clock().map_err(|e| format!("harness: {e}"))?;
+    let clock = crate::clock::Clock::need(&io)?;
     let mut made: Vec<Cx> = vec![root(&io)];
     for (at, &(make, from)) in plan.makes.iter().enumerate() {
         let parent = &made[from];
@@ -62,19 +62,19 @@ fn run(plan: &Plan, plant: Plant) -> Result<(), String> {
             Make::Span => parent.span("child"),
             Make::Scope => parent.scoped(),
             Make::Task => {
-                let frame = Frame::with_reserve(FRAME, blaze_mem::Tag::Frames).map_err(|e| format!("harness: {e:?}"))?;
+                let frame = Frame::with_reserve(FRAME, blaze_mem::Tag::Frames).map_err(|e| Broke::Harness(format!("{e:?}")))?;
                 parent.task("task", frame, u32::try_from(at).expect("at most 32 contexts") + 1)
             }
         };
         if child.deadline() > parent.deadline() {
-            return Err(format!(
+            return Err(Broke::Oracle(format!(
                 "context {at} ({make:?} of context {from}) has deadline {:?}, later than its parent's {:?}",
                 child.deadline(),
                 parent.deadline()
-            ));
+            )));
         }
         if child.cancelled() != parent.cancelled() {
-            return Err(format!("context {at} ({make:?}) is cancelled where its parent is not, or the other way"));
+            return Err(Broke::Oracle(format!("context {at} ({make:?}) is cancelled where its parent is not, or the other way")));
         }
         made.push(child);
         // Time passes between makes, as it does in a program.
@@ -88,10 +88,10 @@ fn run(plan: &Plan, plant: Plant) -> Result<(), String> {
 /// before the one it was made from.
 #[test]
 fn a_child_context_never_has_a_later_deadline() {
-    blaze_sim::check(Config::cases(200), |tape| check(plan(tape), run));
+    blaze_sim::check(Config::cases(200), |tape| blaze_sim::case(plan(tape), Plant::None, run));
 }
 
 #[test]
 fn the_oracle_catches_until_that_widens() {
-    control(Plant::UntilWidens, plan, run);
+    control_case(Plant::UntilWidens, plan, run);
 }

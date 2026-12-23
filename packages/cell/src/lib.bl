@@ -15,19 +15,19 @@
 //! (`for<'id>`): inside, `'id` is a fresh lifetime no other value names (GhostCell's
 //! generative brand). `Brand` is invariant in `'id`, so a token of one scope can never be taken
 //! for another's, nor a nested scope's for its outer one's. `Token` is neither `Clone` nor
-//! `Copy`, its field is private, and nothing else in bstd makes one: no counter, no static,
+//! `Copy`, its field is private, and nothing else in the runtime makes one: no counter, no static,
 //! nothing at run time. A token, and every cell of its kind, cannot leave its scope, since the
 //! scope's result type cannot name `'id`.
 //!
-//! The one `unsafe` of bstd is in this file: the two views of a cell's value through its
+//! The one `unsafe` of the runtime is in this file: the two views of a cell's value through its
 //! token, and the `Sync` of a cell.
 //!
-//! Two live `get_mut` through one token are refused as the crate compiles (E0499). bstd builds
+//! Two live `get_mut` through one token are refused as the crate compiles (E0499). The runtime builds
 //! with `doctest = false`, so this example is compiled as `refusals/token_two_borrows.rs`, by
 //! `tests/refusals.rs`.
 //!
 //! ```compile_fail,E0499
-//! use bstd::cell::{Token, TokenCell};
+//! use blaze_cell::{Token, TokenCell};
 //!
 //! Token::scope(|mut token| {
 //!     let a = TokenCell::new(1);

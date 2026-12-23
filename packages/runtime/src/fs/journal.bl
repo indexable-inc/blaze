@@ -24,7 +24,7 @@
 //! fseventsd reads the kernel's one queue in order), so every write made before this call is in
 //! the returned names.
 //!
-//! Every wait is the task's ([`Cx::wait`], its deadline): a deadline that passes is the
+//! Every wait is the task's ([`Io::wait`], its deadline): a deadline that passes is the
 //! refusal [`FsKind::Stopped`], with the watch ended.
 //!
 //! **Held.** [`Dir::hold_changes`] makes the same stream once and keeps it ([`HeldChanges`]):
@@ -212,7 +212,7 @@ pub enum JournalError {
 impl core::fmt::Display for JournalError {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         match self {
-            JournalError::NoJournal { dir } => write!(f, "bstd::fs changes_since of {dir}: {}", Lost::NoJournal),
+            JournalError::NoJournal { dir } => write!(f, "blaze_runtime::fs changes_since of {dir}: {}", Lost::NoJournal),
             JournalError::Failed(error) => write!(f, "{error}"),
         }
     }
@@ -259,7 +259,7 @@ impl<P: Rights> Dir<P> {
         let mut skip_flush = false;
         let history = cx.span("journal: the history told, to HistoryDone");
         loop {
-            match history.wait(&self.io, tag, Ends::Watch) {
+            match self.io.wait(&history, tag, Ends::Watch) {
                 Ok(Done::Journaled(batch)) => {
                     let caught_up = batch.caught_up;
                     let at = ns_between(started, self.io.now());
@@ -305,7 +305,7 @@ impl<P: Rights> Dir<P> {
             let written = self.io.now();
             changes.times.cookie_write_ns = ns_between(writing, written);
             let barrier = cx.span("journal: the flush's cookie heard (the barrier)");
-            match barrier.wait(&self.io, flush, Ends::Once) {
+            match self.io.wait(&barrier, flush, Ends::Once) {
                 Ok(Done::Flushed) => changes.times.cookie_heard_ns = ns_between(written, self.io.now()),
                 Ok(done) => {
                     self.abandon(tag);
@@ -329,7 +329,7 @@ impl<P: Rights> Dir<P> {
         changes.times.stop_ns = ns_between(stopping, stopped);
         let ending = cx.span("journal: the stream ended");
         loop {
-            match ending.wait(&self.io, tag, Ends::Watch) {
+            match self.io.wait(&ending, tag, Ends::Watch) {
                 Ok(Done::Unwatched) => {
                     changes.times.end_ns = ns_between(stopped, self.io.now());
                     break;
@@ -385,7 +385,7 @@ impl<P: Rights> Dir<P> {
         let mut first = self.none_at(Cursor::None);
         let history = cx.span("journal: the held stream in place, to HistoryDone");
         loop {
-            match history.wait(&self.io, tag, Ends::Watch) {
+            match self.io.wait(&history, tag, Ends::Watch) {
                 Ok(Done::Journaled(batch)) => {
                     let caught_up = batch.caught_up;
                     take(&mut first, *batch);
@@ -450,7 +450,7 @@ impl<P: Rights> HeldChanges<'_, P> {
         let written = self.dir.io.now();
         changes.times.cookie_write_ns = ns_between(writing, written);
         let barrier = cx.span("journal: the held stream's cookie heard (the barrier)");
-        match barrier.wait(&self.dir.io, flush, Ends::Once) {
+        match self.dir.io.wait(&barrier, flush, Ends::Once) {
             Ok(Done::Flushed) => changes.times.cookie_heard_ns = ns_between(written, self.dir.io.now()),
             Ok(done) => {
                 let error = unexpected(FsOp::Journal, &self.dir.base, done);
@@ -475,7 +475,7 @@ impl<P: Rights> HeldChanges<'_, P> {
         let _same = self.dir.io.submit(|_fresh| Effect::Unwatch { tag });
         let ending = cx.span("journal: the held stream ended");
         loop {
-            match ending.wait(&self.dir.io, tag, Ends::Watch) {
+            match self.dir.io.wait(&ending, tag, Ends::Watch) {
                 Ok(Done::Unwatched) => return Ok(()),
                 Ok(Done::Journaled(_)) => {}
                 Ok(done) => return Err(JournalError::Failed(unexpected(FsOp::Journal, &self.dir.base, done))),

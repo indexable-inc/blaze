@@ -166,6 +166,7 @@ fn typeOrConst(p: *P) E!t.Index {
     // A captured expression or type keeps its group; its first token tells them apart.
     var i: u32 = 0;
     while (p.peek(i) == .open_none) i += 1;
+    if (p.peek(i) == .l_brace and p.tokens.editionAt(p.pos + i).isBlaze() and p.identAt(i + 1) and p.peek(i + 2) == .colon) return types.ty(p);
     return switch (p.peek(i)) {
         .minus, .l_brace => constArgument(p),
         else => |tag| if (P.isLiteral(tag)) constArgument(p) else types.ty(p),
@@ -295,6 +296,7 @@ pub fn singleBound(p: *P) E!t.Index {
     } else flags.is_const = p.eat(.kw_const);
     flags.maybe = p.eat(.question);
     flags.negative = p.eat(.bang);
+    if (p.tag() == .kw_async) try p.rustWaiting("use an ordinary closure for work that may wait");
     flags.is_async = p.eat(.kw_async);
     if (bind.len == 0 and p.tag() == .kw_for) bind = try binder(p);
     const trait = try path(p, .ty);

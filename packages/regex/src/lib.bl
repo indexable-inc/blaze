@@ -1,3 +1,5 @@
+//! Compile expressions at runtime and capture matches. Use automaton for fixed pattern sets.
+//!
 //! Pure `#![no_std]` linear-time Thompson NFA / PikeVM regular expression engine and AST.
 //!
 //! Each search visits `O(n * m)` states (where `n` is the input length and `m` is the
@@ -93,7 +95,7 @@ impl RegexLimits {
         most_steps: 10_000_000,
     };
 
-    /// Alias matching `blaze_json::Limits::SHIPPED` and `bstd::diff::ParsePatchLimits::SHIPPED`.
+    /// Alias matching `blaze_json::Limits::SHIPPED` and `blaze_diff::ParsePatchLimits::SHIPPED`.
     pub const SHIPPED: Self = Self::USUAL;
 }
 
@@ -163,94 +165,94 @@ impl fmt::Display for RegexError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self.kind {
             RegexErrorKind::PatternTooLarge { bytes, limit } => {
-                write!(f, "bstd::regex: pattern size {bytes} bytes exceeds limit {limit}")
+                write!(f, "regex: pattern size {bytes} bytes exceeds limit {limit}")
             }
             RegexErrorKind::NestingTooDeep { limit } => {
-                write!(f, "bstd::regex: byte {}: group nesting exceeds limit {limit}", self.offset)
+                write!(f, "regex: byte {}: group nesting exceeds limit {limit}", self.offset)
             }
             RegexErrorKind::UnclosedGroup => {
-                write!(f, "bstd::regex: byte {}: unclosed group `(`", self.offset)
+                write!(f, "regex: byte {}: unclosed group `(`", self.offset)
             }
             RegexErrorKind::UnexpectedCloseParen => {
-                write!(f, "bstd::regex: byte {}: unexpected closing `)`", self.offset)
+                write!(f, "regex: byte {}: unexpected closing `)`", self.offset)
             }
             RegexErrorKind::UnclosedClass => {
-                write!(f, "bstd::regex: byte {}: unclosed character class `[`", self.offset)
+                write!(f, "regex: byte {}: unclosed character class `[`", self.offset)
             }
             RegexErrorKind::InvalidClassRange { start, end } => {
                 write!(
                     f,
-                    "bstd::regex: byte {}: invalid character class range `{start}-{end}`",
+                    "regex: byte {}: invalid character class range `{start}-{end}`",
                     self.offset
                 )
             }
             RegexErrorKind::InvalidEscape => {
-                write!(f, "bstd::regex: byte {}: invalid escape sequence", self.offset)
+                write!(f, "regex: byte {}: invalid escape sequence", self.offset)
             }
             RegexErrorKind::BackreferenceNotRegular => {
                 write!(
                     f,
-                    "bstd::regex: byte {}: backreferences (`\\1`..`\\9`) are non-regular and not supported",
+                    "regex: byte {}: backreferences (`\\1`..`\\9`) are non-regular and not supported",
                     self.offset
                 )
             }
             RegexErrorKind::LookaroundNotRegular => {
                 write!(
                     f,
-                    "bstd::regex: byte {}: lookaround assertions (`(?=...)`, `(?!...)`, `(?<=...)`, `(?<!...)`) are non-regular and not supported",
+                    "regex: byte {}: lookaround assertions (`(?=...)`, `(?!...)`, `(?<=...)`, `(?<!...)`) are non-regular and not supported",
                     self.offset
                 )
             }
             RegexErrorKind::InvalidCaptureName => {
                 write!(
                     f,
-                    "bstd::regex: byte {}: invalid or unterminated capture group name in `(?<name>...)`",
+                    "regex: byte {}: invalid or unterminated capture group name in `(?<name>...)`",
                     self.offset
                 )
             }
             RegexErrorKind::DuplicateCaptureName => {
                 write!(
                     f,
-                    "bstd::regex: byte {}: duplicate capture group name",
+                    "regex: byte {}: duplicate capture group name",
                     self.offset
                 )
             }
             RegexErrorKind::InvalidQuantifier => {
-                write!(f, "bstd::regex: byte {}: invalid quantifier", self.offset)
+                write!(f, "regex: byte {}: invalid quantifier", self.offset)
             }
             RegexErrorKind::InvalidFlag => {
-                write!(f, "bstd::regex: byte {}: invalid inline flag", self.offset)
+                write!(f, "regex: byte {}: invalid inline flag", self.offset)
             }
             RegexErrorKind::TooManyStates { limit } => {
                 write!(
                     f,
-                    "bstd::regex: byte {}: compiled NFA exceeded state limit ({limit})",
+                    "regex: byte {}: compiled NFA exceeded state limit ({limit})",
                     self.offset
                 )
             }
             RegexErrorKind::TooManyCaptures { limit } => {
                 write!(
                     f,
-                    "bstd::regex: byte {}: capturing group count exceeded limit ({limit})",
+                    "regex: byte {}: capturing group count exceeded limit ({limit})",
                     self.offset
                 )
             }
             RegexErrorKind::RepeatTooLarge { count, limit } => {
                 write!(
                     f,
-                    "bstd::regex: byte {}: repetition count {count} exceeds limit {limit}",
+                    "regex: byte {}: repetition count {count} exceeds limit {limit}",
                     self.offset
                 )
             }
             RegexErrorKind::StepLimitExceeded { steps, limit } => {
                 write!(
                     f,
-                    "bstd::regex: byte {}: match exceeded step budget ({steps} / {limit})",
+                    "regex: byte {}: match exceeded step budget ({steps} / {limit})",
                     self.offset
                 )
             }
             RegexErrorKind::Alloc(err) => {
-                write!(f, "bstd::regex: allocation failed ({err})")
+                write!(f, "regex: allocation failed ({err})")
             }
         }
     }
@@ -352,6 +354,7 @@ pub struct Regex<A: Allocator> {
 }
 
 impl<A: Allocator> Drop for Regex<A> {
+    #[blaze::consumes]
     fn drop(&mut self) {
         let erased = Erased::new(&self.nfa.storage);
         replace_linear(&mut self.named_captures, cap::Vec::new()).drop_with(erased.handle());

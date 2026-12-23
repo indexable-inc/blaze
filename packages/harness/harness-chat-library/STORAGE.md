@@ -1,6 +1,6 @@
 # Replacing Harness SQLite storage
 
-Keep rusqlite until the following contracts have replacements. [Kv](/packages/bstd/src/kv.rs)
+Keep rusqlite until the following contracts have replacements. [Kv](/packages/kv/src/lib.bl)
 publishes one key at a time and [rows](/packages/rows/src/storage.rs) publishes complete
 files. Neither alone commits a row, its unique keys and its search postings together.
 [Search](/packages/search/src/lib.rs) uses different normalization, BM25F and rank
@@ -27,7 +27,7 @@ A replacement currently adds code even if all relational queries become row filt
   with every eligible stream marked. Find distinct finished roots with unmarked
   streams. Publish the durable archive before committing all marks and paths,
   then permit raw file removal. Clear legacy chat marks only in the new store.
-* [Chat index](src/index.rs) uses WAL and FULL sync. Keep every documents
+* [Chat index](/packages/harness/harness-chat-library/src/index.bl) uses WAL and FULL sync. Keep every documents
   column, including source stamps, original body, rowid and CBOR descriptor.
   Upsert by path. Commit postings with insert, delete or change of title, chat
   id or body, as the three triggers do. Patch metadata by session key or
@@ -57,7 +57,7 @@ A replacement currently adds code even if all relational queries become row filt
    field frequencies, lengths and document counts for ascending SQLite
    `bm25` with title, chat id and body weights 12, 16 and 1. Match
    `snippet(documents_fts,2,'','',' … ',80)`, trim and cap at 1600 characters.
-   Compare ordered keys and excerpts against existing [image tests](src/index/tests.rs)
+   Compare ordered keys and excerpts against existing [image tests](/packages/harness/harness-chat-library/src/index/tests.bl)
    plus duplicate, accent, prefix, tied-score and long-body fixtures.
 
 ## Import and cutover
@@ -80,7 +80,7 @@ A replacement currently adds code even if all relational queries become row filt
    leave originals untouched. Crash-test restart before and after publication,
    including WAL-only commits, corrupt images and disk full. Verify original
    bytes and filenames remain unchanged.
-4. Switch [metadata](src/metadata.rs) to the new object snapshot for Claude and
+4. Switch [metadata](/packages/harness/harness-chat-library/src/metadata.bl) to the new object snapshot for Claude and
    Codex id, name, cwd and meta. Codex's newest numeric state_N.sqlite remains
    an ongoing external input. Support live read-only no-follow access, schema
    discovery via table_info(threads), required id/title, nonempty name over

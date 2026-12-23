@@ -17,7 +17,8 @@ use blaze_core::{Done, Effect};
 use blaze_text::{Put, Show, Writes as _};
 
 use super::{Dir, Durable, FsError, FsOp, Look, ReadWrite, Rights, Unsynced, barrier_wait, call, flush_wait, started, unexpected};
-use crate::{cx::Cx, path::Path};
+use blaze_path::Path;
+use crate::cx::Cx;
 
 /// Permission bits (`0o777`), with the set-user-id, set-group-id and sticky bits (`0o7000`):
 /// what a `chmod` sets, and nothing else.
@@ -33,7 +34,7 @@ pub struct ModeError {
 
 impl Show for ModeError {
     fn show<P: Put + ?Sized>(&self, out: &mut P) {
-        out.str("bstd::fs FileMode::new: the bits 0o");
+        out.str("blaze_runtime::fs FileMode::new: the bits 0o");
         put_octal(out, self.given);
         out.str(" go above 0o7777 (a file's type, or no bit of a mode)");
     }
@@ -58,7 +59,7 @@ fn put_octal<P: Put + ?Sized>(out: &mut P, value: u32) {
 }
 
 impl FileMode {
-    /// Read and write for the owner, read for the rest: what bstd makes a file with.
+    /// Read and write for the owner, read for the rest: what runtime makes a file with.
     pub const FILE: FileMode = FileMode(0o644);
     /// Read, write and run for the owner, read and run for the rest: an executable's.
     pub const EXECUTABLE: FileMode = FileMode(0o755);
@@ -170,7 +171,7 @@ mod tests {
     fn the_bits_set_are_the_bits_held() {
         let io = Io::sim(31);
         let Ok(cx) = io.cx(Duration::from_secs(600), TASK_FRAME) else { panic!("a test's root frame") };
-        let Ok(fs) = io.need_fs() else { panic!("Io::sim offers fs") };
+        let Ok(fs) = crate::fs::Fs::need(&io) else { panic!("Io::sim offers fs") };
         let dir = fs.root();
         let at = path("run.sh");
         if dir.publish_synced(&cx, &at, Content::bytes(b"#!/bin/sh\n")).is_err() {
@@ -196,7 +197,7 @@ mod tests {
     fn a_look_at_nothing_is_gone() {
         let io = Io::sim(32);
         let Ok(cx) = io.cx(Duration::from_secs(600), TASK_FRAME) else { panic!("a test's root frame") };
-        let Ok(fs) = io.need_fs() else { panic!("Io::sim offers fs") };
+        let Ok(fs) = crate::fs::Fs::need(&io) else { panic!("Io::sim offers fs") };
         let dir = fs.root();
         let Ok(seen) = dir.look(&cx, &path("nothing")) else { panic!("a look is not refused for nothing there") };
         assert_eq!(seen.look.kind, EntryKind::Gone);

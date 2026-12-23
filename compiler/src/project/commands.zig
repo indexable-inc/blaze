@@ -72,14 +72,33 @@ const timing = @import("../accel/platform.zig").timing;
 // Only the sequential driver enters this scope. Workers receive the pool explicitly.
 threadlocal var active: ?*Persistent = null;
 
+fn testLibrary() ?*Library {
+    if (!builtin.is_test) return null;
+    const p = active orelse return null;
+    return if (p.test_home != null) p.lib.? else null;
+}
+
 pub const Persistent = struct {
     lease: pool.SharedPoolLease,
     memory: std.heap.ArenaAllocator = .init(general),
     lib: ?*Library = null,
     key: S = "",
+    test_home: if (builtin.is_test) ?S else void = if (builtin.is_test) null else {},
 
     pub fn init(io: Io) !Persistent {
         return .{ .lease = try pool.acquirePool(io, try threads()) };
+    }
+    /// Integration tests that inspect and then run a package share one indexed
+    /// standard library. Keep their generated cells under the test directory.
+    pub fn loadTestLibrary(p: *Persistent, home: S) !void {
+        const io = std.testing.io;
+        const a = p.memory.allocator();
+        const source = @import("../fast/os_fast.zig").envVar("BLAZE_STD") orelse try session.pinned(a);
+        const lib = try a.create(Library);
+        lib.* = try Library.open(a, general, io, source, .to(checked.triple()), null, p.lease.pool);
+        p.lib = lib;
+        _ = try lib.index(a, general, @intCast(p.lease.pool.threadCount()));
+        p.test_home = home;
     }
     pub fn enter(self: *Persistent) void {
         std.debug.assert(active == null);
@@ -484,6 +503,7 @@ fn loadFailure(a: A, w: *Io.Writer, rows: ?*Rows, action: S, dir: S, err: anyerr
 }
 
 pub const Command = union(enum) {
+    commands: struct { filter: S, collect: *const fn (A, Io, *Io.Writer, *Rows, S) anyerror!u8 },
     check: struct { dir: S, from: From, stays: bool },
     build: BuildOptions,
     tests: struct { options: TestOptions, args: []const S },
@@ -493,6 +513,7 @@ pub const Command = union(enum) {
     pub fn execute(command: Command, io: Io, w: *Io.Writer, initial: Rows) !Result {
         var rows = initial;
         const status = switch (command) {
+            .commands => |o| try o.collect(rows.a, io, w, &rows, o.filter),
             .check => |o| try checkRows(io, o.dir, o.from, w, &rows, o.stays),
             .build => |o| try buildRows(io, o, w, &rows),
             .tests => |o| try runTestsRows(io, o.options, o.args, w, &rows),
@@ -515,7 +536,7 @@ pub fn checkRows(io: Io, dir: S, from: From, w: *Io.Writer, requested: ?*Rows, s
     const rows = requested orelse &local;
     const lease = try acquire(io);
     defer lease.release();
-    const l = load(a, io, null, dir, checked, lease.pool, w, .{ .rows = rows, .from = from, .depth = .flow }) catch |err| {
+    const l = load(a, io, testLibrary(), dir, checked, lease.pool, w, .{ .rows = rows, .from = from, .depth = .flow }) catch |err| {
         if (err == error.Unchanged) return 0;
         return loadFailure(a, w, rows, "checked", dir, err);
     };
@@ -543,7 +564,7 @@ pub fn checkRows(io: Io, dir: S, from: From, w: *Io.Writer, requested: ?*Rows, s
 pub fn inspect(a: A, io: Io, dir: S, member: ?S, w: *Io.Writer, request: anytype) !u8 {
     const lease = try acquire(io);
     defer lease.release();
-    var opened = openQueries(a, io, null, dir, checked, lease.pool, w, .{ .from = .fresh, .goal = .items, .member = member, .depth = .types }) catch |err| {
+    var opened = openQueries(a, io, testLibrary(), dir, checked, lease.pool, w, .{ .from = .fresh, .goal = .items, .member = member, .depth = .types }) catch |err| {
         if (err == error.NoItemTarget) {
             try w.print("no target for {s}. Use -p with a workspace member that has a library or binary.\n", .{member orelse dir});
             return 1;
@@ -712,19 +733,27 @@ fn done(l: *Library, w: *Io.Writer, stays: bool) void {
 }
 
 const samples = @import("../ir/opt/profile.zig");
+pub fn sampleProgram(a: A, q: anytype, product: *const mono.Product, target: Target) !samples.Program {
+    const symbols = try @import("../rust/mono/symbols.zig").of(a, q, product.owners, product.module.functions.items.len);
+    return .{ .module = &product.module, .target = target.triple(), .symbols = symbols };
+}
+
 const Optimization = struct {
     goal: native.Goal,
     counts: ?S = null,
-    map: ?*ProfileMap = null,
+    project_samples: bool = false,
+    opportunistic: bool = false,
+    map: ?*S = null,
 
     fn identity(opt: Optimization, a: A, key: S) !S {
         const data = opt.counts orelse return key;
-        return std.fmt.allocPrint(a, "samples {x} {s}", .{ std.hash.Wyhash.hash(0, data), key });
+        return std.fmt.allocPrint(a, "{s} {x} {s}", .{ if (opt.project_samples) "bodies" else "samples", std.hash.Wyhash.hash(0, data), key });
     }
 };
 
 pub const BuildOptions = struct {
     profile: ?union(enum) { counts: S, map: S } = null,
+    sample_run: bool = false,
     goal: native.Goal = .build,
     limits: []const caps.Limit = &.{},
     caps_default: ?u16 = null,
@@ -796,7 +825,7 @@ pub const BuildOptions = struct {
             .build => "",
             inline .speed, .size => |goal| @tagName(goal) ++ " ",
         };
-        return std.fmt.allocPrint(a, "{s}{s}{t} {} {} {} {s} {s}{s}{s}", .{ prefix, if (o.single_package) "package " else "", target, o.tests, o.stored_macros, o.each, o.until orelse "", o.bin orelse "", if (o.module == null) "" else " module ", o.module orelse "" });
+        return std.fmt.allocPrint(a, "{s}{s}{s}{t} {} {} {} {s} {s}{s}{s}", .{ if (o.sample_run) "sample-map " else "", prefix, if (o.single_package) "package " else "", target, o.tests, o.stored_macros, o.each, o.until orelse "", o.bin orelse "", if (o.module == null) "" else " module ", o.module orelse "" });
     }
 };
 
@@ -854,6 +883,7 @@ const Permissions = struct {
 
 /// `blaze run`'s words before `--`: those of a build, and what the program is given.
 pub const RunOptions = struct {
+    input_file: ?Io.File = null,
     input: ?S = null,
     output: ?Io.File = null,
     errors: ?Io.File = null,
@@ -983,10 +1013,11 @@ pub fn run(io: Io, given: RunOptions, args: []const S, w: *Io.Writer) !u8 {
     if (given.saved) return error.UnresolvedGrants;
     const isolated = try fetched(a, io, &o, w);
     const others = isolated or given.restricted;
+    o.sample_run = !others and o.goal != .size and Target.host == .aarch64_macos;
     const lease = try acquire(io);
     // `keep` uses it too.
     defer lease.release();
-    const made = try make(a, io, try store(o), null, o, lease.pool, w);
+    const made = try make(a, io, try store(o), testLibrary(), o, lease.pool, w);
     // The program does not wait for this.
     defer if (made.library) |l| done(l, w, o.stays);
     if (made.status != 0) return made.status;
@@ -996,12 +1027,15 @@ pub fn run(io: Io, given: RunOptions, args: []const S, w: *Io.Writer) !u8 {
     }
     try w.flush();
     const started: []const S = if (given.restricted and !isolated) &.{"."} else &.{};
-    return confined.run(a, io, .{
+    var captured: S = "";
+    const status = try confined.run(a, io, .{
+        .sample_report = if (o.sample_run and !made.alone) &captured else null,
         .package = if (isolated or made.alone) null else made.dir,
         .isolated = isolated,
         .protected = if (isolated) try std.fs.path.join(a, &.{ try userHome(), ".blaze" }) else null,
         .keep = others,
         .input = if (isolated and !given.stdin) "" else given.input,
+        .input_file = given.input_file,
         .output = given.output,
         .errors = given.errors,
         .read = try std.mem.concat(a, S, &.{ started, given.read }),
@@ -1009,6 +1043,32 @@ pub fn run(io: Io, given: RunOptions, args: []const S, w: *Io.Writer) !u8 {
         .net = given.net or !others,
         .env = if (others) given.env else null,
     }, made.programs[0], args);
+    if (status == 0 and captured.len != 0) {
+        const counts = importSamples(a, io, made.programs[0], captured) catch return status;
+        saveSamples(io, made.dir, "run-samples", counts) catch {};
+    }
+    return status;
+}
+
+fn importSamples(a: A, io: Io, file: S, captured: S) !S {
+    const map_file = try std.mem.concat(a, u8, &.{ file, ".sample-map" });
+    const map = try Io.Dir.cwd().readFileAlloc(io, map_file, a, .limited(samples.max_bytes));
+    return @import("sample_report.zig").convert(a, map, captured);
+}
+
+fn saveSamples(io: Io, root: S, name: S, counts: S) !void {
+    const package = try Io.Dir.cwd().openDir(io, root, .{});
+    defer package.close(io);
+    try publishSamples(io, package, name, counts);
+}
+
+pub fn publishSamples(io: Io, package: Io.Dir, name: S, counts: S) !void {
+    const dir = try package.createDirPathOpen(io, ".blaze", .{ .open_options = .{ .follow_symlinks = false } });
+    defer dir.close(io);
+    var tmp = try dir.createFileAtomic(io, name, .{ .replace = true, .permissions = .fromMode(0o600) });
+    defer tmp.deinit(io);
+    try tmp.file.writeStreamingAll(io, counts);
+    try tmp.replace(io);
 }
 
 /// Builds the package's tests and runs them, one program after the other. The status is the first that is not 0.
@@ -1051,6 +1111,7 @@ fn runTestsRows(io: Io, asked: TestOptions, args: []const S, w: *Io.Writer, requ
 fn runMade(a: A, io: Io, made: Made, asked: TestOptions, args: []const S, w: *Io.Writer) !u8 {
     if (asked.why) for (made.started) |exe| try passed.explainProgram(a, io, exe, w);
     var status: u8 = 0;
+    var sampled: std.ArrayList(u8) = .empty;
     for (made.programs) |file| {
         var env = try confined.environment(a);
         _ = try confined.programPaths(a, io, &env, made.started);
@@ -1076,6 +1137,8 @@ fn runMade(a: A, io: Io, made: Made, asked: TestOptions, args: []const S, w: *Io
             try passed.tell(a, io, file, p, folder, &retries);
             const launch = now();
             var may: confined.May = .{ .package = if (made.alone) null else made.dir, .test_of = made.started, .told = folder, .quiet = asked.quiet, .input = if (asked.build.rows) |rows| (if (rows.count_only) null else "") else null };
+            var captured: S = "";
+            if (!made.alone and asked.build.goal != .size and Target.host == .aarch64_macos) may.sample_report = &captured;
             const said = if (asked.capture) |out| try runCaptured(a, io, &may, folder, file, args, out, w) else try confined.run(a, io, may, file, args);
             if (asked.why) {
                 const why = Io.Dir.cwd().readFileAlloc(io, try std.fs.path.join(a, &.{ folder, "outside" }), a, .limited(1 << 20)) catch |err| if (err == error.FileNotFound) "" else return err;
@@ -1094,6 +1157,10 @@ fn runMade(a: A, io: Io, made: Made, asked: TestOptions, args: []const S, w: *Io
                 try w.print("the next run runs all of these again, because what passed is not written: {t}\n", .{err});
             };
             const verdict: u8 = if (retries.failed) 101 else said;
+            if (verdict == 0 and captured.len != 0) {
+                const counts = importSamples(a, io, file, captured) catch "";
+                if (counts.len <= samples.max_bytes - sampled.items.len) sampled.appendSlice(a, counts) catch {};
+            }
             if (verdict != 0) if (asked.build.rows) |result| try result.add(.{
                 .crate = std.fs.path.basename(file),
                 .file = file,
@@ -1104,6 +1171,7 @@ fn runMade(a: A, io: Io, made: Made, asked: TestOptions, args: []const S, w: *Io
             break;
         }
     }
+    if (sampled.items.len != 0) saveSamples(io, made.dir, "test-samples", sampled.items) catch {};
     return status;
 }
 
@@ -1187,20 +1255,35 @@ fn store(o: BuildOptions) !S {
 /// `home` holds the machine code of earlier builds. Without `lib`, for this machine, it loads the library.
 pub fn make(a: A, io: Io, home: S, lib: ?*Library, o: BuildOptions, workers: *pool.WorkPool, w: *Io.Writer) !Made {
     const target = o.target orelse Target.host orelse return error.GapNativeTarget;
-    var map: ProfileMap = undefined;
+    var map: ?ProfileMap = null;
     var optimization = Optimization{ .goal = o.goal };
     if (o.profile) |profile| {
         if (o.goal != .speed or o.module != null or o.tests) return error.InvalidProfileOptions;
         switch (profile) {
             .map => |file| {
                 map = .{ .file = file };
-                optimization.map = &map;
+                optimization.map = &map.?.template;
             },
-            .counts => |file| optimization.counts = Io.Dir.cwd().readFileAlloc(io, file, a, .limited(samples.max_bytes)) catch |err| {
+            .counts => |file| optimization.counts = if (std.mem.eql(u8, file, "none")) null else Io.Dir.cwd().readFileAlloc(io, file, a, .limited(samples.max_bytes)) catch |err| {
                 try notDone(a, w, "read", file, err);
                 return .{ .status = 2 };
             },
         }
+    } else if (o.goal == .speed and o.module == null and !o.tests) {
+        const file = try std.fs.path.join(a, &.{ o.dir, ".blaze-samples" });
+        optimization.counts = Io.Dir.cwd().readFileAlloc(io, file, a, .limited(samples.max_bytes)) catch |err| switch (err) {
+            error.FileNotFound, error.NotDir => null,
+            else => {
+                try notDone(a, w, "read", file, err);
+                return .{ .status = 2 };
+            },
+        };
+        for ([_]S{ "live-samples", "test-samples", "run-samples" }) |name| {
+            const sample_file = try std.fs.path.join(a, &.{ o.dir, ".blaze", name });
+            const window = Io.Dir.cwd().readFileAlloc(io, sample_file, a, .limited(samples.max_bytes)) catch continue;
+            optimization.counts = if (optimization.counts) |manual| try std.mem.concat(a, u8, &.{ manual, "\n", window }) else window;
+        }
+        optimization.project_samples = optimization.counts != null;
     }
     var built: Built = .{ .what = try optimization.identity(a, try o.identity(a, target)) };
     // The library of a caller has no record of what it used, and `-o` is a place from the current directory.
@@ -1272,7 +1355,11 @@ pub fn make(a: A, io: Io, home: S, lib: ?*Library, o: BuildOptions, workers: *po
             break :blk try placeFor(a, io, l.dir, try @import("../rust/package/units.zig").program(a, l.dir, place, target.triple()));
         };
         var dest: TestOutput = .{ .file = out, .name = name, .goal = o.goal };
-        const p = try checkedProgram(a, io, home, target, l.db, l.package.plan.built[i].?, workers, w, &stopped, &shelf, policy, at >= asked, optimization, null, if (o.tests and at < asked and o.output == null) &dest else null) orelse {
+        var settings = optimization;
+        const collect = (o.tests or o.sample_run) and target == .aarch64_macos and o.goal != .size and !l.alone and at < asked and o.output == null;
+        if (collect) settings.map = &dest.sampler_map;
+        settings.opportunistic = collect;
+        const p = try checkedProgram(a, io, home, target, l.db, l.package.plan.built[i].?, workers, w, &stopped, &shelf, policy, at >= asked, settings, null, if (o.tests and at < asked and o.output == null) &dest else null) orelse {
             status = 2;
             continue;
         };
@@ -1281,17 +1368,30 @@ pub fn make(a: A, io: Io, home: S, lib: ?*Library, o: BuildOptions, workers: *po
         times.native += p.native_ns;
         if (timing()) std.debug.print("us native {d}\n", .{p.native_ns / 1000});
         const start = now();
-        if (p.image) |*image| {
-            if (optimization.map) |profile| {
+        if (p.image) |compiled| {
+            var copy = compiled;
+            const image = &copy;
+            var failed: ?@import("../ir/ssa/mod.zig").Machine.Field.Origin = null;
+            switch (image.*) {
+                .x86_64_linux, .x86_64_windows => |*x| x.failed_field = &failed,
+                .aarch64_macos, .aarch64_linux => {},
+            }
+            dest.owners = p.product.module.functions.items.len;
+            if (map) |profile| {
                 // Use the bytes just installed. Another build may replace the file.
                 const bytes = try image.install(a, io, out, p.product.entry, name);
                 defer a.free(bytes);
-                const data = try profile.layout(a, image, bytes, p.product.module.functions.items.len);
-                Io.Dir.cwd().writeFile(io, .{ .sub_path = profile.file, .data = data, .flags = .{ .exclusive = true } }) catch |err| {
+                const data = if (image.* == .aarch64_macos) try machMap(a, profile.template, image, bytes, dest.owners) else profile.template;
+                writeProfileMap(io, profile.file, data) catch |err| {
                     try notDone(a, w, "write", profile.file, err);
                     return .{ .status = 2, .library = l.library };
                 };
-            } else try dest.write(a, io, image, p.product.entry);
+            } else dest.write(a, io, image, p.product.entry) catch |err| {
+                const origin = failed orelse return err;
+                try w.print("not built: `{s}`: {t} {s}: {s}\n", .{ name, err, origin.member, origin.relocation });
+                status = 2;
+                continue;
+            };
         }
         if (o.tests) try passed.note(a, io, out, p.tests);
         times.write += now() - start;
@@ -1321,16 +1421,19 @@ pub fn make(a: A, io: Io, home: S, lib: ?*Library, o: BuildOptions, workers: *po
 const ProfileMap = struct {
     file: S,
     template: S = "",
-
-    fn layout(self: ProfileMap, a: A, image: *const executable.Image, bytes: S, owners: usize) !S {
-        if (image.* != .aarch64_macos) return self.template;
-        const debug = try @import("../codegen/macho.zig").debugLayout(bytes);
-        // Do not charge samples from private specializations to the final source function.
-        const offsets = image.aarch64_macos.fn_byte_offsets.items;
-        const end = if (owners < offsets.len) offsets[owners] else debug.text_size;
-        return samples.machMap(a, self.template, debug.uuid, debug.text_offset, end, offsets[0..owners]);
-    }
 };
+
+pub fn machMap(a: A, template: S, image: *const executable.Image, bytes: S, owners: usize) !S {
+    const layout = try @import("../codegen/macho.zig").debugLayout(bytes);
+    // Private specializations have no source row.
+    const offsets = image.aarch64_macos.fn_byte_offsets.items;
+    const end = if (owners < offsets.len) offsets[owners] else layout.text_size;
+    return samples.machMap(a, template, layout.uuid, layout.text_offset, end, offsets[0..owners]);
+}
+
+fn writeProfileMap(io: Io, file: S, map: S) !void {
+    try Io.Dir.cwd().writeFile(io, .{ .sub_path = file, .data = map, .flags = .{ .exclusive = true } });
+}
 
 /// What a build read or looked for, one file on each line: its size, inode, and times of change in nanoseconds, or `-`
 /// where nothing was, then its path. `packages/live` compares them with what is there.
@@ -1412,6 +1515,7 @@ pub fn testsOf(a: A, t: @FieldType(project.Unit, "target")) !S {
 
 /// Its store keeps the machine code of functions from one build to the next.
 pub fn userHome() !S {
+    if (builtin.is_test) if (active) |p| if (p.test_home) |home| return home;
     return @import("../fast/os_fast.zig").home() orelse return error.MissingHome;
 }
 
@@ -1440,12 +1544,25 @@ fn checkedProgram(a: A, io: Io, home: S, target: Target, db: *session.Database, 
         } else try w.print("not built: `{s}`: the build script of `{s}` asks for the library {s}, which cannot be linked yet\n", .{ root.options.name, x.crate, x.library });
         return null;
     }
+    var q = db.worker(a, 0);
+    if (target == .aarch64_macos) for (linked.crates) |c| try @import("../rust/mono/linked.zig").named(a, &q, @backingInt(c.options.id), target.convention(), linked.libraries);
+    const external = linked.archives.len != 0 or linked.libraries.count() != 0;
     const place = if (shelf) |s| try s.open(a, general, db, root, &product, .{ .pool = workers }) else null;
+    const early = dest != null and place != null and !external and policy == null and root.harness != Def.none;
+    if (early) if (place.?.kept.proof) |proof| {
+        const prepared = now();
+        if (try dest.?.earlier(a, io, home, target, proof)) |tests| {
+            try instances.Shelf.close(place.?, a, false);
+            if (timing()) std.debug.print("us prepare {d} mono 0 save and verify 0 test footprints 0 kept {s}\n", .{ (prepared - start) / 1000, dest.?.name });
+            return .{ .tests = tests, .image = null, .product = product, .lower_ns = prepared - start, .native_ns = now() - prepared, .linked = false };
+        }
+    };
     if (place) |p| product.kept = try p.kept.keeper();
     const prepared = now();
     const refused: ?anyerror = if (mono.fromDatabase(a, db, root, workers, &product, null)) |_| null else |err| err;
     const lowered_code = now();
     product.kept = null;
+    if (early and refused == null) place.?.kept.watch(product.owners);
     // The program is made in any case, so this only costs the next build time.
     if (place) |p| instances.Shelf.close(p, a, refused == null) catch |err| try w.print("the next build makes the functions of `{s}` again, because their file is not written: {t}\n", .{ root.options.name, err });
     if (refused) |err| {
@@ -1471,25 +1588,24 @@ fn checkedProgram(a: A, io: Io, home: S, target: Target, db: *session.Database, 
         try w.print("not built: `{s}`: `{s}` is in the library {s}, which cannot be linked yet\n", .{ root.options.name, import.name, import.library.? });
         return null;
     }
-    var q = db.worker(a, 0);
     const footprint = now();
     const tests: []const mono.footprint.Test = if (!child and root.harness == ids.Def.none) &.{} else try mono.footprint.of(a, &q, root, &product.module, product.owners, product.spans, product.threads, product.begins);
     const lowered = now();
     if (timing()) std.debug.print("us prepare {d} mono {d} save and verify {d} test footprints {d}\n", .{ (prepared - start) / 1000, (lowered_code - prepared) / 1000, (footprint - lowered_code) / 1000, (lowered - footprint) / 1000 });
     const goal = optimization.goal;
-    const symbols: []const S = if (goal == .size) &.{} else try @import("../rust/mono/symbols.zig").of(a, &q, product.owners, product.module.functions.items.len);
-    if (target == .aarch64_macos) for (linked.crates) |c| try @import("../rust/mono/linked.zig").named(a, &q, @backingInt(c.options.id), target.convention(), linked.libraries);
-    const external = linked.archives.len != 0 or linked.libraries.count() != 0;
-    if (dest) |d| if (!external and try d.holds(a, io, home, &product.module, symbols, target, product.entry)) {
+    const measured: samples.Program = if (goal == .size) .{ .module = &product.module, .target = target.triple(), .symbols = &.{} } else try sampleProgram(a, &q, &product, target);
+    const symbols = measured.symbols;
+    if (if (early) place.?.kept.proof else null) |proof| {
+        try dest.?.remember(a, io, home, target, proof, tests, &product.module);
+    } else if (dest) |d| if (!external and try d.holds(a, io, home, &product.module, symbols, target, product.entry)) {
         if (builtin.os.tag != .macos or target != .aarch64_macos or try TestOutput.available(a, &product.module)) {
             if (timing()) std.debug.print("native hits {0d}/{0d} kept {1s}\n", .{ product.module.functions.items.len, d.name });
             return .{ .tests = tests, .image = null, .product = product, .lower_ns = lowered - start, .native_ns = now() - lowered, .linked = false };
         }
     };
     var hits: usize = 0;
-    const measured: samples.Program = .{ .module = &product.module, .target = target.triple(), .symbols = symbols };
-    if (optimization.map) |out| out.template = try measured.template(a);
-    const input = if (optimization.counts) |counts| measured.apply(a, counts) catch |err| {
+    if (optimization.map) |out| out.* = measured.template(a) catch |err| if (optimization.opportunistic) "" else return err;
+    const input = if (optimization.counts) |counts| (if (optimization.project_samples) measured.reuse(a, counts) else measured.apply(a, counts)) catch |err| {
         if (err == error.OutOfMemory) return err;
         try w.print("Cannot use profile ({t}). Rebuild with --opt speed --profile-map NEW_FILE and fill in fresh sample counts.\n", .{err});
         return null;

@@ -66,5 +66,5 @@ code that wants the error calls `end`.
 
 1. The trait, rules 1 and 5 for `Error = !`, and `Drop` through it. No program changes.
 2. Errors, rules 2 to 4, on a type that the test declares.
-3. Containers and shared values. Files of bstd.
+3. Containers and shared values. Files of `runtime`.
 4. `With`, then remove `drop_with`. `end` that waits.

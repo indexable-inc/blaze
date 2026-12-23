@@ -1,4 +1,4 @@
-//! [`Level::Inputs`](super::Level::Inputs) on Linux: Landlock, a seccomp filter and
+//! [`Level::Inputs`](blaze_sandbox_plan::Level::Inputs) on Linux: Landlock, a seccomp filter and
 //! no_new_privs (a thin driver over blaze-sys's wrappers).
 //!
 //! Made in the parent ([`prepare`]): a Landlock ruleset with one rule per plan rule (an
@@ -26,12 +26,13 @@
 //! filtered), the kernel's version (`uname`), the pid, and randomness (`getrandom`).
 
 use core::ffi::CStr;
+use blaze_sandbox_plan::landlock::{SYSTEM, attributes, rule_rights};
 
 use blaze_own::{Alloc, SharedAlloc, Vec as OwnVec, planted::NoPlant};
 use blaze_sys::{
     Fd,
     linux::{
-        AccessFs, AccessNet, CWD, OpenFlags, OwnedFd, PathBeneath, RulesetAttr, SockFilter,
+        AccessFs, CWD, OpenFlags, OwnedFd, PathBeneath, SockFilter,
         confine::{self, ChildConfine, Filter, MOST_FILTER, Resource, Rlimit},
         landlock_abi, landlock_add_rule_path, landlock_create_ruleset, openat, pread, readlinkat,
     },
@@ -42,11 +43,9 @@ use super::inode_record::{
     lookup_inode_record, publish_inode_record,
 };
 
-use super::{
-    Access, Budget, Fault, HermeticError, HermeticRun, HermeticSpec, Plan, Program, RootFiles, StartView, Usage, Why,
-    native::{Confiner, NativePort, run_spec},
-    retry_intr, run_through,
-};
+use blaze_sandbox_plan::{Budget, Fault, HermeticError, HermeticRun, HermeticSpec, Plan, Program, RootFiles, Usage, Why};
+use super::{StartView, native::{Confiner, NativePort, run_spec},
+    retry_intr, run_through};
 use crate::{
     clock::Clock,
     cx::Cx,
@@ -60,42 +59,6 @@ fn open_input(path: &CStr, flags: OpenFlags) -> Result<OwnedFd, blaze_sys::Errno
 fn link_target<'a>(path: &CStr, out: &'a mut [u8]) -> Result<&'a [u8], blaze_sys::Errno> {
     let len = retry_intr(|| readlinkat(CWD, blaze_sys::Path::new(path), out).map(|target| target.len()))?;
     out.get(..len).ok_or(blaze_sys::Errno::NameTooLong)
-}
-
-/// The loader and the system libraries: read whole (and the loader run: see `prepare`).
-/// `/lib64` holds x86-64's loader (`/lib64/ld-linux-x86-64.so.2`).
-/// Missing optional system paths are skipped in [`prepare`] (`Errno::NoEnt` on `Why::System`
-/// rules only); every user root and program path is still strictly required.
-#[cfg(target_arch = "x86_64")]
-pub const SYSTEM: [&str; 4] = ["/usr/lib", "/lib", "/lib64", "/etc/ld.so.cache"];
-#[cfg(not(target_arch = "x86_64"))]
-pub const SYSTEM: [&str; 3] = ["/usr/lib", "/lib", "/etc/ld.so.cache"];
-
-/// The oldest Landlock ABI that confines a child here.
-pub const LEAST_ABI: u32 = 3;
-
-/// `LANDLOCK_SCOPE_ABSTRACT_UNIX_SOCKET | LANDLOCK_SCOPE_SIGNAL` (ABI 6).
-const SCOPES: u64 = 0b11;
-
-/// The rights every ruleset handles: everything of ABI 1, refer (2) and truncate (3).
-fn handled() -> AccessFs {
-    AccessFs::ALL_ABI1.with(AccessFs::REFER).with(AccessFs::TRUNCATE)
-}
-
-/// The rights a rule on a non-folder may carry (the kernel refuses folder rights on a file).
-fn file_rights() -> AccessFs {
-    AccessFs::EXECUTE.with(AccessFs::WRITE_FILE).with(AccessFs::READ_FILE).with(AccessFs::TRUNCATE)
-}
-
-fn rights(access: Access, subtree: bool) -> AccessFs {
-    let rights = match access {
-        Access::Read => AccessFs::READ_FILE.with(AccessFs::READ_DIR).bits(),
-        // A folder of programs is listed too (the file rights drop READ_DIR on one file).
-        Access::Exec => AccessFs::EXECUTE.with(AccessFs::READ_FILE).with(AccessFs::READ_DIR).bits(),
-        // Everything handled but running a file and making devices.
-        Access::Write => handled().bits() & !(AccessFs::EXECUTE.with(AccessFs::MAKE_CHAR).with(AccessFs::MAKE_BLOCK).bits()),
-    };
-    AccessFs::from_bits(if subtree { rights } else { rights & file_rights().bits() })
 }
 
 /// A child's confinement, made in the parent.
@@ -135,19 +98,12 @@ pub(super) fn prepare_with_exec(
     alloc: Option<Alloc<'_>>,
 ) -> Result<Prepared, Fault> {
     let abi = landlock_abi().map_err(|errno| Fault::Host { call: "landlock_create_ruleset (version)", code: errno.raw() })?;
-    if abi < LEAST_ABI {
-        return Err(Fault::LandlockAbi { abi, least: LEAST_ABI });
-    }
-    let attr = RulesetAttr {
-        handled_access_fs: handled().bits(),
-        handled_access_net: if abi >= 4 { AccessNet::BIND_TCP.with(AccessNet::CONNECT_TCP).bits() } else { 0 },
-        scoped: if abi >= 6 { SCOPES } else { 0 },
-    };
+    let attr = attributes(abi)?;
     let ruleset = landlock_create_ruleset(&attr).map_err(|errno| Fault::Host { call: "landlock_create_ruleset", code: errno.raw() })?;
     let has_helper_folder = plan.rules().any(|rule| rule.why == Why::HelperFolder);
     let mut name = [0u8; 4096];
     for (at, rule) in plan.rules().enumerate() {
-        let at = u32::try_from(at).map_err(|_| Fault::PlanOver { most: super::plan::MOST_RULES })?;
+        let at = u32::try_from(at).map_err(|_| Fault::PlanOver { most: blaze_sandbox_plan::plan::MOST_RULES })?;
         let bytes = rule.path.as_bytes();
         if bytes.len() >= name.len() {
             return Err(Fault::PathRefused { at });
@@ -178,12 +134,7 @@ pub(super) fn prepare_with_exec(
             Err(blaze_sys::Errno::NoEnt) if rule.why == Why::System => continue,
             Err(errno) => return Err(Fault::Host { call: "openat (a plan path, O_PATH)", code: errno.raw() }),
         };
-        // The system set also gets EXECUTE: `execve` opens the ELF interpreter (the dynamic
-        // loader under `/lib` or `/lib64`) for execution, which Landlock checks as EXECUTE.
-        let mut granted = rights(rule.access, rule.subtree && folder).bits();
-        if rule.why == Why::System {
-            granted |= AccessFs::EXECUTE.bits();
-        }
+        let granted = rule_rights(rule.access, rule.subtree && folder, rule.why);
         let pb = PathBeneath { allowed_access: granted, parent_fd: fd.fd().raw() };
         landlock_add_rule_path(ruleset.fd(), &pb).map_err(|errno| Fault::Host { call: "landlock_add_rule", code: errno.raw() })?;
         if matches!(rule.why, Why::Program | Why::Helper) {
@@ -208,18 +159,19 @@ pub(super) fn prepare_with_exec(
 /// host runtime closure into content-addressed keys (AGENTS.md rule 21).
 /// Returns `Ok(true)` when a runtime closure was hashed, or `Ok(false)` on non-ELF files.
 pub fn feed_nix_runtime_closure(
+    io: crate::io::Io,
     cx: &Cx,
     program_path: &str,
     alloc: Alloc<'_>,
     feed: &mut dyn FnMut(&[u8]),
 ) -> Result<bool, Fault> {
-    let reader = super::RootReader::new(cx)?;
+    let reader = super::RootReader::new(io)?;
     feed_nix_runtime_closure_with(&reader, None, cx, program_path, alloc, feed)
 }
 
 /// Same as [`feed_nix_runtime_closure`], reusing a caller-owned [`super::RootReader`] (so
 /// cancelled/stalled reads never allocate or leak a fresh async driver per probe) and an optional
-/// caller-owned capability `record_dir` (`bstd::fs::Dir<ReadWrite>`) for immutable write-once
+/// caller-owned capability `record_dir` (`blaze_runtime::fs::Dir<ReadWrite>`) for immutable write-once
 /// on-disk ELF inode records read from the kernel page cache (Rule 51: zero process-memory cache).
 pub fn feed_nix_runtime_closure_with(
     reader: &super::RootReader,
@@ -247,14 +199,6 @@ pub fn feed_nix_runtime_closure_with(
     // `HermeticClangProbe` always launches the verified binary via anonymous sealed `memfd`
     // (`execveat(..., AT_EMPTY_PATH)`), so model the exact memfd `$ORIGIN` (`"/"`).
     walk_nix_elf_closure(Some(reader), record_io, Some(cx), Some(alloc), None, cstr, &[], None, true, None, false, &mut opt_feed)
-}
-
-fn now_sec_for_cx(cx: Option<&Cx>) -> i64 {
-    let Some(cx) = cx else {
-        return 0;
-    };
-    let secs = cx.io().wall_ns() / 1_000_000_000;
-    i64::try_from(secs).unwrap_or(0)
 }
 
 fn check_nix_cx(cx: Option<&Cx>) -> Result<(), Fault> {
@@ -516,7 +460,10 @@ fn walk_nix_elf_closure(
     const NIX_LD_SO: &CStr = c"/run/current-system/sw/share/nix-ld/lib/ld.so";
 
     check_nix_cx(cx)?;
-    let now_sec = now_sec_for_cx(cx);
+    let now_sec = match reader {
+        Some(reader) => i64::try_from(reader.io_ref()?.wall_ns() / 1_000_000_000).unwrap_or(0),
+        None => 0,
+    };
 
     let opened_prog = match verified_exec_fd {
         Some(_) => None,
@@ -2093,7 +2040,7 @@ fn read_ld_cache_bounded(
     let mut raw = OwnVec::new_in(SharedAlloc::global());
     let mut overflow = false;
     if let (Some(r), Some(cx)) = (reader, cx) {
-        let _ = r.stream_fd(cx, fd, "bstd::fs read (/etc/ld.so.cache)", |chunk| {
+        let _ = r.stream_fd(cx, fd, "blaze_runtime::fs read (/etc/ld.so.cache)", |chunk| {
             if raw.len().saturating_add(chunk.len()) <= MAX_LD_CACHE_BYTES {
                 raw.extend_from_slice(chunk);
             } else {
@@ -2137,7 +2084,7 @@ fn stream_fd_sha256(
 ) -> Result<(u64, [u8; 32]), Fault> {
     let mut hasher = blaze_sha256::Sha256::new();
     let total_len = if let (Some(r), Some(cx)) = (reader, cx) {
-        r.stream_fd(cx, fd, "bstd::fs read (nix runtime closure hash)", |chunk| {
+        r.stream_fd(cx, fd, "blaze_runtime::fs read (nix runtime closure hash)", |chunk| {
             hasher.update(chunk);
         })?
     } else {
@@ -2253,7 +2200,7 @@ pub(super) fn run<'a>(
     spawner: &Spawner,
     clock: &Clock,
     cx: &Cx,
-    spec: &'a HermeticSpec<'a>,
+    spec: &'a HermeticSpec<'a, super::VerifiedExec>,
     files: &dyn RootFiles,
     alloc: Alloc<'a>,
 ) -> Result<HermeticRun<'a>, HermeticError<'a>> {
@@ -2271,7 +2218,7 @@ impl Confiner for Landlock {
         let Program::Stored { path, .. } = spec.program() else {
             return Err(Fault::RecordsNeedExecution);
         };
-        let prepared = prepare_with_exec(plan, spec.budget(), spec.starts_programs(), spec.verified_exec_fd(), Some(alloc))?;
+        let prepared = prepare_with_exec(plan, spec.budget(), spec.starts_programs(), spec.verified_exec().map(super::VerifiedExec::fd), Some(alloc))?;
         // `prepared` (the ruleset descriptor, the filter, the limits, and any verified exec fd)
         // lives until the start returns, by which time the child has exec'd (CLONE_VFORK) and
         // holds its own domain.

@@ -764,3 +764,70 @@ fn caps(tape: &Tape) -> Result<(), Broken<CapBroken>> {
 fn the_reader_holds_each_drawn_cap_and_reaches_it() {
     check(Config::cases(400).must_reach_points(<CapPoint as Point>::IDS), caps);
 }
+
+/// Render a shape without retaining any references to the sample.
+struct Render;
+
+impl crate::ShapeBuilder for Render {
+    type Type = TestString;
+
+    fn boolean(&self) -> TestString {
+        String::from_str_in("bool", heap())
+    }
+
+    fn integer(&self) -> TestString {
+        String::from_str_in("Int", heap())
+    }
+
+    fn float(&self) -> TestString {
+        String::from_str_in("f64", heap())
+    }
+
+    fn text(&self) -> TestString {
+        String::from_str_in("String", heap())
+    }
+
+    fn list(&self, item: TestString) -> TestString {
+        blaze_own::format_in!(heap(), "Vec<{item}>")
+    }
+
+    fn option(&self, inner: TestString) -> TestString {
+        blaze_own::format_in!(heap(), "Option<{inner}>")
+    }
+
+    fn record(&self, fields: &[(&str, TestString)]) -> TestString {
+        let mut out = String::from_str_in("{", heap());
+        for (i, (name, ty)) in fields.iter().enumerate() {
+            if i > 0 {
+                out.push_str(", ");
+            }
+            blaze_own::format_into!(&mut out, "{name}: {ty}");
+        }
+        out.push_str("}");
+        out
+    }
+}
+
+#[test]
+fn sample_unifies_nested_rows_before_deciding_optional_fields() {
+    let sample = r#"[[],[{"x":null,"z":true},{"x":1,"y":"a"},{"x":2,"z":false}]]"#;
+    let ty = ok(crate::shape_in(sample, &Render, heap()));
+    assert_eq!(ty.as_str(), "Vec<Vec<{x: Option<Int>, y: Option<String>, z: Option<bool>}>>");
+}
+
+#[test]
+fn sample_reports_the_conflicting_element_and_missing_evidence() {
+    let sample = r#"[{"a.b":[1]},{"a.b":[2,false]}]"#;
+    let crate::SampleError::Mixed { path, expected, found } = err(crate::shape_in(sample, &Render, heap()))
+    else { panic!("expected conflicting kinds") };
+    assert_eq!(path.as_str(), r#"$[1]["a.b"][1]"#);
+    assert_eq!(expected, blaze_data::Kind::Int);
+    assert_eq!(found, blaze_data::Kind::Bool);
+    for sample in ["[]", "[null]", r#"{"name":null}"#] {
+        assert!(matches!(crate::shape_in(sample, &Render, heap()), Err(crate::SampleError::NoEvidence { .. })));
+    }
+    assert!(matches!(
+        crate::shape_in("[\n,]", &Render, heap()),
+        Err(crate::SampleError::Syntax { line: 2, column: 1, .. })
+    ));
+}

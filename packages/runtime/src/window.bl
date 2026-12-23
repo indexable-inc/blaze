@@ -4,7 +4,7 @@
 //!
 //! Kept minimal: a window's surface size and its event stream. Drawing is `Gpu`'s.
 //!
-//! **Provider.** The simulation only ([`crate::hosted::SimHost::windows`]): blaze-core has no
+//! **Provider.** The simulation only ([`SimWindows`]): blaze-core has no
 //! effect for a window system.
 
 use alloc::{collections::VecDeque, vec::Vec};
@@ -67,13 +67,13 @@ pub struct WindowError {
 
 impl fmt::Display for WindowError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "bstd::window {:?} of window {}: {}", self.op, self.window.0, self.kind)
+        write!(f, "blaze_runtime::window {:?} of window {}: {}", self.op, self.window.0, self.kind)
     }
 }
 
 impl core::error::Error for WindowError {}
 
-/// The program's windows: from [`Io::windows`].
+/// The program's windows: from [`crate::window::Window::of`].
 #[derive(Clone)]
 pub struct Window {
     io: Io,
@@ -84,13 +84,13 @@ impl Window {
     #[blaze::nopanic]
     #[blaze::noalloc]
     #[blaze::nonblocking]
-    pub(crate) fn new(io: Io) -> Window {
+    fn new(io: Io) -> Window {
         Window { io, allowed: Allowed::Any }
     }
 
     /// Only the window `window`, if this reaches it already.
     pub fn only(&self, window: WindowId) -> Window {
-        Window { io: self.io.clone(), allowed: self.allowed.one(&window, self.io.plant()) }
+        Window { io: self.io.clone(), allowed: self.allowed.one(&window, self.io.control()) }
     }
 
     /// The size of `window`'s surface now.
@@ -99,7 +99,7 @@ impl Window {
         if !self.allowed.allows(&window) {
             return Err(refuse(Refused::NotAllowed));
         }
-        hosted::call(&self.io, cx, |host| match host.windows.iter().find(|it| it.id == window) {
+        hosted::call(&self.io, cx, |host| match host.script::<SimWindows>().windows.iter().find(|it| it.id == window) {
             Some(found) => Ok(found.surface),
             None => Err(Refused::NotFound),
         })
@@ -112,8 +112,8 @@ impl Window {
         if !self.allowed.allows(&window) {
             return Err(refuse(Refused::NotAllowed));
         }
-        hosted::wait(&self.io, cx, "bstd::window event", |host| {
-            match host.windows.iter_mut().find(|it| it.id == window) {
+        hosted::wait(&self.io, cx, "blaze_runtime::window event", |host| {
+            match host.script::<SimWindows>().windows.iter_mut().find(|it| it.id == window) {
                 Some(found) => found.events.pop_front().map(Ok),
                 None => Some(Err(Refused::NotFound)),
             }
@@ -126,4 +126,22 @@ impl fmt::Debug for Window {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(f, "Window({:?})", self.allowed)
     }
+}
+
+impl Window {
+    /// Acquire the windows capability if this world offers it.
+    pub fn of(io: &Io) -> Option<Self> {
+        io.capability(|it| it.windows, Window::new)
+    }
+
+    /// Require the windows capability, naming the missing offer on failure.
+    pub fn need(io: &Io) -> Result<Self, crate::io::Missing> {
+        Self::of(io).ok_or(crate::io::Missing { capability: "windows" })
+    }
+}
+
+/// Scripted answers and recorded operations of the simulated window provider.
+#[derive(Debug, Default)]
+pub struct SimWindows {
+    pub windows: Vec<SimWindow>,
 }

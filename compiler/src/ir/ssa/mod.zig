@@ -106,9 +106,39 @@ pub const Attributes = packed struct(u8) {
     readonly: bool = false,
     nounwind: bool = false,
     removable: bool = false,
+
+    /// Only inferred batch facts qualify. A returning, memory-independent
+    /// expression can run zero or more times, including before a guard.
+    pub fn movable(facts: []const Attributes, f: *const Function, i: usize) bool {
+        const target = f.insts.items(.aux)[i];
+        if (target >= facts.len or f.insts.items(.ty)[i].isPair() or f.unwinds(i)) return false;
+        const proof = facts[target];
+        return proof.pure and proof.nounwind and proof.removable;
+    }
 };
 
 pub const MAX_PARAMS: usize = 32;
+
+/// A reference is non-null even when empty. Alignment zero means that
+/// only separation is known. Neither fact licenses a speculative load.
+/// The unused rhs of param and scoped copy travels with the definition
+/// through renumbering, hashing and serialization. NONE is unannotated.
+pub const Borrow = packed struct(u32) {
+    input: u5,
+    exclusive: bool = false,
+    frozen: bool = false,
+    alignment: u8 = 0,
+    bytes: u8 = 0,
+    tag: u9 = marker,
+
+    const marker = 0x10b;
+
+    pub fn decode(inst: Inst) ?Borrow {
+        if (inst.op != .param and inst.op != .copy) return null;
+        const proof: Borrow = @bitCast(inst.rhs);
+        return if (proof.tag == marker) proof else null;
+    }
+};
 
 pub const Signature = struct { params: []const IrType, result: IrType, variadic: bool = false, convention: convention.Choice = .system };
 pub const Callee = union(enum) { direct: FnId, indirect: ValueId };
@@ -120,10 +150,38 @@ pub const Machine = struct {
     code: []const u8,
     alignment: u32 = 1,
     refs: []Ref,
+    /// Object fields whose values depend on the final address of a segment.
+    fields: []const Field = &.{},
     frame: u32,
     /// The compiler chose the instruction, for a vendor intrinsic. Only its registers change.
     vendor: bool = false,
 
+    pub const Field = struct {
+        at: u32,
+        data: bool,
+        kind: Kind,
+        target: Target,
+        addend: i64,
+        origin: Origin = .{},
+        pub const Origin = struct { member: []const u8 = "", relocation: []const u8 = "" };
+        pub const Target = union(enum) {
+            code: u32,
+            global: u32,
+            absolute: u64,
+            /// An import slot or an address supplied by the module.
+            symbol: u32,
+            thread: struct { number: u32, offset: u32 },
+            tls_index,
+        };
+        pub const Kind = enum { pointer, unsigned32, signed32, pc32, pc64, rva, section, secrel, tpoff32, tpoff64 };
+        pub fn width(f: Field) u32 {
+            return switch (f.kind) {
+                .pointer, .pc64, .tpoff64 => 8,
+                .section => 2,
+                .unsigned32, .signed32, .pc32, .rva, .secrel, .tpoff32 => 4,
+            };
+        }
+    };
     pub const Ref = struct {
         /// The byte where the instruction (aarch64) or its four-byte field (x86-64) starts.
         at: u32,
@@ -171,6 +229,45 @@ pub const Function = struct {
         return self.insts.items(.ty)[self.insts.items(.aux)[i]].convention();
     }
 
+    pub fn borrow(self: *const Function, id: ValueId) ?Borrow {
+        const inst = self.insts.get(id);
+        if (inst.op != .param) return Borrow.decode(inst);
+        if (inst.aux >= MAX_PARAMS) return null;
+        var proof = Borrow.decode(inst) orelse Borrow{ .input = @intCast(inst.aux) };
+        proof.exclusive = self.param_noalias_mask & (@as(u32, 1) << proof.input) != 0;
+        return if (proof.exclusive or proof.alignment != 0) proof else null;
+    }
+
+    /// Distinct inputs separate only in the same activation. Two shared
+    /// inputs may overlap. A scoped borrow can point into a caller slot.
+    pub fn separate(self: *const Function, a: ValueId, b: ValueId) bool {
+        const x = self.insts.get(a);
+        const y = self.insts.get(b);
+        if (x.op != y.op) return false;
+        if (x.op == .param) {
+            if (x.aux == y.aux or x.aux >= MAX_PARAMS or y.aux >= MAX_PARAMS) return false;
+            const pair = (@as(u32, 1) << @intCast(x.aux)) | (@as(u32, 1) << @intCast(y.aux));
+            return self.param_noalias_mask & pair != 0;
+        }
+        if (x.op != .copy or x.aux != y.aux or x.aux == NONE) return false;
+        const left = Borrow.decode(x) orelse return false;
+        const right = Borrow.decode(y) orelse return false;
+        return left.input != right.input and (left.exclusive or right.exclusive);
+    }
+
+    /// Whole-body rebuilds with the same ABI must transfer every input.
+    pub fn inheritInputs(self: *Function, source: *const Function) void {
+        std.debug.assert(self.param_count == source.param_count);
+        self.param_noalias_mask = source.param_noalias_mask;
+        var words: [MAX_PARAMS]u32 = @splat(NONE);
+        for (source.insts.items(.op), source.insts.items(.aux), source.insts.items(.rhs)) |op, index, rhs| {
+            if (op == .param) words[index] = rhs;
+        }
+        for (self.insts.items(.op), self.insts.items(.aux), self.insts.items(.rhs)) |op, index, *rhs| {
+            if (op == .param) rhs.* = words[index];
+        }
+    }
+
     // Bit i certifies that pointer parameter i is exclusive for the call.
     param_noalias_mask: u32 = 0,
     /// Applied after restoring the front-end product. Zero means no samples.
@@ -179,6 +276,8 @@ pub const Function = struct {
     /// Set instead of instructions and blocks. Never inlined, folded or cached. Borrowed, like the name.
     machine: ?*const Machine = null,
     attrs: Attributes = .{},
+    /// Set by closed-program resolution. Missing metadata forbids elision.
+    heap: enum { ordinary, allocate, release } = .ordinary,
     param_types: [MAX_PARAMS]IrType = @splat(.void),
     param_count: u8 = 0,
     ret_type: IrType = .u64,
@@ -249,20 +348,23 @@ pub const Function = struct {
         return self.block_preds.items[info.preds_start .. info.preds_start + info.preds_len];
     }
 
-    pub fn phiArgsOf(self: *const Function, inst_idx: usize) []const PhiIncoming {
-        const lhss = self.insts.items(.lhs);
-        const rhss = self.insts.items(.rhs);
-        const start = lhss[inst_idx];
-        const count = rhss[inst_idx];
-        return self.phi_incomings.items[start .. start + count];
+    // Both side tables use lhs for the first entry and rhs for the count.
+    inline fn argumentSlice(self: *const Function, i: usize, entries: anytype) @TypeOf(entries) {
+        const start = self.insts.items(.lhs)[i];
+        const count = self.insts.items(.rhs)[i];
+        return entries[start .. start + count];
     }
 
-    pub fn callArgsOf(self: *const Function, inst_idx: usize) []const ValueId {
-        const lhss = self.insts.items(.lhs);
-        const rhss = self.insts.items(.rhs);
-        const start = lhss[inst_idx];
-        const count = rhss[inst_idx];
-        return self.call_args.items[start .. start + count];
+    pub fn phiArgsOf(self: *const Function, i: usize) []const PhiIncoming {
+        return self.argumentSlice(i, self.phi_incomings.items);
+    }
+
+    pub fn callArgsOf(self: *const Function, i: usize) []const ValueId {
+        return self.argumentSlice(i, self.call_args.items);
+    }
+
+    pub fn mutableCallArgs(self: *Function, i: usize) []ValueId {
+        return self.argumentSlice(i, self.call_args.items);
     }
 
     pub inline fn constValueAt(self: *const Function, inst_idx: usize) u64 {
