@@ -782,13 +782,13 @@ test "rust.facts an edit changes the parts that it is in and nothing else" {
 test "rust.facts another environment or configuration changes the parts that it made and nothing else" {
     const t = std.testing;
     const macros =
-        \#![no_core] #[lang="sized"] trait Sized {} #[lang="copy"] trait Copy {}
-        \#[rustc_builtin_macro] macro_rules! env {()=>{}} #[rustc_builtin_macro] macro_rules! option_env {()=>{}}
-        \#[rustc_builtin_macro] macro_rules! concat {()=>{}} #[rustc_builtin_macro] macro_rules! global_asm {()=>{}}
-        \#[rustc_builtin_macro] macro_rules! cfg {()=>{}} enum Option<T> { Some(T), None } use Option::{Some, None};
-        \macro_rules! own { ($e:expr) => { ($e, 1) } }
-        \fn apart() {}
-        \
+        \\#![no_core] #[lang="sized"] trait Sized {} #[lang="copy"] trait Copy {}
+        \\#[rustc_builtin_macro] macro_rules! env {()=>{}} #[rustc_builtin_macro] macro_rules! option_env {()=>{}}
+        \\#[rustc_builtin_macro] macro_rules! concat {()=>{}} #[rustc_builtin_macro] macro_rules! global_asm {()=>{}}
+        \\#[rustc_builtin_macro] macro_rules! cfg {()=>{}} enum Option<T> { Some(T), None } use Option::{Some, None};
+        \\macro_rules! own { ($e:expr) => { ($e, 1) } }
+        \\fn apart() {}
+        \\
     ;
     const Case = struct { source: []const u8, changes: []const u8 };
     for ([_]Case{
