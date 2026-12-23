@@ -54,6 +54,13 @@ pub fn run(t: *tool.Tool) tool.Error!u8 {
     return code;
 }
 
+/// Configure scripts look for a linker and ask whose it is. None links with it: that goes through `cc`.
+pub fn linker(t: *tool.Tool) tool.Error!u8 {
+    if (t.args.len != 1 or !tool.eql(t.args[0], "-v")) return t.unsupported("ld apart from -v", .{});
+    try tool.put(2, "ld: the linker of cc\n");
+    return 0;
+}
+
 fn at(comptime T: type, t: *tool.Tool, file: S, text: S, i: usize) tool.Error!T {
     if (i > text.len or text.len - i < @sizeOf(T)) return t.unsupported("the object {s}, which ends too early", .{file});
     return std.mem.bytesToValue(T, text[i..][0..@sizeOf(T)]);

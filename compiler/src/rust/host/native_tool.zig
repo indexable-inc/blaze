@@ -77,14 +77,22 @@ pub fn argv(a: A, call: Call, r: Request, why: *S) Refused![]const S {
 pub fn unknown(call: Call, args: []const S) ?struct { S, S } {
     var links = std.mem.find(u8, call.host, "-apple-") != null;
     var foreign: ?S = null;
-    for (args) |arg| {
+    for (args, 0..) |arg, i| {
         if (equals(arg, &.{ "-V", "-version", "-qversion", "-herror_on_warning" })) return .{ "error: unknown clang option", arg };
+        if (equals(arg, &.{ "-c", "-S", "-E", "-M", "-MM" })) links = false;
         // A command that names its target may be for another linker.
-        if (equals(arg, &.{ "-c", "-S", "-E", "-M", "-MM", "-target", "--target" }) or starts(arg, &.{"--target="}) != null) links = false;
+        const target: S = if (equals(arg, &.{ "-target", "--target" }) and i + 1 < args.len) args[i + 1] else if (starts(arg, &.{"--target="})) |prefix| arg[prefix.len..] else "-apple-";
+        if (std.mem.find(u8, target, "-apple-") == null) links = false;
         // The words of GNU's linker and of Windows. Apple's own have one dash.
-        if (equals(arg, &.{ "-Wl,-z", "-z" }) or starts(arg, &.{ "-Wl,-z,", "-Wl,--" }) != null) foreign = foreign orelse arg;
+        if (equals(arg, &.{ "-Wl,-z", "-z" }) or starts(arg, &.{ "-Wl,-z,", "-Wl,-soname,", "-Wl,-M", "-Wl,--" }) != null) foreign = foreign orelse arg;
     }
     return if (links and foreign != null) .{ "ld: unknown options", foreign.? } else null;
+}
+
+/// `-print-prog-name=ld`: the name alone, which is what clang says of a program that is not beside it.
+pub fn named(args: []const S) ?S {
+    for (args) |arg| if (starts(arg, &.{"-print-prog-name="})) |prefix| return arg[prefix.len..];
+    return null;
 }
 
 fn starts(arg: S, list: []const S) ?S {
@@ -139,13 +147,22 @@ fn compiler(a: A, tool: Tool, call: Call, r: Request, why: *S) Refused![]const S
             // The one that clang reads. It drops the others with a warning, and gcc would obey them.
             if (starts(r.args[i], &.{"ssp-buffer-size="}) == null) return error.UnsupportedNativeFlag;
             try out.appendSlice(a, &.{ arg, r.args[i] });
-        } else if (equals(arg, &.{ "-c", "-E", "-S", "-w", "-pipe", "-pthread", "-nostdinc", "-nostdinc++", "-nostdlibinc", "-nostdlib", "-MD", "-MMD", "-MP", "-MG", "-M", "-MM", "-v", "-?", "--version", "-dumpversion", "-dumpmachine", "-dM", "-P", "-C", "-ansi", "-pedantic", "-pedantic-errors", "-Wa,--noexecstack", "-Wa,-mbranches-within-32B-boundaries", "-static", "-pie", "-no-pie", "-xassembler-with-cpp", "-xc", "-xc++", "-xobjective-c", "-xobjective-c++", "-z relro", "-z now", "-z noexecstack" }) or (arg.len != 0 and arg[0] != '-')) {
+        } else if (equals(arg, &.{ "-c", "-E", "-S", "-w", "-pipe", "-pthread", "-nostdinc", "-nostdinc++", "-nostdlibinc", "-nostdlib", "-MD", "-MMD", "-MP", "-MG", "-M", "-MM", "-v", "-?", "--version", "-dumpversion", "-dumpmachine", "-dM", "-P", "-C", "-ansi", "-pedantic", "-pedantic-errors", "-Wa,--noexecstack", "-Wa,-mbranches-within-32B-boundaries", "-static", "-pie", "-no-pie", "-shared", "-dynamiclib", "-r", "-Wl,-dead_strip", "-xassembler-with-cpp", "-xc", "-xc++", "-xobjective-c", "-xobjective-c++", "-z relro", "-z now", "-z noexecstack" }) or (arg.len != 0 and arg[0] != '-')) {
             try out.append(a, arg);
         } else if (starts(arg, &.{ "-Wp,-MD,", "-Wp,-MMD," })) |prefix| {
             // As clang itself reads it. Any other word after a comma would be one more flag.
             const file = arg[prefix.len..];
             if (file.len == 0 or std.mem.findScalar(u8, file, ',') != null) return error.UnsupportedNativeFlag;
             try out.appendSlice(a, &.{ prefix[4 .. prefix.len - 1], "-MF", file });
+        } else if (std.mem.eql(u8, arg, "-Wl,-r")) {
+            try out.append(a, "-r");
+        } else if (std.mem.eql(u8, arg, "-Wl,-single_module")) {
+            // Apple's linker does so always, and only still knows the word.
+        } else if (starts(arg, &.{ "-Wl,-force_load,", "-Wl,-install_name,", "-Wl,-exported_symbols_list," })) |prefix| {
+            if (arg.len == prefix.len or std.mem.findScalarPos(u8, arg, prefix.len, ',') != null) return error.UnsupportedNativeFlag;
+            // Zig takes the list and exports the rest too. In a program nobody can tell, in a library it is another library.
+            if (std.mem.endsWith(u8, prefix, "_list,")) for (r.args) |x| if (equals(x, &.{ "-shared", "-dynamiclib" })) return error.UnsupportedNativeFlag;
+            try out.append(a, arg);
         } else {
             // It only shortens the paths in what the sanitizer says.
             const shortens = starts(arg, &.{"-fsanitize-undefined-strip-path-components="}) != null;
@@ -256,6 +273,8 @@ test "rust.host native tool lets a link fail for flags of another system's linke
         .{ mac, &.{ "-Wl,-z,relro", "-c", "a.c" }, null },
         .{ mac, &.{ "-Wl,-dead_strip", "a.c" }, null },
         .{ mac, &.{ "--target=aarch64-linux-gnu", "-Wl,-z,relro", "a.c" }, null },
+        .{ mac, &.{ "--target=arm64-apple-macosx", "-Wl,-z,relro", "a.c" }, "ld: unknown options" },
+        .{ mac, &.{ "-shared", "-Wl,-soname,x", "a.c" }, "ld: unknown options" },
         .{ linux, &.{ "-Wl,-z,relro", "a.c" }, null },
     }) |row| {
         const got = unknown(row[0], row[1]);
@@ -287,6 +306,9 @@ test "rust.host native tool passes known flags in Zig's words and refuses the re
         .{ "x86_64-linux-gnu-gcc", "-fsanitize-undefined-strip-path-components=-1 -c a.c", "cc -target x86_64-linux-gnu " ++ head ++ " -fsanitize-undefined-strip-path-components=-1 -c a.c" },
         .{ "cc", "--param ssp-buffer-size=4 -c a.c", "cc -target aarch64-macos " ++ head ++ " --param ssp-buffer-size=4 -c a.c" },
         .{ "cc", "-Wp,-MD,sub/a.d -c a.c", "cc -target aarch64-macos " ++ head ++ " -MD -MF sub/a.d -c a.c" },
+        .{ "cc", "-dynamiclib -Wl,-single_module -Wl,-install_name,/x a.c", "cc -target aarch64-macos " ++ head ++ " -dynamiclib -Wl,-install_name,/x a.c" },
+        .{ "cc", "-nostdlib -Wl,-r -o /o/a.o b.o", "cc -target aarch64-macos " ++ head ++ " -nostdlib -r -o /o/a.o b.o" },
+        .{ "cc", "-Wl,-exported_symbols_list,l a.c", "cc -target aarch64-macos " ++ head ++ " -Wl,-exported_symbols_list,l a.c" },
         .{ "cc", "--version", "cc -target aarch64-macos --version -E" },
         .{ "ar", "cqD /o/liba.a /o/a.o", "ar cqD /o/liba.a /o/a.o" },
         .{ "ranlib", "/o/liba.a", "ranlib /o/liba.a" },
@@ -311,6 +333,8 @@ test "rust.host native tool passes known flags in Zig's words and refuses the re
         .{ "cc", "--target=x86_64-unknown-linux-gnux32 -c a.c", error.UnsupportedNativeTarget },
         .{ "cc", "--param inline-unit-growth=9 -c a.c", error.UnsupportedNativeFlag },
         .{ "cc", "-c a.c --param", error.InvalidNativeArgument },
+        .{ "cc", "-shared -Wl,-exported_symbols_list,l a.c", error.UnsupportedNativeFlag },
+        .{ "cc", "-Wl,-force_load,a,-x a.c", error.UnsupportedNativeFlag },
         .{ "cc", "-c -", error.UnsupportedNativeFlag },
     };
     for (bad) |case| try t.expectError(case[2], argv(a, call, .{ .program = case[0], .cwd = "/s", .args = try words(a, case[1]) }, &why));
