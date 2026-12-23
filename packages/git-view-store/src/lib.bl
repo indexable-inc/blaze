@@ -6,6 +6,10 @@
 
 #[derive(Debug)]
 pub enum Error {
+    Fs(runtime::fs::FsError),
+    View(git_view::Error),
+    LocalEdit,
+    Path,
     Disk(store::Error),
     Transaction(code_store::Error),
     Identity,
@@ -200,4 +204,111 @@ pub fn restore<'a>(cx: &runtime::Cx, db: &store::Store<'_>, snapshot: &code_stor
     project(cx, db, snapshot, scratch, |_, _, text, out| {
         with alloc = alloc { out.try_extend_from_slice(text) }.map_err(|_| store::Error::Scratch)
     })
+}
+
+type Dir = runtime::fs::Dir<runtime::fs::ReadWrite>;
+
+/// The caller serializes folder operations, including ancestor changes.
+/// Absent leaves become removals. Never infer a deletion from a read error.
+fn observe<'a>(cx: &runtime::Cx, dir: &Dir, name: &path::Path)
+    -> Result<Option<git_view::File<'a>>, Error> using alloc: own::Alloc<'a>
+{
+    let text = name.as_str();
+    if !git::valid_worktree_path(text.as_bytes()) {
+        return Err(Error::Path);
+    }
+    let (entries, leaf) = match text.rsplit_once('/') {
+        None => (dir.own_entries(cx).map_err(Error::Fs)?, text),
+        Some((parent, leaf)) => {
+            let parent = path::Path::new(parent).map_err(|_| Error::Path)?;
+            let Some(entries) = dir.entries_confined(cx, &parent).map_err(Error::Fs)? else {
+                return Ok(None);
+            };
+            (entries, leaf)
+        }
+    };
+    let Some(i) = entries.find(leaf) else { return Ok(None) };
+    let mut data = cx.bytes();
+    let mode = match entries.kind(i) {
+        runtime::fs::EntryKind::File => {
+            dir.read_all_confined(cx, name, &mut data).map_err(Error::Fs)?;
+            if entries.executable(i) { 0o100755 } else { 0o100644 }
+        }
+        runtime::fs::EntryKind::Link => {
+            dir.read_link(cx, name, &mut data).map_err(Error::Fs)?;
+            0o120000
+        }
+        runtime::fs::EntryKind::Gone => return Ok(None),
+        runtime::fs::EntryKind::Dir | runtime::fs::EntryKind::Other |
+        runtime::fs::EntryKind::Unknown => return Err(Error::Mode),
+    };
+    let mut path = git_view::Buffer::new_in(alloc);
+    path.try_extend_from_slice(text.as_bytes()).map_err(|_| Error::Scratch)?;
+    let mut bytes = git_view::Buffer::new_in(alloc);
+    bytes.try_extend_from_slice(data.as_slice()).map_err(|_| Error::Scratch)?;
+    Ok(Some(git_view::File { path, mode, content: git_view::Content::Bytes(bytes) }))
+}
+
+/// Respond to a save event. Suppress echoes from checkout. A rename can be
+/// submitted as a pair of leaves in one Folder::save call.
+pub fn saved<'a>(cx: &runtime::Cx, dir: &Dir, folder: &git_view::Folder<'_>,
+    branch: &mut Branch<'_, '_>, state: &git_view::State<'a>, name: &path::Path)
+    -> Result<Option<Receipt>, Error> using alloc: own::Alloc<'a>
+{
+    let actual = observe(cx, dir, name)?;
+    let prior = state.files.binary_search_by(|f| f.path.as_slice().cmp(name.as_str().as_bytes()))
+        .ok().and_then(|i| state.files.get(i));
+    if actual.as_ref() == prior {
+        return Ok(None);
+    }
+    let before = match prior {
+        Some(file) => core::slice::from_ref(file),
+        None => &[],
+    };
+    folder.save(branch, before, actual.as_slice()).map_err(Error::View)?.map(Some)
+}
+
+fn disk_path(write: &git_view::Write<'_, '_>) -> Result<path::Path, Error> {
+    let file = write.desired.or(write.expected).ok_or(Error::Path)?;
+    let name = core::str::from_utf8(&file.path).map_err(|_| Error::Path)?;
+    path::Path::new(name).map_err(|_| Error::Path)
+}
+
+/// Apply a branch update under exclusive folder ownership. Preflight every
+/// leaf before the first mutation. A crash after any prefix can be retried.
+/// Runtime atomic publication currently creates ordinary files only.
+pub fn follow<'a>(cx: &runtime::Cx, dir: &Dir, before: &git_view::State<'a>, after: &git_view::State<'a>)
+    -> Result<(), Error> using alloc: own::Alloc<'a>
+{
+    let edits = git_view::delta(&before.files, &after.files).map_err(Error::View)?;
+    let writes = git_view::checkout(&edits).map_err(Error::View)?;
+    for write in writes {
+        for file in [write.expected, write.desired].into_iter().flatten() {
+            if file.mode != 0o100644 || !matches!(&file.content, git_view::Content::Bytes(_)) {
+                return Err(Error::Mode);
+            }
+        }
+        let current = observe(cx, dir, &disk_path(write)?)?;
+        if current.as_ref() != write.expected && current.as_ref() != write.desired {
+            return Err(Error::LocalEdit);
+        }
+    }
+    for write in writes {
+        let path = disk_path(write)?;
+        let current = observe(cx, dir, &path)?;
+        if current.as_ref() == write.desired {
+            continue;
+        }
+        if current.as_ref() != write.expected {
+            return Err(Error::LocalEdit);
+        }
+        match write.desired {
+            None => dir.remove_synced(cx, &path).map_err(Error::Fs)?,
+            Some(file) => {
+                let git_view::Content::Bytes(bytes) = &file.content else { return Err(Error::Mode) };
+                runtime::fs::write_atomic(cx, dir, &path, bytes).map_err(Error::Fs)?;
+            }
+        }
+    }
+    Ok(())
 }

@@ -462,7 +462,7 @@ impl Folder<'_> {
 
 /// Validate the whole batch before issuing any write. Never follow a symlink
 /// in an ancestor. A directory capability must enforce this at execution too.
-pub fn checkout<'b, 'a>(edits: &'b Delta<'a, 'b>) -> Result<&'b [Write<'b, 'a>], Error> {
+pub fn checkout<'d, 'b, 'a>(edits: &'d Delta<'a, 'b>) -> Result<&'d [Write<'b, 'a>], Error> {
     for write in edits.files.iter() {
         for file in [write.expected, write.desired].into_iter().flatten() {
             let path = file.path.as_slice();
