@@ -90,8 +90,7 @@ fn zero_stored_allocator_hardware_floor_layouts() {
 fn sorting_keeps_owned_strings_with_equal_keys() {
     let counting = Counting::new(TestHeap);
     let erased = Erased::new(&counting);
-    let alloc = erased.handle();
-    with alloc = alloc {
+    with alloc = erased.handle() {
         let mut rows = CompactVec::new();
         for text in ["bb", "z", "aaa", "aa", "aaa", "x"] {
             rows.push(CompactString::from_str(text));
@@ -114,8 +113,7 @@ fn sorting_keeps_owned_strings_with_equal_keys() {
 fn multi_turn_variable_survival_and_zero_reexecution() {
     let counting = Counting::new(TestHeap);
     let erased = Erased::new(&counting);
-    let alloc = erased.handle();
-    with alloc = alloc {
+    with alloc = erased.handle() {
         let mut session = LinearGuard::new(ReplSession::new(ReplEdition::Blaze2026_11), |s| {
             s.drop_with(alloc)
         });
@@ -195,8 +193,7 @@ fn multi_turn_variable_survival_and_zero_reexecution() {
 fn infer_borrow_borrow_mut_and_move_precisely() {
     let counting = Counting::new(TestHeap);
     let erased = Erased::new(&counting);
-    let alloc = erased.handle();
-    with alloc = alloc {
+    with alloc = erased.handle() {
         let mut session = LinearGuard::new(ReplSession::new(ReplEdition::Blaze2026_11), |s| {
             s.drop_with(alloc)
         });
@@ -284,8 +281,7 @@ fn infer_borrow_borrow_mut_and_move_precisely() {
 fn mixed_slot_access_takes_moves_before_splitting_borrows() {
     let counting = Counting::new(TestHeap);
     let erased = Erased::new(&counting);
-    let alloc = erased.handle();
-    with alloc = alloc {
+    with alloc = erased.handle() {
         let mut session = ReplSession::new(ReplEdition::Rust2024);
         for src in [
             "let mut a: Vec<usize> = Vec::new();",
@@ -316,8 +312,7 @@ fn mixed_slot_access_takes_moves_before_splitting_borrows() {
 fn struct_redefinition_evicts_direct_and_transitive_stale_vars() {
     let counting = Counting::new(TestHeap);
     let erased = Erased::new(&counting);
-    let alloc = erased.handle();
-    with alloc = alloc {
+    with alloc = erased.handle() {
         let mut session = LinearGuard::new(ReplSession::new(ReplEdition::Blaze2026_11), |s| {
             s.drop_with(alloc)
         });
@@ -393,8 +388,7 @@ fn struct_redefinition_evicts_direct_and_transitive_stale_vars() {
 fn compile_error_and_panic_rollback_leaves_session_untouched() {
     let counting = Counting::new(TestHeap);
     let erased = Erased::new(&counting);
-    let alloc = erased.handle();
-    with alloc = alloc {
+    with alloc = erased.handle() {
         let mut session = LinearGuard::new(ReplSession::new(ReplEdition::Blaze2026_11), |s| {
             s.drop_with(alloc)
         });
@@ -438,8 +432,7 @@ fn compile_error_and_panic_rollback_leaves_session_untouched() {
 fn item_redefinition_replaces_same_key_and_preserves_distinct_impls() {
     let counting = Counting::new(TestHeap);
     let erased = Erased::new(&counting);
-    let alloc = erased.handle();
-    with alloc = alloc {
+    with alloc = erased.handle() {
         let mut session = LinearGuard::new(ReplSession::new(ReplEdition::Blaze2026_11), |s| {
             s.drop_with(alloc)
         });
@@ -464,8 +457,7 @@ fn item_redefinition_replaces_same_key_and_preserves_distinct_impls() {
 fn meta_commands_and_unknown_refusal() {
     let counting = Counting::new(TestHeap);
     let erased = Erased::new(&counting);
-    let alloc = erased.handle();
-    with alloc = alloc {
+    with alloc = erased.handle() {
         let mut session = LinearGuard::new(ReplSession::new(ReplEdition::Blaze2026_11), |s| {
             s.drop_with(alloc)
         });
@@ -514,8 +506,7 @@ fn meta_commands_and_unknown_refusal() {
 fn eval_response_json_round_trip_and_strict_refusal() {
     let counting = Counting::new(TestHeap);
     let erased = Erased::new(&counting);
-    let alloc = erased.handle();
-    with alloc = alloc {
+    with alloc = erased.handle() {
         let mut diags = CompactVec::new();
         diags.push(EvalDiagnostic {
             severity: DiagnosticSeverity::Error,
@@ -631,8 +622,7 @@ impl Rng64 {
 fn property_multi_turn_session_invariants_across_500_random_ops() {
     let counting = Counting::new(TestHeap);
     let erased = Erased::new(&counting);
-    let alloc = erased.handle();
-    with alloc = alloc {
+    with alloc = erased.handle() {
         let mut rng = Rng64(0xB1A2_E5E5_5104_2026);
         let mut session = LinearGuard::new(ReplSession::new(ReplEdition::Blaze2026_11), |s| {
             s.drop_with(alloc)
@@ -746,8 +736,7 @@ fn property_multi_turn_session_invariants_across_500_random_ops() {
 fn comptime_functions_wait_for_bodies_and_invalidate_dependent_slots_on_commit() {
     let counting = Counting::new(TestHeap);
     let erased = Erased::new(&counting);
-    let alloc = erased.handle();
-    with alloc = alloc {
+    with alloc = erased.handle() {
         let mut session = ReplSession::default();
         for raw in [
             "comptime fn", "pub comptime fn Id(T: type)", "comptime fn Id(T: type) ->",
@@ -811,8 +800,7 @@ fn pipe_and_postfix_match_continuation_uses_tokens() {
 fn split_snippet_units_and_session_main_helpers() {
     let counting = Counting::new(TestHeap);
     let erased = Erased::new(&counting);
-    let alloc = erased.handle();
-    with alloc = alloc {
+    with alloc = erased.handle() {
 
         let u1 = split_snippet_units("let x: i64 = 40 + 2;\nx");
         assert_eq!(u1.len(), 2);
@@ -939,8 +927,7 @@ fn split_snippet_units_and_session_main_helpers() {
 fn user_prelude_names_do_not_shadow_generated_cell_results() {
     let counting = Counting::new(TestHeap);
     let erased = Erased::new(&counting);
-    let alloc = erased.handle();
-    with alloc = alloc {
+    with alloc = erased.handle() {
         let mut session = ReplSession::new(ReplEdition::Rust2024);
         for src in ["struct Option;", "struct String;", "struct Some;", "struct None;"] {
             let item = stage_ok(&session, src);
@@ -970,8 +957,7 @@ fn user_prelude_names_do_not_shadow_generated_cell_results() {
 fn staged_definitions_reserve_cell_module_names_for_both_harnesses() {
     let counting = Counting::new(TestHeap);
     let erased = Erased::new(&counting);
-    let alloc = erased.handle();
-    with alloc = alloc {
+    with alloc = erased.handle() {
         let mut session = ReplSession::new(ReplEdition::Rust2024);
         let first = stage_ok(&session, "struct cell;");
         session.commit(first).drop_with(alloc);
@@ -996,8 +982,7 @@ fn staged_definitions_reserve_cell_module_names_for_both_harnesses() {
 fn private_definitions_are_ancestors_of_isolated_replayed_and_active_cells() {
     let counting = Counting::new(TestHeap);
     let erased = Erased::new(&counting);
-    let alloc = erased.handle();
-    with alloc = alloc {
+    with alloc = erased.handle() {
         let mut session = ReplSession::new(ReplEdition::Rust2024);
         let definition = stage_ok(&session, "struct Point { x: u32 }");
         session.commit(definition).drop_with(alloc);
@@ -1262,8 +1247,7 @@ fn sample_workspace() -> crate::WorkspaceCatalog using alloc: Alloc<'_> {
 fn pipeline_rdeps_where_build_test_dispatches_single_parallel_batch() {
     let counting = Counting::new(TestHeap);
     let erased = Erased::new(&counting);
-    let alloc = erased.handle();
-    with alloc = alloc {
+    with alloc = erased.handle() {
         let catalog = sample_workspace();
         let mut env = crate::PipelineEnv::new();
         let mut host = RecordingHost::new();
@@ -1480,8 +1464,7 @@ fn pipeline_rdeps_where_build_test_dispatches_single_parallel_batch() {
 fn datalog_fixpoint_reachable_from_sccs_and_dual_tab_vs_tty_rendering() {
     let counting = Counting::new(TestHeap);
     let erased = Erased::new(&counting);
-    let alloc = erased.handle();
-    with alloc = alloc {
+    with alloc = erased.handle() {
         let catalog = sample_workspace();
         let mut env = crate::PipelineEnv::new();
         let mut host = RecordingHost::new();
@@ -1594,8 +1577,7 @@ fn datalog_fixpoint_reachable_from_sccs_and_dual_tab_vs_tty_rendering() {
 fn blzrepl_orthogonal_persistence_round_trip_reloads_bindings_closures_and_skips_ephemeral() {
     let counting = Counting::new(TestHeap);
     let erased = Erased::new(&counting);
-    let alloc = erased.handle();
-    with alloc = alloc {
+    with alloc = erased.handle() {
         let catalog = sample_workspace();
         let mut host = RecordingHost::new();
 
@@ -1727,8 +1709,7 @@ fn blzrepl_orthogonal_persistence_round_trip_reloads_bindings_closures_and_skips
 fn session_wire_validates_names_paths_and_round_trips_frames() {
     let counting = Counting::new(TestHeap);
     let erased = Erased::new(&counting);
-    let alloc = erased.handle();
-    with alloc = alloc {
+    with alloc = erased.handle() {
         assert!(crate::validate_session_name("dev").is_ok());
         assert!(crate::validate_session_name("wave_3-ci").is_ok());
         assert!(crate::validate_session_name("").is_err());
@@ -1812,8 +1793,7 @@ fn session_wire_validates_names_paths_and_round_trips_frames() {
 fn pipeline_store_usage_options_filter_sort_and_dual_rendering() {
     let counting = Counting::new(TestHeap);
     let erased = Erased::new(&counting);
-    let alloc = erased.handle();
-    with alloc = alloc {
+    with alloc = erased.handle() {
         let catalog = sample_workspace();
         let mut env = crate::PipelineEnv::new();
         let mut host = RecordingHost::new();
@@ -1937,8 +1917,7 @@ fn pipeline_store_usage_options_filter_sort_and_dual_rendering() {
 fn pipeline_check_certify_and_cfg_matrix_options_default_zero_overhead() {
     let counting = Counting::new(TestHeap);
     let erased = Erased::new(&counting);
-    let alloc = erased.handle();
-    with alloc = alloc {
+    with alloc = erased.handle() {
         let catalog = sample_workspace();
         let mut env = crate::PipelineEnv::new();
         let mut host = RecordingHost::new();
@@ -2040,8 +2019,7 @@ fn pipeline_check_certify_and_cfg_matrix_options_default_zero_overhead() {
 fn pipeline_runs_last_bottlenecks_filter_sort_and_explain() {
     let counting = Counting::new(TestHeap);
     let erased = Erased::new(&counting);
-    let alloc = erased.handle();
-    with alloc = alloc {
+    with alloc = erased.handle() {
         let catalog = sample_workspace();
         let mut env = crate::PipelineEnv::new();
         let mut host = RecordingHost::new();
@@ -2152,8 +2130,7 @@ fn pipeline_runs_last_bottlenecks_filter_sort_and_explain() {
 fn pipeline_runs_kpis_bocpd_changepoints_and_ab_bayes_factor() {
     let counting = Counting::new(TestHeap);
     let erased = Erased::new(&counting);
-    let alloc = erased.handle();
-    with alloc = alloc {
+    with alloc = erased.handle() {
         let catalog = sample_workspace();
         let mut env = crate::PipelineEnv::new();
         let mut host = RecordingHost::new();
@@ -2258,8 +2235,7 @@ fn pipeline_runs_kpis_bocpd_changepoints_and_ab_bayes_factor() {
 fn pipeline_rejects_reinterpreted_cli_arguments_before_dispatch() {
     let counting = Counting::new(TestHeap);
     let erased = Erased::new(&counting);
-    let alloc = erased.handle();
-    with alloc = alloc {
+    with alloc = erased.handle() {
         let catalog = sample_workspace();
         let mut host = RecordingHost::new();
         let mut env = crate::PipelineEnv::new();
@@ -2290,8 +2266,7 @@ fn pipeline_rejects_reinterpreted_cli_arguments_before_dispatch() {
 fn pipeline_tab_preserves_scalar_types_and_empty_table_keys() {
     let counting = Counting::new(TestHeap);
     let erased = Erased::new(&counting);
-    let alloc = erased.handle();
-    with alloc = alloc {
+    with alloc = erased.handle() {
         let catalog = sample_workspace();
         let mut items = CompactVec::new();
         for text in ["null", "two words", "a] [b", "λ\n\x1b"] {
@@ -2345,8 +2320,7 @@ fn pipeline_tab_preserves_scalar_types_and_empty_table_keys() {
 fn failed_action_keeps_previous_pipeline_binding() {
     let counting = Counting::new(TestHeap);
     let erased = Erased::new(&counting);
-    let alloc = erased.handle();
-    with alloc = alloc {
+    with alloc = erased.handle() {
         let catalog = sample_workspace();
         let mut host = RecordingHost::new();
         let mut env = crate::PipelineEnv::new();
@@ -2375,8 +2349,7 @@ fn failed_action_keeps_previous_pipeline_binding() {
 fn snapshot_never_substitutes_zero_for_nonfinite_values() {
     let counting = Counting::new(TestHeap);
     let erased = Erased::new(&counting);
-    let alloc = erased.handle();
-    with alloc = alloc {
+    with alloc = erased.handle() {
         let catalog = sample_workspace();
         let mut env = crate::PipelineEnv::new();
         env.set("scalar", crate::PipelineValue::Float(f64::NAN));
@@ -2402,8 +2375,7 @@ fn snapshot_never_substitutes_zero_for_nonfinite_values() {
 fn snapshot_reports_duplicate_json_key_at_its_byte_offset() {
     let counting = Counting::new(TestHeap);
     let erased = Erased::new(&counting);
-    let alloc = erased.handle();
-    with alloc = alloc {
+    with alloc = erased.handle() {
         let catalog = crate::WorkspaceCatalog::empty();
         let err = require_err(
             crate::decode_session_snapshot_json(r#"{"λ":1,"λ":2}"#, &catalog)
@@ -2424,8 +2396,7 @@ fn snapshot_reports_duplicate_json_key_at_its_byte_offset() {
 fn snapshot_refuses_ambiguous_tables_and_partial_crate_sets() {
     let counting = Counting::new(TestHeap);
     let erased = Erased::new(&counting);
-    let alloc = erased.handle();
-    with alloc = alloc {
+    with alloc = erased.handle() {
         let catalog = sample_workspace();
         for (value, cause) in [
             (r#"{"kind":"closure","params":["x\u0000"],"body_src":"x"}"#, "invalid binding name"),
@@ -2459,8 +2430,7 @@ fn snapshot_refuses_ambiguous_tables_and_partial_crate_sets() {
 fn session_json_entry_points_refuse_oversized_valid_input() {
     let counting = Counting::new(TestHeap);
     let erased = Erased::new(&counting);
-    let alloc = erased.handle();
-    with alloc = alloc {
+    with alloc = erased.handle() {
         let catalog = sample_workspace();
         let env = crate::PipelineEnv::new();
         let (mut json, _) =
@@ -2507,8 +2477,7 @@ fn session_json_entry_points_refuse_oversized_valid_input() {
 fn pipeline_detection_walks_nested_let_prefixes_iteratively() {
     let counting = Counting::new(TestHeap);
     let erased = Erased::new(&counting);
-    let alloc = erased.handle();
-    with alloc = alloc {
+    with alloc = erased.handle() {
         let env = crate::PipelineEnv::new();
         for src in ["crates |> f", "store.match { _ => 0 }", "let x = runs |> g(_, 2);"] {
             assert!(!crate::is_pipeline_snippet(src, &env), "{src}");
@@ -2530,8 +2499,7 @@ fn pipeline_detection_walks_nested_let_prefixes_iteratively() {
 fn stale_crate_set_never_dispatches_an_empty_package_list() {
     let counting = Counting::new(TestHeap);
     let erased = Erased::new(&counting);
-    let alloc = erased.handle();
-    with alloc = alloc {
+    with alloc = erased.handle() {
         let catalog = sample_workspace();
         let empty = crate::WorkspaceCatalog::from_crates(CompactVec::new());
         let mut env = crate::PipelineEnv::new();
@@ -2568,8 +2536,7 @@ fn stale_crate_set_never_dispatches_an_empty_package_list() {
 fn runs_ab_skips_dead_branches_and_refuses_invalid_observations() {
     let counting = Counting::new(TestHeap);
     let erased = Erased::new(&counting);
-    let alloc = erased.handle();
-    with alloc = alloc {
+    with alloc = erased.handle() {
         let catalog = sample_workspace();
         let mut host = RecordingHost::new();
         let mut env = crate::PipelineEnv::new();
@@ -2615,8 +2582,7 @@ fn runs_ab_skips_dead_branches_and_refuses_invalid_observations() {
 fn invalid_metrics_never_become_zero_or_rounded_samples() {
     let counting = Counting::new(TestHeap);
     let erased = Erased::new(&counting);
-    let alloc = erased.handle();
-    with alloc = alloc {
+    with alloc = erased.handle() {
         for text in [
             "[1]",
             "[[crate cores]; [app 1.5]]",
@@ -2678,8 +2644,7 @@ fn invalid_metrics_never_become_zero_or_rounded_samples() {
 fn rejected_stage_preserves_bindings_and_reset_drops_newest_first() {
     let counting = Counting::new(TestHeap);
     let erased = Erased::new(&counting);
-    let alloc = erased.handle();
-    with alloc = alloc {
+    with alloc = erased.handle() {
         let mut session = ReplSession::new(ReplEdition::Rust2024);
         for src in ["let a = 1;", "let b = 2;", "let a = 3;"] {
             let staged = stage_ok(&session, src);
@@ -2725,8 +2690,7 @@ fn rejected_stage_preserves_bindings_and_reset_drops_newest_first() {
 fn malformed_pipeline_input_cannot_dispatch_or_replace_a_binding() {
     let counting = Counting::new(TestHeap);
     let erased = Erased::new(&counting);
-    let alloc = erased.handle();
-    with alloc = alloc {
+    with alloc = erased.handle() {
         let catalog = sample_workspace();
         let mut host = RecordingHost::new();
         let mut env = crate::PipelineEnv::new();
@@ -2758,8 +2722,7 @@ fn malformed_pipeline_input_cannot_dispatch_or_replace_a_binding() {
 fn pipeline_limits_refuse_nested_expressions_and_rebinding_growth() {
     let counting = Counting::new(TestHeap);
     let erased = Erased::new(&counting);
-    let alloc = erased.handle();
-    with alloc = alloc {
+    with alloc = erased.handle() {
         let catalog = sample_workspace();
         let mut host = RecordingHost::new();
         let mut env = crate::PipelineEnv::new();
@@ -2851,8 +2814,7 @@ fn pipeline_limits_refuse_nested_expressions_and_rebinding_growth() {
 fn session_frames_reject_prefixes_and_excess_diagnostics() {
     let counting = Counting::new(TestHeap);
     let erased = Erased::new(&counting);
-    let alloc = erased.handle();
-    with alloc = alloc {
+    with alloc = erased.handle() {
         let ping = br#"{"op":"ping"}"#;
         let mut line = CompactVec::from_elem(b' ', crate::MAX_SESSION_FRAME_BYTES - ping.len());
         line.extend_from_slice(ping);
@@ -2929,8 +2891,7 @@ fn session_frames_reject_prefixes_and_excess_diagnostics() {
 fn join_refuses_products_that_amplify_duplicated_text() {
     let counting = Counting::new(TestHeap);
     let erased = Erased::new(&counting);
-    let alloc = erased.handle();
-    with alloc = alloc {
+    with alloc = erased.handle() {
         let mut columns = CompactVec::new();
         columns.push(CompactString::from_str("id"));
         columns.push(CompactString::from_str("text"));
@@ -2991,8 +2952,7 @@ fn join_refuses_products_that_amplify_duplicated_text() {
 fn table_numbers_keep_small_fractions_and_nonfinite_values() {
     let counting = Counting::new(TestHeap);
     let erased = Erased::new(&counting);
-    let alloc = erased.handle();
-    with alloc = alloc {
+    with alloc = erased.handle() {
         let small = crate::CellValue::Float(0.00125);
         let mut text = CompactString::new();
         small.format_plain_in(&mut text);

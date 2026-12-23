@@ -1347,8 +1347,7 @@ fn typed_records_are_single_tab_maps_inside_records_and_lists() {
 
     let counting = Counting::new(TestHeap);
     let erased = Erased::new(&counting);
-    let alloc = erased.handle();
-    with alloc = alloc {
+    with alloc = erased.handle() {
         let catalog = WorkspaceCatalog::empty();
         let mut fields = CompactVec::new();
         fields.push(RecordField {
