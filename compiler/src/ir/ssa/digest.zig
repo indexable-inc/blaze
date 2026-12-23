@@ -1,7 +1,7 @@
-//! One number for all that a function or a module says, whatever memory holds it. The native code of a function is made
-//! from its `ssa.Function` and the options of the target alone, so two equal numbers mean the same bytes.
+//! The content of SSA, independent of backing memory. Code generation
+//! also needs the target, options and any callee masks it reads.
 const std = @import("std");
-const ssa = @import("../../ir/ssa/mod.zig");
+const ssa = @import("mod.zig");
 const Hash = std.hash.Wyhash;
 
 pub fn of(x: anytype) u64 {
@@ -36,7 +36,10 @@ pub fn add(h: anytype, x: anytype) void {
             add(h, x != null);
             if (x) |inner| add(h, inner);
         },
-        .array => for (x) |item| add(h, item),
+        .array => |p| {
+            if (comptime std.meta.hasUniqueRepresentation(p.child)) return h.update(std.mem.asBytes(&x));
+            for (x) |item| add(h, item);
+        },
         .@"union" => {
             add(h, std.meta.activeTag(x));
             switch (x) {

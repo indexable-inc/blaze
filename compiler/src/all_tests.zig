@@ -59,8 +59,6 @@ comptime {
     _ = @import("codegen/aarch64/tests/peephole.zig");
     _ = @import("codegen/aarch64/vendor.zig");
     _ = @import("codegen/assembler.zig");
-    _ = @import("codegen/dep_fn_cache.zig");
-    _ = @import("codegen/dep_fn_cache_tests.zig");
     _ = @import("codegen/executable_memory.zig");
     _ = @import("codegen/fn_summary.zig");
     _ = @import("codegen/glibc.zig");
@@ -180,6 +178,7 @@ comptime {
     _ = @import("project/scripts.zig");
     _ = @import("project/settled.zig");
     _ = @import("project/shared.zig");
+    _ = @import("project/test_image.zig");
     _ = @import("project/verdicts.zig");
     _ = @import("project/wrappers.zig");
     _ = @import("rust/body/check/calls.zig");
@@ -401,6 +400,7 @@ comptime {
     _ = @import("rust/tests/mono/slice_iteration.zig");
     _ = @import("rust/tests/mono/values.zig");
     _ = @import("rust/tests/mono/vectors.zig");
+    _ = @import("rust/tests/native_edits.zig");
     _ = @import("rust/tests/nesting.zig");
     _ = @import("rust/tests/ownership.zig");
     _ = @import("rust/tests/portable.zig");

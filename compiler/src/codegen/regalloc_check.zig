@@ -202,8 +202,15 @@ pub const Fault = struct {
         try w.print("{t} at code {d}, value %{d}, location {d}, wants %{d}, holds {t} {d}", .{ self.kind, self.pos, self.inst, self.loc, self.want, self.have.tag, self.have.val });
     }
 };
-/// Every test and Debug build checks every function that it compiles.
-pub const on = @import("builtin").is_test or @import("builtin").mode == .debug;
+/// Stored code must carry the same allocation proof as a fresh build.
+pub const on = true;
+
+const clock = @import("../accel/platform.zig");
+var elapsed: std.atomic.Value(u64) = .init(0);
+
+pub fn reportTime() void {
+    if (clock.timing()) std.debug.print("us register proof workers {d}\n", .{elapsed.swap(0, .monotonic) / 1000});
+}
 
 fn report(f: *const ssa.Function, in: Input, fault: Fault) void {
     std.debug.print("register allocation check: {f}\n", .{fault});
@@ -221,6 +228,8 @@ pub const Error = error{ WrongAllocation, OutOfMemory };
 /// a word that the caller leaves in a general register is not read from a vector one.
 /// Every build asks, as it costs one look at each argument and a program that fails it computes with other values.
 pub fn signatures(m: *const ssa.Module) Error!void {
+    const timer = @import("../accel/platform.zig").Timer.start();
+    defer timer.report("call signatures");
     for (m.functions.items, 0..) |*f, caller| {
         const types = f.insts.items(.ty);
         for (f.insts.items(.op), f.insts.items(.aux), types, 0..) |op, aux, ty, i| {
@@ -354,6 +363,10 @@ pub fn For(comptime Isa: type) type {
         trap_link: ?Cell = null,
 
         pub fn prove(a: Allocator, in: Input, isa: Isa) Error!void {
+            const timer = clock.Timer.start();
+            defer if (timer.started != 0) {
+                _ = elapsed.fetchAdd(clock.now() - timer.started, .monotonic);
+            };
             var fault: Fault = .{};
             run(a, in, isa, &fault) catch |err| {
                 if (err == error.WrongAllocation) report(in.f, in, fault);

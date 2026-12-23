@@ -36,7 +36,7 @@ pub const Module = struct {
 fn compiler() [32]u8 {
     const sources = @import("sources");
     var h = std.crypto.hash.Blake3.init(.{});
-    for ([_]S{ &sources.code, &sources.arm64, @import("../../store/pins.zig").library_digest }) |part| h.update(part);
+    for ([_]S{ &sources.code, &sources.native, @import("../../store/pins.zig").library_digest }) |part| h.update(part);
     var out: [16]u8 = undefined;
     h.final(&out);
     return std.fmt.bytesToHex(out, .lower);
@@ -104,7 +104,7 @@ const Rule = struct {
             .coroutine => return r.refuse(t, "the future's code goes away with the module"),
             .dynamic => return r.refuse(t, "the object's functions go away with the code that they are in"),
             .foreign => return r.refuse(t, "nobody knows what it holds"),
-            .alias, .param, .infer, .placeholder, .err, .re_infer, .re_static, .re_erased, .re_param, .re_bound, .re_placeholder, .ct_param, .ct_int, .ct_tree, .ct_str, .ct_unevaluated, .ct_infer, .list, .sig, .is_trait, .each_field, .is_projection, .outlives_region, .outlives_ty, .const_has_type, .const_holds, .exists_trait, .exists_projection, .exists_auto => return error.GapOpenInstance,
+            .each_field, .alias, .param, .infer, .placeholder, .err, .re_infer, .re_static, .re_erased, .re_param, .re_bound, .re_placeholder, .ct_param, .ct_int, .ct_tree, .ct_str, .ct_unevaluated, .ct_infer, .list, .sig, .is_trait, .is_projection, .outlives_region, .outlives_ty, .const_has_type, .const_holds, .exists_trait, .exists_projection, .exists_auto => return error.GapOpenInstance,
         }
     }
 
