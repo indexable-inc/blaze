@@ -56,13 +56,7 @@ This check covers the compiler’s model of host calls. It trusts the mapping fr
 
 ## Add or update a package
 
-<<<<<<< HEAD
-Create `packages/NAME/package.bl` with a single named Blaze literal. The catalog reads it as data and executes no code. Here is [ripgrep](/packages/ripgrep/package.bl).
-||||||| 2267a4e25d
-Create `packages/NAME/package.bl` with a single named Blaze literal. The catalog reads it as data and executes no code. Here is [ripgrep](/packages/ripgrep/package.bl).
-=======
 Create `packages/NAME/package.bl` with a single named Blaze literal. The catalog reads it as data and executes no code. A package whose source is here uses the same file for [facts that its code cannot say](/compiler/src/rust/package/project-file.md), without `source`. Here is [ripgrep](/packages/ripgrep/package.bl).
->>>>>>> origin/main
 
 - Start `NAME` with a lowercase letter. Use up to 64 lowercase ASCII letters, digits and single hyphens between words.
 - Pin a public GitHub repository to a full 40-character lowercase commit ID. Append `/PATH` for a package in a subdirectory.
