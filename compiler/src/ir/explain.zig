@@ -322,7 +322,11 @@ fn transition(w: *W, x: Snapshot, y: Snapshot, first: *bool, sites: []const Site
     const cfg = std.mem.eql(u8, y.pass, "cfg") or std.mem.eql(u8, y.pass, "join");
     if (y.compacted or cfg) {
         const count = if (y.remap.len == 0) y.f.insts.len else y.remap.len;
-        for (0..count) |i| {
+        // Constants materialised during the walk have high local IDs,
+        // even though their new entry slots precede their consumers.
+        const split = if (x.scalar != null) @min(count, x.extra) else count;
+        for (0..count) |k| {
+            const i = if (k < count - split) split + k else k - (count - split);
             const op = x.f.insts.items(.op)[i];
             if (op == .block) continue;
             const dst = if (y.remap.len == 0) i else y.remap[i];
@@ -349,6 +353,24 @@ fn transition(w: *W, x: Snapshot, y: Snapshot, first: *bool, sites: []const Site
     }
 }
 
+const Calls = struct {
+    seen: std.AutoHashMapUnmanaged(u32, void) = .empty,
+    a: A,
+    w: *W,
+    m: *const ssa.Module,
+    symbols: []const S,
+    fn add(c: *Calls, i: u32) !void {
+        if ((try c.seen.getOrPut(c.a, i)).found_existing) return;
+        if (c.seen.count() > 1) try c.w.writeByte(',');
+        const f = &c.m.functions.items[i];
+        try json(c.w, .{ .id = i, .function = c.symbols[i], .signature = f.signature() });
+    }
+    fn scan(c: *Calls, f: *const F) !void {
+        for (f.insts.items(.op), f.insts.items(.aux)) |op, i| if (op == .call or op == .fn_ptr) try c.add(i);
+        if (f.machine) |machine| for (machine.refs) |*ref| if (ref.target()) |p| try c.add(p.*);
+    }
+};
+
 pub fn write(a: A, ex: *Explanation, m: *const ssa.Module, goal: S, target: S, image: anytype) !void {
     var out: W.Allocating = .init(a);
     const w = &out.writer;
@@ -362,25 +384,20 @@ pub fn write(a: A, ex: *Explanation, m: *const ssa.Module, goal: S, target: S, i
         try w.print(",\"goal\":\"{s}\",\"target\":\"{s}\",\"params\":", .{ goal, target });
         try json(w, f.signature().params);
         try w.print(",\"result\":\"{t}\",\"convention\":\"{t}\",\"calls\":[", .{ f.ret_type, f.convention });
-        var seen: std.AutoHashMapUnmanaged(u32, void) = .empty;
-        defer seen.deinit(a);
-        var first = true;
-        for (states) |s| {
-            for (s.f.insts.items(.op), 0..) |op, j| {
-                if (op != .call and op != .fn_ptr) continue;
-                const id = s.f.insts.items(.aux)[j];
-                if ((try seen.getOrPut(a, id)).found_existing) continue;
-                const callee = &m.functions.items[id];
-                try comma(w, &first);
-                try json(w, .{ .id = id, .function = ex.symbols[id], .signature = callee.signature() });
-            }
+        var calls = Calls{ .a = a, .w = w, .m = m, .symbols = ex.symbols };
+        defer calls.seen.deinit(a);
+        for (states) |s| try calls.scan(&s.f);
+        for (t.sites.items) |site| {
+            try calls.scan(&site.body);
+            if (m.traces.?[site.callee].original) |orig| try calls.scan(orig);
         }
+        if (t.lowered) |body| try calls.scan(&body);
         try w.writeAll("],\"before\":");
         try graph(w, before);
         try w.writeAll(",\"after\":");
         try graph(w, after);
         try w.writeAll(",\"terms\":[");
-        first = true;
+        var first = true;
         for (states) |s| if (s.scalar != null) {
             for (s.extra..s.f.insts.len) |j| {
                 try comma(w, &first);

@@ -13,7 +13,7 @@ reachable functions, addresses and code independently.
   `calls` contains {id,function,signature} for direct calls and function
   pointers. A signature contains params, result, convention and variadic.
 * `before` and `after` are arrays of blocks in layout order.
-  `terms` contains intervening graphs in time order, including effects
+  `stages` contains intervening graphs in time order, including effects
   so a checker can reconstruct the context of intermediate values.
   A block has its zero-based block number in `block`, predecessor numbers
   in `preds`, arrays `phis` and `instructions`, and one `terminator`.
@@ -22,7 +22,7 @@ reachable functions, addresses and code independently.
 * Instructions (including phis and terminators) are [id,op,type,operands,fields].
   Names and field meanings follow [ops](ssa/ops.zig) and [Inst](ssa/mod.zig).
   IDs in before are SSA indices, including a gap per block header. Intermediate
-  indices add the sum of preceding graph lengths including headers.
+  indices add the sum of preceding graph lengths including headers and extra terms.
   After uses -1 minus the index. Operands are IDs in field order, or
   [predecessor,value] pairs for phi. Calls list arguments, preceded by
   the function pointer for indirect calls. Fields are the raw unsigned
