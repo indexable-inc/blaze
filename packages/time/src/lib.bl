@@ -13,6 +13,7 @@ use core::fmt;
 use core::time::Duration;
 
 pub mod req;
+pub mod zone;
 
 const SECS_PER_MINUTE: i64 = 60;
 const SECS_PER_HOUR: i64 = 3_600;
