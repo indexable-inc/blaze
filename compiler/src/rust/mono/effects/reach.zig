@@ -5,25 +5,24 @@
 //! Not counted: cleanup after a panic, the text that a panic prints, overflow checks (they are facts of the item that has
 //! the operation), and what a constant does while the compiler evaluates it.
 const std = @import("std");
-const ids = @import("../ids.zig");
-const ty = @import("../types/ty.zig");
-const types = @import("../types/mod.zig");
-const g = @import("../flow/graph.zig");
-const flows = @import("../flow/mod.zig");
-const glue = @import("../mono/glue.zig");
-const intrinsics = @import("../mono/intrinsics.zig");
-const dispatch = @import("../mono/dispatch.zig");
-const mono = @import("../mono/effects/mod.zig");
-const settle = @import("../mono/effects/graph.zig").settle;
-const row = @import("../effect.zig");
-const symbols = @import("../mono/effects/symbols.zig");
+const ids = @import("../../ids.zig");
+const ty = @import("../../types/ty.zig");
+const types = @import("../../types/mod.zig");
+const g = @import("../../flow/graph.zig");
+const flows = @import("../../flow/mod.zig");
+const glue = @import("../glue.zig");
+const intrinsics = @import("../intrinsics.zig");
+const dispatch = @import("../dispatch.zig");
+const mono = @import("mod.zig");
+const flow = @import("flow.zig");
+const settle = @import("graph.zig").settle;
+const row = @import("../../effect.zig");
+const symbols = @import("symbols.zig");
 const Certain = @import("certain.zig").Certain;
-const hasBody = @import("../check.zig").hasBody;
-const Database = @import("../session.zig").Database;
-const Map = @import("../map.zig").Map;
-const keep = @import("keep.zig");
-const Origins = @import("../types/reads.zig").Origins;
-const Node = keep.Node;
+const hasBody = @import("../../names/bodies.zig").hasBody;
+const Database = @import("../../items/mod.zig").CrateDatabase;
+const Map = @import("../../map.zig").Map;
+const Origins = @import("../../types/reads.zig").Origins;
 const Def = ids.Def;
 const T = ty.Term;
 const A = std.mem.Allocator;
@@ -38,21 +37,93 @@ pub fn bit(e: symbols.Effect) Row {
     return symbols.Set.initOne(e).bits.mask;
 }
 
+/// A function by its number in one `Effects`.
+pub const Node = enum(u32) { _ };
+pub const Called = struct { term: T, env: T };
+/// What a function does by itself, and what it calls and ends.
+pub const Function = struct { yes: Row, perhaps: Row, calls: []const Node };
+
+/// What an earlier run said of a function, by a name that means the same in each run. `world/keep.zig` is one.
+pub const Memo = struct {
+    context: *anyopaque,
+    /// Null for one that only this run can name.
+    name: *const fn (*anyopaque, Called) A.Error!?u128,
+    take: *const fn (*anyopaque, u128, *Effects) anyerror!?Function,
+    called: *const fn (*anyopaque, u128) anyerror!Called,
+    put: *const fn (*anyopaque, u128, @import("../../types/reads.zig").Ref, []const ?u128, Called, *const Function) anyerror!void,
+};
+
 const Solver = types.solve.Solver(*Database.Worker);
 const Item = @FieldType(ty.Kind, "fn_def");
 
 /// A function with its arguments. `env` has what is known of the type parameters in them.
 const Key = struct { term: T, env: T };
 
+pub const Signature = struct {
+    bits: row.Row,
+    unknown: bool,
+
+    pub fn from(found: Rows, extra: row.Row) Signature {
+        var bits = extra;
+        for (std.enums.values(symbols.Effect)) |e| {
+            if (found.yes & bit(e) == 0) continue;
+            bits |= row.bit(switch (e) {
+                .panics => .panic,
+                .allocates => .alloc,
+                .blocks => .block,
+                .files, .network, .clock, .environment, .process, .random => .io,
+                .abort => .diverge,
+            });
+        }
+
+        return .{ .bits = bits, .unknown = found.perhaps != 0 };
+    }
+};
+
+/// One root, including all of its callees, unwind paths and cycles.
+pub fn signatureOf(backing: A, q: *Database.Worker, ts: ty.Types, cache: *types.solve.Cache, term: T, bounds: ?Def, filter: ?flow.Filter) anyerror!Signature {
+    var arena: std.heap.ArenaAllocator = .init(backing);
+    defer arena.deinit();
+    var extra: row.Row = 0;
+    var ask: Effects = .{
+        .a = arena.allocator(),
+        .q = q,
+        .ts = ts,
+        .cache = cache,
+        .keep = null,
+        .signature = &extra,
+        .filter = filter,
+    };
+    // A recursive call runs the entire closure, even when the root only asks about one expression.
+    const root = if (filter != null)
+        try ask.new(.{ .term = try types.fold.erase(ts, term), .env = .no_args }, null)
+    else
+        try ask.node(term, if (bounds) |d| try ask.given(d) else T.no_args);
+    const found = (try ask.finish(backing))[@backingInt(root)];
+
+    return .from(found, extra);
+}
+
+pub fn instanceRow(queue: anytype, def: Def, args: T) !row.Row {
+    return closureRow(queue, def, args, null);
+}
+
+pub fn closureRow(queue: anytype, def: Def, args: T, filter: ?flow.Filter) !row.Row {
+    const term = try queue.ts.make(.{ .fn_def = .{ .def = def, .args = args } });
+    const sig = try signatureOf(queue.q.query_scratch orelse queue.a, queue.q, queue.ts, &queue.solve_cache, term, null, filter);
+    return if (sig.unknown) row.all else sig.bits;
+}
+
 pub const Effects = struct {
     a: A,
     q: *Database.Worker,
     ts: ty.Types,
     cache: *types.solve.Cache,
-    keep: ?*keep.Keep,
+    keep: ?Memo,
     /// For a single signature, also follow unwind edges and collect Blaze's
     /// effects outside the world schema. World records do not cache these.
     signature: ?*row.Row = null,
+    filter: ?flow.Filter = null,
     /// Of those that no other run can name, or all where nothing is kept.
     numbers: Map(Key, Node) = .empty,
     named: Map(u128, Node) = .empty,
@@ -71,7 +142,7 @@ pub const Effects = struct {
     pub fn node(e: *Effects, term: T, env: T) !Node {
         const t = try e.revealed(try types.fold.erase(e.ts, term));
         const key: Key = .{ .term = t, .env = if (e.ts.flags(t).has_param) env else T.no_args };
-        if (e.keep) |k| if (try k.function(key.term, key.env)) |name| {
+        if (e.keep) |k| if (try k.name(k.context, .{ .term = key.term, .env = key.env })) |name| {
             const n = try e.known(name);
             e.keys.items[@backingInt(n)] = key;
             return n;
@@ -112,7 +183,7 @@ pub const Effects = struct {
             const alias = ts.get(seen).alias;
             if (alias.kind != .opaque_) return seen;
             const q = x.e.q;
-            const owner = @import("../types/query.zig").definer(q, alias.def) orelse return seen;
+            const owner = @import("../../types/query.zig").definer(q, alias.def) orelse return seen;
             // The impl says what is behind the one of a trait's method.
             if (q.kind(owner) != .fn_ and (q.kind(owner) != .assoc_fn or q.kind(q.parent(owner) orelse return seen) == .trait)) return seen;
             const hidden = q.revealed(alias.def) catch |err| return if (err == error.OutOfMemory) error.OutOfMemory else seen;
@@ -144,8 +215,7 @@ pub const Effects = struct {
 
     /// What is known of the type parameters of `d`.
     pub fn given(e: *Effects, d: Def) !T {
-        var ignored: @import("../flow/build/facts.zig").Facts = .{};
-        return @import("../flow/build/facts.zig").copyBounds(&ignored, e.a, e.ts, e.q, d);
+        return @import("../../types/given.zig").of(e.a, e.ts, e.q, d, null);
     }
 
     /// `d` only asks whether checks are on, so what is behind its yes is not in every build.
@@ -277,27 +347,30 @@ pub const Effects = struct {
             try starts.append(e.a, e.edges.items.len);
             var own: Rows = .{};
             const name = if (i < limit) e.names.items[i] else null;
-            if (if (name) |x| try e.keep.?.take(keep.Function, x, &.{}, e) else null) |f| {
+            if (if (name) |x| try e.keep.?.take(e.keep.?.context, x, e) else null) |f| {
                 own = .{ .yes = f.yes, .perhaps = f.perhaps };
                 for (f.calls) |n| try e.edges.append(e.a, @backingInt(n));
             } else if (i >= limit) own.perhaps = all else {
                 var table = types.infer.Table.codegen(arena.allocator(), e.ts);
                 defer table.deinit();
                 const key = e.keys.items[i] orelse blk: {
-                    const x = try e.keep.?.called(name.?);
+                    const x = try e.keep.?.called(e.keep.?.context, name.?);
                     break :blk Key{ .term = x.term, .env = x.env };
                 };
                 if (e.q.reads) |r| r.open();
                 var one: One = .{ .e = e, .a = arena.allocator(), .solver = .init(e.q, &table, e.cache, key.env), .env = key.env, .rows = &own };
+                if (i == 0) one.filter = e.filter;
                 const failed = one.named(key.term);
-                const from: @import("../types/reads.zig").Ref = if (e.q.reads) |r| r.close() else .none;
+                const from: @import("../../types/reads.zig").Ref = if (e.q.reads) |r| r.close() else .none;
+                // A signature consumes every reachable body directly, outside world records.
+                if (e.signature != null) if (e.q.reads) |r| r.touch(from);
                 failed catch |err| switch (err) {
                     error.OutOfMemory => return error.OutOfMemory,
                     else => own.perhaps = all,
                 };
                 if (name) |x| {
                     const calls: []const Node = @ptrCast(e.edges.items[starts.items[i]..]);
-                    try e.keep.?.put(keep.Function, .call, x, from, &.{}, e.names.items, keep.Called{ .term = key.term, .env = key.env }, &.{ .yes = own.yes, .perhaps = own.perhaps, .calls = calls });
+                    try e.keep.?.put(e.keep.?.context, x, from, e.names.items, .{ .term = key.term, .env = key.env }, &.{ .yes = own.yes, .perhaps = own.perhaps, .calls = calls });
                 }
             }
             try yes.append(e.a, own.yes);
@@ -325,6 +398,7 @@ const One = struct {
     solver: Solver,
     env: T,
     rows: *Rows,
+    filter: ?flow.Filter = null,
 
     fn unknown(o: *One) void {
         o.rows.perhaps = all;
@@ -352,9 +426,20 @@ const One = struct {
         }
     }
 
+    /// An explicit row bounds a call across a boundary with no visible implementation.
+    fn written(o: *One, d: Def, foreign: bool) !bool {
+        const bits = o.e.signature orelse return false;
+        const q = o.e.q;
+        const range = q.node(d).item_fn.effects;
+        if (range.start == range.end) return false;
+        bits.* |= (try mono.declaration(q, d, foreign)).allowed;
+        return true;
+    }
+
     fn function(o: *One, f: Item) anyerror!void {
         const q = o.e.q;
         if (f.def.isMade()) return o.unknown();
+        q.read(f.def, .shell);
         switch (q.kind(f.def)) {
             // It puts its arguments into a value.
             .constructor => return,
@@ -363,7 +448,7 @@ const One = struct {
             else => return o.unknown(),
         }
         if (q.langOf(f.def) == .drop_glue) return o.end(f.args);
-        if (try intrinsics.find(q, f.def)) |rule| return o.intrinsic(rule, f.args);
+        if (try intrinsics.find(q, f.def)) |rule| return o.intrinsic(rule, f.def, f.args);
         const said = (try mono.declaration(q, f.def, false)).seeds;
         if (said != 0) {
             // What a panic does on its way and how an allocator works are not the caller's business.
@@ -374,23 +459,21 @@ const One = struct {
         const parent = q.parent(f.def) orelse return o.unknown();
         switch (q.kind(parent)) {
             .foreign_mod => {
-                q.read(f.def, .shell);
-                if (o.e.signature) |bits| {
-                    const range = q.node(f.def).item_fn.effects;
-                    if (range.start != range.end) {
-                        bits.* |= (try mono.declaration(q, f.def, true)).allowed;
-                        return;
-                    }
-                }
+                if (try o.written(f.def, true)) return;
                 return o.known(try dispatch.linkName(q, f.def));
             },
             .trait => {
-                const from = try o.solver.provider(f.def, f.args) orelse return o.language(parent, f);
+                const from = try o.solver.provider(f.def, f.args) orelse {
+                    if (o.e.ts.tag(o.e.ts.items(f.args)[0].term()) == .dynamic) {
+                        if (try o.written(f.def, false)) return;
+                        return o.unknown();
+                    }
+                    return o.language(parent, f);
+                };
                 if (from.def != f.def) return o.edge(from.def, from.args);
             },
             else => {},
         }
-        q.read(f.def, .shell);
         if (!hasBody(q.db.crates[f.def.crate], f.def, q.kind(f.def))) return o.unknown();
         switch ((try flows.stored.graph(q, f.def, false)).*) {
             .family => |family| try o.scan(&try family.body.body(o.a), f.args),
@@ -441,7 +524,7 @@ const One = struct {
             found = child;
         };
         const body = found orelse return o.unknown();
-        try o.scan(&try body.body(o.a), try @import("../types/query.zig").front(q, o.e.ts, owner, args));
+        try o.scan(&try body.body(o.a), try @import("../../types/query.zig").front(q, o.e.ts, owner, args));
     }
 
     /// The end of a value: its destructor, then those of its parts.
@@ -488,10 +571,21 @@ const One = struct {
 
         /// Nobody can name what a pointer calls, but the type of a pure one says that it does nothing.
         pub fn invoke(c: Calls, body: *const g.Body, op: g.Operand) !void {
-            const ts = c.one.e.ts;
-            const t = try g.operandType(ts, body.locals, body.projections, op);
-            if (ts.tag(t) == .fn_ptr and ts.field(ts.field(t, .fn_ptr, .sig), .sig, .flags).pure) return;
+            const all_types = c.ts();
+            const t = try g.operandType(all_types, body.locals, body.projections, op);
+            if (all_types.tag(t) == .fn_ptr and all_types.field(all_types.field(t, .fn_ptr, .sig), .sig, .flags).pure) return;
             try c.call(op);
+        }
+
+        pub fn ts(c: Calls) ty.Types {
+            return c.one.e.ts;
+        }
+        pub fn isNonNull(c: Calls, d: Def) bool {
+            return c.one.e.q.langOf(d) == .non_null;
+        }
+        /// A type of the body with what the caller put into it. Null where nobody can say.
+        pub fn whole(c: Calls, t: T) error{OutOfMemory}!?T {
+            return c.one.instance(t, c.args) catch |err| if (err == error.OutOfMemory) error.OutOfMemory else null;
         }
 
         /// The build holds a function to the type it becomes. To become a pointer has no effect.
@@ -507,7 +601,7 @@ const One = struct {
     /// Lists what `body` calls and ends for `args`.
     fn scan(o: *One, body: *const g.Body, args: T) !void {
         const calls: Calls = .{ .one = o, .args = args };
-        if (o.e.signature != null) return @import("../mono/effects/flow.zig").scan(o.a, body, calls);
+        if (o.e.signature != null) return flow.scanFiltered(o.a, body, calls, o.filter);
         const ts = o.e.ts;
         const certain: Certain = .{ .q = o.e.q, .ts = ts, .body = body };
         for ((try o.e.unchecked(o.a, body)).blocks) |n| switch (body.blocks[n].terminator) {
@@ -537,8 +631,28 @@ const One = struct {
         return error.UnknownCallee;
     }
 
-    fn intrinsic(o: *One, rule: intrinsics.Rule, args: T) !void {
+    fn callableEdge(o: *One, t: T) !void {
+        const kind = o.e.ts.get(t);
+        if (kind == .fn_def) return o.edge(kind.fn_def.def, kind.fn_def.args);
+        if (kind == .closure) return o.edge(kind.closure.def, kind.closure.args);
+        o.unknown();
+    }
+
+    fn intrinsic(o: *One, rule: intrinsics.Rule, def: Def, args: T) !void {
         switch (rule) {
+            .code_run => {
+                // Even calls eliminated by the library count toward the caller's contract.
+                o.rows.yes |= bit(.panics);
+                const ts = o.e.ts;
+                const given = ts.items(args);
+                if ((given.len != 4 and given.len != 5) or given[0].sort != .ty or given[1].sort != .ty) return o.unknown();
+                try o.callableEdge(given[0].term());
+                const words_item = try programItem(o.e.q, ts, def, .assoc_type, "Words") orelse return o.unknown();
+                const projection = try ts.make(.{ .alias = .{ .kind = .projection, .def = words_item, .args = try ts.list(&.{given[1]}) } });
+                const words = ts.get(try o.instance(projection, T.no_args));
+                if (words != .tuple) return o.unknown();
+                for (ts.items(words.tuple.elems)) |word| try o.callableEdge(word.term());
+            },
             .bits, .vector, .binary, .unchecked, .checked, .fact, .value_fact, .field_offset, .table_fact, .check, .read, .write, .transmute, .use, .skip, .box_write, .mask, .type_id, .reflection, .type_name, .code_of, .float_to_int, .int_to_int, .discriminant, .metadata, .raw_ptr, .element, .copy, .swap, .assume, .unreachable_, .caller_location, .vendor, .distance, .raw_equal, .three_way, .va_arg => {},
             .barrier, .volatile_load, .volatile_store, .unaligned_volatile_load, .unaligned_volatile_store, .transfer, .atomic => {
                 if (o.e.signature) |bits| bits.* |= row.bit(.state);
@@ -562,6 +676,18 @@ const One = struct {
         }
     }
 };
+
+/// An item of the trait that `def`, a `blaze_code_run`, asks of its second type parameter.
+pub fn programItem(q: anytype, ts: ty.Types, def: Def, kind: @import("../../names/defs.zig").Kind, name: []const u8) !?Def {
+    const params = ts.items(try q.identity(def));
+    if (params.len < 2) return null;
+    for (try q.predicates(def)) |pred| {
+        const p = ts.get(pred);
+        if (p != .is_trait or ts.items(p.is_trait.args)[0].term() != params[1].term()) continue;
+        for (q.children(p.is_trait.trait)) |item| if (q.kind(item) == kind and std.mem.eql(u8, q.text(q.name(item)), name)) return item;
+    }
+    return null;
+}
 
 /// The type of a function that a call names. Null for a pointer or assembly.
 pub fn direct(ts: ty.Types, callee: g.Operand) ?T {
