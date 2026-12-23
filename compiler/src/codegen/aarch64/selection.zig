@@ -120,16 +120,8 @@ fn chain(func: *const Function, use_count: []const u32, i: u32, end: u32) ?Chain
 const mir = @import("../mfunc.zig");
 const reg = mir.VReg.of;
 
-fn alu(op: Op) ?mir.Op {
-    return switch (op) {
-        .add => .add,
-        .sub => .sub,
-        .bit_and => .and_,
-        .bit_or => .orr,
-        .bit_xor => .eor,
-        else => null,
-    };
-}
+const alu = @import("../selection.zig").alu;
+pub const float = @import("../selection.zig").float;
 
 // Only pure producers move. Never cross a block edge or extend an
 // allocated interval through a possible overwrite.
@@ -175,25 +167,6 @@ fn schedule(m: *mir.MFunc, f: *const Function, a: regalloc.Allocation, i: u32, e
     m.set(i, .{ .op = .folded });
     m.set(u, inst);
     return true;
-}
-
-pub fn float(f: *const Function, i: u32) ?mir.Inst {
-    const fp: mir.Float = .{
-        .op = switch (f.insts.items(.op)[i]) {
-            .fadd => .add,
-            .fsub => .sub,
-            .fmul => .mul,
-            .fdiv => .div,
-            .fneg => .neg,
-            .fsqrt => .sqrt,
-            else => return null,
-        },
-        .bank = if (f.insts.items(.ty)[i] == .f32) .s else .d,
-    };
-    return .{ .op = .fp, .fp = fp, .lhs = reg(f.insts.items(.lhs)[i]), .rhs = switch (fp.op) {
-        .neg, .sqrt => .zero,
-        .add, .sub, .mul, .div => reg(f.insts.items(.rhs)[i]),
-    } };
 }
 
 fn vector(f: *const Function, i: u32, op: ssa.VectorOp, slots: []const u5) mir.Vector {
