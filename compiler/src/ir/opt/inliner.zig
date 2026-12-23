@@ -1262,7 +1262,7 @@ test "inliner resolves a known callback but keeps an unknown callback behind the
     const y = try b.call(apply, .u64, &.{try b.fnPtr(value)});
     try b.ret(try b.add(x, y));
     const id = try m.addFunction(a, try b.finish());
-    const site = std.mem.findLastScalar(ssa.Op, m.functions.items[id].insts.items(.op), .call).?;
+    const site = std.mem.findScalarLast(ssa.Op, m.functions.items[id].insts.items(.op), .call).?;
     const why = why_inlined(.{ .caller = &m.functions.items[id], .site = site, .callee = &m.functions.items[apply], .uses = 2, .limit = 32, .available = 64, .room = 64, .raw = 4 });
     try std.testing.expectEqual(1, why.direct);
     try std.testing.expect(why.reason == .accept);
