@@ -834,7 +834,17 @@ pub const Crate = struct {
         c.writings = writings;
         c.metadata = .fromOwnedSlice(try attrs_mod.Attrs.share(c.a, c.work, all));
         c.buffers = .fromOwnedSlice(try c.a.dupe(defs.Source, c.buffers.items));
-        c.mates = .fromOwnedSlice(try c.a.dupe(std.meta.Child(@TypeOf(c.mates.items)), c.mates.items));
+        const mates = try c.a.dupe(tt.View.Mates, c.mates.items);
+        if (c.files.texts == .own) {
+            @memset(mates, .{});
+            // Other crates call them.
+            const rows = c.rows.slice();
+            for (rows.items(.kind), rows.items(.place)) |kind, place| if (kind == .macro) {
+                const to = &mates[@backingInt(place.buffer)];
+                if (to.near.groups == 0) to.* = try c.mates.items[@backingInt(place.buffer)].copy(c.a);
+            };
+        }
+        c.mates = .fromOwnedSlice(mates);
         c.outputs = try c.outputs.clone(c.a);
         c.params = try c.params.clone(c.a);
         c.matchers = .empty;
@@ -941,7 +951,7 @@ pub fn build(a: A, o: Options) !Crate {
     for (o.outputs) |*out| try c.provided.put(a, out.call, out);
     defer files.texts.leave();
     defer files.over.store(true, .monotonic);
-    const first = try files_mod.parse(a, c.scratch, o.symbols, try o.read(files.texts.allocator(), o.file), o.edition);
+    const first = try files_mod.parse(a, files.texts.allocator(), c.scratch, o.symbols, try o.read(files.texts.allocator(), o.file), o.edition);
     try files.ask(c.scratch, &first, .root(o.file));
     const p = try c.source(first, .{ .file = o.file });
     const node = c.ast(p.buffer).as(.root, p.node);

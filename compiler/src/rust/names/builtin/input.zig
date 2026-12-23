@@ -123,7 +123,7 @@ pub fn expand(c: *Crate, h: *const Crate, scope: ids.Def, p: Place, key: anytype
             try b.input(start, .{ .assembly = x });
             if (key == .global_asm) {
                 if (c.ast(p.buffer).tag(p.node) != .item_macro_call) return error.ExpectedGlobalAssemblyItem;
-                const tokens_out = try tt.index(c.a, c.symbols, try b.finish(end), target);
+                const tokens_out = try tt.index(c.files.texts.allocator(), c.symbols, try b.finish(end), target);
                 const out = try c.parse(tokens_out, "", .{ .call = p }, .whole_expr);
                 _ = try c.add(.{ .kind = .global_asm, .parent = scope, .place = out, .name = .empty, .vis = .{ .restricted = scope } }, .{});
                 return error.BuiltinReported;
@@ -342,7 +342,7 @@ fn eager(c: *Crate, scope: ids.Def, p: Place, d: ids.Def, v: tt.View, first: u32
         var asked = needs.iterator();
         while (asked.next()) |x| x.value.* = @backingInt(c.ast(p.buffer).token(p.node));
         try c.gate(p, &needs);
-        const expanded = try tt.index(c.a, c.symbols, out, v.buffer);
+        const expanded = try tt.index(c.files.texts.allocator(), c.symbols, out, v.buffer);
         // An expression takes one `;` after what a macro wrote.
         const end = out.tags.len - 1;
         const semi = end > 1 and out.tags[end - 1] == .semi;
@@ -402,7 +402,7 @@ pub fn expression(c: *Crate, p: Place, x: @FieldType(tree.Node, "expr_builtin"))
     const v = c.view(p.buffer);
     if (c.builtins.diagnostics.direct_constants.contains(.{ .buffer = p.buffer, .token = @backingInt(x.name) }) or c.builtins.inputs.contains(.{ .buffer = p.buffer, .token = @backingInt(x.name) })) {
         const operands = try slice(c.a, v, @backingInt(x.args.start), @backingInt(x.args.end));
-        return try c.parse(try tt.index(c.a, c.symbols, operands, p.buffer), "", .{ .call = p }, .whole_expr);
+        return try c.parse(try tt.index(c.files.texts.allocator(), c.symbols, operands, p.buffer), "", .{ .call = p }, .whole_expr);
     }
     const name = v.word(@backingInt(x.name));
     if (!std.mem.eql(u8, name, "offset_of")) {
@@ -450,7 +450,7 @@ fn offset(c: *Crate, p: Place, start: u32, end: u32) !Offset {
         need = false;
     }
     if (need) return error.MissingOffsetField;
-    const ty = try tt.index(c.a, c.symbols, try slice(c.a, v, start, comma), p.buffer);
+    const ty = try tt.index(c.files.texts.allocator(), c.symbols, try slice(c.a, v, start, comma), p.buffer);
     return .{ .ty = try c.parse(ty, "", .{ .call = p }, .whole_ty), .fields = fields.items };
 }
 

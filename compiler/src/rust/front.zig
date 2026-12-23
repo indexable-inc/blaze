@@ -259,6 +259,8 @@ pub const Plan = struct {
     printed: ?names.Printed = null,
     /// Whether a later check wants to put an edited body into the crates; see `names/splice.zig`.
     again: bool = false,
+    /// See `Options.shown` of a crate.
+    shown: @FieldType(names.Options, "shown") = .read,
 
     /// Builds the `roots` and all that they depend on.
     pub fn init(a: A, units: []const Unit, roots: []const usize) !Plan {
@@ -531,7 +533,7 @@ pub const Plan = struct {
             .id = @fromBackingInt(@as(u32, @intCast(id))),
             .symbols = s.symbols,
             .again = p.again,
-            .shown = if (p.again) .kept else .read,
+            .shown = p.shown,
             .libraries = try s.preludes(deps.items),
             .file = u.root,
             .printed = p.printed,
