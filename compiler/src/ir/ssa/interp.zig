@@ -174,6 +174,8 @@ fn packet(op: ssa.VectorOp, l: Value, r: Value) Error!Value {
     return switch (op) {
         .vword0 => .{ .word = a[0] },
         .vword1 => .{ .word = a[1] },
+        // The sum is wider than a byte, so it is zero only if every byte is.
+        .vsum_u8x16 => .{ .word = @reduce(.Add, @as(@Vector(16, u64), @as(@Vector(16, u8), @bitCast(a)))) },
         .vxor128 => .{ .packet = .{ a[0] ^ b[0], a[1] ^ b[1] } },
         .vadd_u8x16 => .{ .packet = @bitCast(@as(@Vector(16, u8), @bitCast(a)) +% @as(@Vector(16, u8), @bitCast(b))) },
         else => error.Unknown,

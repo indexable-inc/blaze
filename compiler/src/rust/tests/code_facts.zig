@@ -119,6 +119,9 @@ test "rust.code facts the tag of an enum is below its number of variants" {
             std.debug.print("{s}\n", .{row[0]});
             return err;
         };
+    }
+}
+
 test "rust.code facts a unique borrow is alone unless its target must not move, and a slice has its length beside it" {
     var arena = std.heap.ArenaAllocator.init(t.allocator);
     defer arena.deinit();
