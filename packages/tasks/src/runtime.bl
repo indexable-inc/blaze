@@ -1,6 +1,6 @@
 //! One thread owns all hosted stacks. Timer wakes use the same ready queue
 //! as completions from blocking jobs and foreign futures.
-use crate::scope::{Child, Fifo, Ready, Signal};
+use crate::scope::{Child, Failure, Fifo, Order, Ready, Signal};
 use crate::task::JoinError;
 use std::cell::RefCell;
 use std::collections::{BTreeMap, HashMap, VecDeque};
@@ -23,6 +23,7 @@ pub(crate) struct Job {
 #[derive(Default)]
 struct State {
     closed: bool,
+    failure: Option<Failure>,
     next: usize,
     pending: HashMap<usize, (Arc<Signal>, Job)>,
     timers: BTreeMap<(Instant, usize), Waker>,
@@ -49,16 +50,26 @@ impl Queue {
         Ok(Arc::downgrade(&signal))
     }
 
-    fn serve(&self, host: &blaze_check::stack::Host) {
+    fn serve(&self, host: &blaze_check::stack::Host, mut order: impl Order) {
         let mut active = HashMap::new();
         let mut ids = VecDeque::new();
         let mut stopping = false;
         loop {
             if stopping && active.is_empty() { return }
-            // FIFO always chooses zero from a nonempty queue.
-            let id = match self.ready.next(&mut ids, &mut Fifo) {
+            let choice = if stopping {
+                self.ready.next(&mut ids, &mut Fifo)
+            } else {
+                self.ready.next(&mut ids, &mut order)
+            };
+            let id = match choice {
                 Ok(id) => id,
-                Err(error) => std::panic::resume_unwind(Box::new(error)),
+                Err(error) => {
+                    let mut state = lock(&self.state);
+                    state.failure = Some(error);
+                    state.closed = true;
+                    self.changed.notify_all();
+                    usize::MAX
+                }
             };
             if id == usize::MAX {
                 stopping = true;
@@ -192,6 +203,11 @@ impl Runtime {
     }
 
     pub fn new() -> io::Result<Self> {
+        Self::with_order(Fifo)
+    }
+
+    /// A replay controller observes the same spawn indices as a local scope.
+    pub fn with_order(order: impl Order + Send + 'static) -> io::Result<Self> {
         let mut runtime = Self { handle: Handle(Arc::new(Queue::default())), workers: Vec::new() };
         let worker = Handle(runtime.handle.0.clone());
         runtime.workers.push(thread::Builder::new().spawn(move || worker.enter(|| worker.0.work()))?);
@@ -201,7 +217,7 @@ impl Runtime {
             match blaze_check::stack::Host::new() {
                 Ok(host) => {
                     if started.send(Ok(())).is_ok() {
-                        worker.enter(|| worker.0.serve(&host));
+                        worker.enter(|| worker.0.serve(&host, order));
                     }
                 }
                 Err(message) => { drop(started.send(Err(io::Error::other(message)))); }
@@ -214,10 +230,19 @@ impl Runtime {
     pub fn block_on<F: Future>(&self, future: F) -> F::Output {
         self.handle.block_on(future)
     }
-}
 
-impl Drop for Runtime {
-    fn drop(&mut self) {
+    /// Drain every hosted stack and report a rejected schedule to its owner.
+    pub fn finish(mut self) -> Result<(), Failure> {
+        self.stop();
+        let failure = lock(&self.handle.0.state).failure.take();
+        match failure {
+            Some(error) => Err(error),
+            None => Ok(()),
+        }
+    }
+
+    fn stop(&mut self) {
+        if self.workers.is_empty() { return }
         let queue = &self.handle.0;
         let mut state = lock(&queue.state);
         state.closed = true;
@@ -233,5 +258,11 @@ impl Drop for Runtime {
                 }
             }
         }
+    }
+}
+
+impl Drop for Runtime {
+    fn drop(&mut self) {
+        self.stop();
     }
 }

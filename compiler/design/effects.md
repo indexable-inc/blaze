@@ -68,8 +68,9 @@ when an owner must be able to stop the operation.
 The scope asks `Order::choose` for a position in the ready queue before each
 normal dispatch. A recording can store the chosen spawn index. Playback finds
 its position among the ready indices. An invalid choice cancels the scope and
-drains it in FIFO order. The hosted future pool and runtime worker pool still
-make their own decisions.
+drains it in FIFO order. The hosted driver takes the same controller through
+`Runtime::with_order` and reports schedule failures through `finish`. The separate
+runtime package's worker pool still makes its own decisions.
 
 To measure idle stacks, call `blaze_tasks::scope::idle_100k()` in a fresh
 process. The last job samples peak resident bytes after every preceding job
