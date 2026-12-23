@@ -118,9 +118,8 @@ The result must be whole. `1.5k` gives 1500 and `0.0001k` is invalid.
 ## Limits of the code of a closure
 
 The crate declares the intrinsic. The [text format](../../../docs/plan/design/quoted-code.md#3-blaze_code_of)
-uses `(opaque "why")` for statements, loops, matches, assignments, `return`,
-`?` and coroutines. For a type other than a closure the whole result is
-`(code 1 0 (opaque "not a closure"))`.
+uses `(opaque "why" (ROW))` for statements, loops, matches, assignments, `return`,
+`?` and coroutines. Other types give `"not a closure"` with every effect.
 
 ## Limits of linearity and teardown
 
