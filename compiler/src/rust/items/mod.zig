@@ -101,18 +101,27 @@ pub fn Database(comptime Names: type) type {
                 file: []std.heap.ArenaAllocator,
             },
 
+            /// How long bytes wait for their last reader. A piece that waits keeps the memory around it, so pieces that
+            /// nobody may ever come for lie among themselves.
+            pub const Wait = enum { soon, late };
             pub const Readers = struct {
-                a: A,
+                a: std.enums.EnumFieldStruct(Wait, A, null),
                 /// By crate, whether `check.body` goes through its bodies.
                 judged: []const bool,
                 /// How many programs are still to be made of these graphs. `mono.fromDatabase` counts down.
                 programs: u32,
+
+                pub fn of(r: Readers, wait: Wait) A {
+                    return switch (wait) {
+                        inline else => |w| @field(r.a, @tagName(w)),
+                    };
+                }
             };
 
             /// The memory for what belongs to `d`.
-            pub fn of(p: Passing, d: Def) A {
+            pub fn of(p: Passing, d: Def, wait: Wait) A {
                 return switch (p.until) {
-                    .readers => |r| r.a,
+                    .readers => |r| r.of(wait),
                     .file => |crates_| crates_[d.crate].allocator(),
                 };
             }

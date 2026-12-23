@@ -116,7 +116,9 @@ const Library = struct {
         @memset(judged, false);
         var passing: @import("../../../fast/passing.zig") = .init(t.allocator);
         defer passing.deinit();
-        db.passing = .{ .until = .{ .readers = .{ .a = passing.allocator(), .judged = judged, .programs = 1 } } };
+        var late: @TypeOf(passing) = .init(t.allocator);
+        defer late.deinit();
+        db.passing = .{ .until = .{ .readers = .{ .a = .{ .soon = passing.allocator(), .late = late.allocator() }, .judged = judged, .programs = 1 } } };
         var q = db.worker(a, 0);
         defer bodies.stored.release(&q);
         // A score goes on without the impls that have no place.

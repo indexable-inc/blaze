@@ -498,7 +498,9 @@ test "rust.body rust.mono scores, closures and instances check each body once" {
         var db = try session.queries(1);
         var passing: @import("../fast/passing.zig") = .init(t.allocator);
         defer passing.deinit();
-        db.passing = .{ .until = .{ .readers = .{ .a = passing.allocator(), .judged = &.{depth.opens()}, .programs = 1 } } };
+        var late: @TypeOf(passing) = .init(t.allocator);
+        defer late.deinit();
+        db.passing = .{ .until = .{ .readers = .{ .a = .{ .soon = passing.allocator(), .late = late.allocator() }, .judged = &.{depth.opens()}, .programs = 1 } } };
         var worker = db.worker(a, 0);
         defer rust.body.stored.release(&worker);
         try worker.buildIndex();

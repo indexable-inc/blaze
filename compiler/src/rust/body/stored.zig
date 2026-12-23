@@ -70,6 +70,8 @@ pub const Checked = union(enum) {
         bytes: []const u8,
         /// The readers still to come. Only `Database.passing` has bodies that not all may read.
         owed: std.atomic.Value(Readers.Bits) = .init(Readers.all),
+        /// `late`: a future in it that nobody waits for leaves it a reader who never comes.
+        wait: CrateDatabase.Passing.Wait = .soon,
         /// The file that has `bytes`, with numbers of its own. No image has one.
         from: ?*portable.Record = null,
         /// Of `hir.Body`.
@@ -85,7 +87,7 @@ pub const Checked = union(enum) {
         hides: []const Def,
 
         pub const Expect = struct { def: Def, ty: ty.Ty };
-        pub const unsaved = .{ "from", "owed" };
+        pub const unsaved = .{ "from", "owed", "wait" };
         /// The body in the memory of `a`, for `reader`, who calls `leave` after its last look.
         pub fn open(k: *const Kept, a: A, reader: Reader) (portable.Record.Error || error{GapPassedBody})!Body {
             if (k.owed.load(.acquire) & Readers.bit(reader) == 0) return error.GapPassedBody;
@@ -101,7 +103,7 @@ pub const Checked = union(enum) {
             // A stored answer is read by many and changed only here.
             const k: *Kept = @constCast(kept);
             const before = k.owed.fetchAnd(~Readers.bit(reader), .acq_rel);
-            if (before == Readers.bit(reader)) k.free(passing.until.readers.a);
+            if (before == Readers.bit(reader)) k.free(passing.until.readers.of(k.wait));
         }
 
         fn free(k: *Kept, a: A) void {
@@ -275,7 +277,9 @@ pub fn compute(q: *Worker, d: Def) query.Error!query.Stored {
         if (b.t.faults.len == 0) {
             // The room's interner is emptied, so a term of it must not get out.
             if (!lent(b.t)) {
-                var kept = try pack(q.a, if (q.db.passing) |p| p.of(d) else q.a, room.arena.allocator(), ts, b);
+                const wait: CrateDatabase.Passing.Wait = if (suspends(b)) .late else .soon;
+                var kept = try pack(q.a, if (q.db.passing) |p| p.of(d, wait) else q.a, room.arena.allocator(), ts, b);
+                kept.wait = wait;
                 var expects: std.ArrayList(Checked.Kept.Expect) = .empty;
                 try expected(q, room.arena.allocator(), d, &expects);
                 if (q.db.passing) |passing| switch (passing.until) {
@@ -304,6 +308,13 @@ pub fn twice(q: *Worker, d: Def) bool {
     return (q.kind(d) == .fn_ or q.kind(d) == .assoc_fn) and !@import("written.zig").overflows(q, d);
 }
 
+/// Whether someone can ask what a coroutine in `b` holds while it is suspended.
+fn suspends(b: Checked.Body) bool {
+    return for (b.t.closures) |cl| {
+        if (cl.coroutine != null or cl.task.len != 0) break true;
+    } else false;
+}
+
 /// Who will read the body `b` of `d`, in a program that keeps bodies for its readers only.
 fn owing(q: *Worker, d: Def, b: Checked.Body, judged: bool) Checked.Readers {
     return .of(.{
@@ -312,9 +323,7 @@ fn owing(q: *Worker, d: Def, b: Checked.Body, judged: bool) Checked.Readers {
         // The first graph takes this back where one serves both: whether it does is not asked for each body.
         .graph_in_const = q.kind(d) == .fn_ or q.kind(d) == .assoc_fn,
         .closures = b.t.closures.len != 0,
-        .suspended = for (b.t.closures) |cl| {
-            if (cl.coroutine != null or cl.task.len != 0) break true;
-        } else false,
+        .suspended = suspends(b),
         .instances = b.h.unrolled != 0 or q.db.obligations,
         .file = false,
     });

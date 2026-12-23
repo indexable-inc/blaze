@@ -471,7 +471,9 @@ const Lane = struct {
         // What no reader came for goes with it.
         var passing: @import("../fast/passing.zig") = .init(l.scratch.child_allocator);
         defer passing.deinit();
-        db.passing = .{ .until = .{ .readers = .{ .a = passing.allocator(), .judged = judged, .programs = programs } } };
+        var late: @TypeOf(passing) = .init(l.scratch.child_allocator);
+        defer late.deinit();
+        db.passing = .{ .until = .{ .readers = .{ .a = .{ .soon = passing.allocator(), .late = late.allocator() }, .judged = judged, .programs = programs } } };
         const backing = l.scratch.child_allocator;
         var bodies: ?@import("../project/bodies.zig").Bodies = if (l.kept == null or depthOf(l.stage) == null) null else try l.kept.?.open(a, backing, &p, &db, l.library.?.front.crates.items.len, l.team);
         defer if (bodies) |*b| b.close();

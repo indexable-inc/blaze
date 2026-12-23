@@ -240,7 +240,7 @@ pub const Stored = struct {
 
     /// The job of the one instance is done, whoever made that instance and however often.
     pub fn leave(s: *const Stored, passing: anytype) void {
-        if (s.passed and passing.?.last()) s.free(passing.?.until.readers.a);
+        if (s.passed and passing.?.last()) s.free(passing.?.until.readers.of(.soon));
     }
 
     fn free(s: *const Stored, a: A) void {
@@ -331,8 +331,8 @@ fn run(a: A, ts: ty.Types, q: *Worker, d: Def, solved: *flow.Cache, in_const: bo
         .fault => |f| .{ .fault = f },
         .body => |b| family: {
             var out = try keep(q.a, if (q.db.passing) |p| switch (p.until) {
-                .file => .{ .settles = p.of(d) },
-                .readers => if (!in_const and try once(q, d)) .{ .once = p.of(d) } else .stays,
+                .file => .{ .settles = p.of(d, .soon) },
+                .readers => if (!in_const and try once(q, d)) .{ .once = p.of(d, .soon) } else .stays,
             } else .stays, a, .{ .global = ts.global }, q, b, children.items);
             out.sure = (q.kind(d) == .const_ or q.kind(d) == .static) and @import("sure.zig").sure(q, &b);
             break :family .{ .family = out };
