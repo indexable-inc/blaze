@@ -2196,7 +2196,12 @@ pub const Queue = struct {
             const key = self.jobs.items[index].key;
             if (self.dispatch.default_alloc == key) f.heap = .allocate;
             if (self.dispatch.default_free == key) f.heap = .release;
-            if (f.attrs.inlining == .auto and !d.isMade() and @import("../items/data.zig").inlined(self.q, d)) f.attrs.inlining = .hint;
+            if (d.isMade()) continue;
+            const data = @import("../items/data.zig");
+            if (f.attrs.inlining == .auto) f.attrs.inlining = switch (data.inlining(self.q, d)) {
+                inline else => |asked| @field(@TypeOf(f.attrs.inlining), @tagName(asked)),
+            };
+            if (data.hasAttribute(self.q, d, .cold)) f.attrs.cold = true;
         }
         timer.report("mono slices");
         self.out.at = Def.none;
