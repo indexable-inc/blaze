@@ -135,6 +135,7 @@ fn madeBy(store: host.images.Store, native: [32]u8) host.images.Store {
 
 /// The outputs for a command, which makes what is missing.
 pub const Command = struct {
+    script_inputs: ?*@import("../rust/host/script_inputs.zig").Report = null,
     /// Of published packages.
     published: Replay,
     own: ?Place = null,
@@ -223,6 +224,7 @@ pub const Command = struct {
         if (path.dirname(self.published.store.home)) |corpus| known.published = try path.join(self.making.a, &.{ corpus, "src" });
         self.published.store.known = known;
         self.published.cache.known = known;
+        self.published.cache.script_inputs = self.script_inputs;
         if (self.own) |*own| own.store.known = known;
         const base = try session.pinned(a);
         if (self.own) |own| self.published.cache.reruns = try own.reruns(a, self.published.store, base);
@@ -264,6 +266,7 @@ pub const Command = struct {
             live.probes = true;
             // Trees that the first look hashed.
             making.cache.hashes = self.published.cache.hashes;
+            making.cache.script_inputs = self.script_inputs;
             found = try live.replay(a, plan.units, plan.needed, called);
             if (making.cache.executions != 0) try making.w.print("  ran {d} build script{s}\n", .{ making.cache.executions, if (making.cache.executions == 1) "" else "s" });
             why = live.why;
