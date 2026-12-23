@@ -1,5 +1,6 @@
 //! Report arenas end before a project query can use its answer.
 const std = @import("std");
+const check = @import("../rust/check.zig");
 const S = []const u8;
 
 pub const Row = struct {
@@ -8,6 +9,7 @@ pub const Row = struct {
     line: usize = 0,
     code: S = "",
     message: S = "",
+    fixes: []const check.Fix = &.{},
 };
 
 pub const Rows = struct {
@@ -18,6 +20,31 @@ pub const Rows = struct {
     counts: std.StringHashMapUnmanaged(usize) = .empty,
     best: S = "",
     high: usize = 0,
+
+    sources: std.StringHashMapUnmanaged(S) = .empty,
+
+    fn keep(self: *Rows, fixes: []const check.Fix) ![]const check.Fix {
+        if (fixes.len == 0) return &.{};
+        const a = self.a;
+        const copy = try a.dupe(check.Fix, fixes);
+        for (copy) |*fix| {
+            inline for (.{ "name", "label", "scope", "removed", "first" }) |key|
+                @field(fix.*, key) = try a.dupe(u8, @field(fix.*, key));
+            const edits = try a.dupe(check.Edit, fix.edits);
+            for (edits) |*edit| {
+                const entry = try self.sources.getOrPut(a, edit.file);
+                if (!entry.found_existing) {
+                    entry.key_ptr.* = try a.dupe(u8, edit.file);
+                    entry.value_ptr.* = try a.dupe(u8, edit.original);
+                } else if (!std.mem.eql(u8, entry.value_ptr.*, edit.original)) return error.SourceChanged;
+                edit.file = entry.key_ptr.*;
+                edit.original = entry.value_ptr.*;
+                edit.text = try a.dupe(u8, edit.text);
+            }
+            fix.edits = edits;
+        }
+        return copy;
+    }
 
     pub fn add(self: *Rows, row: Row) !void {
         const entry = try self.counts.getOrPut(self.a, row.code);
@@ -37,6 +64,7 @@ pub const Rows = struct {
             .line = row.line,
             .code = entry.key_ptr.*,
             .message = try self.a.dupe(u8, row.message),
+            .fixes = try self.keep(row.fixes),
         });
     }
 

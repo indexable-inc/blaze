@@ -41,7 +41,28 @@ pub const Cause = union(enum) {
     cut,
 };
 
+/// Half-open byte offsets into the unchanged source, in source order per file.
+pub const Edit = struct {
+    file: S,
+    start: usize,
+    end: usize,
+    text: S,
+    original: S = "",
+};
+
+pub const Fix = struct {
+    name: S,
+    kind: enum { sure, choice },
+    edits: []const Edit,
+    label: S = "",
+    scope: S = "",
+    outcome: enum { untried, incomplete, unchanged, then, checks } = .untried,
+    removed: S = "",
+    first: S = "",
+};
+
 pub const Fault = struct {
+    fixes: []const Fix = &.{},
     cause: Cause,
     state: State,
     /// What rustc could call it. Empty when only the text says what is wrong.
