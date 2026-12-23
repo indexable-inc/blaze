@@ -376,6 +376,10 @@ fn array(ts: ty.Types, elem: T, n: u32) !T {
 }
 
 pub fn borrowedValue(c: anytype, e: E, target: ?T) anyerror!T {
+    // A look parameter can be &T with the Text bound on T.
+    if (comptime @hasField(@TypeOf(c.*), "choices")) {
+        if (c.choices) |choices| if (choices.pending.contains(e)) return c.hinted(e, target);
+    }
     const want: ?T = if (target) |t| switch (c.b.exprs[@backingInt(e)]) {
         .array, .repeat => if (element(c.ts.get(t))) |elem| try c.ts.make(.{ .slice = .{ .elem = elem } }) else null,
         .closure => t,

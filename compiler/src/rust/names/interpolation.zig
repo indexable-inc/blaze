@@ -1,4 +1,4 @@
-//! Text expressions call the library's format macro even when a local macro shadows it.
+//! Resolve the holes once. A capture-free closure identifies the template at monomorphization.
 const std = @import("std");
 const ids = @import("../ids.zig");
 const tt = @import("tt.zig");
@@ -147,7 +147,12 @@ pub fn expand(c: *Crate, owner: ids.Def, p: Place) !void {
         error.BadLiteral, error.BadEscape => c.fault(p, .syntax, "write a string with valid escapes"),
     };
     const d = try provider(c) orelse return c.fault(p, .unresolved_macro, "format");
-    const invocation = try parseCall(c, p, token, call) orelse return;
+    // Put the marker last so the byte offsets of the arguments stay relative to format!.
+    const bytes = try std.mem.concat(c.work, u8, &.{ "(", call.bytes, ",||", call.template, ")" });
+    for (call.holes) |*hole| hole.generated += 1;
+    const pair = try parseCall(c, p, token, .{ .bytes = bytes, .holes = call.holes, .template = call.template }) orelse return;
+    const tr = c.ast(pair.buffer);
+    const invocation: Place = .{ .buffer = pair.buffer, .node = tr.list(tr.as(.expr_tuple, pair.node).elems)[0] };
     const tree = c.ast(invocation.buffer);
     const mac = tree.as(.expr_macro, invocation.node);
     if (!try valid(c, invocation, mac.args)) return;

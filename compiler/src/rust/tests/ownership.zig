@@ -671,3 +671,66 @@ test "rust.ownership a specialized callback has no indirect call after optimizat
         for (func.insts.items(.op)) |op| try std.testing.expect(op != .call_indirect);
     }
 }
+
+test "rust.ownership text keeps typed holes and a constant template without allocation" {
+    const lib = base ++
+        \\pub mod pre { pub mod rust_2024 {} }
+        \\#[prelude_import] use crate::pre::rust_2024::*;
+        \\#[macro_export] #[rustc_builtin_macro(format_args)] macro_rules! render {()=>{}}
+        \\#[macro_export] #[rustc_diagnostic_item="format_macro"]
+        \\macro_rules! format { ($($arg:tt)*) => { $crate::render!($($arg)*) } }
+        \\#[rustc_intrinsic] const fn blaze_text_template<F>() -> &'static str;
+        \\#[rustc_intrinsic] const unsafe fn transmute<T,U>(x:T)->U;
+        \\#[rustc_diagnostic_item="blaze_text"]
+        \\pub trait Text { type Holes; const TEMPLATE: &'static str; fn holes(&self)->&Self::Holes; }
+        \\impl<F,H> Text for (F,H) {
+        \\    type Holes = H;
+        \\    const TEMPLATE: &'static str = blaze_text_template::<F>();
+        \\    fn holes(&self)->&H { &self.1 }
+        \\}
+        \\pub struct Id(pub i32);
+        \\pub fn sql<'a,T:Text<Holes=(&'a Id,&'a i32)>>(t:T)->i32 {
+        \\    let (_,len): (*const u8,usize) = unsafe { transmute(T::TEMPLATE) };
+        \\    if len != 17 { return 1; }
+        \\    sum(t.holes().0.0, *t.holes().1)
+        \\}
+        \\pub fn print<'a,T:Text<Holes=(&'a i32,)>>(t:T)->i32 { *t.holes().0 }
+        \\
+    ;
+    const src = imports ++
+        \\fn f()->i32 / {panic} {
+        \\    let x = 4;
+        \\    if print(f"{x}") != 4 { return 2; }
+        \\    let id = Id(32);
+        \\    let answer = sql(f"id={id} and n={x + 1:>4}");
+        \\    sum(answer, id.0 - 32)
+        \\}
+        \\
+    ++ entry;
+    try programs.expectAcross(lib, src, .{ .rust2024, .blaze2027 }, 37);
+}
+
+test "rust.ownership a code argument runs once and exposes its expression" {
+    const lib = base ++
+        \\#[rustc_intrinsic] const fn blaze_code_of<F>() -> &'static str;
+        \\#[rustc_intrinsic] const fn blaze_source_of<F>() -> &'static str;
+        \\#[rustc_intrinsic] const unsafe fn transmute<T,U>(x:T)->U;
+        \\pub fn verify<F:FnOnce()->bool>(code check:F)->bool {
+        \\    let result = check();
+        \\    let (_,len): (*const u8,usize) = unsafe { transmute(blaze_source_of::<F>()) };
+        \\    let (_,quoted): (*const u8,usize) = unsafe { transmute(blaze_code_of::<F>()) };
+        \\    result && len == 6 && quoted > len
+        \\}
+        \\pub fn once(code check:fn()->bool)->bool { check() }
+        \\
+    ;
+    const src = imports ++
+        \\fn f()->i32 {
+        \\    let mut x = 0;
+        \\    if !once({ x += 1; true }) { return 1; }
+        \\    if verify(x == 1) { 37 } else { 2 }
+        \\}
+        \\
+    ++ entry;
+    try programs.expectAcross(lib, src, .{ .rust2024, .blaze2027 }, 37);
+}

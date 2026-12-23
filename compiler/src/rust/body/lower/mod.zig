@@ -53,9 +53,20 @@ pub const Error = A.Error || error{
 };
 
 pub fn lower(a: A, names: anytype, owner: ids.Def, symbols: *Symbols) Error!h.Body {
+    return lowerWithText(a, names, owner, symbols, null);
+}
+
+pub const TextChoices = struct {
+    const Site = struct { literal: Place, operands: Place };
+    pending: IdMap(E, Site) = .empty,
+    borrowed: IdMap(Place, Place) = .empty,
+};
+
+pub fn lowerWithText(a: A, names: anytype, owner: ids.Def, symbols: *Symbols, choices: ?*TextChoices) Error!h.Body {
     const row = names.row(owner);
     const place = row.place;
     var b: Builder(@TypeOf(names)) = .{ .a = a, .names = names, .symbols = symbols, .buffer = place.buffer, .scope = .{ .owner = owner } };
+    b.choices = choices;
     const tr = b.tree();
     b.edition = b.source().tokens.editionAt(@backingInt(tr.token(place.node)));
     var params: []P = &.{};
@@ -165,6 +176,8 @@ fn Builder(comptime Names: type) type {
         children: IdMap(Place, ids.Def) = .empty,
         unrolled: u32 = 0,
         builtins: builtin.State = .{},
+        choices: ?*TextChoices = null,
+        operands: ?Place = null,
         given: ?Given = null,
         capabilities: List(h.Capability) = .empty,
         closures: []h.Closure = &.{},
@@ -749,6 +762,39 @@ fn Builder(comptime Names: type) type {
             @memcpy(b.stmts.items[start..][0..n], list[0..n]);
             return b.push(i, .{ .block = .{ .stmts = .{ .start = start, .len = @intCast(n) }, .tail = .of(body), .is_unsafe = false, .labelled = false, .with = scope } });
         }
+        fn interpolation(b: *B, i: I, condition: bool) Error!E {
+            const literal = b.placeOf(i);
+            defer b.buffer = literal.buffer;
+            const root = try b.expand(i);
+            const tr = b.tree();
+            if (tr.tag(root) != .expr_tuple) return error.ExpansionRoot;
+            const pair = tr.list(tr.as(.expr_tuple, root).elems);
+            if (pair.len != 2) return error.ExpansionRoot;
+            const choices = b.choices orelse return b.expression(pair[0], condition);
+            if (choices.borrowed.get(literal)) |args| {
+                const marker = try b.expr(pair[1]);
+                b.buffer = args.buffer;
+                const tree_ = b.tree();
+                const nodes = tree_.list(tree_.as(.expr_tuple, args.node).elems);
+                const start = try reserve(u32, b.a, &b.words, @intCast(nodes.len));
+                for (nodes, start..) |n, j| {
+                    const ref = try b.push(n, .{ .borrow = .{ .raw = false, .mutability = .not, .value = try b.expr(n) } });
+                    b.words.items[j] = @backingInt(ref);
+                }
+                b.buffer = literal.buffer;
+                const holes = try b.push(i, .{ .tuple = .{ .start = start, .len = @intCast(nodes.len) } });
+                const both = try reserve(u32, b.a, &b.words, 2);
+                b.words.items[both] = @backingInt(marker);
+                b.words.items[both + 1] = @backingInt(holes);
+                return b.push(i, .{ .tuple = .{ .start = both, .len = 2 } });
+            }
+            const outer = b.operands;
+            defer b.operands = outer;
+            b.operands = null;
+            const value = try b.expression(pair[0], condition);
+            if (b.operands) |args| try choices.pending.put(b.a, value, .{ .literal = literal, .operands = args });
+            return value;
+        }
         pub fn expr(b: *B, i: I) Error!E {
             return b.expression(i, false);
         }
@@ -760,7 +806,8 @@ fn Builder(comptime Names: type) type {
             const node: h.Node = switch (tr.get(i)) {
                 .lazy_body => return error.LazyBody,
                 .block => |x| return b.block(i, x),
-                .expr_macro, .expr_text => {
+                .expr_text => return b.interpolation(i, condition),
+                .expr_macro => {
                     const saved = b.buffer;
                     defer b.buffer = saved;
                     return b.expression(try b.expand(i), condition);

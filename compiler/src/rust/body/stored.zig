@@ -31,8 +31,8 @@ const Closure = @import("../items/signature.zig").Closure;
 const CrateDatabase = @import("../items/mod.zig").CrateDatabase;
 const Worker = CrateDatabase.Worker;
 const Solved = @import("../types/solve/root.zig").Cache;
-const lower = @import("lower/mod.zig").lower;
-const checkCached = @import("check/mod.zig").checkCached;
+const lowering = @import("lower/mod.zig");
+const checking = @import("check/mod.zig");
 const A = std.mem.Allocator;
 const Str = []const u8;
 
@@ -352,8 +352,18 @@ fn run(a: A, ts: ty.Types, q: *Worker, d: Def, solved: *Solved) anyerror!Checked
     const home = q.db.crates[d.crate];
     q.whole(d);
     const h = try a.create(hir.Body);
-    h.* = try lower(a, home, d, home.symbols);
-    return .{ .h = h.*, .t = try checkCached(a, ts, q, h, solved) };
+    // Each retry replaces one format call permanently. Rebuild before checking
+    // its operands so unused formatting obligations never enter the solver.
+    var choices: lowering.TextChoices = .{};
+    while (true) {
+        choices.pending.clearRetainingCapacity();
+        h.* = try lowering.lowerWithText(a, home, d, home.symbols, &choices);
+        const result = checking.checkWithText(a, ts, q, h, solved, if (choices.pending.count() == 0) null else &choices) catch |err| {
+            if (err == error.BorrowText) continue;
+            return err;
+        };
+        return .{ .h = h.*, .t = result };
+    }
 }
 
 fn text(q: *Worker, ts: ty.Types, t: ty.Term) A.Error!Str {
