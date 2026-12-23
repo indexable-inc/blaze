@@ -39,7 +39,7 @@ pub fn find(a: A, c: *const names.Crate, from: Def, word: S, method: bool) ![]co
             for (c.table.names(parent.def)) |key| {
                 if (key.ns == .macros or key.name == .empty or key.name == c.table.underscore) continue;
                 const d = c.table.importable(from, key) orelse continue;
-                if (d == .none) continue;
+                if (d == Def.none) continue;
                 const kind = c.column(d, .kind);
                 const descend = kind == .module or (!method and kind == .enum_);
                 const name = c.text(key.name);
