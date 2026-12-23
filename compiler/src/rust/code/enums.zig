@@ -115,6 +115,16 @@ pub const Enum = struct {
         for (e.values) |v| if (v < 0) return true;
         return false;
     }
+    /// What every tag is less than, where that says more than the width of the tag and fits `Known`.
+    fn limit(e: *const Enum) ?@FieldType(ssa.Known, "below") {
+        var most: u128 = e.count - 1;
+        if (e.values.len != 0) {
+            most = 0;
+            for (e.values) |v| most = @max(most, @as(u128, @intCast(v)));
+        }
+        if (most >= layout.mask(e.tagWidth())) return null;
+        return std.math.cast(@FieldType(ssa.Known, "below"), most + 1);
+    }
     /// The tag's bytes. An enum with one possible variant has none.
     pub fn tagBytes(e: *const Enum) ?struct { offset: u32, size: u8 } {
         return switch (e.info.tag) {
@@ -263,7 +273,8 @@ pub fn discriminant(c: *C, p: g.Place) !wide.Pair {
     switch (e.info.tag) {
         .none, .single => unreachable,
         .direct => |w| {
-            if (!e.signed()) return .{ .lo = raw, .hi = zero };
+            // The tag is that of a variant, whose number may index a table or be all that a match asks for.
+            if (!e.signed()) return .{ .lo = if (e.limit()) |n| try b.know(raw, .{ .below = n }) else raw, .hi = zero };
             const lo = try (lower.Integer{ .bits = @intCast(@as(u16, w) * 8), .signed = true }).extend(b, raw);
             return .{ .lo = lo, .hi = try b.asr(lo, try b.constU64(63)) };
         },
