@@ -94,13 +94,13 @@ fn nested(records: &[Captured]) -> Result<(), String> {
 /// after the inner one ended, and a root span opened inside both.
 fn nest() {
     let outer = crate::info_span!(target: "blaze", "outer").entered();
-    crate::info!("in outer");
+    crate::event!(crate::Level::INFO, "in outer");
     {
         let _inner = crate::info_span!(target: "blaze", "inner", step = 1u64).entered();
-        crate::info!("in inner");
+        crate::event!(crate::Level::INFO, "in inner");
         drop(crate::info_span!(parent: None, "root"));
     }
-    crate::info!("after inner");
+    crate::event!(crate::Level::INFO, "after inner");
     drop(outer);
 }
 
@@ -207,7 +207,7 @@ fn every_field_is_given_as_written() {
             ?list
         );
         span.record("later", 9u64).record("not a field", 1u64);
-        crate::warn!(target: "blaze", step = 2u64, "made {} of {krate}", 3);
+        crate::event!(target: "blaze", crate::Level::WARN, step = 2u64, "made {} of {krate}", 3);
         crate::debug!(?list);
     });
     let span = some(capture.named("fields"));
@@ -249,7 +249,7 @@ fn evaluated(count: &AtomicU64) -> u64 {
 /// evaluations in `count`: whether the span is none.
 fn counted_sites(count: &AtomicU64) -> bool {
     let span = crate::info_span!("counted", value = evaluated(count), shown = %evaluated(count));
-    crate::info!(value = evaluated(count), "{}", evaluated(count));
+    crate::event!(crate::Level::INFO, value = evaluated(count), "{}", evaluated(count));
     span.is_none()
 }
 
@@ -303,8 +303,8 @@ fn capture_filter_skips_parent_and_field_evaluation() {
     ));
     let count = AtomicU64::new(0);
     crate::with_thread_sink(cap, || {
-        crate::info!(parent: Id::from_u64(evaluated(&count)), value = evaluated(&count));
-        let span = crate::warn_span!("kept");
+        crate::event!(parent: Id::from_u64(evaluated(&count)), crate::Level::INFO, value = evaluated(&count));
+        let span = crate::span!(crate::Level::WARN, "kept");
         let meta = some(span.metadata());
         assert!(crate::enabled(meta).is_some());
         {
@@ -450,15 +450,15 @@ fn recursive_formatting_is_bounded_and_reports_failure() {
     struct Broken;
     impl core::fmt::Debug for Broken {
         fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
-            crate::info!("nested");
+            crate::event!(crate::Level::INFO, "nested");
             f.write_str("partial")?;
             Err(core::fmt::Error)
         }
     }
     let cap = capture();
     crate::with_thread_sink(cap, || {
-        crate::info!(bad = ?Broken);
-        crate::info!("after");
+        crate::event!(crate::Level::INFO, bad = ?Broken);
+        crate::event!(crate::Level::INFO, "after");
     });
     let records = cap.records();
     assert_eq!(records.len(), 2);
@@ -496,7 +496,7 @@ fn per_thread_lock_free_buffers_merge_concurrent_threads_without_loss() {
                     outer.record("later", tid * 1000 + iter);
                     {
                         let inner = crate::info_span!("worker_inner", iter = iter).entered();
-                        crate::info!("inside");
+                        crate::event!(crate::Level::INFO, "inside");
                         let _cloned = inner.span.clone();
                     }
                 }
