@@ -264,7 +264,7 @@ pub fn Database(comptime Names: type) type {
             /// The value of a trait's constant that an impl leaves to the trait. `args` can name parameters of the body that has `bounds`.
             left: *const fn (q: *Worker, d: Def, args: ty.Term, bounds: ty.Term) A.Error!query.Answer,
             /// The panic message, if any, of a literal conversion.
-            literal: *const fn (*Worker, Def, ty.Term, ty.Term, query.Literal) anyerror!?ids.Symbol,
+            literal: *const fn (*Worker, Def, ty.Term, ty.Term, @import("literal.zig").Input) anyerror!?ids.Symbol,
             /// Reports a constant or static without parameters that has no value.
             judge: *const fn (*Worker, Def) Error!void,
             /// Releases `instances` when no program above runs any more.

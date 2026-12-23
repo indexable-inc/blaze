@@ -62,7 +62,7 @@ pub fn convert(c: anytype, e: hir.Expr, expected: ?T, kind: Kind, length: ?T) an
     // Open calls are promoted with the enclosing instance, after substitution.
     if (value == null or result.isLocal() or ft.isLocal() or c.ts.flags(ft).has_param) return result;
     const above = c.q.db.above orelse return error.GapLiteralEvaluator;
-    if (try above.literal(c.q, c.b.owner, ft, result, value.?)) |message| {
+    if (try above.literal(c.q, c.b.owner, ft, result, .{ .scalar = value.? })) |message| {
         return c.add(.{ .origin = origin, .code = .literal_panic, .name = message });
     }
     return result;

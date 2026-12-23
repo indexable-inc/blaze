@@ -577,7 +577,7 @@ pub const Promotions = struct {
         const p = g.Place.of(if (borrowed) @fromBackingInt(1) else .ret);
         // The value names no local, so the same tables build it in a body of its own.
         var claims: std.ArrayList(g.Claim) = .empty;
-        var made = std.meta.Child(@TypeOf(s)){ .forever = true, .facts = s.facts, .promotions = self.*, .a = s.a, .h = s.h, .t = s.t, .ts = s.ts, .overflow = false, .annotations = s.annotations, .depth = s.depth, .claims = &claims };
+        var made = std.meta.Child(@TypeOf(s)){ .forever = true, .facts = s.facts, .promotions = self.*, .a = s.a, .h = s.h, .t = s.t, .ts = s.ts, .overflow = source == .list, .annotations = s.annotations, .depth = s.depth, .claims = &claims };
         _ = try made.block();
         _ = try made.local(t, true, .empty, o);
         if (borrowed) _ = try made.local(pointee, false, .empty, s.h.expr_origins[@backingInt(e)]);

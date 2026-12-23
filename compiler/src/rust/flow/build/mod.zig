@@ -904,21 +904,29 @@ const Builder = struct {
         const o = s.h.expr_origins[i];
         const node = s.h.exprs[i];
         const t = s.t.expr_ty[i];
-        const runtime = s.t.resolution[i].item.literal == .runtime;
+        // A nested constructor already runs inside the constant being made.
+        const inline_call = s.t.resolution[i].item.literal == .runtime or s.forever;
+        const borrow = s.forever and t != call.output;
+        const dest = if (borrow) try s.temp(call.output, o) else d;
         if (node == .array or node == .repeat) {
-            if (runtime) return s.listCall(i, d, call.input);
+            if (inline_call) {
+                try s.listCall(i, dest, call.input);
+                if (borrow) try s.assign(d, .{ .ref = .{ .place = dest, .region = .erased, .kind = .shared } }, o);
+                return;
+            }
             const promoted = try s.promotions.list(s, @fromBackingInt(@as(u32, @intCast(i))), call.input, call.output, t, o);
             return s.assign(d, .{ .use = promoted }, o);
         }
         const value: @import("../../types/query.zig").Literal = if (node == .unary)
             .{ .number = 0 -% s.h.exprs[@backingInt(node.unary.value)].lit.int.value }
         else if (node.lit == .int) .{ .number = node.lit.int.value } else .{ .text = node.lit.str };
-        if (!runtime) {
+        if (!inline_call) {
             const body = try s.a.create(g.Body);
             body.* = try call.body(s.a, s.ts, s.h.owner, t, value, o);
             return s.assign(d, .{ .use = try s.promotions.register(s, t, body) }, o);
         }
-        try s.callOne(i, d, try @import("../literal.zig").scalar(s.ts, call.input, value));
+        try s.callOne(i, dest, try @import("../literal.zig").scalar(s.ts, call.input, value));
+        if (borrow) try s.assign(d, .{ .ref = .{ .place = dest, .region = .erased, .kind = .shared } }, o);
     }
 
     pub fn listCall(s: *Builder, i: usize, d: P, input: T) anyerror!void {
@@ -1252,6 +1260,19 @@ const Builder = struct {
         }
     }
 };
+/// Use the same promoted body when the caller itself may never be compiled.
+pub fn constantList(a: A, ts: ty.Types, q: anytype, h: *const hir.Body, t: *const typed.Typed, i: usize, call: @import("../literal.zig").Call) anyerror!g.Body {
+    var cache: @import("../../types/solve/root.zig").Cache = .{};
+    const facts = try nominal.collect(a, ts, q, &cache, h, t, t.expr_ty[i], .whole);
+    var s: Builder = .{ .facts = facts, .a = a, .h = h, .ts = ts, .t = t, .overflow = true, .annotations = facts.annotations.? };
+    _ = try s.promotions.list(&s, @fromBackingInt(@as(u32, @intCast(i))), call.input, call.output, t.expr_ty[i], h.expr_origins[i]);
+    const bodies = try s.promotions.finish(s.annotations.written.items);
+    var body = bodies[bodies.len - 1].*;
+    body.written = &.{};
+    body.claims = &.{};
+    return body;
+}
+
 pub fn build(a: A, ts: ty.Types, h: *const hir.Body, t: *const typed.Typed, output: T, overflow: bool) !g.Body {
     return withFacts(a, ts, h, t, output, overflow, .{});
 }

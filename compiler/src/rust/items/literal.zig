@@ -23,6 +23,11 @@ fn marked(q: anytype, d: Def) bool {
     return false;
 }
 
+pub const Input = union(enum) {
+    scalar: @import("../types/query.zig").Literal,
+    list: struct { h: *const @import("../body/hir.zig").Body, t: *const @import("../body/typed.zig").Typed, i: usize },
+};
+
 pub const Kind = enum { text, list, number };
 const Constructor = struct { owner: Def, kind: Kind };
 
