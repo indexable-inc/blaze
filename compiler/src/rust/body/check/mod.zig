@@ -666,11 +666,19 @@ pub fn Context(comptime Q: type) type {
                 const f = w.c.ts.flags(v);
                 if (!f.has_param and !f.has_infer) return v;
                 const k = w.c.ts.get(v);
-                if (k == .adt) for (try w.c.q.predicates(k.adt.def), 0..) |pred, i| if (outlives.is(w.c.ts, pred)) {
-                    w.found = true;
-                    if (w.at) |at| try w.c.table.owed.append(w.c.table.a, .{ .at = at, .def = k.adt.def, .need = .{ .predicate = @intCast(i) }, .args = k.adt.args });
-                };
+                switch (k) {
+                    .adt => |x| try w.bounds(x.def, x.args),
+                    // Beside what its impl's item asks, which the value brings.
+                    .alias => |x| if (x.kind == .projection) try w.bounds(x.def, x.args),
+                    else => {},
+                }
                 return types.fold.mapChildren(w.c.ts, v, w);
+            }
+            fn bounds(w: *Bounded, def: @import("../../ids.zig").Def, args: T) !void {
+                for (try w.c.q.predicates(def), 0..) |pred, i| if (outlives.is(w.c.ts, pred)) {
+                    w.found = true;
+                    if (w.at) |at| try w.c.table.owed.append(w.c.table.a, .{ .at = at, .def = def, .need = .{ .predicate = @intCast(i) }, .args = args });
+                };
             }
         };
         pub fn lifetime(c: *C, place: @import("../../names/defs.zig").Place) !T {

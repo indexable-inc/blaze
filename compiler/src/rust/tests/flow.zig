@@ -2490,6 +2490,36 @@ test "rust.flow who proves a trait by an impl owes the lifetimes that every trai
 }
 
 // Every code was checked against rustc.
+test "rust.flow a projection's value hides what its arguments owe" {
+    try sources(false, [_]struct { []const u8, u16 }{
+        .{ "fn g<'a,'b>(){f::<'a,'b>(());} trait N{type X;} impl<T> N for T{type X=();}  fn f<'a,'b>(_:<&'a &'b () as N>::X) where 'a:'a,'b:'b{}", 1 },
+        .{ "fn g(){let x=4u8; let y; {let z=5u8; y=f(&z,());} *y;} trait N{type X;} impl<T> N for T{type X=();}  fn f<'a,'b>(s:&'b u8,_:<&'a &'b () as N>::X)->&'a u8{s}", 597 },
+        .{ "fn g<'a,T>(x:&'a T)->&'static T{let f:fn(_,&'a T)->&'static T=foo; f(&&(),x)}  fn foo<'a,'b,T>(_:&'a &'b (),v:&'b T)->&'a T{v}", 1 },
+        .{ "fn g<'a,'b>(x:&'a str)->&'b str{(e as fn(_)->_)(x)}  trait Tn<T>{type G;} impl<T,U> Tn<T> for U{type G=T;} fn e<'a,'b>(x:&'a str)-><&'b &'a () as Tn<&'b str>>::G{x}", 1 },
+        .{ "fn f<'x>(i:&'x str){let x:O<<&'x str as L>::I<'static>>=O::N;} trait L{type I<'a> where Self:'a;} impl L for &str{type I<'a>=() where Self:'a;}  enum O<T>{N,Y(T)}", 1 },
+        .{ "fn f<'x>(i:&'x str){let x:O<<&'x str as L>::I<'x>>=O::N;} trait L{type I<'a> where Self:'a;} impl L for &str{type I<'a>=() where Self:'a;}  enum O<T>{N,Y(T)}", 0 },
+        .{ "fn f<'x>(i:&'x str){i.n()} trait L{type I<'a> where Self:'a; fn n<'a>(&'a self)->Self::I<'a>;} impl L for &str{type I<'a>=() where Self:'a; fn n<'a>(&'a self){}}", 0 },
+        .{ "fn f(i:&'static str){t(i)} trait L{type I<'a> where Self:'a;} impl L for &str{type I<'a>=() where Self:'a;}  fn t<I:L>(_:I) where for<'a> I::I<'a>:Mk{} trait Mk{} impl Mk for (){} impl Mk for u8{}", 0 },
+        .{ "fn f<'x>(i:&'x str){t(i)} trait L{type I<'a>;} impl L for &str{type I<'a>=();}  fn t<I:L>(_:I) where for<'a> I::I<'a>:Mk{} trait Mk{} impl Mk for (){} impl Mk for u8{}", 0 },
+        .{ "fn f<T>(){let x:O<<T as L>::I<'static>>=O::N;} trait L{type I<'a> where Self:'a;} impl<T> L for T{type I<'a>=u8 where Self:'a;} enum O<T>{N,Y(T)}", 1 },
+        .{ "fn g<'a,'b>(x:&'a str)->&'b str{let f:fn(_)->_=e; f(x)} trait Tn<T>{type G;} impl<T,U> Tn<T> for U{type G=T;} fn e<'a,'b>(x:&'a str)-><&'b &'a () as Tn<&'b str>>::G{x}", 1 },
+        .{ "fn g<'a,'b>(x:&'a str)->&'b str{let f:fn(&'a str)->&'b str=e; f(x)} trait Tn<T>{type G;} impl<T,U> Tn<T> for U{type G=T;} fn e<'a,'b>(x:&'a str)-><&'b &'a () as Tn<&'b str>>::G{x}", 1 },
+        .{ "fn g<'a,'b>(x:&'a str)->&'b str{(e as fn(&'a str)->&'b str)(x)} trait Tn<T>{type G;} impl<T,U> Tn<T> for U{type G=T;} fn e<'a,'b>(x:&'a str)-><&'b &'a () as Tn<&'b str>>::G{x}", 1 },
+        .{ "fn g<'a,'b>(x:&'a str)->&'b str{e(x)} trait Tn<T>{type G;} impl<T,U> Tn<T> for U{type G=T;} fn e<'a,'b>(x:&'a str)-><&'b &'a () as Tn<&'b str>>::G{x}", 1 },
+        .{ "fn f<'x>(i:&'x str){let x:O<<&'x str as L>::I<'static>>=O::N;} trait L{type I<'a> where Self:'a;} impl L for &str{type I<'a>=();} enum O<T>{N,Y(T)}", 1 },
+        .{ "fn f<T>(){let x:O<<T as L>::I<'static>>=O::N;} trait L{type I<'a> where Self:'a;} impl<T> L for T{type I<'a>=u8;} enum O<T>{N,Y(T)}", 1 },
+    });
+    // For any lifetime: only a gap refuses these.
+    try sources(false, [_]struct { enum { refused }, []const u8, u16 }{
+        .{ .refused, "fn g(i:&str){t(i);}  trait L{type I<'a> where Self:'a;} impl L for &str{type I<'a>=() where Self:'a;} fn t<I>(_:I) where I:L,for<'a> I::I<'a>:Mk{} trait Mk{} impl Mk for (){} impl Mk for u8{}", 521 },
+        .{ .refused, "fn f<'x>(i:&'x str){t(i)} trait L{type I<'a> where Self:'a;} impl L for &str{type I<'a>=() where Self:'a;}  fn t<I:L>(_:I) where for<'a> I::I<'a>:Mk{} trait Mk{} impl Mk for (){} impl Mk for u8{}", 521 },
+        .{ .refused, "fn f<'x>(i:&'x str){t(i)} trait L{type I<'a> where Self:'a;} impl L for &str{type I<'a>=() where Self:'a;}  fn t<I:L>(_:I) where for<'a> I:L<I<'a>=()>{}", 521 },
+        .{ .refused, "fn f<T>(i:T){t(i)} trait L{type I<'a> where Self:'a;} impl<T> L for T{type I<'a>=u8 where Self:'a;}  fn t<I:L>(_:I) where for<'a> I::I<'a>:Mk{} trait Mk{} impl Mk for (){} impl Mk for u8{}", 1 },
+        .{ .refused, "fn f<T>(){t::<T>()} fn t<I>() where for<'a> I:Tr<'a>{} trait Tr<'a>{} impl<'a,T:'a> Tr<'a> for T{}", 1 },
+    });
+}
+
+// Every code was checked against rustc.
 test "rust.flow an alias that names a type twice gives both places one lifetime" {
     try sources(false, [_]struct { []const u8, u16 }{
         .{ "fn f<'a>(x:&'a u32,s:&'static u32)->&'static u32{let ((y,_z),):(Ref<u32>,)=((s,x),); y} type Ref<'a,T>=(&'a T,&'a T);", 1 },

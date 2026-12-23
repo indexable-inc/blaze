@@ -896,6 +896,10 @@ pub fn Solver(comptime Q: type) type {
                 try s.table.owed.append(s.table.a, .{ .def = id, .need = .header, .args = args, .subject = subject });
             }
         }
+        /// `type I<'a> = () where Self: 'a`: the value does not show what the item asks of its own arguments.
+        fn oweItem(s: *Self, item: Def, args: Term) !void {
+            for (try s.q.predicates(item), 0..) |pred, i| if (outlives.is(s.ts, pred)) try s.owe(item, i, pred, args);
+        }
         fn owe(s: *Self, def: Def, predicate: usize, pred: Term, args: Term) !void {
             const x = try outlives.instance(s.ts, pred, args);
             if (!x.binder) {
@@ -1092,6 +1096,7 @@ pub fn Solver(comptime Q: type) type {
                 const p = kind.is_projection;
                 const from = s.given(tr, trait_args, inst, p.def, args) catch |err| return if (err == error.AmbiguousImpl) ambiguous else err;
                 const subst = if (from) |i| try concat(ts, ts.items(i.args), items[ts.items(trait_args).len..]) else args;
+                if (items.len > ts.items(trait_args).len) if (from) |i| try s.oweItem(i.def, subst);
                 const value = try s.asCompared(try fold.subst(ts, try s.q.typeOf(if (from) |i| i.def else p.def), subst));
                 // An impl's region that nothing fixes matters only where the value names it.
                 // A closure's signature brings variables of its own.
@@ -1801,6 +1806,7 @@ pub fn Solver(comptime Q: type) type {
             const p = kind.is_projection;
             const item = imp.provides(s.q, p.def);
             const subst = if (item != null) try concat(ts, ts.items(vars), items[ts.items(args).len..]) else all;
+            if (item) |own| if (items.len > ts.items(args).len) try s.oweItem(own, subst);
             return .{ .value = try fold.subst(ts, try s.q.typeOf(item orelse p.def), subst), .expected = p.term.term() };
         }
         /// The item that `child` leaves out and the impl it specializes has,
