@@ -5,7 +5,7 @@ use crate::blobs::{BlobId, Blobs, BlobsKind};
 fn blobs_are_kept_under_what_they_are_and_checked_as_they_are_read() {
     let io = world(7);
     let cx = root(&io);
-    let dir = blaze_runtime::fs::Fs::need(&io).expect("a file tree").open_dir(&cx, &path("objects")).expect("a directory");
+    let dir = blaze_entry::fs::Fs::need(&io).expect("a file tree").open_dir(&cx, &path("objects")).expect("a directory");
     let blobs = Blobs::beneath(&dir);
     let id = blobs.put_synced(&cx, b"some bytes").expect("a put");
     assert_eq!(id, BlobId::of(b"some bytes"));

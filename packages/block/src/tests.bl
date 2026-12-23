@@ -29,11 +29,8 @@ use super::{
     Aligned, AlignedMut, Block, BlockKind, BlockPlant, BlockSize, Blocks, Device, Durable, Lba, OverFile, OverSim,
 };
 use blaze_path::Path;
-use blaze_runtime::{
-    cx::Cx,
-    fs::{Dir, ReadWrite},
-    io::Io,
-};
+use blaze_runtime::{cx::Cx, io::Io};
+use blaze_entry::fs::{Dir, ReadWrite};
 
 /// What the suite's oracle saw broken.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -367,7 +364,7 @@ const FILE_BLOCKS: Blocks = Blocks(64);
 
 impl FileRig {
     fn new(io: Io, cx: &Cx, plant: BlockPlant, simulated: bool) -> Result<FileRig, Broken<Conform>> {
-        let fs = blaze_runtime::fs::Fs::need(&io).map_err(|e| harness("the world's files", e))?;
+        let fs = blaze_entry::fs::Fs::need(&io).map_err(|e| harness("the world's files", e))?;
         let at = Path::new("blocks").map_err(|e| harness("a plain path", e))?;
         let dir = fs.open_dir(cx, &at).map_err(|e| harness("the folder", e))?;
         let name = Path::new(DEVICE).map_err(|e| harness("a plain path", e))?;
@@ -528,8 +525,8 @@ blaze_sim::kind_test! {
         let io = Io::native_in(blaze_core::testing::os(), blaze_runtime::io::NativeWorld {
             root: &dir,
             threads: 2,
-            env: blaze_runtime::env::Vars::given(Vec::new()),
-            args: blaze_runtime::args::ArgList::given(Vec::new()),
+            env: blaze_entry::env::Vars::given(Vec::new()),
+            args: blaze_entry::args::ArgList::given(Vec::new()),
             host_name: alloc::sync::Arc::from(""),
             seed: Some(7),
             above: 0,

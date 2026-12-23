@@ -88,6 +88,7 @@ jobs:
           if (Get-ChildItem -Force "$HOME\.blaze" -Filter '.install.*') { throw 'temporary files stay' }
           Stop-Process $server
       - name: Install it
+        id: unix_install
         if: runner.os != 'Windows'
         run: |
           mkdir "$HOME/.blaze/bin"
@@ -123,6 +124,8 @@ jobs:
           "$blaze" gc --dry-run
           "$blaze" clean --dry-run
       - name: Use it as a new user does
+        # A Docker failure must still fail the job, but not hide independent host failures.
+        if: success() || (!cancelled() && steps.unix_install.outcome == 'success')
         run: zig build release -- installed "$HOME/.blaze/bin/blaze${{ runner.os == 'Windows' && '.exe' || '' }}" "$VERSION" "$RUNNER_TEMP/use"
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:

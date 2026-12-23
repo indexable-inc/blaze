@@ -26,7 +26,7 @@ fn sorted(a: A, names: []const S) ![]const S {
 }
 
 const Use = struct { version: S, features: Names = .empty, defaults: bool = false };
-const Facts = struct { call_grant: ?S = null, call_context: ?S = null, manifest: S = "", edition: ?S = null, features: []const m.Feature = &.{}, default: []const S = &.{}, on: Names = .empty, tests: Names = .empty };
+const Facts = struct { call_grant: ?S = null, call_context: ?S = null, manifest: S = "", edition: ?m.Edition = null, features: []const m.Feature = &.{}, default: []const S = &.{}, on: Names = .empty, tests: Names = .empty };
 
 const Conversion = struct {
     a: A,
@@ -149,7 +149,7 @@ const Conversion = struct {
             if (t.kind != .build) break t.path;
         } else "";
         const said: m.Edition = if (std.mem.endsWith(u8, file, ".rs")) .rust2024 else .blaze2027;
-        if (p.edition != said) facts.edition = if (p.edition == .blaze) "blaze-2026.11" else p.edition.name();
+        if (p.edition != said) facts.edition = p.edition;
         facts.manifest = try std.Io.Dir.cwd().readFileAlloc(c.io, try path.join(a, &.{ p.dir, "Cargo.toml" }), a, .limited(16 << 20));
         const manifest = try @import("manifest.zig").parse(a, facts.manifest);
         facts.call_grant = manifest.call_grant;
@@ -279,6 +279,19 @@ const Conversion = struct {
             try w.writeAll("),\n");
         }
         if (any) try w.writeAll("),\n");
+        any = false;
+        for (std.enums.values(m.Edition)) |edition| {
+            var first = true;
+            for (c.packages) |p| if (c.facts.get(p.dir).?.edition == edition) {
+                if (!any) try w.writeAll("older: (\n");
+                any = true;
+                if (first) try w.print("    \"{s}\": [\n", .{if (edition == .blaze) @import("project_file.zig").older_blaze else edition.name()});
+                first = false;
+                try w.print("        \"{s}\",\n", .{short(p)});
+            };
+            if (!first) try w.writeAll("    ],\n");
+        }
+        if (any) try w.writeAll("),\n");
     }
 
     /// The lines of comment right above the feature `name`.
@@ -307,8 +320,7 @@ const Conversion = struct {
 
     /// Whether the package has something to say.
     fn describe(c: *Conversion, facts: Facts, w: *std.Io.Writer) !bool {
-        if (facts.edition == null and facts.features.len == 0 and facts.call_grant == null) return false;
-        if (facts.edition) |edition| try w.print("edition: \"{s}\",\n", .{edition});
+        if (facts.features.len == 0 and facts.call_grant == null) return false;
         if (facts.features.len != 0) {
             try w.writeAll("features: (\n");
             for (facts.features) |feature| {
@@ -536,10 +548,17 @@ test "rust.package a converted workspace plans what its Cargo manifests plan" {
         \\packages: (
         \\    json: (features: ["fast"]),
         \\),
+        \\older: (
+        \\    "2021": [
+        \\        "json",
+        \\    ],
+        \\    "2024": [
+        \\        "check",
+        \\    ],
+        \\),
         \\
     , try tmp.dir.readFileAlloc(io, "project.bl", a, .limited(4096)));
     try t.expectEqualStrings(
-        \\edition: "2021",
         \\features: (
         \\    // What each needs.
         \\    base: [],
