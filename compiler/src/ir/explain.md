@@ -1,4 +1,4 @@
-# Optimisation explanation, version 1
+# Optimisation explanation, version 2
 
 Run `blaze build main.rs --opt speed --explain proof.jsonl --explain-only scale`.
 Use a new path. Omit the last option for every symbol in one program.
@@ -7,7 +7,45 @@ Each UTF-8 line is an independent object for a checker. Treat every field as a c
 An absent line proves nothing. Check the executable's target, entry points,
 reachable functions, addresses and code independently.
 
-* `version` is 1. `id` is a module index. `function` is its symbol.
+## Module
+
+Even under a filter the file starts with the whole input, captured before
+optimisation. Reject an unfamiliar `version`, `revision` or `target` first.
+The revision is the hex digest of compiler source tokens reachable from
+the CLI, using [the store's source walker](/compiler/sources.zig).
+The header gives each section's initialized size and alignment, named
+sections and the thread block. Thread number i starts at `threads.at`
+plus `threads.offsets[i]` in globals coordinates. Its template ends at
+`globals_size`. The rest of the block up to `threads.size` is zero.
+
+1. `global` is a dense ID in address order, rodata then globals. `at` is
+   section-relative. Anonymous ranges, including padding, use section.offset
+   names. Decode `bytes` as hex and append `zeros` zero bytes to get `size`.
+   All sizes, offsets, widths and alignments are in bytes. `writable` says
+   whether the program may write the object. Loader writes are separate.
+   `tls` denotes per-thread storage. Each relocation replaces `width` bytes
+   at object-relative `offset`. For `pointer` use the address of `target`
+   number `id` plus signed `addend`. For vtable `pc32` subtract the address
+   of the slot itself. Native object fields use [Machine.Field](ssa/mod.zig)
+   kinds, including absolute values, thread numbers and the TLS index.
+2. `entry` names the C main function by ID. Mach-O `LC_MAIN` enters it
+   directly. ELF passes it to `__libc_start_main` when dynamically linked.
+   Otherwise the start stub passes argc, argv and envp, then calls exit_group
+   (`main_exit_group`). The `tls_` prefix adds initial thread setup. PE
+   `main_exit` calls main with zeros then passes its result to exit.
+3. `indirect` is an instruction ID in the input graph of `caller`, ordered
+   by caller then instruction. `signature` describes the call site. Each
+   target gives its kind, ID and signature. When `unknown` is true, the
+   list is incomplete and may be empty. Never infer a closed set from it.
+4. `import` is the input symbol index. `library` is null when unspecified.
+   `signatures` lists distinct observed call signatures in first-use order.
+   No observed call gives an empty array, including for imported data.
+   `definition` records a symbol resolved within the program. Omit those
+   rows when numbering the linker's remaining imports.
+
+## Functions
+
+* `version` is 2. `id` is a module index. `function` is its symbol.
   `goal` is build, speed or size. `target` is the triple. `params` is an
   array of type names. `result` and `convention` are names.
   `calls` contains {id,function,signature} for direct calls and function
@@ -134,7 +172,7 @@ the surviving instructions and the resulting effect and return order.
 ## Coverage
 
 From compiler/ run `dev explanation FILE...` on complete JSON Lines
-files. Each line counts once, including runtime functions. A function is
+files. Each function counts once, including runtime functions. A function is
 complete when it has no unknown obligation or unknown lowering. Count
 non-void instructions and phis in after once each. Mark right endpoints
 of unknown steps and propagate marks forward over equality rows and

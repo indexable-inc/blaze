@@ -51,7 +51,7 @@ Write Zig as [TigerStyle](https://github.com/tigerbeetle/tigerbeetle/blob/main/d
 
 For macOS sample profiles use `blaze build --opt speed --profile-map MAP`, then `sample PID 10 -file REPORT` on the running sandboxed program. `dev profile MAP REPORT COUNTS` checks the image UUID and maps sampled PCs to functions. Use fresh paths and a complete report. `blaze build --opt speed --profile COUNTS` treats unseen functions as cold. Use a representative run.
 
-For native optimisation evidence see [explanation v1](src/ir/explain.md). `dev explanation FILE...` reports unknowns by goal and pass.
+For native optimisation evidence see [the explanation format](src/ir/explain.md). `dev explanation FILE...` reports unknowns by goal and pass.
 
 ## Score the front end
 
