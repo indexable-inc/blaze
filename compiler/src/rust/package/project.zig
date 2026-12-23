@@ -479,7 +479,8 @@ test "rust.package project reaches two of three members and prints a cycle" {
     try tmp.dir.writeFile(io, .{ .sub_path = "modules/math-core/src/lib.bl", .data = "pub fn add() { app::run(); }" });
     try tmp.dir.writeFile(io, .{ .sub_path = "app/lib.bl", .data = "pub fn run() {}" });
     try t.expectError(error.PackageCycle, graph.plan(a, &cache, app, .own));
-    try t.expect(std.mem.startsWith(u8, cache.clash, "app -> math-core -> app\napp uses math-core at /"));
+    try t.expect(std.mem.startsWith(u8, cache.clash, "app -> math-core -> app\napp uses math-core at "));
+    try t.expect(std.mem.find(u8, cache.clash, "/app/main.bl:1\n") != null);
     try t.expect(std.mem.endsWith(u8, cache.clash, "/modules/math-core/src/lib.bl:1"));
 }
 

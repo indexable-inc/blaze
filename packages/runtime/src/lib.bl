@@ -127,7 +127,6 @@ pub use blaze_assert as assert;
 pub use assert::assert;
 /// Native test worlds, test assertions and allocation support.
 pub mod test {
-    #[cfg(any(test, feature = "testing"))]
     pub use crate::controls::{CONTROL_SEEDS, control_case, root, world};
     #[cfg(blaze_check)]
     pub use blaze_check::{Builder, MAX_THREADS, model};
@@ -137,25 +136,19 @@ pub mod test {
     pub use blaze_assert::{__bstd_test_assert_eq as assert_eq, __bstd_test_assert_ne as assert_ne};
     /// A native world over a test's directory, made with a test's root of real-OS authority
     /// (`blaze_core::testing::os()`): the one way a test makes a native world once batch B1
-    /// deletes `Io::native`. Behind the `testing` feature.
-    #[cfg(any(test, feature = "testing"))]
+    /// deletes `Io::native`.
     pub use crate::rt::testing_native::native;
 
     /// Capture a panic as a value with its output suppressed.
-    #[cfg(any(test, feature = "testing"))]
     pub use crate::rt::caught::{At, Caught, catch, expect_panic};
-    #[cfg(any(test, feature = "testing"))]
     pub use blaze_test_collections::{Disp, List, Text, collect};
     /// The test arena the containers live in: never freed, the test process's (packages/test-collections/src/lib.bl).
-    #[cfg(any(test, feature = "testing"))]
     pub use blaze_own::testing::arena;
     /// A test's own arena, reset between cases and freed when it ends: `with_arena(|arena| ..)`
     /// for one body, `TestArena::new(TestArenaOpts { .. })` with `reset` for a loop of cases
     /// (blaze-own testing.rs). For code under test that takes an `Arena<'a>`.
-    #[cfg(any(test, feature = "testing"))]
     pub use blaze_own::testing::{TestArena, TestArenaOpts, with_arena};
     /// Formatting helpers for writing values into test text.
-    #[cfg(any(test, feature = "testing"))]
     pub use blaze_text::{Dbg, Fixed, Hex, Show, show_with};
 
     /// The model checker's shims, with std's API: a crate's code switches to them under
@@ -220,5 +213,4 @@ pub use rt::retry_intr;
 
 #[cfg(test)]
 mod tests;
-#[cfg(any(test, feature = "testing"))]
 mod controls;

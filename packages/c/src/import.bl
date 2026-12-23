@@ -1,23 +1,11 @@
-//! The import: a machine over a [`CFrontEnd`] that answers its asks by probing each search
-//! folder in turn (each probe a read of the list, present or absent), then writes the record,
-//! seals the read list and keys both; and [`import`], the one function the expansion side calls.
-//!
-//! The expansion side's whole use (step 3):
-//! 1. Parse the call ([`crate::grammar::parse`]) and compute its [`RequestKey`].
-//! 2. Look the request key up in the store: a read list there whose [`ReadsView::first_change`]
-//!    is `None` names the record under its [`ImportKey`]; no front end runs.
-//!    (The store and that lookup are the expansion side's; this crate opens no store.)
-//! 3. Otherwise call [`import`] with the pinned front end and the expansion's [`Files`] (its
-//!    recorder of reads, which keeps the expansion's own read cells too), and store the record
-//!    and the read list under their keys.
-//! 4. [`crate::render::render`] the record for the request: Rust text for the expansion to lex,
-//!    and the findings to report at the call.
-//!
-//! [`ReadsView::first_change`]: crate::key::ReadsView::first_change
+//! A header import produces a typed declaration record and a sealed list of reads.
+//! Construct the request with Request::from_headers. On a cache hit validate the
+//! previous read list with ReadsView::first_change before reusing the record.
+//! Consumers can query Imported::members or render the record separately.
 
 use blaze_own::planted::NoPlant;
 use blaze_own::{Alloc, DropWith, replace_linear, take_option};
-use blaze_own::cap::{String, Vec};
+use blaze_own::cap::{OwnedString, String, Vec};
 
 use crate::canon::encode;
 use crate::front::{CFrontEnd, FileNo, FrontEffect, FrontError, FrontFault, FrontInput, FrontState};
@@ -25,7 +13,6 @@ use crate::grammar::Request;
 use crate::key::{CDialect, CTarget, ImportKey, KeyInputs, ReadList, ReadsBuilder, ReadsError, RequestKey};
 use crate::model::{FloatKind, ModelError, TypeId, tag};
 use crate::place::{Place, RelPath, Root};
-use crate::render::{RenderError, Rendered, render};
 use crate::{at, narrow};
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -58,7 +45,7 @@ pub enum ImportEvent<'e> {
 pub enum ImportError<'a> {
     /// The front end stopped: in the header at `place` (`None`: before any, or the request as a
     /// whole), at byte `at`, for `fault`.
-    Front { place: Option<(Root, String)>, at: u32, fault: FrontFault, alloc: Alloc<'a> },
+    Front { place: Option<(Root, OwnedString<'a>)>, at: u32, fault: FrontFault },
     /// A place answered two ways in one import.
     Reads(ReadsError),
     /// The front end's model is not one the record takes.
@@ -67,8 +54,6 @@ pub enum ImportError<'a> {
     OutOfState { state: ImportState },
     /// The driver's deadline for the front end passed (rule 18).
     Deadline,
-    /// The rendering refused the record.
-    Render(RenderError),
 }
 
 impl core::fmt::Debug for ImportError<'_> {
@@ -84,17 +69,6 @@ impl core::fmt::Debug for ImportError<'_> {
             Self::Model(error) => f.debug_tuple("Model").field(error).finish(),
             Self::OutOfState { state } => f.debug_struct("OutOfState").field("state", state).finish(),
             Self::Deadline => f.write_str("Deadline"),
-            Self::Render(error) => f.debug_tuple("Render").field(error).finish(),
-        }
-    }
-}
-
-impl Drop for ImportError<'_> {
-    fn drop(&mut self) {
-        if let Self::Front { place, alloc, .. } = self {
-            if let Some((_, path)) = take_option(place) {
-                path.drop_with(*alloc);
-            }
         }
     }
 }
@@ -212,7 +186,7 @@ impl<'a, #[blaze::linear] F: CFrontEnd<'a>> Import<'a, F> {
         match (self.state, event) {
             (ImportState::Probing, ImportEvent::Present { text }) => {
                 let path = RelPath::new(self.probe.as_str()).map_err(|error| ImportError::Front {
-                    place: None, at: 0, fault: FrontFault::Path(error), alloc: self.alloc,
+                    place: None, at: 0, fault: FrontFault::Path(error),
                 })?;
                 let place = Place { root: self.probe_root, path };
                 self.reads.as_mut().ok_or(ImportError::OutOfState { state: self.state })?
@@ -230,7 +204,7 @@ impl<'a, #[blaze::linear] F: CFrontEnd<'a>> Import<'a, F> {
             }
             (ImportState::Probing, ImportEvent::Absent) => {
                 let path = RelPath::new(self.probe.as_str()).map_err(|error| ImportError::Front {
-                    place: None, at: 0, fault: FrontFault::Path(error), alloc: self.alloc,
+                    place: None, at: 0, fault: FrontFault::Path(error),
                 })?;
                 let place = Place { root: self.probe_root, path };
                 self.reads.as_mut().ok_or(ImportError::OutOfState { state: self.state })?
@@ -287,10 +261,10 @@ impl<'a, #[blaze::linear] F: CFrontEnd<'a>> Import<'a, F> {
         self.state = ImportState::Failed;
         let place = e.file.and_then(|f| self.opened_at.get(at(f.0))).and_then(|&(root, start, end)| {
             let path = self.opened.as_str().get(at(start)..at(end))?;
-            let text = with alloc = self.alloc { String::from_str(path) };
+            let text = OwnedString::from_str_in(path, self.alloc);
             Some((root, text))
         });
-        ImportError::Front { alloc: self.alloc, place, at: e.at, fault: e.fault }
+        ImportError::Front { place, at: e.at, fault: e.fault }
     }
 
     /// Starts the probe of folder `self.dir` of the front end's ask; `false` when the search has
@@ -397,21 +371,19 @@ pub trait Files {
     fn now(&mut self) -> u64;
 }
 
-/// An import rendered: what the expansion side takes.
-pub struct Expansion<'a> {
-    pub imported: Imported<'a>,
-    pub rendered: Rendered<'a>,
+impl Imported<'_> {
+    /// Typed functions, records, typedefs and constants borrowed from this import.
+    pub fn members(&self) -> Result<crate::DeclsView<'_>, crate::ViewError> {
+        crate::DeclsView::open(self.record.as_slice())
+    }
 }
 
-/// The import of `request` by `front`, its reads answered by `files`, rendered: the one function
-/// the expansion side calls when no stored record holds (see the module's text). `deadline` is
-/// the latest `files.now()` the front end may run to.
+/// Read headers through the supplied files until the front end finishes or the deadline passes.
 pub fn import<'a, #[blaze::linear] F: CFrontEnd<'a>>(
     opts: ImportOpts<'a, F>,
     files: &mut impl Files,
     deadline: u64,
-) -> Result<Expansion<'a>, ImportError<'a>> {
-    let (request, alloc) = (opts.request, opts.alloc);
+) -> Result<Imported<'a>, ImportError<'a>> {
     let mut machine = Import::new(opts)?;
     loop {
         let now = files.now();
@@ -434,9 +406,5 @@ pub fn import<'a, #[blaze::linear] F: CFrontEnd<'a>>(
             }
         }
     }
-    let imported = machine.finish()?;
-    // No unit yet: the expansion side does not hand the import its site, so `UnitKey::of` has
-    // no input to be computed from here; bodies and header-local variables are findings.
-    let rendered = with alloc = alloc { render(imported.record.as_slice(), request, None) }.map_err(ImportError::Render)?;
-    Ok(Expansion { imported, rendered })
+    machine.finish()
 }

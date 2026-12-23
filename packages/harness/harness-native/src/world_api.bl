@@ -242,19 +242,15 @@ fn remove_bound_socket(path: &Path, bound_id: Option<(u64, u64)>) {
 /// Whether the peer on `s` runs under this process's effective user id (`getpeereid`),
 /// closing the window between `bind` and `chmod 0600`.
 fn same_user(s: &UnixStream) -> bool {
-    let mut euid: libc::uid_t = 0;
-    let mut egid: libc::gid_t = 0;
+    let socket = blaze_sys::Fd::new(s.as_raw_fd());
     loop {
-        // SAFETY: `s` holds a valid open Unix socket descriptor, and `euid` and `egid` are
-        // distinct aligned writable slots for the duration of the call.
-        let rc = unsafe { libc::getpeereid(s.as_raw_fd(), &raw mut euid, &raw mut egid) };
-        if rc == 0 {
-            // SAFETY: `geteuid` has no preconditions and cannot fail.
-            let own = unsafe { libc::geteuid() };
-            return euid == own;
-        }
-        if std::io::Error::last_os_error().kind() != std::io::ErrorKind::Interrupted {
-            return false;
+        match blaze_sys::posix::net::peer_is_self_uid(socket) {
+            Ok(same) => return same,
+            Err(error) => {
+                if error != blaze_sys::Errno::Intr {
+                    return false;
+                }
+            }
         }
     }
 }
@@ -405,9 +401,11 @@ const LIMITS: blaze_json::Limits = blaze_json::Limits {
 };
 
 fn read_bounded_file(path: &Path, max_bytes: usize) -> Result<Option<Vec<u8>>, String> {
+    use blaze_sys::posix::io::OpenFlags;
+    let flags = OpenFlags::NONBLOCK.with(OpenFlags::NO_FOLLOW).bits();
     let file = match std::fs::OpenOptions::new()
         .read(true)
-        .custom_flags(libc::O_NONBLOCK | libc::O_NOFOLLOW)
+        .custom_flags(i32::from_ne_bytes(flags.to_ne_bytes()))
         .open(path)
     {
         Ok(file) => file,

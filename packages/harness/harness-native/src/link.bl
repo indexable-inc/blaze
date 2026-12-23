@@ -112,26 +112,15 @@ fn refusal(e: &std::io::Error) -> Option<&str> {
 /// The pid at the other end of `s`: macOS's `LOCAL_PEERPID` socket option (sys/un.h).
 fn peer_pid(s: &UnixStream) -> Option<i32> {
     use std::os::fd::AsRawFd;
-    let mut pid: libc::pid_t = 0;
-    let size = match libc::socklen_t::try_from(core::mem::size_of::<libc::pid_t>()) {
-        Ok(size) => size,
-        Err(e) => {
-            eprintln!("harness-native: LOCAL_PEERPID option size: {e}");
-            return None;
-        }
-    };
+    let socket = blaze_sys::Fd::new(s.as_raw_fd());
     loop {
-        let mut len = size;
-        // SAFETY: s keeps the descriptor open. The distinct pid and length slots
-        // are writable for the call, and getsockopt writes at most size bytes to pid.
-        let r = unsafe {
-            libc::getsockopt(s.as_raw_fd(), libc::SOL_LOCAL, libc::LOCAL_PEERPID, (&raw mut pid).cast(), &mut len)
-        };
-        if r == 0 {
-            return (len == size && pid > 0).then_some(pid);
-        }
-        if std::io::Error::last_os_error().kind() != std::io::ErrorKind::Interrupted {
-            return None;
+        match blaze_sys::posix::net::peer_pid(socket) {
+            Ok(pid) => return (pid > 0).then_some(pid),
+            Err(error) => {
+                if error != blaze_sys::Errno::Intr {
+                    return None;
+                }
+            }
         }
     }
 }
@@ -308,10 +297,9 @@ pub fn ensure_daemon(config: &crate::config::Config) -> Result<(), String> {
     unsafe {
         use std::os::unix::process::CommandExt;
         cmd.pre_exec(|| {
-            if libc::setsid() == -1 {
-                return Err(std::io::Error::last_os_error());
-            }
-            Ok(())
+            blaze_sys::posix::thread::new_session()
+                .map(|_| ())
+                .map_err(|e| std::io::Error::from_raw_os_error(i32::from(e.raw())))
         });
     }
     cmd.spawn().map_err(|e| format!("start {}: {e}", bin.display()))?;

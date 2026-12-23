@@ -45,8 +45,8 @@
 //! signal-defs.h and siginfo.h, arch/x86/include/uapi/asm/{signal,sigcontext,ucontext}.h,
 //! arch/arm64/include/uapi/asm/{sigcontext,ucontext}.h; macOS's `sys/signal.h`,
 //! `sys/_types/_sigaltstack.h`, `sys/_types/_ucontext.h`, `arm/_mcontext.h` and
-//! `mach/arm/_structs.h`. The `tests` below compare every layout and constant with the `libc`
-//! crate's (0.2.191), field by field where Linux's kernel type and glibc's differ in size.
+//! `mach/arm/_structs.h`. The assertions beside each type check these layouts.
+//! Tests also exchange actions, stacks and masks with the system C library.
 
 #![expect(non_camel_case_types, reason = "the C library's own names, so a port from `libc::` changes only the path")]
 
@@ -378,6 +378,8 @@ const _: () = {
 // macOS's `struct sigaction` (sys/signal.h), arm64.
 #[cfg(target_os = "macos")]
 const _: () = {
+    assert!(size_of::<sigset_t>() == 4);
+    assert!(align_of::<sigset_t>() == 4);
     assert!(size_of::<sigaction>() == 16);
     assert!(align_of::<sigaction>() == 8);
     assert!(core::mem::offset_of!(sigaction, sa_sigaction) == 0);
@@ -458,6 +460,7 @@ pub struct sigval {
 const _: () = {
     assert!(size_of::<sigval>() == 8);
     assert!(align_of::<sigval>() == 8);
+    assert!(core::mem::offset_of!(sigval, sival_ptr) == 0);
 };
 
 /// The union of a Linux `siginfo_t` (`_sifields`): 112 bytes on a 64-bit target, read as
@@ -1048,6 +1051,7 @@ const _: () = {
     assert!(core::mem::offset_of!(__darwin_arm_thread_state64, __cpsr) == 264);
     assert!(size_of::<__darwin_arm_neon_state64>() == 528);
     assert!(align_of::<__darwin_arm_neon_state64>() == 16);
+    assert!(core::mem::offset_of!(__darwin_arm_neon_state64, __v) == 0);
     assert!(core::mem::offset_of!(__darwin_arm_neon_state64, __fpsr) == 512);
     assert!(core::mem::offset_of!(__darwin_arm_neon_state64, __fpcr) == 516);
     assert!(size_of::<__darwin_mcontext64>() == 816);
@@ -1615,15 +1619,59 @@ pub const fn sigrtmin() -> c_int {
     34
 }
 
-/// Every type, constant and declaration of this file compared with the `libc` crate's, once,
-/// and a few calls made both ways. Deleted with the `libc` dev-dependency (D180).
+// signal.h and pthread.h. Only tests call glibc. Its action and mask differ from
+// the kernel's. macOS and both alternate stacks have the layouts checked above.
+#[cfg(test)]
+pub(crate) mod host {
+    use core::ffi::c_int;
+    #[cfg(target_os = "linux")]
+    use super::stack_t;
+    #[cfg(target_os = "macos")]
+    pub(crate) use super::{sigaction, sigaddset, sigaltstack, sigfillset, sigset_t};
+    #[cfg(target_os = "macos")]
+    pub(crate) use crate::posix::thread::pthread_sigmask;
+
+    // glibc bits/types/__sigset_t.h and bits/sigaction.h on both 64-bit targets.
+    #[cfg(target_os = "linux")]
+    pub(crate) type sigset_t = [u64; 16];
+
+    #[cfg(target_os = "linux")]
+    #[repr(C)]
+    pub(crate) struct sigaction {
+        pub(crate) sa_sigaction: usize,
+        sa_mask: sigset_t,
+        pub(crate) sa_flags: c_int,
+        pub(crate) sa_restorer: Option<unsafe extern "C" fn()>,
+    }
+
+    #[cfg(target_os = "linux")]
+    const _: () = {
+        assert!(core::mem::size_of::<sigaction>() == 152);
+        assert!(core::mem::offset_of!(sigaction, sa_mask) == 8);
+        assert!(core::mem::offset_of!(sigaction, sa_flags) == 136);
+        assert!(core::mem::offset_of!(sigaction, sa_restorer) == 144);
+    };
+
+    #[cfg(target_os = "linux")]
+    unsafe extern "C" {
+        pub(crate) fn sigaction(sig: c_int, act: *const sigaction, old: *mut sigaction) -> c_int;
+        pub(crate) fn sigaddset(set: *mut sigset_t, sig: c_int) -> c_int;
+        pub(crate) fn sigfillset(set: *mut sigset_t) -> c_int;
+        pub(crate) fn sigaltstack(stack: *const stack_t, old: *mut stack_t) -> c_int;
+        pub(crate) fn __libc_current_sigrtmin() -> c_int;
+    }
+
+    unsafe extern "C" {
+        pub(crate) fn sigismember(set: *const sigset_t, sig: c_int) -> c_int;
+        #[cfg(target_os = "linux")]
+        pub(crate) fn pthread_sigmask(how: c_int, set: *const sigset_t, old: *mut sigset_t) -> c_int;
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use core::ffi::{c_int, c_void};
-    #[cfg(target_os = "linux")]
-    use core::mem::{align_of, size_of};
-    use core::mem::offset_of;
-    use crate::posix::same_shape;
+    use super::host;
     use core::sync::atomic::{AtomicI32, Ordering};
 
     use super::{
@@ -1632,41 +1680,29 @@ mod tests {
         SIGPROF, SIGQUIT, SIGSEGV, SIGSET_EMPTY, SIGSTKSZ, SIGSTOP, SIGSYS, SIGTERM, SIGTRAP,
         SIGUSR1, SIGUSR2, SIGWINCH, SIGXCPU, SIG_BLOCK, SIG_DFL, SIG_ERR, SIG_IGN, SIG_SETMASK,
         SIG_UNBLOCK, SS_DISABLE, add_to_set, alt_stack, full_set, get_action, raise_signal,
-        set_action, set_alt_stack, set_mask, sigaction, siginfo_t, sigset_t, sigval, stack_t,
+        set_action, set_alt_stack, set_mask, sigaction, siginfo_t, sigset_t, stack_t,
     };
-    #[cfg(all(target_os = "linux", any(target_arch = "aarch64", target_arch = "x86_64")))]
-    use super::mcontext_t;
     #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
     use super::{GREGS_BY_ENCODING, REG_EFL, REG_RAX, REG_RBP, REG_RIP};
-    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
-    use super::{
-        __darwin_arm_exception_state64, __darwin_arm_neon_state64, __darwin_arm_thread_state64,
-        __darwin_mcontext64,
-    };
-    #[cfg(any(target_arch = "aarch64", all(target_os = "linux", target_arch = "x86_64")))]
-    use super::ucontext_t;
     #[cfg(target_os = "linux")]
     use super::{
-        C_LIBRARY_SIGNALS, SIGEV_THREAD_ID, __errno_location, exit, reset_default, sigevent,
+        C_LIBRARY_SIGNALS, SIGEV_THREAD_ID, __errno_location, exit, reset_default,
         sigrtmin,
     };
     #[cfg(target_os = "macos")]
-    use super::{SIGINFO, __error, errno, errno_ptr, ffi, raise, set_errno, sighandler_t, signal};
+    use super::{SIGINFO, __error, errno, errno_ptr, ffi, raise, set_errno, signal};
     use crate::test_support::ok;
 
-    /// `set` as a `libc::sigset_t`: the same value on macOS; on Linux the kernel's word put in
+    /// `set` as a `host::sigset_t`: the same value on macOS; on Linux the kernel's word put in
     /// glibc's first word, the rest clear (signals 65 to 1024, which no kernel has).
-    fn as_libcs(set: &sigset_t) -> libc::sigset_t {
+    fn as_libcs(set: &sigset_t) -> host::sigset_t {
         #[cfg(target_os = "macos")]
         let theirs = *set;
         #[cfg(target_os = "linux")]
         let theirs = {
-            // SAFETY: an all-zero `sigset_t` is the empty set.
-            let mut theirs: libc::sigset_t = unsafe { core::mem::zeroed() };
-            // SAFETY: glibc's set is 16 `unsigned long`s from offset 0; the first holds signals
-            // 1 to 64, bit `n - 1` for signal `n`, as the kernel's word does.
-            unsafe { core::ptr::from_mut(&mut theirs).cast::<u64>().write(set.0) };
-            theirs
+            let mut words = [0; 16];
+            words[0] = set.0;
+            words
         };
         theirs
     }
@@ -1691,309 +1727,95 @@ mod tests {
         if which == 0 { SIGWINCH } else { SIGINFO }
     }
 
+    // sys/signal.h on macOS and glibc bits/{signum-generic,signum-arch,sigaction,
+    // sigstack}.h and sys/ucontext.h on Linux.
     #[test]
-    fn every_layout_is_libcs() {
-        // Linux: the set and the action are the kernel's, not glibc's (the module doc); the
-        // set is glibc's first word, which `sets_are_libcs` checks bit by bit.
-        #[cfg(target_os = "macos")]
-        {
-            same_shape::<sigset_t, libc::sigset_t>();
-            same_shape::<sigaction, libc::sigaction>();
-            assert_eq!(
-                offset_of!(sigaction, sa_sigaction),
-                offset_of!(libc::sigaction, sa_sigaction),
-                "sigaction.sa_sigaction",
-            );
-            assert_eq!(offset_of!(sigaction, sa_mask), offset_of!(libc::sigaction, sa_mask), "sigaction.sa_mask");
-            assert_eq!(offset_of!(sigaction, sa_flags), offset_of!(libc::sigaction, sa_flags), "sigaction.sa_flags");
-        }
-        #[cfg(target_os = "linux")]
-        {
-            assert_eq!(size_of::<sigset_t>(), size_of::<libc::c_ulong>());
-            assert_eq!(align_of::<sigset_t>(), align_of::<libc::sigset_t>());
-        }
-        same_shape::<stack_t, libc::stack_t>();
-        assert_eq!(offset_of!(stack_t, ss_sp), offset_of!(libc::stack_t, ss_sp), "stack_t.ss_sp");
-        assert_eq!(offset_of!(stack_t, ss_flags), offset_of!(libc::stack_t, ss_flags), "stack_t.ss_flags");
-        assert_eq!(offset_of!(stack_t, ss_size), offset_of!(libc::stack_t, ss_size), "stack_t.ss_size");
-        same_shape::<sigval, libc::sigval>();
-        assert_eq!(offset_of!(sigval, sival_ptr), offset_of!(libc::sigval, sival_ptr), "sigval.sival_ptr");
-        same_shape::<siginfo_t, libc::siginfo_t>();
-        assert_eq!(offset_of!(siginfo_t, si_signo), offset_of!(libc::siginfo_t, si_signo), "siginfo_t.si_signo");
-        assert_eq!(offset_of!(siginfo_t, si_errno), offset_of!(libc::siginfo_t, si_errno), "siginfo_t.si_errno");
-        assert_eq!(offset_of!(siginfo_t, si_code), offset_of!(libc::siginfo_t, si_code), "siginfo_t.si_code");
-        #[cfg(target_os = "linux")]
-        {
-            same_shape::<sigevent, libc::sigevent>();
-            assert_eq!(offset_of!(sigevent, sigev_value), offset_of!(libc::sigevent, sigev_value), "sigevent.sigev_value");
-            assert_eq!(offset_of!(sigevent, sigev_signo), offset_of!(libc::sigevent, sigev_signo), "sigevent.sigev_signo");
-            assert_eq!(offset_of!(sigevent, sigev_notify), offset_of!(libc::sigevent, sigev_notify), "sigevent.sigev_notify");
-            assert_eq!(
-                offset_of!(sigevent, sigev_notify_thread_id),
-                offset_of!(libc::sigevent, sigev_notify_thread_id),
-                "sigevent.sigev_notify_thread_id",
-            );
-        }
-        #[cfg(target_os = "macos")]
-        {
-            same_shape::<siginfo_t, libc::siginfo_t>();
-            assert_eq!(offset_of!(siginfo_t, si_pid), offset_of!(libc::siginfo_t, si_pid), "siginfo_t.si_pid");
-            assert_eq!(offset_of!(siginfo_t, si_uid), offset_of!(libc::siginfo_t, si_uid), "siginfo_t.si_uid");
-            assert_eq!(offset_of!(siginfo_t, si_status), offset_of!(libc::siginfo_t, si_status), "siginfo_t.si_status");
-            assert_eq!(offset_of!(siginfo_t, si_addr), offset_of!(libc::siginfo_t, si_addr), "siginfo_t.si_addr");
-        }
-        #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
-        {
-            same_shape::<mcontext_t, libc::mcontext_t>();
-            assert_eq!(
-                offset_of!(mcontext_t, fault_address),
-                offset_of!(libc::mcontext_t, fault_address),
-                "mcontext_t.fault_address",
-            );
-            assert_eq!(offset_of!(mcontext_t, regs), offset_of!(libc::mcontext_t, regs), "mcontext_t.regs");
-            assert_eq!(offset_of!(mcontext_t, sp), offset_of!(libc::mcontext_t, sp), "mcontext_t.sp");
-            assert_eq!(offset_of!(mcontext_t, pc), offset_of!(libc::mcontext_t, pc), "mcontext_t.pc");
-            assert_eq!(offset_of!(mcontext_t, pstate), offset_of!(libc::mcontext_t, pstate), "mcontext_t.pstate");
-            // The kernel's mask is 8 bytes and its pad the rest of glibc's 128: the same size.
-            same_shape::<ucontext_t, libc::ucontext_t>();
-            assert_eq!(offset_of!(ucontext_t, uc_flags), offset_of!(libc::ucontext_t, uc_flags), "ucontext_t.uc_flags");
-            assert_eq!(offset_of!(ucontext_t, uc_link), offset_of!(libc::ucontext_t, uc_link), "ucontext_t.uc_link");
-            assert_eq!(offset_of!(ucontext_t, uc_stack), offset_of!(libc::ucontext_t, uc_stack), "ucontext_t.uc_stack");
-            assert_eq!(
-                offset_of!(ucontext_t, uc_sigmask),
-                offset_of!(libc::ucontext_t, uc_sigmask),
-                "ucontext_t.uc_sigmask",
-            );
-            assert_eq!(
-                offset_of!(ucontext_t, uc_mcontext),
-                offset_of!(libc::ucontext_t, uc_mcontext),
-                "ucontext_t.uc_mcontext",
-            );
-        }
-        #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
-        {
-            same_shape::<mcontext_t, libc::mcontext_t>();
-            assert_eq!(offset_of!(mcontext_t, gregs), offset_of!(libc::mcontext_t, gregs), "mcontext_t.gregs");
-            assert_eq!(offset_of!(mcontext_t, fpregs), offset_of!(libc::mcontext_t, fpregs), "mcontext_t.fpregs");
-            // The kernel's 304 bytes end at the mask; glibc's goes on (968).
-            assert_eq!(offset_of!(ucontext_t, uc_flags), offset_of!(libc::ucontext_t, uc_flags), "ucontext_t.uc_flags");
-            assert_eq!(offset_of!(ucontext_t, uc_link), offset_of!(libc::ucontext_t, uc_link), "ucontext_t.uc_link");
-            assert_eq!(offset_of!(ucontext_t, uc_stack), offset_of!(libc::ucontext_t, uc_stack), "ucontext_t.uc_stack");
-            assert_eq!(
-                offset_of!(ucontext_t, uc_mcontext),
-                offset_of!(libc::ucontext_t, uc_mcontext),
-                "ucontext_t.uc_mcontext",
-            );
-            assert_eq!(
-                offset_of!(ucontext_t, uc_sigmask),
-                offset_of!(libc::ucontext_t, uc_sigmask),
-                "ucontext_t.uc_sigmask",
-            );
-        }
-        #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
-        {
-            same_shape::<__darwin_arm_exception_state64, libc::__darwin_arm_exception_state64>();
-            assert_eq!(
-                offset_of!(__darwin_arm_exception_state64, __far),
-                offset_of!(libc::__darwin_arm_exception_state64, __far),
-                "__darwin_arm_exception_state64.__far",
-            );
-            assert_eq!(
-                offset_of!(__darwin_arm_exception_state64, __esr),
-                offset_of!(libc::__darwin_arm_exception_state64, __esr),
-                "__darwin_arm_exception_state64.__esr",
-            );
-            assert_eq!(
-                offset_of!(__darwin_arm_exception_state64, __exception),
-                offset_of!(libc::__darwin_arm_exception_state64, __exception),
-                "__darwin_arm_exception_state64.__exception",
-            );
-            same_shape::<__darwin_arm_thread_state64, libc::__darwin_arm_thread_state64>();
-            assert_eq!(
-                offset_of!(__darwin_arm_thread_state64, __x),
-                offset_of!(libc::__darwin_arm_thread_state64, __x),
-                "__darwin_arm_thread_state64.__x",
-            );
-            assert_eq!(
-                offset_of!(__darwin_arm_thread_state64, __fp),
-                offset_of!(libc::__darwin_arm_thread_state64, __fp),
-                "__darwin_arm_thread_state64.__fp",
-            );
-            assert_eq!(
-                offset_of!(__darwin_arm_thread_state64, __lr),
-                offset_of!(libc::__darwin_arm_thread_state64, __lr),
-                "__darwin_arm_thread_state64.__lr",
-            );
-            assert_eq!(
-                offset_of!(__darwin_arm_thread_state64, __sp),
-                offset_of!(libc::__darwin_arm_thread_state64, __sp),
-                "__darwin_arm_thread_state64.__sp",
-            );
-            assert_eq!(
-                offset_of!(__darwin_arm_thread_state64, __pc),
-                offset_of!(libc::__darwin_arm_thread_state64, __pc),
-                "__darwin_arm_thread_state64.__pc",
-            );
-            assert_eq!(
-                offset_of!(__darwin_arm_thread_state64, __cpsr),
-                offset_of!(libc::__darwin_arm_thread_state64, __cpsr),
-                "__darwin_arm_thread_state64.__cpsr",
-            );
-            same_shape::<__darwin_arm_neon_state64, libc::__darwin_arm_neon_state64>();
-            assert_eq!(
-                offset_of!(__darwin_arm_neon_state64, __v),
-                offset_of!(libc::__darwin_arm_neon_state64, __v),
-                "__darwin_arm_neon_state64.__v",
-            );
-            assert_eq!(
-                offset_of!(__darwin_arm_neon_state64, __fpsr),
-                offset_of!(libc::__darwin_arm_neon_state64, __fpsr),
-                "__darwin_arm_neon_state64.__fpsr",
-            );
-            assert_eq!(
-                offset_of!(__darwin_arm_neon_state64, __fpcr),
-                offset_of!(libc::__darwin_arm_neon_state64, __fpcr),
-                "__darwin_arm_neon_state64.__fpcr",
-            );
-            same_shape::<__darwin_mcontext64, libc::__darwin_mcontext64>();
-            assert_eq!(
-                offset_of!(__darwin_mcontext64, __es),
-                offset_of!(libc::__darwin_mcontext64, __es),
-                "__darwin_mcontext64.__es",
-            );
-            assert_eq!(
-                offset_of!(__darwin_mcontext64, __ss),
-                offset_of!(libc::__darwin_mcontext64, __ss),
-                "__darwin_mcontext64.__ss",
-            );
-            assert_eq!(
-                offset_of!(__darwin_mcontext64, __ns),
-                offset_of!(libc::__darwin_mcontext64, __ns),
-                "__darwin_mcontext64.__ns",
-            );
-            same_shape::<ucontext_t, libc::ucontext_t>();
-            assert_eq!(
-                offset_of!(ucontext_t, uc_onstack),
-                offset_of!(libc::ucontext_t, uc_onstack),
-                "ucontext_t.uc_onstack",
-            );
-            assert_eq!(
-                offset_of!(ucontext_t, uc_sigmask),
-                offset_of!(libc::ucontext_t, uc_sigmask),
-                "ucontext_t.uc_sigmask",
-            );
-            assert_eq!(offset_of!(ucontext_t, uc_stack), offset_of!(libc::ucontext_t, uc_stack), "ucontext_t.uc_stack");
-            assert_eq!(offset_of!(ucontext_t, uc_link), offset_of!(libc::ucontext_t, uc_link), "ucontext_t.uc_link");
-            assert_eq!(offset_of!(ucontext_t, uc_mcsize), offset_of!(libc::ucontext_t, uc_mcsize), "ucontext_t.uc_mcsize");
-            assert_eq!(
-                offset_of!(ucontext_t, uc_mcontext),
-                offset_of!(libc::ucontext_t, uc_mcontext),
-                "ucontext_t.uc_mcontext",
-            );
-        }
-    }
-
-    #[test]
-    fn every_constant_is_libcs() {
+    fn constants_match_headers() {
+        let target = |linux: c_int, darwin: c_int| if cfg!(target_os = "linux") { linux } else { darwin };
         let ours: &[(&str, c_int, c_int)] = &[
-            ("SIGHUP", SIGHUP, libc::SIGHUP),
-            ("SIGINT", SIGINT, libc::SIGINT),
-            ("SIGQUIT", SIGQUIT, libc::SIGQUIT),
-            ("SIGILL", SIGILL, libc::SIGILL),
-            ("SIGTRAP", SIGTRAP, libc::SIGTRAP),
-            ("SIGABRT", SIGABRT, libc::SIGABRT),
-            ("SIGBUS", SIGBUS, libc::SIGBUS),
-            ("SIGFPE", SIGFPE, libc::SIGFPE),
-            ("SIGKILL", SIGKILL, libc::SIGKILL),
-            ("SIGUSR1", SIGUSR1, libc::SIGUSR1),
-            ("SIGSEGV", SIGSEGV, libc::SIGSEGV),
-            ("SIGUSR2", SIGUSR2, libc::SIGUSR2),
-            ("SIGPIPE", SIGPIPE, libc::SIGPIPE),
-            ("SIGALRM", SIGALRM, libc::SIGALRM),
-            ("SIGTERM", SIGTERM, libc::SIGTERM),
-            ("SIGCHLD", SIGCHLD, libc::SIGCHLD),
-            ("SIGCONT", SIGCONT, libc::SIGCONT),
-            ("SIGSTOP", SIGSTOP, libc::SIGSTOP),
-            ("SIGXCPU", SIGXCPU, libc::SIGXCPU),
-            ("SIGPROF", SIGPROF, libc::SIGPROF),
-            ("SIGWINCH", SIGWINCH, libc::SIGWINCH),
-            ("SIGSYS", SIGSYS, libc::SIGSYS),
-            ("SIG_BLOCK", SIG_BLOCK, libc::SIG_BLOCK),
-            ("SIG_UNBLOCK", SIG_UNBLOCK, libc::SIG_UNBLOCK),
-            ("SIG_SETMASK", SIG_SETMASK, libc::SIG_SETMASK),
-            ("SA_NOCLDSTOP", SA_NOCLDSTOP, libc::SA_NOCLDSTOP),
-            ("SA_SIGINFO", SA_SIGINFO, libc::SA_SIGINFO),
-            ("SA_ONSTACK", SA_ONSTACK, libc::SA_ONSTACK),
-            ("SA_RESTART", SA_RESTART, libc::SA_RESTART),
-            ("SA_NODEFER", SA_NODEFER, libc::SA_NODEFER),
-            ("SA_RESETHAND", SA_RESETHAND, libc::SA_RESETHAND),
-            ("SS_DISABLE", SS_DISABLE, libc::SS_DISABLE),
+            ("SIGHUP", SIGHUP, 1),
+            ("SIGINT", SIGINT, 2),
+            ("SIGQUIT", SIGQUIT, 3),
+            ("SIGILL", SIGILL, 4),
+            ("SIGTRAP", SIGTRAP, 5),
+            ("SIGABRT", SIGABRT, 6),
+            ("SIGBUS", SIGBUS, target(7, 10)),
+            ("SIGFPE", SIGFPE, 8),
+            ("SIGKILL", SIGKILL, 9),
+            ("SIGUSR1", SIGUSR1, target(10, 30)),
+            ("SIGSEGV", SIGSEGV, 11),
+            ("SIGUSR2", SIGUSR2, target(12, 31)),
+            ("SIGPIPE", SIGPIPE, 13),
+            ("SIGALRM", SIGALRM, 14),
+            ("SIGTERM", SIGTERM, 15),
+            ("SIGCHLD", SIGCHLD, target(17, 20)),
+            ("SIGCONT", SIGCONT, target(18, 19)),
+            ("SIGSTOP", SIGSTOP, target(19, 17)),
+            ("SIGXCPU", SIGXCPU, 24),
+            ("SIGPROF", SIGPROF, 27),
+            ("SIGWINCH", SIGWINCH, 28),
+            ("SIGSYS", SIGSYS, target(31, 12)),
+            ("SIG_BLOCK", SIG_BLOCK, target(0, 1)),
+            ("SIG_UNBLOCK", SIG_UNBLOCK, target(1, 2)),
+            ("SIG_SETMASK", SIG_SETMASK, target(2, 3)),
+            ("SA_NOCLDSTOP", SA_NOCLDSTOP, target(1, 8)),
+            ("SA_SIGINFO", SA_SIGINFO, target(4, 64)),
+            ("SA_ONSTACK", SA_ONSTACK, target(0x0800_0000, 1)),
+            ("SA_RESTART", SA_RESTART, target(0x1000_0000, 2)),
+            ("SA_NODEFER", SA_NODEFER, target(0x4000_0000, 16)),
+            ("SA_RESETHAND", SA_RESETHAND, target(i32::MIN, 4)),
+            ("SS_DISABLE", SS_DISABLE, target(2, 4)),
             #[cfg(target_os = "macos")]
-            ("SIGINFO", SIGINFO, libc::SIGINFO),
+            ("SIGINFO", SIGINFO, 29),
             #[cfg(target_os = "linux")]
-            ("SIGEV_THREAD_ID", SIGEV_THREAD_ID, libc::SIGEV_THREAD_ID),
+            ("SIGEV_THREAD_ID", SIGEV_THREAD_ID, 4),
             #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
-            ("REG_RBP", REG_RBP, libc::REG_RBP),
+            ("REG_RBP", REG_RBP, 10),
             #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
-            ("REG_RAX", REG_RAX, libc::REG_RAX),
+            ("REG_RAX", REG_RAX, 13),
             #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
-            ("REG_RIP", REG_RIP, libc::REG_RIP),
+            ("REG_RIP", REG_RIP, 16),
             #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
-            ("REG_EFL", REG_EFL, libc::REG_EFL),
+            ("REG_EFL", REG_EFL, 17),
         ];
         #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
         assert_eq!(
             GREGS_BY_ENCODING,
-            [
-                libc::REG_RAX,
-                libc::REG_RCX,
-                libc::REG_RDX,
-                libc::REG_RBX,
-                libc::REG_RSP,
-                libc::REG_RBP,
-                libc::REG_RSI,
-                libc::REG_RDI,
-                libc::REG_R8,
-                libc::REG_R9,
-                libc::REG_R10,
-                libc::REG_R11,
-                libc::REG_R12,
-                libc::REG_R13,
-                libc::REG_R14,
-                libc::REG_R15,
-            ],
+            [13, 14, 12, 11, 15, 10, 9, 8, 0, 1, 2, 3, 4, 5, 6, 7],
             "gregs indices in the encoding order"
         );
         for (name, ours, theirs) in ours {
             assert_eq!(ours, theirs, "{name}");
         }
-        assert_eq!(SIG_DFL, libc::SIG_DFL);
-        assert_eq!(SIG_IGN, libc::SIG_IGN);
-        assert_eq!(SIG_ERR, libc::SIG_ERR);
-        assert_eq!(SIGSTKSZ, libc::SIGSTKSZ);
+        assert_eq!(SIG_DFL, 0);
+        assert_eq!(SIG_IGN, 1);
+        assert_eq!(SIG_ERR, usize::MAX);
+        #[cfg(target_os = "macos")]
+        assert_eq!(SIGSTKSZ, 131072);
+        #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+        assert_eq!(SIGSTKSZ, 16384);
+        #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+        assert_eq!(SIGSTKSZ, 8192);
         #[cfg(target_os = "linux")]
-        assert_eq!(sigrtmin(), libc::SIGRTMIN());
+        // SAFETY: glibc's SIGRTMIN macro queries the first available real-time signal.
+        assert_eq!(sigrtmin(), unsafe { host::__libc_current_sigrtmin() });
     }
 
-    /// Each declaration has the C prototype `libc` gives it, where both take only scalars
-    /// (macOS).
+    /// Scalar prototypes in signal.h and unistd.h.
     #[cfg(target_os = "macos")]
     #[test]
-    fn every_scalar_signature_is_libcs() {
+    fn scalar_signatures_match_headers() {
         let _: unsafe extern "C" fn(c_int) -> c_int = raise;
-        let _: unsafe extern "C" fn(c_int) -> c_int = libc::raise;
-        let _: unsafe extern "C" fn(c_int, sighandler_t) -> sighandler_t = signal;
-        let _: unsafe extern "C" fn(c_int, libc::sighandler_t) -> libc::sighandler_t = libc::signal;
+        let _: unsafe extern "C" fn(c_int, usize) -> usize = signal;
         let _: unsafe extern "C" fn(c_int) -> ! = ffi::_exit;
-        let _: unsafe extern "C" fn(c_int) -> ! = libc::_exit;
     }
 
-    /// Each Linux declaration-only extern has the C prototype `libc` gives it.
+    /// Scalar prototypes in errno.h and stdlib.h.
     #[cfg(target_os = "linux")]
     #[test]
-    fn every_linux_declaration_signature_is_libcs() {
-        let _: [unsafe extern "C" fn() -> *mut c_int; 2] = [__errno_location, libc::__errno_location];
-        let _: [unsafe extern "C" fn(c_int) -> !; 2] = [exit, libc::exit];
+    fn linux_signatures_match_headers() {
+        let _: unsafe extern "C" fn() -> *mut c_int = __errno_location;
+        let _: unsafe extern "C" fn(c_int) -> ! = exit;
     }
 
     /// `errno`, `set_errno`, `errno_ptr`, and `__error` are the C library's cell, read and
@@ -2002,15 +1824,15 @@ mod tests {
     #[test]
     fn errno_is_the_c_librarys() {
         // SAFETY: the calling thread's cell.
-        let theirs = unsafe { libc::__error() };
+        let theirs = unsafe { crate::macos::ffi::__error() };
         assert_eq!(errno_ptr(), theirs);
         // SAFETY: `__error` returns the calling thread's cell.
         assert_eq!(unsafe { __error() }, theirs);
         set_errno(Errno::Inval);
         // SAFETY: the calling thread's live cell.
-        assert_eq!(unsafe { *theirs }, libc::EINVAL);
+        assert_eq!(unsafe { *theirs }, 22);
         // SAFETY: the thread-local errno cell remains exclusively writable on this thread.
-        unsafe { *theirs = libc::ENOENT };
+        unsafe { *theirs = 2 };
         assert_eq!(errno(), Errno::NoEnt);
         set_errno(Errno::from_raw(0));
         assert_eq!(errno().raw(), 0);
@@ -2032,9 +1854,9 @@ mod tests {
         let was = ok(unsafe { set_action(SIGUSR2, &ours) });
         assert_eq!(was.sa_sigaction, before.sa_sigaction);
         // SAFETY: an all-zero `sigaction` is a valid value of the C struct.
-        let mut theirs: libc::sigaction = unsafe { core::mem::zeroed() };
+        let mut theirs: host::sigaction = unsafe { core::mem::zeroed() };
         // SAFETY: a read into a live local.
-        assert_eq!(unsafe { libc::sigaction(SIGUSR2, core::ptr::null(), &mut theirs) }, 0);
+        assert_eq!(unsafe { host::sigaction(SIGUSR2, core::ptr::null(), &mut theirs) }, 0);
         assert_eq!(theirs.sa_sigaction, ours.sa_sigaction);
         assert_eq!(theirs.sa_flags & SA_SIGINFO, SA_SIGINFO);
         // Linux: glibc reads the kernel's action as it is: this file's restorer and its flag.
@@ -2081,13 +1903,13 @@ mod tests {
         let signal = private_signal(1);
         let ours: unsafe extern "C" fn() = crate::linux::signal::restore_rt;
         // SAFETY: an all-zero `sigaction` is a valid value of the C struct.
-        let mut theirs: libc::sigaction = unsafe { core::mem::zeroed() };
+        let mut theirs: host::sigaction = unsafe { core::mem::zeroed() };
         let handler: extern "C" fn(c_int) = glibcs;
         theirs.sa_sigaction = (handler as *const ()).expose_provenance();
         // SAFETY: zero denotes SIG_DFL, an empty mask, clear flags and no restorer.
-        let mut before: libc::sigaction = unsafe { core::mem::zeroed() };
+        let mut before: host::sigaction = unsafe { core::mem::zeroed() };
         // SAFETY: live locals; `glibcs` is async-signal-safe and lives as long as the process.
-        assert_eq!(unsafe { libc::sigaction(signal, &theirs, &mut before) }, 0);
+        assert_eq!(unsafe { host::sigaction(signal, &theirs, &mut before) }, 0);
         let read = ok(get_action(signal));
         assert_eq!(read.sa_sigaction, theirs.sa_sigaction);
         // On x86_64 glibc always installs its own `__restore_rt` trampoline (`SA_RESTORER`);
@@ -2109,7 +1931,7 @@ mod tests {
         ok(raise_signal(signal));
         assert_eq!(RAN.load(Ordering::SeqCst), signal);
         // SAFETY: the action before the test, put back by glibc.
-        assert_eq!(unsafe { libc::sigaction(signal, &before, core::ptr::null_mut()) }, 0);
+        assert_eq!(unsafe { host::sigaction(signal, &before, core::ptr::null_mut()) }, 0);
     }
 
     /// The restorer is the C libraries' own instructions, byte for byte, which the unwinder
@@ -2139,9 +1961,9 @@ mod tests {
         for signal in [32, 33] {
             assert_eq!(reset_default(signal).err(), Some(Errno::Inval), "{signal}");
             // SAFETY: an all-zero `sigaction` is a valid value of the C struct.
-            let theirs: libc::sigaction = unsafe { core::mem::zeroed() };
+            let theirs: host::sigaction = unsafe { core::mem::zeroed() };
             // SAFETY: a live local, read and not kept; glibc refuses before any change.
-            let glibcs = unsafe { libc::sigaction(signal, &theirs, core::ptr::null_mut()) };
+            let glibcs = unsafe { host::sigaction(signal, &theirs, core::ptr::null_mut()) };
             assert_eq!(glibcs, -1, "glibc refuses {signal} too");
         }
     }
@@ -2154,29 +1976,29 @@ mod tests {
         ok(add_to_set(&mut set, SIGUSR1));
         let theirs = as_libcs(&set);
         // SAFETY: a live set.
-        assert_eq!(unsafe { libc::sigismember(&theirs, libc::SIGUSR1) }, 1);
+        assert_eq!(unsafe { host::sigismember(&theirs, SIGUSR1) }, 1);
         // SAFETY: initialized local set and a valid signal number.
-        assert_eq!(unsafe { libc::sigismember(&theirs, libc::SIGUSR2) }, 0);
+        assert_eq!(unsafe { host::sigismember(&theirs, SIGUSR2) }, 0);
         for signal in (SIGNALS.start() - 1)..=(SIGNALS.end() + 1) {
             let mut ours = SIGSET_EMPTY;
             let mut theirs = as_libcs(&SIGSET_EMPTY);
             // SAFETY: a live set.
-            let glibcs = unsafe { libc::sigaddset(&mut theirs, signal) };
+            let glibcs = unsafe { host::sigaddset(&mut theirs, signal) };
             assert_eq!(add_to_set(&mut ours, signal).is_ok(), glibcs == 0, "sigaddset({signal})");
             let ours = as_libcs(&ours);
             for member in SIGNALS {
                 // SAFETY: live sets.
-                let (in_ours, in_theirs) = unsafe { (libc::sigismember(&ours, member), libc::sigismember(&theirs, member)) };
+                let (in_ours, in_theirs) = unsafe { (host::sigismember(&ours, member), host::sigismember(&theirs, member)) };
                 assert_eq!(in_ours, in_theirs, "signal {member} in the set made by adding {signal}");
             }
         }
         let full = as_libcs(&full_set());
         let mut filled = as_libcs(&SIGSET_EMPTY);
         // SAFETY: a live set.
-        assert_eq!(unsafe { libc::sigfillset(&mut filled) }, 0);
+        assert_eq!(unsafe { host::sigfillset(&mut filled) }, 0);
         for signal in SIGNALS {
             // SAFETY: live sets.
-            let (ours, theirs) = unsafe { (libc::sigismember(&full, signal), libc::sigismember(&filled, signal)) };
+            let (ours, theirs) = unsafe { (host::sigismember(&full, signal), host::sigismember(&filled, signal)) };
             assert_eq!(ours, theirs, "signal {signal} in the full set");
         }
     }
@@ -2192,12 +2014,12 @@ mod tests {
         let before = ok(set_mask(SIG_BLOCK, &set));
         let mut now = as_libcs(&SIGSET_EMPTY);
         // SAFETY: a read of the calling thread's mask into a live local.
-        assert_eq!(unsafe { libc::pthread_sigmask(libc::SIG_SETMASK, core::ptr::null(), &mut now) }, 0);
+        assert_eq!(unsafe { host::pthread_sigmask(SIG_SETMASK, core::ptr::null(), &mut now) }, 0);
         // SAFETY: a live set.
-        assert_eq!(unsafe { libc::sigismember(&now, signal) }, 1);
+        assert_eq!(unsafe { host::sigismember(&now, signal) }, 1);
         #[cfg(target_os = "linux")]
         // SAFETY: pthread_sigmask succeeded and 33 is in the kernel's set.
-        assert_eq!(unsafe { libc::sigismember(&now, 33) }, 0, "SIGSETXID taken out");
+        assert_eq!(unsafe { host::sigismember(&now, 33) }, 0, "SIGSETXID taken out");
         assert_eq!(set_mask(SIG_SETMASK, &before).map(|_| ()), Ok(()));
         assert_eq!(set_mask(99, &before).err(), Some(Errno::Inval));
     }
@@ -2210,12 +2032,12 @@ mod tests {
         let mut memory = std::vec![0u8; SIGSTKSZ * 2];
         let stack = stack_t { ss_sp: memory.as_mut_ptr().cast(), ss_flags: 0, ss_size: memory.len() };
         // SAFETY: a null base and zero size and flags are valid stack_t field values.
-        let mut theirs: libc::stack_t = unsafe { core::mem::zeroed() };
+        let mut theirs: stack_t = unsafe { core::mem::zeroed() };
         // SAFETY: memory is private to this thread and left untouched until restoration.
         // No assertion can unwind while it is installed.
         ok(unsafe { set_alt_stack(&stack) });
         // SAFETY: null input queries only, and theirs is exclusively writable for the call.
-        let status = unsafe { libc::sigaltstack(core::ptr::null(), &mut theirs) };
+        let status = unsafe { host::sigaltstack(core::ptr::null(), &mut theirs) };
         let read = alt_stack();
         // SAFETY: the original stack remains live and reserved for this thread.
         if let Err(error) = unsafe { set_alt_stack(&before) } {

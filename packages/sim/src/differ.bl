@@ -542,3 +542,52 @@ fn a_single_case_replay_cannot_certify_stale_approvals() {
         assert_eq!(run.summary.stale().count(), 0);
     }
 }
+
+/// Compare a retained computation with a fresh answer after every edit and
+/// on an immediate repeat. Construct the cache inside the case passed to
+/// `check` so every shrink attempt starts empty. The input is the complete
+/// state. A delta consumer can capture its previous state in `kept`.
+///
+/// The caller draws the initial input and supplies one domain edit. Repeats
+/// and undo are part of the tape, including an undo of an undo.
+pub fn cache_edits<I: Clone, O: PartialEq>(
+    tape: &Tape,
+    mut input: I,
+    mut edit: impl FnMut(&Tape, &mut I),
+    mut kept: impl FnMut(&I) -> O,
+    mut fresh: impl FnMut(&I) -> O,
+) -> Result<(), Broke> {
+    let mut previous = input.clone();
+    let steps = tape.int_in(1..=32usize, "cache edits");
+    for step in 0..=steps {
+        if step != 0 {
+            if step > 1 && tape.coin("undo") {
+                core::mem::swap(&mut input, &mut previous);
+            } else {
+                previous = input.clone();
+                edit(tape, &mut input);
+            }
+        }
+        let want = fresh(&input);
+        if kept(&input) != want {
+            return Err(crate::broke!(oracle: "stale answer after edit ", step));
+        }
+        if kept(&input) != want {
+            return Err(crate::broke!(oracle: "stale answer on repeat after edit ", step));
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn stale_after_an_edit() {
+    let mut first = None;
+    let result = cache_edits(
+        &Tape::calm(),
+        false,
+        |_, x| *x = !*x,
+        |x| *first.get_or_insert(*x),
+        |x| *x,
+    );
+    assert_eq!(result, Err(Broke::oracle("stale answer after edit 1")));
+}
