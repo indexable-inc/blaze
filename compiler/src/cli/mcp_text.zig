@@ -26,7 +26,7 @@ pub const examples =
     \\fn double(x: i32) -> Option<i32> { x.checked_mul(2) }
     \\double(21)
     \\walk("src").where(.name.ends_with(".rs")).sort(-.size).take(5).run()?
-    \\std::fs::read_to_string("Cargo.toml").lines().filter(|l| l.contains("version")).count()
+    \\std::fs::read_to_string("project.bl").lines().filter(|l| l.contains("name")).count()
 ;
 
 /// The description, and how this server was started.

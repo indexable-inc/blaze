@@ -40,6 +40,10 @@ pub const Package = struct {
     /// SHA-256 of the registry's archive that `dir` was unpacked from. Null for a package from anywhere else.
     checksum: ?[32]u8 = null,
     env: []const Env = &.{},
+    /// The names of what its build script wants to read of the workspace, as the package wrote them. They give nothing.
+    wanted_reads: []const S = &.{},
+    /// Absolute paths of what its build script reads. Only `build_reads.zig` writes them.
+    build_reads: []const S = &.{},
 };
 /// By `name-version`: features that each graph turns on where it has that package. So many graphs can share one build.
 pub const Together = std.StringHashMapUnmanaged([]const S);
