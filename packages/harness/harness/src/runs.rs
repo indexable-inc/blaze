@@ -61,11 +61,29 @@ struct RunInput {
 impl RunInput {
     // Either the background sender or a racing first request drains this prefix.
     // Both hold the same lock so later writes and EOF cannot overtake it.
-    fn send_initial(&mut self) -> std::io::Result<()> {
+    fn send_initial(&mut self, pid: &Mutex<Option<u32>>) -> std::io::Result<()> {
         if let Some(text) = self.initial.take() {
-            std::io::Write::write_all(&mut self.pipe, text.as_bytes())?;
+            self.send(text.as_bytes(), pid)?;
         }
         Ok(())
+    }
+
+    // A descendant may inherit the read end and never consume the buffer.
+    fn send(&mut self, mut bytes: &[u8], pid: &Mutex<Option<u32>>) -> std::io::Result<()> {
+        use std::io::{Error, ErrorKind, Write};
+        while !bytes.is_empty() {
+            if pid.lock().is_none() {
+                return Err(Error::new(ErrorKind::BrokenPipe, "run exited while writing stdin"));
+            }
+            match self.pipe.write(bytes) {
+                Ok(0) => return Err(ErrorKind::WriteZero.into()),
+                Ok(n) => bytes = bytes.get(n..).ok_or_else(|| Error::other("stdin write exceeded buffer"))?,
+                Err(e) if e.kind() == ErrorKind::Interrupted => continue,
+                Err(e) if e.kind() == ErrorKind::WouldBlock => wait_pipe(&self.pipe, blaze_sys::posix::io::PollEvents::OUT)?,
+                Err(e) => return Err(e),
+            }
+        }
+        self.pipe.flush()
     }
 }
 
@@ -385,16 +403,14 @@ fn write_stdin(id: &str, data: Option<&str>, close: bool, a: H) -> Result<Value>
     let l = store().live.lock().get(id).cloned().ok_or_else(|| Error::msg(format!("run {id} is not running")))?;
     let mut w = l.stdin.lock();
     if let Some(input) = w.as_mut() {
-        if let Err(e) = input.send_initial() {
+        if let Err(e) = input.send_initial(&l.pid) {
             *w = None;
             return Err(Error::msg(format!("write initial stdin of {id}: {e}")));
         }
     }
     if let Some(data) = data.filter(|s| !s.is_empty()) {
         let input = w.as_mut().ok_or_else(|| Error::msg(format!("run {id} has no open stdin (spawn it with live stdin; closed already?)")))?;
-        let pipe = &mut input.pipe;
-        pipe.write_all(data.as_bytes()).with_context(|| format!("write stdin of {id}"))?;
-        pipe.flush()?;
+        input.send(data.as_bytes(), &l.pid).with_context(|| format!("write stdin of {id}"))?;
         let mut f = std::fs::OpenOptions::new().create(true).append(true).open(d.join("stdin"))?;
         f.write_all(data.as_bytes())?;
     }
@@ -423,12 +439,18 @@ pub fn signal(id: &str, sig: i32, a: H) -> Result<Value> {
     Ok(value!(in a; { "ok": true, "running": running }))
 }
 
-fn capture_pipe() -> std::io::Result<(std::io::PipeReader, std::io::PipeWriter)> {
-    use std::os::fd::AsRawFd;
-    let (reader, writer) = std::io::pipe()?;
-    blaze_sys::posix::io::set_nonblocking(blaze_sys::Fd::new(reader.as_raw_fd()), true)
-        .map_err(|e| std::io::Error::from_raw_os_error(i32::from(e.raw())))?;
-    Ok((reader, writer))
+fn nonblocking(pipe: &impl std::os::fd::AsRawFd) -> std::io::Result<()> {
+    blaze_sys::posix::io::set_nonblocking(blaze_sys::Fd::new(pipe.as_raw_fd()), true)
+        .map_err(|e| std::io::Error::from_raw_os_error(i32::from(e.raw())))
+}
+
+fn wait_pipe(pipe: &impl std::os::fd::AsRawFd, event: blaze_sys::posix::io::PollEvents) -> std::io::Result<()> {
+    use blaze_sys::posix::io::{PollFd, poll};
+    let mut events = [PollFd::new(blaze_sys::Fd::new(pipe.as_raw_fd()), event)];
+    match poll(&mut events, Some(blaze_sys::Timespec { sec: 0, nsec: 50_000_000 })) {
+        Ok(_) | Err(blaze_sys::Errno::Intr) => Ok(()),
+        Err(e) => Err(std::io::Error::from_raw_os_error(i32::from(e.raw()))),
+    }
 }
 
 // The run owns the last strong reference. Check it even on a continuously
@@ -436,22 +458,14 @@ fn capture_pipe() -> std::io::Result<(std::io::PipeReader, std::io::PipeWriter)>
 fn drain_stderr(
     mut pipe: std::io::PipeReader, mut file: impl std::io::Write, active: std::sync::Weak<()>,
 ) -> std::io::Result<()> {
-    use blaze_sys::posix::io::{PollEvents, PollFd, poll};
     use std::io::{Error, ErrorKind, Read};
-    use std::os::fd::AsRawFd;
-    let mut events = [PollFd::new(blaze_sys::Fd::new(pipe.as_raw_fd()), PollEvents::IN)];
     let mut buf = [0; 64 * 1024];
     while active.strong_count() != 0 {
         match pipe.read(&mut buf) {
             Ok(0) => break,
             Ok(n) => file.write_all(buf.get(..n).ok_or_else(|| Error::other("stderr read exceeded buffer"))?)?,
             Err(e) if e.kind() == ErrorKind::Interrupted => continue,
-            Err(e) if e.kind() == ErrorKind::WouldBlock => {
-                match poll(&mut events, Some(blaze_sys::Timespec { sec: 0, nsec: 50_000_000 })) {
-                    Ok(_) | Err(blaze_sys::Errno::Intr) => continue,
-                    Err(e) => return Err(Error::from_raw_os_error(i32::from(e.raw()))),
-                }
-            }
+            Err(e) if e.kind() == ErrorKind::WouldBlock => wait_pipe(&pipe, blaze_sys::posix::io::PollEvents::IN)?,
             Err(e) => return Err(e),
         }
     }
@@ -485,6 +499,7 @@ fn start(
         _ if live_stdin => {
             std::fs::write(d.join("stdin"), stdin.as_deref().unwrap_or(""))?;
             let (r, w) = std::io::pipe()?;
+            nonblocking(&w)?;
             stdin_pipe = Some(w);
             std::process::Stdio::from(r)
         }
@@ -499,7 +514,8 @@ fn start(
         .find(|p| Path::new(p).exists())
         .unwrap_or("bash");
     use std::os::unix::process::CommandExt;
-    let (err, writer) = capture_pipe()?;
+    let (err, writer) = std::io::pipe()?;
+    nonblocking(&err)?;
     let mut c = std::process::Command::new(bash);
     c.arg(d.join("script.sh")).current_dir(&cwd).stdin(stdin_file).stdout(std::process::Stdio::null()).stderr(writer);
     if clear_env {
@@ -552,7 +568,7 @@ fn start(
         if let Err(e) = blaze_tasks::task::try_spawn_blocking(move || {
             let mut w = run.stdin.lock();
             if let Some(input) = w.as_mut() {
-                if let Err(e) = input.send_initial() {
+                if let Err(e) = input.send_initial(&run.pid) {
                     eprintln!("write initial stdin of {key}: {e}");
                     *w = None;
                 }
@@ -1184,7 +1200,8 @@ mod tests {
     #[test]
     fn capture_drains_to_eof_and_stops_with_inherited_writer() -> std::io::Result<()> {
         use std::io::Write;
-        let (reader, mut writer) = capture_pipe()?;
+        let (reader, mut writer) = std::io::pipe()?;
+        nonblocking(&reader)?;
         let active = Arc::new(());
         writer.write_all(b"before exit")?;
         drop(writer);
@@ -1192,7 +1209,8 @@ mod tests {
         drain_stderr(reader, &mut out, Arc::downgrade(&active))?;
         assert_eq!(out, b"before exit");
 
-        let (reader, mut writer) = capture_pipe()?;
+        let (reader, mut writer) = std::io::pipe()?;
+        nonblocking(&reader)?;
         writer.write_all(b"after cutoff")?;
         let stopped = Arc::downgrade(&active);
         drop(active);
@@ -1204,6 +1222,16 @@ mod tests {
 
     fn sp(s: &str) -> Option<Vec<(String, Vec<String>)>> {
         split(s).map(|v| v.into_iter().map(|(o, st)| (o.text().to_string(), st)).collect())
+    }
+
+    #[test]
+    fn stdin_stops_when_leader_exits_even_if_reader_survives() -> std::io::Result<()> {
+        let (_reader, pipe) = std::io::pipe()?;
+        nonblocking(&pipe)?;
+        let mut input = RunInput { pipe, initial: Some("prefix".into()) };
+        let error = input.send_initial(&Mutex::new(None)).unwrap_err();
+        assert_eq!(error.kind(), std::io::ErrorKind::BrokenPipe);
+        Ok(())
     }
 
     #[test]
