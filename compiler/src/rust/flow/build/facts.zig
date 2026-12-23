@@ -194,14 +194,7 @@ pub const Facts = struct {
         };
     }
 
-    /// The type of a field of a value with these arguments, as concrete as the bounds make it.
-    fn held(solver: anytype, field: ids.Def, args: anytype) !ty.Ty {
-        const ts = solver.ts;
-        const written = try types.fold.erase(ts, try types.fold.subst(ts, try solver.q.typeOf(field), args));
-        if (!ts.flags(written).has_alias) return written;
-        var concrete = written;
-        return if ((try solver.normalize(&concrete)).status == .yes) types.fold.erase(ts, concrete) else written;
-    }
+    const held = @import("../../types/ending.zig").held;
     /// The types of the fields of a struct.
     fn fields(solver: anytype, v: ty.Ty, info: anytype) !ty.List {
         const list = info.variants[0].fields;

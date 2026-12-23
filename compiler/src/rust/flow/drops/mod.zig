@@ -929,13 +929,16 @@ fn Pass(comptime Q: type) type {
         fn field(s: *S, id: u32, step: g.Projection, t: ty.Ty, key: Key, exit: Exit, earlier: bool) !Exit {
             if (s.ids.get(key)) |child| return s.end(child, null, exit, earlier);
             if (!s.droppable(t)) return exit;
-            const base = s.nodes.items[id].place;
+            return s.leaf(try s.project(s.nodes.items[id].place, step), null, false, exit, earlier);
+        }
+
+        fn project(s: *S, base: g.Place, step: g.Projection) !g.Place {
             const start = s.projections.items.len;
             try s.projections.ensureUnusedCapacity(s.a, base.path.len + 1);
             s.projections.appendSliceAssumeCapacity(s.projections.items[base.path.start..][0..base.path.len]);
             s.projections.appendAssumeCapacity(step);
             const at = std.math.cast(u32, start) orelse return error.TooManyDropProjections;
-            return s.leaf(.{ .local = base.local, .path = .{ .start = at, .len = base.path.len + 1 } }, null, false, exit, earlier);
+            return .{ .local = base.local, .path = .{ .start = at, .len = base.path.len + 1 } };
         }
 
         pub fn fields(s: *S, t: ty.Ty, variant: u32) anyerror![]const ty.Arg {

@@ -1,5 +1,15 @@
 //! The same associated error for signature inference and for the generated call.
 const ty = @import("ty.zig");
+const fold = @import("fold.zig");
+
+/// The type of a field of a value with these arguments, as concrete as the bounds make it.
+pub fn held(solver: anytype, field: @import("../ids.zig").Def, args: anytype) !ty.Ty {
+    const ts = solver.ts;
+    const written = try fold.erase(ts, try fold.subst(ts, try solver.q.typeOf(field), args));
+    if (!ts.flags(written).has_alias) return written;
+    var concrete = written;
+    return if ((try solver.normalize(&concrete)).status == .yes) fold.erase(ts, concrete) else written;
+}
 
 pub fn lookup(solver: anytype, t: ty.Ty) !?ty.Ty {
     const ts = solver.ts;
