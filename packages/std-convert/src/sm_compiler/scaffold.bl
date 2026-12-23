@@ -135,7 +135,7 @@ pub fn compile_struct_sm(cand: &StructSmCandidate) -> String {
         }
         format_into(&mut out, format_args!("    pub {core_field}: {name}Core{core},\n"));
         for (index, (fname, fty)) in cand.io_fields.iter().enumerate() {
-            format_into(&mut out, format_args!("    // Migrate `{}` to its `runtime` handle (`blaze_entry::net::Conn`, `blaze_entry::clock::Instant`, `blaze_entry::fs::File`).\n", comment_text(fty)));
+            format_into(&mut out, format_args!("    // Migrate `{}` to its `runtime` handle (`blaze_entry::net::Conn`, `blaze_clock::Instant`, `blaze_file_system::File`).\n", comment_text(fty)));
             format_into(&mut out, format_args!("    pub {fname}: H{index},\n"));
         }
         out.push_str("}\n");

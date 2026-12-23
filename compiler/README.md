@@ -103,6 +103,8 @@ What the main commands do (`blaze --help` lists all):
   writes each program to `DIR/target/blaze/NAME`. `codegen/executable.zig` lists the targets: macOS on
   Apple silicon, and Linux with glibc on arm64 and x86-64. Any of them can be built on any machine. When
   `main` reaches functions that cannot be compiled yet, it lists them by cause and exits 2.
+- `blaze release --stage DIR [TARGET ...]` builds into a new local store directory without publishing.
+  See [release snapshots](/packages/release/README.md) for the tree layout, tag workflow and trust limits.
 - `blaze run` builds one program and runs it confined (`project/confined.zig`). The program can read and
   write its package (a single file has none, so only itself) and a temporary folder of its own, uses the
   network, and starts nothing else.

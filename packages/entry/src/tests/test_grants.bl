@@ -15,15 +15,15 @@ use core::{cell::Cell, time::Duration};
 
 use super::path;
 use blaze_runtime::Cx;
+use blaze_args::Args;
+use blaze_clock::Clock;
+use blaze_env::{Env, VarName};
 use crate::{
-    args::Args,
-    clock::Clock,
-    env::{Env, VarName},
-    fs::{Dir, FsError, FsKind, ReadOnly},
     grant::{Given, Kind, LaunchAlloc, Manifest, Param, Refused},
-    out::Out,
     test::{ALL_FAULTS, Fault, Given as SeedsGiven, Planned, Setup, Test, bit, report, simulated},
 };
+use blaze_file_system::{Dir, FsError, FsKind, ReadOnly};
+use blaze_output::out::Out;
 
 /// The test entry's heap, as a test hands it (D102).
 fn alloc() -> LaunchAlloc {
@@ -135,7 +135,7 @@ fn a_test_of_cx_alone_runs_once() {
     assert_eq!((runs.get(), passed.seeds), (1, 1));
 
     runs.set(0);
-    let clocked = |given: &mut Given<'_>| -> Result<Result<(), crate::clock::SleepError>, Refused> {
+    let clocked = |given: &mut Given<'_>| -> Result<Result<(), blaze_clock::SleepError>, Refused> {
         let filled = given.checking().check::<Clock>("clock").filled()?;
         runs.set(runs.get() + 1);
         let cx = filled.cx();
@@ -156,7 +156,7 @@ fn a_test_of_cx_alone_runs_once() {
 #[test]
 fn the_failure_report_is_one_block_with_one_replay_line() {
     let body = |given: &mut Given<'_>| -> Result<(), Refused> {
-        let filled = given.checking().check::<Out>("out").check::<Dir<crate::fs::ReadWrite>>("data").filled()?;
+        let filled = given.checking().check::<Out>("out").check::<Dir<blaze_file_system::ReadWrite>>("data").filled()?;
         let cx = filled.cx();
         let (((), out), _data) = filled.hand_out();
         out.line(cx, "hello from the test").expect("standard output");

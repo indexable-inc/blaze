@@ -6,7 +6,7 @@
 //! cannot reach another device: a call naming one is refused with `NotAllowed`.
 //!
 //! Each kind is its root capability's name in [`blaze_runtime::io::Offers`]: playing is `audio` (the
-//! flag that means playing; [`crate::audio::Audio`], which can also ask for input, is `audio`
+//! flag that means playing; [`blaze_audio::Audio`], which can also ask for input, is `audio`
 //! too, and takes only the whole grant), recording is `audio_in`, a host's own entry because a
 //! microphone is as sensitive as the file system.
 //!
@@ -37,8 +37,8 @@
 
 use super::{Grant, Granting, Kind, Want};
 use blaze_name::DeviceName;
+use blaze_audio::{AudioIn, AudioOut};
 use crate::{
-    audio::{AudioIn, AudioOut},
     device::{Bluetooth, Camera, Serial, Usb},
     spec::Scope,
 };
@@ -49,7 +49,7 @@ pub const ONE_DEVICE: [&str; 6] = ["audio", "audio_in", "camera", "bluetooth", "
 
 /// The whole capabilities a world has or lacks by its machine, not by a host's offer, so they
 /// are not [`blaze_runtime::io::Offers`] flags (whose accessor is `Some` exactly when the flag is set):
-/// a `Gpu` is had on a native macOS world and nowhere else yet ([`crate::gpu::of`]); a
+/// a `Gpu` is had on a native macOS world and nowhere else yet ([`blaze_graphics::of`]); a
 /// `Hermetic` ([`crate::procs::hermetic::Hermetic`], D177) wherever the host's spawner is, made
 /// from it and the clock, and narrower than either: it starts only confined children.
 pub const BY_MACHINE: [&str; 2] = ["gpu", "hermetic"];
@@ -106,7 +106,7 @@ impl Grant for AudioOut {
     const KIND: Kind = Kind::Whole("audio");
 
     fn grant(from: &Granting<'_>) -> Result<Self, Want> {
-        grant_one(from, |io| crate::audio::Audio::need(io).map(|audio| audio.out()), Self::only)
+        grant_one(from, |io| blaze_audio::Audio::need(io).map(|audio| audio.out()), Self::only)
     }
 }
 
@@ -114,7 +114,7 @@ impl Grant for AudioIn {
     const KIND: Kind = Kind::Whole("audio_in");
 
     fn grant(from: &Granting<'_>) -> Result<Self, Want> {
-        grant_one(from, |io| crate::audio::Audio::need(io).and_then(|audio| audio.need_input()), Self::only)
+        grant_one(from, |io| blaze_audio::Audio::need(io).and_then(|audio| audio.need_input()), Self::only)
     }
 }
 

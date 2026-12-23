@@ -25,7 +25,7 @@ use blaze_runtime::{
     sync::{SendError, chan},
     task::{Class, LAYOUT, Layout, NoParallelism, Scope},
 };
-use crate::clock::Clock;
+use blaze_clock::Clock;
 
 #[derive(Debug)]
 struct Plan {
@@ -48,7 +48,7 @@ fn plan(tape: &Tape) -> Plan {
 fn run(plan: &Plan) -> Result<(), Broke> {
     let io = world(plan.seed, Plant::None);
     let cx = root(&io);
-    let clock = crate::clock::Clock::need(&io)?;
+    let clock = blaze_clock::Clock::need(&io)?;
     let capacity = NonZeroUsize::new(plan.capacity).expect("a plan's capacity is at least one");
     let jobs = chan::bounded::<u32, _>("test.jobs", capacity, Global);
     let scope = cx.scope();
