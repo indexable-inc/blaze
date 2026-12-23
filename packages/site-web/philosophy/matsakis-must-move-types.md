@@ -17,10 +17,10 @@ cannot take arguments, cannot wait, and can be skipped. A value that has to be m
 function returns fixes this. The hard parts are `?`, panics, and generic code that assumes
 everything can be dropped.
 
-Blaze has this as [`#[blaze::linear]`](../../../compiler/src/rust/flow/linear.zig), and bstd uses it for tasks, reads
+Blaze has this as [`#[blaze::linear]`](/compiler/src/rust/flow/linear.zig), and bstd uses it for tasks, reads
 in flight and files with unsynced writes
-([std](../../bstd/std.md#values-that-must-be-finished)).
+([std](/packages/bstd/std.md#values-that-must-be-finished)).
 
 The author worries about growing Rust's type system and proposes opting out of `Drop` in every
-generic bound. Blaze also has to decide how [closures and futures](../../../compiler/src/rust/flow/linear.md)
+generic bound. Blaze also has to decide how [closures and futures](/compiler/src/rust/flow/linear.md)
 take responsibility for the values they capture.

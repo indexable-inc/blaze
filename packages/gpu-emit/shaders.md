@@ -5,7 +5,7 @@
 Replace syntax lowering in `packages/gpu-macros/src/ir.rs` with a device build
 from checked bodies. Reuse `packages/gpu-emit/src/lib.rs` for target emission.
 Start with a device artifact dependency, then collect generic entries with the
-[host program](../gpu/DESIGN.md). Include target, emitter version and options in the key.
+[host program](/packages/gpu/DESIGN.md). Include target, emitter version and options in the key.
 A build script that invokes another compiler hides those inputs.
 
 ## Lowering

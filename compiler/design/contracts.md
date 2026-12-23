@@ -2,7 +2,7 @@
 
 ## Today
 
-[Contract attributes](../src/rust/names/builtin/attributes.zig)
+[Contract attributes](/compiler/src/rust/names/builtin/attributes.zig)
 need runtime checks, generated tests and a proof path. Keep Rust semantics
 for nightly attributes. Offer a conversion to native clauses only when it
 preserves argument captures, evaluation order and the reference passed to

@@ -17,10 +17,10 @@ machines and networks are simulated and made to fail far more often than real on
 repeats exactly, a rare failure becomes an ordinary one to debug. The authors doubt that they could
 have built the database without it.
 
-Blaze's tests work this way. [One tape of choices](../../sim/sim.md) decides every delivery,
+Blaze's tests work this way. [One tape of choices](/packages/sim/sim.md) decides every delivery,
 fault and power cut, and a failing tape is shortened and replayed.
 
 FoundationDB built its own asynchronous runtime for C++ to make this possible. In Blaze it follows
-from [passing in every power](../../bstd/std.md#capabilities): code that cannot reach a real
+from [passing in every power](/packages/bstd/std.md#capabilities): code that cannot reach a real
 clock runs the same in a simulation. Testing still comes last in the order, after types, contracts
 and models.

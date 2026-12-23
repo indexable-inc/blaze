@@ -4,7 +4,7 @@
 
 See `compiler/src/rust/extensions.md`.
 
-The edition is the language part of [the goal](../../packages/site-web/philosophy/philosophy.md#the-goal). It drops what a program
+The edition is the language part of [the goal](/packages/site-web/philosophy/philosophy.md#the-goal). It drops what a program
 only repeats, and it keeps ownership, effects and ranges as facts that the checker and the optimizer
 can use. The cost is spelling that models have not read: they know Rust, so each change here must save
 more tokens than its wrong guesses cost.

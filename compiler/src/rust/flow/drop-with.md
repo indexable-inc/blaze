@@ -3,7 +3,7 @@
 ## Today
 
 Extend [contextual cleanup](teardown.zig) to the
-[End trait](../../../design/end-of-a-value.md). Derive the cleanup for tuples, structs and enums by
+[End trait](/compiler/design/end-of-a-value.md). Derive the cleanup for tuples, structs and enums by
 reflection. Visit fields in declaration order, and only the active variant's payload.
 Copy a shared context for each field. Reborrow an exclusive context sequentially.
 On failure or unwind, abandon every remaining field exactly once.

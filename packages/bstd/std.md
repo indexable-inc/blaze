@@ -11,7 +11,7 @@ it can wait, copy input or commit a change to disk.
 ## The blaze edition: opting in
 
 The edition supplies the prelude. A Rust caller must be able to use the
-same package implementation through a [migration adapter](../bstd-convert/std-bstd-bridge.md).
+same package implementation through a [migration adapter](/packages/bstd-convert/std-bstd-bridge.md).
 Moving a package must never change what a Rust edition program can observe.
 
 ## Capabilities
