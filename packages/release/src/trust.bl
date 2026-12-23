@@ -14,6 +14,7 @@ pub struct Verified {
 pub enum Error {
     TooLarge,
     Signature,
+    Certificate,
     Statement,
     Workflow,
     Subject,
