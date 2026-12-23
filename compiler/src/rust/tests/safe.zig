@@ -155,6 +155,28 @@ test "rust.ext_safe measured counts use the current length" {
     });
 }
 
+test "rust.ext_safe slots follow the direction of a length requirement" {
+    const failed = "#[lang=\"panic\"] fn failed(_: &'static str) -> ! { loop {} } ";
+    const body = "fn f(xs: [u8], ys: [u8], i: 0..xs.len()) -> u8 / {} { ys[i] }";
+    try each(.blaze2027, &.{
+        .{ failed ++ "#[blaze::requires(xs.len() == ys.len())] " ++ body, null },
+        .{ failed ++ "#[blaze::requires(xs.len() <= ys.len())] " ++ body, null },
+        .{ failed ++ "#[blaze::requires(ys.len() <= xs.len())] " ++ body, "index_may_be_outside" },
+        .{ body, "index_may_be_outside" },
+    });
+}
+
+test "rust.ext_safe replacement and alias writes change the current length" {
+    const head = "fn f<'a>(xs: &'a [u8], ys: &'a [u8], i: 0..xs.len()) -> u8 / {} { let mut v = xs; ";
+    try each(.blaze2027, &.{
+        .{ head ++ "v = ys; v[i] }", "index_may_be_outside" },
+        .{ head ++ "let p = &mut v; *p = ys; v[i] }", "index_may_be_outside" },
+        .{ head ++ "if xs.len() <= ys.len() { v = ys; v[i] } else { 0 } }", null },
+        .{ head ++ "if ys.len() < xs.len() { v = ys; v[i] } else { 0 } }", "index_may_be_outside" },
+        .{ head ++ "v = ys; if i < v.len() { v[i] } else { 0 } }", null },
+    });
+}
+
 test "rust.ext_safe arithmetic and indexing are proved or refused" {
     const accepted = [_][]const u8{
         "fn f(s: &[u8; 16], i: usize) -> u8 { s[(i & 15) ^ 9] }",

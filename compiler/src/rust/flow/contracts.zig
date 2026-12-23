@@ -81,7 +81,13 @@ fn sliceParam(ts: ty.Types, b: *const h.Body, t: *const Typed, limit: h.Expr, me
     const i = @backingInt(limit);
     const call = b.exprs[i];
     if (call != .method or t.resolution[i] != .item or t.resolution[i].item.def != measure) return null;
+    if (t.expr_ty[i] != ty.Term.usize or t.adjust_at[i] != t.adjust_at[i + 1]) return null;
     const r = @backingInt(call.method.receiver);
+    for (t.adjusts[t.adjust_at[r]..t.adjust_at[r + 1]]) |step| {
+        if (step.kind == .deref and step.kind.deref == null) continue;
+        if (step.kind == .borrow and step.kind.borrow.mutability == .not) continue;
+        return null;
+    }
     var receiver = b.exprs[r];
     if (receiver == .unary and receiver.unary.op == .deref and t.resolution[r] == .builtin)
         receiver = b.exprs[@backingInt(receiver.unary.value)];
