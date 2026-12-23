@@ -199,6 +199,9 @@ test "rust.ext_effects shortest witness crosses from a generic definition into c
     try expect(.{
         "fn longer()->i32 { reads() } fn choose<T>(_:&T)->i32 / {} { longer() ^ reads() } " ++ entry ++ "/ {io} { choose(&3) }",
         .{ .fault = "Forbidden effect io in choose -> reads -> read" },
+    });
+}
+
 test "rust.effects interception forwards a user's methods through one generic function" {
     try expect(.{
         \\struct Meter<T>(T);

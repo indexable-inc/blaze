@@ -6,10 +6,11 @@ that the compiler cannot tell what a call does.
 
 ## Say the promise once
 
-In `package.bl`, `Package { limit: [panic, alloc, block], .. }` forbids
+In `package.bl`, `limit: [panic, alloc, block]` forbids
 those effects across all targets. An inner attribute adds limits to a
 module and its descendants. This includes private functions, methods and
-tests. Foreign declarations describe code elsewhere. The generated test
+tests. Tests may still report results through inherited I/O limits.
+Foreign declarations describe code elsewhere. The generated test
 runner has its own effects.
 
 ```rust

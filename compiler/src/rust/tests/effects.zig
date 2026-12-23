@@ -267,6 +267,8 @@ test "rust.ext_effects changing a leaf invalidates its recursive callers only" {
     const result = try graph.solve(effect.Row, a, &starts, &edges, &local, effect.cycle, null, &old);
     try std.testing.expectEqualSlices(effect.Row, try graph.settle(effect.Row, a, &starts, &edges, &fresh, effect.cycle), result);
     for (old, 0..) |x, i| try std.testing.expectEqual(i >= 3, x != null);
+}
+
 test "rust.ext_effects source line query follows a call result" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();

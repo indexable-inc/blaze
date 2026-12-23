@@ -101,11 +101,11 @@ test "package.bl holds a pin or the facts of a source package" {
     defer arena.deinit();
     const a = arena.allocator();
     const effect = @import("../effect.zig");
-    const limits = try parse(a, "Package {\n limit: [panic, alloc, block], .. }", null);
+    const limits = try parse(a, "\n limit: [panic, alloc, block]", null);
     try t.expectEqual(effect.bit(.panic) | effect.bit(.alloc) | effect.bit(.block), limits.limit.bits);
     try t.expectEqual(2, limits.limit.line);
-    try t.expectError(error.DuplicateEffect, parse(a, "Package { limit: [io, io], .. }", null));
-    try t.expectError(error.UnknownEffect, parse(a, "Package { limit: [other], .. }", null));
+    try t.expectError(error.DuplicateEffect, parse(a, "limit: [io, io]", null));
+    try t.expectError(error.UnknownEffect, parse(a, "limit: [other]", null));
     var why: S = "";
     const p = try parse(a,
         \\features: (std: [], "h-3": ["std", "quic/fast"]), default: ["std"], test: ["h-3"]
