@@ -59,6 +59,19 @@ Three cases, by what the fix means:
 3. **A fix that only makes the error go away.** It is never offered as a fix: `clone()`, `unwrap()`, `wrapping_add`, `unsafe`, an
    `allow`, a weaker test. The message may name such a form and say what it gives up.
 
+## What stays silent and what is written down
+
+The compiler fills in a lot. Where it puts the result depends on one question: can it change what the program does?
+
+- **No: nothing is written.** Imports, types, lifetimes, derives, the fields that a method borrows. `blaze sig` shows them.
+- **Yes: the compiler writes it into the file.** A missing `?` leaves the function at that place. If money was taken and not yet
+  given, a reader has to see that. So a model may leave out the `?`, and spends no turn on it, but the file has it.
+- **In a cell of the REPL a `Result` that is used as its value ends the cell on an error.** Nothing is written there: a cell happens
+  entirely or not at all, so no half state can be left behind.
+
+`?` without a mark at all would be an exception: every call might leave, and only its type tells. `let r = save();` would then mean
+two things, the result or the value.
+
 ## A change is a transaction
 
 - It names things, not lines: `project.item("Job.run")`. Line numbers move while another agent works.
