@@ -134,6 +134,7 @@ impl Plan {
         if self.original || (p.stage == ROW && p.effects & !ALLOC != 0) {
             h.prune = false
         }
+        assert!(self.count < self.parts.len(), "rows_part_limit");
         self.parts[self.count] = p;
         self.count += 1;
     }
@@ -149,6 +150,7 @@ impl Plan {
         let mut i = 0;
         let mut close = 0;
         while !self.original && i < self.count {
+            assert!(i < self.parts.len(), "rows_part_limit");
             let p = self.parts[i];
             if p.stage == stage {
                 out.push("(and ");
@@ -182,8 +184,10 @@ impl Text {
         self.span(s, 0, s.len());
     }
     const fn span(mut self, s: &str, move mut i: usize, end: usize) {
+        let bytes = s.as_bytes();
         while i < end {
-            self.byte(s.as_bytes()[i]);
+            assert!(i < bytes.len(), "rows_bad_span");
+            self.byte(bytes[i]);
             i += 1;
         }
     }
@@ -199,6 +203,7 @@ impl Text {
             return self.span(c.text, n.start, n.end);
         }
         if let Some(i) = column(c, id) {
+            assert!(i < fields.len(), "rows_bad_field");
             match fields[i] {
                 Field::Entry(index) => {
                     let Kind::Field(name, _) = move n.kind else { panic!("rows_bad_field") };
@@ -269,7 +274,9 @@ impl<S: Source, P: Checks<S>, F, const STAGE: u8> Predicate<S, P, F, STAGE> {
                 if p.reason & 16 != 0 {
                     out.push_str("do io")
                 } else {
-                    let reason = code::EFFECTS[p.reason.trailing_zeros() as usize];
+                    let bit = p.reason.trailing_zeros() as usize;
+                    assert!(bit < code::EFFECTS.len(), "rows_bad_effect");
+                    let reason = code::EFFECTS[bit];
                     out.push_str(match reason {
                         "state" => "change state",
                         "positions" => "observe positions",
