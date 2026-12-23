@@ -1244,6 +1244,19 @@ test "rust.ownership infallible End and Drop emit identical optimized arm64 inst
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
+    // A release with no payload has the same inputs under both receiver ABIs.
+    const release = imports ++
+        \\unsafe extern "C" { fn release(); }
+        \\type Write()
+        \\fn f()->i32 { let w=Write(); 0 }
+    ++ entry;
+    const identical = try cleanupWords(a, release, "unsafe(ffi){release();}");
+    try std.testing.expectEqualSlices(u32, identical[0], identical[1]);
+}
+
+test "rust.ownership a moved End payload costs no extra arm64 instructions or calls" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
     const main = imports ++
         \\type Write(*mut i32,i32)
         \\#[unsafe(no_mangle)] pub extern "C" fn main(x:i32,_:*const u8)->i32 {
@@ -1252,10 +1265,20 @@ test "rust.ownership infallible End and Drop emit identical optimized arm64 inst
         \\    n
         \\}
     ;
+    // Drop takes an address, whereas End can use the fields in registers.
+    const words = try cleanupWords(arena.allocator(), main, "record(self.0,self.1);");
+    try std.testing.expect(words[1].len <= words[0].len);
+    for (words[1]) |word| {
+        try std.testing.expect(word & 0xfc00_0000 != 0x9400_0000); // BL
+        try std.testing.expect(word & 0xffff_fc1f != 0xd63f_0000); // BLR
+    }
+}
+
+fn cleanupWords(a: std.mem.Allocator, main: S, comptime action: S) ![2][]const u32 {
     var words: [2][]const u32 = undefined;
     for ([_]S{
-        "impl Drop for Write { fn drop(mut self){record(self.0,self.1);} }",
-        "impl End for Write { type Error=!; fn end(move self)->Result<(),!>{record(self.0,self.1); Ok(())} fn abandon(move self){record(self.0,self.1);} }",
+        "impl Drop for Write { fn drop(mut self){" ++ action ++ "} }",
+        "impl End for Write { type Error=!; fn end(move self)->Result<(),!>{" ++ action ++ " Ok(())} fn abandon(move self){" ++ action ++ "} }",
     }, &words) |implementation, *instructions| {
         var session = try rust.session.Session.init(a, &.{});
         var out: rust.mono.Product = .{};
@@ -1267,7 +1290,7 @@ test "rust.ownership infallible End and Drop emit identical optimized arm64 inst
         instructions.* = image.words.items[offsets[out.entry] / 4 .. stop];
         try std.testing.expect(instructions.len != 0);
     }
-    try std.testing.expectEqualSlices(u32, words[0], words[1]);
+    return words;
 }
 
 test "rust.ownership a wait in a field's End counts against its owner's effect row" {
