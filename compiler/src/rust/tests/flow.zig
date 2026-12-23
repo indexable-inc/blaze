@@ -616,6 +616,8 @@ test "rust.flow loans through calls, aggregates and stores" {
         .{ .refused, "fn f() {let _:_={let a=0; &a};}", 597 },
         .{ .refused, "fn f() {let _:&i32={let a=0; &a};}", 597 },
         .{ .refused, "fn f() {match {let a=0; &a} {_=>{}}}", 597 },
+        .{ .refused, "fn f() {let a=3; let r:&'static i32=&a; loop {}}", 597 },
+        .{ .refused, "fn f<'a>(a:&'a i32) {let b=3; let r:&'static i32=&b; while true {} loop {}}", 597 },
         .{ .refused, "fn f(x:&i32) {let _=if *x==1 {x} else {let a=0; &a};}", 597 },
         .{ .refused, "fn f(x:&i32) {let y; {let a=0; y=&a;} let _=y;}", 597 },
         .{ .refused, "fn f(s:&mut i32) {poke(near(&My(s)),s)} struct My<'a>(&'a mut i32); fn near<'a,'b>(x:&'b My<'a>)->&'b i32 {x.0} fn poke(x:&i32,y:&mut i32) {*y=*x;}", 499 },
