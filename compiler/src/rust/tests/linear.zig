@@ -350,7 +350,6 @@ test "rust.ext_effects drop_with leaves ordinary fields to the consumer" {
     }
 }
 
-test "rust.ext_effects a pattern that takes no linear part leaves the value to its scope" {
 test "rust.ext_effects a linear value taken apart after a call may not leave a field that needs drop" {
     const taken = contexts ++ "struct Field(i32); impl D for Field { fn drop(&mut self) {} } #[blaze::linear] struct Value(i32, Field); " ++
         "impl With<&mut Heap> for Value { fn end(self, h: &mut Heap) { let Value(n, f) = self; h.0 = n; } } fn loud() {} ";
