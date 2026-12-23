@@ -1,6 +1,6 @@
 ---
 status: current
-summary: "Installing blaze: the install script, updating, GitHub Actions and what gets installed."
+summary: "Installing blaze with Homebrew or the install script, updating, GitHub Actions and what gets installed."
 ---
 # Installing blaze
 
@@ -99,6 +99,26 @@ other linker is needed. `blaze check`, `run`, `build` and `test` pass on a new p
 things differ. The program reaches no address of this machine, `localhost` included. One that has the
 network, as your own package has under `blaze run`, can also read the registry, and so can a test. And a test
 could start a program that is not its package's: blaze ends that program and the run fails, but it can have run for a moment.
+
+## Homebrew
+
+On Apple silicon and on Linux (ARM64 or x86-64), you can inspect the
+[formula](../Formula/blaze.rb) and install the same release archives with Homebrew.
+Use the explicit Git URL because the tap lives in the compiler repository.
+
+```sh
+brew tap indexable-inc/blaze https://github.com/indexable-inc/blaze.git
+brew install indexable-inc/blaze/blaze
+blaze --version
+```
+
+If you also installed blaze with the script, `command -v blaze` shows which copy your
+shell uses. Run `"$(brew --prefix blaze)/bin/blaze" --version` to check the Homebrew copy.
+
+Update with `brew update && brew upgrade indexable-inc/blaze/blaze`. The tap follows
+each release after its checksum update merges. To remove it, run
+`brew uninstall indexable-inc/blaze/blaze` and then `brew untap indexable-inc/blaze`.
+Your local cache in `~/.blaze` stays in place.
 
 ## The installer
 
