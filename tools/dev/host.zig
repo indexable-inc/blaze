@@ -177,7 +177,7 @@ const Fixture = struct {
     fn base(f: Fixture) !void {
         const cases = try f.d.path(&.{ f.d.compiler, "src", "base", "cases" });
         var differs = false;
-        for ([_]S{ "shell", "files", "make", "patch", "m4", "bash" }) |case| {
+        for ([_]S{ "shell", "scope", "files", "make", "patch", "m4", "bash" }) |case| {
             const dir = try f.d.makeDir(try f.at(try f.d.fmt("base_{s}", .{case})));
             const shell = try f.d.path(&.{ f.top, "shims", if (r.eql(case, "bash")) "bash" else "sh" });
             // A case may end with a program that fails.
@@ -188,6 +188,21 @@ const Fixture = struct {
             try f.d.note("host: base/cases/{s}.in prints something else than the Mac's own programs\n", .{case});
         }
         if (differs) return error.BaseToolsDiffer;
+        try f.turns();
+    }
+
+    /// The shell keeps nothing of a command that ended: 2000 turns once held 100 MB, and each fork copied them.
+    fn turns(f: Fixture) !void {
+        try f.put("turns.in", "i=0\nwhile test $i -lt 2000; do x=`echo a$i | sed s/a/b/`; i=`expr $i + 1`; done\n");
+        var env: std.process.Environ.Map = .init(f.d.a);
+        try env.put("PATH", try f.at("shims"));
+        var child = try std.process.spawn(f.d.io, .{ .argv = &.{ try f.at("shims/sh"), try f.at("turns.in") }, .environ_map = &env, .stdin = .ignore, .request_resource_usage_statistics = true });
+        defer child.kill(f.d.io);
+        if (!(try child.wait(f.d.io)).success()) return error.ShellFailed;
+        const held = child.resource_usage_statistics.getMaxRss() orelse return error.NoResourceUsage;
+        if (held < 20_000_000) return;
+        try f.d.note("host: the shell held {d} bytes after 2000 commands\n", .{held});
+        return error.ShellKeepsMemory;
     }
 
     /// The workers of the other systems, as far as this one can check them.

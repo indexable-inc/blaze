@@ -22,8 +22,8 @@ our shims, which only ask the driver, and what it compiled itself: see "Programs
 processes and processor time count the script with every process it started, and all of them end with it. The
 supervisor knows them by a name in their profile, which nothing can leave (`ours` in `worker.c`); a process group can
 be left. It samples, so processor time misses a process that lives under 2 ms. The driver gives every limit (`Limits`), and
-no key holds one: a run that met one is reported with its name and size and never stored. Processor time bounds the script's work; the clock (60 s) only ends one that
-sleeps for ever, so a loaded machine refuses nothing.
+no key holds one: a run that met one is reported with its name and size and never stored. Processor time bounds the script's work. Seconds in which neither it
+nor a tool works end one that sleeps for ever, so a loaded machine refuses nothing.
 
 Only use these workers with compiler fixtures pending platform validation.
 Windows requires a private copy and does not accept extra read roots.
@@ -105,6 +105,11 @@ is native code of its own either way, so it gains nothing:
 - a run without shims has no such grant. Proc macros never have shims.
 Each of these is a case of the test "a script starts programs below its OUT_DIR". macOS only, as are the shims.
 
+Random bytes: the output of a script may hold them, so two runs of one script may differ. `getentropy` answers in every
+profile. A script with the shims may also read `/dev/urandom` and `/dev/random`, by exact name and never to write, because
+libsodium aborts without them. No other device but `/dev/null`. The test "only a script with tools reads the random
+devices" holds each of these.
+
 The base set (`src/base/`, D192, `docs/plan/design/base-tools.md`): `sh`, `make`, `m4`, `sed`, `awk`, `grep`, `cp`, `patch` and
 the others in `base/names.zig` are one program of ours, the shim itself. They run in the script's own sandbox and ask
 the driver nothing:
@@ -120,6 +125,7 @@ the driver nothing:
 
 The C toolchain: the driver checks the command (`native_tool.zig`) and runs the pinned Zig as a second guest:
 - its standard input is `/dev/null`. With none at all, Zig cannot become clang, so every bare `cc -E` and `cc -MM` fails
+- a list of dependencies (`-MD`, `-M`) leaves out the system headers, as `-MMD` does: the script cannot read them
 - it reads what the script reads and Zig's library, and writes OUT_DIR and a cache
   that is deleted with the script. No network, and no program but itself.
 - it has its own limits (`Limits.tool` in `mod.zig`).

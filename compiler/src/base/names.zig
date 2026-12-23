@@ -24,6 +24,7 @@ pub const all = [_][]const u8{
     "head",
     "hostname",
     "install",
+    "ld",
     "ln",
     "ls",
     "m4",

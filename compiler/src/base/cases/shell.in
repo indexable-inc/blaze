@@ -81,5 +81,7 @@ s=a.b.c; echo "${s%.*}" ${s#*.} "`echo "q $s"`"
 if test 1 -eq 1 && { test 2 -gt 1 || false; }; then echo num; fi
 echo ${10-none} $((010)) $(( 5 % 3 )) $((!0)) $((1&&0))
 unset gone; test "${gone+set}" != set && echo "unset is one word"; set -- "${gone+x}" ${gone+x} "${gone:+$x}"; echo $#
+(cd /usr; [ "$PWD" = "`pwd`" ] && echo here); PWD=/zz sh -c '[ "$PWD" = "`pwd`" ] && echo own'; env -u PWD sh -c 'echo "${PWD+set}"'
+hash sed && echo sed; hash nothere 2>/dev/null || echo not there
 unset zz; echo ${zz?} 2>/dev/null || echo; echo unreachable?
 echo end; exit 7

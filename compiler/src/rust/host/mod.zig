@@ -62,8 +62,8 @@ pub const Limits = struct {
     cpu: u64,
     /// Bytes of one written file.
     file: u64 = 64 << 20,
-    /// Seconds of the clock without the time that tools take, and with it. They only end a run that waits for ever: on
-    /// a loaded machine, probes that need one second of the processor took more than five.
+    /// Seconds in which neither the program nor a tool worked, and seconds of the clock in all. They only end a run that
+    /// waits for ever: on a loaded Mac, a build with 30 s of work took more than 180.
     wall: u64,
     all: u64,
     /// Resident bytes. The worker waits until the Mac has as many.
@@ -73,6 +73,8 @@ pub const Limits = struct {
     /// Generators such as those of cranelift need tens of seconds of the processor, and a script that builds a compiler
     /// from C++ waits for its tools for half an hour.
     pub const program: Limits = .{ .cpu = 120, .wall = 180, .all = 3600 };
+    /// A program with tools may build a library and run its tests: libsodium had passed 54 of its 77 after 120 s.
+    pub const builder: Limits = .{ .cpu = 600, .wall = 180, .all = 3600 };
     /// wasm_bindgen takes 231 MB for web-sys as leptos has it, the most of the crates that were measured.
     pub const macros: Limits = .{ .cpu = 120, .wall = 180, .all = 3600, .memory = 512 << 20 };
     /// Has room for one large source file.
@@ -87,7 +89,7 @@ pub const Limits = struct {
     pub fn met(l: Limits, a: A, term: std.process.Child.Term) !?S {
         return switch (term) {
             .exited => |code| switch (code) {
-                73 => try std.fmt.allocPrint(a, "the limit of {d} s of the clock ({d} s with its tools)", .{ l.wall, l.all }),
+                73 => try std.fmt.allocPrint(a, "the limit of {d} s without work, or {d} s of the clock", .{ l.wall, l.all }),
                 74 => try std.fmt.allocPrint(a, "the limit of {d} MiB of memory", .{l.memory >> 20}),
                 75 => "this Mac had no room for more processes or memory",
                 76 => "the limit of 16 processes",
@@ -163,7 +165,7 @@ pub const Runner = struct {
         self.asked = &.{};
         self.missing = &.{};
         var args: std.ArrayList(S) = .empty;
-        const limits = self.limits orelse if (self.program != null) Limits.program else Limits.library;
+        const limits = self.limits orelse if (self.program) |p| (if (p.tools != null) Limits.builder else Limits.program) else Limits.library;
         for ([_]S{ self.worker, image, source, out }, 0..) |path, i| {
             self.diagnostic = path;
             if (path.len < 2 or !std.fs.path.isAbsolute(path) or std.mem.findScalar(u8, path, 0) != null) return error.InvalidHostPath;

@@ -491,9 +491,13 @@ const Make = struct {
     // -- reading
 
     fn load(m: *Make, name: S) Error!bool {
-        const fd = tool.open(m.a, name, .{}) orelse return false;
-        defer _ = c.close(fd);
-        const text = tool.slurp(m.a, fd) catch |err| return if (err == error.OutOfMemory) error.OutOfMemory else m.fail("{s}: cannot read", .{name});
+        const text = if (eql(name, "-")) try m.t.read(name) orelse return false else blk: {
+            const fd = tool.open(m.a, name, .{}) orelse return false;
+            defer _ = c.close(fd);
+            break :blk tool.slurp(m.a, fd) catch |err| return if (err == error.OutOfMemory) error.OutOfMemory else m.fail("{s}: cannot read", .{name});
+        };
+        // It is there only once, and a second turn reads it again.
+        if (eql(name, "-")) m.t.input = text;
         const file = m.file;
         const line = m.line;
         defer {
@@ -1228,6 +1232,7 @@ fn go(t: *tool.Tool) Error!u8 {
             else => {},
         };
         for (defaults) |d| try m.vars.put(a, d[0], .{ .text = d[1], .origin = .default });
+        try m.vars.put(a, "MAKELEVEL", .{ .text = "0", .origin = .environment });
         for (t.env.keys(), t.env.values()) |k, v| if (!eql(k, "SHELL") and !eql(k, "MAKEFLAGS")) try m.vars.put(a, k, .{ .text = v, .origin = .environment, .exported = true });
         var buffer: [4096]u8 = undefined;
         if (c.getcwd(&buffer, buffer.len)) |p| try m.vars.put(a, "CURDIR", .{ .text = try a.dupe(u8, std.mem.span(@as([*:0]u8, @ptrCast(p)))), .simple = true });
