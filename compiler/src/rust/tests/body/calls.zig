@@ -35,6 +35,10 @@ test "rust.body inferred receivers and operands wait for the goals that decide t
         .{ "fn f()->bool{let o=none();let n=get(&o)==get(&o);put(&o,L{a:0});n}", null },
         .{ "fn f(){let o=none();let _=get(&o)+get(&o);put(&o,true);}", .unsatisfied_bound },
         .{ "fn f()->bool{let o=none();let n=M+get(&o);put(&o,L{a:0});n}", null },
+        // One impl fits a pair, so the literal beside `x` is a `u8` and not the default.
+        .{ "impl<A:Eq,B:Eq> Eq for (A,B){fn eq(&self,r:&(A,B))->bool{true} fn ne(&self,r:&(A,B))->bool{true}} impl Eq for i32{fn eq(&self,r:&i32)->bool{true} fn ne(&self,r:&i32)->bool{true}} fn f(x:u8)->bool{let n=1;(x,n)==(1,1)}", null },
+        // No number is a pointer, so `m` is a method of `W` itself.
+        .{ "fn f()->u8{W(1).m()} struct W<T>(T); impl<T> W<T>{fn m(&self)->u8{0}} impl<T:D> D for W<T>{type T=T::T;} impl<T:?S> D for &T{type T=T;}", null },
     };
     for (cases) |case| {
         errdefer std.debug.print("{s}\n", .{case[0]});

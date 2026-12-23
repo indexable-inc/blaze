@@ -397,15 +397,6 @@ pub fn underTest(q: anytype, d: Def) bool {
     return false;
 }
 
-pub fn has(q: anytype, d: Def, comptime attribute: []const u8) bool {
-    for (q.attrs(d)) |p| if (Attribute.get(q, d, p)) |attr| if (attr.is(attribute)) return true;
-    return false;
-}
-
-pub fn hasFeature(q: anytype, root: Def, name: []const u8) bool {
-    return lists(q, root, "feature", name);
-}
-
 /// Whether `d` has `#[attribute(.., name, ..)]`.
 pub fn lists(q: anytype, d: Def, comptime attribute: []const u8, name: []const u8) bool {
     for (q.attrs(d)) |p| {

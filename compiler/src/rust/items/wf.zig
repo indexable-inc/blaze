@@ -12,7 +12,6 @@ const outlives = @import("../types/outlives.zig");
 const Def = @import("../ids.zig").Def;
 const propagate = @import("coherence.zig").propagate;
 const hasAttribute = @import("data.zig").hasAttribute;
-const hasFeature = @import("data.zig").hasFeature;
 const Term = ty.Term;
 
 pub fn check(q: anytype, d: Def) query.Error!void {
@@ -182,8 +181,8 @@ fn Checker(comptime Q: type, comptime Body: type) type {
             const t = try fold.eraseFree(c.ts, try q.typeOf(p));
             const flags = c.ts.flags(t);
             // `Self` is the one name in it that can hide a parameter.
-            if (flags.has_param and !hasFeature(q, c.root(), "generic_const_parameter_types")) return c.refuse("E0770");
-            const some = hasFeature(q, c.root(), "adt_const_params") or hasFeature(q, c.root(), "min_adt_const_params");
+            if (flags.has_param and !try q.enables(c.owner, "generic_const_parameter_types")) return c.refuse("E0770");
+            const some = (try q.enables(c.owner, "adt_const_params")) or try q.enables(c.owner, "min_adt_const_params");
             if (!some) return switch (c.ts.get(t)) {
                 .prim => |x| switch (x) {
                     .str, .never, .f16, .f32, .f64, .f128 => c.refuse("a constant parameter of this type"),
@@ -193,7 +192,7 @@ fn Checker(comptime Q: type, comptime Body: type) type {
                 else => c.refuse("a constant parameter of this type"),
             };
             const tr = q.lang(.const_param_ty) orelse return;
-            if (!hasFeature(q, c.root(), "unsized_const_params") and unsizes(c.ts, t)) return c.refuse("E0658");
+            if (!try q.enables(c.owner, "unsized_const_params") and unsizes(c.ts, t)) return c.refuse("E0658");
             c.code = "E0741";
             defer c.code = "E0277";
             try c.prove(try c.ts.make(.{ .is_trait = .{ .regions = 0, .trait = tr, .args = try c.ts.list(&.{.of(.ty, t)}), .polarity = .positive, .constness = .not } }));
@@ -273,19 +272,13 @@ fn Checker(comptime Q: type, comptime Body: type) type {
             const foreign = if (c.q.parent(c.owner)) |p| c.q.kind(p) == .foreign_mod else false;
             const body = c.q.node(c.owner).item_fn.body != .none;
             // Without a body nothing passes the values yet.
-            if (body and !hasFeature(c.q, c.root(), "unsized_fn_params")) for (tys[0 .. tys.len - 1]) |t| try c.require(.sized, t.term());
+            if (body and !try c.q.enables(c.owner, "unsized_fn_params")) for (tys[0 .. tys.len - 1]) |t| try c.require(.sized, t.term());
             const output = tys[tys.len - 1].term();
             if (body and c.ts.tag(output) == .dynamic) {
                 c.refused = true;
                 const err = c.q.report(c.at, .wrong, "E0746");
                 if (err != error.Reported) return err;
             } else if (body or foreign) try c.require(.sized, output);
-        }
-
-        fn root(c: *Self) Def {
-            var d = c.owner;
-            while (c.q.parent(d)) |up| d = up;
-            return d;
         }
 
         fn implementation(c: *Self) !void {

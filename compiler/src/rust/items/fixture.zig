@@ -67,6 +67,15 @@ pub const Crate = struct {
     pub fn askedOf(c: *const Crate, d: Def) @import("../names/attrs.zig").AskedSet {
         return @import("../names/attrs.zig").asked(c.sources(), c.attrs(d));
     }
+    pub fn enables(c: *const Crate, feature: Symbol) bool {
+        const tokens = &c.source.tokens;
+        var inside = false;
+        for (0..tokens.tags.len) |i| {
+            const word = tokens.text.at(i);
+            if (word == @import("../symbols.zig").known("feature")) inside = true else if (tokens.tags[i] == .r_paren) inside = false else if (inside and word == feature) return true;
+        }
+        return false;
+    }
     pub fn gated(_: *const Crate, _: Def) bool {
         return false;
     }

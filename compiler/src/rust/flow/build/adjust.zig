@@ -42,7 +42,7 @@ fn makes(s: anytype, e: h.Expr) usize {
     return n;
 }
 /// The expression names a place, so it needs no temporary.
-fn named(s: anytype, e: h.Expr) bool {
+pub fn named(s: anytype, e: h.Expr) bool {
     const i = @backingInt(e);
     return switch (s.h.exprs[i]) {
         .local, .field, .downcast, .index => true,

@@ -207,6 +207,36 @@ test "rust.mono constants and statics keep their memory from evaluation to nativ
     }
 }
 
+test "rust.mono what the program supplies is open in a library and missing in a program" {
+    const t = std.testing;
+    const cases = [_]struct { S, S }{
+        .{ "unsafe extern \"Rust\" { #[lang=\"panic_impl\"] fn asked(x:i32)->i32; }", "GapRuntimeHook" },
+        .{ "unsafe extern \"Rust\" { #[rustc_std_internal_symbol] fn asked(x:i32)->i32; }", "GapInternalSymbol" },
+        .{ "unsafe extern \"Rust\" { fn asked(x:i32)->i32; }", "UndefinedRustSymbol asked" },
+    };
+    const Text = struct {
+        var now: S = "";
+        fn readSource(_: A, _: S) !S {
+            return now;
+        }
+    };
+    for (cases) |case| for ([_]bool{ false, true }) |program| {
+        var arena = std.heap.ArenaAllocator.init(t.allocator);
+        defer arena.deinit();
+        const a = arena.allocator();
+        Text.now = try std.mem.concat(a, u8, &.{ fixture_source, "\n", case[0], " pub fn asks()->i32 { unsafe { asked(37) } }" });
+        var session = try @import("../session.zig").Session.init(a, &.{});
+        const root = try session.add(.{ .symbols = session.symbols, .name = "sample", .file = "test.rs", .id = @fromBackingInt(0), .edition = .rust2024, .read = Text.readSource, .program = program });
+        var db = try session.queries(1);
+        var out: Product = .{};
+        var coverage: mono.Coverage = .{ .root = root.options.id };
+        try mono.fromDatabase(a, &db, root, null, &out, .{ .backing = t.allocator, .coverage = &coverage });
+        errdefer for (coverage.failures.items) |f| std.debug.print("{s} program {}: {t} {s}\n", .{ case[0], program, f.step, f.reason });
+        try t.expectEqual(@as(usize, if (program) 1 else 0), coverage.failures.items.len);
+        if (program) try t.expectEqualStrings(case[1], coverage.failures.items[0].reason);
+    };
+}
+
 test "rust.mono bounded parallel scoring retains only reached instances" {
     const t = std.testing;
     const inputs = struct {

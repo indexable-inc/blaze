@@ -161,7 +161,7 @@ pub const Record = struct {
         if (adt.variants.len != 1) return error.InvalidRecord;
         const ids = adt.variants[0].fields;
         const fields = try cache.arena.alloc(ty.Ty, ids.len);
-        for (ids, fields) |id, *field| field.* = try @import("../types/fold.zig").eraseAll(ts, try cache.fieldType(id, a.args));
+        for (ids, fields) |id, *field| field.* = try @import("../types/fold.zig").forCode(ts, try cache.fieldType(id, a.args));
         var info = try cache.get(t);
         const overlay = adt.kind == .union_;
         // Neither layout lists offsets, and in both every field is at zero.

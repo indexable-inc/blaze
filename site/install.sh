@@ -119,9 +119,7 @@ sha256() {
 }
 
 download() {
-    # macOS's tar reads xz itself; elsewhere tar runs the xz program.
-    if [ "$os" = Darwin ] || command -v xz >/dev/null 2>&1; then kind=xz flag=-J; else kind=gz flag=-z; fi
-    asset=blaze-v$version-$target.tar.$kind
+    asset=blaze-v$version-$target.tar.gz
     base=$releases/v$version
     say "Downloading blaze $version for $target"
     if [ "$version" = "${pinned%%[!0-9.]*}" ]; then
@@ -137,7 +135,7 @@ download() {
     # -o: as root, do not give the files the archive's owner.
     # cat: tar stops reading at the archive's end marker, and the rest still belongs to the checksum.
     stream "$base/$asset" "$tmp/archive" | {
-        if tar -x -o $flag -f - -C "$tmp/files" 2>"$tmp/tar"; then : > "$tmp/unpacked"; fi
+        if tar -x -o -z -f - -C "$tmp/files" 2>"$tmp/tar"; then : > "$tmp/unpacked"; fi
         cat > /dev/null
     }
     [ -f "$tmp/whole" ] || fail "the download stopped. Run this again to retry." "$(cat "$tmp/error")"

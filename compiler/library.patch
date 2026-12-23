@@ -1,0 +1,2041 @@
+diff --git a/DIGEST b/DIGEST
+new file mode 100644
+index 0000000000000000000000000000000000000000..276aec259781475554a1caabf2a922901bebccf2
+--- /dev/null
++++ b/DIGEST
+@@ -0,0 +1 @@
++5767e5cf3bb939536b8df172852ff7f804eb02e929fe997db22cfc24338172e6
+diff --git a/UPSTREAM b/UPSTREAM
+new file mode 100644
+index 0000000000000000000000000000000000000000..4a001ec66708eb7e21e2d7047ccd22f0e402250c
+--- /dev/null
++++ b/UPSTREAM
+@@ -0,0 +1,37 @@
++# blaze's standard library (library/) is the Rust project's at this commit, as the
++# nightly's rust-src has it: library/ of rust-lang/rust with the backtrace submodule,
++# std's third-party crates in vendor/ and .cargo/config.toml. Written by
++# harness/library.py from the nightly's channel manifest.
++repo https://github.com/rust-lang/rust
++commit 16d1ffac17ad8b739e32483ac2e65fe7e1804977
++nightly nightly-2026-10-27
++rustc 1.101.0-nightly (16d1ffac1 2026-10-26)
++rust-src https://static.rust-lang.org/dist/2026-10-27/rust-src-nightly.tar.xz a93702df5593f45fe549b38ec589d33f503fa9966c1bbfd933ff8d8b4997726c
++#
++# blaze's changes to library/ (to be kept through each bump; `harness/library.py`'s rewrite must keep these lines):
++# - std/src/sys/env/unix.rs `walked`, called by `env()` and by `Command::spawn`/`exec`
++#   (std/src/sys/process/unix/unix.rs) when the child gets `environ` whole: a weak call of
++#   `__blaze_environ_walked`, which only blaze's sandbox interposers define, so a traced run is
++#   keyed by the whole environment only when the program reads it whole. Unresolved, nothing is
++#   called (v2/requests/usercode.md item 6, part 1).
++# - core/src/reflect.rs (new) with its `pub mod reflect;` in core/src/lib.rs and
++#   `pub use core::reflect;` in std/src/lib.rs: blaze's compile-time reflection,
++#   `#![feature(blaze_comptime)]` (`Struct`, `Enum`, `Field<Base>`, `Variant<Base>`, `Marked`,
++#   `Unmarked`, `fields_of`, `variants_of`, `FnItem`, `fn_info`). Every item is unstable under
++#   `blaze_comptime`, its lang items are `blaze_*`, and its intrinsics (`blaze_*`, private to the
++#   module) are answered only by blaze's const evaluator; nothing else in library/ refers to it,
++#   so a crate without the feature sees std as the nightly's
++#   (docs/v2/plan/design/comptime.md, phase 2).
++# - core/src/num/arbitrary.rs (new) with its `pub mod arbitrary;` in core/src/num/mod.rs,
++#   `pub use core::num::arbitrary;` in std/src/num/mod.rs, the `blaze_int_cast` intrinsic in
++#   core/src/intrinsics/mod.rs and `#![blaze::arbitrary_ints]` in core/src/lib.rs: the trait
++#   impls and inherent items of blaze's integers of any width (`u3`, `i24`), as blanket impls
++#   over the lang-item markers `ArbitraryInt`, `ArbitrarySigned`, `IntFrom<S>` and
++#   `IntTryFrom<S>`, which only blaze's trait solver answers and nothing can implement. Every
++#   impl's self type or argument must be such an integer, so no other type gains an impl
++#   (docs/v2/plan/lanes/frontend/arbitrary-ints.md).
++# - core/src/blaze.rs (new) with its `pub mod blaze;` in core/src/lib.rs: blaze's own attribute
++#   macros, `contract_test` (`#[rustc_builtin_macro]`, expanded by blaze's `hir-expand`), which
++#   the attribute path `blaze::contract_test` names in every crate. Unstable under
++#   `blaze_verify`; nothing else in library/ refers to it
++#   (docs/v2/plan/lanes/contracts.md, part 2).
+diff --git a/core/src/blaze.rs b/core/src/blaze.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..ea4c6b613f806f08f3bc11c3988104132583b033
+--- /dev/null
++++ b/core/src/blaze.rs
+@@ -0,0 +1,25 @@
++//! blaze's own attribute macros, the ones the attribute paths `blaze::…` name that expand: blaze's
++//! extension, not the Rust project's (`library/UPSTREAM` lists this module among blaze's changes
++//! to the standard library).
++//!
++//! A path `blaze::NAME` in an attribute resolves to `core::blaze::NAME` (blaze's name resolution,
++//! `hir-def` `nameres/path_resolution.rs`), whatever else `blaze` names in the crate, so an
++//! attribute here is found in every crate that has `core`. Every item is unstable under the
++//! feature its extension is gated by, so a crate that does not enable it can use none of them, and
++//! nothing here changes what any other item of `core` does. rustc has neither the feature nor the
++//! builtin, so a program that uses one is refused there, never built differently.
++
++/// `#[blaze::contract_test]` on a function with native contract clauses
++/// (`fn f(x: u32) -> (r: u32) requires x < 10 ensures r > x { .. }`, `#![feature(blaze_verify)]`)
++/// keeps the function as written and adds, under `cfg(test)`, a property test of its contract:
++/// each case draws every argument with Hegel's default generator for its type, rejects the case
++/// unless each `requires` holds, calls the function and checks each `ensures` on what it
++/// returned. A failure names the function and the clause and prints the shrunk case as a plain
++/// `#[test]` to paste and keep. The test calls the `hegel` crate (`hegeltest`), which the crate
++/// names as a dev-dependency. `#[blaze::contract_test(skip)]` keeps the function and adds nothing
++/// (docs/v2/plan/lanes/contracts.md, part 2).
++#[unstable(feature = "blaze_verify", issue = "none")]
++#[rustc_builtin_macro]
++pub macro contract_test($item:item) {
++    /* compiler built-in */
++}
+diff --git a/core/src/intrinsics/mod.rs b/core/src/intrinsics/mod.rs
+index d12543e6b35e281b8c3da5765194fdcab4c5e549..1049688f1dc2122f65502f23992c869d5773ddd5 100644
+--- a/core/src/intrinsics/mod.rs
++++ b/core/src/intrinsics/mod.rs
+@@ -2219,6 +2219,17 @@ pub const fn saturating_add<T: Copy>(a: T, b: T) -> T;
+ #[rustc_intrinsic]
+ pub const fn saturating_sub<T: Copy>(a: T, b: T) -> T;
+ 
++/// blaze: `x as D` between two integer types of any width, the standard ones and those of
++/// `#![blaze::arbitrary_ints]` (`u3`, `i24`): it truncates to `D`'s width, or extends by `S`'s
++/// sign, and never panics. Core's items of the integers of any width
++/// (`core::num::arbitrary`) are written with it, since `as` cannot name a generic type.
++///
++/// Both types must be integers.
++#[rustc_intrinsic_const_stable_indirect]
++#[rustc_nounwind]
++#[rustc_intrinsic]
++pub const fn blaze_int_cast<S: Copy, D: Copy>(x: S) -> D;
++
+ /// Funnel Shift left.
+ ///
+ /// Concatenates `a` and `b` (with `a` in the most significant half),
+diff --git a/core/src/lib.rs b/core/src/lib.rs
+index 4974f62f15bcd89e391716f51b1b256afb86cbeb..c6b7d03cac48b40566d0bb35826c9781cf78567e 100644
+--- a/core/src/lib.rs
++++ b/core/src/lib.rs
+@@ -63,6 +63,8 @@
+ ))]
+ #![no_core]
+ #![rustc_coherence_is_core]
++// blaze: `u3` and `i24` name integers of those widths here (`num::arbitrary`).
++#![blaze::arbitrary_ints]
+ #![rustc_preserve_ub_checks]
+ //
+ // Lints:
+@@ -283,6 +285,13 @@ pub mod default;
+ pub mod error;
+ #[unstable(feature = "field_projections", issue = "145383")]
+ pub mod field;
++// blaze's compile-time reflection (`library/UPSTREAM` lists it among blaze's changes).
++#[unstable(feature = "blaze_comptime", issue = "none")]
++pub mod reflect;
++// blaze's own attribute macros, `blaze::contract_test` (`library/UPSTREAM` lists it among blaze's
++// changes).
++#[unstable(feature = "blaze_verify", issue = "none")]
++pub mod blaze;
+ pub mod index;
+ pub mod marker;
+ pub mod ops;
+diff --git a/core/src/num/arbitrary.rs b/core/src/num/arbitrary.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..c75641005fd87b28fbbbed0a9f4b13a60b45801a
+--- /dev/null
++++ b/core/src/num/arbitrary.rs
+@@ -0,0 +1,1350 @@
++//! blaze: the integers of any width of `#![blaze::arbitrary_ints]` (`u1`..`u127` and
++//! `i1`..`i127` but the standard widths), their traits and their inherent items
++//! (docs/v2/plan/lanes/frontend/arbitrary-ints.md).
++//!
++//! Every trait impl here is written once, as a blanket impl over [`ArbitraryInt`], a marker the
++//! trait solver answers from the type alone: it holds of every integer of an arbitrary width and
++//! of nothing else. So `u3 + u3` type-checks against `impl<T: ArbitraryInt> Add for T`, and
++//! every width's impl is a monomorphization of one body. No other type is affected: a goal
++//! whose types cannot be an arbitrary width never lists these impls.
++//!
++//! The inherent items (`wrapping_add`, `MAX`, `count_ones`, ..) are the default items of
++//! [`ArbitraryInt`]; method lookup and path resolution see them on `u3` as inherent, without
++//! the trait in scope. `to_le_bytes` and its kin, whose array length depends on the width, are
++//! inherent impls of the 22 widths that are a whole number of bytes.
++//!
++//! The bodies are core's generic integer intrinsics, which blaze evaluates and compiles at
++//! every width, and [`intrinsics::blaze_int_cast`], `as` between two integer types of any width.
++//! A panic says the type it is at: ``attempt to add with overflow at type `u3` ``, as the
++//! builtin operators of these types do (at compile time, an overflow in a body here says the
++//! operation only).
++
++use crate::clone::TrivialClone;
++use crate::cmp::Ordering;
++use crate::hash::{Hash, Hasher};
++use crate::intrinsics::{self, const_eval_select};
++use crate::marker::PhantomData;
++use crate::num::{IntErrorKind, TryFromIntError};
++use crate::ops::{
++    Add, AddAssign, BitAnd, BitAndAssign, BitOr, BitOrAssign, BitXor, BitXorAssign, Div, DivAssign,
++    Mul, MulAssign, Neg, Not, Rem, RemAssign, Shl, ShlAssign, Shr, ShrAssign, Sub, SubAssign,
++};
++use crate::{fmt, mem};
++
++/// An integer of an arbitrary width: `u3`, `i24`, every `uN` and `iN` of
++/// `#![blaze::arbitrary_ints]` whose width is not 8, 16, 32, 64 or 128 bits.
++///
++/// The trait solver answers it from the type alone; no impl of it can be written. Its items
++/// are the inherent items of every such type: `u3::MAX` and `x.wrapping_add(y)` need no import.
++/// A generic function names it to be generic over the widths: `fn f<T: ArbitraryInt>(x: T)`
++/// gets every operator, comparison and formatting trait the types have.
++#[stable(feature = "blaze_arbitrary_ints", since = "CURRENT_RUSTC_VERSION")]
++#[rustc_const_stable(feature = "blaze_arbitrary_ints", since = "CURRENT_RUSTC_VERSION")]
++#[lang = "arbitrary_int"]
++#[rustc_deny_explicit_impl]
++pub const trait ArbitraryInt: Copy {
++    /// The size of this integer type in bits.
++    #[stable(feature = "blaze_arbitrary_ints", since = "CURRENT_RUSTC_VERSION")]
++    const BITS: u32 = intrinsics::ctpop(narrow::<Self>(-1));
++
++    /// The smallest value of this integer type: `0` unsigned, `-2^(BITS - 1)` signed.
++    #[stable(feature = "blaze_arbitrary_ints", since = "CURRENT_RUSTC_VERSION")]
++    const MIN: Self = narrow(if <Self as Shape>::SIGNED { -1i128 << (Self::BITS - 1) } else { 0 });
++
++    /// The largest value of this integer type: `2^BITS - 1` unsigned, `2^(BITS - 1) - 1`
++    /// signed.
++    #[stable(feature = "blaze_arbitrary_ints", since = "CURRENT_RUSTC_VERSION")]
++    const MAX: Self =
++        narrow((u128::MAX >> (128 - Self::BITS) >> (<Self as Shape>::SIGNED as u32)) as i128);
++
++    /// Wrapping (modular) addition: `self + rhs`, wrapping around at the type's boundary.
++    #[stable(feature = "blaze_arbitrary_ints", since = "CURRENT_RUSTC_VERSION")]
++    #[must_use = "this returns the result of the operation, without modifying the original"]
++    #[inline]
++    fn wrapping_add(self, rhs: Self) -> Self {
++        intrinsics::wrapping_add(self, rhs)
++    }
++
++    /// Wrapping (modular) subtraction: `self - rhs`, wrapping around at the type's boundary.
++    #[stable(feature = "blaze_arbitrary_ints", since = "CURRENT_RUSTC_VERSION")]
++    #[must_use = "this returns the result of the operation, without modifying the original"]
++    #[inline]
++    fn wrapping_sub(self, rhs: Self) -> Self {
++        intrinsics::wrapping_sub(self, rhs)
++    }
++
++    /// Wrapping (modular) multiplication: `self * rhs`, wrapping around at the type's
++    /// boundary.
++    #[stable(feature = "blaze_arbitrary_ints", since = "CURRENT_RUSTC_VERSION")]
++    #[must_use = "this returns the result of the operation, without modifying the original"]
++    #[inline]
++    fn wrapping_mul(self, rhs: Self) -> Self {
++        intrinsics::wrapping_mul(self, rhs)
++    }
++
++    /// Wrapping division: `self / rhs`, where `MIN / -1` of a signed type is `MIN`.
++    ///
++    /// # Panics
++    ///
++    /// When `rhs` is zero.
++    #[stable(feature = "blaze_arbitrary_ints", since = "CURRENT_RUSTC_VERSION")]
++    #[must_use = "this returns the result of the operation, without modifying the original"]
++    #[inline]
++    #[track_caller]
++    fn wrapping_div(self, rhs: Self) -> Self {
++        div_overflowing(self, rhs).0
++    }
++
++    /// Wrapping remainder: `self % rhs`, where `MIN % -1` of a signed type is `0`.
++    ///
++    /// # Panics
++    ///
++    /// When `rhs` is zero.
++    #[stable(feature = "blaze_arbitrary_ints", since = "CURRENT_RUSTC_VERSION")]
++    #[must_use = "this returns the result of the operation, without modifying the original"]
++    #[inline]
++    #[track_caller]
++    fn wrapping_rem(self, rhs: Self) -> Self {
++        rem_overflowing(self, rhs).0
++    }
++
++    /// Wrapping Euclidean division, where `MIN.div_euclid(-1)` of a signed type is `MIN`.
++    ///
++    /// # Panics
++    ///
++    /// When `rhs` is zero.
++    #[stable(feature = "blaze_arbitrary_ints", since = "CURRENT_RUSTC_VERSION")]
++    #[must_use = "this returns the result of the operation, without modifying the original"]
++    #[inline]
++    #[track_caller]
++    fn wrapping_div_euclid(self, rhs: Self) -> Self {
++        div_euclid_overflowing(self, rhs).0
++    }
++
++    /// Wrapping Euclidean remainder, where `MIN.rem_euclid(-1)` of a signed type is `0`.
++    ///
++    /// # Panics
++    ///
++    /// When `rhs` is zero.
++    #[stable(feature = "blaze_arbitrary_ints", since = "CURRENT_RUSTC_VERSION")]
++    #[must_use = "this returns the result of the operation, without modifying the original"]
++    #[inline]
++    #[track_caller]
++    fn wrapping_rem_euclid(self, rhs: Self) -> Self {
++        rem_euclid_overflowing(self, rhs).0
++    }
++
++    /// Wrapping (modular) negation: `-self`, wrapping around at the type's boundary.
++    #[stable(feature = "blaze_arbitrary_ints", since = "CURRENT_RUSTC_VERSION")]
++    #[must_use = "this returns the result of the operation, without modifying the original"]
++    #[inline]
++    fn wrapping_neg(self) -> Self {
++        neg_overflowing(self).0
++    }
++
++    /// Panic-free shift left: `self << (rhs % Self::BITS)`.
++    #[stable(feature = "blaze_arbitrary_ints", since = "CURRENT_RUSTC_VERSION")]
++    #[must_use = "this returns the result of the operation, without modifying the original"]
++    #[inline]
++    fn wrapping_shl(self, rhs: u32) -> Self {
++        shl_wrapping(self, rhs)
++    }
++
++    /// Panic-free shift right: `self >> (rhs % Self::BITS)`, arithmetic for a signed type.
++    #[stable(feature = "blaze_arbitrary_ints", since = "CURRENT_RUSTC_VERSION")]
++    #[must_use = "this returns the result of the operation, without modifying the original"]
++    #[inline]
++    fn wrapping_shr(self, rhs: u32) -> Self {
++        shr_wrapping(self, rhs)
++    }
++
++    /// Wrapping (modular) exponentiation.
++    #[stable(feature = "blaze_arbitrary_ints", since = "CURRENT_RUSTC_VERSION")]
++    #[must_use = "this returns the result of the operation, without modifying the original"]
++    #[inline]
++    fn wrapping_pow(self, exp: u32) -> Self {
++        pow_overflowing(self, exp).0
++    }
++
++    /// Checked addition: `None` when `self + rhs` overflows.
++    #[stable(feature = "blaze_arbitrary_ints", since = "CURRENT_RUSTC_VERSION")]
++    #[must_use = "this returns the result of the operation, without modifying the original"]
++    #[inline]
++    fn checked_add(self, rhs: Self) -> Option<Self> {
++        checked(intrinsics::add_with_overflow(self, rhs))
++    }
++
++    /// Checked subtraction: `None` when `self - rhs` overflows.
++    #[stable(feature = "blaze_arbitrary_ints", since = "CURRENT_RUSTC_VERSION")]
++    #[must_use = "this returns the result of the operation, without modifying the original"]
++    #[inline]
++    fn checked_sub(self, rhs: Self) -> Option<Self> {
++        checked(intrinsics::sub_with_overflow(self, rhs))
++    }
++
++    /// Checked multiplication: `None` when `self * rhs` overflows.
++    #[stable(feature = "blaze_arbitrary_ints", since = "CURRENT_RUSTC_VERSION")]
++    #[must_use = "this returns the result of the operation, without modifying the original"]
++    #[inline]
++    fn checked_mul(self, rhs: Self) -> Option<Self> {
++        checked(intrinsics::mul_with_overflow(self, rhs))
++    }
++
++    /// Checked division: `None` when `rhs` is zero or the division overflows.
++    #[stable(feature = "blaze_arbitrary_ints", since = "CURRENT_RUSTC_VERSION")]
++    #[must_use = "this returns the result of the operation, without modifying the original"]
++    #[inline]
++    fn checked_div(self, rhs: Self) -> Option<Self> {
++        if is_zero(rhs) { None } else { checked(div_overflowing(self, rhs)) }
++    }
++
++    /// Checked remainder: `None` when `rhs` is zero or the division overflows.
++    #[stable(feature = "blaze_arbitrary_ints", since = "CURRENT_RUSTC_VERSION")]
++    #[must_use = "this returns the result of the operation, without modifying the original"]
++    #[inline]
++    fn checked_rem(self, rhs: Self) -> Option<Self> {
++        if is_zero(rhs) { None } else { checked(rem_overflowing(self, rhs)) }
++    }
++
++    /// Checked Euclidean division: `None` when `rhs` is zero or the division overflows.
++    #[stable(feature = "blaze_arbitrary_ints", since = "CURRENT_RUSTC_VERSION")]
++    #[must_use = "this returns the result of the operation, without modifying the original"]
++    #[inline]
++    fn checked_div_euclid(self, rhs: Self) -> Option<Self> {
++        if is_zero(rhs) { None } else { checked(div_euclid_overflowing(self, rhs)) }
++    }
++
++    /// Checked Euclidean remainder: `None` when `rhs` is zero or the division overflows.
++    #[stable(feature = "blaze_arbitrary_ints", since = "CURRENT_RUSTC_VERSION")]
++    #[must_use = "this returns the result of the operation, without modifying the original"]
++    #[inline]
++    fn checked_rem_euclid(self, rhs: Self) -> Option<Self> {
++        if is_zero(rhs) { None } else { checked(rem_euclid_overflowing(self, rhs)) }
++    }
++
++    /// Checked negation: `None` when `-self` overflows (every nonzero value of an unsigned
++    /// type, and `MIN` of a signed one).
++    #[stable(feature = "blaze_arbitrary_ints", since = "CURRENT_RUSTC_VERSION")]
++    #[must_use = "this returns the result of the operation, without modifying the original"]
++    #[inline]
++    fn checked_neg(self) -> Option<Self> {
++        checked(neg_overflowing(self))
++    }
++
++    /// Checked shift left: `None` when `rhs` is `Self::BITS` or more.
++    #[stable(feature = "blaze_arbitrary_ints", since = "CURRENT_RUSTC_VERSION")]
++    #[must_use = "this returns the result of the operation, without modifying the original"]
++    #[inline]
++    fn checked_shl(self, rhs: u32) -> Option<Self> {
++        if rhs < Self::BITS { Some(shl_wrapping(self, rhs)) } else { None }
++    }
++
++    /// Checked shift right: `None` when `rhs` is `Self::BITS` or more.
++    #[stable(feature = "blaze_arbitrary_ints", since = "CURRENT_RUSTC_VERSION")]
++    #[must_use = "this returns the result of the operation, without modifying the original"]
++    #[inline]
++    fn checked_shr(self, rhs: u32) -> Option<Self> {
++        if rhs < Self::BITS { Some(shr_wrapping(self, rhs)) } else { None }
++    }
++
++    /// Checked exponentiation: `None` when it overflows.
++    #[stable(feature = "blaze_arbitrary_ints", since = "CURRENT_RUSTC_VERSION")]
++    #[must_use = "this returns the result of the operation, without modifying the original"]
++    #[inline]
++    fn checked_pow(self, exp: u32) -> Option<Self> {
++        checked(pow_overflowing(self, exp))
++    }
++
++    /// Saturating addition: `self + rhs`, at `MIN` or `MAX` where it would overflow.
++    #[stable(feature = "blaze_arbitrary_ints", since = "CURRENT_RUSTC_VERSION")]
++    #[must_use = "this returns the result of the operation, without modifying the original"]
++    #[inline]
++    fn saturating_add(self, rhs: Self) -> Self {
++        intrinsics::saturating_add(self, rhs)
++    }
++
++    /// Saturating subtraction: `self - rhs`, at `MIN` or `MAX` where it would overflow.
++    #[stable(feature = "blaze_arbitrary_ints", since = "CURRENT_RUSTC_VERSION")]
++    #[must_use = "this returns the result of the operation, without modifying the original"]
++    #[inline]
++    fn saturating_sub(self, rhs: Self) -> Self {
++        intrinsics::saturating_sub(self, rhs)
++    }
++
++    /// Saturating multiplication: `self * rhs`, at `MIN` or `MAX` where it would overflow.
++    #[stable(feature = "blaze_arbitrary_ints", since = "CURRENT_RUSTC_VERSION")]
++    #[must_use = "this returns the result of the operation, without modifying the original"]
++    #[inline]
++    fn saturating_mul(self, rhs: Self) -> Self {
++        match intrinsics::mul_with_overflow(self, rhs) {
++            (product, false) => product,
++            _ if negative(self) != negative(rhs) => Self::MIN,
++            _ => Self::MAX,
++        }
++    }
++
++    /// Saturating division: `self / rhs`, where `MIN / -1` of a signed type is `MAX`.
++    ///
++    /// # Panics
++    ///
++    /// When `rhs` is zero.
++    #[stable(feature = "blaze_arbitrary_ints", since = "CURRENT_RUSTC_VERSION")]
++    #[must_use = "this returns the result of the operation, without modifying the original"]
++    #[inline]
++    #[track_caller]
++    fn saturating_div(self, rhs: Self) -> Self {
++        match div_overflowing(self, rhs) {
++            (quotient, false) => quotient,
++            _ => Self::MAX,
++        }
++    }
++
++    /// Saturating exponentiation: at `MIN` or `MAX` where it would overflow.
++    #[stable(feature = "blaze_arbitrary_ints", since = "CURRENT_RUSTC_VERSION")]
++    #[must_use = "this returns the result of the operation, without modifying the original"]
++    #[inline]
++    fn saturating_pow(self, exp: u32) -> Self {
++        match pow_overflowing(self, exp) {
++            (power, false) => power,
++            _ if negative(self) && exp % 2 == 1 => Self::MIN,
++            _ => Self::MAX,
++        }
++    }
++
++    /// `self + rhs` wrapped, and whether it overflowed.
++    #[stable(feature = "blaze_arbitrary_ints", since = "CURRENT_RUSTC_VERSION")]
++    #[must_use = "this returns the result of the operation, without modifying the original"]
++    #[inline]
++    fn overflowing_add(self, rhs: Self) -> (Self, bool) {
++        intrinsics::add_with_overflow(self, rhs)
++    }
++
++    /// `self - rhs` wrapped, and whether it overflowed.
++    #[stable(feature = "blaze_arbitrary_ints", since = "CURRENT_RUSTC_VERSION")]
++    #[must_use = "this returns the result of the operation, without modifying the original"]
++    #[inline]
++    fn overflowing_sub(self, rhs: Self) -> (Self, bool) {
++        intrinsics::sub_with_overflow(self, rhs)
++    }
++
++    /// `self * rhs` wrapped, and whether it overflowed.
++    #[stable(feature = "blaze_arbitrary_ints", since = "CURRENT_RUSTC_VERSION")]
++    #[must_use = "this returns the result of the operation, without modifying the original"]
++    #[inline]
++    fn overflowing_mul(self, rhs: Self) -> (Self, bool) {
++        intrinsics::mul_with_overflow(self, rhs)
++    }
++
++    /// `self / rhs` wrapped, and whether it overflowed (only `MIN / -1` of a signed type
++    /// does).
++    ///
++    /// # Panics
++    ///
++    /// When `rhs` is zero.
++    #[stable(feature = "blaze_arbitrary_ints", since = "CURRENT_RUSTC_VERSION")]
++    #[must_use = "this returns the result of the operation, without modifying the original"]
++    #[inline]
++    #[track_caller]
++    fn overflowing_div(self, rhs: Self) -> (Self, bool) {
++        div_overflowing(self, rhs)
++    }
++
++    /// `self % rhs` wrapped, and whether the division overflowed (only `MIN % -1` of a signed
++    /// type does).
++    ///
++    /// # Panics
++    ///
++    /// When `rhs` is zero.
++    #[stable(feature = "blaze_arbitrary_ints", since = "CURRENT_RUSTC_VERSION")]
++    #[must_use = "this returns the result of the operation, without modifying the original"]
++    #[inline]
++    #[track_caller]
++    fn overflowing_rem(self, rhs: Self) -> (Self, bool) {
++        rem_overflowing(self, rhs)
++    }
++
++    /// `self.div_euclid(rhs)` wrapped, and whether it overflowed.
++    ///
++    /// # Panics
++    ///
++    /// When `rhs` is zero.
++    #[stable(feature = "blaze_arbitrary_ints", since = "CURRENT_RUSTC_VERSION")]
++    #[must_use = "this returns the result of the operation, without modifying the original"]
++    #[inline]
++    #[track_caller]
++    fn overflowing_div_euclid(self, rhs: Self) -> (Self, bool) {
++        div_euclid_overflowing(self, rhs)
++    }
++
++    /// `self.rem_euclid(rhs)` wrapped, and whether the division overflowed.
++    ///
++    /// # Panics
++    ///
++    /// When `rhs` is zero.
++    #[stable(feature = "blaze_arbitrary_ints", since = "CURRENT_RUSTC_VERSION")]
++    #[must_use = "this returns the result of the operation, without modifying the original"]
++    #[inline]
++    #[track_caller]
++    fn overflowing_rem_euclid(self, rhs: Self) -> (Self, bool) {
++        rem_euclid_overflowing(self, rhs)
++    }
++
++    /// `-self` wrapped, and whether it overflowed.
++    #[stable(feature = "blaze_arbitrary_ints", since = "CURRENT_RUSTC_VERSION")]
++    #[must_use = "this returns the result of the operation, without modifying the original"]
++    #[inline]
++    fn overflowing_neg(self) -> (Self, bool) {
++        neg_overflowing(self)
++    }
++
++    /// `self << (rhs % Self::BITS)`, and whether `rhs` is `Self::BITS` or more.
++    #[stable(feature = "blaze_arbitrary_ints", since = "CURRENT_RUSTC_VERSION")]
++    #[must_use = "this returns the result of the operation, without modifying the original"]
++    #[inline]
++    fn overflowing_shl(self, rhs: u32) -> (Self, bool) {
++        (shl_wrapping(self, rhs), rhs >= Self::BITS)
++    }
++
++    /// `self >> (rhs % Self::BITS)`, and whether `rhs` is `Self::BITS` or more.
++    #[stable(feature = "blaze_arbitrary_ints", since = "CURRENT_RUSTC_VERSION")]
++    #[must_use = "this returns the result of the operation, without modifying the original"]
++    #[inline]
++    fn overflowing_shr(self, rhs: u32) -> (Self, bool) {
++        (shr_wrapping(self, rhs), rhs >= Self::BITS)
++    }
++
++    /// `self` to the power `exp` wrapped, and whether it overflowed.
++    #[stable(feature = "blaze_arbitrary_ints", since = "CURRENT_RUSTC_VERSION")]
++    #[must_use = "this returns the result of the operation, without modifying the original"]
++    #[inline]
++    fn overflowing_pow(self, exp: u32) -> (Self, bool) {
++        pow_overflowing(self, exp)
++    }
++
++    /// `self` to the power `exp`.
++    ///
++    /// # Panics
++    ///
++    /// On overflow, when the calling crate checks overflow; it wraps otherwise.
++    #[stable(feature = "blaze_arbitrary_ints", since = "CURRENT_RUSTC_VERSION")]
++    #[must_use = "this returns the result of the operation, without modifying the original"]
++    #[inline]
++    #[track_caller]
++    #[rustc_inherit_overflow_checks]
++    fn pow(self, exp: u32) -> Self {
++        let (power, overflowed) = pow_overflowing(self, exp);
++        if intrinsics::overflow_checks() && overflowed {
++            fail::<Self>("attempt to multiply with overflow")
++        }
++        power
++    }
++
++    /// Euclidean division: the `q` with `self = q * rhs + r` and `0 <= r < |rhs|`.
++    ///
++    /// # Panics
++    ///
++    /// When `rhs` is zero, or the division overflows (`MIN.div_euclid(-1)`).
++    #[stable(feature = "blaze_arbitrary_ints", since = "CURRENT_RUSTC_VERSION")]
++    #[must_use = "this returns the result of the operation, without modifying the original"]
++    #[inline]
++    #[track_caller]
++    fn div_euclid(self, rhs: Self) -> Self {
++        match div_euclid_overflowing(self, rhs) {
++            (quotient, false) => quotient,
++            _ => fail::<Self>("attempt to divide with overflow"),
++        }
++    }
++
++    /// Euclidean remainder: the `r` with `self = q * rhs + r` and `0 <= r < |rhs|`.
++    ///
++    /// # Panics
++    ///
++    /// When `rhs` is zero, or the division overflows (`MIN.rem_euclid(-1)`).
++    #[stable(feature = "blaze_arbitrary_ints", since = "CURRENT_RUSTC_VERSION")]
++    #[must_use = "this returns the result of the operation, without modifying the original"]
++    #[inline]
++    #[track_caller]
++    fn rem_euclid(self, rhs: Self) -> Self {
++        match rem_euclid_overflowing(self, rhs) {
++            (remainder, false) => remainder,
++            _ => fail::<Self>("attempt to calculate the remainder with overflow"),
++        }
++    }
++
++    /// The number of ones in the binary representation of `self` (of its `BITS` bits).
++    #[stable(feature = "blaze_arbitrary_ints", since = "CURRENT_RUSTC_VERSION")]
++    #[must_use = "this returns the result of the operation, without modifying the original"]
++    #[inline]
++    fn count_ones(self) -> u32 {
++        intrinsics::ctpop(self)
++    }
++
++    /// The number of zeros in the binary representation of `self` (of its `BITS` bits).
++    #[stable(feature = "blaze_arbitrary_ints", since = "CURRENT_RUSTC_VERSION")]
++    #[must_use = "this returns the result of the operation, without modifying the original"]
++    #[inline]
++    fn count_zeros(self) -> u32 {
++        Self::BITS - intrinsics::ctpop(self)
++    }
++
++    /// The number of leading zeros in the binary representation of `self` (of its `BITS`
++    /// bits): `BITS` for zero.
++    #[stable(feature = "blaze_arbitrary_ints", since = "CURRENT_RUSTC_VERSION")]
++    #[must_use = "this returns the result of the operation, without modifying the original"]
++    #[inline]
++    fn leading_zeros(self) -> u32 {
++        intrinsics::ctlz(self)
++    }
++
++    /// The number of trailing zeros in the binary representation of `self`: `BITS` for zero.
++    #[stable(feature = "blaze_arbitrary_ints", since = "CURRENT_RUSTC_VERSION")]
++    #[must_use = "this returns the result of the operation, without modifying the original"]
++    #[inline]
++    fn trailing_zeros(self) -> u32 {
++        intrinsics::cttz(self)
++    }
++}
++
++/// A signed integer of an arbitrary width: `i3`, `i24`. The trait solver answers it from the
++/// type alone; no impl of it can be written.
++#[stable(feature = "blaze_arbitrary_ints", since = "CURRENT_RUSTC_VERSION")]
++#[lang = "arbitrary_signed"]
++#[rustc_deny_explicit_impl]
++pub trait ArbitrarySigned: ArbitraryInt {}
++
++/// `Self` holds every value of the integer type `S`, on every target, and the two are
++/// different integer types, at least one of an arbitrary width: `u16: IntFrom<u3>`. It gives
++/// `From<S> for Self`. The trait solver answers it from the types alone; no impl of it can be
++/// written.
++#[stable(feature = "blaze_arbitrary_ints", since = "CURRENT_RUSTC_VERSION")]
++#[lang = "int_from"]
++#[rustc_deny_explicit_impl]
++pub trait IntFrom<S>: Copy {}
++
++/// `Self` and the integer type `S` are different integer types, at least one of an arbitrary
++/// width, and `Self` does not hold every value of `S`: `u3: IntTryFrom<u8>`. It gives
++/// `TryFrom<S> for Self`. The trait solver answers it from the types alone; no impl of it can
++/// be written.
++#[stable(feature = "blaze_arbitrary_ints", since = "CURRENT_RUSTC_VERSION")]
++#[lang = "int_try_from"]
++#[rustc_deny_explicit_impl]
++pub trait IntTryFrom<S>: Copy {}
++
++/// What the items here read off an integer type of any width, standard or not.
++trait Shape: Copy {
++    /// Whether the type is signed: `-1` of it is less than `0`.
++    const SIGNED: bool = matches!(
++        intrinsics::three_way_compare(narrow::<Self>(-1), narrow::<Self>(0)),
++        Ordering::Less
++    );
++}
++
++impl<T: Copy> Shape for T {}
++
++/// `x` as an `i128`, which holds every value of an integer of an arbitrary width.
++#[inline(always)]
++const fn wide<T: Copy>(x: T) -> i128 {
++    intrinsics::blaze_int_cast::<T, i128>(x)
++}
++
++/// `x` truncated to `T`.
++#[inline(always)]
++const fn narrow<T: Copy>(x: i128) -> T {
++    intrinsics::blaze_int_cast::<i128, T>(x)
++}
++
++/// The bits of `x`, sign-extended to 128 when `T` is signed.
++#[inline(always)]
++const fn bits<T: Copy>(x: T) -> u128 {
++    intrinsics::blaze_int_cast::<T, u128>(x)
++}
++
++/// The `T::BITS` bits of `x`, as an unsigned number: `-1i3` is 7.
++#[inline(always)]
++const fn pattern<T: ArbitraryInt>(x: T) -> u128 {
++    bits(x) & (u128::MAX >> (128 - T::BITS))
++}
++
++/// Whether `x`, of an integer type of any width, is negative.
++#[inline(always)]
++const fn negative<T: Copy>(x: T) -> bool {
++    <T as Shape>::SIGNED && wide(x) < 0
++}
++
++#[inline(always)]
++const fn is_zero<T: Copy>(x: T) -> bool {
++    bits(x) == 0
++}
++
++/// Whether `a / b` overflows: `MIN / -1` of a signed type.
++#[inline(always)]
++const fn div_overflows<T: ArbitraryInt>(a: T, b: T) -> bool {
++    <T as Shape>::SIGNED && wide(b) == -1 && wide(a) == wide(T::MIN)
++}
++
++#[inline(always)]
++const fn checked<T: Copy>((value, overflowed): (T, bool)) -> Option<T> {
++    if overflowed { None } else { Some(value) }
++}
++
++/// Panics with `what` and, at run time, the type: ``attempt to add with overflow at type
++/// `u3` ``, the words the builtin operators of these types panic with.
++#[cold]
++#[inline(never)]
++#[track_caller]
++#[rustc_allow_const_fn_unstable(const_eval_select)]
++const fn fail<T: Copy>(what: &'static str) -> ! {
++    const_eval_select!(
++        @capture[T: Copy] { what: &'static str = what, _ty: PhantomData<T> = PhantomData::<T> } -> !:
++        if const #[track_caller] {
++            panic!("{}", what)
++        } else #[track_caller] {
++            panic!("{what} at type `{}`", crate::any::type_name::<T>())
++        }
++    )
++}
++
++/// `a / b` and whether it overflowed, as `overflowing_div`.
++#[inline]
++#[track_caller]
++const fn div_overflowing<T: ArbitraryInt>(a: T, b: T) -> (T, bool) {
++    if is_zero(b) {
++        fail::<T>("attempt to divide by zero")
++    }
++    if div_overflows(a, b) {
++        return (a, true);
++    }
++    // SAFETY: `b` is not zero and `a / b` is not `MIN / -1`.
++    (unsafe { intrinsics::unchecked_div(a, b) }, false)
++}
++
++/// `a % b` and whether the division overflowed, as `overflowing_rem`.
++#[inline]
++#[track_caller]
++const fn rem_overflowing<T: ArbitraryInt>(a: T, b: T) -> (T, bool) {
++    if is_zero(b) {
++        fail::<T>("attempt to calculate the remainder with a divisor of zero")
++    }
++    if div_overflows(a, b) {
++        return (narrow(0), true);
++    }
++    // SAFETY: `b` is not zero and `a % b` is not `MIN % -1`.
++    (unsafe { intrinsics::unchecked_rem(a, b) }, false)
++}
++
++/// `a.div_euclid(b)` and whether it overflowed, computed exactly in `i128`.
++#[inline]
++#[track_caller]
++const fn div_euclid_overflowing<T: ArbitraryInt>(a: T, b: T) -> (T, bool) {
++    if is_zero(b) {
++        fail::<T>("attempt to divide by zero")
++    }
++    let (a, b) = (wide(a), wide(b));
++    // Neither is past 127 bits, so `a / b` and `a % b` are exact (`MIN / -1` included).
++    let mut quotient = a / b;
++    if a % b < 0 {
++        quotient = if b > 0 { quotient - 1 } else { quotient + 1 };
++    }
++    let value = narrow::<T>(quotient);
++    (value, wide(value) != quotient)
++}
++
++/// `a.rem_euclid(b)` and whether the division overflowed, computed exactly in `i128`.
++#[inline]
++#[track_caller]
++const fn rem_euclid_overflowing<T: ArbitraryInt>(a: T, b: T) -> (T, bool) {
++    if is_zero(b) {
++        fail::<T>("attempt to calculate the remainder with a divisor of zero")
++    }
++    let overflowed = div_overflows(a, b);
++    let (a, b) = (wide(a), wide(b));
++    let mut remainder = a % b;
++    if remainder < 0 {
++        remainder = if b < 0 { remainder - b } else { remainder + b };
++    }
++    (narrow(remainder), overflowed)
++}
++
++/// `-a` and whether it overflowed: every nonzero value of an unsigned type and `MIN` of a
++/// signed one does.
++#[inline(always)]
++const fn neg_overflowing<T: ArbitraryInt>(a: T) -> (T, bool) {
++    intrinsics::sub_with_overflow(narrow::<T>(0), a)
++}
++
++/// `a << (amount % T::BITS)`.
++#[inline(always)]
++const fn shl_wrapping<T: ArbitraryInt>(a: T, amount: u32) -> T {
++    // SAFETY: the amount is below `T::BITS`.
++    unsafe { intrinsics::unchecked_shl(a, amount % T::BITS) }
++}
++
++/// `a >> (amount % T::BITS)`, arithmetic for a signed `T`.
++#[inline(always)]
++const fn shr_wrapping<T: ArbitraryInt>(a: T, amount: u32) -> T {
++    // SAFETY: the amount is below `T::BITS`.
++    unsafe { intrinsics::unchecked_shr(a, amount % T::BITS) }
++}
++
++/// `base` to the power `exp` wrapped, and whether it overflowed, by squaring as core's
++/// `overflowing_pow` does.
++#[inline]
++const fn pow_overflowing<T: ArbitraryInt>(base: T, exp: u32) -> (T, bool) {
++    if <T as Shape>::SIGNED && T::BITS == 1 {
++        // `i1` holds `0` and `-1` but no `1`: `0` to a power other than `0` is `0`, `-1` to an
++        // odd power is `-1`, and every other power is `1`, which wraps to `-1`. Squaring would
++        // see `-1 * -1` overflow even where the power fits.
++        return if exp != 0 && is_zero(base) { (base, false) } else { (narrow(-1), exp % 2 == 0) };
++    }
++    let mut overflowed = false;
++    let (mut acc, mut base, mut exp) = (narrow::<T>(1), base, exp);
++    while exp > 0 {
++        if exp & 1 == 1 {
++            let (product, o) = intrinsics::mul_with_overflow(acc, base);
++            acc = product;
++            overflowed |= o;
++        }
++        exp >>= 1;
++        if exp > 0 {
++            let (square, o) = intrinsics::mul_with_overflow(base, base);
++            base = square;
++            overflowed |= o;
++        }
++    }
++    (acc, overflowed)
++}
++
++/// `a + b` of `Add`: it panics on overflow when the calling crate checks overflow.
++#[inline]
++#[track_caller]
++#[rustc_inherit_overflow_checks]
++const fn op_add<T: ArbitraryInt>(a: T, b: T) -> T {
++    let (sum, overflowed) = intrinsics::add_with_overflow(a, b);
++    if intrinsics::overflow_checks() && overflowed {
++        fail::<T>("attempt to add with overflow")
++    }
++    sum
++}
++
++/// `a - b` of `Sub`: it panics on overflow when the calling crate checks overflow.
++#[inline]
++#[track_caller]
++#[rustc_inherit_overflow_checks]
++const fn op_sub<T: ArbitraryInt>(a: T, b: T) -> T {
++    let (difference, overflowed) = intrinsics::sub_with_overflow(a, b);
++    if intrinsics::overflow_checks() && overflowed {
++        fail::<T>("attempt to subtract with overflow")
++    }
++    difference
++}
++
++/// `a * b` of `Mul`: it panics on overflow when the calling crate checks overflow.
++#[inline]
++#[track_caller]
++#[rustc_inherit_overflow_checks]
++const fn op_mul<T: ArbitraryInt>(a: T, b: T) -> T {
++    let (product, overflowed) = intrinsics::mul_with_overflow(a, b);
++    if intrinsics::overflow_checks() && overflowed {
++        fail::<T>("attempt to multiply with overflow")
++    }
++    product
++}
++
++/// `a / b` of `Div`: it always panics on a zero `b` and on `MIN / -1`.
++#[inline]
++#[track_caller]
++const fn op_div<T: ArbitraryInt>(a: T, b: T) -> T {
++    match div_overflowing(a, b) {
++        (quotient, false) => quotient,
++        _ => fail::<T>("attempt to divide with overflow"),
++    }
++}
++
++/// `a % b` of `Rem`: it always panics on a zero `b` and on `MIN % -1`.
++#[inline]
++#[track_caller]
++const fn op_rem<T: ArbitraryInt>(a: T, b: T) -> T {
++    match rem_overflowing(a, b) {
++        (remainder, false) => remainder,
++        _ => fail::<T>("attempt to calculate the remainder with overflow"),
++    }
++}
++
++/// `-a` of `Neg`: it panics on overflow (`-MIN`) when the calling crate checks overflow.
++#[inline]
++#[track_caller]
++#[rustc_inherit_overflow_checks]
++const fn op_neg<T: ArbitraryInt>(a: T) -> T {
++    let (negated, overflowed) = neg_overflowing(a);
++    if intrinsics::overflow_checks() && overflowed {
++        fail::<T>("attempt to negate with overflow")
++    }
++    negated
++}
++
++/// `!a` of `Not`.
++#[inline(always)]
++const fn op_not<T: ArbitraryInt>(a: T) -> T {
++    narrow(!wide(a))
++}
++
++/// `a & b` of `BitAnd`.
++#[inline(always)]
++const fn op_bitand<T: ArbitraryInt>(a: T, b: T) -> T {
++    narrow(wide(a) & wide(b))
++}
++
++/// `a | b` of `BitOr`.
++#[inline(always)]
++const fn op_bitor<T: ArbitraryInt>(a: T, b: T) -> T {
++    narrow(wide(a) | wide(b))
++}
++
++/// `a ^ b` of `BitXor`.
++#[inline(always)]
++const fn op_bitxor<T: ArbitraryInt>(a: T, b: T) -> T {
++    narrow(wide(a) ^ wide(b))
++}
++
++/// `a << amount` of `Shl`, `amount` an unsigned number of its own type's width (`-1i32` is
++/// `u32::MAX`): it panics when `amount` is `T::BITS` or more and the calling crate checks
++/// overflow, and shifts by `amount % T::BITS` otherwise.
++#[inline]
++#[track_caller]
++#[rustc_inherit_overflow_checks]
++const fn op_shl<T: ArbitraryInt>(a: T, amount: u128) -> T {
++    let bits = T::BITS as u128;
++    if intrinsics::overflow_checks() && amount >= bits {
++        fail::<T>("attempt to shift left with overflow")
++    }
++    shl_wrapping(a, (amount % bits) as u32)
++}
++
++/// `a >> amount` of `Shr`, as [`op_shl`].
++#[inline]
++#[track_caller]
++#[rustc_inherit_overflow_checks]
++const fn op_shr<T: ArbitraryInt>(a: T, amount: u128) -> T {
++    let bits = T::BITS as u128;
++    if intrinsics::overflow_checks() && amount >= bits {
++        fail::<T>("attempt to shift right with overflow")
++    }
++    shr_wrapping(a, (amount % bits) as u32)
++}
++
++/// `impl $Op<$R> for $L` (given) forwarded to its reference forms: `&$L op $R`, `$L op &$R`,
++/// `&$L op &$R`, `$L op= $R` and `$L op= &$R`.
++macro_rules! arbitrary_int_ref_forms {
++    ([$($g:tt)*] $Op:ident $op:ident $OpAssign:ident $op_assign:ident, $L:ty, $R:ty) => {
++        #[stable(feature = "blaze_arbitrary_ints", since = "CURRENT_RUSTC_VERSION")]
++        #[rustc_const_unstable(feature = "const_ops", issue = "143802")]
++        const impl<$($g)*> $Op<$R> for &$L {
++            type Output = <$L as $Op<$R>>::Output;
++
++            #[inline]
++            #[track_caller]
++            #[rustc_inherit_overflow_checks]
++            fn $op(self, rhs: $R) -> <$L as $Op<$R>>::Output {
++                $Op::$op(*self, rhs)
++            }
++        }
++
++        #[stable(feature = "blaze_arbitrary_ints", since = "CURRENT_RUSTC_VERSION")]
++        #[rustc_const_unstable(feature = "const_ops", issue = "143802")]
++        const impl<$($g)*> $Op<&$R> for $L {
++            type Output = <$L as $Op<$R>>::Output;
++
++            #[inline]
++            #[track_caller]
++            #[rustc_inherit_overflow_checks]
++            fn $op(self, rhs: &$R) -> <$L as $Op<$R>>::Output {
++                $Op::$op(self, *rhs)
++            }
++        }
++
++        #[stable(feature = "blaze_arbitrary_ints", since = "CURRENT_RUSTC_VERSION")]
++        #[rustc_const_unstable(feature = "const_ops", issue = "143802")]
++        const impl<$($g)*> $Op<&$R> for &$L {
++            type Output = <$L as $Op<$R>>::Output;
++
++            #[inline]
++            #[track_caller]
++            #[rustc_inherit_overflow_checks]
++            fn $op(self, rhs: &$R) -> <$L as $Op<$R>>::Output {
++                $Op::$op(*self, *rhs)
++            }
++        }
++
++        #[stable(feature = "blaze_arbitrary_ints", since = "CURRENT_RUSTC_VERSION")]
++        #[rustc_const_unstable(feature = "const_ops", issue = "143802")]
++        const impl<$($g)*> $OpAssign<$R> for $L {
++            #[inline]
++            #[track_caller]
++            #[rustc_inherit_overflow_checks]
++            fn $op_assign(&mut self, rhs: $R) {
++                *self = $Op::$op(*self, rhs);
++            }
++        }
++
++        #[stable(feature = "blaze_arbitrary_ints", since = "CURRENT_RUSTC_VERSION")]
++        #[rustc_const_unstable(feature = "const_ops", issue = "143802")]
++        const impl<$($g)*> $OpAssign<&$R> for $L {
++            #[inline]
++            #[track_caller]
++            #[rustc_inherit_overflow_checks]
++            fn $op_assign(&mut self, rhs: &$R) {
++                *self = $Op::$op(*self, *rhs);
++            }
++        }
++    };
++}
++
++/// `impl<T: ArbitraryInt> $Op for T` by `$f`, with its reference and assign forms.
++macro_rules! arbitrary_int_binops {
++    ($($Op:ident $op:ident $OpAssign:ident $op_assign:ident => $f:ident;)*) => {$(
++        #[stable(feature = "blaze_arbitrary_ints", since = "CURRENT_RUSTC_VERSION")]
++        #[rustc_const_unstable(feature = "const_ops", issue = "143802")]
++        const impl<T: ArbitraryInt> $Op for T {
++            type Output = T;
++
++            #[inline]
++            #[track_caller]
++            #[rustc_inherit_overflow_checks]
++            fn $op(self, rhs: T) -> T {
++                $f(self, rhs)
++            }
++        }
++
++        arbitrary_int_ref_forms! { [T: ArbitraryInt] $Op $op $OpAssign $op_assign, T, T }
++    )*};
++}
++
++arbitrary_int_binops! {
++    Add add AddAssign add_assign => op_add;
++    Sub sub SubAssign sub_assign => op_sub;
++    Mul mul MulAssign mul_assign => op_mul;
++    Div div DivAssign div_assign => op_div;
++    Rem rem RemAssign rem_assign => op_rem;
++    BitAnd bitand BitAndAssign bitand_assign => op_bitand;
++    BitOr bitor BitOrAssign bitor_assign => op_bitor;
++    BitXor bitxor BitXorAssign bitxor_assign => op_bitxor;
++}
++
++#[stable(feature = "blaze_arbitrary_ints", since = "CURRENT_RUSTC_VERSION")]
++#[rustc_const_unstable(feature = "const_ops", issue = "143802")]
++const impl<T: ArbitrarySigned> Neg for T {
++    type Output = T;
++
++    #[inline]
++    #[track_caller]
++    #[rustc_inherit_overflow_checks]
++    fn neg(self) -> T {
++        op_neg(self)
++    }
++}
++
++#[stable(feature = "blaze_arbitrary_ints", since = "CURRENT_RUSTC_VERSION")]
++#[rustc_const_unstable(feature = "const_ops", issue = "143802")]
++const impl<T: ArbitrarySigned> Neg for &T {
++    type Output = T;
++
++    #[inline]
++    #[track_caller]
++    #[rustc_inherit_overflow_checks]
++    fn neg(self) -> T {
++        op_neg(*self)
++    }
++}
++
++#[stable(feature = "blaze_arbitrary_ints", since = "CURRENT_RUSTC_VERSION")]
++#[rustc_const_unstable(feature = "const_ops", issue = "143802")]
++const impl<T: ArbitraryInt> Not for T {
++    type Output = T;
++
++    #[inline]
++    fn not(self) -> T {
++        op_not(self)
++    }
++}
++
++#[stable(feature = "blaze_arbitrary_ints", since = "CURRENT_RUSTC_VERSION")]
++#[rustc_const_unstable(feature = "const_ops", issue = "143802")]
++const impl<T: ArbitraryInt> Not for &T {
++    type Output = T;
++
++    #[inline]
++    fn not(self) -> T {
++        op_not(*self)
++    }
++}
++
++/// `impl Shl<$R> for T` and `impl Shr<$R> for T` of an arbitrary width `T`, with their reference
++/// and assign forms; `$amount` reads the amount `$x` as an unsigned number of its own width.
++macro_rules! arbitrary_int_shifts {
++    ($([$($g:tt)*] $R:ty => |$x:ident| $amount:expr;)*) => {$(
++        #[stable(feature = "blaze_arbitrary_ints", since = "CURRENT_RUSTC_VERSION")]
++        #[rustc_const_unstable(feature = "const_ops", issue = "143802")]
++        const impl<T: ArbitraryInt, $($g)*> Shl<$R> for T {
++            type Output = T;
++
++            #[inline]
++            #[track_caller]
++            #[rustc_inherit_overflow_checks]
++            fn shl(self, $x: $R) -> T {
++                op_shl(self, $amount)
++            }
++        }
++
++        #[stable(feature = "blaze_arbitrary_ints", since = "CURRENT_RUSTC_VERSION")]
++        #[rustc_const_unstable(feature = "const_ops", issue = "143802")]
++        const impl<T: ArbitraryInt, $($g)*> Shr<$R> for T {
++            type Output = T;
++
++            #[inline]
++            #[track_caller]
++            #[rustc_inherit_overflow_checks]
++            fn shr(self, $x: $R) -> T {
++                op_shr(self, $amount)
++            }
++        }
++
++        arbitrary_int_ref_forms! { [T: ArbitraryInt, $($g)*] Shl shl ShlAssign shl_assign, T, $R }
++        arbitrary_int_ref_forms! { [T: ArbitraryInt, $($g)*] Shr shr ShrAssign shr_assign, T, $R }
++    )*};
++}
++
++arbitrary_int_shifts! {
++    [S: ArbitraryInt] S => |rhs| pattern(rhs);
++    [] u8 => |rhs| rhs as u128;
++    [] u16 => |rhs| rhs as u128;
++    [] u32 => |rhs| rhs as u128;
++    [] u64 => |rhs| rhs as u128;
++    [] u128 => |rhs| rhs;
++    [] usize => |rhs| rhs as u128;
++    [] i8 => |rhs| rhs as u8 as u128;
++    [] i16 => |rhs| rhs as u16 as u128;
++    [] i32 => |rhs| rhs as u32 as u128;
++    [] i64 => |rhs| rhs as u64 as u128;
++    [] i128 => |rhs| rhs as u128;
++    [] isize => |rhs| rhs as usize as u128;
++}
++
++/// `impl<S: ArbitraryInt> Shl<S> for $t` and `Shr` of the standard integers, with their
++/// reference and assign forms: a standard integer shifted by an arbitrary width, with the
++/// standard integer's words when it overflows.
++macro_rules! shifts_by_arbitrary_int {
++    ($($t:ty)*) => {$(
++        #[stable(feature = "blaze_arbitrary_ints", since = "CURRENT_RUSTC_VERSION")]
++        #[rustc_const_unstable(feature = "const_ops", issue = "143802")]
++        const impl<S: ArbitraryInt> Shl<S> for $t {
++            type Output = $t;
++
++            #[inline]
++            #[track_caller]
++            #[rustc_inherit_overflow_checks]
++            fn shl(self, rhs: S) -> $t {
++                let (amount, bits) = (pattern(rhs), <$t>::BITS as u128);
++                if intrinsics::overflow_checks() && amount >= bits {
++                    panic!("attempt to shift left with overflow")
++                }
++                self.wrapping_shl((amount % bits) as u32)
++            }
++        }
++
++        #[stable(feature = "blaze_arbitrary_ints", since = "CURRENT_RUSTC_VERSION")]
++        #[rustc_const_unstable(feature = "const_ops", issue = "143802")]
++        const impl<S: ArbitraryInt> Shr<S> for $t {
++            type Output = $t;
++
++            #[inline]
++            #[track_caller]
++            #[rustc_inherit_overflow_checks]
++            fn shr(self, rhs: S) -> $t {
++                let (amount, bits) = (pattern(rhs), <$t>::BITS as u128);
++                if intrinsics::overflow_checks() && amount >= bits {
++                    panic!("attempt to shift right with overflow")
++                }
++                self.wrapping_shr((amount % bits) as u32)
++            }
++        }
++
++        arbitrary_int_ref_forms! { [S: ArbitraryInt] Shl shl ShlAssign shl_assign, $t, S }
++        arbitrary_int_ref_forms! { [S: ArbitraryInt] Shr shr ShrAssign shr_assign, $t, S }
++    )*};
++}
++
++shifts_by_arbitrary_int! { u8 u16 u32 u64 u128 usize i8 i16 i32 i64 i128 isize }
++
++#[stable(feature = "blaze_arbitrary_ints", since = "CURRENT_RUSTC_VERSION")]
++#[rustc_const_unstable(feature = "const_cmp", issue = "143800")]
++const impl<T: ArbitraryInt> PartialEq for T {
++    #[inline]
++    fn eq(&self, other: &T) -> bool {
++        wide(*self) == wide(*other)
++    }
++
++    #[inline]
++    fn ne(&self, other: &T) -> bool {
++        wide(*self) != wide(*other)
++    }
++}
++
++#[stable(feature = "blaze_arbitrary_ints", since = "CURRENT_RUSTC_VERSION")]
++#[rustc_const_unstable(feature = "const_cmp", issue = "143800")]
++const impl<T: ArbitraryInt> Eq for T {}
++
++#[stable(feature = "blaze_arbitrary_ints", since = "CURRENT_RUSTC_VERSION")]
++#[rustc_const_unstable(feature = "const_cmp", issue = "143800")]
++const impl<T: ArbitraryInt> PartialOrd for T {
++    #[inline]
++    fn partial_cmp(&self, other: &T) -> Option<Ordering> {
++        Some(intrinsics::three_way_compare(wide(*self), wide(*other)))
++    }
++
++    #[inline]
++    fn lt(&self, other: &T) -> bool {
++        wide(*self) < wide(*other)
++    }
++
++    #[inline]
++    fn le(&self, other: &T) -> bool {
++        wide(*self) <= wide(*other)
++    }
++
++    #[inline]
++    fn gt(&self, other: &T) -> bool {
++        wide(*self) > wide(*other)
++    }
++
++    #[inline]
++    fn ge(&self, other: &T) -> bool {
++        wide(*self) >= wide(*other)
++    }
++}
++
++#[stable(feature = "blaze_arbitrary_ints", since = "CURRENT_RUSTC_VERSION")]
++#[rustc_const_unstable(feature = "const_cmp", issue = "143800")]
++const impl<T: ArbitraryInt> Ord for T {
++    #[inline]
++    fn cmp(&self, other: &T) -> Ordering {
++        intrinsics::three_way_compare(wide(*self), wide(*other))
++    }
++}
++
++#[stable(feature = "blaze_arbitrary_ints", since = "CURRENT_RUSTC_VERSION")]
++#[rustc_const_unstable(feature = "const_clone", issue = "142757")]
++const impl<T: ArbitraryInt> Clone for T {
++    #[inline(always)]
++    fn clone(&self) -> T {
++        *self
++    }
++}
++
++#[doc(hidden)]
++#[unstable(feature = "trivial_clone", issue = "none")]
++#[rustc_const_unstable(feature = "const_clone", issue = "142757")]
++const unsafe impl<T: ArbitraryInt> TrivialClone for T {}
++
++#[stable(feature = "blaze_arbitrary_ints", since = "CURRENT_RUSTC_VERSION")]
++#[rustc_const_unstable(feature = "const_default", issue = "143894")]
++const impl<T: ArbitraryInt> Default for T {
++    /// Returns the default value of `0`.
++    #[inline(always)]
++    fn default() -> T {
++        narrow(0)
++    }
++}
++
++#[stable(feature = "blaze_arbitrary_ints", since = "CURRENT_RUSTC_VERSION")]
++impl<T: ArbitraryInt> Hash for T {
++    #[inline]
++    fn hash<H: Hasher>(&self, state: &mut H) {
++        // The value's storage, as a standard integer of the same size hashes.
++        let bits = bits(*self);
++        match mem::size_of::<T>() {
++            1 => state.write_u8(bits as u8),
++            2 => state.write_u16(bits as u16),
++            4 => state.write_u32(bits as u32),
++            8 => state.write_u64(bits as u64),
++            _ => state.write_u128(bits),
++        }
++    }
++}
++
++#[stable(feature = "blaze_arbitrary_ints", since = "CURRENT_RUSTC_VERSION")]
++impl<T: ArbitraryInt> fmt::Display for T {
++    #[inline]
++    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
++        fmt::Display::fmt(&wide(*self), f)
++    }
++}
++
++#[stable(feature = "blaze_arbitrary_ints", since = "CURRENT_RUSTC_VERSION")]
++impl<T: ArbitraryInt> fmt::Debug for T {
++    #[inline]
++    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
++        match f.options().get_debug_as_hex() {
++            Some(fmt::DebugAsHex::Lower) => fmt::LowerHex::fmt(self, f),
++            Some(fmt::DebugAsHex::Upper) => fmt::UpperHex::fmt(self, f),
++            None => fmt::Display::fmt(self, f),
++        }
++    }
++}
++
++/// `impl<T: ArbitraryInt> fmt::$Trait for T`: the value's `BITS` bits, as a negative value of a
++/// standard signed integer is written in its two's complement.
++macro_rules! arbitrary_int_radix_fmt {
++    ($($Trait:ident)*) => {$(
++        #[stable(feature = "blaze_arbitrary_ints", since = "CURRENT_RUSTC_VERSION")]
++        impl<T: ArbitraryInt> fmt::$Trait for T {
++            #[inline]
++            fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
++                fmt::$Trait::fmt(&pattern(*self), f)
++            }
++        }
++    )*};
++}
++
++arbitrary_int_radix_fmt! { LowerHex UpperHex Binary Octal }
++
++#[stable(feature = "blaze_arbitrary_ints", since = "CURRENT_RUSTC_VERSION")]
++#[rustc_const_unstable(feature = "const_convert", issue = "143773")]
++const impl<S: Copy, D: IntFrom<S>> From<S> for D {
++    /// Converts `value` losslessly: every value of `S` is one of `D`.
++    #[inline(always)]
++    fn from(value: S) -> D {
++        intrinsics::blaze_int_cast::<S, D>(value)
++    }
++}
++
++#[stable(feature = "blaze_arbitrary_ints", since = "CURRENT_RUSTC_VERSION")]
++#[rustc_const_unstable(feature = "const_convert", issue = "143773")]
++const impl<S: Copy, D: IntTryFrom<S>> TryFrom<S> for D {
++    type Error = TryFromIntError;
++
++    /// Converts `value` when it is a value of `D`, and errs otherwise.
++    #[inline]
++    fn try_from(value: S) -> Result<D, TryFromIntError> {
++        let target = intrinsics::blaze_int_cast::<S, D>(value);
++        let back = intrinsics::blaze_int_cast::<D, S>(target);
++        if bits(back) == bits(value) && negative(target) == negative(value) {
++            Ok(target)
++        } else if negative(value) {
++            Err(TryFromIntError(IntErrorKind::NegOverflow))
++        } else {
++            Err(TryFromIntError(IntErrorKind::PosOverflow))
++        }
++    }
++}
++
++/// The byte methods of the arbitrary widths that are a whole number of bytes, `$bytes` of
++/// them, each held in the standard integer `$storage`.
++macro_rules! arbitrary_int_bytes {
++    ($($t:ident $storage:ident $bytes:literal;)*) => {$(
++        impl $t {
++            /// The memory representation of this integer as a byte array in little-endian
++            /// byte order.
++            #[stable(feature = "blaze_arbitrary_ints", since = "CURRENT_RUSTC_VERSION")]
++            #[rustc_const_stable(feature = "blaze_arbitrary_ints", since = "CURRENT_RUSTC_VERSION")]
++            #[must_use = "this returns the result of the operation, without modifying the original"]
++            #[inline]
++            pub const fn to_le_bytes(self) -> [u8; $bytes] {
++                let all = (self as $storage).to_le_bytes();
++                let mut bytes = [0; $bytes];
++                let mut at = 0;
++                while at < $bytes {
++                    bytes[at] = all[at];
++                    at += 1;
++                }
++                bytes
++            }
++
++            /// The memory representation of this integer as a byte array in big-endian
++            /// (network) byte order.
++            #[stable(feature = "blaze_arbitrary_ints", since = "CURRENT_RUSTC_VERSION")]
++            #[rustc_const_stable(feature = "blaze_arbitrary_ints", since = "CURRENT_RUSTC_VERSION")]
++            #[must_use = "this returns the result of the operation, without modifying the original"]
++            #[inline]
++            pub const fn to_be_bytes(self) -> [u8; $bytes] {
++                let all = (self as $storage).to_be_bytes();
++                let skip = all.len() - $bytes;
++                let mut bytes = [0; $bytes];
++                let mut at = 0;
++                while at < $bytes {
++                    bytes[at] = all[skip + at];
++                    at += 1;
++                }
++                bytes
++            }
++
++            /// The memory representation of this integer as a byte array in the target's
++            /// byte order.
++            #[stable(feature = "blaze_arbitrary_ints", since = "CURRENT_RUSTC_VERSION")]
++            #[rustc_const_stable(feature = "blaze_arbitrary_ints", since = "CURRENT_RUSTC_VERSION")]
++            #[must_use = "this returns the result of the operation, without modifying the original"]
++            #[inline]
++            pub const fn to_ne_bytes(self) -> [u8; $bytes] {
++                if cfg!(target_endian = "little") { self.to_le_bytes() } else { self.to_be_bytes() }
++            }
++
++            /// The integer whose representation is `bytes` in little-endian byte order.
++            #[stable(feature = "blaze_arbitrary_ints", since = "CURRENT_RUSTC_VERSION")]
++            #[rustc_const_stable(feature = "blaze_arbitrary_ints", since = "CURRENT_RUSTC_VERSION")]
++            #[must_use]
++            #[inline]
++            pub const fn from_le_bytes(bytes: [u8; $bytes]) -> $t {
++                let mut all = (0 as $storage).to_le_bytes();
++                let mut at = 0;
++                while at < $bytes {
++                    all[at] = bytes[at];
++                    at += 1;
++                }
++                // The cast keeps the low `$bytes` bytes, extended by the type's sign.
++                <$storage>::from_le_bytes(all) as $t
++            }
++
++            /// The integer whose representation is `bytes` in big-endian (network) byte order.
++            #[stable(feature = "blaze_arbitrary_ints", since = "CURRENT_RUSTC_VERSION")]
++            #[rustc_const_stable(feature = "blaze_arbitrary_ints", since = "CURRENT_RUSTC_VERSION")]
++            #[must_use]
++            #[inline]
++            pub const fn from_be_bytes(bytes: [u8; $bytes]) -> $t {
++                let mut all = (0 as $storage).to_be_bytes();
++                let skip = all.len() - $bytes;
++                let mut at = 0;
++                while at < $bytes {
++                    all[skip + at] = bytes[at];
++                    at += 1;
++                }
++                <$storage>::from_be_bytes(all) as $t
++            }
++
++            /// The integer whose representation is `bytes` in the target's byte order.
++            #[stable(feature = "blaze_arbitrary_ints", since = "CURRENT_RUSTC_VERSION")]
++            #[rustc_const_stable(feature = "blaze_arbitrary_ints", since = "CURRENT_RUSTC_VERSION")]
++            #[must_use]
++            #[inline]
++            pub const fn from_ne_bytes(bytes: [u8; $bytes]) -> $t {
++                if cfg!(target_endian = "little") {
++                    Self::from_le_bytes(bytes)
++                } else {
++                    Self::from_be_bytes(bytes)
++                }
++            }
++        }
++    )*};
++}
++
++arbitrary_int_bytes! {
++    u24 u32 3; i24 i32 3;
++    u40 u64 5; i40 i64 5;
++    u48 u64 6; i48 i64 6;
++    u56 u64 7; i56 i64 7;
++    u72 u128 9; i72 i128 9;
++    u80 u128 10; i80 i128 10;
++    u88 u128 11; i88 i128 11;
++    u96 u128 12; i96 i128 12;
++    u104 u128 13; i104 i128 13;
++    u112 u128 14; i112 i128 14;
++    u120 u128 15; i120 i128 15;
++}
+diff --git a/core/src/num/mod.rs b/core/src/num/mod.rs
+index 57f0015be2c3a7c6243cf96b574df096ed1baf5f..d2d6afddd0b80c199e6457a7e43299dcc9e11e17 100644
+--- a/core/src/num/mod.rs
++++ b/core/src/num/mod.rs
+@@ -57,6 +57,10 @@ mod wrapping;
+ #[doc(hidden)]
+ pub mod niche_types;
+ 
++// blaze: the integers of any width of `#![blaze::arbitrary_ints]`.
++#[stable(feature = "blaze_arbitrary_ints", since = "CURRENT_RUSTC_VERSION")]
++pub mod arbitrary;
++
+ #[unstable(feature = "f16b", issue = "160630")]
+ pub use bfloat::f16b;
+ #[unstable(feature = "complex_numbers", issue = "154023")]
+diff --git a/core/src/reflect.rs b/core/src/reflect.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..72323626b20ccb381968d6b9b65d2fa427a4c951
+--- /dev/null
++++ b/core/src/reflect.rs
+@@ -0,0 +1,443 @@
++//! Compile-time reflection over fields, variants and functions: blaze's `blaze_comptime`
++//! extension (docs/v2/plan/design/comptime.md, phase 2).
++//!
++//! This module is blaze's, not the Rust project's (`library/UPSTREAM` lists it among blaze's
++//! changes to the standard library). Every item is unstable under `blaze_comptime`, so a crate
++//! that does not write `#![feature(blaze_comptime)]` can name none of them, and nothing here
++//! changes what any other item of `core` does. rustc has no such feature (E0635) and no such
++//! module, so a program that uses it is refused there, never built differently.
++//!
++//! What generic code ranges over:
++//!
++//! - [`Field<Base>`]: `F` is a field of `Base`. Its types are nightly's field representing
++//!   types (`core::field::FieldRepresentingType<T, VARIANT, FIELD>`), so a reflected field's
++//!   type is `<F as core::field::Field>::Type` and its offset `<F as core::field::Field>::OFFSET`.
++//!   `for<F: Field<T>> F::Type: Hash` reads "the type of every field of `T` is `Hash`".
++//! - [`Variant<Base>`]: `V` is a variant of the enum `Base`. Its types are
++//!   [`VariantRepresentingType<Base, VARIANT>`]; the fields of the variant are the fields of its
++//!   view, `V::View` ([`VariantOf<Base, VARIANT>`]): `for<V: Variant<T>, F: Field<V::View>>`.
++//! - [`Marked<M>`] and [`Unmarked<M>`] narrow a field binder to the fields written (or not)
++//!   `#[blaze::mark(M)]`; [`Fields::marked`] and [`Fields::unmarked`] narrow a `for const` loop
++//!   the same way.
++//!
++//! Every trait here is answered by blaze's trait solver and none may be implemented by hand
++//! (`#[rustc_deny_explicit_impl]`). Their constants are filled by blaze's const evaluator,
++//! through the intrinsics at the end of this file, and are only ever evaluated at compile time:
++//! each is a constant's initializer or an inline `const { .. }`, as `core::field::Field::OFFSET`
++//! is, so no call of them reaches code generation.
++
++use crate::any::TypeId;
++use crate::marker::{DiscriminantKind, PhantomData};
++use crate::{fmt, mem};
++
++/// A struct or tuple whose fields reflection may read and write: one whose every field is
++/// `pub`, or a struct written `#[blaze::reflect]`, and the view [`VariantOf<E, V>`] of an
++/// enum's variant. Unions are not (no field can be read safely), nor are `repr(packed)` structs
++/// (a borrow of a reflected field could be unaligned).
++///
++/// # Safety
++///
++/// Given a valid `Self`, each of its fields that [`fields_of::<Self>()`](fields_of) yields is a
++/// valid value of the field's type at the field's offset. Only the trait solver implements it.
++#[lang = "blaze_struct"]
++#[rustc_deny_explicit_impl]
++#[rustc_dyn_incompatible_trait]
++#[unstable(feature = "blaze_comptime", issue = "none")]
++pub unsafe trait Struct {
++    /// The struct's identifier, as `#[derive(Debug)]` prints it (`Point` for `a::Point<u8>`);
++    /// the variant's for a [`VariantOf`]; empty for a tuple.
++    const NAME: &'static str = intrinsics::blaze_adt_name::<Self>();
++}
++
++/// An enum. Every enum is one: a variant's fields are as visible as the enum.
++///
++/// # Safety
++///
++/// `Self` is an enum, and each [`Variant<Self>`]'s view is a valid way to read a value of
++/// `Self` whose discriminant is that variant's. Only the trait solver implements it.
++#[lang = "blaze_enum"]
++#[rustc_deny_explicit_impl]
++#[rustc_dyn_incompatible_trait]
++#[unstable(feature = "blaze_comptime", issue = "none")]
++pub unsafe trait Enum: Sized {
++    /// The enum's identifier, as `#[derive(Debug)]` would name it (`Shape` for `a::Shape<u8>`).
++    const NAME: &'static str = intrinsics::blaze_adt_name::<Self>();
++}
++
++/// `Self` is a field of `Base`: what `for<F: Field<T>>` ranges over and the type of the
++/// constant a `for const f in fields_of::<T>()` loop binds.
++///
++/// Implemented by the trait solver for `FieldRepresentingType<T, 0, i>` with `Base = T` (a
++/// [`Struct`] or tuple, `i` below its field count) and for `FieldRepresentingType<T, v, i>`
++/// with `Base = VariantOf<T, v>` (a field of variant `v` of the enum `T`). Nightly's
++/// `<Self as core::field::Field>::Base` stays `T` in both: a field of an enum exists only in one
++/// variant, which is why the container here is the variant's view.
++///
++/// # Safety
++///
++/// As `core::field::Field`'s: given a valid `Base`, a valid `Self::Type` is at `Self::OFFSET`.
++#[lang = "blaze_field"]
++#[rustc_deny_explicit_impl]
++#[rustc_dyn_incompatible_trait]
++#[unstable(feature = "blaze_comptime", issue = "none")]
++pub const unsafe trait Field<Base: ?Sized>: crate::field::Field {
++    /// The field's place in its container's declaration order.
++    const INDEX: usize = intrinsics::blaze_field_index::<Self>();
++
++    /// The field's identifier; `"0"`, `"1"`, .. for a tuple's or a tuple struct's.
++    const NAME: &'static str = {
++        let frt = crate::intrinsics::reflection::type_id::<Self>();
++        crate::intrinsics::field_representing_type_name(frt)
++    };
++
++    /// The names of the field's `#[blaze::attr(name)]` attributes, in the order written.
++    const ATTRS: &'static [&'static str] = intrinsics::blaze_field_attrs::<Self>();
++
++    /// The field's identifier ([`Self::NAME`]).
++    fn name(self) -> &'static str {
++        Self::NAME
++    }
++
++    /// The field's place in declaration order ([`Self::INDEX`]).
++    fn index(self) -> usize {
++        Self::INDEX
++    }
++
++    /// Whether the field is written `#[blaze::attr(name)]`. For pruning a copy of a loop's body
++    /// with `if const { f.has_attr("skip") }`; a string never narrows a bound (see [`Marked`]).
++    fn has_attr(self, name: &str) -> bool {
++        let mut at = 0;
++        while at < Self::ATTRS.len() {
++            if same_str(Self::ATTRS[at], name) {
++                return true;
++            }
++            at += 1;
++        }
++        false
++    }
++}
++
++/// `Self` is a field written `#[blaze::mark(M)]`. `M` is a type, so a mark is a resolved path:
++/// a misspelt mark is an unresolved name, never a field quietly let through.
++/// `for<F: Field<T> + Marked<Key>> ..` ranges over the fields of `T` marked `Key`.
++#[lang = "blaze_marked"]
++#[rustc_deny_explicit_impl]
++#[rustc_dyn_incompatible_trait]
++#[unstable(feature = "blaze_comptime", issue = "none")]
++pub trait Marked<M: ?Sized>: crate::field::Field {}
++
++/// `Self` is a field not written `#[blaze::mark(M)]`: `for<F: Field<T> + Unmarked<Skip>> ..`
++/// ranges over the fields of `T` not marked `Skip`.
++#[lang = "blaze_unmarked"]
++#[rustc_deny_explicit_impl]
++#[rustc_dyn_incompatible_trait]
++#[unstable(feature = "blaze_comptime", issue = "none")]
++pub trait Unmarked<M: ?Sized>: crate::field::Field {}
++
++/// The variant `VARIANT` (its index in declaration order) of the enum `T`, as a type: what
++/// [`Variant<T>`] is implemented for and the type of the constant a
++/// `for const v in variants_of::<T>()` loop binds. Zero-sized; made only by the loop.
++#[lang = "blaze_variant_representing_type"]
++#[unstable(feature = "blaze_comptime", issue = "none")]
++pub struct VariantRepresentingType<T: ?Sized, const VARIANT: u32> {
++    // Invariant over `T`, as `FieldRepresentingType` is.
++    _phantom: PhantomData<fn(T) -> T>,
++}
++
++impl<T: ?Sized, const VARIANT: u32> Clone for VariantRepresentingType<T, VARIANT> {
++    fn clone(&self) -> Self {
++        *self
++    }
++}
++
++impl<T: ?Sized, const VARIANT: u32> Copy for VariantRepresentingType<T, VARIANT> {}
++
++impl<T: ?Sized, const VARIANT: u32> fmt::Debug for VariantRepresentingType<T, VARIANT> {
++    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
++        let type_name = const { crate::any::type_name::<T>() };
++        write!(f, "VariantRepresentingType<{type_name}, {VARIANT}>")
++    }
++}
++
++/// `Self` is a variant of the enum `Base`: what `for<V: Variant<T>>` ranges over. Implemented
++/// by the trait solver for `VariantRepresentingType<Base, v>`, `v` below `Base`'s variant count.
++///
++/// # Safety
++///
++/// `Self::View` is `VariantOf<Base, Self::INDEX>`, and `Self::DISCRIMINANT` is the
++/// discriminant of that variant: a `Base` whose discriminant it is may be read as a `View`.
++#[lang = "blaze_variant"]
++#[rustc_deny_explicit_impl]
++#[rustc_dyn_incompatible_trait]
++#[unstable(feature = "blaze_comptime", issue = "none")]
++pub const unsafe trait Variant<Base: Enum>: Copy + Send + Sync {
++    /// `VariantOf<Base, INDEX>`: a `Base` known to be this variant, whose fields
++    /// ([`fields_of::<V::View>()`](fields_of), `Field<V::View>`) are the variant's. The bound
++    /// is what lets generic code call `fields_of::<V::View>()` for a `V` it knows only as a
++    /// `Variant<T>`.
++    #[lang = "blaze_variant_view"]
++    type View: Struct;
++
++    /// The variant's place in declaration order.
++    const INDEX: usize = intrinsics::blaze_variant_index::<Self>();
++
++    /// The variant's identifier.
++    const NAME: &'static str = crate::intrinsics::reflection::type_id_variant_name(
++        crate::intrinsics::reflection::type_id::<Base>(),
++        Self::INDEX,
++    );
++
++    /// The discriminant of a `Base` that is this variant, as `discriminant_value` reads it.
++    const DISCRIMINANT: <Base as DiscriminantKind>::Discriminant =
++        intrinsics::blaze_variant_discriminant::<Self, Base>();
++
++    /// The variant's identifier ([`Self::NAME`]).
++    fn name(self) -> &'static str {
++        Self::NAME
++    }
++
++    /// The variant's place in declaration order ([`Self::INDEX`]).
++    fn index(self) -> usize {
++        Self::INDEX
++    }
++
++    /// The variant's fields, for `for const g in v.fields() { .. }` inside a
++    /// `for const v in variants_of::<T>()` loop, where `v`'s type has no name to write
++    /// `fields_of::<V::View>()` with.
++    fn fields(self) -> Fields<Self::View> {
++        fields_of::<Self::View>()
++    }
++
++    /// `value` as this variant, when it is this variant.
++    fn of(self, value: &Base) -> Option<&Self::View> {
++        if same_bytes(&crate::intrinsics::discriminant_value(value), &Self::DISCRIMINANT) {
++            // SAFETY: `View` is `VariantOf<Base, INDEX>`, `repr(transparent)` over `Base`, and
++            // `value`'s discriminant is the variant's (the trait's contract).
++            Some(unsafe { &*(value as *const Base as *const Self::View) })
++        } else {
++            None
++        }
++    }
++
++    /// `value` as this variant, when it is this variant.
++    fn of_mut(self, value: &mut Base) -> Option<&mut Self::View> {
++        if same_bytes(&crate::intrinsics::discriminant_value(value), &Self::DISCRIMINANT) {
++            // SAFETY: as in `of`; the borrow is `value`'s, so it is unique.
++            Some(unsafe { &mut *(value as *mut Base as *mut Self::View) })
++        } else {
++            None
++        }
++    }
++}
++
++/// A `T` known to be its variant `VARIANT`: the same address and layout as `T`
++/// (`repr(transparent)`), made only by [`Variant::of`] and [`Variant::of_mut`]. Its fields, to
++/// reflection, are the variant's: `x.[g]` on it is a downcast to the variant, then the field.
++#[lang = "blaze_variant_of"]
++#[repr(transparent)]
++#[unstable(feature = "blaze_comptime", issue = "none")]
++pub struct VariantOf<T: ?Sized, const VARIANT: u32> {
++    // Read only through reflection's projections (`x.[g]`), never by name.
++    #[allow(dead_code)]
++    value: T,
++}
++
++/// What `for const f in ..` iterates over the fields of `T`: zero-sized; the loop reads only its
++/// type. `P` is the filter, [`OnlyMarked`] and [`OnlyUnmarked`] links ending in `()` (none).
++#[lang = "blaze_fields"]
++#[unstable(feature = "blaze_comptime", issue = "none")]
++pub struct Fields<T: ?Sized, P = ()> {
++    _phantom: PhantomData<(fn(T) -> T, fn(P) -> P)>,
++}
++
++impl<T: ?Sized, P> Clone for Fields<T, P> {
++    fn clone(&self) -> Self {
++        *self
++    }
++}
++
++impl<T: ?Sized, P> Copy for Fields<T, P> {}
++
++impl<T: ?Sized, P> Fields<T, P> {
++    /// Only the fields written `#[blaze::mark(M)]`: the loop's field then also assumes
++    /// `F: Marked<M>`, so a bound `for<F: Field<T> + Marked<M>> ..` holds for it.
++    #[unstable(feature = "blaze_comptime", issue = "none")]
++    pub const fn marked<M: ?Sized>(self) -> Fields<T, OnlyMarked<M, P>> {
++        Fields { _phantom: PhantomData }
++    }
++
++    /// Only the fields not written `#[blaze::mark(M)]`: the loop's field then also assumes
++    /// `F: Unmarked<M>`.
++    #[unstable(feature = "blaze_comptime", issue = "none")]
++    pub const fn unmarked<M: ?Sized>(self) -> Fields<T, OnlyUnmarked<M, P>> {
++        Fields { _phantom: PhantomData }
++    }
++}
++
++/// A [`Fields`] filter: the fields [`Marked<M>`], and those `Rest` keeps. Never made.
++#[lang = "blaze_only_marked"]
++#[unstable(feature = "blaze_comptime", issue = "none")]
++pub struct OnlyMarked<M: ?Sized, Rest = ()> {
++    _phantom: PhantomData<(fn(M) -> M, fn(Rest) -> Rest)>,
++}
++
++/// A [`Fields`] filter: the fields [`Unmarked<M>`], and those `Rest` keeps. Never made.
++#[lang = "blaze_only_unmarked"]
++#[unstable(feature = "blaze_comptime", issue = "none")]
++pub struct OnlyUnmarked<M: ?Sized, Rest = ()> {
++    _phantom: PhantomData<(fn(M) -> M, fn(Rest) -> Rest)>,
++}
++
++/// What `for const v in ..` iterates over the variants of the enum `T`: zero-sized; the loop
++/// reads only its type.
++#[lang = "blaze_variants"]
++#[unstable(feature = "blaze_comptime", issue = "none")]
++pub struct Variants<T: ?Sized> {
++    _phantom: PhantomData<fn(T) -> T>,
++}
++
++impl<T: ?Sized> Clone for Variants<T> {
++    fn clone(&self) -> Self {
++        *self
++    }
++}
++
++impl<T: ?Sized> Copy for Variants<T> {}
++
++/// The fields of `T`, in declaration order, for `for const f in fields_of::<T>() { .. }`. For
++/// an enum's variant, `T` is its view: `fields_of::<V::View>()`.
++#[unstable(feature = "blaze_comptime", issue = "none")]
++pub const fn fields_of<T: ?Sized + Struct>() -> Fields<T> {
++    Fields { _phantom: PhantomData }
++}
++
++/// The variants of the enum `T`, in declaration order, for
++/// `for const v in variants_of::<T>() { .. }`.
++#[unstable(feature = "blaze_comptime", issue = "none")]
++pub const fn variants_of<T: Enum>() -> Variants<T> {
++    Variants { _phantom: PhantomData }
++}
++
++/// A function item's or a closure's type: the types whose code is known at compile time.
++/// Never a function pointer's. Implemented by the trait solver.
++///
++/// # Safety
++///
++/// `Self` is a fn item type (with its generic arguments) or a closure type. Only the trait
++/// solver implements it.
++#[lang = "blaze_fn_item"]
++#[rustc_deny_explicit_impl]
++#[rustc_dyn_incompatible_trait]
++#[unstable(feature = "blaze_comptime", issue = "none")]
++pub unsafe trait FnItem {}
++
++/// Const facts about a function item or a closure, from [`fn_info`].
++#[derive(Clone, Copy, Debug)]
++#[non_exhaustive]
++#[unstable(feature = "blaze_comptime", issue = "none")]
++pub struct FnInfo {
++    /// The function's identifier; a closure's is its enclosing function's.
++    pub name: &'static str,
++    /// The function's path, with its generic arguments, as `type_name` prints its item type.
++    pub path: &'static str,
++    /// The behaviour identity of the instance (`hir_ty_identity::fn_code_id`): what running it
++    /// can depend on, over everything it can call, so it changes when the function or any code
++    /// it can run changes, and not for a comment or a move. Code whose constants ask for the id
++    /// of code that runs them is refused, naming both, never given a guessed id.
++    pub code_id: [u8; 32],
++    /// The `TypeId`s of the inputs, in order.
++    pub inputs: &'static [TypeId],
++    /// The `TypeId` of the output.
++    pub output: TypeId,
++    /// Whether it is a `const fn` (a `const` closure).
++    pub is_const: bool,
++    /// Whether it is an `unsafe fn`.
++    pub is_unsafe: bool,
++}
++
++impl FnInfo {
++    /// Const facts about the function item or closure type `F`: a constant in every context,
++    /// runtime or const, as it is evaluated in a `const { .. }` for each instance of `F`.
++    #[unstable(feature = "blaze_comptime", issue = "none")]
++    pub const fn of<F: FnItem>() -> FnInfo {
++        const { intrinsics::blaze_fn_info::<F>() }
++    }
++}
++
++/// Const facts about the function item or closure `f` ([`FnInfo::of::<F>()`](FnInfo::of)).
++/// Taken by reference so that every closure qualifies, not only those that are `Copy`:
++/// `fn_info(&step).code_id`.
++#[unstable(feature = "blaze_comptime", issue = "none")]
++pub const fn fn_info<F: FnItem>(f: &F) -> FnInfo {
++    let _ = f;
++    FnInfo::of::<F>()
++}
++
++/// Whether `a` and `b` are the same bytes. For discriminants, which are integers, so every byte
++/// is initialized; `PartialEq` of a discriminant type is not usable in a `const` trait's body.
++const fn same_bytes<D>(a: &D, b: &D) -> bool {
++    let a = a as *const D as *const u8;
++    let b = b as *const D as *const u8;
++    let mut at = 0;
++    while at < mem::size_of::<D>() {
++        // SAFETY: both point to a `D` and `at` is below its size; a discriminant has no padding.
++        if unsafe { *a.add(at) != *b.add(at) } {
++            return false;
++        }
++        at += 1;
++    }
++    true
++}
++
++/// `a == b`, in a `const` body.
++const fn same_str(a: &str, b: &str) -> bool {
++    let (a, b) = (a.as_bytes(), b.as_bytes());
++    if a.len() != b.len() {
++        return false;
++    }
++    let mut at = 0;
++    while at < a.len() {
++        if a[at] != b[at] {
++            return false;
++        }
++        at += 1;
++    }
++    true
++}
++
++/// What blaze's const evaluator answers for reflection. Each is `#[rustc_comptime]` and called
++/// only from a constant's initializer or an inline `const { .. }`, so none reaches code
++/// generation. rustc has none of them.
++mod intrinsics {
++    /// The identifier of the struct, enum or variant view `T` ([`super::Struct::NAME`],
++    /// [`super::Enum::NAME`]): empty for a tuple, the variant's for a `VariantOf`.
++    #[rustc_intrinsic]
++    #[rustc_comptime]
++    pub(super) fn blaze_adt_name<T: ?Sized>() -> &'static str;
++
++    /// `FIELD` of the field representing type `F`: the field's place in declaration order.
++    #[rustc_intrinsic]
++    #[rustc_comptime]
++    pub(super) fn blaze_field_index<F: crate::field::Field>() -> usize;
++
++    /// The names of the `#[blaze::attr(name)]` attributes of the field `F` stands for.
++    #[rustc_intrinsic]
++    #[rustc_comptime]
++    pub(super) fn blaze_field_attrs<F: crate::field::Field>() -> &'static [&'static str];
++
++    /// `VARIANT` of the variant representing type `V`.
++    #[rustc_intrinsic]
++    #[rustc_comptime]
++    pub(super) fn blaze_variant_index<V>() -> usize;
++
++    /// The discriminant of the variant `V` (a `VariantRepresentingType<E, v>`) of `E`.
++    #[rustc_intrinsic]
++    #[rustc_comptime]
++    pub(super) fn blaze_variant_discriminant<V, E>()
++    -> <E as crate::marker::DiscriminantKind>::Discriminant;
++
++    /// [`super::FnInfo`] of the fn item or closure type `F`.
++    #[rustc_intrinsic]
++    #[rustc_comptime]
++    pub(super) fn blaze_fn_info<F>() -> super::FnInfo;
++}
+diff --git a/std/src/lib.rs b/std/src/lib.rs
+index 8ed3a46bf31895e6866dbdb054e617aed589a6b9..7d2632ee364fd4fc21eabb16cc242c62973ebd46 100644
+--- a/std/src/lib.rs
++++ b/std/src/lib.rs
+@@ -528,6 +528,9 @@ pub use core::convert;
+ pub use core::default;
+ #[unstable(feature = "field_projections", issue = "145383")]
+ pub use core::field;
++// blaze's compile-time reflection (`library/UPSTREAM` lists it among blaze's changes).
++#[unstable(feature = "blaze_comptime", issue = "none")]
++pub use core::reflect;
+ #[stable(feature = "futures_api", since = "1.36.0")]
+ pub use core::future;
+ #[stable(feature = "core_hint", since = "1.27.0")]
+diff --git a/std/src/num/mod.rs b/std/src/num/mod.rs
+index 9d713ab8128298f2a900a765b3c2d0d1b9d22f32..f65fa8f2e26bdab118b331bc3237984dcede4cd5 100644
+--- a/std/src/num/mod.rs
++++ b/std/src/num/mod.rs
+@@ -30,3 +30,6 @@ pub use core::num::{FpCategory, ParseFloatError, ParseIntError, TryFromIntError}
+ pub use core::num::{NonZeroI8, NonZeroI16, NonZeroI32, NonZeroI64, NonZeroI128, NonZeroIsize};
+ #[stable(feature = "nonzero", since = "1.28.0")]
+ pub use core::num::{NonZeroU8, NonZeroU16, NonZeroU32, NonZeroU64, NonZeroU128, NonZeroUsize};
++// blaze: the integers of any width of `#![blaze::arbitrary_ints]`.
++#[stable(feature = "blaze_arbitrary_ints", since = "CURRENT_RUSTC_VERSION")]
++pub use core::num::arbitrary;
+diff --git a/std/src/sys/env/unix.rs b/std/src/sys/env/unix.rs
+index f9ecec0c7304f362606e1accbc73b4c1278bcedf..886aa47c56a0a1687f27d81fcff17144f5bfaa80 100644
+--- a/std/src/sys/env/unix.rs
++++ b/std/src/sys/env/unix.rs
+@@ -68,9 +68,35 @@ pub fn env_read_lock() -> impl Drop {
+     ENV_LOCK.read().unwrap_or_else(PoisonError::into_inner)
+ }
+ 
++/// blaze: tells blaze's sandbox, when its interposer is loaded, that the environment is about to
++/// be read whole, so a traced run is keyed by all of it (`__blaze_environ_walked`, which only
++/// blaze's interposers define). Resolved at run time; where nothing defines it, nothing is called
++/// and the program does what it does without it.
++pub fn walked() {
++    cfg_select! {
++        all(target_os = "linux", target_env = "gnu") => {
++            crate::sys::weak::dlsym! { fn __blaze_environ_walked() -> (); }
++            if let Some(walked) = __blaze_environ_walked.get() {
++                // SAFETY: blaze's interposers define it as `void __blaze_environ_walked(void)`,
++                // which takes nothing and touches no memory of the caller's.
++                unsafe { walked() }
++            }
++        }
++        any(target_vendor = "apple", target_os = "linux", target_os = "android") => {
++            crate::sys::weak::weak! { fn __blaze_environ_walked() -> (); }
++            if let Some(walked) = __blaze_environ_walked.get() {
++                // SAFETY: as above, the interposer's `void __blaze_environ_walked(void)`.
++                unsafe { walked() }
++            }
++        }
++        _ => {}
++    }
++}
++
+ /// Returns a vector of (variable, value) byte-vector pairs for all the
+ /// environment variables of the current process.
+ pub fn env() -> Env {
++    walked();
+     unsafe {
+         let _guard = env_read_lock();
+         let mut result = Vec::new();
+diff --git a/std/src/sys/process/unix/unix.rs b/std/src/sys/process/unix/unix.rs
+index ab02c05ea49a957d0282087558d2b17c59c41b4b..ae5c7a7bdf0a68541cf76fa9f277980d353ea189 100644
+--- a/std/src/sys/process/unix/unix.rs
++++ b/std/src/sys/process/unix/unix.rs
+@@ -60,6 +60,10 @@ impl Command {
+         const CLOEXEC_MSG_FOOTER: [u8; 4] = *b"NOEX";
+ 
+         let envp = self.capture_env();
++        // blaze: the child is given `environ` whole.
++        if envp.is_none() {
++            sys::env::walked();
++        }
+ 
+         if self.saw_nul() {
+             return Err(io::const_error!(
+@@ -228,6 +232,10 @@ impl Command {
+ 
+     pub fn exec(&mut self, default: Stdio) -> io::Error {
+         let envp = self.capture_env();
++        // blaze: the program is given `environ` whole.
++        if envp.is_none() {
++            sys::env::walked();
++        }
+ 
+         if self.saw_nul() {
+             return io::const_error!(ErrorKind::InvalidInput, "nul byte found in provided data");

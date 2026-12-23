@@ -19,6 +19,7 @@ comptime {
     _ = @import("cas.zig");
     _ = @import("cli/deploy_cmd.zig");
     _ = @import("cli/env_cmd.zig");
+    _ = @import("cli/older.zig");
     _ = @import("cli/store_cmd.zig");
     _ = @import("cli/worker/client.zig");
     _ = @import("cli/worker/image.zig");
@@ -62,6 +63,7 @@ comptime {
     _ = @import("fast/chase_lev.zig");
     _ = @import("fast/general.zig");
     _ = @import("fast/meter.zig");
+    _ = @import("fast/passing.zig");
     _ = @import("fast/shape.zig");
     _ = @import("fast/squeeze.zig");
     _ = @import("fast/sync.zig");
@@ -114,6 +116,7 @@ comptime {
     _ = @import("project/files.zig");
     _ = @import("project/host_program.zig");
     _ = @import("project/image_room.zig");
+    _ = @import("project/inputs.zig");
     _ = @import("project/library_image.zig");
     _ = @import("project/library_names.zig");
     _ = @import("project/program_image.zig");
@@ -130,6 +133,7 @@ comptime {
     _ = @import("rust/body/lower/sugar.zig");
     _ = @import("rust/body/passes/mod.zig");
     _ = @import("rust/body/passes/product.zig");
+    _ = @import("rust/check.zig");
     _ = @import("rust/code/arrays.zig");
     _ = @import("rust/code/atomic_test.zig");
     _ = @import("rust/code/bench.zig");
@@ -325,6 +329,7 @@ comptime {
     _ = @import("rust/tests/unwinding.zig");
     _ = @import("rust/tests/witness.zig");
     _ = @import("rust/types/cache.zig");
+    _ = @import("rust/types/digest.zig");
     _ = @import("rust/types/fold.zig");
     _ = @import("rust/types/infer.zig");
     _ = @import("rust/types/learned.zig");

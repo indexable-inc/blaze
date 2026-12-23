@@ -356,7 +356,8 @@ main with all the others, so:
 
 Commit the work on a branch, write the pull request's text to a file, and run
 
-    tools/land.sh "What the change does" body.md
+    export PATH=$PWD/tools/bin:$PATH      # `zig build dev` in compiler/ builds the tools there
+    dev land "What the change does" body.md
 
 It rebases onto main, runs the compiler's gate when `compiler/` changed, pushes, opens the pull
 request and squash-merges it. It stops at the first failure.
@@ -368,9 +369,7 @@ request and squash-merges it. It stops at the first failure.
 
 ## The build that ships
 
-The release workflow (`.github/workflows/release.yaml`) uses the same stage-0 resolver
-as CI (`.github/actions/blaze/resolve.sh`). It installs the selected release and builds
-`blaze` (`blaze-cli`) with it.
+A release holds the native compiler and a pinned build of the older one: [release.md](release.md).
 
 Neither PGO training nor pinned PGO profiles work yet: blaze refuses `-C profile-generate`, since its linker writes no profile sections (`crates/blaze-code`), and the profiles pinned earlier were cargo's.
 

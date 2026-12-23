@@ -49,10 +49,25 @@ pub fn eraseVague(ts: Types, t: Term) Error!Term {
     return walk.run(t);
 }
 
-/// What machine code is keyed by: no lifetime is left, a binder's own included.
-pub fn eraseAll(ts: Types, t: Term) Error!Term {
-    var walk: Walk = .{ .ts = ts, .op = .{ .erase = .all } };
-    return walk.run(t);
+/// What machine code is keyed by. A lifetime that a binder inside `t` names stays, since `TypeId` and `type_name` tell
+/// `for<'a> fn(&'a u8, &'static u8)` from `for<'a> fn(&'static u8, &'a u8)`. Its number follows from where it stands.
+/// A goal is no type: what its own binder names is erased, since a signature that it is compared with has none left.
+pub fn forCode(ts: Types, t: Term) Error!Term {
+    if (!ts.flags(t).has_region) return t;
+    const op = 7;
+    if (ts.kept(op, t, .no_args)) |known| return known;
+    const walk: Numbered = .{ .ts = ts };
+    const result = try walk.visit(switch (ts.tag(t)) {
+        .is_trait, .is_projection, .outlives_ty, .outlives_region, .const_has_type => try mapChildren(ts, t, Erased{ .ts = ts }),
+        else => try erase(ts, t),
+    });
+    try ts.keep(op, t, .no_args, result);
+    return result;
+}
+
+/// The signature that a call through `pointer` has: the lifetimes that its binder names are erased.
+pub fn called(ts: Types, pointer: Term) Error!Term {
+    return erase(ts, ts.field(pointer, .fn_ptr, .sig));
 }
 
 pub fn eraseFree(ts: Types, t: Term) Error!Term {
@@ -120,10 +135,53 @@ pub fn replaceFree(ts: Types, t: Term, from: Term, to: Arg) Error!Term {
     return walk.run(t);
 }
 
+const Erased = struct {
+    ts: Types,
+    pub fn visit(self: Erased, t: Term) Error!Term {
+        return erase(self.ts, t);
+    }
+};
+const Numbered = struct {
+    ts: Types,
+    pub fn visit(self: Numbered, t: Term) Error!Term {
+        if (!self.ts.flags(t).has_region) return t;
+        const inner = try mapChildren(self.ts, t, self);
+        if (!Types.binds(self.ts.tag(t))) return inner;
+        var order: Ordered = .{ .ts = self.ts };
+        defer order.met.deinit(self.ts.allocator());
+        return mapChildren(self.ts, inner, &order);
+    }
+};
+
+/// Numbers the lifetimes of one binder by where they first occur in it.
+pub const Ordered = struct {
+    ts: Types,
+    depth: u32 = 0,
+    met: std.ArrayList(u32) = .empty,
+    pub fn visit(self: *Ordered, t: Term) Error!Term {
+        if (self.ts.flags(t).outer <= self.depth) return t;
+        if (self.depth == 128) return error.FoldOverflow;
+        const kind = self.ts.tag(t);
+        if (kind == .re_bound) {
+            const b = self.ts.get(t).re_bound;
+            if (b.depth != self.depth) return t;
+            const at = std.mem.findScalar(u32, self.met.items, b.index) orelse at: {
+                try self.met.append(self.ts.allocator(), b.index);
+                break :at self.met.items.len - 1;
+            };
+            return self.ts.make(.{ .re_bound = .{ .depth = b.depth, .index = @intCast(at) } });
+        }
+        const enters: u32 = @intFromBool(Types.binds(kind));
+        self.depth += enters;
+        defer self.depth -= enters;
+        return mapChildren(self.ts, t, self);
+    }
+};
+
 const Walk = struct {
     // A shared subterm can occur under different numbers of binders.
     const Key = packed struct(u64) { term: Term, depth: u32 };
-    const Erase = enum { all, outer, free, known, static, vague };
+    const Erase = enum { outer, free, known, static, vague };
     ts: Types,
     depth: u32 = 0,
     nesting: u32 = 0,
@@ -173,7 +231,7 @@ const Walk = struct {
             .re_static => which != .vague,
             .re_param, .re_infer => which != .static,
             .re_placeholder => which != .known and which != .static,
-            .re_bound => which == .all or ((which == .outer or which == .vague) and self.ts.field(t, .re_bound, .depth) >= self.depth),
+            .re_bound => (which == .outer or which == .vague) and self.ts.field(t, .re_bound, .depth) >= self.depth,
             else => return null,
         };
         return if (goes) .re_erased else t;
@@ -357,7 +415,7 @@ test "rust.types folds distinguish local, escaping and substituted regions" {
     try t.expectEqual(try under(ts, bound, r), instantiated);
     try t.expectEqual(try under(ts, bound, .re_erased), try eraseFree(ts, instantiated));
     try t.expectEqual(try under(ts, bound, .re_erased), try erase(ts, escaped));
-    try t.expectEqual(try under(ts, .re_erased, .re_erased), try eraseAll(ts, instantiated));
+    try t.expectEqual(try under(ts, .re_erased, .re_erased), try forCode(ts, instantiated));
     try t.expectEqual(binds, try replaceFree(ts, instantiated, r, .of(.region, p)));
 
     // One walk gives what the two give, whatever stands for the parameter.

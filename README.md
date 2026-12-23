@@ -53,7 +53,7 @@ Blaze caches work for each Rust item, such as a function or a type. After an edi
 
 `blaze build -o app` writes a runnable JIT executable.
 
-**What to expect from `0.20261202.0`.** It checks, runs and tests small programs on macOS, and checks and runs them on Linux ARM64, where `blaze test` fails. It builds and runs ripgrep 14.1.1. But `blaze check` and `blaze test` fail on ripgrep, because this release refuses the `unsafe` code in `serde_derive`. Expect the same in other projects that depend on `serde_derive`.
+**What to expect from `0.20261202.0`.** It checks, runs and tests small programs on macOS, and checks and runs them on Linux ARM64, where `blaze test` fails. On macOS it builds and runs ripgrep 14.1.1. But `blaze check` and `blaze test` fail on ripgrep there, because this release refuses the `unsafe` code in `serde_derive`. Expect the same in other projects that depend on `serde_derive`. On Linux ARM64 it cannot check, build or run ripgrep, or any project that has a build script it must run as a native program: it asks for the macOS SDK.
 
 ## <img src="docs/brand/fire/speed.svg" width="24" height="24" alt=""> Rebuild times
 
@@ -91,7 +91,7 @@ Agents now write most code, so the whole stack should be built for them. Rust yo
 | Platform | Status | Target |
 | :--- | :--- | :--- |
 | macOS (Apple Silicon) | Released | `aarch64-apple-darwin` |
-| Linux ARM64 | Released, without a working `blaze test` | `aarch64-unknown-linux-gnu` |
+| Linux ARM64 | Released, for programs without native build scripts; `blaze test` fails | `aarch64-unknown-linux-gnu` |
 | Linux x86-64 | No release yet | `x86_64-unknown-linux-gnu` |
 | Windows x86-64 | [No release yet](https://github.com/indexable-inc/blaze/issues/1389) | `x86_64-pc-windows-msvc` |
 

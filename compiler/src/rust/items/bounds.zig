@@ -399,8 +399,11 @@ fn objectBound(q: anytype, d: Def, tr: paths.TraitRef, regions: u32) (Error || @
 }
 
 /// Refuses `dyn for<'a> A<&'a u8>` where `trait A<T>: B<X = T>`: `X` is one type of the object, and `'a` is any.
-fn objectBindings(q: anytype, d: Def, tr: paths.TraitRef, regions: u32) Error!void {
-    if (q.types.flags(tr.args).outer == 0) return;
+/// Takes out of `listed` what a supertrait says as well: `dyn B<X = u8, Y = i8>` is `dyn B<Y = i8>` where `trait B: A<X = u8>`.
+fn objectBindings(q: anytype, d: Def, tr: paths.TraitRef, regions: u32, listed: *std.ArrayList(ty.Arg)) Error!void {
+    // The trait itself is the first of `listed`.
+    const own = q.types.flags(tr.args).outer != 0;
+    if (!own and listed.items.len == 1) return;
     const Trait = @FieldType(ty.Kind, "is_trait");
     var above: std.array_hash_map.Auto(Trait, void) = .empty;
     try above.put(q.a, .{ .regions = regions, .trait = tr.def, .args = tr.args, .constness = .not, .polarity = .positive }, {});
@@ -420,7 +423,11 @@ fn objectBindings(q: anytype, d: Def, tr: paths.TraitRef, regions: u32) Error!vo
                     if (above.count() == 1024) return q.gap(d, "supertraits that grow without end");
                     try above.put(q.a, x, {});
                 },
-                .is_projection => |x| if (q.types.items(x.args)[0] == self) try constrained.check(q, d, .bound, q.types.items(x.args), x.term.term()),
+                .is_projection => |x| if (q.types.items(x.args)[0] == self) {
+                    if (own) try constrained.check(q, d, .bound, q.types.items(x.args), x.term.term());
+                    const same = try q.types.make(.{ .exists_projection = .{ .def = x.def, .args = try q.types.list(q.types.items(x.args)[1..]), .term = x.term } });
+                    if (std.mem.indexOfScalar(ty.Arg, listed.items, .of(.ty, same))) |at_| _ = listed.orderedRemove(at_);
+                },
                 else => {},
             }
         }
@@ -493,13 +500,13 @@ pub fn dynamic(q: anytype, d: Def, c: *Context, nodes: []const tree.Index) Error
             else => return q.gap(d, "object associated outlives bound"),
         };
     }
+    if (principal) |tr| try objectBindings(q, d, tr, regions, &out);
     std.mem.sort(Def, autos.items, {}, less);
     for (autos.items, 0..) |tr, i| {
         if (i != 0 and autos.items[i - 1] == tr) continue;
         try out.append(q.a, .of(.ty, try q.types.make(.{ .exists_auto = .{ .trait = tr } })));
     }
     if (out.items.len == 0) return q.fail(d, "E0224");
-    if (principal) |tr| try objectBindings(q, d, tr, regions);
     // A lifetime the trait asks of every implementor wins over the enclosing type's.
     const bound = if (explicit == null) if (principal) |tr| try objectDefault(q, d, tr, regions) else null else null;
     // The object's own binder encloses its lifetime too. A body infers what it leaves out.

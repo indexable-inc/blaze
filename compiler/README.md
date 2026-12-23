@@ -18,8 +18,8 @@ Use Zig 0.17.1. The build refuses other versions and says where to look.
 | Try it on a project | `zig build run -- check <dir>` |
 | Compile one file to a program | `zig build run -- mono <file.rs> -o <out>` |
 | Score the front end over real crates | `zig build ladder -- <dir> --rung=<rung>` |
-| Files no program or suite imports | `../tools/zig-reach.sh` |
-| Files only the suites import | `../tools/zig-reach.sh main.zig ladder_main.zig` |
+| Files no program or suite imports | `dev reach` |
+| Files only the suites import | `dev reach main.zig ladder_main.zig` |
 
 `test_runner.zig` runs tests in parallel worker processes, slowest first, and prints the count, the
 total time and the slowest five. `BLAZE_TEST_JOBS` sets the workers and `BLAZE_TEST_LIMIT` the seconds

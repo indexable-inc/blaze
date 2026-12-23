@@ -98,29 +98,46 @@ pub const Variance = struct {
         slot.bits = bits;
     }
 };
+/// The last answers to questions that a number names.
+fn Memo(comptime V: type, comptime bits: comptime_int) type {
+    return struct {
+        const S = @This();
+        pub const Row = V;
+        pub const len = 1 << bits;
+        const Slot = struct { busy: std.atomic.Value(bool) = .init(false), key: u64 = std.math.maxInt(u64), value: V = undefined };
+        slots: [len]Slot = @splat(.{}),
+        pub fn at(key: u64) usize {
+            return (key *% 0x9e3779b97f4a7c15) >> (64 - bits);
+        }
+        fn take(m: *S, key: u64) ?*Slot {
+            const slot = &m.slots[at(key)];
+            return if (slot.busy.cmpxchgStrong(false, true, .acquire, .monotonic) == null) slot else null;
+        }
+        pub fn get(m: *S, key: u64) ?V {
+            const slot = m.take(key) orelse return null;
+            defer slot.busy.store(false, .release);
+            return if (slot.key == key) slot.value else null;
+        }
+        pub fn put(m: *S, key: u64, value: V) void {
+            const slot = m.take(key) orelse return;
+            defer slot.busy.store(false, .release);
+            slot.key = key;
+            slot.value = value;
+        }
+    };
+}
 /// Whether one impl specializes another, by the pair.
-const Orders = struct {
-    const Slot = struct { busy: std.atomic.Value(bool) = .init(false), finer: bool = false, key: u64 = std.math.maxInt(u64) };
-    slots: [256]Slot = @splat(.{}),
-    fn at(key: u64) usize {
-        return (key *% 0x9e3779b97f4a7c15) >> 56;
-    }
-    fn take(o: *Orders, key: u64) ?*Slot {
-        const slot = &o.slots[at(key)];
-        return if (slot.busy.cmpxchgStrong(false, true, .acquire, .monotonic) == null) slot else null;
-    }
-    fn get(o: *Orders, key: u64) ?bool {
-        const slot = o.take(key) orelse return null;
-        defer slot.busy.store(false, .release);
-        return if (slot.key == key) slot.finer else null;
-    }
-    fn put(o: *Orders, key: u64, finer: bool) void {
-        const slot = o.take(key) orelse return;
-        defer slot.busy.store(false, .release);
-        slot.key = key;
-        slot.finer = finer;
-    }
-};
+const Orders = Memo(bool, 8);
+/// What a value of a nominal type without parameters owes: see `flow/build/facts.zig`.
+pub const Ends = Memo(struct {
+    copy: bool,
+    /// Its proof as `Copy` ignored a lifetime.
+    guarded: bool = false,
+    drop: bool = false,
+    destructor: bool = false,
+    /// Of a struct whose fields may end one by one.
+    fields: ?Term = null,
+}, 10);
 /// Room for the answers of a solver that lives as long as a crate. A program made of nested closures asks for
 /// tens of thousands of them again and again, and in a small table they evict each other.
 pub const Wide = struct {
@@ -142,7 +159,8 @@ pub const Sources = struct {
     forms: []Ref,
     variance: [512]Ref,
     reach: [512]Ref,
-    orders: [256]Ref,
+    orders: [Orders.len]Ref,
+    ends: [Ends.len]Ref,
     picks: [1024]Ref,
 
     comptime {
@@ -153,7 +171,7 @@ pub const Sources = struct {
         const s = try a.create(Sources);
         s.slots = try a.alloc(Ref, if (size == .wide) 1 << Wide.slot_bits else @typeInfo(@FieldType(Cache, "slots")).array.len);
         s.forms = try a.alloc(Ref, if (size == .wide) 1 << Wide.form_bits else @typeInfo(@FieldType(Cache, "forms")).array.len);
-        inline for (.{ s.slots, s.forms, &s.variance, &s.reach, &s.orders, &s.picks }) |list| @memset(list, .faulty);
+        inline for (.{ s.slots, s.forms, &s.variance, &s.reach, &s.orders, &s.ends, &s.picks }) |list| @memset(list, .faulty);
         return s;
     }
 };
@@ -175,7 +193,7 @@ pub const Making = struct {
 pub const Cache = struct {
     pub const keeps: recording.Keeps = .{
         // `wide` has the places of `slots` and `forms`.
-        .recorded = &.{ "variance", "reach", "orders", "picks", "forms", "slots", "wide" },
+        .recorded = &.{ "variance", "reach", "orders", "ends", "picks", "forms", "slots", "wide" },
         .nothing = &.{ "reveal", "proved", "normalizations", "evaluations", "proofs", "settled", "sources" },
     };
     comptime {
@@ -189,6 +207,7 @@ pub const Cache = struct {
     /// See `flow/check/reach.zig`.
     reach: Variance = .{},
     orders: Orders = .{},
+    ends: Ends = .{},
     picks: [1024]Pick = @splat(.{}),
     normalizations: if (@import("builtin").is_test) std.atomic.Value(usize) else void = if (@import("builtin").is_test) .init(0) else {},
     forms: [1024]Normal = @splat(.{}),
@@ -848,7 +867,7 @@ pub fn Solver(comptime Q: type) type {
         /// A declared term as this table compares it. The types of an instance keep no lifetime, not even
         /// a binder's own: `for<'a> fn(&'a u8)`.
         pub fn asCompared(s: *Self, t: Term) !Term {
-            if (s.cache.reveal != null) return fold.eraseAll(s.ts, t);
+            if (s.cache.reveal != null) return fold.forCode(s.ts, t);
             return if (s.table.erased) fold.eraseKnown(s.ts, t) else t;
         }
         /// Matching ignored each `'static` in the header.
@@ -942,7 +961,7 @@ pub fn Solver(comptime Q: type) type {
             if (items.len == 0) return error.MissingSelf;
             const t = items[0].term();
             if (ts.tag(t) == .infer) {
-                if (kind == .is_trait and s.q.langOf(kind.is_trait.trait) != null) {
+                if (kind == .is_trait and (ts.field(t, .infer, .kind) == .general and s.q.langOf(kind.is_trait.trait) != null or supplies(s.q.langOf(kind.is_trait.trait)))) {
                     if (!ts.flags(args).has_alias) if (try s.integers(kind.is_trait, items, g)) |r| return r;
                     return (try builtin.evaluate(s, g)) orelse ambiguous;
                 }
@@ -1086,7 +1105,7 @@ pub fn Solver(comptime Q: type) type {
             }
             // Every impl and builtin rule refused the goal as it stands. What inference
             // still learns only narrows it, unless the self type itself is open.
-            if (openSelf(ts, t, s.q.langOf(tr) != null)) return ambiguous;
+            if (openSelf(ts, t, s.q.langOf(tr))) return ambiguous;
             return refused orelse no(g);
         }
         /// Whether the only impl that can still apply gives another value whatever the variables are:
@@ -1367,10 +1386,17 @@ pub fn Solver(comptime Q: type) type {
             if (status == .ambiguous) return ambiguous;
             return if ((status == .yes) == (p.polarity == .positive)) yes else no(g);
         }
-        fn openSelf(ts: ty.Types, t: Term, lang: bool) bool {
+        /// Whether a number can have the trait without an impl in the index: the language supplies some. Of those named
+        /// here it supplies none. In `Left(2).as_ref()`, the variable of `2` never makes `Either` a pointer.
+        fn supplies(lang: ?query.LangItem) bool {
+            return switch (lang orelse return false) {
+                .deref, .deref_mut, .index, .index_mut, .@"fn", .fn_mut, .fn_once, .iterator => false,
+                else => true,
+            };
+        }
+        fn openSelf(ts: ty.Types, t: Term, lang: ?query.LangItem) bool {
             return switch (ts.get(t)) {
-                // The index lists every impl for a number, except those that the language supplies.
-                .infer => |v| v.kind == .general or lang,
+                .infer => |v| v.kind == .general or supplies(lang),
                 // The goal's aliases are rewritten by now, so a projection
                 // without variables is one that nothing here defines. Its bounds
                 // are all that anyone but its own function knows of an opaque
@@ -1655,7 +1681,7 @@ pub fn Solver(comptime Q: type) type {
                     .unsize, .index, .index_mut => {},
                     // Of these only a coroutine has it without an impl.
                     .iterator => if (tag == .coroutine or tag == .coroutine_closure) return null,
-                    .deref, .eq, .partial_ord, .add, .sub, .mul, .div, .rem, .bitand, .bitor, .bitxor, .shl, .shr => if (tag != .ref and !((lang == .eq or lang == .partial_ord) and (tag == .array or tag == .slice))) return null,
+                    .deref, .eq, .partial_ord, .add, .sub, .mul, .div, .rem, .bitand, .bitor, .bitxor, .shl, .shr => if (tag != .ref and !((lang == .eq or lang == .partial_ord) and (tag == .array or tag == .slice or tag == .tuple))) return null,
                     .add_assign, .sub_assign, .mul_assign, .div_assign, .rem_assign, .bitand_assign, .bitor_assign, .bitxor_assign, .shl_assign, .shr_assign => if (tag != .ref) return null,
                     else => return null,
                 },
@@ -1991,7 +2017,7 @@ pub fn Solver(comptime Q: type) type {
             };
             const vars = try s.ts.list(all);
             if (answer != .unsure) return .{ .result = yes, .args = vars };
-            const own = if (s.cache.reveal != null) try fold.eraseAll(s.ts, pattern) else if (s.table.erased) try fold.eraseStatic(s.ts, pattern) else pattern;
+            const own = if (s.cache.reveal != null) try fold.forCode(s.ts, pattern) else if (s.table.erased) try fold.eraseStatic(s.ts, pattern) else pattern;
             const header = try fold.subst(s.ts, own, vars);
             if (!s.ts.flags(header).has_alias) return if (try eq(s.table, header, args)) .{ .result = yes, .args = vars } else refuted;
             // In `impl<S: Tr> D<H<S>> for M<S::X>` the second argument says what S is, and `[T; 4 - 1]`
