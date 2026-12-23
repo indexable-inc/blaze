@@ -58,6 +58,9 @@
 #[macro_use]
 extern crate std;
 
+#[cfg(all(test, any(target_os = "linux", target_os = "macos")))]
+mod header_errno;
+
 #[cfg(test)]
 mod test_support {
     #[track_caller]

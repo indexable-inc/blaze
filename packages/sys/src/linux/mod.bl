@@ -16,6 +16,8 @@
 compile_error!("blaze-sys Linux raw syscalls require a 64-bit pointer ABI");
 
 pub mod nr;
+#[cfg(test)]
+mod header_nr;
 pub mod frontier;
 pub use slot::futex_waitv;
 mod raw;
