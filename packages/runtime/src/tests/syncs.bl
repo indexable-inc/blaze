@@ -30,7 +30,7 @@ use blaze_sim::{Config, Tape};
 
 use super::{check, control, path, root};
 use crate::{
-    Plant,
+    fs::Plant,
     fs::{Content, Durable, FsError, FsKind},
     io::{Io, Limits, SimWorld},
 };

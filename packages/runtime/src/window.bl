@@ -90,7 +90,7 @@ impl Window {
 
     /// Only the window `window`, if this reaches it already.
     pub fn only(&self, window: WindowId) -> Window {
-        Window { io: self.io.clone(), allowed: self.allowed.one(&window, self.io.plant()) }
+        Window { io: self.io.clone(), allowed: self.allowed.one(&window, self.io.control()) }
     }
 
     /// The size of `window`'s surface now.

@@ -1,0 +1,82 @@
+# What "main works" means: `zig build works` passes on Linux and macOS. ci.yml tests everything and takes far longer.
+# One run at a time, apart from ci.yml's: a commit that waits gives way to a newer one, and the summary lists every merge
+# since the last commit that passed. It blocks no merge. A pull request runs it only when it changes the check itself.
+name: works
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    paths: ['.github/workflows/works.yml', 'compiler/tools/works/**']
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: works-${{ github.event.pull_request.number || (github.event_name == 'push' && 'main') || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  works:
+    name: works (${{ matrix.system }})
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { system: linux-x86_64, runner: ubuntu-24.04 }
+          - { system: macos-arm64, runner: macos-15 }
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 15
+    defaults:
+      run:
+        shell: bash
+        working-directory: compiler
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/zig
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        id: library
+        with:
+          path: ~/.blaze/library
+          key: library-${{ runner.os }}-${{ hashFiles('compiler/src/store/pins.zig', 'compiler/library.patch') }}
+      - uses: ./.github/actions/library
+        if: steps.library.outputs.cache-hit != 'true'
+      - run: zig build works 2>&1 | tee "$RUNNER_TEMP/works.txt"
+      - if: always()
+        env:
+          SYSTEM: ${{ matrix.system }}
+        run: |
+          {
+            echo "### $SYSTEM"
+            echo '```'
+            sed -nE '/^(works|FAILS|SKIPPED|[0-9]+ of) /p' "$RUNNER_TEMP/works.txt"
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+
+  since:
+    if: always()
+    needs: works
+    runs-on: ubuntu-24.04
+    permissions:
+      actions: read
+      contents: read
+    steps:
+      - env:
+          GH_TOKEN: ${{ github.token }}
+          WORKS: ${{ needs.works.result }}
+        run: |
+          api=repos/$GITHUB_REPOSITORY
+          green=$(gh api "$api/actions/workflows/works.yml/runs?branch=main&event=push&status=success&per_page=1" --jq '.workflow_runs[0].head_sha // empty') || green=
+          {
+            if [[ $WORKS == success ]]; then echo "### ${GITHUB_SHA:0:10} works"; else echo "### ${GITHUB_SHA:0:10} does not work"; fi
+            if [[ -z $green ]]; then
+              echo "No commit of main passed before it."
+            else
+              echo "The last commit of main that passed before it: ${green:0:10}. Merged since:"
+              gh api "$api/compare/$green...$GITHUB_SHA" --jq '.commits[] | "- \(.sha[0:10]) \(.commit.message | split("\n")[0])"'
+            fi
+          } | tee -a "$GITHUB_STEP_SUMMARY"
+          [[ $WORKS == success ]]

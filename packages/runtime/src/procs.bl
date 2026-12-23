@@ -90,7 +90,7 @@ impl Procs {
 
     /// Only the process `proc`, if this reaches it already.
     pub fn only(&self, proc: ProcId) -> Procs {
-        Procs { io: self.io.clone(), allowed: self.allowed.one(&proc, self.io.plant()) }
+        Procs { io: self.io.clone(), allowed: self.allowed.one(&proc, self.io.control()) }
     }
 
     /// Each process this reaches, in the host's order, in `frame`.

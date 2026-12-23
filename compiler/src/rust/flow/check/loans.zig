@@ -871,6 +871,13 @@ fn Analysis(comptime Q: type) type {
                 try s.needs.put(s.a, .{ .from = x, .to = y, .guess = !sure }, {});
                 return true;
             }
+            // A mutable input or result can equate an outer lifetime to a hidden one. If that
+            // one already outlives the call, holdsAll checks the stronger obligation separately.
+            // Asking for every other upper bound too would order unrelated input lifetimes.
+            for (rigid, 0..) |r, i| {
+                if (i == from or i == to or !try s.outlives(i, to, 0)) continue;
+                if (try s.outside(i) != null and try s.leads(rigid[from].node, r.node)) return true;
+            }
             // Only this closure knows `to`, a lifetime of one call. Whatever the body around it can
             // name and is known to outlive `to` is enough: each shortest one.
             var any = false;

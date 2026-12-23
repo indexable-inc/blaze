@@ -141,7 +141,7 @@ const CompileBatch = struct {
             };
             if (found) return;
         }
-        result.frame = compileFunction(arena, core.allocator(), arena, f, batch.mode, batch.cpu, batch.ipra.callee_clobbers, &result.words, &result.calls, &result.addresses, &result.rodata, &result.globals, &result.externs, &result.unwind);
+        result.frame = compileFunction(arena, core.allocator(), arena, f, batch.mode, batch.cpu, batch.ipra.callee_clobbers, &result.words, &result.calls, &result.addresses, &result.rodata, &result.globals, &result.externs, &result.unwind, @import("../../ir/explain.zig").Trace.get(batch.module, idx));
         if (f.machine != null) return;
         if (result.unwind.landings.items.len != 0 and (batch.module.personality == null or batch.mode.isSfi())) result.frame = if (result.frame) |_| error.NoUnwindTables else |err| err;
         if (batch.ipra.callee_clobbers) |masks| result.clobber_mask = result.summarize(masks);

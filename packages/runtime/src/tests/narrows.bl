@@ -19,7 +19,7 @@ use blaze_name::{AppName, Authority, DeviceName, KeyName, ModuleName, ServiceNam
 use blaze_url::{Origin, Url};
 use blaze_process_effects::ProcId;
 use crate::{
-    Cx, Plant,
+    Cx, narrow::Plant,
     audio::{AudioIn, AudioOut, Pcm},
     automation::Automation,
     code::Code,
@@ -662,7 +662,8 @@ impl Narrows for LocalCase {
     fn whole(io: &Io, cx: &Cx) -> Result<Local, String> {
         let fs = crate::fs::Fs::need(io).map_err(|e| format!("harness: {e}"))?;
         let dir = fs.open_dir(cx, &path("run")).map_err(|e| format!("harness: {e}"))?;
-        Ok(Local::beneath(&dir))
+        let net = crate::net::Net::need(io).map_err(|e| format!("harness: {e}"))?;
+        Local::beneath(&net, &dir).ok_or_else(|| format!("different worlds"))
     }
 
     fn narrow(cap: &Local, step: usize) -> Local {

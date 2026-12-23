@@ -40,13 +40,33 @@ The caller sees functions with types. Only the author of a transform sees `code`
 A build is then two things: transforms of code, and ordinary pure functions whose answers are kept, such as the pages of
 a site. Both are kept under the digest of the code and the inputs.
 
+## Every program is already there
+
+The index of `packages/` is the one declaration of what exists. Nobody installs or lists anything. A public function of
+a package is a command of our shell under the name that code uses, `bgit::status()`, and a package may name one function
+that its bare name means. The shell finds it in the index, takes its code from the store or compiles it on first use, and
+passes values and not text. A name costs nothing until it is used, so thousands of packages do not slow the start.
+
+A shell that is not ours needs a file on its path. `machine` writes one small launcher for each package that has a main
+function. It is made from the index and never by hand.
+
+## One format for what is stored
+
+Data at rest has one form: records with columns, compressed so that one value can be read in place
+(`packages/format-core`, `packages/columns`). A store's index, the file list of an image, a table of `db`, a trace and a
+recording are all such records. A codec for a whole block, zstd, is only for sending and for cold parts.
+
+A new format needs a reader outside Blaze that asks for it: tar, zip, Parquet, Arrow. `archive` and `column-codec` do what
+these two do, and `frame` works on columns of its own. They become one. The compiler's own files under
+`compiler/src/store/` move last, since they must open without Blaze code.
+
 ## What is missing, in order
 
 1. **`code(f)`**: the checked form as a value, with its check on the way back. `autodiff` moves to it first and `PureIr` goes.
 2. **`compile(f, for)`** that a program can call. `blaze build` becomes one call of it.
 3. **The function store between machines**: fetch by digest, with a signature of who made it. No machine compiles what
    another one has.
-4. **`store`**: data and images named by their content, with roots, and collection of what no root reaches.
+4. **`store`**: data and images named by their content, in the one format, with roots, and collection of what no root reaches.
 5. **`machine`**: programs, files, services and settings as one value. It shows what a switch would change, switches in
    one step and keeps the last ones to go back to.
 6. **Images**: a machine as a disk or container image.

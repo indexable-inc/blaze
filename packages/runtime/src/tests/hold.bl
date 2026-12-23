@@ -20,7 +20,6 @@ use blaze_sim::{Config, Tape};
 use super::{check, control};
 use blaze_wire::{self as wire, Answer, HostTable, code};
 use crate::{
-    Plant,
     cx::Cx,
     entry::{Error, Status},
     guest,
@@ -324,4 +323,16 @@ fn the_run_spec_picks_the_holding() {
     spec.layers = Layers::NONE;
     assert!(matches!(of(&spec, None, false, Fakes::default()), Err(HoldError::NoRecord)));
     assert!(matches!(of(&spec, Some(Record::default()), false, Fakes::default()), Ok((Hold::Replay(_), false, false))));
+}
+
+/// Internal simulation control. A test disables a safeguard to check its oracle.
+/// Outside tests the driver always uses [`Plant::None`].
+#[derive(Default, Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum Plant {
+    #[default]
+    None,
+    /// Recording omits the last response.
+    RecordDropsBack,
+    /// Replay accepts an unchecked request.
+    ReplayUnchecked,
 }

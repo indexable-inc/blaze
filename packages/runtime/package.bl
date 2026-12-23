@@ -1,0 +1,10 @@
+edition: "2024",
+features: (
+    batteries: [],
+    requests: [],
+    "sim-draws": [],
+    testing: ["core/testing", "own/testing"],
+),
+test: ["testing"],
+call_grant: "grant::Grant",
+call_context: "Cx",
