@@ -671,3 +671,69 @@ test "rust.ownership a specialized callback has no indirect call after optimizat
         for (func.insts.items(.op)) |op| try std.testing.expect(op != .call_indirect);
     }
 }
+
+test "rust.ownership an empty Result exit constructs Ok after preceding statements" {
+    var rows: programs.Rows = .{};
+    const check =
+        \\    points(done(0)) + points(done(1)) + points(done(2)) + points(extra())
+        \\}
+    ;
+    runPair(&rows, .{
+        .expected = 37,
+        .library = "pub fn points(x:Result<(),i32>)->i32 { match x { Ok(()) => 10, Err(n) => n } }",
+        .blaze =
+        \\fn done(x:i32)->Result<(),i32> { if x == 0 { return; } if x == 1 { return Err(7); }; }
+        \\fn f()->i32 { let extra = || -> Result<(),i32> {};
+        ++ check,
+        .ordinary =
+        \\fn done(x:i32)->Result<(),i32> { if x == 0 { return Ok(()); } if x == 1 { return Err(7); } Ok(()) }
+        \\fn f()->i32 { let extra = || -> Result<(),i32> { Ok(()) };
+        ++ check,
+    });
+    try rows.end();
+}
+
+test "rust.ownership only omitted values of unit Result bodies give Ok" {
+    const check = @import("solve.zig").checkIn;
+    const t = std.testing;
+    const defs =
+        \\#[lang="sized"] trait Sized {}
+        \\#[lang="copy"] trait Copy {}
+        \\#[lang="drop"] trait Drop {}
+        \\enum Result<T,E>{#[lang="Err"] Err(E), #[lang="Ok"] Ok(T)}
+        \\enum Option<T>{Some(T), None}
+        \\enum Other<T,E>{Ok(T), Err(E)}
+        \\#[lang="future_trait"] trait Future { #[lang="future_output"] type Output; }
+        \\#[lang="error_union"] struct U<M>(M);
+        \\struct A; struct B;
+    ;
+    inline for (.{
+        "fn f()->Result<(),i32>{}",
+        "fn f()->Result<(),A|B>{return;}",
+        "fn f()->Result<(),i32>{let x=1;}",
+        "async fn f()->Result<(),i32>{}",
+        "async fn f()->Result<(),i32>{return;}",
+    }) |src| {
+        errdefer std.debug.print("{s}\n", .{src});
+        try t.expectEqual(null, try check(.blaze2027, src ++ defs));
+    }
+    inline for (.{
+        "fn f()->Result<(),i32>{1}",
+        "fn f()->Result<(),i32>{()}",
+        "fn f()->Result<(),i32>{return ();}",
+        "fn f()->Result<(),i32>{{}}",
+        "fn f()->Result<(),i32>{let x:Result<(),i32> = {};x}",
+        "fn f()->Result<i32,i32>{}",
+        "fn f()->Other<(),i32>{}",
+        "fn f()->Option<()>{}",
+        "fn f(){let g:fn()->Result<(),i32> = ||{};}",
+    }) |src| {
+        errdefer std.debug.print("{s}\n", .{src});
+        try t.expectEqual(.mismatched_types, try check(.blaze2027, src ++ defs));
+    }
+    try t.expectEqual(.missing_return_value, try check(.blaze2027, "fn f()->Option<()>{return;}" ++ defs));
+    for ([_]rust.ids.Edition{ .rust2024, .blaze }) |ed| {
+        try t.expectEqual(.mismatched_types, try check(ed, "fn f()->Result<(),i32>{}" ++ defs));
+        try t.expectEqual(.missing_return_value, try check(ed, "fn f()->Result<(),i32>{return;}" ++ defs));
+    }
+}
