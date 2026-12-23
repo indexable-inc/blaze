@@ -405,7 +405,7 @@ impl FileName {
     }
 
     /// Whether [`FileName::new`] takes `name`, without making one.
-    pub(crate) fn is_valid(name: &str) -> bool {
+    pub(crate) const fn is_valid(name: &str) -> bool {
         Self::validate(name).is_ok()
     }
 
@@ -444,25 +444,38 @@ impl FileName {
         Ok(FileName(joined.into()))
     }
 
-    fn validate(rest: &str) -> Result<(), JoinError> {
-        if rest.starts_with('/') {
+    const fn validate(rest: &str) -> Result<(), JoinError> {
+        let mut bytes = rest.as_bytes();
+        if matches!(bytes, [b'/', ..]) {
             return Err(JoinError::Absolute);
         }
-        if rest.contains('\0') {
-            return Err(JoinError::Nul);
-        }
-        #[cfg(windows)]
-        if rest.contains(['\\', ':']) {
-            return Err(JoinError::WindowsSyntax);
-        }
-        for part in rest.split('/') {
-            match part {
-                ".." => return Err(JoinError::Parent),
-                "" | "." => return Err(JoinError::EmptyPart),
-                _ => {}
+        // A NUL anywhere takes precedence over Windows syntax, then the first bad part.
+        let mut result = Ok(());
+        loop {
+            let part = bytes;
+            while let Some((&byte, tail)) = bytes.split_first() {
+                if byte == b'/' {
+                    break;
+                }
+                if byte == 0 {
+                    return Err(JoinError::Nul);
+                }
+                #[cfg(windows)]
+                if matches!(byte, b'\\' | b':') {
+                    result = Err(JoinError::WindowsSyntax);
+                }
+                bytes = tail;
             }
+            if result.is_ok() {
+                result = match part.split_at(part.len() - bytes.len()).0 {
+                    b".." => Err(JoinError::Parent),
+                    b"" | b"." => Err(JoinError::EmptyPart),
+                    _ => Ok(()),
+                };
+            }
+            let Some((_, tail)) = bytes.split_first() else { return result };
+            bytes = tail;
         }
-        Ok(())
     }
 }
 
