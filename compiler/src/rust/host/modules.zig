@@ -160,7 +160,7 @@ pub const Planner = struct {
             add(&h, &sources);
             for (extra) |dir| {
                 add(&h, dir);
-                add(&h, &if (self.cache) |cache| try cache.hashed(self.a, dir, .tree) else try @import("cache.zig").granted(self.a, self.io, dir, null));
+                add(&h, &if (self.cache) |cache| try cache.hashed(self.a, dir, .tree) else try @import("cache.zig").ofGrant(self.a, self.io, dir, null));
             }
             sources = finish(&h);
         }
