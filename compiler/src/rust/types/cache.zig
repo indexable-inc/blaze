@@ -21,7 +21,8 @@ pub fn Answer(comptime topic: Topic) type {
         .generics => query.Generics,
         .identity => ty.List,
         .param => ty.Term,
-        .predicates, .superPredicates, .itemBounds, .inferredOutlives, .superOutlives => []const ty.Pred,
+        .predicates => Predicates,
+        .superPredicates, .itemBounds, .inferredOutlives, .superOutlives => []const ty.Pred,
         .resultOutlives => []const @import("outlives.zig").Bound,
         .typeOf, .revealed => ty.Ty,
         .signature => query.Signature,
@@ -40,6 +41,11 @@ pub fn Answer(comptime topic: Topic) type {
         .checked, .graph, .graphInConst => query.Stored,
     };
 }
+pub const Predicates = struct {
+    all: []const ty.Pred,
+    /// One definition per predicate after the declared prefix.
+    origins: []const Def = &.{},
+};
 pub const Step = struct { def: Def, topic: Topic };
 /// Stays with answers that outlive whoever met it: see `Kept` in `state.zig`.
 pub const Fault = struct { def: Def, state: @import("../state.zig").State, reason: Symbol, path: []const Step = &.{} };

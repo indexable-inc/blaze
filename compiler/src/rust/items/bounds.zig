@@ -234,7 +234,11 @@ fn region(q: anytype, d: Def, c: *Context, tok: tree.Token) Error!Term {
     return lower.lifetime(q, d, c, @fromBackingInt(@backingInt(tok)));
 }
 
-pub fn predicates(q: anytype, d: Def) Error![]const ty.Pred {
+pub fn predicates(q: anytype, d: Def) Error!@import("../types/cache.zig").Predicates {
+    return .{ .all = try declared(q, d) };
+}
+
+fn declared(q: anytype, d: Def) Error![]const ty.Pred {
     switch (q.kind(d)) {
         .trait, .trait_alias, .fn_, .assoc_fn, .assoc_type, .assoc_const, .const_, .impl, .type_alias, .struct_, .union_, .enum_ => {},
         else => return &.{},
