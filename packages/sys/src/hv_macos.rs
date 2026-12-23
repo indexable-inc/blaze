@@ -1,7 +1,7 @@
 //! macOS Apple Silicon `Hypervisor.framework` thin driver with SPTM-safe
 //! [`AnonymousPrivateGuestRam`] proof enforcement (`#![no_std]`).
 //!
-//! Host safety contract (`docs/plan/design/hvbox.md`, 2026-11-16 macOS SPTM incident):
+//! Host safety contract (2026-11-16 macOS SPTM incident):
 //! - **ONLY [`AnonymousPrivateGuestRam`]** — fresh anonymous private `PROT_READ | PROT_WRITE`
 //!   memory allocated via `mmap(MAP_PRIVATE | MAP_ANON)` (NEVER executable on the host, NEVER
 //!   `MAP_JIT`, NEVER file-backed, NEVER `MAP_SHARED`, NEVER the dyld shared cache) — may be

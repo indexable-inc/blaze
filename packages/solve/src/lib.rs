@@ -1,4 +1,4 @@
-//! blaze's own trait solver (docs/plan/design/solve.md).
+//! blaze's own trait solver.
 //!
 //! Rust's semantics as the pinned nightly's next-generation solver implements them, ported rule
 //! by rule from `vendor/rustc_next_trait_solver` (each rule names the reference function it

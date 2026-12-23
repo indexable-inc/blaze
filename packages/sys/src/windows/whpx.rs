@@ -1,7 +1,7 @@
 //! Windows Hypervisor Platform (`WinHvPlatform.dll`) `raw-dylib` bindings and SPTM-safe
 //! `AnonymousPrivateGuestRam` wrappers (Wave 4 seam).
 //!
-//! Host safety invariant (matching `docs/plan/design/hvbox.md`):
+//! Host safety invariant:
 //! - ONLY [`AnonymousPrivateGuestRam`] — fresh anonymous private `PAGE_READWRITE` pages allocated
 //!   via `VirtualAlloc(NULL, bytes, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE)` (never executable on
 //!   the host, never file-backed, never shared) — may be passed to [`WhvPartition::map_gpa_range`].
