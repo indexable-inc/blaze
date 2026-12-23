@@ -34,18 +34,12 @@ pub const Program = struct {
         return std.fmt.allocPrint(a, "blaze-samples-v1 {s} {x:0>16}", .{ p.target, key.final() });
     }
 
-    // The mangler's final hash is a module-local ordinal. Use the path and
-    // the actual SSA instead, including the paths of direct references.
-    fn path(name: S) S {
-        if (name.len >= 23 and std.mem.startsWith(u8, name, "_ZN") and std.mem.startsWith(u8, name[name.len - 20 ..], "17h") and name[name.len - 1] == 'E') return name[0 .. name.len - 20];
-        return name;
-    }
-
+    /// By the name and what the function is, with the names of what it refers to: its number belongs to this module alone.
     pub fn body(p: Program, id: usize) u64 {
         const f = &p.module.functions.items[id];
         var h = std.hash.Wyhash.init(0);
         digest.add(&h, p.target);
-        digest.add(&h, path(p.symbols[id]));
+        digest.add(&h, p.symbols[id]);
         digest.add(&h, f.signature());
         digest.add(&h, f.blocks.items);
         digest.add(&h, f.phi_incomings.items);
@@ -53,7 +47,7 @@ pub const Program = struct {
         for (0..f.insts.len) |i| {
             var v = f.insts.get(i);
             if ((v.op == .call or v.op == .fn_ptr) and v.aux < p.symbols.len) {
-                digest.add(&h, path(p.symbols[v.aux]));
+                digest.add(&h, p.symbols[v.aux]);
                 v.aux = 0;
             }
             if (v.op == .str_ptr and @as(usize, v.lhs) + v.rhs <= p.module.rodata.items.len) {

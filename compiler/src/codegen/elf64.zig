@@ -11,6 +11,7 @@ const elf = std.elf;
 const glibc = @import("glibc.zig");
 
 pub const DataPointer = @import("common.zig").DataPointer;
+const Strings = @import("common.zig").Strings;
 const Tables = @import("unwind_tables.zig").Tables;
 /// Where the code refers to something. On x86-64 `offset` names a trailing disp32, and the instruction of
 /// an import reads its slot: 48 8B 05 or FF 15. On arm64 it names the first of four instructions that leave an address in `rd`.
@@ -615,13 +616,14 @@ pub fn emitLinkedElf(a: Allocator, machine: Machine, input: LinkInput) ![]u8 {
     try l.add(.bss, globals.len - filled, 1);
     const loaded = l.end;
     if (loaded + globals.len > limit) return error.ImageTooLarge;
+    var texts: Strings = .{};
+    defer texts.deinit(a);
     if (input.functions.len != 0) {
-        var text: usize = 1;
         for (input.functions) |f| {
             if (@as(u64, f.at) + f.len > input.code.len) return error.InvalidSymbol;
-            text += f.name.len + 1;
+            _ = try texts.put(a, "", f.name);
         }
-        try l.add(.strtab, text, 1);
+        try l.add(.strtab, texts.bytes.items.len, 1);
         try l.add(.symtab, 24 * (input.functions.len + 1), 8);
     }
     try l.add(.shstrtab, names.items.len, 1);
@@ -727,12 +729,10 @@ pub fn emitLinkedElf(a: Allocator, machine: Machine, input: LinkInput) ![]u8 {
     @memcpy(text[input.code.len..], input.rodata);
     @memcpy(b[l.at(.data)..][0..filled], globals[0..filled]);
     if (tls) |t| @memcpy(b[l.at(.tdata)..][0..t.template], input.globals[globals.len..]);
-    var text_at: usize = 1;
+    @memcpy(b[l.at(.strtab)..][0..texts.bytes.items.len], texts.bytes.items);
     for (input.functions, 1..) |f, i| {
         const STT_FUNC = 2;
-        record(b, l.at(.symtab) + 24 * i, .{ @as(u32, @intCast(text_at)), @as(u8, STT_FUNC), @as(u8, 0), numbers.get(.text), l.address(.text) + f.at, @as(u64, f.len) });
-        @memcpy(b[l.at(.strtab) + text_at ..][0..f.name.len], f.name);
-        text_at += f.name.len + 1;
+        record(b, l.at(.symtab) + 24 * i, .{ texts.places.get(f.name).?, @as(u8, STT_FUNC), @as(u8, 0), numbers.get(.text), l.address(.text) + f.at, @as(u64, f.len) });
     }
     @memcpy(b[l.at(.shstrtab)..][0..names.items.len], names.items);
     if (linked) {

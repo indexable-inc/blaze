@@ -1,5 +1,6 @@
-//! The names of a program's functions in its symbol table, in the older of rustc's two forms, which debuggers, profilers
-//! and the backtraces of `std` read: `_ZN`, each part of the path after its length, a hash part and `E`.
+//! The names of a program's functions in its symbol table, as a person reads them: `core::fmt::Formatter::pad`. A mangled
+//! name says no more, is longer, and needs code in the program that turns it back for a backtrace. Debuggers and profilers
+//! show a name that they do not know as it is. The instances of one definition have one name.
 const std = @import("std");
 const A = std.mem.Allocator;
 const ids = @import("../ids.zig");
@@ -10,8 +11,7 @@ const show = @import("../types/show.zig");
 const S = []const u8;
 
 /// One name for each of `count` functions. Those behind `owners` came from no definition. What the program exports
-/// keeps its own name. The hash part is the number of the function, which tells the instances of one definition apart.
-/// A definition whose header has a fault is named without it.
+/// keeps its own name. A definition whose header has a fault is named without it.
 pub fn of(a: A, q: *Worker, owners: []const Def, count: usize) A.Error![]const S {
     var scopes: std.AutoHashMapUnmanaged(Def, S) = .empty;
     defer scopes.deinit(a);
@@ -22,22 +22,18 @@ pub fn of(a: A, q: *Worker, owners: []const Def, count: usize) A.Error![]const S
             name.* = q.text(own);
             continue;
         };
-        const path: S = if (owner) |d| try scope(a, q, &scopes, d) else part("made_by_the_compiler");
-        name.* = try std.fmt.allocPrint(a, "_ZN{s}17h{x:0>16}E", .{ path, i });
+        name.* = if (owner) |d| try scope(a, q, &scopes, d) else "made by the compiler";
     }
     return names;
 }
 
-// Specializations are appended after the source owners and sampler rows.
-// Preserve every original index and give each private copy its own name.
+/// Specializations come after the functions with an owner and the rows of the sampler, whose numbers stay.
 pub fn expanded(a: A, names: []const S, count: usize) ![]const S {
     if (names.len == 0 or names.len == count) return names;
     if (count < names.len) return error.InvalidSymbol;
     const all = try a.alloc(S, count);
     @memcpy(all[0..names.len], names);
-    for (all[names.len..], names.len..) |*name, i| {
-        name.* = try std.fmt.allocPrint(a, "_ZN{s}17h{x:0>16}E", .{ part("specialized"), i });
-    }
+    @memset(all[names.len..], "specialized");
     return all;
 }
 
@@ -49,30 +45,31 @@ test "specialized symbols extend source names without enabling stripped names" {
     const names = try expanded(a, &.{"entry"}, 3);
     try t.expectEqual(3, names.len);
     try t.expectEqualStrings("entry", names[0]);
-    try t.expect(!std.mem.eql(u8, names[1], names[2]));
+    for (names[1..]) |name| try t.expectEqualStrings("specialized", name);
     try t.expectEqual(0, (try expanded(a, &.{}, 3)).len);
     try t.expectError(error.InvalidSymbol, expanded(a, names, 2));
 }
 
-fn part(comptime text: S) S {
-    return std.fmt.comptimePrint("{d}{s}", .{ text.len, text });
-}
-
-/// The parts of the path of `d`.
+/// The path of `d`.
 fn scope(a: A, q: *Worker, scopes: *std.AutoHashMapUnmanaged(Def, S), d: Def) A.Error!S {
     if (scopes.get(d)) |known| return known;
     var out: std.Io.Writer.Allocating = .init(a);
-    if (q.kind(d) == .impl) {
-        // `<T as Trait>` says where it belongs without the module that it lies in.
-        try length(a, &out.writer, try header(a, q, d));
-    } else {
-        if (q.parent(d)) |up| out.writer.writeAll(try scope(a, q, scopes, up)) catch return error.OutOfMemory;
-        const text = q.text(q.name(d));
-        // A block that has items of its own. No path goes through it.
-        if (text.len != 0 or q.kind(d) != .module) try length(a, &out.writer, if (text.len != 0) text else try std.fmt.allocPrint(a, "{{{{{t}}}}}", .{q.kind(d)}));
-    }
+    write(a, q, scopes, &out.writer, d) catch return error.OutOfMemory;
     try scopes.put(a, d, out.written());
     return out.written();
+}
+
+fn write(a: A, q: *Worker, scopes: *std.AutoHashMapUnmanaged(Def, S), w: *std.Io.Writer, d: Def) !void {
+    // `<T as Trait>` says where it belongs without the module that it lies in.
+    if (q.kind(d) == .impl) return visible(w, try header(a, q, d));
+    const above = if (q.parent(d)) |up| try scope(a, q, scopes, up) else "";
+    try w.writeAll(above);
+    const text = q.text(q.name(d));
+    // A block that has items of its own. No path goes through it.
+    if (text.len == 0 and q.kind(d) == .module) return;
+    if (above.len != 0) try w.writeAll("::");
+    if (text.len != 0) return visible(w, text);
+    try w.print("{{{{{t}}}}}", .{q.kind(d)});
 }
 
 fn header(a: A, q: *Worker, d: Def) A.Error!S {
@@ -96,55 +93,22 @@ fn print(w: *std.Io.Writer, q: *Worker, self: @import("../types/ty.zig").Term, t
     try w.writeByte('>');
 }
 
-fn length(a: A, w: *std.Io.Writer, text: S) A.Error!void {
-    var out: std.Io.Writer.Allocating = .init(a);
-    defer out.deinit();
-    escape(&out.writer, text) catch return error.OutOfMemory;
-    w.print("{d}{s}", .{ out.written().len, out.written() }) catch return error.OutOfMemory;
+/// A constant in a type can hold any character. A zero ends a name, and a new line ends a row of a profile.
+fn visible(w: *std.Io.Writer, text: S) !void {
+    for (text) |c| if (std.ascii.isControl(c)) try w.print("\\x{x:0>2}", .{c}) else try w.writeByte(c);
 }
 
-/// What a symbol cannot hold is spelled out. A part starts with a letter or `_`.
-fn escape(w: *std.Io.Writer, text: S) !void {
-    if (text.len != 0 and !std.ascii.isAlphabetic(text[0]) and text[0] != '_') try w.writeByte('_');
-    var i: usize = 0;
-    while (i < text.len) {
-        if (std.mem.startsWith(u8, text[i..], "::")) {
-            try w.writeAll("..");
-            i += 2;
-            continue;
-        }
-        const n = std.unicode.utf8ByteSequenceLength(text[i]) catch unreachable;
-        const c = std.unicode.utf8Decode(text[i..][0..n]) catch unreachable;
-        i += n;
-        switch (c) {
-            '@' => try w.writeAll("$SP$"),
-            '*' => try w.writeAll("$BP$"),
-            '&' => try w.writeAll("$RF$"),
-            '<' => try w.writeAll("$LT$"),
-            '>' => try w.writeAll("$GT$"),
-            '(' => try w.writeAll("$LP$"),
-            ')' => try w.writeAll("$RP$"),
-            ',' => try w.writeAll("$C$"),
-            'a'...'z', 'A'...'Z', '0'...'9', '_', '.' => try w.writeByte(@intCast(c)),
-            else => try w.print("$u{x}$", .{c}),
-        }
-    }
-}
-
-test "rust.mono symbols spell what a linker cannot hold" {
+test "rust.mono symbols are what a person reads, on one line" {
     const t = std.testing;
     for ([_][2]S{
-        .{ "push", "4push" },
-        .{ "<&[u8] as core::fmt::Debug>", "51_$LT$$RF$$u5b$u8$u5d$$u20$as$u20$core..fmt..Debug$GT$" },
-        .{ "{{closure}}", "25_$u7b$$u7b$closure$u7d$$u7d$" },
-        .{ "\u{e9}t", "6_$ue9$t" },
+        .{ "push", "push" },
+        .{ "<&[u8] as core::fmt::Debug>", "<&[u8] as core::fmt::Debug>" },
+        .{ "\u{e9}t", "\u{e9}t" },
+        .{ "<S<'\n'>>\x00", "<S<'\\x0a'>>\\x00" },
     }) |case| {
         var out: std.Io.Writer.Allocating = .init(t.allocator);
         defer out.deinit();
-        try length(t.allocator, &out.writer, case[0]);
-        const want = case[1];
-        const digits = std.mem.findNone(u8, want, "0123456789").?;
-        try t.expectEqualStrings(want[digits..], out.written()[std.mem.findNone(u8, out.written(), "0123456789").?..]);
-        try t.expectEqual(want.len - digits, try std.fmt.parseInt(usize, out.written()[0..std.mem.findNone(u8, out.written(), "0123456789").?], 10));
+        try visible(&out.writer, case[0]);
+        try t.expectEqualStrings(case[1], out.written());
     }
 }

@@ -108,6 +108,38 @@ pub const RodataPatch = struct {
     rd: u5,
 };
 
+/// The text of a symbol table: a zero, then every name once with a zero behind it. The instances of one definition have
+/// one name, so a program has many fewer names than functions.
+pub const Strings = struct {
+    bytes: std.ArrayList(u8) = .empty,
+    places: std.StringHashMapUnmanaged(u32) = .empty,
+
+    pub fn deinit(s: *Strings, a: Allocator) void {
+        s.bytes.deinit(a);
+        s.places.deinit(a);
+    }
+    /// Where the name starts. `name` stays as it is until `deinit`. `before` is the same in every call.
+    pub fn put(s: *Strings, a: Allocator, before: []const u8, name: []const u8) error{ OutOfMemory, ImageTooLarge }!u32 {
+        if (s.bytes.items.len == 0) try s.bytes.append(a, 0);
+        const slot = try s.places.getOrPut(a, name);
+        if (slot.found_existing) return slot.value_ptr.*;
+        errdefer _ = s.places.remove(name);
+        slot.value_ptr.* = std.math.cast(u32, s.bytes.items.len) orelse return error.ImageTooLarge;
+        for ([_][]const u8{ before, name, "\x00" }) |text| try s.bytes.appendSlice(a, text);
+        return slot.value_ptr.*;
+    }
+};
+
+test "a symbol table has every name once" {
+    const t = std.testing;
+    var s: Strings = .{};
+    defer s.deinit(t.allocator);
+    for ([_][]const u8{ "core::fmt", "core", "", "core::fmt" }, [_]u32{ 1, 12, 18, 1 }) |name, at| {
+        try t.expectEqual(at, try s.put(t.allocator, "_", name));
+    }
+    try t.expectEqualStrings("\x00_core::fmt\x00_core\x00_\x00", s.bytes.items);
+}
+
 /// What replaces references to the imports that the module itself defines.
 pub const Settled = struct {
     /// By import: its number among those that stay, or its definition.

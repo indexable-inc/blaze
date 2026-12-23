@@ -2,6 +2,7 @@
 const std = @import("std");
 const ssa = @import("../ir/ssa/mod.zig");
 const parallel_macho = @import("../fast/parallel_macho.zig");
+const Strings = @import("common.zig").Strings;
 // Mach-O 64-bit ARM64 constants
 pub const MH_MAGIC_64: u32 = 0xFEED_FACF;
 pub const CPU_TYPE_ARM64: u32 = 0x0100_000C;
@@ -331,47 +332,43 @@ pub const Signature = struct {
 /// The names of the functions, which follow the fixups: 16 bytes for each, then the text. The loader does not read them.
 pub const Names = struct {
     at: u64,
-    count: u32,
-    text: u32,
+    /// By symbol: where its name starts in `text`, and where its function starts in the code.
+    rows: []const [2]u32,
+    text: []const u8,
 
-    pub const empty: Names = .{ .at = 0, .count = 0, .text = 0 };
+    pub const empty: Names = .{ .at = 0, .rows = &.{}, .text = "" };
     pub const row = 16;
 
-    pub fn of(at: u64, names: []const []const u8, starts: []const u32, code_len: u64) error{ImageTooLarge}!Names {
-        // An offset of zero means that there is no name.
-        var text: u64 = 1;
-        var count: u32 = 0;
-        for (names, 0..) |name, i| if (hasCode(starts, i, code_len)) {
-            text += name.len + 2;
-            count = std.math.add(u32, count, 1) catch return error.ImageTooLarge;
-        };
-        if (count == 0) return .{ .at = at, .count = 0, .text = 0 };
-        return .{ .at = at, .count = count, .text = std.math.cast(u32, text) orelse return error.ImageTooLarge };
+    /// `strings` holds the text, and `a` the rows.
+    pub fn of(a: std.mem.Allocator, strings: *Strings, at: u64, names: []const []const u8, starts: []const u32, code_len: u64) error{ OutOfMemory, ImageTooLarge }!Names {
+        var rows: std.ArrayList([2]u32) = try .initCapacity(a, names.len);
+        errdefer rows.deinit(a);
+        for (names, 0..) |name, i| {
+            const stop = if (i + 1 < starts.len) starts[i + 1] else code_len;
+            // A function that nothing calls keeps its number, but not its code.
+            if (stop > starts[i]) rows.appendAssumeCapacity(.{ try strings.put(a, "_", name), starts[i] });
+        }
+        return .{ .at = at, .rows = try rows.toOwnedSlice(a), .text = strings.bytes.items };
     }
-    /// A function that nothing calls keeps its number, but not its code.
-    fn hasCode(starts: []const u32, i: usize, code_len: u64) bool {
-        return (if (i + 1 < starts.len) starts[i + 1] else code_len) > starts[i];
+    fn count(self: Names) u32 {
+        return @intCast(self.rows.len);
     }
     fn textAt(self: Names) u64 {
-        return self.at + @as(u64, self.count) * row;
+        return self.at + self.rows.len * row;
     }
     pub fn end(self: Names) u64 {
-        return self.textAt() + self.text;
+        return self.textAt() + self.text.len;
     }
-    pub fn write(self: Names, image: []u8, names: []const []const u8, starts: []const u32, code: u64, code_len: u64) void {
-        if (self.count == 0) return;
+    pub fn write(self: Names, image: []u8, code: u64) void {
         var w: Writer = .{ .buf = image, .pos = @intCast(self.at) };
-        var text: Writer = .{ .buf = image[@intCast(self.textAt())..][0..self.text], .pos = 1 };
-        for (names, starts, 0..) |name, start, i| if (hasCode(starts, i, code_len)) {
-            w.u32Le(@intCast(text.pos));
+        for (self.rows) |r| {
+            w.u32Le(r[0]);
             w.u8Byte(0x0e); // N_SECT: local, in the section
             w.u8Byte(1); // __text
             w.u16Le(0);
-            w.u64Le(PAGEZERO_SIZE + code + start);
-            text.u8Byte('_');
-            text.bytes(name);
-            text.u8Byte(0);
-        };
+            w.u64Le(PAGEZERO_SIZE + code + r[1]);
+        }
+        w.bytes(self.text);
     }
 };
 
@@ -669,15 +666,15 @@ pub const Image = struct {
         const names = self.names;
         w.u32Le(LC_SYMTAB);
         w.u32Le(symtab_cmd_size);
-        w.u32Le(if (names.count == 0) 0 else @intCast(names.at));
-        w.u32Le(names.count);
-        w.u32Le(if (names.count == 0) 0 else @intCast(names.textAt()));
-        w.u32Le(names.text);
+        w.u32Le(if (names.rows.len == 0) 0 else @intCast(names.at));
+        w.u32Le(names.count());
+        w.u32Le(if (names.rows.len == 0) 0 else @intCast(names.textAt()));
+        w.u32Le(@intCast(names.text.len));
 
         // 6. LC_DYSYMTAB: every symbol is local.
         w.u32Le(LC_DYSYMTAB);
         w.u32Le(dysymtab_cmd_size);
-        for ([_]u32{ 0, names.count, names.count, 0, names.count, 0 }) |n| w.u32Le(n);
+        for ([_]u32{ 0, names.count(), names.count(), 0, names.count(), 0 }) |n| w.u32Le(n);
         for (0..12) |_| w.u32Le(0);
 
         // 7. LC_LOAD_DYLINKER (/usr/lib/dyld), or the library's own name and what it exports
