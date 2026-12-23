@@ -1,16 +1,16 @@
 diff --git a/DIGEST b/DIGEST
 new file mode 100644
-index 0000000000000000000000000000000000000000..e753a6a6d36798387d7cd80fc5536acec126366a
+index 0000000000000000000000000000000000000000..c651a65f0d44507675a6b1745751639a298c6758
 --- /dev/null
 +++ b/DIGEST
 @@ -0,0 +1 @@
-+eff590f83d2c852603f777df89c7b0a24222e10b2c820fa647a87690f9d4de81
++e08ffa1140d4f1d1ae3f982e6ec16e5b864cd2693056958600f3b3b710e2391f
 diff --git a/UPSTREAM b/UPSTREAM
 new file mode 100644
-index 0000000000000000000000000000000000000000..fe0530fa7cff6508c865b22d2df5a18e576ddf5e
+index 0000000000000000000000000000000000000000..bf322db7f5e41dd9c56e4f63bce001c58027e184
 --- /dev/null
 +++ b/UPSTREAM
-@@ -0,0 +1,43 @@
+@@ -0,0 +1,44 @@
 +# blaze's standard library (library/) is the Rust project's at this commit, as the
 +# nightly's rust-src has it: library/ of rust-lang/rust with the backtrace submodule,
 +# std's third-party crates in vendor/ and .cargo/config.toml. Written by
@@ -54,6 +54,7 @@ index 0000000000000000000000000000000000000000..fe0530fa7cff6508c865b22d2df5a18e
 +# - std/src/sys/world.rs supplies the clock, random stream and environment of tests
 +#   named in fixed by the compiler. test/src/unchanged.rs snapshots their inputs
 +#   and test/src/lib.rs brackets the test body. Thread spawn inherits the world.
++# - std/src/sys/world/schedule.rs orders threads and advances timed waits in fixed tests.
 diff --git a/core/src/blaze.rs b/core/src/blaze.rs
 new file mode 100644
 index 0000000000000000000000000000000000000000..ea4c6b613f806f08f3bc11c3988104132583b033
@@ -1970,10 +1971,10 @@ index b9c21ab2d6a650c00f9963eccb9207b3153bb08e..392b96ed1ecde8d3fa623beda2fe0ff4
          // simply always called `rand::thread_rng().gen()` twice. In #31356 it
          // was discovered, however, that because we re-seed the thread-local RNG
 diff --git a/std/src/lib.rs b/std/src/lib.rs
-index 8ed3a46bf31895e6866dbdb054e617aed589a6b9..8a372c130797048645a47a7961c94bc19bea6651 100644
+index 8ed3a46bf31895e6866dbdb054e617aed589a6b9..80b50d96ba54d8268fa349cdd0928fbde681a3ae 100644
 --- a/std/src/lib.rs
 +++ b/std/src/lib.rs
-@@ -528,6 +528,12 @@ pub use core::convert;
+@@ -528,9 +528,28 @@ pub use core::convert;
  pub use core::default;
  #[unstable(feature = "field_projections", issue = "145383")]
  pub use core::field;
@@ -1986,6 +1987,22 @@ index 8ed3a46bf31895e6866dbdb054e617aed589a6b9..8a372c130797048645a47a7961c94bc1
  #[stable(feature = "futures_api", since = "1.36.0")]
  pub use core::future;
  #[stable(feature = "core_hint", since = "1.27.0")]
++pub mod hint {
++    #[stable(feature = "core_hint", since = "1.27.0")]
++    pub use core::hint::*;
++
++    /// Signal a busy wait and let another fixed-world thread run.
++    #[stable(feature = "renamed_spin_loop", since = "1.49.0")]
++    #[inline]
++    pub fn spin_loop() {
++        crate::sys::world::schedule::point();
++        core::hint::spin_loop()
++    }
++}
++#[cfg(any())]
+ pub use core::hint;
+ #[stable(feature = "rust1", since = "1.0.0")]
+ #[allow(deprecated, clippy::legacy_numeric_constants)]
 diff --git a/std/src/num/mod.rs b/std/src/num/mod.rs
 index 9d713ab8128298f2a900a765b3c2d0d1b9d22f32..f65fa8f2e26bdab118b331bc3237984dcede4cd5 100644
 --- a/std/src/num/mod.rs
@@ -1997,6 +2014,71 @@ index 9d713ab8128298f2a900a765b3c2d0d1b9d22f32..f65fa8f2e26bdab118b331bc3237984d
 +// blaze: the integers of any width of `#![blaze::arbitrary_ints]`.
 +#[stable(feature = "blaze_arbitrary_ints", since = "CURRENT_RUSTC_VERSION")]
 +pub use core::num::arbitrary;
+diff --git a/std/src/panicking.rs b/std/src/panicking.rs
+index 4a66d2c1d55f5cb4cf7018bdab958e356508694b..cb9ce61dfbb7c70a3180b0b9a8d2916f8126d3e9 100644
+--- a/std/src/panicking.rs
++++ b/std/src/panicking.rs
+@@ -254,6 +254,8 @@ fn default_hook(info: &PanicHookInfo<'_>) {
+     |err: &mut dyn crate::io::Write| {
+         // Use a lock to prevent mixed output in multithreading context.
+         // Some platforms also require it when printing a backtrace, like `SymFromAddr` on Windows.
++        // Other tests print panics under this same process-wide lock.
++        let _native = crate::sys::world::schedule::native();
+         let mut lock = backtrace::lock();
+ 
+         thread::with_current_name(|name| {
+diff --git a/std/src/sync/mpmc/mod.rs b/std/src/sync/mpmc/mod.rs
+index a34eabbccb1fc39b82393c62720b6d923c3a1fd0..4c03d6a7234c017a3312f449541f89dd2fc7b79c 100644
+--- a/std/src/sync/mpmc/mod.rs
++++ b/std/src/sync/mpmc/mod.rs
+@@ -348,6 +348,7 @@ impl<T> Sender<T> {
+     /// ```
+     #[unstable(feature = "mpmc_channel", issue = "126840")]
+     pub fn try_send(&self, msg: T) -> Result<(), TrySendError<T>> {
++        crate::sys::world::schedule::point();
+         match &self.flavor {
+             SenderFlavor::Array(chan) => chan.try_send(msg),
+             SenderFlavor::List(chan) => chan.try_send(msg),
+@@ -399,6 +400,7 @@ impl<T> Sender<T> {
+     /// ```
+     #[unstable(feature = "mpmc_channel", issue = "126840")]
+     pub fn send(&self, msg: T) -> Result<(), SendError<T>> {
++        crate::sys::world::schedule::point();
+         match &self.flavor {
+             SenderFlavor::Array(chan) => chan.send(msg, None),
+             SenderFlavor::List(chan) => chan.send(msg, None),
+@@ -466,6 +468,7 @@ impl<T> Sender<T> {
+     /// ```
+     #[unstable(feature = "mpmc_channel", issue = "126840")]
+     pub fn send_deadline(&self, msg: T, deadline: Instant) -> Result<(), SendTimeoutError<T>> {
++        crate::sys::world::schedule::point();
+         match &self.flavor {
+             SenderFlavor::Array(chan) => chan.send(msg, Some(deadline)),
+             SenderFlavor::List(chan) => chan.send(msg, Some(deadline)),
+@@ -954,6 +957,7 @@ impl<T> Receiver<T> {
+     /// ```
+     #[unstable(feature = "mpmc_channel", issue = "126840")]
+     pub fn try_recv(&self) -> Result<T, TryRecvError> {
++        crate::sys::world::schedule::point();
+         match &self.flavor {
+             ReceiverFlavor::Array(chan) => chan.try_recv(),
+             ReceiverFlavor::List(chan) => chan.try_recv(),
+@@ -1020,6 +1024,7 @@ impl<T> Receiver<T> {
+     /// ```
+     #[unstable(feature = "mpmc_channel", issue = "126840")]
+     pub fn recv(&self) -> Result<T, RecvError> {
++        crate::sys::world::schedule::point();
+         match &self.flavor {
+             ReceiverFlavor::Array(chan) => chan.recv(None),
+             ReceiverFlavor::List(chan) => chan.recv(None),
+@@ -1155,6 +1160,7 @@ impl<T> Receiver<T> {
+     /// ```
+     #[unstable(feature = "mpmc_channel", issue = "126840")]
+     pub fn recv_deadline(&self, deadline: Instant) -> Result<T, RecvTimeoutError> {
++        crate::sys::world::schedule::point();
+         match &self.flavor {
+             ReceiverFlavor::Array(chan) => chan.recv(Some(deadline)),
+             ReceiverFlavor::List(chan) => chan.recv(Some(deadline)),
 diff --git a/std/src/sys/env/unix.rs b/std/src/sys/env/unix.rs
 index f9ecec0c7304f362606e1accbc73b4c1278bcedf..ab390412f03d2a0f41c7561af8ef5963f529d14c 100644
 --- a/std/src/sys/env/unix.rs
@@ -2376,6 +2458,107 @@ index 58c8dc43e12aeeb85cacb9368e90cf623b6a6ede..827b7aaa383e1b35546bf72a1f235770
  
  // FIXME(117276): remove this, move feature implementations into individual
  //                submodules.
+diff --git a/std/src/sys/pal/unix/stack_overflow/mod.rs b/std/src/sys/pal/unix/stack_overflow/mod.rs
+index dfd9e006353d2702271c2eb7517167ae3f661d38..88a25b8152cc473ba89276e51fee349f1dcd7c08 100644
+--- a/std/src/sys/pal/unix/stack_overflow/mod.rs
++++ b/std/src/sys/pal/unix/stack_overflow/mod.rs
+@@ -70,6 +70,8 @@ impl Handler {
+ 
+ impl Drop for Handler {
+     fn drop(&mut self) {
++        // The handler registry is process-wide, shared with other worlds.
++        let _native = crate::sys::world::schedule::native();
+         // The stack overflow detection logic, even if disabled, has some
+         // synchronization logic that should be disabled under miri.
+         if cfg!(miri) {
+diff --git a/std/src/sys/pal/unix/sync/condvar.rs b/std/src/sys/pal/unix/sync/condvar.rs
+index 7c9dcdc8b73752f62081e6894b3995ff9c02041c..3211587d5d6fb232fc7ec442df5756823d7abc82 100644
+--- a/std/src/sys/pal/unix/sync/condvar.rs
++++ b/std/src/sys/pal/unix/sync/condvar.rs
+@@ -12,6 +12,14 @@ pub struct Condvar {
+ }
+ 
+ impl Condvar {
++    unsafe fn scheduled(self: Pin<&Self>, mutex: Pin<&Mutex>, dur: Option<Duration>) -> bool {
++        // Release and enqueue without a scheduling point between them.
++        unsafe { libc::pthread_mutex_unlock(mutex.raw()) };
++        let notified = crate::sys::world::schedule::condition(self.raw() as usize, mutex.raw() as usize, dur);
++        unsafe { mutex.lock() };
++        notified
++    }
++
+     pub fn new() -> Condvar {
+         Condvar { inner: COpaque::new(libc::PTHREAD_COND_INITIALIZER) }
+     }
+@@ -26,6 +34,7 @@ impl Condvar {
+     /// `init` must have been called on this instance.
+     #[inline]
+     pub unsafe fn notify_one(self: Pin<&Self>) {
++        if crate::sys::world::schedule::wake(self.raw() as usize, false).is_some() { return; }
+         let r = unsafe { libc::pthread_cond_signal(self.raw()) };
+         debug_assert_eq!(r, 0);
+     }
+@@ -34,6 +43,7 @@ impl Condvar {
+     /// `init` must have been called on this instance.
+     #[inline]
+     pub unsafe fn notify_all(self: Pin<&Self>) {
++        if crate::sys::world::schedule::wake(self.raw() as usize, true).is_some() { return; }
+         let r = unsafe { libc::pthread_cond_broadcast(self.raw()) };
+         debug_assert_eq!(r, 0);
+     }
+@@ -44,6 +54,10 @@ impl Condvar {
+     /// * This condition variable may only be used with the same mutex.
+     #[inline]
+     pub unsafe fn wait(self: Pin<&Self>, mutex: Pin<&Mutex>) {
++        if crate::sys::world::schedule::active() {
++            unsafe { self.scheduled(mutex, None) };
++            return;
++        }
+         let r = unsafe { libc::pthread_cond_wait(self.raw(), mutex.raw()) };
+         debug_assert_eq!(r, 0);
+     }
+@@ -56,6 +70,7 @@ impl Condvar {
+     /// * `mutex` must be locked by the current thread.
+     /// * This condition variable may only be used with the same mutex.
+     pub unsafe fn wait_timeout(self: Pin<&Self>, mutex: Pin<&Mutex>, dur: Duration) -> bool {
++        if crate::sys::world::schedule::active() { return unsafe { self.scheduled(mutex, Some(dur)) }; }
+         use crate::sys::pal::time::Timespec;
+ 
+         let mutex = mutex.raw();
+@@ -93,6 +108,7 @@ impl Condvar {
+     /// * `mutex` must be locked by the current thread.
+     /// * This condition variable may only be used with the same mutex.
+     pub unsafe fn wait_timeout(self: Pin<&Self>, mutex: Pin<&Mutex>, dur: Duration) -> bool {
++        if crate::sys::world::schedule::active() { return unsafe { self.scheduled(mutex, Some(dur)) }; }
+         let mutex = mutex.raw();
+ 
+         // The macOS implementation of `pthread_cond_timedwait` internally
+diff --git a/std/src/sys/pal/unix/sync/mutex.rs b/std/src/sys/pal/unix/sync/mutex.rs
+index 13bf3096bb04c6b114080482f25d5a48d0dae136..e04422ee0b45112f3b971017b78292101cbab9e9 100644
+--- a/std/src/sys/pal/unix/sync/mutex.rs
++++ b/std/src/sys/pal/unix/sync/mutex.rs
+@@ -61,6 +61,13 @@ impl Mutex {
+     ///   undefined behaviour.
+     /// * Destroying a locked mutex causes undefined behaviour.
+     pub unsafe fn lock(self: Pin<&Self>) {
++        if crate::sys::world::schedule::active() {
++            crate::sys::world::schedule::point();
++            while !unsafe { self.try_lock() } {
++                crate::sys::world::schedule::wait(self.raw() as usize, "mutex", None);
++            }
++            return;
++        }
+         #[cold]
+         #[inline(never)]
+         fn fail(r: i32) -> ! {
+@@ -93,6 +100,7 @@ impl Mutex {
+     /// The mutex must be locked by the current thread.
+     pub unsafe fn unlock(self: Pin<&Self>) {
+         let r = unsafe { libc::pthread_mutex_unlock(self.raw()) };
++        crate::sys::world::schedule::wake(self.raw() as usize, false);
+         debug_assert_eq!(r, 0);
+     }
+ }
 diff --git a/std/src/sys/paths/unix.rs b/std/src/sys/paths/unix.rs
 index cee799c36c79b5bb5a668d5e6552f4ac54c959bd..5712b0872667812df6a1432c51da1be5d01cabe5 100644
 --- a/std/src/sys/paths/unix.rs
@@ -2468,11 +2651,345 @@ index bc3dd501730b79ec681fe9b7a8d90038bae8d8bc..03796887406c8aee38f07195f969c348
      let mut buf = [0; 16];
      fill_bytes(&mut buf);
      let k1 = u64::from_ne_bytes(buf[..8].try_into().unwrap());
+diff --git a/std/src/sys/sync/futex/unix.rs b/std/src/sys/sync/futex/unix.rs
+index 82861c35e4c43050bbe1258cf621d9fc37aab4fc..e0a7131fbc6b18b5b935e031d5a715295518e25c 100644
+--- a/std/src/sys/sync/futex/unix.rs
++++ b/std/src/sys/sync/futex/unix.rs
+@@ -30,6 +30,10 @@ cfg_select! {
+ /// Returns false on timeout, and true in all other cases.
+ #[cfg(any(target_os = "linux", target_os = "android", target_os = "freebsd"))]
+ pub fn futex_wait(futex: &Atomic<u32>, expected: u32, timeout: Option<Duration>) -> bool {
++    if crate::sys::world::schedule::active() {
++        if futex.load(crate::sync::atomic::Ordering::Relaxed) != expected { return true; }
++        return crate::sys::world::schedule::wait(futex as *const _ as usize, "futex", timeout).unwrap();
++    }
+     use crate::ptr::null;
+     use crate::sync::atomic::Ordering::Relaxed;
+     use crate::sys::pal::time::Timespec;
+@@ -104,6 +108,7 @@ pub fn futex_wait(futex: &Atomic<u32>, expected: u32, timeout: Option<Duration>)
+ /// On some platforms, this always returns false.
+ #[cfg(any(target_os = "linux", target_os = "android"))]
+ pub fn futex_wake(futex: &Atomic<u32>) -> bool {
++    if let Some(woke) = crate::sys::world::schedule::wake(futex as *const _ as usize, false) { return woke; }
+     let ptr = futex as *const Atomic<u32> as *const u32;
+     let op = libc::FUTEX_WAKE | libc::FUTEX_PRIVATE_FLAG;
+     unsafe { libc::syscall(SYS_futex, ptr, op, 1) > 0 }
+@@ -112,6 +117,7 @@ pub fn futex_wake(futex: &Atomic<u32>) -> bool {
+ /// Wakes up all threads that are waiting on `futex_wait` on this futex.
+ #[cfg(any(target_os = "linux", target_os = "android"))]
+ pub fn futex_wake_all(futex: &Atomic<u32>) {
++    if crate::sys::world::schedule::wake(futex as *const _ as usize, true).is_some() { return; }
+     let ptr = futex as *const Atomic<u32> as *const u32;
+     let op = libc::FUTEX_WAKE | libc::FUTEX_PRIVATE_FLAG;
+     unsafe {
+diff --git a/std/src/sys/sync/mutex/futex.rs b/std/src/sys/sync/mutex/futex.rs
+index 015b5aacbc53ba2c6059f697aec0a1c52ae6e14b..b516a44a926f295e85dcef036fee774fedb87654 100644
+--- a/std/src/sys/sync/mutex/futex.rs
++++ b/std/src/sys/sync/mutex/futex.rs
+@@ -22,6 +22,7 @@ impl Mutex {
+     // Make this a diagnostic item for Miri's concurrency model checker.
+     #[cfg_attr(not(test), rustc_diagnostic_item = "sys_mutex_try_lock")]
+     pub fn try_lock(&self) -> bool {
++        crate::sys::world::schedule::point();
+         self.futex.compare_exchange(UNLOCKED, LOCKED, Acquire, Relaxed).is_ok()
+     }
+ 
+@@ -29,6 +30,7 @@ impl Mutex {
+     // Make this a diagnostic item for Miri's concurrency model checker.
+     #[cfg_attr(not(test), rustc_diagnostic_item = "sys_mutex_lock")]
+     pub fn lock(&self) {
++        crate::sys::world::schedule::point();
+         if self.futex.compare_exchange(UNLOCKED, LOCKED, Acquire, Relaxed).is_err() {
+             self.lock_contended();
+         }
+@@ -87,6 +89,7 @@ impl Mutex {
+     // Make this a diagnostic item for Miri's concurrency model checker.
+     #[cfg_attr(not(test), rustc_diagnostic_item = "sys_mutex_unlock")]
+     pub unsafe fn unlock(&self) {
++        crate::sys::world::schedule::point();
+         if self.futex.swap(UNLOCKED, Release) == CONTENDED {
+             // We only wake up one thread. When that thread locks the mutex, it
+             // will mark the mutex as CONTENDED (see lock_contended above),
+diff --git a/std/src/sys/sync/mutex/pthread.rs b/std/src/sys/sync/mutex/pthread.rs
+index a7a3b47d0ec62d509ce911a323547acc9fa0db28..9a4ca2226a4bfbae0e82b59bfd6ab71c580e8545 100644
+--- a/std/src/sys/sync/mutex/pthread.rs
++++ b/std/src/sys/sync/mutex/pthread.rs
+@@ -49,6 +49,7 @@ impl Mutex {
+     // Make this a diagnostic item for Miri's concurrency model checker.
+     #[cfg_attr(not(test), rustc_diagnostic_item = "sys_mutex_try_lock")]
+     pub fn try_lock(&self) -> bool {
++        crate::sys::world::schedule::point();
+         // SAFETY: we call `init` above, therefore reentrant locking is safe.
+         // In `drop` we ensure that the mutex is not destroyed while locked.
+         unsafe { self.get().try_lock() }
+diff --git a/std/src/sys/sync/once/futex.rs b/std/src/sys/sync/once/futex.rs
+index 8f17f065669a80c86fe5537061a093324e6c254b..76096f8a8063db65adc4119816d27a907e4eb739 100644
+--- a/std/src/sys/sync/once/futex.rs
++++ b/std/src/sys/sync/once/futex.rs
+@@ -109,6 +109,7 @@ impl Once {
+     #[cold]
+     #[track_caller]
+     pub fn wait(&self, ignore_poisoning: bool) {
++        crate::sys::world::schedule::point();
+         let mut state_and_queued = self.state_and_queued.load(Acquire);
+         loop {
+             let state = state_and_queued & STATE_MASK;
+@@ -144,6 +145,7 @@ impl Once {
+     #[cold]
+     #[track_caller]
+     pub fn call(&self, ignore_poisoning: bool, f: &mut dyn FnMut(&public::OnceState)) {
++        crate::sys::world::schedule::point();
+         let mut state_and_queued = self.state_and_queued.load(Acquire);
+         loop {
+             let state = state_and_queued & STATE_MASK;
+diff --git a/std/src/sys/sync/once/queue.rs b/std/src/sys/sync/once/queue.rs
+index 311c7b0db2d9072e946f0e0ab2d913084582bc9f..b6ba3be41aa6a0d31bdd11d78865e5589a606d97 100644
+--- a/std/src/sys/sync/once/queue.rs
++++ b/std/src/sys/sync/once/queue.rs
+@@ -157,6 +157,7 @@ impl Once {
+     #[cold]
+     #[track_caller]
+     pub fn wait(&self, ignore_poisoning: bool) {
++        crate::sys::world::schedule::point();
+         let mut current = self.state_and_queue.load(Acquire);
+         loop {
+             let state = to_state(current);
+@@ -187,6 +188,7 @@ impl Once {
+     #[cold]
+     #[track_caller]
+     pub fn call(&self, ignore_poisoning: bool, init: &mut dyn FnMut(&public::OnceState)) {
++        crate::sys::world::schedule::point();
+         let mut current = self.state_and_queue.load(Acquire);
+         loop {
+             let state = to_state(current);
+diff --git a/std/src/sys/sync/rwlock/futex.rs b/std/src/sys/sync/rwlock/futex.rs
+index c9389fe144b4d0df10bd2e82c3a4d47c3acfce60..6e1a449050f56f9ea24dd6a37fdbf3c153ee1dd1 100644
+--- a/std/src/sys/sync/rwlock/futex.rs
++++ b/std/src/sys/sync/rwlock/futex.rs
+@@ -85,6 +85,7 @@ impl RwLock {
+ 
+     #[inline]
+     pub fn try_read(&self) -> bool {
++        crate::sys::world::schedule::point();
+         self.state
+             .try_update(Acquire, Relaxed, |s| is_read_lockable(s).then(|| s + READ_LOCKED))
+             .is_ok()
+@@ -92,6 +93,7 @@ impl RwLock {
+ 
+     #[inline]
+     pub fn read(&self) {
++        crate::sys::world::schedule::point();
+         let state = self.state.load(Relaxed);
+         if !is_read_lockable(state)
+             || self
+@@ -108,6 +110,7 @@ impl RwLock {
+     /// The `RwLock` must be read-locked (N readers) in order to call this.
+     #[inline]
+     pub unsafe fn read_unlock(&self) {
++        crate::sys::world::schedule::point();
+         let state = self.state.fetch_sub(READ_LOCKED, Release) - READ_LOCKED;
+ 
+         // It's impossible for a reader to be waiting on a read-locked RwLock,
+@@ -163,6 +166,7 @@ impl RwLock {
+ 
+     #[inline]
+     pub fn try_write(&self) -> bool {
++        crate::sys::world::schedule::point();
+         self.state
+             .try_update(Acquire, Relaxed, |s| is_unlocked(s).then(|| s + WRITE_LOCKED))
+             .is_ok()
+@@ -170,6 +174,7 @@ impl RwLock {
+ 
+     #[inline]
+     pub fn write(&self) {
++        crate::sys::world::schedule::point();
+         if self.state.compare_exchange_weak(0, WRITE_LOCKED, Acquire, Relaxed).is_err() {
+             self.write_contended();
+         }
+@@ -180,6 +185,7 @@ impl RwLock {
+     /// The `RwLock` must be write-locked (single writer) in order to call this.
+     #[inline]
+     pub unsafe fn write_unlock(&self) {
++        crate::sys::world::schedule::point();
+         let state = self.state.fetch_sub(WRITE_LOCKED, Release) - WRITE_LOCKED;
+ 
+         debug_assert!(is_unlocked(state));
+@@ -194,6 +200,7 @@ impl RwLock {
+     /// The `RwLock` must be write-locked (single writer) in order to call this.
+     #[inline]
+     pub unsafe fn downgrade(&self) {
++        crate::sys::world::schedule::point();
+         // Removes all write bits and adds a single read bit.
+         let state = self.state.fetch_add(DOWNGRADE, Release);
+         debug_assert!(is_write_locked(state), "RwLock must be write locked to call `downgrade`");
+diff --git a/std/src/sys/sync/rwlock/queue.rs b/std/src/sys/sync/rwlock/queue.rs
+index b41a65f7303b2851db95233586091b6930a35b7b..0217441167580c5bcfe4b5682dd97a13b890e8a0 100644
+--- a/std/src/sys/sync/rwlock/queue.rs
++++ b/std/src/sys/sync/rwlock/queue.rs
+@@ -329,11 +329,13 @@ impl RwLock {
+ 
+     #[inline]
+     pub fn try_read(&self) -> bool {
++        crate::sys::world::schedule::point();
+         self.state.try_update(Acquire, Relaxed, read_lock).is_ok()
+     }
+ 
+     #[inline]
+     pub fn read(&self) {
++        crate::sys::world::schedule::point();
+         if !self.try_read() {
+             self.lock_contended(false)
+         }
+@@ -341,6 +343,7 @@ impl RwLock {
+ 
+     #[inline]
+     pub fn try_write(&self) -> bool {
++        crate::sys::world::schedule::point();
+         // Atomically set the `LOCKED` bit. This is lowered to a single atomic instruction on most
+         // modern processors (e.g. "lock bts" on x86 and "ldseta" on modern AArch64), and therefore
+         // is more efficient than `try_update(lock(true))`, which can spuriously fail if a new
+@@ -350,6 +353,7 @@ impl RwLock {
+ 
+     #[inline]
+     pub fn write(&self) {
++        crate::sys::world::schedule::point();
+         if !self.try_write() {
+             self.lock_contended(true)
+         }
+@@ -453,6 +457,7 @@ impl RwLock {
+ 
+     #[inline]
+     pub unsafe fn read_unlock(&self) {
++        crate::sys::world::schedule::point();
+         match self.state.try_update(Release, Acquire, |state| {
+             if state.addr() & QUEUED == 0 {
+                 // If there are no threads queued, simply decrement the reader count.
+@@ -506,6 +511,7 @@ impl RwLock {
+ 
+     #[inline]
+     pub unsafe fn write_unlock(&self) {
++        crate::sys::world::schedule::point();
+         if let Err(state) =
+             self.state.compare_exchange(without_provenance_mut(LOCKED), UNLOCKED, Release, Relaxed)
+         {
+@@ -562,6 +568,7 @@ impl RwLock {
+     /// * The lock must be write-locked by this thread.
+     #[inline]
+     pub unsafe fn downgrade(&self) {
++        crate::sys::world::schedule::point();
+         // Optimistically change the state from write-locked with a single writer and no waiters to
+         // read-locked with a single reader and no waiters.
+         if let Err(state) = self.state.compare_exchange(
+diff --git a/std/src/sys/sync/thread_parking/darwin.rs b/std/src/sys/sync/thread_parking/darwin.rs
+index b9bcc538c65abcaa130a414cd0268faaf0a87053..16599de15672b625ce866a159d945879ee7da3c2 100644
+--- a/std/src/sys/sync/thread_parking/darwin.rs
++++ b/std/src/sys/sync/thread_parking/darwin.rs
+@@ -56,6 +56,15 @@ impl Parker {
+ 
+     // Does not need `Pin`, but other implementation do.
+     pub unsafe fn park(self: Pin<&Self>) {
++        if crate::sys::world::schedule::active() {
++            if self.state.fetch_sub(1, Acquire) != NOTIFIED {
++                crate::sys::world::schedule::wait(self.semaphore as usize, "park", None);
++                self.state.swap(EMPTY, Acquire);
++            } else {
++                crate::sys::world::schedule::point();
++            }
++            return;
++        }
+         // The semaphore counter must be zero at this point, because unparking
+         // threads will not actually increase it until we signalled that we
+         // are waiting.
+@@ -83,6 +92,15 @@ impl Parker {
+ 
+     // Does not need `Pin`, but other implementation do.
+     pub unsafe fn park_timeout(self: Pin<&Self>, dur: Duration) {
++        if crate::sys::world::schedule::active() {
++            if self.state.fetch_sub(1, Acquire) != NOTIFIED {
++                crate::sys::world::schedule::wait(self.semaphore as usize, "park", Some(dur));
++                self.state.swap(EMPTY, Acquire);
++            } else {
++                crate::sys::world::schedule::point();
++            }
++            return;
++        }
+         if self.state.fetch_sub(1, Acquire) == NOTIFIED {
+             return;
+         }
+@@ -110,6 +128,7 @@ impl Parker {
+     // Does not need `Pin`, but other implementation do.
+     pub fn unpark(self: Pin<&Self>) {
+         let state = self.state.swap(NOTIFIED, Release);
++        if crate::sys::world::schedule::wake(self.semaphore as usize, false).is_some() { return; }
+         if state == PARKED {
+             unsafe {
+                 dispatch_semaphore_signal(self.semaphore);
+diff --git a/std/src/sys/sync/thread_parking/futex.rs b/std/src/sys/sync/thread_parking/futex.rs
+index 691d839c41e6db2a28379f9cb3982dada07f49a9..3cfd91c31a20b23d2cda3d8a60d5a7a720e6507e 100644
+--- a/std/src/sys/sync/thread_parking/futex.rs
++++ b/std/src/sys/sync/thread_parking/futex.rs
+@@ -48,6 +48,7 @@ impl Parker {
+         // Change NOTIFIED=>EMPTY or EMPTY=>PARKED, and directly return in the
+         // first case.
+         if self.state.fetch_sub(1, Acquire) == NOTIFIED {
++            crate::sys::world::schedule::point();
+             return;
+         }
+         loop {
+@@ -69,6 +70,7 @@ impl Parker {
+         // Change NOTIFIED=>EMPTY or EMPTY=>PARKED, and directly return in the
+         // first case.
+         if self.state.fetch_sub(1, Acquire) == NOTIFIED {
++            crate::sys::world::schedule::point();
+             return;
+         }
+         // Wait for something to happen, assuming it's still set to PARKED.
+@@ -95,6 +97,8 @@ impl Parker {
+         // with park().
+         if self.state.swap(NOTIFIED, Release) == PARKED {
+             futex_wake(&self.state);
++        } else {
++            crate::sys::world::schedule::wake(&self.state as *const _ as usize, false);
+         }
+     }
+ }
 diff --git a/std/src/sys/thread/unix.rs b/std/src/sys/thread/unix.rs
-index b7908dea2b5deda94bca109deb29d0c2d1f1ff2a..6ecb9c6caaa0f4da391c1f5c3e5c2881101f3e68 100644
+index b7908dea2b5deda94bca109deb29d0c2d1f1ff2a..5aa388146550787d15b3ae2ad64899e3866eafa5 100644
 --- a/std/src/sys/thread/unix.rs
 +++ b/std/src/sys/thread/unix.rs
-@@ -551,6 +551,7 @@ pub fn set_name(name: &CStr) {
+@@ -51,6 +51,7 @@ impl Thread {
+     // unsafe: see thread::Builder::spawn_unchecked for safety requirements
+     #[cfg_attr(miri, track_caller)] // even without panics, this helps for Miri backtraces
+     pub unsafe fn new(stack: usize, init: Box<ThreadInit>) -> io::Result<Thread> {
++        let label = if crate::sys::world::schedule::active() { init.handle.name().map(String::from) } else { None };
+         let data = init;
+         let attr = pin!(COpaque::<libc::pthread_attr_t>::uninit());
+         // FIXME(pin-ergonomics): remove the next line.
+@@ -106,6 +107,7 @@ impl Thread {
+         let mut native: libc::pthread_t = mem::zeroed();
+         let ret = libc::pthread_create(&mut native, attr.get(), thread_start, data as *mut _);
+         return if ret == 0 {
++            crate::sys::world::schedule::spawn(native as usize, label);
+             Ok(Thread { id: native })
+         } else {
+             // The thread failed to start and as a result `data` was not consumed.
+@@ -132,6 +134,7 @@ impl Thread {
+ 
+     pub fn join(self) {
+         let id = self.into_id();
++        crate::sys::world::schedule::join(id as usize);
+         let ret = unsafe { libc::pthread_join(id, ptr::null_mut()) };
+         assert!(ret == 0, "failed to join thread: {}", io::Error::from_raw_os_error(ret));
+     }
+@@ -154,6 +157,7 @@ impl Drop for Thread {
+ }
+ 
+ pub fn available_parallelism() -> io::Result<NonZero<usize>> {
++    if crate::sys::world::schedule::active() { return Ok(NonZero::new(4).unwrap()); }
+     cfg_select! {
+         any(
+             target_os = "android",
+@@ -551,6 +555,7 @@ pub fn set_name(name: &CStr) {
  
  #[cfg(not(target_os = "espidf"))]
  pub fn sleep(dur: Duration) {
@@ -2480,7 +2997,7 @@ index b7908dea2b5deda94bca109deb29d0c2d1f1ff2a..6ecb9c6caaa0f4da391c1f5c3e5c2881
      cfg_select! {
          // Any unix that has clock_nanosleep
          // If this list changes update the MIRI chock_nanosleep shim
-@@ -670,6 +671,7 @@ pub fn sleep(dur: Duration) {
+@@ -670,6 +675,7 @@ pub fn sleep(dur: Duration) {
      target_os = "wasi",
  ))]
  pub fn sleep_until(deadline: crate::time::Instant) {
@@ -2488,7 +3005,7 @@ index b7908dea2b5deda94bca109deb29d0c2d1f1ff2a..6ecb9c6caaa0f4da391c1f5c3e5c2881
      use crate::time::Instant;
  
      let timespec = deadline.into_inner().into_timespec();
-@@ -779,6 +781,7 @@ pub fn sleep_until(deadline: crate::time::Instant) {
+@@ -779,6 +785,7 @@ pub fn sleep_until(deadline: crate::time::Instant) {
  
  #[cfg(target_vendor = "apple")]
  pub fn sleep_until(deadline: crate::time::Instant) {
@@ -2496,6 +3013,14 @@ index b7908dea2b5deda94bca109deb29d0c2d1f1ff2a..6ecb9c6caaa0f4da391c1f5c3e5c2881
      unsafe extern "C" {
          // This is defined in the public header mach/mach_time.h alongside
          // `mach_absolute_time`, and like it has been available since the very
+@@ -831,6 +838,7 @@ pub fn sleep_until(deadline: crate::time::Instant) {
+ }
+ 
+ pub fn yield_now() {
++    if crate::sys::world::schedule::active() { crate::sys::world::schedule::point(); return; }
+     let ret = unsafe { libc::sched_yield() };
+     debug_assert_eq!(ret, 0);
+ }
 diff --git a/std/src/sys/time/unix.rs b/std/src/sys/time/unix.rs
 index d84256df0cd53a723d85512b25b7aff64b01e811..74d2aed62be72dd7a8be5d19e91fe2cb28469fa2 100644
 --- a/std/src/sys/time/unix.rs
@@ -2520,12 +3045,385 @@ index d84256df0cd53a723d85512b25b7aff64b01e811..74d2aed62be72dd7a8be5d19e91fe2cb
          // https://pubs.opengroup.org/onlinepubs/9799919799/functions/clock_getres.html
          Instant { t: Timespec::now(Self::CLOCK_ID) }
      }
+diff --git a/std/src/sys/world/schedule.rs b/std/src/sys/world/schedule.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..52d4990742392fa4f5d79e727b06406cb4fcfed5
+--- /dev/null
++++ b/std/src/sys/world/schedule.rs
+@@ -0,0 +1,367 @@
++//! Only the owner runs user code. Native wake order never enters a choice,
++//! even when a child starts late. Slots stay in spawn order.
++use super::{Duration, Mutex, PathBuf, next};
++use crate::cell::Cell;
++use crate::sync::{Condvar, MutexGuard};
++
++const OFF: usize = usize::MAX;
++const INSIDE: usize = OFF - 1;
++const SINGLE: usize = OFF - 2;
++
++thread_local! {
++    // No scheduler lock on uncontended fast paths before the first spawn.
++    static SLOT: Cell<usize> = const { Cell::new(OFF) };
++    static LAST_IN_SCOPE: Cell<bool> = const { Cell::new(false) };
++    // Register after CURRENT and before user TLS, so destructors own the baton.
++    static EXIT: Exit = const { Exit };
++}
++
++pub(crate) fn active() -> bool {
++    SLOT.get() <= SINGLE
++}
++pub(crate) struct Restore(usize);
++
++pub(crate) fn native() -> Restore {
++    Restore(SLOT.replace(INSIDE))
++}
++impl Drop for Restore {
++    fn drop(&mut self) {
++        SLOT.set(self.0);
++    }
++}
++
++// The scheduler itself uses native std locks and real time.
++fn with<T>(f: impl FnOnce(&Schedule, MutexGuard<'_, State>, usize) -> T) -> Option<T> {
++    if !active() {
++        return None;
++    }
++    let slot = SLOT.replace(INSIDE);
++    let restore = Restore(slot);
++    let world = super::current()?;
++    let s = &world.schedule;
++    let state = s.state.lock().unwrap();
++    if state.ended {
++        drop(state);
++        drop(restore);
++        SLOT.set(OFF);
++        super::enter(None);
++        return None;
++    }
++    Some(f(s, state, if slot == SINGLE { 0 } else { slot }))
++}
++
++pub(super) struct Schedule {
++    state: Mutex<State>,
++    changed: Condvar,
++    folder: PathBuf,
++}
++
++struct State {
++    threads: Vec<Task>,
++    owner: usize,
++    epoch: u64,
++    seed: u64,
++    clock: Duration,
++    ended: bool,
++}
++
++struct Task {
++    native: usize,
++    name: String,
++    wait: Wait,
++    deadline: Option<Duration>,
++    expired: bool,
++}
++
++#[derive(Clone, Copy, PartialEq, Eq)]
++enum Wait {
++    Ready,
++    Sleep,
++    Join(usize),
++    Address(usize, &'static str),
++    Done,
++}
++
++impl Task {
++    fn new(native: usize, name: String) -> Self {
++        Self { native, name, wait: Wait::Ready, deadline: None, expired: false }
++    }
++}
++
++impl State {
++    fn wake(&mut self, address: usize, all: bool) -> bool {
++        let mut woke = false;
++        for t in &mut self.threads {
++            if let Wait::Address(key, _) = t.wait {
++                if key == address {
++                    t.wait = Wait::Ready;
++                    t.deadline = None;
++                    woke = true;
++                    if !all {
++                        break;
++                    }
++                }
++            }
++        }
++        woke
++    }
++
++    fn choose(&mut self) {
++        let mut ready = 0usize;
++        let mut first: Option<Duration> = None;
++        for t in &self.threads {
++            if t.wait == Wait::Ready {
++                ready += 1;
++            }
++            if let Some(d) = t.deadline {
++                first = Some(first.map_or(d, |v| v.min(d)));
++            }
++        }
++        if ready == 0 {
++            let Some(d) = first else { self.deadlock() };
++            self.clock = self.clock.max(d);
++        }
++        for t in &mut self.threads {
++            if t.deadline.is_some_and(|d| d <= self.clock) {
++                t.deadline = None;
++                t.expired = true;
++                t.wait = Wait::Ready;
++                ready += 1;
++            }
++        }
++        let mut pick = if ready == 1 { 0 } else { next(&mut self.seed) as usize % ready };
++        for (i, t) in self.threads.iter().enumerate() {
++            if t.wait == Wait::Ready {
++                if pick == 0 {
++                    self.owner = i;
++                    break;
++                }
++                pick -= 1;
++            }
++        }
++        self.epoch = self.epoch.wrapping_add(1);
++    }
++
++    fn deadlock(&self) -> ! {
++        let mut text = format!("deadlock in {}\n", self.threads[0].name);
++        for (i, t) in self.threads.iter().enumerate() {
++            let why = match t.wait {
++                Wait::Join(id) => format!("join thread #{id}"),
++                Wait::Address(key, kind) => {
++                    // Name equal wait addresses alike without exposing process addresses.
++                    let id = self
++                        .threads
++                        .iter()
++                        .position(|other| matches!(other.wait, Wait::Address(k, _) if k == key))
++                        .unwrap();
++                    format!("{kind} #{id}")
++                }
++                Wait::Sleep => "sleep".to_owned(),
++                Wait::Done | Wait::Ready => continue,
++            };
++            text.push_str(&format!("  thread #{i} {} waits for {why}\n", t.name));
++        }
++        // Bypass test capture and any locks held by the deadlocked threads.
++        unsafe {
++            libc::write(2, text.as_ptr().cast(), text.len());
++            libc::_exit(101)
++        }
++    }
++}
++
++impl Schedule {
++    pub(super) fn new(name: &str, seed: u64, folder: PathBuf) -> Self {
++        Self {
++            state: Mutex::new(State {
++                threads: vec![Task::new(0, name.to_owned())],
++                owner: 0,
++                epoch: 0,
++                seed,
++                clock: Duration::from_secs(1_767_225_600), // 2026-01-01
++                ended: false,
++            }),
++            changed: Condvar::new(),
++            folder,
++        }
++    }
++
++    fn await_turn<'a>(&self, mut state: MutexGuard<'a, State>, me: usize) -> MutexGuard<'a, State> {
++        while state.owner != me && !state.ended {
++            let epoch = state.epoch;
++            let (again, timeout) =
++                self.changed.wait_timeout(state, Duration::from_secs(4)).unwrap();
++            state = again;
++            // A waiter doubles as the watchdog. Time can only discard an
++            // attempt, never select the next thread or determine a verdict.
++            if timeout.timed_out() && epoch == state.epoch && !state.ended {
++                super::enter(None);
++                if crate::fs::write(self.folder.join("retry"), &state.threads[0].name).is_ok() {
++                    unsafe { libc::_exit(86) }
++                }
++                unsafe { libc::_exit(101) }
++            }
++        }
++        state
++    }
++
++    pub(super) fn finish(&self) -> bool {
++        let mut state = self.state.lock().unwrap();
++        state.ended = true;
++        self.changed.notify_all();
++        state.threads.iter().skip(1).all(|t| t.wait == Wait::Done)
++    }
++}
++
++pub(super) fn root(fixed: bool) {
++    SLOT.set(if fixed { SINGLE } else { OFF });
++}
++
++pub(crate) fn start() {
++    let Some(world) = super::current() else { return };
++    let s = &world.schedule;
++    let native = unsafe { libc::pthread_self() } as usize;
++    let mut state = s.state.lock().unwrap();
++    loop {
++        if let Some(me) =
++            state.threads.iter().rposition(|t| t.native == native && t.wait != Wait::Done)
++        {
++            let state = s.await_turn(state, me);
++            if state.ended {
++                super::enter(None);
++            } else {
++                EXIT.with(|_| ());
++                drop(state);
++                SLOT.set(me);
++            }
++            return;
++        }
++        state = s.changed.wait(state).unwrap();
++    }
++}
++
++struct Exit;
++impl Drop for Exit {
++    fn drop(&mut self) {
++        with(|s, mut state, me| {
++            state.threads[me].wait = Wait::Done;
++            for t in &mut state.threads {
++                if t.wait == Wait::Join(me) {
++                    t.wait = Wait::Ready;
++                }
++            }
++            state.choose();
++            s.changed.notify_all();
++        });
++        SLOT.set(OFF);
++    }
++}
++
++fn step(change: impl FnOnce(&mut State) -> Wait, timeout: Option<Duration>) -> Option<bool> {
++    with(|s, mut state, me| {
++        let wait = change(&mut state);
++        let deadline = timeout.map(|d| state.clock.saturating_add(d));
++        let task = &mut state.threads[me];
++        task.wait = wait;
++        task.expired = false;
++        task.deadline = deadline;
++        state.choose();
++        if state.owner != me {
++            s.changed.notify_all();
++            state = s.await_turn(state, me);
++        }
++        !state.threads[me].expired
++    })
++}
++
++pub(crate) fn spawn(native: usize, name: Option<String>) {
++    if SLOT.get() == SINGLE {
++        SLOT.set(0);
++    }
++    step(
++        |state| {
++            state.threads.push(Task::new(native, name.unwrap_or_default()));
++            Wait::Ready
++        },
++        None,
++    );
++    // The child may already be waiting for registration even if we won.
++    with(|s, _, _| s.changed.notify_all());
++}
++
++pub(crate) fn join(native: usize) {
++    step(
++        |state| match state.threads.iter().rposition(|t| t.native == native && t.wait != Wait::Done)
++        {
++            Some(id) => Wait::Join(id),
++            None => Wait::Ready,
++        },
++        None,
++    );
++}
++
++pub(crate) fn point() {
++    if SLOT.get() < SINGLE {
++        step(|_| Wait::Ready, None);
++    }
++}
++
++pub(crate) fn wait(key: usize, kind: &'static str, timeout: Option<Duration>) -> Option<bool> {
++    step(|_| Wait::Address(key, kind), timeout)
++}
++
++// ScopeData has already published a count of zero. Finish its unpark
++// before rescheduling, so a scoped child cannot look detached at teardown.
++pub(crate) fn scope_done() {
++    if active() {
++        LAST_IN_SCOPE.set(true);
++    }
++}
++
++pub(crate) fn wake(key: usize, all: bool) -> Option<bool> {
++    if !active() {
++        return None;
++    }
++    if LAST_IN_SCOPE.replace(false) {
++        return with(|_, mut state, _| state.wake(key, all));
++    }
++    if SLOT.get() == SINGLE {
++        return Some(false);
++    }
++    let mut woke = false;
++    step(
++        |state| {
++            woke = state.wake(key, all);
++            Wait::Ready
++        },
++        None,
++    )?;
++    Some(woke)
++}
++
++pub(super) fn now() -> Option<Duration> {
++    with(|_, mut state, _| {
++        let time = state.clock;
++        state.clock = time.saturating_add(Duration::from_micros(1));
++        time
++    })
++}
++
++pub(super) fn sleep(dur: Duration) -> Option<()> {
++    step(|_| Wait::Sleep, Some(dur))?;
++    Some(())
++}
++
++pub(super) fn until(deadline: Duration) -> Option<()> {
++    sleep(with(|_, state, _| deadline.saturating_sub(state.clock))?)
++}
++
++pub(crate) fn condition(key: usize, mutex: usize, timeout: Option<Duration>) -> bool {
++    step(
++        |state| {
++            state.wake(mutex, false);
++            Wait::Address(key, "condition variable")
++        },
++        timeout,
++    )
++    .unwrap()
++}
 diff --git a/std/src/sys/world.rs b/std/src/sys/world.rs
 new file mode 100644
-index 0000000000000000000000000000000000000000..eacf71b97d71b9c29e1c658dbdb267ff7eab0431
+index 0000000000000000000000000000000000000000..6a44b4b45e7b6644cd94c7ef53b252c40d9058e3
 --- /dev/null
 +++ b/std/src/sys/world.rs
-@@ -0,0 +1,206 @@
+@@ -0,0 +1,195 @@
 +//! Inputs of one test. Only the harness installs a world, after the compiler has
 +//! ruled out effects that could observe the difference between its clock and the OS.
 +use crate::cell::RefCell;
@@ -2535,12 +3433,14 @@ index 0000000000000000000000000000000000000000..eacf71b97d71b9c29e1c658dbdb267ff
 +use crate::time::{Duration, Instant};
 +use crate::io;
 +
++pub(crate) mod schedule;
++
 +type Environment = Vec<(OsString, OsString)>;
 +
 +pub(crate) struct World {
 +    files: Mutex<Files>,
 +    seed: Mutex<u64>,
-+    clock: Mutex<Duration>,
++    schedule: schedule::Schedule,
 +    env: Mutex<Environment>,
 +}
 +
@@ -2561,17 +3461,20 @@ index 0000000000000000000000000000000000000000..eacf71b97d71b9c29e1c658dbdb267ff
 +#[unstable(feature = "blaze_test_world", issue = "none")]
 +pub fn blaze_test_world(test: Option<(&str, &[(OsString, OsString)], PathBuf)>) -> Option<Vec<u8>> {
 +    let previous = current();
++    let test_is_fixed = test.is_some();
 +    enter(test.map(|(name, env, folder)| {
 +        let mut hash = DefaultHasher::new();
 +        name.hash(&mut hash);
 +        Arc::new(World {
 +            files: Mutex::new(Files { temp: folder.join(format!("tmp-{:016x}", hash.finish())), made: false, log: Some(Vec::new()) }),
 +            seed: Mutex::new(hash.finish()),
-+            clock: Mutex::new(Duration::from_secs(1_767_225_600)), // 2026-01-01
++            schedule: schedule::Schedule::new(name, hash.finish(), folder),
 +            env: Mutex::new(env.to_vec()),
 +        })
 +    }));
++    schedule::root(test_is_fixed);
 +    let world = previous?;
++    if !world.schedule.finish() { return None; }
 +    let mut files = world.files.lock().ok()?;
 +    if files.made {
 +        match crate::fs::remove_dir_all(&files.temp) {
@@ -2605,30 +3508,14 @@ index 0000000000000000000000000000000000000000..eacf71b97d71b9c29e1c658dbdb267ff
 +    Some(())
 +}
 +
-+pub(crate) fn now() -> Option<Duration> {
-+    let world = current()?;
-+    let mut clock = world.clock.lock().unwrap();
-+    let time = *clock;
-+    *clock = time.saturating_add(Duration::from_micros(1));
-+    Some(time)
-+}
++pub(crate) fn now() -> Option<Duration> { schedule::now() }
 +
-+pub(crate) fn sleep(dur: Duration) -> Option<()> {
-+    let world = current()?;
-+    let mut clock = world.clock.lock().unwrap();
-+    *clock = clock.saturating_add(dur);
-+    Some(())
-+}
++pub(crate) fn sleep(dur: Duration) -> Option<()> { schedule::sleep(dur) }
 +
 +#[cfg(any(target_os = "linux", target_vendor = "apple"))]
 +pub(crate) fn sleep_until(deadline: Instant) -> Option<()> {
-+    let world = current()?;
-+    let mut clock = world.clock.lock().unwrap();
 +    let time = deadline.into_inner().into_timespec();
-+    if let Ok(dur) = time.sub_timespec(&crate::sys::time::UNIX_EPOCH.t) {
-+        *clock = (*clock).max(dur);
-+    }
-+    Some(())
++    schedule::until(time.sub_timespec(&crate::sys::time::UNIX_EPOCH.t).unwrap_or_default())
 +}
 +
 +pub(crate) fn env() -> Option<Environment> {
@@ -2733,19 +3620,34 @@ index 0000000000000000000000000000000000000000..eacf71b97d71b9c29e1c658dbdb267ff
 +    }
 +}
 diff --git a/std/src/thread/lifecycle.rs b/std/src/thread/lifecycle.rs
-index b435f7185f043528979652c1f55caa90d2b8bb86..57aa9af42ec02b466b7d9c220f6f02089b2f6fd8 100644
+index b435f7185f043528979652c1f55caa90d2b8bb86..fc9efd919f85829b40081c32f4767a0bf2405e31 100644
 --- a/std/src/thread/lifecycle.rs
 +++ b/std/src/thread/lifecycle.rs
-@@ -63,7 +63,9 @@ where
+@@ -63,7 +63,12 @@ where
  
      // The entrypoint of the Rust thread, after platform-specific thread
      // initialization is done.
 +    let world = crate::sys::world::current();
      let rust_start = move || {
-+        if world.is_some() { crate::sys::world::enter(world); }
++        if world.is_some() {
++            crate::sys::world::enter(world);
++            crate::sys::world::schedule::start();
++        }
          let f = f.into_inner();
          let try_result = panic::catch_unwind(panic::AssertUnwindSafe(|| {
              crate::sys::backtrace::__rust_begin_short_backtrace(|| hooks.inherit_and_run());
+diff --git a/std/src/thread/scoped.rs b/std/src/thread/scoped.rs
+index d8e018bde7471326c44ce8481d524f42500e377c..cc75e1ed41d67b9c7992045a0703cb648bd91eb5 100644
+--- a/std/src/thread/scoped.rs
++++ b/std/src/thread/scoped.rs
+@@ -65,6 +65,7 @@ impl ScopeData {
+             self.a_thread_panicked.store(true, Ordering::Relaxed);
+         }
+         if self.num_running_threads.fetch_sub(1, Ordering::Release) == 1 {
++            crate::sys::world::schedule::scope_done();
+             self.main_thread.unpark();
+         }
+     }
 diff --git a/test/src/lib.rs b/test/src/lib.rs
 index eea136c450121d8a95f595ba52496129a796e6ba..888e3a3e4401df2f79257eed896ded1f269653ed 100644
 --- a/test/src/lib.rs
