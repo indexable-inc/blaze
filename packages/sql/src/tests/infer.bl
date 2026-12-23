@@ -959,7 +959,6 @@ fn a_left_joins_right_columns_are_nullable() {
     });
 }
 
-#[cfg(feature = "plant")]
 #[test]
 fn the_oracle_catches_a_left_join_that_keeps_non_null() {
     use crate::infer::{Plant, infer_planted};
