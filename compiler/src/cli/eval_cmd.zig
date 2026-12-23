@@ -9,7 +9,7 @@ const A = std.mem.Allocator;
 const Io = std.Io;
 const S = []const u8;
 
-pub const usage = "blaze eval [--session NAME] [--grant net | fs=ro:PATH | fs=rw:PATH] EXPR  (- reads stdin)";
+pub const usage = "blaze eval [--session NAME] [--grant net | fs=ro:PATH | fs=rw:PATH | env=NAME] EXPR  (- reads stdin)";
 const Options = struct { session: ?S = null, expr: S, options: commands.RunOptions };
 
 fn parse(a: A, args: []const S) !?Options {
@@ -79,6 +79,7 @@ test "eval accepts only grants followed by one expression" {
     const cell = (try parse(a, &.{ "--grant", "fs=ro:x", "--grant", "net", "--grant", "fs=rw:y", "-" })).?;
     try t.expectEqualStrings("-", cell.expr);
     try t.expect(cell.options.net and cell.options.restricted);
+    try t.expectEqualStrings("HOME", (try parse(a, &.{ "--grant", "env=HOME", "1" })).?.options.env[0]);
     try t.expectEqualStrings("x", cell.options.read[0]);
     try t.expectEqualStrings("y", cell.options.write[0]);
     for ([_][]const S{ &.{}, &.{"--grant"}, &.{ "--grant", "net" }, &.{ "1", "2" }, &.{ "--bin", "x", "1" }, &.{ "--grant", "all", "1" } }) |args|

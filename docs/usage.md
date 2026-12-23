@@ -70,7 +70,8 @@ blaze run github:BurntSushi/ripgrep --grant fs=ro:. -- text .
 ```
 
 This builds the newest ripgrep and searches the folder you are in. A fetched program gets no files, input or
-network unless you [grant them](blazepkgs.md#grant-access) before `--`: `fs=ro:PATH`, `fs=rw:PATH`, `stdin` or `net`.
+network unless you [grant them](blazepkgs.md#grant-access) before `--`: `fs=ro:PATH`, `fs=rw:PATH`, `stdin`, `net` or
+`env=NAME` for one variable of your environment.
 Your own program may use the network and write to its package and a temporary folder.
 
 `blaze run ripgrep --grant fs=ro:. -- text .` runs the version pinned in [Blazepkgs](blazepkgs.md).
@@ -82,7 +83,7 @@ blaze eval 'ls("src").where(.size > 10k).sort(-.size)'
 ```
 
 This prints a table of the entries in `src` larger than 10,000 bytes, largest first. The expression can read the
-working directory. It cannot write or use the network, unless you add a `--grant` as above.
+working directory. It cannot write, use the network or see the environment, unless you add a `--grant` as above.
 [repl.md](repl.md) has sessions and questions about your project.
 
 ## Choose an edition
