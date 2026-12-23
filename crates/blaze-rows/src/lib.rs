@@ -17,7 +17,7 @@ pub mod edit;
 pub use query::{Error, Query, Source};
 
 pub mod prelude {
-    pub use crate::channel::{Channel, ChannelQuery, Codec, Disk, channel};
+    pub use crate::channel::{Channel, ChannelQuery, Codec, Disk, channel, channel_shape, channels, row_type};
     pub use crate::edit::edit;
     pub use crate::lines::Line;
     pub use crate::storage::{read, write};

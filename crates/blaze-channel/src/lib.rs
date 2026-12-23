@@ -134,6 +134,28 @@ mod tests;
 
 /// Read record zero without creating a missing channel.
 pub fn channel_shape(store: &impl Storage, name: &str) -> Result<Option<String>> {
-    let Some(bytes) = store.get(&storage::name(name)?)? else { return Ok(None) };
+    shape_at(store, &storage::name(name)?)
+}
+
+fn shape_at(store: &impl Storage, key: &str) -> Result<Option<String>> {
+    let Some(bytes) = store.get(key)? else { return Ok(None) };
     Ok(Some(schema_text(&bytes)?.to_string()))
+}
+
+pub struct ChannelInfo {
+    pub name: String,
+    pub shape: String,
+    pub rows: u64,
+}
+
+impl Disk {
+    pub fn channels(&self) -> Result<Vec<ChannelInfo>> {
+        let mut entries = Vec::new();
+        for (name, key) in self.schemas()? {
+            let shape = shape_at(self, &key)?.ok_or_else(invalid)?;
+            let rows = last(self, &key)?;
+            entries.push(ChannelInfo { name, shape, rows });
+        }
+        Ok(entries)
+    }
 }

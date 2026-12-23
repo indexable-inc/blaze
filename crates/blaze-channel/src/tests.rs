@@ -18,6 +18,14 @@ fn reopen_and_resume() {
     assert!(c.reader("ME").unwrap().process(|_, _| Ok(())).unwrap());
     let error = Channel::<u32>::open(Disk::new(path.clone(), false), "builds").err().unwrap();
     assert!(error.to_string().contains("String") && error.to_string().contains("u32"));
+    let disk = Disk::new(path.clone(), false);
+    Channel::<u64>::open(Disk::new(path.clone(), false), "empty").unwrap();
+    let entries = disk.channels().unwrap();
+    assert_eq!(entries.len(), 2);
+    assert_eq!(entries[0].name, "builds");
+    assert_eq!(entries[0].rows, 1);
+    assert_eq!(entries[1].shape, "u64");
+    assert_eq!(entries[1].rows, 0);
     std::fs::remove_dir_all(path).unwrap();
 }
 
