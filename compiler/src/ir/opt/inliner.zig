@@ -1207,7 +1207,8 @@ test "inliner separates exclusive inputs only within the same call" {
     const dest = try leaf.param(0);
     const src = try leaf.param(1);
     const old = try leaf.load64(src, 0);
-    try leaf.store64(dest, old, 0);
+    // Beside what the second call reads, which would otherwise be known.
+    try leaf.store64(dest, old, 8);
     try leaf.ret(old);
     const id = try m.addFunction(a, try leaf.finish());
     m.functions.items[id].param_noalias_mask = 3;
