@@ -1,0 +1,6 @@
+[package]
+name = "blaze-session"
+version = "0.1.0"
+edition = "blaze-2027"
+publish = false
+description = "What a Blaze session says: events and samples of values"

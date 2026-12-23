@@ -162,24 +162,13 @@ fn optimized(a: A, temp: A, input: *const ssa.Module, goal: Goal) !ssa.Module {
         // Substituting tiny marked leaves often removes a whole call sequence.
         .size => try inlineSingle(a, input),
     };
-    const clone = @import("../../ir/verify_packet.zig").cloneFunction;
-    for (view.functions.items) |*f| f.* = try clone(a, f);
+    const driver = @import("../../ir/opt/driver.zig");
     if (goal == .speed) {
-        _ = try @import("../../ir/opt/driver.zig").optimizeModule(a, &view);
-        return view;
-    }
-    var arena = std.heap.ArenaAllocator.init(temp);
-    defer arena.deinit();
-    for (view.functions.items) |*f| {
-        if (f.insts.len < 5) continue;
-        defer _ = arena.reset(.retain_capacity);
-        const scratch = arena.allocator();
-        const cfg = @import("../../ir/opt/cfg.zig");
-        const pass = @import("../../ir/opt/pass.zig").optimizePass;
-        _ = try pass(.release, a, f, scratch, null, false);
-        const changed = try cfg.simplifyCfgWithScratch(a, f, scratch);
-        if (f.blocks.items.len > 1) try cfg.joinAdjacent(a, f);
-        if (changed) _ = try pass(.dev, a, f, scratch, null, false);
+        const clone = @import("../../ir/verify_packet.zig").cloneFunction;
+        for (view.functions.items) |*f| f.* = try clone(a, f);
+        _ = try driver.optimizeModule(a, &view);
+    } else {
+        _ = try driver.runBatch(.compact, a, &view, null, 0, null, null, false);
     }
     return view;
 }
@@ -243,4 +232,25 @@ test "rust.mono speed runs the module pipeline on ordinary native functions" {
     try t.expect(std.mem.findScalar(ssa.Op, ops, .udiv) == null);
     try t.expect(std.mem.findScalar(ssa.Op, ops, .umulh) != null);
     try t.expect(std.mem.findScalar(ssa.Op, m.functions.items[0].insts.items(.op), .udiv) != null);
+}
+
+test "rust.mono parallel size cleanup preserves shared input across workers" {
+    const t = std.testing;
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var m: ssa.Module = .{};
+    var b = try ssa.SsaBuilder.init(a, "shared", &.{}, .u64);
+    defer b.deinit();
+    b.switchToBlock(try b.createBlock());
+    try b.ret(try b.add(try b.constU64(11), try b.constU64(31)));
+    const original = try b.finish();
+    for (0..64) |_| _ = try m.addFunction(a, original);
+    const small = try optimized(a, t.allocator, &m, .size);
+    for (small.functions.items) |*f| {
+        const value = f.terminator(0).lhs;
+        try t.expectEqual(ssa.Op.const_u64, f.insts.items(.op)[value]);
+        try t.expectEqual(42, f.constValueAt(value));
+    }
+    try t.expectEqual(ssa.Op.add, original.insts.items(.op)[original.terminator(0).lhs]);
 }

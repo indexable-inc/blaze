@@ -168,7 +168,7 @@ const Kernel = struct {
 fn uses(x: ssa.Inst, id: u32) usize {
     if (x.op == .const_u64) return 0;
     var count: usize = @intFromBool(x.lhs == id);
-    if (x.op != .load8 and x.op != .load32 and x.op != .load64) count += @intFromBool(x.rhs == id);
+    if (x.op.accessWidth() == 0 or x.op.isStore()) count += @intFromBool(x.rhs == id);
     if (x.op == .select) count += @intFromBool(x.aux == id);
     return count;
 }
@@ -241,8 +241,8 @@ fn matchLoop(f: *const F) ?Kernel {
     for (body.inst_start + 1..body.inst_end - 1) |id| {
         const x = f.insts.get(id);
         switch (x.op) {
-            .store8, .store32, .store64 => store = true,
-            .load8, .load32, .load64 => if (x.ty != .u64) return null,
+            .store8, .store16, .store32, .store64 => store = true,
+            .load8, .load16, .load32, .load64 => if (x.ty != .u64) return null,
             .gep, .const_u64, .select => {},
             else => if (!x.op.isBinary()) return null,
         }
@@ -263,11 +263,9 @@ fn iteration(b: *Builder, f: *const F, k: Kernel, ids: *Values) !void {
             .const_u64 => try b.constTyped(x.ty, x.constVal()),
             .gep => try b.gep(ids[x.lhs], ids[x.rhs], x.aux),
             .select => try b.select(x.ty, ids[x.lhs], ids[x.rhs], ids[x.aux]),
-            .load8 => try b.load8(ids[x.lhs], x.rhs),
-            .load32 => try b.load32(ids[x.lhs], x.rhs),
-            .load64 => try b.load64(ids[x.lhs], x.rhs),
-            .store8, .store32, .store64 => blk: {
-                if (x.op == .store8) try b.store8(ids[x.lhs], ids[x.rhs], x.aux) else if (x.op == .store32) try b.store32(ids[x.lhs], ids[x.rhs], x.aux) else try b.store64(ids[x.lhs], ids[x.rhs], x.aux);
+            inline .load8, .load16, .load32, .load64 => |op| try @field(Builder, @tagName(op))(b, ids[x.lhs], x.rhs),
+            inline .store8, .store16, .store32, .store64 => |op| blk: {
+                try @field(Builder, @tagName(op))(b, ids[x.lhs], ids[x.rhs], x.aux);
                 break :blk none;
             },
             else => try b.binop(x.op, x.ty, ids[x.lhs], ids[x.rhs]),
@@ -275,7 +273,7 @@ fn iteration(b: *Builder, f: *const F, k: Kernel, ids: *Values) !void {
     }
 }
 
-// A packet covers two words, four low u32s or sixteen low bytes.
+// A packet covers two words, four u32s, eight u16s or sixteen bytes.
 // Narrow stores permit only operations that commute with truncation.
 // Never contract or reassociate scalar FP.
 const Packet = struct {
@@ -299,7 +297,7 @@ const Packet = struct {
                 .gep => {
                     if (x.rhs != k.iv or f.insts.items(.op)[x.lhs] != .param) return null;
                 },
-                .load64, .load32, .load8, .store64, .store32, .store8 => {
+                .load64, .load32, .load16, .load8, .store64, .store32, .store16, .store8 => {
                     const store = x.op.isStore();
                     if ((if (store) x.aux else x.rhs) != 0) return null;
                     const ptr = f.insts.get(x.lhs);
@@ -336,7 +334,7 @@ const Packet = struct {
             if (!p.used[id]) continue;
             const x = f.insts.get(id);
             switch (x.op) {
-                .load64, .load32, .load8, .const_u64 => {},
+                .load64, .load32, .load16, .load8, .const_u64 => {},
                 .add, .sub, .mul, .bit_xor, .bit_and, .bit_or, .fadd => {
                     if (x.op == .fadd and p.size != 8) return null;
                     if (x.op == .mul and p.size == 1) return null;
@@ -347,8 +345,12 @@ const Packet = struct {
             }
         }
         if (p.size != 8 and p.used[k.iv]) return null;
-        if (p.size == 1 and f.insts.items(.op)[k.bound] == .const_u64 and f.constValueAt(k.bound) < 16) return null;
+        if (f.insts.items(.op)[k.bound] == .const_u64 and f.constValueAt(k.bound) < p.batch()) return null;
         return p;
+    }
+
+    fn batch(p: *const Packet) u32 {
+        return @max(4, 16 / p.size);
     }
 
     fn prepare(p: *Packet, b: *Builder, f: *const F, k: Kernel, ids: *Values, zero: u32) !void {
@@ -360,8 +362,12 @@ const Packet = struct {
             const invariant = id < f.blocks.items[k.pre].inst_end;
             if (x.op == .const_u64 or invariant) {
                 const value = if (invariant) ids[id] else try b.constTyped(x.ty, x.constVal());
-                // Both backends support word splats. Replicate the low byte once outside the loop.
-                const lane = if (p.size == 1) try b.mul(try b.bitAnd(value, try b.constU64(255)), try b.constU64(0x01010101)) else value;
+                // Replicate the truncated scalar to fill a word once outside the loop.
+                const lane = switch (p.size) {
+                    1 => try b.mul(try b.bitAnd(value, try b.constU64(255)), try b.constU64(0x01010101)),
+                    2 => try b.mul(try b.bitAnd(value, try b.constU64(65535)), try b.constU64(0x00010001)),
+                    else => value,
+                };
                 _ = try b.vector(if (p.size == 8) .vsplat64 else .vsplat32, lane, none, slot);
             }
         }
@@ -385,18 +391,35 @@ const Packet = struct {
             const x = f.insts.get(id);
             switch (x.op) {
                 .gep => ids[id] = try b.gep(ids[x.lhs], ids[k.iv], x.aux),
-                .store64, .store32, .store8 => _ = try b.vector(.vstore128, v[x.rhs], ids[x.lhs], none),
-                .load64, .load32, .load8 => if (p.used[id]) {
+                .store64, .store32, .store16, .store8 => _ = try b.vector(.vstore128, v[x.rhs], ids[x.lhs], none),
+                .load64, .load32, .load16, .load8 => if (p.used[id]) {
                     _ = try b.vector(.vload128, ids[x.lhs], none, v[id]);
                 },
                 .const_u64 => {},
                 else => {
                     if (!p.used[id]) continue;
                     const op: ssa.VectorOp = switch (x.op) {
-                        .add => if (p.size == 1) .vadd_u8x16 else if (p.size == 8) .vadd_u64x2 else .vadd_u32x4,
-                        .sub => if (p.size == 1) .vsub_u8x16 else if (p.size == 8) .vsub_u64x2 else .vsub_u32x4,
+                        .add => switch (p.size) {
+                            1 => .vadd_u8x16,
+                            2 => .vadd_u16x8,
+                            4 => .vadd_u32x4,
+                            8 => .vadd_u64x2,
+                            else => unreachable,
+                        },
+                        .sub => switch (p.size) {
+                            1 => .vsub_u8x16,
+                            2 => .vsub_u16x8,
+                            4 => .vsub_u32x4,
+                            8 => .vsub_u64x2,
+                            else => unreachable,
+                        },
                         .bit_or => .vor128,
-                        .mul => if (p.size == 8) .vmul_u64x2 else .vmla_u32x4,
+                        .mul => switch (p.size) {
+                            2 => .vmul_u16x8,
+                            4 => .vmla_u32x4,
+                            8 => .vmul_u64x2,
+                            else => unreachable,
+                        },
                         .fadd => .vadd_f64x2,
                         .bit_xor => .vxor128,
                         .bit_and => .vand128,
@@ -516,7 +539,7 @@ fn build(a: Allocator, f: *const F, k: Kernel) !F {
     var packet = if (product == null) Packet.match(f, k) else null;
     if (packet) |*p| try p.prepare(&b, f, k, &ids, zero);
     var index = zero;
-    const batch: u64 = if (product != null) Product.width else if (packet != null and packet.?.size == 1) 16 else 4;
+    const batch: u64 = if (product != null) Product.width else if (packet) |*p| p.batch() else 4;
     const limit = try b.bitAnd(ids[k.bound], try b.constU64(~(batch - 1)));
     const step = try b.constU64(batch);
     var steps: [4]u32 = undefined;
@@ -582,10 +605,13 @@ fn build(a: Allocator, f: *const F, k: Kernel) !F {
 // A checked map needs at least entry, header, check, failure, body and exit.
 // Skip local arrays: Packet only handles addresses based on parameters.
 pub fn mayMapElements(f: *const F) bool {
-    if ((f.phi_incomings.items.len != 2 and f.phi_incomings.items.len != 4) or f.insts.len > @typeInfo(Values).array.len or f.blocks.items.len < 6) return false;
+    const edges = f.phi_incomings.items.len;
+    if (edges < 2 or edges % 2 != 0 or edges > 14 or f.blocks.items.len < 6) return false;
+    // Charge for guards before fusion. matchLoop bounds the final packet.
+    if (f.insts.len > @typeInfo(Values).array.len / 2 * @max(2, edges / 2)) return false;
     const ops = f.insts.items(.op);
     if (std.mem.findScalar(ssa.Op, ops, .stack_alloc) != null) return false;
-    inline for (.{ .{ ssa.Op.load8, ssa.Op.store8 }, .{ ssa.Op.load32, ssa.Op.store32 }, .{ ssa.Op.load64, ssa.Op.store64 } }) |pair| {
+    inline for (.{ .{ ssa.Op.load8, ssa.Op.store8 }, .{ ssa.Op.load16, ssa.Op.store16 }, .{ ssa.Op.load32, ssa.Op.store32 }, .{ ssa.Op.load64, ssa.Op.store64 } }) |pair| {
         if (std.mem.findScalar(ssa.Op, ops, pair[1]) != null and std.mem.findScalar(ssa.Op, ops, pair[0]) != null) return true;
     }
     return false;
@@ -614,7 +640,7 @@ test "autovec rejects an index scaled for a different element width" {
             var f = try b.finish();
             defer f.deinit(a);
             const offset = f.terminator(0).lhs;
-            for ([_]u8{ 1, 4, 8 }) |width| {
+            for ([_]u8{ 1, 2, 4, 8 }) |width| {
                 try std.testing.expectEqual(scale == width, scaledIndex(&f, offset, f.insts.items(.lhs)[offset], width));
             }
         }
@@ -685,6 +711,7 @@ pub fn executeLoop(f: *const F, n: usize, dst: usize, mem: *[64]u64) !u64 {
     var vals: [256]u64 = undefined;
     var vec: [256][2]u64 = undefined;
     const words: *[128]u32 = @ptrCast(mem);
+    const halves: *[256]u16 = @ptrCast(mem);
     const bytes = std.mem.asBytes(mem);
     var block: u32 = 0;
     var pred: u32 = none;
@@ -707,6 +734,11 @@ pub fn executeLoop(f: *const F, n: usize, dst: usize, mem: *[64]u64) !u64 {
                             const l: @Vector(16, u8) = @bitCast(vec[a[0]]);
                             const r: @Vector(16, u8) = @bitCast(vec[a[1]]);
                             vec[d] = @bitCast(if (op == .vadd_u8x16) l +% r else l -% r);
+                        },
+                        .vmul_u16x8, .vadd_u16x8, .vsub_u16x8 => {
+                            const l: @Vector(8, u16) = @bitCast(vec[a[0]]);
+                            const r: @Vector(8, u16) = @bitCast(vec[a[1]]);
+                            vec[d] = @bitCast(if (op == .vmul_u16x8) l *% r else if (op == .vsub_u16x8) l -% r else l +% r);
                         },
                         .vmla_u32x4, .vadd_u32x4, .vsub_u32x4 => {
                             const l: @Vector(4, u32) = @bitCast(vec[a[0]]);
@@ -759,6 +791,11 @@ pub fn executeLoop(f: *const F, n: usize, dst: usize, mem: *[64]u64) !u64 {
                 .load8 => bytes[vals[x.lhs] + x.rhs],
                 .store8 => {
                     bytes[vals[x.lhs] + x.aux] = @truncate(vals[x.rhs]);
+                    continue;
+                },
+                .load16 => halves[(vals[x.lhs] + x.rhs) / 2],
+                .store16 => {
+                    halves[(vals[x.lhs] + x.aux) / 2] = @truncate(vals[x.rhs]);
                     continue;
                 },
                 .load32 => words[(vals[x.lhs] + x.rhs) / 4],

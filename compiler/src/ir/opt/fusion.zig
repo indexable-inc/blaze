@@ -1,4 +1,4 @@
-//! Fuse two checked, in-place byte maps after bounds and overflow checks
+//! Fuse adjacent checked, in-place byte maps after bounds and overflow checks
 //! have been proved redundant. Match the whole CFG before emitting anything.
 const std = @import("std");
 const ssa = @import("../ssa/mod.zig");
@@ -49,27 +49,39 @@ fn map(f: *const F, pre: u32, header: u32) ?Map {
 
 pub fn run(a: std.mem.Allocator, f: *F) !bool {
     const blocks = f.blocks.items;
-    if (blocks.len != 7 or f.insts.len > 96 or f.ret_type != .void) return false;
-    const first = f.insts.get(blocks[0].inst_end - 1);
-    if (first.op != .jump) return false;
-    const x = map(f, 0, first.aux) orelse return false;
-    const bridge = blocks[x.exit];
-    const second = f.insts.get(bridge.inst_end - 1);
-    if (second.op != .jump) return false;
-    const y = map(f, x.exit, second.aux) orelse return false;
-    if (x.base != y.base or x.bound != y.bound) return false;
-    const exit = blocks[y.exit];
-    if (exit.inst_end - exit.inst_start != 2 or f.insts.get(exit.inst_end - 1).op != .ret) return false;
-    var seen: u7 = 0;
-    for ([_]u32{ 0, first.aux, x.body, x.exit, second.aux, y.body, y.exit }) |id| seen |= @as(u7, 1) << @intCast(id);
-    if (seen != 127) return false;
+    // A preheader, header and body cost at least 2+4+7 instructions.
+    const max_values = 96;
+    const max_maps = max_values / 13;
+    if (blocks.len < 7 or blocks.len % 3 != 1 or blocks.len / 3 > max_maps or
+        f.insts.len > max_values or f.ret_type != .void) return false;
+    var seen: [3 * max_maps + 1]bool = @splat(false);
+    var maps: [max_maps]Map = undefined;
+    const chain = maps[0 .. blocks.len / 3];
+    var pre: u32 = 0;
+    seen[pre] = true;
+    for (chain, 0..) |*m, i| {
+        const jump = f.terminator(pre);
+        if (jump.op != .jump) return false;
+        m.* = map(f, pre, jump.aux) orelse return false;
+        if (i != 0 and (m.base != chain[0].base or m.bound != chain[0].bound)) return false;
+        for ([_]u32{ jump.aux, m.body, m.exit }) |id| {
+            if (seen[id]) return false;
+            seen[id] = true;
+        }
+        pre = m.exit;
+    }
+    const exit = blocks[pre];
+    if (exit.inst_end - exit.inst_start != 2 or f.terminator(pre).op != .ret) return false;
 
-    var ids: [96]u32 = @splat(ssa.NONE);
+    var ids: [max_values]u32 = @splat(ssa.NONE);
+    var steps: [max_maps]byte_map.Step = undefined;
     var b = try byte_map.start(a, f);
     defer b.deinit();
     // Only hoist invariant literals and masks. Reject even dead calls or loads
-    // between the maps, and any dependence on the first loop's final index.
-    for ([_]ssa.BlockInfo{ blocks[0], bridge }) |block| {
+    // between maps, and dependence on any previous loop's final index.
+    pre = 0;
+    for (chain, 0..) |m, j| {
+        const block = blocks[pre];
         for (block.inst_start + 1..block.inst_end - 1) |i| {
             const v = f.insts.get(i);
             ids[i] = switch (v.op) {
@@ -82,11 +94,10 @@ pub fn run(a: std.mem.Allocator, f: *F) !bool {
                 else => return false,
             };
         }
+        if (ids[m.base] == ssa.NONE or ids[m.bound] == ssa.NONE or ids[m.operand] == ssa.NONE) return false;
+        steps[j] = .{ .op = m.op, .operand = ids[m.operand] };
+        pre = m.exit;
     }
-    if (ids[x.base] == ssa.NONE or ids[x.bound] == ssa.NONE or ids[x.operand] == ssa.NONE or ids[y.operand] == ssa.NONE) return false;
-    f.* = try byte_map.finish(&b, f, ids[x.base], ids[x.bound], &.{
-        .{ .op = x.op, .operand = ids[x.operand] },
-        .{ .op = y.op, .operand = ids[y.operand] },
-    });
+    f.* = try byte_map.finish(&b, f, ids[chain[0].base], ids[chain[0].bound], steps[0..chain.len]);
     return true;
 }

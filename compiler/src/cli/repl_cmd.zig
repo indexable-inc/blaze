@@ -8,10 +8,10 @@ const S = []const u8;
 const A = std.mem.Allocator;
 const Io = std.Io;
 
-pub const flag_usage = "[--session NAME] [--behavior NAME=VALUE] [--json] [--grant net | fs=ro:PATH | fs=rw:PATH | env=NAME]";
+pub const flag_usage = "[--session NAME] [--limit SECONDS] [--behavior NAME=VALUE] [--json] [--grant net | fs=ro:PATH | fs=rw:PATH | env=NAME]";
 pub const usage = "blaze repl " ++ flag_usage;
 const help =
-    \\Enter one expression, item, or literal binding per cell. Open delimiters continue a cell.
+    \\Enter statements and an optional expression. Use rN for result N and undo() to go back. Open delimiters continue a cell.
     \\behavior  behavior.question  behavior.question = ask
     \\project.check().where(.code == "E0507")
     \\project.check().fix()  project.fix("job.rs:12", "a")
@@ -22,8 +22,25 @@ const help =
 
 pub const Session = struct {
     disk: ?store.Store,
+    runtime: engine.Runtime = .{},
+
     snapshot: S,
     memory: std.ArrayList(u8) = .empty,
+
+    pub fn evaluate(self: *Session, a: A, io: Io, cell: engine.Cell) !engine.Result {
+        var next = cell;
+        next.snapshot = self.snapshot;
+        if (self.disk) |*disk| {
+            if (!self.runtime.replay) {
+                if (@import("live_server.zig").submit(a, io, disk.dir, next)) |result| return result else |err| {
+                    if (err != error.LiveUnavailable) return err;
+                    self.runtime.replay = true;
+                }
+            }
+        }
+        next.runtime = &self.runtime;
+        return engine.evaluate(a, io, next);
+    }
 
     pub fn open(a: A, io: Io, name: ?S) !Session {
         var disk = if (name) |n| try store.open(a, io, n) else return .{ .disk = null, .snapshot = "" };
@@ -32,6 +49,7 @@ pub const Session = struct {
     }
 
     pub fn close(self: *Session) void {
+        self.runtime.deinit();
         if (self.disk) |*d| d.close();
         self.memory.deinit(std.heap.page_allocator);
     }
@@ -90,6 +108,7 @@ pub fn directive(a: A, io: Io, session: *Session, line: S, json: bool, out: *Io.
 
 pub const Flags = struct {
     session: ?S = null,
+    seconds: ?u32 = null,
     grants: []const S = &.{},
     behaviors: []const S = &.{},
     json: bool = false,
@@ -108,6 +127,10 @@ pub const Flags = struct {
             if (i + 1 == args.len) return null;
             if (common.eq(args[i], "--session") and flags.session == null) {
                 flags.session = args[i + 1];
+            } else if (common.eq(args[i], "--limit") and flags.seconds == null) {
+                const seconds = std.fmt.parseInt(u32, args[i + 1], 10) catch return null;
+                if (seconds == 0 or seconds > std.math.maxInt(u32) / 1000) return null;
+                flags.seconds = seconds;
             } else if (common.eq(args[i], "--behavior")) {
                 const spec = args[i + 1];
                 if (!behavior.valid(spec)) return common.diagnose("invalid --behavior {s}. {s}", .{ spec, behavior.usage });
@@ -145,10 +168,10 @@ pub fn run(a: A, io: Io, args: []const S, out: *Io.Writer, err: *Io.Writer) !u8 
             status = code;
             continue;
         }
-        const result = engine.evaluate(temp, io, .{
+        const result = session.evaluate(temp, io, .{
             .text = line,
             .options = given.options,
-            .snapshot = session.snapshot,
+            .seconds = flags.seconds orelse 60,
             .interactive = true,
             .json = flags.json,
             .behaviors = behaviors,

@@ -368,3 +368,50 @@ comptime {
     _ = @import("tests/memory.zig");
     _ = @import("tests/control_flow.zig");
 }
+
+test "specialization decides masked tags only when both arguments are known" {
+    const a = std.testing.allocator;
+    var m: Module = .{};
+    defer m.deinit(a);
+    var b = try ssa.SsaBuilder.init(a, "mode", &.{ .u64, .u64 }, .u64);
+    defer b.deinit();
+    b.switchToBlock(try b.createBlock());
+    const yes = try b.createBlock();
+    const no = try b.createBlock();
+    const raw = try b.param(0);
+    const expected_tag = try b.param(1);
+    const tag = try b.bitAnd(raw, try b.constU64(7));
+    try b.branch(try b.cmp(.cmp_eq, tag, expected_tag), yes, no);
+    b.switchToBlock(yes);
+    try b.ret(try b.syscall(20, &.{}));
+    b.switchToBlock(no);
+    try b.ret(try b.syscall(24, &.{}));
+    const id = try m.addFunction(a, try b.finish());
+
+    var c = try ssa.SsaBuilder.init(a, "calls", &.{.u64}, .u64);
+    defer c.deinit();
+    c.switchToBlock(try c.createBlock());
+    const flags = try c.constU64(10);
+    const dynamic = try c.param(0);
+    _ = try c.call(id, .u64, &.{ flags, dynamic });
+    for ([_]u64{ 2, 3, 2 }) |mode| _ = try c.call(id, .u64, &.{ flags, try c.constU64(mode) });
+    try c.ret(try c.call(id, .u64, &.{ dynamic, try c.constU64(2) }));
+    _ = try m.addFunction(a, try c.finish());
+
+    _ = try opt.optimizeModule(a, &m);
+    try opt.validateModule(a, &m);
+    try std.testing.expectEqual(4, m.functions.items.len);
+    var targets: std.ArrayList(u32) = .empty;
+    defer targets.deinit(a);
+    const calls = m.functions.items[1].insts;
+    for (calls.items(.op), calls.items(.aux)) |op, target| {
+        if (op == .call) try targets.append(a, target);
+    }
+    try std.testing.expectEqualSlices(u32, &.{ id, 2, 3, 2, id }, targets.items);
+    for (m.functions.items[2..], [_]u32{ 20, 24 }) |*clone, expected| {
+        const ops = clone.insts.items(.op);
+        try std.testing.expect(std.mem.findScalar(Op, ops, .branch) == null);
+        const call = std.mem.findScalar(Op, ops, .syscall) orelse return error.MissingCall;
+        try std.testing.expectEqual(expected, clone.insts.items(.aux)[call]);
+    }
+}
