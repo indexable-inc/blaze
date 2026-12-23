@@ -163,7 +163,8 @@ fn prefix(p: *P, r: bool) E!I {
         .l_brace => {
             if (p.tokens.editionAt(p.pos).isBlaze() and
                 ((p.identAt(1) and (p.peek(2) == .colon or p.peek(2) == .comma)) or
-                    (p.peek(1) == .dot_dot and p.peek(2) == .r_brace))) {
+                    (p.peek(1) == .dot_dot and p.peek(2) == .r_brace)))
+            {
                 if (p.changes != null) return record(p, at, .none);
                 return p.fail("write records with parentheses, as in (a: 1, b:)");
             }

@@ -11,6 +11,7 @@ const reuse = @import("../rust/reuse.zig");
 const files = @import("files.zig");
 const inputs = @import("inputs.zig");
 const pins = @import("../store/pins.zig");
+const publication = @import("../store/publication.zig");
 const Rows = @import("rows.zig").Rows;
 const report = @import("report.zig");
 const Library = @import("library.zig").Library;
@@ -1047,10 +1048,7 @@ fn saveSamples(io: Io, root: S, name: S, counts: S) !void {
 pub fn publishSamples(io: Io, package: Io.Dir, name: S, counts: S) !void {
     const dir = try package.createDirPathOpen(io, ".blaze", .{ .open_options = .{ .follow_symlinks = false } });
     defer dir.close(io);
-    var tmp = try dir.createFileAtomic(io, name, .{ .replace = true, .permissions = .fromMode(0o600) });
-    defer tmp.deinit(io);
-    try tmp.file.writeStreamingAll(io, counts);
-    try tmp.replace(io);
+    try publication.write(io, dir, name, &.{counts}, .{ .kind = .private });
 }
 
 /// Builds the package's tests and runs them, one program after the other. The status is the first that is not 0.

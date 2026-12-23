@@ -77,8 +77,7 @@ impl<'a> SimOs<'a> {
 
     /// `path` holds `bytes`.
     pub fn put(&mut self, path: &[u8], bytes: &[u8]) -> Result<(), Fault> {
-        let alloc = self.alloc;
-        with alloc = alloc {
+        with alloc = self.alloc {
             let content = Vec::try_from_slice(bytes).map_err(|_| Fault::OutOfMemory)?;
             match self.find(path) {
                 Ok(at) => replace_linear(&mut self.files[at].1, content).drop_with(alloc),
