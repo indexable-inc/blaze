@@ -318,7 +318,10 @@ impl<'a, B: FnOnce(&mut DeclsBuilder<'a>) -> Result<(), ModelError>> CFrontEnd<'
                 if at(file.0) != self.next || !matches {
                     return self.fail(FrontError { file: None, at: 0, fault: FrontFault::UnexpectedFile { file } });
                 }
-                self.next += 1;
+                let Some(next) = self.next.checked_add(1) else {
+                    return self.fail(self.error(0, FrontFault::Model(ModelError::TooLarge { what: "files" })));
+                };
+                self.next = next;
                 if self.next == self.names.as_search().len() {
                     let (Some(build), Some(decls)) = (self.build.take(), self.decls.as_mut()) else {
                         return self.fail(self.error(0, FrontFault::OutOfState { state: self.state }));

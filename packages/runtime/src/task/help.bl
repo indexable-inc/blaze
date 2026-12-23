@@ -496,7 +496,7 @@ impl<'s, 'p, T: Send, A: Allocator> Batch<'s, 'p, T, A> {
         &mut self,
         name: &'static str,
         scratch: usize,
-        task: impl FnOnce(&Cx) -> Result<T, E> + Send,
+        task: impl FnOnce(&Cx) -> Result<T, E> + Send + 's,
     ) -> Result<u32, BatchError> {
         let live: &'s Live = self.live;
         let index = self.next;

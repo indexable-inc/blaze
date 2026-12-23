@@ -76,11 +76,7 @@ pub struct Symbols<'b, A: Allocator> {
 fn get<const N: usize>(bytes: &[u8], at: u64, what: &'static str) -> Result<[u8; N], SymbolsError> {
     let short = SymbolsError::Short { what, at };
     let start = usize::try_from(at).map_err(|_| short)?;
-    let end = start.checked_add(N).ok_or(short)?;
-    let got = bytes.get(start..end).ok_or(short)?;
-    let mut out = [0u8; N];
-    out.copy_from_slice(got);
-    Ok(out)
+    bytes.get(start..).and_then(|tail| tail.first_chunk()).copied().ok_or(short)
 }
 
 fn u16_at(bytes: &[u8], at: u64, what: &'static str) -> Result<u16, SymbolsError> {

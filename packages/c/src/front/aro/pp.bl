@@ -1689,7 +1689,9 @@ impl Preprocessor {
         } else if apple {
             self.define_simple_text("__APPLE__", "1")?;
             self.define_simple_text("__MACH__", "1")?;
-            // The request carries no deployment version. Do not invent one.
+            if let Some(min) = target.macos_min {
+                self.define_u64("__ENVIRONMENT_MAC_OS_X_VERSION_MIN_REQUIRED__", u64::from(min))?;
+            }
         } else if triple.contains("linux") {
             self.define_simple_text("__linux__", "1")?;
             self.define_simple_text("__linux", "1")?;

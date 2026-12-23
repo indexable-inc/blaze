@@ -3,18 +3,18 @@ pub const HEIGHT: usize = 16;
 pub const SLOTS: usize = 32;
 
 #[derive(Clone, Copy)]
-pub struct Input {
+pub type Input(
     pub steer: i8,
-}
+)
 
 #[derive(Clone, Copy, PartialEq, Hash)]
-pub enum Kind {
-    Star,
-    Rock,
+pub type Kind {
+    Star |
+    Rock
 }
 
 #[derive(Clone, Copy, Hash)]
-pub struct World {
+pub type World(
     pub tick: u64,
     pub rng: u64,
     pub score: i64,
@@ -25,7 +25,7 @@ pub struct World {
     pub kind: [Kind; SLOTS],
     pub life: [usize; SLOTS],
     pub cells: [[u8; WIDTH]; HEIGHT],
-}
+)
 
 impl World {
     pub fn new(seed: u64) -> Self {

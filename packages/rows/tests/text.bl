@@ -7,13 +7,13 @@ use std::io::{ErrorKind, Result};
 use std::path::Path;
 
 #[derive(Default)]
-struct Table {
+type Table(
     files: RefCell<Vec<(String, Vec<u8>)>>,
     reads: RefCell<Vec<String>>,
     renamed: RefCell<Vec<String>>,
     crash: Cell<bool>,
     fail_second: Cell<bool>,
-}
+)
 
 impl Table {
     fn put(self, name: &str, bytes: &[u8]) {

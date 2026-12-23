@@ -5,19 +5,19 @@
 //! codec must resolve function identities against the same program on open.
 
 #[derive(Clone, Copy)]
-pub struct Root<S: crate::State> {
+pub type Root<S: crate::State>(
     id: u64,
     initial: S,
     revision: u64,
     len: usize,
     parent: Option<(u64, u64)>,
     cursor: (usize, usize),
-}
+)
 
-pub enum Write<'a,S: crate::State + 'a> {
-    Row(usize, crate::Record<'a,S>),
-    Sync,
-    Publish(Root<S>),
+pub type Write<'a,S: crate::State + 'a> {
+    Row(usize, crate::Record<'a,S>) |
+    Sync |
+    Publish(Root<S>)
 }
 
 impl<'a,S: crate::State + 'a> crate::Name<'a,S> {

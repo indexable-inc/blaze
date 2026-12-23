@@ -102,6 +102,11 @@ jobs:
       # Each Linux integration test builds std with two compiler threads on a four-core runner.
       - run: |
           if [[ "$RUNNER_OS" == Linux ]]; then export BLAZE_TEST_JOBS=2; fi
+          if [[ "$GITHUB_EVENT_NAME" == push && "$GITHUB_REF" == refs/heads/main ]]; then
+            export BLAZE_SEED="${GITHUB_RUN_ID}${GITHUB_RUN_ATTEMPT}"
+            export BLAZE_EDIT_FUEL=1000
+            echo "BLAZE_SEED=$BLAZE_SEED BLAZE_EDIT_FUEL=$BLAZE_EDIT_FUEL"
+          fi
           zig build test --summary all
 
   archive:

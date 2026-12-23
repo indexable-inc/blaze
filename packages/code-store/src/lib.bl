@@ -8,46 +8,46 @@ pub type Id = u128;
 pub type Root = Option<Digest>;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Value {
-    Definition { name: Digest, owner: Digest, place: u64, syntax: Digest, mode: u32 },
-    File { path: Digest, bytes: Digest, mode: u32 },
+pub type Value {
+    Definition(name: Digest, owner: Digest, place: u64, syntax: Digest, mode: u32) |
+    File(path: Digest, bytes: Digest, mode: u32)
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct Row {
+pub type Row(
     pub id: Id,
     pub value: Option<Value>,
+)
+
+#[derive(Clone, Copy)]
+pub type Edit {
+    Put(Value) |
+    Rename(Digest) |
+    Move(owner: Digest, place: u64) |
+    Remove
 }
 
 #[derive(Clone, Copy)]
-pub enum Edit {
-    Put(Value),
-    Rename(Digest),
-    Move { owner: Digest, place: u64 },
-    Remove,
-}
-
-#[derive(Clone, Copy)]
-pub struct Change {
+pub type Change(
     pub id: Id,
     pub edit: Edit,
-}
+)
 
-pub struct Transaction<'a> {
+pub type Transaction<'a>(
     pub read: Root,
     pub changes: &'a [Change],
     pub author: Digest,
     pub message: Digest,
-}
+)
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Error {
-    Conflict(Id),
-    Missing(Id),
-    WholeFile(Id),
-    Scratch,
-    Unrelated,
-    MixedFile,
+pub type Error {
+    Conflict(Id) |
+    Missing(Id) |
+    WholeFile(Id) |
+    Scratch |
+    Unrelated |
+    MixedFile
 }
 
 fn apply(id: Id, old: Option<Value>, edit: Edit) -> Result<Option<Value>, Error> {
@@ -72,12 +72,12 @@ fn apply(id: Id, old: Option<Value>, edit: Edit) -> Result<Option<Value>, Error>
 
 /// Newest row per identity, including deletions. The prefix of length
 /// concurrent is exactly the identities written after the transaction read.
-pub struct Snapshot<'a> {
+pub type Snapshot<'a>(
     pub head: Root,
     pub read: Root,
     pub rows: &'a [Row],
     pub concurrent: usize,
-}
+)
 
 impl Snapshot<'_> {
     /// Fold repeated operations in input order. Only the returned prefix
@@ -102,7 +102,7 @@ impl Snapshot<'_> {
                 scratch[..n].iter().position(|r| r.id == id)
             };
             if let Some(index) = previous {
-                let row = &mut scratch[index];
+                let row = scratch.get_mut(index).ok_or(Error::Scratch)?;
                 row.value = apply(id, row.value, change.edit)?;
             } else {
                 let old = match change.edit {
@@ -151,10 +151,10 @@ impl Snapshot<'_> {
 
 /// Supply the union of old and proposed dependency edges, including
 /// removed edges. A changed callee reaches its callers.
-pub struct Edge {
+pub type Edge(
     pub dependency: Id,
     pub caller: Id,
-}
+)
 
 fn reach(seeds: &[Row], edges: &[Edge], out: &mut [Id]) -> Result<usize, Error> {
     let mut n = 0;
@@ -176,12 +176,12 @@ fn reach(seeds: &[Row], edges: &[Edge], out: &mut [Id]) -> Result<usize, Error> 
     }
 }
 
-pub struct Proposal<'a> {
+pub type Proposal<'a>(
     pub parent: Root,
     pub transaction: &'a Transaction<'a>,
     pub delta: &'a [Row],
     pub check: &'a [Id],
-}
+)
 
 impl Snapshot<'_> {
     pub fn propose<'a>(
@@ -194,9 +194,9 @@ impl Snapshot<'_> {
             let a = reach(delta, edges, mut ours)?;
             let b = reach(&self.rows[..self.concurrent], edges, mut theirs)?;
             for i in 0..a {
-                let id = ours[i];
+                let id = *ours.get(i).ok_or(Error::Scratch)?;
                 if theirs[..b].contains(&id) {
-                    ours[count] = id;
+                    *ours.get_mut(count).ok_or(Error::Scratch)? = id;
                     count += 1;
                 }
             }
@@ -209,16 +209,16 @@ impl Snapshot<'_> {
 /// A verdict belongs to this proposal alone. A lost comparison requires a
 /// new proposal and a new verdict, even if the changed identities agree.
 #[derive(Clone, Copy)]
-pub enum Verdict {
-    Passed,
-    Open,
-    Reject,
+pub type Verdict {
+    Passed |
+    Open |
+    Reject
 }
 
-pub struct Append<'a> {
+pub type Append<'a>(
     pub proposal: &'a Proposal<'a>,
     pub open: bool,
-}
+)
 
 impl<'a> Proposal<'a> {
     pub fn verdict(self, event: Verdict) -> Option<Append<'_>> {
@@ -231,9 +231,9 @@ impl<'a> Proposal<'a> {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Landing {
-    Published(Digest),
-    Retry(Root),
+pub type Landing {
+    Published(Digest) |
+    Retry(Root)
 }
 
 pub mod disk;
@@ -245,10 +245,10 @@ pub mod measure;
 
 /// Edges are those resolved at the supplied head. Keep the head with
 /// every answer so a caller can detect stale results across branches.
-pub struct Calls<'a> {
+pub type Calls<'a>(
     pub head: Digest,
     pub edges: &'a [Edge],
-}
+)
 
 pub fn callers(branches: &[Calls<'_>], id: Id, move mut emit: impl FnMut(Digest, Id)) {
     for branch in branches {
@@ -269,21 +269,21 @@ pub fn relocate(id: Id, owner: Digest, place: u64) -> Change {
 /// Authority is scoped to one identity at one name. The owner service
 /// retains this table and authenticates actors before consulting it.
 #[derive(Clone, Copy, PartialEq, Eq)]
-pub enum Right { Read, Write }
+pub type Right { Read | Write }
 
 #[derive(Clone, Copy)]
-pub struct Grant {
+pub type Grant(
     pub actor: Digest,
     pub part: Id,
     pub right: Right,
-}
+)
 
-pub struct Name<'a> {
+pub type Name<'a>(
     pub owner: Digest,
     pub label: &'a str,
     pub parent: Option<&'a str>,
     pub grants: &'a mut [Option<Grant>],
-}
+)
 
 impl Name<'_> {
     pub fn allows(self, actor: Digest, part: Id, right: Right) -> bool {

@@ -4,16 +4,16 @@ use crate::{Action, Apply, Item, Machine};
 use core::fmt::Write;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Os { Mac, Linux }
+pub type Os { Mac | Linux }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Effect<'a> {
-    File { path: &'a str, kind: blaze_tar::Make<'a>, bytes: &'a [u8], present: bool },
-    Account { name: &'a str, uid: u32, present: bool },
-    Defaults { domain: &'a str, key: &'a str, value: Option<&'a str> },
-    Sysctl { domain: &'a str, key: &'a str, value: Option<&'a str> },
-    Launchd { label: &'a str, running: bool },
-    Systemd { unit: &'a str, running: bool },
+pub type Effect<'a> {
+    File(path: &'a str, kind: blaze_tar::Make<'a>, bytes: &'a [u8], present: bool) |
+    Account(name: &'a str, uid: u32, present: bool) |
+    Defaults(domain: &'a str, key: &'a str, value: Option<&'a str>) |
+    Sysctl(domain: &'a str, key: &'a str, value: Option<&'a str>) |
+    Launchd(label: &'a str, running: bool) |
+    Systemd(unit: &'a str, running: bool)
 }
 
 /// Confine files beneath the supplied root without following symlink parents.
@@ -25,22 +25,22 @@ pub trait Host {
     fn ensure(mut self, effect: Effect<'_>) -> Result<(), Self::Error>;
 }
 
-pub struct Backend<H> {
+pub type Backend<H>(
     pub os: Os,
     pub host: H,
-}
+)
 
 #[derive(Debug, PartialEq, Eq)]
-pub enum OutputError<E> {
-    TooLong,
-    InvalidAction,
-    Host(E),
+pub type OutputError<E> {
+    TooLong |
+    InvalidAction |
+    Host(E)
 }
 
-struct Text {
+type Text(
     bytes: [u8; 4096],
     len: usize,
-}
+)
 
 impl core::fmt::Write for Text {
     fn write_str(mut self, s: &str) -> core::fmt::Result {
@@ -150,10 +150,10 @@ impl<'a, H: Host> Apply<'a> for Backend<H> {
     }
 }
 
-struct Archive<B: core::alloc::Allocator> {
+type Archive<B: core::alloc::Allocator>(
     writer: blaze_tar::Writer,
     bytes: blaze_own::Vec<u8, B>,
-}
+)
 
 impl<B: core::alloc::Allocator + Clone> Host for Archive<B> {
     type Error = Option<blaze_tar::WriteError>;
@@ -165,9 +165,9 @@ impl<B: core::alloc::Allocator + Clone> Host for Archive<B> {
 }
 
 #[derive(Debug)]
-pub enum ImageError<'a> {
-    Invalid(crate::Error<'a>),
-    Output(OutputError<Option<blaze_tar::WriteError>>),
+pub type ImageError<'a> {
+    Invalid(crate::Error<'a>) |
+    Output(OutputError<Option<blaze_tar::WriteError>>)
 }
 
 /// Deterministic Linux container rootfs tar. Supply the base userspace and

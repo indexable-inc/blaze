@@ -34,6 +34,7 @@ pub const ADDRESS: u64 = (1 << 48) - 1;
 /// A frame record's alignment: 16 on aarch64 (x29 is set from a 16-aligned sp) and on x86-64
 /// (`push rbp` at a call boundary leaves rsp 16-aligned before `mov rbp, rsp`).
 pub const ALIGN: u64 = 16;
+const ALIGN_MASK: u64 = ALIGN - 1;
 
 /// The readable stack of a stopped thread: from its stack pointer (nothing below it is the
 /// thread's) up to the top recorded when it started.
@@ -195,7 +196,7 @@ pub(crate) fn walk_with_records<
         if !stack.holds_record(at) && plant != SamplePlant::WalkUnbounded {
             break Stop::Bounds;
         }
-        if (at & (ALIGN - 1)) != 0 {
+        if (at & ALIGN_MASK) != 0 {
             break Stop::Unaligned;
         }
         let Some((next, ret)) = read(at) else {

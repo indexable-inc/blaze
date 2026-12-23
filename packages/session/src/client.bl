@@ -11,24 +11,24 @@ pub trait ByteStream {
 }
 
 #[derive(Debug)]
-pub enum ClientError<E> {
-    Transport(E),
-    Refused(Vec<crate::Problem>),
-    ExpectedFunctionItem,
-    UnexpectedReply,
-    Wire(crate::WireError),
+pub type ClientError<E> {
+    Transport(E) |
+    Refused(Vec<crate::Problem>) |
+    ExpectedFunctionItem |
+    UnexpectedReply |
+    Wire(crate::WireError) |
     /// A transport claimed more bytes than the buffer holds.
-    InvalidCount,
-    WriteZero,
+    InvalidCount |
+    WriteZero |
     /// EOF before the newline that commits an event.
-    Truncated,
-    TooLong { limit: usize },
-    Allocation(blaze_own::AllocFailure),
+    Truncated |
+    TooLong(limit: usize) |
+    Allocation(blaze_own::AllocFailure) |
     /// A failed transfer may have left a partial line on the stream.
-    Disconnected,
+    Disconnected
 }
 
-pub struct Session<'a, S> {
+pub type Session<'a, S>(
     stream: S,
     alloc: blaze_own::Alloc<'a>,
     limit: usize,
@@ -36,7 +36,7 @@ pub struct Session<'a, S> {
     start: usize,
     end: usize,
     disconnected: bool,
-}
+)
 
 impl<'a, S: ByteStream> Session<'a, S> {
     /// The limit counts bytes per event or request, excluding its newline.
@@ -208,13 +208,13 @@ fn write_all<S: ByteStream>(mut stream: S, bytes: [u8]) -> Result<(), ClientErro
 
 #[cfg(test)]
 mod tests {
-    struct Pipe {
+    type Pipe(
         input: Vec<u8>,
         at: usize,
         output: Vec<u8>,
         chunk: usize,
         flushes: usize,
-    }
+    )
 
     impl super::ByteStream for Pipe {
         type Error = ();
