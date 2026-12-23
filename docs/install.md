@@ -55,7 +55,7 @@ If `<nixpkgs>` is unavailable, use `nix-build -I nixpkgs=/path/to/nixpkgs`.
 To add `pkgs.blaze` to an existing package set, import the overlay.
 
 ```nix
-import <nixpkgs> { overlays = [ (import ./overlay.nix) ]; }
+import <nixpkgs> { overlays = [ (import ./nix/overlay.nix) ]; }
 ```
 
 You can also use `pkgs.callPackage ./nix/package.nix { }` directly.

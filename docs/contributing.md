@@ -35,7 +35,7 @@ one level down:
                               code blaze includes
     site/                     the website, and install.sh, the installer `curl | sh` and CI run
     Cargo.toml                the Rust workspace
-    nix/                      release pins and the package for default.nix, overlay.nix and flake.nix
+    nix/                      release pins, the package and the overlay, for default.nix and flake.nix
 
 The crates to know first:
 
