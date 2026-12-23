@@ -44,7 +44,7 @@ pub fn lookup(q: anytype, adt_def: Def) Error!?Def {
 
 fn shared(ts: ty.Types, t: ty.Ty, inner: ty.Ty) bool {
     const k = ts.get(t);
-    return k == .ref and k.ref.region == .re_static and k.ref.mutability == .not and k.ref.ty == inner;
+    return k == .ref and k.ref.region == ty.Term.re_static and k.ref.mutability == .not and k.ref.ty == inner;
 }
 
 pub fn check(q: anytype, d: Def) Error!void {

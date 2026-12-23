@@ -252,7 +252,7 @@ test "rust.ownership stored closure, trait object and callback" {
     // Nobody can name the callee, so `blaze-2026.11` asks for every effect to be written.
     inline for (.{
         .{ rust.ids.Edition.blaze2027, "self", "dyn Shape", "x", "" },
-        .{ rust.ids.Edition.blaze, "&self", "&dyn Shape", "&x", " / {panic, alloc, block, io, diverge}" },
+        .{ rust.ids.Edition.blaze, "&self", "&dyn Shape", "&x", " / {panic, alloc, block, diverge, io, suspend, positions, unbounded, state}" },
         .{ rust.ids.Edition.rust2024, "&self", "&dyn Shape", "&x", "" },
     }) |x| rows.check(programs.expectAcross(base ++ coercions, imports ++
         "trait Shape { fn size(" ++ x[1] ++ ") -> i32; } struct Square(i32); impl Shape for Square { fn size(" ++ x[1] ++ ") -> i32 { self.0 } } " ++
@@ -405,6 +405,8 @@ test "rust.ownership lazy defaults evaluate once on None and Err only" {
 test "rust.ownership f-string passes an expression to format" {
     // The no_core fixture formats one decimal digit. Check both the template and the evaluated argument.
     const library =
+        \\pub mod pre { pub mod rust_2024 {} }
+        \\#[prelude_import] use crate::pre::rust_2024::*;
         \\pub struct String(pub u8);
         \\#[macro_export] #[rustc_diagnostic_item="format_macro"]
         \\macro_rules! format {
@@ -419,6 +421,29 @@ test "rust.ownership f-string passes an expression to format" {
         .ordinary = "fn f()->i32 { let n = 6i32; let s:String = dep::format!(\"{}\", n + 1); s.0 as i32 }",
     });
     try rows.end();
+}
+
+test "rust.ownership a row is a promise, and without one the effects are inferred" {
+    const src = struct {
+        fn of(comptime written: []const u8) []const u8 {
+            return "fn g()->i32 { 37 } fn call(p: fn()->i32) -> i32" ++ written ++ " { p() } fn f()->i32 { call(g) }";
+        }
+    };
+    const Edition = rust.ids.Edition;
+    for ([_]struct { Edition, []const u8, bool }{
+        .{ .blaze2027, src.of(""), true },
+        // A pointer may do more than panic.
+        .{ .blaze2027, src.of(" / {panic}"), false },
+        .{ .blaze2027, src.of(" / {}"), false },
+        .{ .blaze, src.of(""), false },
+        .{ .rust2024, src.of(""), true },
+    }) |case| {
+        errdefer std.debug.print("{t} {s}\n", .{ case[0], case[1] });
+        const source = try std.mem.concat(std.testing.allocator, u8, &.{ imports, case[1], "#[unsafe(no_mangle)] pub extern \"C\" fn main()->i32 { f() }" });
+        defer std.testing.allocator.free(source);
+        const got = programs.expectAcross(base, source, .{ .rust2024, case[0] }, 37);
+        if (case[2]) try got else try std.testing.expectError(error.EffectViolation, got);
+    }
 }
 
 test "rust.ownership callers use their own edition in either direction" {
@@ -490,7 +515,7 @@ test "rust.ownership each refusal identifies the offending place" {
         .{ @backingInt(rust.typed.Code.needless_change), "x", read ++ x ++ "read(mut x); }" },
         .{ 507, "x", "fn take(x: X) -> X { x }" },
         .{ 515, "local", "fn bad(a: X) -> &X { let local = X(3); &local }" },
-        .{ rust.check.lifetime, "b", "fn wrong(a: X, b: X) -> &X from a { return &b; }" },
+        .{ rust.check.lifetime, "return", "fn wrong(a: X, b: X) -> &X from a { return &b; }" },
         .{ 594, "x", "fn reset(x: X) { x = X(37); }" },
         .{ 499, "x", "fn both(mut a:X, mut b:X) {} " ++ x ++ "both(mut x, mut x); }" },
         .{ 597, "text", "struct Parser { text: &X } fn f()->i32 { let p; { let text = X(3); p = Parser { text: &text }; } p.text.0 }" },

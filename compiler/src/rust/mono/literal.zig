@@ -4,7 +4,7 @@ const Worker = @import("../items/mod.zig").CrateDatabase.Worker;
 const Queue = @import("mod.zig").Queue;
 const ids = @import("../ids.zig");
 const T = @import("../types/ty.zig").Term;
-const Call = @import("../flow/build/literal.zig").Call;
+const Call = @import("../flow/literal.zig").Call;
 const Stored = @import("../flow/stored.zig").Stored;
 
 pub fn evaluate(q: *Worker, owner: ids.Def, function: T, result: T, text: ids.Symbol) anyerror!?ids.Symbol {

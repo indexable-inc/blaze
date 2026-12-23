@@ -170,7 +170,7 @@ test "rust.sig 2024 distinguishes trait declarations and implementations and nam
 }
 
 test "rust.sig 2026 keeps parameters by value and shows inferred effects" {
-    try packageGoldens("blaze-2026.11", "mod parser;",
+    try packageGoldens("blaze-2026.11", "#[lang=\"sized\"] trait Sized {} #[lang=\"copy\"] trait Copy {} #[lang=\"drop\"] trait Drop {} mod parser;",
         \\struct Token;
         \\fn pass(x: Token) -> Token { x }
     , &.{.{ .path = "pass", .expected =

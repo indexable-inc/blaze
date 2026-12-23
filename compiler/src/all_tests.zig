@@ -303,9 +303,9 @@ comptime {
     _ = @import("rust/tests/body/associated.zig");
     _ = @import("rust/tests/body/builtin.zig");
     _ = @import("rust/tests/body/calls.zig");
-    _ = @import("rust/tests/body/literal.zig");
     _ = @import("rust/tests/body/given.zig");
     _ = @import("rust/tests/body/integers.zig");
+    _ = @import("rust/tests/body/literal.zig");
     _ = @import("rust/tests/body/opaque.zig");
     _ = @import("rust/tests/body/operator.zig");
     _ = @import("rust/tests/body/passes/naked.zig");

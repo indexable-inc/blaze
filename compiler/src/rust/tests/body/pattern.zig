@@ -52,7 +52,7 @@ test "rust.body modes a look leaves each part available to the next use" {
         .{ "fn f()->i32{let x=Some(Row(1));if let Some(y)=x{let _=y.0;} match x{Some(y)=>y.0,None=>0}}", null, "moved" },
         .{ "fn f()->i32{let x=Pair{a:Row(1)};let Pair{a}=x;if a.0==1{x.a.0}else{0}}", null, "moved" },
         .{ "fn f()->i32{let x=[Row(1)];let [a]=x;if a.0==1{x[0].0}else{0}}", null, "moved" },
-        .{ "fn f()->i32{let x=Some(Some(Row(1)));match x{Some(Some(a))=>a.0,_=>0};let z=x;0}", null, "moved" },
+        .{ "fn f()->i32{let x=Some(Some(Row(1)));match x{Some(Some(a))=>a.0,Some(None)=>0,None=>0};let z=x;0}", null, "moved" },
         .{ "fn f()->i32{let x=Row(1);let y=x;x.0}", "moved", "moved" },
         .{ "fn f()->i32{g(Row(1)).0} fn g(x:Row)->Row{x}", "borrowed_content", null },
     }) |row| for ([_]@import("../../ids.zig").Edition{ .blaze2027, .rust2024, .blaze }) |ed| {

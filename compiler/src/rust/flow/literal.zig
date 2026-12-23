@@ -1,9 +1,9 @@
 //! The same closed call for early evaluation and the promoted codegen operand.
 const A = @import("std").mem.Allocator;
-const ids = @import("../../ids.zig");
-const ty = @import("../../types/ty.zig");
-const hir = @import("../../body/hir.zig");
-const g = @import("../graph.zig");
+const ids = @import("../ids.zig");
+const ty = @import("../types/ty.zig");
+const hir = @import("../body/hir.zig");
+const g = @import("graph.zig");
 const T = ty.Term;
 
 pub const Call = struct {
@@ -12,7 +12,7 @@ pub const Call = struct {
 
     pub fn init(ts: ty.Types, q: anytype, function: T) !Call {
         const f = ts.get(function).fn_def;
-        const sig = try @import("../../types/fold.zig").substErase(ts, (try q.signature(f.def)).sig, f.args);
+        const sig = try @import("../types/fold.zig").substErase(ts, (try q.signature(f.def)).sig, f.args);
         const terms = ts.items(ts.field(sig, .sig, .tys));
         if (terms.len != 2) return error.InvalidLiteralSignature;
         return .{ .function = function, .output = terms[1].term() };

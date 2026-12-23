@@ -7,6 +7,7 @@ const programs = @import("../programs.zig");
 const defs =
     \\ #[lang="sized"] trait Sized {}
     \\ #[lang="copy"] trait Copy {}
+    \\ #[lang="drop"] trait Drop {}
     \\ struct Path(&'static str);
     \\ impl Path { #[blaze::literal] const fn parse(s:&'static str)->Self { Path(s) } }
     \\ struct Own { p:Path }
@@ -55,13 +56,13 @@ test "rust.body literal only converts tokens with a known expectation" {
 
 test "rust.body literal constructs a value and promotes a borrowed return" {
     try programs.expectSourceIn(.blaze2027,
-        \\ #[lang="copy"] trait Copy {} impl Copy for i32 {}
+        \\ #[lang="copy"] trait Copy {} impl Copy for i32 {} #[lang="drop"] trait Drop {}
         \\ struct N(i32);
         \\ impl N { #[blaze::literal] const fn n(_: &'static str)->Self { N(37) } }
         \\ fn get()->&'static N { "src" }
         \\ fn take(move n:N)->i32 { n.0 }
-        \\ fn f()->i32 { take("lib")+get().0 }
-    , 74);
+        \\ fn f()->i32 { if take("lib") == 37 { get().0 } else { 0 } }
+    , 37);
 }
 
 test "rust.items literal requires a unique inherent const constructor" {
@@ -87,7 +88,7 @@ test "rust.body literal reports a constant panic on the literal in an unused fun
     var session = try rust.session.Session.init(a, &.{});
     var product: rust.mono.Product = .{};
     const source = programs.items ++
-        \\ #[lang="copy"] trait Copy {}
+        \\ #[lang="copy"] trait Copy {} #[lang="drop"] trait Drop {}
         \\ #[lang="panic_display"] #[rustc_do_not_const_check] const fn fail<T>(_: &T)->! {loop{}}
         \\ struct Path;
         \\ impl Path { #[blaze::literal] const fn parse(_: &'static str)->Self { fail(&"expected a relative path") } }
