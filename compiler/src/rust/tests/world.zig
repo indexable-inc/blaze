@@ -28,13 +28,16 @@ const Run = struct {
     }
     /// Null keeps nothing.
     fn of(a: std.mem.Allocator, src: S, before: ?[]align(16) const u8) !Run {
+        return inEdition(a, src, before, .rust2024);
+    }
+    fn inEdition(a: std.mem.Allocator, src: S, before: ?[]align(16) const u8, edition: rust.ids.Edition) !Run {
         var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
         defer arena.deinit();
         const mem = arena.allocator();
         text = src;
         var s = try @import("../session.zig").Session.init(mem, &.{});
         const other = try s.add(.{ .symbols = s.symbols, .id = @fromBackingInt(0), .name = "beside", .file = "beside.rs", .read = read, .edition = .rust2024 });
-        const c = try s.add(.{ .symbols = s.symbols, .id = @fromBackingInt(1), .name = "entry", .file = "entry.rs", .read = read, .edition = .rust2024, .cfg = .{ .flags = &.{"test"} } });
+        const c = try s.add(.{ .symbols = s.symbols, .id = @fromBackingInt(1), .name = "entry", .file = "entry.rs", .read = read, .edition = edition, .cfg = .{ .flags = &.{"test"} } });
         // What a harness would run.
         const tests = try mem.alloc(rust.ids.Def, c.builtins.tests.items.len);
         for (tests, c.builtins.tests.items) |*to, x| to.* = c.owners.get(x.place).?;
@@ -48,7 +51,7 @@ const Run = struct {
         const w = try asked.made;
         try std.testing.expectEqual(null, try w.outline.broken());
         var to: std.Io.Writer.Allocating = .init(a);
-        try w.write(mem, .{ .name = "entry", .version = "1.0.0", .edition = "2024", .target = "none" }, &to.writer);
+        try w.write(mem, .{ .name = "entry", .version = "1.0.0", .edition = edition.name(), .target = "none" }, &to.writer);
         const left = try a.alignedAlloc(u8, .@"16", (past.left orelse past.bytes).len);
         @memcpy(left, past.left orelse past.bytes);
         return .{ .text = to.written(), .left = left, .made = w.made orelse @splat(0) };
@@ -60,8 +63,11 @@ const Records = struct {
     src: S,
 
     fn of(a: std.mem.Allocator, own: S) !Records {
+        return inEdition(a, own, .rust2024);
+    }
+    fn inEdition(a: std.mem.Allocator, own: S, edition: rust.ids.Edition) !Records {
         const src = try std.mem.concat(a, u8, &.{ header, own });
-        const run: Run = try .of(a, src, null);
+        const run = try Run.inEdition(a, src, null, edition);
         var lines: std.ArrayList(std.json.Value) = .empty;
         var it = std.mem.tokenizeScalar(u8, run.text, '\n');
         while (it.next()) |line| try lines.append(a, try std.json.parseFromSliceLeaky(std.json.Value, a, line, .{}));
