@@ -283,7 +283,7 @@ impl TextRange {
 
     #[inline]
     pub const fn len(self) -> TextSize {
-        TextSize { raw: self.end.raw - self.start.raw }
+        TextSize { raw: self.end.raw.abs_diff(self.start.raw) }
     }
 
     #[inline]
@@ -508,6 +508,8 @@ mod tests {
         assert_eq!(full.intersect(end), Some(end));
         assert_eq!(TextRange::empty(TextSize::new(0)).cover(end), full);
         assert_eq!(full.len(), max);
+        assert_eq!(end.len(), TextSize::new(0));
+        assert_eq!(TextRange::new(TextSize::new(1), max).len(), TextSize::new(u32::MAX - 1));
     }
 
     #[test]
