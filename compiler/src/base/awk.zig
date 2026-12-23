@@ -666,30 +666,7 @@ const Parser = struct {
 };
 
 pub fn unescape(a: A, text: S) Error!S {
-    var out: std.ArrayList(u8) = .empty;
-    var i: usize = 0;
-    while (i < text.len) : (i += 1) {
-        if (text[i] != '\\' or i + 1 == text.len) {
-            try out.append(a, text[i]);
-            continue;
-        }
-        i += 1;
-        const c = text[i];
-        if (c >= '0' and c <= '7') {
-            var n: usize = 0;
-            const end = @min(i + 3, text.len);
-            while (i < end and text[i] >= '0' and text[i] <= '7') : (i += 1) n = n * 8 + text[i] - '0';
-            i -= 1;
-            try out.append(a, @truncate(n));
-        } else if (c == '\n') {} else if (regex.control(c)) |real| {
-            try out.append(a, real);
-        } else switch (c) {
-            '"', '\\', '/' => try out.append(a, c),
-            // It stays for a pattern that is written as a string.
-            else => try out.appendSlice(a, &.{ '\\', c }),
-        }
-    }
-    return out.items;
+    return @import("printf.zig").escapes(a, text, .awk);
 }
 
 fn pattern(t: *Tool, a: A, text: S) Error!regex.Regex {

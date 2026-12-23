@@ -10,6 +10,22 @@ A build script decides which `cfg`s its crate is compiled with, writes Rust file
 resolve names in that crate. Code: `crates/blaze-build-script` (sans-IO: the instruction parser,
 the environment, the outputs record, the key; the census as `examples/census.rs`).
 
+## Native compiler workspace reads
+
+`CARGO_MANIFEST_DIR` names the script's package. Workspace membership and ordinary
+`[dependencies]` do not grant `build.rs` access to sibling packages. If `a/build.rs`
+reads `../b/Cargo.toml`, declare the build input in `a/Cargo.toml` (keep the normal
+dependency if `a` also uses `b` at runtime).
+
+```toml
+[build-dependencies]
+b = { path = "../b" }
+```
+
+This builds `b` for the host and grants reads of the build dependency's directory,
+including more than its manifest. See [imageBy](../../../compiler/src/rust/host/images.zig)
+for the dependency closure. The `/workspace` paths below describe the older Rust runner.
+
 ## Census (tempo, 2026-11-16, from reading alone)
 
 `census /Volumes/Projects/ref-tempo/tempo <fetch store>` computes blaze's own unit graph with
@@ -167,7 +183,7 @@ channel: the answers come from the version text, not a compile); `rustc_version`
 Not reached by the graph: 282 of the lock's 1348 packages; 65 of those have a build script in
 their record, 217 do not, none is missing from the store.
 
-## Design
+## Design (older Rust compiler)
 
 **Where it runs.** A build script is user code. A pure-Rust script is compiled by blaze itself
 to a native host module on a module-store miss (`blaze-cli/src/native_module_compile.rs`,
@@ -196,7 +212,7 @@ the command's jobserver fifo (`-j --jobserver-fds=fifo:P --jobserver-auth=fifo:P
 text), which holds workers minus one tokens: the script's own worker is its implicit token
 (blaze-proc-macro `jobserver.rs`).
 
-**What it may do.** Read files under `/workspace` (each read tracked: path and digest), write
+**Older in-process runner.** Read files under `/workspace` (each read tracked: path and digest), write
 only under `OUT_DIR`, print to stdout (the instructions) and stderr (dropped). No network; the
 clock reads a fixed time and randomness is zeros (the macro sandbox's rules), so a run is a
 function of its inputs. A path leaving `/workspace` stops the run, naming the package.
