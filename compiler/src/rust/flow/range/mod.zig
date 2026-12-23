@@ -36,6 +36,13 @@ pub fn follows(q: anytype, owner: ids.Def) bool {
     return q.kind(owner) == .fn_ or q.kind(owner) == .assoc_fn;
 }
 
+/// Whether an optimized build takes out the checks of an older edition that cannot fail. Nothing is refused there: what
+/// is not proved keeps its check, and what the proof does not know leaves the graph as it was.
+fn spares(q: anytype, owner: ids.Def) bool {
+    if (!follows(q, owner)) return false;
+    return !q.db.crates.inReuseKey()[owner.crate].options.cfg.overflow() and @import("../../../ir/opt/passes.zig").runs(.older_checks);
+}
+
 pub const Observations = range.Observations;
 pub const Clause = range.Clause;
 
@@ -43,7 +50,8 @@ pub const Clause = range.Clause;
 pub fn guard(a: std.mem.Allocator, ts: ty.Types, q: anytype, owner: ids.Def, edition: ids.Edition, b: *const g.Body, observations: ?*Observations) !range.Result {
     if (comptime !written.known(@TypeOf(q))) return .{ .body = b.* };
     const asked = observations != null and observations.?.clauses.len != 0;
-    if (!proves(q, owner, edition) and !asked) {
+    const strict = proves(q, owner, edition);
+    if (!strict and !asked and !spares(q, owner)) {
         if (@hasDecl(root, "countBounds") and root.count_bounds) {
             const n = subscripts(b);
             root.countBounds(n, n);
@@ -54,6 +62,9 @@ pub fn guard(a: std.mem.Allocator, ts: ty.Types, q: anytype, owner: ids.Def, edi
         q: @TypeOf(q),
         owner: ids.Def,
         inferred: bool,
+        /// The proof may ask for the types of fields and the variants of enums. An older crate has functions that its
+        /// types wait for, and gains nothing worth a cycle.
+        items: bool,
 
         pub fn needsSlot(s: @This(), o: hir.Origin) bool {
             return s.inferred and written.edition(s.q, s.owner, o) == .blaze2027;
@@ -68,9 +79,11 @@ pub fn guard(a: std.mem.Allocator, ts: ty.Types, q: anytype, owner: ids.Def, edi
     const source = Source{
         .q = q,
         .owner = owner,
+        .items = strict,
         .inferred = item == .item_fn and item.item_fn.effects.start == item.item_fn.effects.end,
     };
-    const result = try range.prove(a, ts, q, b, source, (contract.allowed | contract.trusted) & row.bit(.panic) != 0, observations);
+    const result = try range.prove(a, ts, q, b, source, (contract.allowed | contract.trusted) & row.bit(.panic) != 0, observations) catch |err|
+        return if (strict or asked or err == error.OutOfMemory) err else .{ .body = b.* };
     if (@hasDecl(root, "countBounds") and root.count_bounds and result == .body) root.countBounds(subscripts(b), subscripts(&result.body));
     return result;
 }

@@ -1,5 +1,4 @@
-//! Proves that the arithmetic, division and indexing of one body cannot fail,
-//! in the blaze edition. It walks the flow graph with the value each place
+//! Proves that the arithmetic, division and indexing of one body cannot fail. It walks the flow graph with the value each place
 //! holds and the facts of the conditions passed. A proved check disappears, so
 //! it costs nothing and has no panic. One not proved stays and stops the
 //! program, or is a fault where the function promised not to panic. Arithmetic
@@ -96,6 +95,7 @@ fn Walk(comptime Q: type) type {
         q: Q,
         b: *const g.Body,
         t: terms.Terms,
+        items: bool,
         nodes: std.ArrayList(Node) = .empty,
         steps: std.HashMapUnmanaged(Step, u32, Step.Context, std.hash_map.default_max_load_percentage) = .empty,
         fixed: []Id = &.{},
@@ -771,7 +771,7 @@ fn Walk(comptime Q: type) type {
                 },
                 .adt => |x| {
                     if (comptime Q != *@import("../../items/mod.zig").CrateDatabase.Worker) return 0;
-                    if (deep == 0) return 0;
+                    if (deep == 0 or !w.items) return 0;
                     const adt = try w.q.adt(x.def);
                     if (adt.kind != .struct_) return 0;
                     // A field whose type names a parameter counts for nothing.
@@ -786,7 +786,7 @@ fn Walk(comptime Q: type) type {
         /// How many variants the enum `t` has, if they count from zero.
         fn variants(w: *W, t: T) !?usize {
             if (comptime Q != *@import("../../items/mod.zig").CrateDatabase.Worker) return null;
-            if (w.ts.tag(t) != .adt) return null;
+            if (!w.items or w.ts.tag(t) != .adt) return null;
             const adt = try w.q.adt(w.ts.get(t).adt.def);
             if (adt.kind != .enum_ or adt.variants.len == 0) return null;
             // A written value may itself wait for this body.
@@ -1219,7 +1219,7 @@ pub fn prove(gpa: A, ts: ty.Types, q: anytype, b: *const g.Body, strict: anytype
     defer arena.deinit();
     const a = arena.allocator();
     const W = Walk(@TypeOf(q));
-    var w: W = .{ .output = gpa, .a = a, .ts = ts, .q = q, .b = b, .t = .{ .a = a } };
+    var w: W = .{ .output = gpa, .a = a, .ts = ts, .q = q, .b = b, .t = .{ .a = a }, .items = strict.items };
     try w.measuredCalls();
     const clauses: []Clause = if (observations) |out| out.clauses else &.{};
     if (w.slots.count() == 0 and clauses.len == 0) {
