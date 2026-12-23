@@ -162,14 +162,17 @@ const reuse = @import("cache.zig");
 // Whole-module reads between passes require exclusive access to the functions.
 const Probe = struct {
     const testing = @import("builtin").is_test;
-    comparison: if (testing) ?*const @import("../opt.zig").Comparison else void = if (testing) null else {},
+    observer: if (testing) ?struct {
+        context: *const anyopaque,
+        visit: *const fn (*const anyopaque, []const u8) error{PassMismatch}!void,
+    } else void = if (testing) null else {},
 
     inline fn active(self: Probe) bool {
-        return testing and self.comparison != null;
+        return testing and self.observer != null;
     }
 
     inline fn after(self: Probe, name: []const u8) !void {
-        if (testing) if (self.comparison) |check| try check.after(name);
+        if (testing) if (self.observer) |observer| try observer.visit(observer.context, name);
     }
 };
 pub const OptimizeOptions = struct {

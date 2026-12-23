@@ -134,13 +134,15 @@ const Finding = struct {
     cause: anyerror = error.Unexpected,
     fault: [96]u8 = @splat(0),
     actual: u32 = 0,
+    mismatch: opt.Mismatch = .{},
 
     fn same(lhs: Finding, rhs: Finding) bool {
-        return lhs.stage == rhs.stage and lhs.cause == rhs.cause and std.mem.eql(u8, &lhs.fault, &rhs.fault);
+        return lhs.stage == rhs.stage and lhs.cause == rhs.cause and std.mem.eql(u8, lhs.mismatch.pass, rhs.mismatch.pass) and std.mem.eql(u8, &lhs.fault, &rhs.fault);
     }
 };
 
 fn execute(a: A, product: *mono.Product, row: oracle.Case, finding: *Finding) !void {
+    try opt.validateModule(a, &product.module);
     var image = try @import("rust/code/native_test.zig").publish(a, &product.module);
     defer image.deinit();
     const run = try image.getFn(*const fn (u32) callconv(.c) u32, 0);
@@ -176,7 +178,7 @@ fn compare(p: *const Program, finding: *Finding) !void {
             .dev => .dev,
             .release => .release,
         };
-        _ = try opt.comparePasses(a, &product.module, level, row.input, row.expected);
+        _ = try opt.comparePasses(a, &product.module, level, row.input, row.expected, &finding.mismatch);
         try execute(a, &product, row, finding);
     }
     finding.stage = .diagnostics;
@@ -211,6 +213,7 @@ fn report(original: Program, first: Finding) !void {
     var memory = std.heap.ArenaAllocator.init(std.heap.page_allocator);
     defer memory.deinit();
     const row = try p.render(memory.allocator(), false);
+    if (finding.mismatch.pass.len != 0) std.debug.print("after {s} SSA returned {d}\n", .{ finding.mismatch.pass, finding.mismatch.actual });
     std.debug.print("seed {d} stage {t} cause {t} {s} input {d} expected {d} last native {d}\n{s}\n", .{ p.seed, finding.stage, finding.cause, std.mem.sliceTo(&finding.fault, 0), p.input, row.expected, finding.actual, row.source });
 }
 

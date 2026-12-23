@@ -55,24 +55,29 @@ test "closed graph compaction preserves root and canonical metadata positions" {
 
 /// Check a u32 -> u32 entry at index zero. A path can become interpretable
 /// after inlining or promotion even if lowering used memory or opaque calls.
-pub fn comparePasses(a: std.mem.Allocator, module: *ssa.Module, level: OptLevel, input: u32, expected: u32) !OptStats {
-    const check: Comparison = .{ .module = module, .input = input, .expected = expected };
-    try check.after("lowering");
-    return optimizeModuleWithOptions(a, module, .{ .level = level, .jobs = 1, .probe = .{ .comparison = &check } });
+pub fn comparePasses(a: std.mem.Allocator, module: *ssa.Module, level: OptLevel, input: u32, expected: u32, mismatch: *Mismatch) !OptStats {
+    const check: Comparison = .{ .module = module, .input = input, .expected = expected, .mismatch = mismatch };
+    try Comparison.after(&check, "lowering");
+    return optimizeModuleWithOptions(a, module, .{ .level = level, .jobs = 1, .probe = .{ .observer = .{ .context = &check, .visit = Comparison.after } } });
 }
 
-pub const Comparison = struct {
+pub const Mismatch = struct { pass: []const u8 = "", actual: u32 = 0 };
+
+const Comparison = struct {
     module: *const ssa.Module,
     input: u32,
     expected: u32,
+    mismatch: *Mismatch,
 
-    pub fn after(self: Comparison, name: []const u8) !void {
+    fn after(context: *const anyopaque, name: []const u8) error{PassMismatch}!void {
+        const self: *const Comparison = @ptrCast(@alignCast(context));
         std.debug.assert(self.module.functions.items.len > 0);
         var fuel: u32 = 4096;
         const result = self.run(0, &.{self.input}, &fuel, 0) orelse return;
         const checksum: u32 = @truncate(result);
-        errdefer std.debug.print("checksum diverged after {s} for input {d}\n", .{ name, self.input });
-        try std.testing.expectEqual(self.expected, checksum);
+        if (checksum == self.expected) return;
+        self.mismatch.* = .{ .pass = name, .actual = checksum };
+        return error.PassMismatch;
     }
 
     // The instruction budget is shared by every call and loop iteration.
@@ -225,11 +230,14 @@ test "compare passes follows a call before inlining and observes the same sum af
         errdefer f.deinit(a);
         _ = try module.addFunction(a, f);
     }
-    const check: Comparison = .{ .module = &module, .input = 35, .expected = 42 };
+    var mismatch: Mismatch = .{};
+    const check: Comparison = .{ .module = &module, .input = 35, .expected = 42, .mismatch = &mismatch };
     var fuel: u32 = 1;
     try std.testing.expect(check.run(0, &.{check.input}, &fuel, 0) == null);
     fuel = 128;
     try std.testing.expectEqual(@as(?u64, 42), check.run(0, &.{check.input}, &fuel, 0));
-    _ = try comparePasses(a, &module, .release, check.input, check.expected);
+    try std.testing.expectError(error.PassMismatch, comparePasses(a, &module, .release, check.input, 43, &mismatch));
+    try std.testing.expectEqualStrings("lowering", mismatch.pass);
+    _ = try comparePasses(a, &module, .release, check.input, check.expected, &mismatch);
     try std.testing.expectEqual(@as(?u64, 42), check.run(0, &.{check.input}, &fuel, 0));
 }
