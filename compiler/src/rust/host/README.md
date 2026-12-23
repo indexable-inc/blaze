@@ -154,7 +154,7 @@ it says as an output for checking only: `Output.without` names the libraries, al
 
 No namespaces: Ubuntu since 23.10 keeps them from a program without an AppArmor profile, so they
 would work in CI and fail on a person's machine. Landlock (version 3, Linux 6.2) and seccomp need no
-right. A system without Landlock 3 runs no script: `GapLandlock`. `linux_acts.zig` tries each row for
+right. A system without Landlock 3 runs no script: `GapLandlock`, from the worker. `linux_acts.zig` tries each row for
 real, once free and once confined, and `zig build test` runs it on both Linux machines of CI.
 
 | rule | by |

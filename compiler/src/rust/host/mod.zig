@@ -319,7 +319,7 @@ test {
     _ = server;
 }
 test {
-    if (builtin.os.tag == .linux) _ = @import("linux_answers.zig");
+    if (builtin.os.tag == .linux) _ = @import("linux_worker.zig");
 }
 
 pub const Cache = @import("cache.zig").Cache;

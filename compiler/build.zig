@@ -92,6 +92,10 @@ fn buildBlaze(b: *std.Build) void {
         user_step.dependOn(&loaded.step);
         b.step("host-macros", "Install the library that macro programs open").dependOn(&beside.step);
     }
+    if (target.result.os.tag == .linux) {
+        const worker = b.addExecutable(.{ .name = "blaze-host-worker", .root_module = b.createModule(.{ .root_source_file = b.path("src/rust/host/linux_worker.zig"), .target = target, .optimize = .safe, .strip = true }) });
+        user_step.dependOn(&b.addInstallArtifact(worker, .{}).step);
+    }
 
     try_.addPassthruArgs();
 

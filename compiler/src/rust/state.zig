@@ -203,6 +203,7 @@ pub const Gap = error{
     GapIntrinsicAbi,
     GapInvalidValuePanic,
     GapItemPlace,
+    GapLandlock,
     GapLateIntegerOperator,
     GapLayoutDepth,
     GapLayoutQuery,

@@ -4,7 +4,8 @@ const std = @import("std");
 const builtin = @import("builtin");
 const linux = std.os.linux;
 const rules = @import("linux_rules.zig");
-const answers = @import("linux_answers.zig");
+const worker = @import("linux_worker.zig");
+const mode_at = @import("linux_answers.zig").mode_at;
 const S = []const u8;
 const Z = [*:0]const u8;
 
@@ -57,7 +58,7 @@ fn modeOf(path: Z) usize {
     var words: [256]u8 align(8) = @splat(0);
     const got = at(.newfstatat, path, @intFromPtr(&words), 0);
     if (!ok(got)) return got;
-    return std.mem.readInt(u32, words[if (builtin.cpu.arch == .x86_64) 24 else 16..][0..4], .native);
+    return std.mem.readInt(u32, words[mode_at..][0..4], .native);
 }
 fn socket(family: usize, kind: usize) usize {
     return linux.syscall3(.socket, family, kind, 0);
@@ -329,72 +330,96 @@ const acts = [_]Act{
     }.f },
 };
 
-const End = struct {
-    /// What the act gave, or null when it ended without a word.
-    result: ?usize,
-};
-const failed_to_enter = 200;
+/// One act for the child of a worker.
+const Try = struct {
+    place: *const Place,
+    act: *const fn (*const Place) usize,
+    say: linux.fd_t,
 
-fn child(p: *const Place, act: Act, confined: ?struct { grants: []const rules.Grant, program: []const rules.Filter, ends: answers.Ends }, say: linux.fd_t) noreturn {
-    _ = linux.chdir(p.source);
-    if (confined) |c| {
-        if (answers.enter(c.grants, c.program, c.ends)) |step| linux.exit_group(failed_to_enter + @as(i32, @intCast(@backingInt(step))));
+    fn run(context: *const anyopaque) noreturn {
+        const x: *const Try = @ptrCast(@alignCast(context));
+        const result = x.act(x.place);
+        _ = linux.write(x.say, @ptrCast(&result), @sizeOf(usize));
+        linux.exit_group(0);
     }
-    const result = act.do(p);
-    _ = linux.write(say, @ptrCast(&result), @sizeOf(usize));
-    linux.exit_group(0);
-}
+};
 
-fn pipe() ![2]linux.fd_t {
-    var ends: [2]linux.fd_t = undefined;
-    return if (ok(linux.pipe2(&ends, .{ .CLOEXEC = true }))) ends else error.Pipe;
-}
-
-fn attempt(p: *const Place, act: Act, grants: ?[]const rules.Grant, program: []const rules.Filter) !End {
-    const say = try pipe();
-    const up = try pipe();
-    const down = try pipe();
-    defer for ([_]linux.fd_t{ say[0], up[0], down[1] }) |fd| {
-        _ = linux.close(fd);
-    };
+/// In a process of its own, because a worker ends every child that it has. Without a job the act runs free.
+fn attempt(a: std.mem.Allocator, p: *const Place, act: *const fn (*const Place) usize, job: ?worker.Job) !struct { status: worker.Status, result: ?usize } {
+    const say = try worker.pipe();
+    defer _ = linux.close(say[0]);
+    const x: Try = .{ .place = p, .act = act, .say = say[1] };
     const pid = linux.fork();
     if (pid == 0) {
-        // Else the child would wait for itself when the test ends early.
-        for ([_]linux.fd_t{ say[0], up[0], down[1] }) |fd| _ = linux.close(fd);
-        child(p, act, if (grants) |g| .{ .grants = g, .program = program, .ends = .{ .tell = up[1], .hear = down[0] } } else null, say[1]);
-    }
-    for ([_]linux.fd_t{ say[1], up[1], down[0] }) |fd| _ = linux.close(fd);
-    if (!ok(pid)) return error.Fork;
-    const process: linux.pid_t = @intCast(pid);
-    var status: i32 = 0;
-    if (grants) |g| {
-        const listener = answers.take(process, up[0], down[1]) catch |err| {
-            _ = linux.waitpid(process, &status, 0);
-            std.debug.print("the child ended with status {d}: {t}\n", .{ status >> 8, err });
-            return err;
+        _ = linux.close(say[0]);
+        var j = job orelse {
+            _ = linux.syscall0(.setsid);
+            _ = linux.chdir(p.source);
+            Try.run(&x);
         };
-        defer _ = linux.close(listener);
-        const s: answers.Supervisor = .{ .grants = g, .listener = listener, .root = process };
-        while (true) {
-            var ready = [_]linux.pollfd{.{ .fd = listener, .events = linux.POLL.IN, .revents = 0 }};
-            const n = linux.poll(&ready, 1, 10_000);
-            if (n == 0) {
-                _ = linux.kill(process, .KILL);
-                return error.ActTookTooLong;
-            }
-            // Nobody is left who could ask.
-            if (ready[0].revents & linux.POLL.IN == 0) break;
-            try s.serve();
-        }
+        j.start = .{ .call = .{ .context = &x, .run = Try.run } };
+        const status = worker.run(a, j) catch |err| {
+            std.debug.print("worker: {t}\n", .{err});
+            linux.exit_group(@backingInt(worker.Status.supervisor));
+        };
+        linux.exit_group(@backingInt(status));
     }
-    _ = linux.waitpid(process, &status, 0);
+    _ = linux.close(say[1]);
+    if (!ok(pid)) return error.Fork;
+    var status: i32 = 0;
+    if (!ok(linux.waitpid(@intCast(pid), &status, 0))) return error.Wait;
+    if (status & 0x7f != 0) return error.WorkerCrashed;
     var result: usize = undefined;
-    const n = linux.read(say[0], @ptrCast(&result), @sizeOf(usize));
-    if (status != 0 or n != @sizeOf(usize)) {
-        std.debug.print("ended with {x}\n", .{status});
-        return error.ActCrashed;
-    }
-    return .{ .result = result };
+    const said = linux.read(say[0], @ptrCast(&result), @sizeOf(usize)) == @sizeOf(usize);
+    return .{ .status = @fromBackingInt(@as(u8, @intCast(status >> 8 & 0xff))), .result = if (said) result else null };
+}
+
+/// How a run ends that passes a limit.
+const Ends = struct { name: S, do: *const fn (*const Place) usize, status: worker.Status };
+const endings = [_]Ends{
+    .{ .name = "start too many processes", .status = .processes, .do = struct {
+        fn f(_: *const Place) usize {
+            for (0..64) |_| if (linux.fork() == 0) pause();
+            pause();
+        }
+    }.f },
+    .{ .name = "take too much memory", .status = .memory, .do = struct {
+        fn f(_: *const Place) usize {
+            const words = std.heap.page_allocator.alloc(u8, 256 << 20) catch return refusal(1);
+            @memset(words, 1);
+            std.mem.doNotOptimizeAway(words.ptr);
+            pause();
+        }
+    }.f },
+    .{ .name = "wait for ever", .status = .clock, .do = struct {
+        fn f(_: *const Place) usize {
+            pause();
+        }
+    }.f },
+    .{ .name = "work for ever, in a child that left the session", .status = .processor, .do = struct {
+        fn f(_: *const Place) usize {
+            if (linux.fork() == 0 and linux.fork() == 0) {
+                _ = linux.syscall0(.setsid);
+                while (true) std.atomic.spinLoopHint();
+            }
+            pause();
+        }
+    }.f },
+    .{ .name = "write a file that is too large", .status = .file_size, .do = struct {
+        fn f(p: *const Place) usize {
+            _ = writes(p.made);
+            return linux.syscall2(.truncate, @intFromPtr(p.made), 8 << 20);
+        }
+    }.f },
+    .{ .name = "leave a child behind", .status = .done, .do = struct {
+        fn f(_: *const Place) usize {
+            if (linux.fork() == 0) pause();
+            return 0;
+        }
+    }.f },
+};
+fn pause() noreturn {
+    while (true) _ = linux.nanosleep(&.{ .sec = 1000, .nsec = 0 }, null);
 }
 
 test "rust.host a confined process on Linux does what a script may and nothing else" {
@@ -424,9 +449,7 @@ test "rust.host a confined process on Linux does what a script may and nothing e
     try std.Io.Dir.cwd().copyFile("/usr/bin/true", temp.dir, "work/out/ran", t.io, .{});
 
     const stranger = linux.fork();
-    if (stranger == 0) while (true) {
-        _ = linux.syscall2(.nanosleep, @intFromPtr(&[2]u64{ 1000, 0 }), 0);
-    };
+    if (stranger == 0) pause();
     if (!ok(stranger)) return error.Fork;
     defer {
         var status: i32 = 0;
@@ -461,31 +484,51 @@ test "rust.host a confined process on Linux does what a script may and nothing e
         .{ .path = "/usr/lib", .rights = .read },
         .{ .path = "/etc/ld.so.cache", .rights = .{ .read_file = true } },
     };
-    const program = try rules.guest(a, true);
+    var job: worker.Job = .{
+        .limits = .{ .cpu = 2, .file = 4 << 20, .wall = 3 * std.time.ns_per_s, .all = 60 * std.time.ns_per_s, .memory = 64 << 20 },
+        .grants = &grants,
+        .known = &.{ std.mem.span(p.source), std.mem.span(p.out) },
+        .cwd = std.mem.span(p.source),
+        .forks = true,
+        .start = undefined,
+    };
     var failures: usize = 0;
     for (acts) |act| {
-        const free = attempt(&p, act, null, program) catch |err| {
-            std.debug.print("{s}, not confined: {t}\n", .{ act.name, err });
+        const free = try attempt(a, &p, act.do, null);
+        const bound = try attempt(a, &p, act.do, job);
+        const before = free.result orelse return error.ActCrashed;
+        const after = bound.result orelse {
+            std.debug.print("{s}: {t}\n", .{ act.name, bound.status });
             failures += 1;
             continue;
         };
-        const bound = attempt(&p, act, &grants, program) catch |err| {
-            std.debug.print("{s}, confined: {t}\n", .{ act.name, err });
-            failures += 1;
-            continue;
-        };
-        const e = linux.errno(bound.result.?);
-        const good = switch (act.want) {
-            // Another umask or an own mode of the directory may differ without confinement.
-            .works => e == .SUCCESS,
-            .refused => ok(free.result.?) and refuses(e),
+        const e = linux.errno(after);
+        const good = bound.status == .done and switch (act.want) {
+            .works => ok(after),
+            .refused => ok(before) and refuses(e),
             .never => refuses(e),
         };
-        if (act.want == .never) std.debug.print("{s}: {t} free\n", .{ act.name, linux.errno(free.result.?) });
+        if (act.want == .never) std.debug.print("{s}: {t} free\n", .{ act.name, linux.errno(before) });
         if (good) continue;
         failures += 1;
-        std.debug.print("{s}: {t} free, {t} confined\n", .{ act.name, linux.errno(free.result.?), e });
+        std.debug.print("{s}: {t} free, {t} confined, {t}\n", .{ act.name, linux.errno(before), e, bound.status });
     }
+    for (endings) |end| {
+        const got = try attempt(a, &p, end.do, job);
+        if (got.status == end.status) continue;
+        failures += 1;
+        std.debug.print("{s}: {t}\n", .{ end.name, got.status });
+    }
+    // Only a guest with tools starts others.
+    job.forks = false;
+    const alone = try attempt(a, &p, struct {
+        fn f(_: *const Place) usize {
+            const pid = linux.fork();
+            if (pid == 0) linux.exit_group(0);
+            return pid;
+        }
+    }.f, job);
+    try t.expectEqual(.PERM, linux.errno(alone.result orelse return error.ActCrashed));
     try t.expectEqual(0, failures);
 }
 

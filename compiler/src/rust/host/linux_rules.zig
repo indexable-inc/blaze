@@ -26,6 +26,7 @@ pub const Rights = packed struct(u64) {
     _: u49 = 0,
 
     pub const all: u64 = (1 << 15) - 1;
+    const of_file: u64 = @bitCast(Rights{ .execute = true, .write_file = true, .read_file = true, .truncate = true });
     pub const read: Rights = .{ .read_file = true, .read_dir = true };
     /// A directory of its own: anything but devices and sockets.
     pub const own: Rights = .{ .write_file = true, .read_file = true, .read_dir = true, .remove_dir = true, .remove_file = true, .make_dir = true, .make_reg = true, .make_sym = true, .refer = true, .truncate = true };
@@ -54,12 +55,15 @@ pub fn landlock(grants: []const Grant) Landlock {
     const set = linux.syscall3(.landlock_create_ruleset, @intFromPtr(&handled), @sizeOf(u64), 0);
     if (linux.errno(set) != .SUCCESS) return .{ .failed = .{ .step = .rules, .result = set } };
     for (grants) |g| {
-        const opened = linux.open(g.path, .{ .PATH = true, .CLOEXEC = true }, 0);
+        // The kernel refuses the rights of a directory on a file.
+        var opened = linux.open(g.path, .{ .PATH = true, .DIRECTORY = true, .CLOEXEC = true }, 0);
+        const single = linux.errno(opened) == .NOTDIR;
+        if (single) opened = linux.open(g.path, .{ .PATH = true, .CLOEXEC = true }, 0);
         if (!g.required and linux.errno(opened) == .NOENT) continue;
         if (linux.errno(opened) != .SUCCESS) return .{ .failed = .{ .step = .path, .result = opened } };
         // The kernel reads twelve bytes, without padding.
         var rule: [12]u8 = undefined;
-        std.mem.writeInt(u64, rule[0..8], @bitCast(g.rights), .native);
+        std.mem.writeInt(u64, rule[0..8], @as(u64, @bitCast(g.rights)) & if (single) Rights.of_file else Rights.all, .native);
         std.mem.writeInt(i32, rule[8..12], @intCast(opened), .native);
         const beneath = 1;
         const added = linux.syscall4(.landlock_add_rule, set, beneath, @intFromPtr(&rule), 0);
@@ -153,7 +157,7 @@ const free =
     \\mmap munmap mprotect mremap madvise msync mincore mlock mlock2 munlock brk membarrier get_mempolicy
     \\futex futex_waitv set_robust_list get_robust_list set_tid_address rseq sched_yield sched_getaffinity
     \\sched_getparam sched_getscheduler exit exit_group wait4 waitid restart_syscall rt_sigaction
-    \\rt_sigprocmask rt_sigreturn rt_sigpending rt_sigsuspend rt_sigtimedwait sigaltstack pause alarm getitimer
+    \\rt_sigprocmask rt_sigreturn setpgid setsid rt_sigpending rt_sigsuspend rt_sigtimedwait sigaltstack pause alarm getitimer
     \\setitimer timer_create timer_settime timer_gettime timer_getoverrun timer_delete nanosleep clock_nanosleep
     \\clock_gettime clock_getres gettimeofday time times getrusage getrlimit setrlimit getpid getppid gettid getpgid
     \\getpgrp getsid getuid geteuid getgid getegid getresuid getresgid getgroups getpriority uname sysinfo getcpu
@@ -162,27 +166,25 @@ const free =
 /// Landlock does not see these: they give or change what a file is, not what it holds, or reach a process.
 const asked =
     \\stat lstat newfstatat statx access faccessat faccessat2 readlink readlinkat chdir
-    \\chmod fchmodat fchmodat2 utimensat kill tkill tgkill
+    \\chmod fchmodat fchmodat2 utimensat kill tkill tgkill execve
 ;
-/// Only for a guest that is a program, which may start others where its grants say so.
-const processes = "execve fork vfork setpgid setsid";
-
-/// Of a build script or a macro.
-pub fn guest(a: A, program: bool) ![]const Filter {
+/// Of a build script or a macro. Without `forks` it can only become another program that its grants let it start.
+pub fn guest(a: A, forks: bool) ![]const Filter {
     var out: std.ArrayList(Filter) = .empty;
     try out.appendSlice(a, &head);
     try each(a, &out, free, .allow);
     try each(a, &out, asked, .ask);
-    if (program) try each(a, &out, processes, .allow);
+    // The supervisor counts them.
+    if (forks) try each(a, &out, "fork vfork", .ask);
     const namespaces = 0x7E020000;
     const foreign_rights = 0o6000;
     const path: u32 = @bitCast(linux.O{ .PATH = true });
     // Both hide their flags in memory, and libc knows how to do without them.
     try each(a, &out, "clone3 openat2", Filter.refuse(.NOSYS));
-    try out.appendSlice(a, &.{ Filter.call(.clone, 5), .argument(0), .{ .code = Filter.any, .yes = 2, .value = namespaces }, .{ .code = Filter.any, .no = @intFromBool(!program), .value = linux.CLONE.THREAD }, .allow, .deny });
+    try out.appendSlice(a, &.{ Filter.call(.clone, 6), .argument(0), .{ .code = Filter.any, .yes = 3, .value = namespaces }, .{ .code = Filter.any, .no = 1, .value = linux.CLONE.THREAD }, .allow, if (forks) .ask else .deny, .deny });
     // Landlock lets everyone open a file as a mere place, and from there ask what it is.
-    try out.appendSlice(a, &.{ Filter.call(.openat, 4), .argument(2), .{ .code = Filter.any, .yes = 1, .value = path }, .allow, .deny });
-    if (@hasField(linux.SYS, "open")) try out.appendSlice(a, &.{ Filter.call(@field(linux.SYS, "open"), 4), .argument(1), .{ .code = Filter.any, .yes = 1, .value = path }, .allow, .deny });
+    try out.appendSlice(a, &.{ Filter.call(.openat, 4), .argument(2), .{ .code = Filter.any, .yes = 1, .value = path }, .allow, .ask });
+    if (@hasField(linux.SYS, "open")) try out.appendSlice(a, &.{ Filter.call(@field(linux.SYS, "open"), 4), .argument(1), .{ .code = Filter.any, .yes = 1, .value = path }, .allow, .ask });
     try out.appendSlice(a, &.{ Filter.call(.fchmod, 4), .argument(1), .{ .code = Filter.any, .yes = 1, .value = foreign_rights }, .allow, .deny });
     // Its own limits, which it can only lower.
     try out.appendSlice(a, &.{ Filter.call(.prlimit64, 4), .argument(0), .{ .code = Filter.equal, .no = 1, .value = 0 }, .allow, .deny });
