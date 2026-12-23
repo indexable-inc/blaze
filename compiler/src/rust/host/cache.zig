@@ -52,6 +52,12 @@ const Refused = struct { err: Final, said: S };
 /// What is hashed. `made`: what a script wrote, with the directories that it could read, which are in the key of its run.
 pub const Tree = union(enum) { package, made: []const S };
 
+/// Names what a script reads by a grant: a directory with all below it, or one file.
+pub fn granted(a: A, io: std.Io, path: S, known: ?*Known) !Digest {
+    if ((try Dir.cwd().statFile(io, path, .{ .follow_symlinks = false })).kind == .file) return Known.file(known, io, Dir.cwd(), path);
+    return if (known) |k| k.tree(a, path) else snapshot(a, io, path, .package, null);
+}
+
 /// Names what a script or a macro can read below `path`.
 pub fn snapshot(a: A, io: std.Io, path: S, of: Tree, known: ?*Known) !Digest {
     return snapshotAt(a, io, Dir.cwd(), path, of, known);
@@ -394,7 +400,7 @@ pub const Cache = struct {
         if (self.immutable) if (self.hashes.get(path)) |digest| return digest;
         const digest = switch (kind) {
             .file => try Known.file(self.known, self.runner.io, Dir.cwd(), path),
-            .tree => if (self.known) |k| try k.tree(a, path) else try snapshot(a, self.runner.io, path, .package, null),
+            .tree => try granted(a, self.runner.io, path, self.known),
         };
         if (self.immutable) try self.hashes.put(self.arena, try self.arena.dupe(u8, path), digest);
         return digest;

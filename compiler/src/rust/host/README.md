@@ -90,12 +90,23 @@ run on the item as it stood there (`names/replaced.zig`). `Span::def_site()` is 
 
 ## What a script reads
 
-Its package, declared local build dependencies, its dependencies' OUT_DIRs, and the package of each direct dependency whose `links` metadata it
+Its package, what the package declares of its workspace, local build dependencies, its dependencies' OUT_DIRs, and the package of each direct dependency whose `links` metadata it
 gets (`Image.published`): cxx-build links the headers that `DEP_CXXBRIDGE1_HEADER` names. That last grant is only for
 packages of the registry. `corpus.intact` holds the directory against the archive before the script starts, and refuses
 one with a file more, less or other than the checksum covers. The checksum is in `modules.run`.
 A link in OUT_DIR to anything else is refused with its name, before the first C command and each time their number
 doubles, not only after the whole build.
+
+A package declares more in its Cargo.toml, by names in the workspace's directory:
+
+    [package.metadata.blaze]
+    build-reads = ["docs", "Cargo.lock"]
+
+The script then finds them where they lie, such as `../../docs`. All of them are in the key of its run, so an edit in
+`docs` runs it again. A directory comes with all below it, hidden files too, so name the smallest one. Refused with a reason:
+the whole workspace, `..`, an absolute path, a hidden name such as `.git` or `.env`, a symlink, and what is not there. The
+declaration of a package that is not of the caller's workspace has no effect: its script would need the word of the caller, and
+there is no way to give it yet.
 
 ## Programs that a script starts
 

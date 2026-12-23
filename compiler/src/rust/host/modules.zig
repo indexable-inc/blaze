@@ -100,8 +100,8 @@ pub fn published(package: Package) ?Digest {
     return finish(&h);
 }
 
-/// Directories beside the package that a script's root file reaches with
-/// `#[path = "../name/..."]`. They are inputs like the package itself.
+/// What the package declares that its script reads (`package/build_reads.zig`), and directories beside the package that the
+/// script's root file reaches with `#[path = "../name/..."]`. They are inputs like the package itself.
 /// A deeper escape stays outside every grant and fails to compile.
 pub fn siblings(a: A, io: std.Io, unit: Unit) ![]const S {
     if (unit.target.kind != .build) return &.{};
@@ -109,6 +109,7 @@ pub fn siblings(a: A, io: std.Io, unit: Unit) ![]const S {
     const here = std.fs.path.dirname(unit.root) orelse return error.OutsideSourceRoot;
     const parent = std.fs.path.dirname(unit.package.dir) orelse return error.OutsideSourceRoot;
     var found: std.ArrayList(S) = .empty;
+    try found.appendSlice(a, unit.package.build_reads);
     var rest: S = text;
     const start = "#[path = \"";
     while (std.mem.find(u8, rest, start ++ "../")) |at| {
@@ -159,7 +160,7 @@ pub const Planner = struct {
             add(&h, &sources);
             for (extra) |dir| {
                 add(&h, dir);
-                add(&h, &if (self.cache) |cache| try cache.hashed(self.a, dir, .tree) else try @import("cache.zig").snapshot(self.a, self.io, dir, .package, null));
+                add(&h, &if (self.cache) |cache| try cache.hashed(self.a, dir, .tree) else try @import("cache.zig").granted(self.a, self.io, dir, null));
             }
             sources = finish(&h);
         }
