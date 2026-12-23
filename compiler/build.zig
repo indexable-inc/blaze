@@ -150,7 +150,7 @@ fn buildBlaze(b: *std.Build) void {
     lists.has_side_effects = true;
     check.dependOn(&lists.step);
     // main runs the tests after the merge, so a change waits only for this.
-    const quick = b.step("quick", "What a pull request must pass: format, layers and type checks for every system, no compiler test");
+    const quick = b.step("quick", "What a pull request must pass: format, layers and type checks for every system, generated smoke tests");
     quick.dependOn(check);
     quick.dependOn(&b.addRunArtifact(converter_tests).step);
     quick.dependOn(dev_tests);
@@ -197,6 +197,16 @@ fn buildBlaze(b: *std.Build) void {
         check.dependOn(&b.addTest(.{ .name = name, .root_module = tests }).step);
         // Without a filter test_runner.zig leaves the hardware tests out.
         const correctness = comptime std.mem.eql(u8, step, "test");
+        const run_step = b.step(step, description);
+        // Zig discovers fuzz targets through its server protocol. Our parallel runner
+        // speaks a different protocol and replays the corpus in ordinary runs.
+        if (correctness) {
+            const smoke = b.addTest(.{ .name = "swarm", .root_module = tests, .filters = &.{"test.swarm "} });
+            smoke.stack_size = stack_bytes;
+            const replay = b.addRunArtifact(smoke);
+            quick.dependOn(&replay.step);
+            if (filters.len == 0) run_step.dependOn(&replay.step);
+        }
         const selected: []const []const u8 = if (filters.len != 0 or correctness) filters else &.{ "accel.", "codegen.sfi.", "codegen.neon_kernels", "store benchmark" };
         const binary = b.addTest(.{
             .name = name,
@@ -214,7 +224,6 @@ fn buildBlaze(b: *std.Build) void {
         // Timings need the machine to themselves.
         if (!correctness) runner.setEnvironmentVariable("BLAZE_TEST_JOBS", "1");
         if (correctness) gate.dependOn(&runner.step);
-        const run_step = b.step(step, description);
         run_step.dependOn(&runner.step);
         // CI runs only this step.
         if (correctness and filters.len == 0) {
