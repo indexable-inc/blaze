@@ -277,7 +277,7 @@ const Lane = struct {
                     .codes = try typedCodes(l.keep, f.code),
                     .reason = if (f.code == .literal_panic) l.q.text(f.name) else @tagName(f.code),
                     .at = .{ .crate = c, .place = f.origin.place, .token = @backingInt(f.origin.token) },
-                    .implied_by = if (f.implied_by == .none) null else .{
+                    .implied_by = if (f.implied_by == Def.none) null else .{
                         .crate = l.q.db.crates[f.implied_by.crate],
                         .place = l.q.db.crates[f.implied_by.crate].column(f.implied_by, .place),
                     },

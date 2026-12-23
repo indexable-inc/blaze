@@ -548,7 +548,7 @@ fn settle(c: anytype, s: anytype, i: u32) !void {
     const new = c.pending.items.len;
     defer for (c.pending.items[new..]) |*p| {
         p.of = i;
-        if (p.implied_by == .none) p.implied_by = g.implied_by;
+        if (p.implied_by == Def.none) p.implied_by = g.implied_by;
     };
     // What a proof owes belongs to this goal, however often it is proved.
     const mark = c.table.owed.items.len;
@@ -644,7 +644,7 @@ fn expand(c: anytype, s: anytype) !void {
         const new = c.pending.items.len;
         defer for (c.pending.items[new..]) |*p| {
             p.of = i;
-            if (p.implied_by == .none) p.implied_by = g.implied_by;
+            if (p.implied_by == Def.none) p.implied_by = g.implied_by;
         };
         goals.clearRetainingCapacity();
         const mark = c.table.owed.items.len;

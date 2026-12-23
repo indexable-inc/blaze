@@ -190,7 +190,7 @@ fn run(comptime what: enum { body, flow, coherence }, in: In, source: []const u8
     if (in.implied_by) |name| {
         try std.testing.expect(out.faults.len != 0);
         const source_def = out.faults[0].implied_by;
-        try std.testing.expect(source_def != .none);
+        try std.testing.expect(source_def != rust.ids.Def.none);
         try std.testing.expectEqualStrings(name, q.text(q.name(source_def)));
     }
     // An answer that another body left in the cache owes what it owed there.
