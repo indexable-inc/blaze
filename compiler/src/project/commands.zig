@@ -1,6 +1,3 @@
-Warning: truncated output (original token count: 40736)
-Total output lines: 2901
-
 //! `blaze check`, `blaze build` and `blaze run` for a package or a single source file on disk.
 // TODO: Let check, build and test select named features, all features or no defaults through the same options as world.
 const std = @import("std");
@@ -1534,7 +1531,63 @@ test "rust.check build options name one directory, one program and one output" {
     try t.expectEqualStrings("y", o.output.?);
     try t.expectEqual(.aarch64_linux, BuildOptions.parse(&.{ "--target", "aarch64-unknown-linux-gnu" }).?.target.?);
     try t.expectEqualStrings("step", BuildOptions.parse(&.{ "app", "--module", "step" }).?.module.?);
-    for ([_][]const S{ &.{ "--bin", "x", "--module", "y" }, &.{ "a", "b" }, &.{"--bin"}, &.{"--release"}, &.{ "--target", "wasm32-wasip1" }, &.{ "-o", "x", "-o", "y" } }) |b…736 tokens truncated….data = "[workspace]\nmembers=['app']\nexclude=['dep']\n" });
+    for ([_][]const S{ &.{ "--bin", "x", "--module", "y" }, &.{ "a", "b" }, &.{"--bin"}, &.{"--release"}, &.{ "--target", "wasm32-wasip1" }, &.{ "-o", "x", "-o", "y" } }) |bad| try t.expect(BuildOptions.parse(bad) == null);
+}
+
+test "native samples belong to a single speed build and key the whole executable" {
+    const t = std.testing;
+    var mem = std.heap.ArenaAllocator.init(t.allocator);
+    defer mem.deinit();
+    const a = mem.allocator();
+    const args = &.{ "--opt", "speed", "--profile", "counts" };
+    try t.expectEqualStrings("counts", BuildOptions.parse(args).?.profile.?);
+    try t.expectEqualStrings("map", BuildOptions.parse(&.{ "--profile-map", "map", "--opt", "speed" }).?.profile_map.?);
+    try t.expectEqual(null, try TestOptions.parse(a, args));
+    try t.expectEqual(null, try RunOptions.parse(a, args));
+    try t.expectEqual(null, BuildOptions.parse(&.{ "--opt", "size", "--profile", "f" }));
+    try t.expectEqual(null, BuildOptions.parse(&.{ "--opt", "speed", "--profile", "f", "--profile-map", "g" }));
+    var opt: Optimization = .{ .goal = .speed, .counts = "first" };
+    const key = try opt.identity(a, "program");
+    opt.counts = "second";
+    try t.expect(!std.mem.eql(u8, key, try opt.identity(a, "program")));
+}
+
+test "native optimization goals select distinct executable records across build, run and test" {
+    const t = std.testing;
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const default = BuildOptions.parse(&.{}).?;
+    try t.expectEqual(native.Goal.build, default.goal);
+    const key = try default.identity(a, .aarch64_linux);
+    var keys: std.EnumArray(native.Goal, S) = undefined;
+    for (std.enums.values(native.Goal)) |goal| {
+        const args = &.{ "--opt", @tagName(goal) };
+        const build_opts = BuildOptions.parse(args).?;
+        try t.expectEqual(goal, build_opts.goal);
+        try t.expectEqual(goal, (try RunOptions.parse(a, args)).?.build.goal);
+        try t.expectEqual(goal, (try TestOptions.parse(a, args)).?.build.goal);
+        const id = try build_opts.identity(a, .aarch64_linux);
+        try t.expectEqual(goal == .build, std.mem.eql(u8, key, id));
+        keys.set(goal, id);
+    }
+    try t.expect(!std.mem.eql(u8, keys.get(.size), keys.get(.speed)));
+    for ([_][]const S{ &.{"--opt"}, &.{ "--opt", "fast" }, &.{ "--opt", "build", "--opt", "speed" }, &.{ "--opt", "--rerun", "size" }, &.{ "--opt", "--grant", "net", "speed" } }) |bad| {
+        try t.expectEqual(null, BuildOptions.parse(bad));
+        try t.expectEqual(null, try RunOptions.parse(a, bad));
+        try t.expectEqual(null, try TestOptions.parse(a, bad));
+    }
+}
+
+test "rust.check workspace checks all targets and dependencies, separating faults from gaps" {
+    const t = std.testing;
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const root = try tmp.dir.realPathFileAlloc(t.io, ".", a);
+    try tmp.dir.writeFile(t.io, .{ .sub_path = "Cargo.toml", .data = "[workspace]\nmembers=['app']\nexclude=['dep']\n" });
     inline for (.{ "app", "dep" }) |name| {
         try tmp.dir.createDirPath(t.io, name ++ "/src");
         const deps = if (comptime std.mem.eql(u8, name, "app")) "[dependencies]\ndep={path='../dep'}\n" else "";
