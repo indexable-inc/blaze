@@ -46,6 +46,10 @@ fn bank() {
         assert_eq!(bank.read().accounts.get(1), Some(1));
         bank.undo(1).unwrap();
         assert_eq!(bank.read().accounts.get(1), Some(7));
+        assert_eq!(bank.at(0).unwrap().accounts.get(1), Some(10));
+        assert_eq!(bank.at(2).unwrap().accounts.get(1), Some(1));
+        assert_eq!(bank.at(3).unwrap().accounts.get(1), Some(7));
+        assert!(bank.at(4).is_none());
     });
 }
 
