@@ -14,6 +14,7 @@ repository.workspace = true
 doctest = false
 
 [dependencies]
+blaze-entry.workspace = true
 blaze-hex.workspace = true
 blaze-ids.workspace = true
 blaze-mem.workspace = true
@@ -25,6 +26,7 @@ blaze-stop.workspace = true
 
 [dev-dependencies]
 blaze-core = { workspace = true, features = ["testing"] }
+blaze-entry = { workspace = true, features = ["testing"] }
 blaze-own = { workspace = true, features = ["testing"] }
 blaze-runtime = { workspace = true, features = ["testing"] }
 blaze-sim.workspace = true

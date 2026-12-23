@@ -15,6 +15,7 @@ doctest = false
 
 [dependencies]
 blaze-cli.workspace = true
+blaze-entry.workspace = true
 blaze-own.workspace = true
 blaze-report.workspace = true
 blaze-runtime.workspace = true

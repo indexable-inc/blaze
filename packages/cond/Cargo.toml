@@ -20,6 +20,7 @@ blaze-int.workspace = true
 blaze-own.workspace = true
 
 [dev-dependencies]
+blaze-entry.workspace = true
 blaze-path.workspace = true
 blaze-runtime.workspace = true
 # `blaze_own::testing::arena()` for the single tests.

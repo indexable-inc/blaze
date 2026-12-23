@@ -19,6 +19,7 @@ name = "harness-native"
 path = "src/main.bl"
 
 [dependencies]
+blaze-entry.workspace = true
 blaze-image.workspace = true
 blaze-runtime.workspace = true
 blaze-safety.workspace = true

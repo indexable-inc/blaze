@@ -17,6 +17,7 @@ doctest = false
 blaze-core.workspace = true
 blaze-deflate.workspace = true
 blaze-digest.workspace = true
+blaze-entry.workspace = true
 blaze-int.workspace = true
 blaze-mem.workspace = true
 blaze-own.workspace = true
@@ -27,6 +28,7 @@ blaze-sys.workspace = true
 
 [dev-dependencies]
 blaze-core = { workspace = true, features = ["testing"] }
+blaze-entry = { workspace = true, features = ["testing"] }
 blaze-error.workspace = true
 blaze-own = { workspace = true, features = ["testing"] }
 blaze-runtime = { workspace = true, features = ["testing"] }

@@ -15,6 +15,7 @@ name = "harness-video"
 path = "src/main.bl"
 
 [dependencies]
+blaze-entry.workspace = true
 blaze-image.workspace = true
 blaze-path.workspace = true
 blaze-runtime.workspace = true

@@ -15,12 +15,14 @@ doctest = false
 
 [dependencies]
 blaze-core.workspace = true
+blaze-entry.workspace = true
 blaze-git.workspace = true
 blaze-own.workspace = true
 blaze-path.workspace = true
 blaze-runtime.workspace = true
 
 [dev-dependencies]
+blaze-entry = { workspace = true, features = ["testing"] }
 blaze-own = { workspace = true, features = ["testing"] }
 blaze-runtime = { workspace = true, features = ["testing"] }
 blaze-sim.workspace = true

@@ -14,12 +14,14 @@ repository.workspace = true
 doctest = false
 
 [dependencies]
+blaze-entry.workspace = true
 blaze-glob.workspace = true
 blaze-own.workspace = true
 blaze-path.workspace = true
 blaze-runtime.workspace = true
 
 [dev-dependencies]
+blaze-entry = { workspace = true, features = ["testing"] }
 blaze-own = { workspace = true, features = ["testing"] }
 blaze-runtime = { workspace = true, features = ["testing"] }
 

@@ -334,6 +334,7 @@ dependencies = [
  "blaze-core",
  "blaze-deflate",
  "blaze-digest",
+ "blaze-entry",
  "blaze-error",
  "blaze-int",
  "blaze-mem",
@@ -585,6 +586,7 @@ name = "blaze-cli-output"
 version = "0.0.0"
 dependencies = [
  "blaze-cli",
+ "blaze-entry",
  "blaze-own",
  "blaze-report",
  "blaze-runtime",
@@ -665,6 +667,7 @@ name = "blaze-cond"
 version = "0.0.0"
 dependencies = [
  "blaze-blake3",
+ "blaze-entry",
  "blaze-int",
  "blaze-mem",
  "blaze-own",
@@ -891,6 +894,54 @@ dependencies = [
 ]
 
 [[package]]
+name = "blaze-entry"
+version = "0.0.0"
+dependencies = [
+ "blaze-alloc-count",
+ "blaze-budget",
+ "blaze-build-id",
+ "blaze-bytes",
+ "blaze-cbor",
+ "blaze-core",
+ "blaze-data",
+ "blaze-digest",
+ "blaze-disk-ledger",
+ "blaze-file-effects",
+ "blaze-flat",
+ "blaze-gpu-device",
+ "blaze-h1",
+ "blaze-hash",
+ "blaze-hex",
+ "blaze-hw",
+ "blaze-ids",
+ "blaze-int",
+ "blaze-json",
+ "blaze-locale",
+ "blaze-machine",
+ "blaze-mem",
+ "blaze-name",
+ "blaze-own",
+ "blaze-path",
+ "blaze-paths",
+ "blaze-process-effects",
+ "blaze-reach",
+ "blaze-rng",
+ "blaze-roots",
+ "blaze-runtime",
+ "blaze-sandbox-plan",
+ "blaze-sha256",
+ "blaze-sim",
+ "blaze-stop",
+ "blaze-sys",
+ "blaze-telemetry",
+ "blaze-text",
+ "blaze-time",
+ "blaze-url",
+ "blaze-watch",
+ "blaze-wire",
+]
+
+[[package]]
 name = "blaze-enum_int"
 version = "0.0.0"
 
@@ -1071,6 +1122,7 @@ name = "blaze-git-status"
 version = "0.0.0"
 dependencies = [
  "blaze-core",
+ "blaze-entry",
  "blaze-git",
  "blaze-own",
  "blaze-path",
@@ -1090,6 +1142,7 @@ dependencies = [
 name = "blaze-glob-dir"
 version = "0.0.0"
 dependencies = [
+ "blaze-entry",
  "blaze-glob",
  "blaze-own",
  "blaze-path",
@@ -1336,6 +1389,7 @@ name = "blaze-kv"
 version = "0.0.0"
 dependencies = [
  "blaze-core",
+ "blaze-entry",
  "blaze-hex",
  "blaze-ids",
  "blaze-mem",
@@ -1684,6 +1738,7 @@ dependencies = [
  "blaze-data",
  "blaze-deflate",
  "blaze-digest",
+ "blaze-entry",
  "blaze-glob-dir",
  "blaze-hash",
  "blaze-iter",
@@ -1691,6 +1746,7 @@ dependencies = [
  "blaze-locale",
  "blaze-memo",
  "blaze-own",
+ "blaze-path",
  "blaze-reflect",
  "blaze-runtime",
  "blaze-tab",
@@ -1897,32 +1953,20 @@ dependencies = [
 name = "blaze-runtime"
 version = "0.0.0"
 dependencies = [
- "blaze-alloc-count",
  "blaze-assert",
  "blaze-atomics",
- "blaze-budget",
  "blaze-build-id",
  "blaze-bulk-io",
- "blaze-bytes",
  "blaze-cbor",
  "blaze-cell",
  "blaze-check",
  "blaze-core",
- "blaze-data",
- "blaze-digest",
  "blaze-disk-ledger",
  "blaze-error",
- "blaze-file-effects",
  "blaze-flat",
  "blaze-freeze",
- "blaze-gpu-device",
- "blaze-h1",
  "blaze-hash",
- "blaze-hex",
- "blaze-hw",
- "blaze-ids",
  "blaze-int",
- "blaze-json",
  "blaze-locale",
  "blaze-machine",
  "blaze-mem",
@@ -1932,16 +1976,11 @@ dependencies = [
  "blaze-name",
  "blaze-own",
  "blaze-path",
- "blaze-paths",
- "blaze-process-effects",
  "blaze-reach",
  "blaze-reclaim",
  "blaze-rng",
- "blaze-roots",
  "blaze-safety",
- "blaze-sandbox-plan",
  "blaze-secret",
- "blaze-sha256",
  "blaze-sim",
  "blaze-spin",
  "blaze-stdio-effects",
@@ -1950,9 +1989,7 @@ dependencies = [
  "blaze-telemetry",
  "blaze-test-collections",
  "blaze-text",
- "blaze-time",
  "blaze-url",
- "blaze-watch",
  "blaze-wire",
  "blaze-work-queue",
 ]
@@ -2152,6 +2189,7 @@ name = "blaze-site-gen"
 version = "0.0.0"
 dependencies = [
  "blaze-ecs",
+ "blaze-entry",
  "blaze-own",
  "blaze-path",
  "blaze-runtime",
@@ -2504,6 +2542,7 @@ name = "blaze-tts"
 version = "0.0.0"
 dependencies = [
  "blaze-digest",
+ "blaze-entry",
  "blaze-gpu-device",
  "blaze-gpu-emit",
  "blaze-machine",
@@ -2587,6 +2626,7 @@ version = "0.0.0"
 dependencies = [
  "blaze-bytes",
  "blaze-digest",
+ "blaze-entry",
  "blaze-int",
  "blaze-path",
  "blaze-runtime",
@@ -3464,9 +3504,9 @@ name = "harness-ghostty-config"
 version = "0.0.0"
 dependencies = [
  "blaze-assert",
+ "blaze-entry",
  "blaze-hex",
  "blaze-own",
- "blaze-runtime",
  "blaze-safety",
  "blaze-text",
 ]
@@ -3497,6 +3537,7 @@ dependencies = [
  "blaze-assert",
  "blaze-data",
  "blaze-ecs",
+ "blaze-entry",
  "blaze-hash",
  "blaze-image",
  "blaze-json",
@@ -3622,10 +3663,10 @@ version = "0.0.0"
 dependencies = [
  "blaze-assert",
  "blaze-data",
+ "blaze-entry",
  "blaze-hash",
  "blaze-json",
  "blaze-own",
- "blaze-runtime",
  "blaze-text",
  "harness-chat",
  "harness-native-api",
@@ -3933,6 +3974,7 @@ dependencies = [
 name = "harness-video"
 version = "0.0.0"
 dependencies = [
+ "blaze-entry",
  "blaze-image",
  "blaze-own",
  "blaze-path",
@@ -5813,6 +5855,7 @@ dependencies = [
  "blaze-alloc-count",
  "blaze-benchmark",
  "blaze-bytes",
+ "blaze-entry",
  "blaze-fixture-range",
  "blaze-hash",
  "blaze-ids",

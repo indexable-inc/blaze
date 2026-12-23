@@ -15,23 +15,26 @@ doctest = false
 
 [dependencies]
 blaze-assert.workspace = true
+blaze-entry.workspace = true
 blaze-hash.workspace = true
 blaze-iter.workspace = true
 blaze-locale.workspace = true
 blaze-memo.workspace = true
 blaze-own.workspace = true
+blaze-path.workspace = true
 blaze-reflect.workspace = true
 blaze-runtime.workspace = true
 blaze-text.workspace = true
 
 [features]
-requests = ["blaze-runtime/requests"]
+requests = ["blaze-entry/requests"]
 
 [dev-dependencies]
 blaze-base64.workspace = true
 blaze-data.workspace = true
 blaze-deflate.workspace = true
 blaze-digest.workspace = true
+blaze-entry = { workspace = true, features = ["testing"] }
 blaze-glob-dir.workspace = true
 blaze-json.workspace = true
 blaze-own = { workspace = true, features = ["testing", "std"] }

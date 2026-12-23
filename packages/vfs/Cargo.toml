@@ -16,12 +16,14 @@ doctest = false
 [dependencies]
 blaze-bytes.workspace = true
 blaze-digest.workspace = true
+blaze-entry.workspace = true
 blaze-int.workspace = true
 blaze-path.workspace = true
 blaze-runtime.workspace = true
 blaze-storage.workspace = true
 
 [dev-dependencies]
+blaze-entry = { workspace = true, features = ["testing"] }
 blaze-runtime = { workspace = true, features = ["testing"] }
 blaze-sim.workspace = true
 

@@ -400,6 +400,7 @@ blaze-dotenv = { path = "packages/dotenv" }
 blaze-ecs = { path = "packages/ecs" }
 blaze-ecs-explorer = { path = "packages/ecs-explorer" }
 blaze-ed25519 = { path = "packages/ed25519" }
+blaze-entry = { path = "packages/entry" }
 blaze-enum_int = { path = "packages/enum_int" }
 blaze-error = { path = "packages/error" }
 blaze-eval = { path = "packages/eval" }

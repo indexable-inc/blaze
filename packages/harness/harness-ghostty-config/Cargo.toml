@@ -12,7 +12,7 @@ repository.workspace = true
 
 [dependencies]
 blaze-hex.workspace = true
-blaze-runtime.workspace = true
+blaze-entry.workspace = true
 blaze-safety.workspace = true
 blaze-own.workspace = true
 blaze-text.workspace = true
