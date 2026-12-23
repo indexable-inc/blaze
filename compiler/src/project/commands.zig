@@ -689,8 +689,7 @@ const Optimization = struct {
 };
 
 pub const BuildOptions = struct {
-    profile: ?S = null,
-    profile_map: ?S = null,
+    profile: ?union(enum) { counts: S, map: S } = null,
     goal: native.Goal = .build,
     limits: []const caps.Limit = &.{},
     caps_default: ?u16 = null,
@@ -741,8 +740,8 @@ pub const BuildOptions = struct {
             }
             if (std.mem.eql(u8, arg, "--profile") or std.mem.eql(u8, arg, "--profile-map")) {
                 i += 1;
-                if (i == args.len or o.profile != null or o.profile_map != null or args[i].len == 0 or args[i][0] == '-') return null;
-                if (std.mem.eql(u8, arg, "--profile")) o.profile = args[i] else o.profile_map = args[i];
+                if (i == args.len or o.profile != null or args[i].len == 0 or args[i][0] == '-') return null;
+                if (std.mem.eql(u8, arg, "--profile")) o.profile = .{ .counts = args[i] } else o.profile = .{ .map = args[i] };
                 continue;
             }
             const value: *?S = if (std.mem.eql(u8, arg, "--bin")) &o.bin else if (std.mem.eql(u8, arg, "--module")) &o.module else if (std.mem.eql(u8, arg, "-o")) &o.output else {
@@ -755,7 +754,7 @@ pub const BuildOptions = struct {
             if (i == args.len or value.* != null) return null;
             value.* = args[i];
         }
-        if ((o.profile != null or o.profile_map != null) and (o.goal != .speed or o.module != null)) return null;
+        if (o.profile != null and (o.goal != .speed or o.module != null)) return null;
         return if (o.bin != null and o.module != null) null else o;
     }
 
@@ -868,7 +867,7 @@ pub const RunOptions = struct {
         }
         if (saved and (net or inherit_stdin or read.items.len != 0 or write.items.len != 0 or env.items.len != 0 or member != null)) return null;
         var opts = BuildOptions.parseArgs(rest.items, member == null) orelse return null;
-        if (opts.profile != null or opts.profile_map != null) return null;
+        if (opts.profile != null) return null;
         opts.limits = limits.items;
         opts.caps_default = caps_default;
         return .{ .build = opts, .member = member, .net = net, .read = read.items, .write = write.items, .env = env.items, .stdin = inherit_stdin, .saved = saved };
@@ -1116,7 +1115,7 @@ pub const TestOptions = struct {
             flag.* = true;
         }
         o.build = BuildOptions.parse(rest.items) orelse return null;
-        if (o.build.profile != null or o.build.profile_map != null) return null;
+        if (o.build.profile != null) return null;
         return o;
     }
 };
@@ -1153,19 +1152,22 @@ fn store(o: BuildOptions) !S {
 pub fn make(a: A, io: Io, home: S, lib: ?*Library, o: BuildOptions, workers: *pool.WorkPool, w: *Io.Writer) !Made {
     const target = o.target orelse Target.host orelse return error.GapNativeTarget;
     var map: S = "";
-    var optimization = Optimization{ .goal = o.goal, .map = if (o.profile_map != null) &map else null };
-    if (o.profile != null or o.profile_map != null) {
-        if (o.goal != .speed or o.module != null or o.tests or (o.profile != null and o.profile_map != null)) return error.InvalidProfileOptions;
-        if (o.profile) |file| optimization.counts = Io.Dir.cwd().readFileAlloc(io, file, a, .limited(samples.max_bytes)) catch |err| {
-            try notDone(a, w, "read", file, err);
-            return .{ .status = 2 };
-        };
+    var optimization = Optimization{ .goal = o.goal };
+    if (o.profile) |profile| {
+        if (o.goal != .speed or o.module != null or o.tests) return error.InvalidProfileOptions;
+        switch (profile) {
+            .map => optimization.map = &map,
+            .counts => |file| optimization.counts = Io.Dir.cwd().readFileAlloc(io, file, a, .limited(samples.max_bytes)) catch |err| {
+                try notDone(a, w, "read", file, err);
+                return .{ .status = 2 };
+            },
+        }
     }
     var built: Built = .{ .what = try optimization.identity(a, try o.identity(a, target)) };
     // The library of a caller has no record of what it used, and `-o` is a place from the current directory.
     // A reused executable has no per-instance capability evidence.
     const audit_caps = o.limits.len != 0 or o.caps_default != null;
-    const from: From = if (lib == null and o.output == null and o.profile_map == null and !audit_caps) .{ .built = &built } else .verdicts;
+    const from: From = if (lib == null and o.output == null and optimization.map == null and !audit_caps) .{ .built = &built } else .verdicts;
     const l = load(a, io, lib, o.dir, target, workers, w, .{ .rows = o.rows, .from = from, .depth = .graph, .single_package = o.single_package, .tests = o.tests, .stored_macros = o.stored_macros, .until = o.until }) catch |err| {
         if (err == error.Unchanged) return .{ .status = 0, .dir = built.dir, .alone = built.alone, .programs = built.programs.made, .started = built.programs.started, .modules = built.programs.modules };
         if (err == error.BuildScriptInBlaze2027) return .{ .status = 1 };
@@ -1207,7 +1209,7 @@ pub fn make(a: A, io: Io, home: S, lib: ?*Library, o: BuildOptions, workers: *po
         if (asked == 0) return .{ .status = 2, .plan = l.package.plan, .library = l.library };
         entries = &.{};
     }
-    if ((o.profile != null or o.profile_map != null) and (asked != 1 or entries.len != 0)) {
+    if (o.profile != null and (asked != 1 or entries.len != 0)) {
         try w.writeAll("A profile describes one program. Select it with --bin NAME.\n");
         return .{ .status = 1, .library = l.library };
     }
@@ -1244,7 +1246,8 @@ pub fn make(a: A, io: Io, home: S, lib: ?*Library, o: BuildOptions, workers: *po
         if (timing()) std.debug.print("us native {d}\n", .{p.native_ns / 1000});
         const start = now();
         if (p.image) |*image| {
-            if (o.profile_map) |file| {
+            if (optimization.map != null) {
+                const file = o.profile.?.map;
                 // Use the bytes just installed. Another build may replace the file.
                 const bytes = try image.install(a, io, out, p.product.entry, name);
                 defer a.free(bytes);
@@ -1538,8 +1541,8 @@ test "native samples belong to a single speed build and key the whole executable
     defer mem.deinit();
     const a = mem.allocator();
     const args = &.{ "--opt", "speed", "--profile", "counts" };
-    try t.expectEqualStrings("counts", BuildOptions.parse(args).?.profile.?);
-    try t.expectEqualStrings("map", BuildOptions.parse(&.{ "--profile-map", "map", "--opt", "speed" }).?.profile_map.?);
+    try t.expectEqualStrings("counts", BuildOptions.parse(args).?.profile.?.counts);
+    try t.expectEqualStrings("map", BuildOptions.parse(&.{ "--profile-map", "map", "--opt", "speed" }).?.profile.?.map);
     try t.expectEqual(null, try TestOptions.parse(a, args));
     try t.expectEqual(null, try RunOptions.parse(a, args));
     try t.expectEqual(null, BuildOptions.parse(&.{ "--opt", "size", "--profile", "f" }));
