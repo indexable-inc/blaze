@@ -12,6 +12,7 @@ Use Zig 0.17.1. The build refuses other versions and says where to look.
 | Does it typecheck? | `zig build check` |
 | Link the correctness suite without running it | `zig build test-link -Dtarget=x86_64-windows-gnu` |
 | Test one topic | `zig build test -Dfilter=<topic> --summary all` |
+| Test one topic on Mac under Rosetta | `tools/bin/dev fast test <topic>` uses this checkout and refuses a `dev` from another worktree. |
 | Before a pull request | `zig build quick`; `main` runs `zig build test` afterwards |
 | Talk to `blaze mcp` as an agent does, with timings | `zig build test-mcp` |
 | After changing `codegen/` or hardware kernels | `zig build test-bench` |
@@ -117,6 +118,17 @@ What the main commands do (`blaze --help` lists all):
 
 Confinement needs macOS, or Linux 6.2 with Landlock. Other systems are refused by name. Tests have no
 network.
+
+On Linux, a write grant permits writing content. Landlock cannot confine permission changes
+to a directory, so `blaze run` and `blaze test` deny path-based `chmod`, including Rust's
+`std::fs::set_permissions`, with `EPERM`. For a new script, request its mode at creation.
+The process umask still applies.
+
+    use std::os::unix::fs::OpenOptionsExt;
+    let file = std::fs::OpenOptions::new()
+        .write(true).create_new(true).mode(0o700).open(path)?;
+
+This fails if the file already exists. An executable mode does not authorize starting a process.
 
 `ladder/` runs the stages over many crates and scores them. Its run rung calls the same function as
 `blaze run`.

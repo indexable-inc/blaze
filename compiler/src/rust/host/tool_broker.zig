@@ -295,6 +295,21 @@ pub const Broker = struct {
 
     /// `more`: what only this command reads.
     pub fn run(b: *Broker, a: A, cwd: S, command: []const S, more: []const S) !std.process.RunResult {
+        if (@import("builtin").os.tag == .linux) {
+            // One broker services commands serially. Keep the intermediate out of the script's output.
+            const temporary = try join(a, &.{ b.dir, "cache", "assembly.s" });
+            if (try native_tool.assembly(a, command, temporary)) |jobs| {
+                defer Dir.cwd().deleteFile(b.io, temporary) catch {};
+                const pre = try b.job(a, cwd, jobs.preprocess, more, null);
+                if (pre.term != .exited or pre.term.exited != 0) return pre;
+                return b.job(a, cwd, jobs.assemble, more, pre);
+            }
+        }
+        return b.job(a, cwd, command, more, null);
+    }
+
+    /// Both jobs share the command's output budget and report diagnostics in order.
+    fn job(b: *Broker, a: A, cwd: S, command: []const S, more: []const S, prior: ?std.process.RunResult) !std.process.RunResult {
         const zig = try join(a, &.{ b.o.tools.zig, "zig" });
         const lib = try join(a, &.{ b.o.tools.zig, "lib" });
         const store = try join(a, &.{ b.dir, "cache" });
@@ -309,7 +324,17 @@ pub const Broker = struct {
         try args.append(a, "--");
         try args.appendSlice(a, command);
         var clean = std.process.Environ.Map.init(a);
-        return std.process.run(a, b.io, .{ .argv = args.items, .environ_map = &clean, .stdout_limit = .limited(64 << 20), .stderr_limit = .limited(8 << 20) });
+        var result = try std.process.run(a, b.io, .{
+            .argv = args.items,
+            .environ_map = &clean,
+            .stdout_limit = .limited((64 << 20) - if (prior) |p| p.stdout.len else 0),
+            .stderr_limit = .limited((8 << 20) - if (prior) |p| p.stderr.len else 0),
+        });
+        if (prior) |p| {
+            if (p.stdout.len != 0) result.stdout = try std.mem.concat(a, u8, &.{ p.stdout, result.stdout });
+            if (p.stderr.len != 0) result.stderr = try std.mem.concat(a, u8, &.{ p.stderr, result.stderr });
+        }
+        return result;
     }
 
     fn granted(b: *Broker, a: A, path: S) !bool {

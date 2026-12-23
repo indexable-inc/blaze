@@ -1,7 +1,7 @@
 //! Bridge between `bfind-expr` (`QueryExpr`, `ParsedQuery`, `eval_bool_expr`,
 //! `extract_positive_terms`, `explain_ast`) and `bfind`'s fast BM25F + trigram + multimodal engine.
 //!
-//! Pure `#![no_std]`, `#![blaze::sans_io]`, `#![forbid(unsafe_code)]`, explicit `SharedAlloc`.
+//! Pure `#![no_std]`, `#![blaze::limit(io)]`, `#![forbid(unsafe_code)]`, explicit `SharedAlloc`.
 
 use core::fmt;
 

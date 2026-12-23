@@ -58,8 +58,8 @@ impl Holding {
     /// a grant's own provider or layers are refused until the wire carries grants' effects
     /// apart). `record` is the record a `replay` is answered from, read by the host; `ask` the
     /// decider an `ask` layer needs; `fakes` the stand-ins a `fake` provider names.
-    pub fn of_spec<A: core::alloc::Allocator>(spec: &crate::spec::RunSpec<A>, record: Option<Record>, ask: Option<Box<dyn Decide + Send>>, fakes: Fakes) -> Result<Holding, HoldError> {
-        use crate::spec::{Layer, Provider};
+    pub fn of_spec<A: core::alloc::Allocator>(spec: &blaze_grant::spec::RunSpec<A>, record: Option<Record>, ask: Option<Box<dyn Decide + Send>>, fakes: Fakes) -> Result<Holding, HoldError> {
+        use blaze_grant::spec::{Layer, Provider};
         for granted in &spec.grants {
             if granted.provider.is_some_and(|provider| provider != spec.provider) {
                 return Err(HoldError::NotBuilt("a grant's own provider"));
@@ -876,7 +876,7 @@ unsafe extern "C" fn grant(host: *mut c_void, kind_at: usize, kind_len: usize, n
         // A kind that fills itself reaches nothing outside the process: the launcher fills it
         // with no grant, and so does the host (D104: `fn main(cx: &Cx, out: Out)` runs with no
         // `--grant`).
-        let given = crate::grant::Kind::fills_itself_named(kind)
+        let given = blaze_grant::grant::Kind::fills_itself_named(kind)
             || hosting.grants.iter().any(|(granted_kind, granted)| granted_kind.as_bytes() == kind && granted.as_bytes() == name);
         if given { Answer::ok(0) } else { Answer::refused(code::REFUSED) }
     })

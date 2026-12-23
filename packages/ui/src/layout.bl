@@ -59,6 +59,7 @@ pub struct LayoutEngine<A: Allocator + Copy> {
 const _: () = assert!(core::mem::size_of::<LayoutEngine<Alloc<'static>>>() == 72);
 
 impl<A: Allocator + Copy> Drop for LayoutEngine<A> {
+    #[blaze::consumes]
     fn drop(&mut self) {
         let storage = Erased::new(self.alloc);
         with alloc = storage.handle() {

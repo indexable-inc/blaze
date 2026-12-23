@@ -107,8 +107,8 @@ macro_rules! impl_vec_slice_traits {
             type Output = Idx::Output;
 
             #[inline]
-            #[blaze::pure(trusted = "core::slice::SliceIndex is sealed; slice indexing never blocks, suspends, or mutates ambient state")]
-            #[blaze::noalloc(trusted = "core::slice::SliceIndex is sealed; slice indexing never allocates")]
+            #[blaze::limit(block, io, suspend, positions, state, trusted = "core::slice::SliceIndex is sealed; slice indexing never blocks, suspends, or mutates ambient state")]
+            #[blaze::limit(alloc, trusted = "core::slice::SliceIndex is sealed; slice indexing never allocates")]
             fn index(&self, index: Idx) -> &Self::Output {
                 Index::index(self.as_slice(), index)
             }
@@ -116,34 +116,10 @@ macro_rules! impl_vec_slice_traits {
 
         impl<T, I: $bound, Idx: SliceIndex<[T]>> IndexMut<Idx> for $vec {
             #[inline]
-            #[blaze::pure(trusted = "core::slice::SliceIndex is sealed; slice indexing never blocks, suspends, or mutates ambient state")]
-            #[blaze::noalloc(trusted = "core::slice::SliceIndex is sealed; slice indexing never allocates")]
+            #[blaze::limit(block, io, suspend, positions, state, trusted = "core::slice::SliceIndex is sealed; slice indexing never blocks, suspends, or mutates ambient state")]
+            #[blaze::limit(alloc, trusted = "core::slice::SliceIndex is sealed; slice indexing never allocates")]
             fn index_mut(&mut self, index: Idx) -> &mut Self::Output {
                 IndexMut::index_mut(self.as_mut_slice(), index)
-            }
-        }
-    };
-}
-
-macro_rules! impl_vec_ref_iter {
-    ($bound:ident, $vec:ty) => {
-        impl<'a, T, I: $bound> IntoIterator for &'a $vec {
-            type Item = &'a T;
-            type IntoIter = slice::Iter<'a, T>;
-
-            #[inline]
-            fn into_iter(self) -> Self::IntoIter {
-                self.as_slice().iter()
-            }
-        }
-
-        impl<'a, T, I: $bound> IntoIterator for &'a mut $vec {
-            type Item = &'a mut T;
-            type IntoIter = slice::IterMut<'a, T>;
-
-            #[inline]
-            fn into_iter(self) -> Self::IntoIter {
-                self.as_mut_slice().iter_mut()
             }
         }
     };
@@ -171,16 +147,6 @@ macro_rules! vec_in {
 macro_rules! format_in {
     ($alloc:expr, $($arg:tt)*) => {
         $crate::text::format($alloc, ::core::format_args!($($arg)*))
-    };
-}
-
-/// `format!` appended to the caller's buffer, in place of a new string: `format_into!(&mut
-/// buf, "{name}-{n}")` writes into `buf` (a [`String<A>`](crate::String) or any `fmt::Write`),
-/// so a loop that formats reuses one buffer and allocates only when it grows.
-#[macro_export]
-macro_rules! format_into {
-    ($out:expr, $($arg:tt)*) => {
-        $crate::text::format_into($out, ::core::format_args!($($arg)*))
     };
 }
 
@@ -381,56 +347,6 @@ mod enum_from_tests {
         assert_eq!(t, Generic::Text("hi"));
         assert_eq!(o, Generic::Owned(Wrap(42)));
     }
-}
-
-// For strings whose private byte vector is always valid UTF-8. Only the owner
-// decides how to grow, shrink or release the allocation.
-macro_rules! utf8_buffer_methods {
-    () => {
-        /// Views the string contents as `&str`.
-        #[inline(always)]
-        pub fn as_str(&self) -> &str {
-            // SAFETY: `self.bytes` maintains the valid-UTF-8 invariant across all mutations.
-            unsafe { str::from_utf8_unchecked(self.bytes.as_slice()) }
-        }
-
-        /// Views the string contents as `&mut str`.
-        #[inline(always)]
-        pub fn as_mut_str(&mut self) -> &mut str {
-            // SAFETY: `self.bytes` is valid UTF-8, and `&mut str` preserves UTF-8 validity.
-            unsafe { str::from_utf8_unchecked_mut(self.bytes.as_mut_slice()) }
-        }
-
-        /// Views the underlying UTF-8 bytes as `&[u8]`.
-        #[inline(always)]
-        pub fn as_bytes(&self) -> &[u8] {
-            self.bytes.as_slice()
-        }
-
-        /// Length of the string in bytes.
-        #[inline(always)]
-        pub fn len(&self) -> usize {
-            self.bytes.len()
-        }
-
-        /// Returns `true` if the string has a byte length of `0`.
-        #[inline(always)]
-        pub fn is_empty(&self) -> bool {
-            self.bytes.is_empty()
-        }
-
-        /// Allocated capacity in bytes.
-        #[inline(always)]
-        pub fn capacity(&self) -> usize {
-            self.bytes.capacity()
-        }
-
-        /// Clears the string to length `0` while keeping its allocated buffer.
-        #[inline]
-        pub fn clear(&mut self) {
-            self.bytes.clear();
-        }
-    };
 }
 
 // A borrowed str and its owner must agree on equality, order and hashing.

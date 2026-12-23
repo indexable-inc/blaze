@@ -9,7 +9,7 @@
 //! to [`cap::BrandedVecIdx`] and [`cap::BrandedBox`] for growth and teardown.
 //!
 //! The lower-level [`Vec`], [`String`] and [`Box`] store an explicit allocator and
-//! require it at construction. Keep these out of new `#![blaze::sans_io]` ADTs.
+//! require it at construction. Keep these out of new `#![blaze::limit(io)]` ADTs.
 //!
 //! | type | what |
 //! |---|---|
@@ -26,14 +26,14 @@
 //! | [`cap::FlatMap`], [`cap::FlatSet`] | sorted arrays for O(log n) lookup after construction, with no stored allocator |
 //! | [`Heap4`] | a 4-ary min-heap in one vector, the priority queue; its plant on the [`planted`] seam |
 //! | [`CloneIn`], [`Share`], [`DefaultIn`], [`FromIn`], [`IntoIn`], [`FromStrIn`], [`ToOwnedIn`] | std's `Clone`, `Default`, `From`, `Into`, `FromStr`, and `ToOwned` with the allocator named; `Share` the copy that is another handle ([`make`]) |
-//! | [`Soa`], [`soa!`] | a struct-of-arrays vector: one packed column per field in one allocation; the macro names its rows and columns |
+//! | [`Soa`] | one contiguous column per tuple field in a single allocation. [`soa!`] names rows and columns in older editions only |
 //! | [`cap::BitCol`], [`cap::SmallTagCol`] | packed booleans and small integer tags |
-//! | [`cap::Soa`] | tuple columns in one alignment-sorted slab with a 16-byte header on 64-bit targets. For struct rows, `blaze_soa_reflect::Soa` packs each boolean into one bit |
+//! | [`cap::Soa`] | tuple columns in one alignment-sorted slab with a 16-byte header on 64-bit targets. |
 //! | [`with_soa_branded`], [`BrandedIdx`] | check column lengths once on scope entry and reuse a four-byte index across columns |
 //! | [`cap::Lists`], [`cap::Buckets`] | ragged rows in two arrays and bucketed partition buffers, freed through [`DropWith`] |
 //! | [`PathsView`] | read sealed path columns in place. Directory rows store a parent and name, file rows a directory and name |
 //! | [`ArchetypeHandle`] | packed variant tag and row index |
-//! | [`String`], [`format_in!`], [`format_into!`] | UTF-8 text over [`Vec<u8, A>`](Vec); `blaze_mem` re-exports it, keeping only `OsString` and `PathBuf` |
+//! | [`String`], [`format_in!`], [`format_into`] | UTF-8 text over [`Vec<u8, A>`](Vec); `blaze_mem` re-exports it, keeping only `OsString` and `PathBuf` |
 //! | [`FixedVec`] | up to `N` values inline, no allocator; a push past `N` is refused with [`Full`], the value handed back |
 //! | [`FixedString`] | up to `N` bytes inline. A write past the bound is refused and records [`Overflow`] |
 //! | [`Packed`], [`Pack`] | values of different sizes end to end in one byte buffer, each its own size; iterated, not indexed, with an optional checkpoint every `K` values for seeking |
@@ -100,16 +100,10 @@
 //! `Rc` and `rc::Weak` are neither.
 
 #![no_std]
-#![feature(allocator_ext, coerce_unsized, unsize, dropck_eyepatch, pin_coerce_unsized_trait, fmt_internals)]
-#![feature(fn_traits, unboxed_closures, tuple_trait)]
 // The fast paths of `spec`: one block copy or one byte search where a generic method would go
 // element by element.
-#![feature(min_specialization, trusted_len, trivial_clone)]
 // blaze's lints (`blaze::trust`) name their tool; inert under rustc.
-#![feature(register_tool, custom_inner_attributes)]
 // Rule 83's defaulted tunables in an options struct.
-#![feature(default_field_values)]
-#![register_tool(blaze)]
 // The ambient lint reads crate attributes. Outside tests, no_std keeps std scoped to mod host.
 #![expect(blaze::std_use, reason = "bridges std::alloc::Global, OsStr, and Path in mod host")]
 #![blaze::trust(
@@ -255,7 +249,7 @@ pub use rc::Rc;
 pub use soa::{Soa, SoaSlab};
 pub use spin::{OnceCell, OnceCellError, OnceCellOpts, SpinGuard, SpinMutex, SpinMutexOpts, Stuck, Yield};
 pub use sorted_slice::SortedSlice;
-pub use text::{FromUtf8Error, String};
+pub use text::{FromUtf8Error, String, format_into};
 pub use thin_arc::{ThinArc, ThinArcSlice, ThinStr};
 pub use vec::{CollectIn, Refused, Vec};
 pub use xxhash::{Xxh64, xxh64, xxhash64_slice, xxhash64_stripes};

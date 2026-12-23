@@ -25,6 +25,7 @@
 use core::fmt;
 
 use blaze_own::FixedString;
+use blaze_grant::grant::Grant;
 
 use blaze_runtime::{cx::Cx, io::Io};
 
@@ -116,7 +117,7 @@ impl fmt::Debug for Error {
 
 /// The grant `name` of type `T`, asked of the host: `None` when it refuses, and the program's
 /// start then ends as [`Status::REFUSED`].
-pub fn grant<T: crate::grant::Grant>(io: &Io, name: &'static str) -> Option<T> {
+pub fn grant<T: Grant>(io: &Io, name: &'static str) -> Option<T> {
     // A match, not `.ok()?`: on the hosted hello's path, every helper is one more function
     // the new compiler must build (ladder README, "What the hosted hello executes").
     match io.guest_grant(T::KIND.name(), name) {
@@ -142,39 +143,39 @@ pub use blaze_core::Os;
 /// entry, it takes the process's heap ([`process_heap`], D120). The launcher's spec and
 /// problems are made in it, and a `heap: Heap` parameter is handed it.
 pub fn launch_in<R: Outcome>(
-    manifest: &'static crate::grant::Manifest,
+    manifest: &'static blaze_grant::grant::Manifest,
     delivered: Option<&[u8]>,
     io: Io,
     said: &mut dyn fmt::Write,
-    body: impl FnOnce(&mut crate::grant::Given<'_>) -> Result<R, crate::grant::Refused>,
+    body: impl FnOnce(&mut blaze_grant::grant::Given<'_>) -> Result<R, blaze_grant::grant::Refused>,
 ) -> Status {
     let heap = process_heap(blaze_own::Heap::process());
-    let alloc: crate::grant::LaunchAlloc = heap.shared();
+    let alloc: blaze_grant::grant::LaunchAlloc = heap.shared();
     let defaults = || {
         let (args, env) = (blaze_own::Vec::new_in(alloc), blaze_own::Vec::new_in(alloc));
-        crate::spec::RunSpec::defaults(args, env, blaze_own::String::from_str_in("/", alloc), alloc)
+        blaze_grant::spec::RunSpec::defaults(args, env, blaze_own::String::from_str_in("/", alloc), alloc)
     };
-    match crate::grant::prepare(manifest, delivered, defaults, &[], alloc) {
-        crate::grant::Prepared::Manifest(text) => match io.write_out(blaze_output::out::Stream::Out, &[text.as_bytes(), b"\n"]) {
+    match blaze_grant::grant::prepare(manifest, delivered, defaults, &[], alloc) {
+        blaze_grant::grant::Prepared::Manifest(text) => match io.write_out(blaze_output::out::Stream::Out, &[text.as_bytes(), b"\n"]) {
             Ok(()) => Status::OK,
             Err(why) => {
                 let _ = write!(said, "{why}");
                 Status::FAILED
             }
         },
-        crate::grant::Prepared::Refuse(text) => {
+        blaze_grant::grant::Prepared::Refuse(text) => {
             let _ = write!(said, "{}", text.as_str());
             Status::REFUSED
         }
-        crate::grant::Prepared::Run { spec, started, fake, taken: _ } => {
-            run_in(io, said, crate::grant::main_of(manifest, &spec, started, fake.as_ref(), heap, body))
+        blaze_grant::grant::Prepared::Run { spec, started, fake, taken: _ } => {
+            run_in(io, said, blaze_grant::grant::main_of(manifest, &spec, started, fake.as_ref(), heap, body))
         }
     }
 }
 
 /// `#[blaze_entry::main]`: a `main` that says what it takes in its signature, one spelling for rustc
 /// and for blaze. After `cx: &Cx`,
-/// each parameter is a grant: its type the kind ([`crate::grant::Grant`]) and its name the
+/// each parameter is a grant: its type the kind ([`blaze_grant::grant::Grant`]) and its name the
 /// grant's name:
 ///
 /// ```ignore
@@ -187,12 +188,12 @@ pub fn launch_in<R: Outcome>(
 /// as one whose manifest is empty.
 ///
 /// It keeps the function as written, puts the program's manifest in the binary as a `static`
-/// ([`crate::grant::Manifest`]), and makes the process's `main` the launcher
+/// ([`blaze_grant::grant::Manifest`]), and makes the process's `main` the launcher
 /// ([`crate::launch::launch_with`]): every parameter made from the run spec before `main` runs, or every
 /// problem printed with its fix and [`Status::REFUSED`]. A type that is not a `Grant` is a
 /// compile error at its parameter; an `Out` not named `out` or `err` is one too. What `main`
 /// returns is an [`Outcome`]. It is a `macro_rules!` attribute (`macro_attr`), as
-/// `#[blaze_entry::test]` is, so it needs no proc macro.
+/// `#[blaze_sim_test::test]` is, so it needs no proc macro.
 ///
 /// Legacy transition for existing entry attributes and compiler expansion.
 /// New programs should use native `fn main() using ...`.
@@ -212,7 +213,7 @@ macro_rules! main {
                 main()
             }
             /// The program's manifest: it takes nothing.
-            static MANIFEST: $crate::grant::Manifest = $crate::grant::Manifest::new(&[]);
+            static MANIFEST: $crate::expansion::blaze_grant::grant::Manifest = $crate::expansion::blaze_grant::grant::Manifest::new(&[]);
             /// The start of the program hosted by `blaze run`.
             #[unsafe(no_mangle)]
             pub extern "C" fn blaze_hosted_start(table: *const $crate::wire::HostTable) -> i32 {
@@ -237,11 +238,11 @@ macro_rules! main {
         $vis fn main() -> $crate::entry::Exit {
             fn main($cx: $cxty $(, $name: $ty)*) $(-> $returns)? $body
             /// The program's manifest: what it takes, as data in the binary.
-            const PARAMS: &[$crate::grant::Param] = &[
-                $( $crate::grant::Param::of::<$ty>(::core::stringify!($name)) ),*
+            const PARAMS: &[$crate::expansion::blaze_grant::grant::Param] = &[
+                $( $crate::expansion::blaze_grant::grant::Param::of::<$ty>(::core::stringify!($name)) ),*
             ];
-            const DEFAULTS: &[$crate::grant::Spelling] = &$crate::main!(@grant_spellings $($default)*);
-            static MANIFEST: $crate::grant::Manifest = $crate::grant::Manifest::new(PARAMS)
+            const DEFAULTS: &[$crate::expansion::blaze_grant::grant::Spelling] = &$crate::main!(@grant_spellings $($default)*);
+            static MANIFEST: $crate::expansion::blaze_grant::grant::Manifest = $crate::expansion::blaze_grant::grant::Manifest::new(PARAMS)
                 // The attribute's defaults (grant/defaults.bl), checked here as the crate compiles.
                 .with_defaults(DEFAULTS);
             /// The start of the program hosted by `blaze run`:
@@ -267,50 +268,45 @@ macro_rules! main {
 
     // Check grants once in parameter order, then hand the checked values to main.
     (@launch_body $main:ident; $($name:tt : $ty:ty),*) => {
-        |given: &mut $crate::grant::Given<'_>| {
+        |given: &mut $crate::expansion::blaze_grant::grant::Given<'_>| {
             let checking = given.checking();
             $( let checking = checking.check::<$ty>(::core::stringify!($name)); )*
             let filled = checking.filled()?;
             let cx = filled.cx();
-            let $crate::main!(@made $($name),*) = filled.hand_out();
+            let $crate::expansion::blaze_grant::made!($($name),*) = filled.hand_out();
             ::core::result::Result::Ok($main(cx $(, $name)*))
         }
     };
 
-    // Match the left-nested tuple from Filled::hand_out in parameter order.
-    (@made @ $held:tt ;) => { $held };
-    (@made @ $held:tt ; $name:tt $(, $rest:tt)*) => { $crate::main!(@made @ ($held, $name) ; $($rest),*) };
-    (@made $($name:tt),* $(,)?) => { $crate::main!(@made @ () ; $($name),*) };
-
     // Parse attribute defaults into a Spelling array or diagnose the invalid suffix.
     (@grant_spellings @ [$($done:expr),*] ;) => { [$($done),*] };
     (@grant_spellings @ [$($done:expr),*] ; env($first:ident $(, $var:ident)* $(,)?) $(, $($rest:tt)*)?) => {
-        $crate::main!(@grant_spellings @ [$($done,)* $crate::grant::Spelling::new(
-            "env", $crate::grant::Shape::Env, ::core::concat!(::core::stringify!($first) $(, ",", ::core::stringify!($var))*)
+        $crate::main!(@grant_spellings @ [$($done,)* $crate::expansion::blaze_grant::grant::Spelling::new(
+            "env", $crate::expansion::blaze_grant::grant::Shape::Env, ::core::concat!(::core::stringify!($first) $(, ",", ::core::stringify!($var))*)
         )] ; $($($rest)*)?)
     };
     (@grant_spellings @ [$($done:expr),*] ; $g:ident = env($first:ident $(, $var:ident)* $(,)?) $(, $($rest:tt)*)?) => {
-        $crate::main!(@grant_spellings @ [$($done,)* $crate::grant::Spelling::new(
-            ::core::stringify!($g), $crate::grant::Shape::Env, ::core::concat!(::core::stringify!($first) $(, ",", ::core::stringify!($var))*)
+        $crate::main!(@grant_spellings @ [$($done,)* $crate::expansion::blaze_grant::grant::Spelling::new(
+            ::core::stringify!($g), $crate::expansion::blaze_grant::grant::Shape::Env, ::core::concat!(::core::stringify!($first) $(, ",", ::core::stringify!($var))*)
         )] ; $($($rest)*)?)
     };
     (@grant_spellings @ [$($done:expr),*] ; $g:ident = dir($path:literal) $(, $($rest:tt)*)?) => {
-        $crate::main!(@grant_spellings @ [$($done,)* $crate::grant::Spelling::new(::core::stringify!($g), $crate::grant::Shape::Dir, $path)] ; $($($rest)*)?)
+        $crate::main!(@grant_spellings @ [$($done,)* $crate::expansion::blaze_grant::grant::Spelling::new(::core::stringify!($g), $crate::expansion::blaze_grant::grant::Shape::Dir, $path)] ; $($($rest)*)?)
     };
     (@grant_spellings @ [$($done:expr),*] ; $g:ident = connect($at:literal) $(, $($rest:tt)*)?) => {
-        $crate::main!(@grant_spellings @ [$($done,)* $crate::grant::Spelling::new(::core::stringify!($g), $crate::grant::Shape::Net, $at)] ; $($($rest)*)?)
+        $crate::main!(@grant_spellings @ [$($done,)* $crate::expansion::blaze_grant::grant::Spelling::new(::core::stringify!($g), $crate::expansion::blaze_grant::grant::Shape::Net, $at)] ; $($($rest)*)?)
     };
     (@grant_spellings @ [$($done:expr),*] ; $g:ident = listen($at:literal) $(, $($rest:tt)*)?) => {
-        $crate::main!(@grant_spellings @ [$($done,)* $crate::grant::Spelling::new(
-            ::core::stringify!($g), $crate::grant::Shape::Net, ::core::concat!("listen:", $at)
+        $crate::main!(@grant_spellings @ [$($done,)* $crate::expansion::blaze_grant::grant::Spelling::new(
+            ::core::stringify!($g), $crate::expansion::blaze_grant::grant::Shape::Net, ::core::concat!("listen:", $at)
         )] ; $($($rest)*)?)
     };
     (@grant_spellings @ [$($done:expr),*] ; $g:ident = whole $(, $($rest:tt)*)?) => {
-        $crate::main!(@grant_spellings @ [$($done,)* $crate::grant::Spelling::new(::core::stringify!($g), $crate::grant::Shape::Whole, "whole")] ; $($($rest)*)?)
+        $crate::main!(@grant_spellings @ [$($done,)* $crate::expansion::blaze_grant::grant::Spelling::new(::core::stringify!($g), $crate::expansion::blaze_grant::grant::Shape::Whole, "whole")] ; $($($rest)*)?)
     };
     (@grant_spellings @ [$($done:expr),*] ; $g:ident = device($device:literal) $(, $($rest:tt)*)?) => {
-        $crate::main!(@grant_spellings @ [$($done,)* $crate::grant::Spelling::new(
-            ::core::stringify!($g), $crate::grant::Shape::Whole, ::core::concat!("device:", $device)
+        $crate::main!(@grant_spellings @ [$($done,)* $crate::expansion::blaze_grant::grant::Spelling::new(
+            ::core::stringify!($g), $crate::expansion::blaze_grant::grant::Shape::Whole, ::core::concat!("device:", $device)
         )] ; $($($rest)*)?)
     };
     (@grant_spellings @ [$($done:expr),*] ; $($other:tt)*) => {

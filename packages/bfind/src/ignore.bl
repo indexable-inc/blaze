@@ -5,7 +5,7 @@
 //! `Exact` -> `Suffix` (`*.o`, `*.log`) -> `Prefix` (`build-*`) -> `Contains` (`*cache*`) ->
 //! `Glob` (iterative, allocation-free `blaze_glob::PathPattern`).
 //!
-//! Pure `#![no_std]`, `#![blaze::sans_io]`, zero `unsafe`, explicit allocators.
+//! Pure `#![no_std]`, `#![blaze::limit(io)]`, zero `unsafe`, explicit allocators.
 
 use blaze_glob::PathPattern;
 use bfind_expr::GuardedVec;

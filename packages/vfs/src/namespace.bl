@@ -1,7 +1,7 @@
 //! Per-actor Plan-9 namespaces (`MountTable`), live virtual filesystems (`SyntheticFs`), and
 //! transactional speculative sandboxes (`WorldFork`) over [`crate::FileSystem`].
 //!
-//! Pure `#![no_std]`, `#![forbid(unsafe_code)]`, `#![blaze::sans_io]`:
+//! Pure `#![no_std]`, `#![forbid(unsafe_code)]`, `#![blaze::limit(io)]`:
 //! - [`SyntheticFs`]: live virtual read-only [`ReadOnlyFileSystem`] backed by static byte buffers
 //!   or dynamic generator closures (e.g. exposing `/proc/stats`, `/db/tables.tab`, or actor
 //!   metrics as ordinary files readable by any [`ReadOnlyFileSystem`] consumer or [`MountTable`]).
@@ -15,7 +15,7 @@
 //!   [`WorldFork::commit`], or rolls back in O(1) via [`WorldFork::abort`] returning the exact
 //!   [`WorldDiff`] audit trail.
 
-#![blaze::sans_io]
+#![blaze::limit(io)]
 #![forbid(unsafe_code)]
 
 use alloc::boxed::Box;

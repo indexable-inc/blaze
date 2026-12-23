@@ -5,7 +5,7 @@
 //! reads back as that path; nothing is replaced or dropped. Paths are unix-only here: Windows is
 //! out of scope, and its paths have no byte form to fall back on.
 
-#![blaze::sans_io]
+#![blaze::limit(io)]
 #![expect(blaze::std_use, reason = "impls for std's `String`, `Vec` and `PathBuf`")]
 
 extern crate std;

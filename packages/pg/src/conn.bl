@@ -31,7 +31,7 @@
 //! The buffer drops what no event needs when what it drops is at least what it keeps, so each
 //! byte moves at most a bounded number of times.
 
-#![blaze::sans_io]
+#![blaze::limit(io)]
 
 use alloc::boxed::Box;
 use alloc::collections::{BTreeMap, VecDeque};
@@ -151,10 +151,7 @@ pub enum ParamType {
 
 impl ParamType {
     /// The type's OID, as `Parse` names it and `ParameterDescription` describes it.
-    #[blaze::pure]
-    #[blaze::nopanic]
-    #[blaze::noalloc]
-    #[blaze::nonblocking]
+    #[blaze::limit(panic, alloc, block, suspend, positions, state)]
     pub fn oid(self) -> u32 {
         match self {
             ParamType::Scalar(
@@ -234,34 +231,23 @@ pub struct Columns<'a> {
 }
 
 impl<'a> Columns<'a> {
-    #[blaze::pure]
-    #[blaze::nopanic]
-    #[blaze::noalloc]
-    #[blaze::nonblocking]
+    #[blaze::limit(panic, alloc, block, suspend, positions, state)]
     pub fn len(&self) -> usize {
         self.storages.len()
     }
 
-    #[blaze::pure]
-    #[blaze::nopanic]
-    #[blaze::noalloc]
-    #[blaze::nonblocking]
+    #[blaze::limit(panic, alloc, block, suspend, positions, state)]
     pub fn is_empty(&self) -> bool {
         self.storages.is_empty()
     }
 
     /// The values in column order.
-    #[blaze::pure]
-    #[blaze::nopanic]
-    #[blaze::noalloc]
-    #[blaze::nonblocking]
+    #[blaze::limit(panic, alloc, block, suspend, positions, state)]
     pub fn iter(&self) -> Values<'a> {
         Values { rest: self.body, storages: self.storages.iter() }
     }
 
-    #[blaze::pure]
-    #[blaze::noalloc]
-    #[blaze::nonblocking]
+    #[blaze::limit(alloc, block, suspend, positions, state)]
     pub fn get(&self, index: usize) -> Option<Result<ValueRef<'a>, ValueError>> {
         let storage = *self.storages.get(index)?;
         let Some(&at) = self.offsets.get(index) else {
@@ -296,9 +282,7 @@ pub struct Values<'a> {
 impl<'a> Iterator for Values<'a> {
     type Item = Result<ValueRef<'a>, ValueError>;
 
-    #[blaze::pure]
-    #[blaze::noalloc]
-    #[blaze::nonblocking]
+    #[blaze::limit(alloc, block, suspend, positions, state)]
     fn next(&mut self) -> Option<Result<ValueRef<'a>, ValueError>> {
         let storage = *self.storages.next()?;
         let value = codec::split_value(&mut self.rest, VALUE)
@@ -313,9 +297,7 @@ impl<'a> Iterator for Values<'a> {
     }
 
     /// One item per column left: an error, which ends the row, empties what is left.
-    #[blaze::pure]
-    #[blaze::noalloc]
-    #[blaze::nonblocking]
+    #[blaze::limit(alloc, block, suspend, positions, state)]
     fn size_hint(&self) -> (usize, Option<usize>) {
         (self.storages.len(), Some(self.storages.len()))
     }
@@ -491,10 +473,7 @@ enum Fail {
 }
 
 impl From<What> for Fail {
-    #[blaze::pure]
-    #[blaze::nopanic]
-    #[blaze::noalloc]
-    #[blaze::nonblocking]
+    #[blaze::limit(panic, alloc, block, suspend, positions, state)]
     fn from(what: What) -> Fail {
         Fail::Protocol(what)
     }
@@ -663,9 +642,7 @@ fn put_server_name<A: Allocator>(out: &mut Vec<u8, A>, statement: StatementId) {
 impl<A: AllocatorClone + Copy> Connection<A> {
     /// A connection that has written its startup message. `nonce` is the caller's randomness,
     /// SCRAM's client nonce: 18 bytes from the system's random source, new for each connection.
-    #[blaze::pure]
-    #[blaze::noalloc]
-    #[blaze::nonblocking]
+    #[blaze::limit(alloc, block, io, suspend, positions, state)]
     pub fn new(config: Config<'_>, nonce: [u8; NONCE_BYTES], alloc: A) -> Connection<A> {
         let mut password = Vec::new_in(alloc);
         if config.password.len() <= scram::PASSWORD_MOST {
@@ -749,9 +726,7 @@ impl<A: AllocatorClone + Copy> Connection<A> {
 
     /// The time, in nanoseconds since the driver started, from a monotonic clock. A time before
     /// the last is a driver's bug; the later stays.
-    #[blaze::pure]
-    #[blaze::noalloc]
-    #[blaze::nonblocking]
+    #[blaze::limit(alloc, block, suspend, positions, state)]
     pub fn advance_clock(&mut self, now: u64) {
         self.now = self.now.max(now);
         let now = self.now;
@@ -820,9 +795,7 @@ impl<A: AllocatorClone + Copy> Connection<A> {
     }
 
     /// The peer closed the connection, or the socket broke.
-    #[blaze::pure]
-    #[blaze::noalloc]
-    #[blaze::nonblocking]
+    #[blaze::limit(alloc, block, suspend, positions, state)]
     pub fn closed(&mut self) {
         if matches!(self.phase, Phase::Closed) {
             return;
@@ -833,10 +806,7 @@ impl<A: AllocatorClone + Copy> Connection<A> {
     }
 
     /// The bytes to write next, if any; say how many were written with [`Connection::sent`].
-    #[blaze::pure]
-    #[blaze::nopanic]
-    #[blaze::noalloc]
-    #[blaze::nonblocking]
+    #[blaze::limit(panic, alloc, block, suspend, positions, state)]
     pub fn next_send(&mut self) -> Option<&[u8]> {
         if matches!(self.phase, Phase::Closed) {
             return None;
@@ -848,9 +818,7 @@ impl<A: AllocatorClone + Copy> Connection<A> {
     }
 
     /// `len` bytes of [`Connection::next_send`]'s were written.
-    #[blaze::pure]
-    #[blaze::noalloc]
-    #[blaze::nonblocking]
+    #[blaze::limit(alloc, block, suspend, positions, state)]
     pub fn sent(&mut self, len: usize) {
         if matches!(self.phase, Phase::Closed) {
             return;
@@ -874,8 +842,7 @@ impl<A: AllocatorClone + Copy> Connection<A> {
 
     /// The earliest deadline: startup's until [`Event::Ready`], then the earliest of the
     /// prepares and queries still awaiting ReadyForQuery. `None` when nothing waits on the clock.
-    #[blaze::noalloc]
-    #[blaze::nonblocking]
+    #[blaze::limit(alloc, block)]
     pub fn next_deadline(&self) -> Option<u64> {
         match self.phase {
             Phase::Closed => None,
@@ -888,17 +855,13 @@ impl<A: AllocatorClone + Copy> Connection<A> {
     }
 
     /// The process and secret to cancel with, once the server sent them.
-    #[blaze::nopanic]
-    #[blaze::noalloc]
-    #[blaze::nonblocking]
+    #[blaze::limit(panic, alloc, block)]
     pub fn backend_key(&self) -> Option<BackendKey> {
         self.key
     }
 
     /// The next event. What it borrows lives until the next call into the connection.
-    #[blaze::pure]
-    #[blaze::noalloc]
-    #[blaze::nonblocking]
+    #[blaze::limit(alloc, block, suspend, positions, state)]
     pub fn next_event(&mut self) -> Option<Event<'_>> {
         self.settle();
         let pending = self.events.pop_front()?;
@@ -960,9 +923,7 @@ impl<A: AllocatorClone + Copy> Connection<A> {
     /// [`Event::PrepareFailed`]. Refused, with nothing sent, before [`Event::Ready`], after
     /// [`Event::Close`], when the connection holds `statement` already, or when it cannot be
     /// written.
-    #[blaze::pure]
-    #[blaze::noalloc]
-    #[blaze::nonblocking]
+    #[blaze::limit(alloc, block, suspend, positions, state)]
     pub fn prepare(
         &mut self,
         statement: StatementId,
@@ -1069,9 +1030,7 @@ impl<A: AllocatorClone + Copy> Connection<A> {
     /// nothing sent, before [`Event::Ready`], after [`Event::Close`], for a statement not
     /// prepared (or preparing, or failed, or closing), or when the values are not the
     /// statement's.
-    #[blaze::pure]
-    #[blaze::noalloc]
-    #[blaze::nonblocking]
+    #[blaze::limit(alloc, block, suspend, positions, state)]
     pub fn query(
         &mut self,
         id: QueryId,
@@ -1122,9 +1081,7 @@ impl<A: AllocatorClone + Copy> Connection<A> {
     /// Closes `statement` on the server (`Close`, `Sync`). Queries sent before still run; one
     /// sent after is refused, and the id may be prepared again at once. Nobody awaits a close,
     /// so it has no deadline and no event; an `ErrorResponse` to it closes the connection.
-    #[blaze::pure]
-    #[blaze::noalloc]
-    #[blaze::nonblocking]
+    #[blaze::limit(alloc, block, suspend, positions, state)]
     pub fn close_statement(&mut self, statement: StatementId) -> Result<(), Refused> {
         self.settle();
         self.can_send()?;

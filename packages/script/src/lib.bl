@@ -1,8 +1,7 @@
 //! Shared repository script support.
 //!
 //! - [`input`]: typed JSON input.
-//! - [`json`]: JSON read and written by blaze-json over blaze-data's value, and the [`json!`]
-//!   macro.
+//! - [`json`]: JSON read and written by blaze-json over blaze-data's value.
 //! - [`pyjson`]: JSON written as Python's `json.dumps` writes it, so a generated file comes out
 //!   byte for byte as the Python script wrote it.
 //! - [`run`], [`git`], [`run_shown`], [`run_within`]: a program run, its output captured or
@@ -30,8 +29,6 @@
 //! (`blaze_data`) and these become the runtime's (`blaze::std_use` moves the callers).
 
 // `#[expect(blaze::..)]` names a blaze lint; inert under rustc.
-#![feature(allocator_api, register_tool)]
-#![register_tool(blaze)]
 
 pub mod child;
 pub mod engine;

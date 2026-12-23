@@ -96,6 +96,7 @@ impl<A: Allocator> FastpathModuleResult<A> {
 }
 
 impl<A: Allocator> Drop for FastpathModuleResult<A> {
+    #[blaze::consumes]
     fn drop(&mut self) {
         with alloc = self.arena.handle() { self.splits.clear_and_free() }
     }

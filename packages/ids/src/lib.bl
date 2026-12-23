@@ -10,8 +10,6 @@
 //! - A [`Fingerprint`] is the 128 bits of a result kept for early cutoff.
 
 // `min_specialization`: implementing `blaze_hash::PlainKey`, a specialization trait, needs it.
-#![feature(allocator_api, allocator_ext, min_specialization, portable_simd, register_tool)]
-#![register_tool(blaze)]
 #![deny(unsafe_code)]
 
 use core::{alloc::Allocator, fmt, hash, marker::PhantomData, num::NonZeroUsize};
@@ -228,7 +226,7 @@ fn home(name: &str) -> usize {
 }
 
 /// [`b3::context_key`]`(domain)`, memoized while there is space in its probe window.
-#[blaze::pure(
+#[blaze::limit(block, io, suspend, positions, state,
     trusted = "DOMAIN_KEYS memoizes b3::context_key of the domain's text: a slot once set never changes, and a lookup compares the text, so the key is the text's whatever the table holds"
 )]
 fn context_key(domain: &'static str) -> ContextKey {

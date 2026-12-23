@@ -7,7 +7,7 @@
 //! Digits are 8 bits. A key moves whole (`E: Copy`); its image is computed from it again in
 //! each pass, which for every key here is a few register instructions.
 
-#![blaze::sans_io]
+#![blaze::limit(io)]
 
 use core::ops::{BitAnd, BitOr, BitXor};
 use core::ptr;

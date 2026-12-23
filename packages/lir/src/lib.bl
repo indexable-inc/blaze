@@ -47,9 +47,7 @@
 
 #![cfg_attr(not(test), no_std)]
 #![forbid(unsafe_code)]
-#![feature(allocator_api, register_tool, custom_inner_attributes)]
-#![register_tool(blaze)]
-#![blaze::sans_io]
+#![blaze::limit(io)]
 #![deny(blaze::sans_io_core)]
 
 extern crate alloc;
@@ -156,6 +154,7 @@ impl<T> GuardedVec<'_, T> {
     }
 
     #[blaze::consumes]
+    #[blaze::nopanic]
     fn into_inner(mut self) -> cap::Vec<T> {
         replace_linear(&mut self.0, cap::Vec::new())
     }
@@ -169,6 +168,7 @@ impl<T> GuardedVec<'_, T> {
 }
 
 impl<T> Drop for GuardedVec<'_, T> {
+    #[blaze::consumes]
     fn drop(&mut self) {
         with alloc = self.1 { self.0.clear_and_free() }
     }

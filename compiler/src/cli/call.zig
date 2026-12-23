@@ -128,12 +128,13 @@ const Param = struct {
             };
             if (try r.accepts(a, q, d, t)) {
                 p.kind = .grant;
-                if (k == .adt and k.adt.def.owner() == r.crate.options.id) {
+                if (k == .adt and (k.adt.def.owner() == r.crate.options.id or k.adt.def.owner() == r.grant.owner())) {
                     var path: W.Allocating = .init(a);
                     try types.show.writePaths(&path.writer, q.types, q, t);
                     const full = path.written();
                     const first = std.mem.find(u8, full, "::") orelse return error.InvalidCallRuntime;
-                    p.text = try std.mem.concat(a, u8, &.{ "runtime", full[first..] });
+                    const alias: S = if (k.adt.def.owner() == r.grant.owner()) "runtime::expansion::blaze_grant" else "runtime";
+                    p.text = try std.mem.concat(a, u8, &.{ alias, full[first..] });
                 }
                 return p;
             }
@@ -304,8 +305,8 @@ fn generate(w: *W, name: S, params: []const Param, grants: bool, count: usize, r
         try w.writeAll(";\n");
     }
     if (grants) {
-        try w.writeAll("static MANIFEST: runtime::grant::Manifest = runtime::grant::Manifest::new(&[");
-        for (params) |p| if (p.kind == .grant) try w.print("runtime::grant::Param::of::<{s}>(\"{s}\"),", .{ p.text, p.name });
+        try w.writeAll("static MANIFEST: runtime::expansion::blaze_grant::grant::Manifest = runtime::expansion::blaze_grant::grant::Manifest::new(&[");
+        for (params) |p| if (p.kind == .grant) try w.print("runtime::expansion::blaze_grant::grant::Param::of::<{s}>(\"{s}\"),", .{ p.text, p.name });
         try w.print("]);\nlet grants: Vec<_> = std::env::args().skip(1).take({d}).collect();\n", .{count});
         try w.writeAll("let exit = runtime::entry::launch_call(runtime::entry::Os::process(), &MANIFEST, &grants, |given| { let checking = given.checking();\n");
         for (params) |p| if (p.kind == .grant) try w.print("let checking = checking.check::<{s}>(\"{s}\");\n", .{ p.text, p.name });
@@ -354,7 +355,7 @@ fn prepare(a: A, io: Io, target: Target, count: usize, report: bool, rows: *Rows
     try source.writer.writeAll(features);
     const request: Request = .{ .io = io, .function = target.function, .uses = &uses.writer, .source = &source.writer, .grant_count = count, .report = report };
     if (try commands.inspect(a, io, dir, null, err, request) != 0) return null;
-    const files = try package(a, try std.mem.concat(a, u8, &.{ generated.project, "uses: (\n", uses.written(), "),\n" }), source.written());
+    const files = try package(a, uses.written(), source.written());
     rows.replay = .{ .expr = "", .earlier = 0, .generated = try cell.generatedFiles(a, &files) };
     var parts: [files.len * 2]S = undefined;
     for (files, 0..) |file, i| {
@@ -366,7 +367,8 @@ fn prepare(a: A, io: Io, target: Target, count: usize, report: bool, rows: *Rows
 
 const features = "#![feature(default_field_values, specialization)]\n#![allow(unused, incomplete_features)]\n";
 
-fn package(a: A, text: S, source: S) ![4 + sources.session.len]cell.File {
+fn package(a: A, uses: S, source: S) ![4 + sources.session.len]cell.File {
+    const text = try std.mem.concat(a, u8, &.{ generated.project, "uses: (\n", uses, "),\n" });
     var files: [4 + sources.session.len]cell.File = undefined;
     files[0] = .{ .path = "project.bl", .text = text };
     files[1] = .{ .path = generated.main_file, .text = source };
@@ -475,7 +477,12 @@ test "cell edition checks a call with embedded arguments, session and view" {
         } },
         .{ .name = "scale", .text = "u32", .mode = .change },
     }, false, 0, false);
-    const files = try package(a, generated.project ++ "uses: (target: \"path:HERE/numbers\"),\n", source.written());
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try tmp.dir.realPathFileAlloc(std.testing.io, ".", a);
+    var uses: W.Allocating = .init(a);
+    try dependency(a, &uses.writer, "target", try std.fs.path.join(a, &.{ root, "numbers" }));
+    const files = try package(a, uses.written(), source.written());
     const target = [_]cell.File{
         .{ .path = "numbers/src/lib.bl", .text =
         \\#![feature(default_field_values)]
@@ -483,7 +490,7 @@ test "cell edition checks a call with embedded arguments, session and view" {
         \\pub fn total(pair: Pair, mut scale: u32) -> u32 { (pair.x + pair.y) * scale }
         },
     };
-    try cell.checkTemplate(a, &(files ++ target));
+    try cell.checkTemplateIn(a, tmp.dir, &(files ++ target));
 }
 
 test "cell edition parses the grant and session reply branches of a call" {
@@ -496,6 +503,7 @@ test "cell edition parses the grant and session reply branches of a call" {
         .{ .name = "cx", .text = "&Context", .kind = .context },
         .{ .name = "source", .text = "Input", .kind = .grant },
     }, true, 1, true);
+    try std.testing.expect(std.mem.find(u8, source.written(), "runtime::expansion::blaze_grant::grant::Param::of::<Input>") != null);
     try generated.expectTemplate(a, generated.main_file, source.written());
 }
 

@@ -1,0 +1,23 @@
+//! Exercise the test attribute from a program outside the driver.
+
+use core::time::Duration;
+use blaze_runtime::Cx;
+use blaze_clock::{Clock, SleepError};
+
+/// A simulation test that takes a clock: every default seed, with the one fault kind a clock
+/// can meet (late completions) on.
+#[blaze_sim_test::test]
+fn a_sleep_ends_after_its_wait(cx: &Cx, clock: Clock) -> Result<(), SleepError> {
+    let before = clock.now();
+    clock.sleep(cx, Duration::from_millis(5))?;
+    let slept = clock.now().since(before).expect("the clock went back");
+    assert!(slept >= Duration::from_millis(5), "the sleep ended before its wait");
+    Ok(())
+}
+
+/// The same test on one seed, given by the attribute.
+#[blaze_sim_test::test(seed = 7)]
+fn one_seed_is_given_by_the_attribute(cx: &Cx, clock: Clock) -> Result<(), SleepError> {
+    clock.sleep(cx, Duration::from_millis(1))?;
+    Ok(())
+}

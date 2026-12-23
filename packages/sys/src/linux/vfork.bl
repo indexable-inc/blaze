@@ -38,7 +38,7 @@
 //!   `errno`), plain loads and stores to the data the parent lent through `arg`, and its own
 //!   stack. No allocation, no lock (another thread of the parent may hold any), no panic: a
 //!   panic would run the process's panic handler in the child on the parent's memory. `entry`
-//!   should carry `#[blaze::noalloc] #[blaze::nopanic]`; the trampoline calls it through
+//!   should carry `#[blaze::limit(panic, alloc)]`; the trampoline calls it through
 //!   the `extern "C"` shim `launch`, so an unwind cannot leave it (it aborts at that boundary).
 //! - The parent's calling thread is suspended until the child execs or exits
 //!   (`CLONE_VFORK`; the kernel's wait is killable only, and a fatal signal ends the parent
@@ -200,8 +200,8 @@ unsafe extern "C" fn launch<T>(frame: *const u8) -> i32 {
 /// shared-memory contract above and the kernel must have an exclusive pidfd slot.
 #[cfg(target_arch = "x86_64")]
 #[unsafe(naked)]
-#[blaze::noalloc(trusted = "raw vfork/clone system call trampoline: kernel runs on its own stack and invokes the caller-provided noalloc child entry")]
-#[blaze::nopanic(trusted = "raw vfork/clone system call trampoline: returns a register value to parent or exits child via exit_group, never panicking")]
+#[blaze::limit(alloc, trusted = "raw vfork/clone system call trampoline: kernel runs on its own stack and invokes the caller-provided noalloc child entry")]
+#[blaze::limit(panic, trusted = "raw vfork/clone system call trampoline: returns a register value to parent or exits child via exit_group, never panicking")]
 unsafe extern "C" fn vfork_call(_a0: usize, _a1: usize, _a2: usize, _a3: usize, _a4: usize, _nr: usize) -> usize {
     // SAFETY: the parent path clobbers only SysV caller-saved registers. The child
     // calls the shim from the supplied aligned rsp and cannot return to the parent.
@@ -233,8 +233,8 @@ unsafe extern "C" fn vfork_call(_a0: usize, _a1: usize, _a2: usize, _a3: usize, 
 /// and CLONE_VM | CLONE_VFORK lifetime documented by start_on_stack.
 #[cfg(target_arch = "aarch64")]
 #[unsafe(naked)]
-#[blaze::noalloc(trusted = "raw vfork/clone system call trampoline: kernel runs on its own stack and invokes the caller-provided noalloc child entry")]
-#[blaze::nopanic(trusted = "raw vfork/clone system call trampoline: returns a register value to parent or exits child via exit_group, never panicking")]
+#[blaze::limit(alloc, trusted = "raw vfork/clone system call trampoline: kernel runs on its own stack and invokes the caller-provided noalloc child entry")]
+#[blaze::limit(panic, trusted = "raw vfork/clone system call trampoline: returns a register value to parent or exits child via exit_group, never panicking")]
 unsafe extern "C" fn vfork_call(_a0: usize, _a1: usize, _a2: usize, _a3: usize, _a4: usize, _nr: usize) -> usize {
     // SAFETY: the parent retains its link register and callee-saved registers.
     // The child calls the shim with aligned sp and exits without using parent frames.
@@ -277,8 +277,7 @@ unsafe extern "C" fn vfork_call(_a0: usize, _a1: usize, _a2: usize, _a3: usize, 
 /// including the ABI red zone). It must leave `arg` valid even if killed mid-update,
 /// retain no borrowed pointers after exec or exit, and reset inherited handlers
 /// before unblocking their signals.
-#[blaze::noalloc]
-#[blaze::nopanic]
+#[blaze::limit(panic, alloc)]
 pub unsafe fn start_on_stack<T>(
     form: StartProcess,
     stack: &mut [MaybeUninit<u8>],

@@ -12,7 +12,7 @@
 //!   bounded Myers O(ND) shortest-edit-script line diff, and 3-way hunk reconciliation emitting
 //!   standard Git conflict markers (`merge` or `diff3`).
 
-#![blaze::sans_io]
+#![blaze::limit(io)]
 
 use core::cmp::Reverse;
 

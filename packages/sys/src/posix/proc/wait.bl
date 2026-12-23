@@ -1,3 +1,4 @@
+#![blaze::limit(panic, alloc)]
 //! A child's wait: the `W*` options and status macros, `waitpid`, `waitid` and `wait4`.
 //!
 //! The status macros are the same bits on Linux and macOS (sys/wait.h on both: the low seven
@@ -39,8 +40,6 @@ pub const P_PID: idtype_t = 1;
 /// `WIFEXITED(status)`: the child exited (its low seven bits are 0).
 /// replaces libc::WIFEXITED
 #[expect(non_snake_case, reason = "the C macro's name, so a port is a change of path")]
-#[blaze::noalloc]
-#[blaze::nopanic]
 pub const fn WIFEXITED(status: c_int) -> bool {
     status & 0x7f == 0
 }
@@ -48,8 +47,6 @@ pub const fn WIFEXITED(status: c_int) -> bool {
 /// `WEXITSTATUS(status)`: the exit code of a child that exited.
 /// replaces libc::WEXITSTATUS
 #[expect(non_snake_case, reason = "the C macro's name, so a port is a change of path")]
-#[blaze::noalloc]
-#[blaze::nopanic]
 pub const fn WEXITSTATUS(status: c_int) -> c_int {
     (status >> 8) & 0xff
 }
@@ -59,8 +56,6 @@ pub const fn WEXITSTATUS(status: c_int) -> c_int {
 /// (`(s & 0x7f) != 0x7f && (s & 0x7f) != 0`) say the same.
 /// replaces libc::WIFSIGNALED
 #[expect(non_snake_case, reason = "the C macro's name, so a port is a change of path")]
-#[blaze::noalloc]
-#[blaze::nopanic]
 pub const fn WIFSIGNALED(status: c_int) -> bool {
     let low = status & 0x7f;
     low != 0 && low != 0x7f
@@ -69,8 +64,6 @@ pub const fn WIFSIGNALED(status: c_int) -> bool {
 /// `WTERMSIG(status)`: the signal that ended a child [`WIFSIGNALED`] says a signal ended.
 /// replaces libc::WTERMSIG
 #[expect(non_snake_case, reason = "the C macro's name, so a port is a change of path")]
-#[blaze::noalloc]
-#[blaze::nopanic]
 pub const fn WTERMSIG(status: c_int) -> c_int {
     status & 0x7f
 }
@@ -102,15 +95,11 @@ pub struct WaitStatus(pub c_int);
 
 impl WaitStatus {
     /// The exit code, where the child exited.
-    #[blaze::noalloc]
-    #[blaze::nopanic]
     pub const fn exit_code(self) -> Option<c_int> {
         if WIFEXITED(self.0) { Some(WEXITSTATUS(self.0)) } else { None }
     }
 
     /// The signal, where one ended the child.
-    #[blaze::noalloc]
-    #[blaze::nopanic]
     pub const fn signal(self) -> Option<c_int> {
         if WIFSIGNALED(self.0) { Some(WTERMSIG(self.0)) } else { None }
     }
@@ -123,8 +112,7 @@ unsafe extern "C" {
     /// (`pid` > 0 one child, -1 any), its status written to `status` (may be null); 0 with
     /// `WNOHANG` where none has ended; -1 and `errno`.
     /// replaces libc::waitpid
-    #[blaze::noalloc(trusted = "POSIX waitpid C syscall")]
-    #[blaze::nopanic(trusted = "POSIX waitpid C syscall")]
+    #[blaze::limit(panic, alloc, trusted = "POSIX waitpid C syscall")]
     pub fn waitpid(pid: pid_t, status: *mut c_int, options: c_int) -> pid_t;
 }
 
@@ -180,8 +168,6 @@ pub struct Waited {
 /// [`WaitFlags::NO_HANG`] found none ended. [`Errno::Child`] where there is no such child;
 /// [`Errno::Intr`] is the caller's to retry (its loop is the bounded one).
 #[cfg(target_os = "linux")]
-#[blaze::noalloc]
-#[blaze::nopanic]
 pub fn wait_pid(pid: pid_t, options: WaitFlags) -> Result<Option<(pid_t, WaitStatus)>, Errno> {
     let flags = crate::linux::WaitOptions::from_bits(u32::from_ne_bytes(options.bits().to_ne_bytes()));
     let reaped = crate::linux::task::waitpid(pid, flags)?;
@@ -192,8 +178,6 @@ pub fn wait_pid(pid: pid_t, options: WaitFlags) -> Result<Option<(pid_t, WaitSta
 /// [`WaitFlags::NO_HANG`] found none ended. [`Errno::Child`] where there is no such child;
 /// [`Errno::Intr`] is the caller's to retry (its loop is the bounded one).
 #[cfg(target_os = "macos")]
-#[blaze::noalloc]
-#[blaze::nopanic]
 pub fn wait_pid(pid: pid_t, options: WaitFlags) -> Result<Option<(pid_t, WaitStatus)>, Errno> {
     let mut status: c_int = 0;
     // SAFETY: waitpid borrows one writable int for the call. Only a positive
@@ -210,8 +194,6 @@ pub fn wait_pid(pid: pid_t, options: WaitFlags) -> Result<Option<(pid_t, WaitSta
 /// waited for again, else reaped. [`Errno::Child`]; [`Errno::Intr`]. On Linux this is
 /// `crate::linux::waitid` by system call.
 #[cfg(target_os = "linux")]
-#[blaze::noalloc]
-#[blaze::nopanic]
 pub fn wait_id(pid: pid_t, options: WaitFlags) -> Result<Option<Waited>, Errno> {
     crate::linux::waitid(
         crate::linux::Children::Pid(pid),
@@ -224,8 +206,6 @@ pub fn wait_id(pid: pid_t, options: WaitFlags) -> Result<Option<Waited>, Errno> 
 /// waited for again, else reaped. [`Errno::Child`]; [`Errno::Intr`].
 /// Negative PIDs return [`Errno::Inval`] because Darwin's P_PID takes an unsigned ID.
 #[cfg(target_os = "macos")]
-#[blaze::noalloc]
-#[blaze::nopanic]
 pub fn wait_id(pid: pid_t, options: WaitFlags) -> Result<Option<Waited>, Errno> {
     if pid < 0 { return Err(Errno::Inval); }
     let id = pid.unsigned_abs();
@@ -251,8 +231,6 @@ pub fn wait_id(pid: pid_t, options: WaitFlags) -> Result<Option<Waited>, Errno> 
 /// [`WaitFlags::NO_HANG`] found it running. [`Errno::Child`]; [`Errno::Intr`]. On Linux the
 /// call is `crate::linux::wait4_now`.
 #[cfg(target_os = "macos")]
-#[blaze::noalloc]
-#[blaze::nopanic]
 pub fn wait_usage(
     pid: pid_t,
     options: WaitFlags,

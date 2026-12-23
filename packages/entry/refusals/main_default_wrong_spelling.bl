@@ -1,6 +1,5 @@
 //! refused: blaze_entry::main: a default's spelling does not fit its parameter
-// `data` is a folder, and `connect(..)` spells an endpoint (blaze_entry::grant::defaults `Shape::fits`).
-#![feature(macro_attr)]
+// `data` is a folder, and `connect(..)` spells an endpoint (blaze_grant::grant::defaults `Shape::fits`).
 
 use blaze_runtime::Cx;
 use blaze_file_system::{Dir, ReadOnly};

@@ -52,12 +52,14 @@ pub const Float = packed struct(u8) {
 
 // v16..v31 are promoted stack slots. Zero asks the emitter for a
 // temporary, with a load or store if the operand is in memory.
-pub const Vector = packed struct(u24) {
+pub const Vector = packed struct(u48) {
     op: ssa.VectorOp,
     lhs: u5 = 0,
     rhs: u5 = 0,
     dst: u5 = 0,
     _: u1 = 0,
+    lhs_off: u12 = 0,
+    rhs_off: u12 = 0,
 };
 
 pub const Inst = struct {

@@ -23,9 +23,7 @@
 //! | [`snapshot`] | canonical, portable VT snapshot & restore (scrollback, active/alt screens, styles, hyperlinks, cursor, modes, palette, title, cwd, soft-wrap metadata) | built |
 
 #![no_std]
-#![feature(register_tool, custom_inner_attributes)]
-#![register_tool(blaze)]
-#![blaze::sans_io]
+#![blaze::limit(io)]
 #![deny(blaze::std_use)]
 #![forbid(unsafe_code)]
 

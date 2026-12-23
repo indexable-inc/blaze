@@ -53,12 +53,10 @@
 //! 5. **Typed [`FromValue`](blaze_data::FromValue) / [`ToValue`](blaze_data::ToValue) API**:
 //!    [`read`], [`read_typed`], [`write`], [`write_pretty`], [`write_typed`], and
 //!    [`write_typed_pretty`], using [`Alloc`](blaze_own::Alloc) with zero third-party
-//!    dependencies (`#![no_std]`, `#![blaze::sans_io]`).
+//!    dependencies (`#![no_std]`, `#![blaze::limit(io)]`).
 
 #![no_std]
-#![feature(allocator_api, register_tool, custom_inner_attributes)]
-#![register_tool(blaze)]
-#![blaze::sans_io]
+#![blaze::limit(io)]
 #![deny(blaze::sans_io_core)]
 #![deny(blaze::std_use)]
 #![deny(blaze::implicit_allocator)]

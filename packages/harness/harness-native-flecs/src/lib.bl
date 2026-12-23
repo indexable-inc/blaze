@@ -4,8 +4,6 @@
 //! entities, archetypes, `ChildOf`/`IsA` prefab hierarchies, queries, phased systems, observers,
 //! recipe-driven JSON reflection, mutable world tokens, and native Rust reactive templates run
 //! directly on `packages/ecs/`.
-#![feature(core_intrinsics, discriminant_kind, register_tool, thread_local)]
-#![register_tool(blaze)]
 
 mod checked;
 pub(crate) mod engine;

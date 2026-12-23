@@ -180,10 +180,8 @@ impl<T, A: Allocator> Vec<T, A> {
     }
 
     #[inline]
-    #[blaze::pure(trusted = "core::slice::raw::from_raw_parts constructs a shared slice without mutating state")]
-    #[blaze::nopanic]
-    #[blaze::noalloc]
-    #[blaze::nonblocking]
+    #[blaze::limit(block, io, suspend, positions, state, trusted = "core::slice::raw::from_raw_parts constructs a shared slice without mutating state")]
+    #[blaze::limit(panic, alloc, block)]
     pub fn as_slice(&self) -> &[T] {
         // SAFETY: the first `len` slots hold values (the invariant); the pointer is aligned and
         // non-null even when nothing is allocated.
@@ -621,8 +619,7 @@ impl<T, A: Allocator> Vec<T, A> {
         self.len = start;
         Drain {
             vec: NonNull::from(self),
-            front: start,
-            back: end,
+            remaining: start..end,
             tail_start: end,
             tail_len: len - end,
             _vec: PhantomData,
@@ -1065,13 +1062,13 @@ impl<T, I: Iterator<Item = T> + TrustedLen, A: Allocator> SpecExtend<T, I> for V
 
 impl<T, B: Allocator, A: Allocator> SpecExtend<T, IntoIter<T, B>> for Vec<T, A> {
     fn spec_extend(&mut self, mut iter: IntoIter<T, B>) {
-        let left = iter.back - iter.front;
+        let left = iter.remaining.len();
         self.reserve(left);
-        // SAFETY: the iterator's slots `front..back` hold its values, which move bitwise into
-        // reserved room in another buffer; `front` then passes them, so the iterator's drop
+        // SAFETY: the iterator's slots `remaining` hold its values, which move bitwise into
+        // reserved room in another buffer; `remaining.start` then passes them, so the iterator's drop
         // drops none of them and frees its block.
-        unsafe { ptr::copy_nonoverlapping(iter.buf.ptr().add(iter.front), self.buf.ptr().add(self.len), left) };
-        iter.front = iter.back;
+        unsafe { ptr::copy_nonoverlapping(iter.buf.ptr().add(iter.remaining.start), self.buf.ptr().add(self.len), left) };
+        iter.remaining.start = iter.remaining.end;
         self.len += left;
     }
 }
@@ -1107,21 +1104,34 @@ impl<T, A: Allocator> IntoIterator for Vec<T, A> {
         let (ptr, len, cap, alloc) = self.into_raw_parts_with_alloc();
         // SAFETY: the parts of a vector's buffer, given back whole.
         let buf = unsafe { RawBuf::from_raw_parts_in(ptr, cap, alloc) };
-        IntoIter { buf, front: 0, back: len }
+        IntoIter { buf, remaining: 0..len }
     }
 }
 
-impl_vec_ref_iter!(Allocator, Vec<T, I>);
+impl<'a, T, I: Allocator> IntoIterator for &'a Vec<T, I> {
+    type Item = &'a T;
+    type IntoIter = slice::Iter<'a, T>;
+
+    #[inline]
+    fn into_iter(self) -> Self::IntoIter { self.as_slice().iter() }
+}
+
+impl<'a, T, I: Allocator> IntoIterator for &'a mut Vec<T, I> {
+    type Item = &'a mut T;
+    type IntoIter = slice::IterMut<'a, T>;
+
+    #[inline]
+    fn into_iter(self) -> Self::IntoIter { self.as_mut_slice().iter_mut() }
+}
 
 /// A vector's values by value ([`Vec::into_iter`]).
 ///
 /// # Invariants
 ///
-/// Slots `front..back` of `buf` hold the values not yet given out.
+/// Slots `remaining` of `buf` hold the values not yet given out.
 pub struct IntoIter<T, A: Allocator> {
     buf: RawBuf<T, A>,
-    front: usize,
-    back: usize,
+    remaining: Range<usize>,
 }
 
 impl<T, A: Allocator> IntoIter<T, A> {
@@ -1132,15 +1142,15 @@ impl<T, A: Allocator> IntoIter<T, A> {
 
     /// The values not yet given out.
     pub fn as_slice(&self) -> &[T] {
-        // SAFETY: slots `front..back` hold values (the invariant).
-        unsafe { slice::from_raw_parts(self.buf.ptr().add(self.front), self.back - self.front) }
+        // SAFETY: slots `remaining` hold values (the invariant).
+        unsafe { slice::from_raw_parts(self.buf.ptr().add(self.remaining.start), self.remaining.len()) }
     }
 
     pub fn as_mut_slice(&mut self) -> &mut [T] {
-        // SAFETY: `front..back` is the initialized, unconsumed range in the aligned
+        // SAFETY: `remaining` is the initialized, unconsumed range in the aligned
         // buffer. The exclusive borrow prevents iteration while the slice is live.
         unsafe {
-            slice::from_raw_parts_mut(self.buf.ptr().add(self.front), self.back - self.front)
+            slice::from_raw_parts_mut(self.buf.ptr().add(self.remaining.start), self.remaining.len())
         }
     }
 
@@ -1149,52 +1159,34 @@ impl<T, A: Allocator> IntoIter<T, A> {
     }
 }
 
-// Both iterators own the slots in front..back, but only IntoIter owns its buffer.
-macro_rules! impl_vec_iter {
-    ($iter:ty) => {
-        impl<T, A: Allocator> Iterator for $iter {
-            type Item = T;
+// Both iterators own the slots in remaining, but only IntoIter owns its buffer.
+impl<T, A: Allocator> Iterator for IntoIter<T, A> {
+    type Item = T;
 
-            #[inline]
-            fn next(&mut self) -> Option<T> {
-                if self.front == self.back {
-                    return None;
-                }
-                // SAFETY: slot `front < back` holds a value, read out once as `front` passes it.
-                let value = unsafe { ptr::read(self.base().add(self.front)) };
-                self.front += 1;
-                Some(value)
-            }
+    #[inline]
+    fn next(&mut self) -> Option<T> {
+        let slot = self.remaining.next()?;
+        // SAFETY: advancing the range gives exclusive ownership of this initialized slot.
+        Some(unsafe { ptr::read(self.base().add(slot)) })
+    }
 
-            #[inline]
-            fn size_hint(&self) -> (usize, Option<usize>) {
-                let left = self.back - self.front;
-                (left, Some(left))
-            }
-        }
-
-        impl<T, A: Allocator> DoubleEndedIterator for $iter {
-            #[inline]
-            fn next_back(&mut self) -> Option<T> {
-                if self.front == self.back {
-                    return None;
-                }
-                self.back -= 1;
-                // SAFETY: slot `back` held the last value not given out, read out once.
-                Some(unsafe { ptr::read(self.base().add(self.back)) })
-            }
-        }
-
-        impl<T, A: Allocator> ExactSizeIterator for $iter {}
-
-        // SAFETY: `size_hint` is `back - front`, exactly the values `next` and `next_back` give.
-        unsafe impl<T, A: Allocator> TrustedLen for $iter {}
-
-        impl<T, A: Allocator> FusedIterator for $iter {}
-    };
+    #[inline]
+    fn size_hint(&self) -> (usize, Option<usize>) { self.remaining.size_hint() }
 }
 
-impl_vec_iter!(IntoIter<T, A>);
+impl<T, A: Allocator> DoubleEndedIterator for IntoIter<T, A> {
+    #[inline]
+    fn next_back(&mut self) -> Option<T> {
+        let slot = self.remaining.next_back()?;
+        // SAFETY: removing the last slot transfers its value exactly once.
+        Some(unsafe { ptr::read(self.base().add(slot)) })
+    }
+}
+
+impl<T, A: Allocator> ExactSizeIterator for IntoIter<T, A> {}
+impl<T, A: Allocator> FusedIterator for IntoIter<T, A> {}
+// SAFETY: each end yields exactly one value per remaining index.
+unsafe impl<T, A: Allocator> TrustedLen for IntoIter<T, A> {}
 
 impl<T: fmt::Debug, A: Allocator> fmt::Debug for IntoIter<T, A> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -1207,11 +1199,11 @@ impl<T: fmt::Debug, A: Allocator> fmt::Debug for IntoIter<T, A> {
 // borrowed data in `T`. The buffer is freed afterwards.
 unsafe impl<#[may_dangle] T, A: Allocator> Drop for IntoIter<T, A> {
     fn drop(&mut self) {
-        let left = self.back - self.front;
-        // SAFETY: slots `front..back` hold values (the invariant), each dropped once; the buffer
+        let left = self.remaining.len();
+        // SAFETY: slots `remaining` hold values (the invariant), each dropped once; the buffer
         // frees its block after.
         unsafe {
-            ptr::drop_in_place(ptr::slice_from_raw_parts_mut(self.buf.ptr().add(self.front), left));
+            ptr::drop_in_place(ptr::slice_from_raw_parts_mut(self.buf.ptr().add(self.remaining.start), left));
         }
     }
 }
@@ -1220,13 +1212,12 @@ unsafe impl<#[may_dangle] T, A: Allocator> Drop for IntoIter<T, A> {
 ///
 /// # Invariants
 ///
-/// The vector's length is the range's start; slots `front..back` hold the values not yet given
+/// The vector's length is the range's start; slots `remaining` hold the values not yet given
 /// out, `tail_start..tail_start + tail_len` the values after the range, which the drop moves
 /// down to the length.
 pub struct Drain<'a, T, A: Allocator> {
     vec: NonNull<Vec<T, A>>,
-    front: usize,
-    back: usize,
+    remaining: Range<usize>,
     tail_start: usize,
     tail_len: usize,
     _vec: PhantomData<&'a mut Vec<T, A>>,
@@ -1246,8 +1237,8 @@ impl<T, A: Allocator> Drain<'_, T, A> {
 
     /// The values not yet given out.
     pub fn as_slice(&self) -> &[T] {
-        // SAFETY: slots `front..back` hold values (the invariant).
-        unsafe { slice::from_raw_parts(self.base().add(self.front), self.back - self.front) }
+        // SAFETY: slots `remaining` hold values (the invariant).
+        unsafe { slice::from_raw_parts(self.base().add(self.remaining.start), self.remaining.len()) }
     }
 
     /// Moves the values after the range down to the length and counts them again.
@@ -1265,18 +1256,44 @@ impl<T, A: Allocator> Drain<'_, T, A> {
     }
 }
 
-impl_vec_iter!(Drain<'_, T, A>);
+impl<T, A: Allocator> Iterator for Drain<'_, T, A> {
+    type Item = T;
+
+    #[inline]
+    fn next(&mut self) -> Option<T> {
+        let slot = self.remaining.next()?;
+        // SAFETY: advancing the range gives exclusive ownership of this initialized slot.
+        Some(unsafe { ptr::read(self.base().add(slot)) })
+    }
+
+    #[inline]
+    fn size_hint(&self) -> (usize, Option<usize>) { self.remaining.size_hint() }
+}
+
+impl<T, A: Allocator> DoubleEndedIterator for Drain<'_, T, A> {
+    #[inline]
+    fn next_back(&mut self) -> Option<T> {
+        let slot = self.remaining.next_back()?;
+        // SAFETY: removing the last slot transfers its value exactly once.
+        Some(unsafe { ptr::read(self.base().add(slot)) })
+    }
+}
+
+impl<T, A: Allocator> ExactSizeIterator for Drain<'_, T, A> {}
+impl<T, A: Allocator> FusedIterator for Drain<'_, T, A> {}
+// SAFETY: each end yields exactly one value per remaining index.
+unsafe impl<T, A: Allocator> TrustedLen for Drain<'_, T, A> {}
 
 impl<T, A: Allocator> Drop for Drain<'_, T, A> {
     fn drop(&mut self) {
-        let first = self.front;
-        let left = self.back - self.front;
+        let first = self.remaining.start;
+        let left = self.remaining.len();
         let base = self.base();
-        self.front = self.back;
+        self.remaining.start = self.remaining.end;
         // The tail moves back after the values left are dropped, a panic in one among the ways.
         let _close = DropGuard::new(self, |drain: &mut Drain<'_, T, A>| drain.close());
         // SAFETY: slots `first..first + left` hold values not given out, now counted by nothing
-        // else (`front` moved past them), each dropped once.
+        // else (`remaining.start` moved past them), each dropped once.
         unsafe { ptr::drop_in_place(ptr::slice_from_raw_parts_mut(base.add(first), left)) };
     }
 }

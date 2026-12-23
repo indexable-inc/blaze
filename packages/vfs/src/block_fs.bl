@@ -1,4 +1,4 @@
-//! Pure `#![no_std]`, `#![blaze::sans_io]`, `#![forbid(unsafe_code)]` Copy-on-Write block
+//! Pure `#![no_std]`, `#![blaze::limit(io)]`, `#![forbid(unsafe_code)]` Copy-on-Write block
 //! filesystem (`BlockFs<D: BlockDriver>`) over any 4 KiB [`blaze_storage::BlockDriver`].
 //!
 //! Implements [`crate::ReadOnlyFileSystem`] and [`crate::FileSystem`] directly, so
@@ -23,7 +23,7 @@
 //!   `(name_bytes -> InodeId)` entries giving O(log N) binary-search lookup and single-commit
 //!   atomic POSIX `rename`.
 
-#![blaze::sans_io]
+#![blaze::limit(io)]
 #![forbid(unsafe_code)]
 
 use alloc::collections::{BTreeMap, BTreeSet};

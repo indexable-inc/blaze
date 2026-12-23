@@ -12,7 +12,7 @@
 //! insertion sort swaps; a merge holds the values not yet merged back in a guard ([`Gap`])
 //! whose drop copies them into the gap, which is exactly their number of slots.
 
-#![blaze::sans_io]
+#![blaze::limit(io)]
 
 use core::ptr;
 

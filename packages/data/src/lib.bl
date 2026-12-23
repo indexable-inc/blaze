@@ -42,13 +42,10 @@
 //! list or map uses the outer container's allocator for the traversal and all descendants.
 //! Equality and diagnostic formatting borrow the outer allocator for their iterative walks.
 //!
-//! The legacy `value!` and `fields!` macros remain exported for compatibility until
-//! external callers migrate.
+//! The legacy `value!` macro remains for callers building nested values.
 
 #![no_std]
-#![feature(allocator_api, register_tool, custom_inner_attributes)]
-#![register_tool(blaze)]
-// Each core module is marked `#![blaze::sans_io]`, not the crate: a tool attribute is an
+// Each core module is marked `#![blaze::limit(io)]`, not the crate: a tool attribute is an
 // expansion, and one on the crate root makes the `#[macro_export]` macros macro-expanded, which
 // the crate itself then cannot name by `$crate::` path (the macros module stays unmarked; it
 // holds no code).

@@ -16,7 +16,7 @@
 //! [`park`] takes and returns at once; a park waits while the word is [`PARKED`]. Only one
 //! thread parks on a word; any thread unparks it.
 
-#![blaze::sans_io]
+#![blaze::limit(io)]
 #![deny(blaze::sans_io_core)]
 
 use core::time::Duration;
