@@ -14,6 +14,29 @@ fn read(_: A, _: S) !S {
     return text;
 }
 
+test "rust.reuse adding a field invalidates a caller's finite proof" {
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const prefix = prelude ++
+        \\#[lang="copy"] trait Copy {} #[lang="drop"] trait Drop { fn drop(mut self); }
+        \\#[lang="blaze_field"] trait Member<Base> { type Type; }
+        \\trait Mark {} impl Mark for i32 {}
+        \\fn need<T>() where for<K: Member<T>> K::Type: Mark {}
+        \\fn call() { need::<Row>(); }
+        \\fn apart() {}
+        \\struct Row { pub ok: i32,
+    ;
+    const first = try Run.in(a, .blaze, prefix ++ "}", &.{}, .flow);
+    try std.testing.expectEqual(0, first.status);
+    const edited = prefix ++ "pub bad: bool }";
+    const again = try Run.in(a, .blaze, edited, try first.left(a, &.{}), .flow);
+    const fresh = try Run.in(a, .blaze, edited, null, .flow);
+    try std.testing.expectEqual(1, again.status);
+    try std.testing.expectEqualStrings(fresh.report, again.report);
+    try std.testing.expect(std.mem.indexOf(u8, again.bodies, "call") != null);
+}
+
 const Run = struct {
     status: u8,
     total: usize,
