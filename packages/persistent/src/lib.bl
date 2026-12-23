@@ -38,8 +38,29 @@ impl<'a, K: Copy + Ord, V: Copy> Tree<'a, K, V> {
     }
 
     pub fn iter(self) -> impl Iterator<Item = (K, V)> + 'a {
+        self.ranks(0, self.len())
+    }
+
+    fn rank(self, key: K, inclusive: bool) -> usize {
+        let mut at = self.root;
+        let mut count = 0;
+        while let Some(n) = at {
+            if n.pair.0 < key || (inclusive && n.pair.0 == key) {
+                count += size(n.left) + 1;
+                at = n.right;
+            } else { at = n.left; }
+        }
+        count
+    }
+
+    /// Both endpoints are included.
+    pub fn range(self, first: K, last: K) -> impl Iterator<Item=(K,V)> + 'a {
+        self.ranks(self.rank(first, false), self.rank(last, true))
+    }
+
+    fn ranks(self, start: usize, end: usize) -> impl Iterator<Item=(K,V)> + 'a {
         let root = self.root;
-        (0..size(root)).filter_map(move |mut rank| {
+        (start..end).filter_map(move |mut rank| {
             let mut at = root;
             while let Some(n) = at {
                 let left = size(n.left);
