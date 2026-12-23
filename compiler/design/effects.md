@@ -1,10 +1,3 @@
----
-status: plan
-phase: partial
-built: [compiler/src/rust/tests/effects_own.zig]
-summary: "Check exact effect declarations and prove when loops terminate."
-date: 2026-11-12
----
 # Exact effects
 
 ## Today
@@ -15,7 +8,7 @@ should report the stale word as well as a missing one.
 
 ## What a caller gives
 
-Apply exactness to the [definition's own effects](../../../compiler/src/rust/tests/effects_own.zig).
+Apply exactness to the [definition's own effects](../src/rust/tests/effects_own.zig).
 Charging a generic function for every callback would force it to list effects
 that most callers never supply.
 

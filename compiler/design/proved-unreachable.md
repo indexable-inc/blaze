@@ -1,9 +1,3 @@
----
-status: plan
-summary: "Require a proof for an unreachable site and use it to exclude dead panic paths."
-date: 2026-11-12
-phase: unstarted
----
 # Proved unreachable
 
 Accept an explicit unreachable assertion only if the compiler proves no path

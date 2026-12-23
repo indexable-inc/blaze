@@ -1,15 +1,8 @@
----
-status: plan
-summary: "Check native contracts on every return, generate counterexamples and use only proved facts in optimization."
-date: 2026-11-02
-phase: partial
-built: [compiler/src/rust/names/builtin/attributes.zig]
----
 # Function contracts
 
 ## Today
 
-[Contract attributes](../../../compiler/src/rust/names/builtin/attributes.zig)
+[Contract attributes](../src/rust/names/builtin/attributes.zig)
 need runtime checks, generated tests and a proof path. Keep Rust semantics
 for nightly attributes. Offer a conversion to native clauses only when it
 preserves argument captures, evaluation order and the reference passed to

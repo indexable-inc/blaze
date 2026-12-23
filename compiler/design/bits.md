@@ -1,9 +1,3 @@
----
-status: plan
-phase: unstarted
-summary: Lower packed field accesses to integer operations once after borrow checking.
-date: 2026-11-02
----
 # Bit-packed structs
 
 A field uses its type's value width. A boolean takes one bit and a `u3` takes three.

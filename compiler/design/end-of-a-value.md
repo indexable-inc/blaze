@@ -1,13 +1,7 @@
----
-status: plan
-phase: unstarted
-summary: "How a value ends in blaze-2027: one trait for plain drops, cleanup that can fail, that needs something handed in, or that waits. A success ends a value and reports its error, a failure abandons it."
-date: 2026-12-23
----
 # How a value ends
 
 `Drop` cannot say that it failed. A file whose last write is lost at `close` looks like a success, in Rust and here. Three
-additions work around `Drop` today: [`drop_with`](drop-with.md) hands something in, [`linear`](linear.md) forces a call by hand,
+additions work around `Drop` today: [`drop_with`](../src/rust/flow/drop-with.md) hands something in, [`linear`](../src/rust/flow/linear.md) forces a call by hand,
 and a cleanup that waits has no form at all. One trait replaces them, and `Drop`, in `blaze-2027`.
 
 ```rust

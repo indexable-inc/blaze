@@ -1,9 +1,3 @@
----
-status: plan
-phase: unstarted
-summary: "Require a proof of fit or an explicit overflow policy wherever a crate opts into the lint."
-date: 2026-11-12
----
 # Explicit overflow
 
 The proposed `blaze::implicit_overflow` lint lets a crate require a proof or
@@ -31,7 +25,7 @@ the prover does not follow, so it is always refused.
 
 ## Design
 
-Use the [range analysis](../../../compiler/src/rust/flow/check/reach.zig) once
+Use the [range analysis](../src/rust/flow/check/reach.zig) once
 per function or closure, independently of the selected profile.
 
 - **Assume-fits semantics.** An operation that is not shown to fit is recorded, and from then

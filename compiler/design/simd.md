@@ -1,9 +1,3 @@
----
-status: plan
-phase: unstarted
-summary: "Choose vector widths at compile time and dispatch a single checked function across CPU feature levels."
-date: 2026-11-10
----
 # Portable SIMD and multiversioning
 
 Expose `core::simd` in the Blaze edition. Preserve Rust's feature gates in

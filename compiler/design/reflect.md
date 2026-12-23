@@ -1,15 +1,8 @@
----
-status: plan
-phase: partial
-built: [compiler/src/rust/tests/comptime.zig]
-summary: "Derive cache keys, migrations, contracts and layouts from the fields of a type."
-date: 2026-11-09
----
 # Libraries built on reflection
 
 ## Today
 
-[Field iteration](../../../compiler/src/rust/tests/comptime.zig) supplies the shared
+[Field iteration](../src/rust/tests/comptime.zig) supplies the shared
 primitive. Keep the following policies in packages so a user can choose a different one.
 
 ## What to derive

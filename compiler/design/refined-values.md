@@ -1,15 +1,8 @@
----
-status: plan
-phase: partial
-built: [compiler/src/rust/items/lower.zig]
-summary: "Prove pattern refinements, struct invariants and relations between lengths at every use."
-date: 2026-11-13
----
 # Refined values
 
 ## Today
 
-[Range patterns](../../../compiler/src/rust/items/lower.zig) can express a bound.
+[Range patterns](../src/rust/items/lower.zig) can express a bound.
 Prove a claimed bound everywhere it can break. When proof fails, show the needed
 relation, the known range and where it came from. A runtime check cannot discharge
 that obligation.

@@ -1,9 +1,3 @@
----
-status: plan
-phase: unstarted
-summary: "Structural records with named arguments and defaults that invalidate only callers that omit a field."
-date: 2026-11-10
----
 # Records and named arguments
 
 Let a function take `opts: { create: bool = false, mode: u32 = 0o644 }`.

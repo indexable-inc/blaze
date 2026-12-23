@@ -1,9 +1,3 @@
----
-status: plan
-summary: "Five post-compile-loop PL proposals for the 2040 frontier require human sign-off before implementation."
-date: 2026-12-17
-phase: unstarted
----
 # Future PL Design Proposals Requiring Human Sign-Off
 
 These are 2040 frontier proposals for after the compile loop is complete.
@@ -29,7 +23,7 @@ Silicon memory with `Unified: CpuAccess + GpuAccess`, and RDMA memory with
 ## 2. Compiler-Synthesized `comptime` Function Reflection (`reflect::fn_info::<F>()` + `CodeDigest`)
 
 Have the compiler supply the function name, parameters, return type, purity and digest
-at compile time. Include transitive callees in the [producer identity](producer-id.md)
+at compile time. Include transitive callees in the [producer identity](../src/store/producer-id.md)
 and runtime captures in input equality and hashing. Record reads of item heads,
 bodies, constants and impl buckets. Recording every expression would make edits
 inside a body visible to unrelated callers.

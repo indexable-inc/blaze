@@ -1,12 +1,6 @@
----
-status: plan
-summary: "Compute a type from a constant description and report errors at the path that failed."
-date: 2026-11-13
-phase: unstarted
----
 # `type_of!`: a type from a const value
 
-A [query](sql.md) needs a parameter type and a row type computed from the
+A [query](../../packages/sql/sql.md) needs a parameter type and a row type computed from the
 schema and the statement. Let any constant expression describe a type.
 
 ## The form

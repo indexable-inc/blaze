@@ -1,15 +1,8 @@
----
-status: plan
-summary: "Extend reflection to filtered fields, construction, function identity and constant calls."
-date: 2026-11-09
-phase: partial
-built: [compiler/src/rust/tests/comptime.zig]
----
 # Compile-time reflection
 
 ## Today
 
-Extend [member iteration](../../../compiler/src/rust/tests/comptime.zig)
+Extend [member iteration](../src/rust/tests/comptime.zig)
 to filtered domains, construction and explicitly numbered variants.
 Keep the language rules independent of the library that uses them.
 

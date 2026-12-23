@@ -1,9 +1,3 @@
----
-status: plan
-phase: unstarted
-summary: "Diagnose missing error members, widen returned results and keep union layout stable across renames."
-date: 2026-11-12
----
 # Error sets
 
 ## Diagnostics

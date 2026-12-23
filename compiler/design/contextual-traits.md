@@ -1,15 +1,8 @@
----
-status: plan
-summary: "Convert containers safely between named impls and pass capabilities to an impl."
-date: 2026-12-21
-phase: partial
-built: [compiler/src/rust/tests/witness.zig]
----
 # Editions and contextual traits
 
 ## Today
 
-Extend [named impls](../../../compiler/src/rust/tests/witness.zig) to
+Extend [named impls](../src/rust/tests/witness.zig) to
 container conversions, derived supertraits and impls that need a capability.
 
 ## What an edition may change

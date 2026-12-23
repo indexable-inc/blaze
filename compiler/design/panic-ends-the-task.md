@@ -1,9 +1,3 @@
----
-status: plan
-summary: "In blaze-2027 a panic ends the task that it happens in and everything that only this task owned. What others share goes to its owner as a failure. So no code sees half-changed data, and the optimizer may move work across a check that can panic."
-date: 2026-12-23
-phase: unstarted
----
 # A panic ends the task
 
 In Rust any call can panic, and a caller further up can catch it and go on. So data may be left half changed, and each careful
