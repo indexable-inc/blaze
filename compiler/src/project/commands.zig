@@ -267,7 +267,7 @@ pub fn world(io: Io, dir: S, bin: ?S, out: *Io.Writer, w: *Io.Writer) !u8 {
         try w.print("the crate {s} was not read\n", .{unit.crate_name});
         return 2;
     };
-    const records = try @import("../rust/world/mod.zig").World.of(a, crate, l.dir, files.again);
+    const records = try @import("../rust/world/mod.zig").World.of(a, general, l.db, crate, l.dir, files.again);
     try records.write(a, .{ .name = unit.package.name, .version = unit.package.version, .edition = unit.edition.name(), .target = checked.triple() }, out);
     try report.flat(a, w, l.dir, l.report);
     return l.report.status();

@@ -5,6 +5,8 @@ const ids = @import("../ids.zig");
 const outline = @import("outline.zig");
 const digest = @import("digest.zig");
 const Uses = @import("uses.zig").Uses;
+const bodies = @import("bodies.zig");
+const Database = @import("../session.zig").Database;
 const Crate = @import("../names/crate.zig").Crate;
 const Read = @import("../names/modules.zig").Read;
 const Def = ids.Def;
@@ -21,14 +23,17 @@ pub const World = struct {
     uses: Uses,
     used: []const digest.UsesOf,
     digests: []const digest.Pair,
+    /// By definition, then by place.
+    facts: []const bodies.Fact,
 
-    /// `a` keeps all of it. Files are shown from `dir`.
-    pub fn of(a: A, c: *const Crate, dir: S, read: Read) !World {
+    /// `a` keeps all of it, and `backing` has what one body needs. Files are shown from `dir`.
+    pub fn of(a: A, backing: A, db: *Database, c: *const Crate, dir: S, read: Read) !World {
         const o = try a.create(outline.Outline);
         o.* = try .of(a, c, dir, read);
-        const uses: Uses = try .of(a, o);
+        var uses: Uses = try .of(a, o);
+        const facts = try bodies.Bodies.of(a, backing, db, &uses);
         const used = try grouped(a, o, &uses);
-        return .{ .outline = o, .uses = uses, .used = used, .digests = try digest.all(a, o, used) };
+        return .{ .outline = o, .uses = uses, .used = used, .digests = try digest.all(a, o, used), .facts = facts };
     }
 
     pub fn write(w: *const World, a: A, header: Header, to: *Writer) !void {
@@ -39,6 +44,10 @@ pub const World = struct {
             try to.writeAll(",\"" ++ f ++ "\":");
             try string(to, @field(header, f));
         }
+        try to.writeAll(",\"known\":[");
+        for (bodies.Name.known, 0..) |x, i| try to.print("{s}\"{t}\"", .{ if (i == 0) "" else ",", x });
+        try to.writeAll("],\"cfg\":");
+        try list(to, try active(a, o.c.options.cfg));
         try to.writeAll(",\"files\":[");
         var before: S = "";
         for (o.files, 0..) |f, i| {
@@ -54,7 +63,13 @@ pub const World = struct {
         try to.writeAll("]}\n");
         var unread: std.ArrayList(outline.Unread) = .empty;
         try unread.appendSlice(a, o.unread.items);
-        for (0..o.definitions.len) |i| try w.definition(a, @intCast(i), &unread, to);
+        var facts = w.facts;
+        for (0..o.definitions.len) |i| {
+            var n: usize = 0;
+            while (n < facts.len and facts[n].owner == i) n += 1;
+            try w.definition(a, @intCast(i), facts[0..n], &unread, to);
+            facts = facts[n..];
+        }
         try to.print("{{\"end\":true,\"definitions\":{d},\"unread\":[", .{o.definitions.len});
         for (unread.items, 0..) |x, i| {
             try to.writeAll(if (i == 0) "{\"id\":" else ",{\"id\":");
@@ -71,7 +86,7 @@ pub const World = struct {
         try to.writeAll("]}\n");
     }
 
-    fn definition(w: *const World, a: A, i: u32, unread: *std.ArrayList(outline.Unread), to: *Writer) !void {
+    fn definition(w: *const World, a: A, i: u32, facts: []const bodies.Fact, unread: *std.ArrayList(outline.Unread), to: *Writer) !void {
         const o = w.outline;
         const x = &o.definitions[i];
         const file = o.homes[@backingInt(x.place.buffer)].file;
@@ -95,7 +110,7 @@ pub const World = struct {
         try list(to, w.used[i].body);
         try to.writeAll("},\"refs\":[");
         if (file != outline.none) {
-            var lost: usize = 0;
+            var lost: [3]bool = @splat(false);
             var n: usize = 0;
             var token = x.extent.first;
             const v = o.c.view(x.place.buffer);
@@ -116,7 +131,9 @@ pub const World = struct {
                 };
                 switch (w.uses.meaning(file, token)) {
                     .nothing => {},
-                    .unknown, .several => lost += @intFromBool(token < macro and @import("../syntax/tokens.zig").isIdentLike(tag)),
+                    .unknown => if (token < macro and @import("../syntax/tokens.zig").isIdentLike(tag)) try w.unresolved(x, token, .macro, &n, &lost, to),
+                    .several => try w.unresolved(x, token, .several, &n, &lost, to),
+                    .typed => try w.unresolved(x, token, .typed, &n, &lost, to),
                     .item => |d| {
                         const at = o.start(x.place.buffer, token);
                         try to.print("{s}[{d},{d},", .{ if (n == 0) "" else ",", at, at + o.spelling(x.place.buffer, token).len });
@@ -126,11 +143,63 @@ pub const World = struct {
                     },
                 }
             }
-            if (lost != 0) try unread.append(a, .{ .id = x.id, .why = "macro tokens" });
+            for (lost, std.enums.values(Lost)) |yes, why| if (yes) try unread.append(a, .{ .id = x.id, .why = why.text() });
         }
-        try to.writeAll("],\"facts\":[]}\n");
+        try to.writeAll("],\"facts\":[");
+        for (facts, 0..) |f, k| {
+            try to.print("{s}{{\"fact\":\"{t}\",\"at\":", .{ if (k == 0) "" else ",", f.name });
+            if (f.at) |at| try to.print("[{d},{d}]", .{ at[0], at[1] }) else try to.writeAll("null");
+            try to.writeAll(",\"value\":");
+            try string(to, f.value);
+            try to.print(",\"state\":\"{s}\",\"why\":", .{if (f.unknown == null) "derived" else "unknown"});
+            try string(to, f.unknown orelse "");
+            try to.writeByte('}');
+        }
+        try to.writeAll("]}\n");
+    }
+
+    /// Why nobody knows what a word names.
+    const Lost = enum {
+        macro,
+        several,
+        typed,
+
+        fn text(why: Lost) S {
+            return switch (why) {
+                .macro => "macro tokens",
+                .several => "several meanings",
+                .typed => "needs types",
+            };
+        }
+    };
+
+    fn unresolved(w: *const World, x: *const outline.Definition, token: u32, why: Lost, n: *usize, lost: *[3]bool, to: *Writer) !void {
+        const o = w.outline;
+        const at = o.start(x.place.buffer, token);
+        try to.print("{s}[{d},{d},\"unresolved\",\"{s}\"]", .{ if (n.* == 0) "" else ",", at, at + o.spelling(x.place.buffer, token).len, why.text() });
+        n.* += 1;
+        lost[@backingInt(why)] = true;
     }
 };
+
+/// What `cfg` says yes to, sorted and as it is written there.
+fn active(a: A, set: @import("../names/cfg.zig").Set) ![]const S {
+    var out: std.ArrayList(S) = .empty;
+    try out.appendSlice(a, set.flags);
+    for (set.values) |v| try out.append(a, try std.fmt.allocPrint(a, "{s}=\"{s}\"", .{ v.key, v.value }));
+    for (set.features) |f| try out.append(a, try std.fmt.allocPrint(a, "feature=\"{s}\"", .{f}));
+    std.mem.sort(S, out.items, {}, struct {
+        fn before(_: void, x: S, y: S) bool {
+            return std.mem.lessThan(u8, x, y);
+        }
+    }.before);
+    var n: usize = 0;
+    for (out.items) |x| if (n == 0 or !std.mem.eql(u8, out.items[n - 1], x)) {
+        out.items[n] = x;
+        n += 1;
+    };
+    return out.items[0..n];
+}
 
 /// By definition, sorted and each once.
 fn grouped(a: A, o: *outline.Outline, uses: *const Uses) ![]const digest.UsesOf {

@@ -23,6 +23,8 @@ const Mark = struct {
     const nothing = unknown - 1;
     /// One macro call gave it several meanings.
     const several = unknown - 2;
+    /// Only the types of a body can say.
+    const typed = unknown - 3;
 };
 
 pub const Uses = struct {
@@ -65,11 +67,12 @@ pub const Uses = struct {
                     const r = c.path(p);
                     if (r != null and r.?.res == .def) try u.means(b, name, r.?) else try u.word(b, name, null);
                 },
+                .expr_method => u.later(b, @backingInt(t.as(.expr_method, p.node).name)),
                 inline .field, .variant, .param_type, .param_const, .assoc_eq, .assoc_bound, .pat_field, .expr_struct_field => |tag| {
                     const x = t.as(tag, p.node);
                     const name: ?tree.Token = if (@TypeOf(x.name) == tree.Token) x.name else x.name.unwrap();
                     // An associated type is found by the bounds.
-                    if (tag != .assoc_eq and tag != .assoc_bound) if (name) |token| try u.word(b, @backingInt(token), null);
+                    if (name) |token| if (tag == .assoc_eq or tag == .assoc_bound) u.later(b, @backingInt(token)) else try u.word(b, @backingInt(token), null);
                 },
                 .item_extern_crate => if (c.owners.get(p)) |d| {
                     const x = t.as(.item_extern_crate, p.node);
@@ -91,10 +94,11 @@ pub const Uses = struct {
         const r = c.path(p) orelse return;
         const segments = t.list(t.as(.path, p.node).segments);
         if (segments.len == 0) return;
+        for (segments[segments.len - @min(r.unresolved, segments.len) ..]) |n| u.later(p.buffer, @backingInt(t.token(n)));
         if (r.unresolved >= segments.len) return;
         const known = segments.len - r.unresolved;
         try u.means(p.buffer, @backingInt(t.token(segments[known - 1])), r);
-        if (known == 1 or u.written(p.buffer, @backingInt(t.token(segments[0]))) == null) return;
+        if (known == 1 or u.identifier(p.buffer, @backingInt(t.token(segments[known - 2]))) == null) return;
         const scope = c.scopeAt(p) orelse return;
         const names = try u.a.alloc(Symbol, segments.len);
         defer u.a.free(names);
@@ -158,10 +162,16 @@ pub const Uses = struct {
 
     /// Null: it names no item.
     pub fn word(u: *Uses, b: ids.Buffer, token: u32, d: ?Def) !void {
-        const at = u.written(b, token) orelse return;
+        const at = u.identifier(b, token) orelse return;
         const mark = if (d) |x| if (named(u.o.c, x)) |item| try u.number(item) else Mark.nothing else Mark.nothing;
         const slot = &u.marks[u.o.homes[@backingInt(at.buffer)].file][at.token];
-        slot.* = if (slot.* == Mark.unknown or slot.* == mark) mark else Mark.several;
+        slot.* = if (slot.* == Mark.unknown or slot.* == Mark.typed or slot.* == mark) mark else Mark.several;
+    }
+
+    fn later(u: *Uses, b: ids.Buffer, token: u32) void {
+        const at = u.identifier(b, token) orelse return;
+        const slot = &u.marks[u.o.homes[@backingInt(at.buffer)].file][at.token];
+        if (slot.* == Mark.unknown) slot.* = Mark.typed;
     }
 
     fn number(u: *Uses, d: Def) !u32 {
@@ -173,10 +183,13 @@ pub const Uses = struct {
         return e.value_ptr.*;
     }
 
-    /// Where a person wrote the identifier at a token. Null for what a macro added, and for keywords.
-    fn written(u: *const Uses, b: ids.Buffer, token: u32) ?ids.Span {
+    fn identifier(u: *const Uses, b: ids.Buffer, token: u32) ?ids.Span {
+        return if (tokens.isIdentLike(u.o.c.view(b).tokens.tags[token])) u.source(b, token) else null;
+    }
+
+    /// Where a person wrote the token. Null for what a macro added.
+    pub fn source(u: *const Uses, b: ids.Buffer, token: u32) ?ids.Span {
         const c = u.o.c;
-        if (!tokens.isIdentLike(c.view(b).tokens.tags[token])) return null;
         var at: ids.Span = .{ .buffer = b, .token = token };
         while (!u.o.isSource(at.buffer)) {
             const o = c.view(at.buffer).origin(at.token);
@@ -189,10 +202,11 @@ pub const Uses = struct {
     }
 
     /// What the word at a token of a file means. `unknown` where nothing said.
-    pub fn meaning(u: *const Uses, file: u32, token: u32) union(enum) { unknown, several, nothing, item: Def } {
+    pub fn meaning(u: *const Uses, file: u32, token: u32) union(enum) { unknown, several, typed, nothing, item: Def } {
         return switch (u.marks[file][token]) {
             Mark.unknown => .unknown,
             Mark.several => .several,
+            Mark.typed => .typed,
             Mark.nothing => .nothing,
             else => |n| .{ .item = u.targets.items[n] },
         };
