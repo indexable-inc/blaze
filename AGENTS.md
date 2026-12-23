@@ -57,6 +57,7 @@ All internal Markdown, memory, code, comments, tests and tools serve LLM maintai
 
 ## Evolve
 
+- Change is hard → fix the code first, then make the now easy change. Separate commit, same behavior, only what this change needs. Hard = one list edited in many places, a function with several jobs, a rule without one home. Put this in worker briefs.
 - Target ≥90% writing code. Measure queue/build/run/retries. Narrow stage, crate and module, reuse unchanged results, check before testing, debug before optimizing. Batch edits, work during builds. Never skip checks.
 - Fix causes via types → lint/simulation → test → rule. Repeated lookup, workaround, command or costly retry → improve tooling now, test, list here, delete old path. New tools/checks in Zig under `tools/dev/` or build steps. `dev rules` rejects Python/shell files.
 - Fix misleading guidance or record a checked fact. Split mixed concerns. Remove dead, duplicate and special-case paths in touched areas. Require real command use. `dev reach` finds unimported Zig. Low disk → `dev trim DIR 60` (du double-counts shared blocks).
