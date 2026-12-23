@@ -348,6 +348,51 @@ test "6. Throughput benchmark: 10,000 SSA instructions (ssa + aegraph + validate
     try testing.expect(compiled.code_words > 0);
 }
 
+test "inliner relocates the trap without adding a return edge" {
+    const a = testing.allocator;
+    var m: Module = .{};
+    defer m.deinit(a);
+    var b = try fixture.builder("checked byte", &.{.u64});
+    defer b.deinit();
+    const valid = try b.createBlock();
+    const fail = try b.createBlock();
+    const x = try b.param(0);
+    try b.branch(try b.cmp(.cmp_ult, x, try b.constU64(256)), valid, fail);
+    b.switchToBlock(fail);
+    try b.trap();
+    b.switchToBlock(valid);
+    try b.ret(x);
+    const checked = try m.addFunction(a, try b.finish());
+
+    var caller = try fixture.builder("sum", &.{.u64});
+    defer caller.deinit();
+    const input = try caller.param(0);
+    const site = try caller.createBlock();
+    try caller.jump(site);
+    caller.switchToBlock(site);
+    const byte = try caller.call(checked, .u64, &.{input});
+    try caller.ret(try caller.add(byte, try caller.constU64(1)));
+    const id = try m.addFunction(a, try caller.finish());
+    const publish = @import("../rust/code/native_test.zig").publish;
+    try opt.validateModule(a, &m);
+    var before = try publish(a, &m);
+    defer before.deinit();
+    try testing.expectEqual(1, try opt.inlineSmallFunctions(a, &m, 32));
+    try opt.validateModule(a, &m);
+    const f = &m.functions.items[id];
+    try testing.expectEqual(0, std.mem.countScalar(ssa.Op, f.insts.items(.op), .call));
+    const guard = f.terminator(site);
+    try testing.expectEqual(ssa.Op.branch, guard.op);
+    try testing.expectEqual(ssa.Op.trap, f.terminator(guard.aux).op);
+    var after = try publish(a, &m);
+    defer after.deinit();
+    for (0..256) |i| {
+        const expected = try before.call1(id, i);
+        try testing.expectEqual(i + 1, expected);
+        try testing.expectEqual(expected, try after.call1(id, i));
+    }
+}
+
 test "MAP_JIT OOD known indirect target inlines with exact parity" {
     const a = testing.allocator;
     var mod: Module = .{};
