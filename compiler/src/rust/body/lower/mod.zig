@@ -668,11 +668,11 @@ fn Builder(comptime Names: type) type {
                 try b.capabilities.append(b.a, .{ .call = e, .value = try b.push(i, .{ .local = l }), .scope = s.depth });
             return e;
         }
-        fn codeClosure(b: *B, arg: I) Error!E {
+        fn codeClosure(b: *B, arg: I, target: ids.Def) Error!E {
             const def = try b.child(arg);
             const saved = b.enter(def);
             defer b.scope = saved;
-            const body = try b.expr(arg);
+            const body = try @import("assert.zig").body(b, arg, target);
             return b.push(arg, try sugar.store(b, .{ .def = def, .params = &.{}, .ret = .none, .body = body, .by_move = false, .kind = .closure }));
         }
         fn callArguments(b: *B, i: I, x: @FieldType(t.Node, "expr_call"), callee: E) Error!h.Range(E) {
@@ -683,7 +683,7 @@ fn Builder(comptime Names: type) type {
                     const nodes = try b.active(x.args);
                     const start = try reserve(u32, b.a, &b.words, @intCast(nodes.len));
                     for (nodes, 0..) |arg, pos| {
-                        const value = if (late.quotes(b.names, target, pos)) try b.codeClosure(arg) else try b.passed(arg, mode, false);
+                        const value = if (late.quotes(b.names, target, pos)) try b.codeClosure(arg, target) else try b.passed(arg, mode, false);
                         b.words.items[start + pos] = @backingInt(value);
                     }
                     return .{ .start = start, .len = @intCast(nodes.len) };

@@ -132,12 +132,14 @@
     fn_static,
     freeze,
     generic_atomic,
+    intrinsics,
     macro_attr,
     marker_trait_attr,
     negative_impls,
     portable_simd,
     register_tool,
     rustc_attrs,
+    specialization,
     thread_local,
     type_info,
     unsize
@@ -260,6 +262,8 @@ pub mod reflect;
 pub mod flat;
 /// Macro-free formatting to text, byte sinks and output streams.
 pub mod fmt;
+pub mod assert;
+pub use assert::assert;
 /// Query-planned columnar SoA DataFrame engine with projection/predicate pushdown and filter fusion.
 pub mod frame;
 pub mod fs;
