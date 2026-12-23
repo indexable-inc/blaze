@@ -43,9 +43,9 @@ const Run = struct {
         var s = try rustSession.init(mem, &.{});
         const other = try s.add(.{ .symbols = s.symbols, .id = @fromBackingInt(0), .name = "beside", .file = "beside.rs", .read = read, .edition = .rust2024 });
         const c = try s.add(.{ .symbols = s.symbols, .id = @fromBackingInt(1), .name = "entry", .file = "entry.rs", .read = read, .edition = edition, .cfg = .{ .flags = &.{"test"} } });
-        return finish(a, mem, &s, &.{ .{ .crate = other }, .{ .crate = c } }, before, edition);
+        return finish(a, mem, &s, &.{ .{ .crate = other }, .{ .crate = c } }, before, edition, @splat(7));
     }
-    fn finish(a: std.mem.Allocator, mem: std.mem.Allocator, s: *rustSession, roots: []const check.Root, before: ?[]align(16) const u8, edition: rust.ids.Edition) !Run {
+    fn finish(a: std.mem.Allocator, mem: std.mem.Allocator, s: *rustSession, roots: []const check.Root, before: ?[]align(16) const u8, edition: rust.ids.Edition, key: reuse.Key) !Run {
         const c = roots[roots.len - 1].crate;
         // What a harness would run.
         const tests = try mem.alloc(rust.ids.Def, c.builtins.tests.items.len);
@@ -53,7 +53,7 @@ const Run = struct {
         @constCast(c).tests = tests;
         var db = try s.queries(1);
         var asked: world.Asked = .{ .a = mem, .backing = std.testing.allocator, .c = c, .dir = "", .read = read };
-        var past: reuse.Past = .{ .key = @splat(7), .bytes = before orelse &.{}, .also = .{ .of = &asked, .run = run } };
+        var past: reuse.Past = .{ .key = key, .bytes = before orelse &.{}, .also = .{ .of = &asked, .run = run } };
         // As the command does.
         const found = try check.program(mem, std.testing.allocator, &db, roots, .{}, if (before == null) null else &past, .flow, null);
         var diagnostics: std.ArrayList(u8) = .empty;
@@ -1065,8 +1065,7 @@ threadlocal var bridge_text: S = "";
 const Live = struct {
     front: rustSession,
     source: S = "",
-    feature: bool = false,
-    renamed: bool = false,
+    key: rust.session.Key = @splat(0),
 };
 
 const Project = struct {
@@ -1074,6 +1073,10 @@ const Project = struct {
     const Part = enum { generic, errors, record, unrelated, macros };
     flags: std.EnumSet(Change) = .{},
     parts: std.EnumSet(Part) = .full,
+
+    fn unit(name: S, file: S) rust.package.Unit {
+        return .{ .package = .{ .name = name, .version = "1.0.0" }, .target = .{ .kind = .lib, .name = name, .path = file }, .crate_name = name, .root = file, .edition = .rust2024, .features = &.{}, .cfgs = &.{}, .env = &.{}, .run_env = &.{}, .dependencies = &.{}, .build_script = null, .host = false, .harness = false };
+    }
 
     fn run(p: Project, a: std.mem.Allocator, before: ?[]align(16) const u8, live: ?*Live) !Run {
         const f = p.flags;
@@ -1116,24 +1119,35 @@ const Project = struct {
         // A definition number can now mean another type. Keep the symbol
         // table and unchanged dependency crates, never the old term table.
         s.global = null;
-        const same = std.mem.eql(u8, state.source, leaf_text) and state.feature == f.contains(.feature) and state.renamed == f.contains(.rename);
-        if (!same) {
-            s.crates.clearRetainingCapacity();
-            state.source = try mem.dupe(u8, leaf_text);
-            state.feature = f.contains(.feature);
-            state.renamed = f.contains(.rename);
-            leaf_text = state.source;
-            const leaf = try s.add(.{ .symbols = s.symbols, .id = @fromBackingInt(0), .name = "leaf", .file = if (f.contains(.rename)) "renamed.rs" else "leaf.rs", .read = read, .edition = .rust2024, .cfg = .{ .features = if (f.contains(.feature)) &.{"wide"} else &.{} } });
-            _ = try s.add(.{ .symbols = s.symbols, .id = @fromBackingInt(1), .name = "bridge", .file = "bridge.rs", .read = read, .edition = .rust2024, .deps = try mem.dupe(rust.names.Dependency, &.{.{ .name = "leaf", .crate = leaf }}) });
-        }
-        s.crates.shrinkRetainingCapacity(2);
-        const bridge = s.crates.items[1];
         const manifest = try rust.package.manifest.parse(mem, if (f.contains(.dependency))
             "[package]\nname=\"entry\"\n[dependencies]\nother={package=\"bridge\",path=\"bridge\"}\n"
         else
             "[package]\nname=\"entry\"\n[dependencies]\nbridge={path=\"bridge\"}\n");
-        const entry = try s.add(.{ .symbols = s.symbols, .id = @fromBackingInt(2), .name = "entry", .file = "entry.rs", .read = read, .edition = .blaze, .deps = &.{.{ .name = manifest.dependencies.items[0].name, .crate = bridge }}, .cfg = .{ .values = &.{.{ .key = "target_arch", .value = if (f.contains(.target)) "aarch64" else "x86_64" }} } });
-        return Run.finish(a, mem, s, &.{ .{ .crate = s.crates.items[0] }, .{ .crate = bridge }, .{ .crate = entry } }, before, .blaze);
+        var units = [_]rust.package.Unit{
+            unit("leaf", if (f.contains(.rename)) "renamed.rs" else "leaf.rs"),
+            unit("bridge", "bridge.rs"),
+            unit("entry", "entry.rs"),
+        };
+        units[0].features = if (f.contains(.feature)) &.{"wide"} else &.{};
+        units[1].dependencies = &.{.{ .extern_name = "leaf", .unit = 0 }};
+        units[2].dependencies = &.{.{ .extern_name = manifest.dependencies.items[0].name, .unit = 1 }};
+        units[2].edition = .blaze;
+        units[2].cfgs = if (f.contains(.target)) &.{"target_arch=\"aarch64\""} else &.{"target_arch=\"x86_64\""};
+        for (&units) |*u| u.triple = if (f.contains(.target)) "aarch64-unknown-linux-gnu" else "x86_64-unknown-linux-gnu";
+        var plan = try rust.session.Plan.init(mem, &units, &.{2});
+        const keys = try plan.keys(mem);
+        if (std.mem.eql(u8, state.source, leaf_text) and std.mem.eql(u8, &state.key, &keys[1])) {
+            s.crates.shrinkRetainingCapacity(2);
+            for (s.crates.items, 0..) |c, i| plan.built[i] = c;
+        } else {
+            s.crates.clearRetainingCapacity();
+            state.source = try mem.dupe(u8, leaf_text);
+            state.key = keys[1];
+            leaf_text = state.source;
+        }
+        var roots: [3]check.Root = undefined;
+        for (&roots) |*root| root.* = .{ .crate = (try plan.next(s, read)).? };
+        return Run.finish(a, mem, s, &roots, before, .blaze, keys[1] ++ keys[2]);
     }
 };
 
