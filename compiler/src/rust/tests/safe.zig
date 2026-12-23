@@ -142,6 +142,16 @@ test "rust.ext_safe a match on a finite enum names every variant" {
     });
 }
 
+test "rust.ext_safe measured counts use the current length" {
+    try each(.blaze2027, &.{
+        .{ "fn f(xs: &[u8], i: 0..xs.len()) -> u8 { xs[i] }", null },
+        .{ "fn f(xs: &[u8], i: 0..xs.len()) -> 0..xs.len() { let j: 0..xs.len() = i; j }", null },
+        .{ "fn f(xs: &[u8]) -> 0..xs.len() { 0 }", "index_may_be_outside" },
+        .{ "fn f(xs: &[u8], i: usize) -> usize { let j: 0..xs.len() = i; j }", "index_may_be_outside" },
+        .{ "fn f(xs: &[u8], i: usize) -> u8 { if xs.len() > 0 { xs[i % xs.len()] } else { 0 } }", null },
+    });
+}
+
 test "rust.ext_safe arithmetic and indexing are proved or refused" {
     const accepted = [_][]const u8{
         "fn f(s: &[u8; 16], i: usize) -> u8 { s[(i & 15) ^ 9] }",

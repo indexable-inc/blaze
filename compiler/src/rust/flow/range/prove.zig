@@ -1035,7 +1035,12 @@ pub fn prove(gpa: A, ts: ty.Types, q: anytype, b: *const g.Body, strict: anytype
         const code: @FieldType(flow.Fault, "code") = switch (x.assert.message) {
             .overflow, .overflow_neg => if (holds == false) .arithmetic_always_overflows else if (panics) continue else .arithmetic_may_overflow,
             .div_by_zero, .rem_by_zero => if (panics) continue else .divisor_may_be_zero,
-            .bounds => if (panics) continue else .index_may_be_outside,
+            .bounds => |bound| switch (bound.site) {
+                // Keep an entry check even for callers without a typed signature.
+                .input => continue,
+                .subscript => if (panics) continue else .index_may_be_outside,
+                .obligation => .index_may_be_outside,
+            },
             .misaligned, .null_pointer, .invalid_enum, .resumed => continue,
         };
         if (strict.at(b.blocks[i].origin)) return .{ .fault = .{ .code = code, .origin = b.blocks[i].origin, .operation = try operation(x.assert.message) } };
