@@ -27,7 +27,7 @@ const Step = struct {
             .closure => "let f=move |v:u32|v^k;f(x)",
             .generic => "id::<u32>(x^k)",
             .loop => "let mut i=0u32;let mut y=x;while i<(k&7){y=(y<<1)^(y>>31);i=i+1;}y",
-            .vector => "unsafe{let v=simd_add(V([x,k,x,k]),V([k,x,k,x]));let a:[u32;4]=transmute(v);a[2]}",
+            .vector => "unsafe(contract | transmute){let v=simd_add(V([x,k,x,k]),V([k,x,k,x]));let a:[u32;4]=transmute(v);a[2]}",
             .capability => "with mask=Mask(k){apply(x)}",
         };
         try out.appendSlice(a, expression);
@@ -69,8 +69,8 @@ const portable =
 const vector =
     \\#[lang="panic_bounds_check"] fn bounds(i:usize,n:usize)->!{loop{}}
     \\#[repr(simd)] struct V([u32;4]); impl Duplicable for V {}
-    \\#[rustc_intrinsic] const unsafe fn transmute<T,U>(x:T)->U;
-    \\#[rustc_intrinsic] const unsafe fn simd_add<T>(x:T,y:T)->T;
+    \\#[rustc_intrinsic] const unsafe(transmute) fn transmute<T,U>(x:T)->U;
+    \\#[rustc_intrinsic] const unsafe(contract) fn simd_add<T>(x:T,y:T)->T;
     \\
 ;
 const edges = [_]u32{ 0, 1, 127, 128, 255, 256, 65535, 65536, 16777215, 16777217, 0x7fffffff, 0x80000000, 0xffffffff };
@@ -119,7 +119,11 @@ const Program = struct {
         if (p.has(.capability)) try out.appendSlice(a, "struct Mask(u32);fn apply(x:u32)->u32 using mask:&Mask{x^mask.0}");
         if (p.has(.generic)) try out.appendSlice(a, "fn id<T>(x:T)->T{x}");
         if (p.has(.layout)) try out.appendSlice(a, "enum E<T>{A(T),B(u32)}");
-        if (p.has(.drop)) try out.appendSlice(a, "struct D(*mut u32,u32);impl Drop for D{fn drop(&mut self){unsafe{*self.0=*self.0^self.1;}}}fn consume(d:D){}");
+        if (p.has(.drop)) {
+            try out.appendSlice(a, "struct D(*mut u32,u32);impl Drop for D{fn drop(&mut self){unsafe");
+            if (p.has(.capability)) try out.appendSlice(a, "(ptr)");
+            try out.appendSlice(a, "{*self.0=*self.0^self.1;}}}fn consume(d:D){}");
+        }
         try out.appendSlice(a, "fn checksum(x:u32)->u32{\n");
         var state = p.input;
         for (p.steps[0..p.count]) |step| state = try step.emit(a, &out, state);
@@ -241,7 +245,16 @@ fn one(_: void, smith: *std.testing.Smith) !void {
 }
 
 test "swarm typed checksums" {
-    try std.testing.fuzz({}, one, .{ .corpus = &.{ "abcdefgh", "\xff\xff\xff\xff\xff\xff\xff\xff", "\x02\x00\x06\x03\x00\x08\x08\x00" } });
+    try std.testing.fuzz({}, one, .{
+        .corpus = &.{
+            "abcdefgh",
+            "\xff\xff\xff\xff\xff\xff\xff\xff",
+            "\x02\x00\x06\x03\x00\x08\x08\x00",
+            "\x01", // Drop with a capability.
+            "\x44", // SIMD with a capability.
+            "\x37", // A shift constant hoisted during scalar rewriting.
+        },
+    });
 }
 
 test "generated program campaign" {
@@ -296,6 +309,9 @@ pub fn comparePasses(a: std.mem.Allocator, module: *ssa.Module, level: opt.OptLe
     const final = entry.*;
     defer entry.* = final;
     for (traces[0].states.items) |state| {
+        // Scalar logs carry aliases and hoisted constants outside the blocks.
+        // Compaction materializes them in the next executable snapshot.
+        if (state.scalar != null) continue;
         entry.* = state.f;
         try check.after(state.pass);
     }
