@@ -1459,7 +1459,7 @@ test "rust.body method dereferences, probes, borrows and discharges bounds" {
         .inherent = .{ .trait = null, .self = .i32, .items = &.{Q.func}, .has_defaults = false },
         .impl_rule = .{ .trait = .{ .def = Q.tr, .args = args, .polarity = .positive, .constness = .not, .any_lifetimes = true }, .self = .i32, .items = &.{}, .has_defaults = false },
         .sig = try ts.make(.{ .sig = .{ .tys = tys, .flags = .{}, .abi = .empty } }),
-        .goals = .{try ts.make(.{ .is_trait = .{ .trait = Q.tr, .args = args, .regions = 0, .polarity = .positive, .constness = .not } })},
+        .goals = .{try ts.traitGoal(Q.tr, args)},
     };
     const e: Expr = @fromBackingInt(0);
     var b: hir.Body = undefined;

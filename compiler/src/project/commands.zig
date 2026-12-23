@@ -26,6 +26,7 @@ const Team = @import("../fast/team.zig").Team;
 const ids = @import("../rust/ids.zig");
 const archives = @import("archives.zig");
 const mono = @import("../rust/mono/mod.zig");
+const native = @import("../rust/mono/native.zig");
 const confined = @import("confined.zig");
 const passed = @import("passed.zig");
 const remote = @import("../rust/package/gh_fetch.zig");
@@ -598,6 +599,7 @@ fn done(l: *Library, w: *Io.Writer, stays: bool) void {
 }
 
 pub const BuildOptions = struct {
+    goal: native.Goal = .build,
     limits: []const caps.Limit = &.{},
     caps_default: ?u16 = null,
     rows: ?*Rows = null,
@@ -625,10 +627,18 @@ pub const BuildOptions = struct {
 
     fn parseArgs(args: []const S, allow_dir: bool) ?BuildOptions {
         var o: BuildOptions = .{};
+        var has_goal = false;
         var given = !allow_dir;
         var i: usize = 0;
         while (i < args.len) : (i += 1) {
             const arg = args[i];
+            if (std.mem.eql(u8, arg, "--opt")) {
+                i += 1;
+                if (has_goal or i == args.len) return null;
+                o.goal = std.meta.stringToEnum(native.Goal, args[i]) orelse return null;
+                has_goal = true;
+                continue;
+            }
             if (std.mem.eql(u8, arg, "--target")) {
                 i += 1;
                 if (i == args.len or o.target != null) return null;
@@ -646,6 +656,15 @@ pub const BuildOptions = struct {
             value.* = args[i];
         }
         return o;
+    }
+
+    // Only the executable depends on the goal. Retain the existing key for ordinary builds.
+    fn identity(o: BuildOptions, a: A, target: Target) !S {
+        const prefix: S = switch (o.goal) {
+            .build => "",
+            inline .speed, .size => |goal| @tagName(goal) ++ " ",
+        };
+        return std.fmt.allocPrint(a, "{s}{s}{t} {} {} {} {s} {s}", .{ prefix, if (o.single_package) "package " else "", target, o.tests, o.stored_macros, o.each, o.until orelse "", o.bin orelse "" });
     }
 };
 
@@ -697,6 +716,8 @@ pub const RunOptions = struct {
         var member: ?S = null;
         var i: usize = 0;
         while (i < args.len) : (i += 1) {
+            // Don't remove an option from between --opt and its argument.
+            if (i != 0 and std.mem.eql(u8, args[i - 1], "--opt") and std.mem.startsWith(u8, args[i], "-")) return null;
             if (std.mem.eql(u8, args[i], "-p") or std.mem.eql(u8, args[i], "--package")) {
                 i += 1;
                 if (i == args.len or member != null or args[i].len == 0 or args[i][0] == '-') return null;
@@ -877,7 +898,7 @@ fn runMade(a: A, io: Io, made: Made, asked: TestOptions, args: []const S, w: *Io
         _ = try confined.programPaths(a, io, &env, made.started);
         const guard = try passed.lock(a, io, file);
         defer guard.close(io);
-        const p = try passed.plan(a, io, file, args, &env, asked.rerun, if (made.alone) "." else made.dir);
+        const p = try passed.plan(a, io, file, args, &env, asked.rerun, if (made.alone) "." else made.dir, asked.build.goal);
         if (asked.why) if (p) |x| for (x.record.tests) |t| if (t.outside) |why| try w.print("{s} runs every time: {s}\n", .{ t.path, why });
         if (p) |x| if (x.left != 0) {
             try w.print("{d} {s} not run in {s}: passed before, and nothing they use has changed (--rerun runs them)\n", .{ x.left, if (x.left == 1) "test" else "tests", std.fs.path.basename(file) });
@@ -932,12 +953,12 @@ pub const TestOptions = struct {
     pub fn parse(a: A, args: []const S) !?TestOptions {
         var o: TestOptions = .{};
         var rest: std.ArrayList(S) = .empty;
-        for (args) |arg| {
+        for (args, 0..) |arg, i| {
             const flag = if (std.mem.eql(u8, arg, "--rerun")) &o.rerun else if (std.mem.eql(u8, arg, "--why")) &o.why else {
                 try rest.append(a, arg);
                 continue;
             };
-            if (flag.*) return null;
+            if (flag.* or (i != 0 and std.mem.eql(u8, args[i - 1], "--opt"))) return null;
             flag.* = true;
         }
         o.build = BuildOptions.parse(rest.items) orelse return null;
@@ -974,7 +995,7 @@ fn store(o: BuildOptions) !S {
 /// `home` holds the machine code of earlier builds. Without `lib`, for this machine, it loads the library.
 pub fn make(a: A, io: Io, home: S, lib: ?*Library, o: BuildOptions, workers: *pool.WorkPool, w: *Io.Writer) !Made {
     const target = o.target orelse Target.host orelse return error.GapNativeTarget;
-    var built: Built = .{ .what = try std.fmt.allocPrint(a, "{s}{t} {} {} {} {s} {s}", .{ if (o.single_package) "package " else "", target, o.tests, o.stored_macros, o.each, o.until orelse "", o.bin orelse "" }) };
+    var built: Built = .{ .what = try o.identity(a, target) };
     // The library of a caller has no record of what it used, and `-o` is a place from the current directory.
     // A reused executable has no per-instance capability evidence.
     const audit_caps = o.limits.len != 0 or o.caps_default != null;
@@ -1024,7 +1045,7 @@ pub fn make(a: A, io: Io, home: S, lib: ?*Library, o: BuildOptions, workers: *po
         const own = l.package.plan.units[i].target;
         const name = if (l.package.plan.units[i].harness) try testsOf(a, own) else own.name;
         const policy: ?caps.Policy = if (audit_caps) .{ .limits = o.limits, .default = o.caps_default, .plan = &l.package.plan, .root = i } else null;
-        const p = try checkedProgram(a, io, home, target, l.db, l.package.plan.built[i].?, workers, w, &stopped, &shelf, policy) orelse {
+        const p = try checkedProgram(a, io, home, target, l.db, l.package.plan.built[i].?, workers, w, &stopped, &shelf, policy, o.goal) orelse {
             status = 2;
             continue;
         };
@@ -1095,10 +1116,10 @@ pub const Program = struct { tests: []const mono.footprint.Test = &.{}, image: e
 /// Machine code of everything that `main` reaches, or null after naming each function that has none, also in `stopped`.
 /// The commands and the ladder's run rung both end here.
 pub fn program(a: A, io: Io, home: S, target: Target, db: *session.Database, root: *const names.Crate, workers: ?*pool.WorkPool, w: *Io.Writer, stopped: ?*std.ArrayList(report.Where), shelf: ?*instances.Shelf) !?Program {
-    return checkedProgram(a, io, home, target, db, root, workers, w, stopped, shelf, null);
+    return checkedProgram(a, io, home, target, db, root, workers, w, stopped, shelf, null, .build);
 }
 
-fn checkedProgram(a: A, io: Io, home: S, target: Target, db: *session.Database, root: *const names.Crate, workers: ?*pool.WorkPool, w: *Io.Writer, stopped: ?*std.ArrayList(report.Where), shelf: ?*instances.Shelf, policy: ?caps.Policy) !?Program {
+fn checkedProgram(a: A, io: Io, home: S, target: Target, db: *session.Database, root: *const names.Crate, workers: ?*pool.WorkPool, w: *Io.Writer, stopped: ?*std.ArrayList(report.Where), shelf: ?*instances.Shelf, policy: ?caps.Policy, goal: native.Goal) !?Program {
     const lacks = try names.without(a, &.{root});
     if (lacks.len != 0) {
         try w.print("not built: `{s}`: `{s}` links {s}, which is not on this machine\n", .{ root.options.name, lacks[0].crate, lacks[0].library });
@@ -1143,11 +1164,12 @@ fn checkedProgram(a: A, io: Io, home: S, target: Target, db: *session.Database, 
     const lowered = now();
     if (timing()) std.debug.print("us prepare {d} mono {d} save and verify {d} test footprints {d}\n", .{ (prepared - start) / 1000, (lowered_code - prepared) / 1000, (footprint - lowered_code) / 1000, (lowered - footprint) / 1000 });
     var hits: usize = 0;
-    var image = try @import("../rust/mono/native.zig").compile(a, io, home, target, &product.module, &hits);
+    var image = try native.compileFor(a, io, home, target, &product.module, &hits, goal);
     if (timing()) std.debug.print("native hits {d}/{d}\n", .{ hits, product.module.functions.items.len });
-    switch (image) {
+    // Local names serve profilers and backtraces. Exports and unwind data are separate.
+    if (goal != .size) switch (image) {
         inline else => |*machine| machine.names = try @import("../rust/mono/symbols.zig").of(a, &q, product.owners, machine.fn_byte_offsets.items.len),
-    }
+    };
     if (image == .aarch64_macos) {
         const machine = &image.aarch64_macos;
         for (linked.crates) |c| try @import("../rust/mono/linked.zig").named(a, &q, @backingInt(c.options.id), target.convention(), linked.libraries);
@@ -1170,16 +1192,14 @@ fn missing(a: A, target: Target, db: *session.Database, root: *const names.Crate
         return w.print("not built: `{s}`: {s}\n", .{ root.options.name, product.fault orelse @errorName(err) });
     };
     if (coverage.failures.items.len == 0) return w.print("not built: `{s}`: {s}\n", .{ root.options.name, first });
-    const Cause = struct { reason: S, defs: std.AutoArrayHashMapUnmanaged(ids.Def, usize) = .empty, n: usize = 0 };
+    const Cause = struct { reason: S, locations: std.AutoArrayHashMapUnmanaged(mono.Coverage.Location, void) = .empty, n: usize = 0 };
     var causes: std.StringArrayHashMapUnmanaged(Cause) = .empty;
     for (coverage.failures.items) |f| {
         const reason = try coverage.text(a, f);
         const slot = try causes.getOrPut(a, reason);
         if (!slot.found_existing) slot.value_ptr.* = .{ .reason = reason };
         slot.value_ptr.n += 1;
-        const d = try slot.value_ptr.defs.getOrPut(a, f.def);
-        if (!d.found_existing) d.value_ptr.* = 0;
-        d.value_ptr.* += 1;
+        try slot.value_ptr.locations.put(a, .{ .def = f.def, .site = f.flow_site }, {});
     }
     std.mem.sortUnstable(Cause, causes.values(), {}, struct {
         fn before(_: void, x: Cause, y: Cause) bool {
@@ -1191,15 +1211,11 @@ fn missing(a: A, target: Target, db: *session.Database, root: *const names.Crate
     const library = try session.pinned(a);
     for (causes.values()) |c| {
         try w.print("{d} {s}\n", .{ c.n, c.reason });
-        for (c.defs.keys()) |d| {
-            if (d.isMade()) {
-                try w.writeAll("    in a function that the compiler makes\n");
-                continue;
-            }
-            const home = db.crates[d.crate];
+        for (c.locations.keys()) |location| {
+            const d = location.def;
             try w.writeAll("    ");
-            try path(w, &q, d);
-            if (try home.find(home.row(d).place, null)) |at| {
+            if (d.isMade()) try w.writeAll("in a function that the compiler makes") else try path(w, &q, d);
+            if (try location.find(db.crates)) |at| {
                 if (stopped) |list| try list.append(a, .{ .file = at.file, .line = at.line() });
                 const inside = std.mem.startsWith(u8, at.file, library);
                 try w.print("  {s}:{d}", .{ if (inside) at.file[library.len - "library".len ..] else at.file, at.line() });
@@ -1226,6 +1242,33 @@ test "rust.check build options name one directory, one program and one output" {
     try t.expectEqualStrings("y", o.output.?);
     try t.expectEqual(.aarch64_linux, BuildOptions.parse(&.{ "--target", "aarch64-unknown-linux-gnu" }).?.target.?);
     for ([_][]const S{ &.{ "a", "b" }, &.{"--bin"}, &.{"--release"}, &.{ "--target", "wasm32-wasip1" }, &.{ "-o", "x", "-o", "y" } }) |bad| try t.expect(BuildOptions.parse(bad) == null);
+}
+
+test "native optimization goals select distinct executable records across build, run and test" {
+    const t = std.testing;
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const default = BuildOptions.parse(&.{}).?;
+    try t.expectEqual(native.Goal.build, default.goal);
+    const key = try default.identity(a, .aarch64_linux);
+    var keys: std.EnumArray(native.Goal, S) = undefined;
+    for (std.enums.values(native.Goal)) |goal| {
+        const args = &.{ "--opt", @tagName(goal) };
+        const build_opts = BuildOptions.parse(args).?;
+        try t.expectEqual(goal, build_opts.goal);
+        try t.expectEqual(goal, (try RunOptions.parse(a, args)).?.build.goal);
+        try t.expectEqual(goal, (try TestOptions.parse(a, args)).?.build.goal);
+        const id = try build_opts.identity(a, .aarch64_linux);
+        try t.expectEqual(goal == .build, std.mem.eql(u8, key, id));
+        keys.set(goal, id);
+    }
+    try t.expect(!std.mem.eql(u8, keys.get(.size), keys.get(.speed)));
+    for ([_][]const S{ &.{"--opt"}, &.{ "--opt", "fast" }, &.{ "--opt", "build", "--opt", "speed" }, &.{ "--opt", "--rerun", "size" }, &.{ "--opt", "--grant", "net", "speed" } }) |bad| {
+        try t.expectEqual(null, BuildOptions.parse(bad));
+        try t.expectEqual(null, try RunOptions.parse(a, bad));
+        try t.expectEqual(null, try TestOptions.parse(a, bad));
+    }
 }
 
 test "rust.check workspace checks all targets and dependencies, separating faults from gaps" {
@@ -1833,7 +1876,7 @@ const Trial = struct {
         return made;
     }
     fn outcomes(t: *Trial, made: Made, prefix: S, count: usize) !S {
-        const p = (try passed.plan(t.a, std.testing.io, made.programs[0], &.{}, &try confined.environment(t.a), false, made.dir)).?;
+        const p = (try passed.plan(t.a, std.testing.io, made.programs[0], &.{}, &try confined.environment(t.a), false, made.dir, .build)).?;
         var orders: std.ArrayList(S) = .empty;
         for (p.record.passed) |pass| for (pass.inputs) |q| {
             if (std.mem.startsWith(u8, q.given, prefix)) try orders.append(t.a, q.given);
@@ -1855,7 +1898,7 @@ const Trial = struct {
         for (0..18) |i| {
             const folder = try passed.room(t.a, io, file);
             defer Io.Dir.cwd().deleteTree(io, folder) catch unreachable;
-            const p = (try passed.plan(t.a, io, file, &.{"t_print_"}, &try confined.environment(t.a), true, made.dir)).?;
+            const p = (try passed.plan(t.a, io, file, &.{"t_print_"}, &try confined.environment(t.a), true, made.dir, .build)).?;
             try passed.tell(t.a, io, file, p, folder, &.{});
             const args: []const S = switch (i) {
                 0 => &.{ "t_print_", "--test-threads=1" },
@@ -1888,7 +1931,7 @@ const Trial = struct {
     }
     /// The tests that would run are `names`, in any order.
     fn runs(t: *Trial, made: Made, wants: []const S) !void {
-        const p = (try passed.plan(t.a, std.testing.io, made.programs[0], &.{}, &try confined.environment(t.a), false, made.dir)) orelse return error.SkipZigTest;
+        const p = (try passed.plan(t.a, std.testing.io, made.programs[0], &.{}, &try confined.environment(t.a), false, made.dir, .build)) orelse return error.SkipZigTest;
         var ran: std.ArrayList(S) = .empty;
         for (p.record.tests, p.leave) |x, leave| if (!leave) try ran.append(t.a, x.path);
         var wanted: std.ArrayList(S) = .empty;
@@ -1982,7 +2025,7 @@ test "rust.check tests run again only when something they can reach changed, and
         const file = made.programs[0];
         try trial.tmp.dir.createDirPath(t.io, "told");
         try trial.tmp.dir.writeFile(t.io, .{ .sub_path = "told/log", .data = "ok t_word\nfailed t_add\n" });
-        const again = (try passed.plan(a, t.io, file, &.{ "t_add", "t_word", "t_dyn" }, &try confined.environment(a), true, made.dir)).?;
+        const again = (try passed.plan(a, t.io, file, &.{ "t_add", "t_word", "t_dyn" }, &try confined.environment(a), true, made.dir, .build)).?;
         try passed.learn(a, t.io, file, &again, try trial.tmp.dir.realPathFileAlloc(t.io, "told", a));
         // Even "ok" is incomplete without its record of inputs.
         try trial.runs(made, &.{ always, "t_add t_dyn t_word" });
@@ -2014,7 +2057,7 @@ test "rust.check tests run again after a bare atomic spin loses the fixed world"
     , &out.writer);
     const env = try confined.environment(a);
     for ([_]bool{ true, false }) |fixed| {
-        const p = (try passed.plan(a, t.io, made.programs[0], &.{}, &env, false, made.dir)) orelse return error.SkipZigTest;
+        const p = (try passed.plan(a, t.io, made.programs[0], &.{}, &env, false, made.dir, .build)) orelse return error.SkipZigTest;
         try t.expectEqual(fixed, p.record.tests[0].fixed);
         try t.expectEqual(fixed, p.record.tests[0].outside == null);
         try t.expectEqual(1, p.rest);
@@ -2202,7 +2245,7 @@ test "pkgs: a renamed Rust 2015 library is limited after a warm unguarded build"
     try tmp.dir.createDirPath(t.io, "app/dep/src");
     try tmp.dir.writeFile(t.io, .{ .sub_path = "app/Cargo.toml", .data = "[package]\nname='app'\nversion='1.0.0'\nedition='2024'\n[dependencies]\nalias={package='old-dep',path='dep'}\n" });
     try tmp.dir.writeFile(t.io, .{ .sub_path = "app/dep/Cargo.toml", .data = "[package]\nname='old-dep'\nversion='1.0.0'\nedition='2015'\n" });
-    try tmp.dir.writeFile(t.io, .{ .sub_path = "app/dep/src/lib.rs", .data = "extern \"C\" { fn getpid() -> i32; } extern \"C\" fn pid() -> i32 { unsafe { getpid() } } pub extern \"C\" fn value() -> i32 { pid() }" });
+    try tmp.dir.writeFile(t.io, .{ .sub_path = "app/dep/src/lib.rs", .data = "extern \"C\" { #[cfg_attr(windows, link_name=\"_getpid\")] fn getpid() -> i32; } extern \"C\" fn pid() -> i32 { unsafe { getpid() } } pub extern \"C\" fn value() -> i32 { pid() }" });
     try tmp.dir.writeFile(t.io, .{ .sub_path = "app/src/main.rs", .data = "#![no_main]\n#[unsafe(no_mangle)] extern \"C\" fn main() -> i32 { let _ = alias::value(); 0 }" });
     const dir = try tmp.dir.realPathFileAlloc(t.io, "app", a);
     var out: Io.Writer.Allocating = .init(a);

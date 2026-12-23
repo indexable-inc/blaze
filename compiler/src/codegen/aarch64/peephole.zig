@@ -126,6 +126,16 @@ fn pair(a: u32, b: u32) ?u32 {
     if (rd(a) == rd(b) or (rn(a) != 31 and rd(a) == rn(a))) return null;
     return enc.ldp64(rd(a), rd(b), rn(a), off);
 }
+// Hoist the second access over one scratch-register copy. Stores can
+// consume the original source directly. Loads cannot change the copy.
+fn pairAcrossMove(a: u32, copy: u32, b: u32) ?u32 {
+    const dst = rd(copy);
+    if (dst >= 18 or dst == rn(b) or dst == rm(copy)) return null;
+    const access = Access.decode(b) orelse return null;
+    if (access.load and (rd(b) == dst or rd(b) == rm(copy))) return null;
+    const forwarded = if (rd(b) == dst) (b & ~@as(u32, 31)) | rm(copy) else b;
+    return pair(a, forwarded);
+}
 fn flagsDead(words: []const u32) bool {
     for (words[0..@min(words.len, 12)]) |w| {
         if (w == enc.RET or w & 0xff800000 == 0xf1000000 or w & 0xff200000 == 0xeb000000) return true;
@@ -249,6 +259,19 @@ pub fn optimize(allocator: std.mem.Allocator, words: []u32, rounding: Rounding, 
                 out += 1;
                 i += 2;
                 continue;
+            }
+            if (move(b) and w.len >= 3 and entries[i + 2].incoming == 0) {
+                if (pairAcrossMove(a, b, w[2])) |fused| {
+                    words[out] = fused;
+                    words[out + 1] = b;
+                    map[i + 1] = out + 1;
+                    map[i + 2] = out + 1;
+                    entries[i + 1].inside = true;
+                    entries[i + 2].inside = true;
+                    out += 2;
+                    i += 3;
+                    continue;
+                }
             }
             if (rn(a) == 31 and rn(b) == 31) {
                 if (Access.decode(a)) |store| if (Access.decode(b)) |load| {
