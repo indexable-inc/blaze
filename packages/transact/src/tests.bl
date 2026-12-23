@@ -232,3 +232,66 @@ fn stop_at_each_write_and_between_delivery_and_ack() {
         }
     }
 }
+
+#[derive(Clone, Copy, Debug)]
+struct Register(Option<converge::Latest<u8>>);
+
+impl crate::State for Register {
+    type Key = ();
+    type Value = converge::Latest<u8>;
+    type Input = u8;
+    type Error = ();
+    type Mail = ();
+    type Query = ();
+    type Answer = ();
+
+    fn get(&self, _: ()) -> Option<Self::Value> { self.0 }
+    fn put(&mut self, _: (), next: Option<Self::Value>) -> Result<(), ()> {
+        self.0 = next;
+        Ok(())
+    }
+    fn query(&self, _: ()) {}
+}
+
+pure fn publish(tx: &mut crate::Tx<Register,1>, value: u8) -> Result<(), crate::Error<Register>> {
+    let stamp = converge::Stamp { tick: u64::from(value), replica: 1 };
+    tx.merge((), converge::Latest { stamp, value })
+}
+
+#[test]
+fn blind_joins_pass_and_the_loser_remains_in_history() {
+    let mut log = [None; 3];
+    let start = converge::Latest { stamp: converge::Stamp { tick: 1, replica: 1 }, value: 1 };
+    let mut main = crate::Name::new(1, Register(Some(start)), &mut log);
+    let slow = main.preview(publish, 2).unwrap();
+    main.land(publish, 3).unwrap();
+    let index = main.commit(slow).unwrap();
+    let record = main.log()[index].unwrap();
+    assert!(!record.retried());
+    assert_eq!(record.input(), 2);
+    assert_eq!(record.read().0.unwrap().value, 3);
+    assert_eq!(record.reads().count(), 0);
+    main.undo(0).unwrap();
+    assert_eq!(main.read().0.unwrap().value, 2);
+}
+
+#[test]
+fn nested_branches_reuse_unchanged_answers() {
+    let mut log = [None; 3];
+    let mut a = [None; 2];
+    let mut b = [None; 2];
+    let mut scratch = [None; 2];
+    let mut root = Name::new(1, empty(), &mut log);
+    let mut parent = root.branch(2, &mut a);
+    let mut child = parent.branch(3, &mut b);
+    parent.land(set, (0, 0, 1)).unwrap();
+    child.land(reserve, (1, 0, 2)).unwrap();
+    root.land(set, (7, 0, 5)).unwrap();
+    assert_eq!(parent.follow(&root, &mut scratch).unwrap(), 0);
+    assert_eq!(child.follow(&parent, &mut scratch).unwrap(), 0);
+    let view = child.read();
+    assert_eq!(view.rows[7], Some(5));
+    assert_eq!(view.rows[0], Some(1));
+    assert_eq!(view.rows[1], Some(2));
+    assert!(child.log()[0].unwrap().changes().eq([(1, Some(2))]));
+}

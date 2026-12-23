@@ -157,15 +157,26 @@ impl<S: State, const N: usize> Tx<S,N> {
 }
 
 impl<S: State, const N: usize> Trace<S,N> {
+    fn written(&self, i: usize) -> Option<S::Key> {
+        if !self.live[i] { return None; }
+        match self.steps[i] {
+            Some(Step::Write(k, _, _) | Step::Join(k, _, _, _)) => Some(k),
+            Some(Step::Save | Step::Keep | Step::Restore | Step::Saw(_) |
+                Step::Failed(_, _) | Step::Send(_)) | None => None,
+        }
+    }
+
+    fn keys(&self) -> impl Iterator<Item = S::Key> + '_ {
+        (0..self.len).filter_map(move |i| {
+            let key = self.written(i)?;
+            if (0..i).any(|j| self.written(j) == Some(key)) { None } else { Some(key) }
+        })
+    }
+
     fn check(&self, before: &S) -> Result<(), Error<S>> {
         if self.full { return Err(Error::TraceFull); }
-        for i in 0..self.len {
-            if !self.live[i] { continue; }
-            if let Some(Step::Write(k, _, _) | Step::Join(k, _, _, _)) = self.steps[i] {
-                let seen = (0..i).any(|j| self.live[j] &&
-                    matches!(self.steps[j], Some(Step::Write(key, _, _) | Step::Join(key, _, _, _)) if key == k));
-                if !seen { self.state.always(before, k).map_err(Error::Rejected)?; }
-            }
+        for k in self.keys() {
+            self.state.always(before, k).map_err(Error::Rejected)?;
         }
         Ok(())
     }
@@ -230,6 +241,20 @@ impl<S: State, const N: usize> Record<S,N> {
     pub fn read(&self) -> S { self.tx.state }
     pub fn retried(&self) -> bool { self.retried }
     pub fn input(&self) -> S::Input { self.input }
+
+    /// One final value per written identity, in first-write order.
+    /// An absent value is a deletion. Also available on a preview.
+    pub fn changes(&self) -> impl Iterator<Item = (S::Key, Option<S::Value>)> + '_ {
+        self.tx.keys().map(move |k| (k, self.tx.state.get(k)))
+    }
+
+    pub fn reads(&self) -> impl Iterator<Item = Read<S>> + '_ {
+        self.tx.steps[..self.tx.len].iter().flatten().filter_map(|event| match *event {
+            Step::Saw(r) => Some(r),
+            Step::Write(k, v, _) | Step::Failed(k, v) => Some(Read::Key(k, v)),
+            Step::Join(_, _, _, _) | Step::Save | Step::Restore | Step::Keep | Step::Send(_) => None,
+        })
+    }
 
     fn run(owner: u64, base: u64, state: S, f: Body<S,N>, input: S::Input) -> Result<Self, Error<S>> {
         let mut tx = Tx::new(state);
@@ -325,14 +350,8 @@ impl<'a, S: State, const N: usize> Name<'a,S,N> {
             state = next;
         }
         let mut tx = Tx::new(self.head);
-        for i in (0..record.tx.len).rev() {
-            if !record.tx.live[i] { continue; }
-            match record.tx.steps[i] {
-                Some(Step::Write(k, _, _) | Step::Join(k, _, _, _)) => tx.put(k, state.get(k))?,
-                Some(Step::Send(_)) => return Err(Error::Delivery),
-                Some(Step::Save | Step::Keep | Step::Restore | Step::Saw(_) | Step::Failed(_, _)) | None => {}
-            }
-        }
+        if (0..record.tx.len).any(|i| record.mail(i).is_some()) { return Err(Error::Delivery); }
+        for k in record.tx.keys() { tx.put(k, state.get(k))?; }
         let tx = tx.trace;
         tx.check(&self.head)?;
         self.append(Record { owner: self.id, base: self.revision, body: None,
