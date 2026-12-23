@@ -130,7 +130,7 @@ fn expand_dirs_and_package_of_resolve_nested_crates() {
 
     let w1 = r#"
 [workspace]
-members = ["crates/*", "crates/std/*", "crates/blaze/*/*", "scripts"]
+members = ["crates/*", "crates/std/*", "crates/blaze/*/*", "utilities"]
 exclude = ["crates/blaze/engine/blaze-hvbox", "crates/blaze", "crates/std", "crates/apps", "crates/poc"]
 "#;
     let w2 = r#"
@@ -152,7 +152,7 @@ exclude = ["../crates/apps/harness/vendor"]
     put("crates/apps/harness/vendor/Cargo.toml", "[package]\nname = \"vendor-root\"\n");
     put("crates/poc/blaze-cad/Cargo.toml", "[package]\nname = \"blaze-cad\"\n");
     put("crates/poc/blaze-cad/src/lib.rs", "");
-    put("scripts/Cargo.toml", "[package]\nname = \"scripts\"\n");
+    put("utilities/Cargo.toml", "[package]\nname = \"utilities\"\n");
 
     // A rewritten source still present in the checkout earns no move credit.
     let mut since = Since::default();
@@ -170,7 +170,7 @@ exclude = ["../crates/apps/harness/vendor"]
             "crates/flat-one".to_owned(),
             "crates/poc/blaze-cad".to_owned(),
             "crates/std/blaze-std".to_owned(),
-            "scripts".to_owned(),
+            "utilities".to_owned(),
         ])
     );
 

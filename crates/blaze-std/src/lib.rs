@@ -132,12 +132,14 @@
     fn_static,
     freeze,
     generic_atomic,
+    intrinsics,
     macro_attr,
     marker_trait_attr,
     negative_impls,
     portable_simd,
     register_tool,
     rustc_attrs,
+    specialization,
     thread_local,
     type_info,
     unsize
@@ -260,6 +262,10 @@ pub mod reflect;
 pub mod flat;
 /// Macro-free formatting to text, byte sinks and output streams.
 pub mod fmt;
+pub mod assert;
+pub use assert::assert;
+pub use blaze_text::{Parts, Text};
+pub use out::{eprint, panic, print, todo, unreachable};
 /// Query-planned columnar SoA DataFrame engine with projection/predicate pushdown and filter fusion.
 pub mod frame;
 pub mod fs;
@@ -1096,7 +1102,7 @@ pub use crate::{
     eval::Eval,
     fmt::{
         ByteSink, DebugVal, FmtArg, FmtArgs, FmtArity, FmtError, FmtInput, FmtSpec, FmtSpecError,
-        PlaceholderKind, PrintError, dbg, format, format_into, format_to, format_to_bytes, print,
+        PlaceholderKind, PrintError, dbg, format, format_into, format_to, format_to_bytes,
         println, validate_fmt,
     },
     io::{Io, Missing, Offers},

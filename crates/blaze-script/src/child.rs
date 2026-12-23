@@ -1,6 +1,5 @@
 //! A program run with its whole environment given, its outputs to files, under a deadline that
-//! kills its whole process group: how a script that times a program (`in_process`) or checks
-//! that it works (`smoke`) runs it. Reaped with `wait4`, so the kernel's peak resident memory
+//! kills its whole process group. Reaped with `wait4`, so the kernel’s peak resident memory
 //! and CPU time of the child come back with its exit status.
 //!
 //! The child leads a process group of its own, so the kill at the deadline takes what it

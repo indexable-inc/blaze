@@ -457,29 +457,35 @@ pub const Dispatch = struct {
 const ssa = @import("../../ir/ssa/mod.zig");
 pub const Assertions = @import("../code/dispatch.zig").Assertions;
 
+const LangItem = @import("../types/query.zig").LangItem;
+/// The function that a failed assertion calls.
+pub fn failed(q: *Worker, message: @FieldType(@FieldType(g.Terminator, "assert"), "message")) !Def {
+    return switch (message) {
+        .bounds => q.lang(.panic_bounds_check),
+        .misaligned => q.lang(.panic_misaligned_pointer_dereference),
+        .null_pointer => q.lang(.panic_null_pointer_dereference),
+        .div_by_zero => q.lang(.panic_const_div_by_zero),
+        .rem_by_zero => q.lang(.panic_const_rem_by_zero),
+        .overflow_neg => q.lang(.panic_const_neg_overflow),
+        .overflow => |op| switch (op) {
+            inline .add, .sub, .mul, .div, .rem, .shl, .shr => |known| q.lang(@field(LangItem, "panic_const_" ++ @tagName(known) ++ "_overflow")),
+            .bit_xor, .bit_and, .bit_or, .eq, .lt, .le, .ne, .ge, .gt, .cmp, .offset => return error.InvalidOverflowCheck,
+        },
+        .invalid_enum => return error.GapInvalidValuePanic,
+        .resumed => |ended| switch (ended) {
+            .task_returned => q.lang(.panic_const_async_fn_resumed),
+            .task_panicked => q.lang(.panic_const_async_fn_resumed_panic),
+            .gen_panicked => q.lang(.panic_const_gen_fn_none_panic),
+        },
+    } orelse error.GapPanicRuntime;
+}
+
 pub fn assertions(queue: anytype, b: g.Body, depth: u32) !?*Assertions {
     var result: ?*Assertions = null;
     for (b.blocks, 0..) |block, idx| {
         if (block.terminator != .assert) continue;
         const message = block.terminator.assert.message;
-        const hook = switch (message) {
-            .bounds => queue.q.lang(.panic_bounds_check),
-            .misaligned => queue.q.lang(.panic_misaligned_pointer_dereference),
-            .null_pointer => queue.q.lang(.panic_null_pointer_dereference),
-            .div_by_zero => queue.q.lang(.panic_const_div_by_zero),
-            .rem_by_zero => queue.q.lang(.panic_const_rem_by_zero),
-            .overflow_neg => queue.q.lang(.panic_const_neg_overflow),
-            .overflow => |op| switch (op) {
-                inline .add, .sub, .mul, .div, .rem, .shl, .shr => |known| queue.q.lang(@field(@import("../types/query.zig").LangItem, "panic_const_" ++ @tagName(known) ++ "_overflow")),
-                .bit_xor, .bit_and, .bit_or, .eq, .lt, .le, .ne, .ge, .gt, .cmp, .offset => return error.InvalidOverflowCheck,
-            },
-            .invalid_enum => return error.GapInvalidValuePanic,
-            .resumed => |ended| switch (ended) {
-                .task_returned => queue.q.lang(.panic_const_async_fn_resumed),
-                .task_panicked => queue.q.lang(.panic_const_async_fn_resumed_panic),
-                .gen_panicked => queue.q.lang(.panic_const_gen_fn_none_panic),
-            },
-        } orelse return error.GapPanicRuntime;
+        const hook = try failed(queue.q, message);
         const key = if (message == .bounds) try boundsCheck(queue, depth) else key: {
             const item = try queue.ts.make(.{ .fn_def = .{ .def = hook, .args = T.no_args } });
             try queue.demand(item, depth + 1);

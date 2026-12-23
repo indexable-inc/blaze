@@ -2,12 +2,14 @@
 status: record
 summary: "Memory is slow, so shrink the struct you have most of, using five repeatable tricks."
 date: 2026-12-23
+---
+<!--
 url: https://podcast.josherich.me/podcast/andrew-kelley-practical-data-oriented-design-dod
 author: Andrew Kelley
 year: 2021
 principles: [5]
 stance: partly
----
+-->
 # A Practical Guide to Applying Data-Oriented Design
 
 This is a transcript of a talk. A processor waits far longer for memory than for arithmetic, so the

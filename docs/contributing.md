@@ -26,7 +26,6 @@ one level down:
     catalog/                  the Blazepkgs catalog
     tools/                    what checks and measures blaze: dev/ (the `dev` command), ratchets/, astlog/, pins/ (the
                               pinned toolchain), lean/ (the proofs) and harness/ (test harnesses and fixtures)
-    scripts/                  the older checks, run with `blaze run -p scripts`
     docs/                     these documents; docs/plan.md and docs/plan/ the plan, bounds, decisions
                               and design specs; docs/future/ plans not started; fed1eb428d:docs/reports/
                               historical working reports; docs/licenses/ NOTICE and the license texts of
@@ -93,56 +92,18 @@ Borrow a slice or write into the caller's buffer when possible. For owned storag
 on growth. The vector stores zero allocator bytes. Use `blaze_own::cap::BrandedVec<'id, T>`
 when the type must tie growth and teardown to one allocator.
 
-The [allocation gate](../scripts/src/bin/allocs.rs) allows a new crate no
-`// alloc:` comments or `allow`/`expect` exemptions for `blaze::implicit_allocator` outside tests.
-Existing limits in `tools/ratchets/alloc-sites.txt` can only shrink. The gate starts
-enforcing the `Global` limits once the last `// alloc:` comment is gone.
-
 A function that can fail returns an error type of its module: an enum or struct naming what
 failed and the thing it failed on, with `Display` (rule `errors-name-the-thing`), never
 `Result<_, String>`, `&str`, `Box<dyn Error>` or `anyhow`, which the caller can't match on and
-which can't take an allocator. The gate holds this by crate, from the text, until blaze checks
-its own crates with `blaze::untyped_error`: each crate's signatures with such an error, and its
-type aliases of such a `Result`, equal its row in
-`tools/ratchets/untyped-errors.txt`, which only shrinks, and a crate with no row is
-held to none; a change over its row is refused with the new sites named
-(`scripts/src/bin/untyped.rs`).
+which can't take an allocator.
 
 blaze depends on no third-party crate in the end: every crate depends only on crates of this
 workspace, and a new crate starts at none (`docs/plan/design/bottom.md`, "Also decided on
-2026-11-15"). The gate holds the way there by crate: each workspace crate's third-party packages
-in its normal and build dependencies, in its dev-dependencies only, and in the closure they reach
-through the workspace's manifests and `Cargo.lock` equal its row in
-`tools/ratchets/third-party.txt`, which only shrinks, and a crate with no row is held to none. A
-fork under `vendor/` counts as third-party unless its manifest says
-`[package.metadata.blaze] ours = true`. A change over its row is refused with the new packages and
-the manifest lines they came in by (`scripts/src/bin/thirdparty.rs`); `docs/plan/third-party.md`
-says what replaces each.
+2026-11-15"). [Third-party packages](plan/third-party.md) lists replacements.
 
 blaze's own code uses no `std` and no `alloc` in the end: a crate is `#![no_std]` on `core`, takes
 its collections from blaze-own and blaze-hash, and is passed its allocator (the same decision; rule
-nothing-ambient). The gate holds the way there by crate, outside test code: the lines naming
-`std` and those naming `alloc` as a path's first segment, 1 when the crate's root lacks
-`#![no_std]`, and the lines naming a `std` or `alloc` collection (`Vec`, `Box`, `String`, `Rc`,
-`Arc`, the `BTree*`, `VecDeque`, `BinaryHeap`, `HashMap`, `HashSet`) written bare and not imported
-from blaze-own, blaze-mem or blaze-hash, or under `std::`/`alloc::`, equal its row in
-`tools/ratchets/std-alloc.txt`, which only shrinks; a crate with no row is held to 0 in every
-column. It reads the text, resolving no names: a rename, `vec!`, `format!` and a prelude use of
-`alloc` with no path are missed, and its usage lists the rest
-(`scripts/src/bin/ambient.rs`); blaze's lints are the definition once blaze checks its own crates.
-
-Code may move between crates (splitting a crate that grew too large) under every one of these
-per-crate lists. Against the base, a crate's row may rise only by what files moved in whole from
-other crates held at the base, and must fall by what files moved out held there; a moved file may
-not hold more than it held at the base. A move is what git finds a rename (`git diff -M`), never
-declared by hand, so the tree's sum never rises, and a file that is only alike gets no credit. A
-crate held at 0 whatever its row stays there. The rule has one
-home, `blaze_script::ratchet::Moves`. After a split, run each list's write command; the lists
-whose write never raises a row (`heap-write`, `reach-write`, `sansio-write`)
-take `base` too (`{"command": "sansio-write", "base": "<rev>"}`), and then hold the receiving
-crate at what moved in. A split's new crate
-root is a new file, so it must already be `#![no_std]` and pass the per-crate checks, or the list
-refuses it.
+nothing-ambient).
 
 blaze's machinery stays out of the front end, in crates of its own: the code generator's backends, object and debug-info
 writing, the linker, the cargo drop-in, the store and the remote,
@@ -163,7 +124,7 @@ blaze supports one toolchain, the latest nightly, pinned by date in `tools/pins/
 Rust is not a separate target: what a stable release builds, the nightly builds. The pin is written in that
 one file; everything else reads it or is written from it:
 
-- `tools/pins/rust.txt` (by `blaze run -q -p scripts --bin toolchain_pins -- '{"write": true}'`): the
+- `tools/pins/rust.txt` records the
   sha256 and size of each file blaze downloads as its own toolchain, the nightly's `rustc -V`
   line and its rust-lang/rust commit. A rustc is taken for the pinned one by that whole line,
   since every nightly of a release has the same number.
@@ -174,14 +135,13 @@ one file; everything else reads it or is written from it:
   the Rust ABI in the code generator, `vtable.rs`, `type_id.rs`, symbol names (v0) in
   `symbols.rs`, the intrinsics and lang items, the test harness's call into libtest.
 - Rust reads every pinned fact from `crates/blaze-pins` (constants parsed at compile time from
-  `tools/pins/`, [tools/pins/README.md](../tools/pins/README.md)) and `scripts/src/bin/toolchain_pins.rs` writes
-  `tools/pins/rust.txt`; no copy of a pinned value is kept anywhere else.
+  `tools/pins/`, [tools/pins/README.md](../tools/pins/README.md)).
 - `Cargo.toml`'s `rust-version`.
 
 ### Moving to a newer nightly
 
 Follow [Moving the pin](toolchain.md#moving-the-pin) to update `tools/pins/toolchain`, regenerate
-`tools/pins/rust.txt` with `scripts/src/bin/toolchain_pins.rs`, and refresh the library and lint registry.
+`tools/pins/rust.txt`, and refresh the library and lint registry.
 Then verify the new pin.
 
 1. Refresh `tools/pins/answers/rustc.json` and the CPU table
@@ -192,8 +152,7 @@ Then verify the new pin.
    `rustc_abi`'s renamed layout calls, vectors of at most 128 bits passed in registers on
    x86-64 and AArch64, Windows x64's rule for zero-sized types, the `f16b` and `ppcf128`
    layouts, libtest's new entry `test_main_env_args` and the intrinsic `abort_immediate`.
-3. Check `tools/pins/rust.txt` with `blaze run -q -p scripts --bin toolchain_pins -- '{}'` and run
-   the gate's quick checks on the Mac.
+3. Compare `tools/pins/rust.txt` with the nightly manifest and run `dev gate`.
 4. The full tier re-measured at the new commit: the crates' own test suites.
 5. One commit for the bump, landed like any other change.
 
@@ -233,8 +192,8 @@ settle, follow the profiling steps in the [compiler skill](../.agents/skills/com
 - The checks, on the platform you have. Say which platforms you did not run. In `compiler/`, `zig build quick` is what a
   pull request runs, and `zig build test` is the whole suite, which runs on [all four systems](harness.md#ci) after the merge.
   The labels `ci:windows`, `ci:macos`, `ci:linux` and `ci:all` run it before.
-- For a change under `crates/`: `blaze check .` from the root and `blaze test DIR` for each crate you changed. CI runs
-  neither these nor the checks in `tools/gate.txt`. Compare failures with `tools/harness/known-failures.toml`
+- For a change under `crates/`, run `blaze check .` from the root and `blaze test DIR` for each crate you changed.
+  CI skips these checks. Compare failures with `tools/harness/known-failures.toml`
   ([harness.md](harness.md#ci)).
 - For anything that changes numbers in [results.md](results.md): the command, the commit
   and the machine, so the entry can be replaced and not just appended to.
@@ -247,14 +206,7 @@ under `fed1eb428d:docs/reports/` do this and it is the reason they can be used.
 Check code as it is written, one commit at a time and only the packages it touches. An error then comes back while the
 change is small. In `compiler/`, `zig build check` typechecks and `zig build test -Dfilter=TOPIC` tests one topic.
 
-Under `crates/`, `scripts/src/bin/changed.rs` names the packages that a change touches and those that depend on them,
-each after what it needs, so the first error is the earliest cause:
-
-    blaze check .
-    blaze run -q -p scripts --bin changed -- '{"base": "origin/main", "print": "packages"}'
-
-Then run `blaze test DIR` on the folder of each package that it names. `"dependents": false` names only the touched ones, for a first
-answer.
+Under `crates/`, start with `blaze test DIR` for the crate you edited, then test its dependents.
 
 ### Scripts that run commands
 
@@ -286,10 +238,8 @@ New plans declare `phase: unstarted`, `partial` or `unwired`. The last two requi
 headings. List proposed paths under `unbuilt` and mention them in backticks. In that section
 keep them under a `Not built:` or `Unbuilt:` bullet. Move a path out of `unbuilt` once it exists.
 
-`blaze run -q -p scripts --bin docs -- check` checks relative links, current and plan anchors,
-repository paths, settings and the index. See `scripts/src/bin/docs.rs` for the exact rules.
-Update affected current docs with the change. Regenerate the index with
-`blaze run -q -p scripts --bin docs -- write`.
+`dev docs check` checks front matter and the index. Update affected docs with the change,
+verify links and paths, then regenerate the index with `dev docs write`.
 
 ## Working in parallel
 

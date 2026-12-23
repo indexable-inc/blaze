@@ -9,8 +9,13 @@ applicable stages work and link the exact Zig test name to its file.
 
 | Feature | Written form | State | Test |
 |---|---|---|---|
+| User macros | `blaze-2027` refuses definitions and calls before expansion. The writer's edition and the defining crate decide. Only macros of core, alloc and std stay. | pending verification | [rust.names the writer's edition and resolved crate decide which macros may run](tests/solve.zig) |
 | Callback parameters | In `blaze-2027`, `f: fn(A) -> B` means `f: impl Fn(A) -> B` and `move f: fn(A) -> B` means `move f: impl FnOnce(A) -> B`. A row limits the callback. `mut f` still lends a writable pointer slot. | pending verification | [rust.ownership callback parameters accept captures, items and pointers](tests/ownership.zig) |
-| Typed string literals | `ls("src")` calls the expected type's `#[blaze::literal]` constructor in a constant in `blaze-2027` | names, items, body, flow, code | [rust.body literal only converts tokens with a known expectation](tests/body/literal.zig) |
+| [Found names](../../../docs/plan/design/found-names.md) | `HashMap::new()` without `use` when only one item fits in `blaze-2027` | pending | [rust.names found names consider std and direct dependencies together](tests/solve.zig) |
+| Constant text literals | In `blaze-2027`, `ls("src")` can call a `#[blaze::literal] const fn` on the expected type | names, items, body, flow, code | [rust.body literal only converts tokens with a known expectation](tests/body/literal.zig) |
+| Literal constructors | In `blaze-2027`, one per type for text, lists and whole numbers. A non-constant call contributes its effects to the caller. | pending verification | [rust.body literal selects by kind and passes the element expectation](tests/body/literal.zig), [rust.body literal charges the caller for the constructor's effects](tests/body/literal.zig) |
+| Empty exits | In `blaze-2027`, falling through or a bare `return` calls `Try::from_output(())` for a known return type with unit output | pending verification | [rust.ownership omitted exits call the user's Try implementation](tests/ownership.zig) |
+| Collection methods | Import `bstd::prelude::blaze_2027::*`. `v.map(f)` borrows and `v.len()` stays available. Options and arrays keep their inherent `map`. Iterators use `Iterator::map`. If the reference itself is an iterator, qualify `Items::map` or `Iterator::map`. | library only, prelude integration pending | [borrowed_pipeline and iterator_precedes_borrow](../../../crates/blaze-std/src/iter/items/tests.rs), [borrowed_vector](../../../crates/blaze-std/src/prelude.rs) |
 | Omitted type | `.Foo`, `.Foo(x)`, `.Foo { a }`, `.{ a: 1, .. }` in expressions and patterns, every edition; the expected type's variants, inherent constants and inherent functions only. `return .Foo` and `break .Foo` need the blaze edition, where older ones read a field access; after a block statement `.foo` is still a method call; a constant is refused as a pattern | syntax, body, flow | [rust.ext_safe a path without its type takes the expected type][safe] |
 | Default field values | `struct S { a: i32 = 1 }`, `S { .. }`; not for enum variants | names, body, flow | [rust.ext_safe a path without its type takes the expected type][safe] |
 | [Open and sealed](../../../docs/plan/design/open-and-sealed.md) | Public by default, `sealed struct` and `sealed union` in `blaze-2027` | pending | — |
@@ -54,14 +59,19 @@ applicable stages work and link the exact Zig test name to its file.
 | Row shorthand | `f(.a > .b)` means `f(\|row\| row.a > row.b)` in every edition; not as a macro's `$e:expr` | syntax, body, flow, code | [rust.ext_row argument closures and omitted types run natively](tests/row.zig) |
 | Scaled literals | `10k`, `2MB`, `4KiB`, `1.5k` are untyped integers in every edition | syntax, names, items, body, code | [rust.ext_types scaled literals run natively](tests/body/integers.zig) |
 | Code of a closure | `blaze_code_of::<F>()` gives the typed body of this instance as a `&'static str` | code | [rust.code blaze_code_of names typed expressions and trait calls](tests/quote.zig) |
+| Borrowed text | `f"{x}"` for a text parameter in `blaze-2027` | pending verification | [rust.ownership text keeps typed holes and a constant template without allocation](tests/ownership.zig) |
+| Code parameters | `fn once(code check: fn() -> bool)` | pending verification | [rust.ownership a code argument runs once and exposes its expression](tests/ownership.zig) |
+| Code evaluation | Direct calls, once per path before effects | pending verification | [rust.flow code must run once on both arms and before a loop or effect](tests/flow.zig) |
+| Closure source and template | `blaze_source_of::<F>()` and `blaze_text_template::<F>()` | pending verification | [rust.code source tokens and decoded text belong to the closure type](tests/quote.zig) |
 | Effect checking | `#![blaze::effects]` | pending | — |
-| Effect rows | `fn f() -> T / {io}` in the blaze edition; `fn() expect(...)` and `#[blaze::expect(...)]` are pending | syntax, instance check | [rust.ext_effects instances and witnesses][effects] |
+| Effect rows | `fn f() -> T / {io}` in the blaze edition. A row limits the function's own code. What a value of a type parameter does, called or dropped, [counts for the caller](../../../docs/plan/design/effects.md#what-a-caller-gives). `fn() expect(...)` and `#[blaze::expect(...)]` are pending | syntax, instance check | [rust.ext_effects instances and witnesses][effects], [callbacks](tests/effects_own.zig) |
 | Legacy effect declaration | `#[blaze::may(...)]` | pending | — |
 | Allocation | `#[blaze::noalloc]` | names, instance check | [rust.ext_effects instances and witnesses][effects] |
 | Blocking | `#[blaze::nonblocking]` | names, instance check | [rust.ext_effects instances and witnesses][effects] |
 | Panic | `#[blaze::nopanic]` | names, instance check | [rust.ext_effects instances and witnesses][effects] |
 | Empty effect row | `pure fn(&T) -> U`, also on declarations. A pointer widens to `fn`. Constant reification refused. | syntax, types, instance check | [rust.ext_effects pure pointers check targets and widen only to ordinary pointers](tests/effects.zig) |
-| Trusted effects | `(trusted = "reason")` on `pure`, `noalloc`, `nonblocking`, `nopanic` | items, instance check | [rust.ext_effects trust stops just the promised effects at the caller boundary](tests/effects.zig) |
+| Trusted effects | `(trusted = "reason")` on `pure`, `noalloc`, `nonblocking`, `nopanic`. It vouches for the function's own code, not for what a caller gives it | items, instance check | [rust.ext_effects trust stops just the promised effects at the caller boundary](tests/effects.zig) |
+| [Test footprints](#test-footprints) | `#[blaze::footprint(clock, trusted = "samples a timer")]` | pending verification | [rust.check tests run again according to trusted footprints in their own crate](../project/commands.zig) |
 | Purity | `#[blaze::pure]` | names, instance check | [rust.ext_effects instances and witnesses][effects] |
 | Memoization | `#[blaze::memo]` | pending | — |
 | Caching | `#[blaze::cache]` | pending | — |
@@ -81,7 +91,7 @@ applicable stages work and link the exact Zig test name to its file.
 | Canonical encoding | `#![blaze::canonical_cbor]` | pending | — |
 | Policy fields | `#[blaze::policy]` | pending | — |
 | Pairing | `#[blaze::pairs_with]` | pending | — |
-| Checked arithmetic | in the blaze edition `a + b` and `a[i]` compile only when proved; a function with `/ {panic}` may keep an index or division check, never an overflow | flow; the proof removes the check | [rust.ext_safe arithmetic and indexing are proved or refused][safe] |
+| Checked arithmetic | in the blaze edition `a + b` and `a[i]` lose their check when proved; one that stays is a panic, in every build, which a function that promises none cannot have; what always overflows is refused | flow; the proof removes the check | [rust.ext_safe arithmetic that may overflow keeps its check unless the function promised not to panic][safe] |
 | No silent panic | in the blaze edition a function without a row does not panic; tests may | instance check | [rust.ext_safe a function does not panic unasked][safe] |
 | Named hazards | `unsafe(ptr \| bounds) { }`, `unsafe(ffi) fn f()`; required in the blaze edition, allowed in all | syntax, items, body | [rust.ext_safe a grant allows only the hazards it names][safe] |
 | Complete enum matches | no `_` arm over a finite enum in the blaze edition | body | [rust.ext_safe a match on a finite enum names every variant][safe] |
@@ -106,6 +116,16 @@ applicable stages work and link the exact Zig test name to its file.
 | Loop dispatch | `#[loop_match]`, `#[const_continue]` | pending | — |
 | Tail calls | `become f()` | syntax, body lowering | — |
 | Extension crates | `blaze-ext` | retired with the old host, see [history](../../../docs/plan/design/extensions.md) | — |
+
+## Test footprints
+
+Any crate may declare one [fact](effect.zig) with a nonempty reason. The function's own fact takes precedence over the nearest enclosing module's default. Use `ordinary` to restore normal traversal. Without a declaration the compiler follows calls and treats unknown system operations as outside. A false promise can hide a failing test.
+
+- `clock`, `environment`, `files`, `random`, `thread` and `process` require another run. So do `file_time`, `inode`, `descriptor` and `other_metadata`, which explain why a file record is insufficient.
+- `world_clock`, `world_environment`, `world_files`, `world_random` and `scheduled` promise the harness controls or records every observation and change behind the call. The implementation still counts towards the key. Declaring a fact does not install a virtual clock, record a file or schedule a thread.
+- `hooks` changes panic handling for all tests. `sets` writes the environment. Outside the test world that can affect every `traces` call, which relies on backtraces being disabled.
+- `hidden` promises a passing test cannot observe the implementation, including through shared state. Arguments still count. `location` makes source positions observable. `instruction` vouches for direct machine helpers without relocations being deterministic.
+- A `settled` static has its final value before tests start. A `compares` function only compares addresses of `sentinel` statics. Other users of the same static still share its contents.
 
 ## Limits of row shorthand
 

@@ -2,12 +2,14 @@
 status: record
 summary: "Bugs and expected failures need two mechanisms, and only expected failures belong in a signature."
 date: 2026-12-23
+---
+<!--
 url: https://joeduffyblog.com/2016/02/07/the-error-model/
 author: Joe Duffy
 year: 2016
 principles: [3, 6, 7]
 stance: partly
----
+-->
 # The Error Model
 
 A failed network call is expected, and the caller should handle it. A bad index is a bug, and

@@ -2,8 +2,7 @@
 //! aesthetic, MIT) plus the Blaze pixel-art flame mark. Zero external requests, zero `std`, zero
 //! `unsafe`.
 
-/// The blaze flame at its 16-cell favicon grid (crates/blaze-brand), written to `logo.svg` by
-/// `blaze run -q -p scripts --bin brand`; the gate's `brand` check refuses a hand edit.
+/// The blaze flame at its 16-cell favicon grid (crates/blaze-brand).
 pub const BLAZE_LOGO_SVG: &str = include_str!("logo.svg");
 
 /// Named crisp geometric icons in uniform 24x24 thin-stroke style (matching Blaze site's Phosphor Light).

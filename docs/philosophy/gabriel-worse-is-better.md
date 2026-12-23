@@ -2,12 +2,14 @@
 status: record
 summary: "A simple, incomplete system spreads first and improves later; the right thing arrives too late."
 date: 2026-12-23
+---
+<!--
 url: https://www.dreamsongs.com/RiseOfWorseIsBetter.html
 author: Richard P. Gabriel
 year: 1990
 principles: [1]
 stance: disagree
----
+-->
 # The Rise of Worse is Better
 
 One school wants a design that is correct, consistent and complete. The other puts a simple

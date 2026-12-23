@@ -2,12 +2,14 @@
 status: record
 summary: "Compile-time code is easier to trust when it cannot do IO, emit source or add methods."
 date: 2026-12-23
+---
+<!--
 url: https://matklad.github.io/2025/04/19/things-zig-comptime-wont-do.html
 author: Alex Kladov (matklad)
 year: 2025
 principles: [3, 8]
 stance: agree
----
+-->
 # Things Zig comptime Won't Do
 
 Zig's compile-time code cannot see the host machine, build source text, accept custom syntax, add

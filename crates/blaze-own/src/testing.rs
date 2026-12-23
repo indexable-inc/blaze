@@ -40,8 +40,7 @@ use core::{
 /// a test uses: `blaze_own::testing::heap().alloc()` where code took `Alloc::global()`, and
 /// `blaze_own::testing::heap().shared()` where it took `SharedAlloc::global()`; a crate turns
 /// it on in its dev-dependencies (`blaze-own = { workspace = true, features = ["testing"] }`).
-/// A use outside test code is a bug: the ratchet (tools/ratchets/alloc-global.txt) counts it
-/// as an ambient allocator, as it counts `Alloc::global()`; non-test code takes `&Heap` or an
+/// A use outside test code is a bug. Production code takes `&Heap` or an
 /// `Alloc<'_>` from its caller, up to the program's entry ([`Heap::process`](crate::Heap::process)).
 pub fn heap() -> &'static crate::Heap {
     crate::Heap::for_tests()

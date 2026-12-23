@@ -2,8 +2,8 @@
 status: plan
 summary: "Blaze's 2-Flat-SoA-IR Architecture (untyped per-file flat SoA ZIR + unified two-stage typed SSA flat SoA SIL/AIR) plus an in-memory source overlay using LtHash for < 1 ms live edits, a 3-phase strangler/whole-port execution plan with net-negative LOC deletion targets, and a differential blaze-sim DST oracle + bottom-up real-crate graduation ladder."
 date: 2026-12-07
-phase: partial
-built: [crates/blaze-zir, crates/blaze-air, crates/blaze-cli/src/source_tree.rs]
+phase: unstarted
+
 ---
 # Two Flat-SoA IRs and an In-RAM Differential Overlay
 

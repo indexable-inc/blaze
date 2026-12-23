@@ -2,12 +2,14 @@
 status: record
 summary: "Start a language server from its data model; accept edits at once and answer from two snapshots."
 date: 2026-12-23
+---
+<!--
 url: https://matklad.github.io/2023/05/06/zig-language-server-and-cancellation.html
 author: Alex Kladov (matklad)
 year: 2023
 principles: [5, 7]
 stance: partly
----
+-->
 # Zig Language Server And Cancellation
 
 An edit must not wait for analysis that is already running. The server can copy its state, cancel

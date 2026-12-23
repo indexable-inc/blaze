@@ -278,7 +278,6 @@ pub const Gap = error{
     GapOpaqueOwnership,
     GapOpenConstantPattern,
     GapOpenInstance,
-    GapOpenLiteralConstructor,
     GapOperand,
     GapOperatorResult,
     GapOperatorSignature,

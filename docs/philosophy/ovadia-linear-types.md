@@ -2,12 +2,14 @@
 status: record
 summary: "Passing values in and back out gives memory safety with no borrow checker at all."
 date: 2026-12-23
+---
+<!--
 url: https://verdagon.dev/blog/linear-types-borrowing
 author: Evan Ovadia
 year: 2023
 principles: [2, 6]
 stance: partly
----
+-->
 # What Vale Taught Me About Linear Types, Borrowing, and Memory Safety
 
 If a function takes a value and returns it, nothing is shared, and the compiler can drop every

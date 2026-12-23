@@ -566,6 +566,17 @@ fn settle(c: anytype, s: anytype, i: u32) !void {
             c.waits.live -= 1;
         },
         .no => {
+            if (comptime @hasField(@TypeOf(c.q.*), "db")) if (c.ts.tag(g.pred) == .each_field) {
+                const members = @import("../../types/members.zig");
+                const snap = c.table.snapshot();
+                defer c.table.rollback(snap);
+                var failure: ?members.Failure = null;
+                _ = try members.checkFields(s, g.pred, &failure);
+                if (failure) |f| {
+                    c.table.loops.culprit = null;
+                    return c.add(.{ .origin = c.b.expr_origins[@backingInt(g.at)], .code = .unsatisfied_bound, .member = true, .name = f.name, .a = try c.table.resolve(f.goal), .b = try c.table.resolve(f.ty) });
+                }
+            };
             const failed = if (result.failed != null and result.failed.? != g.pred) result.failed.? else T.err;
             if (c.ts.tag(g.pred) != .is_projection) {
                 // An impl asks for another value than the one there is.
@@ -1198,11 +1209,81 @@ fn select(c: anytype, e: Expr, x: Method, initial: T) !T {
         if (!miss.retry()) break;
     }
     if (miss.private) return c.fault(e, .private_item, initial, .err);
+    if (comptime @hasField(@TypeOf(c.q.*), "db")) {
+        const crate = c.q.db.crates[c.b.owner.crate];
+        if (comptime @hasDecl(@TypeOf(crate.*), "foundTraits")) {
+            if (crate.options.edition == .blaze2027) {
+                if (try findTraitMethod(c, &s, e, x.name, &chain, crate)) |found| {
+                    chain.settle(c, found.depth);
+                    return take(c, &s, e, x, chain.items.items[0 .. found.depth + 1], found);
+                }
+            }
+        }
+    }
     return c.fault(e, .no_method, initial, .err);
 }
 
 const Step = enum { value, shared, mutable, const_ptr };
 const Pick = struct { depth: usize, step: Step, target: T, candidate: assoc.Candidate };
+
+/// Ordinary lookup exhausted the chain. The first adjustment that works for
+/// each trait counts once, even if a different trait needs fewer steps.
+fn findTraitMethod(c: anytype, s: anytype, e: Expr, name: ids.Symbol, chain: *const Chain, crate: anytype) !?Pick {
+    const parents = c.q.traitsWithMember(name);
+    if (parents.len == 0) return null;
+    for (parents) |parent| {
+        c.q.read(parent, .shell);
+        // Changes in an enclosing module can make a trait importable.
+        var next = c.q.parent(parent);
+        while (next) |d| : (next = c.q.parent(d)) {
+            if (c.q.kind(d) != .module) break;
+            c.q.read(d, .shell);
+        }
+    }
+    const origin = c.b.expr_origins[@backingInt(e)];
+    const module = crate.scopeAt(origin.place) orelse crate.scope(c.b.owner);
+    const traits = try crate.foundTraits(parents, module, c.a);
+    var paths: std.ArrayList([]const u8) = .empty;
+    var chosen: ?Pick = null;
+    outer: for (traits) |tr| {
+        for (c.q.children(tr.def)) |item| {
+            if (c.q.name(item) != name or c.q.kind(item) != .assoc_fn) continue;
+            c.q.read(item, .shell);
+            if (!crate.canFind(item)) continue;
+            const candidate: assoc.Candidate = .{ .item = item, .parent = tr.def, .is_trait = true };
+            for (0..chain.items.items.len) |depth| {
+                for ([_]Step{ .value, .shared, .mutable, .const_ptr }) |step| {
+                    const target = try receiverTarget(c, chain, depth, step) orelse continue;
+                    if (try assoc.attempt(c, s, e, target, candidate, true, false) == null) continue;
+                    try paths.append(c.a, tr.path);
+                    chosen = .{ .depth = depth, .step = step, .target = target, .candidate = candidate };
+                    continue :outer;
+                }
+            }
+        }
+    }
+    if (paths.items.len > 1) return c.add(.{
+        .origin = origin,
+        .code = .ambiguous_method,
+        .a = try c.table.resolve(chain.items.items[0]),
+        .name = try c.q.symbol(try std.mem.join(c.a, ", ", paths.items)),
+    });
+    return chosen;
+}
+
+fn receiverTarget(c: anytype, chain: *const Chain, depth: usize, step: Step) !?T {
+    const base = chain.items.items[depth];
+    switch (step) {
+        .value => return if (depth == 0 or c.ts.tag(chain.items.items[depth - 1]) != .array) base else null,
+        .shared => return try reference(c.ts, base, .not),
+        .mutable => return try reference(c.ts, base, .mut),
+        .const_ptr => {
+            const kind = c.ts.get(base);
+            if (kind != .ptr or kind.ptr.mutability != .mut) return null;
+            return try c.ts.make(.{ .ptr = .{ .ty = kind.ptr.ty, .mutability = .not } });
+        },
+    }
+}
 
 fn pick(c: anytype, s: anytype, e: Expr, name: ids.Symbol, chain: *Chain, miss: *assoc.Miss) !?Pick {
     // The type itself, and as many below it as the limit allows.
@@ -1211,15 +1292,7 @@ fn pick(c: anytype, s: anytype, e: Expr, name: ids.Symbol, chain: *Chain, miss: 
         const kind = c.ts.get(base);
         if (kind == .infer and kind.infer.kind == .general) return error.InferredMethodReceiver;
         for ([_]Step{ .value, .shared, .mutable, .const_ptr }) |step| {
-            const target = switch (step) {
-                .value => if (depth == 0 or c.ts.tag(chain.items.items[depth - 1]) != .array) base else continue,
-                .shared => try reference(c.ts, base, .not),
-                .mutable => try reference(c.ts, base, .mut),
-                .const_ptr => if (kind == .ptr and kind.ptr.mutability == .mut)
-                    try c.ts.make(.{ .ptr = .{ .ty = kind.ptr.ty, .mutability = .not } })
-                else
-                    continue,
-            };
+            const target = try receiverTarget(c, chain, depth, step) orelse continue;
             const on = if (step == .const_ptr) target else base;
             // Only when no type owns such a method do the traits in scope compete.
             const found = try assoc.probe(c, s, e, name, on, target, .own, miss) orelse

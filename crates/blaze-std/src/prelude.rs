@@ -1,6 +1,21 @@
 //! Edition preludes. The compiler selects [`blaze_2026_11`] for existing programs.
 //! [`v2026_11`] provides the capability-based collections and formatting functions.
 
+/// Import `bstd::prelude::blaze_2027::*` for borrowed collection methods.
+pub mod blaze_2027 {
+    pub use super::blaze_2026_11::*;
+    pub use crate::iter::Items;
+}
+
+#[cfg(test)]
+#[test]
+fn borrowed_vector() {
+    use self::blaze_2027::{Items, Vec};
+    let v = Vec::<i32>::new();
+    assert_eq!(v.map(|x| *x).next(), None);
+    assert_eq!(v.len(), 0);
+}
+
 /// Compiler-selected prelude with entry grants and capability-based collections.
 pub mod blaze_2026_11 {
     // Preserve both the panic module and macro exposed by the edition prelude.
@@ -56,7 +71,7 @@ pub mod blaze_2026_11 {
         mem::Mem,
         net::Net,
         opener::Opener,
-        out::{Out, print, println},
+        out::Out, fmt::{print, println},
         power::Power,
         rng::Rng,
         roots::Roots,
@@ -94,7 +109,7 @@ pub mod v2026_11 {
     pub use crate::mem::Alloc;
     pub use crate::memo::Memo;
     pub use crate::net::Net;
-    pub use crate::out::{Out, print, println};
+    pub use crate::{out::Out, fmt::{print, println}};
     pub use crate::rng::Rng;
     pub use crate::safety::{RelPath, ScopeGuard, Secret, Url};
 }
@@ -158,4 +173,10 @@ fn canonical_prelude() -> Result<(), crate::fmt::FmtError> {
         assert!(matches);
     }
     Ok(())
+}
+
+/// The explicit import shadows the two-argument print of the earlier prelude.
+pub mod blaze_2027 {
+    pub use super::blaze_2026_11::*;
+    pub use crate::{Text, assert, eprint, panic, print, todo, unreachable};
 }

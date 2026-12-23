@@ -26,6 +26,7 @@ comptime {
     _ = @import("base/text.zig");
     _ = @import("base/tool.zig");
     _ = @import("cas.zig");
+    _ = @import("cli/behavior.zig");
     _ = @import("cli/cell.zig");
     _ = @import("cli/deploy_cmd.zig");
     _ = @import("cli/env_cmd.zig");
@@ -146,7 +147,9 @@ comptime {
     _ = @import("main.zig");
     _ = @import("project/archives.zig");
     _ = @import("project/bodies.zig");
+    _ = @import("project/borrow_fix.zig");
     _ = @import("project/caps.zig");
+    _ = @import("project/clone_fix.zig");
     _ = @import("project/commands.zig");
     _ = @import("project/confined.zig");
     _ = @import("project/dependencies.zig");
@@ -357,6 +360,7 @@ comptime {
     _ = @import("rust/tests/comptime.zig");
     _ = @import("rust/tests/convention.zig");
     _ = @import("rust/tests/effects.zig");
+    _ = @import("rust/tests/effects_own.zig");
     _ = @import("rust/tests/flow.zig");
     _ = @import("rust/tests/flow/adjust.zig");
     _ = @import("rust/tests/flow/constant.zig");

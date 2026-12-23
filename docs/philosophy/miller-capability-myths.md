@@ -2,12 +2,14 @@
 status: record
 summary: "Object capabilities can be confined and revoked, and access lists cannot replace them."
 date: 2026-12-23
+---
+<!--
 url: https://papers.agoric.com/assets/pdf/papers/capability-myths-demolished.pdf
 author: Mark S. Miller, Ka-Ping Yee and Jonathan Shapiro
 year: 2003
 principles: [8]
 stance: agree
----
+-->
 # Capability Myths Demolished
 
 The paper answers three common claims against capabilities. They differ from access lists, because

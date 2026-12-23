@@ -209,3 +209,20 @@ test "rust.ext_effects a cast that only reads plain values is pure, and one that
         } else try result;
     }
 }
+
+test "rust.ext_effects a test footprint requires one known fact and a reason" {
+    for ([_][]const u8{
+        "#[blaze::footprint]",
+        "#[blaze::footprint(hidden)]",
+        "#[blaze::footprint(hidden, trusted = \"\")]",
+        "#[blaze::footprint(unknown, trusted = \"reason\")]",
+        "#[blaze::footprint(clock, trusted = \"timer\")] #[blaze::footprint(hidden, trusted = \"discarded\")]",
+    }) |attr| {
+        var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+        defer arena.deinit();
+        const a = arena.allocator();
+        const src = try std.mem.concat(a, u8, &.{ header, attr, entry, "{3}" });
+        var out: mono.Product = .{};
+        try std.testing.expectError(error.GapEffectArguments, rust.compile.single(a, src, null, &out));
+    }
+}

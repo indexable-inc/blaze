@@ -67,9 +67,7 @@ address; `linux::sock`'s whole-header `sendmsg`/`recvmsg` carry control messages
 **No C library (2026-11-20).** On Linux blaze-sys references no C-library symbol: `posix::`
 there is the kernel's forms (`linux::{signal, host, fdctl, sock, task}`), errors come back in
 the return value (no `errno`), and what has no kernel form (`dlsym`, `pthread_*`, `getpwuid_r`,
-`localtime_r`) is macOS-only. The check is `scripts/src/bin/sys_imports.rs` over the rlib's
-undefined symbols; on macOS the imported libSystem set is the ratchet
-`tools/ratchets/blaze-sys-libsystem.txt`.
+`localtime_r`) is macOS-only. Audit the rlib’s undefined symbols to verify this.
 
 **The process's facts (D185).** Page size, clock ticks, `AT_HWCAP` and the vDSO's base are one
 value, `facts::Aux`, handed in, with one source per kind of process: `from_entry` (blaze's own

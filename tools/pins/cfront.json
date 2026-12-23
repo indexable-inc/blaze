@@ -1,6 +1,0 @@
-{
-  "comment": "D174 (docs/plan/design/c.md): optional blaze-cfront helper member, protocol version, and per-target archive member digests. toolchain_cut stages a supplied, pinned helper on the shelf.",
-  "protocol": 2,
-  "member": "bin/blaze-cfront",
-  "targets": {}
-}

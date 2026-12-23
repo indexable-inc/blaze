@@ -53,8 +53,18 @@ allocator bytes. Use `blaze_own::cap::BrandedVec<'id, T>` when growth and teardo
 prove allocator identity. `blaze-own` removed unused containers and several unbranded teardown methods.
 `blaze::legacy_vec_in_blaze_edition` flags legacy containers.
 
-From `blaze-2026.11` onward, `BlazeEdition::denies_macros()` bans Rust declarative and
-procedural macros. The [proc-macro hook](../../../crates/blaze-proc-macro/src/hook.rs)
+The native compiler refuses user macros in `blaze-2027`, including tests and REPL cells.
+That covers `macro_rules!`, `macro` items, proc-macro targets, `#[macro_use]` and
+`#[macro_export]`. A call, derive or attribute can use compiler macros and macros
+defined by the toolchain's `core`, `alloc` or `std`. The same ban applies to
+[bstd macros](without-macros.md#order) as to any other dependency.
+Renaming or reexporting a macro keeps its defining crate.
+The name token keeps its writer's edition through expansion. Rust dependencies can
+still use macros internally. The native compiler keeps macros in `blaze-2026.11`
+while workspace tests depend on `blaze_sim::broke!` and `blaze_sim::plants!`.
+
+The older compiler's `BlazeEdition::denies_macros()` applies from `blaze-2026.11`.
+The [proc-macro hook](../../../crates/blaze-proc-macro/src/hook.rs)
 forwards the optional Blaze edition from `ExpandCx` to [expansion](../../../crates/blaze-expand/src/expand.rs),
 which rejects user macros when that edition is present. Compiler built-ins remain available.
 Rust 2015–2024 retain [macro compatibility](proc-macros.md). Read manifest policy
@@ -151,7 +161,8 @@ changes the meaning of existing signatures.
 | 13 | **Callbacks.** In `blaze-2027`, `f: fn(A) -> B` accepts captures and compiles per callback. Add `move` for at most one call. | a type parameter and its callable bound | [parameters](look-change-keep.md#1-parameters) | small |
 | 14 | **A lock in the head of a `match` ends with the head.** In `match`, `if let`, `while let` and `for`, a temporary with a destructor ends when the head has its value. If an arm borrows from it, the error says to name it with `let`. | deadlocks from a lock held longer than it looks | here | small |
 | 15 | **A panic ends the task.** Nothing catches it further up. | half-changed data, poisoned locks | [panics](panic-ends-the-task.md) | large |
-| 16 | **Open and sealed.** In `blaze-2027` items are public by default. Only the defining module and its descendants can build a sealed type or change its fields directly. | `pub` on declarations and fields | [open and sealed](open-and-sealed.md) | medium |
+| 16 | **Found names.** In `blaze-2027`, a missing name resolves if exactly one importable item fits. | `use` lines for unambiguous names | [found names](found-names.md) | medium |
+| 17 | **Open and sealed.** In `blaze-2027` items are public by default. Only the defining module and its descendants can build a sealed type or change its fields directly. | `pub` on declarations and fields | [open and sealed](open-and-sealed.md) | medium |
 
 These gates let a crate opt in. In `blaze-2027`, implied bounds and anonymous parameters
 are always on.
@@ -274,7 +285,7 @@ The table includes both edition defaults and proposed removals.
 | removed | instead |
 |---|---|
 | lossy `as` casts (truncating, sign-changing, float to int, pointer to int) | `From`, `TryFrom`, the named methods (`wrapping_`, `cast_signed`), `ptr::addr` |
-| integer arithmetic whose overflow is the profile's (`+ - * << >>`, unary `-`) where blaze can't show it fits | `checked_*`, `wrapping_*`, `saturating_*`, `overflowing_*`, or a check that bounds it ([explicit-overflow](explicit-overflow.md)) |
+| overflow that wraps in some builds (`+ - * << >>`, unary `-`) | a panic in every build, unless blaze shows that it fits; `checked_*`, `wrapping_*`, `saturating_*` or `overflowing_*` where the function must not panic ([explicit-overflow](explicit-overflow.md)) |
 | `async` and `await` | the inferred may-suspend effect |
 | the ambient file, clock, network, environment, process and thread APIs | capabilities of [bstd](std.md) |
 | the global allocator | an allocator the code was handed |

@@ -139,7 +139,7 @@
 // `type_name`, `rustc_attrs` for `#[rustc_comptime]` on what calls reflection's
 // compile-time-only functions, `const_heap` to keep its tables as exact-size slices,
 // `ptr_metadata` to call a field's type through its vtable.
-#![feature(type_info, core_intrinsics, rustc_attrs, const_heap, ptr_metadata)]
+#![feature(type_info, core_intrinsics, intrinsics, rustc_attrs, const_heap, ptr_metadata)]
 #![register_tool(blaze)]
 #![blaze::sans_io]
 #![blaze::trust(
@@ -171,6 +171,11 @@ pub mod int;
 pub mod parse;
 pub mod put;
 pub mod show;
+mod interpolation;
+#[path = "../template/src/lib.rs"]
+mod template;
+pub use interpolation::Text;
+pub use template::Parts;
 mod simd;
 mod write;
 

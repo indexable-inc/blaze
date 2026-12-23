@@ -2,12 +2,14 @@
 status: record
 summary: "Types that name the place they borrow from survive a move, where Rust's lifetimes do not."
 date: 2026-12-23
+---
+<!--
 url: https://smallcultfollowing.com/babysteps/blog/2026/02/27/dada-internal-references/
 author: Niko Matsakis
 year: 2026
 principles: [2, 3]
 stance: partly
----
+-->
 # How Dada enables internal references
 
 In Dada, naming a variable makes a reference, giving a value away is written `.give`, and a

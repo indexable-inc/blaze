@@ -101,6 +101,8 @@ pub const Product = struct {
     begins: bool = false,
     chain: u32 = 0,
     audit_caps: bool = false,
+    /// Refuses a generic function with an effect that is neither its own nor of what it was given. For tests.
+    audit_rows: bool = false,
     capabilities: []const u16 = &.{},
     effects: []const @import("../effect.zig").Row = &.{},
     fault: ?S = null,
