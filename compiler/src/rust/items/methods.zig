@@ -201,7 +201,7 @@ fn Compare(comptime Q: type) type {
                 if (outlives.is(table.ts, pred)) {
                     const said = try outlives.read(table.ts, pred);
                     if (said.binder) return error.GapQuantifiedOutlives;
-                    if (try Parts.lack(&solver, &relation, granted, said) != null) return stricter;
+                    try Parts.outlive(&solver, &relation, granted, said);
                     continue;
                 }
                 switch ((try solver.prove(pred)).status) {
@@ -211,7 +211,7 @@ fn Compare(comptime Q: type) type {
                     .ambiguous, .overflow => return error.GapTraitOpaque,
                 }
             }
-            for (0..table.owed.items.len) |i| if (try pays(q, &solver, &relation, granted, table.owed.items[i]) != null) return stricter;
+            for (0..table.owed.items.len) |i| try pays(q, &solver, &relation, granted, table.owed.items[i]);
             return if (try refused(&table, &relation, solver.env, granted) != null) stricter else null;
         }
 
@@ -239,8 +239,10 @@ fn Compare(comptime Q: type) type {
                 .no => return if (table.ts.tag(pred) == .is_projection) "E0271" else "E0308",
                 .ambiguous, .overflow => return error.GapTraitOpaque,
             };
-            for (0..table.owed.items.len) |i| if (try pays(q, &solver, &relation, granted, table.owed.items[i])) |code| return code;
-            return if (try refused(&table, &relation, solver.env, granted) != null) "E0308" else null;
+            for (0..table.owed.items.len) |i| try pays(q, &solver, &relation, granted, table.owed.items[i]);
+            const code = try refused(&table, &relation, solver.env, granted) orelse return null;
+            // Of a type parameter it says which bound is missing.
+            return if (std.mem.eql(u8, code, "E0309") or std.mem.eql(u8, code, "E0310")) code else "E0308";
         }
 
         /// Null when what is known says of each lifetime that has to outlive another that it does.
@@ -255,7 +257,7 @@ fn Compare(comptime Q: type) type {
                 },
                 else => {},
             };
-            for (granted) |b| if (ty.isRegion(table.ts.tag(b.subject)))
+            for (granted) |b| if (ty.isRegion(table.ts.tag(b.subject)) or table.ts.tag(b.subject) == .param)
                 try known.append(a, .{ .long = b.subject, .short = b.bound });
             return relation.refusal(known.items);
         }
@@ -269,14 +271,14 @@ fn Compare(comptime Q: type) type {
             defer relation.deinit();
             if (!try relation.function(x, y, 0)) return c.mismatch;
             const granted: []const outlives.Bound = if (values.found.items.len == 0 and debts == 0) &.{} else try wellFormed(c.q, c.projections.owner, table, solver.env, formed);
-            for (0..debts) |i| if (try pays(c.q, solver, &relation, granted, table.owed.items[i])) |code| return code;
+            for (0..debts) |i| try pays(c.q, solver, &relation, granted, table.owed.items[i]);
             if (try values.bounds(solver, &relation, granted)) |code| return code;
             if (relation.edges.count() == 0 or try relation.refusal(&.{}) == null) return null;
             return refused(table, &relation, solver.env, try wellFormed(c.q, c.projections.owner, table, solver.env, formed));
         }
 
-        /// Normalizing the signatures used an impl that asks for this. Null when it holds here.
-        fn pays(q: Q, solver: *types.solve.Solver(Q), relation: *subtype.Relation(Q), granted: []const outlives.Bound, debt: outlives.Owed) !?[]const u8 {
+        /// Normalizing the signatures used an impl that asks for this. What it takes goes to `relation`.
+        fn pays(q: Q, solver: *types.solve.Solver(Q), relation: *subtype.Relation(Q), granted: []const outlives.Bound, debt: outlives.Owed) !void {
             const ts = solver.ts;
             const said: outlives.Said = switch (debt.need) {
                 .predicate => |i| try outlives.instance(ts, (try outlives.declared(q, debt.def))[i], debt.args),
@@ -285,7 +287,7 @@ fn Compare(comptime Q: type) type {
                 .goal, .result => return error.MethodOutlives,
             };
             if (said.binder) return error.GapQuantifiedOutlives;
-            return Parts.lack(solver, relation, granted, said);
+            return Parts.outlive(solver, relation, granted, said);
         }
 
         /// What the caller proved to name the trait's signature and the header of the impl, and what `env` says of the parts of a type.
@@ -360,7 +362,7 @@ fn Compare(comptime Q: type) type {
                         if (outlives.is(ts, pred)) {
                             const said = try outlives.read(ts, pred);
                             if (said.binder) return error.GapQuantifiedOutlives;
-                            if (try Parts.lack(solver, relation, granted, said)) |code| return code;
+                            try Parts.outlive(solver, relation, granted, said);
                             continue;
                         }
                         var goal = ts.get(pred);
@@ -393,15 +395,12 @@ fn Compare(comptime Q: type) type {
             relation: *subtype.Relation(Q),
             granted: []const outlives.Bound,
             bound: ty.Term,
-            lacks: bool = false,
 
-            /// Null when `said` holds as far as types go; what it asks of lifetimes goes to `relation`.
-            fn lack(solver: *types.solve.Solver(Q), relation: *subtype.Relation(Q), granted: []const outlives.Bound, said: outlives.Said) !?[]const u8 {
+            /// Tells `relation` what `said` asks of lifetimes and type parameters.
+            fn outlive(solver: *types.solve.Solver(Q), relation: *subtype.Relation(Q), granted: []const outlives.Bound, said: outlives.Said) !void {
                 const bound = try solver.table.resolve(said.bound);
                 var parts: Parts = .{ .solver = solver, .relation = relation, .granted = granted, .bound = bound };
                 _ = try parts.visit(try solver.table.resolve(said.subject));
-                if (!parts.lacks) return null;
-                return if (bound == ty.Term.re_static) "E0310" else "E0309";
             }
 
             fn better(p: *Parts, best: *?ty.Term, t: ty.Term, said: outlives.Said) void {
@@ -411,28 +410,23 @@ fn Compare(comptime Q: type) type {
 
             pub fn visit(p: *Parts, t: ty.Term) anyerror!ty.Term {
                 const ts = p.solver.ts;
-                if (ty.isRegion(ts.tag(t))) {
+                // A parameter that nothing is known of outlives an open lifetime that nothing else holds.
+                if (ty.isRegion(ts.tag(t)) or ts.tag(t) == .param) {
                     try p.relation.longer(t, p.bound);
                     return t;
                 }
                 switch (ts.tag(t)) {
-                    .param, .alias => {
+                    .alias => {
                         // The longest that is said to be shorter than `t`.
                         var best: ?ty.Term = null;
-                        if (ts.tag(t) == .alias) {
-                            const alias = ts.get(t).alias;
-                            var facts: evidence.Facts = .empty;
-                            defer facts.deinit(p.solver.table.a);
-                            for (try p.solver.q.itemBounds(alias.def)) |b| try evidence.note(ts, p.solver.table.a, &facts, try types.fold.subst(ts, b, alias.args));
-                            for (ts.items(try asked(p.solver.q, p.solver.table, &facts))) |b| if (outlives.is(ts, b.term())) p.better(&best, t, try outlives.read(ts, b.term()));
-                        }
+                        const alias = ts.get(t).alias;
+                        var facts: evidence.Facts = .empty;
+                        defer facts.deinit(p.solver.table.a);
+                        for (try p.solver.q.itemBounds(alias.def)) |b| try evidence.note(ts, p.solver.table.a, &facts, try types.fold.subst(ts, b, alias.args));
+                        for (ts.items(try asked(p.solver.q, p.solver.table, &facts))) |b| if (outlives.is(ts, b.term())) p.better(&best, t, try outlives.read(ts, b.term()));
                         for (p.granted) |b| p.better(&best, t, .{ .subject = b.subject, .bound = b.bound, .binder = false });
                         if (best) |r| {
                             try p.relation.longer(r, p.bound);
-                            return t;
-                        }
-                        if (ts.tag(t) == .param) {
-                            p.lacks = true;
                             return t;
                         }
                     },

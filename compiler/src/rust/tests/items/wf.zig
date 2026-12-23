@@ -734,6 +734,27 @@ test "rust.items an impl has the supertraits of its supertraits" {
     });
 }
 
+// Every row was run through rustc.
+test "rust.items a lifetime that only the bounds of an impl name is as short as they let it be" {
+    const more = "trait Dv<'a>{} trait Sq<'a>:Dv<'a>{} struct In<P,K>(P,K); trait Rf<'a>{} ";
+    try table(&.{
+        .{ more ++ "impl<'a:'k,'k,P,K:'k> Dv<'a> for In<P,K>{} impl<'a,P,K> Sq<'a> for In<P,K>{}", null },
+        .{ more ++ "impl<'a:'k,'k,P,K:'k+Rf<'k>> Dv<'a> for In<P,K>{} impl<'a,P,K:Rf<'a>> Sq<'a> for In<P,K>{}", "E0309" },
+        .{ more ++ "impl<'a:'k,'k,P,K:'k+Rf<'k>> Dv<'a> for In<P,K>{} impl<'a,P,K:Rf<'a>+'a> Sq<'a> for In<P,K>{}", null },
+        .{ more ++ "impl<'a:'k,'k:'a,P,K:'k> Dv<'a> for In<P,K>{} impl<'a,P,K> Sq<'a> for In<P,K>{}", "E0309" },
+        .{ more ++ "impl<'a:'k,'k:'a,P,K:'k> Dv<'a> for In<P,K>{} impl<'a,P,K:'a> Sq<'a> for In<P,K>{}", null },
+        .{ more ++ "impl<'a,'k:'a,P,K:'k> Dv<'a> for In<P,K>{} impl<'a,P,K> Sq<'a> for In<P,K>{}", "E0309" },
+        .{ more ++ "impl<'a,'k:'a,P,K:'k> Dv<'a> for In<P,K>{} impl<'a,P,K:'a> Sq<'a> for In<P,K>{}", null },
+        .{ more ++ "impl<'a,P,K:'a> Dv<'a> for In<P,K>{} impl<'a,P,K> Sq<'a> for In<P,K>{}", "E0309" },
+        .{ more ++ "impl<'a,'k,P,K:'k> Dv<'a> for In<P,K>{} impl<'a,P,K> Sq<'a> for In<P,K>{}", null },
+        .{ more ++ "impl<'a,P,K:'static> Dv<'a> for In<P,K>{} impl<'a,P,K> Sq<'a> for In<P,K>{}", "E0310" },
+        .{ more ++ "impl<'a:'k,'k,'j:'k,P,K:'j> Dv<'a> for In<P,K>{} impl<'a,P,K> Sq<'a> for In<P,K>{}", null },
+        .{ more ++ "impl<'a,'k:'static,P,K:'k> Dv<'a> for In<P,K>{} impl<'a,P,K> Sq<'a> for In<P,K>{}", "E0310" },
+        .{ more ++ "impl<'a:'k,'k,P,K:'k> Dv<'a> for In<P,K>{} struct W<'a,X:Dv<'a>>(&'a X); fn f<'a,P,K>(x:W<'a,In<P,K>>){}", null },
+        .{ more ++ "impl<'a:'k,'k,P,K:'k> Dv<'a> for In<P,K>{} trait T{type X:Dv<'static>;} impl<P,K> T for (P,K){type X=In<P,K>;}", null },
+    });
+}
+
 // Every row was run through rustc, whose code for some of these is E0478.
 test "rust.items an impl has its supertraits, and its types their bounds, for every lifetime" {
     try table(&.{
