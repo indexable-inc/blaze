@@ -155,7 +155,6 @@ fn execute(init: std.process.Init, argv: []const Bytes, stdout: *std.Io.Writer, 
         if (eq(arg, "--json")) break true;
     } else false;
     const ci = @import("fast/os_fast.zig").lookupEnv(init.minimal.environ, "CI") != null;
-    var rows: @import("project/rows.zig").Rows = .{ .a = a, .count_only = true };
     if (eq(cmd, "session")) {
         if (args.len == 1 and eq(args[0], "--project")) return protocol.run(io, ci, stdout, question);
         if (args.len == 1 and eq(args[0], "--help")) {
@@ -188,9 +187,7 @@ fn execute(init: std.process.Init, argv: []const Bytes, stdout: *std.Io.Writer, 
     if (eq(cmd, "build")) {
         if (wasm_cmd.requested(args)) return wasm_cmd.run(a, io, args, stdout);
         const o = commands.BuildOptions.parse(args) orelse return diagnose("usage: " ++ build_usage, .{});
-        const status = try commands.buildRows(io, o, stderr, &rows);
-        try rows.hint(stderr, json, ci);
-        return status;
+        return projectCommand(a, io, .{ .build = o }, stderr, json, ci);
     }
     if (eq(cmd, "eval")) return eval_cmd.run(a, io, args, stdout, stderr);
     if (eq(cmd, "__live_server")) return @import("cli/live_server.zig").serve(a, io, args);
@@ -270,6 +267,8 @@ test "pkgs: run and session call an unmarked function by its parameter types" {
         \\    if scale.0 == 0 { return Err(pair.x); }
         \\    Ok((pair.x + pair.y) * scale.0)
         \\}
+        \\mod inner { pub fn double(number: u32) -> u32 { number * 2 } }
+        \\pub use inner::double;
         \\pub fn callback(f: fn()) { f() }
     });
     const dir = try tmp.dir.realPathFileAlloc(t.io, ".", a);
@@ -287,8 +286,9 @@ test "pkgs: run and session call an unmarked function by its parameter types" {
     try t.expect(std.mem.find(u8, err.written(), "total") != null);
     try t.expectEqual(@as(?u8, 1), try call.shell(a, t.io, &.{ target, "--x", "1", "--scale", "0x" }, &err.writer, &output.writer));
     try expectCallResult(a, output.written(), "Err", "1");
-    const Case = struct { input: Bytes, status: u8, contains: Bytes };
+    const Case = struct { input: Bytes, status: u8, contains: Bytes, scalar: bool = false };
     for ([_]Case{
+        .{ .input = ".double --number 7", .scalar = true, .status = 0, .contains = "14" },
         .{ .input = ".total --x 2 --scale 3x", .status = 0, .contains = "18" },
         .{ .input = ".total '{x: 2, y: 7}' 3x", .status = 0, .contains = "27" },
         .{ .input = ".total --x 2", .status = 2, .contains = "scale" },
@@ -299,7 +299,11 @@ test "pkgs: run and session call an unmarked function by its parameter types" {
         const result = try @import("cli/cell.zig").evaluate(a, t.io, .{ .options = .{ .build = .{} }, .text = text });
         errdefer std.debug.print("{s}{s}", .{ result.diagnostics_text, result.output });
         try t.expectEqual(case.status, result.status);
-        if (case.status == 0)
+        if (case.scalar) {
+            const sample = try @import("project/events.zig").sample(a, result.output);
+            try t.expect(sample == .Number);
+            try t.expectEqualStrings(case.contains, sample.Number);
+        } else if (case.status == 0)
             try expectCallResult(a, result.output, "Ok", case.contains)
         else
             try t.expect(std.mem.find(u8, result.diagnostics_text, case.contains) != null);
@@ -386,6 +390,12 @@ fn usageError(w: *std.Io.Writer, comptime message: Bytes, args: anytype) !u8 {
     return 1;
 }
 
+fn projectCommand(a: std.mem.Allocator, io: std.Io, command: commands.Command, stderr: *std.Io.Writer, json: bool, ci: bool) !u8 {
+    const result = try command.execute(io, stderr, .{ .a = a, .count_only = true });
+    try result.rows.hint(stderr, json, ci);
+    return result.status;
+}
+
 fn question(a: std.mem.Allocator, io: std.Io, ci: bool, cmd: Bytes, args: []const Bytes, stdout: *std.Io.Writer, stderr: *std.Io.Writer, state: ?*commands.Persistent) !u8 {
     if (state) |x| x.enter();
     defer if (state) |x| x.exit();
@@ -394,12 +404,9 @@ fn question(a: std.mem.Allocator, io: std.Io, ci: bool, cmd: Bytes, args: []cons
         if (std.mem.findScalar(u8, arg, 0) != null) return error.InvalidArgument;
         if (eq(arg, "--json")) json = true;
     }
-    var rows: @import("project/rows.zig").Rows = .{ .a = a, .count_only = true };
     if (eq(cmd, "check")) {
         const o = checkOptions(args) orelse return usageError(stderr, "usage: blaze check [--fresh] [DIR | FILE.rs]", .{});
-        const status = try commands.checkRows(io, o.of, if (o.fresh) .fresh else .kept, stderr, &rows, state != null);
-        try rows.hint(stderr, json, ci);
-        return status;
+        return projectCommand(a, io, .{ .check = .{ .dir = o.of, .from = if (o.fresh) .fresh else .kept, .stays = state != null } }, stderr, json, ci);
     }
     if (eq(cmd, "world")) {
         const o = try commands.WorldOptions.parse(a, args) orelse return usageError(stderr, "usage: blaze world DIR [--bin NAME] [--features A,B | --all-features] [--tests | --both] [--graphs [--reached]]", .{});
@@ -410,9 +417,7 @@ fn question(a: std.mem.Allocator, io: std.Io, ci: bool, cmd: Bytes, args: []cons
         var o = try commands.TestOptions.parse(a, args[0..end]) orelse return usageError(stderr, "usage: " ++ test_usage, .{});
         o.build.stays = state != null;
         if (state != null) o.capture = stdout;
-        const status = try commands.runTestsRows(io, o, args[@min(end + 1, args.len)..], stderr, &rows);
-        try rows.hint(stderr, json, ci);
-        return status;
+        return projectCommand(a, io, .{ .tests = .{ .options = o, .args = args[@min(end + 1, args.len)..] } }, stderr, json, ci);
     }
     return usageError(stderr, "unknown question '{s}'", .{cmd});
 }

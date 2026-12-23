@@ -172,6 +172,10 @@ const Built = struct {
 /// What `load` does beside loading.
 const How = struct { rows: ?*Rows = null, from: From, depth: checker.Depth, goal: @FieldType(project.Options, "goal") = .targets, member: ?S = null, single_package: bool = false, tests: bool = false, stored_macros: bool = false, records: ?*Records = null, features: []const S = &.{}, all_features: bool = false, until: ?S = null };
 
+fn matchesTarget(bin: ?S, name: S) bool {
+    return std.mem.eql(u8, bin orelse return true, name);
+}
+
 /// The crates of a package that `world` writes, which are chosen before the check: their records are made at the end of
 /// that.
 const Records = struct {
@@ -183,14 +187,11 @@ const Records = struct {
     fn choose(x: *Records, a: A, p: *const project.Package, w: *Io.Writer) !?reuse.Also {
         const units = p.plan.units;
         var chosen: std.ArrayList(usize) = .empty;
-        const from: []const usize = if (x.o.tests) all: {
-            var some: std.ArrayList(usize) = .empty;
-            for (units, 0..) |u, i| if (u.harness) try some.append(a, i);
-            break :all some.items;
-        } else p.roots;
-        for (from) |i| if (x.o.bin) |name| {
-            if (std.mem.eql(u8, units[i].target.name, name)) try chosen.append(a, i);
-        } else try chosen.append(a, i);
+        if (x.o.tests) {
+            for (units, 0..) |u, i| if (u.harness and matchesTarget(x.o.bin, u.target.name)) try chosen.append(a, i);
+        } else {
+            for (p.roots) |i| if (matchesTarget(x.o.bin, units[i].target.name)) try chosen.append(a, i);
+        }
         if (chosen.items.len == 0) {
             try w.print("this package has no {s} {s}\n", .{ if (x.o.tests) "tests of" else "program", x.o.bin orelse "or library" });
             return null;
@@ -494,6 +495,33 @@ fn notDone(a: A, w: *Io.Writer, what: S, dir: S, err: anyerror) !void {
     }
 }
 
+fn loadFailure(a: A, w: *Io.Writer, rows: ?*Rows, action: S, dir: S, err: anyerror) !u8 {
+    if (err == error.BuildScriptInBlaze2027) return 1;
+    if (rows) |result| try result.add(.{ .file = dir, .code = "incomplete", .message = @errorName(err) });
+    try notDone(a, w, action, dir, err);
+    return 2;
+}
+
+pub const Command = union(enum) {
+    commands: struct { filter: S, collect: *const fn (A, Io, *Io.Writer, *Rows, S) anyerror!u8 },
+    check: struct { dir: S, from: From, stays: bool },
+    build: BuildOptions,
+    tests: struct { options: TestOptions, args: []const S },
+
+    pub const Result = struct { status: u8, rows: Rows };
+
+    pub fn execute(command: Command, io: Io, w: *Io.Writer, initial: Rows) !Result {
+        var rows = initial;
+        const status = switch (command) {
+            .commands => |o| try o.collect(rows.a, io, w, &rows, o.filter),
+            .check => |o| try checkRows(io, o.dir, o.from, w, &rows, o.stays),
+            .build => |o| try buildRows(io, o, w, &rows),
+            .tests => |o| try runTestsRows(io, o.options, o.args, w, &rows),
+        };
+        return .{ .status = status, .rows = rows };
+    }
+};
+
 /// 0 when every body was checked, 1 for an error, 2 when something was skipped or a system library is not here.
 pub fn check(io: Io, dir: S, from: From, w: *Io.Writer) !u8 {
     return checkRows(io, dir, from, w, null, false);
@@ -505,15 +533,12 @@ pub fn checkRows(io: Io, dir: S, from: From, w: *Io.Writer, requested: ?*Rows, s
     defer arena.deinit();
     const a = arena.allocator();
     var local: Rows = .{ .a = a, .count_only = true };
-    const rows: ?*Rows = requested orelse &local;
+    const rows = requested orelse &local;
     const lease = try acquire(io);
     defer lease.release();
     const l = load(a, io, testLibrary(), dir, checked, lease.pool, w, .{ .rows = rows, .from = from, .depth = .flow }) catch |err| {
         if (err == error.Unchanged) return 0;
-        if (err == error.BuildScriptInBlaze2027) return 1;
-        if (rows) |result| try result.add(.{ .file = dir, .code = "incomplete", .message = @errorName(err) });
-        try notDone(a, w, "checked", dir, err);
-        return 2;
+        return loadFailure(a, w, rows, "checked", dir, err);
     };
     defer if (l.library) |x| done(x, w, stays);
     // It lies above the library.
@@ -521,15 +546,18 @@ pub fn checkRows(io: Io, dir: S, from: From, w: *Io.Writer, requested: ?*Rows, s
     try report.diagnose(a, w, l.dir, l.name, l.report, rows, l.db);
     const lacks = try l.package.without(a);
     try report.without(w, lacks);
-    if (rows) |result| for (lacks) |lack| try result.add(.{ .crate = lack.crate, .code = "missing_library", .message = lack.library });
-    if (l.report.status() == 0 and lacks.len == 0) if (l.settling) |s| s.record.keep(a, l.library.?.uses, s.witness, try l.package.made(a), null) catch |err| try w.print("the next check reads all of this again, because its record is not written: {t}\n", .{err});
-    if (l.report.status() == 0 and lacks.len == 0) if (l.program) |p| {
-        try w.flush();
-        var front = l.package.front;
-        p.keep(a, general, l.library.?, &front, l.db, &l.report, lease.pool.threadCount()) catch |err| try w.print("the next check reads the package again, because its image is not written: {t}\n", .{err});
-    };
+    for (lacks) |lack| try rows.add(.{ .crate = lack.crate, .code = "missing_library", .message = lack.library });
+    const status = l.report.status();
+    if (status == 0 and lacks.len == 0) {
+        if (l.settling) |s| s.record.keep(a, l.library.?.uses, s.witness, try l.package.made(a), null) catch |err| try w.print("the next check reads all of this again, because its record is not written: {t}\n", .{err});
+        if (l.program) |p| {
+            try w.flush();
+            var front = l.package.front;
+            p.keep(a, general, l.library.?, &front, l.db, &l.report, lease.pool.threadCount()) catch |err| try w.print("the next check reads the package again, because its image is not written: {t}\n", .{err});
+        }
+    }
     try w.flush();
-    return if (l.report.status() == 0 and lacks.len != 0) 2 else l.report.status();
+    return if (status == 0 and lacks.len != 0) 2 else status;
 }
 
 /// Run an item query while the package and the library it borrows are live.
@@ -575,6 +603,22 @@ pub fn inspect(a: A, io: Io, dir: S, member: ?S, w: *Io.Writer, request: anytype
     };
 }
 
+const Words = struct {
+    args: []const S,
+    index: usize = 0,
+
+    fn nonempty(words: *Words) ?S {
+        const word = words.next() orelse return null;
+        return if (word.len == 0) null else word;
+    }
+
+    fn next(words: *Words) ?S {
+        if (words.index == words.args.len) return null;
+        defer words.index += 1;
+        return words.args[words.index];
+    }
+};
+
 pub const WorldOptions = struct {
     dir: S,
     bin: ?S = null,
@@ -592,32 +636,25 @@ pub const WorldOptions = struct {
     pub fn parse(a: A, args: []const S) !?WorldOptions {
         var o: WorldOptions = .{ .dir = "" };
         var features: std.ArrayList(S) = .empty;
-        var i: usize = 0;
-        while (i < args.len) : (i += 1) {
-            const arg = args[i];
-            if (std.mem.eql(u8, arg, "--graphs")) {
-                o.graphs = true;
-            } else if (std.mem.eql(u8, arg, "--reached")) {
-                o.reached = true;
-            } else if (std.mem.eql(u8, arg, "--tests")) {
-                o.tests = true;
-            } else if (std.mem.eql(u8, arg, "--both")) {
-                o.both = true;
-            } else if (std.mem.eql(u8, arg, "--all-features")) {
-                o.all_features = true;
-            } else if (std.mem.eql(u8, arg, "--bin") or std.mem.eql(u8, arg, "--features")) {
-                i += 1;
-                if (i == args.len or args[i].len == 0) return null;
-                if (std.mem.eql(u8, arg, "--bin")) {
-                    if (o.bin != null) return null;
-                    o.bin = args[i];
-                } else {
-                    var it = std.mem.tokenizeAny(u8, args[i], ", ");
-                    while (it.next()) |name| try features.append(a, name);
-                }
-            } else {
+        var words: Words = .{ .args = args };
+        const Flag = enum { @"--graphs", @"--reached", @"--tests", @"--both", @"--all-features", @"--bin", @"--features" };
+        while (words.next()) |arg| {
+            const flag = std.meta.stringToEnum(Flag, arg) orelse {
                 if (o.dir.len != 0 or arg.len == 0 or arg[0] == '-') return null;
                 o.dir = arg;
+                continue;
+            };
+            switch (flag) {
+                .@"--graphs" => o.graphs = true,
+                .@"--reached" => o.reached = true,
+                .@"--tests" => o.tests = true,
+                .@"--both" => o.both = true,
+                .@"--all-features" => o.all_features = true,
+                .@"--bin" => o.bin = if (o.bin == null) words.nonempty() orelse return null else return null,
+                .@"--features" => {
+                    var it = std.mem.tokenizeAny(u8, words.nonempty() orelse return null, ", ");
+                    while (it.next()) |name| try features.append(a, name);
+                },
             }
         }
         o.features = features.items;
@@ -715,8 +752,7 @@ const Optimization = struct {
 };
 
 pub const BuildOptions = struct {
-    profile: ?S = null,
-    profile_map: ?S = null,
+    profile: ?union(enum) { counts: S, map: S } = null,
     sample_run: bool = false,
     goal: native.Goal = .build,
     limits: []const caps.Limit = &.{},
@@ -750,39 +786,36 @@ pub const BuildOptions = struct {
         var o: BuildOptions = .{};
         var has_goal = false;
         var given = !allow_dir;
-        var i: usize = 0;
-        while (i < args.len) : (i += 1) {
-            const arg = args[i];
-            if (std.mem.eql(u8, arg, "--opt")) {
-                i += 1;
-                if (has_goal or i == args.len) return null;
-                o.goal = std.meta.stringToEnum(native.Goal, args[i]) orelse return null;
-                has_goal = true;
-                continue;
-            }
-            if (std.mem.eql(u8, arg, "--target")) {
-                i += 1;
-                if (i == args.len or o.target != null) return null;
-                o.target = Target.parse(args[i]) orelse return null;
-                continue;
-            }
-            if (std.mem.eql(u8, arg, "--profile") or std.mem.eql(u8, arg, "--profile-map")) {
-                i += 1;
-                if (i == args.len or o.profile != null or o.profile_map != null or args[i].len == 0 or args[i][0] == '-') return null;
-                if (std.mem.eql(u8, arg, "--profile")) o.profile = args[i] else o.profile_map = args[i];
-                continue;
-            }
-            const value: *?S = if (std.mem.eql(u8, arg, "--bin")) &o.bin else if (std.mem.eql(u8, arg, "--module")) &o.module else if (std.mem.eql(u8, arg, "-o")) &o.output else {
+        var words: Words = .{ .args = args };
+        const Flag = enum { @"--opt", @"--target", @"--profile", @"--profile-map", @"--bin", @"--module", @"-o" };
+        while (words.next()) |arg| {
+            const flag = std.meta.stringToEnum(Flag, arg) orelse {
                 if (given or std.mem.startsWith(u8, arg, "-")) return null;
                 given = true;
                 o.dir = arg;
                 continue;
             };
-            i += 1;
-            if (i == args.len or value.* != null) return null;
-            value.* = args[i];
+            const word = words.next() orelse return null;
+            switch (flag) {
+                .@"--opt" => {
+                    if (has_goal) return null;
+                    o.goal = std.meta.stringToEnum(native.Goal, word) orelse return null;
+                    has_goal = true;
+                },
+                .@"--target" => {
+                    if (o.target != null) return null;
+                    o.target = Target.parse(word) orelse return null;
+                },
+                .@"--profile", .@"--profile-map" => {
+                    if (o.profile != null or word.len == 0 or word[0] == '-') return null;
+                    o.profile = if (flag == .@"--profile") .{ .counts = word } else .{ .map = word };
+                },
+                .@"--bin" => o.bin = if (o.bin == null) word else return null,
+                .@"--module" => o.module = if (o.module == null) word else return null,
+                .@"-o" => o.output = if (o.output == null) word else return null,
+            }
         }
-        if ((o.profile != null or o.profile_map != null) and (o.goal != .speed or o.module != null)) return null;
+        if (o.profile != null and (o.goal != .speed or o.module != null)) return null;
         return if (o.bin != null and o.module != null) null else o;
     }
 
@@ -801,7 +834,7 @@ pub fn build(io: Io, given: BuildOptions, w: *Io.Writer) !u8 {
     return buildRows(io, given, w, null);
 }
 
-pub fn buildRows(io: Io, given: BuildOptions, w: *Io.Writer, requested: ?*Rows) !u8 {
+fn buildRows(io: Io, given: BuildOptions, w: *Io.Writer, requested: ?*Rows) !u8 {
     var arena: Arena = .init(general);
     defer arena.deinit();
     const a = arena.allocator();
@@ -819,6 +852,34 @@ pub fn buildRows(io: Io, given: BuildOptions, w: *Io.Writer, requested: ?*Rows) 
     try w.flush();
     return made.status;
 }
+
+const grants = @import("grants.zig");
+
+const Permissions = struct {
+    read: std.ArrayList(S) = .empty,
+    write: std.ArrayList(S) = .empty,
+    env: std.ArrayList(S) = .empty,
+    net: bool = false,
+    stdin: bool = false,
+
+    fn add(self: *Permissions, a: A, grant: grants.Grant) !void {
+        switch (grant) {
+            .net => self.net = true,
+            .stdin => self.stdin = true,
+            .read => |path_name| try self.read.append(a, path_name),
+            .write => |path_name| try self.write.append(a, path_name),
+            .env => |name| try self.env.append(a, name),
+        }
+    }
+
+    fn apply(self: Permissions, o: *RunOptions) void {
+        o.read = self.read.items;
+        o.write = self.write.items;
+        o.env = self.env.items;
+        o.net = self.net;
+        o.stdin = self.stdin;
+    }
+};
 
 /// `blaze run`'s words before `--`: those of a build, and what the program is given.
 pub const RunOptions = struct {
@@ -841,65 +902,46 @@ pub const RunOptions = struct {
     /// Null when the words do not fit.
     pub fn parse(a: A, args: []const S) !?RunOptions {
         var rest: std.ArrayList(S) = .empty;
-        var read: std.ArrayList(S) = .empty;
-        var write: std.ArrayList(S) = .empty;
-        var env: std.ArrayList(S) = .empty;
-        var net = false;
+        var permissions: Permissions = .{};
         var limits: std.ArrayList(caps.Limit) = .empty;
         var caps_default: ?u16 = null;
-        var inherit_stdin = false;
-        var saved = false;
-        var member: ?S = null;
-        var i: usize = 0;
-        while (i < args.len) : (i += 1) {
+        var o: RunOptions = .{ .build = .{} };
+        const Flag = enum { @"-p", @"--package", @"--caps-default", @"--caps", @"--use-grants", @"--grant" };
+        var words: Words = .{ .args = args };
+        while (words.next()) |arg| {
             // Don't remove an option from between --opt and its argument.
-            if (i != 0 and std.mem.eql(u8, args[i - 1], "--opt") and std.mem.startsWith(u8, args[i], "-")) return null;
-            if (std.mem.eql(u8, args[i], "-p") or std.mem.eql(u8, args[i], "--package")) {
-                i += 1;
-                if (i == args.len or member != null or args[i].len == 0 or args[i][0] == '-') return null;
-                for (args[i]) |c| if (!std.ascii.isAlphanumeric(c) and c != '_' and c != '-') return null;
-                member = args[i];
+            if (words.index > 1 and std.mem.eql(u8, args[words.index - 2], "--opt") and std.mem.startsWith(u8, arg, "-")) return null;
+            const flag = std.meta.stringToEnum(Flag, arg) orelse {
+                try rest.append(a, arg);
                 continue;
-            }
-            if (std.mem.eql(u8, args[i], "--caps-default")) {
-                i += 1;
-                if (i == args.len or caps_default != null) return null;
-                caps_default = caps.parseList(args[i]) orelse return null;
-                continue;
-            }
-            if (std.mem.eql(u8, args[i], "--caps")) {
-                i += 1;
-                if (i == args.len) return null;
-                const limit = caps.parse(args[i]) orelse return null;
-                for (limits.items) |old| if (std.mem.eql(u8, old.package, limit.package)) return null;
-                try limits.append(a, limit);
-                continue;
-            }
-            if (std.mem.eql(u8, args[i], "--use-grants")) {
-                if (saved) return null;
-                saved = true;
-                continue;
-            }
-            if (!std.mem.eql(u8, args[i], "--grant")) {
-                try rest.append(a, args[i]);
-                continue;
-            }
-            i += 1;
-            if (i == args.len) return null;
-            switch (@import("grants.zig").parse(args[i]) orelse return null) {
-                .net => net = true,
-                .stdin => inherit_stdin = true,
-                .read => |granted| try read.append(a, granted),
-                .write => |granted| try write.append(a, granted),
-                .env => |granted| try env.append(a, granted),
+            };
+            switch (flag) {
+                .@"-p", .@"--package" => {
+                    const word = words.nonempty() orelse return null;
+                    if (o.member != null or word[0] == '-') return null;
+                    for (word) |c| if (!std.ascii.isAlphanumeric(c) and c != '_' and c != '-') return null;
+                    o.member = word;
+                },
+                .@"--caps-default" => {
+                    if (caps_default != null) return null;
+                    caps_default = caps.parseList(words.next() orelse return null) orelse return null;
+                },
+                .@"--caps" => {
+                    const limit = caps.parse(words.next() orelse return null) orelse return null;
+                    for (limits.items) |old| if (std.mem.eql(u8, old.package, limit.package)) return null;
+                    try limits.append(a, limit);
+                },
+                .@"--use-grants" => o.saved = if (o.saved) return null else true,
+                .@"--grant" => try permissions.add(a, grants.parse(words.next() orelse return null) orelse return null),
             }
         }
-        if (saved and (net or inherit_stdin or read.items.len != 0 or write.items.len != 0 or env.items.len != 0 or member != null)) return null;
-        var opts = BuildOptions.parseArgs(rest.items, member == null) orelse return null;
-        if (opts.profile != null or opts.profile_map != null) return null;
-        opts.limits = limits.items;
-        opts.caps_default = caps_default;
-        return .{ .build = opts, .member = member, .net = net, .read = read.items, .write = write.items, .env = env.items, .stdin = inherit_stdin, .saved = saved };
+        permissions.apply(&o);
+        if (o.saved and (o.net or o.stdin or o.read.len != 0 or o.write.len != 0 or o.env.len != 0 or o.member != null)) return null;
+        o.build = BuildOptions.parseArgs(rest.items, o.member == null) orelse return null;
+        if (o.build.profile != null) return null;
+        o.build.limits = limits.items;
+        o.build.caps_default = caps_default;
+        return o;
     }
 
     pub fn loadGrants(o: *RunOptions, a: A, io: Io, name: S) !void {
@@ -907,15 +949,10 @@ pub const RunOptions = struct {
         if (!std.fs.path.isAbsolute(home)) return error.ExpectedAbsoluteHome;
         const file_name = try std.fs.path.join(a, &.{ home, ".blaze", "grants.bl" });
         const bytes = try Io.Dir.cwd().readFileAlloc(io, file_name, a, .limited(64 * 1024));
-        const selected = try @import("grants.zig").select(a, bytes, name, o.build.dir, o.build.bin orelse return error.MissingPinnedBinary);
-        var flags: std.ArrayList(S) = .empty;
-        for (selected) |item| try flags.appendSlice(a, &.{ "--grant", item });
-        const options = try parse(a, flags.items) orelse return error.InvalidGrant;
-        o.read = options.read;
-        o.write = options.write;
-        o.net = options.net;
-        o.env = options.env;
-        o.stdin = options.stdin;
+        const selected = try grants.select(a, bytes, name, o.build.dir, o.build.bin orelse return error.MissingPinnedBinary);
+        var permissions: Permissions = .{};
+        for (selected) |grant| try permissions.add(a, grant);
+        permissions.apply(o);
         o.saved = false;
     }
 };
@@ -1040,12 +1077,12 @@ pub fn runTests(io: Io, asked: TestOptions, args: []const S, w: *Io.Writer) !u8 
     return runTestsRows(io, asked, args, w, null);
 }
 
-pub fn runTestsRows(io: Io, asked: TestOptions, args: []const S, w: *Io.Writer, requested: ?*Rows) !u8 {
+fn runTestsRows(io: Io, asked: TestOptions, args: []const S, w: *Io.Writer, requested: ?*Rows) !u8 {
     var arena: Arena = .init(scratchBacking());
     defer arena.deinit();
     const a = arena.allocator();
     var local: Rows = .{ .a = a, .count_only = true };
-    const rows: ?*Rows = requested orelse &local;
+    const rows = requested orelse &local;
     var o = asked.build;
     o.rows = rows;
     o.tests = true;
@@ -1059,7 +1096,7 @@ pub fn runTestsRows(io: Io, asked: TestOptions, args: []const S, w: *Io.Writer, 
     if (made.status != 0) return made.status;
     var status: u8 = 0;
     if (made.plan) |plan| for (try ownHarnesses(a, plan.units, o.dir)) |name| {
-        if (rows) |result| try result.add(.{ .crate = name, .code = "incomplete", .message = "has its own test harness" });
+        try rows.add(.{ .crate = name, .code = "incomplete", .message = "has its own test harness" });
         try w.print("not run: `{s}` has its own test harness\n", .{name});
         status = 2;
     };
@@ -1182,7 +1219,7 @@ pub const TestOptions = struct {
             flag.* = true;
         }
         o.build = BuildOptions.parse(rest.items) orelse return null;
-        if (o.build.profile != null or o.build.profile_map != null) return null;
+        if (o.build.profile != null) return null;
         return o;
     }
 };
@@ -1218,16 +1255,20 @@ fn store(o: BuildOptions) !S {
 /// `home` holds the machine code of earlier builds. Without `lib`, for this machine, it loads the library.
 pub fn make(a: A, io: Io, home: S, lib: ?*Library, o: BuildOptions, workers: *pool.WorkPool, w: *Io.Writer) !Made {
     const target = o.target orelse Target.host orelse return error.GapNativeTarget;
-    var map: S = "";
-    var optimization = Optimization{ .goal = o.goal, .map = if (o.profile_map != null) &map else null };
-    if (o.profile != null or o.profile_map != null) {
-        if (o.goal != .speed or o.module != null or o.tests or (o.profile != null and o.profile_map != null)) return error.InvalidProfileOptions;
-        if (o.profile) |file| if (!std.mem.eql(u8, file, "none")) {
-            optimization.counts = Io.Dir.cwd().readFileAlloc(io, file, a, .limited(samples.max_bytes)) catch |err| {
+    var map: ?ProfileMap = null;
+    var optimization = Optimization{ .goal = o.goal };
+    if (o.profile) |profile| {
+        if (o.goal != .speed or o.module != null or o.tests) return error.InvalidProfileOptions;
+        switch (profile) {
+            .map => |file| {
+                map = .{ .file = file };
+                optimization.map = &map.?.template;
+            },
+            .counts => |file| optimization.counts = if (std.mem.eql(u8, file, "none")) null else Io.Dir.cwd().readFileAlloc(io, file, a, .limited(samples.max_bytes)) catch |err| {
                 try notDone(a, w, "read", file, err);
                 return .{ .status = 2 };
-            };
-        };
+            },
+        }
     } else if (o.goal == .speed and o.module == null and !o.tests) {
         const file = try std.fs.path.join(a, &.{ o.dir, ".blaze-samples" });
         optimization.counts = Io.Dir.cwd().readFileAlloc(io, file, a, .limited(samples.max_bytes)) catch |err| switch (err) {
@@ -1248,13 +1289,10 @@ pub fn make(a: A, io: Io, home: S, lib: ?*Library, o: BuildOptions, workers: *po
     // The library of a caller has no record of what it used, and `-o` is a place from the current directory.
     // A reused executable has no per-instance capability evidence.
     const audit_caps = o.limits.len != 0 or o.caps_default != null;
-    const from: From = if (lib == null and o.output == null and o.profile_map == null and !audit_caps) .{ .built = &built } else .verdicts;
+    const from: From = if (lib == null and o.output == null and optimization.map == null and !audit_caps) .{ .built = &built } else .verdicts;
     const l = load(a, io, lib, o.dir, target, workers, w, .{ .rows = o.rows, .from = from, .depth = .graph, .single_package = o.single_package, .tests = o.tests, .stored_macros = o.stored_macros, .until = o.until }) catch |err| {
         if (err == error.Unchanged) return .{ .status = 0, .dir = built.dir, .alone = built.alone, .programs = built.programs.made, .started = built.programs.started, .modules = built.programs.modules };
-        if (err == error.BuildScriptInBlaze2027) return .{ .status = 1 };
-        if (o.rows) |result| try result.add(.{ .file = o.dir, .code = "incomplete", .message = @errorName(err) });
-        try notDone(a, w, "built", o.dir, err);
-        return .{ .status = 2 };
+        return .{ .status = try loadFailure(a, w, o.rows, "built", o.dir, err) };
     };
     errdefer if (l.library) |x| done(x, w, false);
     try report.diagnose(a, w, l.dir, l.name, l.report, o.rows, l.db);
@@ -1270,7 +1308,7 @@ pub fn make(a: A, io: Io, home: S, lib: ?*Library, o: BuildOptions, workers: *po
     var starts = false;
     for (l.package.plan.units, 0..) |u, i| {
         if (o.module != null or u.harness != o.tests or (u.target.kind != .bin and !o.tests)) continue;
-        if (o.bin) |name| if (!std.mem.eql(u8, name, u.target.name)) continue;
+        if (!matchesTarget(o.bin, u.target.name)) continue;
         starts = starts or u.target.kind == .@"test";
         try bins.append(a, i);
     }
@@ -1290,7 +1328,7 @@ pub fn make(a: A, io: Io, home: S, lib: ?*Library, o: BuildOptions, workers: *po
         if (asked == 0) return .{ .status = 2, .plan = l.package.plan, .library = l.library };
         entries = &.{};
     }
-    if ((o.profile != null or o.profile_map != null) and (asked != 1 or entries.len != 0)) {
+    if (o.profile != null and (asked != 1 or entries.len != 0)) {
         try w.writeAll("A profile describes one program. Select it with --bin NAME.\n");
         return .{ .status = 1, .library = l.library };
     }
@@ -1339,15 +1377,13 @@ pub fn make(a: A, io: Io, home: S, lib: ?*Library, o: BuildOptions, workers: *po
                 .aarch64_macos, .aarch64_linux => {},
             }
             dest.owners = p.product.module.functions.items.len;
-            if (o.profile_map) |file| {
+            if (map) |profile| {
                 // Use the bytes just installed. Another build may replace the file.
                 const bytes = try image.install(a, io, out, p.product.entry, name);
                 defer a.free(bytes);
-                if (image.* == .aarch64_macos) {
-                    map = try machMap(a, map, image, bytes, dest.owners);
-                }
-                writeProfileMap(io, file, map) catch |err| {
-                    try notDone(a, w, "write", file, err);
+                const data = if (image.* == .aarch64_macos) try machMap(a, profile.template, image, bytes, dest.owners) else profile.template;
+                writeProfileMap(io, profile.file, data) catch |err| {
+                    try notDone(a, w, "write", profile.file, err);
                     return .{ .status = 2, .library = l.library };
                 };
             } else dest.write(a, io, image, p.product.entry) catch |err| {
@@ -1381,6 +1417,11 @@ pub fn make(a: A, io: Io, home: S, lib: ?*Library, o: BuildOptions, workers: *po
     if (status == 0 and !linked) if (l.settling) |s| s.record.keep(a, l.library.?.uses, s.witness, &.{}, .{ .made = made.items, .started = started.items, .modules = modules.items }) catch |err| try w.print("the next build makes all of this again, because its record is not written: {t}\n", .{err});
     return .{ .status = status, .stopped = stopped.items, .dir = l.dir, .alone = l.alone, .programs = made.items, .started = started.items, .modules = modules.items, .plan = l.package.plan, .times = times, .library = l.library };
 }
+
+const ProfileMap = struct {
+    file: S,
+    template: S = "",
+};
 
 pub fn machMap(a: A, template: S, image: *const executable.Image, bytes: S, owners: usize) !S {
     const layout = try @import("../codegen/macho.zig").debugLayout(bytes);
@@ -1654,8 +1695,8 @@ test "native samples belong to a single speed build and key the whole executable
     defer mem.deinit();
     const a = mem.allocator();
     const args = &.{ "--opt", "speed", "--profile", "counts" };
-    try t.expectEqualStrings("counts", BuildOptions.parse(args).?.profile.?);
-    try t.expectEqualStrings("map", BuildOptions.parse(&.{ "--profile-map", "map", "--opt", "speed" }).?.profile_map.?);
+    try t.expectEqualStrings("counts", BuildOptions.parse(args).?.profile.?.counts);
+    try t.expectEqualStrings("map", BuildOptions.parse(&.{ "--profile-map", "map", "--opt", "speed" }).?.profile.?.map);
     try t.expectEqual(null, try TestOptions.parse(a, args));
     try t.expectEqual(null, try RunOptions.parse(a, args));
     try t.expectEqual(null, BuildOptions.parse(&.{ "--opt", "size", "--profile", "f" }));

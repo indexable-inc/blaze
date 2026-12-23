@@ -19,12 +19,12 @@ pub fn parse(text: S) ?Grant {
 const Field = enum { package, source, bin, allow };
 
 /// Validate even unrelated rules before returning any permissions. Returned strings borrow bytes.
-pub fn select(a: std.mem.Allocator, bytes: S, name: S, source: S, bin: S) ![]const S {
+pub fn select(a: std.mem.Allocator, bytes: S, name: S, source: S, bin: S) ![]const Grant {
     var lexed = try lexer.lex(a, bytes);
     defer lexed.deinit(a);
     const tags = lexed.tokens.items(.tag);
     if (lexed.invalid_count != 0 or lexed.doc_comment_count != 0 or tags[0] != .l_bracket) return error.ExpectedGrantList;
-    var selected: std.ArrayList(S) = .empty;
+    var selected: std.ArrayList(Grant) = .empty;
     errdefer selected.deinit(a);
     var i: usize = 1;
     while (tags[i] != .r_bracket) {
@@ -54,11 +54,12 @@ pub fn select(a: std.mem.Allocator, bytes: S, name: S, source: S, bin: S) ![]con
         if (!std.mem.startsWith(u8, pin, "github:")) return error.ExpectedPinnedSource;
         const spec = try remote.parseRemoteSpec(pin) orelse return error.ExpectedPinnedSource;
         if (!remote.isCommit(spec.ref)) return error.ExpectedPinnedSource;
-        switch (parse(allow) orelse return error.InvalidGrant) {
+        const grant = parse(allow) orelse return error.InvalidGrant;
+        switch (grant) {
             .net, .stdin, .env => {},
             .read, .write => |path| if (!std.fs.path.isAbsolute(path)) return error.ExpectedAbsoluteGrantPath,
         }
-        if (std.mem.eql(u8, package, name) and std.mem.eql(u8, pin, source) and std.mem.eql(u8, binary, bin)) try selected.append(a, allow);
+        if (std.mem.eql(u8, package, name) and std.mem.eql(u8, pin, source) and std.mem.eql(u8, binary, bin)) try selected.append(a, grant);
         i += 1;
         if (tags[i] == .r_bracket) break;
         if (tags[i] != .comma) return error.ExpectedGrantComma;
@@ -87,8 +88,8 @@ test "pkgs: saved grants match the catalog name, source including subpath, and b
     const found = try select(t.allocator, bytes, "tool", pin_test, "app");
     defer t.allocator.free(found);
     try t.expectEqual(2, found.len);
-    try t.expectEqualStrings("net", found[0]);
-    try t.expectEqualStrings("stdin", found[1]);
+    try t.expect(found[0] == .net);
+    try t.expect(found[1] == .stdin);
     try t.expectError(error.NoMatchingGrant, select(t.allocator, bytes, "wrong", pin_test, "app"));
     try t.expectError(error.NoMatchingGrant, select(t.allocator, bytes, "tool", pin_test ++ "/cli", "app"));
     try t.expectError(error.NoMatchingGrant, select(t.allocator, bytes, "tool", pin_test[0 .. pin_test.len - 1] ++ "a", "app"));
@@ -114,6 +115,6 @@ test "pkgs: saved paths are absolute and literal" {
     const found = try select(t.allocator, bytes, "tool", pin_test, "app");
     defer t.allocator.free(found);
     try t.expectEqual(1, found.len);
-    try t.expectEqualStrings("fs=ro:/my files", found[0]);
+    try t.expectEqualStrings("/my files", found[0].read);
     try t.expectError(error.InvalidGrantString, select(t.allocator, "[" ++ entry_test ++ "allow: \"fs=ro:/a\\0\" }]", "tool", pin_test, "app"));
 }

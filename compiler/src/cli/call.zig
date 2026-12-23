@@ -218,7 +218,7 @@ const Request = struct {
         }
         const runtime = try Runtime.discover(a, r.io, q, c);
         const params = try a.alloc(Param, nodes.len);
-        const v = q.db.crates.unkept[d.crate].view(q.bufferOf(d));
+        const v = q.fact(d, .shell).view(q.bufferOf(d));
         var grants = false;
         for (nodes, params, 0..) |node, *p, i| {
             const arg = tr.as(.param, node);
