@@ -638,8 +638,8 @@ test "rust.reuse types, traits and impls in an edited body count everywhere" {
         }, .part = part, .edited = null, .faults = false },
         // A method in one of them is edited by itself, and a new function has types but no impls.
         .{ .lib = at("struct Own; impl part::Of for Own {fn of(&self)->i32 {1}} 1", "1", "3"), .part = part, .edited = 3, .faults = false },
-        .{ .lib = at("1", "1", "3") ++ "\nfn extra()->i32 {pick!(1)}", .part = part, .edited = 4, .faults = false },
-        .{ .lib = at("1", "1", "3") ++ "\nfn extra()->i32 {struct Own; impl part::Of for Own {fn of(&self)->i32 {1}} 1}", .part = part, .edited = null, .faults = false },
+        .{ .lib = comptime at("1", "1", "3") ++ "\nfn extra()->i32 {pick!(1)}", .part = part, .edited = 4, .faults = false },
+        .{ .lib = comptime at("1", "1", "3") ++ "\nfn extra()->i32 {struct Own; impl part::Of for Own {fn of(&self)->i32 {1}} 1}", .part = part, .edited = null, .faults = false },
     });
 }
 

@@ -58,6 +58,10 @@ pub const Crate = struct {
     pub fn children(c: *const Crate, d: Def) []const Def {
         return c.entries.items[d.index].children.items;
     }
+    /// Nothing is put into a fixture later.
+    pub fn follows(_: *const Crate, x: Def, y: Def) bool {
+        return x.index > y.index;
+    }
     pub fn sources(c: *const Crate) []const defs.Source {
         return @as(*const [1]defs.Source, @ptrCast(&c.source));
     }
