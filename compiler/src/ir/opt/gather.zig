@@ -94,7 +94,13 @@ const Gather = struct {
             if (root >= f.insts.len) return null;
             const step = f.insts.get(root);
             switch (step.op) {
-                .copy, .reinterpret => root = step.lhs,
+                .reinterpret => root = step.lhs,
+                .copy => {
+                    // Others may trust that only this borrow reaches the memory, so the wide load goes through it too.
+                    // What nobody writes may be read through anyone.
+                    if (ssa.Borrow.decode(step)) |borrow| if (borrow.exclusive or !borrow.frozen) break;
+                    root = step.lhs;
+                },
                 .add => if (g.constant(step.rhs)) |c| {
                     at +%= c;
                     root = step.lhs;
@@ -266,6 +272,8 @@ test "bytes side by side are one load, in either order, and not across a write o
         written: usize = 99,
         /// The byte of this lane is wanted by itself too.
         kept: usize = 99,
+        /// Each byte is read through a borrow of its own.
+        borrowed: ?ssa.Borrow = null,
         /// How many loads of 1, 2, 4 and 8 bytes are left.
         left: [4]usize,
     };
@@ -277,6 +285,8 @@ test "bytes side by side are one load, in either order, and not across a write o
         .{ .at = &.{ 9, 8, 7, 6, 5, 4, 3, 2 }, .left = .{ 0, 0, 0, 1 } },
         .{ .at = &.{ null, 3, 4, null }, .left = .{ 0, 1, 0, 0 } },
         .{ .at = &.{ 1, 2, 3, 4 }, .kept = 2, .left = .{ 1, 0, 1, 0 } },
+        .{ .at = &.{ 1, 2, 3, 4 }, .borrowed = .{ .input = 0, .frozen = true }, .left = .{ 0, 0, 1, 0 } },
+        .{ .at = &.{ 1, 2, 3, 4 }, .borrowed = .{ .input = 0, .exclusive = true }, .left = .{ 4, 0, 0, 0 } },
         // A gap, the same byte twice, two bytes the other way round, and a write in the middle.
         .{ .at = &.{ 1, 3, 5, 7 }, .left = .{ 4, 0, 0, 0 } },
         .{ .at = &.{ 1, 1 }, .left = .{ 1, 0, 0, 0 } },
@@ -296,7 +306,11 @@ test "bytes side by side are one load, in either order, and not across a write o
         for (case.at, 0..) |from, lane| {
             if (lane == case.written) try b.store8(p, other, 3);
             // As a slice pattern has it: a reference to the byte, and then what is behind it.
-            const byte = if (from) |at| (if (at % 2 == 0) try b.load8(p, at) else try b.load8(try b.gep(p, try b.constU64(at), 1), 0)) else other;
+            const byte = if (from) |at| byte: {
+                if (at % 2 == 0 and case.borrowed == null) break :byte try b.load8(p, at);
+                const here = try b.gep(p, try b.constU64(at), 1);
+                break :byte try b.load8(if (case.borrowed != null) try b.know(here, .{ .nonzero = true }) else here, 0);
+            } else other;
             if (lane == case.kept) sum = try b.add(sum, byte);
             const part = if (lane == 0) byte else try b.shl(byte, try b.constU64(lane * 8));
             word = if (word == NONE) part else try b.bitOr(word, part);
@@ -304,6 +318,9 @@ test "bytes side by side are one load, in either order, and not across a write o
         // Two answers in one: a change of either shows.
         try b.ret(try b.add(try b.mul(sum, try b.constU64(0x1_0000_0001)), word));
         var f = try b.finish();
+        if (case.borrowed) |x| for (0..f.insts.len) |i| {
+            if (ssa.Known.decode(f.insts.get(i)) != null) f.insts.items(.rhs)[i] = @bitCast(x);
+        };
         const before = try answer(&f);
         const changed = try run(a, &f, a);
         try ssa.validateFunc(a, &f, null);
