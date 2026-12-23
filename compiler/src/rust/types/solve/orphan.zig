@@ -30,7 +30,7 @@ pub fn coverage(q: anytype, ts: ty.Types, home: ids.Crate, t: ty.Term, alias: Co
         else
             .foreign,
         .alias => alias,
-        inline .pattern, .via => |p| coverage(q, ts, home, p.ty, alias, depth + 1),
+        .pattern => |p| coverage(q, ts, home, p.ty, alias, depth + 1),
         else => .foreign,
     };
 }

@@ -43,7 +43,7 @@ fn text(b: *const hir.Body) ?hir.Expr {
     while (true) switch (b.exprs[@backingInt(e)]) {
         .asm_ => return e,
         .block => |x| {
-            if (x.labelled or x.with != null) return null;
+            if (x.labelled or x.with) return null;
             var found = x.tail.unwrap();
             for (b.list(x.stmts)) |s| switch (s) {
                 .item => {},

@@ -95,7 +95,7 @@ fn Walk(comptime Q: type) type {
         /// The coroutine that `t`, an erased type, holds by value and that holds itself.
         fn holds(s: *S, t: T) anyerror!?Def {
             switch (s.ts.tag(t)) {
-                .adt, .tuple, .array, .pattern, .via, .closure, .coroutine_closure, .coroutine, .alias => {},
+                .adt, .tuple, .array, .pattern, .closure, .coroutine_closure, .coroutine, .alias => {},
                 else => return null,
             }
             const entry = try s.inside.getOrPut(s.a, t);
@@ -122,7 +122,7 @@ fn Walk(comptime Q: type) type {
                 },
                 .tuple => |v| try s.any(v.elems),
                 .array => |v| try s.holds(v.elem),
-                inline .pattern, .via => |v| try s.holds(v.ty),
+                .pattern => |v| try s.holds(v.ty),
                 inline .closure, .coroutine_closure => |v| try s.any(try s.given((try s.q.callable(v.def)).captures, v.args)),
                 .coroutine => |v| try s.any(try s.given(try s.q.held(v.def), v.args)),
                 .alias => if (try s.value(t)) |known| try s.holds(known) else null,

@@ -289,7 +289,6 @@ const Walk = struct {
                 if (x.flags.is_const) try w.needs(token, "const_trait_impl");
             },
             .item_impl => |x| {
-                if (x.name != .none) try w.unknown("named impl");
                 if (x.flags.is_negative) try w.needs(token, "negative_impls");
                 if (x.flags.is_default) try w.specializes(token);
                 if (x.flags.is_const) {

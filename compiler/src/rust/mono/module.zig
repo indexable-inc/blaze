@@ -106,7 +106,6 @@ const Rule = struct {
                 try r.term(e.term(), writable);
             },
             .pattern => |x| try r.term(x.ty, writable),
-            .via => |x| try r.term(x.ty, writable),
             .adt => |x| try r.nominal(t, x.def, ts.items(x.args), writable),
             .fn_def, .fn_ptr => return r.refuse(t, "the function goes away with the code that it is in"),
             .closure, .coroutine_closure => return r.refuse(t, "the closure's code goes away with the module"),

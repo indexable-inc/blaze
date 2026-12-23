@@ -474,15 +474,9 @@ pub fn inferred(q: anytype, d: Def, subject: ty.Ty, name: ids.Symbol, self_owner
     defer q.expansion = expansion;
     // `Self::X` in an impl of a trait is that trait's item, also when a bound on the type has an `X`.
     if (self_owner) |item| if (q.kind(item) == .impl and q.node(item).item_impl.trait != .none) {
-        if (@import("../types/witness.zig").named(q, item)) {
-            // The item written here, not the one of T's own impl.
-            const i = try q.impl(item);
-            try s.visit(q, d, .{ .def = i.trait.?.def, .args = try @import("../types/witness.zig").wrap(q.types, i.trait.?.args, i.self, item) });
-        } else {
-            var header: u32 = @import("generics.zig").implSelfRegions(q, item);
-            var ctx: Context = .{ .impl_region = &header, .shown = true };
-            try s.bound(q, item, &ctx, q.node(item).item_impl.trait, subject);
-        }
+        var header: u32 = @import("generics.zig").implSelfRegions(q, item);
+        var ctx: Context = .{ .impl_region = &header, .shown = true };
+        try s.bound(q, item, &ctx, q.node(item).item_impl.trait, subject);
         return s.found orelse q.fail(d, "E0220");
     };
     // An item inside a function has parameters of its own, with the same numbers.

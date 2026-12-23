@@ -61,7 +61,7 @@ fn validate(q: anytype, d: Def) Error!Constructor {
     const signature = "#[blaze::literal] requires one &'static str, [T; N] with const N: usize, or integer and returns Self or &'static Self";
     const local = "#[blaze::literal] requires a local type";
     const parent = q.parent(d) orelse return q.fail(d, inherent);
-    if (q.kind(d) != .assoc_fn or q.kind(parent) != .impl or q.node(parent).item_impl.trait != .none or q.name(parent) != .empty)
+    if (q.kind(d) != .assoc_fn or q.kind(parent) != .impl or q.node(parent).item_impl.trait != .none)
         return q.fail(d, inherent);
     const f = q.node(d).item_fn;
     const flags = f.flags;

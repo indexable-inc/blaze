@@ -455,8 +455,7 @@ const Walk = struct {
             .enum_, .trait, .variant => true,
             .impl => c.ast(parent.place.buffer).as(.item_impl, parent.place.node).trait != .none,
             else => switch (node) {
-                .item_foreign_mod => true,
-                .item_impl => |x| x.name == .none,
+                .item_foreign_mod, .item_impl => true,
                 else => false,
             },
         }) try c.fault(.{ .buffer = p.buffer, .node = vis_node }, .needless_visibility, "");
@@ -596,12 +595,7 @@ const Walk = struct {
                     if (m.macro_export) try c.table.define(c.table.root, .macros, name, d, .public);
                 }
             },
-            // Impls of one name are one witness, reached through the first.
-            .impl => if (name != .empty) {
-                const first = c.table.defined(scope, .types, bound);
-                if (first == null or c.column(first.?, .kind) != .impl) try c.table.define(scope, .types, bound, d, vis);
-            },
-            .use, .extern_crate, .field, .foreign_mod, .global_asm => {},
+            .impl, .use, .extern_crate, .field, .foreign_mod, .global_asm => {},
             .param_impl, .closure, .anon_const, .opaque_type, .constructor => unreachable,
         }
         if (generics != .none) try w.list(sub, p.buffer, c.ast(p.buffer).as(.generics, generics).params);

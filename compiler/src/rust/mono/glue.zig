@@ -153,8 +153,7 @@ const Glue = struct {
         switch (ts.get(t)) {
             .prim, .arbitrary_int, .ref, .ptr, .fn_ptr, .fn_def, .foreign => return .{},
             // A pattern restricts the values of a type, not its ownership.
-            // So does a witness.
-            inline .pattern, .via => |v| return s.plan(solver, v.ty, end),
+            .pattern => |v| return s.plan(solver, v.ty, end),
             .tuple => |tuple| return .{ .fields = try s.list(solver, ts.items(tuple.elems)) },
             inline .closure, .coroutine_closure => |closure| return .{ .fields = try s.list(solver, ts.items(try types.fold.subst(ts, (try solver.closure(closure.def)).captures, closure.args))) },
             .array => |array| {

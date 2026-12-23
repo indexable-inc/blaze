@@ -45,7 +45,6 @@ fn Walk(comptime Q: type) type {
                 },
                 .array => |x| return w.part(x.elem),
                 .pattern => |x| return w.part(x.ty),
-                .via => |x| return w.part(x.ty),
                 .tuple => |x| {
                     for (w.q.types.items(x.elems)) |e| if (try w.part(e.term())) return true;
                     return false;
@@ -77,7 +76,6 @@ fn Walk(comptime Q: type) type {
                 },
                 .array => |x| try w.mark(out, x.elem),
                 .pattern => |x| try w.mark(out, x.ty),
-                .via => |x| try w.mark(out, x.ty),
                 .tuple => |x| for (w.q.types.items(x.elems)) |e| try w.mark(out, e.term()),
                 else => {},
             }

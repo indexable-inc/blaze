@@ -105,7 +105,7 @@ pub fn Auto(comptime Q: type) type {
                     return inside.each(tr, try fold.subst(s.ts, try s.q.held(v.def), v.args), depth);
                 },
                 inline .slice, .array => |v| return s.holds(tr, v.elem, depth),
-                inline .ref, .ptr, .pattern, .via => |v| return s.holds(tr, v.ty, depth),
+                inline .ref, .ptr, .pattern => |v| return s.holds(tr, v.ty, depth),
                 else => return false,
             }
         }

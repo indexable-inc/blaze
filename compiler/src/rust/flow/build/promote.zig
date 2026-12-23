@@ -217,7 +217,7 @@ fn Search(comptime S: type) type {
             }
             for (steps) |step| switch (step.kind) {
                 .reify_fn, .unsafe_fn, .closure_fn, .unsize, .mut_to_const_ptr => {},
-                .union_widen, .witness, .never_to_any, .deref, .borrow, .borrow_raw => return false,
+                .union_widen, .never_to_any, .deref, .borrow, .borrow_raw => return false,
             };
             return true;
         }
@@ -325,7 +325,7 @@ fn Search(comptime S: type) type {
                     };
                 },
                 .block => |b| blk: {
-                    if (b.labelled or b.with != null) break :blk false;
+                    if (b.labelled or b.with) break :blk false;
                     // The value names nothing that they make, so they can run on their own.
                     for (w.h.list(b.stmts)) |st| if (st != .item) {
                         w.effects = true;

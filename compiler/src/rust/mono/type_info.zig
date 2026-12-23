@@ -68,7 +68,7 @@ fn kindOf(queue: anytype, t: ty.Term) !Kind {
         .ptr => .Pointer,
         .fn_ptr => .FnPtr,
         .fn_def, .foreign, .closure, .coroutine, .coroutine_closure, .pattern => .Other,
-        .alias, .via, .param, .infer, .placeholder, .err, .re_infer, .re_static, .re_erased, .re_param, .re_bound, .re_placeholder, .ct_param, .ct_int, .ct_tree, .ct_str, .ct_unevaluated, .ct_infer, .list, .sig, .is_trait, .is_projection, .outlives_region, .outlives_ty, .const_has_type, .each_field, .const_holds, .exists_trait, .exists_projection, .exists_auto => error.GapTypeInfo,
+        .alias, .param, .infer, .placeholder, .err, .re_infer, .re_static, .re_erased, .re_param, .re_bound, .re_placeholder, .ct_param, .ct_int, .ct_tree, .ct_str, .ct_unevaluated, .ct_infer, .list, .sig, .is_trait, .is_projection, .outlives_region, .outlives_ty, .const_has_type, .each_field, .const_holds, .exists_trait, .exists_projection, .exists_auto => error.GapTypeInfo,
     };
 }
 

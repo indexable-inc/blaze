@@ -945,7 +945,7 @@ fn Pass(comptime Q: type) type {
             if (slot.found_existing) return slot.value_ptr.*;
             errdefer _ = s.fields_of.remove(.{ .t = t, .variant = variant });
             const out: []const ty.Arg = switch (s.ts.get(t)) {
-                inline .pattern, .via => |v| try s.fields(v.ty, variant),
+                .pattern => |v| try s.fields(v.ty, variant),
                 .adt => |adt| blk: {
                     if (comptime Q == @TypeOf(null)) return error.GapDropFields;
                     const variants = (try s.solver.q.adt(adt.def)).variants;

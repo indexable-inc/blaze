@@ -209,7 +209,7 @@ fn dropInner(s: anytype, t: Term, seen: *IdMap(Term, bool), depth: usize) anyerr
             return dropInner(s, arr.elem, seen, depth + 1);
         },
         .slice => |slice| return dropInner(s, slice.elem, seen, depth + 1),
-        inline .pattern, .via => |p| return dropInner(s, p.ty, seen, depth + 1),
+        .pattern => |p| return dropInner(s, p.ty, seen, depth + 1),
         // Its glue decides by the state that it is in.
         .coroutine => return true,
         .tuple, .closure, .coroutine_closure, .adt => {},

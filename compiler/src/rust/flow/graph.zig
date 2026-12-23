@@ -78,8 +78,6 @@ pub const CastKind = enum {
     unsize,
     transmute,
     dyn_star,
-    /// Between `T` and `T via W`: the same value, so its loans go with it.
-    witness,
 };
 pub const Aggregate = union(enum) {
     array: ty.Ty,
