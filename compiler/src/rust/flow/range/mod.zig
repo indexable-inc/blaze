@@ -73,6 +73,10 @@ pub fn guard(a: std.mem.Allocator, ts: ty.Types, q: anytype, owner: ids.Def, edi
         }
         return .{ .body = b.* };
     }
+    // Most functions have no check, and then an older edition has nothing to gain.
+    if (!strict and !asked) for (b.blocks) |block| {
+        if (block.terminator == .assert) break;
+    } else return .{ .body = b.* };
     const Source = struct {
         q: @TypeOf(q),
         owner: ids.Def,

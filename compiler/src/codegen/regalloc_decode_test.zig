@@ -433,7 +433,7 @@ test "every operation passes the allocation check on the result of every other" 
     try s.all(&.{ .u64, .f64 }, &others);
 }
 
-/// Plants faults in what the check sees: each ordered lane instruction with its inputs exchanged,
+/// Plants faults in what the check sees: each ordered lane instruction with its inputs exchanged, each word of a pair in the other's place,
 /// an operation with a shared address at the other of its two addresses, and each instruction unreadable, which shows that the check reads every one.
 fn Planter(comptime D: type) type {
     return struct {
@@ -442,11 +442,15 @@ fn Planter(comptime D: type) type {
             isa: D.Decoder,
             at: u32 = std.math.maxInt(u32),
             hide: bool = false,
+            /// The store at `at` goes to the other half of 16 bytes.
+            half: bool = false,
             bases: ?[2]u8 = null,
             pub fn decode(self: @This(), pos: u32) ?Step {
                 var s = self.isa.decode(pos) orelse return null;
                 if (pos == self.at and self.hide) return null;
-                if (pos == self.at) std.mem.swap(u8, &s.a, &s.b);
+                if (pos == self.at) if (self.half) {
+                    s.disp ^= 8;
+                } else std.mem.swap(u8, &s.a, &s.b);
                 if (self.bases) |p| if (std.mem.indexOfScalar(u8, &p, s.base)) |k| {
                     s.base = p[1 - k];
                 };
@@ -455,6 +459,8 @@ fn Planter(comptime D: type) type {
         };
         witness: D.Witness = .{ .see = see },
         a: std.mem.Allocator,
+        /// The operation joins two words, which a target without vector registers stores one by one.
+        words: bool = false,
         refused: u32 = 0,
         missed: u32 = 0,
         unread: u32 = 0,
@@ -475,9 +481,10 @@ fn Planter(comptime D: type) type {
                 if (s.shared) {
                     self.plant(in, .{ .isa = isa, .bases = .{ private, s.base } });
                 } else if (s.kind == .load and s.base != check.NO) private = s.base;
-                if (s.order == .arith and s.a >= FP and s.b >= FP and s.a != s.b and s.b < 64) {
+                if (s.order == .arith and s.a >= FP and s.a != s.b and s.b < 64) {
                     self.plant(in, .{ .isa = isa, .at = pos });
                 }
+                if (self.words and s.kind == .store and s.width == 8 and s.base != SP) self.plant(in, .{ .isa = isa, .at = pos, .half = true });
                 pos = s.next;
             }
         }
@@ -505,7 +512,7 @@ test "the allocation check reads every instruction and the order of every lane o
         };
         for (std.enums.values(ssa.VectorOp)) |op| {
             const m = (try around(a, .syscall, op, .u64, 0, .param, &used)).?;
-            var planter = Planter(decode){ .a = a };
+            var planter = Planter(decode){ .a = a, .words = op == .vwords };
             decode.witness = &planter.witness;
             defer decode.witness = null;
             compile(a, &m, isa) catch |err| {

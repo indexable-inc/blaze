@@ -123,7 +123,12 @@ const Node = struct {
     carried: bool = false,
 };
 /// Where a local that is set once points.
-const Borrow = struct { node: u32 = none, mut: bool = false };
+const Borrow = struct {
+    node: u32 = none,
+    mut: bool = false,
+    /// Unsafe code behind this borrow can empty the place: the type says so of its field, and of no other.
+    empties: bool = false,
+};
 fn behind(ts: ty.Types, t: Ty) Ty {
     return switch (ts.get(t)) {
         .ref => |v| v.ty,
@@ -341,7 +346,7 @@ pub const Plan = struct {
                 .copy, .move => |place| {
                     if (place.path.len != 0) continue;
                     const to = p.borrows[@backingInt(place.local)];
-                    if (to.node == none) continue;
+                    if (to.node == none or !to.empties) continue;
                     const gives = if (dest) |d| if (p.typeAt(d)) |t| p.types.find(t) != null else false else false;
                     if (to.mut or gives) p.fill(state, p.nodes[to.node].lo, p.nodes[to.node].hi, false);
                 },
@@ -500,7 +505,7 @@ const Builder = struct {
             else => {},
         }
     }
-    /// The locals that hold a borrow of what a field carries, through copies and reborrows.
+    /// The locals that hold a borrow of a place that can owe an end, through copies and reborrows.
     fn follow(s: *Builder) ![]const Borrow {
         if (s.nodes.items.len == 0) return &.{};
         const out = try s.a.alloc(Borrow, s.b.locals.len);
@@ -534,14 +539,12 @@ const Builder = struct {
         const path = s.b.projection(p);
         if (path.len == 1 and path[0] == .deref and s.receiver != p.local) {
             const from = known[@backingInt(p.local)];
-            return .{ .node = from.node, .mut = from.mut and mut };
+            return .{ .node = from.node, .mut = from.mut and mut, .empties = from.empties };
         }
         const id = try s.place(p);
         if (id == none) return .{};
         const n = s.nodes.items[id];
-        // Unsafe code can empty a field that says so, and no other.
-        if (!n.carried and s.h.nodes.items[n.type].bits().loose) return .{};
-        return .{ .node = id, .mut = mut };
+        return .{ .node = id, .mut = mut, .empties = n.carried or !s.h.nodes.items[n.type].bits().loose };
     }
     fn slot(s: *Builder, bits: Bits) !u32 {
         try s.slots.append(s.a, .{ .bits = bits });

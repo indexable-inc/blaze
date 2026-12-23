@@ -28,14 +28,20 @@ fn hasSize(c: anytype, e: E, v: T) bool {
     return pendingSize(c, v);
 }
 
+/// A goal raised by the call at hand is still `pending`. One that was tried without an answer `waits`.
 pub fn pendingSize(c: anytype, v: T) bool {
     const tr = c.q.lang(.sized) orelse return false;
-    var it = c.waits.on(c.table.root(v) orelse return false);
-    while (it.next()) |goal| {
-        const p = c.ts.get(goal.pred);
-        if (p == .is_trait and p.is_trait.trait == tr and p.is_trait.polarity == .positive and c.table.shallow(c.ts.items(p.is_trait.args)[0].term()) == v) return true;
-    }
+    const root = c.table.root(v) orelse return false;
+    for (c.pending.items) |goal| if (asksSize(c, tr, goal.pred, v)) return true;
+    var it = c.waits.on(root);
+    while (it.next()) |goal| if (asksSize(c, tr, goal.pred, v)) return true;
     return false;
+}
+
+fn asksSize(c: anytype, sized: anytype, pred: anytype, v: T) bool {
+    const p = c.ts.get(pred);
+    return p == .is_trait and p.is_trait.trait == sized and p.is_trait.polarity == .positive and
+        c.table.shallow(c.ts.items(p.is_trait.args)[0].term()) == v;
 }
 
 /// `Box<?E>` for a `Box<dyn Error>`, where `?E` has a size and so is not the object itself.
