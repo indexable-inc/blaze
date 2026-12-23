@@ -66,7 +66,7 @@ pub const Effects = struct {
 
     /// The number of a function that a body with the parameters of `env` calls.
     pub fn node(e: *Effects, term: T, env: T) !Node {
-        const t = try types.fold.erase(e.ts, term);
+        const t = try e.revealed(try types.fold.erase(e.ts, term));
         const key: Key = .{ .term = t, .env = if (e.ts.flags(t).has_param) env else T.no_args };
         if (e.keep) |k| if (try k.function(key.term, key.env)) |name| {
             const n = try e.known(name);
@@ -77,6 +77,45 @@ pub const Effects = struct {
         if (!slot.found_existing) slot.value_ptr.* = try e.new(key, null);
         return slot.value_ptr.*;
     }
+    /// With what stands behind each `impl Trait` that a function gives back. One that nobody can say stays.
+    fn revealed(e: *Effects, t: T) error{OutOfMemory}!T {
+        if (!e.ts.flags(t).has_alias) return t;
+        var x: Reveal = .{ .e = e };
+        defer x.seen.deinit(e.a);
+        return x.visit(t) catch |err| if (err == error.OutOfMemory) error.OutOfMemory else t;
+    }
+    const Reveal = struct {
+        e: *Effects,
+        depth: u32 = 0,
+        /// Null while it is looked at. Without it a type that has the next one twice would double the work at each step.
+        seen: Map(T, ?T) = .empty,
+
+        pub fn visit(x: *Reveal, t: T) anyerror!T {
+            if (!x.e.ts.flags(t).has_alias) return t;
+            // Two functions can hide each other's type.
+            if (x.seen.get(t)) |known_| return known_ orelse error.OpaqueReturnDepth;
+            if (x.depth == 64) return error.OpaqueReturnDepth;
+            try x.seen.put(x.e.a, t, null);
+            x.depth += 1;
+            defer x.depth -= 1;
+            const found = try x.behind(t);
+            try x.seen.put(x.e.a, t, found);
+            return found;
+        }
+        fn behind(x: *Reveal, t: T) anyerror!T {
+            const ts = x.e.ts;
+            const seen = try types.fold.mapChildren(ts, t, x);
+            if (ts.tag(seen) != .alias) return seen;
+            const alias = ts.get(seen).alias;
+            if (alias.kind != .opaque_) return seen;
+            const q = x.e.q;
+            const owner = @import("../types/query.zig").definer(q, alias.def) orelse return seen;
+            // The impl says what is behind the one of a trait's method.
+            if (q.kind(owner) != .fn_ and (q.kind(owner) != .assoc_fn or q.kind(q.parent(owner) orelse return seen) == .trait)) return seen;
+            const hidden = q.revealed(alias.def) catch |err| return if (err == error.OutOfMemory) error.OutOfMemory else seen;
+            return x.visit(try types.fold.erase(ts, try types.fold.subst(ts, hidden, alias.args)));
+        }
+    };
     /// The number of a function that an earlier run called.
     pub fn known(e: *Effects, name: u128) !Node {
         const slot = try e.named.getOrPut(e.a, name);
@@ -91,7 +130,8 @@ pub const Effects = struct {
 
     /// How a `t` ends. A type parameter does not say what its destructor does.
     pub const Ending = union(enum) { nothing, unknown, node: Node };
-    pub fn ending(e: *Effects, scratch: A, t: T, env: T, end: glue.End) !Ending {
+    pub fn ending(e: *Effects, scratch: A, given_: T, env: T, end: glue.End) !Ending {
+        const t = try e.revealed(try types.fold.erase(e.ts, given_));
         var table = types.infer.Table.codegen(scratch, e.ts);
         defer table.deinit();
         var solver = Solver.init(e.q, &table, e.cache, env);
@@ -445,8 +485,15 @@ const One = struct {
 
     fn instance(o: *One, t: T, args: T) !T {
         var out = if (args == T.no_args) t else try types.fold.substErase(o.e.ts, t, args);
-        if (o.e.ts.flags(out).has_alias and (try o.solver.normalize(&out)).status != .yes) return error.UnknownCallee;
-        return out;
+        // What an associated type is can hide one again.
+        for (0..16) |_| {
+            if (!o.e.ts.flags(out).has_alias) return out;
+            var next = try o.e.revealed(out);
+            if (o.e.ts.flags(next).has_alias and (try o.solver.normalize(&next)).status != .yes) return error.UnknownCallee;
+            if (next == out) return out;
+            out = next;
+        }
+        return error.UnknownCallee;
     }
 
     fn intrinsic(o: *One, rule: intrinsics.Rule, args: T) !void {
