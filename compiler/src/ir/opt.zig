@@ -15,6 +15,7 @@ pub const pruneUnreachableFunctions = @import("opt/prune.zig").pruneUnreachableF
 pub const orderHotColdBlocks = @import("opt/dce_layout.zig").orderHotColdBlocks;
 pub const inlineSmallFunctions = @import("opt/inliner.zig").inlineSmallFunctions;
 pub const OptStats = @import("opt/driver.zig").OptStats;
+pub const layoutPrivate = @import("opt/private_layout.zig").run;
 pub const optimizeFunc = @import("opt/driver.zig").optimizeFunc;
 pub const optimizeFuncDev = @import("opt/driver.zig").optimizeFuncDev;
 pub const OptLevel = @import("opt/driver.zig").OptLevel;

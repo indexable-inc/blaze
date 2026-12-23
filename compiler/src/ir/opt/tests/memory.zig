@@ -776,3 +776,33 @@ test "ir.effects dead calls through wrappers keep traps, reads, writes, cycles a
         try t.expect(std.mem.findScalar(Op, m.functions.items[1].insts.items(.op), .call) != null);
     }
 }
+
+test "private record groups loop reads and preserves an observed address" {
+    const a = std.testing.allocator;
+    for ([_]bool{ false, true }) |escape| {
+        var b = try ssa.SsaBuilder.init(a, "row", &.{.u64}, .u64);
+        defer b.deinit();
+        b.switchToBlock(try b.createBlock());
+        const body = try b.createBlock();
+        const exit = try b.createBlock();
+        const input = try b.param(0);
+        const slot = try b.stackAlloc(192, 8);
+        try b.store64(slot, input, 184);
+        try b.store64(slot, input, 0);
+        try b.jump(body);
+        b.switchToBlock(body);
+        const sum = try b.add(try b.load64(slot, 0), try b.load64(slot, 184));
+        try b.branch(input, body, exit);
+        b.switchToBlock(exit);
+        try b.ret(if (escape) slot else sum);
+        var f = try b.finish();
+        defer f.deinit(a);
+        try std.testing.expectEqual(!escape, try opt.layoutPrivate(&f, a));
+        for (f.insts.items(.op), 0..) |op, i| {
+            const x = f.insts.get(i);
+            if (op != .load64 and op != .store64) continue;
+            const off = if (op == .load64) x.rhs else x.aux;
+            if (off != 0) try std.testing.expectEqual(@as(u32, if (escape) 184 else 8), off);
+        }
+    }
+}
