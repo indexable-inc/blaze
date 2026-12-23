@@ -75,7 +75,54 @@ const Memory = struct {
     }
 };
 
-const Key = struct { op: ssa.Op, ty: ssa.IrType, ptr: Id, offset: u32, version: Version };
+/// What a load finds is the same for the same key.
+const Key = struct {
+    op: ssa.Op,
+    ty: ssa.IrType,
+    word: Id,
+    offset: u64,
+    /// NONE for what stays as it is.
+    version: Version,
+};
+
+/// A word and the bytes after it. One address has many names: each borrow of a field gives it another.
+const Address = struct {
+    word: Id,
+    offset: u64,
+    /// All bytes are in what an argument borrows as shared. Nobody writes to them before the function returns. The
+    /// borrow of a call that was inlined ends where that call did, which nothing here says.
+    frozen: bool = false,
+
+    fn of(f: *const F, ptr: Id, displacement: u32, width: u8) Address {
+        var at: Address = .{ .word = ptr, .offset = displacement };
+        // Longer chains only keep their names.
+        for (0..32) |_| {
+            if (at.word >= f.insts.len) break;
+            const x = f.insts.get(at.word);
+            if (x.ty != .u64 and x.ty != .ptr) break;
+            if (x.op == .param) {
+                const proof = f.borrow(at.word) orelse break;
+                at.frozen = proof.frozen and at.offset <= proof.bytes and at.offset + width <= proof.bytes;
+                break;
+            }
+            const from = x.lhs;
+            switch (x.op) {
+                .copy, .reinterpret => if (!isWord(f, from)) break,
+                .add, .gep => {
+                    if (!isWord(f, from) or x.rhs >= f.insts.len or f.insts.items(.op)[x.rhs] != .const_u64) break;
+                    at.offset +%= f.constValueAt(x.rhs) *% if (x.op == .gep) x.aux else 1;
+                },
+                else => break,
+            }
+            at.word = from;
+        }
+        return at;
+    }
+
+    fn isWord(f: *const F, id: Id) bool {
+        return id < f.insts.len and (f.insts.items(.ty)[id] == .u64 or f.insts.items(.ty)[id] == .ptr);
+    }
+};
 
 /// Leaves a copy or a constant where the load was.
 pub fn run(gpa: A, f: *F, callees: ssa.CalleeFacts, module: ?*const ssa.Module, scratch: A) !bool {
@@ -101,12 +148,15 @@ pub fn run(gpa: A, f: *F, callees: ssa.CalleeFacts, module: ?*const ssa.Module, 
                 version = @intCast(i);
                 if (x.op != .store64 and x.op != .store128) continue;
                 const ty = f.insts.items(.ty)[x.rhs];
-                if (x.op == .store128 or ty == .u64 or ty == .ptr) try held.put(a, .{ .op = if (x.op == .store128) .load128 else .load64, .ty = ty, .ptr = x.lhs, .offset = x.aux, .version = version }, .{ .value = x.rhs, .block = b });
+                if (x.op != .store128 and ty != .u64 and ty != .ptr) continue;
+                const at: Address = .of(f, x.lhs, x.aux, x.op.accessWidth());
+                try held.put(a, .{ .op = if (x.op == .store128) .load128 else .load64, .ty = ty, .word = at.word, .offset = at.offset, .version = version }, .{ .value = x.rhs, .block = b });
                 continue;
             }
             if (!x.op.isLoad()) continue;
             if (x.lhs < f.insts.len and m.own.get(x.lhs)) continue;
-            const slot = try held.getOrPut(a, .{ .op = x.op, .ty = x.ty, .ptr = x.lhs, .offset = x.rhs, .version = version });
+            const at: Address = .of(f, x.lhs, x.rhs, x.op.accessWidth());
+            const slot = try held.getOrPut(a, .{ .op = x.op, .ty = x.ty, .word = at.word, .offset = at.offset, .version = if (at.frozen) NONE else version });
             // Blocks come in the order of the tree, so whoever does not dominate this one dominates none that follows.
             if (slot.found_existing and tree.dominates(slot.value_ptr.block, b)) {
                 f.insts.set(i, .{ .op = .copy, .ty = x.ty, .lhs = slot.value_ptr.value });
@@ -228,6 +278,57 @@ test "a load is reused below it, and not where one way in writes" {
         try t.expectEqual(!written, try run(a, &f, &.{}, null, a));
         try ssa.validateFunc(a, &f, null);
         try t.expectEqual(@as(usize, if (written) 2 else 1), std.mem.countScalar(ssa.Op, f.insts.items(.op), .load64));
+    }
+}
+
+test "a load is reused under another name of its address, and not at another address" {
+    const t = std.testing;
+    // `while i < v.len() { v[i] }`: each use of the vector borrows it anew, and each borrow names a field anew.
+    for ([_]enum { borrowed, field, element, beside, unknown }{ .borrowed, .field, .element, .beside, .unknown }, [_]usize{ 1, 1, 1, 2, 2 }) |kind, left| {
+        var arena = std.heap.ArenaAllocator.init(t.allocator);
+        defer arena.deinit();
+        const a = arena.allocator();
+        var b = try ssa.SsaBuilder.init(a, "names", &.{ .u64, .u64 }, .u64);
+        b.switchToBlock(try b.createBlock());
+        const p = try b.param(0);
+        const first = try b.load64(try b.know(p, .{ .nonzero = true }), 16);
+        const other = try b.know(p, .{ .nonzero = true });
+        const again = switch (kind) {
+            .borrowed => try b.load64(other, 16),
+            .field => try b.load64(try b.reinterpret(try b.add(other, try b.constU64(16)), .ptr), 0),
+            .element => try b.load64(try b.gep(try b.reinterpret(other, .ptr), try b.constU64(1), 8), 8),
+            .beside => try b.load64(try b.add(other, try b.constU64(16)), 8),
+            .unknown => try b.load64(try b.add(other, try b.param(1)), 16),
+        };
+        try b.ret(try b.sub(first, again));
+        var f = try b.finish();
+        try t.expectEqual(left == 1, try run(a, &f, &.{}, null, a));
+        try ssa.validateFunc(a, &f, null);
+        try t.expectEqual(left, std.mem.countScalar(ssa.Op, f.insts.items(.op), .load64));
+    }
+}
+
+test "what a shared argument covers is the same after a write elsewhere" {
+    const t = std.testing;
+    for ([_]enum { shared, exclusive, past, inlined }{ .shared, .exclusive, .past, .inlined }, [_]usize{ 1, 2, 2, 2 }) |kind, left| {
+        var arena = std.heap.ArenaAllocator.init(t.allocator);
+        defer arena.deinit();
+        const a = arena.allocator();
+        var b = try ssa.SsaBuilder.init(a, "shared", &.{ .u64, .u64 }, .u64);
+        b.switchToBlock(try b.createBlock());
+        const p = try b.param(0);
+        const out = try b.param(1);
+        const name = if (kind == .inlined) try b.know(p, .{}) else p;
+        const first = try b.load64(name, 16);
+        try b.store64(out, first, 0);
+        try b.ret(try b.mul(first, try b.load64(name, 16)));
+        var f = try b.finish();
+        const at = std.mem.findScalar(ssa.Op, f.insts.items(.op), if (kind == .inlined) .copy else .param).?;
+        f.insts.items(.rhs)[at] = @bitCast(ssa.Borrow{ .input = 0, .frozen = kind != .exclusive, .exclusive = kind == .exclusive, .alignment = 8, .bytes = if (kind == .past) 23 else 24 });
+        if (kind == .inlined) f.insts.items(.aux)[at] = 1;
+        try t.expectEqual(left == 1, try run(a, &f, &.{}, null, a));
+        try ssa.validateFunc(a, &f, null);
+        try t.expectEqual(left, std.mem.countScalar(ssa.Op, f.insts.items(.op), .load64));
     }
 }
 
