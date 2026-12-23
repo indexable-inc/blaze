@@ -399,7 +399,11 @@ fn Checker(comptime Q: type, comptime Body: type) type {
                     if (tag == .is_trait) if (c.q.kind(tr) == .trait_alias) return;
                     const args = try query.front(c.q, c.ts, tr, x.args);
                     for (try c.q.predicates(tr)) |need| try c.declared(need, args);
-                    if (tag == .is_projection) try c.type_(x.term.term());
+                    if (tag == .is_projection) {
+                        // `T: N<X = <T as N>::X>` says nothing of `X`, and only ever leads back to itself.
+                        if (x.term.term() == try c.ts.make(.{ .alias = .{ .kind = .projection, .def = x.def, .args = x.args } })) return c.refuse("E0275");
+                        try c.type_(x.term.term());
+                    }
                 },
                 .outlives_ty => |x| try c.type_(x.ty),
                 else => {},
@@ -430,6 +434,7 @@ fn Checker(comptime Q: type, comptime Body: type) type {
                     if (items.len > 1) for (items[0 .. items.len - 1]) |e| try c.require(.sized, e.term());
                 },
                 .alias => |x| {
+                    if (Body == void) if (c.ts.flags(t).outer == 0 and !try c.ends(t)) return t;
                     for (try c.q.predicates(x.def)) |p| try c.declared(p, x.args);
                     if (x.kind == .opaque_) if (query.definer(c.q, x.def)) |of| if (c.q.kind(of) == .type_alias)
                         for (try c.q.predicates(of)) |p| try c.declared(p, x.args);

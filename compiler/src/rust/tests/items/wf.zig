@@ -383,6 +383,31 @@ test "rust.items an object type names a trait that a vtable can stand for" {
 }
 
 // Every row was run through the pinned rustc.
+test "rust.items a type written in an item has an end" {
+    const pre = " trait N{type X;} trait I<T:?Sized>{} trait D{type V<T:D>;} impl<T> D for T{type V<U:D>=U::V<U>;} struct P<T:?Sized>(*const T); ";
+    inline for (.{
+        .{ "struct S{f:<u8 as D>::V<u8>}", "E0275" },
+        .{ "struct S{f:P<<u8 as D>::V<u8>>}", "E0275" },
+        .{ "enum S{A(<u8 as D>::V<u8>)}", "E0275" },
+        .{ "fn f(x:<u8 as D>::V<u8>){}", "E0275" },
+        .{ "trait T{fn f(x:&<u8 as D>::V<u8>);}", "E0275" },
+        .{ "impl P<<u8 as D>::V<u8>>{fn g(){}}", "E0275" },
+        .{ "fn f<T:I<<u8 as D>::V<u8>>>(){}", "E0275" },
+        .{ "struct S<T>{f:P<<T as D>::V<T>>}", "E0275" },
+        .{ "fn f<T:N<X=<T as N>::X>>(){}", "E0275" },
+        .{ "struct S<T:N<X=<T as N>::X>>(T);", "E0275" },
+        .{ "trait Q:N<X=<Self as N>::X>{}", "E0275" },
+        .{ "fn f<T:N<X=P<<T as N>::X>>>(){}", "E0275" },
+        .{ "impl<T:N<X=<T as N>::X>> P<T>{}", "E0275" },
+        .{ "fn f<T:N>() where T::X:N<X=<T::X as N>::X>{}", "E0275" },
+        .{ "type Al=<u8 as D>::V<u8>;", null },
+        .{ "struct S<T:N>{f:T::X}", null },
+        .{ "fn f<A:N<X=B::X>,B:N>(){}", null },
+        .{ "fn f<T:N>() where T::X:N<X=<T as N>::X>{}", null },
+    }) |row| try table(&.{.{ pre ++ row[0], row[1] }});
+}
+
+// Every row was run through the pinned rustc.
 test "rust.items an associated type whose value leads back to itself has none" {
     const pre = " trait N{type X;} trait M{type Y:M;} trait D{type X;type Y;} trait E{type X<T>;} struct G<T>(T); struct P<T:?Sized>(*const T); ";
     inline for (.{
