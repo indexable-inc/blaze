@@ -173,11 +173,57 @@ impl<T> Boundary<T> {
     }
 }
 
+/// One cooperative scheduler turn. Bit i means that task i can advance one
+/// step. Record even the empty set so a new runnable task at termination
+/// changes the question. The tape is only consulted during capture.
+#[cfg(any(test, feature = "sim-draws"))]
+impl Boundary<blaze_sim::Tape> {
+    pub fn turn(&mut self, ready: u64) -> Result<Option<u32>, Stop> {
+        self.intercept("scheduler::turn", (ready,), |tape, (mut tasks,)| {
+            if tasks == 0 { return Ok(None) }
+            let index = tape.below(u64::from(tasks.count_ones()), "runnable task");
+            for _ in 0..index {
+                tasks &= tasks - 1;
+            }
+            Ok(Some(tasks.trailing_zeros()))
+        })
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::{Boundary, Stop, record};
 
     struct Source(u32);
+
+    #[test]
+    fn interleaved_reads_lose_an_update_on_every_play() {
+        fn increment(s: &mut Boundary<blaze_sim::Tape>) -> Result<u32, Stop> {
+            let mut ready = 3;
+            let mut saved = [None, None];
+            let mut counter = 0;
+            while let Some(task) = s.turn(ready)? {
+                let slot = &mut saved[usize::try_from(task).unwrap()];
+                if let Some(before) = *slot {
+                    counter = before + 1;
+                    ready &= !(1 << task);
+                } else {
+                    *slot = Some(counter);
+                }
+            }
+            Ok(counter)
+        }
+        let alloc = blaze_own::testing::heap().shared();
+        let serial = record(alloc, blaze_sim::Tape::calm(), increment);
+        assert_eq!(serial.value, Ok(Ok(2)));
+        let race = record(alloc, blaze_sim::Tape::replay(&[0, 1, 0, 0]), increment);
+        assert_eq!(race.value, Ok(Ok(1)));
+        let again = race.recording.play(increment);
+        assert_eq!(again.value, race.value);
+        // The same number of alternatives, with a different runnable task.
+        let changed = again.recording.play::<blaze_sim::Tape, _>(|s| s.turn(5));
+        assert_eq!(changed.value, Err(Stop::Different { at: 0 }));
+    }
 
     fn draw(source: &mut Boundary<Source>, limit: u32) -> Result<u32, Stop> {
         source.intercept("Source::draw", (limit,), |s, (n,)| {
