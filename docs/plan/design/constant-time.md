@@ -1,7 +1,6 @@
 ---
 status: plan
-phase: partial
-built: [crates/blaze-lint/src/marks.rs, crates/blaze-lint/src/engine.rs, crates/blaze-enc-a64/src/enc.rs]
+phase: unstarted
 unbuilt: [crates/blaze-lir/src/const_time.rs]
 summary: "First-class PL constant-time verification stack across blaze-lint, blaze-lir, and blaze-emit: two-level information-flow control (Secret<T>/Choice + #[blaze::constant_time]), constant-time-preserving compilation (CT-PC) that prevents branch reintroduction, and ARMv8.4 FEAT_DIT hardware timing enforcement on Apple Silicon and ARM64 servers."
 date: 2026-12-03
