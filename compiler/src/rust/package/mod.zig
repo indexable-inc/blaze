@@ -13,6 +13,10 @@ const S = m.S;
 const ws = @import("workspace.zig");
 const index = @import("index.zig");
 const solver = @import("solve.zig");
+const project = @import("project.zig");
+pub const updateLock = project.updateLock;
+pub const visiblePackages = project.visiblePackages;
+pub const locateProject = project.locate;
 const Lock = @import("lock.zig").Lock;
 pub const Unit = @import("units.zig").Unit;
 pub const debug = @import("units.zig").debug;
@@ -49,6 +53,10 @@ pub const Cache = struct {
     together: ?*const m.Together = null,
     /// What `error.VersionConflict` or `error.UnknownFeature` is about.
     clash: S = "",
+    note: S = "",
+    project_root: ?S = null,
+    home: ?S = null,
+    download: ?struct { allocator: A, log: *std.Io.Writer, env: *const std.process.Environ.Map } = null,
     sources: std.StringHashMapUnmanaged(m.Package) = .empty,
     decoded: std.AutoHashMapUnmanaged(usize, m.Package) = .empty,
 
@@ -136,7 +144,7 @@ fn readWorkspace(a: A, c: *Cache, dir: S) !ws.Workspace {
     return .{ .roots = roots, .dir = dir, .patches = &.{}, .profile = try ws.profileOf(a, c.io, dir) };
 }
 
-fn readLock(a: A, io: std.Io, dir: S) !Lock {
+pub fn readLock(a: A, io: std.Io, dir: S) !Lock {
     const file = try std.fs.path.join(a, &.{ dir, "Cargo.lock" });
     const src = std.Io.Dir.cwd().readFileAlloc(io, file, a, .limited(32 << 20)) catch |err| switch (err) {
         error.FileNotFound => return .{},
@@ -161,11 +169,13 @@ pub const Graph = struct {
 
 /// The directory of the workspace that the package in `dir` is of.
 pub fn workspaceDir(a: A, c: *Cache, dir: S) !S {
+    if (try project.locate(a, c, dir)) |location| return location.root;
     return (try readWorkspace(a, c, dir)).dir;
 }
 
 /// Where the packages lie that a command in `dir` is about: itself, or the members of a workspace, in its order.
 pub fn chosenDirs(a: A, c: *Cache, dir: S) ![]const S {
+    if (try project.locate(a, c, dir)) |location| return location.dirs(a, c);
     const packages = (try readWorkspace(a, c, dir)).roots;
     const out = try a.alloc(S, packages.len);
     for (packages, out) |p, *to| to.* = p.dir;
@@ -201,6 +211,10 @@ pub fn snapshot(a: A, c: *Cache, dir: S, opts: Options) !Graph {
 }
 
 pub fn plan(a: A, c: *Cache, dir: S, opts: Options) ![]const Unit {
+    c.note = "";
+    c.project_root = null;
+    c.clash = "";
+    if (try project.locate(a, c, dir)) |location| return project.plan(a, c, location, opts, false);
     const nodes = try selected(a, c, dir, opts);
     if (opts.testing) {
         const own = try a.dupe(m.Node, nodes);

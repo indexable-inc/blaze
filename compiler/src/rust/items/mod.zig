@@ -39,7 +39,7 @@ pub fn Database(comptime Names: type) type {
             // Bodies that earlier programs checked. `body/stored.zig` does not look there while reads are recorded.
             .unkept = &.{"records"},
             // From the names, before the first question.
-            .nothing = &.{ "a", "scratch", "shared", "idle", "instances", "common", "told", "replays", "lock", "crates", "symbols", "types", "definitions", "offsets", "checks", "places", "langs", "reverse", "indexed", "above", "obligations", "quotes", "passing", "asked" },
+            .nothing = &.{ "a", "scratch", "shared", "idle", "instances", "common", "told", "replays", "lock", "crates", "symbols", "types", "definitions", "offsets", "checks", "places", "langs", "reverse", "indexed", "above", "obligations", "quotes", "passing", "asked", "session_body" },
         };
         comptime {
             keeps.names(DB);
@@ -85,6 +85,8 @@ pub fn Database(comptime Names: type) type {
         reverse: IdMap(Def, query.LangItem) = .empty,
         index: idx.Index = .{},
         indexed: bool = false,
+        /// Only the session driver sets this, before any graph query.
+        session_body: Def = Def.none,
         above: ?*const Above,
         /// Off in a program without linear types, which then pays nothing for them.
         obligations: bool = false,

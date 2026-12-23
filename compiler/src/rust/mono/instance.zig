@@ -52,7 +52,9 @@ pub fn make(queue: *Queue, stored: *const Stored, args: T, depth: u32) anyerror!
     var g: Body = undefined;
     var asked: questions.Source = undefined;
     var ended: []const ?T = undefined;
-    if (stored.questions) |x| {
+    const cell = if (queue.out.cell) |c| (if (queue.program == null and c.entry == stored.head.owner) c else null) else null;
+    if (shared and cell == null) {
+        const x = stored.questions.?;
         var generic = stored;
         asked = .{ .stored = x };
         ended = try ends(queue, asked, args);
@@ -67,6 +69,7 @@ pub fn make(queue: *Queue, stored: *const Stored, args: T, depth: u32) anyerror!
         const listed = try a.create(questions.Listed);
         asked = .{ .listed = listed };
         g = try stored.body(a);
+        if (cell) |c| try c.slice(queue, &g);
         listed.* = try questions.list(a, queue.ts, queue.q, &g);
         ended = try ends(queue, asked, args);
         if (std.mem.findScalar(?T, ended, null) != null) {
@@ -99,7 +102,7 @@ pub fn make(queue: *Queue, stored: *const Stored, args: T, depth: u32) anyerror!
     const operands = @constCast(g.operands);
     const projections = @constCast(g.projections);
     const locals = @constCast(g.locals);
-    const constant = try settled(queue, &g, asked, sides, shared);
+    const constant = try settled(queue, &g, asked, sides, shared and cell == null);
     var starts: [std.enums.values(questions.Column).len][*]u32 = undefined;
     inline for (.{ locals, projections, operands, statements, blocks }, .{ .locals, .projections, .operands, .statements, .blocks }) |column, name|
         starts[@backingInt(@as(questions.Column, name))] = @ptrCast(@alignCast(column.ptr));

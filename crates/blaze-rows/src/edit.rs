@@ -2,16 +2,16 @@
 use crate::files::{RealDisk, at};
 use crate::lines::{clipped, skips};
 use crate::query::{Checks, FileSource};
-use crate::storage::{Storage, publish};
+use crate::storage::{Storage, publish, stage, verify, write_error};
 use crate::{Error, Query, Render, Write};
 use std::io::ErrorKind;
 use std::path::Path;
 
-struct Change {
-    path: String,
-    before: String,
-    after: String,
-    replacements: usize,
+pub(crate) struct Change {
+    pub(crate) path: String,
+    pub(crate) before: String,
+    pub(crate) after: String,
+    pub(crate) replacements: usize,
 }
 
 pub struct Edit<D> {
@@ -110,6 +110,10 @@ impl Change {
 }
 
 impl<D: Storage> Edit<D> {
+    pub(crate) fn batch(disk: D, changes: Vec<Change>, skipped: usize) -> Self {
+        Self { disk, changes: Ok(changes), skipped }
+    }
+
     pub fn new(disk: D, path: &str) -> Self {
         let changes =
             disk.load(Path::new(path)).map_err(|e| at(Path::new(path), e)).and_then(|bytes| {
@@ -157,18 +161,56 @@ impl<D: Storage> Edit<D> {
     }
 
     pub fn write(self) -> Result<Summary, Error> {
-        // Reject an already stale batch before publishing any of it.
         if let Ok(changes) = &self.changes {
             if changes.len() > 1 {
-                for change in changes {
-                    let path = Path::new(&change.path);
-                    crate::storage::verify(&self.disk, path, &change.before)
-                        .map_err(|e| at(path, e))?;
-                }
+                let changed: Vec<_> = changes.iter().filter(|c| c.before != c.after).collect();
+                publish_batch(&self.disk, &changed)?;
+                return self.finish(|_, _| Ok(()));
             }
         }
         self.finish(|disk, c| publish(disk, Path::new(&c.path), Some(&c.before), &c.after))
     }
+}
+
+// Reserve both directions before the first rename. Never roll back over a third party's edit.
+fn publish_batch(disk: &impl Storage, changes: &[&Change]) -> Result<(), Error> {
+    for c in changes {
+        let path = Path::new(&c.path);
+        verify(disk, path, &c.before).map_err(|e| at(path, e))?;
+    }
+    let mut staged = Vec::new();
+    let mut backups = Vec::new();
+    let mut written = 0;
+    let result = (|| {
+        for c in changes {
+            let path = Path::new(&c.path);
+            staged.push(stage(disk, path, &c.after)?);
+            backups.push(stage(disk, path, &c.before)?);
+        }
+        for (c, temp) in changes.iter().zip(&staged) {
+            let path = Path::new(&c.path);
+            verify(disk, path, &c.before).map_err(|e| at(path, e))?;
+            disk.rename(temp, path).map_err(|e| write_error(path, e))?;
+            written += 1;
+        }
+        Ok(())
+    })();
+    let mut cleanup = Ok(());
+    if result.is_err() {
+        for (c, backup) in changes.iter().zip(&backups).take(written).rev() {
+            let path = Path::new(&c.path);
+            if let Err(e) = verify(disk, path, &c.after).and_then(|_| disk.rename(backup, path)) {
+                cleanup = Err(at(backup, e));
+            }
+        }
+    }
+    let keep = if result.is_err() { written } else { 0 };
+    for temp in staged.iter().skip(written).chain(backups.iter().skip(keep)) {
+        if let Err(e) = disk.remove(temp) {
+            cleanup = Err(at(temp, e));
+        }
+    }
+    cleanup.and(result)
 }
 
 impl<D: Storage> Render for Edit<D> {
@@ -222,7 +264,7 @@ where
             Ok(true)
         });
         match result {
-            Ok(skipped) => Edit { disk, changes: Ok(changes), skipped },
+            Ok(skipped) => Edit::batch(disk, changes, skipped),
             Err(error) => Edit { disk, changes: Err(error), skipped: 0 },
         }
     }

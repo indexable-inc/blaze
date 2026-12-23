@@ -86,6 +86,8 @@ const Builder = struct {
     /// The loops and blocks around the current place that a jump can name, the inner ones last.
     labels: List(Label) = .empty,
     locals: List(g.LocalInfo) = .empty,
+    cell: ?E = null,
+    session: List(g.SessionLocal) = .empty,
     blocks: List(g.BlockInfo) = .empty,
     statements: List(g.Statement) = .empty,
     origins: List(O) = .empty,
@@ -486,8 +488,12 @@ const Builder = struct {
             if (s.drops(l)) break true;
         } else false;
         std.mem.rotate(g.Local, s.active.items[mark..], bindings - mark);
+        try s.endReordered(mark, mark + kept, drop, o);
+    }
+    /// Once survivors are below the temporaries, unwind must follow the same order.
+    pub fn endReordered(s: *Builder, mark: usize, survivors: usize, drop: bool, o: O) !void {
         if (drop) try s.rechain(mark, o);
-        try s.end(mark + kept, o);
+        try s.end(survivors, o);
     }
     pub fn local(s: *Builder, t: T, mut: bool, name: ids.Symbol, o: O) !g.Local {
         _ = try s.copyable(t, 0);
@@ -1004,7 +1010,7 @@ const Builder = struct {
                             continue;
                         }
                         if (l.else_.unwrap()) |other| {
-                            try pattern.letElse(s, l.pat, l.init.unwrap() orelse return error.MissingInitializer, other, at);
+                            try pattern.letElse(s, l.pat, l.init.unwrap() orelse return error.MissingInitializer, other, at, l.short_head);
                         } else {
                             // No value has the type, which still has to be well formed. It need not have a size, and a local's must.
                             if (l.init == .none and !s.simple(l.pat) and s.annotations.patterns.contains(l.pat)) {
@@ -1037,6 +1043,12 @@ const Builder = struct {
                     },
                 };
                 const tail = s.active.items.len;
+                // Each cell forms the tail block of its predecessor. Only the storage
+                // still active here can be used in the next cell.
+                if (s.cell == e) {
+                    for (s.active.items[begin..tail]) |l| try s.session.append(s.a, .{ .local = l });
+                    s.cell = v.tail.unwrap();
+                }
                 const jumps = s.waits.items.len;
                 const legacy = s.h.longTemporaries(o);
                 const waits = legacy and for (s.active.items[begin..]) |l| {
@@ -1263,10 +1275,11 @@ pub fn inner(a: A, ts: ty.Types, h: *const hir.Body, t: *const typed.Typed, outp
         if (i < capture.params.len) try s.ascribe(capture.params[i].pat, .of(own), from.origin);
     };
     s.root = h.value;
+    if (facts.session and env == null) s.cell = h.value;
     try s.into(h.value, .of(.ret));
     try s.end(0, o);
     s.finish(.return_, o);
     try s.unify();
     if (env) |v| try v.rewrite(&s);
-    return .{ .phase = .built, .owner = h.owner, .args = @intCast(h.params.len + offset + @intFromBool(s.context != null)), .locals = s.locals.items, .blocks = s.blocks.items, .statements = s.statements.items, .statement_origins = s.origins.items, .projections = s.projections.items, .operands = s.operands.items, .targets = s.targets.items, .promoted = try s.promotions.finish(s.annotations.written.items), .asms = s.asms.items, .annotations = s.annotations.types.items, .written = s.annotations.written.items };
+    return .{ .phase = .built, .owner = h.owner, .args = @intCast(h.params.len + offset + @intFromBool(s.context != null)), .session = s.session.items, .locals = s.locals.items, .blocks = s.blocks.items, .statements = s.statements.items, .statement_origins = s.origins.items, .projections = s.projections.items, .operands = s.operands.items, .targets = s.targets.items, .promoted = try s.promotions.finish(s.annotations.written.items), .asms = s.asms.items, .annotations = s.annotations.types.items, .written = s.annotations.written.items };
 }

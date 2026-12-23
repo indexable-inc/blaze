@@ -84,6 +84,25 @@ the project command's failure status intact. After more than 20 diagnostics
 or failed harnesses, the command line suggests a query for the most frequent
 code. CI and JSON output omit the hint.
 
+## Preview and write fixes
+
+```sh
+blaze eval 'project.check().fix()'
+blaze eval 'project.fix("job.rs:12", "a")'
+blaze eval --grant fs=rw:src 'project.check().fix().write()'
+```
+
+Each diagnostic has `.fixes`. A fix gives its label, name, kind, edits, crate
+scope, outcome, errors removed and first new error. Blaze tries up to eight
+per file and 32 per run, in diagnostic order. An unchanged error stays visible
+so you can see why a candidate was skipped.
+
+`.fix()` previews the checked `sure` edits and lists unselected rows. The first
+edit wins an overlap. Use the full path if a suffix matches twice. Append
+`.write()` to either preview with a write grant for every containing directory.
+It refuses stale files and choices that add an error. Each call starts a fresh
+check. The exit status reflects that check.
+
 ## What a cell may do
 
 An ordinary cell can read the current directory. It cannot write or use the network. To give a single
