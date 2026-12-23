@@ -617,7 +617,12 @@ fn consumePlain(whole: *Input, a: A, kind: Fragment, edition: ids.Edition, at: u
     const parseFragment = parse orelse return error.FragmentParserUnavailable;
     const projection = try whole.projected(a);
     const start = if (projection.forward.len == 0) at else projection.forward[at - projection.first];
-    projection.tokens_.extensions = @import("../edition.zig").enabled(.macro_extensions, edition);
+    // An expression or an item is written whole by the caller. After a type the macro may go on with a `|` of its own.
+    const writer = switch (kind) {
+        .expr, .expr_2021, .stmt, .block, .item => projection.tokens_.editionAt(start),
+        else => edition,
+    };
+    projection.tokens_.extensions = @import("../edition.zig").enabled(.macro_extensions, writer);
     var parsed = try parseFragment(a, &projection.tokens_, mode, start);
     defer parsed.tree.deinit(a);
     whole.remainder = parsed.remainder;
