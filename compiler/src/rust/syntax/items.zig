@@ -158,10 +158,12 @@ pub fn item(p: *P, outer: L) E!I {
         const g = try G.begin(p);
         var params = try types.parameters(p, &ff, false);
         const ret: I = if (p.eat(.arrow)) try types.ty(p) else .none;
-        const generics = try g.finish(p);
+        const before = p.tag() == .kw_where;
+        const early = if (before) try g.finish(p) else .none;
         const using: t.OptToken = if (paths.atUsing(p)) p.opt(p.bump()) else .none;
         if (using != .none and ff.variadic) return p.fail("a function takes either `...` or `using` parameters");
         if (using != .none) params = try types.usingParameters(p, params);
+        const generics = if (before) early else try g.finish(p);
         const start_row = p.at();
         if (p.tag() == .slash and p.tokens.editionAt(p.pos) == .blaze) {
             _ = p.bump();

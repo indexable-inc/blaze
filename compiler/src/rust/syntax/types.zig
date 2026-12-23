@@ -206,7 +206,7 @@ pub fn usingParameters(p: *P, params: t.List) E!t.List {
         const pat = try p.add(name, .{ .pat_bind = .{ .name = name, .flags = .{ .is_mut = mutable }, .sub = .none } });
         _ = try p.expect(.colon);
         try p.push(try p.add(at, .{ .param = .{ .attrs = .{}, .pat = pat, .ty = try ty(p) } }));
-        if (!p.eat(.comma) or p.tag() == .l_brace or p.tag() == .semi) break;
+        if (!p.eat(.comma) or p.tag() == .l_brace or p.tag() == .semi or p.tag() == .kw_where) break;
     }
     return p.finish(mark);
 }
