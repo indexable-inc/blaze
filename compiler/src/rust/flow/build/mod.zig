@@ -540,13 +540,14 @@ const Builder = struct {
             .field => |f| {
                 // Metadata is a constant per copy, never a projection into the token.
                 const base = s.t.expr_ty[@backingInt(f.value)];
-                if (r == .builtin and s.h.unrolled != 0 and s.ts.tag(base) == .param) {
+                const key = if (s.ts.tag(base) == .ref) s.ts.field(base, .ref, .ty) else base;
+                if (r == .builtin and s.h.unrolled != 0 and s.ts.tag(key) == .param) {
                     const t = s.t.expr_ty[i];
                     const p = try s.temp(t, o);
                     if (s.ts.tag(t) == .ref and s.ts.field(t, .ref, .ty) == base) {
                         s.region += 1;
                         try s.assign(p, .{ .ref = .{ .kind = .shared, .region = @fromBackingInt(s.region), .place = try s.place(f.value) } }, o);
-                    } else try s.assign(p, .{ .use = try s.memberConstant(t, base, f.name) }, o);
+                    } else try s.assign(p, .{ .use = try s.memberConstant(t, key, f.name) }, o);
                     return p;
                 }
                 if (r != .field) return error.GapUnresolvedField;
@@ -974,6 +975,14 @@ const Builder = struct {
             },
             .const_block => |def| try s.assign(d, .{ .use = s.inlineConstant(t, def) }, o),
             .borrow => |b| {
+                // Like an active payload binding, a shared field borrow has a
+                // symbolic type until expansion checks each concrete projection.
+                const source = s.h.exprs[@backingInt(b.value)];
+                if (s.h.unrolled != 0 and source == .member and !b.raw and b.mutability == .not and s.ts.tag(t) == .ref) {
+                    const root = try s.place(source.member.value);
+                    try s.emit(.{ .fake_read = .{ .cause = .destructure, .place = root } }, o);
+                    return s.assign(d, .{ .use = try s.memberConstant(t, s.ts.field(t, .ref, .ty), .empty) }, o);
+                }
                 if (adjust.shared(s, b.value)) |def| {
                     if (b.mutability == .mut and s.facts.statics.get(def).?.mutability != .mut) return error.GapImmutableStaticBorrow;
                     return s.assign(d, .{ .use = .{ .constant = .{ .ty = t, .value = .{ .static = def } } } }, o);
