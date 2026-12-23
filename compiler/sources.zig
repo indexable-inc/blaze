@@ -14,13 +14,20 @@ const Entry = struct {
     writer: S,
     /// Folders that an import may not make part of it, or the entry changes with every edit there.
     apart: []const S,
+    /// Files that count without what they import.
+    also: []const S = &.{},
 };
 const entries = [_]Entry{
     .{ .name = "names", .writer = "project/library_names.zig", .apart = &.{ "rust/types/", "rust/items/", "rust/body/", "rust/flow/", "rust/code/", "rust/mono/", "rust/layout/", "codegen/", "ir/", "deploy/", "ladder/", "know/", "cli/", "main.zig" } },
     .{ .name = "library", .writer = "project/library.zig", .apart = &.{ "codegen/aarch64/module.zig", "codegen/aarch64/function.zig", "codegen/x86_64.zig", "codegen/executable.zig", "codegen/jit.zig", "ir/opt/", "deploy/", "ladder/", "know/", "cli/", "main.zig" } },
     .{ .name = "verdicts", .writer = "project/verdicts.zig", .apart = &.{ "codegen/aarch64/module.zig", "codegen/aarch64/function.zig", "codegen/x86_64.zig", "codegen/executable.zig", "codegen/jit.zig", "ir/opt/", "deploy/", "ladder/", "know/", "cli/", "main.zig" } },
+    // What these ask of the stages above them goes through `DB.Above`, and `types/asked.zig` keeps the answers.
+    .{ .name = "checked", .writer = "rust/body/stored.zig", .apart = &(above_bodies ++ .{"rust/flow/"}), .also = &.{"project/bodies.zig"} },
+    .{ .name = "graphs", .writer = "rust/flow/stored.zig", .apart = &above_bodies, .also = &.{"project/bodies.zig"} },
     .{ .name = "arm64", .writer = "rust/mono/native.zig", .apart = &.{ "rust/mono/mod.zig", "rust/types/", "rust/items/", "project/", "deploy/", "ladder/", "know/", "cli/", "main.zig" } },
 };
+
+const above_bodies = [_]S{ "rust/mono/", "rust/code/", "rust/session.zig", "rust/front.zig", "codegen/", "ir/", "project/", "deploy/", "ladder/", "know/", "cli/", "main.zig" };
 
 const File = struct { digest: [32]u8, imports: []const S, errors: []const S };
 
@@ -157,6 +164,7 @@ fn digest(t: *Tree, e: Entry) !?[32]u8 {
         h.update("\n");
         h.update(&(try t.file(path)).digest);
     }
+    for (e.also) |path| h.update(&(try t.file(path)).digest);
     var out: [32]u8 = undefined;
     h.final(&out);
     return out;

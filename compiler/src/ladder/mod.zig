@@ -140,7 +140,7 @@ const Cluster = struct { kind: []const u8, files: u32 = 0, crates: u32 = 0, sole
 /// The system that crates are scored for when nothing else is said.
 pub const here = (@import("../rust/package/mod.zig").Options{}).target;
 
-pub const Options = struct { rung: Rung = .syntax, top: usize = 25, failures: bool = false, all_files: bool = false, jobs: u32 = 0, oracle: bool = false, unlocked: bool = false, twice: bool = false, stored: ?[]const u8 = null, corpus: ?[]const u8 = null, names_root: ?[]const u8 = null, target: []const u8 = here, only: ?[]const u8 = null };
+pub const Options = struct { rung: Rung = .syntax, top: usize = 25, failures: bool = false, all_files: bool = false, jobs: u32 = 0, oracle: bool = false, unlocked: bool = false, twice: bool = false, stored: ?[]const u8 = null, bodies: ?[]const u8 = null, corpus: ?[]const u8 = null, names_root: ?[]const u8 = null, target: []const u8 = here, only: ?[]const u8 = null };
 
 pub fn command(a: Allocator, io: Io, args: []const []const u8, w: *Io.Writer) !u8 {
     if (args.len != 0 and std.mem.eql(u8, args[0], "--reduce")) return @import("reduce.zig").command(a, io, args[1..], w);
@@ -238,6 +238,8 @@ pub fn command(a: Allocator, io: Io, args: []const []const u8, w: *Io.Writer) !u
             opts.twice = true;
         } else if (std.mem.startsWith(u8, arg, "--stored=")) {
             opts.stored = arg["--stored=".len..];
+        } else if (std.mem.startsWith(u8, arg, "--bodies=")) {
+            opts.bodies = arg["--bodies=".len..];
         } else if (std.mem.startsWith(u8, arg, "--corpus=")) {
             opts.corpus = arg["--corpus=".len..];
         } else if (std.mem.eql(u8, arg, "--oracle")) {
@@ -258,10 +260,11 @@ pub fn command(a: Allocator, io: Io, args: []const []const u8, w: *Io.Writer) !u
     }
     opts.top = top orelse opts.top;
     if (opts.stored != null and (score or opts.rung != .code)) return error.StoredNeedsRungCode;
+    if (opts.bodies != null and (opts.stored != null or !(score or part != null or @backingInt(opts.rung) >= @backingInt(Rung.bodies)))) return error.BodiesNeedRungBodies;
     if (opts.twice and (score or (opts.rung != .code and opts.rung != .run))) return error.TwiceNeedsRungCodeOrRun;
     if (opts.corpus != null and (part != null or blockers or slow or commands or score or compare or plan or rows or ready or build_scripts or fetch)) return error.CorpusIsForPackages;
     // Only score.zig passes this, to a process of its own.
-    if (part) |dir| return @import("names.zig").work(a, io, if (roots.items.len == 1) roots.items[0] else return error.ExpectedOneCorpus, dir, opts.jobs, part_stage, opts.target);
+    if (part) |dir| return @import("names.zig").work(a, io, if (roots.items.len == 1) roots.items[0] else return error.ExpectedOneCorpus, dir, opts.jobs, part_stage, opts.target, opts.bodies);
     if (blockers) {
         if (score or !explicit_rung or roots.items.len != 1) return error.ExpectedOneLedgerAndRung;
         return @import("blockers.zig").run(a, io, roots.items[0], opts.rung, top orelse 3, w);
@@ -304,7 +307,7 @@ pub fn command(a: Allocator, io: Io, args: []const []const u8, w: *Io.Writer) !u
             .code => .code,
             .lex, .syntax, .graph, .run, .reject, .tests => return error.RungHasNoScore,
         };
-        return @import("score.zig").run(a, io, .{ .corpus = corpus, .ranks = ranks orelse .{ .last = if (all or crates != null) 5000 else 300 }, .crates = crates, .jobs = if (opts.jobs == 0) 4 else opts.jobs, .stage = stage, .target = opts.target, .output = output, .since = since, .limit = limit orelse 300, .without_outputs = without_outputs }, w);
+        return @import("score.zig").run(a, io, .{ .corpus = corpus, .ranks = ranks orelse .{ .last = if (all or crates != null) 5000 else 300 }, .crates = crates, .jobs = if (opts.jobs == 0) 4 else opts.jobs, .stage = stage, .target = opts.target, .output = output, .since = since, .limit = limit orelse 300, .without_outputs = without_outputs, .bodies = opts.bodies }, w);
     }
     if (systems != null and !build_scripts) return error.SystemsRequireScripts;
     if (ready) {

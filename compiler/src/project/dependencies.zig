@@ -137,7 +137,7 @@ pub const Dependencies = struct {
             at += 1;
         };
         std.debug.assert(at == own.len);
-        return .open(a, backing, place.io, place.home, db, first, place.key, own, team);
+        return .open(a, backing, place.io, place.home, db, first, place.key, own, team, null);
     }
 
     fn give(db: *session.Database, a: A, l: *const Library, plan: *session.Plan, front: *session.Session, part: []const bool) !void {
@@ -180,7 +180,10 @@ pub const Dependencies = struct {
     }
 
     fn pruned(d: *const Dependencies, backing: A, written: Bodies.Kept) !void {
-        if (written.files != 0) try d.bodies.prune(backing, std.Io.Clock.real.now(d.place.io).nanoseconds, try @import("../store/gc.zig").volume(d.place.io, d.bodies.dir), Bodies.room);
+        if (written.files != 0) {
+            const time = std.Io.Clock.real.now(d.place.io).nanoseconds;
+            _ = try Bodies.prune(d.place.io, d.bodies.dir, backing, time, time, try @import("../store/gc.zig").volume(d.place.io, d.bodies.dir), Bodies.room);
+        }
     }
 
     /// `row` is that of the library, whose image has all terms and symbols by now.

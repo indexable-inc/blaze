@@ -28,6 +28,9 @@ pub const Slot = extern struct {
     since: u64 = 0,
     /// Processor time, with that of the crate which it scores now taken off at its start.
     ran_ns: u64 = 0,
+    /// Bodies and graphs that it made, and that a store had.
+    made: u64 = 0,
+    read: u64 = 0,
     /// How often `watch` looked, and how often the lane waited for something other than a core.
     looks: u32 = 0,
     blocked: u32 = 0,
@@ -243,6 +246,8 @@ pub const Workers = struct {
     stage: @import("names.zig").Stage,
     /// The triple that the crates are scored for.
     target: S = @import("mod.zig").here,
+    /// See `score.Options`.
+    bodies: ?S = null,
     /// In G instructions.
     limit: u32,
     w: *Io.Writer,
@@ -316,14 +321,17 @@ pub const Workers = struct {
             try cwd.writeFile(p.io, .{ .sub_path = at.*, .data = text });
         }
         const start = now();
-        var child = try std.process.spawn(p.io, .{ .stdin = .ignore, .stdout = .ignore, .argv = &.{
+        var argv: std.ArrayList(S) = .empty;
+        try argv.appendSlice(p.a, &.{
             try std.process.executablePathAlloc(p.io, p.a),
             try std.fmt.allocPrint(p.a, "--part={s}", .{p.dir}),
             try std.fmt.allocPrint(p.a, "--stage={t}", .{p.stage}),
             try std.fmt.allocPrint(p.a, "--target={s}", .{p.target}),
             try std.fmt.allocPrint(p.a, "--jobs={d}", .{jobs}),
             p.corpus,
-        } });
+        });
+        if (p.bodies) |at| try argv.append(p.a, try std.fmt.allocPrint(p.a, "--bodies={s}", .{at}));
+        var child = try std.process.spawn(p.io, .{ .stdin = .ignore, .stdout = .ignore, .argv = argv.items });
         var progress: Progress = .{ .p = p, .at = p.end, .n = p.crates };
         const thread = try std.Thread.spawn(.{}, Progress.run, .{&progress});
         const term = blk: {
@@ -375,6 +383,8 @@ const Spent = struct {
     /// Without the crates that a worker had not finished when it died.
     ran_ns: u64 = 0,
     blocked_ns: u64 = 0,
+    made: u64 = 0,
+    read: u64 = 0,
 
     fn add(s: *Spent, slots: []const Slot, start: u64, lanes: u32) void {
         const end = now();
@@ -386,6 +396,8 @@ const Spent = struct {
             if (slot.doing() == Slot.idle) s.ran_ns += slot.ran_ns;
             if (slot.looks != 0) s.blocked_ns += @trunc(@as(f64, @floatFromInt(busy)) * @as(f64, @floatFromInt(slot.blocked)) / @as(f64, @floatFromInt(slot.looks)));
             s.waited_ns += slot.wait.ns;
+            s.made += slot.made;
+            s.read += slot.read;
         }
     }
 
@@ -396,6 +408,7 @@ const Spent = struct {
             }
         }.seconds;
         try w.print("{d} workers, lanes {d:.0} s: {d:.0} with a crate, which is {d:.0} running, {d:.0} blocked ({d:.0} of that for another lane's crate) and the rest without a core; processors in all {d:.0} s\n", .{ s.workers, f(s.lanes_ns), f(s.busy_ns), f(s.ran_ns), f(s.blocked_ns), f(s.waited_ns), f(processor(.children) orelse 0) });
+        if (s.made + s.read != 0) try w.print("{d} checked bodies and graphs were made, and {d} read from the store\n", .{ s.made, s.read });
     }
 };
 
