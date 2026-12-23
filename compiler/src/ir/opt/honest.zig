@@ -6,7 +6,7 @@ const builtin = @import("builtin");
 const ssa = @import("../ssa/mod.zig");
 const F = ssa.Function;
 
-const checks = builtin.mode == .Debug or builtin.is_test;
+const checks = builtin.mode == .debug or builtin.is_test;
 
 /// The function before a pass.
 pub const Before = struct {
