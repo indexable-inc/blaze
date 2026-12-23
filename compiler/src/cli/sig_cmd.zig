@@ -84,7 +84,11 @@ const Request = struct {
         for (found, records) |d, *rec| {
             rec.* = try output.describe(a, dir, q, d);
             if (paths.get(d)) |path| rec.rust = try std.fmt.allocPrint(a, "{s} // {s}", .{ rec.rust, path });
-            if (r.rows) |rows| try rows.add(.{ .crate = q.db.crates[d.crate].options.name, .file = rec.file, .line = rec.line, .code = "sig", .message = if (rec.effects == null) rec.source orelse rec.rust else rec.rust });
+            if (r.rows) |rows| {
+                const signature = if (rec.effects == null) rec.source orelse rec.rust else rec.rust;
+                const message = if (rec.traits) |traits| try std.fmt.allocPrint(a, "{s}\ntraits {s}", .{ signature, traits }) else signature;
+                try rows.add(.{ .crate = q.db.crates[d.crate].options.name, .file = rec.file, .line = rec.line, .code = "sig", .message = message });
+            }
         }
         if (r.rows != null) return 0;
         std.mem.sort(Record, records, {}, Record.before);
@@ -359,23 +363,25 @@ test "rust.sig selects a workspace binary alongside its library and reads a stan
     try t.expectEqualStrings("", err.written());
 }
 
-test "rust.sig 2027 distinguishes an opt-out from a written impl and asks for PartialEq<Self>" {
+test "rust.sig 2027 explains written, blanket and field impls and asks for the same rhs" {
     try packageGoldens("blaze-2027",
         \\#![no_core]
-        \\#[rustc_diagnostic_item="Debug"] trait Show {}
-        \\#[rustc_diagnostic_item="PartialEq"] trait Compare<R> {}
-        \\#[rustc_diagnostic_item="Hash"] trait Key {}
-        \\#[blaze::no(Debug)] #[blaze::no(Clone)]
+        \\#[blaze::given(Debug)] trait Show {}
+        \\#[blaze::given(PartialEq, rhs)] trait Compare<R> {}
+        \\#[blaze::given(Hash)] trait Key {}
+        \\#[blaze::no(Show)]
         \\pub struct Secret(u8);
         \\impl Show for Secret {}
         \\impl Compare<Secret> for Secret {}
         \\impl<T: Show> Key for T {}
+        \\#[blaze::given(Eq)] trait Label {}
+        \\impl Label for u8 {}
     , "", &.{
         .{ .path = "Secret", .expected =
         \\src/lib.rs:6
-        \\rust   pub struct Secret(u8);
+        \\rust   pub struct Secret(pub u8);
         \\layout size 1, align 1
-        \\traits no(Clone), Debug, no(Debug), PartialEq, Hash
+        \\traits Show (impl), Compare (impl), Key (impl), Label (fields), no(Show)
         \\
         },
     });
@@ -384,7 +390,7 @@ test "rust.sig 2027 distinguishes an opt-out from a written impl and asks for Pa
 test "rust.sig 2021 keeps the Rust declaration" {
     try packageGoldens("2021",
         \\#![no_core]
-        \\#[rustc_diagnostic_item="Debug"] trait Show {}
+        \\#[blaze::given(Debug)] trait Show {}
         \\pub struct Secret(u8);
         \\impl Show for Secret {}
     , "", &.{

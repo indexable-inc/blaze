@@ -8,15 +8,12 @@ const world = @import("../rust/mono/effects/reach.zig");
 const effect = @import("../rust/effect.zig");
 const A = std.mem.Allocator;
 const S = []const u8;
-const Given = @import("../rust/names/attrs.zig").Given;
 const Crate = @import("../rust/names/crate.zig").Crate;
 
-const TraitDefs = std.EnumArray(Given, ?Def);
-
-fn collectTraits(defs: *TraitDefs, c: *const Crate) void {
-    for (c.diagnosticItems()) |item| {
-        const key = std.meta.stringToEnum(Given, c.text(item.name)) orelse continue;
-        if (c.column(item.def, .kind) == .trait) defs.set(key, item.def);
+fn collectTraits(a: A, defs: *std.ArrayList(Def), c: *const Crate) !void {
+    for (c.rows.items(.kind), 0..) |kind, index| {
+        if (kind != .trait or c.metadata.items[index].given == null) continue;
+        try defs.append(a, try Def.init(c.options.id, @intCast(index)));
     }
 }
 
@@ -26,13 +23,16 @@ pub fn traits(a: A, q: *Worker, d: Def) !?S {
     const c = q.db.crates[d.crate];
     if (c.options.edition != .blaze2027) return null;
     const blocked = c.metadata.items[d.index].no_given;
-    var defs = TraitDefs.initFill(null);
-    collectTraits(&defs, c);
-    for (c.options.libraries) |lib| collectTraits(&defs, lib);
-
     var arena: std.heap.ArenaAllocator = .init(q.query_scratch orelse a);
     defer arena.deinit();
     const scratch = arena.allocator();
+    var defs: std.ArrayList(Def) = .empty;
+    try collectTraits(scratch, &defs, c);
+    for (c.foreign.items) |item| {
+        const lib = item orelse continue;
+        if (c.sees(lib.options.id)) try collectTraits(scratch, &defs, lib);
+    }
+    if (defs.items.len == 0 and blocked.len == 0) return null;
     var local: ty.Types.Local = undefined;
     try local.init(scratch);
     const ts: ty.Types = .{ .global = q.types.global, .local = &local };
@@ -45,31 +45,28 @@ pub fn traits(a: A, q: *Worker, d: Def) !?S {
     var out: std.Io.Writer.Allocating = .init(a);
     const w = &out.writer;
     var sep: S = "";
-    for (std.enums.values(Given)) |key| {
-        const name = @tagName(key);
-        if (defs.get(key)) |tr| {
-            const g = try q.generics(tr);
-            const args: []const ty.Arg = if (key == .PartialEq) &.{ self, self } else &.{self};
-            if (g.count() != args.len) return error.InvalidTraitArity;
-            for (g.own) |param| if (param.sort != .ty) return error.InvalidTraitArity;
-            var table: types.infer.Table = .init(scratch, ts, d.owner());
-            table.erased = true;
-            var solver = types.solve.Solver(*Worker).init(q, &table, &cache, bounds);
-            const goal = try solver.traitGoal(tr, try ts.list(args));
-            const suffix: ?S = switch ((try solver.prove(goal)).status) {
-                .yes => if (table.owed.items.len == 0) "" else "?",
-                .ambiguous, .overflow => "?",
-                .no => null,
-            };
-            if (suffix) |mark| {
-                try w.print("{s}{s}{s}", .{ sep, name, mark });
-                sep = ", ";
-            }
-        }
-        if (blocked.contains(key)) {
-            try w.print("{s}no({s})", .{ sep, name });
-            sep = ", ";
-        }
+    for (defs.items) |tr| {
+        const given = q.db.crates[tr.crate].metadata.items[tr.index].given.?;
+        const g = try q.generics(tr);
+        const args: []const ty.Arg = if (given.rhs) &.{ self, self } else &.{self};
+        if (g.count() != args.len) return error.InvalidTraitArity;
+        for (g.own) |param| if (param.sort != .ty) return error.InvalidTraitArity;
+        var table: types.infer.Table = .init(scratch, ts, d.owner());
+        table.erased = true;
+        var solver = types.solve.Solver(*Worker).init(q, &table, &cache, bounds);
+        const list = try ts.list(args);
+        const goal = try solver.traitGoal(tr, list);
+        const suffix: S = switch ((try solver.prove(goal)).status) {
+            .yes => if (table.owed.items.len != 0) "?" else if (try solver.selectImpl(tr, list) != null) " (impl)" else " (fields)",
+            .ambiguous, .overflow => "?",
+            .no => continue,
+        };
+        try w.print("{s}{s}{s}", .{ sep, q.text(q.name(tr)), suffix });
+        sep = ", ";
+    }
+    for (blocked) |name| {
+        try w.print("{s}no({s})", .{ sep, c.text(name) });
+        sep = ", ";
     }
     return if (sep.len == 0) null else out.written();
 }
