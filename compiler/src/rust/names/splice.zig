@@ -59,7 +59,8 @@ pub const Splice = struct {
             if (s.taken.isSet(i)) continue;
             const old = c.row(d);
             if (old.kind != r.kind or old.parent != r.parent or old.name != r.name) continue;
-            if (!std.meta.eql(old.vis, r.vis) or c.written.get(d.index) != null) return error.NotSpliced;
+            // Only the body sees these, so `vis` is no more than the block around it, which can be a new one.
+            if (c.written.get(d.index) != null) return error.NotSpliced;
             s.taken.set(i);
             c.rows.set(d.index, r);
             try c.owners.put(c.work, r.place, c.ast(r.place.buffer).len(), d);

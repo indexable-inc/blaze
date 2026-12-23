@@ -529,7 +529,7 @@ test "rust.reuse a body is edited too when a line that it names moves" {
 
 test "rust.reuse a body with items of its own is edited in the image of a program" {
     if (@import("builtin").os.tag == .windows) return error.SkipZigTest;
-    const head = "#![feature(rustc_attrs)] #[rustc_builtin_macro(line)] macro_rules! at {()=>{}} macro_rules! say {($n:expr)=>{{use crate::part::Of as _; static HERE:[i32;3]=[$n;at!() as usize]; const N:i32=$n; fn own<T:crate::part::Of>(t:&T)->i32 {t.of()} own(&N); N.of()}}} mod part; pub struct One;\n";
+    const head = "#![feature(rustc_attrs)] #[rustc_builtin_macro(line)] macro_rules! at {()=>{}} macro_rules! say {($n:expr)=>{{use crate::part::Of as _; static HERE:[i32;3]=[$n;at!() as usize]; const N:i32=$n; fn own<T:crate::part::Of>(t:&T)->i32 {t.of()} own(&N); (|v:i32| v)(N.of())}}} mod part; pub struct One;\n";
     const part = "pub trait Of { fn of(&self)->i32; } impl Of for i32 { fn of(&self)->i32 {1} } pub mod deep { pub trait More { fn more(&self)->i32; } impl More for i32 { fn more(&self)->i32 {2} } pub fn seven()->i32 {7} }";
     const own = "pub fn before()->i32 {1}\npub fn said()->i32 {say!(1)}\npub fn after()->i32 {2}";
     const same = head ++ own;
@@ -555,6 +555,24 @@ test "rust.reuse a body with items of its own is edited in the image of a progra
         .{ .lib = same ++ "\nfn extra()->i32 {static X:i32=1; before()}", .part = part, .edited = 1, .faults = false },
         .{ .lib = head ++ "pub fn before()->i32 {struct Own; impl part::Of for Own {fn of(&self)->i32 {3}} part::Of::of(&Own)}\npub fn said()->i32 {say!(1)}\npub fn after()->i32 {2}", .part = part, .edited = null, .faults = false },
         .{ .lib = head ++ "pub fn before()->i32 {struct Own; impl part::Of for Own {fn of(&self)->i32 {4}} part::Of::of(&Own)}\npub fn said()->i32 {say!(1)}\npub fn after()->i32 {2}", .part = part, .edited = null, .faults = false },
+    });
+}
+
+test "rust.reuse an edit of a method that hides its type leaves the callers of its trait alone" {
+    if (@import("builtin").os.tag == .windows) return error.SkipZigTest;
+    const callers = comptime out: {
+        var out: S = "";
+        for (0..10) |i| out = out ++ std.fmt.comptimePrint(" pub fn call{d}<T:Op>(t:&T)->i32 {{let f=|v:i32| v; let r=t.op(); f(r.of())}}", .{i});
+        break :out out;
+    };
+    const part = "pub trait Of { fn of(&self)->i32; } impl Of for i32 { fn of(&self)->i32 {1} } pub trait Op { fn op(&self)->impl Of; }" ++ callers;
+    const head = "mod part; use part::{Op,Of}; pub struct One;\nimpl Op for One {fn op(&self)->impl Of {";
+    try compareSteps(4, &.{
+        .{ .lib = head ++ "1}}", .part = part, .edited = null, .faults = false },
+        .{ .lib = head ++ "2}}", .part = part, .edited = null, .faults = false },
+        .{ .lib = head ++ "let n=3; n}}", .part = part, .edited = 1, .faults = false },
+        .{ .lib = head ++ "let f=|x:i32| x; f(4)}}", .part = part, .edited = 1, .faults = false },
+        .{ .lib = head ++ "true}}", .part = part, .edited = 1, .faults = true },
     });
 }
 
