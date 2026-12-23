@@ -192,11 +192,12 @@ pub const Broker = struct {
         if (!try b.granted(a, request.cwd)) return error.ToolOutsideGrants;
         if (std.mem.eql(u8, request.program, "rustc")) return b.probed(a, name, request, why);
         if (std.mem.eql(u8, request.program, "pkg-config")) return b.library(a, name, request.args);
-        for (request.args) |arg| if (native_tool.unknown(arg)) {
-            try b.write(a, name, ".err", try std.fmt.allocPrint(a, "error: unknown clang option: \"{s}\"\n", .{arg}));
+        const call: native_tool.Call = .{ .host = b.host, .source = b.o.source, .out = b.o.out, .nowhere = try join(a, &.{ b.dir, "cache", "null" }) };
+        if (native_tool.unknown(call, request.args)) |no| {
+            try b.write(a, name, ".err", try std.fmt.allocPrint(a, "{s}: \"{s}\"\n", no));
             return "1";
-        };
-        const command = try native_tool.argv(a, .{ .host = b.host, .source = b.o.source, .out = b.o.out, .nowhere = try join(a, &.{ b.dir, "cache", "null" }) }, request, why);
+        }
+        const command = try native_tool.argv(a, call, request, why);
         why.* = request.program;
         // The output would be refused in the end, after all that is still to compile. The first command comes after the
         // links of cxx-build. Each time the number doubles, one look more costs little.

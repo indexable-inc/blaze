@@ -72,9 +72,19 @@ pub fn argv(a: A, call: Call, r: Request, why: *S) Refused![]const S {
     };
 }
 
-/// What a configure script asks to see a compiler refuse it. Clang knows none of these, and Zig builds a program for some.
-pub fn unknown(arg: S) bool {
-    return equals(arg, &.{ "-V", "-version", "-qversion", "-herror_on_warning" });
+/// What a configure script asks to see a compiler or linker refuse it, in the words of the one that does. Zig builds a
+/// program for some.
+pub fn unknown(call: Call, args: []const S) ?struct { S, S } {
+    var links = std.mem.find(u8, call.host, "-apple-") != null;
+    var foreign: ?S = null;
+    for (args) |arg| {
+        if (equals(arg, &.{ "-V", "-version", "-qversion", "-herror_on_warning" })) return .{ "error: unknown clang option", arg };
+        // A command that names its target may be for another linker.
+        if (equals(arg, &.{ "-c", "-S", "-E", "-M", "-MM", "-target", "--target" }) or starts(arg, &.{"--target="}) != null) links = false;
+        // The words of GNU's linker and of Windows. Apple's own have one dash.
+        if (equals(arg, &.{ "-Wl,-z", "-z" }) or starts(arg, &.{ "-Wl,-z,", "-Wl,--" }) != null) foreign = foreign orelse arg;
+    }
+    return if (links and foreign != null) .{ "ld: unknown options", foreign.? } else null;
 }
 
 fn starts(arg: S, list: []const S) ?S {
@@ -231,6 +241,26 @@ fn zigTarget(a: A, triple: S, version: S) Refused!S {
     const release = if (version.len != 0) version else if (std.mem.eql(u8, prefix, "darwin")) "" else os[prefix.len..];
     for (release) |c| if (!std.ascii.isDigit(c) and c != '.') return error.UnsupportedNativeTarget;
     return std.mem.concat(a, u8, &.{ cpu, "-macos", if (release.len == 0) "" else ".", release });
+}
+
+test "rust.host native tool lets a link fail for flags of another system's linker" {
+    const t = std.testing;
+    const mac: Call = .{ .host = "aarch64-apple-darwin", .source = "/s", .out = "/o", .nowhere = "/n" };
+    var linux = mac;
+    linux.host = "aarch64-unknown-linux-gnu";
+    const Row = struct { Call, []const S, ?S };
+    for ([_]Row{
+        .{ mac, &.{ "-Wl,-z,relro", "a.c" }, "ld: unknown options" },
+        .{ mac, &.{ "a.c", "-Wl,--as-needed" }, "ld: unknown options" },
+        .{ mac, &.{ "-V", "a.c" }, "error: unknown clang option" },
+        .{ mac, &.{ "-Wl,-z,relro", "-c", "a.c" }, null },
+        .{ mac, &.{ "-Wl,-dead_strip", "a.c" }, null },
+        .{ mac, &.{ "--target=aarch64-linux-gnu", "-Wl,-z,relro", "a.c" }, null },
+        .{ linux, &.{ "-Wl,-z,relro", "a.c" }, null },
+    }) |row| {
+        const got = unknown(row[0], row[1]);
+        try t.expectEqualStrings(row[2] orelse "", if (got) |g| g[0] else "");
+    }
 }
 
 test "rust.host native tool passes known flags in Zig's words and refuses the rest" {
