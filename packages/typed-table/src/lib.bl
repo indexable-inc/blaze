@@ -1,4 +1,4 @@
-//! Index contiguous rows by typed IDs. Use logical_table for layout-free projections.
+//! Index contiguous rows by typed IDs.
 
 #![no_std]
 #![feature(allocator_ext, core_intrinsics)]
