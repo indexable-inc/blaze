@@ -1989,7 +1989,7 @@ pub fn render<'a>(
         let unknown = |part: u32| RenderError::MacroFn { index, fault: MacroFnFault::UnknownType { part } };
         let params = request.params_of(f).ok_or(RenderError::MacroFn { index, fault: MacroFnFault::InvalidParameters })?;
         let typed = params.iter().map(|p| p.ty).chain(f.result).enumerate();
-        for (part, t) in typed {
+        for (part, t) in move typed {
             let part = match part < params.len() {
                 true => narrow(part).ok_or(RenderError::TooLarge)?,
                 false => NONE,

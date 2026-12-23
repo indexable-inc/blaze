@@ -249,6 +249,7 @@ pub struct Request<'r> {
 }
 
 impl Drop for Request<'_> {
+    #[blaze::consumes]
     fn drop(mut self) {
         with alloc = self.alloc {
             self.headers.clear_and_free();

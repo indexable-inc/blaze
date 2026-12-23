@@ -164,6 +164,7 @@ impl RecordBytes<'_> {
 }
 
 impl Drop for RecordBytes<'_> {
+    #[blaze::consumes]
     fn drop(mut self) {
         with alloc = self.alloc { self.bytes.clear_and_free() }
     }

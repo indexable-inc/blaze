@@ -90,6 +90,7 @@ impl core::fmt::Debug for ImportError<'_> {
 }
 
 impl Drop for ImportError<'_> {
+    #[blaze::consumes]
     fn drop(mut self) {
         if let Self::Front { place, alloc, .. } = self {
             if let Some((_, path)) = take_option(mut place) {

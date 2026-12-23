@@ -2994,6 +2994,7 @@ pub struct DeclsBuilder<'a> {
 }
 
 impl Drop for DeclsBuilder<'_> {
+    #[blaze::consumes]
     fn drop(mut self) {
         with alloc = self.alloc {
             self.name_bytes.clear_and_free();
