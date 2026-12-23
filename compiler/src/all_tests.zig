@@ -111,6 +111,7 @@ comptime {
     _ = @import("fast/system_exports.zig");
     _ = @import("fast/team.zig");
     _ = @import("fast/work_pool.zig");
+    _ = @import("generated.zig");
     _ = @import("ir/opt.zig");
     _ = @import("ir/opt/autovec.zig");
     _ = @import("ir/opt/call_graph.zig");
@@ -264,6 +265,7 @@ comptime {
     _ = @import("rust/flow/teardown.zig");
     _ = @import("rust/flow/validate.zig");
     _ = @import("rust/front.zig");
+    _ = @import("rust/generated_errors.zig");
     _ = @import("rust/host/apple_sdk.zig");
     _ = @import("rust/host/batch.zig");
     _ = @import("rust/host/bridge.zig");
