@@ -170,10 +170,39 @@ pub fn judge(program: []const Filter, data: [16]u32) error{InvalidFilter}!u32 {
     return error.InvalidFilter;
 }
 
-/// These change what an open file is, which Landlock does not see, and the kernel only asks who owns the file: one that
-/// is open for reading, or that came from outside, would do. So `linux_answers.zig` makes the change, where the file lies in
-/// what may be written. One more is `utimensat` without a path.
-pub const changes = "fchmod fchown fsetxattr";
+/// These change what a file is and not what it holds: its mode, owner, times and attributes. Landlock does not see them,
+/// and the kernel only asks who owns the file: any file of this person would do, by its path or open for reading alone. So
+/// `linux_answers.zig` makes the change, where the file lies in what may be written.
+pub const changes =
+    \\chmod fchmod fchmodat fchmodat2 chown lchown fchown fchownat utimensat
+    \\setxattr lsetxattr fsetxattr removexattr lremovexattr fremovexattr
+;
+/// Setuid, setgid and sticky. With the first two others would run the file with this person's rights.
+pub const foreign_rights = 0o7000;
+/// Lets a program open and create files and make directories, but never one with `foreign_rights`. `place` is the answer for a file that is open
+/// as a mere place. `openat2` has its mode in memory, where no filter sees it.
+pub fn opening(a: A, out: *std.ArrayList(Filter), place: Filter) !void {
+    const path: u32 = @bitCast(linux.O{ .PATH = true });
+    const creates = 0x400040; // O_CREAT __O_TMPFILE. Without them the mode is whatever the register holds.
+    inline for (.{ .{ "open", 1 }, .{ "openat", 2 } }) |call| if (@hasField(linux.SYS, call[0])) try out.appendSlice(a, &.{
+        Filter.call(@field(linux.SYS, call[0]), 8),
+        .argument(call[1]),
+        .{ .code = Filter.any, .yes = 5, .value = path },
+        .{ .code = Filter.any, .no = 2, .value = creates },
+        .argument(call[1] + 1),
+        .{ .code = Filter.any, .yes = 1, .value = foreign_rights },
+        .allow,
+        .deny,
+        place,
+    });
+    inline for (.{ .{ "creat", 1 }, .{ "mkdir", 1 }, .{ "mkdirat", 2 } }) |call| if (@hasField(linux.SYS, call[0])) try out.appendSlice(a, &.{
+        Filter.call(@field(linux.SYS, call[0]), 4),
+        .argument(call[1]),
+        .{ .code = Filter.any, .yes = 1, .value = foreign_rights },
+        .allow,
+        .deny,
+    });
+}
 /// Would send a signal of the program's choice to any process of this person, once a file is ready.
 fn quiet(a: A, out: *std.ArrayList(Filter)) !void {
     const commands = [_]u32{ 8, 10, 15 }; // F_SETOWN F_SETSIG F_SETOWN_EX
@@ -201,9 +230,10 @@ const terminal = [_]u32{
 /// Names, numbers and addresses of the network's devices.
 const devices = [_]u32{ 0x8905, 0x8910, 0x8912, 0x8913, 0x8915, 0x8921, 0x8933 }; // SIOCATMARK SIOCGIFNAME SIOCGIFCONF SIOCGIFFLAGS SIOCGIFADDR SIOCGIFMTU SIOCGIFINDEX
 
-/// What a program that `blaze run` or `blaze test` started does with an open file, beside reading and writing it.
+/// What a program that `blaze run` or `blaze test` started does with a file, beside reading and writing it.
 pub fn descriptors(a: A, out: *std.ArrayList(Filter), net: bool) !void {
     try each(a, out, changes, .ask);
+    try opening(a, out, .allow);
     try quiet(a, out);
     if (net) try requests(a, out, &(questions ++ terminal ++ devices)) else try requests(a, out, &(questions ++ terminal));
 }
@@ -211,8 +241,8 @@ pub fn descriptors(a: A, out: *std.ArrayList(Filter), net: bool) !void {
 /// No list names a socket, a trace, a key, a mount, a namespace, a file in memory, or a ring of requests, which would
 /// go around this filter. What no list names is refused.
 const free =
-    \\read write readv writev pread64 pwrite64 preadv pwritev preadv2 pwritev2 creat close
-    \\close_range lseek fstat fchdir getcwd getdents getdents64 mkdir mkdirat rmdir unlink unlinkat rename renameat
+    \\read write readv writev pread64 pwrite64 preadv pwritev preadv2 pwritev2 close
+    \\close_range lseek fstat fchdir getcwd getdents getdents64 rmdir unlink unlinkat rename renameat
     \\renameat2 link linkat symlink symlinkat truncate ftruncate fallocate fsync fdatasync sync_file_range fadvise64
     \\readahead copy_file_range sendfile splice tee flock dup dup2 dup3 pipe pipe2 umask fstatfs
     \\fgetxattr flistxattr
@@ -230,7 +260,7 @@ const free =
 /// Landlock does not see these: they give or change what a file is, not what it holds, or reach a process.
 const asked =
     \\stat lstat newfstatat statx access faccessat faccessat2 readlink readlinkat chdir
-    \\chmod fchmodat fchmodat2 utimensat kill tkill tgkill execve
+    \\kill tkill tgkill execve
 ;
 /// The flags of `clone` for a new view of the system.
 pub const namespaces = 0x7E020000;
@@ -243,13 +273,11 @@ pub fn guest(a: A, forks: bool) ![]const Filter {
     try quiet(a, &out);
     // The supervisor counts them.
     if (forks) try each(a, &out, "fork vfork", .ask);
-    const path: u32 = @bitCast(linux.O{ .PATH = true });
     // Both hide their flags in memory, and libc knows how to do without them.
     try each(a, &out, "clone3 openat2", Filter.refuse(.NOSYS));
     try out.appendSlice(a, &.{ Filter.call(.clone, 6), .argument(0), .{ .code = Filter.any, .yes = 3, .value = namespaces }, .{ .code = Filter.any, .no = 1, .value = linux.CLONE.THREAD }, .allow, if (forks) .ask else .deny, .deny });
     // Landlock lets everyone open a file as a mere place, and from there ask what it is.
-    try out.appendSlice(a, &.{ Filter.call(.openat, 4), .argument(2), .{ .code = Filter.any, .yes = 1, .value = path }, .allow, .ask });
-    if (@hasField(linux.SYS, "open")) try out.appendSlice(a, &.{ Filter.call(@field(linux.SYS, "open"), 4), .argument(1), .{ .code = Filter.any, .yes = 1, .value = path }, .allow, .ask });
+    try opening(a, &out, .ask);
     // Its own limits, which it can only lower.
     try out.appendSlice(a, &.{ Filter.call(.prlimit64, 4), .argument(0), .{ .code = Filter.equal, .no = 1, .value = 0 }, .allow, .deny });
     try requests(a, &out, &questions);
