@@ -34,6 +34,10 @@ The same list accepts `panic`, `alloc`, `block`, `diverge`, `io`, `suspend`,
 `positions`, `unbounded` and `state`. A broken limit reports its source
 and the shortest path to the operation.
 
+Open: a generic function with a row passes a closure of its own to a function
+whose promise is trusted. If the closure breaks the row, only a caller with
+a row reports it. The definition has to be checked with that closure in it.
+
 ## Migrate existing declarations
 
 `blaze migrate-limits FILE.bl ...` rewrites files in place. It counts

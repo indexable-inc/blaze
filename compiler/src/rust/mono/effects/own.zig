@@ -304,6 +304,12 @@ pub const Definitions = struct {
             }
             try defs.append(e.a, next.?);
         }
+        // The impl can be the first concrete callee.
+        if (vertices.len != 0 and defs.items.len > 1) {
+            const last = defs.items[defs.items.len - 1];
+            const parent = q.parent(last);
+            if (parent != null and q.kind(parent.?) == .trait and std.mem.eql(u8, q.text(q.name(last)), calls.names[vertices[0]])) _ = defs.pop();
+        }
         return .{ .defs = defs.items, .vertices = vertices };
     }
 };

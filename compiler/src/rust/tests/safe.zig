@@ -365,14 +365,15 @@ test "rust.ext_safe a loop over a range knows its bounds" {
     });
 }
 
-test "rust.ext_safe a function does not panic unasked" {
+test "rust.ext_safe a function with a row does not panic unless the row says so" {
     const mono = rust.mono;
     const head = mono.bounds_fixture[0..std.mem.indexOf(u8, mono.bounds_fixture, "#[lang=\"panic_bounds_check\"]").?];
     const tail = mono.bounds_fixture[std.mem.indexOf(u8, mono.bounds_fixture, "// Reduced").?..];
     const panics = "#[lang=\"panic_bounds_check\"] fn failed(_: usize, _: usize) -> ! / {panic, io, diverge, unbounded} { loop {} } #[unsafe(no_mangle)] pub extern \"C\" ";
     const cases = [_]struct { []const u8, bool }{
         .{ "fn main() -> i32 / {panic, io, diverge, unbounded} { g(9) } fn g(i: usize) -> i32 / {panic, io, diverge, unbounded} { let a: [i32; 2] = [1i32, 2i32]; a[i] }", true },
-        .{ "fn main() -> i32 { g(9) } fn g(i: usize) -> i32 / {panic, io, diverge, unbounded} { let a: [i32; 2] = [1i32, 2i32]; a[i] }", false },
+        .{ "fn main() -> i32 { g(9) } fn g(i: usize) -> i32 { let a: [i32; 2] = [1i32, 2i32]; a[i] }", true },
+        .{ "fn main() -> i32 / {} { g(9) } fn g(i: usize) -> i32 / {panic, io, diverge, unbounded} { let a: [i32; 2] = [1i32, 2i32]; a[i] }", false },
         .{ "fn main() -> i32 { g(9) } fn g(i: usize) -> i32 { let a: [i32; 2] = [1i32, 2i32]; a[i % 2] }", true },
     };
     for (cases) |case| {
