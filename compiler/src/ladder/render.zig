@@ -973,6 +973,23 @@ pub const Render = struct {
                 .raw_const => "&raw const ",
                 .raw_mut => "&raw mut ",
             }, x.value, ""),
+            .expr_mode => |x| try r.wrapped(if (x.mode == .change) "mut " else "move ", x.value, ""),
+            .expr_is => |x| {
+                try r.node(x.value);
+                try r.opt(" is ", x.pat);
+            },
+            .expr_default => |x| {
+                try r.node(x.value);
+                try r.opt(" ?? ", x.other);
+            },
+            .expr_text => {
+                try r.w("f");
+                try r.word(tr.token(n));
+            },
+            .from_source => |x| {
+                try r.word(x.name);
+                try r.optWord(x.field, "");
+            },
             .expr_cast => |x| {
                 try r.node(x.value);
                 try r.wrapped(" as ", x.ty, "");

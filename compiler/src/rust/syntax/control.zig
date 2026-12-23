@@ -92,7 +92,7 @@ fn withExpr(p: *P) E!t.Index {
             const value = try expr.condition(p);
             try p.push(try p.add(start, .{ .stmt_let = .{ .attrs = .{}, .pat = pat, .ty = .none, .init = value, .else_ = .none } }));
         } else {
-            if (p.tokens.editionAt(@backingInt(start)) != .blaze) return p.fail("choosing an impl by scope needs the blaze edition; write `T via W`");
+            if (!p.tokens.editionAt(@backingInt(start)).isBlaze()) return p.fail("choosing an impl by scope needs the blaze edition; write `T via W`");
             try p.push(try paths.path(p, .expr));
         }
         if (!p.eat(.comma) or p.tag() == .l_brace) break;
@@ -106,7 +106,7 @@ fn optionalLabel(p: *P) t.OptToken {
 }
 
 fn optionalValue(p: *P, restricted: bool) E!t.Index {
-    const omitted = p.tag() == .dot and p.tokens.editionAt(p.pos) == .blaze;
+    const omitted = p.tag() == .dot and p.tokens.editionAt(p.pos).isBlaze();
     return if (omitted or expr.starts(p, restricted)) expr.rhs(p, restricted, 0) else .none;
 }
 

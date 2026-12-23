@@ -826,7 +826,7 @@ pub const Walk = struct {
                 try w.statements(p.stmts);
             },
             .arg_const => |p| try w.constant(p.value, .argument),
-            inline .ty_typeof, .pat_lit, .stmt_expr, .expr_unary, .expr_borrow, .expr_field, .expr_try, .expr_await, .expr_yield, .expr_become, .expr_return, .expr_yeet, .expr_struct_field, .expr_paren, .expr_attrs => |p| try w.visit(p.value),
+            inline .ty_typeof, .pat_lit, .stmt_expr, .expr_unary, .expr_borrow, .expr_mode, .expr_field, .expr_try, .expr_await, .expr_yield, .expr_become, .expr_return, .expr_yeet, .expr_struct_field, .expr_paren, .expr_attrs => |p| try w.visit(p.value),
             .expr_binary => {
                 // The left side of a long chain is as deep as the chain is long.
                 const mark = w.c.scratch.mark();
@@ -848,6 +848,10 @@ pub const Walk = struct {
             inline .expr_assign, .expr_assign_op => |p| {
                 try w.visit(p.lhs);
                 try w.visit(p.rhs);
+            },
+            .expr_default => |p| {
+                try w.visit(p.value);
+                try w.visit(p.other);
             },
             .expr_cast => |p| {
                 try w.visit(p.value);
@@ -886,7 +890,7 @@ pub const Walk = struct {
                 try w.many(p.entries);
                 try w.visit(p.body);
             },
-            .expr_let => |p| {
+            inline .expr_let, .expr_is => |p| {
                 try w.visit(p.value);
                 try w.whole(p.pat);
             },
@@ -922,12 +926,12 @@ pub const Walk = struct {
                 try w.many(p.fields);
                 try w.visit(p.base);
             },
-            .rtn_args, .ty_never, .ty_infer, .ty_self_implicit, .pat_wild, .pat_rest, .pat_never, .stmt_empty, .lit, .expr_infer, .expr_row, .invalid => {},
+            .rtn_args, .ty_never, .ty_infer, .ty_self_implicit, .pat_wild, .pat_rest, .pat_never, .stmt_empty, .lit, .expr_infer, .expr_row, .from_source, .invalid => {},
             .expr_builtin => |x| if (try @import("builtin.zig").expression(w.c, w.at, x)) |operand| {
                 w.at = operand;
                 try w.visit(operand.node);
             },
-            .root, .attr, .doc, .visibility, .item_use, .item_mod, .item_extern_crate, .item_foreign_mod, .item_macro_rules, .item_macro, .item_reuse, .item_global_asm, .use_tree, .data_unit, .data_tuple, .data_record, .lazy_body => try w.c.fault(w.at, .gap, @tagName(node)),
+            .root, .attr, .doc, .visibility, .item_use, .item_mod, .item_extern_crate, .item_foreign_mod, .item_macro_rules, .item_macro, .item_reuse, .item_global_asm, .use_tree, .data_unit, .data_tuple, .data_record, .lazy_body, .expr_text => try w.c.fault(w.at, .gap, @tagName(node)),
         }
     }
 };

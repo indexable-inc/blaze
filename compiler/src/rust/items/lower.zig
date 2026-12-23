@@ -474,7 +474,7 @@ fn ofTrait(q: anytype, d: Def) bool {
 pub fn capturesAll(q: anytype, d: Def, src: anytype, node: tree.Index) bool {
     const edition = src.tokens.editionAt(@backingInt(src.tree.token(node)));
     // The value of an alias or of an associated type may name each lifetime declared there, in every edition.
-    return edition == .rust2024 or edition == .blaze or switch (q.kind(d)) {
+    return edition == .rust2024 or edition.isBlaze() or switch (q.kind(d)) {
         .type_alias, .assoc_type => true,
         .assoc_fn => ofTrait(q, d),
         else => false,

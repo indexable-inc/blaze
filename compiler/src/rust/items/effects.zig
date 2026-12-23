@@ -71,7 +71,7 @@ fn within(q: anytype, module: Def) !bool {
 /// Effects a function has when it writes no row. A panic is a surprise in the
 /// blaze edition, so only tests have it unasked.
 pub fn unwritten(q: anytype, d: Def) Row {
-    if (q.db.crates[d.crate].options.edition != .blaze or tested(q, d)) return effect.all;
+    if (!q.db.crates[d.crate].options.edition.isBlaze() or tested(q, d)) return effect.all;
     return effect.all & ~effect.bit(.panic);
 }
 

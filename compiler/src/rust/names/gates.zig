@@ -391,7 +391,7 @@ pub fn checkFrom(a: std.mem.Allocator, c: *Crate, from: From) !void {
     try scan(a, c, &out, false, from);
     for (out.items) |use| {
         const token = c.ast(use.place.buffer).token(use.place.node);
-        if (c.view(use.place.buffer).tokens.editionAt(@backingInt(token)) == .blaze) continue;
+        if (c.view(use.place.buffer).tokens.editionAt(@backingInt(token)).isBlaze()) continue;
         try c.fault(use.place, .feature_gate, use.what);
     }
 }

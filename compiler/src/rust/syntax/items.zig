@@ -153,7 +153,7 @@ pub fn item(p: *P, outer: L) E!I {
         ff.is_safe = f.is_safe;
         ff.is_unsafe = f.is_unsafe;
         ff.is_default = f.is_default;
-        if (f.is_unsafe and hazards == null) hazards = if (p.tokens.editionAt(@backingInt(at)) == .blaze) return p.fail(hazard.unnamed) else .{ .contract = true };
+        if (f.is_unsafe and hazards == null) hazards = if (p.tokens.editionAt(@backingInt(at)).isBlaze()) return p.fail(hazard.unnamed) else .{ .contract = true };
         const name = try p.name();
         const g = try G.begin(p);
         var params = try types.parameters(p, &ff, false);
@@ -163,7 +163,7 @@ pub fn item(p: *P, outer: L) E!I {
         if (using != .none and ff.variadic) return p.fail("a function takes either `...` or `using` parameters");
         if (using != .none) params = try types.usingParameters(p, params);
         const start_row = p.at();
-        if (p.tag() == .slash and p.tokens.editionAt(p.pos) == .blaze) {
+        if (p.tag() == .slash and p.tokens.editionAt(p.pos).isBlaze()) {
             _ = p.bump();
             _ = try p.expect(.l_brace);
             while (p.tag() != .r_brace) {

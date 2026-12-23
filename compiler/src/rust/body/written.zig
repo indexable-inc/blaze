@@ -18,7 +18,8 @@ pub fn edition(q: anytype, owner: ids.Def, o: hir.Origin) ?ids.Edition {
 }
 
 pub fn blaze(q: anytype, owner: ids.Def, o: hir.Origin) bool {
-    return edition(q, owner, o) == .blaze;
+    const e = edition(q, owner, o) orelse return false;
+    return e.isBlaze();
 }
 
 /// Whether the code of `d` stops where the result of `+` and the like does not fit. A function of the library can take
