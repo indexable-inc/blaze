@@ -870,7 +870,42 @@ fn Builder(comptime Names: type) type {
                     if (try b.recordArguments(i, list, target, mode, 1)) |args| return args;
                 };
             }
+            // Receiver lookup supplies the declaration on the second pass.
+            for (b.tree().list(list)) |node| if (b.tree().tag(node) == .expr_struct_field) {
+                const args = try b.active(list);
+                const len: u32 = @intCast(args.len);
+                const start = try reserve(u32, b.a, &b.words, len);
+                const order = try reserve(u32, b.a, &b.words, len);
+                for (args, 0..) |arg, j| {
+                    const child_id = try b.passed(b.argumentValue(arg), mode, false);
+                    b.words.items[start + j] = @backingInt(child_id);
+                    b.words.items[order + j] = @intCast(j);
+                }
+                return .{ .start = start, .len = len, .labels = try b.symbols.intern(",") };
+            };
             return b.sequence(E, list, mode);
+        }
+
+        fn argumentValue(b: *B, node: I) I {
+            const tr = b.tree();
+            return if (tr.tag(node) == .expr_struct_field) tr.as(.expr_struct_field, node).value else node;
+        }
+
+        fn parameterIndex(home: *const Crate, site: Place, params: []const I, name: ids.Symbol) Error!usize {
+            const tr = home.ast(site.buffer);
+            for (params, 0..) |param, pos| {
+                if (tr.tag(param) != .param) continue;
+                const pat_id = tr.as(.param, param).pat;
+                if (pat_id == .none or tr.tag(pat_id) != .pat_bind) continue;
+                if (home.symbol(site, tr.as(.pat_bind, pat_id).name) == name) return pos;
+            }
+            return error.UnknownParameter;
+        }
+
+        fn defaultValue(b: *B, at: I, home: *const Crate, site: Place, default: I) Error!E {
+            const def = home.owners.get(.{ .buffer = site.buffer, .node = default }) orelse return error.MissingDefinition;
+            const p = try b.pathStore(.{ .base = .{ .res = .{ .def = def } }, .args = &.{}, .rest = &.{}, .parameter_default = true });
+            return b.push(at, .{ .path = p });
         }
 
         // Only a resolved declaration can supply defaults. In particular,
@@ -884,7 +919,8 @@ fn Builder(comptime Names: type) type {
             if (f.flags.is_extern or f.flags.variadic or f.params.len == 0) return null;
             if (list.len >= f.params.len) {
                 for (b.tree().list(list)) |arg| {
-                    if (b.tree().tag(arg) == .expr_struct) break;
+                    const tag = b.tree().tag(arg);
+                    if (tag == .expr_struct or tag == .expr_struct_field or tag == .expr_tuple) break;
                 } else return null;
             }
             const all = try defs.active(b.a, home, site.buffer, tr.list(f.params));
@@ -893,28 +929,48 @@ fn Builder(comptime Names: type) type {
             const params = all[receiver..visible];
             const nodes = try b.active(list);
             if (nodes.len > params.len) return null;
-            var found = false;
-            for (params, 0..) |param, pos| {
-                const row = recordFields(home, site, param);
-                if (pos >= nodes.len) {
-                    if (row == null) return null;
-                    found = true;
-                } else if (row != null and b.tree().tag(nodes[pos]) == .expr_struct) found = true;
+            const len: u32 = @intCast(params.len);
+            const supplied = try b.a.alloc(I, len);
+            defer b.a.free(supplied);
+            @memset(supplied, .none);
+            const start = try reserve(u32, b.a, &b.words, len);
+            const order = try reserve(u32, b.a, &b.words, len);
+            for (nodes, 0..) |node, j| {
+                const arg = b.argumentValue(node);
+                const pos = if (node == arg) j else try parameterIndex(home, site, params, b.text(b.tree().as(.expr_struct_field, node).name));
+                if (supplied[pos] != .none) return error.DuplicateRecordField;
+                supplied[pos] = arg;
+                b.words.items[order + j] = @intCast(pos);
             }
-            if (!found) return null;
-            const start = try reserve(u32, b.a, &b.words, @intCast(params.len));
-            for (params, 0..) |param, pos| {
-                const arg = if (pos < nodes.len) nodes[pos] else I.none;
+            var next = nodes.len;
+            for (params, supplied, 0..) |param, arg, pos| {
                 const row = recordFields(home, site, param);
-                const value = if (f.flags.code_params and @import("../../names/late.zig").quotes(b.names, target, pos + receiver))
+                if (arg == .none) {
+                    b.words.items[order + next] = @intCast(pos);
+                    next += 1;
+                }
+                const default = if (tr.tag(param) == .param) tr.as(.param, param).default else I.none;
+                const value = if (arg == .none and default != .none) blk: {
+                    const v = try b.defaultValue(i, home, site, default);
+                    if (b.modes(i)) try b.passes.append(b.a, .{ .expr = v, .kind = .argument });
+                    break :blk v;
+                } else if (arg != .none and f.flags.code_params and @import("../../names/late.zig").quotes(b.names, target, pos + receiver))
                     try b.codeClosure(arg, target)
-                else if (row != null and (arg == .none or (b.tree().tag(arg) == .expr_struct and b.tree().as(.expr_struct, arg).path == .none)))
+                else if (row != null and b.bareRecord(arg))
                     try b.filledRecord(i, arg, row.?.home, row.?.site, row.?.fields)
+                else if (arg != .none)
+                    try b.passed(arg, mode, false)
                 else
-                    try b.passed(arg, mode, false);
+                    return error.UnknownParameter;
                 b.words.items[start + pos] = @backingInt(value);
             }
-            return .{ .start = start, .len = @intCast(params.len) };
+            return .{ .start = start, .len = len, .labels = try b.symbols.intern(",") };
+        }
+        fn bareRecord(b: *B, arg: I) bool {
+            if (arg == .none) return true;
+            const tr = b.tree();
+            if (tr.tag(arg) == .expr_tuple) return tr.as(.expr_tuple, arg).elems.len == 0;
+            return tr.tag(arg) == .expr_struct and tr.as(.expr_struct, arg).path == .none;
         }
         const Crate = @import("../../names/crate.zig").Crate;
         const RecordFields = struct { home: *const Crate, site: Place, fields: []const I };
@@ -941,7 +997,7 @@ fn Builder(comptime Names: type) type {
         }
         fn filledRecord(b: *B, call_site: I, arg: I, home: anytype, site: Place, fields: []const I) Error!E {
             const at = if (arg == .none) call_site else arg;
-            const given: []const I = if (arg == .none) &.{} else blk: {
+            const given: []const I = if (arg == .none or b.tree().tag(arg) == .expr_tuple) &.{} else blk: {
                 const x = b.tree().as(.expr_struct, arg);
                 if (x.base != .none) return b.passed(arg, b.implicitMode(call_site), false);
                 break :blk try b.active(x.fields);
@@ -960,9 +1016,7 @@ fn Builder(comptime Names: type) type {
                 if (default == .none) continue;
                 const field_label = home.symbol(site, tr.token(field));
                 for (given) |node| if (b.text(b.tree().as(.expr_struct_field, node).name) == field_label) continue :defaults;
-                const def = home.owners.get(.{ .buffer = site.buffer, .node = default }) orelse return error.MissingDefinition;
-                const p = try b.pathStore(.{ .base = .{ .res = .{ .def = def } }, .args = &.{}, .rest = &.{}, .parameter_default = true });
-                const child_id = try b.push(at, .{ .path = p });
+                const child_id = try b.defaultValue(at, home, site, default);
                 entries[len] = .{ .name = b.symbols.get(field_label), .child = @backingInt(child_id), .written = len };
                 len += 1;
             }

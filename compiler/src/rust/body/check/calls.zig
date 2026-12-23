@@ -1130,9 +1130,9 @@ pub fn method(c: anytype, e: Expr, x: Method, expected: ?T) anyerror!T {
                 const parts = c.ts.items(c.ts.get(sig).sig.tys);
                 const partial = for (c.b.list(x.args)) |arg| {
                     const node = c.b.exprs[@backingInt(arg)];
-                    if (node == .tuple and node.tuple.labels != .empty) break true;
+                    if (node == .tuple and (node.tuple.labels != .empty or node.tuple.len == 0)) break true;
                 } else false;
-                if ((partial or parts.len > x.args.len + 2) and @import("../../items/methods.zig").hasDefaults(c.q, target)) {
+                if (x.args.labels != .empty or ((partial or parts.len > x.args.len + 2) and @import("../../items/methods.zig").hasDefaults(c.q, target))) {
                     try choices.methods.put(c.a, at.place, target);
                     return error.RelowerBody;
                 }
