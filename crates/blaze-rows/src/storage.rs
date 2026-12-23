@@ -3,7 +3,7 @@ use crate::Error;
 use crate::files::{Disk, RealDisk, at};
 use std::fs;
 use std::io::{ErrorKind, Write};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 pub trait Storage: Disk {
     fn load(&self, path: &Path) -> Result<Vec<u8>, Error>;
@@ -76,7 +76,7 @@ pub fn write(path: &str, text: &str) -> Result<(), Error> {
     publish(&RealDisk, Path::new(path), None, text)
 }
 
-fn write_error(path: &Path, error: Error) -> Error {
+pub(crate) fn write_error(path: &Path, error: Error) -> Error {
     if error.kind() == ErrorKind::PermissionDenied {
         return at(
             path,
@@ -103,6 +103,21 @@ pub(crate) fn publish(
     expected: Option<&str>,
     text: &str,
 ) -> Result<(), Error> {
+    let temp = stage(disk, path, text)?;
+    let result = (|| {
+        if let Some(before) = expected {
+            verify(disk, path, before)?;
+        }
+        disk.rename(&temp, path)
+    })();
+    if let Err(error) = result {
+        disk.remove(&temp).map_err(|cleanup| write_error(&temp, cleanup))?;
+        return Err(write_error(path, error));
+    }
+    Ok(())
+}
+
+pub(crate) fn stage(disk: &impl Storage, path: &Path, text: &str) -> Result<PathBuf, Error> {
     let Some(name) = path.file_name() else {
         return Err(at(path, Error::new(ErrorKind::InvalidInput, "expected a file name")));
     };
@@ -113,19 +128,8 @@ pub(crate) fn publish(
         match disk.create(&temp, text.as_bytes()) {
             Err(error) if error.kind() == ErrorKind::AlreadyExists => continue,
             Err(error) => return Err(write_error(path, error)),
-            Ok(()) => {}
+            Ok(()) => return Ok(temp),
         }
-        let result = (|| {
-            if let Some(before) = expected {
-                verify(disk, path, before)?;
-            }
-            disk.rename(&temp, path)
-        })();
-        if let Err(error) = result {
-            disk.remove(&temp).map_err(|cleanup| write_error(&temp, cleanup))?;
-            return Err(write_error(path, error));
-        }
-        return Ok(());
     }
     Err(at(path, Error::new(ErrorKind::AlreadyExists, "no free temporary file name")))
 }
