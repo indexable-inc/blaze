@@ -135,6 +135,7 @@ comptime {
     _ = @import("main.zig");
     _ = @import("project/archives.zig");
     _ = @import("project/bodies.zig");
+    _ = @import("project/caps.zig");
     _ = @import("project/commands.zig");
     _ = @import("project/confined.zig");
     _ = @import("project/dependencies.zig");
@@ -237,6 +238,7 @@ comptime {
     _ = @import("rust/layout/variants.zig");
     _ = @import("rust/layout/widths.zig");
     _ = @import("rust/map.zig");
+    _ = @import("rust/mono/effects/symbols.zig");
     _ = @import("rust/mono/glue.zig");
     _ = @import("rust/mono/linked.zig");
     _ = @import("rust/mono/mod.zig");
@@ -392,7 +394,6 @@ comptime {
     _ = @import("rust/types/solve/integer.zig");
     _ = @import("rust/types/solve/world.zig");
     _ = @import("rust/types/ty.zig");
-    _ = @import("rust/world/symbols.zig");
     _ = @import("store/bundle.zig");
     _ = @import("store/compact_index.zig");
     _ = @import("store/dense.zig");

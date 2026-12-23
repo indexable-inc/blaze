@@ -4,6 +4,7 @@ const ends = @import("../../code/dispatch.zig");
 const g = @import("../../flow/graph.zig");
 const row = @import("../../effect.zig");
 const graph = @import("graph.zig");
+const symbols = @import("symbols.zig");
 const items = @import("../../items/effects.zig");
 const Def = @import("../../ids.zig").Def;
 const Sink = struct {
@@ -78,6 +79,16 @@ pub fn own(queue: anytype, i: usize) !struct { edges: []const u32, bits: row.Row
     return .{ .edges = sink.edges.items, .bits = sink.bits };
 }
 
+const opaque_call: u16 = 1 << 15;
+
+fn externalCaps(queue: anytype, d: Def) !u16 {
+    // Match Queue.demand: a compiler intrinsic can name a different C function.
+    const name = try queue.dispatch.symbol(queue, d) orelse try @import("../dispatch.zig").linkName(queue.q, d);
+    const known = symbols.of(name) orelse return opaque_call;
+    const mask = comptime symbols.Set.initMany(&symbols.capabilities).bits.mask;
+    return (known.yes.bits.mask | known.perhaps.bits.mask) & mask;
+}
+
 pub fn check(queue: anytype) !void {
     const jobs = queue.jobs.items;
     const a = queue.scratch;
@@ -85,6 +96,7 @@ pub fn check(queue: anytype) !void {
     const n = jobs.len + queue.foreign.items.len;
     const allowed = try a.alloc(row.Row, n);
     const local = try a.alloc(row.Row, n);
+    const caps = if (queue.out.audit_caps) try a.alloc(u16, n) else null;
     const starts = try a.alloc(usize, n + 1);
     const names = try a.alloc([]const u8, n);
     var sink = Sink.of(queue);
@@ -106,7 +118,10 @@ pub fn check(queue: anytype) !void {
             sink.bits |= said.value_ptr.seeds;
         }
         if (made.forward) |to| {
-            if (to) |target| try sink.edges.append(a, queue.ids.get(target).?.id);
+            if (to) |target| {
+                const instance = queue.ids.get(target).?;
+                try sink.edges.append(a, if (instance.symbol() != null) sink.jobs + instance.id else instance.id);
+            }
         } else if (made.machine != null) {
             sink.unknown();
         } else if (made.external != null) {
@@ -126,6 +141,11 @@ pub fn check(queue: anytype) !void {
             } else try sink.body(queue.workOf(i));
         }
         local[i] = sink.bits;
+        if (caps) |bits| {
+            // Sink.unknown writes row.all for indirect calls, also stored by own() in cached bodies.
+            // An external declaration's allowed effects are no evidence of its authority.
+            bits[i] = if (made.external != null) try externalCaps(queue, d) else if (sink.bits == row.all) opaque_call else 0;
+        }
     }
     for (queue.foreign.items, jobs.len..) |d, i| {
         queue.out.at = d;
@@ -133,10 +153,15 @@ pub fn check(queue: anytype) !void {
         names[i] = queue.q.text(queue.q.name(d));
         allowed[i] = try items.declared(queue.q, d, true);
         local[i] = allowed[i];
+        if (caps) |bits| bits[i] = try externalCaps(queue, d);
     }
     starts[n] = sink.edges.items.len;
     const rows = try graph.settle(row.Row, a, starts, sink.edges.items, local, row.cycle);
     queue.out.effects = rows[0..jobs.len];
+    if (caps) |bits| {
+        const settled = try graph.settle(u16, a, starts, sink.edges.items, bits, 0);
+        queue.out.capabilities = settled[0..jobs.len];
+    }
     for (rows, allowed, 0..) |actual, limit, i| {
         const forbidden = actual & ~limit;
         if (forbidden == 0) continue;

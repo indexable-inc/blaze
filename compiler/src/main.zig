@@ -85,7 +85,7 @@ fn runRoute(a: std.mem.Allocator, words: []const Bytes) !enum { catalog, legacy,
     const args = words[0..beforeArguments(words)];
     if (try commands.RunOptions.parse(a, args)) |o| return if (catalogName(o.build.dir)) .catalog else .normal;
     if (args.len != 0 and !std.mem.startsWith(u8, args[0], "-") and catalogName(args[0])) return .catalog;
-    for (args) |arg| if (std.mem.startsWith(u8, arg, "--grant") or std.mem.startsWith(u8, arg, "--use-grants") or @import("rust/package/gh_fetch.zig").isRemoteSpec(arg)) return .catalog;
+    for (args) |arg| if (std.mem.startsWith(u8, arg, "--caps") or std.mem.startsWith(u8, arg, "--grant") or std.mem.startsWith(u8, arg, "--use-grants") or @import("rust/package/gh_fetch.zig").isRemoteSpec(arg)) return .catalog;
     return .legacy;
 }
 
@@ -106,7 +106,7 @@ fn resolvePackage(build: *commands.BuildOptions) error{ UnknownPackage, Conflict
 }
 
 const pkgs_usage = "blaze pkgs [NAME]";
-const run_usage = "blaze run [NAME | -p NAME | ./DIR | FILE.rs | github:OWNER/REPO[@REF]] [--bin NAME] [--grant net|stdin|fs=ro:PATH|fs=rw:PATH ... | --use-grants] [-- ARGS]";
+const run_usage = "blaze run [NAME | -p NAME | ./DIR | FILE.rs | github:OWNER/REPO[@REF]] [--bin NAME] [--caps PACKAGE=none|files,network,...] [--grant net|stdin|fs=ro:PATH|fs=rw:PATH ... | --use-grants] [-- ARGS]";
 
 fn pkgs(args: []const Bytes, stdout: *std.Io.Writer) !u8 {
     if (args.len > 1) return diagnose("usage: " ++ pkgs_usage, .{});
