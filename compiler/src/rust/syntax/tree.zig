@@ -209,6 +209,7 @@ pub const Node = union(enum(u8)) {
     /// `for<'a> Trait<'a>` without `dyn`, unsafe binders and pattern types.
     ty_unsafe_binder: struct { binder: List, ty: Index },
     /// `!null` is a pointer validity constraint, not the never pattern.
+    // An omitted base is a count range with the target's addressable domain.
     ty_pattern: struct { ty: Index, pat: Index, non_null: OptToken = .none },
     /// `T via W`. `witness` is a `path`.
     ty_via: struct { ty: Index, witness: Index },

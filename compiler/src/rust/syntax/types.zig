@@ -51,8 +51,19 @@ fn parse(p: *P, plus: bool) E!t.Index {
     return base;
 }
 
+/// Also used in generic arguments, where a lone literal is a constant.
+pub fn countRange(p: *const P, offset: u32) bool {
+    return p.peek(offset) == .int_lit and
+        (p.peek(offset + 1) == .dot_dot or p.peek(offset + 1) == .dot_dot_eq) and
+        p.tokens.editionAt(p.pos + offset) == .blaze2027;
+}
+
 fn primary(p: *P, plus: bool) E!t.Index {
     const at = p.at();
+    if (countRange(p, 0)) {
+        const pat = try patterns.single(p);
+        return p.add(at, .{ .ty_pattern = .{ .ty = .none, .pat = pat } });
+    }
     switch (p.tag()) {
         .open_none => {
             _ = p.bump();
