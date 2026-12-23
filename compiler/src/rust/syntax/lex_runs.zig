@@ -76,7 +76,13 @@ fn scanStringBlocks(s: []const u8, start: usize) usize {
     var i = start;
     while (s.len - i >= 64) {
         const bytes: @Vector(64, u8) = s[i..][0..64].*;
-        const quotes: u64 = @bitCast(bytes == @as(@TypeOf(bytes), @splat('"')));
+        const quote_lanes = bytes == @as(@TypeOf(bytes), @splat('"'));
+        // Without a quote only a trailing backslash can affect the next block.
+        if (bytes[63] != '\\' and !@reduce(.Or, quote_lanes)) {
+            i += 64;
+            continue;
+        }
+        const quotes: u64 = @bitCast(quote_lanes);
         const slashes: u64 = @bitCast(bytes == @as(@TypeOf(bytes), @splat('\\')));
         var carry = false;
         const quote_mask = quotes & ~pmull_lexer.escaped(slashes, &carry);

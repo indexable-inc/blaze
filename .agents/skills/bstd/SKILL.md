@@ -7,6 +7,10 @@ description: New bstd API, Rust drivers, files and paths, memory ownership, inpu
 
 Give common work one short call that a model would guess and that is also the fast and safe one. First look for the idea in [homes](../../../tools/homes.txt) and extend that home. What decides between designs: [one standard library](../../../docs/philosophy.md#4-one-standard-library-that-people-enjoy).
 
+## Text with holes
+
+Run `blaze test crates/blaze-text/template` for the constant parser of fixed parts and format options. It shares source with blaze-text and needs no output driver. Compiler selection and borrowed values have separate [native tests](../../../compiler/src/rust/tests/ownership.zig).
+
 ## Drivers and waits
 
 - [blaze-core](../../../crates/blaze-core/src/lib.rs) advances each durability `Effect` on its `Completion`. Keep pending publication and cleanup across errors.

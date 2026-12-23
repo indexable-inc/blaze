@@ -58,7 +58,7 @@ pub fn forCode(ts: Types, t: Term) Error!Term {
     if (ts.kept(op, t, .no_args)) |known| return known;
     const walk: Numbered = .{ .ts = ts };
     const result = try walk.visit(switch (ts.tag(t)) {
-        .is_trait, .is_projection, .outlives_ty, .outlives_region, .const_has_type, .const_holds => try mapChildren(ts, t, Erased{ .ts = ts }),
+        .is_trait, .is_projection, .outlives_ty, .outlives_region, .const_has_type, .each_field, .const_holds => try mapChildren(ts, t, Erased{ .ts = ts }),
         else => try erase(ts, t),
     });
     try ts.keep(op, t, .no_args, result);

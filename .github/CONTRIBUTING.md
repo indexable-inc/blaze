@@ -1,34 +1,17 @@
 # Contributing
 
-The long version, with the rules for code and how to change the vendored rust-analyzer, is
-[docs/contributing.md](../docs/contributing.md). The short version:
-
-## Build
+The long version is [docs/contributing.md](../docs/contributing.md). The short one:
 
 ```
 git clone https://github.com/indexable-inc/blaze
-cd blaze
-curl -fsSL https://blaze-releases.ix.dev/install.sh | sh          # stage 0: the latest release
-blaze build --release -p blaze-cli                            # blaze builds blaze; it fetches the pinned LLVM itself
+cd blaze/compiler
+zig build           # the compiler, in Zig 0.17.1
+zig build quick     # what a pull request must pass
+zig build test      # all tests; main runs them on macOS, Linux and Windows
 ```
-
-blaze is never built with cargo or rustc (AGENTS.md, rule blaze-builds-blaze).
-
-## Test
-
-```
-blaze test -p blaze-engine -p parser -p syntax
-```
-
-CI runs the native compiler's test suite on macOS, Linux and Windows for every pull request. The same command locally: `cd compiler && zig build test --summary all && zig fmt --check .`
-
-The real gate is real crates' own test suites passing under blaze, and tests that state their
-expected result: see [docs/harness.md](../docs/harness.md). Run what fits your change and say in the pull request
-what you ran and on which platform.
-
-## Changes
 
 - Add a reduced case that fails before your change and passes after.
+- Say in the pull request what you ran and on which platform.
 - Credit anyone whose idea, diagnosis or patch the change carries with a `Co-authored-by:`
   trailer: [docs/contributing.md](../docs/contributing.md#credit).
 - Contributions are accepted under MIT OR Apache-2.0, the project's licence.

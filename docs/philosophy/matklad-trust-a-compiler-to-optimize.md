@@ -2,12 +2,14 @@
 status: record
 summary: "Optimizers are dependable inside one function on local values, and you must arrange the rest."
 date: 2026-12-23
+---
+<!--
 url: https://matklad.github.io/2023/04/09/can-you-trust-a-compiler-to-optimize-your-code.html
 author: Alex Kladov (matklad)
 year: 2023
 principles: [3, 5]
 stance: partly
----
+-->
 # Can You Trust a Compiler to Optimize Your Code?
 
 A compiler sees one function at a time and reasons well about locals and poorly about memory.

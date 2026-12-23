@@ -78,6 +78,34 @@ The value of cell 7 is `r7`. The answer shows the start of it, with type and siz
 with `r7.skip(20)` and does not run the work again. A result that was not bound may be dropped when memory is short, oldest first,
 and to use it then says so.
 
+## It helps, and says so
+
+A cell that is one obvious edit away from right runs with that edit, and the answer says what was done:
+
+```text
+> let m = HashMap::from([(1, "a")]); channel::<String>("builds").send("ok")
+did: use std::collections::HashMap; added `?` after channel::<String>("builds")
+```
+
+Each kind of help is a behavior with three settings: `auto` does it and says so, `ask` shows the edit and waits for `yes`, `off` gives
+the plain error.
+
+| Behavior | Default | What it does |
+|---|---|---|
+| `imports` | auto | uses the one item that has the name |
+| `question` | auto | adds `?` where a `Result` or `Option` is used as its value |
+| `wrap` | auto | puts `Ok(..)` or `Some(..)` around the last value |
+| `borrow` | auto | adds or drops `mut` or `move` where only one form fits and it copies nothing |
+| `clone` | auto | copies a value that was moved or borrowed, and says how large the copy is. Not where the cell then changes the copy: that change would be lost, so it asks |
+| `fix` | ask | any other fix that the compiler has tried, such as a choice between two items |
+| `say` | on | the `did:` line. `off` hides it, and the session still keeps it |
+
+`behavior` shows all, `behavior.question = ask` changes one for the session, `--behavior question=ask` starts with it. A project may
+set its own in `project.bl`. An `unwrap()` is never needed: `question` ends the cell with the error itself, which says more.
+
+In a file `clone` stands at `ask`, since a copy there costs memory on every run and may hide who should own the value. A cell runs once.
+The text that a session keeps has the edits in it. When a cell is saved to a file, the copies in it are listed as errors to settle.
+
 ## When the process is gone
 
 A session keeps the text of its cells. After a restart of the machine, items are back at once. Cells whose row has no `io` run again

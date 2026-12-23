@@ -2,12 +2,14 @@
 status: record
 summary: "A standard library needs shared types, but files and sockets could be left to other libraries."
 date: 2026-12-23
+---
+<!--
 url: https://matklad.github.io/2024/08/12/std-io.html
 author: Alex Kladov (matklad)
 year: 2024
 principles: [4]
 stance: disagree
----
+-->
 # STD Doesn't Have to Abstract OS IO
 
 What matters is whether a program needs exactly one of something. Types that appear in many

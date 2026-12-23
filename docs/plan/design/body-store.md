@@ -2,14 +2,18 @@
 status: plan
 summary: One machine-wide store for verdicts of bodies, squeezed graphs and lowered instances. Says what a key must hold for each, which existing key it comes from, and what has to be tested before anything is stored.
 date: 2026-12-22
+phase: partial
+built: [compiler/src/project/verdicts.zig, compiler/src/project/bodies.zig, compiler/src/rust/types/portable.zig]
 ---
 # Body store
 
+## Today
+
 Three records share one key rule:
 
-- the verdict of a body: checked, nothing wrong. Built: `project/verdicts.zig`
-- its checked body and graph, squeezed. Built for the crates below a program: `project/bodies.zig` has the files,
-  `rust/types/portable.zig` the format
+- the verdict of a body: checked, nothing wrong. Built: `compiler/src/project/verdicts.zig`
+- its checked body and graph, squeezed. Built for the crates below a program: `compiler/src/project/bodies.zig` has the files,
+  `compiler/src/rust/types/portable.zig` the format
 - a lowered instance (`mono/record.zig`). Not built
 
 ## Key
@@ -18,7 +22,7 @@ There are two keys today and the store adds none.
 
 | whose | key | home |
 |---|---|---|
-| a crate below the program | the crate's key and the item's index in the crate | `verdicts.keys` in `project/verdicts.zig` |
+| a crate below the program | the crate's key and the item's index in the crate | `verdicts.keys` in `compiler/src/project/verdicts.zig` |
 | the program's own crate | what the answer read | head of `rust/reuse.zig` |
 
 The crate's key covers its tokens after macros, features, cfgs, environment, build script, the library, the
@@ -110,7 +114,7 @@ rows, and the data. The optimiser that sees more than one function runs later, s
 
 ## Tests
 
-`rust/tests/portable.zig` and `project/bodies.zig`: one crate has the same bytes below two programs that number it
+`rust/tests/portable.zig` and `compiler/src/project/bodies.zig`: one crate has the same bytes below two programs that number it
 differently, and below one with a type that must be used up. A flipped byte or a short file costs only the check. Two
 writers and a killed one, in each order of their steps, leave a whole file. After a power loss a file can have its name
 and none, some or zeros of its bytes: it is refused as `TornRecord` and written again. A mapped file can be replaced and

@@ -112,7 +112,7 @@ pub fn leave(c: anytype) void {
 fn prove(c: anytype, t: *Trace, pred: T) !solver.Status {
     var goal = try c.table.resolve(pred);
     var k = c.ts.get(goal);
-    if (k != .is_trait and k != .is_projection and k != .const_holds) return .yes;
+    if (k != .is_trait and k != .is_projection and k != .each_field and k != .const_holds) return .yes;
     if (k == .is_trait and k.is_trait.constness == .maybe) {
         k.is_trait.constness = .not;
         goal = try c.ts.make(k);

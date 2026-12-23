@@ -114,3 +114,19 @@ test "rust.code blaze_code_of names explicit and implicit dereference and indexi
         \\}
     , 37);
 }
+
+test "rust.code source tokens and decoded text belong to the closure type" {
+    try programs.expectProgram(header,
+        \\#[rustc_intrinsic] const fn blaze_source_of<F>() -> &'static str;
+        \\#[rustc_intrinsic] const fn blaze_text_template<F>() -> &'static str;
+        \\fn source<F>(_: &F) -> &'static str { blaze_source_of::<F>() }
+        \\fn template<F>(_: &F) -> &'static str { blaze_text_template::<F>() }
+        \\fn f() -> i32 {
+        \\    let x = 2;
+        \\    if !same(source(&|| x + 1 == 3), "x + 1 == 3") { return 1; }
+        \\    if !same(template(&|| "a\n{:>4}"), "a\n{:>4}") { return 2; }
+        \\    if !same(template(&|| "{}"), "{}") { return 3; }
+        \\    37
+        \\}
+    , 37);
+}

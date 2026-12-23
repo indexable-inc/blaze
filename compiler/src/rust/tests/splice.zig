@@ -88,7 +88,7 @@ test "rust.code splice a derivative names cos by its function item type" {
     , 37);
 }
 
-test "rust.code splice charges panic, the closure and even unused words to the caller" {
+test "rust.code splice charges panic to its function, and the closure and even unused words to whoever gave them" {
     const effect = @import("../effect.zig");
     const source = header ++
         \\unsafe extern "C" {
@@ -101,7 +101,7 @@ test "rust.code splice charges panic, the closure and even unused words to the c
         \\    type Words = (W,);
         \\    const TEXT: &'static str = "(code 2 0 (int 1 i32))";
         \\}
-        \\fn use_plan<F,W>(f: &F, _: W) -> i32 / {panic, io, block} { blaze_code_run::<F,Plan<W>,_,i32>(f, ()) }
+        \\fn use_plan<F,W>(f: &F, _: W) -> i32 / {panic} { blaze_code_run::<F,Plan<W>,_,i32>(f, ()) }
         \\#[unsafe(no_mangle)] pub extern "C" fn main() -> i32 / {panic, io, block} {
         \\    use_plan(&|| unsafe(ffi) { read() }, word)
         \\}

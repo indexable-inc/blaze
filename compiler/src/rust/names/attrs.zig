@@ -269,6 +269,7 @@ pub fn readIn(c: *Crate, place: Place, list: tree.List, scope: ?ids.Def, verdict
                 if (path.global == .no and path.segments.len == 1 and helpers.contains(c.symbol(at, t.token(t.list(path.segments)[0])))) continue;
             }
         }
+        if (c.macros.refused_attrs.contains(at)) continue;
         if (scope) |module| switch (try @import("builtin.zig").attribute(c, module, place, at, resolved[i])) {
             .keep => continue,
             .remove => return null,
@@ -369,7 +370,7 @@ fn inspect(c: *Crate, t: *tree.Tree, v: tt.View, place: Place, at: Place, out: *
             if (path.global != .no or segments.len != 2 or attr.inner != .outer or attr.is_unsafe != .no or start != end)
                 return c.fault(at, .invalid_attribute, "expected #[blaze::literal]");
             if (place.node == .none or t.tag(place.node) != .item_fn)
-                return c.fault(at, .invalid_attribute, "#[blaze::literal] requires an inherent const fn");
+                return c.fault(at, .invalid_attribute, "#[blaze::literal] requires an inherent fn");
             if (out.literal) return c.fault(at, .duplicate, "#[blaze::literal]");
             out.literal = true;
             return c.record(.{ .buffer = at.buffer, .node = attr.path }, .{ .res = .tool });
@@ -471,6 +472,9 @@ fn inspect(c: *Crate, t: *tree.Tree, v: tt.View, place: Place, at: Place, out: *
         var i = start + 1;
         while (i < end - 1) : (i += 1) if (tt.ident(tags[i])) try c.builtins.attributes.tools.put(c.a, v.word(i), {});
         return;
+    }
+    if (word == known("macro_use") or word == known("macro_export") or word == known("macro_escape")) {
+        _ = try c.macroRefused(at, v, @backingInt(t.token(segments[0])), null, false);
     }
     // The old spelling of macro_use on a module; it never took arguments.
     if (word == known("macro_escape")) {
@@ -805,7 +809,7 @@ test "rust.builtin registered tools, macro_escape and unregistered paths" {
     for ([_]struct { Str, []const Str }{
         .{ "#[blaze::literal(x)] const fn f(){}", &.{"expected #[blaze::literal]"} },
         .{ "#[blaze::literal] #[blaze::literal] const fn f(){}", &.{"#[blaze::literal]"} },
-        .{ "#[blaze::literal] struct S;", &.{"#[blaze::literal] requires an inherent const fn"} },
+        .{ "#[blaze::literal] struct S;", &.{"#[blaze::literal] requires an inherent fn"} },
         .{ "#![register_tool(prove, check)] #[prove::spec(x > 1)] fn f(){} #[check::off] struct S;", &.{} },
         .{ "#![register_tool(prove)] #[check::off] fn f(){}", &.{"off"} },
         .{ "#[macro_escape] mod m { macro_rules! make { () => { fn made(){} } } } make!();", &.{} },

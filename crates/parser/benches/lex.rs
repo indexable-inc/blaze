@@ -1,4 +1,4 @@
-//! `LexedStr::new` and `LexedStr::new_hashed` on every UTF-8 `.rs` file of `library/`, against the
+//! `LexedStr::new` and `LexedStr::new_hashed` on every UTF-8 `.rs` file of `crates/`, against the
 //! speed-of-light bounds of the kernel this build has
 //! (`docs/plan/design/bottom.md` section 13).
 //!
@@ -112,9 +112,9 @@ fn rust_files(dir: &Path, out: &mut Vec<PathBuf>) -> Result<(), String> {
 }
 
 fn main() -> Result<(), String> {
-    let library = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../library");
+    let corpus = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../crates");
     let mut paths = Vec::new();
-    rust_files(&library, &mut paths)?;
+    rust_files(&corpus, &mut paths)?;
     let mut texts = Vec::with_capacity(paths.len());
     for path in paths {
         let data = std::fs::read(&path).map_err(|e| format!("reading {}: {e}", path.display()))?;
@@ -125,7 +125,7 @@ fn main() -> Result<(), String> {
         }
     }
     if texts.len() <= 1000 {
-        return Err(format!("only {} Rust files under {}", texts.len(), library.display()));
+        return Err(format!("only {} Rust files under {}", texts.len(), corpus.display()));
     }
     let bytes: usize = texts.iter().map(String::len).sum();
 
@@ -150,7 +150,7 @@ fn main() -> Result<(), String> {
     };
     let tokens: usize = texts.iter().map(|text| LexedStr::new(Edition::CURRENT, text).len()).sum();
     if bytes == 0 || tokens == 0 {
-        return Err(format!("empty lexer corpus under {}", library.display()));
+        return Err(format!("empty lexer corpus under {}", corpus.display()));
     }
     let plain = median(|edition, text| LexedStr::new(edition, text).len());
     let hashed = median(|edition, text| LexedStr::new_hashed(edition, text).name_hashes().len());

@@ -2,12 +2,14 @@
 status: record
 summary: "Queries are a fallback; design the language so files and bodies can be compiled apart."
 date: 2026-12-23
+---
+<!--
 url: https://matklad.github.io/2026/02/25/against-query-based-compilers.html
 author: Alex Kladov (matklad)
 year: 2026
 principles: [2, 5]
 stance: partly
----
+-->
 # Against Query Based Compilers
 
 A query engine can never do less work than the size of the change in its output, and it pays to

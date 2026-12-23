@@ -57,7 +57,8 @@ Three cases, by what the fix means:
    The compiler does it and says so. To ask would cost a turn and teach nothing.
 2. **Several answers, or one that changes what the program does.** It asks, as above. One short call accepts.
 3. **A fix that only makes the error go away.** It is never offered as a fix: `clone()`, `unwrap()`, `wrapping_add`, `unsafe`, an
-   `allow`, a weaker test. The message may name such a form and say what it gives up.
+   `allow`, a weaker test. The message may name such a form and say what it gives up. A cell of the REPL is different: it runs once,
+   so [it may copy a value](live-session.md) and says so.
 
 ## What stays silent and what is written down
 

@@ -1,17 +1,14 @@
 ---
 status: plan
-summary: What replaces each third-party package a workspace crate still names directly, and the hard ones with their options; the counts and the order are the gate's ratchets (scripts/src/bin/thirdparty.rs) and end-state.md's D180.
+summary: Proposed replacements for direct third-party dependencies and the order of work under D180.
 date: 2026-11-26
 ---
 # Third-party dependencies, to zero
 
 Andrew, 2026-11-15: "we should have 0 third party". `docs/plan/design/bottom.md` ("Also decided
 on 2026-11-15") makes it a rule: every crate the `blaze` binary links depends only on crates of
-this workspace, a gate ratchet holds the count per crate and lets it only fall, and a new crate
-starts at zero. The ratchet is `scripts/src/bin/thirdparty.rs`, with its list
-`tools/ratchets/third-party.txt` (per crate), and runs in the `scripts` CI job. The counts and the
-order of work are those lists and [end-state.md](design/end-state.md) (D180). This page says what
-replaces each package.
+this workspace. A new crate starts with zero third-party dependencies. See
+[end-state.md](design/end-state.md) (D180) for the order of work.
 
 - A workspace crate is a package whose manifest is in the repository and not under `vendor/`.
 - Everything under `vendor/` counts as third-party. Each fork there is upstream's code with our

@@ -1,4 +1,0 @@
-[package]
-name = "ladder-s8-ffi-03-snprintf"
-version = "0.1.0"
-edition = "2024"
