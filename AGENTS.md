@@ -20,6 +20,7 @@ Before you search files: `blaze know <path|words>` for checked [facts](compiler/
 - Everything else belongs in a shared layer. Our **packages** hold known algorithms, tuned and verified, under names that a model would guess. The **language** says what, not how, and keeps facts (ownership, bounds) for the optimizer. The **optimizer** turns plain composition into expert code.
 - Design the three as one. The idiomatic form is the form that compiles best. A new feature or call says which fact it hands to the optimizer or which freedom it leaves, and has a test on the emitted code. Never add an uglier spelling because it is faster: teach the optimizer the normal one.
 - When a program is too long or too slow, find the missing call, fact or rewrite and fix that once. Keep the short program as the test.
+- What is true for everything is said once, at the top, and everything below follows it. A copy is an exception and needs a reason.
 - Look for the primitive behind a request. Before you add a feature, name three unrelated things that it replaces.
 - Models read and maintain everything here. Judge a language, API or tool by the model that uses it, not by typing comfort or looks. One way to do each thing, no options for taste.
 
@@ -46,6 +47,17 @@ Before you search files: `blaze know <path|words>` for checked [facts](compiler/
 - Treat the project as a [database](packages/session/code-is-data.md): ask it for items, uses and errors, and change code through it where a call exists.
 - Delegate independent work with its own checkout, files, invariants and check. Review each diff.
 - Land with `dev land "Title" body.md`. The body says what changed, what ran on which system, and what did not run.
+
+## Decide without asking
+
+The user should have to say a thing once. An instruction that differs from the way you were going shows that a rule was missing here.
+
+- **Find the rule behind it.** Ask why they said it, and what else the same reason decides. "Never `../`" is about one path. "Everything has one name that works from everywhere" also decides links, imports and configuration. Take the most general form that you would still defend in a case that they did not mention.
+- **Write it where the next agent will meet it**, in the same change: this file if it holds everywhere, else the `AGENTS.md` of the folder. A type or a lint is better than a sentence. Sharpen or replace a rule that is there, and do not add a second one or a list of cases.
+- **Apply it everywhere now**, not only at the place that they named.
+- **Then decide such things yourself.** Choose what is best in the long term, do it, and say what you chose.
+- **Speak up when the instruction is not the best way to its goal**: it fixes a detail that should stay open, treats a symptom, or costs more than it gives. Say so in a sentence, with what you would do instead. Go on with the part that both ways share.
+- **Ask first only for what cannot be taken back or is not yours to decide**: deleting work that nobody has looked at, money, licences, access, anything that leaves this repository for the outside.
 
 ## Check
 

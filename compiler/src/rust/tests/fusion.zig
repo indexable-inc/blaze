@@ -42,7 +42,7 @@ test "rust.mono adjacent byte maps fuse" {
     for (view.functions.items) |*f| {
         try @import("../../ir/opt/validate.zig").validateFunc(a, f, &view);
         for (f.insts.items(.op), f.insts.items(.aux)) |op, aux| {
-            if (op == .syscall and ssa.VectorOp.decode(aux) == .vstore128) maps += 1;
+            if (op == .vector and ssa.VectorOp.decode(aux) == .vstore128) maps += 1;
         }
     }
     try std.testing.expectEqual(2, maps);
@@ -75,7 +75,7 @@ test "rust.mono exclusive array output vectorizes a separate input" {
     for (view.functions.items) |*f| {
         try @import("../../ir/opt/validate.zig").validateFunc(a, f, &view);
         for (f.insts.items(.op), f.insts.items(.aux)) |op, aux| {
-            if (op == .syscall and ssa.VectorOp.decode(aux) == .vstore128) {
+            if (op == .vector and ssa.VectorOp.decode(aux) == .vstore128) {
                 try std.testing.expectEqual(2, f.param_noalias_mask);
                 stores += 1;
             }
@@ -87,7 +87,7 @@ test "rust.mono exclusive array output vectorizes a separate input" {
     const unknown = try @import("../../codegen/native.zig").prepare(a, a, &product.module);
     for (unknown.functions.items) |*f| {
         for (f.insts.items(.op), f.insts.items(.aux)) |op, aux| {
-            try std.testing.expect(op != .syscall or ssa.VectorOp.decode(aux) != .vstore128);
+            try std.testing.expect(op != .vector or ssa.VectorOp.decode(aux) != .vstore128);
         }
     }
     var code = try @import("../code/native_test.zig").publish(a, &view);

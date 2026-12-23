@@ -897,7 +897,7 @@ pub fn executeLoop(f: *const F, n: usize, dst: usize, mem: *[64]u64) !u64 {
             const x = f.insts.get(id);
             vals[id] = switch (x.op) {
                 .stack_alloc => id,
-                .syscall => blk: {
+                .vector => blk: {
                     const op = ssa.VectorOp.decode(x.aux) orelse return error.BadTestOp;
                     const a = f.callArgsOf(id);
                     const d = a[a.len - 1];
@@ -1061,7 +1061,7 @@ test "autovec vectorizes an inner map inside a large function and preserves the 
     try @import("validate.zig").validateFunc(a, &vector, null);
     var stores: usize = 0;
     for (vector.insts.items(.op), vector.insts.items(.aux)) |op, aux| {
-        if (op == .syscall and ssa.VectorOp.decode(aux) == .vstore128) stores += 1;
+        if (op == .vector and ssa.VectorOp.decode(aux) == .vstore128) stores += 1;
     }
     try std.testing.expectEqual(1, stores);
     for (0..25) |n| {

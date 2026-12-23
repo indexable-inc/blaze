@@ -182,7 +182,7 @@ pub fn simplifyCfgWithScratch(a: A, f: *Function, scratch: A) !bool {
                 block.* = ids[block.*];
             };
             switch (inst.op) {
-                .call, .call_indirect, .syscall => {
+                .call, .call_indirect, .syscall, .vector => {
                     const args = f.call_args.items[inst.lhs..][0..inst.rhs];
                     inst.lhs = @intCast(out.call_args.items.len);
                     try out.call_args.appendSlice(a, args);

@@ -5,6 +5,35 @@ const Module = ssa.Module;
 const Op = ssa.Op;
 const NONE = ssa.NONE;
 
+test "typed vector GVN shares lane arithmetic and retains ordered memory operations" {
+    const a = std.testing.allocator;
+    var module: Module = .{};
+    defer module.deinit(a);
+    var b = try ssa.SsaBuilder.init(a, "packets", &.{ .ptr, .ptr }, .u64);
+    defer b.deinit();
+    b.switchToBlock(try b.createBlock());
+    const p = try b.param(0);
+    const q = try b.param(1);
+    const x = try b.load128(.u8x16, p);
+    const y = try b.load128(.u8x16, q);
+    try std.testing.expectError(error.InvalidNeonOperands, b.binary128(.vadd_u32x4, x, y));
+    inline for (.{ ssa.VectorOp.vadd_u8x16, ssa.VectorOp.vadd_u8x16, ssa.VectorOp.vxor128 }, .{ p, q, p }) |op, dest| {
+        _ = try b.vector(.vstore128, try b.binary128(op, x, y), dest, NONE);
+    }
+    try b.ret(try b.load64(p, 0));
+    _ = try module.addFunction(a, try b.finish());
+    try opt.validateModule(a, &module);
+    _ = try opt.optimizeModule(a, &module);
+    try opt.validateModule(a, &module);
+    const f = &module.functions.items[0];
+    const ops = f.insts.items(.op);
+    try std.testing.expectEqual(2, std.mem.countScalar(Op, ops, .v128));
+    try std.testing.expectEqual(5, std.mem.countScalar(Op, ops, .vector));
+    const i = std.mem.findScalar(Op, ops, .v128).?;
+    f.insts.items(.ty)[i] = .u32x4;
+    try std.testing.expectError(error.TypeMismatch, opt.validateModule(a, &module));
+}
+
 test "parallel optimization eliminates forwarded slots but respects overlap and truncation" {
     const a = std.testing.allocator;
     var module: Module = .{};
@@ -429,7 +458,7 @@ test "byte search and sum reject loop-carried stores" {
                 if (search) {
                     try std.testing.expect(std.mem.findScalar(Op, ops, .memchr) != null);
                 } else {
-                    const site = std.mem.findScalar(Op, ops, .syscall) orelse return error.MissingReduction;
+                    const site = std.mem.findScalar(Op, ops, .vector) orelse return error.MissingReduction;
                     try std.testing.expect(ssa.Neon.decode(f.insts.items(.aux)[site]) == .sum);
                 }
             }

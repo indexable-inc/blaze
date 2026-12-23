@@ -299,11 +299,12 @@ fn compileFunction(a: Allocator, f: *const ssa.Function, mode: CodegenMode, resu
     }
     var scratch = std.heap.ArenaAllocator.init(a);
     defer scratch.deinit();
+    var homes = try @import("regalloc.zig").vectorHomes(scratch.allocator(), f);
     var c = Lower{
         .a = a,
         .tmp = scratch.allocator(),
         .b = &result.bytes,
-        .f = f,
+        .f = if (homes) |*h| h else f,
         .mode = mode,
         .strict = mode.isSfi(),
         .refs = &result.refs,
@@ -420,7 +421,7 @@ const Lower = struct {
                 const aux = c.f.insts.items(.aux)[i];
                 if (aux != ssa.SMULH and ssa.Neon.decode(aux) == null) c.has_syscall = true;
             },
-            .global_addr, .extern_addr, .thread_addr => if (c.strict) return error.UnconfinedMemForbiddenInSfi,
+            .global_addr, .extern_addr, .thread_addr, .vector => if (c.strict) return error.UnconfinedMemForbiddenInSfi,
             else => {},
         };
         return if (c.target() == .win64) c.allocate(Win) else c.allocate(Config);
@@ -700,13 +701,14 @@ const Lower = struct {
                         try b.appendNTimes(a, 0x90, image.thread_site); // NOP
                         try c.refs.append(a, .{ .global = .{ .word_idx = at, .target = .{ .thread = x.lhs }, .rd = 0 } });
                     },
-                    .call, .call_indirect, .syscall => {
+                    .v128 => return error.UnsupportedOp,
+                    .call, .call_indirect, .syscall, .vector => {
                         const all = c.f.callArgsOf(i);
                         const pair = x.ty.isPair();
                         if (pair and (x.op == .syscall or x.ty.parts() != 2 or all.len == 0 or !c.f.pairSlot(all[0], x.ty))) return error.UnsupportedOp;
                         const args = all[@intFromBool(pair)..];
-                        if (x.op == .syscall) {
-                            if (x.aux == ssa.SMULH) {
+                        if (x.op == .syscall or x.op == .vector) {
+                            if (x.op == .syscall and x.aux == ssa.SMULH) {
                                 if (args.len != 2) return error.UnsupportedOp;
                                 try c.read(args[0], .rax);
                                 try c.read(args[1], .r10);
@@ -719,6 +721,7 @@ const Lower = struct {
                                 if (x.ty != .void) try c.emitMove(c.loc[i], register(.rax));
                                 continue;
                             }
+                            if (x.op == .vector) return error.UnsupportedOp;
                         }
                         if (x.op == .call_indirect) try c.read(x.aux, .r11);
                         const called = c.callRow(i);
