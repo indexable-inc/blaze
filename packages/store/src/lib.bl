@@ -391,7 +391,7 @@ impl Store<'_> {
     /// One frame per distinct reachable object. The receiver may drop
     /// frames already verified locally. Finish by pinning the supplied head.
     pub fn send(self, head: Digest, move sink: impl FnMut(Digest, &[u8]) -> Result<(), Error>) -> Result<(), Error> {
-        self.trace(Some(head), sink)?;
+        self.trace(Some(head), move sink)?;
         Ok(())
     }
 
