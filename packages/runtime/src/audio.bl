@@ -156,7 +156,7 @@ pub struct AudioOut {
 impl AudioOut {
     /// Only the device `device`, if this plays on it already.
     pub fn only(&self, device: &DeviceName) -> AudioOut {
-        AudioOut { io: self.io.clone(), allowed: self.allowed.one(device, self.io.plant()) }
+        AudioOut { io: self.io.clone(), allowed: self.allowed.one(device, self.io.control()) }
     }
 
     /// A stream of `pcm` played on `device` for `periods` periods: each period the device
@@ -218,7 +218,7 @@ pub struct AudioIn {
 impl AudioIn {
     /// Only the device `device`, if this records from it already.
     pub fn only(&self, device: &DeviceName) -> AudioIn {
-        AudioIn { io: self.io.clone(), allowed: self.allowed.one(device, self.io.plant()) }
+        AudioIn { io: self.io.clone(), allowed: self.allowed.one(device, self.io.control()) }
     }
 
     /// A stream of `pcm` recorded from `device` for `periods` periods: each period the device

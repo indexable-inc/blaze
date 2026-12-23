@@ -17,7 +17,7 @@ use blaze_int::Int;
 use blaze_url::Url;
 use blaze_stop::Stopped;
 use crate::{
-    Cx, Plant,
+    Cx, requests::Plant,
     mem::Bytes,
     net::{Addr, Conn, HostPort, Listener},
     requests::{Exchange, Finished, Http, HttpError, HttpKind, Method, Request, Response, Wire},
