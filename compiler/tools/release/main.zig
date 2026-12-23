@@ -255,6 +255,8 @@ fn installedNative(a: A, io: Io, program: S, dir: S) !u8 {
         \\fn main() {
         \\    let out = std::env::var("OUT_DIR").unwrap();
         \\    let mut cc = Command::new("cc");
+        \\    // cc-rs restores a snapshot, forcing the PATH-searching fork path on Linux.
+        \\    cc.env_clear().envs(std::env::vars_os());
         \\    if cfg!(target_arch = "x86_64") { cc.args(["-m64", "-march=x86-64"]); }
         \\    assert!(cc.args(["-c", "src/answer.c", "-o"]).arg(format!("{out}/answer.o")).status().unwrap().success());
         \\    assert!(Command::new("c++").args(["-MD", "-MF"]).arg(format!("{out}/value.d"))
