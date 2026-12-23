@@ -21,7 +21,22 @@ pub const Rows = struct {
     best: S = "",
     high: usize = 0,
 
-    sources: std.StringHashMapUnmanaged(S) = .empty,
+    sources: std.StringArrayHashMapUnmanaged(S) = .empty,
+    tried: usize = 0,
+    by_file: std.StringHashMapUnmanaged(usize) = .empty,
+
+    pub fn reserveTrial(self: *Rows, file: S) !bool {
+        if (self.tried >= 32) return false;
+        const slot = try self.by_file.getOrPut(self.a, file);
+        if (!slot.found_existing) {
+            slot.key_ptr.* = try self.a.dupe(u8, file);
+            slot.value_ptr.* = 0;
+        }
+        if (slot.value_ptr.* >= 8) return false;
+        slot.value_ptr.* += 1;
+        self.tried += 1;
+        return true;
+    }
 
     fn keep(self: *Rows, fixes: []const check.Fix) ![]const check.Fix {
         if (fixes.len == 0) return &.{};
@@ -88,4 +103,17 @@ test "project hint counts diagnostics across codes and stays silent for JSON and
     try t.expectEqual(0, out.written().len);
     try rows.hint(&out.writer, false, false);
     try t.expectEqualStrings("hint: blaze eval 'project.check().where(.code == \"E0308\")' filters these; blaze repl keeps the session\n", out.written());
+}
+
+test "project fix trials share the run limit across files" {
+    const t = std.testing;
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    var rows: Rows = .{ .a = arena.allocator() };
+    for ([_]S{ "a", "b", "c", "d" }) |file| {
+        for (0..8) |_| try t.expect(try rows.reserveTrial(file));
+        try t.expect(!try rows.reserveTrial(file));
+    }
+    try t.expect(!try rows.reserveTrial("e"));
+    try t.expectEqual(32, rows.tried);
 }
