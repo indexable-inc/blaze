@@ -1,6 +1,6 @@
 ---
 status: plan
-summary: "LIR, blaze's own low-level IR (Andrew's decisions, 2026-11-09), built in crates/blaze-lir and read by blaze-emit (the baseline/Optimizer tiers), blaze-llvm, and blaze-export's native host emitters. Keeps the decisions it rests on: defined by default, facts as promises, meanings and hints; exactly rustc's facts, no TBAA; the unwinding model; const eval not on LIR; a new IR, not lowered MIR. Still to build: LLVM's own allocations through blaze's allocator with a context per compile, the copy-and-patch stencil tier, kept LIR records; ranked risks."
+summary: "LIR, blaze's own low-level IR (Andrew's decisions, 2026-11-09), built in packages/lir and read by blaze-emit (the baseline/Optimizer tiers), blaze-llvm, and blaze-export's native host emitters. Keeps the decisions it rests on: defined by default, facts as promises, meanings and hints; exactly rustc's facts, no TBAA; the unwinding model; const eval not on LIR; a new IR, not lowered MIR. Still to build: LLVM's own allocations through blaze's allocator with a context per compile, the copy-and-patch stencil tier, kept LIR records; ranked risks."
 date: 2026-11-09
 ---
 # LIR: blaze's low-level IR
@@ -14,7 +14,7 @@ Andrew's decisions (2026-11-09):
 
 ## What exists
 
-`crates/blaze-lir` (`no_std`, `#![blaze::sans_io]`) is the IR: one monomorphized function after
+`packages/lir` (`no_std`, `#![blaze::sans_io]`) is the IR: one monomorphized function after
 layout, the calling convention, drop elaboration and the UB checks, before instruction
 selection, as columns (Zig's tag plus one word), SSA with block parameters, machine-typed with a
 real `ptr`. The crate's module comment is the home of its encoding, types and operations; beside

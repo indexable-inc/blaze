@@ -77,18 +77,33 @@ The second command prints `42`. `blaze repl --session dev` opens the same sessio
 expression from stdin.
 
 Sessions live under `~/.blaze/repl`. Names have 1–64 ASCII letters, digits, underscores or hyphens, are case
-sensitive and are shared across directories. Close one writer before opening another.
+sensitive. Close one writer before opening another.
 
-Put one function, struct, enum, trait, impl, type alias, constant,
-`use` or simple binding in its own cell. Each cell builds on the declarations before it, in an ordinary `blaze-2027`
-package. A rejected declaration leaves the session
-unchanged. Expressions run once. Mutations do not carry over.
+On Apple silicon macOS the REPL, named eval and MCP use a live host when the sandbox permits it.
+This integration awaits runtime testing. Keep the same compiler, directory, grants and granted environment
+when reopening a name. A named host exits after 30 idle minutes. Its values and items are then gone.
+Behavior settings remain on disk.
 
-Blaze rebuilds `let name = value` from source. It accepts literals, tuples and
-simple literal arithmetic. It refuses calls and other initializers it cannot
-safely replay with `CannotReplayLet`, before executing them. To run an effect
-once, enter an expression or follow the binding with another statement in
-the same cell. Bindings in a mixed cell stay local to that run.
+Each successful code cell runs once. Bindings, mutations and items carry over. A later definition replaces
+the item of the same name. For example, enter these lines as separate cells in a fresh REPL.
+
+```rust
+let mut v = vec![10]
+v.push(20); v.len()
+undo()
+v.len()
+```
+
+The last expression gives `1`. A stored expression result has the name `rN`, counting successful code cells
+from one. Undo frees that number. A borrowed temporary can only be printed, and a display that consumes
+a query leaves `()`. Bind a query before displaying it to keep it.
+
+A panic or a stopped cell leaves the previous values intact. `undo()` restores one of the last eight
+states per call. Neither reverses effects outside the process, such as a file write.
+
+If the first answer announces replay, only items and simple literal bindings persist.
+This also applies to old sessions with replay declarations. Calls in a standalone binding
+can then fail with `CannotReplayLet`. Group the binding and its uses in a block to run them once.
 
 ## Search and change files
 
@@ -152,13 +167,13 @@ An ordinary cell can read the current directory. It cannot write, use the networ
 `blaze eval`, `blaze repl` and `blaze mcp` give more with `--grant net`, `--grant fs=ro:PATH`,
 `--grant fs=rw:PATH` or `--grant env=NAME`. Confined execution requires macOS or Linux with Landlock.
 
-The only variable that a cell always has is `TMPDIR`, a private folder that goes when the cell ends. On Windows
+The only variable that a cell always has is `TMPDIR`, a private folder that goes when the host or standalone cell exits. On Windows
 these are `TMP` and `TEMP`, and `SystemRoot`, which the system needs to load its libraries. Blaze names the grant
 for each other variable that a cell asks for. The tests that `project.test` runs are not cells: they have the
 environment, as with `blaze test`.
 
 For a `project.` cell the host checks the query, runs the requested command in the current directory
-and sends up to 1 MiB of rows to the confined cell on stdin. The cell cannot
+and gives the confined cell up to 1 MiB of rows in a private file for live cells or on stdin for replay. The cell cannot
 request another command over that stream.
 REPL input is limited to 1 MiB per cell and captured output to 64 MiB.
 
@@ -197,7 +212,7 @@ many rows and bytes it left out. Cells run one after the other.
 A cell is stopped after 60 seconds, with the time to compile it and to run a
 command of `project`. `blaze mcp --limit SECONDS` changes that. The answer says
 so and has what the cell printed until then. Changes to files stay. A client
-that cancels a call also ends its cell. `blaze eval` and `blaze repl` have no limit.
+that cancels a call also ends its cell. Live cells in `blaze repl` and `blaze eval --session NAME` also default to 60 seconds of execution. Use `--limit SECONDS` to change that limit.
 
 Cells have the rights of `blaze eval`. Give all cells of a server more when
 you start it, for example `blaze mcp --grant net --grant fs=rw:/tmp/out`.

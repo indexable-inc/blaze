@@ -47,7 +47,7 @@
     },
     {
       "name": "bstd-bl",
-      "path": "crates/blaze-std/bl",
+      "path": "packages/bstd/bl",
       "tier": "required",
       "lang": "bl",
       "smoke": [

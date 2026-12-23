@@ -4,31 +4,41 @@ const ssa = @import("../ssa/mod.zig");
 const cloneFunction = @import("../verify_packet.zig").cloneFunction;
 
 pub const max_clones = 16;
-const Key = struct { target: u32, mask: u32 = 0, values: [ssa.MAX_PARAMS]u64 = @splat(0) };
+const Key = struct {
+    target: u32,
+    mask: u32,
+    values: [ssa.MAX_PARAMS]u64,
 
-// Bind only branch discriminants. A comparison must become fully constant.
-fn discriminant(f: *const ssa.Function, caller: *const ssa.Function, args: []const u32, target: u32) ?Key {
-    var key: Key = .{ .target = target };
-    const ops = f.insts.items(.op);
-    for (f.blocks.items) |block| {
-        const term = f.insts.get(block.inst_end - 1);
-        if (term.op != .branch) continue;
-        var p = f.insts.get(term.lhs);
-        switch (p.op) {
-            .param => {},
-            .cmp_eq, .cmp_ne, .cmp_lt, .cmp_le, .cmp_ult, .cmp_ule => {
-                if (ops[p.rhs] == .const_u64) p = f.insts.get(p.lhs) else if (ops[p.lhs] == .const_u64) p = f.insts.get(p.rhs) else continue;
-            },
-            else => continue,
+    fn matches(self: *const Key, caller: *const ssa.Function, args: []const u32) bool {
+        var bits = self.mask;
+        while (bits != 0) : (bits &= bits - 1) {
+            const p = @ctz(bits);
+            if (self.values[p] != caller.constValueAt(args[p])) return false;
         }
-        if (p.op != .param or !p.ty.isInt() or p.aux >= args.len) continue;
-        const arg = caller.insts.get(args[p.aux]);
-        if (arg.op == .const_u64 and arg.ty == p.ty) {
-            key.mask |= @as(u32, 1) << @intCast(p.aux);
-            key.values[p.aux] = arg.constVal();
-        }
+        return true;
     }
-    return if (key.mask == 0) null else key;
+};
+
+// Only bind a complete condition. The depth limit bounds work even on shared DAGs.
+fn bindings(f: *const ssa.Function, caller: *const ssa.Function, args: []const u32, id: ssa.ValueId, depth: u8) ?u32 {
+    const v = f.insts.get(id);
+    if (!v.ty.isInt() or v.ty == .u16) return null;
+    switch (v.op) {
+        .const_u64 => return 0,
+        .param => {
+            if (v.aux >= args.len) return null;
+            const arg = caller.insts.get(args[v.aux]);
+            if (arg.op != .const_u64 or arg.ty != v.ty) return null;
+            return @as(u32, 1) << @intCast(v.aux);
+        },
+        .bit_and, .bit_or, .bit_xor, .cmp_eq, .cmp_ne, .cmp_lt, .cmp_le, .cmp_ult, .cmp_ule => {
+            if (depth == 0) return null;
+            const left = bindings(f, caller, args, v.lhs, depth - 1) orelse return null;
+            const right = bindings(f, caller, args, v.rhs, depth - 1) orelse return null;
+            return left | right;
+        },
+        else => return null,
+    }
 }
 
 pub const Variants = struct {
@@ -40,26 +50,39 @@ pub const Variants = struct {
         const f = &module.functions.items[target];
         if (f.param_count == 0 or f.insts.len > 128 or f.blocks.items.len < 2 or f.blocks.items.len > 16) return;
         const caller = &module.functions.items[id];
-        const key = discriminant(f, caller, caller.physicalArgs(i), target) orelse return;
+        const args = caller.physicalArgs(i);
+        for (args) |arg| {
+            if (caller.insts.items(.op)[arg] == .const_u64) break;
+        } else return;
+        var mask: u32 = 0;
+        for (f.blocks.items) |block| {
+            const term = f.insts.get(block.inst_end - 1);
+            if (term.op == .branch) mask |= bindings(f, caller, args, term.lhs, 2) orelse continue;
+        }
+        if (mask == 0) return;
         const targets = caller.insts.items(.aux);
         var variants: usize = 0;
         for (self.keys[0..self.count], 0..) |*prior, j| {
             if (prior.target != target) continue;
             variants += 1;
-            if (prior.mask == key.mask and std.mem.eql(u64, &prior.values, &key.values)) {
+            if (prior.mask == mask and prior.matches(caller, args)) {
                 targets[i] = @intCast(self.first + j);
                 return;
             }
         }
         if (variants >= 2 or self.count == max_clones) return;
+        const key = &self.keys[self.count];
+        key.target = target;
+        key.mask = mask;
         var clone = try cloneFunction(a, f);
         errdefer clone.deinit(a);
         for (clone.insts.items(.op), clone.insts.items(.aux), 0..) |kind, param, j| {
-            if (kind == .param and key.mask & (@as(u32, 1) << @intCast(param)) != 0)
+            if (kind == .param and mask & (@as(u32, 1) << @intCast(param)) != 0) {
+                key.values[param] = caller.constValueAt(args[param]);
                 clone.insts.set(j, ssa.Inst.makeConst(clone.param_types[param], key.values[param]));
+            }
         }
         targets[i] = try module.addFunction(a, clone);
-        self.keys[self.count] = key;
         self.count += 1;
     }
 };

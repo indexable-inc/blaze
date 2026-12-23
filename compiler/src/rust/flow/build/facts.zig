@@ -30,10 +30,25 @@ pub const Part = enum {
     whole,
     /// The graph of an instance whose generic body has its proof. What its types owe is still checked.
     instance,
+
+    // Substitution can introduce downstream types. Use the same visibility
+    // for their ownership facts and the loans of their teardown calls.
+    pub fn tableFor(part: Part, a: std.mem.Allocator, ts: ty.Types, owner: ids.Def) types.infer.Table {
+        var table = switch (part) {
+            .whole => types.infer.Table.init(a, ts, owner.owner()),
+            .instance => types.infer.Table.codegen(a, ts),
+        };
+        table.erased = true;
+        return table;
+    }
 };
 pub const Facts = struct {
     pub const Linear = linear.Facts;
+    pub const Ending = struct { err: ty.Ty, finish: ty.Ty, abandon: ty.Ty, result: ty.Ty };
     cache: ?*types.solve.Cache = null,
+    endings: IdMap(ty.Ty, Ending) = .empty,
+    end_receiver: ids.Def = ids.Def.none,
+    blaze_end: bool = false,
     destructors: Destructors = .empty,
     /// Subset of .drop whose only observable work is freeing storage.
     frees_only: Destructors = .empty,
@@ -403,6 +418,31 @@ pub const Facts = struct {
         return true;
     }
 
+    // Keep edition-specific destruction out of the shared Drop cache.
+    fn endValue(f: *Facts, solver: anytype, v: ty.Ty) !bool {
+        const q = solver.q;
+        const ts = solver.ts;
+        var impls = q.implsOf(solver.table.home, q.lang(.end).?, .of(ts, v));
+        if (impls.next() == null) return false;
+        const err = try @import("../../types/ending.zig").lookup(solver, v) orelse return false;
+        const finish = q.lang(.end_fn) orelse return error.MissingLangItem;
+        const abandon = q.lang(.abandon) orelse return error.MissingLangItem;
+        const args = try ts.list(&.{.of(.ty, v)});
+        const sig = try types.fold.substErase(ts, (try q.signature(finish)).sig, args);
+        const terms = ts.items(ts.field(sig, .sig, .tys));
+        if (terms.len != 2) return error.GapOperatorSignature;
+        var result = terms[1].term();
+        if ((try solver.normalize(&result)).status != .yes) return error.GapOperatorSignature;
+        try f.endings.put(solver.table.a, v, .{
+            .err = err,
+            .finish = try ts.make(.{ .fn_def = .{ .def = finish, .args = args } }),
+            .abandon = try ts.make(.{ .fn_def = .{ .def = abandon, .args = args } }),
+            .result = result,
+        });
+        try f.destructors.put(solver.table.a, v, {});
+        return true;
+    }
+
     pub fn classify(f: *Facts, solver: anytype, v: ty.Ty, depth: usize) anyerror!?Behavior {
         if (f.behavior.get(v)) |mode| return mode;
         if (depth >= 64) return null;
@@ -490,6 +530,9 @@ pub const Facts = struct {
                     if (normalized != v) break :blk try f.within(solver, v, normalized, depth) orelse return null;
                 }
                 if (flags.has_unevaluated) return null;
+                if (comptime @hasField(std.meta.Child(@TypeOf(solver.q)), "db")) {
+                    if (f.blaze_end and try f.endValue(solver, v)) break :blk .drop;
+                }
                 if (solver.q.lang(.copy) == null or solver.q.lang(.drop) == null) return null;
                 if (flags.has_param or flags.has_alias) {
                     const mode = try f.abstract(solver, v) orelse return null;
@@ -502,7 +545,7 @@ pub const Facts = struct {
         try f.behavior.put(solver.table.a, v, mode);
         // A recursive owner seen again before this proof finishes stays scoped.
         if (comptime @hasField(std.meta.Child(@TypeOf(solver.q)), "db")) {
-            if (f.classify_frees and mode == .drop and try f.freesOnly(solver, v, depth))
+            if (f.classify_frees and mode == .drop and !f.endings.contains(v) and try f.freesOnly(solver, v, depth))
                 try f.frees_only.put(solver.table.a, v, {});
         }
         return mode;
@@ -543,6 +586,12 @@ pub fn copyBounds(facts: *Facts, a: std.mem.Allocator, ts: ty.Types, q: anytype,
 
 pub fn collect(a: std.mem.Allocator, ts: ty.Types, q: anytype, cache: *types.solve.Cache, h: *const hir.Body, t: *const typed.Typed, output: ty.Ty, part: Part) !Facts {
     var facts: Facts = .{ .part = part, .cache = cache, .args = t.args, .missing_index = !q.db.indexed, .missing_copy = q.lang(.copy) == null, .missing_drop = q.lang(.drop) == null, .offset_of = q.lang(.offset_of) };
+    if (h.edition == .blaze2027) if (q.lang(.end)) |tr| {
+        facts.blaze_end = true;
+        if (q.parent(h.owner)) |p| if (q.kind(p) == .impl) if ((try q.impl(p)).trait) |implemented| if (implemented.def == tr) {
+            facts.end_receiver = h.owner;
+        };
+    };
     facts.classify_frees = h.edition == .blaze2027;
     if (!facts.classify_frees) for (h.foreign) |token| {
         if (token.edition == .blaze2027) {
@@ -550,13 +599,7 @@ pub fn collect(a: std.mem.Allocator, ts: ty.Types, q: anytype, cache: *types.sol
             break;
         }
     };
-    // Source can only rely on upstream impls. Substitution can introduce a caller's
-    // type, whose Copy and Drop impls are invisible from the generic definition.
-    var table = switch (part) {
-        .whole => types.infer.Table.init(a, ts, h.owner.owner()),
-        .instance => types.infer.Table.codegen(a, ts),
-    };
-    table.erased = true;
+    var table = part.tableFor(a, ts, h.owner);
     var solver = types.solve.Solver(@TypeOf(q)).init(q, &table, cache, .no_args);
     const columns = [_][]const ty.Ty{ &.{output}, t.local_ty, t.expr_ty, t.pat_ty };
     scan: for (columns) |col| for (col) |v| {
@@ -584,6 +627,13 @@ pub fn collect(a: std.mem.Allocator, ts: ty.Types, q: anytype, cache: *types.sol
         for (closure.task) |task| {
             for (task.captures) |capture| _ = try facts.classify(&solver, capture.ty, 0);
             _ = try facts.classify(&solver, try @import("future.zig").state(a, ts, task.captures), 0);
+        }
+    }
+    // A returned carrier can come straight from another call. Its success
+    // payload may have no expression of its own in this body.
+    if (facts.endings.count() != 0) {
+        if (try @import("../try_exit.zig").collect(&solver, output)) |tr| {
+            _ = try facts.classify(&solver, tr.success, 0);
         }
     }
     facts.annotations = .{};

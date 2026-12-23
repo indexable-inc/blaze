@@ -3,7 +3,7 @@ status: plan
 summary: "The item layer and the commands above it, rebuilt from scratch, one consolidated spec: goal order, principles, keys and records, files, the name rules R1 to R11, expansion, signatures and bodies, commands, code rules, Relax, the ladder and floors. Pull at item grain; names, the driver and the store are as decided in end-state.md (D157 to D161), linked from sections 6, 9 and 10. run, test, check and build run code records in the program's own process. Zero third-party crates, no std or alloc in blaze's own code, with dated exceptions."
 date: 2026-11-15
 phase: partial
-built: [crates/blaze-solve]
+built: [packages/solve]
 ---
 # The bottom layer, from scratch
 
@@ -26,7 +26,7 @@ Each decision is stated once, in its final form; detail lives in
 - **Built:** the item-layer crates live and serve `check`, `build`, `run`, and `test`:
   `crates/blaze-zir` (outlining, ZIR, and token keys), `crates/blaze-surface` (record formats
   and `Items`/`Source` traits), `crates/blaze-scope` (name resolution and module cells),
-  `crates/blaze-typeck` and `crates/blaze-solve` (per-body type checking and trait solving),
+  `crates/blaze-typeck` and `packages/solve` (per-body type checking and trait solving),
   `crates/blaze-engine` and `crates/blaze-drive` (task driver and keys), `crates/blaze-cas`
   (content-addressed plain store), and `crates/blaze-run` (in-process run/test machines).
 - **Not built:** finishing the three live switches tracked in [end-state.md](end-state.md)
@@ -383,19 +383,19 @@ The exceptions, each dated 2026-11-15:
 
 | Exception | What it is | How it ends |
 |---|---|---|
-| The trait solver | The reference was rustc’s next-generation solver | `crates/blaze-solve` implements the rules in Blaze |
+| The trait solver | The reference was rustc’s next-generation solver | `packages/solve` implements the rules in Blaze |
 | Wasmtime | The proposed runner for wasm64 proc macros and build scripts | The vendored runner was removed |
 | Proc-macro modules from a bootstrap builder (2026-11-16, D52; rule 1's named interim exception — **retired in Wave 3**) | the interim `proc_macro_modules` builder compiled proc-macro crates for `wasm32-wasip1` with rustc; deleted once blaze's own native comptime self-compilation (`crates/blaze-cli/src/macros.rs`, `native_module_compile.rs`) took over | retired |
-| zstd | Compression of stored records | `crates/blaze-zstd` replaces the C dependency |
+| zstd | Compression of stored records | `packages/zstd` replaces the C dependency |
 | LLVM | the optimizing backend | the Rust bindings go (declared `extern "C"` from LLVM's headers); LLVM stays a C++ library until blaze's own backend is the top tier |
 | What third-party.md marks hard | TLS and signatures, zstd, the profile's file format, tree-sitter, Cargo's formats | the option third-party.md names for each |
-| `ring` for signing (2026-11-16) | blaze-remote's Ed25519 signer (builder and anchor seeds) and SigV4's SHA-256 and HMAC, linked only under its `sign` feature (and `bucket`); verification is blaze-ed25519 in every shape, and the `blaze` binary links no `ring` (remote-read.md, "Ed25519, written here") | signing stays on `ring`: code holding a secret needs constant time, and blaze writes no signer; SigV4 moves to `crates/blaze-sha256` |
+| `ring` for signing (2026-11-16) | blaze-remote's Ed25519 signer (builder and anchor seeds) and SigV4's SHA-256 and HMAC, linked only under its `sign` feature (and `bucket`); verification is blaze-ed25519 in every shape, and the `blaze` binary links no `ring` (remote-read.md, "Ed25519, written here") | signing stays on `ring`: code holding a secret needs constant time, and blaze writes no signer; SigV4 moves to `packages/sha256` |
 
 **No `std` and no `alloc` in blaze's own code** (Andrew: "can we not even depend on the std library
 for anything here? our own std library ... blaze-std"; "no alloc! we should have our own").
-`core` stays: it is the language. `std` is replaced by bstd (`crates/blaze-std`), split so rustc
+`core` stays: it is the language. `std` is replaced by bstd (`packages/bstd`), split so rustc
 builds its base and blaze adds what needs its extensions under `cfg(blaze)`
-([std.md](std.md#two-builders)). `alloc` is replaced by collections of our own (crates/blaze-own:
+([std.md](std.md#two-builders)). `alloc` is replaced by collections of our own (packages/own:
 `Vec`, `Box`, `Arc`, `Rc`, `VecDeque`, sorted maps, `Cow`, the column vector `Soa`) with no
 default allocator: `new_in(alloc)` is the only constructor, so rule 11 is held by the types.
 bstd's entry installs the global allocator. Nightly features are allowed for it:
@@ -427,8 +427,8 @@ index (Zig's encoding), never a Rust `enum` with payloads in a hot array. Childr
 edges and projections are `(start, len)` ranges into one flat array per kind (CSR), never a
 `Vec` per node. Names are symbol ids, never `String`; long-lived data holds no `Box`, `Arc` or
 `Option<Box<_>>`. Sizes are held by `const` asserts beside each type: a token 4 bytes, a syntax
-event 8, an LIR instruction's hot part 8 (`crates/parser/src/lexed_str.rs`,
-`crates/parser/src/event.rs`, `crates/blaze-lir/src/func.rs`). A phase runs over every item of
+event 8, an LIR instruction's hot part 8 (`packages/parser/src/lexed_str.rs`,
+`packages/parser/src/event.rs`, `packages/lir/src/func.rs`). A phase runs over every item of
 one kind at once (hash every changed body in one BLAKE3 batch, lex every file), and tiny tasks
 are grouped so the scheduler's cost per task stays below the task's work.
 
@@ -627,7 +627,7 @@ Not started: each waits for the piece it serves.
 
 - Disagreeing with this page, to fix in their own changes: AGENTS.md rule 12 (names papaya and
   crossbeam); `blaze_id::CrateItemKey`'s doc (cfg in the
-  crate key); `CrateGraph` is defined in blaze-scope and blaze-world, and `Edition` in crates/edition, blaze-surface, blaze-typeck,
+  crate key); `CrateGraph` is defined in blaze-scope and blaze-world, and `Edition` in packages/edition, blaze-surface, blaze-typeck,
   blaze-manifest and blaze-fmt (rule 30).
 - Old section names that code cites: "Also decided on 2026-11-15" is now sections 13 and 14; "The
   commands" and "Decide at run time", 11; "How a task waits", 2; "Layout: columns" and "Known

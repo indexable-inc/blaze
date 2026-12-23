@@ -9,7 +9,7 @@ The `blaze.lock` of the older compiler was removed on 2026-12-23. The native com
 that name for a whole project. Where this page and that plan differ, the plan decides.
 
 The lock-file design Andrew approved on 2026-11-04 is not built: blaze reads `Cargo.lock`
-(`crates/blaze-manifest/src/lock.rs`) but writes neither it nor `blaze.lock`, has no `blaze lock`,
+(`packages/manifest/src/lock.rs`) but writes neither it nor `blaze.lock`, has no `blaze lock`,
 and nothing reads `lock = "required"` (root `Cargo.toml` sets it). The design follows.
 
 The last section, "A lock earns its place" (D179), is about the other kind of lock: the

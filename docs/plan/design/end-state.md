@@ -571,18 +571,18 @@ D171 worker slots (e.g. bodies checked, records read).
   `BLAZE_PROFILE`, the query engine over it (blaze-rel), its benches (blaze-bench) and the
   any-program profiler under it (ix-prof, and its explorer server and `blaze run --prof` design).
 - **Built (2026-11-27).** The `Report`, its cells, sinks, chain and sampler are
-  crates/blaze-std/src/telemetry.rs and telemetry/; `blaze` runs at `Spans` under `--stats`
+  packages/bstd/src/telemetry.rs and telemetry/; `blaze` runs at `Spans` under `--stats`
   (printed to stderr) and at `Totals` otherwise. A command's own profile, each phase's tasks
   planned and entered, wasted entries and why each task was entered, is `.blaze/profile.txt`
   (crates/blaze-cli/src/phases.rs, print.rs).
-- **Spans and events are blaze-trace's** (crates/blaze-trace). A site is static data the macro
+- **Spans and events are blaze-trace's** (packages/trace). A site is static data the macro
   makes where it is written (name, target, level, file, line, field names) with one state word;
   a span's edges and an event are fixed 32-byte entries in the calling thread's ring, timed by
   the CPU's counter, with no `dyn` call, allocation or lock; a `Sink` is the other reader. The
   process's profile ring is one of the statics C3 allows. The macros keep the call shape the
   crates wrote (`info_span!`, `warn!`, `field::Empty` then `record`), and a site nobody records
   costs one relaxed load and a branch. The old `0001-no-tracing` patch and vendor sync script are gone. The QUIC core
-  now lives in `crates/blaze-quic`.
+  now lives in `packages/quic`.
 - **The sampler is part of it** (the owner, 2026-11-20 19:31: "ideally ... have some kind of
   sampler or something that you can figure out hot spots ... by default"). Counters say how much
   a span used; only a sampler says WHERE in the code. The runtime owns one: a sampler thread

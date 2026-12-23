@@ -79,7 +79,8 @@ const Sink = struct {
         const target = self.ids.get(key) orelse return error.GapPureFunctionInstance;
         try self.pure.append(self.a, if (target.symbol() != null) self.jobs + target.id else target.id);
     }
-    pub fn invoke(self: *Sink, b: *const g.Body, op: g.Operand) !void {
+    pub fn invoke(self: *Sink, b: *const g.Body, invocation: anytype) !void {
+        const op = invocation.callee;
         if (self.purePointer(try g.operandType(self.types, b.locals, b.projections, op))) return;
         try self.call(op);
     }
@@ -297,9 +298,8 @@ pub fn check(queue: anytype) !void {
         names[i] = queue.q.text(queue.q.name(d));
         const said = try declaration(queue.q, d, true);
         allowed[i] = said.allowed;
-        // The program that loads a module defines these, so they count as they do where std defines them.
-        const given = queue.out.loads != null and @import("../module.zig").isGiven(try @import("../dispatch.zig").linkName(queue.q, d));
-        local[i] = if (given) said.seeds else said.allowed;
+        const given = if (queue.out.loads == null) null else @import("../module.zig").givenRow(try @import("../dispatch.zig").linkName(queue.q, d));
+        local[i] = given orelse said.allowed;
         if (caps) |bits| bits[i] = try externalCaps(queue, d);
     }
     starts[n] = sink.edges.items.len;

@@ -70,15 +70,29 @@ pub const Image = union(Target) {
     }
 
     /// `entry` is a C `main`. `identifier` goes into the signature of a macOS program.
-    pub fn write(image: *const Image, a: A, io: Io, path: S, entry: ssa.FnId, identifier: S) !void {
-        const bytes = switch (image.*) {
+    pub fn link(image: *const Image, a: A, entry: ssa.FnId, identifier: S) ![]u8 {
+        return switch (image.*) {
             .aarch64_macos => |*c| try @import("macho.zig").emitExecutable(a, c, entry, identifier),
             .aarch64_linux => |*c| try elf64.emitExecutable(a, .{ .aarch64 = c }, entry),
             .x86_64_linux => |*c| try elf64.emitExecutable(a, .{ .x86_64 = c }, entry),
             .x86_64_windows => |*c| try @import("pe_coff.zig").emitExecutable(a, c, entry),
         };
-        defer a.free(bytes);
+    }
+
+    pub fn write(image: *const Image, a: A, io: Io, path: S, entry: ssa.FnId, identifier: S) !void {
+        a.free(try image.install(a, io, path, entry, identifier));
+    }
+
+    /// Returns the bytes actually published, even if another writer follows.
+    pub fn install(image: *const Image, a: A, io: Io, path: S, entry: ssa.FnId, identifier: S) ![]u8 {
+        const clock = @import("../accel/platform.zig");
+        const linking = clock.Timer.start();
+        const bytes = try image.link(a, entry, identifier);
+        errdefer a.free(bytes);
+        const writing = clock.Timer.start();
         try publish(a, io, path, bytes);
+        if (writing.started != 0) std.debug.print("us link incl sign {d} write {d} bytes {d} program {s}\n", .{ (writing.started - linking.started) / 1000, (clock.now() - writing.started) / 1000, bytes.len, identifier });
+        return bytes;
     }
 
     /// Code for a running program. `functions` are its entry and what gives its description, and `given` names the imports

@@ -62,9 +62,7 @@ new tests still need verification.
 
 ## Leaving Cargo.toml
 
-Keep this repository's manifests while the older compiler builds `crates/` or
-runs scripts that depend on the workspace. First move those builds, scripts,
-release jobs and CI to the native compiler. Check each package's targets,
+The older compiler is gone, so nothing but Blaze reads this repository's manifests. Check each package's targets,
 features, build scripts and generated inputs against the existing builds.
 Move local entry files to the Blaze layout, resolve name collisions and verify
 the resulting graph and lock before removing any Cargo manifests.

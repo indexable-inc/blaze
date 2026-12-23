@@ -3,7 +3,7 @@ status: plan
 summary: "One core, dual front door (the Bun arc for Rust): one #![no_std] zero-third-party-dep battery core shared by ordinary Rust editions (std) and edition blaze-2026.11 (bstd), thin bstd::bridge adapters (StdHeap), a single declarative battery registry driving blaze::prefer_bstd_battery and LLM-first diagnostics, and a 4-stage progressive migration ladder."
 date: 2026-12-03
 phase: partial
-built: [crates/blaze-std, crates/blaze-std/src/bridge.rs, crates/edition/src/lib.rs, crates/blaze-bstd-convert/src/catalog.rs, crates/blaze-bstd-convert, crates/blaze-codemod]
+built: [packages/bstd, packages/bstd/src/bridge.rs, packages/edition/src/lib.rs, packages/bstd-convert/src/catalog.rs, packages/bstd-convert, packages/codemod]
 ---
 # std and bstd: one core, dual front door
 
@@ -42,10 +42,10 @@ Both front doors execute the exact same audited `#![no_std]` code.
 ## Today
 
 - **Built:**
-  - The `#![no_std]` battery core and `bstd` facade (`crates/blaze-std`), covering formats,
+  - The `#![no_std]` battery core and `bstd` facade (`packages/bstd`), covering formats,
     compression, archives, encodings, classical & post-quantum crypto, search, protocols, core data
     structures, CLI, Git status, and simulation testing (inventory in Pillar 1).
-  - Edition dispatch (`crates/edition/src/lib.rs`, `PackageEdition::std_crate()`) and toolchain
+  - Edition dispatch (`packages/edition/src/lib.rs`, `PackageEdition::std_crate()`) and toolchain
     sysroot modeling (`crates/blaze-unit-graph/src/implicit.rs`, `Sysroot.bstd` and
     `StdIs::Bstd`).
   - The lex-time lint engine (`crates/blaze-lint`), readiness switches
@@ -54,9 +54,9 @@ Both front doors execute the exact same audited `#![no_std]` code.
     `alloc_in_loop`, `compile_in_loop`, `collect_then_iter`, `fmt_idiom`, `string_dispatch`).
   - The battery registry (`crates/blaze-lint-defs/src/batteries.rs`) and lex-time lint
     (`crates/blaze-lint/src/rules/prefer_bstd_battery.rs`) for imports and qualified paths.
-  - The converter catalog (`crates/blaze-bstd-convert/src/catalog.rs`)
-    and automated converter/codemod crates (`crates/blaze-bstd-convert`, `crates/blaze-codemod`).
-  - The opt-in `std-bridge` module (`crates/blaze-std/src/bridge.rs`) for ordinary Rust.
+  - The converter catalog (`packages/bstd-convert/src/catalog.rs`)
+    and automated converter/codemod crates (`packages/bstd-convert`, `packages/codemod`).
+  - The opt-in `std-bridge` module (`packages/bstd/src/bridge.rs`) for ordinary Rust.
 - **Not built:**
   - Battery checks for `Cargo.toml` dependency declarations and the structured `tab`/JSON
     migration records described in Pillar 3.
@@ -71,17 +71,17 @@ Every pure algorithm, format parser, codec, cryptographic primitive, search engi
 machine, and data structure is written **once**:
 
 - Lives in a `#![no_std]`, zero-third-party-dependency leaf crate (`blaze-*`) or a pure module
-  inside `crates/blaze-std`.
+  inside `packages/bstd`.
 - Allocates only through caller-supplied buffers or `core::alloc::Allocator` (`*_in(alloc, ...)`),
   never through a hidden global heap or ambient OS handle.
-- Re-exported once under its canonical `bstd::*` path (`crates/blaze-std/src/lib.rs`).
+- Re-exported once under its canonical `bstd::*` path (`packages/bstd/src/lib.rs`).
 - **Mega-stdlib dogfood rule:** any reusable primitive written for Blaze itself or its tools
   graduates directly into `bstd` (never duplicated into a `std`-only crate).
 
 ### Verified battery coverage matrix
 
-Every row below is built in `crates/blaze-std` (`crates/blaze-std/Cargo.toml`,
-`crates/blaze-std/src/lib.rs`) on `#![no_std]` with zero third-party runtime dependencies (feature
+Every row below is built in `packages/bstd` (`packages/bstd/Cargo.toml`,
+`packages/bstd/src/lib.rs`) on `#![no_std]` with zero third-party runtime dependencies (feature
 gates noted where heavy optional stacks apply):
 
 | Domain | Third-party crates.io crates replaced | Audited `bstd::*` path | Leaf crate / home |
@@ -89,66 +89,66 @@ gates noted where heavy optional stacks apply):
 | **Formats & data** | `serde_json`, `jsonptr` | `bstd::json`, `bstd::data`, `bstd::pointer` | `blaze-json`, `blaze-data` |
 | | `toml`, `toml_edit` | `bstd::toml` | `blaze-toml` |
 | | `ciborium`, `serde_cbor` | `bstd::cbor` | `blaze-cbor` |
-| | `serde_yaml` | `bstd::yaml` | `crates/blaze-std/src/yaml.rs` |
-| | `csv` | `bstd::csv` | `crates/blaze-std/src/csv.rs` |
-| | `quick-xml`, `roxmltree` | `bstd::xml` | `crates/blaze-std/src/xml.rs` |
-| | `dotenvy` | `bstd::dotenv` | `crates/blaze-std/src/dotenv.rs` |
-| | `pulldown-cmark` | `bstd::markdown` | `crates/blaze-std/src/markdown` |
-| | `handlebars`, `tera`, `mustache` | `bstd::template` | `crates/blaze-std/src/template.rs` |
+| | `serde_yaml` | `bstd::yaml` | `packages/yaml/src/lib.rs` |
+| | `csv` | `bstd::csv` | `packages/csv/src/lib.rs` |
+| | `quick-xml`, `roxmltree` | `bstd::xml` | `packages/bstd/src/xml.rs` |
+| | `dotenvy` | `bstd::dotenv` | `packages/dotenv/src/lib.rs` |
+| | `pulldown-cmark` | `bstd::markdown` | `packages/bstd/src/markdown` |
+| | `handlebars`, `tera`, `mustache` | `bstd::template` | `packages/template/src/lib.rs` |
 | | `rkyv`, `capnp` | `bstd::record` | `blaze-format` |
 | | `arrow-ipc` | `bstd::arrow`, `bstd::columns` | `blaze-arrow-ipc`, `blaze-columns` |
 | | structured LLM tables | `bstd::tab` | `blaze-tab` |
 | **Compression & archives** | `flate2`, `miniz_oxide` | `bstd::compress` | `blaze-deflate` |
 | | `zstd`, `ruzstd` | `bstd::zstd` | `blaze-zstd` |
 | | `bzip2` | `bstd::bzip2` | `blaze-bzip2` |
-| | `lz4_flex`, `lz4` | `bstd::lz4` | `crates/blaze-std/src/lz4.rs` |
-| | `snap` | `bstd::snappy` | `crates/blaze-std/src/snappy.rs`, `blaze-leb128` |
+| | `lz4_flex`, `lz4` | `bstd::lz4` | `packages/bstd/src/lz4.rs` |
+| | `snap` | `bstd::snappy` | `packages/bstd/src/snappy.rs`, `blaze-leb128` |
 | | `tar` | `bstd::tar` | `blaze-tar` |
-| | `zip` | `bstd::zip` | `crates/blaze-std/src/zip.rs` |
+| | `zip` | `bstd::zip` | `packages/zip/src/lib.rs` |
 | **Encoding & identifiers** | `base64` | `bstd::base64` | `blaze-base64` |
 | | `hex` | `bstd::hex` | `blaze-hex` |
-| | `data-encoding` (Base32), `pem`, `totp-rs` | `bstd::otp`, `bstd::base32`, `bstd::pem` | `crates/blaze-std/src/otp.rs`, `blaze-sha1` |
-| | `uuid` | `bstd::uuid` | `crates/blaze-std/src/uuid.rs` |
+| | `data-encoding` (Base32), `pem`, `totp-rs` | `bstd::otp`, `bstd::base32`, `bstd::pem` | `packages/bstd/src/otp.rs`, `blaze-sha1` |
+| | `uuid` | `bstd::uuid` | `packages/bstd/src/uuid.rs` |
 | | `semver` | `bstd::semver` | `blaze-semver` |
-| | `chrono`, `time` (civil / RFC 3339) | `bstd::time` | `crates/blaze-std/src/time.rs` |
-| | `cron` | `bstd::cron` | `crates/blaze-std/src/cron.rs` |
+| | `chrono`, `time` (civil / RFC 3339) | `bstd::time` | `packages/time/src/lib.rs` |
+| | `cron` | `bstd::cron` | `packages/cron/src/lib.rs` |
 | **Crypto & hashing** | `blake3` | `bstd::digest::{Blake3, blake3}` | `blaze-ids` |
 | | `sha2`, `hmac`, `subtle` | `bstd::digest::{Sha256, sha256, sha512, HmacSha256, ct_eq}` | `blaze-sha256`, `blaze-ed25519` |
 | | `sha3` | `bstd::digest::{Sha3_256, Sha3_512, Shake128, Shake256}` | `blaze-pqc` |
 | | `crc32fast`, `crc32c`, `xxhash-rust` | `bstd::digest::{Crc32, Adler32, crc32c, Xxh32, Xxh64}` | `blaze-deflate`, `blaze-ids` |
 | | `ed25519-dalek` | `bstd::crypto::ed25519` | `blaze-ed25519` |
-| | `chacha20poly1305`, `aes-gcm`, `x25519-dalek`, `hkdf`, `pbkdf2` | `bstd::crypto::{ChaCha20Poly1305, XChaCha20Poly1305, aes_gcm, x25519, HkdfSha256, pbkdf2_hmac_sha256}` | `crates/blaze-std/src/crypto.rs`, `blaze-pqc` |
+| | `chacha20poly1305`, `aes-gcm`, `x25519-dalek`, `hkdf`, `pbkdf2` | `bstd::crypto::{ChaCha20Poly1305, XChaCha20Poly1305, aes_gcm, x25519, HkdfSha256, pbkdf2_hmac_sha256}` | `packages/bstd/src/crypto.rs`, `blaze-pqc` |
 | | `ml-kem`, `slh-dsa` (PQC & hybrid) | `bstd::crypto::{recommended, pqc, ml_kem, slh_dsa, hybrid, ct}` | `blaze-pqc` |
-| | `jsonwebtoken` | `bstd::jwt` | `crates/blaze-std/src/jwt.rs` |
+| | `jsonwebtoken` | `bstd::jwt` | `packages/bstd/src/jwt.rs` |
 | | `rand` (seeded PRNG) | `bstd::rng` | `blaze-rng` |
 | **Search & text** | `memchr` | `bstd::search` | `blaze-memchr` |
-| | `regex`, `aho-corasick` | `bstd::regex`, `bstd::automaton` | `crates/blaze-regex/src/lib.rs`, `crates/blaze-std/src/automaton.rs` |
-| | `glob`, `globset` | `bstd::glob` | `blaze-glob`, `crates/blaze-std/src/glob.rs` |
-| | `similar`, `diffy` | `bstd::diff` | `crates/blaze-std/src/diff` |
+| | `regex`, `aho-corasick` | `bstd::regex`, `bstd::automaton` | `packages/regex/src/lib.rs`, `packages/automaton/src/lib.rs` |
+| | `glob`, `globset` | `bstd::glob` | `blaze-glob`, `packages/bstd/src/glob.rs` |
+| | `similar`, `diffy` | `bstd::diff` | `packages/bstd/src/diff` |
 | | `unicode-width`, `unicode-segmentation`, `unicode-ident` | `bstd::unicode` | `blaze-unicode` |
-| | `ammonia`, `html-escape` | `bstd::html` | `crates/blaze-std/src/html.rs` |
-| | `strip-ansi-escapes`, `owo-colors`, `textwrap`, `comfy-table`, `heck` | `bstd::ansi`, `bstd::table`, `bstd::strx` | `crates/blaze-std/src/ansi.rs`, `crates/blaze-std/src/table.rs`, `crates/blaze-std/src/strx.rs` |
-| **Protocols & web** | `url`, `percent-encoding`, `form_urlencoded`, `multer` | `bstd::url`, `bstd::query` | `blaze-url`, `crates/blaze-std/src/query.rs` |
+| | `ammonia`, `html-escape` | `bstd::html` | `packages/bstd/src/html.rs` |
+| | `strip-ansi-escapes`, `owo-colors`, `textwrap`, `comfy-table`, `heck` | `bstd::ansi`, `bstd::table`, `bstd::strx` | `packages/bstd/src/ansi.rs`, `packages/bstd/src/table.rs`, `packages/bstd/src/strx.rs` |
+| **Protocols & web** | `url`, `percent-encoding`, `form_urlencoded`, `multer` | `bstd::url`, `bstd::query` | `blaze-url`, `packages/query/src/lib.rs` |
 | | `httparse`, `http` | `bstd::http::h1`, `bstd::requests` (feature `requests` / `net`) | `blaze-h1` |
 | | `h2` | `bstd::h2` | `blaze-h2` |
 | | `quinn-proto`, HTTP/3, WebTransport | `bstd::quic`, `bstd::http` (feature `net`) | `blaze-http` |
-| | `tungstenite` | `bstd::ws` | `crates/blaze-std/src/ws.rs`, `blaze-sha1` |
-| | `cookie` | `bstd::cookie` | `crates/blaze-std/src/cookie.rs` |
-| | `matchit` | `bstd::router` | `crates/blaze-std/src/router.rs` |
-| | `eventsource-stream` | `bstd::sse` | `crates/blaze-std/src/sse.rs` |
-| | `hickory-proto` (DNS wire) | `bstd::dns` | `crates/blaze-std/src/dns.rs` |
-| | `ipnet`, `ipnetwork` | `bstd::cidr` | `crates/blaze-std/src/cidr.rs` |
-| | `governor`, `backoff` | `bstd::rate` | `crates/blaze-std/src/rate.rs` |
+| | `tungstenite` | `bstd::ws` | `packages/ws/src/lib.rs`, `blaze-sha1` |
+| | `cookie` | `bstd::cookie` | `packages/bstd/src/cookie.rs` |
+| | `matchit` | `bstd::router` | `packages/router/src/lib.rs` |
+| | `eventsource-stream` | `bstd::sse` | `packages/sse/src/lib.rs` |
+| | `hickory-proto` (DNS wire) | `bstd::dns` | `packages/dns/src/lib.rs` |
+| | `ipnet`, `ipnetwork` | `bstd::cidr` | `packages/cidr/src/lib.rs` |
+| | `governor`, `backoff` | `bstd::rate` | `packages/rate/src/lib.rs` |
 | **Core data & parallelism** | `bitflags` | `bstd::bitflags`, `bstd::view` | `blaze-bitflags` |
 | | `bytemuck` | `bstd::pod` | `blaze-own` |
 | | `hashbrown`, `indexmap`, `ahash` | `bstd::map`, `bstd::set`, `bstd::hash` | `blaze-hash`, `blaze-own` |
 | | `smallvec`, `bumpalo`, `bytes` | `bstd::vec`, `bstd::arena`, `bstd::mem`, `bstd::bytes` | `blaze-own`, `blaze-kit`, `blaze-mem`, `blaze-bytes` |
 | | `phf` | `bstd::phf` | `blaze-phf` |
 | | `radsort`, `voracious_radix_sort` | `bstd::sort` | `blaze-radix`, `blaze-sort` |
-| | `rayon` (chunked deterministic data-par) | `bstd::par` | `crates/blaze-std/src/par.rs` |
+| | `rayon` (chunked deterministic data-par) | `bstd::par` | `packages/bstd/src/par.rs` |
 | | `hecs`, `bevy_ecs`, `flecs` | `bstd::ecs` | `blaze-ecs` |
 | | `glam`, `libm` | `bstd::math`, `bstd::units`, `bstd::int` | `blaze-math`, `blaze-units`, `blaze-int` |
-| **CLI, VCS & testing** | `clap` | `bstd::cli` | `crates/blaze-std/src/cli` |
+| **CLI, VCS & testing** | `clap` | `bstd::cli` | `packages/bstd/src/cli` |
 | | `git2`, `gix` (prompt & status core) | `bstd::git` (feature `git`) | `blaze-git` |
 | | `proptest`, `loom` | `bstd::test` | `blaze-core`, `blaze-sim`, `blaze-check`, `blaze-alloc-count` |
 
@@ -159,7 +159,7 @@ alongside `core`, `alloc`, `std`, and `proc_macro`. How each edition sees it:
 
 | Edition | `std` names | `bstd` extern prelude | Global heap / ambient IO |
 | --- | --- | --- | --- |
-| `edition = "blaze-2026.11"` | `bstd` (`PackageEdition::std_crate() == "bstd"` in `crates/edition/src/lib.rs`) | none (one name, `std`; `bstd::..` is a lint error) | unreachable; capabilities & allocators explicit |
+| `edition = "blaze-2026.11"` | `bstd` (`PackageEdition::std_crate() == "bstd"` in `packages/edition/src/lib.rs`) | none (one name, `std`; `bstd::..` is a lint error) | unreachable; capabilities & allocators explicit |
 | `edition = "2015"`..`"2024"` | Rust's `std` (untouched) | compiler-bundled `bstd` (no crates.io fetch, no `Cargo.lock` supply-chain entry) | Rust `std` keeps working as before |
 
 ### Thin adapter, never duplicated APIs
@@ -174,7 +174,7 @@ Blaze refuses to maintain a parallel `std`-flavored wrapper for every battery fu
 2. **Explicit allocation.** For ordinary Rust crates the opt-in `std-bridge` feature
    exposes `bstd::bridge::StdHeap`. The zero-sized adapter delegates to Rust's global
    allocator. `STD_HEAP.alloc()` supplies an `Alloc` capability at the boundary.
-3. **Subsystem boundaries.** `crates/blaze-std/src/bridge.rs` provides vector and string
+3. **Subsystem boundaries.** `packages/bstd/src/bridge.rs` provides vector and string
    conversions and `scratch_frame(limit)`. Keep these in the driver. On moving to
    `blaze-2026.11`, remove the bridge and supply grants from `main`. Replace `macro_rules!`
    and procedural macros with [typed reflection](comptime.md).
@@ -187,13 +187,13 @@ one source of truth.
 
 ### Single declarative registry (`crates/blaze-lint-defs/src/batteries.rs`)
 
-Alongside the converter catalog in `crates/blaze-bstd-convert/src/catalog.rs`, a single `#![no_std]`
+Alongside the converter catalog in `packages/bstd-convert/src/catalog.rs`, a single `#![no_std]`
 const table in `crates/blaze-lint-defs/src/batteries.rs` declares every replaceable third-party
 crate and deprecated `std` pattern:
 
 - `crate_name`: crates.io package name (canonicalized `-`/`_`, e.g. `serde_json`, `flate2`,
   `ed25519_dalek`, `jsonwebtoken`).
-- `bstd_path`: exact `bstd::*` module or item path (verified against `crates/blaze-std/src/lib.rs`
+- `bstd_path`: exact `bstd::*` module or item path (verified against `packages/bstd/src/lib.rs`
   by a unit test so the registry can never drift).
 - `leaf_crate`: backing `#![no_std]` crate (`blaze-json`, `blaze-deflate`, etc.).
 - `migration_class`: `drop-in-zero-alloc` | `pass-alloc` (`StdHeap` or `cx.frame()`) | `sans-io-core`
@@ -254,9 +254,9 @@ Every workspace moves at its own pace with zero flag-day rewrites:
 
 ### Automated rewriter (`blaze codemod std-to-bstd`)
 
-The Stage 2 to Stage 3 migration uses `crates/blaze-bstd-convert/src/catalog.rs` as the single
-source of truth for converter mappings. The planned driver combines `crates/blaze-bstd-convert`,
-`crates/blaze-codemod`, and `astlog` to handle these kinds of rewrites:
+The Stage 2 to Stage 3 migration uses `packages/bstd-convert/src/catalog.rs` as the single
+source of truth for converter mappings. The planned driver combines `packages/bstd-convert`,
+`packages/codemod`, and `astlog` to handle these kinds of rewrites:
 
 - **`rename` & `add-arg`** handle local rewrites such as `std::mem::swap` → `core::mem::swap`.
   Port owned buffers to [`cap::Vec<T>`](using-alloc-unification.md) and thread
@@ -271,11 +271,11 @@ source of truth for converter mappings. The planned driver combines `crates/blaz
 
 | Order | Piece | Status | Location / home |
 | --- | --- | --- | --- |
-| 1 | `#![no_std]` battery core (`bstd::*` across formats, compression, crypto, search, protocols, data, CLI, Git, sim) | **Built** (continuously grown via dogfooding) | `crates/blaze-std` and `blaze-*` leaf crates |
-| 2 | Edition dispatch (`std_crate() == "bstd"`) & toolchain `Sysroot.bstd` model | **Built** | `crates/edition/src/lib.rs`, `crates/blaze-unit-graph/src/implicit.rs` |
+| 1 | `#![no_std]` battery core (`bstd::*` across formats, compression, crypto, search, protocols, data, CLI, Git, sim) | **Built** (continuously grown via dogfooding) | `packages/bstd` and `blaze-*` leaf crates |
+| 2 | Edition dispatch (`std_crate() == "bstd"`) & toolchain `Sysroot.bstd` model | **Built** | `packages/edition/src/lib.rs`, `crates/blaze-unit-graph/src/implicit.rs` |
 | 3 | Modernization lints & `blaze::std_use` readiness switches | **Built** | `crates/blaze-lint`, `crates/blaze-lint-defs/src/ready.rs` |
-| 4 | Converter catalog & native converter | **Built** | `crates/blaze-bstd-convert/src/catalog.rs`, `crates/blaze-bstd-convert`, `crates/blaze-codemod` |
+| 4 | Converter catalog & native converter | **Built** | `packages/bstd-convert/src/catalog.rs`, `packages/bstd-convert`, `packages/codemod` |
 | 5 | Declarative battery registry and `blaze::prefer_bstd_battery` lex-time lint for Rust source | **Built** | `crates/blaze-lint-defs/src/batteries.rs`, `crates/blaze-lint/src/rules/prefer_bstd_battery.rs` |
-| 6 | Opt-in `bstd::bridge` for ordinary Rust | Built | `crates/blaze-std/src/bridge.rs` |
+| 6 | Opt-in `bstd::bridge` for ordinary Rust | Built | `packages/bstd/src/bridge.rs` |
 | 7 | Compiler-bundled `bstd` exposed in ordinary Rust editions' extern prelude + toolchain shipping (S5d) | **Next** | `crates/blaze-unit-graph/src/implicit.rs`, `crates/blaze-toolchain` |
-| 8 | `blaze codemod std-to-bstd` CLI subcommand over the converter catalog + `astlog` | **Planned** | unifies `crates/blaze-bstd-convert` into `blaze codemod` |
+| 8 | `blaze codemod std-to-bstd` CLI subcommand over the converter catalog + `astlog` | **Planned** | unifies `packages/bstd-convert` into `blaze codemod` |

@@ -36,13 +36,17 @@ pub fn resolveInstance(s: anytype, method: Def, args: Term) !Instance {
         // The object implements the trait itself, so only its vtable knows the body.
         if (ts.tag(all[0].term()) == .dynamic) return error.VirtualDispatch;
         if (comptime !@hasDecl(std.meta.Child(@TypeOf(s)), "traitGoal")) return error.NoImplementingItem;
-        // The language implements the trait, so its own body is the only one.
+        // A field operation keeps the trait method as its instance key.
         const given = switch (s.q.node(method)) {
             .item_fn => |x| x.body != .none,
             .item_const => |x| x.value != .none,
             else => false,
         };
-        if (!given) return error.NoImplementingItem;
+        if (!given) {
+            if (comptime !@hasDecl(@TypeOf(s.q.*), "recipe")) return error.NoImplementingItem;
+            const target = ts.get(all[0].term());
+            if (target != .adt or s.q.recipe(parent, target.adt.def) == null) return error.NoImplementingItem;
+        }
         if ((try s.prove(try s.traitGoal(parent, trait_args))).status != .yes) return error.NoImplementingItem;
         return .{ .def = method, .args = args };
     };

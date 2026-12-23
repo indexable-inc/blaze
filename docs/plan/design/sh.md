@@ -1,6 +1,6 @@
 ---
 status: current
-summary: "blaze-shell: blaze's own shell. A nushell-like language (`crates/blaze-sh`: structured values through pipelines, O(1) CoW forkable state, sans-IO, `no_std`, on bstd's owning types) and a native macOS app (`crates/blaze-shell`) that draws values with blaze's own renderer (Metal, blaze-ui's Rust-authored shaders), not a TUI. External programs run on a PTY inside an output block through blaze-vt; full-screen programs take the window. The prompt is Rust in-process and `rust { ... }` / `:rs` cells execute live via `blaze run`."
+summary: "blaze-shell: blaze's own shell. A nushell-like language (`packages/sh`: structured values through pipelines, O(1) CoW forkable state, sans-IO, `no_std`, on bstd's owning types) and a native macOS app (`packages/shell`) that draws values with blaze's own renderer (Metal, blaze-ui's Rust-authored shaders), not a TUI. External programs run on a PTY inside an output block through blaze-vt; full-screen programs take the window. The prompt is Rust in-process and `rust { ... }` / `:rs` cells execute live via `blaze run`."
 date: 2026-11-24
 ---
 # sh: blaze's own shell
@@ -23,13 +23,13 @@ keys ─▶ editor (blaze-shell) ─▶ source ─▶ blaze-sh: lex ▸ parse �
 Value ─▶ view (table / record / list / scalar / error / terminal block) ─▶ blaze-ui draw lists ─▶ Metal
 ```
 
-- **`crates/blaze-sh`** (`#![no_std]`, `#![blaze::sans_io]`, `forbid(unsafe_code)`,
+- **`packages/sh`** (`#![no_std]`, `#![blaze::sans_io]`, `forbid(unsafe_code)`,
   blaze-own allocators). A `Machine` runs one submitted line: `Machine::step() -> Step` returns
   `Step::Done(Value)`, `Step::Need(Request)` (the host answers with `Machine::answer(Answer)`), or
   `Step::Stream(Chunk)` for a pipeline stage that produces incrementally (an external program's
   bytes, `ls` of a big directory). No clock, file, process or environment read happens inside it:
   `now`, `ls`, `open`, `cd`, `$env` reads and external commands are requests.
-- **`crates/blaze-shell`** (the app; the only crate that touches AppKit, Metal, PTYs, the file
+- **`packages/shell`** (the app; the only crate that touches AppKit, Metal, PTYs, the file
   system). It owns the history of blocks (one per submitted line: the source, the prompt it was
   run under, its value or its terminal), lays them out in a scrolling column and draws them.
 

@@ -1,6 +1,6 @@
 ---
 status: plan
-summary: "blaze manages memory like a game engine: allocators by lifetime (frame, request, view's revision, kept blocks, the program's root), virtual-memory-reserved arenas with stable addresses, pools, generational handles, and zero allocations from a general-purpose heap in the warm loop. Built in crates/blaze-mem; the warm-loop proof is not."
+summary: "blaze manages memory like a game engine: allocators by lifetime (frame, request, view's revision, kept blocks, the program's root), virtual-memory-reserved arenas with stable addresses, pools, generational handles, and zero allocations from a general-purpose heap in the warm loop. Built in packages/mem; the warm-loop proof is not."
 date: 2026-10-29
 ---
 # Memory, the way a game engine does it
@@ -14,7 +14,7 @@ allocators those rest on.
 A game has a frame budget and never calls `malloc` per frame. blaze's frame is an edit: from
 a file changing to code patched in. The warm loop should allocate nothing from a
 general-purpose heap. Every byte comes from an allocator chosen by how long it lives.
-All of it lives in `crates/blaze-mem`.
+All of it lives in `packages/mem`.
 
 ## Allocators by lifetime
 

@@ -10,7 +10,7 @@ other limits: human typing speed, C linkers, and promises made years ago. Blaze 
 whole stack looks like without those limits, then builds it so that existing Rust still runs.
 
 This page says how to decide. [AGENTS.md](../AGENTS.md) has the working rules, and the
-[design docs](README.md) say what is built and what is only planned. The
+design pages in `docs/plan/` say what is built and what is only planned. The
 [articles behind it](philosophy/README.md) say where these ideas came from and who disagrees.
 
 ## The goal

@@ -1,15 +1,15 @@
 ---
 status: plan
 phase: partial
-built: [crates/blaze-pqc, crates/blaze-std/src/crypto.rs, crates/blaze-std/src/digest.rs, crates/blaze-http/src/roots.rs, crates/blaze-http/src/h3/config.rs, crates/bgit/src/remote_transport.rs]
-summary: "Post-quantum and hybrid cryptography architecture for blaze: pure #![no_std], zero-unsafe crates/blaze-pqc implementing FIPS 202 (SHA-3/SHAKE), RFC 7748 (X25519), FIPS 203 (ML-KEM-768/1024), FIPS 205 (SLH-DSA-SHAKE-128s), X-Wing hybrid KEM, PSK defense-in-depth, hybrid Ed25519 + SLH-DSA verification, bstd::crypto::recommended defaults, and TLS 1.3 X25519MLKEM768 + 256-bit cipher suite policy across blaze-http and bgit."
+built: [packages/pqc, packages/bstd/src/crypto.rs, packages/bstd/src/digest.rs, packages/http/src/roots.rs, packages/http/src/h3/config.rs, packages/bgit/src/remote_transport.rs]
+summary: "Post-quantum and hybrid cryptography architecture for blaze: pure #![no_std], zero-unsafe packages/pqc implementing FIPS 202 (SHA-3/SHAKE), RFC 7748 (X25519), FIPS 203 (ML-KEM-768/1024), FIPS 205 (SLH-DSA-SHAKE-128s), X-Wing hybrid KEM, PSK defense-in-depth, hybrid Ed25519 + SLH-DSA verification, bstd::crypto::recommended defaults, and TLS 1.3 X25519MLKEM768 + 256-bit cipher suite policy across blaze-http and bgit."
 date: 2026-12-03
 ---
-# Post-Quantum & Hybrid Cryptography (`crates/blaze-pqc`)
+# Post-Quantum & Hybrid Cryptography (`packages/pqc`)
 
 ## Where it stands
 
-Built: `crates/blaze-pqc` (SHA-3/SHAKE, X25519, ML-KEM-768/1024, FrodoKEM-976, HQC-128, SLH-DSA-SHAKE-128s, X-Wing, Quad-Hybrid KEM, PSK mixing, hybrid Ed25519+SLH-DSA verification, and the rustls PQ provider), re-exports in `crates/blaze-std/src/crypto.rs` and `crates/blaze-std/src/digest.rs`, and PQ-default TLS 1.3 wiring in `crates/blaze-http/src/roots.rs`, `crates/blaze-http/src/h3/config.rs`, and `crates/bgit/src/remote_transport.rs`.
+Built: `packages/pqc` (SHA-3/SHAKE, X25519, ML-KEM-768/1024, FrodoKEM-976, HQC-128, SLH-DSA-SHAKE-128s, X-Wing, Quad-Hybrid KEM, PSK mixing, hybrid Ed25519+SLH-DSA verification, and the rustls PQ provider), re-exports in `packages/bstd/src/crypto.rs` and `packages/bstd/src/digest.rs`, and PQ-default TLS 1.3 wiring in `packages/http/src/roots.rs`, `packages/http/src/h3/config.rs`, and `packages/bgit/src/remote_transport.rs`.
 
 ## 1. Threat model & why we wrap classical + lattice + hash-based + PSK
 
@@ -35,9 +35,9 @@ Consequently, blaze's default cryptographic wrappers hedge across independent as
   `HybridVerifyingKey` so verifying a release or cache head requires both classical and hash-based
   proofs.
 
-## 2. `crates/blaze-pqc` architecture
+## 2. `packages/pqc` architecture
 
-`crates/blaze-pqc` is `#![cfg_attr(not(any(test, feature = "rustls")), no_std)]`,
+`packages/pqc` is `#![cfg_attr(not(any(test, feature = "rustls")), no_std)]`,
 `#![forbid(unsafe_code)]`, sans-IO, zero-allocation in all core algorithms, zero panicking slice
 indexing, zero integer narrowing `as` casts, and takes explicit seed/randomness inputs everywhere
 (no ambient RNG). Secrets redact themselves in `Debug` and zeroize on `Drop`.
@@ -54,7 +54,7 @@ indexing, zero integer narrowing `as` casts, and takes explicit seed/randomness 
 
 ## 3. `bstd::crypto::recommended` surface
 
-`bstd` (`crates/blaze-std`) re-exports `blaze_pqc::sha3` under `bstd::digest` and exposes
+`bstd` (`packages/bstd`) re-exports `blaze_pqc::sha3` under `bstd::digest` and exposes
 `blaze_pqc::recommended`, `blaze_pqc::ml_kem`, `blaze_pqc::slh_dsa`, and `blaze_pqc::hybrid` under
 `bstd::crypto`. Callers import `bstd::crypto::recommended::*` instead of hand-assembling raw
 primitives, ensuring explicit entropy arguments, constant-time equality, domain-separated PSK

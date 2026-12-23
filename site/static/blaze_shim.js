@@ -1,4 +1,4 @@
-// Minimal vanilla ES2022 loader & DOM shim for `crates/blaze-site-wasm` (zero TS, zero bundler).
+// Minimal vanilla ES2022 loader & DOM shim for `packages/site-wasm` (zero TS, zero bundler).
 const scriptEl = document.currentScript || document.querySelector('script[data-wasm]');
 const wasmUrl = scriptEl?.dataset?.wasm || './blaze_site.wasm';
 const enc = new TextEncoder();

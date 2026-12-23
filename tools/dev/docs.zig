@@ -1,13 +1,13 @@
-//! Project the generated index without keeping another set of paths or descriptions.
+//! Find a page by its path and summary.
 const std = @import("std");
 const r = @import("run.zig");
 const S = []const u8;
 
 pub const usage =
-    \\dev docs [WORD ...]           status and path from docs/README.md; all words must match
+    \\dev docs [WORD ...]           status and path of each page; all words must match
     \\  Searches paths and summaries, ignoring ASCII case. Add --summary to see descriptions.
-    \\dev docs check                validate front matter, plan paths, switches and index
-    \\dev docs write                rebuild docs/README.md and drop resolved plan exceptions
+    \\dev docs check                validate front matter, plan paths and switches
+    \\dev docs write                drop resolved plan exceptions
     \\
 ;
 
@@ -31,7 +31,7 @@ pub fn run(d: *r.Dev, args: []const S) !r.Exit {
     if (args.len == 1 and (r.eql(args[0], "check") or r.eql(args[0], "write"))) return @import("doc_index.zig").run(d, r.eql(args[0], "write"));
     const summary = args.len != 0 and r.eql(args[0], "--summary");
     const words = args[@intFromBool(summary)..];
-    const data = try d.read(try d.path(&.{ d.root, "docs", "README.md" }));
+    const data = try @import("doc_index.zig").list(d);
     var rows = r.lines(data);
     var index: Index = .{};
     var section: S = "";

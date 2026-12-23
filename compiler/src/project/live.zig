@@ -1,4 +1,4 @@
-//! Modules on disk and `crates/blaze-live`, which loads them: docs/plan/design/live-code.md.
+//! Modules on disk and `packages/live`, which loads them: docs/plan/design/live-code.md.
 const std = @import("std");
 const commands = @import("commands.zig");
 const confined = @import("confined.zig");
@@ -26,9 +26,18 @@ const host =
     \\use rules::{Kind, World};
     \\use std::ffi::{CString, c_char, c_int, c_void};
     \\type Step = fn(&mut World, usize) -> Result<usize, String>;
-    \\unsafe extern "C" { fn dlopen(path: *const c_char, mode: c_int) -> *mut c_void; }
-    \\/// With RTLD_NOLOAD: only an image that is in memory has a handle.
-    \\fn loaded(file: &str) -> bool { let name = CString::new(file).unwrap(); unsafe { !dlopen(name.as_ptr(), 0x10 | 2).is_null() } }
+    \\unsafe extern "C" {
+    \\    fn dlopen(path: *const c_char, mode: c_int) -> *mut c_void;
+    \\    fn dlclose(handle: *mut c_void) -> c_int;
+    \\}
+    \\fn loaded(file: &str) -> bool {
+    \\    let name = CString::new(file).unwrap();
+    \\    // Even an RTLD_NOLOAD probe must release its handle before we test unloading.
+    \\    let handle = unsafe { dlopen(name.as_ptr(), 0x10 | 2) };
+    \\    if handle.is_null() { return false; }
+    \\    assert_eq!(unsafe { dlclose(handle) }, 0);
+    \\    true
+    \\}
     \\fn main() {
     \\    let files: Vec<String> = std::env::args().skip(1).collect();
     \\    let open = |i: usize| unsafe { Code::<Step>::open(files[i].as_ref()) };
@@ -75,7 +84,7 @@ const Trial = struct {
         t.* = .{ .a = a, .tmp = std.testing.tmpDir(.{}), .dir = undefined, .lease = undefined, .lib = undefined };
         errdefer t.tmp.cleanup();
         for ([_]S{ "rules/src", "host/src" }) |dir| try t.tmp.dir.createDirPath(io, dir);
-        const live = try std.Io.Dir.cwd().realPathFileAlloc(io, "../crates/blaze-live", a);
+        const live = try std.Io.Dir.cwd().realPathFileAlloc(io, "../packages/live", a);
         try t.tmp.dir.writeFile(io, .{ .sub_path = "rules/Cargo.toml", .data = "[package]\nname='rules'\nversion='1.0.0'\nedition='2024'\n[workspace]\n" });
         try t.tmp.dir.writeFile(io, .{ .sub_path = "host/Cargo.toml", .data = try std.fmt.allocPrint(a, "[package]\nname='host'\nversion='1.0.0'\nedition='2024'\n[workspace]\n[dependencies]\nrules={{path='../rules'}}\nblaze-live={{path='{s}'}}\n", .{live}) });
         t.dir = try t.tmp.dir.realPathFileAlloc(io, ".", a);

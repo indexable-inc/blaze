@@ -1,6 +1,6 @@
 ---
 status: plan
-summary: "`#[bstd::test]` runs a test on the deterministic simulation under 256 seeds by default, with IO failures, delays and power cuts on unless the test leaves one out by name, and a failure prints a seed that replays byte for byte. A test names its grants by type, as `main` does (D109). Built: the runner (`blaze_core::sim::seeds`) and the attribute (crates/blaze-std/src/simtest.rs). This spec keeps what is not built."
+summary: "`#[bstd::test]` runs a test on the deterministic simulation under 256 seeds by default, with IO failures, delays and power cuts on unless the test leaves one out by name, and a failure prints a seed that replays byte for byte. A test names its grants by type, as `main` does (D109). Built: the runner (`blaze_core::sim::seeds`) and the attribute (packages/bstd/src/simtest.rs). This spec keeps what is not built."
 date: 2026-11-12
 ---
 # Simulation is the default test of a bstd program
@@ -34,12 +34,12 @@ replay: BLAZE_SIM_SEED=41 blaze test -p ledger ledger::tests::keeps -- --exact
 
 ## Where it is built
 
-- The runner, on the one simulation: `crates/blaze-core/src/sim/seeds.rs` (`Seeds`, `Plan::of`,
+- The runner, on the one simulation: `packages/core/src/sim/seeds.rs` (`Seeds`, `Plan::of`,
   `Sim::arm`, `Sim::cut_due`, `seeds::run`, `Given`), proven by `seeds/tests.rs` with two planted
   bugs.
-- The attribute and the unwind of a power cut: `crates/blaze-std/src/simtest.rs` (a
+- The attribute and the unwind of a power cut: `packages/bstd/src/simtest.rs` (a
   `macro_rules!` attribute rule, no proc macro), the grants by type in `simtest/granted.rs`, drawn
-  inputs in `simtest/drawn.rs`; tests in `crates/blaze-std/src/tests/simtest.rs`.
+  inputs in `simtest/drawn.rs`; tests in `packages/bstd/src/tests/simtest.rs`.
   **Still to do: `blaze test -p blaze-std simtest` on the Mac.**
 
 `seeds` is to become a client of blaze-sim's tape engine ([sim.md](sim.md), "Order").

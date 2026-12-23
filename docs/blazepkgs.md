@@ -4,7 +4,7 @@ summary: "Find, run and review Rust tools pinned in the Blazepkgs community cata
 ---
 # Blazepkgs
 
-Blazepkgs is the community catalog of Rust command-line tools in the public Blaze repository. Each [catalog entry](../catalog/) identifies a binary at a specific GitHub commit.
+Blazepkgs is the community catalog of Rust command-line tools in the public Blaze repository. Each [catalog entry](../packages/) identifies a binary at a specific GitHub commit.
 
 ## Run a tool
 
@@ -62,7 +62,7 @@ This check covers the compiler’s model of host calls. It trusts the mapping fr
 
 ## Add or update a package
 
-Create `catalog/NAME/package.bl` with a single named Blaze literal. The catalog reads it as data and executes no code. Here is [ripgrep](../catalog/ripgrep/package.bl).
+Create `packages/NAME/package.bl` with a single named Blaze literal. The catalog reads it as data and executes no code. Here is [ripgrep](../packages/ripgrep/package.bl).
 
 ```blaze
 Package {
@@ -76,7 +76,7 @@ Package {
 - Start `NAME` with a lowercase letter. Use up to 64 lowercase ASCII letters, digits and single hyphens between words.
 - Pin a public GitHub repository to a full 40-character lowercase commit ID. Append `/PATH` for a package in a subdirectory.
 - If the binary matches the folder name, omit `bin` and keep `..` to use that default. Write a summary of 1 to 120 printable ASCII characters without surrounding spaces.
-- To list volunteer reviewers, ask for consent first. Put one numeric GitHub user ID per line in the optional sibling file `catalog/NAME/maintainers`.
+- To list volunteer reviewers, ask for consent first. Put one numeric GitHub user ID per line in the optional sibling file `packages/NAME/maintainers`.
 
 1. Check the upstream owner, source and binary at the chosen commit. For an update, review the changes since the previous pin.
 2. Run `zig run compiler/catalog.zig` from the Blaze repository root to validate the checkout offline.

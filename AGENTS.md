@@ -25,7 +25,7 @@ Models read and maintain everything internal. Spend the fewest tokens to find, c
 - Comment only why, invariants and traps.
 - Before you write docs, instructions, tool output or a report, read the [writing skill](.agents/skills/writing/SKILL.md).
 - Judge a language, API or tool design by the model that writes and reads it, in replies too. Typing comfort, looks and editor completion are no argument. [What counts, in order](docs/philosophy.md#10-design-the-language-for-models).
-- Write plain prose for people only where people read: README, [user guides](docs/README.md), diagnostics, issues, PRs, replies.
+- Write plain prose for people only where people read: README, user guides in docs/, diagnostics, issues, PRs, replies.
 
 ## Never
 
@@ -53,6 +53,7 @@ Models read and maintain everything internal. Spend the fewest tokens to find, c
 ## Code
 
 - Do throwaway work (bulk edits, counting, checking) with `blaze eval 'ls("src").where(.size > 10k)'` or `blaze repl` before Python or shell. Writes need `--grant fs=rw:PATH`. If the installed `blaze` refuses `eval`, run `zig build` in `compiler/` and use `zig-out/bin/blaze`. Where Blaze is the worse choice, the missing call is a bug in bstd: fix it.
+- A session answers with data, never with text for a reader. [Text is made by a view, one for each reader](docs/plan/design/session-layers.md).
 - **The REPL is the product. The command line is not first class.** A feature is a typed call in the REPL that returns values to filter, join and act on: `project.check()`, `project.diff("main")`, `project.merge("main")`. It is done when it works there, through `blaze repl`, `blaze eval` and `blaze mcp` alike.
   A command exists only where a program that is not a model has to start something: git, CI, an editor, a shell script. It is a thin wrapper that calls the same function and prints its rows. It has no logic, option or output of its own. Never design, document or test the command first.
 - Treat the project as a [database](docs/plan/design/code-is-data.md), not as text. Ask the REPL for items, uses and errors before you search files. Change code through it where a call exists, and add the call where you keep editing by hand.
@@ -116,9 +117,9 @@ What counts as evidence:
 ## Map
 
 - `compiler/`: native compiler, Zig 0.17.1. [Rust front end](compiler/src/rust/README.md) for check and ladder.
-- `crates/blaze-std` exports bstd from `crates/blaze-*`. Releases ship only `compiler/`. Before deleting Rust compiler crates, [move their remaining readers](docs/plan/design/one-compiler.md).
+- `packages/NAME/`: every package, one folder each: source kept here, or a `package.bl` that pins a tool outside ([Blazepkgs](.agents/skills/blazepkgs/SKILL.md)). The folder has no `blaze-` prefix; the crate inside still does.
+- `packages/bstd` is going away: add new code to a package of its own, never to bstd ([plan](docs/plan/design/packages.md)).
 - std is ours: official Rust source plus [`compiler/library.patch`](.agents/skills/blaze/SKILL.md#rebuild-librarypatch-offline). The checkout holds only the patch. Its public API stays Rust's. What is inside is ours to change.
-- `catalog/NAME/package.bl`: a pinned tool. [Blazepkgs](.agents/skills/blazepkgs/SKILL.md).
 
 ## Reply
 

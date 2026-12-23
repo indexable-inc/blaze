@@ -34,6 +34,7 @@ pub const May = struct {
     /// Null inherits stdin. A supplied snapshot, even empty, ends with EOF.
     input: ?S = null,
     output: ?Io.File = null,
+    errors: ?Io.File = null,
     /// Others' packages are only read, so that the next run finds them as they were fetched.
     keep: bool = false,
     read: []const S = &.{},
@@ -264,7 +265,7 @@ fn prepare(a: A, io: Io, may: May, file: S) !Prepared {
     if (may.told) |f| try writes.append(a, try cwd.realPathFileAlloc(io, f, a));
     if (may.package) |p| try (if (may.keep) &reads else &writes).append(a, try cwd.realPathFileAlloc(io, p, a));
     const starts = if (may.test_of) |given| try programPaths(a, io, &env, given) else null;
-    const whole: May = .{ .package = null, .isolated = may.isolated, .input = may.input, .output = may.output, .read = reads.items, .write = writes.items, .net = may.net, .env = variables, .test_of = starts, .quiet = may.quiet };
+    const whole: May = .{ .package = null, .isolated = may.isolated, .input = may.input, .output = may.output, .errors = may.errors, .read = reads.items, .write = writes.items, .net = may.net, .env = variables, .test_of = starts, .quiet = may.quiet };
     const home: ?S = if (starts != null and may.package != null) try cwd.realPathFileAlloc(io, may.package.?, a) else isolated_home;
     return .{ .whole = whole, .temp = temp, .home = home, .real = real, .env = env };
 }
@@ -300,7 +301,7 @@ fn boxed(a: A, io: Io, may: May, temp: S, home: ?S, real: S, args: []const S, en
         break :given try Io.Dir.cwd().openFile(io, path, .{});
     } else null;
     defer if (input) |f| f.close(io);
-    const code = try @import("../rust/host/windows_box.zig").run(a, io, .{ .program = real, .args = args, .cwd = home, .env = env, .read = may.read, .write = may.write, .net = may.net, .starts = may.test_of, .quiet = may.quiet, .streams = .{ if (input) |f| f.handle else null, if (may.output) |f| f.handle else null, null } });
+    const code = try @import("../rust/host/windows_box.zig").run(a, io, .{ .program = real, .args = args, .cwd = home, .env = env, .read = may.read, .write = may.write, .net = may.net, .starts = may.test_of, .quiet = may.quiet, .streams = .{ if (input) |f| f.handle else null, if (may.output) |f| f.handle else null, if (may.errors) |f| f.handle else null } });
     if (std.math.cast(u8, code)) |status| return status;
     std.debug.print("blaze: the program ended with 0x{x}{s}\n", .{ code, switch (code) {
         0xC0000005 => ", an access of memory that is not its own",
@@ -591,7 +592,7 @@ fn spawnApple(a: A, io: Io, may: May, home: ?S, real: S, args: []const S, env: *
     try words.appendSlice(a, args);
     return std.process.spawn(io, .{
         .stdout = if (may.output) |file| .{ .file = file } else if (may.quiet) .ignore else .inherit,
-        .stderr = if (may.quiet) .ignore else .inherit,
+        .stderr = if (may.errors) |file| .{ .file = file } else if (may.quiet) .ignore else .inherit,
         .stdin = if (input >= 0) .{ .file = .{
             .handle = input,
             .flags = .{ .nonblocking = false },
@@ -757,7 +758,7 @@ fn spawnLinux(a: A, io: Io, may: May, home: ?S, real: S, args: []const S, env: *
             if (linux.errno(nowhere) != .SUCCESS) linux.exit_group(127);
             for ([_]linux.fd_t{ 1, 2 }) |fd| if (linux.errno(linux.dup2(@intCast(nowhere), fd)) != .SUCCESS) linux.exit_group(127);
         }
-        become(report[1], input, if (may.output) |file| file.handle else -1, at, grants.items, starts == .scoped or starts == .host, program, unknown, argv, environ.slice.ptr);
+        become(report[1], input, if (may.output) |file| file.handle else -1, if (may.errors) |file| file.handle else -1, at, grants.items, starts == .scoped or starts == .host, program, unknown, argv, environ.slice.ptr);
     }
     _ = linux.close(report[1]);
     if (linux.errno(forked) != .SUCCESS) return error.ConfinedFork;
@@ -794,7 +795,7 @@ fn waitLinux(pid: linux.pid_t) !u8 {
 }
 
 /// Only system calls: no other thread of the compiler lives here, and one may have held a lock.
-fn become(report: linux.fd_t, input: c_int, output: c_int, home: ?[*:0]const u8, grants: []const Grant, scoped: bool, program: []Filter, unknown: u32, argv: [*:null]const ?[*:0]const u8, environ: [*:null]const ?[*:0]const u8) noreturn {
+fn become(report: linux.fd_t, input: c_int, output: c_int, errors: c_int, home: ?[*:0]const u8, grants: []const Grant, scoped: bool, program: []Filter, unknown: u32, argv: [*:null]const ?[*:0]const u8, environ: [*:null]const ?[*:0]const u8) noreturn {
     const Report = struct {
         to: linux.fd_t,
         fn check(r: @This(), step: Step, result: usize) usize {
@@ -807,6 +808,7 @@ fn become(report: linux.fd_t, input: c_int, output: c_int, home: ?[*:0]const u8,
     };
     const r: Report = .{ .to = report };
     if (output >= 0 and output != 1) _ = r.check(.start, linux.dup3(output, 1, 0));
+    if (errors >= 0 and errors != 2) _ = r.check(.start, linux.dup3(errors, 2, 0));
     if (input >= 0) _ = r.check(.start, linux.dup3(input, 0, 0));
     if (home) |p| _ = r.check(.path, linux.chdir(p));
     switch (rules.landlock(grants, scoped)) {

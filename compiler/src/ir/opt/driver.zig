@@ -229,9 +229,23 @@ pub fn finish(allocator: Allocator, module: *Module, i: usize, core: *chase.Core
     core.reset();
 }
 
+// Size builds borrow input columns. Publish only the final copy
+// before the worker resets its scratch space.
+fn compactCopy(output: Allocator, f: *Function, scratch: Allocator) !void {
+    const clone = @import("../verify_packet.zig").cloneFunction;
+    var copy = try clone(scratch, f);
+    _ = try optimizePass(.release, scratch, &copy, scratch, null, false);
+    const changed = try cfg.simplifyCfgWithScratch(scratch, &copy, scratch);
+    if (copy.blocks.items.len > 1) try cfg.joinAdjacent(scratch, &copy);
+    if (changed) _ = try optimizePass(.dev, scratch, &copy, scratch, null, false);
+    f.* = try clone(output, &copy);
+}
+
+const BatchMode = enum { dev, release, compact };
+
 // A null level selects read-only validation.
 pub fn runBatch(
-    comptime level: ?OptLevel,
+    comptime level: ?BatchMode,
     allocator: Allocator,
     module: if (level != null) *Module else *const Module,
     modified: ?[]const bool,
@@ -254,8 +268,14 @@ pub fn runBatch(
             if (self.errors[id] != null) return;
             const f = &self.mod.functions.items[i];
             if (level) |mode| {
+                if (mode == .compact) {
+                    compactCopy(self.output.allocator(), f, core.allocator()) catch |err| {
+                        self.errors[id] = err;
+                    };
+                    return;
+                }
                 var meter = Meter{ .core = core, .stats = &self.stats[id] };
-                const stats = optimizeFuncWithSlab(mode, self.output.allocator(), f, &meter, self.mod, self.layout_enabled) catch |err| {
+                const stats = optimizeFuncWithSlab(if (mode == .dev) .dev else .release, self.output.allocator(), f, &meter, self.mod, self.layout_enabled) catch |err| {
                     self.errors[id] = err;
                     return;
                 };
@@ -270,6 +290,7 @@ pub fn runBatch(
     var n: usize = 0;
     for (0..indices.len) |i| {
         if (modified) |mask| if (!mask[i]) continue;
+        if (level == .compact and module.functions.items[i].insts.len < 5) continue;
         indices[n] = i;
         n += 1;
     }

@@ -6,7 +6,7 @@
   "workers_dev": false,
   "build": {
     "command": "cd .. && blaze build --target wasm32-unknown-unknown -p blaze-site-wasm -o site/static/blaze_site.wasm && blaze run -p blaze-site-gen -- --out site/dist --gen site/.gen --wasm site/static/blaze_site.wasm",
-    "watch_dir": ["../crates/blaze-site-gen", "../crates/blaze-site-wasm", "static"]
+    "watch_dir": ["../packages/site-gen", "../packages/site-wasm", "static"]
   },
   "assets": {
     "directory": "dist",

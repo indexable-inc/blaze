@@ -141,7 +141,7 @@ For when the owner allows a run; nothing below happens before he says so.
    bookkeeping, the Mach-O reader, the shared-cache reader, the trace, time and randomness.
 4. **Driver** (`blaze-hvbox-host`): the only code that touches Hypervisor.framework and the real
    kernel: it maps memory, runs the vCPU, performs effects, feeds results back. It uses
-   blaze's own standard library, bstd (`crates/blaze-std`, a path dependency), wherever bstd
+   blaze's own standard library, bstd (`packages/bstd`, a path dependency), wherever bstd
    has what it needs: its entry, arguments and standard error; file reads through a read-only
    world rooted at the host's `/`; guest memory from `bstd::mem::Region::reserve_sparse`; its
    tables in the run context's frame. What bstd lacks is worked around beside its one use and

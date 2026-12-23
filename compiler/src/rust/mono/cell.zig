@@ -29,6 +29,7 @@ pub const Record = struct {
 };
 
 pub const Cell = struct {
+    fallible: bool = false,
     before: Record = .{},
     after: Record = .{},
     entry: Def = Def.none,
@@ -122,7 +123,9 @@ pub const Cell = struct {
 
     pub fn slice(c: *Cell, q: *Queue, b: *g.Body) !void {
         const a = q.scratch;
-        const blocks = try a.dupe(g.BlockInfo, b.blocks);
+        const storage = try a.alloc(g.BlockInfo, b.blocks.len + @as(usize, @intFromBool(c.fallible)));
+        const blocks = storage[0..b.blocks.len];
+        @memcpy(blocks, b.blocks);
         var first: ?g.Block = null;
         var last: ?*g.BlockInfo = null;
         for (blocks) |*block| {
@@ -156,20 +159,28 @@ pub const Cell = struct {
         blocks[0].terminator = .{ .goto = first orelse return error.InvalidBody };
         // A cell that always panics has no reachable end marker.
         if (last) |end| {
-            const at = stmts.items.len;
-            const r = end.statements;
-            try stmts.appendSlice(a, b.statements[r.start..][0..r.len]);
-            try stmts.append(a, assignment(.ret, try zero(q.ts, .prim(.u32))));
-            end.statements = try range(at, stmts.items.len - at);
-            end.terminator = .return_;
+            if (c.fallible) {
+                // Only the marker sets the wrapper's completion flag. A ? or
+                // explicit return takes the normal exit and loses the trial.
+                end.terminator.call.dest = .of(.ret);
+                end.terminator.call.target = @as(g.Block, @fromBackingInt(std.math.cast(u32, blocks.len) orelse return error.GapBodySize));
+                storage[blocks.len] = .{ .statements = .{}, .origin = end.origin, .terminator = .return_ };
+            } else {
+                const at = stmts.items.len;
+                const r = end.statements;
+                try stmts.appendSlice(a, b.statements[r.start..][0..r.len]);
+                try stmts.append(a, assignment(.ret, try zero(q.ts, .prim(.u32))));
+                end.statements = try range(at, stmts.items.len - at);
+                end.terminator = .return_;
+            }
         }
-        b.blocks = blocks;
+        b.blocks = if (c.fallible and last != null) storage else blocks;
         b.statements = stmts.items;
         // An early return would commit a prefix and run the session's destructors.
         const order = try @import("../flow/order.zig").Order.init(a, b);
         for (order.blocks) |id| {
-            const block = &blocks[@backingInt(id)];
-            if (block != last and (block.terminator == .return_ or block.terminator == .tail_call)) {
+            const block = &storage[@backingInt(id)];
+            if (!c.fallible and block != last and (block.terminator == .return_ or block.terminator == .tail_call)) {
                 q.out.fault = "A return here would end the session. Leave the result as the last expression.";
                 return error.InvalidBody;
             }

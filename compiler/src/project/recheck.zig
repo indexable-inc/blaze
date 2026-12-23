@@ -157,3 +157,26 @@ test "project rechecks each import in the original module and sees the new error
     edit.original = "different";
     try t.expectError(error.SourceChanged, overlay(a, c, &.{edit}));
 }
+
+test "project retries the return type edit for an unhandled End error" {
+    const t = std.testing;
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const fixtures = @import("../rust/tests/ownership.zig");
+    var front: session.Session = try .init(a, &.{});
+    var product: @import("../rust/mono/mod.zig").Product = .{};
+    const dep = try @import("../rust/compile.zig").add(&front, fixtures.ending, &product, .rust2024, &.{});
+    const app = try @import("../rust/compile.zig").add(&front, fixtures.guard ++ "fn save(move file: Guard) {}", &product, .blaze2027, &.{.{ .name = "dep", .crate = dep }});
+    var db = try front.queries(1);
+    const report = try check.program(a, t.allocator, &db, &.{.{ .crate = app }}, .{}, null, .flow, null);
+    var rows: @import("rows.zig").Rows = .{ .a = a };
+    var out = std.Io.Writer.Allocating.init(a);
+    try @import("report.zig").diagnose(a, &out.writer, ".", "entry", report, &rows, &db);
+    try t.expectEqual(1, rows.tried);
+    try t.expectEqual(1, rows.items.items.len);
+    const row = rows.items.items[0];
+    try t.expect(std.mem.find(u8, row.message, "file.end()") != null);
+    try t.expectEqual(1, row.fixes.len);
+    try t.expect(row.fixes[0].outcome == .checks);
+}

@@ -285,7 +285,7 @@ pub fn try_format_gpu_info<'a>(
     let mut out = StackWriter::<1024>::new();
     writeln!(
         out,
-        "bfind-gpu compute kernels (crates/gpu · #[gpu::kernel] · workgroup_size={WORKGROUP_SIZE})"
+        "bfind-gpu compute kernels (packages/gpu · #[gpu::kernel] · workgroup_size={WORKGROUP_SIZE})"
     )?;
     for kid in KernelId::ALL {
         let desc = kid.entry_desc();

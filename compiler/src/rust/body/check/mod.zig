@@ -20,7 +20,7 @@ const Leaving = @import("leaving.zig").Leaving;
 const A = std.mem.Allocator;
 const T = ty.Term;
 const E = h.Expr;
-const TextChoices = @import("../lower/mod.zig").TextChoices;
+const Choices = @import("../lower/mod.zig").Choices;
 fn fill(a: A, comptime V: type, n: usize, value: V) ![]V {
     const col = try a.alloc(V, n);
     @memset(col, value);
@@ -34,10 +34,10 @@ pub fn check(a: A, ts: ty.Types, q: anytype, b: *const h.Body) !t.Typed {
 
 /// Share only while the database and global type interner remain unchanged.
 pub fn checkCached(a: A, ts: ty.Types, q: anytype, b: *const h.Body, cache: *types.solve.Cache) !t.Typed {
-    return checkWithText(a, ts, q, b, cache, null);
+    return checkWithChoices(a, ts, q, b, cache, null);
 }
 
-pub fn checkWithText(a: A, ts: ty.Types, q: anytype, b: *const h.Body, cache: *types.solve.Cache, choices: ?*TextChoices) !t.Typed {
+pub fn checkWithChoices(a: A, ts: ty.Types, q: anytype, b: *const h.Body, cache: *types.solve.Cache, choices: ?*Choices) !t.Typed {
     var c = try initContext(a, ts, q, b, cache);
     c.choices = choices;
     c.run() catch |err| {
@@ -156,7 +156,7 @@ pub fn Context(comptime Q: type) type {
         ts: ty.Types,
         q: Q,
         b: *const h.Body,
-        choices: ?*TextChoices = null,
+        choices: ?*Choices = null,
         table: types.infer.Table,
         cache: *types.solve.Cache,
         env: ?T = null,
@@ -255,7 +255,7 @@ pub fn Context(comptime Q: type) type {
         /// A gap that comes first still ends the body. A snapshot has to end where it began.
         pub fn tolerates(c: *const C, err: anyerror) bool {
             return c.failures.items.len != 0 and c.table.level == 0 and switch (err) {
-                error.OutOfMemory, error.Canceled, error.BorrowText => false,
+                error.OutOfMemory, error.Canceled, error.RelowerBody => false,
                 else => true,
             };
         }
@@ -313,6 +313,7 @@ pub fn Context(comptime Q: type) type {
             // A hint from a declared type has to show its parts.
             c.output = try calls.normalized(c, c.output);
             if (c.leaving) |l| c.output = try l.open(c, c.output);
+            const before = if (c.choices) |choices| choices.widen.count() else 0;
             for (if (c.leaving == null) c.b.contracts else &.{}) |clause| {
                 const e = clause.condition;
                 if (!clause.ensures) {
@@ -331,6 +332,7 @@ pub fn Context(comptime Q: type) type {
                 if (!try types.relate.eq(&c.table, actual, sig)) return c.fault(e, .mismatched_types, actual, sig);
             }
             _ = try c.expr(c.b.value, c.output);
+            if (c.choices) |choices| if (choices.widen.count() != before) return error.RelowerBody;
             try calls.solve(c, false);
             for (c.defaults.items) |v| {
                 const x = c.table.shallow(v);
@@ -344,7 +346,10 @@ pub fn Context(comptime Q: type) type {
             // What stays open may only be so because of what is wrong.
             if (c.failures.items.len != 0) return;
             try c.closeAll();
-            if (c.leaving != null) return calls.solve(c, false);
+            if (c.leaving != null) {
+                try calls.solve(c, false);
+                return @import("ending.zig").collect(c);
+            }
             for (c.b.contracts) |clause| if (clause.ensures) {
                 const e = clause.condition;
                 const def = c.b.exprs[@backingInt(e)].closure.def;
@@ -361,6 +366,7 @@ pub fn Context(comptime Q: type) type {
                 }
             };
             try c.writeback();
+            try @import("ending.zig").collect(c);
         }
 
         fn closeAll(c: *C) anyerror!void {
@@ -824,7 +830,54 @@ pub fn Context(comptime Q: type) type {
             if (c.leaving) |l| if (l.takes(c, e, expected)) return l.value(c, e);
             const value = try c.hinted(e, expected);
             const to = expected orelse return c.table.shallow(value);
+            if (value != to and to == c.output and try c.widenReturn(e, value, to)) return to;
             return ops.coerce(c, e, value, to) catch |err| if (c.tolerates(err)) .err else err;
+        }
+        /// Follow only tails and branch results. A local or argument can have the
+        /// function's output type without being returned.
+        fn returned(c: *const C, value: E) bool {
+            const body = c.success_body orelse return false;
+            var child = value;
+            var depth = c.depth;
+            while (child != body) {
+                if (depth == 0) return false;
+                depth -= 1;
+                const parent = c.stack[depth];
+                const node = c.b.exprs[@backingInt(parent)];
+                if (node == .return_) return node.return_.unwrap() == child;
+                if (node == .block) {
+                    if (node.block.tail.unwrap() != child) return false;
+                } else if (node == .if_) {
+                    if (node.if_.then != child and node.if_.else_.unwrap() != child) return false;
+                } else if (node == .match) {
+                    for (c.b.list(node.match.arms)) |arm| {
+                        if (arm.body == child) break;
+                    } else return false;
+                } else return false;
+                child = parent;
+            }
+            return true;
+        }
+        fn widenReturn(c: *C, e: E, value: T, to: T) !bool {
+            const choices = c.choices orelse return false;
+            const origin = c.b.expr_origins[@backingInt(e)];
+            if (c.b.editionAt(origin) != .blaze2027) return false;
+            const dst = c.ts.get(to);
+            if (dst != .adt or dst.adt.def != @import("../../items/error_set.zig").result(c.q)) return false;
+            const src = c.ts.get(try c.table.resolve(value));
+            if (src != .adt or src.adt.def != dst.adt.def) return false;
+            const from = c.ts.items(src.adt.args);
+            const into = c.ts.items(dst.adt.args);
+            if (from.len != 2 or into.len != 2) return false;
+            const set = c.q.lang(.error_union) orelse return false;
+            if (try @import("../../types/unions.zig").injection(c.ts, set, into[1].term(), from[1].term()) == null) return false;
+            if (!c.returned(e)) return false;
+            const tr = c.q.lang(.Try) orelse return false;
+            if (c.q.parent(c.q.lang(.branch) orelse return false) != tr or
+                c.q.parent(c.q.lang(.from_output) orelse return false) != tr) return false;
+            if (!try types.relate.eq(&c.table, from[0].term(), into[0].term())) return false;
+            // The next pass checks Try and FromResidual on the expanded calls.
+            return !(try choices.widen.getOrPut(c.a, origin.place)).found_existing;
         }
         pub fn hinted(c: *C, e: E, expected: ?T) anyerror!T {
             if (c.depth >= nesting.limit) return error.BodyDepth;
@@ -898,7 +951,7 @@ pub fn Context(comptime Q: type) type {
             if (c.choices) |choices| if (expected) |want| if (choices.pending.get(e)) |site| {
                 if (c.expectsText(want)) {
                     try choices.borrowed.put(c.a, site.literal, site.operands);
-                    return error.BorrowText;
+                    return error.RelowerBody;
                 }
             };
             const i = @backingInt(e);

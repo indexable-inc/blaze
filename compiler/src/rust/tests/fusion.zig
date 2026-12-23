@@ -15,13 +15,20 @@ test "rust.mono adjacent byte maps fuse" {
         \\impl<T> [T] { #[inline] fn len(&self)->usize{ptr_metadata(self as *const [T])} }
         \\#[rustc_inherit_overflow_checks]
         \\fn flip(x:&mut [u8], mask:u8){let mut i=0usize;while i<x.len(){x[i]^=mask;i+=1;} i=0;while i<x.len(){x[i]|=5;i+=1;}}
+        \\fn chain(x:&mut [u8], mask:u8){
+        \\    let mut i=0usize;while i<x.len(){x[i]^=mask;i+=1;}
+        \\    i=0;while i<x.len(){x[i]|=5;i+=1;}
+        \\    i=0;while i<x.len(){x[i]&=31;i+=1;}
+        \\}
         \\fn barrier(x:&mut [u8]){let mut i=0usize;while i<x.len(){x[i]^=1;i+=1;}x[0]=8;i=0;while i<x.len(){x[i]|=2;i+=1;}}
         \\fn prefix(x:&mut [u8],n:usize){let mut i=0usize;while i<x.len(){x[i]^=1;i+=1;}i=0;while i<n{x[i]|=8;i+=1;}}
         \\#[unsafe(no_mangle)] pub extern "C" fn main()->i32{
         \\    let mut x=[0u8;49];flip(&mut x,33);
         \\    let mut i=0usize;while i<49{if x[i]!=37{return 0;}i+=1;}
         \\    barrier(&mut x);if x[0]!=10 || x[48]!=38{return 0;}
-        \\    prefix(&mut x,1);if x[0]!=11 || x[48]!=39{return 0;} 37
+        \\    prefix(&mut x,1);if x[0]!=11 || x[48]!=39{return 0;}
+        \\    chain(&mut x,7);if x[0]!=13{return 0;}
+        \\    i=1;while i<49{if x[i]!=5{return 0;}i+=1;} 37
         \\}
     ;
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
@@ -38,7 +45,7 @@ test "rust.mono adjacent byte maps fuse" {
             if (op == .syscall and ssa.VectorOp.decode(aux) == .vstore128) maps += 1;
         }
     }
-    try std.testing.expectEqual(1, maps);
+    try std.testing.expectEqual(2, maps);
     var code = try @import("../code/native_test.zig").publish(a, &view);
     defer code.deinit();
     const run = try code.getFn(*const fn () callconv(.c) i32, product.entry);

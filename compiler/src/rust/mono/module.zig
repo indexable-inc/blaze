@@ -2,6 +2,7 @@
 //! code may do. `docs/plan/design/live-code.md` says why each rule is there.
 const std = @import("std");
 const ssa = @import("../../ir/ssa/mod.zig");
+const effect = @import("../effect.zig");
 const ty = @import("../types/ty.zig");
 const fold = @import("../types/fold.zig");
 const show = @import("../types/show.zig");
@@ -24,6 +25,14 @@ pub fn isGiven(name: S) bool {
     return false;
 }
 
+/// What a call of a given function counts as: what the same function of std counts as in a program. By name, because its
+/// declaration here need not carry std's marks.
+pub fn givenRow(name: S) ?effect.Row {
+    if (!isGiven(name)) return null;
+    if (std.mem.eql(u8, name, "panic_impl")) return effect.bit(.panic);
+    return if (std.mem.eql(u8, name, "__rust_dealloc")) 0 else effect.bit(.alloc);
+}
+
 /// The entry of a module, and what its image exports once it is made.
 pub const Module = struct {
     entry: Def,
@@ -36,7 +45,7 @@ pub const Module = struct {
 fn compiler() [32]u8 {
     const sources = @import("sources");
     var h = std.crypto.hash.Blake3.init(.{});
-    for ([_]S{ &sources.code, &sources.arm64, @import("../../store/pins.zig").library_digest }) |part| h.update(part);
+    for ([_]S{ &sources.code, &sources.native, @import("../../store/pins.zig").library_digest }) |part| h.update(part);
     var out: [16]u8 = undefined;
     h.final(&out);
     return std.fmt.bytesToHex(out, .lower);

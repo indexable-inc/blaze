@@ -1,6 +1,6 @@
 ---
 status: plan
-summary: "blaze-sql, typed SQL with no injection. A query is a const string checked at compile time against a schema made of Rust structs; its parameters are named (`$name`), bound by a record, and its row type is computed (`type_of!`). One sans-IO checker (parse, infer, render) in `crates/blaze-sql`, drivers for C SQLite (`crates/blaze-sqlite`) and Postgres (`crates/blaze-pg`, a sans-IO wire protocol). The checker and the drivers are built (the drivers not wired: nothing outside their tests calls them); the typed surface waits on its language pieces."
+summary: "blaze-sql, typed SQL with no injection. A query is a const string checked at compile time against a schema made of Rust structs; its parameters are named (`$name`), bound by a record, and its row type is computed (`type_of!`). One sans-IO checker (parse, infer, render) in `packages/sql`, drivers for C SQLite (`packages/sqlite`) and Postgres (`packages/pg`, a sans-IO wire protocol). The checker and the drivers are built (the drivers not wired: nothing outside their tests calls them); the typed surface waits on its language pieces."
 date: 2026-11-13
 ---
 # blaze-sql: typed SQL
@@ -43,14 +43,14 @@ reflection is preferred over macros (`reflection-first`).
 
 Three layers, one home each.
 
-1. **The checker**, `crates/blaze-sql`: `#![no_std]`, sans-IO, pure. `check(schema, text, alloc)`
+1. **The checker**, `packages/sql`: `#![no_std]`, sans-IO, pure. `check(schema, text, alloc)`
    lexes, parses one statement of the subset into `ast::Statement`, infers a `Description` (each
    parameter's name, type and nullability; each result column's name, type and nullability; what
    the statement returns), and `render(statement, backend)` writes the engine's text with the
    engine's placeholders and the order parameters bind in. It is ordinary code: the compiler runs
    it in const evaluation, a test runs it at run time.
-2. **Drivers.** `crates/blaze-sqlite`: C SQLite through `libsqlite3-sys`'s bundled amalgamation,
-   nothing of rusqlite. `crates/blaze-pg`: the Postgres v3 protocol as a sans-IO state machine
+2. **Drivers.** `packages/sqlite`: C SQLite through `libsqlite3-sys`'s bundled amalgamation,
+   nothing of rusqlite. `packages/pg`: the Postgres v3 protocol as a sans-IO state machine
    (bytes in, bytes and events out, deadlines on an injected clock), with a thin driver on bstd's
    `net` later. A driver prepares a checked statement once per connection, compares the engine's
    own description with ours, and stops on a difference with an error naming the statement and

@@ -95,7 +95,7 @@ every reader once.
 A blaze-edition member whose `[dependencies]` or `[dev-dependencies]` names `bstd` or the package
 `blaze-std` gets Cli rule 9, `toolchain-crate-named`, an error over the whole line including
 its newline: the line shadows the toolchain's bstd and can silently be another version. Its
-fix deletes the line (crates/blaze-report/src/frame/words.rs). A Rust-edition package that names bstd keeps
+fix deletes the line (packages/report/src/frame/words.rs). A Rust-edition package that names bstd keeps
 its line.
 
 ## Install

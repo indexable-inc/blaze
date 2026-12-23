@@ -23,38 +23,6 @@ about: compiler
 seen: 2026-12-21
 Any stderr triggers it. Trust the exit code and "Build Summary".
 
-## All Rust backends compile from LIR through one interface
-about: crates/blaze-emit, crates/blaze-tier
-holds: crates/blaze-tier/src/seam.rs has `Reference`
-Reference = oracle. Fast = baseline. Optimizer = AArch64 and x86-64 default.
-Selector refusal returns an error. No silent fallback.
-
-## The store core does no I/O, so simulation runs the real code
-about: crates/blaze-cas
-holds: crates/blaze-cas/src/plain/core.rs has `merge_holds_most`
-It emits effects and accepts completions. Compaction keeps eight bytes per surviving record in memory.
-
-## blaze-cli has a binary target and no library
-about: crates/blaze-cli
-holds: crates/blaze-cli/Cargo.toml has `[[bin]]`
-holds: crates/blaze-cli/Cargo.toml lacks `[lib]`
-Test it with `--bin blaze`, never `--lib`.
-
-## Effects are five words computed bottom-up
-about: crates/blaze-effects
-holds: crates/blaze-effects/src/lib.rs has `check_declared`
-panic, alloc, block, diverge, state. `state` comes from primitives such as a shared-to-mut cast, not from type names.
-
-## Linear values must be handed over on every normal path
-about: crates/blaze-flow, crates/blaze-ladder
-holds: docs/plan/design/linear.md has `#[blaze::consumes]`
-Add `Drop` only if abandoning the value on an error exit is valid. Never panic in `Drop`.
-
-## The status line is drawn from pure data
-about: crates/blaze-screen
-holds: crates/blaze-screen/src/lib.rs has `no_std`
-Drivers pass in the clock and write the bytes. Change this crate instead of printing from an engine stage.
-
 ## New internal crates may not use Rust's std
 holds: Cargo.toml has `std = "bstd"`
 Exempt crates are listed under `std-allow-rust`, which only shrinks.
@@ -72,19 +40,9 @@ holds: compiler/library.patch has `src/sys/world.rs`
 `std/src/sys/world.rs` in `compiler/library.patch`, installed around each test that `footprint` calls fixed.
 
 ## LIR passes that emit blocks out of order must patch forward operands
-about: crates/blaze-lir/src/simplify
-holds: crates/blaze-lir/src/simplify/dce.rs has `copy_remapped_with_fixups`
+about: packages/lir/src/simplify
+holds: packages/lir/src/simplify/dce.rs has `copy_remapped_with_fixups`
 `val_map[old]` can still be empty. Use that function; never leave a zero operand.
-
-## Export-only LIR is stored under its own key
-about: crates/blaze-cli/src/build
-holds: crates/blaze-cli/src/build/walk_cache.rs has `lir_stub_ptr_key`
-So `run` and `test` never load a stub. A missing payload at link time is an error, not a re-lower.
-
-## macOS binaries need chained fixups
-about: crates/blaze-launcher
-holds: .cargo/config.toml has `fixup_chains`
-The older format rebases about 50,000 pointers before `main`.
 
 ## Replace a macOS binary by deleting it first
 seen: 2026-11-30
@@ -101,40 +59,10 @@ Across 53 related crates, sharing by crate key would save 7–10% of instruction
 features and versions prevent most hits. Target same-root rebuilds. Instances independent
 of root items account for 85% of instructions.
 
-## Fetching published records is off unless asked for
-about: crates/blaze-remote
-holds: crates/blaze-cli/src/store/take.rs has `FRESH_NS`
-`--origin` with `--origin-key` turns it on. Signatures are checked once before workers start.
-
-## HTTP/3 serves anonymous public reads only
-about: crates/blaze-http/src/h3
-holds: crates/blaze-remote/src/http3.rs has `Routed`
-Signed requests stay on HTTP/1.1. A failed QUIC handshake is an error naming the host.
-
 ## rustc_lexer is overwritten on every toolchain bump
-about: crates/rustc_lexer
+about: packages/rustc_lexer
 holds: Cargo.toml has `std-vendored-upstream`
 Edits there are lost unless the bump script changes too.
-
-## Status regions leak into scrollback, not the visible screen
-about: crates/blaze-screen
-seen: 2026-11-30
-Test in a detached tmux and read `tmux capture-pane -p -S -300`.
-
-## Process start time is wrong for the last command of a zsh script
-about: crates/blaze-cli/src/engine_check.rs
-seen: 2026-11-26
-zsh execs it without forking, so it inherits the shell's birth time. A 1.2 ms check printed 4.3 s. Use a monotonic clock from `main`.
-
-## A fresh Maker per export wave is slower and wrong
-about: crates/blaze-cli/src/engine_export.rs
-seen: 2026-11-26
-Tried and reverted: 18.4 s became 22.1 s and a cross-crate `#[track_caller]` closure became a stub. Keep one per worker.
-
-## Removing Wasmtime does not speed up a warm check
-about: crates/blaze-cli
-seen: 2026-11-26
-Tried: `--version` stayed at 3.2 ms. macOS process start alone is about 2 ms.
 
 ## The homes checker requires a Cargo.toml even for Zig modules
 about: tools/homes.txt compiler
@@ -191,13 +119,13 @@ handed in. Neither reports an error of a cleanup that runs by itself: only a cal
 docs/plan/design/end-of-a-value.md. Forms, tests and limits: compiler/src/rust/extensions.md.
 docs/plan/design/linear.md describes the older compiler.
 
-## crates/ holds three things: bstd, the older compiler, and apps
-about: crates, library, apps, scripts
-holds: Cargo.toml has `"crates/harness/harness"`
+## packages/ holds every package, and the older compiler is gone
+about: packages, crates, catalog, library, apps, scripts, examples
+holds: Cargo.toml has `"packages/harness/harness"`
 seen: 2026-12-23
-bstd reaches about 80 crates and the older compiler about 100 more. The rest are apps (harness, shell, UI, CAD) and tools.
-All are in one workspace. `library/` and `scripts/` are gone.
-The plan is to delete the older compiler and to keep bstd.
+One folder each: libraries, apps (harness, shell, UI, CAD) and, with only a `package.bl`, tools pinned at a commit elsewhere.
+`crates/`, `catalog/`, `examples/`, `library/`, `apps/` and `scripts/` are gone. A folder has no `blaze-` prefix, the crate in it still has.
+What was `blaze-std` is `packages/bstd`. It is being split into packages: docs/plan/design/packages.md.
 
 ## A `zig build` with no CPU time for minutes hangs and does not wait
 about: compiler
@@ -213,3 +141,12 @@ the parent's clock and private directory. A missing completion discards the pass
 bytes and permissions. The child's `.passed` records whether `main` can observe anything else. Check that file and
 the harness's shared groups before assuming that every successful start can be skipped.
 
+## Process start time is wrong for the last command of a zsh script
+about: compiler, timing, zsh
+seen: 2026-11-26
+zsh execs it without forking, so it inherits the shell's birth time. A 1.2 ms check printed 4.3 s. Use a monotonic clock from `main`.
+
+## Linear values must be handed over on every normal path
+about: compiler, linear, drop
+holds: docs/plan/design/linear.md has `#[blaze::consumes]`
+Add `Drop` only if abandoning the value on an error exit is valid. Never panic in `Drop`.

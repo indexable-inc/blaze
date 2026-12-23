@@ -99,9 +99,9 @@ const Cell = struct {
     tail: ?u32 = null,
     items: std.ArrayList(Item) = .empty,
 
-    fn read(a: A, symbols: *Symbols, text: S, index: usize) !Cell {
+    fn read(a: A, symbols: *Symbols, text: S, index: usize, cli: bool) !Cell {
         if (std.mem.startsWith(u8, text, "#!") or std.mem.startsWith(u8, text, "\xef\xbb\xbf")) return error.UnsupportedCellHeader;
-        var tokens = try lex(a, symbols, text, .rust2024);
+        var tokens = try lex(a, symbols, text, if (cli) .blaze2027 else .rust2024);
         for (tokens.tags, 0..) |tag, i| {
             if (tag != .ident and tag != .raw_ident) continue;
             const name = symbols.get(tokens.text.at(i));
@@ -109,9 +109,9 @@ const Cell = struct {
         }
         var cell: Cell = .{};
         var parsed = try parse(a, &tokens, .stmts, 0);
-        if (parsed.node == .none) {
+        if (parsed.node == .none or parsed.tree.faults().len != 0) {
             // Accept a final let without a semicolon. The newline ends any line comment.
-            tokens = try lex(a, symbols, try std.mem.concat(a, u8, &.{ text, "\n;" }), .rust2024);
+            tokens = try lex(a, symbols, try std.mem.concat(a, u8, &.{ text, "\n;" }), if (cli) .blaze2027 else .rust2024);
             parsed = try parse(a, &tokens, .stmts, 0);
             cell.semi = true;
         }
@@ -136,9 +136,28 @@ const Cell = struct {
     }
 };
 
+pub fn syntaxMessage(a: A, input: S, cli: bool) !S {
+    const symbols = try a.create(Symbols);
+    try symbols.init(a);
+    defer symbols.deinit();
+    const tokens = try lex(a, symbols, input, if (cli) .blaze2027 else .rust2024);
+    const parsed = try parse(a, &tokens, .stmts, 0);
+    const faults = parsed.tree.faults();
+    if (faults.len != 0) return faults[0].message;
+    return "Write complete statements and optionally a final expression.";
+}
+
 /// The caller owns the arena. A transient result is borrowed for Debug inside
 /// the match, before the scrutinee's temporaries go away.
 pub fn generateWithTransient(a: A, cells: []const S, prelude: S, transient: []const bool) !Source {
+    return body(a, cells, prelude, transient, false);
+}
+
+pub fn generateCli(a: A, cells: []const S, prelude: S, transient: []const bool) !Source {
+    return body(a, cells, prelude, transient, true);
+}
+
+fn body(a: A, cells: []const S, prelude: S, transient: []const bool, cli: bool) !Source {
     if (cells.len == 0 or (transient.len != 0 and transient.len != cells.len)) return error.InvalidCellSyntax;
     if (cells.len > limit / @sizeOf(Source.Range) or prelude.len > limit) return error.SessionTooLarge;
     const symbols = try a.create(Symbols);
@@ -150,12 +169,12 @@ pub fn generateWithTransient(a: A, cells: []const S, prelude: S, transient: []co
     var indices: std.AutoHashMapUnmanaged(Key, usize) = .empty;
     var out: std.ArrayList(u8) = .empty;
     try out.appendSlice(a, prelude);
-    try out.appendSlice(a, "\nfn __blaze_body(__blaze_slots: *const *mut u8, __blaze_report: *mut __BlazeReport) -> u32 {\n");
+    try out.appendSlice(a, if (cli) "\nfn __blaze_body(__blaze_slots: *const *mut u8, __blaze_report: *mut __BlazeReport, mut __blaze_complete: bool) -> Result<(), blaze_rows::Error> {\n" else "\nfn __blaze_body(__blaze_slots: *const *mut u8, __blaze_report: *mut __BlazeReport) -> u32 {\n");
     var depth: usize = 1;
     var result: ?S = null;
     for (cells, 0..) |text, i| {
         if (out.items.len > limit or text.len > limit - out.items.len) return error.SessionTooLarge;
-        const cell = try Cell.read(a, symbols, text, i);
+        const cell = try Cell.read(a, symbols, text, i, cli);
         if (cell.scope and i != 0) {
             try out.appendSlice(a, "{\n");
             depth += 1;
@@ -205,7 +224,7 @@ pub fn generateWithTransient(a: A, cells: []const S, prelude: S, transient: []co
         }
         try out.appendSlice(a, if (cell.semi) "\n;\n" else "\n");
     }
-    try out.appendSlice(a, "__blaze_end();\n0\n");
+    try out.appendSlice(a, if (cli) "__blaze_end(mut __blaze_complete)\n" else "__blaze_end();\n0\n");
     if (out.items.len > limit or depth > limit - out.items.len) return error.SessionTooLarge;
     try out.appendNTimes(a, '}', depth);
     return .{ .text = out.items, .result = result, .starts = starts, .ranges = ranges };

@@ -3,7 +3,7 @@ status: plan
 summary: "Graphs, trees with parents and caches: one Pool owns the nodes and a link is an Id that the pool opens. A dead id is an error and never another node."
 date: 2026-12-23
 phase: partial
-built: [crates/blaze-pool/src/lib.rs, crates/blaze-ecs/src/id.rs]
+built: [packages/pool/src/lib.rs, packages/ecs/src/id.rs]
 ---
 # Pools and links
 
@@ -32,7 +32,7 @@ assert!(tree.get(leaf).is_none());
 
 ## Today
 
-[Pool](../../../crates/blaze-pool/src/lib.rs) owns its nodes in one growable block.
+[Pool](../../../packages/pool/src/lib.rs) owns its nodes in one growable block.
 The caller supplies the allocator. An `Id<T>` can be copied and sent without sending the node.
 Every lookup checks the whole id and whether the slot is occupied.
 
@@ -45,13 +45,13 @@ Every lookup checks the whole id and whether the slot is occupied.
   It borrows four bytes of scratch space per slot from the allocator. Allocation failure leaves the pool unchanged.
   Dropping the pool frees all remaining nodes.
 
-[Entity](../../../crates/blaze-ecs/src/id.rs) shares packing, unpacking and generation retirement.
+[Entity](../../../packages/ecs/src/id.rs) shares packing, unpacking and generation retirement.
 Its public raw format gives 32 bits each to slot and generation and reserves zero for null.
 Using pool ids directly would require changing that format and the stable ids of built-in entities.
 
 ## What keeps an old link dead
 
-The [boundary tests](../../../crates/blaze-pool/src/tests.rs) cover each field, from low to high.
+The [boundary tests](../../../packages/pool/src/tests.rs) cover each field, from low to high.
 
 - **32 slot bits.** All ones ends a list. With 4,294,967,295 slots and none reusable, `add` returns
   `SlotsFull`. Memory or address space can run out earlier, reported as `Allocation`.

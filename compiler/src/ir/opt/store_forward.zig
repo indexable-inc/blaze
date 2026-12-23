@@ -125,30 +125,37 @@ pub const StoreTable = struct {
 pub const EscapeScan = struct {
     f: *Function,
     slots: l1.DenseBitset,
-    candidate: l1.DenseBitset,
+    ops: []const ssa.Op,
     base: []const ValueId,
-    canon: ?[]const ValueId,
-    inline fn use(self: @This(), v: ValueId) void {
-        if (self.canon) |map| {
-            if (self.candidate.get(v)) self.slots.clear(self.base[v]);
-            if (self.candidate.get(map[v])) self.slots.clear(self.base[map[v]]);
-        } else {
-            self.slots.clear(v);
-            self.candidate.clear(v);
-        }
+
+    pub fn direct(f: *Function, slots: l1.DenseBitset) void {
+        const ops = f.insts.items(.op);
+        for (ops, 0..) |op, i| if (op == .stack_alloc) {
+            slots.set(i);
+        };
+        const proof = EscapeScan{ .slots = slots, .ops = ops, .base = f.insts.items(.lhs), .f = f };
+        proof.scan();
     }
-    pub fn scan(self: @This(), comptime final: bool) void {
-        for (self.f.insts.items(.op), self.base, self.f.insts.items(.rhs), self.f.insts.items(.aux), 0..) |op, a, b, c, id| {
+
+    // A dead address doesn't escape. Any surviving use of a derived
+    // address (even another GEP) disqualifies its immediate stack base.
+    inline fn indirect(self: @This(), v: ValueId) void {
+        if (self.ops[v] == .gep) self.slots.clear(self.base[v]);
+    }
+
+    inline fn use(self: @This(), v: ValueId) void {
+        self.slots.clear(v);
+        self.indirect(v);
+    }
+
+    fn scan(self: @This()) void {
+        for (self.ops, self.base, self.f.insts.items(.rhs), self.f.insts.items(.aux)) |op, a, b, c| {
             switch (op) {
                 .param, .argument_area, .stack_alloc, .block, .atomic_fence, .nop, .trap, .jump, .unwind, .caught, .const_u64, .str_ptr, .fn_ptr, .global_addr, .extern_addr, .thread_addr => {},
 
-                .load8, .load16, .load32, .load64 => if (final) self.use(a),
-                .store8, .store16, .store32, .store64 => {
-                    if (final) self.use(a);
-                    self.use(b);
-                },
-                .gep => {
-                    if (final or !self.candidate.get(id)) self.use(a);
+                .load8, .load16, .load32, .load64 => self.indirect(a),
+                .store8, .store16, .store32, .store64, .gep => {
+                    self.indirect(a);
                     self.use(b);
                 },
                 .phi => {

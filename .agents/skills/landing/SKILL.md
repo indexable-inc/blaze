@@ -30,7 +30,7 @@ Stage only the agreed files and review the staged diff. Credit diagnoses, sugges
 
 If you cannot test a system that the change can break, label the PR `ci:windows`, `ci:macos`, `ci:linux` or `ci:all`: all tests then run there before the merge. Else they run [on main](../../../docs/harness.md#ci), one run at a time, newest commit next.
 
-For a change in `crates/` run `blaze test DIR` for the affected crates. Run `dev gate` for the native compiler.
+For a change in `packages/` run `blaze test DIR` for the affected crates. Run `dev gate` for the native compiler.
 
 From a clean checkout run `dev land "Title" body.md` ([workflow](../../../AGENTS.md#work), [contributing](../../../docs/contributing.md#landing-a-change)). It merges main in, runs `zig build quick` (format, layers, type checks for every system) if `compiler/` or `tools/` changed, pushes the branch, opens the PR and squash-merges it as admin. It starts over when main moved.
 

@@ -16,7 +16,7 @@ built: [compiler/src/project/live_session.zig, compiler/src/rust/mono/cell.zig, 
 [6] files.iter().filter(big).count()
 ```
 
-Today each cell starts a process and replays the declarations before it, so `let` keeps only literals. An agent that has read a
+When a live host is unavailable, each cell starts a process and replays the declarations before it, so `let` keeps only literals. An agent that has read a
 large input must read it again for each question. That costs time, and tokens for every workaround.
 
 ## The meaning: one function that grows
@@ -59,7 +59,9 @@ and gets no slot. New functions and local types get a new scope. Replacing an im
 a fresh type for later constructions. Existing values retain their original type. Field migration is still planned.
 
 The library writer targets Apple silicon on macOS. Compilation and the
-[entry tests](../../../compiler/src/project/live_session_test.zig) are pending. The command line still uses replay.
+[entry tests](../../../compiler/src/project/live_session_test.zig) are pending. The [shared runner](../../../compiler/src/cli/cell.zig) connects all three clients.
+The [session server](../../../compiler/src/cli/live_server.zig) holds a named session across invocations.
+Live CLI bodies use Blaze 2027 and a completion flag so a `?` can return without committing the cell.
 
 ## A cell happens entirely or not at all
 
@@ -133,6 +135,7 @@ extern "C" fn cell(slots: *const *mut u8, report: *mut Report) -> u32   // 0 don
 struct Slot { id: u32, size: usize, align: usize }                      // new ones, sent before the call
 ```
 
+The report becomes a [sample](session-layers.md#a-value-is-described-not-printed) instead of text.
 The host never looks inside a slot. Code that drops or shows a value is in the cell that does it.
 At session end the process exits without running destructors. Undo also discards a process without dropping its values.
 
@@ -149,13 +152,14 @@ Slot IDs start at zero and grow by one. Alignment is a nonzero power of two. The
 sets length to zero. The cell fills it with the shown bytes and sets length. The compiler assigns names such as `r7`.
 
 The [wire format](../../../compiler/src/project/live_wire.zig) has one outstanding request. Each frame starts with a
-little-endian u32 byte count. A run carries the path, new slots, CPU milliseconds, memory bytes and output bytes.
+little-endian u32 byte count. A run carries the path, new slots, CPU and wall milliseconds, memory bytes and output bytes.
 Undo, state and quit carry only their tag. Replies include status, undo depth, peak resident bytes, slot descriptions,
-shown bytes and combined stdout and stderr. At most 4096 slots and 1 MiB of shown and printed bytes together.
+shown bytes and combined stdout and stderr. At most 4096 slots and 64 MiB of shown and printed bytes together.
 A malformed frame ends the session. Closing the request stream also ends it.
 
 Only the active process reads commands. The parent drains the trial's output before it agrees to commit.
-Undo exits the child and its parent answers. At depth eight the next commit tells the oldest parent to exit.
+For requests through a session server the parent sends a prepared reply and waits for commit or cancellation.
+A disconnected worker cancels its outstanding trial. Undo exits the child and its parent answers. At depth eight the next commit tells the oldest parent to exit.
 The launcher waits for a supervisor that holds no command stream. On Linux it also reaps orphaned snapshots.
 
 The CPU timer counts user and kernel time. Linux caps address space and requires Landlock signal scopes (ABI 6).
@@ -168,7 +172,7 @@ ended before the cell returns. Avoid Objective-C initialization, Foundation and 
 Raw system calls from unsafe code can bypass the fork hooks. The host cannot infer external effects from a return code.
 
 Run `zig build test-live-host` in `compiler/` to exercise the host with hand-written shared libraries.
-Runtime checks on both systems and the three front-end integrations are pending.
+That step also exercises the REPL and two named sessions on Apple silicon. Runtime checks on both systems are pending.
 
 ## Fast enough to be the first choice
 
