@@ -210,7 +210,7 @@ fn Pass(comptime Q: type) type {
         fn audited(s: *S, out: g.Body) !g.Body {
             if (!@import("builtin").is_test) return out;
             const audit = @import("audit.zig");
-            for (s.nodes.items) |node| if (node.whole) {
+            for (s.nodes.items) |node| if (node.whole and !s.facts.contexts.contains(node.t)) {
                 audit.skip(.drop_with);
                 return out;
             };
