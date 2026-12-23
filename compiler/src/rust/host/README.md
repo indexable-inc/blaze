@@ -150,6 +150,29 @@ it says as an output for checking only: `Output.without` names the libraries, al
   (`include!`, `env!`) is the fault `missing_library`.
 - it cannot tell whether an installed library is new enough for the features that the crate asks for.
 
+## What refuses it on Linux
+
+No namespaces: Ubuntu since 23.10 keeps them from a program without an AppArmor profile, so they
+would work in CI and fail on a person's machine. Landlock (version 3, Linux 6.2) and seccomp need no
+right. A system without Landlock 3 runs no script: `GapLandlock`. `linux_acts.zig` tries each row for
+real, once free and once confined, and `zig build test` runs it on both Linux machines of CI.
+
+| rule | by |
+|---|---|
+| read only sources, `OUT_DIR` and grants; also through links, `..` and `/proc` | Landlock |
+| write, truncate, make, move, link and remove only below `OUT_DIR` | Landlock |
+| start only programs that a grant names | Landlock; the loader is one, so libraries are granted by file |
+| learn nothing about other files (`stat`, `statx`, `access`, `readlink`, `chdir`) | seccomp asks the supervisor |
+| no file opened as a mere place (`O_PATH`), which Landlock does not judge | seccomp |
+| modes and times change only below `OUT_DIR`, never to setuid or setgid | seccomp asks the supervisor |
+| no signal outside the run | seccomp asks the supervisor, which is the reaper of the run |
+| no network, and no socket of any kind | seccomp |
+| no trace, foreign limits, namespace, mount, file in memory or `io_uring` | seccomp |
+
+The supervisor (`linux_answers.zig`) opens the named file itself and asks the system about what it
+opened, so a path that the guest changes meanwhile changes nothing. A directory above a granted one
+has the same answer on every machine, as on macOS.
+
 ## Corpus outputs
 
 `zig build host-scripts && zig-out/bin/blaze-ladder --scripts ~/.blaze/corpus` compiles and runs

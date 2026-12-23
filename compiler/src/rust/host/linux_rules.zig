@@ -1,0 +1,195 @@
+//! What the Linux kernel refuses a confined program, without any privilege: files by Landlock, calls by a seccomp
+//! filter. No namespaces, because Ubuntu since 23.10 keeps them from programs without a profile.
+const std = @import("std");
+const builtin = @import("builtin");
+const linux = std.os.linux;
+const A = std.mem.Allocator;
+const S = []const u8;
+
+/// What Landlock can refuse. The rights of its third version, which are the lowest 15 bits.
+pub const Rights = packed struct(u64) {
+    execute: bool = false,
+    write_file: bool = false,
+    read_file: bool = false,
+    read_dir: bool = false,
+    remove_dir: bool = false,
+    remove_file: bool = false,
+    make_char: bool = false,
+    make_dir: bool = false,
+    make_reg: bool = false,
+    make_sock: bool = false,
+    make_fifo: bool = false,
+    make_block: bool = false,
+    make_sym: bool = false,
+    refer: bool = false,
+    truncate: bool = false,
+    _: u49 = 0,
+
+    pub const all: u64 = (1 << 15) - 1;
+    pub const read: Rights = .{ .read_file = true, .read_dir = true };
+    /// A directory of its own: anything but devices and sockets.
+    pub const own: Rights = .{ .write_file = true, .read_file = true, .read_dir = true, .remove_dir = true, .remove_file = true, .make_dir = true, .make_reg = true, .make_sym = true, .refer = true, .truncate = true };
+};
+/// Everything at and below `path`.
+pub const Grant = struct { path: [*:0]const u8, rights: Rights, required: bool = false };
+
+/// Where a child failed before it became the program.
+pub const Step = enum(u32) { rules, path, privileges, landlock, filter, start };
+
+/// Of Landlock, 0 where the system has none.
+pub fn version() usize {
+    const ask_version = 1;
+    const got = linux.syscall3(.landlock_create_ruleset, 0, 0, ask_version);
+    return if (linux.errno(got) == .SUCCESS) got else 0;
+}
+/// The third is the first that keeps a program from truncating files.
+pub fn supported() bool {
+    return version() >= 3;
+}
+
+pub const Landlock = union(enum) { done, failed: struct { step: Step, result: usize } };
+/// Confines the calling thread for good. Only system calls, as after a fork no other code is safe.
+pub fn landlock(grants: []const Grant) Landlock {
+    const handled: u64 = Rights.all;
+    const set = linux.syscall3(.landlock_create_ruleset, @intFromPtr(&handled), @sizeOf(u64), 0);
+    if (linux.errno(set) != .SUCCESS) return .{ .failed = .{ .step = .rules, .result = set } };
+    for (grants) |g| {
+        const opened = linux.open(g.path, .{ .PATH = true, .CLOEXEC = true }, 0);
+        if (!g.required and linux.errno(opened) == .NOENT) continue;
+        if (linux.errno(opened) != .SUCCESS) return .{ .failed = .{ .step = .path, .result = opened } };
+        // The kernel reads twelve bytes, without padding.
+        var rule: [12]u8 = undefined;
+        std.mem.writeInt(u64, rule[0..8], @bitCast(g.rights), .native);
+        std.mem.writeInt(i32, rule[8..12], @intCast(opened), .native);
+        const beneath = 1;
+        const added = linux.syscall4(.landlock_add_rule, set, beneath, @intFromPtr(&rule), 0);
+        if (linux.errno(added) != .SUCCESS) return .{ .failed = .{ .step = .path, .result = added } };
+        _ = linux.close(@intCast(opened));
+    }
+    const kept = linux.prctl(@backingInt(linux.PR.SET_NO_NEW_PRIVS), 1, 0, 0, 0);
+    if (linux.errno(kept) != .SUCCESS) return .{ .failed = .{ .step = .privileges, .result = kept } };
+    const done = linux.syscall2(.landlock_restrict_self, set, 0);
+    if (linux.errno(done) != .SUCCESS) return .{ .failed = .{ .step = .landlock, .result = done } };
+    _ = linux.close(@intCast(set));
+    return .done;
+}
+
+/// Zig's own list of these does not compile.
+pub const architecture: u32 = switch (builtin.cpu.arch) {
+    .x86_64 => 0xC000003E,
+    .aarch64 => 0xC00000B7,
+    else => @compileError("no programs are built here"),
+};
+
+pub const Filter = extern struct {
+    code: u16,
+    yes: u8 = 0,
+    no: u8 = 0,
+    value: u32,
+
+    pub const load = 0x20; // BPF_LD | BPF_W | BPF_ABS
+    pub const equal = 0x15; // BPF_JMP | BPF_JEQ | BPF_K
+    pub const any = 0x45; // BPF_JMP | BPF_JSET | BPF_K
+    pub const end = 0x06; // BPF_RET | BPF_K
+    pub const allow: Filter = .{ .code = end, .value = linux.SECCOMP.RET.ALLOW };
+    pub const deny: Filter = refuse(.PERM);
+    /// SECCOMP_RET_USER_NOTIF: `linux_answers.zig` answers it.
+    pub const ask: Filter = .{ .code = end, .value = 0x7fc00000 };
+    pub fn refuse(e: linux.E) Filter {
+        return .{ .code = end, .value = linux.SECCOMP.RET.ERRNO | @as(u32, @backingInt(e)) };
+    }
+    /// The low half of an argument.
+    pub fn argument(i: u32) Filter {
+        return .{ .code = load, .value = 16 + 8 * i };
+    }
+    /// Skips the next `skip` when the number is not this one.
+    pub fn call(number: linux.SYS, skip: u8) Filter {
+        return .{ .code = equal, .no = skip, .value = @intCast(@backingInt(number)) };
+    }
+};
+/// Ends a program that calls as one of another processor, and leaves the call's number to the rest.
+pub const head = [_]Filter{
+    .{ .code = Filter.load, .value = 4 },
+    .{ .code = Filter.equal, .yes = 1, .value = architecture },
+    .{ .code = Filter.end, .value = linux.SECCOMP.RET.KILL_PROCESS },
+    .{ .code = Filter.load, .value = 0 },
+};
+/// The same answer to each call that `names` holds. Arm64 never had the older ones.
+pub fn each(a: A, out: *std.ArrayList(Filter), comptime names: S, answer: Filter) !void {
+    @setEvalBranchQuota(400_000);
+    comptime var it = std.mem.tokenizeAny(u8, names, " \n");
+    inline while (comptime it.next()) |name| {
+        if (!@hasField(linux.syscalls.X64, name) and !@hasField(linux.syscalls.Arm64, name)) @compileError("no system call " ++ name);
+        if (@hasField(linux.SYS, name)) try out.appendSlice(a, &.{ Filter.call(@field(linux.SYS, name), 1), answer });
+    }
+}
+/// What the kernel answers to a call with these words of `seccomp_data`.
+pub fn judge(program: []const Filter, data: [16]u32) error{InvalidFilter}!u32 {
+    var word: u32 = 0;
+    var at: usize = 0;
+    while (at < program.len) : (at += 1) {
+        const f = program[at];
+        switch (f.code) {
+            Filter.load => word = data[f.value / 4],
+            Filter.equal => at += if (word == f.value) f.yes else f.no,
+            Filter.any => at += if (word & f.value != 0) f.yes else f.no,
+            Filter.end => return f.value,
+            else => return error.InvalidFilter,
+        }
+    }
+    return error.InvalidFilter;
+}
+
+/// No list names a socket, a trace, a key, a mount, a namespace, a file in memory, or a ring of requests, which would
+/// go around this filter. What no list names is refused.
+const free =
+    \\read write readv writev pread64 pwrite64 preadv pwritev preadv2 pwritev2 creat close
+    \\close_range lseek fstat fchdir getcwd getdents getdents64 mkdir mkdirat rmdir unlink unlinkat rename renameat
+    \\renameat2 link linkat symlink symlinkat truncate ftruncate fallocate fsync fdatasync sync_file_range fadvise64
+    \\readahead copy_file_range sendfile splice tee flock fcntl dup dup2 dup3 pipe pipe2 umask fchown fstatfs
+    \\fgetxattr fsetxattr flistxattr
+    \\poll ppoll select pselect6 epoll_create epoll_create1 epoll_ctl epoll_wait epoll_pwait epoll_pwait2 eventfd
+    \\eventfd2 timerfd_create timerfd_settime timerfd_gettime signalfd signalfd4
+    \\mmap munmap mprotect mremap madvise msync mincore mlock mlock2 munlock brk membarrier get_mempolicy
+    \\futex futex_waitv set_robust_list get_robust_list set_tid_address rseq sched_yield sched_getaffinity
+    \\sched_getparam sched_getscheduler exit exit_group wait4 waitid restart_syscall rt_sigaction
+    \\rt_sigprocmask rt_sigreturn rt_sigpending rt_sigsuspend rt_sigtimedwait sigaltstack pause alarm getitimer
+    \\setitimer timer_create timer_settime timer_gettime timer_getoverrun timer_delete nanosleep clock_nanosleep
+    \\clock_gettime clock_getres gettimeofday time times getrusage getrlimit setrlimit getpid getppid gettid getpgid
+    \\getpgrp getsid getuid geteuid getgid getegid getresuid getresgid getgroups getpriority uname sysinfo getcpu
+    \\getrandom prctl arch_prctl
+;
+/// Landlock does not see these: they give or change what a file is, not what it holds, or reach a process.
+const asked =
+    \\stat lstat newfstatat statx access faccessat faccessat2 readlink readlinkat chdir
+    \\chmod fchmodat fchmodat2 utimensat kill tkill tgkill
+;
+/// Only for a guest that is a program, which may start others where its grants say so.
+const processes = "execve fork vfork setpgid setsid";
+
+/// Of a build script or a macro.
+pub fn guest(a: A, program: bool) ![]const Filter {
+    var out: std.ArrayList(Filter) = .empty;
+    try out.appendSlice(a, &head);
+    try each(a, &out, free, .allow);
+    try each(a, &out, asked, .ask);
+    if (program) try each(a, &out, processes, .allow);
+    const namespaces = 0x7E020000;
+    const foreign_rights = 0o6000;
+    const path: u32 = @bitCast(linux.O{ .PATH = true });
+    // Both hide their flags in memory, and libc knows how to do without them.
+    try each(a, &out, "clone3 openat2", Filter.refuse(.NOSYS));
+    try out.appendSlice(a, &.{ Filter.call(.clone, 5), .argument(0), .{ .code = Filter.any, .yes = 2, .value = namespaces }, .{ .code = Filter.any, .no = @intFromBool(!program), .value = linux.CLONE.THREAD }, .allow, .deny });
+    // Landlock lets everyone open a file as a mere place, and from there ask what it is.
+    try out.appendSlice(a, &.{ Filter.call(.openat, 4), .argument(2), .{ .code = Filter.any, .yes = 1, .value = path }, .allow, .deny });
+    if (@hasField(linux.SYS, "open")) try out.appendSlice(a, &.{ Filter.call(@field(linux.SYS, "open"), 4), .argument(1), .{ .code = Filter.any, .yes = 1, .value = path }, .allow, .deny });
+    try out.appendSlice(a, &.{ Filter.call(.fchmod, 4), .argument(1), .{ .code = Filter.any, .yes = 1, .value = foreign_rights }, .allow, .deny });
+    // Its own limits, which it can only lower.
+    try out.appendSlice(a, &.{ Filter.call(.prlimit64, 4), .argument(0), .{ .code = Filter.equal, .no = 1, .value = 0 }, .allow, .deny });
+    // What libc and std ask of an open file: whether it is a terminal, its bytes, and two flags.
+    const questions = [_]u32{ 0x5401, 0x5413, 0x541B, 0x5421, 0x5450, 0x5451 }; // TCGETS TIOCGWINSZ FIONREAD FIONBIO FIONCLEX FIOCLEX
+    try out.appendSlice(a, &.{ Filter.call(.ioctl, questions.len + 3), .argument(1) });
+    for (questions, 0..) |q, i| try out.append(a, .{ .code = Filter.equal, .yes = @intCast(questions.len - i), .value = q });
+    try out.appendSlice(a, &.{ Filter.refuse(.NOTTY), .allow, .deny });
+    return out.items;
+}

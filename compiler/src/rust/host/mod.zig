@@ -318,7 +318,9 @@ pub const server = @import("server.zig");
 test {
     _ = server;
 }
-test {}
+test {
+    if (builtin.os.tag == .linux) _ = @import("linux_answers.zig");
+}
 
 pub const Cache = @import("cache.zig").Cache;
 pub const Final = @import("cache.zig").Final;

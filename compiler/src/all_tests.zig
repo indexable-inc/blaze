@@ -190,6 +190,7 @@ comptime {
     _ = @import("rust/host/images.zig");
     _ = @import("rust/host/known.zig");
     _ = @import("rust/host/libraries.zig");
+    _ = @import("rust/host/linux_acts.zig");
     _ = @import("rust/host/macros.zig");
     _ = @import("rust/host/mod.zig");
     _ = @import("rust/host/modules.zig");
