@@ -1610,9 +1610,11 @@ impl<K, V, A: Allocator> BTreeMap<K, V, A> {
             (gap.leaf, entry)
         };
         self.len -= 1;
-        let mut dead = Detached(FixedVec::new());
-        self.rebalance(leaf, &mut dead);
-        dead.free(&*self.alloc);
+        if self.node_ref(leaf, 0).leaf().len() < MIN {
+            let mut dead = Detached(FixedVec::new());
+            self.rebalance(leaf, &mut dead);
+            dead.free(&*self.alloc);
+        }
         entry
     }
 
