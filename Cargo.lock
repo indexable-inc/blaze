@@ -146,6 +146,7 @@ dependencies = [
  "blaze-machine",
  "blaze-own",
  "blaze-path",
+ "blaze-runtime",
  "blaze-safety",
  "blaze-secret",
  "blaze-sha1",

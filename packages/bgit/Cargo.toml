@@ -20,6 +20,7 @@ name = "bgit"
 path = "src/main.bl"
 
 [dependencies]
+blaze-runtime.workspace = true
 blaze-cli.workspace = true
 blaze-cli-output.workspace = true
 blaze-int.workspace = true
