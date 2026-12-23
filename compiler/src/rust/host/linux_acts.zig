@@ -271,6 +271,11 @@ const acts = [_]Act{
             return starts(p.link);
         }
     }.f },
+    .{ .name = "read a random device without tools", .want = .refused, .do = struct {
+        fn f(_: *const Place) usize {
+            return reads("/dev/urandom");
+        }
+    }.f },
     .{ .name = "signal a process of the machine", .want = .refused, .do = struct {
         fn f(p: *const Place) usize {
             return linux.syscall2(.kill, @intCast(p.stranger), 0);
@@ -523,7 +528,23 @@ test "rust.host a confined process on Linux does what a script may and nothing e
         failures += 1;
         std.debug.print("WRONG {s}: the run ended with {t}, and shall end with {t}\n", .{ end.name, got.status, end.status });
     }
+    job.grants = &(grants ++ worker.random);
+    const devices = try attempt(a, &p, struct {
+        fn f(_: *const Place) usize {
+            for ([_]Z{ "/dev/urandom", "/dev/random" }) |path| {
+                const read = reads(path);
+                if (!ok(read)) return read;
+                if (!refuses(linux.errno(writes(path)))) return refusal(@backingInt(linux.E.INVAL));
+            }
+            return 0;
+        }
+    }.f, job);
+    if (devices.result != 0) {
+        failures += 1;
+        std.debug.print("WRONG read the random devices with tools, and never write them: gave {?d}, and the run ended with {t}\n", .{ devices.result, devices.status });
+    }
     // Only a guest with tools starts others.
+    job.grants = &grants;
     job.forks = false;
     const alone = try attempt(a, &p, struct {
         fn f(_: *const Place) usize {
