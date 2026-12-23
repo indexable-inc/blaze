@@ -163,7 +163,7 @@ fn run(comptime level: OptLevel, allocator: Allocator, func: *Function, scratch:
                 },
                 .call, .call_indirect, .syscall, .vector, .memchr, .sfi_store8, .sfi_store64 => {
                     try stores.flush();
-                    stores.invalidate();
+                    if (op != .call or !ssa.Attributes.movable(callees, func, i)) stores.invalidate();
                 },
                 else => {},
             }
@@ -225,7 +225,10 @@ fn run(comptime level: OptLevel, allocator: Allocator, func: *Function, scratch:
                 .fcmp_ne,
                 .fcmp_lt,
                 .fcmp_le,
-                => try scalar.binary(i, op, ty),
+                => {
+                    if (release and (op == .cmp_ult or op == .cmp_ule) and try scalar.guarded(i, block, dom.idom)) continue;
+                    try scalar.binary(i, op, ty);
+                },
                 .reinterpret, .float_resize, .fneg, .fsqrt, .u64_to_f64, .i64_to_f64, .f64_to_u64, .f64_to_i64 => try scalar.unary(i, op, ty),
                 inline .select, .gep => |o| try scalar.ternary(i, o, ty),
                 .load8, .load16, .load32, .load64 => scalar.address(i, &rhss[i]),
@@ -256,7 +259,7 @@ fn run(comptime level: OptLevel, allocator: Allocator, func: *Function, scratch:
                 => {
                     var inputs = func.operands(i);
                     while (inputs.next()) |input| input.set(func, i, canonical[input.value]);
-                    if (release and op == .call and ty != .void and ssa.Attributes.movable(callees, func, i)) {
+                    if (release and op == .call and ty != .void and ssa.Attributes.callOrder(callees, func, i) != .barrier) {
                         // The hash only selects a candidate. Compare every argument in intern.
                         var hash: u32 = 0;
                         for (func.callArgsOf(i)) |arg| hash = (hash *% 16777619) ^ arg;

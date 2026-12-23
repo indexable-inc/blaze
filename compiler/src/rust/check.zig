@@ -78,8 +78,7 @@ pub fn recordFix(a: A, tokens: *const @import("syntax/tokens.zig").Tokens, file:
     for (changes.edits.items, edits, 0..) |change, *edit, i| {
         const start = starts.at(change.token);
         if (i != 0 and edits[i - 1].start >= start) return &.{};
-        const insert = change.text.len == 1 and change.text[0] == ':';
-        const original: S = if (insert) "" else if (change.text.len == 0) ".." else if (change.text[0] == '(') "{" else "}";
+        const original = change.original;
         edit.* = .{
             .file = file,
             .start = start,
@@ -89,7 +88,10 @@ pub fn recordFix(a: A, tokens: *const @import("syntax/tokens.zig").Tokens, file:
         };
     }
     const fixes = try a.alloc(Fix, 1);
-    fixes[0] = .{ .name = "write records with parentheses", .kind = if (typed) .choice else .sure, .edits = edits };
+    const name: S = for (edits) |edit| {
+        if (std.mem.eql(u8, edit.text, "type")) break "declare data with `type`";
+    } else "write records with parentheses";
+    fixes[0] = .{ .name = name, .kind = if (typed) .choice else .sure, .edits = edits };
     return fixes;
 }
 
@@ -317,7 +319,18 @@ const Lane = struct {
             const c = l.q.db.crates.forReport(f.def.crate);
             var place = c.column(f.def, .place);
             if (f.node != .none) place.node = f.node;
-            try l.faults.append(l.keep, .{ .cause = .item, .state = f.state, .codes = try numbered(l.keep, l.q.text(f.reason)), .reason = l.q.text(f.reason), .at = .{ .crate = c, .place = place } });
+            const other = f.other_impl;
+            try l.faults.append(l.keep, .{
+                .cause = .item,
+                .state = f.state,
+                .codes = try numbered(l.keep, l.q.text(f.reason)),
+                .reason = l.q.text(f.reason),
+                .at = .{ .crate = c, .place = place },
+                .related = if (other == Def.none) null else .{
+                    .crate = l.q.db.crates.forReport(other.crate),
+                    .place = l.q.db.crates.forReport(other.crate).column(other, .place),
+                },
+            });
         }
         l.taken = l.q.faults.items.len;
     }
@@ -431,7 +444,7 @@ const Lane = struct {
             .ok => {
                 const before = l.faults.items.len;
                 for (cost.findings) |finding| {
-                    if (finding.proved) continue;
+                    if (finding.state() == .proven) continue;
                     if (finding.law) {
                         // A trait declares the predicate. Each impl supplies its domain.
                         if (l.q.parent(d)) |parent| if (l.q.kind(parent) == .trait) continue;
@@ -478,6 +491,7 @@ const Lane = struct {
                 .state = f.code.state(),
                 .codes = try flowCodes(l.keep, f.code),
                 .left = if (f.code == .head_temporary) try headText(l.keep, c, f.origin) else "",
+                .right = if (f.code == .index_may_be_outside) try indexGuard(l.keep, c, f.origin) else "",
                 .through = if (f.through == .empty) "" else l.q.text(f.through),
                 .look_param = f.look_param,
                 .operation = f.operation,
@@ -489,6 +503,21 @@ const Lane = struct {
     }
 };
 const check = @This();
+
+/// Only repeat simple names in a guard. Evaluating a call twice could change the index.
+fn indexGuard(a: A, c: *const Crate, o: defs.Origin) !S {
+    const tree = c.ast(o.place.buffer);
+    const n = o.place.node;
+    if (n == .none or tree.tag(n) != .expr_index) return "";
+    const x = tree.as(.expr_index, n);
+    const v = c.view(o.place.buffer);
+    if (tree.tag(x.value) != .expr_path or tree.tag(x.index) != .expr_path) return "";
+    const base_token = @backingInt(tree.token(x.value));
+    const at = @backingInt(tree.token(x.index));
+    if (at != base_token + 2 or v.tokens.tags[at + 1] != .r_bracket) return "";
+    const stringify = @import("names/builtin.zig").stringify;
+    return std.fmt.allocPrint(a, "{s} < {s}.len()", .{ try stringify(a, v, at, at + 1), try stringify(a, v, base_token, base_token + 1) });
+}
 
 /// A call and every projection on it start at the same token. Stop at the
 /// call's own closing delimiter, before the part that the arm needs.
@@ -627,6 +656,21 @@ pub fn base(a: A, backing: A, db: *const Database, past: *const reuse.Past, repo
     return out;
 }
 
+/// Shared with edition upgrades. Delete tokens separately to keep comments.
+pub fn countRangeFix(a: A, c: *const Crate, place: defs.Place) ![]const Fix {
+    const first = c.countPrefix(place) orelse return &.{};
+    if (c.sources()[@backingInt(place.buffer)].from != .file) return &.{};
+    var edits: [2]Edit = undefined;
+    for (&edits, 0..) |*edit, i| {
+        const spot = try c.find(place, first + @as(u32, @intCast(i))) orelse return &.{};
+        if (spot.expanded) return &.{};
+        edit.* = .{ .file = spot.file, .start = spot.offset, .end = spot.offset + spot.len, .text = "" };
+    }
+    const fixes = try a.alloc(Fix, 1);
+    fixes[0] = .{ .name = "write the count range directly", .kind = .sure, .edits = try a.dupe(Edit, &edits) };
+    return fixes;
+}
+
 /// Offer a trial only for syntax whose two tokens are unambiguous. In
 /// particular an async block could be a task or a delayed computation.
 fn waitingFix(a: A, c: *const Crate, f: defs.Fault) ![]const Fix {
@@ -634,6 +678,7 @@ fn waitingFix(a: A, c: *const Crate, f: defs.Fault) ![]const Fix {
     const i = @backingInt(f.token);
     if (src.from != .file or i >= src.tokens.tags.len or src.tokens.editionAt(i) != .blaze2027) return &.{};
     const tags = src.tokens.tags;
+    if (f.place.node != .none and src.tree.tag(f.place.node) == .ty_pattern) return countRangeFix(a, c, f.place);
     const function = tags[i] == .kw_async and i + 1 < tags.len and tags[i + 1] == .kw_fn;
     const call = tags[i] == .kw_await and i > 0 and tags[i - 1] == .dot;
     if (!function and !call) return &.{};
@@ -691,7 +736,7 @@ fn either(a: A, backing: A, db: *Database, roots: []const Root, team: Team, past
             if (!root.whole and f.code == .missing_env) continue;
             try out.append(a, .{
                 .cause = .{ .names = f.code },
-                .fixes = if (f.code == .syntax and std.mem.startsWith(u8, f.text, "write record")) blk: {
+                .fixes = if (f.code == .syntax and (std.mem.startsWith(u8, f.text, "write record") or std.mem.startsWith(u8, f.text, "write `type "))) blk: {
                     const src = &c.sources()[@backingInt(f.place.buffer)];
                     if (src.from != .file) break :blk &.{};
                     break :blk try recordFix(a, &src.tokens, src.from.file, false);
