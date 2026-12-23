@@ -15,3 +15,18 @@ fn preview() -> Result<(), blaze_rows::Error> {
     walk("src").where(.name.ends_with(".rs")).edit().replace_all("TODO", "DONE").show()?;
     Ok(())
 }
+
+#[test]
+fn owned_literals_and_empty_exits() {
+    fn done(early: bool) -> Result<(), i32> {
+        if early {
+            return;
+        }
+    }
+
+    let names: Vec<String> = ["a", "bb"];
+    assert_eq!(names.len(), 2);
+    assert_eq!(names[1].len(), 2);
+    assert!(done(true).is_ok());
+    assert!(done(false).is_ok());
+}
