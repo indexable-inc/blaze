@@ -17,11 +17,12 @@ pub fn evaluate(q: *Worker, owner: ids.Def, function: T, result: T, text: ids.Sy
     const place = q.column(owner, .place);
     const body = try call.body(a, queue.ts, owner, result, text, .{ .place = place, .token = q.src(owner, place).tree.token(place.node) });
     const stored = try Stored.of(a, a, a, body, &.{});
-    const prior = .{ queue.out.fault, queue.out.step, queue.out.constant };
+    const prior = .{ queue.out.fault, queue.out.flow_site, queue.out.step, queue.out.constant };
     defer {
-        queue.out.fault, queue.out.step, queue.out.constant = prior;
+        queue.out.fault, queue.out.flow_site, queue.out.step, queue.out.constant = prior;
     }
     queue.out.fault = null;
+    queue.out.flow_site = null;
     const asks = queue.mute();
     defer queue.asks = asks;
     var message: ?ids.Symbol = null;
