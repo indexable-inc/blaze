@@ -860,6 +860,8 @@ test "rust.flow typed bodies including 4711 continue and 4498 impl outlives" {
         .{ "fn f(x:Own)->Own {let take=move || x; take(); take()} struct Own(i32);", 382 },
         // The bound that a closure is written for fixes its kind, whatever its body does.
         .{ "fn f(x:Own)->i32 {let g=only(move || get(&x)); g()+g()} fn only<F:FnOnce()->i32>(g:F)->F{g} fn get(o:&Own)->i32{o.0} struct Own(i32);", 382 },
+        .{ "fn f(x:Own) {let g=on(move || get(&x)); g(); g();} fn on<A:Tuple,F:FnOnce<A>>(g:F)->F{g} fn get(o:&Own){} struct Own(i32);", 382 },
+        .{ "fn f(x:Own) {let g=on(move || get(&x)); g(); g();} fn on<A:Tuple,F:Fn<A>>(g:F)->F{g} fn get(o:&Own){} struct Own(i32);", 0 },
         .{ "fn f(x:Own)->i32 {let g=many(move || get(&x)); g()+g()} fn many<F:Fn()->i32>(g:F)->F{g} fn get(o:&Own)->i32{o.0} struct Own(i32);", 0 },
         .{ "fn f(t:(i32,i32))->i32 {let add=|x:i32| x+t.1; add(2)}", 0 },
         .{ "fn f(mut x:i32)->i32 {let mut inc=|| {x+=1;}; inc(); x}", 0 },
@@ -2839,7 +2841,7 @@ test "rust.flow an opaque type captures an elided lifetime wherever the result n
 }
 
 const callables =
-    \\ #[lang="fn_once"] #[rustc_paren_sugar] trait FnOnce<A> {#[lang="fn_once_output"] type Output; fn call_once(self,a:A)->Self::Output;}
+    \\ #[lang="tuple_trait"] trait Tuple{} #[lang="fn_once"] #[rustc_paren_sugar] trait FnOnce<A> {#[lang="fn_once_output"] type Output; fn call_once(self,a:A)->Self::Output;}
     \\ #[lang="fn_mut"] #[rustc_paren_sugar] trait FnMut<A>:FnOnce<A> {fn call_mut(&mut self,a:A)->Self::Output;}
     \\ #[lang="fn"] #[rustc_paren_sugar] trait Fn<A>:FnMut<A> {fn call(&self,a:A)->Self::Output;}
 ;

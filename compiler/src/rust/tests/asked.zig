@@ -131,7 +131,7 @@ pub const Rustc = struct {
 /// A row about `flow.markers`, with the library's own traits for them.
 pub fn real(a: A, row: S) !S {
     var out: std.ArrayList(u8) = .empty;
-    try out.appendSlice(a, "#![feature(auto_traits,dropck_eyepatch,fn_traits,intrinsics,negative_impls,rustc_attrs,super_let,type_alias_impl_trait,unboxed_closures,unsize,unsized_fn_params)] #![allow(internal_features)] ");
+    try out.appendSlice(a, "#![feature(auto_traits,dropck_eyepatch,fn_traits,intrinsics,negative_impls,rustc_attrs,super_let,tuple_trait,type_alias_impl_trait,unboxed_closures,unsize,unsized_fn_params)] #![allow(internal_features)] ");
     try out.appendSlice(a, try std.mem.replaceOwned(u8, a, row, "fn release(", "fn drop("));
     // What copies has to clone.
     var rest = row;
@@ -143,7 +143,7 @@ pub fn real(a: A, row: S) !S {
         if (std.mem.findAny(u8, before[head..], "{;") != null) continue;
         try out.print(a, " {s} Clone for {s}{{fn clone(&self)->Self{{loop{{}}}}}}", .{ before[head..], of });
     }
-    try out.appendSlice(a, " #[allow(unused_imports)] use std::{marker::{Copy as C,Sized as S,Unsize},ops::{Drop as D,Add as A,Deref}};");
+    try out.appendSlice(a, " #[allow(unused_imports)] use std::{marker::{Copy as C,Sized as S,Tuple,Unsize},ops::{Drop as D,Add as A,Deref}};");
     return out.items;
 }
 
