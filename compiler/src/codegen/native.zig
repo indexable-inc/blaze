@@ -17,22 +17,31 @@ pub fn compile(a: A, io: std.Io, home: []const u8, target: executable.Target, in
 const explain = @import("../ir/explain.zig");
 pub const extra_symbols = @import("../ir/opt/specialize.zig").max_clones;
 pub const Explanation = explain.Explanation;
-pub fn build(a: A, io: std.Io, home: ?[]const u8, target: executable.Target, input: *const ssa.Module, hits: *usize, options: saved.Options) !Image {
-    return buildExplained(a, io, home, target, input, hits, options, null);
-}
 pub fn buildExplained(a: A, io: std.Io, home: ?[]const u8, target: executable.Target, input: *const ssa.Module, hits: *usize, options: saved.Options, ex: ?*Explanation) !Image {
+    if (ex == null) return build(a, io, home, target, input, hits, options);
     hits.* = 0;
-    if (ex != null or home == null) return generate(a, target, input, options.goal, null, ex);
+    return generate(a, target, input, options.goal, null, ex);
+}
+
+pub fn build(a: A, io: std.Io, home: ?[]const u8, target: executable.Target, input: *const ssa.Module, hits: *usize, options: saved.Options) !Image {
+    return measured(a, io, home, target, input, hits, options, null);
+}
+
+pub const Inventory = saved.Inventory;
+
+pub fn measured(a: A, io: std.Io, home: ?[]const u8, target: executable.Target, input: *const ssa.Module, hits: *usize, options: saved.Options, inventory: ?*Inventory) !Image {
+    hits.* = 0;
+    if (home == null) return generate(a, target, input, options.goal, null, null);
     const dir = home.?;
     var session: Session = .{ .io = io, .home = dir, .target = @tagName(target), .cpu = target.features(), .options = options };
-    return generate(a, target, input, options.goal, .{ .session = &session, .hits = hits }, null);
+    return generate(a, target, input, options.goal, .{ .session = &session, .hits = hits, .inventory = inventory }, null);
 }
 
 pub fn emit(a: A, target: executable.Target, input: *const ssa.Module, goal: Goal) !Image {
     return generate(a, target, input, goal, null, null);
 }
 
-const Cache = struct { session: *Session, hits: *usize };
+const Cache = struct { session: *Session, hits: *usize, inventory: ?*Inventory };
 
 fn generate(a: A, target: executable.Target, input: *const ssa.Module, goal: Goal, cache: ?Cache, ex: ?*Explanation) !Image {
     defer @import("regalloc_check.zig").reportTime();
@@ -55,6 +64,7 @@ fn generate(a: A, target: executable.Target, input: *const ssa.Module, goal: Goa
     const cpu = target.features();
     var saved_store: ?saved.Store = if (session) |s| try .open(scratch, s.io, s.home, s.options, target, cpu, &module) else null;
     const store = if (saved_store) |*s| s else null;
+    if (cache) |c| saved_store.?.inventory = c.inventory;
     timer.lap("native open");
     defer timer.report("native generate");
     defer if (cache) |c| {
@@ -117,10 +127,11 @@ test "rust.mono native functions survive renaming and reordering but invalidate 
         first: bool = true,
         hits: usize,
     };
+    var previous: ?[]const Inventory.Function = null;
     for ([_]Case{
         .{ .hits = 0 },
-        .{ .hits = 1, .first = false, .name = "other" },
-        .{ .hits = 0, .value = 8 },
+        .{ .hits = 2, .first = false, .name = "other" },
+        .{ .hits = 1, .value = 8 },
         .{ .hits = 1, .cold = true },
         .{ .hits = 1 },
         // Once the caller itself is a leaf, changing just its callee
@@ -148,7 +159,15 @@ test "rust.mono native functions survive renaming and reordering but invalidate 
         const view = try inlineSingle(a, &m);
         const expected = try arm.compileModule(a, &view, .native, executable.Target.aarch64_macos.features());
         var hits: usize = 0;
-        const actual = (try compile(a, t.io, home, .aarch64_macos, &m, &hits)).aarch64_macos;
+        var inv: Inventory = .{ .a = a };
+        const actual = (try measured(a, t.io, home, .aarch64_macos, &m, &hits, .{ .name = "module" }, &inv)).aarch64_macos;
+        if (case.first and !case.hint and !case.cold) {
+            if (previous) |before| {
+                try t.expect(!std.mem.eql(u8, before[0].digest, inv.functions[0].digest));
+                try t.expectEqualStrings(before[1].digest, inv.functions[1].digest);
+            }
+            previous = inv.functions;
+        }
         try t.expectEqual(case.hits, hits);
         try t.expectEqualStrings(case.name, m.functions.items[id].name);
         try t.expectEqualSlices(u32, expected.words.items, actual.words.items);
@@ -180,6 +199,15 @@ test "rust.mono native files reject damage and other targets and keep only the e
         const second = try compile(a, t.io, home, target, &m, &hits);
         try t.expectEqual(20, hits);
         try t.expectEqualSlices(u8, try first.link(a, 0, "m"), try second.link(a, 0, "m"));
+        // Retarget a call without moving the caller. Compare patched bytes on every backend.
+        const caller = &m.functions.items[0];
+        const site = std.mem.findScalar(ssa.Op, caller.insts.items(.op), .call).?;
+        caller.insts.items(.aux)[site] = 3;
+        const moved = try compile(a, t.io, home, target, &m, &hits);
+        try t.expectEqual(20, hits);
+        const fresh = try emit(a, target, &m, .build);
+        try t.expectEqualSlices(u8, try fresh.link(a, 0, "m"), try moved.link(a, 0, "m"));
+        caller.insts.items(.aux)[site] = 1;
         const store = try saved.Store.open(a, t.io, home, options, target, target.features(), &m);
         const file = store.pack.paths[0];
         const dir = std.Io.Dir.cwd();

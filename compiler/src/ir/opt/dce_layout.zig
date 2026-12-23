@@ -195,10 +195,13 @@ pub fn compactAndDce(
     // Keep potential traps observable even when their results are dead.
     for (0..orig_n) |i| {
         const op = ops[i];
-        // A paired call writes a hidden result slot. An unwind terminator
-        // needs its preceding call even when its normal result is unused.
-        if (op == .call and auxs[i] < callees.len and callees[auxs[i]].removable and
-            !func.insts.items(.ty)[i].isPair() and !func.unwinds(i)) continue;
+        // Only dominator-scoped GVN redirects a call. Keep the original
+        // trap or loop live even when all uses of its result disappear.
+        if (op == .call) switch (ssa.Attributes.callOrder(callees, func, i)) {
+            .free => continue,
+            .repeat_only => if (canonical[i] != i) continue,
+            .barrier => {},
+        };
         const store_width: u32 = if (op.isStore()) op.accessWidth() else 0;
         if (store_width != 0 and has_stack_alloc and local.get(lhss[i]) and @as(u64, auxs[i]) + store_width <= lhss[lhss[i]]) {
             links[i] = links[lhss[i]];

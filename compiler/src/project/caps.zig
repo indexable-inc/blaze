@@ -73,6 +73,17 @@ fn bit(effect: symbols.Effect) u16 {
     return symbols.Set.initOne(effect).bits.mask;
 }
 
+pub fn touches(a: std.mem.Allocator, evidence: []const u16) ![]const S {
+    var used: u16 = 0;
+    for (evidence) |bits| used |= bits;
+    var names: std.ArrayList(S) = .empty;
+    for (symbols.capabilities) |effect| {
+        if (used & bit(effect) != 0) try names.append(a, @tagName(effect));
+    }
+    if (evidence.len == 0 or used & ~mask != 0) try names.append(a, "unknown");
+    return names.items;
+}
+
 pub fn parse(text: S) ?Limit {
     const cut = std.mem.indexOfScalar(u8, text, '=') orelse return null;
     const name = text[0..cut];
