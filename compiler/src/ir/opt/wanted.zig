@@ -56,7 +56,9 @@ pub const Wanted = struct {
     fn reads(f: *const F, x: ssa.Inst, input: Id, wanted: u64) u64 {
         if (x.op != .phi and x.ty != .u64) return full;
         switch (x.op) {
-            .copy, .phi => return wanted,
+            .phi => return wanted,
+            // What it says of the word is about every bit of it: of `x & 255` it may say "less than 256", of `x` not.
+            .copy => return if (x.rhs == ssa.NONE) wanted else full,
             // The condition can be the value itself.
             .select => return if (x.lhs == input) full else wanted,
             .bit_or, .bit_xor => return wanted,
@@ -134,14 +136,20 @@ fn clear(s: *const facts.Store, id: Id, bits: u64) bool {
 
 /// The value furthest back that has the same `bits` as `id`.
 fn back(f: *const F, s: *const facts.Store, id: Id, bits: u64) Id {
+    var best = id;
     var v = id;
     // Each step goes to an earlier definition. A longer chain gets the next round.
     for (0..8) |_| {
-        const next = before(f, s, f.insts.get(v), bits) orelse return v;
-        if (!word(f, next)) return v;
+        const x = f.insts.get(v);
+        // The word that a copy speaks of is the same one. Without a step behind it, the reader would only lose what the
+        // copy says.
+        const same = x.op == .copy;
+        const next = if (same) x.lhs else before(f, s, x, bits) orelse return best;
+        if (!word(f, next)) return best;
         v = next;
+        if (!same) best = v;
     }
-    return v;
+    return best;
 }
 
 fn before(f: *const F, s: *const facts.Store, x: ssa.Inst, bits: u64) ?Id {
@@ -195,6 +203,33 @@ test "a pass that keeps only wanted bits does not lean on the bits it lets go" {
     while (f.insts.items(.op)[id] == .copy) id = f.insts.items(.lhs)[id];
     const last = f.insts.items(.op)[id];
     try t.expect(last == .bit_and or last == .lsr);
+}
+
+test "what a copy says of a masked word is not said of the word without its mask" {
+    const t = std.testing;
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    for ([_]u64{ 255, 1 }) |read| {
+        var b = try ssa.SsaBuilder.init(a, "byte", &.{.u64}, .u64);
+        b.switchToBlock(try b.createBlock());
+        const y = try b.param(0);
+        const byte = try b.know(try b.bitAnd(y, try b.constU64(255)), .{ .below = 256 });
+        try b.ret(try b.bitAnd(byte, try b.constU64(read)));
+        var f = try b.finish();
+        // One round could take the mask in front of the copy, and the next the one behind it.
+        for (0..3) |_| {
+            _ = try @import("flow.zig").run(a, &f, a, false);
+            try ssa.validateFunc(a, &f, null);
+            const module: ssa.Module = .{};
+            var m = ssa.Interp.init(a, &module, .{});
+            const got = try m.run(&f, &.{.{ .word = 0x1ff }});
+            try t.expectEqual(read, try got.bits());
+        }
+        // Whoever reads one bit of the byte still does without the first mask.
+        const last = f.insts.get(f.insts.items(.lhs)[f.insts.len - 1]);
+        if (read == 1) try t.expect(last.op == .bit_and and f.insts.items(.op)[last.lhs] == .param);
+    }
 }
 
 test "the payload that comes with a tag goes when only the tag is read" {
