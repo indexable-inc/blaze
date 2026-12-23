@@ -5,10 +5,6 @@ use crate::frame_io;
 use crate::paths;
 use crate::proto::{self, Down, H, Reply, Request, SessionInfo, Up};
 use harness_proto::frame::{T_CBOR, T_DATA};
-use ratatui::layout::{Constraint, Layout};
-use ratatui::style::{Modifier, Style, Stylize};
-use ratatui::text::{Line, Span};
-use ratatui::widgets::{List, ListItem, ListState, Paragraph};
 use std::io::Write;
 use core::time::Duration;
 use tokio::io::AsyncWriteExt;
@@ -226,9 +222,7 @@ pub async fn ensure_daemon() -> Result<UnixStream> {
 }
 
 pub fn terminal_size() -> Result<(u16, u16)> {
-    use ratatui::backend::{Backend, CrosstermBackend};
-    let size = CrosstermBackend::new(std::io::stdout()).size()?;
-    Ok((size.width, size.height))
+    tty::size()
 }
 
 fn term_size() -> (u16, u16) {
@@ -494,56 +488,64 @@ pub fn tree_lines(list: &[SessionInfo]) -> Vec<(u64, String, bool)> {
 
 /// Tree view. Returns the session to attach to, or None to quit.
 async fn tree(ui: &mut Ui, status: &mut String) -> Result<Option<u64>> {
-    let mut terminal = ratatui::Terminal::new(ratatui::backend::CrosstermBackend::new(std::io::stdout()))?;
-    terminal.clear()?;
-    let mut state = ListState::default().with_selected(Some(0));
+    let result = tree_loop(ui, status).await;
+    switch_screen(std::io::stdout(), b"\x1b[?25h")?;
+    result
+}
+
+async fn tree_loop(ui: &mut Ui, status: &mut String) -> Result<Option<u64>> {
+    use blaze_terminal_list::{Item, Motion, Screen, Style, View};
+    let a = ui.ctl.a;
+    let mut state = View::default();
+    state.navigate(Motion::First);
+    let mut old_size = None;
+    let mut previous = proto::Str::new_in(a);
+    let mut frame = proto::Str::new_in(a);
+    let mut changes = proto::Str::new_in(a);
     let mut tick = tokio::time::interval(Duration::from_millis(1000));
     loop {
         let list = ui.ctl.list(false, false).await?;
         let rows = tree_lines(list.as_slice());
-        if let Some(sel) = state.selected() {
-            if sel >= rows.len() {
-                state.select(rows.len().checked_sub(1));
-            }
-        }
-        terminal.draw(|f| {
-            let [head, body, foot] = Layout::vertical([Constraint::Length(2), Constraint::Min(1), Constraint::Length(3)]).areas(f.area());
-            f.render_widget(
-                Paragraph::new(vec![
-                    Line::from(vec![Span::from("harness").bold(), Span::from(format!("  {} sessions", rows.len())).dim()]),
-                    Line::from(""),
-                ]),
-                head,
-            );
-            let items: Vec<ListItem> = if rows.is_empty() {
-                vec![ListItem::new("no sessions yet: press c for claude, x for codex, u for cursor, s for a shell").dim()]
-            } else {
-                rows.iter().map(|(_, l, dead)| if *dead { ListItem::new(l.clone()).dim() } else { ListItem::new(l.clone()) }).collect()
-            };
-            f.render_stateful_widget(List::new(items).highlight_style(Style::new().add_modifier(Modifier::REVERSED)).highlight_symbol("› "), body, &mut state);
-            f.render_widget(
-                Paragraph::new(vec![
-                    Line::from(status.clone()).yellow(),
-                    Line::from("enter attach · c claude · x codex · u cursor · s shell · d kill · D remove · q quit (sessions keep running)").dim(),
-                    Line::from("inside a session: ctrl-] back to this tree").dim(),
-                ]),
-                foot,
-            );
+        let (cols, height) = terminal_size()?;
+        let count = blaze_own::text::format(a, format_args!("  {} sessions", rows.len()));
+        let screen = Screen {
+            cols,
+            rows: height,
+            header: &[&[
+                Item { label: "harness", style: Style::Bold },
+                Item { label: count.as_str(), style: Style::Dim },
+            ], &[]],
+            footer: &[
+                &[Item { label: status.as_str(), style: Style::Yellow }],
+                &[Item { label: "enter attach · c claude · x codex · u cursor · s shell · d kill · D remove · q quit (sessions keep running)", style: Style::Dim }],
+                &[Item { label: "inside a session: ctrl-] back to this tree", style: Style::Dim }],
+            ],
+            empty: Item { label: "no sessions yet: press c for claude, x for codex, u for cursor, s for a shell", style: Style::Dim },
+        };
+        frame.truncate(0);
+        screen.render(&mut frame, &mut state, &rows, |(_, label, dead)| Item {
+            label: label.as_str(),
+            style: if *dead { Style::Dim } else { Style::Plain },
         })?;
+        let same_size = old_size == Some((cols, height));
+        changes.truncate(0);
+        blaze_terminal_list::update(&mut changes, same_size.then_some(previous.as_str()), frame.as_str())?;
+        switch_screen(std::io::stdout(), changes.as_bytes())?;
+        core::mem::swap(&mut frame, &mut previous);
+        old_size = Some((cols, height));
         let key = tokio::select! {
             k = ui.keys.recv() => k.ok_or_else(|| Error::msg("stdin closed"))?,
             _ = tick.tick() => continue,
-            _ = ui.winch.recv() => { terminal.autoresize()?; continue }
+            _ = ui.winch.recv() => { continue }
         };
         let sel_id = state.selected().and_then(|i| rows.get(i)).map(|r| r.0);
-        let a = ui.ctl.a;
         let spawn = |kind: &str| spawn_req(kind, &[], &ui.cwd, term_size().0, term_size().1, a);
         match key.as_slice() {
             b"q" | b"\x03" => return Ok(None),
-            b"j" | b"\x1b[B" | b"\x1bOB" => state.select_next(),
-            b"k" | b"\x1b[A" | b"\x1bOA" => state.select_previous(),
-            b"g" => state.select_first(),
-            b"G" => state.select_last(),
+            b"j" | b"\x1b[B" | b"\x1bOB" => state.navigate(Motion::Next),
+            b"k" | b"\x1b[A" | b"\x1bOA" => state.navigate(Motion::Previous),
+            b"g" => state.navigate(Motion::First),
+            b"G" => state.navigate(Motion::Last),
             b"\r" | b"\n" => {
                 if let Some(id) = sel_id {
                     return Ok(Some(id));

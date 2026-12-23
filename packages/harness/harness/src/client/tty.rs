@@ -71,3 +71,40 @@ fn switch_to_alternate_screen_and_back() -> Result<()> {
     assert_eq!(&bytes, b"\x1b[?1049h\x1b[?1049l");
     Ok(())
 }
+
+pub fn size() -> Result<(u16, u16)> {
+    let tty = io::open(Path::new(c"/dev/tty"), io::OpenFlags::READ.with(io::OpenFlags::CLOSE_ON_EXEC), 0);
+    let fd = tty.as_ref().map_or(Fd::new(1), |file| file.fd());
+    match tty::get_winsize(fd) {
+        Ok(size) => Ok((size.cols, size.rows)),
+        Err(error) => {
+            // A subshell may have terminfo dimensions but no controlling terminal.
+            match (tput("cols"), tput("lines")) {
+                (Some(cols), Some(rows)) => Ok((cols, rows)),
+                _ => Err(error.into()),
+            }
+        }
+    }
+}
+
+fn tput(field: &str) -> Option<u16> {
+    let output = crate::runs::capture("tput", &[field]).ok()?;
+    dimension(&output.stdout)
+}
+
+fn dimension(bytes: &[u8]) -> Option<u16> {
+    let n = bytes.iter().copied().filter(u8::is_ascii_digit).try_fold(0u16, |n, b| {
+        n.checked_mul(10)?.checked_add(u16::from(b - b'0'))
+    })?;
+    (n > 0).then_some(n)
+}
+
+#[cfg(test)]
+#[test]
+fn tput_uses_only_positive_dimensions_that_fit_the_grid() {
+    assert_eq!(dimension(b" 120\n"), Some(120));
+    assert_eq!(dimension(b"65535"), Some(65535));
+    assert_eq!(dimension(b"65536"), None);
+    assert_eq!(dimension(b"0\n"), None);
+    assert_eq!(dimension(b""), None);
+}
