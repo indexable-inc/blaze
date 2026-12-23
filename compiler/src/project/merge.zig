@@ -100,3 +100,36 @@ test "merge follows moves and isolates a conflict by name" {
     try std.testing.expect(std.mem.startsWith(u8, conflict.text, "<<<<<<< ours m.bl.x\n" ++ z));
     try std.testing.expect(std.mem.endsWith(u8, conflict.text, ">>>>>>> theirs m.bl.x\n" ++ y));
 }
+
+test "random independent edits preserve every chosen line exactly once" {
+    var rng = std.Random.DefaultPrng.init(0xdef1);
+    for (0..128) |_| {
+        var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+        defer arena.deinit();
+        const a = arena.allocator();
+        var inputs = [_]std.ArrayList(u8){ .empty, .empty, .empty, .empty };
+        for (0..16) |i| {
+            const old = try std.fmt.allocPrint(a, "/// original {d}\nconst v{d} = 0;\n", .{ i, i });
+            const edit = try std.fmt.allocPrint(a, "/// edited {d}\nconst v{d} = {d};\n", .{ i, i, rng.next() });
+            const extra = try std.fmt.allocPrint(a, "// added {d}\nconst n{d} = 2;\n", .{ i, i });
+            const bits = rng.next();
+            const left = bits & 1 != 0;
+            const both = bits & 2 != 0;
+            const changed = if (bits & 4 != 0) edit else "";
+            try inputs[0].appendSlice(a, old);
+            try inputs[1].appendSlice(a, if (left or both) changed else old);
+            try inputs[2].appendSlice(a, if (!left or both) changed else old);
+            try inputs[3].appendSlice(a, changed);
+            // An unchanged anchor fixes the gap even after a deletion.
+            if (bits & 8 != 0) {
+                try inputs[if (left) @as(usize, 1) else 2].appendSlice(a, extra);
+                try inputs[3].appendSlice(a, extra);
+            }
+            const anchor = try std.fmt.allocPrint(a, "const anchor{d} = 3;\n", .{i});
+            for (&inputs) |*input| try input.appendSlice(a, anchor);
+        }
+        const result = try merge(a, "m.zig", inputs[0].items, inputs[1].items, inputs[2].items);
+        try std.testing.expect(!result.used_lines);
+        try std.testing.expectEqualStrings(inputs[3].items, result.text);
+    }
+}
