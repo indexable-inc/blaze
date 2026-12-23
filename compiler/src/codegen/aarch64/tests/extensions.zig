@@ -556,3 +556,57 @@ test "native vector population reduction counts whole words and never includes p
         }
     }
 }
+
+test "native masked word rotate requires complementary shifts of the same zero-extended word" {
+    const t = std.testing;
+    const Case = struct {
+        k: u6 = 13,
+        reverse: bool = false,
+        masked_input: bool = true,
+        other: bool = false,
+        gap: u6 = 0,
+        output: bool = true,
+        rotate: bool = true,
+    };
+    for ([_]Case{
+        .{ .k = 1 },
+        .{ .k = 31, .reverse = true },
+        .{ .masked_input = false, .rotate = false },
+        .{ .other = true, .rotate = false },
+        .{ .gap = 1, .rotate = false },
+        .{ .output = false, .rotate = false },
+    }) |case| {
+        var module: Module = .{};
+        defer module.deinit(t.allocator);
+        var b = try ssa.SsaBuilder.init(t.allocator, "rotate", &.{ .u64, .u64 }, .u64);
+        defer b.deinit();
+        b.switchToBlock(try b.createBlock());
+        const x = try b.param(0);
+        const y = try b.param(1);
+        const low = std.math.maxInt(u32);
+        const mask = try b.constU64(low);
+        const src = if (case.masked_input) try b.bitAnd(x, mask) else x;
+        const left_k = 32 - case.k + case.gap;
+        const right = try b.lsr(src, try b.constU64(case.k));
+        const shifted = try b.shl(if (case.other) y else src, try b.constU64(left_k));
+        const left = if (case.reverse or !case.output) shifted else try b.bitAnd(shifted, mask);
+        const joined = if (case.reverse) try b.bitOr(left, right) else try b.bitOr(right, left);
+        try b.ret(if (case.output) try b.bitAnd(joined, mask) else joined);
+        _ = try module.addFunction(t.allocator, try b.finish());
+        var image = try compileModule(t.allocator, &module, .native, .{});
+        defer image.deinit(t.allocator);
+        var count: usize = 0;
+        for (image.words.items[0..image.code_words]) |word| {
+            if (word & 0xffe0_fc00 == enc.rorW(0, 0, @intCast(case.k))) count += 1;
+        }
+        try t.expectEqual(@as(usize, @intFromBool(case.rotate)), count);
+        if (builtin.cpu.arch == .aarch64 and builtin.os.tag.isDarwin()) {
+            const second: u64 = 0xba9876543210fedc;
+            for ([_]u64{ 0, 1, 1 << 32, 0xfeedface81234567, std.math.maxInt(u64) }) |first| {
+                const v = if (case.masked_input) first & low else first;
+                const value = (v >> case.k) | ((if (case.other) second else v) << left_k);
+                try t.expectEqual(if (case.output) value & low else value, try jit.runJitRaw(image.words.items, first, second, 0));
+            }
+        }
+    }
+}

@@ -115,7 +115,7 @@ const Library = struct {
         const root = try compile.add(&front, text, product, .rust2024, (&[_]names.Dependency{ .{ .name = "entry", .crate = library }, .{ .name = "middle", .crate = if (n != 0) l.beside.items[0] else library } })[0..@min(2, n + 1)]);
         var db = try front.queries(1);
         // As in a score: the program frees what it has read.
-        const judged = try a.alloc(bool, db.crates.len);
+        const judged = try a.alloc(bool, db.offsets.len);
         @memset(judged, false);
         var waiting: @TypeOf(db.passing.?).Memory = .init(t.allocator);
         defer waiting.deinit();

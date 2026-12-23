@@ -1,4 +1,4 @@
-//! Images are functions (packages/bstd/std.md, "Gpu, video and images"):
+//! Images are functions (packages/runtime/std.md, "Gpu, video and images"):
 //! [`decode`] takes bytes, an allocator and [`Limits`] and returns an [`Image`] in that
 //! allocator; [`encode`] takes an image and an allocator and returns the bytes. No capability,
 //! no IO, no clock, no global state: a pure core.

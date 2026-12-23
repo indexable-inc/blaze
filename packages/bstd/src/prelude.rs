@@ -1,10 +1,12 @@
 //! Edition preludes. The compiler selects [`blaze_2026_11`] for existing programs.
 //! [`v2026_11`] provides the capability-based collections and formatting functions.
 
-/// Import `bstd::prelude::blaze_2027::*` for borrowed collection methods.
+/// Import `bstd::prelude::blaze_2027::*` for borrowed collection methods and the print functions
+/// that take one text, which shadow those of the earlier prelude.
 pub mod blaze_2027 {
     pub use super::blaze_2026_11::*;
     pub use crate::iter::Items;
+    pub use crate::{Text, assert, eprint, panic, print, todo, unreachable};
 }
 
 #[cfg(test)]
@@ -173,10 +175,4 @@ fn canonical_prelude() -> Result<(), crate::fmt::FmtError> {
         assert!(matches);
     }
     Ok(())
-}
-
-/// The explicit import shadows the two-argument print of the earlier prelude.
-pub mod blaze_2027 {
-    pub use super::blaze_2026_11::*;
-    pub use crate::{Text, assert, eprint, panic, print, todo, unreachable};
 }

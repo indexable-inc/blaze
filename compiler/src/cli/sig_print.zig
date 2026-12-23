@@ -44,7 +44,7 @@ pub const Record = struct {
 
 pub fn describe(a: A, dir: S, q: *Worker, d: Def) !Record {
     q.current = d.owner();
-    const c = q.db.crates[d.crate];
+    const c = q.db.crates.unkept[d.crate];
     const place = q.column(d, .place);
     const spot = try c.find(place, null) orelse return error.MissingSourceLocation;
     if (q.kind(d) == .macro) {
@@ -176,7 +176,7 @@ const Printer = struct {
     tokens: std.AutoHashMapUnmanaged(u32, S) = .empty,
 
     fn qualify(p: *Printer, a: A) !void {
-        const c = p.q.db.crates[p.d.crate];
+        const c = p.q.db.crates.unkept[p.d.crate];
         const buffer = p.q.bufferOf(p.d);
         var it = c.found_paths.iterator();
         while (it.next()) |entry| {
@@ -211,7 +211,7 @@ const Printer = struct {
     // Only spelling comes from tokens. The tree already delimits the item,
     // effects, visibility and patterns, including those made by a macro.
     fn spelling(p: Printer, w: *W, d: Def, start: u32, end: u32) !void {
-        const v = p.q.db.crates[d.crate].view(p.q.bufferOf(d));
+        const v = p.q.db.crates.unkept[d.crate].view(p.q.bufferOf(d));
         for (start..end) |at| {
             const i: u32 = @intCast(at);
             if (i != start and !v.adjacent(i - 1)) try w.writeByte(' ');
@@ -225,7 +225,7 @@ const Printer = struct {
     }
     fn visibility(p: Printer, d: Def, vis: tree.Index) !void {
         const q = p.q;
-        if (q.db.crates[d.crate].options.edition == .blaze2027) {
+        if (q.db.crates.unkept[d.crate].options.edition == .blaze2027) {
             if (q.parent(d)) |owner| {
                 const kind = q.kind(owner);
                 if (kind == .variant or kind == .trait or (kind == .impl and q.node(owner).item_impl.trait != .none)) return;
@@ -238,7 +238,7 @@ const Printer = struct {
         try p.w.writeByte(' ');
     }
     fn afterVisibility(p: Printer, d: Def, vis: tree.Index, start: u32) u32 {
-        const v = p.q.db.crates[d.crate].view(p.q.bufferOf(d));
+        const v = p.q.db.crates.unkept[d.crate].view(p.q.bufferOf(d));
         return if (p.q.source(d).tree.as(.visibility, vis).kind == .public) start + 1 else v.mate(start + 1) + 1;
     }
     fn source(p: Printer, a: A, sig: query.Signature, effects: S, per_callback: bool) !S {
@@ -271,7 +271,7 @@ const Printer = struct {
         if (try error_set.hole(q, p.d)) |hole| {
             const at = @backingInt(src.tree.token(hole));
             try p.spelling(&out.writer, p.d, start, at);
-            if (at != start and !q.db.crates[p.d.crate].view(q.bufferOf(p.d)).adjacent(at - 1)) try out.writer.writeByte(' ');
+            if (at != start and !q.db.crates.unkept[p.d.crate].view(q.bufferOf(p.d)).adjacent(at - 1)) try out.writer.writeByte(' ');
             const errors = try q.errorSet(p.d);
             const one = [_]ty.Arg{.of(.ty, errors)};
             const members = if (q.lang(.error_union)) |def| @import("../rust/types/unions.zig").members(q.types, def, errors) else null;
@@ -298,7 +298,7 @@ const Printer = struct {
         const wanted = result.ref.region;
         const tr = &q.source(p.d).tree;
         const params = try q.active(p.d, q.node(p.d).item_fn.params);
-        const v = q.db.crates[p.d.crate].view(q.bufferOf(p.d));
+        const v = q.db.crates.unkept[p.d.crate].view(q.bufferOf(p.d));
         var out: W.Allocating = .init(a);
         var different = false;
         for (all[0 .. all.len - 1], 0..) |arg, i| {

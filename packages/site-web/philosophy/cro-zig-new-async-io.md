@@ -17,10 +17,10 @@ program picks threads or an event loop once, and one library serves both. The ar
 two ideas: calls whose order does not matter, and calls that deadlock unless they overlap.
 
 bstd took that distinction. A task says [`may_overlap` or
-`must_overlap`](../../bstd/std.md#tasks-and-waiting), and one worker is enough for the first
+`must_overlap`](/packages/runtime/std.md#tasks-and-waiting), and one worker is enough for the first
 kind.
 
 Zig hands over one `Io` with everything in it. Blaze splits it into [files, network, clock and
-more](../../bstd/std.md#capabilities), so a signature says which one is used. In the article,
+more](/packages/runtime/std.md#capabilities), so a signature says which one is used. In the article,
 asking for overlap that cannot be had is a panic, and the author must remember to finish each
 future. In bstd the first is a typed error, and a task ends with its scope.

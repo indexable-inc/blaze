@@ -83,7 +83,7 @@ pub fn score(s: *rust.session.Session, db: *Database, keep: A, backing: A, targe
             for (0..targets.len) |i| if (firstOf(targets, i)) |r| try r.count(keep, "incomplete impl index");
         },
     };
-    var keys = try Keys.init(s.a, db.crates, known);
+    var keys = try Keys.init(s.a, db.crates.unkept, known);
     for (targets, 0..) |target, i| if (target != null) try keys.make(i);
     if (ladder.covers(stage, .items)) {
         for (targets) |target| if (target) |r| r.enter(.items);
@@ -123,7 +123,7 @@ pub fn score(s: *rust.session.Session, db: *Database, keep: A, backing: A, targe
                 const row = try keys.row(keep, f.def, .items, .of(f.state), key, null);
                 if (targets[f.def.crate]) |r| try r.rows.bad.append(keep, row) else for (0..targets.len) |i| if (firstOf(targets, i)) |r| try r.rows.bad.append(keep, row);
                 if (targets[f.def.crate]) |r| {
-                    try r.countAt(keep, key, db.crates[f.def.crate], l.q.row(f.def).place, null);
+                    try r.countAt(keep, key, db.crates.unkept[f.def.crate], l.q.row(f.def).place, null);
                 } else {
                     for (0..targets.len) |i| if (firstOf(targets, i)) |r| try r.count(keep, key);
                 }

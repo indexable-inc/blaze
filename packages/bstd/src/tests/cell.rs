@@ -4,7 +4,6 @@
 
 use super::{root, world};
 use crate::{
-    Plant,
     cell::{Token, TokenCell},
     sync::Lock,
 };
@@ -22,7 +21,7 @@ fn a_token_behind_one_lock_guards_every_cell_across_threads() {
                 threads.spawn(|| {
                     // A context is its thread's own (`Cx` is not `Send`). Each thread waits
                     // for the lock under the root of a world of its own.
-                    let io = world(29, Plant::None);
+                    let io = world(29);
                     let cx = root(&io);
                     for _ in 0..EACH {
                         match lock.lock(&cx) {

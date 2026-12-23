@@ -28,7 +28,7 @@ use blaze_sys::{Errno, Fd, Path as SysPath};
 use super::io::{BlockIo, BlockIoExt, check_page_buffer};
 use super::{Aligned, AlignedMut, BlockError, BlockKind, BlockOp, BlockSize, Blocks, Lba, Range};
 use crate::int::Int;
-use crate::rt::retry_intr;
+use blaze_runtime::retry_intr;
 
 /// Maximum syscall retries on `EINTR` or partial `pread`/`pwrite` per call (bounded progress, Rule 18).
 const MAX_IO_ITERS: usize = 64;

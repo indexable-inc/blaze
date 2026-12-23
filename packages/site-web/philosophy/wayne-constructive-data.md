@@ -19,7 +19,7 @@ also need to hold data that is allowed but unwanted.
 
 This is why the order in Blaze has [a contract right after a
 type](philosophy.md#6-make-the-bug-impossible-then-prove-what-is-left). [Refined
-values](../../../compiler/design/refined-values.md) state a rule once and have the compiler prove it at each
+values](/compiler/design/refined-values.md) state a rule once and have the compiler prove it at each
 use.
 
 The article notes that few languages check predicates for you, which is part of why shapes win.
