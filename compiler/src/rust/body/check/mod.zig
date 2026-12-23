@@ -1142,6 +1142,9 @@ pub fn Context(comptime Q: type) type {
         fn implicitSuccess(c: *C, e: E) !bool {
             const i = @backingInt(e);
             if (c.success_body == null or !@import("../../edition.zig").enabled(.modes, c.b.editionAt(c.b.expr_origins[i]))) return false;
+            // An omitted exit contributes no errors. Check Try and its output
+            // in the body pass once the error set is known.
+            if (c.leaving) |l| if (c.output == l.output) return true;
             const output = try c.table.resolve(c.output);
             if (output == ty.Term.unit) return false;
             const flags = c.ts.flags(output);
