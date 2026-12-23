@@ -295,6 +295,7 @@ test "rust.ext_effects drop_with transfers glue on return, residual and unwind" 
     for ([_]struct { []const u8, i32 }{
         .{ fixture ++ start ++ "}", 123 },
         .{ fixture ++ start ++ "raise()}", 1000123 },
+        .{ fixture ++ "} } fn make(h:&mut H,p:*mut i32)->Value{Value(Field(p))} fn run(p:*mut i32){let mut other=0; let mut first=H(p); let mut second=H(&raw mut other); let v=make(&mut first,p); raise()}", 1000123 },
         .{ fixture ++ "raise()" ++ start ++ "}", 1000123 },
         .{ fixture ++ "} } fn work(p:*mut i32,x:i32)->i32{let mut h=H(p); let v=Value(Field(p)); let y=x?; log(p,4); y} fn run(p:*mut i32){work(p,0);}", 123 },
     }) |case| {
@@ -360,6 +361,7 @@ test "rust.ext_effects the maker selects the end provider across moves and joins
     const make = contexts ++ "fn make(h: &mut Heap) -> Buf { Buf(h.0) } fn relay(h: &mut Heap) -> Buf { make(h) } fn tick() {} ";
     try run(&.{
         .{ null, make ++ "fn f(a: &Heap) { let b = &*a; let c = b; let v = Slot(1); }", "0" },
+        .{ "wrong_provider", make ++ "fn wrapped(a: &mut Heap) -> Option<Buf> { Some(make(a)) }", "let mut a = Heap(1); let mut b = Heap(2); if let Some(v) = wrapped(&mut a) { v.end(&mut b); } 0" },
         .{ "provider_signature", make ++ "fn choose(a: &mut Heap, b: &mut Heap) -> Buf { make(a) }", "0" },
         .{ null, make, "let mut h = Heap(1); let mut a = h; let v = Buf(2); 0" },
         .{ null, make ++ "struct Boxed(Buf);", "let mut a = Heap(1); let mut b = Heap(2); let x = relay(&mut a); let y = Boxed(x); tick(); 0" },
