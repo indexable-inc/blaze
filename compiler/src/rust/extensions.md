@@ -55,13 +55,13 @@ applicable stages work and link the exact Zig test name to its file.
 | Scaled literals | `10k`, `2MB`, `4KiB`, `1.5k` are untyped integers in every edition | syntax, names, items, body, code | [rust.ext_types scaled literals run natively](tests/body/integers.zig) |
 | Code of a closure | `blaze_code_of::<F>()` gives the typed body of this instance as a `&'static str` | code | [rust.code blaze_code_of names typed expressions and trait calls](tests/quote.zig) |
 | Effect checking | `#![blaze::effects]` | pending | — |
-| Effect rows | `fn f() -> T / {io}` in the blaze edition; `fn() expect(...)` and `#[blaze::expect(...)]` are pending | syntax, instance check | [rust.ext_effects instances and witnesses][effects] |
+| Effect rows | `fn f() -> T / {io}` in the blaze edition. A row limits the function's own code. What a value of a type parameter does, called or dropped, [counts for the caller](../../../docs/plan/design/effects.md#what-a-caller-gives). `fn() expect(...)` and `#[blaze::expect(...)]` are pending | syntax, instance check | [rust.ext_effects instances and witnesses][effects], [callbacks](tests/effects_own.zig) |
 | Legacy effect declaration | `#[blaze::may(...)]` | pending | — |
 | Allocation | `#[blaze::noalloc]` | names, instance check | [rust.ext_effects instances and witnesses][effects] |
 | Blocking | `#[blaze::nonblocking]` | names, instance check | [rust.ext_effects instances and witnesses][effects] |
 | Panic | `#[blaze::nopanic]` | names, instance check | [rust.ext_effects instances and witnesses][effects] |
 | Empty effect row | `pure fn(&T) -> U`, also on declarations. A pointer widens to `fn`. Constant reification refused. | syntax, types, instance check | [rust.ext_effects pure pointers check targets and widen only to ordinary pointers](tests/effects.zig) |
-| Trusted effects | `(trusted = "reason")` on `pure`, `noalloc`, `nonblocking`, `nopanic` | items, instance check | [rust.ext_effects trust stops just the promised effects at the caller boundary](tests/effects.zig) |
+| Trusted effects | `(trusted = "reason")` on `pure`, `noalloc`, `nonblocking`, `nopanic`. It vouches for the function's own code, not for what a caller gives it | items, instance check | [rust.ext_effects trust stops just the promised effects at the caller boundary](tests/effects.zig) |
 | Purity | `#[blaze::pure]` | names, instance check | [rust.ext_effects instances and witnesses][effects] |
 | Memoization | `#[blaze::memo]` | pending | — |
 | Caching | `#[blaze::cache]` | pending | — |
