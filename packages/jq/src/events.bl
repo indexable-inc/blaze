@@ -1,0 +1,118 @@
+//! `--stream`: the places of the inputs as they are read, so that an input need not fit in memory.
+
+use std::rc::Rc;
+
+use crate::read::{Fault, UNFINISHED, after_blanks, key, separator, value};
+use crate::value::{Map, Value};
+
+/// Where the reader stands in the lists and maps that are open.
+type Events(open: Vec<Place>, next: Next)
+
+type Place { At(usize) | Key(Rc<str>) }
+
+type Next {
+    Value |
+    Key |
+    /// What follows an item: another one, or the end of what it stands in.
+    Separator |
+    End
+}
+
+/// The most that is open at once.
+const MOST_OPEN: usize = 10_000;
+
+impl Events {
+    fn new() -> Events {
+        Events { open: Vec::new(), next: Next::Value }
+    }
+
+    /// The next event of `text` from `at` on, or nothing if no input goes on there. What was read is
+    /// not looked at again, whether or not it ended in an event. `ended` says that no more text
+    /// comes after this.
+    fn next(mut self, text: &str, mut at: usize, ended: bool) -> Result<Option<Value>, Fault> {
+        loop {
+            if let Next::End = self.next {
+                let event = self.event(None);
+                self.open.pop();
+                self.next = if self.open.is_empty() { Next::Value } else { Next::Separator };
+                return Ok(Some(move event));
+            }
+            at = after_blanks(text, at);
+            let Some(first) = text.as_bytes().get(at) else {
+                return if self.open.is_empty() { Ok(None) } else { Err(Fault::Short(UNFINISHED)) };
+            };
+            match self.next {
+                Next::Value if matches!(first, b'[' | b'{') => {
+                    let map = *first == b'{';
+                    let inside = after_blanks(text, at + 1);
+                    let Some(second) = text.as_bytes().get(inside) else { return Err(Fault::Short(UNFINISHED)) };
+                    if *second == if map { b'}' } else { b']' } {
+                        at = inside + 1;
+                        self.next = if self.open.is_empty() { Next::Value } else { Next::Separator };
+                        return Ok(Some(self.event(Some(if map { Value::map(Map::default()) } else { Value::list(Vec::new()) }))));
+                    }
+                    if self.open.len() == MOST_OPEN {
+                        return Err(Fault::Wrong { what: "Exceeds depth limit for parsing", at });
+                    }
+                    at = inside;
+                    self.open.push(if map { Place::Key(Rc::from("")) } else { Place::At(0) });
+                    self.next = if map { Next::Key } else { Next::Value };
+                }
+                Next::Value => {
+                    let (value, end) = value(text, at)?;
+                    if end == text.len() && !ended && value.as_str().is_none() {
+                        return Err(Fault::Short(UNFINISHED));
+                    }
+                    let event = self.event(Some(move value));
+                    // Inside of a list or a map, a value counts once it is known what follows it.
+                    if !self.open.is_empty() {
+                        if text.as_bytes().get(after_blanks(text, end)) != Some(&b',') {
+                            separator(text, end, matches!(self.open.last(), Some(Place::Key(_))))?;
+                        }
+                        self.next = Next::Separator;
+                    }
+                    at = end;
+                    return Ok(Some(move event));
+                }
+                Next::Key => {
+                    let (key, start) = key(text, at)?;
+                    at = start;
+                    self.next = Next::Value;
+                    if let Some(place) = self.open.last_mut() {
+                        *place = Place::Key(move key);
+                    }
+                }
+                Next::Separator | Next::End => {
+                    let end = at.clone();
+                    self.go_on(text, mut at, end)?;
+                }
+            }
+        }
+    }
+
+    /// Goes over what follows an item that ends at `end`.
+    fn go_on(mut self, text: &str, mut at: usize, end: usize) -> Result<(), Fault> {
+        let map = matches!(self.open.last(), Some(Place::Key(_)));
+        let (more, next) = separator(text, end, map)?;
+        at = next;
+        self.next = if !more { Next::End } else if map { Next::Key } else { Next::Value };
+        if let (true, Some(Place::At(place))) = (more, self.open.last_mut()) {
+            *place += 1;
+        }
+        Ok(())
+    }
+
+    /// `[path, value]`, or `[path]` where a list or a map ends.
+    fn event(self, move value: Option<Value>) -> Value {
+        let mut path = Vec::new();
+        for place in self.open.iter() {
+            path.push(match place {
+                Place::At(at) => Value::Num(at as f64),
+                Place::Key(key) => Value::Str(key.clone()),
+            });
+        }
+        let mut event = vec![Value::list(move path)];
+        event.extend(move value);
+        Value::list(move event)
+    }
+}

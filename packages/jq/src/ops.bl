@@ -1,0 +1,380 @@
+//! What operators do with values, and how a value inside of another is read, put and removed.
+
+use std::rc::Rc;
+
+use crate::eval::Stop;
+use crate::syntax::Op;
+use crate::value::{Kind, Map, Value, equal, order};
+
+/// The way from a value to one inside of it: keys, indexes and slices.
+type Path = Vec<Value>;
+
+fn fail(message: String) -> Stop {
+    Stop::Error(Value::text(&message))
+}
+
+fn needs_number(value: Value) -> Result<f64, Stop> {
+    value.number().ok_or_else(|| fail(format!("{} number required", value.said())))
+}
+
+fn is_ordered(op: Op, order: std::cmp::Ordering) -> bool {
+    match op {
+        Op::Eq => order.is_eq(),
+        Op::Ne => order.is_ne(),
+        Op::Lt => order.is_lt(),
+        Op::Le => order.is_le(),
+        Op::Gt => order.is_gt(),
+        Op::Ge => order.is_ge(),
+        Op::Add | Op::Sub | Op::Mul | Op::Div | Op::Mod => false,
+    }
+}
+
+fn compute(op: Op, move left: Value, move right: Value) -> Result<Value, Stop> {
+    let refused = |left: &Value, right: &Value, what: &str| Err(fail(format!("{} and {} cannot be {what}", left.said(), right.said())));
+    match op {
+        Op::Add => match (left, right) {
+            (Value::Null, other) | (other, Value::Null) => Ok(other),
+            (Value::Str(left), Value::Str(right)) => {
+                let mut text = String::with_capacity(left.len() + right.len());
+                text.push_str(&left);
+                text.push_str(&right);
+                Ok(Value::Str(Rc::from(move text)))
+            }
+            (Value::Arr(mut left), Value::Arr(right)) => {
+                Rc::make_mut(&mut left).extend(right.iter().cloned());
+                Ok(Value::Arr(left))
+            }
+            (Value::Obj(mut left), Value::Obj(right)) => {
+                let map = Rc::make_mut(&mut left);
+                for (key, value) in right.iter() {
+                    map.insert(key.clone(), value.clone());
+                }
+                Ok(Value::Obj(left))
+            }
+            (left, right) => match (left.number(), right.number()) {
+                (Some(left), Some(right)) => Ok(Value::Num(left + right)),
+                (Some(_) | None, Some(_) | None) => refused(&left, &right, "added"),
+            },
+        },
+        Op::Sub => match (left, right) {
+            (Value::Arr(mut left), Value::Arr(right)) => {
+                Rc::make_mut(&mut left).retain(|item| !right.iter().any(|gone| equal(item, gone)));
+                Ok(Value::Arr(left))
+            }
+            (left, right) => match (left.number(), right.number()) {
+                (Some(left), Some(right)) => Ok(Value::Num(left - right)),
+                (Some(_) | None, Some(_) | None) => refused(&left, &right, "subtracted"),
+            },
+        },
+        Op::Mul => { let both = (left, right); match move both {
+            (Value::Obj(left), Value::Obj(right)) => Ok(Value::Obj(merge(move left, &right))),
+            (Value::Str(text), times) | (times, Value::Str(text)) if times.number().is_some() => {
+                let times = times.number().unwrap_or(0.0);
+                if times.is_nan() || times < 0.0 {
+                    return Ok(Value::Null);
+                }
+                if text.len() as f64 * times > 2_147_483_647.0 {
+                    return Err(fail("Repeat string result too long".to_string()));
+                }
+                Ok(Value::Str(Rc::from(text.repeat(times as usize))))
+            }
+            (left, right) => match (left.number(), right.number()) {
+                (Some(left), Some(right)) => Ok(Value::Num(left * right)),
+                (Some(_) | None, Some(_) | None) => refused(&left, &right, "multiplied"),
+            },
+        } }
+        Op::Div => match (left, right) {
+            (Value::Str(left), Value::Str(right)) => Ok(split(&left, &right)),
+            (left, right) => match (left.number(), right.number()) {
+                (Some(_), Some(0.0)) => refused(&left, &right, "divided because the divisor is zero"),
+                (Some(left), Some(right)) => Ok(Value::Num(left / right)),
+                (Some(_) | None, Some(_) | None) => refused(&left, &right, "divided"),
+            },
+        },
+        Op::Mod => match (left.number(), right.number()) {
+            (Some(a), Some(b)) => {
+                if a.is_nan() || b.is_nan() {
+                    return Ok(Value::Num(f64::NAN));
+                }
+                // Whole numbers of 64 bits, as large as they get. The sign is the dividend's.
+                let (a, b) = (a as i64, (b as i64).unsigned_abs());
+                if b == 0 {
+                    return refused(&left, &right, "divided (remainder) because the divisor is zero");
+                }
+                let rest = (a.unsigned_abs() % b) as f64;
+                Ok(Value::Num(if a < 0 && rest != 0.0 { -rest } else { rest }))
+            }
+            (Some(_) | None, Some(_) | None) => refused(&left, &right, "divided (remainder)"),
+        },
+        Op::Eq | Op::Ne | Op::Lt | Op::Le | Op::Gt | Op::Ge => Ok(Value::Bool(is_ordered(op, order(&left, &right)))),
+    }
+}
+
+/// `left` with the entries of `right`, where maps on both sides are merged in turn.
+fn merge(move left: Rc<Map>, right: Map) -> Rc<Map> {
+    let mut left = left;
+    let map = Rc::make_mut(&mut left);
+    for (key, value) in right.iter() {
+        if let Value::Obj(new) = value {
+            if let Some(Value::Obj(old)) = map.take(key) {
+                map.insert(key.clone(), Value::Obj(merge(move old, new)));
+                continue;
+            }
+        }
+        map.insert(key.clone(), value.clone());
+    }
+    left
+}
+
+fn split(text: &str, by: &str) -> Value {
+    if text.is_empty() {
+        return Value::list(Vec::new());
+    }
+    if by.is_empty() {
+        return Value::list(text.chars().map(|ch| Value::text(ch.encode_utf8(&mut [0; 4]))).collect());
+    }
+    Value::list(text.split(by).map(Value::text).collect())
+}
+
+fn negate(value: Value) -> Result<Value, Stop> {
+    match value.number() {
+        Some(number) => {
+            if let Value::Lit(literal) = value {
+                let text = literal.text.strip_prefix('-').map_or_else(|| format!("-{}", literal.text), str::to_string);
+                return Ok(crate::value::parse_number(&text));
+            }
+            Ok(Value::Num(-number))
+        }
+        None => Err(fail(format!("{} cannot be negated", value.said()))),
+    }
+}
+
+/// `value[key]`.
+fn index(value: Value, key: Value) -> Result<Value, Stop> {
+    match (&value, &key) {
+        (Value::Obj(map), Value::Str(key)) => Ok(map.get(key).cloned().unwrap_or_default()),
+        (Value::Arr(items), Value::Num(_) | Value::Lit(_)) => Ok(place_in(items.len(), key).and_then(|at| items.get(at)).cloned().unwrap_or_default()),
+        (Value::Arr(_) | Value::Str(_) | Value::Null, Value::Obj(bounds)) if bounds.get("start").is_some() || bounds.get("end").is_some() => slice(value, key),
+        (Value::Arr(items), Value::Arr(wanted)) => Ok(places_of(items, wanted)),
+        (Value::Null, Value::Str(_) | Value::Num(_) | Value::Lit(_)) => Ok(Value::Null),
+        (_, _) => Err(no_index(value, key)),
+    }
+}
+
+/// `value.key`, for the last holder of `value`.
+fn field(move value: Value, key: Rc<str>) -> Result<Value, Stop> {
+    match &value {
+        Value::Obj(map) => Ok(map.get(key).cloned().unwrap_or_default()),
+        Value::Null => Ok(Value::Null),
+        Value::Bool(_) | Value::Num(_) | Value::Lit(_) | Value::Str(_) | Value::Arr(_) => Err(no_index(&value, &Value::Str(key.clone()))),
+    }
+}
+
+fn no_index(value: Value, key: Value) -> Stop {
+    fail(format!("Cannot index {} with {}", value.kind().name(), key.said()))
+}
+
+/// Where in a list of `len` a number points, counted from the end if it is negative.
+fn place_in(len: usize, key: Value) -> Option<usize> {
+    let at = key.number()?.floor();
+    let at = if at < 0.0 { at + len as f64 } else { at };
+    if at >= 0.0 && at < len as f64 { Some(at as usize) } else { None }
+}
+
+/// The places where `wanted` starts in `items`.
+fn places_of(items: [Value], wanted: [Value]) -> Value {
+    if wanted.is_empty() {
+        return Value::Null;
+    }
+    let found = items.windows(wanted.len()).enumerate().filter(|(_, part)| part.iter().zip(wanted.iter()).all(|(a, b)| equal(a, b)));
+    Value::list(found.map(|(at, _)| Value::count(at)).collect())
+}
+
+/// The bounds of a slice of something `len` long.
+fn bounds(len: usize, key: Value) -> Result<std::ops::Range<usize>, Stop> {
+    let wrong = || fail("Array/string slice indices must be integers".to_string());
+    let end_of = |name: &str| key.as_map().and_then(|map| map.get(name)).cloned().unwrap_or_default();
+    let bound = |value: Value, missing: f64| -> Result<f64, Stop> {
+        if let Value::Null = value {
+            return Ok(missing);
+        }
+        let at = value.number().ok_or_else(wrong)?;
+        let at = if at < 0.0 { at + len as f64 } else { at };
+        Ok(at.clamp(0.0, len as f64))
+    };
+    let start = bound(end_of("start"), 0.0)?.floor() as usize;
+    let end = bound(end_of("end"), len as f64)?.ceil() as usize;
+    Ok(start..end.max(start))
+}
+
+fn slice(value: Value, key: Value) -> Result<Value, Stop> {
+    match value {
+        Value::Null => Ok(Value::Null),
+        Value::Arr(items) => {
+            let range = bounds(items.len(), key)?;
+            Ok(Value::list(items.get(move range).unwrap_or(&[]).to_vec()))
+        }
+        Value::Str(text) => {
+            let range = bounds(text.chars().count(), key)?;
+            let from = text.char_indices().nth(range.start).map_or(text.len(), |(at, _)| at);
+            let part = &text[from..];
+            let to = part.char_indices().nth(range.end - range.start).map_or(part.len(), |(at, _)| at);
+            Ok(Value::text(&part[..to]))
+        }
+        Value::Bool(_) | Value::Num(_) | Value::Lit(_) | Value::Obj(_) => Err(no_index(value, key)),
+    }
+}
+
+fn slice_key(move from: Value, move to: Value) -> Value {
+    let mut map = Map::default();
+    map.insert(Rc::from("start"), move from);
+    map.insert(Rc::from("end"), move to);
+    Value::map(move map)
+}
+
+/// The value at `key`, taken out of `value` if it can be, so that a change of it copies nothing.
+fn take(value: &mut Value, key: Value) -> Result<Value, Stop> {
+    if let (Value::Obj(map), Value::Str(key)) = (&mut *value, &key) {
+        return Ok(Rc::make_mut(mut map).take(key).unwrap_or_default());
+    }
+    if let (Value::Arr(items), Value::Num(_) | Value::Lit(_)) = (&mut *value, &key) {
+        let at = place_in(items.len(), key);
+        return Ok(at.and_then(|at| Rc::make_mut(mut items).get_mut(at)).map(std::mem::take).unwrap_or_default());
+    }
+    index(value, key)
+}
+
+/// Makes `value[key]` be `new`.
+fn put(value: &mut Value, key: Value, move new: Value) -> Result<(), Stop> {
+    if let Value::Null = value {
+        *value = match key.kind() {
+            Kind::String => Value::map(Map::default()),
+            Kind::Number | Kind::Object => Value::list(Vec::new()),
+            Kind::Null | Kind::False | Kind::True | Kind::Array => return Err(no_index(value, key)),
+        };
+    }
+    match (&mut *value, &key) {
+        (Value::Obj(map), Value::Str(key)) => {
+            Rc::make_mut(mut map).insert(key.clone(), move new);
+            Ok(())
+        }
+        (Value::Arr(items), Value::Num(_) | Value::Lit(_)) => {
+            let at = key.number().unwrap_or(0.0).floor();
+            let at = if at < 0.0 { at + items.len() as f64 } else { at };
+            if !(at >= 0.0) {
+                return Err(fail("Out of bounds negative array index".to_string()));
+            }
+            if at > 536_870_911.0 {
+                return Err(fail("Array index too large".to_string()));
+            }
+            let at = at as usize;
+            let items = Rc::make_mut(mut items);
+            if at >= items.len() {
+                items.resize(at + 1, Value::Null);
+            }
+            if let Some(place) = items.get_mut(at) {
+                *place = new;
+            }
+            Ok(())
+        }
+        (Value::Arr(items), Value::Obj(_)) => {
+            let Value::Arr(new) = new else { return Err(fail("A slice of an array can only be assigned another array".to_string())) };
+            let range = bounds(items.len(), key)?;
+            Rc::make_mut(mut items).splice(move range, new.iter().cloned());
+            Ok(())
+        }
+        (Value::Str(_), Value::Obj(_)) => Err(fail("Cannot update string slices".to_string())),
+        (_, _) => Err(no_index(value, key)),
+    }
+}
+
+/// `value` with what is at `path` replaced by what `change` makes of it.
+fn change_at(move value: Value, path: [Value], change: &mut dyn FnMut(Value) -> Result<Value, Stop>) -> Result<Value, Stop> {
+    let Some((key, rest)) = path.split_first() else { return change(move value) };
+    let mut value = value;
+    let old = take(&mut value, key)?;
+    let new = change_at(move old, rest, mut change)?;
+    put(&mut value, key, move new)?;
+    Ok(value)
+}
+
+fn value_at(value: Value, path: [Value]) -> Result<Value, Stop> {
+    let mut at = value.clone();
+    for key in path.iter() {
+        if let Value::Null = at {
+            return Ok(Value::Null);
+        }
+        at = index(&at, key)?;
+    }
+    Ok(at)
+}
+
+/// `value` without what is at each of `paths`.
+fn without(move value: Value, move paths: Vec<Value>) -> Result<Value, Stop> {
+    let mut paths = paths;
+    paths.sort_by(|a, b| order(b, a));
+    let mut value = value;
+    for path in paths.iter() {
+        let Value::Arr(path) = path else { return Err(fail("Path must be specified as an array".to_string())) };
+        value = remove(move value, path)?;
+    }
+    Ok(value)
+}
+
+fn remove(move value: Value, path: [Value]) -> Result<Value, Stop> {
+    let Some((key, rest)) = path.split_first() else { return Ok(Value::Null) };
+    let mut value = value;
+    if let Value::Null = value {
+        return Ok(value);
+    }
+    if !rest.is_empty() {
+        let old = index(&value, key)?;
+        if let Value::Null = old {
+            return Ok(value);
+        }
+        drop(move old);
+        let old = take(&mut value, key)?;
+        let new = remove(move old, rest)?;
+        put(&mut value, key, move new)?;
+        return Ok(value);
+    }
+    match (&mut value, &key) {
+        (Value::Obj(map), Value::Str(key)) => {
+            if map.get(key).is_some() {
+                Rc::make_mut(mut map).retain(|known| *known != **key);
+            }
+        }
+        (Value::Arr(items), Value::Num(_) | Value::Lit(_)) => {
+            if let Some(at) = place_in(items.len(), key) {
+                Rc::make_mut(mut items).splice(at..at + 1, []);
+            }
+        }
+        (Value::Arr(items), Value::Obj(_)) => {
+            let range = bounds(items.len(), key)?;
+            Rc::make_mut(mut items).splice(move range, []);
+        }
+        (Value::Obj(_), _) => return Err(fail(format!("Cannot delete field at object index of {}", key.kind().name()))),
+        (Value::Arr(_), _) => return Err(fail(format!("Cannot delete field at array index of {}", key.kind().name()))),
+        (_, _) => return Err(fail(format!("Cannot delete fields from {}", value.kind().name()))),
+    }
+    Ok(value)
+}
+
+/// Every value in a list or a map.
+fn each(value: Value, out: &mut dyn FnMut(Value, Value) -> Result<(), Stop>) -> Result<(), Stop> {
+    match value {
+        Value::Arr(items) => {
+            for (at, item) in items.iter().enumerate() {
+                out(Value::count(at), item.clone())?;
+            }
+            Ok(())
+        }
+        Value::Obj(map) => {
+            for (key, item) in map.iter() {
+                out(Value::Str(key.clone()), item.clone())?;
+            }
+            Ok(())
+        }
+        Value::Null | Value::Bool(_) | Value::Num(_) | Value::Lit(_) | Value::Str(_) => Err(fail(format!("Cannot iterate over {}", value.said()))),
+    }
+}

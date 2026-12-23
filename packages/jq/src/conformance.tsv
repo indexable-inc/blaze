@@ -1,0 +1,743 @@
+1|.a	!Cannot index number with string ("a")
+{}|.[0]	!Cannot index object with number (0)
+[]|.a	!Cannot index array with string ("a")
+"a"+1	!string ("a") and number (1) cannot be added
+{a:"012345678901234567890123456789012345678901234567890"}+1	!object ({"a":"0123456789012345678...}) and number (1) cannot be added
+[1]-1	!array ([1]) and number (1) cannot be subtracted
+{}|keys|.[0]|error	!null
+null|error	!null
+{a:1}|error	!{"a":1}
+"x"|error	!x
+[]|implode	""
+1|ltrimstr("a")	!startswith() requires string inputs
+"a"|tonumber	!string ("a") cannot be parsed as a number
+[1]|tonumber	!array ([1]) cannot be parsed as a number
+{}|sort	!object ({}) cannot be sorted, as it is not an array
+1|keys	!number (1) has no keys
+1|.[]	!Cannot iterate over number (1)
+"abc"|.[0]	!Cannot index string with number (0)
+null|.[]	!Cannot iterate over null (null)
+{(1):2}	?
+[1]|.["a"]?
+1 as [$a]|$a	!Cannot index number with number (0)
+{}|has(0)	!Cannot check whether object has a number key
+[]|has("a")	!Cannot check whether array has a string key
+"a"|test(1)	!number not a string or array
+[1,2]|join(",")	"1,2"
+[[1]]|join(",")	!string ("") and array ([1]) cannot be added
+1%0	!number (1) and number (0) cannot be divided (remainder) because the divisor is zero
+5%-2	1
+-5%3	-2
+5.9%3.1	2
+1/0	!number (1) and number (0) cannot be divided because the divisor is zero
+{}/1	!object ({}) and number (1) cannot be divided
+{}*1	!object ({}) and number (1) cannot be multiplied
+"a"*0	""
+"ab"*2.5	"abab"
+[3]|.[1.7]	null
+[1,2,3]|.[1:]=[9]	[1,9]
+[1,2,3]|del(.[0,2])	[2]
+{a:{b:1}}*{a:{c:2}}	{"a":{"b":1,"c":2}}
+try error("\(1)") catch .	"1"
+"\u00e9\u007f\u0001/"	"é\u007f\u0001/"
+[limit(3;range(10))]	[0,1,2]
+$__loc__	{"file":"<top-level>","line":1}
+splits("a")	!null (null) cannot be matched, as it is not a string
+"a,b"|[splits(",")]	["a","b"]
+0|todate	"1970-01-01T00:00:00Z"
+"2015-03-05T23:51:47Z"|fromdate	1425599507
+"x"|fromdate	!date "x" does not match format "%Y-%m-%dT%H:%M:%SZ"
+ltrimstr(1)	!startswith() requires string inputs
+[1,[2]]|flatten(-1)	!flatten depth must not be negative
+{} | .a.b.c	null
+[range(0;1;0.3)]	[0,0.3,0.6,0.8999999999999999]
+[range(5;0;-2)]	[5,3,1]
+@base64 "x\(1)"	"xMQ=="
+[1,"a",null]|@csv,@tsv,@sh,@html,@json,@text	"1,\"a\","	"1\ta\t"	"1 'a' null"	"[1,&quot;a&quot;,null]"	"[1,\"a\",null]"	"[1,\"a\",null]"
+{}|@csv	!object ({}) cannot be csv-formatted, only array
+"YWJj"|@base64d	"abc"
+"%"|@uri	"%25"
+{a:1}|to_entries	[{"key":"a","value":1}]
+[{"name":"a","value":1},{"k":"b","v":2}]|from_entries	!Cannot use null (null) as object key
+[[1,2],[3]]|transpose	[[1,3],[2,null]]
+"abc"|ascii	?
+[1,2]|IN(1)	false
+getpath(["a","b"])	null
+1|getpath(["a"])	!Cannot index number with string ("a")
+try (1|getpath(["a"])) catch .	"Cannot index number with string (\"a\")"
+ascii_downcase	!explode input must be a string
+[.[]?]	[]
+"abc" | test("B";"ix")	true
+"abc"|[match("(?<x>b)(z)?";"g")]	[{"offset":1,"length":1,"string":"b","captures":[{"offset":1,"length":1,"string":"b","name":"x"},{"offset":-1,"string":null,"length":0,"name":null}]}]
+"aXbX"|gsub("X";"-")	"a-b-"
+"abab"|gsub("(?<l>a)";"\(.l)!")	"a!ba!b"
+@json "a\([1])"	"a[1]"
+tojson	"null"
+[1,2,3]|.[-1:]	[3]
+"abc"|.[1:]	"bc"
+infinite|floor	1.7976931348623157e+308
+[1]|contains([1,2])	false
+"foobar"|contains("bar")	true
+1|contains("a")	!number (1) and string ("a") cannot have their containment checked
+ltrimstr("a")	!startswith() requires string inputs
+"a b"|@uri	"a%20b"
+[3,1,2]|sort_by(-.)	[3,2,1]
+"1 2"|[scan("\\d")]	["1","2"]
+limit(-1;1)	!limit doesn't support negative count
+first(empty)
+[1,2]|first,last,nth(1)	1	2	2
+nth(-1;1)	!nth doesn't support negative indices
+[]|first	null
+getpath("a")	!Path must be specified as an array
+{a:1}|with_entries(.value+=1)	{"a":2}
+{a:1,b:2}|del(.a)	{"b":2}
+{a:[1,2]}|paths	["a"]	["a",0]	["a",1]
+{a:[1,2]}|[leaf_paths]	?
+[1,2]|tostream	[[0],1]	[[1],2]	[[1]]
+fromstream([1,2]|tostream)	[1,2]
+1|tojson|fromjson	1
+"[1"|fromjson	!Unfinished JSON term at EOF at line 1, column 2 (while parsing '[1')
+"nan"|fromjson	null
+{} | .["a","b"]=1	{"a":1,"b":1}
+"a"|ascii_upcase	"A"
+[1,null,2]|add	3
+add(1,2)	3
+"abc"|explode	[97,98,99]
+"a-b"|split("-")	["a","b"]
+"a1b"|split("\\d";null)	["a","b"]
+[1,2]|min,max	1	2
+"x"|ltrimstr("x")	""
+[1,2,3]|index(2)	1
+"abcb"|indices("b")	[1,3]
+"  a "|trim	"a"
+{a:1}|pick(.a)	{"a":1}
+[1,2]|have_literal_numbers	true
+1.1|floor,ceil,round,sqrt	1	2	1	1.0488088481701516
+10|log10,exp10	1	10000000000
+[1,2,2]|unique	[1,2]
+[4,2]|bsearch(2)	1
+toarray	?
+1|abs	1
+@base32 "a"	"a"
+getpath(["a",0])	null
+error	!null
+try error catch .	null
+.a.b|=1	{"a":{"b":1}}
+[1]|.[3]=1	[1,null,null,1]
+[1]|.[-3]=1	!Out of bounds negative array index
+{}|.[0]=1	!Cannot index object with number (0)
+ltrimstr	?
+foo	?
+1 +	?
+{a	?
+"\(1	?
+. as [$a,{b:$c}] ?// $a | 1	1
+reduce range(3) as $i (0;.+$i)	3
+[foreach range(3) as $i (0;.+$i;[$i,.])]	[[0,0],[1,1],[2,3]]
+def f(x): x+1; f(2)	3
+def f($a): $a; f(3)	3
+label $f|1,break $f,2	1
+[.[]|1]?
+if . then 1 end	null
+if 1 then 2 elif 3 then 4 else 5 end	2
+1 as $x|$x	1
+try 1	1
+.. 	null
+[..]	[null]
+"\(1;2)"	?
+-1|-(.)	1
+{"a b":1}."a b"	1
+{a:1}|.a?	1
+"2015"|strptime("%Y")	[2015,0,0,0,0,0,3,-1]
+0|gmtime	[1970,0,1,0,0,0,4,0]
+0|gmtime|mktime	0
+0|strftime("%A %B %d %Y %j %H:%M:%S %Z")	"Thursday January 01 1970 001 00:00:00 UTC"
+getpath([0])	null
+splits(1)	!null (null) cannot be matched, as it is not a string
+significand	!null (null) number required
+ascii(65)	?
+@text "a"	"a"
+limit(1;error)	!null
+ltrimstr("x";1)	?
+$x	?
+tojson|.,1	"null"	1
+[1]|walk(.)	[1]
+{a:1,b:null}|.[]|=empty	{}
+[1,2,3,4]|(.[]|select(.>1))|=empty	[1]
+1//2	1
+(null,false)//3	3
+empty//4	4
+(1,null,2)//5	1	2
+.a//="x"	{"a":"x"}
+[1,2]|to_entries	[{"key":0,"value":1},{"key":1,"value":2}]
+{a:1}|has("a")	true
+["a"]|inside(["a","b"])	true
+[1,2]|combinations	!Cannot iterate over number (1)
+[[1,2],[3,4]]|[combinations]	[[1,3],[1,4],[2,3],[2,4]]
+2|[combinations(1)]	!Cannot iterate over number (2)
+getpath(["a"])=3	{"a":3}
+{a:1}|map_values(.+1)	{"a":2}
+{a:1}|map(.+1)	[2]
+[skip(1;1,2,3)]	[2,3]
+[1,[2,3]]|getpath([1,0])	2
+@urid "%41"	"%41"
+"%41"|@urid	"A"
+have_decnum	true
+ltrimstr(null)	!startswith() requires string inputs
+"abc"|trimstr("a")	"bc"
+splits	?
+{a:(1,2),b:(3,4)}	{"a":1,"b":3}	{"a":1,"b":4}	{"a":2,"b":3}	{"a":2,"b":4}
+{("a","b"):(1,2)}	{"a":1}	{"a":2}	{"b":1}	{"b":2}
+"\(1,2)\(3,4)"	"13"	"23"	"14"	"24"
+[(1,2)+(10,20)]	[11,12,21,22]
+[range(0,1;3,4)]	[0,1,2,0,1,2,3,1,2,1,2,3]
+"a"*1000|error	!aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
+[range(30)]+1	!array ([0,1,2,3,4,5,6,7,8,9,10,1...]) and number (1) cannot be added
+{a:[1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16]}+1	!object ({"a":[1,2,3,4,5,6,7,8,9,1...}) and number (1) cannot be added
+"éééééééééééééééééééééééééééé"+1	!string ("éééééééééééé...") and number (1) cannot be added
+12345678901234567890123456789012345678901234567890+"a"	!number (12345678901234567890123456...) and string ("a") cannot be added
+path(1)	!Invalid path expression with result 1
+path(1|.)	!Invalid path expression with result 1
+path(.a|tostring)	!Invalid path expression with result "null"
+[path(..)]	[[]]
+try path(.a|map(.+1)|.b) catch .	"Cannot iterate over null (null)"
+[limit(1;1,error)]	[1]
+[.[]?,1]	[1]
+. as {("a","b"):$x}|$x	null	null
+[1,2]|.[0]|=empty	[2]
+{a:1}|.a as $x|.b=$x	{"a":1,"b":1}
+reduce empty as $x (0;1)	0
+reduce (1,2) as $x (0;empty)	null
+[foreach (1,2) as $x (0;empty;.)]	[]
+[foreach (1,2) as $x (0;.+$x,.*2)]	[1,0,2,0]
+1 as $x|[$x,$x+1]|{$x,"b":2,@base64 "c":3,"\(1)":4,$__loc__,a:5|6}	{"x":1,"b":2,"c":3,"1":4,"__loc__":{"file":"<top-level>","line":1},"a":6}
+{a:1}|{a}	{"a":1}
+{"a":1}|{"a"}	{"a":1}
+{"a":1}|{"a\(1)"}	{"a1":null}
+{if:1}|.if	1
+{a:1 + 2}	{"a":3}
+{a:1,}	{"a":1}
+[1,]	?
+.a.[0]	null
+."a"[0]	null
+.. | numbers
+[1,2,3] | .[1:] | .[0]	2
+1 - 1	0
+1 -1	0
+1 as $x | def f: $x; 2 as $x | f	1
+.a = (1,2)	{"a":1}	{"a":2}
+.a |= (1,2)	{"a":1}
+.a += (1,2)	{"a":1}	{"a":2}
+1,2|.+1	2	3
+1|2|3,4	3	4
+-1 + 2	1
+1 < 2 < 3	?
+1 == 1 and 2 == 2 or false	true
+not	true
+1 as $x | $x as $y | $y	1
+try error("x") // 1	1
+error("x") // 1	!x
+[.a,.b]=[1,2]	!Invalid path expression with result [null,null]
+# comment	?
+1 # c	1
+.["a"]?.b?	null
+.a??	null
+@foo "x"	"x"
+@foo	!foo is not a valid format
+1 |	?
+{a:1}.a	1
+[1,2][0]	1
+"abc"[1:]	"bc"
+(1,2)|.	1	2
+def f: def g: 1; g; f	1
+def f(g): g|g; 2|f(.*.)	16
+[recurse(if .<3 then .+1 else empty end)]|.	[null,1,2,3]
+0|[recurse(if .<3 then .+1 else empty end)]	[0,1,2,3]
+0|[while(.<3;.+1)]	[0,1,2]
+0|[.,1]|until(.[0]>3;[.[0]+1,.[1]*2])	[4,16]
+[repeat(1;2)]	?
+1 as [$x] ?// $x | $x	1
+[[1,2]] | .[] as [$a] ?// $a | if $a==1 then error("x") else $a end	[1,2]
+@sh "echo \("a b")"	"echo 'a b'"
+[1,[2]] | @sh	!array ([2]) can not be escaped for shell
+{} | @text	"{}"
+[[1,"a"]]|@csv	!array ([1,"a"]) is not valid in a csv row
+[{}]|@csv	!object ({}) is not valid in a csv row
+[nan]|@csv	""
+["a\tb\\"]|@tsv	"a\\tb\\\\"
+[nan]|tojson	"[null]"
+nan	null
+{"a":nan}	{"a":null}
+infinite|tostring	"1.7976931348623157e+308"
+[.1,1.5]|@csv	"0.1,1.5"
+[(1,error("x")) // 2]	!x
+[(null,error("x"))//2]	!x
+[(1,null,error("x"))//2]	!x
+try (try error("x") // 1 | error("y")) catch .	"y"
+-1 as $x|$x	-1
+1 as $x | 2	2
+try (1,error("z"),3) catch .	1	"z"
+[error("a")?,1]	[1]
+(.a,.b)|=3	{"a":3,"b":3}
+def f: .a; f|=2	{"a":2}
+path(first(.a,.b))	["a"]
+try ("a","b"|error) catch .	"a"
+[(1,2) as $x | (3,4) as $y | [$x,$y]]	[[1,3],[1,4],[2,3],[2,4]]
+{(1,2|tostring):(3,4)}	{"1":3}	{"1":4}	{"2":3}	{"2":4}
+[[1,2],[3,4]]|.[(0,1)][(0,1)]	1	3	2	4
+reduce (1,2) as [$a] (0;1)	!Cannot index number with number (0)
+"a" as $x | "b" as $y | $x+$y	"ab"
+[1,2,3]|.[1:]|=map(.*2)	[1,4,6]
+to_entries	!null (null) has no keys
+{} |= 3	!Invalid path expression with result {}
+limit(1;.a,.b)|=1	{"a":1}
+getpath(["a"];1)	?
+ltrimstr("a","b")	!startswith() requires string inputs
+@json	"null"
+[.] | tojson	"[null]"
+1e1000	1E+1000
+[1e1000]	[1E+1000]
+-1e1000	-1E+1000
+.a[1:2] = 5	!A slice of an array can only be assigned another array
+"abc" | .[1:2] = 5	!Cannot update string slices
+{"a":1} * {"a":{"b":2}}	{"a":{"b":2}}
+{} + null	{}
+null+null	null
+[1,1,2]-[1]	[2]
+4/2	2
+"a,b"/","	["a","b"]
+[] == []	true
+{} < []	false
+1 != 1	false
+def f(a;$b): a+$b; f(1;2)	3
+def f: reduce .[] as [$i,$j] (0; . + $i * $j); [[1,2],[3,4]]|f	14
+. as [] | 1	?
+. as {} | 1	?
+if empty then 1 else 2 end
+[if (true,false) then 1 else 2 end]	[1,2]
+1 as $x | [$x|.,1]	[1,1]
+try error("\n") catch .	"\n"
+try error({a:1}) catch .a	1
+.a.b.c = 1 | .a.b	{"c":1}
+"\(1 + 2) x"	"3 x"
+"a" "b"	?
+."a""b"	?
+.[]."a"	!Cannot iterate over null (null)
+."a".b	null
+."a"[]?
+..a	?
+..[0]?	null
+.a:1	?
+{"a":1} | .a as $x | $x	1
+[.[]|(1,2)]	!Cannot iterate over null (null)
+ascii_downcase?
+1?	1
+1 // empty	1
+reduce .[]? as $x (0;1)	0
+foreach (1,2) as $x (0;.+$x)	1	3
+. as $x ?// [$x] | $x	null
+first(range(10;0;-1))	10
+[label $a | label $b | 1, break $a, 2]	[1]
+[1,2,3] | IN(.[];2,3)	true
+any(1,2;.==2)	true
+isempty(empty)	true
+isempty(1,error("x"))	false
+splits("a";"g")	!null (null) cannot be matched, as it is not a string
+"abc" | sub("(?<x>b)";"\(.x)1","\(.x)2")	"ab1c"	"ab2c"
+[1,[2,[3]]] | flatten(1)	[1,2,[3]]
+[{"a":1},{"a":2}] | INDEX(.a)	{"1":{"a":1},"2":{"a":2}}
+tojson | fromjson	null
+[1,2] | implode	"\u0001\u0002"
+"x" | error(null)	!null
+[splits("a, b";", *")]	!null (null) cannot be matched, as it is not a string
+[1,2,3,4] | .[1:3] |= [9]	[1,9,4]
+[0,1]|.[5]?	null
+{"a":[{"b":1}]} | .a[].b	1
+getpath(["a",0,"b"])	null
+[[2,1],[1,2]] | sort	[[1,2],[2,1]]
+[{"a":2},{"a":1}] | min_by(.a)	{"a":1}
+[1,2,3,4,5]|.[2:4]=[]	[1,2,5]
+[3,1]|sort_by(.,1)	[1,3]
+group_by(.)	!Cannot iterate over null (null)
+[1]|has(-1)	false
+[1]|has(1.5)	false
+1|.|=empty	null
+[1,2]|.[]|=empty	[]
+{a:1}|.a|=empty	{}
+[1,2,3]|first|=9	[9,2,3]
+{a:[1,2]}|to_entries	[{"key":"a","value":[1,2]}]
+"a"|.[0]=1	!Cannot index string with number (0)
+[1]|.["a"]=1	!Cannot index array with string ("a")
+{a:1}|.a.b=1	!Cannot index number with string ("b")
+{a:1}|delpaths([["a","b"]])	!Cannot delete fields from number
+{a:1}|del(.b.c)	{"a":1}
+[1,2,3]|del(.[1:])	[1]
+[1,2,3]|del(.[-1])	[1,2]
+[1]|delpaths(1)	!Paths must be specified as an array
+{}|setpath("a";1)	!Path must be specified as an array
+[1,2]|.[1.5]=3	[1,3]
+[1,2,3]|.[0.5:1.5]	[1,2]
+null|.[1:2]	null
+1|.[1:2]	!Cannot index number with object ({"start":1,"end":2})
+{}|.[1:2]	!Cannot index object with object ({"start":1,"end":2})
+[1]|.["a":]	!Array/string slice indices must be integers
+[1,2,1,2]|.[[1,2]]	[0,2]
+[1,2]|.[null]	!Cannot index array with null (null)
+{}|.[null]	!Cannot index object with null (null)
+null|.[null]	!Cannot index null with null (null)
+1|.[]?
+[[1,2],[3]]|[.[]|.[]]	[1,2,3]
+{a:1}|has(null)	!Cannot check whether object has a null key
+"x"|has(0)	!Cannot check whether string has a number key
+"abc"|length	3
+-5|length	5
+true|length	!boolean (true) has no length
+{a:1}|length	1
+1|utf8bytelength	!number (1) only strings have UTF-8 byte length
+"é"|utf8bytelength	2
+1|not	false
+{b:1,a:2}|keys,keys_unsorted	["a","b"]	["b","a"]
+[3,4]|keys	[0,1]
+{b:1,a:2}|tojson	"{\"b\":1,\"a\":2}"
+"1,2"|split(",";"g")	["1","2"]
+1|tostring	"1"
+"x"|tostring	"x"
+"0x1"|tonumber	!string ("0x1") cannot be parsed as a number
+" 1"|tonumber	!string (" 1") cannot be parsed as a number
+"1 "|tonumber	!string ("1 ") cannot be parsed as a number
+"nan"|tonumber	null
+"1e3"|tonumber	1E+3
+"true"|toboolean	true
+1|toboolean	!number (1) cannot be parsed as a boolean
+"a"|toboolean	!string ("a") cannot be parsed as a boolean
+{}|tonumber	!object ({}) cannot be parsed as a number
+[1,2,3]|contains([1])	true
+{a:{b:1}}|contains({a:{}})	true
+"a\u0000b"|contains("b")	true
+1|contains(1)	true
+1|contains(2)	false
+["ab"]|contains(["a"])	true
+1|startswith("a")	!startswith() requires string inputs
+"a"|startswith(1)	!startswith() requires string inputs
+"a"|endswith(1)	!endswith() requires string inputs
+"a"|ltrimstr(1)	!startswith() requires string inputs
+"a"|trimstr(1)	!startswith() requires string inputs
+1|trim	!trim input must be a string
+1|split(",")	!split input and separator must be strings
+"a"|split(1)	!split input and separator must be strings
+1|ascii_downcase	!explode input must be a string
+1|explode	!explode input must be a string
+[1,"a"]|implode	!string ("a") can't be imploded, unicode codepoint needs to be numeric
+[1114112]|implode	"�"
+[-1]|implode	"�"
+[55296]|implode	"�"
+1|implode	!implode input must be an array
+1|tojson	"1"
+1|fromjson	!number (1) only strings can be parsed
+""|fromjson	!Expected JSON value (while parsing '')
+"{\"a\":1} 2"|fromjson	!Unexpected extra JSON values (while parsing '{"a":1} 2')
+{}|min	!object ({}) and object ({}) cannot be iterated over
+[]|min	null
+1|add	!Cannot iterate over number (1)
+{a:1,b:2}|add	3
+"a"|add	!Cannot iterate over string ("a")
+1|join(",")	!Cannot iterate over number (1)
+[1,null,true,"a"]|join("-")	"1--true-a"
+[]|join(",")	""
+["a"]|join(1)	"a"
+1|flatten	!Cannot iterate over number (1)
+{a:[1]}|flatten	[1]
+1|reverse	!Cannot index number with number (0)
+"abc"|reverse	!Cannot index string with number (2)
+null|reverse	[]
+{}|reverse	[]
+1|to_entries	!number (1) has no keys
+[["a",1]]|from_entries	!Cannot index array with string ("key")
+[{"key":null}]|from_entries	!Cannot use null (null) as object key
+[{"key":false,"value":1}]|from_entries	!Cannot use null (null) as object key
+[{"key":1}]|from_entries	!Cannot use number (1) as object key
+[{"k":"a","v":1},{"Key":"b","Value":2},{"Name":"c","value":3}]|from_entries	!Cannot use null (null) as object key
+1|range(.)	0
+range("a")	!Range bounds must be numeric
+[range(3;1)]	[]
+[range(0;3;0)]|length	0
+[limit(0;1,2)]	[]
+{a:[{b:1}]}|[paths(type=="number")]	[["a",0,"b"]]
+try error(null) catch .	null
+error(null)	!null
+[splits("a+";null)]?
+"abAB"|[match("a";"gi").offset]	[0,2]
+"aé b"|[match("b").offset]	[3]
+"abc"|capture("(?<x>b)")	{"x":"b"}
+"abc"|[match("";"g").offset]	[0,1,2,3]
+"abc"|gsub("";"-")	"-a-b-c-"
+"abc"|gsub("^";"-")	"-abc"
+"abc"|test("a.c";"x")	true
+"abc"|test("a";"q")	!q is not a valid modifier string
+"abab"|[scan("(a)(b)")]	[["a","b"],["a","b"]]
+"ab"|[scan("c")]	[]
+"test"|ascii	?
+"aAbB"|[scan("a";"i")]	["a","A"]
+["a","b"]|.[1:]|first	"b"
+1|tojson|tojson	"\"1\""
+"a"|@base32	!base32 is not a valid format
+"ME======"|@base32d	!base32d is not a valid format
+"@@"|@base64d	!string ("@@") is not valid base64 data
+"YQ"|@base64d	"a"
+"a"|@base64d	!string ("a") trailing base64 byte found
+1|@base64d	!string ("1") trailing base64 byte found
+[1,[2]]|tostream	[[0],1]	[[1,0],2]	[[1,0]]	[[1]]
+{}|tostream	[[],{}]
+1|tostream	[[],1]
+1|[truncate_stream(1;[[0],1],[[1,0],2],[[1,0]],[[1]])]	?
+[1|truncate_stream([[0],1],[[1,0],2],[[1,0]],[[1]])]	[[[0],2],[[0]]]
+fromstream(1|truncate_stream([[0],1],[[1,0],2],[[1,0]],[[1]]))	[2]
+[3,2,1]|sort	[1,2,3]
+{b:1,a:2}|sort_by(.a)	!Cannot index number with string ("a")
+[{a:1,b:2},{a:1,b:3}]|group_by(.a)	[[{"a":1,"b":2},{"a":1,"b":3}]]
+[{a:1,b:2},{a:1,b:3}]|unique_by(.a)	[{"a":1,"b":2}]
+[]|max_by(.a)	null
+[{a:1,b:2},{a:1,b:3}]|max_by(.a),min_by(.a)	{"a":1,"b":3}	{"a":1,"b":2}
+1|splits("a")	!number (1) cannot be matched, as it is not a string
+[1,2]|getpath([0,"a"])	!Cannot index number with string ("a")
+{a:1}|getpath(["b","c"])	null
+[1]|getpath(["a"])	!Cannot index array with string ("a")
+"a"|ascii_downcase|@json	"\"a\""
+[1,2,3]|bsearch(0,2,4)	-1	1	-4
+1|bsearch(1)	!number (1) cannot be searched from
+0|frexp	[0,0]
+8|log2,cbrt,exp2	3	2	256
+[2,3]|.[0] as $a|pow($a;2),atan2($a;1),fmin($a;1),fma($a;2;1),ldexp($a;2),scalb($a;1),scalbln($a;1),nearbyint	4	1.1071487177940904	1	5	8	4	4	!array ([2,3]) number required
+1425599621|todate,gmtime,strftime("%c")	"2015-03-05T23:53:41Z"	[2015,2,5,23,53,41,4,63]	"Thu Mar  5 23:53:41 2015"
+1425599621.678|todate,gmtime	"2015-03-05T23:53:41Z"	[2015,2,5,23,53,41.67799997329712,4,63]
+"2015-03-05T23:51:47Z"|strptime("%Y-%m-%dT%H:%M:%SZ"),(strptime("%Y-%m-%dT%H:%M:%SZ")|mktime)	[2015,2,5,23,51,47,4,63]	1425599507
+"x"|mktime	!mktime requires array inputs
+[1]|mktime	!invalid gmtime representation
+1|strptime("a")	!strptime/1 requires string inputs and arguments
+"a"|strftime("%Y")	!strftime/1 requires parsed datetime inputs
+[1]|strftime("%Y")	"0001"
+1|strftime(1)	!strftime/1 requires a string format
+1|dateadd("seconds";1)	?
+getpath(1)	!Path must be specified as an array
+[1,2]|any,all	true	true
+[]|any,all	false	true
+[1,2]|any(.>1),all(.>1)	true	false
+1|any	!Cannot iterate over number (1)
+"abc"|test("B";"i")	true
+"abc"|test(["B","i"])	true
+"x" * 0	""
+"x" * -1	null
+"x" * 0.5	""
+"x"*nan	null
+0*"x"	""
+nan|tostring	"null"
+[nan]|sort	[null]
+nan<nan	true
+{}==null	false
+{a:nan}|.a==.a	false
+[1,2,3]|del(.[0],.[1])	[3]
+[1,2,3]|to_entries|from_entries?
+[1,2]|join(",";1)	?
+@text "\(1)"	"1"
+@json "x\("a")"	"x\"a\""
+@html "<\("<&\u0027\">")"	"<&lt;&amp;&apos;&quot;&gt;"
+@uri "?\("ü -_.~")"	"?%C3%BC%20-_.~"
+@csv "\(["a\"b",1.0,true,null])"	"\"a\"\"b\",1.0,true,"
+@sh "\([1,"a\u0027b"])"	"1 'a'\\''b'"
+[1,2,3]|.[1:]|.[0]=9	[9,3]
+have_literal_numbers	true
+"\(1.0)"	"1.0"
+1.0|tojson	"1.0"
+[1.0]|tostring	"[1.0]"
+1.10+0	1.1
+100000000000000000000|.,.+0	100000000000000000000	1e+20
+[100000000000000000001]==[100000000000000000000]	false
+1.0==1	true
+[1,1.0]|unique	[1]
+{"a":1.0}|.a|tojson	"1.0"
+1.0|@text	"1.0"
+1.000|floor	1
+-1.0|abs	1.0
+-0|abs	0
+"a"|abs	"a"
+null|abs	!null (null) cannot be negated
+1e999|abs	1E+999
+splits("a";1)	!number (1) and string ("g") cannot be added
+[1,2]|walk(if type=="number" then .+1 else . end)	[2,3]
+{b:1,a:[2]}|walk(.)	{"b":1,"a":[2]}
+[[1,2]]|combinations	[1]	[2]
+[limit(2;repeat(1))]	[1,1]
+[1,2]|IN([1,2])	true
+IN(1,null)	true
+[1,2]|INDEX(.)	{"1":1,"2":2}
+[JOIN({"1":2};1,3;tostring)]	[[1,2],[3,null]]
+1|ascii(1)	?
+try error("\($__loc__)") catch .	"{\"file\":\"<top-level>\",\"line\":1}"
+"abc"|sub("b";"x";"g")	"axc"
+"abc"|sub("(?<l>.)";"\(.l|ascii_upcase)";"g")	"ABC"
+"aaa"|sub("a";"b","c")	"baa"	"caa"
+"aaa"|[gsub("a";"b","c")]	["bbb","ccc"]
+"abc"|[splits("b")]	["a","c"]
+"a.b"|split(".")	["a","b"]
+""|split(",")	[]
+"abc"|split("")	["a","b","c"]
+"abc"/""	["a","b","c"]
+{a:1}|tojson	"{\"a\":1}"
+"a"|tojson	"\"a\""
+[1,2]-[2]	[1]
+{}-{}	!object ({}) and object ({}) cannot be subtracted
+1-"a"	!number (1) and string ("a") cannot be subtracted
+[]*2	!array ([]) and number (2) cannot be multiplied
+{}*{}	{}
+"a"/"b"	["a"]
+1%nan	null
+nan%1	null
+5%1e10	5
+1%0.5	!number (1) and number (0.5) cannot be divided (remainder) because the divisor is zero
+-1%3	-1
+5%-1e30	5
+infinite%3	1
+getpath(["a",1,"b"])|=5	{"a":[null,{"b":5}]}
+to_entries?
+[1,[2]]|.[1][0]	2
+{} | .a[2] = 1	{"a":[null,null,1]}
+null|.[2]=1	[null,null,1]
+null|.[-1]=1	!Out of bounds negative array index
+{a:1}|.["a","b"]	1	null
+[1,2]|.[0,1]	1	2
+[{a:1},{a:2}]|.[].a|=.+1	[{"a":2},{"a":3}]
+[1,2]|.[0]+=.[1]	[3,2]
+{a:null}|.a//=3|.a	3
+{a:[1,2]}|.a[1:]=["x","y"]	{"a":[1,"x","y"]}
+pick(.a.b)	{"a":{"b":null}}
+[1,2,3]|pick(.[1])	[null,2]
+pick(first)	[null]
+[1,2]|pick(.[-1])	!Out of bounds negative array index
+[1,2]|last|=5	[1,5]
+[1,2]|first(.[])	1
+[]|last	null
+"a"|@foo	!foo is not a valid format
+error({})	!{}
+[.]|contains([null])	true
+1|ltrimstr(1)	!startswith() requires string inputs
+[1,2,3]|index(1,3),rindex(1)	0	2	0
+"a,b, cd"|index(","),rindex(", "),indices(", ")	1	3	[3]
+""|indices("")	[]
+[1,2]|indices([])	[]
+null|indices(1)	null
+1|indices(1)	!Cannot index number with number (1)
+"x"|indices(1)	!Cannot index string with number (1)
+[1,2,1]|indices(1)	[0,2]
+[0,1,2,1,2]|indices([1,2])	[1,3]
+[{"name":"a","value":1}]|from_entries	{"a":1}
+[{"k":"a","v":1}]|from_entries	!Cannot use null (null) as object key
+[{"Key":"a","Value":1}]|from_entries	{"a":1}
+[{"Name":"a","Value":1}]|from_entries	{"a":1}
+[{"K":"a","V":1}]|from_entries	!Cannot use null (null) as object key
+[{"key":"a","v":1}]|from_entries	{"a":null}
+[{"key":"a","value":null,"v":3}]|from_entries	{"a":null}
+[{"key":"a","value":false,"v":3}]|from_entries	{"a":false}
+[{"key":"","value":false}]|from_entries	{"":false}
+"aéb"|test("é")	true
+"a\nb"|test("a.b"),test("a.b";"s"),test("^b"),test("^b";"s"),test("a$"),test("a$";"p")	false	false	false	false	false	false
+"ab"|[match("(a)|(b)";"g")|.captures]	[[{"offset":0,"length":1,"string":"a","name":null},{"offset":-1,"string":null,"length":0,"name":null}],[{"offset":-1,"string":null,"length":0,"name":null},{"offset":1,"length":1,"string":"b","name":null}]]
+"ab"|[match(["(?<x>a)|(?<y>b)","g"])|.captures|map(.name)]	[["x","y"],["x","y"]]
+"ab"|capture("(?<x>a)|(?<y>c)")	{"x":"a","y":null}
+"abc"|[match("";"gn")]	[]
+[1,2]|test("a")	!array ([1,2]) cannot be matched, as it is not a string
+"a"|test("a";1)	!number (1) is not a string
+"a"|test(["a"])	true
+"a"|match([1])	!number (1) is not a string
+"a"|test("a";null)	true
+1|logb,significand,drem(.;2),ldexp(.;2),scalb(.;2),scalbln(.;2),nearbyint	0	1	1	4	4	4	1
+[1,0.1,10]|.[]|logb,significand,frexp,modf	0	1	[0.5,1]	[0,1]	-4	1.6	[0.8,-3]	[0.1,0]	3	1.25	[0.625,4]	[0,10]
+5|exp10,exp2,expm1,log1p	100000	32	147.4131591025766	1.791759469228055
+-1|sqrt	null
+1,2.5|round,rint,nearbyint,trunc,ceil	1	1	1	1	1	3	2	2	2	3
+"a"|floor	!string ("a") number required
+0|strftime("%a %b %e %I %p %y %D %T %R %F %U %u %w %s %G %V %n%t%% %C %h %k %l %q")	"Thu Jan  1 12 AM 70 01/01/70 00:00:00 00:00 1970-01-01 00 4 4 0 1970 01 \n\t% 19 Jan  0 12 q"
+1700000000|strftime("%A, %B %d, %Y")|.,(strptime("%A, %B %d, %Y")|mktime)	"Tuesday, November 14, 2023"	1699920000
+"2024-02-30T00:00:00Z"|fromdate	1709251200
+"2015 64"|strptime("%Y %j")	[2015,2,5,0,0,0,4,63]
+"Thu Mar  5 23:51:47 2015"|strptime("%c")	[2015,2,5,23,51,47,4,63]
+"2015-03-05T23:51:47+01:00"|strptime("%Y-%m-%dT%H:%M:%S%z")|.,mktime	!date "2015-03-05T23:51:47+01:00" does not match format "%Y-%m-%dT%H:%M:%S%z"
+"5 Mar 15"|strptime("%d %b %y")	[2015,2,5,0,0,0,4,63]
+"2015-03-05 x"|strptime("%Y-%m-%d")	[2015,2,5,0,0,0,4,63," x"]
+[2024,1,29,10,0,0.5,0,0]|mktime,todate	1709200800	"2024-02-29T10:00:00Z"
+[2024,14,29,10,0,0,0,0]|mktime,strftime("%F")	1743242400	"2025-03-29"
+-1|todate	"1969-12-31T23:59:59Z"
+1e12|todate	"33658-09-27T01:46:40Z"
+[1,2,3]|add(.[]),add(empty)	6	null
+[[1,2],[3]]|add	[1,2,3]
+["a","b"]|add	"ab"
+[{a:1},{b:2}]|add	{"a":1,"b":2}
+[[0,1],["a","b"]]|flatten(0)	[[0,1],["a","b"]]
+[1,[2]]|flatten("a")	!string ("a") and number (1) cannot be subtracted
+"abc"|.[-2:],.[:1],.[5:],.[2:1]	"bc"	"a"	""	""
+"abc"|ltrimstr("a"),rtrimstr("c"),startswith("a"),endswith("c")	"bc"	"ab"	true	true
+range(1;"a")	!Range bounds must be numeric
+[range(0,1;3)]	[0,1,2,1,2]
+[limit(1,2;1,2,3)]	[1,1,2]
+[skip(-1;1)]	!skip doesn't support negative count
+[first(1,2;3)]	?
+[until(true;1)]	[null]
+[.|while(false;1)]	[]
+getpath(["a"],["b"])	null	null
+{a:1}|[getpath(["a"],["b"])]	[1,null]
+[1,2,3]|nth(1,2)	2	3
+[nth(0,1;5,6)]	[5,6]
+{a:1}|tojson|fromjson	{"a":1}
+@json "\(1,2)"	"1"	"2"
+[[1,2],[3,4]]|.[0:1][0]	[1,2]
+{a:1}|keys[]	"a"
+reduce range(5) as $i ([]; .+[$i])	[0,1,2,3,4]
+[1,2]|min_by(-.)	2
+[{}]|sort_by(.a.b)	[{}]
+"x"|ascii_upcase|ascii_downcase	"x"
+"b,a"|split(",")|sort|join(",")	"a,b"
+{a:"1"}|.a|tonumber	1
+[3,[1],{},null,true,false,"a"]|sort	[null,false,true,3,"a",[1],{}]
+{"a":1}|contains({b:1})	false
+"foo"|contains(1)	!string ("foo") and number (1) cannot have their containment checked
+[1,2,3]|any(.[];.>2)	true
+{a:[1,{b:2}]}|[..]	[{"a":[1,{"b":2}]},[1,{"b":2}],1,{"b":2},2]
+[1,2]|.[1]=empty
+[1,2]|to_entries[]	{"key":0,"value":1}	{"key":1,"value":2}
+ltrimstr(1;2)	?
+{"a":1}|has("a","b")	true	false
+[splits("a";null)]	!null (null) cannot be matched, as it is not a string
+"a1b2"|[splits("[0-9]")]	["a","b",""]
+"aXbxc"|ascii_downcase|split("x")	["a","b","c"]
+"x"|test("X";"xi")	true
+"a b"|@sh	"'a b'"
+"abc"|@html,@uri,@base64	"abc"	"abc"	"YWJj"
+[1,"b"]|@html	"[1,&quot;b&quot;]"
+[1,2]|@uri	"%5B1%2C2%5D"
+{"a":1}|getpath(["a","b"])?
+try ({a:1}|getpath(["a","b"])) catch .	"Cannot index number with string (\"b\")"
+"%zz"|@urid	!string ("%zz") is not a valid uri encoding
+tojson(1)	?
+"1.50"|tonumber	1.50
+"1.50"|tonumber+0	1.5
+-(1.50)	-1.50
+[.[]?]|length	0
+1.50|-.	-1.50
+{a:1.50}	{"a":1.50}
+1.50|tostring	"1.50"
+[1.50]|.[0]|tojson	"1.50"
+pow(2;10)	1024
+10|log|exp	10.000000000000002
+1|[limit(3;repeat(.*2))]	[2,2,2]
+1|[limit(3;repeat(.*2;1))]	?
+[1,2,3]|IN(2)	false
+"abc"|sub("(?<x>z)?b";"[\(.x)]")	"a[null]c"
+"aa"|gsub("a";"\(1)")	"11"
+"aba"|gsub("a";"x";"g")	"xbx"
+"ABC"|gsub("b";"x";"i")	"AxC"
+"abc"|gsub("(?<a>.)";"\(.a)\(.a)")	"aabbcc"
+"\u00e9a"|gsub("a";"b")	"éb"
+""|gsub("";"x")	"x"
+""|gsub("^$";"x")	"x"
+[1,2]|join(", ")	"1, 2"
+[{}]|join(",")	!string ("") and object ({}) cannot be added
+["a",{}]|join(",")	!string ("a,") and object ({}) cannot be added
