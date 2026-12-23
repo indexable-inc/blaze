@@ -108,6 +108,8 @@ jobs:
   archive:
     if: github.event_name == 'pull_request' && contains(github.event.pull_request.labels.*.name, 'ci:archive')
     uses: ./.github/workflows/archive.yml
+    with:
+      version: "0.0.0"
 
   ci:
     if: always()
