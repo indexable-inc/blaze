@@ -237,6 +237,23 @@ pub const Function = struct {
         return if (proof.exclusive or proof.alignment != 0) proof else null;
     }
 
+    /// Distinct inputs separate only in the same activation. Two shared
+    /// inputs may overlap. A scoped borrow can point into a caller slot.
+    pub fn separate(self: *const Function, a: ValueId, b: ValueId) bool {
+        const x = self.insts.get(a);
+        const y = self.insts.get(b);
+        if (x.op != y.op) return false;
+        if (x.op == .param) {
+            if (x.aux == y.aux or x.aux >= MAX_PARAMS or y.aux >= MAX_PARAMS) return false;
+            const pair = (@as(u32, 1) << @intCast(x.aux)) | (@as(u32, 1) << @intCast(y.aux));
+            return self.param_noalias_mask & pair != 0;
+        }
+        if (x.op != .copy or x.aux != y.aux or x.aux == NONE) return false;
+        const left = Borrow.decode(x) orelse return false;
+        const right = Borrow.decode(y) orelse return false;
+        return left.input != right.input and (left.exclusive or right.exclusive);
+    }
+
     /// Whole-body rebuilds with the same ABI must transfer every input.
     pub fn inheritInputs(self: *Function, source: *const Function) void {
         std.debug.assert(self.param_count == source.param_count);

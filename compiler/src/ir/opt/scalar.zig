@@ -87,6 +87,11 @@ pub fn Scalar(comptime release: bool) type {
         }
 
         pub fn copy(self: *const Self, i: ValueId) void {
+            if (ssa.Borrow.decode(self.func.insts.get(i)) != null) {
+                const source = &self.func.insts.items(.lhs)[i];
+                source.* = self.canonical[source.*];
+                return;
+            }
             self.alias(i, self.canonical[self.func.insts.items(.lhs)[i]]);
         }
 
