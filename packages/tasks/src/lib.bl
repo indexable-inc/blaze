@@ -50,10 +50,10 @@ pub struct Turn {
 
 impl Turn {
     /// Drops the losing future. Pass a pinned borrow to retain partial progress.
-    pub async fn select<A: Future, B: Future>(&mut self, a: A, b: B) -> Winner<A::Output, B::Output> {
-        let mut a = core::pin::pin!(a);
-        let mut b = core::pin::pin!(b);
-        poll_fn(|cx| {
+    pub fn select<A: Future, B: Future>(&mut self, a: A, b: B) -> impl Future<Output = Winner<A::Output, B::Output>> {
+        let mut a = Box::pin(a);
+        let mut b = Box::pin(b);
+        poll_fn(move |cx| {
             if self.second {
                 if let Poll::Ready(value) = b.as_mut().poll(cx) {
                     self.second = false;
@@ -70,23 +70,7 @@ impl Turn {
                 }
             }
             Poll::Pending
-        }).await
-    }
-}
-
-/// Drive both operations, dropping the other immediately on error.
-pub async fn try_join<A, B, E>(
-    a: impl Future<Output = Result<A, E>>,
-    b: impl Future<Output = Result<B, E>>,
-) -> Result<(A, B), E> {
-    let mut a = core::pin::pin!(a);
-    let mut b = core::pin::pin!(b);
-    match Turn::default().select(a.as_mut(), b.as_mut()).await {
-        First(x) => Ok((x?, b.await?)),
-        Second(y) => {
-            let y = y?;
-            Ok((a.await?, y))
-        }
+        })
     }
 }
 
