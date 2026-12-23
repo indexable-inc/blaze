@@ -90,10 +90,11 @@ const Build = struct {
         try s.file(&b.programs, std.fs.path.basename(path), bytes);
     }
 
-    pub fn write(b: *Build, a: A, _: S, roots: []const *const Crate, _: *Worker, _: *Io.Writer) !u8 {
+    pub fn write(b: *Build, a: A, dir: S, roots: []const *const Crate, _: *Worker, _: *Io.Writer) !u8 {
+        const File = struct { text: S, path: Id, position: u32 = 0 };
         for (roots) |c| {
             b.has_program = b.has_program or c.options.program;
-            var files: std.AutoHashMapUnmanaged(u32, S) = .empty;
+            var files: std.AutoHashMapUnmanaged(u32, File) = .empty;
             for (c.rows.items(.place)) |p| {
                 if (p.node == .none) continue;
                 const view = c.view(p.buffer);
@@ -105,15 +106,26 @@ const Build = struct {
                 const spot = try c.find(p, x.first) orelse continue;
                 if (spot.expanded) continue;
                 const slot = try files.getOrPut(a, @backingInt(p.buffer));
-                if (!slot.found_existing) slot.value_ptr.* = try spot.text.read(a, c.options.read);
-                const text = slot.value_ptr.*;
+                if (!slot.found_existing) {
+                    const paths = @import("../rust/paths.zig");
+                    const relative = paths.below(dir, spot.file) orelse return error.SourceOutsideRelease;
+                    slot.value_ptr.* = .{
+                        .text = try spot.text.read(a, c.options.read),
+                        .path = cas.hashRaw(try paths.slashed(a, relative)),
+                    };
+                }
+                const file = slot.value_ptr;
+                const text = file.text;
                 if (x.end >= starts.len()) return error.InvalidDefinitionRange;
                 const first = starts.at(x.first);
                 const body = starts.at(x.body);
                 const end = starts.at(x.end);
                 if (first > body or body > end or end > text.len) return error.InvalidDefinitionRange;
                 const word = if (x.name.unwrap()) |token| view.word(@backingInt(token)) else "item";
-                const name = try a.print("{s}-{d}-{d}-{s}", .{ c.options.name, @backingInt(p.buffer), first, word });
+                // Body length and compiler buffer numbering must not rename
+                // following declarations or change their signature table.
+                const name = try a.print("{s}-{d}-{s}", .{ cas.formatHex(file.path), file.position, word });
+                file.position += 1;
                 try b.stage.file(&b.definitions, name, text[first..end]);
                 try b.stage.file(&b.signatures, name, text[first..body]);
             }
@@ -137,7 +149,7 @@ pub fn run(init: std.process.Init, args: []const S, out: *Io.Writer, err: *Io.Wr
     const a = init.arena.allocator();
     const stage_only = args.len >= 2 and std.mem.eql(u8, args[0], "--stage");
     const targets = if (stage_only) args[2..] else args;
-    var selected: std.EnumSet(Target) = .initEmpty();
+    var selected: std.EnumSet(Target) = .empty;
     if (targets.len == 0) selected.insert(Target.host orelse return error.UnknownTarget);
     for (targets) |word| selected.insert(Target.parse(word) orelse return @import("../fast/command.zig").diagnose("usage: " ++ usage, .{}));
     const dir = if (stage_only) args[1] else init.environ_map.get("BLAZE_RELEASE_DIR") orelse return error.MissingReleaseDirectory;
@@ -153,6 +165,9 @@ pub fn run(init: std.process.Init, args: []const S, out: *Io.Writer, err: *Io.Wr
             const status = try commands.buildWith(init.io, .{ .target = target, .export_native = &.{ .context = &b, .emit = Build.emit } }, err, null, &b);
             if (status != 0) return status;
             if (b.failed) return error.NativeExportFailed;
+        } else {
+            const status = try commands.checkTarget(init.io, ".", target, .fresh, err, null, false);
+            if (status != 0) return status;
         }
         try roots.append(a, .{ .name = target.triple(), .child = try b.finish() });
     }

@@ -506,6 +506,10 @@ pub fn check(io: Io, dir: S, from: From, w: *Io.Writer) !u8 {
 
 /// `stays`: see `BuildOptions`.
 pub fn checkRows(io: Io, dir: S, from: From, w: *Io.Writer, requested: ?*Rows, stays: bool) !u8 {
+    return checkTarget(io, dir, checked, from, w, requested, stays);
+}
+
+pub fn checkTarget(io: Io, dir: S, target: Target, from: From, w: *Io.Writer, requested: ?*Rows, stays: bool) !u8 {
     var arena: Arena = .init(scratchBacking());
     defer arena.deinit();
     const a = arena.allocator();
@@ -513,7 +517,7 @@ pub fn checkRows(io: Io, dir: S, from: From, w: *Io.Writer, requested: ?*Rows, s
     const rows: ?*Rows = requested orelse &local;
     const lease = try acquire(io);
     defer lease.release();
-    const l = load(a, io, testLibrary(), dir, checked, lease.pool, w, .{ .rows = rows, .from = from, .depth = .flow }) catch |err| {
+    const l = load(a, io, testLibrary(), dir, target, lease.pool, w, .{ .rows = rows, .from = from, .depth = .flow }) catch |err| {
         if (err == error.Unchanged) return 0;
         if (err == error.BuildScriptInBlaze2027) return 1;
         if (rows) |result| try result.add(.{ .file = dir, .code = "incomplete", .message = @errorName(err) });
