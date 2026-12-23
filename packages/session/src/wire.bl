@@ -154,6 +154,11 @@ fn enum_json<'a, T: core::reflect::Enum>(value: &T, move alloc: Alloc<'a>) -> Js
 }
 
 // Reflection reads an active payload. Decoding also needs a typed constructor.
+fn single<T: Wire>(body: Option<&Json<'_>>) -> Result<T, WireError> {
+    let item = body.ok_or(WireError::Expected("payload"))?;
+    T::parse(item)
+}
+
 fn unit<T>(body: Option<&Json<'_>>, move value: T) -> Result<T, WireError> {
     if body.is_some() { return Err(WireError::Expected("unit variant")); }
     Ok(move value)
@@ -179,8 +184,8 @@ impl Wire for crate::Step {
     fn parse(value: &Json<'_>) -> Result<Self, WireError> {
         let (name, body) = variant(value)?;
         match name {
-            "Field" => Ok(Self::Field(Wire::parse(body.ok_or(WireError::Expected("payload"))?)?)),
-            "Item" => Ok(Self::Item(Wire::parse(body.ok_or(WireError::Expected("payload"))?)?)),
+            "Field" => Ok(Self::Field(single(body)?)),
+            "Item" => Ok(Self::Item(single(body)?)),
             _ => Err(WireError::UnknownVariant(name.to_string())),
         }
     }
@@ -194,8 +199,8 @@ impl Wire for crate::Sample {
         match name {
             "InvalidStep" => unit(body, Self::InvalidStep),
             "Unit" => unit(body, Self::Unit),
-            "Bool" => Ok(Self::Bool(Wire::parse(body.ok_or(WireError::Expected("payload"))?)?)),
-            "Number" => Ok(Self::Number(Wire::parse(body.ok_or(WireError::Expected("payload"))?)?)),
+            "Bool" => Ok(Self::Bool(single(body)?)),
+            "Number" => Ok(Self::Number(single(body)?)),
             "Text" => {
                 let item = body.ok_or(WireError::Expected("record"))?;
                 Ok(Self::Text { start: field(item, "start")?, len: field(item, "len")? })
@@ -268,7 +273,7 @@ impl Wire for crate::What {
                 let item = body.ok_or(WireError::Expected("record"))?;
                 Ok(Self::Choice { behavior: field(item, "behavior")?, options: field(item, "options")? })
             }
-            "Problem" => Ok(Self::Problem(Wire::parse(body.ok_or(WireError::Expected("payload"))?)?)),
+            "Problem" => Ok(Self::Problem(single(body)?)),
             "Output" => {
                 let item = body.ok_or(WireError::Expected("record"))?;
                 Ok(Self::Output {
@@ -277,7 +282,7 @@ impl Wire for crate::What {
                     bytes: field(item, "bytes")?,
                 })
             }
-            "Touched" => Ok(Self::Touched(Wire::parse(body.ok_or(WireError::Expected("payload"))?)?)),
+            "Touched" => Ok(Self::Touched(single(body)?)),
             "Refused" => {
                 let item = body.ok_or(WireError::Expected("record"))?;
                 Ok(Self::Refused { touch: field(item, "touch")?, grant: field(item, "grant")? })
@@ -420,8 +425,8 @@ impl Wire for crate::Source {
     fn parse(value: &Json<'_>) -> Result<Self, WireError> {
         let (name, body) = variant(value)?;
         match name {
-            "Cell" => Ok(Self::Cell(Wire::parse(body.ok_or(WireError::Expected("payload"))?)?)),
-            "File" => Ok(Self::File(Wire::parse(body.ok_or(WireError::Expected("payload"))?)?)),
+            "Cell" => Ok(Self::Cell(single(body)?)),
+            "File" => Ok(Self::File(single(body)?)),
             _ => Err(WireError::UnknownVariant(name.to_string())),
         }
     }
