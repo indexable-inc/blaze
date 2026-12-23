@@ -11,6 +11,8 @@ pub fn run(t: *tool.Tool) tool.Error!u8 {
     var outer = false;
     var only: ?bool = null;
     var plain = false;
+    var sorted = true;
+    var code: u8 = 0;
     var l: tool.Letters = .{ .args = t.args };
     while (l.next()) |x| switch (x) {
         'a' => all = true,
@@ -18,15 +20,24 @@ pub fn run(t: *tool.Tool) tool.Error!u8 {
         'u' => only = false,
         'U' => only = true,
         'j' => plain = true,
+        'p' => sorted = false,
+        // The form that it has anyway.
+        'B' => {},
         else => return t.unsupported("the option -{c}", .{x}),
     };
     const names = l.left();
     if (names.len == 0) return error.Usage;
     for (names) |file| {
         const text = try t.read(file) orelse return 1;
+        // A configure script reads from these words that the options are known.
+        if (text.len == 0) {
+            t.say("error: {s}: The file was not recognized as a valid object file", .{file});
+            code = 1;
+            continue;
+        }
         if (names.len > 1) try t.out.print(t.a, "\n{s}:\n", .{file});
         const symbols = try read(t, file, text, all, outer);
-        std.mem.sort(Symbol, symbols, {}, struct {
+        if (sorted) std.mem.sort(Symbol, symbols, {}, struct {
             fn less(_: void, x: Symbol, y: Symbol) bool {
                 return std.mem.lessThan(u8, x.name, y.name);
             }
@@ -40,7 +51,7 @@ pub fn run(t: *tool.Tool) tool.Error!u8 {
             } else try t.out.print(t.a, "{s: >16} {c} {s}\n", .{ "", s.kind, s.name });
         }
     }
-    return 0;
+    return code;
 }
 
 fn at(comptime T: type, t: *tool.Tool, file: S, text: S, i: usize) tool.Error!T {
