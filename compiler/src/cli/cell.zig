@@ -11,7 +11,8 @@ const S = []const u8;
 const project = @import("repl_project.zig");
 const session = @import("repl_session.zig");
 const File = struct { path: S, text: S };
-const file_count = 3 + sources.rows.len;
+const channel_manifest = 3 + sources.rows.len;
+const file_count = channel_manifest + 1 + sources.channel.len;
 const Files = [file_count]File;
 const prefix = "use blaze_rows::prelude::*; fn main() -> Result<(), blaze_rows::Error> { Show::show({\n";
 const suffix = "\n}) }\n";
@@ -28,9 +29,13 @@ fn package(a: A, expr: S, query: bool) !Files {
     var files: Files = undefined;
     files[0] = .{ .path = "Cargo.toml", .text = comptime manifest("cell", "blaze-2027") ++ "[dependencies]\nblaze-rows = { path = \"blaze-rows\" }\n" };
     files[1] = .{ .path = "src/main.rs", .text = try std.mem.concat(a, u8, &.{ head, expr, suffix }) };
-    files[2] = .{ .path = "blaze-rows/Cargo.toml", .text = comptime manifest("blaze-rows", "2024") };
-    for (sources.rows, files[3..]) |row, *file| {
+    files[2] = .{ .path = "blaze-rows/Cargo.toml", .text = comptime manifest("blaze-rows", "2024") ++ "[dependencies]\nblaze-channel = { path = \"../blaze-channel\" }\n" };
+    for (sources.rows, files[3..channel_manifest]) |row, *file| {
         file.* = .{ .path = try std.mem.concat(a, u8, &.{ "blaze-rows/src/", row.name }), .text = if (query and common.eq(row.name, "lib.rs")) try std.mem.concat(a, u8, &.{ row.text, "\npub mod project;\n" }) else row.text };
+    }
+    files[channel_manifest] = .{ .path = "blaze-channel/Cargo.toml", .text = comptime manifest("blaze-channel", "2024") };
+    for (sources.channel, files[channel_manifest + 1 ..]) |source, *file| {
+        file.* = .{ .path = try std.mem.concat(a, u8, &.{ "blaze-channel/src/", source.name }), .text = source.text };
     }
     return files;
 }
@@ -195,9 +200,15 @@ test "eval generates a blaze-2027 package and the complete path dependency" {
     try t.expectEqualStrings("use blaze_rows::prelude::*; fn main() -> Result<(), blaze_rows::Error> { Show::show({\n1 +\n2 // end\n}) }\n", files[1].text);
     try t.expectEqualStrings("blaze-rows/Cargo.toml", files[2].path);
     try t.expect(std.mem.indexOf(u8, files[2].text, "name = \"blaze-rows\"") != null);
-    for ([_]S{ "blaze-rows/src/lib.rs", "blaze-rows/src/code.rs", "blaze-rows/src/query.rs", "blaze-rows/src/files.rs", "blaze-rows/src/project.rs" }, files[3..], sources.rows) |path, file, row| {
-        try t.expectEqualStrings(path, file.path);
+    for (sources.rows, files[3..channel_manifest]) |row, file| {
+        try t.expectEqualStrings(try std.mem.concat(arena.allocator(), u8, &.{ "blaze-rows/src/", row.name }), file.path);
         try t.expectEqualStrings(row.text, file.text);
+    }
+    try t.expect(std.mem.indexOf(u8, files[2].text, "../blaze-channel") != null);
+    try t.expectEqualStrings("blaze-channel/Cargo.toml", files[channel_manifest].path);
+    for (sources.channel, files[channel_manifest + 1 ..]) |source, file| {
+        try t.expectEqualStrings(try std.mem.concat(arena.allocator(), u8, &.{ "blaze-channel/src/", source.name }), file.path);
+        try t.expectEqualStrings(source.text, file.text);
     }
 }
 
