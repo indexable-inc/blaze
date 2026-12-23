@@ -89,7 +89,7 @@ Future agents inherit your tools, not your effort. Spend now so that they do not
 
 ## Code
 
-- Valid Rust breaks only in the [blaze edition](docs/plan/design/edition.md). New features: every edition.
+- Rust editions are frozen: same behavior as rustc. The [blaze edition](docs/plan/design/edition.md) is the best design, free to break Rust.
 - Allocator, files, clock, network: arguments. New code: `bstd`, no `std`, no global allocator.
 - Pure state machine + thin I/O driver.
 - Typed errors naming what failed. No production panic, swallowed error, fallback or stub; refuse by name.
