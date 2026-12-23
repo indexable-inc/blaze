@@ -599,7 +599,10 @@ impl Tape {
                             state.choices.push(choice);
                         }
                         #[cfg(feature = "edge-first")]
-                        state.shaping.drew(choice);
+                        {
+                            let _ = state.shaping.next_replayed();
+                            state.shaping.drew(choice);
+                        }
                         return Ok(choice.value);
                     }
                 }
