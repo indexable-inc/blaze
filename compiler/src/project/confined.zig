@@ -150,13 +150,36 @@ test "rust.check confined isolated cwd mirrors grants without their parents or s
 
 /// The program's status, or as in a shell 128 and the signal that ended it.
 pub fn run(a: A, io: Io, may: May, file: S, args: []const S) !u8 {
+    const p = try prepare(a, io, may, file);
+    defer cleanup(io, p.temp);
+    return switch (builtin.os.tag) {
+        .macos => apple(a, io, p.whole, p.home, p.real, args, &p.env),
+        .linux => landlock(a, io, p.whole, p.home, p.real, args, &p.env),
+        .windows => boxed(a, io, p.whole, p.temp, p.home, p.real, args, &p.env),
+        else => error.GapConfinedRunner,
+    };
+}
+
+const Prepared = struct {
+    whole: May,
+    temp: S,
+    home: ?S,
+    real: S,
+    env: std.process.Environ.Map,
+};
+
+fn cleanup(io: Io, temp: S) void {
+    Io.Dir.cwd().deleteTree(io, temp) catch |err| std.debug.print("not removed: {s}: {t}\n", .{ temp, err });
+}
+
+fn prepare(a: A, io: Io, may: May, file: S) !Prepared {
     // Nobody has tried on Windows what an isolated program can still reach there.
     if (builtin.os.tag == .windows and may.isolated) return error.GapConfinedRunner;
     const cwd = Io.Dir.cwd();
     const real = try cwd.realPathFileAlloc(io, file, a);
     var env = try environment(a);
     const temp = try scratch(a, io, &env);
-    defer cwd.deleteTree(io, temp) catch |err| std.debug.print("not removed: {s}: {t}\n", .{ temp, err });
+    errdefer cleanup(io, temp);
     try prepareEnvironment(&env, may.isolated, temp);
     if (may.told) |f| try env.put(@import("passed.zig").variable, try cwd.realPathFileAlloc(io, f, a));
     var reads: std.ArrayList(S) = .empty;
@@ -175,12 +198,7 @@ pub fn run(a: A, io: Io, may: May, file: S, args: []const S) !u8 {
     const starts = if (may.test_of) |given| try programPaths(a, io, &env, given) else null;
     const whole: May = .{ .package = null, .isolated = may.isolated, .input = may.input, .output = may.output, .read = reads.items, .write = writes.items, .net = may.net, .test_of = starts, .quiet = may.quiet };
     const home: ?S = if (starts != null and may.package != null) try cwd.realPathFileAlloc(io, may.package.?, a) else isolated_home;
-    return switch (builtin.os.tag) {
-        .macos => apple(a, io, whole, home, real, args, &env),
-        .linux => landlock(a, io, whole, home, real, args, &env),
-        .windows => boxed(a, io, whole, temp, home, real, args, &env),
-        else => error.GapConfinedRunner,
-    };
+    return .{ .whole = whole, .temp = temp, .home = home, .real = real, .env = env };
 }
 
 fn programName(file: S) S {
@@ -442,6 +460,23 @@ test "rust.check confined input distinguishes inheritance, EOF and a reader that
 }
 
 fn apple(a: A, io: Io, may: May, home: ?S, real: S, args: []const S, env: *const std.process.Environ.Map) !u8 {
+    var pipe = try Input.open(may.input);
+    defer pipe.close();
+    var child = try spawnApple(a, io, may, home, real, args, env, pipe.child);
+    defer child.kill(io);
+    try pipe.deliver(may.input);
+    return waitApple(&child, io);
+}
+
+fn waitApple(child: *std.process.Child, io: Io) !u8 {
+    return switch (try child.wait(io)) {
+        .exited => |code| code,
+        .signal => |sig| ended(@intCast(@backingInt(sig))),
+        .stopped, .unknown => error.AbnormalTermination,
+    };
+}
+
+fn spawnApple(a: A, io: Io, may: May, home: ?S, real: S, args: []const S, env: *const std.process.Environ.Map, input: c_int) !std.process.Child {
     var policy = Io.Writer.Allocating.init(a);
     var words: std.ArrayList(S) = .empty;
     // The profile's own package is the program: all folders are given below.
@@ -464,26 +499,17 @@ fn apple(a: A, io: Io, may: May, home: ?S, real: S, args: []const S, env: *const
     };
     try words.appendSlice(a, &.{ "-p", policy.written(), real });
     try words.appendSlice(a, args);
-    var pipe = try Input.open(may.input);
-    defer pipe.close();
-    var child = try std.process.spawn(io, .{
+    return std.process.spawn(io, .{
         .stdout = if (may.output) |file| .{ .file = file } else if (may.quiet) .ignore else .inherit,
         .stderr = if (may.quiet) .ignore else .inherit,
-        .stdin = if (may.input != null) .{ .file = .{
-            .handle = pipe.child,
+        .stdin = if (input >= 0) .{ .file = .{
+            .handle = input,
             .flags = .{ .nonblocking = false },
         } } else .inherit,
         .argv = words.items,
         .cwd = if (home) |p| .{ .path = p } else .inherit,
         .environ_map = env,
     });
-    defer child.kill(io);
-    try pipe.deliver(may.input);
-    return switch (try child.wait(io)) {
-        .exited => |code| code,
-        .signal => |sig| ended(@intCast(@backingInt(sig))),
-        .stopped, .unknown => error.AbnormalTermination,
-    };
 }
 
 const rules = @import("../rust/host/linux_rules.zig");
@@ -565,6 +591,17 @@ const Failure = extern struct { step: Step, number: u32 };
 const Step = rules.Step;
 
 fn landlock(a: A, io: Io, may: May, home: ?S, real: S, args: []const S, env: *const std.process.Environ.Map) !u8 {
+    var pipe = try Input.open(may.input);
+    defer pipe.close();
+    const pid = try spawnLinux(a, io, may, home, real, args, env, pipe.child);
+    // Always reap the child, even when it closed stdin early.
+    const delivery = pipe.deliver(may.input);
+    const code = try waitLinux(pid);
+    try delivery;
+    return code;
+}
+
+fn spawnLinux(a: A, io: Io, may: May, home: ?S, real: S, args: []const S, env: *const std.process.Environ.Map, input: c_int) !linux.pid_t {
     const argv = try a.allocSentinel(?[*:0]const u8, args.len + 1, null);
     argv[0] = try a.dupeSentinel(u8, real, 0);
     for (argv[1..], args) |*to, from| to.* = try a.dupeSentinel(u8, from, 0);
@@ -612,8 +649,6 @@ fn landlock(a: A, io: Io, may: May, home: ?S, real: S, args: []const S, env: *co
     // The child allocates nothing.
     const environ = try env.createPosixBlock(a, .{});
 
-    var pipe = try Input.open(may.input);
-    defer pipe.close();
     var report: [2]linux.fd_t = undefined;
     if (linux.errno(linux.pipe2(&report, .{ .CLOEXEC = true })) != .SUCCESS) return error.ConfinedPipe;
     defer _ = linux.close(report[0]);
@@ -624,7 +659,7 @@ fn landlock(a: A, io: Io, may: May, home: ?S, real: S, args: []const S, env: *co
             if (linux.errno(nowhere) != .SUCCESS) linux.exit_group(127);
             for ([_]linux.fd_t{ 1, 2 }) |fd| if (linux.errno(linux.dup2(@intCast(nowhere), fd)) != .SUCCESS) linux.exit_group(127);
         }
-        become(report[1], pipe.child, if (may.output) |file| file.handle else -1, at, grants.items, starts == .scoped, program, unknown, argv, environ.slice.ptr);
+        become(report[1], input, if (may.output) |file| file.handle else -1, at, grants.items, starts == .scoped, program, unknown, argv, environ.slice.ptr);
     }
     _ = linux.close(report[1]);
     if (linux.errno(forked) != .SUCCESS) return error.ConfinedFork;
@@ -639,21 +674,23 @@ fn landlock(a: A, io: Io, may: May, home: ?S, real: S, args: []const S, env: *co
             else => return error.ConfinedPipe,
         }
     };
-    // Always reap the child, even when it closed stdin early.
-    const delivery = pipe.deliver(may.input);
+    if (told != 0) {
+        _ = try waitLinux(pid);
+        var buffer: [128]u8 = undefined;
+        const text = try std.fmt.bufPrint(&buffer, "cannot confine the program: {t}: {t}\n", .{ failure.step, @as(linux.E, @fromBackingInt(@intCast(failure.number))) });
+        try Io.File.stderr().writeStreamingAll(io, text);
+        return error.ConfinementFailed;
+    }
+    return pid;
+}
+
+fn waitLinux(pid: linux.pid_t) !u8 {
     var status: u32 = 0;
     while (true) switch (linux.errno(linux.waitpid(pid, @ptrCast(&status), 0))) {
         .SUCCESS => break,
         .INTR => {},
         else => return error.ConfinedWait,
     };
-    if (told != 0) {
-        var buffer: [128]u8 = undefined;
-        const text = try std.fmt.bufPrint(&buffer, "cannot confine the program: {t}: {t}\n", .{ failure.step, @as(linux.E, @fromBackingInt(@intCast(failure.number))) });
-        try Io.File.stderr().writeStreamingAll(io, text);
-        return error.ConfinementFailed;
-    }
-    try delivery;
     if (linux.W.IFEXITED(status)) return linux.W.EXITSTATUS(status);
     return ended(status & 0x7f);
 }
