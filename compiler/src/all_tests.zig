@@ -447,6 +447,7 @@ comptime {
     _ = @import("rust/tests/mono/callable.zig");
     _ = @import("rust/tests/mono/coerce.zig");
     _ = @import("rust/tests/mono/coroutine.zig");
+    _ = @import("rust/tests/mono/walk.zig");
     _ = @import("rust/tests/mono/dispatch.zig");
     _ = @import("rust/tests/mono/intel.zig");
     _ = @import("rust/tests/mono/intrinsics.zig");

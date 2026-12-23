@@ -458,6 +458,8 @@ pub const LangItem = enum {
     range_inclusive_new,
     into_iter,
     next,
+    walk,
+    walk_run,
     into_future,
     poll,
     branch,

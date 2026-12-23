@@ -133,6 +133,15 @@ const prelude = mono.closure_fixture[0..std.mem.indexOf(u8, mono.closure_fixture
 
 const contextual = "#[blaze::drop_with] trait With<C>{#[blaze::consumes] fn end(self,c:C);} struct H(*mut i32); impl Dispose for H{fn drop(&mut self){log(self.0,5)}} #[blaze::linear] struct Buf(i32); impl With<&mut H> for Buf{fn end(self,h:&mut H){let Buf(n)=self; log(h.0,n)}} fn eat(_h:H){} fn step(p:*mut i32,i:i32){log(p,i); if i==2 {raise()}} ";
 
+const walks =
+    \\enum Option<T>{#[lang="None"] None,#[lang="Some"] Some(T)}
+    \\#[lang="iterator"] trait Iterator{type Item; #[lang="next"] fn next(&mut self)->Option<Self::Item>;}
+    \\trait IntoIterator{type Item; type IntoIter:Iterator<Item=Self::Item>; #[lang="into_iter"] fn into_iter(self)->Self::IntoIter;}
+    \\impl<I:Iterator> IntoIterator for I{type Item=I::Item; type IntoIter=I; fn into_iter(self)->I{self}}
+    \\#[lang="panic_const_gen_fn_none_panic"] fn none_after()->!{raise()}
+    \\
+;
+
 test "rust.code a panic runs the cleanups on its way to the frame that catches it" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
@@ -164,6 +173,12 @@ test "rust.code a panic runs the cleanups on its way to the frame that catches i
         // A value that a binding ends is ended by the panics that find it, and by no other. Only blaze has these.
         .{ contextual ++ "fn run(p:*mut i32){let mut h=H(p); let b=Buf(4); step(p,2); b.end(&mut h); eat(h); step(p,1);}", 1000245 },
         .{ contextual ++ "fn run(p:*mut i32){let mut h=H(p); let b=Buf(4); step(p,1); b.end(&mut h); eat(h); step(p,2);}", 1001452 },
+        // A panic in the body of a loop ends what its walk owns there, and one in the walk what it owns by then.
+        .{ walks ++ "gen fn g(p:*mut i32)->i32{let a=D(p,1); yield 5; let b=D(p,2); yield 6; log(p,7);} fn run(p:*mut i32){for x in g(p) {let c=D(p,3); log(p,x); if x==6 {raise()}}}", 1536321 },
+        .{ walks ++ "gen fn g(p:*mut i32)->i32{let a=D(p,1); yield 5; let b=D(p,2); raise(); yield 6;} fn run(p:*mut i32){let d=D(p,4); for x in g(p) {log(p,x);}}", 1005214 },
+        // A destructor that panics while the loop is left stops neither the walk's others nor the caller's.
+        .{ walks ++ "gen fn g(p:*mut i32)->i32{let a=D(p,1); let b=Bomb(p); let c=D(p,2); yield 5;} fn run(p:*mut i32){let d=D(p,4); for x in g(p) {log(p,x); break;}}", 1052914 },
+        .{ walks ++ "gen fn g(p:*mut i32)->i32{let b=Bomb(p); yield 5;} fn run(p:*mut i32){for x in g(p) {raise()}}", error.InCleanup },
     }) |case| for ([_]bool{ false, true }) |optimized| {
         run(a, case[0], case[1], optimized) catch |err| {
             std.debug.print("{t}, optimized {}: {s}\n", .{ err, optimized, case[0] });
