@@ -1,6 +1,7 @@
 const std = @import("std");
 const Allocator = std.mem.Allocator;
 const ssa = @import("../../ir/ssa/mod.zig");
+const Trace = @import("../../ir/explain.zig").Trace;
 const Function = ssa.Function;
 const BlockId = ssa.BlockId;
 const NONE = ssa.NONE;
@@ -507,7 +508,7 @@ const Emitter = struct {
         try frame.epilogue(e.allocator, e.code, e.mode, &e.allocation);
     }
 
-    fn finalize(e: *Emitter, block_word_off: []const u32) CodegenError!void {
+    fn finalize(e: *Emitter, block_word_off: []const u32, trace: ?*Trace) CodegenError!void {
         try frame.finish(e.allocator, e.code, e.mode, &e.allocation, e.div_trap_patches.items, e.fuel_trap_patches.items, e.branch_patches.items, block_word_off);
         types.Landing.place(e.landings.items, block_word_off);
         const proved = if (check.on) try check.input(e.scratch, e.func, e.mode, &e.allocation, e.callee_clobbers, .{
@@ -542,13 +543,18 @@ const Emitter = struct {
             .cuts = cuts,
         };
         e.code.items.len = try @import("peephole.zig").optimize(e.scratch, e.code.items, .strict, relocations);
+        const patches = if (check.on) try check.relocations(e.scratch, relocations) else {};
         if (check.on) try check.peephole_check.prove(e.scratch, .{
             .old = .{ .words = old, .patches = proved.patches, .landings = old_landings },
-            .new = .{ .words = e.code.items, .patches = try check.relocations(e.scratch, relocations), .landings = e.landings.items },
+            .new = .{ .words = e.code.items, .patches = patches, .landings = e.landings.items },
             .calls = try check.calls(e.scratch, proved, old),
             .returned = check.returned(proved),
             .cuts = cuts,
         });
+        if (trace) |t| {
+            try @import("../explain.zig").save(t, proved, check.Decoder{ .words = old }, old, cuts, patches);
+            t.length = e.code.items.len;
+        }
     }
 };
 
@@ -567,6 +573,7 @@ pub fn compileFunction(
     global_patches: *std.ArrayListUnmanaged(GlobalPatch),
     extern_patches: *std.ArrayListUnmanaged(ExternPatch),
     unwind: *types.Unwind,
+    trace: ?*Trace,
 ) CodegenError!u32 {
     if (source.machine) |m| {
         return emitPrecompiled(allocator, patch_allocator, m, syscall_target, code, call_patches, fn_addr_patches, rodata_patches, global_patches, extern_patches);
@@ -598,7 +605,7 @@ pub fn compileFunction(
     const scalars: []emit.Scalar = if (mode == .native) try arithmetic.scalarize(scratch, original, &lowered, cpu.cssc) else &.{};
     const func = if (lowered) |*f| f else original;
     if (func.insts.len == 0 or func.blocks.items.len == 0) return 0;
-
+    if (trace) |t| if (homes != null or lowered != null) try t.lower(func);
     const cold: []const bool = if (mode == .native) try @import("branch.zig").coldBlocks(scratch, func, cpu) else &.{};
     var machine: mir.MFunc = if (mode == .native) try mir.MFunc.init(scratch, func.blocks.items) else .{};
     defer machine.deinit(scratch);
@@ -640,7 +647,7 @@ pub fn compileFunction(
         block_word_off[b_idx] = @intCast(code.items.len);
         try emitter.emitBlock(@intCast(b_idx), blk);
     }
-    try emitter.finalize(block_word_off);
+    try emitter.finalize(block_word_off, trace);
     return allocation.frame_size;
 }
 

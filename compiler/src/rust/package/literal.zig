@@ -1,4 +1,6 @@
-//! One named Blaze data literal. Schemas choose the permitted values at each field.
+//! The fields of one Blaze record that is read as data, as in a call: `name: "blaze", uses: ( png: "0.18.2" )`.
+//! The name of the file gives the type, so nothing stands around them. Schemas choose the permitted values at each
+//! field. An omitted field has its default.
 const std = @import("std");
 const lexer = @import("../syntax/lexer.zig");
 const S = []const u8;
@@ -8,13 +10,20 @@ const Reader = @This();
 a: A,
 bytes: S,
 lexed: lexer.LexResult,
-i: usize = 2,
+i: usize = 0,
+/// Where the reason goes that an error name alone does not say.
+why: ?*S,
 
-pub fn start(a: A, bytes: S, kind: S, comptime wrong: anytype) !Reader {
+pub fn start(a: A, bytes: S, why: ?*S) !Reader {
     const lexed = try lexer.lex(a, bytes);
     const tags = lexed.tokens.items(.tag);
-    if (lexed.invalid_count != 0 or lexed.doc_comment_count != 0 or tags[0] != .ident or !std.mem.eql(u8, lexed.slice(bytes, 0), kind) or tags[1] != .l_brace) return wrong;
-    return .{ .a = a, .bytes = bytes, .lexed = lexed };
+    if (lexed.invalid_count != 0 or lexed.doc_comment_count != 0) return error.ExpectedRecord;
+    // The first word is a field, or there is none.
+    if (tags[0] != .eof and tags[1] != .colon) {
+        if (why) |out| out.* = "write only the fields, as in a call: name: \"value\", with no type and no bracket around them";
+        return error.ExpectedRecord;
+    }
+    return .{ .a = a, .bytes = bytes, .lexed = lexed, .why = why };
 }
 
 pub fn tag(r: *const Reader) lexer.TokenTag {
@@ -34,10 +43,10 @@ fn name(r: *Reader) ?S {
     return r.lexed.slice(r.bytes, r.i - 1);
 }
 
-pub fn field(r: *Reader, comptime F: type, seen: *std.EnumArray(F, bool), why: ?*S) !?F {
+pub fn field(r: *Reader, comptime F: type, seen: *std.EnumArray(F, bool)) !?F {
     const word = r.name() orelse return null;
     const f = std.meta.stringToEnum(F, word) orelse {
-        if (why) |out| {
+        if (r.why) |out| {
             var names: std.ArrayList(u8) = .empty;
             try names.print(r.a, "unknown field '{s}', expected ", .{word});
             inline for (comptime std.meta.fieldNames(F), 0..) |item, i| {
@@ -79,10 +88,31 @@ pub fn strings(r: *Reader) ![]const S {
 }
 
 pub fn comma(r: *Reader) !void {
-    if (r.tag() != .r_brace and !r.take(.comma)) return error.ExpectedComma;
+    if (r.tag() != .r_paren and r.tag() != .eof and !r.take(.comma)) return error.ExpectedComma;
 }
 
-pub fn finish(r: *Reader, defaults: bool, comptime wrong: anytype) !void {
-    if (!r.take(.dot_dot) and defaults) return error.ExpectedDefaults;
-    if (!r.take(.r_brace) or !r.take(.eof)) return wrong;
+/// The start of a record inside of another.
+pub fn open(r: *Reader) !void {
+    if (r.take(.l_paren)) return;
+    if (r.tag() == .l_brace) if (r.why) |out| {
+        out.* = "write a record in ( ): { } holds code";
+    };
+    return error.ExpectedRecord;
+}
+
+/// After the last field of a record.
+pub fn close(r: *Reader) !void {
+    if (!r.take(.r_paren)) return r.ended(error.ExpectedEndOfRecord);
+}
+
+/// After the last field of the file.
+pub fn finish(r: *Reader) !void {
+    if (!r.take(.eof)) return r.ended(error.ExpectedEndOfFile);
+}
+
+fn ended(r: *Reader, comptime wrong: anytype) @TypeOf(wrong) {
+    if (r.tag() == .dot_dot) if (r.why) |out| {
+        out.* = "remove `..`: an omitted field has its default";
+    };
+    return wrong;
 }

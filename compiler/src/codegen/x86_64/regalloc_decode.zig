@@ -81,13 +81,14 @@ fn convention(kind: Convention) check.Abi {
 
 /// Refuses the function when a register or slot does not hold what its
 /// reader expects.
-pub fn verify(a: std.mem.Allocator, f: *const ssa.Function, kind: Convention, locs: []const common.Loc, refs: anytype, e: Emitted) check.Error!void {
+pub fn verify(a: std.mem.Allocator, f: *const ssa.Function, kind: Convention, locs: []const common.Loc, refs: anytype, e: Emitted, trace: ?*@import("../../ir/explain.zig").Trace) check.Error!void {
     var arena = std.heap.ArenaAllocator.init(a);
     defer arena.deinit();
     const in = try input(arena.allocator(), f, kind, locs, refs, e);
     const isa = Decoder{ .code = e.code };
     if (@import("builtin").is_test) if (witness) |w| w.see(w, in, isa);
     try check.For(Decoder).prove(arena.allocator(), in, isa);
+    if (trace) |t| try @import("../explain.zig").save(t, in, isa, e.code, &.{}, in.patches);
 }
 
 pub fn input(a: std.mem.Allocator, f: *const ssa.Function, kind: Convention, locs: []const common.Loc, refs: anytype, e: Emitted) error{OutOfMemory}!check.Input {

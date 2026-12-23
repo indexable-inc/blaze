@@ -51,6 +51,8 @@ Write Zig as [TigerStyle](https://github.com/tigerbeetle/tigerbeetle/blob/main/d
 
 For macOS sample profiles use `blaze build --opt speed --profile-map MAP`, then `sample PID 10 -file REPORT` on the running sandboxed program. `dev profile MAP REPORT COUNTS` checks the image UUID and maps sampled PCs to functions. Use fresh paths and a complete report. `blaze build --opt speed --profile COUNTS` treats unseen functions as cold. Use a representative run.
 
+For native optimisation evidence see [explanation v1](src/ir/explain.md). `dev explanation FILE...` reports unknowns by goal and pass.
+
 ## Score the front end
 
 - Choose a [ladder rung](src/ladder/mod.zig). After changing a refusal, check the affected Rust UI directory with `--rung=reject`. Compare a crate's tests with rustc using `--rung=tests`.

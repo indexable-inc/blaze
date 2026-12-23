@@ -530,6 +530,7 @@ pub const Threads = struct {
 pub const CalleeFacts = []const Attributes;
 
 pub const Module = struct {
+    traces: ?[]@import("../explain.zig").Trace = null,
     threads: Threads = .{},
     functions: std.ArrayListUnmanaged(Function) = .empty,
     /// Set if a panic unwinds: the function that the system's unwinder asks what a frame with landing pads

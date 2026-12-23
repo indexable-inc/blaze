@@ -24,7 +24,19 @@ const DevConst = @import("scalar.zig").DevConst;
 // Dominator-Scoped Acyclic E-Graph (aegraph) + GVN / Fold / Strength-Red / DCE
 // ============================================================================
 
-pub fn optimizePass(comptime level: OptLevel, allocator: Allocator, func: *Function, scratch: Allocator, callees: ssa.CalleeFacts, hot_cold_layout: bool) !OptStats {
+const explain = @import("../explain.zig");
+pub fn optimizePass(comptime level: OptLevel, allocator: Allocator, func: *Function, scratch: Allocator, callees: ssa.CalleeFacts, hot_cold_layout: bool, trace: ?*explain.Trace) !OptStats {
+    if (trace) |t| {
+        try t.record(func, "untracked");
+        const stats = try run(level, allocator, func, scratch, callees, hot_cold_layout, t);
+        try t.record(func, "untracked");
+        return stats;
+    }
+    return run(level, allocator, func, scratch, callees, hot_cold_layout, {});
+}
+
+fn run(comptime level: OptLevel, allocator: Allocator, func: *Function, scratch: Allocator, callees: ssa.CalleeFacts, hot_cold_layout: bool, trace: anytype) !OptStats {
+    const tracing = @TypeOf(trace) != void;
     const release = level == .release;
     var stats: OptStats = .{};
     const orig_n = func.insts.len;
@@ -89,10 +101,12 @@ pub fn optimizePass(comptime level: OptLevel, allocator: Allocator, func: *Funct
     // Cache small shift/constant hoisted ids for O(1) lookup.
     var small_const_ids: [64]ValueId = @splat(NONE);
 
-    const scalar: Scalar(release) = .{
+    var log: explain.Scalar = if (tracing) .{ .a = trace.arena.allocator() } else undefined;
+    const scalar: Scalar(release, tracing) = .{
+        .log = if (tracing) &log else {},
         .func = func,
         .scratch = scratch,
-        .canonical = try Scalar(release).identity(scratch, cap_vals),
+        .canonical = try Scalar(release, tracing).identity(scratch, cap_vals),
         .is_const = is_const,
         .const_val = const_val,
         .hoisted = &hoisted_consts,
@@ -110,9 +124,13 @@ pub fn optimizePass(comptime level: OptLevel, allocator: Allocator, func: *Funct
             if (op.accessWidth() == 0 or ops[ptr] != .gep) continue;
             scalar.address(@intCast(i), if (op.isStore()) &auxs[i] else &rhss[i]);
         };
+        if (tracing and has_gep) try trace.record(func, "address");
         EscapeScan.direct(func, local);
     }
-    if (release and has_store) _ = @import("dse.zig").run(func, local);
+    if (release and has_store) {
+        _ = @import("dse.zig").run(func, local);
+        if (tracing) try trace.record(func, "dse");
+    }
     const slot_has_narrow = if (has_stack_alloc) try l1.DenseBitset.init(scratch, orig_n) else empty;
     var stores: StoreTable = .{ .allocator = scratch, .local = local, .slot_has_narrow = slot_has_narrow, .func = func, .canonical = scalar.canonical, .is_const = is_const, .const_val = const_val };
 
@@ -133,6 +151,7 @@ pub fn optimizePass(comptime level: OptLevel, allocator: Allocator, func: *Funct
         const blk = func.blocks.items[block];
         var i: u32 = blk.inst_start + 1;
         while (i < blk.inst_end) : (i += 1) {
+            if (tracing) try log.order.append(log.a, i);
             const op = ops[i];
             const ty = tys[i];
             defer if (!release and ops[i] == .const_u64) scalar.shareConst(i, ty, &dev_consts);
@@ -254,8 +273,10 @@ pub fn optimizePass(comptime level: OptLevel, allocator: Allocator, func: *Funct
 
     try scalar.flatten();
 
+    if (tracing) try log.finish(trace, func, hoisted_consts.items, canonical);
     // Run O(n) Dead Code Elimination + Compaction (integrating any hoisted constants at block 0).
-    const removed = try compactAndDce(allocator, scratch, func, local, hoisted_consts.items, canonical[0 .. orig_n + hoisted_consts.items.len], has_stack_alloc, callees, if (release) dom else null, hot_cold_layout, &stats);
+    const removed = try compactAndDce(allocator, scratch, func, local, hoisted_consts.items, canonical[0 .. orig_n + hoisted_consts.items.len], has_stack_alloc, callees, if (release) dom else null, hot_cold_layout, &stats, if (tracing) trace else null);
+
     stats.dce_removed = removed;
     return stats;
 }
