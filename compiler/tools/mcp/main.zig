@@ -57,6 +57,9 @@ fn shows(a: A, pid: std.c.pid_t) !bool {
 }
 const endless = "{ println!(\"begun\"); let mut n = 1u64; while n != 0 { n = std::hint::black_box(1); } n }";
 
+/// This checks answers, not speed. An unoptimised blaze beside the full suite needs most of the usual minute for one cell.
+const patient = "600";
+
 const Client = struct {
     a: A,
     io: Io,
@@ -212,7 +215,7 @@ fn cells(a: A, io: Io, env: *const std.process.Environ.Map, program: S, dir: S, 
 
     // Another server knows nothing of this one, and has what it was given.
     const grant = try std.fmt.allocPrint(a, "fs=rw:{s}", .{dir});
-    var other = try Client.open(a, io, env, program, &.{ "--grant", grant, "--grant", "env=" ++ given, "--behavior", "wrap=ask" }, dir);
+    var other = try Client.open(a, io, env, program, &.{ "--limit", patient, "--grant", grant, "--grant", "env=" ++ given, "--behavior", "wrap=ask" }, dir);
     try other.hello();
     try other.wants("struct Sample { n: i32 }", false, &.{});
     try other.wants("fn sample() -> Option<Sample> { Sample { n: 42 } }", true, &.{"accept: yes"});
@@ -295,7 +298,7 @@ pub fn main(init: std.process.Init) !u8 {
     try env.put(hidden, canary);
     try env.put(given, canary);
     const start = Io.Timestamp.now(io, .awake);
-    var c = try Client.open(a, io, &env, program, &.{}, dir);
+    var c = try Client.open(a, io, &env, program, &.{ "--limit", patient }, dir);
     defer c.child.kill(io);
     try c.hello();
     print("{d:>7.1} ms  from the start of the process to the answer of initialize\n", .{since(io, start)});
