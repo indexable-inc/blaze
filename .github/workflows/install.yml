@@ -2,8 +2,9 @@
 name: install
 
 on:
+  # These reach users as soon as they are on main, so they are tested before the merge. archive.yml tests the tools.
   pull_request:
-    paths: ['Formula/blaze.rb', 'site/install.sh', 'ci/install-test.sh', 'compiler/tools/release/**', '.github/workflows/install.yml', 'action.yml']
+    paths: ['Formula/blaze.rb', 'site/install.sh', 'ci/install-test.sh', '.github/workflows/install.yml', 'action.yml']
   workflow_call:
     inputs:
       version:

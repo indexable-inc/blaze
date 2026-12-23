@@ -1,0 +1,9 @@
+[package]
+name = "json5-build"
+version = "0.1.0"
+edition = "2024"
+
+[build-dependencies]
+json5 = "=0.4.1"
+
+[workspace]

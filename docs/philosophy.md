@@ -148,6 +148,26 @@ Many agents will work on one program at the same time, each with a small and tem
 - If the same mistake could happen again, change the tool or the type so that it cannot. A written
   rule is the last choice, because someone has to remember to read it.
 
+## 10. Design the language for models
+
+Models write and read almost all Blaze code. A person's comfort at a keyboard, how code looks and
+what an editor can complete are no arguments for a design. These are, the strongest first:
+
+1. **Wrong code does not compile.** A model's mistakes look right, so reading does not find them.
+2. **It is spelled the way models already write.** They have read a great deal of Rust and Python.
+   A new spelling costs an error now and then, for ever, so it must earn more than that.
+3. **There is one way to say a thing.** A choice that means nothing still has to be made each time,
+   and then read as if it meant something.
+4. **It can be written forward.** A model writes from left to right and does not go back. What
+   decides the meaning comes first: the value before the method, as in `ls("src").where(..)`.
+5. **What is left out can be asked for.** Infer it, and let one short query print it in full.
+6. **One run tells all.** Every error at once, each with its place and the exact edit that fixes
+   it. A round trip costs more than a longer answer.
+7. **What is common is short.** Count tokens, not characters, and count those of the retries.
+
+*Rules out:* two spellings for one meaning, punctuation that needs the rest of the line to be
+understood, and an error that says what is wrong but not what to write.
+
 ## When these conflict
 
 Correct comes before fast, and fast before convenient. A simpler design beats a faster one only

@@ -25,10 +25,16 @@ comptime {
     _ = @import("base/text.zig");
     _ = @import("base/tool.zig");
     _ = @import("cas.zig");
+    _ = @import("cli/cell.zig");
     _ = @import("cli/deploy_cmd.zig");
     _ = @import("cli/env_cmd.zig");
     _ = @import("cli/eval_cmd.zig");
     _ = @import("cli/older.zig");
+    _ = @import("cli/repl_cmd.zig");
+    _ = @import("cli/repl_input.zig");
+    _ = @import("cli/repl_project.zig");
+    _ = @import("cli/repl_session.zig");
+    _ = @import("cli/repl_store.zig");
     _ = @import("cli/self_cmd.zig");
     _ = @import("cli/sig_cmd.zig");
     _ = @import("cli/sig_facts.zig");
@@ -118,6 +124,7 @@ comptime {
     _ = @import("ladder/reject.zig");
     _ = @import("ladder/render.zig");
     _ = @import("ladder/rows.zig");
+    _ = @import("ladder/sample.zig");
     _ = @import("ladder/score.zig");
     _ = @import("ladder/script_queue.zig");
     _ = @import("ladder/scripts.zig");
@@ -125,6 +132,7 @@ comptime {
     _ = @import("ladder/steady.zig");
     _ = @import("ladder/system.zig");
     _ = @import("ladder/together.zig");
+    _ = @import("main.zig");
     _ = @import("project/archives.zig");
     _ = @import("project/bodies.zig");
     _ = @import("project/commands.zig");
@@ -140,6 +148,7 @@ comptime {
     _ = @import("project/program_image.zig");
     _ = @import("project/replay.zig");
     _ = @import("project/report.zig");
+    _ = @import("project/rows.zig");
     _ = @import("project/scripts.zig");
     _ = @import("project/settled.zig");
     _ = @import("project/shared.zig");
@@ -282,6 +291,7 @@ comptime {
     _ = @import("rust/package/workspace.zig");
     _ = @import("rust/paths.zig");
     _ = @import("rust/probe.zig");
+    _ = @import("rust/reuse.zig");
     _ = @import("rust/rustc.zig");
     _ = @import("rust/scratch.zig");
     _ = @import("rust/session.zig");

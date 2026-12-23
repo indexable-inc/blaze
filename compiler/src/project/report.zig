@@ -1,5 +1,6 @@
 //! Diagnostics for people, in rustc's layout: what is wrong first, then what was not checked and why.
 const std = @import("std");
+const Rows = @import("rows.zig").Rows;
 const check = @import("../rust/check.zig");
 const names = @import("../rust/names/crate.zig");
 const files = @import("files.zig");
@@ -62,8 +63,9 @@ pub fn places(a: A, r: check.Report) ![]const Where {
     return out.items;
 }
 
-/// Paths below `dir` are shown from there.
-pub fn write(a: A, w: *Io.Writer, dir: S, name: S, r: check.Report) !void {
+const Lines = struct { wrong: []Line, open: []Line, cut: usize };
+
+fn collect(a: A, dir: S, r: check.Report) !Lines {
     var errors: std.ArrayList(Line) = .empty;
     var skipped: std.ArrayList(Line) = .empty;
     var cut: usize = 0;
@@ -77,12 +79,45 @@ pub fn write(a: A, w: *Io.Writer, dir: S, name: S, r: check.Report) !void {
         const line: Line = .{ .fault = f, .spot = spot, .file = try paths.shown(a, dir, file) };
         try (if (f.certain) &errors else &skipped).append(a, line);
     }
-    const wrong = try sorted(errors.items);
-    const open = try sorted(skipped.items);
+    return .{ .wrong = try sorted(errors.items), .open = try sorted(skipped.items), .cut = cut };
+}
+
+// Several numbers are guesses between rustc's own cases.
+fn diagnosticCode(f: check.Fault) ?u16 {
+    return if (f.certain and f.codes.len == 1 and f.codes[0] < 1000) f.codes[0] else null;
+}
+
+/// Paths below `dir` are shown from there.
+pub fn write(a: A, w: *Io.Writer, dir: S, name: S, r: check.Report) !void {
+    return writeRows(a, w, dir, name, r, null);
+}
+
+pub fn writeRows(a: A, w: *Io.Writer, dir: S, name: S, r: check.Report, rows: ?*Rows) !void {
+    const lines = try collect(a, dir, r);
+    const wrong = lines.wrong;
+    const open = lines.open;
+    const cut = lines.cut;
+    if (rows) |result| {
+        for ([_][]Line{ wrong, open }) |group| for (group) |line| {
+            const f = line.fault.*;
+            var buf: [5]u8 = undefined;
+            const code = if (diagnosticCode(f)) |n| try std.fmt.bufPrint(&buf, "E{d:0>4}", .{n}) else if (f.certain) "error" else "incomplete";
+            var message = Io.Writer.Allocating.init(a);
+            if (!result.count_only) {
+                if (f.certain) try sentence(&message.writer, f) else try skip(&message.writer, f);
+            }
+            try result.add(.{
+                .crate = if (f.at) |at| at.crate.options.name else name,
+                .file = line.file,
+                .line = if (line.spot) |spot| spot.line() else 1,
+                .code = code,
+                .message = message.written(),
+            });
+        };
+    }
     for (wrong) |line| {
         try w.writeAll("error");
-        // Several numbers are guesses between rustc's own cases.
-        if (line.fault.codes.len == 1 and line.fault.codes[0] < 1000) try w.print("[E{d:0>4}]", .{line.fault.codes[0]});
+        if (diagnosticCode(line.fault.*)) |n| try w.print("[E{d:0>4}]", .{n});
         try w.writeAll(": ");
         try sentence(w, line.fault.*);
         try w.writeByte('\n');
@@ -301,6 +336,7 @@ fn sentence(w: *Io.Writer, f: check.Fault) Io.Writer.Error!void {
                 .opaque_parameters => return w.writeAll("an item that defines an `impl Trait` alias names it with its own parameters, and its type can have no others"),
                 .literal_panic => return w.print("the literal constructor panicked with {s}", .{f.reason}),
                 .open_constant => return w.writeAll("a pattern cannot depend on a generic parameter"),
+                .added_auto_trait => return w.writeAll("a pointer cast cannot add an auto trait to a trait object"),
                 .thin_to_wide => return w.writeAll("a thin pointer cannot be cast to a wide one"),
                 .invalid_operand, .assigned_operand => return if (both) w.print("this operator does not take `{s}` and `{s}`", .{ l, r }) else if (one) w.print("this operator does not take `{s}`", .{l}) else w.writeAll("this operator does not take these types"),
                 .integer_out_of_range => return if (one) w.print("this number does not fit in `{s}`", .{l}) else w.writeAll("this number does not fit in its type"),
@@ -546,4 +582,19 @@ test "project. a move through a look parameter names it and explains how to keep
     f.cause = .{ .flow = .moved };
     try sentence(&w, f);
     try std.testing.expectEqualStrings("`row` was moved before", w.buffered());
+}
+
+test "project rows share the report's deduplication and code selection" {
+    const t = std.testing;
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    var rows: Rows = .{ .a = arena.allocator() };
+    var out = Io.Writer.Allocating.init(rows.a);
+    const f: check.Fault = .{ .cause = .{ .flow = .borrowed_content }, .state = .wrong, .reason = "", .at = null, .certain = true, .codes = &.{507} };
+    try writeRows(rows.a, &out.writer, ".", "demo", .{ .faults = &.{ f, f } }, &rows);
+    try t.expectEqual(1, rows.items.items.len);
+    const row = rows.items.items[0];
+    try t.expectEqualStrings("demo", row.crate);
+    try t.expectEqualStrings("E0507", row.code);
+    try t.expect(row.message.len > 0 and std.mem.indexOf(u8, out.written(), row.message) != null);
 }

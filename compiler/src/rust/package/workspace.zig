@@ -134,21 +134,28 @@ pub fn load(a: A, io: Io, dir: S) ![]const m.Package {
 }
 
 pub fn read(a: A, io: Io, dir: S) !Workspace {
+    return readSelected(a, io, dir, .defaults);
+}
+
+const Selection = enum { defaults, all, single };
+
+/// An explicit member can be the workspace root, even when other packages are the defaults.
+pub fn readSelected(a: A, io: Io, dir: S, selection: Selection) !Workspace {
     const d = try Document.open(a, io, try absolute(a, io, dir));
     const ws = try d.workspace(a, io);
     const root = ws orelse d;
-    return .{ .roots = try select(a, io, d, ws), .patches = try root.pathPatches(a), .dir = root.dir, .profile = try profile.read(a, root.tables) };
+    return .{ .roots = try select(a, io, if (selection == .all) root else d, ws, selection), .patches = try root.pathPatches(a), .dir = root.dir, .profile = try profile.read(a, root.tables) };
 }
 
-fn select(a: A, io: Io, d: Document, ws: ?Document) ![]const m.Package {
+fn select(a: A, io: Io, d: Document, ws: ?Document, selection: Selection) ![]const m.Package {
     const table = d.get("workspace");
     if (table) |t| {
         for ([_]S{ "members", "default-members", "exclude" }) |key| {
             if (t.field(key) != null and t.list(key) == null) return error.InvalidWorkspaceList;
         }
     }
-    const defaults = if (table) |t| t.list("default-members") else null;
-    if (table == null or (d.get("package") != null and defaults == null)) {
+    const defaults = if (selection != .defaults) null else if (table) |t| t.list("default-members") else null;
+    if (table == null or selection == .single or (selection == .defaults and d.get("package") != null and defaults == null)) {
         const result = try a.alloc(m.Package, 1);
         result[0] = try d.package(a, io, ws);
         if (ws) |root| {
@@ -160,6 +167,7 @@ fn select(a: A, io: Io, d: Document, ws: ?Document) ![]const m.Package {
     }
     const resolver = try d.resolver(a);
     var members: Paths = .{ .a = a, .io = io };
+    if (selection == .all and d.get("package") != null) try members.add(d.dir);
     for (defaults orelse table.?.list("members") orelse &.{}) |pattern| try members.expand(d.dir, pattern);
     var excluded: Paths = .{ .a = a, .io = io };
     for (table.?.list("exclude") orelse &.{}) |pattern| try excluded.expand(d.dir, pattern);
