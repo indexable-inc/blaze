@@ -31,12 +31,73 @@ pub fn generate(a: A, cells: []const S, prelude: S) !Source {
     return generateWithTransient(a, cells, prelude, &.{});
 }
 
-const Function = struct { name: Symbol, text: S, cell: usize };
+const tree_api = @import("syntax/tree.zig");
+const Tokens = @import("syntax/tokens.zig").Tokens;
+const Key = struct {
+    kind: enum { value, nominal, implementation },
+    name: Symbol,
+    header: Symbol = .empty,
+};
+const Item = struct { key: Key, text: S, cell: usize };
+
+fn declaration(a: A, symbols: *Symbols, tree: *const tree_api.Tree, tokens: *const Tokens, n: tree_api.Index, text: S, index: usize) !?Item {
+    inline for ([_]tree_api.Tag{ .item_fn, .item_const, .item_struct, .item_enum, .item_union, .item_impl }) |tag| {
+        if (tree.tag(n) == tag) {
+            const node = tree.as(tag, n);
+            var first = @backingInt(tree.token(n));
+            if (node.attrs.len != 0) first = @min(first, @backingInt(tree.token(tree.list(node.attrs)[0])));
+            const item = try parse(a, tokens, .item, first);
+            if (item.node == .none or item.remainder != null) return error.InvalidCellSyntax;
+            const key: Key = if (tag == .item_impl)
+                try implementation(a, symbols, tree, tokens, n, item.end) orelse return null
+            else
+                .{
+                    .name = tokens.text.at(@backingInt(node.name)),
+                    .kind = if (tag == .item_fn or tag == .item_const) .value else .nominal,
+                };
+            const starts = tokens.starts.?;
+            return .{ .key = key, .text = text[starts.at(first)..@min(text.len, starts.at(item.end))], .cell = index };
+        }
+    }
+    return null;
+}
+
+// A second impl for the same type would overlap even inside a nested block.
+// For a local nominal type, put a fresh definition and its impls in that
+// block together. The old type remains in scope in the older statements.
+fn implementation(a: A, symbols: *Symbols, tree: *const tree_api.Tree, tokens: *const Tokens, n: tree_api.Index, end: u32) !?Key {
+    const f = tree.as(.item_impl, n);
+    if (tree.tag(f.self) != .ty_path) return null;
+    const path = tree.as(.path, tree.as(.ty_path, f.self).path);
+    if (path.global == .yes or path.qself != .none or path.segments.len != 1) return null;
+    const name = tokens.text.at(@backingInt(tree.token(tree.list(path.segments)[0])));
+    var key: std.ArrayList(u8) = .empty;
+    // Read backwards past the body so a const argument can have braces.
+    var depth: usize = 0;
+    var open = end;
+    while (open > 0) {
+        open -= 1;
+        if (tokens.tags[open] == .r_brace) depth += 1;
+        if (tokens.tags[open] == .l_brace) {
+            if (depth == 0) return error.InvalidCellSyntax;
+            depth -= 1;
+            if (depth == 0) break;
+        }
+    }
+    const start = @backingInt(tree.token(n));
+    if (open <= start) return error.InvalidCellSyntax;
+    for (start..open) |i| try key.print(a, "{d}/{d} ", .{ @backingInt(tokens.tags[i]), @backingInt(tokens.text.at(i)) });
+    // Separate inherent blocks can add different methods.
+    if (f.trait == .none) for (tree.list(f.items)) |m| {
+        if (tree.tag(m) == .item_fn) try key.print(a, "fn{d} ", .{@backingInt(tokens.text.at(@backingInt(tree.as(.item_fn, m).name)))});
+    };
+    return .{ .name = name, .kind = .implementation, .header = try symbols.intern(key.items) };
+}
 const Cell = struct {
     scope: bool = false,
     semi: bool = false,
     tail: ?u32 = null,
-    functions: std.ArrayList(Function) = .empty,
+    items: std.ArrayList(Item) = .empty,
 
     fn read(a: A, symbols: *Symbols, text: S, index: usize) !Cell {
         if (std.mem.startsWith(u8, text, "#!") or std.mem.startsWith(u8, text, "\xef\xbb\xbf")) return error.UnsupportedCellHeader;
@@ -67,14 +128,9 @@ const Cell = struct {
             (tree.tag(last) == .stmt_macro and tree.as(.stmt_macro, last).semi == .no))
             cell.tail = starts.at(@backingInt(tree.token(last)));
         for (statements) |n| {
-            if (std.mem.startsWith(u8, @tagName(tree.tag(n)), "item_")) cell.scope = true;
-            if (tree.tag(n) != .item_fn) continue;
-            const f = tree.as(.item_fn, n);
-            var first = @backingInt(tree.token(n));
-            if (f.attrs.len != 0) first = @min(first, @backingInt(tree.token(tree.list(f.attrs)[0])));
-            const item = try parse(a, &tokens, .item, first);
-            if (item.node == .none or item.remainder != null) return error.InvalidCellSyntax;
-            try cell.functions.append(a, .{ .name = tokens.text.at(@backingInt(f.name)), .text = text[starts.at(first)..@min(text.len, starts.at(item.end))], .cell = index });
+            if (!std.mem.startsWith(u8, @tagName(tree.tag(n)), "item_")) continue;
+            cell.scope = true;
+            if (try declaration(a, symbols, tree, &tokens, n, text, index)) |item| try cell.items.append(a, item);
         }
         return cell;
     }
@@ -90,8 +146,8 @@ pub fn generateWithTransient(a: A, cells: []const S, prelude: S, transient: []co
     defer symbols.deinit();
     const starts = try a.alloc(u32, cells.len);
     const ranges = try a.alloc(Source.Range, cells.len);
-    var active: std.ArrayList(Function) = .empty;
-    var indices: std.AutoHashMapUnmanaged(Symbol, usize) = .empty;
+    var active: std.ArrayList(Item) = .empty;
+    var indices: std.AutoHashMapUnmanaged(Key, usize) = .empty;
     var out: std.ArrayList(u8) = .empty;
     try out.appendSlice(a, prelude);
     try out.appendSlice(a, "\nfn __blaze_body(__blaze_slots: *const *mut u8, __blaze_report: *mut __BlazeReport) -> u32 {\n");
@@ -107,11 +163,13 @@ pub fn generateWithTransient(a: A, cells: []const S, prelude: S, transient: []co
         // Rebind callers, including transitive callers, in the replacement scope.
         // Function pointers and closures from before it keep the previous bodies.
         var replaced = false;
-        for (cell.functions.items) |f| {
-            const pos = try indices.getOrPut(a, f.name);
+        var fresh: std.AutoHashMapUnmanaged(Symbol, void) = .empty;
+        for (cell.items.items) |f| {
+            const pos = try indices.getOrPut(a, f.key);
             if (pos.found_existing) {
                 active.items[pos.value_ptr.*] = f;
                 replaced = true;
+                if (f.key.kind != .value) try fresh.put(a, f.key.name, {});
             } else {
                 pos.value_ptr.* = active.items.len;
                 try active.append(a, f);
@@ -119,6 +177,7 @@ pub fn generateWithTransient(a: A, cells: []const S, prelude: S, transient: []co
         }
         if (replaced) for (active.items) |f| {
             if (f.cell == i) continue;
+            if (f.key.kind != .value and !fresh.contains(f.key.name)) continue;
             if (out.items.len >= limit or f.text.len >= limit - out.items.len) return error.SessionTooLarge;
             try out.appendSlice(a, f.text);
             try out.append(a, '\n');
