@@ -16,7 +16,8 @@ pub fn read(a: A, path: S, text: S) !?Piece {
         error.SourceTooLarge => return null,
         error.OutOfMemory => return err,
     };
-    const parsed = try @import("../rust/syntax/parse.zig").parseFull(a, &tokens);
+    // The two sides and their base can be from before and after `type` took the place of `struct` and `enum`.
+    const parsed = try @import("../rust/syntax/parse.zig").parseOlder(a, &tokens);
     const tree = &parsed.tree;
     if (tree.faults().len != 0 or tree.tag(.none) != .root) return null;
     var r: Reader = .{ .a = a, .text = text, .tokens = &tokens, .tree = tree };
@@ -310,6 +311,10 @@ test "merge Rust and Blaze fields, variants, methods and arms according to order
         try check(path, m ++ "}}", m ++ "1=>1,}}", m ++ "2=>2,}}", m ++ "1=>1,2=>2,}}");
         try check(path, m ++ "}}", m ++ "_=>1,}}", m ++ "2=>2,}}", null);
     }
+    const base = "type S(x:u8,)";
+    try check("m.bl", base, "type S(x:u8,y:u8,)", "type S(x:u8,z:u8,)", "type S(x:u8,y:u8,z:u8,)");
+    // One side has moved to `type`, the other still has an older declaration beside its new function.
+    try check("m.bl", "struct S{x:u8}\nfn f(){}\n", "type S(x:u8)\nfn f(){}\n", "struct S{x:u8}\nfn f(){}\nfn g(){}\n", "type S(x:u8)\nfn f(){}\nfn g(){}\n");
 }
 
 test "Rust and Blaze keep a conflict local and decline invalid syntax" {
