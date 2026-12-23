@@ -13,45 +13,10 @@ const ANSI_ERROR: &str = "\x1b[1;91m";
 const ANSI_WARNING: &str = "\x1b[1;93m";
 const ANSI_LINE_NO: &str = "\x1b[1;94m";
 
-/// A builder for [`FormatReportFormatter`].
-pub struct FormatReportFormatterBuilder<'a> {
-    report: &'a FormatReport,
-    enable_colors: bool,
-}
-
-impl<'a> FormatReportFormatterBuilder<'a> {
-    /// Creates a new [`FormatReportFormatterBuilder`].
-    pub fn new(report: &'a FormatReport) -> Self {
-        Self {
-            report,
-            enable_colors: false,
-        }
-    }
-
-    /// Enables colors and formatting in the output.
-    #[must_use]
-    pub fn enable_colors(self, enable_colors: bool) -> Self {
-        Self {
-            enable_colors,
-            ..self
-        }
-    }
-
-    /// Creates a new [`FormatReportFormatter`] from the settings in this builder.
-    pub fn build(self) -> FormatReportFormatter<'a> {
-        FormatReportFormatter {
-            report: self.report,
-            enable_colors: self.enable_colors,
-        }
-    }
-}
-
-/// Formats the warnings/errors in a [`FormatReport`].
-///
-/// Can be created using a [`FormatReportFormatterBuilder`].
+/// Formats warnings and errors. Display the report itself for plain text.
 pub struct FormatReportFormatter<'a> {
-    report: &'a FormatReport,
-    enable_colors: bool,
+    pub report: &'a FormatReport,
+    pub enable_colors: bool,
 }
 
 impl<'a> Display for FormatReportFormatter<'a> {
@@ -350,7 +315,7 @@ fn display_width(s: &str) -> usize {
 
 #[cfg(test)]
 mod tests {
-    use super::{Diagnostic, FormatReport, FormatReportFormatterBuilder, Level, Styled, render_diagnostic};
+    use super::{Diagnostic, FormatReport, Level, Styled, render_diagnostic};
     use core::fmt::{self, Display};
     use crate::{Config, EmitMode, Input, Session, Verbosity};
 
@@ -533,7 +498,7 @@ mod tests {
     #[test]
     fn format_report_formatter_renders_empty_and_deprecated_attr() {
         let empty = FormatReport::new();
-        assert_eq!(FormatReportFormatterBuilder::new(&empty).build().to_string(), "");
+        assert_eq!(empty.to_string(), "");
 
         let mut config = Config::default();
         config.set().emit_mode(EmitMode::Stdout);
@@ -549,7 +514,7 @@ mod tests {
             };
             report
         };
-        let rendered = FormatReportFormatterBuilder::new(&report).build().to_string();
+        let rendered = report.to_string();
         assert_eq!(
             rendered,
             concat!(

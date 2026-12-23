@@ -25,6 +25,7 @@ pub fn supported() error{ GapConfinedRunner, GapLandlock }!void {
 
 /// What a program is given beside itself and the system's libraries. A folder may also be a file.
 pub const May = struct {
+    sample_report: ?*S = null,
     /// Null for a file alone: what lies beside it, perhaps a whole home directory, is not its own.
     package: ?S,
     /// No terminal grant.
@@ -269,7 +270,7 @@ fn prepare(a: A, io: Io, may: May, file: S) !Prepared {
     if (may.told) |f| try writes.append(a, try cwd.realPathFileAlloc(io, f, a));
     if (may.package) |p| try (if (may.keep) &reads else &writes).append(a, try cwd.realPathFileAlloc(io, p, a));
     const starts = if (may.test_of) |given| try programPaths(a, io, &env, given) else null;
-    const whole: May = .{ .package = null, .isolated = may.isolated, .input = may.input, .input_file = may.input_file, .output = may.output, .errors = may.errors, .read = reads.items, .write = writes.items, .net = may.net, .env = variables, .test_of = starts, .quiet = may.quiet };
+    const whole: May = .{ .sample_report = may.sample_report, .package = null, .isolated = may.isolated, .input = may.input, .input_file = may.input_file, .output = may.output, .errors = may.errors, .read = reads.items, .write = writes.items, .net = may.net, .env = variables, .test_of = starts, .quiet = may.quiet };
     const home: ?S = if (starts != null and may.package != null) try cwd.realPathFileAlloc(io, may.package.?, a) else isolated_home;
     return .{ .whole = whole, .temp = temp, .home = home, .real = real, .env = env };
 }
@@ -348,7 +349,7 @@ const isolated_profile =
 ;
 /// Without both rules, sysctl shows the arguments and the environment of each process of this person. `deny default` does
 /// not cover that: either right is enough for it.
-const no_environments = "\n(deny process-info-pidinfo)\n(deny sysctl-read (sysctl-name-prefix \"kern.procargs\"))";
+const no_environments = "\n(deny process-info-pidinfo)\n(allow process-info-pidinfo (target self))\n(deny sysctl-read (sysctl-name-prefix \"kern.procargs\"))";
 const profile = isolated_profile ++ "\n(allow file-read* (subpath \"/dev\"))\n(allow file-write* (literal \"/dev/tty\"))";
 
 pub const Limit = enum { slow, loud };
@@ -548,7 +549,35 @@ fn apple(a: A, io: Io, may: May, home: ?S, real: S, args: []const S, env: *const
     var child = try spawnApple(a, io, may, home, real, args, env, if (may.input_file) |f| f.handle else pipe.child, false);
     defer child.kill(io);
     try pipe.deliver(may.input);
+    if (may.sample_report) |report| report.* = sampleApple(a, io, child.id.?) catch "";
     return waitApple(&child, io);
+}
+
+// Keep the child unreaped so its PID cannot be reused. A short program
+// wakes us immediately and never pays for a sampler process.
+fn sampleApple(a: A, io: Io, pid: std.c.pid_t) !S {
+    const c = std.c;
+    const queue = c.kqueue();
+    if (queue < 0) return "";
+    defer _ = c.close(queue);
+    const changes = [_]c.Kevent{.{
+        .ident = @intCast(pid),
+        .filter = c.EVFILT.PROC,
+        .flags = c.EV.ADD | c.EV.ONESHOT,
+        .fflags = c.NOTE.EXIT,
+        .data = 0,
+        .udata = 0,
+    }};
+    var events: [1]c.Kevent = undefined;
+    if (c.kevent(queue, &changes, 1, &events, 1, &.{ .sec = 0, .nsec = 100_000_000 }) != 0) return "";
+    const result = try std.process.run(a, io, .{
+        .argv = &.{ "/usr/bin/sample", try std.fmt.allocPrint(a, "{d}", .{pid}), "1", "10", "-mayDie", "-file", "/dev/stdout" },
+        .stdout_limit = .limited(8 << 20),
+        .stderr_limit = .limited(64 << 10),
+        .timeout = .{ .duration = .{ .clock = .awake, .raw = .fromSeconds(4) } },
+    });
+    if (result.term != .exited or result.term.exited != 0) return "";
+    return result.stdout;
 }
 
 fn waitApple(child: *std.process.Child, io: Io) !u8 {
@@ -567,7 +596,7 @@ fn spawnApple(a: A, io: Io, may: May, home: ?S, real: S, args: []const S, env: *
     try policy.writer.writeAll(if (may.isolated) isolated_profile else profile);
     // The last rule that fits decides. Nobody but its own package may change a program.
     try policy.writer.writeAll("\n(deny file-write* (literal (param \"PROGRAM\")))");
-    if (may.env != null) try policy.writer.writeAll(no_environments);
+    try policy.writer.writeAll(no_environments);
     if (may.net) try policy.writer.writeAll(internet);
     if (host) {
         try policy.writer.writeAll("\n(allow process-fork)\n(allow signal process-info-pidinfo (target same-sandbox))" ++

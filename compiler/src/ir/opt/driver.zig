@@ -42,28 +42,28 @@ pub fn optimizeFuncDev(allocator: Allocator, func: *Function) !OptStats {
 fn optimizeStandalone(comptime level: OptLevel, allocator: Allocator, func: *Function) !OptStats {
     var slab = try l1.L1ScratchSlab.init(allocator);
     defer slab.deinit(allocator);
-    var total = try optimizeFuncWithSlab(level, allocator, func, &slab, null, true, null);
+    var total = try optimizeFuncWithSlab(level, allocator, func, &slab, &.{}, true, null);
     total.recordSlab(slab.stats);
     return total;
 }
 
-fn optimizeFuncWithSlab(comptime level: OptLevel, allocator: Allocator, func: *Function, slab: anytype, module: ?*const Module, layout: bool, trace: ?*Trace) !OptStats {
-    if (level == .dev) return optimizePass(.dev, allocator, func, slab.allocator(), module, layout, trace);
+fn optimizeFuncWithSlab(comptime level: OptLevel, allocator: Allocator, func: *Function, slab: anytype, callees: ssa.CalleeFacts, layout: bool, trace: ?*Trace) !OptStats {
+    if (level == .dev) return optimizePass(.dev, allocator, func, slab.allocator(), callees, layout, trace);
     var total: OptStats = .{};
     if (func.insts.len == 0 or func.blocks.items.len == 0) return total;
-    total.strength_reduced += try @import("loop_egraph.zig").run(slab.allocator(), func, module);
+    total.strength_reduced += try @import("loop_egraph.zig").run(slab.allocator(), func, callees);
     if (trace) |t| try t.record(func, "loop_egraph");
     slab.reset();
     _ = @import("autovec.zig").run(func);
     if (trace) |t| try t.record(func, "autovec");
     if (func.insts.len > 32768) {
-        total = try optimizePass(.dev, allocator, func, slab.allocator(), module, false, trace);
+        total = try optimizePass(.dev, allocator, func, slab.allocator(), callees, false, trace);
         slab.reset();
     }
 
     // Reuse the worker slab between phases. Only repeat GVN and DCE when
     // rewrites exposed new copies, arithmetic or dead stores.
-    mergeStats(&total, try optimizePass(.release, allocator, func, slab.allocator(), module, layout, trace));
+    mergeStats(&total, try optimizePass(.release, allocator, func, slab.allocator(), callees, layout, trace));
     slab.reset();
     @import("fast_math.zig").selectDiamonds(func);
     if (trace) |t| try t.record(func, "fast_math");
@@ -76,16 +76,40 @@ fn optimizeFuncWithSlab(comptime level: OptLevel, allocator: Allocator, func: *F
     if (trace) |t| try t.record(func, "swar");
     slab.reset();
     if (cfg_changed or promoted) {
-        mergeStats(&total, try optimizePass(.release, allocator, func, slab.allocator(), module, layout, trace));
+        mergeStats(&total, try optimizePass(.release, allocator, func, slab.allocator(), callees, layout, trace));
         slab.reset();
         // Forwarded loads and pruned phis can make a second branch constant.
         // Remove its dead edge before computing natural loops.
         _ = try cfg.simplifyTracked(allocator, func, slab.allocator(), trace);
         slab.reset();
     }
-    var changed = false;
+    const range = @import("range.zig");
+    var range_rounds: usize = 0;
+    while (range_rounds < 2) : (range_rounds += 1) {
+        const narrowed = try range.run(allocator, func, slab.allocator());
+        if (trace) |t| try t.record(func, "range");
+        slab.reset();
+        if (!narrowed) break;
+        mergeStats(&total, try optimizePass(.release, allocator, func, slab.allocator(), callees, layout, trace));
+        slab.reset();
+        if (try cfg.simplifyTracked(allocator, func, slab.allocator(), trace)) {
+            slab.reset();
+            mergeStats(&total, try optimizePass(.release, allocator, func, slab.allocator(), callees, layout, trace));
+            slab.reset();
+        }
+    }
+    var changed = try @import("private_layout.zig").run(allocator, func, slab.allocator());
+    if (trace) |t| try t.record(func, "private_layout");
+    slab.reset();
     if (func.blocks.items.len >= 4) {
-        changed = try @import("autovec.zig").unroll(allocator, func, slab.allocator());
+        if (try @import("periodic.zig").runWithFacts(allocator, func, slab.allocator(), callees)) {
+            if (trace) |t| try t.record(func, "periodic");
+            slab.reset();
+            mergeStats(&total, try optimizePass(.release, allocator, func, slab.allocator(), callees, layout, trace));
+            slab.reset();
+            changed = true;
+        }
+        changed = try @import("autovec.zig").unroll(allocator, func, slab.allocator()) or changed;
         if (trace) |t| try t.record(func, "autovec");
         slab.reset();
         const simplified = try @import("scev.zig").run(allocator, func, slab.allocator());
@@ -97,11 +121,11 @@ fn optimizeFuncWithSlab(comptime level: OptLevel, allocator: Allocator, func: *F
     if (trace) |t| try t.record(func, "fast_math");
     total.strength_reduced += reduced;
     slab.reset();
-    const moved = try licm.runLicmWithScratch(allocator, func, slab.allocator());
+    const moved = try licm.runLicmWithFacts(allocator, func, slab.allocator(), callees);
     if (trace) |t| try t.record(func, "licm");
     if (moved or changed or reduced != 0) {
         slab.reset();
-        mergeStats(&total, try optimizePass(.release, allocator, func, slab.allocator(), module, layout, trace));
+        mergeStats(&total, try optimizePass(.release, allocator, func, slab.allocator(), callees, layout, trace));
     }
     return total;
 }
@@ -238,8 +262,8 @@ pub fn prefetch(f: *const Function) void {
     if (f.insts.len != 0) @prefetch(f.insts.items(.op).ptr, .{ .locality = 3, .rw = .read });
 }
 
-pub fn finish(allocator: Allocator, module: *Module, i: usize, core: *chase.CoreScratch) !void {
-    _ = try optimizeFuncWithSlab(.release, allocator, &module.functions.items[i], core, module, true, null);
+pub fn finish(allocator: Allocator, func: *Function, core: *chase.CoreScratch, trace: ?*Trace) !void {
+    _ = try optimizeFuncWithSlab(.release, allocator, func, core, &.{}, true, trace);
     core.reset();
 }
 
@@ -248,10 +272,10 @@ pub fn finish(allocator: Allocator, module: *Module, i: usize, core: *chase.Core
 fn compactCopy(output: Allocator, f: *Function, scratch: Allocator, trace: ?*Trace) !void {
     const clone = @import("../verify_packet.zig").cloneFunction;
     var copy = try clone(scratch, f);
-    _ = try optimizePass(.release, scratch, &copy, scratch, null, false, trace);
+    _ = try optimizePass(.release, scratch, &copy, scratch, &.{}, false, trace);
     const changed = try cfg.simplifyTracked(scratch, &copy, scratch, trace);
     if (copy.blocks.items.len > 1) try cfg.joinTracked(scratch, &copy, trace);
-    if (changed) _ = try optimizePass(.dev, scratch, &copy, scratch, null, false, trace);
+    if (changed) _ = try optimizePass(.dev, scratch, &copy, scratch, &.{}, false, trace);
     f.* = try clone(output, &copy);
 }
 
@@ -271,7 +295,10 @@ pub fn runBatch(
     const Failure = if (level != null) anyerror else ValidateError;
 
     const Batch = struct {
-        mod: @TypeOf(module),
+        functions: if (level != null) []Function else []const Function,
+        validation: if (level == null) *const Module else void,
+        callees: ssa.CalleeFacts,
+        traces: ?[]Trace,
         cache: ?*reuse.Cache,
         output: OutputAllocator,
         stats: []OptStats,
@@ -281,7 +308,8 @@ pub fn runBatch(
         borrowed: bool,
         fn one(self: *@This(), i: usize, id: usize, core: *chase.CoreScratch) void {
             if (self.errors[id] != null) return;
-            const f = &self.mod.functions.items[i];
+            const f = &self.functions[i];
+            const trace = Trace.at(self.traces, i);
             if (level) |mode| {
                 if (self.cache) |c| {
                     if (c.take(self.output.allocator(), i, f) catch |err| {
@@ -296,18 +324,18 @@ pub fn runBatch(
                     };
                 }
                 if (mode == .compact) {
-                    compactCopy(self.output.allocator(), f, core.allocator(), Trace.get(self.mod, i)) catch |err| {
+                    compactCopy(self.output.allocator(), f, core.allocator(), trace) catch |err| {
                         self.errors[id] = err;
                     };
                     return;
                 }
                 var meter = Meter{ .core = core, .stats = &self.stats[id] };
-                const stats = optimizeFuncWithSlab(if (mode == .dev) .dev else .release, self.output.allocator(), f, &meter, self.mod, self.layout_enabled, Trace.get(self.mod, i)) catch |err| {
+                const stats = optimizeFuncWithSlab(if (mode == .dev) .dev else .release, self.output.allocator(), f, &meter, self.callees, self.layout_enabled, trace) catch |err| {
                     self.errors[id] = err;
                     return;
                 };
                 mergeStats(&self.stats[id], stats);
-            } else validateFuncWithScratch(core.allocator(), f, self.mod) catch |err| {
+            } else validateFuncWithScratch(core.allocator(), f, self.validation) catch |err| {
                 self.errors[id] = err;
             };
         }
@@ -339,13 +367,23 @@ pub fn runBatch(
     var arena = std.heap.ArenaAllocator.init(std.heap.smp_allocator);
     defer arena.deinit();
     // Workers may replace whole functions. Freeze callee facts before cache lookup.
-    const infer_effects = level == .dev or level == .release;
-    if (infer_effects) module.callee_attrs = try @import("effects.zig").infer(arena.allocator(), module);
-    defer if (infer_effects) {
-        module.callee_attrs = &.{};
+    const callees: ssa.CalleeFacts = if (level == .dev or level == .release)
+        try @import("effects.zig").infer(arena.allocator(), module)
+    else
+        &.{};
+    var pack: ?reuse.Cache = if (level != null and round_key != null) try .open(arena.allocator(), round_key.?, module, callees, policy.layout) else null;
+    var batch = Batch{
+        .cache = if (pack) |*c| c else null,
+        .functions = module.functions.items,
+        .validation = if (level == null) module else {},
+        .callees = callees,
+        .traces = module.traces,
+        .output = .{ .child = allocator },
+        .stats = stats,
+        .errors = errors,
+        .layout_enabled = policy.layout,
+        .borrowed = policy.borrowed,
     };
-    var pack: ?reuse.Cache = if (level != null and round_key != null) try .open(arena.allocator(), round_key.?, module, policy.layout) else null;
-    var batch = Batch{ .cache = if (pack) |*c| c else null, .mod = module, .output = .{ .child = allocator }, .stats = stats, .errors = errors, .layout_enabled = policy.layout, .borrowed = policy.borrowed };
     if (lanes == 1) {
         var core: chase.CoreScratch = undefined;
         core.init(std.heap.smp_allocator);
@@ -422,5 +460,7 @@ pub fn rounds(allocator: Allocator, module: *Module, opts: OptimizeOptions, pend
         if (inlined == 0 and module.functions.items.len == before) break;
         @memset(changes[before..module.functions.items.len], true);
     }
+    // Charge stack space to the final caller, after all inlining.
+    for (module.functions.items) |*f| sroa.promoteLocal(f, module.functions.items);
     return total;
 }
