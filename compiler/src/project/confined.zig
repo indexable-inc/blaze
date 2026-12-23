@@ -44,6 +44,8 @@ pub const May = struct {
     write: []const S = &.{},
     /// Addresses of the internet and of this machine, never a socket that is a file.
     net: bool = false,
+    /// To play sound, not to record any.
+    audio: bool = false,
     /// The variables of this process that the program also has. Null: all of them, or none when isolated. Unless it has
     /// all, it cannot read them from this process either.
     env: ?[]const S = null,
@@ -247,6 +249,8 @@ fn cleanup(io: Io, temp: S) void {
 fn prepare(a: A, io: Io, may: May, file: S) !Prepared {
     // Nobody has tried on Windows what an isolated program can still reach there.
     if (builtin.os.tag == .windows and may.isolated) return error.GapConfinedRunner;
+    // Nor how a container there gets to play without the right to record.
+    if (builtin.os.tag == .windows and may.audio) return error.GapAudioGrant;
     const cwd = Io.Dir.cwd();
     const real = try cwd.realPathFileAlloc(io, file, a);
     var env = try environment(a);
@@ -270,7 +274,7 @@ fn prepare(a: A, io: Io, may: May, file: S) !Prepared {
     if (may.told) |f| try writes.append(a, try cwd.realPathFileAlloc(io, f, a));
     if (may.package) |p| try (if (may.keep) &reads else &writes).append(a, try cwd.realPathFileAlloc(io, p, a));
     const starts = if (may.test_of) |given| try programPaths(a, io, &env, given) else null;
-    const whole: May = .{ .sample_report = may.sample_report, .package = null, .isolated = may.isolated, .input = may.input, .input_file = may.input_file, .output = may.output, .errors = may.errors, .read = reads.items, .write = writes.items, .net = may.net, .env = variables, .test_of = starts, .quiet = may.quiet };
+    const whole: May = .{ .sample_report = may.sample_report, .package = null, .isolated = may.isolated, .input = may.input, .input_file = may.input_file, .output = may.output, .errors = may.errors, .read = reads.items, .write = writes.items, .net = may.net, .audio = may.audio, .env = variables, .test_of = starts, .quiet = may.quiet };
     const home: ?S = if (starts != null and may.package != null) try cwd.realPathFileAlloc(io, may.package.?, a) else isolated_home;
     return .{ .whole = whole, .temp = temp, .home = home, .real = real, .env = env };
 }
@@ -353,6 +357,9 @@ const no_environments = "\n(deny process-info-pidinfo)\n(allow process-info-pidi
 /// After every rule that allows writing. The system then leaves both bits out of a mode, and says nothing: a program that
 /// others run with this person's rights is no change of a file.
 const no_foreign_rights = "\n(deny file-write-setugid)";
+/// The service with the devices, which also gives the program the memory for its samples, and the one that knows which
+/// audio units there are. A program that records gets silence, because no rule names `device-microphone`.
+const sound = "\n(allow mach-lookup (global-name \"com.apple.audio.audiohald\") (global-name \"com.apple.audio.AudioComponentRegistrar\"))";
 const profile = isolated_profile ++ "\n(allow file-read* (subpath \"/dev\"))\n(allow file-write* (literal \"/dev/tty\"))";
 
 pub const Limit = enum { slow, loud };
@@ -601,6 +608,7 @@ fn spawnApple(a: A, io: Io, may: May, home: ?S, real: S, args: []const S, env: *
     try policy.writer.writeAll("\n(deny file-write* (literal (param \"PROGRAM\")))");
     try policy.writer.writeAll(no_environments);
     if (may.net) try policy.writer.writeAll(internet);
+    if (may.audio) try policy.writer.writeAll(sound);
     if (host) {
         try policy.writer.writeAll("\n(allow process-fork)\n(allow signal process-info-pidinfo (target same-sandbox))" ++
             "\n(allow file-map-executable (literal (param \"PROGRAM\")) (subpath \"/usr/lib\") (subpath \"/System/Library\"))" ++
@@ -673,7 +681,7 @@ const calls =
 const Starts = enum { none, silent, scoped, host };
 
 /// `pid` is the process that installs it.
-fn filter(a: A, pid: u32, net: bool, starts: Starts) ![]const Filter {
+fn filter(a: A, pid: u32, may: rules.Reach, starts: Starts) ![]const Filter {
     var out: std.ArrayList(Filter) = .empty;
     try out.appendSlice(a, &rules.head);
     if (starts == .host) {
@@ -682,7 +690,7 @@ fn filter(a: A, pid: u32, net: bool, starts: Starts) ![]const Filter {
         try rules.each(a, &out, "fork setrlimit", .allow);
     }
     try rules.each(a, &out, calls, .allow);
-    if (net) {
+    if (may.net) {
         // One that is a file, or netlink, would reach other processes and the system.
         try out.appendSlice(a, &.{ Filter.call(.socket, 5), .argument(0), .{ .code = Filter.equal, .yes = 1, .value = linux.AF.INET }, .{ .code = Filter.equal, .no = 1, .value = linux.AF.INET6 }, .allow, .deny });
         try rules.each(a, &out, "connect accept accept4 bind listen getsockname getpeername getsockopt setsockopt sendto recvfrom sendmsg recvmsg sendmmsg recvmmsg shutdown socketpair", .allow);
@@ -699,7 +707,7 @@ fn filter(a: A, pid: u32, net: bool, starts: Starts) ![]const Filter {
         try rules.each(a, &out, "fork vfork setpgid setsid", .allow);
         try out.appendSlice(a, &.{ Filter.call(.clone, 4), .argument(0), .{ .code = Filter.any, .yes = 1, .value = rules.namespaces }, .allow, .deny });
     }
-    try rules.descriptors(a, &out, net);
+    try rules.descriptors(a, &out, may);
     // The limits of 0 are its own, but a signal to 0 reaches the compiler too.
     try out.appendSlice(a, &.{ Filter.call(.prlimit64, 5), .argument(0), .{ .code = Filter.equal, .yes = 1, .value = 0 }, .{ .code = Filter.equal, .no = 1, .value = pid }, .allow, .deny });
     if (starts == .scoped or starts == .host) try rules.each(a, &out, "kill tgkill", .allow) else inline for (.{ .kill, .tgkill }) |number| {
@@ -768,6 +776,7 @@ fn spawnLinux(a: A, io: Io, may: May, home: ?S, real: S, args: []const S, env: *
     });
     if (!may.isolated) try grants.append(a, .{ .path = "/dev/tty", .rights = device });
     if (may.net) for ([_][*:0]const u8{ "/etc/hosts", "/etc/resolv.conf", "/etc/nsswitch.conf", "/etc/gai.conf", "/etc/services", "/etc/ssl", "/etc/pki", "/etc/ca-certificates" }) |p| try grants.append(a, .{ .path = p, .rights = .read });
+    if (may.audio) try speakers(a, io, "/dev/snd", &grants);
     inline for (.{ .{ may.read, Rights.read }, .{ may.write, own } }) |kind| for (kind[0]) |p| {
         try grants.append(a, .{ .path = try a.dupeSentinel(u8, p, 0), .rights = kind[1], .required = true });
     };
@@ -779,7 +788,7 @@ fn spawnLinux(a: A, io: Io, may: May, home: ?S, real: S, args: []const S, env: *
     const at: ?[*:0]const u8 = if (home) |p| try a.dupeSentinel(u8, p, 0) else null;
     // The child knows its number, and then writes it over this one.
     const unknown = std.math.maxInt(u32);
-    const whole = try filter(a, unknown, may.net, starts);
+    const whole = try filter(a, unknown, .{ .net = may.net, .audio = may.audio }, starts);
     const asks = try rules.asking(a, whole);
     const program = try rules.refusing(a, whole);
     // The child allocates nothing.
@@ -831,6 +840,94 @@ fn spawnLinux(a: A, io: Io, may: May, home: ?S, real: S, args: []const S, env: *
         return err;
     };
     return .{ .pid = pid, .beside = beside };
+}
+
+/// What ALSA opens to play: its settings, the names of the devices, and of each sound card the device that describes it
+/// and those that play. Those that record end in `c`. No socket of PipeWire or PulseAudio: over it a program can have
+/// the server load a library or write a file with all the person's rights (`design/outside.md`).
+fn speakers(a: A, io: Io, folder: [:0]const u8, out: *std.ArrayList(Grant)) !void {
+    for ([_][*:0]const u8{ "/etc/alsa", "/etc/asound.conf" }) |p| try out.append(a, .{ .path = p, .rights = .read });
+    const dir = Io.Dir.cwd().openDir(io, folder, .{ .iterate = true }) catch |err| switch (err) {
+        // No sound card. ALSA says so itself.
+        error.FileNotFound => return,
+        else => return err,
+    };
+    defer dir.close(io);
+    try out.append(a, .{ .path = folder, .rights = .{ .read_dir = true } });
+    var it = dir.iterate();
+    while (try it.next(io)) |entry| if (plays(entry.name)) {
+        try out.append(a, .{ .path = try std.fs.path.joinZ(a, &.{ folder, entry.name }), .rights = .{ .read_file = true, .write_file = true } });
+    };
+}
+fn plays(name: S) bool {
+    if (std.mem.cutPrefix(u8, name, "controlC")) |card| return digits(card);
+    const card, const device = std.mem.cut(u8, std.mem.cutPrefix(u8, name, "pcmC") orelse return false, "D") orelse return false;
+    return digits(card) and digits(std.mem.cutSuffix(u8, device, "p") orelse return false);
+}
+fn digits(text: S) bool {
+    for (text) |c| if (!std.ascii.isDigit(c)) return false;
+    return text.len != 0;
+}
+
+test "rust.check the grant of audio opens the devices that play and no other" {
+    if (builtin.os.tag != .linux) return error.SkipZigTest;
+    const t = std.testing;
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const given = [_]S{ "controlC0", "controlC12", "pcmC0D0p", "pcmC12D31p" };
+    const kept = [_]S{ "pcmC0D0c", "hwC0D0", "midiC0D0", "umpC0D0", "seq", "timer", "by-path", "controlC", "pcmC0Dp", "pcmC0D0p0", "controlC0x", "comprC0D0" };
+    for (given ++ kept) |name| try tmp.dir.writeFile(t.io, .{ .sub_path = name, .data = "" });
+    const folder = try tmp.dir.realPathFileAlloc(t.io, ".", a);
+    var grants: std.ArrayList(Grant) = .empty;
+    try speakers(a, t.io, folder, &grants);
+    var found: usize = 0;
+    for (grants.items) |g| {
+        const path = std.mem.span(g.path);
+        if (std.mem.eql(u8, path, folder)) try t.expectEqual(Rights{ .read_dir = true }, g.rights);
+        const name = std.mem.cutPrefix(u8, path, folder) orelse continue;
+        if (name.len == 0) continue;
+        for (given) |want| {
+            if (std.mem.eql(u8, name[1..], want)) break;
+        } else return error.OpensMore;
+        found += 1;
+    }
+    try t.expectEqual(given.len, found);
+    try t.expectEqual(given.len + 3, grants.items.len);
+    // A machine without a sound card gets the two places of the settings.
+    grants.clearRetainingCapacity();
+    try speakers(a, t.io, try std.fs.path.joinZ(a, &.{ folder, "none" }), &grants);
+    try t.expectEqual(2, grants.items.len);
+}
+
+test "rust.check the grant of audio reaches the two services that play, and never the microphone" {
+    if (builtin.os.tag != .macos) return error.SkipZigTest;
+    const t = std.testing;
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    for ([_]bool{ false, true }) |isolated| for ([_]bool{ false, true }) |audio| {
+        const p = try prepare(a, t.io, .{ .package = null, .isolated = isolated, .audio = audio, .quiet = true }, "/bin/sleep");
+        defer cleanup(t.io, p.temp);
+        var child = try spawnApple(a, t.io, p.whole, p.home, p.real, &.{"60"}, &p.env, -1, false);
+        defer child.kill(t.io);
+        const pid = child.id.?;
+        const no_report = sandbox.SANDBOX_CHECK_NO_REPORT;
+        const service = 2 | no_report;
+        // The process has its rules from the moment at which a service that nobody has is refused.
+        for (0..10_000) |_| {
+            if (sandbox.sandbox_check(pid, "mach-lookup", service, "blaze.live.none".ptr) > 0) break;
+            try t.io.sleep(.fromMilliseconds(1), .awake);
+        } else return error.NotConfined;
+        for ([_][:0]const u8{ "com.apple.audio.audiohald", "com.apple.audio.AudioComponentRegistrar" }) |name|
+            try t.expectEqual(audio, sandbox.sandbox_check(pid, "mach-lookup", service, name.ptr) == 0);
+        for ([_][:0]const u8{ "com.apple.audio.coreaudiod", "com.apple.audio.SystemSoundServer-OSX", "com.apple.tccd", "com.apple.pasteboard.1", "com.apple.windowserver.active", "com.apple.coreservices.launchservicesd" }) |name|
+            try t.expect(sandbox.sandbox_check(pid, "mach-lookup", service, name.ptr) > 0);
+        for ([_][:0]const u8{ "device-microphone", "device-camera", "iokit-open" }) |right|
+            try t.expect(sandbox.sandbox_check(pid, right.ptr, no_report) > 0);
+    };
 }
 
 fn waitLinux(pid: linux.pid_t) !u8 {
@@ -887,7 +984,7 @@ test "rust.check the filter of a confined program answers each call" {
     if (builtin.os.tag != .linux) return error.SkipZigTest;
     var arena = std.heap.ArenaAllocator.init(t.allocator);
     defer arena.deinit();
-    const program = try filter(arena.allocator(), 77, false, .none);
+    const program = try filter(arena.allocator(), 77, .{}, .none);
     const allow = linux.SECCOMP.RET.ALLOW;
     const refused = Filter.deny.value;
     const ask = Filter.ask.value;
@@ -959,7 +1056,33 @@ test "rust.check the filter of a confined program answers each call" {
         // Where two filters ask, the kernel takes the one without a listener.
         try t.expectEqual(if (row[2] == ask) allow else row[2], try rules.judge(rest, data));
     }
-    const host = try filter(arena.allocator(), 77, false, .host);
+    // Sound adds the requests that play. Setting a volume, recording and a socket stay refused.
+    const audio = try filter(arena.allocator(), 77, .{ .audio = true }, .none);
+    for ([_]struct { linux.SYS, u64, u32, u32 }{
+        .{ .ioctl, 0xC2604111, unknown, allow }, // PCM_IOCTL_HW_PARAMS
+        .{ .ioctl, 0x40184150, unknown, allow }, // PCM_IOCTL_WRITEI_FRAMES
+        .{ .ioctl, 0x81785501, unknown, allow }, // CTL_IOCTL_CARD_INFO
+        .{ .ioctl, 0x80184151, unknown, unknown }, // PCM_IOCTL_READI_FRAMES
+        .{ .ioctl, 0x80184153, unknown, unknown }, // PCM_IOCTL_READN_FRAMES
+        .{ .ioctl, 0xC4C85513, unknown, unknown }, // CTL_IOCTL_ELEM_WRITE
+        .{ .ioctl, 0xC008551B, unknown, unknown }, // CTL_IOCTL_TLV_WRITE
+        .{ .ioctl, 0x40405514, unknown, unknown }, // CTL_IOCTL_ELEM_LOCK
+        .{ .ioctl, 0x5412, unknown, unknown }, // TIOCSTI
+        .{ .ioctl, 0x5401, allow, allow }, // TCGETS
+        .{ .ioctl, 0x8933, unknown, unknown }, // SIOCGIFINDEX
+        .{ .socket, linux.AF.UNIX, refused, refused },
+        .{ .socket, linux.AF.INET, refused, refused },
+        .{ .connect, 0, refused, refused },
+        .{ .shmget, 0, refused, refused },
+    }) |row| for ([_][]const Filter{ program, audio }, [_]u32{ row[2], row[3] }) |rows, want| {
+        var data: [16]u32 = @splat(0);
+        data[0] = @intCast(@backingInt(row[0]));
+        data[1] = rules.architecture;
+        const at: usize = if (row[0] == .ioctl) 6 else 4;
+        data[at] = @truncate(row[1]);
+        try t.expectEqual(want, try rules.judge(rows, data));
+    };
+    const host = try filter(arena.allocator(), 77, .{}, .host);
     var query: [16]u32 = @splat(0);
     query[1] = rules.architecture;
     query[0] = @intCast(@backingInt(linux.SYS.prctl));
@@ -973,7 +1096,7 @@ test "rust.check the filter of a confined program answers each call" {
     query[4] = linux.CLONE.VM | linux.CLONE.THREAD;
     try t.expectEqual(refused, try rules.judge(host, query));
     for ([_]Starts{ .silent, .scoped }) |starts| {
-        const tests = try filter(arena.allocator(), 77, false, starts);
+        const tests = try filter(arena.allocator(), 77, .{}, starts);
         for ([_]struct { linux.SYS, u64, u32 }{
             .{ .clone, linux.CLONE.VM | linux.CLONE.VFORK, allow },
             .{ .clone, linux.CLONE.NEWUSER, refused },

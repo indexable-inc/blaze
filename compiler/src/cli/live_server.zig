@@ -47,6 +47,7 @@ const Answer = struct {
 
 const Grants = struct {
     net: bool,
+    audio: bool,
     read: []const S,
     write: []const S,
     env: []const S,
@@ -100,6 +101,7 @@ const Request = struct {
                 .build = .{},
                 .restricted = true,
                 .net = req.grants.net,
+                .audio = req.grants.audio,
                 .read = req.grants.read,
                 .write = req.grants.write,
                 .env = req.grants.env,
@@ -190,7 +192,7 @@ pub fn submit(a: A, io: Io, dir: Io.Dir, cell: engine.Cell) !engine.Result {
     if (!supported) return error.LiveUnavailable;
     const exe = try std.process.executablePathAlloc(io, a);
     const opts = cell.options;
-    const grants: Grants = .{ .net = opts.net, .read = opts.read, .write = opts.write, .env = opts.env };
+    const grants: Grants = .{ .net = opts.net, .audio = opts.audio, .read = opts.read, .write = opts.write, .env = opts.env };
     const req: Request = .{
         .scope = try grants.identity(a, io, exe),
         .grants = grants,

@@ -1102,11 +1102,13 @@ const Permissions = struct {
     env: std.ArrayList(S) = .empty,
     net: bool = false,
     stdin: bool = false,
+    audio: bool = false,
 
     fn add(self: *Permissions, a: A, grant: grants.Grant) !void {
         switch (grant) {
             .net => self.net = true,
             .stdin => self.stdin = true,
+            .audio => self.audio = true,
             .read => |path_name| try self.read.append(a, path_name),
             .write => |path_name| try self.write.append(a, path_name),
             .env => |name| try self.env.append(a, name),
@@ -1119,6 +1121,7 @@ const Permissions = struct {
         o.env = self.env.items;
         o.net = self.net;
         o.stdin = self.stdin;
+        o.audio = self.audio;
     }
 };
 
@@ -1135,6 +1138,7 @@ pub const RunOptions = struct {
     build: BuildOptions,
     member: ?S = null,
     net: bool = false,
+    audio: bool = false,
     read: []const S = &.{},
     write: []const S = &.{},
     /// Variables of the environment, for a program that does not get all of them.
@@ -1176,7 +1180,7 @@ pub const RunOptions = struct {
             }
         }
         permissions.apply(&o);
-        if (o.saved and (o.net or o.stdin or o.read.len != 0 or o.write.len != 0 or o.env.len != 0 or o.member != null)) return null;
+        if (o.saved and (o.net or o.stdin or o.audio or o.read.len != 0 or o.write.len != 0 or o.env.len != 0 or o.member != null)) return null;
         o.build = BuildOptions.parseArgs(rest.items, o.member == null) orelse return null;
         if (o.build.explain != null or o.build.profile != null) return null;
         o.build.limits = limits.items;
@@ -1316,6 +1320,8 @@ pub fn runFile(a: A, io: Io, given: RunOptions, package_dir: ?S, isolated: bool,
         .read = try std.mem.concat(a, S, &.{ started, given.read }),
         .write = given.write,
         .net = given.net or !others,
+        // Never without a word, also for the own package: what it plays reaches everybody in the room.
+        .audio = given.audio,
         .env = if (others) given.env else null,
     }, file, args);
     if (status == 0 and captured.len != 0) {
@@ -2397,7 +2403,9 @@ test "rust.check the words of run: grants beside those of a build" {
     const a = arena.allocator();
     const o = (try RunOptions.parse(a, &.{ "--grant", "net", "gh:a/b", "--grant", "fs=ro:x", "--bin", "c", "--grant", "fs=rw:y", "--grant", "env=TOKEN" })).?;
     try t.expectEqualStrings("TOKEN", o.env[0]);
-    try t.expect(o.net and o.read.len == 1 and o.write.len == 1);
+    try t.expect(o.net and !o.audio and o.read.len == 1 and o.write.len == 1);
+    try t.expect((try RunOptions.parse(a, &.{ "--grant", "audio" })).?.audio);
+    try t.expectEqual(null, try RunOptions.parse(a, &.{ "--use-grants", "--grant", "audio" }));
     try t.expectEqualStrings("gh:a/b", o.build.dir);
     try t.expectEqualStrings("x", o.read[0]);
     try t.expectEqualStrings("y", o.write[0]);

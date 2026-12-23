@@ -21,7 +21,7 @@ const transport = @import("live_server.zig");
 const supported = @import("live_runtime.zig").supported;
 const windows = builtin.os.tag == .windows;
 
-pub const usage = "blaze mcp [--session NAME] [--behavior NAME=VALUE] [--grant net | fs=ro:PATH | fs=rw:PATH | env=NAME] [--limit SECONDS]  (serves the REPL to an agent over stdin and stdout)";
+pub const usage = "blaze mcp [--session NAME] [--behavior NAME=VALUE] [--grant net | audio | fs=ro:PATH | fs=rw:PATH | env=NAME] [--limit SECONDS]  (serves the REPL to an agent over stdin and stdout)";
 
 /// Of what one cell prints. The file that holds it must not fill the disk.
 const most_output = 64 << 20;

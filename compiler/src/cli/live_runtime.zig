@@ -76,6 +76,7 @@ pub const Active = struct {
             .read = read,
             .write = options.write,
             .net = options.net,
+            .audio = options.audio,
             .env = options.env,
         }, exe) catch |err| {
             if (err == error.ProtectedGrant or err == error.OutOfMemory) return err;
