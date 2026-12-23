@@ -42,6 +42,28 @@ test "rust.code facts a match over every variant tests one variant less" {
     try t.expectEqual(2, count(open, .branch));
 }
 
+test "rust.code facts one part of a constant table is read where the table lies" {
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const table = "#[lang=\"panic_bounds_check\"] fn bounds(_:usize,_:usize)->!{loop{}} const T:[u64;32]=[7;32]; #[unsafe(no_mangle)] pub extern \"C\" fn main(n:i32,_:*const u8)->i32{probe(n as usize) as i32} ";
+    for ([_]struct { []const u8, bool }{
+        .{ "fn probe(i:usize)->u64{T[i]}", false },
+        .{ "fn probe(i:usize)->u64{let x=T[i]; x+T[3]}", false },
+        .{ "fn probe(i:usize)->u64{match T[i] {7=>1,_=>2}}", false },
+        .{ "fn probe(i:usize)->u64{[7;32][i]}", false },
+        // Each of these writes to a table of its own.
+        .{ "fn probe(i:usize)->u64{T[i]=9; 1}", true },
+        .{ "fn probe(i:usize)->u64{let r=&mut T[i]; *r+=1; *r}", true },
+        .{ "fn probe(i:usize)->u64{let mut t=T; t[i]=9; t[1]}", true },
+    }) |case| {
+        const f = try probe(a, try std.mem.concat(a, u8, &.{ table, case[0] }));
+        var copied = false;
+        for (f.insts.items(.op), f.insts.items(.lhs)) |op, size| copied = copied or op == .stack_alloc and size >= 256;
+        try t.expectEqual(case[1], copied);
+    }
+}
+
 test "rust.code facts a unique borrow is alone unless its target must not move, and a slice has its length beside it" {
     var arena = std.heap.ArenaAllocator.init(t.allocator);
     defer arena.deinit();
