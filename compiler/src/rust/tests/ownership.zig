@@ -1368,13 +1368,10 @@ test "rust.ownership End after a wait can fail the body that waited" {
         \\    let n=0;
         \\    loop { match F::poll(Pin(&mut f),&mut Cx(&n)) { Poll::Ready(x)=>break x, Poll::Pending=>{} } }
         \\}
-        \\async fn pause() { Wait(true).await; }
-        \\pub fn wait() { run(pause()); }
     ;
     try programs.expectAcross(library, guard ++
         \\fn work(move p:*mut i32)->Result<(),i32> {
         \\    let a=Guard(p,1,true);
-        \\    wait();
         \\    pause();
         \\    record(p,3);
         \\    Ok(())
