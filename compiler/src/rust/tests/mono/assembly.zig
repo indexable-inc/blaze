@@ -184,6 +184,14 @@ test "rust.code a function, a pointer and a call follow the convention that they
     try std.testing.expectEqual(0, failed);
 }
 
+test "rust.code a function that saves fewer registers or lies far away is called as Rust's own" {
+    // The pointers have types of their own, and a call through one runs the function that a direct call runs.
+    const source = prelude ++ "#[lang=\"drop\"] trait Dispose {} " ++
+        "extern \"rust-preserve-none\" fn h(a:u64,b:u64,c:u64,d:u64,e:u64,f:u64,g:u64)->u64{a+b*2+c*3+d*4+e*5+f*6+g*7} extern \"rust-cold\" fn k(a:i32)->i32{a-1} " ++
+        "fn f()->i32{let p:extern \"rust-preserve-none\" fn(u64,u64,u64,u64,u64,u64,u64)->u64=h; let q:extern \"rust-cold\" fn(i32)->i32=k; (p(1,1,1,1,1,1,1)-h(0,0,0,0,0,0,1)) as i32+q(k(18))}";
+    try programs.expectSource(source, 37);
+}
+
 test "rust.code slices, wrapped words, enums and empty values go to C functions" {
     const wrapped = "#[lang=\"drop\"] trait Dispose {} #[repr(transparent)] struct T(u64); unsafe extern \"C\"{fn snprintf(b:*mut u8,n:usize,f:*const u8,...)->i32;}" ++
         "extern \"C\" fn last(a:i32,s:&[u8],b:i32)->i32{match s{[_,_,x]=>a+(*x as i32)*b,_=>0}} fn f()->i32{let mut b=[0u8;32]; let n=unsafe{snprintf(&raw mut b as *mut u8,32,b\"%d.%lld.%c\\0\" as *const [u8;11] as *const u8,7i32,T(1234567890123),'%' as u32 as i32)}; n+last(3,&[1,2,3],5)+match b{[55,46,49,_,_,_,_,_,_,_,_,_,_,_,51,46,37,..]=>2,_=>0}}";
