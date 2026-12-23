@@ -194,6 +194,12 @@ fn run(comptime level: OptLevel, allocator: Allocator, func: *Function, scratch:
                     if (try scalar.vector(i)) continue;
                     if (release) _ = try scalar.intern(i, .{ .op = @backingInt(op), .ty = @backingInt(ty), .lhs = lhss[i], .rhs = rhss[i], .aux = auxs[i] });
                 },
+                .encoded => {
+                    var inputs = func.operands(i);
+                    while (inputs.next()) |input| input.set(func, i, canonical[input.value]);
+                    // The one that stands dominates this one, so the processor has the instruction.
+                    if (release) _ = try scalar.interned(i);
+                },
                 .copy => scalar.copy(i),
                 .phi => scalar.phi(i),
                 .add,
@@ -260,10 +266,7 @@ fn run(comptime level: OptLevel, allocator: Allocator, func: *Function, scratch:
                     var inputs = func.operands(i);
                     while (inputs.next()) |input| input.set(func, i, canonical[input.value]);
                     if (release and op == .call and ty != .void and ssa.Attributes.callOrder(callees, func, i) != .barrier) {
-                        // The hash only selects a candidate. Compare every argument in intern.
-                        var hash: u32 = 0;
-                        for (func.callArgsOf(i)) |arg| hash = (hash *% 16777619) ^ arg;
-                        _ = try scalar.intern(i, .{ .op = @backingInt(op), .ty = @backingInt(ty), .lhs = hash, .rhs = rhss[i], .aux = auxs[i] });
+                        _ = try scalar.interned(i);
                     }
                 },
                 .param, .argument_area, .stack_alloc, .block, .trap, .jump, .unwind, .caught, .atomic_fence, .nop => {},

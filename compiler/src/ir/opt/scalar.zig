@@ -51,13 +51,22 @@ pub fn Scalar(comptime release: bool, comptime tracing: bool) type {
             const mask = slots.len - 1;
             const existing = gvnLookup(slots, mask, key);
             if (existing != NONE) {
-                if (key.op == @backingInt(Op.call) and !std.mem.eql(ValueId, self.func.callArgsOf(existing), self.func.callArgsOf(i))) return true;
+                if ((key.op == @backingInt(Op.call) or key.op == @backingInt(Op.encoded)) and !std.mem.eql(ValueId, self.func.callArgsOf(existing), self.func.callArgsOf(i))) return true;
                 self.canonical[i] = existing;
                 self.stats.cse_hits += 1;
                 return false;
             }
             try gvnInsert(slots, mask, self.gvn.undo, self.scratch, key, i);
             return true;
+        }
+
+        /// `intern` for an instruction with a list of arguments.
+        pub fn interned(self: *const Self, i: ValueId) !bool {
+            const x = self.func.insts.get(i);
+            // The hash only selects a candidate. Compare every argument in intern.
+            var hash: u32 = 0;
+            for (self.func.callArgsOf(i)) |arg| hash = (hash *% 16777619) ^ arg;
+            return self.intern(i, .{ .op = @backingInt(x.op), .ty = @backingInt(x.ty), .lhs = hash, .rhs = x.rhs, .aux = x.aux });
         }
 
         pub fn identity(a: Allocator, n: usize) ![]ValueId {

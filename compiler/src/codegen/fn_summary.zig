@@ -135,6 +135,7 @@ pub fn summarize(m: *const ssa.Module, f: *const ssa.Function, words: []const u3
                     constant = value;
                 }
             },
+            .encoded => flags.is_pure = false,
             .extern_addr => put(&h, m.extern_syms.items[lhs]),
             .str_ptr => put(&h, m.rodata.items[lhs..][0..rhs]),
             .param, .block, .jump, .branch, .phi, .copy, .nop, .stack_alloc, .argument_area => {},

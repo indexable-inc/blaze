@@ -693,8 +693,9 @@ pub fn For(comptime Isa: type) type {
                     if (op == .call or !c.inlineCall(i)) return;
                     for (c.in.f.callArgsOf(i)) |v| c.group_deps[i] |= try c.operand(v);
                     c.must |= c.group_deps[i];
-                    if (ssa.VectorOp.decode(c.aux[i])) |v| if (v.ordered()) {
-                        const args = c.in.f.callArgsOf(i);
+                    const args = c.in.f.callArgsOf(i);
+                    if (op == .encoded and args.len > 1) try c.pair(.arith, try c.operand(args[0]), try c.operand(args[1]));
+                    if (c.vectorOp(i)) |v| if (v.ordered()) {
                         // Without a register that both other inputs share, a pick takes the second one by the mask first.
                         if (v == .vpick128) try c.pair(.arith, try c.operand(args[0]) | try c.operand(args[2]), try c.operand(args[1])) else if (v == .cas128) c.shared = try c.operand(args[1]) else try c.pair(.arith, try c.operand(args[0]), try c.operand(args[1]));
                     };
@@ -736,7 +737,23 @@ pub fn For(comptime Isa: type) type {
 
         /// Reserved syscall numbers lower to instructions, not to a trap.
         fn inlineCall(c: *const Self, i: u32) bool {
-            return c.ops[i] == .vector or c.ops[i] == .syscall and (c.aux[i] == ssa.SMULH or ssa.Neon.decode(c.aux[i]) != null);
+            return c.ops[i] == .vector or c.ops[i] == .encoded or c.ops[i] == .syscall and (c.aux[i] == ssa.SMULH or ssa.Neon.decode(c.aux[i]) != null);
+        }
+
+        /// Null for an instruction on words too: what it holds may look like one of these.
+        fn vectorOp(c: *const Self, i: u32) ?ssa.VectorOp {
+            return if (c.ops[i] == .encoded) null else ssa.VectorOp.decode(c.aux[i]);
+        }
+
+        /// The instruction of the processor that the group stands for, and how many registers it reads.
+        fn given(c: *const Self) ?struct { ssa.Encoded, u8 } {
+            const args = if (c.ops[c.first] == .encoded or c.ops[c.first] == .vector) c.in.f.callArgsOf(c.first) else return null;
+            if (c.ops[c.first] == .encoded) {
+                const code: ssa.Encoded = @bitCast(c.aux[c.first]);
+                return .{ code, @intCast(args.len - @intFromBool(code.onto)) };
+            }
+            const n = (ssa.VectorOp.decode(c.aux[c.first]) orelse return null).sources() orelse return null;
+            return .{ @bitCast(std.math.cast(u32, c.in.f.constValueAt(args[n])) orelse return null), n };
         }
 
         fn addressed(c: *Self, s: Step, where: u28) Error!void {
@@ -757,7 +774,9 @@ pub fn For(comptime Isa: type) type {
         // ---- machine steps ----
 
         fn next(c: *Self) Error!Step {
-            var s: Step = c.isa.decode(c.pos) orelse return c.fail(.undecodable, NONE, NONE, .junk);
+            // Only the group says what a word means that no other operation has.
+            const own: ?Step = if (@hasDecl(@TypeOf(c.isa), "given")) (if (c.given()) |x| c.isa.given(c.pos, x[0], x[1], c.ops[c.first] == .encoded) else null) else null;
+            var s: Step = own orelse c.isa.decode(c.pos) orelse return c.fail(.undecodable, NONE, NONE, .junk);
             const calls = c.in.patches.call;
             if (s.kind == .nop and c.used[0] < calls.len and calls[c.used[0]].pos == c.pos) s.kind = .call;
             if (s.next <= c.pos or s.next > c.in.end) return c.fail(.undecodable, NONE, NONE, .junk);
@@ -1517,7 +1536,7 @@ pub fn For(comptime Isa: type) type {
         fn fills(c: *const Self, v: u32) bool {
             return for (c.first..c.last) |i| {
                 if (!c.inlineCall(@intCast(i))) continue;
-                const op = ssa.VectorOp.decode(c.aux[i]) orelse continue;
+                const op = c.vectorOp(@intCast(i)) orelse continue;
                 const args = c.in.f.callArgsOf(@intCast(i));
                 if ((op.vectorResult() or op == .vstore128) and args[args.len - 1] == v) break true;
             } else false;

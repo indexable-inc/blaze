@@ -89,6 +89,9 @@ const Pick = struct {
                 uses[l] += 1;
                 uses[r] += 1;
             },
+            .encoded => for (f.callArgsOf(@intCast(i))) |v| {
+                uses[v] += 1;
+            },
             .store128 => uses[r] += 1,
             .copy => uses[l] += 1,
             .phi => for (f.phiArgsOf(@intCast(i))) |inc| {
@@ -107,7 +110,7 @@ pub fn lower(a: Allocator, source: *const Function) !?Function {
     var count: usize = 0;
     for (tys, ops) |t, op| count += @intFromBool(t.isVector() or op == .store128 or op == .v128);
     if (count == 0) return null;
-    if (source.insts.len + 8 * count >= NONE or source.call_args.items.len + 4 * count >= NONE) return error.UnsupportedOp;
+    if (source.insts.len + 8 * count >= NONE or source.call_args.items.len + 5 * count >= NONE) return error.UnsupportedOp;
     ssa.validateFunc(a, source, null) catch |err| return switch (err) {
         error.OutOfMemory => error.OutOfMemory,
         else => error.UnsupportedOp,
@@ -212,6 +215,19 @@ pub fn lower(a: Allocator, source: *const Function) !?Function {
                 const inputs = op.arity() - @intFromBool(op.vectorResult());
                 if (op.vectorResult()) args[inputs] = id else b.map.items[id] = @intCast(out.insts.len);
                 try b.encoded(x.aux, op.resultType(), args[0..op.arity()]);
+                continue;
+            }
+            if (x.op == .encoded and x.ty.isVector()) {
+                const code: ssa.Encoded = @bitCast(x.aux);
+                const args = source.callArgsOf(id);
+                const word = try b.fresh(ssa.Inst.makeConst(.u64, x.aux));
+                try b.home(id);
+                if (code.onto) try b.vector(.vload128, .void, &.{ args[0], id });
+                var all: [ssa.Encoded.most + 2]Id = undefined;
+                const sources = args[@intFromBool(code.onto)..];
+                @memcpy(all[0..sources.len], sources);
+                all[sources.len..][0..2].* = .{ word, id };
+                try b.vector(.encoded(code.onto, args.len), .void, all[0 .. sources.len + 2]);
                 continue;
             }
             if (x.ty.isVector()) {
@@ -680,4 +696,54 @@ test "a choice inside the difference of another leaves whole operands" {
     try ssa.validateFunc(a, &f, null);
     // Everything that is read was written: no operand names an operation that is gone.
     for (f.insts.items(.op), 0..) |op, i| if (op == .vector) for (f.callArgsOf(@intCast(i))) |v| try t.expect(f.insts.items(.op)[v] != .nop);
+}
+
+test "instructions of the processor keep their operands in registers round a loop" {
+    const t = std.testing;
+    var arena: std.heap.ArenaAllocator = .init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    // Two rounds of SHA-256 a turn, as `sha256h` and `sha256h2` do them: each keeps one half of the state.
+    const first: ssa.Encoded = @bitCast(@as(u32, 0x5e004001));
+    const second: ssa.Encoded = @bitCast(@as(u32, 0x5e005001));
+    var b = try ssa.SsaBuilder.init(a, "rounds", &.{ .ptr, .u64 }, .void);
+    const entry = try b.createBlock();
+    const head = try b.createBlock();
+    const exit = try b.createBlock();
+    b.switchToBlock(entry);
+    const p = try b.param(0);
+    try b.writeVar(0, entry, try b.load128(.u8x16, p, 0));
+    try b.writeVar(1, entry, try b.load128(.u8x16, p, 16));
+    try b.writeVar(2, entry, try b.param(1));
+    const key = try b.load128(.u8x16, p, 32);
+    try b.jump(head);
+    b.switchToBlock(head);
+    const x = try b.readVar(0, head);
+    const y = try b.readVar(1, head);
+    // The second one wants the old `x` after the first has written over it.
+    try b.writeVar(0, head, try b.encoded(first, .u8x16, &.{ x, y, key }));
+    try b.writeVar(1, head, try b.encoded(second, .u8x16, &.{ y, x, key }));
+    const left = try b.sub(try b.readVar(2, head), try b.constU64(1));
+    try b.writeVar(2, head, left);
+    try b.branch(left, head, exit);
+    try b.sealBlock(head);
+    b.switchToBlock(exit);
+    try b.store128(p, try b.readVar(0, exit), 0);
+    try b.store128(p, try b.readVar(1, exit), 16);
+    try b.ret(NONE);
+    var m: ssa.Module = .{};
+    _ = try m.addFunction(a, try b.finish());
+    try ssa.validateModule(a, &m);
+
+    var image = try @import("aarch64.zig").compileModule(a, &m, .native, .native());
+    defer image.deinit(a);
+    var rounds: usize = 0;
+    var memory: usize = 0;
+    for (image.words.items[0..image.code_words]) |w| {
+        rounds += @intFromBool(w & 0xffe0ec00 == 0x5e004000);
+        memory += @intFromBool(w & 0xffb00000 == 0x3d800000);
+    }
+    // Three loads and two stores, all of them outside of the loop.
+    try t.expectEqual(2, rounds);
+    try t.expectEqual(5, memory);
 }

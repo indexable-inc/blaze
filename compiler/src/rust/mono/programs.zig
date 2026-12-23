@@ -220,6 +220,30 @@ pub const whole = [_]Program{
     \\        all[14] = sum(vld1q_u8(out.as_ptr().add(5))) ^ sum(vld1q_u8(out.as_ptr().add(48))).rotate_left(7);
     \\        all[15] = sum(vreinterpretq_u8_u16(vqshluq_n_s16::<4>(h)));
     \\        for x in all { println!("{x}"); }
+    \\        // Chains, where the result of one is an operand of the next, and an operand is read again after it was written over.
+    \\        let (mut s, mut t, mut m, mut n) = (w, k, vaddq_u32(w, k), veorq_u32(w, k));
+    \\        let (mut e, mut c) = (13u32, 0u32);
+    \\        for i in 0..40u32 {
+    \\            let old = s;
+    \\            let more = vaddq_u32(m, vdupq_n_u32(i));
+    \\            s = vsha256hq_u32(s, t, more);
+    \\            t = vsha256h2q_u32(t, old, more);
+    \\            let next = vsha256su1q_u32(vsha256su0q_u32(m, n), s, n);
+    \\            m = n;
+    \\            n = next;
+    \\            let hash = vsha1pq_u32(old, e, m);
+    \\            e = vsha1h_u32(vgetq_lane_u32::<0>(hash));
+    \\            let mixed = vaesmcq_u8(vaeseq_u8(vreinterpretq_u8_u32(hash), vreinterpretq_u8_u32(old)));
+    \\            let table = vqtbl1q_u8(mixed, vandq_u8(vreinterpretq_u8_u32(s), vdupq_n_u8(31)));
+    \\            n = veorq_u32(n, vreinterpretq_u32_u8(vqtbx1q_u8(table, mixed, vreinterpretq_u8_u32(old))));
+    \\            if i % 3 == 0 { t = vreinterpretq_u32_p128(vmull_p64(vgetq_lane_u64::<1>(vreinterpretq_u64_u32(t)), e as u64 | 1 << 40)); }
+    \\            c = __crc32w(__crc32cd(__crc32h(c, i as u16), vgetq_lane_u64::<0>(vreinterpretq_u64_u8(table))), e);
+    \\        }
+    \\        println!("{} {} {} {} {e} {c}", sum(vreinterpretq_u8_u32(s)), sum(vreinterpretq_u8_u32(t)), sum(vreinterpretq_u8_u32(m)), sum(vreinterpretq_u8_u32(n)));
+    \\        // Vectors of eight bytes, and scalars in vector registers.
+    \\        let (p, q) = (vget_low_s16(h), vget_high_s16(h));
+    \\        let narrow = vqrshrun_n_s16::<2>(vcombine_s16(vqdmulh_s16(p, q), vrshl_s16(q, p)));
+    \\        println!("{narrow:?} {} {} {}", vqaddd_u64(u64::MAX - 5, i64::MAX as u64), vqshld_s64(3, 61), vrecpes_f32(3.25));
     \\    } }
     \\}
     \\#[cfg(target_arch = "aarch64")] fn main() { unsafe { vendor::run() } }

@@ -324,7 +324,7 @@ pub fn inlineActive(allocator: Allocator, module: *Module, max_insts: usize, mod
                         stack = true;
                         if (f.insts.items(.aux)[ci] != ssa.NONE) ok = false;
                     }
-                    if (op == .argument_area or op == .call or op == .call_indirect or op == .syscall or op == .vector or op == .memchr or op == .phi or op == .jump or op == .branch or op == .ret) {
+                    if (op == .argument_area or op == .call or op == .call_indirect or op == .syscall or op == .vector or op == .encoded or op == .memchr or op == .phi or op == .jump or op == .branch or op == .ret) {
                         ok = false;
                         break;
                     }
@@ -1189,7 +1189,7 @@ pub fn relocate(a: Allocator, out: *ssa.Function, source: *const ssa.Function, i
             inst.lhs = @intCast(out.phi_incomings.items.len);
             for (source.phiArgsOf(i)) |inc| try out.phi_incomings.append(a, .{ .block = blocks.exit(inc.block), .value = map[inc.value] });
         },
-        .call, .call_indirect, .syscall, .vector => {
+        .call, .call_indirect, .syscall, .vector, .encoded => {
             inst.lhs = @intCast(out.call_args.items.len);
             for (source.callArgsOf(i)) |arg| try out.call_args.append(a, map[arg]);
         },
