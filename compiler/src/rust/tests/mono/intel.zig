@@ -10,30 +10,12 @@ const intel = builtin.cpu.arch == .x86_64 and builtin.os.tag != .windows;
 const sysv: std.lang.CallingConvention = .{ .x86_64_sysv = .{} };
 const n = 128;
 
-const Feature = enum { fma, avx2 };
-
-fn cpuid(leaf: u32) [2]u32 {
-    var b: u32 = undefined;
-    var c: u32 = undefined;
-    asm volatile ("cpuid"
-        : [b] "={ebx}" (b),
-          [c] "={ecx}" (c),
-        : [l] "{eax}" (leaf),
-          [s] "{ecx}" (@as(u32, 0)),
-        : .{ .rax = true, .rdx = true });
-    return .{ b, c };
-}
-
-fn need(comptime feature: Feature) !void {
+fn need(comptime feature: std.Target.x86.Feature) !void {
     if (!intel) return error.SkipZigTest;
-    const basic = cpuid(1)[1];
-    // The system must keep the wide registers too: OSXSAVE and AVX.
-    const wide = basic >> 27 & 1 != 0 and basic >> 28 & 1 != 0;
-    if (wide and switch (feature) {
-        .fma => basic >> 12 & 1 != 0,
-        .avx2 => cpuid(7)[0] >> 5 & 1 != 0,
-    }) return;
-    std.debug.print("skipped: cpuid names no {t} (under Rosetta, set ROSETTA_ADVERTISE_AVX=1)\n", .{feature});
+    // Zig checks XCR0 as well as CPUID before any generated code can use a YMM register.
+    const host = try std.zig.system.resolveTargetQuery(std.testing.io, .{ .cpu_model = .native, .os_tag = builtin.os.tag });
+    if (host.cpu.has(.x86, feature)) return;
+    std.debug.print("skipped: host lacks {t} (under Rosetta, set ROSETTA_ADVERTISE_AVX=1)\n", .{feature});
     return error.SkipZigTest;
 }
 
@@ -61,17 +43,20 @@ const prelude =
     \\
 ;
 
-/// `f` gives the number of lanes that hold what Zig computed.
+fn compile(a: std.mem.Allocator, source: []const u8, product: *mono.Product) !void {
+    product.* = .{ .target = .sysv, .cfg = &.{.{ .key = "target_arch", .value = "x86_64" }} };
+    errdefer std.debug.print("fault {?s}\n", .{product.fault});
+    const whole = try std.mem.concat(a, u8, &.{ @import("../programs.zig").items, prelude, source, "#[unsafe(no_mangle)] pub extern \"C\" fn main()->i32{f()}" });
+    try @import("../../compile.zig").single(a, whole, null, product);
+}
+
 fn expect(source: []const u8, expected: i32) !void {
     if (!intel) unreachable;
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
-    const cfg = [_]Value{.{ .key = "target_arch", .value = "x86_64" }};
-    var product: mono.Product = .{ .target = .sysv, .cfg = &cfg };
-    errdefer std.debug.print("fault {?s}\n", .{product.fault});
-    const whole = try std.mem.concat(a, u8, &.{ @import("../programs.zig").items, prelude, source, "#[unsafe(no_mangle)] pub extern \"C\" fn main()->i32{f()}" });
-    try @import("../../compile.zig").single(a, whole, null, &product);
+    var product: mono.Product = undefined;
+    try compile(a, source, &product);
     for (product.module.extern_syms.items) |*name| {
         if (std.mem.eql(u8, name.*, "__extendhfsf2")) name.* = try a.dupe(u8, "blaze_test_extend_half");
         if (std.mem.eql(u8, name.*, "__truncsfhf2")) name.* = try a.dupe(u8, "blaze_test_truncate_half");
@@ -161,4 +146,66 @@ test "rust.code x86-64 assembly gets and gives all of a ymm register" {
         \\#[target_feature(enable="avx2")] unsafe fn g(x:S,y:S)->S{{let mut v=x; unsafe{{{s}}} v}}
         \\fn f()->i32{{unsafe{{let w:[u32;8]=[{s}]; let v=transmute::<S,[u32;8]>(g(S([{s}]),S([{s}]))); let mut k=0; let mut i=0; while i<8 {{if v[i]==w[i] {{k+=1}} i+=1;}} k}}}}
     , .{ text, try bits(a, u32, sum), try bits(a, u32, @as([8]u32, x)), try bits(a, u32, @as([8]u32, y)) }), 8);
+}
+
+// Compare the search mask and the eight-byte sums used by Adler-32 independently.
+// A high byte on both sides of each lane boundary catches sign extension and swapped halves.
+fn byteBlocks(a: std.mem.Allocator, comptime width: usize) ![]const u8 {
+    comptime std.debug.assert(width == 16 or width == 32);
+    var data: [width]u8 = undefined;
+    var sums: [width / 8]u64 = @splat(0);
+    var mask: u32 = 0;
+    for (&data, 0..) |*v, i| {
+        v.* = if (i % 8 == 7 or i % 8 == 0 or i == 3) 255 else @intCast(i * 7);
+        if (v.* == 255) mask |= @as(u32, 1) << @intCast(i);
+        sums[i / 8] += v.*;
+    }
+    const feature = if (width == 16) "sse2" else "avx2";
+    return std.fmt.allocPrint(a,
+        \\#[rustc_intrinsic] const unsafe fn simd_eq<T,U>(x:T,y:T)->U;
+        \\#[rustc_intrinsic] const unsafe fn simd_bitmask<T,U>(x:T)->U;
+        \\#[repr(simd)] struct B([u8;{0d}]); impl Duplicable for B {{}}
+        \\#[repr(simd)] struct M([i8;{0d}]);
+        \\#[repr(simd)] struct Q([u64;{1d}]);
+        \\unsafe extern "llvm-intrinsic" {{ #[link_name="llvm.x86.{2s}.psad.bw"] fn sums(x:B,y:B)->Q; }}
+        \\#[target_feature(enable="{2s}")] unsafe fn check(x:B)->i32 {{ unsafe {{
+        \\    let eq:M = simd_eq(x,B([255;{0d}]));
+        \\    let mask:u{0d} = simd_bitmask(eq);
+        \\    if mask != {3d}u{0d} {{ return 0; }}
+        \\    let got:[u64;{1d}] = transmute(sums(x,B([0;{0d}])));
+        \\    let expected:[u64;{1d}] = [{4s}];
+        \\    let mut i=0;
+        \\    while i<{1d} {{ if got[i] != expected[i] {{ return 1; }} i+=1; }}
+        \\    37
+        \\}} }}
+        \\fn f()->i32 {{ unsafe {{ check(B([{5s}])) }} }}
+    , .{ width, sums.len, feature, mask, try bits(a, u64, sums), try bits(a, u8, data) });
+}
+
+test "rust.code x86-64 search mask and checksum lanes compile for both widths on every host" {
+    inline for (.{ 16, 32 }) |width| {
+        var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+        defer arena.deinit();
+        const a = arena.allocator();
+        var product: mono.Product = undefined;
+        try compile(a, try byteBlocks(a, width), &product);
+        const image = try @import("../../../codegen/x86_64.zig").compileModule(a, &product.module, .native);
+        try std.testing.expect(image.bytes.items.len != 0);
+    }
+}
+
+fn checkBlock(comptime width: usize) !void {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    try expect(try byteBlocks(arena.allocator(), width), 37);
+}
+
+test "rust.code x86-64 search mask and checksum lanes on baseline SSE2" {
+    if (!intel) return error.SkipZigTest;
+    try checkBlock(16);
+}
+
+test "rust.code x86-64 search mask and checksum lanes on AVX2" {
+    try need(.avx2);
+    try checkBlock(32);
 }
