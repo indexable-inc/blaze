@@ -19,6 +19,7 @@ const function = @import("function.zig");
 const compileFunction = function.compileFunction;
 const enc = @import("enc.zig");
 const unwind_tables = @import("../unwind_tables.zig");
+const fold = @import("../fold.zig");
 
 const regalloc = @import("regalloc.zig");
 const Clobbers = regalloc.Clobbers;
@@ -85,6 +86,30 @@ const FnCompiled = struct {
             .frame = x.frame,
             .clobber_mask = x.mask,
         };
+    }
+
+    pub fn digest(r: *const FnCompiled, h: *std.hash.Wyhash) void {
+        h.update(std.mem.sliceAsBytes(r.words.items));
+        inline for (.{ r.addresses.items, r.rodata.items, r.globals.items, r.externs.items, r.unwind.landings.items }) |list| {
+            for (list) |x| std.hash.autoHash(h, x);
+        }
+    }
+
+    pub fn alike(x: *const FnCompiled, y: *const FnCompiled) bool {
+        if (!std.mem.eql(u32, x.words.items, y.words.items) or x.calls.items.len != y.calls.items.len) return false;
+        for (x.calls.items, y.calls.items) |p, q| if (!p.alike(q)) return false;
+        inline for (.{ "addresses", "rodata", "globals", "externs" }) |list| {
+            if (!common.equal(@field(x, list).items, @field(y, list).items)) return false;
+        }
+        return common.equal(x.unwind.landings.items, y.unwind.landings.items) and unwind_tables.Frame.same(&x.unwind.frame, &y.unwind.frame);
+    }
+
+    pub fn callees(r: *const FnCompiled) fold.Ids(CallPatch, "callee") {
+        return .{ .patches = r.calls.items };
+    }
+
+    pub fn named(r: *const FnCompiled) fold.Ids(FnAddrPatch, "target_fn") {
+        return .{ .patches = r.addresses.items };
     }
 
     fn summarize(r: *const FnCompiled, masks: []const u32) u32 {
@@ -274,6 +299,7 @@ fn emit(comptime fused: bool, comptime ipra: bool, allocator: Allocator, module:
     const count = module.functions.items.len;
 
     var functions: []const unwind_tables.Function = &.{};
+    var code: []const ssa.FnId = &.{};
     if (count != 0) {
         const order = try scratch.alloc(usize, count);
         const results = try scratch.alloc(FnCompiled, count);
@@ -311,15 +337,20 @@ fn emit(comptime fused: bool, comptime ipra: bool, allocator: Allocator, module:
 
         // Publish all offsets before workers copy. Each relocation only
         // writes its own function, so patch directly in the destination.
+        for (results) |*result| out.fn_frame_sizes.appendAssumeCapacity(try result.frame);
+        if (store) |s| try s.capture(results);
+        // A function that uses the code of another one stays without any, like one that nothing calls.
+        code = try fold.run(FnCompiled, scratch, module, results);
+        for (results, code, 0..) |*result, other, i| if (other != i) {
+            result.* = .{};
+        };
         var total: usize = 0;
         for (results, module.functions.items) |*result, *f| {
-            out.fn_frame_sizes.appendAssumeCapacity(try result.frame);
             if (f.machine) |x| total = std.mem.alignForward(usize, total, @max(1, x.alignment / 4));
             out.fn_byte_offsets.appendAssumeCapacity(@intCast(total * 4));
             total += result.words.items.len;
             if (total > std.math.maxInt(u32) / 4) return error.AdrOutOfRange;
         }
-        if (store) |s| try s.capture(results);
         const padded = std.mem.alignForward(usize, total, @max(1, module.rodata_alignment / 4));
         if (padded > std.math.maxInt(u32) / 4) return error.AdrOutOfRange;
         try out.words.ensureTotalCapacity(allocator, padded + (module.rodata.items.len + 3) / 4);
@@ -328,6 +359,7 @@ fn emit(comptime fused: bool, comptime ipra: bool, allocator: Allocator, module:
         const Merge = struct {
             results: []const FnCompiled,
             offsets: []const u32,
+            code: []const ssa.FnId,
             words: []u32,
             rodata: i64,
             failures: []?anyerror,
@@ -341,7 +373,7 @@ fn emit(comptime fused: bool, comptime ipra: bool, allocator: Allocator, module:
                     @memset(m.words[base + result.words.items.len .. end], 0xd503201f); // NOP
                     for (result.calls.items) |cp| {
                         const at = base + cp.word_idx;
-                        const delta = @as(i64, m.offsets[cp.callee] / 4) - at;
+                        const delta = @as(i64, m.offsets[m.code[cp.callee]] / 4) - at;
                         m.words[at] = enc.relink(m.words[at], std.math.cast(i26, delta) orelse return error.BranchOutOfRange);
                     }
                     for (result.addresses.items) |fp| switch (fp.part) {
@@ -363,7 +395,7 @@ fn emit(comptime fused: bool, comptime ipra: bool, allocator: Allocator, module:
                 };
             }
         };
-        var merge = Merge{ .results = results, .offsets = out.fn_byte_offsets.items, .words = out.words.items, .rodata = @intCast(padded * 4), .failures = failures };
+        var merge = Merge{ .results = results, .offsets = out.fn_byte_offsets.items, .code = code, .words = out.words.items, .rodata = @intCast(padded * 4), .failures = failures };
         if (team) |pool| pool.parallelFor(lanes, &merge, Merge.run) else try merge.copy(0);
         for (failures) |failure| if (failure) |err| return @errorCast(err);
         if (module.personality != null and !mode.isSfi()) {
@@ -400,7 +432,7 @@ fn emit(comptime fused: bool, comptime ipra: bool, allocator: Allocator, module:
         @memset(dst_bytes, 0);
         @memcpy(dst_bytes[0..module.rodata.items.len], module.rodata.items);
         for (module.vtable_entries.items) |ve| {
-            const target: i64 = out.fn_byte_offsets.items[ve.callee];
+            const target: i64 = out.fn_byte_offsets.items[if (ve.callee < code.len) code[ve.callee] else return error.InvalidFunctionReference];
             const delta = target - (rodata_base_byte + ve.rodata_offset);
             std.mem.writeInt(i32, dst_bytes[ve.rodata_offset..][0..4], std.math.cast(i32, delta) orelse return error.AdrOutOfRange, .little);
         }

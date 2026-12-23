@@ -39,6 +39,8 @@ pub const Pass = enum {
     rotation,
     renames,
     register_wishes,
+    // The code of a whole program.
+    folding,
 };
 
 pub const Set = std.EnumSet(Pass);

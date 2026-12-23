@@ -14,3 +14,9 @@ redirect references in code, data and unwind records.
 Two callers can become equal after their callees fold. Rehash changed
 records until no group merges. Every successful round removes a record,
 so more than the input count plus one rounds signals an error.
+
+`fold.zig` does this for whole programs, for both machines. It works the
+other way around: functions with equal code start as one group, and a round
+takes a group apart when its functions call functions of different groups.
+Functions that call each other in a circle then fold as well. The result
+holds only once a round changes nothing.

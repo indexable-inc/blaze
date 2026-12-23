@@ -95,6 +95,49 @@ pub const FunctionCode = struct {
         }
     };
 
+    pub fn digest(r: *const FunctionCode, h: *std.hash.Wyhash) void {
+        h.update(r.bytes.items);
+        for (r.refs.items) |ref| switch (ref) {
+            .call => {},
+            inline else => |p| std.hash.autoHash(h, p),
+        };
+        for (r.landings.items) |l| std.hash.autoHash(h, l);
+    }
+
+    pub fn alike(x: *const FunctionCode, y: *const FunctionCode) bool {
+        if (!std.mem.eql(u8, x.bytes.items, y.bytes.items) or x.refs.items.len != y.refs.items.len) return false;
+        for (x.refs.items, y.refs.items) |p, q| {
+            if (p == .call and q == .call) {
+                if (!p.call.alike(q.call)) return false;
+            } else if (!std.meta.eql(p, q)) return false;
+        }
+        return common.equal(x.landings.items, y.landings.items) and tables.Frame.same(&x.unwinding, &y.unwinding);
+    }
+
+    pub fn callees(r: *const FunctionCode) Ids(.call, "callee") {
+        return .{ .refs = r.refs.items };
+    }
+
+    pub fn named(r: *const FunctionCode) Ids(.function, "target_fn") {
+        return .{ .refs = r.refs.items };
+    }
+
+    /// The functions in the references of one kind, for `fold.zig`.
+    fn Ids(comptime kind: std.meta.Tag(Relocation), comptime name: []const u8) type {
+        return struct {
+            refs: []const Relocation,
+
+            pub fn next(it: *@This()) ?ssa.FnId {
+                while (it.refs.len != 0) {
+                    const ref = it.refs[0];
+                    it.refs = it.refs[1..];
+                    if (ref == kind) return @field(@field(ref, @tagName(kind)), name);
+                }
+                return null;
+            }
+        };
+    }
+
     pub fn save(r: *const FunctionCode, size: u32) Saved {
         return .{ .bytes = r.bytes.items, .refs = r.refs.items, .landings = r.landings.items, .frame = size, .unwinding = saved.Frame.of(&r.unwinding) };
     }
@@ -207,15 +250,23 @@ pub fn compile(a: Allocator, m: *const ssa.Module, mode: CodegenMode, lower: Com
 
     // Worker completion order cannot change layout or error precedence.
     var total: u32 = 0;
+    for (results) |*result| out.fn_frame_sizes.appendAssumeCapacity(try result.frame);
+    if (store) |s| try s.capture(results);
+    const code = try @import("../fold.zig").run(FunctionCode, a, m, results);
+    defer a.free(code);
+    // A function that uses the code of another one stays without any, like one that nothing calls.
+    for (results, code, 0..) |*result, other, i| if (other != i) {
+        result.bytes.clearRetainingCapacity();
+        result.refs.clearRetainingCapacity();
+        result.landings.clearRetainingCapacity();
+    };
     for (results, m.functions.items) |result, *f| {
-        out.fn_frame_sizes.appendAssumeCapacity(try result.frame);
         if (f.machine) |x| total = std.math.cast(u32, std.mem.alignForward(u64, total, x.alignment)) orelse return error.BranchOutOfRange;
         out.fn_byte_offsets.appendAssumeCapacity(total);
         const len = std.math.cast(u32, result.bytes.items.len) orelse return error.BranchOutOfRange;
         total = std.math.add(u32, total, len) catch return error.BranchOutOfRange;
         out.fn_byte_lens.appendAssumeCapacity(len);
     }
-    if (store) |s| try s.capture(results);
     try out.bytes.ensureTotalCapacity(a, total);
     for (results, out.fn_byte_offsets.items, m.functions.items) |result, base, f| {
         if (f.machine) |machine| for (machine.fields) |field| {
@@ -245,7 +296,7 @@ pub fn compile(a: Allocator, m: *const ssa.Module, mode: CodegenMode, lower: Com
             },
             .call => |p| {
                 if (p.callee >= count) return error.UnsupportedOp;
-                try patch(&out.bytes, p.word_idx + 4, out.fn_byte_offsets.items[p.callee]);
+                try patch(&out.bytes, p.word_idx + 4, out.fn_byte_offsets.items[code[p.callee]]);
             },
             .function => |p| {
                 if (p.target_fn >= count) return error.UnsupportedOp;
@@ -282,7 +333,7 @@ pub fn compile(a: Allocator, m: *const ssa.Module, mode: CodegenMode, lower: Com
     const rodata = out.bytes.items[out.code_len..];
     for (m.vtable_entries.items) |slot| {
         if (slot.callee >= count or slot.rodata_offset > rodata.len or rodata.len - slot.rodata_offset < 4) return error.UnsupportedOp;
-        const delta = @as(i64, out.fn_byte_offsets.items[slot.callee]) - out.code_len - slot.rodata_offset;
+        const delta = @as(i64, out.fn_byte_offsets.items[code[slot.callee]]) - out.code_len - slot.rodata_offset;
         std.mem.writeInt(i32, rodata[slot.rodata_offset..][0..4], std.math.cast(i32, delta) orelse return error.RipOutOfRange, .little);
     }
     if (m.personality) |id| if (mode == .native and count != 0) {

@@ -49,11 +49,23 @@ pub const Loc = struct {
     val: u32 = 0,
 };
 
+/// Slices of plain values.
+pub fn equal(x: anytype, y: @TypeOf(x)) bool {
+    if (x.len != y.len) return false;
+    for (x, y) |p, q| if (!std.meta.eql(p, q)) return false;
+    return true;
+}
+
 pub const CallPatch = struct {
     word_idx: u32,
     callee: FnId,
     /// Machine input has no SSA site and never enters the native store.
     site: ssa.ValueId = ssa.NONE,
+
+    /// But for the callee, and for the site, which says where the callee is found again.
+    pub fn alike(p: CallPatch, q: CallPatch) bool {
+        return p.word_idx == q.word_idx;
+    }
 
     pub fn rebind(p: *CallPatch, f: *const Function) bool {
         if (p.site >= f.insts.len or f.insts.items(.op)[p.site] != .call) return false;

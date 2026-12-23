@@ -22,6 +22,11 @@ pub const Frame = struct {
         f.saved[f.len] = .{ .reg = reg, .below = below };
         f.len += 1;
     }
+    pub fn same(p: *const ?Frame, q: *const ?Frame) bool {
+        const x = if (p.*) |*x| x else return q.* == null;
+        const y = if (q.*) |*y| y else return false;
+        return x.base == y.base and x.size == y.size and common.equal(x.saved[0..x.len], y.saved[0..y.len]);
+    }
     /// `reg` lies at `base + at`.
     pub fn save(f: *Frame, reg: u8, at: u32) void {
         f.keep(reg, f.size - at);
