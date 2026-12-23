@@ -2894,6 +2894,8 @@ test "rust.flow a closure captures the parts of a place that it uses" {
 /// `V` holds one lifetime, `W` two.
 const opaques = " trait M{} struct V<'a>{x:&'a u8} impl<'a> M for V<'a>{} struct W<'a,'b>{x:&'a u8,y:&'b u8} impl<'a,'b> M for W<'a,'b>{} struct Own<T>(T);";
 
+const exact = " trait M{} struct I<'a>(fn(&'a u8)->&'a u8); impl<'a> M for I<'a>{}";
+
 test "rust.flow the value of an opaque type owes its bounds and has only lifetimes that the type captures" {
     try sources(false, [_]struct { []const u8, u16 }{
         .{ "fn f<'a>(x:&'a u8)->impl M {V{x}}" ++ opaques, 0 },
@@ -2909,6 +2911,24 @@ test "rust.flow the value of an opaque type owes its bounds and has only lifetim
         // Inside another type, and inside the bound of another opaque type.
         .{ "fn f<'a>(x:&'a u8)->Own<impl M+'a> {Own(V{x})}" ++ opaques, 0 },
         .{ "fn f<'a>(x:&'a u8)->impl It<T=impl M+'a> {J(x)} trait It{type T;} struct J<'a>(&'a u8); impl<'a> It for J<'a>{type T=V<'a>;}" ++ opaques, 0 },
+    });
+    try sources(false, [_]struct { []const u8, u16 }{
+        // The value is invariant, so its lifetime is exactly one of the captured ones.
+        .{ "fn f<'x>(x:I<'x>)->impl M+use<'x>{x}" ++ exact, 0 },
+        .{ "fn f<'x,'y>(x:I<'x>)->impl M+use<'x,'y>{x}" ++ exact, 0 },
+        .{ "fn f<'x,'y>(x:I<'x>)->impl M+use<'y> where 'x:'y{x}" ++ exact, 1 },
+        .{ "fn f<'x,'y>(x:I<'x>)->impl M+use<'y> where 'y:'x{x}" ++ exact, 1 },
+        .{ "fn f<'x,'y>(x:I<'x>)->impl M+use<'y> where 'y:'x,'x:'y{x}" ++ exact, 0 },
+        .{ "fn f(x:I<'static>)->impl M+use<>{x}" ++ exact, 0 },
+        .{ "fn f<'x,'y>(x:&'x u8)->impl M+use<'y> where 'x:'y{V{x}}" ++ opaques, 0 },
+        .{ "fn f<'x,'y,'z>(x:&'x u8)->impl M+use<'y,'z> where 'x:'y,'x:'z{V{x}}" ++ opaques, 1 },
+        .{ "fn f<'x,'y,'z>(x:&'x u8)->impl M+use<'y,'z> where 'x:'y,'y:'z{V{x}}" ++ opaques, 0 },
+        .{ "fn f<'x,'y,'z>(x:&'x u8)->impl M+use<'x,'y,'z> where 'x:'y,'x:'z{V{x}}" ++ opaques, 0 },
+        .{ "fn f<'x,'y,'z>(x:&'x u8)->Own<impl M+use<'y,'z>> where 'x:'y,'x:'z{Own(V{x})}" ++ opaques, 1 },
+        .{ "fn f<'a,'b,'c,T>()->impl M+use<'a,'b,'c,T> where 'a:'b,'a:'c,T:'a{t::<'_,T>()} fn t<'a,T:'a>()->V<'a>{V{x:&0}}" ++ opaques, 0 },
+        .{ "fn f<'a,'b,'c,T>()->impl M+use<'a,'b,'c,T> where 'a:'b,'a:'c,T:'b{t::<'_,T>()} fn t<'a,T:'a>()->V<'a>{V{x:&0}}" ++ opaques, 1 },
+        .{ "fn f<'a,'b,T>()->impl M+use<'a,'b,T> where 'a:'b,T:'b{t::<'_,T>()} fn t<'a,T:'a>()->V<'a>{V{x:&0}}" ++ opaques, 0 },
+        .{ "fn f<'x,'y,'z>(x:&'x u8,y:&'x u8)->impl M+use<'y,'z> where 'x:'y,'y:'z{W{x,y}}" ++ opaques, 0 },
     });
     try sources(false, [_]struct { enum { refused }, []const u8, u16 }{
         .{ .refused, "fn f<'a>(x:&'a u8)->impl M+'static {V{x}}" ++ opaques, 1 },

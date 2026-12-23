@@ -948,7 +948,7 @@ fn Analysis(comptime Q: type) type {
                     return false;
                 }
             }
-            for (s.c.choices.items) |x| if (!try s.chooses(x)) return false;
+            if (!try s.choosesAll()) return false;
             // A placeholder is any lifetime, so nothing older can depend on it.
             var last: usize = rigid.len;
             while (last != 0 and !rigid[last - 1].placeholder) last -= 1;
@@ -972,24 +972,109 @@ fn Analysis(comptime Q: type) type {
             return true;
         }
 
-        /// Whether one lifetime of the choice, or `'static`, is outlived by all that reaches the node.
-        fn chooses(s: *S, x: constrain.Choice) !bool {
+        /// Each lifetime in the value of an opaque type is one that the type captures, or `'static`. Which one, rustc says:
+        /// it asks for the lifetimes from the shortest up, and takes the shortest that fits if it compares with all that fit.
+        fn choosesAll(s: *S) !bool {
+            const all = s.c.choices.items;
+            if (all.len == 0) return true;
+            var nodes: IdMap(Node, Chosen) = .empty;
+            for (all) |x| {
+                const entry = try nodes.getOrPut(s.a, x.node);
+                if (!entry.found_existing) entry.value_ptr.* = try s.beyond(x.node);
+            }
+            const order = try s.a.alloc(u32, all.len);
+            for (order, 0..) |*o, i| o.* = @intCast(i);
+            // What a node leads to leads to no more than the node.
+            const By = struct {
+                all: []const constrain.Choice,
+                nodes: *const IdMap(Node, Chosen),
+                fn less(by: @This(), x: u32, y: u32) bool {
+                    return by.nodes.getPtr(by.all[x].node).?.count < by.nodes.getPtr(by.all[y].node).?.count;
+                }
+            };
+            std.mem.sort(u32, order, By{ .all = all, .nodes = &nodes }, By.less);
+            var done: std.ArrayList(Node) = .empty;
+            for (order) |o| {
+                const x = all[o];
+                const own = nodes.getPtr(x.node).?;
+                for (done.items) |n| if (n != x.node and own.reach[n / 64] >> @truncate(n) & 1 != 0) {
+                    for (nodes.get(n).?.least.items) |l| try own.need(s.a, l);
+                };
+                const to = try s.choose(x, own.least.items) orelse return false;
+                if (std.mem.findScalar(usize, own.least.items, to) == null) {
+                    if (own.took == 0) try done.append(s.a, x.node);
+                    own.took += 1;
+                    try own.need(s.a, to);
+                }
+            }
+            return true;
+        }
+        const Chosen = struct {
+            /// The nodes that the node leads to, and how many.
+            reach: []u64,
+            count: usize = 0,
+            /// The rigid lifetimes that the node outlives.
+            least: std.ArrayList(usize) = .empty,
+            took: u32 = 0,
+
+            fn need(c: *Chosen, a: A, i: usize) !void {
+                if (std.mem.findScalar(usize, c.least.items, i) == null) try c.least.append(a, i);
+            }
+        };
+        fn beyond(s: *S, from: Node) !Chosen {
+            var out: Chosen = .{ .reach = try s.a.alloc(u64, (s.sized + 63) / 64) };
+            @memset(out.reach, 0);
+            out.reach[from / 64] |= @as(u64, 1) << @truncate(from);
+            std.debug.assert(s.work.items.len == 0);
+            try s.work.append(s.a, from);
+            while (s.work.pop()) |n| {
+                out.count += 1;
+                var next = s.heads[n];
+                while (next != none) : (next = s.flows.items[next].next) {
+                    const m = s.flows.items[next].to;
+                    const bit = @as(u64, 1) << @truncate(m);
+                    if (out.reach[m / 64] & bit != 0) continue;
+                    out.reach[m / 64] |= bit;
+                    try s.work.append(s.a, m);
+                }
+            }
+            for (s.c.rigid.items, 0..) |r, i| if (r.subject == null and out.reach[r.node / 64] >> @truncate(r.node) & 1 != 0) try out.need(s.a, i);
+            if (out.reach[constrain.static / 64] >> @truncate(constrain.static) & 1 != 0) try out.need(s.a, s.c.rigid.items.len);
+            return out;
+        }
+        /// The rigid lifetime that the choice takes, if it has to outlive those of `least`.
+        fn choose(s: *S, x: constrain.Choice, least: []const usize) !?usize {
             const rigid = s.c.rigid.items;
             const got = s.set(x.node);
-            var worst: ?usize = null;
+            var fit: std.ArrayList(usize) = .empty;
+            defer fit.deinit(s.a);
             next: for (0..x.from.len + 1) |i| {
                 const to = if (i == x.from.len) rigid.len else for (rigid, 0..) |r, j| {
                     if (r.node == x.from[i]) break j;
                 } else if (x.from[i] == constrain.static) rigid.len else continue;
-                for (0..rigid.len) |j| {
-                    if (got[j / 64] >> @truncate(j) & 1 == 0 or try s.outlives(j, to, 0)) continue;
-                    worst = j;
-                    continue :next;
-                }
-                return true;
+                for (rigid, 0..) |r, j| if (r.subject == null and got[j / 64] >> @truncate(j) & 1 != 0 and !try s.covers(j, to)) continue :next;
+                for (least) |l| if (!try s.covers(to, l)) continue :next;
+                try fit.append(s.a, to);
             }
-            if (worst) |j| try s.blame(.lifetime, rigid[j].node, x.node);
-            return false;
+            var best: ?usize = null;
+            next: for (fit.items) |r| {
+                for (fit.items) |k| if (!try s.covers(r, k) and !try s.covers(k, r)) continue :next;
+                if (best == null or !try s.covers(r, best.?)) best = r;
+            }
+            const to = best orelse rigid.len;
+            for (rigid, 0..) |_, j| if (got[j / 64] >> @truncate(j) & 1 != 0 and !try s.covers(j, to)) {
+                try s.blame(.lifetime, rigid[j].node, x.node);
+                return null;
+            };
+            if (best == null) for (least) |l| {
+                try s.blame(.lifetime, x.node, if (l == rigid.len) constrain.static else rigid[l].node);
+                return null;
+            };
+            return best;
+        }
+        /// Whether rigid `j` is known to outlive rigid `i`; the last one is `'static`.
+        fn covers(s: *S, j: usize, i: usize) !bool {
+            return j == i or j == s.c.rigid.items.len or try s.outlives(j, i, 0);
         }
 
         // Where each local is live.
