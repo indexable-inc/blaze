@@ -30,7 +30,6 @@ pub const Pass = enum {
     tail_cycles,
     dispatch,
     local_slots,
-    proofs,
     heap_layout,
     /// Takes out the branches that only say what the front end proved. Without it they stay as checks.
     proofs,
