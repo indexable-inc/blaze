@@ -1472,12 +1472,13 @@ pub fn inner(a: A, ts: ty.Types, h: *const hir.Body, t: *const typed.Typed, outp
     s.finish(.return_, o);
     try s.unify();
     if (env) |v| try v.rewrite(&s);
-    if (facts.linear.ends.count() != 0) for (h.exprs) |expr| {
+    if (facts.linear.ends.count() != 0) for (h.exprs, 1..) |expr, number| {
         if (expr != .block or !expr.block.with) continue;
         for (h.stmts[expr.block.stmts.start..][0..expr.block.stmts.len]) |stmt| {
             const pat = h.pats[@backingInt(stmt.let.pat)];
             const l = s.map.get(pat.bind.local) orelse continue;
             s.locals.items[@backingInt(l)].given = true;
+            s.locals.items[@backingInt(l)].with = @intCast(number);
         }
     };
     // Neither binding can change, so both are the same provider.

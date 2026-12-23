@@ -366,7 +366,7 @@ const Lane = struct {
     }
 
     fn providerFault(f: flows.Fault) bool {
-        return f.code == .linear_context or f.code == .provider_gone or f.code == .wrong_provider or f.code == .provider_signature;
+        return f.code == .linear_context or f.code == .provider_gone or f.code == .wrong_provider;
     }
 
     fn candidates(l: *Lane, c: *const Crate, f: flows.Fault) !S {

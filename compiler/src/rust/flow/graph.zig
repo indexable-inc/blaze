@@ -216,6 +216,8 @@ pub const LocalInfo = struct {
     name: ids.Symbol = .empty,
     origin: Origin,
     given: bool = false,
+    /// Bound by `with`: from here calls take their `using` arguments. All of one `with` have the same number, from 1.
+    with: u32 = 0,
     head: enum { ordinary, ends, required } = .ordinary,
 };
 pub const BlockInfo = struct {

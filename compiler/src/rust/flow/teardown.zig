@@ -214,8 +214,17 @@ const Paths = struct {
 const Sources = struct {
     first: Identity = Identity.none,
     second: Identity = Identity.none,
+    /// Of a maker: the value came in from a caller, who alone knows more. As wide as the others, because rows are
+    /// compared byte by byte and padding has no value.
+    unseen: enum(u64) { no, yes } = .no,
+
+    /// The only one that it can be.
+    fn sole(s: Sources) ?Identity {
+        return if (s.first == Identity.none or s.second != Identity.none or s.unseen == .yes) null else s.first;
+    }
 
     fn add(s: *Sources, other: Sources) void {
+        if (other.unseen == .yes) s.unseen = .yes;
         for ([_]Identity{ other.first, other.second }) |x| {
             if (x == Identity.none or x == s.first) continue;
             if (s.first == Identity.none or x.less(s.first)) {
@@ -238,6 +247,9 @@ const Fact = struct {
     }
 };
 
+/// What a call has for a value of one type: `alone` if it borrows its provider as `&mut`.
+const Given = struct { from: Sources = .{}, count: usize = 0, alone: bool = false };
+
 fn placeOf(op: g.Operand) ?g.Place {
     return switch (op) {
         .copy, .move => |p| p,
@@ -253,6 +265,12 @@ const ProviderFlow = struct {
     row: *Rows,
     paths: *Paths,
     faults: *std.ArrayList(Fault),
+    /// Locals that the body moves from anywhere. Where such a provider is now, its old name does not tell.
+    moved: []bool,
+    /// How many of the last arguments the `using` clause declares.
+    using: u32,
+    /// The local that each node of the plan is a part of.
+    home: []const u32,
 
     fn edge(s: ProviderFlow, work: *order.Work, seen: []bool, target: usize) !void {
         if (!seen[target]) {
@@ -302,7 +320,9 @@ const ProviderFlow = struct {
     }
 
     fn take(s: ProviderFlow, op: g.Operand) void {
-        if (op == .move and op.move.path.len == 0) s.store(op.move, .{}, null);
+        if (op != .move) return;
+        s.moved[@backingInt(op.move.local)] = true;
+        if (op.move.path.len == 0) s.store(op.move, .{}, null);
     }
 
     fn assign(s: ProviderFlow, dest: g.Place, v: g.Rvalue) !void {
@@ -371,6 +391,76 @@ const ProviderFlow = struct {
         return false;
     }
 
+    /// Whether what ends `t`, or a part of it, borrows a provider of type `owner` as `&mut`.
+    fn exclusive(s: ProviderFlow, t: Ty, owner: Ty, depth: usize) bool {
+        if (depth == 64) return false;
+        if (s.plan.facts.teardown.get(.{ .value = t, .binding = owner })) |way| {
+            if (way) |w| return s.borrowsAlone(w.context);
+        }
+        const h = s.plan.types;
+        const id = h.find(t) orelse return false;
+        if (s.plan.facts.unit(t)) return false;
+        for (h.parts(id)) |part| {
+            if (s.exclusive(h.nodes.items[part.node].t, owner, depth + 1)) return true;
+        }
+        return false;
+    }
+
+    fn borrowsAlone(s: ProviderFlow, context: Ty) bool {
+        const k = s.plan.ts.get(context);
+        return k == .ref and k.ref.mutability == .mut;
+    }
+
+    /// Storage that no other name reaches: a unique borrow that came in, or a local that borrows nothing. All else can
+    /// be a second handle to the same provider. Each call of `arena.alloc()` gives one, and so does a copy.
+    fn alone(s: ProviderFlow, x: Identity) bool {
+        if (x == Identity.none) return false;
+        const ts = s.plan.ts;
+        const at = @backingInt(x.root);
+        const t = s.b.locals[at].ty;
+        switch (ts.get(t)) {
+            .ref => |r| return r.mutability == .mut and at <= s.b.args,
+            .adt => |v| {
+                if (s.moved[at]) return false;
+                for (ts.items(v.args)) |arg| if (arg.sort == .region) return false;
+                return true;
+            },
+            else => return false,
+        }
+    }
+
+    fn handed(s: ProviderFlow, args: []const g.Operand, t: Ty) !Given {
+        var out: Given = .{};
+        for (args) |op| {
+            const arg = try g.operandType(s.plan.ts, s.b.locals, s.b.projections, op);
+            if (!s.fits(t, arg, 0)) continue;
+            out.count += 1;
+            out.from.add(s.operand(op).identity);
+            out.alone = s.borrowsAlone(arg);
+        }
+        return out;
+    }
+
+    /// The parts of `node` get their storage from the same call.
+    fn tie(s: ProviderFlow, id: u32, from: Sources) void {
+        s.row.at(s.home[id]).maker.add(from);
+        s.row.at(s.b.locals.len + id).maker.add(from);
+        var child = s.plan.nodes[id].first;
+        while (child != std.math.maxInt(u32)) : (child = s.plan.nodes[child].next) s.tie(child, from);
+    }
+
+    /// The maker of a value and what it meets now, if they are proved to be two providers.
+    fn clash(s: ProviderFlow, maker: Sources, given: Given) ?Sources {
+        const x = maker.sole() orelse return null;
+        const y = given.from.sole() orelse return null;
+        return if (given.count == 1 and given.alone and s.apart(x, y)) .{ .first = x, .second = y } else null;
+    }
+
+    /// Proved to be two providers. Only this refuses a program. That two names differ does not prove it.
+    fn apart(s: ProviderFlow, x: Identity, y: Identity) bool {
+        return x != y and s.alone(x) and s.alone(y);
+    }
+
     fn issue(s: ProviderFlow, code: @FieldType(Fault, "code"), block: g.BlockInfo, sources: Sources) Fault {
         var f: Fault = .{ .code = code, .origin = block.origin };
         if (sources.first != Identity.none) {
@@ -386,15 +476,51 @@ const ProviderFlow = struct {
         return f;
     }
 
+    /// What a call would take for a `using` parameter: of the innermost `with` that has a candidate, or of the
+    /// `using` clause. Null when there is none, or when one scope has two.
+    fn current(s: ProviderFlow, calls: []const g.EndCall) ?g.EndCall {
+        const clause = std.math.maxInt(u32);
+        var best: ?g.EndCall = null;
+        var scope: u32 = 0;
+        var several = false;
+        for (calls) |c| {
+            const at = @backingInt(c.context.local);
+            const of = if (at <= s.b.args and at > s.b.args - s.using) clause else s.b.locals[at].with;
+            if (of == 0) continue;
+            if (best != null and of == scope) {
+                several = true;
+                continue;
+            }
+            // An inner scope has the later locals, and the arguments come before all.
+            if (best) |b| if (at < @backingInt(b.context.local)) continue;
+            best = c;
+            scope = of;
+            several = false;
+        }
+        return if (several) null else best;
+    }
+
     fn choose(s: ProviderFlow, a: A, block: *g.BlockInfo, calls: []const g.EndCall) !void {
         const drop = &block.terminator.drop;
         const maker = s.read(drop.place).maker;
+        // One binding leaves nothing to choose. It is refused only if it is proved to be another provider.
+        const other = calls.len == 1 and s.clash(maker, .{ .from = s.read(calls[0].context).identity, .count = 1, .alone = s.borrowsAlone(calls[0].ty) }) != null;
+        if (calls.len == 1 and !other) {
+            drop.with = .{ .call = calls[0] };
+            return;
+        }
+        // No call that it went through had a provider for it, as for an empty list. That one owns no storage, so any
+        // provider is right, and the end takes what a call would take where the value was bound.
+        if (maker.first == Identity.none and maker.unseen == .no) if (s.current(calls)) |c| {
+            drop.with = .{ .call = c };
+            return;
+        };
         var found: ?g.EndCall = null;
         var sources = maker;
         for (calls) |c| {
             const id = s.read(c.context).identity;
             if (id.first == Identity.none) continue;
-            if (maker.first != Identity.none and maker.first != id.first) continue;
+            if (maker.first != Identity.none and maker.unseen == .no and maker.first != id.first) continue;
             sources.add(id);
             // When an exclusive loan is still in scope, use that reborrow.
             if (found == null or c.context.path.len != 0) found = c;
@@ -410,8 +536,9 @@ const ProviderFlow = struct {
                 return;
             }
         }
-        var fault = s.issue(if (sources.second != Identity.none) .linear_context else if (maker.first == Identity.none) .linear_drop else .provider_gone, block.*, sources);
-        if (maker.first == Identity.none and sources.second != Identity.none) {
+        const several = calls.len > 1;
+        var fault = s.issue(if (several) .linear_context else if (other) .provider_gone else .linear_drop, block.*, sources);
+        if (several and (maker.first == Identity.none or maker.unseen == .yes or found == null)) {
             var listed: IdMap(Identity, void) = .empty;
             var providers: std.ArrayList(@import("fault.zig").Provider) = .empty;
             for (calls) |c| {
@@ -456,6 +583,28 @@ fn sourceOf(ts: ty.Types, inputs: []const ty.Arg, value: Ty) ?usize {
     return selected;
 }
 
+fn homes(a: A, plan: *const Plan) ![]const u32 {
+    const out = try a.alloc(u32, plan.nodes.len);
+    var stack: std.ArrayList(u32) = .empty;
+    for (plan.roots, 0..) |root, l| {
+        if (root == std.math.maxInt(u32)) continue;
+        try stack.append(a, root);
+        while (stack.pop()) |id| {
+            out[id] = @intCast(l);
+            var child = plan.nodes[id].first;
+            while (child != std.math.maxInt(u32)) : (child = plan.nodes[child].next) try stack.append(a, child);
+        }
+    }
+    return out;
+}
+
+/// How many of the last arguments the `using` clause of a function declares. A closure has none.
+fn clauseOf(q: anytype, b: *const g.Body) !u32 {
+    if (b.owner == Def.none or (q.kind(b.owner) != .fn_ and q.kind(b.owner) != .assoc_fn)) return 0;
+    const signature = try q.signature(b.owner);
+    return @min(signature.implicit, b.args);
+}
+
 fn seedParameters(s: ProviderFlow, q: anytype) !void {
     const d = s.b.owner;
     if (d == Def.none or (q.kind(d) != .fn_ and q.kind(d) != .assoc_fn)) return;
@@ -494,30 +643,38 @@ fn callResult(s: ProviderFlow, q: anytype, block: g.BlockInfo, result: *Fact, ch
     const t = try g.placeType(ts, s.b.locals, s.b.projections, call.dest);
     result.identity.first.root = call.dest.local;
     if (check and args.len == 2 and try isEnd(q, d)) {
-        const maker = s.operand(args[0]).maker;
-        const actual = s.operand(args[1]).identity;
-        if (maker.second != Identity.none) return s.issue(.linear_context, block, maker);
-        if (maker.first != Identity.none and actual.first != Identity.none and (maker.first != actual.first or actual.second != Identity.none)) {
-            return s.issue(.wrong_provider, block, .{ .first = maker.first, .second = if (maker.first == actual.first) actual.second else actual.first });
+        const given: Given = .{ .from = s.operand(args[1]).identity, .count = 1, .alone = s.borrowsAlone(try g.operandType(ts, s.b.locals, s.b.projections, args[1])) };
+        if (s.clash(s.operand(args[0]).maker, given)) |both| return s.issue(.wrong_provider, block, both);
+    }
+    if (s.plan.facts.holds(t)) {
+        var given = try s.handed(args, t);
+        for (args) |op| {
+            const arg = try g.operandType(ts, s.b.locals, s.b.projections, op);
+            const k = ts.get(arg);
+            // `take(&mut list)` gives what was in the list, unless the call has a provider for a new one.
+            const inside = given.count == 0 and k == .ref and s.plan.facts.holds(k.ref.ty);
+            if (inside or s.plan.facts.holds(arg) and !s.fits(t, arg, 0)) result.maker.add(s.operand(op).maker);
         }
+        if (given.count > 1) {
+            // A lifetime in the signature says which one it is. Without it each of them may be the maker.
+            if (try brand(ts, q, d)) |i| {
+                if (i < args.len and s.fits(t, try g.operandType(ts, s.b.locals, s.b.projections, args[i]), 0)) given.from = s.operand(args[i]).identity;
+            }
+        }
+        result.maker.add(given.from);
     }
-    if (!s.plan.facts.holds(t)) return null;
-    var count: usize = 0;
-    var chosen: Sources = .{};
+    // `list.push(x)` can get the first block of `list`, or a larger one. So whoever is handed in with `&mut list` makes
+    // it too, and also when the call panics after that.
     for (args) |op| {
-        const arg = try g.operandType(ts, s.b.locals, s.b.projections, op);
-        const f = s.operand(op);
-        if (s.fits(t, arg, 0)) {
-            count += 1;
-            chosen.add(f.identity);
-        } else if (s.plan.facts.holds(arg)) result.maker.add(f.maker);
+        const place = placeOf(op) orelse continue;
+        if (place.path.len != 0 or s.plan.borrows.len == 0) continue;
+        const to = s.plan.borrows[@backingInt(place.local)];
+        if (to.node == std.math.maxInt(u32) or !to.mut) continue;
+        const given = try s.handed(args, s.plan.types.nodes.items[s.plan.nodes[to.node].type].t);
+        if (given.count == 0) continue;
+        if (check) if (s.clash(s.row.get(s.b.locals.len + to.node).maker, given)) |both| return s.issue(.wrong_provider, block, both);
+        s.tie(to.node, given.from);
     }
-    if (count > 1) {
-        const i = try brand(ts, q, d) orelse return s.issue(.provider_signature, block, chosen);
-        if (i >= args.len or !s.fits(t, try g.operandType(ts, s.b.locals, s.b.projections, args[i]), 0)) return s.issue(.provider_signature, block, chosen);
-        chosen = s.operand(args[i]).identity;
-    }
-    result.maker.add(chosen);
     return null;
 }
 
@@ -537,7 +694,16 @@ pub fn resolve(a: A, ts: ty.Types, q: anytype, b: *g.Body, plan: *const Plan) !?
     for (1..b.args + 1) |i| row.at(i).identity.first.root = @fromBackingInt(@as(u32, @intCast(i)));
     var faults: std.ArrayList(Fault) = .empty;
     var paths: Paths = .{ .a = a };
-    const s: ProviderFlow = .{ .b = b, .plan = plan, .row = &row, .paths = &paths, .faults = &faults };
+    const moved = try a.alloc(bool, b.locals.len);
+    @memset(moved, false);
+    const s: ProviderFlow = .{ .b = b, .plan = plan, .row = &row, .paths = &paths, .faults = &faults, .moved = moved, .using = try clauseOf(q, b), .home = try homes(a, plan) };
+    for (b.locals[1..][0..b.args], 1..) |info, i| {
+        const k = ts.get(info.ty);
+        if (!plan.facts.holds(if (k == .ref) k.ref.ty else info.ty)) continue;
+        var f = row.get(i);
+        f.maker.unseen = .yes;
+        s.store(.of(@fromBackingInt(@as(u32, @intCast(i)))), f, null);
+    }
     try seedParameters(s, q);
     var promised: Identity = Identity.none;
     const output = b.locals[0].ty;
@@ -545,9 +711,9 @@ pub fn resolve(a: A, ts: ty.Types, q: anytype, b: *g.Body, plan: *const Plan) !?
         for (b.locals[1..][0..b.args], 1..) |info, i| {
             if (!s.fits(output, info.ty, 0)) continue;
             if (promised != Identity.none) {
-                const j = try brand(ts, q, b.owner) orelse return s.issue(.provider_signature, blocks[0], .{ .first = promised, .second = row.get(i).identity.first });
-                if (j >= b.args or !s.fits(output, b.locals[j + 1].ty, 0)) return .{ .code = .provider_signature, .origin = b.locals[0].origin };
-                promised = row.get(j + 1).identity.first;
+                promised = Identity.none;
+                const j = try brand(ts, q, b.owner) orelse break;
+                if (j < b.args and s.fits(output, b.locals[j + 1].ty, 0)) promised = row.get(j + 1).identity.first;
                 break;
             }
             promised = row.get(i).identity.first;
@@ -579,13 +745,11 @@ pub fn resolve(a: A, ts: ty.Types, q: anytype, b: *g.Body, plan: *const Plan) !?
                     .ambiguous, .rejected => {},
                 };
                 if (term == .return_ and row.get(0).maker.first != Identity.none) {
-                    var sources = row.get(0).maker;
-                    if (sources.second != Identity.none) return s.issue(.linear_context, block.*, sources);
-                    if (promised != Identity.none and promised != sources.first) {
-                        sources.second = promised;
-                        return s.issue(.wrong_provider, block.*, sources);
-                    }
+                    const sources = row.get(0).maker;
+                    if (sources.sole() == null or !s.alone(sources.first)) continue;
+                    if (!s.exclusive(output, b.locals[@backingInt(sources.first.root)].ty, 0)) continue;
                     if (@backingInt(sources.first.root) > b.args) return s.issue(.provider_gone, block.*, sources);
+                    if (s.apart(sources.first, promised)) return s.issue(.wrong_provider, block.*, .{ .first = sources.first, .second = promised });
                 }
                 continue;
             }

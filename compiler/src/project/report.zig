@@ -720,9 +720,8 @@ fn sentence(w: *Io.Writer, f: check.Fault) Io.Writer.Error!void {
                 if (f.right.len != 0) return w.print("this value can come from {s} or {s}. End it on each path before they join", .{ f.left, f.right });
                 return w.writeAll("several contexts could end this value. Choose one explicitly");
             },
-            .wrong_provider => if (f.right.len != 0) return w.print("this value was made with {s} but would end with {s}", .{ f.left, f.right }) else "this provider differs from the one that made the value",
+            .wrong_provider => if (f.right.len != 0) return w.print("this value was made with {s} but gets {s} here", .{ f.left, f.right }) else "this provider differs from the one that made the value",
             .provider_gone => if (f.left.len != 0) return w.print("the provider {s} ends before this value", .{f.left}) else "the provider that made this value is no longer available at its end",
-            .provider_signature => if (f.right.len != 0) return w.print("tie the result lifetime to one provider, either {s} or {s}", .{ f.left, f.right }) else "several parameters can provide the result's context. Tie the result lifetime to one of them",
             .code_once => "call each code parameter exactly once on every path, in parameter order",
             .code_effect => "call the code parameter before any other effect or loop",
         }),

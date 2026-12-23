@@ -134,7 +134,6 @@ pub const Code = enum(u16) {
     code_effect = 9008,
     wrong_provider = 9009,
     provider_gone = 9010,
-    provider_signature = 9011,
 
     /// Flow reports what it does not support as an error, never as a fault.
     pub fn state(_: Code) State {
