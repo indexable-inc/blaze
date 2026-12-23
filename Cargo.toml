@@ -224,6 +224,7 @@ blaze-zstd.opt-level = 2
 blaze-memchr.opt-level = 2
 blaze-format.opt-level = 2
 blaze-mem.opt-level = 2
+blaze-runtime.opt-level = 2
 blaze-std.opt-level = 2
 blaze-manifest.opt-level = 2
 # Launcher runtime and wire (keeps `on_signal` stack frames small on Linux AArch64's 16 KiB
@@ -460,6 +461,7 @@ blaze-report = { path = "packages/report" }
 blaze-rng = { path = "packages/rng" }
 blaze-roots = { path = "packages/roots" }
 blaze-router = { path = "packages/router" }
+blaze-runtime = { path = "packages/runtime" }
 blaze-safety = { path = "packages/safety" }
 blaze-script = { path = "packages/script" }
 blaze-search = { path = "packages/search" }
@@ -657,8 +659,7 @@ unexpected_cfgs = { level = "warn", check-cfg = [
     'cfg(bootstrap)',
     'cfg(mblaze)',
     "cfg(blaze_check)",
-    # Set by blaze for every crate it compiles: what needs blaze's extensions (packages/bstd;
-    # packages/bstd/std.md, "Two builders").
+    # Set by blaze for every crate it compiles (packages/runtime/std.md).
     "cfg(blaze)",
 ] }
 unused_extern_crates = "warn"

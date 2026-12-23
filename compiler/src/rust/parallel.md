@@ -3,7 +3,7 @@
 ## Today
 
 The packages have [claims](../../../packages/core/src/claim_table.rs) and a
-[worker pool](../../../packages/bstd/src/task/threads.rs). The goal for the native
+[worker pool](../../../packages/runtime/src/task/threads.rs). The goal for the native
 compiler is one entry per item even when another worker holds a fact it needs.
 
 ## End state

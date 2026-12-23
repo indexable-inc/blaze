@@ -253,10 +253,10 @@ fn rustSource(d: *Dev, c: Package, work: S, crates: S, source: S) !S {
         },
         .image => return withFunction(d, crates, "deflate/src/tables.rs", "pub(crate) const fn reverse(", source),
         .regex => return withFunction(d, crates, "regex/src/nfa.rs", "#[inline]\nfn is_word_byte(", source),
-        .snappy => return withFunction(d, crates, "bstd/src/snappy.rs", "#[inline]\n#[must_use]\npub const fn mask_crc32c(", source),
+        .snappy => return withFunction(d, crates, "snappy/src/lib.rs", "#[inline]\n#[must_use]\npub const fn mask_crc32c(", source),
         .vt => return withFunction(d, crates, "vt/src/kitty/glyph/glossary.rs", "pub fn is_private_use(", source),
         .lz4 => {
-            const digest = try d.read(try d.path(&.{ crates, "bstd/src/digest.rs" }));
+            const digest = try d.read(try d.path(&.{ crates, "digest/src/lib.rs" }));
             const xxh = try section(digest, "const XXH32_P1:", "pub use blaze_zstd::xxh64", .before);
             return std.mem.concat(d.a, u8, &.{ xxh, source });
         },

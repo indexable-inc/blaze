@@ -20,7 +20,7 @@ them.
 
 Blaze makes the same split. Expected failures are [exact error sets](../../../compiler/design/error-sets.md),
 preconditions are [contracts](../../../compiler/design/contracts.md), and a panic [ends one
-task](../../bstd/std.md#tasks-and-waiting), not the program.
+task](../../runtime/std.md#tasks-and-waiting), not the program.
 
 Midori kept abandonment out of the signature. Blaze counts `panic` as an
 [effect](../../../compiler/src/rust/mono/effects/reach.zig), because a reader who sees one function should learn that

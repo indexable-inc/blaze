@@ -70,7 +70,7 @@ When a commit or PR uses someone's idea, diagnosis, workaround or patch, cite th
 - Give each error the fix, tried by the compiler. One right answer: apply it and say so. Several: list them with what each leads to, accepted by one short call. Never offer what only silences the error.
 - Match rustc on frozen Rust editions. Break things only in the [Blaze edition](compiler/design/edition.md), and move all internal callers together. In new `blaze-2027` code omit `use`. Qualify ambiguous names.
 - Use bstd in new Rust, never std or the global allocator. Pass allocator, files, clock and network explicitly. Keep a pure state machine behind thin I/O.
-- Before designing an API or example, even in replies, read [bstd](packages/bstd/AGENTS.md). Pass a relative `Path` under a supplied `Dir`. No current directory.
+- Before designing an API or example, even in replies, read [runtime](packages/runtime/AGENTS.md). Pass a relative `Path` under a supplied `Dir`. No current directory.
 - Reject at compile time where you can. Else return a typed error that names the failure. No production panic, swallowed error, fallback, stub or wildcard over a finite enum.
 - Check external sizes and arithmetic before you allocate or index.
 - Prove `unsafe`, in this order: write it safe and teach the compiler the fact it lacks; else state what must hold as a contract that the compiler checks; else keep it in a designated crate, test it under the [checks for undefined behavior](compiler/src/rust/unsafe.md) that exist, and call it unproved. A comment is not a proof.

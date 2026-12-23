@@ -117,7 +117,7 @@ holds: Cargo.toml has `"packages/harness/harness"`
 seen: 2026-12-23
 One folder each: libraries, apps (harness, shell, UI, CAD) and, with only a `package.bl`, tools pinned at a commit elsewhere.
 `crates/`, `catalog/`, `examples/`, `library/`, `apps/` and `scripts/` are gone. A folder has no `blaze-` prefix, the crate in it still has.
-What was `blaze-std` is `packages/bstd`. It is being split into packages. See [the package plan](../packages/bstd/packages.md).
+`packages/bstd` re-exports `blaze-runtime`. Change `Io`, tasks, capabilities and simulation controls in [packages/runtime](../packages/runtime/src/lib.rs). See [the package plan](../packages/bstd/packages.md).
 
 ## A `zig build` with no CPU time for minutes hangs and does not wait
 about: compiler
