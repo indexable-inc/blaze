@@ -489,3 +489,17 @@ fn a_child_cannot_recover_withheld_files_or_environment() {
     });
     assert!(matches!(report.value, Ok(true)));
 }
+
+#[test]
+fn a_recorded_clock_answers_without_reading_the_replacement() {
+    use crate::layers::{WallClock, still};
+    let recorder = blaze_runtime::replay::Recorder::new(blaze_own::testing::heap().shared()).unwrap();
+    let clock = recorder.wrap("clock", still(42));
+    let first = recorder.run(|| clock.wall_ns());
+    assert_eq!(first.value.unwrap(), 42);
+    assert_eq!(first.did.events().len(), 1);
+    let changed = recorder.wrap("clock", still(99));
+    let again = recorder.replay(first.did, || changed.wall_ns());
+    assert_eq!(again.value.unwrap(), 42);
+    assert_eq!(changed.wall_ns(), 99);
+}
