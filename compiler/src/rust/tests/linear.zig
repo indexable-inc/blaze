@@ -143,6 +143,7 @@ const teardowns = [_]Case{
     // Neither an element nor the payload of a variant has a drop of its own.
     .{ "linear_drop", "", "let mut h = Heap(0); let _t = [Buf(1)]; 0" },
     .{ "linear_drop", "", "let mut h = Heap(0); let _t = Some(Buf(1)); 0" },
+    .{ null, "struct Dev<'a>(&'a i32); #[blaze::linear] struct Mem<'a>(&'a i32); impl<'a> With<&Dev<'a>> for Mem<'a> { fn end(self, _d: &Dev<'a>) { let Mem(_) = self; } } fn f<'a>(d: &Dev<'a>, m: Mem<'a>) { m.end(d); }", "0" },
     .{ "GapTeardownBrand", "struct Dev<'a>(&'a i32); #[blaze::linear] struct Mem<'a>(&'a i32); impl<'a> With<&Dev<'a>> for Mem<'a> { fn end(self, _d: &Dev<'a>) { let Mem(_) = self; } } fn f<'a>(d: &Dev<'a>, m: Mem<'a>) {}", "0" },
     .{ "GapTeardownBrand", "struct Pool<T>(T); #[blaze::linear] struct Own<T>(T); impl<T> With<&mut Pool<T>> for Own<T> { fn end(self, _p: &mut Pool<T>) { let Own(_) = self; } } fn f<'a, 'b>(p: &mut Pool<&'a i32>, o: Own<&'b i32>) {}", "0" },
     .{ "linear_drop", "#[blaze::linear] struct Mem(i32); impl With<&'static Heap> for Mem { fn end(self, _d: &'static Heap) { let Mem(_) = self; } } fn f(d: &Heap) { let _m = Mem(1); }", "0" },

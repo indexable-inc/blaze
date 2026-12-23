@@ -16,8 +16,8 @@ const Shapes = @import("check/shapes.zig").Shapes;
 /// How one binding type provides the context of one value type.
 const Way = struct { callee: Ty, context: Ty, by: ?g.BorrowKind, deref: bool };
 const Key = struct { value: Ty, binding: Ty };
-/// Null when the same binding provides two contexts.
-pub const Ways = IdMap(Key, ?Way);
+const Choice = union(enum) { ambiguous, brand, call: Way };
+pub const Ways = IdMap(Key, Choice);
 
 /// Each type with an impl meets each distinct binding type of the body once.
 pub fn collect(solver: anytype, behavior: anytype, held: anytype, bindings: []const Ty, ends: *IdMap(Ty, void)) !Ways {
@@ -58,6 +58,7 @@ pub fn collect(solver: anytype, behavior: anytype, held: anytype, bindings: []co
             };
             var found: ?Way = null;
             var several = false;
+            var brand = false;
             for (ways[0..n]) |*way| {
                 const args = try ts.list(&.{ .of(.ty, value), .of(.ty, way.context) });
                 const chosen = try solver.selectImpl(tr, args) orelse continue;
@@ -68,13 +69,17 @@ pub fn collect(solver: anytype, behavior: anytype, held: anytype, bindings: []co
                 // The body's types carry no regions, so nothing here could
                 // compare a loan of the value with one of its context.
                 const inner = if (ts.tag(way.context) == .ref) ts.get(way.context).ref.ty else way.context;
-                if (try shapes.holds(value) or try shapes.holds(inner)) return error.GapTeardownBrand;
-                for (try q.predicates(chosen.def)) |p| if (ts.tag(p) == .outlives_region) return error.GapTeardownBrand;
+                if (try shapes.holds(value) or try shapes.holds(inner)) brand = true;
+                for (try q.predicates(chosen.def)) |p| if (ts.tag(p) == .outlives_region) {
+                    brand = true;
+                    break;
+                };
                 for (ts.items(header.args), 0..) |arg, i| {
                     var t = arg.term();
                     if (i == 1 and ts.tag(t) == .ref) t = ts.get(t).ref.ty;
-                    if (ts.flags(t).has_region) return error.GapTeardownBrand;
+                    if (ts.flags(t).has_region) brand = true;
                 }
+                if (brand) break;
                 if (behavior.get(value) != .move) return error.GapTeardownGlue;
                 if (method == null) {
                     const items = (try q.trait(tr)).items;
@@ -87,7 +92,11 @@ pub fn collect(solver: anytype, behavior: anytype, held: anytype, bindings: []co
                 if (found != null) several = true;
                 found = way.*;
             }
-            if (found == null) _ = out.remove(.{ .value = value, .binding = binding }) else slot.value_ptr.* = if (several) null else found;
+            if (brand) {
+                slot.value_ptr.* = .brand;
+            } else if (found) |way| {
+                slot.value_ptr.* = if (several) .ambiguous else .{ .call = way };
+            } else _ = out.remove(.{ .value = value, .binding = binding });
         }
     }
     return out;
@@ -147,9 +156,16 @@ fn find(s: anytype, l: g.Local, value: Ty) !?g.Teardown {
 fn candidate(s: anytype, value: Ty, c: g.Local, out: *?g.Teardown) !bool {
     const info = s.locals.items[@backingInt(c)];
     if (info.name == .empty) return false;
-    const way = (s.facts.linear.teardown.get(.{ .value = value, .binding = info.ty }) orelse return false) orelse return true;
+    const way = switch (s.facts.linear.teardown.get(.{ .value = value, .binding = info.ty }) orelse return false) {
+        .ambiguous => return true,
+        .brand => {
+            out.* = .brand;
+            return false;
+        },
+        .call => |way| way,
+    };
     if (way.by == .mutable and !way.deref and !info.mutable) return false;
-    if (out.* != null) return true;
+    if (out.*) |previous| return previous != .brand;
     const place: g.Place = .of(c);
     out.* = .{ .call = .{ .callee = way.callee, .context = if (way.deref) try s.project(place, .deref) else place, .by = way.by, .ty = way.context } };
     return false;
