@@ -67,7 +67,7 @@ jobs:
               paths.add(filename);
               if (old != null) paths.add(old);
             }
-            const match = /^pkgs\/([a-z][a-z0-9]*(?:-[a-z0-9]+)*)\//.exec(files[0].filename);
+            const match = /^catalog\/([a-z][a-z0-9]*(?:-[a-z0-9]+)*)\//.exec(files[0].filename);
             if (!match || match[1].length > 64) return [];
             const entry = match[0] + 'package.bl', owners = match[0] + 'maintainers';
             for (const path of paths) if (path !== entry && path !== owners) return [];
