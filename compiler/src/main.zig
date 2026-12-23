@@ -4,6 +4,7 @@ const diagnose = @import("fast/command.zig").diagnose;
 const commands = @import("project/commands.zig");
 const older = @import("cli/older.zig");
 const eval_cmd = @import("cli/eval_cmd.zig");
+const sig_cmd = @import("cli/sig_cmd.zig");
 const Bytes = []const u8;
 pub const std_options: std.Options = if (@import("builtin").os.tag == .windows) .{ .enable_segfault_handler = false } else .{};
 
@@ -72,6 +73,7 @@ fn serve(init: std.process.Init, argv: []const Bytes, stdout: *std.Io.Writer, st
         const o = checkOptions(args) orelse return diagnose("usage: blaze check [--fresh] [DIR | FILE.rs]", .{});
         return commands.check(io, o.of, if (o.fresh) .fresh else .kept, stderr);
     }
+    if (eq(cmd, "sig")) return sig_cmd.run(a, io, args, stdout, stderr);
     if (eq(cmd, "world")) {
         const o = try commands.WorldOptions.parse(a, args) orelse return diagnose("usage: blaze world DIR [--bin NAME] [--features A,B | --all-features] [--tests] [--graphs]", .{});
         return commands.world(io, o, stdout, stderr);
@@ -107,7 +109,7 @@ fn serve(init: std.process.Init, argv: []const Bytes, stdout: *std.Io.Writer, st
         return 0;
     }
     if (eq(cmd, "--help") or eq(cmd, "-h") or eq(cmd, "help")) {
-        try stdout.writeAll("blaze check [--fresh] [DIR | FILE.rs]\nblaze build [DIR | FILE.rs] [--bin NAME] [--target TRIPLE] [-o PATH]\nblaze run [DIR | FILE.rs | github:OWNER/REPO[@REF]] [--bin NAME] [--grant net | fs=ro:PATH | fs=rw:PATH] [-- ARGS]\n" ++ eval_cmd.usage ++ "\nblaze test [DIR | FILE.rs] [--bin NAME] [-- ARGS]\nblaze mono FILE -o OUT\nblaze know [PATH | WORDS]\nblaze gpu run|emit ...\nblaze deploy --code FILE ...\nblaze self update [--check]\nblaze env | store ...\nblaze --version\nblaze --old | --new COMMAND   with the older compiler of a release, or with this one. The older one serves clean, explain and more: blaze --old --help\n");
+        try stdout.writeAll("blaze check [--fresh] [DIR | FILE.rs]\nblaze build [DIR | FILE.rs] [--bin NAME] [--target TRIPLE] [-o PATH]\nblaze run [DIR | FILE.rs | github:OWNER/REPO[@REF]] [--bin NAME] [--grant net | fs=ro:PATH | fs=rw:PATH] [-- ARGS]\n" ++ eval_cmd.usage ++ "\n" ++ sig_cmd.usage ++ "\nblaze test [DIR | FILE.rs] [--bin NAME] [-- ARGS]\nblaze mono FILE -o OUT\nblaze know [PATH | WORDS]\nblaze gpu run|emit ...\nblaze deploy --code FILE ...\nblaze self update [--check]\nblaze env | store ...\nblaze --version\nblaze --old | --new COMMAND   with the older compiler of a release, or with this one. The older one serves clean, explain and more: blaze --old --help\n");
         return 0;
     }
     return diagnose("unknown command '{s}', see blaze --help", .{cmd});

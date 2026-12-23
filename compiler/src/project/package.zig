@@ -27,8 +27,10 @@ pub const Options = struct {
     file: ?S = null,
     /// Where sources may lie. Without any, in the packages of the plan and in `dir`.
     roots: []const S = &.{},
-    /// The library, or the programs of a package without one, of each member of a workspace; or every target.
-    goal: enum { main, targets },
+    /// The primary crate of each member, every target, or all libraries and binaries for item lookup.
+    goal: enum { main, targets, items },
+    /// Limit an item query before opening any unrelated crate.
+    member: ?S = null,
     graph: graph.Options = .own,
     pool: ?*WorkPool = null,
     /// Crates that other programs built, for one thread. The package is valid until it is released.
@@ -65,6 +67,7 @@ pub const Ready = struct {
         if (units.len == 0) return error.NoTargets;
         const main = switch (o.goal) {
             .main => if (o.file != null) try session.mainUnits(a, units, o.dir) else try mainOf(a, units, try graph.chosenDirs(a, cache, o.dir)),
+            .items => if (o.file != null) try session.mainUnits(a, units, o.dir) else try itemRoots(a, units, try graph.chosenDirs(a, cache, o.dir), o.member),
             .targets => blk: {
                 const all = try a.alloc(usize, units.len);
                 for (all, 0..) |*to, i| to.* = i;
@@ -186,7 +189,25 @@ pub const Package = struct {
     }
 };
 
-/// A program of the newest Rust edition that uses only the library.
+/// A binary can have its own definitions even in a package with a library.
+fn itemRoots(a: A, units: []const Unit, dirs: []const S, member: ?S) ![]const usize {
+    var roots: std.ArrayList(usize) = .empty;
+    for (units, 0..) |u, i| {
+        if (u.harness) continue;
+        if (member) |name| if (!std.mem.eql(u8, name, u.package.name)) continue;
+        switch (u.target.kind) {
+            .build, .@"test" => continue,
+            .lib, .bin, .proc_macro => {},
+        }
+        for (dirs) |dir| if (std.mem.eql(u8, u.package.dir, dir)) {
+            try roots.append(a, i);
+            break;
+        };
+    }
+    if (roots.items.len == 0) return error.NoItemTarget;
+    return roots.items;
+}
+
 /// `session.mainUnits` of each package. One that has only tests or examples gives none.
 fn mainOf(a: A, units: []const Unit, dirs: []const S) ![]const usize {
     var out: std.ArrayList(usize) = .empty;
@@ -194,6 +215,7 @@ fn mainOf(a: A, units: []const Unit, dirs: []const S) ![]const usize {
     return if (out.items.len == 0) error.NoTargets else out.items;
 }
 
+/// A program of the newest Rust edition that uses only the library.
 fn alone(a: A, dir: S, file: S, o: graph.Options) !Unit {
     const name = path.stem(file);
     const crate_name = try a.dupe(u8, name);
