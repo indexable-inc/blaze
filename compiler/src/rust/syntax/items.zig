@@ -87,6 +87,19 @@ pub fn item(p: *P, outer: L) E!I {
     return itemIn(p, outer, .module);
 }
 
+fn sources(p: *P) E!L {
+    _ = p.bump();
+    const mark = p.mark();
+    while (true) {
+        if (p.tag() != .kw_self and !p.ident()) return p.fail("write a parameter or its field after `from`");
+        const name = p.bump();
+        const field: t.OptToken = if (p.eat(.dot)) p.opt(try p.name()) else .none;
+        try p.push(try p.add(name, .{ .from_source = .{ .name = name, .field = field } }));
+        if (!p.eat(.comma)) break;
+    }
+    return p.finish(mark);
+}
+
 fn itemIn(p: *P, outer: L, home: Home) E!I {
     try p.enter();
     defer p.leave();
@@ -160,8 +173,9 @@ fn itemIn(p: *P, outer: L, home: Home) E!I {
         if (f.is_unsafe and hazards == null) hazards = if (p.tokens.editionAt(@backingInt(at)).isBlaze()) return p.fail(hazard.unnamed) else .{ .contract = true };
         const name = try p.name();
         const g = try G.begin(p);
-        var params = try types.parameters(p, &ff, if (home == .foreign) .foreign else .item);
+        var params = try types.parameters(p, &ff, if (home == .foreign) .foreign else .item, abi);
         const ret: I = if (p.eat(.arrow)) try types.ty(p) else .none;
+        const from: L = if (ret != .none and p.word("from") and @import("../edition.zig").enabled(.modes, p.tokens.editionAt(p.pos))) try sources(p) else .{};
         const generics = try g.finish(p);
         const using: t.OptToken = if (paths.atUsing(p)) p.opt(p.bump()) else .none;
         if (using != .none and ff.variadic) return p.fail("a function takes either `...` or `using` parameters");
@@ -183,7 +197,7 @@ fn itemIn(p: *P, outer: L, home: Home) E!I {
             _ = try p.group();
             break :blk try p.add(start, .{ .lazy_body = .{ .body = .{ .start = start, .end = p.at() } } });
         };
-        return p.add(at, .{ .item_fn = .{ .attrs = attrs, .vis = vis, .flags = ff, .name = name, .abi = abi, .hazards = hazards orelse .{}, .generics = generics, .params = params, .ret = ret, .effects = .{ .start = start_row, .end = body_row }, .using = using, .body = body } });
+        return p.add(at, .{ .item_fn = .{ .attrs = attrs, .vis = vis, .flags = ff, .name = name, .abi = abi, .hazards = hazards orelse .{}, .generics = generics, .params = params, .ret = ret, .from = from, .effects = .{ .start = start_row, .end = body_row }, .using = using, .body = body } });
     }
     if (ff.is_async or ff.is_gen or ff.is_extern) return p.fail("expected function after qualifiers");
     if (p.eat(.kw_mod)) {
