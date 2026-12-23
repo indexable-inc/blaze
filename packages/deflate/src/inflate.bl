@@ -1032,19 +1032,23 @@ impl<A: Allocator, P: Planted<DeflatePlant>> PlantedInflate<A, P> {
     /// [`Inflate::new_in`] with its plant seam: `plant` is a control's [`DeflatePlant`].
     pub fn new_planted(limits: Limits, alloc: A, plant: P) -> PlantedInflate<A, P> {
         let storage = Erased::new(alloc);
-        let (core, window) = with alloc = storage.handle() {
-            match cap::Box::try_new(Core::new(limits, Path::Careful, plant)) {
-                Err(refused) => (Err(Error::new(Format::Deflate, 0, Why::Alloc(refused.why))), cap::Vec::new()),
-                Ok(core) => match cap::Vec::try_from_elem(0u8, WINDOW) {
-                    Ok(window) => (Ok(core), window),
-                    Err(why) => {
-                        core.free();
-                        (Err(Error::new(Format::Deflate, 0, Why::Alloc(why))), cap::Vec::new())
-                    }
-                },
-            }
-        };
+        let (core, window) = with alloc = storage.handle() { Self::buffers(limits, plant) };
         PlantedInflate { core, window, storage, flushed: 0 }
+    }
+
+    fn buffers(limits: Limits, plant: P) -> (Result<cap::Box<Core<P>>, Error>, cap::Vec<u8>)
+        using alloc: blaze_own::Alloc<'_>
+    {
+        match cap::Box::try_new(Core::new(limits, Path::Careful, plant)) {
+            Err(refused) => (Err(Error::new(Format::Deflate, 0, Why::Alloc(refused.why))), cap::Vec::new()),
+            Ok(core) => match cap::Vec::try_from_elem(0u8, WINDOW) {
+                Ok(window) => (Ok(core), window),
+                Err(why) => {
+                    core.free();
+                    (Err(Error::new(Format::Deflate, 0, Why::Alloc(why))), cap::Vec::new())
+                }
+            },
+        }
     }
 
     pub(crate) fn set_window(&mut self, window: usize) {
