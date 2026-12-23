@@ -106,6 +106,7 @@ impl View {
 }
 
 impl Drop for View {
+    #[blaze::consumes]
     fn drop(&mut self) {
         with alloc = WORLD_ALLOC.handle() { self.entries.clear_and_free() }
     }
@@ -271,6 +272,7 @@ pub struct World {
 }
 
 impl Drop for World {
+    #[blaze::consumes]
     fn drop(&mut self) {
         // Each message owns its view. Free both levels of the cell table, letting
         // each message and each thread entry drop its own view.

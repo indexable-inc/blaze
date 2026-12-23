@@ -211,6 +211,11 @@ const Set = struct {
                 if (which == .of_item and sub != which.of_item.ty) continue;
                 try s.bounds(q, d, c, sub, b.bounds);
             },
+            .where_const => |b| if (which == .all) {
+                const condition = q.find(d, b.value) orelse return q.fail(d, "unindexed where const condition");
+                const value = try q.types.make(.{ .ct_unevaluated = .{ .def = condition, .args = try q.identity(d) } });
+                try s.add(q, .{ .const_holds = .{ .value = value } });
+            },
             .where_outlives => |b| if (which == .all) try s.outlives(q, d, b.lifetime, b.bounds),
             else => return q.gap(d, "unknown where predicate"),
         };

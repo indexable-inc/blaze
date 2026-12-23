@@ -30,6 +30,8 @@ pub const Loop = struct {
     origin: Origin,
     /// Can mention the parameters of the loops around this one.
     domain: T,
+    active: bool = false,
+    payload: bool = false,
     /// The types of the binding and of the place it selects, or of a variant's view.
     key: T,
     value: T,
@@ -143,12 +145,17 @@ pub const Members = struct {
     }
     pub fn name(f: Members, q: anytype, i: u32) !ids.Symbol {
         if (comptime !@hasField(std.meta.Child(@TypeOf(q)), "db")) return error.MemberFacts;
+        switch (f.kind) {
+            .tuple => {},
+            .fields => |s| {
+                const label = q.name(s.defs[i]);
+                if (label != .empty) return label;
+            },
+            .variants => |v| return q.name(v[i].def),
+        }
+        // Tuple structs and tuple variants have no field token either.
         var digits: [10]u8 = undefined;
-        return switch (f.kind) {
-            .tuple => try q.db.symbols.intern(std.fmt.bufPrint(&digits, "{d}", .{i}) catch return error.MemberCount),
-            .fields => |s| q.name(s.defs[i]),
-            .variants => |v| q.name(v[i].def),
-        };
+        return q.db.symbols.intern(std.fmt.bufPrint(&digits, "{d}", .{i}) catch return error.MemberCount);
     }
     pub fn at(f: Members, ts: ty.Types, q: anytype, i: u32) !Params {
         if (f.kind == .variants) {
@@ -158,10 +165,8 @@ pub const Members = struct {
                 .value = try ts.make(.{ .adt = .{ .def = q.lang(.blaze_variant_of) orelse return error.MissingVariantView, .args = args } }),
             };
         }
-        const def = q.lang(.field_representing_type) orelse return error.MissingFieldType;
-        const zero = try number(ts, 0);
         return .{
-            .key = try ts.make(.{ .adt = .{ .def = def, .args = try ts.list(&.{ .of(.ty, f.container), .of(.const_, zero), .of(.const_, try number(ts, i)) }) } }),
+            .key = try fieldKey(ts, q, f.container, 0, i),
             .value = switch (f.kind) {
                 .tuple => |elems| ts.items(elems)[i].term(),
                 .fields => |s| try fold.substErase(ts, try q.typeOf(s.defs[i]), s.args),
@@ -170,6 +175,11 @@ pub const Members = struct {
         };
     }
 };
+pub fn fieldKey(ts: ty.Types, q: anytype, base: T, v: u32, i: u32) !T {
+    const def = q.lang(.field_representing_type) orelse return error.MissingFieldType;
+    const args = try ts.list(&.{ .of(.ty, base), .of(.const_, try number(ts, v)), .of(.const_, try number(ts, i)) });
+    return ts.make(.{ .adt = .{ .def = def, .args = args } });
+}
 fn number(ts: ty.Types, n: u32) !T {
     return ts.make(.{ .ct_int = .{ .ty = .prim(.u32), .w0 = n, .w1 = 0, .w2 = 0, .w3 = 0 } });
 }

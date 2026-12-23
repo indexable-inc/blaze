@@ -136,16 +136,19 @@ comptime {
     _ = @import("main.zig");
     _ = @import("project/archives.zig");
     _ = @import("project/bodies.zig");
+    _ = @import("project/caps.zig");
     _ = @import("project/commands.zig");
     _ = @import("project/confined.zig");
     _ = @import("project/dependencies.zig");
     _ = @import("project/faces.zig");
     _ = @import("project/files.zig");
+    _ = @import("project/grants.zig");
     _ = @import("project/host_program.zig");
     _ = @import("project/image_room.zig");
     _ = @import("project/inputs.zig");
     _ = @import("project/library_image.zig");
     _ = @import("project/library_names.zig");
+    _ = @import("project/passed.zig");
     _ = @import("project/program_image.zig");
     _ = @import("project/replay.zig");
     _ = @import("project/report.zig");
@@ -224,6 +227,8 @@ comptime {
     _ = @import("rust/host/text.zig");
     _ = @import("rust/host/tool_broker.zig");
     _ = @import("rust/host/undecided.zig");
+    _ = @import("rust/host/windows_acts.zig");
+    _ = @import("rust/host/windows_box.zig");
     _ = @import("rust/ids.zig");
     _ = @import("rust/intern.zig");
     _ = @import("rust/items/generics.zig");
@@ -237,6 +242,7 @@ comptime {
     _ = @import("rust/layout/variants.zig");
     _ = @import("rust/layout/widths.zig");
     _ = @import("rust/map.zig");
+    _ = @import("rust/mono/effects/symbols.zig");
     _ = @import("rust/mono/glue.zig");
     _ = @import("rust/mono/linked.zig");
     _ = @import("rust/mono/mod.zig");
@@ -347,6 +353,7 @@ comptime {
     _ = @import("rust/tests/items/written.zig");
     _ = @import("rust/tests/kept.zig");
     _ = @import("rust/tests/linear.zig");
+    _ = @import("rust/tests/linear_library.zig");
     _ = @import("rust/tests/mono.zig");
     _ = @import("rust/tests/mono/assembly.zig");
     _ = @import("rust/tests/mono/callable.zig");
@@ -392,7 +399,6 @@ comptime {
     _ = @import("rust/types/solve/integer.zig");
     _ = @import("rust/types/solve/world.zig");
     _ = @import("rust/types/ty.zig");
-    _ = @import("rust/world/symbols.zig");
     _ = @import("store/bundle.zig");
     _ = @import("store/compact_index.zig");
     _ = @import("store/dense.zig");

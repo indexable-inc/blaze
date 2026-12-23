@@ -46,7 +46,7 @@ command in the table of `compiler/src/cli/older.zig`, and for options that it do
 `release rows` fails when the native one passes what a row of the table is there for, so a row goes as
 soon as it can. `blaze --old COMMAND` and `blaze --new COMMAND` choose by hand.
 
-The native compiler alone is not complete. Without the older one, as on Linux on x86-64, there is no `ci`, `inspect`,
+The native compiler alone is not complete. Without the older one, as on Linux and Windows on x86-64, there is no `ci`, `inspect`,
 `why`, `explain`, `clean`, `gc`, `completions`, `man`, `prof`, `query`, `codemod`, `rpc`, `peer` or `warm-toolchain`.
 `blaze run` and `blaze test` are the native one's everywhere. Tests get
 no network; `blaze --old test` gives it on ARM64, where users may make namespaces.
@@ -55,7 +55,7 @@ no network; `blaze --old test` gives it on ARM64, where users may make namespace
 |---|---|
 | macOS on ARM64, Linux on ARM64 | both compilers |
 | Linux on x86-64 | the native compiler only: the older one was never published for it |
-| Windows | no archive |
+| Windows on x86-64 | the native compiler only |
 
 `compiler/tools/release` writes the archives and tests them. Nothing in it calls another program for
 that, and the same input gives the same bytes on every machine. It pins the older compiler's archives
@@ -81,6 +81,7 @@ pinned checksum or the release's `SHA256SUMS`.
 | `channels/canary` | the same, for an installer from then | 60 s |
 | `native/<name>` | an input that blaze fetches; its name ends in the first 16 digits of its SHA-256 | a year, `immutable` |
 | `install.sh` | `site/install.sh` with the latest release's checksums in it | 60 s |
+| `install.ps1` | `site/install.ps1` | 60 s |
 
 ## The smoke corpus
 

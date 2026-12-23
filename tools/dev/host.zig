@@ -212,7 +212,6 @@ const Fixture = struct {
             try f.zig(&.{ "cc", "-target", target, "-O2", "-Wall", "-Werror", "-c", try f.source("linux_shells.c"), "-o", "linux.o" });
             try f.zig(&.{ "test", "-j2", "-target", target, "-lc", "-fno-emit-bin", "spawn_test.zig" });
         }
-        try f.zig(&.{ "cc", "-target", "x86_64-windows-gnu", "-Wall", "-Werror", "-c", try f.source("windows.c"), "-o", "windows.o" });
     }
 };
 

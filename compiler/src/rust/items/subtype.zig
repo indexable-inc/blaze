@@ -147,7 +147,7 @@ pub fn Relation(comptime Q: type) type {
                 .prim, .arbitrary_int, .foreign, .param, .placeholder, .exists_auto, .ct_param, .ct_int, .ct_tree, .ct_str => return false,
                 .infer, .ct_infer, .err => unreachable,
                 .re_infer, .re_static, .re_erased, .re_param, .re_bound, .re_placeholder => return false,
-                .list, .sig, .is_trait, .is_projection, .outlives_region, .outlives_ty, .const_has_type => return error.UnexpectedItemType,
+                .list, .sig, .is_trait, .is_projection, .outlives_region, .outlives_ty, .const_has_type, .const_holds => return error.UnexpectedItemType,
             }
         }
 

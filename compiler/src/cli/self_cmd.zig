@@ -28,10 +28,13 @@ pub fn command(init: std.process.Init, args: []const S, out: *std.Io.Writer) !u8
     }
     const program = try std.process.executablePathAlloc(init.io, a);
     const home = homeOf(program) orelse return common.diagnose("the installer did not put {s} there, so it cannot replace it", .{program});
-    const script = client.get(a, releases ++ "/install.sh") catch |err| return unreachable_(err);
+    const windows = @import("builtin").os.tag == .windows;
+    const script = client.get(a, releases ++ if (windows) "/install.ps1" else "/install.sh") catch |err| return unreachable_(err);
     var env = try init.environ_map.clone(a);
     try env.put("BLAZE_HOME", home);
-    var child = try std.process.spawn(init.io, .{ .argv = &.{ "sh", "-c", script, "install.sh", "--version", latest, "--minimal" }, .environ_map = &env });
+    if (windows) for ([_][2]S{ .{ "BLAZE_VERSION", latest }, .{ "BLAZE_MINIMAL", "1" }, .{ "BLAZE_INSTALLER", script } }) |v| try env.put(v[0], v[1]);
+    const argv: []const S = if (windows) &.{ "powershell", "-NoProfile", "-Command", "Invoke-Expression $env:BLAZE_INSTALLER" } else &.{ "sh", "-c", script, "install.sh", "--version", latest, "--minimal" };
+    var child = try std.process.spawn(init.io, .{ .argv = argv, .environ_map = &env });
     const ended = try child.wait(init.io);
     return if (ended == .exited) ended.exited else 1;
 }

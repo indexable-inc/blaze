@@ -9,6 +9,141 @@ const ValueId = ssa.ValueId;
 const BlockId = ssa.BlockId;
 const NONE = ssa.NONE;
 
+const Replacement = union(enum) { none, operation, param: u8, forward };
+
+/// A call or intrinsic can leave a jump to a separate return block.
+/// Permit only the parameter list, an optional result and that return.
+fn singleOperation(f: *const ssa.Function) Replacement {
+    if ((f.attrs.inlining != .hint and f.attrs.inlining != .always) or f.attrs.cold or f.attrs.noreturn_ or f.ret_type.isPair()) return .none;
+    const n: usize = f.param_count;
+    if (f.blocks.items.len == 0 or f.blocks.items.len > 2 or f.insts.len < n + 2) return .none;
+    const ops = f.insts.items(.op);
+    for (ops[1..][0..n]) |op| if (op != .param) return .none;
+    const end = f.insts.get(ops.len - 1);
+    if (end.op != .ret) return .none;
+    var stop = ops.len - 1;
+    if (f.blocks.items.len == 2) {
+        if (stop < n + 3 or ops[stop - 1] != .block) return .none;
+        stop -= 2;
+        const jump = f.insts.get(stop);
+        if (jump.op != .jump or jump.aux != 1) return .none;
+    }
+    if (stop == n + 1) {
+        if (end.lhs == 0 or end.lhs > n or f.insts.items(.ty)[end.lhs] != f.ret_type) return .none;
+        if (!f.ret_type.isInt() and f.ret_type != .ptr) return .none;
+        return .{ .param = @intCast(end.lhs) };
+    }
+    if (stop != n + 2 or end.lhs != n + 1) return .none;
+    const result = f.insts.get(n + 1);
+    if (result.ty != f.ret_type) return .none;
+    if (result.op == .call) return .forward;
+    return if (result.op.isPureValue()) .operation else .none;
+}
+
+/// Follow only a direct projection. A second forwarder (including a
+/// recursive call) cannot qualify, independent of traversal order.
+fn forwarded(f: *const ssa.Function, funcs: []const ssa.Function, eligible: []const Replacement) ?ValueId {
+    const i = @as(usize, f.param_count) + 1;
+    const target = f.insts.items(.aux)[i];
+    if (target >= funcs.len or eligible[target] != .param) return null;
+    const callee = &funcs[target];
+    const args = f.callArgsOf(i);
+    if (args.len != callee.param_count or f.ret_type != callee.ret_type) return null;
+    for (args, callee.param_types[0..args.len]) |arg, ty| {
+        if (arg == 0 or arg > f.param_count or f.insts.items(.ty)[arg] != ty) return null;
+    }
+    return args[callee.insts.items(.aux)[eligible[target].param]];
+}
+
+/// Arena-backed view borrowing unchanged columns from the input. Always
+/// read a fixed set of callees per pass so traversal order cannot affect eligibility.
+pub fn inlineSingle(a: Allocator, module: *const Module) !Module {
+    var view = module.*;
+    view.functions = try module.functions.clone(a);
+    const funcs = module.functions.items;
+    const eligible = try a.alloc(Replacement, funcs.len);
+    defer a.free(eligible);
+    for (funcs, eligible) |*f, *ok| ok.* = singleOperation(f);
+    for (view.functions.items) |*caller| {
+        var shared = true;
+        var edges = @import("remap.zig").Edges{ .ops = caller.insts.items(.op) };
+        sites: while (edges.next(false)) |site| {
+            const id = caller.insts.items(.aux)[site];
+            if (id >= eligible.len or eligible[id] == .none or caller.unwinds(site)) continue;
+            const f = &funcs[id];
+            const args = caller.callArgsOf(site);
+            if (args.len != f.param_count or caller.insts.items(.ty)[site] != f.ret_type) continue;
+            var map: [ssa.MAX_PARAMS + 1]ValueId = undefined;
+            for (1..args.len + 1) |i| {
+                const arg = args[f.insts.items(.aux)[i]];
+                if (caller.insts.items(.ty)[arg] != f.insts.items(.ty)[i]) continue :sites;
+                map[i] = arg;
+            }
+            var result: Inst = switch (eligible[id]) {
+                .none => unreachable,
+                .operation => f.insts.get(args.len + 1),
+                .param => |v| .{ .op = .copy, .ty = f.ret_type, .lhs = v },
+                .forward => .{ .op = .copy, .ty = f.ret_type, .lhs = forwarded(f, funcs, eligible) orelse continue },
+            };
+            operands(&result, &map);
+            if (shared) {
+                caller.insts = try caller.insts.clone(a);
+                shared = false;
+            }
+            caller.insts.set(site, result);
+        }
+    }
+    try nativeExpressions(a, &view);
+    return view;
+}
+
+/// Tiny marked arithmetic expressions can contain literals and casts as
+/// well as the operation itself. Reuse the SSA remapper only for callers
+/// that need extra slots. The native view borrows all unchanged columns.
+fn nativeExpressions(a: Allocator, view: *Module) !void {
+    const funcs = view.functions.items;
+    var leaves = try l1.DenseBitset.init(a, funcs.len);
+    defer leaves.deinit(a);
+    var any = false;
+    for (funcs, 0..) |*f, id| {
+        if (f.blocks.items.len != 1 or (f.attrs.inlining != .hint and f.attrs.inlining != .always) or f.attrs.cold or f.attrs.noreturn_ or f.ret_type.isPair()) continue;
+        const n: usize = f.param_count;
+        if (f.insts.len < n + 4 or f.insts.len > n + 10) continue;
+        const end = f.insts.get(f.insts.len - 1);
+        if (end.op != .ret or end.lhs == NONE or end.lhs == 0 or f.insts.items(.ty)[end.lhs] != f.ret_type) continue;
+        for (f.insts.items(.op)[1 .. f.insts.len - 1]) |op| {
+            if (op != .param and !op.isPureValue()) break;
+        } else {
+            leaves.set(id);
+            any = true;
+        }
+    }
+    if (!any) return;
+    const graphs = try a.alloc(?Graph, funcs.len);
+    defer a.free(graphs);
+    @memset(graphs, null);
+    var scratch = std.heap.ArenaAllocator.init(a);
+    defer scratch.deinit();
+    callers: for (funcs, 0..) |*caller, id| {
+        if (caller.insts.len > 8192 or leaves.get(id)) continue;
+        var added: usize = 0;
+        var edges = @import("remap.zig").Edges{ .ops = caller.insts.items(.op) };
+        while (edges.next(false)) |site| {
+            if (!canInline(id, caller, site, leaves, graphs)) continue;
+            const f = &funcs[caller.insts.items(.aux)[site]];
+            const args = caller.callArgsOf(site);
+            if (args.len != f.param_count or caller.insts.items(.ty)[site] != f.ret_type) continue :callers;
+            for (args, 0..) |arg, i| if (caller.insts.items(.ty)[arg] != f.param_types[i]) continue :callers;
+            // A forward argument may require a copy. Charge every parameter.
+            added += f.insts.len - 3;
+            if (added > 128) continue :callers;
+        }
+        if (added == 0) continue;
+        _ = scratch.reset(.retain_capacity);
+        try rewrite(a, scratch.allocator(), view, id, added, leaves, graphs, .borrowed);
+    }
+}
+
 /// Inlines straight-line leaves and small control-flow graphs
 /// directly at call sites across the module, returning the number of inlined call sites.
 pub fn inlineSmallFunctions(allocator: Allocator, module: *Module, max_insts: usize) !u32 {
@@ -172,7 +307,7 @@ pub fn inlineSmallFunctionsTracked(allocator: Allocator, module: *Module, max_in
             growth[id] = added;
             n += 1;
         } else {
-            try rewrite(allocator, scratch, module, id, added, eligible, graphs);
+            try rewrite(allocator, scratch, module, id, added, eligible, graphs, .owned);
             graphs[id] = null;
         }
         total += count;
@@ -199,13 +334,13 @@ const Batch = struct {
     errors: []?anyerror,
 
     fn run(self: *Batch, id: usize, lane: usize, core: *driver.chase.CoreScratch) void {
-        rewrite(self.output.allocator(), core.allocator(), self.module, id, self.growth[id], self.eligible, self.graphs) catch |err| {
+        rewrite(self.output.allocator(), core.allocator(), self.module, id, self.growth[id], self.eligible, self.graphs, .owned) catch |err| {
             self.errors[lane] = err;
         };
     }
 };
 
-fn rewrite(allocator: Allocator, scratch: Allocator, module: *Module, id: usize, added: usize, eligible: l1.DenseBitset, graphs: []const ?Graph) !void {
+fn rewrite(allocator: Allocator, scratch: Allocator, module: *Module, id: usize, added: usize, eligible: l1.DenseBitset, graphs: []const ?Graph, ownership: enum { owned, borrowed }) !void {
     const caller = &module.functions.items[id];
     var result = caller.*;
     result.insts = .{};
@@ -312,7 +447,7 @@ fn rewrite(allocator: Allocator, scratch: Allocator, module: *Module, id: usize,
         result.insts.set(new, inst);
     }
     try @import("cfg.zig").rebuildPreds(allocator, &result);
-    caller.deinit(allocator);
+    if (ownership == .owned) caller.deinit(allocator);
     caller.* = result;
 }
 

@@ -1264,6 +1264,27 @@ test "rust.body an operator that no right side fits is refused as the operator, 
     try table.end();
 }
 
+test "rust.body indexing follows only the exposed Deref bound of impl Trait" {
+    var table: Table = .{ .after =
+        \\ #[lang="sized"] trait S{}
+        \\ #[lang="deref"] trait Deref{#[lang="deref_target"] type Target:?S;fn deref(&self)->&Self::Target;}
+        \\ #[lang="RangeTo"] struct To<T>{end:T}
+        \\ #[lang="index"] trait Index<I>{type Output:?S;fn index(&self,i:I)->&Self::Output;}
+        \\ impl Index<To<usize>> for [u8]{type Output=[u8];fn index(&self,i:To<usize>)->&[u8]{loop{}}}
+        \\ struct Text;
+        \\ impl Deref for Text{type Target=[u8];fn deref(&self)->&[u8]{loop{}}}
+        \\ trait Marker{} impl Marker for Text{}
+        \\ fn exposed()->impl Deref<Target=[u8]>{Text}
+        \\ fn hidden()->impl Marker{Text}
+    };
+    for ([_]Edition{ .rust2015, .rust2018, .rust2021, .rust2024 }) |edition| {
+        table.in.edition = edition;
+        table.row("fn f(n:usize){let x=exposed();let y:&[u8]=&x[..n];}", null);
+        table.row("fn f(n:usize){let x=hidden();let y:&[u8]=&x[..n];}", true);
+    }
+    try table.end();
+}
+
 test "rust.body a trait gives str its operators" {
     const defs = " #[lang=\"sized\"] trait S{} #[lang=\"eq\"] trait Eq<R:?S=Self>{fn eq(&self,r:&R)->bool;fn ne(&self,r:&R)->bool{loop{}}} impl Eq for str{fn eq(&self,r:&str)->bool{loop{}}}" ++
         " #[lang=\"partial_ord\"] trait Ord<R:?S=Self>{fn lt(&self,r:&R)->bool;}";
@@ -2687,4 +2708,35 @@ test "rust.types.solve text and format call the same non-const function" {
     try std.testing.expectEqual(.not_const, try checkIn(.blaze2027, header ++ "f\"text\"" ++ tail));
     for ([_]Edition{ .rust2024, .blaze, .blaze2027 }) |edition|
         try std.testing.expectEqual(.not_const, try checkIn(edition, header ++ "format!(\"text\")" ++ tail));
+}
+
+test "rust.body declarative attribute keeps derives and associated functions" {
+    var table: Table = .{
+        .in = .{ .dep = "#![feature(macro_attr)] #[macro_export] macro_rules! w { attr() ($($i:tt)*) => {$($i)*}; }" },
+        .before = "#![feature(macro_attr)] ",
+        .after = " #[lang=\"sized\"] trait Z{} #[lang=\"clone\"] #[rustc_diagnostic_item=\"Clone\"] trait Clone { fn clone(&self)->Self; } #[rustc_builtin_macro] macro Clone($i:item){}",
+    };
+    table.row("fn f(s:&S)->S{s.clone()} #[derive(Clone)] #[dep::w] struct S;", null);
+    table.row("fn f(s:&S)->S{s.clone()} #[dep::w] #[derive(Clone)] struct S;", null);
+    table.row("fn f(s:&S)->S{s.clone()} #[cfg_attr(all(),derive(Clone),dep::w)] struct S;", null);
+    table.row("fn f(s:&S)->S{s.clone()} #[dep::w] #[derive(Clone)] #[dep::w] struct S;", null);
+    table.row("fn f(s:&S)->S{s.clone()} #[dep::w] struct S;", true);
+    table.row("fn f()->u8{S::g()} struct S; impl S { #[dep::w] fn g()->u8{1} }", null);
+    table.row("fn f<T:A>()->u8{T::g()} trait A { #[dep::w] fn g()->u8; }", null);
+    try table.end();
+}
+
+test "rust.solve try_as_dyn requires an object without projection bounds" {
+    var t: Table = .{ .after =
+        \\ #[lang="sized"] trait Sized{}
+        \\ #[lang="try_as_dyn"] #[rustc_deny_explicit_impl] trait Marker<'a>{}
+        \\ trait Form{} trait With{type Part;} auto trait Send{}
+        \\ fn need<'a,T:Marker<'a>+?Sized>(){}
+    };
+    t.row("fn f(){need::<dyn Form>(); need::<dyn Form+Send>();}", null);
+    t.row("fn f(){need::<u8>();}", .unsatisfied_bound);
+    t.row("fn f(){need::<[u8]>();}", .unsatisfied_bound);
+    t.row("fn f(){need::<dyn With<Part=u8>>();}", .unsatisfied_bound);
+    t.items("impl Marker<'static> for u8{}", "E0322");
+    try t.end();
 }

@@ -161,6 +161,7 @@ pub struct EGraph<A: Allocator + Copy> {
 }
 
 impl<A: Allocator + Copy> Drop for EGraph<A> {
+    #[blaze::consumes]
     fn drop(&mut self) {
         let storage = Erased::new(self.alloc);
         with alloc = storage.handle() {

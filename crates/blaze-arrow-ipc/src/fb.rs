@@ -29,6 +29,7 @@ pub(crate) struct Builder<A: Allocator> {
 }
 
 impl<A: Allocator> Drop for Builder<A> {
+    #[blaze::consumes]
     fn drop(&mut self) {
         replace_linear(&mut self.rev, cap::Vec::new()).drop_with_fn(&self.storage, drop);
     }

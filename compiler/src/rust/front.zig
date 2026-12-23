@@ -20,7 +20,7 @@ const Lane = @import("scratch.zig").Lane;
 const library_digest = @import("../store/pins.zig").library_digest;
 
 pub fn pinned(a: A) !Str {
-    const home = std.mem.span(@import("../fast/os_fast.zig").getenv("HOME") orelse return error.MissingHome);
+    const home = @import("../fast/os_fast.zig").home() orelse return error.MissingHome;
     return std.fs.path.join(a, &.{ home, ".blaze", "library", library_digest, "library" });
 }
 
@@ -223,7 +223,11 @@ pub fn Front(comptime Above: type) type {
             // As in the library that rustc ships. Its debug assertions are not for the programs that use it, and without
             // the feature a panic does not name RUST_BACKTRACE.
             opts.profile = .release;
-            if (o.features.len == 0) opts.features = &.{"backtrace"};
+            if (o.features.len == 0) opts.features = if (std.mem.find(u8, o.target, "-windows-") == null) &.{"backtrace"} else &.{
+                "backtrace",
+                // Each import then names its DLL, so that nothing needs the import libraries of an SDK.
+                "windows_raw_dylib",
+            };
             return graph.plan(a, &cache, aggregate, opts);
         }
 

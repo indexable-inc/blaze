@@ -220,7 +220,7 @@ fn skip(w: *Io.Writer, f: check.Fault) Io.Writer.Error!void {
     switch (f.cause) {
         .script => {
             try w.writeAll("this crate needs the output of its build script, ");
-            if (f.left.len == 0) try w.writeAll("and blaze-host-worker, which confines scripts, is not installed beside blaze") else try w.print("which was refused: {s}", .{f.left});
+            if (f.left.len == 0) try w.writeAll(if (@import("builtin").os.tag == .windows) "and no build script runs on Windows yet" else "and blaze-host-worker, which confines scripts, is not installed beside blaze") else try w.print("which was refused: {s}", .{f.left});
         },
         .names => |code| if (code == .gap or code == .missing_library) try sentence(w, f) else {
             try sentence(w, f);
@@ -376,7 +376,7 @@ fn sentence(w: *Io.Writer, f: check.Fault) Io.Writer.Error!void {
             }
         },
         .flow => |code| return w.writeAll(switch (code) {
-            .lifetime => "a reference may not live long enough here",
+            .lifetime => if (f.through.len != 0) return w.print("the context cannot end `{s}` because the lifetimes do not match", .{f.through}) else "a reference may not live long enough here",
             .bound => "what this holds while it is suspended does not meet a bound",
             .mismatched => "the types differ in the lifetimes of a `for<..>` within them",
             .uninitialized => "this is used before it has a value on every path",

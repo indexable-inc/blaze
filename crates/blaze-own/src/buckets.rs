@@ -293,6 +293,7 @@ impl<'a, T, const K: usize> BucketBuilder<'a, T, K> {
 }
 
 impl<T, const K: usize> Drop for BucketBuilder<'_, T, K> {
+    #[blaze::consumes]
     fn drop(&mut self) {
         crate::replace_linear(&mut self.tagged, CompactVec::new()).drop_in_bump();
     }

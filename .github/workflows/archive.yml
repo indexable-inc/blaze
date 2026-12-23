@@ -5,7 +5,7 @@ name: archive
 on:
   push:
     branches: [main]
-    paths: ['compiler/tools/release/**', 'compiler/src/cli/older.zig', 'compiler/src/store/pins.zig', 'compiler/src/project/inputs.zig', 'compiler/library.patch', 'compiler/build.zig', 'compiler/src/rust/host/**', 'compiler/src/macro_host_main.zig', 'compiler/src/host_tool_main.zig', 'compiler/src/project/scripts.zig', '.github/workflows/archive.yml', '.github/workflows/release.yaml']
+    paths: ['compiler/tools/release/**', 'compiler/src/cli/older.zig', 'compiler/src/store/pins.zig', 'compiler/src/project/inputs.zig', 'compiler/library.patch', 'compiler/build.zig', 'compiler/src/rust/host/**', 'compiler/src/macro_host_main.zig', 'compiler/src/host_tool_main.zig', 'compiler/src/project/scripts.zig', 'compiler/src/project/confined.zig', 'site/install.ps1', '.github/workflows/archive.yml', '.github/workflows/release.yaml']
   workflow_call:
     inputs:
       version:
@@ -28,18 +28,25 @@ jobs:
           - { os: macos-15, triple: aarch64-apple-darwin, target: aarch64-macos }
           - { os: ubuntu-24.04-arm, triple: aarch64-unknown-linux-gnu, target: aarch64-linux-gnu.2.34 }
           - { os: ubuntu-24.04, triple: x86_64-unknown-linux-gnu, target: x86_64-linux-gnu.2.34 }
+          - { os: windows-2025, triple: x86_64-pc-windows-msvc, target: x86_64-windows-gnu }
     runs-on: ${{ matrix.os }}
     env:
       VERSION: ${{ inputs.version || '0.0.0' }}
       TRIPLE: ${{ matrix.triple }}
     defaults:
       run:
+        shell: bash
         working-directory: compiler
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
       - uses: ./.github/actions/zig
+      # The tar of Git's bash takes C: for the name of a machine.
+      - run: echo "T=$(cygpath -u "$RUNNER_TEMP")" >> "$GITHUB_ENV"
+        if: runner.os == 'Windows'
+      - run: echo "T=$RUNNER_TEMP" >> "$GITHUB_ENV"
+        if: runner.os != 'Windows'
       - name: Build
         # For a named target Zig has headers of its own, which lack a part of the macOS SDK that the script tools need.
         run: |
@@ -56,18 +63,44 @@ jobs:
           zig build release -- library library.patch "$RUNNER_TEMP/native"
           into="$HOME/.blaze/library/$(sed -n 's/.*library_digest = "\(.*\)";/\1/p' src/store/pins.zig)"
           mkdir -p "$into" "$HOME/.blaze/zig"
-          tar -xzf "$RUNNER_TEMP"/native/library-*.tar.gz -C "$into"
-          ln -s "$(dirname "$(command -v zig)")" "$HOME/.blaze/zig/$(zig version)"
-      - name: Use it as a new user does
+          tar -xzf "$T"/native/library-*.tar.gz -C "$into"
+          # Windows gives no user links, and nothing there asks for Zig yet.
+          [ "$RUNNER_OS" = Windows ] || ln -s "$(dirname "$(command -v zig)")" "$HOME/.blaze/zig/$(zig version)"
+      - name: Install it with install.ps1
+        if: runner.os == 'Windows'
+        shell: powershell
         run: |
-          mkdir "$RUNNER_TEMP/installed"
-          tar -xzf "$RUNNER_TEMP/out/blaze-v$VERSION-$TRIPLE.tar.gz" -C "$RUNNER_TEMP/installed" --strip-components 1
+          $www = "$env:RUNNER_TEMP\www"
+          New-Item -ItemType Directory "$www\channels", "$www\v$env:VERSION" | Out-Null
+          $file = "blaze-v$env:VERSION-$env:TRIPLE.tar.gz"
+          Copy-Item "$env:RUNNER_TEMP\out\$file" "$www\v$env:VERSION\"
+          Set-Content "$www\channels\stable" $env:VERSION
+          $sum = (Get-FileHash "$env:RUNNER_TEMP\out\$file").Hash.ToLowerInvariant()
+          Set-Content "$www\v$env:VERSION\SHA256SUMS" "$('0' * 64)  $file"
+          $server = Start-Process python -ArgumentList '-m', 'http.server', '8765', '--bind', '127.0.0.1', '--directory', $www -PassThru -NoNewWindow
+          Start-Sleep 3
+          $env:BLAZE_RELEASES = 'http://127.0.0.1:8765'
+          $wrong = try { Get-Content -Raw ..\site\install.ps1 | Invoke-Expression; 'installed' } catch { "$_" }
+          if ($wrong -notmatch 'checksum' -or (Test-Path "$HOME\.blaze\bin\blaze.exe")) { throw "a wrong checksum: $wrong" }
+          Set-Content "$www\v$env:VERSION\SHA256SUMS" "$sum  $file"
+          # Twice: the second replaces the first.
+          foreach ($time in 1, 2) { Get-Content -Raw ..\site\install.ps1 | Invoke-Expression }
+          $path = (Get-Item HKCU:\Environment).GetValue('Path', '', 'DoNotExpandEnvironmentNames')
+          if (@($path -split ';' | Where-Object { $_ -eq "$HOME\.blaze\bin" }).Count -ne 1) { throw "PATH: $path" }
+          if (Get-ChildItem -Force "$HOME\.blaze" -Filter '.install.*') { throw 'temporary files stay' }
+          Stop-Process $server
+      - name: Install it
+        if: runner.os != 'Windows'
+        run: |
+          mkdir "$T/installed"
+          tar -xzf "$T/out/blaze-v$VERSION-$TRIPLE.tar.gz" -C "$T/installed" --strip-components 1
           mkdir "$HOME/.blaze/bin"
-          if [ -d "$RUNNER_TEMP/installed/toolchain" ]; then mv "$RUNNER_TEMP/installed/toolchain" "$HOME/.blaze/"; fi
-          mv "$RUNNER_TEMP"/installed/* "$HOME/.blaze/bin/"
-          zig build release -- installed "$HOME/.blaze/bin/blaze" "$VERSION" "$RUNNER_TEMP/use"
+          if [ -d "$T/installed/toolchain" ]; then mv "$T/installed/toolchain" "$HOME/.blaze/"; fi
+          mv "$T"/installed/* "$HOME/.blaze/bin/"
+      - name: Use it as a new user does
+        run: zig build release -- installed "$HOME/.blaze/bin/blaze${{ runner.os == 'Windows' && '.exe' || '' }}" "$VERSION" "$RUNNER_TEMP/use"
       - name: No command goes to the older compiler without need
-        if: always() && matrix.triple != 'x86_64-unknown-linux-gnu'
+        if: always() && !startsWith(matrix.triple, 'x86_64-')
         # Ubuntu lets no user make the namespaces that the older compiler's `ci` tests in. Other systems do.
         run: |
           if [ "$RUNNER_OS" = Linux ]; then sudo sysctl kernel.apparmor_restrict_unprivileged_userns=0; fi

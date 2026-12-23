@@ -26,9 +26,9 @@ blaze's home (docs/plan/design/bottom.md, "The commands"). No `cargo build` and 
 
 - `blaze run` and `blaze test` take `-p` and `--bin` as cargo does: `run` passes what follows
   `--` to your program, and `test` runs and reports the tests. `run` also takes a package
-  of GitHub: `blaze run github:BurntSushi/ripgrep -- "text"` searches the folder you are in with the newest ripgrep.
-  Your own program may use the network and write to its package and a temporary folder. One of GitHub only reads your
-  folder and has no network, unless you add `--grant net`, `--grant fs=ro:PATH` or `--grant fs=rw:PATH` before `--`.
+  from GitHub. For example, `blaze run github:BurntSushi/ripgrep --grant fs=ro:. -- text .` searches the current folder.
+  Local programs can use the network and write inside their package and temporary directory. Fetched programs need
+  [explicit runtime grants](blazepkgs.md#grant-access) for working files, stdin and the network.
 - `blaze check` reports the errors and makes no code.
 - `blaze build` writes a JIT-on-call executable; `--release` a standalone PGO-optimized one.
 
@@ -60,7 +60,7 @@ Plain cargo does not build through blaze: `blaze` is the only way in.
 ## What works and what doesn't yet
 
 - **Platforms.** macOS on Apple silicon and Linux ARM64 first; Linux x86-64 has a release build, and CI runs no test on it.
-  Intel Macs and Windows are not supported.
+  [Windows x86-64](install.md#windows) runs no build scripts or procedural macros yet. Intel Macs are not supported.
 - **One Rust version, the latest nightly.** blaze builds with the dated nightly it pins
   (`tools/pins/toolchain`, bumped by hand) whatever toolchain the project pins. Stable code and
   `#![feature(...)]` code both build; code that needs what that nightly lacks, such as a feature

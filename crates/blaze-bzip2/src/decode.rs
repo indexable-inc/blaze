@@ -204,6 +204,7 @@ pub struct PlantedDecoder<A: Allocator, P> {
 }
 
 impl<A: Allocator, P> Drop for PlantedDecoder<A, P> {
+    #[blaze::consumes]
     fn drop(&mut self) {
         replace_linear(&mut self.tt, Vec::new()).drop_with_fn(&self.storage, drop);
         replace_linear(&mut self.selectors, Vec::new()).drop_with_fn(&self.storage, drop);

@@ -100,7 +100,7 @@ fn dead(pid: u32) !bool {
     if (pid == 0) return error.InvalidLeasePid;
     if (builtin.os.tag == .windows) {
         // PROCESS_QUERY_LIMITED_INFORMATION. Access denied is not proof of death.
-        const process = Disk.OpenProcess(0x1000, .FALSE, pid) orelse return std.os.windows.GetLastError() == .INVALID_PARAMETER;
+        const process = os_fast.Win.OpenProcess(0x1000, .FALSE, pid) orelse return std.os.windows.GetLastError() == .INVALID_PARAMETER;
         std.os.windows.CloseHandle(process);
         return false;
     }

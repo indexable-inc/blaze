@@ -494,8 +494,7 @@ impl DropWith<Alloc<'_>> for EcsQueryAst<'_> {
 
 struct DslCursor<'a> {
     src: &'a str,
-    bytes: &'a [u8],
-    pos: usize,
+    rest: &'a str,
 }
 
 impl<'a> DslCursor<'a> {
@@ -504,29 +503,41 @@ impl<'a> DslCursor<'a> {
         if src.len() > MAX_DSL_BYTES {
             return Err(EcsQueryError::InputTooLarge { bytes: src.len(), max: MAX_DSL_BYTES });
         }
-        Ok(Self { src, bytes: src.as_bytes(), pos: 0 })
+        Ok(Self { src, rest: src })
+    }
+
+    #[inline]
+    fn pos(&self) -> usize {
+        self.src.len().abs_diff(self.rest.len())
+    }
+
+    #[inline]
+    fn advance(&mut self) {
+        let mut chars = self.rest.chars();
+        let _ = chars.next();
+        self.rest = chars.as_str();
     }
 
     #[inline]
     fn pos_u32(&self) -> u32 {
-        u32::try_from(self.pos).unwrap_or(u32::MAX)
+        u32::try_from(self.pos()).unwrap_or(u32::MAX)
     }
 
     #[inline]
     fn peek(&self) -> Option<u8> {
-        self.bytes.get(self.pos).copied()
+        self.rest.as_bytes().first().copied()
     }
 
     #[inline]
     fn peek2(&self) -> Option<u8> {
-        self.bytes.get(self.pos.saturating_add(1)).copied()
+        self.rest.as_bytes().get(1).copied()
     }
 
     fn skip_ws_and_comments(&mut self) {
         loop {
             while let Some(b) = self.peek() {
                 if matches!(b, b' ' | b'\t' | b'\r' | b'\n') {
-                    self.pos += 1;
+                    self.advance();
                 } else {
                     break;
                 }
@@ -535,7 +546,7 @@ impl<'a> DslCursor<'a> {
                 || (self.peek() == Some(b'/') && self.peek2() == Some(b'/'))
             {
                 while let Some(b) = self.peek() {
-                    self.pos += 1;
+                    self.advance();
                     if b == b'\n' {
                         break;
                     }
@@ -549,14 +560,14 @@ impl<'a> DslCursor<'a> {
     #[inline]
     fn is_eof(&mut self) -> bool {
         self.skip_ws_and_comments();
-        self.pos >= self.bytes.len()
+        self.rest.is_empty()
     }
 
     #[inline]
     fn eat_byte(&mut self, expected: u8) -> bool {
         self.skip_ws_and_comments();
         if self.peek() == Some(expected) {
-            self.pos += 1;
+            self.advance();
             true
         } else {
             false
@@ -567,7 +578,8 @@ impl<'a> DslCursor<'a> {
     fn eat_two(&mut self, a: u8, b: u8) -> bool {
         self.skip_ws_and_comments();
         if self.peek() == Some(a) && self.peek2() == Some(b) {
-            self.pos += 2;
+            self.advance();
+            self.advance();
             true
         } else {
             false
@@ -579,7 +591,7 @@ impl<'a> DslCursor<'a> {
         let start = self.pos_u32();
         match self.peek() {
             Some(b) if b == expected => {
-                self.pos += 1;
+                self.advance();
                 Ok(())
             }
             Some(_) => Err(self.unexpected_token(label, start)),
@@ -609,26 +621,26 @@ impl<'a> DslCursor<'a> {
     }
 
     fn peek_token_preview(&self) -> &'a str {
-        let rest = self.src.get(self.pos..).unwrap_or("");
-        let mut end = 0usize;
-        for (idx, ch) in rest.char_indices() {
-            if idx == 0 {
-                end = ch.len_utf8();
-                if !is_ident_start_byte(u32::from(ch)) {
-                    break;
+        let mut end = self.rest.len();
+        let mut chars = self.rest.char_indices();
+        if let Some((_, first)) = chars.next() {
+            if is_ident_start_byte(u32::from(first)) {
+                for (idx, ch) in chars {
+                    if !is_ident_continue_byte(u32::from(ch)) {
+                        end = idx;
+                        break;
+                    }
                 }
-            } else if is_ident_continue_byte(u32::from(ch)) {
-                end = idx + ch.len_utf8();
             } else {
-                break;
+                end = first.len_utf8();
             }
         }
-        rest.get(..end).unwrap_or("")
+        self.rest.get(..end).unwrap_or("")
     }
 
     fn parse_ident(&mut self, expected: &'static str) -> Result<(&'a str, DslSpan), EcsQueryError> {
         self.skip_ws_and_comments();
-        let start = self.pos;
+        let start = self.pos();
         let Some(first) = self.peek() else {
             let p = self.pos_u32();
             return Err(EcsQueryError::UnexpectedEof { expected, span: DslSpan::new(p, p) });
@@ -636,17 +648,17 @@ impl<'a> DslCursor<'a> {
         if !is_ident_start_byte(u32::from(first)) {
             return Err(self.unexpected_token(expected, self.pos_u32()));
         }
-        self.pos += 1;
+        self.advance();
         while let Some(b) = self.peek() {
             if is_ident_continue_byte(u32::from(b)) {
-                self.pos += 1;
+                self.advance();
             } else {
                 break;
             }
         }
         let s = u32::try_from(start).unwrap_or(u32::MAX);
         let e = self.pos_u32();
-        let text = self.src.get(start..self.pos).unwrap_or("");
+        let text = self.src.get(start..self.pos()).unwrap_or("");
         Ok((text, DslSpan::new(s, e)))
     }
 
@@ -657,10 +669,10 @@ impl<'a> DslCursor<'a> {
         expected: &'static str,
     ) -> Result<(&'a str, DslSpan), EcsQueryError> {
         self.skip_ws_and_comments();
-        let start = self.pos;
+        let start = self.pos();
         let (_, first_span) = self.parse_ident(expected)?;
-        while self.peek() == Some(b':') && self.peek2() == Some(b':') {
-            self.pos += 2;
+        while let Some(rest) = self.rest.strip_prefix("::") {
+            self.rest = rest;
             let seg_pos = self.pos_u32();
             let Some(next) = self.peek() else {
                 return Err(EcsQueryError::UnexpectedEof {
@@ -673,7 +685,7 @@ impl<'a> DslCursor<'a> {
             }
             self.parse_ident("path segment after `::`")?;
         }
-        let end = self.pos;
+        let end = self.pos();
         let text = self.src.get(start..end).unwrap_or("");
         Ok((text, DslSpan::new(first_span.start, self.pos_u32())))
     }
@@ -857,7 +869,7 @@ fn parse_single_term<'a>(cur: &mut DslCursor<'a>) -> Result<EcsQueryTerm<'a>, Ec
                 (parsed, access_label(parsed))
             }
             Some(op @ (b'!' | b'?')) => {
-                cur.pos += 1;
+                cur.advance();
                 if oper.is_some() {
                     return Err(EcsQueryError::InvalidModifier {
                         modifier: TextHead::of(if op == b'!' { "!" } else { "?" }),
@@ -869,7 +881,7 @@ fn parse_single_term<'a>(cur: &mut DslCursor<'a>) -> Result<EcsQueryTerm<'a>, Ec
                 continue;
             }
             Some(b'&') => {
-                cur.pos += 1;
+                cur.advance();
                 cur.skip_ws_and_comments();
                 if try_eat_keyword(cur, "mut") {
                     (TermAccess::InOut, "&mut")
@@ -984,13 +996,13 @@ fn try_parse_directive_arg<'a>(
     cur: &mut DslCursor<'a>,
     directive: &'static str,
 ) -> Result<Option<&'a str>, EcsQueryError> {
-    let saved = cur.pos;
+    let saved = cur.rest;
     if !try_eat_keyword(cur, directive) {
         return Ok(None);
     }
     cur.skip_ws_and_comments();
     if cur.peek() != Some(b'(') {
-        cur.pos = saved;
+        cur.rest = saved;
         return Ok(None);
     }
     cur.expect_byte(b'(', "`(`")?;
@@ -1010,20 +1022,17 @@ fn access_label(access: TermAccess) -> &'static str {
 
 fn try_eat_keyword(cur: &mut DslCursor<'_>, kw: &str) -> bool {
     cur.skip_ws_and_comments();
-    let rest = cur.src.get(cur.pos..).unwrap_or("");
-    if !rest.starts_with(kw) {
+    let Some(after) = cur.rest.strip_prefix(kw) else {
         return false;
-    }
-    let after_pos = cur.pos.saturating_add(kw.len());
-    let after = cur.bytes.get(after_pos).copied();
-    if after.is_some_and(|b| is_ident_continue_byte(u32::from(b))) {
+    };
+    if after.as_bytes().first().is_some_and(|&b| is_ident_continue_byte(u32::from(b))) {
         return false;
     }
     // Do not consume `mut` when it is the leading segment of a scoped path (`mut::Position`).
-    if after == Some(b':') && cur.bytes.get(after_pos.saturating_add(1)) == Some(&b':') {
+    if after.starts_with("::") {
         return false;
     }
-    cur.pos = after_pos;
+    cur.rest = after;
     true
 }
 
@@ -1061,7 +1070,7 @@ fn parse_pair_elem<'a>(
     cur.skip_ws_and_comments();
     match cur.peek() {
         Some(b'*') => {
-            cur.pos += 1;
+            cur.advance();
             Ok(PairElem::Wildcard)
         }
         Some(b'$') => {
@@ -1355,7 +1364,8 @@ impl EcsSchema {
 
     fn push_item(&mut self, name: &str, kind: EcsItemKind) -> Result<(), EcsQueryError>
     using alloc: Alloc<'_> {
-        if self.names.len() >= MAX_SCHEMA_ITEMS {
+        let index = self.names.len();
+        if index >= MAX_SCHEMA_ITEMS {
             return Err(EcsQueryError::TooManySchemaItems { max: MAX_SCHEMA_ITEMS });
         }
         if self.lookup(name).is_some() {
@@ -1372,7 +1382,6 @@ impl EcsSchema {
             self.text.truncate(saved_text);
             return Err(EcsQueryError::AllocFailed);
         }
-        let index = self.names.len() - 1;
         if self.by_name.try_insert(TypeKey::of_named(name), index).is_err() {
             let _ = self.kinds.pop();
             let _ = self.names.pop();
@@ -2182,26 +2191,17 @@ using alloc: Alloc<'_> {
 
 fn push_u64_decimal(out: &mut cap::Vec<u8>, mut v: u64) -> Result<(), AllocFailure>
 using alloc: Alloc<'_> {
-    let mut digits = [0u8; 20];
-    let mut len = 0usize;
-    if v == 0 {
-        return out.try_extend_from_slice(b"0");
-    }
-    while v > 0 {
-        let d = u8::try_from(v % 10).unwrap_or(0);
-        if let Some(slot) = digits.get_mut(len) {
-            *slot = b'0' + d;
-            len += 1;
-        }
+    let mut digits = [b' '; 20];
+    for slot in digits.iter_mut().rev() {
+        // A decimal remainder fits in the low nibble of an ASCII digit.
+        let [digit, ..] = (v % 10).to_le_bytes();
+        *slot = b'0' | digit;
         v /= 10;
-    }
-    while len > 0 {
-        len -= 1;
-        if let Some(&ch) = digits.get(len) {
-            out.try_extend_from_slice(&[ch])?;
+        if v == 0 {
+            break;
         }
     }
-    Ok(())
+    out.try_extend_from_slice(digits.trim_ascii_start())
 }
 
 // ---------------------------------------------------------------------------
@@ -2857,14 +2857,16 @@ impl CachedDslQuery {
         }
         let wildcard = world.wildcard();
         let prefab_tag = world.prefab();
-        for table in tables.iter().skip(self.last_table_count) {
+        for i in self.last_table_count..tables.len() {
+            let table = &tables[i];
+            let inspected = i + 1;
             if (self.compiled.include_prefabs || !table.has_id(Id::Tag(prefab_tag)))
                 && table_passes_static_steps(table, &self.compiled, wildcard)
             {
                 self.matched_tables
                     .try_push(table.id())?;
             }
-            self.last_table_count += 1;
+            self.last_table_count = inspected;
         }
         Ok(())
     }
@@ -3867,7 +3869,7 @@ impl<'a> World<'a> {
                             CompiledOp::OptionalCheck => {
                                 next_vars.try_extend_from_slice(frame_v)?;
                                 next_trav.try_extend_from_slice(frame_t)?;
-                                next_frame_count += 1;
+                                next_frame_count = next_frame(next_frame_count)?;
                             }
                             CompiledOp::NotId {
                                 subject,
@@ -3891,7 +3893,7 @@ impl<'a> World<'a> {
                                 )? {
                                     next_vars.try_extend_from_slice(frame_v)?;
                                     next_trav.try_extend_from_slice(frame_t)?;
-                                    next_frame_count += 1;
+                                    next_frame_count = next_frame(next_frame_count)?;
                                 }
                             }
                             CompiledOp::NotPair {
@@ -3929,7 +3931,7 @@ impl<'a> World<'a> {
                                 )? {
                                     next_vars.try_extend_from_slice(frame_v)?;
                                     next_trav.try_extend_from_slice(frame_t)?;
-                                    next_frame_count += 1;
+                                    next_frame_count = next_frame(next_frame_count)?;
                                 }
                             }
                             CompiledOp::RequireId {
@@ -3980,7 +3982,7 @@ impl<'a> World<'a> {
                                 if matched_id {
                                     next_vars.try_extend_from_slice(frame_v)?;
                                     next_trav.try_extend_from_slice(frame_t)?;
-                                    next_frame_count += 1;
+                                    next_frame_count = next_frame(next_frame_count)?;
                                 }
                             }
                             CompiledOp::BindPair { subject, binding } => {
@@ -3988,17 +3990,15 @@ impl<'a> World<'a> {
                                 else {
                                     continue;
                                 };
-                                let remaining = MAX_DSL_MATCH_FRAMES.saturating_sub(next_frame_count);
-                                let produced = eval_bind_pair_step(
+                                next_frame_count = eval_bind_pair_step(
                                     self,
                                     subj_ent,
                                     binding,
-                                    remaining,
+                                    next_frame_count,
                                     (frame_v, frame_t),
                                     &mut next_vars,
                                     &mut next_trav,
                                 )?;
-                                next_frame_count = next_frame_count.saturating_add(produced);
                             }
                             CompiledOp::OrGroup { start, len, .. } => {
                                 let lo = u32_to_usize(start);
@@ -4018,7 +4018,7 @@ impl<'a> World<'a> {
                                 if any_ok {
                                     next_vars.try_extend_from_slice(frame_v)?;
                                     next_trav.try_extend_from_slice(frame_t)?;
-                                    next_frame_count += 1;
+                                    next_frame_count = next_frame(next_frame_count)?;
                                 }
                             }
                             CompiledOp::TraverseComponent {
@@ -4056,7 +4056,7 @@ impl<'a> World<'a> {
                                 {
                                     *slot = found.unwrap_or(Entity::NULL);
                                 }
-                                next_frame_count += 1;
+                                next_frame_count = next_frame(next_frame_count)?;
                             }
                         }
                     }
@@ -4432,12 +4432,21 @@ using alloc: Alloc<'_> {
     }
 }
 
+fn next_frame(count: usize) -> Result<usize, EcsQueryError> {
+    if count >= MAX_DSL_MATCH_FRAMES {
+        return Err(EcsQueryError::Ecs(EcsError::TraversalBoundExceeded {
+            limit: MAX_DSL_MATCH_FRAMES,
+        }));
+    }
+    Ok(count + 1)
+}
+
 // flat scratch buffers avoid intermediate heap structs
 fn eval_bind_pair_step(
     world: &World<'_>,
     subject: Entity,
     binding: PairBinding,
-    max_emit: usize,
+    mut emitted: usize,
     (frame_v, frame_t): (&[Entity], &[Entity]),
     next_vars: &mut cap::Vec<Entity>,
     next_trav: &mut cap::Vec<Entity>,
@@ -4446,14 +4455,13 @@ using alloc: Alloc<'_> {
     let PairBinding { rel: rel_elem, target: target_elem, any_only, rel_is_sparse } = binding;
     let (tid, _) = world.entity_table(subject)?;
     let table = world.table(tid)?;
-    let mut emitted = 0usize;
 
-    let mut try_emit_pair = |r: Entity, t: Entity, count: usize| -> Result<bool, EcsQueryError> {
+    let mut try_emit_pair = |r: Entity, t: Entity, count: usize| -> Result<Option<usize>, EcsQueryError> {
         let mut rel_bind: Option<(usize, Entity)> = None;
         match rel_elem {
             CompiledPairElem::Concrete(expected) => {
                 if r != expected {
-                    return Ok(false);
+                    return Ok(None);
                 }
             }
             CompiledPairElem::Var(slot) => {
@@ -4462,7 +4470,7 @@ using alloc: Alloc<'_> {
                 if existing.is_null() {
                     rel_bind = Some((idx, r));
                 } else if existing != r {
-                    return Ok(false);
+                    return Ok(None);
                 }
             }
             CompiledPairElem::Wildcard | CompiledPairElem::Any => {}
@@ -4472,31 +4480,27 @@ using alloc: Alloc<'_> {
         match target_elem {
             CompiledPairElem::Concrete(expected) => {
                 if t != expected {
-                    return Ok(false);
+                    return Ok(None);
                 }
             }
             CompiledPairElem::Var(slot) => {
                 let idx = usize::from(slot);
                 // Check consistency if the SAME `$var` appears in both slots `($x, $x)`.
                 if rel_bind.is_some_and(|(r_idx, r_val)| r_idx == idx && r_val != t) {
-                    return Ok(false);
+                    return Ok(None);
                 }
                 let existing = frame_v.get(idx).copied().unwrap_or(Entity::NULL);
                 if existing.is_null() {
                     tgt_bind = Some((idx, t));
                 } else if existing != t {
-                    return Ok(false);
+                    return Ok(None);
                 }
             }
             CompiledPairElem::Wildcard | CompiledPairElem::Any => {}
         }
 
         // Check the limit after matching, before allocating or writing an excess frame.
-        if count >= max_emit {
-            return Err(EcsQueryError::Ecs(EcsError::TraversalBoundExceeded {
-                limit: MAX_DSL_MATCH_FRAMES,
-            }));
-        }
+        let next = next_frame(count)?;
         let out_v_start = next_vars.len();
         with alloc = alloc {
             next_vars.try_extend_from_slice(frame_v)?;
@@ -4507,13 +4511,13 @@ using alloc: Alloc<'_> {
             let slot = next_vars.get_mut(index).ok_or(EcsQueryError::AllocFailed)?;
             *slot = val;
         }
-        Ok(true)
+        Ok(Some(next))
     };
 
     if let (true, CompiledPairElem::Concrete(rel_ent)) = (rel_is_sparse, rel_elem) {
         for t in world.relation_targets(subject, rel_ent)? {
-            if try_emit_pair(rel_ent, t, emitted)? {
-                emitted += 1;
+            if let Some(next) = try_emit_pair(rel_ent, t, emitted)? {
+                emitted = next;
                 if any_only {
                     return Ok(emitted);
                 }
@@ -4538,8 +4542,8 @@ using alloc: Alloc<'_> {
     // Dynamic relations can match both table pairs and non-fragmenting pairs.
     let sparse = if rel_is_sparse { Some(world.sparse_pairs_for(subject)) } else { None };
     for (r, t) in pairs.chain(sparse.into_iter().flatten()) {
-        if try_emit_pair(r, t, emitted)? {
-            emitted += 1;
+        if let Some(next) = try_emit_pair(r, t, emitted)? {
+            emitted = next;
             if any_only {
                 return Ok(emitted);
             }
@@ -4562,17 +4566,16 @@ using alloc: Alloc<'_> {
     visited.try_insert(start).map_err(|r| EcsError::Alloc(r.why))?;
     queue.try_push(start)?;
     let step_cap = world.live_count().saturating_add(1).min(MAX_TRAVERSAL_DEPTH);
-    let mut head = 0usize;
     let mut steps = 0usize;
 
-    while let Some(&cur) = queue.as_slice().get(head) {
-        head += 1;
+    for head in 0..usize::MAX {
+        let Some(&cur) = queue.as_slice().get(head) else { break };
         // An excluded root seeds the search but never consumes a traversal step.
         if include_self || cur != start {
-            steps += 1;
-            if steps > step_cap {
+            if steps >= step_cap {
                 return Err(EcsQueryError::Ecs(EcsError::TraversalBoundExceeded { limit: step_cap }));
             }
+            steps += 1;
             let (tid, row) = world.entity_table(cur)?;
             let table = world.table(tid)?;
             if world.is_sparse_comp(cid) {
@@ -4652,6 +4655,45 @@ mod tests {
         s.register_relation("Eats", false, false)?;
         s.register_entity("Bob")?;
         Ok(LinearGuard::dismiss(s))
+    }
+
+    #[test]
+    fn frame_budget_accepts_exact_fill_and_rejects_excess() -> Result<(), EcsQueryError> {
+        use super::{MAX_DSL_MATCH_FRAMES, next_frame};
+        let mut count = 0;
+        for _ in 0..MAX_DSL_MATCH_FRAMES {
+            count = next_frame(count)?;
+        }
+        assert_eq!(count, MAX_DSL_MATCH_FRAMES);
+        assert!(matches!(
+            next_frame(count),
+            Err(EcsQueryError::Ecs(EcsError::TraversalBoundExceeded { limit: MAX_DSL_MATCH_FRAMES }))
+        ));
+        Ok(())
+    }
+
+    #[test]
+    fn cursor_tracks_byte_spans_across_comments_and_scopes() -> Result<(), EcsQueryError> {
+        let mut cur = super::DslCursor::new("// λ\nmut::X2界")?;
+        assert!(!super::try_eat_keyword(&mut cur, "mut"));
+        let (name, span) = cur.parse_scoped_ident("component")?;
+        assert_eq!(name, "mut::X2");
+        assert_eq!(span.start, 6);
+        assert_eq!(span.len, 7);
+        assert_eq!(cur.peek_token_preview(), "界");
+        Ok(())
+    }
+
+    #[test]
+    fn decimal_row_lengths_cover_full_width() -> Result<(), EcsQueryError> {
+        let alloc = test_alloc();
+        with alloc = alloc {
+            let mut out = query_guard(cap::Vec::<u8>::new(), alloc);
+            super::push_u64_decimal(&mut out, 0)?;
+            super::push_u64_decimal(&mut out, u64::MAX)?;
+            assert_eq!(out.as_slice(), b"018446744073709551615");
+        }
+        Ok(())
     }
 
     #[test]

@@ -11,7 +11,6 @@ const ty = @import("../types/ty.zig");
 const Ty = ty.Ty;
 const Def = ids.Def;
 const A = std.mem.Allocator;
-const Shapes = @import("check/shapes.zig").Shapes;
 
 /// How one binding type provides the context of one value type.
 const Way = struct { callee: Ty, context: Ty, by: ?g.BorrowKind, deref: bool };
@@ -27,8 +26,6 @@ pub fn collect(solver: anytype, behavior: anytype, held: anytype, bindings: []co
     var out: Ways = .empty;
     const tr = q.lang(.drop_with) orelse return out;
     var method: ?Def = null;
-    // Only `local` and `place` read the body.
-    var shapes: Shapes = .{ .a = a, .ts = ts, .b = undefined };
     var it = behavior.iterator();
     while (it.next()) |entry| {
         const value = entry.key_ptr.*;
@@ -65,22 +62,16 @@ pub fn collect(solver: anytype, behavior: anytype, held: anytype, bindings: []co
                 // An erased context matches `&'static C`, which no binding is known to hold.
                 const wanted = ts.get(ts.items(header.args)[1].term());
                 if (wanted == .ref and ts.tag(wanted.ref.region) == .re_static) continue;
-                // The body's types carry no regions, so nothing here could
-                // compare a loan of the value with one of its context.
-                const inner = if (ts.tag(way.context) == .ref) ts.get(way.context).ref.ty else way.context;
-                if (try shapes.holds(value) or try shapes.holds(inner)) return error.GapTeardownBrand;
-                for (try q.predicates(chosen.def)) |p| if (ts.tag(p) == .outlives_region) return error.GapTeardownBrand;
-                for (ts.items(header.args), 0..) |arg, i| {
-                    var t = arg.term();
-                    if (i == 1 and ts.tag(t) == .ref) t = ts.get(t).ref.ty;
-                    if (ts.flags(t).has_region) return error.GapTeardownBrand;
-                }
-                if (behavior.get(value) != .move) return error.GapTeardownGlue;
+                if (entry.value_ptr.* == .copy) return error.GapTeardownCopy;
                 if (method == null) {
                     const items = (try q.trait(tr)).items;
                     if (items.len != 1 or q.kind(items[0]) != .assoc_fn) return error.GapTeardownTrait;
                     const tys = ts.items(ts.get((try q.signature(items[0])).sig).sig.tys);
                     if (tys.len != 3 or tys[2].term() != Ty.unit) return error.GapTeardownTrait;
+                    for (tys[0..2], 0..) |arg, i| {
+                        const param = ts.get(arg.term());
+                        if (param != .param or param.param.index != i) return error.GapTeardownTrait;
+                    }
                     method = items[0];
                 }
                 way.callee = try ts.make(.{ .fn_def = .{ .def = method.?, .args = args } });
@@ -156,12 +147,25 @@ fn candidate(s: anytype, value: Ty, c: g.Local, out: *?g.Teardown) !bool {
 }
 
 /// Contextual drops that no owed value reaches are gone after initialization.
-pub fn settle(a: A, b: *const g.Body, reached: []const bool) !g.Body {
+pub fn settle(a: A, b: *const g.Body, plan: @import("linear.zig").Plan) !g.Body {
+    const reached = plan.reached;
     var out = b.*;
     if (reached.len == 0) return out;
     const blocks = try a.dupe(g.BlockInfo, b.blocks);
-    for (blocks, reached) |*block, live| {
-        if (block.terminator != .drop or block.terminator.drop.with == null or live) continue;
+    for (blocks, reached, plan.glue) |*block, live, glue| {
+        if (block.terminator != .drop or block.terminator.drop.with == null) continue;
+        if (live) {
+            // A consumer can join an already discharged input with a fresh value.
+            // One initialization flag cannot distinguish those two live values.
+            if (glue and plan.consumes) return error.GapTeardownPart;
+            continue;
+        }
+        // In particular, end owns its receiver. Drop elaboration still has to
+        // account for its remaining fields on both return and unwind.
+        if (glue) {
+            block.terminator.drop.with = null;
+            continue;
+        }
         const target = block.terminator.drop.target;
         block.terminator = .{ .goto = target };
     }
@@ -235,7 +239,7 @@ pub const Ends = struct {
             .goto => |to| to,
             .drop => |v| v.target,
             .unwind_resume, .unwind_terminate, .unreachable_ => null,
-            else => error.InvalidCleanup,
+            .switch_int, .call, .tail_call, .assert, .yield, .false_edge, .false_unwind, .return_, .canceled => error.InvalidCleanup,
         };
     }
 
@@ -279,7 +283,7 @@ pub const Ends = struct {
                 v.target = to;
             } else unreachable,
             .goto => |*v| v.* = to,
-            else => unreachable,
+            .switch_int, .tail_call, .yield, .false_edge, .return_, .unwind_resume, .unwind_terminate, .unreachable_, .canceled => unreachable,
         }
     }
 

@@ -128,9 +128,9 @@ fn pack(a: A, files: *Files, folder: S) !S {
     var made: std.array_hash_map.String(void) = .empty;
     for (files.keys(), files.values()) |path, file| {
         for (path, 0..) |c, i| if (c == '/' and !(try made.getOrPut(a, path[0..i])).found_existing) {
-            try tar.writeDir(try std.fs.path.join(a, &.{ folder, path[0..i] }), .{ .mode = 0o755 });
+            try tar.writeDir(try std.mem.concat(a, u8, &.{ folder, "/", path[0..i] }), .{ .mode = 0o755 });
         };
-        try tar.writeFileBytes(try std.fs.path.join(a, &.{ folder, path }), file.bytes, .{ .mode = if (file.executable) 0o755 else 0o644 });
+        try tar.writeFileBytes(try std.mem.concat(a, u8, &.{ folder, "/", path }), file.bytes, .{ .mode = if (file.executable) 0o755 else 0o644 });
     }
     try tar.finishPedantically();
     try gzip.finish();
@@ -176,10 +176,10 @@ fn archive(a: A, io: Io, version: S, triple: S, bin: S, out: S) !void {
     var it = dir.iterate();
     while (try it.next(io)) |entry| {
         if (entry.kind != .file) return error.UnexpectedInPrograms;
-        const name = if (std.mem.eql(u8, entry.name, "blaze-user")) "blaze" else try a.dupe(u8, entry.name);
+        const name = if (std.mem.eql(u8, entry.name, "blaze-user")) "blaze" else if (std.mem.eql(u8, entry.name, "blaze-user.exe")) "blaze.exe" else try a.dupe(u8, entry.name);
         try files.put(a, name, .{ .bytes = try dir.readFileAlloc(io, entry.name, a, .unlimited), .executable = true });
     }
-    if (!files.contains("blaze")) return error.NoBlaze;
+    if (!files.contains(if (std.mem.find(u8, triple, "-windows-") != null) "blaze.exe" else "blaze")) return error.NoBlaze;
     for (olds) |old| if (std.mem.eql(u8, old.triple, triple)) {
         const folder = try std.fmt.allocPrint(a, "blaze-v{s}-{s}", .{ old.version, triple });
         const bytes = try get(a, io, try std.fmt.allocPrint(a, releases ++ "v{s}/{s}.tar.gz", .{ old.version, folder }), old.sha256);
@@ -218,16 +218,17 @@ fn make(a: A, io: Io, dir: S) !S {
 /// A program that people have, with dependencies, build scripts and procedural macros.
 const ripgrep = .{ .url = "https://static.crates.io/crates/ripgrep/ripgrep-14.1.1.crate", .sha256 = "f77b8032dc584527975f34aa5a897d0ef5a785573fda778771a614ff9da501d9", .folder = "ripgrep-14.1.1" };
 
+const Failing = struct { version: S = "", os: std.Target.Os.Tag };
 const Use = struct {
     of: enum { hello, ripgrep },
     words: []const S,
     /// A line that it must print.
     prints: S = "",
     /// Where it is known to fail. It fails the run when it passes there, so that this list and docs/install.md stay true.
-    fails: []const struct { version: S = "", os: std.Target.Os.Tag } = &.{},
+    fails: []const Failing = &.{},
 };
 /// Published before `blaze eval` had sessions and could ask about a project.
-const no_sessions = &.{ .{ .os = .windows }, .{ .os = .linux, .version = "0.20261202.0" }, .{ .os = .linux, .version = "0.20261222.0" }, .{ .os = .linux, .version = "0.20261222.1" }, .{ .os = .linux, .version = "0.20261222.2" }, .{ .os = .macos, .version = "0.20261202.0" }, .{ .os = .macos, .version = "0.20261222.0" }, .{ .os = .macos, .version = "0.20261222.1" }, .{ .os = .macos, .version = "0.20261222.2" } };
+const no_sessions: []const Failing = &.{ .{ .os = .linux, .version = "0.20261202.0" }, .{ .os = .linux, .version = "0.20261222.0" }, .{ .os = .linux, .version = "0.20261222.1" }, .{ .os = .linux, .version = "0.20261222.2" }, .{ .os = .macos, .version = "0.20261202.0" }, .{ .os = .macos, .version = "0.20261222.0" }, .{ .os = .macos, .version = "0.20261222.1" }, .{ .os = .macos, .version = "0.20261222.2" } };
 const uses = [_]Use{
     .{ .of = .hello, .words = &.{"check"} },
     .{ .of = .hello, .words = &.{"run"}, .prints = "hello from blaze" },
@@ -237,10 +238,10 @@ const uses = [_]Use{
     .{ .of = .hello, .words = &.{ "eval", "--session", "release", "let n = 84" }, .fails = no_sessions },
     .{ .of = .hello, .words = &.{ "eval", "--session", "release", "n / 2" }, .prints = "42", .fails = no_sessions },
     .{ .of = .hello, .words = &.{ "eval", "project.check().where(.code == \"E0507\")" }, .prints = "[]", .fails = no_sessions },
-    .{ .of = .ripgrep, .words = &.{"check"}, .fails = &.{ .{ .os = .linux, .version = "0.20261202.0" }, .{ .os = .linux, .version = "0.20261222.0" }, .{ .os = .macos, .version = "0.20261202.0" } } },
-    .{ .of = .ripgrep, .words = &.{"build"}, .fails = &.{ .{ .os = .linux, .version = "0.20261202.0" }, .{ .os = .linux, .version = "0.20261222.0" } } },
-    .{ .of = .ripgrep, .words = &.{ "run", "--", "--version" }, .prints = "ripgrep 14.1.1", .fails = &.{ .{ .os = .linux, .version = "0.20261202.0" }, .{ .os = .linux, .version = "0.20261222.0" } } },
-    .{ .of = .ripgrep, .words = &.{"test"}, .fails = &.{ .{ .os = .linux, .version = "0.20261202.0" }, .{ .os = .linux, .version = "0.20261222.0" }, .{ .os = .macos, .version = "0.20261202.0" }, .{ .os = .macos, .version = "0.20261222.0" } } },
+    .{ .of = .ripgrep, .words = &.{"check"}, .fails = &.{ .{ .os = .windows }, .{ .os = .linux, .version = "0.20261202.0" }, .{ .os = .linux, .version = "0.20261222.0" }, .{ .os = .macos, .version = "0.20261202.0" } } },
+    .{ .of = .ripgrep, .words = &.{"build"}, .fails = &.{ .{ .os = .windows }, .{ .os = .linux, .version = "0.20261202.0" }, .{ .os = .linux, .version = "0.20261222.0" } } },
+    .{ .of = .ripgrep, .words = &.{ "run", "--", "--version" }, .prints = "ripgrep 14.1.1", .fails = &.{ .{ .os = .windows }, .{ .os = .linux, .version = "0.20261202.0" }, .{ .os = .linux, .version = "0.20261222.0" } } },
+    .{ .of = .ripgrep, .words = &.{"test"}, .fails = &.{ .{ .os = .windows }, .{ .os = .linux, .version = "0.20261202.0" }, .{ .os = .linux, .version = "0.20261222.0" }, .{ .os = .macos, .version = "0.20261202.0" }, .{ .os = .macos, .version = "0.20261222.0" } } },
 };
 
 fn execute(a: A, io: Io, argv: []const S, at: S) !std.process.RunResult {
