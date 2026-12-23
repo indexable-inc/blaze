@@ -1,8 +1,8 @@
 //! Component schema versions and migrations (den:docs/hot-reload.md, "Migrations").
 //!
-//! Every `Layout` type records a [`Golden`] (its version, size, alignment, fields) in an inventory; `layouts.lock` is the
+//! Every `Layout` type records a [`Golden`] (its version, size, alignment, fields) in a registry; `layouts.lock` is the
 //! committed copy and the derive checks it at compile time. When a layout changes, the component's version is bumped and a
-//! [`Migration`] for that step is registered with `inventory::submit!`. Converting a value is then:
+//! [`Migration`] for that step is registered in [`MIGRATIONS`]. Converting a value is then:
 //!
 //! 1. [`convert`]: field by field from the old recipe to the new one. A field present in both (or renamed with
 //!    `#[den(renamed_from = "old")]`) is moved (same type) or widened (number to a wider or float number); a field only the new
@@ -14,8 +14,7 @@
 //! [`convert_json`] is the same for values read as JSON (scene data, saved state), over [`blaze_data::Value`].
 //!
 //! A core over the recipes: every function that keeps text takes `alloc` and returns it in that allocator; nothing is read
-//! but its arguments and the inventory. The inventory (`inventory::collect!`, a link-time registry) is the one registration
-//! there is no blaze home for yet: blaze's Tier-0 comptime reflection would list every `Layout` type at compile time instead.
+//! but its arguments and the two per-image registries.
 use crate::string::TextOutput;
 use blaze_data::Value;
 use blaze_own::{Alloc, AllocFailure, DropWith, LinearGuard, cap, replace_linear};
@@ -45,11 +44,12 @@ pub struct Golden {
     pub renames: &'static [(&'static str, &'static str)],
 }
 
-inventory::collect!(Golden);
+#[doc(hidden)]
+pub static GOLDENS: blaze_registry::Registry<Golden> = blaze_registry::Registry::new();
 
 /// Every layout type compiled into this image.
 pub fn goldens() -> impl Iterator<Item = &'static Golden> {
-    inventory::iter::<Golden>.into_iter()
+    GOLDENS.records()
 }
 
 /// `a` and `b` name the same crate, `-` and `_` alike (a package name and its crate name).
@@ -97,7 +97,7 @@ impl Show for StepError {
 ///
 /// ```ignore
 /// use harness_native_flecs::migrate::{Migration, StepError};
-/// inventory::submit! {
+/// harness_native_flecs::__private::register! { harness_native_flecs::migrate::MIGRATIONS, Migration,
 ///     Migration {
 ///         component: "Flex", krate: env!("CARGO_PKG_NAME"), from: 1, to: 2,
 ///         step: |old, new| {
@@ -117,13 +117,13 @@ pub struct Migration {
     pub step: fn(&OldValue<'_>, &mut NewValue<'_>) -> Result<(), StepError>,
 }
 
-inventory::collect!(Migration);
+pub static MIGRATIONS: blaze_registry::Registry<Migration> = blaze_registry::Registry::new();
 
 /// The registered steps of `component`, lowest `from` first (registration order among equal ones), in `alloc`.
 #[must_use]
 pub fn steps_of(component: &str) -> Result<cap::Vec<&'static Migration>, AllocFailure> using alloc: Alloc<'_> {
     let mut steps = LinearGuard::new(cap::Vec::<&'static Migration>::new(), |v| v.drop_with(alloc));
-    for m in inventory::iter::<Migration>.into_iter().filter(|m| m.component == component) {
+    for m in MIGRATIONS.records().filter(|m| m.component == component) {
         let end = steps.as_slice().partition_point(|prior| prior.from <= m.from);
         steps.try_insert_shift(end, m).map_err(|refused| refused.why)?;
     }
@@ -891,7 +891,7 @@ pub fn lock_lines() -> Result<cap::Vec<cap::String>, LockError> using alloc: All
     }
     drop(layouts);
     let start = out.len();
-    for m in inventory::iter::<Migration> {
+    for m in MIGRATIONS.records() {
         out.try_reserve(1).map_err(LockError::Allocation)?;
         let mut o = TextOutput::new(alloc);
         o.str("migration:").str(m.component).str(":").int(m.from).str(":").int(m.to);

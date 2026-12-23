@@ -191,10 +191,10 @@ pub const Sections = struct {
         var starts: std.ArrayList(Static) = .empty;
         var groups: Groups = .empty;
         // A linker meets the program's own code first and what it needs after it.
-        var n = queue.q.db.crates.len;
+        var n = queue.q.db.offsets.len;
         while (n != 0) {
             n -= 1;
-            const crate = queue.q.db.crates[n];
+            const crate = queue.q.db.crates.unkept[n];
             if (!queue.holds(crate)) continue;
             // In an object file they stand before the statics.
             for (queue.globals.blocks.items) |*x| if (x.def.crate == @backingInt(crate.options.id)) for (x.block.o.data.items) |*piece| {
@@ -329,7 +329,7 @@ pub const Sections = struct {
 
     /// What the foreign static called `symbol` stands for, if it bounds a section.
     pub fn bound(queue: anytype, crate: u32, symbol: S) !?constants.Image.Home {
-        const os = Os.of(queue.q.db.crates[crate]) catch return null;
+        const os = Os.of(queue.q.db.crates.inReuseKey()[crate]) catch return null;
         const b = Bound.parse(os, symbol) orelse return null;
         // A record cannot say what else is in the section.
         queue.outside = true;
@@ -382,7 +382,7 @@ pub const Sections = struct {
             const instance = queue.ids.get(queue.pool.image(p.target).function().?) orelse return error.GapInstance;
             const count = instance.signature.items(queue.ts).len - 1;
             // Windows passes none.
-            if (count != 0 and try Os.of(queue.q.db.crates[s.def.crate]) == .windows) return error.GapLinkSection;
+            if (count != 0 and try Os.of(queue.q.db.crates.inReuseKey()[s.def.crate]) == .windows) return error.GapLinkSection;
             _ = try b.callIndirect(try b.fnPtr(try instance.pointer()), .void, all[0..count]);
         };
         for (self.natives.items) |s| for (0..s.count) |i| {

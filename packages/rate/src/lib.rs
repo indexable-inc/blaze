@@ -167,7 +167,10 @@ pub struct GcraOpts {
 pub struct Gcra {
     emission_interval_ns: NonZeroU64,
     burst: NonZeroU32,
-    tat_ns: Option<u128>,
+    // How far ahead of now the virtual arrival may be before a unit admission.
+    unit_slack_ns: u128,
+    // Zero is idle: timestamps are unsigned and every admission advances by at least one.
+    tat_ns: u128,
 }
 
 impl Gcra {
@@ -176,7 +179,8 @@ impl Gcra {
         let emission_interval_ns =
             NonZeroU64::new(opts.emission_interval_ns).ok_or(RateError::ZeroEmissionInterval)?;
         let burst = NonZeroU32::new(opts.burst).ok_or(RateError::ZeroBurst)?;
-        Ok(Self { emission_interval_ns, burst, tat_ns: None })
+        let unit_slack_ns = u128::from(burst.get() - 1) * u128::from(emission_interval_ns.get());
+        Ok(Self { emission_interval_ns, burst, unit_slack_ns, tat_ns: 0 })
     }
 
     /// Construct a GCRA limiter from a steady-state rate in requests per second and burst size.
@@ -208,13 +212,14 @@ impl Gcra {
     /// Reset virtual-scheduling state back to an idle, full-burst bucket.
     #[inline]
     pub fn reset(&mut self) {
-        self.tat_ns = None;
+        self.tat_ns = 0;
     }
 
     /// Check and admit a single unit-cost request at `now_ns`.
     #[inline]
     pub fn check(&mut self, now_ns: u64) -> Decision {
-        self.check_n(now_ns, 1)
+        let interval = u128::from(self.emission_interval_ns.get());
+        self.admit(u128::from(now_ns), interval, interval, self.unit_slack_ns)
     }
 
     /// Check and admit a request of `cost` units at `now_ns`.
@@ -224,43 +229,41 @@ impl Gcra {
     }
 
     fn check_n_inner(&mut self, now_ns: u64, cost: u32, plant_extra_burst: bool) -> Decision {
+        if cost == 1 && !plant_extra_burst {
+            return self.check(now_ns);
+        }
         let now = u128::from(now_ns);
         let interval = u128::from(self.emission_interval_ns.get());
-        let burst = u128::from(self.burst.get()) + u128::from(u8::from(plant_extra_burst));
-        let burst_allowance = burst * interval;
-        let limit = now + burst_allowance;
-
+        let window = self.unit_slack_ns + if plant_extra_burst { 2 * interval } else { interval };
         if cost == 0 {
-            let eff_tat = match self.tat_ns {
-                Some(tat) => tat.max(now),
-                None => now,
-            };
-            let rem_time = limit.saturating_sub(eff_tat);
+            let rem_time = (now + window).saturating_sub(self.tat_ns.max(now));
             let remaining_burst = saturating_u128_to_u32(rem_time / interval);
             return Decision::Allowed { remaining_burst };
         }
 
-        if u128::from(cost) > burst {
+        let increment = u128::from(cost) * interval;
+        if increment > window {
             return Decision::Limited { retry_after_ns: u64::MAX };
         }
+        self.admit(now, interval, increment, window - increment)
+    }
 
-        let increment = u128::from(cost) * interval;
-        let base = match self.tat_ns {
-            Some(tat) => tat.max(now),
-            None => now,
-        };
-        let new_tat = base + increment;
-
-        if new_tat <= limit {
-            self.tat_ns = Some(new_tat);
-            let rem_time = limit - new_tat;
-            let remaining_burst = saturating_u128_to_u32(rem_time / interval);
-            Decision::Allowed { remaining_burst }
-        } else {
-            let wait = new_tat - limit;
-            let retry_after_ns = saturating_u128_to_u64(wait);
-            Decision::Limited { retry_after_ns }
+    fn admit(&mut self, now: u128, interval: u128, increment: u128, slack: u128) -> Decision {
+        // Subtract the cost from the window first. The excess over this deadline
+        // is the exact wait, and neither rejection nor inspection advances tat_ns.
+        let latest = now + slack;
+        if self.tat_ns > latest {
+            return Decision::Limited { retry_after_ns: saturating_u128_to_u64(self.tat_ns - latest) };
         }
+        let base = if self.tat_ns > now { self.tat_ns } else { now };
+        self.tat_ns = base + increment;
+        let rem_time = latest - base;
+        let remaining_burst = if rem_time < interval {
+            0
+        } else {
+            saturating_u128_to_u32(rem_time / interval)
+        };
+        Decision::Allowed { remaining_burst }
     }
 }
 
@@ -704,6 +707,21 @@ mod tests {
         assert_eq!(g.check_n(400, 2), Decision::Limited { retry_after_ns: 100 });
         assert_eq!(g.check_n(499, 2), Decision::Limited { retry_after_ns: 1 });
         assert_eq!(g.check_n(500, 2), Decision::Allowed { remaining_burst: 0 });
+    }
+
+    #[test]
+    fn gcra_wide_burst_reset_and_clock_rollback() {
+        let mut g = Gcra::new(GcraOpts { emission_interval_ns: u64::MAX, burst: u32::MAX })
+            .expect("wide window");
+        assert_eq!(g.check(u64::MAX), Decision::Allowed { remaining_burst: u32::MAX - 1 });
+        assert_eq!(g.check_n(u64::MAX, u32::MAX - 1), Decision::Allowed { remaining_burst: 0 });
+        let full = g;
+        assert_eq!(g.check(0), Decision::Limited { retry_after_ns: u64::MAX });
+        assert_eq!(g.check_n(0, 0), Decision::Allowed { remaining_burst: 0 });
+        assert_eq!(g, full);
+        g.reset();
+        assert_eq!(g.check_n(0, 0), Decision::Allowed { remaining_burst: u32::MAX });
+        assert_eq!(g.check(0), Decision::Allowed { remaining_burst: u32::MAX - 1 });
     }
 
     #[test]

@@ -13,12 +13,15 @@ pub const usage =
     \\  exe_bytes is the full executable size on disk. Build time and size do not affect --strict.
     \\  Six timed processes per side after warmup, mirrored order. Medians include sandbox launch. Check every answer.
     \\  ANSI, bitmap, hex RGBA, Huffman reversal, XXH32, Vec3 cross, varint length, GCRA, ASCII word,
-    \\  Snappy checksum mask, UTC conversion and private-use glyphs. See compiler/tools/dev/bench/.
+    \\  Snappy checksum mask, UTC conversion, private-use glyphs, Arrow validity, alignment and CRC-32.
     \\
 ;
 
 const Package = enum {
     ansi,
+    arrow,
+    binfmt,
+    xz,
     bitmap,
     color,
     image,
@@ -34,6 +37,9 @@ const Package = enum {
     fn answer(pkg: Package) S {
         return switch (pkg) {
             .ansi => "2102000000",
+            .arrow => "811650000",
+            .binfmt => "2336353157120",
+            .xz => "4108852373500000",
             .bitmap => "2457650000",
             .color => "9515870008000000",
             .image => "140929676869632",
@@ -162,13 +168,24 @@ fn buildBlood(d: *Dev, c: Package, work: S, fixture: S, pkg: S, blood: S) !Progr
     const exe = try d.path(&.{ work, "blood-run" });
     const app = try d.makeDir(try d.path(&.{ work, "app", "src" }));
     const deps = try d.makeDir(try d.path(&.{ work, "pkg" }));
-    try d.run(.{ .argv = &.{ "/bin/cp", "-R", try d.path(&.{ pkg, @tagName(c) }), deps } });
-    if (c == .vt) {
-        const ui = try d.makeDir(try d.path(&.{ deps, "ui" }));
-        try d.run(.{ .argv = &.{ "/bin/cp", "-R", try d.path(&.{ pkg, "ui", "tokens" }), ui } });
+    if (c == .arrow) {
+        const arrow = try d.makeDir(try d.path(&.{ deps, "arrow" }));
+        const bits = try d.read(try d.path(&.{ pkg, "arrow", "bitmap.blood" }));
+        const get = try section(bits, "@inline(always)\npub fn get_bit(", "\n}\n", .through);
+        try d.write(try d.path(&.{ arrow, "package.blood" }), "Package { name: \"arrow\", src: \".\" }\n");
+        try d.write(try d.path(&.{ arrow, "bitmap.blood" }), try std.mem.concat(d.a, u8, &.{ "namespace arrow\n", get }));
+    } else if (c == .vt) {
+        // The full terminal depends on a newer zstd interface than Blood 0.0.19.
+        // Extract both sides' predicates verbatim from their package sources.
+        const vt = try d.makeDir(try d.path(&.{ deps, "vt" }));
+        const glyph = try d.read(try d.path(&.{ pkg, "vt", "protocol", "glyph.blood" }));
+        const predicate = try section(glyph, "pub fn glyph_is_pua(", "\n}\n", .through);
+        try d.write(try d.path(&.{ vt, "package.blood" }), "Package { name: \"vt\", src: \".\" }\n");
+        try d.write(try d.path(&.{ vt, "glyph.blood" }), try std.mem.concat(d.a, u8, &.{ "namespace vt\n", predicate }));
+    } else {
+        try d.run(.{ .argv = &.{ "/bin/cp", "-R", try d.path(&.{ pkg, @tagName(c) }), deps } });
     }
-    const members: S = if (c == .vt) "\"pkg/vt\", \"pkg/ui/tokens\"" else "\"pkg/*\"";
-    try d.write(try d.path(&.{ work, "workspace.blood" }), try d.fmt("Workspace {{ members: [\"app\", {s}] }}\n", .{members}));
+    try d.write(try d.path(&.{ work, "workspace.blood" }), "Workspace { members: [\"app\", \"pkg/*\"] }\n");
     // The time package declares filesystem access for its zone loader, even for UTC.
     const caps: S = if (c == .time) "caps: [.Fs, .Stdio], " else "";
     const dep: S = if (c == .time) ", caps: [.Fs]" else "";
@@ -251,12 +268,26 @@ fn rustSource(d: *Dev, c: Package, work: S, crates: S, source: S) !S {
                 source,
             });
         },
+        .arrow => return withFunction(d, crates, "arrow-ipc/src/read.rs", "fn bitmap(", source),
+        .binfmt => {
+            const mem = try d.read(try d.path(&.{ crates, "mem/src/align.rs" }));
+            return std.mem.concat(d.a, u8, &.{
+                try section(mem, "#[inline(always)]\npub const fn align_up_u64(", "\n}\n", .through),
+                try section(mem, "#[inline(always)]\npub const fn checked_align_up_u64(", "\n}\n", .through),
+                source,
+            });
+        },
+        .xz => {
+            const lib = try d.read(try d.path(&.{ crates, "deflate/src/checksum.rs" }));
+            const start = std.mem.find(u8, lib, "const TABLES:") orelse return error.MissingSection;
+            return std.mem.concat(d.a, u8, &.{ lib[start..], "\n", source });
+        },
         .image => return withFunction(d, crates, "deflate/src/tables.rs", "pub(crate) const fn reverse(", source),
         .regex => return withFunction(d, crates, "regex/src/nfa.rs", "#[inline]\nfn is_word_byte(", source),
-        .snappy => return withFunction(d, crates, "bstd/src/snappy.rs", "#[inline]\n#[must_use]\npub const fn mask_crc32c(", source),
+        .snappy => return withFunction(d, crates, "snappy/src/lib.rs", "#[inline]\n#[must_use]\npub const fn mask_crc32c(", source),
         .vt => return withFunction(d, crates, "vt/src/kitty/glyph/glossary.rs", "pub fn is_private_use(", source),
         .lz4 => {
-            const digest = try d.read(try d.path(&.{ crates, "bstd/src/digest.rs" }));
+            const digest = try d.read(try d.path(&.{ crates, "digest/src/lib.rs" }));
             const xxh = try section(digest, "const XXH32_P1:", "pub use blaze_zstd::xxh64", .before);
             return std.mem.concat(d.a, u8, &.{ xxh, source });
         },
@@ -380,4 +411,23 @@ test "pkgbench answers from one input period and published XXH32 vectors" {
     for (0xf0000..0xffffe) |cp| private += cp;
     for (0x100000..0x10fffe) |cp| private += cp;
     try checkAnswer(.vt, private * 32);
+}
+
+test "pkgbench alignment, Arrow validity and CRC-32 reference answers" {
+    var aligned: u64 = 0;
+    for (0..65536) |i| {
+        const a = @as(u64, 1) << @intCast(i % 16);
+        aligned += (i + a - 1) / a * a;
+    }
+    try checkAnswer(.binfmt, aligned * 1024);
+
+    var weighted: u64 = 0;
+    for (121..129) |rows| {
+        for (0..rows) |row| {
+            const byte = "Blaze:Arrow mask"[row / 8];
+            if (byte & (@as(u8, 1) << @intCast(row % 8)) != 0) weighted += row + 1;
+        }
+    }
+    try checkAnswer(.arrow, weighted * 25000);
+    try checkAnswer(.xz, (0xe8b7be43 + 0x352441c2 + 0xcbf43926) * 500000);
 }

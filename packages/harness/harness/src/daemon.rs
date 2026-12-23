@@ -48,14 +48,10 @@ impl SignalTarget {
             Self::Group(pid) => -checked_pid(pid)?,
         };
         loop {
-            // SAFETY: kill borrows no memory. Checked pid_t conversion and exclusion of
-            // 0 and -1 select one process or one group. The kernel validates the signal.
-            if unsafe { libc::kill(target, signal) } == 0 {
-                return Ok(());
-            }
-            let error = std::io::Error::last_os_error();
-            if error.kind() != std::io::ErrorKind::Interrupted {
-                return Err(error);
+            match blaze_sys::posix::signal::kill(target, signal) {
+                Ok(()) => return Ok(()),
+                Err(blaze_sys::Errno::Intr) => continue,
+                Err(error) => return Err(std::io::Error::from_raw_os_error(i32::from(error.raw()))),
             }
         }
     }
@@ -284,18 +280,17 @@ impl Session {
     /// subsequent child.wait(), so a signal holding the same lock finishes
     /// before the PID can be recycled.
     fn retire_pid(&self, pid: u32) {
-        let mut info = core::mem::MaybeUninit::<libc::siginfo_t>::uninit();
+        use blaze_sys::posix::proc::{WaitFlags, wait_id};
+        let flags = WaitFlags::EXITED | WaitFlags::NO_WAIT;
         loop {
-            // SAFETY: the sole waiter owns this child. P_PID selects its ID,
-            // WNOWAIT leaves it waitable, and the aligned writable siginfo_t
-            // is live for the call only. No output bytes are read by Rust.
-            if unsafe { libc::waitid(libc::P_PID, pid, info.as_mut_ptr(), libc::WEXITED | libc::WNOWAIT) } == 0 {
-                break;
-            }
-            let e = std::io::Error::last_os_error();
-            if e.kind() != std::io::ErrorKind::Interrupted {
-                eprintln!("session {}: observing child {pid}: {e}; disabling signals before wait", self.id);
-                break;
+            match i32::try_from(pid).map_err(|_| blaze_sys::Errno::Inval).and_then(|id| wait_id(id, flags)) {
+                Ok(_) => break,
+                Err(blaze_sys::Errno::Intr) => continue,
+                Err(error) => {
+                    let e = std::io::Error::from_raw_os_error(i32::from(error.raw()));
+                    eprintln!("session {}: observing child {pid}: {e}; disabling signals before wait", self.id);
+                    break;
+                }
             }
         }
         *self.pid.lock() = None;
@@ -457,7 +452,7 @@ impl Session {
     pub fn kill(&self) {
         let target = self.pid.lock();
         let Some(pid) = *target else { return };
-        let signal = if self.chat.is_some() { libc::SIGTERM } else { libc::SIGHUP };
+        let signal = if self.chat.is_some() { blaze_sys::posix::signal::SIGTERM } else { blaze_sys::posix::signal::SIGHUP };
         match SignalTarget::Process(pid).send(signal) {
             Ok(()) => self.killed.store(true, Ordering::Relaxed),
             Err(e) => eprintln!("session {}: stopping child: {e}", self.id),
@@ -740,7 +735,7 @@ impl Daemon {
             if let Err(p) = reader_thread.join() {
                 eprintln!("session {id}: PTY reader panicked: {}", panic_text(&*p));
             }
-            archive::compact_bg(format!("s{}", s.id));
+            archive::compact_bg(format!("s{}", s.id), s.heap.shared());
         }).map_err(rollback)?;
         start.send(()).context("starting PTY reader")?;
         self.sessions.lock().insert(id, session);
@@ -1289,7 +1284,7 @@ fn aside(s: &Session, text: &str) -> Result<String> {
         std::thread::Builder::new().name(format!("aside-wait-{}", s.id)).spawn(move || {
             if over.recv_timeout(core::time::Duration::from_secs(ASIDE_SECS)) == Err(std::sync::mpsc::RecvTimeoutError::Timeout) {
                 late.store(true, Ordering::Relaxed);
-                if let Err(e) = SignalTarget::Process(pid).send(libc::SIGKILL) {
+                if let Err(e) = SignalTarget::Process(pid).send(blaze_sys::posix::signal::SIGKILL) {
                     eprintln!("stopping overdue aside {pid}: {e}");
                 }
             }
@@ -1358,7 +1353,7 @@ pub async fn run(heap: &'static blaze_own::Heap) -> Result<()> {
     let next = db::max_session_id().context("reading the last session id")?.checked_add(1).context("session IDs exhausted")?;
     std::thread::spawn(move || {
         runs::backfill(a);
-        archive::compact_pending();
+        archive::compact_pending(a);
         chat::backfill_titles(a);
     });
     std::thread::spawn(move || messages::poll(a));
@@ -1808,8 +1803,12 @@ mod tests {
     /// A request that panics fails alone: its client gets an error frame naming the panic, and the next request on the
     /// same connection (and on a new one) is answered. Remove the cause (no planted panic) and the first answer is a
     /// reply; with std's poisoning locks the second request panicked too and the connection closed.
-    #[tokio::test]
-    async fn a_panicking_request_fails_only_itself() -> Result<()> {
+    #[test]
+    fn a_panicking_request_fails_only_itself() -> Result<()> {
+        tokio::runtime::Builder::new_current_thread().enable_all().build()?.block_on(check_request_isolation())
+    }
+
+    async fn check_request_isolation() -> Result<()> {
         let d = Arc::new(Daemon {
             heap: blaze_own::testing::heap(),
             sessions: Mutex::new(BTreeMap::new()),

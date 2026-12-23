@@ -126,6 +126,10 @@ pub inline fn extrReg(rd: u5, rn: u5, rm: u5, lsb: u6) u32 {
     return 0x93C0_0000 | (@as(u32, rm) << 16) | (@as(u32, lsb) << 10) | (@as(u32, rn) << 5) | rd;
 }
 
+pub inline fn rorW(rd: u5, rn: u5, amount: u5) u32 {
+    return 0x1380_0000 | (@as(u32, rn) << 16) | (@as(u32, amount) << 10) | (@as(u32, rn) << 5) | rd;
+}
+
 pub inline fn lsrImm(rd: u5, rn: u5, shift: u6) u32 {
     return 0xD340_FC00 | (@as(u32, shift) << 16) | (@as(u32, rn) << 5) | rd;
 }

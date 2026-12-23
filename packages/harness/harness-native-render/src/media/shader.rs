@@ -660,7 +660,7 @@ fn render(
     inputs: &[Bound],
     blank: &Tex,
 ) -> Result<Cmd, String> {
-    let bytes: &[u8] = bytemuck::cast_slice(data);
+    let bytes: &[u8] = blaze_own::pod::bytes_of_slice(data);
     if data.len() < MIN_FLOATS || bytes.len() > dev.maxBufferLength() {
         return Err(format!("invalid shader frame size of {} bytes", bytes.len()));
     }

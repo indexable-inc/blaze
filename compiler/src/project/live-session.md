@@ -10,7 +10,7 @@ forking separately in `:time`. Aim for less than 50 ms for an independent cell.
 ## Values that survive edits
 
 When a local type changes, carry its values over by
-[field name](../../../packages/live/live-code.md#state-that-outlives-its-type). Refuse the edit at
+[field name](/packages/live/live-code.md#state-that-outlives-its-type). Refuse the edit at
 the first incompatible field. Keep old code alive for stored closures and
 function pointers.
 
@@ -20,7 +20,7 @@ result by name if a later cell tries to use it.
 
 ## It helps, and says so
 
-When saving a session as a program, flag copies the [session](../cli/behavior.zig)
+When saving a session as a program, flag copies the [session](/compiler/src/cli/behavior.zig)
 inserted. A copy that cost little once can be expensive on every iteration.
 Preserve the accepted edits so the program does what the session did.
 

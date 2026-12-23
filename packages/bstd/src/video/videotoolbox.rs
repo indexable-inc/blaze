@@ -5,7 +5,7 @@
 //! of the pool's buffers (a frame is bytes in the caller's allocator, copied into a pool buffer:
 //! the zero-copy path waits for `Gpu` to own render targets).
 //!
-//! Every unsafe call is in this file, each with its `SAFETY`. It uses only public, documented
+//! Native declarations and CF ownership live in blaze-video-toolbox. Both use only public
 //! API of VideoToolbox, CoreMedia, CoreVideo and CoreFoundation: no private symbol.
 //!
 //! The session calls back on its own threads. Each call puts its sample buffer (or why there is
@@ -18,33 +18,7 @@ use core::alloc::Allocator;
 use core::{ffi::c_void, ptr::NonNull};
 
 use blaze_core::lock::Lock;
-use objc2_core_foundation::{CFArray, CFBoolean, CFData, CFDictionary, CFNumber, CFRetained, CFString, CFType};
-use objc2_core_media::{
-    CMSampleBuffer, CMTime, CMTimeFlags, kCMFormatDescriptionExtension_SampleDescriptionExtensionAtoms,
-    kCMSampleAttachmentKey_NotSync, kCMTimeInvalid, kCMVideoCodecType_HEVC,
-};
-use objc2_core_video::{
-    CVAttachmentMode, CVPixelBuffer, CVPixelBufferGetBaseAddressOfPlane, CVPixelBufferGetBytesPerRowOfPlane,
-    CVPixelBufferGetHeightOfPlane, CVPixelBufferLockBaseAddress, CVPixelBufferLockFlags, CVPixelBufferPool,
-    CVPixelBufferUnlockBaseAddress, kCVImageBufferChromaLocationBottomFieldKey, kCVImageBufferChromaLocationTopFieldKey,
-    kCVImageBufferChromaLocation_Left, kCVImageBufferColorPrimariesKey, kCVImageBufferColorPrimaries_ITU_R_2020,
-    kCVImageBufferColorPrimaries_ITU_R_709_2, kCVImageBufferColorPrimaries_P3_D65, kCVImageBufferTransferFunctionKey,
-    kCVImageBufferTransferFunction_ITU_R_2100_HLG, kCVImageBufferTransferFunction_ITU_R_709_2,
-    kCVImageBufferTransferFunction_SMPTE_ST_2084_PQ, kCVImageBufferYCbCrMatrixKey, kCVImageBufferYCbCrMatrix_ITU_R_2020,
-    kCVImageBufferYCbCrMatrix_ITU_R_709_2, kCVPixelBufferHeightKey, kCVPixelBufferIOSurfacePropertiesKey,
-    kCVPixelBufferPixelFormatTypeKey, kCVPixelBufferWidthKey, kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange,
-    kCVPixelFormatType_420YpCbCr10BiPlanarVideoRange, kCVReturnSuccess,
-};
-use objc2_video_toolbox::{
-    VTCompressionSession, VTEncodeInfoFlags, VTSessionSetProperty, kVTCompressionPropertyKey_AllowFrameReordering,
-    kVTCompressionPropertyKey_ColorPrimaries, kVTCompressionPropertyKey_ContentLightLevelInfo,
-    kVTCompressionPropertyKey_ExpectedFrameRate, kVTCompressionPropertyKey_HDRMetadataInsertionMode,
-    kVTCompressionPropertyKey_MasteringDisplayColorVolume, kVTCompressionPropertyKey_MaxKeyFrameInterval,
-    kVTCompressionPropertyKey_PrioritizeEncodingSpeedOverQuality, kVTCompressionPropertyKey_ProfileLevel,
-    kVTCompressionPropertyKey_Quality, kVTCompressionPropertyKey_RealTime, kVTCompressionPropertyKey_TransferFunction,
-    kVTCompressionPropertyKey_YCbCrMatrix, kVTHDRMetadataInsertionMode_Auto, kVTProfileLevel_HEVC_Main10_AutoLevel,
-    kVTProfileLevel_HEVC_Main_AutoLevel, kVTVideoEncoderSpecification_RequireHardwareAcceleratedVideoEncoder,
-};
+use blaze_video_toolbox as vt;
 
 use super::{Colour, EncoderConfig, Frame, Packet, PixelFormat, VideoError};
 use crate::gpu::Gpu;
@@ -53,11 +27,12 @@ use crate::int::{self, Cast};
 /// Frames handed to the encoder and not yet back, past which [`Session::send`] has the encoder
 /// finish the oldest first: each holds a pool buffer (25 MB at 4K in P010).
 const IN_FLIGHT: usize = 32;
+const MISSING_VALUE: VideoError = VideoError::Missing { what: "a CoreFoundation encoder property" };
 
 /// A compressed sample buffer, moved from the encoder's thread to the receiver's.
-struct Done(CFRetained<CMSampleBuffer>);
+struct Done(vt::Owned<vt::CMSampleBuffer>);
 
-// SAFETY: a CMSampleBuffer is a CoreFoundation object (atomic retain and release); VideoToolbox
+// SAFETY: a vt::CMSampleBuffer is a CoreFoundation object (atomic retain and release); VideoToolbox
 // hands it over finished and never touches it again, and after the hand-over only the
 // receiving thread uses it.
 unsafe impl Send for Done {}
@@ -71,24 +46,24 @@ struct Outbox {
 }
 
 /// The session, invalidated when it drops: after that VideoToolbox makes no more callbacks.
-struct Live(CFRetained<VTCompressionSession>);
+struct Live(vt::Owned<vt::VTCompressionSession>);
 
 impl Drop for Live {
     fn drop(&mut self) {
         // SAFETY: a live session; Invalidate waits for any callback in progress, and none
         // comes after it, so the outbox the refcon points at may go once this returns.
-        unsafe { self.0.invalidate() }
+        unsafe { vt::VTCompressionSessionInvalidate(&self.0) }
     }
 }
 
 /// The encoder's callback: `refcon` is the session's outbox, `frame` the frame's time as given
-/// to `encode_frame`.
+/// to `VTCompressionSessionEncodeFrame`.
 unsafe extern "C-unwind" fn encoded(
     refcon: *mut c_void,
     frame: *mut c_void,
     status: i32,
-    flags: VTEncodeInfoFlags,
-    sample: *mut CMSampleBuffer,
+    flags: u32,
+    sample: *mut vt::CMSampleBuffer,
 ) {
     // SAFETY: `refcon` is `Arc::as_ptr` of the outbox the Session holds; the Session invalidates
     // the session (`Live`, its first field) before the outbox can drop, and no callback runs
@@ -98,13 +73,13 @@ unsafe extern "C-unwind" fn encoded(
     let time = i64::from_ne_bytes(Cast::<usize, u64>::widen(frame.addr()).to_ne_bytes());
     let result = if status != 0 {
         Err(VideoError::Platform { call: "VTCompressionOutputCallback", status })
-    } else if flags.contains(VTEncodeInfoFlags::FrameDropped) {
+    } else if flags & vt::FRAME_DROPPED != 0 {
         Err(VideoError::Dropped { time })
     } else {
         match NonNull::new(sample) {
             // SAFETY: a live sample buffer VideoToolbox lends for this call; retaining it keeps
             // it past the call.
-            Some(sample) => Ok(Done(unsafe { CFRetained::retain(sample) })),
+            Some(sample) => Ok(Done(unsafe { vt::Owned::retain(sample) })),
             None => Err(VideoError::Missing { what: "the compressed frame's sample buffer" }),
         }
     };
@@ -119,16 +94,16 @@ fn checked(call: &'static str, status: i32) -> Result<(), VideoError> {
     if status == 0 { Ok(()) } else { Err(VideoError::Platform { call, status }) }
 }
 
-/// A CMTime of `value` ticks of `timescale` (checked to fit an i32 by the config).
-fn time(value: i64, timescale: u32) -> CMTime {
+/// A vt::CMTime of `value` ticks of `timescale` (checked to fit an i32 by the config).
+fn time(value: i64, timescale: u32) -> vt::CMTime {
     // SAFETY: CMTimeMake, a pure constructor, with a positive timescale.
-    unsafe { CMTime::new(value, i32::from_ne_bytes(timescale.to_ne_bytes())) }
+    unsafe { vt::CMTimeMake(value, i32::from_ne_bytes(timescale.to_ne_bytes())) }
 }
 
 /// The config's colour as CoreVideo's names: primaries, transfer and matrix. A code point it has
 /// no name for is refused, never mapped to another.
 #[expect(clippy::multiple_unsafe_ops_per_block, reason = "each extern static read is an unsafe op; one block of constants, one SAFETY")]
-fn colour_names(colour: &Colour) -> Result<[&'static CFString; 3], VideoError> {
+fn colour_names(colour: &Colour) -> Result<[&'static vt::Value; 3], VideoError> {
     if colour.full_range {
         return Err(VideoError::Config {
             field: "colour.full_range",
@@ -138,9 +113,9 @@ fn colour_names(colour: &Colour) -> Result<[&'static CFString; 3], VideoError> {
     // SAFETY: CoreVideo's string constants, alive for the process.
     unsafe {
         let primaries = match colour.primaries {
-            1 => kCVImageBufferColorPrimaries_ITU_R_709_2,
-            9 => kCVImageBufferColorPrimaries_ITU_R_2020,
-            12 => kCVImageBufferColorPrimaries_P3_D65,
+            1 => vt::kCVImageBufferColorPrimaries_ITU_R_709_2,
+            9 => vt::kCVImageBufferColorPrimaries_ITU_R_2020,
+            12 => vt::kCVImageBufferColorPrimaries_P3_D65,
             _ => {
                 return Err(VideoError::Config {
                     field: "colour.primaries",
@@ -149,9 +124,9 @@ fn colour_names(colour: &Colour) -> Result<[&'static CFString; 3], VideoError> {
             }
         };
         let transfer = match colour.transfer {
-            1 => kCVImageBufferTransferFunction_ITU_R_709_2,
-            16 => kCVImageBufferTransferFunction_SMPTE_ST_2084_PQ,
-            18 => kCVImageBufferTransferFunction_ITU_R_2100_HLG,
+            1 => vt::kCVImageBufferTransferFunction_ITU_R_709_2,
+            16 => vt::kCVImageBufferTransferFunction_SMPTE_ST_2084_PQ,
+            18 => vt::kCVImageBufferTransferFunction_ITU_R_2100_HLG,
             _ => {
                 return Err(VideoError::Config {
                     field: "colour.transfer",
@@ -160,8 +135,8 @@ fn colour_names(colour: &Colour) -> Result<[&'static CFString; 3], VideoError> {
             }
         };
         let matrix = match colour.matrix {
-            1 => kCVImageBufferYCbCrMatrix_ITU_R_709_2,
-            9 => kCVImageBufferYCbCrMatrix_ITU_R_2020,
+            1 => vt::kCVImageBufferYCbCrMatrix_ITU_R_709_2,
+            9 => vt::kCVImageBufferYCbCrMatrix_ITU_R_2020,
             _ => {
                 return Err(VideoError::Config {
                     field: "colour.matrix",
@@ -177,11 +152,11 @@ fn colour_names(colour: &Colour) -> Result<[&'static CFString; 3], VideoError> {
 pub(super) struct Session {
     /// First, so it drops (and invalidates) before the outbox its callback writes.
     session: Live,
-    pool: CFRetained<CVPixelBufferPool>,
+    pool: vt::Owned<vt::CVPixelBufferPool>,
     outbox: Arc<Lock<Outbox>>,
     config: EncoderConfig,
     /// CoreVideo's names for the config's colour, for each frame's attachments.
-    colour: [&'static CFString; 3],
+    colour: [&'static vt::Value; 3],
     /// The times of the last frames sent, oldest first, at most [`IN_FLIGHT`].
     // alloc: IN_FLIGHT times, made once with the session.
     recent: VecDeque<i64>,
@@ -200,35 +175,36 @@ impl Session {
     pub(super) fn new(_gpu: &Gpu, config: &EncoderConfig) -> Result<Session, VideoError> {
         let colour = colour_names(&config.colour)?;
         let format = match config.format {
-            PixelFormat::Nv12 => kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange,
-            PixelFormat::P010 => kCVPixelFormatType_420YpCbCr10BiPlanarVideoRange,
+            PixelFormat::Nv12 => vt::NV12,
+            PixelFormat::P010 => vt::P010,
         };
         // SAFETY: VideoToolbox's string constants, alive for the process.
         let profile = unsafe {
             match config.format {
-                PixelFormat::Nv12 => kVTProfileLevel_HEVC_Main_AutoLevel,
-                PixelFormat::P010 => kVTProfileLevel_HEVC_Main10_AutoLevel,
+                PixelFormat::Nv12 => vt::kVTProfileLevel_HEVC_Main_AutoLevel,
+                PixelFormat::P010 => vt::kVTProfileLevel_HEVC_Main10_AutoLevel,
             }
         };
         let (width, height) = (i32::from_ne_bytes(config.width.to_ne_bytes()), i32::from_ne_bytes(config.height.to_ne_bytes()));
         // SAFETY: CoreVideo and VideoToolbox string constants, alive for the process.
         let (spec, attrs) = unsafe {
-            let spec = CFDictionary::<CFString, CFType>::from_slices(
-                &[kVTVideoEncoderSpecification_RequireHardwareAcceleratedVideoEncoder],
-                &[CFBoolean::new(true)],
-            );
-            let (fmt, w, h) =
-                (CFNumber::new_i32(i32::from_ne_bytes(format.to_ne_bytes())), CFNumber::new_i32(width), CFNumber::new_i32(height));
-            let surface = CFDictionary::<CFString, CFType>::empty();
-            let attrs = CFDictionary::<CFString, CFType>::from_slices(
-                &[
-                    kCVPixelBufferPixelFormatTypeKey,
-                    kCVPixelBufferWidthKey,
-                    kCVPixelBufferHeightKey,
-                    kCVPixelBufferIOSurfacePropertiesKey,
+            let spec = vt::Value::dictionary(
+                [vt::kVTVideoEncoderSpecification_RequireHardwareAcceleratedVideoEncoder],
+                [vt::kCFBooleanTrue],
+            ).ok_or(MISSING_VALUE)?;
+            let fmt = vt::Value::integer(i32::from_ne_bytes(format.to_ne_bytes())).ok_or(MISSING_VALUE)?;
+            let w = vt::Value::integer(width).ok_or(MISSING_VALUE)?;
+            let h = vt::Value::integer(height).ok_or(MISSING_VALUE)?;
+            let surface = vt::Value::dictionary([], []).ok_or(MISSING_VALUE)?;
+            let attrs = vt::Value::dictionary(
+                [
+                    vt::kCVPixelBufferPixelFormatTypeKey,
+                    vt::kCVPixelBufferWidthKey,
+                    vt::kCVPixelBufferHeightKey,
+                    vt::kCVPixelBufferIOSurfacePropertiesKey,
                 ],
-                &[&fmt, &w, &h, &surface],
-            );
+                [&fmt, &w, &h, &surface],
+            ).ok_or(MISSING_VALUE)?;
             (spec, attrs)
         };
         // Declared before the session, so it drops after it on every return below.
@@ -237,23 +213,23 @@ impl Session {
             "bstd.video.videotoolbox.outbox",
             Outbox { ready: VecDeque::new(), done: 0 },
         ));
-        let mut out: *mut VTCompressionSession = core::ptr::null_mut();
+        let mut out: *mut vt::VTCompressionSession = core::ptr::null_mut();
         // SAFETY: the dictionaries hold the value types VideoToolbox documents for their keys
         // (CFBoolean, CFNumber, CFDictionary); the callback matches VTCompressionOutputCallback;
         // the refcon is the outbox, alive until after the session is invalidated (`Live`); `out`
         // is a valid place for the session, returned +1 (the Create rule).
         let status = unsafe {
-            VTCompressionSession::create(
-                None,
+            vt::VTCompressionSessionCreate(
+                core::ptr::null(),
                 width,
                 height,
-                kCMVideoCodecType_HEVC,
-                Some(spec.as_opaque()),
-                Some(attrs.as_opaque()),
-                None,
-                Some(encoded),
+                vt::HEVC,
+                &spec,
+                &attrs,
+                core::ptr::null(),
+                encoded,
                 Arc::as_ptr(&outbox).cast_mut().cast(),
-                NonNull::from(&mut out),
+                &mut out,
             )
         };
         let Some(made) = NonNull::new(out).filter(|_| status == 0) else {
@@ -264,13 +240,15 @@ impl Session {
             });
         };
         // SAFETY: the +1 reference VTCompressionSessionCreate made.
-        let session = Live(unsafe { CFRetained::from_raw(made) });
+        let session = Live(unsafe { vt::Owned::take(made) });
         configure(&session.0, config, profile, colour)?;
         // SAFETY: a live, configured session.
-        checked("VTCompressionSessionPrepareToEncodeFrames", unsafe { session.0.prepare_to_encode_frames() })?;
-        // SAFETY: a live session; the binding retains the pool it gives (the Get rule).
-        let pool = unsafe { session.0.pixel_buffer_pool() }
+        checked("VTCompressionSessionPrepareToEncodeFrames", unsafe { vt::VTCompressionSessionPrepareToEncodeFrames(&session.0) })?;
+        // SAFETY: a live session; the pool is borrowed until the session is invalidated.
+        let pool = NonNull::new(unsafe { vt::VTCompressionSessionGetPixelBufferPool(&session.0) })
             .ok_or(VideoError::Missing { what: "the compression session's pixel buffer pool" })?;
+        // SAFETY: the session is live. Hold the pool independently through invalidation.
+        let pool = unsafe { vt::Owned::retain(pool) };
         Ok(Session {
             session,
             pool,
@@ -315,11 +293,12 @@ impl Session {
         // SAFETY: a live session and a pixel buffer from its own pool; the frame refcon is the
         // frame's time, a number the callback only reads back; the info-flags pointer may be null.
         let status = unsafe {
-            self.session.0.encode_frame(
+            vt::VTCompressionSessionEncodeFrame(
+                &self.session.0,
                 &buffer,
                 pts,
                 duration,
-                None,
+                core::ptr::null(),
                 core::ptr::without_provenance_mut(refcon),
                 core::ptr::null_mut(),
             )
@@ -335,7 +314,7 @@ impl Session {
                 let done = self.outbox.lock().done;
                 if self.sent.saturating_sub(done) > Cast::<usize, u64>::widen(IN_FLIGHT) {
                     // SAFETY: a live session; a numeric time completes the frames up to it.
-                    let status = unsafe { self.session.0.complete_frames(time(oldest, self.config.timescale)) };
+                    let status = unsafe { vt::VTCompressionSessionCompleteFrames(&self.session.0, time(oldest, self.config.timescale)) };
                     checked("VTCompressionSessionCompleteFrames", status)?;
                 }
             }
@@ -344,20 +323,20 @@ impl Session {
     }
 
     /// A buffer from the session's pool, for the frame at `at`.
-    fn pixel_buffer(&self, at: i64) -> Result<CFRetained<CVPixelBuffer>, VideoError> {
-        let mut out: *mut CVPixelBuffer = core::ptr::null_mut();
+    fn pixel_buffer(&self, at: i64) -> Result<vt::Owned<vt::CVPixelBuffer>, VideoError> {
+        let mut out: *mut vt::CVPixelBuffer = core::ptr::null_mut();
         // SAFETY: a live pool and a valid place for the buffer, returned +1 (the Create rule).
-        let status = unsafe { CVPixelBufferPool::create_pixel_buffer(None, &self.pool, NonNull::from(&mut out)) };
-        match NonNull::new(out).filter(|_| status == kCVReturnSuccess) {
+        let status = unsafe { vt::CVPixelBufferPoolCreatePixelBuffer(core::ptr::null(), &self.pool, &mut out) };
+        match NonNull::new(out).filter(|_| status == 0) {
             // SAFETY: the +1 reference CVPixelBufferPoolCreatePixelBuffer made.
-            Some(buffer) => Ok(unsafe { CFRetained::from_raw(buffer) }),
-            None if status == kCVReturnSuccess => Err(VideoError::Frame { time: at, why: "the pool gave no pixel buffer" }),
+            Some(buffer) => Ok(unsafe { vt::Owned::take(buffer) }),
+            None if status == 0 => Err(VideoError::Frame { time: at, why: "the pool gave no pixel buffer" }),
             None => Err(VideoError::Platform { call: "CVPixelBufferPoolCreatePixelBuffer", status }),
         }
     }
 
     /// `frame`'s two planes, row by row, into `buffer`'s.
-    fn copy_in<A: Allocator>(&self, buffer: &CVPixelBuffer, frame: &Frame<A>) -> Result<(), VideoError> {
+    fn copy_in<A: Allocator>(&self, buffer: &vt::CVPixelBuffer, frame: &Frame<A>) -> Result<(), VideoError> {
         let at = frame.time();
         let (width, height) = frame.size();
         let row = int::idx(width) * frame.format().sample_bytes();
@@ -365,13 +344,17 @@ impl Session {
         // SAFETY: a live buffer from the pool, locked for writing (flags 0) and unlocked below
         // on every path.
         checked("CVPixelBufferLockBaseAddress", unsafe {
-            CVPixelBufferLockBaseAddress(buffer, CVPixelBufferLockFlags(0))
+            vt::CVPixelBufferLockBaseAddress(buffer, 0)
         })?;
         let mut copied = Ok(());
         for (index, (plane, rows)) in frame.planes().iter().zip(rows).enumerate() {
-            let base = CVPixelBufferGetBaseAddressOfPlane(buffer, index).cast::<u8>();
-            let stride = CVPixelBufferGetBytesPerRowOfPlane(buffer, index);
-            if base.is_null() || stride < row || CVPixelBufferGetHeightOfPlane(buffer, index) < rows
+            // SAFETY: a locked biplanar buffer, index 0 or 1.
+            let base = unsafe { vt::CVPixelBufferGetBaseAddressOfPlane(buffer, index) }.cast::<u8>();
+            // SAFETY: same locked plane.
+            let stride = unsafe { vt::CVPixelBufferGetBytesPerRowOfPlane(buffer, index) };
+            // SAFETY: same locked plane.
+            let height = unsafe { vt::CVPixelBufferGetHeightOfPlane(buffer, index) };
+            if base.is_null() || stride < row || height < rows
                 || stride > isize::MAX.unsigned_abs() / rows
             {
                 copied = Err(VideoError::Frame { time: at, why: "the pool's buffer has a plane smaller than the frame's" });
@@ -389,7 +372,7 @@ impl Session {
             }
         }
         // SAFETY: the lock taken above, with the same flags.
-        let unlocked = unsafe { CVPixelBufferUnlockBaseAddress(buffer, CVPixelBufferLockFlags(0)) };
+        let unlocked = unsafe { vt::CVPixelBufferUnlockBaseAddress(buffer, 0) };
         copied?;
         checked("CVPixelBufferUnlockBaseAddress", unlocked)
     }
@@ -404,13 +387,13 @@ impl Session {
         }
         let timescale = self.config.timescale;
         // SAFETY: a live sample buffer; the getter returns a value.
-        let pts = unsafe { sample.presentation_time_stamp() };
+        let pts = unsafe { vt::CMSampleBufferGetPresentationTimeStamp(&sample) };
         // SAFETY: a live sample buffer; the getter returns a value.
-        let dts = unsafe { sample.decode_time_stamp() };
+        let dts = unsafe { vt::CMSampleBufferGetDecodeTimeStamp(&sample) };
         // SAFETY: a live sample buffer; the getter returns a value.
-        let duration = unsafe { sample.duration() };
-        // SAFETY: a live sample buffer; the binding retains the block buffer it gives.
-        let block = unsafe { sample.data_buffer() };
+        let duration = unsafe { vt::CMSampleBufferGetDuration(&sample) };
+        // SAFETY: a live sample buffer; the sample owns the block through the copy.
+        let block = unsafe { vt::CMSampleBufferGetDataBuffer(&sample) };
         let pts = ticks(pts, timescale)?.ok_or(VideoError::Missing { what: "the packet's presentation time" })?;
         // No reordering in a stretch: the decode time is the presentation time.
         let dts = ticks(dts, timescale)?.unwrap_or(pts);
@@ -419,7 +402,7 @@ impl Session {
             .map_err(|_| VideoError::Frame { time: pts, why: "the encoder gave its packet a duration past 2^32 - 1 ticks" })?;
         let block = block.ok_or(VideoError::Missing { what: "the packet's data buffer" })?;
         // SAFETY: a live block buffer.
-        let len = unsafe { block.data_length() };
+        let len = unsafe { vt::CMBlockBufferGetDataLength(block) };
         if len == 0 {
             return Err(VideoError::Missing { what: "the packet's bytes" });
         }
@@ -428,17 +411,17 @@ impl Session {
         data.resize(len, 0);
         // SAFETY: `data` is `len` writable bytes, the length the block buffer reports; the copy
         // reads only the block buffer.
-        let status = unsafe { block.copy_data_bytes(0, len, NonNull::from(&mut data[..]).cast()) };
+        let status = unsafe { vt::CMBlockBufferCopyDataBytes(block, 0, len, data.as_mut_ptr().cast()) };
         checked("CMBlockBufferCopyDataBytes", status)?;
-        Ok(Some(Packet { data, pts, dts, duration, timescale, key: is_key(&sample) }))
+        Ok(Some(Packet { data, pts, dts, duration, timescale, key: sample.is_sync() }))
     }
 
     /// Every frame sent is finished and called back before this returns.
     pub(super) fn finish(&mut self) -> Result<(), VideoError> {
         // SAFETY: CoreMedia's constant, alive for the process.
-        let every = unsafe { kCMTimeInvalid };
+        let every = unsafe { vt::kCMTimeInvalid };
         // SAFETY: a live session; an invalid time completes every pending frame.
-        let status = unsafe { self.session.0.complete_frames(every) };
+        let status = unsafe { vt::VTCompressionSessionCompleteFrames(&self.session.0, every) };
         checked("VTCompressionSessionCompleteFrames", status)?;
         self.finished = true;
         Ok(())
@@ -451,18 +434,18 @@ impl Session {
 
 /// `buffer`'s colour attachments: the config's primaries, transfer and matrix, chroma sited left.
 #[expect(clippy::multiple_unsafe_ops_per_block, reason = "each extern static read is an unsafe op; the attachment keys' constants, one SAFETY")]
-fn tag(buffer: &CVPixelBuffer, [primaries, transfer, matrix]: [&'static CFString; 3]) {
+fn tag(buffer: &vt::CVPixelBuffer, [primaries, transfer, matrix]: [&'static vt::Value; 3]) {
     // SAFETY: CoreVideo's documented attachment keys with their documented CFString values, on a
     // live buffer.
     unsafe {
         for (key, value) in [
-            (kCVImageBufferColorPrimariesKey, primaries),
-            (kCVImageBufferTransferFunctionKey, transfer),
-            (kCVImageBufferYCbCrMatrixKey, matrix),
-            (kCVImageBufferChromaLocationTopFieldKey, kCVImageBufferChromaLocation_Left),
-            (kCVImageBufferChromaLocationBottomFieldKey, kCVImageBufferChromaLocation_Left),
+            (vt::kCVImageBufferColorPrimariesKey, primaries),
+            (vt::kCVImageBufferTransferFunctionKey, transfer),
+            (vt::kCVImageBufferYCbCrMatrixKey, matrix),
+            (vt::kCVImageBufferChromaLocationTopFieldKey, vt::kCVImageBufferChromaLocation_Left),
+            (vt::kCVImageBufferChromaLocationBottomFieldKey, vt::kCVImageBufferChromaLocation_Left),
         ] {
-            buffer.set_attachment(key, value, CVAttachmentMode::ShouldPropagate);
+            vt::CVBufferSetAttachment(buffer, key, value, vt::PROPAGATE);
         }
     }
 }
@@ -470,72 +453,72 @@ fn tag(buffer: &CVPixelBuffer, [primaries, transfer, matrix]: [&'static CFString
 #[expect(clippy::multiple_unsafe_ops_per_block, reason = "each extern static read is an unsafe op; the properties' constants, one SAFETY")]
 /// Every property, each checked: one VideoToolbox refuses is an error naming it.
 fn configure(
-    session: &VTCompressionSession,
+    session: &vt::VTCompressionSession,
     config: &EncoderConfig,
-    profile: &'static CFString,
-    [primaries, transfer, matrix]: [&'static CFString; 3],
+    profile: &'static vt::Value,
+    [primaries, transfer, matrix]: [&'static vt::Value; 3],
 ) -> Result<(), VideoError> {
-    let set = |call: &'static str, key: &CFString, value: &CFType| {
+    let set = |call: &'static str, key: &vt::Value, value: &vt::Value| {
         // SAFETY: a live session, and each value is the CF type its key documents.
-        checked(call, unsafe { VTSessionSetProperty(session, key, Some(value)) })
+        checked(call, unsafe { vt::VTSessionSetProperty(session, key, value) })
     };
     // SAFETY: VideoToolbox's string constants, alive for the process.
     unsafe {
-        set("VTSessionSetProperty(ProfileLevel)", kVTCompressionPropertyKey_ProfileLevel, profile)?;
-        set("VTSessionSetProperty(Quality)", kVTCompressionPropertyKey_Quality, &CFNumber::new_f64(config.quality))?;
-        set("VTSessionSetProperty(RealTime)", kVTCompressionPropertyKey_RealTime, CFBoolean::new(false))?;
+        set("VTSessionSetProperty(ProfileLevel)", vt::kVTCompressionPropertyKey_ProfileLevel, profile)?;
+        set("VTSessionSetProperty(Quality)", vt::kVTCompressionPropertyKey_Quality, &*vt::Value::real(config.quality).ok_or(MISSING_VALUE)?)?;
+        set("VTSessionSetProperty(RealTime)", vt::kVTCompressionPropertyKey_RealTime, vt::kCFBooleanFalse)?;
         set(
             "VTSessionSetProperty(PrioritizeEncodingSpeedOverQuality)",
-            kVTCompressionPropertyKey_PrioritizeEncodingSpeedOverQuality,
-            CFBoolean::new(false),
+            vt::kVTCompressionPropertyKey_PrioritizeEncodingSpeedOverQuality,
+            vt::kCFBooleanFalse,
         )?;
         set(
             "VTSessionSetProperty(AllowFrameReordering)",
-            kVTCompressionPropertyKey_AllowFrameReordering,
-            CFBoolean::new(true),
+            vt::kVTCompressionPropertyKey_AllowFrameReordering,
+            vt::kCFBooleanTrue,
         )?;
         set(
             "VTSessionSetProperty(MaxKeyFrameInterval)",
-            kVTCompressionPropertyKey_MaxKeyFrameInterval,
-            &CFNumber::new_i32(i32::from_ne_bytes(config.keyframe_every.to_ne_bytes())),
+            vt::kVTCompressionPropertyKey_MaxKeyFrameInterval,
+            &*vt::Value::integer(i32::from_ne_bytes(config.keyframe_every.to_ne_bytes())).ok_or(MISSING_VALUE)?,
         )?;
         set(
             "VTSessionSetProperty(ExpectedFrameRate)",
-            kVTCompressionPropertyKey_ExpectedFrameRate,
-            &CFNumber::new_f64(config.fps),
+            vt::kVTCompressionPropertyKey_ExpectedFrameRate,
+            &*vt::Value::real(config.fps).ok_or(MISSING_VALUE)?,
         )?;
-        set("VTSessionSetProperty(ColorPrimaries)", kVTCompressionPropertyKey_ColorPrimaries, primaries)?;
-        set("VTSessionSetProperty(TransferFunction)", kVTCompressionPropertyKey_TransferFunction, transfer)?;
-        set("VTSessionSetProperty(YCbCrMatrix)", kVTCompressionPropertyKey_YCbCrMatrix, matrix)?;
+        set("VTSessionSetProperty(ColorPrimaries)", vt::kVTCompressionPropertyKey_ColorPrimaries, primaries)?;
+        set("VTSessionSetProperty(TransferFunction)", vt::kVTCompressionPropertyKey_TransferFunction, transfer)?;
+        set("VTSessionSetProperty(YCbCrMatrix)", vt::kVTCompressionPropertyKey_YCbCrMatrix, matrix)?;
         if let Some(mastering) = config.colour.mastering {
             set(
                 "VTSessionSetProperty(MasteringDisplayColorVolume)",
-                kVTCompressionPropertyKey_MasteringDisplayColorVolume,
-                &CFData::from_bytes(&mastering.to_bytes()),
+                vt::kVTCompressionPropertyKey_MasteringDisplayColorVolume,
+                &*vt::Value::data(&mastering.to_bytes()).ok_or(MISSING_VALUE)?,
             )?;
         }
         if let Some(light) = config.colour.light {
             set(
                 "VTSessionSetProperty(ContentLightLevelInfo)",
-                kVTCompressionPropertyKey_ContentLightLevelInfo,
-                &CFData::from_bytes(&light.to_bytes()),
+                vt::kVTCompressionPropertyKey_ContentLightLevelInfo,
+                &*vt::Value::data(&light.to_bytes()).ok_or(MISSING_VALUE)?,
             )?;
         }
         if config.colour.mastering.is_some() || config.colour.light.is_some() {
             set(
                 "VTSessionSetProperty(HDRMetadataInsertionMode)",
-                kVTCompressionPropertyKey_HDRMetadataInsertionMode,
-                kVTHDRMetadataInsertionMode_Auto,
+                vt::kVTCompressionPropertyKey_HDRMetadataInsertionMode,
+                vt::kVTHDRMetadataInsertionMode_Auto,
             )?;
         }
     }
     Ok(())
 }
 
-/// A CMTime in ticks of `timescale`: `None` when it is not a valid, numeric time; an error when
+/// A vt::CMTime in ticks of `timescale`: `None` when it is not a valid, numeric time; an error when
 /// it is in another timescale it does not convert to exactly.
-fn ticks(t: CMTime, timescale: u32) -> Result<Option<i64>, VideoError> {
-    if !t.flags.contains(CMTimeFlags::Valid) || t.timescale <= 0 {
+fn ticks(t: vt::CMTime, timescale: u32) -> Result<Option<i64>, VideoError> {
+    if t.flags & vt::VALID == 0 || t.timescale <= 0 {
         return Ok(None);
     }
     if i64::from(t.timescale) == i64::from(timescale) {
@@ -551,42 +534,11 @@ fn ticks(t: CMTime, timescale: u32) -> Result<Option<i64>, VideoError> {
         .map_err(|_| VideoError::Frame { time: t.value, why: "the encoder gave a time past i64 in the frames' timescale" })
 }
 
-/// Whether a decoder can start at `sample`: it is a sync sample unless its attachments say
-/// `NotSync` is true.
-fn is_key(sample: &CMSampleBuffer) -> bool {
-    // SAFETY: a live sample buffer; with `false` nothing is created.
-    let Some(attachments) = (unsafe { sample.sample_attachments_array(false) }) else { return true };
-    // SAFETY: CMSampleBufferGetSampleAttachmentsArray's documented content: one CFDictionary of
-    // CFString keys a sample.
-    let attachments = unsafe { CFRetained::cast_unchecked::<CFArray<CFDictionary<CFString, CFType>>>(attachments) };
-    let Some(first) = attachments.get(0) else { return true };
-    // SAFETY: CoreMedia's string constant, alive for the process.
-    let not_sync = unsafe { kCMSampleAttachmentKey_NotSync };
-    match first.get(not_sync).map(|value| value.downcast::<CFBoolean>()) {
-        Some(Ok(flag)) => !flag.as_bool(),
-        Some(Err(_)) | None => true,
-    }
-}
-
-/// The `hvcC` atom VideoToolbox put in the sample's format description: the stream's
-/// `HEVCDecoderConfigurationRecord`.
-fn hvcc_of(sample: &CMSampleBuffer) -> Result<Vec<u8>, VideoError> {
-    let missing = VideoError::Missing { what: "the hvcC atom in the first packet's format description" };
-    // SAFETY: a live sample buffer; the binding retains what it gives.
-    let format = unsafe { sample.format_description() }.ok_or(VideoError::Missing { what: "the first packet's format description" })?;
-    // SAFETY: CoreMedia's string constant, alive for the process.
-    let key = unsafe { kCMFormatDescriptionExtension_SampleDescriptionExtensionAtoms };
-    // SAFETY: a live format description.
-    let atoms = unsafe { format.extension(key) }
-        .ok_or(missing.clone())?;
-    let atoms = atoms.downcast::<CFDictionary>().map_err(|_| missing.clone())?;
-    // SAFETY: the documented content of SampleDescriptionExtensionAtoms: atom names (CFString)
-    // to their payloads (CFData, or a CFArray of them).
-    let atoms = unsafe { CFRetained::cast_unchecked::<CFDictionary<CFString, CFType>>(atoms) };
-    let payload = atoms.get(&CFString::from_static_str("hvcC")).ok_or(missing.clone())?;
-    let payload = payload.downcast::<CFData>().map_err(|_| missing)?;
-    // SAFETY: a CFData the format description owns and nothing mutates while it is read here.
-    let bytes = unsafe { payload.as_bytes_unchecked() };
+/// The format description owns the hvcC bytes for the life of the sample.
+fn hvcc_of(sample: &vt::CMSampleBuffer) -> Result<Vec<u8>, VideoError> {
+    let format = sample.format().ok_or(VideoError::Missing { what: "the first packet's format description" })?;
+    let bytes = format.atom(c"hvcC")
+        .ok_or(VideoError::Missing { what: "the hvcC atom in the first packet's format description" })?;
     // alloc: the stream's hvcC, once, kept for the muxer's track.
     Ok(bytes.to_vec())
 }

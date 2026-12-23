@@ -1,6 +1,6 @@
 //! [`OrderMap`] and [`OrderSet`] against a model (a `Vec` of pairs under the same operations),
 //! their allocations counted, their order across hashers, capacities and processes, the keyed
-//! tables, and the cost rows of packages/bstd/std.md's collections chapter.
+//! tables, and the cost rows of packages/runtime/std.md's collections chapter.
 
 use crate::tests::bounded;
 use std::{

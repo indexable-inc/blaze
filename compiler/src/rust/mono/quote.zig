@@ -27,9 +27,8 @@ pub fn of(queue: *Queue, t: T, form: Form) anyerror![]const u8 {
     const kind = queue.ts.get(t);
     if (kind != .closure) return error.InvalidIntrinsic;
     const def = kind.closure.def;
-    queue.q.whole(def);
     const place = queue.q.column(def, .place);
-    const crate = queue.q.db.crates[def.crate];
+    const crate = queue.q.bodySource(def);
     const tree = crate.ast(place.buffer);
     const view = crate.view(place.buffer);
     // An implicit code closure points straight to the expression in the call.
@@ -79,7 +78,7 @@ fn writeQuote(queue: *Queue, t: T) anyerror!Quote {
     const def = if (kind == .closure) kind.closure.def else kind.coroutine_closure.def;
     var owner = def;
     while (queue.q.kind(owner) == .closure) owner = queue.q.parent(owner) orelse return error.GapClosureOwner;
-    queue.q.whole(owner);
+    _ = queue.q.bodySource(owner);
     const kept = try stored.sound(queue.q, owner);
     const body = try kept.open(queue.scratch, .instances);
     const cl = for (body.h.exprs) |n| {

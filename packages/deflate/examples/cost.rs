@@ -87,7 +87,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             black_box(&ours);
         });
         let mut theirs = std::vec::Vec::new();
-        let t = rate(text.len(), || theirs = black_box(miniz_oxide::deflate::compress_to_vec(&text, theirs_level)));
+        let t = rate(text.len(), || theirs = black_box(blaze_miniz::deflate::compress_to_vec(&text, theirs_level)));
         line(&format!("deflate {level:?} (theirs level {theirs_level})"), o, t);
         println!("{:<34} {:>9} B       {:>9} B", "  compressed size", ours.len(), theirs.len());
         if level == Level::Fast {
@@ -99,7 +99,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut equal = None;
     for theirs_level in 1..=9u8 {
         let mut theirs = std::vec::Vec::new();
-        let t = rate(text.len(), || theirs = black_box(miniz_oxide::deflate::compress_to_vec(&text, theirs_level)));
+        let t = rate(text.len(), || theirs = black_box(blaze_miniz::deflate::compress_to_vec(&text, theirs_level)));
         println!("  level {theirs_level}: {:>9} B {t:>9.1} MB/s", theirs.len());
         if equal.is_none() && theirs.len() <= fast_size {
             equal = Some((theirs_level, t));
@@ -110,10 +110,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         None => println!("  no level reaches Fast's size"),
     }
 
-    let stream = miniz_oxide::deflate::compress_to_vec(&text, 6);
+    let stream = blaze_miniz::deflate::compress_to_vec(&text, 6);
     let limits = Limits { most_out: u64::try_from(text.len())?, most_ratio: MAX_RATIO, most_header: 0 };
     let theirs = rate(text.len(), || {
-        black_box(miniz_oxide::inflate::decompress_to_vec(&stream).expect("inflate"));
+        black_box(blaze_miniz::inflate::decompress_to_vec(&stream).expect("inflate"));
     });
     let mut out = Vec::new_in(heap());
     let ours = rate(text.len(), || {
@@ -146,7 +146,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         s
     };
     let theirs_own = rate(text.len(), || {
-        black_box(miniz_oxide::inflate::decompress_to_vec(&ours_stream).expect("inflate"));
+        black_box(blaze_miniz::inflate::decompress_to_vec(&ours_stream).expect("inflate"));
     });
     let into_own = rate(text.len(), || {
         let mut i = InflateInto::new(limits);

@@ -9,4 +9,4 @@ peak memory at the same answer count.
 
 Many retries suggest a missing call or an error without a fix. A short program far behind
 the fastest suggests a lost fact or a missing rewrite. Keep a change when it improves one
-of [the two measures](../../../packages/site-web/philosophy/philosophy.md#the-goal) without making the other worse.
+of [the two measures](/packages/site-web/philosophy/philosophy.md#the-goal) without making the other worse.

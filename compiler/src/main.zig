@@ -92,6 +92,7 @@ fn pkgs(args: []const Bytes, stdout: *std.Io.Writer) !u8 {
     return 0;
 }
 
+const from_cargo_usage = "blaze from-cargo [--compare] [DIR [PACKAGE...]]";
 const merge_usage = "blaze merge-driver BASE OURS THEIRS PATH";
 
 fn mergeDriver(a: std.mem.Allocator, io: std.Io, args: []const Bytes) !u8 {
@@ -109,6 +110,7 @@ const cells = @import("cli/session_cmd.zig");
 const help = cells.help ++ protocol.help ++
     "blaze check [--fresh] [DIR | FILE.rs]\n" ++
     "blaze lock [DIR]\n" ++
+    from_cargo_usage ++ "\n" ++
     merge_usage ++ "\n" ++
     build_usage ++ "\n" ++
     "  With --opt speed, --profile-map FILE creates a symbol list. Replace each - with its sample count (0 cold, - unknown). Rebuild with --profile FILE.\n" ++
@@ -168,6 +170,14 @@ fn execute(init: std.process.Init, argv: []const Bytes, stdout: *std.Io.Writer, 
         const dir = try std.Io.Dir.cwd().realPathFileAlloc(io, if (args.len == 0) "." else args[0], a);
         try @import("project/package.zig").lock(a, io, dir, stderr);
         return 0;
+    }
+    if (eq(cmd, "from-cargo")) {
+        const compare = args.len != 0 and eq(args[0], "--compare");
+        const given = args[@intFromBool(compare)..];
+        for (given) |arg| if (std.mem.startsWith(u8, arg, "-")) return diagnose("usage: " ++ from_cargo_usage, .{});
+        const dirs = try a.dupe(Bytes, if (given.len == 0) &.{"."} else given);
+        for (dirs) |*dir| dir.* = try std.Io.Dir.cwd().realPathFileAlloc(io, dir.*, a);
+        return @import("project/package.zig").fromCargo(a, io, dirs, compare, stdout);
     }
     if (eq(cmd, "explain")) return @import("cli/explain.zig").run(args, stdout);
     if (eq(cmd, "toolchain") or eq(cmd, "warm-toolchain")) return @import("cli/env_cmd.zig").toolchain(args, stdout);

@@ -313,9 +313,18 @@ fn respond(driver: anytype, a: A, io: Io, cell: Cell, record: *behavior.Record, 
             return .{ .status = 2, .diagnostics_text = rendered.written() };
         };
         project_status = result.status;
+        // The log has what the test programs printed, which is a part of the answer.
+        const tested = req.call == .@"test";
         // An incomplete row carries the error name. The log has the remedy.
-        if (project_status == 2) {
-            if (cell.batch) |batch| try batch.problem("IncompleteProjectQuery") else project_log = log.written();
+        if (cell.batch) |batch| {
+            if (tested) try batch.output(.Out, log.written());
+            if (project_status == 2) try batch.problem("IncompleteProjectQuery");
+        } else if (project_status == 2) {
+            project_log = log.written();
+        } else if (tested) {
+            const to = cell.stream_writer orelse &answer.writer;
+            try to.writeAll(log.written());
+            try to.flush();
         }
         run.input = result.input;
     }

@@ -2,7 +2,7 @@
 
 ## Today
 
-Use the [simulation library](../../../packages/sim/src/lib.rs) to drive
+Use the [simulation library](/packages/sim/src/lib.rs) to drive
 property tests in the runner. Keep the result tied to the exact source,
 inputs and cases exercised.
 

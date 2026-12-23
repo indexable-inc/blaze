@@ -181,7 +181,10 @@ const Plan = struct {
             const external = if (d.renamed) try normalized(a, d.name) else self.units.items[index].crate_name;
             try deps.put(a, external, index);
         }
-        if (own_lib) |lib| try deps.put(a, self.units.items[lib].crate_name, lib);
+        if (own_lib) |lib| {
+            try deps.put(a, self.units.items[lib].crate_name, lib);
+            if (n.pkg.alias) |alias| try deps.put(a, try normalized(a, alias), lib);
+        }
         var env: Env = .empty;
         try env.appendSlice(a, n.pkg.env);
         try env.append(a, .{ .name = "CARGO_CRATE_NAME", .value = name });

@@ -350,7 +350,7 @@ impl fmt::Display for Edition {
     }
 }
 
-/// A blaze edition (packages/bstd/std.md, "The blaze edition: opting in";
+/// A blaze edition (packages/runtime/std.md, "The blaze edition: opting in";
 /// compiler/design/edition.md): a package opts in with `edition = "blaze-2026.11"` in
 /// its manifest, which is the Rust edition [`BlazeEdition::rust`] plus the crate attribute
 /// [`BlazeEdition::crate_attr`] on each of the package's crates. Both Blaze editions forbid

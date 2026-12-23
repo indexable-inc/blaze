@@ -1,9 +1,8 @@
 //! Packed instance records, byte for byte the structs in `harness-native-shaders::harness` (copied from den-native's pack.rs, github.com/andrewgazelka/den). The scene is flattened into these once;
 //! per-frame CPU-written buffers are rings (see gpu.rs).
-use bytemuck::{Pod, Zeroable};
 
 #[repr(C)]
-#[derive(Clone, Copy, Debug, Default, Pod, Zeroable)]
+#[derive(Clone, Copy, Debug, Default)]
 pub struct Frame {
     pub view: [f32; 2],
     pub scale: f32,
@@ -28,8 +27,20 @@ pub struct Frame {
     pub place: [f32; 4],
 }
 
+blaze_own::impl_pod!(Frame {
+    view: [f32; 2],
+    scale: f32,
+    time: f32,
+    dark: f32,
+    live: f32,
+    textfx: [f32; 2],
+    tune: [f32; 4],
+    slug: [f32; 4],
+    place: [f32; 4],
+});
+
 #[repr(C)]
-#[derive(Clone, Copy, Debug, Default, Pod, Zeroable)]
+#[derive(Clone, Copy, Debug, Default)]
 pub struct PanelInst {
     pub rect: [f32; 4],
     pub fill_d: [f32; 4],
@@ -71,11 +82,26 @@ pub struct PanelInst {
     pub clipx: [f32; 4],
 }
 
+blaze_own::impl_pod!(PanelInst {
+    rect: [f32; 4],
+    fill_d: [f32; 4],
+    fill_l: [f32; 4],
+    edge_d: [f32; 4],
+    edge_l: [f32; 4],
+    shape: [f32; 4],
+    fx: [f32; 4],
+    fx2: [f32; 4],
+    lens: [f32; 4],
+    fx3: [f32; 4],
+    clip: [f32; 4],
+    clipx: [f32; 4],
+});
+
 /// One piece of a stroked line: the segment `a` to `b` with round caps, drawn anti-aliased. A polyline is one instance per
 /// segment, each naming the ends of its neighbours so the joins are round and blend once (see `line_fs`); a dot is a
 /// segment whose ends are the same point.
 #[repr(C)]
-#[derive(Clone, Copy, Debug, Default, Pod, Zeroable)]
+#[derive(Clone, Copy, Debug, Default)]
 pub struct LineInst {
     /// ax, ay, bx, by (points, y down).
     pub seg: [f32; 4],
@@ -91,11 +117,21 @@ pub struct LineInst {
     pub clipx: [f32; 4],
 }
 
+blaze_own::impl_pod!(LineInst {
+    seg: [f32; 4],
+    around: [f32; 4],
+    col_d: [f32; 4],
+    col_l: [f32; 4],
+    shape: [f32; 4],
+    clip: [f32; 4],
+    clipx: [f32; 4],
+});
+
 /// A filled path (copied from den-native's pack.rs): one instance over its bounding box, reading its run of straight
 /// edges from `Draw::edges`; curves are flattened on the CPU (vector.rs). Each pixel takes its winding number and its
 /// distance to the nearest edge, so the fill is anti-aliased at any scale.
 #[repr(C)]
-#[derive(Clone, Copy, Debug, Default, Pod, Zeroable)]
+#[derive(Clone, Copy, Debug, Default)]
 pub struct PathInst {
     /// The box round the path (points, y down).
     pub rect: [f32; 4],
@@ -108,6 +144,15 @@ pub struct PathInst {
     /// The band across, as a panel's `clipx`.
     pub clipx: [f32; 4],
 }
+
+blaze_own::impl_pod!(PathInst {
+    rect: [f32; 4],
+    col_d: [f32; 4],
+    col_l: [f32; 4],
+    shape: [f32; 4],
+    clip: [f32; 4],
+    clipx: [f32; 4],
+});
 
 impl PathInst {
     /// The fill of the closed `rings` (each a polygon in points; the last point joins the first; whether it closed in
@@ -212,7 +257,7 @@ impl LineInst {
 /// One procedural cell (boxdraw.rs, `sprite_fs`): a block element, box-drawing line, braille pattern, sextant or
 /// powerline arrow drawn from its geometry on the device-pixel grid, so neighbouring cells meet with no seam.
 #[repr(C)]
-#[derive(Clone, Copy, Debug, Default, Pod, Zeroable)]
+#[derive(Clone, Copy, Debug, Default)]
 pub struct SpriteInst {
     /// The cell: x, y, w, h in device pixels (whole pixels, so its edges are exact).
     pub rect: [i32; 4],
@@ -224,10 +269,17 @@ pub struct SpriteInst {
     pub bg: [f32; 4],
 }
 
+blaze_own::impl_pod!(SpriteInst {
+    rect: [i32; 4],
+    shape: [u32; 4],
+    fg: [f32; 4],
+    bg: [f32; 4],
+});
+
 /// A picture drawn as pixel art: its own texture (bound per draw, not an atlas) stretched over `rect`, each texel a crisp
 /// block, never smoothed.
 #[repr(C)]
-#[derive(Clone, Copy, Debug, Default, Pod, Zeroable)]
+#[derive(Clone, Copy, Debug, Default)]
 pub struct ImageInst {
     /// x, y, w, h in points.
     pub rect: [f32; 4],
@@ -248,6 +300,15 @@ pub struct ImageInst {
     pub hdr: [f32; 4],
 }
 
+blaze_own::impl_pod!(ImageInst {
+    rect: [f32; 4],
+    size: [f32; 4],
+    clip: [f32; 4],
+    clipx: [f32; 4],
+    light: [f32; 4],
+    hdr: [f32; 4],
+});
+
 impl ImageInst {
     /// Bytes a texel of its texture: 8 for an HDR picture's half floats, 4 for RGBA8.
     #[must_use]
@@ -260,7 +321,7 @@ impl ImageInst {
 /// A live picture from the host's Media (a Shader's or a Video's latest finished frame, media/): its texture, premultiplied,
 /// sampled smoothly at `uv` over `rect`, cut to the node's rounded (squircle) corners. One instance a draw, as an image's.
 #[repr(C)]
-#[derive(Clone, Copy, Debug, Default, Pod, Zeroable)]
+#[derive(Clone, Copy, Debug, Default)]
 pub struct SurfaceInst {
     /// x, y, w, h in points.
     pub rect: [f32; 4],
@@ -279,8 +340,17 @@ pub struct SurfaceInst {
     pub hdr: [f32; 4],
 }
 
+blaze_own::impl_pod!(SurfaceInst {
+    rect: [f32; 4],
+    shape: [f32; 4],
+    clip: [f32; 4],
+    clipx: [f32; 4],
+    uv: [f32; 4],
+    hdr: [f32; 4],
+});
+
 #[repr(C)]
-#[derive(Clone, Copy, Debug, Default, Pod, Zeroable)]
+#[derive(Clone, Copy, Debug, Default)]
 pub struct GlyphInst {
     /// x, y, w, h in points: where the bitmap goes, or an outline glyph's ink box.
     pub rect: [f32; 4],
@@ -313,3 +383,18 @@ pub struct GlyphInst {
     /// The band across, as a panel's `clipx` (left, right, then the fades).
     pub clipx: [f32; 4],
 }
+
+blaze_own::impl_pod!(GlyphInst {
+    rect: [f32; 4],
+    uv: [f32; 4],
+    col_d: [f32; 4],
+    col_l: [f32; 4],
+    anim: [f32; 4],
+    kind: [f32; 4],
+    clip: [f32; 4],
+    band: [f32; 4],
+    gdata: [u32; 4],
+    fx: [f32; 4],
+    fade: [f32; 4],
+    clipx: [f32; 4],
+});
