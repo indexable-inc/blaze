@@ -131,6 +131,9 @@ fn inside(s: &[u8], i: usize, n: usize) -> usize {
 _json_asm:
     mov x2, #0
     add x1, x0, x1
+    mov w5, #125
+    mov w6, #44
+    mov w7, #58
 Lout:
     cmp x0, x1
     b.eq Ljson_end
@@ -139,9 +142,9 @@ Lout:
     b.eq Lin
     orr w4, w3, #32
     cmp w4, #123
-    ccmp w4, #125, #4, ne
-    ccmp w3, #44, #4, ne
-    ccmp w3, #58, #4, ne
+    ccmp w4, w5, #4, ne
+    ccmp w3, w6, #4, ne
+    ccmp w3, w7, #4, ne
     cinc x2, x2, eq
     b Lout
 Lin:
