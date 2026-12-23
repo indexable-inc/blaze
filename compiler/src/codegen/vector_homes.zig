@@ -28,9 +28,13 @@ const Builder = struct {
     }
 
     fn vector(b: *Builder, op: ssa.VectorOp, ty: ssa.IrType, args: []const Id) !void {
+        return b.encoded(op.encode(), ty, args);
+    }
+
+    fn encoded(b: *Builder, aux: u32, ty: ssa.IrType, args: []const Id) !void {
         const start: u32 = @intCast(b.out.call_args.items.len);
         try b.out.call_args.appendSlice(b.a, args);
-        try b.emit(.{ .op = .vector, .ty = ty, .lhs = start, .rhs = @intCast(args.len), .aux = op.encode() });
+        try b.emit(.{ .op = .vector, .ty = ty, .lhs = start, .rhs = @intCast(args.len), .aux = aux });
     }
 
     fn home(b: *Builder, id: Id) !void {
@@ -207,7 +211,7 @@ pub fn lower(a: Allocator, source: *const Function) !?Function {
                 var args: [3]Id = .{ x.lhs, x.rhs, NONE };
                 const inputs = op.arity() - @intFromBool(op.vectorResult());
                 if (op.vectorResult()) args[inputs] = id else b.map.items[id] = @intCast(out.insts.len);
-                try b.vector(op, op.resultType(), args[0..op.arity()]);
+                try b.encoded(x.aux, op.resultType(), args[0..op.arity()]);
                 continue;
             }
             if (x.ty.isVector()) {

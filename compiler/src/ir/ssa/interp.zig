@@ -163,13 +163,14 @@ pub fn offset(m: *const Interp, base: Value, index: Value, scale: u32) Error!Val
 }
 
 /// The operations on vectors that random programs have.
-fn packet(op: ssa.VectorOp, l: Value, r: Value) Error!Value {
+fn packet(aux: u32, l: Value, r: Value) Error!Value {
+    const op = ssa.VectorOp.decode(aux) orelse return error.Unknown;
     switch (op) {
         .vwords => return .{ .packet = .{ try l.bits(), try r.bits() } },
         .vsplat64 => return .{ .packet = @splat(try l.bits()) },
         else => if (l != .packet or r != .packet) return error.Unknown,
     }
-    const both = meaning.packet(op, l.packet, r.packet) orelse return error.Unknown;
+    const both = meaning.packet(aux, l.packet, r.packet) orelse return error.Unknown;
     return if (op.vectorResult()) .{ .packet = both } else .{ .word = both[0] };
 }
 
@@ -312,7 +313,7 @@ const Frame = struct {
                 return v[i];
             },
             .gep => return m.offset(v[x.lhs], v[x.rhs], x.aux),
-            .v128 => return packet(ssa.VectorOp.decode(x.aux) orelse return error.Unknown, v[x.lhs], v[x.rhs]),
+            .v128 => return packet(x.aux, v[x.lhs], v[x.rhs]),
             .load8, .load16, .load32, .load64, .load128 => return m.load(v[x.lhs], x.rhs, x.op.accessWidth()),
             .store8, .store16, .store32, .store64, .store128 => try m.store(v[x.lhs], x.aux, x.op.accessWidth(), v[x.rhs]),
             .global_addr => return m.global(x.lhs),

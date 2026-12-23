@@ -135,10 +135,30 @@ pub fn unary(op: Op, from: IrType, to: IrType, bits: u64) ?u64 {
     };
 }
 
-/// What an operation on whole vectors gives, or null where nobody has written it down here. A word is the first
-/// half of its operand or result, and an operation with one operand does not read `y`.
-pub fn packet(op: ssa.VectorOp, x: [2]u64, y: [2]u64) ?[2]u64 {
+/// What the vector operation that `aux` encodes gives, or null where nobody has written it down here. A word is the
+/// first half of its operand or result, and an operation with one operand does not read `y`.
+pub fn packet(aux: u32, x: [2]u64, y: [2]u64) ?[2]u64 {
+    const op = ssa.VectorOp.decode(aux) orelse return null;
+    if (op.immediate()) {
+        const by = ssa.VectorOp.turn(aux).?;
+        return switch (by.width) {
+            inline 8, 16, 32, 64 => |w| turned(@Int(.unsigned, w), op, x, @intCast(by.by)),
+            else => null,
+        };
+    }
     return switch (op) {
+        .vshl_u8x16 => shifted(u8, .left, x, y),
+        .vshl_u16x8 => shifted(u16, .left, x, y),
+        .vshl_u32x4 => shifted(u32, .left, x, y),
+        .vshl_u64x2 => shifted(u64, .left, x, y),
+        .vshr_u8x16 => shifted(u8, .right, x, y),
+        .vshr_u16x8 => shifted(u16, .right, x, y),
+        .vshr_u32x4 => shifted(u32, .right, x, y),
+        .vshr_u64x2 => shifted(u64, .right, x, y),
+        .vshr_i8x16 => shifted(i8, .right, x, y),
+        .vshr_i16x8 => shifted(i16, .right, x, y),
+        .vshr_i32x4 => shifted(i32, .right, x, y),
+        .vshr_i64x2 => shifted(i64, .right, x, y),
         .vand128 => .{ x[0] & y[0], x[1] & y[1] },
         .vor128 => .{ x[0] | y[0], x[1] | y[1] },
         .vxor128 => .{ x[0] ^ y[0], x[1] ^ y[1] },
@@ -188,6 +208,23 @@ pub fn packet(op: ssa.VectorOp, x: [2]u64, y: [2]u64) ?[2]u64 {
     };
 }
 
+/// The number of bits comes modulo the width.
+fn shifted(comptime T: type, way: enum { left, right }, x: [2]u64, y: [2]u64) [2]u64 {
+    const by: @Vector(16 / @sizeOf(T), std.math.Log2Int(T)) = @truncate(@as(@Vector(16 / @sizeOf(T), @Int(.unsigned, @bitSizeOf(T))), @bitCast(y)));
+    return @bitCast(if (way == .left) split(T, x) << by else split(T, x) >> by);
+}
+fn turned(comptime T: type, op: ssa.VectorOp, x: [2]u64, by: std.math.Log2Int(T)) ?[2]u64 {
+    const V = @Vector(16 / @sizeOf(T), std.math.Log2Int(T));
+    const n: V = @splat(by);
+    const v = split(T, x);
+    return switch (op) {
+        .vshli => @bitCast(v << n),
+        .vshri => @bitCast(v >> n),
+        .vsari => @bitCast(split(@Int(.signed, @bitSizeOf(T)), x) >> n),
+        .vroli => @bitCast(v << n | v >> @as(V, @splat(@intCast(@bitSizeOf(T) - @as(u8, by))))),
+        else => null,
+    };
+}
 fn split(comptime T: type, x: [2]u64) @Vector(16 / @sizeOf(T), T) {
     return @bitCast(x);
 }

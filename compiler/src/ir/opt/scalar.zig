@@ -262,7 +262,7 @@ pub fn Scalar(comptime release: bool, comptime tracing: bool) type {
             const x = insts.get(i);
             const op = ssa.VectorOp.decode(x.aux) orelse return false;
             const known = self.facts();
-            if (if (passes.runs(.masks)) vector_rules.rewrite(&known, op, x.lhs, x.rhs) else null) |found| switch (found) {
+            if (if (passes.runs(.masks)) vector_rules.rewrite(&known, x.aux, x.lhs, x.rhs) else null) |found| switch (found) {
                 .value => |id| {
                     self.alias(i, self.canonical[id]);
                     self.stats.folded += 1;
@@ -271,6 +271,13 @@ pub fn Scalar(comptime release: bool, comptime tracing: bool) type {
                 .word => |value| {
                     try self.constant(i, x.ty, value);
                     return true;
+                },
+                .turned => |turned| {
+                    insts.items(.aux)[i] = turned.aux;
+                    insts.items(.lhs)[i] = self.canonical[turned.of];
+                    insts.items(.rhs)[i] = self.canonical[turned.of];
+                    self.stats.folded += 1;
+                    return false;
                 },
                 .zeros, .ones => {
                     insts.items(.aux)[i] = vector_rules.spelled(found).encode();

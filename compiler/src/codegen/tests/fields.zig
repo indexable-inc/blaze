@@ -28,6 +28,21 @@ const vector_ops = [_]ssa.VectorOp{
 const mask_ops = [_]ssa.VectorOp{ .veq_u8x16, .veq_u16x8, .veq_u32x4, .vgt_i8x16, .vgt_i16x8, .vgt_i32x4, .vxor128, .vand128, .vor128 };
 const word_ops = [_]ssa.VectorOp{ .vword0, .vword1, .vmask_u8x16, .vsum_u64x2, .vsum_u8x16, .vsum_u32x4 } ++
     if (@import("builtin").cpu.arch == .aarch64) [_]ssa.VectorOp{ .max, .min } else [_]ssa.VectorOp{};
+const lane_shifts = [_]ssa.VectorOp{ .vshl_u8x16, .vshl_u16x8, .vshl_u32x4, .vshl_u64x2, .vshr_u8x16, .vshr_u16x8, .vshr_u32x4, .vshr_u64x2, .vshr_i8x16, .vshr_i16x8, .vshr_i32x4, .vshr_i64x2 };
+/// By lanes that differ, by one number for all, and round in a circle.
+fn shift(g: *Generator) !Id {
+    const b = g.b;
+    const x = try g.vector();
+    const op = lane_shifts[g.r.uintLessThan(usize, lane_shifts.len)];
+    if (g.r.uintLessThan(u32, 3) == 0) return b.v128(op, x, try g.vector());
+    const bits = 8 * op.shifts().?;
+    const by = g.r.uintLessThan(u64, bits);
+    const lane = std.math.maxInt(u64) / (@as(u64, std.math.maxInt(u64)) >> @intCast(64 - @as(u7, @intCast(bits))));
+    const first = try b.v128(op, x, try b.v128(.vsplat64, try b.constU64(by * lane), ssa.NONE));
+    if (g.r.boolean()) return first;
+    const back = try b.v128(lane_shifts[g.r.uintLessThan(usize, 8) / 4 * 4 + std.math.log2_int(u64, bits / 8)], x, try b.v128(.vsplat64, try b.constU64((bits - by) % bits * lane), ssa.NONE));
+    return b.v128(if (g.r.boolean()) .vor128 else .vxor128, first, back);
+}
 
 const types = [_]ssa.IrType{ .u8x16, .u32x4, .u64x2, .f64x2 };
 
@@ -121,7 +136,7 @@ const Generator = struct {
                 const from = g.place(16);
                 try g.setVector(try b.load128(types[g.r.uintLessThan(usize, types.len)], from.base, from.offset));
             },
-            10 => if (g.r.boolean()) try g.setVector(try b.v128(vector_ops[g.r.uintLessThan(usize, vector_ops.len)], try g.vector(), try g.vector())) else {
+            10 => if (@import("builtin").cpu.arch == .aarch64 and g.r.uintLessThan(u32, 4) == 0) try g.setVector(try shift(g)) else if (g.r.boolean()) try g.setVector(try b.v128(vector_ops[g.r.uintLessThan(usize, vector_ops.len)], try g.vector(), try g.vector())) else {
                 const known = try b.v128(.vsplat64, try b.constU64(if (g.r.boolean()) 0 else std.math.maxInt(u64)), ssa.NONE);
                 const x = try g.vector();
                 const op = mask_ops[g.r.uintLessThan(usize, mask_ops.len)];
@@ -290,12 +305,12 @@ fn interpret(a: std.mem.Allocator, f: *const ssa.Function, memory: Memory, args:
                     const width = x.op.accessWidth();
                     @memcpy(try memory.at(values[x.lhs][0] + x.aux, width), std.mem.asBytes(&values[x.rhs])[0..width]);
                 },
-                .v128 => values[i] = lanes(ssa.VectorOp.decode(x.aux).?, values[x.lhs], values[x.rhs]) orelse return error.UnexpectedOp,
+                .v128 => values[i] = lanes(x.aux, values[x.lhs], values[x.rhs]) orelse return error.UnexpectedOp,
                 .vector => {
                     const operands = f.callArgsOf(i);
                     var in: [2]Value = undefined;
                     for (&in, operands[0..2]) |*v, address| @memcpy(std.mem.asBytes(v), try memory.at(values[address][0], 16));
-                    const out = lanes(ssa.VectorOp.decode(x.aux).?, in[0], in[1]) orelse return error.UnexpectedOp;
+                    const out = lanes(x.aux, in[0], in[1]) orelse return error.UnexpectedOp;
                     @memcpy(try memory.at(values[operands[2]][0], 16), std.mem.asBytes(&out));
                 },
                 .jump => {

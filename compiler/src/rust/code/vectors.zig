@@ -43,8 +43,11 @@ pub const Op = struct {
     pub const Test = enum { signs, extremes };
 
     /// Whether every step has an instruction, which a dry run finds out. Only the kinds that follow a recipe ask.
-    pub fn formed(op: Op, ts: ty.Types) bool {
-        const m: registers.Machine = .{ .ts = ts, .b = null };
+    pub fn formed(op: Op, ts: ty.Types, target: ssa.convention.Target) bool {
+        const m: registers.Machine = .{ .ts = ts, .b = null, .shifts = switch (target) {
+            .apple_arm64, .aapcs64 => true,
+            .sysv, .win64 => false,
+        } };
         op.dry(m) catch return false;
         return true;
     }
@@ -105,7 +108,7 @@ fn give(c: *C, base: V, offset: u32, size: u32, v: V) !void {
 
 /// Every operand and the result have their lanes at the same places, so the result may be an operand.
 fn recipe(c: *C, op: Op, k: @FieldType(Op.Kind, "recipe"), base: V, in: []const V) !void {
-    const m: registers.Machine = .{ .ts = c.ts, .b = c.b };
+    const m: registers.Machine = .{ .ts = c.ts, .b = c.b, .shifts = true };
     const r: Recipe = .{ .m = m };
     const to = try m.of(ssa.NONE, k.to);
     var i: u32 = 0;
@@ -120,7 +123,7 @@ fn recipe(c: *C, op: Op, k: @FieldType(Op.Kind, "recipe"), base: V, in: []const 
 
 /// Reads all of the operand first: the result is longer and may begin where the operand does.
 fn widen(c: *C, op: Op, k: @FieldType(Op.Kind, "widen"), base: V, from: V) !void {
-    const m: registers.Machine = .{ .ts = c.ts, .b = c.b };
+    const m: registers.Machine = .{ .ts = c.ts, .b = c.b, .shifts = true };
     var all: std.ArrayList(registers.Machine.V) = .empty;
     defer all.deinit(c.b.allocator);
     var width = (try m.of(ssa.NONE, k.from)).lane.width;
@@ -158,7 +161,7 @@ fn widen(c: *C, op: Op, k: @FieldType(Op.Kind, "widen"), base: V, from: V) !void
 
 fn fold(c: *C, op: Op, k: @FieldType(Op.Kind, "fold"), dest: places.Slot, from: V) !void {
     const b = c.b;
-    const m: registers.Machine = .{ .ts = c.ts, .b = b };
+    const m: registers.Machine = .{ .ts = c.ts, .b = b, .shifts = true };
     const r: Recipe = .{ .m = m };
     const n = piece(op.size);
     const truth = k.op == .any or k.op == .all;

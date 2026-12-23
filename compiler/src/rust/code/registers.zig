@@ -24,6 +24,8 @@ pub const Machine = struct {
     ts: ty.Types,
     /// Null for a dry run, which finds out whether every step has an instruction and emits none.
     b: ?*ssa.SsaBuilder,
+    /// Whether the target shifts each lane by a number of its own. SSE2 does not.
+    shifts: bool,
 
     pub const V = struct {
         id: ssa.ValueId,
@@ -85,6 +87,7 @@ pub const Machine = struct {
         if (t == T.bool) return m.compare(op, x, y);
         const float = x.lane.kind == .float;
         if (!float and x.lane.kind != .signed and x.lane.kind != .unsigned) return error.NoVectorForm;
+        if (float and (op == .shl or op == .shr)) return error.NoVectorForm;
         const found: VectorOp = switch (op) {
             .bit_and => .vand128,
             .bit_or => .vor128,
@@ -93,7 +96,9 @@ pub const Machine = struct {
             .sub => try sized(size, if (float) .{ null, null, .vsub_f32x4, .vsub_f64x2 } else .{ .vsub_u8x16, .vsub_u16x8, .vsub_u32x4, .vsub_u64x2 }),
             .mul => try sized(size, if (float) .{ null, null, .vmul_f32x4, .vmul_f64x2 } else .{ null, .vmul_u16x8, null, .vmul_u64x2 }),
             .div => if (float) try sized(size, .{ null, null, .vdiv_f32x4, .vdiv_f64x2 }) else return error.NoVectorForm,
-            .rem, .shl, .shr, .eq, .ne, .lt, .le, .gt, .ge, .cmp, .offset => return error.NoVectorForm,
+            .shl => if (m.shifts) try sized(size, .{ .vshl_u8x16, .vshl_u16x8, .vshl_u32x4, .vshl_u64x2 }) else return error.NoVectorForm,
+            .shr => if (!m.shifts) return error.NoVectorForm else try sized(size, if (x.lane.kind == .signed) .{ .vshr_i8x16, .vshr_i16x8, .vshr_i32x4, .vshr_i64x2 } else .{ .vshr_u8x16, .vshr_u16x8, .vshr_u32x4, .vshr_u64x2 }),
+            .rem, .eq, .ne, .lt, .le, .gt, .ge, .cmp, .offset => return error.NoVectorForm,
         };
         return .{ .id = try m.emit(found, x.id, y.id), .lane = m.typed(t, x.lane) };
     }
@@ -162,7 +167,16 @@ pub const Machine = struct {
     }
 
     pub fn bits(m: Machine, op: Bit, from: T, to: T, x: V, y: V) !V {
-        _ = from;
+        if (op == .rotate_left or op == .rotate_right) {
+            // The number is modulo the width, so what it lacks to the width is its negative.
+            const word = try recipes.integer(x.lane.width, false);
+            const v = try m.same(word, x);
+            const n = try m.same(word, y);
+            const rest = try m.negate(word, n);
+            const left = op == .rotate_left;
+            const up = try m.bin(word, .shl, v, if (left) n else rest);
+            return m.same(from, try m.bin(word, .bit_or, up, try m.bin(word, .shr, v, if (left) rest else n)));
+        }
         const signed = x.lane.kind == .signed;
         const found = try sized(x.lane.width, switch (op) {
             .saturating_add => if (signed) .{ .vqadd_i8x16, .vqadd_i16x8, null, null } else .{ .vqadd_u8x16, .vqadd_u16x8, null, null },

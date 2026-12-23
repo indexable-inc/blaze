@@ -88,7 +88,7 @@ test "rust.code vector lanes, instructions and the evaluator agree" {
     try std.testing.expectEqual(0, failed);
 }
 
-test "rust.code masks, choices, folds and wider lanes agree with the evaluator" {
+test "rust.code masks, choices, folds, shifts and wider lanes agree with the evaluator" {
     const dispatch = @import("../programs.zig");
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
@@ -103,6 +103,7 @@ test "rust.code masks, choices, folds and wider lanes agree with the evaluator" 
         \\#[rustc_intrinsic] const unsafe fn simd_reduce_any<T>(x:T)->bool; #[rustc_intrinsic] const unsafe fn simd_reduce_all<T>(x:T)->bool;
         \\#[rustc_intrinsic] const unsafe fn simd_reduce_add_unordered<T,U>(x:T)->U; #[rustc_intrinsic] const unsafe fn simd_reduce_mul_unordered<T,U>(x:T)->U;
         \\#[rustc_intrinsic] const unsafe fn simd_reduce_and<T,U>(x:T)->U; #[rustc_intrinsic] const unsafe fn simd_reduce_or<T,U>(x:T)->U; #[rustc_intrinsic] const unsafe fn simd_reduce_xor<T,U>(x:T)->U;
+        \\#[rustc_intrinsic] const unsafe fn simd_and<T>(x:T,y:T)->T; #[rustc_intrinsic] const unsafe fn simd_shl<T>(x:T,y:T)->T; #[rustc_intrinsic] const unsafe fn simd_shr<T>(x:T,y:T)->T; #[rustc_intrinsic] const unsafe fn simd_splat<T,U>(x:U)->T;
         \\#[rustc_intrinsic] const unsafe fn simd_reduce_min<T,U>(x:T)->U; #[rustc_intrinsic] const unsafe fn simd_reduce_max<T,U>(x:T)->U;
         \\
     ;
@@ -136,6 +137,12 @@ test "rust.code masks, choices, folds and wider lanes agree with the evaluator" 
         for ([_]u32{ 8, 16, 32, 64 }) |to| for ("ui") |sign| {
             try w.print("let c:S<{0c}{1d},{2d}>=simd_cast(x); i=0; while i<{2d} {{h=(h<<7)^(h>>57)^(c.0[i] as u64); i+=1}}", .{ sign, to, n });
         };
+        // By lanes that differ, by one number for all, and round in a circle by the two that make the width.
+        try w.print("let by:V=simd_and(y,simd_splat({d}{s})); let c:V=simd_xor(simd_shl(x,by),simd_shr(y,by)); i=0; while i<{d} {{h=(h<<7)^(h>>57)^(c.0[i] as u64); i+=1}}", .{ bits - 1, t, n });
+        for ([_]u32{ 1, 3, bits / 2, bits - 1 }) |by| {
+            try w.print("let c:V=simd_shr(x,simd_splat({d}{s})); i=0; while i<{d} {{h=(h<<7)^(h>>57)^(c.0[i] as u64); i+=1}}", .{ by, t, n });
+            try w.print("let c:V=simd_or(simd_shl(x,simd_splat({d}{s})),simd_shr(x,simd_splat({d}{s}))); i=0; while i<{d} {{h=(h<<7)^(h>>57)^(c.0[i] as u64); i+=1}}", .{ by, t, bits - by, t, n });
+        }
         try w.writeAll("h}} const K:u64=run(); fn f()->i32{if run()==K {37} else {0}} ");
         dispatch.expectSource(text.written(), 37) catch |err| {
             std.debug.print("vector masks {t}: {s} in {d} bytes\n", .{ err, t, size });

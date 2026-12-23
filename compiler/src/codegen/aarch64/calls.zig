@@ -445,6 +445,47 @@ pub fn vector(self: Calls, i: ValueId, inst_mir: @import("../mfunc.zig").Inst) C
         .vmla_u32x4 => enc.neonBinary(0x4ea09400, out_reg, n, m),
         .vadd_f64x2 => enc.neonBinary(0x4e60d400, out_reg, n, m),
         .vmla_f64x2 => enc.neonBinary(0x4e60cc00, out_reg, n, m),
+        .vshli, .vshri, .vsari, .vroli => turn: {
+            const by = ssa.VectorOp.turn(self.func.insts.items(.aux)[i]).?;
+            const left = @as(u32, by.width + by.by) << 16;
+            const right = @as(u32, 2 * by.width - by.by) << 16;
+            const from = @as(u32, n) << 5;
+            if (neon != .vroli) break :turn from | out_reg | @as(u32, switch (neon) {
+                .vshli => 0x4f005400 | left,
+                .vshri => 0x6f000400 | right,
+                else => 0x4f000400 | right,
+            });
+            // Half of the way round exchanges the halves of each lane: REV16, REV32 or REV64.
+            if (2 * by.by == by.width and by.width != 8) break :turn from | out_reg | @as(u32, switch (by.width) {
+                16 => 0x4e201800,
+                32 => 0x6e600800,
+                else => 0x4ea00800,
+            });
+            // SHL, then SRI puts the bits that left the lane below, where the source still has to be there.
+            const to: u5 = if (out_reg != n) out_reg else 2;
+            try self.code.appendSlice(self.allocator, &.{ 0x4f005400 | left | from | to, 0x6f004400 | left | from | to });
+            break :turn if (to == out_reg) null else enc.orr16B(out_reg, to, to);
+        },
+        .vshl_u8x16, .vshl_u16x8, .vshl_u32x4, .vshl_u64x2, .vshr_u8x16, .vshr_u16x8, .vshr_u32x4, .vshr_u64x2, .vshr_i8x16, .vshr_i16x8, .vshr_i32x4, .vshr_i64x2 => shift: {
+            // The instruction reads the low byte of each lane as a signed number of bits to the left.
+            const width = neon.shifts().?;
+            const left = switch (neon) {
+                .vshl_u8x16, .vshl_u16x8, .vshl_u32x4, .vshl_u64x2 => true,
+                else => false,
+            };
+            const signed = switch (neon) {
+                .vshr_i8x16, .vshr_i16x8, .vshr_i32x4, .vshr_i64x2 => true,
+                else => false,
+            };
+            const mask = 8 * @as(u32, width) - 1;
+            try self.code.appendSlice(self.allocator, &.{
+                0x4f00e402 | (mask >> 5) << 16 | (mask & 31) << 5, // movi v2.16b, #mask
+                enc.neonBinary(0x4e201c00, 2, 2, m),
+            });
+            if (!left) try self.code.append(self.allocator, 0x6e20b842); // neg v2.16b, v2.16b
+            const size = @as(u32, std.math.log2_int(u8, width)) << 22;
+            break :shift enc.neonBinary(size | @as(u32, if (signed) 0x4e204400 else 0x6e204400), out_reg, n, 2);
+        },
         .vpick128 => enc.neonBinary(0x6e601c00, out_reg, n, m), // BSL
         .vmul_u64x2 => blk_mul: {
             try self.code.appendSlice(self.allocator, &enc.mul2D(out_reg, n, m));

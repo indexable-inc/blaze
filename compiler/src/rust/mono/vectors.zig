@@ -109,8 +109,8 @@ pub fn native(queue: anytype, op: Op, key: T, caller: ?ids.Def) !?Native {
 
 fn only(queue: anytype, op: Native) ?Native {
     // Without a target there are no registers for vectors. A root has no other form.
-    if (queue.out.target == null and op.kind != .sqrt) return null;
-    return if (op.formed(queue.ts)) op else null;
+    const target = queue.out.target orelse return if (op.kind == .sqrt) op else null;
+    return if (op.formed(queue.ts, target)) op else null;
 }
 
 /// The baseline of x86-64 has no fused instruction.
