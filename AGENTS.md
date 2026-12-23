@@ -22,6 +22,7 @@ Before you search files: `blaze know <path|words>` for checked [facts](compiler/
 - When a program is too long or too slow, find the missing call, fact or rewrite and fix that once. Keep the short program as the test.
 - What is true for everything is said once, at the top, and everything below follows it. A copy is an exception and needs a reason.
 - Look for the primitive behind a request. Before you add a feature, name three unrelated things that it replaces.
+- Design for a model without habits. "Models know this from Rust, Python or JSON" is no reason for a form: what a model has read changes each year, and the language stays. Judge a form by what holds for any reader: fewest tokens, one meaning without looking ahead, a small edit stays a small edit, and a mistake is an error that names its fix. Habit decides only between two forms that are equal in all of that. Meet it with a fix: the old spelling is an error that rewrites itself.
 - Models read and maintain everything here. Judge a language, API or tool by the model that uses it, not by typing comfort or looks. One way to do each thing, no options for taste.
 
 ## Never
