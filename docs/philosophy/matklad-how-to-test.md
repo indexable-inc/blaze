@@ -2,12 +2,14 @@
 status: record
 summary: "Test features through data at the boundary, keep IO out of the core, and tests stay fast."
 date: 2026-12-23
+---
+<!--
 url: https://matklad.github.io/2021/05/31/how-to-test.html
 author: Alex Kladov (matklad)
 year: 2021
 principles: [4, 6]
 stance: agree
----
+-->
 # How to Test
 
 A good suite would still be useful if the whole program were replaced by something that just gives

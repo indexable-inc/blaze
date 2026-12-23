@@ -2,12 +2,14 @@
 status: record
 summary: "Agents know only languages with much public code, so a new language can no longer get started."
 date: 2026-12-23
+---
+<!--
 url: https://davegriffith.substack.com/p/the-last-programming-language-and
 author: Dave Griffith
 year: 2025
 principles: [2, 9]
 stance: disagree
----
+-->
 # The Last Programming Language, and the End of (A Bit Of) History
 
 New languages used to grow because a few people accepted a hard start. Now a model writes Python

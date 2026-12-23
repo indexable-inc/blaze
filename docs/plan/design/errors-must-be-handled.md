@@ -52,9 +52,6 @@ Nothing else drops one.
 
   It has no mechanical fixes. Its level is advice, and deny in a crate that says
   `#![deny(blaze::discarded_error)]`.
-- **The ratchet:** `tools/ratchets/discarded-errors.txt` holds a per-crate count of the lint's
-  findings outside test code. A crate with no row is held to 0. The count only falls, through
-  `scripts/src/bin/lint_ratchet.rs` (`suite: "discarded"`, check / write / findings / selftest).
 - **The proof crate:** blaze-cas is ported. Its error enums carry `#[blaze::must_handle]` (inert
   until the checker), and its root denies the lint. Integer conversions that hid an error behind
   `unwrap_or(MAX)` became blaze-int's named ones: `saturate`, `widen_to`, `truncate_to`,
@@ -126,8 +123,6 @@ then the typed rule is deleted (rule 24). Unwind paths are exempt, as they are f
 - Each lint kind is tested against a control that differs only in what the rule reads, and the
   comment beside it names the line whose removal flips the pair.
 - `absent_if`'s tests flip if its guard arm is removed.
-- The ratchet's selftest plants a discard and expects a failure.
 - blaze-cas denying the lint means a new discard there fails `blaze check`.
 - Not yet run: `blaze check .`, `blaze test crates/blaze-lint -- discarded`,
-  `blaze test crates/blaze-std -- error`, and `blaze run -q -p scripts --bin discarded --
-  selftest`.
+  and `blaze test crates/blaze-std -- error`.

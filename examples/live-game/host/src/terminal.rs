@@ -56,12 +56,14 @@ impl Terminal {
     }
 
     pub fn read(self, bytes: &mut [u8]) -> io::Result<usize> {
-        match (&self.keyboard).read(mut bytes) {
+        let result = (&self.keyboard).read(mut bytes);
+        match move result {
             Err(e) if matches!(e.kind(), io::ErrorKind::WouldBlock | io::ErrorKind::Interrupted) => {
                 Ok(0)
             }
             Ok(0) => Err(io::ErrorKind::UnexpectedEof.into()),
-            result => result,
+            Ok(n) => Ok(n),
+            Err(e) => Err(e),
         }
     }
 }

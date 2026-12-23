@@ -6,9 +6,7 @@
 //! composition for proc-macro identifiers.
 //!
 //! The tables are generated data (`src/tables.rs`): sorted lists of disjoint inclusive code point
-//! ranges, read by binary search after an ASCII fast path. The generator is
-//! `scripts/src/bin/unicode_tables.rs`, run over the Unicode Character Database of
-//! [`UNICODE_VERSION`]; nothing here is edited by hand.
+//! ranges, read by binary search after an ASCII fast path. See [`UNICODE_VERSION`].
 //!
 //! No dependency, and nothing allocates: [`nfd_chars`] gives NFD's characters for the caller to
 //! put where it keeps text, and [`nfd`] appends them to any [`core::iter::Extend<char>`].

@@ -3,7 +3,7 @@ status: plan
 summary: "Force the good way in blaze-2026.11+ by construction across 8 tracks: automatic DropWith, one Vec prelude, comptime fn -> type, native main/test and macro burn, blaze-cli split, sysroot dedup, explicit effects, and first-principles LLM edition rules & reversals."
 date: 2026-12-17
 phase: partial
-built: [crates/edition/src/lib.rs, crates/blaze-cli-core, crates/blaze-cli-source, crates/blaze-cli-cmd]
+built: [crates/edition/src/lib.rs]
 unbuilt: [crates/blaze-cli-store, crates/blaze-cli-plan, crates/blaze-cli-engine, crates/blaze-cli-exec, crates/blaze-cli-test]
 ---
 

@@ -269,7 +269,7 @@ pub fn Database(comptime Names: type) type {
             /// The value of a trait's constant that an impl leaves to the trait. `args` can name parameters of the body that has `bounds`.
             left: *const fn (q: *Worker, d: Def, args: ty.Term, bounds: ty.Term) A.Error!query.Answer,
             /// The panic message, if any, of a literal conversion.
-            literal: *const fn (*Worker, Def, ty.Term, ty.Term, ids.Symbol) anyerror!?ids.Symbol,
+            literal: *const fn (*Worker, Def, ty.Term, ty.Term, @import("literal.zig").Input) anyerror!?ids.Symbol,
             /// Reports a constant or static without parameters that has no value.
             judge: *const fn (*Worker, Def) Error!void,
             /// Releases `instances` when no program above runs any more.
@@ -691,6 +691,10 @@ pub fn Database(comptime Names: type) type {
             pub fn node(q: *Q, d: Def) tree.Node {
                 return q.src(d, q.column(d, .place)).tree.get(q.column(d, .place).node);
             }
+            pub fn codeParam(q: *Q, d: Def, i: usize) bool {
+                if (d == Def.none) return false;
+                return @import("../names/modes.zig").codeParam(q.db.crates[d.crate], q.column(d, .place), i);
+            }
             pub fn path(q: *Q, d: Def, n: tree.Index) ?defs.Partial {
                 return q.db.crates[d.crate].path(.{ .buffer = q.bufferOf(d), .node = n });
             }
@@ -756,7 +760,7 @@ pub fn Database(comptime Names: type) type {
                 if (k != .any) q.sought(.keyed(tr, .any));
                 var it = q.db.index.implsOf(tr, k);
                 it.reads = q.reads;
-                it.from = q.viewer(home);
+                it.from = q.traitViewer(home, tr);
                 return it;
             }
             /// Whether `d` stands after `other`, both impls of `tr`. Two buckets can hold them, and no bucket says how
@@ -775,7 +779,7 @@ pub fn Database(comptime Names: type) type {
                 q.sought(.keyed(tr, .any));
                 var it = q.db.index.blanketImpls(tr);
                 it.reads = q.reads;
-                it.from = q.viewer(home);
+                it.from = q.traitViewer(home, tr);
                 return it;
             }
             pub fn witnesses(q: *Q, scope: Def, called: ids.Symbol) []const Def {
@@ -797,6 +801,20 @@ pub fn Database(comptime Names: type) type {
             pub fn keptFromConstants(q: *Q, d: Def) bool {
                 return @import("data.zig").hasAttribute(q, d, .rustc_non_const_trait_method);
             }
+            fn traitViewer(q: *Q, home: ?ids.Crate, tr: Def) ?idx.Viewer {
+                if (comptime @hasDecl(Names, "seesForTrait")) {
+                    const c = q.db.crates[@backingInt(home orelse return null)];
+                    if (c.options.edition == .blaze2027 and tr != Def.none and !c.sees(tr.owner())) {
+                        const One = struct {
+                            fn sees(crate: *const anyopaque, other: ids.Crate) bool {
+                                return @as(*const Names, @ptrCast(@alignCast(crate))).seesForTrait(other);
+                            }
+                        };
+                        return .{ .crate = c, .sees = &One.sees };
+                    }
+                }
+                return q.viewer(home);
+            }
             fn viewer(q: *Q, home: ?ids.Crate) ?idx.Viewer {
                 if (comptime !@hasDecl(Names, "sees")) return null;
                 const One = struct {
@@ -816,8 +834,8 @@ pub fn Database(comptime Names: type) type {
                 q.sought(.own(k, sym));
                 return q.db.index.inherentItems(k, sym);
             }
-            pub fn literal(q: *Q, adt_def: Def) Error!?Def {
-                return @import("literal.zig").lookup(q, adt_def);
+            pub fn literal(q: *Q, adt_def: Def, form: @import("literal.zig").Kind) Error!?Def {
+                return @import("literal.zig").lookup(q, adt_def, form);
             }
             pub fn traitsWithMember(q: *Q, sym: ids.Symbol) []const Def {
                 std.debug.assert(q.db.indexed);

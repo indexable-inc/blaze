@@ -1,4 +1,4 @@
-//! Text expressions call the library's format macro even when a local macro shadows it.
+//! Resolve the holes once. A capture-free closure identifies the template at monomorphization.
 const std = @import("std");
 const ids = @import("../ids.zig");
 const tt = @import("tt.zig");
@@ -8,7 +8,7 @@ const Str = []const u8;
 const A = std.mem.Allocator;
 const Near = @import("../../store/near.zig").Near;
 const Hole = struct { start: usize, end: usize, generated: usize = 0 };
-const Call = struct { bytes: Str, holes: []Hole };
+const Call = struct { bytes: Str, holes: []Hole, template: Str };
 
 fn escapeEnd(raw: Str, i: usize) !usize {
     if (std.mem.startsWith(u8, raw[i..], "\\u{"))
@@ -91,6 +91,7 @@ fn split(a: A, raw: Str) !Call {
         try bytes.appendSlice(a, raw[first..i]);
     }
     try bytes.append(a, '"');
+    const end_template = bytes.items.len;
     for (holes.items) |*hole| {
         // Even an assignment is one positional argument, never a named format argument.
         try bytes.appendSlice(a, ",(");
@@ -99,7 +100,7 @@ fn split(a: A, raw: Str) !Call {
         try bytes.append(a, ')');
     }
     try bytes.append(a, ')');
-    return .{ .bytes = bytes.items, .holes = holes.items };
+    return .{ .bytes = bytes.items, .holes = holes.items, .template = bytes.items["format!(".len..end_template] };
 }
 
 fn provider(c: *Crate) !?ids.Def {
@@ -146,10 +147,25 @@ pub fn expand(c: *Crate, owner: ids.Def, p: Place) !void {
         error.BadLiteral, error.BadEscape => c.fault(p, .syntax, "write a string with valid escapes"),
     };
     const d = try provider(c) orelse return c.fault(p, .unresolved_macro, "format");
+    // Put the marker last so the byte offsets of the arguments stay relative to format!.
+    const bytes = try std.mem.concat(c.work, u8, &.{ "(", call.bytes, ",||", call.template, ")" });
+    for (call.holes) |*hole| hole.generated += 1;
+    const pair = try parseCall(c, p, token, .{ .bytes = bytes, .holes = call.holes, .template = call.template }) orelse return;
+    const tr = c.ast(pair.buffer);
+    const invocation: Place = .{ .buffer = pair.buffer, .node = tr.list(tr.as(.expr_tuple, pair.node).elems)[0] };
+    const tree = c.ast(invocation.buffer);
+    const mac = tree.as(.expr_macro, invocation.node);
+    if (!try valid(c, invocation, mac.args)) return;
+    try @import("collect.zig").expandBody(c, owner, d, invocation, mac.path, mac.args, .called_expr);
+}
+
+fn parseCall(c: *Crate, p: Place, token: u32, call: Call) !?Place {
+    const v = c.view(p.buffer);
     const literal = v.origin(token);
     var out = tt.lex(c.work, c.symbols, call.bytes, literal.edition) catch |err| {
         if (err == error.OutOfMemory) return err;
-        return c.fault(p, .syntax, "write a complete expression inside each pair of braces");
+        try c.fault(p, .syntax, "write a complete expression inside each pair of braces");
+        return null;
     };
     const spot = try c.find(p, null);
     const base = if (spot) |s| s.offset else 0;
@@ -183,10 +199,7 @@ pub fn expand(c: *Crate, owner: ids.Def, p: Place) !void {
         try c.texts.put(c.a, invocation.buffer, text);
     }
     const tree = c.ast(invocation.buffer);
-    if (tree.faults().len != 0) return;
-    const mac = tree.as(.expr_macro, invocation.node);
-    if (!try valid(c, invocation, mac.args)) return;
-    try @import("collect.zig").expandBody(c, owner, d, invocation, mac.path, mac.args, .called_expr);
+    return if (tree.faults().len == 0) invocation else null;
 }
 
 test "rust.names text holes preserve expressions and leave escapes for format_args" {
@@ -206,6 +219,7 @@ test "rust.names text expands at the literal through the library macro and built
             if (std.mem.eql(u8, file, "lib")) return
             \\#![no_core] pub mod pre { pub mod rust_2024 {} }
             \\#[prelude_import] use crate::pre::rust_2024::*;
+            \\#[macro_export] macro_rules! shadow { ($($x:tt)*) => { absent } }
             \\#[macro_export] #[rustc_builtin_macro(format_args)] macro_rules! render {()=>{}}
             \\#[macro_export] #[rustc_diagnostic_item="format_macro"]
             \\macro_rules! format { ($($arg:tt)*) => { $crate::render!($($arg)*) } }
@@ -220,12 +234,12 @@ test "rust.names text expands at the literal through the library macro and built
     const symbols = try a.create(tt.Symbols);
     try symbols.init(a);
     const front = @import("crate.zig");
-    const lib = try front.build(a, .{ .symbols = symbols, .id = @fromBackingInt(0), .name = "lib", .file = "lib", .read = fixture.read, .edition = .rust2024 });
+    const lib = try front.build(a, .{ .symbols = symbols, .id = @fromBackingInt(0), .name = "std", .file = "lib", .read = fixture.read, .edition = .rust2024 });
     try t.expectEqual(0, lib.faults().len);
     const Case = struct { source: Str, edition: ids.Edition = .blaze2027, code: ?@import("defs.zig").Code = null, message: ?Str = null, library: bool = true };
     for ([_]Case{
         .{ .source =
-        \\macro_rules! format { ($($x:tt)*) => { absent } }
+        \\use std::shadow as format;
         \\mod m { pub fn id(x:u8)->u8{x} }
         \\fn f(n:u8,w:usize){let name = n; f"{{{name}}} {m::id(n + 1):>w$} {(|x| { x })(n)} {'}'} {n is 1} \n \" \u{41}"; }
         },

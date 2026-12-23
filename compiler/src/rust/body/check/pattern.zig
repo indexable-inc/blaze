@@ -123,7 +123,12 @@ fn visit(c: anytype, p: h.Pat, input: T, inherited: Mode, depth: u32) anyerror!v
         },
         .tuple => |r| try tuple(c, p, t, mode, c.b.list(r), depth + 1),
         .or_ => |r| for (c.b.list(r)) |child| try visit(c, child, t, mode, depth + 1),
-        .value => |e| _ = try c.expr(e, t),
+        .value => |e| {
+            const saved = c.const_context;
+            defer c.const_context = saved;
+            c.const_context = .const_;
+            _ = try c.expr(e, t);
+        },
         .range => |r| {
             const value = c.table.shallow(t);
             switch (@import("ops.zig").class(c.ts, value)) {

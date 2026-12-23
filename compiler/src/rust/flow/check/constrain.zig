@@ -1081,13 +1081,13 @@ pub fn Constraints(comptime Q: type) type {
                 const p = set.keys()[i];
                 const k = s.ts.get(p);
                 const def = switch (k) {
-                    .is_trait => |v| v.trait,
+                    inline .each_field, .is_trait => |v| v.trait,
                     .is_projection => |v| v.def,
                     else => continue,
                 };
                 // Binders open again for each use; any opening erases the same.
                 const args = switch (s.ts.get(try s.instantiate(p, .fresh))) {
-                    inline .is_trait, .is_projection => |v| v.args,
+                    inline .each_field, .is_trait, .is_projection => |v| v.args,
                     else => unreachable,
                 };
                 try list.append(s.a, .{ .pred = p, .def = def, .erased = try s.erase(args) });
@@ -1159,7 +1159,7 @@ pub fn Constraints(comptime Q: type) type {
             slot.value_ptr.* = row.erased;
             const interim = s.interim;
             const out = try s.erase(switch (s.ts.get(try s.landPred(try s.instantiate(row.pred, .fresh)))) {
-                inline .is_trait, .is_projection => |v| v.args,
+                inline .each_field, .is_trait, .is_projection => |v| v.args,
                 else => unreachable,
             });
             if (s.interim == interim) try s.meanings.put(s.a, row.pred, out) else _ = s.meanings.remove(row.pred);
@@ -1189,7 +1189,7 @@ pub fn Constraints(comptime Q: type) type {
         fn landPred(s: *S, p: T) !T {
             var k = s.ts.get(p);
             switch (k) {
-                .is_trait => |*v| v.args = try s.land(v.args, .unknown),
+                inline .each_field, .is_trait => |*v| v.args = try s.land(v.args, .unknown),
                 .is_projection => |*v| {
                     v.args = try s.land(v.args, .unknown);
                     v.term = .of(v.term.sort, try s.land(v.term.term(), .unknown));
@@ -1459,6 +1459,22 @@ pub fn Constraints(comptime Q: type) type {
                     const args = try s.land(p.args, .unknown);
                     try s.pay(try s.ts.traitGoal(p.trait, args));
                     try s.trait(p.trait, args, depth);
+                },
+                .each_field => |p| {
+                    const members = @import("../../types/members.zig");
+                    const args = try s.land(p.args, .unknown);
+                    const container = s.ts.items(args)[0].term();
+                    const fields = try members.Members.ofContainer(s.ts, s.q, container, false) orelse {
+                        switch (try s.find(s.env, .each_field, p.trait, try s.erase(args))) {
+                            .one => |fact| try s.equate(s.ts.get(fact).each_field.args, args),
+                            .nothing, .several => try s.lose(&.{args}),
+                        }
+                        return;
+                    };
+                    for (0..fields.count(s.ts)) |i| {
+                        const field_type = try fields.fieldTypeWithRegions(s.ts, s.q, @intCast(i), .keep);
+                        try s.prove(try members.instance(s.ts, .{ .trait = p.trait, .args = args }, field_type), depth + 1);
+                    }
                 },
                 .const_has_type, .const_holds => {},
                 else => return error.GapRegionPredicate,

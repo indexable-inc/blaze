@@ -1,11 +1,8 @@
 ---
 status: plan
-summary: How `project.diff` and `project.merge` work in the REPL: why source stays text, named pieces for each format, and the rules of a merge.
+summary: "How `project.diff` and `project.merge` work in the REPL: why source stays text, named pieces for each format, and the rules of a merge."
 date: 2026-12-23
-phase: partial
-built: [compiler/src/project/report.zig, compiler/src/project/recheck.zig, compiler/src/rust/names/candidates.zig, compiler/src/project/wrappers.zig, crates/blaze-rows/src/project.rs]
 ---
-
 # Compare and merge by item
 
 Source, `blaze.lock` and docs stay text. A model reads and writes text directly, git stores it, and to read it costs little: a file of 32,000
@@ -63,6 +60,9 @@ Text outside a changed piece stays byte for byte. If a file does not parse, it i
 Git starts a program for a merge, so there is `blaze merge-driver`, a wrapper of the call above. It leaves git's usual markers around a real
 conflict and nothing around the rest. GitHub does not run such programs, neither for its merge button nor for its diff. So `dev land`
 merges main on this machine before it pushes, and the PR gets the rows of `project.diff` in its text.
+
+The driver is built and off. `compiler/tools/merge_replay.zig` first has to merge the history of this repository again without one silent difference.
+Then `dev land` sets `merge.blaze.driver` to `blaze merge-driver %O %A %B %P`. A clone without that setting merges as git does.
 
 ## Order
 

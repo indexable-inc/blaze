@@ -54,7 +54,8 @@ pub const FnFlags = packed struct(u32) {
     names_hazard: bool = false,
     pure: bool = false,
     callback_limit: bool = false,
-    _: u20 = 0,
+    code_params: bool = false,
+    _: u19 = 0,
 };
 pub const ItemFlags = packed struct(u32) {
     is_unsafe: bool = false,
@@ -138,8 +139,8 @@ pub const Node = union(enum(u8)) {
     param_lifetime: struct { attrs: List, name: Token, bounds: List },
     param_type: struct { attrs: List, name: Token, bounds: List, default: Index },
     param_const: struct { attrs: List, name: Token, ty: Index, default: Index },
-    /// `for<..> ty: bounds`. `binder` lists `param_lifetime` nodes.
-    where_bound: struct { binder: List, ty: Index, bounds: List },
+    /// `for<..> ty: bounds`. A binder declares lifetimes or one field.
+    where_bound: struct { binder: List, ty: Index, bounds: List, each: enum(u32) { no, yes } = .no },
     where_const: struct { value: Index },
     where_outlives: struct { lifetime: Token, bounds: List },
     /// `for<..> ?Trait<..>` with its binder.
@@ -158,7 +159,7 @@ pub const Node = union(enum(u8)) {
     /// `ty` is absent for untyped closure parameters. A function declared without
     /// parameter names in edition 2015 has no pattern.
     /// `mut` and `move` before the pattern are `mode`, not part of the pattern.
-    param: struct { attrs: List, pat: Index, ty: Index, mode: Mode = .rust },
+    param: struct { attrs: List, pat: Index, ty: Index, mode: Mode = .rust, code: enum(u32) { no, yes } = .no },
     /// `a` or `a.b` in `-> &T from a, b.c`: the parameter, or its field, that the result borrows from.
     from_source: struct { name: Token, field: OptToken },
     /// `self`, `mut self`, `&'a mut self` or `self: ty`.
@@ -444,6 +445,28 @@ pub const Tree = struct {
         const i = @backingInt(n);
         const kept = self.kept.tags.len;
         return if (i < kept) @fromBackingInt(self.kept.tokens.at(i)) else self.grown.?.rows.items(.token)[i - kept];
+    }
+
+    /// Trait path in `for<F: Field<T>> F::Type: ...`. Names checks the
+    /// projection's spelling. Items checks the trait's identity after resolution.
+    pub fn fieldBinder(self: *const Tree, b: @FieldType(Node, "where_bound")) ?Index {
+        if (b.binder.len != 1 or b.bounds.len == 0 or self.tag(b.ty) != .ty_path) return null;
+        const n = self.list(b.binder)[0];
+        if (self.tag(n) != .param_type) return null;
+        const f = self.as(.param_type, n);
+        if (f.attrs.len != 0 or f.default != .none or f.bounds.len != 1) return null;
+        const bound = self.list(f.bounds)[0];
+        if (self.tag(bound) != .bound_trait) return null;
+        const tr = self.as(.bound_trait, bound);
+        if (tr.binder.len != 0 or @as(u32, @bitCast(tr.flags)) != 0) return null;
+        const path = self.as(.path, tr.path);
+        if (path.qself != .none or path.segments.len == 0) return null;
+        const args = self.as(.segment, self.list(path.segments)[path.segments.len - 1]).args;
+        if (args == .none or self.tag(args) != .angle_args or self.as(.angle_args, args).args.len != 1) return null;
+        const subject = self.as(.path, self.as(.ty_path, b.ty).path);
+        if (subject.global != .no or subject.qself != .none or subject.segments.len != 2) return null;
+        for (self.list(subject.segments)) |part| if (self.as(.segment, part).args != .none) return null;
+        return tr.path;
     }
 
     /// Whether a type that is written at `n` leaves a part of itself, a `_`, to inference.

@@ -8,6 +8,8 @@ const A = std.mem.Allocator;
 const Io = std.Io;
 const S = []const u8;
 
+const behavior = @import("behavior.zig");
+const Rows = @import("../project/rows.zig").Rows;
 const project = @import("repl_project.zig");
 const session = @import("repl_session.zig");
 const File = struct { path: S, text: S };
@@ -15,6 +17,7 @@ const channel_manifest = 3 + sources.rows.len;
 const file_count = channel_manifest + 1 + sources.channel.len;
 const Files = [file_count]File;
 const prefix = "use blaze_rows::prelude::*; fn main() -> Result<(), blaze_rows::Error> { Show::show({\n";
+const query_prefix = "use blaze_rows::prelude::*; fn main() -> Result<(), blaze_rows::Error> { let mut __blaze_answer_storage = [0u8; " ++ std.fmt.comptimePrint("{d}", .{project.capacity}) ++ "]; Show::show({\n";
 const suffix = "\n}) }\n";
 fn manifest(comptime name: S, comptime edition: S) S {
     return "[package]\nname = \"" ++ name ++ "\"\nversion = \"0.1.0\"\nedition = \"" ++ edition ++ "\"\n";
@@ -25,7 +28,7 @@ fn generate(a: A, expr: S) !Files {
 }
 
 fn package(a: A, expr: S, query: bool) !Files {
-    const head = if (query) "use blaze_rows::prelude::*; fn main() -> Result<(), blaze_rows::Error> { let mut __blaze_answer_storage = [0u8; " ++ std.fmt.comptimePrint("{d}", .{project.capacity}) ++ "]; Show::show({\n" else prefix;
+    const head = if (query) query_prefix else prefix;
     var files: Files = undefined;
     files[0] = .{ .path = "Cargo.toml", .text = comptime manifest("cell", "blaze-2027") ++ "[dependencies]\nblaze-rows = { path = \"blaze-rows\" }\n" };
     files[1] = .{ .path = "src/main.rs", .text = try std.mem.concat(a, u8, &.{ head, expr, suffix }) };
@@ -111,6 +114,7 @@ fn diagnostics(w: *Io.Writer, text: S, expr: S, earlier: usize) !void {
 }
 
 pub const limit = (64 << 20) - prefix.len - suffix.len;
+pub const Result = struct { did: []const behavior.Did = &.{}, status: u8, diagnostics_text: S, output: S = "", snapshot: ?S = null };
 /// Says why a cell was refused before the compiler read it.
 pub fn refuse(w: *Io.Writer, err: anyerror) !void {
     if (session.advice(err)) |text| try w.print("blaze: {t}: {s}\n", .{ err, text }) else try w.print("blaze: {t}\n", .{err});
@@ -168,8 +172,11 @@ test "eval names the grant for each variable that a cell asks for" {
     }
 }
 
-pub const Result = struct { status: u8, diagnostics_text: S, output: S = "", snapshot: ?S = null };
 pub const Cell = struct {
+    behaviors: []const S = &.{},
+    eval_flags: []const S = &.{},
+    json: bool = false,
+    stream_writer: ?*Io.Writer = null,
     text: S,
     options: commands.RunOptions,
     snapshot: ?S = null,
@@ -197,70 +204,159 @@ fn readOutput(a: A, io: Io, file: Io.File) !S {
     return data;
 }
 
+pub fn forget(a: A, snapshot: S) !S {
+    var record = try behavior.Record.load(a, snapshot);
+    if (record.pending.len == 0) return snapshot;
+    record.pending = &.{};
+    return record.save(a);
+}
+
 pub fn evaluate(a: A, io: Io, cell: Cell) !Result {
+    var record = try behavior.Record.load(a, cell.snapshot orelse "");
+    const text = std.mem.trim(u8, cell.text, " \r\n\t");
+    if (text.len > limit) return error.CellTooLarge;
+    const accepted = record.take(text);
+    for (cell.behaviors) |spec| if (!record.set(spec)) return error.InvalidBehavior;
+    var result = respond(Native{}, a, io, cell, &record, accepted orelse .{ .text = text, .did = &.{} }) catch |err| {
+        if (err != error.InvalidBehavior) return err;
+        return .{ .status = 2, .diagnostics_text = behavior.usage ++ "\n", .snapshot = if (cell.snapshot != null) try record.save(a) else null };
+    };
+    if (cell.snapshot != null and result.snapshot == null) result.snapshot = try record.save(a);
+    return result;
+}
+
+const Native = struct {
+    fn check(_: Native, a: A, io: Io, options: *commands.RunOptions, expr: S, query: bool, w: *Io.Writer, rows: *Rows) !u8 {
+        options.build.dir = try prepare(a, io, expr, query);
+        return commands.checkRows(io, options.build.dir, .kept, w, rows, true);
+    }
+    fn run(_: Native, a: A, io: Io, cell: Cell, options: commands.RunOptions, expr: S, project_status: u8, start: usize) !Result {
+        return execute(a, io, cell, options, expr, project_status, start);
+    }
+};
+
+fn respond(driver: anytype, a: A, io: Io, cell: Cell, record: *behavior.Record, input: behavior.Choice) !Result {
+    const text = input.text;
+    if (try record.show(a, text)) |line| return .{ .status = 0, .output = line, .diagnostics_text = "" };
     var run = cell.options;
     run.restricted = true;
     run.build.stays = true;
     if (cell.interactive) run.input = "";
-    const text = std.mem.trim(u8, cell.text, " \r\n\t");
-    if (text.len > limit) return error.CellTooLarge;
-    var broken = false;
     const decl = if (cell.snapshot != null) session.declaration(a, text) catch |err| blk: {
         if (err != error.BrokenReplItem) return err;
-        broken = true;
         break :blk text;
     } else null;
     const request = if (decl == null) try project.parse(a, text) else null;
     if (request) |req| {
-        if (req.result == .write and run.write.len == 0) return .{
-            .status = 2,
-            .diagnostics_text = "project: .write() needs blaze eval --grant fs=rw:PATH for the directory containing the files\n",
-        };
+        if (req.result == .write and run.write.len == 0) return .{ .status = 2, .diagnostics_text = "project: .write() needs blaze eval --grant fs=rw:PATH for the directory containing the files\n" };
+        try @import("../project/confined.zig").supported();
     }
-    const body = if (request) |req| try req.expression(a) else decl orelse cell.text;
-    const before = try session.restore(a, cell.snapshot orelse "");
-    const expr = try std.mem.concat(a, u8, &.{ before, body });
-    run.build.dir = try prepare(a, io, expr, request != null);
-    var out = Io.Writer.Allocating.init(a);
+    const before = try session.restore(a, record.declarations);
+    const earlier = std.mem.countScalar(u8, before, 10);
+    const body = decl orelse text;
+    var plan = behavior.Plan.init(a, body, prefix.len + before.len);
+    try plan.did.appendSlice(a, input.did);
+    var expr: S = undefined;
     var rendered = Io.Writer.Allocating.init(a);
+    var remaining: usize = 16;
+    var rounds: usize = 0;
+    while (true) {
+        // Only the query chain is written verbatim in the generated program.
+        // A fix must never change which project operation was authorized.
+        const generated = if (request) |req| blk: {
+            var query = req;
+            if (req.result == .rows) {
+                plan.skip = text.len - req.chain.len;
+                query.chain = plan.body[plan.skip..];
+            } else plan.skip = plan.body.len;
+            const value = try query.expression(a);
+            plan.start = query_prefix.len + before.len + value.len;
+            if (req.result == .rows) plan.start -= query.chain.len + "\n.run()?".len;
+            break :blk value;
+        } else plan.body;
+        expr = try std.mem.concat(a, u8, &.{ before, generated });
+        // Reserve one check for the batch. Only the original cell is free.
+        var rows: Rows = .{ .a = a, .cell = .{ .enabled = record.enabled(), .start = plan.start, .end = plan.start + (plan.body.len - plan.skip), .limit = if (rounds == 4) 0 else remaining -| 1 } };
+        var log = Io.Writer.Allocating.init(a);
+        const status = try driver.check(a, io, &run, expr, request != null, &log.writer, &rows);
+        if (status == 0) break;
+        if (rounds == 0) {
+            const bytes = log.written();
+            const end = std.mem.indexOf(u8, bytes, "\nerror") orelse bytes.len;
+            try diagnostics(&rendered.writer, bytes[0..end], expr, earlier);
+            if (!std.mem.endsWith(u8, rendered.written(), "\n")) try rendered.writer.writeByte('\n');
+        }
+        remaining -= rows.tried;
+        if (rounds == 4 or remaining == 0 or !try plan.advance(record, rows.items.items, if (cell.snapshot == null) cell.eval_flags else null)) {
+            try rendered.writer.writeAll(plan.tried.written());
+            return .{ .status = status, .diagnostics_text = rendered.written() };
+        }
+        rounds += 1;
+        remaining -= 1;
+    }
+    var project_log: S = "";
+    var answer = Io.Writer.Allocating.init(a);
+    if (plan.did.items.len != 0 and !cell.json and record.say()) {
+        for (plan.did.items, 0..) |did, i| {
+            try answer.writer.writeAll(if (i == 0) "did: " else "; ");
+            try answer.writer.writeAll(did.edit);
+        }
+        try answer.writer.writeByte('\n');
+        if (cell.stream_writer) |stream| {
+            try stream.writeAll(answer.written());
+            try stream.flush();
+            answer = .init(a);
+        }
+    }
+    if (decl != null) {
+        _ = try session.declaration(a, plan.body) orelse return error.InvalidSession;
+        record.declarations = try session.append(a, record.declarations, plan.body);
+    }
+    if (plan.did.items.len != 0) record.repaired = try std.mem.concat(a, behavior.Choice, &.{ record.repaired, &.{.{ .text = plan.body, .did = plan.did.items }} });
+    if (decl != null) return .{ .status = 0, .output = answer.written(), .diagnostics_text = "", .did = plan.did.items };
+    // Enforce the record size limit before a guest can have effects.
+    const snapshot = if (cell.snapshot != null) try record.save(a) else null;
     var project_status: u8 = 0;
     if (request) |req| {
-        try @import("../project/confined.zig").supported();
-        // Check the query before authorizing a build or test.
-        const checked = try commands.checkRows(io, run.build.dir, .kept, &out.writer, null, true);
-        if (checked != 0) {
-            try diagnostics(&rendered.writer, out.written(), expr, std.mem.countScalar(u8, before, '\n'));
-            return .{ .status = checked, .diagnostics_text = rendered.written() };
-        }
         var log = Io.Writer.Allocating.init(a);
-        const answer = req.run(a, io, &log.writer) catch |err| {
+        const result = req.run(a, io, &log.writer) catch |err| {
             try rendered.writer.writeAll(log.written());
             try rendered.writer.print("project: {t}\n", .{err});
             return .{ .status = 2, .diagnostics_text = rendered.written() };
         };
-        project_status = answer.status;
+        project_status = result.status;
         // An incomplete row carries the error name. The log has the remedy.
-        if (project_status == 2) try rendered.writer.writeAll(log.written());
-        run.input = answer.input;
+        if (project_status == 2) project_log = log.written();
+        run.input = result.input;
     }
-    run.output = if (!cell.stream_stdout and decl == null and @import("builtin").os.tag != .windows) try capture(a, io, run.build.dir) else null;
-    defer if (run.output) |file| file.close(io);
-    const result = if (decl != null) commands.checkRows(io, run.build.dir, .kept, &out.writer, null, true) else commands.run(io, run, &.{}, &out.writer);
-    try diagnostics(&rendered.writer, out.written(), expr, std.mem.countScalar(u8, before, '\n'));
+    var result = try driver.run(a, io, cell, run, expr, project_status, before.len);
+    if (project_log.len != 0) result.diagnostics_text = try std.mem.concat(a, u8, &.{ project_log, result.diagnostics_text });
+    if (answer.written().len != 0) result.output = try std.mem.concat(a, u8, &.{ answer.written(), result.output });
+    result.snapshot = snapshot;
+    result.did = plan.did.items;
+    return result;
+}
+
+fn execute(a: A, io: Io, cell: Cell, options: commands.RunOptions, expr: S, project_status: u8, start: usize) !Result {
+    var out = Io.Writer.Allocating.init(a);
+    var rendered = Io.Writer.Allocating.init(a);
+    var run = options;
+    const captured = if (!cell.stream_stdout and @import("builtin").os.tag != .windows) try capture(a, io, run.build.dir) else null;
+    run.output = captured orelse options.output;
+    defer if (captured) |file| file.close(io);
+    const result = commands.run(io, run, &.{}, &out.writer);
+    try diagnostics(&rendered.writer, out.written(), expr, std.mem.countScalar(u8, expr[0..start], '\n'));
     const refused = std.mem.find(u8, out.written(), "could not compile") != null or std.mem.find(u8, out.written(), "not checked") != null;
-    if (decl == null and !refused) try hidden(a, &rendered.writer, text, before, run.env, if (result) |code| code != 0 else |_| false);
+    if (!refused) try hidden(a, &rendered.writer, expr[start..], expr[0..start], run.env, if (result) |code| code != 0 else |_| false);
     const status = result catch |err| blk: {
         if (err != error.GapConfinedRunner and err != error.GapLandlock) return err;
         try rendered.writer.print("blaze eval cannot confine this program ({t})\n", .{err});
         break :blk @as(u8, 2);
     };
-    // It was only checked, and nothing of it is kept.
-    if (broken and status == 0) return error.BrokenReplItem;
     return .{
         .status = if (status != 0) status else project_status,
         .diagnostics_text = rendered.written(),
-        .output = if (run.output) |file| try readOutput(a, io, file) else "",
-        .snapshot = if (status == 0 and decl != null) try session.append(a, cell.snapshot.?, decl.?) else null,
+        .output = if (captured) |file| try readOutput(a, io, file) else "",
     };
 }
 
@@ -313,4 +409,101 @@ test "eval positions start at the expression and preserve dependency diagnostics
     // Two lines of the session, then the cell. The wrapper's own first line counts as the cell's.
     try diagnostics(&out.writer, " --> src/main.rs:4:1\n  |\n4 | f(1)\n  | ^\n --> src/main.rs:3:4\n  |\n3 | fn f() {}\n --> src/main.rs:1:9\n --> src/main.rs:5:1\n", "let a = 1;\nfn f() {}\nf(1)", 2);
     try t.expectEqualStrings(" --> cell:1:1\n  |\n1 | f(1)\n  | ^\n --> session:2:4\n  |\n2 | fn f() {}\n --> cell:1:1\n --> cell:1:5\n", out.written());
+}
+
+test "eval tries two imports together, never runs trials and keeps the original error" {
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    // Use the real diagnostic and trial paths with a self-contained crate.
+    const Driver = struct {
+        executions: usize = 0,
+        searches: usize = 0,
+        checks: usize = 0,
+        fn read(_: A, _: S) anyerror!S {
+            return error.FileNotFound;
+        }
+        fn check(self: *@This(), alloc: A, _: Io, _: *commands.RunOptions, expr: S, _: bool, w: *Io.Writer, rows: *Rows) !u8 {
+            self.checks += 1;
+            var front: @import("../rust/session.zig").Session = try .init(alloc, &.{});
+            const padding: [prefix.len]u8 = @splat(' ');
+            const c = try front.add(.{ .symbols = front.symbols, .name = "cell", .file = "src/main.rs", .source = try std.mem.concat(alloc, u8, &.{ &padding, expr }), .id = @fromBackingInt(0), .read = read, .edition = .rust2021 });
+            var db = try front.queries(1);
+            const report = try @import("../rust/check.zig").program(alloc, t.allocator, &db, &.{.{ .crate = c }}, .{}, null, .flow, null);
+            try @import("../project/report.zig").diagnose(alloc, w, ".", "cell", report, rows, &db);
+            self.searches += rows.tried;
+            return report.status();
+        }
+        fn run(self: *@This(), _: A, _: Io, _: Cell, _: commands.RunOptions, expr: S, _: u8, _: usize) !Result {
+            self.executions += 1;
+            try t.expect(std.mem.indexOf(u8, expr, "unwrap") == null);
+            return .{ .status = 0, .diagnostics_text = "", .output = "42\n" };
+        }
+        fn submit(self: *@This(), alloc: A, record: *behavior.Record, text: S) !Result {
+            return respond(self, alloc, t.io, .{ .options = .{ .build = .{} }, .text = text }, record, .{ .text = text, .did = &.{} });
+        }
+    };
+    var driver: Driver = .{};
+    var state: behavior.Record = .{};
+    const good = try driver.submit(a, &state, "fn main() {}");
+    try t.expectEqual(0, good.did.len);
+    try t.expectEqual(0, driver.searches);
+    try t.expectEqual(1, driver.executions);
+    const lib = "mod m { pub fn x() -> bool {true} pub fn y() -> bool {false} } ";
+    const result = try driver.submit(a, &state, lib ++ "fn f() -> bool { x() && y() }");
+    try t.expectEqual(2, result.did.len);
+    try t.expectEqual(2, driver.executions);
+    try t.expectEqual(3, driver.checks);
+    try t.expect(std.mem.startsWith(u8, result.output, "did: ") and std.mem.endsWith(u8, result.output, "\n42\n"));
+    try t.expect(std.mem.indexOf(u8, state.repaired[0].text, "crate::m::x") != null);
+    const failed = try driver.submit(a, &state, lib ++ "fn f() -> u8 { x() }");
+    try t.expect(failed.status != 0);
+    try t.expect(std.mem.indexOf(u8, failed.diagnostics_text, "tried: use crate::m::x  then") != null);
+    try t.expectEqual(2, driver.executions);
+    const choice = try driver.submit(a, &state, lib ++ "mod n {pub fn x() -> u8 {1}} fn f() -> bool { x() }");
+    try t.expect(std.mem.indexOf(u8, choice.diagnostics_text, "blaze eval '") != null);
+    try t.expect(std.mem.indexOf(u8, choice.diagnostics_text, "b  use crate::n::x  then") != null);
+    try t.expectEqual(2, driver.executions);
+}
+
+test "cell checks stop at four rounds or sixteen trials even if more edits appear" {
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const Repeated = struct {
+        checks: usize = 0,
+        trials: usize = 0,
+        width: usize,
+        fn check(self: *@This(), alloc: A, _: Io, _: *commands.RunOptions, expr: S, _: bool, w: *Io.Writer, rows: *Rows) !u8 {
+            self.checks += 1;
+            try w.writeAll(if (self.checks == 1) "error: original\n" else "error: later\n");
+            const source = try std.mem.concat(alloc, u8, &.{ prefix, expr, suffix });
+            for (0..self.width) |_| {
+                if (!try rows.reserveTrial("src/main.rs")) break;
+                self.trials += 1;
+                try rows.add(.{ .fixes = &.{.{
+                    .producer = .wrap,
+                    .kind = .sure,
+                    .outcome = .then,
+                    .first = "later",
+                    .name = "Some(..)",
+                    .edits = &.{.{ .file = "src/main.rs", .original = source, .start = prefix.len, .end = prefix.len + expr.len, .text = try std.mem.concat(alloc, u8, &.{ "Some(", expr, ")" }) }},
+                }} });
+            }
+            return 1;
+        }
+        fn run(_: *@This(), _: A, _: Io, _: Cell, _: commands.RunOptions, _: S, _: u8, _: usize) !Result {
+            return error.TestUnexpectedResult;
+        }
+    };
+    for ([_]usize{ 1, 20 }, [_]usize{ 5, 2 }) |width, checks| {
+        var driver: Repeated = .{ .width = width };
+        var record: behavior.Record = .{};
+        const result = try respond(&driver, a, t.io, .{ .text = "x", .options = .{ .build = .{} } }, &record, .{ .text = "x", .did = &.{} });
+        try t.expectEqual(1, result.status);
+        try t.expectEqual(checks, driver.checks);
+        if (width == 20) try t.expectEqual(16, driver.trials + driver.checks - 1);
+        try t.expect(std.mem.startsWith(u8, result.diagnostics_text, "error: original\ntried:"));
+        try t.expectEqual(0, result.did.len);
+    }
 }

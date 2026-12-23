@@ -285,7 +285,13 @@ fn part(c: *Crate, scope: ids.Def, p: Place, v: tt.View, start: u32, end: u32, d
     if (path.items.len == 1 and !global and !collect.opaqueMark(c, site)) {
         if (c.reader.find(c, scope, path.items[0], v.tokens.context(first))) |d| return eager(c, scope, p, d, v, first, i + 2, last - 1, depth, scalar);
     }
-    const r = collect.bangPath(c, c.scope(scope), site, path.items, if (global) c.absolute(v.tokens.editionAt(first)) else .scope) orelse return error.UnresolvedEagerMacro;
+    const r = collect.bangPath(c, c.scope(scope), site, path.items, if (global) c.absolute(v.tokens.editionAt(first)) else .scope) orelse {
+        if (c.options.edition != .blaze2027 or global or collect.opaqueMark(c, site) or
+            (c.reader != .body and !c.eager_discovery)) return error.UnresolvedEagerMacro;
+        const hit = try c.foundMacro(c.scope(scope), path.items, p, .call) orelse return error.UnresolvedEagerMacro;
+        if (hit == .err) return error.BuiltinReported;
+        return eager(c, scope, p, hit.def, v, first, i + 2, last - 1, depth, scalar);
+    };
     if (r.unresolved != 0 or r.res != .def) return error.UnresolvedEagerMacro;
     return eager(c, scope, p, r.res.def, v, first, i + 2, last - 1, depth, scalar);
 }
@@ -317,6 +323,8 @@ pub fn variable(c: *Crate, scope: ids.Def, p: Place, v: tt.View, start: u32, end
 }
 
 fn eager(c: *Crate, scope: ids.Def, p: Place, d: ids.Def, v: tt.View, first: u32, begin: u32, stop: u32, nested: usize, scalar: bool) anyerror!Str {
+    // The last path segment precedes the bang and opening delimiter.
+    if (try c.macroRefused(p, v, begin - 3, d, false)) return error.BuiltinReported;
     // Eager expansions have no source buffers of their own. Count the
     // enclosing calls once, then charge only further invocations, not literals.
     var depth = nested;

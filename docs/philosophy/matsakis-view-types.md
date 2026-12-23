@@ -2,12 +2,14 @@
 status: record
 summary: "Let a method say which fields it touches, so two calls on disjoint fields do not conflict."
 date: 2026-12-23
+---
+<!--
 url: https://smallcultfollowing.com/babysteps/blog/2021/11/05/view-types/
 author: Niko Matsakis
 year: 2021
 principles: [3]
 stance: agree
----
+-->
 # View types for Rust
 
 The checker looks at one function at a time, so a method on `&self` seems to use every field. The

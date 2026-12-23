@@ -2,12 +2,14 @@
 status: record
 summary: "If authority is an object you must be handed, the type system enforces security."
 date: 2026-12-23
+---
+<!--
 url: https://joeduffyblog.com/2015/11/10/objects-as-secure-capabilities/
 author: Joe Duffy
 year: 2015
 principles: [8]
 stance: agree
----
+-->
 # Objects as Secure Capabilities
 
 In Midori a program could open a file only through an object it had been given. No global function
