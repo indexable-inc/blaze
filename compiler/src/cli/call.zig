@@ -1,4 +1,6 @@
 //! Reflect a library signature into an ordinary confined start.
+const sources = @import("sources");
+const generated = @import("../rust/live_source.zig");
 const std = @import("std");
 const commands = @import("../project/commands.zig");
 const cell = @import("cell.zig");
@@ -242,17 +244,7 @@ const Request = struct {
 };
 
 fn generate(w: *W, name: S, params: []const Param, grants: bool, count: usize) !void {
-    try w.writeAll(
-        \\mod arguments;
-        \\use arguments::Text as _;
-        \\mod view;
-        \\use target::*;
-        \\fn main() -> std::process::ExitCode {
-        \\    arguments::exit(invoke())
-        \\}
-        \\fn invoke() -> Result<u8, arguments::Error> {
-        \\
-    );
+    try w.writeAll(generated.Start.call);
     for (params, 0..) |p, i| {
         if (p.kind != .data) continue;
         if (p.fields.len == 0) {
@@ -310,7 +302,7 @@ fn generate(w: *W, name: S, params: []const Param, grants: bool, count: usize) !
     }
     try w.print("let answer = target::{s}(", .{name});
     for (params, 0..) |p, i| if (p.kind == .context) try w.writeAll("cx,") else try w.print("p{d},", .{i});
-    try w.writeAll("); let code = show_call!(answer);\n");
+    try w.writeAll("); let code = view::finish(answer, arguments::send);\n");
     if (grants) try w.writeAll("Ok(runtime::entry::Status(code)) }); Ok(exit.0.0) }\n") else try w.writeAll("Ok(code) }\n");
 }
 
@@ -323,19 +315,35 @@ fn prepare(a: A, io: Io, target: Target, count: usize, err: *W) !?S {
     const m = try readManifest(a, io, dir);
     var cargo: W.Allocating = .init(a);
     var source: W.Allocating = .init(a);
-    try cargo.writer.writeAll("[package]\nname = \"blaze-call\"\nversion = \"0.1.0\"\nedition = \"2024\"\n[dependencies]\n");
+    try cargo.writer.writeAll(call_manifest);
     try dependency(a, &cargo.writer, "target", m.package.name, dir);
-    try source.writer.writeAll("#![feature(default_field_values)]\n#![allow(unused, incomplete_features)]\n");
+    try source.writer.writeAll(features);
     const request: Request = .{ .io = io, .function = target.function, .cargo = &cargo.writer, .source = &source.writer, .grant_count = count };
     if (try commands.inspect(a, io, dir, null, err, request) != 0) return null;
-    const arguments = @embedFile("arguments.bl");
-    const view = @import("sources").view[0].text;
-    return try cell.publish(a, io, &.{
-        .{ .path = "Cargo.toml", .text = cargo.written() },
-        .{ .path = "src/main.rs", .text = source.written() },
-        .{ .path = "src/arguments.bl", .text = arguments },
-        .{ .path = "src/view.rs", .text = view },
-    }, @import("../store/bundle.zig").keyedDomainHash("package function", &.{ cargo.written(), source.written(), arguments, view }));
+    const files = try package(a, cargo.written(), source.written());
+    var parts: [files.len * 2]S = undefined;
+    for (files, 0..) |file, i| {
+        parts[2 * i] = file.path;
+        parts[2 * i + 1] = file.text;
+    }
+    return try cell.publish(a, io, &files, @import("../store/bundle.zig").keyedDomainHash("package function", &parts));
+}
+
+const features = "#![feature(default_field_values, specialization)]\n#![allow(unused, incomplete_features)]\n";
+const call_manifest = generated.manifest("blaze-call") ++ "[dependencies]\nblaze-session = { path = \"blaze-session\" }\n";
+
+fn package(a: A, cargo: S, source: S) ![5 + sources.session.len]cell.File {
+    var files: [5 + sources.session.len]cell.File = undefined;
+    files[0] = .{ .path = "Cargo.toml", .text = cargo };
+    files[1] = .{ .path = generated.main_file, .text = source };
+    files[2] = .{ .path = "src/arguments.bl", .text = @embedFile("arguments.bl") };
+    files[3] = .{ .path = "src/view.bl", .text = sources.view[0].text };
+    files[4] = .{ .path = "blaze-session/Cargo.toml", .text = comptime generated.manifest("blaze-session") };
+    for (sources.session, files[5..]) |file, *dest| {
+        const name = if (std.mem.eql(u8, file.name, "live.bl")) "lib.bl" else file.name;
+        dest.* = .{ .path = try std.mem.concat(a, u8, &.{ "blaze-session/src/", name }), .text = file.text };
+    }
+    return files;
 }
 
 fn refused(message: S) cell.Result {

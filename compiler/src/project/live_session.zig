@@ -197,7 +197,7 @@ pub const Session = struct {
                 if (err == error.OutOfMemory) return err;
                 const faults = try a.alloc(Fault, 1);
                 const why: S = if (err == error.InvalidCellSyntax)
-                    try source.syntaxMessage(a, input, s.cli)
+                    try source.syntaxMessage(a, input)
                 else if (err == error.ReservedCellName)
                     "Choose a name outside the reserved __blaze_ prefix and __BlazeReport."
                 else if (err == error.UnsupportedCellHeader)

@@ -34,8 +34,7 @@ blaze run numbers.total '{x: 2, y: 4}' 3
 
 Only declared field defaults fill missing data. A missing reader names the
 type and directs the caller to use code. Unknown functions suggest names.
-The [shell view](/packages/view/src/call.bl) shows a Debug value or
-the type of an opaque result. A value exits with 0, a returned Err with 1,
+The [shell view](/packages/view/src/call.bl) writes a bounded session sample as one JSON line. A value exits with 0, a returned Err with 1,
 and argument or grant refusal with 2.
 
 ## Grants

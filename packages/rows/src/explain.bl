@@ -34,7 +34,7 @@ fn operator(tag: &str) -> Option<&'static str> {
 fn show(code: &Code, id: usize, nested: bool, out: &mut String) {
     let n = code.node(id);
     let mut child = n.first;
-    let tag = match n.kind {
+    let tag = match move n.kind {
         Kind::Arg(i) => {
             out.push_str("row");
             if i != 0 {
@@ -44,14 +44,14 @@ fn show(code: &Code, id: usize, nested: bool, out: &mut String) {
         }
         Kind::Field(name, _) => {
             if !matches!(code.node(child).kind, Kind::Arg(0)) {
-                show(code, child, true, out);
+                show(code, child, true, mut out);
                 out.push('.');
             }
             out.push_str(name);
             return;
         }
-        Kind::Deref => return show(code, child, nested, out),
-        Kind::Call("core::ops::deref::Deref::deref") => return show(code, child, nested, out),
+        Kind::Deref => return show(code, child, nested, mut out),
+        Kind::Call("core::ops::deref::Deref::deref") => return show(code, child, nested, mut out),
         Kind::Opaque(why) => {
             out.push_str("opaque(");
             out.push_str(why);
@@ -71,9 +71,9 @@ fn show(code: &Code, id: usize, nested: bool, out: &mut String) {
         if nested {
             out.push('(');
         }
-        show(code, child, true, out);
+        show(code, child, true, mut out);
         out.push_str(op);
-        show(code, code.node(child).next, true, out);
+        show(code, code.node(child).next, true, mut out);
         if nested {
             out.push(')');
         }
@@ -83,7 +83,7 @@ fn show(code: &Code, id: usize, nested: bool, out: &mut String) {
         || matches!(tag, "core::ops::arith::Neg::neg" | "core::ops::Neg::neg")
     {
         out.push(if tag == "not" { '!' } else { '-' });
-        return show(code, child, true, out);
+        return show(code, child, true, mut out);
     }
     if matches!(n.kind, Kind::Other) && child == NONE {
         let body = &code.text[n.start + tag.len() + 2..n.end - 1];
@@ -99,7 +99,7 @@ fn show(code: &Code, id: usize, nested: bool, out: &mut String) {
         return;
     }
     if tag.starts_with("core::str::<impl str>::") && child != NONE {
-        show(code, child, true, out);
+        show(code, child, true, mut out);
         out.push('.');
         child = code.node(child).next;
     }
@@ -108,7 +108,7 @@ fn show(code: &Code, id: usize, nested: bool, out: &mut String) {
     }
     out.push('(');
     while child != NONE {
-        show(code, child, false, out);
+        show(code, child, false, mut out);
         child = code.node(child).next;
         if child != NONE {
             out.push_str(", ");

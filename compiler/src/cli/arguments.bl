@@ -58,7 +58,11 @@ impl fmt::Display for Error {
     }
 }
 
-pub fn exit(result: Result<u8, Error>) -> std::process::ExitCode {
+pub fn send(bytes: &[u8]) -> bool {
+    std::io::Write::write_all(&mut std::io::stdout().lock(), bytes).is_ok()
+}
+
+pub fn exit(move result: Result<u8, Error>) -> std::process::ExitCode {
     match result {
         Ok(code) => std::process::ExitCode::from(code),
         Err(error) => {
@@ -81,32 +85,32 @@ pub fn probe<T>() -> Probe<T> {
 }
 
 pub trait Text<'a, T>: Sized {
-    fn reader(self, name: Name) -> Result<fn(Name, &'a str) -> Result<T, Error>, Error>;
+    fn reader(move self, name: Name) -> Result<fn(Name, &'a str) -> Result<T, Error>, Error>;
 
-    fn check_text(self, name: Name) -> Result<(), Error> {
+    fn check_text(move self, name: Name) -> Result<(), Error> {
         self.reader(name).map(|_| ())
     }
 
-    fn read_text(self, name: Name, text: &'a str) -> Result<T, Error> {
+    fn read_text(move self, name: Name, text: &'a str) -> Result<T, Error> {
         let read = self.reader(name)?;
         read(name, text)
     }
 }
 
 impl<'a, T: FromStr> Text<'a, T> for &&&Probe<T> {
-    fn reader(self, _: Name) -> Result<fn(Name, &'a str) -> Result<T, Error>, Error> {
+    fn reader(move self, _: Name) -> Result<fn(Name, &'a str) -> Result<T, Error>, Error> {
         Ok(|name, text| text.parse().map_err(|_| Error::Invalid(name, std::any::type_name::<T>())))
     }
 }
 
 impl<'a, T> Text<'a, T> for &Probe<T> {
-    fn reader(self, name: Name) -> Result<fn(Name, &'a str) -> Result<T, Error>, Error> {
+    fn reader(move self, name: Name) -> Result<fn(Name, &'a str) -> Result<T, Error>, Error> {
         Err(Error::NoText(name, std::any::type_name::<T>()))
     }
 }
 
 impl<'a> Text<'a, &'a str> for &&Probe<&'a str> {
-    fn reader(self, _: Name) -> Result<fn(Name, &'a str) -> Result<&'a str, Error>, Error> {
+    fn reader(move self, _: Name) -> Result<fn(Name, &'a str) -> Result<&'a str, Error>, Error> {
         Ok(|_, text| Ok(text))
     }
 }

@@ -15,13 +15,11 @@ const Rows = @import("rows.zig").Rows;
 const Source = @import("../rust/live_source.zig").Source;
 
 // The session root cannot open files. Only dependency modules have this reader.
-fn embedded(a: A, path: S) !S {
+fn embedded(_: A, path: S) !S {
     inline for (.{ "channel", "rows", "session" }) |name| {
         if (std.mem.cutPrefix(u8, path, "blaze-" ++ name ++ "/src/")) |relative| {
             for (@field(sources, name)) |file| {
                 if (!std.mem.eql(u8, relative, file.name)) continue;
-                if (std.mem.eql(u8, name, "rows") and std.mem.eql(u8, relative, "lib.bl"))
-                    return std.mem.concat(a, u8, &.{ file.text, "\npub mod project;\n" });
                 return file.text;
             }
         }
@@ -111,7 +109,7 @@ pub const Repairs = struct {
     // Edits use half-open ranges. Even their end may be at the end of
     // the input. A replacement must stay on one side of the result binding.
     fn local(r: Repairs, edit: *check.Edit, imports: bool) bool {
-        if (!std.mem.eql(u8, edit.file, "src/main.rs") or edit.start > edit.end) return false;
+        if (!std.mem.eql(u8, edit.file, "src/main.bl") or edit.start > edit.end) return false;
         const i = r.src.starts.len - 1;
         const first: usize = r.src.starts[i];
         const split = first + r.src.ranges[i].split;
@@ -184,7 +182,7 @@ pub fn build(lib: *const Library, a: A, backing: A, io: std.Io, source: S, out: 
                 .name = "blaze_" ++ name,
                 .file = "blaze-" ++ name ++ (if (sampling) "/src/live.bl" else "/src/lib.bl"),
                 .read = embedded,
-                .edition = if (sampling) .blaze2027 else .rust2024,
+                .edition = @import("../rust/live_source.zig").edition,
                 .cfg = config,
             });
             const link: names.Dependency = .{ .name = dep.options.name, .crate = dep };
@@ -197,10 +195,10 @@ pub fn build(lib: *const Library, a: A, backing: A, io: std.Io, source: S, out: 
         .libraries = try front.preludes(deps),
         .deps = deps,
         .name = "session",
-        .file = "src/main.rs",
+        .file = "src/main.bl",
         .source = source,
         .read = noFile,
-        .edition = if (cli) .blaze2027 else .rust2024,
+        .edition = @import("../rust/live_source.zig").edition,
         .cfg = config,
     });
     var db = try front.queries(1);
@@ -249,13 +247,13 @@ test "rust.live repairs map both sides of result binding and reject edits to ear
     const repairs: Repairs = .{ .rows = &rows, .input = input, .src = src, .retry_temporary = false };
     for ([_]S{ "x;", "f(y)" }) |part| {
         const start = std.mem.lastIndexOf(u8, src.text, part) orelse return error.TestUnexpectedResult;
-        var edit: check.Edit = .{ .file = "src/main.rs", .start = start, .end = start + part.len, .text = "" };
+        var edit: check.Edit = .{ .file = "src/main.bl", .start = start, .end = start + part.len, .text = "" };
         try t.expect(repairs.local(&edit, false));
         try t.expectEqualStrings(input, edit.original);
         try t.expectEqualStrings(part, edit.original[edit.start..edit.end]);
     }
-    var earlier: check.Edit = .{ .file = "src/main.rs", .start = src.starts[0], .end = src.starts[0], .text = "mut " };
+    var earlier: check.Edit = .{ .file = "src/main.bl", .start = src.starts[0], .end = src.starts[0], .text = "mut " };
     try t.expect(!repairs.local(&earlier, false));
-    var spanning: check.Edit = .{ .file = "src/main.rs", .start = src.starts[1], .end = src.starts[1] + src.ranges[1].split + src.ranges[1].inserted, .text = "" };
+    var spanning: check.Edit = .{ .file = "src/main.bl", .start = src.starts[1], .end = src.starts[1] + src.ranges[1].split + src.ranges[1].inserted, .text = "" };
     try t.expect(!repairs.local(&spanning, false));
 }

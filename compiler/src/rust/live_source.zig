@@ -9,6 +9,35 @@ const A = std.mem.Allocator;
 const S = []const u8;
 const limit = 64 << 20;
 
+pub const edition: @import("edition.zig").Edition = .blaze2027;
+pub const main_file = "src/main.bl";
+
+pub fn manifest(comptime name: S) S {
+    return "[package]\nname = \"" ++ name ++ "\"\nversion = \"0.1.0\"\nedition = \"" ++ edition.name() ++ "\"\n";
+}
+
+pub const Start = struct {
+    const live = "\nfn __blaze_body(__blaze_slots: *const *mut u8, __blaze_report: *mut __BlazeReport, mut __blaze_complete: bool) -> Result<(), blaze_rows::Error> {\n";
+    const raw = "\nfn __blaze_body(__blaze_slots: *const *mut u8, __blaze_report: *mut __BlazeReport) -> u32 {\n";
+
+    pub fn eval(comptime capacity: ?usize) S {
+        const storage = if (capacity) |n| std.fmt.comptimePrint("let mut __blaze_answer_storage = [0u8; {d}]; ", .{n}) else "";
+        return "use blaze_rows::prelude::*; fn main() -> Result<(), blaze_rows::Error> { " ++ storage ++ "Show::show({\n";
+    }
+
+    pub const call =
+        \\mod arguments;
+        \\use arguments::Text as _;
+        \\mod view;
+        \\use target::*;
+        \\fn main() -> std::process::ExitCode {
+        \\    arguments::exit(invoke())
+        \\}
+        \\fn invoke() -> Result<u8, arguments::Error> {
+        \\
+    ;
+};
+
 pub const Source = struct {
     text: S,
     result: ?S,
@@ -99,9 +128,9 @@ const Cell = struct {
     tail: ?u32 = null,
     items: std.ArrayList(Item) = .empty,
 
-    fn read(a: A, symbols: *Symbols, text: S, index: usize, cli: bool) !Cell {
+    fn read(a: A, symbols: *Symbols, text: S, index: usize) !Cell {
         if (std.mem.startsWith(u8, text, "#!") or std.mem.startsWith(u8, text, "\xef\xbb\xbf")) return error.UnsupportedCellHeader;
-        var tokens = try lex(a, symbols, text, if (cli) .blaze2027 else .rust2024);
+        var tokens = try lex(a, symbols, text, edition);
         for (tokens.tags, 0..) |tag, i| {
             if (tag != .ident and tag != .raw_ident) continue;
             const name = symbols.get(tokens.text.at(i));
@@ -111,7 +140,7 @@ const Cell = struct {
         var parsed = try parse(a, &tokens, .stmts, 0);
         if (parsed.node == .none or parsed.tree.faults().len != 0) {
             // Accept a final let without a semicolon. The newline ends any line comment.
-            tokens = try lex(a, symbols, try std.mem.concat(a, u8, &.{ text, "\n;" }), if (cli) .blaze2027 else .rust2024);
+            tokens = try lex(a, symbols, try std.mem.concat(a, u8, &.{ text, "\n;" }), edition);
             parsed = try parse(a, &tokens, .stmts, 0);
             cell.semi = true;
         }
@@ -136,11 +165,11 @@ const Cell = struct {
     }
 };
 
-pub fn syntaxMessage(a: A, input: S, cli: bool) !S {
+pub fn syntaxMessage(a: A, input: S) !S {
     const symbols = try a.create(Symbols);
     try symbols.init(a);
     defer symbols.deinit();
-    const tokens = try lex(a, symbols, input, if (cli) .blaze2027 else .rust2024);
+    const tokens = try lex(a, symbols, input, edition);
     const parsed = try parse(a, &tokens, .stmts, 0);
     const faults = parsed.tree.faults();
     if (faults.len != 0) return faults[0].message;
@@ -169,12 +198,12 @@ pub fn body(a: A, cells: []const S, prelude: S, transient: []const bool, cli: bo
     var indices: std.AutoHashMapUnmanaged(Key, usize) = .empty;
     var out: std.ArrayList(u8) = .empty;
     try out.appendSlice(a, prelude);
-    try out.appendSlice(a, if (cli) "\nfn __blaze_body(__blaze_slots: *const *mut u8, __blaze_report: *mut __BlazeReport, mut __blaze_complete: bool) -> Result<(), blaze_rows::Error> {\n" else "\nfn __blaze_body(__blaze_slots: *const *mut u8, __blaze_report: *mut __BlazeReport) -> u32 {\n");
+    try out.appendSlice(a, if (cli) Start.live else Start.raw);
     var depth: usize = 1;
     var result: ?S = null;
     for (cells, 0..) |text, i| {
         if (out.items.len > limit or text.len > limit - out.items.len) return error.SessionTooLarge;
-        const cell = try Cell.read(a, symbols, text, i, cli);
+        const cell = try Cell.read(a, symbols, text, i);
         if (cell.scope and i != 0) {
             try out.appendSlice(a, "{\n");
             depth += 1;

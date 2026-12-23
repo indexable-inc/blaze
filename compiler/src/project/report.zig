@@ -209,7 +209,7 @@ pub fn tryFixes(a: A, dir: S, wrong: []Line, budget: *Rows, db: ?*const Database
         previous = line.*;
         const f = line.fault.*;
         if (budget.cell) |cell| {
-            if (budget.tried >= cell.limit or !std.mem.eql(u8, line.file, "src/main.rs") or spot.offset < cell.start or spot.offset >= cell.end) continue;
+            if (budget.tried >= cell.limit or !std.mem.eql(u8, line.file, "src/main.bl") or spot.offset < cell.start or spot.offset >= cell.end) continue;
         }
         const written = if (f.wrapper != .none or budget.cell != null) try spot.text.read(a, files.again) else null;
         const proposals = try proposalsFor(a, f, written orelse "", budget.cell != null);
@@ -383,7 +383,7 @@ const Position = struct { file: S, line: usize, wrapper_column: ?usize = null };
 fn position(file: S, number: usize, replay: ?Rows.Replay) Position {
     const raw: Position = .{ .file = file, .line = number };
     const source = replay orelse return raw;
-    if (!std.mem.eql(u8, file, "src/main.rs")) return raw;
+    if (!std.mem.eql(u8, file, "src/main.bl")) return raw;
     if (number <= 1) return .{ .file = "cell", .line = 1, .wrapper_column = 1 };
     const n = number - 1;
     if (n <= source.earlier) return .{ .file = "session", .line = n };
@@ -396,7 +396,7 @@ fn position(file: S, number: usize, replay: ?Rows.Replay) Position {
 test "replay positions ignore the wrappers and preserve dependency locations" {
     const t = std.testing;
     const src: Rows.Replay = .{ .expr = "fn f() {}\n1 +\n é", .earlier = 1 };
-    const file = "src/main.rs";
+    const file = "src/main.bl";
     try t.expectEqualDeep(Position{ .file = "cell", .line = 1, .wrapper_column = 1 }, position(file, 1, src));
     try t.expectEqualDeep(Position{ .file = "session", .line = 1 }, position(file, 2, src));
     try t.expectEqualDeep(Position{ .file = "cell", .line = 1 }, position(file, 3, src));
