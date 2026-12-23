@@ -564,17 +564,16 @@ fn verify_liveness<P: Planted<BuchiPlant>>(
     mark(&mut prod_visited, entry_idx)?;
     prod_queue.push(dense_index(entry_idx)?).map_err(witness_full)?;
 
-    let mut q_head = 0usize;
-    while let Some(&p_u16) = prod_queue.as_slice().get(q_head) {
+    for q_head in 0..PROD_CAP {
+        let Some(&p_u16) = prod_queue.as_slice().get(q_head) else { break };
         let p = usize::from(p_u16);
-        q_head += 1;
 
         let in_tracking = p >= n;
         let u = if in_tracking { p - n } else { p };
         let u_id = read(graph.states, u)?.id;
 
         if !in_tracking && read(&is_request, u)? && !read(&is_accepting, u)? {
-            let track_p = n + u;
+            let track_p = n.checked_add(u).ok_or(WitnessLimit)?;
             if mark(&mut prod_visited, track_p)? {
                 *prod_parent.get_mut(track_p).ok_or(WitnessLimit)? = p_u16;
                 prod_queue.push(dense_index(track_p)?).map_err(witness_full)?;
@@ -593,7 +592,7 @@ fn verify_liveness<P: Planted<BuchiPlant>>(
             if in_tracking && read(&is_accepting, v)? {
                 continue;
             }
-            let next_p = if in_tracking { n + v } else { v };
+            let next_p = if in_tracking { n.checked_add(v).ok_or(WitnessLimit)? } else { v };
             if mark(&mut prod_visited, next_p)? {
                 *prod_parent.get_mut(next_p).ok_or(WitnessLimit)? = p_u16;
                 prod_queue.push(dense_index(next_p)?).map_err(witness_full)?;

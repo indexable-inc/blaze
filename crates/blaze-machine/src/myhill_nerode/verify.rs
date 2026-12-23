@@ -2,7 +2,7 @@
 
 use super::QuotientError::{InvalidMetadata, InvalidOriginal};
 use super::{
-    IndexedGraph, NONE_U16, QuotientError, StateEquivalenceMap, UnverifiedMinimization, to_u16,
+    IndexedGraph, NONE_U16, QuotientError, StateEquivalenceMap, UnverifiedMinimization, advance, to_u16,
 };
 use crate::graph::{EdgeKind, GraphEdge, MAX_GRAPH_STATES, MachineGraph, StateId};
 
@@ -122,7 +122,7 @@ pub fn verify_minimality_with_terminals(
                 *next.get_mut(u).ok_or(InvalidMetadata)? = *head;
                 *head = to_u16(u)?;
                 let class = to_u16(blocks)?;
-                blocks += 1;
+                advance(&mut blocks)?;
                 class
             } else {
                 *refined.get(usize::from(rep)).ok_or(InvalidMetadata)?
