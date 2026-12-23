@@ -129,6 +129,12 @@ fn object(c: anytype, t: T) bool {
 }
 
 pub fn coerce(c: anytype, e: E, from: T, to: T) anyerror!T {
+    return coerceFrom(c, e, from, to, false);
+}
+
+/// A borrow just added to this expression can unsize directly. Reborrowing it would
+/// activate a two-phase loan before the remaining arguments are evaluated.
+pub fn coerceFrom(c: anytype, e: E, from: T, to: T, fresh_borrow: bool) anyerror!T {
     var a = try outer(c, from);
     var b = try outer(c, to);
     // `hasSize` reads goals by their variable, and `|x: &_|` has just made two into one.
@@ -171,6 +177,10 @@ pub fn coerce(c: anytype, e: E, from: T, to: T) anyerror!T {
             // Only the outermost reference unsizes: `&&[u8; 2]` is no `&[u8]`.
             const unsize = count == 1 and try unsizes(c, e, v, target);
             if (!unsize and !try eq(&c.table, v, target)) continue;
+            if (fresh_borrow and count == 1 and y == .ref and x.ref.mutability == m) {
+                if (unsize) try c.adjust(e, .unsize, b);
+                return b;
+            }
             // The same value either way, but a closure captures what the reference points at.
             if (count == 1 and !unsize and y == .ref and m == .not and x.ref.mutability == .not and c.lambda.scope == null) return b;
             if (y == .ref and m == .mut) try operator.mutateValue(c, e);
@@ -491,7 +501,13 @@ pub fn infer(c: anytype, e: E, expected: ?T) anyerror!T {
         .member => |x| return @import("comptime.zig").member(c, e, x),
         .field => |x| return operator.field(c, e, x, try c.expr(x.value, null)),
         .index => |x| return operator.index(c, e, x, try c.expr(x.value, null), try c.expr(x.index, null)),
-        .use_temp => |child| return c.part(child, expected, try c.demand(expected)),
+        .use_temp => |child| {
+            if (c.b.passed(child)) |mark| switch (mark) {
+                .iterated, .changed => return @import("passing.zig").iteration(c, child, mark == .changed),
+                .argument => {},
+            };
+            return c.part(child, expected, try c.demand(expected));
+        },
         .assign_pat => return error.DestructuringAssignment,
         .const_block => |d| return c.anonymous(d, try c.demand(expected)),
         .become_ => return if (c.inFunction()) error.TailCall else c.fault(e, .return_outside_function, .err, .err),

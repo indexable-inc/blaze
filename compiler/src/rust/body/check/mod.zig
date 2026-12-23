@@ -161,6 +161,7 @@ pub fn Context(comptime Q: type) type {
         diverging: std.ArrayList(T) = .empty,
         /// Casts such as `f as _`, whose kind waits for a type that a later use gives.
         late_casts: std.ArrayList(struct { cast: E, value: E, source: T, target: T }) = .empty,
+        keeps: std.ArrayList(E) = .empty,
         /// The `let PAT;` that says neither type nor value.
         bare_lets: std.ArrayList(struct { pat: h.Pat, ty: T }) = .empty,
         loops: std.ArrayList(struct { label: E, ty: T, used: bool = false }) = .empty,
@@ -419,6 +420,7 @@ pub fn Context(comptime Q: type) type {
                 if (column == 0 and c.ts.tag(v.*) == .arbitrary_int)
                     try @import("integers.zig").checkLiteral(c, @fromBackingInt(@as(u32, @intCast(i))), v.*);
             };
+            try @import("passing.zig").checkKeeps(c);
             for (c.aliased.items) |*x| {
                 const said = try c.table.resolve(x.ty);
                 if (said.isLocal()) return c.report(c.b.ty_nodes[@backingInt(x.node)], .type_annotations_needed, said, .err);
