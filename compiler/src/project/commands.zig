@@ -8,6 +8,7 @@ const reuse = @import("../rust/reuse.zig");
 const files = @import("files.zig");
 const inputs = @import("inputs.zig");
 const pins = @import("../store/pins.zig");
+const Rows = @import("../cli/repl_rows.zig").Rows;
 const report = @import("report.zig");
 const Library = @import("library.zig").Library;
 const Scripts = @import("scripts.zig").Command;
@@ -90,7 +91,7 @@ const Built = struct {
 };
 
 /// What `load` does beside loading.
-const How = struct { from: From, depth: checker.Depth, goal: @FieldType(project.Options, "goal") = .targets, member: ?S = null, tests: bool = false, stored_macros: bool = false, records: ?*Records = null, features: []const S = &.{}, all_features: bool = false, until: ?S = null };
+const How = struct { rows: ?*Rows = null, from: From, depth: checker.Depth, goal: @FieldType(project.Options, "goal") = .targets, member: ?S = null, tests: bool = false, stored_macros: bool = false, records: ?*Records = null, features: []const S = &.{}, all_features: bool = false, until: ?S = null };
 
 /// The crates of a package that `world` writes, which are chosen before the check: their records are made at the end of
 /// that.
@@ -345,7 +346,7 @@ fn here(a: A, io: Io, loaded: ?*Library, ready: project.Ready, options: project.
     db.* = try p.front.queries(@intCast(o.pool.?.threadCount()));
     var relief = if (lib) |l| if (l.dependencies) |*d| try d.relief(a, general) else null else null;
     const found = try verdicts.judge(scratch, general, io, db, try p.crates(scratch), &p.plan, p.keys, if (how.from == .fresh) null else placed(lib), null, .{ .pool = o.pool }, how.depth, if (relief) |*r| r.pause() else null, null);
-    if (found.status() != 0) try report.write(scratch, w, dir, name, found);
+    if (found.status() != 0) try report.writeRows(scratch, w, dir, name, found, how.rows);
     const stopped = try a.dupe(report.Where, try report.places(scratch, found));
     for (stopped) |*at| at.file = try a.dupe(u8, at.file);
     const faces = try a.alloc(?S, p.plan.units.len);
@@ -386,20 +387,26 @@ fn notDone(a: A, w: *Io.Writer, what: S, dir: S, err: anyerror) !void {
 
 /// 0 when every body was checked, 1 for an error, 2 when something was skipped or a system library is not here.
 pub fn check(io: Io, dir: S, from: From, w: *Io.Writer) !u8 {
+    return checkRows(io, dir, from, w, null);
+}
+
+pub fn checkRows(io: Io, dir: S, from: From, w: *Io.Writer, rows: ?*Rows) !u8 {
     var arena = std.heap.ArenaAllocator.init(general);
     defer arena.deinit();
     const a = arena.allocator();
     const lease = try pool.acquirePool(io, try threads());
     defer lease.release();
-    const l = load(a, io, null, dir, checked, lease.pool, w, .{ .from = from, .depth = .flow }) catch |err| {
+    const l = load(a, io, null, dir, checked, lease.pool, w, .{ .rows = rows, .from = from, .depth = .flow }) catch |err| {
         if (err == error.Unchanged) return 0;
+        if (rows) |result| try result.add(.{ .file = dir, .code = "incomplete", .message = @errorName(err) });
         try notDone(a, w, "checked", dir, err);
         return 2;
     };
     defer if (l.library) |x| keep(x, w);
-    try report.write(a, w, l.dir, l.name, l.report);
+    try report.writeRows(a, w, l.dir, l.name, l.report, rows);
     const lacks = try l.package.without(a);
     try report.without(w, lacks);
+    if (rows) |result| for (lacks) |lack| try result.add(.{ .crate = lack.crate, .code = "missing_library", .message = lack.library });
     if (l.report.status() == 0 and lacks.len == 0) if (l.settling) |s| s.record.keep(a, l.library.?.uses, s.witness, try l.package.made(a), null) catch |err| try w.print("the next check reads all of this again, because its record is not written: {t}\n", .{err});
     if (l.report.status() == 0 and lacks.len == 0) if (l.program) |p| {
         try w.flush();
@@ -545,6 +552,7 @@ pub fn world(io: Io, o: WorldOptions, out: *Io.Writer, w: *Io.Writer) !u8 {
 }
 
 pub const BuildOptions = struct {
+    rows: ?*Rows = null,
     dir: S = ".",
     bin: ?S = null,
     output: ?S = null,
@@ -588,10 +596,15 @@ pub const BuildOptions = struct {
 
 /// Writes the package's programs, once every body is checked. Statuses are those of `check`.
 pub fn build(io: Io, given: BuildOptions, w: *Io.Writer) !u8 {
+    return buildRows(io, given, w, null);
+}
+
+pub fn buildRows(io: Io, given: BuildOptions, w: *Io.Writer, rows: ?*Rows) !u8 {
     var arena = std.heap.ArenaAllocator.init(general);
     defer arena.deinit();
     const a = arena.allocator();
     var o = given;
+    o.rows = rows;
     _ = try fetched(a, io, &o, w);
     const lease = try pool.acquirePool(io, try threads());
     defer lease.release();
@@ -682,10 +695,15 @@ pub fn run(io: Io, given: RunOptions, args: []const S, w: *Io.Writer) !u8 {
 /// Builds the package's tests and runs them, one program after the other. The status is the first that is not 0.
 /// Those that passed before and that nothing has changed since stay out: see `passed.zig`.
 pub fn runTests(io: Io, asked: TestOptions, args: []const S, w: *Io.Writer) !u8 {
+    return runTestsRows(io, asked, args, w, null);
+}
+
+pub fn runTestsRows(io: Io, asked: TestOptions, args: []const S, w: *Io.Writer, rows: ?*Rows) !u8 {
     var arena = std.heap.ArenaAllocator.init(general);
     defer arena.deinit();
     const a = arena.allocator();
     var o = asked.build;
+    o.rows = rows;
     o.tests = true;
     if (Target.host == null or (o.target orelse Target.host) != Target.host) return error.GapConfinedRunner;
     try confined.supported();
@@ -697,10 +715,13 @@ pub fn runTests(io: Io, asked: TestOptions, args: []const S, w: *Io.Writer) !u8 
     if (made.status != 0) return made.status;
     var status: u8 = 0;
     if (made.plan) |plan| for (try ownHarnesses(a, plan.units, o.dir)) |name| {
+        if (rows) |result| try result.add(.{ .crate = name, .code = "incomplete", .message = "has its own test harness" });
         try w.print("not run: `{s}` has its own test harness\n", .{name});
         status = 2;
     };
-    const said = try runMade(a, io, made, asked, args, w);
+    var with_rows = asked;
+    with_rows.build = o;
+    const said = try runMade(a, io, made, with_rows, args, w);
     return if (status == 0) said else status;
 }
 
@@ -722,6 +743,12 @@ fn runMade(a: A, io: Io, made: Made, asked: TestOptions, args: []const S, w: *Io
         const said = try confined.run(a, io, .{ .package = if (made.alone) null else made.dir, .test_of = made.started, .told = folder }, file, args);
         if (p) |*x| passed.learn(a, io, file, x, folder.?) catch |err| try w.print("the next run runs all of these again, because what passed is not written: {t}\n", .{err});
         if (p == null and said != 0) try passed.forget(a, io, file);
+        if (said != 0) if (asked.build.rows) |result| try result.add(.{
+            .crate = std.fs.path.basename(file),
+            .file = file,
+            .code = "test_failed",
+            .message = try std.fmt.allocPrint(a, "test harness exited with status {d}", .{said}),
+        });
         if (status == 0) status = said;
     }
     return status;
@@ -784,13 +811,14 @@ pub fn make(a: A, io: Io, home: S, lib: ?*Library, o: BuildOptions, workers: *po
     var built: Built = .{ .what = try std.fmt.allocPrint(a, "{t} {} {} {} {s} {s}", .{ target, o.tests, o.stored_macros, o.each, o.until orelse "", o.bin orelse "" }) };
     // The library of a caller has no record of what it used, and `-o` is a place from the current directory.
     const from: From = if (lib == null and o.output == null) .{ .built = &built } else .verdicts;
-    const l = load(a, io, lib, o.dir, target, workers, w, .{ .from = from, .depth = .graph, .tests = o.tests, .stored_macros = o.stored_macros, .until = o.until }) catch |err| {
+    const l = load(a, io, lib, o.dir, target, workers, w, .{ .rows = o.rows, .from = from, .depth = .graph, .tests = o.tests, .stored_macros = o.stored_macros, .until = o.until }) catch |err| {
         if (err == error.Unchanged) return .{ .status = 0, .dir = built.dir, .alone = built.alone, .programs = built.programs.made, .started = built.programs.started };
+        if (o.rows) |result| try result.add(.{ .file = o.dir, .code = "incomplete", .message = @errorName(err) });
         try notDone(a, w, "built", o.dir, err);
         return .{ .status = 2 };
     };
     errdefer if (l.library) |x| keep(x, w);
-    try report.write(a, w, l.dir, l.name, l.report);
+    try report.writeRows(a, w, l.dir, l.name, l.report, o.rows);
     if (l.own.status != 0) return .{ .status = l.own.status, .stopped = l.own.stopped, .plan = l.package.plan, .library = l.library };
     if (l.report.status() != 0 and !o.each) return .{ .status = l.report.status(), .stopped = try report.places(a, l.report), .plan = l.package.plan, .library = l.library };
     const clean = try cleanUnits(a, &l.package.plan, l.report.clean);
@@ -806,6 +834,7 @@ pub fn make(a: A, io: Io, home: S, lib: ?*Library, o: BuildOptions, workers: *po
         if (o.bin) |name| try w.print("there is no program `{s}` in {s}\n", .{ name, l.dir }) else try w.print("{s} has no {s} to build\n", .{ l.dir, if (o.tests) "tests" else "program" });
         // As for cargo, a package without tests has passed them.
         const none = o.tests and o.bin == null;
+        if (!none) if (o.rows) |result| try result.add(.{ .crate = o.bin orelse l.name, .file = l.dir, .code = "missing_target", .message = "no matching program to build" });
         return .{ .status = if (none) l.report.status() else 1, .plan = l.package.plan, .library = l.library };
     }
     const asked = bins.items.len;
