@@ -680,6 +680,9 @@ test "rust.world hidden holder and shared result lifetime facts" {
     for ([_]rust.ids.Edition{ .rust2024, .blaze }) |edition| {
         const old = try Records.inEdition(a, "struct X; fn take(a:X){}", edition);
         try std.testing.expectEqualStrings("", try old.facts(a, "crate::take"));
+    }
+}
+
 test "rust.world reached bodies distinguish two versions of the same crate" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
