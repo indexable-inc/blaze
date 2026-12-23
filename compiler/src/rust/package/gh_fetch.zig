@@ -84,6 +84,11 @@ fn named(a: A, list: S, ref: S) !?S {
 
 pub const Checkout = struct { path: S, commit: S };
 
+fn destination(a: A, home: S, s: RemoteSpec, commit: S) !S {
+    const root = try std.ascii.allocLowerString(a, try fmt(a, "/{s}/{s}/{s}", .{ s.owner, s.repo, commit }));
+    return fmt(a, "{s}/.blaze/gh{s}", .{ home, root });
+}
+
 /// The package as it is now: a branch is asked for its commit each time, and a commit is fetched once.
 /// Everything lives in `a`. The reason of a refusal is written. In `env`, GIT_TERMINAL_PROMPT=0 keeps git from asking.
 pub fn checkout(a: A, io: Io, env: *const std.process.Environ.Map, home: S, s: RemoteSpec, w: *Io.Writer) !Checkout {
@@ -92,8 +97,7 @@ pub fn checkout(a: A, io: Io, env: *const std.process.Environ.Map, home: S, s: R
         try w.print("{s} has no branch or tag {s}. A commit needs all of its 40 digits\n", .{ url, s.ref });
         return error.NotFetched;
     };
-    const root = try std.ascii.allocLowerString(a, try fmt(a, "/{s}/{s}/{s}", .{ s.owner, s.repo, commit }));
-    const dest = try fmt(a, "{s}/.blaze/gh{s}", .{ home, root });
+    const dest = try destination(a, home, s, commit);
     const marker = try fmt(a, "{s}" ++ sentinel, .{dest});
     if (!try exists(io, marker)) {
         const tmp = try stage(a, io, dest);
