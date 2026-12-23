@@ -688,7 +688,9 @@ pub fn make(a: A, io: Io, home: S, lib: ?*Library, o: BuildOptions, workers: *po
         times.native += p.native_ns;
         const start = now();
         const out = (if (at < asked) o.output else null) orelse blk: {
-            const file = try @import("../rust/package/units.zig").program(a, l.dir, name);
+            // As with Cargo, a test lies in a folder beside the programs: some look for theirs at `../NAME`.
+            const place = if (l.package.plan.units[i].harness) try std.fs.path.join(a, &.{ "deps", name }) else name;
+            const file = try @import("../rust/package/units.zig").program(a, l.dir, place);
             try Io.Dir.cwd().createDirPath(io, std.fs.path.dirname(file).?);
             // The package's own scripts and macros do not depend on what is in there.
             Io.Dir.cwd().writeFile(io, .{ .sub_path = try std.fs.path.join(a, &.{ l.dir, "target", "CACHEDIR.TAG" }), .data = "Signature: 8a477f597d28d172789f06886806bc55\n# blaze and cargo can make all of this again.\n", .flags = .{ .exclusive = true } }) catch |err| if (err != error.PathAlreadyExists) return err;
