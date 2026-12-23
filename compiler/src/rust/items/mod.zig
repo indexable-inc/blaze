@@ -777,11 +777,17 @@ pub fn Database(comptime Names: type) type {
                     // The same checked body supplies closure signatures and
                     // the types inferred for its anonymous constants.
                     var root = owner;
-                    while (q.kind(root) == .closure or q.kind(root) == .anon_const)
+                    // The outermost constant is a body of its own if it is in a type of an item.
+                    var outermost: ?Def = null;
+                    while (q.kind(root) == .closure or q.kind(root) == .anon_const) {
+                        if (q.kind(root) == .anon_const) outermost = root;
                         root = q.parent(root) orelse return q.fail(d, "anonymous constant enclosing body");
+                    }
                     switch (q.kind(root)) {
                         .fn_, .assoc_fn, .const_, .assoc_const, .static, .global_asm => _ = try q.closures(root),
-                        else => {},
+                        else => if (outermost) |body| {
+                            _ = try q.closures(body);
+                        },
                     }
                 }
                 const result = q.expected(d) orelse return q.fail(d, "anonymous constant expected type");

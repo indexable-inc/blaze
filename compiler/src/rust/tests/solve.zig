@@ -327,6 +327,15 @@ test "rust.body a conditionally const bound can be called, and only it in a cons
     table.row("fn f<F:FnOnce(u8)->u8>(g:F)->u8{g(1)}", null);
     table.row("const fn f<F:FnOnce(u8)->u8>(g:F)->u8{g(1)}", typed.Code.not_const);
     try table.end();
+    // rustc's answers. A method's name is a value like any other, and the trait's own clauses are asked with its call.
+    table = .{ .after = " #[lang=\"sized\"] trait Sized{} const trait Eqx{} const trait Orx:[const] Eqx{fn mx(&self)->u8;} const fn take<T>(g:fn(&T)->u8)->u8{0} struct Hx<T>(T); const impl<T:[const] Orx> Orx for Hx<T>{fn mx(&self)->u8{1}} const impl<T:[const] Orx> Eqx for Hx<T>{}" };
+    table.row("const fn f<T:Orx>()->u8{take::<T>(T::mx)}", null);
+    table.row("const fn f<T:Orx>()->u8{take::<Hx<T>>(<Hx<T> as Orx>::mx)}", null);
+    table.row("const fn f<T:[const] Orx>(a:&T)->u8{T::mx(a)}", null);
+    table.row("const fn f<T:Orx>(a:&T)->u8{T::mx(a)}", true);
+    table.row("const fn f<T:Orx>(a:&Hx<T>)->u8{Orx::mx(a)}", true);
+    table.row("const fn f<T>()->u8{take::<T>(T::mx)}", true);
+    try table.end();
 }
 
 test "rust.body a box ends in a const fn when its destructor and what it owns do" {
@@ -1287,7 +1296,7 @@ test "rust.items `impl Trait` in the bounds of a parameter declares another one"
 }
 
 test "rust.items impls are apart only when a condition fails" {
-    const dep = "#[lang=\"sized\"] pub trait Z{} #[lang=\"tuple_trait\"] pub trait Tu{} #[lang=\"fn_once\"] #[fundamental] #[rustc_paren_sugar] pub trait FnOnce<A>{#[lang=\"fn_once_output\"] type Output;}" ++
+    const dep = "#[lang=\"sized\"] #[fundamental] #[rustc_deny_explicit_impl] pub trait Z{} #[lang=\"tuple_trait\"] pub trait Tu{} #[lang=\"fn_once\"] #[fundamental] #[rustc_paren_sugar] pub trait FnOnce<A>{#[lang=\"fn_once_output\"] type Output;}" ++
         " #[lang=\"fn_mut\"] #[fundamental] #[rustc_paren_sugar] pub trait FnMut<A>:FnOnce<A>{} pub trait Er{} impl !Er for &str{} pub trait Se{} impl<T> !Se for [T]{} impl<T,const N:usize> !Se for [T;N]{} pub trait Sk{} impl<T:Er> !Sk for [T]{} pub trait It{type I;} pub struct In<T>(T); impl<T> It for In<T>{type I=T;} #[fundamental] pub struct Bx<T>(T);";
     const calls = "use dep::*; trait M<A>{} struct N; impl<A,F:FnMut(&A)->bool> M<A> for F{} ";
     const grows = "use dep::*; trait G{} trait Num{} impl Num for u8{} trait Up{} struct W<T>(T); struct L<T>(T); impl<T> Up for W<T> where W<L<T>>:Up{} ";
@@ -1306,22 +1315,22 @@ test "rust.items impls are apart only when a condition fails" {
         .{ endless ++ "impl<T:S+Pr> F<[M<T::X>;2]> for M<T>{} impl<T> F<[T;2]> for M<T>{}", null },
         .{ endless ++ "impl<T:S> F<[M<T::X>;2]> for M<T>{} impl<T> F<[T;2]> for M<T>{}", "OverlapOverflow" },
         // Another crate may make a `Bx` of its own type callable.
-        .{ calls ++ "impl<A,X> M<A> for Bx<X>{}", "IntercrateOverlap" },
+        .{ calls ++ "impl<A,X> M<A> for Bx<X>{}", "E0119" },
         .{ "use dep::*; trait M<A>{} struct N; impl<A:It,F:FnMut(&A::I)->bool> M<A> for F{} impl<A:It> M<A> for N{}", null },
         // A negative impl says that no other crate adds the impl either, if this crate asks for that.
         .{ denies ++ "impl<X> !T for [X]{} impl<X:T+?Z> G for X{} impl<X> G for [X]{}", null },
         .{ denies ++ "impl !T for [u8]{} impl<X:T+?Z> G for X{} impl<X> G for [X]{}", null },
         .{ denies ++ "impl !T for [u8]{} impl T for [u16]{} impl<X:T+?Z> G for X{} impl<X> G for [X]{}", "E0119" },
         .{ denies ++ "impl<X:Er> G for X{} impl<'a> G for &'a str{}", null },
-        .{ denies ++ "impl<X:Er> G for X{} impl G for u8{}", "IntercrateOverlap" },
-        .{ denies ++ "impl<X> !T for &'static X{} impl<X:T> G for X{} impl<X> G for &X{}", "IntercrateOverlap" },
-        .{ "use dep::*; trait G{} impl<X:Er> G for X{} impl<'a> G for &'a str{}", "IntercrateOverlap" },
+        .{ denies ++ "impl<X:Er> G for X{} impl G for u8{}", "E0119" },
+        .{ denies ++ "impl<X> !T for &'static X{} impl<X:T> G for X{} impl<X> G for &X{}", "E0119" },
+        .{ "use dep::*; trait G{} impl<X:Er> G for X{} impl<'a> G for &'a str{}", "E0119" },
         // What that impl asks of X holds wherever the two would meet, unless neither of them asks it.
         .{ denies ++ "impl<X:Se+?Z> G for X{} impl<X> G for [X]{}", null },
-        .{ denies ++ "impl<X:Se+?Z> G for X{} impl<X> G for (X,){}", "IntercrateOverlap" },
+        .{ denies ++ "impl<X:Se+?Z> G for X{} impl<X> G for (X,){}", "E0119" },
         .{ denies ++ "impl<X:Se+?Z> G for X{} impl<X> G for [[X;1]]{}", null },
         .{ denies ++ "impl<X:Se> G for X{} impl<X,const N:usize> G for [X;N]{}", null },
-        .{ denies ++ "impl<X:Sk+?Z> G for X{} impl<X> G for [X]{}", "IntercrateOverlap" },
+        .{ denies ++ "impl<X:Sk+?Z> G for X{} impl<X> G for [X]{}", "E0119" },
         .{ denies ++ "impl<X:Sk+?Z> G for X{} impl<X:Er> G for [X]{}", null },
         // The parent's T follows from its condition on I, and the value in a header from its arguments.
         .{ special ++ "impl<T,I:It<I=T>> E<I> for V<T>{default fn e(&self,_:I){}} impl<T,I:L<I=T>> E<I> for V<T>{fn e(&self,_:I){}}", null },
