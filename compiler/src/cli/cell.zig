@@ -333,3 +333,57 @@ test "eval positions start at the expression and preserve dependency diagnostics
     try diagnostics(&out.writer, " --> src/main.rs:2:4\n  |\n2 | 1 + x\n  |     ^\n --> src/main.rs:3:2\n --> src/main.rs:4:1\n  |\n4 | }) }\n  | ^\n --> blaze-rows/src/lib.rs:7:3\n", "1 + x\n y");
     try t.expectEqualStrings(" --> cell:1:4\n  |\n1 | 1 + x\n  |     ^\n --> cell:2:2\n --> cell:2:3\n --> blaze-rows/src/lib.rs:7:3\n", out.written());
 }
+
+test "eval tries two imports together, never runs trials and keeps the original error" {
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    // Use the real diagnostic and trial paths with a self-contained crate.
+    const Driver = struct {
+        executions: usize = 0,
+        searches: usize = 0,
+        checks: usize = 0,
+        fn read(_: A, _: S) anyerror!S {
+            return error.FileNotFound;
+        }
+        fn check(self: *@This(), alloc: A, _: Io, _: *commands.RunOptions, expr: S, _: bool, w: *Io.Writer, rows: *Rows) !u8 {
+            self.checks += 1;
+            var front: @import("../rust/session.zig").Session = try .init(alloc, &.{});
+            const c = try front.add(.{ .symbols = front.symbols, .name = "cell", .file = "src/main.rs", .source = try std.mem.concat(alloc, u8, &.{ " " * *prefix.len, expr }), .id = @fromBackingInt(0), .read = read, .edition = .rust2021 });
+            var db = try front.queries(1);
+            const report = try @import("../rust/check.zig").program(alloc, t.allocator, &db, &.{.{ .crate = c }}, .{}, null, .flow, null);
+            try @import("../project/report.zig").diagnose(alloc, w, ".", "cell", report, rows, &db);
+            self.searches += rows.tried;
+            return report.status();
+        }
+        fn run(self: *@This(), _: A, _: Io, _: Cell, _: commands.RunOptions, expr: S, _: u8) !Result {
+            self.executions += 1;
+            try t.expect(std.mem.indexOf(u8, expr, "unwrap") == null);
+            return .{ .status = 0, .diagnostics_text = "", .output = "42\n" };
+        }
+        fn submit(self: *@This(), alloc: A, record: *behavior.Record, text: S) !Result {
+            return respond(self, alloc, t.io, .{ .options = .{ .build = .{} }, .text = text }, record, .{ .text = text, .did = &.{} });
+        }
+    };
+    var driver: Driver = .{};
+    var state: behavior.Record = .{};
+    const good = try driver.submit(a, &state, "fn main() {}");
+    try t.expectEqual(0, good.did.len);
+    try t.expectEqual(0, driver.searches);
+    try t.expectEqual(1, driver.executions);
+    const lib = "mod m { pub fn x() -> bool {true} pub fn y() -> bool {false} } ";
+    const result = try driver.submit(a, &state, lib ++ "fn f() -> bool { x() && y() }");
+    try t.expectEqual(2, result.did.len);
+    try t.expectEqual(2, driver.executions);
+    try t.expectEqual(3, driver.checks);
+    try t.expect(std.mem.startsWith(u8, result.output, "did: ") and std.mem.endsWith(u8, result.output, "\n42\n"));
+    try t.expect(std.mem.indexOf(u8, state.last.?.text, "crate::m::x") != null);
+    const failed = try driver.submit(a, &state, lib ++ "fn f() -> u8 { x() }");
+    try t.expect(failed.status != 0);
+    try t.expect(std.mem.indexOf(u8, failed.diagnostics_text, "tried: use crate::m::x  then") != null);
+    try t.expectEqual(2, driver.executions);
+    const choice = try driver.submit(a, &state, lib ++ "mod n {pub fn x() -> u8 {1}} fn f() -> bool { x() }");
+    try t.expect(std.mem.indexOf(u8, choice.diagnostics_text, "blaze eval '") != null);
+    try t.expect(std.mem.indexOf(u8, choice.diagnostics_text, "b  use crate::n::x  then") != null);
+    try t.expectEqual(2, driver.executions);
+}

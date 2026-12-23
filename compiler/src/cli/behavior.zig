@@ -253,3 +253,45 @@ pub const Plan = struct {
         return false;
     }
 };
+
+test "each behavior auto, ask and off uses only tried fixes" {
+    const t = std.testing;
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const edit = check.Edit{ .file = "src/main.rs", .original = "x", .start = 0, .end = 1, .text = "changed" };
+    for (table, 0..) |entry, i| {
+        const producer = entry.producer orelse continue;
+        const fix = check.Fix{ .name = if (producer == .clone) "clone x (24 bytes inline)" else "change", .producer = producer, .kind = if (producer == .question) .choice else .sure, .edits = &.{edit}, .outcome = .checks };
+        var other = fix;
+        other.outcome = .unchanged;
+        const fixes = [_]check.Fix{ fix, other };
+        const rows = [_]Row{.{ .fixes = fixes[0..if (producer == .borrow) @as(usize, 2) else 1] }};
+        for ([_]Mode{ .auto, .ask, .off }) |mode| {
+            var record: Record = .{};
+            record.modes[i] = mode;
+            var plan = Plan.init(a, "x", 0);
+            try t.expectEqual(mode == .auto, try plan.advance(&record, &rows, null));
+            if (mode == .auto) {
+                try t.expectEqualStrings("changed", plan.body);
+                try t.expectEqualStrings(entry.name, plan.did.items[0].name);
+                if (producer == .clone) try t.expect(std.mem.indexOf(u8, plan.did.items[0].edit, "24 bytes") != null);
+            } else if (mode == .ask) {
+                try t.expectEqualStrings("x", plan.body);
+                try t.expectEqualStrings("changed", record.take("a").?.text);
+            } else try t.expect(record.pending.len == 0 and plan.tried.written().len == 0);
+        }
+        if (producer == .clone) {
+            var mutable = fix;
+            mutable.kind = .choice;
+            var record: Record = .{};
+            var plan = Plan.init(a, "x", 0);
+            try t.expect(!try plan.advance(&record, &.{.{ .fixes = &.{mutable} }}, null));
+            try t.expectEqualStrings("changed", record.take("yes").?.text);
+        }
+        if (producer == .borrow) {
+            try t.expect(!eligible(fix, &.{ fix, fix }));
+            try t.expect(!eligible(fix, &.{fix}));
+        }
+    }
+}

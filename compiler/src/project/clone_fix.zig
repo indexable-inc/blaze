@@ -139,6 +139,12 @@ test "cell clone requires proof and edits the move instead of the later use" {
         var f: check.Fault = .{ .at = site, .state = .wrong, .reason = "moved", .cause = .{ .flow = .moved } };
         try t.expectEqual(0, (try propose(a, f, src)).len);
         f.copy = .{ .origin = .{ .place = .{ .buffer = site.place.buffer, .node = init }, .token = tree.token(init) }, .size = 1 };
+        f.certain = true;
+        var rows: @import("rows.zig").Rows = .{ .a = a };
+        var out = std.Io.Writer.Allocating.init(a);
+        try @import("report.zig").diagnose(a, &out.writer, ".", "cell", .{ .faults = &.{f} }, &rows, null);
+        try t.expectEqual(0, rows.tried);
+        try t.expectEqual(0, rows.items.items[0].fixes.len);
         const fix = (try propose(a, f, src))[0];
         try t.expect(fix.kind == .sure);
         try t.expectEqualStrings("x.clone()", fix.edits[0].text);
