@@ -1,0 +1,169 @@
+//! Copy a small state or immutable root handle. Copies must isolate writes.
+//! Query answers compare exactly, including order and missing rows.
+#![forbid(unsafe_code)]
+#![blaze::sans_io]
+
+pub trait State: Copy {
+    type Key: Copy + Eq;
+    type Value: Copy + Eq;
+    type Query: Copy;
+    type Answer: Copy + Eq;
+    type Input: Copy;
+    type Error: Copy;
+    type Mail: Copy;
+
+    fn get(&self, key: Self::Key) -> Option<Self::Value>;
+    /// Replace only this key. Failure leaves the state unchanged.
+    fn put(&mut self, key: Self::Key, value: Option<Self::Value>) -> Result<(), Self::Error>;
+    fn query(&self, query: Self::Query) -> Self::Answer;
+    /// Initial root satisfies all claims. Check each distinct changed key
+    /// against the complete candidate, including on replay.
+    fn always(&self, _before: &Self, _key: Self::Key) -> Result<(), Self::Error> { Ok(()) }
+}
+
+#[derive(Clone, Copy)]
+pub enum Error<S: State> {
+    Rejected(S::Error), TraceFull, JournalFull, Missing, Dependent(usize),
+    WrongName, Exhausted, Delivery,
+}
+
+pub type Body<S, const N: usize> = pure fn(&mut Tx<S, N>, <S as State>::Input) -> Result<(), Error<S>>;
+
+#[derive(Clone, Copy)]
+pub enum Read<S: State> {
+    Key(S::Key, Option<S::Value>),
+    Range(S::Query, S::Answer),
+    Query(S::Query, S::Answer),
+}
+
+impl<S: State> Read<S> {
+    fn holds(&self, state: &S) -> bool {
+        match *self {
+            Self::Key(k, v) => state.get(k) == v,
+            Self::Range(q, a) | Self::Query(q, a) => state.query(q) == a,
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+enum Step<S: State> {
+    Saw(Read<S>),
+    Failed(S::Key, Option<S::Value>),
+    Write(S::Key, Option<S::Value>, Option<S::Value>),
+    Send(S::Mail),
+    Save, Restore, Keep,
+}
+
+/// Retain reads even inside failed parts. Their errors may affect control
+/// flow. Replay private writes between Save and Restore to validate them.
+#[derive(Clone, Copy)]
+pub struct Tx<S: State, const N: usize> {
+    state: S,
+    steps: [Option<Step<S>>; N],
+    live: [bool; N],
+    len: usize,
+    full: bool,
+}
+
+impl<S: State, const N: usize> Tx<S,N> {
+    fn new(state: S) -> Self {
+        Self { state, steps: [None; N], live: [true; N], len: 0, full: false }
+    }
+
+    fn push(&mut self, step: Step<S>) -> Result<(), Error<S>> {
+        if self.len >= N {
+            self.full = true;
+            return Err(Error::TraceFull);
+        }
+        self.steps[self.len] = Some(step);
+        self.len += 1;
+        Ok(())
+    }
+
+    pub fn get(&mut self, key: S::Key) -> Result<Option<S::Value>, Error<S>> {
+        let value = self.state.get(key);
+        self.push(Step::Saw(Read::Key(key, value)))?;
+        Ok(value)
+    }
+
+    pub fn range(&mut self, q: S::Query) -> Result<S::Answer, Error<S>> {
+        let answer = self.state.query(q);
+        self.push(Step::Saw(Read::Range(q, answer)))?;
+        Ok(answer)
+    }
+
+    pub fn query(&mut self, q: S::Query) -> Result<S::Answer, Error<S>> {
+        let answer = self.state.query(q);
+        self.push(Step::Saw(Read::Query(q, answer)))?;
+        Ok(answer)
+    }
+
+    pub fn put(&mut self, key: S::Key, value: Option<S::Value>) -> Result<(), Error<S>> {
+        let old = self.state.get(key);
+        self.push(Step::Write(key, old, value))?;
+        if let Err(e) = self.state.put(key, value) {
+            self.steps[self.len - 1] = Some(Step::Failed(key, old));
+            return Err(Error::Rejected(e));
+        }
+        Ok(())
+    }
+
+    pub fn send(&mut self, mail: S::Mail) -> Result<(), Error<S>> {
+        self.push(Step::Send(mail))
+    }
+
+    pub fn part(&mut self, f: Body<S,N>, input: S::Input) -> Result<(), Error<S>> {
+        let saved = self.state;
+        self.push(Step::Save)?;
+        let start = self.len;
+        match f(self, input) {
+            Ok(()) => self.push(Step::Keep),
+            Err(e) => {
+                self.state = saved;
+                self.live[start..self.len].fill(false);
+                self.push(Step::Restore)?;
+                Err(e)
+            }
+        }
+    }
+
+    fn check(&self, before: &S) -> Result<(), Error<S>> {
+        if self.full { return Err(Error::TraceFull); }
+        for i in 0..self.len {
+            if !self.live[i] { continue; }
+            if let Some(Step::Write(k, _, _)) = self.steps[i] {
+                let seen = (0..i).any(|j| self.live[j] &&
+                    matches!(self.steps[j], Some(Step::Write(key, _, _)) if key == k));
+                if !seen { self.state.always(before, k).map_err(Error::Rejected)?; }
+            }
+        }
+        Ok(())
+    }
+
+    fn replay(&self, mut state: S) -> Result<S, Read<S>> {
+        let mut stack = [None; N];
+        let mut depth = 0;
+        for event in self.steps[..self.len].iter().flatten() {
+            match *event {
+                Step::Saw(r) => if !r.holds(&state) { return Err(r); },
+                Step::Failed(k, old) => return Err(Read::Key(k, old)),
+                Step::Write(k, old, new) => {
+                    if state.get(k) != old || state.put(k, new).is_err() {
+                        return Err(Read::Key(k, old));
+                    }
+                }
+                Step::Save => {
+                    stack[depth] = Some(state);
+                    depth += 1;
+                }
+                Step::Keep => depth -= 1,
+                Step::Restore => {
+                    depth -= 1;
+                    if let Some(saved) = stack[depth] { state = saved; }
+                }
+                Step::Send(_) => {}
+            }
+        }
+        Ok(state)
+    }
+}
