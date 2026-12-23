@@ -123,7 +123,20 @@ const Analysis = struct {
     reporting: bool = false,
     unwinding: bool = false,
     ends: ?*teardown.Ends = null,
+    /// Whether cleanup blocks are looked at. They end values, which needs none of them, and an assignment whose drop
+    /// can panic stands on both paths with one state, so only an end with a context can fail in one of them.
+    cleanup: bool,
+    /// Whether every block gets its row. Without that the only block after another is run on with the state at hand.
+    rows: bool,
+    /// The position to run on with.
+    next: ?u32 = null,
 
+    /// Nothing after it in `transfer` changes the state or leads elsewhere.
+    fn follow(self: *Analysis, target: g.Block) !void {
+        const at = self.order.at[@backingInt(target)];
+        if (self.rows or self.order.before(at).len != 1) return self.edge(target);
+        self.next = at;
+    }
     fn edge(self: *Analysis, target: g.Block) !void {
         if (self.reporting) return;
         const at = self.order.at[@backingInt(target)];
@@ -148,7 +161,7 @@ const Analysis = struct {
     fn unwind(self: *Analysis, action: g.Unwind) !void {
         switch (action) {
             .cleanup => |target| {
-                try self.edge(target);
+                if (self.cleanup) try self.edge(target);
                 if (self.ends) |ends| self.judge(ends);
             },
             .resume_, .unreachable_, .terminate => {},
@@ -377,8 +390,19 @@ const Analysis = struct {
         }
     }
 
+    fn run(self: *Analysis) !void {
+        while (self.work.pop()) |first| {
+            var at = first;
+            self.states.load(@backingInt(self.order.blocks[at]));
+            while (true) {
+                try self.transfer(self.order.blocks[at]);
+                at = self.next orelse break;
+                self.next = null;
+            }
+        }
+    }
+    /// From the state at the start of the block.
     fn transfer(self: *Analysis, id: g.Block) !void {
-        self.states.load(@backingInt(id));
         const block = &self.body.blocks[@backingInt(id)];
         // A panic may leave obligations open; only a teardown looks at them there.
         self.unwinding = block.cleanup;
@@ -389,7 +413,7 @@ const Analysis = struct {
         }
         self.origin = block.origin;
         switch (block.terminator) {
-            .goto => |target| try self.edge(target),
+            .goto => |target| try self.follow(target),
             .return_ => {
                 self.readLocal(.ret);
                 self.owe(self.plan.exit(self.states));
@@ -422,7 +446,7 @@ const Analysis = struct {
                 if (v.target) |target| {
                     self.write(v.dest);
                     self.owe(self.plan.returned(self.states, v.callee, v.dest));
-                    try self.edge(target);
+                    try self.follow(target);
                 }
             },
             .tail_call => |v| {
@@ -446,11 +470,10 @@ const Analysis = struct {
                 if (self.part(v.place) != null) try self.consume(v.place);
                 // An end of what is owed nowhere runs nothing, so nothing unwinds.
                 if (v.with == null or owed != null) try self.unwind(v.unwind);
-                try self.edge(v.target);
+                try self.follow(v.target);
             },
             .assert => |v| {
                 try self.operand(v.cond);
-                try self.edge(v.target);
                 switch (v.message) {
                     .bounds => |m| {
                         try self.operand(m.len);
@@ -464,6 +487,7 @@ const Analysis = struct {
                     .overflow, .overflow_neg, .div_by_zero, .rem_by_zero, .null_pointer, .resumed => {},
                 }
                 try self.unwind(v.unwind);
+                try self.follow(v.target);
             },
             .false_edge => |v| {
                 try self.edge(v.real);
@@ -489,7 +513,6 @@ pub fn check(a: std.mem.Allocator, ts: ty.Types, b: *const g.Body, plan: Plan) !
 }
 /// With `ends`, the body gets a cleanup path for each state that its contextual ends can meet.
 pub fn examine(a: std.mem.Allocator, ts: ty.Types, b: *const g.Body, plan: Plan, ends: ?*teardown.Ends) !?Fault {
-    const n = b.blocks.len;
     var paths: Paths = .{};
     defer paths.ids.deinit(a);
     defer a.free(paths.nodes);
@@ -500,10 +523,21 @@ pub fn examine(a: std.mem.Allocator, ts: ty.Types, b: *const g.Body, plan: Plan,
         if (paths.ids.count() != 0) try paths.number(a, b.locals.len);
     }
     const width = (std.math.divCeil(usize, b.locals.len + paths.ids.count(), 64) catch return error.OutOfMemory) + plan.width();
-    var states: States(Word) = try .init(a, n, width);
-    defer states.deinit();
     const order: Order = try .init(a, b);
     defer order.deinit(a);
+    const contextual = for (b.blocks) |*block| {
+        if (block.cleanup and block.terminator == .drop and block.terminator.drop.with != null) break true;
+    } else false;
+    const all = ends != null;
+    const first = try pass(a, ts, b, plan, ends, paths, width, order, all or contextual, all);
+    // Which fault comes first is read from the rows.
+    if (first == null or all) return null;
+    return pass(a, ts, b, plan, null, paths, width, order, contextual, true);
+}
+
+fn pass(a: std.mem.Allocator, ts: ty.Types, b: *const g.Body, plan: Plan, ends: ?*teardown.Ends, paths: Paths, width: usize, order: Order, cleanup: bool, rows: bool) !?Fault {
+    var states: States(Word) = try .init(a, b.blocks.len, width);
+    defer states.deinit();
     const seen = try a.alloc(bool, order.blocks.len);
     defer a.free(seen);
     @memset(seen, false);
@@ -523,6 +557,8 @@ pub fn examine(a: std.mem.Allocator, ts: ty.Types, b: *const g.Body, plan: Plan,
         .seen = seen,
         .work = work,
         .origin = b.blocks[0].origin,
+        .cleanup = cleanup,
+        .rows = rows,
     };
 
     for (0..b.args) |i| {
@@ -531,7 +567,7 @@ pub fn examine(a: std.mem.Allocator, ts: ty.Types, b: *const g.Body, plan: Plan,
         if (!plan.consumes) plan.arrive(&states, l);
     }
     try analysis.edge(.entry);
-    while (analysis.work.pop()) |at| try analysis.transfer(order.blocks[at]);
+    try analysis.run();
     if (ends) |all| {
         analysis.reporting = true;
         analysis.ends = all;
@@ -541,6 +577,7 @@ pub fn examine(a: std.mem.Allocator, ts: ty.Types, b: *const g.Body, plan: Plan,
             if (at == @import("../order.zig").none or !seen[at] or block.cleanup) continue;
             const head = teardown.unwindOf(block.terminator) orelse continue;
             @memset(all.key, .free);
+            states.load(i);
             try analysis.transfer(id);
             try all.enter(id, head);
         }
@@ -548,11 +585,12 @@ pub fn examine(a: std.mem.Allocator, ts: ty.Types, b: *const g.Body, plan: Plan,
     }
     // An additional predecessor can change E0381 to E0382. Only revisit
     // rejected bodies, in stable block order, after all loops converge.
-    if (analysis.fault == null) return null;
+    if (analysis.fault == null or !rows) return analysis.fault;
     analysis.reporting = true;
     analysis.fault = null;
     for (order.at, 0..) |at, i| {
         if (at == @import("../order.zig").none or !seen[at]) continue;
+        states.load(i);
         try analysis.transfer(@fromBackingInt(@as(u32, @intCast(i))));
         if (analysis.fault) |fault| return fault;
     }
