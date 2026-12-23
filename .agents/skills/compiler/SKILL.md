@@ -8,6 +8,7 @@ description: Compiler semantics, lowering, cache keys, stalls, ladder scores, pe
 - Instantiate the failing generic arguments at entry. Compare [typed bodies](../../../compiler/src/rust/body/) → [instances](../../../compiler/src/rust/mono/) → IR before and after optimization → emitted code. The first stage that differs has the bug.
 - Test each primitive from two unrelated callers. Test both sides of width, sign and overflow boundaries for an arithmetic rewrite.
 - Register correctness tests in [all_tests.zig](../../../compiler/src/all_tests.zig), scalar codegen in [native tests](../../../compiler/src/rust/code/native_test.zig), hardware thresholds in [bench_tests.zig](../../../compiler/src/bench_tests.zig).
+- [Allocation checks](../../../compiler/src/codegen/regalloc_check.zig) run in tests and debug builds. The optimised `blaze-user` omits them. Run `zig build test -Dfilter=regalloc -Dfilter=codegen.aarch64.tests.allocation` in `compiler/`. For a [small reproducer](../../../compiler/src/codegen/regalloc_check_test.zig), compile the same diamond with the join last (forward scan) and before one predecessor (general scan). Select `.native_windows` to check Win64 on any host.
 - Keep Rust [Items and Source](../../../crates/blaze-surface/src/items.rs) queries independent of emission, storage and driver.
 
 ## Score the front end
