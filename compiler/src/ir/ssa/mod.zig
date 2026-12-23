@@ -61,6 +61,18 @@ pub const Inst = struct {
     rhs: u32 = NONE,
     aux: u32 = NONE,
 
+    /// Direct ValueIds only. The return of a void function has no value.
+    pub inline fn directOperands(self: Inst) Operands {
+        const mask: u3 = switch (self.op.operands()) {
+            .none, .arguments => 0,
+            .lhs => if (self.op == .ret and self.lhs == NONE) 0 else 1,
+            .pair => 3,
+            .triple => 7,
+            .indirect => 4,
+        };
+        return .{ .inst = self, .mask = mask };
+    }
+
     pub inline fn constVal(self: Inst) u64 {
         return (@as(u64, self.rhs) << 32) | @as(u64, self.lhs);
     }
@@ -83,6 +95,64 @@ pub const Inst = struct {
             .rhs = @truncate(value >> 32),
             .aux = NONE,
         };
+    }
+};
+
+pub const Operand = struct {
+    value: ValueId,
+    block: ?BlockId = null,
+    kind: enum { lhs, rhs, aux, argument, incoming },
+    index: u32 = 0,
+
+    pub inline fn setDirect(self: Operand, inst: *Inst, value: ValueId) void {
+        switch (self.kind) {
+            .lhs => inst.lhs = value,
+            .rhs => inst.rhs = value,
+            .aux => inst.aux = value,
+            .argument, .incoming => unreachable,
+        }
+    }
+
+    pub inline fn set(self: Operand, f: *Function, i: usize, value: ValueId) void {
+        switch (self.kind) {
+            .lhs => f.insts.items(.lhs)[i] = value,
+            .rhs => f.insts.items(.rhs)[i] = value,
+            .aux => f.insts.items(.aux)[i] = value,
+            .argument => f.call_args.items[self.index] = value,
+            .incoming => f.phi_incomings.items[self.index].value = value,
+        }
+    }
+};
+
+/// Direct values precede call arguments. A phi uses its values at the
+/// incoming predecessors. Side table ranges must already be checked.
+pub const Operands = struct {
+    inst: Inst,
+    mask: u3,
+    side: ?*const Function = null,
+    cursor: u32 = 0,
+
+    pub inline fn next(self: *Operands) ?Operand {
+        const x = self.inst;
+        if (self.mask != 0) {
+            const field = @ctz(self.mask);
+            self.mask &= self.mask - 1;
+            return switch (field) {
+                0 => .{ .kind = .lhs, .value = x.lhs },
+                1 => .{ .kind = .rhs, .value = x.rhs },
+                2 => .{ .kind = .aux, .value = x.aux },
+                3 => unreachable,
+            };
+        }
+        const f = self.side orelse return null;
+        if (self.cursor == x.rhs) return null;
+        const index = x.lhs + self.cursor;
+        self.cursor += 1;
+        if (x.op == .phi) {
+            const inc = f.phi_incomings.items[index];
+            return .{ .kind = .incoming, .index = index, .value = inc.value, .block = inc.block };
+        }
+        return .{ .kind = .argument, .index = index, .value = f.call_args.items[index] };
     }
 };
 
@@ -275,6 +345,19 @@ pub const Function = struct {
     pub fn predsOf(self: *const Function, blk: BlockId) []const BlockId {
         const info = self.blocks.items[blk];
         return self.block_preds.items[info.preds_start .. info.preds_start + info.preds_len];
+    }
+
+    pub inline fn operands(self: *const Function, i: usize) Operands {
+        const inst = self.insts.get(i);
+        var inputs = inst.directOperands();
+        switch (inst.op.operands()) {
+            .arguments, .indirect => inputs.side = self,
+            .none => if (inst.op == .phi) {
+                inputs.side = self;
+            },
+            .lhs, .pair, .triple => {},
+        }
+        return inputs;
     }
 
     // Both side tables use lhs for the first entry and rhs for the count.
