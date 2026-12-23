@@ -5,6 +5,7 @@ const std = @import("std");
 const host = @import("../rust/host/mod.zig");
 const session = @import("../rust/session.zig");
 const files = @import("files.zig");
+const inputs = @import("inputs.zig");
 const replay = @import("replay.zig");
 const Replay = replay.Replay;
 const Place = replay.Place;
@@ -43,11 +44,14 @@ fn calledMacros(a: A, units: []const Unit, needed: []const bool) ![]bool {
 }
 
 /// The tools beside this program, or those that `published` uses. Null when neither has them.
-fn tools(a: A, io: Io, home: S, published: ?host.images.Store) !?host.images.Parts {
+pub fn tools(a: A, io: Io, home: S, published: ?host.images.Store, w: *Io.Writer) !?host.images.Parts {
     const parts = try host.images.Parts.beside(a, io, home);
     for ([_]S{ parts.worker, parts.library, parts.shim, parts.parents }) |file| {
         if (!try files.hasFile(io, file)) break;
-    } else return parts;
+    } else {
+        if (inputs.zig) |zig| try inputs.need(a, io, zig, parts.zig, w) else return null;
+        return parts;
+    }
     return .installed(a, published orelse return null);
 }
 
@@ -85,7 +89,7 @@ const Making = struct {
     fn install(m: *const Making, dir: S, published: ?host.images.Store) !?host.images.Store {
         const guard = try Io.Dir.cwd().createFile(m.io, try path.join(m.a, &.{ dir, "lock" }), .{ .truncate = false, .lock = .exclusive });
         defer guard.close(m.io);
-        const parts = try tools(m.a, m.io, m.home, published) orelse return null;
+        const parts = try tools(m.a, m.io, m.home, published, m.w) orelse return null;
         const native = try host_program.Compiler.digest(m.a);
         if (try host.images.Store.open(m.a, m.io, dir)) |store| {
             if (store.native != null and std.mem.eql(u8, &store.native.?, &native) and try parts.same(m.a, store)) return store;
@@ -207,7 +211,8 @@ pub const Command = struct {
             }
 
             pub fn refused(s: @This(), index: usize, err: anyerror) !void {
-                if (err == error.MissingHostTranscript) return;
+                // `Live` runs either again.
+                if (err == error.MissingHostTranscript or err == error.ChangedHostOutput) return;
                 try s.w.print("the stored output of {s} is refused\n", .{s.units[index].root});
                 return err;
             }
@@ -328,12 +333,13 @@ pub const Live = struct {
     /// By the other systems that `prepare` met.
     others: std.StringArrayHashMapUnmanaged(struct { outputs: []const ?host.Output, library: ?*const library.Library = null }) = .empty,
 
-    /// `cache` runs what is missing. `prober` answers what a script asks `rustc`, and `by` names the program it is in.
+    /// `cache` runs what is missing. `prober` answers what a script asks `rustc`. `by` names this program, whose
+    /// refusals to compile a script are its own.
     pub fn open(l: *Live, keep: A, io: Io, published: Place, own: ?Place, cache: *host.Cache, prober: *const Prober, by: [32]u8, w: *Io.Writer, compiles_macros: bool, workers: ?*pool.WorkPool) !void {
         // The library and the unpacked crates never change under a finished path.
         cache.immutable = true;
         l.* = .{ .a = keep, .keep = keep, .io = io, .w = w, .published = published, .own = own, .cache = cache, .base = try session.pinned(keep), .compiles_macros = compiles_macros, .workers = workers, .by = by };
-        cache.runner.probes = .{ .io = io, .dir = published.probes, .compiler = prober.compiler(), .by = by };
+        cache.runner.probes = prober.records(published.probes);
         for ([_]?Place{ published, own }) |place| if (place) |p| for ([_]S{ "locks", "refused" }) |name| try Io.Dir.cwd().createDirPath(io, try path.join(keep, &.{ p.store.home, name }));
     }
 
@@ -554,7 +560,7 @@ pub const Live = struct {
     }
 
     fn refuse(l: *Live, index: usize, id: [32]u8, name: S, err: anyerror, detail: S) !void {
-        const r: Refusal = .{ .id = try std.fmt.allocPrint(l.keep, "{x}", .{&id}), .script = name, .err = @errorName(err), .detail = try gist(l.keep, detail) };
+        const r: Refusal = .{ .id = try std.fmt.allocPrint(l.keep, "{x}", .{&id}), .script = name, .err = @errorName(err), .detail = try host.causes.gist(l.keep, detail) };
         try l.refusals.put(l.keep, id, r);
         // For readers, who do not run anything.
         try l.meet(index, id, r);
@@ -567,17 +573,6 @@ pub const Live = struct {
         defer file.deinit(l.io);
         try file.file.writeStreamingAll(l.io, try std.json.Stringify.valueAlloc(l.a, r, .{}));
         try file.replace(l.io);
-    }
-
-    /// The end of what a script said, where its reason is.
-    fn gist(a: A, said: S) !S {
-        var kept: [3]S = @splat("");
-        var lines = std.mem.tokenizeAny(u8, said, "\r\n");
-        while (lines.next()) |line| {
-            if (std.mem.startsWith(u8, line, "note: run with ")) continue;
-            kept = .{ kept[1], kept[2], line[0..@min(line.len, 400)] };
-        }
-        return std.mem.trim(u8, try std.mem.join(a, " | ", &kept), " |");
     }
 
     pub fn refused(l: *Live, index: usize, err: anyerror) !void {

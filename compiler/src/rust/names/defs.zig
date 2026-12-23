@@ -169,6 +169,14 @@ pub const Code = enum {
     unrelated_module,
     /// E0770: the type of a constant parameter names another parameter.
     dependent_parameter,
+    /// E0109: a module in a path has generic arguments.
+    module_arguments,
+    /// E0449: the item is as visible as the enum, the trait or the types that it belongs to.
+    needless_visibility,
+    /// E0130, E0561, E0642: a parameter of a function without a body has at most a name.
+    parameter_pattern,
+    /// E0783: `...` in a pattern, which editions before 2021 have.
+    dotted_range,
     /// A parameter called `'static` or `'_`.
     lifetime_name,
     unresolved_macro,
@@ -179,6 +187,22 @@ pub const Code = enum {
     missing_file,
     recursion_limit,
     invalid_attribute,
+    /// E0539: an attribute takes other arguments than these.
+    malformed_attribute,
+    /// E0565: an attribute has an argument where it takes none, or a literal for a name.
+    attribute_arguments,
+    /// E0805: an attribute takes one argument, not none and not several.
+    attribute_count,
+    /// E0538: an attribute gives an argument twice.
+    attribute_twice,
+    /// E0589: an attribute asks for an alignment that is no power of two, or too large.
+    attribute_alignment,
+    /// E0452: an attribute lists a lint after the reason.
+    attribute_reason,
+    /// E0542: an attribute does not say since when.
+    attribute_since,
+    /// E0546: an attribute does not name its feature.
+    attribute_feature,
     compile_error,
     /// Syntax that this edition has only behind a feature. `text` names the feature.
     feature_gate,
@@ -190,7 +214,7 @@ pub const Code = enum {
     pub fn state(code: Code) @import("../state.zig").State {
         return switch (code) {
             .gap, .missing_library => .gap,
-            .syntax, .unresolved_import, .unresolved_path, .unresolved_unstable, .outer_parameter, .outer_label, .outer_local, .constant_local, .shadowed, .no_module, .unrelated_module, .dependent_parameter, .lifetime_name, .unresolved_macro, .no_rule_matched, .ambiguous, .private, .duplicate, .missing_file, .recursion_limit, .invalid_attribute, .compile_error, .feature_gate => .wrong,
+            .syntax, .unresolved_import, .unresolved_path, .unresolved_unstable, .outer_parameter, .outer_label, .outer_local, .constant_local, .shadowed, .no_module, .unrelated_module, .dependent_parameter, .module_arguments, .needless_visibility, .parameter_pattern, .dotted_range, .lifetime_name, .unresolved_macro, .no_rule_matched, .ambiguous, .private, .duplicate, .missing_file, .recursion_limit, .invalid_attribute, .malformed_attribute, .attribute_arguments, .attribute_count, .attribute_twice, .attribute_alignment, .attribute_reason, .attribute_since, .attribute_feature, .compile_error, .feature_gate => .wrong,
         };
     }
 };

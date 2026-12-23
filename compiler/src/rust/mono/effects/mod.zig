@@ -41,7 +41,7 @@ const Sink = struct {
     }
     pub fn call(self: *Sink, op: g.Operand) !void {
         if (op != .constant) return self.unknown();
-        if (self.intrinsics.get(op.constant.ty)) |intrinsic| return switch (intrinsic) {
+        if (self.intrinsics.native(op.constant.ty)) |intrinsic| return switch (intrinsic) {
             .simple => |simple| switch (simple) {
                 .rotate_left, .rotate_right, .caller_location, .pointer_distance, .raw_equal, .value_size, .value_alignment, .vtable_size, .vtable_alignment => {},
                 .volatile_load, .volatile_store, .unaligned_volatile_load, .unaligned_volatile_store => self.seed(.state),
@@ -50,6 +50,7 @@ const Sink = struct {
             },
             .vector => {},
             .atomic, .transfer, .barrier => self.seed(.state),
+            .heap, .float => unreachable,
         };
         const target = self.ids.get(op.constant.ty) orelse return self.unknown();
         try self.edges.append(self.a, if (target.symbol() != null) self.jobs + target.id else target.id);
@@ -58,7 +59,7 @@ const Sink = struct {
 
 /// What the declaration of a function says, the same for each of its instances.
 const Declaration = struct { allowed: row.Row, seeds: row.Row = 0 };
-fn declaration(q: anytype, d: Def, foreign: bool) !Declaration {
+pub fn declaration(q: anytype, d: Def, foreign: bool) !Declaration {
     var out: Declaration = .{ .allowed = try items.declared(q, d, foreign) };
     if (q.langOf(d)) |lang| switch (lang) {
         .panic, .panic_fmt, .panic_nounwind, .panic_bounds_check, .panic_misaligned_pointer_dereference, .panic_null_pointer_dereference, .panic_const_add_overflow, .panic_const_sub_overflow, .panic_const_mul_overflow, .panic_const_div_overflow, .panic_const_rem_overflow, .panic_const_neg_overflow, .panic_const_shr_overflow, .panic_const_shl_overflow, .panic_const_div_by_zero, .panic_const_rem_by_zero, .panic_const_async_fn_resumed, .panic_const_async_fn_resumed_panic, .panic_const_gen_fn_none_panic, .panic_cannot_unwind, .panic_in_cleanup, .panic_impl => out.seeds |= row.bit(.panic),
@@ -134,7 +135,7 @@ pub fn check(queue: anytype) !void {
         local[i] = allowed[i];
     }
     starts[n] = sink.edges.items.len;
-    const rows = try graph.settle(a, starts, sink.edges.items, local);
+    const rows = try graph.settle(a, starts, sink.edges.items, local, row.cycle);
     queue.out.effects = rows[0..jobs.len];
     for (rows, allowed, 0..) |actual, limit, i| {
         const forbidden = actual & ~limit;

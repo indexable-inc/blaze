@@ -218,13 +218,16 @@ pub const Key = struct {
 const Question = struct { term: T, args: T };
 /// Each question has one place, and the last one there stays.
 const Lately = struct {
+    const Of = struct { term: T, form: T };
     asked: [1 << 16]Question = @splat(.{ .term = .err, .args = .err }),
     answers: [1 << 16]T = undefined,
-    /// While reads are recorded.
+    closed: [1 << 16]Of = @splat(.{ .term = .err, .form = .err }),
+    /// What `answers` and `closed` were made from.
     from: [1 << 16]reads.Ref = undefined,
+    closed_from: [1 << 16]reads.Ref = undefined,
 
-    fn at(key: Question) u16 {
-        return @truncate((@import("../map.zig").Context(Question){}).hash(key));
+    fn at(key: anytype) u16 {
+        return @truncate((@import("../map.zig").Context(@TypeOf(key)){}).hash(key));
     }
 };
 const Narrow = struct { key: Key, in_const: bool };
@@ -242,7 +245,6 @@ const Origins = struct {
     demanded: reads.Origins(T) = .{},
     made: reads.Origins(T) = .{},
     hidden: reads.Origins(T) = .{},
-    represented: reads.Origins(T) = .{},
     quieted: reads.Origins(Def) = .{},
     /// Of `Bodies.fixed`, by the address of the questions.
     fixed: reads.Origins(usize) = .{},
@@ -263,11 +265,11 @@ const Pages = struct {
 
 pub const Queue = struct {
     const keeps: reads.Keeps = .{
-        .recorded = &.{ "answers", "bodies", "called", "dispatch", "drops", "hidden", "ids", "lately", "layout", "made", "narrow", "pool", "proof_cache", "quieted", "records", "represented", "solve_cache", "validity" },
+        .recorded = &.{ "answers", "bodies", "called", "dispatch", "drops", "hidden", "ids", "lately", "layout", "made", "narrow", "pool", "proof_cache", "quieted", "records", "solve_cache", "validity" },
         // Each touches `faulty`: their answers depend on every crate or on the lines of the source.
         .unkept = &.{ "assembled", "foreign", "globals", "jobs", "locations", "routines", "sections", "type_names", "unwinding" },
         // `known` decodes what is in `called`.
-        .nothing = &.{ "a", "arena", "asks", "c", "compare", "digests", "edges", "evaluating", "known", "open", "opened", "origins", "out", "outside", "pages", "panic", "preparing", "program", "q", "root", "scratch", "shared", "ts", "tupled" },
+        .nothing = &.{ "a", "ahead", "arena", "asks", "c", "compare", "digests", "edges", "evaluating", "known", "open", "opened", "origins", "out", "outside", "pages", "panic", "preparing", "program", "q", "root", "scratch", "shared", "ts", "tupled" },
     };
     comptime {
         keeps.names(Queue);
@@ -310,9 +312,8 @@ pub const Queue = struct {
     hidden: IdMap(T, T) = .empty,
     type_names: types.digest.Names = .{},
     records: code.records_api.Table = .empty,
-    /// What `represent` answered for types without parameters, and lately for others: the instances with one
-    /// list of arguments ask the same again and again.
-    represented: IdMap(T, T) = .empty,
+    /// What `represent` answered lately. A program has more types than are worth a table: the instances with one list
+    /// of arguments ask the same again and again, and others seldom.
     lately: ?*Lately = null,
     /// Whether no panic leaves a function, whatever its arguments.
     quieted: IdMap(Def, bool) = .empty,
@@ -340,6 +341,7 @@ pub const Queue = struct {
 
     /// The instances that other programs have too.
     shared: record.Source.All = @splat(null),
+    ahead: ?*const record.Ahead = null,
     /// Makes every shared instance here as well and refuses a difference.
     compare: bool = false,
     /// `Coverage.digests` while `measure` runs.
@@ -464,6 +466,11 @@ pub const Queue = struct {
             return p.queue.pool.locations.get(site).?;
         }
 
+        fn frozen(context: *anyopaque, t: T) anyerror!bool {
+            const p: *Program = @ptrCast(@alignCast(context));
+            return p.queue.frozen(t);
+        }
+
         /// A body is made once and runs for many constants, so what it calls is a part of it.
         fn enters(context: *anyopaque, from: *const Body, to: *const Body) void {
             const p: *Program = @ptrCast(@alignCast(context));
@@ -552,7 +559,7 @@ pub const Queue = struct {
         self.scratch = arena.allocator();
         if (self.known == null) self.known = .{ .a = self.a };
         const g = try instancing.make(self, generic, args, depth);
-        return code.evaluator.image(self.scratch, self.ts, &g, &self.called, code.evaluator.limit, .{ .known = &self.known.?, .source = .{ .context = &program, .load = Program.load, .enters = Program.enters, .tracked = Program.tracked, .located = Program.located }, .pool = &self.pool, .stage = if (self.q.kind(program.owner) == .static) .static else .constant, .table = &self.records, .vtables = &self.dispatch.vtables, .intrinsics = &self.dispatch.intrinsics, .drops = &self.drops }, &self.pool);
+        return code.evaluator.image(self.scratch, self.ts, &g, &self.called, code.evaluator.limit, .{ .known = &self.known.?, .source = .{ .context = &program, .load = Program.load, .enters = Program.enters, .tracked = Program.tracked, .located = Program.located, .frozen = Program.frozen }, .pool = &self.pool, .stage = if (self.q.kind(program.owner) == .static) .static else .constant, .table = &self.records, .vtables = &self.dispatch.vtables, .intrinsics = &self.dispatch.intrinsics, .drops = &self.drops }, &self.pool);
     }
 
     pub fn evaluate(self: *Queue, key: Item) anyerror!void {
@@ -666,7 +673,7 @@ pub const Queue = struct {
         if (thread) return self.pool.threadLocal(d, t, try self.initial(body, t, depth, mutable), writes);
         const shape = try self.layout.get(t);
         try self.pool.begin(d, shape.size, shape.alignment, writes);
-        self.pool.images.items[@backingInt(self.pool.statics.get(d).?)].reserved = self.sections.reserved.get(d);
+        if (self.sections.reserved.get(d)) |room| try self.pool.rooms.put(self.a, self.pool.statics.get(d).?, room);
         try self.pool.end(d, self.initial(body, t, depth, mutable));
     }
 
@@ -728,27 +735,32 @@ pub const Queue = struct {
     /// The type a value has in code. A function item keeps the name the program gives it, wherever it
     /// stands, so that one type has one form. `demand` finds what runs under that name.
     pub fn represent(self: *Queue, term: T, args: T) anyerror!T {
-        if (!self.ts.flags(term).has_param) {
-            const r = self.q.reads;
-            if (self.represented.get(term)) |known| {
-                self.origins.represented.met(r, term);
-                return known;
-            }
-            if (r) |x| x.open();
-            defer self.origins.represented.close(r, term);
-            const t = try self.settled(try witness.represent(self.ts, try self.concrete(term, T.no_args)));
-            try self.represented.put(self.a, term, t);
-            return t;
-        }
         const lately = self.lately orelse lately: {
             const made = try self.a.create(Lately);
             made.* = .{};
             self.lately = made;
             break :lately made;
         };
+        const r = self.q.reads;
+        if (!self.ts.flags(term).has_param) {
+            const place = Lately.at(term);
+            const kept = &lately.closed[place];
+            if (kept.term == term and term != T.err) {
+                if (r) |x| x.touch(lately.closed_from[place]);
+                return kept.form;
+            }
+            if (r) |x| x.open();
+            const made = self.form(term);
+            const from = if (r) |x| x.close() else reads.Ref.faulty;
+            // Whoever asked depends on it, also when it failed.
+            if (r) |x| x.touch(from);
+            const t = try made;
+            kept.* = .{ .term = term, .form = t };
+            lately.closed_from[place] = from;
+            return t;
+        }
         const key: Question = .{ .term = term, .args = args };
         const at = Lately.at(key);
-        const r = self.q.reads;
         if (lately.asked[at].term == term and lately.asked[at].args == args) {
             if (r) |x| x.touch(lately.from[at]);
             return lately.answers[at];
@@ -759,8 +771,13 @@ pub const Queue = struct {
         const t = try self.represent(closed, T.no_args);
         lately.asked[at] = key;
         lately.answers[at] = t;
-        if (r != null) lately.from[at] = self.origins.represented.of(closed);
+        // The answer above went to its place last.
+        lately.from[at] = lately.closed_from[Lately.at(closed)];
         return t;
+    }
+
+    fn form(self: *Queue, closed: T) anyerror!T {
+        return self.settled(try witness.represent(self.ts, try self.concrete(closed, T.no_args)));
     }
 
     /// Follows the parts `witness.represent` follows.
@@ -1337,8 +1354,8 @@ pub const Queue = struct {
     fn adopt(self: *Queue, i: usize) !bool {
         const job = self.jobs.items[i];
         if (job.made != null) return false;
-        const source = if (self.shared[tys.layerOf(job.key)]) |*s| s else return false;
-        const known = try source.find(self, job.key);
+        const ahead = if (self.ahead) |h| h.made.get(job.key) else null;
+        const known = ahead orelse try (if (self.shared[tys.layerOf(job.key)]) |*s| s else return false).find(self, job.key);
         if (known.result == .private) return false;
         // Records are made at the default limit. Below what a goal needed, or where one hit it, the answer can be another.
         const limit = recursion.of(self.q);
@@ -1427,12 +1444,18 @@ pub const Queue = struct {
                 return if (instance.symbol() != null) null else .{ .number = instance.id };
             },
             // One without code keeps no memory either.
-            .site => |site| if ((self.shared[0] orelse self.shared[1].?).variant.options.code) {
+            .site => |site| if (self.linksCode()) {
                 try self.locations.at(self, site.site, site.called);
                 return .{ .number = (try self.pool.image(self.pool.locations.get(site.site).?).placement()).offset };
             },
         }
         return .{};
+    }
+
+    /// Whether the records that this program links have code.
+    fn linksCode(self: *const Queue) bool {
+        for (self.shared) |s| if (s) |x| return x.variant.options.code;
+        return self.ahead != null;
     }
 
     fn sites(self: *Queue, c: *const record.Code, numbers: []const Linked.Number) ![]const u32 {
@@ -1663,13 +1686,13 @@ pub const Queue = struct {
                 prices[count] = if (ready.len == 1 and self.jobs.items[i].work.linked == null and !std.meta.isError(prepared)) 0 else meter.lap();
                 prepared catch |err| {
                     const d = self.ts.get(self.jobs.items[i].key).fn_def.def;
-                    try coverage.spent.append(self.a, .{ .def = d, .instructions = prices[count] });
+                    try coverage.spend(self.a, d, prices[count]);
                     try coverage.failed(self, d, err);
                     continue;
                 };
                 if (self.jobs.items[i].work.linked != null) {
                     const d = self.ts.get(self.jobs.items[i].key).fn_def.def;
-                    try coverage.spent.append(self.a, .{ .def = d, .instructions = prices[count] });
+                    try coverage.spend(self.a, d, prices[count]);
                     try coverage.done.append(self.a, d);
                     continue;
                 }
@@ -1690,7 +1713,7 @@ pub const Queue = struct {
             for (batch.ids, prices[0..count]) |idx, price| {
                 const job = self.jobs.items[idx];
                 if (coverage.digests) |all| try all.code.append(all.a, job.work.digest);
-                try coverage.spent.append(self.a, .{ .def = self.ts.get(job.key).fn_def.def, .instructions = price });
+                try coverage.spend(self.a, self.ts.get(job.key).fn_def.def, price);
                 if (job.work.failure) |err| {
                     const d = self.ts.get(self.jobs.items[job.how().bounds orelse idx].key).fn_def.def;
                     self.q.why = if (err == error.Reported) try self.refusal(job, arena.allocator()) else null;
@@ -1703,7 +1726,15 @@ pub const Queue = struct {
     pub fn finish(self: *Queue, workers: ?*work.WorkPool) !void {
         try self.sections.place(self, null);
         var i: usize = 0;
-        while (i < self.jobs.items.len) : (i += 1) try self.prepare(i);
+        var ahead = try record.Ahead.init(self, workers);
+        defer self.ahead = null;
+        defer if (ahead) |*h| h.close();
+        self.ahead = if (ahead) |*h| h else null;
+        while (i < self.jobs.items.len) {
+            if (ahead) |*h| try h.make(i);
+            const end = self.jobs.items.len;
+            while (i < end) : (i += 1) try self.prepare(i);
+        }
         var held: []const ssa.DataPointer = &.{};
         if (self.out.archives.len != 0) {
             const Natives = @import("natives.zig").Natives;
@@ -1778,8 +1809,16 @@ pub const Coverage = struct {
     texts: std.StringHashMapUnmanaged([]const u8) = .empty,
     /// Gets the digest of each instance's code, in the order in which they are demanded, and then that of the data.
     digests: ?*Digests = null,
-    /// What each instance took, failed or not.
-    spent: std.ArrayList(struct { def: Def, instructions: u64 }) = .empty,
+    /// What the instances of each function took, failed or not.
+    spent: IdMap(Def, Spent) = .empty,
+
+    pub const Spent = struct { instructions: u64 = 0, instances: u32 = 0 };
+
+    fn spend(c: *Coverage, a: A, d: Def, instructions: u64) !void {
+        const slot = try c.spent.getOrPutValue(a, d, .{});
+        slot.value_ptr.instructions += instructions;
+        slot.value_ptr.instances += 1;
+    }
 
     /// `reason: blocked by STEP: ...`, the same pointer for the same text.
     pub fn text(c: *Coverage, a: A, f: Failure) ![]const u8 {
@@ -1853,7 +1892,8 @@ pub fn fromDatabase(a: A, db: *DB, root: *const names.Crate, workers: ?*work.Wor
     defer for (&queue.shared) |*s| if (s.*) |*source| source.close();
     try queue.assemblies(if (measurement) |m| m.coverage else null, false);
     if (measurement) |m| if (m.from == .crate) {
-        queue.open = true;
+        // Nobody uses a program, so what it lacks stays missing.
+        queue.open = !root.options.program;
         return queue.measure(m.backing, m.coverage, workers, root);
     };
     if (out.roots.len != 0) {

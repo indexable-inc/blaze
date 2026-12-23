@@ -180,7 +180,7 @@ pub const Adt = struct {
     /// A struct or union has exactly one.
     variants: []const Variant,
     repr: Repr,
-    flags: packed struct(u8) { fundamental: bool = false, phantom_data: bool = false, owned_box: bool = false, manually_drop: bool = false, unsafe_cell: bool = false, maybe_dangling: bool = false, non_exhaustive: bool = false, _: u1 = 0 } = .{},
+    flags: packed struct(u8) { fundamental: bool = false, phantom_data: bool = false, owned_box: bool = false, manually_drop: bool = false, unsafe_cell: bool = false, maybe_dangling: bool = false, non_exhaustive: bool = false, unsafe_fields: bool = false } = .{},
 
     pub const Variant = struct {
         def: Def,
@@ -206,9 +206,11 @@ pub const Trait = struct {
         /// Its impls may specialize.
         specialization: bool = false,
         deny_explicit_impl: bool = false,
+        /// No object has it, whatever its items say.
+        no_object: bool = false,
         skip_array_method: bool = false,
         skip_boxed_slice_method: bool = false,
-        _: u5 = 0,
+        _: u4 = 0,
     },
 };
 

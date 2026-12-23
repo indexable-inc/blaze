@@ -11,6 +11,8 @@ pub const Code = enum(u16) {
     lifetime = 1,
     /// What a coroutine holds while it is suspended lacks an auto trait.
     bound = 277,
+    /// Two types that differ in what a binder within them ties together.
+    mismatched = 308,
     uninitialized = 381,
     moved = 382,
     /// A destructor that evaluation cannot run.
@@ -44,6 +46,10 @@ pub const Code = enum(u16) {
     /// The destructor of what holds the place could still use it.
     destroyed = 713,
     thread_borrow = 712,
+    /// The two types of a `transmute`.
+    sizes_differ = 512,
+    /// A reference to a field of a packed type.
+    unaligned = 793,
     /// A coroutine that holds itself.
     endless = 733,
     // Rules of the blaze edition; rustc has no number for them.

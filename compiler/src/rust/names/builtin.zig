@@ -1,6 +1,5 @@
 //! Dispatch only after resolution to a declaration carrying rustc_builtin_macro.
 //! The key is the attribute's argument, or the declared name for a bare attribute.
-//! Audit with python3 src/rust/names/builtin/inventory.py LIBRARY [NAMES_REPORT ...] --list
 const std = @import("std");
 const tt = @import("tt.zig");
 const ids = @import("../ids.zig");
@@ -22,8 +21,6 @@ pub const Options = struct {
     needs: *cfg.Needs,
     file: ?[]const u8 = null,
     included: ?*input.Included = null,
-    source: ?[]const u8 = null,
-    offset: ?u32 = null,
     module: ?[]const u8 = null,
     read: ?@import("modules.zig").Read = null,
 };
@@ -85,18 +82,11 @@ pub fn run(a: A, name: []const u8, v: tt.View, start: u32, end: u32, opts: Optio
             }
             return string(a, v, start, included.source, key == .include_bytes);
         },
-        .line, .column, .file, .module_path => {
+        .module_path => {
             if (start != end) return error.UnexpectedArguments;
-            if (key == .file) return string(a, v, start, opts.file orelse return error.MissingLocation, false);
-            if (key == .module_path) return string(a, v, start, opts.module orelse return error.MissingModule, false);
-            const offset = opts.offset orelse return error.MissingLocation;
-            const source = opts.source orelse return error.MissingLocation;
-            if (offset > source.len) return error.InvalidOffset;
-            const prefix = source[0..offset];
-            const begin = if (std.mem.lastIndexOfScalar(u8, prefix, '\n')) |n| n + 1 else 0;
-            const pos = if (key == .line) std.mem.countScalar(u8, prefix, '\n') else try std.unicode.utf8CountCodepoints(prefix[begin..]);
-            return literal(a, v, start, .int_lit, try std.fmt.allocPrint(a, "{d}u32", .{pos + 1}));
+            return string(a, v, start, opts.module orelse return error.MissingModule, false);
         },
+        .line, .column, .file => return error.RequiresExpansionContext,
         .pattern_type => return input.pattern(a, v, start, end),
         .format_args, .format_args_nl, .const_format_args, .compile_error => return error.RequiresExpansionContext,
     }
@@ -349,8 +339,6 @@ test "rust.builtin values, selected token origins and expansion context" {
     var needs: cfg.Needs = .{};
     const opts: Options = .{
         .needs = &needs,
-        .source = "x\nβ ",
-        .offset = 5,
         .module = "a::b",
         .file = "x.rs",
         .read = struct {
@@ -365,8 +353,6 @@ test "rust.builtin values, selected token origins and expansion context" {
         .{ "concat_bytes", "b\"ab\", b'c', [0x44, 255], [33; 2]", "b\"abcD\\xff!!\"" },
         .{ "stringify", "a::b(r#type, x)", "\"a::b(r#type, x)\"" },
         .{ "cfg_select", "any() => { disabled } _ => { enabled }", "enabled" },
-        .{ "column", "", "3u32" },
-        .{ "line", "", "2u32" },
         .{ "module_path", "", "\"a::b\"" },
         .{ "include_str", "\"msg\"", "\"ok\"" },
         .{ "include_bytes", "\"msg\"", "b\"ok\"" },
@@ -431,17 +417,17 @@ fn expandInner(c: *Crate, h: *const Crate, scope: ids.Def, name: []const u8, p: 
     const v = c.view(p.buffer);
     var at = p;
     while (!c.texts.contains(at.buffer)) at = c.sources()[@backingInt(at.buffer)].from.call;
-    const file = c.sources()[@backingInt(at.buffer)];
     const loc = c.texts.getPtr(at.buffer).?;
     const key = if (std.mem.eql(u8, name, "unreachable")) Key.unreachable_ else std.meta.stringToEnum(Key, name) orelse return @import("builtin/special.zig").expand(c, p, name, start, end);
     const target: ids.Buffer = @fromBackingInt(@as(u32, @intCast(c.buffers.items.len)));
     var needs: cfg.Needs = .{};
-    var options: Options = .{ .cfg = c.options.cfg, .needs = &needs, .file = loc.file, .source = loc.bytes.?, .offset = if (file.tokens.starts) |s| s.at(@backingInt(file.tree.token(at.node))) else null, .read = c.options.read };
+    var options: Options = .{ .cfg = c.options.cfg, .needs = &needs, .file = loc.file, .read = c.options.read };
     if (key == .module_path) options.module = try moduleName(c, c.table.enclosingModule(c.scope(scope)));
     switch (key) {
-        .line, .column => {
+        .line, .column, .file => {
             if (start != end) return error.UnexpectedArguments;
             const n = try input.location(c, p.buffer, @backingInt(c.ast(p.buffer).token(p.node)), name);
+            if (key == .file) return string(c.a, v, start, n, false);
             return literal(c.a, v, start, .int_lit, try std.mem.concat(c.a, u8, &.{ n, "u32" }));
         },
         .compile_error => {
@@ -561,3 +547,47 @@ test "rust.builtin resolved aliases keep derive methods, user operands and progr
 }
 
 pub const attribute = @import("builtin/attributes.zig").attribute;
+
+test "rust.builtin every builtin macro that the library declares has a key" {
+    const t = std.testing;
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    // The library of this checkout.
+    var dir = std.Io.Dir.cwd().openDir(t.io, "../library", .{ .iterate = true }) catch |err| return if (err == error.FileNotFound) error.SkipZigTest else err;
+    defer dir.close(t.io);
+    var walk = try dir.walk(a);
+    var count: usize = 0;
+    var missing: usize = 0;
+    while (try walk.next(t.io)) |entry| {
+        if (entry.kind != .file or !std.mem.endsWith(u8, entry.path, ".rs")) continue;
+        const text = try dir.readFileAlloc(t.io, entry.path, t.allocator, .limited(16 << 20));
+        defer t.allocator.free(text);
+        const mark = "#[rustc_builtin_macro";
+        var lines = std.mem.splitScalar(u8, text, '\n');
+        while (lines.next()) |line| {
+            const given = std.mem.cutPrefix(u8, std.mem.trimStart(u8, line, " "), mark) orelse continue;
+            const name = if (given[0] == '(') given[1..std.mem.findAny(u8, given, ",)").?] else name: while (lines.next()) |next| {
+                try t.expect(std.mem.find(u8, next, mark) == null);
+                for ([_][]const u8{ "macro_rules! ", "macro " }) |word| {
+                    const at = std.mem.find(u8, next, word) orelse continue;
+                    const after = next[at + word.len ..];
+                    if (std.mem.trim(u8, next[0..at], " ").len != 0 and !std.mem.endsWith(u8, next[0..at], "pub ")) continue;
+                    break :name after[0 .. std.mem.findAny(u8, after, " ({") orelse after.len];
+                }
+            } else return error.AttributeWithoutMacro;
+            count += 1;
+            const known = std.meta.stringToEnum(Key, name) != null or std.mem.eql(u8, name, "unreachable") or
+                std.meta.stringToEnum(@import("builtin/derive.zig").Key, name) != null or
+                std.meta.stringToEnum(@import("builtin/attributes.zig").Key, name) != null or
+                std.meta.stringToEnum(@import("builtin/special.zig").Key, name) != null or
+                // Only the older compiler has it.
+                std.mem.eql(u8, name, "blaze_unreachable");
+            if (known) continue;
+            missing += 1;
+            std.debug.print("library/{s}: no key for the builtin macro {s}\n", .{ entry.path, name });
+        }
+    }
+    try t.expect(count > 60);
+    try t.expectEqual(0, missing);
+}

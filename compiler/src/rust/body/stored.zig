@@ -101,7 +101,7 @@ pub const Checked = union(enum) {
             // A stored answer is read by many and changed only here.
             const k: *Kept = @constCast(kept);
             const before = k.owed.fetchAnd(~Readers.bit(reader), .acq_rel);
-            if (before == Readers.bit(reader)) k.free(passing.a);
+            if (before == Readers.bit(reader)) k.free(passing.until.readers.a);
         }
 
         fn free(k: *Kept, a: A) void {
@@ -248,7 +248,7 @@ pub fn dismiss(db: *CrateDatabase) void {
 /// Computes the answer of the topic `checked`.
 pub fn compute(q: *Worker, d: Def) query.Error!query.Stored {
     // Who keeps what a check read has to run it.
-    if (q.reads == null) if (q.db.recordOf(d)) |record| if (try record.miss(?Checked.Kept, Checked.Kept.read(record, q.a, d.index))) |found| {
+    if (q.reads == null) if (q.db.recordOf(d, .checked)) |record| if (try record.miss(?Checked.Kept, Checked.Kept.read(record, q.a, d.index))) |found| {
         for (found.expects) |x| try q.expectOf(d, x.def, x.ty);
         const out = try q.a.create(Checked);
         out.* = .{ .body = found };
@@ -275,7 +275,7 @@ pub fn compute(q: *Worker, d: Def) query.Error!query.Stored {
         if (b.t.faults.len == 0) {
             // The room's interner is emptied, so a term of it must not get out.
             if (!lent(b.t)) {
-                var kept = try pack(q.a, if (q.db.passing) |p| p.a else q.a, room.arena.allocator(), ts, b);
+                var kept = try pack(q.a, if (q.db.passing) |p| p.of(d) else q.a, room.arena.allocator(), ts, b);
                 var expects: std.ArrayList(Checked.Kept.Expect) = .empty;
                 try expected(q, room.arena.allocator(), d, &expects);
                 if (q.db.passing) |passing| switch (passing.until) {
@@ -339,7 +339,7 @@ fn run(a: A, ts: ty.Types, q: *Worker, d: Def, solved: *Solved) anyerror!Checked
     q.whole(d);
     const h = try a.create(hir.Body);
     h.* = try lower(a, home, d, home.symbols);
-    return .{ .h = h.*, .t = try checkCached(a, ts, q, h, home.options.edition, solved) };
+    return .{ .h = h.*, .t = try checkCached(a, ts, q, h, solved) };
 }
 
 fn text(q: *Worker, ts: ty.Types, t: ty.Term) A.Error!Str {

@@ -9,9 +9,10 @@ pub const usage =
     \\dev ci [--wait] [BRANCH | RUN | JOB] [REGEX]    CI state, and what each failed test printed
     \\  Every job's state, each failed test once with the jobs it failed in, then what each printed before its error. A
     \\  failed job without failed tests: its build errors, or its last 25 lines. BRANCH (default: the current one) means
-    \\  the newest run of each workflow at its newest commit. REGEX: the matching log lines of every finished job.
+    \\  the newest run of each workflow at its newest commit. REGEX: the matching log lines of every finished job;
+    \\  '^SKIP' lists the tests that each job skipped.
     \\  --wait first waits until every job has ended, 50 minutes at most.
-    \\  Exit: 0 passed, 1 failed or cancelled, 2 no run, 3 still running, whatever has failed so far.
+    \\  Exit: 0 passed, 1 failed or cancelled, 2 no run, 3 still running or no jobs yet, whatever has failed so far.
     \\
 ;
 
@@ -21,14 +22,17 @@ const Job = struct {
     conclusion: ?S,
     name: S,
 
+    /// Its log says why it failed.
     fn failed(job: Job) bool {
         const end = job.conclusion orelse return false;
         return r.eql(end, "failure") or r.eql(end, "timed_out");
     }
-    /// A cancelled job has printed no failure, but it did not pass either.
+
+    /// A cancelled one, and any that GitHub adds, is no pass.
     fn passed(job: Job) bool {
         const end = job.conclusion orelse return false;
-        return !job.failed() and !r.eql(end, "cancelled");
+        for ([_]S{ "success", "skipped", "neutral" }) |good| if (r.eql(end, good)) return true;
+        return false;
     }
 };
 
@@ -99,8 +103,14 @@ fn ofRun(d: *Dev, repo: S, id: u64, comptime codes: []const u8) !?[]const Job {
     while (true) : (page += 1) {
         const got = try get(d, Page, repo, try d.fmt("actions/runs/{d}/jobs?per_page=100&page={d}", .{ id, page }), codes) orelse return null;
         try all.appendSlice(d.a, got.jobs);
-        if (got.jobs.len == 0 or all.items.len >= got.total_count) return all.items;
+        if (got.jobs.len == 0 or all.items.len >= got.total_count) break;
     }
+    if (all.items.len != 0) return all.items;
+    // One that has just begun lists none, which once read as passed. It counts as one job with the state of the run.
+    const Run = struct { status: S, conclusion: ?S };
+    const of = (try get(d, Run, repo, try d.fmt("actions/runs/{d}", .{id}), &.{0})).?;
+    try all.append(d.a, .{ .id = id, .status = of.status, .conclusion = of.conclusion, .name = "the run, without jobs" });
+    return all.items;
 }
 
 /// Null when there is no run.
@@ -161,7 +171,9 @@ fn clean(a: std.mem.Allocator, raw: S) !S {
     var group = false;
     while (lines.next()) |stamped| {
         const start = out.items.len;
-        const line = stamped[@min(stamped.len, 29)..];
+        // The first begins with a byte order mark.
+        const whole = std.mem.cutPrefix(u8, stamped, "\xef\xbb\xbf") orelse stamped;
+        const line = whole[@min(whole.len, 29)..];
         var i: usize = 0;
         while (i < line.len) : (i += 1) {
             if (line[i] == '\r') continue;
@@ -267,6 +279,18 @@ fn errors(a: std.mem.Allocator, lines: []const S) !S {
     }
     if (out.items.len == 0) for (lines[lines.len -| 25..]) |line| try out.print(a, "{s}\n", .{line[0..@min(line.len, 400)]});
     return out.items;
+}
+
+test "only an ended run without a bad job passed" {
+    const done: Job = .{ .id = 1, .status = "completed", .conclusion = "success", .name = "a" };
+    var other = done;
+    try std.testing.expectEqual(.ok, state(&.{ done, other }));
+    other.conclusion = "cancelled";
+    try std.testing.expectEqual(.fail, state(&.{ done, other }));
+    other.conclusion = "startup_failure";
+    try std.testing.expectEqual(.fail, state(&.{ done, other }));
+    other = .{ .id = 2, .status = "queued", .conclusion = null, .name = "the run, without jobs" };
+    try std.testing.expectEqual(.running, state(&.{ done, other }));
 }
 
 test "a failed test is told once, with its jobs and what it printed" {

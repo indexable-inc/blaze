@@ -198,6 +198,14 @@ pub const Dispatch = struct {
         return if (q.kind(found.def) == .static) found.def else error.GapInternalSymbolAbi;
     }
 
+    /// Of a crate alone the call stays one of a symbol, because the program that uses it brings the other side.
+    fn open(queue: anytype, key: T) ?T {
+        if (!queue.open) return null;
+        // Another crate of the session can be a program that does have it.
+        queue.outside = true;
+        return key;
+    }
+
     fn internal(self: *Dispatch, queue: anytype, key: T) anyerror!T {
         const q = queue.q;
         const f = queue.ts.get(key).fn_def;
@@ -217,12 +225,12 @@ pub const Dispatch = struct {
         };
         errdefer queue.outside = true;
         const provider = self.providers.get(wanted) orelse self.providers.get(try fallback(queue, wanted)) orelse return switch (wanted.kind) {
-            .hook => error.GapRuntimeHook,
+            .hook => open(queue, key) orelse error.GapRuntimeHook,
             .internal => if (std.mem.eql(u8, q.text(wanted.name), "__rust_no_alloc_shim_is_unstable_v2")) {
                 // The library calls it to show that the compiler supplies the allocator symbols.
                 try self.forwards.put(queue.a, key, null);
                 return key;
-            } else error.GapInternalSymbol,
+            } else open(queue, key) orelse error.GapInternalSymbol,
             .exported => key,
         };
         const d = provider.def;
@@ -251,7 +259,8 @@ pub const Dispatch = struct {
         const d = queue.ts.get(callee.constant.ty).fn_def.def;
         // Bounds and promotion items use a crate number past the session's.
         if (d.isMade()) return null;
-        return self.ruled(queue, d);
+        const found = try self.ruled(queue, d) orelse return null;
+        return if ((found == .heap or found == .float) and queue.program == null) null else found;
     }
 
     fn ruled(self: *Dispatch, queue: anytype, d: Def) !?intrinsics.Rule {

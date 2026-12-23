@@ -16,8 +16,10 @@ pub const atomic = @import("atomic.zig");
 const vectors = @import("vectors.zig");
 pub const transfer = @import("transfer.zig");
 const measure = @import("measure.zig");
+pub const heap = @import("heap.zig");
+pub const float_calls = @import("float_calls.zig");
 pub const Op = enum { va_arg, widen_add_pairs, byte_sign_mask, rotate_left, rotate_right, caller_location, pointer_distance, raw_equal, volatile_load, volatile_store, unaligned_volatile_load, unaligned_volatile_store, value_size, value_alignment, vtable_size, vtable_alignment, catch_panic };
-pub const Binding = union(enum) { simple: Op, atomic: atomic.Spec, vector: vectors.Op, transfer: transfer.Spec, barrier: ssa.Barrier.Kind };
+pub const Binding = union(enum) { simple: Op, atomic: atomic.Spec, vector: vectors.Op, transfer: transfer.Spec, barrier: ssa.Barrier.Kind, heap: heap.Op, float: float_calls.Op };
 pub const Table = struct {
     entries: IdMap(Ty, Binding) = .empty,
     pub const empty: Table = .{};
@@ -35,6 +37,11 @@ pub const Table = struct {
     }
     pub fn get(self: *const Table, t: Ty) ?Binding {
         return self.entries.get(t);
+    }
+    /// What generated code does itself. For the rest of them it calls the library's body.
+    pub fn native(self: *const Table, t: Ty) ?Binding {
+        const found = self.entries.get(t) orelse return null;
+        return if (found == .heap or found == .float) null else found;
     }
     pub fn deinit(self: *Table, a: std.mem.Allocator) void {
         self.entries.deinit(a);
@@ -113,6 +120,7 @@ pub fn emit(c: *C, binding: Binding, dest: Slot, args: []const g.Operand) !void 
     if (binding == .vector) return vectors.emit(c, binding.vector, dest, args);
     if (binding == .transfer) return transfer.emit(c, binding.transfer, args);
     if (binding == .barrier) return barrier(c, binding.barrier, args);
+    if (binding == .heap or binding == .float) return error.InvalidIntrinsic;
     const op = binding.simple;
     switch (op) {
         .caller_location => {
@@ -202,6 +210,8 @@ pub fn evaluate(f: *eval.Frame, binding: Binding, dest: eval.Slot, args: []const
     if (binding == .vector) return error.InvalidVectorEvaluation;
     if (binding == .transfer) return transfer.evaluate(f, binding.transfer, args);
     if (binding == .barrier) return error.GapVendorIntrinsic;
+    if (binding == .heap) return heap.evaluate(f, binding.heap, dest, args);
+    if (binding == .float) return float_calls.evaluate(f, binding.float, dest, args);
     const op = binding.simple;
     switch (op) {
         .caller_location => {
@@ -251,6 +261,7 @@ pub fn evaluate(f: *eval.Frame, binding: Binding, dest: eval.Slot, args: []const
             try f.consume(args[0], x);
             const info = try f.shape(elem);
             const alignment = if (op == .volatile_load or op == .volatile_store) info.alignment else 1;
+            try info.readable();
             try f.charge(info.size);
             if (loads(op)) return f.mem.copy(dest.address, at, info.size, dest.by(alignment), false);
             const value: eval.Slot = .{ .address = try f.mem.alloc(f.a, info.size, info.alignment), .t = elem };

@@ -35,7 +35,7 @@ pub const Root = struct {
     base: reuse.Base,
     written: splice.Written,
 };
-pub const Image = heap_image.Image(Root, sources.library_errors || library_names.usual_errors, 3);
+pub const Image = heap_image.Image(Root, sources.library_errors || library_names.usual_errors, 4);
 /// So many bodies that differ from the image cost more than a new one.
 const most = 32;
 
@@ -66,7 +66,7 @@ pub const Program = struct {
         h.update(&sources.library);
         h.update(&p.key);
         h.update(dense.one(&lower.identity()));
-        const above: u64 = if (l.dependencies) |d| (d.image orelse return null).identity() else 0;
+        const above: [2]u64 = if (l.dependencies) |d| .{ (d.names orelse return null).identity(), (d.image orelse return null).identity() } else @splat(0);
         h.update(dense.one(&above));
         h.update(dense.one(&@as(u64, lanes)));
         h.final(&place.key);
@@ -203,14 +203,10 @@ pub const Program = struct {
         try fresh.places.ensureUnusedCapacity(a, 1024);
         const list = try a.alloc(File, p.witness.files.count());
         for (list, p.witness.files.keys(), p.witness.files.values()) |*to, file, is| to.* = .{ .path = file, .is = is };
-        const dir = try place.open();
-        defer dir.close(place.io);
-        var buf: Place.Name = .{};
         const root: Root = .{ .symbols = .{ .it = front.symbols }, .global = front.global.?, .db = fresh, .files = list, .base = base, .written = try .of(a, own) };
         var strange: ?anyerror = null;
-        const below = [_][]const u8{ l.names.?.memory, if (l.dependencies) |d| d.image.?.memory else &.{} };
-        _ = try Image.save(library_image.Above{ .bodies = true }, &strange, &below, backing, place.io, dir, place.name(&buf), place.key, &root, 0);
-        try @import("image_room.zig").trim(backing, place.io, dir, place.name(&buf), place.owner);
+        const below = [_][]const u8{ l.names.?.memory, if (l.dependencies) |d| d.names.?.memory else &.{}, if (l.dependencies) |d| d.image.?.memory else &.{} };
+        _ = try place.save(Image, library_image.Above{ .bodies = true }, &strange, &below, backing, &root, 0);
     }
 };
 
@@ -296,7 +292,7 @@ const Rig = struct {
         const place: Place = try .of(mem, t.io, try std.fs.path.join(mem, &.{ rig.root, "home" }), dir, .{}, "");
         var l: Library = try .on(mem, mem, place, Maker{ .dir = dir }, rig.lanes);
         defer l.close();
-        var cache: graph.Cache = .{ .a = mem, .io = t.io, .src_dir = try std.fs.path.join(mem, &.{ rig.root, "src" }), .index_dir = rig.root };
+        var cache: graph.Cache = .{ .until = null, .a = mem, .io = t.io, .src_dir = try std.fs.path.join(mem, &.{ rig.root, "src" }), .index_dir = rig.root };
         const app = try std.fs.path.join(mem, &.{ rig.root, "app" });
         var options: project.Options = .{ .dir = app, .goal = .targets, .backing = t.allocator, .pool = rig.pool, .kept = .{ .library = &l, .published = cache.src_dir } };
         const ready: project.Ready = try .of(mem, &cache, null, options);
@@ -381,6 +377,39 @@ test "rust.reuse a check of edited bodies in the image of a program says the sam
     var steps: [rows.len]Step = undefined;
     for (&steps, rows) |*to, x| to.* = .{ .lib = x.lib, .part = x.part, .main = x.main, .edited = x.edited };
     try compareSteps(&steps);
+}
+
+test "rust.reuse a check says the same when the names of the dependencies cannot be written" {
+    if (@import("builtin").os.tag == .windows) return error.SkipZigTest;
+    const t = std.testing;
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const rig: Rig = try .init(a, tmp.dir, 2);
+    defer rig.pool.deinit();
+    try tmp.dir.writeFile(t.io, .{ .sub_path = "app/src/main.rs", .data = "fn main() {}" });
+    // So that the next check looks for what was edited since.
+    try tmp.dir.writeFile(t.io, .{ .sub_path = "app/src/lib.rs", .data = "pub fn f()->i32 {dep::one()}" });
+    for (0..3) |_| try t.expect(!(try rig.check(a, true)).faults);
+    var home = try tmp.dir.openDir(t.io, "home", .{ .iterate = true });
+    defer home.close(t.io);
+    var file: ?S = null;
+    var walker = try home.walk(a);
+    while (try walker.next(t.io)) |entry| if (std.mem.endsWith(u8, entry.path, ".below")) {
+        file = try a.dupe(u8, entry.path);
+    };
+    // No file can go where a directory is.
+    try home.deleteFile(t.io, file orelse return error.NoNames);
+    try home.createDirPath(t.io, file.?);
+    for ([_]S{ "pub fn f()->i32 {dep::two()}", "pub fn f()->i32 {true}", "pub fn f()->i32 {dep::one()} pub fn g() {}" }) |text| {
+        try tmp.dir.writeFile(t.io, .{ .sub_path = "app/src/lib.rs", .data = text });
+        const whole = try rig.check(a, false);
+        const kept_ = try rig.check(a, true);
+        try t.expectEqualStrings(whole.text, kept_.text);
+        try t.expectEqual(null, kept_.edited);
+    }
 }
 
 test "rust.reuse a check of new functions in the image of a program says the same as one from nothing" {

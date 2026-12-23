@@ -267,6 +267,18 @@ pub const Waits = struct {
         try w.ready.append(a, i);
     }
 
+    /// Whether what `i` is for goes up for more than `limit` goals, or to `i` itself without a variable that could change it.
+    fn endless(w: *const Waits, i: u32, limit: usize) bool {
+        const pred = w.slots.items[i].goal.pred;
+        var left = limit;
+        var up = w.slots.items[i].goal.of;
+        while (up) |at| : (up = w.slots.items[at].goal.of) {
+            if (left == 0 or !pred.isLocal() and w.slots.items[at].goal.pred == pred) return true;
+            left -= 1;
+        }
+        return false;
+    }
+
     /// Whether an equal goal answers for this one from now on.
     fn repeats(w: *Waits, c: anytype, i: u32) !bool {
         const goal = w.slots.items[i].goal;
@@ -501,7 +513,11 @@ fn settle(c: anytype, s: anytype, i: u32) !void {
         },
         .no => {
             const failed = if (result.failed != null and result.failed.? != g.pred) result.failed.? else T.err;
-            if (c.ts.tag(g.pred) != .is_projection) return c.fault(g.at, .unsatisfied_bound, g.pred, failed);
+            if (c.ts.tag(g.pred) != .is_projection) {
+                // An impl asks for another value than the one there is.
+                if (failed != T.err and c.ts.tag(failed) == .is_projection) return c.fault(g.at, .projection_mismatch, failed, .err);
+                return c.fault(g.at, .unsatisfied_bound, g.pred, failed);
+            }
             const p = c.ts.get(g.pred).is_projection;
             const tr = c.q.parent(p.def) orelse return error.MissingProjectionParent;
             // Without the trait there is no value to disagree with.
@@ -511,7 +527,7 @@ fn settle(c: anytype, s: anytype, i: u32) !void {
             const missing = (try s.prove(bound)).status == .no;
             return if (missing) c.fault(g.at, .unsatisfied_bound, bound, failed) else c.fault(g.at, .projection_mismatch, g.pred, failed);
         },
-        .overflow => return error.ObligationOverflow,
+        .overflow => return c.fault(g.at, .endless_goal, g.pred, .err),
         .ambiguous => {
             // The next proof owes all of it again.
             c.table.owed.shrinkRetainingCapacity(mark);
@@ -554,7 +570,7 @@ pub fn normalized(c: anytype, t: T) anyerror!T {
         switch ((try s.normalize(&v)).status) {
             .yes => return fold.erase(c.ts, try c.table.resolve(v)),
             .no, .ambiguous => {},
-            .overflow => return error.MethodPredicateOverflow,
+            .overflow => return c.endless(.endless_goal, t),
         }
     };
     return v;
@@ -579,6 +595,7 @@ fn expand(c: anytype, s: anytype) !void {
         const mark = c.table.owed.items.len;
         defer if (g.owes) place(c, mark, g.at) else c.table.owed.shrinkRetainingCapacity(mark);
         const found = try s.expand(g.pred, &goals) orelse if (try s.split(g.pred, &goals)) solver.Expansion{} else continue;
+        if (w.endless(i, recursion.of(c.q))) return c.fault(g.at, .endless_goal, g.pred, .err);
         slot.ignores = c.table.owed.items.len != mark;
         slot.state = .done;
         w.live -= 1;
@@ -657,6 +674,12 @@ pub const path = assoc.path;
 pub fn signature(c: anytype, def: Def, args: T) !T {
     const s = try c.q.signature(def);
     return fold.substErase(c.ts, s.sig, args);
+}
+
+/// Whether a function item can become a pointer. The compiler writes an intrinsic where it is called, so it is nowhere else.
+pub fn addressed(q: anytype, def: Def) bool {
+    if (comptime !@hasDecl(@TypeOf(q.*), "asked")) return true;
+    return !@import("../../items/data.zig").hasAttribute(q, def, .rustc_intrinsic);
 }
 
 /// The pointer that a function item becomes. It keeps the function's own binder.
@@ -836,7 +859,7 @@ pub fn call(c: anytype, e: Expr, x: @FieldType(hir.Node, "call"), expected: ?T) 
     var callee = if (omitted) try c.hinted(x.callee, expected) else try c.expr(x.callee, null);
     const mark = c.table.owed.items.len;
     defer place(c, mark, e);
-    for (0..recursion.of(c.q)) |_| {
+    for (0..recursion.of(c.q) + 1) |_| {
         callee = try known(c, callee);
         switch (c.ts.get(callee)) {
             .ref => |r| {
@@ -873,7 +896,7 @@ pub fn call(c: anytype, e: Expr, x: @FieldType(hir.Node, "call"), expected: ?T) 
             else => return error.CallableTrait,
         }
     }
-    return error.CallDerefDepth;
+    return c.fault(e, .endless_deref, callee, .err);
 }
 
 pub fn borrowCallee(c: anytype, e: Expr, callee: Expr, t: T, m: ty.Mutability) !void {
@@ -1028,7 +1051,7 @@ const Chain = struct {
     /// With `x: &M`, `x.f()` can be M's `f(&self)`; with `x: Pin<&M>`, its
     /// `f(self: Pin<&Self>)`. Both come before any trait's method.
     fn below(chain: *Chain, c: anytype, s: anytype, e: Expr, name: ids.Symbol, from: usize, target: T, miss: *assoc.Miss) !?assoc.Candidate {
-        for (from + 1..@max(from + 1, recursion.of(c.q))) |i| {
+        for (from + 1..@max(from + 1, recursion.of(c.q) + 1)) |i| {
             if (i == chain.items.items.len and !(chain.grow(c, s) catch |err| switch (err) {
                 // Only a method further down needs to know.
                 error.AmbiguousDerefTarget => return null,
@@ -1045,6 +1068,25 @@ const Chain = struct {
     }
 };
 
+/// Whether the references and pointers from `t` on lead to a type that nothing has said yet. Before the edition of 2018
+/// such a pointer was let through.
+fn unknownBelow(c: anytype, e: Expr, t: T) !bool {
+    var x = c.table.shallow(t);
+    var raw = false;
+    for (0..recursion.of(c.q)) |depth| {
+        x = c.table.shallow(switch (c.ts.get(x)) {
+            .ref => |r| r.ty,
+            .ptr => |p| p: {
+                raw = true;
+                break :p p.ty;
+            },
+            .infer => |v| return depth != 0 and v.kind == .general and !(raw and c.b.editionAt(c.b.expr_origins[@backingInt(e)]) == .rust2015),
+            else => return false,
+        });
+    }
+    return false;
+}
+
 // Keep the solver and its cache off recursive expression frames.
 fn select(c: anytype, e: Expr, x: Method, initial: T) !T {
     const mark = c.table.owed.items.len;
@@ -1055,6 +1097,11 @@ fn select(c: anytype, e: Expr, x: Method, initial: T) !T {
     defer chain.items.deinit(c.a);
     defer chain.debts.deinit(c.a);
     try chain.items.append(c.a, try Chain.settled(c, initial));
+    // `(p as *const _).read()`: the pointee could have a `read` of its own.
+    if (try unknownBelow(c, e, chain.items.items[0])) {
+        try solve(c, false);
+        if (try unknownBelow(c, e, chain.items.items[0])) return c.fault(e, .type_annotations_needed, chain.items.items[0], .err);
+    }
     while (true) {
         if (try pick(c, &s, e, x.name, &chain, &miss)) |found| {
             chain.settle(c, found.depth);
@@ -1070,7 +1117,8 @@ const Step = enum { value, shared, mutable, const_ptr };
 const Pick = struct { depth: usize, step: Step, target: T, candidate: assoc.Candidate };
 
 fn pick(c: anytype, s: anytype, e: Expr, name: ids.Symbol, chain: *Chain, miss: *assoc.Miss) !?Pick {
-    for (0..recursion.of(c.q)) |depth| {
+    // The type itself, and as many below it as the limit allows.
+    for (0..recursion.of(c.q) + 1) |depth| {
         const base = chain.items.items[depth];
         const kind = c.ts.get(base);
         if (kind == .infer and kind.infer.kind == .general) return error.InferredMethodReceiver;
@@ -1093,7 +1141,7 @@ fn pick(c: anytype, s: anytype, e: Expr, name: ids.Symbol, chain: *Chain, miss: 
         }
         if (chain.items.items.len == depth + 1 and !try chain.grow(c, s)) return null;
     }
-    return error.MethodDerefDepth;
+    return c.fault(e, .endless_deref, chain.items.items[0], .err);
 }
 
 /// Record the steps from the receiver to the method that was found.
@@ -1256,6 +1304,9 @@ test "rust.body method dereferences, probes, borrows and discharges bounds" {
             c.n += 1;
         }
         pub fn fault(_: *@This(), _: Expr, _: typed.Code, _: T, _: T) error{Reported} {
+            return error.Reported;
+        }
+        pub fn endless(_: *@This(), _: typed.Code, _: T) error{Reported} {
             return error.Reported;
         }
     };

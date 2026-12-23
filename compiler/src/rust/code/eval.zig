@@ -45,7 +45,17 @@ pub const Slot = struct {
 };
 pub const Value = struct { bits: u128, t: ty.Ty };
 
-const Shape = struct { size: u64, alignment: u32, offsets: [2]i64 = .{ 0, 0 } };
+const Shape = struct {
+    size: u64,
+    alignment: u32,
+    offsets: [2]i64 = .{ 0, 0 },
+    /// The type has no value, so nothing reads one. Its place, and a reference to it, are fine.
+    uninhabited: bool = false,
+
+    pub fn readable(s: Shape) !void {
+        if (s.uninhabited) return error.UninhabitedValue;
+    }
+};
 
 /// Calls and jumps back that one evaluation may make. A block costs nothing by itself, since a run
 /// without either ends. rustc counts blocks that call or jump back (`rustc_mir_transform/src/ctfe_limit.rs`), and its lint
@@ -60,10 +70,13 @@ pub const limit: u64 = 2_000_000;
 pub const Known = struct {
     a: A,
     shapes: IdMap(ty.Ty, Shape) = .empty,
+    /// What `Source.frozen` said.
+    frozen: IdMap(ty.Ty, bool) = .empty,
     bodies: std.AutoHashMapUnmanaged(*const graph.Body, *Locals) = .empty,
 
     pub fn deinit(self: *Known) void {
         self.shapes.deinit(self.a);
+        self.frozen.deinit(self.a);
         var it = self.bodies.valueIterator();
         while (it.next()) |about| about.*.destroy(self.a);
         self.bodies.deinit(self.a);
@@ -176,6 +189,8 @@ pub const Source = struct {
     tracked: *const fn (*anyopaque, ids.Def) anyerror!bool,
     /// The library's record of a place.
     located: *const fn (*anyopaque, constants.Site) anyerror!constants.ImageId,
+    /// Whether a type has no interior mutability.
+    frozen: *const fn (*anyopaque, ty.Ty) anyerror!bool,
     context: *anyopaque,
     load: *const fn (*anyopaque, ty.Ty) anyerror!*const graph.Body,
     /// The first body is about to call the second for the first time.
@@ -236,8 +251,8 @@ pub const Frame = struct {
     }
     fn elementsOf(self: *Frame, t: ty.Ty, len: u64) anyerror!Array {
         const elem = try self.shape(t);
-        const info = try layout.array(.{ .size = elem.size, .alignment = elem.alignment }, len);
-        return .{ .elem = t, .len = len, .stride = elem.size, .shape = .{ .size = info.size, .alignment = info.alignment } };
+        const info = try layout.array(.{ .size = elem.size, .alignment = elem.alignment, .uninhabited = elem.uninhabited }, len);
+        return .{ .elem = t, .len = len, .stride = elem.size, .shape = .{ .size = info.size, .alignment = info.alignment, .uninhabited = info.uninhabited } };
     }
 
     /// Work on many bytes at once counts as steps of 1024 bytes each, so that a table of 16 MB, which `new` makes and
@@ -278,6 +293,15 @@ pub const Frame = struct {
         return rec;
     }
 
+    /// Without a source no type is known, and every pointer may write.
+    fn frozen(self: *Frame, t: ty.Ty) !bool {
+        const source = self.source orelse return false;
+        if (self.ts.tag(t) == .prim) return true;
+        if (self.known.frozen.get(t)) |known| return known;
+        const answer = try source.frozen(source.context, t);
+        try self.known.frozen.put(self.known.a, t, answer);
+        return answer;
+    }
     pub fn shape(self: *Frame, whole: ty.Ty) !Shape {
         if (Int.primitive(whole)) |int| return .{ .size = int.bytes, .alignment = int.bytes };
         if (self.known.shapes.get(whole)) |known| return known;
@@ -289,22 +313,22 @@ pub const Frame = struct {
         const t = self.ts.bare(whole);
         if (records.nominal(self.ts, t)) {
             const rec = try records.lookup(self.table, t);
-            if (rec.emptyRecord()) return .{ .size = 0, .alignment = rec.info.alignment };
-            if (rec.enumeration) |e| return .{ .size = e.info.size, .alignment = e.info.alignment };
+            if (rec.emptyRecord()) return .{ .size = 0, .alignment = rec.info.alignment, .uninhabited = rec.info.uninhabited };
+            if (rec.enumeration) |e| return .{ .size = e.info.size, .alignment = e.info.alignment, .uninhabited = e.info.uninhabited };
             if (rec.info.metadata != .none) return error.GapMetadata;
-            return .{ .size = rec.info.size, .alignment = rec.info.alignment };
+            return .{ .size = rec.info.size, .alignment = rec.info.alignment, .uninhabited = rec.info.uninhabited };
         }
         if (self.ts.tag(t) == .fn_ptr) return .{ .size = 8, .alignment = 8 };
         if (slices.fat(self.ts, self.table, t)) return .{ .size = 16, .alignment = 8 };
         if (self.ts.tag(t) == .array) return (try self.array(t)).shape;
-        if (t == ty.Ty.unit or t == ty.Ty.never or self.ts.tag(t) == .fn_def) return .{ .size = 0, .alignment = 1 };
+        if (t == ty.Ty.unit or t == ty.Ty.never or self.ts.tag(t) == .fn_def) return .{ .size = 0, .alignment = 1, .uninhabited = t == ty.Ty.never };
         if (self.ts.tag(t) == .ptr or self.ts.tag(t) == .ref) {
             _ = try self.pointee(t);
             return .{ .size = 8, .alignment = 8 };
         }
         if (self.ts.tag(t) == .tuple) {
             const fields = self.ts.items(self.ts.get(t).tuple.elems);
-            if (try self.tuple(t)) |rec| return .{ .size = rec.info.size, .alignment = rec.info.alignment, .offsets = if (fields.len == 2) .{ @intCast(rec.info.offsets[0]), @intCast(rec.info.offsets[1]) } else .{ 0, 0 } };
+            if (try self.tuple(t)) |rec| return .{ .size = rec.info.size, .alignment = rec.info.alignment, .uninhabited = rec.info.uninhabited, .offsets = if (fields.len == 2) .{ @intCast(rec.info.offsets[0]), @intCast(rec.info.offsets[1]) } else .{ 0, 0 } };
             if (fields.len != 2) return error.GapTupleLayout;
             var info: [2]layout.Layout = undefined;
             for (fields, 0..) |f, i| {
@@ -313,7 +337,7 @@ pub const Frame = struct {
             }
             var scratch: [64]u8 align(8) = undefined;
             var stack = std.heap.FixedBufferAllocator.init(&scratch);
-            const pair = try layout.record(stack.allocator(), &info, .{});
+            const pair = try layout.unsizable(stack.allocator(), &info, .{});
             return .{ .size = pair.size, .alignment = pair.alignment, .offsets = .{ @intCast(pair.offsets[0]), @intCast(pair.offsets[1]) } };
         }
         _ = try Int.storage(self.ts, t);
@@ -519,6 +543,11 @@ pub const Frame = struct {
     fn store(self: *Frame, dst: Slot, found: anyerror!u128) !void {
         return self.write(dst, found catch |err| return if (err == error.Uninitialized) self.mem.uninit(dst.address, (try self.shape(dst.t)).size) else err);
     }
+    /// Whether a copy of `p` may be one that only our bodies have: of a local, or of a half of a checked result.
+    /// Those may have no value. Every other read of a number is the program's. See `numbers.Register`.
+    pub fn ours(self: *const Frame, p: graph.Place) bool {
+        return p.path.len == 0 or (p.path.len == 1 and self.ts.tag(self.body.locals[@backingInt(p.local)].ty) == .tuple);
+    }
     pub fn consume(self: *Frame, op: graph.Operand, s: Slot) !void {
         if (op == .move) try self.mem.uninit(s.address, (try self.shape(s.t)).size);
     }
@@ -533,7 +562,9 @@ pub const Frame = struct {
                     const src = try self.place(p);
                     if (!try interchangeable(self.ts, dst.t, src.t)) return error.InvalidAssignment;
                     const s = try self.shape(dst.t);
+                    try s.readable();
                     try self.charge(s.size);
+                    if (!self.ours(p) and self.ts.tag(dst.t) == .prim) try self.mem.numeric(src.address, s.size, src.by(s.alignment));
                     try self.mem.copy(dst.address, src.address, s.size, dst.by(src.by(s.alignment)), false);
                     if (op == .move and !std.meta.eql(src.address, dst.address)) try self.mem.uninit(src.address, s.size);
                 },
@@ -641,9 +672,10 @@ pub const Frame = struct {
                 };
                 try self.write(dst, bits);
             },
-            inline .ref, .raw_ref => |r| {
-                const src = try self.place(r.place);
+            inline .ref, .raw_ref => |r, tag| {
+                var src = try self.place(r.place);
                 if (try self.pointee(dst.t) != src.t) return error.InvalidReference;
+                if (tag == .ref and r.kind == .shared and self.mem.writable(src.address)) src.address.shared = try self.frozen(src.t);
                 try self.mem.writePointer(dst.address, dst.by(8), src.address);
                 // A thin field inside a wide place takes no metadata with it.
                 switch (try slices.meta(self.ts, self.table, dst.t)) {
@@ -718,6 +750,7 @@ pub const Frame = struct {
         const from = try self.shape(src.t);
         const to = try self.shape(dst.t);
         if (from.size != to.size) return error.InvalidTransmuteSize;
+        try to.readable();
         try self.mem.copy(dst.address, src.address, to.size, 1, false);
         try self.consume(op, src);
         return true;

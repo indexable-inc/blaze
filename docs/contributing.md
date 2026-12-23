@@ -285,12 +285,9 @@ yet); `blaze test` takes the `-p` list.
 
 ### Scripts that run commands
 
-A harness, a lane script or an agent's loop checks the exit status of every command it runs and
-stops at the first that fails, saying which; a command whose failure is expected says so where
-it is run (`|| true` with a comment, a `check=False` whose result is read on the next line). In
-a shell script that is `set -euo pipefail` on its first line; in Python,
-`subprocess.run(..., check=True)` or the harness's own `engine.run(..., check=True)` and
-`Ran.checked`.
+A tool is a command of `dev`, in Zig (`tools/dev/`): every process starts through its `run.zig`, where an exit code
+other than 0 is an error that the caller must handle. `zig build check` refuses a new Python or shell file (`dev rules`).
+A command that you type into a loop checks every exit code too, and says which step failed.
 
 ### Tests
 
@@ -369,9 +366,7 @@ request and squash-merges it. It stops at the first failure.
 
 ## The build that ships
 
-The release workflow (`.github/workflows/release.yaml`) uses the same stage-0 resolver
-as CI (`.github/actions/blaze/resolve.sh`). It installs the selected release and builds
-`blaze` (`blaze-cli`) with it.
+A release holds the native compiler and a pinned build of the older one: [release.md](release.md).
 
 Neither PGO training nor pinned PGO profiles work yet: blaze refuses `-C profile-generate`, since its linker writes no profile sections (`crates/blaze-code`), and the profiles pinned earlier were cargo's.
 

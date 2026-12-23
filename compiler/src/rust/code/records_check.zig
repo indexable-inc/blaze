@@ -1,4 +1,4 @@
-//! Records that C passes and returns, against a C compiler; see c_oracle.py.
+//! Records that C passes and returns, against a C compiler; see `dev c-oracle`.
 const std = @import("std");
 const ty = @import("../types/ty.zig");
 const g = @import("../flow/graph.zig");

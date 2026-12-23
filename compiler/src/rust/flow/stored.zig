@@ -240,7 +240,7 @@ pub const Stored = struct {
 
     /// The job of the one instance is done, whoever made that instance and however often.
     pub fn leave(s: *const Stored, passing: anytype) void {
-        if (s.passed and passing.?.last()) s.free(passing.?.a);
+        if (s.passed and passing.?.last()) s.free(passing.?.until.readers.a);
     }
 
     fn free(s: *const Stored, a: A) void {
@@ -279,7 +279,7 @@ pub fn keeps(q: *Worker, d: Def) query.Error!query.Keeps {
 
 /// Computes the answer of the topics `graph` and `graphInConst`.
 pub fn compute(q: *Worker, d: Def, in_const: bool) query.Error!query.Stored {
-    if (q.reads == null) if (q.db.recordOf(d)) |record| if (try record.miss(?Family, Family.read(record, q.a, d.index, in_const))) |found| {
+    if (q.reads == null) if (q.db.recordOf(d, .graph)) |record| if (try record.miss(?Family, Family.read(record, q.a, d.index, in_const))) |found| {
         const out = try q.a.create(Graph);
         out.* = .{ .family = found };
         return .{ .kind = .graph, .body = out, .final = true, .mapped = true };
@@ -331,8 +331,8 @@ fn run(a: A, ts: ty.Types, q: *Worker, d: Def, solved: *flow.Cache, in_const: bo
         .fault => |f| .{ .fault = f },
         .body => |b| family: {
             var out = try keep(q.a, if (q.db.passing) |p| switch (p.until) {
-                .file => .{ .settles = p.a },
-                .readers => if (!in_const and try once(q, d)) .{ .once = p.a } else .stays,
+                .file => .{ .settles = p.of(d) },
+                .readers => if (!in_const and try once(q, d)) .{ .once = p.of(d) } else .stays,
             } else .stays, a, .{ .global = ts.global }, q, b, children.items);
             out.sure = (q.kind(d) == .const_ or q.kind(d) == .static) and @import("sure.zig").sure(q, &b);
             break :family .{ .family = out };

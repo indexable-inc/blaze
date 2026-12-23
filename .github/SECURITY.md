@@ -8,42 +8,21 @@ security audit.
 
 ## Verify before executing
 
-Use a trusted checkout at the reviewed commit, Bash, GNU coreutils and an
-authenticated [GitHub CLI](https://cli.github.com/manual/gh_attestation_verify).
-Set `RELEASE_RUN` to a successful Actions run ID for that
-commit. For different revisions, repeat the block at each checkout.
-Use fresh download directories. The Actions artifacts include the full closure
-even for canaries distributed through R2.
+You need an authenticated [GitHub CLI](https://cli.github.com/manual/gh_attestation_verify). This holds for
+releases after `0.20261208.0`.
 
 ```bash
-set -euo pipefail
-repo=indexable-inc/blaze
-sha=$(git rev-parse HEAD)
-tree=$(git rev-parse HEAD^{tree})
-check_closure() (
-  cd "$1"
-  test "$(awk '$1=="commit"{print $2}' source-closure.tsv)" = "$sha"
-  test "$(awk '$1=="git-tree"{print $2}' source-closure.tsv)" = "$tree"
-  test "$(awk '$1=="toolchain-pin"{print $2}' source-closure.tsv)" = "$(cat ../crates/blaze-toolchain/PINNED)"
-  LC_ALL=C sort -c -k2,2 SHA256SUMS
-  awk '$1=="output"{print $3 "  " $2}' source-closure.tsv | sha256sum --strict -c -
-  sha256sum --strict -c SHA256SUMS
-)
-
-gh run download "$RELEASE_RUN" -R "$repo" -n release -D release
-for file in release/*; do
-  gh attestation verify "$file" -R "$repo" --source-digest "$sha" \
-    --signer-workflow "$repo/.github/workflows/release.yaml" --deny-self-hosted-runners
+version=0.20261222.0
+gh release download "v$version" -R indexable-inc/blaze -D release
+cd release
+sha256sum --strict -c SHA256SUMS
+for file in *; do
+  gh attestation verify "$file" -R indexable-inc/blaze \
+    --signer-workflow indexable-inc/blaze/.github/workflows/release.yaml --deny-self-hosted-runners
 done
-# The installer also needs the uncompressed hashes in SHA256SUMS.
-for file in release/blaze-*.gz; do gzip -dc "$file" > "${file%.gz}"; done
-check_closure release
 ```
 
-The release requires four native targets and `wasm32-unknown-unknown`. Match the
-compiler, launcher and fact shim to the same release and native triple. Use the
-matching BZEX01 sysroot with its embedded BZWC01 segments. The loader must
-accept its target and toolchain pin. A signature alone cannot prove ABI compatibility.
+The installer checks the archive against `SHA256SUMS`, but not the signature.
 
 ## Native Zig compiler (`compiler/`)
 
@@ -59,14 +38,9 @@ zig build test
 
 ## Trust boundaries
 
-- PR jobs can restore caches. Only pushes to `main` save them. Release skips
-  Actions caches.
-- Fresh hosted jobs separate building, signing and publishing. Only `attest`
-  receives OIDC and attestation write access. It hashes same-run outputs without
-  executing them. Each publisher checks the SHA256SUMS digest supplied by
-  the attestation job and regenerates the complete inventory before upload.
-  B3SUMS is supplemental publication metadata generated after signing.
-  Publisher credentials stay out of signing jobs.
+- Fresh hosted jobs separate building, signing and publishing, and restore no caches. Only `attest` can
+  sign. It takes the archives of the same run and does not execute them. `publish` has the credentials,
+  checks `SHA256SUMS` again and runs nothing from the archives.
 - Protect `main`, version tags, CI code ownership and release credentials.
   Review workflow edits against a trusted base.
   Provenance binds bytes to a workflow and revision. It cannot exclude a
@@ -74,8 +48,6 @@ zig build test
   [SLSA Build L3](https://docs.github.com/en/actions/concepts/security/artifact-attestations)
   requires independently controlled build and provenance infrastructure.
   These in-repository workflows alone establish no L3 or Scorecard rating.
-- Run `bash .github/scripts/test-assets.sh` for synthetic release and bootstrap checks,
-  including rejection of tampered downloads.
 
 ## What to know before using it
 

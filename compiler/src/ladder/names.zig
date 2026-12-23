@@ -124,6 +124,9 @@ pub const Result = struct {
     peak: u64 = 0,
     /// Where a scoring worker says which rung it is on.
     slot: ?*parts.Slot = null,
+    /// Checked bodies and graphs of the crates above the library: made, and read from `--bodies`.
+    made: u32 = 0,
+    read: u32 = 0,
     sites: std.AutoHashMapUnmanaged(usize, S) = .empty,
 
     /// Whether it cannot be built with these features.
@@ -285,6 +288,7 @@ const Lane = struct {
     stage: Stage,
     part: ?*parts.Part = null,
     store: ?*stored.Store = null,
+    kept: ?*stored.Kept = null,
 
     /// After a crate that got no memory, which can have stopped halfway in any of these.
     fn empty(l: *Lane) void {
@@ -296,7 +300,7 @@ const Lane = struct {
     fn forget(l: *Lane) void {
         const cache = &l.cache.?;
         l.registry.reset(0);
-        cache.* = .{ .a = l.registry.allocator(), .io = cache.io, .src_dir = cache.src_dir, .index_dir = cache.index_dir };
+        cache.* = .{ .until = cache.until, .a = l.registry.allocator(), .io = cache.io, .src_dir = cache.src_dir, .index_dir = cache.index_dir, .together = cache.together };
     }
 
     fn planned(l: *Lane, pkg: Package, r: *Result) !void {
@@ -467,8 +471,18 @@ const Lane = struct {
         // What no reader came for goes with it.
         var passing: @import("../fast/passing.zig") = .init(l.scratch.child_allocator);
         defer passing.deinit();
-        db.passing = .{ .a = passing.allocator(), .until = .{ .readers = .{ .judged = judged, .programs = programs } } };
-        try items.score(&p.front, &db, keep, l.scratch.child_allocator, targets, l.stage, l.target, l.team, l.keys);
+        db.passing = .{ .until = .{ .readers = .{ .a = passing.allocator(), .judged = judged, .programs = programs } } };
+        const backing = l.scratch.child_allocator;
+        var bodies: ?@import("../project/bodies.zig").Bodies = if (l.kept == null or depthOf(l.stage) == null) null else try l.kept.?.open(a, backing, &p, &db, l.library.?.front.crates.items.len, l.team);
+        defer if (bodies) |*b| b.close();
+        try items.score(&p.front, &db, keep, backing, targets, l.stage, l.target, l.team, l.keys);
+        if (bodies) |*b| try l.kept.?.keep(backing, b, l.team);
+        r.made = db.memo.bodies.load(.monotonic);
+        r.read = db.memo.read.load(.monotonic);
+        if (r.slot) |slot| {
+            slot.made += r.made;
+            slot.read += r.read;
+        }
     }
 };
 
@@ -611,7 +625,7 @@ const Lack = struct {
 fn missesName(f: defs.Fault) bool {
     return switch (f.code) {
         .unresolved_import, .unresolved_path, .unresolved_unstable, .unresolved_macro => true,
-        .syntax, .outer_parameter, .outer_label, .outer_local, .constant_local, .shadowed, .no_module, .unrelated_module, .dependent_parameter, .lifetime_name, .no_rule_matched, .ambiguous, .private, .duplicate, .missing_file, .recursion_limit, .invalid_attribute, .compile_error, .feature_gate, .missing_library, .gap => false,
+        .syntax, .outer_parameter, .outer_label, .outer_local, .constant_local, .shadowed, .no_module, .unrelated_module, .dependent_parameter, .module_arguments, .needless_visibility, .parameter_pattern, .dotted_range, .lifetime_name, .no_rule_matched, .ambiguous, .private, .duplicate, .missing_file, .recursion_limit, .invalid_attribute, .malformed_attribute, .attribute_arguments, .attribute_count, .attribute_twice, .attribute_alignment, .attribute_reason, .attribute_since, .attribute_feature, .compile_error, .feature_gate, .missing_library, .gap => false,
     };
 }
 
@@ -679,6 +693,7 @@ const Batch = struct {
 };
 
 const parts = @import("parts.zig");
+const together_mod = @import("together.zig");
 const stored = @import("stored.zig");
 const Budget = @import("../fast/budget.zig").Budget;
 const Faces = @import("../project/faces.zig").Faces;
@@ -700,7 +715,7 @@ pub fn runStage(_: A, io: Io, roots: []const S, opts: Options, stage: Stage, w: 
 }
 
 /// Scores what a parent asked for in `dir`.
-pub fn work(a: A, io: Io, corpus: S, dir: S, jobs: u32, stage: Stage, target: S) !u8 {
+pub fn work(a: A, io: Io, corpus: S, dir: S, jobs: u32, stage: Stage, opts: Options) !u8 {
     var part = try parts.Part.open(a, io, dir, stage);
     const watch = try std.Thread.spawn(.{}, parts.Part.watch, .{&part});
     defer {
@@ -709,7 +724,7 @@ pub fn work(a: A, io: Io, corpus: S, dir: S, jobs: u32, stage: Stage, target: S)
     }
     var buffer: [512]u8 = undefined;
     var discard = Io.Writer.Discarding.init(&buffer);
-    _ = try execute(io, &.{corpus}, .{ .top = 0, .jobs = jobs, .unlocked = true, .target = target }, stage, &discard.writer, &part);
+    _ = try execute(io, &.{corpus}, .{ .top = 0, .jobs = jobs, .unlocked = true, .target = opts.target, .bodies = opts.bodies, .together = opts.together }, stage, &discard.writer, &part);
     if (part.failed) |err| return err;
     return 0;
 }
@@ -959,8 +974,11 @@ fn execute(io: Io, roots: []const S, opts: Options, stage: Stage, w: *Io.Writer,
     var files_of: ?stored.Store = if (opts.stored) |at| try .init(a, io, at, base_library.?.front.crates.items, &budget, w) else null;
     var faces: Faces = .{ .io = io, .dir = if (base_library == null) null else try session_mod.pinned(a), .home = home };
     defer faces.deinit();
+    var kept: ?stored.Kept = if (opts.bodies) |at| try .init(a, backing, io, at, base_library.?.front.crates.items, 24 << 30) else null;
+    const together: ?together_mod.Together = if (opts.together) |file| try together_mod.load(a, io, file) else null;
     for (lanes, 0..) |*lane, i| {
         lane.faces = &faces;
+        lane.kept = if (kept) |*x| x else null;
         lane.store = if (files_of) |*x| x else null;
         lane.unlocked = opts.unlocked or opts.stored != null;
         // One package runs on the calling thread, so it may use the pool itself.
@@ -969,7 +987,7 @@ fn execute(io: Io, roots: []const S, opts: Options, stage: Stage, w: *Io.Writer,
         lane.keys = known;
         if (shared) |*s| lane.held = .{ .shared = s, .wait = if (part) |p| &p.slots[i].wait else null };
         if (home) |at| lane.scripts = try Replay.open(lane.outputs.allocator(), io, at, null);
-        lane.cache = .{ .a = lane.registry.allocator(), .io = io, .src_dir = src, .index_dir = try path.join(a, &.{ dir, "index" }) };
+        lane.cache = .{ .until = graph.corpus_date, .a = lane.registry.allocator(), .io = io, .src_dir = src, .index_dir = try path.join(a, &.{ dir, "index" }), .together = if (together) |*all| &all.features else null };
     }
     if (home != null and lanes[0].scripts == null) try w.writeAll("no build script outputs with the keys of this source, so their crates are blocked; run: zig build host-scripts && zig-out/bin/blaze-ladder-dev --scripts ~/.blaze/corpus\n");
     defer for (lanes) |*lane| {
@@ -987,6 +1005,15 @@ fn execute(io: Io, roots: []const S, opts: Options, stage: Stage, w: *Io.Writer,
     const elapsed = now() - start;
 
     if (part != null) return 0;
+    if (kept != null) {
+        var made: usize = 0;
+        var read: usize = 0;
+        for (results) |*r| {
+            made += r.made;
+            read += r.read;
+        }
+        try w.print("{d} checked bodies and graphs were made, and {d} read from the store\n", .{ made, read });
+    }
     if (files_of) |*x| {
         for (packages.items, results) |pkg, r| if (r.failed) |err| try w.print("stored: {s} was not made: {t}\n", .{ path.basename(pkg.root), err });
         return x.end();
@@ -1026,7 +1053,7 @@ test "rust.builtin compile errors of a root and of its dependencies request one 
     try tmp.dir.writeFile(t.io, .{ .sub_path = "src/fourth-1.0.0/Cargo.toml", .data = "[package]\nname='fourth'\nversion='1.0.0'\n[workspace]\n[features]\nother=[]\npass=['more']\nmore=['first/extra']\n[dependencies]\nfirst='1'\n" });
     try tmp.dir.writeFile(t.io, .{ .sub_path = "src/fourth-1.0.0/src/lib.rs", .data = "#[rustc_builtin_macro(compile_error)] macro_rules! stop {()=>{}}\n#[cfg(feature=\"other\")] stop!(\"on\");\n" });
     try tmp.dir.createDirPath(t.io, "index");
-    try tmp.dir.writeFile(t.io, .{ .sub_path = "index/first", .data = "{\"name\":\"first\",\"vers\":\"1.0.0\",\"deps\":[],\"features\":{\"extra\":[]},\"yanked\":false}\n" });
+    try tmp.dir.writeFile(t.io, .{ .sub_path = "index/first", .data = "{\"name\":\"first\",\"vers\":\"1.0.0\",\"deps\":[],\"features\":{\"extra\":[]},\"yanked\":false,\"pubtime\":\"2025-01-01T00:00:00Z\"}\n" });
     var out = Io.Writer.Allocating.init(a);
     const base = try tmp.dir.realPathFileAlloc(t.io, ".", a);
     try t.expectEqual(1, try runStage(a, t.io, &.{base}, .{ .top = 10, .jobs = 1, .unlocked = true, .failures = true }, .names, &out.writer));
@@ -1053,9 +1080,9 @@ test "rust.session a crate whose script needs a system library asks its root for
         try tmp.dir.writeFile(t.io, .{ .sub_path = try path.join(a, &.{ dir, "src", "lib.rs" }), .data = "" });
     }
     try tmp.dir.createDirPath(t.io, "index");
-    try tmp.dir.writeFile(t.io, .{ .sub_path = "index/z-sys", .data = "{\"name\":\"z-sys\",\"vers\":\"1.0.0\",\"deps\":[],\"features\":{\"vendored\":[],\"extra\":[]},\"yanked\":false}\n" });
+    try tmp.dir.writeFile(t.io, .{ .sub_path = "index/z-sys", .data = "{\"name\":\"z-sys\",\"vers\":\"1.0.0\",\"deps\":[],\"features\":{\"vendored\":[],\"extra\":[]},\"yanked\":false,\"pubtime\":\"2025-01-01T00:00:00Z\"}\n" });
     const base = try tmp.dir.realPathFileAlloc(t.io, ".", a);
-    var cache: graph.Cache = .{ .a = a, .io = t.io, .src_dir = try path.join(a, &.{ base, "src" }), .index_dir = try path.join(a, &.{ base, "index" }) };
+    var cache: graph.Cache = .{ .until = null, .a = a, .io = t.io, .src_dir = try path.join(a, &.{ base, "src" }), .index_dir = try path.join(a, &.{ base, "index" }) };
     const root = try path.join(a, &.{ base, "src", "app-1.0.0" });
     const defaults: graph.Options = .{ .use_lock = false };
     const units = try graph.plan(a, &cache, root, defaults);

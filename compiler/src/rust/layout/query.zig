@@ -26,6 +26,8 @@ pub const Normalizer = struct {
     run: *const fn (*anyopaque, ty.Term) anyerror!ty.Term,
     /// Null where nothing has the bodies that say it.
     frame: ?*const fn (*anyopaque, ty.Ty) anyerror!Frame = null,
+    /// Whether the bounds of a parameter or an associated type give it a size. Null where none is left.
+    sized: ?*const fn (*anyopaque, ty.Ty) anyerror!bool = null,
 };
 
 fn integer(n: anytype) u128 {
@@ -131,7 +133,8 @@ pub fn Cache(comptime Q: type) type {
                         if (elem.sort != .ty) return error.InvalidTupleField;
                         field.* = (try self.get(elem.term())).*;
                     }
-                    return layout.record(scratch, fields, .{});
+                    // rustc keeps the last field of every tuple last, sized or not. Programs transmute tuples.
+                    return layout.unsizable(scratch, fields, .{});
                 },
                 .adt => |a| return self.adtLayout(scratch, a.def, a.args),
                 .closure, .coroutine_closure => {
@@ -154,7 +157,7 @@ pub fn Cache(comptime Q: type) type {
                         field.uninhabited = false;
                     }
                     var out = try layout.record(scratch, fields, .{});
-                    out.niche = .{ .offset = out.offsets[0], .width = 4, .start = 0, .end = own.states - 1 };
+                    out.niche = .{ .offset = out.offsets[0], .width = @intCast(fields[0].size), .start = 0, .end = own.states - 1 };
                     return out;
                 },
                 .alias => return error.GapUnnormalizedAlias,
@@ -353,7 +356,10 @@ pub fn Cache(comptime Q: type) type {
                 .ptr, .ref, .array, .fn_ptr, .fn_def, .closure, .coroutine, .coroutine_closure => return .none,
                 .arbitrary_int => return .none,
                 inline .pattern, .via => |p| return self.metadata(p.ty),
-                .alias, .param, .placeholder, .infer => return error.GapUnknownMetadata,
+                .alias, .param, .placeholder, .infer => {
+                    if (self.normalizer) |n| if (n.sized) |sized| if (try sized(n.context, t)) return .none;
+                    return error.GapUnknownMetadata;
+                },
                 .err => return error.Reported,
                 .re_infer, .re_static, .re_erased, .re_param, .re_bound, .re_placeholder, .ct_param, .ct_int, .ct_tree, .ct_str, .ct_unevaluated, .ct_infer, .list, .sig, .is_trait, .is_projection, .outlives_region, .outlives_ty, .const_has_type, .exists_trait, .exists_projection, .exists_auto => return error.NotAType,
             }

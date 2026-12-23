@@ -31,7 +31,7 @@ fn Walk(comptime Q: type) type {
             return false;
         }
         fn part(w: *Self, t: Term) anyerror!bool {
-            if (w.depth == 256) return error.FoldOverflow;
+            if (w.depth == ty.nesting_limit) return error.FoldOverflow;
             w.depth += 1;
             defer w.depth -= 1;
             switch (w.q.types.get(t)) {
@@ -67,7 +67,7 @@ fn Walk(comptime Q: type) type {
         }
         fn mark(w: *Self, out: []bool, t: Term) anyerror!void {
             if (!w.q.types.flags(t).has_param) return;
-            if (w.depth == 256) return error.FoldOverflow;
+            if (w.depth == ty.nesting_limit) return error.FoldOverflow;
             w.depth += 1;
             defer w.depth -= 1;
             switch (w.q.types.get(t)) {

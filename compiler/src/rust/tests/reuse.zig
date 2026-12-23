@@ -157,6 +157,13 @@ test "rust.reuse an edit evaluates the constants that read what it changed" {
         \\const I: u8 = H.a + 250;
         \\const J: u8 = has::<Two>();
         \\const K: u8 = has::<Two>() + 1;
+        \\trait Kind { type Of; }
+        \\struct Tag;
+        \\impl Kind for Tag { type Of = u8; }
+        \\const fn one<T: Kind>() -> u8 { let _x: T::Of; 1 }
+        \\const fn other<U, T: Kind>() -> u8 { let _x: T::Of; 2 }
+        \\const O: u8 = one::<Tag>();
+        \\const P: u8 = other::<u8, Tag>();
         \\static X: Link = Link { to: &Y, n: more(4) };
         \\static Y: Link = Link { to: &X, n: less(4) };
         \\
@@ -178,6 +185,8 @@ test "rust.reuse an edit evaluates the constants that read what it changed" {
         .{ "a: u8, b: u8", "b: u8, a: u8", "H I J K" },
         .{ "N: u8 = 2", "N: u8 = 254", "impl.N J K" },
         .{ "n: less(4)", "n: less(0)", "X Y" },
+        // Both name the same type, by different terms, so the second takes the form that the first made.
+        .{ "type Of = u8", "type Of = u16", "O P" },
     }) |case| {
         errdefer std.debug.print("{s} -> {s}\n", .{ case[0], case[1] });
         try t.expectEqual(1, std.mem.count(u8, constants, case[0]));
@@ -188,6 +197,51 @@ test "rust.reuse an edit evaluates the constants that read what it changed" {
         try t.expectEqualStrings(case[2], again.bodies);
         const back: Run = try .of(a, constants, try again.left(a, before));
         try t.expectEqualStrings(first.report, back.report);
+    }
+}
+
+// One lane keeps the answer of every goal that a search opens. `big` proves `u8: Sized` on the way to `Two: Sized`, and
+// `Square: Shape<Out = _>` on the way to `Left<Square>: Draw`, before the others ask for them.
+test "rust.reuse a goal reads what its own proof read, not what the search around it did" {
+    const t = std.testing;
+    const goals = prelude ++
+        \\#[lang="copy"] trait Copy {} impl Copy for u8 {} impl Copy for u16 {}
+        \\struct Two { a: u8, b: u8 }
+        \\struct One { n: u8 }
+        \\trait Shape { type Out; }
+        \\struct Square { side: u8 }
+        \\impl Shape for Square { type Out = u8; }
+        \\trait Draw {}
+        \\struct Left<T> { of: T } struct Right<T> { of: T } struct Both<T> { of: T }
+        \\impl<T: Shape<Out = U>, U: Copy> Draw for Left<T> {}
+        \\impl<T: Shape<Out = U>, U: Copy> Draw for Right<T> {}
+        \\impl<T> Draw for Both<T> where Left<T>: Draw, Right<T>: Draw {}
+        \\fn sized<T>() {}
+        \\fn drawn<T: Draw>() {}
+        \\fn big() { sized::<Two>(); drawn::<Both<Square>>(); }
+        \\fn one() { sized::<One>(); }
+        \\fn right() { drawn::<Right<Square>>(); }
+        \\
+    ;
+    var arena: std.heap.ArenaAllocator = .init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const first: Run = try .of(a, goals, &.{});
+    errdefer std.debug.print("{s}", .{first.report});
+    try t.expectEqual(0, first.status);
+    const before = try first.left(a, &.{});
+    for ([_][3]S{
+        .{ "a: u8, b: u8", "b: u8, a: u8", "big" },
+        .{ "Out = u8", "Out = u16", "big right" },
+        .{ "Out = u8", "Out = Two", "big right" },
+    }) |case| {
+        errdefer std.debug.print("{s} -> {s}\n", .{ case[0], case[1] });
+        try t.expectEqual(1, std.mem.count(u8, goals, case[0]));
+        const source = try std.mem.replaceOwned(u8, a, goals, case[0], case[1]);
+        const whole: Run = try .of(a, source, null);
+        const again: Run = try .of(a, source, before);
+        try t.expectEqualStrings(whole.report, again.report);
+        try t.expectEqualStrings(case[2], again.bodies);
     }
 }
 

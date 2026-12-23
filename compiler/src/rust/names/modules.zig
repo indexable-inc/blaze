@@ -46,19 +46,22 @@ pub const Dir = struct {
         const stem = try join(a, self.implicit, name);
         if (inline_) return .{ .dir = both(stem) };
 
-        const plain = try std.mem.concat(a, u8, &.{ stem, ".rs" });
-        const nested = try join(a, stem, "mod.rs");
-        const one = try candidate(a, read, plain);
-        const two = try candidate(a, read, nested);
-        if (one) |src| {
-            if (two != null) return error.AmbiguousModuleFile;
-            return .{
-                .dir = .{ .explicit = self.implicit, .implicit = stem },
-                .file = plain,
-                .source = src,
-            };
+        for (@import("../paths.zig").extensions) |ext| {
+            const plain = try std.mem.concat(a, u8, &.{ stem, ext });
+            const nested = try std.mem.concat(a, u8, &.{ stem, "/mod", ext });
+            const one = try candidate(a, read, plain);
+            const two = try candidate(a, read, nested);
+            if (one) |src| {
+                if (two != null) return error.AmbiguousModuleFile;
+                return .{
+                    .dir = .{ .explicit = self.implicit, .implicit = stem },
+                    .file = plain,
+                    .source = src,
+                };
+            }
+            if (two) |src| return .{ .dir = both(stem), .file = nested, .source = src };
         }
-        return .{ .dir = both(stem), .file = nested, .source = two orelse return error.FileNotFound };
+        return error.FileNotFound;
     }
 };
 
@@ -87,6 +90,9 @@ test "rust.names modules distinguish file, inline, path and default directories"
                 "both.rs",
                 "both/mod.rs",
                 "locked.rs",
+                "blaze.bl",
+                "blaze/part/mod.bl",
+                "blaze/part/old.rs",
             }) |file| {
                 if (std.mem.eql(u8, path, file)) return file;
             }
@@ -112,6 +118,10 @@ test "rust.names modules distinguish file, inline, path and default directories"
         try t.expectEqualStrings(case.want, leaf.file.?);
         try t.expectEqualStrings(case.want, leaf.source.?);
     }
+
+    const part = try (try root.child(a, "blaze", null, false, read)).dir.child(a, "part", null, false, read);
+    try t.expectEqualStrings("blaze/part/mod.bl", part.file.?);
+    try t.expectEqualStrings("blaze/part/old.rs", (try part.dir.child(a, "old", null, false, read)).file.?);
 
     try t.expectError(error.FileNotFound, root.child(a, "plain", "missing.rs", false, read));
     try t.expectError(error.FileNotFound, root.child(a, "missing", null, false, read));

@@ -602,7 +602,14 @@ test "rust.code.eval joined blocks compute what each step in memory does" {
                         }
                     }.of;
                     if (m.random.boolean()) try m.end(.{ .assert = .{ .cond = .{ .move = field(p, 1) }, .expected = false, .message = .{ .overflow = .add }, .target = @fromBackingInt(m.here() + 1), .unwind = .unreachable_ } });
-                    try m.set(local(m.own()), .{ .use = .{ .move = field(p, 0) } });
+                    // Both parts, as `overflowing_mul` reads them, or one.
+                    const first = m.random.boolean();
+                    const bits = field(p, 0);
+                    const flag = field(p, 1);
+                    if (!first and m.random.boolean()) try m.set(local(10 + m.random.uintLessThan(u32, 2)), .{ .use = .{ .copy = flag } });
+                    try m.set(local(m.own()), .{ .use = if (m.random.boolean()) .{ .copy = bits } else .{ .move = bits } });
+                    if (m.random.boolean()) try m.set(local(m.own()), .{ .use = .{ .copy = bits } });
+                    if (first and m.random.boolean()) try m.set(local(10 + m.random.uintLessThan(u32, 2)), .{ .use = .{ .copy = flag } });
                     try m.life(p, false);
                 },
                 9 => {

@@ -60,7 +60,7 @@ fn checked(a: A, names: *const @import("../../names/crate.zig").Crate, body: *co
     var db = try rust.items.Database(rust.names.Crate).init(a, names.symbols, ts.global, &.{names}, &.{names.rows.len}, 1, &rust.mono.above);
     var q = db.worker(a, 0);
     try q.buildIndex();
-    const result = try @import("../../body/check/mod.zig").check(a, ts, &q, body, .rust2024);
+    const result = try @import("../../body/check/mod.zig").check(a, ts, &q, body);
     for (result.faults) |fault| std.debug.print("builtin fault {s}\n", .{@tagName(fault.code)});
     try std.testing.expectEqual(0, result.faults.len);
     try std.testing.expectEqual(body.exprs.len, result.expr_ty.len);

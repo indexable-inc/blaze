@@ -162,6 +162,25 @@ test "rust.body source to erased columns and rustc UI codes" {
         .{ "fn f(x:u32)->u32{-x}", .unary_operand },
         .{ "fn f(x:i32){*x;}", .not_dereferencable },
         .{ "fn f(x:*const u8)->u8 {*x}", .needs_unsafe },
+        // Every row with an unsafe field was run through rustc.
+        .{ "fn f(s:S){let S{a:_,b}=s;} struct S{unsafe a:u32,b:u32}", .needs_unsafe },
+        .{ "fn f(S{a,b}:S){} struct S{unsafe a:u32,b:u32}", .needs_unsafe },
+        .{ "fn f(s:&S)->bool{match s{S{a:3,..}=>true,_=>false}} struct S{unsafe a:u32,b:u32}", .needs_unsafe },
+        .{ "fn f(s:S)->S{S{b:1,..s}} struct S{unsafe a:u32,b:u32}", .needs_unsafe },
+        .{ "fn f(s:&mut S){s.a=1;} struct S{unsafe a:u32,b:u32}", .needs_unsafe },
+        .{ "fn f(s:S){let p=&raw const s.a;} struct S{unsafe a:u32,b:u32}", .needs_unsafe },
+        .{ "fn f(s:S){let c=move||s.a;} struct S{unsafe a:u32,b:u32}", .needs_unsafe },
+        .{ "fn f()->E{E::V{a:1}} enum E{V{unsafe a:u32},W}", .needs_unsafe },
+        .{ "fn f(u:&mut U){u.a=1;} union U{unsafe a:u32,b:u32}", .needs_unsafe },
+        .{ "fn f()->U{U{b:1}} union U{unsafe a:u32,b:u32}", .needs_unsafe },
+        .{ "fn f(s:S){let S{b,..}=s;} struct S{unsafe a:u32,b:u32}", null },
+        .{ "fn f(s:S)->S{unsafe{S{b:1,..s}}} struct S{unsafe a:u32,b:u32}", null },
+        .{ "fn f(s:&mut S)->u32{s.b=1;unsafe{s.a}} struct S{unsafe a:u32,b:u32}", null },
+        .{ "unsafe fn f(s:S)->u32{s.a} struct S{unsafe a:u32,b:u32}", null },
+        .{ "fn f(s:S){unsafe{let S{a,b}=s;}} struct S{unsafe a:u32,b:u32}", null },
+        .{ "fn f()->E{E::W} enum E{V{unsafe a:u32},W}", null },
+        .{ "fn f(e:E)->bool{match e{E::V{..}=>true,_=>false}} enum E{V{unsafe a:u32},W}", null },
+        .{ "fn f(u:&mut U){u.b=1;} union U{unsafe a:u32,b:u32}", null },
         .{ "fn f(x:bool)->i32 {match x {true=>1}}", .non_exhaustive },
         .{ "fn f(x:E)->u8{x as u8} enum E{A,B}", null },
         .{ "fn f(x:E)->u8{x as u8} enum E{A(u8)}", .non_primitive_cast },
@@ -184,6 +203,9 @@ test "rust.body source to erased columns and rustc UI codes" {
     var rows: Rows = .{};
     for (cases) |case| judge(&rows, a, symbols, ts, case[0], case[1]) catch |err| rows.wrong(case[0], "the columns that the test names", @errorName(err), "");
     try rows.end();
+    var asked = try @import("../asked.zig").Rustc.open(a) orelse return;
+    for (cases) |case| try asked.check(case[0], if (case[1]) |code| @backingInt(code) else 0);
+    try asked.close();
 }
 
 /// Checks one source, and what else the row's shape says about the columns.
@@ -205,7 +227,7 @@ fn judge(rows: *Rows, a: std.mem.Allocator, symbols: *Symbols, ts: ty.Types, sou
     var scratch = std.heap.ArenaAllocator.init(t.allocator);
     defer scratch.deinit();
     const b = try lower(scratch.allocator(), &names, names.children(names.table.root)[0], symbols);
-    const out = try check(scratch.allocator(), ts, &q, &b, .rust2024);
+    const out = try check(scratch.allocator(), ts, &q, &b);
     try t.expect(scratch.queryCapacity() < 1024 * 1024);
     const same = if (want) |code| out.faults.len == 1 and out.faults[0].code == code else out.faults.len == 0;
     if (!same) {
@@ -425,7 +447,7 @@ test "rust.body expanded functions use item signatures" {
             } else return error.MissingHelperCall;
             b.exprs = nodes;
         }
-        const result = try check(a, ts, &q, &b, .rust2024);
+        const result = try check(a, ts, &q, &b);
         try std.testing.expectEqual(0, result.faults.len);
         checked += 1;
     }

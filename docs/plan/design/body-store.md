@@ -65,8 +65,11 @@ An instance with an argument of the program's own crate is not stored at first.
 
 ## Files of bodies
 
-`project/dependencies.zig` maps one image per package with the names and item answers of its published crates. Bodies
-lie in one file for each crate, in `~/.blaze/store/bodies-1`:
+The published crates of a package have two images (`project/dependencies.zig`), in the way of the library: their names,
+and on them the answers to items. The names are written as soon as they are read, so that the memory which reading took
+goes back before anything is checked. They name the row number that the library's next image will have, and count only
+once that image exists, because their symbols are in it. A program has an image on top (`project/program_image.zig`).
+`library_names.Place` writes and maps all of them. Bodies lie in one file for each crate, in `~/.blaze/store/bodies-1`:
 
 - A file belongs to one crate key and one value of `obligations`. It names other crates by their keys in one table,
   the library's by number under the library's key.
@@ -80,8 +83,9 @@ lie in one file for each crate, in `~/.blaze/store/bodies-1`:
 - A program on a layer that others share (`db.common`) uses the files like any other. The layer holds terms and
   lowered instances, which are copies. Bodies and graphs stay with the program, so none outlives its mapping.
 - New bodies and graphs of the dependencies lie in memory of their own (`db.passing`, `.file`). A build checks at depth
-  `.graph`, which keeps each proved graph for the code, so `settle` writes those too. When `blaze build` has
-  checked everything, `Bodies.settle` writes the files, reads each answer from its file from then on, and gives that
+  `.graph`, which keeps each proved graph for the code, so `settle` writes those too. Between two crates the check
+  pauses when 32 MiB wait, and writes the crates that it is done with, each once. When `blaze build` has checked
+  everything, `Bodies.settle` writes the files, reads each answer from its file from then on, and gives that
   memory back as a whole before code is made. What no file can have is copied. If this fails, all stays in memory and
   the build says so. No question may run meanwhile. The questions of a graph keep their address, which names them.
 - A plan has one unit where scripts or macros and the program compile a package the same. Two units with one key would

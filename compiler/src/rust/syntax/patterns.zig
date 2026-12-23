@@ -121,13 +121,14 @@ fn literal(p: *P) E!t.Index {
 fn range(p: *P, at: t.Token, start: t.Index) E!t.Index {
     const kind: t.RangeKind = switch (p.tag()) {
         .dot_dot => .half_open,
-        .dot_dot_eq, .dot_dot_dot => .closed,
+        .dot_dot_eq => .closed,
+        .dot_dot_dot => .dotted,
         else => return start,
     };
     _ = p.bump();
     const end = try endpoint(p);
     if (end == .none) {
-        if (kind == .closed) return p.fail("expected an inclusive range endpoint");
+        if (kind != .half_open) return p.fail("expected an inclusive range endpoint");
         if (start == .none) return p.add(at, .{ .pat_rest = .{} });
     }
     return p.add(at, .{ .pat_range = .{ .start = start, .end = end, .kind = kind } });

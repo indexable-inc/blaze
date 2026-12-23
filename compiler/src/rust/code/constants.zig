@@ -30,25 +30,30 @@ pub const Image = struct {
     /// In order of offset. The eight bytes at an offset say where in the target the pointer is.
     pointers: []const Link = &.{},
     state: State = .loose,
-    /// Where it has to lie: room that the module keeps for it.
-    reserved: ?Home = null,
     /// The program may write to it: a `static mut`, or one with interior mutability.
     writable: bool = false,
-    /// The function, as an item type, that this stands for. It has no bytes, and its home only says that `wanted` has had it.
-    function: ?ty.Ty = null,
-    /// The vtable that this stands for. The module has it already, so it has its home from the start and no bytes here.
-    vtable: ?virtual.View = null,
+    is: Kind = .data,
     /// It is a static, so `writable` is known from the start, whoever points at it.
     static: bool = false,
     /// It is a `static mut`, so what it alone points at can be written to as well.
     mutable: bool = false,
-    /// It is the text of a literal. Nothing may write to that, also where a static that can be written to points at it.
+    /// It is the text of a literal, or memory made global. Nothing may write to that, also where a static that can be written to points at it.
     literal: bool = false,
-    /// The foreign static, by its symbol in the module, that this stands for. Another image holds its bytes.
-    external: ?u32 = null,
-    /// How many bytes the type of an external one has.
-    extent: u64 = 0,
 
+    /// What it stands for. Only `data` has bytes here.
+    pub const Kind = union(enum) {
+        data,
+        /// As an item type. Its home only says that `wanted` has had it.
+        function: ty.Ty,
+        /// By number in `Pool.views`. The module has it already, so it has its home from the start.
+        vtable: u32,
+        /// By number in `Pool.foreign`. Another image holds its bytes.
+        external: u32,
+    };
+    comptime {
+        // Each constant and literal of a program has one.
+        std.debug.assert(@sizeOf(Image) <= 80);
+    }
     pub const Link = struct { offset: u32, target: ImageId };
     pub const State = union(enum) {
         /// Why it has no value: a static still being evaluated (`ConstantCycle`), or the fault that ended that.
@@ -72,6 +77,9 @@ pub const Image = struct {
         };
     }
 
+    pub fn function(it: Image) ?ty.Ty {
+        return if (it.is == .function) it.is.function else null;
+    }
     pub fn word(image: Image, at: usize) !u64 {
         if (at + 8 > image.bytes.len) return error.InvalidConstantImage;
         return std.mem.readInt(u64, image.bytes[at..][0..8], .little);
@@ -133,6 +141,10 @@ pub const Pool = struct {
     module: *ssa.Module,
     allocator: A,
     images: std.ArrayList(Image) = .empty,
+    views: std.ArrayList(virtual.View) = .empty,
+    foreign: std.ArrayList(Foreign) = .empty,
+    /// Where statics have to lie that name a section: room that the module keeps for them.
+    rooms: IdMap(ImageId, Image.Home) = .empty,
     statics: IdMap(ids.Def, ImageId) = .empty,
     /// Statics that point at each other are placed together, once all of them have their values.
     pending: u32 = 0,
@@ -155,6 +167,8 @@ pub const Pool = struct {
     homes: IdMap(Address, ImageId) = .empty,
     owners: IdMap(ImageId, ids.Def) = .empty,
 
+    /// A foreign static: its symbol in the module, and how many bytes its type has.
+    pub const Foreign = struct { symbol: u32, extent: u64 };
     pub const Address = struct { offset: u32, global: u32 };
 
     const Content = struct {
@@ -164,8 +178,11 @@ pub const Pool = struct {
         const Place = struct { kind: enum { function, external, global, rodata }, at: u32 };
         fn place(c: Content, id: ImageId) Place {
             const it = c.pool.image(id);
-            if (it.function) |f| return .{ .kind = .function, .at = @backingInt(f) };
-            if (it.external) |s| return .{ .kind = .external, .at = s };
+            switch (it.is) {
+                .function => |f| return .{ .kind = .function, .at = @backingInt(f) },
+                .external => |n| return .{ .kind = .external, .at = c.pool.foreign.items[n].symbol },
+                .data, .vtable => {},
+            }
             const at = it.state.placed;
             return .{ .kind = if (at.global) .global else .rodata, .at = at.offset };
         }
@@ -192,6 +209,9 @@ pub const Pool = struct {
             pool.allocator.free(it.pointers);
         }
         pool.images.deinit(pool.allocator);
+        pool.views.deinit(pool.allocator);
+        pool.foreign.deinit(pool.allocator);
+        pool.rooms.deinit(pool.allocator);
         pool.threads.deinit(pool.allocator);
         pool.thread_images.deinit(pool.allocator);
         pool.statics.deinit(pool.allocator);
@@ -211,6 +231,12 @@ pub const Pool = struct {
     pub fn image(pool: *const Pool, id: ImageId) Image {
         return pool.images.items[@backingInt(id)];
     }
+    pub fn view(pool: *const Pool, it: Image) ?virtual.View {
+        return if (it.is == .vtable) pool.views.items[it.is.vtable] else null;
+    }
+    pub fn abroad(pool: *const Pool, it: Image) ?Foreign {
+        return if (it.is == .external) pool.foreign.items[it.is.external] else null;
+    }
     pub fn plain(pool: *Pool, bytes: []const u8, alignment: u32) !ImageId {
         return pool.holding(bytes, alignment, &.{});
     }
@@ -229,19 +255,21 @@ pub const Pool = struct {
     /// One image a function, so that equal pointers stay equal.
     pub fn code(pool: *Pool, function: ty.Ty) !ImageId {
         if (pool.functions.get(function)) |known| return known;
-        const id = try pool.add(.{ .bytes = &.{}, .alignment = 1, .function = function });
+        const id = try pool.add(.{ .bytes = &.{}, .alignment = 1, .is = .{ .function = function } });
         try pool.functions.put(pool.allocator, function, id);
         return id;
     }
-    pub fn vtable(pool: *Pool, view: virtual.View) !ImageId {
-        if (pool.vtables.get(view.offset())) |known| return known;
-        const id = try pool.add(.{ .bytes = &.{}, .alignment = 1, .vtable = view, .state = .{ .placed = .{ .offset = view.offset() } } });
-        try pool.vtables.put(pool.allocator, view.offset(), id);
+    pub fn vtable(pool: *Pool, table: virtual.View) !ImageId {
+        if (pool.vtables.get(table.offset())) |known| return known;
+        try pool.views.append(pool.allocator, table);
+        const id = try pool.add(.{ .bytes = &.{}, .alignment = 1, .is = .{ .vtable = @intCast(pool.views.items.len - 1) }, .state = .{ .placed = .{ .offset = table.offset() } } });
+        try pool.vtables.put(pool.allocator, table.offset(), id);
         return id;
     }
     /// What `sym` names, wherever the loader finds it.
     pub fn imported(pool: *Pool, sym: u32, extent: u64, alignment: u32) !ImageId {
-        return pool.add(.{ .bytes = &.{}, .alignment = alignment, .writable = true, .external = sym, .extent = extent, .state = .{ .placed = .{ .offset = 0 } } });
+        try pool.foreign.append(pool.allocator, .{ .symbol = sym, .extent = extent });
+        return pool.add(.{ .bytes = &.{}, .alignment = alignment, .writable = true, .is = .{ .external = @intCast(pool.foreign.items.len - 1) }, .state = .{ .placed = .{ .offset = 0 } } });
     }
     pub fn foreignStatic(pool: *Pool, def: ids.Def, sym: u32, extent: u64, alignment: u32) !void {
         const id = try pool.imported(sym, extent, alignment);
@@ -257,7 +285,7 @@ pub const Pool = struct {
     pub fn place(pool: *Pool, id: ImageId, write: bool) anyerror!void {
         const it = &pool.images.items[@backingInt(id)];
         const writable = write and !it.literal;
-        if (it.function) |function| {
+        if (it.function()) |function| {
             if (it.state != .placed) try pool.wanted.append(pool.allocator, function);
             it.state = .{ .placed = .{ .offset = 0 } };
             return;
@@ -284,7 +312,8 @@ pub const Pool = struct {
                 return;
             }
         }
-        if (it.reserved) |room| {
+        // Only a static has one.
+        if (if (it.static) pool.rooms.get(id) else null) |room| {
             if (room.offset % alignment != 0) return error.GapStaticAlignment;
             // Nothing can write to the code's segment, not even the loader.
             if (!room.global and (it.writable or it.pointers.len != 0)) return error.GapLinkSection;
@@ -317,21 +346,21 @@ pub const Pool = struct {
         for (pool.linked.items) |id| {
             const it = pool.image(id);
             for (it.pointers) |p| {
-                if (pool.image(p.target).function) |function| {
+                if (pool.image(p.target).function()) |function| {
                     if (try it.word(p.offset) != 0) return error.InvalidFunctionAddress;
                     const instance = instances.get(function) orelse return error.GapInstance;
                     try pool.module.addDataPointer(pool.allocator, .{ .at = it.state.placed.offset + p.offset, .target = .{ .function = try instance.pointer() } });
                     continue;
                 }
-                if (pool.image(p.target).external) |sym| {
+                if (pool.abroad(pool.image(p.target))) |foreign| {
                     const distance = std.math.cast(i32, @as(i64, @bitCast(try it.word(p.offset)))) orelse return error.GapForeignStaticPointer;
-                    try pool.module.addDataPointer(pool.allocator, .{ .at = it.state.placed.offset + p.offset, .target = .{ .external = .{ .sym = sym, .distance = distance } } });
+                    try pool.module.addDataPointer(pool.allocator, .{ .at = it.state.placed.offset + p.offset, .target = .{ .external = .{ .sym = foreign.symbol, .distance = distance } } });
                     continue;
                 }
                 const to = try pool.image(p.target).placement();
-                if (pool.image(p.target).vtable) |view| {
+                if (pool.view(pool.image(p.target))) |table| {
                     if (try it.word(p.offset) != 0) return error.InvalidVtable;
-                    const all = view.span();
+                    const all = table.span();
                     try pool.module.addDataPointer(pool.allocator, .{ .at = it.state.placed.offset + p.offset, .target = .{ .rodata = to.offset }, .tables = .{ .offset = all.offset, .len = all.len } });
                     continue;
                 }
@@ -378,8 +407,11 @@ pub const Pool = struct {
     pub fn standing(pool: *const Pool, def: ids.Def) ?Standing {
         if (pool.threads.get(def)) |t| return .{ .thread = t.number };
         const it = pool.image(pool.statics.get(def) orelse return null);
-        if (it.external) |symbol| return .{ .external = symbol };
-        return if (it.function) |f| .{ .function = f } else .{ .own = it.state };
+        return switch (it.is) {
+            .external => |n| .{ .external = pool.foreign.items[n].symbol },
+            .function => |f| .{ .function = f },
+            .data, .vtable => .{ .own = it.state },
+        };
     }
     /// A static whose value is known.
     pub fn static(pool: *Pool, def: ids.Def, id: ImageId, writes: Image.Writes) !void {
@@ -505,9 +537,12 @@ pub fn located(pool: ?*const Pool, b: *ssa.SsaBuilder, site: Site) !ssa.ValueId 
 
 fn address(pool: *const Pool, b: *ssa.SsaBuilder, id: ImageId) !ssa.ValueId {
     const it = pool.image(id);
-    if (it.function != null) return error.InvalidFunctionAddress;
-    if (it.vtable) |view| return virtual.address(b, view);
-    if (it.external) |sym| return b.reinterpret(try b.externAddr(sym), .u64);
+    switch (it.is) {
+        .function => return error.InvalidFunctionAddress,
+        .vtable => |n| return virtual.address(b, pool.views.items[n]),
+        .external => |n| return b.reinterpret(try b.externAddr(pool.foreign.items[n].symbol), .u64),
+        .data => {},
+    }
     const home = try it.placement();
     return b.reinterpret(if (home.global) try b.globalAddr(home.offset) else try b.strPtr(home.offset, @intCast(it.bytes.len)), .u64);
 }
@@ -515,7 +550,7 @@ fn address(pool: *const Pool, b: *ssa.SsaBuilder, id: ImageId) !ssa.ValueId {
 fn part(c: *lower.Context, it: Image, at: usize) !ssa.ValueId {
     const n = try it.word(at);
     const to = it.link(at) orelse return c.b.constU64(n);
-    if (c.pool.?.image(to).function) |function| return if (n == 0) dispatch.pointer(c, function) else error.InvalidFunctionAddress;
+    if (c.pool.?.image(to).function()) |function| return if (n == 0) dispatch.pointer(c, function) else error.InvalidFunctionAddress;
     const base = try address(c.pool.?, c.b, to);
     return if (n == 0) base else c.b.add(base, try c.b.constU64(n));
 }
@@ -526,7 +561,7 @@ pub fn operand(c: *lower.Context, k: g.Constant) !ssa.ValueId {
         if (try find(c.pool, k)) |value| return part(c, c.pool.?.image(value.image), 0);
         const p = c.pool orelse return error.GapConstantPool;
         const id = try target(c.pool, k);
-        return if (p.image(id).function) |function| dispatch.pointer(c, function) else address(p, c.b, id);
+        return if (p.image(id).function()) |function| dispatch.pointer(c, function) else address(p, c.b, id);
     }
     const v = try bits(c.ts, c.pool, k);
     if (floats.kind(k.ty)) |f| return c.b.reinterpret(try c.b.constU64(@truncate(v)), f);
@@ -591,22 +626,23 @@ pub const Loaded = struct {
     pub fn load(state: *Loaded, frame: *eval.Frame, id: ImageId) anyerror!memory.Pointer {
         if (state.images.get(id)) |known| return known;
         const it = state.pool.?.image(id);
-        if (it.function) |function| {
+        if (it.function()) |function| {
             const p = try frame.functions.address(frame, function);
             try state.images.put(frame.a, id, p);
             try state.sources.put(frame.a, p.id, id);
             return p;
         }
-        if (it.vtable) |view| {
+        if (state.pool.?.view(it)) |view| {
             const p = try frame.vtables.view(frame, view);
             try state.images.put(frame.a, id, p);
             try state.sources.put(frame.a, p.id, id);
             return p;
         }
         try frame.charge(it.bytes.len);
-        const why: ?memory.Error = if (it.state == .missing) error.ConstantCycle else if (it.external != null) error.ForeignStaticInConstant else if (it.static and it.writable and state.stage == .constant) error.MutableStaticInConstant else null;
+        const foreign = state.pool.?.abroad(it);
+        const why: ?memory.Error = if (it.state == .missing) error.ConstantCycle else if (foreign != null) error.ForeignStaticInConstant else if (it.static and it.writable and state.stage == .constant) error.MutableStaticInConstant else null;
         if (why) |err| {
-            const p = try frame.mem.closed(frame.a, if (it.external != null) it.extent else it.bytes.len, it.alignment, err);
+            const p = try frame.mem.closed(frame.a, if (foreign) |f| f.extent else it.bytes.len, it.alignment, err);
             try state.images.put(frame.a, id, p);
             try state.sources.put(frame.a, p.id, id);
             return p;
@@ -637,6 +673,8 @@ pub const Loaded = struct {
             try state.sources.put(frame.a, id, image);
             return image;
         }
+        const origin = try frame.mem.origin(id);
+        if (origin == .own) return error.NotMadeGlobal;
         const found = try frame.mem.contents(pool.allocator, id);
         errdefer pool.allocator.free(found.undef);
         defer pool.allocator.free(found.pointers);
@@ -647,6 +685,7 @@ pub const Loaded = struct {
         for (found.pointers, links) |from, *to| to.* = .{ .offset = from.offset, .target = try state.capture(frame, pool, from.target) };
         const it = &pool.images.items[@backingInt(image)];
         it.undef = found.undef;
+        it.literal = origin == .global;
         it.pointers = links;
         return image;
     }

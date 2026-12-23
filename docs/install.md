@@ -52,17 +52,16 @@ with blaze's error.
 
 ## What works today
 
-The installer gives `0.20261202.0`, from both channels. On 22 December 2026 we ran it on macOS:
+The installer gives `0.20261222.0`. On 22 December 2026 we installed it on clean machines and ran it:
 
-| | a new program | ripgrep 14.1.1 |
+| | macOS, Apple silicon | Linux, ARM64 and x86-64 |
 |---|---|---|
-| `blaze check` | passes | fails: it refuses the `unsafe` code in `serde_derive`, and so checks no types |
-| `blaze run` | passes | passes |
-| `blaze build -o app` | passes | passes |
-| `blaze test` | passes | fails, for the same reason |
+| a new program: `blaze check`, `run`, `build -o app` and `test` | passes | passes |
+| ripgrep 14.1.1: `blaze check` | passes | fails |
+| ripgrep 14.1.1: `blaze run` | passes | fails |
 
-On Linux on ARM64, `blaze check` and `blaze run` pass on a new program, and `blaze test` fails.
-ripgrep was not tried there.
+ripgrep fails on Linux because blaze does not run native build scripts there yet. Expect that of each project with a
+dependency that has such a script, `serde` for example. We did not run ripgrep's own tests with this release.
 
 ## The installer
 
@@ -81,7 +80,7 @@ Homebrew `/opt/homebrew/share/zsh/site-functions/_blaze`.
 | After `sh -s --` | |
 |---|---|
 | `--minimal` | only the programs: no `PATH` line, completions or manual |
-| `--channel canary` | the newest release instead of the stable one ([release.md](release.md)); the same one today |
-| `--version 0.20261202.0` | that release |
+| `--channel canary` | the newest release instead of the stable one ([release.md](release.md)) |
+| `--version 0.20261222.0` | that release |
 
 Building blaze itself from a checkout: [contributing.md](contributing.md).

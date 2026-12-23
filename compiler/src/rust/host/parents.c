@@ -1,8 +1,13 @@
 // Loaded into each script. The sandbox refuses the attributes of the directories above the script's own ones, which
 // `realpath` asks for. Those calls get the same answer on every machine here, so nothing real is learned: a directory,
 // 0755, of user 0, all else 0. What the system answers, and every other refusal, stays.
+// And a file that starts with "#!/bin/sh", or with bash, runs in our own shell, which lies beside this library: the sandbox refuses the
+// one of the system.
+#include <dlfcn.h>
 #include <errno.h>
+#include <spawn.h>
 #include <stddef.h>
+#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/attr.h>
@@ -14,6 +19,8 @@
 #ifndef BLAZE_MACRO_PARENTS
 enum { OWN = 2 };
 static char *own[OWN];
+static char shell[2][4096];
+extern char **environ;
 #define REFUSED(path) ((void)0)
 
 // Before `main`, so that no script can name other directories. A script does not see the variable either, and the
@@ -25,6 +32,62 @@ __attribute__((constructor)) static void start(void) {
         if (!path || !(own[i] = strdup(path))) _exit(68);
     }
     unsetenv("DYLD_INSERT_LIBRARIES");
+    Dl_info self;
+    if (!dladdr((void *)start, &self) || !self.dli_fname) _exit(68);
+    const char *end = strrchr(self.dli_fname, '/');
+    for (int i = 0; i < 2; i++)
+        if (!end || snprintf(shell[i], sizeof(shell[i]), "%.*s/%s", (int)(end - self.dli_fname), self.dli_fname, i ? "bash" : "sh") >= (int)sizeof(shell[i])) _exit(68);
+}
+
+enum { WORDS = 4096 };
+// Which of `shell` runs it, and its `words`, when `path` is a script of the shell that the system refused. Else null.
+static const char *scripted(int failed, const char *path, char *const args[], const char **words) {
+    if ((failed != EPERM && failed != EACCES) || !strchr(path, '/') || access(path, X_OK)) return NULL;
+    char line[128];
+    const int f = open(path, O_RDONLY | O_CLOEXEC);
+    if (f < 0) return NULL;
+    const ssize_t n = read(f, line, sizeof(line) - 1);
+    close(f);
+    if (n < 2) return NULL;
+    line[n] = 0;
+    line[strcspn(line, "\n")] = 0;
+    if (strncmp(line, "#!", 2)) return NULL;
+    const char *with = line + 2 + strspn(line + 2, " ");
+    const int bash = !strcmp(with, "/bin/bash") || !strcmp(with, "/usr/bin/env bash");
+    if (!bash && strcmp(with, "/bin/sh") && strcmp(with, "/usr/bin/env sh")) return NULL;
+    int count = 0;
+    words[count++] = bash ? "bash" : "sh";
+    words[count++] = path;
+    for (int i = 1; args[0] && args[i]; i++) {
+        if (count == WORDS - 1) return NULL;
+        words[count++] = args[i];
+    }
+    words[count] = NULL;
+    return shell[bash];
+}
+
+static int own_spawn(pid_t *pid, const char *path, const posix_spawn_file_actions_t *files, const posix_spawnattr_t *attr, char *const args[], char *const env[]) {
+    const char *words[WORDS];
+    const int failed = posix_spawn(pid, path, files, attr, args, env);
+    const char *with = scripted(failed, path, args, words);
+    return with ? posix_spawn(pid, with, files, attr, (char *const *)words, env) : failed;
+}
+
+static int own_spawnp(pid_t *pid, const char *path, const posix_spawn_file_actions_t *files, const posix_spawnattr_t *attr, char *const args[], char *const env[]) {
+    const char *words[WORDS];
+    const int failed = posix_spawnp(pid, path, files, attr, args, env);
+    const char *with = scripted(failed, path, args, words);
+    return with ? posix_spawn(pid, with, files, attr, (char *const *)words, env) : failed;
+}
+
+static int own_execvp(const char *path, char *const args[]) {
+    const char *words[WORDS];
+    execvp(path, args);
+    const int failed = errno;
+    const char *with = scripted(failed, path, args, words);
+    if (with) execve(with, (char *const *)words, environ);
+    else errno = failed;
+    return -1;
 }
 #endif
 
@@ -81,4 +144,7 @@ static int own_getattrlist(const char *path, void *list, void *to, size_t size, 
 
 __attribute__((used, section("__DATA,__interpose"))) static const struct { const void *ours, *system; } calls[] = {
     {own_stat, stat}, {own_lstat, lstat}, {own_fstatat, fstatat}, {own_getattrlist, getattrlist},
+#ifndef BLAZE_MACRO_PARENTS
+    {own_spawn, posix_spawn}, {own_spawnp, posix_spawnp}, {own_execvp, execvp},
+#endif
 };

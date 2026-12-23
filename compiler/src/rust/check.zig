@@ -179,12 +179,18 @@ fn counted(q: *Database.Worker, d: Def) !void {
             } else return;
         },
         .anon_const => {
-            const context = q.column(d, .const_context);
-            if (context != .array_length and context != .argument) return;
-            switch (q.kind(q.parent(d) orelse return)) {
-                // Nobody evaluates what an alias or a default says before something uses it. An enum is asked for its variants.
-                .type_alias, .assoc_type, .param_const, .param_type, .variant => return,
-                else => if (q.node(d) == .lit) return,
+            switch (q.column(d, .const_context)) {
+                .array_length, .argument, .parameter => {},
+                .repeat_count, .condition, .inline_body, .block => return,
+            }
+            var owner = q.parent(d) orelse return;
+            // An enum is asked for its variants.
+            if (q.kind(owner) == .variant or q.node(d) == .lit) return;
+            if (q.kind(owner) == .param_const or q.kind(owner) == .param_type) owner = q.parent(owner) orelse return;
+            // Nobody evaluates what an alias says before something uses it, but its types have to be right.
+            if (q.kind(owner) == .type_alias) {
+                _ = try @import("body/stored.zig").sound(q, d);
+                return;
             }
         },
         else => return,
@@ -205,8 +211,11 @@ pub fn hasBody(root: *const Crate, d: Def, kind: defs.Kind) bool {
             else => true,
         },
         .global_asm => true,
-        // The default of a field, and `const { .. }`: the body around that one only gives it its types.
-        .anon_const => root.column(d, .const_context) == .inline_body or root.column(root.column(d, .parent), .kind) == .field,
+        // The default of a field, the number of a variant, and `const { .. }`: the body around that one only gives it its types.
+        .anon_const => root.column(d, .const_context) == .inline_body or switch (root.column(root.column(d, .parent), .kind)) {
+            .field, .variant => true,
+            else => false,
+        },
         .module, .struct_, .union_, .enum_, .variant, .constructor, .trait, .trait_alias, .type_alias, .impl, .assoc_type, .field, .param_type, .param_const, .param_lifetime, .opaque_type, .param_impl, .closure, .foreign_mod, .foreign_type, .macro, .extern_crate, .use => false,
     };
 }
@@ -291,10 +300,11 @@ const Lane = struct {
 };
 const check = @This();
 
-/// Called now and then while bodies are checked. No question runs then, and of each crate with a checked body, all are.
+/// Called now and then while bodies are checked, with those checked since the last time, which are all that their crates
+/// have. No question runs then.
 pub const Pause = struct {
     of: *anyopaque,
-    call: *const fn (*anyopaque) void,
+    call: *const fn (*anyopaque, []const Def) void,
 
     /// The lanes wait for each other at a pause, which costs little beside this many bodies.
     const bodies_between = 2048;
@@ -547,8 +557,8 @@ fn either(a: A, backing: A, db: *Database, roots: []const Root, team: Team, past
             const end = if (ask == .body and pause != null) Pause.after(whole, start) else whole.len;
             shared.defs = whole[start..end];
             team.each(shared.defs.len, &shared, func);
+            if (end != whole.len) pause.?.call(pause.?.of, shared.defs);
             start = end;
-            if (start != whole.len) pause.?.call(pause.?.of);
         }
     }
     if (kept) |*k| {
@@ -606,8 +616,10 @@ fn either(a: A, backing: A, db: *Database, roots: []const Root, team: Team, past
     return report;
 }
 
-/// Item queries write rustc's code in the reason.
+/// Item queries write rustc's code in the reason, or the name that `body/stored.zig` gives a fault of a body they need,
+/// which types can follow.
 fn numbered(a: A, reason: S) A.Error![]const u16 {
+    if (std.meta.stringToEnum(typed_tree.Code, std.mem.sliceTo(reason, ' '))) |code| return typedCodes(a, code);
     if (reason.len < 5 or reason[0] != 'E' or (reason.len > 5 and std.ascii.isAlphanumeric(reason[5]))) return &.{};
     const n = std.fmt.parseUnsigned(u16, reason[1..5], 10) catch return &.{};
     return a.dupe(u16, &.{n});
@@ -626,6 +638,18 @@ fn nameCodes(code: defs.Code) []const u16 {
         .no_module => &.{577},
         .unrelated_module => &.{742},
         .dependent_parameter => &.{770},
+        .module_arguments => &.{109},
+        .needless_visibility => &.{449},
+        .parameter_pattern => &.{ 130, 561, 642 },
+        .dotted_range => &.{783},
+        .malformed_attribute => &.{539},
+        .attribute_arguments => &.{565},
+        .attribute_count => &.{805},
+        .attribute_twice => &.{538},
+        .attribute_alignment => &.{589},
+        .attribute_reason => &.{452},
+        .attribute_since => &.{542},
+        .attribute_feature => &.{546},
         .lifetime_name => &.{ 262, 637 },
         .ambiguous => &.{659},
         .private => &.{ 603, 616, 624, 364, 365 },
@@ -647,6 +671,18 @@ fn flowCodes(a: A, code: @import("flow/fault.zig").Code) A.Error![]const u16 {
         .lifetime => &.{ lifetime, 521, 621, 700, 310, 309 },
         else => a.dupe(u16, &.{@backingInt(code)}),
     };
+}
+
+test "rust.check a fault of an item has a number, also when it comes from a body" {
+    const t = std.testing;
+    for ([_]struct { S, []const u16 }{
+        .{ "E0204", &.{204} },        .{ "E0072: Item", &.{72} }, .{ "mismatched_types u8", &.{308} },
+        .{ "GapOpenInstance", &.{} }, .{ "other", &.{} },         .{ "E02045", &.{} },
+    }) |case| {
+        const got = try numbered(t.allocator, case[0]);
+        defer t.allocator.free(got);
+        try t.expectEqualSlices(u16, case[1], got);
+    }
 }
 
 test "rust.check a check pauses only where a crate ends" {

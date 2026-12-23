@@ -174,7 +174,20 @@ fn safety(a: A, ts: ty.Types, q: anytype, b: *const hir.Body, t: *const typed.Ty
         else switch (n) {
             .unary => |u| .{ .ptr = u.op == .deref and ts.tag(adjusted(t, u.value)) == .ptr },
             .field => |f| switch (ts.get(adjusted(t, f.value))) {
-                .adt => |x| .{ .union_field = (try q.adt(x.def)).kind == .union_ },
+                .adt => |x| blk: {
+                    const adt = try q.adt(x.def);
+                    if (adt.flags.unsafe_fields and t.resolution[i] == .field and isUnsafe(q, adt.variants[0].fields[t.resolution[i].field])) break :blk .{ .contract = true };
+                    break :blk .{ .union_field = adt.kind == .union_ };
+                },
+                else => .{},
+            },
+            .struct_ => switch (t.resolution[i]) {
+                .item => |x| blk: {
+                    const owner = if (q.kind(x.def) == .variant) q.parent(x.def) orelse return error.VariantParent else x.def;
+                    const adt = try q.adt(owner);
+                    if (adt.flags.unsafe_fields) for (adt.variants) |v| if (v.def == x.def) for (v.fields) |f| if (isUnsafe(q, f)) break :blk .{ .contract = true };
+                    break :blk .{};
+                },
                 else => .{},
             },
             .path => blk: {
@@ -192,7 +205,8 @@ fn safety(a: A, ts: ty.Types, q: anytype, b: *const hir.Body, t: *const typed.Ty
         any = any or !hazards[i].empty();
     }
     var reads: Reads(@TypeOf(q)) = .{ .ts = ts, .q = q, .b = b, .t = t };
-    for (b.pats, 0..) |p, i| reads.any = reads.any or (p == .struct_ and try reads.overlay(i));
+    for (b.pats, 0..) |p, i| if (p == .struct_) try reads.note(a, i, p.struct_);
+    defer a.free(reads.owned);
     if (!any and !reads.any) return null;
     for (b.params) |p| if (try reads.refused(p, grant)) |fault| return fault;
     var stack: std.ArrayList(Visit) = .empty;
@@ -209,7 +223,7 @@ fn safety(a: A, ts: ty.Types, q: anytype, b: *const hir.Body, t: *const typed.Ty
         const n = b.exprs[i];
         if (!hazards[i].within(v.grant) and
             !(v.use == .raw_address and (n == .unary or n == .path)) and
-            !(v.use == .write and n == .field))
+            !(v.use == .write and n == .field and !hazards[i].contract))
             return .{ .code = .needs_unsafe, .origin = b.expr_origins[i] };
         if (reads.any) if (try reads.within(v)) |fault| return fault;
         try v.children(a, b, &stack, true);
@@ -220,7 +234,12 @@ fn safety(a: A, ts: ty.Types, q: anytype, b: *const hir.Body, t: *const typed.Ty
     return null;
 }
 
-/// Finds the patterns that read a field of a union.
+fn isUnsafe(q: anytype, field: ids.Def) bool {
+    if (comptime !@hasDecl(@TypeOf(q.*), "node")) return false;
+    return q.node(field).field.flags.is_unsafe;
+}
+
+/// Finds the patterns that read a field of a union, or name an unsafe one.
 fn Reads(comptime Q: type) type {
     return struct {
         ts: ty.Types,
@@ -228,12 +247,32 @@ fn Reads(comptime Q: type) type {
         b: *const hir.Body,
         t: *const typed.Typed,
         any: bool = false,
+        /// By pattern: it stands for an unsafe field. Empty when none does.
+        owned: []bool = &.{},
 
         const Self = @This();
 
         fn overlay(r: *const Self, i: usize) !bool {
             const k = r.ts.get(r.t.pat_ty[i]);
             return k == .adt and (try r.q.adt(k.adt.def)).kind == .union_;
+        }
+
+        fn note(r: *Self, a: A, i: usize, x: @FieldType(hir.PatNode, "struct_")) !void {
+            const k = r.ts.get(r.t.pat_ty[i]);
+            if (k != .adt) return;
+            const adt = try r.q.adt(k.adt.def);
+            if (adt.kind == .union_) r.any = true;
+            if (comptime !@hasDecl(std.meta.Child(@TypeOf(r.q)), "name")) return;
+            if (!adt.flags.unsafe_fields) return;
+            const v = adt.variants[if (r.t.pat_resolution[i] == .variant) r.t.pat_resolution[i].variant else 0];
+            for (v.fields) |field| if (isUnsafe(r.q, field)) for (r.b.list(x.fields)) |f| if (f.name == r.q.name(field)) {
+                if (r.owned.len == 0) {
+                    r.owned = try a.alloc(bool, r.b.pats.len);
+                    @memset(r.owned, false);
+                }
+                r.owned[@backingInt(f.pat)] = true;
+                r.any = true;
+            };
         }
 
         /// The patterns that stand in `v` itself, in the scope that its parts have.
@@ -252,37 +291,39 @@ fn Reads(comptime Q: type) type {
         }
 
         fn refused(r: *const Self, p: hir.Pat, grant: hazard.Set) !?Fault {
-            if (!r.any or (hazard.Set{ .union_field = true }).within(grant)) return null;
-            const at = try r.read(p, false, 0) orelse return null;
+            if (!r.any or (hazard.Set{ .union_field = true, .contract = true }).within(grant)) return null;
+            const at = try r.read(p, grant, false, 0) orelse return null;
             return .{ .code = .needs_unsafe, .origin = r.b.pat_origins[@backingInt(at)] };
         }
 
         /// The first pattern inside a union's that looks at the field or binds it. `_` does neither.
-        fn read(r: *const Self, p: hir.Pat, inside: bool, depth: u32) anyerror!?hir.Pat {
+        /// What stands for an unsafe field names it whatever it is.
+        fn read(r: *const Self, p: hir.Pat, grant: hazard.Set, inside: bool, depth: u32) anyerror!?hir.Pat {
             if (depth > nesting.limit) return error.PatternDepth;
             const i = @backingInt(p);
+            if (r.owned.len != 0 and r.owned[i] and !grant.contract) return p;
             const list = switch (r.b.pats[i]) {
                 .wild, .rest, .never, .err => return null,
                 .or_ => |x| {
-                    for (r.b.list(x)) |s| if (try r.read(s, inside, depth + 1)) |at| return at;
+                    for (r.b.list(x)) |s| if (try r.read(s, grant, inside, depth + 1)) |at| return at;
                     return null;
                 },
-                .guard => |x| return r.read(x.pat, inside, depth + 1),
+                .guard => |x| return r.read(x.pat, grant, inside, depth + 1),
                 .struct_ => |x| {
                     if (inside) return p;
-                    const next = try r.overlay(i);
-                    for (r.b.list(x.fields)) |f| if (try r.read(f.pat, next, depth + 1)) |at| return at;
+                    const next = !grant.union_field and try r.overlay(i);
+                    for (r.b.list(x.fields)) |f| if (try r.read(f.pat, grant, next, depth + 1)) |at| return at;
                     return null;
                 },
                 .value, .range, .path => return if (inside) p else null,
-                .bind => |x| return if (inside) p else if (x.sub.unwrap()) |s| r.read(s, false, depth + 1) else null,
-                .ref => |x| return if (inside) p else r.read(x.pat, false, depth + 1),
-                .deref, .box => |x| return if (inside) p else r.read(x, false, depth + 1),
+                .bind => |x| return if (inside) p else if (x.sub.unwrap()) |s| r.read(s, grant, false, depth + 1) else null,
+                .ref => |x| return if (inside) p else r.read(x.pat, grant, false, depth + 1),
+                .deref, .box => |x| return if (inside) p else r.read(x, grant, false, depth + 1),
                 .tuple, .slice => |x| x,
                 .tuple_struct => |x| x.elems,
             };
             if (inside) return p;
-            for (r.b.list(list)) |s| if (try r.read(s, false, depth + 1)) |at| return at;
+            for (r.b.list(list)) |s| if (try r.read(s, grant, false, depth + 1)) |at| return at;
             return null;
         }
     };
@@ -445,6 +486,17 @@ fn panicsWithOther(c: anytype, t: *const typed.Typed, n: hir.Node) !bool {
     return shown != .ref or shown.ref.ty != ty.Term.prim(.str);
 }
 
+/// Whether a constant may call `callee`, if that is a closure of this body.
+fn constClosure(ts: ty.Types, t: *const typed.Typed, callee: ty.Ty) !bool {
+    const def = switch (ts.get(callee)) {
+        .ref => |r| return constClosure(ts, t, r.ty),
+        inline .closure, .coroutine_closure => |x| x.def,
+        else => return true,
+    };
+    for (t.closures) |closure| if (closure.def == def) return closure.signature.constness == .const_;
+    return error.GapConstClosure;
+}
+
 fn constCall(c: anytype, resolution: typed.Resolution) !bool {
     if (comptime !@hasField(@TypeOf(c.*), "table")) return false;
     if (resolution != .item) return false;
@@ -495,7 +547,7 @@ fn constness(c: anytype, t: *const typed.Typed, const_body: bool) !?Fault {
             .not => if (!try constCall(c, t.resolution[i])) return fault,
             .maybe => return error.ConditionalConst,
             .const_ => if (try panicsWithOther(c, t, n)) return fault,
-        };
+        } else if (n == .call and !try constClosure(ts, t, adjusted(t, n.call.callee))) return fault;
         switch (n) {
             .closure => {},
             .path => if (comptime @hasDecl(@TypeOf(q.*), "attrs")) {
@@ -535,6 +587,7 @@ fn constness(c: anytype, t: *const typed.Typed, const_body: bool) !?Fault {
     return null;
 }
 
+/// Whether the body may name each item that it names.
 fn privacy(ts: ty.Types, q: anytype, b: *const hir.Body, t: *const typed.Typed) !?Fault {
     for (b.exprs, 0..) |n, i| {
         const r = t.resolution[i];
@@ -594,8 +647,8 @@ pub fn checked(c: anytype, t: *const typed.Typed) !?Fault {
         if (around.empty()) return fault;
         if (try safety(a, ts, q, b, t, around)) |inside| return inside;
     }
-    if (comptime @hasField(std.meta.Child(@TypeOf(c)), "edition")) {
-        if (c.edition == .blaze) if (try @import("arms.zig").check(ts, q, b, t)) |fault| return fault;
+    if (comptime @hasDecl(@TypeOf(q.*), "attrs")) {
+        if (b.edition == .blaze) if (try @import("arms.zig").check(ts, q, b, t)) |fault| return fault;
     }
     const const_body = if (sig != null) try @import("../../types/solve/builtin.zig").constBody(q, b.owner) else owner == .const_ or owner == .assoc_const or owner == .anon_const or owner == .static;
     // The attribute marks a body the const evaluator replaces.

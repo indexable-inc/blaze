@@ -952,6 +952,7 @@ pub fn build(a: A, o: Options) !Crate {
     const node = c.ast(p.buffer).as(.root, p.node);
     // A crate that its own `#![cfg]` turns off is an empty one, with the library and a test harness as any other.
     const on = try attrs_mod.read(&c, p, node.attrs);
+    if (on == null) try c.inactive.put(a, p, {});
     _ = try c.add(.{ .parent = Def.none, .kind = .module, .name = try c.intern(o.name), .vis = .public, .place = p }, on orelse .{});
     {
         const flags = on orelse @as(@typeInfo(@TypeOf(on)).optional.child, .{});
@@ -1280,6 +1281,36 @@ test "rust.names a printed path replaces only the directory it stands for" {
     const own = try (Printed{ .dir = "/a/app", .as = "" }).file(t.allocator, "/a/app/src/main.rs");
     defer t.allocator.free(own);
     try t.expectEqualStrings("src/main.rs", own);
+}
+
+test "rust.names file!() is the printed path wherever it stands, and an include starts at the real one" {
+    const t = std.testing;
+    const fixture = struct {
+        fn read(_: A, file: Str) !Str {
+            if (std.mem.eql(u8, file, "/a/app/src/text")) return "included";
+            if (!std.mem.eql(u8, file, "/a/app/src/lib.rs")) return error.FileNotFound;
+            return
+            \\#[rustc_builtin_macro] pub macro file(){}
+            \\#[rustc_builtin_macro] pub macro concat($($t:tt)*){}
+            \\#[rustc_builtin_macro] pub macro include_str($t:tt){}
+            \\const A:&str=file!(); const B:&str=concat!("<",file!()); const C:&str=concat!("<",include_str!("text"));
+            ;
+        }
+    };
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const syms = try a.create(Symbols);
+    try syms.init(a);
+    defer syms.deinit();
+    const c = try build(a, .{ .symbols = syms, .id = @fromBackingInt(0), .name = "sample", .file = "/a/app/src/lib.rs", .printed = .{ .dir = "/a/app", .as = "" }, .read = fixture.read, .edition = .rust2021 });
+    try t.expectEqual(0, c.faults().len);
+    for ([_]Str{ "\"src/lib.rs\"", "\"<src/lib.rs\"", "\"<included\"" }) |want| {
+        for (0..c.sources().len) |i| {
+            const v = c.view(@fromBackingInt(@as(u32, @intCast(i))));
+            if (v.tokens.tags.len == 2 and std.mem.eql(u8, v.word(0), want)) break;
+        } else return error.TestExpectedEqual;
+    }
 }
 
 test "rust.names an unresolved path names the segment that is not there, and an unstable module of another crate" {

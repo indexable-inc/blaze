@@ -43,10 +43,10 @@ pub fn main(init: std.process.Init) !void {
     var out = std.Io.File.stdout().writerStreaming(init.io, &buffer);
     const code = try @import("ladder/mod.zig").command(a, init.io, args[1..], &out.interface);
     try out.interface.flush();
-    // A score below the top is a result, not a failure. A loss is one, and so is a program that does not run as rustc's.
-    // --ready answers with it, and --stored when files changed a program.
+    // A score below the top is a result, not a failure. A loss is one, and so is a program that does not run as rustc's, or another answer than rustc gives.
+    // --ready answers with it, --stored when files changed a program, and --edits when a check after an edit says another thing.
     if (code == @import("ladder/names.zig").nothing_checked) std.process.exit(code);
-    for (args[1..]) |arg| for ([_][]const u8{ "--compare", "--compare-part", "--ready", "--rung=run", "--rung=tests" }) |strict| {
+    for (args[1..]) |arg| for ([_][]const u8{ "--compare", "--compare-part", "--edits", "--oracle", "--probes", "--probes-stored", "--ready", "--rung=run", "--rung=tests" }) |strict| {
         if (std.mem.eql(u8, arg, strict) or std.mem.startsWith(u8, arg, "--stored=")) std.process.exit(code);
     };
 }

@@ -5,8 +5,8 @@ const std = @import("std");
 const builtin = @import("builtin");
 const S = []const u8;
 
-/// `error.Usage` prints the usage; `error.Refused` is for what has been said already. Both exit 2.
-/// How a command ended when it has said why itself. `fail` for what was asked is no; a step that broke is an error.
+/// How a command ended when it has said why itself. `fail`: the answer to what was asked is no. A step that broke is an
+/// error; `error.Usage` prints the usage and `error.Refused` is for what has been said already, and both exit 2.
 pub const Exit = enum(u8) { ok = 0, fail = 1, usage = 2, running = 3 };
 
 pub const Step = struct {
@@ -22,6 +22,8 @@ pub const Step = struct {
     quiet: bool = false,
     /// Its input. False: nothing.
     input: bool = false,
+    /// A file that is its input.
+    reads: ?S = null,
 };
 
 comptime {
@@ -31,6 +33,13 @@ comptime {
         if (result != .error_union) @compileError("a caller could ignore how a process ended");
     }
 }
+
+pub const Said = union(enum) {
+    /// Its output.
+    ok: S,
+    /// What it said on the other one.
+    refused: S,
+};
 
 pub const Running = struct {
     child: std.process.Child,
@@ -94,12 +103,14 @@ pub const Dev = struct {
         var file: ?std.Io.File = null;
         defer if (file) |f| f.close(d.io);
         if (step.log) |log| file = try std.Io.Dir.cwd().createFile(d.io, log, .{});
+        const in: ?std.Io.File = if (step.reads) |name| try std.Io.Dir.cwd().openFile(d.io, name, .{}) else null;
+        defer if (in) |f| f.close(d.io);
         const out: std.process.SpawnOptions.StdIo = if (file) |f| .{ .file = f } else .inherit;
         const child = std.process.spawn(d.io, .{
             .argv = step.argv,
             .cwd = if (step.cwd) |c| .{ .path = c } else .inherit,
             .environ_map = &env,
-            .stdin = if (step.input) .inherit else .ignore,
+            .stdin = if (in) |f| .{ .file = f } else if (step.input) .inherit else .ignore,
             .stdout = out,
             .stderr = out,
         }) catch |err| {
@@ -167,6 +178,20 @@ pub const Dev = struct {
             return d.failed(step, code);
         }
         return .{ code, std.mem.trimEnd(u8, got.stdout, "\r\n") };
+    }
+
+    /// For a program whose refusal is an answer: whoever asks gets that or the output, never one for the other.
+    /// Threads may call it.
+    pub fn ask(d: *Dev, step: Step) !Said {
+        const got = try std.process.run(d.a, d.io, .{
+            .argv = step.argv,
+            .cwd = if (step.cwd) |c| .{ .path = c } else .inherit,
+            .environ_map = d.env,
+        });
+        return switch (got.term) {
+            .exited => |code| if (code == 0) .{ .ok = got.stdout } else .{ .refused = got.stderr },
+            .signal, .stopped, .unknown => error.ProgramCrashed,
+        };
     }
 
     /// Ends `dev` with the exit code of this program, which takes its place where the system can do that.
@@ -252,6 +277,12 @@ pub const Dev = struct {
     /// Deletes it with all that it holds, if it is there.
     pub fn remove(d: *Dev, name: S) !void {
         return std.Io.Dir.cwd().deleteTree(d.io, name);
+    }
+
+    /// With its permissions.
+    pub fn copy(d: *Dev, from: S, to: S) !void {
+        const cwd = std.Io.Dir.cwd();
+        return cwd.copyFile(from, cwd, to, d.io, .{});
     }
 
     /// For `defer`: a leftover costs disk and no answer.
