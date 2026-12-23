@@ -185,6 +185,11 @@ after expansion; a multi-thread runtime makes it `reached`. Benches: not run; `-
 each once as a test; measuring is `blaze bench`, never cached. **Filters**: substring over
 `module::name`, `--exact`, `--skip`; libtest's flags (`--nocapture` runs one at a time,
 `--test-threads`, `--list`, `--format json`) are blaze's; any other is refused by name.
+**Inventory** (release runner): `blaze test --inventory [-- FILTER]` implies JSON. After check
+diagnostics, read ordinary `empty_suite`/`listed` events through `listed_summary` from the run's
+selected suites, then results and any doctests. Require a final `{"event":"inventory_complete","version":1}`
+even on test failure. Missing marker means incomplete. Use exit status for success. Discover via
+`blaze --old test --help`. Incompatible with `--doc` alone or `-- --list`.
 **Flaky**: no retry (rule 3); a failure is filed beside the pass at its address, and both at one
 address is a `Flaky` finding naming the two runs. **Shared** (off unless chosen): CI files passes in the
 organisation's namespace, signed; a developer hits only an equal address, so exactly when its

@@ -630,6 +630,7 @@ pub(crate) struct Flags<'a> {
     pub(crate) test_lib: bool,
     /// `--doc`: check and run only library documentation tests (`blaze test`).
     pub(crate) test_doc: bool,
+    pub(crate) test_inventory: bool,
     /// `--test <name>`: integration test target(s) to check and run (`blaze test`, repeatable).
     pub(crate) test_targets: std::vec::Vec<&'a str>,
     /// `--bin <name>`: binary target(s) to check and run (`blaze test`, repeatable).
@@ -761,6 +762,7 @@ impl<'a> Flags<'a> {
             select: run_package::Select::NONE,
             test_lib: false,
             test_doc: false,
+            test_inventory: false,
             test_targets: std::vec::Vec::new(),
             test_bins: std::vec::Vec::new(),
             test_fail_fast: None,
@@ -847,6 +849,7 @@ impl<'a> Flags<'a> {
             || self.select.package.is_some()
             || self.test_lib
             || self.test_doc
+            || self.test_inventory
             || self.test_fail_fast.is_some()
             || !self.test_targets.is_empty()
             || !self.test_bins.is_empty()
@@ -898,6 +901,9 @@ impl<'a> Flags<'a> {
         }
         if self.test_doc {
             out.push_str(" --doc");
+        }
+        if self.test_inventory {
+            out.push_str(" --inventory");
         }
         match self.test_fail_fast {
             Some(blaze_run::plan::FailFast::On) => out.push_str(" --fail-fast"),
@@ -1104,6 +1110,7 @@ fn parse_command_words<'a>(
     if parsed.flag("doc") {
         flags.test_doc = true;
     }
+    flags.test_inventory = parsed.flag("inventory");
     match (parsed.flag("fail-fast"), parsed.flag("no-fail-fast")) {
         (true, true) => {
             return Err(CliError::Usage("`blaze test` takes `--fail-fast` or `--no-fail-fast`, not both"));

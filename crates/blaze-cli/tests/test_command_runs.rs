@@ -179,6 +179,45 @@ fn run(dir: &Path, home: &Path, args: &[&str]) -> Said {
 }
 
 #[test]
+fn inventory_precedes_results_preserves_reuse_and_finishes_after_doctests() {
+    const DOC: &str = "/// ```\n/// assert_eq!(2 + 2, 4);\n/// ```\npub fn documented() {}\n";
+    const TESTS: &str = "#[test] fn active() {}\n#[test] #[ignore] fn deferred() {}\n";
+    const COMPLETE: &str = r#"{"event":"inventory_complete","version":1}"#;
+    fixture("test-inventory", &[("Cargo.toml", MANIFEST), ("src/lib.rs", DOC), ("tests/suite.rs", TESTS)], |dir, home| {
+        let listing = run_cmd(dir, home, "test", &["--", "--list", "--format", "json"]);
+        let inventory = |text: &str| {
+            text.lines().filter(|line| {
+                line.contains(r#""event":"empty_suite""#) ||
+                    (line.contains(r#""event":"listed"#) && !line.contains(r#""kind":"doctest""#))
+            }).map(str::to_owned).collect::<Vec<_>>()
+        };
+        let expected = inventory(&listing.stdout);
+        assert!(expected.iter().any(|row| row.contains("empty_suite")));
+        assert!(expected.iter().any(|row| row.contains("deferred")));
+        assert!(!listing.stdout.contains(COMPLETE));
+        for (ran, reused) in [(1, 0), (0, 1)] {
+            let said = run_cmd(dir, home, "test", &["--inventory"]);
+            assert_eq!(said.code, Some(0), "{}", evidence("inventory run passes", &said));
+            assert_eq!(inventory(&said.stdout), expected);
+            let listed = said.stdout.find(r#""event":"listed_summary""#).expect("inventory summary");
+            let result = said.stdout.find(r#""event":"summary""#).expect("test summary");
+            let docs = said.stdout.find(r#""event":"doctest_summary""#).expect("doctest summary");
+            assert!(listed < result && result < docs);
+            assert!(said.stdout[result..docs].contains(&format!(r#""ran":{ran},"passed":{ran},"failed":0,"reused":{reused}"#)));
+            assert_eq!(said.stdout.lines().last(), Some(COMPLETE));
+        }
+        write_source(&dir.join("tests/suite.rs"), FAIL, "failing test");
+        let failed = run_cmd(dir, home, "test", &["--inventory", "--", "--format", "json"]);
+        support::assert_exited_nonzero(failed.code, &evidence("inventory preserves failure", &failed));
+        assert!(failed.stdout.contains(r#""failed":1"#));
+        assert_eq!(failed.stdout.lines().last(), Some(COMPLETE));
+        let conflict = run_cmd(dir, home, "test", &["--inventory", "--", "--list"]);
+        support::assert_exited_nonzero(conflict.code, &evidence("cannot list and run", &conflict));
+        assert!(!conflict.stdout.contains(COMPLETE));
+    });
+}
+
+#[test]
 fn runnable_doctest_reuses_pass_until_source_or_parent_changes() {
     const DOC: &str = "/// ```\n/// assert_eq!(2 + 2, 4);\n/// ```\npub fn documented() {}\n";
     fixture("doctest-kept-result", &[("Cargo.toml", MANIFEST), ("src/lib.rs", DOC)], |dir, home| {

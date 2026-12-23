@@ -487,6 +487,9 @@ pub(crate) fn command(
     };
     let include_doctests = command == Command::Test && test_target_filter.include_doctests();
     let doc_only = command == Command::Test && test_target_filter.doc_only();
+    if doc_only && flags.test_inventory {
+        return Err(CliError::Usage("--inventory requires an ordinary test target, remove --doc"));
+    }
     let from_source = flags.prebuilt_policy == blaze_fetch::attested::PrebuiltPolicy::FromSource;
     let store_bundle = flags.dir.filter(|raw| command == Command::Run && is_store_bundle_target(raw));
     // Existing paths retain precedence. A missing bare name can resolve through the profile
@@ -763,7 +766,7 @@ pub(crate) fn command(
                             if doc_only {
                                 Ok(if standing.errors == 0 { Status::OK } else { Status::FAILED })
                             } else {
-                                run_tests(cx, standing, &pkgs, select.bin, &launch, clock, rng, phases, watch, flags.verbose, test_failure_policy, test_selection)
+                                run_tests(cx, standing, &pkgs, select.bin, &launch, clock, rng, phases, watch, flags.verbose, test_failure_policy, test_selection, flags.test_inventory)
                             }
                         }
                         Err(e) => Err(e),
@@ -788,15 +791,18 @@ pub(crate) fn command(
             started
         })
     });
-    let status = lined.map_err(CliError::RunLine)??;
+    let mut status = lined.map_err(CliError::RunLine)??;
     if include_doctests && check_errors == 0 && !check_blocked {
         let pkg_refs: std::vec::Vec<&str> = doctest_pkgs.iter().map(std::string::String::as_str).collect();
         let doc_summary = crate::doctest::run_doctests_for_checkout(
             cx, fs, env, net, host, clock, rng, out, err, phases, heap, &flags, pkg_refs.as_slice(), doc_only, test_selection,
         )?;
         if !doc_summary.ok() {
-            return Ok(Status::FAILED);
+            status = Status::FAILED;
         }
+    }
+    if flags.test_inventory && !check_blocked && check_errors == 0 {
+        out.line(cx, r#"{"event":"inventory_complete","version":1}"#).map_err(CliError::Out)?;
     }
     Ok(status)
 }
@@ -3314,8 +3320,9 @@ pub(crate) fn run_tests(
     verbose: bool,
     failure_policy: crate::code_pool::FailurePolicy,
     test_selection: Option<crate::test_args::TestSelectionMode>,
+    report_inventory: bool,
 ) -> Result<Status, CliError> {
-    let status = run_tests_status(cx, standing, packages, bin, launch, clock, rng, phases, watch, verbose, failure_policy, test_selection)?;
+    let status = run_tests_status(cx, standing, packages, bin, launch, clock, rng, phases, watch, verbose, failure_policy, test_selection, report_inventory)?;
     Ok(if status.passed() { Status::OK } else { Status::FAILED })
 }
 
@@ -3364,6 +3371,7 @@ pub(crate) fn run_tests_status(
     verbose: bool,
     failure_policy: crate::code_pool::FailurePolicy,
     test_selection: Option<crate::test_args::TestSelectionMode>,
+    report_inventory: bool,
 ) -> Result<crate::test_loop::Status, CliError> {
     let (frame, heap) = (standing.frame, standing.heap);
     let erased = blaze_own::Erased::new(frame);
@@ -3479,6 +3487,12 @@ pub(crate) fn run_tests_status(
             return Err(CliError::TestArgs);
         }
     };
+    if report_inventory {
+        if args.list {
+            return Err(CliError::Usage("--inventory runs tests and cannot be combined with --list"));
+        }
+        args.format = blaze_run::report::Format::Json;
+    }
     args.apply_selection(test_selection)?;
     let processes_env = crate::env_var(launch.env, "BLAZE_TEST_PROCESSES")?;
     let timeout_env = crate::env_var(launch.env, "BLAZE_TEST_TIMEOUT")?;
@@ -3503,9 +3517,14 @@ pub(crate) fn run_tests_status(
     let config = crate::test_loop::LoopConfig { plan, style, list: args.list, run: blaze_run::CheckoutKey(standing.root.0), suites, output: args.output_mode() };
     let asked = crate::run_ids::Asked::default();
     let mut ids_line = None;
+    let list_suites = || crate::test_drive::list(cx, &inventory.suites, config, standing.errors, &out, frame)
+        .map_err(|error| CliError::Test(blaze_own::Box::new_in(error, heap.alloc())));
     let status = if args.list {
-        crate::test_drive::list(cx, &inventory.suites, config, standing.errors, &out, frame).map_err(|error| CliError::Test(blaze_own::Box::new_in(error, heap.alloc())))?
+        list_suites()?
     } else {
+        if report_inventory {
+            list_suites()?;
+        }
         watch.see(blaze_screen::Step::Began(blaze_screen::Stage::BodyIds));
         let list = inventory.list().ok_or_else(|| CliError::Start(StartError::NoProgram))?;
         // Up front, before a body id is walked: a test program over dependencies built to abort

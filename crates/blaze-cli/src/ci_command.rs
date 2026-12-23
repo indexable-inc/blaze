@@ -1115,6 +1115,7 @@ pub(crate) fn run(
                     false,
                     crate::code_pool::FailurePolicy::KeepGoing,
                     None,
+                    false,
                 );
                 // The group is closed after `test_res` is taken apart, so a refused write never
                 // returns with the test result (and the error it may hold) still unhandled.

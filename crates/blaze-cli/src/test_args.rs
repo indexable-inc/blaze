@@ -18,7 +18,7 @@ fn test_target_filter_parses_cli_flags_and_matches_targets() {
     use bstd::io::{Io, Limits, SimWorld};
     use bstd::test::expect_ok;
 
-    let words = ["blaze", "test", "-p", "blaze-ladder", "--lib", "--test", "it_a", "--test", "it_b", "--bin", "tool", "--", "poly_canon"];
+    let words = ["blaze", "test", "--inventory", "-p", "blaze-ladder", "--lib", "--test", "it_a", "--test", "it_b", "--bin", "tool", "--", "poly_canon"];
     let mut world = SimWorld::new(1, Limits::USUAL);
     world.args = words.iter().map(|&s| s.into()).collect();
     let args = expect_ok(Io::simulated(world).need_args());
@@ -27,6 +27,7 @@ fn test_target_filter_parses_cli_flags_and_matches_targets() {
     let parsed = expect_ok(crate::parse_flags_in(&args, &frame, |p| pkgs.push(p)));
     assert_eq!(pkgs.as_slice(), &["blaze-ladder"]);
     assert_eq!(parsed.select.bin, Some("tool"));
+    assert!(parsed.test_inventory);
     assert_eq!(parsed.program.as_slice(), &["poly_canon"]);
     let filter = TestTargetFilter {
         lib: parsed.test_lib,

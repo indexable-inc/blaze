@@ -40,11 +40,12 @@ fn handOver(init: std.process.Init, argv: []const Bytes) !?[]const Bytes {
         .legacy => true,
         .normal => false,
     } else (eq(argv[0], "check") and checkOptions(argv[1..]) == null) or (eq(argv[0], "build") and commands.BuildOptions.parse(argv[1..]) == null);
-    if (!asked and !unknown and older.row(argv[0]) == null) return null;
+    const inventory = eq(argv[0], "test") and wantsInventory(argv[1..]);
+    if (!asked and !unknown and !inventory and older.row(argv[0]) == null) return null;
     const program = try std.fs.path.join(a, &.{ try std.process.executableDirPathAlloc(init.io, a), older.file });
     std.Io.Dir.cwd().access(init.io, program, .{}) catch |err| {
         if (err != error.FileNotFound) return err;
-        return if (asked) diagnose("the older compiler is not installed: {s}", .{program}) else null;
+        return if (asked or inventory) diagnose("the older compiler is not installed: {s}", .{program}) else null;
     };
     var env = try init.environ_map.clone(a);
     // Releases replace both together.
@@ -58,6 +59,18 @@ fn beforeArguments(args: []const Bytes) usize {
     return for (args, 0..) |arg, i| {
         if (eq(arg, "--")) break i;
     } else args.len;
+}
+
+// Only the release runner has the JSON event stream. Harness words belong to the executable.
+fn wantsInventory(args: []const Bytes) bool {
+    for (args[0..beforeArguments(args)]) |arg| if (eq(arg, "--inventory")) return true;
+    return false;
+}
+
+test "test inventory is a command option only" {
+    try std.testing.expect(wantsInventory(&.{ "--offline", "--inventory", "--", "--format", "json" }));
+    try std.testing.expect(!wantsInventory(&.{ "--", "--inventory" }));
+    try std.testing.expect(!wantsInventory(&.{"--offline"}));
 }
 
 fn checkOptions(args: []const Bytes) ?struct { of: Bytes, fresh: bool } {
@@ -129,6 +142,7 @@ const help =
     eval_cmd.usage ++ "\n" ++
     sig_cmd.usage ++ "\n" ++
     "blaze test [--rerun] [--why] [DIR | FILE.rs] [--bin NAME] [-- ARGS]\n" ++
+    "blaze test --inventory [DIR] [-- FILTER]   JSON v1 inventory and results (requires blaze-old)\n" ++
     "blaze mono FILE -o OUT\n" ++
     "blaze know [PATH | WORDS]\n" ++
     "blaze gpu run|emit ...\n" ++

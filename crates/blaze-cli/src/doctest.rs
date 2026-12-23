@@ -1442,6 +1442,9 @@ pub(crate) fn run_doctests_for_checkout_with_toolchain(
             return Err(CliError::TestArgs);
         }
     };
+    if flags.test_inventory {
+        test_args.format = Format::Json;
+    }
     test_args.apply_selection(test_selection)?;
 
     let mut summary = DoctestSummary { total, ..DoctestSummary::default() };

@@ -1004,6 +1004,7 @@ const TEST_FLAGS: &[FlagSpec<'static>] = &[
     FlagSpec { long: "all", help: "Force rerun of all selected tests regardless of affected cone or cached passes", .. },
     FlagSpec { long: "lib", help: "Test only this package's library unit tests", .. },
     FlagSpec { long: "doc", help: "Test only this package's library documentation", .. },
+    FlagSpec { long: "inventory", help: "Emit JSON inventory before running tests, then inventory_complete after doctests (v1)", .. },
     FlagSpec { long: "fail-fast", help: "Stop starting new tests after the first failure", .. },
     FlagSpec { long: "no-fail-fast", help: "Run all selected tests regardless of failures (default)", .. },
     FlagSpec { long: "allow-unsafe", help: "Allow `unsafe` code in tests", .. },
@@ -3665,6 +3666,7 @@ mod tests {
         assert!(help.as_str().contains("--bin <NAME>"));
         assert!(help.as_str().contains("--fail-fast"));
         assert!(help.as_str().contains("--no-fail-fast"));
+        assert!(help.as_str().contains("--inventory"));
 
         let ParseOutcome::Matched(ff) =
             must_ok(parse_in(&BLAZE_APP, &["test", "--fail-fast"], alloc))
