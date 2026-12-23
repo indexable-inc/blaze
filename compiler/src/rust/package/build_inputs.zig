@@ -47,7 +47,7 @@ const DepError = A.Error || error{
     ManifestBoolean,
     NeedWorkspace,
     MissingWorkspaceDependency,
-    GitDependency,
+    InvalidGitDependency,
     AlternateRegistry,
     ArtifactDependency,
     MissingDependencySource,
@@ -58,7 +58,15 @@ fn readDep(a: A, t: Table, dir: S, inherited: ?*const Inherited) DepError!m.Dep 
     const name = t.path[t.path.len - 1];
     const from_workspace = try boolean(t, "workspace") orelse false;
     var d: m.Dep = if (from_workspace) try (inherited orelse return error.NeedWorkspace).get(a, name) else .{ .name = name, .package = name };
-    if (t.get("git") != null) return error.GitDependency;
+    if (t.field("git")) |url| {
+        if (from_workspace or t.field("path") != null or !url.quoted or url.value.len == 0 or std.mem.indexOfAny(u8, url.value, "?#") != null) return error.InvalidGitDependency;
+        d.git = try std.mem.concat(a, u8, &.{ "git+", url.value });
+    }
+    for ([_]S{ "tag", "branch", "rev" }) |key| if (t.field(key)) |value| {
+        const source = d.git orelse return error.InvalidGitDependency;
+        if (from_workspace or !value.quoted or value.value.len == 0 or std.mem.indexOfAny(u8, value.value, "&#") != null or std.mem.indexOfScalar(u8, source, '?') != null) return error.InvalidGitDependency;
+        d.git = try std.mem.concat(a, u8, &.{ source, "?", key, "=", value.value });
+    };
     if (t.get("registry") != null or t.get("registry-index") != null) return error.AlternateRegistry;
     if (t.field("artifact") != null) return error.ArtifactDependency;
     if (t.get("package")) |s| {
@@ -67,7 +75,8 @@ fn readDep(a: A, t: Table, dir: S, inherited: ?*const Inherited) DepError!m.Dep 
     }
     if (t.get("version")) |s| d.req = s;
     if (t.get("path")) |s| d.path = try std.fs.path.resolveAlloc(a, &.{ dir, s });
-    if (!from_workspace and t.get("version") == null and d.path == null) return error.MissingDependencySource;
+    if (d.git != null and d.path != null) return error.InvalidGitDependency;
+    if (!from_workspace and t.get("version") == null and d.path == null and d.git == null) return error.MissingDependencySource;
     if (try boolean(t, "optional")) |b| d.optional = b;
     const default_features = try boolean(t, "default-features") orelse try boolean(t, "default_features");
     if (default_features) |b| d.default_features = b or (from_workspace and d.default_features);

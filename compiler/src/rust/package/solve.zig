@@ -107,6 +107,10 @@ const Solver = struct {
     fn choose(s: *Solver, provider: anytype, parent: usize, d: m.Dep, host: bool) !usize {
         const req = try sv.Req.parse(d.req);
         var path = d.path;
+        if (d.git) |source| {
+            if (comptime !std.meta.hasMethod(@TypeOf(provider), "git")) return error.UnsupportedGitDependency;
+            path = try provider.git(try s.in.lock.gitPin(d.package, source));
+        }
         if (path == null) for (s.in.patches) |patch| {
             if (!eq(patch.package, d.package)) continue;
             // Aliases can supply multiple patches for one package. Never silently

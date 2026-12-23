@@ -26,10 +26,25 @@ const Index = std.HashMapUnmanaged(Id, u32, Id.Context, 80);
 const Edge = struct { parent: u32, child: u32 };
 
 pub const Lock = struct {
+    pub const GitPin = struct { name: S, version: S, source: S, url: S, commit: S };
+    git: std.ArrayList(GitPin) = .empty,
     registry: Index = .empty,
     local: Index = .empty,
     edges: std.AutoHashMapUnmanaged(Edge, void) = .empty,
 
+    pub fn gitPin(self: *const Lock, name: S, source: S) !GitPin {
+        var found: ?GitPin = null;
+        for (self.git.items) |pin| {
+            if (!std.mem.eql(u8, name, pin.name) or !std.mem.eql(u8, source, pin.source)) continue;
+            if (found != null) return error.AmbiguousGitPin;
+            if (std.mem.indexOf(u8, source, "?rev=")) |i| {
+                const rev = source[i + 5 ..];
+                if (rev.len == pin.commit.len and !std.mem.eql(u8, rev, pin.commit)) return error.GitRevisionMismatch;
+            }
+            found = pin;
+        }
+        return found orelse error.MissingGitPin;
+    }
     pub fn contains(self: *const Lock, name: S, version: S) bool {
         return self.registry.contains(.{ .name = name, .version = version });
     }
@@ -68,7 +83,11 @@ pub const Lock = struct {
             const source = try manifest.Source.parse(p.source);
             if (source) |s| switch (s) {
                 .registry => |r| if (!r.crates_io) continue,
-                .git => continue,
+                .git => |g| {
+                    const raw_source = p.source.?;
+                    try result.git.append(a, .{ .name = p.name, .version = p.version, .source = raw_source[0 .. raw_source.len - g.commit.len - 1], .url = g.url, .commit = g.commit });
+                    continue;
+                },
             };
             const table = if (source != null) &result.registry else &result.local;
             const entry = try table.getOrPut(a, id);
