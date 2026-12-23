@@ -536,6 +536,26 @@ pub const Plan = struct {
         for (x.errors) |e| if (e) |err| return err;
     }
 
+    /// Gives `u`, which is unit `index`, what its build script left.
+    fn scripted(p: *const Plan, a: A, u: *Unit, index: usize) !?@import("host/mod.zig").Output {
+        const script = u.build_script orelse return null;
+        if (script >= index or p.units[script].target.kind != .build) return error.InvalidBuildOrder;
+        const output = (if (script < p.scripts.len) p.scripts[script] else null) orelse return if (p.scoring) null else error.MissingBuildScriptOutput;
+        u.* = try output.apply(a, u.*);
+        return output;
+    }
+
+    fn expander(p: *const Plan, a: A, built: []const ?*const Crate, index: usize, u: Unit, given: ?@import("host/mod.zig").Output) !?@import("names/proc.zig").Expander {
+        return if (p.macros) |m| try m.expander(a, p.units, built, index, u.env, given) else null;
+    }
+
+    /// Answers the macro calls of unit `index` as when the unit is read. `built` has all that it depends on.
+    pub fn answering(p: *const Plan, a: A, built: []const ?*const Crate, index: usize) !?@import("names/proc.zig").Expander {
+        var u = p.units[index];
+        const given = try p.scripted(a, &u, index);
+        return p.expander(a, built, index, u, given);
+    }
+
     /// Reads only what `index` depends on, so any thread can ask once those are built.
     fn options(p: *Plan, s: anytype, index: usize, id: usize, read: Read) !names.Options {
         var u = p.units[index];
@@ -550,17 +570,8 @@ pub const Plan = struct {
             .edition = u.edition,
             .name = u.crate_name,
         };
-        var given: ?@import("host/mod.zig").Output = null;
-        if (u.build_script) |script| {
-            if (script >= index or p.units[script].target.kind != .build) return error.InvalidBuildOrder;
-            const output = if (script < p.scripts.len) p.scripts[script] else null;
-            given = output;
-            if (output) |o| {
-                u = try o.apply(s.a, u);
-            } else if (!p.scoring) {
-                return error.MissingBuildScriptOutput;
-            } else for (p.reviewed) |facts| try facts.apply(s.a, &u, p.units[script], read);
-        }
+        const given = try p.scripted(s.a, &u, index);
+        if (given == null) if (u.build_script) |script| for (p.reviewed) |facts| try facts.apply(s.a, &u, p.units[script], read);
         const a = s.a;
         var deps: std.ArrayList(names.Dependency) = .empty;
         for (u.dependencies) |dep| {
@@ -607,7 +618,7 @@ pub const Plan = struct {
             .links = links.items,
             .link_dirs = link_dirs.items,
             .env = env,
-            .expander = if (p.macros) |m| try m.expander(a, p.units, p.built, index, u.env, given) else null,
+            .expander = try p.expander(a, p.built, index, u, given),
             .name = u.crate_name,
             .harness = u.harness,
             .published = u.package.checksum != null,

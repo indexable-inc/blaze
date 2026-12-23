@@ -620,23 +620,33 @@ const Small = struct {
     }
     /// `a` keeps all of it.
     fn facts(a: A, source: []const u8, edited: ?[]const u8) !Facts {
+        return with(a, source, edited, false);
+    }
+    /// `macros`: it uses a crate `m` with those of `Fake`.
+    fn with(a: A, source: []const u8, edited: ?[]const u8, macros: bool) !Facts {
         const Session = @import("session.zig").Session;
         text = source;
         const s = try a.create(Session);
         s.* = try .init(a, &.{});
-        const c = try s.add(.{ .symbols = s.symbols, .id = @fromBackingInt(0), .name = "small", .file = "file", .read = read, .edition = .rust2021, .again = edited != null });
+        const proc = @import("names/proc.zig");
+        const fake = try a.create(proc.Fake);
+        fake.* = .{ .a = a };
+        const expander: ?proc.Expander = if (macros) .{ .context = fake, .run = proc.Fake.run } else null;
+        const deps = try a.alloc(@import("names/crate.zig").Dependency, @intFromBool(macros));
+        for (deps) |*dep| dep.* = .{ .name = "m", .crate = try s.add(.{ .symbols = s.symbols, .id = @fromBackingInt(0), .name = "m", .file = proc.Fake.macros, .read = proc.Fake.read, .edition = .rust2021 }) };
+        const c = try s.add(.{ .symbols = s.symbols, .id = @fromBackingInt(@as(u32, @intFromBool(macros))), .deps = deps, .expander = expander, .name = "small", .file = "file", .read = read, .edition = .rust2021, .again = edited != null });
         if (edited) |after| {
             const splice = @import("names/splice.zig");
             try splice.prepare(a, @constCast(c), &.empty);
             var scratch: @import("scratch.zig").Scratch = .init(a);
-            const out = try splice.into(a, &scratch, @constCast(c), &.{c}, try .of(a, &.{c}), &.{.{ .buffer = @fromBackingInt(0), .src = after }});
+            const out = try splice.into(a, &scratch, @constCast(c), &.{c}, try .of(a, &.{c}), expander, &.{.{ .buffer = @fromBackingInt(0), .src = after }});
             functions = out.functions;
             gone = out.gone;
         }
         const db = try a.create(Database);
         db.* = try s.queries(1);
         if (edited != null) for (gone) |d| {
-            db.definitions[d.index] = .none;
+            db.definitions[db.offsets[d.crate] + d.index] = .none;
         };
         var q = db.worker(a, 0);
         try q.buildIndex();
@@ -702,6 +712,61 @@ test "rust.facts an edit changes the parts that it is in and nothing else" {
         };
         for (new.names, new.db.definitions) |name, d| if (at.contains(name) and item(new.db.crates[0], d)) try out.print(a, " +{s}", .{try Small.path(a, new.db, d)});
         try t.expectEqualStrings(case[2], std.mem.trim(u8, out.items, " "));
+    }
+}
+
+test "rust.facts an edited body with calls of procedural macros says the same as one that is read again" {
+    const t = std.testing;
+    const base =
+        \\#![no_core]
+        \\#[lang="sized"] trait Sized {} #[lang="copy"] trait Copy {} trait T { fn t(&self) -> u8 { 9 } }
+        \\macro_rules! made { ($n:ident) => { mod util { m::build!{ pub(super) enum Out { $n, Off } pub(super) type Mask = u8; } } use util::Out; } }
+        \\m::build!{ struct Before; }
+        \\fn one() -> u8 { m::build!(7) }
+        \\fn two(a: u8) -> u8 { let b = a; made!(On); let o = Out::On; b }
+        \\fn three() -> u8 { 3 }
+    ;
+    for ([_]struct { []const u8, []const u8, bool }{
+        // The same input, and another.
+        .{ "m::build!(7)", "let x = 1; m::build!(7)", true },
+        .{ "m::build!(7)", "m::build!(8)", true },
+        .{ "let b = a; made!", "let b = 1; let c = b; made!", true },
+        .{ "let o = Out::On", "let o = Out::Off; let m: util::Mask = 1", true },
+        .{ "made!(On); let o = Out::On; b", "a", true },
+        .{ "{ 3 }", "{ m::build!{ struct A; impl T for A { fn t(&self) -> u8 { m::build!(1) } } fn f() -> u8 { 2 } } A.t() }", true },
+        .{ "{ 3 }", "{ made!(X); let m::build!(y) = 3; let z: m::build!(u8) = y; z }", true },
+        // It says no.
+        .{ "{ 3 }", "{ m::broken!{} }", true },
+        // An item that a macro replaces, and a derive.
+        .{ "{ 3 }", "{ #[m::wrap] struct A; 3 }", false },
+        .{ "{ 3 }", "{ #[derive(m::Show)] struct A; 3 }", false },
+        .{ "{ 3 }", "{ m::build!{ #[derive(m::Show)] struct A; } 3 }", false },
+    }) |case| {
+        var arena = std.heap.ArenaAllocator.init(t.allocator);
+        defer arena.deinit();
+        const a = arena.allocator();
+        errdefer std.debug.print("{s} -> {s}\n", .{ case[0], case[1] });
+        try t.expectEqual(1, std.mem.count(u8, base, case[0]));
+        const after = try std.mem.replaceOwned(u8, a, base, case[0], case[1]);
+        if (!case[2]) {
+            try t.expectError(error.NotSpliced, Small.with(a, base, after, true));
+            continue;
+        }
+        const new = try Small.with(a, after, null, true);
+        const put = try Small.with(a, base, after, true);
+        var at: IdMap(u128, usize) = .empty;
+        for (new.names, 0..) |name, i| if (new.db.definitions[i] != Def.none) try t.expect(try at.fetchPut(a, name, i) == null);
+        for (put.names, put.db.definitions, 0..) |name, d, i| if (d != Def.none) {
+            const j = at.fetchRemove(name) orelse return error.UnknownName;
+            try t.expectEqualSlices(u128, new.digests[j.value * parts ..][0..parts], put.digests[i * parts ..][0..parts]);
+        };
+        try t.expectEqual(0, at.count());
+        const faults = .{ new.db.crates[1].faults(), put.db.crates[1].faults() };
+        try t.expectEqual(faults[0].len, faults[1].len);
+        for (faults[0], faults[1]) |x, y| {
+            try t.expectEqual(x.code, y.code);
+            try t.expectEqualStrings(x.text, y.text);
+        }
     }
 }
 

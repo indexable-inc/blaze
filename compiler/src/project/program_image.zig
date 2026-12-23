@@ -132,13 +132,23 @@ pub const Program = struct {
         var gone: std.ArrayList(session.Def) = .empty;
         var around: std.ArrayList(session.Def) = .empty;
         var found: usize = 0;
-        if (texts.count() != 0) for (own) |c| {
+        const built = try a.dupe(?*const names.Crate, plan.built);
+        const units = try a.alloc(usize, own.len);
+        var at: usize = 0;
+        for (built, plan.needed, 0..) |*to, needed, i| if (needed and to.* == null) {
+            if (at == own.len) return error.InvalidCrateOrder;
+            to.* = own[at];
+            units[at] = i;
+            at += 1;
+        };
+        if (at != own.len) return error.InvalidCrateOrder;
+        if (texts.count() != 0) for (own, units) |c, unit| {
             const crate = @constCast(c);
             var all: std.ArrayList(splice.File) = .empty;
             var it = crate.texts.iterator();
             while (it.next()) |e| if (texts.get(e.value_ptr.file)) |src| try all.append(a, .{ .buffer = e.key_ptr.*, .src = src });
             if (all.items.len != 0) {
-                const out = try splice.into(a, &scratch, crate, own, root.written, all.items);
+                const out = try splice.into(a, &scratch, crate, own, root.written, try plan.answering(a, built, unit), all.items);
                 found += all.items.len;
                 try edited.appendSlice(a, out.functions);
                 if (edited.items.len > most(root.base.bodies)) return error.NotSpliced;
@@ -171,13 +181,7 @@ pub const Program = struct {
             try p.witness.files.put(p.witness.a, file.path, if (row.kind == .missing) null else row.is);
         };
         for (witness.files.keys(), witness.files.values()) |file, is| try p.witness.files.put(p.witness.a, file, is);
-        var at: usize = 0;
-        for (plan.built, plan.needed) |*built, needed| if (needed and built.* == null) {
-            if (at == own.len) return error.InvalidCrateOrder;
-            built.* = own[at];
-            at += 1;
-        };
-        if (at != own.len) return error.InvalidCrateOrder;
+        @memcpy(plan.built, built);
         try front.crates.appendSlice(front.a, own);
         front.global = root.global;
         p.own.edit = .{ .base = &root.base, .edited = edited.items, .added = added.items, .gone = gone.items, .around = around.items, .sought = sought };

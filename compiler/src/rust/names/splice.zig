@@ -277,9 +277,11 @@ const Edit = struct { of: Body, from: u32, to: u32, new: ?struct { slot: Slot, n
 /// What a buffer of the crate comes from now.
 pub const File = struct { buffer: ids.Buffer, src: Str };
 
-/// `program` are its crates, `written` is what stood in them, and `keep` lives as long as they are used.
-pub fn into(keep: A, scratch: *Scratch, c: *Crate, program: []const *const Crate, written: Written, changed: []const File) !Out {
-    if (c.lost) return error.NotSpliced;
+/// `program` are its crates, `written` is what stood in them, `macros` answers the calls of procedural macros, and `keep`
+/// lives as long as they are used.
+pub fn into(keep: A, scratch: *Scratch, c: *Crate, program: []const *const Crate, written: Written, macros: ?@import("proc.zig").Expander, changed: []const File) !Out {
+    // Where a macro remembers calls, those behind an edited one can get another answer.
+    if (c.lost or c.remembered) return error.NotSpliced;
     const top = scratch.mark();
     defer scratch.rewind(top);
     const a = scratch.allocator();
@@ -319,9 +321,10 @@ pub fn into(keep: A, scratch: *Scratch, c: *Crate, program: []const *const Crate
     c.reader = .items;
     c.options.read = unread;
     c.options.queue = null;
-    c.options.expander = null;
+    c.options.expander = macros;
     c.options.lane = null;
     defer {
+        c.options.expander = null;
         c.work = undefined;
         c.table.a = undefined;
         c.table.noting = false;
@@ -386,7 +389,7 @@ pub fn into(keep: A, scratch: *Scratch, c: *Crate, program: []const *const Crate
     // A name that is nowhere is a fault as in a new crate. What leaves the crate open says so there.
     const faults = c.issues.items[before.faults..];
     for (faults) |f| if (f.code.state() != .wrong) return error.NotSpliced;
-    if (c.raw.items.len != 0 or c.lost or !std.mem.eql(u8, &c.included, &before.included) or (faults.len == 0 and c.total - c.resolved != before.open))
+    if (c.raw.items.len != 0 or c.lost or c.remembered or !std.mem.eql(u8, &c.included, &before.included) or (faults.len == 0 and c.total - c.resolved != before.open))
         return error.NotSpliced;
     return .{ .functions = functions.items, .nested = nested.items, .added = added.items, .gone = gone.items, .around = around.items };
 }

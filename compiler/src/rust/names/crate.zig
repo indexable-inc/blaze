@@ -195,6 +195,8 @@ pub const Crate = struct {
     foreign: List(?*const Crate) = .empty,
     /// Which of `foreign` a program of this crate holds: not what a crate of procedural macros uses to run.
     loaded: List(bool) = .empty,
+    /// A call in it changed what the macros of a crate remember, so the answer of each call can follow from those before it.
+    remembered: bool = false,
     /// It has procedural macros, so a crate that uses it gets nothing else of it.
     procedural: bool = false,
     matchers: Map(Arm, @import("match.zig").Matcher) = .empty,
