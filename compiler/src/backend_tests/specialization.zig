@@ -189,3 +189,11 @@ test "neural backend poly dedup pins observable function identities" {
     const idx = std.mem.indexOfScalar(ir_ssa.Op, addr.insts.items(.op), .fn_ptr) orelse return error.MissingAddress;
     try equal(@as(u32, 1), addr.insts.items(.aux)[idx]);
 }
+
+test "poly dedup keeps distinct profile counts" {
+    const poly = @import("../ir/opt/poly_dedup.zig");
+    const f: ir_ssa.Function = .{ .name = "body", .profile_count = 1 };
+    var hot = f;
+    hot.profile_count = 1 + (@as(u64, 1) << 40);
+    try std.testing.expect(!std.mem.eql(u8, &poly.valId(&f), &poly.valId(&hot)));
+}
