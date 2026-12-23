@@ -2671,6 +2671,16 @@ test "rust.flow a type written in a body is well formed" {
     });
 }
 
+test "rust.flow rust.flow a bound for every lifetime asks for the longest one" {
+    try sources(false, [_]struct { []const u8, u16 }{
+        .{ "fn f<'a>(x:&'a u8){t(x)} fn t<T>(_:T) where for<'b> T:'b{}", 1 },
+        .{ "fn f<T>(x:T){t(x)} fn t<T>(_:T) where for<'b> T:'b{}", 1 },
+        .{ "fn f<T:'static>(x:T){t(x)} fn t<T>(_:T) where for<'b> T:'b{}", 0 },
+        .{ "fn f(x:&'static u8){t(x)} fn t<T>(_:T) where for<'b> T:'b{}", 0 },
+        .{ "fn f<'a>(x:&'a u8){let g=||t(x); g()} fn t<T>(_:T) where for<'b> T:'b{}", 1 },
+    });
+}
+
 test "rust.flow an object owes the bounds of the items that it lists" {
     try sources(false, [_]struct { []const u8, u16 }{
         .{ "fn f(p:&mut dyn Pa<U=Bx<dyn Un>>)->u8 {p.go()} trait Un:'static{} struct Bx<T:?S>(*const T); impl Un for Bx<dyn Un>{} trait Pa{type U:Un; fn go(&mut self)->u8;}", 0 },

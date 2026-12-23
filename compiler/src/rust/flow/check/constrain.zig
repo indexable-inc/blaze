@@ -898,7 +898,7 @@ pub fn Constraints(comptime Q: type) type {
             for (args) |*arg| {
                 arg.* = .of(.region, try s.term(switch (how) {
                     .fresh => try s.node(),
-                    .every => try s.placeholder(null),
+                    .every => try s.placeholder(.lifetime),
                     .typed => try s.placeholder(.mismatched),
                     .static => static,
                 }));
