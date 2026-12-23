@@ -203,7 +203,6 @@ fn rustSource(d: *Dev, c: Package, work: S, crates: S, source: S) !S {
             return std.mem.concat(d.a, u8, &.{
                 "use core::marker::PhantomData;\n",
                 try section(int, "pub struct Cast<", ";\n", .through),
-                try section(int, "#[inline(always)]\nconst fn resize_le<", "\n}\n", .through),
                 try section(widen, "impl Cast<u32, usize> {", "\n}\n", .through),
                 try section(leb, "#[inline]\n#[must_use]\npub const fn len_u64(", "\n}\n", .through),
                 source,
