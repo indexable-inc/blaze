@@ -64,6 +64,12 @@ const Uses = struct {
         try self.result(val, use_blk);
     }
 
+    // Callers check side table ranges before walking argument lists.
+    inline fn operands(self: *const Uses, i: ValueId, block: BlockId) ValidateError!void {
+        var inputs = self.func.operands(i);
+        while (inputs.next()) |input| try self.check(i, block, input.value);
+    }
+
     /// Phi operands are used on incoming edges, including the normal edge of an unwind.
     fn phi(self: *const Uses, i: ValueId, block: BlockId, seen: []u32, live_preds: usize) ValidateError!void {
         const func = self.func;
@@ -297,8 +303,7 @@ pub fn validateFuncWithScratch(scratch: Allocator, func: *const Function, module
                 .fcmp_le,
                 => {
                     if (reachable) {
-                        try uses.check(i, b_idx, lhss[i]);
-                        try uses.check(i, b_idx, rhss[i]);
+                        try uses.operands(i, b_idx);
                         const left = tys[lhss[i]];
                         const right = tys[rhss[i]];
                         const fp = switch (op) {
@@ -320,9 +325,7 @@ pub fn validateFuncWithScratch(scratch: Allocator, func: *const Function, module
                 },
                 .select, .memchr => {
                     if (reachable) {
-                        try uses.check(i, b_idx, lhss[i]);
-                        try uses.check(i, b_idx, rhss[i]);
-                        try uses.check(i, b_idx, auxs[i]);
+                        try uses.operands(i, b_idx);
                         if (op == .select and !tys[lhss[i]].isInt()) return error.TypeMismatch;
                     }
                 },
@@ -349,15 +352,13 @@ pub fn validateFuncWithScratch(scratch: Allocator, func: *const Function, module
                 },
                 .store8, .store16, .store32, .store64 => {
                     if (reachable) {
-                        try uses.check(i, b_idx, lhss[i]);
-                        try uses.check(i, b_idx, rhss[i]);
+                        try uses.operands(i, b_idx);
                         if (!tys[lhss[i]].isIntOrPtr() or (!tys[rhss[i]].isIntOrPtr() and !tys[rhss[i]].isFloat())) return error.TypeMismatch;
                     }
                 },
                 .gep, .sfi_store8, .sfi_store64 => {
                     if (reachable) {
-                        try uses.check(i, b_idx, lhss[i]);
-                        try uses.check(i, b_idx, rhss[i]);
+                        try uses.operands(i, b_idx);
                     }
                 },
                 .fn_ptr => {
@@ -377,7 +378,6 @@ pub fn validateFuncWithScratch(scratch: Allocator, func: *const Function, module
                     if (reachable) try checkQuads(tys, args);
                     if (op == .call_indirect) {
                         if (argc > ssa.MAX_PARAMS) return error.CallArgCountMismatch;
-                        try uses.check(i, b_idx, callee);
                     } else if (module_opt) |m| {
                         if (callee >= m.functions.items.len) return error.InvalidCallTarget;
                         if (m.functions.items[callee].convention != .system) return error.InvalidCallTarget;
@@ -385,13 +385,12 @@ pub fn validateFuncWithScratch(scratch: Allocator, func: *const Function, module
                         if (!free and (pair or m.functions.items[callee].ret_type.isPair()) and ty != m.functions.items[callee].ret_type) return error.TypeMismatch;
                         if (!free and argc - @intFromBool(pair) != m.functions.items[callee].param_count) return error.CallArgCountMismatch;
                     }
-                    for (args) |a| try uses.check(i, b_idx, a);
+                    try uses.operands(i, b_idx);
                 },
                 .v128 => {
                     const vector = ssa.VectorOp.decode(auxs[i]) orelse return error.TypeMismatch;
                     const lane = vector.packet() orelse return error.TypeMismatch;
-                    try uses.check(i, b_idx, lhss[i]);
-                    try uses.check(i, b_idx, rhss[i]);
+                    try uses.operands(i, b_idx);
                     if (ty != lane or tys[lhss[i]] != lane or tys[rhss[i]] != lane) return error.TypeMismatch;
                 },
                 .syscall, .vector => {
@@ -419,7 +418,7 @@ pub fn validateFuncWithScratch(scratch: Allocator, func: *const Function, module
                         if (argc != 2) return error.CallArgCountMismatch;
                         if (ty != .u64) return error.TypeMismatch;
                     }
-                    if (reachable) for (func.callArgsOf(i)) |a| try uses.check(i, b_idx, a);
+                    if (reachable) try uses.operands(i, b_idx);
                 },
                 .copy, .sfi_load8, .sfi_load64 => if (reachable) try uses.check(i, b_idx, lhss[i]),
             }

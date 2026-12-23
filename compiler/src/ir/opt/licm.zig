@@ -14,6 +14,12 @@ pub fn runLicm(allocator: Allocator, func: *ssa.Function) !bool {
     return runLicmWithScratch(allocator, func, arena.allocator());
 }
 
+fn invariantOperands(inst: ssa.Inst, owner: []const ssa.BlockId, inside: l1.DenseBitset) bool {
+    var inputs = inst.directOperands();
+    while (inputs.next()) |input| if (inside.get(owner[input.value])) return false;
+    return true;
+}
+
 fn earlier(nums: []const u32, a: u32, b: u32) bool {
     return nums[a] < nums[b];
 }
@@ -96,11 +102,7 @@ pub fn runLicmWithFacts(_: Allocator, func: *ssa.Function, scratch: Allocator, c
             while (instructions.next()) |i| {
                 const inst = func.insts.get(i);
                 const invariant = switch (inst.op) {
-                    .const_u64, .fn_ptr, .str_ptr, .global_addr, .extern_addr, .thread_addr => true,
-                    .fneg, .fsqrt, .reinterpret, .float_resize, .u64_to_f64, .i64_to_f64, .f64_to_u64, .f64_to_i64 => !inside.get(owner[inst.lhs]),
-                    .add, .sub, .mul, .umulh, .smulh, .adds_c, .subs_b, .bit_and, .bit_or, .bit_xor, .shl, .lsr, .asr, .cmp_eq, .cmp_ne, .cmp_lt, .cmp_le, .cmp_ult, .cmp_ule, .gep, .fadd, .fsub, .fmul, .fdiv, .fcmp_eq, .fcmp_ne, .fcmp_lt, .fcmp_le => !inside.get(owner[inst.lhs]) and !inside.get(owner[inst.rhs]),
-                    .select => !inside.get(owner[inst.lhs]) and !inside.get(owner[inst.rhs]) and !inside.get(owner[inst.aux]),
-                    .udiv, .sdiv, .urem => read_only and b == mandatory and !inside.get(owner[inst.lhs]) and !inside.get(owner[inst.rhs]),
+                    .udiv, .sdiv, .urem => read_only and b == mandatory and invariantOperands(inst, owner, inside),
                     .load8, .load16, .load32, .load64 => blk: {
                         if (inside.get(owner[inst.lhs]) or writes == null or !writes.?.unchanged(func, inst)) break :blk false;
                         if (b == mandatory) break :blk true;
@@ -109,7 +111,8 @@ pub fn runLicmWithFacts(_: Allocator, func: *ssa.Function, scratch: Allocator, c
                         break :blk ptr < ops.len and ops[ptr] == .stack_alloc and
                             @as(u64, inst.rhs) + inst.op.accessWidth() <= func.insts.items(.lhs)[ptr];
                     },
-                    else => false,
+                    .v128 => false,
+                    else => inst.op.isPureValue() and invariantOperands(inst, owner, inside),
                 };
                 if (!invariant) {
                     // Even a disjoint store before a fault must remain observable.

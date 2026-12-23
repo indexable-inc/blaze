@@ -214,24 +214,29 @@ pub fn optimizePass(comptime level: OptLevel, allocator: Allocator, func: *Funct
                     scalar.address(i, &auxs[i]);
                     rhss[i] = canonical[rhss[i]];
                 },
-                .atomic_load, .sfi_load8, .sfi_load64, .branch => {
-                    lhss[i] = canonical[lhss[i]];
-                },
-                .ret => {
-                    if (lhss[i] != NONE) lhss[i] = canonical[lhss[i]];
-                },
-                .atomic_store, .atomic_rmw_add, .atomic_rmw_sub, .atomic_rmw_xchg, .atomic_rmw_and, .atomic_rmw_or, .atomic_rmw_xor, .sfi_store8, .sfi_store64 => {
-                    lhss[i] = canonical[lhss[i]];
-                    rhss[i] = canonical[rhss[i]];
-                },
-                .atomic_cas, .memchr => {
-                    lhss[i] = canonical[lhss[i]];
-                    rhss[i] = canonical[rhss[i]];
-                    auxs[i] = canonical[auxs[i]];
-                },
-                .call, .call_indirect, .syscall, .vector => {
-                    if (op == .call_indirect) auxs[i] = canonical[auxs[i]];
-                    for (func.mutableCallArgs(i)) |*a| a.* = canonical[a.*];
+                .atomic_load,
+                .sfi_load8,
+                .sfi_load64,
+                .branch,
+                .ret,
+                .atomic_store,
+                .atomic_rmw_add,
+                .atomic_rmw_sub,
+                .atomic_rmw_xchg,
+                .atomic_rmw_and,
+                .atomic_rmw_or,
+                .atomic_rmw_xor,
+                .sfi_store8,
+                .sfi_store64,
+                .atomic_cas,
+                .memchr,
+                .call,
+                .call_indirect,
+                .syscall,
+                .vector,
+                => {
+                    var inputs = func.operands(i);
+                    while (inputs.next()) |input| input.set(func, i, canonical[input.value]);
                 },
                 .param, .argument_area, .stack_alloc, .block, .trap, .jump, .unwind, .caught, .atomic_fence, .nop => {},
             }
