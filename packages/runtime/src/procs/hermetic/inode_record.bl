@@ -566,9 +566,8 @@ impl<'a> DirInodeRecordIo<'a> {
     fn sub_cx(&self) -> Result<crate::cx::Cx, Fault> {
         let left = super::remaining_for_cx(self.cx)
             .map_err(|why| Fault::HostStopped { call: "elf inode record context", why })?;
-        let world = self.dir.world();
-        let deadline = blaze_core::wait::Deadline::after(world.now(), left);
-        Ok(self.cx.on_beside(blaze_own::Share::share(world), deadline))
+        self.dir.child_context(self.cx, left)
+            .map_err(|why| Fault::HostStopped { call: "elf inode record context", why })
     }
 }
 

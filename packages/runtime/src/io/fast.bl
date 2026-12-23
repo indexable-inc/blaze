@@ -12,7 +12,7 @@
 //!   and every effect keeps its queue, so the simulation still reorders, fails and crashes
 //!   each one. Its behaviour is the one it had before this file.
 //!
-//! What still waits, and its bound: a queued effect is waited for by `Cx::wait`, with its
+//! What still waits, and its bound: a queued effect is waited for by `Io::wait`, with its
 //! deadline and its span, as before. An inline call is not cancellable: the context's deadline
 //! is looked at before it, and it is one the kernel answers without waiting for another
 //! process or an event (blaze-core's table says each, and its one unbounded case, a FIFO), its
@@ -435,7 +435,7 @@ impl Io {
                 });
                 let tag = stamped.tag();
                 self.hand_over(world, stamped);
-                cx.wait(self, tag, Ends::Once)
+                self.wait(cx, tag, Ends::Once)
             }
         }
     }
@@ -466,7 +466,7 @@ impl Io {
                         world.next += 1;
                         *queued.tag_mut() = tag;
                         self.hand_over(world, queued);
-                        cx.wait(self, tag, Ends::Once)
+                        self.wait(cx, tag, Ends::Once)
                     }
                 };
             }
@@ -479,7 +479,7 @@ impl Io {
             if inline_op(&stamped).is_none() {
                 let tag = stamped.tag();
                 self.hand_over(world, stamped);
-                return cx.wait(self, tag, Ends::Once);
+                return self.wait(cx, tag, Ends::Once);
             }
             drop(world);
             return match files.perform_now(stamped) {
@@ -491,7 +491,7 @@ impl Io {
                 Now::Queue(queued) => {
                     let tag = queued.tag();
                     self.hand_over(self.lock_urgent(), queued);
-                    cx.wait(self, tag, Ends::Once)
+                    self.wait(cx, tag, Ends::Once)
                 }
             };
         }
@@ -500,7 +500,7 @@ impl Io {
         if inline_op(&effect).is_none() {
             let tag = effect.tag();
             self.hand_over(world, effect);
-            return cx.wait(self, tag, Ends::Once);
+            return self.wait(cx, tag, Ends::Once);
         }
         drop(world);
         match files.perform_now(effect) {
@@ -512,7 +512,7 @@ impl Io {
             Now::Queue(effect) => {
                 let tag = effect.tag();
                 self.hand_over(self.lock_urgent(), effect);
-                cx.wait(self, tag, Ends::Once)
+                self.wait(cx, tag, Ends::Once)
             }
         }
     }
@@ -569,7 +569,7 @@ impl Io {
             // the simulation's, which keeps them to reorder and tear.
             let owned = bytes.to_vec();
             let tag = self.submit(|tag| as_effect(owned, tag));
-            return cx.wait(self, tag, Ends::Once);
+            return self.wait(cx, tag, Ends::Once);
         };
         {
             let mut world = self.lock_urgent();

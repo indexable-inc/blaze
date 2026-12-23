@@ -1,9 +1,0 @@
-[package]
-name = "blaze-view"
-version = "0.1.0"
-edition = "blaze-2027"
-publish = false
-description = "Read model replies and show session events within a token budget"
-
-[dependencies]
-blaze-session = { path = "../session" }

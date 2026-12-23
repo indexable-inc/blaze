@@ -109,8 +109,9 @@ pub const Batch = struct {
             var p: e.Problem = .{ .message = try b.a.dupe(u8, fault.message), .code = if (fault.code) |code| try b.a.dupe(u8, code) else null, .at = b.location(compiler, plan.body, fault.cell, start, fault.end orelse start) };
             if (fault.related) |other| {
                 const offset = fault.related_offset orelse 0;
-                const notes = try b.a.alloc(e.Note, 1);
+                const notes = try b.a.alloc(e.Note, if (fault.earlier != null) 2 else 1);
                 notes[0] = .{ .at = b.location(compiler, plan.body, other, offset, offset), .text = "related" };
+                if (fault.earlier) |prev| notes[1] = .{ .at = b.location(compiler, plan.body, prev.cell, prev.offset, prev.offset), .text = "earlier site" };
                 p.also = notes;
             }
             if (i < rows.len) {

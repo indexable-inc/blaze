@@ -16,7 +16,7 @@ use blaze_own::Vec as OwnVec;
 use super::{Fs, Meta};
 use blaze_stop::Stopped;
 use blaze_path::Path;
-use crate::{Plant, cx::Cx, io::Io, mem::Bytes};
+use crate::{fs::Plant, cx::Cx, io::Io, mem::Bytes};
 
 /// One folder above the start folder, from [`Fs::ancestors_in`]: read-only.
 #[derive(Clone)] // clone: authority held, refcounts
@@ -140,7 +140,7 @@ impl Fs {
     /// The driver's answer: the folders above, cut to the granted top.
     fn asked(&self, cx: &Cx) -> Result<Ancestors, AncestorError> {
         let io = &self.io;
-        let most = if io.plant() == Plant::AncestorsUnbounded { u8::MAX } else { io.above_most() };
+        let most = if io.control::<Plant>() == Plant::AncestorsUnbounded { u8::MAX } else { io.above_most() };
         let failed = |kind| AncestorError { path: AboveShown::FOLDERS, kind };
         let done = io.call(cx, |tag| Effect::Ancestors { most, tag }).map_err(|it| failed(AncestorKind::Stopped(it)))?;
         if let Done::Ancestors(ancestors) = done {
