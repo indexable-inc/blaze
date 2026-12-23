@@ -759,11 +759,12 @@ test "rust.ext_named a default and separate arguments emit the same AArch64 inst
     const a = arena.allocator();
     const main = "#[unsafe(no_mangle)] pub extern \"C\" fn main(x: i32, _: *const u8) -> i32 { ";
     const native = @import("../../codegen/native.zig");
-    var words: [2]std.EnumArray(native.Goal, []const u32) = undefined;
+    var words: [3]std.EnumArray(native.Goal, []const u32) = undefined;
     for ([_][]const u8{
         // A record has its fields in the order of their names (design/records.md), and travels in the registers of that order.
         "fn pick(hide: bool, value: i32) -> i32 { if hide { 0 } else { value } }" ++ main ++ "pick(false, x) }",
         "fn pick(opts: (value: i32, hide: bool = false)) -> i32 { if opts.hide { 0 } else { opts.value } }" ++ main ++ "pick((value: x)) }",
+        "fn pick(opts: (value: i32, hide: bool)) -> i32 { if opts.hide { 0 } else { opts.value } }" ++ main ++ "pick((value: x, hide: false)) }",
     }, &words) |src, *result| {
         var out: mono.Product = .{};
         try compile.singleEdition(a, try std.mem.concat(a, u8, &.{ items, src }), null, &out, .blaze);
@@ -773,14 +774,10 @@ test "rust.ext_named a default and separate arguments emit the same AArch64 inst
         }
     }
     for (std.enums.values(native.Goal)) |goal| {
-        errdefer std.debug.print("goal {t}: {any} and {any}\n", .{ goal, words[0].get(goal), words[1].get(goal) });
-        const separate, const default = .{ words[0].get(goal), words[1].get(goal) };
-        if (goal != .build) {
-            try std.testing.expectEqualSlices(u32, separate, default);
-            continue;
-        }
-        // Without optimization `pick` stays a function, and it masks a scalar parameter on entry but not the fields of
-        // a record. So the callers are the same and the function with the default is the shorter one.
+        errdefer std.debug.print("goal {t}: {any}, {any} and {any}\n", .{ goal, words[0].get(goal), words[1].get(goal), words[2].get(goal) });
+        const separate, const default, const written = .{ words[0].get(goal), words[1].get(goal), words[2].get(goal) };
+        try std.testing.expectEqualSlices(u32, written, default);
+        // `pick` masks a scalar parameter on entry but not the fields of a record, so only the callers are the same.
         const ret = 0xd65f03c0;
         const caller = 1 + std.mem.findScalar(u32, separate, ret).?;
         try std.testing.expectEqualSlices(u32, separate[0..caller], default[0..caller]);
