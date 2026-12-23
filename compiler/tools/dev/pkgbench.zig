@@ -42,6 +42,14 @@ const Package = enum {
     shader,
     toml,
 
+    /// The form of the package that the body comes from, while our `project.bl` still lists it under `older`.
+    fn older(pkg: Package) ?S {
+        return switch (pkg) {
+            .color, .git, .lz4, .quic, .ratelimit, .time, .xz => "2024",
+            .ansi, .arrow, .binfmt, .bitmap, .image, .math, .proto, .regex, .snappy, .vt, .cbor, .shader, .toml => null,
+        };
+    }
+
     fn answer(pkg: Package) S {
         return switch (pkg) {
             .ansi => "2102000000",
@@ -286,10 +294,13 @@ fn buildBlaze(d: *Dev, c: Package, work: S, fixture: S, crates: S, blaze: S) !Pr
 }
 
 fn prepareBlaze(d: *Dev, c: Package, work: S, fixture: S, crates: S) !S {
-    const main = try d.path(&.{ work, "main.bl" });
     const source = try d.read(try d.fmt("{s}.bl", .{fixture}));
-    try d.write(main, try blazeSource(d, c, work, crates, source));
-    return main;
+    const src = try d.path(&.{ work, "src" });
+    try std.Io.Dir.cwd().createDirPath(d.io, src);
+    try d.write(try d.path(&.{ src, "main.bl" }), try blazeSource(d, c, src, crates, source));
+    const older = if (c.older()) |form| try d.fmt("older: (\"{s}\": [\"bench\"]),\n", .{form}) else "";
+    try d.write(try d.path(&.{ work, "project.bl" }), try d.fmt("name: \"bench\",\n{s}", .{older}));
+    return work;
 }
 
 // Omit crate-root attributes (including no_std) and tests from standalone drivers.
