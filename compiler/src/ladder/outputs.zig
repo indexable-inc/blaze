@@ -137,7 +137,7 @@ const Batch = struct {
 };
 
 /// Null when nothing ran with the keys of this source.
-pub fn count(gpa: A, io: Io, corpus: S, roots: []const names.Package, target: S, jobs: u32) !?Count {
+pub fn count(gpa: A, io: Io, corpus: S, roots: []const names.Package, target: S, together: ?*const graph.Together, jobs: u32) !?Count {
     var arena = std.heap.ArenaAllocator.init(gpa);
     defer arena.deinit();
     const a = arena.allocator();
@@ -154,7 +154,7 @@ pub fn count(gpa: A, io: Io, corpus: S, roots: []const names.Package, target: S,
         l.* = .{ .keep = .init(gpa), .scratch = .init(gpa), .registry = undefined, .replay = undefined };
         errdefer l.keep.deinit();
         const keep = l.keep.allocator();
-        l.registry = .{ .a = keep, .io = io, .src_dir = roots[0].base, .index_dir = try path.join(keep, &.{ corpus, "index" }) };
+        l.registry = .{ .a = keep, .io = io, .src_dir = roots[0].base, .index_dir = try path.join(keep, &.{ corpus, "index" }), .together = together };
         l.replay = try Replay.open(keep, io, corpus, null) orelse {
             l.keep.deinit();
             return null;

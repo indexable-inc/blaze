@@ -299,7 +299,7 @@ const Lane = struct {
     fn forget(l: *Lane) void {
         const cache = &l.cache.?;
         l.registry.reset(0);
-        cache.* = .{ .a = l.registry.allocator(), .io = cache.io, .src_dir = cache.src_dir, .index_dir = cache.index_dir };
+        cache.* = .{ .a = l.registry.allocator(), .io = cache.io, .src_dir = cache.src_dir, .index_dir = cache.index_dir, .together = cache.together };
     }
 
     fn planned(l: *Lane, pkg: Package, r: *Result) !void {
@@ -471,7 +471,7 @@ const Lane = struct {
         defer @import("../rust/flow/stored.zig").empty(&db);
         defer @import("../rust/body/stored.zig").empty(&db);
         const backing = l.scratch.child_allocator;
-        var bodies: ?@import("../project/bodies.zig").Bodies = if (l.kept) |k| (if (opens) try k.open(a, backing, &p, &db, l.library.?.front.crates.items.len, l.team) else null) else null;
+        var bodies: ?@import("../project/bodies.zig").Bodies = if (l.kept == null or depthOf(l.stage) == null) null else try l.kept.?.open(a, backing, &p, &db, l.library.?.front.crates.items.len, l.team);
         defer if (bodies) |*b| b.close();
         try items.score(&p.front, &db, keep, backing, targets, l.stage, l.target, l.team, l.keys);
         if (bodies) |*b| try l.kept.?.keep(backing, b, l.team);
@@ -691,6 +691,7 @@ const Batch = struct {
 };
 
 const parts = @import("parts.zig");
+const together_mod = @import("together.zig");
 const stored = @import("stored.zig");
 const Budget = @import("../fast/budget.zig").Budget;
 const Shared = @import("../project/shared.zig").Shared;
@@ -711,7 +712,7 @@ pub fn runStage(_: A, io: Io, roots: []const S, opts: Options, stage: Stage, w: 
 }
 
 /// Scores what a parent asked for in `dir`.
-pub fn work(a: A, io: Io, corpus: S, dir: S, jobs: u32, stage: Stage, target: S, bodies: ?S) !u8 {
+pub fn work(a: A, io: Io, corpus: S, dir: S, jobs: u32, stage: Stage, opts: Options) !u8 {
     var part = try parts.Part.open(a, io, dir, stage);
     const watch = try std.Thread.spawn(.{}, parts.Part.watch, .{&part});
     defer {
@@ -720,7 +721,7 @@ pub fn work(a: A, io: Io, corpus: S, dir: S, jobs: u32, stage: Stage, target: S,
     }
     var buffer: [512]u8 = undefined;
     var discard = Io.Writer.Discarding.init(&buffer);
-    _ = try execute(io, &.{corpus}, .{ .top = 0, .jobs = jobs, .unlocked = true, .target = target, .bodies = bodies }, stage, &discard.writer, &part);
+    _ = try execute(io, &.{corpus}, .{ .top = 0, .jobs = jobs, .unlocked = true, .target = opts.target, .bodies = opts.bodies, .together = opts.together }, stage, &discard.writer, &part);
     if (part.failed) |err| return err;
     return 0;
 }
@@ -969,6 +970,7 @@ fn execute(io: Io, roots: []const S, opts: Options, stage: Stage, w: *Io.Writer,
     defer if (shared) |*s| s.deinit();
     var files_of: ?stored.Store = if (opts.stored) |at| try .init(a, io, at, base_library.?.front.crates.items, &budget, w) else null;
     var kept: ?stored.Kept = if (opts.bodies) |at| try .init(a, backing, io, at, base_library.?.front.crates.items, 24 << 30) else null;
+    const together: ?together_mod.Together = if (opts.together) |file| try together_mod.load(a, io, file) else null;
     for (lanes, 0..) |*lane, i| {
         lane.kept = if (kept) |*x| x else null;
         lane.store = if (files_of) |*x| x else null;
@@ -979,7 +981,7 @@ fn execute(io: Io, roots: []const S, opts: Options, stage: Stage, w: *Io.Writer,
         lane.keys = known;
         if (shared) |*s| lane.held = .{ .shared = s, .wait = if (part) |p| &p.slots[i].wait else null };
         if (home) |at| lane.scripts = try Replay.open(lane.outputs.allocator(), io, at, null);
-        lane.cache = .{ .a = lane.registry.allocator(), .io = io, .src_dir = src, .index_dir = try path.join(a, &.{ dir, "index" }) };
+        lane.cache = .{ .a = lane.registry.allocator(), .io = io, .src_dir = src, .index_dir = try path.join(a, &.{ dir, "index" }), .together = if (together) |*all| &all.features else null };
     }
     if (home != null and lanes[0].scripts == null) try w.writeAll("no build script outputs with the keys of this source, so their crates are blocked; run: zig build host-scripts && zig-out/bin/blaze-ladder-dev --scripts ~/.blaze/corpus\n");
     defer for (lanes) |*lane| {

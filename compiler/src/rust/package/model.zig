@@ -33,6 +33,8 @@ pub const Package = struct {
     checksum: ?[32]u8 = null,
     env: []const Env = &.{},
 };
+/// By `name-version`: features that each graph turns on where it has that package. So many graphs can share one build.
+pub const Together = std.StringHashMapUnmanaged([]const S);
 pub const Env = struct { name: S, value: S };
 pub const Request = struct { dep: usize, features: []const S };
 pub const Expansion = struct { features: []const S, requests: []const Request };

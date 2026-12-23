@@ -248,6 +248,7 @@ pub const Workers = struct {
     target: S = @import("mod.zig").here,
     /// See `score.Options`.
     bodies: ?S = null,
+    together: ?S = null,
     /// In G instructions.
     limit: u32,
     w: *Io.Writer,
@@ -331,6 +332,7 @@ pub const Workers = struct {
             p.corpus,
         });
         if (p.bodies) |at| try argv.append(p.a, try std.fmt.allocPrint(p.a, "--bodies={s}", .{at}));
+        if (p.together) |at| try argv.append(p.a, try std.fmt.allocPrint(p.a, "--together={s}", .{at}));
         var child = try std.process.spawn(p.io, .{ .stdin = .ignore, .stdout = .ignore, .argv = argv.items });
         var progress: Progress = .{ .p = p, .at = p.end, .n = p.crates };
         const thread = try std.Thread.spawn(.{}, Progress.run, .{&progress});

@@ -17,6 +17,7 @@ const host = @import("../rust/host/mod.zig");
 const graph = @import("../rust/package/mod.zig");
 const session = @import("../rust/session.zig");
 const names = @import("names.zig");
+const united = @import("together.zig");
 const ledger = @import("ledger.zig");
 const system = @import("system.zig");
 const queued = @import("script_queue.zig");
@@ -40,7 +41,7 @@ const threads = 4;
 pub const usual_lanes = 4;
 
 /// What the parent tells a lane first, and what a lane answers to each task.
-const Setup = struct { home: S, tools: S, library: ?S, earlier: ?[32]u8, by: S, macros: bool };
+const Setup = struct { together: ?S, home: S, tools: S, library: ?S, earlier: ?[32]u8, by: S, macros: bool };
 const Task = struct { root: S, unit: usize, options: graph.Options };
 const Done = struct { good: bool, ran: []const S, checking: []const S, refused: []const Refusal, compiled: usize, executions: usize, spent: Spent };
 
@@ -120,6 +121,7 @@ pub fn lane(gpa: A, io: Io, w: *Io.Writer) !u8 {
     defer cache.store.?.close(io);
     (try std.Thread.spawn(.{}, watch, .{&live})).detach();
     try live.libraryScripts();
+    const together: ?united.Together = if (setup.together) |file| try united.load(keep, io, file) else null;
     var registry: ?graph.Cache = null;
     while (try in.interface.takeDelimiter('\n')) |line| {
         _ = scratch.reset(.{ .retain_with_limit = 64 << 20 });
@@ -127,7 +129,7 @@ pub fn lane(gpa: A, io: Io, w: *Io.Writer) !u8 {
         const t = try std.json.parseFromSliceLeaky(Task, a, line, .{ .allocate = .alloc_always });
         if (registry == null) {
             const src = try keep.dupe(u8, path.dirname(t.root).?);
-            registry = .{ .a = keep, .io = io, .src_dir = src, .index_dir = try path.join(keep, &.{ path.dirname(src).?, "index" }) };
+            registry = .{ .a = keep, .io = io, .src_dir = src, .index_dir = try path.join(keep, &.{ path.dirname(src).?, "index" }), .together = if (together) |*all| &all.features else null };
         }
         const done = try task(&live, a, &registry.?, t);
         try w.print("{f}\n", .{std.json.fmt(done, .{})});
@@ -137,10 +139,11 @@ pub fn lane(gpa: A, io: Io, w: *Io.Writer) !u8 {
 }
 
 /// Whether the store has what the first `limit` roots ask for. Exit 1 when a score would not start.
-pub fn finished(a: A, io: Io, home: S, limit: usize, target: S, jobs: u32, w: *Io.Writer) !u8 {
+pub fn finished(a: A, io: Io, home: S, limit: usize, target: S, together: ?S, jobs: u32, w: *Io.Writer) !u8 {
     var packages: std.ArrayList(names.Package) = .empty;
     if (!try names.ranked(a, io, home, limit, &packages)) return error.ExpectedOneCorpus;
-    const found = try @import("outputs.zig").count(a, io, home, packages.items, target, jobs) orelse {
+    const all: ?united.Together = if (together) |file| try united.load(a, io, file) else null;
+    const found = try @import("outputs.zig").count(a, io, home, packages.items, target, if (all) |*x| &x.features else null, jobs) orelse {
         try w.writeAll("no build script ran with the keys of this source\n");
         return 1;
     };
@@ -171,7 +174,7 @@ fn enqueue(queue: *Queue, a: A, cache: *host.Cache, registry: *graph.Cache, root
     try queue.add(a, cache, root, options, plan.units, plan.needed, programs != .scripts);
 }
 
-pub fn run(gpa: A, io: Io, home: S, limit: usize, programs: Programs, top: usize, target: S, systems: ?S, lanes: u32, w: *Io.Writer) !u8 {
+pub fn run(gpa: A, io: Io, home: S, limit: usize, programs: Programs, top: usize, target: S, together: ?S, systems: ?S, lanes: u32, w: *Io.Writer) !u8 {
     var arena = std.heap.ArenaAllocator.init(gpa);
     defer arena.deinit();
     const keep = arena.allocator();
@@ -200,7 +203,9 @@ pub fn run(gpa: A, io: Io, home: S, limit: usize, programs: Programs, top: usize
     h.update(try session.pinned(keep));
     var by: [32]u8 = undefined;
     h.final(&by);
-    const setup: Setup = .{ .home = builder.store.home, .tools = builder.store.tools, .library = builder.store.library, .earlier = builder.store.earlier, .by = try std.fmt.allocPrint(keep, "{x}", .{&by}), .macros = compiles_macros };
+    const all: ?united.Together = if (together) |file| try united.load(keep, io, file) else null;
+    const features = if (all) |*x| &x.features else null;
+    const setup: Setup = .{ .together = together, .home = builder.store.home, .tools = builder.store.tools, .library = builder.store.library, .earlier = builder.store.earlier, .by = try std.fmt.allocPrint(keep, "{x}", .{&by}), .macros = compiles_macros };
     // Where the sources really lie.
     var src: S = undefined;
     var queue = Queue{ .a = keep, .io = io, .w = w, .store = builder.store, .roots = limit };
@@ -222,7 +227,7 @@ pub fn run(gpa: A, io: Io, home: S, limit: usize, programs: Programs, top: usize
         if (!try names.ranked(keep, io, dir, limit, &packages)) return error.ExpectedOneCorpus;
         if (packages.items.len == 0) return error.EmptyCorpus;
         src = packages.items[0].base;
-        var registry: graph.Cache = .{ .a = keep, .io = io, .src_dir = src, .index_dir = try path.join(keep, &.{ dir, "index" }) };
+        var registry: graph.Cache = .{ .a = keep, .io = io, .src_dir = src, .index_dir = try path.join(keep, &.{ dir, "index" }), .together = features };
         for (packages.items) |pkg| {
             _ = scratch.reset(.{ .retain_with_limit = 64 << 20 });
             try enqueue(&queue, scratch.allocator(), &cache, &registry, pkg.root, .{ .use_lock = false, .target = target }, programs);
@@ -261,7 +266,7 @@ pub fn run(gpa: A, io: Io, home: S, limit: usize, programs: Programs, top: usize
     try queue.run(lanes, said);
     // The score plans such a root again, and asks for these.
     const before = queue.plans.items.len;
-    try otherwise(&queue, keep, &scratch, src, try path.join(keep, &.{ dir, "index" }), programs);
+    try otherwise(&queue, keep, &scratch, src, try path.join(keep, &.{ dir, "index" }), features, programs);
     if (queue.plans.items.len != before) {
         try w.print("{d} plans with other features, for roots with a refused script\n", .{queue.plans.items.len - before});
         try queue.run(lanes, said);
@@ -270,8 +275,8 @@ pub fn run(gpa: A, io: Io, home: S, limit: usize, programs: Programs, top: usize
 }
 
 /// Adds a second plan for each root of which a script was refused, if other features can help it.
-fn otherwise(queue: *Queue, keep: A, scratch: *std.heap.ArenaAllocator, src: S, index: S, programs: Programs) !void {
-    var registry: graph.Cache = .{ .a = keep, .io = queue.io, .src_dir = src, .index_dir = index };
+fn otherwise(queue: *Queue, keep: A, scratch: *std.heap.ArenaAllocator, src: S, index: S, together: ?*const graph.Together, programs: Programs) !void {
+    var registry: graph.Cache = .{ .a = keep, .io = queue.io, .src_dir = src, .index_dir = index, .together = together };
     var cache = try queue.store.cached(keep, false);
     defer cache.store.?.close(queue.io);
     for (0..queue.plans.items.len) |i| {
