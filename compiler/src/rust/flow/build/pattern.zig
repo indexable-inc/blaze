@@ -1006,7 +1006,7 @@ const Head = struct {
                 // A generated iterator binding takes the result by value.
                 // The other temporaries of IntoIterator still end here.
                 if (p.local == l and p.path.len == 0 and pats == .iterator) continue;
-                if (p.local == l or (root.place.buffer == info.origin.place.buffer and root.place.node == info.origin.place.node)) owner = l;
+                if (p.local == l or (pats != .iterator and root.place.buffer == info.origin.place.buffer and root.place.node == info.origin.place.node)) owner = l;
             }
             info.head = .ends;
             try ended.append(s.a, l);
@@ -1036,7 +1036,11 @@ const Head = struct {
             } else {
                 // Compare in place and extract only Copy bindings. Copying the
                 // entire aggregate would duplicate its non-Copy fields.
-                if (pats == .arms) tests = try comparisons(s, subject, pats.arms);
+                if (pats == .arms) tests = try comparisons(s, subject, pats.arms) orelse {
+                    // Never let a failed guard revisit a released payload.
+                    s.locals.items[@backingInt(l)].head = .required;
+                    return .{ .subject = subject };
+                };
                 if (tests.len == 0) pending = ended.items.len;
             }
         }
@@ -1063,13 +1067,13 @@ const Head = struct {
 
     /// A failed guard may need the next comparison. Save each answer
     /// while the non-Copy place is live, including each guarded alternative.
-    fn comparisons(s: anytype, subject: Subject, arms: []const hir.Arm) anyerror![]const []const g.Place {
+    fn comparisons(s: anytype, subject: Subject, arms: []const hir.Arm) anyerror!?[]const []const g.Place {
         var guard = false;
         for (arms) |arm| {
             if (arm.guard != .none) guard = true;
         }
         if (!guard) return &.{};
-        for (arms) |arm| if (binds(s, arm.pat) and !try unconditional(s, arm.pat, 0)) return &.{};
+        for (arms) |arm| if (binds(s, arm.pat) and !try unconditional(s, arm.pat, 0)) return null;
         const tests = try s.a.alloc([]const g.Place, arms.len);
         for (arms, tests) |arm, *answers| {
             const o = s.h.pat_origins[@backingInt(arm.pat)];
