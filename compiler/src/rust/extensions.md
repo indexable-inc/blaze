@@ -46,9 +46,9 @@ applicable stages work and link the exact Zig test name to its file.
 | Contextual teardown | `#[blaze::drop_with]` | names, flow, code | [rust.ext_effects drop_with ends each value once, in reverse order](tests/linear.zig) |
 | Pipes | `x \|> f(a, _)` | pending | — |
 | Postfix match | `x.match { ... }` | pending | — |
-| Row shorthand | `f(.a > .b)` means `f(\|row\| row.a > row.b)` in every edition | pending | [rust.ext_row](tests/row.zig) |
-| Scaled literals | `10k`, `2MB`, `4KiB`, `1.5k` are untyped integers in every edition | pending | [rust.ext_scale](syntax/scale.zig) |
-| Code of a closure | `blaze_code_of::<F>()` gives the typed body of this instance as a `&'static str` | pending | [rust.ext_quote](tests/quote.zig) |
+| Row shorthand | `f(.a > .b)` means `f(\|row\| row.a > row.b)` in every edition; not as a macro's `$e:expr` | syntax, body, flow, code | [rust.ext_row argument closures and omitted types run natively](tests/row.zig) |
+| Scaled literals | `10k`, `2MB`, `4KiB`, `1.5k` are untyped integers in every edition | syntax, names, items, body, code | [rust.ext_types scaled literals run natively](tests/body/integers.zig) |
+| Code of a closure | `blaze_code_of::<F>()` gives the typed body of this instance as a `&'static str` | code | [rust.code blaze_code_of names typed expressions and trait calls](tests/quote.zig) |
 | Effect checking | `#![blaze::effects]` | pending | — |
 | Effect rows | `fn f() -> T / {io}` in the blaze edition; `fn() expect(...)` and `#[blaze::expect(...)]` are pending | syntax, instance check | [rust.ext_effects instances and witnesses](tests/effects.zig) |
 | Legacy effect declaration | `#[blaze::may(...)]` | pending | — |

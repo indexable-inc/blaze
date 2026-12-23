@@ -8,8 +8,8 @@ use blaze_rows::prelude::*;
 
 fn main() -> Result<(), blaze_rows::Error> {
     ls("src")
-        .r#where(|row| row.size > 10000)
-        .sort(|row| -row.size)
+        .where(.size > 10k)
+        .sort(-.size)
         .take(5)
         .show()
 }

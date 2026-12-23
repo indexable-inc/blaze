@@ -240,8 +240,11 @@ const Encoder = struct {
         for (p.captures, 0..) |cap, i| {
             if (!p.matches(e, cap)) continue;
             if (i >= p.types.len or i >= p.offsets.len) return error.InvalidCaptureType;
-            const name = try names.of(p.queue, p.types[i]);
-            try p.w.print("(capture {d} {d} {s} ", .{ i, p.offsets[i], if (cap.mode == .by_ref) "ref" else "val" });
+            const by_ref = cap.mode == .by_ref;
+            const held = p.types[i];
+            if (by_ref and p.queue.ts.tag(held) != .ref) return error.InvalidCaptureType;
+            const name = try names.of(p.queue, if (by_ref) p.queue.ts.get(held).ref.ty else held);
+            try p.w.print("(capture {d} {d} {s} ", .{ i, p.offsets[i], if (by_ref) "ref" else "val" });
             try p.quoted(name);
             try p.w.writeByte(')');
             return true;

@@ -3,6 +3,7 @@ status: plan
 summary: "Closures whose code a library can read: `.field` in an argument is a closure over the row, `10k` is a literal, `blaze_code_of::<F>()` gives a closure's typed body as text, and `crates/blaze-rows` plans `ls(\"src\").where(.size > 10k).sort(-.size)` from it. `blaze eval` runs one such cell."
 date: 2026-12-23
 phase: partial
+built: [crates/blaze-rows, compiler/src/rust/mono/quote.zig, compiler/src/rust/syntax/scale.zig, compiler/src/cli/eval_cmd.zig]
 ---
 # Code that a library can read
 
@@ -14,6 +15,17 @@ ls("src").where(.size > 10k).sort(-.size)
 
 The compiler knows nothing about queries. It supplies two short forms and one fact about a closure;
 planning is a library. Splicing changed code back into a program is not part of this step.
+
+## Today
+
+The target line runs, through `blaze eval` and in a program, on the native compiler. A name filter
+runs before any size is read, and `explain()` shows the plan.
+
+- In a macro, `$e:expr` does not take a bare `.name`, so that no Rust macro picks another arm.
+  Take tokens (`$($e:tt)*`) instead.
+- A program cannot put changed code back yet, so a planner can move a filter but not compile a new
+  one. Differentiating a closure needs that too.
+- `blaze repl` is still missing from the native compiler.
 
 ## 1. Row shorthand (syntax, body lowering)
 
@@ -62,7 +74,8 @@ OP     = add sub mul div rem bitand bitor bitxor shl shr eq ne lt le gt ge
 - Borrows, built-in dereferences, parentheses and blocks that are only a tail are left out: this
   says what value is computed. An implicit or written overloaded dereference is `(deref X)`.
 - `INDEX` counts fields in declaration order. `OFFSET` is where the capture starts in the closure,
-  in bytes; `ref` when the closure holds a reference to it. `TYPE` is a `type_name`.
+  in bytes; `ref` when the closure holds a reference to it. `TYPE` is the
+  `type_name` of the captured value, without that reference.
 - Statements, loops, matches, assignments, `return`, `?` and coroutines are `opaque` for now.
 
 ## 4. `crates/blaze-rows`

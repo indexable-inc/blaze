@@ -44,7 +44,7 @@ test "rust.code blaze_code_of names typed expressions and trait calls" {
         \\    if !same(code(&f), r#"(code 1 0 (opaque "not a closure"))"#) { return 8; }
         \\    if !same(code(&|r: i32| r + -3), "(code 1 1 (add (arg 0) (int -3 i32)))") { return 9; }
         \\    let row = Row { size: 1, a: 2 };
-        \\    if !same(code(&|r: i32| r + row.a), r#"(code 1 1 (add (arg 0) (capture 0 0 ref "&i32")))"#) { return 10; }
+        \\    if !same(code(&|r: i32| r + row.a), r#"(code 1 1 (add (arg 0) (capture 0 0 ref "i32")))"#) { return 10; }
         \\    37
         \\}
     , 37);
@@ -55,7 +55,7 @@ test "rust.code blaze_code_of follows nested closures and substitutes owner argu
         \\fn generic<T>(x: T) -> &'static str { code(&move |r: bool| x) }
         \\fn f() -> i32 {
         \\    let n = 4i32;
-        \\    if !same(code(&|r: i32| r > n), r#"(code 1 1 (gt (arg 0) (capture 0 0 ref "&i32")))"#) { return 1; }
+        \\    if !same(code(&|r: i32| r > n), r#"(code 1 1 (gt (arg 0) (capture 0 0 ref "i32")))"#) { return 1; }
         \\    if !same(generic(4i32), r#"(code 1 1 (capture 0 0 val "i32"))"#) { return 2; }
         \\    if !same(generic(true), r#"(code 1 1 (capture 0 0 val "bool"))"#) { return 3; }
         \\    let outer = |n: i32| code(&move |r: i32| r + n);
