@@ -635,7 +635,7 @@ fn Analysis(comptime Q: type) type {
                 .drop => |v| {
                     if (v.with) |w| {
                         try s.touch(v.place, .move);
-                        // Neither side holds a loan: `teardown.zig` refuses the rest.
+                        // A copied context may itself carry a loan.
                         if (w == .call) try s.touch(w.call.context, if (w.call.by) |kind| (if (kind == .mutable) .exclusive else .shared) else .read);
                     } else {
                         const at = try s.path(v.place);

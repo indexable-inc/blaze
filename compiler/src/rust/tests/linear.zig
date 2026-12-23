@@ -144,6 +144,9 @@ const teardowns = [_]Case{
     .{ "linear_drop", "", "let mut h = Heap(0); let _t = [Buf(1)]; 0" },
     .{ "linear_drop", "", "let mut h = Heap(0); let _t = Some(Buf(1)); 0" },
     .{ null, "struct Dev<'a>(&'a i32); #[blaze::linear] struct Mem<'a>(&'a i32); impl<'a> With<&Dev<'a>> for Mem<'a> { fn end(self, _d: &Dev<'a>) { let Mem(_) = self; } } fn f<'a>(d: &Dev<'a>, m: Mem<'a>) { m.end(d); }", "0" },
+    .{ null, "struct Cx<'a>(&'a i32); impl<'a> Duplicable for Cx<'a> {} #[blaze::linear] struct Mem(i32); impl<'a> With<Cx<'a>> for Mem { fn end(self, _d: Cx<'a>) { let Mem(_) = self; } } fn f(d: Cx<'_>, m: Mem) {}", "0" },
+    .{ "borrowed_assign", "struct Cx<'a>(&'a i32); impl<'a> Duplicable for Cx<'a> {} #[blaze::linear] struct Mem(i32); impl<'a> With<Cx<'a>> for Mem { fn end(self, d: Cx<'a>) { let Mem(_) = self; let _ = *d.0; } }", "let mut n = 1; let d = Cx(&n); let _m = Mem(2); n = 2; n" },
+    .{ "GapTeardownBrand", "struct Cx<'a>(&'a i32); impl<'a> Duplicable for Cx<'a> {} #[blaze::linear] struct Mem(i32); impl With<Cx<'static>> for Mem { fn end(self, _d: Cx<'static>) { let Mem(_) = self; } } fn f(d: Cx<'_>, m: Mem) {}", "0" },
     .{ "GapTeardownBrand", "struct Dev<'a>(&'a i32); #[blaze::linear] struct Mem<'a>(&'a i32); impl<'a> With<&Dev<'a>> for Mem<'a> { fn end(self, _d: &Dev<'a>) { let Mem(_) = self; } } fn f<'a>(d: &Dev<'a>, m: Mem<'a>) {}", "0" },
     .{ "GapTeardownBrand", "struct Pool<T>(T); #[blaze::linear] struct Own<T>(T); impl<T> With<&mut Pool<T>> for Own<T> { fn end(self, _p: &mut Pool<T>) { let Own(_) = self; } } fn f<'a, 'b>(p: &mut Pool<&'a i32>, o: Own<&'b i32>) {}", "0" },
     .{ "linear_drop", "#[blaze::linear] struct Mem(i32); impl With<&'static Heap> for Mem { fn end(self, _d: &'static Heap) { let Mem(_) = self; } } fn f(d: &Heap) { let _m = Mem(1); }", "0" },
@@ -236,7 +239,7 @@ test "rust.ext_effects drop_with takes the only binding that provides its contex
     for (&table) |*case| case[1] = try std.mem.concat(std.testing.allocator, u8, &.{ contexts, case[1] });
     defer for (table) |case| std.testing.allocator.free(case[1]);
     try run(&table, false);
-    try audit.expect(.{ .drop_with = 15 });
+    try audit.expect(.{ .drop_with = 16 });
 }
 test "rust.ext_effects drop_with ends each value once, in reverse order" {
     for (orders) |case| {

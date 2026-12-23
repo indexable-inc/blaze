@@ -66,15 +66,19 @@ pub fn collect(solver: anytype, behavior: anytype, held: anytype, bindings: []co
                 // An erased context matches `&'static C`, which no binding is known to hold.
                 const wanted = ts.get(ts.items(header.args)[1].term());
                 if (wanted == .ref and ts.tag(wanted.ref.region) == .re_static) continue;
-                // The body's types carry no regions, so nothing here could
-                // compare a loan of the value with one of its context.
+                // A by-value Context<'a> accepted for every 'a needs no comparison
+                // with a loan of the value. The binding is read at the drop.
+                const context_args = if (wanted == .adt) ts.items(wanted.adt.args) else &.{};
+                const independent = way.by == null and context_args.len == 1 and context_args[0].sort == .region and
+                    ts.tag(context_args[0].term()) == .re_param;
                 const inner = if (ts.tag(way.context) == .ref) ts.get(way.context).ref.ty else way.context;
-                if (try shapes.holds(value) or try shapes.holds(inner)) brand = true;
-                for (try q.predicates(chosen.def)) |p| if (ts.tag(p) == .outlives_region) {
+                if (try shapes.holds(value) or (!independent and try shapes.holds(inner))) brand = true;
+                for (try q.predicates(chosen.def)) |p| if (ts.tag(p) == .outlives_region or (independent and ts.flags(p).has_region)) {
                     brand = true;
                     break;
                 };
                 for (ts.items(header.args), 0..) |arg, i| {
+                    if (i == 1 and independent) continue;
                     var t = arg.term();
                     if (i == 1 and ts.tag(t) == .ref) t = ts.get(t).ref.ty;
                     if (ts.flags(t).has_region) brand = true;
