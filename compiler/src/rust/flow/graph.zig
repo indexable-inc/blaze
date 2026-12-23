@@ -123,9 +123,9 @@ pub const Statement = union(enum) {
     assume: Operand,
     copy_nonoverlapping: struct { from: Operand, to: Operand, count: Operand },
     /// The rest exist for the borrow checker and vanish after it.
-    /// `indexed` and `matched_place` stand for the slice whose length the next statement takes from
-    /// beside its pointer: an index looks at the length alone, a pattern at the whole slice.
-    fake_read: struct { cause: enum { match_guard, matched_place, indexed, guard_binding, let, index, destructure }, place: Place },
+    /// `measured` stands for the slice whose length the next statement takes from beside its pointer.
+    /// A loan of an element leaves the length alone.
+    fake_read: struct { cause: enum { match_guard, measured, guard_binding, let, index, destructure }, place: Place },
     /// The place has a type that the source wrote, or the type of another value, which is not read.
     ascribe: struct { place: Place, to: union(enum) { annotation: u32, value: Operand }, variance: enum { invariant, covariant, contravariant } },
     /// Uses what the place holds, without reading it.

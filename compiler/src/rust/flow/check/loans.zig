@@ -602,8 +602,7 @@ fn Analysis(comptime Q: type) type {
                         try s.read(v.count);
                     },
                     .fake_read => |f| switch (f.cause) {
-                        .indexed => try s.touch(f.place, .length),
-                        .matched_place => try s.touch(f.place, .read),
+                        .measured => try s.touch(f.place, .length),
                         .match_guard, .guard_binding, .let, .index, .destructure => try s.event(f.place, .use),
                     },
                     .mention => |p| try s.event(p, .use),

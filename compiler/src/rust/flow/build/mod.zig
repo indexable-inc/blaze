@@ -170,7 +170,7 @@ const Builder = struct {
     }
     /// Puts the length of the slice at `p` in `to`. It is beside the pointer that reaches `p`, also where the slice
     /// is the last field of what that points to.
-    pub fn length(s: *Builder, to: P, p: P, by: enum { indexed, matched_place }, o: O) !void {
+    pub fn length(s: *Builder, to: P, p: P, o: O) !void {
         const steps = s.projections.items[p.path.start..][0..p.path.len];
         var n = steps.len;
         while (n != 0) {
@@ -178,10 +178,7 @@ const Builder = struct {
             switch (steps[n]) {
                 .field => {},
                 .deref => {
-                    try s.emit(.{ .fake_read = .{ .cause = switch (by) {
-                        .indexed => .indexed,
-                        .matched_place => .matched_place,
-                    }, .place = p } }, o);
+                    try s.emit(.{ .fake_read = .{ .cause = .measured, .place = p } }, o);
                     return s.assign(to, .{ .unary = .{ .op = .ptr_metadata, .value = .{ .copy = .{ .local = p.local, .path = .{ .start = p.path.start, .len = @intCast(n) } } } } }, o);
                 },
                 .index, .constant_index, .subslice, .downcast => return error.InvalidUnsizedPlace,
@@ -553,7 +550,7 @@ const Builder = struct {
                 try fakes.release(s, .index, o);
                 const len: g.Operand = if (base == .array) .{ .constant = .{ .ty = .usize, .value = .{ .term = base.array.len } } } else blk: {
                     const size = try s.temp(.usize, o);
-                    try s.length(size, root, .indexed, o);
+                    try s.length(size, root, o);
                     break :blk .{ .copy = size };
                 };
                 const at: g.Operand = .{ .copy = index };

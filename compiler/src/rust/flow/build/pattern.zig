@@ -558,7 +558,7 @@ fn same(s: anytype, o: hir.Origin, p: g.Place, v: ty.Term, no: g.Block, depth: u
 fn measure(s: anytype, o: hir.Origin, p: g.Place, op: g.BinaryOp, n: u32, miss: g.Block) anyerror!void {
     const mark = s.active.items.len;
     const len = try s.temp(.usize, o);
-    try s.length(len, p, .matched_place, o);
+    try s.length(len, p, o);
     const flag = try s.temp(.bool, o);
     try s.assign(flag, .{ .binary = .{ .op = op, .lhs = .{ .copy = len }, .rhs = try s.integer(.usize, n) } }, o);
     const pass = try s.block();
