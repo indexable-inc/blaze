@@ -176,7 +176,7 @@ test "rust.code copies and fills of every short length, at every distance, touch
     try src.writer.writeAll("_=>{} } } 37 }");
     var out: @import("../../mono/mod.zig").Product = .{};
     try @import("../../compile.zig").single(a, src.written(), null, &out);
-    var image = try @import("../../code/native_test.zig").publish(a, &out.module);
+    var image = try @import("../../../codegen/tests/calling.zig").publish(a, &out.module);
     defer image.deinit();
     const Job = extern struct { dst: [*]u8, src: [*]const u8, n: usize, v: u8 };
     const run = try image.getFn(*const fn (i32, *Job) callconv(.c) i32, out.entry);

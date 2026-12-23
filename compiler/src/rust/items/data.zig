@@ -368,6 +368,18 @@ pub fn inlined(q: anytype, d: Def) bool {
     };
 }
 
+/// Whether an unused static stays in the program: `#[used]`, but not `#[used(compiler)]`, which leaves it to the linker.
+pub fn linkerKeeps(q: anytype, d: Def) bool {
+    if (!hasAttribute(q, d, .used)) return false;
+    for (q.attrs(d)) |p| {
+        var attr = Attribute.get(q, d, p) orelse continue;
+        if (!attr.is("used")) continue;
+        if (!attr.eat(.l_paren)) return true;
+        if (!std.mem.eql(u8, attr.word(q) orelse return true, "compiler")) return true;
+    }
+    return false;
+}
+
 /// The first attribute of `d` that `allowed` does not name. One with a path belongs to a tool.
 pub fn attributeOutside(q: anytype, d: Def, allowed: []const []const u8) ?[]const u8 {
     for (q.attrs(d)) |p| {

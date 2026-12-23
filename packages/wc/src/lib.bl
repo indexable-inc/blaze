@@ -1,0 +1,193 @@
+//! Count lines, words, characters, bytes and the widest line of text, as `wc` does.
+//!
+//! `wc::count(text)` counts a whole text. A [`Counter`] takes a stream in pieces of any size and keeps
+//! nothing but its counts, so a file need not fit in memory. It reads nothing itself.
+//!
+//! A word is a run of anything but white space. A byte that is no UTF-8 is no character and has no width,
+//! but it belongs to a word. These are the rules of GNU `wc` since 9.5.
+
+pub mod files;
+pub mod table;
+#[cfg(test)]
+mod tests;
+
+/// What `wc` prints, in its order.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub type Counts(
+    pub lines: u64,
+    pub words: u64,
+    pub chars: u64,
+    pub bytes: u64,
+    /// Columns of the widest line. A tab goes to the next multiple of eight.
+    pub width: u64,
+)
+
+impl Counts {
+    /// The counts of two texts together: everything adds up, but the widest line is the wider one.
+    pub fn plus(move self, other: Counts) -> Counts {
+        Counts {
+            lines: self.lines + other.lines,
+            words: self.words + other.words,
+            chars: self.chars + other.chars,
+            bytes: self.bytes + other.bytes,
+            width: self.width.max(other.width),
+        }
+    }
+}
+
+/// Which counts are wanted. The others stay 0, except for `bytes`, which costs nothing.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub type Want(pub lines: bool, pub words: bool, pub chars: bool, pub bytes: bool, pub width: bool)
+
+impl Want {
+    pub const ALL: Want = Want { lines: true, words: true, chars: true, bytes: true, width: true };
+}
+
+/// What a character is: a byte in the C locale, else a UTF-8 sequence.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub type Encoding {
+    Bytes
+    | Utf8
+}
+
+impl Encoding {
+    /// The encoding of a locale such as `en_US.UTF-8`. A name without a UTF-8 codeset means bytes.
+    pub fn of_locale(name: &str) -> Encoding {
+        let name = name.split('@').next().unwrap_or("");
+        let codeset = name.split_once('.').map_or("", |(_, codeset)| codeset);
+        if codeset.eq_ignore_ascii_case("UTF-8") || codeset.eq_ignore_ascii_case("UTF8") { .Utf8 } else { .Bytes }
+    }
+}
+
+/// Everything about a text that is in memory.
+pub fn count(text: &str) -> Counts {
+    let mut counter = Counter::new(Want::ALL, .Utf8);
+    let read = counter.feed(text.as_bytes());
+    counter.end(&text.as_bytes()[read..])
+}
+
+/// Counts of a stream so far.
+#[derive(Clone, Debug)]
+pub type Counter(
+    want: Want,
+    encoding: Encoding,
+    counts: Counts,
+    /// Whether the last byte was white space, so that a word can start.
+    after_space: bool,
+    /// Columns of the line that is still open.
+    column: u64,
+)
+
+impl Counter {
+    pub fn new(want: Want, encoding: Encoding) -> Counter {
+        Counter { want, encoding, counts: Counts::default(), after_space: true, column: 0 }
+    }
+
+    /// Counts the next piece and says how many of its bytes it took. The rest, at most three bytes,
+    /// begins a character: put it in front of the next piece, or give it to [`Counter::end`].
+    pub fn feed(mut self, piece: &[u8]) -> usize {
+        let piece = match self.encoding {
+            .Bytes => piece,
+            .Utf8 => &piece[..piece.len() - open_character(piece)],
+        };
+        self.whole(piece);
+        piece.len()
+    }
+
+    /// The counts, after the bytes that no `feed` took.
+    pub fn end(move mut self, rest: &[u8]) -> Counts {
+        self.whole(rest);
+        self.counts.width = self.counts.width.max(self.column);
+        self.counts
+    }
+
+    /// Counts bytes that end with a character.
+    fn whole(mut self, bytes: &[u8]) {
+        let Want { lines, words, chars, width, .. } = self.want;
+        self.counts.bytes += bytes.len() as u64;
+        if lines {
+            self.counts.lines += memchr::simd::count_newlines(bytes) as u64;
+        }
+        if !(words || chars || width) {
+            return;
+        }
+        if self.encoding == .Bytes {
+            self.counts.chars += bytes.len() as u64;
+            self.words(bytes, |text| text.iter().position(|&b| b == 0xA0).map(|at| (at, 1)));
+            self.columns(bytes.iter().map(|&b| b as char).filter(char::is_ascii));
+        } else if memchr::simd::is_all_ascii(bytes) {
+            self.counts.chars += bytes.len() as u64;
+            self.words(bytes, |_| None);
+            self.columns(bytes.iter().map(|&b| b as char));
+        } else {
+            for part in bytes.utf8_chunks() {
+                let text = part.valid();
+                self.counts.chars += memchr::simd::count_utf8_starts(text.as_bytes()) as u64;
+                self.words(text.as_bytes(), |text| wide_space(text));
+                self.columns(text.chars());
+                self.words(part.invalid(), |_| None);
+            }
+        }
+    }
+
+    /// Adds the words of `text`. `space` finds the next white space that is not ASCII: where, and how long.
+    fn words(mut self, text: &[u8], space: fn(&[u8]) -> Option<(usize, usize)>) {
+        if !self.want.words {
+            return;
+        }
+        let mut rest = text;
+        while let Some((at, len)) = space(rest) {
+            self.counts.words += memchr::simd::count_ascii_words(&rest[..at], self.after_space) as u64;
+            self.after_space = true;
+            rest = &rest[at + len..];
+        }
+        self.counts.words += memchr::simd::count_ascii_words(rest, self.after_space) as u64;
+        if let Some(last) = rest.last() {
+            self.after_space = matches!(last, b' ' | b'\t'..=b'\r');
+        }
+    }
+
+    /// Moves along the line. Newline, form feed and carriage return end it.
+    fn columns(mut self, move text: impl Iterator<Item = char>) {
+        if !self.want.width {
+            return;
+        }
+        let mut text = text;
+        while let Some(c) = text.next() {
+            match c {
+                '\n' | '\r' | '\x0c' => {
+                    self.counts.width = self.counts.width.max(self.column);
+                    self.column = 0;
+                }
+                '\t' => self.column = (self.column / 8 + 1) * 8,
+                _ => self.column += unicode::char_width(c).unwrap_or(0) as u64,
+            }
+        }
+    }
+}
+
+/// How many bytes at the end begin a UTF-8 sequence that needs more bytes: at most three.
+fn open_character(bytes: &[u8]) -> usize {
+    let tail = &bytes[bytes.len().saturating_sub(3)..];
+    let Some(lead) = tail.iter().rposition(|&b| b >= 0xC0) else { return 0 };
+    match std::str::from_utf8(&tail[lead..]) {
+        Err(error) if error.error_len().is_none() => tail.len() - lead,
+        Err(_) | Ok(_) => 0,
+    }
+}
+
+/// The next white space outside ASCII, non-breaking spaces included.
+fn wide_space(text: &[u8]) -> Option<(usize, usize)> {
+    let mut from = 0;
+    loop {
+        let at = from + memchr::simd::find_byte4(&text[from..], 0xC2, 0xE1, 0xE2, 0xE3)?;
+        match text[at..] {
+            [0xC2, 0xA0, ..] => return Some((at, 2)),
+            [0xE1, 0x9A, 0x80, ..]                          // U+1680
+            | [0xE2, 0x80, 0x80..=0x8A | 0xA8 | 0xA9 | 0xAF, ..] // U+2000 to U+200A, U+2028, U+2029, U+202F
+            | [0xE2, 0x81, 0x9F | 0xA0, ..]                 // U+205F, U+2060
+            | [0xE3, 0x80, 0x80, ..] => return Some((at, 3)), // U+3000
+            _ => from = at + 1,
+        }
+    }
+}

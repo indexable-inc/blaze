@@ -482,18 +482,21 @@ test "rust.code a program links what it needs of an archive" {
     const source = start ++
         \\#[link(name="given", kind="static")] unsafe extern "C" { fn first(x: i32) -> i32; }
         \\#[unsafe(no_mangle)] pub extern "C" fn from_rust(x: i32) -> i32 { x + 6 }
+        \\#[unsafe(no_mangle)] pub extern "C" fn nobody_calls(x: i32) -> i32 { x - 6 }
         \\#[unsafe(no_mangle)] pub extern "C" fn main() -> i32 {
         \\    // -2350 each time, and then what each case adds.
         \\    let sum = unsafe { first(0) + first(1) + first(2) + first(3) + first(4) + first(5) };
         \\    if sum == 6 * -2350 + 21 + 119 + 2000 + 5 + 45 + 1 { 37 } else { 1 }
         \\}
     ;
-    for ([_]struct { []const mono.Archive, ?anyerror }{
-        .{ &.{given}, null },
+    // `entries` is what `blaze build` says: only the start. The archive alone names `from_rust`.
+    for ([_]struct { []const mono.Archive, ?anyerror, bool }{
+        .{ &.{given}, null, false },
+        .{ &.{given}, null, true },
         // All of it needs a function that nothing has. The system could have it, so only the loader can say so.
-        .{ &.{.{ .name = "given", .bytes = given.bytes, .whole = true }}, error.NotLoaded },
-        .{ &.{.{ .name = "given", .bytes = given.bytes[0 .. given.bytes.len - 900] }}, error.InvalidObject },
-        .{ &.{.{ .name = "given", .bytes = "nothing" }}, error.GapObjectFormat },
+        .{ &.{.{ .name = "given", .bytes = given.bytes, .whole = true }}, error.NotLoaded, false },
+        .{ &.{.{ .name = "given", .bytes = given.bytes[0 .. given.bytes.len - 900] }}, error.InvalidObject, false },
+        .{ &.{.{ .name = "given", .bytes = "nothing" }}, error.GapObjectFormat, false },
     }) |case| {
         var arena = std.heap.ArenaAllocator.init(t.allocator);
         defer arena.deinit();
@@ -505,6 +508,8 @@ test "rust.code a program links what it needs of an archive" {
             continue;
         };
         try t.expectEqual(null, try @import("../mono/linked.zig").unlinked(&out.module));
+        const entries = [_]@TypeOf(out.entry){out.entry};
+        if (case[2]) out.module.entries = &entries;
         // The way that `blaze build` goes, since only a whole image has room for every kind of reference.
         var tmp = t.tmpDir(.{});
         defer tmp.cleanup();
@@ -512,6 +517,11 @@ test "rust.code a program links what it needs of an archive" {
         const file = try std.fs.path.join(a, &.{ home, "program" });
         var hits: usize = 0;
         const image = try @import("../../codegen/native.zig").compile(a, t.io, home, .aarch64_macos, &out.module, &hits);
+        // `nobody_calls` is gone then, and only then is anything.
+        const starts = image.aarch64_macos.fn_byte_offsets.items;
+        var gone: usize = 0;
+        for (starts[1..], starts[0 .. starts.len - 1]) |next, start_| gone += @intFromBool(next == start_);
+        try t.expectEqual(case[2], gone != 0);
         try image.write(a, t.io, file, out.entry, "program");
         const got = try std.process.run(a, t.io, .{ .argv = &.{file} });
         const died = got.term == .signal;

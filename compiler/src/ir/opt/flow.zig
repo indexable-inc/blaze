@@ -112,7 +112,10 @@ const Walk = struct {
     fn enter(w: *Walk, from: Block, to: Block) !void {
         const f = w.f;
         const first = f.blocks.items[to].inst_start + 1;
-        if (f.insts.items(.op)[first] != .phi) return;
+        // A block with one way in learns the same when the walk gets there. One where several meet may lack a phi and
+        // still branch on what each way knows, as the second arm of a match does after the first has tested the length.
+        const threads = f.predsOf(to).len > 1 and thread.fits(f, w.s.tree, to);
+        if (!threads and f.insts.items(.op)[first] != .phi) return;
         const case = w.s.suppose();
         defer w.s.forget(case);
         try w.passed(from, to);
@@ -125,7 +128,7 @@ const Walk = struct {
                 if (arg.block == from) range.* = w.s.of(arg.value);
             }
         }
-        if (thread.fits(f, w.s.tree, to)) try w.over(from, to);
+        if (threads) try w.over(from, to);
     }
 
     /// Whether the branch of `block` is decided for whoever comes from `from`. Reads the block as this way runs it.

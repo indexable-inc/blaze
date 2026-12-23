@@ -150,6 +150,23 @@ impl<'a, T> InitGuard<'a, T> {
         Ok(written)
     }
 
+    /// Initializes every slot that is left, slot `i` with `make(i)`.
+    #[inline]
+    fn fill(&mut self, mut make: impl FnMut(usize) -> T) {
+        if mem::needs_drop::<T>() {
+            while let Some(slot) = self.buf.get_mut(self.initialized) {
+                slot.write(make(self.initialized));
+                self.initialized += 1;
+            }
+            return;
+        }
+        // If `make` unwinds, values without a drop may be forgotten. So they are counted once, at the end.
+        for at in self.initialized..self.buf.len() {
+            self.buf[at].write(make(at));
+        }
+        self.initialized = self.buf.len();
+    }
+
     /// Shared view of the already-initialized prefix `[0..initialized]`.
     #[inline]
     pub fn as_init(&self) -> &[T] {
@@ -280,12 +297,7 @@ impl<'a, T> OutSlice<'a, T> {
     /// `[0..i]` during unwinding.
     #[inline]
     pub fn fill_with(mut self, mut make: impl FnMut(usize) -> T) -> &'a mut [T] {
-        while !self.guard.is_full() {
-            let idx = self.guard.initialized();
-            let val = make(idx);
-            let written = self.guard.push(val).is_ok();
-            debug_assert!(written, "the loop reserved an uninitialized slot");
-        }
+        self.guard.fill(&mut make);
         // A captured destructor can unwind. Keep the initialized prefix guarded until then.
         drop(make);
         self.guard.finish_prefix()

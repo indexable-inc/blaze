@@ -56,6 +56,9 @@ pub const SsaBuilder = @import("builder.zig").SsaBuilder;
 /// - `const_u64`: `lhs` = low 32 bits, `rhs` = high 32 bits (inline, zero pool indirection)
 /// - `param`: `aux` = parameter index (`0..MAX_PARAMS - 1`)
 /// - `str_ptr`: `lhs` = rodata byte offset, `rhs` = byte length
+/// - `global_addr`: `lhs` = byte offset in the globals. Both name the object that holds that byte or starts there, never
+///   one that ends there: `gep` or `add` makes the end of an object from its start. A pass that finds an address and
+///   cannot tell which of the two it means leaves it as it is.
 /// - binary ops (`add`..`cmp_ule`): `lhs` = ValueId, `rhs` = ValueId
 /// - `select`: `lhs` = cond ValueId, `rhs` = true ValueId, `aux` = false ValueId
 /// - `argument_area`: lhs bytes at caller SP (after shadow), aux Area, rhs `convention.Choice` of an outgoing one.
@@ -457,6 +460,11 @@ pub const Function = struct {
         self.call_args.deinit(allocator);
     }
 
+    /// Nothing reaches it: it has a number and no code.
+    pub fn absent(self: *const Function) bool {
+        return self.insts.len == 0 and self.machine == null;
+    }
+
     pub fn terminator(self: *const Function, blk: BlockId) Inst {
         return self.insts.get(self.blocks.items[blk].inst_end - 1);
     }
@@ -581,6 +589,9 @@ pub const DataPointer = struct {
     },
     /// The vtables that code can read through this address. Pruning keeps their functions.
     tables: struct { offset: u32 = 0, len: u32 = 0 } = .{},
+    /// Where what the address belongs to starts. The address can also point behind its end, where the next object
+    /// starts. Without this it may mean either.
+    object: u32 = NONE,
     /// How many bytes there are from the target on, or 0 if nobody said.
     len: u32 = 0,
 };
@@ -661,13 +672,18 @@ pub const ThreadImage = struct {
 pub const Threads = struct {
     /// Where in the block each one lies, by its number in `thread_addr`.
     offsets: []const u32 = &.{},
+    shapes: []const Shape = &.{},
     at: u32 = 0,
     size: u32 = 0,
     alignment: u32 = 8,
 
+    pub const Shape = struct { len: u32, alignment: u32 };
+
+    /// What an image needs, which is all but the shapes.
     pub fn dupe(t: Threads, a: Allocator) !Threads {
         var own = t;
         own.offsets = try a.dupe(u32, t.offsets);
+        own.shapes = &.{};
         return own;
     }
     /// How many bytes at `at`, the end of the globals, each block starts with. Checks what an image writer relies on.
@@ -704,6 +720,22 @@ pub const Module = struct {
     extern_sym_map: std.StringHashMapUnmanaged(u32) = .empty,
     /// At most one for an import.
     definitions: std.ArrayListUnmanaged(Definition) = .empty,
+    /// What the outside calls. The optimizer drops what these do not reach. Null where someone asks for functions by
+    /// number later.
+    entries: ?[]const FnId = null,
+    /// What `rodata` and `globals` consist of, for `ir/opt/reach.zig`. Thread-locals are not here.
+    pieces: std.ArrayListUnmanaged(Piece) = .empty,
+
+    pub const Piece = struct {
+        at: u32,
+        len: u32,
+        alignment: u32,
+        global: bool,
+        /// It stays, although nothing may name it: `#[used]`.
+        kept: bool = false,
+        /// Some code may write to it.
+        writable: bool = false,
+    };
 
     pub fn deinit(self: *Module, allocator: Allocator) void {
         for (self.functions.items) |*f| {
@@ -713,6 +745,8 @@ pub const Module = struct {
         self.rodata.deinit(allocator);
         self.globals.deinit(allocator);
         allocator.free(self.threads.offsets);
+        allocator.free(self.threads.shapes);
+        self.pieces.deinit(allocator);
         self.data_pointers.deinit(allocator);
         self.fixed.deinit(allocator);
         for (self.sections.items) |s| s.deinit(allocator);
@@ -785,7 +819,10 @@ pub const Module = struct {
         if (images.len == 0) return;
         const offsets = try allocator.alloc(u32, images.len);
         errdefer allocator.free(offsets);
-        var out: Threads = .{ .offsets = offsets };
+        const shapes = try allocator.alloc(Threads.Shape, images.len);
+        errdefer allocator.free(shapes);
+        for (images, shapes) |image, *to| to.* = .{ .len = std.math.cast(u32, image.bytes.len) orelse return error.GlobalsTooLarge, .alignment = image.alignment };
+        var out: Threads = .{ .offsets = offsets, .shapes = shapes };
         var bytes: std.ArrayList(u8) = .empty;
         defer bytes.deinit(allocator);
         var size: u64 = 0;

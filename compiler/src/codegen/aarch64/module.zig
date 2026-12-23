@@ -140,6 +140,10 @@ const CompileBatch = struct {
         const result = &batch.results[idx];
         const arena = batch.arenas[id].allocator();
         result.* = .{};
+        if (f.absent()) {
+            result.frame = 0;
+            return;
+        }
         if (batch.store) |store| {
             const found = store.take(arena, idx, f, batch.ipra.callee_clobbers, result) catch |err| {
                 result.frame = err;
@@ -363,14 +367,14 @@ fn emit(comptime fused: bool, comptime ipra: bool, allocator: Allocator, module:
         if (team) |pool| pool.parallelFor(lanes, &merge, Merge.run) else try merge.copy(0);
         for (failures) |failure| if (failure) |err| return @errorCast(err);
         if (module.personality != null and !mode.isSfi()) {
-            const list = try scratch.alloc(unwind_tables.Function, count);
-            for (list, results, out.fn_byte_offsets.items) |*f, *r, start| f.* = .{
+            var list: std.ArrayList(unwind_tables.Function) = try .initCapacity(scratch, count);
+            for (results, out.fn_byte_offsets.items) |*r, start| if (r.words.items.len != 0) list.appendAssumeCapacity(.{
                 .start = start,
                 .end = start + @as(u32, @intCast(r.words.items.len * 4)),
                 .frame = if (r.unwind.frame) |*frame| frame else null,
                 .landings = try scratch.dupe(types.Landing, r.unwind.landings.items),
-            };
-            functions = list;
+            });
+            functions = list.items;
         }
         for (results) |*result| {
             try out.global_patches.appendSlice(allocator, result.globals.items);

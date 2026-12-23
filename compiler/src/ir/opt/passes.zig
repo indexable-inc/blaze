@@ -10,6 +10,7 @@ pub const Pass = enum {
     loop_kernels,
     vector_maps,
     diamonds,
+    aligned_slots,
     slots,
     halves,
     loads,
@@ -24,18 +25,23 @@ pub const Pass = enum {
     divisions,
     hoisting,
     // A module.
+    reach,
+    settled,
     evaluation,
     inlining,
     transfers,
     tail_cycles,
     dispatch,
     local_slots,
-    proofs,
     heap_layout,
+    /// Takes out the branches that only say what the front end proved. Without it they stay as checks.
+    proofs,
     // A function that is about to be emitted.
     reductions,
     byte_search,
     rotation,
+    renames,
+    register_wishes,
 };
 
 pub const Set = std.EnumSet(Pass);
