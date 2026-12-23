@@ -72,7 +72,8 @@ pattern then stands for the part itself, as a parameter does: `match opt { Some(
 What is not a named place is taken apart as in Rust. So is `let x = e;`, which moves.
 
 `for x in e` borrows a named place, `for x in mut e` borrows it to change the items, and `for x in move e` uses it up.
-An iterator in a variable is `for x in mut it`.
+An iterator in a variable is `for x in mut it`. The name `x` is the item the iterator yields. If it yields `&T`,
+`x` is that reference and `*x` is the place it points to.
 
 ## 4. Lifetimes
 

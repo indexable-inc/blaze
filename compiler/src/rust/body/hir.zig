@@ -267,6 +267,14 @@ pub const Body = struct {
         }
     };
 
+    /// Only an `is` test gives its wildcard the origin of the match itself.
+    pub fn isPatternTest(self: *const Body, e: Expr) bool {
+        const node = self.exprs[@backingInt(e)];
+        if (node != .match or node.match.source != .match or node.match.arms.len != 2) return false;
+        const p = self.list(node.match.arms)[1].pat;
+        return self.pats[@backingInt(p)] == .wild and std.meta.eql(self.pat_origins[@backingInt(p)].place, self.expr_origins[@backingInt(e)].place);
+    }
+
     pub fn passed(self: *const Body, e: Expr) ?@FieldType(Pass, "kind") {
         const i = std.sort.binarySearch(Pass, self.passes, e, Pass.order) orelse return null;
         return self.passes[i].kind;
