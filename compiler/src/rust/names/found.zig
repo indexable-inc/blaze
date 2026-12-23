@@ -250,6 +250,7 @@ pub fn resolve(c: *Crate, scope: Def, seg: []const Symbol, ns: defs.Namespace, p
                 .values => .value,
                 .macros => .macro,
             },
+            .word = c.text(seg[0]),
             .text = try std.fmt.allocPrint(c.a, "`{s}` is ambiguous. Write one of {s}", .{ c.text(seg[0]), paths }),
         });
         return .{ .res = .err };
