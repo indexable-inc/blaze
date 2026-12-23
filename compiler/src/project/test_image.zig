@@ -16,6 +16,7 @@ const Io = std.Io;
 pub const Output = struct {
     file: S,
     name: S,
+    goal: @import("../codegen/native_store.zig").Goal = .build,
     receipt: ?S = null,
     key: Key = undefined,
 
@@ -32,7 +33,7 @@ pub const Output = struct {
         var h = Hash.init(.{});
         h.update(&try @import("../store/artifact_cache.zig").compilerId(io));
         h.update(&@import("sources").native);
-        add(&h, .{ target, target.features(), o.name, entry, names });
+        add(&h, .{ target, target.features(), o.goal, o.name, entry, names });
         // The map is only an index into extern_syms.
         inline for (comptime std.meta.fieldNames(ssa.Module)) |field| {
             if (comptime !std.mem.eql(u8, field, "extern_sym_map")) add(&h, @field(m, field));

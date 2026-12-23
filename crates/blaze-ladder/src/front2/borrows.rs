@@ -8339,7 +8339,7 @@ fn main() {}
 
 /// End-to-end `front2` + `blaze-borrow` + `blaze-flow::check` regression & soundness tests
 /// for the workspace `CalleeValueUnknown` shapes:
-/// 1. `scripts/src/bin/ambient/{heap,reach}.rs`: `|pick: fn(&(Vec<u32>, Vec<u32>)) -> &Vec<u32>|`
+/// 1. `|pick: fn(&(Vec<u32>, Vec<u32>)) -> &Vec<u32>|`
 ///    (shared `WrittenRegion::Late(0)` on input 0 & output), with a borrow-conflict negative.
 /// 2. `crates/blaze-emit/src/opt/isel.rs`: `|make: fn(&mut Builder<Alloc<'static>, Full>, u32) -> u32|`
 ///    (`WrittenRegion::Static` on nested ADT lifetime), with a local-borrow negative.

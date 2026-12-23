@@ -13,9 +13,11 @@ applicable stages work and link the exact Zig test name to its file.
 | Typed string literals | `ls("src")` calls the expected type's `#[blaze::literal]` constructor in a constant in `blaze-2027` | names, items, body, flow, code | [rust.body literal only converts tokens with a known expectation](tests/body/literal.zig) |
 | Omitted type | `.Foo`, `.Foo(x)`, `.Foo { a }`, `.{ a: 1, .. }` in expressions and patterns, every edition; the expected type's variants, inherent constants and inherent functions only. `return .Foo` and `break .Foo` need the blaze edition, where older ones read a field access; after a block statement `.foo` is still a method call; a constant is refused as a pattern | syntax, body, flow | [rust.ext_safe a path without its type takes the expected type][safe] |
 | Default field values | `struct S { a: i32 = 1 }`, `S { .. }`; not for enum variants | names, body, flow | [rust.ext_safe a path without its type takes the expected type][safe] |
+| [Open and sealed](../../../docs/plan/design/open-and-sealed.md) | Public by default, `sealed struct` and `sealed union` in `blaze-2027` | pending | — |
 | Edition | `edition = "blaze-2026.11"` | done | [rust.ext_types edition](edition.zig) |
 | Error unions | `A \| B` | syntax, names, items, body | [rust.ext_types canonical sets and injection paths](tests/unions.zig) |
 | Union widening | `f()?`, coercion | body, flow | [rust.ext_types canonical sets and injection paths](tests/unions.zig) |
+| Inferred errors | `fn f() -> Result<T, _>` | names, items, body ([how](items/error_set.zig)) | [rust.ext_types a body says the errors of its function](tests/unions.zig), [rust.reuse a caller reads the errors that a body says and not the body](tests/reuse.zig) |
 | Member match and remainder | `match e { A { .. } => a, rest => b }` | body, flow (as for every enum, not yet when the payload moved out needs a drop) | [rust.ext_types member match reaches the held value](tests/flow/unions.zig) |
 | Pattern types | `T is 1..=3` | syntax, names, items (ranges) | [rust.items range pattern endpoints and alternatives](items/lower.zig) |
 | Variant refinement | `T is T::A` | pending | — |
@@ -36,8 +38,8 @@ applicable stages work and link the exact Zig test name to its file.
 | Unique references | `&uniq T` | pending | — |
 | Handles | `#![blaze::handles]`, `#[lang = "blaze_handle"]` | pending | — |
 | No reference counting | `#[blaze::norefcount]` | pending | — |
-| Implied bounds | `#![feature(blaze_implied_bounds)]` | pending | — |
-| Anonymous parameters | `fn f(x: _)` | pending | — |
+| Implied bounds | `fn total<I>(it: Wrapper<I>) -> I::Item` in `blaze-2027` or with `#![feature(blaze_implied_bounds)]` | pending | [rust.items implied bounds follow the edition of the header](tests/solve.zig) |
+| Anonymous parameters | `fn len(pool: &Pool<_, _>)`, `impl Block<_>` for type or const arguments in `blaze-2027` or with `#![feature(blaze_anon_params)]` | pending | [rust.body anonymous parameters are independent and inferred at the call](tests/solve.zig) |
 | Constant predicates | `where const { COND }` | pending | — |
 | Generic constant expressions | `[T; N + 1]` (`blaze_const_exprs`) | pending | — |
 | Sealed traits | `#[blaze::sealed]` | pending | — |
@@ -45,6 +47,7 @@ applicable stages work and link the exact Zig test name to its file.
 | Specializable traits | `#[blaze::specialization_trait]` | pending | — |
 | Drop policy | `#[blaze::drop(early)]`, `#[blaze::drop(scoped)]` | pending | — |
 | Early drop | `#![blaze::early_drop]` | pending | — |
+| Head temporaries | In `blaze-2027`, `match`, `if let`, `while let`, `let … else` and `for` release temporary guards before the body. Copy a field out or name the guard with `let` to borrow it. A temporary that [only frees memory](../../../docs/plan/design/early-drop.md#1-which-values) keeps its usual scope. | pending verification | [rust.ownership a head releases its guards before the arm in 2027](tests/ownership.zig), [rust.flow a head borrowing a guard names the guard, a vector of integers can stay](tests/flow/pattern.zig) |
 | Contextual teardown | `#[blaze::drop_with]` | names, flow, code | [rust.ext_effects drop_with ends each value once, in reverse order][linear] |
 | Pipes | `x \|> f(a, _)` | pending | — |
 | Postfix match | `x.match { ... }` | pending | — |
@@ -52,13 +55,13 @@ applicable stages work and link the exact Zig test name to its file.
 | Scaled literals | `10k`, `2MB`, `4KiB`, `1.5k` are untyped integers in every edition | syntax, names, items, body, code | [rust.ext_types scaled literals run natively](tests/body/integers.zig) |
 | Code of a closure | `blaze_code_of::<F>()` gives the typed body of this instance as a `&'static str` | code | [rust.code blaze_code_of names typed expressions and trait calls](tests/quote.zig) |
 | Effect checking | `#![blaze::effects]` | pending | — |
-| Effect rows | `fn f() -> T / {io}` in the blaze edition; `fn() expect(...)` and `#[blaze::expect(...)]` are pending | syntax, instance check | [rust.ext_effects instances and witnesses][effects] |
+| Effect rows | `fn f() -> T / {io}` in the blaze edition. A row limits the function's own code. What a value of a type parameter does, called or dropped, [counts for the caller](../../../docs/plan/design/effects.md#what-a-caller-gives). `fn() expect(...)` and `#[blaze::expect(...)]` are pending | syntax, instance check | [rust.ext_effects instances and witnesses][effects], [callbacks](tests/effects_own.zig) |
 | Legacy effect declaration | `#[blaze::may(...)]` | pending | — |
 | Allocation | `#[blaze::noalloc]` | names, instance check | [rust.ext_effects instances and witnesses][effects] |
 | Blocking | `#[blaze::nonblocking]` | names, instance check | [rust.ext_effects instances and witnesses][effects] |
 | Panic | `#[blaze::nopanic]` | names, instance check | [rust.ext_effects instances and witnesses][effects] |
 | Empty effect row | `pure fn(&T) -> U`, also on declarations. A pointer widens to `fn`. Constant reification refused. | syntax, types, instance check | [rust.ext_effects pure pointers check targets and widen only to ordinary pointers](tests/effects.zig) |
-| Trusted effects | `(trusted = "reason")` on `pure`, `noalloc`, `nonblocking`, `nopanic` | items, instance check | [rust.ext_effects trust stops just the promised effects at the caller boundary](tests/effects.zig) |
+| Trusted effects | `(trusted = "reason")` on `pure`, `noalloc`, `nonblocking`, `nopanic`. It vouches for the function's own code, not for what a caller gives it | items, instance check | [rust.ext_effects trust stops just the promised effects at the caller boundary](tests/effects.zig) |
 | Purity | `#[blaze::pure]` | names, instance check | [rust.ext_effects instances and witnesses][effects] |
 | Memoization | `#[blaze::memo]` | pending | — |
 | Caching | `#[blaze::cache]` | pending | — |
@@ -78,7 +81,7 @@ applicable stages work and link the exact Zig test name to its file.
 | Canonical encoding | `#![blaze::canonical_cbor]` | pending | — |
 | Policy fields | `#[blaze::policy]` | pending | — |
 | Pairing | `#[blaze::pairs_with]` | pending | — |
-| Checked arithmetic | in the blaze edition `a + b` and `a[i]` compile only when proved; a function with `/ {panic}` may keep an index or division check, never an overflow | flow; the proof removes the check | [rust.ext_safe arithmetic and indexing are proved or refused][safe] |
+| Checked arithmetic | in the blaze edition `a + b` and `a[i]` lose their check when proved; one that stays is a panic, in every build, which a function that promises none cannot have; what always overflows is refused | flow; the proof removes the check | [rust.ext_safe arithmetic that may overflow keeps its check unless the function promised not to panic][safe] |
 | No silent panic | in the blaze edition a function without a row does not panic; tests may | instance check | [rust.ext_safe a function does not panic unasked][safe] |
 | Named hazards | `unsafe(ptr \| bounds) { }`, `unsafe(ffi) fn f()`; required in the blaze edition, allowed in all | syntax, items, body | [rust.ext_safe a grant allows only the hazards it names][safe] |
 | Complete enum matches | no `_` arm over a finite enum in the blaze edition | body | [rust.ext_safe a match on a finite enum names every variant][safe] |

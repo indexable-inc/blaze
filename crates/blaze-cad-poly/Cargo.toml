@@ -1,6 +1,5 @@
 [package]
 name = "blaze-cad-poly"
-workspace = "../../apps"
 description = "Direct polyhedral B-Rep kernel (f64 n-gon PolyMesh with persistent topological lineage, composable semantic FaceSelector/EdgeSelector algebra, extrude/inset/bevel/Catmull-Clark subsurf/bisect/lattice-FFD ops, and BVH-localized mesh-arrangement CSG booleans); no_std, forbid(unsafe_code), sans_io, zero external deps"
 publish = false
 

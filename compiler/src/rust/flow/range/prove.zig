@@ -1,7 +1,9 @@
 //! Proves that the arithmetic, division and indexing of one body cannot fail,
 //! in the blaze edition. It walks the flow graph with the value each place
 //! holds and the facts of the conditions passed. A proved check disappears, so
-//! it costs nothing and has no panic; one not proved is a fault at its source.
+//! it costs nothing and has no panic. One not proved stays and stops the
+//! program, or is a fault where the function promised not to panic. Arithmetic
+//! that never fits is a fault everywhere.
 const std = @import("std");
 const IdMap = @import("../../map.zig").Map;
 const g = @import("../graph.zig");
@@ -903,9 +905,52 @@ fn order(a: A, b: *const g.Body, ways: []u32) ![]const u32 {
 
 pub const Result = union(enum) { body: g.Body, fault: flow.Fault };
 
+/// Takes what computed the condition of a proved check out of its block, so the check costs nothing. Only the check reads
+/// a condition. Beside the condition of an overflow check is the result, which the next block computes instead.
+fn uncheck(blocks: []g.BlockInfo, statements: []g.Statement, i: u32, check: @FieldType(g.Terminator, "assert")) void {
+    const flag = switch (check.cond) {
+        .constant => return,
+        .copy, .move => |p| p.local,
+    };
+    const own = &blocks[i].statements;
+    if (own.len == 0) return;
+    const last = &statements[own.start + own.len - 1];
+    if (last.* != .assign or last.assign.place.local != flag or last.assign.place.path.len != 0) return;
+    switch (last.assign.value) {
+        .binary => {},
+        .checked => |c| {
+            const next = blocks[@backingInt(check.target)].statements;
+            if (next.len == 0) return;
+            const first = &statements[next.start];
+            if (first.* != .assign or first.assign.value != .use) return;
+            const from = switch (first.assign.value.use) {
+                .constant => return,
+                .copy, .move => |p| p,
+            };
+            if (from.local != flag or from.path.len != 1) return;
+            first.assign.value = .{ .binary = .{ .op = c.op, .lhs = c.lhs, .rhs = c.rhs } };
+        },
+        .use, .repeat, .ref, .raw_ref, .thread_local, .cast, .unchecked, .unary, .discriminant, .aggregate, .size_of, .align_of, .runtime_check => return,
+    }
+    // No block has it now, and the checks that read all statements see nothing in it.
+    last.* = .{ .storage_live = flag };
+    own.len -= 1;
+}
+
+/// The arithmetic of an overflow check. Null for a check of something else.
+fn operation(message: @FieldType(@FieldType(g.Terminator, "assert"), "message")) !?flow.Operation {
+    return switch (message) {
+        .overflow => |op| switch (op) {
+            inline .add, .sub, .mul, .div, .rem, .shl, .shr => |k| @field(flow.Operation, @tagName(k)),
+            .bit_xor, .bit_and, .bit_or, .eq, .lt, .le, .ne, .ge, .gt, .cmp, .offset => error.InvalidOverflowCheck,
+        },
+        .overflow_neg => .neg,
+        .bounds, .div_by_zero, .rem_by_zero, .misaligned, .null_pointer, .invalid_enum, .resumed => null,
+    };
+}
+
 /// `strict` tells which sources follow the rules of the blaze edition. With
-/// `panics` the function says that it may panic, so an index or a division may
-/// keep its check; arithmetic that can leave its type is refused all the same.
+/// `panics` the function may panic, so what is not proved keeps its check.
 pub fn prove(gpa: A, ts: ty.Types, q: anytype, b: *const g.Body, strict: anytype, panics: bool) !Result {
     for (b.blocks) |block| {
         if (block.terminator == .assert) break;
@@ -934,28 +979,32 @@ pub fn prove(gpa: A, ts: ty.Types, q: anytype, b: *const g.Body, strict: anytype
         if (!w.changed) break;
     }
     const out = try gpa.dupe(g.BlockInfo, b.blocks);
+    const statements = try gpa.dupe(g.Statement, b.statements);
     for (blocks) |i| {
         const x = b.blocks[i].terminator;
         if (x != .assert) continue;
-        const proved = w.entry[i] == null or blk: {
+        const holds: ?bool = if (w.entry[i] == null) true else blk: {
             try w.walk(i);
             const v = try w.value(x.assert.cond);
             w.t.ask();
-            break :blk (w.t.decide(&w.now.facts, v) orelse break :blk false) == x.assert.expected;
+            const known = w.t.decide(&w.now.facts, v) orelse break :blk null;
+            break :blk known == x.assert.expected;
         };
-        if (proved) {
+        if (holds == true) {
             out[i].terminator = .{ .goto = x.assert.target };
+            uncheck(out, statements, i, x.assert);
             continue;
         }
         const code: @FieldType(flow.Fault, "code") = switch (x.assert.message) {
-            .overflow, .overflow_neg => .arithmetic_may_overflow,
+            .overflow, .overflow_neg => if (holds == false) .arithmetic_always_overflows else if (panics) continue else .arithmetic_may_overflow,
             .div_by_zero, .rem_by_zero => if (panics) continue else .divisor_may_be_zero,
             .bounds => if (panics) continue else .index_may_be_outside,
             .misaligned, .null_pointer, .invalid_enum, .resumed => continue,
         };
-        if (strict.at(b.blocks[i].origin)) return .{ .fault = .{ .code = code, .origin = b.blocks[i].origin } };
+        if (strict.at(b.blocks[i].origin)) return .{ .fault = .{ .code = code, .origin = b.blocks[i].origin, .operation = try operation(x.assert.message) } };
     }
     var done = b.*;
     done.blocks = out;
+    done.statements = statements;
     return .{ .body = done };
 }

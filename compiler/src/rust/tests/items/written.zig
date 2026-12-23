@@ -454,6 +454,18 @@ test "rust.items a _ in a body's type is a variable and in a declaration is refu
     inline for (.{ "fn f(){let c=||->W<_>{W(1u8)};}", "fn f(){let c=|x:W<_>|->u8{x.0};}", "fn f(b:&u8){let c=|x:u8|->&u8{b};}", "fn f(b:&u8){let c=|x:&u8|->W<&u8>{W(b)};}" }) |text| try expectItems(.rust2024, defs ++ text, null);
 }
 
+test "rust.items Rust crates can request implied bounds alone or with anonymous parameters" {
+    const defs = lang ++ "trait Read{} struct W<T:Read>(T);";
+    const implied = "#![feature(blaze_implied_bounds)] " ++ defs;
+    const anon = "#![feature(blaze_anon_params)] " ++ defs;
+    const named = "fn f<T>(x:&W<T>){}";
+    const unnamed = "fn f(x:&W<_>){}";
+    try expectItems(.rust2021, implied ++ named, null);
+    try expectItems(.rust2021, implied ++ unnamed, "E0121");
+    try expectItems(.rust2021, anon ++ named, null);
+    try expectItems(.rust2021, anon ++ unnamed, null);
+}
+
 test "rust.items a const fn belongs in an inherent impl, not in a trait or its impl" {
     inline for (.{
         .{ "struct S; impl S{const fn f(){}}", null },

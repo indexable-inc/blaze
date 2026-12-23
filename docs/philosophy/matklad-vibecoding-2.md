@@ -2,12 +2,14 @@
 status: record
 summary: "A model fills in a skeleton well, but the person must choose the structure and drop bad features."
 date: 2026-12-23
+---
+<!--
 url: https://matklad.github.io/2026/01/20/vibecoding-2.html
 author: Alex Kladov (matklad)
 year: 2026
 principles: [7, 9]
 stance: partly
----
+-->
 # Vibecoding #2
 
 One shot from a full specification gave code that might have worked but had no shape. It went well

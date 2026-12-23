@@ -7,8 +7,7 @@
 //! flag compiles cleanly (`-o <OUT_DIR>/flag_check -c <OUT_DIR>/flag_check.c`, supported when
 //! the exit is 0 and stderr empty). A check runs no compiler, and a deferred request answered
 //! exit 0 is a lie the script acts on (every flag supported, `-?` taken for MSVC). So each probe
-//! is answered from the table, which holds what the shelf's clang printed for it
-//! (scripts/src/bin/clang_answers.rs runs the clang the table names and writes the answers).
+//! is answered from the table, which holds what the shelf's clang printed for it.
 //!
 //! A row is keyed by what is asked, all of it (rule 21): the clang archive's sha256 (the
 //! shelf's name), the program's name, the arguments, the spawn's variables clang reads
@@ -438,7 +437,7 @@ pub fn table_id(bytes: &[u8]) -> ContentId {
 /// What the table says a probe printed.
 #[derive(Debug, PartialEq, Eq)]
 pub enum Answer<'a> {
-    /// Not yet run by clang_answers.rs.
+    /// No result recorded for the pinned clang.
     Pending,
     Known { code: i32, stdout: GuardedString<'a>, stderr: GuardedString<'a> },
 }
@@ -515,7 +514,7 @@ pub struct ProbeRefused<'a> {
 pub enum ProbeWhy {
     /// No row has this probe's key.
     NoRow,
-    /// Its row has not been answered by clang_answers.rs.
+    /// Its row has no recorded answer.
     Pending,
     /// The probe was given standard input, which no row holds.
     Stdin,
@@ -540,7 +539,7 @@ impl fmt::Display for ProbeRefused<'_> {
                 return write!(f, "a compiler probe uses host-CPU or host-timestamp observations not determined at Level::Inputs (rule 21): {}", self.row.as_str());
             }
         }
-        write!(f, "; add or keep the row and run scripts/src/bin/clang_answers.rs: {}", self.row.as_str())
+        write!(f, "; record the pinned clang response in tools/pins/answers/clang.json for {}", self.row.as_str())
     }
 }
 

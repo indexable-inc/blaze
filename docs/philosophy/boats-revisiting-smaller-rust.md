@@ -2,12 +2,14 @@
 status: record
 summary: "Only resources need move semantics; plain data should copy itself without a mark."
 date: 2026-12-23
+---
+<!--
 url: https://without.boats/blog/revisiting-a-smaller-rust/
 author: withoutboats
 year: 2020
 principles: [2, 3]
 stance: partly
----
+-->
 # Revisiting a 'smaller Rust'
 
 The author splits types into resources, which have identity and changing state, and data, which is

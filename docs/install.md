@@ -25,7 +25,7 @@ again: it builds only what the edit changed. What to do next: [usage.md](usage.m
   not supported; the installer says so.
 - **On Linux, kernel 6.2 or newer with Landlock.** `blaze run`, `blaze test`, build scripts and procedural macros are
   confined with it, and blaze refuses to run them without it. A container's default seccomp profile can block it. Then pass
-  the minimal profile in `examples/docker/seccomp-blaze.json` ([docker.md](docker.md)) and do not disable seccomp. Where a
+  the minimal profile in `docs/docker/seccomp-blaze.json` ([docker.md](docker.md)) and do not disable seccomp. Where a
   managed runner forbids custom profiles, fall back to `--security-opt seccomp=unconfined`
   (`options: --security-opt seccomp=unconfined` for a GitHub Actions `container:` job).
 - **No C compiler for Rust code.** Blaze writes the executable itself. A build script that compiles C uses the Zig that blaze
@@ -91,19 +91,17 @@ Your local cache in `~/.blaze` stays in place.
 The installer downloads the archive for your machine from `https://blaze-releases.ix.dev`
 ([release.md](release.md#where-the-bytes-are)), unpacks it while it arrives, and installs nothing
 until it matches the release's checksum. A download that stalls resumes where it stopped. It puts
-`blaze` in `~/.blaze/bin`, adds that folder to `PATH` in your login shell's startup file (zsh,
-bash, fish or nushell), and installs completions and manual pages (not on Linux x86-64, whose release lacks the older
-compiler that writes them). Your first build
-also compiles the parts of the standard library it uses, which takes a few seconds, once.
+`blaze` in `~/.blaze/bin` and adds that folder to `PATH` in your login shell's startup file (zsh,
+bash, fish or nushell). Your first build also compiles the parts of the standard library it uses, which takes a few seconds, once.
 
 It asks nothing, and always installs the latest release. `blaze self update`, or running it again, updates blaze. To uninstall, delete `~/.blaze` and the
-`PATH` line. The completions and manual pages are outside that folder: `blaze.fish`, `blaze.nu`,
+`PATH` line. Earlier releases may have left completions and manual pages outside that folder, including `blaze.fish`, `blaze.nu`,
 `_blaze` and `blaze` under `~/.config` and `~/.local/share`, `man1/blaze*.1`, and on a Mac with
 Homebrew `/opt/homebrew/share/zsh/site-functions/_blaze`.
 
 | After `sh -s --` | |
 |---|---|
-| `--minimal` | only the programs: no `PATH` line, completions or manual |
+| `--minimal` | leave `PATH` alone |
 | `--version 0.20261222.2` | that release instead of the latest |
 
 ## In GitHub Actions

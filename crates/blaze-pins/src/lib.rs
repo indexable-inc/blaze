@@ -8,7 +8,7 @@
 //! and `tools/pins/rust.txt`; rustc's version line and commit in `tools/pins/rust.txt` and in the recorded
 //! answers): nothing is copied, so no test holds copies equal.
 //!
-//! - [`RUST`]: `tools/pins/rust.txt`, written by `harness/toolchain_pins.py` from the nightly's channel
+//! - [`RUST`]: `tools/pins/rust.txt`, from the nightly's channel
 //!   manifest: the toolchain's name ([`TOOLCHAIN`]), `rustc -V` ([`RUSTC_V`]) and its parts
 //!   ([`RUSTC_VERSION`], [`RELEASE`], [`COMMIT_HASH`], [`COMMIT_DATE`]), `cargo -V` ([`CARGO_V`],
 //!   [`CARGO_VERSION`]), and [`ARCHIVES`]: each file blaze downloads with its SHA-256 and size.
@@ -19,7 +19,7 @@
 //!   run with, whose readers (vendor/llvm-sys, blaze-build-script `toolchain`) parse them; their
 //!   top-level [`LLVM_VERSION`], [`LLVM_COMMIT`] and [`CLANG_VERSION`] are read here.
 //! - The `*_PATH` constants: each file's path from the repository's root, for messages and for
-//!   the tools that read a checkout's files by path (scripts/src/bin/toolchain_cut.rs).
+//!   the tools that read a checkout's files by path.
 //!
 //! No dependency, so that every crate can take the facts from here: blaze-manifest is below
 //! blaze-toolchain (blaze-toolchain -> blaze-fetch -> blaze-manifest), so the facts cannot live
@@ -210,7 +210,7 @@ const fn check_facts() -> Result<(), PinError> {
             .s(RUST.toolchain)
             .s("` and a line feed, the nightly ")
             .s(RUST_PATH)
-            .s("'s `release` line names: harness/toolchain_pins.py '{\"write\": true}' writes ")
+            .s("'s `release` line names. Update ")
             .s(RUST_PATH)
             .s(" from ")
             .s(TOOLCHAIN_PATH));

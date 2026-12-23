@@ -95,9 +95,8 @@ jobs:
         with:
           persist-credentials: false
       - uses: ./.github/actions/zig
-      # The tests that build and run a program with std need it; elsewhere they are skipped.
+      # For the tests that build and run a program with std.
       - uses: ./.github/actions/library
-        if: ${{ !startsWith(matrix.system, 'macos') }}
       - run: zig fmt --check .
         if: matrix.system == 'linux-x86_64'
       # Each Linux integration test builds std with two compiler threads on a four-core runner.
@@ -105,9 +104,15 @@ jobs:
           if [[ "$RUNNER_OS" == Linux ]]; then export BLAZE_TEST_JOBS=2; fi
           zig build test --summary all
 
+  archive:
+    if: github.event_name == 'pull_request' && contains(github.event.pull_request.labels.*.name, 'ci:archive')
+    uses: ./.github/workflows/archive.yml
+    with:
+      version: "0.0.0"
+
   ci:
     if: always()
-    needs: [what, quick, test]
+    needs: [what, quick, test, archive]
     runs-on: ubuntu-24.04
     permissions:
       contents: read
@@ -121,13 +126,16 @@ jobs:
           GREEN: ${{ needs.what.outputs.green }}
           QUICK: ${{ needs.quick.result }}
           TEST: ${{ needs.test.result }}
+          ARCHIVE: ${{ needs.archive.result }}
+          REQUESTED: ${{ github.event_name == 'pull_request' && contains(github.event.pull_request.labels.*.name, 'ci:archive') }}
         run: |
           # A job may be skipped only where nothing asked for it.
-          quick=skipped test=success
+          quick=skipped test=success archive=skipped
+          if [[ $REQUESTED == true ]]; then archive=success; fi
           if [[ $EVENT == pull_request && $TEXT == false ]]; then quick=success; fi
           if [[ $SYSTEMS == '[]' ]]; then test=skipped; fi
-          if [[ $WHAT == success && $QUICK == "$quick" && $TEST == "$test" ]]; then exit 0; fi
-          echo "what: $WHAT, quick: $QUICK (expected $quick), test: $TEST (expected $test)"
+          if [[ $WHAT == success && $QUICK == "$quick" && $TEST == "$test" && $ARCHIVE == "$archive" ]]; then exit 0; fi
+          echo "what: $WHAT, quick: $QUICK (expected $quick), test: $TEST (expected $test), archive: $ARCHIVE (expected $archive)"
           if [[ $EVENT == push && $GREEN ]]; then
             {
               echo "### Merged since the last commit that passed"

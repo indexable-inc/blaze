@@ -1,7 +1,5 @@
 //! The module record: a proc-macro crate built for `wasm32-wasip1` with blaze's shim linked in,
-//! found by the crate's identity. A bootstrap builder writes it (decision D52:
-//! scripts/src/bin/proc_macro_modules.rs), never `blaze`; a call whose record is absent is
-//! [`ModuleError::Missing`], a finding naming the crate.
+//! found by the crate's identity. A missing record yields [`ModuleError::Missing`].
 //!
 //! The key is the SHA-256 of [`identity`]: the name, version and [`Source`] of the crate (the
 //! lock's checksum, a git commit and path, or a path package's [`files_digest`]), the
@@ -153,8 +151,7 @@ impl<'l, 'a, A: core::alloc::Allocator + Copy> LockedPackages<'l, 'a, A> {
     /// `dependencies` lists, the crate itself left out, each as `name version pin` (the
     /// checksum, else the source as written), sorted, one a line, SHA-256. The lock lists every
     /// kind of dependency of every feature, so the closure is a superset of what a build links,
-    /// keyed from the lock's text alone. The builder computes the same
-    /// (`scripts/src/bin/proc_macro_modules.rs`). Two packages of one name and version (two
+    /// keyed from the lock's text alone. Two packages of one name and version (two
     /// sources): the first in the file's order is the root, as it was before (`Lock::named`
     /// keeps the file's order within a name).
     pub fn closure(&self, name: &str, version: &str) -> Result<String, ClosureError> {
@@ -976,7 +973,7 @@ impl core::fmt::Display for ModuleError {
         match self {
             ModuleError::Missing { name, version, key } => write!(
                 f,
-                "{name} {version}: no compiled module in the store or the cache (module key {key}); build it with scripts/src/bin/proc_macro_modules.rs (D52)"
+                "{name} {version}: no compiled module in the store or the cache (module key {key})"
             ),
             ModuleError::Io { path, error } => write!(f, "{}: {error}", path.display()),
             ModuleError::Digest { key, held, found } => {

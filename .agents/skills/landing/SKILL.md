@@ -30,13 +30,7 @@ Stage only the agreed files and review the staged diff. Credit diagnoses, sugges
 
 If you cannot test a system that the change can break, label the PR `ci:windows`, `ci:macos`, `ci:linux` or `ci:all`: all tests then run there before the merge. Else they run [on main](../../../docs/harness.md#ci), one run at a time, newest commit next.
 
-For a change in `crates/` run the affected tests and the [gate runner](../../../scripts/src/bin/gate.rs). Build the older Rust compiler and its launcher together from a clean commit. Use an absolute binary path and an empty work directory outside the checkout.
-
-```sh
-blaze run -q -p scripts --bin smoke -- '{"blaze":"<absolute path to blaze>","work":"<empty directory>"}'
-```
-
-Put the full `blaze-smoke 2` output in the PR. Require a matching tree, no `+dirty` and `verdict ok`.
+For a change in `crates/` run `blaze test DIR` for the affected crates. Run `dev gate` for the native compiler.
 
 From a clean checkout run `dev land "Title" body.md` ([workflow](../../../AGENTS.md#work), [contributing](../../../docs/contributing.md#landing-a-change)). It merges main in, runs `zig build quick` (format, layers, type checks for every system) if `compiler/` or `tools/` changed, pushes the branch, opens the PR and squash-merges it as admin. It starts over when main moved.
 

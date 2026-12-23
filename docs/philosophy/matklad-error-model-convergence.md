@@ -2,12 +2,14 @@
 status: record
 summary: "Go, Rust, Swift and Zig agree on marked calls and a separate panic path, but not on error types."
 date: 2026-12-23
+---
+<!--
 url: https://matklad.github.io/2025/12/29/second-error-model-convergence.html
 author: Alex Kladov (matklad)
 year: 2025
 principles: [3, 7]
 stance: partly
----
+-->
 # The Second Great Error Model Convergence
 
 Newer languages mark each call that can fail, treat bugs as something other than errors, and return

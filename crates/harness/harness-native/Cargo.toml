@@ -1,6 +1,5 @@
 [package]
 name = "harness-native"
-workspace = "../../../apps"
 description = "Native macOS app for the harness: AppKit + Metal, Blaze GPU Rust shaders, atlas text, a native blaze-ecs world of devices and objects"
 license = "Apache-2.0"
 publish = false

@@ -32,7 +32,7 @@ A blaze extension is not a rustc run: code that opts into one need not build und
 
 ## The end state
 
-1. **The standard library is compiled by blaze**, from `library/`, kept in the store per target
+1. **The standard library is compiled by blaze**, from the pinned Rust source with `compiler/library.patch`, kept in the store per target
    and profile like any other crate. No rlib of a sysroot is read or linked.
 2. **Blaze compiles and runs procedural macros for Rust editions 2015–2024.**
    The [confinement policy](plan/design/proc-macros.md) assigns pure Rust to Tier 1 SFI
@@ -47,13 +47,11 @@ A blaze extension is not a rustc run: code that opts into one need not build und
 
 ## The plan
 
-The steps, by the letter code and docs cite them with (issues #81 to #93). Whether each has
-landed in full has no check yet; what the counter
-below still finds is the list after it.
+The steps use the letters cited in issues #81 to #93. No check covers every step.
 
 | Step | What it removed |
 |---|---|
-| A | nothing: every rustc run counted, new ones refused (`scripts/src/bin/lint_ratchet.rs`, suite `rustcsites`) |
+| A | nothing yet. Count existing uses and refuse new ones. |
 | B | every question asked of rustc (`-vV`, `--print cfg`): blaze answers |
 | C | the assembler run for `asm!` |
 | D | the fallback on an error: blaze's verdict is the final word |
@@ -69,14 +67,11 @@ below still finds is the list after it.
 
 ## What is left
 
-`scripts/src/bin/lint_ratchet.rs` (`suite: "rustcsites"`, the gate's `rustc sites` row) scans every file under `crates/`
-for places that start rustc, rustdoc, cargo or rustup or read which one to start, and holds them
-at **hard zero** (no ratchet file exists; any place fails). Zero places remain under `crates/`:
 `crates/blaze-bstd-convert/src/tests.rs` and `crates/blaze-std/tests/refusals.rs` now invoke `blaze`,
 and `crates/blaze-proc-macro` loads native modules through its own host. A missing
 module fails by name without calling rustc (step J).
 
-Outside `crates/`, which the counter does not read, cargo or rustc still run in:
+Outside `crates/`, the site has its own build.
 
 | Place | What runs | What removes it |
 |---|---|---|

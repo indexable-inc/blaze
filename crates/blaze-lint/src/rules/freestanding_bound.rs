@@ -23,8 +23,7 @@
 //! before it (comments are not tokens). Test code is not read.
 //!
 //! Denied in blaze-mem and blaze-own (no site left in either but their own root
-//! constructors' definitions); every other crate falls by the ratchet
-//! (`tools/ratchets/freestanding-bound.txt`, per-crate counts, only falling).
+//! constructors' definitions).
 
 use crate::engine::K;
 use crate::rules::{Kind, Module, Sink, View};

@@ -74,7 +74,7 @@ fn parameters(q: anytype, member: Def, decl: Def) Error!void {
         if (actual.sort != formal.sort) return q.fail(member, "E0053");
         if (actual.synthetic != formal.synthetic) return q.fail(member, "E0643");
         // No parameter can stand in the type of a constant, so nothing is substituted.
-        if (actual.sort == .const_ and try q.typeOf(actual.def) != try q.typeOf(formal.def)) return q.fail(member, "E0053");
+        if (actual.sort == .const_ and try actual.constType(q) != try formal.constType(q)) return q.fail(member, "E0053");
     }
 }
 

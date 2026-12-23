@@ -1,58 +1,39 @@
 ---
 status: current
-summary: "What `blaze gc` does: the store's byte budget and its two settings, compaction and root eviction in the plain store, removal of other-form stores and stale side files, and the background run a command starts after its answer."
+summary: "Which store files `blaze gc` and `blaze clean` reclaim and how to preview them."
 ---
 # Collecting what blaze keeps on disk
 
-`blaze gc [--max-gb <N> | --max-bytes <N>] [--dry-run] [--all-formats] [--background]`
-(`crates/blaze-cli/src/gc.rs`) keeps the home's plain store within a budget. The older compiler serves it, so a release
-for Linux x86-64 has no `blaze gc` ([release.md](release.md#what-an-archive-holds)).
+`blaze store status` shows the size and budget of `~/.blaze/store`. If set, `BLAZE_STORE_DIR`
+selects the store for these maintenance commands.
 
-The native compiler keeps its own caches beside that store.
-`blaze store gc [--dry-run] [--max-bytes=N] [--reserve-free=N] [--min-age=SECONDS]` trims the
-folders `cache`, `items`, `registry` and `certs` in `~/.blaze/store` (`compiler/src/store/gc.zig`), and
-`blaze store status` prints their size and budget. The rest of this page is about `blaze gc`.
+- `blaze gc --dry-run` previews a trim to the budget. `blaze store gc` takes the same options.
+- `blaze clean --dry-run` previews removal of all eligible cache entries regardless of age or budget.
+- Omit `--dry-run` to remove files. Both commands report entry counts and logical bytes.
+  Add `--json` for a machine-readable report. A missing store stays absent.
 
-## The store and the budget
+## What can go
 
-The store is one folder per form, `~/.blaze/store/f<FORMAT>s<SEGMENT>/`: `f8s4` in this tree
-(`FORMAT` and `SEGMENT_FORMAT` in `crates/blaze-cas/src/plain/format.rs`) and `f6s3` in the released older compiler. Every checkout on the
-machine shares it.
+The collector considers `checked-crates-1` and files under `bodies-1`, `checked-bodies-1`,
+`settled-1`, `instances-1`, `jit`, `registry`, `cache`, `items` and `certs`. Rebuilding
+can recreate them. The collector skips symlinks, files with multiple links and directories
+protected by a journal. An active store lease stops the sweep. The collector checks each
+file again before deleting it, so the live count can differ from the preview.
 
-The budget defaults to 12 GiB (`DEFAULT_MAX_STORE_BYTES`). `--max-gb` or `--max-bytes` sets it for
-one run; otherwise `BLAZE_STORE_MAX_BYTES` is read, then `BLAZE_STORE_MAX_GB`. `0` means unlimited.
-Any other value is raised to at least 1 GiB, and a value that does not parse is an error. Eviction
-starts once committed bytes pass the high watermark, 85% of the budget, and goes down to the low
-watermark, 75%.
+Images have their own eviction policy. Host records, extents, other store formats,
+compiler downloads and project outputs stay in place.
 
-## What one run does, in order
+## The budget
 
-1. It takes `~/.blaze/store/gc.lock` without waiting. If another `blaze gc` holds it, the run
-   says so and stops (`--background` stops silently).
-2. It opens the store once and reclaims leases left by dead processes.
-3. It compacts and sweeps segments and evicts the least recently used roots, at most 1024 slices.
-   A slice that aborts on a concurrent commit is retried on the refreshed manifest, up to 8 times.
-4. It unlinks retired files whose 60-second grace has passed (`GRACE_NS`).
-5. It seals unsealed local segments, so that an open after a reboot checks them without rehashing.
-6. It removes other-form store folders, and loose format-4 files directly in `~/.blaze/store/`, that
-   have gone unused for 3 days (`EXPIRY_DAYS` in `crates/blaze-cli/src/store/forms.rs`).
-   `--all-formats` removes them all now. This blaze's own folder is never removed.
-7. It sweeps stale side files: `~/.blaze/runs/`, `~/.blaze/test/tmp/`, `~/.blaze/run/records/`,
-   `~/.blaze/native-work/`, `~/.blaze/proc-macro/{compiled,expansions}`,
-   `~/.blaze/build-script/{compiled,records,files}`, `~/.blaze/sdk-answers/` and superseded packs
-   in `~/.blaze/toolchain/`. With an unlimited budget these go by age only.
+`blaze gc` starts above 90% of the budget or below the free space reserve. It aims for
+75% of the budget and enough free space to restore the reserve. It prefers entries that
+cost little to rebuild for their size and have seen little recent use.
 
-`--dry-run` takes no lock and deletes nothing. It prints the store's total, live and reclaimable
-bytes, the watermarks, the counts of segments, roots and retired files, and which other-form
-folders would go.
+| Option | Environment | Default |
+|---|---|---|
+| `--max-bytes=N` | `BLAZE_STORE_MAX_BYTES` | smaller of 32 GiB and 15% of the volume |
+| `--reserve-free=N` | `BLAZE_STORE_RESERVE_FREE_BYTES` | larger of 10 GiB and 5% of the volume |
+| `--min-age=SECONDS` | `BLAZE_STORE_MIN_AGE_SECS` | 300 |
 
-## In the background
-
-After a command prints its answer, it commits the store and starts `blaze gc --background` in a
-new session (`after_answer_printed` in `crates/blaze-cli/src/store.rs`). It starts one only when
-work is due and `gc.lock` is free. Work is due when the store is over budget, a root has expired,
-retired files can be unlinked or a tier is full. It is also due when 8 segments or 16 MiB are
-unsealed. The command never waits for the child. The child lowers its priority: background QoS on
-macOS, nice 19 and idle IO on Linux.
-
-`blaze clean --store` (`crates/blaze-cli/src/clean.rs`) removes the whole store.
+Byte counts accept binary suffixes `K`, `M`, `G` and `T`. Options override the environment.
+`BLAZE_STORE_GC=off` disables budget collection. Explicit `clean` still runs.

@@ -127,7 +127,7 @@ pub fn suspended(a: std.mem.Allocator, ts: ty.Types, q: anytype, h: *const hir.B
     const output = if (task != null) for (t.opaque_defs) |x| {
         if (ts.tag(x.ty) == .coroutine and ts.get(x.ty).coroutine.def == h.owner) break try walk.erased(x.ty);
     } else return error.GapClosureInfo else ty.Ty.unit;
-    const facts = try @import("build/facts.zig").collect(a, ts, q, &cache, h, t, output);
+    const facts = try @import("build/facts.zig").collect(a, ts, q, &cache, h, t, output, .whole);
     var out: std.ArrayList(Suspended) = .empty;
     for (try nested(a, ts, q, h, t, facts, task, output)) |c| if (c.record.coroutine != null) {
         var own = facts;
@@ -142,15 +142,14 @@ pub fn suspended(a: std.mem.Allocator, ts: ty.Types, q: anytype, h: *const hir.B
 }
 fn members(a: std.mem.Allocator, ts: ty.Types, q: anytype, cache: *Cache, h: *const hir.Body, t: *const typed.Typed, declared: ty.Ty, edition: ids.Edition, checks: bool, children: ?*std.ArrayList(g.Body), part: Part, paid: ?*Paid, thorough: bool) !Result {
     // Evaluation never runs a closure, so what a constant checks is no concern of the closures in it.
-    const inside = safe.proves(q, h.owner, edition);
-    const overflow = checks or inside or @import("../body/written.zig").overflows(q, h.owner);
+    const overflow = checks or @import("../body/written.zig").overflows(q, h.owner);
     const task = taskOf(h, t);
     var walk = try Reveal.of(a, ts, t);
     const output = try walk.erased(declared);
-    var facts = try @import("build/facts.zig").collect(a, ts, q, cache, h, t, output);
+    var facts = try @import("build/facts.zig").collect(a, ts, q, cache, h, t, output, part);
     facts.paid = paid;
     facts.thorough = thorough;
-    facts.part = part;
+    facts.session = q.db.session_body != ids.Def.none and q.db.session_body == h.owner;
     const b = if (task) |record| try future.constructor(a, ts, h, record, output) else try @import("build/mod.zig").withFacts(a, ts, h, t, output, overflow, facts);
     const proved = switch (try safe.guard(a, ts, q, h.owner, edition, &b)) {
         .fault => |f| return .{ .fault = f },
@@ -174,7 +173,7 @@ fn members(a: std.mem.Allocator, ts: ty.Types, q: anytype, cache: *Cache, h: *co
         const c = &inner[i];
         c.out = child: {
             const result = if (c.record.coroutine == null) ty.Ty.unit else walk.erased(c.record.return_ty) catch |err| break :child err;
-            break :child closure(a, ts, q, h, t, c.*, result, edition, inside or @import("../body/written.zig").overflows(q, c.record.def), facts);
+            break :child closure(a, ts, q, h, t, c.*, result, edition, @import("../body/written.zig").overflows(q, c.record.def), facts);
         };
         _ = c.out catch |err| if (err == error.OutOfMemory) return err;
     }
@@ -188,9 +187,8 @@ fn members(a: std.mem.Allocator, ts: ty.Types, q: anytype, cache: *Cache, h: *co
 }
 /// A closure is one body, and a coroutine the two of its machine.
 const Made = union(enum) { bodies: []const g.Body, fault: Fault };
-fn closure(a: std.mem.Allocator, ts: ty.Types, q: anytype, h: *const hir.Body, t: *const typed.Typed, c: anytype, output: ty.Ty, edition: ids.Edition, overflow: bool, around: @import("build/facts.zig").Facts) anyerror!Made {
+fn closure(a: std.mem.Allocator, ts: ty.Types, q: anytype, h: *const hir.Body, t: *const typed.Typed, c: anytype, output: ty.Ty, edition: ids.Edition, checks: bool, around: @import("build/facts.zig").Facts) anyerror!Made {
     var facts = around;
-    const checks = overflow or safe.proves(q, h.owner, edition);
     const made = switch (ts.tag(c.ty)) {
         .closure => try @import("build/closure.zig").child(a, ts, h, t, c.expr, checks, facts),
         .coroutine_closure => call: {
@@ -225,6 +223,7 @@ pub fn lower(a: std.mem.Allocator, ts: ty.Types, b: *const g.Body) !Result {
     return finish(a, ts, b, null, .{});
 }
 pub fn finish(a: std.mem.Allocator, ts: ty.Types, whole: *const g.Body, q: anytype, proven: @import("build/facts.zig").Facts) !Result {
+    for (whole.locals) |l| if (l.head == .required) return .{ .fault = .{ .code = .head_temporary, .origin = l.origin } };
     try validate(whole);
     var apart = whole.*;
     const built = &apart;

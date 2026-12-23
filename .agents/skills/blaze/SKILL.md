@@ -5,7 +5,7 @@ description: Start any Blaze task here. Select a toolchain, focus checks, isolat
 
 # Start here
 
-Find which compiler serves the failing command before you port a fix: the native one in Zig ([guide](../../../compiler/README.md), [dispatch](../../../compiler/src/main.zig)) or the older one in Rust ([commands it still serves](../../../compiler/src/cli/older.zig), [workspace and codegen tiers](../../LIVE_REALITY.md)).
+Releases use the native compiler in Zig ([guide](../../../compiler/README.md), [dispatch](../../../compiler/src/main.zig)). Check [remaining Rust dependencies](../../../docs/plan/design/one-compiler.md) before changing the older compiler or its library.
 A fact is missing? Run `blaze know --check` and repair its [condition](../../know.md). A search hides facts whose check fails.
 
 - [compiler](../compiler/SKILL.md) — semantics, cache, ladder scores, profiling, hangs, hot code
@@ -14,6 +14,8 @@ A fact is missing? Run `blaze know --check` and repair its [condition](../../kno
 - [writing](../writing/SKILL.md) — docs, scripts, instructions, diagnostics, reports
 - [blazepkgs](../blazepkgs/SKILL.md) — pinned tools, `blaze run NAME`
 - [harness](../harness/SKILL.md) — systems, views, captures
+
+Preview individually checked fixes with `blaze eval 'project.check().fix()'` or [select one choice and grant writes](../../../docs/repl.md#preview-and-write-fixes).
 
 ## Focus a run
 
@@ -24,20 +26,29 @@ A fact is missing? Run `blaze know --check` and repair its [condition](../../kno
 - On Apple silicon keep Zig's default backend. `-fno-llvm` exhausts memory and `-fincremental` can crash the linker.
 - The queue of `tools/bin/zig` allows 4 test builds (`HEAVY=n`), 3 ladder builds and 2 optimized builds at once on the machine.
 - Run `dev mains` before you start a ladder that is already built. It waits for mains power and free memory, as the other heavy tools do by themselves.
-- Test reuse in `compiler/` with `env -u RUST_BACKTRACE -u RUST_LIB_BACKTRACE -u RUST_TEST_THREADS BLAZE_STD="$HOME/.blaze/library/$(awk -F'"' '/^pub const library_digest / {print $2}' src/store/pins.zig)/library" zig build test -Dfilter="rust.check tests run again only"`. Those three variables turn reuse off and the case skips. Unset them for `blaze-user test` comparisons too.
+- Test reuse in `compiler/` with `env -u RUST_BACKTRACE -u RUST_LIB_BACKTRACE -u RUST_TEST_THREADS BLAZE_STD="$HOME/.blaze/library/$(awk -F'"' '/^pub const library_digest / {print $2}' src/store/pins.zig)/library" zig build test -Dfilter="rust.check tests run again"`. Those three variables turn reuse off and the case skips. Point BLAZE_STD at `lib` while you edit the library. Unset them for `blaze-user test` comparisons too.
 
 ## Rebuild library.patch offline
 
 The patch may only add lines. On a Mac clone the pinned library twice into scratch (`cp -Rc`), as `base` and `lib`. Reverse one with `git -C base apply -R "$checkout/compiler/library.patch"`. Edit only `lib`. From scratch regenerate:
 
 ```
-git diff --no-index --no-ext-diff --full-index base lib > raw
-sed -e 's|a/base/|a/|g' -e 's|a/lib/|a/|g' -e 's|b/lib/|b/|g' raw > patch
+(
+set -e
+blaze_library_diff() {
+    git diff --no-index --no-ext-diff --full-index base lib >raw || test $? = 1
+    sed -e 's|a/base/|a/|g' -e 's|a/lib/|a/|g' -e 's|b/lib/|b/|g' raw >patch
+}
+blaze_library_diff
+test "$(sed -n '6p' patch)" = '@@ -0,0 +1 @@'
+sed '1,7d' patch | shasum -a 256 | cut -d' ' -f1 >lib/DIGEST
+blaze_library_diff
+if rg '^-[^-]' patch; then exit 1; fi
+git -C base apply --check "$PWD/patch"
+cat lib/DIGEST
+)
 ```
 
-The diff exits 1 when there are changes. An external diff tool gives output that cannot be parsed.
-
-1. With the seven-line DIGEST hunk first, run `sed '1,7d' patch | shasum -a 256 | cut -d' ' -f1 >lib/DIGEST` and regenerate.
-2. Require that `rg '^-[^-]' patch` finds nothing and `git -C base apply --check "$PWD/patch"` passes.
-3. Update the patch and `library_digest` in pins.zig. Clone `lib` as library under the new digest only.
-4. Pin the archive as `blaze know library` says. After an edit in `library/`, the older compiler's full copy, regenerate its digest with the command there.
+1. Copy `patch` to `compiler/library.patch`, set `library_digest` in pins.zig, and clone `lib` as library under the new digest only.
+2. Set `library.sha256` there to what `zig build release -- sum FOLDER/library` prints.
+3. Run `zig build quick`. It refuses a patch whose digest is not its own, as after a merge in which both sides changed it: git keeps one side's DIGEST. Rebuild the patch then.

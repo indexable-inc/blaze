@@ -2,12 +2,14 @@
 status: record
 summary: "Proving 8,700 lines of C took about twenty person-years, and the bug fixes then stopped."
 date: 2026-12-23
+---
+<!--
 url: https://cacm.acm.org/research/sel4-formal-verification-of-an-operating-system-kernel/
 author: Gerwin Klein and others
 year: 2010
 principles: [6, 7]
 stance: partly
----
+-->
 # seL4: Formal Verification of an Operating-System Kernel
 
 The team proved that a small kernel does exactly what its specification says. The proof is 200,000

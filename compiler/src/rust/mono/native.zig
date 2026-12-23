@@ -19,7 +19,7 @@ pub fn build(a: A, io: std.Io, home: ?[]const u8, target: executable.Target, inp
     var arena = std.heap.ArenaAllocator.init(a);
     defer arena.deinit();
     const scratch = arena.allocator();
-    const module = try prepare(scratch, a, input);
+    const module = try optimized(scratch, a, input, options.goal);
     const cpu = target.features();
     var cache: ?saved.Store = if (home) |dir| try .open(scratch, io, dir, options, target, cpu, &module) else null;
     const store = if (cache) |*s| s else null;
@@ -151,4 +151,96 @@ test "rust.mono native files reject damage and other targets and keep only the e
         _ = try compile(a, t.io, home, target, &m, &hits);
         try t.expectEqual(0, hits);
     }
+}
+pub const Goal = saved.Goal;
+// The ordinary view borrows unchanged SSA columns. Whole-function passes and
+// inlining can rewrite any column, including callees referenced by later calls.
+fn optimized(a: A, temp: A, input: *const ssa.Module, goal: Goal) !ssa.Module {
+    var view = switch (goal) {
+        .build => return prepare(a, temp, input),
+        .speed => try prepare(a, temp, input),
+        // Substituting tiny marked leaves often removes a whole call sequence.
+        .size => try inlineSingle(a, input),
+    };
+    const clone = @import("../../ir/verify_packet.zig").cloneFunction;
+    for (view.functions.items) |*f| f.* = try clone(a, f);
+    if (goal == .speed) {
+        _ = try @import("../../ir/opt/driver.zig").optimizeModule(a, &view);
+        return view;
+    }
+    var arena = std.heap.ArenaAllocator.init(temp);
+    defer arena.deinit();
+    for (view.functions.items) |*f| {
+        if (f.insts.len < 5) continue;
+        defer _ = arena.reset(.retain_capacity);
+        const scratch = arena.allocator();
+        const cfg = @import("../../ir/opt/cfg.zig");
+        const pass = @import("../../ir/opt/pass.zig").optimizePass;
+        _ = try pass(.release, a, f, scratch, null, false);
+        const changed = try cfg.simplifyCfgWithScratch(a, f, scratch);
+        if (f.blocks.items.len > 1) try cfg.joinAdjacent(a, f);
+        if (changed) _ = try pass(.dev, a, f, scratch, null, false);
+    }
+    return view;
+}
+test "rust.mono optimization goals keep the stored program intact" {
+    const t = std.testing;
+    var storage = std.heap.ArenaAllocator.init(t.allocator);
+    defer storage.deinit();
+    const a = storage.allocator();
+    var m: ssa.Module = .{};
+    var leaf = try ssa.SsaBuilder.init(a, "scale", &.{.u64}, .u64);
+    defer leaf.deinit();
+    leaf.switchToBlock(try leaf.createBlock());
+    const six = try leaf.add(try leaf.constU64(2), try leaf.constU64(4));
+    try leaf.ret(try leaf.mul(try leaf.param(0), six));
+    const id = try m.addFunction(a, try leaf.finish());
+    var caller = try ssa.SsaBuilder.init(a, "caller", &.{}, .u64);
+    defer caller.deinit();
+    caller.switchToBlock(try caller.createBlock());
+    try caller.ret(try caller.call(id, .u64, &.{try caller.constU64(7)}));
+    _ = try m.addFunction(a, try caller.finish());
+
+    for ([_]Goal{ .speed, .size, .build }) |goal| {
+        const view = try optimized(a, t.allocator, &m, goal);
+        try @import("../../ir/opt/validate.zig").validateModule(a, &view);
+        const funcs = view.functions.items;
+        const ret = funcs[1].terminator(0).lhs;
+        if (goal == .speed) {
+            try t.expectEqual(ssa.Op.const_u64, funcs[1].insts.items(.op)[ret]);
+            try t.expectEqual(42, funcs[1].constValueAt(ret));
+        } else {
+            try t.expectEqual(ssa.Op.call, funcs[1].insts.items(.op)[ret]);
+            try t.expectEqual(goal == .size, funcs[0].insts.len < m.functions.items[0].insts.len);
+        }
+        try t.expect(std.mem.findScalar(ssa.Op, m.functions.items[0].insts.items(.op), .add) != null);
+        try t.expect(std.mem.findScalar(ssa.Op, m.functions.items[1].insts.items(.op), .call) != null);
+    }
+
+    m.functions.items[0].attrs.inlining = .hint;
+    const small = try optimized(a, t.allocator, &m, .size);
+    try @import("../../ir/opt/validate.zig").validateModule(a, &small);
+    const folded = small.functions.items[1];
+    const result = folded.terminator(0).lhs;
+    try t.expectEqual(ssa.Op.const_u64, folded.insts.items(.op)[result]);
+    try t.expectEqual(42, folded.constValueAt(result));
+}
+
+test "rust.mono speed runs the module pipeline on ordinary native functions" {
+    const t = std.testing;
+    var storage = std.heap.ArenaAllocator.init(t.allocator);
+    defer storage.deinit();
+    const a = storage.allocator();
+    var m: ssa.Module = .{};
+    var b = try ssa.SsaBuilder.init(a, "groups", &.{.u64}, .u64);
+    defer b.deinit();
+    b.switchToBlock(try b.createBlock());
+    try b.ret(try b.udiv(try b.param(0), try b.constU64(7)));
+    _ = try m.addFunction(a, try b.finish());
+    const fast = try optimized(a, t.allocator, &m, .speed);
+    try @import("../../ir/opt/validate.zig").validateModule(a, &fast);
+    const ops = fast.functions.items[0].insts.items(.op);
+    try t.expect(std.mem.findScalar(ssa.Op, ops, .udiv) == null);
+    try t.expect(std.mem.findScalar(ssa.Op, ops, .umulh) != null);
+    try t.expect(std.mem.findScalar(ssa.Op, m.functions.items[0].insts.items(.op), .udiv) != null);
 }

@@ -230,11 +230,8 @@ extra evidence and never replaces the simulation test. What must never be wrong 
 format's round trip) is also proved. When two levels disagree, one of them has a bug, and that is a finding.
 
 In the code, a statement is a doc comment opening `/// The invariant:`, `/// The refinement:` or
-`/// The reference model:`. `scripts/src/bin/invariants.rs` collects them, with the level each
-has reached, into [invariants.md](plan/invariants.md), and fails the gate when one has no
-planted-bug control beside it or names a proof that is not there. So what blaze guarantees, and how strongly,
-is read in one place; dropping or weakening a guarantee is a visible line in a pull request; and
-generated code is judged against that list, not against itself.
+`/// The reference model:`. [Invariants](plan/invariants.md) records a snapshot of these
+claims and their evidence. Check the source for the current control or proof.
 
 How each harness is run is in [harness.md](harness.md).
 
@@ -318,7 +315,8 @@ Decided; object with evidence, don't work around.
 - No daemon: a command answers and exits; every checkout on the machine shares its records. An
   optional helper (the file-event journal, with an expiry) may live between commands; nothing
   depends on it for correctness.
-- No IDE and no MCP. The agent API is the interface.
+- No IDE. The agent API is the interface. `blaze mcp` is one more door to [the same REPL](repl.md), started and ended
+  by its client, and there is still no daemon.
 - No GPU in the compiler; SIMD and huge pages are chosen at run time and every path is
   bit-identical.
 - No kernel floor: each operation uses the best interface the running kernel has, chosen once at

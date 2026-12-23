@@ -347,7 +347,7 @@ impl fmt::Display for UnitsError<'_> {
             }
             UnitsError::NoMacroToolchain { krate, target } => write!(
                 f,
-                "the proc macro `{krate}` is built for `{target}` (rule 10) and the toolchain shelf has no {target} side (its `core`, `alloc`, `std` and `proc_macro`): its names are not resolved without them, and the host's crates are not taken instead; cut the shelf with its macro side (scripts/src/bin/toolchain_cut.rs with `\"macro_side\": true`, D89 (a))"
+                "the proc macro `{krate}` is built for `{target}` (rule 10) and the toolchain shelf has no {target} side (its `core`, `alloc`, `std` and `proc_macro`): its names are not resolved without them, and the host's crates are not taken instead; cut the shelf with its macro side (D89 (a))"
             ),
         }
     }

@@ -2,12 +2,14 @@
 status: record
 summary: "Pass IO in as a value, and separate \"may run in any order\" from \"must run at once\"."
 date: 2026-12-23
+---
+<!--
 url: https://kristoff.it/blog/zig-new-async-io/
 author: Loris Cro
 year: 2025
 principles: [4, 8]
 stance: partly
----
+-->
 # Zig's New Async I/O
 
 A Zig function that does IO will receive an `Io` value, as it already receives an allocator. The

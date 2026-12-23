@@ -2,12 +2,14 @@
 status: record
 summary: "Without lifetimes you gain a trivial checker and lose iterators, views and safe links."
 date: 2026-12-23
+---
+<!--
 url: https://borretti.me/article/second-class-references
 author: Fernando Borretti
 year: 2023
 principles: [2]
 stance: partly
----
+-->
 # Second-Class References
 
 If references exist only as arguments, a checker needs no lifetimes and little code. Most references

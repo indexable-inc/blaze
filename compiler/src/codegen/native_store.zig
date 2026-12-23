@@ -14,7 +14,10 @@ const A = std.mem.Allocator;
 const S = []const u8;
 const Io = std.Io;
 
+pub const Goal = enum { build, speed, size };
+
 pub const Options = struct {
+    goal: Goal = .build,
     name: S,
     omit_instructions: if (builtin.is_test) bool else void = if (builtin.is_test) false else {},
 };

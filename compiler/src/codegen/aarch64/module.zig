@@ -463,7 +463,7 @@ test "rust.mono native callers survive a changed constant but not a changed CPU"
     defer arena.deinit();
     const a = arena.allocator();
     const other: types.CpuFeatures = .{ .cssc = true };
-    for ([_]u64{ 42, 42, 43, 42, 42, 42 }, [_]types.CpuFeatures{ .{}, .{}, .{}, .{}, other, other }, [_]usize{ 0, 2, 1, 1, 0, 2 }) |value, cpu, hits| {
+    for ([_]u64{ 42, 42, 0x1122334455667788, 42, 42, 42 }, [_]types.CpuFeatures{ .{}, .{}, .{}, .{}, other, other }, [_]usize{ 0, 2, 1, 1, 0, 2 }) |value, cpu, hits| {
         var m: Module = .{};
         var leaf = try ssa.SsaBuilder.init(a, "dep", &.{}, .u64);
         defer leaf.deinit();
@@ -482,5 +482,50 @@ test "rust.mono native callers survive a changed constant but not a changed CPU"
         try t.expectEqual(hits, cache.hits);
         try t.expectEqualSlices(u32, expected.words.items, actual.words.items);
         try t.expectEqualSlices(u32, expected.fn_frame_sizes.items, actual.fn_frame_sizes.items);
+    }
+}
+test "rust.mono native parallel callers track register kills, tier and unwind frames" {
+    const t = std.testing;
+    var dir = t.tmpDir(.{});
+    defer dir.cleanup();
+    const Case = struct { sum: bool = false, tier: saved.Goal = .build, hits: usize };
+    for ([_]Case{
+        .{ .hits = 0 },
+        .{ .hits = 17 },
+        .{ .sum = true, .hits = 0 },
+        .{ .sum = true, .hits = 17 },
+        .{ .tier = .speed, .hits = 0 },
+        .{ .tier = .speed, .hits = 17 },
+        .{ .hits = 0 },
+    }) |case| {
+        var arena = std.heap.ArenaAllocator.init(t.allocator);
+        defer arena.deinit();
+        const a = arena.allocator();
+        var m: Module = .{ .personality = 16 };
+        for (0..16) |i| {
+            var b = try ssa.SsaBuilder.init(a, "client", &.{.u64}, .u64);
+            defer b.deinit();
+            b.switchToBlock(try b.createBlock());
+            const live = try b.param(0);
+            const args = [_]ssa.ValueId{ live, try b.constU64(i) };
+            const first = try b.call(16, .u64, &args);
+            const second = try b.call(16, .u64, &.{ first, live });
+            try b.ret(try b.add(second, live));
+            _ = try m.addFunction(a, try b.finish());
+        }
+        var leaf = try ssa.SsaBuilder.init(a, "dep", &.{ .u64, .u64 }, .u64);
+        defer leaf.deinit();
+        leaf.switchToBlock(try leaf.createBlock());
+        try leaf.ret(if (case.sum) try leaf.add(try leaf.param(0), try leaf.param(1)) else try leaf.constU64(42));
+        _ = try m.addFunction(a, try leaf.finish());
+        var cache = try saved.Store.open(a, t.io, try dir.dir.realPathFileAlloc(t.io, ".", a), .{ .name = "parallel", .goal = case.tier }, .aarch64_macos, .{}, &m);
+        const expected = try compileModule(a, &m, .native, .{});
+        const actual = try compileStored(a, &m, .native, .{}, &cache);
+        try t.expectEqual(case.hits, cache.hits);
+        try t.expectEqualSlices(u32, expected.words.items, actual.words.items);
+        try t.expectEqualSlices(u32, expected.fn_frame_sizes.items, actual.fn_frame_sizes.items);
+        try t.expectEqualSlices(u32, expected.fn_byte_offsets.items, actual.fn_byte_offsets.items);
+        try t.expectEqualDeep(expected.unwind, actual.unwind);
+        for (actual.unwind.entries, 0..) |entry, i| try t.expectEqual(i != 16, entry.at != null);
     }
 }

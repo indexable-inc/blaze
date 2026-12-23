@@ -16,6 +16,7 @@ const pattern = @import("pattern.zig").pattern;
 const scrutinee = @import("pattern.zig").scrutinee;
 const scope = @import("scope.zig");
 const comptime_check = @import("comptime.zig");
+const Leaving = @import("leaving.zig").Leaving;
 const A = std.mem.Allocator;
 const T = ty.Term;
 const E = h.Expr;
@@ -40,6 +41,22 @@ pub fn checkCached(a: A, ts: ty.Types, q: anytype, b: *const h.Body, cache: *typ
     return columns(&c);
 }
 
+pub const Left = union(enum) { errors: []const T, faults: []const t.Fault };
+/// The errors that leave the body of a function, or what is wrong with it.
+pub fn leaving(a: A, ts: ty.Types, q: anytype, b: *const h.Body, cache: *types.solve.Cache) !Left {
+    var c = try initContext(a, ts, q, b, cache);
+    var found: Leaving = .{};
+    c.leaving = &found;
+    const errors: []const T = if (c.run()) |_| found.types(&c) catch |err| blk: {
+        if (!c.tolerates(err)) return err;
+        break :blk &.{};
+    } else |err| blk: {
+        if (!c.tolerates(err)) return err;
+        break :blk &.{};
+    };
+    return if (c.failures.items.len != 0) .{ .faults = c.failures.items } else .{ .errors = errors };
+}
+
 fn initContext(a: A, ts: ty.Types, q: anytype, b: *const h.Body, cache: *types.solve.Cache) !Context(@TypeOf(q)) {
     const n = b.exprs.len;
     const m = b.pats.len;
@@ -61,6 +78,7 @@ fn initContext(a: A, ts: ty.Types, q: anytype, b: *const h.Body, cache: *types.s
         .ty_nodes = try fill(a, T, b.ty_nodes.len, .err),
         .resolution = try fill(a, t.Resolution, n, .builtin),
         .pat_resolution = try fill(a, t.Resolution, m, .builtin),
+        .label_indices = try fill(a, u32, b.field_inits.len + b.field_pats.len, std.math.maxInt(u32)),
         .pat_mode = try fill(a, t.BindingMode, m, .move),
         .pat_derefs = try fill(a, []const T, m, &.{}),
         .adjust_at = try fill(a, u32, n + 1, 0),
@@ -101,6 +119,7 @@ fn columns(c: anytype) anyerror!t.Typed {
         .resolution = c.resolution,
         .offsets = c.offsets.items,
         .pat_resolution = c.pat_resolution,
+        .label_indices = c.label_indices,
         .pat_mode = c.pat_mode,
         .pat_derefs = c.pat_derefs,
         .adjust_at = c.adjust_at,
@@ -146,6 +165,7 @@ pub fn Context(comptime Q: type) type {
         ty_nodes: []T,
         resolution: []t.Resolution,
         pat_resolution: []t.Resolution,
+        label_indices: []u32,
         pat_mode: []t.BindingMode,
         pat_derefs: [][]const T,
         adjust_at: []u32,
@@ -184,6 +204,8 @@ pub fn Context(comptime Q: type) type {
         scopes: scope.State = .{},
         given: std.ArrayList(t.Given) = .empty,
         depth: u32 = 0,
+        /// Set when only the errors that leave the body are asked for.
+        leaving: ?*Leaving = null,
         /// Some pattern met an error union, so a match has members to narrow.
         union_patterns: bool = false,
         /// The pattern being checked has a `ref mut` binding.
@@ -257,7 +279,7 @@ pub fn Context(comptime Q: type) type {
                 },
                 .global_asm => c.output = .never,
                 .fn_, .assoc_fn => {
-                    const s = try c.q.signature(c.b.owner);
+                    const s = try if (c.leaving != null) @import("../../types/query.zig").outline(c.q, c.b.owner) else c.q.signature(c.b.owner);
                     c.const_context = if (try @import("../../types/solve/builtin.zig").constBody(c.q, c.b.owner)) .maybe else .not;
                     const args = c.ts.items(c.ts.field(try types.fold.erase(c.ts, s.sig), .sig, .tys));
                     const variadic = c.ts.field(s.sig, .sig, .flags).variadic;
@@ -279,7 +301,8 @@ pub fn Context(comptime Q: type) type {
             }
             // A hint from a declared type has to show its parts.
             c.output = try calls.normalized(c, c.output);
-            for (c.b.contracts) |clause| {
+            if (c.leaving) |l| c.output = try l.open(c, c.output);
+            for (if (c.leaving == null) c.b.contracts else &.{}) |clause| {
                 const e = clause.condition;
                 if (!clause.ensures) {
                     _ = try c.expr(e, .bool);
@@ -310,6 +333,7 @@ pub fn Context(comptime Q: type) type {
             // What stays open may only be so because of what is wrong.
             if (c.failures.items.len != 0) return;
             try c.closeAll();
+            if (c.leaving != null) return calls.solve(c, false);
             for (c.b.contracts) |clause| if (clause.ensures) {
                 const e = clause.condition;
                 const def = c.b.exprs[@backingInt(e)].closure.def;
@@ -786,6 +810,7 @@ pub fn Context(comptime Q: type) type {
             return raw;
         }
         pub fn expr(c: *C, e: E, expected: ?T) anyerror!T {
+            if (c.leaving) |l| if (l.takes(c, e, expected)) return l.value(c, e);
             const value = try c.hinted(e, expected);
             const to = expected orelse return c.table.shallow(value);
             return ops.coerce(c, e, value, to) catch |err| if (c.tolerates(err)) .err else err;
@@ -1076,7 +1101,11 @@ fn record(c: anytype, e: E, x: @FieldType(h.Node, "struct_"), expected: ?T) anye
     const path = x.path;
     if (path.rest.len > 1 or path.args.len > 1) return error.RecordPath;
     const associated = @import("associated.zig");
-    var fixed: ?T = try associated.record(c, e, path);
+    var fixed: ?T = null;
+    if (try associated.record(c, e, path)) |found| {
+        try associated.given(c, e, found.raw);
+        fixed = found.ty;
+    }
     const rest: []const ids.Symbol = if (fixed == null) path.rest else &.{};
     const target = if (fixed) |v| c.ts.field(v, .adt, .def) else switch (path.base) {
         .res => |r| switch (r) {
@@ -1136,11 +1165,12 @@ fn record(c: anytype, e: E, x: @FieldType(h.Node, "struct_"), expected: ?T) anye
     if (adt.kind != .struct_ and x.base != .none) return error.NonStructUpdate;
     if (adt.kind == .union_ and x.fields.len != 1) return error.UnionFieldCount;
     const seen = try fill(c.a, bool, fs.len, false);
-    for (c.b.list(x.fields)) |f| {
+    for (c.b.list(x.fields), x.fields.start..) |f, label| {
         const index = try fieldIndex(c, variant.def, fs, f.name) orelse return c.fault(f.value, .not_a_struct_field, result, .err);
         if (seen[index]) return c.fault(f.value, .duplicate_field, result, .err);
         seen[index] = true;
         _ = try c.expr(f.value, try fieldType(c, fs[index], args));
+        c.label_indices[label] = index;
     }
     switch (x.base) {
         .none => if (adt.kind != .union_ and x.fields.len != fs.len) return c.fault(e, .missing_field, result, .err),

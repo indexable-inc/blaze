@@ -9,6 +9,13 @@ const lang =
     \\ impl<T> [T] { #[lang="slice_len_fn"] fn len(&self) -> usize { 0 } }
 ;
 
+/// The same with the receivers and parameters that `blaze-2027` writes.
+const lang2027 =
+    \\ #[lang="sized"] trait Sized {} #[lang="copy"] trait Copy {} #[lang="drop"] trait Drop {} #[lang="drop_glue"] fn drop_glue<T>(mut _x: T) {}
+    \\ impl Copy for i32 {} impl Copy for u8 {} impl Copy for u32 {} impl Copy for usize {} impl Copy for bool {}
+    \\ impl<T> [T] { #[lang="slice_len_fn"] fn len(self) -> usize { 0 } }
+;
+
 const Input = struct {
     threadlocal var source: []const u8 = "";
     fn read(_: std.mem.Allocator, _: []const u8) anyerror![]const u8 {
@@ -18,7 +25,14 @@ const Input = struct {
 
 /// The first fault of any function body, or null when all are accepted.
 fn judge(a: std.mem.Allocator, src: []const u8, edition: Edition) !?[]const u8 {
-    Input.source = try std.mem.concat(a, u8, &.{ src, lang });
+    var kept: Kept = .{};
+    return counted(a, src, edition, &kept);
+}
+
+/// What is left in the function bodies: the checks, and the operations that also compute whether they overflow.
+const Kept = struct { checks: usize = 0, flags: usize = 0 };
+fn counted(a: std.mem.Allocator, src: []const u8, edition: Edition, kept: *Kept) !?[]const u8 {
+    Input.source = try std.mem.concat(a, u8, &.{ src, if (edition == .blaze2027) lang2027 else lang });
     const symbols = try a.create(rust.names.Symbols);
     try symbols.init(a);
     const global = try a.create(rust.ty.Global);
@@ -50,6 +64,12 @@ fn judge(a: std.mem.Allocator, src: []const u8, edition: Edition) !?[]const u8 {
         const terms = ts.items(ts.get(sig.sig).sig.tys);
         const out = try rust.flow.runWithItems(a, ts, &q, &cache, &h, &typed, try rust.types.fold.erase(ts, terms[terms.len - 1].term()), edition, false);
         if (out == .fault) return @tagName(out.fault.code);
+        for (out.body.blocks) |block| {
+            kept.checks += @intFromBool(block.terminator == .assert);
+            for (out.body.statements[block.statements.start..][0..block.statements.len]) |s| {
+                kept.flags += @intFromBool(s == .assign and s.assign.value == .checked);
+            }
+        }
     }
     return null;
 }
@@ -164,12 +184,70 @@ test "rust.ext_safe arithmetic and indexing are proved or refused" {
         try each(.blaze, &.{.{ case[0], case[1] }});
         try each(.rust2024, &.{.{ case[0], null }});
     }
-    // A function that says it may panic keeps the check, except for overflow.
+    // A function that says it may panic keeps the check.
     try each(.blaze, &.{
         .{ "fn f(s: &[u8], i: usize) -> u8 / {panic} { s[i] }", null },
         .{ "fn f(a: u32, b: u32) -> u32 / {panic} { a / b }", null },
-        .{ "fn f(a: u32, b: u32) -> u32 / {panic} { a + b }", "arithmetic_may_overflow" },
+        .{ "fn f(a: u32, b: u32) -> u32 / {panic} { a + b }", null },
+        .{ "fn f(a: i32, b: i32) -> i32 / {panic} { a / b }", null },
     });
+}
+
+test "rust.ext_safe arithmetic that may overflow keeps its check unless the function promised not to panic" {
+    const always = "arithmetic_always_overflows";
+    const may = "arithmetic_may_overflow";
+    // In `blaze-2027` a function without a row promises nothing.
+    try each(.blaze2027, &.{
+        .{ "fn f(a: i32) -> i32 { a + a }", null },
+        .{ "fn f(n: u32) -> u8 { let mut i = 0; let mut k: u8 = 0; while i < n { k += 1; i += 1; } k }", null },
+        .{ "fn f(a: i32, b: u32) -> i32 { ((-a * 3 - 1) << b) >> b }", null },
+        .{ "fn f(a: i32) -> i32 / {} { a + a }", may },
+        .{ "fn f(a: i32) -> i32 / {alloc} { let mut n = a; n -= 1; n }", may },
+        .{ "#[blaze::nopanic] fn f(a: i32) -> i32 { -a }", may },
+        .{ "fn f(a: u32, b: u32) -> u32 / {} { a << b }", may },
+        .{ "fn f(a: u8, b: u8) -> u8 / {} { if a < 100 && b < 100 { a + b } else { 0 } }", null },
+        .{ "fn f(n: usize) / {} { let mut i = 0; while i < n { i += 1; } }", null },
+    });
+    // No value fits, so a row makes no difference.
+    const never = [_][]const u8{
+        "fn f() -> u8 { 255 + 1 }",
+        "fn f() -> i32 { let mut n = 2147483647; n += 1; n }",
+        "fn f(a: usize, b: usize) -> usize { if a < b { a - b } else { 0 } }",
+        "fn f(a: u8) -> u8 { if a > 200 { a * 2 } else { a } }",
+        "fn f(a: i32) -> i32 { a << 32 }",
+        "fn f(a: i32) -> i32 { if a == -2147483648 { -a } else { a } }",
+    };
+    for (never) |src| {
+        for ([_]Edition{ .blaze, .blaze2027 }) |edition| try each(edition, &.{.{ src, always }});
+        for ([_]Edition{ .rust2021, .rust2024 }) |edition| try each(edition, &.{.{ src, null }});
+    }
+    // A comparison that constants decide leaves code that never runs.
+    try each(.blaze2027, &.{
+        .{ "const N: usize = 0; fn f() -> usize { if N > 0 { N - 1 } else { 0 } }", null },
+        .{ "const N: usize = 0; fn f() -> usize { if N == 0 { 0 } else { N - 1 } }", null },
+    });
+}
+
+test "rust.ext_safe only what is not proved keeps a check" {
+    const body = " { let mut sum = 0; for i in 0..a.len() { sum += a[i]; } sum }";
+    const counts = [_]struct { []const u8, Edition, Kept }{
+        // The sum has one; the counter and the index have none.
+        .{ next2027 ++ "fn f(a: [u32]) -> u32" ++ body, .blaze2027, .{ .checks = 1, .flags = 1 } },
+        .{ "fn f(a: [u32]) -> u32 { let mut sum = 0; let mut i = 0; while i < a.len() { sum += a[i]; i += 1; } sum }", .blaze2027, .{ .checks = 1, .flags = 1 } },
+        .{ "fn f(n: usize) { let mut i = 0; while i < n { i += 1; } }", .blaze2027, .{} },
+        .{ "fn f(a: u32, b: u32) -> u32 { a + b }", .blaze2027, .{ .checks = 1, .flags = 1 } },
+        // Overflow checks are off in this build, which only Rust's editions follow.
+        .{ next ++ "fn f(a: &[u32]) -> u32" ++ body, .rust2021, .{ .checks = 1 } },
+        .{ "fn f(a: u32, b: u32) -> u32 { a + b }", .rust2021, .{} },
+    };
+    for (counts) |case| {
+        var arena = std.heap.ArenaAllocator.init(t.allocator);
+        defer arena.deinit();
+        errdefer std.debug.print("{s}\n", .{case[0]});
+        var kept: Kept = .{};
+        try t.expectEqual(null, try counted(arena.allocator(), case[0], case[1], &kept));
+        try t.expectEqual(case[2], kept);
+    }
 }
 
 test "rust.ext_safe short circuit guards constrain the values actually read" {
@@ -186,7 +264,7 @@ test "rust.ext_safe short circuit guards constrain the values actually read" {
         .{ "fn f(s: &[u8], i: usize, b: bool) -> usize { if b || i > s.len() { return 0; } i + 1 }", overflow },
         .{ "fn f(mut n: usize) { while n != 0 { n -= 1; } }", null },
         .{ "fn f(mut n: usize) { while n != 0 { n -= 2; } }", overflow },
-        .{ "fn f(mut n: u8) -> u8 { if n == 0 || { n = 0; false } { return 0; } n - 1 }", overflow },
+        .{ "fn f(mut n: u8) -> u8 { if n == 0 || { n = 0; false } { return 0; } n - 1 }", "arithmetic_always_overflows" },
         .{ "fn f(mut n: u8) -> u8 { if n == 0 || n > 9 { return 0; } let p = &mut n; *p = 0; n - 1 }", overflow },
         .{ "fn clear(p: &mut u8) { *p = 0; } fn f(mut n: u8) -> u8 { if n == 0 || n > 9 { return 0; } clear(&mut n); n - 1 }", overflow },
     });
@@ -217,6 +295,16 @@ test "rust.ext_safe primitive conversions preserve bounds, unrelated calls do no
         .{ "fn make(_: u16) -> u64 { 18446744073709551615 } fn f(x: u16) -> u64 { make(x) + 256 }", "arithmetic_may_overflow" },
     });
 }
+
+/// `next` as `blaze-2027` writes it.
+const next2027 =
+    \\#[lang="Option"] enum Option<T> { #[lang="None"] None, #[lang="Some"] Some(T) } use Option::*;
+    \\#[lang="iterator"] trait Iterator { type Item; #[lang="next"] fn next(mut self) -> Option<Self::Item>; }
+    \\trait IntoIterator { type I: Iterator; #[lang="into_iter"] fn into_iter(move self) -> Self::I; }
+    \\impl<I: Iterator> IntoIterator for I { type I = I; fn into_iter(move self) -> I { self } }
+    \\#[lang="Range"] struct Range<T> { start: T, end: T }
+    \\impl Iterator for Range<usize> { type Item = usize; fn next(mut self) -> Option<usize> { None } }
+;
 
 const next =
     \\#[lang="Option"] enum Option<T> { #[lang="None"] None, #[lang="Some"] Some(T) } use Option::*;
@@ -256,6 +344,55 @@ test "rust.ext_safe a function does not panic unasked" {
             try t.expectError(error.EffectViolation, result);
             try t.expect(std.mem.indexOf(u8, out.fault.?, "panic") != null);
         }
+    }
+}
+
+const stopping = @import("programs.zig").items ++
+    \\#[lang="copy"] trait Copy {} #[lang="drop"] trait Drop {} impl Copy for i32 {} impl Copy for u8 {} impl Copy for u32 {} impl Copy for usize {}
+    \\unsafe extern "C" { fn _exit(code: i32) -> !; }
+    \\fn stop() -> ! { unsafe(ffi) { _exit(101) } }
+    \\#[lang="panic_const_add_overflow"] fn add() -> ! { stop() } #[lang="panic_const_sub_overflow"] fn sub() -> ! { stop() }
+    \\#[lang="panic_const_mul_overflow"] fn mul() -> ! { stop() } #[lang="panic_const_neg_overflow"] fn neg() -> ! { stop() }
+    \\#[lang="panic_const_shl_overflow"] fn shl() -> ! { stop() } #[lang="panic_const_shr_overflow"] fn shr() -> ! { stop() }
+    \\
+;
+
+/// What a program ends with after the release passes, in a process of its own. A check that failed ends it with 101.
+fn ends(a: std.mem.Allocator, source: []const u8) !u8 {
+    const fork = @import("../../codegen/executable_memory.zig").fork;
+    var out: rust.mono.Product = .{};
+    errdefer std.debug.print("{s}\n{s}\n", .{ source, out.fault orelse "" });
+    const main = "#[unsafe(no_mangle)] pub extern \"C\" fn main() -> i32 { run() }";
+    try rust.compile.singleEdition(a, try std.mem.concat(a, u8, &.{ stopping, source, main }), null, &out, .blaze2027);
+    for (out.module.functions.items) |*f| _ = try @import("../../ir/opt/driver.zig").optimizeFunc(a, f);
+    var code = try @import("../code/native_test.zig").publish(a, &out.module);
+    defer code.deinit();
+    const run = try code.getFn(*const fn () callconv(.c) i32, out.entry);
+    const pid = fork();
+    if (pid < 0) return error.ForkFailed;
+    if (pid == 0) std.c._exit(run());
+    var status: c_int = 0;
+    if (std.c.waitpid(pid, &status, 0) != pid or status & 0x7f != 0) return error.ProgramFailed;
+    return @intCast(status >> 8 & 0xff);
+}
+
+test "rust.ext_safe an optimized program counts, and stops where a result does not fit" {
+    if (@import("builtin").os.tag == .windows) return error.SkipZigTest;
+    const cases = [_]struct { []const u8, u8 }{
+        .{ "fn count(n: u32) -> i32 { let mut k = 0; let mut i = 0; while i < n { k += 3; i += 1; } k } fn run() -> i32 { count(12) + 1 }", 37 },
+        .{ "fn count(n: u32) -> u8 { let mut k: u8 = 250; let mut i = 0; while i < n { k += 1; i += 1; } k } fn run() -> i32 { count(6) as i32 }", 101 },
+        .{ "fn count(n: u32) -> u8 { let mut k: u8 = 250; let mut i = 0; while i < n { k += 1; i += 1; } k } fn run() -> i32 { count(5) as i32 }", 255 },
+        .{ "fn g(a: usize, b: usize) -> usize { a - b } fn run() -> i32 { g(3, 4); 0 }", 101 },
+        .{ "fn g(a: i32) -> i32 { a * a } fn run() -> i32 { g(65536); 0 }", 101 },
+        .{ "fn g(a: i32) -> i32 { -a } fn run() -> i32 { g(-2147483648); 0 }", 101 },
+        .{ "fn g(a: i32, b: u32) -> i32 { a << b } fn run() -> i32 { g(1, 32); 0 }", 101 },
+        .{ "fn g(a: i32, b: u32) -> i32 { a >> b } fn run() -> i32 { g(1, 32); 0 }", 101 },
+    };
+    for (cases) |case| {
+        var arena = std.heap.ArenaAllocator.init(t.allocator);
+        defer arena.deinit();
+        errdefer std.debug.print("{s}\n", .{case[0]});
+        try t.expectEqual(case[1], try ends(arena.allocator(), case[0]));
     }
 }
 

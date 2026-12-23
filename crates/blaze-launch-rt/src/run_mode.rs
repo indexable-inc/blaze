@@ -101,7 +101,7 @@ use crate::guarded::{Covariant, Guarded, guard};
 use crate::native_lib::{NativeError, PATH_MOST, RecordFiles};
 
 /// Minimum stack headroom (32 MiB) guaranteed for JIT guest execution so large fast-tier JIT
-/// frames or deep recursive passes (such as `blaze-scripts ratchets`, AST/MIR walkers) do not
+/// frames or deep recursive passes (such as AST/MIR walkers) do not
 /// hit macOS's tiny 8 MiB default main-thread stack guard (`si_addr == sp`).
 pub const JIT_MIN_STACK_BYTES: usize = 32 << 20;
 /// Dedicated stack size (64 MiB) requested via `RLIMIT_STACK` on Linux or a scoped entry thread
@@ -5077,7 +5077,7 @@ pub fn run<S: RecordSource + RecordFiles + Sync, B: Bind + Send>(
         let entry_args = SendEntry { handed, argv };
         let outcome = if use_large_entry_thread {
             // macOS defaults the OS main thread to 8 MiB (non-growable post-exec), which large
-            // lazy-JIT frames or deep recursive passes (`blaze-scripts ratchets`) can overflow
+            // lazy-JIT frames or deep recursive passes can overflow
             // with `si_addr == sp`. Execute guest `main()` on a dedicated 64 MiB stack thread.
             thread::scope(|entry_scope| {
                 let entry_thread = thread::Builder::new()
