@@ -71,7 +71,7 @@ mod verify;
 
 const SCRIPT: &str = "superopt";
 const DEFAULT_RULES_PATH: &str = "crates/blaze-lir/src/simplify/rules/rules.blzrules";
-const DEFAULT_LEAN_PATH: &str = "lean/BlazeLir/BlazeAirRules.lean";
+const DEFAULT_LEAN_PATH: &str = "tools/lean/BlazeLir/BlazeAirRules.lean";
 const DEFAULT_FUEL: u32 = 2_000;
 const DEFAULT_SEED: u64 = 0xB1A2_E000_0000_0042;
 const DEFAULT_SAT_CONFLICTS: u32 = 4_096;

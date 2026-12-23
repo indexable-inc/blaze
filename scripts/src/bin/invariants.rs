@@ -60,10 +60,10 @@ The claims (docs/plan/design/claims.md): every promise of a doc comment and how 
                                                   `Unverified: why`; none: neither
     `#[blaze::nopanic]` (`noalloc`, `nonblocking`, `pure`)   checked; `trusted = "why"`: unverified
     a `# Safety` section                          obligation (the caller's)
-    a `.spec.proof` theorem of lean/theorems.json  a contract, proved
+    a `.spec.proof` theorem of tools/lean/theorems.json  a contract, proved
 
 A claim's id is `<crate>::<item>#<n>`. Its level: an evidence pointer to a Lean theorem that
-lean/theorems.json names is proved; one to a test takes the test's file's level, as a statement
+tools/lean/theorems.json names is proved; one to a test takes the test's file's level, as a statement
 does. invariants.md lists every claim but a checked attribute and an obligation, which its totals
 by crate count; `claims` prints all of them as JSON.
 
@@ -71,7 +71,7 @@ by crate count; `claims` prints all of them as JSON.
     base      the commit whose invariants.md `check` holds the claims to ("HEAD"): no crate's
               count of unverified and unheld claims grows, and no claim's level goes down;
               every evidence pointer names a test of its crate (by its last segment) or a
-              theorem of lean/theorems.json
+              theorem of tools/lean/theorems.json
 "#;
 
 #[path = "thirdparty/atomic.rs"]
@@ -502,10 +502,10 @@ fn scan_claims(p: &Patterns, path: &str, text: &str) -> (Vec<Claim>, Vec<String>
     (claims, tests)
 }
 
-/// The theorems of lean/theorems.json by name, and each contract proof (`<path>.spec.proof`) as
+/// The theorems of tools/lean/theorems.json by name, and each contract proof (`<path>.spec.proof`) as
 /// a claim, proved.
 fn theorems(root: &Path) -> (BTreeSet<String>, Vec<Claim>) {
-    const FILE: &str = "lean/theorems.json";
+    const FILE: &str = "tools/lean/theorems.json";
     let Some(text) = read_text(&root.join(FILE)) else { fail(SCRIPT, &format!("{FILE} is not readable")) };
     // Strict: a key given twice in the file is refused.
     let value = json::parse(&text).unwrap_or_else(|e| fail(SCRIPT, &format!("{FILE} is not JSON: {e}")));
@@ -661,7 +661,7 @@ fn claim_problems(found: &Found, theorems: &BTreeSet<String>, base: Option<(BTre
         for pointer in &c.evidence {
             if pointed(found, theorems, &c.krate, pointer).is_none() {
                 out.push(format!(
-                    "{}:{}: {}'s evidence {pointer} names no test of {} and no theorem of lean/theorems.json",
+                    "{}:{}: {}'s evidence {pointer} names no test of {} and no theorem of tools/lean/theorems.json",
                     c.path,
                     c.line,
                     c.id(),

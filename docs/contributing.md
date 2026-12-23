@@ -27,8 +27,8 @@ one level down:
     crates/                   blaze's crates, and the front end's (below)
     library/                  the standard library blaze builds, upstream's sources with blaze's changes
     tools/                    what builds, releases and measures blaze: ratchets/, astlog/, pins/ (the
-                              pinned toolchain), harness/ (the test harnesses and their fixtures) and pgo/
-                              (the pinned PGO profiles)
+                              pinned toolchain), lean/ (the proofs), harness/ (the test harnesses and
+                              their fixtures) and pgo/ (the pinned PGO profiles)
     docs/                     these documents; docs/plan.md and docs/plan/ the plan, bounds, decisions
                               and design specs; docs/future/ plans not started; fed1eb428d:docs/reports/
                               historical working reports; docs/licenses/ NOTICE and the license texts of

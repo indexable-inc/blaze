@@ -25,7 +25,7 @@
 //! 5. **Type mismatches & tampered certificates** ([`CertViolation::TypeMismatch`],
 //!    [`CertViolation::DigestMismatch`]).
 //!
-//! Machine-checked invariants mirror `lean/BlazeLir/TypeBorrowCert.lean` (zero external deps).
+//! Machine-checked invariants mirror `tools/lean/BlazeLir/TypeBorrowCert.lean` (zero external deps).
 //! Pure `#![no_std]`, `#![forbid(unsafe_code)]`, sans-IO.
 
 use core::fmt;

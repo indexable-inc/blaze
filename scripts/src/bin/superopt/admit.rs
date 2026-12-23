@@ -619,7 +619,7 @@ fn render_lean_obligations_module(
     out.push_str("import BlazeLir.Semantics\n\n");
     out.push_str("/-!\n");
     out.push_str("# Auto-Generated Zero-TCB Lean 4 Proof Obligations (`superopt`)\n\n");
-    out.push_str("Isolated bitvector proof leaf aligned with `lean/BlazeLir/BlazeAirRules.lean`.\n");
+    out.push_str("Isolated bitvector proof leaf aligned with `tools/lean/BlazeLir/BlazeAirRules.lean`.\n");
     out.push_str("Once `lake build` verifies each `bv_decide` (or LLM-proved `∀ w, BitVec w`) theorem,\n");
     out.push_str("promote the rule's proof tag to `proof=lean:BlazeLir.BlazeAirRules.<name>` in\n");
     out.push_str("`crates/blaze-lir/src/simplify/rules/rules.blzrules` (zero SMT TCB).\n");
@@ -775,7 +775,7 @@ pub(crate) fn render_markdown_report(
     md
 }
 
-/// Helper to check whether a theorem name exists in `lean/BlazeLir/BlazeAirRules.lean`.
+/// Helper to check whether a theorem name exists in `tools/lean/BlazeLir/BlazeAirRules.lean`.
 pub(crate) fn verify_lean_theorems_present(
     rules: &[RuleEntry],
     lean_source: &str,

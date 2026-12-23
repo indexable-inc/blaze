@@ -1,9 +1,9 @@
-// @generated table synchronized 1-to-1 with lean/BlazeSemantics/RewriteVerify.lean
+// @generated table synchronized 1-to-1 with tools/lean/BlazeSemantics/RewriteVerify.lean
 // (zero-TCB Lean 4 verified; master theorem: `BlazeSemantics.RewriteVerify.verifiedRules_all_sound`).
 //! Unified Lean-4-verified AIR/LIR rewrite table and zero-allocation rewrite driver.
 //!
 //! Single canonical home (Rule 30) for all 30 machine-checked rewrite rules in
-//! `lean/BlazeSemantics/RewriteVerify.lean` (`verifiedRules`):
+//! `tools/lean/BlazeSemantics/RewriteVerify.lean` (`verifiedRules`):
 //! - Master soundness theorem: [`MASTER_SOUNDNESS_THEOREM`]
 //! - Termination theorem: [`TERMINATION_THEOREM`]
 //! - Strong normalization theorem: [`STRONG_NORMALIZATION_THEOREM`]

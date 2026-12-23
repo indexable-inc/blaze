@@ -1,6 +1,6 @@
 ---
 status: plan
-summary: "The verifier: blaze translates its own borrow-checked MIR to Lean 4 and the pinned Lean checks proofs of specs written once in blaze's extensions. v0 (safe Rust by functional translation) is not built on the new layer: its goldens (lean/BlazeModel) and first proof are in the tree, its translator is not; built: the theorem gate (lean/theorems.json, lean_gate), the no_std Lean kernel checker in blaze-cert and #[blaze::theorem] proofs; lean/Blaze/Mir is the executable Lean semantics of MIR for a first subset that models, passes and the evaluator are held to, with its trusted base listed; the Verus tier was retired on 2026-11-10. Planned: v1 unsafe and interior mutability in an Iris-style logic, v2 atomics (SC, then RC11), v3 crashes on files and mmap (Perennial-style, sharing the DST's kernel model), v4 compiler correctness. A proof is extra evidence on top of the simulation test and never replaces it (rule 43; proofs-for-sans-io.md). A second package, lean/analysis, proves blaze-diff's derivative rules and fast_math rewrites over the reals with Mathlib, from the rule table the Rust differentiator runs (blaze-diff is not on main: commit d12e99d15a holds it)."
+summary: "The verifier: blaze translates its own borrow-checked MIR to Lean 4 and the pinned Lean checks proofs of specs written once in blaze's extensions. v0 (safe Rust by functional translation) is not built on the new layer: its goldens (tools/lean/BlazeModel) and first proof are in the tree, its translator is not; built: the theorem gate (tools/lean/theorems.json, lean_gate), the no_std Lean kernel checker in blaze-cert and #[blaze::theorem] proofs; tools/lean/Blaze/Mir is the executable Lean semantics of MIR for a first subset that models, passes and the evaluator are held to, with its trusted base listed; the Verus tier was retired on 2026-11-10. Planned: v1 unsafe and interior mutability in an Iris-style logic, v2 atomics (SC, then RC11), v3 crashes on files and mmap (Perennial-style, sharing the DST's kernel model), v4 compiler correctness. A proof is extra evidence on top of the simulation test and never replaces it (rule 43; proofs-for-sans-io.md). A second package, tools/lean/analysis, proves blaze-diff's derivative rules and fast_math rewrites over the reals with Mathlib, from the rule table the Rust differentiator runs (blaze-diff is not on main: commit d12e99d15a holds it)."
 date: 2026-11-10
 unbuilt: [crates/blaze-diff, crates/blaze-diff-mir]
 ---
@@ -8,7 +8,7 @@ unbuilt: [crates/blaze-diff, crates/blaze-diff-mir]
 
 This is the plan for proofs in blaze. blaze translates its own MIR to Lean 4, and a Lean
 program logic proves the specs. Built and in the tree: the Lean library and MIR semantics
-(`lean/Blaze`), the theorem gate (`lean/theorems.json`, `scripts/src/bin/lean_gate.rs`), a
+(`tools/lean/Blaze`), the theorem gate (`tools/lean/theorems.json`, `scripts/src/bin/lean_gate.rs`), a
 `no_std` Lean kernel checker (`crates/blaze-cert/src/lean_kernel.rs`) and `#[blaze::theorem]`
 proofs over sans-IO cores (proofs-for-sans-io.md). The translator from blaze's bodies to Lean is
 not built on the new layer ("v0 as built" below); the later phases are plan. Other docs own the
@@ -207,10 +207,10 @@ replays all proofs cold, LLBC oracle and corpus differential runs.
 
 ## v0 as built (2026-11-10)
 
-The translator is not built on the new layer: its crate went with the old front end, and nothing translates the new layer's bodies to Lean. What is in the tree: `lean/Blaze`
-(the library), the golden models in `lean/BlazeModel` (what the old translator emitted, byte for
-byte), the first proof in `lean/BlazeGraph/`, the pinned Lean in `lean/lean-toolchain`,
-and `lake build` in `lean/` checking all of it
+The translator is not built on the new layer: its crate went with the old front end, and nothing translates the new layer's bodies to Lean. What is in the tree: `tools/lean/Blaze`
+(the library), the golden models in `tools/lean/BlazeModel` (what the old translator emitted, byte for
+byte), the first proof in `tools/lean/BlazeGraph/`, the pinned Lean in `tools/lean/lean-toolchain`,
+and `lake build` in `tools/lean/` checking all of it
 without blaze in the loop. A rebuilt translator makes the choices below, which the goldens hold.
 
 **Structured MIR.**
@@ -275,21 +275,21 @@ all fuel) under the `requires`, the model does not fail and its result meets the
 out of fuel is allowed, so a function with a loop gets partial correctness.
 
 **Where things live.**
-- The library: `lean/Blaze` (`Result`, `Scalar`, `Slice`, `Std`), core Lean only, no Mathlib.
+- The library: `tools/lean/Blaze` (`Result`, `Scalar`, `Slice`, `Std`), core Lean only, no Mathlib.
   It is built into blaze, so a proof key covers its text. It is blaze's own, written for this translation, not a fork of Aeneas's library.
 - Generated modules: a directory blaze owns, never the source tree. The
-  copies under `lean/BlazeModel` are test expectations: the golden tests hold each to what
-  the translator emits, byte for byte, so `lake build` in `lean/` type-checks the
+  copies under `tools/lean/BlazeModel` are test expectations: the golden tests hold each to what
+  the translator emits, byte for byte, so `lake build` in `tools/lean/` type-checks the
   translator's output and the proofs over it without blaze in the loop.
-- Proofs: the repository’s `lean/` tree, one file per Rust module, each path segment in
-  upper camel case (`blaze_graph::ledger` is `lean/BlazeGraph/Ledger.lean`,
+- Proofs: the repository’s `tools/lean/` tree, one file per Rust module, each path segment in
+  upper camel case (`blaze_graph::ledger` is `tools/lean/BlazeGraph/Ledger.lean`,
   the crate's root `<Crate>/Lib.lean`). A proof file imports the model and gives
   `theorem <fn>.spec.proof : <fn>.spec.statement`. It never restates the statement, so there
   is nothing to re-bind: blaze's check module states
   `theorem <fn>.spec : <fn>.spec.statement := <fn>.spec.proof`, which fails to elaborate, naming
   the theorem, when the proof is of anything else.
 
-**The check.** The pinned Lean is 4.35.0 (`lean/lean-toolchain`), named by
+**The check.** The pinned Lean is 4.35.0 (`tools/lean/lean-toolchain`), named by
 `BLAZE_LEAN_PROVER` (an absolute path to `lean`; no `PATH`, no elan), and refused when
 `--version` says another. Proved means Lean accepts the check module and `#print axioms` lists only `propext`,
 `Classical.choice` and `Quot.sound`: a `sorry` (`sorryAx`) and native evaluation
@@ -301,7 +301,7 @@ persisted, and `blaze check --verify` does not exist.
 **The first proof.** `blaze_graph::ledger::fnv1a_from`, the checksum of the
 memory ledger's file. blaze's own crates do not turn `blaze_verify` on yet, so its `ensures`
 is on a test fixture that reads the function's text from the tree. The proof file
-`lean/BlazeGraph/Ledger.lean` states and proves: the loop never fails (no
+`tools/lean/BlazeGraph/Ledger.lean` states and proves: the loop never fails (no
 index out of bounds, no counter overflow), what it returns is FNV-1a's fold of the seed over
 the bytes, it returns with more fuel than bytes, and the generated statement follows. The
 test `fnv1a_from_is_the_fold_of_its_bytes` states the invariant as proved.
@@ -310,9 +310,9 @@ The retired differential harness ran the compiled model against the function bla
 ## The semantics of MIR (2026-11-10)
 
 Rule `verified-compiler` needs one thing every proof and every pass is held to: what a MIR
-body means. It is `lean/Blaze/Mir`, a deep embedding of blaze's MIR with an executable
-semantics, for a first subset. `lake build` of `lean/` passes with Lean 4.20.0 up to commit cc0f8f3ee7 (2026-11-11), and
-the gate (below) holds every theorem of `lean/theorems.json`; what was written after a
+body means. It is `tools/lean/Blaze/Mir`, a deep embedding of blaze's MIR with an executable
+semantics, for a first subset. `lake build` of `tools/lean/` passes with Lean 4.20.0 up to commit cc0f8f3ee7 (2026-11-11), and
+the gate (below) holds every theorem of `tools/lean/theorems.json`; what was written after a
 checked commit says so where it is described. The encoder that wrote the embedded bodies went
 with the old front end, so they are goldens with no producer until it is rebuilt. Three pieces below decide it: the differential harness, a model tied to
 the semantics, and the first proved transformations.
@@ -416,9 +416,9 @@ from a script; there is no `blaze debug` command for either.
 ```text
 MIR of the former blaze_graph::ledger::fnv1a_from
   = (golden test fnv1a_from_is_embedded_as_the_body_its_proof_walks)
-lean/BlazeMir/blaze_graph/ledger/fnv1a_from.lean       the embedded body
+tools/lean/BlazeMir/blaze_graph/ledger/fnv1a_from.lean       the embedded body
   = (theorem BlazeGraph.LedgerMir.fnv1a_from_model_agrees)
-lean/BlazeModel/blaze_graph/ledger/fnv1a_from.lean     the functional model
+tools/lean/BlazeModel/blaze_graph/ledger/fnv1a_from.lean     the functional model
   = (theorem BlazeGraph.Ledger.fnv1a_from_returns)
 FNV-1a's fold of the seed over the bytes
 ```
@@ -461,7 +461,7 @@ programs; it is the specification of the Rust pass of the same name.
   folds constants or only removes `nop`s, so those two have no pair to check.
 - **`Sim`** (`Opt/Sim.lean`). A lockstep simulation through a map on states, under an
   invariant, gives equal runs (`Sim.run`). Its clients are the two renumbering passes below.
-- **The CFG passes: checked by Lean** (`lake build` of `lean/` at 4357e681bf, 2026-11-11;
+- **The CFG passes: checked by Lean** (`lake build` of `tools/lean/` at 4357e681bf, 2026-11-11;
   what was written after that commit is marked).
   - **Control is not memory** (`Opt/Ctl.lean`). Every function of `Step.lean` up to
     `execStmt` leaves each frame's function, block and return target as they were
@@ -605,7 +605,7 @@ programs; it is the specification of the Rust pass of the same name.
     drops it from the list (`State.write_setSlot_same`); a removed store adds one; a call
     leaves the caller's list as it is and starts the callee with none; a return drops the
     callee's.
-  - **Built, and checked by Lean** (`lake build` of `lean/` at c70276a7d8, 2026-11-11; the
+  - **Built, and checked by Lean** (`lake build` of `tools/lean/` at c70276a7d8, 2026-11-11; the
     `Rewrite` in `Opt/Witness.lean` was written after that build).
     (a) `Opt/SlotExecFar.lean`, `execStmt_putFar`. (b) `Opt/Puts.lean`: `puts st reps`
     (`Rep := Nat × Nat × Slot`), `execStmt_puts`, `execStmt_absorb` (`keepReps`),
@@ -760,16 +760,16 @@ programs; it is the specification of the Rust pass of the same name.
 - **The Rust passes are held to them by translation validation.** The test
   `the_passes_are_their_lean_specifications` and `mir_semantics.py validate` run each pass
   alone on runtime MIR, embed the body before and after, and Lean checks
-  `example : after = spec before := rfl` (`lean/BlazeValidated`): a syntactic check the
+  `example : after = spec before := rfl` (`tools/lean/BlazeValidated`): a syntactic check the
   kernel decides. `RemoveStorageMarkers` does exactly its specification. The Rust
   `SimplifyConstCondition` also takes a condition that reads a place the statement before
   assigned a constant; there `after ≠ spec before` and the build says so.
 **The gate holds the proofs** (`scripts/src/bin/lean_gate.rs`, the port of the Python of
-2026-11-10). What is claimed proved is one list, `lean/theorems.json` (each theorem's name,
+2026-11-10). What is claimed proved is one list, `tools/lean/theorems.json` (each theorem's name,
 module, what it says and the group proofs.md lists it under), and [proofs.md](../proofs.md) is generated from it
 with each statement as its module states it. The `lean` job of `blaze.yaml` runs the gate's
-`check` on every change, with the Lean `lean/lean-toolchain` pins:
-- `lake build` of `lean/` and of `lean/analysis` (after `lake exe cache get`), and neither log
+`check` on every change, with the Lean `tools/lean/lean-toolchain` pins:
+- `lake build` of `tools/lean/` and of `tools/lean/analysis` (after `lake exe cache get`), and neither log
   may say `declaration uses 'sorry'`;
 - one generated Lean file per package runs `#print axioms` on each listed theorem: it must
   exist and rest on nothing but `propext`, `Classical.choice` and `Quot.sound` (so a `sorry`,
@@ -777,8 +777,8 @@ with each statement as its module states it. The `lean` job of `blaze.yaml` runs
 - without Lean (`sources`, in the `scripts` job): no Lean source says `sorry`, `admit`,
   `native_decide`, `decide +native`, `axiom`, `partial def` or `debug.skipKernelTC` outside a
   comment, except where the list's `allow` names the file and the word (one entry: the
-  `partial def` that reads standard input in `lean/Blaze/Tests/Fnv1aMain.lean`); every listed
-  theorem is stated in its module; `lean/analysis/lake-manifest.json` is checked in and pins
+  `partial def` that reads standard input in `tools/lean/Blaze/Tests/Fnv1aMain.lean`); every listed
+  theorem is stated in its module; `tools/lean/analysis/lake-manifest.json` is checked in and pins
   Mathlib at `lakefile.toml`'s commit; proofs.md is current.
 
 The gate does not check that a theorem's statement says what its one line in words says: the
@@ -786,7 +786,7 @@ statement is printed in proofs.md so a reader can.
 
 **The trusted base** (what a `(proved: ..)` of rule 57 rests on, beyond what is proved):
 - Lean's kernel, and the axioms `propext`, `Classical.choice`, `Quot.sound`.
-- That `lean/Blaze/Mir` is what Rust means, on the subset. Reduced by the differential harness's three-way run.
+- That `tools/lean/Blaze/Mir` is what Rust means, on the subset. Reduced by the differential harness's three-way run.
 - The encoder (`body/embed.rs`): the blocks it keeps, false edges as `goto`, the intrinsics.
   Reduced by the differential harness and by the golden tests.
 - The memory model's coverage: what it cannot express, above.
@@ -826,26 +826,26 @@ relation can be written: values carry no layout, and nothing in the semantics re
 
 `crates/blaze-diff` takes symbolic derivatives by a table of rules and simplifies them by a
 table of rewrites ([autodiff.md](../../future/autodiff.md)). Both tables are proved, over
-the reals, in a second Lake package, `lean/analysis`. **Not on main:** `crates/blaze-diff` and
+the reals, in a second Lake package, `tools/lean/analysis`. **Not on main:** `crates/blaze-diff` and
 `crates/blaze-diff-mir` are in commit d12e99d15a only, and the generator `diff_rules.rs` was
-deleted with the old layers in 8e87a017ff; what is in the tree is `lean/analysis`. The Rust
+deleted with the old layers in 8e87a017ff; what is in the tree is `tools/lean/analysis`. The Rust
 side below is the design to land again.
 
-**What Lean has checked and what nothing has compiled.** `lake build` of `lean/analysis`
+**What Lean has checked and what nothing has compiled.** `lake build` of `tools/lean/analysis`
 passes with Lean 4.20.0 at commit a36c7907ae: every theorem below is checked by Lean (their
 axioms are printed and held by the gate, above). The Rust side of the same work has never been compiled: the
 generated table's wiring into `diff::RULES` and `simplify::REWRITES`, the fix of `powi` at
 `i32::MIN`, `eval::dual` and every new test are written and not built.
 
 **Two packages.**
-- `lean/` is unchanged: core Lean only, no dependency, as fast to build as before
-  (`lake build` in `lean/`).
-- `lean/analysis` (package `blazeAnalysis`, library `BlazeDiff`) is for proofs that need real
-  analysis. Its `lean-toolchain` equals `lean/`'s. It requires Mathlib at commit
+- `tools/lean/` is unchanged: core Lean only, no dependency, as fast to build as before
+  (`lake build` in `tools/lean/`).
+- `tools/lean/analysis` (package `blazeAnalysis`, library `BlazeDiff`) is for proofs that need real
+  analysis. Its `lean-toolchain` equals `tools/lean/`'s. It requires Mathlib at commit
   `56a005855ea17e0b0958f73ec801ae140b0a1679`, which is what Mathlib's tag `v4.35.0` names (the
-  Mathlib built for Lean 4.35.0), and it requires `lean/` by path, so it reuses `Blaze.*` and
+  Mathlib built for Lean 4.35.0), and it requires `tools/lean/` by path, so it reuses `Blaze.*` and
   does not copy it: a `powi` exponent is `Blaze.I32`, Rust's `i32` as `Blaze.Scalar` models it.
-  Build: in `lean/analysis`, `lake exe cache get` (Mathlib's prebuilt files; Mathlib is never
+  Build: in `tools/lean/analysis`, `lake exe cache get` (Mathlib's prebuilt files; Mathlib is never
   compiled here), then `lake build`. `lake-manifest.json` is checked in, so what Mathlib itself
   needs is pinned too; `lake update` rewrites it, and is run only to move the pin.
 
@@ -856,7 +856,7 @@ The generator (`diff_rules.rs`, a script) writes from it:
 - `crates/blaze-diff/src/rules_gen.rs`, which `lib.rs` includes: `diff::RULES` and
   `simplify::REWRITES` are these tables, and the Rust types (`Rule`, `P`, `Rewrite`, `Pat`)
   are unchanged;
-- `lean/analysis/BlazeDiff/Ops.lean` (`Op`), `Rules.lean` (`Rules.tangent`, `Rules.domain`,
+- `tools/lean/analysis/BlazeDiff/Ops.lean` (`Op`), `Rules.lean` (`Rules.tangent`, `Rules.domain`,
   `Rules.kink`) and `Rewrites.lean` (one statement per `fast_math` rewrite).
 
 Its `check` fails when any of the four is not what `rules.json` generates, and runs in the
@@ -865,7 +865,7 @@ hand-written on both sides; what stays hand-written once is the Rust `Op` enum (
 it to the generated list), the meaning of each operation and of each `Domain` in Lean
 (`Expr.lean`, `Template.lean`), and the Rust `Domain::distance`.
 
-**The Lean side** (`lean/analysis/BlazeDiff`).
+**The Lean side** (`tools/lean/analysis/BlazeDiff`).
 - `Expr` is a `Graph` node as a tree, over the generated `Op`. `Expr.eval env e : ℝ` and
   `Expr.holds env e : Prop` are its meaning at a point `env : ℕ → ℝ`, with Mathlib's total
   functions (`Real.log`, `Real.sqrt`, `/`, `Real.rpow`, `zpow`).
