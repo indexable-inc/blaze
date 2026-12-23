@@ -167,6 +167,8 @@ fn codesOf(a: A, said: S) ![]const u16 {
         if (at != 0 and !std.mem.endsWith(u8, line[0..at], ": ")) continue;
         const rest = line[at + "error".len ..];
         for (without) |x| if (std.mem.startsWith(u8, rest, x[0])) try codes.append(a, x[1]);
+        // It names a type parameter.
+        if (std.mem.startsWith(u8, rest, ": `") and std.mem.endsWith(u8, rest, "` does not live long enough")) try codes.append(a, Said.lifetime);
         if (!std.mem.startsWith(u8, rest, "[E")) continue;
         const code, _ = std.mem.cutScalar(u8, rest["[E".len..], ']') orelse continue;
         try codes.append(a, try std.fmt.parseInt(u16, code, 10));
