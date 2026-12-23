@@ -98,6 +98,7 @@ pub mod own;
 )]
 pub mod guest;
 pub mod replay;
+pub use replay::run;
 /// The native backend's reads of its host's facts.
 #[cfg(any(target_os = "linux", target_os = "macos", windows))]
 mod native;
@@ -127,6 +128,7 @@ pub use blaze_assert as assert;
 pub use assert::assert;
 /// Native test worlds, test assertions and allocation support.
 pub mod test {
+    pub use crate::seeded::{Outcome, listed, seeded};
     pub use crate::controls::{CONTROL_SEEDS, control_case, root, world};
     #[cfg(blaze_check)]
     pub use blaze_check::{Builder, MAX_THREADS, model};
@@ -214,3 +216,4 @@ pub use rt::retry_intr;
 #[cfg(test)]
 mod tests;
 mod controls;
+mod seeded;

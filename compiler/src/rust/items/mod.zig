@@ -455,6 +455,8 @@ pub fn Database(comptime Names: type) type {
                 return error.Reported;
             }
             pub fn failed(q: *Q, d: Def, err: anyerror) Error {
+                // Memory pressure is not a verdict that another query can reuse.
+                if (err == error.OutOfMemory) return error.OutOfMemory;
                 // Its own fault says why already.
                 if (err == error.Reported) return error.Reported;
                 return q.report(d, .of(err), @errorName(err));

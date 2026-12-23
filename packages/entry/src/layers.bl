@@ -651,3 +651,154 @@ impl Recorded {
         &self.unanswered
     }
 }
+
+use blaze_file_system::{Dir, FsError, ReadWrite};
+use blaze_path::Path;
+use blaze_runtime::{Cx, Io, io::{Missing, Offers}, replay::{Boundary, Event, Report as RunReport}};
+use core::time::Duration;
+
+/// Hand the file to the reader once on success. A folder can lend its bytes
+/// directly. A driver keeps the temporary read in its own bounded frame.
+pub trait Files {
+    fn read(&self, path: &Path, take: &mut dyn FnMut(&[u8])) -> Result<(), FsError>;
+    fn writer(&self) -> Option<&dyn WriteFiles> { None }
+}
+
+pub trait WriteFiles {
+    fn write(&self, path: &Path, bytes: &[u8]) -> Result<(), FsError>;
+}
+
+impl Files for Folder {
+    fn read(&self, path: &Path, take: &mut dyn FnMut(&[u8])) -> Result<(), FsError> {
+        match self.entries.get(path.name()) {
+            Some(Entry::File(bytes)) => Ok(take(bytes)),
+            other => Err(FsError {
+                op: blaze_file_system::FsOp::Read,
+                path: blaze_core::DirName::Named(path.name().clone()),
+                kind: if other.is_some() {
+                    blaze_file_system::FsKind::IsADirectory
+                } else {
+                    blaze_file_system::FsKind::NotFound
+                },
+            }),
+        }
+    }
+}
+
+pub struct Directory<'a> {
+    pub cx: &'a Cx,
+    pub dir: &'a Dir<ReadWrite>,
+}
+
+impl Files for Directory<'_> {
+    fn read(&self, path: &Path, take: &mut dyn FnMut(&[u8])) -> Result<(), FsError> {
+        let mut bytes = self.cx.bytes();
+        self.dir.read_all_confined(self.cx, path, &mut bytes)?;
+        take(bytes.as_slice());
+        Ok(())
+    }
+
+    fn writer(&self) -> Option<&dyn WriteFiles> { Some(self) }
+}
+
+impl WriteFiles for Directory<'_> {
+    fn write(&self, path: &Path, bytes: &[u8]) -> Result<(), FsError> {
+        blaze_file_system::write_atomic(self.cx, self.dir, path, bytes)
+    }
+}
+
+/// Move supplied files into the hosted folder. Guests get a read-only view.
+pub fn memory(files: impl IntoIterator<Item = (FileName, Vec<u8>)>) -> Folder {
+    files.into_iter().fold(Folder::new(), |folder, (name, bytes)| folder.with_file(name, bytes))
+}
+
+/// The host keeps the driver. Guests receive only the directory.
+pub fn slow(io: &Io, dir: FileName, by: Duration) -> Result<(), Missing> {
+    io.with_sim(|sim| sim.slow_writes(dir, by)).ok_or(Missing { capability: "simulation" })
+}
+
+/// The simulation draws a fault on one in every n eligible reads on average.
+pub fn fails(io: &Io, dir: FileName, one_in: core::num::NonZeroU32) -> Result<(), Missing> {
+    io.with_sim(|sim| sim.fail_reads(dir, one_in.get())).ok_or(Missing { capability: "simulation" })
+}
+
+/// Wall time is independent of the driver's deadlines.
+pub trait WallClock {
+    fn wall_ns(&self) -> u64;
+}
+
+impl<T: WallClock> WallClock for Boundary<T> {
+    fn wall_ns(&self) -> u64 {
+        self.intercept("entry::layers::WallClock::wall_ns", (), |clock, ()| clock.wall_ns())
+    }
+}
+
+impl WallClock for blaze_clock::Clock {
+    fn wall_ns(&self) -> u64 { self.wall().as_ns() }
+}
+
+pub struct Still(u64);
+
+pub fn still(ns: u64) -> Still { Still(ns) }
+
+impl WallClock for Still {
+    fn wall_ns(&self) -> u64 { self.0 }
+}
+
+pub trait Environment {
+    fn get(&self, name: &blaze_env::VarName) -> Result<Option<&str>, blaze_env::NotAllowed>;
+}
+
+impl Environment for blaze_env::Env {
+    fn get(&self, name: &blaze_env::VarName) -> Result<Option<&str>, blaze_env::NotAllowed> {
+        blaze_env::Env::get(self, name)
+    }
+}
+
+pub trait Output {
+    fn write(&self, bytes: &[u8]) -> Result<(), blaze_output::out::OutError>;
+}
+
+impl Output for (&Cx, &blaze_output::out::Out) {
+    fn write(&self, bytes: &[u8]) -> Result<(), blaze_output::out::OutError> {
+        self.1.write_all(self.0, bytes)
+    }
+}
+
+#[derive(Clone, Copy)]
+pub struct Providers<'a> {
+    pub fs: Option<&'a dyn Files>,
+    pub clock: Option<&'a dyn WallClock>,
+    pub env: Option<&'a dyn Environment>,
+    pub out: Option<&'a dyn Output>,
+}
+
+/// A function pointer excludes captures. Ambient effects still require
+/// checking by the caller. This API controls only the values it supplies.
+pub struct Guest<'a> {
+    providers: Providers<'a>,
+}
+
+impl Providers<'_> {
+    pub const NONE: Self = Self { fs: None, clock: None, env: None, out: None };
+
+    pub fn run<V>(&self, body: fn(Guest<'_>) -> V) -> RunReport<V, &'static [Event]> {
+        blaze_runtime::run(|| body(Guest { providers: *self }))
+    }
+}
+
+impl Guest<'_> {
+    pub fn fs(&self) -> Option<&dyn Files> { self.providers.fs }
+    pub fn clock(&self) -> Option<&dyn WallClock> { self.providers.clock }
+    pub fn env(&self) -> Option<&dyn Environment> { self.providers.env }
+    pub fn out(&self) -> Option<&dyn Output> { self.providers.out }
+
+    pub fn run<V>(&self, offers: Offers, body: fn(Guest<'_>) -> V) -> RunReport<V, &'static [Event]> {
+        Providers {
+            fs: self.providers.fs.filter(|_| offers.fs),
+            clock: self.providers.clock.filter(|_| offers.clock),
+            env: self.providers.env.filter(|_| offers.env),
+            out: self.providers.out.filter(|_| offers.out),
+        }.run(body)
+    }
+}

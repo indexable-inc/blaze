@@ -58,7 +58,7 @@ use blaze_process_effects::ProcId;
 
 /// The span a run child's waits are named by in a [`Stopped::Deadline`].
 #[cfg(any(unix, windows))]
-const RUN_SPAN: &str = "blaze_entry::procs run child";
+const RUN_SPAN: &str = "blaze_process run child";
 
 /// What to start: the program (a path, or a name found on `env`'s `PATH`), its `argv[0]`
 /// where it is not the program's path, its arguments, its whole environment (nothing of this
@@ -382,7 +382,7 @@ impl Spawner {
             proc: None,
             fault: RunFault::Channel(ChannelError::Unsupported {
                 op: blaze_core::linked::channel::ChannelOp::Pair,
-                what: "blaze_entry::procs::Spawner::start_served requires Unix FD-3/FD-4 socketpair protocol (unsupported on Windows, issue #1389)",
+                what: "blaze_process::Spawner::start_served requires Unix FD-3/FD-4 socketpair protocol (unsupported on Windows, issue #1389)",
             }),
         })
     }
@@ -398,11 +398,11 @@ impl Spawner {
     }
 
     /// `spec` started confined: the child enters `confine` last before its program runs (D177;
-    /// blaze-core's linked start runs it as data in the child). Only the hermetic run
-    /// ([`super::super::hermetic`]) calls it: a confinement is made from its plan, never by
-    /// hand. A refused step is [`RunFault::Host`] naming it; the program never ran.
+    /// blaze-core's linked start runs it as data in the child). The hermetic runner
+    /// builds the confinement from its validated plan. A refused step is
+    /// [`RunFault::Host`] naming it; the program never ran.
     #[cfg(target_os = "linux")]
-    pub(crate) fn start_confined(
+    pub fn start_confined(
         &self,
         cx: &Cx,
         spec: &RunSpec<'_>,
@@ -787,7 +787,7 @@ impl Spawner {
             step: RunStep::Start,
             proc: None,
             fault: RunFault::Host {
-                what: "blaze_entry::procs::Spawner::start is not implemented on this OS",
+                what: "blaze_process::Spawner::start is not implemented on this OS",
                 os: 0,
             },
         })
@@ -799,7 +799,7 @@ impl Spawner {
             step: RunStep::Start,
             proc: None,
             fault: RunFault::Host {
-                what: "blaze_entry::procs::Spawner::start_detached is not implemented on this OS",
+                what: "blaze_process::Spawner::start_detached is not implemented on this OS",
                 os: 0,
             },
         })
@@ -812,7 +812,7 @@ impl Spawner {
             proc: None,
             fault: RunFault::Channel(ChannelError::Unsupported {
                 op: blaze_core::linked::channel::ChannelOp::Pair,
-                what: "blaze_entry::procs::Spawner::start_served is not implemented on this OS",
+                what: "blaze_process::Spawner::start_served is not implemented on this OS",
             }),
         })
     }
@@ -945,7 +945,7 @@ mod windows_tests {
     #[test]
     fn windows_host_spawner_runs_cmd_pipes_exit_codes_and_refuses_served() {
         let io = blaze_runtime::test::native(blaze_runtime::rt::start_dir()).expect("native Windows world");
-        let spawner = crate::procs::Spawner::need(&io).expect("crate::procs::Spawner::need on Windows");
+        let spawner = crate::Spawner::need(&io).expect("crate::Spawner::need on Windows");
         let cx = io.cx(Duration::from_secs(30), blaze_runtime::mem::TASK_FRAME).expect("task cx");
         let bound = Deadline::after(io.now(), Duration::from_secs(20));
 
@@ -1016,7 +1016,7 @@ mod windows_tests {
     #[test]
     fn windows_spawner_kill_on_job_close_cleans_up_dropped_run() {
         let io = blaze_runtime::test::native(blaze_runtime::rt::start_dir()).expect("native Windows world");
-        let spawner = crate::procs::Spawner::need(&io).expect("crate::procs::Spawner::need on Windows");
+        let spawner = crate::Spawner::need(&io).expect("crate::Spawner::need on Windows");
         let cx = io.cx(Duration::from_secs(30), blaze_runtime::mem::TASK_FRAME).expect("task cx");
         let spec = RunSpec {
             program: "cmd.exe",

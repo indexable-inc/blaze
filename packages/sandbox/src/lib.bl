@@ -6,14 +6,14 @@
 //!
 //! The levels ([`Level`]):
 //! - [`Level::Inputs`]: the OS confines the child to its roots (macOS Seatbelt, Linux Landlock
-//!   with a seccomp filter and no_new_privs: `seatbelt.rs`, `landlock.rs`), and its reads are
+//!   with a seccomp filter and no_new_privs: `seatbelt.bl`, `landlock.bl`), and its reads are
 //!   reported. What a confined child can still observe is not an input it is keyed by: the
 //!   host's clock (unless the program honours `SOURCE_DATE_EPOCH`), metadata timing (mtimes it
 //!   stats, how long a call took), the CPU's model and features (`sysctl`, `cpuid`,
 //!   `/proc/cpuinfo` where readable), `uname`, its pid, the number of cores, and randomness.
 //!   A program whose output depends on one of these is not determined at this level.
 //! - [`Level::Execution`]: the run itself is determined (time, randomness, scheduling and every
-//!   host answer come from the spec). No backend gives it today (`execution.rs`): asking for it
+//!   host answer come from the spec). No backend gives it today (`execution.bl`): asking for it
 //!   is [`Fault::LevelUnavailable`] naming the level, the backend and why (rule 9).
 //!
 //! How the pieces sit:
@@ -24,7 +24,7 @@
 //!   over the events a [`Port`] reports; the deadline, the budget, the stream caps, the read
 //!   report and the output listing are decided there and nowhere else.
 //! - [`drive`]: the thin loop that hands the machine's effects to a [`Port`] (the native one
-//!   in a backend, the simulated one in `sim.rs`) and to the caller's [`RootFiles`].
+//!   in a backend, the simulated one in `sim.bl`) and to the caller's [`RootFiles`].
 //! - `blaze_sandbox_plan::report`: the read report: a program's own ([`blaze_sandbox_plan::ReportParser`]; the C driver's depfile
 //!   parser implements it) or, without one, every file of every package root ([`blaze_sandbox_plan::Reads`]).
 //!
@@ -32,6 +32,13 @@
 //! script is a [`HermeticSpec`] at [`Level::Inputs`] with [`blaze_sandbox_plan::ReportSpec::WholeRoots`], its read
 //! folders tree roots, `OUT_DIR` the output root, its jobserver fifo and fact folder
 //! [`HermeticOpts::channels`], run by [`Hermetic::run`] (blaze-proc-macro native_script.rs).
+
+#![cfg_attr(not(test), no_std)]
+#![deny(unsafe_code)]
+#![warn(blaze::default_policy)]
+#![feature(custom_inner_attributes, register_tool)]
+#![register_tool(blaze)]
+extern crate alloc;
 
 use core::time::Duration;
 
@@ -43,13 +50,13 @@ use blaze_sandbox_plan::{
     MachineOpts, Plan, PlanOpts, Program, RootFiles, State, report,
 };
 
-use super::Spawner;
+use blaze_process::Spawner;
 use blaze_runtime::cx::Cx;
 #[cfg(target_os = "linux")]
 use blaze_runtime::rt::retry_intr;
 
 mod execution;
-pub(crate) mod inode_record;
+mod inode_record;
 mod sim;
 
 #[cfg(target_os = "linux")]
@@ -59,12 +66,23 @@ mod native;
 #[cfg(target_os = "macos")]
 mod seatbelt;
 
+/// Sandbox sources used to key confined runs.
+pub const CONFINEMENT_SOURCE: &[&[u8]] = &[
+    include_bytes!("lib.bl"),
+    include_bytes!("execution.bl"),
+    include_bytes!("inode_record.bl"),
+    include_bytes!("native.bl"),
+    include_bytes!("landlock.bl"),
+    include_bytes!("seatbelt.bl"),
+];
+
 /// Sources used by the runner and its policy, process, and system dependencies.
 /// Content-addressed runner keys change with argument,
 /// environment, stream, spawn, or confinement code (AGENTS.md rule 69).
 pub const TRANSITIVE_CONFINEMENT_SOURCE: &[&[&[u8]]] = &[
     blaze_file_system::CONFINEMENT_SOURCE,
-    crate::CONFINEMENT_SOURCE,
+    blaze_process::CONFINEMENT_SOURCE,
+    CONFINEMENT_SOURCE,
     blaze_runtime::CONFINEMENT_SOURCE,
     blaze_sandbox_plan::CONFINEMENT_SOURCE,
     blaze_process_effects::PROCESS_SOURCE,
@@ -101,7 +119,7 @@ impl VerifiedExec {
     }
 }
 
-pub(super) fn remaining_for_cx(cx: &Cx) -> Result<Duration, blaze_stop::Stopped> {
+fn remaining_for_cx(cx: &Cx) -> Result<Duration, blaze_stop::Stopped> {
     let cap = if cx.deadline().finite().is_some() { Duration::MAX } else { Duration::from_secs(30) };
     cx.bound().remaining(cap)
 }
@@ -316,7 +334,7 @@ impl RootReader {
     /// Reads from already-opened `fd` at `offset` through `blaze-core`'s async driver until `out`
     /// is completely filled or a zero-length read proves EOF (never truncating short FUSE/NFS
     /// reads).
-    pub(super) fn read_exact_or_eof(
+    fn read_exact_or_eof(
         &self,
         cx: &Cx,
         fd: blaze_sys::Fd,
@@ -351,7 +369,7 @@ impl RootReader {
 
     /// Streams the entire contents of already-opened `fd` in bounded 64 KiB async `Effect::Read`
     /// chunks into `feed`, returning total bytes read.
-    pub(super) fn stream_fd(
+    fn stream_fd(
         &self,
         cx: &Cx,
         fd: blaze_sys::Fd,
@@ -379,7 +397,7 @@ impl RootReader {
     }
 }
 
-pub(super) fn fs_err_to_fault(call: &'static str, err: blaze_file_system::FsError) -> Fault {
+fn fs_err_to_fault(call: &'static str, err: blaze_file_system::FsError) -> Fault {
     match err.kind {
         blaze_file_system::FsKind::Stopped(why) => Fault::HostStopped { call, why },
         blaze_file_system::FsKind::NotFound => Fault::Host { call, code: 2 },
@@ -491,7 +509,7 @@ impl VerifiedExec {
             .map_err(|errno| VerifiedExecError::Os { call: "write (sealed memfd)", errno })
     }
 
-    pub(super) fn fd(&self) -> blaze_sys::Fd {
+    fn fd(&self) -> blaze_sys::Fd {
         self.fd.fd()
     }
 }
@@ -974,7 +992,7 @@ pub fn drive<'a, Pt: Port, P: blaze_own::planted::Planted<HermeticPlant>>(
 }
 
 /// The capability to run programs hermetically: made from the [`Spawner`] the program's
-/// `main` was granted (`crate::procs::Spawner::need(&io)`), and handed down; nothing starts a child without it.
+/// `main` was granted (`blaze_process::Spawner::need(&io)`), and handed down; nothing starts a child without it.
 #[derive(Clone)]
 pub struct Hermetic {
     #[cfg_attr(

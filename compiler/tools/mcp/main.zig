@@ -288,7 +288,7 @@ pub fn main(init: std.process.Init) !u8 {
     const root = try cwd.openDir(io, dir, .{});
     defer root.close(io);
     try root.createDirPath(io, "src");
-    try root.writeFile(io, .{ .sub_path = "Cargo.toml", .data = "[package]\nname = \"asked\"\nversion = \"0.1.0\"\nedition = \"2024\"\n" });
+    try root.writeFile(io, .{ .sub_path = "project.bl", .data = "name: \"asked\",\n" });
     try root.writeFile(io, .{ .sub_path = "src/lib.rs", .data = library });
 
     var env = try init.environ_map.clone(a);

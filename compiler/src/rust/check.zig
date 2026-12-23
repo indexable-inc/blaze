@@ -597,6 +597,7 @@ const Shared = struct {
     /// Asks one question about a definition, and records what it read if it found nothing.
     fn one(s: *Shared, lane: usize, i: usize, comptime ask: reads.Ask) void {
         const l = &s.lanes[lane];
+        if (l.out_of_memory) return;
         const d = s.defs[i];
         const before = l.q.faults.items.len;
         const faults = l.faults.items.len;
@@ -605,13 +606,16 @@ const Shared = struct {
         switch (ask) {
             .answer => l.q.answer(d) catch |err| l.guard(d, err),
             .rule => {
-                inline for (rules) |pass| pass(&l.q, d) catch |err| l.guard(d, err);
-                if (l.q.faults.items.len == before and l.faults.items.len == faults)
+                inline for (rules) |pass| {
+                    if (!l.out_of_memory) pass(&l.q, d) catch |err| l.guard(d, err);
+                }
+                if (!l.out_of_memory and l.q.faults.items.len == before and l.faults.items.len == faults)
                     l.laws(d) catch |err| l.guard(d, err);
             },
             .body => l.body(d) catch |err| l.guard(d, err),
         }
         const from = if (record) |r| r.close() else reads.Ref.none;
+        if (l.out_of_memory) return;
         if (l.q.faults.items.len != before or l.faults.items.len != faults) return s.refused[d.crate].store(true, .monotonic);
         if (record) |r| r.unit(d, ask, from);
     }
@@ -886,6 +890,8 @@ fn either(a: A, backing: A, db: *Database, roots: []const Root, team: Team, past
             const end = if (ask == .body and pause != null) Pause.after(whole, start) else whole.len;
             shared.defs = whole[start..end];
             team.each(shared.defs.len, &shared, func);
+            // No pause, reuse or later pass should observe an incomplete batch.
+            for (lanes) |*l| if (l.out_of_memory) return error.OutOfMemory;
             if (end != whole.len) pause.?.call(pause.?.of, shared.defs);
             start = end;
         }
@@ -929,7 +935,6 @@ fn either(a: A, backing: A, db: *Database, roots: []const Root, team: Team, past
     var spots: std.AutoHashMapUnmanaged(Spot, void) = .empty;
     var cuts: std.ArrayList(Fault) = .empty;
     for (lanes) |*l| {
-        if (l.out_of_memory) return error.OutOfMemory;
         try l.queries();
         report.checked += l.checked;
         report.typed_ns += l.typed_ns;
@@ -1049,4 +1054,42 @@ test "rust.check a check pauses only where a crate ends" {
     try t.expectEqual(ends[1], Pause.after(&defs_, 0));
     try t.expectEqual(ends[3], Pause.after(&defs_, ends[1]));
     try t.expectEqual(3, Pause.after(defs_[0..3], 0));
+}
+
+fn checkUnderPressure(backing: A) !void {
+    // Rebuild the session each time so interning and cached queries cannot
+    // remove an allocation from the next replay. Scratch uses backing directly.
+    var arena = std.heap.ArenaAllocator.init(backing);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var session = try @import("session.zig").Session.init(a, &.{});
+    const input = struct {
+        fn read(_: A, _: S) !S {
+            return @import("mono/mod.zig").fixture_items ++
+                \\#[lang="copy"] trait Copy {}
+                \\#[lang="drop"] trait Drop {}
+                \\struct Point { x: i32 }
+                \\fn choose(p: Point, b: bool) -> i32 { if b { p.x } else { 0 } }
+            ;
+        }
+    };
+    const c = try session.add(.{
+        .symbols = session.symbols,
+        .id = @fromBackingInt(0),
+        .name = "small",
+        .file = "small.rs",
+        .read = input.read,
+        .edition = .rust2024,
+    });
+    var db = try session.queries(1);
+    var q = db.worker(a, 0);
+    try std.testing.expect(q.failed(db.definitions[0], error.OutOfMemory) == error.OutOfMemory);
+    try std.testing.expectEqual(0, q.faults.items.len);
+    const report = try program(a, backing, &db, &.{.{ .crate = c }}, .{}, null, .flow, null);
+    try std.testing.expectEqual(0, report.status());
+    try std.testing.expectEqual(1, report.checked);
+}
+
+test "rust.check allocation failure through names, types, bodies and flow" {
+    try std.testing.checkAllAllocationFailures(std.testing.allocator, checkUnderPressure, .{});
 }

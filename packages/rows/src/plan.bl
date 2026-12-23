@@ -154,7 +154,8 @@ impl Plan {
         });
         let mut i = 0;
         let mut close = 0;
-        while !self.original && i < self.count && i < self.parts.len() {
+        while !self.original && i < self.count {
+            assert!(i < self.parts.len(), "rows_too_many_checks");
             let p = self.parts[i];
             if p.stage == stage {
                 out.push("(and ");

@@ -636,8 +636,8 @@ pub struct RunError {
 impl fmt::Display for RunError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self.proc {
-            Some(proc) => write!(f, "blaze_entry::procs run child {proc}, {:?}: ", self.step)?,
-            None => write!(f, "blaze_entry::procs run child, {:?}: ", self.step)?,
+            Some(proc) => write!(f, "blaze_process run child {proc}, {:?}: ", self.step)?,
+            None => write!(f, "blaze_process run child, {:?}: ", self.step)?,
         }
         match &self.fault {
             RunFault::Host { what, os: 0 } => write!(f, "the host refused: {what}"),

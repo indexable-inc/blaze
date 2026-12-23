@@ -47,9 +47,7 @@ pub fn dependencies(a: A, io: std.Io, text: S, bindings: []Binding, err: *std.Io
             if (!std.mem.eql(u8, alias, binding.alias)) continue;
             const at = try commands.checkout(a, io, try spec(a, binding.*), err);
             binding.pin = at.commit;
-            var cache = try @import("../project/package.zig").registry(a, io, null);
-            const package = try @import("../rust/package/mod.zig").about(a, &cache, at.path);
-            try @import("call.zig").dependency(a, &deps.writer, alias, package.name, at.path);
+            try @import("call.zig").dependency(a, &deps.writer, alias, at.path);
             break;
         }
     }

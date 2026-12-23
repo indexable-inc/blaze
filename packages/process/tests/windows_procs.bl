@@ -1,4 +1,4 @@
-//! End-to-end integration tests for `blaze_entry::procs::Spawner` on Windows (`CreateProcessW`,
+//! End-to-end integration tests for `blaze_process::Spawner` on Windows (`CreateProcessW`,
 //! `CreatePipe` + `SetHandleInformation`, `JobObject(KILL_ON_JOB_CLOSE)`, `OutPipe`, `Run`,
 //! `DetachedSpec`, and typed `Unsupported` refusal for `start_served`).
 //!
@@ -11,7 +11,7 @@ use blaze_runtime::io::{Io, Limits, SimWorld};
 #[test]
 fn simulated_world_refuses_host_spawner_by_name() {
     let io = Io::simulated(SimWorld::new(1, Limits::USUAL));
-    let missing = blaze_entry::procs::Spawner::need(&io).err().expect("simulation must refuse spawner");
+    let missing = blaze_process::Spawner::need(&io).err().expect("simulation must refuse spawner");
     assert_eq!(missing.capability, "spawner");
 }
 
@@ -21,7 +21,7 @@ mod native_windows {
 
     use blaze_core::wait::{Clock as _, Deadline, Monotonic, sleep_until};
     use blaze_runtime::mem::TASK_FRAME;
-    use blaze_entry::procs::{
+    use blaze_process::{
             ChannelError, DetachedSpec, Exit, Input, OutPipe, Output, ParentDeath, Read, RunFault,
             RunSpec, Started, Streams, Waited,
         };
@@ -42,7 +42,7 @@ mod native_windows {
     #[test]
     fn windows_spawner_runs_cmd_pipes_exit_codes_detached_and_refuses_served() {
         let io = blaze_runtime::test::native(".".as_ref()).expect("native Windows world");
-        let spawner = blaze_entry::procs::Spawner::need(&io)
+        let spawner = blaze_process::Spawner::need(&io)
             .expect("Spawner::need on Windows");
         let cx = io.cx(Duration::from_secs(30), TASK_FRAME).expect("task cx");
         let bound = cx.deadline();
@@ -131,7 +131,7 @@ mod native_windows {
     #[test]
     fn windows_spawner_kill_on_job_close_cleans_up_dropped_run() {
         let io = blaze_runtime::test::native(".".as_ref()).expect("native Windows world");
-        let spawner = blaze_entry::procs::Spawner::need(&io)
+        let spawner = blaze_process::Spawner::need(&io)
             .expect("Spawner::need on Windows");
         let cx = io.cx(Duration::from_secs(30), TASK_FRAME).expect("task cx");
         // Pure `cmd.exe` built-in loop (zero external exe / `PATH` / Winsock dependencies); stays
