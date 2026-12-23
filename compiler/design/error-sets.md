@@ -110,7 +110,7 @@ Four long prefixes build IR and two construct CAD fixtures. Shared fixture
 builders would address those directly. Across all prefixes, 1,277 mention
 `heap()`, 657 mention `TestHeap`, 69 acquire a capability with `::need(`,
 32 mention `Io::simulated`, 33 mention `SimWorld::`, and 38 use `.map_err(`.
-These groups overlap. For seeded disk models, `blaze_entry::test::disk`
+These groups overlap. For seeded disk models, `blaze_file_system::test::disk`
 returns the isolated host and its filesystem grant. Pass `None` to keep
 the default delay or `Some(us)` for a tape's latency bound.
 

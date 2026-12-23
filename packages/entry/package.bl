@@ -1,2 +1,2 @@
-call_grant: "grant::Grant",
+call_grant: "expansion::blaze_grant::grant::Grant",
 call_context: "Cx",

@@ -128,12 +128,13 @@ const Param = struct {
             };
             if (try r.accepts(a, q, d, t)) {
                 p.kind = .grant;
-                if (k == .adt and k.adt.def.owner() == r.crate.options.id) {
+                if (k == .adt and (k.adt.def.owner() == r.crate.options.id or k.adt.def.owner() == r.grant.owner())) {
                     var path: W.Allocating = .init(a);
                     try types.show.writePaths(&path.writer, q.types, q, t);
                     const full = path.written();
                     const first = std.mem.find(u8, full, "::") orelse return error.InvalidCallRuntime;
-                    p.text = try std.mem.concat(a, u8, &.{ "runtime", full[first..] });
+                    const alias: S = if (k.adt.def.owner() == r.grant.owner()) "runtime::expansion::blaze_grant" else "runtime";
+                    p.text = try std.mem.concat(a, u8, &.{ alias, full[first..] });
                 }
                 return p;
             }
@@ -304,8 +305,8 @@ fn generate(w: *W, name: S, params: []const Param, grants: bool, count: usize, r
         try w.writeAll(";\n");
     }
     if (grants) {
-        try w.writeAll("static MANIFEST: runtime::grant::Manifest = runtime::grant::Manifest::new(&[");
-        for (params) |p| if (p.kind == .grant) try w.print("runtime::grant::Param::of::<{s}>(\"{s}\"),", .{ p.text, p.name });
+        try w.writeAll("static MANIFEST: runtime::expansion::blaze_grant::grant::Manifest = runtime::expansion::blaze_grant::grant::Manifest::new(&[");
+        for (params) |p| if (p.kind == .grant) try w.print("runtime::expansion::blaze_grant::grant::Param::of::<{s}>(\"{s}\"),", .{ p.text, p.name });
         try w.print("]);\nlet grants: Vec<_> = std::env::args().skip(1).take({d}).collect();\n", .{count});
         try w.writeAll("let exit = runtime::entry::launch_call(runtime::entry::Os::process(), &MANIFEST, &grants, |given| { let checking = given.checking();\n");
         for (params) |p| if (p.kind == .grant) try w.print("let checking = checking.check::<{s}>(\"{s}\");\n", .{ p.text, p.name });
@@ -496,6 +497,7 @@ test "cell edition parses the grant and session reply branches of a call" {
         .{ .name = "cx", .text = "&Context", .kind = .context },
         .{ .name = "source", .text = "Input", .kind = .grant },
     }, true, 1, true);
+    try std.testing.expect(std.mem.find(u8, source.written(), "runtime::expansion::blaze_grant::grant::Param::of::<Input>") != null);
     try generated.expectTemplate(a, generated.main_file, source.written());
 }
 

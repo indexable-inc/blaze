@@ -2,7 +2,7 @@
 #![feature(macro_attr)]
 
 use blaze_runtime::Cx;
-use blaze_entry::{grant::OneOf};
+use blaze_grant::{grant::OneOf};
 use blaze_file_system::{Dir, ReadOnly, ReadWrite};
 
 #[blaze_entry::main]

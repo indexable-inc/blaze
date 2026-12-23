@@ -125,7 +125,7 @@ pub mod blaze_2026_11 {
     pub use blaze_user::User;
     pub use blaze_window::Window;
     pub use blaze_net::Net;
-    pub use blaze_entry::{
+    pub use blaze_grant::{
         grant::Spec,
     };
     pub use blaze_file_system::{Dir, Fs, ReadOnly, ReadWrite};
