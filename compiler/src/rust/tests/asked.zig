@@ -131,7 +131,7 @@ pub const Rustc = struct {
 /// A row about `flow.markers`, with the library's own traits for them.
 pub fn real(a: A, row: S) !S {
     var out: std.ArrayList(u8) = .empty;
-    try out.appendSlice(a, "#![feature(auto_traits,dropck_eyepatch,fn_traits,negative_impls,rustc_attrs,super_let,type_alias_impl_trait,unboxed_closures,unsize,unsized_fn_params)] #![allow(internal_features)] ");
+    try out.appendSlice(a, "#![feature(auto_traits,dropck_eyepatch,fn_traits,intrinsics,negative_impls,rustc_attrs,super_let,type_alias_impl_trait,unboxed_closures,unsize,unsized_fn_params)] #![allow(internal_features)] ");
     try out.appendSlice(a, try std.mem.replaceOwned(u8, a, row, "fn release(", "fn drop("));
     // What copies has to clone.
     var rest = row;
