@@ -7,3 +7,4 @@ publish = false
 [dependencies]
 blaze-sys.workspace = true
 blaze-check.workspace = true
+blaze-meter.workspace = true
