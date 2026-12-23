@@ -146,7 +146,11 @@ fn Walk(comptime Q: type) type {
             var at: u32 = @backingInt(p.local);
             for (w.b.projection(p)) |x| {
                 const n = w.nodes.items[at];
-                if (w.ts.tag(n.ty) == .adt and w.langIs(w.ts.get(n.ty).adt.def, .unsafe_cell)) return .{ .id = at, .whole = false };
+                // Anyone may write what a cell holds, and a write to one field of a union is one to the others.
+                if (w.ts.tag(n.ty) == .adt) {
+                    const of = w.ts.get(n.ty).adt.def;
+                    if (w.langIs(of, .unsafe_cell) or w.q.kind(of) == .union_) return .{ .id = at, .whole = false };
+                }
                 var loose = n.loose;
                 const step: Step, const t: T = switch (x) {
                     .deref => blk: {
@@ -525,6 +529,12 @@ fn Walk(comptime Q: type) type {
 
         /// The result when no assertion guards the operation: it may wrap.
         fn wrapping(w: *W, op: g.BinaryOp, x: Id, y: Id, t: T) !?Id {
+            if (op == .shr) {
+                // Where no check stands before it, the machine takes the distance modulo the width.
+                w.t.ask();
+                const by = w.t.range(&w.now.facts, y, terms.Terms.deep);
+                if (by.lo < 0 or by.hi >= @as(N, layout.primitive(w.ts.get(t).prim).size) * 8) return null;
+            }
             const v = try w.arithmetic(op, x, y, t) orelse return null;
             const k = w.t.get(v);
             switch (k.kind) {
@@ -603,7 +613,7 @@ fn Walk(comptime Q: type) type {
                         };
                         if (w.child(dest.id, .{ .parent = 0, .kind = .field, .index = 0 })) |n| {
                             // A shift may lose bits and still be right.
-                            const exact = if (shifts) try w.wrapping(x.op, l, r, t) else try w.arithmetic(x.op, l, r, t);
+                            const exact = if (x.op == .shl) try w.wrapping(x.op, l, r, t) else try w.arithmetic(x.op, l, r, t);
                             if (exact) |id| try copies.append(w.a, .{ .to = n, .value = id });
                         }
                         const flag = try w.t.make(.{
@@ -624,7 +634,11 @@ fn Walk(comptime Q: type) type {
                             result = try w.t.truth(.not, in, try w.t.int(0));
                         },
                         .neg => if (w.integer(t)) {
-                            result = try w.arithmetic(.sub, try w.t.int(0), in, t);
+                            // The check of `-x` comes before it, where there is one, and has said that `x` is not the least.
+                            w.t.ask();
+                            const least = w.typeRange(t).lo;
+                            const fits = w.t.range(&w.now.facts, in, terms.Terms.deep).lo > least or w.t.misses(&w.now.facts, in, least);
+                            if (fits) result = try w.arithmetic(.sub, try w.t.int(0), in, t);
                         },
                         .ptr_metadata => result = try w.length(in, t),
                     }
