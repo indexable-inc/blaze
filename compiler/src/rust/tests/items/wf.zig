@@ -868,6 +868,27 @@ test "rust.items a binder that binds nothing in a lifetime bound changes nothing
 }
 
 // Every row was run through the pinned rustc.
+test "rust.items an impl repeats the lifetime clauses of an associated type" {
+    const pre = " struct Cu<'t>(&'t u8); struct Db<'d>(&'d u8); struct Ow<T>(T); trait Pl<'t>{} impl<'t> Pl<'t> for Cu<'t>{} impl<'t> Pl<'t> for u8{} trait Mk{} impl Mk for u8{} trait Ls{type X;} impl Ls for u8{type X=u8;} trait Gn{type C<'t> where Self:'t;} trait Gm{type C<'t>:Mk where Self:'t;} trait Gp{type C<'t>:Pl<'t> where Self:'t;} trait Gz{type C<'t>:Ls<X=u8> where Self:'t;} trait Go{type C<'t>:'t where Self:'t;} trait Gd<'d>{type C<'t>:Mk where 'd:'t;} trait Gt{type C<T>:Mk where T:Mk;} trait Gs{type C<'t> where Self:'t; fn g<'t>(&'t self)->Self::C<'t>;} trait Gy{type C<'t>:?Sized where Self:'t;} ";
+    inline for (.{
+        .{ "impl<'s> Gn for &'s u8{type C<'t>=u8;}", "E0477" },
+        .{ "impl<'s> Gm for &'s u8{type C<'t>=u8;}", "E0477" },
+        .{ "impl<'s> Gm for &'s u8{type C<'t>=u8 where Self:'t;}", null },
+        .{ "impl<'s> Gm for &'s u8{type C<'t>=u8 where 's:'t;}", null },
+        .{ "impl<'s> Gp for &'s u8{type C<'t>=Cu<'t>;}", "E0477" },
+        .{ "impl<'s> Gd<'s> for u8{type C<'t>=u8;}", "E0478" },
+        .{ "impl<'s> Gd<'s> for u8{type C<'t>=u8 where 's:'t;}", null },
+        .{ "impl Gm for u8{type C<'t>=u8;}", null },
+        .{ "impl<T> Gm for Ow<T>{type C<'t>=u8;}", "E0309" },
+        .{ "impl<T> Gm for Ow<T>{type C<'t>=u8 where T:'t;}", null },
+        .{ "impl<T:'static> Gm for Ow<T>{type C<'t>=u8;}", null },
+        .{ "impl<T:Ls> Gm for (T,T::X){type C<'t>=u8 where Self:'t;}", null },
+        .{ "impl<T:Ls> Gm for (T,T::X){type C<'t>=u8 where T:'t,T::X:'t;}", null },
+        .{ "trait Hd{type C<'t>=u8 where Self:'t;} impl<'s> Hd for &'s u8{}", null },
+    }) |row| try table(&.{.{ pre ++ row[0], row[1] }});
+}
+
+// Every row was run through the pinned rustc.
 test "rust.items an object has its own traits already, and a foreign function has one symbol" {
     const pre = " trait Kn{} trait Up:Kn{} trait Nn{fn n(&self);} trait Gn<T>{} trait Gp:Gn<u8>{} ";
     inline for (.{
