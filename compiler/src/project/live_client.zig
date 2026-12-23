@@ -87,6 +87,10 @@ pub const Client = struct {
         try f.put(u32, limits.output);
         const fd = self.requester orelse return self.exchange();
         try f.send(self.input);
+        return self.guarded(fd);
+    }
+    fn guarded(self: *Client, fd: c_int) !Reply {
+        const f = self.frame;
         const lost = try disconnected(fd, self.output, -1);
         if (lost) {
             try self.request(.cancel);
