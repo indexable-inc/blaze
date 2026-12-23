@@ -5,7 +5,7 @@
 #   curl -fsSL https://ix.dev/blaze | sh -s -- --version 0.20261222.0
 #
 #   --version V    this release and not the latest (or BLAZE_VERSION)
-#   --minimal      only the programs: no PATH line, completions or manual (or BLAZE_MINIMAL=1)
+#   --minimal      leave PATH alone (or BLAZE_MINIMAL=1)
 #
 # It needs curl and tar, asks nothing, and replaces an older blaze. The archive is unpacked while
 # it downloads, a stalled download resumes where it stopped, and nothing is installed until the
@@ -69,7 +69,7 @@ main() {
     download
     install_files
     say "Installed blaze $version in $bin"
-    [ -n "$minimal" ] || finish
+    [ -n "$minimal" ] || add_to_path
     next_steps
 }
 
@@ -153,13 +153,6 @@ install_files() {
     for old in "$bin"/blaze-[0-9]*; do
         [ "$old" = "$bin/blaze-$version" ] || rm -f "$old"
     done
-    # Compiler inputs, named by their contents, so one that is there already is the same.
-    if [ -d "$from/toolchain" ]; then
-        mkdir -p "$home/toolchain"
-        for file in "$from/toolchain"/*; do
-            [ -e "$home/toolchain/${file##*/}" ] || mv "$file" "$home/toolchain/"
-        done
-    fi
     for file in "$from"/*; do
         [ ! -f "$file" ] || mv -f "$file" "$bin/"
     done
@@ -167,14 +160,9 @@ install_files() {
         fail "blaze is installed, but does not run on this machine." "$(cat "$tmp/error")"
 }
 
-finish() {
-    "$bin/blaze" completions --install >/dev/null 2>&1 || say "note: shell completions were not installed"
-    "$bin/blaze" man --install >/dev/null 2>&1 || say "note: manual pages were not installed"
-    case ":${PATH:-}:" in *":$bin:"*) ;; *) add_to_path ;; esac
-}
-
 # One line in the login shell's own startup file, added once.
 add_to_path() {
+    case ":${PATH:-}:" in *":$bin:"*) return 0 ;; esac
     shown=$bin
     case "$bin" in "$HOME"/*) shown="\$HOME/${bin#"$HOME"/}" ;; esac
     case "$bin" in *[!a-zA-Z0-9_./+@-]*) return 0 ;; esac
