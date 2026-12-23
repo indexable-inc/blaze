@@ -14,10 +14,8 @@ repository.workspace = true
 doctest = false
 
 [features]
-rustc-dep-of-std = ["dep:core"]
-
-[dependencies]
-core = { package = "rustc-std-workspace-core", version = "1.0", optional = true }
+# Keep the feature for callers. The compiler supplies core.
+rustc-dep-of-std = []
 
 # No dependencies: `core` only. The `libc` crate is the tests' oracle (the number table, the
 # constants, the struct layouts, the same call made both ways) and is never linked into a build
