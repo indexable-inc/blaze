@@ -720,16 +720,26 @@ fn runMade(a: A, io: Io, made: Made, asked: TestOptions, args: []const S, w: *Io
         };
         try w.print("running {s}\n", .{file});
         try w.flush();
-        const folder = try passed.room(a, io, file);
-        defer Io.Dir.cwd().deleteTree(io, folder) catch |err| std.debug.print("not removed: {s}: {t}\n", .{ folder, err });
-        try passed.tell(a, io, file, p, folder);
-        const said = try confined.run(a, io, .{ .package = if (made.alone) null else made.dir, .test_of = made.started, .told = folder, .quiet = asked.quiet }, file, args);
-        if (p) |*x| passed.learn(a, io, file, x, folder) catch |err| {
-            try passed.forget(a, io, file);
-            try w.print("the next run runs all of these again, because what passed is not written: {t}\n", .{err});
-        };
-        if (p == null and said != 0) try passed.forget(a, io, file);
-        if (status == 0) status = said;
+        var retries: passed.Retries = .{};
+        while (true) {
+            const folder = try passed.room(a, io, file);
+            defer Io.Dir.cwd().deleteTree(io, folder) catch |err| std.debug.print("not removed: {s}: {t}\n", .{ folder, err });
+            try passed.tell(a, io, file, p, folder, &retries);
+            const said = try confined.run(a, io, .{ .package = if (made.alone) null else made.dir, .test_of = made.started, .told = folder, .quiet = asked.quiet }, file, args);
+            if (said == 86) if (try retries.retry(a, io, file, p, folder)) |name| {
+                try w.print("{s} held up another thread and will run every time. Retrying with the system scheduler.\n", .{name});
+                try w.flush();
+                continue;
+            };
+            if (retries.failed or (p == null and said != 0)) {
+                try passed.forget(a, io, file);
+            } else if (p) |*x| passed.learn(a, io, file, x, folder) catch |err| {
+                try passed.forget(a, io, file);
+                try w.print("the next run runs all of these again, because what passed is not written: {t}\n", .{err});
+            };
+            if (status == 0) status = if (retries.failed) 101 else said;
+            break;
+        }
     }
     return status;
 }
