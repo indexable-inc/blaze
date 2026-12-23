@@ -769,7 +769,6 @@ test "ir.effects dead calls through wrappers keep traps, reads, writes, cycles a
         if (case == .indirect or case == .recursive) try t.expect(!wrapper.nounwind);
         _ = try opt.optimizeModuleWithOptions(a, &m, .{ .level = .dev });
         try opt.validateModule(a, &m);
-        try t.expectEqual(0, m.callee_attrs.len);
         const ops = m.functions.items[0].insts.items(.op);
         try t.expectEqual(case != .pure, std.mem.findScalar(Op, ops, .call) != null);
         try t.expect(std.mem.findScalar(Op, ops, .udiv) != null);

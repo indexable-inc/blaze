@@ -20,10 +20,10 @@ fn earlier(nums: []const u32, a: u32, b: u32) bool {
 
 /// Scratch is reset by the caller between passes.
 pub fn runLicmWithScratch(a: Allocator, func: *ssa.Function, scratch: Allocator) !bool {
-    return runLicmWithModule(a, func, scratch, null);
+    return runLicmWithFacts(a, func, scratch, &.{});
 }
 
-pub fn runLicmWithModule(_: Allocator, func: *ssa.Function, scratch: Allocator, module: ?*const ssa.Module) !bool {
+pub fn runLicmWithFacts(_: Allocator, func: *ssa.Function, scratch: Allocator, callees: ssa.CalleeFacts) !bool {
     const blocks = func.blocks.items;
     if (blocks.len < 2) return false;
     // Cold-block layout creates backward edges even in acyclic functions.
@@ -81,7 +81,7 @@ pub fn runLicmWithModule(_: Allocator, func: *ssa.Function, scratch: Allocator, 
         const members = body[0..count];
         // Movable instructions never write. The dense scan remains valid
         // after an enclosing loop has lifted some of the original loads.
-        const writes = @import("memory_ssa.zig").LoopWrites.collect(func, members, module);
+        const writes = @import("memory_ssa.zig").LoopWrites.collect(func, members, callees);
         const read_only = writes != null and writes.?.len == 0;
 
         // Dominators precede uses in RPO. Phis never move, so one sweep

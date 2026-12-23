@@ -273,7 +273,7 @@ const Match = struct {
 /// Checks if a loop body `members` is observationally read-only (no external
 /// memory mutations, syscalls, atomics, or non-local stores) and has no exits
 /// outside `members` except `header -> exit` (and `noreturn_` cold panic blocks).
-fn bodyIsReadOnly(f: *const F, members: []const u32, inside: l1.DenseBitset, header: u32, exit: u32, module: ?*const ssa.Module) bool {
+fn bodyIsReadOnly(f: *const F, members: []const u32, inside: l1.DenseBitset, header: u32, exit: u32, callees: ssa.CalleeFacts) bool {
     const blocks = f.blocks.items;
     const ops = f.insts.items(.op);
     const auxs = f.insts.items(.aux);
@@ -285,7 +285,7 @@ fn bodyIsReadOnly(f: *const F, members: []const u32, inside: l1.DenseBitset, hea
             if (to == NONE or inside.get(to)) continue;
             if (b == header and to == exit) continue;
             // Allow an edge to a cold noreturn/trap block (never returns to loop).
-            if (!f.isColdBlock(to, module) and f.terminator(to).op != .trap) return false;
+            if (!f.isColdBlock(to, callees) and f.terminator(to).op != .trap) return false;
         }
         for (blk.inst_start + 1..blk.inst_end) |i_usize| {
             const i: u32 = @intCast(i_usize);
@@ -297,10 +297,9 @@ fn bodyIsReadOnly(f: *const F, members: []const u32, inside: l1.DenseBitset, hea
                 .fadd, .fsub, .fmul, .fdiv, .fcmp_eq, .fcmp_ne, .fcmp_lt, .fcmp_le, .fneg, .fsqrt, .reinterpret, .float_resize, .u64_to_f64, .i64_to_f64, .f64_to_u64, .f64_to_i64 => {},
                 .load8, .load16, .load32, .load64, .memchr, .v128 => {},
                 .call => {
-                    const mod = module orelse return false;
                     const target = auxs[i];
-                    if (target >= mod.callee_attrs.len) return false;
-                    const ca = mod.callee_attrs[target];
+                    if (target >= callees.len) return false;
+                    const ca = callees[target];
                     if (ca.noreturn_) continue;
                     // Reject calls returning via sret/pair64 (writes caller memory).
                     if (f.insts.items(.ty)[i].isPair()) return false;
@@ -313,7 +312,7 @@ fn bodyIsReadOnly(f: *const F, members: []const u32, inside: l1.DenseBitset, hea
     return true;
 }
 
-fn matchLoop(f: *const F, h: u32, tree: *const dom.DomInfo, module: ?*const ssa.Module, scratch: A) !?Match {
+fn matchLoop(f: *const F, h: u32, tree: *const dom.DomInfo, callees: ssa.CalleeFacts, scratch: A) !?Match {
     const blocks = f.blocks.items;
     const ops = f.insts.items(.op);
     const l = scev.analyze(f, h) orelse return null;
@@ -405,7 +404,7 @@ fn matchLoop(f: *const F, h: u32, tree: *const dom.DomInfo, module: ?*const ssa.
     if (acc_count == 0) return null;
 
     // Verify no loop-body instructions have external side effects.
-    if (!bodyIsReadOnly(f, members, inside, h, l.exit, module)) return null;
+    if (!bodyIsReadOnly(f, members, inside, h, l.exit, callees)) return null;
 
     // Verify no loop-defined value is used outside members unless it is an acc.phi
     // used strictly in blocks dominated by l.exit.
@@ -513,17 +512,17 @@ fn rewriteOutsideUses(f: *F, tree: *const dom.DomInfo, exit: u32, old_v: Id, new
 }
 
 pub fn run(a: A, f: *F, scratch: A) !bool {
-    return runWithModule(a, f, scratch, null);
+    return runWithFacts(a, f, scratch, &.{});
 }
 
-pub fn runWithModule(a: A, f: *F, scratch: A, module: ?*const ssa.Module) !bool {
+pub fn runWithFacts(a: A, f: *F, scratch: A, callees: ssa.CalleeFacts) !bool {
     const blocks = f.blocks.items;
     if (blocks.len < 4 or f.insts.len > 4096) return false;
     var tree = try dom.computeDominators(scratch, f);
     defer tree.deinit(scratch);
 
     for (tree.rpo_order[1..]) |h| {
-        const m = try matchLoop(f, h, &tree, module, scratch) orelse continue;
+        const m = try matchLoop(f, h, &tree, callees, scratch) orelse continue;
         const n_const = literal(f, m.bound);
         const exact_divisible = if (n_const) |nc| (nc % m.period == 0) else false;
 

@@ -249,21 +249,13 @@ pub const Function = struct {
         return i + 1 < ops.len and ops[i + 1] == .unwind;
     }
 
-    pub fn isColdBlock(self: *const Function, blk_id: BlockId, module_opt: ?*const Module) bool {
+    pub fn isColdBlock(self: *const Function, blk_id: BlockId, callees: CalleeFacts) bool {
         const blk = self.blocks.items[blk_id];
         const ops = self.insts.items(.op);
         const auxs = self.insts.items(.aux);
         for (blk.inst_start..blk.inst_end) |i| {
             if (ops[i] == .syscall and auxs[i] == 1) return true;
-            if (ops[i] == .call) {
-                const module = module_opt orelse continue;
-                if (auxs[i] < module.callee_attrs.len) {
-                    if (module.callee_attrs[auxs[i]].cold) return true;
-                    continue;
-                }
-                const funcs = module.functions.items;
-                if (auxs[i] < funcs.len and funcs[auxs[i]].attrs.cold) return true;
-            }
+            if (ops[i] == .call and auxs[i] < callees.len and callees[auxs[i]].cold) return true;
         }
         return false;
     }
@@ -451,9 +443,10 @@ pub const Threads = struct {
     }
 };
 
+/// Indexed by direct call target. Missing entries give no guarantees.
+pub const CalleeFacts = []const Attributes;
+
 pub const Module = struct {
-    /// Immutable during a parallel optimization batch. Workers replace whole functions.
-    callee_attrs: []const Attributes = &.{},
     threads: Threads = .{},
     functions: std.ArrayListUnmanaged(Function) = .empty,
     /// Set if a panic unwinds: the function that the system's unwinder asks what a frame with landing pads

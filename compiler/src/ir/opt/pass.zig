@@ -5,7 +5,6 @@ const l1 = @import("../../l1_frontier.zig");
 const IrType = ssa.IrType;
 const Inst = ssa.Inst;
 const Function = ssa.Function;
-const Module = ssa.Module;
 const ValueId = ssa.ValueId;
 const BlockId = ssa.BlockId;
 const NONE = ssa.NONE;
@@ -25,7 +24,7 @@ const DevConst = @import("scalar.zig").DevConst;
 // Dominator-Scoped Acyclic E-Graph (aegraph) + GVN / Fold / Strength-Red / DCE
 // ============================================================================
 
-pub fn optimizePass(comptime level: OptLevel, allocator: Allocator, func: *Function, scratch: Allocator, module_opt: ?*const Module, hot_cold_layout: bool) !OptStats {
+pub fn optimizePass(comptime level: OptLevel, allocator: Allocator, func: *Function, scratch: Allocator, callees: ssa.CalleeFacts, hot_cold_layout: bool) !OptStats {
     const release = level == .release;
     var stats: OptStats = .{};
     const orig_n = func.insts.len;
@@ -251,7 +250,7 @@ pub fn optimizePass(comptime level: OptLevel, allocator: Allocator, func: *Funct
     try scalar.flatten();
 
     // Run O(n) Dead Code Elimination + Compaction (integrating any hoisted constants at block 0).
-    const removed = try compactAndDce(allocator, scratch, func, local, hoisted_consts.items, canonical[0 .. orig_n + hoisted_consts.items.len], has_stack_alloc, module_opt, if (release) dom else null, hot_cold_layout, &stats);
+    const removed = try compactAndDce(allocator, scratch, func, local, hoisted_consts.items, canonical[0 .. orig_n + hoisted_consts.items.len], has_stack_alloc, callees, if (release) dom else null, hot_cold_layout, &stats);
     stats.dce_removed = removed;
     return stats;
 }

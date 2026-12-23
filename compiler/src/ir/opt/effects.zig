@@ -5,7 +5,7 @@ const Attrs = ssa.Attributes;
 
 /// An explicit stack bounds depth even for long call chains. An edge to an
 /// unfinished ancestor sees no guarantees, so cycles cannot prove themselves.
-pub fn infer(a: std.mem.Allocator, module: *const ssa.Module) ![]const Attrs {
+pub fn infer(a: std.mem.Allocator, module: *const ssa.Module) !ssa.CalleeFacts {
     const funcs = module.functions.items;
     const facts = try a.alloc(Attrs, funcs.len);
     errdefer a.free(facts);
@@ -45,7 +45,7 @@ pub fn infer(a: std.mem.Allocator, module: *const ssa.Module) ![]const Attrs {
     return facts;
 }
 
-fn analyze(f: *const ssa.Function, facts: []const Attrs, unknown: Attrs) Attrs {
+fn analyze(f: *const ssa.Function, facts: ssa.CalleeFacts, unknown: Attrs) Attrs {
     if (f.machine != null or f.blocks.items.len == 0 or f.convention != .system or f.ret_type.isPair()) return unknown;
     var out = unknown;
     out.pure = true;

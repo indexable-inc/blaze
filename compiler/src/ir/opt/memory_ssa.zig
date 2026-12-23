@@ -208,7 +208,7 @@ pub const LoopWrites = struct {
     defs: [8]Access = undefined,
     len: usize = 0,
 
-    pub fn collect(f: *const ssa.Function, members: []const u32, module: ?*const ssa.Module) ?LoopWrites {
+    pub fn collect(f: *const ssa.Function, members: []const u32, callees: ssa.CalleeFacts) ?LoopWrites {
         var writes = LoopWrites{};
         const ops = f.insts.items(.op);
         const auxs = f.insts.items(.aux);
@@ -219,9 +219,8 @@ pub const LoopWrites = struct {
                 if (op == .memchr) continue;
                 if (!op.isSideEffecting()) continue;
                 if (op == .call) {
-                    const mod = module orelse return null;
                     const target = auxs[i];
-                    if (target < mod.callee_attrs.len and (mod.callee_attrs[target].readonly or mod.callee_attrs[target].noreturn_)) continue;
+                    if (target < callees.len and (callees[target].readonly or callees[target].noreturn_)) continue;
                     return null;
                 }
                 if (!op.isStore()) return null;

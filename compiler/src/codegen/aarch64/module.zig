@@ -122,7 +122,7 @@ const CompileBatch = struct {
         if (batch.failures[id] != null) return;
         const f = &batch.module.functions.items[idx];
         if (batch.pending) |dirty| {
-            if (dirty[idx]) opt.finish(batch.output.allocator(), @constCast(batch.module), idx, core) catch |err| {
+            if (dirty[idx]) opt.finish(batch.output.allocator(), f, core) catch |err| {
                 batch.failures[id] = err;
                 return;
             };
