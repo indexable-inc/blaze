@@ -14,11 +14,8 @@ use blaze_sim::{Config, Tape};
 
 use super::{Plant, check, control, path, root};
 use crate::{Key, Kv};
-use blaze_runtime::{
-    Cx,
-    fs::ReadWrite,
-    io::{Io, Limits, SimWorld},
-};
+use blaze_runtime::{Cx, io::{Io, Limits, SimWorld}};
+use blaze_entry::fs::ReadWrite;
 
 const KEYS: [&str; 4] = ["alpha", "beta", "gamma.v2", "never"];
 
@@ -91,7 +88,7 @@ fn run(plan: &Plan, plant: Plant) -> Result<(), String> {
     world.faults = Faults { max_latency: Duration::from_micros(plan.latency_us), ..Faults::default() };
     let io = Io::simulated(world);
     let cx = root(&io);
-    let fs = blaze_runtime::fs::Fs::need(&io).map_err(|e| format!("harness: {e}"))?;
+    let fs = blaze_entry::fs::Fs::need(&io).map_err(|e| format!("harness: {e}"))?;
     let dir = fs.open_dir(&cx, &path("store")).map_err(|e| format!("harness: {e}"))?;
     let mut kv = Kv::beneath(&dir);
     kv.unsynced = plant == Plant::KvPutUnsynced;

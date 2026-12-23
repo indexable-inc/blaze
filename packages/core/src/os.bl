@@ -30,7 +30,7 @@ pub struct Os {
 static OS: Os = Os { _only_here: () };
 
 impl Os {
-    /// The process's root, for the program's entry only: `blaze_runtime::rt::run`, `rt::launch` and
+    /// The process's root, for the program's entry only: `blaze_runtime::rt::run_with`, `blaze_entry::entry::launch_with` and
     /// `guest::start`'s caller in the runtime, a plain binary's `fn main`. A library never calls it.
     /// It takes `&Os` from its caller.
     #[inline]

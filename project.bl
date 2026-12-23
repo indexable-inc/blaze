@@ -120,6 +120,7 @@ older: (
         "ecs-wasm",
         "ed25519",
         "edit-applier",
+        "entry",
         "enum_int",
         "error",
         "error-chain",
