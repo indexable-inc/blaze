@@ -102,6 +102,25 @@ test "rust.items a Copy impl needs every field to be Copy" {
     }) |case| try expectItems(.rust2024, defs ++ case[0], case[1]);
 }
 
+// Every row was run through the pinned rustc.
+test "rust.items a Copy impl needs every field to be Copy for its lifetimes" {
+    const defs = lang ++ "struct F<'l>(&'l ()); impl Copy for F<'static>{} trait Q{} impl Q for &'static u8{} struct G<T>(T); impl<T:Q+Copy> Copy for G<T>{} struct T2<'a,'b>(&'a u8,&'b u8); impl<'a> Copy for T2<'a,'a>{} ";
+    inline for (.{
+        .{ "struct B<'l>(F<'l>); impl<'l> Copy for B<'l>{}", "E0204" },
+        .{ "struct B<'l>(F<'l>); impl Copy for B<'static>{}", null },
+        .{ "struct B<'l>(F<'l>); impl<'l> Copy for B<'l> where 'l:'static{}", null },
+        .{ "struct B<'l>(F<'l>); impl<'l> Copy for B<'l> where F<'l>:Copy{}", null },
+        .{ "struct B(F<'static>); impl Copy for B{}", null },
+        .{ "struct B<'l>(G<&'l u8>); impl<'l> Copy for B<'l>{}", "E0204" },
+        .{ "struct B(G<&'static u8>); impl Copy for B{}", null },
+        .{ "struct B<'l>(&'l F<'l>); impl<'l> Copy for B<'l>{}", null },
+        .{ "struct B<'l>(T2<'l,'l>); impl<'l> Copy for B<'l>{}", null },
+        .{ "struct B<'l,'m>(T2<'l,'m>); impl<'l,'m> Copy for B<'l,'m>{}", "E0204" },
+        .{ "struct B<'l,'m>(T2<'l,'m>); impl<'l> Copy for B<'l,'l>{}", null },
+        .{ "struct B<'l,'m>(T2<'l,'m>); impl<'l:'m,'m:'l> Copy for B<'l,'m>{}", null },
+    }) |case| try expectItems(.rust2024, defs ++ case[0], case[1]);
+}
+
 test "rust.items a Drop impl covers a whole type of its crate" {
     const dep = "#[lang=\"sized\"] pub trait Sized{} #[lang=\"copy\"] pub trait Copy{} impl Copy for u8{} #[lang=\"drop\"] pub trait Drop{fn drop(&mut self);} pub trait Clone{} pub struct V<T>(T); #[fundamental] pub struct Pin<T>(T);";
     const defs = "use dep::*; struct A; struct N<T>(T); trait Q{type X;} trait Z:Q{} ";
