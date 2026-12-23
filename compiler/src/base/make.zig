@@ -491,9 +491,13 @@ const Make = struct {
     // -- reading
 
     fn load(m: *Make, name: S) Error!bool {
-        const fd = tool.open(m.a, name, .{}) orelse return false;
-        defer _ = c.close(fd);
-        const text = tool.slurp(m.a, fd) catch |err| return if (err == error.OutOfMemory) error.OutOfMemory else m.fail("{s}: cannot read", .{name});
+        const text = if (eql(name, "-")) try m.t.read(name) orelse return false else blk: {
+            const fd = tool.open(m.a, name, .{}) orelse return false;
+            defer _ = c.close(fd);
+            break :blk tool.slurp(m.a, fd) catch |err| return if (err == error.OutOfMemory) error.OutOfMemory else m.fail("{s}: cannot read", .{name});
+        };
+        // It is there only once, and a second turn reads it again.
+        if (eql(name, "-")) m.t.input = text;
         const file = m.file;
         const line = m.line;
         defer {
