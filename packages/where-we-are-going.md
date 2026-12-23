@@ -17,6 +17,15 @@ Many small packages, each one idea, all our own. They find each other by name th
 - **The latest Blaze everywhere**, moved by the compiler's own rewrite. Then the edition names go. [How](/compiler/design/one-blaze.md)
 - **No macros of our own.** 169 `macro_rules!` in 76 files on 2026-12-23. [What replaces them](/compiler/design/without-macros.md)
 - **Less to write.** An allocator that is clear from the code is not written. A promise such as `nopanic` is said once for a package or module. A value ends in one way, `End`. [How](/compiler/design/end-of-a-value.md)
+- **Words that say nothing go.** Counted in our packages on 2026-12-23, to be removed from Blaze and from the code by `project.upgrade`, one after the other, the most frequent first:
+  - `pub` (73,000): everything can be used. `sealed` protects an invariant.
+  - `use` lines (19,000) and `mod` lines (2,600): a name is found where it is unique, and a file is a module.
+  - `#[inline]` (13,000): the optimizer decides from what it knows of the callers. Where it decides badly, fix it there.
+  - `#[derive]` (10,000): comparing, printing and hashing follow from the fields. A type says only where it differs.
+  - Declared lifetimes (8,400) where the body shows them.
+  - `#[must_use]` (2,400): an unused result is an error for every function, and `_ =` says that it is meant.
+  - `async`, `await` and `Pin` (300): every function can wait, and that is an effect.
+  - `as` between numbers (800), `ref` in patterns (740), `static mut` (16): each has one clear replacement.
 - **Each package in the form of the newest language.** The change that builds a feature also moves the packages to it. In work: options as named arguments with defaults, no builder that only collects them and no bare `true` in a call; methods that borrow only the fields they use, so no `mem::take` or clone to please the checker; a condition where one line says what is right, such as `decode(encode(x)) == x`; one recorder for every capability in place of hand-written fakes. When these are in, each package is read once as a whole and written the way it would be written new.
 - **Nothing from outside.** What is left is listed in [DEPENDENCIES.md](/packages/harness/DEPENDENCIES.md).
 
