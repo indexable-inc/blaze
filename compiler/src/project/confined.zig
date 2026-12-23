@@ -35,6 +35,7 @@ pub const May = struct {
     test_of: ?[]const S = null,
     /// The folder in which `passed.zig` talks with a harness.
     told: ?S = null,
+    deadline: ?u64 = null,
 };
 
 /// The program's status, or as in a shell 128 and the signal that ended it.
@@ -58,7 +59,7 @@ pub fn run(a: A, io: Io, may: May, file: S, args: []const S) !u8 {
         to.* = try cwd.realPathFileAlloc(io, p, a);
         try env.put(try std.mem.concat(a, u8, &.{ @import("../rust/package/units.zig").program_env, std.fs.path.basename(p) }), to.*);
     };
-    const whole: May = .{ .package = null, .read = reads.items, .write = writes.items, .net = may.net, .test_of = starts };
+    const whole: May = .{ .package = null, .read = reads.items, .write = writes.items, .net = may.net, .test_of = starts, .deadline = may.deadline };
     const home: ?S = if (starts != null and may.package != null) try cwd.realPathFileAlloc(io, may.package.?, a) else null;
     return switch (builtin.os.tag) {
         .macos => apple(a, io, whole, home, real, args, &env),
@@ -243,8 +244,13 @@ fn apple(a: A, io: Io, may: May, home: ?S, real: S, args: []const S, env: *const
     };
     try words.appendSlice(a, &.{ "-p", policy.written(), real });
     try words.appendSlice(a, args);
-    var child = try std.process.spawn(io, .{ .argv = words.items, .cwd = if (home) |p| .{ .path = p } else .inherit, .environ_map = env });
+    var child = try std.process.spawn(io, .{ .argv = words.items, .stdout = if (may.deadline != null) .ignore else .inherit, .stderr = if (may.deadline != null) .ignore else .inherit, .cwd = if (home) |p| .{ .path = p } else .inherit, .environ_map = env });
     defer child.kill(io);
+    if (may.deadline) |end| {
+        const status = try @import("weak.zig").wait(io, child.id.?, end);
+        child.id = null;
+        return status;
+    }
     return switch (try child.wait(io)) {
         .exited => |code| code,
         .signal => |sig| ended(@intCast(@backingInt(sig))),
@@ -396,6 +402,7 @@ fn landlock(a: A, io: Io, may: May, home: ?S, real: S, args: []const S, env: *co
             else => return error.ConfinedPipe,
         }
     };
+    if (told == 0) if (may.deadline) |end| return @import("weak.zig").wait(io, pid, end);
     var status: u32 = 0;
     while (true) switch (linux.errno(linux.waitpid(pid, @ptrCast(&status), 0))) {
         .SUCCESS => break,

@@ -141,6 +141,7 @@ comptime {
     _ = @import("project/settled.zig");
     _ = @import("project/shared.zig");
     _ = @import("project/verdicts.zig");
+    _ = @import("project/weak.zig");
     _ = @import("rust/body/check/calls.zig");
     _ = @import("rust/body/check/coroutine.zig");
     _ = @import("rust/body/check/ops.zig");

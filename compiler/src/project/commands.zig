@@ -600,6 +600,13 @@ pub fn runTests(io: Io, asked: TestOptions, args: []const S, w: *Io.Writer) !u8 
     const lease = try pool.acquirePool(io, try threads());
     // `keep` uses it too.
     defer lease.release();
+    if (asked.weak) {
+        if (args.len != 0) {
+            try w.writeAll("--weak needs the full test suite, without arguments after --\n");
+            return 1;
+        }
+        return @import("weak.zig").run(a, io, o, asked.limit orelse 50, lease.pool, w);
+    }
     const made = try make(a, io, try store(o), null, o, lease.pool, w);
     defer if (made.library) |l| keep(l, w);
     if (made.status != 0) return made.status;
@@ -642,13 +649,23 @@ pub const TestOptions = struct {
     rerun: bool = false,
     /// Says why a test runs every time.
     why: bool = false,
+    weak: bool = false,
+    limit: ?usize = null,
 
     /// Null when the words do not fit.
     pub fn parse(a: A, args: []const S) !?TestOptions {
         var o: TestOptions = .{};
         var rest: std.ArrayList(S) = .empty;
-        for (args) |arg| {
-            const flag = if (std.mem.eql(u8, arg, "--rerun")) &o.rerun else if (std.mem.eql(u8, arg, "--why")) &o.why else {
+        var i: usize = 0;
+        while (i < args.len) : (i += 1) {
+            const arg = args[i];
+            if (std.mem.eql(u8, arg, "--limit")) {
+                i += 1;
+                if (i == args.len or o.limit != null) return null;
+                o.limit = std.fmt.parseInt(usize, args[i], 10) catch return null;
+                continue;
+            }
+            const flag = if (std.mem.eql(u8, arg, "--weak")) &o.weak else if (std.mem.eql(u8, arg, "--rerun")) &o.rerun else if (std.mem.eql(u8, arg, "--why")) &o.why else {
                 try rest.append(a, arg);
                 continue;
             };
@@ -656,6 +673,8 @@ pub const TestOptions = struct {
             flag.* = true;
         }
         o.build = BuildOptions.parse(rest.items) orelse return null;
+        if (!o.weak and o.limit != null) return null;
+        if (o.weak and (o.build.output != null or o.build.bin != null or o.rerun)) return null;
         return o;
     }
 };
