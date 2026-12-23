@@ -815,18 +815,20 @@ fn overloaded(c: anytype, e: Expr) bool {
 }
 
 /// The last `hidden` parameters come from the scope of the call.
-fn arguments(c: anytype, e: Expr, args: hir.Range(Expr), sig: T, receiver: bool, hidden: u32, expected: ?T) anyerror!T {
+fn arguments(c: anytype, e: Expr, args: hir.Range(Expr), sig: T, skip: struct { receiver: bool = false, implicit: u32 = 0 }, expected: ?T) anyerror!T {
     const s = c.ts.get(try deferProjections(c, e, sig)).sig;
     const all = c.ts.items(s.tys);
     if (all.len == 0) return error.EmptySignature;
     const out = all[all.len - 1].term();
-    const outside = @as(usize, @intFromBool(receiver)) + hidden;
-    if (all.len - 1 < outside) return c.fault(e, .argument_count, .err, .err);
-    const inputs = all[@intFromBool(receiver) .. all.len - 1 - hidden];
+    const first: usize = @intFromBool(skip.receiver);
+    const result = all.len - 1;
+    if (result < first + skip.implicit) return c.fault(e, .argument_count, .err, .err);
+    const end = result - skip.implicit;
+    const inputs = all[first..end];
     if (if (s.flags.variadic) args.len < inputs.len else args.len != inputs.len)
         return c.fault(e, if (s.flags.variadic) .variadic_argument_count else if (overloaded(c, e)) .closure_argument_count else .argument_count, .err, .err);
     // `Pin::set(value: P::Target)`: an argument can need the type that the projection has already.
-    if (c.ts.flags(sig).has_alias) for (inputs, c.ts.items(c.ts.field(sig, .sig, .tys))[@intFromBool(receiver)..][0..inputs.len]) |x, declared|
+    if (c.ts.flags(sig).has_alias) for (inputs, c.ts.items(c.ts.field(sig, .sig, .tys))[first..][0..inputs.len]) |x, declared|
         if (c.ts.tag(declared.term()) == .alias and c.ts.tag(c.table.shallow(x.term())) == .infer) break try solve(c, false);
     // The expected result only suggests argument types: the result itself
     // can still coerce, as `Box::new(f)` does for `Box<dyn Fn()>`.
@@ -874,7 +876,7 @@ fn arguments(c: anytype, e: Expr, args: hir.Range(Expr), sig: T, receiver: bool,
         if (!promoted) return c.fault(a, .unpromoted_variadic, t, .err);
     }
     if (comptime @hasField(@TypeOf(c.*), "failures")) try several(c, e, values, before);
-    try given.fill(c, e, all[all.len - 1 - hidden .. all.len - 1]);
+    try given.fill(c, e, all[end..result]);
     return out;
 }
 
@@ -977,18 +979,18 @@ pub fn call(c: anytype, e: Expr, x: @FieldType(hir.Node, "call"), expected: ?T) 
             .fn_def => |f| {
                 c.resolution[@backingInt(e)] = .{ .item = .{ .def = f.def, .args = f.args } };
                 try calledConst(c, e, f.def, f.args);
-                return arguments(c, e, x.args, try signature(c, f.def, f.args), false, try given.implicit(c, f.def), expected);
+                return arguments(c, e, x.args, try signature(c, f.def, f.args), .{ .implicit = try given.implicit(c, f.def) }, expected);
             },
             inline .closure, .coroutine_closure => |cl| {
                 const found = try c.lambda.get(cl.def);
                 const m: ty.Mutability = if (found.kind == .fn_mut) .mut else .not;
                 if (found.known != .all) try @import("closure.zig").calledLater(c, cl.def, e, x.callee, callee) else if (found.kind != .fn_once) try borrowCallee(c, e, x.callee, callee, m);
                 c.resolution[@backingInt(e)] = .{ .item = .{ .def = cl.def, .args = cl.args } };
-                return arguments(c, e, x.args, found.signature.sig, false, 0, expected);
+                return arguments(c, e, x.args, found.signature.sig, .{}, expected);
             },
             .fn_ptr => |p| {
                 c.resolution[@backingInt(e)] = .builtin;
-                return arguments(c, e, x.args, try fold.erase(c.ts, p.sig), false, 0, expected);
+                return arguments(c, e, x.args, try fold.erase(c.ts, p.sig), .{}, expected);
             },
             .infer => return error.InferredCallee,
             .prim, .tuple, .array, .slice, .ptr => return c.fault(e, .not_callable, callee, .err),
@@ -1081,7 +1083,7 @@ fn callable(c: anytype, e: Expr, x: @FieldType(hir.Node, "call"), callee: T, exp
     // The object's signature names lifetimes, as a function pointer's does. Flow judges those.
     const all = try fold.erase(c.ts, try c.table.resolve(try solver.concat(c.ts, elems, &.{.of(.ty, out)})));
     const sig = try c.ts.make(.{ .sig = .{ .tys = all, .flags = .{}, .abi = .empty } });
-    return try arguments(c, e, x.args, sig, false, 0, expected);
+    return try arguments(c, e, x.args, sig, .{}, expected);
 }
 
 const Overloaded = struct { kind: ty.ClosureKind, inputs: T, parent: Def };
@@ -1112,7 +1114,7 @@ pub fn method(c: anytype, e: Expr, x: Method, expected: ?T) anyerror!T {
     const receiver = try known(c, try c.expr(x.receiver, null));
     if (receiver == T.err) return callUnknown(c, x.args);
     const sig = try select(c, e, x, receiver);
-    return arguments(c, e, x.args, sig, true, try given.implicit(c, c.resolution[@backingInt(e)].item.def), expected);
+    return arguments(c, e, x.args, sig, .{ .receiver = true, .implicit = try given.implicit(c, c.resolution[@backingInt(e)].item.def) }, expected);
 }
 
 /// The types that dereferencing a receiver gives, found as they are needed.
