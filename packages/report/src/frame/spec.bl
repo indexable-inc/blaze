@@ -29,7 +29,7 @@ const TINT: &str = "\x1b[0;38;2;118;134;156m";
 const LINK_END: &str = "\x1b]8;;\x1b\\";
 
 /// The owner's manifest, as it stood when he ran `blaze check`.
-const MANIFEST: &str = "[package]\nname = \"hello-world\"\nversion = \"0.1.0\"\nedition = \"blaze-2026.11\"\n\n[dependencies]\nbstd = { package = \"blaze-std\", path = \"/Volumes/Projects/blaze-macbuild-1112/packages/bstd\" }\n";
+const MANIFEST: &str = "[package]\nname = \"hello-world\"\nversion = \"0.1.0\"\nedition = \"blaze-2026.11\"\n\n[dependencies]\nints = { package = \"blaze-int\", path = \"/Volumes/Projects/blaze-macbuild-1112/packages/int/\" }\n";
 
 fn truecolor(width: u16) -> Caps {
     Caps { width, ..Caps::RICH }
@@ -69,8 +69,8 @@ fn finding<'a>(severity: Severity, rule: &'a str, message: &'a str, primary: Mar
 fn his(caps: Caps) -> String {
     let mut headline = Buffer::new(blaze_own::testing::heap().alloc());
     let mut label = Buffer::new(blaze_own::testing::heap().alloc());
-    let rule = must_ok(say_into(Area::Cli, 2, &["bstd"], &mut headline, &mut label), "rule 2 has words");
-    let start = at(MANIFEST, "bstd", 0);
+    let rule = must_ok(say_into(Area::Cli, 2, &["ints"], &mut headline, &mut label), "rule 2 has words");
+    let start = at(MANIFEST, "ints", 0);
     let primary = Mark { start, end: start + 4, label: label.as_str() };
     let mut dependency = finding(Severity::Error, rule, headline.as_str(), primary);
     dependency.item = None;
@@ -85,7 +85,7 @@ fn same(name: &str, got: &str, want: &str) {
 fn caller_owned_output_appends_the_same_frame() {
     let alloc = blaze_own::testing::heap().alloc();
     let source = Source { shown: "Cargo.toml", absolute: "", text: MANIFEST.as_bytes(), first_line: 0 };
-    let problem = finding(Severity::Error, "test", "missing", span(MANIFEST, "bstd", "here"));
+    let problem = finding(Severity::Error, "test", "missing", span(MANIFEST, "ints", "here"));
     let input = Input { findings: &[problem], sources: &[source], link: LINK_FILE, fixes: Fixes::ByHand, ids: &[] };
     let expected = draw("Cargo.toml", "", MANIFEST, problem, ansi(80));
     with alloc = alloc {
@@ -102,10 +102,10 @@ fn caller_owned_output_appends_the_same_frame() {
 fn his_finding_at_80() {
     let link = "\x1b]8;;file:///work/hello/Cargo.toml\x1b\\";
     let want = [
-        ERROR, "error  ", R, "this build of blaze cannot read the dependency ", D, "`", B, "bstd", D, "` ", R, "yet\n",
+        ERROR, "error  ", R, "this build of blaze cannot read the dependency ", D, "`", B, "ints", D, "` ", R, "yet\n",
         "  ", D, "╭─ ", link, R, "Cargo.toml", D, ":7:1", LINK_END, R, "\n",
         D, "6 │ [dependencies]", R, "\n",
-        D, "7 │ ", SPAN, "bstd", R, " ", D, "= { ", R, "package ", D, "= ", TINT, "\"blaze-std\"", D, ", ", R, "path ", D, "= ",
+        D, "7 │ ", SPAN, "ints", R, " ", D, "= { ", R, "package ", D, "= ", TINT, "\"blaze-int\"", D, ", ", R, "path ", D, "= ",
         TINT, "\"/Volumes/Projects/blaze-macbuild-11", D, "…", R, "\n",
         "  ", D, "│ ╰─ ", RED, "nothing this package gets from it is checked", R, "\n",
         "  ", D, "╰─ blaze explain dependency-not-read", R, "\n",
@@ -114,10 +114,10 @@ fn his_finding_at_80() {
     same("truecolor 80", &his(truecolor(80)), &want);
 
     let want = [
-        ERROR, "error  ", R, "this build of blaze cannot read the dependency ", D, "`", B, "bstd", D, "` ", R, "yet\n",
+        ERROR, "error  ", R, "this build of blaze cannot read the dependency ", D, "`", B, "ints", D, "` ", R, "yet\n",
         "  ", D, "╭─ ", R, "Cargo.toml", D, ":7:1", R, "\n",
         D, "6 │ [dependencies]", R, "\n",
-        D, "7 │ ", B, "bstd ", D, "= { ", R, "package ", D, "= \"blaze-std\", ", R, "path ", D,
+        D, "7 │ ", B, "ints ", D, "= { ", R, "package ", D, "= \"blaze-int\", ", R, "path ", D,
         "= \"/Volumes/Projects/blaze-macbuild-11…", R, "\n",
         "  ", D, "│ ", RED, "^^^^", R, "\n",
         "  ", D, "│ ╰─ ", RED, "nothing this package gets from it is checked", R, "\n",
@@ -127,10 +127,10 @@ fn his_finding_at_80() {
     same("16 colours 80", &his(ansi(80)), &want);
 
     let want = "\
-error  this build of blaze cannot read the dependency `bstd` yet
+error  this build of blaze cannot read the dependency `ints` yet
   ╭─ Cargo.toml:7:1
 6 │ [dependencies]
-7 │ bstd = { package = \"blaze-std\", path = \"/Volumes/Projects/blaze-macbuild-11…
+7 │ ints = { package = \"blaze-int\", path = \"/Volumes/Projects/blaze-macbuild-11…
   │ ^^^^
   │ ╰─ nothing this package gets from it is checked
   ╰─ blaze explain dependency-not-read
@@ -138,16 +138,16 @@ error  this build of blaze cannot read the dependency `bstd` yet
     same("plain 80", &his(plain(80)), want);
 }
 
-/// At 60 the message would leave `yet` alone on its row: `bstd` comes down with it.
+/// At 60 the message would leave `yet` alone on its row: `ints` comes down with it.
 #[test]
 fn his_finding_at_60() {
     let link = "\x1b]8;;file:///work/hello/Cargo.toml\x1b\\";
     let want = [
         ERROR, "error  ", R, "this build of blaze cannot read the dependency\n",
-        "       ", D, "`", B, "bstd", D, "` ", R, "yet\n",
+        "       ", D, "`", B, "ints", D, "` ", R, "yet\n",
         "  ", D, "╭─ ", link, R, "Cargo.toml", D, ":7:1", LINK_END, R, "\n",
         D, "6 │ [dependencies]", R, "\n",
-        D, "7 │ ", SPAN, "bstd", R, " ", D, "= { ", R, "package ", D, "= ", TINT, "\"blaze-std\"", D, ", ", R, "path ", D, "= ",
+        D, "7 │ ", SPAN, "ints", R, " ", D, "= { ", R, "package ", D, "= ", TINT, "\"blaze-int\"", D, ", ", R, "path ", D, "= ",
         TINT, "\"/Volumes/Projec", D, "…", R, "\n",
         "  ", D, "│ ╰─ ", RED, "nothing this package gets from it is checked", R, "\n",
         "  ", D, "╰─ blaze explain dependency-not-read", R, "\n",
@@ -157,10 +157,10 @@ fn his_finding_at_60() {
 
     let want = [
         ERROR, "error  ", R, "this build of blaze cannot read the dependency\n",
-        "       ", D, "`", B, "bstd", D, "` ", R, "yet\n",
+        "       ", D, "`", B, "ints", D, "` ", R, "yet\n",
         "  ", D, "╭─ ", R, "Cargo.toml", D, ":7:1", R, "\n",
         D, "6 │ [dependencies]", R, "\n",
-        D, "7 │ ", B, "bstd ", D, "= { ", R, "package ", D, "= \"blaze-std\", ", R, "path ", D, "= \"/Volumes/Projec…", R, "\n",
+        D, "7 │ ", B, "ints ", D, "= { ", R, "package ", D, "= \"blaze-int\", ", R, "path ", D, "= \"/Volumes/Projec…", R, "\n",
         "  ", D, "│ ", RED, "^^^^", R, "\n",
         "  ", D, "│ ╰─ ", RED, "nothing this package gets from it is checked", R, "\n",
         "  ", D, "╰─ blaze explain dependency-not-read", R, "\n",
@@ -170,10 +170,10 @@ fn his_finding_at_60() {
 
     let want = "\
 error  this build of blaze cannot read the dependency
-       `bstd` yet
+       `ints` yet
   ╭─ Cargo.toml:7:1
 6 │ [dependencies]
-7 │ bstd = { package = \"blaze-std\", path = \"/Volumes/Projec…
+7 │ ints = { package = \"blaze-int\", path = \"/Volumes/Projec…
   │ ^^^^
   │ ╰─ nothing this package gets from it is checked
   ╰─ blaze explain dependency-not-read
@@ -185,11 +185,11 @@ error  this build of blaze cannot read the dependency
 fn his_finding_at_120() {
     let link = "\x1b]8;;file:///work/hello/Cargo.toml\x1b\\";
     let want = [
-        ERROR, "error  ", R, "this build of blaze cannot read the dependency ", D, "`", B, "bstd", D, "` ", R, "yet\n",
+        ERROR, "error  ", R, "this build of blaze cannot read the dependency ", D, "`", B, "ints", D, "` ", R, "yet\n",
         "  ", D, "╭─ ", link, R, "Cargo.toml", D, ":7:1", LINK_END, R, "\n",
         D, "6 │ [dependencies]", R, "\n",
-        D, "7 │ ", SPAN, "bstd", R, " ", D, "= { ", R, "package ", D, "= ", TINT, "\"blaze-std\"", D, ", ", R, "path ", D, "= ",
-        TINT, "\"/Volumes/Projects/blaze-macbuild-1112/packages/bstd\" ", D, "}", R, "\n",
+        D, "7 │ ", SPAN, "ints", R, " ", D, "= { ", R, "package ", D, "= ", TINT, "\"blaze-int\"", D, ", ", R, "path ", D, "= ",
+        TINT, "\"/Volumes/Projects/blaze-macbuild-1112/packages/int/\" ", D, "}", R, "\n",
         "  ", D, "│ ╰─ ", RED, "nothing this package gets from it is checked", R, "\n",
         "  ", D, "╰─ blaze explain dependency-not-read", R, "\n",
     ]
@@ -197,11 +197,11 @@ fn his_finding_at_120() {
     same("truecolor 120", &his(truecolor(120)), &want);
 
     let want = [
-        ERROR, "error  ", R, "this build of blaze cannot read the dependency ", D, "`", B, "bstd", D, "` ", R, "yet\n",
+        ERROR, "error  ", R, "this build of blaze cannot read the dependency ", D, "`", B, "ints", D, "` ", R, "yet\n",
         "  ", D, "╭─ ", R, "Cargo.toml", D, ":7:1", R, "\n",
         D, "6 │ [dependencies]", R, "\n",
-        D, "7 │ ", B, "bstd ", D, "= { ", R, "package ", D, "= \"blaze-std\", ", R, "path ", D,
-        "= \"/Volumes/Projects/blaze-macbuild-1112/packages/bstd\" }", R, "\n",
+        D, "7 │ ", B, "ints ", D, "= { ", R, "package ", D, "= \"blaze-int\", ", R, "path ", D,
+        "= \"/Volumes/Projects/blaze-macbuild-1112/packages/int/\" }", R, "\n",
         "  ", D, "│ ", RED, "^^^^", R, "\n",
         "  ", D, "│ ╰─ ", RED, "nothing this package gets from it is checked", R, "\n",
         "  ", D, "╰─ blaze explain dependency-not-read", R, "\n",
@@ -210,10 +210,10 @@ fn his_finding_at_120() {
     same("16 colours 120", &his(ansi(120)), &want);
 
     let want = "\
-error  this build of blaze cannot read the dependency `bstd` yet
+error  this build of blaze cannot read the dependency `ints` yet
   ╭─ Cargo.toml:7:1
 6 │ [dependencies]
-7 │ bstd = { package = \"blaze-std\", path = \"/Volumes/Projects/blaze-macbuild-1112/packages/bstd\" }
+7 │ ints = { package = \"blaze-int\", path = \"/Volumes/Projects/blaze-macbuild-1112/packages/int/\" }
   │ ^^^^
   │ ╰─ nothing this package gets from it is checked
   ╰─ blaze explain dependency-not-read
@@ -504,8 +504,8 @@ fn the_literals_tint_reads_on_every_background() {
     assert_eq!(tint(true_with(Background::Unknown)), Some(TINT_UNKNOWN));
     assert_eq!(tint(Caps { colour: Colour::Ansi256, ..true_with(Background::Dark) }), None);
     assert_eq!(tint(ansi(80)), None);
-    assert!(his(true_with(Background::Dark)).contains("\x1b[0;38;2;138;154;176m\"blaze-std\""));
-    assert!(his(true_with(Background::Light)).contains("\x1b[0;38;2;91;107;128m\"blaze-std\""));
+    assert!(his(true_with(Background::Dark)).contains("\x1b[0;38;2;138;154;176m\"blaze-int\""));
+    assert!(his(true_with(Background::Light)).contains("\x1b[0;38;2;91;107;128m\"blaze-int\""));
 
     assert_eq!(background(Some("15;0")), Background::Dark);
     assert_eq!(background(Some("0;default;15")), Background::Light);

@@ -53,7 +53,7 @@ pub fn render_analysis_markdown(analysis: &WorkspaceAnalysis) -> String {
         analysis.total_c_interop_crates
     ));
     append_line(&mut out, format_args!(
-        "- **Bare-primitive domain sites (recommended for `bstd::newtype::newtype!` / `bstd::id::id!`)**: {}\n",
+        "- **Bare-primitive domain sites (recommended for `blaze_newtype::newtype!` / `blaze_kit::id!`)**: {}\n",
         analysis.total_newtype_candidates
     ));
 
@@ -74,7 +74,7 @@ pub fn render_analysis_markdown(analysis: &WorkspaceAnalysis) -> String {
 
     if !deps.is_empty() {
         append_line(&mut out, format_args!("## External Dependencies ({} unique crates)\n", deps.len()));
-        append_line(&mut out, format_args!("| Crate | Users | Disposition | `bstd` / `blaze-*` Target |"));
+        append_line(&mut out, format_args!("| Crate | Users | Disposition | `blaze-*` Target |"));
         append_line(&mut out, format_args!("|---|---:|---|---|"));
         for (pkg, users) in deps {
             let (disp, target) = match lookup_crate(pkg) {
@@ -250,7 +250,7 @@ pub fn render_conversion_markdown(res: &ConversionResult) -> String {
         res.total_c_interop_scaffolds
     ));
     append_line(&mut out, format_args!(
-        "- **Explicit `bstd::newtype::newtype!` modules emitted**: {}\n",
+        "- **Explicit `blaze_newtype::newtype!` modules emitted**: {}\n",
         res.total_newtype_scaffolds
     ));
 
@@ -265,7 +265,6 @@ pub fn render_conversion_markdown(res: &ConversionResult) -> String {
                 || s.c_interop_scaffold_generated
                 || s.newtype_scaffold_generated
                 || s.graduated_no_std
-                || s.added_bstd
                 || !s.added_blaze_crates.is_empty()
                 || s.ast_edits_applied > 0
         });
@@ -394,7 +393,7 @@ pub fn render_analysis_json(analysis: &WorkspaceAnalysis, alloc: Alloc<'_>) -> R
 
 fn disposition_label(d: DepDisposition) -> &'static str {
     match d {
-        DepDisposition::DirectBstd => "direct-bstd",
+        DepDisposition::DirectPackage => "direct-package",
         DepDisposition::NeedsDecision => "needs-decision",
         DepDisposition::KeepExternal => "keep-external",
         DepDisposition::Unknown => "unknown",

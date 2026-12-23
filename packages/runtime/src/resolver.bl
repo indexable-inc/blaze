@@ -59,7 +59,7 @@ impl Resolver {
     using alloc: Alloc<'_> {
         self.resolve(cx, name, |addresses| {
             with alloc = alloc { into.try_extend_from_slice(addresses) }.map_err(|error| {
-                let stopped = crate::mem::scratch_oom(error, "bstd::resolver");
+                let stopped = crate::mem::scratch_oom(error, "blaze_runtime::resolver");
                 net::error(NetOp::Lookup, &Addr::Tcp(name.clone()), NetKind::Stopped(stopped))
             })?;
             Ok(addresses.len())

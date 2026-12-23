@@ -61,7 +61,7 @@ pub fn nap(path: &str) -> Result<String, String> {
 "#;
     let machines = with alloc = blaze_own::testing::heap().alloc() { compile_file_functions(returns_result, None) }.expect("nap lifts");
     assert!(machines[0].sans_io_code.contains("Sleep { duration: core::time::Duration }"));
-    let driver = &machines[0].bstd_driver_code;
+    let driver = &machines[0].runtime_driver_code;
     assert!(driver.contains("clock.sleep(cx, duration)"), "{driver}");
     assert!(!driver.contains("let _ = out.line") && !driver.contains("let _ = clock.sleep"), "{driver}");
     assert!(driver.contains("if let Err(e) = out.line(cx, text.as_str()) { return Err(format!(\"write to out: {e}\").into()); }"), "{driver}");
@@ -75,7 +75,7 @@ pub fn say(path: &str) {
 }
 "#;
     let machines = with alloc = blaze_own::testing::heap().alloc() { compile_file_functions(returns_unit, None) }.expect("say lifts");
-    let driver = &machines[0].bstd_driver_code;
+    let driver = &machines[0].runtime_driver_code;
     assert!(driver.contains("panic!(\"Say driver: write to out: {e}\");"), "{driver}");
 }
 

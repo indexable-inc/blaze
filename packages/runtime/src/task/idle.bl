@@ -283,7 +283,7 @@ impl Idle {
                 Woke::Searching
             }
             Err(RESERVED) => Woke::Reserved,
-            Err(other) => unreachable!("bstd::task::idle: a parked worker's mark was moved to {other}"),
+            Err(other) => unreachable!("blaze_runtime::task::idle: a parked worker's mark was moved to {other}"),
         };
         if let Some(word) = self.parked_mask.get(at / 64) {
             word.0.fetch_and(!(1u64 << (at % 64)), Ordering::Release);

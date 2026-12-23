@@ -109,6 +109,7 @@ impl<T: fmt::Display> Show for Disp<'_, T> {
 pub struct List<T>(VecDeque<T>);
 
 impl<T> Drop for List<T> {
+    #[blaze::consumes]
     fn drop(&mut self) {
         replace_linear(&mut self.0, VecDeque::new()).drop_in_bump();
     }
@@ -329,6 +330,7 @@ impl<T> DebugForm for List<T> {
 pub struct Text(String);
 
 impl Drop for Text {
+    #[blaze::consumes]
     fn drop(&mut self) {
         replace_linear(&mut self.0, String::new()).drop_in_bump();
     }

@@ -3,7 +3,7 @@
 //! before writing. A const [`FmtSpec`] carries that check across calls.
 //!
 //! ```
-//! use bstd::fmt::{FmtError, FmtSpec, dbg, format_to};
+//! use blaze_runtime::fmt::{FmtError, FmtSpec, dbg, format_to};
 //!
 //! const SPEC: FmtSpec<2> = FmtSpec::new("{} = {:?}");
 //! fn report(out: &mut dyn core::fmt::Write) -> Result<(), FmtError> {

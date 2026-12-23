@@ -72,7 +72,7 @@ per function or closure, independently of the selected profile.
 
 - Fixes for arithmetic in a `Result` function. That needs a typed overflow error the caller
   can take.
-- A checked float-to-integer conversion in bstd, as the explicit form for float casts.
+- A checked float-to-integer conversion in `int`, as the explicit form for float casts.
 - `u128` values above `i128::MAX`.
 - Models for `checked_*` results and for calls like `abs`, so that a result the prover has
   bounded keeps its bound.

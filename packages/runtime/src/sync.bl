@@ -6,7 +6,7 @@
 //!
 //! | you want to | use |
 //! |---|---|
-//! | work on parts of one slice or table at once | `bstd::par` |
+//! | work on parts of one slice or table at once | `par` |
 //! | build a table, then share it read-only | [`Building`] then [`Frozen`] |
 //! | readers that never block a writer who replaces the whole value | [`Swap`] |
 //! | compute a key once while others asking for it wait | [`Flight`], [`ShardedFlight`] |
@@ -20,7 +20,7 @@
 //!
 //! And the pieces under them, each the one structure its rule names:
 //!
-//! | bstd | the original |
+//! | runtime | the original |
 //! |---|---|
 //! | [`Shared`] / [`LocalShared`] | handles over `alloc::sync::Arc` / `alloc::rc::Rc` ([`crate::own`]) |
 //! | [`Lock`], [`RwLock`] | `blaze_core::lock::{Lock, ReadLock}`, the named locks (rule `standard-structures`) |
@@ -36,17 +36,17 @@
 //! named for the lock, and ends in a [`Stopped`]. [`RwLock::read`] and [`RwLock::write`] do
 //! not take one: prefer [`Swap`], whose readers never wait.
 //!
-//! Nothing here starts a thread or sleeps: bstd has no bare thread spawn (work starts as a
+//! Nothing here starts a thread or sleeps: runtime has no bare thread spawn (work starts as a
 //! task of a [`crate::Scope`]) and no sleep but [`crate::Clock::sleep`], which takes a `Cx`.
-//! bstd has no thread-local storage either.
+//! runtime has no thread-local storage either.
 //!
-//! `PublishOnce`, `LocalOnce` and `LocalLazy` are values to own and pass: bstd puts none of
+//! `PublishOnce`, `LocalOnce` and `LocalLazy` are values to own and pass: runtime puts none of
 //! them in a `static` (no global mutable state), and `.clippy.toml` bans their originals by
-//! name for that reason, so a caller outside bstd names why it holds one.
+//! name for that reason, so a caller outside runtime names why it holds one.
 
 #![expect(
     clippy::disallowed_types,
-    reason = "bstd's names for OnceLock, LazyLock, OnceCell and LazyCell: the re-export is their \
+    reason = "runtime's names for OnceLock, LazyLock, OnceCell and LazyCell: the re-export is their \
               one home, and the ban stays on every use of them"
 )]
 
@@ -89,7 +89,7 @@ pub use swap::Swap;
 
 pub use crate::own::{LocalShared, Released, Shared};
 
-// `Once` is Rust std's `OnceLock` on bstd's own wait (the `Cx`'s); `Lazy` (`LazyLock`) stays out
+// `Once` is Rust std's `OnceLock` on runtime's own wait (the `Cx`'s); `Lazy` (`LazyLock`) stays out
 // (S4's ban list, `packages/runtime/src/rt.bl`). A value published once with no waiting at all
 // is [`PublishOnce`].
 
@@ -355,7 +355,7 @@ impl<T> AsMut<T> for CachePadded<T> {
 
 /// Reclamation at task ends: a value unlinked from a shared table is dropped once every thread
 /// that was in a task when it was unlinked has left that task (`blaze_reclaim`). Its epoch and
-/// slots are blaze-reclaim's own process-wide state, not bstd's; bstd holds none.
+/// slots are blaze-reclaim's own process-wide state, not runtime's; runtime holds none.
 pub mod reclaim {
     pub use blaze_reclaim::{Grace, Guard, Horizon, Limbo, Passed, enter, pinned};
 }

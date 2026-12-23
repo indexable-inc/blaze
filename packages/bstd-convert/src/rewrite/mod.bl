@@ -5,12 +5,12 @@
 //! preserved byte-for-byte. Manifest edits use validated byte spans from `blaze_toml::Document`.
 //!
 //! Features:
-//! - Grouped `use std::{...}` splitting into `core::{...}`, `bstd::{...}`, and remaining `std::{...}`.
-//! - Capability vector rewriting (`bstd::cap::Vec`) and explicit allocator rewriting
-//!   (`String::new_in`, `format_in!`, `Map::new(MapOpts { .. })`) with automatic `alloc: bstd::mem::Alloc<'_>`
+//! - Grouped `use std::{...}` splitting into `core::{...}`, `blaze_own::{...}`, and remaining `std::{...}`.
+//! - Capability vector rewriting (`blaze_own::cap::Vec`) and explicit allocator rewriting
+//!   (`String::new_in`, `format_in!`, `Map::new(MapOpts { .. })`) with automatic `alloc: blaze_own::Alloc<'_>`
 //!   parameter threading on non-trait functions.
 //! - Direct capability rewriting (`Instant::now()` -> `clock.now()`, `env::var("K")` ->
-//!   `env.get(&bstd::var!("K"))`) with automatic narrowed capability parameter threading.
+//!   `env.get(&blaze_runtime::var!("K"))`) with automatic narrowed capability parameter threading.
 //! - Automatic disambiguation of colliding state-machine names across files of one crate.
 //! - Graduation of eligible libraries to `#![no_std]` and `#![forbid(unsafe_code)]`.
 
@@ -44,8 +44,8 @@ use blaze_own::{Alloc, DropWith, LinearGuard, cap::Vec as CapVec};
 use syntax::{AstNode, AstToken, Edition, SourceFile, SyntaxKind, ast::{self, HasName}};
 
 use crate::{
-    analyze::{CrateAnalysis, DepSection, WorkspaceAnalysis, WorkspaceSnapshot},
-    catalog::{BstdFeature, lookup_crate},
+    analyze::{CrateAnalysis, WorkspaceAnalysis, WorkspaceSnapshot},
+    catalog::lookup_crate,
     questions::{AllocStrategy, CInteropChoice, ComptimeChoice, Decisions, DepChoice, SmLiftMode},
     sm_compiler::{
         SmAllocMode, SmRefusal, SmRefusalKind, compile_file_functions_opts, compile_struct_sm, generate_blaze_c_toml_section,
@@ -68,8 +68,6 @@ pub struct CrateConversionSummary {
     pub external_deps_after: usize,
     pub removed_deps: Vec<String>,
     pub kept_deps: Vec<String>,
-    pub added_bstd: bool,
-    pub bstd_features: Vec<String>,
     pub added_blaze_crates: Vec<String>,
     pub ast_edits_applied: usize,
     pub lifted_machines: Vec<String>,
@@ -186,11 +184,11 @@ pub fn convert_workspace(
         crate_summaries.push(summary);
     }
 
-    // SOTA 2: parameterize plain owned-heap structs with `<'a>` and explicit `bstd::mem::Alloc<'a>`
+    // SOTA 2: parameterize plain owned-heap structs with `<'a>` and explicit `blaze_own::Alloc<'a>`
     // fields + update matching `impl<'a>` blocks when enabled.
     let alloc_strategy = decisions.alloc_strategy();
     let mut total_parameterized_structs = 0usize;
-    let mut late_bstd = BTreeSet::new();
+    let mut changed_crates = BTreeSet::new();
     if alloc_strategy == AllocStrategy::ExplicitAllocHandle && decisions.parameterize_struct_fields() {
         for wf in ws_files.as_mut_slice() {
             let mut updated = String::new();
@@ -199,7 +197,7 @@ pub fn convert_workspace(
                 if parsed_source(&updated).is_none() {
                     return Ok(unchanged());
                 }
-                late_bstd.insert(wf.summary_idx);
+                changed_crates.insert(wf.summary_idx);
                 wf.src = updated;
                 total_parameterized_structs = total_parameterized_structs.saturating_add(stats.structs_changed);
                 if let Some(summary) = crate_summaries.get_mut(wf.summary_idx) {
@@ -215,16 +213,12 @@ pub fn convert_workspace(
     let Some(total_cross_crate_call_rewrites) = propagate_and_rewrite_workspace_capabilities(
         ws_files.as_mut_slice(),
         alloc_strategy,
-        &mut |summary_idx, edits, needs_std_bridge| {
+        &mut |summary_idx, edits| {
             if edits != 0 {
-                late_bstd.insert(summary_idx);
+                changed_crates.insert(summary_idx);
             }
             if let Some(summary) = crate_summaries.get_mut(summary_idx) {
                 summary.ast_edits_applied = summary.ast_edits_applied.saturating_add(edits);
-                if needs_std_bridge && !summary.bstd_features.iter().any(|name| name == "std-bridge") {
-                    summary.bstd_features.push("std-bridge".to_owned());
-                    summary.bstd_features.sort();
-                }
             }
         },
     ) else {
@@ -256,19 +250,23 @@ pub fn convert_workspace(
             *lib = updated;
         }
     }
-    // A caller may first mention bstd when it forwards a capability to a
-    // different crate. The original per-crate pass cannot see that edge.
-    for index in late_bstd {
+    // Capability forwarding can introduce new package paths in callers.
+    for index in changed_crates {
         let (Some(summary), Some(&krate)) = (crate_summaries.get_mut(index), manifests.get(index))
         else { return Ok(unchanged()) };
-        if !summary.added_bstd || summary.bstd_features.iter().any(|name| name == "std-bridge") {
-            if let Some(manifest) = out_files.get_mut(&krate.manifest_path) {
-                let updated = rewrite_manifest(
-                    manifest, &[], &[], true, decisions.bstd_path.as_deref(), &summary.bstd_features, &[], None, alloc,
-                );
-                summary.added_bstd |= *manifest != updated && !has_bstd(krate);
-                *manifest = updated;
+        let mut dependencies = BTreeMap::new();
+        for path in &krate.rs_files {
+            if !is_build_script(krate, path) {
+                if let Some(code) = out_files.get(path) {
+                    collect_dependencies(code, &mut dependencies);
+                }
             }
+        }
+        if let Some(manifest) = out_files.get_mut(&krate.manifest_path) {
+            *manifest = rewrite_manifest(manifest, &[], &[], &dependencies, None, alloc);
+            summary.added_blaze_crates.extend(dependencies.into_keys());
+            summary.added_blaze_crates.sort();
+            summary.added_blaze_crates.dedup();
         }
     }
 
@@ -443,7 +441,7 @@ pub(crate) fn rewrite_expressions(
         edits.push(SpanEdit {
             start: range.start().into(),
             end: range.end().into(),
-            replacement: format!("bstd::int::Cast::<{source}, {target}>::{method}({value}{comments})"),
+            replacement: format!("blaze_int::Cast::<{source}, {target}>::{method}({value}{comments})"),
         });
     }
     let total = count.saturating_add(edits.len());
@@ -460,9 +458,33 @@ fn is_build_script(krate: &CrateAnalysis, path: &str) -> bool {
     })
 }
 
-fn has_bstd(krate: &CrateAnalysis) -> bool {
-    krate.deps.iter().any(|dep| dep.section == DepSection::Normal
-        && matches!(dep.package.as_str(), "blaze-std" | "bstd"))
+/// Read only paths in emitted Rust. Strings, comments and unrelated identifiers
+/// (including the names of generated functions) are not package dependencies.
+fn collect_dependencies(code: &str, dependencies: &mut BTreeMap<String, BTreeSet<String>>) {
+    let lex = syntax::LexedStr::new(Edition::CURRENT, code);
+    let mut tokens = (0..lex.len()).filter(|&i| !lex.kind(i).is_trivia()).map(|i| lex.text(i)).peekable();
+    while let Some(ident) = tokens.next() {
+        if !ident.starts_with("blaze_") {
+            continue;
+        }
+        match tokens.next_if(|s| matches!(*s, ":" | "::")) {
+            Some(":") if tokens.next_if_eq(&":").is_none() => continue,
+            None => continue,
+            Some(_) => {}
+        }
+        let features = dependencies.entry(ident.replacen('_', "-", 1)).or_default();
+        match (ident, tokens.peek().copied()) {
+            ("blaze_runtime", Some("requests")) => { features.insert("requests".to_owned()); }
+            ("blaze_runtime", Some("test")) => { features.insert("testing".to_owned()); }
+            ("blaze_own", Some("Alloc")) => {
+                let mut tail = tokens.clone().skip_while(|s| matches!(*s, ":" | "::"));
+                if tail.next() == Some("global") {
+                    features.insert("std".to_owned());
+                }
+            }
+            _ => {}
+        }
+    }
 }
 
 /// Supply the missing prelude once per generated module, including collision submodules.
@@ -523,9 +545,9 @@ fn convert_one_crate(
             continue;
         };
         match decisions.dep_choice(pkg) {
-            DepChoice::ReplaceBstd => {
+            DepChoice::ReplacePackage => {
                 active_crate_rewrites.extend_from_slice(mapping.path_rewrites);
-                replacements.push((pkg, mapping));
+                replacements.push(pkg);
             }
             DepChoice::WrapSansIoTrait | DepChoice::KeepExternal => {
                 kept_deps.push(pkg.to_owned());
@@ -533,7 +555,7 @@ fn convert_one_crate(
         }
     }
 
-    let lower_hash_bytes = replacements.iter().any(|(pkg, _)| *pkg == "blake3");
+    let lower_hash_bytes = replacements.contains(&"blake3");
     let mut ast_edits_applied = 0usize;
     let mut lifted_machines_code = String::new();
     let mut imports = BTreeSet::new();
@@ -551,7 +573,7 @@ fn convert_one_crate(
     );
     let sm_alloc_mode = match alloc_strategy {
         AllocStrategy::KeepAllocForNow => SmAllocMode::PlainAlloc,
-        AllocStrategy::ExplicitAllocHandle | AllocStrategy::CxFrameScratch => SmAllocMode::BstdExplicitAlloc,
+        AllocStrategy::ExplicitAllocHandle | AllocStrategy::CxFrameScratch => SmAllocMode::ExplicitAlloc,
     };
 
     // Count how many candidate functions share the same bare name in this crate so we only
@@ -566,6 +588,7 @@ fn convert_one_crate(
         }
     }
 
+    let mut dependencies = BTreeMap::new();
     let mut remaining_names = BTreeSet::new();
     let mut complete = krate.rs_files.iter().any(|path| !is_build_script(krate, path))
         && !krate.walls.iter().any(|wall| wall.kind == crate::analyze::WallKind::ParseError);
@@ -595,6 +618,9 @@ fn convert_one_crate(
             continue;
         };
         ast_edits_applied = ast_edits_applied.saturating_add(edit_count);
+        if edit_count != 0 {
+            collect_dependencies(slot, &mut dependencies);
+        }
         let mut previous = None;
         let mut before_previous = None;
         let mut after_include = false;
@@ -652,7 +678,7 @@ fn convert_one_crate(
                 }
                 lifted_machines_code.push_str(&format!("// --- Source: {} ---\n", rs_path.replace(['\r', '\n'], " ")));
                 let mut local = BTreeSet::new();
-                for part in [sm.sans_io_code, sm.bstd_driver_code, sm.sim_test_code] {
+                for part in [sm.sans_io_code, sm.runtime_driver_code, sm.sim_test_code] {
                     machine_imports(&part, if collision { &mut local } else { &mut imports });
                     lifted_machines_code.push_str(&part);
                     lifted_machines_code.push('\n');
@@ -690,8 +716,8 @@ fn convert_one_crate(
 
     if !lifted_machines_code.is_empty() {
         let mut header = String::from(
-            "//! Auto-generated explicit sans-IO state machines and thin `bstd` drivers.\n\
-             //! Pure state machines carry `#![blaze::sans_io]` and take explicit `bstd::mem::Alloc` + narrowed capabilities.\n\
+            "//! Auto-generated explicit sans-IO state machines and thin `runtime` drivers.\n\
+             //! Pure state machines carry `#![blaze::sans_io]` and take explicit `blaze_own::Alloc` + narrowed capabilities.\n\
              #![no_std]\n\
              #![forbid(unsafe_code)]\n\n",
         );
@@ -706,6 +732,7 @@ fn convert_one_crate(
             format!("{}/src/sans_io_machines.rs", krate.dir)
         };
         if let alloc::collections::btree_map::Entry::Vacant(entry) = out_files.entry(sm_path) {
+            collect_dependencies(&header, &mut dependencies);
             entry.insert(header);
         } else {
             lifted_machines.clear();
@@ -724,6 +751,7 @@ fn convert_one_crate(
             format!("{}/src/comptime_migration.rs", krate.dir)
         };
         if let alloc::collections::btree_map::Entry::Vacant(entry) = out_files.entry(path) {
+            collect_dependencies(&scaffold, &mut dependencies);
             entry.insert(scaffold);
             comptime_scaffold_generated = true;
         }
@@ -741,6 +769,7 @@ fn convert_one_crate(
                 format!("{}/src/c_interop_migration.rs", krate.dir)
             };
             if let alloc::collections::btree_map::Entry::Vacant(entry) = out_files.entry(path) {
+                collect_dependencies(&scaffold, &mut dependencies);
                 entry.insert(scaffold);
                 c_interop_scaffold_generated = true;
                 if !cinfo.source_files.is_empty() || !cinfo.include_dirs.is_empty() || cinfo.is_cpp {
@@ -760,58 +789,28 @@ fn convert_one_crate(
             format!("{}/src/newtypes.rs", krate.dir)
         };
         if !out_files.contains_key(&path) {
+            collect_dependencies(&scaffold, &mut dependencies);
             out_files.insert(path, scaffold);
             newtype_scaffold_generated = true;
         }
     }
 
-    let mut bstd_features: BTreeSet<BstdFeature> = BTreeSet::new();
-    let mut extra_blaze_crates: BTreeSet<String> = BTreeSet::new();
     let mut removed_deps = Vec::new();
-    for (pkg, mapping) in replacements {
+    for pkg in replacements {
         let remove = complete && !remaining_names.contains(&pkg.replace('-', "_"));
         if remove {
             removed_deps.push(pkg.to_owned());
         } else {
             kept_deps.push(pkg.to_owned());
-            // A partial rewrite may need both crates. With no path mapping,
-            // retaining the original dependency requires no replacement at all.
-            if mapping.path_rewrites.is_empty() || mapping.extra_blaze_crate.is_some_and(|extra| {
-                !remaining_names.contains(&extra.replace('-', "_"))
-            }) {
-                continue;
-            }
-        }
-        if mapping.bstd_feature != BstdFeature::Core {
-            bstd_features.insert(mapping.bstd_feature);
-        }
-        if let Some(extra) = mapping.extra_blaze_crate {
-            extra_blaze_crates.insert(extra.to_owned());
         }
     }
-    let needs_bstd = remaining_names.contains("bstd") || !removed_deps.is_empty()
-        || krate.bstd_std_sites > 0
-        || !lifted_machines.is_empty()
-        || !refactored_structs.is_empty()
-        || newtype_scaffold_generated
-        || comptime_scaffold_generated;
-    let feat_names: Vec<String> = bstd_features
-        .iter()
-        .filter_map(|f| f.as_cargo_feature().map(str::to_owned))
-        .collect();
-    let extra_list: Vec<String> = extra_blaze_crates.into_iter().collect();
-
-    let mut added_bstd = false;
     if let Some(manifest_src) = out_files.get_mut(&krate.manifest_path) {
         let updated = rewrite_manifest(
             manifest_src,
             &removed_deps,
             // A scaffold does not replace build.rs or its dependency edges.
             &[],
-            needs_bstd,
-            decisions.bstd_path.as_deref(),
-            &feat_names,
-            &extra_list,
+            &dependencies,
             blaze_c_toml_section.as_deref(),
             alloc,
         );
@@ -820,7 +819,6 @@ fn convert_one_crate(
             kept_deps.append(&mut removed_deps);
             complete = false;
         }
-        added_bstd = needs_bstd && updated != *manifest_src && !has_bstd(krate);
         *manifest_src = updated;
     }
 
@@ -831,9 +829,7 @@ fn convert_one_crate(
         external_deps_after: kept_deps.len(),
         removed_deps,
         kept_deps,
-        added_bstd,
-        bstd_features: feat_names,
-        added_blaze_crates: extra_list,
+        added_blaze_crates: dependencies.into_keys().collect(),
         ast_edits_applied,
         lifted_machines,
         refused_lifts,
@@ -894,7 +890,7 @@ pub fn rewrite_rust_source(
     let Some(cross_crate) = propagate_and_rewrite_workspace_capabilities(
         &mut bufs,
         alloc_strategy,
-        &mut |_, edits, _| count_b = count_b.saturating_add(edits),
+        &mut |_, edits| count_b = count_b.saturating_add(edits),
     ) else {
         return (src.to_owned(), 0, true);
     };
@@ -925,7 +921,7 @@ mod tests {
         "##;
         let source = format!("fn data() {{ let values = vec![{payload}]; }}");
         let (code, _, _) = rewrite_rust_source(&source, &[], AllocStrategy::ExplicitAllocHandle);
-        assert!(code.contains(&format!("[{payload}].into_iter().fold(bstd::cap::Vec::new()")), "{code}");
+        assert!(code.contains(&format!("[{payload}].into_iter().fold(blaze_own::cap::Vec::new()")), "{code}");
         assert!(parsed_source(&code).is_some());
     }
 

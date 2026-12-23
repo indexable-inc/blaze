@@ -1,4 +1,4 @@
-//! Zero-overhead performance primitives in `bstd::mem`: `#![no_std]`, zero-`unsafe` primitives
+//! Zero-overhead performance primitives in `blaze_runtime::mem`: `#![no_std]`, zero-`unsafe` primitives
 //! (`const fn` O(1) discriminant bitsets, O(log log N) safeguarded interpolation search over
 //! uniform digests, native SIMD byte scans, and a portable SIMD prefix sum).
 

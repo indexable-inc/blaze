@@ -1,10 +1,10 @@
 diff --git a/DIGEST b/DIGEST
 new file mode 100644
-index 0000000000000000000000000000000000000000..ff889aa61145d6e9d942eec5a1c083f068de6d0b
+index 0000000000000000000000000000000000000000..a3376f93d9f28028402ae5dae479527eb71faf2c
 --- /dev/null
 +++ b/DIGEST
 @@ -0,0 +1 @@
-+5ed4c2b14264ad8b32be115a39472473292867f26002aeaa3cdcd5d99433706a
++52191719af8623f49902aa1e121be55ceba334eaa57f566f6d9fe60a70991119
 diff --git a/UPSTREAM b/UPSTREAM
 new file mode 100644
 index 0000000000000000000000000000000000000000..48880a38211485ecce31f4c4bb513591d999e730
@@ -514,6 +514,19 @@ index 4974f62f15bcd89e391716f51b1b256afb86cbeb..cc0da5ac3671a6299d87370ee8b18288
  pub mod index;
  pub mod marker;
  pub mod ops;
+diff --git a/core/src/mem/manually_drop.rs b/core/src/mem/manually_drop.rs
+index 3fb844c7c2927876ad082f2ba904e51d520a0f1e..3a5ed5e0eac3e8c46b29f0872a39b69c32274936 100644
+--- a/core/src/mem/manually_drop.rs
++++ b/core/src/mem/manually_drop.rs
+@@ -154,6 +154,8 @@ use crate::ptr;
+ #[repr(transparent)]
+ #[rustc_pub_transparent]
+ pub struct ManuallyDrop<T: ?Sized> {
++    // Whoever holds the wrapper ends the value, so nobody owes it.
++    #[blaze::consumes]
+     value: T,
+ }
+ 
 diff --git a/core/src/num/arbitrary.rs b/core/src/num/arbitrary.rs
 new file mode 100644
 index 0000000000000000000000000000000000000000..c75641005fd87b28fbbbed0a9f4b13a60b45801a

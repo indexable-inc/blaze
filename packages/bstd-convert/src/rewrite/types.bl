@@ -26,7 +26,7 @@ pub struct StructAllocStats {
     pub edits_applied: usize,
 }
 
-/// Rewrite owned fields to bstd. Only containers that store their allocator need
+/// Rewrite owned fields to Blaze packages. Only containers that store their allocator need
 /// a lifetime on the struct and its inherent impls. A vector of bytes needs none.
 ///
 /// Skips `#[repr(C)]`, `#[repr(transparent)]`, `Serialize`/`Deserialize`/`Copy` derives, structs
@@ -211,7 +211,7 @@ fn fresh_alloc_lifetime<'a>(scopes: impl Iterator<Item = &'a syntax::SyntaxNode>
 
 /// Recursively rewrite an owned-heap return type (`String`, `Vec<T>`, `Box<T>`, `Arc<T>`, `Rc<T>`,
 /// `BTreeMap<K, V>`, `BTreeSet<T>`, `HashMap<K, V>`, `HashSet<T>`, nested inside `Result`,
-/// `Option`, tuples, etc.) into `bstd` types. Only stored allocators use `bstd::mem::Alloc<lt>`.
+/// `Option`, tuples, etc.) into `runtime` types. Only stored allocators use `blaze_own::Alloc<lt>`.
 /// Returns `None` if no heap container was rewritten.
 pub fn rewrite_return_type_with_alloc(ty_text: &str, lt: &str) -> Option<String> {
     if !crate::source_fits(lt) {
@@ -265,7 +265,7 @@ pub(super) fn rewrite_owned_type(ty_text: &str, lt: &str, shadowed: &BTreeSet<St
                 edits.push(SpanEdit {
                     start,
                     end,
-                    replacement: format!("bstd::mem::String<bstd::mem::Alloc<{lt}>>"),
+                    replacement: format!("blaze_own::String<blaze_own::Alloc<{lt}>>"),
                 });
             }
             continue;
@@ -279,25 +279,25 @@ pub(super) fn rewrite_owned_type(ty_text: &str, lt: &str, shadowed: &BTreeSet<St
         }
         let (target, hash) = match (head, arity) {
             ("Vec" | "std::vec::Vec" | "alloc::vec::Vec", 1) => {
-                edits.push(SpanEdit { start, end, replacement: "bstd::cap::Vec".to_owned() });
+                edits.push(SpanEdit { start, end, replacement: "blaze_own::cap::Vec".to_owned() });
                 continue;
             }
-            ("Box" | "std::boxed::Box" | "alloc::boxed::Box", 1) => ("bstd::boxed::Box", ""),
+            ("Box" | "std::boxed::Box" | "alloc::boxed::Box", 1) => ("blaze_own::Box", ""),
             // Pass A may already have mapped the qualified type. Match only
             // the original arity so an explicit allocator is never duplicated.
-            ("Arc" | "std::sync::Arc" | "alloc::sync::Arc" | "bstd::boxed::Arc", 1) => ("bstd::boxed::Arc", ""),
-            ("Rc" | "std::rc::Rc" | "alloc::rc::Rc" | "bstd::boxed::Rc", 1) => ("bstd::boxed::Rc", ""),
-            ("BTreeMap" | "std::collections::BTreeMap" | "alloc::collections::BTreeMap" | "bstd::map::BTreeMap", 2) => {
-                ("bstd::map::BTreeMap", "")
+            ("Arc" | "std::sync::Arc" | "alloc::sync::Arc" | "blaze_own::Arc", 1) => ("blaze_own::Arc", ""),
+            ("Rc" | "std::rc::Rc" | "alloc::rc::Rc" | "blaze_own::Rc", 1) => ("blaze_own::Rc", ""),
+            ("BTreeMap" | "std::collections::BTreeMap" | "alloc::collections::BTreeMap" | "blaze_own::BTreeMap", 2) => {
+                ("blaze_own::BTreeMap", "")
             }
-            ("BTreeSet" | "std::collections::BTreeSet" | "alloc::collections::BTreeSet" | "bstd::set::BTreeSet", 1) => {
-                ("bstd::set::BTreeSet", "")
+            ("BTreeSet" | "std::collections::BTreeSet" | "alloc::collections::BTreeSet" | "blaze_own::BTreeSet", 1) => {
+                ("blaze_own::BTreeSet", "")
             }
-            ("HashMap" | "std::collections::HashMap" | "FxHashMap" | "bstd::map::HashMap", 2) => {
-                ("bstd::map::Map", "bstd::hash::FixedState, ")
+            ("HashMap" | "std::collections::HashMap" | "FxHashMap" | "blaze_hash::HashMap", 2) => {
+                ("blaze_hash::Map", "blaze_hash::FixedState, ")
             }
-            ("HashSet" | "std::collections::HashSet" | "FxHashSet" | "bstd::set::HashSet", 1) => {
-                ("bstd::set::Set", "bstd::hash::FixedState, ")
+            ("HashSet" | "std::collections::HashSet" | "FxHashSet" | "blaze_hash::HashSet", 1) => {
+                ("blaze_hash::Set", "blaze_hash::FixedState, ")
             }
             _ => continue,
         };
@@ -310,7 +310,7 @@ pub(super) fn rewrite_owned_type(ty_text: &str, lt: &str, shadowed: &BTreeSet<St
         edits.push(SpanEdit {
             start: pos,
             end: pos,
-            replacement: format!("{separator}{hash}bstd::mem::Alloc<{lt}>"),
+            replacement: format!("{separator}{hash}blaze_own::Alloc<{lt}>"),
         });
     }
     if edits.is_empty() {

@@ -687,7 +687,7 @@ pub const Frame = struct {
                         if ((try Int.storage(self.ts, v.t)).bytes != (try Int.storage(self.ts, dst.t)).bytes) return error.InvalidTransmuteSize;
                         break :blk v.bits;
                     },
-                    .ptr_to_ptr, .fn_ptr_to_ptr, .expose_address, .with_exposed_provenance, .reify_fn, .unsafe_fn, .closure_fn, .unsize, .dyn_star, .witness => return error.GapNonIntegerCast,
+                    .ptr_to_ptr, .fn_ptr_to_ptr, .expose_address, .with_exposed_provenance, .reify_fn, .unsafe_fn, .closure_fn, .unsize, .dyn_star, .witness, .member => return error.GapNonIntegerCast,
                 };
                 try self.write(dst, bits);
             },

@@ -298,6 +298,7 @@ pub struct ExprGraph<A: Allocator + Copy> {
 }
 
 impl<A: Allocator + Copy> Drop for ExprGraph<A> {
+    #[blaze::consumes]
     fn drop(&mut self) {
         replace_linear(&mut self.nodes, cap::Vec::new()).drop_with_fn(&self.alloc, drop);
     }

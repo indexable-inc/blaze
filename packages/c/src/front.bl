@@ -97,6 +97,7 @@ pub struct SearchList<'a> {
 }
 
 impl Drop for SearchList<'_> {
+    #[blaze::consumes]
     fn drop(&mut self) {
         replace_linear(&mut self.text, String::new()).drop_with(self.alloc);
         with alloc = self.alloc {

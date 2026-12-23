@@ -289,6 +289,7 @@ fn apply(in: *Inputs, op: ssa.Op) anyerror!?u32 {
         },
         .fn_ptr => try b.fnPtr(0),
         .call_indirect => try b.callIndirect(try in.p(2), .u64, &.{ try in.p(0), try in.p(1), try in.p(2) }),
+        .vector, .v128 => return null,
         .syscall => blk: {
             // Old caches carried SMULH in the reserved syscall namespace.
             const id = try b.syscall(0, &.{ try in.p(0), try in.p(1) });

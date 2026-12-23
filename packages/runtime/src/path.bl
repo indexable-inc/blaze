@@ -144,8 +144,8 @@ impl PathWhy {
     const fn says(self) -> &'static str {
         match self {
             PathWhy::Empty => "is empty",
-            PathWhy::Rooted => "starts at a root: a bstd path is relative to its directory",
-            PathWhy::Parent => "has a `..`: a bstd path never leaves its directory",
+            PathWhy::Rooted => "starts at a root: a runtime path is relative to its directory",
+            PathWhy::Parent => "has a `..`: a runtime path never leaves its directory",
             PathWhy::NotCanonical => "has a `.` or an empty part: write it as one relative path",
             PathWhy::Forbidden => "has a `\\` or a NUL",
         }

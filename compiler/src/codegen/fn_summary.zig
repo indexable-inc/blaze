@@ -137,7 +137,7 @@ pub fn summarize(m: *const ssa.Module, f: *const ssa.Function, words: []const u3
             .str_ptr => put(&h, m.rodata.items[lhs..][0..rhs]),
             .param, .block, .jump, .branch, .phi, .copy, .nop, .stack_alloc, .argument_area => {},
             .load8, .load16, .load32, .load64, .sfi_load8, .sfi_load64, .memchr, .trap => flags.is_pure = false,
-            .store8, .store16, .store32, .store64, .sfi_store8, .sfi_store64, .atomic_load, .atomic_store, .atomic_fence, .atomic_cas, .atomic_rmw_add, .atomic_rmw_sub, .atomic_rmw_xchg, .atomic_rmw_and, .atomic_rmw_or, .atomic_rmw_xor => {
+            .vector, .store8, .store16, .store32, .store64, .sfi_store8, .sfi_store64, .atomic_load, .atomic_store, .atomic_fence, .atomic_cas, .atomic_rmw_add, .atomic_rmw_sub, .atomic_rmw_xchg, .atomic_rmw_and, .atomic_rmw_or, .atomic_rmw_xor => {
                 flags.is_pure = false;
                 flags.readonly = false;
             },

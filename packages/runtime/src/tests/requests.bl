@@ -32,7 +32,7 @@ const METHODS: [Method; 4] = [Method::Get, Method::Post, Method::Put, Method::De
 
 /// How the tests' `Http::over` talks: every field said, as its caller must.
 pub(super) const WIRE: Wire = Wire {
-    user_agent: "bstd-test",
+    user_agent: "runtime-test",
     body_most: 1 << 20,
     reads_most: 1 << 10,
     wait_most: core::time::Duration::from_secs(5),

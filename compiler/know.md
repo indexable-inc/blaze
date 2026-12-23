@@ -29,7 +29,7 @@ seen: 2026-12-21
 Any stderr triggers it. Trust the exit code and "Build Summary".
 
 ## New internal crates may not use Rust's std
-holds: Cargo.toml has `std = "bstd"`
+holds: Cargo.toml has `std-allow-rust = [`
 Exempt crates are listed under `std-allow-rust`, which only shrinks.
 
 ## Our std is Rust's source with compiler/library.patch
@@ -122,7 +122,7 @@ holds: Cargo.toml has `"packages/harness/harness"`
 seen: 2026-12-23
 One folder each: libraries, apps (harness, shell, UI, CAD) and, with only a `package.bl`, tools pinned at a commit elsewhere.
 `crates/`, `catalog/`, `examples/`, `library/`, `apps/` and `scripts/` are gone. A folder has no `blaze-` prefix, the crate in it still has.
-`packages/bstd` only re-exports `packages/runtime` (`Io`, tasks, capabilities, simulation) and other packages, and goes away. See [the package plan](/packages/bstd/packages.md).
+`packages/runtime` owns `Io`, tasks, capabilities and simulation. Name each package you use directly. See [the package plan](/packages/bstd/packages.md).
 
 ## A `zig build` with no CPU time for minutes hangs and does not wait
 about: compiler

@@ -1,4 +1,20 @@
-//! Capability-based I/O, tasks and deterministic simulation. See packages/runtime/std.md.
+//! Capability-based I/O, tasks and [deterministic simulation](/packages/runtime/std.md).
+//!
+//! [`Io`] drives both native and simulated effects. Check what the host offers with
+//! [`Io::fs`] or require a capability with [`Io::need_fs`], which names the missing
+//! capability in its error. Derive narrower rights from the supplied handles.
+//! [`fs::Dir::quota`] bounds writes and [`net::Net::limit`] bounds network traffic.
+//!
+//! A call that can wait takes [`Cx`] first. Its deadline can only narrow. A wait
+//! returns the completion or [`Stopped`]. Spans and events belong to that context's
+//! world, so each simulation records its own trace. [`Io::disk`] counts the cost of
+//! file operations in a simulation, including the durability the caller requested.
+//!
+//! Linear resources must be finished. Join the tasks and scope created with
+//! [`Cx::scope`], wait for or cancel a [`Pending`], close writable files, and finish
+//! buffered writers, connections and listeners. Blaze checks this obligation at
+//! compile time. Under rustc, dropping an unfinished value follows the abandonment
+//! path documented on its type, just as unwinding does.
 
 #![cfg_attr(not(test), no_std)]
 #![deny(unsafe_code)]
@@ -50,7 +66,7 @@
 )]
 #![register_tool(blaze)]
 
-// Contracts (compiler/design/contracts.md): bstd's functions state what they
+// Contracts (compiler/design/contracts.md): runtime's functions state what they
 // promise as nightly's `#[core::contracts::ensures(..)]`, which rustc and blaze both read (blaze
 // lowers it as the pinned nightly does: contracts.md, part 0), and which both run under
 // `cfg(contract_checks)` (`-Zcontract-checks`). The native `requires`/`ensures` clauses
@@ -78,6 +94,11 @@ pub mod env;
 /// Macro-free formatting to text, byte sinks and output streams.
 pub mod fmt;
 pub mod fs;
+#[expect(
+    unsafe_code,
+    reason = "two calls of `Workers::each_made`, whose contract `&mut Gathered` (the only key, lent only to `with`) meets, each with its SAFETY"
+)]
+pub mod gathered;
 pub mod gpu;
 pub mod host;
 /// The simulated host behind the capabilities blaze-core has no effect for, and how a call
@@ -93,6 +114,7 @@ mod narrow;
 pub mod net;
 /// The whole network, a `main` grant narrowed by the program itself (`Network`, D104 B1).
 pub mod network;
+pub mod par;
 /// Handing a URL to the user's default application: `Opener`, narrowed to a scheme.
 pub mod opener;
 pub mod out;
@@ -130,10 +152,10 @@ pub mod requests;
 /// Name lookup alone: `Resolver`, from a `Net`, with no connect.
 pub mod resolver;
 pub mod rng;
-/// What bstd still takes from Rust's `std`: the one module that names it (S4's ban list).
+/// What runtime still takes from Rust's `std`: the one module that names it (S4's ban list).
 #[expect(
     clippy::disallowed_types,
-    reason = "`LazyLock` and `OnceLock`, named here once for `bstd::sync`'s re-export, which carries the ban's reason"
+    reason = "`LazyLock` and `OnceLock`, named here once for `blaze_runtime::sync`'s re-export, which carries the ban's reason"
 )]
 pub(crate) mod rt;
 /// Whom TLS trusts: `Roots`, a set of trust anchors.
@@ -141,7 +163,7 @@ pub mod roots;
 /// Checked numbers, relative source spans, slice operations, deterministic map traversal,
 /// recursion limits, bounded wire reads, portable relative paths, secrets and named atomics.
 pub mod safety;
-/// `#[bstd::test]`: a test shaped like `main`, run on the simulation under many seeds with its
+/// `#[blaze_runtime::test]`: a test shaped like `main`, run on the simulation under many seeds with its
 /// faults on. Its items are [`test`]'s.
 mod simtest;
 /// Streams to an origin: `Streams`, from the host or a handler.
@@ -176,7 +198,7 @@ pub use assert::assert;
 #[cfg(test)]
 mod tests;
 
-/// Testing. `#[bstd::test]` (the attribute, [`test!`]) is the default test of a bstd program:
+/// Testing. `#[blaze_runtime::test]` (the attribute, [`test!`]) is the default test of a runtime program:
 /// a function shaped like `main` run on the simulation under [`test::Seeds`], 256 by default,
 /// with the [`test::Fault`] kinds its parameters can meet on unless it leaves one out by name, a failure saying its
 /// seed and the line that replays it ([`test::granted`]; packages/runtime/bstd-sim-test.md).
@@ -200,17 +222,17 @@ pub mod test {
     /// on the other (packages/assert/src/test_asserts.bl).
     pub use blaze_assert::test_asserts::{assert_err, expect_err, expect_ok};
     pub use blaze_assert::{__bstd_test_assert_eq as assert_eq, __bstd_test_assert_ne as assert_ne};
-    /// `#[bstd::test]` with grants (D109): the attribute's setup, the plan by parameter kind,
+    /// `#[blaze_runtime::test]` with grants (D109): the attribute's setup, the plan by parameter kind,
     /// the test entry, and its one-block report.
     pub use crate::simtest::granted::{
         ALL_FAULTS, Broken, Endpoint, File, Files, MOST_GRANTS, Planned, Setup, SetupError, Test, Var, bit, granted,
         one_seed, reach, report, simulated, spec_of,
     };
-    /// What makes each parameter of a `#[bstd::test]` (D109): a capability or a drawn value.
+    /// What makes each parameter of a `#[blaze_runtime::test]` (D109): a capability or a drawn value.
     pub use crate::simtest::param::{
         Draws, DrawnReport, From, Making, Param, Slot, drawn, grant_count, grants, slot,
     };
-    /// The drawn half (D109), with bstd's feature `sim-draws`.
+    /// The drawn half (D109), with runtime's feature `sim-draws`.
     #[cfg(any(test, feature = "sim-draws"))]
     pub use crate::simtest::drawn::{CASES, CASES_MOST, DrawnGiven, TAPE_SALT, cases};
     #[cfg(feature = "sim-draws")]

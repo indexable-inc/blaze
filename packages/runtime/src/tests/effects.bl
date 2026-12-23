@@ -1,7 +1,7 @@
-//! The effects of blaze-core that bstd has no call of its own for yet, each through bstd's
+//! The effects of blaze-core that runtime has no call of its own for yet, each through runtime's
 //! `Io` in a simulated world: what it completes with, which files it is recorded as naming,
 //! and what the disk's ledger counts for it. `Io`, the ledger and `Pending` each match on
-//! every `Effect` or `Done` with no catch-all, so an effect added to blaze-core fails bstd's
+//! every `Effect` or `Done` with no catch-all, so an effect added to blaze-core fails runtime's
 //! build until it has an arm in each; this file is where that arm's behaviour is then shown.
 //!
 //! - [`Effect::Barrier`]: orders what was written before what is written after, with no wait
@@ -134,7 +134,7 @@ fn publish_bytes_unsynced_emits_single_write_unsynced_effect() {
 }
 
 #[test]
-fn prewarm_and_read_advise_via_bstd_fs() {
+fn prewarm_and_read_advise_via_runtime_fs() {
     use crate::fs::{Content, Durable, FsOp};
     let io = world(35, Plant::None);
     let cx = root(&io);
@@ -161,7 +161,7 @@ fn prewarm_and_read_advise_via_bstd_fs() {
 }
 
 #[test]
-fn preallocate_and_punch_hole_via_bstd_fs() {
+fn preallocate_and_punch_hole_via_runtime_fs() {
     use crate::fs::{Durable, FsKind, FsOp, Unsynced};
     let io = world(36, Plant::None);
     let cx = root(&io);

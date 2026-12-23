@@ -196,6 +196,7 @@ mod scratch {
     }
 
     impl<T> Drop for Scratch<'_, T> {
+        #[blaze::consumes]
         fn drop(&mut self) {
             replace_linear(&mut self.values, cap::Vec::new()).drop_with(self.grant.local());
         }

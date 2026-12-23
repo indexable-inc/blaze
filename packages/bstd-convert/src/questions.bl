@@ -58,13 +58,13 @@ impl QuestionCategory {
 /// One selectable answer option for a [`Question`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct QuestionOption {
-    /// Stable machine key written to `decisions.json` (e.g. `"replace_bstd"`, `"keep_external"`).
+    /// Stable machine key written to `decisions.json` (e.g. `"replace_package"`, `"keep_external"`).
     pub key: String,
     /// Human-readable label.
     pub label: String,
     /// Concrete impact of choosing this option.
     pub impact: String,
-    /// Whether this is the recommended `bstd`-first option.
+    /// Whether this is the recommended `runtime`-first option.
     pub recommended: bool,
 }
 
@@ -94,18 +94,16 @@ impl Question {
 pub struct Decisions {
     /// `question_id -> chosen option key`.
     pub answers: BTreeMap<String, String>,
-    /// Optional path to `bstd` (`packages/bstd`) inserted into rewritten `Cargo.toml`s.
-    pub bstd_path: Option<String>,
 }
 
 impl Decisions {
-    /// Populate every question with its recommended `bstd`-first option.
+    /// Populate every question with its recommended `runtime`-first option.
     pub fn from_recommended(questions: &[Question]) -> Self {
         let mut answers = BTreeMap::new();
         for q in questions {
             answers.insert(q.id.clone(), q.default_key().to_owned());
         }
-        Self { answers, bstd_path: None }
+        Self { answers }
     }
 
     pub fn get(&self, id: &str) -> Option<&str> {
@@ -115,7 +113,7 @@ impl Decisions {
     /// Policies requiring authority or ownership changes cannot be replaced
     /// by deterministic hashing or a named lock without the caller's consent.
     pub fn validate_conversion(&self) -> Result<(), crate::ConvertError> {
-        for (field, supported) in [("map:hasher", "fixed_state"), ("sync:locks", "named_bstd_lock")] {
+        for (field, supported) in [("map:hasher", "fixed_state"), ("sync:locks", "named_runtime_lock")] {
             if self.get(field).is_some_and(|choice| choice != supported) {
                 return Err(crate::ConvertError::InvalidDecisionsField {
                     field: field.to_owned(),
@@ -130,12 +128,12 @@ impl Decisions {
     pub fn dep_choice(&self, package: &str) -> DepChoice {
         let key = format!("dep:{package}");
         match self.get(&key) {
-            Some("replace_bstd") => DepChoice::ReplaceBstd,
+            Some("replace_package") => DepChoice::ReplacePackage,
             Some("wrap_sans_io_trait") => DepChoice::WrapSansIoTrait,
             Some("keep_external") => DepChoice::KeepExternal,
             Some(_) => DepChoice::KeepExternal,
             None => match lookup_crate(package).map(|m| m.disposition) {
-                Some(DepDisposition::DirectBstd) => DepChoice::ReplaceBstd,
+                Some(DepDisposition::DirectPackage) => DepChoice::ReplacePackage,
                 Some(DepDisposition::KeepExternal) => DepChoice::KeepExternal,
                 Some(DepDisposition::NeedsDecision) => DepChoice::KeepExternal,
                 Some(DepDisposition::Unknown) | None => DepChoice::KeepExternal,
@@ -199,12 +197,6 @@ impl Decisions {
             OwnString::from_str_in("version", alloc),
             Value::Int(blaze_data::Int::from_u64(1)),
         );
-        if let Some(p) = &self.bstd_path {
-            root.insert(
-                OwnString::from_str_in("bstd_path", alloc),
-                Value::Text(OwnString::from_str_in(p, alloc)),
-            );
-        }
         let mut ans = Map::new_in(alloc);
         for (k, v) in &self.answers {
             ans.insert(
@@ -243,17 +235,6 @@ impl Decisions {
                 });
             }
         }
-        let bstd_path = match root.get("bstd_path") {
-            Some(Value::Text(s)) => Some(s.as_str().to_owned()),
-            Some(Value::Null) | None => None,
-            Some(Value::Bool(_) | Value::Int(_) | Value::Float(_) | Value::Bytes(_)
-                | Value::List(_) | Value::Map(_)) => {
-                return Err(crate::ConvertError::InvalidDecisionsField {
-                    field: "bstd_path".to_owned(),
-                    expected: "a string or null",
-                });
-            }
-        };
         let mut answers = BTreeMap::new();
         let Some(Value::Map(map)) = root.get("answers") else {
             return Err(crate::ConvertError::InvalidDecisionsField {
@@ -270,13 +251,13 @@ impl Decisions {
             };
             answers.insert(k.to_owned(), s.as_str().to_owned());
         }
-        Ok(Self { answers, bstd_path })
+        Ok(Self { answers })
     }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DepChoice {
-    ReplaceBstd,
+    ReplacePackage,
     WrapSansIoTrait,
     KeepExternal,
 }
@@ -318,20 +299,20 @@ pub fn build_questions(analysis: &WorkspaceAnalysis) -> Vec<Question> {
             id: "alloc:strategy".to_owned(),
             category: QuestionCategory::Allocator,
             prompt: format!(
-                "Found {total_alloc} implicit-heap allocation sites (`Vec`, `String`, `Box`, `format!`, `vec!`). How should `bstd` memory allocation be threaded?"
+                "Found {total_alloc} implicit-heap allocation sites (`Vec`, `String`, `Box`, `format!`, `vec!`). How should `runtime` memory allocation be threaded?"
             ),
             affected: vec![format!("{total_alloc} sites across {} crates", analysis.crates.len())],
             options: vec![
                 QuestionOption {
                     key: "explicit_alloc_handle".to_owned(),
-                    label: "Thread `alloc: bstd::mem::Alloc<'_>` (Recommended)".to_owned(),
-                    impact: "Supply the allocator at growth sites. A `bstd::cap::Vec<T>` stores no allocator.".to_owned(),
+                    label: "Thread `alloc: blaze_own::Alloc<'_>` (Recommended)".to_owned(),
+                    impact: "Supply the allocator at growth sites. A `blaze_own::cap::Vec<T>` stores no allocator.".to_owned(),
                     recommended: true,
                 },
                 QuestionOption {
                     key: "cx_frame_scratch".to_owned(),
                     label: "Use `cx.frame()` on task-scoped functions".to_owned(),
-                    impact: "Scratch allocations freed automatically when each task ends; requires `cx: &bstd::Cx`.".to_owned(),
+                    impact: "Scratch allocations freed automatically when each task ends; requires `cx: &blaze_runtime::Cx`.".to_owned(),
                     recommended: false,
                 },
                 QuestionOption {
@@ -345,13 +326,13 @@ pub fn build_questions(analysis: &WorkspaceAnalysis) -> Vec<Question> {
         questions.push(Question {
             id: "alloc:struct_fields".to_owned(),
             category: QuestionCategory::Allocator,
-            prompt: "Convert owned collection fields to bstd and update matching impls?".to_owned(),
+            prompt: "Convert owned collection fields to Blaze packages and update matching impls?".to_owned(),
             affected: vec![format!("non-serde, non-repr(C) domain structs across {} crates", analysis.crates.len())],
             options: vec![
                 QuestionOption {
                     key: "parameterize_struct_fields".to_owned(),
                     label: "Convert supported collection fields (Recommended)".to_owned(),
-                    impact: "A `Vec<u8>` field becomes `bstd::cap::Vec<u8>`. Fields that retain an allocator borrow introduce a lifetime on the struct and its impls.".to_owned(),
+                    impact: "A `Vec<u8>` field becomes `blaze_own::cap::Vec<u8>`. Fields that retain an allocator borrow introduce a lifetime on the struct and its impls.".to_owned(),
                     recommended: true,
                 },
                 QuestionOption {
@@ -376,21 +357,21 @@ pub fn build_questions(analysis: &WorkspaceAnalysis) -> Vec<Question> {
             id: "io:state_machine_mode".to_owned(),
             category: QuestionCategory::StateMachineLift,
             prompt: format!(
-                "Found {} multi-step IO / async functions ({} total IO sites). Compile them into explicit `#![blaze::sans_io]` state machines + thin `bstd` drivers?",
+                "Found {} multi-step IO / async functions ({} total IO sites). Compile them into explicit `#![blaze::sans_io]` state machines + thin `runtime` drivers?",
                 analysis.total_sm_fn_candidates, analysis.total_effect_sites
             ),
             affected: sample,
             options: vec![
                 QuestionOption {
                     key: "lift_all_candidates".to_owned(),
-                    label: "Compile into explicit sans-IO state machines + thin `bstd` drivers (Recommended)".to_owned(),
-                    impact: "Generates `Effect`/`Event`/`Step`/`State` enums with exact live-variable analysis, pure `step()`, thin `bstd` driver, and deterministic sim test.".to_owned(),
+                    label: "Compile into explicit sans-IO state machines + thin `runtime` drivers (Recommended)".to_owned(),
+                    impact: "Generates `Effect`/`Event`/`Step`/`State` enums with exact live-variable analysis, pure `step()`, thin `runtime` driver, and deterministic sim test.".to_owned(),
                     recommended: true,
                 },
                 QuestionOption {
                     key: "thread_capabilities_only".to_owned(),
-                    label: "Thread narrowed `bstd` capabilities directly (`&Dir`, `&Net`, `&Clock`, `&Env`)".to_owned(),
-                    impact: "Keeps imperative function shape while removing ambient `std` authority (still simulatable via `bstd::test::Sim`).".to_owned(),
+                    label: "Thread narrowed `runtime` capabilities directly (`&Dir`, `&Net`, `&Clock`, `&Env`)".to_owned(),
+                    impact: "Keeps imperative function shape while removing ambient `std` authority (still simulatable via `blaze_core::sim::Sim`).".to_owned(),
                     recommended: false,
                 },
             ],
@@ -458,7 +439,7 @@ pub fn build_questions(analysis: &WorkspaceAnalysis) -> Vec<Question> {
             id: format!("procmacro:{}", krate.name),
             category: QuestionCategory::ProcMacroToComptime,
             prompt: format!(
-                "Custom proc-macro crate `{}` defines {} entry point(s) and pulls in `syn`/`quote`/`proc-macro2`. Rewrite with `comptime` / `const` reflection (`bstd::comptime` + `core::mem::type_info`)?",
+                "Custom proc-macro crate `{}` defines {} entry point(s) and pulls in `syn`/`quote`/`proc-macro2`. Rewrite with `comptime` / `const` reflection (`blaze_reflect::comptime` + `core::mem::type_info`)?",
                 krate.name,
                 krate.proc_macro_entries.len()
             ),
@@ -466,7 +447,7 @@ pub fn build_questions(analysis: &WorkspaceAnalysis) -> Vec<Question> {
             options: vec![
                 QuestionOption {
                     key: "comptime_reflection".to_owned(),
-                    label: "Rewrite with `const fn` + `core::mem::type_info` / `bstd::comptime` reflection (Recommended)".to_owned(),
+                    label: "Rewrite with `const fn` + `core::mem::type_info` / `blaze_reflect::comptime` reflection (Recommended)".to_owned(),
                     impact: "Generate a reflection scaffold. Port the macro logic before removing proc-macro dependencies.".to_owned(),
                     recommended: true,
                 },
@@ -530,7 +511,7 @@ pub fn build_questions(analysis: &WorkspaceAnalysis) -> Vec<Question> {
         });
     }
 
-    // 4c. Primitive obsession -> explicit `bstd::newtype::newtype!` (affine Offset/Len, typed IDs, Port, Alignment, Duration).
+    // 4c. Primitive obsession -> explicit `blaze_newtype::newtype!` (affine Offset/Len, typed IDs, Port, Alignment, Duration).
     if analysis.total_newtype_candidates > 0 {
         let sample: Vec<String> = analysis
             .crates
@@ -549,15 +530,15 @@ pub fn build_questions(analysis: &WorkspaceAnalysis) -> Vec<Question> {
             id: "newtype:promote_primitives".to_owned(),
             category: QuestionCategory::Newtype,
             prompt: format!(
-                "Found {} bare-primitive domain parameters/fields (`offset`/`len`, `*_id`, `port`, `*_ms`, `align`). Generate `src/newtypes.rs` with explicit `bstd::newtype::newtype!` (affine `Offset`/`Len`, `bstd::id::id!`, Kotlin-style `delegate`, zero blanket `Deref`)?",
+                "Found {} bare-primitive domain parameters/fields (`offset`/`len`, `*_id`, `port`, `*_ms`, `align`). Generate `src/newtypes.rs` with explicit `blaze_newtype::newtype!` (affine `Offset`/`Len`, `blaze_kit::id!`, Kotlin-style `delegate`, zero blanket `Deref`)?",
                 analysis.total_newtype_candidates
             ),
             affected: sample,
             options: vec![
                 QuestionOption {
                     key: "emit_newtypes_module".to_owned(),
-                    label: "Generate `src/newtypes.rs` using `bstd::newtype::newtype!` & `bstd::id::id!` (Recommended)".to_owned(),
-                    impact: "Prevents `Offset + Offset` and `Offset`/`Len` mixups at compile time; composes cleanly with `bstd::TypeSet!` for order-independent typed bundles.".to_owned(),
+                    label: "Generate `src/newtypes.rs` using `blaze_newtype::newtype!` & `blaze_kit::id!` (Recommended)".to_owned(),
+                    impact: "Prevents `Offset + Offset` and `Offset`/`Len` mixups at compile time; composes cleanly with order-independent typed bundles.".to_owned(),
                     recommended: true,
                 },
                 QuestionOption {
@@ -577,19 +558,19 @@ pub fn build_questions(analysis: &WorkspaceAnalysis) -> Vec<Question> {
             id: "map:hasher".to_owned(),
             category: QuestionCategory::HashMapPolicy,
             prompt: format!(
-                "Found {total_maps} hash map/set sites (`HashMap`, `FxHashMap`, `IndexMap`). Which default hasher should `bstd::map::Map` use?"
+                "Found {total_maps} hash map/set sites (`HashMap`, `FxHashMap`, `IndexMap`). Which default hasher should `blaze_hash::Map` use?"
             ),
             affected: vec![format!("{total_maps} map/set sites")],
             options: vec![
                 QuestionOption {
                     key: "fixed_state".to_owned(),
-                    label: "`bstd::hash::FixedState` (foldhash, deterministic) (Recommended)".to_owned(),
+                    label: "`blaze_hash::FixedState` (foldhash, deterministic) (Recommended)".to_owned(),
                     impact: "Fastest for internal keys, deterministic across runs; pass `SipKey` only on attacker-controlled keys.".to_owned(),
                     recommended: true,
                 },
                 QuestionOption {
                     key: "sip_key".to_owned(),
-                    label: "`bstd::hash::SipKey` (DoS-resistant, injected from `Io::sip_key`)".to_owned(),
+                    label: "`blaze_hash::SipKey` (DoS-resistant, injected from `Io::sip_key`)".to_owned(),
                     impact: "Requires manual SipKey threading. Automatic conversion will refuse this policy.".to_owned(),
                     recommended: false,
                 },
@@ -603,19 +584,19 @@ pub fn build_questions(analysis: &WorkspaceAnalysis) -> Vec<Question> {
             id: "sync:locks".to_owned(),
             category: QuestionCategory::SyncPolicy,
             prompt: format!(
-                "Found {total_locks} lock/sync sites (`Mutex`, `RwLock`, `OnceLock`). How should synchronization migrate to `bstd::sync`?"
+                "Found {total_locks} lock/sync sites (`Mutex`, `RwLock`, `OnceLock`). How should synchronization migrate to `blaze_runtime::sync`?"
             ),
             affected: vec![format!("{total_locks} sync sites")],
             options: vec![
                 QuestionOption {
-                    key: "named_bstd_lock".to_owned(),
-                    label: "Replace with named `bstd::sync::Lock` / `RwLock` (Recommended)".to_owned(),
+                    key: "named_runtime_lock".to_owned(),
+                    label: "Replace with named `blaze_runtime::sync::Lock` / `RwLock` (Recommended)".to_owned(),
                     impact: "Migrate lock names, context and initialization manually.".to_owned(),
                     recommended: true,
                 },
                 QuestionOption {
                     key: "bounded_chan_actor".to_owned(),
-                    label: "Convert shared-state locks into single-owner state + `bstd::sync::Chan`".to_owned(),
+                    label: "Convert shared-state locks into single-owner state + `blaze_runtime::sync::Chan`".to_owned(),
                     impact: "Requires a manual ownership refactor. Automatic conversion will refuse this policy.".to_owned(),
                     recommended: false,
                 },
@@ -637,7 +618,7 @@ pub fn build_questions(analysis: &WorkspaceAnalysis) -> Vec<Question> {
         if !needs_question {
             continue;
         }
-        let target_desc = mapping.map(|m| m.target).unwrap_or("no built-in bstd equivalent yet");
+        let target_desc = mapping.map(|m| m.target).unwrap_or("no built-in Blaze equivalent yet");
         let summary = mapping
             .map(|m| m.summary)
             .unwrap_or("Not in built-in catalog; decide whether to replace, wrap behind a sans-IO trait, or keep.");
@@ -653,7 +634,7 @@ pub fn build_questions(analysis: &WorkspaceAnalysis) -> Vec<Question> {
             affected: users.iter().cloned().collect(),
             options: vec![
                 QuestionOption {
-                    key: "replace_bstd".to_owned(),
+                    key: "replace_package".to_owned(),
                     label: format!("Replace with `{target_desc}` (drives external deps toward 0)"),
                     impact: format!("Attempt supported path rewrites for `{pkg}`. Unresolved uses require manual migration."),
                     recommended: recommend_replace,

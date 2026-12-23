@@ -1,24 +1,22 @@
-//! `#[bstd::main]` on a `main` that takes nothing (D104: every blaze `main` goes through
-//! `std::main`). Its own test target: each `#[bstd::main]` exports the hosted start
-//! `bstd_hosted_start`, so one test crate holds one.
+//! `#[blaze_runtime::main]` on a `main` that takes nothing (D104: every blaze `main` goes through
+//! `blaze_runtime::main`). Its own test target: each `#[blaze_runtime::main]` exports the hosted start
+//! `blaze_hosted_start`, so one test crate holds one.
 //!
 //! Run the generated `main` in a child so the parent can check both its returned status
 //! and the error written to standard error.
 
 #![feature(macro_attr)]
 
-extern crate blaze_runtime as bstd;
-
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
-use bstd::entry::{Error, Exit, Status};
+use blaze_runtime::entry::{Error, Exit, Status};
 
 /// A `main` that takes nothing.
 mod bare {
     use super::Error;
 
-    #[bstd::main]
+    #[blaze_runtime::main]
     pub fn main() -> Result<(), Error> {
         Err(Error::new("bare main ran"))
     }

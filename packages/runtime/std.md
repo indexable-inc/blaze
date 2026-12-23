@@ -4,7 +4,7 @@
 
 See [the runtime](src/lib.bl).
 
-As [packages](/packages/bstd/packages.md) replace bstd, keep these guarantees across
+As [packages](/packages/bstd/packages.md) replace the facade, keep these guarantees across
 package boundaries. A call should say which resources it needs and when
 it can wait, copy input or commit a change to disk.
 
@@ -50,7 +50,7 @@ writes without a durability policy. Distinguish writing from waiting for
 a device. A function can promise the first without paying for the second.
 To flag hidden copies, first track which argument bytes reach an allocation.
 
-## What Rust's std got wrong, and what bstd does
+## What Rust's std got wrong, and what the runtime does
 
 A machine-sized index says neither which table owns it nor how large that
 table can be. Use a distinct index type per table and a checked width at

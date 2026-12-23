@@ -61,7 +61,7 @@
 //! [`Dir`] of either rights are not linear: dropping one loses nothing. The positional ops in
 //! flight, [`File::read_into`] and [`File::write_from`], are [`Pending`] values.
 //!
-//! **What blaze-core's effects decide for bstd today.**
+//! **What blaze-core's effects decide for runtime today.**
 //!
 //! - Each file is a name under the driver's root and an `Io`: effects name files, not
 //!   handles. So a read-only narrowing is the type's alone, not the OS's, and an open is
@@ -710,7 +710,7 @@ impl Drop for FileLock {
             let lock = *tag;
             let req = io.submit(|t| Effect::Unlock { lock, tag: t });
             let until = blaze_core::wait::Deadline::after(io.now(), core::time::Duration::from_secs(5));
-            let _ = io.settle(req, until, "bstd::fs::FileLock unlock");
+            let _ = io.settle(req, until, "blaze_runtime::fs::FileLock unlock");
         }
     }
 }
@@ -797,10 +797,10 @@ impl How {
     #[blaze::nonblocking]
     pub const fn says(self) -> &'static str {
         match self {
-            How::Written => "bstd::fs publish: wrote the bytes",
-            How::Cloned => "bstd::fs publish: cloned a flushed file",
-            How::Copied => "bstd::fs publish: copied a file's bytes",
-            How::Derived => "bstd::fs publish: cloned a flushed file and wrote the ranges that differ",
+            How::Written => "blaze_runtime::fs publish: wrote the bytes",
+            How::Cloned => "blaze_runtime::fs publish: cloned a flushed file",
+            How::Copied => "blaze_runtime::fs publish: copied a file's bytes",
+            How::Derived => "blaze_runtime::fs publish: cloned a flushed file and wrote the ranges that differ",
         }
     }
 }
@@ -1066,7 +1066,7 @@ pub enum FsKind {
     /// A record written in place ([`Dir::reserve`]) was refused by its state machine:
     /// blaze-core's error, the step and why.
     Reserve(blaze_core::reserve::ReserveError),
-    /// The write in place lost its order on bstd's side: a bstd bug, named.
+    /// The write in place lost its order on runtime's side: a runtime bug, named.
     Reserving(Reserving),
     /// A file of `len` bytes is longer than this machine's memory can index.
     TooLong { len: u64 },
@@ -1158,49 +1158,49 @@ impl fmt::Display for FsError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         let (op, path) = (self.op.name(), &self.path);
         match &self.kind {
-            FsKind::NotFound => write!(f, "bstd::fs {op} of {path}: not found"),
-            FsKind::IsADirectory => write!(f, "bstd::fs {op} of {path}: is a directory"),
-            FsKind::NotADirectory => write!(f, "bstd::fs {op} of {path}: is a file, not a directory"),
+            FsKind::NotFound => write!(f, "blaze_runtime::fs {op} of {path}: not found"),
+            FsKind::IsADirectory => write!(f, "blaze_runtime::fs {op} of {path}: is a directory"),
+            FsKind::NotADirectory => write!(f, "blaze_runtime::fs {op} of {path}: is a file, not a directory"),
             FsKind::Exists => write!(
                 f,
-                "bstd::fs {op} of {path}: something is there, and {op} makes a new file, never replaces one \
+                "blaze_runtime::fs {op} of {path}: something is there, and {op} makes a new file, never replaces one \
                  (Dir::publish replaces)"
             ),
-            FsKind::Stopped(stopped) => write!(f, "bstd::fs {op} of {path}: {stopped}"),
-            FsKind::OverQuota(over) => write!(f, "bstd::fs {op} of {path}: its directory's quota: {over}"),
+            FsKind::Stopped(stopped) => write!(f, "blaze_runtime::fs {op} of {path}: {stopped}"),
+            FsKind::OverQuota(over) => write!(f, "blaze_runtime::fs {op} of {path}: its directory's quota: {over}"),
             FsKind::Stale { flushed_at, changed_at } => write!(
                 f,
-                "bstd::fs {op} of {path}: the file was changed after it was flushed (the flush saw \
+                "blaze_runtime::fs {op} of {path}: the file was changed after it was flushed (the flush saw \
                  change {flushed_at}, and change {changed_at} came after), so a clone would wait for \
                  its writeback: nothing was cloned (flush it again, `Written::from(flushed).flush(cx)`, \
                  or copy it)"
             ),
             FsKind::Moved { stated, read } => write!(
                 f,
-                "bstd::fs {op} of {path}: the file's length moved while it was read ({stated} bytes at its open, \
+                "blaze_runtime::fs {op} of {path}: the file's length moved while it was read ({stated} bytes at its open, \
                  {read} read): it is being written; nothing was read"
             ),
-            FsKind::Driver(said) => write!(f, "bstd::fs {op} of {path}: {said}"),
+            FsKind::Driver(said) => write!(f, "blaze_runtime::fs {op} of {path}: {said}"),
             FsKind::Answered(done) => {
-                write!(f, "bstd::fs {op} of {path}: the driver answered {done} (a driver's bug)")
+                write!(f, "blaze_runtime::fs {op} of {path}: the driver answered {done} (a driver's bug)")
             }
-            FsKind::Reserve(error) => write!(f, "bstd::fs {op} of {path}: {error}"),
-            FsKind::Reserving(why) => write!(f, "bstd::fs {op} of {path}: the write in place lost its order ({why:?}, a bstd bug)"),
-            FsKind::TooLong { len } => write!(f, "bstd::fs {op} of {path}: {len} bytes is more than this machine's memory indexes"),
-            FsKind::Confined(Confined::PrefixNotPath) => write!(f, "bstd::fs {op} of {path}: a folder above it is no path"),
+            FsKind::Reserve(error) => write!(f, "blaze_runtime::fs {op} of {path}: {error}"),
+            FsKind::Reserving(why) => write!(f, "blaze_runtime::fs {op} of {path}: the write in place lost its order ({why:?}, a runtime bug)"),
+            FsKind::TooLong { len } => write!(f, "blaze_runtime::fs {op} of {path}: {len} bytes is more than this machine's memory indexes"),
+            FsKind::Confined(Confined::PrefixNotPath) => write!(f, "blaze_runtime::fs {op} of {path}: a folder above it is no path"),
             FsKind::Confined(Confined::NotADirectory) => {
-                write!(f, "bstd::fs {op} of {path}: a symbolic link (or a file) where a confined call needs a directory")
+                write!(f, "blaze_runtime::fs {op} of {path}: a symbolic link (or a file) where a confined call needs a directory")
             }
-            FsKind::NoRootDescriptor => write!(f, "bstd::fs {op} of {path}: the native world has no open descriptor of its root"),
+            FsKind::NoRootDescriptor => write!(f, "blaze_runtime::fs {op} of {path}: the native world has no open descriptor of its root"),
             FsKind::TwoContents { there, wrote } => match wrote {
                 Some(len) => write!(
                     f,
-                    "bstd::fs {op} of {path}: it holds {there} bytes and this publish's content is not that (it wrote {len}): \
+                    "blaze_runtime::fs {op} of {path}: it holds {there} bytes and this publish's content is not that (it wrote {len}): \
                      two contents under one name, which publish_new never replaces"
                 ),
                 None => write!(
                     f,
-                    "bstd::fs {op} of {path}: it holds {there} bytes and this publish's content is not that (its temporary file is gone): \
+                    "blaze_runtime::fs {op} of {path}: it holds {there} bytes and this publish's content is not that (its temporary file is gone): \
                      two contents under one name, which publish_new never replaces"
                 ),
             },
@@ -1318,7 +1318,7 @@ enum Missing {
     Refuse,
 }
 
-/// The one place bstd waits for a file's bytes to reach the device: everything written to
+/// The one place runtime waits for a file's bytes to reach the device: everything written to
 /// `name` before this was asked has, once it returns.
 fn flush_wait(io: &Io, cx: &Cx, op: FsOp, name: &FileName) -> Result<(), FsError> {
     // clone: the effect's name, a refcount.
@@ -1466,7 +1466,7 @@ fn rename_synced(io: &Io, cx: &Cx, op: FsOp, from: &FileName, to: &FileName) -> 
     Ok(Renamed(()))
 }
 
-/// The one place bstd submits a rename, as `effect` makes it; only [`rename_unsynced`] and
+/// The one place runtime submits a rename, as `effect` makes it; only [`rename_unsynced`] and
 /// [`rename_synced`] call it. Under [`Plant::PublishBeforeRename`] a publish's rename is
 /// handed to the driver and not waited for: the planted bug of the durability tests.
 fn rename_by(
@@ -1760,7 +1760,7 @@ impl Dir<ReadWrite> {
 impl<S: Scope> Dir<ReadWrite, S> {
     /// The same directory with a quota: at most `bytes` bytes are written through the `Dir`
     /// this returns, through its subdirectories and through the files opened from them,
-    /// counted by bstd. A write with no room left ends in [`FsKind::OverQuota`], and nothing
+    /// counted by runtime. A write with no room left ends in [`FsKind::OverQuota`], and nothing
     /// of it is written. A quota set on a directory that has one is inside it: both count,
     /// so it never raises what is left (packages/runtime/std.md, "Budgets ride the same
         /// way").
@@ -1768,7 +1768,7 @@ impl<S: Scope> Dir<ReadWrite, S> {
     /// What it counts is bytes handed to the driver: an append's, a positional write's, a
     /// publish's bytes (a copy's as they are copied, a patch's ranges; a clone hands over
     /// none), and the length a [`File::set_len`] names. A publish over a file or a remove
-    /// gives nothing back, since effects name files and bstd would have to stat before every
+    /// gives nothing back, since effects name files and runtime would have to stat before every
     /// change to know what it freed; and a positional write past a file's end is counted as
     /// its bytes, not the hole before them. So the files written through it by appends and
     /// publishes of bytes never hold more than the quota; bytes held on the disk are the
@@ -1967,7 +1967,7 @@ impl<#[blaze::linear] P: Rights> Dir<P> {
                 return Err(FsError::new(FsOp::List, &self.base, FsKind::Answered(answered)));
             };
             found.try_reserve(1).map_err(|_| {
-                let stopped = Stopped::OutOfMemory { arena: "bstd::fs list", asked: size_of::<(Path, Meta)>() };
+                let stopped = Stopped::OutOfMemory { arena: "blaze_runtime::fs list", asked: size_of::<(Path, Meta)>() };
                 FsError::new(FsOp::List, &self.base, FsKind::Stopped(stopped))
             })?;
             found.push((path, Meta::of(meta)));
@@ -2016,7 +2016,7 @@ impl<#[blaze::linear] P: Rights> Dir<P> {
                 FsOp::Entries,
                 &self.base,
                 FsKind::Stopped(Stopped::OutOfMemory {
-                    arena: "bstd::fs::entries_many",
+                    arena: "blaze_runtime::fs::entries_many",
                     asked: dirs.len().saturating_mul(size_of::<Option<Entries>>()),
                 }),
             )
@@ -2034,7 +2034,7 @@ impl<#[blaze::linear] P: Rights> Dir<P> {
         let mut tags = LinearGuard::new(CapVec::<Tag>::new(), move |v| v.drop_with(alloc));
         let mut meta = LinearGuard::new(CapVec::<(usize, DirName, Option<Path>)>::new(), move |v| v.drop_with(alloc));
         let no_room = |error| FsError::new(FsOp::Entries, &self.base, FsKind::Stopped(
-            scratch_oom(error, "bstd::fs::entries_many"),
+            scratch_oom(error, "blaze_runtime::fs::entries_many"),
         ));
         with alloc = alloc {
             tags.try_reserve(cap).map_err(no_room)?;
@@ -2211,7 +2211,7 @@ impl<#[blaze::linear] P: Rights> Dir<P> {
             };
             with alloc = alloc {
                 prefixes.try_reserve(1).map_err(|error| {
-                    FsError::new(op, name, FsKind::Stopped(scratch_oom(error, "bstd::fs confined prefixes")))
+                    FsError::new(op, name, FsKind::Stopped(scratch_oom(error, "blaze_runtime::fs confined prefixes")))
                 })?;
                 prefixes.push(sub);
             }
@@ -2346,7 +2346,7 @@ impl<#[blaze::linear] P: Rights> Dir<P> {
         let alloc = Alloc::of(cx.frame());
         let mut names = LinearGuard::new(CapVec::<FileName>::new(), move |v| v.drop_with(alloc));
         let no_room = |error| FsError::new(FsOp::Read, &self.base, FsKind::Stopped(
-            scratch_oom(error, "bstd::fs::read_all_many"),
+            scratch_oom(error, "blaze_runtime::fs::read_all_many"),
         ));
         with alloc = alloc {
             names.try_reserve(paths.len()).map_err(no_room)?;
@@ -2548,7 +2548,7 @@ impl Dir<ReadWrite> {
                     // alloc: the effect's bytes, which blaze-core's `Effect` owns.
                     let mut bytes = Vec::new();
                     bytes.try_reserve_exact(room).map_err(|_| FsError::new(FsOp::Publish, &temp,
-                        FsKind::Stopped(Stopped::OutOfMemory { arena: "bstd::fs parts", asked: room })))?;
+                        FsKind::Stopped(Stopped::OutOfMemory { arena: "blaze_runtime::fs parts", asked: room })))?;
                     while bytes.len() < room {
                         if part.is_empty() {
                             match rest.next() {
@@ -2583,7 +2583,7 @@ impl Dir<ReadWrite> {
                 let buffer = || -> Result<Vec<u8>, FsError> {
                     let mut bytes = Vec::new();
                     bytes.try_reserve_exact(room).map_err(|_| FsError::new(FsOp::Publish, &temp,
-                        FsKind::Stopped(Stopped::OutOfMemory { arena: "bstd::fs parts_of", asked: room })))?;
+                        FsKind::Stopped(Stopped::OutOfMemory { arena: "blaze_runtime::fs parts_of", asked: room })))?;
                     Ok(bytes)
                 };
                 let mut bytes = buffer()?;
@@ -3489,13 +3489,13 @@ impl<#[blaze::linear] P: Rights> File<P> {
     #[track_caller]
     pub fn read_into<'buf>(&'buf self, into: &'buf mut [u8], at: u64) -> Pending<'buf, ReadInto<'buf>> {
         if let Err(error) = positional_span(FsOp::Read, &self.name, at, into.len()) {
-            return pending::refused(&self.io, "bstd::fs read_into", ReadInto { name: Err(error) });
+            return pending::refused(&self.io, "blaze_runtime::fs read_into", ReadInto { name: Err(error) });
         }
         // clone: the effect's name, a refcount.
         let file = self.name.clone();
         let len = into.len();
         let effect = |tag| Effect::Read { file, at, len, tag };
-        pending::start(&self.io, "bstd::fs read_into", into, effect, ReadInto { name: Ok(&self.name) })
+        pending::start(&self.io, "blaze_runtime::fs read_into", into, effect, ReadInto { name: Ok(&self.name) })
     }
 
     /// Up to `len` bytes at `at` added to `into`, fewer at the end of the file; how many.
@@ -3672,7 +3672,7 @@ impl File<ReadWrite> {
         }
         let reserve = total.saturating_add(4096);
         cx.scratch(reserve, |scx| {
-            let mut buf = Bytes::with_capacity_in(scx.frame(), "bstd::fs::append_vectored", total)
+            let mut buf = Bytes::with_capacity_in(scx.frame(), "blaze_runtime::fs::append_vectored", total)
                 .map_err(|s| FsError::new(FsOp::Append, &self.name, FsKind::Stopped(s)))?;
             for &p in parts {
                 if !p.is_empty() {
@@ -3698,7 +3698,7 @@ impl File<ReadWrite> {
     pub fn write_from<'buf>(&'buf self, from: &'buf [u8], at: u64) -> Pending<'buf, WriteFrom<'buf>> {
         let name = &self.name;
         if let Err(error) = positional_span(FsOp::WriteAt, name, at, from.len()) {
-            return pending::refused(&self.io, "bstd::fs write_from", WriteFrom::Refused(error));
+            return pending::refused(&self.io, "blaze_runtime::fs write_from", WriteFrom::Refused(error));
         }
         let asked = Cast::<usize, u64>::widen(from.len());
         // The planted bug of the budget tests: the quota is looked at once the bytes are written.
@@ -3709,14 +3709,14 @@ impl File<ReadWrite> {
             Some(_) | None => None,
         };
         if let Some(short) = short {
-            return pending::refused(&self.io, "bstd::fs write_from", WriteFrom::Refused(FsError::new(FsOp::WriteAt, name, FsKind::OverQuota(short))));
+            return pending::refused(&self.io, "blaze_runtime::fs write_from", WriteFrom::Refused(FsError::new(FsOp::WriteAt, name, FsKind::OverQuota(short))));
         }
         // clone: the effect's name, a refcount.
         let file = self.name.clone();
         // alloc: the effect's bytes, which blaze-core's `Effect` owns.
         let bytes = from.to_vec();
         let effect = |tag| Effect::WriteAt { file, at, bytes, tag };
-        pending::start(&self.io, "bstd::fs write_from", &mut [], effect, WriteFrom::InFlight { name, quota, asked, after })
+        pending::start(&self.io, "blaze_runtime::fs write_from", &mut [], effect, WriteFrom::InFlight { name, quota, asked, after })
     }
 
     /// `bytes` written at `at`, past the end making it longer, as durably as `durable`
@@ -3784,7 +3784,7 @@ impl File<ReadWrite> {
         positional_span(FsOp::WriteAt, &self.name, at, total)?;
         let reserve = total.saturating_add(4096);
         cx.scratch(reserve, |scx| {
-            let mut buf = Bytes::with_capacity_in(scx.frame(), "bstd::fs::write_vectored", total)
+            let mut buf = Bytes::with_capacity_in(scx.frame(), "blaze_runtime::fs::write_vectored", total)
                 .map_err(|s| FsError::new(FsOp::WriteAt, &self.name, FsKind::Stopped(s)))?;
             for &p in parts {
                 if !p.is_empty() {
@@ -4039,7 +4039,7 @@ impl File<ReadWrite> {
         frame: &'a Frame,
         capacity: NonZero<usize>,
     ) -> Result<Buffered<'f, 'a>, FsError> {
-        let mut held = Bytes::new_in(frame, "bstd::fs buffered");
+        let mut held = Bytes::new_in(frame, "blaze_runtime::fs buffered");
         held.try_reserve(capacity.get())
             .map_err(|stopped| FsError::new(FsOp::Append, &self.name, FsKind::Stopped(stopped)))?;
         Ok(Buffered {

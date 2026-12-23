@@ -200,10 +200,12 @@ test "rust.sealed a written impl survives sealing and an opt-out" {
 
 test "rust.sealed duplication excludes resources even when their fields can duplicate" {
     const pair: Pair = .{ .dep =
-        \\#[blaze::given(duplicate)] trait Duplicate { fn dup(&self) -> Self; }
-        \\impl Duplicate for usize { fn dup(&self) -> Self { *self } }
+        \\#[blaze::given(duplicate)] trait Duplicate { fn dup(self) -> Self; }
+        \\impl Duplicate for usize { fn dup(self) -> Self { self } }
+        \\impl Duplicate for usize { fn dup(self) -> Self { *self } }
         \\impl Copy for *const usize {}
-        \\impl Duplicate for *const usize { fn dup(&self) -> Self { *self } }
+        \\impl Duplicate for *const usize { fn dup(self) -> Self { self } }
+        \\impl Duplicate for *const usize { fn dup(self) -> Self { *self } }
         \\struct Value(usize);
         \\struct Address(*const usize);
         \\#[blaze::linear] struct Ticket(usize);
@@ -241,7 +243,7 @@ test "rust.sealed a recursive field does not hide a missing sibling bound" {
 
 test "rust.sealed a missing method names the field that lacks its trait" {
     const pair: Pair = .{ .dep =
-        \\#[blaze::given(duplicate)] trait Duplicate { fn dup(&self) -> Self; }
+        \\#[blaze::given(duplicate)] trait Duplicate { fn dup(self) -> Self; }
         \\struct Record { file: u8 }
     , .field = "file" };
     try pair.check("use dep::Duplicate; fn f(x: dep::Record) { let y = x.dup(); }", .unsatisfied_bound, null);

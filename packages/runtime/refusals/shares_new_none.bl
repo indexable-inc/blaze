@@ -1,6 +1,7 @@
 //! refused: Shares::new: D is at least 1
 // A value split into no parts.
-use bstd::{cell::Token, own::Shares};
+use blaze_cell::Token;
+use blaze_reach::Shares;
 
 pub fn run() {
     Token::scope(|token| {
