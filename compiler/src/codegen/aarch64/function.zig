@@ -54,6 +54,7 @@ pub fn compileFunction(
     global_patches: *std.ArrayListUnmanaged(GlobalPatch),
     extern_patches: *std.ArrayListUnmanaged(ExternPatch),
     unwind: *types.Unwind,
+    trace: ?*@import("../../ir/explain.zig").Trace,
 ) CodegenError!u32 {
     if (source.machine) |m| {
         if (syscall_target.isSfi() or m.code.len % 4 != 0) return error.UnsupportedOp;
@@ -95,6 +96,7 @@ pub fn compileFunction(
     defer if (lowered) |*f| f.deinit(scratch);
     const scalars: []emit.Scalar = if (mode == .native) try arithmetic.scalarize(scratch, original, &lowered, cpu.cssc) else &.{};
     const func = if (lowered) |*f| f else original;
+    if (trace) |t| if (homes != null or lowered != null) try t.lower(func);
     const landings = &unwind.landings;
     const n_insts = func.insts.len;
     const n_blocks = func.blocks.items.len;
@@ -537,6 +539,10 @@ pub fn compileFunction(
         .returned = check.returned(proved),
         .cuts = cuts,
     });
+    if (trace) |t| {
+        try @import("../explain.zig").save(t, proved, check.Decoder{ .words = old }, old, cuts, try check.relocations(scratch, relocations));
+        t.length = code.items.len;
+    }
     return frame_size;
 }
 
