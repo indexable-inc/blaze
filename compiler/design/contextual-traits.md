@@ -12,7 +12,7 @@ start at `compiler/src/rust/`.
 - `items/witness.zig:28–48` checks supertraits and uses of Self. Keep one
   coherent family per name. Require matching equality for an order. Derive
   it from comparison only when that derivation is declared by the trait.
-- `items/coherence.zig:58,444` exempts named impls from orphan checks and
+- `items/coherence.zig:58,451` exempts named impls from orphan checks and
   checks overlap within each group. Ordinary candidates use a crate view.
 - `tests/body/given.zig:9–19` exercises contextual value arguments.
   `mono/mod.zig:538,897,981` refuses witness objects, erases witnesses for
@@ -100,12 +100,15 @@ Name one alternative. Dependency order never breaks a tie.
 - [Rust named impl proposals](https://internals.rust-lang.org/t/looking-for-rfc-coauthors-on-named-impls/6275)
   raise the same map hazard. Keep the name in the type across calls.
 
-In packages, at least 12 production single-field adapters could go.
+In packages, at least 16 production single-field adapters could go.
 Four keys are FacetKey (bfind/src/format.bl:1344), NameKey (cad/src/lib.bl:616),
 Unicode (commonmark/src/unicase/mod.bl:8) and InternedName
 (cert/src/lean_kernel.bl:453). Eight Show adapters run from Hex to Quoted
-(text/src/show.bl:246–325). Audit `impl Ord`, `impl Hash` and `impl Show`
-including generic impls. Exclude tests and wrappers enforcing invariants.
+(text/src/show.bl:246–325). Four more in harness are Spoken, Named, Lossy
+and Words (video). Screen 56 candidates with the query below, then exclude
+tests, domain types, storage and Rust formatting bridges.
+
+    rg -UPo 'struct (\w+)(?:<[^;{}]*>)?\((?:[^,;()<>]|<[^;{}()]*>)+\);(?=(?s:.*?)impl[^\n]*\b(?:Ord|Hash|Show) for \1\b)' packages -g '*.{bl,rs}'
 
 ## Landing order
 
