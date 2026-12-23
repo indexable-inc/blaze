@@ -28,6 +28,8 @@ Compare the shortest idiomatic program with the best known version on the same i
 
 ## Small packages
 
+What is decided but not done yet: [where the packages are going](/packages/where-we-are-going.md). Read it before you start something big, and keep it true.
+
 A package is one idea that others can use. Unused code costs a program nothing, and packages find each other by name, so there is no price for a small one.
 
 - **Search first.** Before you write a helper, look for it by what it does, in the session or with `rg`. If a second package needs it, move it to a package of its own or to the one whose idea it is. Do not copy it.
