@@ -452,7 +452,8 @@ fn extended(r: *Reader, prefix: Prefix, lock: bool) ?Step {
             _ = r.byte();
             return .{ .kind = .op, .rd = gpr(m.rm), .a = gpr(m.rm), .flags_out = true };
         },
-        0xbc => return if (m.rm == NO) null else .{ .kind = .op, .rd = gpr(m.reg), .a = gpr(m.rm), .flags_out = true },
+        // BSF and BSR.
+        0xbc, 0xbd => return if (m.rm == NO) null else .{ .kind = .op, .rd = gpr(m.reg), .a = gpr(m.rm), .flags_out = true },
         0x10 => return m.load(vec(m.reg), 16),
         0x11 => return m.store(vec(m.reg), 16),
         0x2e => return comparison(m),

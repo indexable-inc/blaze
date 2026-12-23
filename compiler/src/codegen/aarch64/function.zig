@@ -119,7 +119,7 @@ const Emitter = struct {
                 .ordinary => {},
                 .dead => continue,
                 .cnt, .ctz, .clz, .cnt32, .ctz32, .clz32, .rbit, .rbit32, .abs, .ror32 => {
-                    try emit.emitScalar(e.allocator, e.code, e.func, e.allocation.locs[e.func.insts.items(.lhs)[i]], e.allocation.locs[i], e.scalars[i]);
+                    try emit.emitScalar(e.allocator, e.code, e.func, e.allocation.locs[e.func.insts.items(.lhs)[i]], e.allocation.locs[i], e.scalars[i], e.cpu.cssc);
                     continue;
                 },
             };
@@ -624,7 +624,7 @@ pub fn compileFunction(
     defer machine.deinit(scratch);
     if (mode == .native) selection.prepare(&machine, func);
     const allocation = try regalloc.allocate(scratch, func, mode, callee_clobbers);
-    try arithmetic.prune(scratch, func, scalars, allocation.use_count);
+    try @import("../../ir/opt/bit_count.zig").prune(scratch, func, scalars, allocation.use_count);
     const vectors: []const u5 = if (mode == .native) try regalloc.vectorSlotsFor(scratch, func, allocation.use_count, allocation.has_calls) else &.{};
     try frame.prologue(allocator, scratch, code, func, mode, &allocation);
     unwind.frame = frame.unwinding(mode, &allocation);
