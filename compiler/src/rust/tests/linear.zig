@@ -333,7 +333,7 @@ test "rust.ext_effects drop_with leaves ordinary fields to the consumer" {
         \\fn run(p:*mut i32){let mut h=H(p); let v=Value(D(p,2));
     ;
     // A pattern that takes no part leaves the whole value, so its scope still ends it.
-    for ([_]struct { []const u8, u64 }{ .{ "}", 12 }, .{ "v.end(&mut h);}", 12 }, .{ "let Value(_)=v; log(p,3);}", 312 } }) |case| {
+    for ([_]struct { []const u8, i32 }{ .{ "}", 12 }, .{ "v.end(&mut h);}", 12 }, .{ "let Value(_)=v; log(p,3);}", 312 } }) |case| {
         var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
         defer arena.deinit();
         try unwind.run(arena.allocator(), try std.mem.concat(arena.allocator(), u8, &.{ fixture, case[0] }), case[1], false);
