@@ -364,8 +364,7 @@ fn one(a: A, io: Io, options: commands.RunOptions, stdout: *Io.Writer, stderr: *
         try engine.refuse(stderr, err);
         return 2;
     };
-    try stderr.writeAll(result.output);
-    try stderr.writeAll(result.diagnostics_text);
+    _ = try repl.emit(result, false, stderr, stderr);
     try stderr.flush();
     const change: Change = .{ .snapshot = result.snapshot, .did = result.did };
     try change.write(stdout, token);

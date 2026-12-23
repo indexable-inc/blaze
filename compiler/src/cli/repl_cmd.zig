@@ -80,21 +80,7 @@ pub fn command(a: A, io: Io, line: S, out: *Io.Writer, err: *Io.Writer) !u8 {
     return 2;
 }
 
-pub fn emit(result: engine.Result, json: bool, out: *Io.Writer, err: *Io.Writer) !u8 {
-    if (json) {
-        try std.json.Stringify.value(.{
-            .status = result.status,
-            .did = result.did,
-            .output = result.output,
-            .diagnostics = result.diagnostics_text,
-        }, .{}, out);
-        try out.writeByte('\n');
-    } else {
-        try out.writeAll(result.output);
-        try err.writeAll(result.diagnostics_text);
-    }
-    return result.status;
-}
+pub const emit = @import("render.zig").emit;
 
 pub fn directive(a: A, io: Io, session: *Session, line: S, json: bool, out: *Io.Writer, err: *Io.Writer) !u8 {
     try session.forget(a);
