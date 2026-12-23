@@ -470,7 +470,7 @@ const Builder = struct {
         try b.r.expect(")");
         if (b.r.pos != b.r.text.len) return b.r.fail("trailing text");
         const place = q.row(d).place;
-        const home = q.db.crates[d.crate];
+        const home = q.fact(d, .shell);
         const origin: h.Origin = .{ .place = place, .token = home.ast(place.buffer).token(place.node) };
         const inputs = [_]T{ try b.reference(b.f), b.args };
         var locals: [2]h.LocalInfo = undefined;

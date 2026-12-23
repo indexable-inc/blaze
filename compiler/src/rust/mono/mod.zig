@@ -812,10 +812,10 @@ pub const Queue = struct {
             self.out.constant = d;
         };
         if (depth >= 128) return error.ConstantDepth;
-        const section = self.q.db.crates[d.crate].metadata.items[d.index].link_section;
+        const section = self.q.fact(d, .shell).metadata.items[d.index].link_section;
         if (section) |s| {
             if (thread) return error.GapLinkSection;
-            try sections.check(self.q.db.crates[d.crate], self.q.text(s));
+            try sections.check(self.q.fact(d, .shell), self.q.text(s));
         }
         const body = &(try self.graph(try .closed(self, d, T.no_args))).body;
         const t = try self.represent(body.head.locals[0].ty, T.no_args);
@@ -1218,7 +1218,7 @@ pub const Queue = struct {
             .faults => |fs| {
                 const f = fs[0];
                 self.out.fault = if (f.left.len == 0) @tagName(f.code) else try std.mem.concat(self.a, u8, &.{ @tagName(f.code), " ", f.left });
-                if (f.member) self.out.member = q.db.crates[d.crate].symbols.get(f.name);
+                if (f.member) self.out.member = q.text(f.name);
                 return self.refused(.bodies, if (f.code.state() == .gap) error.GapBody else error.BodyFault);
             },
             .refused => |r| {
@@ -1327,7 +1327,7 @@ pub const Queue = struct {
             self.out.step = step;
             if (same) high = most else low = most + 1;
         }
-        self.out.member = self.q.db.crates[key.def.crate].symbols.get((try self.unrolled(&checked.h, &typed, base, low)).last);
+        self.out.member = self.q.text((try self.unrolled(&checked.h, &typed, base, low)).last);
         return self.flowFault(key.def, fault);
     }
 
@@ -1519,8 +1519,8 @@ pub const Queue = struct {
         if (how.external == null and how.machine == null and how.bounds == null and how.shim == null and how.forward == null) {
             const f = self.ts.get(job.key).fn_def;
             self.out.at = f.def;
-            if (self.q.db.crates[f.def.crate].metadata.items[f.def.index].link_section) |s| {
-                if (!try sections.plainCode(self.q.db.crates[f.def.crate], self.q.text(s))) return error.GapLinkSection;
+            if (self.q.fact(f.def, .shell).metadata.items[f.def.index].link_section) |s| {
+                if (!try sections.plainCode(self.q.fact(f.def, .shell), self.q.text(s))) return error.GapLinkSection;
             }
             if ((try self.dispatch.marksOf(self, f.def)).naked) {
                 if (self.asks != null) self.outside = true;

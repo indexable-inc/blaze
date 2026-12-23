@@ -84,7 +84,7 @@ pub fn declared(q: anytype, d: Def, foreign: bool) !Row {
 pub const Contract = struct { allowed: Row, trusted: Row };
 
 pub fn written(q: anytype, d: Def, range: @import("../syntax/tree.zig").Range) !Row {
-    const v = q.db.crates[d.crate].view(q.column(d, .place).buffer);
+    const v = q.fact(d, .shell).view(q.column(d, .place).buffer);
     var row: Row = 0;
     var i = @backingInt(range.start) + 2;
     while (i < @backingInt(range.end) - 1) : (i += 2) {

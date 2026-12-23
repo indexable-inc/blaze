@@ -14,7 +14,7 @@ pub fn known(comptime Q: type) bool {
 /// keeps the rules of that crate. Null for the crates of small tests.
 pub fn edition(q: anytype, owner: ids.Def, o: hir.Origin) ?ids.Edition {
     if (comptime !known(@TypeOf(q))) return null;
-    return q.db.crates[owner.crate].view(o.place.buffer).tokens.editionAt(@backingInt(o.token));
+    return q.fact(owner, .body).view(o.place.buffer).tokens.editionAt(@backingInt(o.token));
 }
 
 pub fn blaze(q: anytype, owner: ids.Def, o: hir.Origin) bool {

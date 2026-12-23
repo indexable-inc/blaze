@@ -363,9 +363,8 @@ fn spelled(q: *Worker, ts: ty.Types, d: Def, faults: []const typed.Fault) A.Erro
 }
 
 fn leave(a: A, ts: ty.Types, q: *Worker, d: Def, solved: *Solved) anyerror!Left {
-    q.whole(d);
     const h = try a.create(hir.Body);
-    h.* = try lower(a, q.db.crates[d.crate], d, q.db.crates[d.crate].symbols);
+    h.* = try lower(a, q.bodySource(d), d, q.db.symbols);
     return leaving(a, ts, q, h, solved);
 }
 
@@ -447,8 +446,8 @@ fn held(db: *CrateDatabase, row: usize) ?*Checked.Kept {
 }
 
 pub fn run(a: A, ts: ty.Types, q: *Worker, d: Def, solved: *Solved) anyerror!Checked.Body {
-    const home = q.db.crates[d.crate];
-    q.whole(d);
+    const home = q.bodySource(d);
+
     const h = try a.create(hir.Body);
     // Each retry fixes at least one source site. Check the expansion from scratch
     // so only the chosen calls leave obligations.
@@ -554,11 +553,10 @@ fn pack(a: A, passing: A, scratch: A, ts: ty.Types, b: Checked.Body) A.Error!Che
 fn expected(q: *Worker, a: A, d: Def, out: *std.ArrayList(Checked.Kept.Expect)) A.Error!void {
     // The library's have none: see `expectOf`.
     if (q.db.base) |b| if (d.crate < b.crates.len) return;
-    const home = q.db.crates[d.crate];
-    for (home.children(d)) |x| switch (home.row(x).kind) {
+    for (q.children(d)) |x| switch (q.kind(x)) {
         .closure, .anon_const => {
             const t: ty.Ty = @fromBackingInt(q.db.expected[q.db.position(x)].load(.acquire));
-            if (home.row(x).kind == .anon_const and t != ty.Term.err) try out.append(a, .{ .def = x, .ty = t });
+            if (q.kind(x) == .anon_const and t != ty.Term.err) try out.append(a, .{ .def = x, .ty = t });
             try expected(q, a, x, out);
         },
         else => {},

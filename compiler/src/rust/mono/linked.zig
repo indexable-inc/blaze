@@ -107,7 +107,7 @@ const win32 = std.StaticStringMap(void).initComptime(.{
 
 fn read(a: std.mem.Allocator, q: *Worker, block: ids.Def, out: *std.ArrayList(Link)) !void {
     for (q.attrs(block)) |place| {
-        const home = q.db.crates[block.crate];
+        const home = q.fact(block, .shell);
         const tree = &q.src(block, place).tree;
         if (tree.tag(place.node) != .attr) continue;
         const attr = tree.as(.attr, place.node);

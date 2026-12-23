@@ -601,19 +601,26 @@ pub fn Database(comptime Names: type) type {
             pub fn impl(q: *Q, d: Def) Error!*const query.Impl {
                 return (try cache.ask(q, d, .impl, @import("data.zig").impl));
             }
+            pub inline fn fact(q: *Q, d: Def, part: reads_mod.Part) *const Names {
+                q.read(d, part);
+                return q.db.crates[d.crate];
+            }
+
             pub fn row(q: *Q, d: Def) defs.Row {
-                q.read(d, .shell);
-                return q.db.crates[d.crate].row(d);
+                return q.fact(d, .shell).row(d);
             }
             pub inline fn column(q: *Q, d: Def, comptime field: std.meta.FieldEnum(defs.Row)) @FieldType(defs.Row, @tagName(field)) {
-                q.read(d, .shell);
-                return q.db.crates[d.crate].column(d, field);
+                return q.fact(d, .shell).column(d, field);
             }
             /// Notes that the answer in the making depends on this part of the source of `d`.
             pub inline fn read(q: *Q, d: Def, part: reads_mod.Part) void {
                 if (q.reads) |r| r.fact(d, part);
             }
             /// Notes that a body is lowered.
+            pub inline fn bodySource(q: *Q, d: Def) *const Names {
+                q.read(d, .shell);
+                return q.fact(d, .body);
+            }
             pub fn whole(q: *Q, d: Def) void {
                 q.read(d, .shell);
                 q.read(d, .body);
@@ -631,33 +638,27 @@ pub fn Database(comptime Names: type) type {
             }
             pub fn recipe(q: *Q, tr: Def, d: Def) ?@import("../names/attrs.zig").Given {
                 if (comptime !@hasField(Names, "metadata") or !@hasField(Names, "options")) return null;
-                q.read(tr, .shell);
-                const op = q.db.crates[tr.crate].metadata.items[tr.index].given orelse return null;
-                q.read(d, .shell);
-                const c = q.db.crates[d.crate];
+                const op = q.fact(tr, .shell).metadata.items[tr.index].given orelse return null;
+                const c = q.fact(d, .shell);
                 if (c.options.edition != .blaze2027) return null;
                 for (c.metadata.items[d.index].no_given) |name_| if (name_ == q.name(tr)) return null;
                 return op;
             }
             pub fn children(q: *Q, d: Def) []const Def {
-                q.read(d, .children);
-                return q.db.crates[d.crate].children(d);
+                return q.fact(d, .children).children(d);
             }
             pub fn attrs(q: *Q, d: Def) []const defs.Place {
-                q.read(d, .shell);
-                return q.db.crates[d.crate].attrs(d);
+                return q.fact(d, .shell).attrs(d);
             }
             pub fn asked(q: *Q, d: Def) @import("../names/attrs.zig").AskedSet {
-                q.read(d, .shell);
-                return q.db.crates[d.crate].askedOf(d);
+                return q.fact(d, .shell).askedOf(d);
             }
             pub fn links(q: *Q, from: Def, item: Def) bool {
                 return if (comptime @hasDecl(Names, "links")) q.db.crates[from.crate].links(item) else true;
             }
             /// Whether the crate of `user` has `#![feature(..)]` for it.
             pub fn enables(q: *Q, user: Def, feature: []const u8) A.Error!bool {
-                q.read(.{ .crate = user.crate, .index = 0 }, .shell);
-                return q.db.crates[user.crate].enables(try q.symbol(feature));
+                return q.fact(.{ .crate = user.crate, .index = 0 }, .shell).enables(try q.symbol(feature));
             }
             /// The receiving crate decides, even when a macro wrote the header.
             pub fn anonParams(q: *Q, user: Def) A.Error!bool {
@@ -680,8 +681,7 @@ pub fn Database(comptime Names: type) type {
                 return @import("effects.zig").attributes(q, d);
             }
             pub fn src(q: *Q, d: Def, p: defs.Place) *const defs.Source {
-                q.read(d, .shell);
-                return &q.db.crates[d.crate].sources()[@backingInt(p.buffer)];
+                return &q.fact(d, .shell).sources()[@backingInt(p.buffer)];
             }
             // Child queries on the same definition start at its declaration.
             pub fn bufferOf(q: *Q, d: Def) ids.Buffer {
@@ -690,7 +690,7 @@ pub fn Database(comptime Names: type) type {
                 return q.column(d, .place).buffer;
             }
             pub fn macroType(q: *Q, d: Def, n: tree.Index, ctx: *@import("context.zig").Context) Error!ty.Ty {
-                const out = q.db.crates[d.crate].output(.{ .buffer = q.bufferOf(d), .node = n }) orelse return q.fail(d, "unexpanded type macro");
+                const out = q.fact(d, .shell).output(.{ .buffer = q.bufferOf(d), .node = n }) orelse return q.fail(d, "unexpanded type macro");
                 const saved = q.expansion;
                 defer q.expansion = saved;
                 q.expansion = .{ .owner = d, .depth = q.stack.items.len, .buffer = out.buffer };
@@ -701,21 +701,21 @@ pub fn Database(comptime Names: type) type {
                 return @import("lower.zig").lower(q, d, ctx, out.node);
             }
             pub fn source(q: *Q, d: Def) *const defs.Source {
-                return &q.db.crates[d.crate].sources()[@backingInt(q.bufferOf(d))];
+                return &q.fact(d, .shell).sources()[@backingInt(q.bufferOf(d))];
             }
             pub fn node(q: *Q, d: Def) tree.Node {
                 return q.src(d, q.column(d, .place)).tree.get(q.column(d, .place).node);
             }
             pub fn codeParam(q: *Q, d: Def, i: usize) bool {
                 if (d == Def.none) return false;
-                return @import("../names/modes.zig").codeParam(q.db.crates[d.crate], q.column(d, .place), i);
+                return @import("../names/modes.zig").codeParam(q.fact(d, .shell), q.column(d, .place), i);
             }
             pub fn path(q: *Q, d: Def, n: tree.Index) ?defs.Partial {
-                return q.db.crates[d.crate].path(.{ .buffer = q.bufferOf(d), .node = n });
+                return q.fact(d, .shell).path(.{ .buffer = q.bufferOf(d), .node = n });
             }
             /// The ones of `list` that no `cfg` removes.
             pub fn active(q: *Q, d: Def, list: tree.List) A.Error![]const tree.Index {
-                return defs.active(q.a, q.db.crates[d.crate], q.bufferOf(d), q.source(d).tree.list(list));
+                return defs.active(q.a, q.fact(d, .shell), q.bufferOf(d), q.source(d).tree.list(list));
             }
             pub fn find(q: *Q, d: Def, n: tree.Index) ?Def {
                 return q.db.homeOf(d).places.get(.{ .crate = d.crate, .place = .{ .buffer = q.bufferOf(d), .node = n } });
@@ -733,11 +733,10 @@ pub fn Database(comptime Names: type) type {
                 return q.db.symbols.intern(bytes);
             }
             pub fn definesOpaque(q: *Q, d: Def) []const Def {
-                return q.db.crates[d.crate].definesOpaque(q.column(d, .place));
+                return q.fact(d, .shell).definesOpaque(q.column(d, .place));
             }
             pub fn opaqueOwners(q: *Q, alias: Def) []const Def {
-                q.read(alias, .shell);
-                return q.db.crates[alias.crate].opaqueOwners(alias);
+                return q.fact(alias, .shell).opaqueOwners(alias);
             }
             pub fn traitsInScope(q: *Q, p: defs.Place) []const Def {
                 const c = q.db.crates[@backingInt(q.current)];
