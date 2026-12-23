@@ -609,3 +609,54 @@ test "rust.check an impl without a header says nothing in a crate that cannot se
         try t.expectEqual(above, f.at.?.crate);
     }
 }
+
+test "rust.reuse adding a foreign panic declaration checks the handler again" {
+    const t = std.testing;
+    var arena: std.heap.ArenaAllocator = .init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const handler = program ++ "#[panic_handler] fn stop(x:i32)->i32{x}";
+    const changed = handler ++ "unsafe extern \"Rust\" { #[lang=\"panic_impl\"] fn hook(x:u32)->u32; }";
+    const first = try Run.of(a, handler, &.{});
+    try t.expectEqual(0, first.status);
+    const again = try Run.of(a, changed, first.past.left.?);
+    const fresh = try Run.of(a, changed, null);
+    try t.expect(std.mem.indexOf(u8, fresh.report, "E0308") != null);
+    try t.expectEqualStrings(fresh.report, again.report);
+}
+
+fn methods(a: A, dep: S, source: S, past: *reuse.Past) !check.Report {
+    var s: Session = try .init(a, &.{});
+    const below = try s.add(.{ .symbols = s.symbols, .id = @fromBackingInt(0), .name = "dep", .file = "dep.rs", .read = read, .source = dep, .edition = .rust2021 });
+    const above = try s.add(.{ .symbols = s.symbols, .id = @fromBackingInt(1), .name = "above", .file = "above.rs", .read = read, .source = source, .edition = .rust2021, .deps = &.{.{ .name = "dep", .crate = below }} });
+    const db = try a.create(Database);
+    db.* = try s.queries(1);
+    return check.program(a, std.testing.allocator, db, &.{ .{ .crate = below }, .{ .crate = above } }, .{}, past, .types, null);
+}
+
+test "rust.reuse method lookup reads loaded crates and inherited stability" {
+    const t = std.testing;
+    var arena: std.heap.ArenaAllocator = .init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const base = prelude ++ "#[lang=\"copy\"] pub trait Copy {} #[lang=\"drop\"] pub trait Drop { fn drop(&mut self); }";
+    const primitive = "#![rustc_coherence_is_core] " ++ base ++ "impl u8 { pub fn away(&self)->u8{0} }";
+    const call = "fn g(x:u8)->u8{x.away()}";
+    const method = "pub mod m { impl super::M { pub fn a(&self)->u8{0} } }";
+    const dep = base ++ "pub struct M;";
+    const fallback = "use dep::M; trait T{fn a(&self)->u16;} impl T for M{fn a(&self)->u16{1}} fn g(x:&M)->u16{x.a()}";
+    for ([_]struct { S, S, S, S }{
+        .{ primitive, call ++ " extern crate dep;", primitive, call },
+        .{ dep ++ "#[unstable(feature=\"gate\",issue=\"none\")]" ++ method, fallback, dep ++ method, fallback },
+    }) |case| {
+        var first: reuse.Past = .{ .key = @splat(7) };
+        try t.expectEqual(0, (try methods(a, case[0], case[1], &first)).status());
+        var next: reuse.Past = .{ .key = first.key, .bytes = first.left.? };
+        const again = try methods(a, case[2], case[3], &next);
+        try t.expect(again.faults.len != 0);
+        for (next.bodies) |d| {
+            const c = next.facts.?.db.crates[d.crate];
+            if (d.crate == 1 and std.mem.eql(u8, c.text(c.column(d, .name)), "g")) break;
+        } else return error.TestExpectedEqual;
+    }
+}

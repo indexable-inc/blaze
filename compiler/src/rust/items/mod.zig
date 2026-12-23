@@ -669,6 +669,11 @@ pub fn Database(comptime Names: type) type {
                 return try q.anonParams(user) or try q.enables(user, "blaze_implied_bounds");
             }
             pub fn gated(q: *Q, from: Def, item: Def) bool {
+                // Stability is inherited up to the first explicit attribute.
+                if (q.reads != null and from.crate != item.crate) {
+                    var at: ?Def = item;
+                    while (at) |d| : (at = q.parent(d)) q.read(d, .shell);
+                }
                 return q.db.crates[from.crate].gated(item);
             }
             pub fn marks(q: *Q, d: Def) !std.EnumSet(@import("../effect.zig").Mark) {
