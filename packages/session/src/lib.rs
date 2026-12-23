@@ -8,3 +8,11 @@ mod sample;
 
 pub use event::*;
 pub use sample::*;
+
+mod request;
+mod client;
+pub use request::Request;
+pub use client::{ByteStream, Session, ClientError};
+
+#[cfg(test)]
+mod fixtures;
