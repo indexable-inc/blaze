@@ -101,13 +101,15 @@ macro_rules! define_symbols {
             $( $( concat!($list_prefix, $list_idx), )* )*
         ];
 
-        blaze_phf::name_phf_table! {
-            /// Every compiled-in text's index in [`TEXTS`], keyed by the interner's hash
-            /// ([`blaze_phf::name_hash`]), so interning one is its fixed ID from one lookup
-            /// and one compare, with no probe of the table: what rustc's `sym::` gives a
-            /// predefined symbol. Built when this crate compiles; a text named twice fails it.
-            pub(crate) static COMPILED = &NAMES;
-        }
+        /// Every compiled-in text's index in [`TEXTS`], keyed by the interner's hash
+        /// ([`blaze_phf::name_hash`]), so interning one is its fixed ID from one lookup
+        /// and one compare, with no probe of the table: what rustc's `sym::` gives a
+        /// predefined symbol. Built when this crate compiles; a text named twice fails it.
+        pub(crate) static COMPILED: blaze_phf::Phf<
+            { blaze_phf::slots(STATIC) },
+            { blaze_phf::buckets(STATIC) },
+            true,
+        > = blaze_phf::Phf::new_by_name(&NAMES);
         $(
             pub const $name: Symbol = Symbol::from_index(Declared::$name.ordinal());
         )*
