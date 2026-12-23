@@ -491,9 +491,14 @@ test "tail cycle changes arity, swaps possibly overlapping pointers and emits no
         const sum = try b.add(try b.load64(p, 0), delta);
         try b.store64(q, sum, 0);
         const args = [_]ssa.ValueId{ try b.sub(n, try b.constU64(1)), q, p, sum };
-        try b.ret(try b.call(@intCast(1 - id), .u64, args[0 .. 4 - id]));
+        const join = try b.createBlock();
+        try b.writeVar(0, step, try b.call(@intCast(1 - id), .u64, args[0 .. 4 - id]));
+        try b.jump(join);
         b.switchToBlock(done);
-        try b.ret(try b.load64(p, 0));
+        try b.writeVar(0, done, try b.load64(p, 0));
+        try b.jump(join);
+        b.switchToBlock(join);
+        try b.ret(try b.readVar(0, join));
         _ = try m.addFunction(a, try b.finish());
     }
     var old = try compileModule(a, &m, .native, .native());

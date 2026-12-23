@@ -135,6 +135,18 @@ const Plan = struct {
                     // A scoped input proof belongs to the original activation.
                     if (x.op == .copy) x.rhs = NONE;
                     try @import("inliner.zig").relocate(a, &out, f, i, &x, map, .{ .base = s.base });
+                    // An arm that now jumps to a state no longer supplies
+                    // the shared return. Preserve all other incoming edges.
+                    if (x.op == .phi) {
+                        var kept = x.lhs;
+                        for (f.phiArgsOf(i), out.phi_incomings.items[x.lhs..]) |old, inc| {
+                            if (f.insts.items(.op)[f.blocks.items[old.block].inst_end - 2] == .call) continue;
+                            out.phi_incomings.items[kept] = inc;
+                            kept += 1;
+                        }
+                        out.phi_incomings.items.len = kept;
+                        x.rhs = kept - x.lhs;
+                    }
                     try out.insts.append(a, x);
                     if (j == 0 and i == 0) try p.parameters(a, fs, &out, s);
                 }
@@ -155,7 +167,14 @@ fn returnsCall(f: *const F, site: usize) bool {
     if (next.op != .jump) return false;
     const b = f.blocks.items[next.aux];
     const end = f.terminator(next.aux);
-    return b.preds_len == 1 and b.inst_end == b.inst_start + 2 and end.op == .ret and end.lhs == result;
+    if (end.op != .ret) return false;
+    if (b.inst_end == b.inst_start + 2) return end.lhs == result and (result == NONE or b.preds_len == 1);
+    const phi = b.inst_start + 1;
+    if (b.inst_end != phi + 2 or end.lhs != phi or f.insts.items(.op)[phi] != .phi) return false;
+    for (f.phiArgsOf(phi)) |inc| {
+        if (f.blocks.items[inc.block].inst_end == site + 2) return inc.value == site;
+    }
+    return false;
 }
 
 pub fn run(a: A, scratch: A, module: *ssa.Module, dirty: []bool) !void {
