@@ -617,6 +617,19 @@ fn consumePlain(whole: *Input, a: A, kind: Fragment, edition: ids.Edition, at: u
     const parseFragment = parse orelse return error.FragmentParserUnavailable;
     const projection = try whole.projected(a);
     const start = if (projection.forward.len == 0) at else projection.forward[at - projection.first];
+    // A path can consume `Fn(T)`, but never `Name(field: T)`. No
+    // opening parenthesis can follow a path capture either. Let another
+    // arm match the name and group separately before committing to a parse.
+    if (kind == .path) {
+        const tags = projection.tokens_.tags[start..];
+        var i: usize = @intFromBool(tags[0] == .colon_colon);
+        while (i < tags.len and tt.ident(tags[i])) {
+            const rest = tags[i + 1 ..];
+            if (rest.len >= 3 and rest[0] == .l_paren and tt.ident(rest[1]) and rest[2] == .colon) return null;
+            if (rest.len == 0 or rest[0] != .colon_colon) break;
+            i += 2;
+        }
+    }
     projection.tokens_.extensions = @import("../edition.zig").enabled(.macro_extensions, edition);
     var parsed = try parseFragment(a, &projection.tokens_, mode, start);
     defer parsed.tree.deinit(a);
@@ -709,6 +722,10 @@ test "rust.names NFA empty nested captures, separator forks and local ambiguity"
     // A keyword that begins no type ends the arm, and a path or a pattern takes it as before.
     const parse = @import("../syntax/parse.zig").parse;
     for ([_]struct { []const u8, []const u8, bool }{
+        .{ "$ty:path { $($field:ident : $fty:ty),* $(,)? }", "Block(bytes: [u8; 16])", false },
+        .{ "$ty:ident ( $($bind:ident : $fty:ty),* $(,)? )", "Block(bytes: [u8; 16])", true },
+        .{ "$ty:path", "::m::Block(bytes: [u8; 16])", false },
+        .{ "$ty:path", "Fn(m::T, [u8; 16]) -> u8", true },
         .{ "$x:ty : $y:ident", "const N: usize", false },
         .{ "$x:ty : $y:ident", "mut : usize", false },
         .{ "$x:ty : $y:ident", "Self: usize", true },
