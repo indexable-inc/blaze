@@ -144,6 +144,23 @@ pub fn evaluate(a: A, io: Io, cell: Cell) !Result {
     const accepted = record.take(text);
     for (cell.behaviors) |spec| if (!record.set(spec)) return error.InvalidBehavior;
     const input = accepted orelse behavior.Choice{ .text = text, .did = &.{} };
+    var hint: S = "";
+    const local = if (cell.runtime) |runtime| if (runtime.active) |live| live.compiler.hasBinding(input.text) else false else false;
+    if (!local and (record.declarations.len == 0 or std.mem.find(u8, input.text, "::") != null)) {
+        if (try @import("command_index.zig").plan(a, io, input.text)) |plan| switch (plan) {
+            .program => |m| {
+                var run = cell.options;
+                run.build.dir = m.dir;
+                run.build.stays = true;
+                run.restricted = true;
+                if (cell.interactive) run.input = "";
+                return commandResult(cell, try execute(a, io, cell, run, 0, &.{}));
+            },
+            .direct => |target| return commandResult(cell, try @import("call.zig").invoke(a, io, cell, target, &.{}, &.{})),
+            .dependencies => |deps| return commandResult(cell, try respond(Native{ .deps = deps }, a, io, cell, &record, input)),
+            .unknown => |suggestions| hint = suggestions,
+        };
+    }
     var active: ?*Active = null;
     var announce = false;
     if (cell.runtime) |runtime| {
@@ -167,6 +184,7 @@ pub fn evaluate(a: A, io: Io, cell: Cell) !Result {
         var request = cell;
         request.batch = cell.batch orelse &local;
         var result = try liveCell(a, io, request, live, &record, input);
+        if (result.status != 0 and hint.len != 0) try request.batch.?.problem(hint);
         if (cell.batch == null) result.events = try local.finish(clock, elapsed(io, started));
         return result;
     }
@@ -178,6 +196,7 @@ pub fn evaluate(a: A, io: Io, cell: Cell) !Result {
         try refuse(&log.writer, err);
         break :blk Result{ .status = 2, .diagnostics_text = log.written() };
     };
+    if (result.status != 0 and hint.len != 0) result.diagnostics_text = try std.mem.concat(a, u8, &.{ result.diagnostics_text, hint });
     if (announce) result.diagnostics_text = try std.mem.concat(a, u8, &.{ "Live session unavailable. Replaying items and literal bindings only.\n", result.diagnostics_text });
     if (cell.snapshot != null and result.snapshot == null) result.snapshot = try record.save(a);
     return result;

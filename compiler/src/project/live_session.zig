@@ -132,6 +132,12 @@ pub const Session = struct {
         return state.cells[index - 1];
     }
 
+    pub fn hasBinding(s: *const Session, name: S) bool {
+        const state = s.current orelse return false;
+        for (state.record.bindings) |b| if (std.mem.eql(u8, b.name, name)) return true;
+        return false;
+    }
+
     pub fn previous(s: *const Session, a: A) !S {
         const state = s.current orelse return "";
         return std.mem.join(a, "\n", state.cells);
