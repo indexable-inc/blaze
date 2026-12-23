@@ -287,6 +287,8 @@ pub fn Scalar(comptime release: bool) type {
                     }
                 }
             }
+            if (cur_op == .cmp_ult and a < orig_n and tys[a] == .u64 and is_const.get(b) and known.below(a, const_val[b]))
+                return self.constant(i, ty, 1);
             if (cur_op == .bit_and and ty == .u64 and is_const.get(b) and known.fitsMask(a, const_val[b])) {
                 self.alias(i, a);
                 stats.folded += 1;
@@ -480,5 +482,24 @@ test "unsigned bounds remove only redundant low masks" {
         try @import("validate.zig").validateFunc(a, &f, null);
         const result = f.insts.get(f.insts.get(f.insts.len - 1).lhs);
         try std.testing.expectEqual(if (case.redundant) Op.bit_xor else Op.bit_and, result.op);
+    }
+}
+
+test "a remainder plus an offset fits only up to the last slot" {
+    const a = std.testing.allocator;
+    for ([_]u64{ 10, 11 }) |len| {
+        var b = try ssa.SsaBuilder.init(a, "slot", &.{.u64}, .i1);
+        defer b.deinit();
+        b.switchToBlock(try b.createBlock());
+        const remainder = try b.urem(try b.param(0), try b.constU64(10));
+        const slot = try b.add(remainder, try b.constU64(1));
+        try b.ret(try b.cmp(.cmp_ult, slot, try b.constU64(len)));
+        var f = try b.finish();
+        defer f.deinit(a);
+        _ = try @import("driver.zig").optimizeFunc(a, &f);
+        try @import("validate.zig").validateFunc(a, &f, null);
+        const result = f.insts.get(f.insts.get(f.insts.len - 1).lhs);
+        try std.testing.expectEqual(if (len == 11) Op.const_u64 else Op.cmp_ult, result.op);
+        if (len == 11) try std.testing.expectEqual(@as(u64, 1), result.constVal());
     }
 }
