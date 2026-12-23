@@ -33,7 +33,7 @@ const closed = [_]S{
     "std::io::stdio::_eprint",                        "std::alloc::rust_oom",                             "std::alloc::default_alloc_error_hook",   "std::process::abort",
     // The order of a HashMap differs from run to run, and no change of the program is why. A test that fails for some orders
     // alone is found by `--rerun`, not by a change of something else.
-    "std::sys::random::hashmap_random_keys",
+    "std::sys::random::hashmap_random_keys",          "std::sys::random::linux::hashmap_random_keys",
 };
 
 /// Modules whose functions wait for another thread and change nothing else. None takes code of the program but as a `dyn`.
