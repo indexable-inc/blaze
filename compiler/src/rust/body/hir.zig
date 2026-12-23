@@ -61,8 +61,8 @@ pub const Lit = union(enum) {
 
 /// A path whose first part has a meaning; `rest` is resolved from types.
 pub const Path = struct {
-    /// A parameter default uses the generic arguments of this callee.
-    default_of: Opt(Expr) = .none,
+    /// A parameter default uses the generic arguments of the enclosing call.
+    parameter_default: bool = false,
     base: union(enum) {
         res: names.Res,
         /// `<T>::..`, or `T::..` where T is a type or parameter.

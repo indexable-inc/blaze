@@ -157,6 +157,7 @@ pub fn Context(comptime Q: type) type {
         q: Q,
         b: *const h.Body,
         choices: ?*Choices = null,
+        argument_of: ?E = null,
         table: types.infer.Table,
         cache: *types.solve.Cache,
         env: ?T = null,
@@ -966,8 +967,8 @@ pub fn Context(comptime Q: type) type {
                 },
                 .struct_ => |x| return record(c, e, x, expected),
                 .path => |p| {
-                    if (p.default_of.unwrap()) |callee| {
-                        const target = c.resolution[@backingInt(callee)];
+                    if (p.parameter_default) {
+                        const target = c.resolution[@backingInt(c.argument_of orelse return error.MissingDefinition)];
                         if (target != .item) return T.err;
                         const d = p.base.res.def;
                         _ = c.q.bodySource(d);

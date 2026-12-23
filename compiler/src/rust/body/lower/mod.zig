@@ -742,7 +742,7 @@ fn Builder(comptime Names: type) type {
             if (comptime @TypeOf(b.names.*) == @import("../../names/crate.zig").Crate) {
                 const late = @import("../../names/late.zig");
                 if (b.source().tokens.editionAt(@backingInt(b.tree().token(i))).isBlaze()) if (late.functionTarget(b.names, b.placeOf(x.callee))) |target| {
-                    if (try b.recordArguments(i, x.args, callee, target, mode)) |args| return args;
+                    if (try b.recordArguments(i, x.args, target, mode, 0)) |args| return args;
                 };
                 if (late.codeTarget(b.names, b.placeOf(x.callee))) |target| {
                     const nodes = try b.active(x.args);
@@ -758,7 +758,7 @@ fn Builder(comptime Names: type) type {
         }
         // Only a resolved declaration can supply defaults. In particular,
         // a function pointer with the same signature has no defaults.
-        fn recordArguments(b: *B, i: I, list: t.List, callee: E, target: ids.Def, mode: t.Mode) Error!?h.Range(E) {
+        fn recordArguments(b: *B, i: I, list: t.List, target: ids.Def, mode: t.Mode, receiver: u32) Error!?h.Range(E) {
             const home = b.names.home(target);
             const site = home.column(target, .place);
             const tr = home.ast(site.buffer);
@@ -771,7 +771,9 @@ fn Builder(comptime Names: type) type {
                 } else return null;
             }
             const all = try defs.active(b.a, home, site.buffer, tr.list(f.params));
-            const params = all[0 .. all.len - tr.hidden(f, all)];
+            const visible = all.len - tr.hidden(f, all);
+            if (receiver >= visible) return null;
+            const params = all[receiver..visible];
             const nodes = try b.active(list);
             if (nodes.len > params.len) return null;
             var found = false;
@@ -788,10 +790,10 @@ fn Builder(comptime Names: type) type {
             for (params, 0..) |param, pos| {
                 const arg = if (pos < nodes.len) nodes[pos] else I.none;
                 const fields = recordFields(tr, param);
-                const value = if (f.flags.code_params and @import("../../names/late.zig").quotes(b.names, target, pos))
+                const value = if (f.flags.code_params and @import("../../names/late.zig").quotes(b.names, target, pos + receiver))
                     try b.codeClosure(arg, target)
                 else if (fields.len != 0 and (arg == .none or (b.tree().tag(arg) == .expr_struct and b.tree().as(.expr_struct, arg).path == .none)))
-                    try b.filledRecord(i, arg, callee, home, site, fields)
+                    try b.filledRecord(i, arg, home, site, fields)
                 else
                     try b.passed(arg, mode, false);
                 b.words.items[start + pos] = @backingInt(value);
@@ -804,7 +806,7 @@ fn Builder(comptime Names: type) type {
             if (ty == .none or tr.tag(ty) != .ty_record) return &.{};
             return tr.list(tr.as(.ty_record, ty).elems);
         }
-        fn filledRecord(b: *B, call_site: I, arg: I, callee: E, home: anytype, site: Place, fields: []const I) Error!E {
+        fn filledRecord(b: *B, call_site: I, arg: I, home: anytype, site: Place, fields: []const I) Error!E {
             const at = if (arg == .none) call_site else arg;
             const given: []const I = if (arg == .none) &.{} else blk: {
                 const x = b.tree().as(.expr_struct, arg);
@@ -826,8 +828,7 @@ fn Builder(comptime Names: type) type {
                 const field_label = home.symbol(site, tr.token(field));
                 for (given) |node| if (b.text(b.tree().as(.expr_struct_field, node).name) == field_label) continue :defaults;
                 const def = home.owners.get(.{ .buffer = site.buffer, .node = default }) orelse return error.MissingDefinition;
-                const p = try b.a.create(h.Path);
-                p.* = .{ .base = .{ .res = .{ .def = def } }, .args = &.{}, .rest = &.{}, .default_of = .of(callee) };
+                const p = try b.pathStore(.{ .base = .{ .res = .{ .def = def } }, .args = &.{}, .rest = &.{}, .parameter_default = true });
                 const child_id = try b.push(at, .{ .path = p });
                 entries[len] = .{ .name = b.symbols.get(field_label), .child = @backingInt(child_id), .written = len };
                 len += 1;

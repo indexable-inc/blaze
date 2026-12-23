@@ -902,6 +902,12 @@ fn callUnknown(c: anytype, args: hir.Range(Expr)) anyerror!T {
 }
 
 fn argument(c: anytype, e: Expr, a: Expr, param: T, hint: T) !void {
+    const tracks = @hasField(@TypeOf(c.*), "argument_of");
+    const outer = if (tracks) c.argument_of;
+    if (tracks) c.argument_of = e;
+    defer if (tracks) {
+        c.argument_of = outer;
+    };
     const handled = if (comptime @hasField(@TypeOf(c.*), "keeps")) @import("passing.zig").apply(c, e, a, param, hint) catch |err| if (c.tolerates(err)) true else return err else false;
     if (!handled) try passArgument(c, a, param, hint);
     // `f(self, self.len())`: a reference lent again to a parameter is not used before the call is made.

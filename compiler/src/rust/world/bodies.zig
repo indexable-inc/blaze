@@ -319,7 +319,7 @@ pub const Bodies = struct {
                     try b.meant(at.place.buffer, @backingInt(tree.as(.expr_field, at.place.node).name), d, false);
             },
             .member => {},
-            .path => |p| if (p.default_of == .none) try b.word(at, .path, means),
+            .path => |p| if (!p.parameter_default) try b.word(at, .path, means),
             .struct_ => |x| {
                 try b.word(at, .path, means);
                 if (means != .item or means.item.def.isMade() or b.ts.flags(t.expr_ty[i]).has_err) continue;
