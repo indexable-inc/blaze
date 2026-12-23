@@ -93,7 +93,7 @@ fn checked_name(kind: &'static str, raw: &str) -> Result<Arc<str>, NameError> {
     Ok(Arc::from(raw))
 }
 
-/// A key in the OS keychain or in hardware: what `blaze_runtime::keys::Keys` takes.
+/// A key in the OS keychain or in hardware: what `blaze_keys::Keys` takes.
 #[derive(Clone, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct KeyName(Arc<str>);
 
@@ -115,7 +115,7 @@ impl TryFrom<&str> for KeyName {
     fn try_from(raw: &str) -> Result<Self, NameError> { Self::new(raw) }
 }
 
-/// A certificate authority: what `blaze_runtime::roots::Roots` is a set of.
+/// A certificate authority: what `blaze_trust_roots::Roots` is a set of.
 #[derive(Clone, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct Authority(Arc<str>);
 
@@ -203,7 +203,7 @@ impl TryFrom<&str> for UserName {
     fn try_from(raw: &str) -> Result<Self, NameError> { Self::new(raw) }
 }
 
-/// A module of native code: what `blaze_runtime::code::Code` loads.
+/// A module of native code: what `blaze_code::Code` loads.
 #[derive(Clone, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct ModuleName(Arc<str>);
 
@@ -225,7 +225,7 @@ impl TryFrom<&str> for ModuleName {
     fn try_from(raw: &str) -> Result<Self, NameError> { Self::new(raw) }
 }
 
-/// An application another one drives: what `blaze_runtime::automation::Automation` takes.
+/// An application another one drives: what `blaze_entry::automation::Automation` takes.
 #[derive(Clone, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct AppName(Arc<str>);
 

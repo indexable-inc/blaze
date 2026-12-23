@@ -1,0 +1,151 @@
+use crate::{Backend, Effect, Error, Generations, Host, Item, Machine, Os, Row, image, plan};
+
+type Spec = Machine<'static, 8>;
+
+fn shared(m: &mut Spec) {
+    m.set("base", Item::User { name: "web", uid: 700 }).unwrap();
+    m.set("base", Item::Service { name: "site", program: "bin/site", user: "web" }).unwrap();
+}
+
+fn site(bytes: &'static [u8]) -> Spec {
+    let mut m = Spec::new();
+    shared(&mut m);
+    m.set("build", Item::Program { path: "bin/site", bytes }).unwrap();
+    m.set("network", Item::Setting { domain: "net.ipv4", key: "ip_forward", value: "1" }).unwrap();
+    m.set("alias", Item::Link { path: "bin/http", target: "site" }).unwrap();
+    m
+}
+
+#[test]
+fn sharing_and_conflicts() {
+    let mut first = site(b"one");
+    shared(&mut first);
+    let other = Item::File { path: "bin/site", bytes: b"one" };
+    let Err(Error::Conflict(a, b)) = first.set("overlay", other) else { panic!() };
+    assert_eq!((a.place, b.place), ("build", "overlay"));
+    let next = site(b"two");
+    assert!(matches!(plan(&first, &next).next(), Some(Row::Change(_, _))));
+    assert_eq!(plan(&first, &next).count(), 1);
+    assert_eq!(plan(&first, &Spec::new()).count(), 5);
+}
+
+#[derive(Debug, Default, PartialEq, Eq)]
+type State(
+    account: bool,
+    setting: bool,
+    executable: Option<u8>,
+    link: bool,
+    service: bool,
+    wants: bool,
+    sysusers: bool,
+    sysctl: bool,
+    running: bool,
+)
+
+type Sim(
+    state: State,
+    calls: usize,
+    cut: usize,
+)
+
+impl Host for Sim {
+    type Error = ();
+
+    fn ensure(mut self, effect: Effect<'_>) -> Result<(), ()> {
+        match effect {
+            Effect::Account { name, uid, present } => {
+                assert_eq!((name, uid), ("web", 700));
+                self.state.account = present;
+            }
+            Effect::Defaults { domain, key, value } | Effect::Sysctl { domain, key, value } => {
+                assert_eq!((domain, key), ("net.ipv4", "ip_forward"));
+                self.state.setting = value == Some("1");
+            }
+            Effect::Launchd { label: "site", running } | Effect::Systemd { unit: "site.service", running } => {
+                if running {
+                    assert!(self.state.account && self.state.service && self.state.executable.is_some());
+                }
+                self.state.running = running;
+            }
+            Effect::Launchd { .. } | Effect::Systemd { .. } => panic!(),
+            Effect::File { path, kind, bytes, present } => {
+                assert!(!self.state.running);
+                match path {
+                    "bin/site" => {
+                        assert_eq!(kind, blaze_tar::Make::File { exec: true });
+                        self.state.executable = if present { bytes.first().copied() } else { None };
+                    }
+                    "bin/http" => {
+                        assert_eq!(kind, blaze_tar::Make::Symlink { target: "site" });
+                        self.state.link = present;
+                    }
+                    "etc/systemd/system/site.service" => {
+                        assert_eq!(bytes, b"[Service]\nUser=web\nExecStart=/bin/site\n");
+                        self.state.service = present;
+                    }
+                    "Library/LaunchDaemons/site.plist" => {
+                        assert!(core::str::from_utf8(bytes).unwrap().contains("<string>/bin/site</string>"));
+                        self.state.service = present;
+                    }
+                    "etc/systemd/system/multi-user.target.d/blaze-site.conf" => self.state.wants = present,
+                    "etc/sysusers.d/blaze-web.conf" => self.state.sysusers = present,
+                    "etc/sysctl.d/90-blaze-net.ipv4.ip_forward.conf" => self.state.sysctl = present,
+                    _ => panic!(),
+                }
+            }
+        }
+        // Lose the acknowledgement after the mutation, including the final start.
+        self.calls += 1;
+        if self.calls == self.cut { return Err(()); }
+        Ok(())
+    }
+}
+
+#[test]
+fn interrupt_every_effect() {
+    let empty = Spec::new();
+    let a = site(b"one");
+    let b = site(b"two");
+    for os in [Os::Mac, Os::Linux] {
+        for cut in 1.. {
+            let mut history = Generations::<8, 2>::new(&empty).unwrap();
+            let mut host = Backend { os, host: Sim { state: State::default(), calls: 0, cut } };
+            let mut interrupted = false;
+            for target in [&a, &b, &empty] {
+                if history.switch(target, &mut host).is_err() {
+                    interrupted = true;
+                    history.resume(&mut host).unwrap();
+                }
+                if core::ptr::eq(target, &empty) {
+                    assert_eq!(host.host.state, State::default());
+                } else {
+                    let linux = os == Os::Linux;
+                    assert_eq!(host.host.state, State {
+                        account: true, setting: true, running: true, service: true, link: true,
+                        executable: Some(if core::ptr::eq(target, &a) { b'o' } else { b't' }),
+                        wants: linux, sysusers: linux, sysctl: linux,
+                    });
+                }
+            }
+            if history.back(&mut host).is_err() {
+                interrupted = true;
+                history.resume(&mut host).unwrap();
+            }
+            assert_eq!(host.host.state.executable, Some(b't'));
+            assert!(host.host.state.running);
+            assert!(history.previous(2).is_none());
+            if !interrupted { break; }
+        }
+    }
+}
+
+#[test]
+fn deterministic_rootfs() {
+    let m = site(b"one");
+    let heap = blaze_own::testing::heap().alloc();
+    let bytes = image(&m, heap).unwrap();
+    let again = image(&m, heap).unwrap();
+    assert_eq!(bytes.as_slice(), again.as_slice());
+    assert!(bytes.windows(14).any(|w| w == b"Wants=site.ser"));
+    assert!(bytes.ends_with(&[0; 1024]));
+}

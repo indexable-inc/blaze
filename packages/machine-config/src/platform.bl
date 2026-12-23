@@ -1,0 +1,187 @@
+//! Lower a resource to files and typed host operations. No process or ambient
+//! filesystem access. Generated text is bounded independently of file contents.
+use crate::{Action, Apply, Item, Machine};
+use core::fmt::Write;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub type Os { Mac | Linux }
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub type Effect<'a> {
+    File(path: &'a str, kind: blaze_tar::Make<'a>, bytes: &'a [u8], present: bool) |
+    Account(name: &'a str, uid: u32, present: bool) |
+    Defaults(domain: &'a str, key: &'a str, value: Option<&'a str>) |
+    Sysctl(domain: &'a str, key: &'a str, value: Option<&'a str>) |
+    Launchd(label: &'a str, running: bool) |
+    Systemd(unit: &'a str, running: bool)
+}
+
+/// Confine files beneath the supplied root without following symlink parents.
+/// File replacement is atomic. Reconcile service registration before starting
+/// (reload systemd units or bootstrap the launchd plist). None restores the
+/// unmanaged setting. All requests must be safe to repeat.
+pub trait Host {
+    type Error;
+    fn ensure(mut self, effect: Effect<'_>) -> Result<(), Self::Error>;
+}
+
+pub type Backend<H>(
+    pub os: Os,
+    pub host: H,
+)
+
+#[derive(Debug, PartialEq, Eq)]
+pub type OutputError<E> {
+    TooLong |
+    InvalidAction |
+    Host(E)
+}
+
+type Text(
+    bytes: [u8; 4096],
+    len: usize,
+)
+
+impl core::fmt::Write for Text {
+    fn write_str(mut self, s: &str) -> core::fmt::Result {
+        let end = self.len.checked_add(s.len()).ok_or(core::fmt::Error)?;
+        let dst = self.bytes.get_mut(self.len..end).ok_or(core::fmt::Error)?;
+        dst.copy_from_slice(s.as_bytes());
+        self.len = end;
+        Ok(())
+    }
+}
+
+impl Text {
+    fn new() -> Self { Self { bytes: [0; 4096], len: 0 } }
+
+    fn render<E>(mut self, move args: core::fmt::Arguments<'_>) -> Result<&str, OutputError<E>> {
+        self.len = 0;
+        self.write_fmt(args).map_err(|_| OutputError::TooLong)?;
+        let bytes = self.bytes.get(..self.len).ok_or(OutputError::TooLong)?;
+        core::str::from_utf8(bytes).map_err(|_| OutputError::TooLong)
+    }
+}
+
+impl<H: Host> Backend<H> {
+    fn emit(mut self, effect: Effect<'_>) -> Result<(), OutputError<H::Error>> {
+        self.host.ensure(effect).map_err(OutputError::Host)
+    }
+
+    fn file(mut self, path: &str, bytes: &[u8], exec: bool, present: bool) -> Result<(), OutputError<H::Error>> {
+        self.emit(Effect::File { path, kind: blaze_tar::Make::File { exec }, bytes, present })
+    }
+
+    fn files(mut self, item: Item<'_>, present: bool) -> Result<(), OutputError<H::Error>> {
+        let mut path = Text::new();
+        let mut body = Text::new();
+        match item {
+            Item::Program { path, bytes } => self.file(path, bytes, true, present),
+            Item::File { path, bytes } => self.file(path, bytes, false, present),
+            Item::Link { path, target } => self.emit(Effect::File {
+                path, kind: blaze_tar::Make::Symlink { target }, bytes: &[], present,
+            }),
+            Item::User { name, uid } => {
+                if self.os == Os::Mac { return Ok(()); }
+                let p = path.render(format_args!("etc/sysusers.d/blaze-{name}.conf"))?;
+                let text = body.render(format_args!("u {name} {uid} - / -\n"))?;
+                self.file(p, text.as_bytes(), false, present)
+            }
+            Item::Setting { domain, key, value } => {
+                if self.os == Os::Mac { return Ok(()); }
+                let p = path.render(format_args!("etc/sysctl.d/90-blaze-{domain}.{key}.conf"))?;
+                let text = body.render(format_args!("{domain}.{key} = {value}\n"))?;
+                self.file(p, text.as_bytes(), false, present)
+            }
+            Item::Service { name, user, program } => match self.os {
+                Os::Mac => {
+                    let p = path.render(format_args!("Library/LaunchDaemons/{name}.plist"))?;
+                    let text = body.render(format_args!(
+                        "<plist version=\"1.0\"><dict><key>Label</key><string>{name}</string><key>UserName</key><string>{user}</string><key>ProgramArguments</key><array><string>/{program}</string></array><key>RunAtLoad</key><true/></dict></plist>\n"
+                    ))?;
+                    self.file(p, text.as_bytes(), false, present)
+                }
+                Os::Linux => {
+                    let p = path.render(format_args!("etc/systemd/system/{name}.service"))?;
+                    let text = body.render(format_args!("[Service]\nUser={user}\nExecStart=/{program}\n"))?;
+                    self.file(p, text.as_bytes(), false, present)?;
+                    let drop_in = path.render(format_args!("etc/systemd/system/multi-user.target.d/blaze-{name}.conf"))?;
+                    let wants = body.render(format_args!("[Unit]\nWants={name}.service\n"))?;
+                    self.file(drop_in, wants.as_bytes(), false, present)
+                }
+            },
+        }
+    }
+}
+
+impl<'a, H: Host> Apply<'a> for Backend<H> {
+    type Error = OutputError<H::Error>;
+
+    fn ensure(mut self, action: Action<'a>) -> Result<(), Self::Error> {
+        let mut unit = Text::new();
+        match action {
+            Action::Stop(item) | Action::Start(item) => {
+                let Item::Service { name, .. } = item else { return Err(OutputError::InvalidAction); };
+                let running = matches!(action, Action::Start(_));
+                match self.os {
+                    Os::Mac => self.emit(Effect::Launchd { label: name, running }),
+                    Os::Linux => self.emit(Effect::Systemd {
+                        unit: unit.render(format_args!("{name}.service"))?, running,
+                    }),
+                }
+            }
+            Action::Put(item) | Action::Remove(item) => {
+                let present = matches!(action, Action::Put(_));
+                self.files(item, present)?;
+                match item {
+                    Item::User { name, uid } => self.emit(Effect::Account { name, uid, present }),
+                    Item::Setting { domain, key, value } => {
+                        let value = present.then_some(value);
+                        match self.os {
+                            Os::Mac => self.emit(Effect::Defaults { domain, key, value }),
+                            Os::Linux => self.emit(Effect::Sysctl { domain, key, value }),
+                        }
+                    }
+                    Item::Program { .. } | Item::File { .. } | Item::Link { .. }
+                    | Item::Service { .. } => Ok(()),
+                }
+            }
+        }
+    }
+}
+
+type Archive<B: core::alloc::Allocator>(
+    writer: blaze_tar::Writer,
+    bytes: blaze_own::Vec<u8, B>,
+)
+
+impl<B: core::alloc::Allocator + Clone> Host for Archive<B> {
+    type Error = Option<blaze_tar::WriteError>;
+
+    fn ensure(mut self, effect: Effect<'_>) -> Result<(), Self::Error> {
+        let Effect::File { path, kind, bytes, present: true } = effect else { return Err(None); };
+        self.writer.entry(path, kind, bytes, &mut self.bytes).map_err(Some)
+    }
+}
+
+#[derive(Debug)]
+pub type ImageError<'a> {
+    Invalid(crate::Error<'a>) |
+    Output(OutputError<Option<blaze_tar::WriteError>>)
+}
+
+/// Deterministic Linux container rootfs tar. Supply the base userspace and
+/// systemd as program/file inputs, or unpack over a systemd base.
+pub fn image<'a, const N: usize, B: core::alloc::Allocator + Clone>(
+    machine: &Machine<'a, N>, move alloc: B,
+) -> Result<blaze_own::Vec<u8, B>, ImageError<'a>> {
+    machine.validate().map_err(ImageError::Invalid)?;
+    let host = Archive { writer: blaze_tar::Writer::new(), bytes: blaze_own::Vec::new_in(move alloc) };
+    let mut backend = Backend { os: Os::Linux, host };
+    for d in machine.entries() {
+        backend.files(d.item, true).map_err(ImageError::Output)?;
+    }
+    backend.host.writer.finish(&mut backend.host.bytes)
+        .map_err(|e| ImageError::Output(OutputError::Host(Some(e))))?;
+    Ok(move backend.host.bytes)
+}

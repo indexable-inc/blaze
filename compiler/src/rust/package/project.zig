@@ -78,8 +78,41 @@ pub fn locate(a: A, c: *graph.Cache, dir: S) !?Location {
     }
 }
 
+/// The ending of a file says the language. `older` in project.bl is for code that has not moved yet.
+fn editionOf(older: ?m.Edition, source: S) m.Edition {
+    return older orelse if (std.mem.endsWith(u8, source, ".rs")) .rust2024 else .blaze2027;
+}
+
+pub const Written = struct {
+    dir: S,
+    older: ?m.Edition = null,
+
+    pub fn edition(w: Written, source: S) m.Edition {
+        return editionOf(w.older, source);
+    }
+};
+
+/// The packages that lie in `dir` or below it, for a tool that reads their files. Null when `dir` is of no project.
+pub fn packagesIn(a: A, c: *graph.Cache, dir: S) !?[]const Written {
+    const l = try locate(a, c, dir) orelse return null;
+    const project = try Project.open(a, c, l.root);
+    var out: std.ArrayList(Written) = .empty;
+    for (project.members) |member| if (@import("workspace.zig").within(l.dir, member.dir)) {
+        const older = for (project.file.older) |x| {
+            if (member.called(x.package)) break x.edition;
+        } else null;
+        try out.append(a, .{ .dir = member.dir, .older = older });
+    };
+    return out.items;
+}
+
 const Candidate = union(enum) { member: Member, outside: file.Use };
 const Visible = std.StringArrayHashMapUnmanaged(Candidate);
+
+pub fn reserved(name: S) bool {
+    for ([_]S{ "std", "core", "alloc", "proc_macro", "test" }) |taken| if (eq(name, taken)) return true;
+    return false;
+}
 
 /// First segments available to every member, including its own library.
 fn visiblePackages(a: A, project: Project, why: *S) !Visible {
@@ -93,10 +126,10 @@ fn visiblePackages(a: A, project: Project, why: *S) !Visible {
         }
         try out.put(a, key, .{ .outside = use });
     }
-    next: for (project.members) |member| if (member.lib != null) {
+    for (project.members) |member| if (member.lib != null) {
         // Rust's own crates and those from outside keep their names. The whole name still works.
         const key = try units.normalized(a, member.short);
-        for ([_]S{ "std", "core", "alloc", "proc_macro", "test" }) |taken| if (eq(key, taken)) continue :next;
+        if (reserved(key)) continue;
         const slot = try out.getOrPut(a, key);
         if (!slot.found_existing) slot.value_ptr.* = .{ .member = member };
     };
@@ -130,6 +163,7 @@ pub const Provider = struct {
     project: Project,
     visible: Visible,
     by_dir: std.StringHashMapUnmanaged(Member) = .empty,
+    older: std.StringHashMapUnmanaged(m.Edition) = .empty,
     facts: std.StringHashMapUnmanaged(facts.Package) = .empty,
     /// By folder: the features that this build turns on. Every program of a project gets the same package.
     on: std.StringHashMapUnmanaged(Names) = .empty,
@@ -145,6 +179,7 @@ pub const Provider = struct {
     fn init(a: A, c: *graph.Cache, root: S) !Provider {
         const project = try Project.open(a, c, root);
         var p: Provider = .{ .a = a, .c = c, .project = project, .visible = try visiblePackages(a, project, &c.clash), .vendor = try Vendor.init(a, c, root) };
+        for (project.file.older) |x| if (project.find(x.package)) |member| try p.older.put(a, member.dir, x.edition);
         for (project.members) |member| {
             try p.by_dir.put(a, member.dir, member);
             if (member.facts) if (try facts.read(a, c.io, member.dir, &c.clash)) |known| {
@@ -209,13 +244,8 @@ pub const Provider = struct {
         }
     }
 
-    /// The ending of a file says the language. An `edition` in package.bl is for code that has not moved yet.
-    fn edition(p: *const Provider, member: Member, source: S) !m.Edition {
-        const name = p.factsOf(member).edition orelse return if (std.mem.endsWith(u8, source, ".rs")) .rust2024 else .blaze2027;
-        return editions.manifest(name) orelse {
-            p.c.clash = try std.fmt.allocPrint(p.a, "{s} has the unknown edition {s}", .{ member.dir, name });
-            return error.InvalidEdition;
-        };
+    fn edition(p: *const Provider, member: Member, source: S) m.Edition {
+        return editionOf(p.older.get(member.dir), source);
     }
 
     fn dependency(p: *Provider, name: S, candidate: Candidate) !m.Dep {
@@ -226,6 +256,9 @@ pub const Provider = struct {
                 if (std.mem.startsWith(u8, use.version, "github:")) {
                     const dir = try p.vendor.github(use.name, use.version);
                     try p.github_dirs.put(p.a, dir, use.version);
+                    dep.path = dir;
+                } else if (std.mem.cutPrefix(u8, use.version, "path:")) |dir| {
+                    dep.package = (try p.c.local(dir)).name;
                     dep.path = dir;
                 } else dep.req = try std.mem.concat(p.a, u8, &.{ "=", use.version });
                 return dep;
@@ -271,7 +304,7 @@ pub const Provider = struct {
             .tests = root and p.opts.testing,
         }));
         if (targets.len == 0) return error.MissingLibraryTarget;
-        const package_edition = try p.edition(member, member.lib orelse member.main orelse targets[targets.len - 1].path);
+        const package_edition = p.edition(member, member.lib orelse member.main orelse targets[targets.len - 1].path);
         try @import("no_script.zig").check(p.c, member.dir, package_edition, targets);
         var features: std.ArrayList(m.Feature) = .empty;
         var enabled: std.ArrayList(S) = .empty;
@@ -286,7 +319,7 @@ pub const Provider = struct {
         var tested: std.ArrayList(S) = .empty;
         var deps: std.ArrayList(m.Dep) = .empty;
         for (targets) |*t| {
-            t.edition = try p.edition(member, t.path);
+            t.edition = p.edition(member, t.path);
             if (t.kind == .build) {
                 _ = try p.depend(member, &deps, &.{t.path}, enabled.items, .build, &.{});
                 continue;
@@ -359,10 +392,11 @@ pub const Provider = struct {
 
 pub fn plan(a: A, c: *graph.Cache, l: Location, opts: m.Options, write: bool) ![]const units.Unit {
     c.project_root = l.root;
+    c.options = opts;
     if (try exists(c.io, try path.join(a, &.{ l.root, "Cargo.toml" }))) c.note = "note: project.bl takes precedence over Cargo.toml at the project root";
     var provider: Provider = try .init(a, c, l.root);
     for (provider.project.file.uses) |use| {
-        if (std.mem.startsWith(u8, use.version, "github:")) continue;
+        if (std.mem.startsWith(u8, use.version, "github:") or std.mem.startsWith(u8, use.version, "path:")) continue;
         _ = @import("semver.zig").Version.parse(use.version) catch {
             const newest = try provider.vendor.newest(use.name, use.version);
             c.clash = try std.fmt.allocPrint(a, "{s} needs an exact version, got {s}{s}{s}", .{ use.name, use.version, if (newest != null) ", try " else "", newest orelse "" });
@@ -370,16 +404,18 @@ pub fn plan(a: A, c: *graph.Cache, l: Location, opts: m.Options, write: bool) ![
         };
     }
     if (eq(l.dir, l.root)) {
-        var older: usize = 0;
-        for (provider.project.members) |member| {
-            const file_ = member.lib orelse member.main orelse "";
-            older += @intFromBool(std.mem.endsWith(u8, file_, ".bl") and provider.factsOf(member).edition != null);
-        }
-        if (older != 0) c.note = try std.fmt.allocPrint(a, "{s}{s}note: {d} of {d} packages in .bl name an older edition in their package.bl.", .{ c.note, if (c.note.len == 0) "" else "\n", older, provider.project.members.len });
+        const older = provider.project.file.older;
+        for (older) |x| if (provider.project.find(x.package) == null) {
+            c.clash = try std.fmt.allocPrint(a, "older names {s}, and no package has that name: take it out of project.bl", .{x.package});
+            return error.UnknownProjectPackage;
+        };
+        if (older.len != 0) c.note = try std.fmt.allocPrint(a, "{s}{s}note: {d} of {d} packages are not today's Blaze yet: `older` in project.bl.", .{ c.note, if (c.note.len == 0) "" else "\n", older.len, provider.project.members.len });
     }
     const chosen = try l.selected(a, provider.project.members);
     var external: std.ArrayList(m.Package) = .empty;
     const result = try resolve(&provider, l, chosen, opts, write, &external);
+    // What the package there pins, its own project checks.
+    if (generated(provider.project) != null) return result;
     const sync = @import("project_lock.zig").sync;
     if (!write) {
         // Most projects have identical pins with and without the test harness.
@@ -402,13 +438,19 @@ pub fn plan(a: A, c: *graph.Cache, l: Location, opts: m.Options, write: bool) ![
     return result;
 }
 
+/// The first package that a project which the compiler wrote names where it lies.
+fn generated(p: Project) ?S {
+    for (p.file.uses) |use| if (std.mem.cutPrefix(u8, use.version, "path:")) |dir| return dir;
+    return null;
+}
+
 fn resolve(provider: *Provider, l: Location, chosen: []const Member, opts: m.Options, write: bool, external: *std.ArrayList(m.Package)) ![]const units.Unit {
     const a = provider.a;
     const c = provider.c;
     try provider.start(chosen, opts);
     const roots = try a.alloc(m.Package, chosen.len);
     for (chosen, roots) |member, *root| root.* = try provider.package(member, true);
-    const lock = if (write) try graph.readLock(a, c.io, l.root) else try @import("project_lock.zig").preferences(a, c.io, l.root);
+    const lock = if (write) try graph.readLock(a, c.io, l.root) else try @import("project_lock.zig").preferences(a, c.io, if (generated(provider.project)) |dir| try graph.workspaceDir(a, c, dir) else l.root);
     const nodes = graph.resolve(a, provider, .{ .roots = roots, .opts = opts, .clash = &c.clash, .lock = lock }) catch |err| {
         if (!write and (err == error.MissingIndex or err == error.MissingRegistrySource or err == error.VersionConflict))
             c.clash = try std.fmt.allocPrint(a, "{s}run blaze lock {s}", .{ if (c.clash.len == 0) "" else try std.mem.concat(a, u8, &.{ c.clash, "\n" }), l.root });
@@ -476,7 +518,8 @@ test "rust.package project reaches two of three members and prints a cycle" {
     try tmp.dir.writeFile(io, .{ .sub_path = "modules/math-core/src/lib.bl", .data = "pub fn add() { app::run(); }" });
     try tmp.dir.writeFile(io, .{ .sub_path = "app/lib.bl", .data = "pub fn run() {}" });
     try t.expectError(error.PackageCycle, graph.plan(a, &cache, app, .own));
-    try t.expect(std.mem.startsWith(u8, cache.clash, "app -> math-core -> app\napp uses math-core at /"));
+    try t.expect(std.mem.startsWith(u8, cache.clash, "app -> math-core -> app\napp uses math-core at "));
+    try t.expect(std.mem.find(u8, cache.clash, "/app/main.bl:1\n") != null);
     try t.expect(std.mem.endsWith(u8, cache.clash, "/modules/math-core/src/lib.bl:1"));
 }
 
@@ -491,8 +534,8 @@ test "rust.package project reads folders of Rust packages with names, features, 
     const root = try tmp.dir.realPathFileAlloc(io, ".", a);
     var cache: graph.Cache = .{ .a = a, .io = io, .until = null, .src_dir = "", .index_dir = root };
     for ([_][2]S{
-        .{ "project.bl", "name: \"top\", license: \"MIT\", packages: (json: (features: [\"fast\"]))" },
-        .{ "packages/json/package.bl", "edition: \"blaze-2026.11\", features: (fast: [\"core/wide\"], slow: [], \"for-tests\": []), test: [\"for-tests\"]" },
+        .{ "project.bl", "name: \"top\", license: \"MIT\", packages: (json: (features: [\"fast\"])), older: (\"2026.11\": [\"json\"])" },
+        .{ "packages/json/package.bl", "features: (fast: [\"core/wide\"], slow: [], \"for-tests\": []), test: [\"for-tests\"]" },
         .{ "packages/json/src/lib.bl", "#[cfg(feature = \"slow\")] use slow::x; pub use top_core::y; #[cfg(test)] mod tests { use bench::z; }" },
         .{ "packages/core/package.bl", "features: (wide: [])" },
         .{ "packages/core/src/lib.bl", "pub fn y() { core::mem::drop(1); }" },

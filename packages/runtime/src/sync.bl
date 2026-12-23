@@ -37,7 +37,7 @@
 //! not take one: prefer [`Swap`], whose readers never wait.
 //!
 //! Nothing here starts a thread or sleeps: runtime has no bare thread spawn (work starts as a
-//! task of a [`crate::Scope`]) and no sleep but [`crate::Clock::sleep`], which takes a `Cx`.
+//! task of a [`crate::Scope`]) and no sleep but [`blaze_clock::Clock::sleep`], which takes a `Cx`.
 //! runtime has no thread-local storage either.
 //!
 //! `PublishOnce`, `LocalOnce` and `LocalLazy` are values to own and pass: runtime puts none of

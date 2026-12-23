@@ -1,6 +1,6 @@
 //! An op in flight (packages/runtime/std.md, "Tasks and waiting"): [`Pending`], what
-//! [`crate::fs::File::read_into`], [`crate::fs::File::write_from`],
-//! [`crate::net::Conn::read_into`] and [`crate::net::Conn::write_from`] return. The op is
+//! [`blaze_file_system::File::read_into`], [`blaze_file_system::File::write_from`],
+//! [`blaze_entry::net::Conn::read_into`] and [`blaze_entry::net::Conn::write_from`] return. The op is
 //! handed to the driver when the call returns; [`Pending::wait`] waits for its outcome and
 //! [`Pending::cancel`] gives it up, waiting for its end until a deadline its caller names. Both consume it, and both end only once the driver is done
 //! with the op, so nothing it does (a write landing, bytes read) happens after they return.
@@ -87,7 +87,7 @@ impl Drop for Settle {
 /// `effect` handed to the driver now, its outcome made inline by `finish` once it ends
 /// (zero heap allocation).
 #[track_caller]
-pub(crate) fn start<'buf, C: Complete<'buf>>(
+pub fn start<'buf, C: Complete<'buf>>(
     io: &Io,
     span: &'static str,
     into: &'buf mut [u8],
@@ -108,7 +108,7 @@ pub(crate) fn start<'buf, C: Complete<'buf>>(
 /// to the driver, and waiting for it or cancelling it gives `finish`'s outcome at once
 /// (zero heap allocation).
 #[track_caller]
-pub(crate) fn refused<'buf, C: Complete<'buf>>(io: &Io, span: &'static str, finish: C) -> Pending<'buf, C> {
+pub fn refused<'buf, C: Complete<'buf>>(io: &Io, span: &'static str, finish: C) -> Pending<'buf, C> {
     Pending {
         into: &mut [],
         from: PhantomData,

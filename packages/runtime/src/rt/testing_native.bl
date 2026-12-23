@@ -1,7 +1,7 @@
-//! A test's native world (`blaze_runtime::test::native`, plan port27/bstd-capabilities.md P3): made with
+//! A test's native world (`crate::test::native`, plan port27/bstd-capabilities.md P3): made with
 //! a test's root of real-OS authority, `blaze_core::testing::os()`, so a native test needs
 //! neither `Io::native` (which reaches the process's root itself and goes in batch B1) nor
-//! `Os::process()` (the program's entry's). Behind the `testing` feature (and runtime's own tests).
+//! `Os::process()` (the program's entry's).
 
 use core::{num::NonZeroU32, panic::AssertUnwindSafe, time::Duration};
 
@@ -26,7 +26,7 @@ impl Io {
     /// Run a test on the specified worker groups, stopping the pool even on unwind.
     pub fn with_test_groups<R>(&self, groups: &[(crate::task::Class, u32)], run: impl FnOnce(&Cx) -> R) -> R {
         let frame = Frame::with_reserve(TASK_FRAME, Tag::Frames).expect("reserve the test pool's root frame");
-        let deadline = Deadline::after(self.now(), crate::test::BUDGET);
+        let deadline = Deadline::after(self.now(), super::BUDGET);
         let running = pool::start(&Topology::groups(groups), Plants::NONE).expect("start the test worker pool");
         let outcome = catch_unwind(AssertUnwindSafe(|| {
             let cx = Cx::root_on(deadline, frame, self.clone(), running.pool().clone());

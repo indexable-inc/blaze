@@ -10,7 +10,6 @@ pub const Package = struct {
     bin: ?S = null,
     summary: ?S = null,
     /// Only for code that has not moved to what the ending of its files says.
-    edition: ?S = null,
     features: []const Feature = &.{},
     /// Features that each build turns on.
     default: []const S = &.{},
@@ -29,12 +28,16 @@ pub fn parse(a: A, bytes: S, why: ?*S) !Package {
     const Field = std.meta.FieldEnum(Package);
     var seen = std.EnumArray(Field, bool).initFill(false);
     var out: Package = .{};
-    while (try r.field(Field, &seen)) |field| {
+    while (r.field(Field, &seen) catch |err| {
+        if (err == error.UnknownField) if (why) |text| if (std.mem.startsWith(u8, text.*, "unknown field 'edition'")) {
+            text.* = "a package has no edition: there is one Blaze. `older` in project.bl lists the packages that are not moved to it yet";
+        };
+        return err;
+    }) |field| {
         switch (field) {
             .source => out.source = try r.string(),
             .bin => out.bin = try r.string(),
             .summary => out.summary = try r.string(),
-            .edition => out.edition = try r.string(),
             .features => out.features = try features(&r),
             .default => out.default = try r.strings(),
             .@"test" => out.@"test" = try r.strings(),
@@ -85,16 +88,17 @@ test "package.bl holds a pin or the facts of a source package" {
     const a = arena.allocator();
     var why: S = "";
     const p = try parse(a,
-        \\edition: "blaze-2026.11", features: (std: [], "h-3": ["std", "quic/fast"]), default: ["std"], test: ["h-3"]
+        \\features: (std: [], "h-3": ["std", "quic/fast"]), default: ["std"], test: ["h-3"]
     , &why);
     try t.expect(p.source == null);
-    try t.expectEqualStrings("blaze-2026.11", p.edition.?);
     try t.expectEqualStrings("h-3", p.features[1].name);
     try t.expectEqualStrings("quic/fast", p.features[1].values[1]);
     try t.expectEqualStrings("std", p.default[0]);
     try t.expectEqualStrings("h-3", p.@"test"[0]);
     try t.expectError(error.UnknownField, parse(a, "name: \"x\"", &why));
-    try t.expect(std.mem.find(u8, why, "edition") != null);
+    try t.expect(std.mem.find(u8, why, "summary") != null);
+    try t.expectError(error.UnknownField, parse(a, "edition: \"2024\"", &why));
+    try t.expect(std.mem.startsWith(u8, why, "a package has no edition"));
     try t.expectError(error.DuplicateField, parse(a, "features: (a: [], a: [])", &why));
     try t.expectError(error.EmptyPackage, parse(a, "// Nothing.", &why));
     try t.expectError(error.ExpectedRecord, parse(a, "Package { default: [] }", &why));

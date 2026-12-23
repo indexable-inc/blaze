@@ -22,6 +22,18 @@ pub const Batch = struct {
     id: u32,
     parts: std.ArrayList(e.What) = .empty,
     ending: e.Ending = .Done,
+    audit_replay: bool = false,
+
+    pub fn beforeRun(b: *Batch, ready: live.Ready) !void {
+        const audit = ready.replay_audit orelse return;
+        const message = try audit.warning(b.a) orelse return;
+        try b.add(.{ .Problem = .{
+            .level = .Warning,
+            .code = "ReplayCoverage",
+            .at = place(b.id, "", 0, 0),
+            .message = message,
+        } });
+    }
 
     pub fn add(b: *Batch, what: e.What) !void {
         try b.parts.append(b.a, what);
@@ -94,6 +106,29 @@ pub const Batch = struct {
         return .{ .edits = out, .says = f.name, .adds = f.adds, .leaves = f.leaves };
     }
 
+    pub fn diagnostics(b: *Batch, rows: []const @import("../project/rows.zig").Row) !void {
+        b.ending = .Refused;
+        for (rows) |row| {
+            var fixes: std.ArrayList(e.Fix) = .empty;
+            for (row.fixes) |f| {
+                if (f.outcome != .checks and f.outcome != .then) continue;
+                const edits = try b.a.alloc(e.Edit, f.edits.len);
+                for (edits, f.edits) |*dest, edit| {
+                    var at = place(b.id, edit.original, edit.start, edit.end);
+                    at.source = .{ .File = edit.file };
+                    dest.* = .{ .at = at, .new = edit.text };
+                }
+                try fixes.append(b.a, .{ .edits = edits, .says = f.name, .adds = f.adds, .leaves = f.leaves });
+            }
+            try b.add(.{ .Problem = .{
+                .at = .{ .source = .{ .File = row.file }, .line = @intCast(row.line), .start = 0, .end = 0 },
+                .message = row.message,
+                .code = row.code,
+                .fixes = fixes.items,
+            } });
+        }
+    }
+
     pub fn refused(b: *Batch, compiler: *const live.Session, faults: []const live.Fault, plan: behavior.Plan, rows: []const @import("../project/rows.zig").Row) !void {
         b.ending = .Refused;
         try b.edited(plan.did.items);
@@ -141,6 +176,24 @@ pub const Batch = struct {
 fn place(id: u32, source: S, start: usize, end: usize) e.Place {
     const from = @min(start, source.len);
     return .{ .source = .{ .Cell = id }, .start = @intCast(from), .end = @intCast(@max(from, @min(source.len, end))), .line = @intCast(1 + std.mem.countScalar(u8, source[0..from], '\n')) };
+}
+
+test "a session warns about missing replay evidence before output" {
+    const t = std.testing;
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    var batch: Batch = .{ .a = arena.allocator(), .id = 1 };
+    var ready: live.Ready = .{ .layout = undefined, .path = "", .new_slots = &.{}, .bindings = &.{}, .shown = null, .type_name = null, .size = null };
+    try batch.beforeRun(ready);
+    ready.replay_audit = .{};
+    try batch.beforeRun(ready);
+    try t.expectEqual(0, batch.parts.items.len);
+    ready.replay_audit = .{ .unknown = true };
+    try batch.beforeRun(ready);
+    try batch.output(.Out, "ok");
+    try t.expectEqual(e.Level.Warning, batch.parts.items[0].Problem.level);
+    try t.expectEqualStrings("ReplayCoverage", batch.parts.items[0].Problem.code.?);
+    try t.expectEqualStrings("ok", batch.parts.items[1].Output.bytes);
 }
 
 test "session crash preserves partial lines, raw bytes and independent offsets" {

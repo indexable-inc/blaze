@@ -23,12 +23,12 @@ use alloc::string::String;
 
 /// A byte offset or length in UTF-8 text.
 #[derive(Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub struct TextSize {
+pub type TextSize(
     raw: u32,
-}
+)
 
 impl fmt::Debug for TextSize {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+    fn fmt(self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(f, "{}", self.raw)
     }
 }
@@ -41,12 +41,12 @@ impl TextSize {
 
     /// The length of `text` in bytes, or a conversion error past `u32::MAX`.
     #[inline]
-    pub fn of<T: TextLen>(text: T) -> Result<TextSize, TryFromIntError> {
+    pub fn of<T: TextLen>(move text: T) -> Result<TextSize, TryFromIntError> {
         Self::try_from(text.text_len())
     }
 
     #[inline]
-    pub const fn checked_add(self, rhs: TextSize) -> Option<TextSize> {
+    pub const fn checked_add(move self, move rhs: TextSize) -> Option<TextSize> {
         match self.raw.checked_add(rhs.raw) {
             Some(raw) => Some(TextSize { raw }),
             None => None,
@@ -54,7 +54,7 @@ impl TextSize {
     }
 
     #[inline]
-    pub const fn checked_sub(self, rhs: TextSize) -> Option<TextSize> {
+    pub const fn checked_sub(move self, move rhs: TextSize) -> Option<TextSize> {
         match self.raw.checked_sub(rhs.raw) {
             Some(raw) => Some(TextSize { raw }),
             None => None,
@@ -71,7 +71,7 @@ impl From<u32> for TextSize {
 
 impl From<TextSize> for u32 {
     #[inline]
-    fn from(value: TextSize) -> Self {
+    fn from(move value: TextSize) -> Self {
         value.raw
     }
 }
@@ -86,7 +86,7 @@ impl TryFrom<usize> for TextSize {
 
 impl From<TextSize> for usize {
     #[inline]
-    fn from(value: TextSize) -> Self {
+    fn from(move value: TextSize) -> Self {
         const { assert!(usize::BITS >= u32::BITS) };
         let [a, b, c, d] = value.raw.to_le_bytes();
         usize::from(u16::from_le_bytes([a, b])) | (usize::from(u16::from_le_bytes([c, d])) << 16)
@@ -96,7 +96,7 @@ impl From<TextSize> for usize {
 impl Add<TextSize> for TextSize {
     type Output = TextSize;
     #[inline]
-    fn add(self, other: TextSize) -> TextSize {
+    fn add(move self, move other: TextSize) -> TextSize {
         TextSize::new(self.raw.strict_add(other.raw))
     }
 }
@@ -104,7 +104,7 @@ impl Add<TextSize> for TextSize {
 impl Add<&TextSize> for TextSize {
     type Output = TextSize;
     #[inline]
-    fn add(self, other: &TextSize) -> TextSize {
+    fn add(move self, other: &TextSize) -> TextSize {
         self + *other
     }
 }
@@ -115,7 +115,7 @@ where
 {
     type Output = TextSize;
     #[inline]
-    fn add(self, other: T) -> TextSize {
+    fn add(move self, move other: T) -> TextSize {
         *self + other
     }
 }
@@ -123,7 +123,7 @@ where
 impl Sub<TextSize> for TextSize {
     type Output = TextSize;
     #[inline]
-    fn sub(self, other: TextSize) -> TextSize {
+    fn sub(move self, move other: TextSize) -> TextSize {
         TextSize::new(self.raw.strict_sub(other.raw))
     }
 }
@@ -131,7 +131,7 @@ impl Sub<TextSize> for TextSize {
 impl Sub<&TextSize> for TextSize {
     type Output = TextSize;
     #[inline]
-    fn sub(self, other: &TextSize) -> TextSize {
+    fn sub(move self, other: &TextSize) -> TextSize {
         self - *other
     }
 }
@@ -142,7 +142,7 @@ where
 {
     type Output = TextSize;
     #[inline]
-    fn sub(self, other: T) -> TextSize {
+    fn sub(move self, move other: T) -> TextSize {
         *self - other
     }
 }
@@ -152,8 +152,8 @@ where
     TextSize: Add<A, Output = TextSize>,
 {
     #[inline]
-    fn add_assign(&mut self, rhs: A) {
-        *self = *self + rhs;
+    fn add_assign(mut self, move rhs: A) {
+        self = self + rhs;
     }
 }
 
@@ -162,8 +162,8 @@ where
     TextSize: Sub<S, Output = TextSize>,
 {
     #[inline]
-    fn sub_assign(&mut self, rhs: S) {
-        *self = *self - rhs;
+    fn sub_assign(mut self, move rhs: S) {
+        self = self - rhs;
     }
 }
 
@@ -172,7 +172,7 @@ where
     TextSize: Add<A, Output = TextSize>,
 {
     #[inline]
-    fn sum<I: Iterator<Item = A>>(iter: I) -> TextSize {
+    fn sum<I: Iterator<Item = A>>(move iter: I) -> TextSize {
         iter.fold(TextSize::new(0), Add::add)
     }
 }
@@ -183,13 +183,13 @@ mod sealed {
 
 /// What has a length in bytes of text, for [`TextSize::of`].
 pub trait TextLen: Copy + sealed::Sealed {
-    fn text_len(self) -> usize;
+    fn text_len(move self) -> usize;
 }
 
 impl sealed::Sealed for &'_ str {}
 impl TextLen for &'_ str {
     #[inline]
-    fn text_len(self) -> usize {
+    fn text_len(move self) -> usize {
         self.len()
     }
 }
@@ -197,7 +197,7 @@ impl TextLen for &'_ str {
 impl sealed::Sealed for &'_ String {}
 impl TextLen for &'_ String {
     #[inline]
-    fn text_len(self) -> usize {
+    fn text_len(move self) -> usize {
         self.len()
     }
 }
@@ -205,20 +205,20 @@ impl TextLen for &'_ String {
 impl sealed::Sealed for char {}
 impl TextLen for char {
     #[inline]
-    fn text_len(self) -> usize {
+    fn text_len(move self) -> usize {
         self.len_utf8()
     }
 }
 
 /// The half-open range `start..end` of text, with `start <= end`.
 #[derive(Clone, Copy, Default, PartialEq, Eq, Hash)]
-pub struct TextRange {
+pub type TextRange(
     start: TextSize,
     end: TextSize,
-}
+)
 
 impl fmt::Debug for TextRange {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+    fn fmt(self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(f, "{}..{}", self.start.raw, self.end.raw)
     }
 }
@@ -226,7 +226,7 @@ impl fmt::Debug for TextRange {
 impl TextRange {
     /// `start..end`; panics when `end < start`.
     #[inline]
-    pub const fn new(start: TextSize, end: TextSize) -> TextRange {
+    pub const fn new(move start: TextSize, move end: TextSize) -> TextRange {
         match Self::checked_new(start, end) {
             Some(range) => range,
             None => panic!("a `TextRange` ends before it starts"),
@@ -235,13 +235,13 @@ impl TextRange {
 
     /// Returns `None` for inverted bounds.
     #[inline]
-    pub const fn checked_new(start: TextSize, end: TextSize) -> Option<TextRange> {
+    pub const fn checked_new(move start: TextSize, move end: TextSize) -> Option<TextRange> {
         if start.raw <= end.raw { Some(TextRange { start, end }) } else { None }
     }
 
     /// `offset..offset + len`. Returns `None` if the end exceeds `u32::MAX`.
     #[inline]
-    pub const fn checked_at(offset: TextSize, len: TextSize) -> Option<TextRange> {
+    pub const fn checked_at(move offset: TextSize, move len: TextSize) -> Option<TextRange> {
         match offset.checked_add(len) {
             Some(end) => Some(TextRange { start: offset, end }),
             None => None,
@@ -250,68 +250,68 @@ impl TextRange {
 
     /// Returns `None` if either endpoint is out of bounds or splits a UTF-8 scalar.
     #[inline]
-    pub fn checked_slice(self, text: &str) -> Option<&str> {
+    pub fn checked_slice(move self, text: &str) -> Option<&str> {
         text.get(Range::<usize>::from(self))
     }
 
     /// Mutable counterpart of [`Self::checked_slice`].
     #[inline]
-    pub fn checked_slice_mut(self, text: &mut str) -> Option<&mut str> {
+    pub fn checked_slice_mut(move self, text: &mut str) -> Option<&mut str> {
         text.get_mut(Range::<usize>::from(self))
     }
 
     #[inline]
-    pub const fn empty(offset: TextSize) -> TextRange {
+    pub const fn empty(move offset: TextSize) -> TextRange {
         TextRange { start: offset, end: offset }
     }
 
     /// `0..end`.
     #[inline]
-    pub const fn up_to(end: TextSize) -> TextRange {
+    pub const fn up_to(move end: TextSize) -> TextRange {
         TextRange { start: TextSize::new(0), end }
     }
 
     #[inline]
-    pub const fn start(self) -> TextSize {
+    pub const fn start(move self) -> TextSize {
         self.start
     }
 
     #[inline]
-    pub const fn end(self) -> TextSize {
+    pub const fn end(move self) -> TextSize {
         self.end
     }
 
     #[inline]
-    pub const fn len(self) -> TextSize {
+    pub const fn len(move self) -> TextSize {
         TextSize { raw: self.end.raw - self.start.raw }
     }
 
     #[inline]
-    pub const fn is_empty(self) -> bool {
+    pub const fn is_empty(move self) -> bool {
         self.start.raw == self.end.raw
     }
 
     /// `start <= offset < end`.
     #[inline]
-    pub fn contains(self, offset: TextSize) -> bool {
+    pub fn contains(move self, move offset: TextSize) -> bool {
         self.start <= offset && offset < self.end
     }
 
     /// `start <= offset <= end`.
     #[inline]
-    pub fn contains_inclusive(self, offset: TextSize) -> bool {
+    pub fn contains_inclusive(move self, move offset: TextSize) -> bool {
         self.start <= offset && offset <= self.end
     }
 
     /// Whether `other` lies inside `self`, its ends included.
     #[inline]
-    pub fn contains_range(self, other: TextRange) -> bool {
+    pub fn contains_range(move self, move other: TextRange) -> bool {
         self.start <= other.start && other.end <= self.end
     }
 
     /// The common part, empty when the two only touch, `None` when they are apart.
     #[inline]
-    pub fn intersect(self, other: TextRange) -> Option<TextRange> {
+    pub fn intersect(move self, move other: TextRange) -> Option<TextRange> {
         let start = Ord::max(self.start, other.start);
         let end = Ord::min(self.end, other.end);
         TextRange::checked_new(start, end)
@@ -319,7 +319,7 @@ impl TextRange {
 
     /// The smallest range holding both.
     #[inline]
-    pub fn cover(self, other: TextRange) -> TextRange {
+    pub fn cover(move self, move other: TextRange) -> TextRange {
         let start = Ord::min(self.start, other.start);
         let end = Ord::max(self.end, other.end);
         TextRange::new(start, end)
@@ -327,17 +327,17 @@ impl TextRange {
 
     /// The smallest range holding `self` and `offset`.
     #[inline]
-    pub fn cover_offset(self, offset: TextSize) -> TextRange {
+    pub fn cover_offset(move self, move offset: TextSize) -> TextRange {
         self.cover(TextRange::empty(offset))
     }
 
     #[inline]
-    pub fn checked_add(self, offset: TextSize) -> Option<TextRange> {
+    pub fn checked_add(move self, move offset: TextSize) -> Option<TextRange> {
         Some(TextRange { start: self.start.checked_add(offset)?, end: self.end.checked_add(offset)? })
     }
 
     #[inline]
-    pub fn checked_sub(self, offset: TextSize) -> Option<TextRange> {
+    pub fn checked_sub(move self, move offset: TextSize) -> Option<TextRange> {
         Some(TextRange { start: self.start.checked_sub(offset)?, end: self.end.checked_sub(offset)? })
     }
 
@@ -345,7 +345,7 @@ impl TextRange {
     /// `self` ends at or before `other` starts, `Greater` the other way round, and
     /// `Equal` when they overlap, for binary search over disjoint ranges.
     #[inline]
-    pub fn ordering(self, other: TextRange) -> Ordering {
+    pub fn ordering(move self, move other: TextRange) -> Ordering {
         if self == other {
             Ordering::Equal
         } else if self.end <= other.start {
@@ -361,7 +361,7 @@ impl TextRange {
 impl Index<TextRange> for str {
     type Output = str;
     #[inline]
-    fn index(&self, index: TextRange) -> &str {
+    fn index(self, move index: TextRange) -> &str {
         self.index(Range::<usize>::from(index))
     }
 }
@@ -369,38 +369,38 @@ impl Index<TextRange> for str {
 impl Index<TextRange> for String {
     type Output = str;
     #[inline]
-    fn index(&self, index: TextRange) -> &str {
+    fn index(self, move index: TextRange) -> &str {
         self.as_str().index(index)
     }
 }
 
 impl IndexMut<TextRange> for str {
     #[inline]
-    fn index_mut(&mut self, index: TextRange) -> &mut str {
+    fn index_mut(mut self, move index: TextRange) -> &mut str {
         self.index_mut(Range::<usize>::from(index))
     }
 }
 
 impl IndexMut<TextRange> for String {
     #[inline]
-    fn index_mut(&mut self, index: TextRange) -> &mut str {
+    fn index_mut(mut self, move index: TextRange) -> &mut str {
         self.as_mut_str().index_mut(index)
     }
 }
 
 impl RangeBounds<TextSize> for TextRange {
-    fn start_bound(&self) -> Bound<&TextSize> {
+    fn start_bound(self) -> Bound<&TextSize> {
         Bound::Included(&self.start)
     }
 
-    fn end_bound(&self) -> Bound<&TextSize> {
+    fn end_bound(self) -> Bound<&TextSize> {
         Bound::Excluded(&self.end)
     }
 }
 
 impl<T: From<TextSize>> From<TextRange> for Range<T> {
     #[inline]
-    fn from(r: TextRange) -> Self {
+    fn from(move r: TextRange) -> Self {
         r.start.into()..r.end.into()
     }
 }
@@ -408,7 +408,7 @@ impl<T: From<TextSize>> From<TextRange> for Range<T> {
 impl Add<TextSize> for TextRange {
     type Output = TextRange;
     #[inline]
-    fn add(self, offset: TextSize) -> TextRange {
+    fn add(move self, move offset: TextSize) -> TextRange {
         match self.checked_add(offset) {
             Some(range) => range,
             None => panic!("{self:?} + {offset:?} overflows a `TextSize`"),
@@ -419,7 +419,7 @@ impl Add<TextSize> for TextRange {
 impl Sub<TextSize> for TextRange {
     type Output = TextRange;
     #[inline]
-    fn sub(self, offset: TextSize) -> TextRange {
+    fn sub(move self, move offset: TextSize) -> TextRange {
         match self.checked_sub(offset) {
             Some(range) => range,
             None => panic!("{self:?} - {offset:?} goes below zero"),
@@ -430,7 +430,7 @@ impl Sub<TextSize> for TextRange {
 impl Add<&TextSize> for TextRange {
     type Output = TextRange;
     #[inline]
-    fn add(self, other: &TextSize) -> TextRange {
+    fn add(move self, other: &TextSize) -> TextRange {
         self + *other
     }
 }
@@ -441,7 +441,7 @@ where
 {
     type Output = TextRange;
     #[inline]
-    fn add(self, other: T) -> TextRange {
+    fn add(move self, move other: T) -> TextRange {
         *self + other
     }
 }
@@ -449,7 +449,7 @@ where
 impl Sub<&TextSize> for TextRange {
     type Output = TextRange;
     #[inline]
-    fn sub(self, other: &TextSize) -> TextRange {
+    fn sub(move self, other: &TextSize) -> TextRange {
         self - *other
     }
 }
@@ -460,7 +460,7 @@ where
 {
     type Output = TextRange;
     #[inline]
-    fn sub(self, other: T) -> TextRange {
+    fn sub(move self, move other: T) -> TextRange {
         *self - other
     }
 }
@@ -470,8 +470,8 @@ where
     TextRange: Add<A, Output = TextRange>,
 {
     #[inline]
-    fn add_assign(&mut self, rhs: A) {
-        *self = *self + rhs;
+    fn add_assign(mut self, move rhs: A) {
+        self = self + rhs;
     }
 }
 
@@ -480,8 +480,8 @@ where
     TextRange: Sub<S, Output = TextRange>,
 {
     #[inline]
-    fn sub_assign(&mut self, rhs: S) {
-        *self = *self - rhs;
+    fn sub_assign(mut self, move rhs: S) {
+        self = self - rhs;
     }
 }
 

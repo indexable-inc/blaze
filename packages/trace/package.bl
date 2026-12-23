@@ -1,5 +1,0 @@
-edition: "2024",
-features: (
-    // A simulation's clock for the rings (`record::Clock::Sim`); without it a tick is the counter.
-    "sim-clock": [],
-),

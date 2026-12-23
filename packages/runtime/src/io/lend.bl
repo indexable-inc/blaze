@@ -50,7 +50,7 @@ pub struct LentDriver {
 
 impl LentDriver {
     /// Internal filesystem contract. The directory must be beneath the supplied grant.
-    pub(crate) fn new(io: Io, dir: FileName) -> Self {
+    pub fn new(io: Io, dir: FileName) -> Self {
         Self {
             io,
             dir,

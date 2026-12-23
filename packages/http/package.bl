@@ -1,5 +1,0 @@
-edition: "2024",
-features: (
-    // HTTP/3 and WebTransport (`h3`): native zero-third-party-deps `blaze-quic` + `blaze-tls`.
-    h3: [],
-),

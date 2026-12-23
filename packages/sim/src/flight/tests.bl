@@ -107,3 +107,29 @@ fn a_kill_empties_it_and_says_how_many() {
     assert_eq!(flight.deliver(&tape, Nanos(u64::MAX)), None);
     assert_eq!(flight.kill(), 0);
 }
+
+#[test]
+fn replay_checks_delivery_questions_before_returning_a_winner() {
+    fn race(tape: &Tape) -> (Option<u32>, Option<u32>) {
+        let mut flight = Flight::new();
+        flight.ask(1u32);
+        flight.ask(2u32);
+        (flight.deliver(tape, Nanos(0)), flight.deliver(tape, Nanos(0)))
+    }
+    let tape = Tape::replay(&[1]);
+    let first = race(&tape);
+    let mut saved = Record::new();
+    tape.finish(&mut saved);
+    assert_eq!(first, (Some(2), Some(1)));
+    assert_eq!(saved.play(race), Ok(first));
+    let changed = saved.play(|t| t.index(3, "deliver")).unwrap_err();
+    assert_eq!(changed.at, 0);
+    assert_eq!(changed.recorded, saved.at(0));
+    assert_eq!(changed.asked, Some(("deliver", 2)));
+    assert_eq!(saved.play(|t| t.index(2, "other")).unwrap_err().at, 0);
+    assert_eq!(saved.play(|t| t.index(2, "deliver")).unwrap_err().at, 1);
+    assert_eq!(saved.play(|t| {
+        race(t);
+        t.coin("extra")
+    }).unwrap_err().at, 2);
+}

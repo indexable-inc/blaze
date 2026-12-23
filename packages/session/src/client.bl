@@ -11,21 +11,24 @@ pub trait ByteStream {
 }
 
 #[derive(Debug)]
-pub enum ClientError<E> {
-    Transport(E),
-    Wire(crate::WireError),
+pub type ClientError<E> {
+    Transport(E) |
+    Refused(Vec<crate::Problem>) |
+    ExpectedFunctionItem |
+    UnexpectedReply |
+    Wire(crate::WireError) |
     /// A transport claimed more bytes than the buffer holds.
-    InvalidCount,
-    WriteZero,
+    InvalidCount |
+    WriteZero |
     /// EOF before the newline that commits an event.
-    Truncated,
-    TooLong { limit: usize },
-    Allocation(blaze_own::AllocFailure),
+    Truncated |
+    TooLong(limit: usize) |
+    Allocation(blaze_own::AllocFailure) |
     /// A failed transfer may have left a partial line on the stream.
-    Disconnected,
+    Disconnected
 }
 
-pub struct Session<'a, S> {
+pub type Session<'a, S>(
     stream: S,
     alloc: blaze_own::Alloc<'a>,
     limit: usize,
@@ -33,12 +36,50 @@ pub struct Session<'a, S> {
     start: usize,
     end: usize,
     disconnected: bool,
-}
+)
 
 impl<'a, S: ByteStream> Session<'a, S> {
     /// The limit counts bytes per event or request, excluding its newline.
     pub fn new(move stream: S, move alloc: blaze_own::Alloc<'a>, limit: usize) -> Self {
         Self { stream, alloc, limit, buffer: [0; 4096], start: 0, end: 0, disconnected: false }
+    }
+
+    /// Compile a public library function on an idle stream. Pass the item before coercion to a pointer.
+    pub fn compile<F: Fn()>(mut self, f: F, r#for: &str) -> Result<crate::Program, ClientError<S::Error>> {
+        let target = r#for;
+        let function = crate::FunctionRef::of(f).ok_or(ClientError::ExpectedFunctionItem)?;
+        self.send(crate::Request::Compile { function, target: target.to_string() })?;
+        let mut program = None;
+        let mut problems = Vec::new();
+        loop {
+            let event = self.program_event()?;
+            match move event.what {
+                crate::What::Compiled(value) if program.is_none() && value.target == target => program = Some(move value),
+                crate::What::Problem(row) => problems.push(move row),
+                crate::What::Ended { how, .. } => {
+                    if how == crate::Ending::Refused { return Err(ClientError::Refused(move problems)); }
+                    if how == crate::Ending::Done && problems.is_empty() {
+                        return program.ok_or(ClientError::UnexpectedReply);
+                    }
+                    return Err(ClientError::UnexpectedReply);
+                }
+                crate::What::Started { .. } | crate::What::Edited { .. } | crate::What::Choice { .. }
+                | crate::What::Output { .. } | crate::What::Touched(_) | crate::What::Refused { .. }
+                | crate::What::Value { .. } | crate::What::Compiled(_) => {
+                    self.disconnected = true;
+                    return Err(ClientError::UnexpectedReply);
+                }
+            }
+        }
+    }
+
+    fn program_event(mut self) -> Result<crate::Event, ClientError<S::Error>> {
+        let event = self.next_event()?.ok_or(ClientError::Truncated)?;
+        if event.cell != 0 {
+            self.disconnected = true;
+            return Err(ClientError::UnexpectedReply);
+        }
+        Ok(move event)
     }
 
     pub fn cell(mut self, move by: String, move source: String) -> Result<(), ClientError<S::Error>> {
@@ -113,6 +154,46 @@ impl<'a, S: ByteStream> Session<'a, S> {
     }
 }
 
+impl crate::Program {
+    /// Start with this session's grants. Read output and exit with next_event.
+    pub fn run<S: ByteStream>(self, mut session: Session<'_, S>) -> Result<(), ClientError<S::Error>> {
+        session.send(crate::Request::Run { digest: self.digest.clone() })
+    }
+
+    /// Stream to a caller-owned file. Publish it only after the complete reply.
+    pub fn write<S: ByteStream>(self, mut session: Session<'_, S>,
+        mut file: impl FnMut(&[u8]) -> Result<(), S::Error>) -> Result<(), ClientError<S::Error>> {
+        session.send(crate::Request::Export { digest: self.digest.clone() })?;
+        let mut offset = 0u64;
+        let mut problems = Vec::new();
+        loop {
+            let event = session.program_event()?;
+            match move event.what {
+                crate::What::Output { stream: crate::Stream::Out, at, bytes }
+                    if at == offset && bytes.len() as u64 <= self.size_bytes.saturating_sub(offset) => {
+                    if let Err(error) = file(bytes.as_slice()) {
+                        session.disconnected = true;
+                        return Err(ClientError::Transport(move error));
+                    }
+                    offset = offset.checked_add(bytes.len() as u64).ok_or(ClientError::InvalidCount)?;
+                }
+                crate::What::Problem(row) => problems.push(move row),
+                crate::What::Ended { how, .. } => {
+                    if how == crate::Ending::Refused { return Err(ClientError::Refused(move problems)); }
+                    if how == crate::Ending::Done && problems.is_empty() && offset == self.size_bytes { return Ok(()); }
+                    return Err(ClientError::UnexpectedReply);
+                }
+                crate::What::Started { .. } | crate::What::Edited { .. } | crate::What::Choice { .. }
+                | crate::What::Output { .. } | crate::What::Touched(_) | crate::What::Refused { .. }
+                | crate::What::Value { .. } | crate::What::Compiled(_) => {
+                    session.disconnected = true;
+                    return Err(ClientError::UnexpectedReply);
+                }
+            }
+        }
+    }
+}
+
 fn write_all<S: ByteStream>(mut stream: S, bytes: [u8]) -> Result<(), ClientError<S::Error>> {
     let mut rest = &bytes;
     while !rest.is_empty() {
@@ -127,13 +208,13 @@ fn write_all<S: ByteStream>(mut stream: S, bytes: [u8]) -> Result<(), ClientErro
 
 #[cfg(test)]
 mod tests {
-    struct Pipe {
+    type Pipe(
         input: Vec<u8>,
         at: usize,
         output: Vec<u8>,
         chunk: usize,
         flushes: usize,
-    }
+    )
 
     impl super::ByteStream for Pipe {
         type Error = ();
@@ -165,6 +246,22 @@ mod tests {
             limit,
         )
     }
+
+    #[test]
+    fn compile_sends_the_function_item() {
+        let mut session = connect(b"", 7, 4096);
+        assert!(matches!(session.compile(|| {}, "target"), Err(super::ClientError::ExpectedFunctionItem)));
+        assert!(session.stream.output.is_empty());
+        assert!(matches!(session.compile(example, for: "target"), Err(super::ClientError::UnexpectedReply)));
+        let sent = session.stream.output.strip_suffix(b"\n").unwrap();
+        let function = crate::FunctionRef::of(example).unwrap();
+        assert!(function.path.ends_with("::example"));
+        assert_eq!(function.digest.len(), 64);
+        assert_eq!(crate::decode::<crate::Request>(sent, session.alloc).unwrap(),
+            crate::Request::Compile { function, target: "target".into() });
+    }
+
+    fn example() {}
 
     #[test]
     fn events_cross_reads_and_share_reads() {

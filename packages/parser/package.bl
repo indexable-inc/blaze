@@ -1,9 +1,0 @@
-edition: "2024",
-features: (
-    mem: [],
-    // Emit `blaze-trace` parser/lexer spans.
-    trace: [],
-    // `LexedStr::lexes_alike`, the fast lexer against `rustc_lexer` alone, for the fuzz target; only
-    // fuzz/ turns it on.
-    fuzz: [],
-),

@@ -806,6 +806,26 @@ impl PartialOrd for UseTree {
         Some(self.cmp(other))
     }
 }
+#[test]
+fn import_order_agrees_with_equality() {
+    use self::UseSegmentKind::{Glob, Ident, Slf};
+    let segment = |kind| UseSegment { kind, style_edition: StyleEdition::Edition2024 };
+    let examples = [
+        segment(Ident("a".into(), None)),
+        segment(Ident("r#a".into(), None)),
+        segment(Slf(Some("a".into()))),
+        segment(Slf(Some("r#a".into()))),
+        segment(Glob),
+        UseSegment { kind: Glob, style_edition: StyleEdition::Edition2021 },
+    ];
+    for a in &examples {
+        for b in &examples {
+            assert_eq!(a.cmp(b) == Ordering::Equal, a == b);
+            assert_eq!(a.cmp(b), b.cmp(a).reverse());
+        }
+    }
+}
+
 impl Ord for UseSegment {
     fn cmp(&self, other: &UseSegment) -> Ordering {
         use self::UseSegmentKind::{Crate, Glob, Ident, List, Slf, Super};
@@ -815,9 +835,17 @@ impl Ord for UseSegment {
                 .all(|c| c.is_uppercase() || c == '_' || c.is_numeric())
         }
 
+        // Both directions must select the same edition's ordering rules.
+        if self.style_edition < other.style_edition {
+            return Ordering::Less;
+        }
+        if self.style_edition > other.style_edition {
+            return Ordering::Greater;
+        }
         let compare_aliases = |a: &Option<String>, b: &Option<String>| match (a, b) {
             (Some(sa), Some(sb)) if self.style_edition >= StyleEdition::Edition2024 => {
                 version_sort(sa.trim_start_matches("r#"), sb.trim_start_matches("r#"))
+                    .then_with(|| sa.cmp(sb))
             }
             (Some(_), Some(_)) | (None, _) | (_, None) => a.cmp(b),
         };
@@ -846,7 +874,7 @@ impl Ord for UseSegment {
                     sorting_key(ia).cmp(&sorting_key(ib))
                 };
 
-                ident_ord.then_with(|| compare_aliases(aa, ab))
+                ident_ord.then_with(|| pia.cmp(pib)).then_with(|| compare_aliases(aa, ab))
             }
             (List(a), List(b)) => a.iter().cmp(b.iter()),
             (Slf(_), _) => Ordering::Less,

@@ -1,0 +1,61 @@
+//! Exercise the public API from another package. A library check alone
+//! does not instantiate every callback or resolve methods on wrapped clocks.
+use blaze_entry::layers::{Providers, WallClock, memory, still};
+use blaze_runtime::io::Offers;
+
+#[cfg(not(test))]
+fn main() {
+    measured_value();
+    private_files();
+    clock_playback();
+}
+
+#[cfg_attr(test, test)]
+fn measured_value() {
+    let report = blaze_runtime::run(|| 40 + 2);
+    assert!(matches!(report.value, Ok(42)));
+    assert!(report.used.0.is_ok());
+    let summary = format!("{:?}", report.used);
+    assert_eq!(summary.lines().count(), 4);
+    let counted = blaze_runtime::run(|| blaze_meter::call(blaze_meter::Call::Open));
+    assert_eq!(counted.used.0.unwrap().total_calls(), Ok(1));
+}
+
+#[cfg_attr(test, test)]
+fn private_files() {
+    let disk = memory([(blaze_core::FileName::new("input").unwrap(), b"data".to_vec())]);
+    let clock = still(42);
+    let providers = Providers { fs: Some(&disk), clock: Some(&clock), ..Providers::NONE };
+    let report = providers.run(|guest| {
+        let input = blaze_path::Path::new("input").ok().unwrap();
+        let binary = blaze_path::Path::new("blaze").ok().unwrap();
+        let fs = guest.fs().unwrap();
+        let mut seen = false;
+        assert!(fs.read(&input, &mut |bytes| seen = bytes == b"data").is_ok());
+        assert!(seen);
+        assert!(fs.read(&binary, &mut |_| panic!("missing file")).is_err());
+        assert!(fs.writer().is_none());
+        assert!(guest.env().is_none());
+        assert!(guest.out().is_none());
+        assert_eq!(guest.clock().unwrap().wall_ns(), 42);
+        let child = guest.run(Offers::NONE, |child| {
+            let inner = child.run(Offers::ALL, |inner| inner.fs().is_none() && inner.clock().is_none());
+            matches!(inner.value, Ok(true))
+        });
+        matches!(child.value, Ok(true))
+    });
+    assert!(matches!(report.value, Ok(true)));
+}
+
+#[cfg_attr(test, test)]
+fn clock_playback() {
+    let session = blaze_runtime::replay::Recorder::new(blaze_own::testing::heap().shared()).unwrap();
+    let first = session.wrap("clock", still(42));
+    let saved = session.run(|| first.wall_ns());
+    assert!(matches!(saved.value, Ok(42)));
+    assert_eq!(saved.did.events().len(), 1);
+    let changed = session.wrap("clock", still(99));
+    let again = session.replay(move saved.did, || changed.wall_ns());
+    assert!(matches!(again.value, Ok(42)));
+    assert_eq!(changed.wall_ns(), 99);
+}

@@ -63,9 +63,11 @@ pub const Kept = struct {
     full: std.atomic.Value(bool) = .init(false),
     lock: Io.Mutex = .init,
 
-    pub fn init(a: A, backing: A, io: Io, dir: S, library: []const *const rust.names.Crate, limit: u64) !Kept {
+    /// With no write budget, only the seed can supply a body. Do not evict it or populate it during replay.
+    pub fn init(a: A, backing: A, io: Io, dir: S, library: []const *const rust.names.Crate, limit: ?u64) !Kept {
+        if (limit == null) return .{ .io = io, .dir = try Io.Dir.cwd().realPathFileAlloc(io, dir, a), .base = nameOf(library), .since = 0, .limit = 0, .size = .init(0), .full = .init(true) };
         try Io.Dir.cwd().createDirPath(io, dir);
-        var out: Kept = .{ .io = io, .dir = try Io.Dir.cwd().realPathFileAlloc(io, dir, a), .base = nameOf(library), .since = Io.Clock.real.now(io).nanoseconds, .limit = limit, .size = .init(0) };
+        var out: Kept = .{ .io = io, .dir = try Io.Dir.cwd().realPathFileAlloc(io, dir, a), .base = nameOf(library), .since = Io.Clock.real.now(io).nanoseconds, .limit = limit.?, .size = .init(0) };
         const store = try (try Io.Dir.cwd().openDir(io, out.dir, .{})).createDirPathOpen(io, ".blaze/store/bodies-1", .{});
         defer store.close(io);
         try out.prune(backing, store);

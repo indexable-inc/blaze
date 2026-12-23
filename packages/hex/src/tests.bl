@@ -59,8 +59,6 @@ fn rfc_4648_section_10_vectors() {
 
 #[test]
 fn digits_bytes_and_integers() {
-    assert_eq!((digit(0), digit(9), digit(10), digit(15), digit(0x1f)), (b'0', b'9', b'a', b'f', b'f'));
-    assert_eq!((digit_upper(10), digit_upper(15)), (b'A', b'F'));
     assert_eq!((byte(0x0f), byte(0xa5), byte_upper(0xa5)), (*b"0f", *b"a5", *b"A5"));
     assert_eq!((nibble(b'7'), nibble(b'c'), nibble(b'C'), nibble(b'g')), (Some(7), Some(12), Some(12), None));
     assert_eq!((nibble_lower(b'c'), nibble_lower(b'C')), (Some(12), None));

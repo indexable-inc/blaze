@@ -1,0 +1,40 @@
+name: Blaze release
+description: Build a tagged project and upload missing store objects
+inputs:
+  targets:
+    description: Space-separated Blaze target triples, defaulting to this runner
+    required: false
+    default: ''
+runs:
+  using: composite
+  steps:
+    - name: Install Blaze
+      shell: bash
+      run: |
+        set -eu
+        test "$GITHUB_REF_TYPE" = tag || { echo "::error::Select an existing tag"; exit 1; }
+        if ! command -v blaze >/dev/null; then
+          sh "${GITHUB_ACTION_PATH%/.github/actions/release}/packages/site-web/install.sh" --minimal
+          echo "$HOME/.blaze/bin" >> "$GITHUB_PATH"
+        fi
+    - name: Release the checked out tag
+      id: release
+      shell: bash
+      env:
+        GH_TOKEN: ${{ github.token }}
+        TARGETS: ${{ inputs.targets }}
+        BLAZE_RELEASE_DIR: ${{ runner.temp }}/blaze-release-${{ github.run_id }}-${{ github.run_attempt }}
+      run: |
+        set -eu
+        test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+        read -ra machines <<< "$TARGETS"
+        blaze release "${machines[@]}"
+        roots=("$BLAZE_RELEASE_DIR"/root-*)
+        test "${#roots[@]}" = 1 && test -f "${roots[0]}" || exit 1
+        echo "root=${roots[0]##*/root-}" >> "$GITHUB_OUTPUT"
+        digest=$(sha256sum < "${roots[0]}")
+        echo "digest=sha256:${digest%% *}" >> "$GITHUB_OUTPUT"
+    - uses: actions/attest-build-provenance@977bb373ede98d70efdf65b84cb5f73e068dcc2a
+      with:
+        subject-name: ${{ steps.release.outputs.root }}
+        subject-digest: ${{ steps.release.outputs.digest }}

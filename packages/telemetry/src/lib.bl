@@ -4,7 +4,7 @@
 //! (every buffer is reserved when the cell is made and never grows). At exit, after the pool
 //! stopped, one thread merges every worker's cell into one typed [`Report`] with no lock,
 //! reconciles it against [`blaze_meter::Process::now`], and the runtime writes it to the
-//! `blaze_runtime::report_sink::Sink` the program was granted, on every exit path.
+//! `blaze_entry::report_sink::Sink` the program was granted, on every exit path.
 //!
 //! # Where the cell lives
 //!
@@ -56,7 +56,7 @@
 //!    marks (the pool's threads reach no `Workers`); the sampler's drivers (the report says
 //!    `sampler: not started`, or `not on this target` off Linux and macOS, where there is no
 //!    driver: spans and distributions are kept without samples); allocation by site; the grant
-//!    of a `blaze_runtime::report_sink::Sink` (`grant.bl` `Kind::Telemetry`) for a file or a CBOR form.
+//!    of a `blaze_entry::report_sink::Sink` (`grant.bl` `Kind::Telemetry`) for a file or a CBOR form.
 //!
 //! # The aggregates, their bounds, their cost per event
 //!

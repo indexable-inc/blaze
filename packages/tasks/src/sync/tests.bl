@@ -1,10 +1,10 @@
 use super::*;
 use core::future::Future;
-use core::pin::{Pin, pin};
+use core::pin::pin;
 use core::task::Context;
 
-fn poll<F: Future>(future: Pin<&mut F>) -> Poll<F::Output> {
-    future.poll(&mut Context::from_waker(Waker::noop()))
+fn poll<F: Future + Unpin>(mut future: F) -> Poll<F::Output> {
+    pin!(&mut future).poll(&mut Context::from_waker(Waker::noop()))
 }
 
 #[test]

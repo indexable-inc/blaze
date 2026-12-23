@@ -45,7 +45,7 @@ pub const Error = @import("ty.zig").Error || error{
 
 /// What the parts above `types` make of a body, and only they can read.
 pub const Stored = struct {
-    pub const Kind = enum { checked, graph };
+    pub const Kind = enum { checked, graph, contracts };
     kind: Kind,
     body: *const anyopaque,
     /// False when a later question has to ask again.
@@ -416,6 +416,7 @@ pub const LangItem = enum {
     iterator,
     future_trait,
     future_output,
+    wait_future,
     coroutine,
     coroutine_state,
     coroutine_yield,

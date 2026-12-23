@@ -6,42 +6,42 @@ use blaze_own::{Alloc, AllocFailure, DropWith, LinearGuard};
 
 /// One raw attribute slice parsed from a start tag.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct RawAttr<'src> {
+pub type RawAttr<'src>(
     pub name: &'src str,
     pub value: &'src str,
-}
+)
 
 /// One HTML token emitted by [`Tokenizer`].
 #[derive(Debug, PartialEq, Eq)]
 #[blaze::linear]
-pub enum Token<'src> {
-    StartTag {
+pub type Token<'src> {
+    StartTag(
         name: &'src str,
         attrs: Vec<RawAttr<'src>>,
         self_closing: bool,
-    },
-    EndTag {
+    ) |
+    EndTag(
         name: &'src str,
-    },
-    Text(&'src str),
-    Comment(&'src str),
-    Doctype(&'src str),
+    ) |
+    Text(&'src str) |
+    Comment(&'src str) |
+    Doctype(&'src str)
 }
 
 impl<'a> DropWith<Alloc<'a>> for Token<'_> {
-    fn drop_with(self, alloc: Alloc<'a>) {
-        if let Self::StartTag { attrs, .. } = self {
+    fn drop_with(move self, move alloc: Alloc<'a>) {
+        if let Self::StartTag { attrs, .. } = move self {
             attrs.drop_with(alloc);
         }
     }
 }
 
 /// Incremental, zero-recursion HTML5 tokenizer over a borrowed `&'src str`.
-pub struct Tokenizer<'src> {
+pub type Tokenizer<'src>(
     src: &'src str,
     pos: usize,
     raw_text_end: Option<&'static str>,
-}
+)
 
 impl<'src> Tokenizer<'src> {
     /// Create a tokenizer over `src`.
@@ -50,12 +50,12 @@ impl<'src> Tokenizer<'src> {
     }
 
     /// Current byte offset in `src`.
-    pub const fn position(&self) -> usize {
+    pub const fn position(self) -> usize {
         self.pos
     }
 
     /// Advance and return the next token, allocating attribute lists in `alloc`.
-    pub fn next_token(&mut self, max_attrs: usize) -> Option<Token<'src>> using alloc: Alloc<'_> {
+    pub fn next_token(mut self, max_attrs: usize) -> Option<Token<'src>> using alloc: Alloc<'_> {
         match self.next_with(max_attrs, |attrs, attr| {
             attrs.push(attr);
             Ok::<(), core::convert::Infallible>(())
@@ -65,14 +65,14 @@ impl<'src> Tokenizer<'src> {
         }
     }
 
-    pub(crate) fn try_next_token(&mut self, max_attrs: usize) -> Result<Option<Token<'src>>, AllocFailure> using alloc: Alloc<'_> {
+    pub(crate) fn try_next_token(mut self, max_attrs: usize) -> Result<Option<Token<'src>>, AllocFailure> using alloc: Alloc<'_> {
         self.next_with(max_attrs, |attrs, attr| attrs.try_push(attr).map_err(|e| e.why))
     }
 
     fn next_with<E>(
-        &mut self,
+        mut self,
         max_attrs: usize,
-        push: impl FnMut(&mut Vec<RawAttr<'src>>, RawAttr<'src>) -> Result<(), E>,
+        move push: impl FnMut(&mut Vec<RawAttr<'src>>, RawAttr<'src>) -> Result<(), E>,
     ) -> Result<Option<Token<'src>>, E> using alloc: Alloc<'_> {
         let bytes = self.src.as_bytes();
         let len = bytes.len();
@@ -111,7 +111,7 @@ impl<'src> Tokenizer<'src> {
             Some(b'!') => Some(self.scan_bang()),
             Some(b'?') => Some(self.scan_processing_instruction()),
             Some(b'/') => Some(self.scan_end_tag()),
-            Some(b) if b.is_ascii_alphabetic() => Some(self.scan_start_tag(max_attrs, push)?),
+            Some(b) if b.is_ascii_alphabetic() => Some(self.scan_start_tag(max_attrs, move push)?),
             Some(_) | None => {
                 // Lone `<` (e.g. `a < b` in prose): emit `<` plus text until the next `<`.
                 let start = self.pos;
@@ -124,7 +124,7 @@ impl<'src> Tokenizer<'src> {
         })
     }
 
-    fn scan_bang(&mut self) -> Token<'src> {
+    fn scan_bang(mut self) -> Token<'src> {
         let rest = self.src.get(self.pos..).unwrap_or("");
         // Comment: `<!-- ... -->`
         if let Some(after) = rest.strip_prefix("<!--") {
@@ -162,7 +162,7 @@ impl<'src> Tokenizer<'src> {
         }
     }
 
-    fn scan_processing_instruction(&mut self) -> Token<'src> {
+    fn scan_processing_instruction(mut self) -> Token<'src> {
         let rest = self.src.get(self.pos..).unwrap_or("");
         let start = self.pos.saturating_add(2);
         let end = rest.find('>').map_or(self.src.len(), |r| self.pos.saturating_add(r));
@@ -170,7 +170,7 @@ impl<'src> Tokenizer<'src> {
         Token::Comment(self.src.get(start..end).unwrap_or(""))
     }
 
-    fn scan_end_tag(&mut self) -> Token<'src> {
+    fn scan_end_tag(mut self) -> Token<'src> {
         let bytes = self.src.as_bytes();
         let len = bytes.len();
         self.pos = self.pos.saturating_add(2); // skip `</`
@@ -190,9 +190,9 @@ impl<'src> Tokenizer<'src> {
     }
 
     fn scan_start_tag<E>(
-        &mut self,
+        mut self,
         max_attrs: usize,
-        mut push: impl FnMut(&mut Vec<RawAttr<'src>>, RawAttr<'src>) -> Result<(), E>,
+        move mut push: impl FnMut(&mut Vec<RawAttr<'src>>, RawAttr<'src>) -> Result<(), E>,
     ) -> Result<Token<'src>, E> using alloc: Alloc<'_> {
         let bytes = self.src.as_bytes();
         let len = bytes.len();
@@ -280,18 +280,18 @@ impl<'src> Tokenizer<'src> {
             self.enter_text_mode(name);
         }
 
-        Ok(Token::StartTag { name, attrs: LinearGuard::dismiss(attrs), self_closing })
+        Ok(Token::StartTag { name, attrs: LinearGuard::dismiss(move attrs), self_closing })
     }
 
     // The HTML tree builder also calls this when it ignores a self-closing flag.
     // Standalone XML/SVG consumers still see an empty element for `<style/>`.
-    pub(crate) fn enter_text_mode(&mut self, name: &str) {
+    pub(crate) fn enter_text_mode(mut self, name: &str) {
         self.raw_text_end = ["script", "style", "textarea", "title"]
             .into_iter()
             .find(|tag| name.eq_ignore_ascii_case(tag));
     }
 
-    fn skip_ws(&mut self) {
+    fn skip_ws(mut self) {
         let bytes = self.src.as_bytes();
         while bytes.get(self.pos).copied().map_or(false, |b| b.is_ascii_whitespace()) {
             self.pos = self.pos.saturating_add(1);

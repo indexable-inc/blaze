@@ -47,7 +47,16 @@ pub const Leaving = struct {
 
     /// What `?` hands to `FromResidual`.
     fn converted(c: anytype, e: E) ?E {
-        const node = c.b.exprs[@backingInt(e)];
+        var node = c.b.exprs[@backingInt(e)];
+        // The optional trace hook wraps the conversion at the same syntax
+        // node. A written call around a question mark has its own origin.
+        if (node == .call and node.call.args.len == 2) {
+            const first = c.b.list(node.call.args)[0];
+            const outer = c.b.expr_origins[@backingInt(e)].place;
+            const inner = c.b.expr_origins[@backingInt(first)].place;
+            if (outer.buffer != inner.buffer or outer.node != inner.node) return null;
+            node = c.b.exprs[@backingInt(first)];
+        }
         if (node != .call or node.call.args.len != 1) return null;
         const callee = c.b.exprs[@backingInt(node.call.callee)];
         if (callee != .path or callee.path.base != .lang or callee.path.base.lang != .from_residual) return null;

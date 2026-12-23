@@ -1,0 +1,124 @@
+//! Each test draws a plan from a `blaze_sim` tape, runs runtime's real capabilities on
+//! [`blaze_runtime::Io`]'s simulation, and checks one invariant
+//! after every step. Each has a planted bug ([`Plant`]) its oracle must catch in one of
+//! [`CONTROL_SEEDS`] seeded plans, so a green run is not a blind oracle's.
+//! Use small capacities to force rollover. Replay failures with `BLAZE_SIM_TAPE` and keep
+//! the smallest failing case. Check these properties where the operation promises them.
+//!
+//! - Short writes, failed syncs and full disks never expose a partial atomic batch.
+//! - After a crash around rename or directory sync, every file in the recovered manifest is intact.
+//! - A crash between commit and cursor advance counts each input once.
+//! - Deletion preserves files that readers still pin.
+//! - Switching at each atomic operation loses no updates. Check persistence separately.
+//!
+//! Test modules
+//!
+//! - [`narrowing`](/packages/file-system/src/tests/narrowing.bl): what a narrowed directory reaches is beneath it, and a read-only one
+//!   changes nothing.
+//! - [`paths`](/packages/file-system/src/tests/paths.bl): a `Path` never names anything outside its `Dir`.
+//! - [`deadlines`]: a wait never runs past its deadline and one that cannot finish ends in
+//!   `Stopped::Deadline`.
+//! - [`contexts`]: a child `Cx` never has a later deadline than its parent.
+//! - [`cancel`]: cancelling a scope ends its tasks' waits with `Stopped::Cancelled`.
+//! - [`arena`]: an arena never hands out more than its limit.
+//! - [`crash`](/packages/file-system/src/tests/crash.bl): write then read round-trips through crashes: what a read gives after one is
+//!   what was durable plus a prefix of what was not.
+//! - [`durable`](/packages/file-system/src/tests/durable.bl): the file-durability invariant: a synced publish or remove survives a
+//!   crash exactly, an unsynced one is lost or torn and never anything else, a clone of a
+//!   flushed file forces no writeback, and no `_unsynced` call waits for the device.
+//! - [`explicit`]: each cost or guarantee an API used to pick is now its caller's: one
+//!   example test a change.
+//! - [`entry`]: a program's `main` run on the simulation: its line on standard output, its
+//!   status, its error said, a withheld `Out` absent.
+//! - [`world`]: `Args`, `Host` and the trace, each once.
+//! - [`overlap`]: under one worker, `must_overlap` refuses a producer and consumer pair with a
+//!   typed `NoParallelism` before anything waits, where `may_overlap` runs it inline into its
+//!   deadline; and `may_overlap` gives one result under one worker and many.
+//! - [`flat`]: what the `AnyAddress` walk clears and refuses, decided as the crate compiles.
+//! - [`scopes`]: when a scope joins, its tasks have all ended, and each join gives its own
+//!   outcome.
+//! - [`inflight`](/packages/file-system/src/tests/inflight.bl): a `Pending` op waited for or cancelled never lands after it returned.
+//! - [`missing`]: a withheld capability is `None` at the root and its `need` names it.
+//! - [`close`](/packages/file-system/src/tests/close.bl): `close_synced` flushes a writable file and syncs its name, or returns the
+//!   sync's failure.
+//! - [`narrows`]: narrowing never widens, for every capability of "The rest of the set" that
+//!   has a narrowing: one harness over a trait of cases, one control a case.
+//! - [`own`]: the derived ownership properties hold of plain types, the last release of a
+//!   handle gives its value back, and shares split and join to the whole.
+//! - [`budget`]: a `Net`'s byte limit is never exceeded, and spent
+//!   exactly.
+//! - [`requests`]: `Http::handler` and `Http::over` give the same answer to the same request,
+//!   and refuse the same ones once narrowed.
+//! - [`hosted`]: each simulated provider once, a scripted value in and a recorded one out.
+//! - [`placement`]: a started task resumes from every wait on the worker it started on.
+//! - [`swap`]: a `Swap`'s reader sees the last publish, and a replaced value outlives every task
+//!   that was in when it was replaced.
+//! - [`flight`]: a key is computed at most once at a time, failures are retried, the table
+//!   stays in its bound; and the driver once.
+//! - [`chan`]: a channel is bounded, in order, each value once, drained before closed; its
+//!   waits end at their deadline; flat messages from many producers come out once each, in
+//!   order, through the ring (plant: the ring's back index forgets its front).
+//! - [`ranks`]: one lock-order token a task, back when dropped.
+//! - [`writers`](/packages/file-system/src/tests/writers.bl): processes publishing into one folder at once never fail one another, and a
+//!   reader sees each file absent or whole (plants: a temporary shared across processes, a
+//!   publish that replaces).
+//! - [`ancestors`](/packages/file-system/src/tests/ancestors.bl): the folders above the start are exactly the granted ones and only read;
+//!   a step past the top and a name back into the start are typed refusals.
+//!
+//! The compile-time half, that dropping a `Scope`, `Task`, `Pending` or `File<ReadWrite>`
+//! unfinished is an error, is in crates/hir-ty-linear's fixtures (`runtime_*`): that harness
+//! builds small crates over minicore and cannot reach this one, so they mirror its types.
+//! - [`simtest`]: `#[blaze_entry::test]` itself, on a counter kept in two files: its planted bugs
+//!   are caught within the default seeds, the printed seed replays to the same trace, and the
+//!   correct counter passes them all.
+//!
+//! Replay: a failure prints its plan, the simulation's seed in it; a control prints the seed of
+//! the plan that caught its plant.
+
+mod budget;
+mod cancel;
+mod contexts;
+mod cx_bound_dst;
+mod datagrams;
+mod deadlines;
+mod entry;
+mod grants;
+mod guest;
+mod hold;
+mod layers;
+mod explicit;
+mod flat;
+mod fast_tests;
+mod hosted;
+mod inline_files;
+mod input;
+mod local;
+mod missing;
+mod narrows;
+mod overlap;
+mod own;
+mod placement;
+mod reach;
+mod requests;
+mod requests_servers;
+mod scopes;
+mod simtest;
+mod test_grants;
+mod socket_cleanup;
+mod time_req;
+mod timeout;
+mod unfinished;
+mod upgrades;
+mod watch_req;
+mod world;
+
+use blaze_path::Path;
+use blaze_runtime::{Plant, test::{CONTROL_SEEDS, control_case, root, world}};
+use blaze_file_system::test::write_synced;
+
+blaze_sim::trace_failures!();
+
+/// `raw`, which a test knows is a path.
+fn path(raw: &str) -> Path {
+    Path::new(raw).expect("a test's path is relative and plain")
+}

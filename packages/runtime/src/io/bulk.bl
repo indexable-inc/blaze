@@ -10,7 +10,7 @@ use blaze_sys::bulk_io::NativeBulkReader;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 use blaze_own::Share as _;
 
-/// Platform-native [`BulkReader`] pinned to a live [`crate::fs::Dir`] root descriptor so the
+/// Platform-native [`BulkReader`] pinned to a live [`blaze_file_system::Dir`] root descriptor so the
 /// underlying directory fd can never close while this reader exists.
 #[cfg(any(
     target_os = "macos",
@@ -51,7 +51,7 @@ impl BulkReader for AnchoredBulkReader {
     }
 }
 
-/// Pinned native OS directory anchor derived from a live [`crate::fs::Dir`], keeping the
+/// Pinned native OS directory anchor derived from a live [`blaze_file_system::Dir`], keeping the
 /// underlying root directory descriptor alive while bulk operations execute against it.
 pub struct NativeDirAnchor<'a> {
     #[cfg(any(target_os = "linux", target_os = "macos"))]
@@ -62,13 +62,14 @@ pub struct NativeDirAnchor<'a> {
 }
 
 impl<'a> NativeDirAnchor<'a> {
+    /// Borrow a prefix under this pinned root, if its directory is open.
     #[cfg(any(target_os = "linux", target_os = "macos"))]
-    pub(crate) fn new(
+    pub fn new(
         pin: blaze_own::Arc<crate::rt::NativeRootDir, blaze_own::SharedAlloc<'static>>,
-        fd: blaze_sys::Fd,
         prefix: Option<&'a str>,
-    ) -> Self {
-        Self { pin, fd, prefix }
+    ) -> Option<Self> {
+        let fd = pin.opened_fd()?;
+        Some(Self { pin, fd, prefix })
     }
 
     /// Relative subdirectory prefix beneath the pinned root directory, if any.
