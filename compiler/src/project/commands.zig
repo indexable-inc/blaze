@@ -3260,3 +3260,53 @@ test "pkgs: a renamed Rust 2015 library is limited after a warm unguarded build"
     const allowed = (try RunOptions.parse(a, &.{ dir, "--caps-default", "none", "--caps", "old-dep=process" })).?;
     try t.expectEqual(0, try run(t.io, allowed, &.{}, &out.writer));
 }
+
+test "rust.world typed facts one forty-line function and a package cold and warm" {
+    const t = std.testing;
+    const Fixture = struct {
+        const line = "    let x = step(x);\n";
+        const steps: [37 * line.len]u8 = @bitCast(@as([37][line.len]u8, @splat(line.*)));
+        const body = "pub fn mix(x: u32) -> u32 {\n" ++ steps ++ "    x\n}\n";
+        const source = mono.fixture[0..std.mem.indexOf(u8, mono.fixture, "fn leaf").?] ++
+            "fn step(x: u32) -> u32 { x % 8 + 1 }\n" ++ body ++
+            "pub fn first() -> u32 { mix(11) }\npub fn second() -> u32 { mix(17) }\n";
+        fn read(_: A, _: S) !S {
+            return source;
+        }
+    };
+    try t.expectEqual(40, std.mem.count(u8, Fixture.body, "\n"));
+    for ([_]?S{ "crate::mix", null }) |wanted| {
+        var arena: std.heap.ArenaAllocator = .init(t.allocator);
+        defer arena.deinit();
+        const a = arena.allocator();
+        var previous: S = "";
+        var past: reuse.Past = .{ .key = @splat(1) };
+        for (0..2) |turn| {
+            var s = try session.Session.init(a, &.{});
+            const c = try s.add(.{ .symbols = s.symbols, .id = @fromBackingInt(0), .name = "mix", .file = "lib.bl", .read = Fixture.read, .edition = .blaze2027 });
+            var db = try s.queries(1);
+            const opts: WorldOptions = .{ .dir = "", .facts = .{ .definition = wanted } };
+            var asked = [_]rust_world.Asked{.{ .a = a, .backing = t.allocator, .c = c, .dir = "", .read = Fixture.read, .request = opts.facts }};
+            var records: Records = .{ .o = &opts, .asked = &asked, .units = &.{0}, .exact = &.{@splat(2)} };
+            past.also = .{ .of = &records, .run = Records.each };
+            const start = now();
+            _ = try checker.program(a, t.allocator, &db, &.{.{ .crate = c }}, .{}, &past, .flow, null);
+            const result = try asked[0].made;
+            const elapsed = now() - start;
+            var written: Io.Writer.Allocating = .init(a);
+            try result.writeFacts(&written.writer);
+            const text = written.written();
+            for (result.outline.unread.items) |x| std.debug.print("{s} {s}\n", .{ x.id, x.why });
+            try t.expectEqual(0, result.outline.unread.items.len);
+            try t.expect(std.mem.indexOf(u8, text, "\"target\"") != null);
+            try t.expect(std.mem.indexOf(u8, text, "\"argument\"") != null);
+            if (turn == 1) {
+                try t.expectEqualStrings(previous, text);
+                try t.expectEqual(0, result.made.?[1]);
+            }
+            std.debug.print("facts {s} turn {d} one worker {d} rows {d} us\n", .{ wanted orelse "package", turn, result.table.len, elapsed / 1000 });
+            previous = text;
+            past = .{ .key = past.key, .bytes = past.left orelse past.bytes };
+        }
+    }
+}
