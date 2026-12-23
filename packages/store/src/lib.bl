@@ -230,7 +230,7 @@ impl Store<'_> {
     /// tree. Check the entire closure before making a new root visible.
     pub fn pin(self, name: &str, move id: Digest) -> Result<(), Error> {
         let file = root_path(name)?;
-        self.trace(Some(id))?;
+        self.trace(Some(id), |_, _| Ok(()))?;
         self.dir.subdir(&path("objects")?).sync_names(self.cx).map_err(Error::Fs)?;
         self.dir.sync_names(self.cx).map_err(Error::Fs)?;
         self.dir.publish_synced(self.cx, &file, blaze_entry::fs::Content::bytes(&id)).map_err(Error::Fs)?;
@@ -242,12 +242,12 @@ impl Store<'_> {
     }
 
     pub fn collect(self) -> Result<usize, Error> {
-        self.trace(None)
+        self.trace(None, |_, _| Ok(()))
     }
 
     /// With a candidate, validate only. Otherwise mark all roots before
     /// touching any object. The work list also bounds stack use for deep trees.
-    fn trace(self, move candidate: Option<Digest>) -> Result<usize, Error> {
+    fn trace(self, move candidate: Option<Digest>, move mut visit: impl FnMut(Digest, &[u8]) -> Result<(), Error>) -> Result<usize, Error> {
         let mut work = blaze_own::Vec::new_in(self.cx.frame());
         let mut live = blaze_hash::HashSet::new_in(self.cx.frame());
         if let Some(id) = candidate {
@@ -276,6 +276,7 @@ impl Store<'_> {
                     work.try_push(*child).map_err(|_| Error::Scratch)?;
                 }
             }
+            visit(id, bytes.as_slice())?;
         }
         if candidate.is_some() {
             return Ok(0);
