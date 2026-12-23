@@ -26,7 +26,7 @@
 
 #![cfg_attr(not(test), no_std)]
 #![warn(blaze::default_policy)]
-#![cfg_attr(blaze, feature(blaze_comptime, blaze_const_exprs, blaze_verify, lang_items))]
+#![cfg_attr(blaze, feature(blaze_comptime, blaze_const_exprs, blaze_verify, lang_items, adt_const_params, unsized_const_params))]
 #![feature(allocator_ext, custom_inner_attributes, intrinsics, register_tool, rustc_attrs)]
 #![register_tool(blaze)]
 #![allow(internal_features, reason = "compiler-backed reflection intrinsics")]
@@ -599,6 +599,7 @@ mod tests {
 /// A type description for a constant block in type position.
 #[cfg(blaze)]
 #[lang = "blaze_type_desc"]
+#[derive(PartialEq, Eq, core::marker::ConstParamTy)]
 pub enum TypeDesc {
     Existing(TypeKey),
     Record(&'static [FieldDesc]),
@@ -608,9 +609,11 @@ pub enum TypeDesc {
 /// The private payload prevents constructing an identity from an integer.
 #[cfg(blaze)]
 #[repr(transparent)]
+#[derive(PartialEq, Eq, core::marker::ConstParamTy)]
 pub struct TypeKey(u128);
 
 #[cfg(blaze)]
+#[derive(PartialEq, Eq, core::marker::ConstParamTy)]
 pub struct FieldDesc {
     pub name: &'static str,
     pub ty: TypeDesc,
@@ -626,4 +629,12 @@ impl TypeDesc {
     pub const fn of<T: ?Sized + 'static>() -> Self {
         Self::Existing(type_id::<T>())
     }
+}
+
+/// The compiler leaves this projection open while a description needs arguments.
+#[cfg(blaze)]
+#[doc(hidden)]
+#[lang = "blaze_described"]
+pub trait Described<const VALUE: TypeDesc> {
+    type Output;
 }

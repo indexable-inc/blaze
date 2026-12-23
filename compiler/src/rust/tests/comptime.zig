@@ -546,3 +546,13 @@ test "rust.ext_comptime an existing type keeps its methods through a description
     ;
     try @import("programs.zig").expectProgramIn(.blaze, header ++ descriptions, user, 42);
 }
+
+test "rust.ext_comptime a type description waits for the type argument of the alias" {
+    const user =
+        \\#[lang="blaze_described"] trait Described<const D: TypeDesc> { type Output; }
+        \\type Selected<T> = const { TypeDesc::of::<T>() };
+        \\fn take(x: Selected<i32>, yes: Selected<bool>) -> i32 { if yes { x } else { 0 } }
+        \\fn f() -> i32 { take(37, true) }
+    ;
+    try @import("programs.zig").expectProgramIn(.blaze, "#![feature(adt_const_params,generic_const_exprs)]" ++ header ++ descriptions, user, 37);
+}

@@ -487,6 +487,7 @@ pub const LangItem = enum {
     dyn_metadata,
 
     blaze_type_desc,
+    blaze_described,
     blaze_struct,
     blaze_fields,
     blaze_field,

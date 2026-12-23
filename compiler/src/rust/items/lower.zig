@@ -294,6 +294,14 @@ pub fn lower(q: anytype, d: Def, c: *Context, n: Index) Error!ty.Ty {
             const value = q.types.get(term);
             if (value != .ct_unevaluated) return q.failAt(d, n, "expected a TypeDesc block");
             const call = value.ct_unevaluated;
+            const flags = q.types.flags(call.args);
+            if (flags.has_param or flags.has_placeholder or flags.has_infer) {
+                const tr = q.lang(.blaze_described) orelse return q.gap(d, "missing description projection");
+                const members = (try q.trait(tr)).items;
+                if (members.len != 1 or q.kind(members[0]) != .assoc_type) return q.failAt(d, n, "expected one associated type for descriptions");
+                const inputs = try q.types.list(&.{ .of(.ty, try q.typeOf(desc)), .of(.const_, term) });
+                return q.types.make(.{ .alias = .{ .kind = .projection, .def = members[0], .args = inputs } });
+            }
             const args = fold.erase(q.types, call.args) catch |err| return q.failed(d, err);
             return above.described(q, call.def, args);
         },
