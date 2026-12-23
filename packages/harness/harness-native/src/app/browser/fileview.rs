@@ -8,7 +8,7 @@
 //!
 //! A folder, a binary file, a web page's own formats (html, svg, pdf, a picture) or a file too large to read whole stay
 //! what the pane showed before: the file itself.
-use pulldown_cmark::{Event, Options, Parser, Tag, TagEnd, html};
+use blaze_commonmark::{Event, Extension, Parser, Tag, TagEnd, html};
 use core::fmt::Write as _;
 use std::path::{Path, PathBuf};
 
@@ -68,7 +68,7 @@ fn markdown(text: &str, line: Option<u32>) -> String {
         let before = usize::try_from(n.saturating_sub(1)).unwrap_or(usize::MAX);
         text.split_inclusive('\n').take(before).map(str::len).sum::<usize>()
     });
-    let opts = Options::ENABLE_TABLES | Options::ENABLE_STRIKETHROUGH | Options::ENABLE_TASKLISTS | Options::ENABLE_YAML_STYLE_METADATA_BLOCKS;
+    let opts = Extension::ENABLE_TABLES | Extension::ENABLE_STRIKETHROUGH | Extension::ENABLE_TASKLISTS | Extension::ENABLE_YAML_STYLE_METADATA_BLOCKS;
     let mut out = String::from("<article>"); // alloc: the page, built once an open
     let (mut depth, mut block, mut from) = (0usize, Vec::new(), 0usize);
     for (ev, range) in Parser::new_ext(text, opts).into_offset_iter() {

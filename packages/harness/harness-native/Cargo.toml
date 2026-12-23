@@ -28,7 +28,7 @@ blaze-own.workspace = true
 blaze-std.workspace = true
 blaze-text.workspace = true
 harness-native-blaze.workspace = true
-pulldown-cmark = { workspace = true, features = ["html"] }
+blaze-commonmark = { path = "../../commonmark" }
 harness-native-model.workspace = true
 harness-chat-library.workspace = true
 harness-native-ui-inline.workspace = true
