@@ -7,7 +7,8 @@ pub struct Key {
 }
 
 pub struct Report {
-    pub keys: Vec<Key>,
+    pub retained: Vec<Key>,
+    pub added: Vec<Key>,
     pub lines: Vec<String>,
 }
 
@@ -65,7 +66,8 @@ pub fn compare(
     }
 
     let mut remaining = old.to_vec();
-    let mut keys = Vec::new();
+    let mut retained = Vec::new();
+    let mut added = Vec::new();
     let mut lines = Vec::new();
     let mut stay = 0usize;
     for (p, children) in roots.into_iter().zip(move counts) {
@@ -89,13 +91,14 @@ pub fn compare(
         if let Some(index) = remaining.iter().position(|k| k == &key) {
             remaining.swap_remove(index);
             stay = stay.saturating_add(1);
+            retained.push(move key);
         } else {
             lines.push(diagnostic(p, children));
+            added.push(move key);
         }
-        keys.push(move key);
     }
     if !old.is_empty() {
         lines.insert(0, format!("{} new, {} gone, {} stay", lines.len(), remaining.len(), stay));
     }
-    Report { keys, lines }
+    Report { retained, added, lines }
 }

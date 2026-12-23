@@ -206,3 +206,22 @@ fn sample_and_align_only_when_free() {
     let mut paid = crate::View::new(512, str::len);
     assert!(paid.show(&events, &|_, _| rows(11), &|_| None).text.contains("id\n0\n1"));
 }
+
+#[test]
+fn only_visible_errors_stay_across_a_stopped_check() {
+    let events = vec![
+        event(1, problem("a", 1, None)), event(2, problem("b", 2, None)),
+        event(3, problem("c", 3, None)), event(4, end(Ending::Refused)),
+    ];
+    let mut view = crate::View::new(64, str::len);
+    let first = show(mut view, &events);
+    assert!(first.text.contains("2 more"));
+    assert!(first.text.contains("cell 7:1 a"));
+    view.budget = 512;
+    let stopped = show(mut view, &[event(5, end(Ending::Stopped { limit: blaze_session::Limit::Asked }))]);
+    assert_eq!(stopped.text, "stopped Asked");
+    let second = show(mut view, &events);
+    assert!(second.text.contains("2 new, 0 gone, 1 stay"));
+    assert!(!second.text.contains("cell 7:1 a"));
+    assert!(second.text.contains("cell 7:2 b"));
+}

@@ -196,16 +196,26 @@ impl View {
         Self { budget, count, told: Vec::new() }
     }
 
-    /// Use for a completed check, including a clean check.
+    /// A complete cell reports a fresh set of diagnostics, possibly empty.
+    /// A stopped or crashed cell can't establish that a problem is gone.
     pub fn show(mut self, events: &[blaze_session::Event],
         sample: &dyn Fn(&str, &blaze_session::Ask) -> blaze_session::Sample,
         files: &dyn Fn(&str) -> Option<String>) -> Reply {
         let mut parts = Parts::collect(events, self.budget, sample);
-        let report = problems::compare(events, &self.told, files);
+        let complete = events.iter().any(|e| matches!(&e.what,
+            blaze_session::What::Ended { how: blaze_session::Ending::Done |
+                blaze_session::Ending::Refused | blaze_session::Ending::Panicked { .. } |
+                blaze_session::Ending::Failed { .. }, .. }));
+        let previous = if complete { self.told.as_slice() } else { &[] };
+        let report = problems::compare(events, previous, files);
+        let first = parts.actions.len();
         parts.actions.extend(move report.lines);
         let (reply, shown) = self.fit(&parts);
-        if shown >= parts.actions.len() {
-            self.told = report.keys;
+        if complete && shown > first {
+            let summary = usize::from(!self.told.is_empty());
+            let visible = shown.saturating_sub(first).saturating_sub(summary);
+            self.told = report.retained;
+            self.told.extend(report.added.into_iter().take(visible));
         }
         reply
     }
