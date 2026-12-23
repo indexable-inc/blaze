@@ -188,3 +188,40 @@ pub const Pipe = struct {
         }
     }
 };
+
+test "session compiles one entry twice and exports the first image after the second" {
+    const t = std.testing;
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    try tmp.dir.createDirPath(t.io, "src");
+    try tmp.dir.writeFile(t.io, .{ .sub_path = "Cargo.toml", .data = comptime @import("../rust/live_source.zig").manifest("example") });
+    try tmp.dir.writeFile(t.io, .{ .sub_path = "src/lib.bl", .data = "pub fn start() {}" });
+    const function = try std.mem.concat(a, u8, &.{ try tmp.dir.realPathFileAlloc(t.io, ".", a), ".start" });
+    const base: engine.Cell = .{ .text = "", .options = .{ .build = .{} } };
+    var p: Pipe = .{};
+    defer p.deinit();
+    var first: S = "";
+    for ([_]executable.Target{ .aarch64_linux, .x86_64_linux }) |target| {
+        const answer = try p.submit(a, t.io, base, .{ .Compile = .{ .function = function, .target = target.triple() } });
+        try t.expect(answer[0].what == .Compiled);
+        const info = answer[0].what.Compiled;
+        try t.expectEqualStrings(target.triple(), info.target);
+        try t.expect(info.functions.len > 0);
+        try t.expect(!std.mem.eql(u8, first, info.digest));
+        if (first.len == 0) first = info.digest;
+    }
+    const exported = try p.submit(a, t.io, base, .{ .Export = .{ .digest = first } });
+    try t.expectEqualStrings("\x7fELF", exported[0].what.Output.bytes[0..4]);
+    try tmp.dir.writeFile(t.io, .{ .sub_path = "src/lib.bl", .data = "pub fn start() { let n: Option<u32> = 1u32; }" });
+    const failed = try p.submit(a, t.io, base, .{ .Compile = .{ .function = function, .target = executable.Target.aarch64_linux.triple() } });
+    try t.expect(failed[0].what == .Problem);
+    const problem = failed[0].what.Problem;
+    try t.expect(problem.fixes.len > 0);
+    const edit = problem.fixes[0].edits[0];
+    try t.expect(edit.at.source == .File);
+    try t.expectEqualStrings("Some(1u32)", edit.new);
+    try t.expect(failed[failed.len - 1].what.Ended.how == .Refused);
+}
