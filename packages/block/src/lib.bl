@@ -579,6 +579,18 @@ pub enum BlockKind {
     Errno { call: &'static str, code: u16 },
 }
 
+impl From<FactsError> for BlockKind {
+    fn from(error: FactsError) -> Self {
+        Self::Facts(error)
+    }
+}
+
+impl From<FsError> for BlockKind {
+    fn from(error: FsError) -> Self {
+        Self::Fs(error)
+    }
+}
+
 /// A block operation that failed: the device, the range, the operation and why.
 #[derive(Clone, Debug)]
 pub struct BlockError {

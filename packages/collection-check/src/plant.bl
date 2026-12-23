@@ -26,8 +26,6 @@ pub enum Plant {
     /// `TimerWheel` moves its time to the poll's `now` instead of the slot's start when it
     /// cascades, so a slot between the two is skipped.
     WheelCascadesLate,
-    /// The LEB128 writer drops the last byte of a value of ten.
-    LebDropsLastByte,
     /// `Dict` gives a new value the code of the one before it.
     DictReusesCode,
     /// `StaticSearch`'s descent takes the child one to the left.

@@ -320,7 +320,9 @@ fn remedies(w: *Io.Writer, file: S, number: usize, fixes: []const check.Fix) !vo
             try w.writeAll("  sure  ");
         } else {
             try w.print("  {s}  ", .{fix.label});
-            if (accept == null and (fix.outcome == .checks or fix.outcome == .then)) accept = fix.label;
+            // Saving a regression intentionally leaves the failed clause in place.
+            if (accept == null and (fix.outcome == .checks or fix.outcome == .then or
+                (fix.regression and fix.outcome == .unchanged and fix.adds == 0))) accept = fix.label;
         }
         try w.print("{s}  ", .{fix.name});
         switch (fix.outcome) {
@@ -471,7 +473,7 @@ fn show(a: A, w: *Io.Writer, line: Line, label: ?check.Fault, replay: ?Rows.Repl
     const end = @min(text.len, at + spot.len);
     try w.splatByteAll('^', @max(1, if (end > at) width(text[at..end]) else 0));
     if (label) |f| if (f.cause == .typed and f.left.len != 0 and f.right.len != 0) switch (f.cause.typed) {
-        .mismatched_types => try w.print(" expected `{s}`, found `{s}`", .{ f.right, f.left }),
+        .mismatched_types => if (f.record_hint.len != 0) try w.print(" {s}", .{f.record_hint}) else try w.print(" expected `{s}`, found `{s}`", .{ f.right, f.left }),
         else => {},
     };
     if (spot.expanded) try w.writeAll(" in the code that this macro makes");
@@ -494,7 +496,7 @@ fn skip(w: *Io.Writer, f: check.Fault) Io.Writer.Error!void {
             try sentence(w, f);
             try w.writeAll(", unless something that is not supported yet defines it");
         },
-        .typed => |code| if (code == .gap) try w.writeAll("blaze does not check this expression yet") else {
+        .typed => |code| if (code == .unproved) try w.writeAll(f.reason) else if (code == .gap) try w.writeAll("blaze does not check this expression yet") else {
             try sentence(w, f);
             try w.writeAll(", unless something that is not supported yet changes it");
         },
@@ -509,6 +511,7 @@ fn skip(w: *Io.Writer, f: check.Fault) Io.Writer.Error!void {
 }
 
 fn sentence(w: *Io.Writer, f: check.Fault) Io.Writer.Error!void {
+    if (f.record_hint.len != 0) return w.writeAll(f.record_hint);
     switch (f.cause) {
         .names => |code| switch (code) {
             .compile_error => return w.writeAll(f.reason),
@@ -605,6 +608,7 @@ fn sentence(w: *Io.Writer, f: check.Fault) Io.Writer.Error!void {
                 .expected_sequence => return if (one) w.print("a slice pattern needs an array or a slice, not `{s}`", .{l}) else w.writeAll("a slice pattern needs an array or a slice"),
                 .no_object => return w.print("`{s}` is not dyn compatible", .{l}),
                 .opaque_parameters => return w.writeAll("an item that defines an `impl Trait` alias names it with its own parameters, and its type can have no others"),
+                .unproved, .counterexample => return w.writeAll(f.reason),
                 .literal_panic => return w.print("the literal constructor panicked with {s}", .{f.reason}),
                 .bad_code => return w.print("cannot run this quoted code ({s})", .{f.reason}),
                 .open_constant => return w.writeAll("a pattern cannot depend on a generic parameter"),
