@@ -59,8 +59,12 @@ pub fn each(c: *Crate, walk: anytype, d: Def, places: []const Place) !void {
                     try c.fault(at, .invalid_attribute, "expected #[blaze::intercept(Wrapper)] on a trait");
                     continue;
                 }
-                if (try generics.intercept(c, c.column(d, .place), v.word(start + 1))) |source| {
-                    try walk.derived(c.scope(d), at, try @import("../builtin.zig").generated(c.work, v, start, source));
+                const builtin = @import("../builtin.zig");
+                const scope = c.scope(d);
+                if (try generics.intercept(c, c.column(d, .place), v.word(start + 1), try builtin.moduleName(c, scope))) |source| {
+                    // The signatures are copied from the trait. Reparse them
+                    // with their own receiver and parameter modes.
+                    try walk.derived(scope, at, try builtin.generatedAt(c.work, v, v.origin(start), source));
                 }
                 continue;
             }

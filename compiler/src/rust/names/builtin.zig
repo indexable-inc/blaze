@@ -101,7 +101,10 @@ pub fn generatedOrigin(v: tt.View, at: u32) Tokens.Origin {
 }
 
 pub fn generated(a: A, v: tt.View, at: u32, source: []const u8) !Tokens {
-    const origin = generatedOrigin(v, at);
+    return generatedAt(a, v, generatedOrigin(v, at), source);
+}
+
+pub fn generatedAt(a: A, v: tt.View, origin: Tokens.Origin, source: []const u8) !Tokens {
     const out = try tt.lex(a, v.symbols, source, origin.edition);
     const origins = try a.alloc(Tokens.Origin, out.tokens.tags.len);
     for (origins, 0..) |*o, i| {

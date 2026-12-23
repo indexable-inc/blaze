@@ -60,7 +60,8 @@ trait Gauge { fn sample(&mut self, offset: i32) -> i32; }
 ```
 
 the implementation for `Meter<T>` where `T: Gauge` calls
-`Meter::intercept(self, "Gauge::sample", (offset,), |t, args| T::sample(t, args.0))`.
+`Meter::intercept(self, "app::Gauge::sample", (offset,), |t, args| T::sample(t, args.0))`
+in the root of crate `app`.
 For a mutable receiver the last argument can have the bound
 `F: FnOnce(&mut T, Q) -> R`. A shared receiver can use `&T`.
 The provider runs only if the wrapper invokes that argument. Default
@@ -69,5 +70,4 @@ methods cross this boundary once. Calls inside the provider stay inside.
 Use a trait with no supertraits or trait parameters, borrowed receivers
 and named arguments. The wrapper must support every argument tuple and
 result. Calls outside this trait, including direct foreign calls, remain
-outside the recording. The method label is relative to the trait. Keep
-different interfaces with the same name on separate streams.
+outside the recording. The method label includes the enclosing module path.

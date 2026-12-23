@@ -410,7 +410,7 @@ test "rust.builtin coercion and const derive emit the oracle impl sets" {
 
 /// A method becomes an ordinary generic call. The interceptor owns the
 /// arguments and decides whether to call the provider, even for defaults.
-pub fn intercept(c: *Crate, p: Place, wrapper: Str) !?Str {
+pub fn intercept(c: *Crate, p: Place, wrapper: Str, module: Str) !?Str {
     const t = c.ast(p.buffer);
     if (t.tag(p.node) != .item_trait) {
         try c.fault(p, .invalid_attribute, "intercept needs a trait definition");
@@ -453,7 +453,8 @@ pub fn intercept(c: *Crate, p: Place, wrapper: Str) !?Str {
         }
         try e.range(first, end);
         const fun = v.word(@backingInt(f.name));
-        try out.print(c.work, "{{{s}::intercept(self,\"{s}::{s}\",(", .{ wrapper, name, fun });
+        const label = try std.mem.join(c.work, "::", &.{ module, name, fun });
+        try out.print(c.work, "{{{s}::intercept(self,{s},(", .{ wrapper, try @import("../builtin.zig").quote(c.work, label, false) });
         for (params[1..]) |arg| {
             const pat = if (t.tag(arg) == .param) t.as(.param, arg).pat else .none;
             if (pat == .none or t.tag(pat) != .pat_bind or t.as(.pat_bind, pat).sub != .none) {
