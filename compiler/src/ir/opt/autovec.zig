@@ -1751,10 +1751,9 @@ test "autovec defers embedded NEON reductions and unrolls multiple sequential em
         var f = try b.finish();
         defer f.deinit(a);
         try std.testing.expect(!try unroll(a, &f, a));
-        var mode: @import("reductions.zig").Sum = .wrapping;
-        var lowered = (try @import("reductions.zig").lower(a, &f, &mode)) orelse return error.ExpectedReduction;
+        var lowered = (try @import("reductions.zig").lower(a, &f)) orelse return error.ExpectedReduction;
         defer lowered.deinit(a);
-        try std.testing.expectEqual(@import("reductions.zig").Sum.bytes, mode);
+        try std.testing.expect(std.mem.findScalar(u32, lowered.insts.items(.aux), ssa.VectorOp.vsum_u8x16.encode()) != null);
     }
 
     // Part 2: two sequential embedded non-NEON loops in one function both get 4-way unrolled.

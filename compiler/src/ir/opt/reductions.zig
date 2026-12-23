@@ -111,7 +111,11 @@ fn match(f: *const ssa.Function) ?Kernel {
     return .{ .second = second, .base = base, .len = cond.rhs, .needle = needle, .scale = scale, .population = population };
 }
 
-pub const Sum = enum { wrapping, bytes, words, bits };
+fn reduction(population: bool, scale: u32) ssa.VectorOp {
+    if (population) return .vpopcnt128;
+    std.debug.assert(scale == 1 or scale == 4);
+    return if (scale == 1) .vsum_u8x16 else .vsum_u32x4;
+}
 
 const dom = @import("dom.zig");
 const cfg = @import("cfg.zig");
@@ -132,22 +136,7 @@ const EmbeddedKernel = struct {
     second: Id = none,
     scale: u32,
     population: bool = false,
-
-    fn mode(k: EmbeddedKernel) Sum {
-        if (k.population) return .bits;
-        if (k.needle != none or k.second != none) return .wrapping;
-        return if (k.scale == 1) .bytes else .words;
-    }
 };
-
-fn hasNeonSum(f: *const ssa.Function) bool {
-    const ops = f.insts.items(.op);
-    const auxs = f.insts.items(.aux);
-    for (ops, auxs) |op, aux| {
-        if (op == .vector and ssa.VectorOp.decode(aux) == .sum) return true;
-    }
-    return false;
-}
 
 fn isInvariant(f: *const ssa.Function, id: Id, header: u32, body: u32, pre: u32, d: *const dom.DomInfo, def_block: []const u32) bool {
     if (id >= f.insts.len) return false;
@@ -401,7 +390,6 @@ fn fillDefBlock(f: *const ssa.Function, def_block: []u32) void {
 
 fn hasCandidateLoop(f: *const ssa.Function) bool {
     if (f.blocks.items.len < 4 or f.phi_incomings.items.len < 4) return false;
-    if (hasNeonSum(f)) return false;
     for (1..f.blocks.items.len) |h| {
         if (f.blocks.items[h].preds_len != 2) continue;
         const br = term(f, @intCast(h));
@@ -418,14 +406,13 @@ fn hasCandidateLoop(f: *const ssa.Function) bool {
 
 /// Read-only predicate for `autovec.zig` to defer loops that native AArch64 lowers to NEON.
 pub fn matchesEmbeddedLoop(f: *const ssa.Function, header: u32, d: *const dom.DomInfo, def_block: []const u32) bool {
-    if (hasNeonSum(f)) return false;
     return matchEmbeddedAt(f, header, d, def_block) != null;
 }
 
 pub fn matches(scratch: Allocator, f: *const ssa.Function) Allocator.Error!bool {
     if (match(f) != null) return true;
     if (!hasCandidateLoop(f)) return false;
-    return try findEmbedded(scratch, f, null) != null;
+    return try findEmbedded(scratch, f) != null;
 }
 
 const Emitter = struct {
@@ -565,7 +552,7 @@ fn spliceEmbedded(a: Allocator, out: *ssa.Function, k: EmbeddedKernel) Allocator
             var item: Id = undefined;
             if (!wide and k.population) {
                 const both = try e.vector(.vsplat64, try e.load(.load64, ptr), none, tail);
-                item = try e.binop(.lsr, .u64, try e.neon(.sum, both, none, none), one);
+                item = try e.binop(.lsr, .u64, try e.vector(.vpopcnt128, both, none, none), one);
             } else if (!wide) {
                 item = try e.load(if (k.scale == 1) .load8 else .load32, ptr);
                 if (count) item = try e.binop(.cmp_eq, .i1, item, if (pair) try e.load(.load8, peer) else needle_val);
@@ -585,7 +572,7 @@ fn spliceEmbedded(a: Allocator, out: *ssa.Function, k: EmbeddedKernel) Allocator
                 item = try e.binop(.bit_and, .u64, try e.binop(.sub, .u64, zero, neg), mask);
             } else {
                 const src = if (j == 0) ptr else try e.gep(ptr, try e.constU64(16 * j), 1);
-                item = try e.neon(.sum, src, none, none);
+                item = try e.vector(reduction(k.population, k.scale), src, none, none);
             }
             const next_sum = try e.binop(.add, .u64, sums[j], item);
             out.phi_incomings.items[sum_slots[j]] = .{ .block = body_blk, .value = next_sum };
@@ -660,7 +647,7 @@ fn spliceEmbedded(a: Allocator, out: *ssa.Function, k: EmbeddedKernel) Allocator
     std.debug.assert(removed);
 }
 
-fn findEmbedded(a: Allocator, f: *const ssa.Function, required_mode: ?Sum) Allocator.Error!?EmbeddedKernel {
+fn findEmbedded(a: Allocator, f: *const ssa.Function) Allocator.Error!?EmbeddedKernel {
     const def_block = try a.alloc(u32, f.insts.len);
     defer a.free(def_block);
     fillDefBlock(f, def_block);
@@ -668,37 +655,32 @@ fn findEmbedded(a: Allocator, f: *const ssa.Function, required_mode: ?Sum) Alloc
     defer d.deinit(a);
     for (d.rpo_order) |h| {
         const k = matchEmbeddedAt(f, h, &d, def_block) orelse continue;
-        if (required_mode) |m| if (k.mode() != m) continue;
         return k;
     }
     return null;
 }
 
-fn lowerEmbedded(a: Allocator, f: *const ssa.Function, sum: *Sum) Allocator.Error!?ssa.Function {
+fn lowerEmbedded(a: Allocator, f: *const ssa.Function) Allocator.Error!?ssa.Function {
     if (!hasCandidateLoop(f)) return null;
-    const first = (try findEmbedded(a, f, null)) orelse return null;
-    const chosen = first.mode();
+    const first = (try findEmbedded(a, f)) orelse return null;
     var out = try @import("../verify_packet.zig").cloneFunction(a, f);
     errdefer out.deinit(a);
     try spliceEmbedded(a, &out, first);
-    // Lower additional embedded reductions in the same function only when they share the same Sum mode.
     for (0..3) |_| {
-        const next = (try findEmbedded(a, &out, chosen)) orelse break;
+        const next = (try findEmbedded(a, &out)) orelse break;
         try spliceEmbedded(a, &out, next);
     }
-    sum.* = chosen;
     return out;
 }
 
-pub fn lower(a: Allocator, f: *const ssa.Function, sum: *Sum) Allocator.Error!?ssa.Function {
+pub fn lower(a: Allocator, f: *const ssa.Function) Allocator.Error!?ssa.Function {
     if (match(f)) |k| {
-        sum.* = if (k.population) .bits else if (k.needle != none or k.second != none or k.fill) .wrapping else if (k.scale == 1) .bytes else .words;
         return build(a, f, k) catch |err| switch (err) {
             error.InvalidNeonOperands, error.VariableChangesType => unreachable, // operand counts are fixed below, and variables are words
             error.OutOfMemory => return error.OutOfMemory,
         };
     }
-    return lowerEmbedded(a, f, sum);
+    return lowerEmbedded(a, f);
 }
 
 fn build(a: Allocator, f: *const ssa.Function, k: Kernel) !ssa.Function {
@@ -762,7 +744,7 @@ fn build(a: Allocator, f: *const ssa.Function, k: Kernel) !ssa.Function {
             if (!wide and k.population) {
                 // Duplicate only the last word, never load past the slice.
                 const both = try b.vector(.vsplat64, try b.load64(ptr, 0), none, tail);
-                item = try b.lsr(try b.neon(.sum, both, none, none), one);
+                item = try b.lsr(try b.vector(.vpopcnt128, both, none, none), one);
             } else if (!wide) {
                 item = if (k.scale == 1) try b.load8(ptr, 0) else try b.load32(ptr, 0);
                 if (count) item = try b.cmp(.cmp_eq, item, if (pair) try b.load8(peer, 0) else needle);
@@ -785,7 +767,7 @@ fn build(a: Allocator, f: *const ssa.Function, k: Kernel) !ssa.Function {
             } else {
                 // UADDLV widens exactly. Only wrapping u64 adds change order.
                 const src = if (j == 0) ptr else try b.gep(ptr, try b.constU64(16 * j), 1);
-                item = try b.neon(.sum, src, none, none);
+                item = try b.vector(reduction(k.population, k.scale), src, none, none);
             }
             try b.writeVar(@intCast(j + 1), body, try b.add(v, item));
         }
@@ -818,7 +800,7 @@ fn emitPopcount64(b: *ssa.SsaBuilder, x: Id) !Id {
     return b.bitAnd(v4, try b.constU64(0xffff_ffff));
 }
 
-fn evalReduction(f: *const ssa.Function, sum_mode: Sum, args: [3]u64, mem: []const u8, callee: *const fn (u64) u64) !u64 {
+fn evalReduction(f: *const ssa.Function, args: [3]u64, mem: []const u8, callee: *const fn (u64) u64) !u64 {
     var vals: [512]u64 = @splat(0);
     var slots: [512][16]u8 = @splat(@splat(0));
     const slot_base: u64 = 1 << 60;
@@ -891,26 +873,15 @@ fn evalReduction(f: *const ssa.Function, sum_mode: Sum, args: [3]u64, mem: []con
                             for (0..16) |k| slots[d][k] = a_vec[k] +% b_vec[k];
                             break :blk 0;
                         },
-                        .sum => {
+                        .sum, .vsum_u8x16, .vpopcnt128, .vsum_u32x4 => {
                             const v = read16(vals[vargs[0]], mem, &slots);
                             var total: u64 = 0;
-                            switch (sum_mode) {
-                                .bits => for (v) |byte| {
-                                    total += @popCount(byte);
-                                },
-                                .bytes => for (v) |byte| {
-                                    total += byte;
-                                },
-                                .words => for (0..4) |w| {
-                                    total += std.mem.readInt(u32, v[w * 4 ..][0..4], .little);
-                                },
-                                .wrapping => {
-                                    var bsum: u8 = 0;
-                                    for (v) |byte| bsum +%= byte;
-                                    total = bsum;
-                                },
+                            if (op == .vsum_u32x4) {
+                                for (0..4) |w| total += std.mem.readInt(u32, v[w * 4 ..][0..4], .little);
+                            } else {
+                                for (v) |byte| total += if (op == .vpopcnt128) @popCount(byte) else byte;
                             }
-                            break :blk total;
+                            break :blk if (op == .sum) total & 255 else total;
                         },
                         else => return error.BadVectorOp,
                     }
@@ -991,15 +962,13 @@ test "reductions lowers embedded popcount loop with pre-loop call and post-loop 
     _ = try module.addFunction(a, try @import("../verify_packet.zig").cloneFunction(a, &callee_fn));
     try @import("validate.zig").validateFunc(a, &scalar, &module);
 
-    var sum_mode: Sum = .wrapping;
-    var lowered = (try lower(a, &scalar, &sum_mode)) orelse return error.ExpectedEmbeddedReduction;
+    var lowered = (try lower(a, &scalar)) orelse return error.ExpectedEmbeddedReduction;
     defer lowered.deinit(a);
-    try std.testing.expectEqual(Sum.bits, sum_mode);
     try @import("validate.zig").validateFunc(a, &lowered, &module);
 
     var neon_sums: usize = 0;
     for (lowered.insts.items(.op), lowered.insts.items(.aux)) |op, aux| {
-        if (op == .vector and ssa.VectorOp.decode(aux) == .sum) neon_sums += 1;
+        if (op == .vector and ssa.VectorOp.decode(aux) == .vpopcnt128) neon_sums += 1;
     }
     try std.testing.expectEqual(@as(usize, 6), neon_sums);
 
@@ -1008,9 +977,64 @@ test "reductions lowers embedded popcount loop with pre-loop call and post-loop 
     const bytes = std.mem.asBytes(&words);
     for (0..81) |len| {
         const tail_w: u64 = 0xf0f0_5555_1234_0000 ^ len;
-        const expected = try evalReduction(&scalar, .wrapping, .{ 0, len, tail_w }, bytes, testPreLoopCallee);
-        const actual = try evalReduction(&lowered, sum_mode, .{ 0, len, tail_w }, bytes, testPreLoopCallee);
+        const expected = try evalReduction(&scalar, .{ 0, len, tail_w }, bytes, testPreLoopCallee);
+        const actual = try evalReduction(&lowered, .{ 0, len, tail_w }, bytes, testPreLoopCallee);
         try std.testing.expectEqual(expected, actual);
+    }
+}
+
+test "reductions mix wrapping, widening bytes, widening words and bit counts in one function" {
+    const a = std.testing.allocator;
+    var b = try ssa.SsaBuilder.init(a, "mixed", &.{ .ptr, .u64 }, .u64);
+    defer b.deinit();
+    var pre = try b.createBlock();
+    b.switchToBlock(pre);
+    const base = try b.param(0);
+    const n = try b.param(1);
+    const zero = try b.constU64(0);
+    const one = try b.constU64(1);
+    var total = try b.neon(.sum, base, none, none);
+    inline for (.{ 1, 4, 8 }) |width| {
+        const head = try b.createBlock();
+        const body = try b.createBlock();
+        const exit = try b.createBlock();
+        try b.writeVar(0, pre, zero);
+        try b.writeVar(1, pre, total);
+        try b.jump(head);
+        b.switchToBlock(head);
+        const i = try b.readVar(0, head);
+        const acc = try b.readVar(1, head);
+        try b.branch(try b.cmp(.cmp_ult, i, n), body, exit);
+        b.switchToBlock(body);
+        const ptr = try b.gep(base, i, width);
+        const item = switch (width) {
+            1 => try b.load8(ptr, 0),
+            4 => try b.load32(ptr, 0),
+            8 => try emitPopcount64(&b, try b.load64(ptr, 0)),
+            else => unreachable,
+        };
+        try b.writeVar(0, body, try b.add(i, one));
+        try b.writeVar(1, body, try b.add(acc, item));
+        try b.jump(head);
+        b.switchToBlock(exit);
+        pre = exit;
+        total = acc;
+    }
+    try b.ret(total);
+    var f = try b.finish();
+    defer f.deinit(a);
+    var lowered = (try lower(a, &f)) orelse return error.ExpectedEmbeddedReduction;
+    defer lowered.deinit(a);
+    try @import("validate.zig").validateFunc(a, &lowered, null);
+    for ([_]ssa.VectorOp{ .sum, .vsum_u8x16, .vsum_u32x4, .vpopcnt128 }) |op| {
+        try std.testing.expect(std.mem.findScalar(u32, lowered.insts.items(.aux), op.encode()) != null);
+    }
+    var bytes: [8 * 81]u8 = undefined;
+    for (&bytes, 0..) |*x, i| x.* = @truncate(i * 103 + 205);
+    for ([_]usize{ 0, 1, 4, 15, 16, 63, 64, 81 }) |n_items| {
+        const args = [3]u64{ 0, n_items, 0 };
+        const expected = try evalReduction(&f, args, &bytes, testPreLoopCallee);
+        try std.testing.expectEqual(expected, try evalReduction(&lowered, args, &bytes, testPreLoopCallee));
     }
 }
 
@@ -1063,21 +1087,20 @@ test "reductions lowers embedded byte-sum, u32-sum, and byte-count with branch p
         defer scalar.deinit(a);
         try @import("validate.zig").validateFunc(a, &scalar, null);
 
-        var sum_mode: Sum = .wrapping;
-        var lowered = (try lower(a, &scalar, &sum_mode)) orelse return error.ExpectedEmbeddedReduction;
+        var lowered = (try lower(a, &scalar)) orelse return error.ExpectedEmbeddedReduction;
         defer lowered.deinit(a);
-        const want_mode: Sum = switch (kind) {
-            .bytes => .bytes,
-            .words => .words,
-            .count_hit, .count_high => .wrapping,
+        const want: ssa.VectorOp = switch (kind) {
+            .bytes => .vsum_u8x16,
+            .words => .vsum_u32x4,
+            .count_hit, .count_high => .sum,
         };
-        try std.testing.expectEqual(want_mode, sum_mode);
+        try std.testing.expect(std.mem.findScalar(u32, lowered.insts.items(.aux), want.encode()) != null);
         try @import("validate.zig").validateFunc(a, &lowered, null);
 
         const needle_val: u64 = if (kind == .count_high) @as(u64, 0x100) + raw[3] else raw[3];
         for (0..81) |len| {
-            const expected = try evalReduction(&scalar, .wrapping, .{ 0, len, needle_val }, raw, testPreLoopCallee);
-            const actual = try evalReduction(&lowered, sum_mode, .{ 0, len, needle_val }, raw, testPreLoopCallee);
+            const expected = try evalReduction(&scalar, .{ 0, len, needle_val }, raw, testPreLoopCallee);
+            const actual = try evalReduction(&lowered, .{ 0, len, needle_val }, raw, testPreLoopCallee);
             try std.testing.expectEqual(expected, actual);
         }
     }
