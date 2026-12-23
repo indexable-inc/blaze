@@ -913,6 +913,10 @@ const One = struct {
         pub fn isNonNull(c: Calls, d: Def) bool {
             return c.one.e.q.langOf(d) == .non_null;
         }
+        pub fn isWrapper(c: Calls, d: Def) bool {
+            const lang = c.one.e.q.langOf(d);
+            return lang == .maybe_uninit or lang == .manually_drop;
+        }
         /// A type of the body with what the caller put into it. Null where nobody can say.
         pub fn whole(c: Calls, t: T) error{OutOfMemory}!?T {
             return c.one.instance(t, c.args) catch |err| if (err == error.OutOfMemory) error.OutOfMemory else null;

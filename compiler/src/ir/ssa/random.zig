@@ -192,7 +192,7 @@ const Generator = struct {
     }
 
     fn statement(g: *Generator) !void {
-        switch (g.below(35)) {
+        switch (g.below(37)) {
             0...6 => try g.compute(),
             7, 8 => if (g.depth < g.open.len) try g.branch(),
             9 => if (g.depth < g.open.len and g.loops < 2) try g.loop(),
@@ -215,7 +215,8 @@ const Generator = struct {
             29, 30 => try g.optional(),
             31, 32 => try g.wide(),
             33 => if (g.loops == 0) try g.machine(),
-            34 => try g.choice(),
+            34, 35 => try g.guarded(),
+            36 => try g.choice(),
             else => unreachable,
         }
     }
@@ -421,6 +422,33 @@ const Generator = struct {
         const arms = [_]u64{ g.below(4), g.below(4) };
         const one = try b.select(.u64, c, try b.constU64(arms[0]), try b.constU64(arms[1]));
         try g.write(try b.cmp(compares[g.below(compares.len)], one, try b.constU64(arms[g.below(2)])));
+    }
+
+    /// A word of which something is known only behind its test, as of a reference made from a tested pointer.
+    fn guarded(g: *Generator) !void {
+        const b = g.b;
+        const zero = try b.constU64(0);
+        const word = try g.read(g.operand());
+        const below_: u22 = @intCast(if (g.below(3) == 0) 1 + g.below(9) else 0);
+        const answer: u32 = @intCast(g.below(variables));
+        const some = try b.createBlock();
+        const both = try b.createBlock();
+        const otherwise = if (g.below(2) == 0) both else try b.createBlock();
+        try b.writeVar(answer, g.block, zero);
+        const holds = if (below_ != 0) try b.cmp(.cmp_ult, word, try b.constU64(below_)) else try b.cmp(.cmp_ne, word, zero);
+        try b.branch(holds, some, otherwise);
+        g.enter(some);
+        const known = try b.know(word, if (below_ != 0) .{ .below = below_ } else .{ .nonzero = true });
+        try b.writeVar(answer, g.block, if (g.below(3) == 0) try b.add(known, try b.constU64(1)) else known);
+        try b.jump(both);
+        if (otherwise != both) {
+            g.enter(otherwise);
+            if (g.below(3) == 0) try g.write(try g.read(g.operand()));
+            try b.jump(both);
+        }
+        g.enter(both);
+        const got = try b.readVar(answer, g.block);
+        if (g.below(3) != 0) try g.write(try b.select(.u64, try b.cmp(.cmp_eq, got, zero), try b.constU64(7), got));
     }
 
     /// A loop around a chain of tests of one word. Arms know the next state, or not, and some jump right to it.

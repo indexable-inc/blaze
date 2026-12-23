@@ -5,11 +5,11 @@ use super::{
     publish_under_lock_sync, read_bounded_under_lock_sync, std,
 };
 
-/// Exercise Darwin's flag validation on real descriptors, including the missing-parent retry.
+/// Exercise each system's flag validation on real descriptors, including the missing-parent retry.
 #[test]
-fn darwin_lock_publish_read_rejects_symlinks() {
+fn lock_publish_read_rejects_symlinks() {
     let tid = blaze_sys::posix::thread::thread_id();
-    let dir = std::path::PathBuf::from(std::format!(".runtime-darwin-lock-{tid}"));
+    let dir = std::path::PathBuf::from(std::format!(".runtime-lock-{tid}"));
     std::fs::create_dir(&dir).expect("create fresh root");
     let root = NativeRootDir::open(&dir, blaze_own::testing::heap().shared()).expect("pin root");
     let lock = open_and_try_lock_beneath(&root, "refs/head.lock").expect("open lock").expect("uncontended");
@@ -22,9 +22,12 @@ fn darwin_lock_publish_read_rejects_symlinks() {
     std::os::unix::fs::symlink("refs", dir.join("alias")).expect("directory link");
     std::os::unix::fs::symlink("head", dir.join("refs/link")).expect("file link");
     let refused = |step| LockFault::Os { step, errno: blaze_sys::Errno::Loop };
-    assert_eq!(open_and_try_lock_beneath(&root, "alias/new.lock").err(), Some(refused(LockStep::OpenParent)));
+    // Linux says of a link where a directory was asked for that it is none.
+    let no_directory = if cfg!(target_os = "linux") { blaze_sys::Errno::NotDir } else { blaze_sys::Errno::Loop };
+    let not_through = |step| LockFault::Os { step, errno: no_directory };
+    assert_eq!(open_and_try_lock_beneath(&root, "alias/new.lock").err(), Some(not_through(LockStep::OpenParent)));
     assert_eq!(open_and_try_lock_beneath(&root, "refs/link").err(), Some(refused(LockStep::OpenLockFile)));
-    assert_eq!(read("alias/head").err(), Some(refused(LockStep::OpenReadParent)));
+    assert_eq!(read("alias/head").err(), Some(not_through(LockStep::OpenReadParent)));
     assert_eq!(read("refs/link").err(), Some(refused(LockStep::OpenReadFile)));
     drop((lock, root));
     std::fs::remove_dir_all(dir).expect("remove test root");
