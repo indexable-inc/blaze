@@ -52,7 +52,7 @@ jobs:
           {
             echo "### $SYSTEM"
             echo '```'
-            sed -nE '/^(works|FAILS|[0-9]+ of) /p' "$RUNNER_TEMP/works.txt"
+            sed -nE '/^(works|FAILS|SKIPPED|[0-9]+ of) /p' "$RUNNER_TEMP/works.txt"
             echo '```'
           } >> "$GITHUB_STEP_SUMMARY"
 
