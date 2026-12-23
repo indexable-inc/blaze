@@ -64,7 +64,7 @@ fn branch(b: anytype, i: I, value: E, other: I) Error!h.Node {
         .{ .pat = try b.pushPat(i, .wild), .body = try b.expr(other) }
     else blk: {
         const residual = try temp(b, i, false);
-        const converted = try call(b, i, .from_residual, try traced(b, i, residual.value));
+        const converted = try traced(b, i, try call(b, i, .from_residual, residual.value));
         const ret = try b.push(i, if (b.scope.residual) |target| .{ .break_ = .{ .label = target, .value = .of(converted) } } else .{ .return_ = .of(converted) });
         break :blk .{ .pat = residual.pat_id, .body = ret };
     };
@@ -72,9 +72,9 @@ fn branch(b: anytype, i: I, value: E, other: I) Error!h.Node {
     return .{ .match = .{ .value = input, .arms = arms, .source = .question } };
 }
 
-/// A crate can attach a frame to its residual before conversion. A tracked
+/// A crate can attach a frame to its result after conversion. A tracked
 /// hook receives the question mark's location through the ordinary call ABI.
-/// Keep FromResidual outermost so signature inference sees the same exit.
+/// The destination can carry a trace even when the source cannot.
 fn traced(b: anytype, i: I, value: E) Error!E {
     if (comptime @TypeOf(b.names.*) != @import("../../names/crate.zig").Crate) return value;
     if (b.trace_residual == null) {

@@ -210,6 +210,7 @@ test "rust.ext_types only a returned subset widens in blaze-2027" {
         "fn f()->Result<u8,A|B>{let r=a(); return r}",
         "fn f()->Result<u8,_>{if true{return a()} b()}",
         "fn f()->Result<u8,_>{b()?; a()}",
+        "fn f()->Result<u8,_>{b()?; a()} #[rustc_diagnostic_item=\"blaze_trace_residual\"] fn frame<R>(r:R, _: &'static str)->R{r}",
         "fn f()->Result<u8,_>{loop{if true{break a()} break b()}}",
         "fn f()->Result<u8,A|B>{'outer: loop{loop{break 'outer a()}}}",
         "fn f()->Result<u8,A|B|C>{g()} fn g()->Result<u8,B|A>{loop{}}",
