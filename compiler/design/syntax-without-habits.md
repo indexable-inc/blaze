@@ -32,8 +32,9 @@ These are larger than any mark. Each is a habit of machines or of text files.
 - **Order means something only where effects meet.** Two lines that touch nothing in common have no order, so they can run at once.
 - **A definition is its content, a name is a label.** Renaming and moving changes no program and rebuilds nothing.
 - **A claim stands by the code and has a state**: proven, tested, open or broken, with the input that breaks it.
-- **One instance of a trait for a type is a default, not a law.** Another can be passed by name, like any argument. The rule about
-  whose package may write it is there for strangers, and all packages are in one repository.
+- **One instance of a trait for a type.** Another order is a function that gives the key (`.sort(-.time)`), and another meaning is a
+  type around the value. The rule about whose package may write the instance is there for strangers, and all packages are in one
+  repository.
 
 ## The review
 
@@ -129,7 +130,7 @@ Names grouped by parser responsibility in [syntax](/compiler/src/rust/syntax). C
 
 - Items — functions (90,985 fn words), const (25,140), static (902), type (2,855), structs (11,356 including 918 simple tuple heads), enums (4,663), unions (269 words), variants and discriminants, traits (596), impl (24,184 including opaque types), associated items, foreign blocks and ABI (761 extern), inline modules, use trees, glob, rename, reuse, macro definitions and invocations.
 - Modifiers — sealed, safe, unsafe (7,356 including 350 parenthesized grants), hazard lists, default, auto, negative impl, final, const, pure, extern, variadic, receiver, code parameter (one simple head), capability (3,450 using-name-colon), source paths, effect rows, visibility scopes, inner attributes (2,504), conditional, unsafe and grouped metadata, key/value payloads.
-- Types — named, inferred, never, unit, tuple, group, array (13,735 simple bracket-word-semicolon windows including repeats), slice, reference, raw pointer (2,255 star-mut/const), bare and dyn objects (1,072 dyn), opaque bounds, union, refinement, non-null, via, typeof, const block, macro type, callback, function pointer.
+- Types — named, inferred, never, unit, tuple, group, array (13,735 simple bracket-word-semicolon windows including repeats), slice, reference, raw pointer (2,255 star-mut/const), bare and dyn objects (1,072 dyn), opaque bounds, union, refinement, non-null, typeof, const block, macro type, callback, function pointer.
 - Generics and paths — local, rooted, crate, super, self, Self, missing owner, qualified self, associated segment, callable path, type/lifetime/const parameters and arguments, defaults, equality and bound constraints, optional and const bounds, outlives, captures, higher-ranked binder, where (1,272), where const (11), where each (1). A bare const argument can need resolution without changing its token extent.
 - Patterns — wildcard, identifier or constant, mut, ref (633, including 39 ref mut), reference, box, deref, capture, literal and negative literal, path, constructor, tuple, slice, group, field rename, rest (22,107 before closers including ranges), range endpoints, alternatives, guards, const, macro. A comma distinguishes singleton tuple from grouping.
 - Expressions — path, hole, literal, group, tuple, array, repeat, record update, field, tuple index, index, call, method, closure (37,764 bar-word-bar windows), capture modes, block, with (5,543 simple providers), const, unsafe, async, generator, try, builtin, macro, propagation, fallback (21 adjacent question-token windows before checking spacing).

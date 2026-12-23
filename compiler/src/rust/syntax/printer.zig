@@ -79,10 +79,6 @@ const Printer = struct {
                     if (x.non_null.unwrap()) |tok| self.emit(@backingInt(tok) - 2) else self.emit(@backingInt(self.tree.token(x.pat)) - 1);
                 }
             },
-            .ty_via => {
-                self.emit(first);
-                self.emit(@backingInt(self.tree.token(self.tree.as(.ty_via, n).witness)) - 1);
-            },
             .pat_deref => {
                 self.emit(first);
                 self.emit(first + 2);

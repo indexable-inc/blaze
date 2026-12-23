@@ -169,6 +169,12 @@ pub const Attrs = struct {
 };
 
 const known = @import("../symbols.zig").known;
+/// Attributes that are gone, each with what is written now.
+const removed: std.StaticStringMap(Str) = .initComptime(.{
+    .{ "specialization", "use Rust’s `#![feature(min_specialization)]`" },
+    .{ "handles", "write `.clone()` to copy a counted handle" },
+    .{ "converts", "use a wrapper type and convert explicitly" },
+});
 
 fn eq(a: Str, b: Str) bool {
     return std.mem.eql(u8, a, b);
@@ -372,6 +378,7 @@ fn inspect(c: *Crate, t: *tree.Tree, v: tt.View, place: Place, at: Place, out: *
                 return c.builtins.attributes.contracts.put(c.a, at, .{ .ensures = ensures, .native = true });
             }
         }
+        if (word == known("blaze") and segments.len == 2) if (removed.get(v.word(@backingInt(t.token(segments[1]))))) |instead| return c.fault(at, .invalid_attribute, instead);
         if (word == known("blaze") and segments.len >= 2 and eq(v.word(@backingInt(t.token(segments[1]))), "given")) {
             if (path.global != .no or segments.len != 2 or attr.inner != .outer or attr.is_unsafe != .no or place.node == .none or t.tag(place.node) != .item_trait)
                 return c.fault(at, .invalid_attribute, "#[blaze::given] requires a trait");
@@ -381,6 +388,12 @@ fn inspect(c: *Crate, t: *tree.Tree, v: tt.View, place: Place, at: Place, out: *
                 return c.fault(at, .invalid_attribute, "expected #[blaze::given(recipe)]");
             out.given = std.meta.stringToEnum(Given, v.word(start + 1)) orelse
                 return c.fault(at, .invalid_attribute, "unknown given trait recipe");
+            return c.record(.{ .buffer = at.buffer, .node = attr.path }, .{ .res = .tool });
+        }
+        if (c.options.edition.isBlaze() and path.global == .no and word == known("blaze") and segments.len == 2 and eq(v.word(@backingInt(t.token(segments[1]))), "intercept")) {
+            // `builtin/derive.zig` reads the argument and writes the impl.
+            if (attr.inner != .outer or attr.is_unsafe != .no or place.node == .none or t.tag(place.node) != .item_trait)
+                return c.fault(at, .invalid_attribute, "expected #[blaze::intercept(Wrapper)] on a trait");
             return c.record(.{ .buffer = at.buffer, .node = attr.path }, .{ .res = .tool });
         }
         if (c.options.edition == .blaze2027 and word == known("blaze") and segments.len >= 2 and eq(v.word(@backingInt(t.token(segments[1]))), "no")) {

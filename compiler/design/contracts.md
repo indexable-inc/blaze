@@ -115,10 +115,11 @@ trait Check: Sized {
     #[blaze::law]
     fn accepts(x: Self) -> bool { Self::valid(x) }
 }
-impl Check for u8 { fn valid(x: u8) -> bool { x != 7 } }
+impl Check for u8 { fn valid(x: Self) -> bool { x != 7 } }
 ```
 
-The interpreter can specialize bare Self and direct calls to a concrete
-implementation. It cannot yet follow a generic method, a method on a
-borrowed value, or a derived equality comparison on a record. An unsupported
+The interpreter can specialize Self and direct calls to a concrete
+implementation. A parameter that is lent, such as `x: Self`, stands for the
+value it leads to, and one marked `mut` is left out. It cannot yet follow a
+generic method, a method with a receiver, or a derived equality comparison on a record. An unsupported
 obligation is incomplete. The optimizer does not consume these samples.

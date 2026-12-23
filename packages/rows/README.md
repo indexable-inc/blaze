@@ -25,6 +25,13 @@ reports the path.
 `run()` collects the rows, `count()` counts them and `show()` prints files with
 their sizes. Each consumes the query except `explain()`.
 
+In a live cell, leave the query as the last expression. The session scans it
+once to count matches and keeps a page of row samples. JSON and MCP expose
+the columns in `sample.List.items`. To read the next page of a saved result,
+use `page(&r1, 10)`. A new scan sees changes to the files. For a standalone
+cell, use `blaze eval --skip 10 'ls(".")'`. An edit shows a diff. Only an
+explicit `.write()` applies it.
+
 A name, path or directory check can save a metadata read. In `a && b` or
 `.where(a).where(b)`, b can move ahead when it can only allocate and a can
 only allocate, panic, diverge or run without a bound. This can suppress a panic
@@ -94,6 +101,9 @@ Keep new modules in the embedding list in [sources.zig](/compiler/sources.zig).
 Implement `Source` and pass it to `Query::new`. In `scan`, run the supplied
 checks and stop when `emit` returns false. A source with only complete rows
 uses `Entry = ()`, `Size = ()` and calls `tests.row` as in `src/project.bl`.
+Scans borrow the source. Implement `previewable(self) -> bool` only when a
+scan is finite and read-only. Filters and sort keys must also pass the
+planner's effect check for the query to run during display.
 For staged access, declare `FIELDS` in row declaration order. Each field maps to
 a same-named entry field by index, the path, the size or the complete row.
 See `src/files.bl` for the stage calls and stable descending size cutoff.

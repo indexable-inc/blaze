@@ -18,8 +18,7 @@ also need the table it points into. The author suggests passing such operations 
 compiler fills in.
 
 Blaze plans both halves. A signature could say how a function uses a value
-([edition](/compiler/design/edition.md)), and `using` and `with` pass a context by type, while a named
-impl can be [chosen by scope](/compiler/design/contextual-traits.md).
+([edition](/compiler/design/edition.md)), and `using` and `with` pass a context by type.
 
 The author is brief about what can go wrong. A sorted set built with one order and searched with
-another gives wrong answers, so Blaze makes the chosen impl part of the type.
+another gives wrong answers, so a wrapper type keeps the choice of order explicit.

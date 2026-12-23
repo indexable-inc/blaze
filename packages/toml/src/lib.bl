@@ -38,6 +38,7 @@ use blaze_text::{Put, Show, Shown, Writes as _};
 mod doc;
 mod edit;
 mod lower;
+mod names;
 mod parse;
 mod plant;
 mod write;

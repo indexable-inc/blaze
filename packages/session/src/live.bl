@@ -6,4 +6,7 @@ pub mod report;
 pub mod arguments;
 pub use sample::*;
 mod describe;
-pub use describe::sample_list;
+pub use describe::{page, sample_list};
+
+#[cfg(live_rows)]
+mod rows;
