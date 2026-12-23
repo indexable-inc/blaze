@@ -90,13 +90,13 @@ impl fmt::Display for SseError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match *self {
             SseError::LineTooLong { limit } => {
-                write!(f, "bstd::sse: line length exceeds limit of {limit} bytes")
+                write!(f, "sse: line length exceeds limit of {limit} bytes")
             }
             SseError::EventTooLarge { limit } => {
-                write!(f, "bstd::sse: event payload exceeds limit of {limit} bytes")
+                write!(f, "sse: event payload exceeds limit of {limit} bytes")
             }
-            SseError::InvalidUtf8(err) => write!(f, "bstd::sse: invalid UTF-8 in stream line ({err})"),
-            SseError::Alloc(err) => write!(f, "bstd::sse: allocation failed ({err})"),
+            SseError::InvalidUtf8(err) => write!(f, "sse: invalid UTF-8 in stream line ({err})"),
+            SseError::Alloc(err) => write!(f, "sse: allocation failed ({err})"),
         }
     }
 }

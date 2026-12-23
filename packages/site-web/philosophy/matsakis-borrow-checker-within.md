@@ -22,5 +22,5 @@ apply](philosophy.md#9-design-for-many-agents-at-once).
 
 The two differ on what to do with lifetimes. The author gives them a readable name, and Blaze wants
 most of them gone from source. Self-borrowing structs are not needed where data uses [typed
-ids](/packages/runtime/std.md#what-rusts-std-got-wrong-and-what-bstd-does), at the cost of having to
+ids](/packages/runtime/std.md#what-rusts-std-got-wrong-and-what-the-runtime-does), at the cost of having to
 pass the table along.

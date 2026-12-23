@@ -1,13 +1,13 @@
 //! "A cost or a guarantee the caller should decide is an argument or a type, never a default"
-//! (packages/runtime/std.md, "The second rule"): one example test for each place bstd used
+//! (packages/runtime/std.md, "The second rule"): one example test for each place runtime used
 //! to decide for its caller, showing that the explicit form does what it says and that what
 //! was implicit is gone. The invariant across crashes is [`super::durable`]'s.
 //!
 //! What only a compiler can show is not here: it is the compile-fail harness
-//! `bstd_the_wrong_call_does_not_compile` (crates/blaze-engine/tests/repro.rs), whose fixtures
-//! are each one call bstd's types refuse (a clone from a `Written`, a `Buffered` dropped, a
+//! `runtime_the_wrong_call_does_not_compile` (crates/blaze-engine/tests/repro.rs), whose fixtures
+//! are each one call runtime's types refuse (a clone from a `Written`, a `Buffered` dropped, a
 //! write through a narrowed handle, a removed name) beside a control that checks.
-//! crates/hir-ty-linear's fixtures mirror bstd's linear types for the check's own tests.
+//! crates/hir-ty-linear's fixtures mirror runtime's linear types for the check's own tests.
 
 use std::{num::NonZero, time::Duration};
 
@@ -392,7 +392,7 @@ fn a_buffered_writer_holds_bytes_until_it_is_full_or_finished_and_says_which() {
 }
 
 /// The bounds a world's waits, closes and trace end by are the ones its maker said: there is
-/// no constant bstd picked. A trace told to keep two records keeps two and counts the rest:
+/// no constant runtime picked. A trace told to keep two records keeps two and counts the rest:
 /// the root's opening is a record too, so of five it counts three.
 #[test]
 fn a_worlds_limits_are_the_ones_its_maker_said() {

@@ -56,7 +56,7 @@ use crate::{cx::Cx, procs::ProcId};
 
 /// The span a run child's waits are named by in a [`Stopped::Deadline`].
 #[cfg(any(unix, windows))]
-const RUN_SPAN: &str = "bstd::procs run child";
+const RUN_SPAN: &str = "blaze_runtime::procs run child";
 
 /// What to start: the program (a path, or a name found on `env`'s `PATH`), its `argv[0]`
 /// where it is not the program's path, its arguments, its whole environment (nothing of this
@@ -380,7 +380,7 @@ impl Spawner {
             proc: None,
             fault: RunFault::Channel(ChannelError::Unsupported {
                 op: blaze_core::linked::channel::ChannelOp::Pair,
-                what: "bstd::procs::Spawner::start_served requires Unix FD-3/FD-4 socketpair protocol (unsupported on Windows, issue #1389)",
+                what: "blaze_runtime::procs::Spawner::start_served requires Unix FD-3/FD-4 socketpair protocol (unsupported on Windows, issue #1389)",
             }),
         })
     }
@@ -785,7 +785,7 @@ impl Spawner {
             step: RunStep::Start,
             proc: None,
             fault: RunFault::Host {
-                what: "bstd::procs::Spawner::start is not implemented on this OS",
+                what: "blaze_runtime::procs::Spawner::start is not implemented on this OS",
                 os: 0,
             },
         })
@@ -797,7 +797,7 @@ impl Spawner {
             step: RunStep::Start,
             proc: None,
             fault: RunFault::Host {
-                what: "bstd::procs::Spawner::start_detached is not implemented on this OS",
+                what: "blaze_runtime::procs::Spawner::start_detached is not implemented on this OS",
                 os: 0,
             },
         })
@@ -810,7 +810,7 @@ impl Spawner {
             proc: None,
             fault: RunFault::Channel(ChannelError::Unsupported {
                 op: blaze_core::linked::channel::ChannelOp::Pair,
-                what: "bstd::procs::Spawner::start_served is not implemented on this OS",
+                what: "blaze_runtime::procs::Spawner::start_served is not implemented on this OS",
             }),
         })
     }

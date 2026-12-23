@@ -346,7 +346,7 @@ fn ambiguous_framing_is_refused() {
     let got = r.feed(b"HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\n", &mut Vec::new_in(heap()));
     assert_eq!(got.map_err(|e| e.why), Err(Why::BodyOver { most: 4 }));
     // The head a bound refused still says what it answered: a ranged request's 404 is named
-    // by its status (bstd tests requests_servers `Server::Missing`), never by a zero. Remove
+    // by its status (the runtime tests requests_servers `Server::Missing`), never by a zero. Remove
     // the bound's move to after `self.state` in `parse_head` and this reads 0.
     let mut r = parser(small, Method::Other);
     let got = r.feed(b"HTTP/1.1 404 Not Found\r\nContent-Length: 7\r\n\r\nmissing", &mut Vec::new_in(heap()));

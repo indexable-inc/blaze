@@ -230,6 +230,19 @@ pub const VectorOp = enum(u8) {
     vhigh_u16x8,
     vhigh_u32x4,
     vhigh_u64x2,
+
+    /// Register-only operations with two inputs and no destination read.
+    pub fn packet(self: VectorOp) ?IrType {
+        return switch (self) {
+            .vand128, .vor128, .vxor128, .vadd_u8x16, .vsub_u8x16, .veq_u8x16, .vgt_i8x16, .vqadd_u8x16, .vqadd_i8x16, .vqsub_u8x16, .vqsub_i8x16, .vlow_u8x16, .vhigh_u8x16 => .u8x16,
+            .vadd_u16x8, .vsub_u16x8, .vmul_u16x8, .veq_u16x8, .vgt_i16x8, .vqadd_u16x8, .vqadd_i16x8, .vqsub_u16x8, .vqsub_i16x8, .vlow_u16x8, .vhigh_u16x8 => .u16x8,
+            .vadd_u32x4, .vsub_u32x4, .veq_u32x4, .vgt_i32x4, .vlow_u32x4, .vhigh_u32x4 => .u32x4,
+            .vadd_u64x2, .vsub_u64x2, .vmul_u64x2, .vlow_u64x2, .vhigh_u64x2 => .u64x2,
+            .vadd_f32x4, .vsub_f32x4, .vmul_f32x4, .vdiv_f32x4 => .f32x4,
+            .vadd_f64x2, .vsub_f64x2, .vmul_f64x2, .vdiv_f64x2 => .f64x2,
+            .load, .splat, .eq, .and_, .or_, .xor, .max, .min, .shrn, .tbl, .sum, .pmax, .rev16, .vload128, .vstore128, .vsplat64, .vsplat32, .vmla_u32x4, .vmla_f64x2, .vsum_u64x2, .viota64, .vpaddl_u8x16, .vmask_u8x16, .cas128 => null,
+        };
+    }
     /// Both targets encode these as one instruction.
     pub fn lanewise(self: VectorOp) bool {
         return @backingInt(self) >= @backingInt(VectorOp.vor128);
@@ -388,6 +401,10 @@ pub const Op = enum(u8) {
     /// `Landing`: the unwinder must know before it unwinds whether the panic stops here.
     caught = 83,
     smulh = 84,
+    /// Effectful memory operation. Legacy slot operations include the output address.
+    vector = 85,
+    /// Two immutable vector operands. The encoded VectorOp in aux fixes the lane type.
+    v128 = 86,
 
     pub const Landing = enum(u32) { cleanup, catch_all };
     pub const Terminator = enum { jump, branch, unwind, ret, trap };
@@ -424,7 +441,7 @@ pub const Op = enum(u8) {
             .caught => .{ .operands = .none, .kind = .effectful },
             .atomic_rmw_add, .atomic_rmw_sub, .atomic_rmw_xchg, .atomic_rmw_and, .atomic_rmw_or, .atomic_rmw_xor => .{ .operands = .pair, .kind = .effectful },
             .atomic_cas => .{ .operands = .triple, .kind = .effectful },
-            .call, .syscall => .{ .operands = .arguments, .kind = .effectful },
+            .call, .syscall, .vector => .{ .operands = .arguments, .kind = .effectful },
             .call_indirect => .{ .operands = .indirect, .kind = .effectful },
             .const_u64, .str_ptr, .fn_ptr, .global_addr, .extern_addr, .thread_addr => .{ .operands = .none, .kind = .pure },
             .reinterpret, .float_resize, .fneg, .fsqrt, .u64_to_f64, .i64_to_f64, .f64_to_u64, .f64_to_i64 => .{ .operands = .lhs, .kind = .pure },
@@ -432,7 +449,7 @@ pub const Op = enum(u8) {
             .add, .mul, .umulh, .smulh, .adds_c, .bit_and, .bit_or, .bit_xor => .{ .operands = .pair, .kind = .commutative },
             .cmp_lt, .cmp_le, .cmp_ult, .cmp_ule, .fcmp_eq, .fcmp_ne, .fcmp_lt, .fcmp_le => .{ .operands = .pair, .kind = .comparison },
             .cmp_eq, .cmp_ne => .{ .operands = .pair, .kind = .equality },
-            .gep => .{ .operands = .pair, .kind = .pure },
+            .gep, .v128 => .{ .operands = .pair, .kind = .pure },
             .select => .{ .operands = .triple, .kind = .pure },
             .param, .phi, .argument_area, .stack_alloc => .{ .operands = .none, .kind = .value },
             .load8, .load16, .load32, .load64, .sfi_load8, .sfi_load64, .copy => .{ .operands = .lhs, .kind = .value },

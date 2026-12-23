@@ -609,7 +609,7 @@ pub fn publish_atomic_machine<'io, 'a, 'b, B: DirectFsBackend>(
     opts: blaze_machine::DriveOpts,
 ) -> Result<(), blaze_machine::DriveError<AtomicPublishError, DirectFsHandlerError>> {
     let mut adapter = DirectAtomicPublishAdapter { handler };
-    cx.drive_machine("bstd.fs.atomic_publish_direct", &mut adapter, &mut (), machine, opts)
+    cx.drive_machine("runtime.fs.atomic_publish_direct", &mut adapter, &mut (), machine, opts)
 }
 
 /// Durably publishes `opts.bytes` to `opts.target` via `opts.tmp` by driving
@@ -716,7 +716,7 @@ mod tests {
     }
 
     #[test]
-    fn bstd_fs_atomic_publish_machine_over_native_direct_fs() {
+    fn runtime_fs_atomic_publish_machine_over_native_direct_fs() {
         use blaze_core::{
             request::{DirectFsHandler, NativeDirectFs, ReadIntoOpts},
             temp::TempDir,
@@ -855,7 +855,7 @@ mod tests {
         let io = Io::simulated(SimWorld::new(88, Limits::USUAL));
         let cx = io.cx(Duration::from_secs(10), TASK_FRAME).expect("root cx");
 
-        let dir = TempDir::for_test("bstd-atomic-publish-direct-");
+        let dir = TempDir::for_test("runtime-atomic-publish-direct-");
         let root_path = dir.path().to_path_buf();
         let mut native = NativeDirectFs::new(root_path.clone());
         let mut sim = Sim::new(88, Faults::default());

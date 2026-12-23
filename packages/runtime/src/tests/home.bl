@@ -15,7 +15,7 @@ use crate::{
 /// at `<home>/.blaze/<name>` on the real disk, and nothing under the start folder.
 #[test]
 fn a_native_home_outside_the_start_folder_is_written() {
-    let base = std::env::temp_dir().join(std::format!("bstd-home-{}", std::process::id()));
+    let base = std::env::temp_dir().join(std::format!("runtime-home-{}", std::process::id()));
     let (start, home) = (base.join("proj"), base.join("home"));
     std::fs::create_dir_all(&start).expect("the start folder is made");
     std::fs::create_dir_all(&home).expect("the home is made");
@@ -78,7 +78,7 @@ fn a_simulated_home_is_a_folder_beneath_the_root() {
 fn a_native_home_with_macos_extended_acl_is_refused_with_hint() {
     use std::os::unix::fs::PermissionsExt as _;
 
-    let base = std::env::temp_dir().join(std::format!("bstd-home-acl-{}", std::process::id()));
+    let base = std::env::temp_dir().join(std::format!("runtime-home-acl-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&base);
     let (start, home) = (base.join("proj"), base.join("home"));
     let blaze_dir = home.join(blaze_paths::ROOT);

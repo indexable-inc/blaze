@@ -288,6 +288,12 @@ fn closure(q: anytype, d: Def) Error!Closure {
     return record(q, d, try q.closures(try maker(q, d)));
 }
 
+/// Whether the checked body still has the closure. A text that borrows its holes is lowered without the one it was read with.
+pub fn made(q: anytype, d: Def) Error!bool {
+    for (try q.closures(try maker(q, d))) |x| if (x.def == d) return true;
+    return false;
+}
+
 /// Whose body makes the closure.
 fn maker(q: anytype, d: Def) Error!Def {
     var owner = d;

@@ -511,5 +511,7 @@ test "rust.package a converted workspace plans what its Cargo manifests plan" {
     try tmp.dir.writeFile(io, .{ .sub_path = "packages/app/src/lib.rs", .data = "" });
     out.clearRetainingCapacity();
     try t.expectEqual(1, try compare(a, &cache, root, &out.writer));
+    // Windows has its own separator.
+    std.mem.replaceScalar(u8, out.written(), '\\', '/');
     try t.expect(std.mem.find(u8, out.written(), "packages/app/src/lib.rs: does not name ours_json\n") != null);
 }

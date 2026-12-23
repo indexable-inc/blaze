@@ -298,6 +298,7 @@ struct State {
 }
 
 impl Drop for State {
+    #[blaze::consumes]
     fn drop(&mut self) {
         let alloc = crate::root_alloc();
         replace_linear(&mut self.prefix, CapVec::new()).drop_with(alloc);

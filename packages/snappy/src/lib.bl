@@ -118,56 +118,56 @@ impl From<AllocFailure> for SnappyError {
 impl fmt::Display for SnappyError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match *self {
-            SnappyError::Truncated => f.write_str("bstd::snappy: truncated block or framed stream"),
+            SnappyError::Truncated => f.write_str("snappy: truncated block or framed stream"),
             SnappyError::InvalidVarint => {
-                f.write_str("bstd::snappy: uncompressed length varint overflows u32")
+                f.write_str("snappy: uncompressed length varint overflows u32")
             }
             SnappyError::InvalidOffset { offset, available } => {
                 write!(
                     f,
-                    "bstd::snappy: invalid copy offset {offset} with only {available} decoded bytes"
+                    "snappy: invalid copy offset {offset} with only {available} decoded bytes"
                 )
             }
             SnappyError::LengthMismatch { expected, found } => {
                 write!(
                     f,
-                    "bstd::snappy: decoded length {found} does not match declared length {expected}"
+                    "snappy: decoded length {found} does not match declared length {expected}"
                 )
             }
             SnappyError::MissingStreamIdentifier => {
-                f.write_str("bstd::snappy: framed stream must begin with stream identifier chunk")
+                f.write_str("snappy: framed stream must begin with stream identifier chunk")
             }
             SnappyError::InvalidStreamIdentifier => {
-                f.write_str("bstd::snappy: invalid stream identifier payload (expected \"sNaPpY\")")
+                f.write_str("snappy: invalid stream identifier payload (expected \"sNaPpY\")")
             }
             SnappyError::UnsupportedChunk { chunk_type } => {
                 write!(
                     f,
-                    "bstd::snappy: unsupported unskippable chunk type 0x{chunk_type:02x}"
+                    "snappy: unsupported unskippable chunk type 0x{chunk_type:02x}"
                 )
             }
             SnappyError::ChecksumMismatch { expected, found } => {
                 write!(
                     f,
-                    "bstd::snappy: masked CRC-32C mismatch (expected 0x{expected:08x}, computed 0x{found:08x})"
+                    "snappy: masked CRC-32C mismatch (expected 0x{expected:08x}, computed 0x{found:08x})"
                 )
             }
             SnappyError::ChunkTooLarge { bytes, limit } => {
                 write!(
                     f,
-                    "bstd::snappy: framed chunk uncompressed size {bytes} exceeds limit {limit}"
+                    "snappy: framed chunk uncompressed size {bytes} exceeds limit {limit}"
                 )
             }
             SnappyError::OutputLimitExceeded { bytes, limit } => {
-                write!(f, "bstd::snappy: output size {bytes} exceeds caller limit {limit}")
+                write!(f, "snappy: output size {bytes} exceeds caller limit {limit}")
             }
             SnappyError::TooManyChunks { count, limit } => {
-                write!(f, "bstd::snappy: framed stream chunk count {count} exceeds limit {limit}")
+                write!(f, "snappy: framed stream chunk count {count} exceeds limit {limit}")
             }
             SnappyError::InputTooLarge { bytes, limit } => {
-                write!(f, "bstd::snappy: raw block input size {bytes} exceeds maximum {limit}")
+                write!(f, "snappy: raw block input size {bytes} exceeds maximum {limit}")
             }
-            SnappyError::Alloc(failure) => write!(f, "bstd::snappy: {failure}"),
+            SnappyError::Alloc(failure) => write!(f, "snappy: {failure}"),
         }
     }
 }

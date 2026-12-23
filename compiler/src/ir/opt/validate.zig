@@ -52,6 +52,9 @@ const Uses = struct {
 
     inline fn check(self: *const Uses, use_idx: u32, use_blk: BlockId, val: ValueId) ValidateError!void {
         const d_blk = try self.definition(val);
+        if ((self.ops[val] == .v128 or self.ops[val] == .vector) and self.func.insts.items(.ty)[val].isVector() and
+            self.ops[use_idx] != .vector and self.ops[use_idx] != .v128) return error.TypeMismatch;
+        if (d_blk == NONE) return error.OperandOutOfBounds;
         if (self.dom.rpo_num[use_blk] == NONE) return;
         if (d_blk == use_blk) {
             if (val >= use_idx) return error.UseNotDominatedByDef;
@@ -384,13 +387,34 @@ pub fn validateFuncWithScratch(scratch: Allocator, func: *const Function, module
                     }
                     for (args) |a| try uses.check(i, b_idx, a);
                 },
-                .syscall => {
+                .v128 => {
+                    const vector = ssa.VectorOp.decode(auxs[i]) orelse return error.TypeMismatch;
+                    const lane = vector.packet() orelse return error.TypeMismatch;
+                    try uses.check(i, b_idx, lhss[i]);
+                    try uses.check(i, b_idx, rhss[i]);
+                    if (ty != lane or tys[lhss[i]] != lane or tys[rhss[i]] != lane) return error.TypeMismatch;
+                },
+                .syscall, .vector => {
                     const start = lhss[i];
                     const argc = rhss[i];
                     if (argc > 6 or @as(usize, start) + argc > func.call_args.items.len) return error.OperandOutOfBounds;
                     if (ssa.VectorOp.decode(auxs[i])) |vector| {
-                        if (argc != vector.arity()) return error.CallArgCountMismatch;
-                        if (ty != vector.resultType()) return error.TypeMismatch;
+                        const load = op == .vector and vector == .vload128 and ty.isVector();
+                        if (load) {
+                            if (argc != 1) return error.CallArgCountMismatch;
+                            if (ty.byteWidth() != 16) return error.TypeMismatch;
+                        } else {
+                            if (argc != vector.arity()) return error.CallArgCountMismatch;
+                            if (ty != vector.resultType()) return error.TypeMismatch;
+                        }
+                        for (func.call_args.items[start .. start + argc], 0..) |a, j| {
+                            try uses.check(i, b_idx, a);
+                            if (load and !tys[a].isIntOrPtr()) return error.TypeMismatch;
+                            if (tys[a].isVector() and (op != .vector or vector != .vstore128 or j != 0 or tys[a].byteWidth() != 16)) return error.TypeMismatch;
+                        }
+                        continue;
+                    } else if (op == .vector) {
+                        return error.TypeMismatch;
                     } else if (auxs[i] == ssa.SMULH) {
                         if (argc != 2) return error.CallArgCountMismatch;
                         if (ty != .u64) return error.TypeMismatch;

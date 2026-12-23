@@ -1,4 +1,4 @@
-//! `bstd::test::assert_eq!`, `assert_ne!`, [`expect_err`] and [`expect_ok`]: a test's
+//! `blaze_runtime::test::assert_eq!`, `assert_ne!`, [`expect_err`] and [`expect_ok`]: a test's
 //! comparisons and `Result` checks that print what they saw through blaze-text's reflection
 //! debug ([`Writes::debug`]), so the types a test compares need no `#[derive(Debug)]` and no
 //! `Debug` impl kept only for tests (core's `assert_eq!` and `Result::unwrap_err` ask
@@ -6,7 +6,7 @@
 //!
 //! | was | is |
 //! |---|---|
-//! | `assert_eq!(a, b)` | `assert_eq!(a, b)` with `use bstd::test::assert_eq;` |
+//! | `assert_eq!(a, b)` | `assert_eq!(a, b)` with `use blaze_runtime::test::assert_eq;` |
 //! | `assert_eq!(a, b, "lesson {n}")` | `assert_eq!(a, b, show_with(\|o\| _ = o.str("lesson ").int(n)))` |
 //! | `assert_eq!(a, b, "plain words")` | the same: a `&str` is a [`Show`] |
 //! | `assert_ne!(..)` | `assert_ne!(..)`, the same forms |
@@ -134,14 +134,14 @@ pub fn assert_err<T, E>(#[blaze::consumes] result: Result<T, E>) {
     }
 }
 
-/// `bstd::test::assert_eq!(left, right)` or `assert_eq!(left, right, message)`: `left == right`
+/// `blaze_runtime::test::assert_eq!(left, right)` or `assert_eq!(left, right, message)`: `left == right`
 /// or a panic at the caller printing both by reflection debug, with no `Debug` bound. `message`
 /// is one expression of a [`Show`] type (`"words"`, `show_with(|o| _ = o.str("lesson ").int(n))`),
 /// evaluated only on a failure; no format string. The module doc has the panic's layout.
 ///
 /// `assert_eq!(learns("what is a monad?"), "a monad");`
 ///
-/// Legacy transition. Migrate equality checks to generic `bstd::test` assertions.
+/// Legacy transition. Migrate equality checks to generic `blaze_runtime::test` assertions.
 #[doc(hidden)]
 #[macro_export]
 macro_rules! __bstd_test_assert_eq {
@@ -177,12 +177,12 @@ macro_rules! __bstd_test_assert_eq {
     };
 }
 
-/// `bstd::test::assert_ne!(left, right)` or `assert_ne!(left, right, message)`: `left != right`
+/// `blaze_runtime::test::assert_ne!(left, right)` or `assert_ne!(left, right, message)`: `left != right`
 /// or a panic at the caller printing both by reflection debug; the forms of `assert_eq!`.
 ///
 /// `assert_ne!(view.order, [0, 1, 2], "an order check is never shown solved");`
 ///
-/// Legacy transition. Migrate inequality checks to generic `bstd::test` assertions.
+/// Legacy transition. Migrate inequality checks to generic `blaze_runtime::test` assertions.
 #[doc(hidden)]
 #[macro_export]
 macro_rules! __bstd_test_assert_ne {

@@ -341,6 +341,7 @@ impl MeshBuffers {
 }
 
 impl Drop for MeshVecs<'_> {
+    #[blaze::consumes]
     fn drop(&mut self) {
         replace_linear(&mut self.data, MeshBuffers::empty()).drop_with(self.alloc);
     }

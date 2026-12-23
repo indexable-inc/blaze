@@ -66,7 +66,7 @@ fn reads(io: &Io) -> Cost {
 #[cfg(target_os = "macos")]
 #[test]
 fn a_native_read_at_hands_nothing_over() {
-    let dir = blaze_core::temp::TempDir::for_test("bstd-read-at-");
+    let dir = blaze_core::temp::TempDir::for_test("runtime-read-at-");
     let io = super::native(&dir);
     let cost = reads(&io);
     assert_eq!(cost.handoffs, 0, "{} of {READS} native reads were handed to the driver's threads", cost.handoffs);

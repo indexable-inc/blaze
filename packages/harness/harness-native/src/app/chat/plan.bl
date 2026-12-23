@@ -204,6 +204,7 @@ pub(in crate::app) struct ShotPlan {
 }
 
 impl Drop for ShotPlan {
+    #[blaze::consumes]
     fn drop(&mut self) {
         replace_linear(&mut self.windows, cap::Vec::new()).drop_with(self.alloc.local());
     }
@@ -293,9 +294,9 @@ mod tests {
         let ws = shot_plan("5h=0.08,week=0.79", 1_000, a())?;
         assert_eq!(ws.windows.as_slice().iter().map(|w| (w.name.as_str(), w.warn, w.limited, w.resets_at)).collect::<Vec<_>>(), [("5h", false, false, Some(8_200)), ("week", true, false, Some(260_200))]);
         assert!(shot_plan("week=1!", 0, a())?.windows.as_slice().first().is_some_and(|w| w.limited));
-        let error = bstd::test::expect_err(shot_plan("5h=0.2,week=bad", 0, a()));
-        assert!(error.contains(&bstd::test::expect_err("bad".parse::<f64>()).to_string()));
-        assert!(bstd::test::expect_err(shot_plan("week", 0, a())).contains("week"));
+        let error = blaze_assert::test_asserts::expect_err(shot_plan("5h=0.2,week=bad", 0, a()));
+        assert!(error.contains(&blaze_assert::test_asserts::expect_err("bad".parse::<f64>()).to_string()));
+        assert!(blaze_assert::test_asserts::expect_err(shot_plan("week", 0, a())).contains("week"));
         Ok(())
     }
 }

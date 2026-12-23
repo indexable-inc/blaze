@@ -626,7 +626,7 @@ mod tests {
             // 1. Direct Cx::run lifecycle: SpawnReq -> WaitExitReq.
             let child = cx
                 .run(
-                    "bstd.procs.spawn",
+                    "runtime.procs.spawn",
                     &mut handler,
                     SpawnReq::new(SpawnOpts {
                         program: "/bin/true",
@@ -640,7 +640,7 @@ mod tests {
 
             let stale_kill = child.kill(Signal::Terminate);
             let exit = cx
-                .run("bstd.procs.wait_exit", &mut handler, child.wait_exit())
+                .run("runtime.procs.wait_exit", &mut handler, child.wait_exit())
                 .expect("handler perform wait_exit")
                 .expect("wait_exit ok");
             assert_eq!(exit, ExitCode::Code(0));
@@ -649,14 +649,14 @@ mod tests {
 
             // Stale handle after reap must fail with StaleHandle.
             let stale_res = cx
-                .run("bstd.procs.kill_stale", &mut handler, stale_kill)
+                .run("runtime.procs.kill_stale", &mut handler, stale_kill)
                 .expect("handler perform stale kill");
             assert!(matches!(stale_res, Err(ProcsReqError::StaleHandle { .. })));
 
             // 2. SpawnReq -> KillReq(Signal::Kill) -> WaitExitReq yields Signaled(Signal::Kill).
             let sleeper = cx
                 .run(
-                    "bstd.procs.spawn_sleep",
+                    "runtime.procs.spawn_sleep",
                     &mut handler,
                     SpawnReq::new(SpawnOpts {
                         program: "/bin/sleep",
@@ -667,11 +667,11 @@ mod tests {
                 .expect("handler perform spawn sleeper")
                 .expect("spawn sleeper ok");
             let kill_res = cx
-                .run("bstd.procs.kill", &mut handler, sleeper.kill(Signal::Kill))
+                .run("runtime.procs.kill", &mut handler, sleeper.kill(Signal::Kill))
                 .expect("handler perform kill");
             assert_eq!(kill_res, Ok(()));
             let killed_exit = cx
-                .run("bstd.procs.wait_killed", &mut handler, sleeper.wait_exit())
+                .run("runtime.procs.wait_killed", &mut handler, sleeper.wait_exit())
                 .expect("handler perform wait killed")
                 .expect("wait killed ok");
             assert_eq!(killed_exit, ExitCode::Signaled(Signal::Kill));
@@ -680,7 +680,7 @@ mod tests {
             // 3. Unknown program is refused with NotFound without leaking a slot.
             let missing = cx
                 .run(
-                    "bstd.procs.spawn_missing",
+                    "runtime.procs.spawn_missing",
                     &mut handler,
                     SpawnReq::new(SpawnOpts {
                         program: "/bin/does-not-exist",
@@ -693,7 +693,7 @@ mod tests {
                 Err(ProcsReqError::NotFound) => {}
                 Err(other) => panic!("expected NotFound, got {other:?}"),
                 Ok(child) => {
-                    _ = cx.run("bstd.procs.cleanup_unexpected", &mut handler, child.wait_exit());
+                    _ = cx.run("runtime.procs.cleanup_unexpected", &mut handler, child.wait_exit());
                     panic!("expected NotFound for missing program");
                 }
             }
@@ -705,7 +705,7 @@ mod tests {
                 _brand: PhantomData,
             };
             let driven = cx.drive_machine(
-                "bstd.procs.spawn_and_wait_machine",
+                "runtime.procs.spawn_and_wait_machine",
                 &mut handler,
                 &mut (),
                 machine,

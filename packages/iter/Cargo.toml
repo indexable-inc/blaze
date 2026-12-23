@@ -13,5 +13,8 @@ repository.workspace = true
 [lib]
 doctest = false
 
+[dev-dependencies]
+blaze-own.workspace = true
+
 [lints]
 workspace = true

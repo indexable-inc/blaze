@@ -3,7 +3,7 @@
 //! "Concurrency: what to reach for").
 //!
 //! ```text
-//! let parsed = Flight::with_capacity_in("bstd.parsed", NonZeroUsize::new(256).unwrap(), alloc);
+//! let parsed = Flight::with_capacity_in("runtime.parsed", NonZeroUsize::new(256).unwrap(), alloc);
 //! let module = parsed.ask(cx, path, |cx| parse(cx, &path))?;   // computed once, by one asker
 //! ```
 //!
@@ -234,12 +234,12 @@ impl<K: Eq + Clone, V: Clone, E: Clone, A: AllocatorClone> Flight<K, V, E, A> {
 impl<E: fmt::Display> fmt::Display for FlightError<E> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            FlightError::Failed { flight, error } => write!(f, "bstd::sync::flight {flight}: the computation failed: {error}"),
-            FlightError::Panicked { flight } => write!(f, "bstd::sync::flight {flight}: the computation panicked (rule panics-fail-one-job)"),
+            FlightError::Failed { flight, error } => write!(f, "blaze_runtime::sync::flight {flight}: the computation failed: {error}"),
+            FlightError::Panicked { flight } => write!(f, "blaze_runtime::sync::flight {flight}: the computation panicked (rule panics-fail-one-job)"),
             FlightError::Full { flight, capacity } => {
-                write!(f, "bstd::sync::flight {flight}: no free entry or attempt number (capacity {capacity})")
+                write!(f, "blaze_runtime::sync::flight {flight}: no free entry or attempt number (capacity {capacity})")
             }
-            FlightError::Stopped(stopped) => write!(f, "bstd::sync::flight: a wait stopped: {stopped}"),
+            FlightError::Stopped(stopped) => write!(f, "blaze_runtime::sync::flight: a wait stopped: {stopped}"),
         }
     }
 }

@@ -2,7 +2,7 @@
 //! whole-depth listing (`Dir::list`), which answered with every file beneath a directory as
 //! 72-byte `(Path, Meta)` pairs in the caller's frame. Called on a checkout with a build
 //! folder (374,012 entries) that ran for seconds and then overflowed its frame ("arena
-//! bstd::fs list: 72 more bytes would pass its limit"). Nothing in blaze's design walks a
+//! blaze_runtime::fs list: 72 more bytes would pass its limit"). Nothing in blaze's design walks a
 //! checkout: the files a command reads are named by manifests and by `mod` lines, so a walk
 //! here is always of a folder the caller chose, as deep as it chose, under limits it names.
 //!
@@ -301,6 +301,6 @@ impl<P: Rights> Dir<P> {
 
 /// The walk's frame refused a stack or mark allocation at `folder`.
 fn out_of_room<E>(folder: &DirName, error: AllocFailure) -> WalkError<E> {
-    let stopped: Stopped = super::scratch_oom(error, "bstd::fs walk");
+    let stopped: Stopped = super::scratch_oom(error, "blaze_runtime::fs walk");
     WalkError::Fs(FsError::new(FsOp::Entries, folder, FsKind::Stopped(stopped)))
 }

@@ -1,4 +1,4 @@
-//! The drawn half of `#[bstd::test]` (D109): a test whose parameters include values DRAWN from
+//! The drawn half of `#[blaze_runtime::test]` (D109): a test whose parameters include values DRAWN from
 //! a tape, run by blaze's own engine (blaze-sim's [`Search`]: a case is a function of one tape
 //! of choices, shrunk and replayed) inside the test's simulated worlds (granted.bl).
 //!
@@ -16,7 +16,7 @@
 //!   [`Search`], each candidate run as a whole world under the same seed. Two failures are the
 //!   same when their first lines are equal with the numbers taken out ([`origin`]): a panic's
 //!   message names its check and not its values' digits. (A panic's `Location` would be the
-//!   better origin; bstd catches panics with no hook that keeps it: the next piece.)
+//!   better origin; runtime catches panics with no hook that keeps it: the next piece.)
 //! - **The report** is granted.bl's block with the shrunk VALUE of each drawn parameter (its
 //!   `Debug` form, at most `SHOWN_MOST` characters), the tape as blaze-sim's text, and ONE
 //!   replay line holding the seed and the tape; then the line to keep.
@@ -71,10 +71,10 @@ pub const SHRINK_RUNS: u32 = 300;
 /// `cases = N`, checked as the crate compiles.
 pub const fn cases(n: u32) -> u32 {
     if n == 0 {
-        panic!("bstd::test: `cases = 0` runs nothing; give 1 or more");
+        panic!("runtime::test: `cases = 0` runs nothing; give 1 or more");
     }
     if n > CASES_MOST {
-        panic!("bstd::test: `cases = N` above 4096: each case is a whole world run; split the property");
+        panic!("runtime::test: `cases = N` above 4096: each case is a whole world run; split the property");
     }
     n
 }
@@ -147,7 +147,7 @@ where
         if again.unused > 0 || again.clamped > 0 || again.choices.len() != values.len() {
             // alloc: a failure's message.
             return Ended::Panicked(alloc::format!(
-                "bstd::test: start {n} drew {} choices where the first start drew {} ({} left undrawn, {} lowered): a drawn parameter's draw is not a function of its tape",
+                "runtime::test: start {n} drew {} choices where the first start drew {} ({} left undrawn, {} lowered): a drawn parameter's draw is not a function of its tape",
                 again.choices.len(),
                 values.len(),
                 again.unused,
@@ -164,7 +164,7 @@ where
     fn with_sim<T>(&mut self, f: impl FnOnce(&mut Sim) -> T) -> T {
         match self.io.with_sim(f) {
             Some(it) => it,
-            None => unreachable!("a bstd::test's world is Io::simulated's: simulated"),
+            None => unreachable!("a blaze_runtime::test's world is Io::simulated's: simulated"),
         }
     }
 }
@@ -342,7 +342,7 @@ where
     let (spec, laid) = match spec_of(test, alloc).and_then(|spec| laid(test.setup, alloc).map(|laid| (spec, laid))) {
         Ok(set_up) => set_up,
         Err(why) => {
-            out.str("bstd::test: `").str(test.name).str("` could not be set up: ");
+            out.str("runtime::test: `").str(test.name).str("` could not be set up: ");
             why.line(&mut out);
             return Err(out);
         }
@@ -356,14 +356,14 @@ where
         Some(text) => match blaze_sim::text::parse(text) {
             Ok(tape) => Some(tape),
             Err(error) => {
-                out.str("bstd::test: `").str(blaze_sim::search::TAPE).str("` is not a tape: ");
+                out.str("runtime::test: `").str(blaze_sim::search::TAPE).str("` is not a tape: ");
                 let _ = write!(out, "{error}");
                 return Err(out);
             }
         },
     };
     if tape.is_some() && given.world.seed.is_none() && !one_world {
-        out.str("bstd::test: `").str(blaze_sim::search::TAPE).str("` is one case of ONE world seed: give `");
+        out.str("runtime::test: `").str(blaze_sim::search::TAPE).str("` is one case of ONE world seed: give `");
         out.str(seeds::SEED_VAR).str("` with it, as the replay line does");
         return Err(out);
     }
@@ -403,12 +403,12 @@ where
                 how.str("drawn: THE SHRUNK TAPE DOES NOT FAIL AGAIN: the case reads something outside its seed and tape\n");
             }
             Verdict::Misfit { clamped, unused, .. } => {
-                out.str("bstd::test: the given tape does not fit the test's draws: ").int(*clamped).str(" values lowered, ");
+                out.str("runtime::test: the given tape does not fit the test's draws: ").int(*clamped).str(" values lowered, ");
                 out.int(*unused).str(" never drawn");
                 return Err(out);
             }
             Verdict::DrewNothing { .. } | Verdict::AllDiscarded { .. } | Verdict::Unreached { .. } => {
-                out.str("bstd::test: `").str(&listed).str("` drew nothing from its tape in any case: its drawn parameters are all `()`");
+                out.str("runtime::test: `").str(&listed).str("` drew nothing from its tape in any case: its drawn parameters are all `()`");
                 return Err(out);
             }
         }
@@ -416,7 +416,7 @@ where
         return Err(out);
     }
     if !one_world && effects == 0 {
-        out.str("bstd::test: `").str(&listed).str("` asked the simulation for nothing in any case: its faults tested nothing");
+        out.str("runtime::test: `").str(&listed).str("` asked the simulation for nothing in any case: its faults tested nothing");
         return Err(out);
     }
     Ok(count)
@@ -444,7 +444,7 @@ where
             continue;
         }
         let Ok(seed) = seed.parse::<u64>() else {
-            out.str("bstd::test: line ").int(line.number).str(" of `").str(file.krate).str("`'s ").str(kept::FILE_NAME);
+            out.str("runtime::test: line ").int(line.number).str(" of `").str(file.krate).str("`'s ").str(kept::FILE_NAME);
             out.str(" is kept for `").str(line.test).str("`, whose seed after `@` is not a number");
             return Err(core::mem::replace(out, String::new_in(runner.alloc)));
         };
@@ -455,7 +455,7 @@ where
         let values = match blaze_sim::text::parse(line.tape) {
             Ok(values) => values,
             Err(error) => {
-                let _ = write!(out, "bstd::test: line {} of `{}`'s {}: {error}", line.number, file.krate, kept::FILE_NAME);
+                let _ = write!(out, "runtime::test: line {} of `{}`'s {}: {error}", line.number, file.krate, kept::FILE_NAME);
                 return Err(core::mem::replace(out, String::new_in(runner.alloc)));
             }
         };

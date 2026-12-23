@@ -205,7 +205,7 @@ impl<'s> SimChild<'s> {
     /// model refuses (a wait with no deadline is the bug the deadline exists for).
     fn until(&self, step: RunStep, deadline: Deadline) -> Result<Duration, RunError> {
         match deadline == Deadline::NEVER {
-            true => Err(self.error(step, RunFault::Stopped(Stopped::Deadline { span: "bstd::procs sim child: no deadline", at: deadline.get() }))),
+            true => Err(self.error(step, RunFault::Stopped(Stopped::Deadline { span: "blaze_runtime::procs sim child: no deadline", at: deadline.get() }))),
             false => Ok(deadline.get()),
         }
     }

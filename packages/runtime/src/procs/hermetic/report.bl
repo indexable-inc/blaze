@@ -2,7 +2,7 @@
 //!
 //! - A program with its own report (a C compiler's depfile, `-MD -MF <file>`) writes it under
 //!   the output root; a [`ReportParser`] names each path in it. The C driver's depfile parser
-//!   (blaze-build-script `toolchain::depfile_reads`, D174) implements this trait; bstd holds no
+//!   (blaze-build-script `toolchain::depfile_reads`, D174) implements this trait; runtime holds no
 //!   format's parser of its own. Each path is resolved through the spec's mounts to a root and
 //!   a relative path (a path under no mount is [`Fault::ReadUnmounted`]: outside every root),
 //!   looked up through the caller's [`RootFiles`] for what it was, and pushed; the list is then

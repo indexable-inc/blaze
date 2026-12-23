@@ -1,9 +1,9 @@
 // The twin: the same test taking a capability in the type's place, which compiles with or
 // without `sim-draws`.
 #![feature(macro_attr)]
-use bstd::{Cx, clock::Clock};
+use blaze_runtime::{Cx, clock::Clock};
 
-#[bstd::test]
+#[blaze_runtime::test]
 fn keeps_what_it_committed(_cx: &Cx, clock: Clock) {
     let _ = clock;
 }

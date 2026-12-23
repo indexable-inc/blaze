@@ -14,6 +14,7 @@ pub struct Filtered<'a> {
 }
 
 impl Drop for Filtered<'_> {
+    #[blaze::consumes]
     fn drop(&mut self) {
         replace_linear(&mut self.replies, Vec::new()).drop_with(self.alloc);
         replace_linear(&mut self.out, Vec::new()).drop_with(self.alloc);

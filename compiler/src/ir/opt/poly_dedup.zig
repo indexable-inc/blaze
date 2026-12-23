@@ -60,7 +60,7 @@ fn columns(f: *const ssa.Function) Columns {
 
 pub fn valId(f: *const ssa.Function) ValId {
     var h = std.crypto.hash.Blake3.init(.{});
-    h.update("blaze.ssa.body.v3");
+    h.update("blaze.ssa.body.v5");
     for (columns(f)) |data| {
         const len: u64 = data.len;
         h.update(std.mem.asBytes(&len));
@@ -221,6 +221,9 @@ fn fold(a: Allocator, module: *ssa.Module, pinned: []bool, sizes_opt: ?[]const u
     var write: usize = 0;
     for (funcs, aliases, 0..) |*f, dest, i| {
         if (dest != write) {
+            // After the final lookup, aliases name already compacted owners.
+            // Unreachable functions have no owner and contribute no samples.
+            if (dest != ssa.NONE) funcs[dest].profile_count +|= f.profile_count;
             if (owners) |map| map[i] = ssa.NONE;
             f.deinit(a);
             continue;

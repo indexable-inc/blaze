@@ -1,4 +1,4 @@
-//! Abstract syntax tree for `blaze-sh` (`bstd::sh`).
+//! Abstract syntax tree for `blaze-sh` (`blaze_sh`).
 
 use blaze_own::cap::{Box, String, Vec};
 use blaze_own::ARc;

@@ -14,8 +14,8 @@
 
 use core::hint::black_box;
 use core::sync::atomic::{AtomicUsize, Ordering};
-// The rest is std's, the program's edge: bstd's facade depends on blaze-lex (through
-// blaze-report), so an example on bstd would link two copies of this crate. Left: the
+// The rest is std's, the program's edge: the runtime depends on blaze-lex (through
+// blaze-report), so an example on the runtime would link two copies of this crate. Left: the
 // command line, the directory walk and reads, the clock, and a scope of N threads.
 use std::path::PathBuf;
 use std::time::Instant;

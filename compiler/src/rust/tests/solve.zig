@@ -93,6 +93,10 @@ pub fn accepts(source: []const u8) !bool {
     return (try told(run(.flow, .{}, source))).accepted;
 }
 
+pub fn acceptsIn(edition: Edition, source: []const u8) !bool {
+    return (try told(run(.flow, .{ .edition = edition }, source))).accepted;
+}
+
 /// The same for a crate of the 2024 edition and `dep`, of an older one.
 pub fn acceptsFrom(dep: []const u8, source: []const u8) !bool {
     return (try told(run(.flow, .{ .dep = dep, .older = .rust2021 }, source))).accepted;
@@ -2821,7 +2825,10 @@ test "rust.names found names leave scoped names and pattern bindings alone" {
     table.row("fn f()->N{N} mod a{pub type N=u8;} mod b{pub const N:u8=7;}", null);
     table.row("fn f(_:Array<WIDTH>){} struct Array<const N:usize>; mod a{pub const WIDTH:usize=7;}", null);
     table.row("fn f()->u8{pick()} mod a{pub fn pick()->u8{1}} mod b{pub use crate::a::pick;}", null);
-    table.row("fn f()->u8{pick()} mod a{pub(self) fn pick()->u8{1}}", error.NameFault);
+    table.row("fn f()->u8{pick()} mod a{pub(self) fn pick()->u8{1}}", null);
+    table.row("fn f()->u8{pick()} mod a{pub(self) use crate::original as pick;} fn original()->u8{1}", error.NameFault);
+    // No mark makes a function private in this edition.
+    table.row("fn f()->u8{pick()} mod a{pub(self) fn pick()->u8{1}}", null);
     table.row("fn f()->u8{pick()} mod a{pub(crate) fn pick()->u8{1}}", null);
     table.row("fn f()->u8{pick()} mod a{pub fn pick()->u8{1}} mod b{#[deprecated] pub fn pick()->bool{true}}", null);
     table.row("fn f()->u8{pick()} mod a{pub fn original()->u8{1}} mod b{#[doc(hidden)] pub use crate::a::original as pick;}", error.NameFault);
@@ -3006,12 +3013,12 @@ test "rust.names the writer's edition and resolved crate decide which macros may
     };
 }
 
-test "rust.names blaze-2027 refuses the same macros from bstd and other dependencies" {
+test "rust.names blaze-2027 refuses the same macros from blaze_runtime and other dependencies" {
     const t = std.testing;
     const Fake = @import("../names/proc.zig").Fake;
     const S = []const u8;
     const names = [_]S{ "main", "test", "path", "var", "__bstd_test_assert_eq", "__bstd_test_assert_ne", "id", "newtype", "format_in", "extra" };
-    for ([_]S{ "bstd", "other" }) |provider| {
+    for ([_]S{ "blaze_runtime", "other" }) |provider| {
         var arena = std.heap.ArenaAllocator.init(t.allocator);
         defer arena.deinit();
         const a = arena.allocator();

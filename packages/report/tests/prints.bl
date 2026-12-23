@@ -1,4 +1,4 @@
-//! The guard of the one writer (bstd's `Out`, the grant `main` names): std's `println!`,
+//! The guard of the one writer (the runtime's `Out`, the grant `main` names): std's `println!`,
 //! `print!`, `eprintln!` and `eprint!` panic when their stream's reader is gone
 //! (`blaze --version | head -1`) and write through ambient stdio, so a command's path writes
 //! through the `Out` it was handed (`out.line(cx, ..)`), whose closed pipe is a typed error.
@@ -86,7 +86,7 @@ fn no_crate_has_more_of_stds_print_macros() -> std::io::Result<()> {
         let row = allowed.get(name.as_str()).copied().unwrap_or(0);
         if found > row {
             wrong.push(format!(
-                "{name} has {found}, its row allows {row}: write through the bstd `Out` the command was handed (std's macros panic when the reader is gone)"
+                "{name} has {found}, its row allows {row}: write through the `Out` the command was handed (std's macros panic when the reader is gone)"
             ));
         } else if found < row {
             wrong.push(format!("{name} has {found} left, its row says {row}: lower the row in tests/prints.txt"));

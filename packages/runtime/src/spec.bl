@@ -21,8 +21,8 @@
 //! joins the key of a run or a test result.
 //!
 //! **How it reaches a program** ([`delivery`], [`read_delivery`]): the parent writes
-//! `bstd spec\n` and the JSON to a pipe the child has as file descriptor 3, and closes it; the
-//! launcher `#[bstd::main]` makes reads it before `main` (see `crate::entry`). `bstd manifest\n`
+//! the runtime spec\n` and the JSON to a pipe the child has as file descriptor 3, and closes it; the
+//! launcher `#[blaze_runtime::main]` makes reads it before `main` (see `crate::entry`). The runtime manifest\n`
 //! there instead asks the program for its manifest and runs nothing.
 //!
 //! Every value is in the allocator its maker names (`A`): the launcher's is the process's
@@ -53,7 +53,7 @@ pub const SPEC_LIMITS: JsonLimits =
     JsonLimits { most_bytes: 1 << 20, most_depth: 8, most_number_len: 24, duplicates: Duplicates::Refuse };
 
 /// The domain of [`RunSpec::digest`].
-const DIGEST_DOMAIN: &str = "bstd.run-spec.v1";
+const DIGEST_DOMAIN: &str = "runtime.run-spec.v1";
 
 /// A grant's name: a parameter of `main`, as written (`data`, `api`, `_`): ASCII letters,
 /// digits and `_`, not starting with a digit, at most [`GrantName::MOST`] bytes; or a `Many`'s
@@ -107,7 +107,7 @@ impl fmt::Display for BadName {
 /// What a grant reaches.
 #[derive(Clone, PartialEq, Eq, Debug)]
 pub enum Scope<A: Allocator> {
-    /// A folder beneath the spec's `dir` (a bstd [`Path`]: relative, no `..`), read only or
+    /// A folder beneath the spec's `dir` (a runtime [`Path`]: relative, no `..`), read only or
     /// read and write.
     Dir { path: String<A>, write: bool },
     /// One network endpoint, `host:port` ([`HostPort`]): connected to, or listened on.
@@ -282,7 +282,7 @@ pub enum SpecError<A: Allocator> {
     /// The JSON does not fit the spec: an unknown field, a missing one, a wrong kind, a name
     /// that is no name; the path and why.
     Shape(ShapeError<A>),
-    /// A version this bstd does not read.
+    /// A version this runtime does not read.
     Version { found: u64 },
 }
 
@@ -294,7 +294,7 @@ impl<A: Allocator> From<ShapeError<A>> for SpecError<A> {
 
 impl<A: Allocator> Show for SpecError<A> {
     fn show<P: Put + ?Sized>(&self, out: &mut P) {
-        out.str("bstd: the run spec: ");
+        out.str("runtime: the run spec: ");
         match self {
             SpecError::NoHeader => {
                 out.str("file descriptor 3 is open but does not start with `bstd spec` or `bstd manifest`: start the \
@@ -708,7 +708,7 @@ fn read_scope<A: Allocator + Clone>(key: &str, at: &Cursor<'_, '_, A>, alloc: A)
             let capability_at = f.cursor("capability")?;
             let capability: String<A> = capability_at.get()?;
             if !crate::grant::narrows_to_device(capability.as_str()) {
-                return Err(capability_at.invalid("capability", &"not one a grant narrows to a device (`bstd::grant::ONE_DEVICE`)"));
+                return Err(capability_at.invalid("capability", &"not one a grant narrows to a device (`blaze_runtime::grant::ONE_DEVICE`)"));
             }
             let device_at = f.cursor("device")?;
             let device: String<A> = device_at.get()?;
@@ -721,7 +721,7 @@ fn read_scope<A: Allocator + Clone>(key: &str, at: &Cursor<'_, '_, A>, alloc: A)
             let capability: String<A> = at.get()?;
             match crate::grant::is_whole_capability(capability.as_str()) {
                 true => Ok(Scope::Whole { capability, device: None }),
-                false => Err(at.invalid("capability", &"not one of bstd's capabilities (`Offers::NAMES`, `grant::BY_MACHINE`)")),
+                false => Err(at.invalid("capability", &"not one of runtime's capabilities (`Offers::NAMES`, `grant::BY_MACHINE`)")),
             }
         }
     }

@@ -46,7 +46,7 @@
       ]
     },
     {
-      "name": "bstd-bl",
+      "name": "runtime-bl",
       "path": "packages/runtime/bl",
       "tier": "required",
       "lang": "bl",
