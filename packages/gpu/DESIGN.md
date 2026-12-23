@@ -2,8 +2,8 @@
 
 ## Today
 
-Connect the kernel types in `packages/gpu/src/lib.rs` and the verifier in
-`packages/gpu-emit/src/verify.rs` to the native compiler.
+Connect the kernel types in `packages/gpu/src/lib.bl` and the verifier in
+`packages/gpu-emit/src/verify.bl` to the native compiler.
 
 Collect device code from each kernel entry instantiated by the host. Share types
 and generic arguments across the boundary. One descriptor carries the entry name,

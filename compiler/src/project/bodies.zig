@@ -61,7 +61,7 @@ pub const Bodies = struct {
     pub fn open(a: A, backing: A, io: Io, home: []const u8, db: *session.Database, first: usize, base: Key, own: []const ?Key, team: Team, front: ?*session.Session) !Bodies {
         const parent = try Io.Dir.openDirAbsolute(io, home, .{});
         defer parent.close(io);
-        const n = db.crates.len;
+        const n = db.crates.unkept.len;
         const keys = try a.alloc(?Key, n);
         @memset(keys, null);
         for (keys[0..first], 0..) |*to, i| to.* = digest(&.{ "library crate", &base, std.mem.asBytes(&@as(u64, i)) });
@@ -427,9 +427,9 @@ pub const Bodies = struct {
     /// Takes everything of crate `i` that is in `Past.fresh` out of it.
     fn move(b: *const Bodies, backing: A, i: usize) !void {
         const db = b.db;
-        if (i < if (db.base) |x| x.crates.len else 0) return;
+        if (i < if (db.base) |x| x.crates.unkept.len else 0) return;
         const id: @import("../rust/ids.zig").Crate = @fromBackingInt(@as(u32, @intCast(i)));
-        const count = db.crates[i].rows.len;
+        const count = db.crates.unkept[i].rows.len;
         var some: [parts.len]bool = @splat(false);
         for (0..count) |j| {
             const x = (kept(db.position(try .init(id, @intCast(j))), db) orelse continue).fresh() orelse continue;
@@ -499,7 +499,7 @@ pub const Bodies = struct {
         const out = try a.alloc(bool, b.keys.len);
         for (out, 0..) |*to, c| to.* = c < b.first;
         var open_crates: std.ArrayList(*const @import("../rust/names/crate.zig").Crate) = .empty;
-        try open_crates.append(a, b.db.crates[i]);
+        try open_crates.append(a, b.db.crates.unkept[i]);
         while (open_crates.pop()) |c| {
             const n = @backingInt(c.options.id);
             if (n >= b.first and out[n]) continue;
@@ -535,7 +535,7 @@ pub const Bodies = struct {
         if (i < b.first) return null;
         const key = b.named(i, part) orelse return null;
         const db = b.db;
-        const count = db.crates[i].rows.len;
+        const count = db.crates.unkept[i].rows.len;
         const old = db.records[i][@backingInt(part)];
         var arena = std.heap.ArenaAllocator.init(backing);
         defer arena.deinit();

@@ -5,7 +5,7 @@ import BlazeModel.blaze_core.world.disk.a_crash_keeps_what_a_barrier_ordered
 import BlazeCore.World.DiskCrash
 
 /-!
-`blaze_core::world::disk` (packages/core/src/world/disk.rs): the disk world's crash
+`blaze_core::world::disk` (packages/core/src/world/disk.bl): the disk world's crash
 theorems, proved over the generated models with the specifications of `DiskMap` (the disk's
 functions as a sorted map of files) and `DiskAllows` (what a cut the disk allows keeps).
 

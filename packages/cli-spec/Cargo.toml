@@ -9,7 +9,7 @@ authors = ["blaze contributors"]
 
 [lib]
 name = "blaze_cli_spec"
-path = "src/lib.rs"
+path = "src/lib.bl"
 doctest = false
 
 [dependencies]

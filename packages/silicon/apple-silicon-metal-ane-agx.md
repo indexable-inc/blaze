@@ -2,7 +2,7 @@
 
 ## Today
 
-The [macOS drivers](src/lib.rs) rely on Apple frameworks.
+The [macOS drivers](src/lib.bl) rely on Apple frameworks.
 Emitting Apple's undocumented AIR would still require its compiler service to turn
 bitcode into GPU instructions. That service is absent on bare metal.
 

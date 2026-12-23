@@ -2,7 +2,7 @@
 
 ## Today
 
-[bstd](/packages/bstd/src/lib.rs) only re-exports other packages. The [runtime](/packages/runtime/src/lib.rs) owns task contexts and capabilities. The [prelude](/packages/prelude/src/lib.rs) names its dependencies directly.
+[bstd](/packages/bstd/src/lib.bl) only re-exports other packages. The [runtime](/packages/runtime/src/lib.bl) owns task contexts and capabilities. The [prelude](/packages/prelude/src/lib.bl) names its dependencies directly.
 
 Use the temporary [facade map](/packages/bstd/facade.txt) when moving callers. Each line pairs an old path with its destination. Match the longest prefix on whole path components and keep the suffix. For example, `bstd::cli::CommandSpec` goes to `blaze_cli::CommandSpec` while `bstd::cli::write_error` goes to `blaze_cli_output::write_error`. Expand grouped imports before lookup. A module assembled from several packages may have only individual item entries.
 

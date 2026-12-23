@@ -12,11 +12,11 @@ repository.workspace = true
 
 [lib]
 name = "harness_native"
-path = "src/lib.rs"
+path = "src/lib.bl"
 
 [[bin]]
 name = "harness-native"
-path = "src/main.rs"
+path = "src/main.bl"
 
 [dependencies]
 # `std`: `ToValue`/`FromValue` for the std `String`/`Vec`/`PathBuf` the app still holds (phase 2 ports them).
@@ -55,16 +55,16 @@ harness-native-ui-view.workspace = true
 harness-native-render.workspace = true
 harness-vt.workspace = true
 harness-proto.workspace = true
-# Learn, the home: courses, spaced memory and the lesson walk (src/app/learn.rs).
+# Learn, the home: courses, spaced memory and the lesson walk (src/app/learn.bl).
 harness-learn.workspace = true
 harness-ghostty-config.workspace = true
 libc.workspace = true
 
-# The Mac's shell (src/window.rs): AppKit's window, events, menus and pasteboard.
+# The Mac's shell (src/window.bl): AppKit's window, events, menus and pasteboard.
 [target.'cfg(target_os = "macos")'.dependencies]
 objc2-app-kit.workspace = true
 
-# The phone's shell (src/ios.rs): UIKit's view, touches and keyboard.
+# The phone's shell (src/ios.bl): UIKit's view, touches and keyboard.
 [target.'cfg(target_os = "ios")'.dependencies]
 objc2-ui-kit.workspace = true
 
@@ -79,7 +79,7 @@ objc2-core-graphics.workspace = true
 objc2-core-foundation.workspace = true
 blaze-dispatch = { path = "../../dispatch" }
 block2.workspace = true
-# The embedded browser's link to its host (src/app/browser.rs).
+# The embedded browser's link to its host (src/app/browser.bl).
 harness-mach.workspace = true
 
 [lints.rust]

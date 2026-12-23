@@ -4,7 +4,7 @@
 
 The [code argument check](/compiler/src/rust/flow/code_param.zig)
 in `compiler/src/rust/flow/code_param.zig` and typed interpolation in
-`packages/text/src/interpolation.rs` still need verification together. A macro ban
+`packages/text/src/interpolation.bl` still need verification together. A macro ban
 is premature while a library needs special access to print or assert a value.
 
 ## Text with holes is a value

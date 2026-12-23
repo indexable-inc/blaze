@@ -28,7 +28,7 @@ pub fn of(b: *Bodies, owner: u32, d: Def) !void {
             const leaves = w.any;
             const sig = if (leaves and generics.modes(q, d)) try q.signature(d) else null;
             const inputs: []const ty.Arg = if (sig) |x| b.ts.items(b.ts.get(x.sig).sig.tys) else &.{};
-            const paths = modes.at(q.db.crates[d.crate], q.bufferOf(d));
+            const paths = modes.at(q.fact(d, .shell), q.bufferOf(d));
             for (try q.active(d, f.params), 0..) |p, i| {
                 var outer = own;
                 if (i + 1 < inputs.len) {
@@ -199,13 +199,13 @@ const Walk = struct {
             .bound_outlives => |x| try w.name(x.lifetime, what),
             inline .ty_ptr, .ty_paren, .ty_unsafe_binder, .ty_pattern, .ty_via => |x| try w.node(x.ty, what),
             inline .ty_slice, .ty_array => |x| try w.node(x.elem, what),
-            inline .ty_tuple, .ty_union => |x| try w.list(x.elems, what),
+            inline .ty_record, .ty_tuple, .ty_union => |x| try w.list(x.elems, what),
             inline .ty_impl, .ty_dyn => |x| try w.list(x.bounds, what),
             .ty_fn => |x| {
                 try w.list(x.params, inner);
                 try w.node(x.ret, inner);
             },
-            .param => |x| try w.node(x.ty, what),
+            inline .field, .param => |x| try w.node(x.ty, what),
             .paren_args => |x| {
                 try w.list(x.inputs, inner);
                 try w.node(x.output, inner);

@@ -180,43 +180,22 @@ fn scaled(f: *const F, h: u32, loop: Loop, block: u32) ?Scale {
 /// k*(i+s) = k*i + k*s in Z/2^64. Insert the scaled offset phi
 /// before the header's original phis. Virtual IDs are resolved once.
 fn materialize(a: A, f: *F, scratch: A, plan: Scale) !void {
-    const end: u32 = @intCast(f.insts.len);
-    const map = try scratch.alloc(u32, end + 3);
-    defer scratch.free(map);
+    var edits: @import("rewrite.zig") = .{ .a = scratch, .base = f.insts.len };
+    defer edits.deinit();
+    const blocks = f.blocks.items;
+    const initial = try edits.emit(ssa.Inst.makeConst(.u64, plan.base));
+    const delta = try edits.emit(ssa.Inst.makeConst(.u64, plan.delta));
+    try edits.stage(blocks[plan.loop.pre].inst_end - 1, .insert);
+    const phi = try edits.emit(.{ .op = .phi, .ty = .u64, .lhs = @intCast(f.phi_incomings.items.len), .rhs = 2, .aux = plan.header });
+    try edits.stage(blocks[plan.header].inst_start + 1, .insert);
+    const next = try edits.binary(.add, phi, delta);
+    try edits.stage(blocks[plan.loop.latch].inst_end - 1, .insert);
+    edits.move = .{ .old = plan.id, .to = phi };
     try f.phi_incomings.ensureUnusedCapacity(a, 2);
-    var out: std.MultiArrayList(ssa.Inst) = .{};
-    try out.setCapacity(a, end + 3);
-    for (f.blocks.items, 0..) |*b, block| {
-        const start = b.inst_start;
-        b.inst_start = @intCast(out.len);
-        for (start..b.inst_end) |i| {
-            if (block == plan.header and i == start + 1) {
-                map[plan.id] = @intCast(out.len);
-                out.appendAssumeCapacity(.{ .op = .phi, .ty = .u64, .lhs = @intCast(f.phi_incomings.items.len), .rhs = 2, .aux = plan.header });
-            }
-            if (i == b.inst_end - 1) {
-                if (block == plan.loop.pre) {
-                    map[end] = @intCast(out.len);
-                    out.appendAssumeCapacity(ssa.Inst.makeConst(.u64, plan.base));
-                    map[end + 1] = @intCast(out.len);
-                    out.appendAssumeCapacity(ssa.Inst.makeConst(.u64, plan.delta));
-                }
-                if (block == plan.loop.latch) {
-                    map[end + 2] = @intCast(out.len);
-                    out.appendAssumeCapacity(.{ .op = .add, .ty = .u64, .lhs = plan.id, .rhs = end + 1 });
-                }
-            }
-            if (i == plan.id) continue;
-            map[i] = @intCast(out.len);
-            out.appendAssumeCapacity(f.insts.get(i));
-        }
-        b.inst_end = @intCast(out.len);
-    }
-    f.phi_incomings.appendAssumeCapacity(.{ .block = plan.loop.pre, .value = end });
-    f.phi_incomings.appendAssumeCapacity(.{ .block = plan.loop.latch, .value = end + 2 });
-    f.insts.deinit(a);
-    f.insts = out;
-    @import("remap.zig").values(f, map);
+    try edits.prepare(a, f);
+    f.phi_incomings.appendAssumeCapacity(.{ .block = plan.loop.pre, .value = initial });
+    f.phi_incomings.appendAssumeCapacity(.{ .block = plan.loop.latch, .value = next });
+    edits.apply(f);
 }
 
 pub fn run(a: A, f: *F, scratch: A) !bool {

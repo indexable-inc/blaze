@@ -10,6 +10,10 @@ license.workspace = true
 rust-version.workspace = true
 repository.workspace = true
 
+[package.metadata.blaze]
+call-grant = "grant::Grant"
+call-context = "Cx"
+
 [lib]
 doctest = false
 

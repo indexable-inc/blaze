@@ -26,7 +26,7 @@ pub fn check(q: anytype, d: Def) query.Error!void {
 
 /// Whether the crate of `d` has a macro that did not run.
 pub fn waits(q: anytype, d: Def) bool {
-    const all = q.db.crates;
+    const all = q.db.crates.inReuseKey();
     if (comptime !@hasDecl(std.meta.Child(std.meta.Elem(@TypeOf(all))), "faults")) return false;
     return for (all[d.crate].faults()) |f| {
         if (f.code == .gap) break true;

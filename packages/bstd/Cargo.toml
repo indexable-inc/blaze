@@ -10,13 +10,13 @@ license.workspace = true
 rust-version.workspace = true
 repository.workspace = true
 
+[package.metadata.blaze]
+call-grant = "grant::Grant"
+call-context = "Cx"
+
 [lib]
 name = "bstd"
 doctest = false
-
-[[example]]
-name = "git_prompt"
-required-features = ["git"]
 
 [dependencies]
 blaze-actors.workspace = true
