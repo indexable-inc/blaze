@@ -236,3 +236,11 @@ test "rust.sealed a recursive field does not hide a missing sibling bound" {
     try pair.check(need ++ "fn f() { need::<dep::Good>(); }", null, null);
     try pair.check(need ++ "fn f() { need::<dep::Outer>(); }", .unsatisfied_bound, null);
 }
+
+test "rust.sealed a missing method names the field that lacks its trait" {
+    const pair: Pair = .{ .dep =
+        \\#[blaze::given(duplicate)] trait Duplicate { fn dup(&self) -> Self; }
+        \\struct Record { file: u8 }
+    , .field = "file" };
+    try pair.check("use dep::Duplicate; fn f(x: dep::Record) { let y = x.dup(); }", .unsatisfied_bound, null);
+}

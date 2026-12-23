@@ -1235,6 +1235,32 @@ fn select(c: anytype, e: Expr, x: Method, initial: T) !T {
             }
         }
     }
+    // Failed receiver probes roll back their types. Reconstruct a unique
+    // field obligation only after inherent and imported methods lost.
+    if (comptime @hasDecl(@TypeOf(c.q.*), "recipe") and @hasField(@TypeOf(c.*), "scope")) {
+        const parents = try assoc.inScope(c, e, x.name);
+        for (chain.items.items) |base| {
+            const k = c.ts.get(base);
+            if (k != .adt) continue;
+            var missing: ?solver.Result = null;
+            for (parents) |tr| {
+                const op = c.q.recipe(tr, k.adt.def) orelse continue;
+                const self = ty.Arg.of(.ty, base);
+                const args = try c.ts.list(if (op == .compare) &.{ self, self } else &.{self});
+                if ((try c.q.generics(tr)).count() != c.ts.items(args).len) continue;
+                const snap = c.table.snapshot();
+                defer c.table.rollback(snap);
+                const result = try s.prove(try s.traitGoal(tr, args));
+                if (result.field == null) continue;
+                if (missing != null) return c.fault(e, .no_method, initial, .err);
+                missing = result;
+            }
+            if (missing) |result| {
+                const goal: Goal = .{ .at = e, .pred = result.failed.? };
+                return goal.missingField(c, result.field.?, result);
+            }
+        }
+    }
     return c.fault(e, .no_method, initial, .err);
 }
 

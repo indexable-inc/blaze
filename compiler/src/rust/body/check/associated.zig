@@ -190,7 +190,7 @@ pub fn headed(c: anytype, env: T, tr: Def, self: T) !bool {
     return false;
 }
 
-fn inScope(c: anytype, at: Expr, name: ids.Symbol) ![]const Def {
+pub fn inScope(c: anytype, at: Expr, name: ids.Symbol) ![]const Def {
     // Only a block with its own items answers here.
     const block = c.q.traitsInScope(c.b.expr_origins[@backingInt(at)].place);
     const cached = try c.method_names.getOrPut(c.a, .{ .scope = if (block.len == 0) null else block.ptr, .name = name });
