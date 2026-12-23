@@ -138,3 +138,23 @@ test "rust.sealed Rust 2021 field privacy survives macro expansion at either cal
         try pair.check("fn f(x: dep::X) -> usize { dep::hidden!(x) }", .private, null);
     }
 }
+
+test "rust.sealed a tuple constructor stays protected through an alias" {
+    const dep = "mod m { sealed struct Id(usize); } pub use m::Id as Key;";
+    const pair: Pair = .{ .dep = dep };
+    try pair.check("use dep::Key; fn number(x: Key) -> usize { let Key(n) = x; n }", null, null);
+    try pair.check("use dep::Key; fn f() { let _make = Key; }", .sealed_field, null);
+    const rust_user: Pair = .{ .dep = dep, .to = .rust2021 };
+    try rust_user.check("use dep::Key; fn keep(x: Key) -> Key { x }", null, null);
+    try t.expectError(error.NameFault, rust_user.check("use dep::Key; fn f() { let _id = Key(1); }", null, null));
+}
+
+test "rust.sealed a Rust module keeps its private names and restricted exports" {
+    const dep = "mod inner { pub struct X { pub n: usize } } pub use inner::X; pub(crate) const N: usize = 1;";
+    for ([_]Edition{ .rust2021, .blaze2027 }) |to| {
+        const pair: Pair = .{ .dep = dep, .from = .rust2021, .to = to };
+        try pair.check("fn f() -> dep::X { dep::X { n: 0 } }", null, null);
+        try t.expectError(error.NameFault, pair.check("use dep::inner::X;", null, null));
+        try t.expectError(error.NameFault, pair.check("use dep::N;", null, null));
+    }
+}
