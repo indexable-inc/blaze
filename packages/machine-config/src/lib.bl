@@ -70,9 +70,6 @@ fn valid(item: Item<'_>) -> bool {
     }
 }
 
-fn ancestor(a: &str, b: &str) -> bool {
-    b.strip_prefix(a).is_some_and(|tail| tail.starts_with('/'))
-}
 
 pub struct Machine<'a, const N: usize> {
     entries: blaze_fixed::FixedVec<Definition<'a>, N>,
@@ -100,7 +97,7 @@ impl<'a, const N: usize> Machine<'a, N> {
             let a = old.item.key();
             let b = item.key();
             if a == b || matches!((a, b), (Key::Path(x), Key::Path(y))
-                if ancestor(x, y) || ancestor(y, x))
+                if overlaps(x, y))
                 || matches!((old.item, item), (Item::User { uid: x, .. }, Item::User { uid: y, .. }) if x == y)
             {
                 return Err(Error::Conflict(*old, next));
@@ -112,6 +109,28 @@ impl<'a, const N: usize> Machine<'a, N> {
 
     pub fn validate(self) -> Result<(), Error<'a>> {
         for d in self.entries() {
+            // Reserve the directories populated by each renderer. A link
+            // replacing a parent would redirect writes outside that tree.
+            let roots: &[&str] = match d.item {
+                Item::User { .. } => &["etc/sysusers.d"],
+                Item::Setting { .. } => &["etc/sysctl.d"],
+                Item::Service { .. } => &["etc/systemd/system", "Library/LaunchDaemons"],
+                Item::Program { .. } | Item::File { .. } | Item::Link { .. } => &[],
+            };
+            for other in self.entries() {
+                if let Key::Path(p) = other.item.key() {
+                    for root in roots {
+                        if overlaps(p, root) { return Err(Error::Conflict(*d, *other)); }
+                    }
+                }
+                if let (Key::Setting(a, x), Key::Setting(b, y)) = (d.item.key(), other.item.key()) {
+                    if a != b && a.bytes().chain([b'.']).chain(x.bytes())
+                        .eq(b.bytes().chain([b'.']).chain(y.bytes()))
+                    {
+                        return Err(Error::Conflict(*d, *other));
+                    }
+                }
+            }
             if let Item::Service { program, user, .. } = d.item {
                 if !matches!(self.get(Key::Path(program)), Some(Item::Program { .. })) {
                     return Err(Error::Missing(*d, Key::Path(program)));
@@ -123,6 +142,15 @@ impl<'a, const N: usize> Machine<'a, N> {
         }
         Ok(())
     }
+}
+
+fn overlaps(a: &str, b: &str) -> bool {
+    let mut left = a.split('/');
+    let mut right = b.split('/');
+    while let (Some(x), Some(y)) = (left.next(), right.next()) {
+        if !x.eq_ignore_ascii_case(y) { return false; }
+    }
+    true
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -150,3 +178,6 @@ pub fn plan<'m, 'a: 'm, const N: usize>(now: &'m Machine<'a, N>, wanted: &'m Mac
 
 mod switch;
 pub use switch::{Action, Apply, Failure, Generations};
+
+mod platform;
+pub use platform::{Backend, Effect, Host, ImageError, Os, OutputError, image};

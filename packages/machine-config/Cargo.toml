@@ -6,3 +6,8 @@ publish = false
 
 [dependencies]
 blaze-fixed.workspace = true
+blaze-own.workspace = true
+blaze-tar.workspace = true
+
+[dev-dependencies]
+blaze-own = { workspace = true, features = ["testing"] }
