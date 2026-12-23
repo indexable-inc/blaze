@@ -868,8 +868,8 @@ test "rust.mono overlapping task loans carry no atomic reference count" {
     try std.testing.expect(view.functions.items.len != 0);
     for (view.functions.items) |*f| {
         for (f.insts.items(.op)) |op| {
-            try std.testing.expect(@intFromEnum(op) < @intFromEnum(@TypeOf(op).atomic_load) or
-                @intFromEnum(op) > @intFromEnum(@TypeOf(op).atomic_fence));
+            try std.testing.expect(@backingInt(op) < @backingInt(@TypeOf(op).atomic_load) or
+                @backingInt(op) > @backingInt(@TypeOf(op).atomic_fence));
         }
     }
     const image = try @import("../../codegen/aarch64.zig").compileForTest(a, &product.module);
