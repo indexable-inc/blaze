@@ -177,6 +177,11 @@ pub fn evaluate(a: A, io: Io, cell: Cell) !Result {
         project_status = answer.status;
         run.input = answer.input;
     }
+    return execute(a, io, cell, run, decl, expr, project_status, &out, &rendered);
+}
+
+fn execute(a: A, io: Io, cell: Cell, options: commands.RunOptions, decl: ?S, expr: S, project_status: u8, out: *Io.Writer.Allocating, rendered: *Io.Writer.Allocating) !Result {
+    var run = options;
     run.output = if (!cell.stream_stdout and decl == null and @import("builtin").os.tag != .windows) try capture(a, io, run.build.dir) else null;
     defer if (run.output) |file| file.close(io);
     const result = if (decl != null) commands.checkRows(io, run.build.dir, .kept, &out.writer, null, true) else commands.run(io, run, &.{}, &out.writer);
