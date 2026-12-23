@@ -20,8 +20,10 @@ library. Edition selection is per package, including dependencies.
 
 ## What belongs in an edition
 
-New features work in every edition. Only a change that alters or rejects valid Rust belongs
-here. See [what an edition may change](contextual-traits.md#what-an-edition-may-change).
+The best design we know, with no duty to look like Rust. Only Rust editions keep Rust's meaning.
+A feature that cannot change valid Rust may work in every edition too. See the
+[philosophy](../../philosophy.md#2-rust-always-works-and-blaze-is-its-own-language) and
+[how the two mix](contextual-traits.md#what-an-edition-may-change).
 
 ## Safe by default
 
@@ -97,8 +99,8 @@ Three tests decide what goes in:
 
 1. **Write what informs.** A mark stays only if it tells the reader something the checker could
    not tell them more cheaply.
-2. **Infer inside, declare at the border.** Effects, views and contexts are inferred for private
-   functions and written on every `pub` one.
+2. **Infer everywhere, and show it when asked.** Effects, views and contexts may be left out of
+   any function. The editor and one command show the full signature.
 3. **Each addition deletes something**: a pattern, a crate or a tool people use today.
 
 ## The changes
@@ -330,7 +332,7 @@ With live patching for redefinition, the tool and the code base are one language
 - **Unions hold concrete types only** until a sound rule for parameters exists.
 - **Handles need no mark at the use**; the off switch is an effect.
 - **Capabilities are explicit.** Bind a provider with `with`.
-- **The syntax is otherwise Rust's.**
+- **Rust's syntax stays where nothing better is known**, not because it is Rust's.
 - **bstd's extern name is `std`** (2026-11-16, [std](std.md#the-blaze-edition-opting-in),
   [toolchain](toolchain.md)): blaze gives the crate bstd under that one name with no manifest
   line; `bstd::..` is a finding whose fix rewrites it to `std::..`.
