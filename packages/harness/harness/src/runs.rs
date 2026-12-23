@@ -43,7 +43,7 @@ struct Live {
 struct RunGuard {
     id: String,
     live: Arc<Live>,
-    child: crate::daemon::WatchedChild<std::process::Child>,
+    child: crate::daemon::WatchedChild,
 }
 
 impl Drop for RunGuard {
