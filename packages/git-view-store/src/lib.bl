@@ -1,0 +1,114 @@
+//! Run inside store::with_store. Git imports and saves are external edits,
+//! always published open. A stale read retries instead of overwriting an edit.
+//! The commit body is the imported log message, retaining every parent and
+//! extension header. Definition spellings include the gaps and final tail.
+#![forbid(unsafe_code)]
+
+#[derive(Debug)]
+pub enum Error {
+    Disk(store::Error),
+    Transaction(code_store::Error),
+    Identity,
+    Scratch,
+    Metadata,
+    Mode,
+}
+
+pub struct Branch<'a, 's> {
+    pub cx: &'a runtime::Cx,
+    pub store: &'a store::Store<'s>,
+    pub snapshot: &'a code_store::Snapshot<'a>,
+    // Fresh ids reserved by the caller, disjoint across writers.
+    pub fresh: &'a [code_store::Id],
+    pub author: &'a [u8],
+    pub message: &'a [u8],
+    pub changes: &'a mut [code_store::Change],
+    pub rows: &'a mut [code_store::Row],
+    pub guesses: &'a mut [code_store::Id],
+}
+
+pub struct Receipt {
+    pub landing: code_store::Landing,
+    pub allocated: usize,
+    pub guesses: usize,
+}
+
+fn intern(db: &store::Store<'_>, item: git_view::Item<'_>) -> Result<code_store::Value, Error> {
+    code_store::disk::intern(db, item.path, item.name, item.place, item.bytes, item.mode)
+        .map_err(Error::Disk)
+}
+
+impl git_view::Transactions for Branch<'_, '_> {
+    type Receipt = Receipt;
+    type Failure = Error;
+
+    fn submit(&mut self, branch: &str, read: git_view::Root, original: Option<&[u8]>,
+        edits: &git_view::Delta<'_, '_>) -> Result<Receipt, Error>
+    {
+        let head = self.store.root(branch).map_err(Error::Disk)?;
+        if head != read || self.snapshot.head != read || self.snapshot.read != read {
+            return Ok(Receipt { landing: code_store::Landing::Retry(head), allocated: 0, guesses: 0 });
+        }
+        let mut allocated = 0;
+        let mut guesses = 0;
+        let changes = self.changes.get_mut(..edits.changes.len()).ok_or(Error::Scratch)?;
+        for (out, change) in changes.iter_mut().zip(edits.changes.iter()) {
+            let id = match change.previous {
+                Some(index) => {
+                    let value = intern(self.store, *edits.old.get(index).ok_or(Error::Identity)?)?;
+                    let mut found = self.snapshot.rows.iter().filter(|row| row.value == Some(value));
+                    let id = found.next().ok_or(Error::Identity)?.id;
+                    if found.next().is_some() {
+                        return Err(Error::Identity);
+                    }
+                    id
+                }
+                None => {
+                    let id = *self.fresh.get(allocated).ok_or(Error::Scratch)?;
+                    if self.snapshot.rows.iter().any(|r| r.id == id) {
+                        return Err(Error::Identity);
+                    }
+                    allocated += 1;
+                    id
+                }
+            };
+            if change.evidence == Some(git_view::Evidence::Guess) {
+                *self.guesses.get_mut(guesses).ok_or(Error::Scratch)? = id;
+                guesses += 1;
+            }
+            let edit = match change.next {
+                None => code_store::Edit::Remove,
+                Some(i) => code_store::Edit::Put(intern(self.store, *edits.new.get(i).ok_or(Error::Identity)?)?),
+            };
+            *out = code_store::Change { id, edit };
+        }
+        changes.sort_unstable_by_key(|c| c.id);
+        for pair in changes.windows(2) {
+            if let [a, b] = pair {
+                if a.id == b.id {
+                    return Err(Error::Identity);
+                }
+            }
+        }
+        let (author, message) = match original {
+            None => (self.author, self.message),
+            Some(raw) => {
+                let author = raw.split(|&b| b == b'\n').find_map(|line| line.strip_prefix(b"author "))
+                    .ok_or(Error::Metadata)?;
+                (author, raw)
+            }
+        };
+        let tx = code_store::Transaction {
+            read, changes,
+            author: self.store.put(author).map_err(Error::Disk)?,
+            message: self.store.put(message).map_err(Error::Disk)?,
+        };
+        // No concurrent changes can exist at the checked head.
+        let mut checks = [];
+        let proposal = self.snapshot.propose(&tx, &[], self.rows, &mut checks, &mut [])
+            .map_err(Error::Transaction)?;
+        let append = proposal.verdict(code_store::Verdict::Open).ok_or(Error::Identity)?;
+        let landing = code_store::disk::land(self.cx, self.store, branch, &append).map_err(Error::Disk)?;
+        Ok(Receipt { landing, allocated, guesses })
+    }
+}
