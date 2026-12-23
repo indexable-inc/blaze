@@ -156,7 +156,7 @@ pub const Stored = struct {
     lens: [columns.len]u32,
     /// What the columns ask of the arguments. Null for a body that only one instance has, which asks the columns.
     questions: ?*const questions.Questions = null,
-    /// `bytes` are in the memory of `Database.passing`. The job of the instance frees them, see `Queue.prepare`, and
+    /// `bytes` are in the memory of `Database.passing`: one instance needs them. Its job frees them, see `Queue.prepare`, and
     /// they are empty from then on. A record lane that makes the instance before does not: the program can still want its own.
     passed: bool = false,
     /// The file that has `bytes`, with numbers of its own. No image has one.

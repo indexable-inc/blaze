@@ -17,7 +17,10 @@ pub const Made = struct { body: *const Stored, signature: ty.FnShape };
 /// `body` as a function of its own under `key`.
 fn made(queue: anytype, key: T, body: g.Body, flags: ty.SigFlags) !void {
     const stored = try queue.a.create(Stored);
-    stored.* = try .of(queue.a, queue.a, queue.scratch, body, &.{});
+    // Only its own job opens it, but in a constant every call does, and a record lane leaves nothing.
+    const passing = if (queue.program == null and queue.asks == null) if (queue.q.db.passing) |p| if (p.last()) p.until.readers.of(.soon) else null else null else null;
+    stored.* = try .of(queue.a, passing orelse queue.a, queue.scratch, body, &.{});
+    stored.passed = passing != null;
     try queue.made.put(queue.a, key, .{ .body = stored, .signature = try signature(queue, &stored.head, T.no_args, flags) });
     queue.origins.made.made(queue.q.reads, key);
 }
