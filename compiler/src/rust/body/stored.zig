@@ -248,7 +248,7 @@ pub fn dismiss(db: *CrateDatabase) void {
 /// Computes the answer of the topic `checked`.
 pub fn compute(q: *Worker, d: Def) query.Error!query.Stored {
     // Who keeps what a check read has to run it.
-    if (q.reads == null) if (q.db.recordOf(d)) |record| if (try record.miss(?Checked.Kept, Checked.Kept.read(record, q.a, d.index))) |found| {
+    if (q.reads == null) if (q.db.recordOf(d, .checked)) |record| if (try record.miss(?Checked.Kept, Checked.Kept.read(record, q.a, d.index))) |found| {
         for (found.expects) |x| try q.expectOf(d, x.def, x.ty);
         const out = try q.a.create(Checked);
         out.* = .{ .body = found };

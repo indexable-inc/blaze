@@ -70,6 +70,8 @@ pub const Table = struct {
     waiting: std.ArrayList(?Edge) = .empty,
     /// Checked bodies and graphs that were computed here, not mapped with an image.
     bodies: std.atomic.Value(u32) = .init(0),
+    /// Those that a file had.
+    read: std.atomic.Value(u32) = .init(0),
 
     pub const width = std.meta.fieldNames(Topic).len;
     const Slot = struct { state: *State, view: **const anyopaque };
@@ -120,6 +122,7 @@ pub const Table = struct {
         w.view(Table, at).lock = .{};
         w.view(Table, at).waiting = .empty;
         w.view(Table, at).bodies = .init(0);
+        w.view(Table, at).read = .init(0);
         w.point(at + @offsetOf(Table, "pages"), pages);
     }
 
@@ -304,7 +307,7 @@ pub fn ask(q: anytype, d: Def, comptime topic: Topic, comptime compute: anytype)
                 };
                 view.* = value;
                 slot.view.* = @ptrCast(view);
-                if (T == query.Stored and value.final and !value.mapped) _ = table.bodies.fetchAdd(1, .monotonic);
+                if (T == query.Stored and value.final) _ = (if (value.mapped) &table.read else &table.bodies).fetchAdd(1, .monotonic);
                 whole = list.len == 0 and (T != query.Stored or value.final);
                 publish(state, if (T == query.Stored and !value.final) vacant else if (list.len == 0) ready else noisy);
                 return view;

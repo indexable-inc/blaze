@@ -393,6 +393,8 @@ pub const Options = struct {
     limit: u32 = 300,
     /// Scores also the crates whose build scripts and macros have not run, which then fail for that.
     without_outputs: bool = false,
+    /// Where the checked bodies and graphs of earlier scores lie, and those of this one go. Null: each is made.
+    bodies: ?S = null,
 };
 
 pub fn run(a: A, io: Io, opts: Options, w: *Io.Writer) !u8 {
@@ -427,6 +429,7 @@ pub fn run(a: A, io: Io, opts: Options, w: *Io.Writer) !u8 {
     try w.flush();
     var workers: parts.Workers = try .init(a, io, corpus, dir, stage, opts.limit, all.len, w);
     workers.target = opts.target;
+    workers.bodies = opts.bodies;
     if (since) |*s| workers.unless = try choose(a, s, all, covered(stage));
     try parts.score(a, &workers, chosen[0].base, all, opts.jobs, opts.limit, w, &report.table);
     const wall = now() - start;

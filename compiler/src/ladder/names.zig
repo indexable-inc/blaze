@@ -124,6 +124,9 @@ pub const Result = struct {
     peak: u64 = 0,
     /// Where a scoring worker says which rung it is on.
     slot: ?*parts.Slot = null,
+    /// Checked bodies and graphs of the crates above the library: made, and read from `--bodies`.
+    made: u32 = 0,
+    read: u32 = 0,
     sites: std.AutoHashMapUnmanaged(usize, S) = .empty,
 
     /// Whether it cannot be built with these features.
@@ -284,6 +287,7 @@ const Lane = struct {
     stage: Stage,
     part: ?*parts.Part = null,
     store: ?*stored.Store = null,
+    kept: ?*stored.Kept = null,
 
     /// After a crate that got no memory, which can have stopped halfway in any of these.
     fn empty(l: *Lane) void {
@@ -466,7 +470,17 @@ const Lane = struct {
         db.passing = .{ .until = .{ .readers = .{ .a = l.scratch.child_allocator, .judged = judged, .programs = programs } } };
         defer @import("../rust/flow/stored.zig").empty(&db);
         defer @import("../rust/body/stored.zig").empty(&db);
-        try items.score(&p.front, &db, keep, l.scratch.child_allocator, targets, l.stage, l.target, l.team, l.keys);
+        const backing = l.scratch.child_allocator;
+        var bodies: ?@import("../project/bodies.zig").Bodies = if (l.kept) |k| (if (opens) try k.open(a, backing, &p, &db, l.library.?.front.crates.items.len, l.team) else null) else null;
+        defer if (bodies) |*b| b.close();
+        try items.score(&p.front, &db, keep, backing, targets, l.stage, l.target, l.team, l.keys);
+        if (bodies) |*b| try l.kept.?.keep(backing, b, l.team);
+        r.made = db.memo.bodies.load(.monotonic);
+        r.read = db.memo.read.load(.monotonic);
+        if (r.slot) |slot| {
+            slot.made += r.made;
+            slot.read += r.read;
+        }
     }
 };
 
@@ -697,7 +711,7 @@ pub fn runStage(_: A, io: Io, roots: []const S, opts: Options, stage: Stage, w: 
 }
 
 /// Scores what a parent asked for in `dir`.
-pub fn work(a: A, io: Io, corpus: S, dir: S, jobs: u32, stage: Stage, target: S) !u8 {
+pub fn work(a: A, io: Io, corpus: S, dir: S, jobs: u32, stage: Stage, target: S, bodies: ?S) !u8 {
     var part = try parts.Part.open(a, io, dir, stage);
     const watch = try std.Thread.spawn(.{}, parts.Part.watch, .{&part});
     defer {
@@ -706,7 +720,7 @@ pub fn work(a: A, io: Io, corpus: S, dir: S, jobs: u32, stage: Stage, target: S)
     }
     var buffer: [512]u8 = undefined;
     var discard = Io.Writer.Discarding.init(&buffer);
-    _ = try execute(io, &.{corpus}, .{ .top = 0, .jobs = jobs, .unlocked = true, .target = target }, stage, &discard.writer, &part);
+    _ = try execute(io, &.{corpus}, .{ .top = 0, .jobs = jobs, .unlocked = true, .target = target, .bodies = bodies }, stage, &discard.writer, &part);
     if (part.failed) |err| return err;
     return 0;
 }
@@ -954,7 +968,9 @@ fn execute(io: Io, roots: []const S, opts: Options, stage: Stage, w: *Io.Writer,
     var shared: ?Shared = if (base_library != null and packages.items.len != 1) try .init(a, io, &base_library.?.front, .within(try @import("../accel/platform.zig").available(io))) else null;
     defer if (shared) |*s| s.deinit();
     var files_of: ?stored.Store = if (opts.stored) |at| try .init(a, io, at, base_library.?.front.crates.items, &budget, w) else null;
+    var kept: ?stored.Kept = if (opts.bodies) |at| try .init(a, backing, io, at, base_library.?.front.crates.items, 24 << 30) else null;
     for (lanes, 0..) |*lane, i| {
+        lane.kept = if (kept) |*x| x else null;
         lane.store = if (files_of) |*x| x else null;
         lane.unlocked = opts.unlocked or opts.stored != null;
         // One package runs on the calling thread, so it may use the pool itself.
@@ -981,6 +997,15 @@ fn execute(io: Io, roots: []const S, opts: Options, stage: Stage, w: *Io.Writer,
     const elapsed = now() - start;
 
     if (part != null) return 0;
+    if (kept != null) {
+        var made: usize = 0;
+        var read: usize = 0;
+        for (results) |*r| {
+            made += r.made;
+            read += r.read;
+        }
+        try w.print("{d} checked bodies and graphs were made, and {d} read from the store\n", .{ made, read });
+    }
     if (files_of) |*x| {
         for (packages.items, results) |pkg, r| if (r.failed) |err| try w.print("stored: {s} was not made: {t}\n", .{ path.basename(pkg.root), err });
         return x.end();

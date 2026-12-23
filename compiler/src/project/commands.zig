@@ -157,7 +157,7 @@ fn load(a: A, io: Io, shared: ?*Library, given: S, target: Target, workers: *poo
         settling = null;
     };
     if (all) |l| if (l.dependencies) |d| if (d.refused) |err| try w.print("the dependencies are read again, because their image is refused: {t}\n", .{err});
-    if (all) |l| if (l.dependencies) |d| for (d.bodies.refused, d.db.crates) |refused, c| if (refused) |err| try w.print("the bodies of {s} are checked again, because their file is refused: {t}\n", .{ c.options.name, err });
+    if (all) |l| if (l.dependencies) |d| for (d.db.crates, 0..) |c, i| if (d.bodies.refusal(i)) |err| try w.print("the bodies of {s} are checked again, because their file is refused: {t}\n", .{ c.options.name, err });
     const mapped = if (above.program) |x| x.db else null;
     if (above.program) |x| if (x.refused) |err| try w.print("the package is read again, because its image is refused: {t}\n", .{err});
     const db = mapped orelse blk: {
@@ -187,8 +187,11 @@ fn load(a: A, io: Io, shared: ?*Library, given: S, target: Target, workers: *poo
 
 /// Leaves the next build what this one found out about the library. The build is done, so a failure only costs time.
 pub fn keep(l: *Library, w: *Io.Writer) void {
-    if (l.dependencies) |d| for (d.db.records, d.db.crates) |record, c| if (record) |r| {
-        const n = r.missed.load(.monotonic);
+    if (l.dependencies) |d| for (d.db.records, d.db.crates) |record, c| {
+        var n: u32 = 0;
+        for (record) |file| if (file) |r| {
+            n += r.missed.load(.monotonic);
+        };
         if (n != 0) w.print("{d} bodies of {s} were checked again, because their file does not fit this compiler; it is written again\n", .{ n, c.options.name }) catch {};
     };
     if (l.keep(general)) |_| {} else |err| w.print("the image of the library is not written: {t}\n", .{err}) catch {};
@@ -687,7 +690,7 @@ test "rust.check a crate is checked again when it, a file it includes or a depen
         defer stored.close();
         const keys = try verdicts.keys(a, &p.plan, p.keys, at, team);
         try t.expectEqual(2, keys.len);
-        for (keys, case[3]) |key, known| try t.expectEqual(known, try stored.has(key));
+        for (keys, case[3]) |key, known| try t.expectEqual(known, try stored.has(verdicts.checkedKey(key)));
         try t.expectEqual(case[4], (try verdicts.judge(a, t.allocator, t.io, &db, try p.crates(a), &p.plan, p.keys, at, null, team, .flow, null)).status());
     }
 }

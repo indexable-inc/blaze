@@ -36,10 +36,7 @@ pub const Store = struct {
     sums: [3]u64 = @splat(0),
 
     pub fn init(a: A, io: Io, dir: S, library: []const *const rust.names.Crate, budget: *Budget, w: *Io.Writer) !Store {
-        var h = std.crypto.hash.Blake3.init(.{});
-        for (library) |c| h.update(&verdicts.content(c));
-        var out: Store = .{ .io = io, .dir = undefined, .base = undefined, .budget = budget, .w = w };
-        h.final(&out.base);
+        var out: Store = .{ .io = io, .dir = undefined, .base = nameOf(library), .budget = budget, .w = w };
         try Io.Dir.cwd().createDirPath(io, dir);
         out.dir = try Io.Dir.cwd().realPathFileAlloc(io, dir, a);
         return out;
@@ -51,6 +48,69 @@ pub const Store = struct {
         return @intFromBool(s.differs != 0 or s.empty != 0);
     }
 };
+
+/// For a score: bodies that earlier scores left, also those of a compiler with other later stages. Lanes share it.
+pub const Kept = struct {
+    io: Io,
+    dir: S,
+    base: verdicts.Key,
+    /// When this program began. What was used since then stays, so that a store which is too small for all crates has
+    /// the same ones in each score, and not always those that come next.
+    since: i96,
+    limit: u64,
+    /// Bytes in the store, as far as this program knows.
+    size: std.atomic.Value(u64),
+    full: std.atomic.Value(bool) = .init(false),
+    lock: Io.Mutex = .init,
+
+    pub fn init(a: A, backing: A, io: Io, dir: S, library: []const *const rust.names.Crate, limit: u64) !Kept {
+        try Io.Dir.cwd().createDirPath(io, dir);
+        var out: Kept = .{ .io = io, .dir = try Io.Dir.cwd().realPathFileAlloc(io, dir, a), .base = nameOf(library), .since = Io.Clock.real.now(io).nanoseconds, .limit = limit, .size = .init(0) };
+        const store = try (try Io.Dir.cwd().openDir(io, out.dir, .{})).createDirPathOpen(io, ".blaze/store/bodies-1", .{});
+        defer store.close(io);
+        try out.prune(backing, store);
+        return out;
+    }
+
+    fn prune(k: *Kept, backing: A, store: Io.Dir) !void {
+        const now = Io.Clock.real.now(k.io).nanoseconds;
+        const size = try Bodies.prune(k.io, store, backing, now, k.since, try @import("../store/gc.zig").volume(k.io, store), k.limit);
+        k.size.store(size, .monotonic);
+        k.full.store(size >= k.limit, .monotonic);
+    }
+
+    pub fn open(k: *const Kept, a: A, backing: A, p: *Package, db: *session.Database, first: usize, team: Team) !Bodies {
+        return .open(a, backing, k.io, k.dir, db, first, k.base, try keysOf(a, p, .{ .home = k.dir, .base = k.base }, first, team), team, &p.front);
+    }
+
+    pub fn keep(k: *Kept, backing: A, bodies: *const Bodies, team: Team) !void {
+        if (k.full.load(.monotonic)) return;
+        const written = bodies.keep(backing, team) catch |err| return if (err == error.NoSpaceLeft) k.full.store(true, .monotonic) else err;
+        if (k.size.fetchAdd(written.bytes, .monotonic) + written.bytes < k.limit) return;
+        try k.lock.lock(k.io);
+        defer k.lock.unlock(k.io);
+        if (k.size.load(.monotonic) >= k.limit and !k.full.load(.monotonic)) try k.prune(backing, bodies.dir);
+    }
+};
+
+fn nameOf(library: []const *const rust.names.Crate) verdicts.Key {
+    var h = std.crypto.hash.Blake3.init(.{});
+    for (library) |c| h.update(&verdicts.content(c));
+    var out: verdicts.Key = undefined;
+    h.final(&out);
+    return out;
+}
+
+/// By the number of a crate above the library, its key.
+fn keysOf(a: A, p: *Package, at: verdicts.At, first: usize, team: Team) ![]const ?verdicts.Key {
+    const all = try verdicts.keys(a, &p.plan, p.keys, at, team);
+    const own = try a.alloc(?verdicts.Key, p.front.crates.items.len - first);
+    @memset(own, null);
+    for (p.plan.built, all) |built, key| if (built) |c| {
+        own[@backingInt(c.options.id) - first] = key;
+    };
+    return own;
+}
 
 fn giga(n: u64) f64 {
     return @as(f64, @floatFromInt(n)) / 1e9;
@@ -93,12 +153,7 @@ pub fn compare(s: *Store, a: A, backing: A, p: *Package, name: S, first: usize, 
     const shared = p.front.common;
     const layer: ?*session.Common = if (shared != null) try .create(s.budget, std.math.maxInt(usize)) else null;
     defer if (layer) |l| l.destroy();
-    const all = try verdicts.keys(a, &p.plan, p.keys, .{ .home = s.dir, .base = s.base }, team);
-    const own = try a.alloc(?verdicts.Key, p.front.crates.items.len - first);
-    @memset(own, null);
-    for (p.plan.built, all) |built, key| if (built) |c| {
-        own[@backingInt(c.options.id) - first] = key;
-    };
+    const own = try keysOf(a, p, .{ .home = s.dir, .base = s.base }, first, team);
     var runs: [3]Run = undefined;
     var files: usize = 0;
     var bytes: usize = 0;
@@ -111,7 +166,7 @@ pub fn compare(s: *Store, a: A, backing: A, p: *Package, name: S, first: usize, 
         const held = s.budget.used();
         p.front.common = if (i == 1) if (layer) |l| .{ .of = l, .own = shared.?.own } else null else null;
         var db = try p.front.queries(team.size());
-        var bodies: ?Bodies = if (i == 0) null else try .open(a, backing, s.io, s.dir, &db, first, s.base, own, team);
+        var bodies: ?Bodies = if (i == 0) null else try .open(a, backing, s.io, s.dir, &db, first, s.base, own, team, &p.front);
         defer if (bodies) |*b| b.close();
         if (bodies) |b| for (b.refused) |err| if (err) |e| {
             refused = e;
