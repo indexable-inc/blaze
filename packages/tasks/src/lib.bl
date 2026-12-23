@@ -11,6 +11,9 @@
 //! [Turn::select] drops its losing operation. Pin an incomplete frame read
 //! outside the loop and select on a borrow so header bytes survive other events.
 #![forbid(unsafe_code)]
+#![cfg_attr(blaze, feature(lang_items))]
+
+pub mod scope;
 
 #[cfg(test)]
 mod tests {
