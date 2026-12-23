@@ -386,3 +386,34 @@ impl Store<'_> {
         Ok(Absence { object: target, rewritten, removed })
     }
 }
+
+impl Store<'_> {
+    /// One frame per distinct reachable object. The receiver may drop
+    /// frames already verified locally. Finish by pinning the supplied head.
+    pub fn send(self, head: Digest, move sink: impl FnMut(Digest, &[u8]) -> Result<(), Error>) -> Result<(), Error> {
+        self.trace(Some(head), sink)?;
+        Ok(())
+    }
+
+    /// Stage a frame. Only a successful pin validates the entire closure.
+    pub fn receive(self, id: Digest, bytes: &[u8]) -> Result<(), Error> {
+        if blaze_blake3::hash(bytes) != id { return Err(Error::Corrupt); }
+        if !bytes.starts_with(&[0]) { Tree::open(bytes)?; }
+        self.publish(bytes)?;
+        Ok(())
+    }
+
+    /// Attribute a shared object once to each retaining root. Group by
+    /// digest before summing bytes for the union. Excludes orphan objects.
+    pub fn usage(self, move mut emit: impl FnMut(&str, Digest, usize) -> Result<(), Error>) -> Result<(), Error> {
+        if let Some(roots) = self.dir.entries(self.cx, &path("roots")?).map_err(Error::Fs)? {
+            for i in 0..roots.len() {
+                let name = roots.name(i);
+                if name.starts_with('.') { continue; }
+                let head = self.root(name)?.ok_or(Error::Corrupt)?;
+                self.send(head, |id, bytes: &[u8]| emit(name, id, bytes.len()))?;
+            }
+        }
+        Ok(())
+    }
+}
