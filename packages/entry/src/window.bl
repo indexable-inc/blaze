@@ -11,7 +11,7 @@ use alloc::{collections::VecDeque, vec::Vec};
 use core::fmt;
 
 use blaze_runtime::{cx::Cx, hosted::{self, Refused}, io::Io, narrow::Allowed};
-use crate::term::KeyEvent;
+use blaze_output::term::KeyEvent;
 
 /// A window's id.
 #[derive(Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Debug)]

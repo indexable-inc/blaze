@@ -8,6 +8,6 @@ use blaze_entry::entry::Error;
 
 #[blaze_entry::main]
 pub fn main(cx: &Cx, io: Io) -> Result<(), Error> {
-    blaze_entry::out::Out::need(&io)?.line(cx, "Hello, world!")?;
+    blaze_output::out::Out::need(&io)?.line(cx, "Hello, world!")?;
     Ok(())
 }

@@ -451,7 +451,7 @@ fn question(a: std.mem.Allocator, io: std.Io, ci: bool, cmd: Bytes, args: []cons
         return projectCommand(a, io, .{ .check = .{ .dir = o.of, .from = if (o.fresh) .fresh else .kept, .stays = state != null } }, stderr, json, ci);
     }
     if (eq(cmd, "world")) {
-        const o = try commands.WorldOptions.parse(a, args) orelse return usageError(stderr, "usage: blaze world DIR [--bin NAME] [--features A,B | --all-features] [--tests | --both] [--graphs [--reached] | --duplicates]", .{});
+        const o = try commands.WorldOptions.parse(a, args) orelse return usageError(stderr, "usage: blaze world DIR [--bin NAME] [--features A,B | --all-features] [--tests | --both] [--graphs [--reached] | --duplicates | --facts[=KIND] [--definition ID]]", .{});
         return commands.world(io, o, stdout, stderr);
     }
     if (eq(cmd, "test")) {

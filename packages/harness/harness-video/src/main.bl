@@ -41,13 +41,13 @@ use blaze_own::{Alloc, AllocFailure, DropWith, LinearGuard, cap, replace_linear}
 #[cfg(target_os = "macos")]
 use blaze_text::{Put, PutDisplay, Show, Shown, Writes, show_with};
 #[cfg(target_os = "macos")]
-use blaze_entry::clock::Clock as HostClock;
+use blaze_clock::Clock as HostClock;
 #[cfg(target_os = "macos")]
 use blaze_entry::entry::Os;
 #[cfg(target_os = "macos")]
 use blaze_runtime::rt::{Exit, Status};
 #[cfg(target_os = "macos")]
-use blaze_entry::fs::{Content, Dir, Fs, FsError, HomeError, ReadWrite, RemoveAllOpts, TempDirError, Unsynced, WalkError, WalkLimits};
+use blaze_file_system::{Content, Dir, Fs, FsError, HomeError, ReadWrite, RemoveAllOpts, TempDirError, Unsynced, WalkError, WalkLimits};
 #[cfg(target_os = "macos")]
 use blaze_path::PathError;
 #[cfg(target_os = "macos")]
@@ -57,7 +57,7 @@ use blaze_runtime::io::Missing;
 #[cfg(target_os = "macos")]
 use blaze_runtime::mem::Heap;
 #[cfg(target_os = "macos")]
-use blaze_entry::out::{Out, OutError};
+use blaze_output::out::{Out, OutError};
 #[cfg(target_os = "macos")]
 use blaze_runtime::cx::Cx;
 use blaze_runtime::io::Io;
@@ -787,10 +787,10 @@ fn main() -> Exit {
 /// its failure said on standard error, `harness-video: ` first.
 #[cfg(target_os = "macos")]
 fn run(os: &'static Os, cx: &Cx, io: Io, heap: Heap) -> Result<Status, Entry> {
-    let args = blaze_entry::args::Args::need(&io).map_err(Entry::Missing)?;
-    let err = blaze_entry::out::Out::need_err(&io).map_err(Entry::Missing)?;
-    let fs = blaze_entry::fs::Fs::need(&io).map_err(Entry::Missing)?;
-    let clock = blaze_entry::clock::Clock::need(&io).map_err(Entry::Missing)?;
+    let args = blaze_args::Args::need(&io).map_err(Entry::Missing)?;
+    let err = blaze_output::out::Out::need_err(&io).map_err(Entry::Missing)?;
+    let fs = blaze_file_system::Fs::need(&io).map_err(Entry::Missing)?;
+    let clock = blaze_clock::Clock::need(&io).map_err(Entry::Missing)?;
     // Nothing below holds the whole world.
     drop(io);
     let alloc = heap.alloc();

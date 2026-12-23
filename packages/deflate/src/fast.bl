@@ -71,7 +71,7 @@ pub(crate) fn build_dist(lens: &[u8], table: &mut [u32; DIST_ENOUGH]) -> Result<
     build(lens, DIST_BITS, table, dist_entry, Tree::Distances)
 }
 
-fn build(lens: &[u8], main: u32, table: &mut [u32], entry: fn(usize) -> u32, tree: Tree) -> Result<(), Why> {
+fn build(lens: &[u8], main: u32, table: &mut [u32], entry: impl Fn(usize) -> u32, tree: Tree) -> Result<(), Why> {
     let bad = Why::BadCode(tree);
     let size = 1usize << main;
     let mut counts = [0u32; 16];
