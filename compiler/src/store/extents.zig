@@ -287,13 +287,13 @@ test "store extent I/O failures keep the previous sealed contents" {
     try @import("publication.zig").fail_io.check(replaceExtent);
 }
 
-fn replaceExtent(io: Io, failure: ?anyerror) !void {
+fn replaceExtent(io: Io, failure: ?@import("fail_io.zig").Failure) !void {
     const t = std.testing;
     var tmp = t.tmpDir(.{});
     defer tmp.cleanup();
     try write(t.allocator, t.io, tmp.dir, "pack", &.{.{ .bytes = "before" }});
     const result = write(t.allocator, io, tmp.dir, "pack", &.{.{ .bytes = "after" }});
-    if (failure) |err| try t.expectError(err, result) else try result;
+    if (failure) |f| try t.expectError(f.err, result) else try result;
     var pack = try open(t.allocator, t.io, tmp.dir, "pack");
     defer pack.deinit();
     const expected: B = if (failure == null) "after" else "before";

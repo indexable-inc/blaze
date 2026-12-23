@@ -5,6 +5,7 @@ const Io = std.Io;
 const real = std.testing.io;
 const Context = ?*anyopaque;
 const Event = struct { name: []const u8, errors: []const anyerror };
+pub const Failure = struct { operation: []const u8, err: anyerror };
 
 pub fn check(comptime run: anytype) !void {
     var events: std.ArrayList(Event) = .empty;
@@ -17,7 +18,7 @@ pub fn check(comptime run: anytype) !void {
         for (event.errors) |err| {
             errdefer std.debug.print("operation {d} {s} with {t}\n", .{ index, event.name, err });
             trace = .{ .events = &events, .index = index, .failure = err };
-            try run(io, err);
+            try run(io, Failure{ .operation = event.name, .err = err });
             try std.testing.expect(trace.fired);
         }
     }

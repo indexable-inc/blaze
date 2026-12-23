@@ -386,7 +386,7 @@ test "store journal I/O failures preserve the last committed value" {
     try publication.fail_io.check(replaceValue);
 }
 
-fn replaceValue(io: Io, failure: ?anyerror) !void {
+fn replaceValue(io: Io, failure: ?publication.fail_io.Failure) !void {
     const t = std.testing;
     var tmp = t.tmpDir(.{});
     defer tmp.cleanup();
@@ -394,8 +394,8 @@ fn replaceValue(io: Io, failure: ?anyerror) !void {
     const new: Change = .{ .key = old.key, .id = @splat(3) };
     try insert(t.allocator, t.io, tmp.dir, old);
     const result = commit(t.allocator, io, tmp.dir, &.{new});
-    if (failure) |err| {
-        try t.expectError(err, result);
+    if (failure) |f| {
+        try t.expectError(f.err, result);
     } else {
         try t.expectEqual(1, try result);
     }
