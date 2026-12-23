@@ -1,6 +1,8 @@
 # Working on one store
 
-Use the code-store, transact, git-view and git-view-store packages together.
+Open a local session with `session::code::open`. This is the typed library
+interface, separate from the live compiler's transport. It uses the
+code-store, transact, git-view and git-view-store packages together.
 Git stays authoritative. Give each experiment a fresh store and an empty,
 private output directory. Nothing here discovers or removes worktrees.
 
