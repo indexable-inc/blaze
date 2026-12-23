@@ -50,7 +50,6 @@ use blaze_runtime::rt::retry_intr;
 
 mod execution;
 pub(crate) mod inode_record;
-#[cfg(any(test, feature = "testing"))]
 mod sim;
 
 #[cfg(target_os = "linux")]
@@ -875,7 +874,6 @@ pub use blaze_runtime::rt::{
     LockedIoPlant, LockedOp, NativeLockErr,
 };
 pub use execution::{BlazeLauncher, EXECUTION_BACKENDS, ExecutionBackend, HypervisorSandbox};
-#[cfg(any(test, feature = "testing"))]
 pub use sim::{Act, LinesReport, STEP, SimFiles, SimOs, SimPort, Source};
 
 /// What a backend starts: the spec, the plan the child is confined by and the child's

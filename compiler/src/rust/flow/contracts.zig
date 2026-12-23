@@ -880,7 +880,7 @@ pub fn obligations(a: A, scratch: A, ts: ty.Types, q: anytype, d: Def) ![]const 
 /// A total primitive term has no calls, loops or effects. Require scalar
 /// parameters too, since even an unused parameter can run a destructor.
 /// A contract guard itself may call or panic. Leave those bodies open.
-pub fn totalScalar(scratch: A, b: *const h.Body, t: *const Typed) A.Error!bool {
+pub fn totalScalar(scratch: A, ts: ty.Types, b: *const h.Body, t: *const Typed) A.Error!bool {
     if (b.contracts.len != 0 or b.params.len > 8 or t.faults.len != 0) return false;
     for (b.params) |id| {
         const i = @backingInt(id);
@@ -892,7 +892,7 @@ pub fn totalScalar(scratch: A, b: *const h.Body, t: *const Typed) A.Error!bool {
         const i = @backingInt(id);
         arg.* = .{ .local = b.pats[i].bind.local, .domain = Domain.of(t.pat_ty[i]).? };
     }
-    var model: Model = .{ .args = args, .b = b, .t = t };
+    var model: Model = .{ .ts = ts, .args = args, .b = b, .t = t };
     var proof: Proof = .{ .m = &model, .table = .{ .a = scratch } };
     const term = proof.term(b.value, 64) catch |err| if (err == error.OutOfMemory) return error.OutOfMemory else return false;
     return term != null;

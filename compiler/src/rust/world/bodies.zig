@@ -336,7 +336,7 @@ pub const Bodies = struct {
         if (q.kind(d) == .fn_ or q.kind(d) == .assoc_fn) {
             try b.rows.append(b.a, .{ .automatic = .{
                 .owner = @fromBackingInt(owner),
-                .total = try flows.contracts.totalScalar(scratch, &x.h, &x.t),
+                .total = try flows.contracts.totalScalar(scratch, b.ts, &x.h, &x.t),
                 .allowed = try flows.allowance(b.a, q, d),
             } });
         }
