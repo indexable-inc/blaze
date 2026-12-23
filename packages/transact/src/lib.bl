@@ -10,7 +10,7 @@ pub trait State: Copy {
     type Answer: Copy + Eq;
     type Input: Copy;
     type Error: Copy;
-    type Mail: Copy;
+    type Mail: Copy + Eq;
 
     fn get(&self, key: Self::Key) -> Option<Self::Value>;
     /// Replace only this key. Failure leaves the state unchanged.
@@ -217,11 +217,15 @@ pub struct Name<'a, S: State, const N: usize> {
     revision: u64,
     journal: &'a mut [Option<Record<S,N>>],
     len: usize,
+    parent: Option<(u64, u64)>,
+    blocked: Option<Blocked<S>>,
+    cursor: (usize, usize),
 }
 
 impl<'a, S: State, const N: usize> Name<'a,S,N> {
     pub fn new(id: u64, initial: S, journal: &'a mut [Option<Record<S,N>>]) -> Self {
-        Self { id, initial, head: initial, revision: 0, journal, len: 0 }
+        Self { id, initial, head: initial, revision: 0, journal, len: 0,
+            parent: None, blocked: None, cursor: (0, 0) }
     }
 
     pub fn read(&self) -> S { self.head }
@@ -285,3 +289,134 @@ impl<'a, S: State, const N: usize> Name<'a,S,N> {
             input: record.input, tx, retried: false })
     }
 }
+
+#[derive(Clone, Copy)]
+pub struct Blocked<S: State> {
+    pub transaction: usize,
+    pub read: Option<Read<S>>,
+    pub parent: u64,
+    pub since: u64,
+    pub changed_at: u64,
+    pub change: Option<S::Input>,
+    pub reason: Error<S>,
+}
+
+impl<'a, S: State, const N: usize> Name<'a,S,N> {
+    pub fn branch<'b>(&self, id: u64, journal: &'b mut [Option<Record<S,N>>]) -> Name<'b,S,N> {
+        let mut child = Name::new(id, self.head, journal);
+        child.parent = Some((self.id, self.revision));
+        child
+    }
+
+    pub fn pin(&mut self) {
+        self.parent = None;
+        self.blocked = None;
+    }
+
+    pub fn blocked(&self) -> Option<Blocked<S>> { self.blocked }
+
+    /// Drive this on parent publication, top to bottom. A missed batch
+    /// normally needs only one pass. On failure find the last fitting
+    /// prefix when the parent has simply appended since our previous step.
+    pub fn follow(&mut self, parent: &Name<'_,S,N>, scratch: &mut [Option<Record<S,N>>])
+        -> Result<usize, Error<S>>
+    {
+        let Some((id, since)) = self.parent else { return Ok(0) };
+        if parent.id != id || parent.revision < since { return Err(Error::WrongName); }
+        if parent.revision == since { return Ok(0); }
+        let scratch = scratch.get_mut(..self.len).ok_or(Error::JournalFull)?;
+        let result = self.advance(parent.head, id, since, parent.revision,
+            parent.log().last().copied().flatten().map(|r| r.input), scratch);
+        if result.is_ok() || parent.revision - since <= 1 { return result; }
+        let Ok(count) = usize::try_from(parent.revision - since) else { return result };
+        let Some(start) = parent.len.checked_sub(count) else { return result };
+        let mut runs = 0usize;
+        let mut prior = since;
+        for slot in &parent.log()[start..] {
+            let r = slot.ok_or(Error::Missing)?;
+            if r.base != prior { return result; }
+            let n = self.advance(r.read(), id, prior, prior + 1, Some(r.input), scratch)?;
+            runs = runs.checked_add(n).ok_or(Error::Exhausted)?;
+            prior += 1;
+        }
+        Ok(runs)
+    }
+
+    fn advance(&mut self, root: S, id: u64, since: u64, revision: u64,
+        change: Option<S::Input>, scratch: &mut [Option<Record<S,N>>]) -> Result<usize, Error<S>>
+    {
+        let next = self.revision.checked_add(1).ok_or(Error::Exhausted)?;
+        let mut state = root;
+        let mut runs = 0;
+        for (i, dest) in scratch.iter_mut().enumerate() {
+            let old = self.journal[i].ok_or(Error::Missing)?;
+            let attempt = old.refresh(self.revision, state).and_then(|r| {
+                // A branch may already have sent this number. Replay must
+                // preserve both the payload and its slot, even before ack.
+                if (0..N).any(|j| old.mail(j) != r.mail(j)) { return Err(Error::Delivery); }
+                Ok(r)
+            });
+            match attempt {
+                Ok(r) => {
+                    if r.retried { runs += 1; }
+                    state = r.read();
+                    *dest = Some(r);
+                }
+                Err(reason) => {
+                    self.blocked = Some(Blocked { transaction: i, read: old.tx.replay(state).err(),
+                        parent: id, since, changed_at: revision, change, reason });
+                    return Err(reason);
+                }
+            }
+        }
+        self.journal[..self.len].copy_from_slice(scratch);
+        self.initial = root;
+        self.head = state;
+        self.revision = next;
+        self.parent = Some((id, revision));
+        self.blocked = None;
+        Ok(runs)
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub struct Number {
+    pub name: u64,
+    pub transaction: usize,
+    pub slot: usize,
+}
+
+impl<S: State, const N: usize> Record<S,N> {
+    fn mail(&self, index: usize) -> Option<S::Mail> {
+        if !self.tx.live[index] { return None; }
+        if let Some(Step::Send(mail)) = self.tx.steps[index] { Some(mail) } else { None }
+    }
+}
+
+impl<'a, S: State, const N: usize> Name<'a,S,N> {
+    /// Poll only the durable image. The next poll repeats this number
+    /// until its acknowledgement is durable too.
+    pub fn pending(&self) -> Option<(Number, S::Mail)> {
+        let (mut i, mut j) = self.cursor;
+        while i < self.len {
+            let r = self.journal[i]?;
+            while j < r.tx.len {
+                if let Some(mail) = r.mail(j) {
+                    return Some((Number { name: self.id, transaction: i, slot: j }, mail));
+                }
+                j += 1;
+            }
+            i += 1;
+            j = 0;
+        }
+        None
+    }
+
+    pub fn ack(&mut self, number: Number) -> Result<(), Error<S>> {
+        if self.pending().map(|(id, _)| id) != Some(number) { return Err(Error::Delivery); }
+        self.cursor = (number.transaction, number.slot + 1);
+        Ok(())
+    }
+}
+
+pub mod measure;
