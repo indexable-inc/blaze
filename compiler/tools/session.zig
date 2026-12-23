@@ -176,7 +176,7 @@ test "a Blaze build runs a Rust dependency script and refuses a new root script"
     const a = arena.allocator();
     const root = try tmp.dir.realPathFileAlloc(io, ".", a);
     try tmp.dir.createDirPath(io, "helper");
-    try tmp.dir.writeFile(io, .{ .sub_path = "project.bl", .data = "Project { name: \"app\", .. }" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "project.bl", .data = "name: \"app\"" });
     try tmp.dir.writeFile(io, .{ .sub_path = "main.bl", .data = "fn main() { helper::run(); }" });
     try tmp.dir.writeFile(io, .{ .sub_path = "helper/lib.rs", .data = "#[cfg(generated)] pub fn run() {}" });
     try tmp.dir.writeFile(io, .{ .sub_path = "helper/build.rs", .data = "fn main() { println!(\"cargo:rustc-cfg=generated\"); }" });
@@ -200,7 +200,7 @@ test "a Blaze constant parses package data again after an edit of equal length" 
     defer arena.deinit();
     const a = arena.allocator();
     const root = try tmp.dir.realPathFileAlloc(io, ".", a);
-    try tmp.dir.writeFile(io, .{ .sub_path = "project.bl", .data = "Project { name: \"records\", .. }" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "project.bl", .data = "name: \"records\"" });
     try tmp.dir.writeFile(io, .{ .sub_path = "lib.bl", .data =
         \\const fn columns(row: &[u8]) -> usize {
         \\    let mut i = 0;

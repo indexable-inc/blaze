@@ -8,6 +8,21 @@ The code is the list of what a package depends on. A file says only what code ca
 | `packages/NAME/package.bl` | facts about one package: `features`, `default`, `test`, `summary`, `call_grant` and `call_context`; or the pin of a tool outside | it has such a fact |
 | `blaze.lock` at the root | one sorted line for each outside crate: name, version, digest | an outside crate is used |
 
+Both `.bl` files hold the fields of one [record](/compiler/design/records.md), as in a call. They are read as data
+and never run:
+
+```blaze
+name: "blaze",
+uses: (
+    png: "0.18.2",
+    block2: (version: "0.6.2", features: ["std"]),
+),
+```
+
+The name of the file says which record it is, so no type and no bracket stands around the fields. A record inside of
+it is in `( )`, because `{ }` holds code. An omitted field has its default, so there is no `..`.
+A `package.bl` that says nothing is an error: delete it.
+
 A package of the project never has a row in the lock. An outside crate keeps its own Cargo.toml.
 
 ## Where each Cargo setting went
@@ -16,7 +31,7 @@ A package of the project never has a row in the lock. An outside crate keeps its
 |---|---|
 | members | Derived: a folder with `lib`, `main` or `src/bin/`. Folders `vendor`, `target`, hidden ones and other projects are not searched |
 | package and crate name | Derived from the folder. With `name: "blaze"` the folder `json` is `blaze-json`, and code may write `json::` or `blaze_json::` |
-| edition | Derived: the ending of a file says its language. `.rs` is Rust 2024, `.bl` is [the one Blaze](/compiler/design/one-blaze.md). An `edition` in `package.bl` is for code that has not moved yet; a command at the root counts those packages in one line |
+| edition | Derived: the ending of a file says its language. `.rs` is Rust 2024, `.bl` is [the one Blaze](/compiler/design/one-blaze.md). `older` in `project.bl` lists the packages in `.bl` whose code is not moved yet |
 | dependencies | Derived from paths, `use`, `extern crate` and `#[path]`, under the conditions that hold. See [what names a package](#what-names-a-package) |
 | dev and build dependencies | Derived: only named by tests, or by `build.rs` |
 | build script | `blaze-2027` refuses `build.rs` and `build.bl` before execution. Rust packages and outside Rust crates keep their sandboxed scripts, including under a Blaze root |
@@ -51,6 +66,34 @@ Two packages of the same name are an error. A command at the root of a project i
 
 A Cargo package outside the project can depend by path on a package of the project. It gets what the
 project says about that package.
+
+## Where package.bl goes
+
+Away. No package names an edition: there is one Blaze. While packages are being moved to it, `project.bl` ends
+with the list of those that are not moved:
+
+```blaze
+older: (
+    "2024": [
+        "own",
+    ],
+    "2026.11": [
+        "view",
+    ],
+),
+```
+
+`"2024"` is the edition of Rust that the code follows. A package that is not in the list is today's Blaze. To move
+one, change its code and take its name out in the same commit. Never add a name. When the list is empty, the field
+goes from the language. A command at the root counts what is left, and refuses a name that no package has.
+
+What else `package.bl` holds has a better home in the code:
+
+- `summary` is the first line of the doc comment of the package.
+- `bin` is a function: [a package is a set of functions to call](/compiler/design/call-any-function.md).
+- `features` has no use for our own packages. A build compiles only what is reached, so a feature that only adds
+  code changes nothing. One that changes what other code does is a parameter or two functions. Outside crates keep
+  theirs in their Cargo.toml.
 
 ## Leaving Cargo
 

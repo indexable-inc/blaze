@@ -109,7 +109,6 @@ impl core::error::Error for Error {}
 
 // to remove: a `String` error is rule 7's `Result<_, String>`; its callers take the typed
 // `Error` (allocator move). The `alloc` feature's, deprecated.
-#[cfg(feature = "alloc")]
 impl From<Error> for alloc::string::String {
     fn from(error: Error) -> Self {
         alloc::string::ToString::to_string(&error) // alloc: error path

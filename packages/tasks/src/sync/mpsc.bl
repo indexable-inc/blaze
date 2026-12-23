@@ -67,14 +67,14 @@ impl<T> Sender<T> {
         Ok(())
     }
 
-    pub async fn reserve(&self) -> Result<Permit<'_, T>, Closed> {
-        self.0.0.wait(|queue, _| {
+    pub fn reserve(&self) -> impl Future<Output = Result<Permit<'_, T>, Closed>> {
+        core::future::poll_fn(self.0.0.waiter(move |queue, _| {
             if !queue.receiving {
                 return Some(Err(Closed));
             }
             queue.free = queue.free.checked_sub(1)?;
             Some(Ok(Permit(Some(self))))
-        }).await
+        }))
     }
 }
 
@@ -101,19 +101,23 @@ impl<T> Drop for Permit<'_, T> {
 }
 
 impl<T> Receiver<T> {
-    pub async fn recv(&mut self) -> Option<T> {
-        let item = self.0.wait(|queue, closed| {
+    pub fn recv(&mut self) -> impl Future<Output = Option<T>> {
+        let shared = &self.0;
+        let mut receive = shared.waiter(|queue, closed| {
             if let Some(item) = queue.items.pop_front() {
                 queue.free += 1;
                 Some(Some(item))
             } else {
                 (closed || !queue.receiving).then_some(None)
             }
-        }).await;
-        if item.is_some() {
-            self.0.notify(self.0.lock());
-        }
-        item
+        });
+        core::future::poll_fn(move |cx| {
+            let item = core::task::ready!(receive(cx));
+            if item.is_some() {
+                shared.notify(shared.lock());
+            }
+            core::task::Poll::Ready(item)
+        })
     }
 }
 

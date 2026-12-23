@@ -5,6 +5,7 @@ const S = []const u8;
 
 pub const usage =
     \\dev pkgbench [--strict|--inspect] PKG [BLOOD BLAZE [NAME]]   inventory Blood's pkg/ or compare isolated kernels on Apple Silicon
+    \\dev pkgbench --ours BLAZE [NAME]   build and run only the Blaze side and check each answer. Needs no Blood.
     \\  --strict requires fewer median cycles on every selected fixture and full coverage when NAME is absent.
     \\  --inspect requires NAME. Keep both binaries and staged sources, print paths and Blaze/Blood ratios.
     \\  Inventory verifies source extraction only. See compiler/tools/dev/bench/README.md for reproduction.
@@ -19,7 +20,7 @@ pub const usage =
     \\
 ;
 
-const Package = enum {
+pub const Package = enum {
     ansi,
     arrow,
     binfmt,
@@ -41,7 +42,15 @@ const Package = enum {
     shader,
     toml,
 
-    fn answer(pkg: Package) S {
+    /// The form of the package that the body comes from, while our `project.bl` still lists it under `older`.
+    fn older(pkg: Package) ?S {
+        return switch (pkg) {
+            .ansi, .arrow, .color, .git, .lz4, .math, .proto, .quic, .ratelimit, .time, .xz => "2024",
+            .binfmt, .bitmap, .cbor, .image, .regex, .shader, .snappy, .toml, .vt => null,
+        };
+    }
+
+    pub fn answer(pkg: Package) S {
         return switch (pkg) {
             .ansi => "2102000000",
             .arrow => "811650000",
@@ -70,6 +79,7 @@ const Package = enum {
 pub fn run(d: *Dev, argv: []const S) !r.Exit {
     const strict = argv.len != 0 and r.eql(argv[0], "--strict");
     const inspect = argv.len != 0 and r.eql(argv[0], "--inspect");
+    if (argv.len != 0 and r.eql(argv[0], "--ours")) return ours(d, argv[1..]);
     const args = argv[@intFromBool(strict or inspect)..];
     if (inspect and args.len != 4) return error.Usage;
     if (strict and args.len == 1) return error.Usage;
@@ -82,7 +92,7 @@ pub fn run(d: *Dev, argv: []const S) !r.Exit {
     while (try it.next(d.io)) |entry| if (entry.kind == .directory) {
         try names.append(d.a, try d.a.dupe(u8, entry.name));
     };
-    const crates = if (d.env.get("BLAZE_PACKAGES")) |path| try d.real(path) else try d.path(&.{ d.root, "packages" });
+    const crates = try packages(d);
     var ready: usize = 0;
     for (r.sorted(names.items)) |name| {
         const candidate = std.meta.stringToEnum(Package, name);
@@ -126,6 +136,40 @@ pub fn run(d: *Dev, argv: []const S) !r.Exit {
     return results.verdict(strict);
 }
 
+fn packages(d: *Dev) !S {
+    return if (d.env.get("BLAZE_PACKAGES")) |path| d.real(path) else d.path(&.{ d.root, "packages" });
+}
+
+/// The Blaze half alone, so that a driver that no longer builds or answers is found without Blood.
+fn ours(d: *Dev, args: []const S) !r.Exit {
+    if (args.len != 1 and args.len != 2) return error.Usage;
+    const blaze = try d.real(args[0]);
+    const crates = try packages(d);
+    var ran: usize = 0;
+    var failed: usize = 0;
+    for (std.enums.values(Package)) |c| {
+        if (args.len == 2 and !r.eql(args[1], @tagName(c))) continue;
+        ran += 1;
+        const work = try d.scratch();
+        defer d.discard(work);
+        const answer = answerOf(d, c, work, crates, blaze) catch |err| {
+            try d.note("{s} failed: {t}\n", .{ @tagName(c), err });
+            failed += 1;
+            continue;
+        };
+        const right = r.eql(answer, c.answer());
+        failed += @intFromBool(!right);
+        try d.say("{s}\t{s}\t{s}\n", .{ @tagName(c), if (right) "ok" else "wrong", answer });
+    }
+    if (ran == 0) return error.NoFixture;
+    return if (failed == 0) .ok else .fail;
+}
+
+fn answerOf(d: *Dev, c: Package, work: S, crates: S, blaze: S) !S {
+    const program = try buildBlaze(d, c, work, try fixturePath(d, c), crates, blaze);
+    return d.text(.{ .cwd = work, .argv = &.{program.exe} });
+}
+
 const Results = struct {
     ran: usize = 0,
     wins: usize = 0,
@@ -138,7 +182,7 @@ const Results = struct {
     }
 };
 
-const profile = "(version 1)(deny default)(allow file-read* process* sysctl-read mach-lookup)";
+pub const profile = "(version 1)(deny default)(allow file-read* process* sysctl-read mach-lookup)";
 
 fn section(source: S, first: S, last: S, include: enum { through, before }) !S {
     const start = std.mem.find(u8, source, first) orelse return error.MissingSection;
@@ -146,7 +190,7 @@ fn section(source: S, first: S, last: S, include: enum { through, before }) !S {
     return source[start..if (include == .through) end + last.len else end];
 }
 
-fn fixturePath(d: *Dev, c: Package) !S {
+pub fn fixturePath(d: *Dev, c: Package) !S {
     return d.path(&.{ d.compiler, "tools", "dev", "bench", @tagName(c) });
 }
 
@@ -171,7 +215,7 @@ fn compare(d: *Dev, c: Package, pkg: S, crates: S, blood: S, blaze: S, inspect: 
     return won;
 }
 
-const Program = struct { exe: S, build_us: i64, bytes: u64 };
+pub const Program = struct { exe: S, build_us: i64, bytes: u64 };
 
 fn compile(d: *Dev, exe: S, step: r.Step) !Program {
     const start = std.Io.Clock.awake.now(d.io);
@@ -198,7 +242,7 @@ fn bloodKernel(d: *Dev, pkg: S, deps: S, c: Package, namespace: S, file: S, star
     try d.write(try d.path(&.{ dir, "kernel.blood" }), try d.fmt("namespace {s}\n{s}{s}", .{ namespace, defs, body }));
 }
 
-fn buildBlood(d: *Dev, c: Package, work: S, fixture: S, pkg: S, blood: S) !Program {
+pub fn buildBlood(d: *Dev, c: Package, work: S, fixture: S, pkg: S, blood: S) !Program {
     const exe = try d.path(&.{ work, "blood-run" });
     const app = try d.makeDir(try d.path(&.{ work, "app", "src" }));
     const deps = try d.makeDir(try d.path(&.{ work, "pkg" }));
@@ -249,11 +293,14 @@ fn buildBlaze(d: *Dev, c: Package, work: S, fixture: S, crates: S, blaze: S) !Pr
     return compile(d, exe, .{ .cwd = work, .argv = &.{ blaze, "build", main, "--opt", "speed", "-o", exe }, .log = try d.path(&.{ work, "blaze.log" }), .tail = 1200 });
 }
 
-fn prepareBlaze(d: *Dev, c: Package, work: S, fixture: S, crates: S) !S {
-    const main = try d.path(&.{ work, "main.rs" });
-    const source = try d.read(try d.fmt("{s}.rs", .{fixture}));
-    try d.write(main, try rustSource(d, c, work, crates, source));
-    return main;
+pub fn prepareBlaze(d: *Dev, c: Package, work: S, fixture: S, crates: S) !S {
+    const source = try d.read(try d.fmt("{s}.bl", .{fixture}));
+    const src = try d.path(&.{ work, "src" });
+    try std.Io.Dir.cwd().createDirPath(d.io, src);
+    try d.write(try d.path(&.{ src, "main.bl" }), try blazeSource(d, c, src, crates, source));
+    const older = if (c.older()) |form| try d.fmt("older: (\"{s}\": [\"bench\"]),\n", .{form}) else "";
+    try d.write(try d.path(&.{ work, "project.bl" }), try d.fmt("name: \"bench\",\n{s}", .{older}));
+    return work;
 }
 
 // Omit crate-root attributes (including no_std) and tests from standalone drivers.
@@ -266,7 +313,7 @@ fn withFunction(d: *Dev, crates: S, file: S, start: S, driver: S) !S {
     return std.mem.concat(d.a, u8, &.{ try section(library, start, "\n}\n", .through), driver });
 }
 
-fn rustSource(d: *Dev, c: Package, work: S, crates: S, source: S) !S {
+fn blazeSource(d: *Dev, c: Package, work: S, crates: S, source: S) !S {
     switch (c) {
         .time => {
             const time = try standalone(d, crates, "time/src/lib.bl");
@@ -349,11 +396,11 @@ fn rustSource(d: *Dev, c: Package, work: S, crates: S, source: S) !S {
             return std.mem.concat(d.a, u8, &.{ xxh, source });
         },
         .bitmap => {
-            try d.copy(try d.path(&.{ crates, "own/src/bit_col.bl" }), try d.path(&.{ work, "bit_col.rs" }));
+            try d.copy(try d.path(&.{ crates, "own/src/bit_col.bl" }), try d.path(&.{ work, "bit_col.bl" }));
             return source;
         },
         .ratelimit => {
-            try d.write(try d.path(&.{ work, "rate.rs" }), try standalone(d, crates, "rate/src/lib.bl"));
+            try d.write(try d.path(&.{ work, "rate.bl" }), try standalone(d, crates, "rate/src/lib.bl"));
             return source;
         },
     }
@@ -398,13 +445,13 @@ fn ratio(blaze: u65, blood: u65) f64 {
 }
 
 // A half cycle matters to strict comparisons. Widen before summing the middle pair.
-fn twiceMedian(values: [6]u64) u65 {
+pub fn twiceMedian(values: [6]u64) u65 {
     var sorted = values;
     std.mem.sort(u64, &sorted, {}, std.sort.asc(u64));
     return @as(u65, sorted[2]) + sorted[3];
 }
 
-fn counter(log: S, label: S) !u64 {
+pub fn counter(log: S, label: S) !u64 {
     var lines = r.lines(log);
     var found: ?u64 = null;
     while (lines.next()) |line| {

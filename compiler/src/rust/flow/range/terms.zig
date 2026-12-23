@@ -34,6 +34,7 @@ pub const Kind = enum(u8) {
     shr,
     bit_and,
     bit_or,
+    bit_xor,
     lt,
     le,
     eq,
@@ -134,13 +135,16 @@ pub const Terms = struct {
             .mul => a * b,
             .div => if (b == 0) null else @divTrunc(a, b),
             .rem => if (b == 0) null else @rem(a, b),
+            .bit_xor => a ^ b,
+            .bit_and => a & b,
+            .bit_or => a | b,
             else => null,
         };
     }
 
     fn binary(k: Kind) bool {
         return switch (k) {
-            .add, .sub, .mul, .div, .rem, .shl, .shr, .bit_and, .bit_or, .lt, .le, .eq, .both, .overflow_add, .overflow_sub, .overflow_mul, .overflow_shl, .overflow_shr, .open, .closed => true,
+            .add, .sub, .mul, .div, .rem, .shl, .shr, .bit_and, .bit_or, .bit_xor, .lt, .le, .eq, .both, .overflow_add, .overflow_sub, .overflow_mul, .overflow_shl, .overflow_shr, .open, .closed => true,
             .int, .free, .phi, .constant, .len, .fat, .not, .next, .next_tag, .next_item => false,
         };
     }
@@ -189,7 +193,7 @@ pub const Terms = struct {
 
     fn compute(s: *Terms, f: *const Facts, t: Term, depth: u32) ?Range {
         const kind: Kind = switch (t.kind) {
-            .add, .sub, .mul, .div, .rem, .shl, .shr, .bit_and, .bit_or => t.kind,
+            .add, .sub, .mul, .div, .rem, .shl, .shr, .bit_and, .bit_or, .bit_xor => t.kind,
             else => return null,
         };
         return s.result(f, kind, @fromBackingInt(t.a), @fromBackingInt(t.b), depth);
@@ -213,6 +217,7 @@ pub const Terms = struct {
             .shl => if (b.lo < 0 or b.hi > 127) null else corners(.{ a.lo * power(b.lo), a.lo * power(b.hi), a.hi * power(b.lo), a.hi * power(b.hi) }),
             .bit_and => if (a.lo >= 0 and b.lo >= 0) .{ .lo = 0, .hi = @min(a.hi, b.hi) } else if (b.lo >= 0) .{ .lo = 0, .hi = b.hi } else if (a.lo >= 0) .{ .lo = 0, .hi = a.hi } else null,
             .bit_or => if (a.lo < 0 or b.lo < 0) null else .{ .lo = @max(a.lo, b.lo), .hi = ones(@max(a.hi, b.hi)) },
+            .bit_xor => if (a.lo < 0 or b.lo < 0) null else .{ .lo = 0, .hi = ones(@max(a.hi, b.hi)) },
             else => null,
         };
     }

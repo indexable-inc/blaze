@@ -56,8 +56,8 @@ pub(crate) fn native() -> Io {
     let world = NativeWorld {
         root: &root,
         threads: 2,
-        env: crate::env::Vars::given(Vec::new()),
-        args: crate::args::ArgList::given(Vec::new()),
+        env: crate::io::Vars::given(Vec::new()),
+        args: crate::io::ArgList::given(Vec::new()),
         host_name: Arc::from(""),
         seed: Some(7),
         above: 0,
@@ -223,20 +223,23 @@ fn a_thief_tries_its_own_group_first() {
     let ran: Vec<AtomicU32> = (0..256).map(|_| AtomicU32::new(0)).collect();
     let outer = scope.must_overlap("fan", TASK_FRAME, |cx| -> Result<(), String> {
         let inner = cx.scope();
-        let tasks: Vec<_> = ran.iter().map(|it| {
-            inner.may_overlap("increment", 64 << 10, move |_| -> Result<(), String> {
+        let mut fan = inner.batch(256, TestHeap).expect("room for the fan");
+        for it in &ran {
+            fan.may_overlap("increment", 64 << 10, move |_| -> Result<(), String> {
                 it.fetch_add(1, Ordering::Relaxed);
                 let until = Instant::now() + Duration::from_micros(50);
                 while Instant::now() < until {
                     core::hint::spin_loop();
                 }
                 Ok(())
-            })
-        }).collect();
-        let mut result = Ok(());
-        for task in tasks {
-            result = result.and(task.join(cx));
+            }).expect("room for each item");
         }
+        let mut result = Ok(());
+        fan.join_each(cx, |joined| {
+            if let Err(error) = joined.result {
+                result = Err(error);
+            }
+        });
         result.and(inner.join(cx)).map_err(|error| error.to_string())
     });
     let outer = match outer {
@@ -578,25 +581,24 @@ fn workers_start_as_tasks_ask_not_one_a_core() {
     let began = AtomicU32::new(0);
     let began = &began;
     let scope = cx.scope();
-    let tasks: Vec<_> = (0..3)
-        .map(|at| {
-            scope.may_overlap(NAMES[at], TASK_FRAME, move |_cx| {
-                began.fetch_add(1, Ordering::SeqCst);
-                let until = Instant::now() + Duration::from_secs(5);
-                while began.load(Ordering::SeqCst) < 3 {
-                    if Instant::now() >= until {
-                        return Err(format!("task {at}: the three did not all begin within 5 s"));
-                    }
-                    std::hint::spin_loop();
+    let mut tasks = scope.batch(3, TestHeap).expect("room for three tasks");
+    for (at, name) in NAMES.into_iter().take(3).enumerate() {
+        tasks.may_overlap(name, TASK_FRAME, move |_cx| {
+            began.fetch_add(1, Ordering::SeqCst);
+            let until = Instant::now() + Duration::from_secs(5);
+            while began.load(Ordering::SeqCst) < 3 {
+                if Instant::now() >= until {
+                    return Err(format!("task {at}: the three did not all begin within 5 s"));
                 }
-                Ok::<u64, String>(blaze_int::Cast::<usize, u64>::widen(at))
-            })
-        })
-        .collect();
-    wait_for(began, 3, "three tasks at once");
-    for task in tasks {
-        task.join(&cx).expect("each of the three");
+                std::hint::spin_loop();
+            }
+            Ok::<u64, String>(blaze_int::Cast::<usize, u64>::widen(at))
+        }).expect("room for each of the three");
     }
+    wait_for(began, 3, "three tasks at once");
+    tasks.join_each(&cx, |joined| {
+        joined.result.expect("each of the three");
+    });
     scope.join(&cx).expect("their scope");
     let after_three = settled("three tasks at once");
     assert!((3..=4).contains(&after_three), "three tasks at once: {after_three} of 8 workers' threads started, not 3 or 4");
@@ -651,8 +653,8 @@ fn a_program_that_spawns_nothing_starts_no_thread() {
         let root = std::env::temp_dir();
         let world = crate::rt::open_native_heap(
             blaze_core::testing::os(),
-            crate::args::ArgList::given(Vec::new()),
-            crate::env::Vars::given(Vec::new()),
+            crate::io::ArgList::given(Vec::new()),
+            crate::io::Vars::given(Vec::new()),
             &root,
             0,
             crate::mem::Heap::of(blaze_own::testing::heap()),
@@ -662,7 +664,7 @@ fn a_program_that_spawns_nothing_starts_no_thread() {
             scope.join(cx).expect("an empty scope");
             let after = threads_now();
             std::eprintln!("threads before the world {before}, at the end of main {after}");
-            if after == before { crate::entry::Status::OK } else { crate::entry::Status::FAILED }
+            if after == before { crate::rt::Status::OK } else { crate::rt::Status::FAILED }
         });
         unreachable!("the entry exits the process");
     }
@@ -1035,4 +1037,30 @@ fn outside_burst_after_wave_wakes_all_workers_without_starvation() {
     }
     drop(cx);
     stopped(running);
+}
+
+#[test]
+fn joined_tasks_borrow_the_same_non_clone_input() {
+    struct Input([u64; 3]);
+
+    let running = flat(2);
+    let io = native();
+    let cx = root_on(&io, running.pool()).until(Deadline::after(io.now(), Duration::from_secs(10)));
+    let scope = cx.scope();
+    let mut input = Input([0, 17, u64::MAX]);
+    let left = scope.may_overlap("left", TASK_FRAME, |_| -> Result<u64, String> {
+        Ok(input.0[0] ^ input.0[1])
+    });
+    let right = scope.may_overlap("right", TASK_FRAME, |_| -> Result<u64, String> {
+        Ok(input.0[1] ^ input.0[2])
+    });
+    let a = left.join(&cx);
+    let b = right.join(&cx);
+    // Both handles are consumed. The scope itself is still live.
+    input.0[1] = 0;
+    let done = scope.join(&cx);
+    assert_eq!(a.expect("left"), 17);
+    assert_eq!(b.expect("right"), !17u64);
+    assert_eq!(input.0[1], 0);
+    done.expect("scope");
 }

@@ -1,6 +1,7 @@
 const std = @import("std");
 const ssa = @import("../../ir/ssa/mod.zig");
 const types = @import("types.zig");
+const enc = @import("enc.zig");
 
 const Arm = @import("../regalloc.zig").For(struct {
     pub const CodegenMode = types.CodegenMode;
@@ -15,6 +16,27 @@ const Arm = @import("../regalloc.zig").For(struct {
     }
     pub fn validAlignment(_: u32) bool {
         return true;
+    }
+    pub fn canFoldConst(func: *const ssa.Function, c: ssa.ValueId, user: u32, is_rhs: bool) bool {
+        const val = func.constValueAt(c);
+        if (val == 0) return true;
+        const ops = func.insts.items(.op);
+        return switch (ops[user]) {
+            .add, .sub, .cmp_eq, .cmp_ne, .cmp_lt, .cmp_le, .cmp_ult, .cmp_ule => is_rhs and val <= 4095,
+            .shl, .lsr, .asr => is_rhs,
+            .bit_and, .bit_or => is_rhs and enc.encodeLogicalImm64(val) != null,
+            .bit_xor => is_rhs and (val == std.math.maxInt(u64) or enc.encodeLogicalImm64(val) != null),
+            .fadd, .fsub, .fmul, .fdiv, .fneg, .fsqrt => enc.encodeFpImm8(val, func.insts.items(.ty)[user] == .f32) != null,
+            .fcmp_eq, .fcmp_ne, .fcmp_lt, .fcmp_le => enc.encodeFpImm8(val, func.insts.items(.ty)[func.insts.items(.lhs)[user]] == .f32) != null,
+            .select => blk: {
+                const r = func.insts.items(.rhs)[user];
+                const a = func.insts.items(.aux)[user];
+                if (c != r and c != a) break :blk false;
+                const other = if (c == r) a else r;
+                break :blk (val == 1 or val == std.math.maxInt(u64)) and ops[other] == .const_u64 and func.constValueAt(other) == 0;
+            },
+            else => false,
+        };
     }
 
     /// The system's code behind the address of a thread-local returns in x0 and keeps x1 to x15.
@@ -40,3 +62,4 @@ pub const tryForward = Arm.tryForward;
 pub const Allocation = Arm.Allocation;
 pub const Clobbers = Arm.Clobbers;
 pub const vectorSlots = @import("../regalloc.zig").neonSlots;
+pub const vectorSlotsFor = @import("../regalloc.zig").neonSlotsFor;

@@ -722,7 +722,7 @@ impl fmt::Debug for Gpu {
 }
 
 impl Gpu {
-    /// What the runtime gives a program (`blaze_runtime::gpu::of`): a Metal device on a native macOS world (whose media engine the
+    /// What the runtime gives a program (`blaze_graphics::of`): a Metal device on a native macOS world (whose media engine the
     /// hardware video encoder runs on); none in the simulation, which has no hardware device,
     /// nor on other targets until their providers exist.
     #[blaze::nonblocking]

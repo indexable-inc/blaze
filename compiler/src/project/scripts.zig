@@ -135,6 +135,7 @@ fn madeBy(store: host.images.Store, native: [32]u8) host.images.Store {
 
 /// The outputs for a command, which makes what is missing.
 pub const Command = struct {
+    script_inputs: ?*@import("../rust/host/script_inputs.zig").Report = null,
     /// Of published packages.
     published: Replay,
     own: ?Place = null,
@@ -223,6 +224,7 @@ pub const Command = struct {
         if (path.dirname(self.published.store.home)) |corpus| known.published = try path.join(self.making.a, &.{ corpus, "src" });
         self.published.store.known = known;
         self.published.cache.known = known;
+        self.published.cache.script_inputs = self.script_inputs;
         if (self.own) |*own| own.store.known = known;
         const base = try session.pinned(a);
         if (self.own) |own| self.published.cache.reruns = try own.reruns(a, self.published.store, base);
@@ -264,6 +266,7 @@ pub const Command = struct {
             live.probes = true;
             // Trees that the first look hashed.
             making.cache.hashes = self.published.cache.hashes;
+            making.cache.script_inputs = self.script_inputs;
             found = try live.replay(a, plan.units, plan.needed, called);
             if (making.cache.executions != 0) try making.w.print("  ran {d} build script{s}\n", .{ making.cache.executions, if (making.cache.executions == 1) "" else "s" });
             why = live.why;
@@ -467,8 +470,11 @@ pub const Live = struct {
         }
         const dir = try store.of(a, id);
         try Io.Dir.cwd().createDirPath(l.io, dir);
-        var given: host.expander.Macros.Given = .{ .a = a, .io = l.io };
-        const stored = try expanders(a, l.published, l.own, l.base, units, needed_crates, &.{}, if (seed != null) &given else null);
+        var given: host.expander.Macros.Given = .{ .a = l.a, .io = l.io, .collect_keys = seed != null };
+        errdefer if (given.gap) |gap| {
+            l.diagnostic = gap.why;
+        };
+        const stored = try expanders(a, l.published, l.own, l.base, units, needed_crates, &.{}, &given);
         const to = try path.join(a, &.{ dir, "new" });
         const compiler: host_program.Compiler = .{ .io = l.io, .library = l.library.?, .code = store.home, .stored = try homes(a, l.published, l.own), .workers = l.workers };
         // The compiler reads real paths.
@@ -651,6 +657,11 @@ test "rust.check a refused compile is remembered by this compiler, and nothing t
     try t.expectEqualStrings("app-1.0.0: HostProgramDoesNotCompile: a cause", why[0]);
     try t.expect(!try live.refusedBefore(0, @splat(8)));
     try t.expect(!try live.refusedBefore(0, @splat(9)));
+    try live.refuse(0, @splat(10), "app-1.0.0", error.MissingHostMacroAnswer, "HostGuestFailed");
+    try live.refuse(0, @splat(11), "app-1.0.0", error.HostProgramDoesNotCompile, "missing derived impl");
+    live = fresh;
+    try t.expect(!try live.refusedBefore(0, @splat(10)));
+    try t.expect(!try live.refusedBefore(0, @splat(11)));
     live = fresh;
     live.by = @splat(2);
     try t.expect(!try live.refusedBefore(0, @splat(7)));

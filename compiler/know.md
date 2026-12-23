@@ -30,6 +30,7 @@ Any stderr triggers it. Trust the exit code and "Build Summary".
 
 ## New internal crates may not use Rust's std
 about: packages, std
+holds: packages/AGENTS.md has `## Write or adopt, never depend`
 Use our packages, or `core` alone.
 
 ## Our std is Rust's source with compiler/library.patch
@@ -56,10 +57,6 @@ Overwriting in place gets every running copy killed for a bad signature. `rm`, t
 ## /tmp is a symlink on macOS
 seen: 2026-11-30
 Store paths open with `O_NOFOLLOW`. Pass `/private/tmp/...`.
-
-## rustc_lexer is overwritten on every toolchain bump
-about: packages/rustc_lexer
-Edits there are lost unless the bump script changes too.
 
 ## Every done extension links to a named Zig test
 about: compiler/src/rust/extensions.md
@@ -116,7 +113,7 @@ holds: project.bl has `name: "blaze"`
 seen: 2026-12-23
 One folder each: libraries, apps (harness, shell, UI, CAD) and, with only a `package.bl`, tools pinned at a commit elsewhere.
 `crates/`, `catalog/`, `examples/`, `library/`, `apps/` and `scripts/` are gone. A folder has no `blaze-` prefix, the crate in it still has.
-`packages/runtime` owns `Io`, tasks, capabilities and simulation. Name each package you use directly.
+`packages/runtime` owns `Io` and tasks. `packages/entry` grants capabilities at startup. Name each package you use directly.
 
 ## A `zig build` with no CPU time for minutes can be waiting for another build's cache lock
 about: compiler

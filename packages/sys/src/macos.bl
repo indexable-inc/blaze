@@ -134,6 +134,15 @@ pub(crate) mod ffi {
         pub(crate) ext: [u64; 4],
     }
 
+    // SAFETY: Direct test calls using Darwin unistd.h and sys/sysctl.h.
+    #[cfg(test)]
+    unsafe extern "C" {
+        pub(crate) fn geteuid() -> u32;
+        pub(crate) fn getpid() -> i32;
+        pub(crate) fn getpgrp() -> i32;
+        pub(crate) fn sysctlbyname(name: *const c_char, old: *mut c_void, len: *mut usize, new: *mut c_void, size: usize) -> c_int;
+    }
+
     // SAFETY: Darwin LP64 prototypes. KeventQos is the 72-byte kevent_qos_s
     // and os_unfair_lock_s is a single aligned 32-bit word.
     unsafe extern "C" {
@@ -231,7 +240,7 @@ pub(crate) mod ffi {
 /// each) and 0.18 ms per start, though the program called none of them; finding the same 71 by
 /// `dlsym` cost 2.6 M. So each call of this table is defined here, under its C name
 /// (`#[unsafe(no_mangle)]`): the static linker resolves every reference in the program to it
-/// (blaze's own `libc::` calls and Rust std's alike: std's file, thread and socket calls are
+/// (blaze's own C calls and Rust std's alike: std's file, thread and socket calls are
 /// most of the table), so the executable imports none of them. Its first call finds libSystem's
 /// symbol directly via `dlopen("/usr/lib/libSystem.B.dylib", RTLD_LAZY | RTLD_NOLOAD)` + `dlsym`
 /// (never this definition, and works identically in JIT-mapped memory where `dyld`'s `RTLD_NEXT`
@@ -2333,7 +2342,7 @@ pub fn set_process_name(name: &'static CStr) {
 }
 
 /// Whether `fd` is a terminal: `isatty`, through the table of calls found at first use. Used by
-/// `blaze_runtime::out::Out::is_terminal`.
+/// `blaze_output::out::Out::is_terminal`.
 #[blaze::noalloc]
 #[blaze::nopanic]
 pub fn is_terminal(fd: crate::Fd) -> bool {
@@ -2342,7 +2351,7 @@ pub fn is_terminal(fd: crate::Fd) -> bool {
 }
 
 /// `ioctl(TIOCGWINSZ)`: the terminal `fd`'s size in cells; [`Errno::NoTty`] when `fd` is not a
-/// terminal. Used by `blaze_runtime::out::Out::size`.
+/// terminal. Used by `blaze_output::out::Out::size`.
 #[blaze::noalloc]
 #[blaze::nopanic]
 pub fn window_size(fd: crate::Fd) -> Result<crate::WindowSize, crate::Errno> {
@@ -2987,7 +2996,7 @@ mod tests {
 
     /// The program's references reach the table, not libSystem: the first definition of
     /// `geteuid` in the process is this file's, it is not libSystem's, and a call through it (and
-    /// through `libc::`, which links to it) answers as libSystem's own does.
+    /// through the C declaration, which links to it) answers as libSystem's own does.
     #[test]
     fn the_programs_calls_reach_the_table() {
         let ours: unsafe extern "C" fn() -> u32 = cold::geteuid;
@@ -3006,8 +3015,8 @@ mod tests {
         // kill with signal 0 probes our own pid without delivering a signal.
         unsafe {
             assert_eq!(cold::geteuid(), system());
-            assert_eq!(libc::geteuid(), system());
-            assert_eq!(cold::kill(libc::getpid(), 0), 0);
+            assert_eq!(ffi::geteuid(), system());
+            assert_eq!(cold::kill(ffi::getpid(), 0), 0);
         }
     }
 
@@ -3029,8 +3038,19 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("blaze-sys-cold-{}", std::process::id()));
         ok(std::fs::create_dir_all(&dir));
         let path = ok(std::ffi::CString::new(dir.join("made").into_os_string().into_encoded_bytes()));
+        // Darwin sys/fcntl.h and sys/filio.h.
+        const AT_FDCWD: c_int = -2;
+        const O_CREAT: c_int = 0x200;
+        const O_WRONLY: c_int = 1;
+        const O_EXCL: c_int = 0x800;
+        const O_NONBLOCK: c_int = 4;
+        const F_GETFD: c_int = 1;
+        const F_GETFL: c_int = 3;
+        const FD_CLOEXEC: c_int = 1;
+        const FIOCLEX: u64 = 0x2000_6601;
+        const FIONBIO: u64 = 0x8004_667e;
         // SAFETY: live NUL-terminated path and promoted int mode for O_CREAT.
-        let fd = unsafe { cold::openat(libc::AT_FDCWD, path.as_ptr(), libc::O_CREAT | libc::O_WRONLY | libc::O_EXCL, 0o640i32) };
+        let fd = unsafe { cold::openat(AT_FDCWD, path.as_ptr(), O_CREAT | O_WRONLY | O_EXCL, 0o640i32) };
         assert!(fd >= 0, "openat created the file");
         // SAFETY: openat returned a fresh nonnegative descriptor, transferred exactly once.
         let owner = unsafe { crate::posix::io::OwnedFd::from_raw(fd) };
@@ -3046,11 +3066,11 @@ mod tests {
         // SAFETY: owner keeps fd open. FIOCLEX and both fcntl queries take no
         // argument. FIONBIO reads one aligned, live int.
         unsafe {
-            assert_eq!(cold::ioctl()(fd, libc::FIOCLEX), 0);
-            assert_eq!(libc::fcntl(fd, libc::F_GETFD) & libc::FD_CLOEXEC, libc::FD_CLOEXEC);
+            assert_eq!(cold::ioctl()(fd, FIOCLEX), 0);
+            assert_eq!(ffi::fcntl(fd, F_GETFD) & FD_CLOEXEC, FD_CLOEXEC);
             let mut on: c_int = 1;
-            assert_eq!(cold::ioctl()(fd, libc::FIONBIO, &raw mut on), 0);
-            assert_ne!(libc::fcntl(fd, libc::F_GETFL) & libc::O_NONBLOCK, 0);
+            assert_eq!(cold::ioctl()(fd, FIONBIO, &raw mut on), 0);
+            assert_ne!(ffi::fcntl(fd, F_GETFL) & O_NONBLOCK, 0);
         }
         drop(owner);
         ok(std::fs::remove_dir_all(&dir));
@@ -3075,7 +3095,7 @@ mod tests {
     }
 
     /// The meter's calls (rule macos-private-apis: the private one's symbol exists, and it
-    /// answers): `thread_selfcounts` past this file's definition, and the layouts are libc's.
+    /// answers): `thread_selfcounts` past this file's definition, and the layouts match sys/resource.h.
     #[test]
     fn the_meters_calls_exist_and_answer() {
         let found = cold::lookup(c"thread_selfcounts");
@@ -3092,15 +3112,15 @@ mod tests {
         assert!(numer > 0 && denom > 0);
         let (usage, info) = ok(process_usage());
         assert!(usage.minflt > 0 && info.words[RusageInfoV4::INSTRUCTIONS] >= after.instructions);
-        assert_eq!(size_of::<Rusage>(), size_of::<libc::rusage>());
-        assert_eq!(core::mem::offset_of!(Rusage, minflt), core::mem::offset_of!(libc::rusage, ru_minflt));
-        assert_eq!(size_of::<RusageInfoV4>(), size_of::<libc::rusage_info_v4>());
+        assert_eq!(size_of::<Rusage>(), 144);
+        assert_eq!(core::mem::offset_of!(Rusage, minflt), 64);
+        assert_eq!(size_of::<RusageInfoV4>(), 296);
         let word = |at: usize| 16 + 8 * at;
-        assert_eq!(word(RusageInfoV4::INSTRUCTIONS), core::mem::offset_of!(libc::rusage_info_v4, ri_instructions));
-        assert_eq!(word(RusageInfoV4::CYCLES), core::mem::offset_of!(libc::rusage_info_v4, ri_cycles));
-        assert_eq!(word(RusageInfoV4::FOOTPRINT), core::mem::offset_of!(libc::rusage_info_v4, ri_phys_footprint));
-        assert_eq!(word(RusageInfoV4::MOST_FOOTPRINT), core::mem::offset_of!(libc::rusage_info_v4, ri_lifetime_max_phys_footprint));
-        assert_eq!(word(RusageInfoV4::PAGEINS), core::mem::offset_of!(libc::rusage_info_v4, ri_pageins));
+        assert_eq!(word(RusageInfoV4::INSTRUCTIONS), 248);
+        assert_eq!(word(RusageInfoV4::CYCLES), 256);
+        assert_eq!(word(RusageInfoV4::FOOTPRINT), 72);
+        assert_eq!(word(RusageInfoV4::MOST_FOOTPRINT), 240);
+        assert_eq!(word(RusageInfoV4::PAGEINS), 48);
     }
 
     #[test]
@@ -3112,69 +3132,69 @@ mod tests {
     }
 
     #[test]
-    fn the_errno_table_is_libcs_on_macos() {
+    fn the_errno_table_matches_darwin_errno_h() {
         use crate::Errno;
-        let libcs: &[(Errno, c_int)] = &[
-            (Errno::Again, libc::EAGAIN),
-            (Errno::Deadlk, libc::EDEADLK),
-            (Errno::NameTooLong, libc::ENAMETOOLONG),
-            (Errno::NoLck, libc::ENOLCK),
-            (Errno::NoSys, libc::ENOSYS),
-            (Errno::NotEmpty, libc::ENOTEMPTY),
-            (Errno::Loop, libc::ELOOP),
-            (Errno::Overflow, libc::EOVERFLOW),
-            (Errno::NotSock, libc::ENOTSOCK),
-            (Errno::MsgSize, libc::EMSGSIZE),
-            (Errno::ProtoNoSupport, libc::EPROTONOSUPPORT),
-            (Errno::OpNotSupp, libc::EOPNOTSUPP),
-            (Errno::AfNoSupport, libc::EAFNOSUPPORT),
-            (Errno::AddrInUse, libc::EADDRINUSE),
-            (Errno::AddrNotAvail, libc::EADDRNOTAVAIL),
-            (Errno::NetDown, libc::ENETDOWN),
-            (Errno::NetUnreach, libc::ENETUNREACH),
-            (Errno::ConnAborted, libc::ECONNABORTED),
-            (Errno::ConnReset, libc::ECONNRESET),
-            (Errno::NoBufs, libc::ENOBUFS),
-            (Errno::IsConn, libc::EISCONN),
-            (Errno::NotConn, libc::ENOTCONN),
-            (Errno::TimedOut, libc::ETIMEDOUT),
-            (Errno::ConnRefused, libc::ECONNREFUSED),
-            (Errno::HostUnreach, libc::EHOSTUNREACH),
-            (Errno::Already, libc::EALREADY),
-            (Errno::InProgress, libc::EINPROGRESS),
-            (Errno::Stale, libc::ESTALE),
-            (Errno::DQuot, libc::EDQUOT),
-            (Errno::Canceled, libc::ECANCELED),
-            (Errno::Perm, libc::EPERM),
-            (Errno::NoEnt, libc::ENOENT),
-            (Errno::Intr, libc::EINTR),
-            (Errno::BadF, libc::EBADF),
-            (Errno::Exist, libc::EEXIST),
-            (Errno::XDev, libc::EXDEV),
-            (Errno::Inval, libc::EINVAL),
-            (Errno::NoSpc, libc::ENOSPC),
-            (Errno::Pipe, libc::EPIPE),
+        let table: &[(Errno, c_int)] = &[
+            (Errno::Again, crate::header_errno::EAGAIN),
+            (Errno::Deadlk, crate::header_errno::EDEADLK),
+            (Errno::NameTooLong, crate::header_errno::ENAMETOOLONG),
+            (Errno::NoLck, crate::header_errno::ENOLCK),
+            (Errno::NoSys, crate::header_errno::ENOSYS),
+            (Errno::NotEmpty, crate::header_errno::ENOTEMPTY),
+            (Errno::Loop, crate::header_errno::ELOOP),
+            (Errno::Overflow, crate::header_errno::EOVERFLOW),
+            (Errno::NotSock, crate::header_errno::ENOTSOCK),
+            (Errno::MsgSize, crate::header_errno::EMSGSIZE),
+            (Errno::ProtoNoSupport, crate::header_errno::EPROTONOSUPPORT),
+            (Errno::OpNotSupp, crate::header_errno::EOPNOTSUPP),
+            (Errno::AfNoSupport, crate::header_errno::EAFNOSUPPORT),
+            (Errno::AddrInUse, crate::header_errno::EADDRINUSE),
+            (Errno::AddrNotAvail, crate::header_errno::EADDRNOTAVAIL),
+            (Errno::NetDown, crate::header_errno::ENETDOWN),
+            (Errno::NetUnreach, crate::header_errno::ENETUNREACH),
+            (Errno::ConnAborted, crate::header_errno::ECONNABORTED),
+            (Errno::ConnReset, crate::header_errno::ECONNRESET),
+            (Errno::NoBufs, crate::header_errno::ENOBUFS),
+            (Errno::IsConn, crate::header_errno::EISCONN),
+            (Errno::NotConn, crate::header_errno::ENOTCONN),
+            (Errno::TimedOut, crate::header_errno::ETIMEDOUT),
+            (Errno::ConnRefused, crate::header_errno::ECONNREFUSED),
+            (Errno::HostUnreach, crate::header_errno::EHOSTUNREACH),
+            (Errno::Already, crate::header_errno::EALREADY),
+            (Errno::InProgress, crate::header_errno::EINPROGRESS),
+            (Errno::Stale, crate::header_errno::ESTALE),
+            (Errno::DQuot, crate::header_errno::EDQUOT),
+            (Errno::Canceled, crate::header_errno::ECANCELED),
+            (Errno::Perm, crate::header_errno::EPERM),
+            (Errno::NoEnt, crate::header_errno::ENOENT),
+            (Errno::Intr, crate::header_errno::EINTR),
+            (Errno::BadF, crate::header_errno::EBADF),
+            (Errno::Exist, crate::header_errno::EEXIST),
+            (Errno::XDev, crate::header_errno::EXDEV),
+            (Errno::Inval, crate::header_errno::EINVAL),
+            (Errno::NoSpc, crate::header_errno::ENOSPC),
+            (Errno::Pipe, crate::header_errno::EPIPE),
         ];
-        for &(errno, libcs) in libcs {
-            assert_eq!(c_int::from(errno.raw()), libcs, "{}", errno.name());
+        for &(errno, expected) in table {
+            assert_eq!(c_int::from(errno.raw()), expected, "{}", errno.name());
             assert_eq!(Errno::from_raw(errno.raw()), errno);
         }
     }
 
-    /// `sched_yield` answers; `sysctl_u32` reads what libc's `sysctlbyname` reads, says `None`
+    /// `sched_yield` answers; `sysctl_u32` reads what libSystem's `sysctlbyname` reads, says `None`
     /// for a name this macOS lacks, and refuses a value wider than 32 bits.
     #[test]
-    fn sched_yield_and_sysctl_answer_as_libc() {
+    fn sched_yield_and_sysctl_answer_as_libsystem() {
         assert_eq!(sched_yield(), Ok(()));
-        let mut libcs = 0u32;
+        let mut expected = 0u32;
         let mut len = size_of::<u32>();
         // SAFETY: NUL-terminated key, disjoint u32 and length outputs, and initial
         // length equal to the full size of the writable integer.
         let said = unsafe {
-            libc::sysctlbyname(c"hw.ncpu".as_ptr(), (&raw mut libcs).cast(), &raw mut len, core::ptr::null_mut(), 0)
+            ffi::sysctlbyname(c"hw.ncpu".as_ptr(), (&raw mut expected).cast(), &raw mut len, core::ptr::null_mut(), 0)
         };
         assert_eq!(said, 0);
-        assert_eq!(sysctl_u32(c"hw.ncpu"), Ok(Some(libcs)));
+        assert_eq!(sysctl_u32(c"hw.ncpu"), Ok(Some(expected)));
         assert_eq!(sysctl_u32(c"hw.optional.arm.FEAT_NO_SUCH_FEATURE"), Ok(None));
         // 64 bits into 32: the kernel's `ENOMEM` for the short buffer, or `Inval` for the size.
         assert!(sysctl_u32(c"hw.memsize").is_err(), "hw.memsize is 64 bits");
@@ -3187,7 +3207,7 @@ mod tests {
         // SAFETY: getpid and getprogname take no arguments. proc_name has exclusive
         // access to this 64-byte output and its size fits u32.
         let (len, prog) = unsafe {
-            let pid = libc::getpid();
+            let pid = ffi::getpid();
             let len = cold::proc_name(pid, buf.as_mut_ptr().cast(), ok(u32::try_from(buf.len())));
             let prog = cold::getprogname();
             (len, prog)

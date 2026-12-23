@@ -191,6 +191,31 @@ fn lanewise(op: ssa.VectorOp) []const u8 {
     };
 }
 
+/// Reduce exactly with SSE2. Word sums need 34 bits, byte sums need 12.
+fn horizontal(c: anytype, op: ssa.VectorOp) !void {
+    const b = c.b;
+    const a = c.a;
+    try b.appendSlice(a, "\xf3\x0f\x6f\x00"); // movdqu xmm0,[rax]
+    if (op == .vpopcnt128) {
+        // Pair adjacent bit fields until every byte holds a count in 0..8.
+        inline for (.{ 1, 2, 4 }, .{ 0x55555555, 0x33333333, 0x0f0f0f0f }) |shift, mask| {
+            try enc.movImm32(b, a, .rax, mask);
+            try b.appendSlice(a, "\x66\x0f\x6e\xd0\x66\x0f\x70\xd2\x00" ++ // broadcast mask
+                "\x66\x0f\x6f\xc8\x66\x0f\x71\xd1" ++ &[_]u8{shift} ++ // psrlw xmm1,shift
+                "\x66\x0f\xdb\xc2\x66\x0f\xdb\xca\x66\x0f\xfc\xc1"); // pand twice, paddb
+        }
+    }
+    try b.appendSlice(a, "\x66\x0f\xef\xc9"); // pxor xmm1,xmm1
+    if (op == .vsum_u32x4) {
+        // Zero-extend both pairs before adding. High bits of each lane matter.
+        try b.appendSlice(a, "\x66\x0f\x6f\xd0\x66\x0f\x62\xc1\x66\x0f\x6a\xd1\x66\x0f\xd4\xc2");
+    } else {
+        try b.appendSlice(a, "\x66\x0f\xf6\xc1"); // psadbw xmm0,xmm1
+    }
+    try b.appendSlice(a, "\x66\x0f\x70\xc8\xee\x66\x0f\xd4\xc1" ++ to_rax);
+    if (op == .sum) try b.appendSlice(a, "\x0f\xb6\xc0"); // movzx eax,al
+}
+
 /// Unaligned 128-bit slots. Load all inputs before storing so the result
 /// may alias either source. XMM0..3 are volatile on SysV and Win64.
 pub fn vector(c: anytype, op: ssa.VectorOp, args: []const u32) !void {
@@ -211,6 +236,7 @@ pub fn vector(c: anytype, op: ssa.VectorOp, args: []const u32) !void {
     }
     try c.read(args[0], .rax);
     switch (op) {
+        .sum, .vsum_u8x16, .vsum_u32x4, .vpopcnt128 => return horizontal(c, op),
         .vsplat64 => try b.appendSlice(a, from_rax ++ "\x66\x0f\x6c\xc0"), // punpcklqdq
         .vsplat32 => try b.appendSlice(a, from_rax ++ "\x66\x0f\x70\xc0\x00"), // pshufd
         .viota64 => {
@@ -219,6 +245,15 @@ pub fn vector(c: anytype, op: ssa.VectorOp, args: []const u32) !void {
             try b.appendSlice(a, "\x66\x48\x0f\x6e\xc8\x66\x0f\x6c\xc1");
         },
         .vmask_u8x16 => return b.appendSlice(a, "\xf3\x0f\x6f\x00\x66\x0f\xd7\xc0"),
+        .vcnt128 => {
+            try b.appendSlice(a, "\xf3\x0f\x6f\x00"); // movdqu xmm0,[rax]
+            inline for (.{ 1, 2, 4 }, .{ 0x55555555, 0x33333333, 0x0f0f0f0f }) |shift, mask| {
+                try enc.movImm32(b, a, .rax, mask);
+                try b.appendSlice(a, "\x66\x0f\x6e\xd0\x66\x0f\x70\xd2\x00" ++
+                    "\x66\x0f\x6f\xc8\x66\x0f\x71\xd1" ++ &[_]u8{shift} ++
+                    "\x66\x0f\xdb\xc2\x66\x0f\xdb\xca\x66\x0f\xfc\xc1");
+            }
+        },
         // SSE2 isolates even and odd bytes in independent word lanes.
         .vpaddl_u8x16 => try b.appendSlice(a, "\xf3\x0f\x6f\x00\x66\x0f\x6f\xc8" ++
             "\x66\x0f\x71\xf0\x08\x66\x0f\x71\xd0\x08" ++

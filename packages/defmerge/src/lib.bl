@@ -1,0 +1,149 @@
+//! Definitions borrow their spelling. A scope is the ordered list of its
+//! immediate definitions plus every gap, including the final one. Enter the
+//! member scope separately so matching never crosses an owner by accident.
+//! The caller assigns persistent identities only after comparison.
+#![forbid(unsafe_code)]
+
+type Kind = syntax::SyntaxKind;
+type Node = syntax::SyntaxNode;
+
+#[derive(Debug, PartialEq, Eq)]
+pub type Error {
+    Parse |
+    Range |
+    Ambiguous |
+    Scratch
+}
+
+pub type File<'a>(
+    source: &'a str,
+    root: Node,
+)
+
+pub fn read(source: &str, extensions: syntax::Extensions) -> Result<File<'_>, Error> {
+    let parsed = syntax::SourceFile::parse_shared_with(source, syntax::Edition::CURRENT, extensions);
+    if parsed.has_parser_errors() {
+        return Err(Error::Parse);
+    }
+    Ok(File { source, root: parsed.syntax_node() })
+}
+
+pub type Definition<'a>(
+    pub kind: Kind,
+    pub name: &'a str,
+    pub gap: &'a str,
+    pub text: &'a str,
+    source: &'a str,
+    members: Option<Node>,
+)
+
+pub type Scope<'a, 'm>(
+    pub items: own::Vec<Definition<'a>, own::Alloc<'m>>,
+    pub tail: &'a str,
+)
+
+fn span<'a>(source: &'a str, node: &Node) -> Result<&'a str, Error> {
+    let range = node.text_range();
+    source.get(usize::from(range.start())..usize::from(range.end())).ok_or(Error::Range)
+}
+
+fn list(node: &Node) -> bool {
+    node.kind() == Kind::ITEM_LIST || node.kind() == Kind::ASSOC_ITEM_LIST
+        || node.kind() == Kind::EXTERN_ITEM_LIST
+}
+
+impl<'a> File<'a> {
+    pub fn definitions<'m>(self) -> Result<Scope<'a, 'm>, Error> using alloc: own::Alloc<'m> {
+        split(self.source, &self.root)
+    }
+}
+
+impl<'a> Definition<'a> {
+    pub fn members<'m>(self) -> Result<Option<Scope<'a, 'm>>, Error>
+        using alloc: own::Alloc<'m>
+    {
+        match &self.members {
+            None => Ok(None),
+            Some(node) => Ok(Some(split(self.source, node)?)),
+        }
+    }
+}
+
+fn split<'a, 'm>(source: &'a str, root: &Node) -> Result<Scope<'a, 'm>, Error>
+    using alloc: own::Alloc<'m>
+{
+    let mut items = own::Vec::new_in(alloc);
+    let mut at = usize::from(root.text_range().start());
+    for node in root.children() {
+        if node.kind() == Kind::ATTR {
+            continue;
+        }
+        let range = node.text_range();
+        let start = usize::from(range.start());
+        let gap = source.get(at..start).ok_or(Error::Range)?;
+        let text = span(source, &node)?;
+        let members = node.children().find(list);
+        let name = if let Some(label) = node.children().find(|child| child.kind() == Kind::NAME) {
+            span(source, &label)?
+        } else if let Some(body) = &members {
+            source.get(start..usize::from(body.text_range().start())).ok_or(Error::Range)?.trim()
+        } else {
+            text
+        };
+        let item = Definition { kind: node.kind(), name, gap, text, source, members };
+        items.try_push(move item).map_err(|_| Error::Scratch)?;
+        at = usize::from(range.end());
+    }
+    let tail = source.get(at..usize::from(root.text_range().end())).ok_or(Error::Range)?;
+    Ok(Scope { items, tail })
+}
+
+/// Positions are local to the two scopes. An insertion shifts positions
+/// without necessarily changing the relative order of surviving definitions.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub type Change(
+    pub before: Option<usize>,
+    pub after: Option<usize>,
+    pub edited: bool,
+)
+
+fn locate(items: &[Definition<'_>], key: &Definition<'_>) -> Result<Option<usize>, Error> {
+    let mut found = None;
+    for (index, item) in items.iter().enumerate() {
+        if item.kind == key.kind && item.name == key.name {
+            if found.is_some() {
+                return Err(Error::Ambiguous);
+            }
+            found = Some(index);
+        }
+    }
+    Ok(found)
+}
+
+/// Reject ambiguous sibling keys before publishing any events. Compare
+/// tails separately as scope text, including files containing only comments.
+pub fn compare(old: &[Definition<'_>], new: &[Definition<'_>], mut emit: impl FnMut(Change))
+    -> Result<(), Error>
+{
+    for side in [old, new] {
+        for item in side {
+            locate(side, item)?;
+        }
+    }
+    for (i, item) in old.iter().enumerate() {
+        let after = locate(new, item)?;
+        let edited = match after {
+            None => true,
+            Some(j) => new.get(j).is_none_or(|next| item.text != next.text || item.gap != next.gap),
+        };
+        if edited || after != Some(i) {
+            emit(Change { before: Some(i), after, edited });
+        }
+    }
+    for (j, item) in new.iter().enumerate() {
+        if locate(old, item)?.is_none() {
+            emit(Change { before: None, after: Some(j), edited: true });
+        }
+    }
+    Ok(())
+}

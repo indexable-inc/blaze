@@ -56,15 +56,16 @@ impl core::fmt::Display for Closed {
 impl core::error::Error for Closed {}
 
 impl<T> Receiver<T> {
-    pub async fn changed(&mut self) -> Result<(), Closed> {
-        self.shared.wait(|version, closed| {
-            if version.number != self.seen {
-                self.seen = version.number;
+    pub fn changed(&mut self) -> impl Future<Output = Result<(), Closed>> {
+        let seen = &mut self.seen;
+        core::future::poll_fn(self.shared.waiter(move |version, closed| {
+            if version.number != *seen {
+                *seen = version.number;
                 Some(Ok(()))
             } else {
                 closed.then_some(Err(Closed))
             }
-        }).await
+        }))
     }
 
     pub fn borrow_and_update(&mut self) -> Arc<T> where T: Clone {
@@ -73,14 +74,23 @@ impl<T> Receiver<T> {
         Arc::new(state.data.value.clone())
     }
 
-    pub async fn wait_for(&mut self, mut matches: impl FnMut(&T) -> bool) -> Result<Arc<T>, Closed>
+    pub fn wait_for(&mut self, mut matches: impl FnMut(&T) -> bool) -> impl Future<Output = Result<Arc<T>, Closed>>
     where T: Clone {
-        loop {
-            let value = self.borrow_and_update();
-            if matches(&value) {
-                return Ok(value);
+        let seen = &mut self.seen;
+        let mut initial = true;
+        let mut next = self.shared.waiter(move |version, closed| {
+            if core::mem::take(&mut initial) || version.number != *seen {
+                *seen = version.number;
+                return Some(Ok(Arc::new(version.value.clone())));
             }
-            self.changed().await?;
-        }
+            closed.then_some(Err(Closed))
+        });
+        core::future::poll_fn(move |cx| loop {
+            let value = core::task::ready!(next(cx))?;
+            // The predicate may itself update this channel.
+            if matches(&value) {
+                return core::task::Poll::Ready(Ok(value));
+            }
+        })
     }
 }

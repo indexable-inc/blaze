@@ -1,5 +1,5 @@
 //! Allocation-failure and leak testing, after Zig's `std.testing.allocator`, `FailingAllocator`
-//! and `checkAllAllocationFailures` (the `testing` feature; `no_std`, no allocation of its own).
+//! and `checkAllAllocationFailures` (`no_std`, no allocation of its own).
 //!
 //! - [`Counting`] wraps an allocator and keeps every live block: its sequence number, size and
 //!   alignment. [`Counting::check`] says what is still live (a leak) and what was freed wrong (a
@@ -38,8 +38,7 @@ use core::{
 /// A test's root allocator capability: the process's [`Heap`](crate::Heap), for a test, which
 /// is its own entry (decision D102). The one constructor of a heap for tests, so the only name
 /// a test uses: `blaze_own::testing::heap().alloc()` where code took `Alloc::global()`, and
-/// `blaze_own::testing::heap().shared()` where it took `SharedAlloc::global()`; a crate turns
-/// it on in its dev-dependencies (`blaze-own = { workspace = true, features = ["testing"] }`).
+/// `blaze_own::testing::heap().shared()` where it took `SharedAlloc::global()`.
 /// A use outside test code is a bug. Production code takes `&Heap` or an
 /// `Alloc<'_>` from its caller, up to the program's entry ([`Heap::process`](crate::Heap::process)).
 pub fn heap() -> &'static crate::Heap {
@@ -50,8 +49,7 @@ pub fn heap() -> &'static crate::Heap {
 /// allocator through a bound that defaults it (blaze-hash's `Default` and `FromIterator` for its
 /// maps and sets, `A: Allocator + Default`; a `mem::take` of a struct holding one). Zero bytes;
 /// every call goes to [`heap`]'s shared handle, so a block made through it may be freed through
-/// any handle of the process heap and the other way round. In this module only (the `testing`
-/// feature): shipped code never names an allocator it was not handed, so it never defaults one
+/// any handle of the process heap and the other way round. In this module only: shipped code never names an allocator it was not handed, so it never defaults one
 /// (D170 C1); it takes `A` and calls `new_in(alloc)`.
 #[derive(Clone, Copy, Default, Debug, PartialEq, Eq)]
 pub struct TestHeap;
@@ -108,7 +106,7 @@ unsafe impl core::alloc::AllocatorClone for TestHeap {}
 /// A process-lifetime bump allocator for `'static` test fixtures in crates that cannot depend
 /// on `blaze-mem` or write `unsafe` (`#![forbid(unsafe_code)]`). Allocations live for the life
 /// of the test process (`deallocate` is a no-op), satisfying [`BumpAlloc`](crate::BumpAlloc)
-/// for `'static`. Available under the `testing` feature only; production code takes a
+/// for `'static`. For tests only; production code takes a
 /// [`Bump`](crate::Bump) backed by a [`Frame`](../../blaze_mem) or arena.
 struct TestBump;
 
@@ -136,7 +134,7 @@ unsafe impl Allocator for TestBump {
 // `'static`.
 unsafe impl crate::BumpAlloc for TestBump {}
 
-/// A `'static` [`Bump`](crate::Bump) handle for test fixtures (under the `testing` feature).
+/// A `'static` [`Bump`](crate::Bump) handle for test fixtures.
 pub fn bump() -> crate::Bump<'static> {
     static BUMP: crate::Erased<TestBump> = crate::Erased::new(TestBump);
     BUMP.bump()

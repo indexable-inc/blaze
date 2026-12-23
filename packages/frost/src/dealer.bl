@@ -12,47 +12,47 @@ use crate::{FrostError, MAX_PARTICIPANTS, ParticipantId};
 
 /// Complete output of a trusted-dealer key generation ceremony.
 #[derive(Debug)]
-pub struct DealerKeygenOutput {
+pub type DealerKeygenOutput(
     key_packages: [Option<KeyPackage>; MAX_PARTICIPANTS],
     len: usize,
     public_key_package: PublicKeyPackage,
     commitment: VerifiableSecretSharingCommitment,
-}
+)
 
 impl DealerKeygenOutput {
     /// Number of generated participant key packages (`max_signers`).
     #[must_use]
-    pub const fn len(&self) -> usize {
+    pub const fn len(self) -> usize {
         self.len
     }
 
     /// Returns `true` if no key packages are stored.
     #[must_use]
-    pub const fn is_empty(&self) -> bool {
+    pub const fn is_empty(self) -> bool {
         self.len == 0
     }
 
     /// Returns the key package at index `idx` (`0..self.len()`).
     #[must_use]
-    pub fn get(&self, idx: usize) -> Option<&KeyPackage> {
+    pub fn get(self, idx: usize) -> Option<&KeyPackage> {
         self.key_packages.get(idx)?.as_ref()
     }
 
     /// Looks up the key package belonging to `id`.
     #[must_use]
-    pub fn for_participant(&self, id: ParticipantId) -> Option<&KeyPackage> {
+    pub fn for_participant(self, move id: ParticipantId) -> Option<&KeyPackage> {
         self.get(usize::from(id.get().checked_sub(1)?))
     }
 
     /// Public verification package shared with all participants and the coordinator.
     #[must_use]
-    pub const fn public_key_package(&self) -> &PublicKeyPackage {
+    pub const fn public_key_package(self) -> &PublicKeyPackage {
         &self.public_key_package
     }
 
     /// Feldman VSS commitment to the dealer's degree `t - 1` polynomial.
     #[must_use]
-    pub const fn commitment(&self) -> &VerifiableSecretSharingCommitment {
+    pub const fn commitment(self) -> &VerifiableSecretSharingCommitment {
         &self.commitment
     }
 }
@@ -95,7 +95,7 @@ pub fn trusted_dealer_split(
     let (constant, higher) = coeffs.split_first_mut()
         .ok_or(FrostError::InvalidParameters { min_signers, max_signers })?;
     *constant = *secret;
-    for (idx, slot) in (1..u32::from(min_signers)).zip(higher) {
+    for (idx, slot) in (1..u32::from(min_signers)).zip(move higher) {
         *slot = derive_nonzero_scalar(b"dealer-poly", seed, Some(secret), 0, idx);
     }
 
@@ -123,7 +123,7 @@ pub fn trusted_dealer_split(
             return Err(FrostError::InvalidVssShare { sender: id, recipient: id });
         }
         let signing_share = SigningShare::from_scalar(*share_scalar.as_scalar())?;
-        let key_pkg = KeyPackage::new(id, signing_share, group_public_key, min_signers, max_signers)?;
+        let key_pkg = KeyPackage::new(id, move signing_share, group_public_key, min_signers, max_signers)?;
         *entry =
             VerifyingShareEntry { identifier: id, verifying_share: key_pkg.verifying_share() };
         *package = Some(key_pkg);

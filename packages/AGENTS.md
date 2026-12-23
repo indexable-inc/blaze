@@ -5,7 +5,7 @@ A package may have its own `AGENTS.md`. Read it as well.
 ## Shape
 
 - **Write functions, not programs.** Capabilities and typed values in, a value out: no flag parser, no printed result, no `main` except for what a system starts. [Why and how](/compiler/design/call-any-function.md).
-- Use our packages, never std or the global allocator. Pass the allocator, files, clock and network. Files are a relative `Path` under a supplied `Dir`. There is no current directory. [runtime](/packages/runtime/AGENTS.md) shows the forms.
+- Use our packages, never std or the global allocator. Pass the allocator, files, clock and network. Files are a relative `Path` under a supplied `Dir`. There is no current directory. [file-system](/packages/file-system/AGENTS.md) and [entry](/packages/entry/AGENTS.md) show the forms.
 - Keep a pure state machine behind thin input and output. Where data can be lost, simulate crashes and every order of events.
 - A session answers with data. [Text is made by a view, one for each reader](session/session-layers.md).
 - Give each concept one home and one unique name that a model would guess. Check [homes](/compiler/tools/dev/homes.txt) first.

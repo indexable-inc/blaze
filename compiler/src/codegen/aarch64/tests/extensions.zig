@@ -610,3 +610,151 @@ test "native masked word rotate requires complementary shifts of the same zero-e
         }
     }
 }
+
+test "native FP register bank chains conversions, arithmetic, compare and reinterpret without GPR ping-pong" {
+    const t = std.testing;
+    const a = t.allocator;
+    inline for (.{ f32, f64 }) |T| {
+        var module: Module = .{};
+        defer module.deinit(a);
+        var b = try ssa.SsaBuilder.init(a, "fp_chain", &.{ .u64, .u64 }, .u64);
+        defer b.deinit();
+        const entry = try b.createBlock();
+        const hi = try b.createBlock();
+        const lo = try b.createBlock();
+        b.switchToBlock(entry);
+        const ia = try b.param(0);
+        const ib = try b.param(1);
+        const fa = try b.convertFloat(ia, .f64, false);
+        const fb = try b.convertFloat(ib, .f64, true);
+        const sa = if (T == f32) try b.convertFloat(fa, .f32, false) else fa;
+        const sb = if (T == f32) try b.convertFloat(fb, .f32, false) else fb;
+        const prod = try b.fmul(sa, sb);
+        const diff = try b.fsub(sa, sb);
+        const sum = try b.fadd(prod, diff);
+        const bits = try b.reinterpret(sum, .u64);
+        const one_bits: u64 = if (T == f32) @as(u32, @bitCast(@as(f32, 1.0))) else @bitCast(@as(f64, 1.0));
+        const one = try b.constTyped(if (T == f32) .f32 else .f64, one_bits);
+        try b.branch(try b.cmp(.fcmp_lt, prod, one), hi, lo);
+        b.switchToBlock(hi);
+        try b.ret(bits);
+        b.switchToBlock(lo);
+        try b.ret(try b.add(bits, try b.constU64(1)));
+        _ = try module.addFunction(a, try b.finish());
+
+        var image = try compileModule(a, &module, .native, .{});
+        defer image.deinit(a);
+        const words = image.words.items[0..image.code_words];
+        // No GPR->FP fmov (0x1E27 / 0x9E67) is needed: ucvtf/scvtf/fcvt/fmul/fsub/fadd/fcmp stay in FP regs
+        // and 1.0 is materialized via fmov #imm8.
+        var gpr_to_fp: usize = 0;
+        var fp_imm: usize = 0;
+        for (words) |w| {
+            if (w & 0x7FBF_FC00 == 0x1E27_0000) gpr_to_fp += 1;
+            if (w & 0xFF20_1FE0 == 0x1E20_1000) fp_imm += 1;
+        }
+        try t.expectEqual(@as(usize, 0), gpr_to_fp);
+        try t.expectEqual(@as(usize, 1), fp_imm);
+    }
+}
+
+test "native FP register bank uses v16..v31 beyond six simultaneous values and encodes all 256 imm8 values" {
+    const t = std.testing;
+    const a = t.allocator;
+    // Exhaustively verify all 256 AArch64 8-bit FP immediates in both f32 and f64.
+    for (0..256) |raw| {
+        const imm8: u8 = @intCast(raw);
+        const sign: u64 = (imm8 >> 7) & 1;
+        const b_bit: u1 = @truncate(imm8 >> 6);
+        const rest: u64 = imm8 & 0x3f;
+        const f32_bits: u64 = (sign << 31) | (@as(u64, if (b_bit == 1) 0x1f else 0x20) << 25) | (rest << 19);
+        const f64_bits: u64 = (sign << 63) | (@as(u64, if (b_bit == 1) 0x0ff else 0x100) << 54) | (rest << 48);
+        try t.expectEqual(imm8, enc.encodeFpImm8(f32_bits, true).?);
+        try t.expectEqual(imm8, enc.encodeFpImm8(f64_bits, false).?);
+    }
+    try t.expectEqual(@as(?u8, null), enc.encodeFpImm8(0, true));
+    try t.expectEqual(@as(?u8, null), enc.encodeFpImm8(0, false));
+    try t.expectEqual(@as(?u8, null), enc.encodeFpImm8(@bitCast(@as(f64, 3.141592653589793)), false));
+
+    var module: Module = .{};
+    defer module.deinit(a);
+    var b = try ssa.SsaBuilder.init(a, "many_fp", &.{ .u64, .u64 }, .u64);
+    defer b.deinit();
+    b.switchToBlock(try b.createBlock());
+    const x = try b.convertFloat(try b.param(0), .f64, false);
+    const y = try b.convertFloat(try b.param(1), .f64, false);
+    const half = try b.constTyped(.f64, @bitCast(@as(f64, 0.5)));
+    var vals: [10]ssa.ValueId = undefined;
+    for (&vals) |*v| v.* = try b.fmul(x, y);
+    var acc = try b.fadd(vals[0], half);
+    for (vals[1..]) |v| acc = try b.fadd(acc, v);
+    try b.ret(try b.convertFloat(acc, .u64, false));
+    _ = try module.addFunction(a, try b.finish());
+
+    var image = try compileModule(a, &module, .native, .{});
+    defer image.deinit(a);
+    var high_fp: usize = 0;
+    for (image.words.items[0..image.code_words]) |w| {
+        if (w & 0xFFE0_FC00 == enc.fmulD(0, 0, 0) and (w & 31) >= 16) high_fp += 1;
+    }
+    try t.expect(high_fp >= 4);
+}
+
+fn buildReverseBits(b: *ssa.SsaBuilder, input: ssa.ValueId, comptime Word: type, mask_u32: bool, skip_last: bool) !ssa.ValueId {
+    const ones: u64 = std.math.maxInt(Word);
+    const masks = [_]struct { s: u6, m: u64 }{
+        .{ .s = 1, .m = 0x5555_5555_5555_5555 & ones },
+        .{ .s = 2, .m = 0x3333_3333_3333_3333 & ones },
+        .{ .s = 4, .m = 0x0f0f_0f0f_0f0f_0f0f & ones },
+        .{ .s = 8, .m = 0x00ff_00ff_00ff_00ff & ones },
+        .{ .s = 16, .m = 0x0000_ffff_0000_ffff & ones },
+        .{ .s = 32, .m = 0x0000_0000_ffff_ffff },
+    };
+    const n_stages: usize = if (Word == u32) 5 else 6;
+    const start: usize = if (skip_last) 1 else 0;
+    var v = input;
+    for (masks[start..n_stages]) |stage| {
+        const m = try b.constU64(stage.m);
+        const s = try b.constU64(stage.s);
+        const down = try b.bitAnd(try b.lsr(v, s), m);
+        const up = try b.shl(try b.bitAnd(v, m), s);
+        v = try b.bitOr(down, up);
+        if (Word == u32 and mask_u32) v = try b.bitAnd(v, try b.constU64(ones));
+    }
+    return v;
+}
+
+test "native RBIT lowers 64-bit and 32-bit reverse_bits swap networks and rejects broken stages" {
+    const t = std.testing;
+    const a = t.allocator;
+    inline for (.{ u64, u32 }) |Word| {
+        for ([_]bool{ false, true }) |broken| {
+            for ([_]bool{ false, true }) |masked| {
+                if (Word == u64 and masked) continue;
+                var module: Module = .{};
+                defer module.deinit(a);
+                var b = try ssa.SsaBuilder.init(a, "rbit_test", &.{.u64}, .u64);
+                defer b.deinit();
+                b.switchToBlock(try b.createBlock());
+                const x = try b.param(0);
+                try b.ret(try buildReverseBits(&b, x, Word, masked, broken));
+                _ = try module.addFunction(a, try b.finish());
+
+                var image = try compileModule(a, &module, .native, .{});
+                defer image.deinit(a);
+                const want_op = if (Word == u64) enc.rbit(0, 0) else enc.rbitW(0, 0);
+                var count: usize = 0;
+                for (image.words.items[0..image.code_words]) |w| {
+                    if (w & 0xffff_fc00 == want_op) count += 1;
+                }
+                try t.expectEqual(@as(usize, @intFromBool(!broken)), count);
+                if (!broken and builtin.cpu.arch == .aarch64 and builtin.os.tag.isDarwin()) {
+                    for ([_]u64{ 0, 1, 0x8000_0000, 0x1234_5678_9abc_def0, std.math.maxInt(u64) }) |in| {
+                        const expected: u64 = @bitReverse(@as(Word, @truncate(in)));
+                        try t.expectEqual(expected, try jit.runJitRaw(image.words.items, in, 0, 0));
+                    }
+                }
+            }
+        }
+    }
+}

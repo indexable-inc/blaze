@@ -1,4 +1,4 @@
-//! The `std` feature exposes [`StdHeap`] and conversions for standard vectors and strings.
+//! [`StdHeap`] and conversions for standard vectors and strings.
 //! Host code can supply [`STD_HEAP`] wherever an allocator is required.
 
 #![deny(unsafe_code)]

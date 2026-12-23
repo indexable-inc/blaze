@@ -1,0 +1,106 @@
+//! The host (packages/runtime/std.md, `Host`): the process id, the cores it may use, the
+//! host's name, and exiting with a status.
+//!
+//! The facts are the world's, read when it was made: the simulation's are chosen by the test,
+//! a real world's by its entry (the host's name is handed in, as blaze-core has no effect that
+//! asks for it). Signals are left out: blaze-core's only signal effect is `Kill` of a child
+//! it spawned, and watching the process's own signals needs an effect it does not have.
+
+use alloc::sync::Arc;
+use core::num::NonZero;
+
+use blaze_runtime::{
+    io::{Io, Missing, Offers},
+};
+
+use blaze_build_id::BuildId;
+
+/// What a native world offers: everything its target's driver has an effect for
+/// ([`Offers::NATIVE`]).
+pub const OFFERS: Offers = Offers::NATIVE;
+
+pub use blaze_runtime::io::{Exit, HostFacts};
+
+/// The running image carries no linker id: it was linked without one. Nothing is put in its
+/// place (rule 3).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct NoBuildId;
+
+impl core::fmt::Display for NoBuildId {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.write_str(
+            "blaze_process::host: this program's image carries no linker build id (Mach-O LC_UUID on macOS; on Linux the GNU \
+             build-id note, written when linked with --build-id)",
+        )
+    }
+}
+
+impl core::error::Error for NoBuildId {}
+
+/// The host: from [`crate::host::Host::of`].
+#[derive(Clone)]
+pub struct Host {
+    io: Io,
+    facts: HostFacts,
+}
+
+impl Host {
+    pub fn pid(&self) -> u32 {
+        self.facts.pid
+    }
+
+    pub fn cores(&self) -> NonZero<usize> {
+        self.facts.cores
+    }
+
+    pub fn name(&self) -> Arc<str> {
+        Arc::clone(&self.facts.name)
+    }
+
+    /// This program's identity: the id its linker wrote into the running image ([`BuildId`]).
+    /// A program that keys what it keeps on its own code starts every key from it.
+    pub fn build_id(&self) -> Result<BuildId, NoBuildId> {
+        self.facts.build_id.ok_or(NoBuildId)
+    }
+
+    /// The running program's own file ([`HostFacts::exe`]). A host that cannot name it is
+    /// refused by name, never guessed from `argv[0]` (rule 3).
+    pub fn exe(&self) -> Result<Arc<str>, Missing> {
+        self.facts.exe.as_ref().map(Arc::clone).ok_or(Missing { capability: "exe" })
+    }
+
+    /// The machine's current boot identifier, used by stores to distinguish segments written in
+    /// this boot from earlier ones (without holding a whole `Io`).
+    pub fn boot(&self) -> Result<blaze_core::Boot, blaze_core::NoBoot> {
+        self.io.boot()
+    }
+
+    /// The process ends with `status`. In the simulation the calling task unwinds with an
+    /// [`Exit`] payload (no panic message) and the world remembers the status; a scope passes
+    /// the unwind on rather than failing a task with it.
+    pub fn exit(&self, status: i32) -> ! {
+        self.io.exit(status)
+    }
+}
+
+impl core::fmt::Debug for Host {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        write!(f, "Host({:?})", self.facts)
+    }
+}
+
+impl Host {
+    /// Acquire the host capability if this world offers it.
+    pub fn of(io: &Io) -> Option<Self> {
+        let facts = io.offered_host()?;
+        // clone: share the world whose host offer was checked above.
+        Some(Host { io: io.clone(), facts })
+    }
+
+    /// Require the host capability, naming the missing offer on failure.
+    pub fn need(io: &Io) -> Result<Self, blaze_runtime::io::Missing> {
+        Self::of(io).ok_or(blaze_runtime::io::Missing { capability: "host" })
+    }
+}
+
+impl blaze_reach::Capability for Host {}

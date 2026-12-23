@@ -12,6 +12,16 @@ const effects = @import("../../items/effects.zig");
 
 const row = @import("../../effect.zig");
 const range = @import("prove.zig");
+const root = @import("root");
+
+fn subscripts(b: *const g.Body) u64 {
+    var count: u64 = 0;
+    for (b.blocks) |block| {
+        const term = block.terminator;
+        if (term == .assert and term.assert.message == .bounds and term.assert.message.bounds.site == .subscript) count += 1;
+    }
+    return count;
+}
 
 /// Whether the flow graph of `owner` is proved. Constants run at compile time,
 /// where a failed check is an error already.
@@ -20,17 +30,49 @@ pub fn proves(q: anytype, owner: ids.Def, edition: ids.Edition) bool {
     return edition.isBlaze() and (q.kind(owner) == .fn_ or q.kind(owner) == .assoc_fn);
 }
 
+pub const Observations = range.Observations;
+
 /// The graph without the checks that cannot fail, or the first that may.
-pub fn guard(a: std.mem.Allocator, ts: ty.Types, q: anytype, owner: ids.Def, edition: ids.Edition, b: *const g.Body) !range.Result {
+pub fn guard(a: std.mem.Allocator, ts: ty.Types, q: anytype, owner: ids.Def, edition: ids.Edition, b: *const g.Body, observations: ?*Observations) !range.Result {
     if (comptime !written.known(@TypeOf(q))) return .{ .body = b.* };
-    if (!proves(q, owner, edition)) return .{ .body = b.* };
+    if (!proves(q, owner, edition)) {
+        if (@hasDecl(root, "countBounds") and root.count_bounds) {
+            const n = subscripts(b);
+            root.countBounds(n, n);
+        }
+        return .{ .body = b.* };
+    }
     const Source = struct {
         q: @TypeOf(q),
         owner: ids.Def,
+        inferred: bool,
+
+        pub fn needsSlot(s: @This(), o: hir.Origin) bool {
+            return s.inferred and written.edition(s.q, s.owner, o) == .blaze2027;
+        }
+
         pub fn at(s: @This(), o: hir.Origin) bool {
             return written.blaze(s.q, s.owner, o);
         }
     };
     const contract = try effects.contract(q, owner, false);
-    return range.prove(a, ts, q, b, Source{ .q = q, .owner = owner }, (contract.allowed | contract.trusted) & row.bit(.panic) != 0);
+    const item = q.node(owner);
+    const source = Source{
+        .q = q,
+        .owner = owner,
+        .inferred = item == .item_fn and item.item_fn.effects.start == item.item_fn.effects.end,
+    };
+    const result = try range.prove(a, ts, q, b, source, (contract.allowed | contract.trusted) & row.bit(.panic) != 0, observations);
+    if (@hasDecl(root, "countBounds") and root.count_bounds and result == .body) root.countBounds(subscripts(b), subscripts(&result.body));
+    return result;
+}
+
+/// The declared upper bound, before trusting any unchecked promise.
+pub fn allowance(a: std.mem.Allocator, q: anytype, d: ids.Def) ![]const []const u8 {
+    const limit = try effects.contract(q, d, false);
+    var names: std.ArrayList([]const u8) = .empty;
+    for (std.enums.values(row.Effect)) |e| {
+        if (limit.allowed & row.bit(e) != 0) try names.append(a, row.word(e));
+    }
+    return names.items;
 }
