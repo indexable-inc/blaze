@@ -1,6 +1,5 @@
 //! Feed the selected rows of a pinned snapshot to a signed relation.
 //! The caller decides which columns identify a row across revisions.
-#![feature(allocator_api)]
 
 #[derive(Debug)]
 pub type Error { Scan(blaze_rows::Error) | Query(blaze_delta::Error) }

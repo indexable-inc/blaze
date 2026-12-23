@@ -1,6 +1,5 @@
 //! Signed multisets. One apply is one logical instant.
 #![no_std]
-#![feature(allocator_api)]
 #![blaze::sans_io]
 #![forbid(unsafe_code)]
 
