@@ -2422,6 +2422,27 @@ impl<'a, K, V> Iterator for Iter<'a, K, V> {
     }
 
     fn size_hint(&self) -> (usize, Option<usize>) { (self.left, Some(self.left)) }
+
+    /// A leaf at a time: what `for_each`, `sum` and the like go through.
+    fn fold<B, F: FnMut(B, Self::Item) -> B>(self, init: B, mut each: F) -> B {
+        let (mut made, mut left) = (init, self.left);
+        let Some(mut span) = self.span else { return made };
+        while left > 0 {
+            let Gap { leaf, idx } = span.front;
+            let leaf = span.leaf_ref(leaf).leaf();
+            let end = leaf.len().min(idx + left);
+            for here in leaf.keys_init()[idx..end].iter().zip(&leaf.vals_init()[idx..end]) {
+                made = each(made, here);
+            }
+            left -= end - idx;
+            span.front.idx = end;
+            if left > 0 && let Some(above) = span.climb() {
+                made = each(made, above);
+                left -= 1;
+            }
+        }
+        made
+    }
 }
 
 impl<K, V> DoubleEndedIterator for Iter<'_, K, V> {

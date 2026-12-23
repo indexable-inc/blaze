@@ -2836,6 +2836,14 @@ fn btree_owned_keys_case(tape: &Tape) -> Result<(), Broke> {
         }
         oracle(ours.invariants())?;
         same("the map", ours.iter().map(|(k, v)| (**k, *v)), model.iter().map(|(k, v)| (*k, *v)))?;
+        let (mut some, mut others) = (ours.iter(), model.iter());
+        for _ in 0..tape.index(40, "from each end") {
+            let _ends = (some.next(), some.next_back(), others.next(), others.next_back());
+        }
+        let (mut folded, mut want) = (StdVec::new(), StdVec::new());
+        some.for_each(|(k, v)| folded.push((**k, *v)));
+        others.for_each(|(k, v)| want.push((*k, *v)));
+        same("the middle, folded", folded.into_iter(), want.into_iter())?;
         // Half of what is left goes to the caller, from both ends, and the other half with the iterator.
         let half = ours.len() / 2;
         let mut rest = ours.into_iter();
