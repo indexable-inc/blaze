@@ -137,7 +137,7 @@ test "transfers of a constant length are loads before stores, and others stay ca
         const id = try m.addFunction(a, try b.finish());
         const known = size <= most and !std.mem.eql(u8, name, "memchr");
         try t.expectEqual(@intFromBool(known), try run(a, &m, id));
-        try @import("validate.zig").validateModule(a, &m);
+        try ssa.validateModule(a, &m);
         const f = &m.functions.items[id];
         try t.expectEqual(!known, std.mem.findScalar(ssa.Op, f.insts.items(.op), .call_indirect) != null);
         if (!known) continue;

@@ -506,6 +506,11 @@ pub const Op = enum(u8) {
         };
     }
 
+    /// A plain one. Reading twice is no more than reading once.
+    pub fn isLoad(self: Op) bool {
+        return self.accessWidth() != 0 and !self.isStore();
+    }
+
     pub fn isStore(self: Op) bool {
         return self == .store8 or self == .store16 or self == .store32 or self == .store64 or self == .store128;
     }

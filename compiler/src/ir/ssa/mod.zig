@@ -8,6 +8,31 @@ const std = @import("std");
 const Allocator = std.mem.Allocator;
 
 pub const convention = @import("convention.zig");
+pub const digest = @import("digest.zig");
+pub const order = @import("order.zig");
+pub const byte_map = @import("byte_map.zig");
+pub const jobs = @import("jobs.zig");
+pub const remap = @import("remap.zig");
+pub const meaning = @import("meaning.zig");
+pub const Interp = @import("interp.zig");
+
+const dom = @import("dom.zig");
+pub const DomInfo = dom.DomInfo;
+pub const computeDominators = dom.computeDominators;
+pub const computeRpo = dom.computeRpo;
+pub const loopDepths = dom.loopDepths;
+
+const validate = @import("validate.zig");
+pub const ValidateError = validate.ValidateError;
+pub const validateFunc = validate.validateFunc;
+pub const validateFuncWithScratch = validate.validateFuncWithScratch;
+pub const validateModule = validate.validateModule;
+
+/// Random programs, for tests of what changes or runs them.
+pub const testing = if (@import("builtin").is_test) struct {
+    pub const random = @import("random.zig");
+} else struct {};
+
 pub const Area = enum(u32) { incoming, outgoing };
 pub const ValueId = u32;
 pub const BlockId = u32;
@@ -85,6 +110,15 @@ pub const Inst = struct {
             .branch, .unwind => .{ &self.rhs, &self.aux },
             .ret, .trap => .{ null, null },
         };
+    }
+
+    /// The distinct blocks that a terminator can go to, the one to lay out next first.
+    pub fn edges(self: Inst) [2]BlockId {
+        var copy = self;
+        const other, const next = copy.targets();
+        const last = (next orelse return .{ NONE, NONE }).*;
+        const first = (other orelse return .{ last, NONE }).*;
+        return .{ last, if (first == last) NONE else first };
     }
 
     pub inline fn makeConst(ty: IrType, value: u64) Inst {
@@ -222,6 +256,22 @@ pub const Borrow = packed struct(u32) {
         if (inst.op != .param and inst.op != .copy) return null;
         const proof: Borrow = @bitCast(inst.rhs);
         return if (proof.tag == marker) proof else null;
+    }
+};
+
+/// What the front end knows of a word because of its type, in the rhs of a copy like a borrow.
+pub const Known = packed struct(u32) {
+    /// The word is less than this. Zero: no such bound.
+    below: u22 = 0,
+    nonzero: bool = false,
+    tag: u9 = marker,
+
+    const marker = 0x10c;
+
+    pub fn decode(inst: Inst) ?Known {
+        if (inst.op != .copy) return null;
+        const known: Known = @bitCast(inst.rhs);
+        return if (known.tag == marker) known else null;
     }
 };
 
@@ -388,6 +438,17 @@ pub const Function = struct {
         return out;
     }
 
+    /// `deinit` frees the copy's columns and side tables. The name stays the original's.
+    pub fn clone(self: *const Function, allocator: Allocator) Allocator.Error!Function {
+        var out = self.emptyBody();
+        errdefer out.deinit(allocator);
+        out.insts = try self.insts.clone(allocator);
+        inline for (.{ "blocks", "block_preds", "phi_incomings", "call_args" }) |field| {
+            try @field(out, field).appendSlice(allocator, @field(self, field).items);
+        }
+        return out;
+    }
+
     pub fn deinit(self: *Function, allocator: Allocator) void {
         self.insts.deinit(allocator);
         self.blocks.deinit(allocator);
@@ -520,7 +581,14 @@ pub const DataPointer = struct {
     },
     /// The vtables that code can read through this address. Pruning keeps their functions.
     tables: struct { offset: u32 = 0, len: u32 = 0 } = .{},
+    /// How many bytes there are from the target on, or 0 if nobody said.
+    len: u32 = 0,
 };
+
+const Fixed = struct { at: u32, len: u32 };
+
+/// Bytes of the image that the program cannot change, but for the addresses at `pointers`, which count from `at`.
+pub const Constant = struct { bytes: []const u8 = "", pointers: []const DataPointer = &.{}, at: u32 = 0 };
 
 /// Where an import lies after all: this program defines it, in the code of a function or in the globals. Code and
 /// data name it as an import, and the code generator makes each such reference a direct one.
@@ -630,6 +698,7 @@ pub const Module = struct {
     globals: std.ArrayListUnmanaged(u8) = .empty,
     globals_alignment: u32 = 1,
     data_pointers: std.ArrayListUnmanaged(DataPointer) = .empty,
+    fixed: std.ArrayListUnmanaged(Fixed) = .empty,
     sections: std.ArrayListUnmanaged(Section) = .empty,
     extern_syms: std.ArrayListUnmanaged([]u8) = .empty,
     extern_sym_map: std.StringHashMapUnmanaged(u32) = .empty,
@@ -645,6 +714,7 @@ pub const Module = struct {
         self.globals.deinit(allocator);
         allocator.free(self.threads.offsets);
         self.data_pointers.deinit(allocator);
+        self.fixed.deinit(allocator);
         for (self.sections.items) |s| s.deinit(allocator);
         self.sections.deinit(allocator);
         self.vtable_entries.deinit(allocator);
@@ -791,6 +861,61 @@ pub const Module = struct {
         return offset;
     }
 
+    /// Nothing writes to these bytes of `globals` once the loader has filled in the addresses. The offsets go up.
+    pub fn fix(self: *Module, allocator: Allocator, offset: u32, len: u32) !void {
+        const list = self.fixed.items;
+        std.debug.assert(list.len == 0 or list[list.len - 1].at + list[list.len - 1].len <= offset);
+        std.debug.assert(@as(u64, offset) + len <= self.globals.items.len);
+        try self.fixed.append(allocator, .{ .at = offset, .len = len });
+    }
+
+    /// What the program finds at the address that `x` makes, as far as that is short and known before it runs.
+    pub fn constant(self: *const Module, x: Inst) Constant {
+        return switch (x.op) {
+            .str_ptr => .{ .bytes = self.readOnly(x.lhs, x.rhs) },
+            .global_addr => self.global(x.lhs),
+            else => .{},
+        };
+    }
+
+    const most_constant = 64;
+
+    /// Up to where the linker still fills in the entry of a vtable.
+    fn readOnly(self: *const Module, offset: u32, len: u32) []const u8 {
+        const all = self.rodata.items;
+        if (offset > all.len) return "";
+        const bytes = all[offset..][0..@min(len, most_constant, all.len - offset)];
+        const entries = self.vtable_entries.items;
+        const next = std.sort.partitionPoint(VtableEntry, entries, offset, struct {
+            fn before(at: u32, e: VtableEntry) bool {
+                return e.rodata_offset + 4 <= at;
+            }
+        }.before);
+        if (next == entries.len) return bytes;
+        return bytes[0..@min(bytes.len, entries[next].rodata_offset -| offset)];
+    }
+
+    fn global(self: *const Module, offset: u32) Constant {
+        const n = std.sort.partitionPoint(Fixed, self.fixed.items, offset, struct {
+            fn before(at: u32, p: Fixed) bool {
+                return p.at + p.len <= at;
+            }
+        }.before);
+        if (n == self.fixed.items.len) return .{};
+        const part = self.fixed.items[n];
+        if (part.at > offset) return .{};
+        const len = @min(part.at + part.len - offset, most_constant);
+        const list = self.data_pointers.items;
+        const before = struct {
+            fn before(at: u32, p: DataPointer) bool {
+                return p.at + 8 <= at;
+            }
+        }.before;
+        const first = std.sort.partitionPoint(DataPointer, list, offset, before);
+        const last = std.sort.partitionPoint(DataPointer, list, offset + len + 7, before);
+        return .{ .bytes = self.globals.items[offset..][0..len], .pointers = list[first..last], .at = offset };
+    }
+
     /// The bytes of `header`, then the entries. Returns where they start: on eight bytes with a header.
     pub fn addVtable(self: *Module, allocator: Allocator, header: []const u8, callees: []const FnId) !u32 {
         const alignment: u32 = if (header.len == 0) 4 else 8;
@@ -850,9 +975,9 @@ pub fn DataSpan(comptime Label: type, comptime empty: Label) type {
             if (x.at != y.at) return x.at < y.at;
             // The one that says the most is the last, which `Graph.span` finds.
             if (x.len != y.len) return x.len < y.len;
-            return @backingInt(order(x.kind)) < @backingInt(order(y.kind));
+            return @backingInt(rank(x.kind)) < @backingInt(rank(y.kind));
         }
-        fn order(k: Kind) enum(u2) { location, data, thread, shared } {
+        fn rank(k: Kind) enum(u2) { location, data, thread, shared } {
             return switch (k) {
                 .location => .location,
                 .data => .data,

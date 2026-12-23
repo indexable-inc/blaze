@@ -2,9 +2,8 @@
 //! part: a word, a float, a pointer and a vector of 16 bytes are one value each.
 const std = @import("std");
 const ssa = @import("../ssa/mod.zig");
-const l1 = @import("../../l1_frontier.zig");
-const dom = @import("dom.zig");
-const remap = @import("remap.zig");
+const Bitset = @import("../../fast/bitset.zig").Bitset;
+const remap = ssa.remap;
 const Allocator = std.mem.Allocator;
 const NONE = ssa.NONE;
 
@@ -33,7 +32,7 @@ const Header = struct { inst: ssa.Inst, next: u32 };
 const Escape = @import("terminal_slot.zig");
 const Write = struct { before: u32, addr: u32, value: u32, width: u8 };
 
-pub fn run(allocator: Allocator, func: *ssa.Function, tracked: l1.DenseBitset, scratch: Allocator) !bool {
+pub fn run(allocator: Allocator, func: *ssa.Function, tracked: Bitset, scratch: Allocator) !bool {
     const blocks = func.blocks.items;
     const n = func.insts.len;
     if (blocks.len < 2 or func.predsOf(0).len != 0) return false;
@@ -123,7 +122,7 @@ pub fn run(allocator: Allocator, func: *ssa.Function, tracked: l1.DenseBitset, s
         if (slot.valid and slot.stores) break;
     } else return false;
 
-    var tree = try dom.computeDominators(scratch, func);
+    var tree = try ssa.computeDominators(scratch, func);
     defer tree.deinit(scratch);
     if (tree.rpo_order.len != blocks.len) return false;
     const state = try scratch.alloc(State, blocks.len);
@@ -421,7 +420,7 @@ test "mem2reg truncates narrow fields at reads and isolates straddling writes" {
         var f = try b.finish();
         defer f.deinit(a);
         try t.expect(try @import("sroa.zig").runSroa(a, &f));
-        try @import("validate.zig").validateFunc(a, &f, null);
+        try ssa.validateFunc(a, &f, null);
         const ops = f.insts.items(.op);
         try t.expectEqual(@as(usize, if (overlap) 1 else 3), std.mem.countScalar(ssa.Op, ops, .phi));
         const sum = f.insts.get(f.insts.items(.lhs)[ops.len - 1]);
@@ -468,7 +467,7 @@ test "mem2reg preserves f32 payload bits and rejects mixed store types" {
         var f = try b.finish();
         defer f.deinit(a);
         _ = try @import("sroa.zig").runSroa(a, &f);
-        try @import("validate.zig").validateFunc(a, &f, null);
+        try ssa.validateFunc(a, &f, null);
         const read = f.insts.get(f.insts.items(.lhs)[f.insts.len - 1]);
         try t.expectEqual(if (mixed) ssa.Op.load32 else ssa.Op.reinterpret, read.op);
         if (!mixed) {
@@ -524,9 +523,9 @@ test "mem2reg materializes a loop word only at a proven terminal escape" {
         }
         var f = try b.finish();
         defer f.deinit(a);
-        try @import("validate.zig").validateFunc(a, &f, null);
+        try ssa.validateFunc(a, &f, null);
         _ = try @import("sroa.zig").runSroa(a, &f);
-        try @import("validate.zig").validateFunc(a, &f, null);
+        try ssa.validateFunc(a, &f, null);
         const ops = f.insts.items(.op);
         // What was never written may be anything, so `missing` starts from a zero.
         if (case != .publish and case != .direct and case != .cast and case != .missing) {
@@ -596,9 +595,9 @@ test "mem2reg promotes multiple loop accumulators escaping before unwinding call
     try b.trap();
     var f = try b.finish();
     defer f.deinit(a);
-    try @import("validate.zig").validateFunc(a, &f, null);
+    try ssa.validateFunc(a, &f, null);
     try t.expect(try @import("sroa.zig").runSroa(a, &f));
-    try @import("validate.zig").validateFunc(a, &f, null);
+    try ssa.validateFunc(a, &f, null);
     const ops = f.insts.items(.op);
     try t.expect(std.mem.findScalar(ssa.Op, ops, .load64) == null);
     try t.expectEqual(@as(usize, 2), std.mem.countScalar(ssa.Op, ops, .phi));

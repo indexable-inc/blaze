@@ -277,7 +277,7 @@ test "rust.ext_effects drop_with ends each value once, in reverse order" {
         var out: mono.Product = .{};
         errdefer std.debug.print("{s}\n{s}\n fault {?s}\n", .{ case[1], case[2], out.fault });
         try rust.compile.single(a, try std.mem.concat(a, u8, &.{ header, contexts, case[1], "\n", entry, "{ ", case[2], " }" }), null, &out);
-        var code = try @import("../code/native_test.zig").publish(a, &out.module);
+        var code = try @import("../../codegen/tests/calling.zig").publish(a, &out.module);
         defer code.deinit();
         const main = try code.getFn(*const fn () callconv(.c) i32, out.entry);
         try std.testing.expectEqual(case[0], main());

@@ -2,7 +2,7 @@
 //! order, since the same source definition can have multiple instances.
 const std = @import("std");
 const ssa = @import("../ssa/mod.zig");
-const digest = @import("../ssa/digest.zig");
+const digest = ssa.digest;
 const A = std.mem.Allocator;
 const S = []const u8;
 

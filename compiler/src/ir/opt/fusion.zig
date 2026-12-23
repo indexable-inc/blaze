@@ -2,7 +2,7 @@
 //! have been proved redundant. Match the whole CFG before emitting anything.
 const std = @import("std");
 const ssa = @import("../ssa/mod.zig");
-const byte_map = @import("../ssa/byte_map.zig");
+const byte_map = ssa.byte_map;
 const scev = @import("scev.zig");
 const F = ssa.Function;
 

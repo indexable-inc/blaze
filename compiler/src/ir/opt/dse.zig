@@ -3,7 +3,7 @@
 //! forgets an opportunity, never evidence of an alias.
 const std = @import("std");
 const ssa = @import("../ssa/mod.zig");
-const Bits = @import("../../l1_frontier.zig").DenseBitset;
+const Bits = @import("../../fast/bitset.zig").Bitset;
 const Id = ssa.ValueId;
 const Function = ssa.Function;
 

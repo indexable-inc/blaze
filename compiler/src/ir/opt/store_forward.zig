@@ -1,7 +1,7 @@
 const ssa = @import("../ssa/mod.zig");
 const std = @import("std");
 const Allocator = std.mem.Allocator;
-const l1 = @import("../../l1_frontier.zig");
+const Bitset = @import("../../fast/bitset.zig").Bitset;
 const Inst = ssa.Inst;
 const Function = ssa.Function;
 const ValueId = ssa.ValueId;
@@ -12,10 +12,10 @@ const StoreVal = struct { width: u8, val: ValueId, gen: u32 };
 
 pub const StoreTable = struct {
     allocator: Allocator,
-    local: l1.DenseBitset,
-    slot_has_narrow: l1.DenseBitset,
+    local: Bitset,
+    slot_has_narrow: Bitset,
     func: *Function,
-    is_const: l1.DenseBitset,
+    is_const: Bitset,
     const_val: []u64,
     canonical: []ValueId,
     entries: std.AutoHashMapUnmanaged(StoreKey, StoreVal) = .empty,
@@ -127,20 +127,20 @@ pub const StoreTable = struct {
 
 pub const EscapeScan = struct {
     f: *Function,
-    slots: l1.DenseBitset,
+    slots: Bitset,
     ops: []const ssa.Op,
     base: []const ValueId,
     ignore_ret: bool = false,
 
-    pub fn direct(f: *Function, slots: l1.DenseBitset) void {
+    pub fn direct(f: *Function, slots: Bitset) void {
         directWith(f, slots, false);
     }
 
-    pub fn directExceptRet(f: *Function, slots: l1.DenseBitset) void {
+    pub fn directExceptRet(f: *Function, slots: Bitset) void {
         directWith(f, slots, true);
     }
 
-    fn directWith(f: *Function, slots: l1.DenseBitset, ignore_ret: bool) void {
+    fn directWith(f: *Function, slots: Bitset, ignore_ret: bool) void {
         const ops = f.insts.items(.op);
         for (ops, 0..) |op, i| if (op == .stack_alloc) {
             slots.set(i);

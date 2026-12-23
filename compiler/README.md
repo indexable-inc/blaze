@@ -12,6 +12,7 @@ Use Zig 0.17.1. The build refuses other versions and says where to look.
 | Does it typecheck? | `zig build check` |
 | Link the correctness suite without running it | `zig build test-link -Dtarget=x86_64-windows-gnu` |
 | Test one topic | `zig build test -Dfilter=<topic> --summary all` |
+| Test the optimizer alone, or it and the code generators | `zig build test-ir`, `zig build test-codegen` |
 | Test one topic on Mac under Rosetta | `tools/bin/dev fast test <topic>` uses this checkout and refuses a `dev` from another worktree. |
 | Before a pull request | `zig build quick`; `main` runs `zig build test` afterwards |
 | Talk to `blaze mcp` as an agent does, with timings | `zig build test-mcp` |
@@ -71,8 +72,10 @@ linked bytes with fresh builds, run each result and check that omitting instruct
 the key causes a mismatch.
 
 A filter that names no test fails the run. The count includes about 30 unnamed import tests. A new file
-with tests needs its line in `src/all_tests.zig` (the test there prints the missing line) or
-`src/bench_tests.zig`, and the namespace list in `build.zig` must select it.
+with tests needs its line in a list: `zig run lists.zig -- src --write` puts it into `src/ir_tests.zig`,
+`src/codegen_tests.zig` or `src/all_tests.zig` by its folder, and `zig build structure` fails when it is in none.
+Each of the three imports the one before, so `zig build test` still runs every test. A file whose tests only measure goes
+into `src/bench_tests.zig`, and the namespace list in `build.zig` must select it.
 
 ## How source becomes a program
 
@@ -131,7 +134,8 @@ executable still does not start: that is a separate right, which only the packag
 `blaze run`.
 
 `store/` caches results by content. `fast/` holds system calls, the thread pool and in-memory emitters.
-`layers.zig` has the order of all parts, and `zig build check` refuses an import that goes up.
+`layers.zig` has the order of all parts, and `zig build check` refuses an import that goes up. It also has the doors: other
+parts may import only `ir/ssa/mod.zig` from the SSA and only `ir/opt.zig` from the optimizer.
 
 ## Where to change things
 
