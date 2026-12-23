@@ -2,6 +2,7 @@
 #![feature(intrinsics, lang_items)]
 #![allow(internal_features)]
 
+pub mod channel;
 pub mod code;
 mod explain;
 pub mod files;
@@ -9,10 +10,17 @@ pub mod plan;
 #[cfg(test)]
 pub mod project;
 pub mod query;
+pub mod storage;
+pub mod lines;
+pub mod edit;
 
 pub use query::{Error, Query, Source};
 
 pub mod prelude {
+    pub use crate::channel::{Channel, ChannelQuery, Codec, Disk, channel};
+    pub use crate::edit::edit;
+    pub use crate::lines::Line;
+    pub use crate::storage::{read, write};
     pub use crate::files::{File, Size, ls, walk};
     pub use crate::{Query, Show};
 }
@@ -144,5 +152,11 @@ mod tests {
         out.clear();
         Vec::from([Some("a"), None]).render(&mut out).unwrap();
         (out == b"[Some(a), None]").then_some(()).unwrap();
+    }
+}
+
+impl<T: Render> Render for Result<T, Error> {
+    fn render(self, out: &mut dyn Write) -> Result<(), Error> {
+        self?.render(out)
     }
 }

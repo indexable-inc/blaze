@@ -540,8 +540,8 @@ pub fn copyBounds(facts: *Facts, a: std.mem.Allocator, ts: ty.Types, q: anytype,
     return bounds;
 }
 
-pub fn collect(a: std.mem.Allocator, ts: ty.Types, q: anytype, cache: *types.solve.Cache, h: *const hir.Body, t: *const typed.Typed, output: ty.Ty) !Facts {
-    var facts: Facts = .{ .cache = cache, .args = t.args, .missing_index = !q.db.indexed, .missing_copy = q.lang(.copy) == null, .missing_drop = q.lang(.drop) == null, .offset_of = q.lang(.offset_of) };
+pub fn collect(a: std.mem.Allocator, ts: ty.Types, q: anytype, cache: *types.solve.Cache, h: *const hir.Body, t: *const typed.Typed, output: ty.Ty, part: Part) !Facts {
+    var facts: Facts = .{ .part = part, .cache = cache, .args = t.args, .missing_index = !q.db.indexed, .missing_copy = q.lang(.copy) == null, .missing_drop = q.lang(.drop) == null, .offset_of = q.lang(.offset_of) };
     facts.classify_frees = h.edition == .blaze2027;
     if (!facts.classify_frees) for (h.foreign) |token| {
         if (token.edition == .blaze2027) {
@@ -549,7 +549,12 @@ pub fn collect(a: std.mem.Allocator, ts: ty.Types, q: anytype, cache: *types.sol
             break;
         }
     };
-    var table = types.infer.Table.init(a, ts, h.owner.owner());
+    // Source can only rely on upstream impls. Substitution can introduce a caller's
+    // type, whose Copy and Drop impls are invisible from the generic definition.
+    var table = switch (part) {
+        .whole => types.infer.Table.init(a, ts, h.owner.owner()),
+        .instance => types.infer.Table.codegen(a, ts),
+    };
     table.erased = true;
     var solver = types.solve.Solver(@TypeOf(q)).init(q, &table, cache, .no_args);
     const columns = [_][]const ty.Ty{ &.{output}, t.local_ty, t.expr_ty, t.pat_ty };
