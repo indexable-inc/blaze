@@ -316,11 +316,14 @@ fn alone(a: A, dir: S, file: S, o: graph.Options) !Unit {
 /// Call it only after a plan failed, so that a command with all of its sources stays offline.
 pub fn fetchMissing(a: A, io: std.Io, dir: S, o: graph.Options, w: *std.Io.Writer) !void {
     const corpus = @import("../rust/package/corpus.zig");
+    var env = try @import("../fast/os_fast.zig").environment(a);
+    try env.put("GIT_TERMINAL_PROMPT", "0");
     while (true) {
         var cache = try registry(a, io, null);
         try std.Io.Dir.cwd().createDirPath(io, cache.src_dir);
         try std.Io.Dir.cwd().createDirPath(io, cache.index_dir);
         cache.online = general;
+        cache.download = .{ .allocator = general, .log = w, .env = &env };
         const missing = try graph.missingSources(a, &cache, dir, o);
         if (missing.len == 0) return;
         try corpus.install(a, io, try files.corpus(a), cache.src_dir, &cache, missing, w);
