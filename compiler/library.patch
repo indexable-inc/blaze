@@ -1,10 +1,10 @@
 diff --git a/DIGEST b/DIGEST
 new file mode 100644
-index 0000000000000000000000000000000000000000..18551d9365f65024780bd02ab088a483bbe8cdb7
+index 0000000000000000000000000000000000000000..69fa7c45f2cab05843cbb19adcce26789762480a
 --- /dev/null
 +++ b/DIGEST
 @@ -0,0 +1 @@
-+733791651f7f28219ade1c9636e5efaf9cc0ae073eae8de7b29c5d76d8389446
++a37c9b930d938350a1137acbe6baa375d2a81ce1a1da8288f50018212b5fa099
 diff --git a/UPSTREAM b/UPSTREAM
 new file mode 100644
 index 0000000000000000000000000000000000000000..48880a38211485ecce31f4c4bb513591d999e730
@@ -515,18 +515,43 @@ index 4974f62f15bcd89e391716f51b1b256afb86cbeb..cc0da5ac3671a6299d87370ee8b18288
  pub mod marker;
  pub mod ops;
 diff --git a/core/src/mem/manually_drop.rs b/core/src/mem/manually_drop.rs
-index 3fb844c7c2927876ad082f2ba904e51d520a0f1e..3a5ed5e0eac3e8c46b29f0872a39b69c32274936 100644
+index 3fb844c7c2927876ad082f2ba904e51d520a0f1e..572ee708de6cd707f7ec9db919e3f12a8fa14025 100644
 --- a/core/src/mem/manually_drop.rs
 +++ b/core/src/mem/manually_drop.rs
 @@ -154,6 +154,8 @@ use crate::ptr;
  #[repr(transparent)]
  #[rustc_pub_transparent]
  pub struct ManuallyDrop<T: ?Sized> {
-+    // Whoever holds the wrapper ends the value, so nobody owes it.
++    // `take` and `drop` end the value through a borrow, so a `Drop` around the wrapper can answer for it.
 +    #[blaze::consumes]
      value: T,
  }
  
+diff --git a/core/src/mem/mod.rs b/core/src/mem/mod.rs
+index a22e52f3a3bc72edbdeaa526f3a45f4d0c7a49d7..6f0f8d6e612748e8047c38f2845cc93d2e8f2c6c 100644
+--- a/core/src/mem/mod.rs
++++ b/core/src/mem/mod.rs
+@@ -192,6 +192,20 @@ pub const fn forget<T>(t: T) {
+     let _ = ManuallyDrop::new(t);
+ }
+ 
++/// Gives up a value that must be used up. [`forget`] does so for every other value, in safe code.
++///
++/// # Safety
++///
++/// Nothing may still count on the end of `value`: what it holds is never given back.
++#[inline]
++#[stable(feature = "blaze_linear", since = "1.0.0")]
++pub const unsafe fn abandon<T>(value: T) {
++    const unsafe fn given_up<T>(_: &mut ManuallyDrop<T>) {}
++    let mut value = ManuallyDrop::new(value);
++    // SAFETY: the caller gives the value up, and this body has the only borrow.
++    unsafe { given_up(&mut value) }
++}
++
+ /// Like [`forget`], but also accepts unsized values.
+ ///
+ /// While Rust does not permit unsized locals since its removal in [#111942] it is
 diff --git a/core/src/num/arbitrary.rs b/core/src/num/arbitrary.rs
 new file mode 100644
 index 0000000000000000000000000000000000000000..c75641005fd87b28fbbbed0a9f4b13a60b45801a
@@ -2521,6 +2546,19 @@ index af48c2eae8dd6dd058c93c845bd06eab9a2e4caa..209bf45f07d1737881cc5621f1b59545
      fn is_suffix_of<'a>(self, haystack: &'a str) -> bool
      where
          Self::Searcher<'a>: ReverseSearcher<'a>,
+diff --git a/core/src/ub_checks.rs b/core/src/ub_checks.rs
+index f25781ea8ce5aef2c332b19246c1b5c7e041b2c6..459e193a9aad2601f00d86a47acc8314ff85e090 100644
+--- a/core/src/ub_checks.rs
++++ b/core/src/ub_checks.rs
+@@ -64,6 +64,8 @@ macro_rules! assert_unsafe_precondition {
+             #[rustc_no_mir_inline]
+             #[inline]
+             #[rustc_nounwind]
++            // It ends the program because of a bug in unsafe code. That is no outcome that a caller can plan for.
++            #[blaze::nopanic(trusted = "it fails only where unsafe code has a bug")]
+             #[track_caller]
+             const fn precondition_check($($name:$ty),*) {
+                 if !$e {
 diff --git a/std/src/alloc.rs b/std/src/alloc.rs
 index 1878ea3e320441b1a8ae61010d57af616ad3ebb0..b02c7143271403ec7b2993a7927155058254711e 100644
 --- a/std/src/alloc.rs
@@ -5015,7 +5053,7 @@ index 4f281a4d627518a5fc777d6bed42dd0c6530f017..3425393868e505cf8cc775d5375422af
      // in the `select` loop below, and we wouldn't want one to block the other!
      out.set_nonblocking(true)?;
 diff --git a/std/src/sys/process/unix/unix.rs b/std/src/sys/process/unix/unix.rs
-index ab02c05ea49a957d0282087558d2b17c59c41b4b..d829ef57f7ece52bdf0b6e29d865c4cb59ea1d59 100644
+index ab02c05ea49a957d0282087558d2b17c59c41b4b..d61bce9dc59747ab2870c8db4107c41a53f0d5b7 100644
 --- a/std/src/sys/process/unix/unix.rs
 +++ b/std/src/sys/process/unix/unix.rs
 @@ -37,6 +37,7 @@ cfg_select! {
@@ -5037,7 +5075,23 @@ index ab02c05ea49a957d0282087558d2b17c59c41b4b..d829ef57f7ece52bdf0b6e29d865c4cb
  
          if self.saw_nul() {
              return Err(io::const_error!(
-@@ -228,6 +233,10 @@ impl Command {
+@@ -75,7 +80,14 @@ impl Command {
+         }
+ 
+         #[cfg(target_os = "linux")]
+-        let (input, output) = sys::net::Socket::new_pair(libc::AF_UNIX, libc::SOCK_SEQPACKET)?;
++        let (input, output) = if self.get_create_pidfd() {
++            use crate::sys::IntoInner;
++            let (rx, tx) = sys::net::Socket::new_pair(libc::AF_UNIX, libc::SOCK_SEQPACKET)?;
++            (rx.into_inner(), tx.into_inner())
++        } else {
++            // Only passing a pidfd needs a socket. Confined build scripts can use pipes.
++            sys::pipe::pipe()?
++        };
+ 
+         #[cfg(not(target_os = "linux"))]
+         let (input, output) = sys::pipe::pipe()?;
+@@ -228,6 +240,10 @@ impl Command {
  
      pub fn exec(&mut self, default: Stdio) -> io::Error {
          let envp = self.capture_env();
@@ -5048,7 +5102,52 @@ index ab02c05ea49a957d0282087558d2b17c59c41b4b..d829ef57f7ece52bdf0b6e29d865c4cb
  
          if self.saw_nul() {
              return io::const_error!(ErrorKind::InvalidInput, "nul byte found in provided data");
-@@ -999,6 +1008,7 @@ impl Process {
+@@ -847,11 +863,11 @@ impl Command {
+     }
+ 
+     #[cfg(target_os = "linux")]
+-    fn send_pidfd(&self, sock: &crate::sys::net::Socket) {
++    fn send_pidfd(&self, sock: &crate::sys::fd::FileDesc) {
+         use libc::{CMSG_DATA, CMSG_FIRSTHDR, CMSG_LEN, CMSG_SPACE, SCM_RIGHTS, SOL_SOCKET};
+ 
+         use crate::io::IoSlice;
+-        use crate::os::fd::RawFd;
++        use crate::os::fd::{AsRawFd, RawFd};
+         use crate::sys::cvt_r;
+ 
+         unsafe {
+@@ -897,7 +913,7 @@ impl Command {
+ 
+             // we send the 0-length message even if we failed to acquire the pidfd
+             // so we get a consistent SEQPACKET order
+-            match cvt_r(|| libc::sendmsg(sock.as_raw(), &msg, libc::MSG_EOR)) {
++            match cvt_r(|| libc::sendmsg(sock.as_raw_fd(), &msg, libc::MSG_EOR)) {
+                 Ok(0) => {}
+                 other => rtabort!("failed to communicate with parent process. {:?}", other),
+             }
+@@ -905,10 +921,11 @@ impl Command {
+     }
+ 
+     #[cfg(target_os = "linux")]
+-    fn recv_pidfd(&self, sock: &crate::sys::net::Socket) -> pid_t {
++    fn recv_pidfd(&self, sock: &crate::sys::fd::FileDesc) -> pid_t {
+         use libc::{CMSG_DATA, CMSG_FIRSTHDR, CMSG_LEN, CMSG_SPACE, SCM_RIGHTS, SOL_SOCKET};
+ 
+         use crate::io::IoSliceMut;
++        use crate::os::fd::AsRawFd;
+         use crate::sys::cvt_r;
+ 
+         unsafe {
+@@ -930,7 +947,7 @@ impl Command {
+             msg.msg_controllen = size_of::<Cmsg>() as _;
+             msg.msg_control = (&raw mut cmsg) as *mut _;
+ 
+-            if cvt_r(|| libc::recvmsg(sock.as_raw(), &mut msg, libc::MSG_CMSG_CLOEXEC)).is_err() {
++            if cvt_r(|| libc::recvmsg(sock.as_raw_fd(), &mut msg, libc::MSG_CMSG_CLOEXEC)).is_err() {
+                 return -1;
+             }
+ 
+@@ -999,6 +1016,7 @@ impl Process {
      }
  
      pub fn kill(&self) -> io::Result<()> {
@@ -5056,7 +5155,7 @@ index ab02c05ea49a957d0282087558d2b17c59c41b4b..d829ef57f7ece52bdf0b6e29d865c4cb
          self.send_signal(libc::SIGKILL)
      }
  
-@@ -1031,6 +1041,7 @@ impl Process {
+@@ -1031,6 +1049,7 @@ impl Process {
      }
  
      pub fn wait(&mut self) -> io::Result<ExitStatus> {
@@ -5064,7 +5163,7 @@ index ab02c05ea49a957d0282087558d2b17c59c41b4b..d829ef57f7ece52bdf0b6e29d865c4cb
          use crate::sys::cvt_r;
          if let Some(status) = self.status {
              return Ok(status);
-@@ -1038,16 +1049,21 @@ impl Process {
+@@ -1038,16 +1057,21 @@ impl Process {
          #[cfg(target_os = "linux")]
          if let Some(pid_fd) = self.pidfd.as_ref() {
              let status = pid_fd.wait()?;

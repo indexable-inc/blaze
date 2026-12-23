@@ -568,3 +568,33 @@ fn parallel_facts_of_has_zero_world_lock_contention() {
     assert!(inline_calls >= 64, "expected >= 64 inline calls across parallel workers, got {inline_calls}");
     println!("parallel facts_of (8 workers x 64 rounds): {locks_taken} world locks, {inline_calls} inline calls");
 }
+
+#[test]
+fn withheld_effects_never_reach_the_driver() {
+    let io = Io::sim_with(7, super::Offers::NONE);
+    let cx = root(&io);
+    io.record();
+    let result = io.call(&cx, |tag| Effect::Random { len: 8, tag });
+    assert!(matches!(result, Ok(Done::Failed(_))));
+    let tag = io.submit(|tag| Effect::Write { file: name("denied"), bytes: vec![1], tag });
+    assert!(matches!(io.take(tag), Some(Done::Failed(_))));
+    assert_eq!(io.generation(&name("denied")), 0);
+    assert!(io.asked().is_empty());
+}
+
+#[test]
+fn raw_requests_respect_stream_and_ancestor_grants() {
+    let mut world = super::SimWorld::new(7, Limits::USUAL);
+    world.top = 0;
+    world.offers = super::Offers { fs: true, out: true, ..super::Offers::NONE };
+    let io = Io::simulated(world);
+    let cx = root(&io);
+    io.record();
+    let tag = io.submit(|tag| Effect::Ancestors { most: 1, tag });
+    assert!(matches!(io.wait(&cx, tag, super::Ends::Once), Ok(Done::Failed(_))));
+    let denied = io.call(&cx, |tag| Effect::WriteOut {
+        stream: blaze_core::Stream::Stderr, bytes: vec![1], tag,
+    });
+    assert!(matches!(denied, Ok(Done::Failed(_))));
+    assert!(io.asked().is_empty());
+}

@@ -110,7 +110,6 @@ fn start(
     root: &Path,
     packages: &Path,
     home: &Path,
-    lock_text: &str,
     file: &Path,
     crate_name: &str,
 ) -> Started {
@@ -121,10 +120,6 @@ fn start(
     let mut manifest = format!(
         "[workspace]\n[package]\nname = \"{crate_name}\"\nversion = \"0.1.0\"\nedition = \"2024\"\n\n[dependencies]\n"
     );
-    let mut lock = format!(
-        "{lock_text}\n[[package]]\nname = \"{crate_name}\"\nversion = \"0.1.0\"\ndependencies = [\n"
-    );
-    let mut workspace = String::from("\n[workspace.dependencies]\n");
     let dependencies = body
         .lines()
         .map(|line| line.split_once("//").map_or(line, |(code, _)| code))
@@ -133,14 +128,9 @@ fn start(
         .collect::<std::collections::BTreeSet<_>>();
     for package in dependencies {
         let path = root.join("packages").join(package);
-        writeln!(workspace, "blaze-{package} = {{ path = {:?} }}", path).unwrap();
-        writeln!(manifest, "blaze-{package}.workspace = true").unwrap();
-        writeln!(lock, " \"blaze-{package}\",").unwrap();
+        writeln!(manifest, "blaze-{package} = {{ path = {:?} }}", path).unwrap();
     }
-    manifest.push_str(&workspace);
-    lock.push_str("]\n");
     fs::write(out.join("Cargo.toml"), manifest).unwrap_or_else(|error| panic!("{}: {error}", out.display()));
-    fs::write(out.join("Cargo.lock"), lock).unwrap_or_else(|error| panic!("{}: {error}", out.display()));
     let uses_main = body.contains("#[blaze_runtime::main") || body.contains("fn main(");
     let entry = if uses_main {
         body
@@ -153,14 +143,14 @@ fn start(
 
     let said = out.join("stderr.txt");
     let stderr = fs::File::create(&said).unwrap_or_else(|error| panic!("{}: {error}", said.display()));
-    let manifest_rel = out.strip_prefix(root).expect("scratch package under workspace").join("Cargo.toml");
+    let package_rel = out.strip_prefix(root).expect("scratch package under the root");
     #[expect(clippy::disallowed_methods, reason = "a test of the compiler's answer runs blaze; the directory is named below")]
     let mut command = Command::new(blaze);
     command
         .current_dir(root)
         .env(blaze_paths::env_vars::BLAZE_HOME, home)
-        .args(["build", "--compile-all", "--manifest-path"])
-        .arg(&manifest_rel)
+        .arg("build")
+        .arg(&package_rel)
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(stderr);
@@ -197,14 +187,12 @@ fn each_refusal_refuses_and_its_twin_compiles() {
     let fixtures = fixtures();
     assert!(!fixtures.is_empty(), "{FIXTURES}: no refusals");
     let root = workspace_root();
-    let lock_text = fs::read_to_string(root.join("Cargo.lock"))
-        .unwrap_or_else(|error| panic!("{}: {error}", root.join("Cargo.lock").display()));
     let mut failures = String::new();
     // Share a warm store only within this run.
     let base = DirGuard(support::fresh_home("runtime-refusals", true));
     let packages = DirGuard(support::fresh_dir(&root.join("target"), "runtime-refusals"));
     let home = base.0.join("home").join(blaze_paths::home::ROOT);
-    let compile = |file: &Path, name: &str| start(&blaze, &root, &packages.0, &home, &lock_text, file, name);
+    let compile = |file: &Path, name: &str| start(&blaze, &root, &packages.0, &home, file, name);
     let at_once = thread::available_parallelism().map_or(1, |it| it.get()).clamp(1, 4);
     for batch in fixtures.chunks(at_once) {
         let started: Vec<_> = batch

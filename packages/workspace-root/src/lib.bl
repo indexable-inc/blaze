@@ -4,11 +4,11 @@
 
 use std::path::PathBuf;
 
-/// Finds the repository root by walking upward from `start` until a directory containing both
-/// a root `Cargo.toml` and `packages/` is found. Works at any crate nesting depth.
+/// Finds the root of the project by walking upward from `start` until a directory holds a
+/// `project.bl`. Works at any depth.
 pub fn repo_root_from(start: &std::path::Path) -> Option<PathBuf> {
     for dir in start.ancestors() {
-        if dir.join("Cargo.toml").is_file() && dir.join("packages").is_dir() {
+        if dir.join("project.bl").is_file() {
             return Some(dir.to_path_buf());
         }
     }
@@ -16,13 +16,13 @@ pub fn repo_root_from(start: &std::path::Path) -> Option<PathBuf> {
 }
 
 /// Returns the repository root directory by walking upward from `CARGO_MANIFEST_DIR` to the
-/// workspace root marker (`Cargo.toml` + `packages/`).
+/// `project.bl` at the root.
 pub fn repo_root() -> std::io::Result<PathBuf> {
     let start = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
     repo_root_from(start).ok_or_else(|| {
         std::io::Error::new(
             std::io::ErrorKind::NotFound,
-            format!("no workspace root above {}", start.display()),
+            format!("no project.bl above {}", start.display()),
         )
     })
 }
@@ -34,14 +34,11 @@ mod tests {
     #[test]
     fn resolves_workspace_root_at_any_depth() -> std::io::Result<()> {
         let root = repo_root()?;
-        assert!(root.join("Cargo.toml").is_file());
-        assert!(root.join("packages").is_dir());
-        // Simulates 2-, 3-, and 4-level crate paths under `packages/`.
+        assert!(root.join("project.bl").is_file());
         for sub in [
-            "packages/flat-crate",
-            "packages/std/blaze-std",
-            "packages/blaze/front/blaze-scope",
-            "packages/apps/harness/harness",
+            "packages/flat",
+            "packages/harness/harness",
+            "packages/bfind/crates/deeper",
         ] {
             let synthetic = root.join(sub);
             assert_eq!(repo_root_from(&synthetic).as_deref(), Some(root.as_path()));
