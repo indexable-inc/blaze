@@ -35,32 +35,32 @@ pub const Dir = struct {
 
     /// The caller supplies the unescaped path attribute after cfg expansion.
     /// read returns FileNotFound only if this candidate does not exist.
-    /// `texts` holds the source.
+    /// `a` holds the file's name, and `texts` the source and the directory.
     pub fn child(self: Dir, a: A, texts: A, name: Str, path: ?Str, inline_: bool, read: Read) !Child {
         if (path) |p| {
             if (std.mem.findScalar(u8, p, 0) != null) return error.InvalidModulePath;
-            const target = try join(a, self.explicit, p);
+            const target = try join(texts, self.explicit, p);
             if (inline_) return .{ .dir = both(target) };
-            return .{ .dir = root(target), .file = target, .source = try read(texts, target) };
+            return .{ .dir = root(target), .file = try a.dupe(u8, target), .source = try read(texts, target) };
         }
 
-        const stem = try join(a, self.implicit, name);
+        const stem = try join(texts, self.implicit, name);
         if (inline_) return .{ .dir = both(stem) };
 
         for (@import("../paths.zig").extensions) |ext| {
-            const plain = try std.mem.concat(a, u8, &.{ stem, ext });
-            const nested = try std.mem.concat(a, u8, &.{ stem, "/mod", ext });
+            const plain = try std.mem.concat(texts, u8, &.{ stem, ext });
+            const nested = try std.mem.concat(texts, u8, &.{ stem, "/mod", ext });
             const one = try candidate(texts, read, plain);
             const two = try candidate(texts, read, nested);
             if (one) |src| {
                 if (two != null) return error.AmbiguousModuleFile;
                 return .{
                     .dir = .{ .explicit = self.implicit, .implicit = stem },
-                    .file = plain,
+                    .file = try a.dupe(u8, plain),
                     .source = src,
                 };
             }
-            if (two) |src| return .{ .dir = both(stem), .file = nested, .source = src };
+            if (two) |src| return .{ .dir = both(stem), .file = try a.dupe(u8, nested), .source = src };
         }
         return error.FileNotFound;
     }

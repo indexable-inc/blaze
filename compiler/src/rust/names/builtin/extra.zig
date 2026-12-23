@@ -34,7 +34,7 @@ pub fn helper(c: *Crate, scope: Def, p: Place, at: Place) !bool {
     if (t.tag(p.node) != .item_struct) return false;
     const fields = t.as(.item_struct, p.node);
     var path: std.ArrayList(ids.Symbol) = .empty;
-    defer path.deinit(c.a);
+    defer path.deinit(c.work);
     for (t.list(fields.attrs)) |n| {
         if (t.tag(n) != .attr) continue;
         const x = t.as(.attr, n);
@@ -50,7 +50,7 @@ pub fn helper(c: *Crate, scope: Def, p: Place, at: Place) !bool {
             if (global) i += 1;
             const first = i;
             while (i < end - 1 and tt.ident(tags[i])) {
-                try path.append(c.a, try c.intern(v.word(i)));
+                try path.append(c.work, try c.intern(v.word(i)));
                 i += 1;
                 if (i == end - 1 or tags[i] != .colon_colon) break;
                 i += 1;
@@ -96,14 +96,14 @@ const Input = struct {
     fn header(in: Input, c: *Crate, p: Place, g: tree.Index, out: *Bytes) !void {
         if (in.regions.len == 0) return generic.write(c, p, g, out, "", null);
         var original: Bytes = .empty;
-        defer original.deinit(c.a);
+        defer original.deinit(c.work);
         try generic.write(c, p, g, &original, "", null);
-        try out.append(c.a, '<');
+        try out.append(c.work, '<');
         for (in.regions) |r| {
-            try out.appendSlice(c.a, r.fresh);
-            try out.append(c.a, ',');
+            try out.appendSlice(c.work, r.fresh);
+            try out.append(c.work, ',');
         }
-        try out.appendSlice(c.a, if (original.items.len > 0) original.items[1..] else ">");
+        try out.appendSlice(c.work, if (original.items.len > 0) original.items[1..] else ">");
     }
 
     fn predicates(in: Input, c: *Crate, p: Place, g: tree.Index, out: *Bytes) !void {
@@ -111,12 +111,12 @@ const Input = struct {
         try generic.predicates(c, p, g, out);
         if (in.regions.len == 0) return;
         if (out.items.len == before) {
-            try out.appendSlice(c.a, " where ");
+            try out.appendSlice(c.work, " where ");
         } else if (!std.mem.endsWith(u8, std.mem.trimEnd(u8, out.items, " \t\n\r"), ",")) {
-            try out.append(c.a, ',');
+            try out.append(c.work, ',');
         }
         const v = c.view(p.buffer);
-        for (in.regions) |r| try out.print(c.a, "{s}:{s},", .{ v.word(r.tok), r.fresh });
+        for (in.regions) |r| try out.print(c.work, "{s}:{s},", .{ v.word(r.tok), r.fresh });
     }
 };
 
@@ -137,8 +137,8 @@ fn single(c: *Crate, p: Place, item: Item) !Input {
     if (field.ty == .none) return error.MissingFieldType;
     const start = @backingInt(t.token(field.ty));
     const v = c.view(p.buffer);
-    var parsed = try parse(c.a, &v.tokens, .ty, start);
-    defer parsed.tree.deinit(c.a);
+    var parsed = try parse(c.work, &v.tokens, .ty, start);
+    defer parsed.tree.deinit(c.work);
     if (parsed.tree.errors.items.len != 0 or parsed.end <= start or parsed.end >= v.tokens.tags.len) return error.InvalidFieldType;
     switch (v.tokens.tags[parsed.end]) {
         .eq, .comma, .r_brace, .r_paren => {},
@@ -162,8 +162,8 @@ fn shared(c: *Crate, d: Def, p: Place, g: tree.Index) !Input {
     const first = @backingInt(range.start);
     const after = @backingInt(range.end);
     if (after <= first or after - first < 3 or v.tokens.tags[first] != .l_paren or v.mate(first) != after - 1) return error.InvalidSharedTarget;
-    var parsed = try parse(c.a, &v.tokens, .ty, first + 1);
-    defer parsed.tree.deinit(c.a);
+    var parsed = try parse(c.work, &v.tokens, .ty, first + 1);
+    defer parsed.tree.deinit(c.work);
     const tr = &parsed.tree;
     if (tr.errors.items.len != 0 or parsed.end != after - 1 or parsed.node == .none or tr.tag(parsed.node) != .ty_path) return error.InvalidSharedTarget;
     const path = tr.as(.path, tr.as(.ty_path, parsed.node).path);
@@ -172,9 +172,9 @@ fn shared(c: *Crate, d: Def, p: Place, g: tree.Index) !Input {
     const args = tr.as(.segment, segment).args;
     if (args == .none or tr.tag(args) != .angle_args) return error.SharedTargetRequiresGenerics;
     var taken: std.StringHashMapUnmanaged(void) = .empty;
-    defer taken.deinit(c.a);
+    defer taken.deinit(c.work);
     if (g != .none) for (t.list(t.as(.generics, g).params)) |n| {
-        if (t.tag(n) == .param_lifetime) try taken.put(c.a, v.word(@backingInt(t.as(.param_lifetime, n).name)), {});
+        if (t.tag(n) == .param_lifetime) try taken.put(c.work, v.word(@backingInt(t.as(.param_lifetime, n).name)), {});
     };
     // Only lifetime arguments on the final segment are shortened. A reference
     // nested in a type argument still refers to the original lifetime.
@@ -184,10 +184,10 @@ fn shared(c: *Crate, d: Def, p: Place, g: tree.Index) !Input {
         if (tr.tag(n) != .lifetime) continue;
         const tok = @backingInt(tr.token(n));
         while (true) {
-            const fresh = try std.fmt.allocPrint(c.a, "'__shared{d}", .{next});
+            const fresh = try std.fmt.allocPrint(c.work, "'__shared{d}", .{next});
             next = try std.math.add(u32, next, 1);
             if (taken.contains(fresh)) continue;
-            try regions.append(c.a, .{ .tok = tok, .fresh = fresh });
+            try regions.append(c.work, .{ .tok = tok, .fresh = fresh });
             break;
         }
     }
@@ -210,7 +210,7 @@ pub fn expand(c: *Crate, h: *const Crate, d: Def, name: Str, origin: Tokens.Orig
         .Reborrow => .{},
         .CoerceShared => try shared(c, d, p, item.generics),
     };
-    const a = c.a;
+    const a = c.work;
     const v = c.view(p.buffer);
     var out: Bytes = .empty;
     try out.appendSlice(a, if (is_const) "#[automatically_derived] const impl" else "#[automatically_derived] impl");
@@ -272,7 +272,7 @@ pub fn expand(c: *Crate, h: *const Crate, d: Def, name: Str, origin: Tokens.Orig
         if (start == at) pos = @intCast(i);
     }
     const target: ids.Buffer = @fromBackingInt(@as(u32, @intCast(c.buffers.items.len)));
-    try c.direct.put(a, .{ .buffer = target, .token = pos orelse return error.MissingDeriveBinding }, trait);
+    try c.direct.put(c.a, .{ .buffer = target, .token = pos orelse return error.MissingDeriveBinding }, trait);
     return .{ .tags = result.tokens.tags, .text = result.tokens.text, .origin = .{ .loose = origins }, .edition = origin.edition };
 }
 

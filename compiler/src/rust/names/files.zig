@@ -159,8 +159,9 @@ pub const Files = struct {
         if (found.items.len == 0) return;
         q.mutex.lockUncancelable(parking);
         defer q.mutex.unlock(parking);
+        const texts = f.texts.allocator();
         for (found.items) |file| {
-            const slot = try f.ahead.getOrPut(f.a, try key(f.a, file.dir, file.name, file.path));
+            const slot = try f.ahead.getOrPut(texts, try key(texts, file.dir, file.name, file.path));
             if (slot.found_existing) continue;
             slot.value_ptr.* = file;
             try q.files.append(q.a, file);
@@ -194,7 +195,7 @@ pub const Files = struct {
                     const tags = p.view.tokens.tags;
                     if (end != args + 2 or tags[args] != .eq) continue :next;
                     if (tags[args + 1] != .str_lit and tags[args + 1] != .raw_str_lit) continue :next;
-                    path = @import("../syntax/lexer.zig").unescapeStringLit(f.a, p.view.word(args + 1), @fromBackingInt(@backingInt(tags[args + 1]))) catch |err| switch (err) {
+                    path = @import("../syntax/lexer.zig").unescapeStringLit(f.texts.allocator(), p.view.word(args + 1), @fromBackingInt(@backingInt(tags[args + 1]))) catch |err| switch (err) {
                         error.OutOfMemory => return error.OutOfMemory,
                         error.InvalidLiteral => continue :next,
                     };
@@ -202,7 +203,7 @@ pub const Files = struct {
             }
             const name = p.view.word(@backingInt(x.name));
             if (x.inline_ == .inline_) {
-                const child = dir.child(f.a, f.a, name, path, true, f.read) catch |err| switch (err) {
+                const child = dir.child(f.a, f.texts.allocator(), name, path, true, f.read) catch |err| switch (err) {
                     error.OutOfMemory => return error.OutOfMemory,
                     else => continue,
                 };

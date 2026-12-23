@@ -70,11 +70,11 @@ const Writer = struct {
     is_packed: bool,
 
     fn put(w: Writer, s: Str) !void {
-        try w.out.appendSlice(w.c.a, s);
+        try w.out.appendSlice(w.c.work, s);
     }
 
     fn mark(w: Writer, tok: tree.Token) !void {
-        try w.spans.append(w.c.a, .{ .offset = w.out.items.len, .token = tok });
+        try w.spans.append(w.c.work, .{ .offset = w.out.items.len, .token = tok });
     }
 
     fn ident(w: Writer, tok: tree.Token) !void {
@@ -114,7 +114,7 @@ const Writer = struct {
     }
 
     fn binding(w: Writer, side: Str, index: usize) !void {
-        try w.out.print(w.c.a, "__{s}_{d}", .{ side, index });
+        try w.out.print(w.c.work, "__{s}_{d}", .{ side, index });
     }
 
     fn pattern(w: Writer, name: tree.Token, data: Shape, side: Str) !void {
@@ -135,7 +135,7 @@ const Writer = struct {
         if (w.is_packed) try w.put("({");
         try w.put(side);
         try w.put(".");
-        if (field) |tok| try w.ident(tok) else try w.out.print(w.c.a, "{d}", .{i});
+        if (field) |tok| try w.ident(tok) else try w.out.print(w.c.work, "{d}", .{i});
         if (w.is_packed) try w.put("})");
     }
 
@@ -196,14 +196,14 @@ const Writer = struct {
         try w.put(if (record) w.method else w.tuple);
         try w.put("(");
         try w.mark(tok);
-        try w.out.print(w.c.a, "\"{s}\",", .{w.v.word(@backingInt(tok))});
+        try w.out.print(w.c.work, "\"{s}\",", .{w.v.word(@backingInt(tok))});
         if (record) {
             try w.put("&[");
             for (data.fields) |n| {
                 if (!w.c.active(w.place(n))) continue;
                 const field = w.t.as(.field, n).name.unwrap() orelse return error.MissingFieldName;
                 try w.mark(field);
-                try w.out.print(w.c.a, "\"{s}\",", .{w.v.word(@backingInt(field))});
+                try w.out.print(w.c.work, "\"{s}\",", .{w.v.word(@backingInt(field))});
             }
             try w.put("],");
         }
@@ -232,7 +232,7 @@ const Writer = struct {
             if (!w.c.active(w.place(n))) continue;
             const field = w.t.as(.field, n).name.unwrap();
             if (w.kind == .order) try w.put("let __r=");
-            if (w.kind == .check) try w.put("__is(") else try w.out.print(w.c.a, "__Trait::{s}(", .{w.method});
+            if (w.kind == .check) try w.put("__is(") else try w.out.print(w.c.work, "__Trait::{s}(", .{w.method});
             try w.reference(name, field, "self", i);
             if (w.kind == .hash) try w.put(",__state");
             if (w.kind == .order) {
@@ -240,10 +240,10 @@ const Writer = struct {
                 try w.reference(name, field, "other", i);
             }
             try w.put(");");
-            if (w.kind == .order) try w.out.print(w.c.a, "if __r!=__Trait::{s}(&(),&()){{return __r;}}", .{w.method});
+            if (w.kind == .order) try w.out.print(w.c.work, "if __r!=__Trait::{s}(&(),&()){{return __r;}}", .{w.method});
             i += 1;
         }
-        if (w.kind == .order) try w.out.print(w.c.a, "__Trait::{s}(&(),&())", .{w.method});
+        if (w.kind == .order) try w.out.print(w.c.work, "__Trait::{s}(&(),&())", .{w.method});
         try w.put("}");
     }
 
@@ -298,14 +298,14 @@ const Writer = struct {
                     break;
                 };
             }
-            if (active > 1 and w.kind == .hash) try w.out.print(w.c.a, "__Trait::{s}(&__Disc(self),__state);", .{w.method});
+            if (active > 1 and w.kind == .hash) try w.out.print(w.c.work, "__Trait::{s}(&__Disc(self),__state);", .{w.method});
             // Matching pairs of fieldless variants forces exhaustiveness
             // checking to enumerate their Cartesian product.
             if (active != 0 and !payload) switch (w.kind) {
                 .equal => return w.put(if (active == 1) "true" else "__Disc(self)==__Disc(other)"),
                 .order => {
-                    if (active == 1) return w.out.print(w.c.a, "__Trait::{s}(&(),&())", .{w.method});
-                    return w.out.print(w.c.a, "__Trait::{s}(&__Disc(self),&__Disc(other))", .{w.method});
+                    if (active == 1) return w.out.print(w.c.work, "__Trait::{s}(&(),&())", .{w.method});
+                    return w.out.print(w.c.work, "__Trait::{s}(&__Disc(self),&__Disc(other))", .{w.method});
                 },
                 .hash, .check => return,
                 .clone, .debug, .default => unreachable,
@@ -330,7 +330,7 @@ const Writer = struct {
             try w.put(",");
         }
         if (count == 0) return w.put("match *self {}");
-        if (count > 1 and w.kind == .order) try w.out.print(w.c.a, "_=>__Trait::{s}(&__Disc(self),&__Disc(other)),", .{w.method});
+        if (count > 1 and w.kind == .order) try w.out.print(w.c.work, "_=>__Trait::{s}(&__Disc(self),&__Disc(other)),", .{w.method});
         if (count > 1 and w.kind == .equal) try w.put("_ => false,");
         try w.put("}");
     }

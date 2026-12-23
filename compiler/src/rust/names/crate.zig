@@ -872,8 +872,12 @@ pub const Crate = struct {
                 const to = &mates[@backingInt(place.buffer)];
                 if (to.near.groups == 0) to.* = try c.mates.items[@backingInt(place.buffer)].copy(c.a);
             };
+        } else for (mates, c.buffers.items) |*to, *from| {
+            // That of a file lies there already.
+            if (from.from == .call) to.* = try to.copy(c.a);
         }
         c.mates = .fromOwnedSlice(mates);
+        try c.inactive.settle(c.a, c.options.again);
         c.outputs = try c.outputs.clone(c.a);
         c.params = try c.params.clone(c.a);
         c.matchers = .empty;
@@ -993,7 +997,7 @@ pub fn build(a: A, o: Options) !Crate {
     const node = c.ast(p.buffer).as(.root, p.node);
     // A crate that its own `#![cfg]` turns off is an empty one, with the library and a test harness as any other.
     const on = try attrs_mod.read(&c, p, node.attrs);
-    if (on == null) try c.inactive.put(a, p, {});
+    if (on == null) try c.inactive.put(work, p, {});
     _ = try c.add(.{ .parent = Def.none, .kind = .module, .name = try c.intern(o.name), .vis = .public, .place = p }, on orelse .{});
     {
         const flags = on orelse @as(@typeInfo(@TypeOf(on)).optional.child, .{});

@@ -38,18 +38,18 @@ const Builder = struct {
     /// A token of the builtin's own, resolved as the one at `at` is.
     fn one(b: *Builder, tag: tokens.Tag, sym: ids.Symbol, at: u32) !void {
         const span = b.mark();
-        try b.tags.append(b.c.a, tag);
-        try b.text.append(b.c.a, sym);
+        try b.tags.append(b.c.work, tag);
+        try b.text.append(b.c.work, sym);
         var o = b.v.origin(at);
         o.joint = false;
         // Nobody wrote it, so its place is the call and not the argument.
         o.span = span;
-        try b.origins.append(b.c.a, o);
+        try b.origins.append(b.c.work, o);
     }
     fn copy(b: *Builder, start: u32, end: u32) !void {
-        try b.tags.appendSlice(b.c.a, b.v.tokens.tags[start..end]);
-        b.v.tokens.text.copy(try b.text.addManyAsSlice(b.c.a, end - start), start);
-        for (start..end) |i| try b.origins.append(b.c.a, b.v.origin(@intCast(i)));
+        try b.tags.appendSlice(b.c.work, b.v.tokens.tags[start..end]);
+        b.v.tokens.text.copy(try b.text.addManyAsSlice(b.c.work, end - start), start);
+        for (start..end) |i| try b.origins.append(b.c.work, b.v.origin(@intCast(i)));
     }
     fn mark(b: *Builder) ids.Span {
         return .{ .buffer = b.target, .token = @intCast(b.tags.items.len) };
@@ -123,7 +123,7 @@ pub fn expand(c: *Crate, h: *const Crate, scope: ids.Def, p: Place, key: anytype
             try b.input(start, .{ .assembly = x });
             if (key == .global_asm) {
                 if (c.ast(p.buffer).tag(p.node) != .item_macro_call) return error.ExpectedGlobalAssemblyItem;
-                const tokens_out = try tt.index(c.files.texts.allocator(), c.symbols, try b.finish(end), target);
+                const tokens_out = try tt.index(c.work, c.symbols, try b.finish(end), target);
                 const out = try c.parse(tokens_out, "", .{ .call = p }, .whole_expr);
                 _ = try c.add(.{ .kind = .global_asm, .parent = scope, .place = out, .name = .empty, .vis = .{ .restricted = scope } }, .{});
                 return error.BuiltinReported;
@@ -147,8 +147,8 @@ pub fn expand(c: *Crate, h: *const Crate, scope: ids.Def, p: Place, key: anytype
             var predicate_end = start;
             if (key == .assert) {
                 if (start >= end) return error.MissingPredicate;
-                var parsed = try @import("../../syntax/parse.zig").parse(c.a, &v.tokens, .expr, start);
-                defer parsed.tree.deinit(c.a);
+                var parsed = try @import("../../syntax/parse.zig").parse(c.work, &v.tokens, .expr, start);
+                defer parsed.tree.deinit(c.work);
                 if (parsed.tree.errors.items.len != 0 or parsed.end <= start or parsed.end > end or (parsed.end < end and v.tokens.tags[parsed.end] != .comma)) return error.InvalidPredicate;
                 predicate_end = parsed.end;
                 msg = if (predicate_end == end) end else predicate_end + 1;
@@ -164,21 +164,21 @@ pub fn expand(c: *Crate, h: *const Crate, scope: ids.Def, p: Place, key: anytype
                     const item = if (provider == h) "core_panic_2015_macro" else "std_panic_2015_macro";
                     const expanded = try legacyPanic(c, provider, v, item, msg, end);
                     const len = expanded.tags.len - 1;
-                    try b.tags.appendSlice(c.a, expanded.tags[0..len]);
-                    expanded.text.copy(try b.text.addManyAsSlice(c.a, len), 0);
-                    for (0..len) |i| try b.origins.append(c.a, expanded.origin.at(i));
+                    try b.tags.appendSlice(c.work, expanded.tags[0..len]);
+                    expanded.text.copy(try b.text.addManyAsSlice(c.work, len), 0);
+                    for (0..len) |i| try b.origins.append(c.work, expanded.origin.at(i));
                     try b.one(.r_brace, .empty, start);
                     return b.finish(end);
                 }
             }
             const plain = msg == end;
 
-            const shown = if (key == .unreachable_) null else try displayed(c.a, v, msg, end);
+            const shown = if (key == .unreachable_) null else try displayed(c.work, v, msg, end);
             const callee = lang(c, h, if (plain) "panic" else if (shown != null) "panic_display" else "panic_fmt") orelse return error.MissingLanguageItem;
             var args = if (plain or shown != null) null else try formatted(c, scope, p, v, msg, end, false);
             if (args) |f| if (key == .unreachable_) {
                 const texts = try c.a.dupe(ids.Symbol, f.texts);
-                texts[0] = try c.intern(try std.mem.concat(c.a, u8, &.{ "internal error: entered unreachable code: ", c.text(texts[0]) }));
+                texts[0] = try c.intern(try std.mem.concat(c.work, u8, &.{ "internal error: entered unreachable code: ", c.text(texts[0]) }));
                 args.?.texts = texts;
             };
             try c.direct.put(c.a, b.mark(), callee);
@@ -192,8 +192,8 @@ pub fn expand(c: *Crate, h: *const Crate, scope: ids.Def, p: Place, key: anytype
             } else if (args) |f| {
                 try b.input(msg, .{ .format = f });
             } else if (key == .assert) {
-                const text = try std.mem.concat(c.a, u8, &.{ "assertion failed: ", try builtin.stringify(c.a, v, start, predicate_end) });
-                try b.one(.str_lit, try c.intern(try builtin.quote(c.a, text, false)), start);
+                const text = try std.mem.concat(c.work, u8, &.{ "assertion failed: ", try builtin.stringify(c.work, v, start, predicate_end) });
+                try b.one(.str_lit, try c.intern(try builtin.quote(c.work, text, false)), start);
             } else try b.one(.str_lit, try c.intern(if (key == .unreachable_) "\"internal error: entered unreachable code\"" else "\"explicit panic\""), start);
             try b.one(.r_paren, .empty, start);
             if (key == .assert) try b.one(.r_brace, .empty, start);
@@ -333,7 +333,7 @@ fn eager(c: *Crate, scope: ids.Def, p: Place, d: ids.Def, v: tt.View, first: u32
     if (name.len == 0 or std.mem.eql(u8, name, "cfg_select") or (scalar and std.mem.eql(u8, name, "cfg"))) {
         var needs: @import("../cfg.zig").Needs = .{};
         const out = if (name.len != 0)
-            try builtin.run(c.a, name, v, begin, stop, .{ .cfg = c.options.cfg, .needs = &needs })
+            try builtin.run(c.work, name, v, begin, stop, .{ .cfg = c.options.cfg, .needs = &needs })
         else if (proc.of(c, d, .function))
             try proc.nested(c, c.options.expander orelse return error.MissingMacroOutput, d, p, v, first, begin, stop) orelse return error.BuiltinReported
         else
@@ -342,7 +342,7 @@ fn eager(c: *Crate, scope: ids.Def, p: Place, d: ids.Def, v: tt.View, first: u32
         var asked = needs.iterator();
         while (asked.next()) |x| x.value.* = @backingInt(c.ast(p.buffer).token(p.node));
         try c.gate(p, &needs);
-        const expanded = try tt.index(c.files.texts.allocator(), c.symbols, out, v.buffer);
+        const expanded = try tt.index(c.work, c.symbols, out, v.buffer);
         // An expression takes one `;` after what a macro wrote.
         const end = out.tags.len - 1;
         const semi = end > 1 and out.tags[end - 1] == .semi;
@@ -400,8 +400,8 @@ pub fn pattern(a: A, v: tt.View, start: u32, end: u32) !Tokens {
 pub fn expression(c: *Crate, p: Place, x: @FieldType(tree.Node, "expr_builtin")) !?Place {
     const v = c.view(p.buffer);
     if (c.builtins.diagnostics.direct_constants.contains(.{ .buffer = p.buffer, .token = @backingInt(x.name) }) or c.builtins.inputs.contains(.{ .buffer = p.buffer, .token = @backingInt(x.name) })) {
-        const operands = try slice(c.a, v, @backingInt(x.args.start), @backingInt(x.args.end));
-        return try c.parse(try tt.index(c.files.texts.allocator(), c.symbols, operands, p.buffer), "", .{ .call = p }, .whole_expr);
+        const operands = try slice(c.work, v, @backingInt(x.args.start), @backingInt(x.args.end));
+        return try c.parse(try tt.index(c.work, c.symbols, operands, p.buffer), "", .{ .call = p }, .whole_expr);
     }
     const name = v.word(@backingInt(x.name));
     if (!std.mem.eql(u8, name, "offset_of")) {
@@ -421,8 +421,8 @@ fn offset(c: *Crate, p: Place, start: u32, end: u32) !Offset {
     const v = c.view(p.buffer);
     const tags = v.tokens.tags;
     if (start >= end) return error.MissingOffsetType;
-    var parsed = try parser.parse(c.a, &v.tokens, .ty, start);
-    defer parsed.tree.deinit(c.a);
+    var parsed = try parser.parse(c.work, &v.tokens, .ty, start);
+    defer parsed.tree.deinit(c.work);
     const comma = parsed.end;
     if (parsed.tree.errors.items.len != 0 or comma <= start or comma >= end or tags[comma] != .comma) return error.InvalidOffsetType;
     var fields: std.ArrayList(ids.Symbol) = .empty;
@@ -449,7 +449,7 @@ fn offset(c: *Crate, p: Place, start: u32, end: u32) !Offset {
         need = false;
     }
     if (need) return error.MissingOffsetField;
-    const ty = try tt.index(c.files.texts.allocator(), c.symbols, try slice(c.a, v, start, comma), p.buffer);
+    const ty = try tt.index(c.work, c.symbols, try slice(c.work, v, start, comma), p.buffer);
     return .{ .ty = try c.parse(ty, "", .{ .call = p }, .whole_ty), .fields = fields.items };
 }
 

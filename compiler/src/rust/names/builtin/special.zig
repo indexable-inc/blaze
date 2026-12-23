@@ -47,9 +47,9 @@ pub fn expand(c: *Crate, p: Place, name: Str, start: u32, end: u32) !Tokens {
     if (start > end or end >= v.tokens.tags.len) return error.InvalidArguments;
     const diag = &c.builtins.diagnostics;
     switch (key) {
-        .iter => return generator(c.a, v, start, end),
+        .iter => return generator(c.work, v, start, end),
         .gca => {
-            const out = try directConstant(c.a, v, start, end);
+            const out = try directConstant(c.work, v, start, end);
             const target = std.math.cast(u32, c.buffers.items.len) orelse return error.TooManyBuffers;
             try diag.direct_constants.put(c.a, .{ .buffer = @fromBackingInt(target), .token = 2 }, {});
             return out;
@@ -78,13 +78,13 @@ pub fn expand(c: *Crate, p: Place, name: Str, start: u32, end: u32) !Tokens {
         .item_macro_call => .{
             .tags = &.{.eof},
             .text = .{ .all = &.{.empty} },
-            .origin = .{ .loose = try c.a.dupe(Tokens.Origin, &.{o}) },
+            .origin = .{ .loose = try c.work.dupe(Tokens.Origin, &.{o}) },
             .edition = o.edition,
         },
         .expr_macro, .stmt_macro => .{
             .tags = &.{ .l_paren, .r_paren, .eof },
             .text = .{ .all = &.{ .empty, .empty, .empty } },
-            .origin = .{ .loose = try c.a.dupe(Tokens.Origin, &.{ o, o, o }) },
+            .origin = .{ .loose = try c.work.dupe(Tokens.Origin, &.{ o, o, o }) },
             .edition = o.edition,
         },
         else => error.InvalidDiagnosticMacroPosition,

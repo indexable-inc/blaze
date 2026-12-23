@@ -363,7 +363,7 @@ const Walk = struct {
         }
         var verdict: Verdict = .now;
         var m = try attrs.readIn(c, p, attrs_list, ctx.scope, &verdict, last) orelse switch (verdict) {
-            .now => return c.inactive.put(c.a, p, {}),
+            .now => return c.inactive.put(c.work, p, {}),
             .wait => |g| {
                 try w.guarded.append(c.work, .{ .snapshot = c.current, .ctx = ctx, .place = p, .gate = g });
                 c.current.end += 1;
@@ -371,7 +371,7 @@ const Walk = struct {
             },
             .call => |found| {
                 // Whoever walks the syntax passes the item by. Its replacement is in another buffer.
-                try c.inactive.put(c.a, p, {});
+                try c.inactive.put(c.work, p, {});
                 const x = found orelse return;
                 try w.calls.append(c.work, .{ .snapshot = c.current, .ctx = ctx, .call = x.call });
                 if (x.derives) |places| {
@@ -453,7 +453,9 @@ const Walk = struct {
         if (node == .item_mod) {
             const x = node.item_mod;
             if (x.inline_ == .inline_) {
-                const child = ctx.dir.child(c.a, c.a, c.text(name), m.path, true, c.options.read) catch |err| return c.fault(p, .missing_file, @errorName(err));
+                // Other threads read what the modules in it lie in. An edited body names no file, and has no `files`.
+                const names = if (c.splice == null) c.files.texts.allocator() else c.work;
+                const child = ctx.dir.child(c.a, names, c.text(name), m.path, true, c.options.read) catch |err| return c.fault(p, .missing_file, @errorName(err));
                 sub.dir = child.dir;
                 module_items = x.items;
             } else {
@@ -461,7 +463,7 @@ const Walk = struct {
                 sub.dir = loaded.child.dir;
                 const file = try c.source(loaded.parsed catch |err| return c.fault(p, .syntax, @errorName(err)), .{ .file = loaded.child.file.? });
                 const root = c.ast(file.buffer).as(.root, file.node);
-                const inner = try attrs.read(c, file, root.attrs) orelse return c.inactive.put(c.a, p, {});
+                const inner = try attrs.read(c, file, root.attrs) orelse return c.inactive.put(c.work, p, {});
                 m.macro_use = m.macro_use or inner.macro_use;
                 m.no_implicit_prelude = m.no_implicit_prelude or inner.no_implicit_prelude;
                 if (inner.stability != .inherited) m.stability = inner.stability;
@@ -652,7 +654,7 @@ const Walk = struct {
             // The body walk counts the same calls and reports the limit.
             return if (statement_call) {} else c.fault(p, .recursion_limit, "item macro call");
         }
-        const v = tt.index(c.files.texts.allocator(), c.symbols, tokens, @fromBackingInt(0)) catch |err| return c.fault(p, .syntax, @errorName(err));
+        const v = tt.index(c.work, c.symbols, tokens, @fromBackingInt(0)) catch |err| return c.fault(p, .syntax, @errorName(err));
         if (statement_call)
             return w.expanded(ctx, try c.parse(v, "", .{ .call = p }, .stmts));
         const kind = c.column(ctx.parent, .kind);
@@ -811,6 +813,6 @@ pub fn expandBody(c: *Crate, owner: Def, local: ?Def, p: Place, n: tree.Index, a
         try c.record(path, .{ .res = .{ .def = d } });
         break :blk try checked(c, d, p, args, owner) orelse return;
     };
-    const v = tt.index(c.files.texts.allocator(), c.symbols, tokens, @fromBackingInt(0)) catch |err| return c.fault(p, .syntax, @errorName(err));
+    const v = tt.index(c.work, c.symbols, tokens, @fromBackingInt(0)) catch |err| return c.fault(p, .syntax, @errorName(err));
     _ = try c.parse(v, "", .{ .call = p }, kind);
 }
