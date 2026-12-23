@@ -394,6 +394,7 @@ comptime {
     _ = @import("rust/syntax/printer.zig");
     _ = @import("rust/syntax/scale.zig");
     _ = @import("rust/syntax/source.zig");
+    _ = @import("rust/syntax/spelled.zig");
     _ = @import("rust/syntax/tokens.zig");
     _ = @import("rust/syntax/tree.zig");
     _ = @import("rust/syntax/types.zig");
@@ -412,6 +413,7 @@ comptime {
     _ = @import("rust/tests/body/scope.zig");
     _ = @import("rust/tests/body/source.zig");
     _ = @import("rust/tests/code/dispatch.zig");
+    _ = @import("rust/tests/code_facts.zig");
     _ = @import("rust/tests/comptime.zig");
     _ = @import("rust/tests/convention.zig");
     _ = @import("rust/tests/effects.zig");

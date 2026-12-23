@@ -19,9 +19,16 @@ pub fn exercise(init: std.process.Init, blaze: S) !void {
     try dir.symLink(io, try std.fs.path.join(a, &.{ env.get("HOME") orelse return error.MissingHome, ".blaze/library" }), ".blaze/library", .{ .is_directory = true });
     try env.put("HOME", home);
     try dir.createDirPath(io, "work");
+    const data: [2000]u8 = @splat('x');
+    try dir.writeFile(io, .{ .sub_path = "work/small", .data = data[0..1000] });
+    try dir.writeFile(io, .{ .sub_path = "work/medium", .data = data[0..1001] });
+    try dir.writeFile(io, .{ .sub_path = "work/large", .data = &data });
     const work = try dir.realPathFileAlloc(io, "work", a);
     const test_case: Case = .{ .a = a, .io = io, .env = &env, .blaze = blaze, .work = work };
     try test_case.events();
+    try dir.createDirPath(io, "work/packages/rowfixture/src");
+    try dir.writeFile(io, .{ .sub_path = "work/project.bl", .data = "name: \"demo\"\n" });
+    try dir.writeFile(io, .{ .sub_path = "work/packages/rowfixture/src/lib.bl", .data = "pub fn value() -> i32 { 1 }\n" });
     try test_case.repl();
     try test_case.named(dir);
 }
@@ -66,6 +73,12 @@ const Case = struct {
             .{ .cell = 4, .request =
             \\{"Cell":{"by":"a","source":"let _ = std::fs::metadata(\".\"); std::env::var(format!(\"MISSING_{}\", 42)).is_ok()"}}
             , .kinds = &.{ .Started, .Touched, .Refused, .Value, .Ended } },
+            .{ .cell = 5, .request =
+            \\{"Cell":{"by":"a","source":"ls(\".\")"}}
+            , .kinds = &.{ .Started, .Touched, .Value, .Ended } },
+            .{ .cell = 6, .request =
+            \\{"Cell":{"by":"a","source":"ls(\".\").where(.size > 1000).sort(-.size)"}}
+            , .kinds = &.{ .Started, .Touched, .Value, .Ended } },
         };
         var seq: u64 = 0;
         for (steps, 0..) |step, i| {
@@ -85,6 +98,21 @@ const Case = struct {
                     if (i == 1) try equal("34", event.what.Value.sample.Number);
                     if (i == 2) try expect(event.what.Value.sample == .InvalidStep);
                     if (i == 5) try equal("r4", event.what.Value.name);
+                    if (step.cell == 5 or step.cell == 6) {
+                        try expect(std.mem.find(u8, line, "blaze_rows::") == null);
+                        const sample = event.what.Value.sample;
+                        try expect(sample == .List);
+                        const rows = sample.List.items;
+                        try expect(rows.len == if (step.cell == 5) @as(usize, 3) else 2);
+                        for (rows, 0..) |row, index| {
+                            try expect(row == .Record);
+                            const name = for (row.Record.fields) |field| {
+                                if (std.mem.eql(u8, field.name, "name")) break field.value;
+                            } else return error.MissingNameColumn;
+                            try expect(name == .Text);
+                            if (step.cell == 6) try equal(if (index == 0) "large" else "medium", name.Text.start);
+                        }
+                    }
                 }
                 if (event.what == .Ended) {
                     try expect(seen == step.kinds.len);
@@ -109,7 +137,7 @@ const Case = struct {
         defer child.kill(c.io);
         var buffer: [64 << 10]u8 = undefined;
         var reader = child.stdout.?.readerStreaming(c.io, &buffer);
-        const Step = struct { text: S, output: ?S = null, failure: ?S = null };
+        const Step = struct { text: S, output: ?S = null, failure: ?S = null, contains: ?S = null };
         const steps = [_]Step{
             .{ .text = "let mut v = vec![10]" },
             .{ .text = "v.push(20); v.len()", .output = "2\n" },
@@ -124,6 +152,18 @@ const Case = struct {
             .{ .text = "f()", .output = "1\n" },
             .{ .text = "fn f() -> i32 { 2 }" },
             .{ .text = "f()", .output = "2\n" },
+            .{ .text = "1 + 1", .output = "2\n" },
+            .{ .text = "type Point(pub x: i32)" },
+            .{ .text = "Point { x: 17 }", .contains = "x: 17" },
+            .{ .text = "vec![Point { x: 18 }, Point { x: 19 }]", .contains = "x: 19" },
+            .{ .text = "Err::<(), _>(std::io::Error::other(\"cell failure\"))?", .failure = "cell failure" },
+            .{ .text = "project.packages()", .contains = "rowfixture" },
+            .{ .text = "project.packages().count()", .output = "1\n" },
+            .{ .text = "ls(\".\").where(.name == \"small\").lines()", .contains = "number: 1" },
+            .{ .text = "edit(\"medium\").replace_all(\"m\", \"x\")", .contains = "1001" },
+            .{ .text = "read(\"medium\")?.starts_with(\"m\")", .output = "true\n" },
+            .{ .text = "ls(\".\").where(|row| { let _ = write(\"small\", &row.name); true })", .contains = ".run()" },
+            .{ .text = "page(&vec![1, 2, 3], 2)", .output = "[3]\n" },
         };
         for (steps) |step| {
             try child.stdin.?.writeStreamingAll(c.io, try std.mem.concat(c.a, u8, &.{ step.text, "\n" }));
@@ -136,6 +176,8 @@ const Case = struct {
             } else {
                 try expect(answer.status == 0);
                 if (step.output) |output| try equal(output, answer.output);
+                if (step.contains) |part| try expect(std.mem.find(u8, answer.output, part) != null);
+                try expect(std.mem.find(u8, answer.output, "blaze_rows::") == null);
             }
         }
         child.stdin.?.close(c.io);

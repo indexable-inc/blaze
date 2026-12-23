@@ -98,7 +98,7 @@ fn stored_call_arities_follow_the_quote_and_rebind_the_definition() {
     let io = blaze_runtime::io::Io::sim(571);
     let cx = io.cx(core::time::Duration::MAX, 4 << 20).unwrap();
     let path = blaze_path::Path::new("data").unwrap();
-    let parent = blaze_entry::fs::Fs::need(&io).unwrap().open_dir(&cx, &path).unwrap();
+    let parent = blaze_file_system::Fs::need(&io).unwrap().open_dir(&cx, &path).unwrap();
     let folder = blaze_path::Path::new("facts").unwrap();
     for id in [12u128, 19] {
         blaze_store::with_store(&cx, &parent, &folder, |store| {
