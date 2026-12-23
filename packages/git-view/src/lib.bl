@@ -1,0 +1,169 @@
+//! Git objects are immutable. Publish a ref only after the entire export succeeds.
+//! Paths and contents stay bytes. An empty directory has a trailing slash so
+//! sorting by path gives Git order even when a sibling sorts before that slash.
+#![forbid(unsafe_code)]
+
+type Oid = git_fetch::Oid;
+type Buffer<'a> = git::guarded::Scratch<'a, u8>;
+type Files<'a> = git::guarded::Scratch<'a, File<'a>>;
+
+#[derive(Debug)]
+pub enum Error {
+    Git(git::GitError),
+    Object(Oid),
+    Commit(u64, git_fetch::store::CommitWhy),
+    Path,
+    Depth,
+    Scratch,
+}
+
+pub enum Content<'a> {
+    Bytes(Buffer<'a>),
+    Gitlink(Oid),
+    EmptyTree,
+}
+
+pub struct File<'a> {
+    pub path: Buffer<'a>,
+    pub mode: u32,
+    pub content: Content<'a>,
+}
+
+pub struct State<'a> {
+    pub files: Files<'a>,
+    // Includes ordered merge parents, signatures, unknown headers and message.
+    pub original: Buffer<'a>,
+}
+
+fn read<'a>(db: &impl git::storage::ObjectStore<'a>, id: Oid, kind: git_fetch::Kind)
+    -> Result<Buffer<'a>, Error> using alloc: own::Alloc<'a>
+{
+    let mut bytes = Buffer::new_in(alloc);
+    if db.read_object_into(&id, &mut bytes).map_err(Error::Git)? != Some(kind)
+        || git_fetch::oid_of(kind, &bytes) != id {
+        return Err(Error::Object(id));
+    }
+    Ok(bytes)
+}
+
+pub fn import_commit<'a>(db: &impl git::storage::ObjectStore<'a>, id: Oid)
+    -> Result<State<'a>, Error> using alloc: own::Alloc<'a>
+{
+    let original = read(db, id, git_fetch::Kind::Commit)?;
+    let commit = git_fetch::store::Commit::parse(&original)
+        .map_err(|(at, why)| Error::Commit(at, why))?;
+    let mut files = Files::new_in(alloc);
+    walk(db, commit.tree, b"", 128, &mut files)?;
+    Ok(State { files, original })
+}
+
+fn walk<'a>(db: &impl git::storage::ObjectStore<'a>, tree: Oid, prefix: &[u8],
+    depth: usize, files: &mut Files<'a>) -> Result<(), Error> using alloc: own::Alloc<'a>
+{
+    let bytes = read(db, tree, git_fetch::Kind::Tree)?;
+    let mut entries = git::objects::TreeIter::new(tree, &bytes);
+    while let Some(entry) = entries.next_raw().map_err(Error::Git)? {
+        let mut path = Buffer::new_in(alloc);
+        path.try_extend_from_slice(prefix).map_err(|_| Error::Scratch)?;
+        path.try_extend_from_slice(entry.name).map_err(|_| Error::Scratch)?;
+        let content = if entry.is_dir() {
+            path.try_push(b'/').map_err(|_| Error::Scratch)?;
+            let before = files.len();
+            walk(db, entry.oid, &path, depth.checked_sub(1).ok_or(Error::Depth)?, files)?;
+            if files.len() != before {
+                continue;
+            }
+            Content::EmptyTree
+        } else if entry.mode == 0o160000 {
+            Content::Gitlink(entry.oid)
+        } else {
+            Content::Bytes(read(db, entry.oid, git_fetch::Kind::Blob)?)
+        };
+        files.try_push(File { path, content, mode: entry.mode }).map_err(|_| Error::Scratch)?;
+    }
+    Ok(())
+}
+
+fn put<'a>(db: &mut impl git::storage::ObjectStore<'a>, kind: git_fetch::Kind, bytes: &[u8])
+    -> Result<Oid, Error>
+{
+    let id = git_fetch::oid_of(kind, bytes);
+    if !db.has_object(&id) && db.write_object(kind, bytes).map_err(Error::Git)? != id {
+        return Err(Error::Object(id));
+    }
+    Ok(id)
+}
+
+/// The sorted path slice is partitioned at each slash. Only missing objects
+/// reach the writer, including for a rename or a mode-only edit.
+pub fn export_tree<'a>(db: &mut impl git::storage::ObjectStore<'a>, files: &mut [File<'a>])
+    -> Result<Oid, Error> using alloc: own::Alloc<'a>
+{
+    files.sort_unstable_by(|a, b| a.path.as_slice().cmp(b.path.as_slice()));
+    directory(db, files, 0, 128)
+}
+
+fn directory<'a>(db: &mut impl git::storage::ObjectStore<'a>, files: &[File<'a>],
+    start: usize, depth: usize) -> Result<Oid, Error> using alloc: own::Alloc<'a>
+{
+    let mut entries = git::guarded::Scratch::new_in(alloc);
+    let mut rest = files;
+    while let Some((file, tail)) = rest.split_first() {
+        let leaf = file.path.get(start..).ok_or(Error::Path)?;
+        let (name, mode, oid) = if let Some(at) = leaf.iter().position(|&b| b == b'/') {
+            let end = start + at + 1;
+            let prefix = &file.path[..end];
+            let n = rest.partition_point(|f| f.path.starts_with(prefix));
+            let (group, next) = rest.split_at(n);
+            rest = next;
+            let child = if end == file.path.len() {
+                if n != 1 || file.mode != 0o040000 || !matches!(&file.content, Content::EmptyTree) {
+                    return Err(Error::Path);
+                }
+                put(db, git_fetch::Kind::Tree, b"")?
+            } else {
+                directory(db, group, end, depth.checked_sub(1).ok_or(Error::Depth)?)?
+            };
+            (&leaf[..at], 0o040000, child)
+        } else {
+            rest = tail;
+            let id = match &file.content {
+                Content::Bytes(bytes) if matches!(file.mode, 0o100644 | 0o100755 | 0o120000) =>
+                    put(db, git_fetch::Kind::Blob, bytes)?,
+                Content::Gitlink(id) if file.mode == 0o160000 => *id,
+                Content::Bytes(_) | Content::EmptyTree | Content::Gitlink(_) => return Err(Error::Path),
+            };
+            (leaf, file.mode, id)
+        };
+        entries.try_push(git::storage::TreeBuildEntry { name, mode, oid }).map_err(|_| Error::Scratch)?;
+    }
+    let mut body = Buffer::new_in(alloc);
+    git::storage::encode_raw_tree(&entries, &mut body).map_err(Error::Git)?;
+    put(db, git_fetch::Kind::Tree, &body)
+}
+
+pub struct Metadata<'a> {
+    pub parents: &'a [Oid],
+    pub author: git::storage::Signature<'a>,
+    pub committer: git::storage::Signature<'a>,
+    pub message: &'a str,
+}
+
+/// None replays an untouched import, including signed commits. Never carry
+/// a signature over to a different tree.
+pub fn export_commit<'a>(db: &mut impl git::storage::ObjectStore<'a>, state: &mut State<'a>,
+    change: Option<Metadata<'_>>) -> Result<Oid, Error> using alloc: own::Alloc<'a>
+{
+    let tree = export_tree(db, &mut state.files)?;
+    if let Some(meta) = change {
+        let mut body = Buffer::new_in(alloc);
+        git::storage::encode_commit_into(tree, meta.parents, meta.author, meta.committer, meta.message, &mut body);
+        return put(db, git_fetch::Kind::Commit, &body);
+    }
+    let original = git_fetch::store::Commit::parse(&state.original)
+        .map_err(|(at, why)| Error::Commit(at, why))?;
+    if original.tree != tree {
+        return Err(Error::Object(original.tree));
+    }
+    put(db, git_fetch::Kind::Commit, &state.original)
+}
