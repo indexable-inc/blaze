@@ -435,6 +435,15 @@ pub fn Solver(comptime Q: type) type {
         pub fn object(s: *Self, t: Term, target: Term) anyerror!Result {
             return bounds.object(s, t, target);
         }
+        /// The key of `g` in the tables that all searches share. Whether lifetimes count is part of the question: one that
+        /// keeps them would otherwise read a value without any, or a proof that ignored some, and which came first decide.
+        fn sharedKey(s: *const Self, kind: enum { answer, refused_below }, g: Term) u64 {
+            const bits: u64 = switch (kind) {
+                .answer => if (s.table.erased) 0b010 else 0b011,
+                .refused_below => if (s.table.erased) 0b001 else 0b101,
+            };
+            return bits << 61 | @as(u64, @backingInt(s.env)) << 30 | @backingInt(g);
+        }
         // Only for speculative selection. A hit cannot replay variable bindings.
         pub fn mayApply(s: *Self, input: Term, local: *IdMap(Term, bool)) anyerror!bool {
             const g = try s.table.resolve(input);
@@ -443,7 +452,7 @@ pub fn Solver(comptime Q: type) type {
             var canonical: Canonical = .{ .ts = s.ts };
             defer canonical.ids.deinit(s.ts.allocator());
             const key = if (reusable and g.isLocal()) try canonical.visit(g) else g;
-            const negative = (1 << 61) | (@as(u64, @backingInt(s.env)) << 30) | @backingInt(g);
+            const negative = s.sharedKey(.refused_below, g);
             if (global and s.cache.slot(negative).load(.monotonic) == negative) {
                 s.cache.met(s.q, .slots, s.cache.slotAt(negative));
                 return false;
@@ -499,7 +508,7 @@ pub fn Solver(comptime Q: type) type {
         fn search(s: *Self, input: Term) anyerror!Result {
             const g = if (input.isLocal()) try s.table.resolve(input) else input;
             const global = !g.isLocal() and !s.env.isLocal() and s.trace == null;
-            const k = (1 << 62) | (@as(u64, @backingInt(s.env)) << 30) | @backingInt(g);
+            const k = s.sharedKey(.answer, g);
             const rejected = k | (1 << 63);
             if (global) {
                 const hit = s.cache.slot(k).load(.monotonic);
@@ -710,7 +719,7 @@ pub fn Solver(comptime Q: type) type {
             } else if (s.low >= place) {
                 // Nothing below is open, so what rested on this goal holds too.
                 for (s.held.keys()[inside..], s.held.values()[inside..]) |held, by| if (by.reads == .none and !indebted) {
-                    const slot = (1 << 62) | (@as(u64, @backingInt(s.env)) << 30) | @backingInt(held);
+                    const slot = s.sharedKey(.answer, held);
                     s.store(slot, if (by.regional or regional) slot | regional_bit else slot);
                 };
                 s.held.shrinkRetainingCapacity(inside);
@@ -1198,7 +1207,7 @@ pub fn Solver(comptime Q: type) type {
             if (!flags.has_alias) return yes;
             const shared = !s.env.isLocal() and s.trace == null;
             const closed = shared and !flags.has_infer;
-            const k = (1 << 62) | (@as(u64, @backingInt(s.env)) << 30) | @backingInt(t.*);
+            const k = s.sharedKey(.answer, t.*);
             const slot = s.cache.form(k);
             if (closed) if (slot.get(k)) |hit| if (!hit.regional or s.depth != 0 or !s.table.erased) {
                 s.cache.met(s.q, .forms, s.cache.formAt(k));
@@ -1376,7 +1385,7 @@ pub fn Solver(comptime Q: type) type {
         /// `ignored`: the caller asks for what the impl owes in its own way.
         pub fn selection(s: *Self, tr: Def, args: Term, debts: enum { kept, ignored }) anyerror!?Instance {
             const shared = !args.isLocal() and !s.env.isLocal() and s.trace == null;
-            const key = @as(u128, @as(u32, @bitCast(tr))) << 64 | @as(u64, @backingInt(s.env)) << 32 | @backingInt(args);
+            const key = @as(u128, @intFromBool(s.table.erased)) << 96 | @as(u128, @as(u32, @bitCast(tr))) << 64 | @as(u64, @backingInt(s.env)) << 32 | @backingInt(args);
             const at = Cache.pickAt(key);
             if (shared) if (s.cache.picks[at].get(key)) |hit| if (!hit.owes or debts == .ignored) {
                 s.cache.met(s.q, .picks, at);

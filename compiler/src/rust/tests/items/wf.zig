@@ -1048,6 +1048,23 @@ test "rust.items a signature owes what its projections ask for and their values 
 }
 
 // Every row was run through the pinned rustc.
+test "rust.items the value of a projection without parameters keeps its lifetimes" {
+    const pre = "trait Dmx{type O;} struct Ccx<'d>(&'d u8); struct Mkx; impl Dmx for Mkx{type O=Ccx<'static>;} struct Bkx; struct Hsx<T>(T); impl<T> Dmx for Hsx<T>{type O=Ccx<'static>;} ";
+    inline for (.{
+        .{ "const X:&'static <Mkx as Dmx>::O=&Ccx(&1);", null },
+        .{ "impl Bkx{const X:&'static <Mkx as Dmx>::O=&Ccx(&1);}", null },
+        .{ "struct Hdx{x:&'static <Mkx as Dmx>::O}", null },
+        .{ "static X:&'static <Mkx as Dmx>::O=&Ccx(&1);", null },
+        .{ "struct Hdx<'a>{x:&'static <Hsx<&'a u8> as Dmx>::O}", null },
+        // Another item asks for the same value without its lifetimes, before and after.
+        .{ "fn f(x:<Mkx as Dmx>::O)-><Mkx as Dmx>::O{x} const X:&'static <Mkx as Dmx>::O=&Ccx(&1); fn g(x:<Mkx as Dmx>::O)-><Mkx as Dmx>::O{x}", null },
+        .{ "trait Yox<'a>:'static{type U:'a;} impl<'a> Yox<'a> for Ccx<'static>{type U=Ccx<'a>;} trait Ddx{type O:for<'a> Yox<'a>;} impl Ddx for Mkx{type O=Ccx<'static>;} impl Bkx{const X:&'static <Mkx as Ddx>::O=&Ccx(&1);}", null },
+        // rustc: E0477.
+        .{ "impl<'b> Dmx for &'b Mkx{type O=Ccx<'b>;} struct Hdx<'a>{x:&'static <&'a Mkx as Dmx>::O}", "E0491" },
+    }) |row| try table(&.{.{ pre ++ row[0], row[1] }});
+}
+
+// Every row was run through the pinned rustc.
 test "rust.items a clause asks nothing of an argument that names its binder's lifetime" {
     const pre = " struct Stx<T:'static>(T); trait Tkx<X>{} trait Fnx<A>{type O;} trait Itr{type Item;} struct Acc<'b>(&'b u8); trait Svx{type E;} trait Fcx{type E;type S:Svx<E=Self::E>;} struct Hnx<S>(S); struct Hsv<S>(S); ";
     inline for (.{
