@@ -13,7 +13,7 @@ All internal Markdown, memory, code, comments, tests and tools serve LLM maintai
 
 - `compiler/` native Zig 0.17.1. [Rust front end](compiler/src/rust/README.md) for check and ladder.
 - `crates/blaze-std` exports bstd from `crates/blaze-*`. Older Rust compiler in `crates/` ships releases and runs scripts.
-- `library/` vendored Rust std. Regenerate digest after edits.
+- We ship our own std. Native compiler: official Rust source + `compiler/library.patch` (lines added only). Older compiler: `library/`, a full copy; regenerate its digest after edits. Public API stays Rust's; what is inside is ours to change.
 
 ## Never
 
@@ -64,4 +64,5 @@ All internal Markdown, memory, code, comments, tests and tools serve LLM maintai
 
 ## Reply
 
+A question → answer it in the first sentence, plainly (yes, no, the fact), then only what it needs. The user is right about the main point → say so first; do not open with an exception or a detail. No table, code or history unless asked or shorter than words. Explain by what the user sees, not by how it is built.
 Failures and unfinished first, then what changed and why. Never claim skipped work passed. 3–6 plain lines. Timings 🔅 warm / 🧊 cold + cores. No other emoji, hashes or internal names.
