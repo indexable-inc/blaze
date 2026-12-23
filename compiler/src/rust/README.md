@@ -64,8 +64,7 @@ in the crate selects. To include those today, add a caller with those types to t
 
 Run `zig build test -j2 -Dfilter='rust.world reached bodies'` in `compiler/` to check body identity,
 generic dispatch and repeatability. The library test uses the pinned rust-src tree on the Mac.
-Set `BLAZE_STD` to the unpacked rust-src library as CI does if the pin is absent. The checkout's
-`library/` is a different tree and can fail the source root check.
+Set `BLAZE_STD` to the unpacked rust-src library as CI does if the pin is absent.
 
 `blaze world --both DIR` writes the default records followed by those of `--tests`.
 The plans share the standard library. Test dependencies can change feature resolution,

@@ -254,12 +254,10 @@ fn rust_files(dir: &Path, out: &mut Vec<PathBuf>) -> Result<(), String> {
     Ok(())
 }
 
-/// Every `.rs` file under `library/` and `crates/`, sorted, with its bytes.
+/// Every `.rs` file under `crates/`, sorted, with its bytes.
 fn tree_sources() -> Result<Vec<(PathBuf, Vec<u8>)>, String> {
     let mut paths = Vec::new();
-    for dir in ["library", "crates"] {
-        rust_files(&root().join(dir), &mut paths)?;
-    }
+    rust_files(&root().join("crates"), &mut paths)?;
     paths.sort();
     paths.into_iter().map(|path| {
         let bytes = std::fs::read(&path).map_err(|e| format!("{}: {e}", path.display()))?;

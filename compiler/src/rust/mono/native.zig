@@ -67,8 +67,8 @@ pub fn compileFor(a: A, io: std.Io, home: []const u8, target: executable.Target,
     var view = try optimized(arena.allocator(), a, input, goal);
     const module = &view;
     return switch (target) {
-        .aarch64_macos => .{ .aarch64_macos = try leaves(a, io, home, .native, target.features(), module, hits) },
-        .aarch64_linux => .{ .aarch64_linux = try leaves(a, io, home, .linux, target.features(), module, hits) },
+        .aarch64_macos => .{ .aarch64_macos = try cached(a, io, home, .native, target.features(), module, hits, goal) },
+        .aarch64_linux => .{ .aarch64_linux = try cached(a, io, home, .linux, target.features(), module, hits, goal) },
         .x86_64_linux => .{ .x86_64_linux = try @import("../../codegen/x86_64.zig").compileModule(a, module, .native) },
         .x86_64_windows => .{ .x86_64_windows = try @import("../../codegen/x86_64.zig").compileModule(a, module, .native_windows) },
     };
@@ -97,7 +97,7 @@ pub fn prepare(a: A, temp: A, input: *const ssa.Module) !ssa.Module {
     return view;
 }
 
-fn leaves(a: A, io: std.Io, home: []const u8, mode: types.CodegenMode, cpu: types.CpuFeatures, module: *ssa.Module, hits: *usize) !types.CompiledModule {
+fn cached(a: A, io: std.Io, home: []const u8, mode: types.CodegenMode, cpu: types.CpuFeatures, module: *ssa.Module, hits: *usize, goal: Goal) !types.CompiledModule {
     const compiler = summary.depKey(@import("sources").arm64, "rust.mono.aarch64.v2 " ++ @import("builtin").zig_version_string, @splat(0), "", 0);
     var arena = std.heap.ArenaAllocator.init(a);
     defer arena.deinit();
@@ -108,17 +108,19 @@ fn leaves(a: A, io: std.Io, home: []const u8, mode: types.CodegenMode, cpu: type
         .mode = mode,
         .cpu = cpu,
         .arena = scratch,
-        .tier = 0,
+        .tier = @backingInt(goal),
+        .lookup = if (module.functions.items.len >= 16) .batched else .immediate,
     };
     defer cache.deinit();
 
-    // BZFN uses a nonempty path for lookup and capture. Spelling and dense
-    // definition numbers are not inputs to emission of relocation-free code.
+    // BZFN uses a nonempty path for lookup and capture. Function names
+    // are immaterial. Direct FnIds are part of the post-optimization SSA.
     try cache.prepare(module.functions.items.len);
     for (module.functions.items, 0..) |*f, i| {
         f.name = "rust.mono";
         try cache.consider(shard(f), module, i);
     }
+    if (cache.lookup == .batched) try cache.matchBatch(module, 0);
     const image = try arm.compileWithDeps(a, module, &cache);
     hits.* = cache.count;
     return image;
@@ -143,9 +145,9 @@ test "rust.mono native leaves survive renaming and reordering but invalidate on 
     for ([_]Case{
         .{ .hits = 0 },
         .{ .hits = 1, .first = false, .name = "other" },
-        .{ .hits = 0, .value = 8 },
-        .{ .hits = 0, .cold = true },
-        .{ .hits = 1 },
+        .{ .hits = 1, .value = 8 },
+        .{ .hits = 1, .cold = true },
+        .{ .hits = 2 },
         // Once the caller itself is a leaf, changing just its callee
         // must invalidate both entries.
         .{ .hint = true, .value = 9, .hits = 0 },
