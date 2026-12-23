@@ -119,6 +119,8 @@ fn compiler(a: A, tool: Tool, call: Call, r: Request, why: *S) Refused![]const S
     const mode: S = @tagName(tool.mode);
     var target = tool.target orelse call.host;
     var version: S = "";
+    // A later --target can change the architecture. Remember flags only, never operands like -I paths.
+    var x86_baselines: std.ArrayList(usize) = .empty;
     var out: std.ArrayList(S) = .empty;
     var i: usize = 0;
     while (i < r.args.len) : (i += 1) {
@@ -187,17 +189,23 @@ fn compiler(a: A, tool: Tool, call: Call, r: Request, why: *S) Refused![]const S
             // The outputs would belong to the machine that built them.
             if (equals(arg, &.{ "-march=native", "-mcpu=native", "-mtune=native" })) return error.UnsupportedNativeFlag;
             if (starts(arg, &.{ "-O", "-W", "-f", "-m", "-g", "-std=", "-stdlib=", "-D", "-U", "-I", "-isystem", "-include", "-l", "-L" }) == null) return error.UnsupportedNativeFlag;
+            if (std.mem.eql(u8, arg, "-march=x86-64")) try x86_baselines.append(a, out.items.len);
             try out.append(a, if (starts(arg, &.{"-march=armv"})) |prefix| try processor(a, arg[prefix.len..]) else arg);
         }
     }
     why.* = target;
+    const triple = try zigTarget(a, target, version);
+    // Zig reads cc-rs's x86-64 as CPU x86 with feature 64 disabled.
+    if (std.mem.startsWith(u8, triple, "x86_64-")) {
+        for (x86_baselines.items) |index| out.items[index] = "-march=x86_64";
+    }
     // With a target alone Zig prints it and then builds a program in the package.
-    for (r.args) |arg| if (std.mem.eql(u8, arg, "--version")) return a.dupe(S, &.{ mode, "-target", try zigTarget(a, target, version), "--version", "-E" });
+    for (r.args) |arg| if (std.mem.eql(u8, arg, "--version")) return a.dupe(S, &.{ mode, "-target", triple, "--version", "-E" });
     var args: std.ArrayList(S) = .empty;
     try args.appendSlice(a, &.{
         mode,
         "-target",
-        try zigTarget(a, target, version),
+        triple,
         // Zig turns it on, and clang does not.
         "-fno-sanitize=undefined",
         // Two runs in two directories give the same bytes.
@@ -331,6 +339,9 @@ test "rust.host native tool passes known flags in Zig's words and refuses the re
         .{ "cc", "-static -xobjective-c -fobjc-exceptions -c a.m", "cc -target aarch64-macos " ++ head ++ " -static -xobjective-c -fobjc-exceptions -c a.m" },
         .{ "cc", "-arch x86_64 -c a.c", "cc -target x86_64-macos " ++ head ++ " -c a.c" },
         .{ "cc", "-march=armv8.2-a+fp16+simd -c a.S", "cc -target aarch64-macos " ++ head ++ " -mcpu=generic+v8_2a+fullfp16+neon -c a.S" },
+        .{ "x86_64-linux-gnu-gcc", "-m64 -march=x86-64 -c a.c", "cc -target x86_64-linux-gnu " ++ head ++ " -m64 -march=x86_64 -c a.c" },
+        .{ "cc", "-march=x86-64 -I -march=x86-64 --target=x86_64-unknown-linux-gnu -c a.c", "cc -target x86_64-linux-gnu " ++ head ++ " -march=x86_64 -I -march=x86-64 -c a.c" },
+        .{ "x86_64-linux-gnu-gcc", "-march=x86-64 --target=aarch64-linux-gnu -c a.c", "cc -target aarch64-linux-gnu " ++ head ++ " -march=x86-64 -c a.c" },
         .{ "x86_64-linux-gnu-gcc", "-c a.c", "cc -target x86_64-linux-gnu " ++ head ++ " -c a.c" },
         .{ "aarch64-linux-musl-g++", "-c a.cc", "c++ -target aarch64-linux-musl " ++ head ++ " -c a.cc" },
         .{ "x86_64-linux-gnu-gcc", "--target=x86_64-unknown-linux-gnu -c a.c", "cc -target x86_64-linux-gnu " ++ head ++ " -c a.c" },
