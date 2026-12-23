@@ -7,3 +7,4 @@ pub type Digest = [u8; 32];
 pub mod resume;
 pub mod trust;
 pub mod race;
+pub mod index;
