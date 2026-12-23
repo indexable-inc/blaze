@@ -173,13 +173,9 @@ const Constants = struct {
     pub fn visit(self: *Constants, t: T) anyerror!T {
         const q = self.queue;
         if (!q.ts.flags(t).has_unevaluated) return t;
-        // This projection consumes its own constant on the worker that reads
-        // the reflected identities. Keep the body and arguments until then.
         if (q.ts.tag(t) == .alias) {
             const a = q.ts.get(t).alias;
-            if (a.kind == .projection) if (q.q.lang(.blaze_described)) |tr| {
-                if (q.q.parent(a.def) == tr) return t;
-            };
+            if (a.kind == .projection and @import("../types/query.zig").describes(q.q, a.def)) return t;
         }
         if (self.depth >= 128) return error.ConstantDepth;
         self.depth += 1;
