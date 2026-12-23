@@ -20,48 +20,23 @@ expression is needed, and an edit that removes a field never turns a record into
 
 ## All of these, one of these
 
-<<<<<<< HEAD
 Decided for Blaze, after a trial on our own code. Use one word, `type`. Parentheses take all the parts. Braces declare
 a closed choice. Keep `=` for an alias, so adding a method never changes type identity.
-||||||| 6d96aedf51
-A struct is a record with a name of its own. It is declared, made and taken apart in one form:
-=======
-A type is made in two ways. Brackets hold parts that are all there. `|` stands between forms of which one is there. No
-other declaration of data is needed, so `struct` and `enum` become `type`.
->>>>>>> origin/main
 
 ```
 type Project(name: str, license: str = "MIT")
-<<<<<<< HEAD
 type Shape { Circle(radius: f64) | Rect(width: f64, height: f64) | Empty }
 type Draw = Shape | Text
-||||||| 6d96aedf51
-struct Project(name: str, license: str = "MIT")
-=======
-type Shape = Circle(radius: f64) | Rect(width: f64, height: f64) | Empty()
->>>>>>> origin/main
 
 let p = Project(name: "blaze")
-<<<<<<< HEAD
 let s: Shape = Shape::Circle(radius: 3.0)
 match s {
     Circle(radius: r) => PI * r * r,
     Rect(width: w, height: h) => w * h,
     Empty => 0.0,
-||||||| 6d96aedf51
-let Project(name: n, ..) = p
-
-enum Shape { Circle(radius: f64), Rect(width: f64, height: f64), Empty }
-=======
-match shape {
-    Circle(radius: r) => PI * r * r,
-    Rect(width: w, height: h) => w * h,
-    Empty() => 0.0,
->>>>>>> origin/main
 }
 ```
 
-<<<<<<< HEAD
 - **Scope.** An arm declares a type under its owner. `Empty` also declares
   its unit value. `use Text` admits an existing type. Outside the braces every
   name must resolve. Keep imports and `Self::Empty`. Allow short names with
@@ -171,28 +146,6 @@ commas. The other twelve come from six wrappers. No use sites counted.
 10  9  harness/tests         #[repr(u64)] type WideTag { High = u64::MAX }
 20 19  hw/lib                #[repr(u8)] type NvmeOpcode { Flush = 0x00 | Write = 0x01 | Read = 0x02 | DatasetMgmtTrim = 0x09 }
 ```
-||||||| 6d96aedf51
-- The declaration reads like the parameters of a function, since making the value is a call. So a struct can later
-  become a function with that name, or the other way round, and no caller changes.
-- There are no longer two kinds, one with names and one without. `struct Meters(f64)` is the same form with one element
-  that has no name.
-- Braces hold what comes one after the other: statements in a body, declarations in `enum`, `trait` and `impl`.
-=======
-- **A declaration reads like the value and like the pattern.** The parts of a type are the parameters of the call that
-  makes it, so a type can become a function with that name and no caller changes.
-- **`|` means the same everywhere**: in a type, in a pattern, and in the errors of a function,
-  `fn open(p: Path) -> File ! NotFound | Denied`. [Error sets](/compiler/design/error-sets.md) are no feature of their own.
-- **Each form is a type.** A function can take only a `Circle`. A `Circle` fits where a `Shape` is expected, and
-  `Shape` where `Shape | Text(str)` is.
-- **With brackets a name is declared, without them it is used.** `Empty()` is new, `Empty` must exist, so a wrong
-  letter is an error and never a new form.
-- **Forms are told apart by name.** A type parameter alone is no form: `T | Failed()` is refused, `Found(T) | Failed()` is
-  not. So `Option<Option<T>>` keeps both levels.
-- Braces hold what comes one after the other: statements in a body, declarations in `trait` and `impl`.
-
-Still to be settled with our own 4668 enums: whether two types with the same forms are one type, where methods
-on such a type live, fixed numbers for forms (`A = 1`), and the layout of a form that is used alone and in several types.
->>>>>>> origin/main
 
 ## The form before
 
