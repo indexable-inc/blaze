@@ -80,6 +80,16 @@ What the main commands do (`blaze --help` lists all):
 Confinement needs macOS, or Linux 6.2 with Landlock. Other systems are refused by name. Tests have no
 network.
 
+On Linux, a write grant permits writing content. Landlock cannot confine permission changes
+to a directory, so run and test deny chmod, including Rust's set_permissions. For a new script,
+request its mode at creation. The process umask still applies.
+
+    use std::os::unix::fs::OpenOptionsExt;
+    let file = std::fs::OpenOptions::new()
+        .write(true).create_new(true).mode(0o700).open(path)?;
+
+This fails if the file already exists. An executable mode does not authorize starting a process.
+
 `ladder/` runs the stages over many crates and scores them. Its run rung calls the same function as
 `blaze run`.
 
