@@ -90,7 +90,7 @@ pub fn emit(b: anytype, queue: anytype, key: T) !void {
     const str = try shared(ts, .prim(.str));
     const helpers = try derive.formatterHelpers(q.db.crates[method.def.crate], method.def);
     var cache = [_]?Helper{ null, null };
-    const first = if (adt.kind == .enum_) try b.dispatch(queue, self, t, adt) else null;
+    const first = if (adt.kind == .enum_) try b.dispatch(self, adt) else null;
     for (adt.variants, 0..) |variant, v| {
         if (first) |base| b.targets.items[base + v].block = @fromBackingInt(@intCast(b.blocks.items.len));
         const record = variant.shape == .record;

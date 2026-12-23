@@ -31,7 +31,7 @@ pub fn emit(b: anytype, queue: anytype, key: T) !void {
         try b.end(.return_);
         return b.finish(queue, key, 2);
     }
-    const start = if (adt.kind == .enum_) try b.dispatch(queue, self, t, adt) else null;
+    const start = if (adt.kind == .enum_) try b.dispatch(self, adt) else null;
     for (adt.variants, 0..) |variant, v| {
         if (start) |first| b.targets.items[first + v].block = @fromBackingInt(@intCast(b.blocks.items.len));
         for (variant.fields, 0..) |id, i| {

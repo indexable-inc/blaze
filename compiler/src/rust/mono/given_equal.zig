@@ -44,7 +44,7 @@ pub fn emit(b: anytype, queue: anytype, key: ty.Ty) !void {
         const rhs = try tag(b, right, repr);
         try b.statements.append(b.a, .{ .assign = .{ .place = out, .value = .{ .binary = .{ .op = .eq, .lhs = lhs, .rhs = rhs } } } });
         try requireEqual(b, out);
-        break :blk try b.dispatch(queue, left, t, adt);
+        break :blk try b.dispatch(left, adt);
     } else null;
 
     for (adt.variants, 0..) |variant, v| {

@@ -181,6 +181,7 @@ pub fn find(queue: anytype, key: T) anyerror!bool {
                     const instance = try typing.select.resolveInstance(&solver, f.def, f.args);
                     if (instance.def != f.def) return false;
                     var b = try start(queue, key);
+                    b.copy_fields = (try q.adt(target.adt.def)).repr.pack != null;
                     switch (op) {
                         .marker => return error.NoImplementingItem,
                         .duplicate => try @import("given_clone.zig").emit(&b, queue, key),
@@ -221,6 +222,7 @@ fn extra(queue: anytype, f: anytype) !?T {
 }
 
 const Builder = struct {
+    copy_fields: bool = false,
     a: std.mem.Allocator,
     origin: @FieldType(g.BlockInfo, "origin"),
     locals: std.ArrayList(g.LocalInfo) = .empty,
@@ -248,13 +250,19 @@ const Builder = struct {
         try b.projections.append(b.a, .deref);
         if (variant) |v| try b.projections.append(b.a, .{ .downcast = v });
         try b.projections.append(b.a, .{ .field = .{ .index = index, .ty = field } });
-        const place: g.Place = .{ .local = self, .path = .{ .start = @intCast(at), .len = @intCast(b.projections.items.len - at) } };
+        var place: g.Place = .{ .local = self, .path = .{ .start = @intCast(at), .len = @intCast(b.projections.items.len - at) } };
+        // A packed field can be read by value but a reference needs alignment.
+        if (b.copy_fields) {
+            const aligned = g.Place.of(try b.local(field));
+            try b.statements.append(b.a, .{ .assign = .{ .place = aligned, .value = .{ .use = .{ .copy = place } } } });
+            place = aligned;
+        }
         try b.statements.append(b.a, .{ .assign = .{ .place = .of(ref), .value = .{ .ref = .{ .region = .erased, .kind = .shared, .place = place } } } });
         return ref;
     }
 
     /// The caller fills in the first block of each variant as it emits it.
-    pub fn dispatch(b: *Builder, _: anytype, self: g.Local, _: T, adt: *const query.Adt) !usize {
+    pub fn dispatch(b: *Builder, self: g.Local, adt: *const query.Adt) !usize {
         const base = b.targets.items.len;
         if (adt.variants.len == 0) {
             try b.end(.unreachable_);

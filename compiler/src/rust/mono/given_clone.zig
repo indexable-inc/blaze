@@ -12,7 +12,7 @@ pub fn emit(b: anytype, queue: anytype, key: T) !void {
     const adt = try queue.q.adt(a.def);
     const out = try b.local(t);
     const self = try b.local(try ts.make(.{ .ref = .{ .ty = t, .mutability = .not, .region = .re_erased } }));
-    const first: ?usize = if (adt.kind == .enum_) try b.dispatch(queue, self, t, adt) else null;
+    const first: ?usize = if (adt.kind == .enum_) try b.dispatch(self, adt) else null;
     var parts: std.ArrayList(T) = .empty;
     for (adt.variants, 0..) |v, i| {
         const variant: u32 = @intCast(i);
