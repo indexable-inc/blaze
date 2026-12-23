@@ -336,6 +336,7 @@ fn sentence(w: *Io.Writer, f: check.Fault) Io.Writer.Error!void {
                 .not_iterable => return if (one) w.print("`{s}` is not an iterator", .{l}) else w.writeAll("this cannot be iterated over"),
                 .private, .private_member => return w.writeAll("this field is private"),
                 .private_item => return w.writeAll("this function or constant is private"),
+                .sealed_field => return if (one) w.print("this field is sealed. Methods that change it include {s}", .{l}) else w.writeAll("only the defining module and its children can build or change a sealed value or access a field with interior mutability"),
                 .private_constructor => return w.writeAll("a field of this struct is private, so its constructor is too"),
                 .non_exhaustive => return w.writeAll("this `match` leaves out some values"),
                 .refutable => return w.writeAll("this pattern leaves out some values: use `if let` or `let ... else`"),
@@ -421,6 +422,7 @@ fn sentence(w: *Io.Writer, f: check.Fault) Io.Writer.Error!void {
             .borrow_mut => "this cannot be borrowed as `&mut`: it is not mutable",
             .dangling => "this does not live as long as the reference to it",
             .temporary => "this temporary value ends while it is still borrowed; bind it with `let` to keep it",
+            .head_temporary => if (f.left.len != 0) return w.print("this keeps `{s}` for every arm: name it with `let`. Write `let guard = {s};` and use `guard` here", .{ f.left, f.left }) else "this keeps a temporary for every arm: name it with `let`",
             .sizes_differ => "these two types do not always have the same size, so one cannot be read as the other",
             .unaligned => "this field of a packed type may lie at an address that its type does not allow, so no reference to it can exist; copy the value, or take its address with `&raw const`",
             .endless => "this future holds itself, so it has no size; box the call, as in `Box::pin(f()).await`",
@@ -579,6 +581,13 @@ test "project. of one fault that a macro makes several times the same one is sho
         try std.testing.expectEqual(1, shown.len);
         try std.testing.expectEqualStrings("&Map<(T0,)>", shown[0].fault.left);
     }
+}
+
+test "project. a head borrow names the temporary and gives the binding" {
+    var buffer: [200]u8 = undefined;
+    var w: Io.Writer = .fixed(&buffer);
+    try sentence(&w, .{ .cause = .{ .flow = .head_temporary }, .state = .wrong, .reason = "", .at = null, .left = "m.lock()" });
+    try std.testing.expectEqualStrings("this keeps `m.lock()` for every arm: name it with `let`. Write `let guard = m.lock();` and use `guard` here", w.buffered());
 }
 
 test "project. a move through a look parameter names it and explains how to keep it" {

@@ -202,6 +202,7 @@ pub const Coroutine = struct {
 };
 
 pub const Adt = struct {
+    sealed: bool = false,
     kind: enum { struct_, union_, enum_ },
     /// A struct or union has exactly one.
     variants: []const Variant,
