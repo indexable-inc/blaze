@@ -7,12 +7,13 @@
 //! | type | what | instead of |
 //! |---|---|---|
 //! | [`Id`], [`TypedId`], [`NonMax`] | a typed 32-bit id with a 4-byte `Option<TypedId<Tag>>` | `usize` indices into anything |
-//! | [`Table`], [`TableSet`], [`TableMap`], [`table::Branded`] | a vector indexed only by its own id; a bit per id; a dense side table; reads proven in range once | `Vec<T>[usize]`, `la_arena`, `index_vec` |
+//! | [`Table`], [`table::Branded`] | a push returns a typed id. Read by id in O(1), with bounds proved once for a branded view | `Vec<T>[usize]`, `la_arena`, `index_vec` |
+//! | [`TableSet`], [`TableMap`] | one bit or one slot per id through the largest inserted id, with no hashing | a hash set or map keyed by dense ids |
 //! | [`InlineVec`] | `N` values inline, then spilled to the allocator | `smallvec` |
 //! | [`UnionFind`] | union by rank, path halving, values per root, snapshots and rollback | `ena` |
-//! | [`SparseSet`] | O(1) insert, remove, contains, clear; iteration in insertion order | hand-rolled worklists |
+//! | [`SparseSet`] | a bit and four bytes per id plus four bytes per dense entry. O(1) insert, remove and lookup. Clear walks members or the smaller bit array | a worklist and a separate vector of marks |
 //! | [`IntervalSet`] | sorted disjoint ranges | rustc's `IntervalSet` |
-//! | [`ChunkedBitSet`] | a bit set in 2,048-bit chunks, uniform chunks one word, mixed chunks shared between copies | rustc's `ChunkedBitSet` |
+//! | [`ChunkedBitSet`] | one word per 2,048 ids plus a shared block per mixed chunk. A copy duplicates the words and increments each mixed block's count. Lookup reads one or two cache lines | a bit set copied at every block entry |
 //! | [`Heap4`] | a 4-ary min-heap in one vector: `blaze_own::Heap4`, re-exported (its one home, rule 30) | `BinaryHeap<Reverse<T>>` |
 //! | [`TimerWheel`] | a hierarchical timer wheel, O(1) insert and cancel by a generational handle | a heap of deadlines |
 //! | [`codec`], [`Dict`] | zigzag, LEB128 and a delta column on them; a dictionary column builder (bit-packing and Parquet's hybrid live in blaze-parquet) | ad hoc encoders, `IndexSet` interners |

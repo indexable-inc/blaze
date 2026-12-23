@@ -66,6 +66,15 @@ pub use blaze_mem::{
     Tag, format_in, page_size,
 };
 pub use blaze_mem::Arena as RequestArena;
+
+/// Make a scratch [`Frame`] with a byte reserve of `limit` for callers without a task context.
+#[blaze::bound_root = "A host supplies the byte limit for a scratch frame outside a task."]
+#[inline]
+#[track_caller]
+pub fn scratch_frame(limit: usize) -> Result<Frame, MemError> {
+    Frame::with_reserve(limit, Tag::Other)
+}
+
 pub mod fast;
 pub use fast::{
     KindSet, interp_search_by_prefix, simd_count_byte, simd_find_byte_any4,

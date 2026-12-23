@@ -63,3 +63,24 @@ fn an_arena_never_hands_out_more_than_its_limit() {
 fn the_oracle_catches_an_arena_with_no_limit() {
     control(Plant::ArenaUnlimited, plan, run);
 }
+
+/// `n` squares, in the allocator the caller hands in: the shape of a function that allocates
+/// (`alloc: blaze_own::Alloc<'_>`, compiled once for every allocator).
+fn squares(n: u32, alloc: blaze_own::Alloc<'_>) -> blaze_own::Vec<u32, blaze_own::Alloc<'_>> {
+    let mut out = blaze_own::Vec::new_in(alloc);
+    for i in 0..n {
+        out.push(i * i);
+    }
+    out
+}
+
+#[test]
+fn a_function_takes_the_allocator_as_one_word() {
+    use blaze_own::{Alloc, Erased};
+    let io = world(1, Plant::None);
+    let cx = super::root(&io);
+    let erased = Erased::new(cx.frame());
+    let made = squares(4, erased.handle());
+    assert_eq!(made.as_slice(), &[0, 1, 4, 9][..]);
+    assert_eq!(size_of::<Alloc<'_>>(), size_of::<usize>());
+}
