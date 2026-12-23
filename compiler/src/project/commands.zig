@@ -568,6 +568,11 @@ const Words = struct {
     args: []const S,
     index: usize = 0,
 
+    fn nonempty(words: *Words) ?S {
+        const word = words.next() orelse return null;
+        return if (word.len == 0) null else word;
+    }
+
     fn next(words: *Words) ?S {
         if (words.index == words.args.len) return null;
         defer words.index += 1;
@@ -593,30 +598,24 @@ pub const WorldOptions = struct {
         var o: WorldOptions = .{ .dir = "" };
         var features: std.ArrayList(S) = .empty;
         var words: Words = .{ .args = args };
+        const Flag = enum { @"--graphs", @"--reached", @"--tests", @"--both", @"--all-features", @"--bin", @"--features" };
         while (words.next()) |arg| {
-            if (std.mem.eql(u8, arg, "--graphs")) {
-                o.graphs = true;
-            } else if (std.mem.eql(u8, arg, "--reached")) {
-                o.reached = true;
-            } else if (std.mem.eql(u8, arg, "--tests")) {
-                o.tests = true;
-            } else if (std.mem.eql(u8, arg, "--both")) {
-                o.both = true;
-            } else if (std.mem.eql(u8, arg, "--all-features")) {
-                o.all_features = true;
-            } else if (std.mem.eql(u8, arg, "--bin") or std.mem.eql(u8, arg, "--features")) {
-                const word = words.next() orelse return null;
-                if (word.len == 0) return null;
-                if (std.mem.eql(u8, arg, "--bin")) {
-                    if (o.bin != null) return null;
-                    o.bin = word;
-                } else {
-                    var it = std.mem.tokenizeAny(u8, word, ", ");
-                    while (it.next()) |name| try features.append(a, name);
-                }
-            } else {
+            const flag = std.meta.stringToEnum(Flag, arg) orelse {
                 if (o.dir.len != 0 or arg.len == 0 or arg[0] == '-') return null;
                 o.dir = arg;
+                continue;
+            };
+            switch (flag) {
+                .@"--graphs" => o.graphs = true,
+                .@"--reached" => o.reached = true,
+                .@"--tests" => o.tests = true,
+                .@"--both" => o.both = true,
+                .@"--all-features" => o.all_features = true,
+                .@"--bin" => o.bin = if (o.bin == null) words.nonempty() orelse return null else return null,
+                .@"--features" => {
+                    var it = std.mem.tokenizeAny(u8, words.nonempty() orelse return null, ", ");
+                    while (it.next()) |name| try features.append(a, name);
+                },
             }
         }
         o.features = features.items;
