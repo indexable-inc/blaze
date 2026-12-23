@@ -8,6 +8,21 @@ The code is the list of what a package depends on. A file says only what code ca
 | `packages/NAME/package.bl` | facts about one package: `features`, `default`, `test`, `summary`, `call_grant` and `call_context`; or the pin of a tool outside | it has such a fact |
 | `blaze.lock` at the root | one sorted line for each outside crate: name, version, digest | an outside crate is used |
 
+Both `.bl` files hold the fields of one [record](/compiler/design/records.md), as in a call. They are read as data
+and never run:
+
+```blaze
+name: "blaze",
+uses: (
+    png: "0.18.2",
+    block2: (version: "0.6.2", features: ["std"]),
+),
+```
+
+The name of the file says which record it is, so no type and no bracket stands around the fields. A record inside of
+it is in `( )`, because `{ }` holds code. An omitted field has its default, so there is no `..`.
+A `package.bl` that says nothing is an error: delete it.
+
 A package of the project never has a row in the lock. An outside crate keeps its own Cargo.toml.
 
 ## Where each Cargo setting went
@@ -51,6 +66,17 @@ Two packages of the same name are an error. A command at the root of a project i
 
 A Cargo package outside the project can depend by path on a package of the project. It gets what the
 project says about that package.
+
+## Where package.bl goes
+
+Away. Nearly each one exists only to name an older edition. The move of a package to the newest language deletes
+its file, so the editions never become a list in `project.bl`. The rest has a better home in the code:
+
+- `summary` is the first line of the doc comment of the package.
+- `bin` is a function: [a package is a set of functions to call](/compiler/design/call-any-function.md).
+- `features` has no use for our own packages. A build compiles only what is reached, so a feature that only adds
+  code changes nothing. One that changes what other code does is a parameter or two functions. Outside crates keep
+  theirs in their Cargo.toml.
 
 ## Leaving Cargo
 
