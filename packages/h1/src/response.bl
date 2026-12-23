@@ -15,7 +15,7 @@
 //! `Transfer-Encoding`, repeated `Content-Length`, or a body coding other than `chunked` is
 //! refused, never guessed at. Interim responses (1xx but 101) are read past.
 
-#![blaze::sans_io]
+#![blaze::limit(io)]
 
 use core::alloc::Allocator;
 

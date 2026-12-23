@@ -9,7 +9,7 @@
 //! to [`cap::BrandedVecIdx`] and [`cap::BrandedBox`] for growth and teardown.
 //!
 //! The lower-level [`Vec`], [`String`] and [`Box`] store an explicit allocator and
-//! require it at construction. Keep these out of new `#![blaze::sans_io]` ADTs.
+//! require it at construction. Keep these out of new `#![blaze::limit(io)]` ADTs.
 //!
 //! | type | what |
 //! |---|---|
@@ -100,16 +100,10 @@
 //! `Rc` and `rc::Weak` are neither.
 
 #![no_std]
-#![feature(allocator_ext, coerce_unsized, unsize, dropck_eyepatch, pin_coerce_unsized_trait, fmt_internals)]
-#![feature(fn_traits, unboxed_closures, tuple_trait)]
 // The fast paths of `spec`: one block copy or one byte search where a generic method would go
 // element by element.
-#![feature(min_specialization, trusted_len, trivial_clone)]
 // blaze's lints (`blaze::trust`) name their tool; inert under rustc.
-#![feature(register_tool, custom_inner_attributes)]
 // Rule 83's defaulted tunables in an options struct.
-#![feature(default_field_values)]
-#![register_tool(blaze)]
 // The ambient lint reads crate attributes. Outside tests, no_std keeps std scoped to mod host.
 #![expect(blaze::std_use, reason = "bridges std::alloc::Global, OsStr, and Path in mod host")]
 #![blaze::trust(

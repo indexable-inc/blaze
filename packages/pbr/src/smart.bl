@@ -2,7 +2,7 @@
 //! baked mask maps): edge wear on convex bevels, grime/rust in concave crevices, directional
 //! dust/weathering on upward-facing surfaces, and world-space macro roughness/albedo variation.
 
-#![blaze::sans_io]
+#![blaze::limit(io)]
 
 use blaze_math::Vec3;
 

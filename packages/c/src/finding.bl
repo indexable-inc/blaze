@@ -7,7 +7,7 @@ use crate::view::DeclsView;
 use crate::NONE;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub struct Finding {
+pub type Finding(
     pub kind: DeclKind,
     /// The declaration's name in the record ([`NONE`] for an anonymous one).
     pub name: u32,
@@ -22,15 +22,15 @@ pub struct Finding {
     /// The field or parameter the finding is about, by index in its declaration; [`NONE`] for
     /// the whole declaration.
     pub part: u32,
-}
+)
 
 impl Finding {
     /// The declaration's name, `None` for an anonymous one.
-    pub fn name<'b>(&self, view: &DeclsView<'b>) -> Option<&'b str> {
+    pub fn name<'b>(self, view: &DeclsView<'b>) -> Option<&'b str> {
         view.opt_name(self.name)
     }
 
-    pub fn whole(&self) -> bool {
+    pub fn whole(self) -> bool {
         self.part == NONE
     }
 }

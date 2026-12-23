@@ -99,9 +99,6 @@
 #![cfg_attr(not(test), no_std)]
 #![deny(unsafe_code)]
 #![warn(blaze::default_policy)]
-#![feature(contracts, default_field_values, register_tool)]
-#![allow(incomplete_features, reason = "contracts state what a directory quota guarantees")]
-#![register_tool(blaze)]
 
 extern crate alloc;
 
@@ -287,19 +284,13 @@ impl Leaf {
     }
 
     /// This leaf as a single-segment [`Path`].
-    #[blaze::pure]
-    #[blaze::nopanic]
-    #[blaze::noalloc]
-    #[blaze::nonblocking]
+    #[blaze::limit(panic, alloc, block, io, suspend, positions, state)]
     pub fn as_path(&self) -> &Path {
         &self.0
     }
 
     /// This leaf's UTF-8 text.
-    #[blaze::pure]
-    #[blaze::nopanic]
-    #[blaze::noalloc]
-    #[blaze::nonblocking]
+    #[blaze::limit(panic, alloc, block, io, suspend, positions, state)]
     pub fn as_str(&self) -> &str {
         self.0.as_str()
     }
@@ -326,9 +317,7 @@ impl ReadWrite {
 
     /// The file it was held by was closed: the one way a `ReadWrite` ends.
     #[blaze::consumes]
-    #[blaze::nopanic]
-    #[blaze::noalloc]
-    #[blaze::nonblocking]
+    #[blaze::limit(panic, alloc, block)]
     fn finished(self) {
         let ReadWrite(unfinished) = self;
         unfinished.finished();
@@ -484,7 +473,6 @@ impl Meta {
         Meta { len: meta.len, dir: meta.dir, stamp }
     }
 }
-
 
 /// Replace a whole file beneath `dir`. A single-component path uses `dir` itself.
 /// On Linux and macOS the native world's root must exist. The worker creates
@@ -755,10 +743,7 @@ pub enum Unsynced {
 impl Durable {
     /// The policy as the `_unsynced` forms take it; `None` for [`Durable::Barrier`] and
     /// [`Durable::Yes`], which wait for ordering or durability.
-    #[blaze::pure]
-    #[blaze::nopanic]
-    #[blaze::noalloc]
-    #[blaze::nonblocking]
+    #[blaze::limit(panic, alloc, block, io, suspend, positions, state)]
     pub const fn unsynced(self) -> Option<Unsynced> {
         match self {
             Durable::No => Some(Unsynced::No),
@@ -769,10 +754,7 @@ impl Durable {
 }
 
 impl From<Unsynced> for Durable {
-    #[blaze::pure]
-    #[blaze::nopanic]
-    #[blaze::noalloc]
-    #[blaze::nonblocking]
+    #[blaze::limit(panic, alloc, block, io, suspend, positions, state)]
     fn from(unsynced: Unsynced) -> Durable {
         match unsynced {
             Unsynced::No => Durable::No,
@@ -797,10 +779,7 @@ pub enum How {
 
 impl How {
     /// What a publish records in its span for the path it took.
-    #[blaze::pure]
-    #[blaze::nopanic]
-    #[blaze::noalloc]
-    #[blaze::nonblocking]
+    #[blaze::limit(panic, alloc, block, io, suspend, positions, state)]
     pub const fn says(self) -> &'static str {
         match self {
             How::Written => "blaze_file_system publish: wrote the bytes",
@@ -849,10 +828,7 @@ impl<'a> Content<'a> {
     /// `chunk` bytes: a file made of pieces of other files with memory for one chunk, never
     /// for the sum (a merge of files larger than any frame). A range its file does not hold
     /// whole fails the publish, naming the file; the path then holds what it held before.
-    #[blaze::pure]
-    #[blaze::nopanic]
-    #[blaze::noalloc]
-    #[blaze::nonblocking]
+    #[blaze::limit(panic, alloc, block, io, suspend, positions, state)]
     pub const fn parts_of(parts: &'a [FilePart<'a>], then: &'a [u8], chunk: NonZero<usize>) -> Content<'a> {
         Content { kind: Kind::PartsOf { parts, then, chunk } }
     }
@@ -862,19 +838,13 @@ impl<'a> Content<'a> {
     /// `Effect` owns its bytes); nothing is joined into one buffer first, so a file of many
     /// pieces costs its maker no second copy of them. The path holds all of it or what it held
     /// before, as with [`Content::bytes`]: the appends go to the temporary file.
-    #[blaze::pure]
-    #[blaze::nopanic]
-    #[blaze::noalloc]
-    #[blaze::nonblocking]
+    #[blaze::limit(panic, alloc, block, io, suspend, positions, state)]
     pub const fn parts(parts: &'a [&'a [u8]], most: NonZero<usize>) -> Content<'a> {
         Content { kind: Kind::Parts { parts, most } }
     }
 
     /// These bytes, written.
-    #[blaze::pure]
-    #[blaze::nopanic]
-    #[blaze::noalloc]
-    #[blaze::nonblocking]
+    #[blaze::limit(panic, alloc, block, io, suspend, positions, state)]
     pub const fn bytes(bytes: &'a [u8]) -> Content<'a> {
         Content { kind: Kind::Bytes(bytes) }
     }
@@ -882,9 +852,7 @@ impl<'a> Content<'a> {
     /// What `base` holds, by sharing its blocks: no bytes move and, `base` being flushed,
     /// none are forced out. A file system that cannot share blocks fails the publish, naming
     /// both volumes; nothing copies in its place ([`Content::copy_of`] is the copy).
-    #[blaze::nopanic]
-    #[blaze::noalloc]
-    #[blaze::nonblocking]
+    #[blaze::limit(panic, alloc, block)]
     pub const fn file(base: &'a Flushed) -> Content<'a> {
         Content { kind: Kind::CloneOf(base) }
     }
@@ -893,18 +861,14 @@ impl<'a> Content<'a> {
     /// bytes may not have reached the disk ([`Written::as_file`]), which a clone would force
     /// out, and for a file system that cannot share blocks. Each chunk passes through one
     /// buffer of the driver's.
-    #[blaze::nopanic]
-    #[blaze::noalloc]
-    #[blaze::nonblocking]
+    #[blaze::limit(panic, alloc, block)]
     pub const fn copy_of(of: &'a File<ReadOnly>, chunk: NonZero<usize>) -> Content<'a> {
         Content { kind: Kind::CopyOf { of, chunk } }
     }
 
     /// What `base` holds with each of `patches` written over it, in order: a clone, then the
     /// ranges that differ.
-    #[blaze::nopanic]
-    #[blaze::noalloc]
-    #[blaze::nonblocking]
+    #[blaze::limit(panic, alloc, block)]
     pub const fn patch_of(base: &'a Flushed, patches: &'a [Patch<'a>]) -> Content<'a> {
         Content { kind: Kind::PatchOf { base, patches } }
     }
@@ -943,9 +907,7 @@ pub enum Placed {
 
 impl Placed {
     /// The file, to read.
-    #[blaze::nopanic]
-    #[blaze::noalloc]
-    #[blaze::nonblocking]
+    #[blaze::limit(panic, alloc, block)]
     pub fn as_file(&self) -> &File<ReadOnly> {
         match self {
             Placed::Written(written) => written.as_file(),
@@ -1272,9 +1234,7 @@ impl FsError {
     }
 
     /// The stop, if the wait stopped.
-    #[blaze::nopanic]
-    #[blaze::noalloc]
-    #[blaze::nonblocking]
+    #[blaze::limit(panic, alloc, block)]
     pub fn stopped(&self) -> Option<&Stopped> {
         match &self.kind {
             FsKind::Stopped(stopped) => Some(stopped),
@@ -1628,9 +1588,7 @@ pub struct Fs {
 }
 
 impl Fs {
-    #[blaze::nopanic]
-    #[blaze::noalloc]
-    #[blaze::nonblocking]
+    #[blaze::limit(panic, alloc, block)]
     fn new(io: Io) -> Fs {
         Fs { io }
     }
@@ -1698,9 +1656,7 @@ impl Fs {
     /// command, the one it started in), listed and synced as any other. It is always there,
     /// so nothing is asked of the driver to make it; and it is [`DirName::Root`], with nothing
     /// of its absolute path in it, so none enters a key.
-    #[blaze::nopanic]
-    #[blaze::noalloc]
-    #[blaze::nonblocking]
+    #[blaze::limit(panic, alloc, block)]
     pub fn root(&self) -> Dir<ReadWrite> {
         // clone: authority held, a refcount.
         Dir { io: self.io.clone(), base: DirName::Root, quota: None, rights: PhantomData, scope: PhantomData }
@@ -1798,8 +1754,7 @@ impl<S: Scope> Dir<ReadWrite, S> {
     }
 
     /// The bytes that may still be written through it; `None` with no quota.
-    #[blaze::noalloc]
-    #[blaze::nonblocking]
+    #[blaze::limit(alloc, block)]
     pub fn quota_left(&self) -> Option<u64> {
         self.quota.as_deref().map(Budget::left)
     }
@@ -1807,9 +1762,7 @@ impl<S: Scope> Dir<ReadWrite, S> {
 
 impl<#[blaze::linear] P: Rights, S: Scope> Dir<P, S> {
     /// Where it is, under the driver's root, or the root itself.
-    #[blaze::nopanic]
-    #[blaze::noalloc]
-    #[blaze::nonblocking]
+    #[blaze::limit(panic, alloc, block)]
     pub fn name(&self) -> &DirName {
         &self.base
     }
@@ -3277,9 +3230,7 @@ pub struct Flushed {
 impl From<File<ReadOnly>> for Written {
     /// Any file may be taken as one whose bytes may not have reached the disk: it claims
     /// less.
-    #[blaze::nopanic]
-    #[blaze::noalloc]
-    #[blaze::nonblocking]
+    #[blaze::limit(panic, alloc, block)]
     fn from(file: File<ReadOnly>) -> Written {
         Written { file }
     }
@@ -3288,9 +3239,7 @@ impl From<File<ReadOnly>> for Written {
 impl From<Flushed> for Written {
     /// A flushed file taken as one that may not be: it claims less. The way back from a
     /// stale `Flushed` is this and [`Written::flush`].
-    #[blaze::nopanic]
-    #[blaze::noalloc]
-    #[blaze::nonblocking]
+    #[blaze::limit(panic, alloc, block)]
     fn from(flushed: Flushed) -> Written {
         Written { file: flushed.file }
     }
@@ -3302,16 +3251,12 @@ impl Written {
     }
 
     /// The file, to read.
-    #[blaze::nopanic]
-    #[blaze::noalloc]
-    #[blaze::nonblocking]
+    #[blaze::limit(panic, alloc, block)]
     pub fn as_file(&self) -> &File<ReadOnly> {
         &self.file
     }
 
-    #[blaze::nopanic]
-    #[blaze::noalloc]
-    #[blaze::nonblocking]
+    #[blaze::limit(panic, alloc, block)]
     pub fn name(&self) -> &FileName {
         &self.file.name
     }
@@ -3381,16 +3326,12 @@ impl Flushed {
     }
 
     /// The file, to read.
-    #[blaze::nopanic]
-    #[blaze::noalloc]
-    #[blaze::nonblocking]
+    #[blaze::limit(panic, alloc, block)]
     pub fn as_file(&self) -> &File<ReadOnly> {
         &self.file
     }
 
-    #[blaze::nopanic]
-    #[blaze::noalloc]
-    #[blaze::nonblocking]
+    #[blaze::limit(panic, alloc, block)]
     pub fn name(&self) -> &FileName {
         &self.file.name
     }
@@ -3467,9 +3408,7 @@ impl<#[blaze::linear] P: Rights> fmt::Debug for File<P> {
 }
 
 impl<#[blaze::linear] P: Rights> File<P> {
-    #[blaze::nopanic]
-    #[blaze::noalloc]
-    #[blaze::nonblocking]
+    #[blaze::limit(panic, alloc, block)]
     pub fn name(&self) -> &FileName {
         &self.name
     }
@@ -4036,8 +3975,8 @@ impl File<ReadWrite> {
     /// A buffer of appends to this file, `capacity` bytes in `frame`, reserved here: finished
     /// with [`Buffered::finish`]. With no room for it in `frame` it is
     /// [`Stopped::OutOfMemory`], naming the buffer.
-    #[blaze::nonblocking]
     #[track_caller]
+    #[blaze::limit(block)]
     pub fn buffered<'f, 'a>(
         &'f self,
         frame: &'a Frame,
@@ -4057,9 +3996,7 @@ impl File<ReadWrite> {
 
 impl Buffered<'_, '_> {
     /// How many bytes are held and not yet in the file.
-    #[blaze::nopanic]
-    #[blaze::noalloc]
-    #[blaze::nonblocking]
+    #[blaze::limit(panic, alloc, block)]
     pub fn held(&self) -> usize {
         self.held.len()
     }
@@ -4149,17 +4086,13 @@ pub struct FileCursor<'f, P: Rights> {
 
 impl<'f, P: Rights> FileCursor<'f, P> {
     /// A cursor over `file` at byte `at` (std's `seek(SeekFrom::Start(at))`). Free.
-    #[blaze::nopanic]
-    #[blaze::noalloc]
-    #[blaze::nonblocking]
+    #[blaze::limit(panic, alloc, block)]
     pub fn at(file: &'f File<P>, at: u64) -> FileCursor<'f, P> {
         FileCursor { file, at }
     }
 
     /// Where the next read starts.
-    #[blaze::nopanic]
-    #[blaze::noalloc]
-    #[blaze::nonblocking]
+    #[blaze::limit(panic, alloc, block)]
     pub fn position(&self) -> u64 {
         self.at
     }
@@ -4187,9 +4120,7 @@ pub struct FileAppend<'f> {
 impl<'f> FileAppend<'f> {
     /// Appends to `file`, each with `unsynced` (`Unsynced::No`: nothing asked of the device;
     /// `Unsynced::Started`: write-back begun after each). Free.
-    #[blaze::nopanic]
-    #[blaze::noalloc]
-    #[blaze::nonblocking]
+    #[blaze::limit(panic, alloc, block)]
     pub fn to(file: &'f File<ReadWrite>, unsynced: Unsynced) -> FileAppend<'f> {
         FileAppend { file, unsynced }
     }

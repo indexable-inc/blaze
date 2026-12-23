@@ -5,10 +5,10 @@
 //! sharp geometric silhouettes (`depth`), crease/normal-map edges (`normal`), high-frequency
 //! CC0 texture detail (`albedo`), and bright HDR emissive light sources (`emissive_preserve`).
 //!
-//! Pure `#![no_std]`, `#![blaze::sans_io]`, `#![forbid(unsafe_code)]`, deterministic IEEE math,
+//! Pure `#![no_std]`, `#![blaze::limit(io)]`, `#![forbid(unsafe_code)]`, deterministic IEEE math,
 //! explicit scratch allocator — reusable by any game engine, CAD previewer, or Flecs renderer.
 
-#![blaze::sans_io]
+#![blaze::limit(io)]
 
 use blaze_math::{exp, pow};
 use blaze_own::{Alloc, AllocFailure, DropWith, LinearGuard, cap};

@@ -9,7 +9,7 @@
 //! the mass is the shortest form that reads back as the same `f64`; every line ends in `\n`.
 //! Written with blaze-text, never `core::fmt`.
 
-#![blaze::sans_io]
+#![blaze::limit(io)]
 
 use blaze_int::idx;
 use blaze_own::planted::{NoPlant, Planted};

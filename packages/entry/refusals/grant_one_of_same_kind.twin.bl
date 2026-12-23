@@ -1,5 +1,4 @@
 // The twin: the repeated alternative gone.
-#![feature(macro_attr)]
 
 use blaze_runtime::Cx;
 use blaze_net::Net;

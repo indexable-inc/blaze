@@ -32,6 +32,10 @@ pub fn module(unit: Unit, inputs: Inputs, earlier: []const Digest) !Digest {
     add(&h, &scheme);
     add(&h, &inputs.sources);
     for ([_]S{ unit.package.dir, unit.package.name, unit.package.version, unit.root, unit.crate_name, @tagName(unit.target.kind), unit.edition.name() }) |v| add(&h, v);
+    if (unit.package.limit.bits != 0) {
+        const bits = unit.package.limit.bits;
+        h.update(&.{ 'l', @truncate(bits), @intCast(bits >> 8) });
+    }
     h.update(&.{ @intFromBool(unit.host), @intFromBool(unit.harness) });
     for (unit.cfgs) |v| {
         h.update("c");

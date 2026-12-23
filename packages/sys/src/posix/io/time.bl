@@ -1,3 +1,4 @@
+#![blaze::limit(panic, alloc)]
 //! Clocks and times: `clock_gettime` and its clocks, sleeps, the `timespec` and `timeval`
 //! structs, Mach's `time_value_t`, the broken-down local time (`tm`, `localtime_r`), and on
 //! Linux the thread CPU-time timer of the sampler ([`crate::linux::sample`]).
@@ -129,8 +130,6 @@ pub enum ClockId {
 #[cfg(target_os = "macos")]
 impl ClockId {
     /// Its raw `clockid_t` number (time.h).
-    #[blaze::noalloc]
-    #[blaze::nopanic]
     pub const fn raw(self) -> clockid_t {
         match self {
             ClockId::Realtime => 0,
@@ -181,8 +180,6 @@ pub const CLOCK_THREAD_CPUTIME_ID: clockid_t = ClockId::ThreadCpu.raw();
 /// `clock_gettime`: `clock` now, through the cold table. [`crate::linux::clock_gettime`]'s
 /// signature. replaces libc::clock_gettime.
 #[cfg(target_os = "macos")]
-#[blaze::noalloc]
-#[blaze::nopanic]
 pub fn clock_gettime(clock: ClockId) -> Result<Timespec, Errno> {
     let mut now = Timespec::ZERO;
     // SAFETY: `now` is a live `struct timespec` (two 64-bit integers, any bytes valid) the
@@ -215,8 +212,6 @@ const _: () = {
 #[cfg(target_os = "macos")]
 impl TimeValue {
     /// The time in microseconds; 0 for a negative one.
-    #[blaze::noalloc]
-    #[blaze::nopanic]
     pub const fn micros(self) -> u64 {
         let seconds = if self.seconds < 0 { 0 } else { crate::u32_to_u64(self.seconds.unsigned_abs()) };
         let micros = if self.microseconds < 0 { 0 } else { crate::u32_to_u64(self.microseconds.unsigned_abs()) };
@@ -235,12 +230,10 @@ pub(in crate::posix::io) mod sys_time {
     // timespec, and the repr(C) tm layout checked below.
     unsafe extern "C" {
         /// time.h: `int nanosleep(const struct timespec *rqtp, struct timespec *rmtp)`.
-        #[blaze::noalloc(trusted = "POSIX nanosleep C syscall")]
-        #[blaze::nopanic(trusted = "POSIX nanosleep C syscall")]
+        #[blaze::limit(panic, alloc, trusted = "POSIX nanosleep C syscall")]
         pub(in crate::posix::io) fn nanosleep(span: *const Timespec, left: *mut Timespec) -> c_int;
         /// time.h: `struct tm *localtime_r(const time_t *clock, struct tm *result)`.
-        #[blaze::noalloc(trusted = "POSIX localtime_r C call")]
-        #[blaze::nopanic(trusted = "POSIX localtime_r C call")]
+        #[blaze::limit(panic, alloc, trusted = "POSIX localtime_r C call")]
         pub(in crate::posix::io) fn localtime_r(at: *const i64, into: *mut super::Tm) -> *mut super::Tm;
     }
 }
@@ -251,8 +244,6 @@ pub(in crate::posix::io) mod sys_time {
 /// ended it early (the caller asks its clock and sleeps again). Linux: one
 /// `clock_nanosleep(CLOCK_MONOTONIC, TIMER_ABSTIME)` until now plus `span`; macOS: one
 /// `nanosleep`. replaces libc::nanosleep.
-#[blaze::noalloc]
-#[blaze::nopanic]
 pub fn nanosleep(span: Timespec) -> Result<(), Errno> {
     if span.sec < 0 || span.nsec < 0 || span.nsec >= 1_000_000_000 {
         return Err(Errno::Inval);
@@ -331,8 +322,6 @@ impl Tm {
 /// database is the C library's reading and blaze-sys names no C library there (D180).
 /// replaces libc::localtime_r.
 #[cfg(target_os = "macos")]
-#[blaze::noalloc]
-#[blaze::nopanic]
 pub fn localtime(at: i64) -> Result<Tm, Errno> {
     let mut into = Tm::ZERO;
     crate::posix::signal::set_errno(Errno::from_raw(0));

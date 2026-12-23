@@ -63,6 +63,7 @@ pub const Options = struct {
     /// The text of `file`, when nobody shall read it.
     source: ?Str = null,
     edition: ids.Edition,
+    limit: @import("../effect.zig").PackageLimit = .{},
     /// It is to run, so it needs a `main`.
     program: bool = false,
     proc_macro_target: bool = false,
@@ -143,6 +144,10 @@ pub const Spot = struct {
 
 /// A test by the path that a filter knows. `how` is all that its attributes ask of the harness, but for places.
 pub const Case = struct { path: []const u8, how: []const u8, ignored: bool };
+
+/// `staged_api`: the crate is the standard library. `generic_const_exprs`: what a constant inside a type knows.
+/// The other two: what a header says beyond its words, which blaze-2027 always has.
+const meanings = [_][]const u8{ "staged_api", "generic_const_exprs", "blaze_implied_bounds", "blaze_anon_params" };
 
 pub const Crate = struct {
     pub const unsaved = .{ "scratch", "work", "files", "reader", "raw", "splice" };
@@ -405,7 +410,15 @@ pub const Crate = struct {
     pub fn gated(c: *const Crate, item: Def) bool {
         return c.needs(item) != null;
     }
+    /// Everything in our language may change, so a `.bl` crate names no feature: it may use whatever a feature allows.
+    /// What changes the meaning of code that is right without it belongs to the form of the crate and is still named.
     pub fn enables(c: *const Crate, feature: Symbol) bool {
+        if (c.options.edition.isBlaze() or std.mem.endsWith(u8, c.options.file, ".bl")) {
+            const name = c.text(feature);
+            for (meanings) |m| {
+                if (std.mem.eql(u8, name, m)) break;
+            } else return true;
+        }
         return std.mem.findScalar(Symbol, c.metadata.items[0].features.items, feature) != null;
     }
     /// The feature that this crate must enable to use the item, and has not.
@@ -1609,4 +1622,23 @@ test "rust.names an unresolved path names the segment that is not there, and an 
         found += 1;
     }
     try t.expectEqual(want.len, found);
+}
+
+test "rust.names a .bl crate uses what is unstable without naming a feature" {
+    const Files = struct {
+        fn read(_: A, _: Str) !Str {
+            return "pub trait P { fn p(&self); } impl<T> P for T { default fn p(&self) {} } #[blaze::anything] pub auto trait Q {} pub fn never(f: fn() -> !) { f() }";
+        }
+    };
+    for ([_]Str{ "lib.bl", "lib.rs" }) |file| {
+        var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+        defer arena.deinit();
+        const a = arena.allocator();
+        const symbols = try a.create(Symbols);
+        try symbols.init(a);
+        var c = try build(a, .{ .symbols = symbols, .id = @fromBackingInt(1), .name = "sample", .file = file, .read = Files.read, .edition = .rust2024 });
+        try @import("gates.zig").check(a, &c);
+        try std.testing.expectEqual(std.mem.endsWith(u8, file, ".rs"), c.faults().len != 0);
+        for (c.faults()) |f| try std.testing.expectEqual(defs.Code.feature_gate, f.code);
+    }
 }

@@ -1,7 +1,7 @@
 //! [`ReadList`]: what a run saw, and [`ReadList::under`], the one check that it lies under the
 //! run's roots, whose proof [`Checked`] the code making a record takes (rule 74).
 
-#![blaze::sans_io]
+#![blaze::limit(io)]
 
 use core::cmp::Ordering;
 

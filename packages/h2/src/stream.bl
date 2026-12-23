@@ -38,7 +38,7 @@
 //!   processing for all streams that are in the "closed" state." This crate does that for every
 //!   closed stream, so it keeps no record of closed streams.
 
-#![blaze::sans_io]
+#![blaze::limit(io)]
 
 /// A stream's state (section 5.1).
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]

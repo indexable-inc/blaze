@@ -11,7 +11,7 @@
 //! This mount exposes a volatile, in-memory overlay. WRITE reports UNSTABLE.
 //! COMMIT echoes the overlay verifier but cannot flush to stable storage.
 
-#![blaze::sans_io]
+#![blaze::limit(io)]
 
 use blaze_own::Alloc;
 use blaze_own::cap::Vec as CapVec;

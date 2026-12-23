@@ -2,9 +2,7 @@
 //! same snapshot in any order. A replica id belongs to one sequential writer.
 //! Allocate a fresh one when forking or restoring an older backup.
 #![no_std]
-#![feature(allocator_api, register_tool, custom_inner_attributes)]
-#![register_tool(blaze)]
-#![blaze::sans_io]
+#![blaze::limit(io)]
 #![forbid(unsafe_code)]
 
 pub trait Merge: Sized + PartialEq {

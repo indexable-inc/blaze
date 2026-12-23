@@ -64,22 +64,16 @@ applicable stages work and link the exact Zig test name to its file.
 | Code parameters | `fn once(code check: fn() -> bool)` | pending verification | [rust.ownership a code argument runs once and exposes its expression](tests/ownership.zig) |
 | Code evaluation | Direct calls, once per path before effects | pending verification | [rust.flow code must run once on both arms and before a loop or effect](tests/flow.zig) |
 | Closure source and template | `blaze_source_of::<F>()` and `blaze_text_template::<F>()` | pending verification | [rust.code source tokens and decoded text belong to the closure type](tests/quote.zig) |
-| Effect checking | `#![blaze::effects]` | pending | — |
 | Effect rows | `fn f() -> T / {io}` in the blaze edition. A row limits the function's own code. What a value of a type parameter does, called or dropped, [counts for the caller](/compiler/design/effects.md#what-a-caller-gives). `fn() expect(...)` and `#[blaze::expect(...)]` are pending | syntax, instance check | [rust.ext_effects instances and witnesses][effects], [callbacks](tests/effects_own.zig) |
-| Legacy effect declaration | `#[blaze::may(...)]` | pending | — |
-| Allocation | `#[blaze::noalloc]` | names, instance check | [rust.ext_effects instances and witnesses][effects] |
-| Blocking | `#[blaze::nonblocking]` | names, instance check | [rust.ext_effects instances and witnesses][effects] |
-| Panic | `#[blaze::nopanic]` | names, instance check | [rust.ext_effects instances and witnesses][effects] |
+| Limits | `#![blaze::limit(alloc, panic)]` on a module, `#[blaze::limit(block)]` or `#[blaze::may(alloc)]` on a function | pending verification | [module limits and exceptions][effects] |
 | Empty effect row | `pure fn(&T) -> U`, also on declarations. A pointer widens to `fn`. Constant reification refused. | syntax, types, instance check | [rust.ext_effects pure pointers check targets and widen only to ordinary pointers](tests/effects.zig) |
-| Trusted effects | `(trusted = "reason")` on `pure`, `noalloc`, `nonblocking`, `nopanic`. It vouches for the function's own code, not for what a caller gives it | items, instance check | [rust.ext_effects trust stops just the promised effects at the caller boundary](tests/effects.zig) |
+| Trusted effects | `#[blaze::limit(alloc, trusted = "reason")]` vouches for the function’s own code. Effects of callbacks still count for the caller. | pending verification | [trust and callbacks](tests/effects_own.zig) |
 | [Test footprints](#test-footprints) | `#[blaze::footprint(clock, trusted = "samples a timer")]` | pending verification | [rust.check tests run again according to trusted footprints in their own crate](/compiler/src/project/commands.zig) |
-| Purity | `#[blaze::pure]` | names, instance check | [rust.ext_effects instances and witnesses][effects] |
 | Memoization | `#[blaze::memo]` | pending | — |
 | Request handling | `#[blaze::answers_request]` | pending | — |
 | Bounded work | `#[blaze::bounded_turn]` | pending | — |
 | Lock checking | `#[blaze::lock_checked]` | pending | — |
 | Suspension | `#[blaze::may_suspend]` | pending | — |
-| I/O isolation | `#[blaze::sans_io]` | names, instance check | [rust.ext_effects instances and witnesses][effects] |
 | Capability checking | `#![blaze::capabilities]` | pending | — |
 | Position rendering | `#[blaze::renders_positions]` | pending | — |
 | Linearity | `#[blaze::linear]`; `<#[blaze::linear] T>` is merged into the check of each instance | names, flow | [rust.ext_effects linear values and errors end exactly once][linear] |
@@ -92,7 +86,7 @@ applicable stages work and link the exact Zig test name to its file.
 | Policy fields | `#[blaze::policy]` | pending | — |
 | Pairing | `#[blaze::pairs_with]` | pending | — |
 | Checked arithmetic | in the blaze edition `a + b` and `a[i]` lose their check when proved; one that stays is a panic, in every build, which a function that promises none cannot have; what always overflows is refused | flow; the proof removes the check | [rust.ext_safe arithmetic that may overflow keeps its check unless the function promised not to panic][safe] |
-| No silent panic | in the blaze edition a function without a row does not panic; tests may | instance check | [rust.ext_safe a function does not panic unasked][safe] |
+| No silent panic | a written row is a promise about panics too; without one they are inferred | instance check | [rust.ext_safe a function with a row does not panic unless the row says so][safe] |
 | Named hazards | `unsafe(ptr \| bounds) { }`, `unsafe(ffi) fn f()`; required in the blaze edition, allowed in all | syntax, items, body | [rust.ext_safe a grant allows only the hazards it names][safe] |
 | Complete enum matches | no `_` arm over a finite enum in the blaze edition | body | [rust.ext_safe a match on a finite enum names every variant][safe] |
 | Check elimination | `#[blaze::checkfree]`: merged into checked arithmetic | flow | [rust.ext_safe arithmetic and indexing are proved or refused][safe] |

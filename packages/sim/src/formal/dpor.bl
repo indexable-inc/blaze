@@ -1,6 +1,6 @@
 //! Optimal Source-DPOR (Dynamic Partial-Order Reduction) concurrent explorer.
 //!
-//! Pure `#![no_std]`, `#![forbid(unsafe_code)]`, `#![blaze::sans_io]` implementation of
+//! Pure `#![no_std]`, `#![forbid(unsafe_code)]`, `#![blaze::limit(io)]` implementation of
 //! Abdulla, Aronis, Jonsson & Sagonas (POPL 2014 / JACM 2017):
 //!
 //! - Models concurrent executions as transitions tagged with `(ThreadId, Access)` where
@@ -14,7 +14,7 @@
 //! - 100% iterative (explicit DFS stack, zero recursion) with zero stored allocators
 //!   (`CompactVec` + `Alloc` + `DropWith`).
 
-#![blaze::sans_io]
+#![blaze::limit(io)]
 
 use blaze_own::{Alloc, DropWith, LinearGuard, cap::CompactVec};
 
@@ -43,10 +43,8 @@ pub enum Access {
 
 impl Access {
     /// Target object accessed by this transition.
-    #[blaze::nopanic]
-    #[blaze::noalloc]
-    #[blaze::nonblocking]
     #[inline]
+    #[blaze::limit(panic, alloc, block)]
     pub const fn obj(self) -> ObjId {
         match self {
             Access::Read(id) | Access::Write(id) | Access::AtomicRmw(id) => id,
@@ -54,10 +52,8 @@ impl Access {
     }
 
     /// Whether this access mutates its target object (`Write` or `AtomicRmw`).
-    #[blaze::nopanic]
-    #[blaze::noalloc]
-    #[blaze::nonblocking]
     #[inline]
+    #[blaze::limit(panic, alloc, block)]
     pub const fn is_mutating(self) -> bool {
         match self {
             Access::Read(_) => false,
@@ -66,10 +62,8 @@ impl Access {
     }
 
     /// Returns `true` iff `self` and `other` access the same [`ObjId`] and at least one mutates it.
-    #[blaze::nopanic]
-    #[blaze::noalloc]
-    #[blaze::nonblocking]
     #[inline]
+    #[blaze::limit(panic, alloc, block)]
     pub const fn conflicts_with(self, other: Access) -> bool {
         self.obj().0 == other.obj().0 && (self.is_mutating() || other.is_mutating())
     }
@@ -86,19 +80,15 @@ pub struct Event {
 
 impl Event {
     /// Constructs a new [`Event`].
-    #[blaze::nopanic]
-    #[blaze::noalloc]
-    #[blaze::nonblocking]
     #[inline]
+    #[blaze::limit(panic, alloc, block)]
     pub const fn new(thread: ThreadId, access: Access) -> Event {
         Event { thread, access }
     }
 
     /// Returns `true` iff `self` and `other` are dependent (same thread or conflicting accesses).
-    #[blaze::nopanic]
-    #[blaze::noalloc]
-    #[blaze::nonblocking]
     #[inline]
+    #[blaze::limit(panic, alloc, block)]
     pub const fn dependent_with(self, other: Event) -> bool {
         self.thread.0 == other.thread.0 || self.access.conflicts_with(other.access)
     }
@@ -143,20 +133,16 @@ pub struct DporConfig {
 
 impl DporConfig {
     /// Sensible bounded defaults (`100_000` traces, depth `256`, `65_536` wakeup-tree nodes).
-    #[blaze::nopanic]
-    #[blaze::noalloc]
-    #[blaze::nonblocking]
     #[inline]
+    #[blaze::limit(panic, alloc, block)]
     pub const fn new() -> DporConfig {
         DporConfig { max_traces: 100_000, max_depth: 256, max_wut_nodes: 65_536 }
     }
 }
 
 impl Default for DporConfig {
-    #[blaze::nopanic]
-    #[blaze::noalloc]
-    #[blaze::nonblocking]
     #[inline]
+    #[blaze::limit(panic, alloc, block)]
     fn default() -> DporConfig {
         DporConfig::new()
     }
@@ -212,10 +198,8 @@ pub enum DporOutcome<V> {
 
 impl<V> DporOutcome<V> {
     /// Exploration statistics regardless of outcome.
-    #[blaze::nopanic]
-    #[blaze::noalloc]
-    #[blaze::nonblocking]
     #[inline]
+    #[blaze::limit(panic, alloc, block)]
     pub const fn stats(&self) -> DporStats {
         match self {
             DporOutcome::Safe { stats }
