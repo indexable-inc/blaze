@@ -196,6 +196,11 @@ pub const Imports = struct {
             self.pool_size += import.name.len + @as(u64, if (import.name[0] == 1) 0 else 2);
             ordinal.* = if (libraries.len == 0) 1 else any;
             const path = import.library orelse continue;
+            if (import.fromHost()) {
+                // BIND_SPECIAL_DYLIB_MAIN_EXECUTABLE. Only this bind may ask the host.
+                ordinal.* = @bitCast(@as(i8, -1));
+                continue;
+            }
             if (!import.found()) return error.UnsupportedLibrary;
             ordinal.* = try self.load(a, path);
         }

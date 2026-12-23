@@ -9,13 +9,14 @@ use core::alloc::Allocator;
 use blaze_deflate::{Crc32 as Crc, Level, ZlibInto};
 use blaze_own::{DropWith, Erased, LinearGuard, Vec, cap};
 
-use super::{ChunkName, Color, Depth, Image, ImageError, Limits, decode_bytes, row_bytes};
+use super::{ChunkName, Color, Depth, Image, ImageError, Limits};
 use blaze_int::{self as int, Cast};
 
 pub(crate) const SIGNATURE: [u8; 8] = [0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A];
 
 const IHDR: ChunkName = ChunkName(*b"IHDR");
 const PLTE: ChunkName = ChunkName(*b"PLTE");
+const TRNS: ChunkName = ChunkName(*b"tRNS");
 const IDAT: ChunkName = ChunkName(*b"IDAT");
 const IEND: ChunkName = ChunkName(*b"IEND");
 
@@ -74,6 +75,9 @@ struct Header {
     height: u32,
     color: Color,
     depth: Depth,
+    bits: u8,
+    indexed: bool,
+    adam7: bool,
 }
 
 fn header(chunk: &Chunk<'_>) -> Result<Header, ImageError> {
@@ -94,19 +98,16 @@ fn header(chunk: &Chunk<'_>) -> Result<Header, ImageError> {
         return Err(ImageError::Header { field: "height", value: height });
     }
     let color = match kind {
-        0 => Color::Grey,
+        0 | 3 => Color::Grey, // indices are a single sample
         2 => Color::Rgb,
         4 => Color::GreyAlpha,
         6 => Color::Rgba,
-        3 => return Err(ImageError::Unsupported { what: "colour type 3 (a palette)", value: 3 }),
         other => return Err(ImageError::Header { field: "colour type", value: u32::from(other) }),
     };
     let depth = match (bits, kind) {
         (8, _) => Depth::Eight,
-        (16, _) => Depth::Sixteen,
-        (1 | 2 | 4, 0) => {
-            return Err(ImageError::Unsupported { what: "a grey bit depth under 8", value: u32::from(bits) });
-        }
+        (16, 0 | 2 | 4 | 6) => Depth::Sixteen,
+        (1 | 2 | 4, 0 | 3) => Depth::Eight,
         (other, _) => return Err(ImageError::Header { field: "bit depth", value: u32::from(other) }),
     };
     if compression != 0 {
@@ -116,17 +117,22 @@ fn header(chunk: &Chunk<'_>) -> Result<Header, ImageError> {
         return Err(ImageError::Header { field: "filter method", value: u32::from(filter) });
     }
     match interlace {
-        0 => {}
-        1 => return Err(ImageError::Unsupported { what: "Adam7 interlacing", value: 1 }),
+        0 | 1 => {}
         other => return Err(ImageError::Header { field: "interlace method", value: u32::from(other) }),
     }
-    Ok(Header { width, height, color, depth })
+    Ok(Header { width, height, color, depth, bits, indexed: kind == 3, adam7: interlace == 1 })
 }
 
-/// Walks every chunk after IHDR once, checking their order, and counts the IDAT chunks.
-fn idat_count(bytes: &[u8], from: usize, color: Color) -> Result<usize, ImageError> {
+struct Data<'a> {
+    idats: usize,
+    palette: &'a [u8],
+    transparency: &'a [u8],
+}
+
+/// Check order and CRCs before allocating. Palette and transparency borrow the input.
+fn data<'a>(bytes: &'a [u8], from: usize, h: &Header) -> Result<Data<'a>, ImageError> {
     let mut chunks = Chunks { bytes, at: from };
-    let (mut idats, mut idat_ended, mut plte) = (0usize, false, false);
+    let (mut idats, mut idat_ended, mut palette, mut transparency) = (0usize, false, &[][..], &[][..]);
     loop {
         let Some(chunk) = chunks.next()? else {
             return Err(ImageError::Missing { chunk: IEND });
@@ -149,14 +155,35 @@ fn idat_count(bytes: &[u8], from: usize, color: Color) -> Result<usize, ImageErr
             return Err(ImageError::Order { chunk: name, at, why: "IHDR may appear only once, first" });
         }
         if name == PLTE {
-            if matches!(color, Color::Grey | Color::GreyAlpha) {
+            if !h.indexed && matches!(h.color, Color::Grey | Color::GreyAlpha) {
                 return Err(ImageError::Order { chunk: name, at, why: "a grey image may not have PLTE" });
             }
-            if plte || idats > 0 {
+            if !palette.is_empty() || !transparency.is_empty() || idats > 0 {
                 return Err(ImageError::Order { chunk: name, at, why: "PLTE comes once, before IDAT" });
             }
-            // A suggested palette for an RGB image: skipped.
-            plte = true;
+            let len = chunk.data.len();
+            let max = if h.indexed { 1usize << h.bits } else { 256 };
+            if len == 0 || len % 3 != 0 || len / 3 > max {
+                return Err(ImageError::Order { chunk: name, at, why: "invalid number of PLTE entries" });
+            }
+            palette = chunk.data;
+            continue;
+        }
+        if name == TRNS {
+            let len = chunk.data.len();
+            let valid = if h.indexed {
+                len > 0 && len <= palette.len() / 3
+            } else {
+                match h.color {
+                    Color::Grey => len == 2,
+                    Color::Rgb => len == 6,
+                    Color::GreyAlpha | Color::Rgba => false,
+                }
+            };
+            if !valid || !transparency.is_empty() || idats > 0 {
+                return Err(ImageError::Order { chunk: name, at, why: "invalid or misplaced transparency" });
+            }
+            transparency = chunk.data;
             continue;
         }
         if name.0[0] & 0x20 == 0 {
@@ -166,41 +193,181 @@ fn idat_count(bytes: &[u8], from: usize, color: Color) -> Result<usize, ImageErr
     if idats == 0 {
         return Err(ImageError::Missing { chunk: IDAT });
     }
-    Ok(idats)
+    if h.indexed && palette.is_empty() {
+        return Err(ImageError::Missing { chunk: PLTE });
+    }
+    Ok(Data { idats, palette, transparency })
 }
 
 #[blaze::pure(trusted = "blaze_deflate::ZlibInto::feed is deterministic pure inflation; only Huffman::build's Iterator::sum lacks an expect row")]
-pub(crate) fn decode<A: Allocator>(bytes: &[u8], alloc: A, limits: Limits) -> Result<Image<A>, ImageError> {
+pub(crate) fn decode<A: Allocator>(bytes: &[u8], alloc: A, limits: Limits, rgba: Option<u64>) -> Result<Image<A>, ImageError> {
     if bytes.get(..8) != Some(SIGNATURE.as_slice()) {
         return Err(ImageError::NotPng);
     }
     let mut chunks = Chunks { bytes, at: 8 };
     let first = chunks.next()?.ok_or(ImageError::Missing { chunk: IHDR })?;
-    let Header { width, height, color, depth } = header(&first)?;
+    let h = header(&first)?;
+    let (width, height) = (h.width, h.height);
     if width > limits.width {
         return Err(ImageError::Limit { limit: "width", asked: u64::from(width), most: u64::from(limits.width) });
     }
     if height > limits.height {
         return Err(ImageError::Limit { limit: "height", asked: u64::from(height), most: u64::from(limits.height) });
     }
-    let asked = decode_bytes(width, height, color, depth);
-    let most = Cast::<usize, u64>::widen(limits.bytes);
+    let pixels = u64::from(width) * u64::from(height);
+    if let Some(most) = rgba {
+        if pixels > most {
+            return Err(ImageError::Limit { limit: "pixels", asked: pixels, most });
+        }
+    }
+    let data = data(bytes, chunks.at, &h)?;
+    let (color, depth) = if rgba.is_some() || h.indexed {
+        (Color::Rgba, Depth::Eight)
+    } else if !data.transparency.is_empty() {
+        (if h.color == Color::Grey { Color::GreyAlpha } else { Color::Rgba }, h.depth)
+    } else {
+        (h.color, h.depth)
+    };
+    let direct = !h.adam7 && !h.indexed && h.bits >= 8 && (color, depth) == (h.color, h.depth);
+    let bpp = color.channels() * depth.bytes();
+    let passes = if h.adam7 { &ADAM7[..] } else { &PLAIN[..] };
+    let mut raw = 0u64;
+    for pass in passes {
+        let (stride, rows) = pass.shape(&h);
+        raw = raw.saturating_add((stride + 1).saturating_mul(u64::from(rows)));
+    }
+    // For conversion and interlacing reserve a disjoint destination in the same allocation.
+    let output = pixels.saturating_mul(u64::from(bpp));
+    let asked = if direct { raw } else { raw.saturating_add(output) };
+    let most = Cast::<usize, u64>::widen(limits.bytes).min(Cast::<usize, u64>::widen(usize::MAX / 2));
     if asked > most {
         return Err(ImageError::Limit { limit: "bytes", asked, most });
     }
-    // Within `limits.bytes`, which is a usize: these fit.
-    let stride = row_bytes(width, color, depth).ok_or(ImageError::Limit {
-        limit: "bytes",
-        asked,
-        most,
-    })?;
-    let raw = Cast::<u64, usize>::truncate(asked);
-    let after_ihdr = chunks.at;
-    let mut idats = idat_count(bytes, after_ihdr, color)?;
+    let mut buf = zeroed(Cast::<u64, usize>::truncate(asked), alloc, "the image's rows")?;
+    let raw = Cast::<u64, usize>::truncate(raw);
+    let output = Cast::<u64, usize>::truncate(output);
+    let (source, dest) = buf.split_at_mut(raw);
+    inflate_rows(bytes, chunks.at, data.idats, source)?;
+    let mut at = 0;
+    let size = int::idx(bpp);
+    for pass in passes {
+        let (stride, rows) = pass.shape(&h);
+        if rows == 0 {
+            continue;
+        }
+        let stride = Cast::<u64, usize>::truncate(stride);
+        let end = at + (stride + 1) * int::idx(rows);
+        let block = &mut source[at..end];
+        at = end;
+        unfilter(block, rows, stride, int::idx(h.color.channels() * h.depth.bytes()))?;
+        for r in 0..int::idx(rows) {
+            let start = r * (stride + 1) + 1;
+            if direct {
+                block.copy_within(start..start + stride, r * stride);
+                continue;
+            }
+            let row = &block[start..start + stride];
+            let y = int::idx(pass.y) + r * int::idx(pass.dy);
+            for (i, x) in (int::idx(pass.x)..int::idx(width)).step_by(int::idx(pass.dx)).enumerate() {
+                let offset = (y * int::idx(width) + x) * size;
+                h.pixel(&data, row, i, depth, &mut dest[offset..offset + size])?;
+            }
+        }
+    }
+    if !direct {
+        buf.copy_within(raw.., 0);
+    }
+    buf.truncate(output);
+    Image::new(width, height, color, depth, buf)
+}
 
-    // The one allocation: the rows with their filter bytes. The stream is inflated straight
-    // into it, and one that would write past it is refused there.
-    let mut buf: Vec<u8, A> = zeroed(raw, alloc, "the image's rows")?;
+struct Pass {
+    x: u32,
+    y: u32,
+    dx: u32,
+    dy: u32,
+}
+
+const PLAIN: [Pass; 1] = [Pass { x: 0, y: 0, dx: 1, dy: 1 }];
+const ADAM7: [Pass; 7] = [
+    Pass { x: 0, y: 0, dx: 8, dy: 8 },
+    Pass { x: 4, y: 0, dx: 8, dy: 8 },
+    Pass { x: 0, y: 4, dx: 4, dy: 8 },
+    Pass { x: 2, y: 0, dx: 4, dy: 4 },
+    Pass { x: 0, y: 2, dx: 2, dy: 4 },
+    Pass { x: 1, y: 0, dx: 2, dy: 2 },
+    Pass { x: 0, y: 1, dx: 1, dy: 2 },
+];
+
+impl Pass {
+    /// Empty passes have no filter bytes. Each other row is padded to a byte boundary.
+    fn shape(&self, h: &Header) -> (u64, u32) {
+        if self.x >= h.width || self.y >= h.height {
+            return (0, 0);
+        }
+        let columns = (h.width - self.x).div_ceil(self.dx);
+        let bits = u64::from(columns) * u64::from(h.color.channels()) * u64::from(h.bits);
+        (bits.div_ceil(8), (h.height - self.y).div_ceil(self.dy))
+    }
+}
+
+impl Header {
+    fn pixel(&self, data: &Data<'_>, row: &[u8], i: usize, depth: Depth, out: &mut [u8]) -> Result<(), ImageError> {
+        let bits = usize::from(self.bits);
+        let mut samples = [0u16; 4];
+        let channels = int::idx(self.color.channels());
+        if bits < 8 {
+            let per = 8 / bits;
+            let shift = (per - 1 - i % per) * bits;
+            samples[0] = u16::from(row[i / per] >> shift) & ((1 << bits) - 1);
+        } else {
+            for c in 0..channels {
+                let j = i * channels + c;
+                samples[c] = if bits == 8 {
+                    u16::from(row[j])
+                } else {
+                    u16::from_be_bytes([row[j * 2], row[j * 2 + 1]])
+                };
+            }
+        }
+        if self.indexed {
+            let index = usize::from(samples[0]);
+            let rgb = data.palette.get(index * 3..index * 3 + 3)
+                .ok_or(ImageError::PaletteIndex { index, entries: data.palette.len() / 3 })?;
+            out[..3].copy_from_slice(rgb);
+            out[3] = data.transparency.get(index).copied().unwrap_or(255);
+            return Ok(());
+        }
+        // Compare transparency at source precision, before scaling or stripping low bytes.
+        let transparent = !data.transparency.is_empty() && data.transparency.chunks_exact(2)
+            .zip(samples.iter()).all(|(key, sample)| u16::from_be_bytes([key[0], key[1]]) == *sample);
+        let max = u16::MAX >> (16 - bits);
+        let alpha = if transparent { 0 } else { max };
+        let [a, b, c, d] = samples;
+        let rgba = match self.color {
+            Color::Grey => [a, a, a, alpha],
+            Color::GreyAlpha => [a, a, a, b],
+            Color::Rgb => [a, b, c, alpha],
+            Color::Rgba => [a, b, c, d],
+        };
+        let bytes = int::idx(depth.bytes());
+        let grey_alpha = out.len() == 2 * bytes;
+        for (channel, dest) in out.chunks_exact_mut(bytes).enumerate() {
+            let sample = if channel == 1 && grey_alpha { rgba[3] } else { rgba[channel] };
+            match depth {
+                Depth::Sixteen => dest.copy_from_slice(&sample.to_be_bytes()),
+                Depth::Eight => {
+                    dest[0] = if bits == 16 { sample.to_be_bytes()[0] }
+                        else { Cast::<u16, u8>::truncate(sample * (255 / max)) };
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+fn inflate_rows(bytes: &[u8], after_ihdr: usize, mut idats: usize, buf: &mut [u8]) -> Result<(), ImageError> {
+    let asked = Cast::<usize, u64>::widen(buf.len());
     let limits = blaze_deflate::Limits { most_out: asked, most_ratio: blaze_deflate::MAX_RATIO, most_header: 0 };
     let mut inflate = ZlibInto::new(limits);
     let mut chunks = Chunks { bytes, at: after_ihdr };
@@ -211,7 +378,7 @@ pub(crate) fn decode<A: Allocator>(bytes: &[u8], alloc: A, limits: Limits) -> Re
             continue;
         }
         idats -= 1;
-        if inflate.feed(chunk.data, &mut buf).map_err(ImageError::Inflate)?.done {
+        if inflate.feed(chunk.data, buf).map_err(ImageError::Inflate)?.done {
             break;
         }
     }
@@ -219,15 +386,7 @@ pub(crate) fn decode<A: Allocator>(bytes: &[u8], alloc: A, limits: Limits) -> Re
     if inflate.written() != asked {
         return Err(ImageError::DataSize { expected: asked, got: inflate.written() });
     }
-    let bpp = int::idx(color.channels() * depth.bytes());
-    unfilter(&mut buf, height, stride, bpp)?;
-    // Drop each row's filter byte, in place: row r moves from r * (stride + 1) + 1 to r * stride.
-    for r in 0..int::idx(height) {
-        let from = r * (stride + 1) + 1;
-        buf.copy_within(from..from + stride, r * stride);
-    }
-    buf.truncate(int::idx(height) * stride);
-    Image::new(width, height, color, depth, buf)
+    Ok(())
 }
 
 fn paeth(a: u8, b: u8, c: u8) -> u8 {
@@ -334,7 +493,7 @@ fn zeroed<A: Allocator>(len: usize, alloc: A, what: &'static str) -> Result<Vec<
 }
 
 /// A chunk: its length, name, data and CRC, onto `out` (whose room is reserved).
-fn chunk<A: Allocator>(out: &mut Vec<u8, A>, name: ChunkName, data: &[u8]) {
+pub(super) fn chunk<A: Allocator>(out: &mut Vec<u8, A>, name: ChunkName, data: &[u8]) {
     out.extend_from_slice(&Cast::<usize, u32>::truncate(data.len()).to_be_bytes());
     out.extend_from_slice(&name.0);
     out.extend_from_slice(data);

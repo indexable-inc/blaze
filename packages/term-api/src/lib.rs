@@ -513,16 +513,13 @@ impl<'a> DropWith<Alloc<'a>> for ApiError {
 
 /// Parse `"#rrggbb"` (alpha = `0xFF`) or `"#rrggbbaa"` into RGBA bytes.
 pub fn parse_hex_color(s: &str) -> Option<[u8; 4]> {
-    let hex = s.strip_prefix('#')?;
-    let bytes = hex.as_bytes();
-    match bytes.len() {
-        6 => {
-            let [r, g, b] = blaze_hex::decode_array::<3>(bytes).ok()?;
-            Some([r, g, b, 0xFF])
-        }
-        8 => blaze_hex::decode_array::<4>(bytes).ok(),
-        _ => None,
-    }
+    let [b'#', r, rr, g, gg, b, bb, alpha @ ..] = s.as_bytes() else { return None };
+    let (a, aa) = match alpha {
+        [] => (b'f', b'f'),
+        [hi, lo] => (*hi, *lo),
+        _ => return None,
+    };
+    blaze_hex::decode_word([*r, *rr, *g, *gg, *b, *bb, a, aa])
 }
 
 /// Format RGBA bytes as `"#rrggbb"` (when alpha is `0xFF`) or `"#rrggbbaa"` (otherwise).

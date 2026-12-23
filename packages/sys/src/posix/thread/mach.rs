@@ -504,10 +504,10 @@ pub fn proc_fd_list_capacity(pid: c_int) -> Result<usize, Errno> {
     if said <= 0 {
         return Err(last_errno_or(Errno::Inval));
     }
-    if said % FD_ENTRY_BYTES != 0 {
+    if said.checked_rem(FD_ENTRY_BYTES) != Some(0) {
         return Err(Errno::Inval);
     }
-    Ok(crate::u32_to_usize((said / FD_ENTRY_BYTES).unsigned_abs()))
+    Ok(crate::u32_to_usize(said.checked_div(FD_ENTRY_BYTES).ok_or(Errno::Inval)?.unsigned_abs()))
 }
 
 /// The bytes of one [`proc_fdinfo`] (the const block above holds it to `size_of`), as the
@@ -524,7 +524,7 @@ const _: () = assert!(size_of::<proc_fdinfo>() == 8);
 #[blaze::nopanic]
 pub fn proc_list_fds(pid: c_int, into: &mut [proc_fdinfo]) -> Result<usize, Errno> {
     // Whole entries, at most `c_int::MAX` bytes of them.
-    let entries = c_int::try_from(into.len()).unwrap_or(c_int::MAX).min(c_int::MAX / FD_ENTRY_BYTES);
+    let entries = c_int::try_from(into.len()).unwrap_or(c_int::MAX).min(const { c_int::MAX / FD_ENTRY_BYTES });
     let bytes = entries.wrapping_mul(FD_ENTRY_BYTES);
     crate::posix::signal::set_errno(Errno::from_raw(0));
     // SAFETY: `into` is live and writable for `bytes` bytes (`entries <= into.len()` whole
@@ -540,10 +540,10 @@ pub fn proc_list_fds(pid: c_int, into: &mut [proc_fdinfo]) -> Result<usize, Errn
         let error = errno();
         return if error.raw() == 0 { Ok(0) } else { Err(error) };
     }
-    if said > bytes || said % FD_ENTRY_BYTES != 0 {
+    if said > bytes || said.checked_rem(FD_ENTRY_BYTES) != Some(0) {
         return Err(Errno::Inval);
     }
-    Ok(crate::u32_to_usize((said / FD_ENTRY_BYTES).unsigned_abs()))
+    Ok(crate::u32_to_usize(said.checked_div(FD_ENTRY_BYTES).ok_or(Errno::Inval)?.unsigned_abs()))
 }
 
 /// Descriptor `fd` of process `pid` as a socket: `proc_pidfdinfo(PROC_PIDFDSOCKETINFO)`.

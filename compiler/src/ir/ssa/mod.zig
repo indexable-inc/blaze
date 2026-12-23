@@ -259,6 +259,13 @@ pub const VtableEntry = struct { rodata_offset: u32, callee: FnId };
 /// `?` at the end marks one that may be absent: its address is then zero.
 /// Both are part of the spelling so that interning, cache keys and images cannot lose it.
 pub const Import = struct {
+    /// Reserved import source. A source library name cannot contain a slash.
+    pub const host_path = "/@host";
+
+    pub fn fromHost(i: Import) bool {
+        return std.mem.eql(u8, i.library orelse return false, host_path);
+    }
+
     library: ?[]const u8 = null,
     name: []const u8,
     weak: bool = false,

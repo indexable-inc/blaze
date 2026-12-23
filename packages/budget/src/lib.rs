@@ -1,4 +1,4 @@
-//! Budgets (packages/bstd/std.md, "Budgets ride the same way"): a capability with a
+//! Budgets (packages/runtime/std.md, "Budgets ride the same way"): a capability with a
 //! limit is narrower than one without, and exceeding it is a typed outcome, never a stall.
 //! Both `Net::limit` and `Dir::quota` count bytes in a [`Budget`] and report [`Over`].
 //!

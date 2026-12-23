@@ -291,9 +291,10 @@ impl<'a> Glossary<'a> {
 
 /// The three private-use areas.
 pub fn is_private_use(cp: u32) -> bool {
-    (0xE000..=0xF8FF).contains(&cp)
-        || (0xF0000..=0xFFFFD).contains(&cp)
-        || (0x100000..=0x10FFFD).contains(&cp)
+    // Planes 15 and 16 each reserve their last two code points.
+    let basic = cp.wrapping_sub(0xE000) < 0x1900;
+    let supplementary = cp.wrapping_sub(0xF0000) < 0x20000;
+    basic | (supplementary & ((cp & 0xFFFF) < 0xFFFE))
 }
 
 #[cfg(test)]
@@ -418,7 +419,7 @@ pub(crate) mod tests {
     fn glossary_register_rejects_non_pua_codepoint() {
         let mut g = Glossary::new(alloc());
         assert_eq!(g.register(u32::from('A'), entry(0xE000)), Err(GlossaryError::OutOfNamespace));
-        for cp in [0xDFFF, 0xF900, 0xEFFFF, 0xFFFFE, 0x10FFFE] {
+        for cp in [0xDFFF, 0xF900, 0xEFFFF, 0xFFFFE, 0xFFFFF, 0x10FFFE, 0x10FFFF, 0x110000, u32::MAX] {
             assert!(!is_private_use(cp), "{cp:x}");
         }
         for cp in [0xE000, 0xF8FF, 0xF0000, 0xFFFFD, 0x100000, 0x10FFFD] {

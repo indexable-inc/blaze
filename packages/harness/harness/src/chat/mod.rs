@@ -106,7 +106,7 @@ use std::io::Write;
 use std::path::Path;
 use core::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
-use tokio::sync::broadcast;
+use blaze_tasks::sync::broadcast;
 
 /// harness-chat's reducer, its state in [`H`].
 pub type Transcript = harness_chat::Transcript<H>;

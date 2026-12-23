@@ -8,7 +8,7 @@ an edit must never choose one for them.
 
 [Lookup](found.zig) awaits verification.
 Compare the emitted code with an explicit import. Check that
-[method selection](../tests/solve.zig) finds only
-traits that apply to the receiver and that [incremental checks](../tests/reuse.zig)
+[method selection](/compiler/src/rust/tests/solve.zig) finds only
+traits that apply to the receiver and that [incremental checks](/compiler/src/rust/tests/reuse.zig)
 agree with a fresh check after a name appears, becomes ambiguous and
 disappears. Unrelated names should leave the caller reusable.

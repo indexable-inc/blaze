@@ -18,9 +18,9 @@ forbidding this. Copying a value when it is shared hides the conflict, where an 
 author that the algorithm is confused.
 
 That is the reason the Blaze edition keeps the borrow rule while it changes how borrowing is
-written. [`&uniq`](../../../compiler/design/edition.md#selected-language-rules) names the promise, which is
+written. [`&uniq`](/compiler/design/edition.md#selected-language-rules) names the promise, which is
 uniqueness, and not mutation.
 
 The article expects a language without first-class references to need effects or coroutines in their
-place. Blaze plans [both](../../machine/sans-io-machines.md), and still keeps references that can
+place. Blaze plans [both](/packages/machine/sans-io-machines.md), and still keeps references that can
 be stored, because existing Rust crates hand them over.

@@ -328,6 +328,17 @@ pub fn registry(a: A, io: std.Io, until: ?S) !graph.Cache {
     return .{ .until = until, .a = a, .io = io, .home = @import("../fast/os_fast.zig").home(), .src_dir = try path.join(a, &.{ home, "src" }), .index_dir = try path.join(a, &.{ home, "index" }) };
 }
 
+/// See `graph.from_cargo`. `dirs` are the root and packages below it that its workspace leaves out.
+pub fn fromCargo(a: A, io: std.Io, dirs: []const S, compare: bool, w: *std.Io.Writer) !u8 {
+    if (!compare) {
+        try graph.from_cargo.convert(a, io, dirs[0], dirs[1..], w);
+        return 0;
+    }
+    var cache = try registry(a, io, null);
+    errdefer if (cache.clash.len != 0) w.print("{s}\n", .{cache.clash}) catch {};
+    return graph.from_cargo.compare(a, &cache, dirs[0], w);
+}
+
 pub fn lock(a: A, io: std.Io, dir: S, w: *std.Io.Writer) !void {
     var cache = try registry(a, io, null);
     defer if (cache.note.len != 0) w.print("{s}\n", .{cache.note}) catch {};

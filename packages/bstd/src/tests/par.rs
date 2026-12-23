@@ -10,9 +10,9 @@ use std::num::NonZeroUsize;
 
 use blaze_sim::{Config, Tape};
 
-use super::{check, control, root, world};
+use super::{Plant, check, control, root, world};
 use crate::{
-    Cx, Plant,
+    Cx,
     par::{self, Grain, ParError},
     task::Scope,
 };
@@ -36,9 +36,10 @@ fn plan(tape: &Tape) -> Plan {
 }
 
 fn run(plan: &Plan, plant: Plant) -> Result<(), String> {
-    let io = world(plan.seed, plant);
+    let io = world(plan.seed);
     let cx = root(&io);
-    let grain = Grain::new(NonZeroUsize::new(plan.grain).expect("a plan's grain is at least one"), SCRATCH);
+    let mut grain = Grain::new(NonZeroUsize::new(plan.grain).expect("a plan's grain is at least one"), SCRATCH);
+    grain.join_in_run_order = plant == Plant::ParJoinsInRunOrder;
     // A scope is linear: nothing returns while it is live, so the finding waits for its join.
     let scope = cx.scope();
     let found = parallel(plan, &cx, &scope, grain);

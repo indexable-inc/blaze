@@ -18,7 +18,7 @@ you can find out a lot from the source. Method calls are explicit but not local,
 but local.
 
 Blaze uses the same distinction. Its test for a mark is whether it [tells the reader
-something](../../../compiler/design/edition.md#design-criteria) the checker could not say more cheaply.
+something](/compiler/design/edition.md#design-criteria) the checker could not say more cheaply.
 
 Blaze sets the line further out. For the author, a fact should be recoverable from the source. For
 Blaze it is enough that a command prints it, so an effect may be missing even from a public

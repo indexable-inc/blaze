@@ -2,7 +2,7 @@
 
 ## Today
 
-The [runtime](../bstd/src/rt.rs) still needs services from
+The [runtime](/packages/runtime/src/rt.rs) still needs services from
 Rust's standard library. Move startup, threads and task failure onto the
 [system interface](src/lib.rs) without changing
 what a Rust program observes.

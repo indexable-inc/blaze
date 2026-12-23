@@ -4,7 +4,11 @@ const m = @import("model.zig");
 const graph = @import("mod.zig");
 const discover = @import("discover.zig");
 const Member = discover.Member;
+const references = @import("references.zig");
 const file = @import("project_file.zig");
+const facts = @import("package_file.zig");
+const editions = @import("../edition.zig");
+const cfg = @import("cfg.zig");
 const units = @import("units.zig");
 const Vendor = @import("vendor.zig").Vendor;
 const Record = @import("index.zig").Record;
@@ -24,6 +28,27 @@ fn exists(io: std.Io, name: S) !bool {
     return true;
 }
 
+/// What the files of the project say, before any source is read.
+pub const Project = struct {
+    file: file.Project,
+    members: []const Member,
+
+    pub fn open(a: A, c: *graph.Cache, root: S) !Project {
+        const name = try path.join(a, &.{ root, "project.bl" });
+        const bytes = try cwd().readFileAlloc(c.io, name, a, .limited(4 << 20));
+        const text = try file.parse(a, bytes, &c.clash);
+        const edition = editions.manifest(text.edition) orelse return error.InvalidEdition;
+        if (!edition.isBlaze()) return error.InvalidEdition;
+        return .{ .file = text, .members = try discover.members(a, c.io, root, text.name, &c.clash) };
+    }
+
+    pub fn find(p: Project, name: S) ?Member {
+        for (p.members) |member| if (eq(member.name, name)) return member;
+        for (p.members) |member| if (eq(member.short, name)) return member;
+        return null;
+    }
+};
+
 const Location = struct {
     root: S,
     dir: S,
@@ -31,13 +56,11 @@ const Location = struct {
     fn selected(l: Location, a: A, all: []const Member) ![]const Member {
         for (all) |p| if (eq(p.dir, l.dir)) return a.dupe(Member, &.{p});
         if (!eq(l.root, l.dir) or all.len == 0) return error.NoTargets;
-        var programs: std.ArrayList(Member) = .empty;
-        for (all) |p| if (p.main != null) try programs.append(a, p);
-        return if (programs.items.len == 0) all else programs.items;
+        return all;
     }
 
     pub fn dirs(l: Location, a: A, c: *graph.Cache) ![]const S {
-        const chosen = try l.selected(a, try discover.members(a, c.io, l.root, &c.clash));
+        const chosen = try l.selected(a, (try Project.open(a, c, l.root)).members);
         const out = try a.alloc(S, chosen.len);
         for (chosen, out) |p, *d| d.* = p.dir;
         return out;
@@ -45,12 +68,14 @@ const Location = struct {
 };
 
 pub fn locate(a: A, c: *graph.Cache, dir: S) !?Location {
+    if (c.cargo) return null;
     const abs = if (path.isAbsolute(dir)) try path.resolveAlloc(a, &.{dir}) else try cwd().realPathFileAlloc(c.io, dir, a);
     if (c.src_dir.len != 0 and @import("workspace.zig").within(c.src_dir, abs)) return null;
     var here: S = abs;
     while (true) {
         if (try exists(c.io, try path.join(a, &.{ here, "project.bl" }))) return .{ .root = here, .dir = abs };
-        if (eq(path.basename(here), "vendor") or try exists(c.io, try path.join(a, &.{ here, "Cargo.toml" }))) return null;
+        // As in `discover.members`: what the project does not have is not of it.
+        if (eq(path.basename(here), "vendor") or try discover.workspace(a, c.io, here)) return null;
         here = path.dirname(here) orelse return null;
     }
 }
@@ -59,10 +84,10 @@ const Candidate = union(enum) { member: Member, outside: file.Use };
 const Visible = std.StringArrayHashMapUnmanaged(Candidate);
 
 /// First segments available to every member, including its own library.
-pub fn visiblePackages(a: A, all: []const Member, project: file.Project, why: *S) !Visible {
+fn visiblePackages(a: A, project: Project, why: *S) !Visible {
     var out: Visible = .empty;
-    for (all) |member| try out.put(a, try units.normalized(a, member.name), .{ .member = member });
-    for (project.uses) |use| {
+    for (project.members) |member| if (member.lib != null) try out.put(a, try units.normalized(a, member.name), .{ .member = member });
+    for (project.file.uses) |use| {
         const key = try units.normalized(a, use.name);
         if (out.contains(key)) {
             why.* = try std.fmt.allocPrint(a, "ambiguous package name {s}", .{key});
@@ -70,21 +95,109 @@ pub fn visiblePackages(a: A, all: []const Member, project: file.Project, why: *S
         }
         try out.put(a, key, .{ .outside = use });
     }
+    next: for (project.members) |member| if (member.lib != null) {
+        // Rust's own crates and those from outside keep their names. The whole name still works.
+        const key = try units.normalized(a, member.short);
+        for ([_]S{ "std", "core", "alloc", "proc_macro", "test" }) |taken| if (eq(key, taken)) continue :next;
+        const slot = try out.getOrPut(a, key);
+        if (!slot.found_existing) slot.value_ptr.* = .{ .member = member };
+    };
     return out;
 }
 
 const Provider = struct {
     a: A,
     c: *graph.Cache,
-    project: file.Project,
+    project: Project,
     visible: Visible,
     by_dir: std.StringHashMapUnmanaged(Member) = .empty,
+    facts: std.StringHashMapUnmanaged(facts.Package) = .empty,
+    /// By folder: the features that this build turns on. Every program of a project gets the same package.
+    on: std.StringHashMapUnmanaged(Names) = .empty,
+    opts: m.Options = .own,
     github_dirs: std.StringHashMapUnmanaged(S) = .empty,
     vendor: Vendor,
 
-    fn dependency(p: *Provider, candidate: Candidate) !m.Dep {
+    const Names = std.StringArrayHashMapUnmanaged(void);
+
+    fn init(a: A, c: *graph.Cache, root: S) !Provider {
+        const project = try Project.open(a, c, root);
+        var p: Provider = .{ .a = a, .c = c, .project = project, .visible = try visiblePackages(a, project, &c.clash), .vendor = try Vendor.init(a, c, root) };
+        for (project.members) |member| {
+            try p.by_dir.put(a, member.dir, member);
+            if (member.facts) if (try facts.read(a, c.io, member.dir, &c.clash)) |known| {
+                if (known.source != null) {
+                    c.clash = try std.fmt.allocPrint(a, "{s} has source and a package.bl that pins it elsewhere", .{member.dir});
+                    return error.PinnedSourcePackage;
+                }
+                try p.facts.put(a, member.dir, known);
+            };
+        }
+        return p;
+    }
+
+    fn factsOf(p: *const Provider, member: Member) facts.Package {
+        return p.facts.get(member.dir) orelse .{};
+    }
+
+    fn turnOn(p: *Provider, member: Member, names: []const S) !void {
+        const Wanted = struct { member: Member, name: S };
+        var work: std.ArrayList(Wanted) = .empty;
+        for (names) |name| try work.append(p.a, .{ .member = member, .name = name });
+        while (work.pop()) |want| {
+            if (std.mem.findScalar(u8, want.name, '/')) |slash| {
+                const child = p.project.find(want.name[0..slash]) orelse {
+                    p.c.clash = try std.fmt.allocPrint(p.a, "{s} turns on {s}, which is of no package in this project", .{ want.member.name, want.name });
+                    return error.UnknownProjectPackage;
+                };
+                try work.append(p.a, .{ .member = child, .name = want.name[slash + 1 ..] });
+                continue;
+            }
+            const values = for (p.factsOf(want.member).features) |feature| {
+                if (eq(feature.name, want.name)) break feature.values;
+            } else {
+                p.c.clash = try std.fmt.allocPrint(p.a, "{s} has no feature {s} in its package.bl", .{ want.member.name, want.name });
+                return error.UnknownFeature;
+            };
+            const slot = try p.on.getOrPut(p.a, want.member.dir);
+            if (!slot.found_existing) slot.value_ptr.* = .empty;
+            if ((try slot.value_ptr.getOrPut(p.a, want.name)).found_existing) continue;
+            for (values) |value| try work.append(p.a, .{ .member = want.member, .name = value });
+        }
+    }
+
+    fn start(p: *Provider, chosen: []const Member, opts: m.Options) !void {
+        p.on = .empty;
+        p.opts = opts;
+        for (p.project.members) |member| {
+            const known = p.factsOf(member);
+            try p.turnOn(member, known.default);
+            if (opts.testing) try p.turnOn(member, known.@"test");
+        }
+        for (p.project.file.packages) |override| {
+            const member = p.project.find(override.name) orelse {
+                p.c.clash = try std.fmt.allocPrint(p.a, "no project package named {s}", .{override.name});
+                return error.UnknownProjectPackage;
+            };
+            try p.turnOn(member, override.features);
+        }
+        for (chosen) |member| {
+            try p.turnOn(member, opts.features);
+            if (opts.all_features) for (p.factsOf(member).features) |feature| try p.turnOn(member, &.{feature.name});
+        }
+    }
+
+    fn edition(p: *const Provider, member: Member, source: S) !m.Edition {
+        const name = p.factsOf(member).edition orelse if (std.mem.endsWith(u8, source, ".rs")) "2024" else p.project.file.edition;
+        return editions.manifest(name) orelse {
+            p.c.clash = try std.fmt.allocPrint(p.a, "{s} has the unknown edition {s}", .{ member.dir, name });
+            return error.InvalidEdition;
+        };
+    }
+
+    fn dependency(p: *Provider, name: S, candidate: Candidate) !m.Dep {
         switch (candidate) {
-            .member => |child| return .{ .name = child.name, .package = child.name, .path = child.dir },
+            .member => |child| return .{ .name = name, .package = child.name, .renamed = true, .path = child.dir },
             .outside => |use| {
                 var dep: m.Dep = .{ .name = use.name, .package = use.name, .renamed = true, .features = use.features, .default_features = use.default_features };
                 if (std.mem.startsWith(u8, use.version, "github:")) {
@@ -97,30 +210,91 @@ const Provider = struct {
         }
     }
 
-    fn package(p: *Provider, member: Member, root: bool, testing: bool) !m.Package {
+    /// Adds what `files` name on one system or on both, unless `before` has it already.
+    fn depend(p: *Provider, member: Member, deps: *std.ArrayList(m.Dep), files: []const S, enabled: []const S, kind: @FieldType(m.Dep, "kind"), before: []const m.Dep) !bool {
         const a = p.a;
-        var source = member;
-        if (!root) source.main = null;
-        var targets: std.ArrayList(m.Target) = .empty;
-        if (source.lib) |lib| try targets.append(a, .{ .name = member.name, .path = lib, .kind = .lib });
-        if (source.main) |main| try targets.append(a, .{ .name = member.name, .path = main, .kind = .bin });
-        if (targets.items.len == 0) return error.MissingLibraryTarget;
-        var deps: std.ArrayList(m.Dep) = .empty;
-        for (try discover.references(a, p.c.io, source, testing)) |name| {
+        const two = kind != .build and !eq(p.opts.host, p.opts.target);
+        var results: [2]references.Result = @splat(.{});
+        const triples = [2]S{ if (kind == .build) p.opts.host else p.opts.target, p.opts.host };
+        const sides = [2]cfg.Side{ if (kind == .build) .host else .target, .host };
+        for (results[0..if (two) 2 else 1], triples[0..if (two) 2 else 1], sides[0..if (two) 2 else 1]) |*result, triple, side| {
+            const flags = try std.mem.concat(a, S, &.{ try cfg.flags(triple, side), enabled, if (kind == .dev) &.{"test"} else &.{} });
+            result.* = try references.of(a, p.c.io, member.dir, files, flags);
+        }
+        for (results, triples, 0..) |result, triple, i| for (result.names.keys()) |name| {
+            const other = two and results[1 - i].names.contains(name);
+            if (other and i == 1) continue;
             const candidate = p.visible.get(name) orelse continue;
             if (candidate == .member and eq(candidate.member.dir, member.dir)) continue;
-            try deps.append(a, try p.dependency(candidate));
-        }
-        var features: std.ArrayList(m.Feature) = .empty;
-        for (p.project.packages) |override| if (eq(override.name, member.name)) {
-            try features.append(a, .{ .name = "default", .values = override.features });
-            for (override.features) |name| if (!eq(name, "default")) try features.append(a, .{ .name = name, .values = &.{} });
+            var dep = try p.dependency(name, candidate);
+            dep.kind = kind;
+            if (two and !other) dep.target = triple;
+            for (before) |x| {
+                if (eq(x.name, dep.name) and (x.target == null or (dep.target != null and eq(x.target.?, dep.target.?)))) break;
+            } else try deps.append(a, dep);
         };
-        return .{ .dir = member.dir, .name = member.name, .version = "0.0.0", .resolver = 3, .edition = m.Edition.fromString(p.project.edition), .targets = targets.items, .deps = deps.items, .features = features.items };
+        return results[0].proc_macro;
+    }
+
+    fn package(p: *Provider, member: Member, root: bool) !m.Package {
+        const a = p.a;
+        const targets = try a.dupe(m.Target, try @import("targets.zig").laid(a, p.c.io, member.dir, .{
+            .library = try units.normalized(a, member.name),
+            .program = member.short,
+            .lib = member.lib,
+            .main = member.main,
+            .programs = root,
+            .tests = root and p.opts.testing,
+        }));
+        if (targets.len == 0) return error.MissingLibraryTarget;
+        const package_edition = try p.edition(member, member.lib orelse member.main orelse targets[targets.len - 1].path);
+        try @import("no_script.zig").check(p.c, member.dir, package_edition, targets);
+        var features: std.ArrayList(m.Feature) = .empty;
+        var enabled: std.ArrayList(S) = .empty;
+        if (p.on.get(member.dir)) |on| {
+            try features.append(a, .{ .name = "default", .values = on.keys() });
+            for (on.keys()) |name| {
+                if (!eq(name, "default")) try features.append(a, .{ .name = name, .values = &.{} });
+                try enabled.append(a, try std.fmt.allocPrint(a, "feature=\"{s}\"", .{name}));
+            }
+        }
+        var code: std.ArrayList(S) = .empty;
+        var tested: std.ArrayList(S) = .empty;
+        var deps: std.ArrayList(m.Dep) = .empty;
+        for (targets) |*t| {
+            t.edition = try p.edition(member, t.path);
+            if (t.kind == .build) {
+                _ = try p.depend(member, &deps, &.{t.path}, enabled.items, .build, &.{});
+                continue;
+            }
+            if (t.kind != .@"test") try code.append(a, t.path);
+            try tested.append(a, t.path);
+        }
+        if (tested.items.len == 0) return error.MissingLibraryTarget;
+        const first = deps.items.len;
+        const macros = try p.depend(member, &deps, code.items, enabled.items, .normal, &.{});
+        if (macros) for (targets) |*t| if (t.kind == .lib) {
+            t.kind = .proc_macro;
+        };
+        if (root and p.opts.testing) _ = try p.depend(member, &deps, tested.items, enabled.items, .dev, try a.dupe(m.Dep, deps.items[first..]));
+        const known = p.factsOf(member);
+        var out: m.Package = .{
+            .dir = member.dir,
+            .name = member.name,
+            .alias = if (eq(member.short, member.name)) null else member.short,
+            .version = "0.0.0",
+            .resolver = 3,
+            .edition = package_edition,
+            .targets = targets,
+            .deps = deps.items,
+            .features = features.items,
+        };
+        out.env = try @import("build_inputs.zig").environment(a, out, .{ .path = &.{}, .fields = if (known.summary) |text| try a.dupe(@import("toml.zig").Field, &.{.{ .key = "description", .value = text, .quoted = true }}) else &.{} });
+        return out;
     }
 
     pub fn local(p: *Provider, dir: S) !m.Package {
-        if (p.by_dir.get(dir)) |member| return p.package(member, false, false);
+        if (p.by_dir.get(dir)) |member| return p.package(member, false);
         return p.c.local(dir);
     }
     pub fn prepare(_: *Provider, _: A, _: []const m.Dep, _: []const m.Request, _: []const m.Patch) !void {}
@@ -135,21 +309,8 @@ const Provider = struct {
 pub fn plan(a: A, c: *graph.Cache, l: Location, opts: m.Options, write: bool) ![]const units.Unit {
     c.project_root = l.root;
     if (try exists(c.io, try path.join(a, &.{ l.root, "Cargo.toml" }))) c.note = "note: project.bl takes precedence over Cargo.toml at the project root";
-    const bytes = try cwd().readFileAlloc(c.io, try path.join(a, &.{ l.root, "project.bl" }), a, .limited(4 << 20));
-    const project = try file.parse(a, bytes, &c.clash);
-    if (!eq(project.edition, "blaze-2027") and !eq(project.edition, "blaze-2026.11")) return error.InvalidEdition;
-    const all = try discover.members(a, c.io, l.root, &c.clash);
-    var provider: Provider = .{ .a = a, .c = c, .project = project, .visible = try visiblePackages(a, all, project, &c.clash), .vendor = try Vendor.init(a, c, l.root) };
-    for (all) |member| try provider.by_dir.put(a, member.dir, member);
-    for (project.packages) |override| {
-        for (all) |member| {
-            if (eq(override.name, member.name)) break;
-        } else {
-            c.clash = try std.fmt.allocPrint(a, "no project package named {s}", .{override.name});
-            return error.UnknownProjectPackage;
-        }
-    }
-    for (project.uses) |use| {
+    var provider: Provider = try .init(a, c, l.root);
+    for (provider.project.file.uses) |use| {
         if (std.mem.startsWith(u8, use.version, "github:")) continue;
         _ = @import("semver.zig").Version.parse(use.version) catch {
             const newest = try provider.vendor.newest(use.name, use.version);
@@ -157,7 +318,7 @@ pub fn plan(a: A, c: *graph.Cache, l: Location, opts: m.Options, write: bool) ![
             return error.ExpectedExactVersion;
         };
     }
-    const chosen = try l.selected(a, all);
+    const chosen = try l.selected(a, provider.project.members);
     var external: std.ArrayList(m.Package) = .empty;
     const result = try resolve(&provider, l, chosen, opts, write, &external);
     const sync = @import("project_lock.zig").sync;
@@ -185,8 +346,9 @@ pub fn plan(a: A, c: *graph.Cache, l: Location, opts: m.Options, write: bool) ![
 fn resolve(provider: *Provider, l: Location, chosen: []const Member, opts: m.Options, write: bool, external: *std.ArrayList(m.Package)) ![]const units.Unit {
     const a = provider.a;
     const c = provider.c;
+    try provider.start(chosen, opts);
     const roots = try a.alloc(m.Package, chosen.len);
-    for (chosen, roots) |member, *root| root.* = try provider.package(member, true, opts.testing);
+    for (chosen, roots) |member, *root| root.* = try provider.package(member, true);
     const lock = if (write) try graph.readLock(a, c.io, l.root) else try @import("project_lock.zig").preferences(a, c.io, l.root);
     const nodes = graph.resolve(a, provider, .{ .roots = roots, .opts = opts, .clash = &c.clash, .lock = lock }) catch |err| {
         if (!write and (err == error.MissingIndex or err == error.MissingRegistrySource or err == error.VersionConflict))
@@ -232,12 +394,16 @@ test "rust.package project reaches two of three members and prints a cycle" {
         \\Project { uses: { absent: "1.0.0" }, packages: { "math-core": { features: ["wide"] } }, .. }
     });
     try tmp.dir.writeFile(io, .{ .sub_path = "Cargo.toml", .data = "unreadable as a Cargo manifest" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "modules/math-core/package.bl", .data = "Package { features: { wide: [\"deep\"], deep: [] }, .. }" });
     try tmp.dir.writeFile(io, .{ .sub_path = "app/main.bl", .data = "use math_core::add; fn main() { add(); }" });
     try tmp.dir.writeFile(io, .{ .sub_path = "modules/math-core/src/lib.bl", .data = "pub fn add() {}" });
     try tmp.dir.writeFile(io, .{ .sub_path = "unused/lib.bl", .data = "use absent::broken;" });
-    const result = try graph.plan(a, &cache, root, .own);
+    const app = try path.join(a, &.{ root, "app" });
+    const result = try graph.plan(a, &cache, app, .own);
     try t.expectEqual(2, result.len);
     try t.expect(cache.note.len != 0);
+    // A command at the root is about every package, so what no program reaches is checked too.
+    try t.expectEqual(3, (try graph.chosenDirs(a, &cache, root)).len);
     try t.expectEqualStrings("math_core", result[0].crate_name);
     try t.expectEqual(m.Edition.blaze2027, result[0].edition);
     try t.expectEqual(0, result[1].dependencies[0].unit);
@@ -247,8 +413,91 @@ test "rust.package project reaches two of three members and prints a cycle" {
     } else return error.MissingFeature;
     try tmp.dir.writeFile(io, .{ .sub_path = "modules/math-core/src/lib.bl", .data = "pub fn add() { app::run(); }" });
     try tmp.dir.writeFile(io, .{ .sub_path = "app/lib.bl", .data = "pub fn run() {}" });
-    try t.expectError(error.PackageCycle, graph.plan(a, &cache, root, .own));
+    try t.expectError(error.PackageCycle, graph.plan(a, &cache, app, .own));
     try t.expectEqualStrings("app -> math-core -> app", cache.clash);
+}
+
+test "rust.package project reads folders of Rust packages with names, features, tests, scripts and macros" {
+    const t = std.testing;
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const io = t.io;
+    const root = try tmp.dir.realPathFileAlloc(io, ".", a);
+    var cache: graph.Cache = .{ .a = a, .io = io, .until = null, .src_dir = "", .index_dir = root };
+    for ([_][2]S{
+        .{ "project.bl", "Project { name: \"top\", packages: { json: { features: [\"fast\"] } }, .. }" },
+        .{ "packages/json/package.bl", "Package { edition: \"blaze-2026.11\", features: { fast: [\"core/wide\"], slow: [], \"for-tests\": [] }, test: [\"for-tests\"], .. }" },
+        .{ "packages/json/src/lib.rs", "#[cfg(feature = \"slow\")] use slow::x; pub use top_core::y; #[cfg(test)] mod tests { use bench::z; }" },
+        .{ "packages/core/package.bl", "Package { features: { wide: [] }, .. }" },
+        .{ "packages/core/src/lib.rs", "pub fn y() { core::mem::drop(1); }" },
+        .{ "packages/slow/src/lib.rs", "" },
+        .{ "packages/bench/src/lib.bl", "use json::y; use derive::Row;" },
+        .{ "packages/derive/src/lib.rs", "#[proc_macro_derive(Row)] pub fn row(x: proc_macro::TokenStream) -> proc_macro::TokenStream { x }" },
+        .{ "packages/derive/build.rs", "fn main() { slow::run(); }" },
+        .{ "packages/run/src/main.rs", "fn main() { run::go(); top_json::y(); }" },
+        .{ "packages/run/src/lib.rs", "pub fn go() {}" },
+        .{ "packages/run/src/bin/other.rs", "fn main() {}" },
+        .{ "packages/run/tests/cli.rs", "use bench::z;" },
+    }) |x| {
+        try tmp.dir.createDirPath(io, path.dirname(x[0]) orelse ".");
+        try tmp.dir.writeFile(io, .{ .sub_path = x[0], .data = x[1] });
+    }
+    const Want = struct { crate: S, kind: @FieldType(m.Target, "kind"), edition: m.Edition, features: []const S = &.{}, uses: []const S = &.{}, harness: bool = false };
+    const check = struct {
+        fn check(units_: []const units.Unit, want: []const Want) !void {
+            errdefer for (units_) |u| std.debug.print("{s} {s} harness={} {any}\n", .{ u.crate_name, @tagName(u.target.kind), u.harness, u.edition });
+            try t.expectEqual(want.len, units_.len);
+            for (want) |w| {
+                const u = for (units_) |u| {
+                    if (eq(u.crate_name, w.crate) and u.target.kind == w.kind and u.harness == w.harness) break u;
+                } else {
+                    std.debug.print("no {s} {s}\n", .{ w.crate, @tagName(w.kind) });
+                    return error.TestUnexpectedResult;
+                };
+                try t.expectEqual(w.edition, u.edition);
+                for (w.features) |feature| {
+                    for (u.features) |x| {
+                        if (eq(x, feature)) break;
+                    } else return error.MissingFeature;
+                }
+                if (w.features.len == 0) try t.expectEqual(0, u.features.len);
+                try t.expectEqual(w.uses.len, u.dependencies.len);
+                for (w.uses) |name| {
+                    for (u.dependencies) |x| {
+                        if (eq(x.extern_name, name)) break;
+                    } else return error.MissingDependency;
+                }
+            }
+        }
+    }.check;
+    const run = try path.join(a, &.{ root, "packages", "run" });
+    try check(try graph.plan(a, &cache, run, .own), &.{
+        .{ .crate = "top_core", .kind = .lib, .edition = .rust2024, .features = &.{"wide"} },
+        .{ .crate = "top_json", .kind = .lib, .edition = .blaze, .features = &.{"fast"}, .uses = &.{"top_core"} },
+        .{ .crate = "top_run", .kind = .lib, .edition = .rust2024, .uses = &.{"top_json"} },
+        .{ .crate = "run", .kind = .bin, .edition = .rust2024, .uses = &.{ "run", "top_run", "top_json" } },
+        .{ .crate = "other", .kind = .bin, .edition = .rust2024, .uses = &.{ "run", "top_run", "top_json" } },
+    });
+    var opts: m.Options = .own;
+    opts.testing = true;
+    const json = try path.join(a, &.{ root, "packages", "json" });
+    // The tests use a package that uses this one.
+    try check(try graph.plan(a, &cache, json, opts), &.{
+        .{ .crate = "top_slow", .kind = .lib, .edition = .rust2024 },
+        .{ .crate = "build_script_build", .kind = .build, .edition = .rust2024, .uses = &.{"slow"} },
+        .{ .crate = "top_derive", .kind = .proc_macro, .edition = .rust2024 },
+        .{ .crate = "top_core", .kind = .lib, .edition = .rust2024, .features = &.{"wide"} },
+        .{ .crate = "top_json", .kind = .lib, .edition = .blaze, .features = &.{ "fast", "for-tests" }, .uses = &.{"top_core"} },
+        .{ .crate = "top_bench", .kind = .lib, .edition = .blaze2027, .uses = &.{ "json", "derive" } },
+        .{ .crate = "top_json", .kind = .lib, .edition = .blaze, .features = &.{"fast"}, .uses = &.{ "top_core", "bench" }, .harness = true },
+    });
+    opts.testing = false;
+    opts.features = &.{"absent"};
+    try t.expectError(error.UnknownFeature, graph.plan(a, &cache, json, opts));
+    try t.expectEqualStrings("top-json has no feature absent in its package.bl", cache.clash);
 }
 
 test "rust.package project locks a vendored Cargo crate only on request" {

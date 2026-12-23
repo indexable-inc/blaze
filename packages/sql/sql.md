@@ -3,9 +3,9 @@
 ## Today
 
 The [checker](src/lib.rs) and drivers for
-[SQLite](../sqlite) and [Postgres](../pg)
+[SQLite](/packages/sqlite) and [Postgres](/packages/pg)
 need a typed interface. Derive parameters and results with [types from
-constants](../../compiler/design/type-of.md) so a build needs no live database.
+constants](/compiler/design/type-of.md) so a build needs no live database.
 
 ```rust
 struct Person { id: PersonId, name: String, age: i64, city: Option<String> }

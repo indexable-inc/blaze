@@ -717,3 +717,64 @@ mod tests {
         }
     }
 }
+
+/// Prepare in the parent. Resolving ioctl here keeps dyld out of the forked child.
+#[cfg(target_os = "macos")]
+pub struct TerminalSession {
+    capacity: usize,
+}
+
+#[cfg(target_os = "macos")]
+impl TerminalSession {
+    #[blaze::noalloc]
+    #[blaze::nopanic]
+    pub fn prepare() -> Result<Self, Errno> {
+        use crate::posix::thread::{getpid, proc_fd_list_capacity};
+        let _ = crate::macos::cold::ioctl();
+        Ok(Self { capacity: proc_fd_list_capacity(getpid())? })
+    }
+
+    /// Number of proc_fdinfo records needed, with libproc's slack for concurrent opens.
+    #[blaze::noalloc]
+    #[blaze::nopanic]
+    pub const fn capacity(&self) -> usize {
+        self.capacity
+    }
+
+    /// After fork with the slave on 0, 1 and 2. Keep the exec-error pipe usable
+    /// until exec succeeds. List the child's own descriptors so opens by other
+    /// threads between prepare and fork cannot slip through.
+    #[blaze::noalloc]
+    #[blaze::nopanic]
+    pub fn enter(&self, scratch: &mut [crate::posix::thread::proc_fdinfo]) -> Result<(), Errno> {
+        use crate::posix::{io, signal, thread};
+        let pid = thread::new_session()?;
+        // Darwin sys/ttycom.h, _IO('t', 97).
+        const TIOCSCTTY: core::ffi::c_ulong = 0x2000_7461;
+        // SAFETY: TIOCSCTTY ignores the argument, and ioctl was resolved in prepare.
+        if unsafe { crate::macos::cold::ioctl_ptr(0, TIOCSCTTY, core::ptr::null_mut()) } != 0 {
+            return Err(signal::errno());
+        }
+        let count = thread::proc_list_fds(pid, scratch)?;
+        if count < 3 || count >= scratch.len() {
+            return Err(Errno::Overflow);
+        }
+        let mut entries = scratch.get(..count).ok_or(Errno::Overflow)?;
+        while let Some((entry, rest)) = entries.split_first() {
+            entries = rest;
+            if entry.proc_fd > 2 {
+                io::set_close_on_exec(Fd::new(entry.proc_fd), true)?;
+            }
+        }
+        // Darwin signal.h: 1 through NSIG - 1, except the two immutable actions.
+        let mut number = 1_i32;
+        while number < 32 {
+            if number != signal::SIGKILL && number != signal::SIGSTOP {
+                signal::reset_default(number)?;
+            }
+            number = number.wrapping_add(1);
+        }
+        signal::set_mask(signal::SIG_SETMASK, &signal::SIGSET_EMPTY)?;
+        Ok(())
+    }
+}

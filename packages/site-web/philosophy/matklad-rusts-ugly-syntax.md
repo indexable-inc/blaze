@@ -18,7 +18,7 @@ compilation, control of memory layout, borrowing, and visible errors. Only then 
 
 This is why Blaze judges a feature by the mistakes it prevents and not by its length ([principle
 3](philosophy.md#3-write-for-a-reader-who-can-see-only-this-function)). Shorter Blaze code has to
-come from changed semantics, such as the [edition's](../../../compiler/design/edition.md#the-changes) handles
+come from changed semantics, such as the [edition's](/compiler/design/edition.md#the-changes) handles
 and error unions.
 
 The author suggests the noise is the price of the meaning. Blaze thinks part of it can go without

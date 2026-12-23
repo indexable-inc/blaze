@@ -17,8 +17,8 @@ and thrown away. The author asks for one program that compiles and links, parall
 crate, access to resolved code for tools, no hidden inputs, and a lazy front end that survives
 errors. The compiler itself should be an ordinary library.
 
-Blaze shares the goals of [work per item](../../../compiler/src/rust/README.md) and
-[confined macros](../../../compiler/src/project/scripts.zig).
+Blaze shares the goals of [work per item](/compiler/src/rust/README.md) and
+[confined macros](/compiler/src/project/scripts.zig).
 
 The author wants a stable interface for tools. Blaze promises none, and moves its own tools whenever
 the compiler changes. Tools written by others get data, not a library.

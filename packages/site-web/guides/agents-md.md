@@ -52,4 +52,4 @@ Use whole, plain sentences. A rule cut down to fragments costs more to understan
 - When you add a line, look for one to remove.
 - Now and then, take a line out and see whether anything gets worse. If not, leave it out.
 
-Blaze's own: [the root file](../../../AGENTS.md), [the compiler](../../../compiler/AGENTS.md), [packages](../../AGENTS.md). Further reading: Anthropic's [best practices for Claude Code](https://code.claude.com/docs/en/best-practices) and [how instruction files load](https://code.claude.com/docs/en/memory).
+Blaze's own: [the root file](/AGENTS.md), [the compiler](/compiler/AGENTS.md), [packages](/packages/AGENTS.md). Further reading: Anthropic's [best practices for Claude Code](https://code.claude.com/docs/en/best-practices) and [how instruction files load](https://code.claude.com/docs/en/memory).

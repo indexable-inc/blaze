@@ -15,10 +15,10 @@ The session form is also a REPL cell. Use quotes around a word with spaces.
 A call runs as a separate confined program. The existing program entry remains
 available with `blaze run DIR`.
 
-[The compiler](../src/cli/call.zig) looks up the signature and reflects the
+[The compiler](/compiler/src/cli/call.zig) looks up the signature and reflects the
 parameter names, types and record fields. It builds a small start with a path
 dependency on the library. Argument values travel in argv and do not change
-the generated source. The [shared reader](../src/cli/arguments.rs) checks
+the generated source. The [shared reader](/compiler/src/cli/arguments.rs) checks
 for text readers before decoding data. Implement `FromStr` to give a type
 its own spelling, for example `3d` for an interval. Borrowed text can use
 `&str`. A whole-type reader takes precedence over reading fields.
@@ -34,7 +34,7 @@ blaze run numbers.total '{x: 2, y: 4}' 3
 
 Only declared field defaults fill missing data. A missing reader names the
 type and directs the caller to use code. Unknown functions suggest names.
-The [shell view](../../packages/view/src/call.rs) shows a Debug value or
+The [shell view](/packages/view/src/call.rs) shows a Debug value or
 the type of an opaque result. A value exits with 0, a returned Err with 1,
 and argument or grant refusal with 2.
 

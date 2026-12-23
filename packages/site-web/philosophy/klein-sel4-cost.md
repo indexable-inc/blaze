@@ -17,8 +17,8 @@ lines, and seL4's own part took eleven person-years. Local changes were cheap to
 small change that broke central invariants took a year. The paper also lists what it assumes: the
 compiler, the assembly, the hardware and the boot code.
 
-Blaze wants [proofs beside the code](../../proofs/formal-verification.md) and a gate that names
-every [theorem and what it rests on](../../proofs/theorems.json).
+Blaze wants [proofs beside the code](/packages/proofs/formal-verification.md) and a gate that names
+every [theorem and what it rests on](/packages/proofs/theorems.json).
 
 The kernel was designed around the proof, and deep changes stayed costly. Blaze changes every day,
 so it proves small state machines and leaves the rest to types, model checking and tests. It bets

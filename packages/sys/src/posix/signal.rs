@@ -1190,7 +1190,8 @@ pub(crate) fn last_errno_or(default: Errno) -> Errno {
 pub fn set_errno(error: Errno) {
     let cell = errno_ptr();
     // SAFETY: as `errno`: the calling thread's own live, aligned word.
-    unsafe { cell.write(c_int::from(error.raw())) };
+    let [lo, hi] = error.raw().to_le_bytes();
+    unsafe { cell.write(c_int::from_le_bytes([lo, hi, 0, 0])) };
 }
 
 /// The calling thread's `errno` cell pointer (macOS `__error()`). Async-signal-safe.

@@ -1,6 +1,6 @@
 //! harnessd: owns every agent PTY, mirrors each into a blaze-vt terminal (harness-vt) (so a re-attaching client or
 //! the web view can redraw the current screen), records the parent/child tree, and serves the
-//! socket API plus the web UI. Survives client exit like a tmux server. A driver (tokio, portable-pty, std fs and
+//! socket API plus the web UI. Survives client exit like a tmux server. A driver (tasks, PTYs, std fs and
 //! threads); the terminal and query filter it runs are cores (harness-vt, [`crate::queries`]).
 use crate::err::{Context, Error, Result, panic_text};
 use blaze_own::{DropWith, LinearGuard, cap};
@@ -12,17 +12,18 @@ use crate::sync::Mutex;
 use crate::{archive, chat, db, messages, paths, profiles, queries, runs};
 use blaze_data::value;
 use harness_proto::frame::{T_CBOR, T_DATA};
-use portable_pty::{CommandBuilder, MasterPty, PtySize, native_pty_system};
+use blaze_sys::WindowSize;
+use std::os::unix::process::ExitStatusExt;
 use std::collections::BTreeMap;
 use std::io::{Read, Write};
 use core::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
-use tokio::net::{UnixListener, UnixStream};
-use tokio::sync::broadcast;
+use blaze_tasks::net::{UnixListener, UnixStream};
+use blaze_tasks::sync::broadcast;
+use blaze_tasks::{Turn, Winner::{First, Second}};
 
-// portable-pty sets FD_CLOEXEC on both ends after openpty returns. Keep
-// harnessd's other forks outside that interval, never across a child wait.
+// Serialize process setup, never a child wait.
 pub(crate) static PTY_EXEC: Mutex<()> = Mutex::new(());
 
 /// Only a run started in its own process group may address an entire group.
@@ -57,13 +58,13 @@ impl SignalTarget {
     }
 }
 
-/// Neither std nor portable-pty reaps a child on drop. Keep ownership across
+/// std does not reap a child on drop. Keep ownership across
 /// every fallible setup step, including moving into a failed thread spawn.
-pub(crate) struct WatchedChild<C: portable_pty::Child + ?Sized>(pub(crate) Box<C>);
+pub(crate) struct WatchedChild(pub(crate) Box<std::process::Child>);
 
-impl<C: portable_pty::Child + ?Sized> Drop for WatchedChild<C> {
+impl Drop for WatchedChild {
     fn drop(&mut self) {
-        // Both Unix backends cache a completed wait. Never signal a reaped PID.
+        // Child caches a completed wait. Never signal a reaped PID.
         loop {
             match self.0.try_wait() {
                 Ok(Some(_)) => return,
@@ -93,9 +94,9 @@ impl<C: portable_pty::Child + ?Sized> Drop for WatchedChild<C> {
 
 /// The tree's generation: bumped whenever a session or run comes, goes, or changes what `list`/`runs` say of it that a
 /// client draws (status, title, busy). `watch` clients get an event per change (coalesced), instead of polling.
-fn changes() -> &'static tokio::sync::watch::Sender<u64> {
-    static CHANGES: std::sync::OnceLock<tokio::sync::watch::Sender<u64>> = std::sync::OnceLock::new();
-    CHANGES.get_or_init(|| tokio::sync::watch::channel(0).0)
+fn changes() -> &'static blaze_tasks::sync::watch::Sender<u64> {
+    static CHANGES: std::sync::OnceLock<blaze_tasks::sync::watch::Sender<u64>> = std::sync::OnceLock::new();
+    CHANGES.get_or_init(|| blaze_tasks::sync::watch::channel(0).0)
 }
 
 /// Something `list` or `runs` reports changed: tell the `watch` clients.
@@ -196,7 +197,7 @@ pub struct Session {
     /// The PTY's input, or a chat child's stdin.
     writer: Mutex<Box<dyn Write + Send>>,
     /// None for a chat session (no PTY).
-    master: Mutex<Option<Box<dyn MasterPty + Send>>>,
+    master: Mutex<Option<blaze_process_terminal::Master>>,
     pub tx: broadcast::Sender<Ev>,
     pub exit: Mutex<Option<i32>>,
     /// How and when it ended, once it has: `exited` or `killed` (by a signal), ms since the epoch.
@@ -236,11 +237,11 @@ fn feeds() -> &'static Mutex<crate::ui_feed::Feeds<FeedSink>> {
 }
 
 /// A `ui_listen` connection's queue, [`crate::ui_feed::FEED_CAP`] deep.
-struct FeedSink(tokio::sync::mpsc::Sender<crate::ui_feed::UiEv>);
+struct FeedSink(blaze_tasks::sync::mpsc::Sender<crate::ui_feed::UiEv>);
 
 impl crate::ui_feed::Sink for FeedSink {
     fn offer(&self, ev: crate::ui_feed::UiEv) -> Result<(), crate::ui_feed::Refused> {
-        use tokio::sync::mpsc::error::TrySendError;
+        use blaze_tasks::sync::mpsc::error::TrySendError;
         self.0.try_send(ev).map_err(|e| match e {
             TrySendError::Full(_) => crate::ui_feed::Refused::Full,
             TrySendError::Closed(_) => crate::ui_feed::Refused::Closed,
@@ -310,7 +311,7 @@ impl Session {
         let master = self.master.lock();
         let Some(master) = master.as_ref() else { return Ok(()) };
         validate_grid(cols, rows)?;
-        master.resize(PtySize { rows, cols, pixel_width: 0, pixel_height: 0 }).map_err(|e| Error::msg(format!("{e}")))?;
+        master.resize(WindowSize { rows, cols })?;
         self.term.lock().resize(cols, rows);
         Ok(())
     }
@@ -460,9 +461,14 @@ impl Session {
     }
 
     fn release_child(&self) {
-        // portable-pty writes EOF on drop. Never hold a session lock across it.
+        // Never hold a session lock across EOF delivery.
         let writer = core::mem::replace(&mut *self.writer.lock(), Box::new(NoAgent));
-        *self.master.lock() = None;
+        let master = self.master.lock().take();
+        if let Some(mut master) = master {
+            if let Err(e) = master.send_eof() {
+                eprintln!("session {}: PTY EOF: {e}", self.id);
+            }
+        }
         drop(writer);
     }
 }
@@ -583,13 +589,12 @@ impl Daemon {
         let cols = if cols == 0 { 80 } else { cols };
         let rows = if rows == 0 { 24 } else { rows };
         validate_grid(cols, rows)?;
-        let mut cmd = {
-            // With SHELL unset the builder consults a shared passwd record.
-            let _guard = PTY_EXEC.lock();
-            CommandBuilder::new(&launch.program)
-        };
+        let mut cmd = std::process::Command::new(&launch.program);
+        if std::env::var_os("SHELL").is_none() {
+            cmd.env("SHELL", profiles::login_shell()?);
+        }
         cmd.args(&launch.args);
-        cmd.cwd(&cwd);
+        cmd.current_dir(&cwd);
         // The profile's own variables are set below, over the daemon's less another agent's markers.
         for (k, _) in std::env::vars_os() {
             if agent_marker(&k) {
@@ -602,16 +607,6 @@ impl Daemon {
         if let Some(p) = parent {
             cmd.env("HARNESS_PARENT", p.to_string());
         }
-        let (pair, mut reader, writer) = {
-            let _guard = PTY_EXEC.lock();
-            let pair = native_pty_system()
-                .openpty(PtySize { rows, cols, pixel_width: 0, pixel_height: 0 })
-                .map_err(|e| Error::msg(format!("openpty: {e}")))?;
-            // The clone implementation can fall back to dup followed by fcntl.
-            let reader = pair.master.try_clone_reader().map_err(|e| Error::msg(format!("clone PTY reader: {e}")))?;
-            let writer = pair.master.take_writer().map_err(|e| Error::msg(format!("take PTY writer: {e}")))?;
-            (pair, reader, writer)
-        };
         let (tx, _) = broadcast::channel(4096);
         let mut argv = vec![launch.program.clone()];
         argv.extend(launch.args.iter().cloned());
@@ -619,12 +614,13 @@ impl Daemon {
         std::fs::create_dir_all(raw_path.parent().context("session stream path has no parent")?)?;
         let mut raw = std::fs::OpenOptions::new().create(true).append(true).open(&raw_path)?;
         let term = new_term(cols, rows, SCROLLBACK_ROWS, self.heap)?;
-        let mut child = {
+        let blaze_process_terminal::Session { child, master, mut reader, writer } = {
             let _guard = PTY_EXEC.lock();
-            WatchedChild(pair.slave.spawn_command(cmd).map_err(|e| Error::msg(format!("spawn {}: {e}", launch.program)))?)
+            blaze_process_terminal::spawn(cmd, WindowSize { cols, rows })
+                .with_context(|| format!("spawn {} on PTY", launch.program))?
         };
-        drop(pair.slave);
-        let pid = child.0.process_id().context("spawned PTY has no pid")?;
+        let mut child = WatchedChild(Box::new(child));
+        let pid = child.0.id();
         db::session_start(&db::SessionRow {
             id, kind, name: name.as_deref(), parent, cwd: &cwd, argv: &argv, created_ms, meta, stream: "pty",
         }, a);
@@ -632,7 +628,7 @@ impl Daemon {
             id, kind: kind.into(), name, label: Mutex::new(None), parent, cwd, argv, created_ms, pid: Mutex::new(Some(pid)),
             term: Mutex::new(term),
             heap: self.heap,
-            writer: Mutex::new(writer), master: Mutex::new(Some(pair.master)),
+            writer: Mutex::new(Box::new(writer)), master: Mutex::new(Some(master)),
             tx, exit: Mutex::new(None), ended: Mutex::new(None), killed: AtomicBool::new(false), attached: AtomicUsize::new(0),
             last_out: AtomicU64::new(0), busy: AtomicBool::new(false), chat: None, resuming: Mutex::new(()),
         });
@@ -720,7 +716,8 @@ impl Daemon {
             if let Err(e) = &st {
                 eprintln!("session {id}: waiting for PTY child: {e}");
             }
-            let code = st.as_ref().map(|st| i32::try_from(st.exit_code()).unwrap_or(-1)).unwrap_or(-1);
+            // Preserve the generic failure code for signal deaths.
+            let code = st.as_ref().map(|st| st.code().unwrap_or(1)).unwrap_or(-1);
             let signalled = st.as_ref().is_ok_and(|st| st.signal().is_some());
             let status = if signalled || s.killed.load(Ordering::Relaxed) { "killed" } else { "exited" };
             let ended = now_ms();
@@ -1363,8 +1360,8 @@ pub async fn run(heap: &'static blaze_own::Heap) -> Result<()> {
     // `watch` clients told only when something did change (stages: while a run is live).
     {
         let d = d.clone();
-        tokio::spawn(async move {
-            let mut tick = tokio::time::interval(core::time::Duration::from_millis(250));
+        blaze_tasks::spawn(async move {
+            let mut tick = blaze_tasks::time::interval(core::time::Duration::from_millis(250));
             let mut n = 0u64;
             loop {
                 tick.tick().await;
@@ -1382,7 +1379,7 @@ pub async fn run(heap: &'static blaze_own::Heap) -> Result<()> {
     }
     std::fs::write(paths::info(), json::line(&value!(in a; { "pid": std::process::id(), "sock": sock }), a))?;
     eprintln!("harnessd pid {} socket {}", std::process::id(), sock.display());
-    let connections = Arc::new(tokio::sync::Semaphore::new(256));
+    let connections = Arc::new(blaze_tasks::sync::Semaphore::new(256));
     loop {
         let (stream, _) = match listener.accept().await {
             Ok(pair) => pair,
@@ -1393,7 +1390,7 @@ pub async fn run(heap: &'static blaze_own::Heap) -> Result<()> {
         match connections.clone().try_acquire_owned() {
             Ok(permit) => {
                 let d = d.clone();
-                tokio::spawn(async move {
+                blaze_tasks::spawn(async move {
                     guarded(d, stream).await;
                     drop(permit);
                 });
@@ -1410,15 +1407,15 @@ async fn guarded(d: Arc<Daemon>, stream: UnixStream) {
     // A second handle on the socket, to report a panic on once the task (and its handle) is gone.
     let report = stream.as_fd().try_clone_to_owned();
     let a = d.heap.shared();
-    match tokio::spawn(conn(d, stream)).await {
+    match blaze_tasks::spawn(conn(d, stream)).await {
         Ok(Ok(())) => {}
         Ok(Err(e)) => eprintln!("connection error: {e:#}"),
-        Err(e) if e.is_panic() => {
-            let error = format!("harnessd panicked serving this connection: {}; it keeps serving others", panic_text(&*e.into_panic()));
+        Err(blaze_tasks::task::JoinError::Panic(payload)) => {
+            let error = format!("harnessd panicked serving this connection: {}; it keeps serving others", panic_text(&*payload));
             eprintln!("{error}");
             match report {
                 Ok(fd) => {
-                    if let Err(e) = tokio::task::spawn_blocking(move || report_panic(fd, &error, a)).await {
+                    if let Err(e) = blaze_tasks::task::spawn_blocking(move || report_panic(fd, &error, a)).await {
                         eprintln!("connection panic report task: {e}");
                     }
                 }
@@ -1454,10 +1451,10 @@ fn report_panic(fd: std::os::fd::OwnedFd, error: &str, a: H) {
 /// `f` on the blocking pool; a panic in it is the error of `what` (the request it served), never the connection's or
 /// the daemon's (rule panics-fail-one-job: `crate::sync::Mutex` does not poison, so the next request finds locks usable).
 async fn blocking<T: Send + 'static>(what: &str, f: impl FnOnce() -> Result<T> + Send + 'static) -> Result<T> {
-    match tokio::task::spawn_blocking(f).await {
+    match blaze_tasks::task::spawn_blocking(f).await {
         Ok(r) => r,
-        Err(e) if e.is_panic() => {
-            let error = Error::msg(format!("harnessd panicked handling {what}: {}; it keeps serving", panic_text(&*e.into_panic())));
+        Err(blaze_tasks::task::JoinError::Panic(payload)) => {
+            let error = Error::msg(format!("harnessd panicked handling {what}: {}; it keeps serving", panic_text(&*payload)));
             eprintln!("{error}");
             Err(error)
         }
@@ -1471,7 +1468,7 @@ fn request_name(req: &Req, a: H) -> String {
 }
 
 /// One message to a client, its bytes made in `a`.
-async fn send<W: tokio::io::AsyncWrite + Unpin>(w: &mut W, m: &Down, a: H) -> std::io::Result<()> {
+async fn send<W: blaze_tasks::io::AsyncWrite + Unpin>(w: &mut W, m: &Down, a: H) -> std::io::Result<()> {
     frame_io::write(w, T_CBOR, proto::encode(m, a).as_slice(), a).await
 }
 
@@ -1479,7 +1476,7 @@ async fn send<W: tokio::io::AsyncWrite + Unpin>(w: &mut W, m: &Down, a: H) -> st
 ///
 /// # Errors
 /// The socket's, or a frame that is not a T_CBOR [`Up`] (named).
-async fn recv<R: tokio::io::AsyncRead + Unpin>(r: &mut R, a: H) -> Result<Option<Up>> {
+async fn recv<R: blaze_tasks::io::AsyncRead + Unpin>(r: &mut R, a: H) -> Result<Option<Up>> {
     let Some((t, payload)) = frame_io::read(r, a).await? else { return Ok(None) };
     if t != T_CBOR {
         return Err(Error::msg(format!("a frame of type {t} where a message (type {T_CBOR}) belongs")));
@@ -1571,20 +1568,21 @@ async fn conn(d: Arc<Daemon>, stream: UnixStream) -> Result<()> {
 
 /// A `watch` connection: an event per change of the tree's generation, at most one each 50 ms (a burst of changes is
 /// one event, sent after the burst's first), until the client sends anything or goes.
-async fn watch(mut r: tokio::net::unix::OwnedReadHalf, mut w: tokio::net::unix::OwnedWriteHalf, a: H) -> Result<()> {
+async fn watch(mut r: blaze_tasks::net::unix::OwnedReadHalf, mut w: blaze_tasks::net::unix::OwnedWriteHalf, a: H) -> Result<()> {
     let mut rx = changes().subscribe();
-    rx.mark_unchanged();
+    let mut closed = core::pin::pin!(frame_io::read(&mut r, a));
+    let mut turn = Turn::default();
     loop {
-        tokio::select! {
-            c = rx.changed() => {
+        match turn.select(rx.changed(), closed.as_mut()).await {
+            First(c) => {
                 if c.is_err() {
                     return Ok(());
                 }
                 let generation = *rx.borrow_and_update();
                 send(&mut w, &Down::Changed { generation }, a).await?;
-                tokio::time::sleep(core::time::Duration::from_millis(50)).await;
+                blaze_tasks::time::sleep(core::time::Duration::from_millis(50)).await;
             }
-            _ = frame_io::read(&mut r, a) => return Ok(()),
+            Second(_) => return Ok(()),
         }
     }
 }
@@ -1592,18 +1590,20 @@ async fn watch(mut r: tokio::net::unix::OwnedReadHalf, mut w: tokio::net::unix::
 /// A `ui_listen` connection: kernel `repl`'s UI feed, a [`Down::Ui`] per event the app sends for one of its cells, until
 /// the kernel sends anything or goes, or a newer listener for `repl` replaces it (its queue's sender is dropped).
 async fn ui_listen(
-    repl: proto::Str, mut r: tokio::net::unix::OwnedReadHalf, mut w: tokio::net::unix::OwnedWriteHalf, a: H,
+    repl: proto::Str, mut r: blaze_tasks::net::unix::OwnedReadHalf, mut w: blaze_tasks::net::unix::OwnedWriteHalf, a: H,
 ) -> Result<()> {
-    let (tx, mut rx) = tokio::sync::mpsc::channel(crate::ui_feed::FEED_CAP);
+    let (tx, mut rx) = blaze_tasks::sync::mpsc::channel(crate::ui_feed::FEED_CAP);
     let id = feeds().lock().listen(&repl, FeedSink(tx));
     let out = async {
+        let mut closed = core::pin::pin!(frame_io::read(&mut r, a));
+        let mut turn = Turn::default();
         loop {
-            tokio::select! {
-                ev = rx.recv() => match ev {
+            match turn.select(rx.recv(), closed.as_mut()).await {
+                First(ev) => match ev {
                     Some(crate::ui_feed::UiEv { cell, handler, value }) => send(&mut w, &Down::Ui { cell, handler, value }, a).await?,
                     None => return Ok::<(), Error>(()),
                 },
-                _ = frame_io::read(&mut r, a) => return Ok(()),
+                Second(_) => return Ok(()),
             }
         }
     }
@@ -1612,15 +1612,32 @@ async fn ui_listen(
     out
 }
 
+/// Count the connection even while taking its snapshot. Release the count
+/// on a snapshot error, a normal hangup or cancellation during replay.
+struct Attachment<'a>(&'a AtomicUsize);
+
+impl<'a> Attachment<'a> {
+    fn new(count: &'a AtomicUsize) -> Self {
+        count.fetch_add(1, Ordering::Relaxed);
+        Self(count)
+    }
+}
+
+impl Drop for Attachment<'_> {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::Relaxed);
+    }
+}
+
 async fn attach(
-    s: Arc<Session>, mut r: tokio::net::unix::OwnedReadHalf, mut w: tokio::net::unix::OwnedWriteHalf, a: H,
+    s: Arc<Session>, mut r: blaze_tasks::net::unix::OwnedReadHalf, mut w: blaze_tasks::net::unix::OwnedWriteHalf, a: H,
 ) -> Result<()> {
-    s.attached.fetch_add(1, Ordering::Relaxed);
+    let _attachment = Attachment::new(&s.attached);
     let (snap, mut rx) = s.snapshot_and_subscribe()?;
     let exited = *s.exit.lock();
-    let mut out = {
+    let out = {
         let s = s.clone();
-        tokio::spawn(async move {
+        blaze_tasks::spawn(async move {
             frame_io::write(&mut w, T_DATA, &snap, a).await?;
             if let Some(code) = exited {
                 send(&mut w, &Down::Exit { code }, a).await?;
@@ -1662,13 +1679,10 @@ async fn attach(
         }
         Ok::<_, Error>(())
     };
-    let res = tokio::select! {
-        r = input => r,
-        r = &mut out => r.map_err(Error::from).and_then(|x| x),
-    };
-    out.abort();
-    s.attached.fetch_sub(1, Ordering::Relaxed);
-    res
+    match Turn::default().select(input, out.abort_on_drop()).await {
+        First(r) => r,
+        Second(r) => r.map_err(Error::from).and_then(|x| x),
+    }
 }
 
 /// A chat session's attach: its history, then its events live; as T_EVENT frames exactly as its log holds them
@@ -1677,14 +1691,14 @@ async fn attach(
 /// resume's events come on it). Detached by `Up::Detach` (or the client going); a client that falls behind the broadcast
 /// is dropped, and attaches again for a fresh history.
 async fn attach_chat(
-    s: Arc<Session>, c: Arc<chat::Chat>, events: bool, mut r: tokio::net::unix::OwnedReadHalf,
-    mut w: tokio::net::unix::OwnedWriteHalf, a: H,
+    s: Arc<Session>, c: Arc<chat::Chat>, events: bool, mut r: blaze_tasks::net::unix::OwnedReadHalf,
+    mut w: blaze_tasks::net::unix::OwnedWriteHalf, a: H,
 ) -> Result<()> {
-    s.attached.fetch_add(1, Ordering::Relaxed);
+    let _attachment = Attachment::new(&s.attached);
     let (history, mut rx) = c.history_and_subscribe(&s.tx);
     let exited = *s.exit.lock();
     let sid = s.id;
-    let mut out = tokio::spawn(async move {
+    let out = blaze_tasks::spawn(async move {
         send_history(&mut w, &history, events, a).await?;
         if let Some(code) = exited {
             send(&mut w, &Down::Exit { code }, a).await?;
@@ -1717,18 +1731,15 @@ async fn attach_chat(
         }
         Ok::<_, Error>(())
     };
-    let res = tokio::select! {
-        r = input => r,
-        r = &mut out => r.map_err(Error::from).and_then(|x| x),
-    };
-    out.abort();
-    s.attached.fetch_sub(1, Ordering::Relaxed);
-    res
+    match Turn::default().select(input, out.abort_on_drop()).await {
+        First(r) => r,
+        Second(r) => r.map_err(Error::from).and_then(|x| x),
+    }
 }
 
 /// Whole T_EVENT frames to a chat attach: as they are (`events`), or as their text in one T_DATA frame (the events
 /// read and the frame made in `a`).
-async fn send_events(w: &mut tokio::net::unix::OwnedWriteHalf, frames: &[u8], events: bool, a: H) -> Result<()> {
+async fn send_events(w: &mut blaze_tasks::net::unix::OwnedWriteHalf, frames: &[u8], events: bool, a: H) -> Result<()> {
     if events {
         frame_io::write_frames(w, frames).await?;
     } else {
@@ -1741,7 +1752,7 @@ async fn send_events(w: &mut tokio::net::unix::OwnedWriteHalf, frames: &[u8], ev
 }
 
 /// A chat's history to an attach, about 256 KB of frames at a time.
-async fn send_history(w: &mut tokio::net::unix::OwnedWriteHalf, history: &[Arc<[u8]>], events: bool, a: H) -> Result<()> {
+async fn send_history(w: &mut blaze_tasks::net::unix::OwnedWriteHalf, history: &[Arc<[u8]>], events: bool, a: H) -> Result<()> {
     let bytes = with alloc = a.local() { cap::Vec::try_with_capacity(256 * 1024) }?;
     let mut buf = LinearGuard::new(bytes, move |v: cap::Vec<u8>| v.drop_with(a.local()));
     for f in history {
@@ -1805,7 +1816,7 @@ mod tests {
     /// reply; with std's poisoning locks the second request panicked too and the connection closed.
     #[test]
     fn a_panicking_request_fails_only_itself() -> Result<()> {
-        tokio::runtime::Builder::new_current_thread().enable_all().build()?.block_on(check_request_isolation())
+        blaze_tasks::runtime::Runtime::new()?.block_on(check_request_isolation())
     }
 
     async fn check_request_isolation() -> Result<()> {
@@ -1819,7 +1830,7 @@ mod tests {
         let list = || Up::Req(Req::List { all: false, chats: false });
         let open = |d: Arc<Daemon>| async move {
             let (client, server) = UnixStream::pair().context("socket pair")?;
-            tokio::spawn(guarded(d, server));
+            blaze_tasks::spawn(guarded(d, server));
             let mut client = client;
             send(&mut client, &Up::Hello { schema: harness_proto::SCHEMA }, a).await.context("hello")?;
             assert!(matches!(recv(&mut client, a).await.context("hello back")?, Down::Hello { .. }));
