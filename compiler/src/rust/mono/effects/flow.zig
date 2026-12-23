@@ -33,10 +33,14 @@ pub const Filter = @import("../../map.zig").Map(@import("../../body/hir.zig").Or
 
 fn visit(b: *const g.Body, block: g.BlockInfo, sink: anytype, filter: ?Filter) !void {
     const r = block.statements;
-    for (b.statements[r.start..][0..r.len], r.start..) |st, i| if ((filter == null or filter.?.contains(b.statement_origins[i])) and state(b, st)) {
+    // Stored flow retains terminator origins only. An unattributed state access
+    // may belong to the selected part, so it must prevent reordering.
+    for (b.statements[r.start..][0..r.len], r.start..) |st, i| {
+        if (!state(b, st)) continue;
+        if (filter) |f| if (b.statement_origins.len != 0 and !f.contains(b.statement_origins[i])) continue;
         sink.seed(.state);
         break;
-    };
+    }
     if (filter) |f| if (!f.contains(block.origin)) return;
     switch (block.terminator) {
         inline .call, .tail_call => |c| {
