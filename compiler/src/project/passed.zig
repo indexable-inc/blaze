@@ -5,6 +5,7 @@
 const std = @import("std");
 const builtin = @import("builtin");
 const footprint = @import("../rust/mono/footprint.zig");
+const Goal = @import("../rust/mono/native.zig").Goal;
 const publication = @import("../store/publication.zig");
 const Io = std.Io;
 const A = std.mem.Allocator;
@@ -112,7 +113,7 @@ pub fn ready(a: A, io: Io, programs: []const S) !bool {
 }
 
 /// Null where every test runs and nobody keeps what passed.
-pub fn plan(a: A, io: Io, program: S, args: []const S, env: *const std.process.Environ.Map, rerun: bool, package: S) !?Plan {
+pub fn plan(a: A, io: Io, program: S, args: []const S, env: *const std.process.Environ.Map, rerun: bool, package: S, goal: Goal) !?Plan {
     // `outside` cannot name that system's version, and no footprint was tried against its functions: every test runs.
     if (builtin.os.tag == .windows) return null;
     const filter = try Filter.of(a, args) orelse return null;
@@ -122,7 +123,7 @@ pub fn plan(a: A, io: Io, program: S, args: []const S, env: *const std.process.E
     if (env.get("RUST_TEST_THREADS") != null or (std.Thread.getCpuCount() catch 1) == 1) return null;
     const r = try read(a, io, program);
     if (!std.meta.eql(r.program, try stamp(io, program))) return null;
-    var p: Plan = .{ .record = r, .salt = try outside(a, io, env), .leave = &.{}, .takes = &.{} };
+    var p: Plan = .{ .record = r, .salt = try outside(a, io, env, goal), .leave = &.{}, .takes = &.{} };
     var had: std.AutoHashMapUnmanaged([32]u8, void) = .empty;
     var replay: answers.Replay = .{ .a = a, .io = io, .root = try Io.Dir.cwd().realPathFileAlloc(io, package, a) };
     for (r.passed) |pass| {
@@ -147,7 +148,7 @@ pub fn plan(a: A, io: Io, program: S, args: []const S, env: *const std.process.E
 }
 
 /// What a test can depend on without naming it: the compiler, the system with its C library, the processor and the settings of Rust's runtime.
-fn outside(a: A, io: Io, env: *const std.process.Environ.Map) ![16]u8 {
+fn outside(a: A, io: Io, env: *const std.process.Environ.Map, goal: Goal) ![16]u8 {
     var h: std.crypto.hash.Blake3 = .init(.{});
     const own = try std.process.executablePathAlloc(io, a);
     h.update(@import("sources").version);
@@ -171,6 +172,8 @@ fn outside(a: A, io: Io, env: *const std.process.Environ.Map) ![16]u8 {
         for (&sum, part) |*x, y| x.* ^= y;
     };
     h.update(&sum);
+    // Footprints describe the program before native optimization.
+    if (goal != .build) h.update(@tagName(goal));
     var out: [16]u8 = undefined;
     h.final(&out);
     return out;
@@ -246,10 +249,21 @@ test "rust.reuse a test program has a plan of what to leave out, but on Windows 
     const a = arena.allocator();
     try tmp.dir.writeFile(t.io, .{ .sub_path = "program", .data = "x" });
     const file = try tmp.dir.realPathFileAlloc(t.io, "program", a);
-    try note(a, t.io, file, &.{});
+    const tests = &[_]footprint.Test{.{ .path = "one", .key = @splat(1), .outside = null }};
+    try note(a, t.io, file, tests);
     const env: std.process.Environ.Map = .init(a);
     const all = builtin.os.tag == .windows or try std.Thread.getCpuCount() == 1;
-    try t.expectEqual(all, try plan(a, t.io, file, &.{}, &env, false, ".") == null);
+    const first = try plan(a, t.io, file, &.{}, &env, false, ".", .build);
+    try t.expectEqual(all, first == null);
+    const initial = first orelse return;
+    var record = initial.record;
+    record.passed = &.{.{ .key = initial.salted(record.tests[0].key), .inputs = &.{} }};
+    try write(a, t.io, file, record);
+    for ([_]Goal{ .speed, .size, .build }) |goal| {
+        try note(a, t.io, file, tests);
+        const next = (try plan(a, t.io, file, &.{}, &env, false, ".", goal)).?;
+        try t.expectEqual(@intFromBool(goal == .build), next.left);
+    }
 }
 
 // Serialize identical harnesses. A fresh directory beside the executable keeps
