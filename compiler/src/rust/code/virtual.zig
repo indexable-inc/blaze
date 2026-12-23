@@ -18,7 +18,7 @@ const records = @import("records.zig");
 const abi = @import("abi.zig");
 const Shape = @import("../types/select.zig").Shape;
 const A = std.mem.Allocator;
-const Key = struct { source: ty.Ty, interface: ty.Ty };
+pub const Key = struct { source: ty.Ty, interface: ty.Ty };
 pub const Method = struct {
     interface: ty.Ty,
     index: u32,

@@ -2,6 +2,7 @@
 //! so without this nobody looks at what a transmute or a union only wrote. The rules are those of rustc's E0080
 //! "constructing invalid value".
 const std = @import("std");
+const reads = @import("../types/reads.zig");
 const Map = @import("../map.zig").Map;
 const ty = @import("../types/ty.zig");
 const layouts = @import("../layout/mod.zig");
@@ -94,6 +95,7 @@ pub const Known = struct {
     plans: Map(ty.Ty, *const Plan) = .empty,
     /// What was found valid behind a reference.
     seen: Map(Place, void) = .empty,
+    origins: struct { plans: reads.Origins(ty.Ty) = .{}, seen: reads.Origins(Place) = .{} } = .{},
 };
 
 pub fn check(a: A, known: *Known, cache: anytype, pool: *const constants.Pool, root: ImageId, t: ty.Ty, owner: Owner) anyerror!?Fault {
@@ -136,7 +138,13 @@ fn Walk(comptime Cache: type) type {
         }
 
         fn plan(w: *Self, t: ty.Ty) anyerror!*const Plan {
-            if (w.known.plans.get(t)) |p| return p;
+            const r = reads.from(w.cache.items);
+            if (w.known.plans.get(t)) |p| {
+                w.known.origins.plans.met(r, t);
+                return p;
+            }
+            if (r) |x| x.open();
+            defer w.known.origins.plans.close(r, t);
             const own = try w.cache.arena.create(Plan);
             own.* = try w.make(t);
             try w.known.plans.put(w.cache.arena, t, own);
@@ -354,7 +362,9 @@ fn Walk(comptime Cache: type) type {
                 .read_only = read_only,
                 .statics = w.owner == .constant,
             };
-            if ((try w.known.seen.getOrPut(w.cache.arena, place)).found_existing) return;
+            const r = reads.from(w.cache.items);
+            if ((try w.known.seen.getOrPut(w.cache.arena, place)).found_existing) return w.known.origins.seen.met(r, place);
+            w.known.origins.seen.made(r, place);
             try w.waiting.append(w.a, .{ .image = id, .offset = to.offset, .t = p.to, .meta = meta, .read_only = read_only });
         }
 
