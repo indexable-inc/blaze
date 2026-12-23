@@ -206,11 +206,11 @@ fn buildBlaze(b: *std.Build) void {
                 .test_runner = .{ .path = b.path("test_runner.zig"), .mode = .simple },
             });
             smoke.stack_size = stack_bytes;
-            const run = b.addRunArtifact(smoke);
-            run.addArg("--one=" ++ simulation);
-            run.setEnvironmentVariable("BLAZE_EDIT_FUEL", "8");
-            run.setEnvironmentVariable("BLAZE_SEED", "5087");
-            quick.dependOn(&run.step);
+            const smoke_run = b.addRunArtifact(smoke);
+            smoke_run.addArg("--one=" ++ simulation);
+            smoke_run.setEnvironmentVariable("BLAZE_EDIT_FUEL", "8");
+            smoke_run.setEnvironmentVariable("BLAZE_SEED", "5087");
+            quick.dependOn(&smoke_run.step);
         }
         const selected: []const []const u8 = if (filters.len != 0 or correctness) filters else &.{ "accel.", "codegen.sfi.", "codegen.neon_kernels", "store benchmark" };
         const binary = b.addTest(.{
