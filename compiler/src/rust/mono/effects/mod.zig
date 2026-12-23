@@ -50,7 +50,7 @@ const Sink = struct {
             },
             .vector => {},
             .atomic, .transfer, .barrier => self.seed(.state),
-            .heap => unreachable,
+            .heap, .float => unreachable,
         };
         const target = self.ids.get(op.constant.ty) orelse return self.unknown();
         try self.edges.append(self.a, if (target.symbol() != null) self.jobs + target.id else target.id);
