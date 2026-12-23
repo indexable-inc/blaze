@@ -7,6 +7,8 @@ publish = false
 
 [dependencies]
 blaze-blake3.workspace = true
+blaze-columns.workspace = true
+blaze-format-core.workspace = true
 blaze-hash.workspace = true
 blaze-hex.workspace = true
 blaze-own.workspace = true

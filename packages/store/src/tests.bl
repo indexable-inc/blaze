@@ -25,6 +25,12 @@ fn two_roots_share_a_nested_file_across_crashes() {
     assert!(io.crash());
     super::with_store(&cx, &parent, &folder, |store| {
         assert_eq!(store.root("current")?, Some(top));
+        let mut bytes = cx.bytes();
+        let super::Value::Tree(tree) = store.get(&top, &mut bytes)? else { return Err(super::Error::Corrupt) };
+        assert_eq!(tree.len(), 2);
+        assert_eq!(tree.entry(0, &mut [0; 16])?.name, "dir");
+        assert_eq!(tree.child("two")?, Some(file));
+        assert_eq!(tree.child("missing")?, None);
         assert_eq!(store.collect()?, 1);
         store.unpin("current")?;
         assert_eq!(store.collect()?, 2);
