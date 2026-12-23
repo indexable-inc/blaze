@@ -17,10 +17,7 @@
 //! a type alias (`type Cache = RefCell<HashMap<..>>;` then a field `Cache` is missed: the rule
 //! sees spellings), and test code.
 //!
-//! Advice by default; a crate falls by the ratchet (the per-crate counts in shared-memo.md, to
-//! be `tools/ratchets/thread-bound-caches.txt`) and, at zero, denies it
-//! (`#![deny(blaze::thread_bound_cache)]`): blaze-ladder, blaze-scope, blaze-typeck and
-//! blaze-cli's engine modules first.
+//! Advice by default. Use `#![deny(blaze::thread_bound_cache)]` to reject it.
 
 use crate::rules::scope_track::matching_angle_close;
 use crate::rules::{Kind, Module, Sink, View};

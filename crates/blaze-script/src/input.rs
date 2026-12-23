@@ -21,8 +21,6 @@
 //! ```
 //!
 //! `FIELDS` is in the struct's order: the fields are read, and so refused, in that order.
-// when bstd::data is released: derive `Input` by reflection (docs/plan/design/scripts.md,
-// "The typed input"); the hand-written `parse` of each script goes.
 
 use std::io::Read;
 

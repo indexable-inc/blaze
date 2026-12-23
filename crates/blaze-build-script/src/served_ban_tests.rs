@@ -1,13 +1,12 @@
 //! The ban of a package walk's inline folder rule (rule 30: served.rs `in_package` is the one
 //! rule; duct-tape audit 2026-11-21, row 21). Three walkers each wrote "a folder named `target`
 //! or starting with `.`, at any depth" and could drift apart, so a module key missed an input or
-//! two walkers keyed one crate two ways. This test fails when a crate's `src/` or the scripts'
-//! sources write that rule inline again: a line naming `"target"` and testing a name's leading
-//! dot.
+//! two walkers keyed one crate two ways. This test fails when a crate's `src/` names
+//! `"target"` and tests a name's leading dot on the same line.
 //!
 //! Exempt by name: walks that are not Cargo package walks (blaze-scope
-//! tests/no_spelled_dollar_crate.rs, parser lexed_str/differential.rs, scripts
-//! toolchain_cut.rs, blaze-shell zoxide.rs interactive `cd` directory lookup), and this file.
+//! tests/no_spelled_dollar_crate.rs, parser lexed_str/differential.rs,
+//! blaze-shell zoxide.rs interactive `cd` directory lookup), and this file.
 //!
 //! Prints `no_package_walk_writes_its_own_rule: N files scanned, 0 uses`.
 //! Control: the same scan over a planted line finds it.
@@ -38,11 +37,10 @@ fn dependency_mounts_cannot_alias_the_served_root() {
     }
 }
 
-const EXEMPT: [&str; 5] = [
+const EXEMPT: [&str; 4] = [
     "served_ban_tests.rs",
     "no_spelled_dollar_crate.rs",
     "differential.rs",
-    "toolchain_cut.rs",
     "zoxide.rs",
 ];
 
@@ -88,7 +86,6 @@ fn no_package_walk_writes_its_own_rule() {
             roots.push(src);
         }
     }
-    roots.push(crates.join("../scripts/src"));
     let mut files = Vec::new();
     sources(roots, &mut files);
     assert!(files.len() > 1000, "the scan saw the workspace's sources: {} files", files.len());

@@ -18,6 +18,7 @@ const commands = .{
     .{ "fast", @import("fast.zig") },
     .{ "foreign", @import("foreign.zig") },
     .{ "gate", @import("gate.zig") },
+    .{ "homes", @import("homes.zig") },
     .{ "host", @import("host.zig") },
     .{ "join", @import("join.zig") },
     .{ "join-check", @import("join_check.zig") },

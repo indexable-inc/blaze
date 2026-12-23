@@ -47,13 +47,6 @@ Rules 21 (keys-cover-every-input), 55 (own-the-language) and 75 (nothing-ambient
     both sides by reflection with no `Debug` bound. `expect_err` / `expect_ok` replace
     `unwrap_err` / `unwrap`.
   - `crates/harness/harness-learn` is ported, and its test-only `Debug` derives are gone.
-- **Ratchets & hard-zero gates.** `host-target-fact` is held at hard zero (no ratchet file); the
-  remaining per-crate lists live in `tools/ratchets/` (`path-by-spelling.txt`,
-  `capability-shadowed.txt`, `core-assert-eq.txt`). They only fall,
-  and a crate with no row is held to 0.
-  - The script spelling.rs (in scripts' bin) counts the findings. The first two lists cover
-    the compiler crates outside tests (and blaze-cli's `engine*.rs` for host facts). The last
-    two cover every member (or every one on bstd), tests too.
 - **std-not-bstd** (`crates/blaze-cli/src/units.rs`). A Rust-edition library in bstd's own
   dependency closure meets `std = "bstd"` without `std-allow-rust` when its root has
   `#![no_std]` and denies `blaze::std_use`. The lint stage then refuses any std or alloc path

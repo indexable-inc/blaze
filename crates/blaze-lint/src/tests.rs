@@ -2196,7 +2196,7 @@ fn allowed_statics_by_crate_and_name() {
     // blaze-cli's alone, D173).
     assert_eq!(found(&only, "#[global_allocator]\nstatic HEAP: Counted<AtomicU64> = Counted::new();", FILE).len(), 1);
     // A path outside `crates/`, or a crate whose name only starts like a row's, has no rows.
-    assert_eq!(statics_of_path("scripts/src/x.rs"), 0);
+    assert_eq!(statics_of_path("utilities/src/x.rs"), 0);
     assert_eq!(statics_of_path("crates/blaze-core-x/src/lib.rs"), 0);
     // The rows are in the key: a file of a crate with rows is not one without.
     assert_ne!(core.key(), FILE.key());

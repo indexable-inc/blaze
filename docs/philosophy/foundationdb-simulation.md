@@ -2,12 +2,14 @@
 status: record
 summary: "Run the whole cluster in one thread with injected failures, and every bug can be replayed."
 date: 2026-12-23
+---
+<!--
 url: https://apple.github.io/foundationdb/testing.html
 author: Apple and the FoundationDB authors
 year: 2026
 principles: [6, 7]
 stance: agree
----
+-->
 # Simulation and Testing
 
 FoundationDB runs a complete cluster inside one deterministic, single-threaded process. Disks,

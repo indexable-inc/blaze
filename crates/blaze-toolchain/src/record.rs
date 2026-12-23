@@ -179,7 +179,7 @@ impl core::fmt::Display for RecordRefused {
             RecordRefused::NotTheId { expected, found } => write!(f, "its BLAKE3 is {found}, not the toolchain id {expected}"),
             RecordRefused::OldForm { found } => write!(
                 f,
-                "a toolchain manifest of form {}, cut by an earlier toolchain_cut (before each unit's implicit sysroot was recorded); this blaze reads {}: cut the toolchain again",
+                "a toolchain manifest of form {} (before each unit's implicit sysroot was recorded); this blaze reads {}: cut the toolchain again",
                 core::str::from_utf8(found).unwrap_or("(not text)"),
                 core::str::from_utf8(MAGIC).unwrap_or("(not text)")
             ),

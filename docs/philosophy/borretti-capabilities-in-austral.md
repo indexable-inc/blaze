@@ -2,12 +2,14 @@
 status: record
 summary: "Linear types give capabilities almost for free, but unsafe code still escapes them."
 date: 2026-12-23
+---
+<!--
 url: https://borretti.me/article/how-capabilities-work-austral/
 author: Fernando Borretti
 year: 2023
 principles: [8]
 stance: agree
----
+-->
 # How Capabilities Work in Austral
 
 A dependency that pads strings should not be able to read your files. In Austral, access comes from

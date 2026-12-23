@@ -71,11 +71,6 @@ about: compiler/library.patch, compiler/src/rust/mono/footprint.zig
 holds: compiler/library.patch has `src/sys/world.rs`
 `std/src/sys/world.rs` in `compiler/library.patch`, installed around each test that `footprint` calls fixed.
 
-## Lean proofs are checked by lean_gate
-about: lean, docs/plan/proofs.md
-holds: scripts/src/bin/lean_gate.rs has `sorry`
-`{"command":"sources"}` needs no Lean. `check` builds the proofs. `write` regenerates docs/plan/proofs.md.
-
 ## LIR passes that emit blocks out of order must patch forward operands
 about: crates/blaze-lir/src/simplify
 holds: crates/blaze-lir/src/simplify/dce.rs has `copy_remapped_with_fixups`
@@ -121,11 +116,6 @@ about: crates/rustc_lexer
 holds: Cargo.toml has `std-vendored-upstream`
 Edits there are lost unless the bump script changes too.
 
-## tools/gate.txt is the only list of checks
-about: scripts
-holds: scripts/src/bin/gate.rs has `const LIST: &str = "tools/gate.txt"`
-Unlisted checks fail the gate.
-
 ## Status regions leak into scrollback, not the visible screen
 about: crates/blaze-screen
 seen: 2026-11-30
@@ -148,7 +138,7 @@ Tried: `--version` stayed at 3.2 ms. macOS process start alone is about 2 ms.
 
 ## The homes checker requires a Cargo.toml even for Zig modules
 about: tools/homes.txt compiler
-holds: scripts/src/bin/homes.rs has `root.join(dir).join("Cargo.toml").is_file()`
+holds: tools/dev/homes.zig has `Cargo.toml`
 For a compiler intrinsic list its consuming crate and put the Zig module path in the last column.
 
 ## Every done extension links to a named Zig test
@@ -201,8 +191,8 @@ about: crates, library, apps, scripts
 holds: Cargo.toml has `"crates/harness/harness"`
 seen: 2026-12-23
 bstd reaches about 80 crates and the older compiler about 100 more. The rest are apps (harness, shell, UI, CAD) and tools.
-All are in one workspace.
-The plan is to delete the older compiler with `scripts/`, and to keep bstd.
+All are in one workspace. `library/` and `scripts/` are gone.
+The plan is to delete the older compiler and to keep bstd.
 
 ## A `zig build` with no CPU time for minutes hangs and does not wait
 about: compiler

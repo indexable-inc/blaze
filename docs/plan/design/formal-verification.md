@@ -6,8 +6,8 @@ unbuilt: [crates/blaze-diff, crates/blaze-diff-mir]
 ---
 # Formal verification: blaze's MIR to Lean
 
-The Lean library models a subset of MIR (`tools/lean/Blaze/Mir`). The [theorem gate](../proofs.md)
-checks statements about Lean definitions. The [sans-IO proofs](proofs-for-sans-io.md) depend
+The Lean library models a subset of MIR (`tools/lean/Blaze/Mir`). The [theorem list](../proofs.md)
+records statements about Lean definitions. The [sans-IO proofs](proofs-for-sans-io.md) depend
 on frozen models. Their correspondence to current Rust is unverified.
 
 The old MIR translator was deleted with the front end. In a full checkout use `git log --all -S'hir-ty-lean' -- '**/Cargo.toml'` to find its removal and inspect the parent revision.
@@ -601,22 +601,19 @@ programs; it is the specification of the Rust pass of the same name.
   `removeDead_refines` is proved with (above). The inliner needs a relation between one frame and two; loop transforms need a
   witness that is not per block.
 
-**The gate** (`scripts/src/bin/lean_gate.rs`) reads `tools/lean/theorems.json` and generates
-[proofs.md](../proofs.md) with each listed statement. The release and manual workflow
-(`.github/workflows/lean.yaml`) builds both packages and audits axioms. The local `check`
-command also runs `sources`. Its checks include
+**The former audit** covered the statements in [proofs.md](../proofs.md). Its checks included
 - `lake build` of `tools/lean/` and of `tools/lean/analysis` (after `lake exe cache get`), and neither log
   may say `declaration uses 'sorry'`;
 - one generated Lean file per package runs `#print axioms` on each listed theorem: it must
   exist and rest on nothing but `propext`, `Classical.choice` and `Quot.sound` (so a `sorry`,
   `native_decide` or a new `axiom` under a listed theorem fails by name);
-- without Lean (`sources`, in the `scripts` job): no Lean source says `sorry`, `admit`,
+- without Lean: no Lean source says `sorry`, `admit`,
   `native_decide`, `decide +native`, `axiom`, `partial def` or `debug.skipKernelTC` outside a
   comment, except where the list’s `allow` names the file and the word. Every listed
   theorem is stated in its module; `tools/lean/analysis/lake-manifest.json` is checked in and pins
   Mathlib at `lakefile.toml`'s commit; proofs.md is current.
 
-The gate does not check that a theorem's statement says what its one line in words says: the
+The audit did not check whether each statement matched its description. The full
 statement is printed in proofs.md so a reader can.
 
 **The trusted base** (what a `(proved: ..)` of rule 57 rests on, beyond what is proved):
@@ -663,7 +660,7 @@ side below is the design to land again.
 
 **What Lean has checked and what nothing has compiled.** `lake build` of `tools/lean/analysis`
 passes with Lean 4.20.0 at commit a36c7907ae: every theorem below is checked by Lean (their
-axioms are printed and held by the gate, above). The Rust side of the same work has never been compiled: the
+axioms were checked in the audit, above). The Rust side of the same work has never been compiled: the
 generated table's wiring into `diff::RULES` and `simplify::REWRITES`, the fix of `powi` at
 `i32::MIN`, `eval::dual` and every new test are written and not built.
 

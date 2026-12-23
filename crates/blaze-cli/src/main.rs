@@ -2774,7 +2774,7 @@ mod tests {
     }
 
     /// The fixture shelf's cfg row for this machine's triple, as the real cut writes one
-    /// (scripts/src/bin/toolchain_cut.rs `target_desc`: rustc's printed cfgs plus the target's
+    /// (rustc's printed cfgs plus the target's
     /// `panic="<strategy>"`, sorted): blaze-world `panic::Cuts::read` refuses a row without the
     /// `panic` atom. The one row every blaze-cli test shelf is cut with.
     pub(crate) const SHELF_CFG: &[(&str, Option<&str>)] = &[("panic", Some("unwind")), ("target_os", Some("macos")), ("unix", None)];

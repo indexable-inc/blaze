@@ -1,7 +1,7 @@
 # tools/homes.txt: the one home of each shared concept (rule 30, one-concept-one-home).
 # Before writing a helper (an encoder, a hash, a matcher, a parser), look here: if its concept
 # has a row, call that home; if the home lacks a form you need, add the form there. A new home
-# adds its row. Held by scripts homes '{"command":"homes-check"}'.
+# adds its row. Checked by dev homes.
 # Rows: <concept> TAB <crate dir> TAB <path::item or module>, sorted by concept, one per concept.
 aarch64 instruction encoding	crates/blaze-enc-a64	blaze_enc_a64
 aarch64 layout patching	crates/blaze-code	blaze_code::a64

@@ -1820,8 +1820,8 @@ mod tests {
         assert!(decode_member_deps(extra.as_slice(), &frame).is_none());
     }
 
-    /// Rule-21 + Rule-23 regression test: switching targets (`-p scripts` -> `-p scripts-release`,
-    /// `--bin docs` -> `--bin homes`) and editing a clean body (`3 deps -> 1 dep`) in the SAME
+    /// Rule-21 + Rule-23 regression test: switching packages and binary targets
+    /// and editing a clean body (`3 deps -> 1 dep`) in the same
     /// store must produce ZERO `TwoValues` collisions across `CrateScope`, `Signature` (`Heads`),
     /// `BodyCheck` (`Bodies`), and `BMD1` (`Units`), while the planted legacy `(task_name, task_out)`
     /// key MUST trigger `TwoValues` on the exact same store.

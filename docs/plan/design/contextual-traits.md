@@ -14,8 +14,8 @@ optimizer sees which impl runs. The cost is one more kind of type, `T via W`, th
 
 ## Today
 
-Each [compilation unit](../../../compiler/src/rust/package/units.zig) takes its
-[edition](../../../compiler/src/rust/edition.zig) from its target or package.
+Each compilation unit in `compiler/src/rust/package/units.zig` takes its
+edition (`compiler/src/rust/edition.zig`) from its target or package.
 
 The native compiler has named impls, `T via W` and `with W { .. }`, with tests that run them. Supertraits
 of a named impl must be written out, and a trait object of a `T via W` is refused. `#[blaze::converts]`

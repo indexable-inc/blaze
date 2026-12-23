@@ -9,7 +9,7 @@
 //!   trait the driver implements: sizes held to their limits before a byte is read, digests
 //!   checked once, a typed [`ToolchainError`] naming the digest and the folder looked in.
 //!
-//! The tool that cuts a toolchain from the tree is the script `scripts/src/bin/toolchain_cut.rs`.
+//! See `crates/blaze-cli-source/src/toolchain/cut.rs` for the workspace cutter.
 
 #![no_std]
 #![forbid(unsafe_code)]

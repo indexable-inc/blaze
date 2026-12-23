@@ -2,12 +2,14 @@
 status: record
 summary: "With enough users, everything a program observably does becomes something somebody relies on."
 date: 2026-12-23
+---
+<!--
 url: https://www.hyrumslaw.com/
 author: Hyrum Wright
 year: 2026
 principles: [1, 2]
 stance: partly
----
+-->
 # Hyrum's Law
 
 The promises of an interface stop mattering once it has many users. They come to rely on its speed,

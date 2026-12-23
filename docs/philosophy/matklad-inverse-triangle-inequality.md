@@ -2,12 +2,14 @@
 status: record
 summary: "A large change is quicker as several small independent ones, once you know where it ends."
 date: 2026-12-23
+---
+<!--
 url: https://matklad.github.io/2025/07/07/inverse-triangle-inequality.html
 author: Alex Kladov (matklad)
 year: 2025
 principles: [1, 9]
 stance: partly
----
+-->
 # Inverse Triangle Inequality
 
 Going through a midpoint is usually faster than going straight there. Split commits, refactors and

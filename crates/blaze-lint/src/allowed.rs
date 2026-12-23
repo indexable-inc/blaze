@@ -1,11 +1,7 @@
 //! The statics D170 C3 and D173 allow, by crate and name: the foreign heap, the profile ring and
 //! the signal handler, "each named and capped". The one table of them: `process-static` reads it
 //! here (a driver gives each file the rows of its crate, [`statics_of_path`], in its
-//! [`crate::Scope`]), and scripts/src/bin/ambient/sansio.rs reads this file's tokens for its
-//! `statics` column (each `AllowedStatic { krate: "..", name: "..", .. }`), so a crate holding
-//! one of the three can reach zero and a fourth static is refused by both. A row is added only
-//! with the change that makes the static one of the three; the script refuses a row whose crate
-//! does not declare that name exactly once outside test code.
+//! [`crate::Scope`]). Add a row only when the static serves one of these roles.
 
 /// Which of the three a static is.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
