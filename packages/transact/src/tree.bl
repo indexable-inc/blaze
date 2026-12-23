@@ -175,15 +175,49 @@ pub struct Change<K,V> {
 }
 
 impl<'a,K: Ord + Copy,V: Copy + Eq> Tree<'a,K,V> {
+    // Both snapshots can have different shapes after a rotation. Find a
+    // shared subtree by its root key, then skip all of its ranks at once.
+    fn unshared(move self, move other: Self) -> impl Iterator<Item=(K,V)> + 'a {
+        let mut rank = 0;
+        core::iter::from_fn(move || {
+            while rank < self.len() {
+                let mut at = self.root;
+                let mut start = 0;
+                while let Some(node) = at {
+                    if rank == start {
+                        let mut candidate = other.root;
+                        while let Some(old) = candidate {
+                            if core::ptr::eq(node, old) {
+                                rank += node.size;
+                                break;
+                            }
+                            if old.pair.0 == node.pair.0 { break; }
+                            candidate = if node.pair.0 < old.pair.0 { old.left } else { old.right };
+                        }
+                        if rank != start { break; }
+                    }
+                    let pivot = start + size(node.left);
+                    if rank == pivot {
+                        rank += 1;
+                        return Some(node.pair);
+                    }
+                    if rank < pivot { at = node.left; }
+                    else { start = pivot + 1; at = node.right; }
+                }
+            }
+            None
+        })
+    }
+
     pub fn changes(move self, move after: Self) -> impl Iterator<Item=Change<K,V>> + 'a {
         let before = self;
         let next = after;
-        let edits = next.iter().filter_map(move |(key, value)| {
+        let edits = next.unshared(before).filter_map(move |(key, value)| {
             let old = before.get(key);
             if old == Some(value) { None }
             else { Some(Change { key, before: old, after: Some(value) }) }
         });
-        edits.chain(before.iter().filter_map(move |(key, value)| {
+        edits.chain(before.unshared(next).filter_map(move |(key, value)| {
             if next.contains(key) { None }
             else { Some(Change { key, before: Some(value), after: None }) }
         }))
@@ -221,4 +255,26 @@ impl<'a,V: Copy> List<'a,V> {
     pub fn len(self) -> usize { self.0.len() }
     pub fn is_empty(self) -> bool { self.0.is_empty() }
     pub fn iter(self) -> impl Iterator<Item=V> + 'a { self.0.values() }
+}
+
+#[test]
+fn shared_subtrees_survive_rotations_in_a_diff() {
+    own::testing::with_arena(|arena| {
+        let mut rows = Tree::new(arena);
+        for key in 0..80 { rows.insert(key, key).unwrap(); }
+        let old = rows;
+        assert_eq!(old.changes(rows).count(), 0);
+        for key in 0..24 { rows.remove(key).unwrap(); }
+        for key in 72..104 { rows.insert(key, key + 1).unwrap(); }
+        let mut seen = Set::new(arena);
+        for edit in old.changes(rows) {
+            assert!(!seen.contains(edit.key));
+            assert_eq!(edit.before, old.get(edit.key));
+            assert_eq!(edit.after, rows.get(edit.key));
+            seen.insert(edit.key).unwrap();
+        }
+        for key in 0..104 {
+            assert_eq!(seen.contains(key), old.get(key) != rows.get(key));
+        }
+    });
 }
