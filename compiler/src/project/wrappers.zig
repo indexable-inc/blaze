@@ -1,12 +1,12 @@
 //! E0308. Recover the whole expression before editing its written bytes.
 const std = @import("std");
-const check = @import("check.zig");
-const syntax = @import("syntax/tree.zig");
-const parse = @import("syntax/parse.zig").parse;
-const tt = @import("names/tt.zig");
+const check = @import("../rust/check.zig");
+const syntax = @import("../rust/syntax/tree.zig");
+const parse = @import("../rust/syntax/parse.zig").parse;
+const tt = @import("../rust/names/tt.zig");
 const A = std.mem.Allocator;
 const S = []const u8;
-const Wrapper = @import("body/stored.zig").Wrapper;
+const Wrapper = @import("../rust/body/stored.zig").Wrapper;
 
 pub fn propose(a: A, f: check.Fault, bytes: S) ![]const check.Fix {
     if (f.wrapper == .none) return &.{};

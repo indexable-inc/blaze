@@ -181,9 +181,9 @@ pub fn diagnose(a: A, w: *Io.Writer, dir: S, name: S, r: check.Report, rows: ?*R
         previous = line.*;
         const f = line.fault.*;
         const proposals = if (f.fixes.len != 0) f.fixes else if (f.wrapper != .none)
-            try @import("../rust/wrappers.zig").propose(a, f, try spot.text.read(a, files.again))
+            try @import("wrappers.zig").propose(a, f, try spot.text.read(a, files.again))
         else
-            try @import("../rust/names/candidates.zig").propose(a, f);
+            try @import("import_fixes.zig").propose(a, f);
         if (proposals.len == 0) continue;
         const source = try spot.text.read(a, files.again);
         const fixes = try a.dupe(check.Fix, proposals);

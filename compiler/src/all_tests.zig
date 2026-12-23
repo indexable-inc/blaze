@@ -146,6 +146,7 @@ comptime {
     _ = @import("project/grants.zig");
     _ = @import("project/host_program.zig");
     _ = @import("project/image_room.zig");
+    _ = @import("project/import_fixes.zig");
     _ = @import("project/inputs.zig");
     _ = @import("project/library_image.zig");
     _ = @import("project/library_names.zig");
@@ -159,6 +160,7 @@ comptime {
     _ = @import("project/settled.zig");
     _ = @import("project/shared.zig");
     _ = @import("project/verdicts.zig");
+    _ = @import("project/wrappers.zig");
     _ = @import("rust/body/check/calls.zig");
     _ = @import("rust/body/check/coroutine.zig");
     _ = @import("rust/body/check/ops.zig");
@@ -264,7 +266,6 @@ comptime {
     _ = @import("rust/names/builtin/input.zig");
     _ = @import("rust/names/builtin/scope.zig");
     _ = @import("rust/names/builtin/special.zig");
-    _ = @import("rust/names/candidates.zig");
     _ = @import("rust/names/cfg.zig");
     _ = @import("rust/names/crate.zig");
     _ = @import("rust/names/defs.zig");
@@ -406,7 +407,6 @@ comptime {
     _ = @import("rust/types/solve/integer.zig");
     _ = @import("rust/types/solve/world.zig");
     _ = @import("rust/types/ty.zig");
-    _ = @import("rust/wrappers.zig");
     _ = @import("store/bundle.zig");
     _ = @import("store/compact_index.zig");
     _ = @import("store/dense.zig");
