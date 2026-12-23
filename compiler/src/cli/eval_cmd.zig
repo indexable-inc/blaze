@@ -58,11 +58,11 @@ const prefix =
     \\    evaluate(root, context, out).map_err(|e| e.to_string())
     \\}
     \\fn evaluate(root: bstd::fs::Dir<bstd::fs::ReadOnly>, context: bstd::Cx, out: bstd::out::Out) -> Result<(), blaze_rows::ShowError> {
-    \\    with dir = root, cx = context {
+    \\    with dir = root, cx = context, out = out {
     \\        Show::show({
     \\
 ;
-const suffix = "\n        }, &out)\n    }\n}\n";
+const suffix = "\n        })\n    }\n}\n";
 const wrapper_lines = blk: {
     @setEvalBranchQuota(10000);
     break :blk std.mem.count(u8, prefix, "\n");
@@ -199,7 +199,7 @@ test "eval binds the read-only root and context around the unmodified cell" {
     try t.expectEqualStrings(prefix ++ expr ++ suffix, files[1].text);
     try t.expectEqual(1, std.mem.count(u8, prefix, "Io::native("));
     try t.expect(std.mem.indexOf(u8, prefix, ".root().read_only()") != null);
-    try t.expect(std.mem.indexOf(u8, prefix, "with dir = root, cx = context") != null);
+    try t.expect(std.mem.indexOf(u8, prefix, "with dir = root, cx = context, out = out") != null);
     for ([_]S{ "crates/blaze-rows/Cargo.toml", "crates/blaze-rows/src/lib.rs", "crates/blaze-rows/src/code.rs", "crates/blaze-rows/src/query.rs", "crates/blaze-rows/src/files.rs", "crates/blaze-std/Cargo.toml", "crates/blaze-std/src/fs.rs" }) |path| {
         for (files[2..]) |file| {
             if (common.eq(path, file.path)) {
@@ -223,7 +223,18 @@ test "eval keys every generated file and the compiler version" {
     try t.expectEqualSlices(u8, &id, &try key(a, try generate(a, "ls_all()"), "a"));
     try t.expect(!common.eq(&id, &try key(a, try generate(a, "2"), "a")));
     try t.expect(!common.eq(&id, &try key(a, files, "b")));
-    // Check the full ordered input once, without rehashing bstd for each file.
+    // Mutate each input on a small cell, then check the whole bundle in one pass.
+    const sample = try a.dupe(File, files[0..7]);
+    const original = try key(a, sample, "a");
+    for (sample) |*file| {
+        const saved = file.*;
+        file.text = "changed";
+        try t.expect(!common.eq(&original, &try key(a, sample, "a")));
+        file.* = saved;
+        file.path = "elsewhere";
+        try t.expect(!common.eq(&original, &try key(a, sample, "a")));
+        file.* = saved;
+    }
     const parts = try a.alloc(S, 1 + 2 * files.len);
     parts[0] = "a";
     var at: usize = 1;

@@ -579,7 +579,7 @@ pub fn run(io: Io, given: RunOptions, args: []const S, w: *Io.Writer) !u8 {
     try w.flush();
     const started: []const S = if (others and !given.restricted) &.{"."} else &.{};
     return confined.run(a, io, .{
-        .package = if (made.alone) null else made.dir,
+        .package = if (made.alone or given.restricted) null else made.dir,
         .keep = others,
         .read = try std.mem.concat(a, S, &.{ started, given.read }),
         .write = given.write,

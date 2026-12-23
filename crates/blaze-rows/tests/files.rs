@@ -218,3 +218,14 @@ fn walk_never_follows_a_link_outside_the_grant() {
         check(failed.to_string().contains("src/escape"));
     }
 }
+
+#[test]
+fn path_prefix_is_text_and_the_query_keeps_its_directory() {
+    let (_, cx, dir) = fixture();
+    let query = with dir = dir {
+        ls(&Path::new("src").unwrap()).r#where(|f| f.path.as_str().starts_with("src/b"))
+    };
+    check(query.explain() == "list src with sizes\nkeep path starts with \"src/b\"");
+    let rows = with cx = cx { query.run().unwrap() };
+    check(names(rows) == ["b.rs"]);
+}
