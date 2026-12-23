@@ -106,7 +106,7 @@ fn sources(dir: &Path, into: &mut Vec<PathBuf>) {
 /// Packages without a capability of their own that still run beside one.
 const ALSO: [&str; 2] = ["parallel", "sandbox"];
 
-/// The walk finds the packages itself: one that makes a capability from a world (`need(io: &Io)`)
+/// The walk finds the packages itself: one that names a capability it may be `Missing`
 /// is held to the rule from its first day, wherever it is.
 #[test]
 fn no_file_but_the_backends_names_a_reach() {
@@ -131,7 +131,7 @@ fn no_file_but_the_backends_names_a_reach() {
                 continue;
             }
             let text = std::fs::read_to_string(path).expect("a source file is UTF-8");
-            offers |= text.contains("fn need(io: &Io)");
+            offers |= text.contains("capability: \"");
             texts.push((file, text));
         }
         if offers {
