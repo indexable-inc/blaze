@@ -49,8 +49,9 @@ pub fn checkWithChoices(a: A, ts: ty.Types, q: anytype, b: *const h.Body, cache:
 
 pub const Left = union(enum) { errors: []const T, faults: []const t.Fault };
 /// The errors that leave the body of a function, or what is wrong with it.
-pub fn leaving(a: A, ts: ty.Types, q: anytype, b: *const h.Body, cache: *types.solve.Cache) !Left {
+pub fn leaving(a: A, ts: ty.Types, q: anytype, b: *const h.Body, cache: *types.solve.Cache, choices: *Choices) !Left {
     var c = try initContext(a, ts, q, b, cache);
+    c.choices = choices;
     var found: Leaving = .{};
     c.leaving = &found;
     const errors: []const T = if (c.run()) |_| found.types(&c) catch |err| blk: {

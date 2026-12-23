@@ -31,9 +31,6 @@ const Closure = @import("../items/signature.zig").Closure;
 const CrateDatabase = @import("../items/mod.zig").CrateDatabase;
 const Worker = CrateDatabase.Worker;
 const Solved = @import("../types/solve/root.zig").Cache;
-const lower = @import("lower/mod.zig").lower;
-const checkCached = @import("check/mod.zig").checkCached;
-const leaving = @import("check/mod.zig").leaving;
 const Left = @import("check/mod.zig").Left;
 const error_set = @import("../items/error_set.zig");
 const lowering = @import("lower/mod.zig");
@@ -443,9 +440,7 @@ fn spelled(q: *Worker, ts: ty.Types, d: Def, faults: []const typed.Fault) A.Erro
 }
 
 fn leave(a: A, ts: ty.Types, q: *Worker, d: Def, solved: *Solved) anyerror!Left {
-    const h = try a.create(hir.Body);
-    h.* = try lower(a, q.bodySource(d), d, q.db.symbols);
-    return leaving(a, ts, q, h, solved);
+    return analyze(.errors, a, ts, q, d, solved);
 }
 
 /// The errors that the body of `d` returns, as one type: what `_` in its `Result<T, _>` stands for.
@@ -526,6 +521,11 @@ fn held(db: *CrateDatabase, row: usize) ?*Checked.Kept {
 }
 
 pub fn run(a: A, ts: ty.Types, q: *Worker, d: Def, solved: *Solved) anyerror!Checked.Body {
+    return analyze(.body, a, ts, q, d, solved);
+}
+
+const Purpose = enum { body, errors };
+fn analyze(comptime purpose: Purpose, a: A, ts: ty.Types, q: *Worker, d: Def, solved: *Solved) anyerror!(if (purpose == .body) Checked.Body else Left) {
     const home = q.bodySource(d);
 
     const h = try a.create(hir.Body);
@@ -535,6 +535,10 @@ pub fn run(a: A, ts: ty.Types, q: *Worker, d: Def, solved: *Solved) anyerror!Che
     while (true) {
         choices.pending.clearRetainingCapacity();
         h.* = try lowering.lowerWithChoices(a, home, d, home.symbols, &choices);
+        if (purpose == .errors) return checking.leaving(a, ts, q, h, solved, &choices) catch |err| {
+            if (err == error.RelowerBody) continue;
+            return err;
+        };
         const result = checking.checkWithChoices(a, ts, q, h, solved, &choices) catch |err| {
             if (err == error.RelowerBody) continue;
             return err;
