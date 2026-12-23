@@ -375,3 +375,107 @@ pub fn open<'a>(
     }
     Ok(Open::Ready(super::Snapshot { head, read, rows: &rows[..n], concurrent }))
 }
+
+/// Last write, including removal. The returned digest identifies the
+/// transaction and the record contains the author's explanation.
+pub fn why(cx: &Cx, store: &Store<'_>, head: Root, id: Id) -> Result<Option<(Digest, Record)>, Error> {
+    let mut cursor = head;
+    let mut buf = cx.bytes();
+    let mut name = [0; 32];
+    let key = blaze_hex::encode_array_str(&id.to_be_bytes(), mut name);
+    while let Some(at) = cursor {
+        let log = record(cx, store, at)?;
+        let blaze_store::Value::Tree(tree) = store.get(&log.changes, mut buf)? else {
+            return Err(Error::Corrupt);
+        };
+        if tree.child(key)?.is_some() { return Ok(Some((at, log))); }
+        cursor = log.parent;
+    }
+    Ok(None)
+}
+
+/// Check oldest first. A pass after a failure must not hide the first
+/// failure. Errors from the runner are inconclusive and stop the search.
+pub fn first_failure(
+    cx: &Cx, store: &Store<'_>, head: Root,
+    move mut passes: impl FnMut(Digest, Index) -> Result<bool, Error>,
+) -> Result<Root, Error> {
+    let mut history = blaze_own::Vec::new_in(cx.frame());
+    let mut cursor = head;
+    while let Some(at) = cursor {
+        history.try_push(at).map_err(|_| Error::Scratch)?;
+        cursor = record(cx, store, at)?.parent;
+    }
+    while let Some(at) = history.pop() {
+        if !passes(at, index(cx, store, Some(at))?)? { return Ok(Some(at)); }
+    }
+    Ok(None)
+}
+
+pub struct Difference {
+    pub id: Id,
+    pub before: Option<super::Value>,
+    pub after: Option<super::Value>,
+}
+
+/// Skip equal subtrees. If a split moved, compare each leaf of that
+/// region against the other index, emitting additions only on pass two.
+fn compare(
+    cx: &Cx, store: &Store<'_>, at: Digest, other: Index, additions: bool, depth: usize,
+    emit: &mut impl FnMut(Difference) -> Result<(), Error>,
+) -> Result<(), Error> {
+    if depth > 128 { return Err(Error::Corrupt); }
+    if other.root == Some(at) { return Ok(()); }
+    let (a, right) = page(cx, store, at)?;
+    if let Some(b) = right {
+        let mut left = other;
+        let mut high = other;
+        if let Some(root) = other.root {
+            let (first, second) = page(cx, store, root)?;
+            if let Some(last) = second {
+                if first.0 == a.0 && last.0 == b.0 {
+                    left.root = Some(first.1);
+                    high.root = Some(last.1);
+                }
+            }
+        }
+        compare(cx, store, a.1, left, additions, depth + 1, mut emit)?;
+        return compare(cx, store, b.1, high, additions, depth + 1, mut emit);
+    }
+    let here = decode(cx, store, a.1)?;
+    let there = other.get(cx, store, a.0)?;
+    let (before, after) = if additions { (there, here) } else { (here, there) };
+    if before != after && before.is_none() == additions {
+        emit(Difference { id: a.0, before, after })?;
+    }
+    Ok(())
+}
+
+pub fn diff(
+    cx: &Cx, store: &Store<'_>, before: Index, after: Index,
+    move mut emit: impl FnMut(Difference) -> Result<(), Error>,
+) -> Result<(), Error> {
+    if let Some(root) = before.root { compare(cx, store, root, after, false, 0, mut emit)?; }
+    if let Some(root) = after.root { compare(cx, store, root, before, true, 0, mut emit)?; }
+    Ok(())
+}
+
+/// Submit the returned inverse with read = Some(target). Normal proposal
+/// conflict detection protects every later write, even a change back.
+pub fn undo<'a>(
+    cx: &Cx, store: &Store<'_>, target: Digest, changes: &'a mut [super::Change],
+) -> Result<&'a [super::Change], Error> {
+    let log = record(cx, store, target)?;
+    let previous = index(cx, store, log.parent)?;
+    let mut n = 0;
+    diff(cx, store, index(cx, store, Some(target))?, previous, |d: Difference| {
+        let edit = match d.after {
+            Some(v) => super::Edit::Put(v),
+            None => super::Edit::Remove,
+        };
+        *changes.get_mut(n).ok_or(Error::Scratch)? = super::Change { id: d.id, edit };
+        n += 1;
+        Ok(())
+    })?;
+    Ok(&changes[..n])
+}
