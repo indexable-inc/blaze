@@ -159,7 +159,7 @@ pub const Node = union(enum(u8)) {
     /// `ty` is absent for untyped closure parameters. A function declared without
     /// parameter names in edition 2015 has no pattern.
     /// `mut` and `move` before the pattern are `mode`, not part of the pattern.
-    param: struct { attrs: List, pat: Index, ty: Index, mode: Mode = .rust, code: enum(u32) { no, yes } = .no },
+    param: struct { attrs: List, pat: Index, ty: Index, default: Index = .none, mode: Mode = .rust, code: enum(u32) { no, yes } = .no },
     /// `a` or `a.b` in `-> &T from a, b.c`: the parameter, or its field, that the result borrows from.
     from_source: struct { name: Token, field: OptToken },
     /// `self`, `mut self`, `&'a mut self` or `self: ty`.
