@@ -2358,7 +2358,7 @@ pub fn fromDatabase(a: A, db: *DB, root: *const names.Crate, workers: ?*work.Wor
     if (out.cell) |cell| return cell.make(&queue, workers);
     if (out.inspect_roots) |roots| {
         for (roots) |d| {
-            if ((try q.generics(d)).count() == 0) try queue.seed(d);
+            if (!has(q, d, .rustc_comptime)) try queue.seedConcrete(d);
         }
         if (queue.jobs.items.len != 0) try queue.finish(workers);
         return;

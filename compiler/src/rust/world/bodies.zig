@@ -725,7 +725,12 @@ pub const Bodies = struct {
                         if (r.wants(.check)) try b.detail(owner, block.origin, .{ .check = .{
                             .operation = if (x.message == .overflow) @tagName(x.message.overflow) else @tagName(x.message),
                             .state = .stays,
-                            .reason = if (flows.proves(b.q, body.owner, b.o.c.options.edition)) "flow could not establish the condition" else "edition retains runtime checks",
+                            .reason = if (x.message == .bounds and @hasDecl(@import("root"), "keep_bounds") and @import("root").keep_bounds)
+                                "audit build retains bounds checks"
+                            else if (flows.proves(b.q, body.owner, b.o.c.options.edition))
+                                "flow could not establish the condition"
+                            else
+                                "edition retains runtime checks",
                         } });
                         if (!r.wants(.effect)) continue;
                     }
