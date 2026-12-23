@@ -69,7 +69,7 @@ one that passed. `dev land` tells each author when `main` fails.
 
 The labels `ci:windows`, `ci:macos`, `ci:linux` (or `ci:linux-arm64`, `ci:linux-x86_64`) and `ci:all`
 run the full suite on those systems before the merge. Use one for a change that is likely to break a
-system you cannot test.
+system you cannot test. Add `ci:archive` to build and smoke-test the release archives on every target without publishing them.
 
 A change of only Markdown, images or PDFs at the root or under `docs/` or `.agents/` runs nothing. On
 `main` that is judged from the last commit that passed, so a skipped commit is never missed. A list of
