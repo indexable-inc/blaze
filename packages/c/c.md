@@ -6,7 +6,9 @@ The proposed call is `let posix = c.import("unistd.h", "sys/socket.h", for: targ
 It needs a compile-time function returning a namespace with type members.
 A schema reader could similarly return `events.Message` and `events.decode`.
 
-The existing [import function](src/import.bl) drives a declaration provider.
+Use `Request::from_headers` to pass ordered header paths directly to the
+[import function](src/import.bl). It drives a declaration provider and
+returns a record. `members()` exposes typed rows without rendering source.
 The old macro grammar is a request parser. Neither form is wired into name
 resolution. [Aro](src/front/aro/mod.bl) preprocesses includes, tracks packing
 and parses syntax. It still needs to resolve typedefs, compute target record

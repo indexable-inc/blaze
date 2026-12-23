@@ -14,7 +14,7 @@
 //! | [`key`] | the request key (from text, before the work), the read list and the import key |
 //! | [`front`] | the seam: [`CFrontEnd`], a machine that asks for file texts by effect and yields declarations |
 //! | `front::aro` (feature `aro`) | C preprocessing and parsing into a syntax tree |
-//! | [`import`] | the import machine over a front end, and [`import::import`], what the expansion side calls |
+//! | [`import`] | the import machine over a front end, and [`import::import`], the function returning typed declarations |
 //! | [`render`] | a record to Rust text, with each declaration it could not render as a [`Finding`] |
 //! | [`differ`] | the first difference between two records of one request, for the differential test |
 //!
@@ -102,7 +102,7 @@ pub use grammar::{
     Pattern, Request, Tok, TokKind, parse,
 };
 pub use import::{
-    Expansion, Files, Import, ImportEffect, ImportError, ImportEvent, ImportOpts, ImportState, Imported, import,
+    Files, Import, ImportEffect, ImportError, ImportEvent, ImportOpts, ImportState, Imported, import,
 };
 pub use key::{
     CAbi, CDataModel, CDialect, CSafetyMode, CTarget, Endian, ImportKey, KeyInputs, Read, ReadList, ReadsError, ReadsOpenError, ReadsView,
