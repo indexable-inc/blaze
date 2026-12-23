@@ -130,7 +130,7 @@ fn accepted(c: anytype, tr: Def, left: T) !?T {
 }
 
 pub fn between(c: anytype, tr: Def, left: T, right: T) !T {
-    return c.ts.make(.{ .is_trait = .{ .trait = tr, .args = try c.ts.list(&.{ .of(.ty, left), .of(.ty, right) }), .regions = 0, .constness = .not, .polarity = .positive } });
+    return c.ts.traitGoal(tr, try c.ts.list(&.{ .of(.ty, left), .of(.ty, right) }));
 }
 
 /// Whether `e` itself is changed. What a `*` above it reads the pointer from starts shared: that `*` then asks for

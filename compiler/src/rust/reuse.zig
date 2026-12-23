@@ -23,7 +23,7 @@ const List = std.ArrayList;
 
 /// Topics of a definition in a step: see `Reads.width`.
 pub const width = cache.Table.width + 1;
-const version = 2;
+const version = 3;
 
 const Kind = enum(u3) { fact, bucket, node, step, unit, piece };
 /// The same in the graph of a check and in its file.

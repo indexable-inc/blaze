@@ -209,7 +209,7 @@ const Reveal = struct {
 };
 
 /// What item queries ask of the parts above them.
-pub const above: DB.Above = .{ .checked = &bodies.compute, .graph = &graphs.compute, .revealed = &bodies.revealed, .closures = &bodies.closures, .opaques = &bodies.opaques, .held = &@import("../flow/held.zig").compute, .constant = &constantOf, .left = &leftOf, .literal = &@import("literal.zig").evaluate, .judge = &@import("judge.zig").judge, .keeps = &graphs.keeps, .dismiss = &record.Store.dismiss };
+pub const above: DB.Above = .{ .checked = &bodies.compute, .graph = &graphs.compute, .revealed = &bodies.revealed, .errors = &bodies.errors, .closures = &bodies.closures, .opaques = &bodies.opaques, .held = &@import("../flow/held.zig").compute, .constant = &constantOf, .left = &leftOf, .literal = &@import("literal.zig").evaluate, .judge = &@import("judge.zig").judge, .keeps = &graphs.keeps, .dismiss = &record.Store.dismiss };
 
 fn constantOf(q: *DB.Worker, d: Def, args: T) A.Error!Answer {
     return (Queue.evaluator(q) catch return error.OutOfMemory).constant(d, args, null);
@@ -853,7 +853,7 @@ pub const Queue = struct {
         var table = types.infer.Table.codegen(self.scratch, self.ts);
         defer table.deinit();
         var solver = types.solve.Solver(*DB.Worker).init(self.q, &table, &self.solve_cache, T.no_args);
-        const goal = try self.ts.make(.{ .is_trait = .{ .regions = 0, .polarity = .positive, .constness = .not, .trait = lang, .args = try self.ts.list(&.{.of(.ty, t)}) } });
+        const goal = try self.ts.traitGoal(lang, try self.ts.list(&.{.of(.ty, t)}));
         return switch ((try solver.prove(goal)).status) {
             .yes => true,
             .no => false,
