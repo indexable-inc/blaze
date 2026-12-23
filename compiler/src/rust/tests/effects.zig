@@ -234,8 +234,12 @@ test "rust.ext_effects source line query follows a call result" {
     var query: mono.OrderQuery = .{ .function = 0, .file = "entry.rs", .left = 9, .right = 10 };
     var product: mono.Product = .{ .order = &query };
     try rust.compile.single(arena.allocator(), src, null, &product);
-    try std.testing.expect(query.answer == .ordered);
-    const path = query.answer.ordered;
+    const answer = try @import("../../ir/opt/effects.zig").explain(arena.allocator(), &product.module, &query.traced.?, query.lines, query.left, query.right, .{
+        .rows = product.effects,
+        .capabilities = product.capabilities,
+    });
+    try std.testing.expect(answer == .ordered);
+    const path = answer.ordered;
     try std.testing.expectEqual(9, query.lines[path[0].before]);
     try std.testing.expectEqual(10, query.lines[path[path.len - 1].after]);
 }

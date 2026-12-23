@@ -107,8 +107,6 @@ pub const FunctionRef = struct {
     }
 };
 
-const ordering = @import("../../ir/opt/effects.zig");
-
 /// Ask about one source instance in the root crate. Instruction numbers
 /// in the answer index lines, before any loop or layout rewrites.
 pub const OrderQuery = struct {
@@ -117,7 +115,10 @@ pub const OrderQuery = struct {
     left: u32,
     right: u32,
     lines: []const u32 = &.{},
-    answer: ordering.Answer = .missing_line,
+    /// The instance as it was lowered, for `ir/opt/effects.zig` to answer from. Null when the
+    /// source has no such instance. This file must not reach the optimizer, or each edit of a
+    /// pass would empty the caches.
+    traced: ?ssa.Function = null,
 
     fn line(query: OrderQuery, root: *const names.Crate, origin: hir.Origin) !u32 {
         const spot = try root.find(origin.place, @backingInt(origin.token)) orelse return 0;
@@ -125,7 +126,7 @@ pub const OrderQuery = struct {
     }
 
     fn ask(query: *OrderQuery, queue: *Queue) !void {
-        query.answer = .missing_line;
+        query.traced = null;
         query.lines = &.{};
         const root = queue.root orelse return;
         const id = query.function;
@@ -156,12 +157,9 @@ pub const OrderQuery = struct {
             .terminators = terms,
             .out = &map,
         });
-        defer f.deinit(a);
+        errdefer f.deinit(a);
         query.lines = try map.dense.toOwnedSlice(a);
-        query.answer = try ordering.explain(a, &queue.out.module, &f, query.lines, query.left, query.right, .{
-            .rows = queue.out.effects,
-            .capabilities = queue.out.capabilities,
-        });
+        query.traced = f;
     }
 };
 
