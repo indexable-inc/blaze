@@ -29,6 +29,8 @@ pub const LONGEST: usize = 16;
     message = "`{Self}` cannot be drawn in the allocator `{A}`: it is not `blaze_sim::AnyIn<{A}>`",
     note = "implement `AnyIn<A>` using `<Self as blaze_sim::Any>::any(tape, label)` for allocator-free types or draw each field with `AnyIn::any_in(tape, label, alloc.clone())`"
 )]
+// A crate may rely on a type of another crate not being drawn: blaze-entry's capabilities are not.
+#[fundamental]
 pub trait AnyIn<A: Allocator>: Sized {
     fn any_in(tape: &Tape, label: &'static str, alloc: A) -> Self;
 }

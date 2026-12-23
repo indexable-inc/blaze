@@ -12,7 +12,8 @@ fn wrap(a: A, src: *S, comptime signature: S, comptime body: S) !void {
     src.* = try std.mem.replaceOwned(u8, a, src.*, head, head ++ "\nuse crate::__blaze_effects::{self as log, Act};\n" ++ body ++ "\n}\nfn observed_" ++ head[at..]);
 }
 
-pub fn source(a: A, file: S, input: S) !S {
+pub fn source(a: A, path: S, input: S) !S {
+    const file = try @import("../rust/paths.zig").slashed(a, path);
     var src = input;
     if (std.mem.endsWith(u8, file, "/std/src/lib.rs")) {
         return std.mem.concat(a, u8, &.{ input, "\n", @embedFile("live_effects.bl") });
