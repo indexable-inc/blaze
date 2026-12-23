@@ -512,7 +512,7 @@ pub const Queue = struct {
                 .info => try info.write(q, active, dst, t),
                 .size => try info.size(q, active, dst, t),
                 .signed => {
-                    if (dst.t != .bool) return error.InvalidIntrinsic;
+                    if (dst.t != T.bool) return error.InvalidIntrinsic;
                     try active.write(dst, @intFromBool(try info.signed(q.ts, t)));
                 },
                 .vtable => {

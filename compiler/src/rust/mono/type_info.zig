@@ -27,7 +27,7 @@ pub fn option(frame: *Frame, dst: Slot, some: bool) !?Slot {
 
 pub fn size(queue: anytype, frame: *Frame, dst: Slot, t: ty.Term) !void {
     if (try option(frame, dst, try queue.layout.metadata(t) == .none)) |value| {
-        if (value.t != .usize) return error.GapTypeInfo;
+        if (value.t != ty.Term.prim(.usize)) return error.GapTypeInfo;
         try frame.write(value, (try queue.layout.get(t)).size);
     }
 }
@@ -102,7 +102,7 @@ pub fn write(queue: anytype, frame: *Frame, dst: Slot, t: ty.Term) !void {
         const id = try field(frame, tr, 0, 2);
         const flag = try field(frame, tr, 1, 2);
         const layout = try frame.shape(id.t);
-        if (layout.size != 16 or flag.t != .bool) return error.GapTypeInfo;
+        if (layout.size != 16 or flag.t != ty.Term.bool) return error.GapTypeInfo;
         try frame.mem.write(id.address, 16, layout.alignment, try queue.typeId(singleton));
         try frame.write(flag, @intFromBool(auto));
     }
