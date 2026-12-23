@@ -38,7 +38,7 @@ never surely. Here there is nothing to win back.
 - `fn f(..) yields T` is a loop with a hole. `yield v` runs the body with `v`. It has a value only where the body gives one back.
 - `break`, `return` and `?` in the body leave `f` too. Its owned values end in the usual order, as for a `return` at that `yield`.
 - What is yielded may borrow from `f`. The borrow ends with the body's turn. So a walk may lend the same buffer each time, and may lend `mut` rows one after the other.
-- `f` has its own effects, the loop has those of `f` and of the body.
+- `yields T` is an effect, one kind of [asking the caller](/compiler/design/asking.md), and `for` answers it. So `f` has its own effects, and the loop has those of `f` and of the body.
 - `map`, `filter`, `take`, `flatten`, `enumerate` and `chain` are functions of this kind, each a few lines. `sum`, `any`, `position` and `fold` are ordinary loops over one.
 - A function that yields in several places, or calls itself, need not repeat a large body. The compiler decides, as for each inline order. The program does not say.
 

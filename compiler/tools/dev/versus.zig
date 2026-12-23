@@ -11,10 +11,11 @@ pub const usage =
     \\dev versus [SUITE...] [--blood DIR] [--blaze EXE] [--runs N] [--tsv FILE]
     \\  Builds Blaze's and each rival's program of every workload, requires the same output, measures both and
     \\  prints one table, the worst loss first. Without SUITE all of them. Apple Silicon only.
+    \\  For a new compiler: dev versus --blaze EXE --runs 1 >TABLE
     \\  --blood DIR   holds x/ (the unpacked release) and src/ (the source at its tag). Default: ~/.blaze/versus/blood,
     \\                fetched once. Either way the checksums in versus.zig must match.
     \\  --blaze EXE   default compiler/zig-out/bin/blaze
-    \\  --runs N      timed runs for each side, alternating, 5 or more. Default 5.
+    \\  --runs N      timed runs for each side, alternating. Default 5. With fewer nothing counts as won.
     \\  --tsv FILE    every number behind the table
     \\  Exit 0: every workload was measured and Blaze won each. Otherwise 1.
     \\
@@ -30,6 +31,8 @@ const pin = .{
     .commit = "aca318dd3399d2e5fd63f1c4ac201eb34419c615",
 };
 
+/// A median of fewer says too little to call a win.
+const enough_runs = 5;
 /// The work must be this many times what starting the program costs.
 const least_work = 20;
 /// Twice the input must give at least this many times the instructions.
@@ -132,7 +135,7 @@ fn options(d: *Dev, argv: []const S) !Options {
             found.tsv = argv[i];
         } else if (r.eql(arg, "--runs")) {
             found.runs = std.fmt.parseUnsigned(usize, argv[i], 10) catch return error.Usage;
-            if (found.runs < 5) return error.Usage;
+            if (found.runs == 0) return error.Usage;
         } else return error.Usage;
     }
     found.suites = suites.items;
@@ -165,8 +168,10 @@ pub fn run(d: *Dev, argv: []const S) !r.Exit {
         try results.append(d.a, try bench.compare(row));
     }
     std.mem.sort(Result, results.items, {}, Result.worse);
-    try print(d, results.items);
+    const compiler = try digest(d, &.{try d.read(bench.blaze)});
+    try print(d, results.items, asked.runs, compiler[0..12]);
     if (asked.tsv) |name| try d.write(name, try numbers(d, results.items));
+    if (asked.runs < enough_runs) return .fail;
     for (results.items) |result| if (!result.wins()) return .fail;
     return .ok;
 }
@@ -484,26 +489,34 @@ fn hundredths(log: S) !u64 {
     return whole * 100 + part;
 }
 
-fn print(d: *Dev, results: []const Result) !void {
+fn print(d: *Dev, results: []const Result, runs: usize, compiler: S) !void {
     var won: usize = 0;
+    var fewer: usize = 0;
     var measured: usize = 0;
     var missing: usize = 0;
     for (results) |result| {
         won += @intFromBool(result.wins());
+        if (result.ratio(.cycles)) |cycles| fewer += @intFromBool(cycles < 1);
         measured += @intFromBool(result.outcome == .sides);
         missing += @intFromBool(result.outcome == .fault and result.outcome.fault == .missing);
     }
-    try d.say("Blaze wins {d} of {d} workloads. {d} are measured, {d} have no program of ours yet, {d} failed.\n", .{ won, results.len, measured, missing, results.len - measured - missing });
-    try d.say("Each number is Blaze's divided by the rival's: more than 1 is a loss. A win needs less of cycles, instructions, memory and size.\n\n", .{});
-    try d.say("| suite | workload | rival | cycles | instructions | peak memory | program size | start | wall | |\n|---|---|---|---:|---:|---:|---:|---:|---:|---|\n", .{});
+    try d.say("{d} of {d} workloads are measured with equal output, {d} have no program of ours yet, {d} failed.\n", .{ measured, results.len, missing, results.len - measured - missing });
+    try d.say("Blaze needs fewer cycles in {d} of them. ", .{fewer});
+    if (runs < enough_runs) {
+        try d.say("Nothing counts as won: {d} is too few runs.\n", .{runs});
+    } else try d.say("It wins {d}, with less of cycles, instructions, memory and program size.\n", .{won});
+    try d.say("The median of {d} runs for each side, alternating. The compiler's SHA-256 starts with {s}. Ratios above 1 are losses.\n\n", .{ runs, compiler });
+    try d.say("| suite | program | cycles, M: Blaze | rival | behind (cycles) | instructions | memory, MB | program, MB | start | wall | |\n|---|---|---:|---:|---:|---:|---:|---:|---:|---:|---|\n", .{});
     for (results) |result| {
         const row = result.row;
-        try d.say("| {s} | {s} | {s} |", .{ row.suite, row.name, row.who });
+        try d.say("| {s} | {s} |", .{ row.suite, row.name });
         switch (result.outcome) {
-            .fault => |fault| try d.say(" | | | | | | **{s}** {s} |\n", .{ fault.text(), result.note }),
-            .sides => {
-                for ([_]Metric{ .cycles, .instructions, .memory, .size, .start, .wall }) |metric| try d.say(" {d:.2} |", .{result.ratio(metric).?});
-                try d.say(" {s}{s} |\n", .{ if (result.wins()) "win. " else "", result.note });
+            .fault => |fault| try d.say(" | | | | | | | | **{s}** {s} |\n", .{ fault.text(), result.note }),
+            .sides => |sides| {
+                const million = 1e6;
+                try d.say(" {d:.0} | {s} {d:.0} | **{d:.2}x** | {d:.2}x |", .{ sides[0].numbers.get(.cycles) / million, row.who, sides[1].numbers.get(.cycles) / million, result.ratio(.cycles).?, result.ratio(.instructions).? });
+                for ([_]Metric{ .memory, .size }) |metric| try d.say(" {d:.1} / {d:.1} |", .{ sides[0].numbers.get(metric) / million, sides[1].numbers.get(metric) / million });
+                try d.say(" {d:.2}x | {d:.2}x | {s}{s} |\n", .{ result.ratio(.start).?, result.ratio(.wall).?, if (runs >= enough_runs and result.wins()) "win. " else "", result.note });
             },
         }
     }
