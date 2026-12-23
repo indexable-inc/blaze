@@ -288,6 +288,39 @@ test "rust.syntax lazy ranges reparse independently and enforce statement bounda
     }
 }
 
+test "rust.syntax using and where preserve both hidden parameters and bounds in either order" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const s = try a.create(symbols.Symbols);
+    try s.init(a);
+    defer s.deinit();
+    const lex = @import("source.zig").lex;
+    const input = try lex(a, s,
+        \\fn f<T>(x:T) -> T using alloc: Alloc<'_> where T: Clone { x }
+        \\fn g<T>(x:T) -> T where T: Clone using alloc: Alloc<'_> { x }
+        \\fn h<T>(x:T) -> T using alloc: Alloc<'_>, where T: Clone, { x }
+    , .blaze);
+    const expect = std.testing.expectEqual;
+    for ([_]bool{ false, true }) |full| {
+        const parsed = try run(a, &input, .file, 0, full);
+        const tree = &parsed.tree;
+        try expect(0, tree.errors.items.len);
+        const list = tree.list(tree.as(.root, .none).items);
+        try expect(3, list.len);
+        for (list) |item| {
+            const f = tree.as(.item_fn, item);
+            try expect(2, f.params.len);
+            try expect(1, tree.hidden(f, tree.list(f.params)));
+            const g = tree.as(.generics, f.generics);
+            try expect(1, g.params.len);
+            try expect(1, g.where_.len);
+        }
+    }
+    const twice = try lex(a, s, "fn f<T>() where T: X using a: A where T: Y {}", .blaze);
+    try expect(1, (try parseFull(a, &twice)).tree.errors.items.len);
+}
+
 test "rust.syntax editions and unstable item and expression forms" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();

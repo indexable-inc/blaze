@@ -14,7 +14,7 @@ const A = std.mem.Allocator;
 const Shapes = @import("check/shapes.zig").Shapes;
 
 /// How one binding type provides the context of one value type.
-const Way = struct { callee: Ty, context: Ty, by: ?g.BorrowKind, deref: bool };
+const Way = struct { callee: ?Ty = null, context: Ty, by: ?g.BorrowKind, deref: bool };
 const Key = struct { value: Ty, binding: Ty };
 /// Null when the same binding provides two contexts.
 pub const Ways = IdMap(Key, ?Way);
@@ -48,12 +48,12 @@ pub fn collect(solver: anytype, behavior: anytype, held: anytype, bindings: []co
             const target = ts.get(binding);
             const place = if (target == .ref) target.ref.ty else binding;
             if (behavior.get(binding) == .copy) {
-                ways[n] = .{ .callee = undefined, .context = binding, .by = null, .deref = false };
+                ways[n] = .{ .context = binding, .by = null, .deref = false };
                 n += 1;
             }
             if (target != .ref or target.ref.mutability == .mut) for ([_]ty.Mutability{ .not, .mut }) |m| {
                 const context = try ts.make(.{ .ref = .{ .region = .re_erased, .mutability = m, .ty = place } });
-                ways[n] = .{ .callee = undefined, .context = context, .by = if (m == .mut) .mutable else .shared, .deref = target == .ref };
+                ways[n] = .{ .context = context, .by = if (m == .mut) .mutable else .shared, .deref = target == .ref };
                 n += 1;
             };
             var found: ?Way = null;
@@ -65,16 +65,6 @@ pub fn collect(solver: anytype, behavior: anytype, held: anytype, bindings: []co
                 // An erased context matches `&'static C`, which no binding is known to hold.
                 const wanted = ts.get(ts.items(header.args)[1].term());
                 if (wanted == .ref and ts.tag(wanted.ref.region) == .re_static) continue;
-                // The body's types carry no regions, so nothing here could
-                // compare a loan of the value with one of its context.
-                const inner = if (ts.tag(way.context) == .ref) ts.get(way.context).ref.ty else way.context;
-                if (try shapes.holds(value) or try shapes.holds(inner)) return error.GapTeardownBrand;
-                for (try q.predicates(chosen.def)) |p| if (ts.tag(p) == .outlives_region) return error.GapTeardownBrand;
-                for (ts.items(header.args), 0..) |arg, i| {
-                    var t = arg.term();
-                    if (i == 1 and ts.tag(t) == .ref) t = ts.get(t).ref.ty;
-                    if (ts.flags(t).has_region) return error.GapTeardownBrand;
-                }
                 if (behavior.get(value) != .move) return error.GapTeardownGlue;
                 if (method == null) {
                     const items = (try q.trait(tr)).items;
@@ -83,7 +73,9 @@ pub fn collect(solver: anytype, behavior: anytype, held: anytype, bindings: []co
                     if (tys.len != 3 or tys[2].term() != Ty.unit) return error.GapTeardownTrait;
                     method = items[0];
                 }
-                way.callee = try ts.make(.{ .fn_def = .{ .def = method.?, .args = args } });
+                if (!try branded(&shapes, q, chosen.def, header.args, value, way.context)) {
+                    way.callee = try ts.make(.{ .fn_def = .{ .def = method.?, .args = args } });
+                }
                 if (found != null) several = true;
                 found = way.*;
             }
@@ -91,6 +83,21 @@ pub fn collect(solver: anytype, behavior: anytype, held: anytype, bindings: []co
         }
     }
     return out;
+}
+
+/// Keep the candidate even if we cannot generate its call. Only initialization
+/// knows whether a value still needs it on a normal or unwinding path.
+fn branded(shapes: *Shapes, q: anytype, impl_def: Def, args: ty.List, value: Ty, context: Ty) !bool {
+    const ts = shapes.ts;
+    const inner = if (ts.tag(context) == .ref) ts.get(context).ref.ty else context;
+    if (try shapes.holds(value) or try shapes.holds(inner)) return true;
+    for (try q.predicates(impl_def)) |p| if (ts.tag(p) == .outlives_region) return true;
+    for (ts.items(args), 0..) |arg, i| {
+        var t = arg.term();
+        if (i == 1 and ts.tag(t) == .ref) t = ts.get(t).ref.ty;
+        if (ts.flags(t).has_region) return true;
+    }
+    return false;
 }
 
 /// What one drop ends. A struct or tuple without a teardown of its own ends
@@ -151,7 +158,7 @@ fn candidate(s: anytype, value: Ty, c: g.Local, out: *?g.Teardown) !bool {
     if (way.by == .mutable and !way.deref and !info.mutable) return false;
     if (out.* != null) return true;
     const place: g.Place = .of(c);
-    out.* = .{ .call = .{ .callee = way.callee, .context = if (way.deref) try s.project(place, .deref) else place, .by = way.by, .ty = way.context } };
+    out.* = if (way.callee) |callee| .{ .call = .{ .callee = callee, .context = if (way.deref) try s.project(place, .deref) else place, .by = way.by, .ty = way.context } } else .branded;
     return false;
 }
 

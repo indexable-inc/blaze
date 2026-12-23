@@ -1,0 +1,36 @@
+name: ECS verification
+on:
+  push:
+    branches: [fix/ecs-native-suite]
+permissions:
+  contents: read
+jobs:
+  ecs:
+    runs-on: macos-15
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/zig
+      - run: zig build
+        working-directory: compiler
+      - name: Check and run the ECS suite
+        env:
+          BLAZE_STD: ${{ github.workspace }}/library
+        run: |
+          failed=0
+          for op in check test; do
+            compiler/zig-out/bin/blaze "$op" crates/blaze-ecs > "$op.log" 2>&1 || failed=1
+            head -40 "$op.log"
+            tail -5 "$op.log"
+            awk '/^(error|not checked)/ { print }' "$op.log" | sort | uniq -c | sort -rn | head -40
+          done
+          exit "$failed"
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: ecs-diagnostics
+          path: |
+            check.log
+            test.log

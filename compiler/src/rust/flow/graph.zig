@@ -137,6 +137,8 @@ pub const Unwind = union(enum) { resume_, unreachable_, terminate, cleanup: Bloc
 /// The binding that ends a linear value where its scope does. Only in `built`.
 pub const Teardown = union(enum) {
     ambiguous,
+    /// The impl requires a lifetime relation the erased body cannot prove.
+    branded,
     /// `callee(move place, context)`, borrowing `context` when `by` says how.
     call: struct { callee: ty.Ty, context: Place, by: ?BorrowKind, ty: ty.Ty },
 };

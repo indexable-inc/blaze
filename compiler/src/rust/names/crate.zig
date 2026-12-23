@@ -994,7 +994,12 @@ pub fn build(a: A, o: Options) !Crate {
                 try c.table.define(root, .types, provider, lib.table.root, .{ .restricted = root });
             {
                 const parent = lib.column(prelude_def, .parent);
-                const edition = try c.intern(try std.mem.concat(a, u8, &.{ "rust_", o.edition.name() }));
+                const edition = try c.intern(switch (o.edition) {
+                    .rust2015 => "rust_2015",
+                    .rust2018 => "rust_2018",
+                    .rust2021 => "rust_2021",
+                    .rust2024, .blaze => "rust_2024",
+                });
                 if (lib.lookup(parent, .types, edition)) |r| {
                     if (r != .def) return error.InvalidPrelude;
                     c.table.prelude = r.def;
@@ -1242,6 +1247,27 @@ test "rust.names explicit sysroot externs and hygienic macro roots preserve visi
     const legacy = try build(a, .{ .symbols = syms, .id = @fromBackingInt(1), .name = "legacy", .file = "legacy", .read = fixture.read, .edition = .rust2015, .libraries = &.{&lib} });
     try std.testing.expectEqual(0, legacy.faults().len);
     try std.testing.expectEqual(11, c.sources().len);
+}
+
+test "rust.names the Blaze edition uses the Rust 2024 prelude from core" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const syms = try a.create(Symbols);
+    try syms.init(a);
+    const fixture = struct {
+        fn read(_: A, file: Str) !Str {
+            if (std.mem.eql(u8, file, "core")) return
+            \\#![no_core]
+            \\pub mod prelude { pub mod rust_2021 {} pub mod rust_2024 { pub trait Future {} } }
+            \\#[prelude_import] use crate::prelude::rust_2021::*;
+            ;
+            return "#![no_std] fn poll<F: Future>(_: F) {}";
+        }
+    };
+    const lib = try build(a, .{ .symbols = syms, .id = @fromBackingInt(0), .name = "core", .file = "core", .read = fixture.read, .edition = .rust2021 });
+    const client = try build(a, .{ .symbols = syms, .id = @fromBackingInt(1), .name = "client", .file = "client", .read = fixture.read, .edition = .blaze, .libraries = &.{&lib} });
+    try std.testing.expectEqual(0, client.faults().len);
 }
 
 test "rust.names no_implicit_prelude leaves the crates and the compiler's macros, in the modules inside too" {

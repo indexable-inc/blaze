@@ -460,6 +460,7 @@ const Analysis = struct {
                 const owed = self.plan.discard(self.states, v.place);
                 if (v.with) |with| if (owed != null) switch (with) {
                     .ambiguous => self.owe(.linear_context),
+                    .branded => return error.GapTeardownBrand,
                     .call => |c| {
                         self.plan.reached[@backingInt(id)] = true;
                         if (self.divided(v.place) and self.fault == null) self.fault = .{ .origin = self.origin, .code = .moved };
