@@ -199,6 +199,41 @@ fn placeholder(q: anytype, d: Def, c: *Context, n: Index, sort: ty.Sort) Error!t
     return q.fail(d, "E0121: an anonymous parameter requires a function input or an impl header");
 }
 
+pub const Column = struct {
+    name: []const u8,
+    value: ty.Ty,
+    index: usize,
+
+    fn before(_: void, a: Column, b: Column) bool {
+        const order = std.mem.order(u8, a.name, b.name);
+        return if (order == .eq) a.index < b.index else order == .lt;
+    }
+};
+
+/// A leading comma distinguishes an empty record from the unit tuple.
+/// Field names are identifiers and therefore never contain commas.
+pub fn recordType(q: anytype, d: Def, columns: []Column) Error!ty.Ty {
+    std.mem.sort(Column, columns, {}, Column.before);
+    var names: std.ArrayList(u8) = .empty;
+    defer names.deinit(q.a);
+    const values = try q.a.alloc(ty.Arg, columns.len);
+    defer q.a.free(values);
+    try names.append(q.a, ',');
+    for (columns, values, 0..) |column, *arg, i| {
+        if (i != 0) {
+            if (std.mem.eql(u8, column.name, columns[i - 1].name)) {
+                const msg = try std.fmt.allocPrint(q.a, "Record[{d}].name: duplicate field `{s}`", .{ column.index, column.name });
+                defer q.a.free(msg);
+                return q.fail(d, msg);
+            }
+            try names.append(q.a, ',');
+        }
+        try names.appendSlice(q.a, column.name);
+        arg.* = .of(.ty, column.value);
+    }
+    return q.types.make(.{ .tuple = .{ .elems = try q.types.list(values), .names = try q.symbol(names.items) } });
+}
+
 pub fn lower(q: anytype, d: Def, c: *Context, n: Index) Error!ty.Ty {
     const tr = &q.source(d).tree;
     const object = c.object;
@@ -215,6 +250,15 @@ pub fn lower(q: anytype, d: Def, c: *Context, n: Index) Error!ty.Ty {
         .ty_array => |x| return q.types.make(.{ .array = .{ .elem = try lower(q, d, c, x.elem), .len = try constant(q, d, c, x.len, .usize) } }),
         .ty_union => |x| return @import("unions.zig").lower(q, d, c, x.elems),
         .ty_via => |x| return @import("witness.zig").lower(q, d, c, x),
+        .ty_record => |x| {
+            const fields = try q.a.alloc(Column, x.elems.len);
+            defer q.a.free(fields);
+            for (tr.list(x.elems), fields, 0..) |child, *field, i| {
+                const name = q.source(d).tokens.text.at(@backingInt(tr.token(child)));
+                field.* = .{ .name = q.text(name), .value = try lower(q, d, c, tr.as(.field, child).ty), .index = i };
+            }
+            return recordType(q, d, fields);
+        },
         .ty_tuple => |x| {
             if (x.elems.len == 0) return .unit;
             var buf: [12]ty.Arg = undefined;
@@ -470,7 +514,7 @@ const Captures = struct {
                 try self.add(q, if (x.lifetime.unwrap()) |lt| src.tokens.text.at(@backingInt(lt)) else try q.symbol("'_"));
                 try self.visit(q, d, x.ty);
             },
-            inline .bound_use, .bound_trait, .path, .segment, .angle_args, .paren_args, .assoc_eq, .assoc_bound, .ty_path, .ty_ptr, .ty_slice, .ty_array, .ty_union, .ty_via, .ty_tuple, .ty_paren, .ty_impl, .ty_dyn, .ty_fn, .param => |x, tag| {
+            inline .bound_use, .bound_trait, .path, .segment, .angle_args, .paren_args, .assoc_eq, .assoc_bound, .ty_path, .ty_ptr, .ty_slice, .ty_array, .ty_union, .ty_via, .ty_record, .field, .ty_tuple, .ty_paren, .ty_impl, .ty_dyn, .ty_fn, .param => |x, tag| {
                 const binds = self.binds;
                 defer self.binds = binds;
                 if (tag == .path and @import("generics.zig").omitted(q, d, n) != 0) try self.add(q, try q.symbol("'_"));

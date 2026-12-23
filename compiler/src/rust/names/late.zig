@@ -868,7 +868,7 @@ pub const Walk = struct {
                 // `[T; _]` has no expression that could be a body.
                 if (t.tag(p.len) != .expr_infer) try w.constant(p.len, .array_length);
             },
-            inline .ty_tuple, .ty_union, .expr_tuple, .expr_array, .pat_tuple, .pat_slice => |p| try w.many(p.elems),
+            inline .ty_record, .ty_tuple, .ty_union, .expr_tuple, .expr_array, .pat_tuple, .pat_slice => |p| try w.many(p.elems),
             inline .ty_impl, .ty_dyn => |p| try w.many(p.bounds),
             inline .ty_fn, .expr_closure => |p, tag| {
                 defer w.restore(checkpoint);

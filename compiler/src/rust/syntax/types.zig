@@ -60,6 +60,19 @@ fn primary(p: *P, plus: bool) E!t.Index {
             _ = try p.expect(.close_none);
             return inner;
         },
+        .l_brace => if (p.tokens.editionAt(p.pos).isBlaze()) {
+            _ = p.bump();
+            const mark = p.mark();
+            while (p.tag() != .r_brace) {
+                const name = try p.name();
+                _ = try p.expect(.colon);
+                const field = try ty(p);
+                try p.push(try p.add(name, .{ .field = .{ .attrs = .{}, .vis = .none, .name = p.opt(name), .flags = .{}, .ty = field, .default = .none } }));
+                if (!p.eat(.comma)) break;
+            }
+            _ = try p.expect(.r_brace);
+            return p.add(at, .{ .ty_record = .{ .elems = try p.finish(mark) } });
+        },
         .kw_const => if (p.tokens.editionAt(p.pos).isBlaze() and p.peek(1) == .l_brace) {
             _ = p.bump();
             return p.add(at, .{ .ty_const = .{ .value = try @import("stmts.zig").block(p, .plain, .none) } });

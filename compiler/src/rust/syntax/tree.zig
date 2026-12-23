@@ -192,6 +192,7 @@ pub const Node = union(enum(u8)) {
     ty_ptr: struct { mutability: Mutability, ty: Index },
     ty_slice: struct { elem: Index },
     ty_array: struct { elem: Index, len: Index },
+    ty_record: struct { elems: List },
     ty_tuple: struct { elems: List },
     ty_union: struct { elems: List },
     ty_paren: struct { ty: Index },
