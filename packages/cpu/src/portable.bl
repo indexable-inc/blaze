@@ -79,3 +79,91 @@ pub fn carryless_mul(x: u64, y: u64) -> u128 {
     }
     product
 }
+
+/// AES encryption round with MixColumns, then key addition (AESENC order).
+/// Reference semantics for instruction comparison. Timing is unverified.
+pub fn aes_round(state: [u8; 16], key: [u8; 16]) -> [u8; 16] {
+    let shifted = shuffle(state, [0, 5, 10, 15, 4, 9, 14, 3, 8, 13, 2, 7, 12, 1, 6, 11]);
+    let s = shifted.map(sub_byte);
+    core::array::from_fn(|i| {
+        let base = i & 12;
+        let next = base + ((i + 1) & 3);
+        let parity = s[base] ^ s[base + 1] ^ s[base + 2] ^ s[base + 3];
+        key[i] ^ parity ^ s[i] ^ double(s[i] ^ s[next])
+    })
+}
+
+// Multiplication by x modulo x^8 + x^4 + x^3 + x + 1.
+fn double(x: u8) -> u8 {
+    (x << 1) ^ (0x1b & 0u8.wrapping_sub(x >> 7))
+}
+
+fn product(mut x: u8, mut y: u8) -> u8 {
+    let mut out = 0u8;
+    for _ in 0..8 {
+        out ^= x & 0u8.wrapping_sub(y & 1);
+        x = double(x);
+        y >>= 1;
+    }
+    out
+}
+
+fn sub_byte(x: u8) -> u8 {
+    // x^254 is the field inverse for nonzero x and maps zero to zero.
+    let mut power = x;
+    let mut v = 1;
+    for _ in 0..7 {
+        power = product(power, power);
+        v = product(v, power);
+    }
+    v ^ v.rotate_left(1) ^ v.rotate_left(2) ^ v.rotate_left(3) ^ v.rotate_left(4) ^ 0x63
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn aes_first_round() {
+        // FIPS 197 AES-128 example after the initial key addition.
+        let state = [0x00,0x10,0x20,0x30,0x40,0x50,0x60,0x70,0x80,0x90,0xa0,0xb0,0xc0,0xd0,0xe0,0xf0];
+        let key = [0xd6,0xaa,0x74,0xfd,0xd2,0xaf,0x72,0xfa,0xda,0xa6,0x78,0xf1,0xd6,0xab,0x76,0xfe];
+        assert_eq!(super::aes_round(state, key),
+            [0x89,0xd8,0x10,0xe8,0x85,0x5a,0xce,0x68,0x2d,0x18,0x43,0xd8,0xcb,0x12,0x8f,0xe4]);
+    }
+
+    #[test]
+    fn every_lane_mask() {
+        let bytes = [1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16];
+        for mask in 0..=u16::MAX {
+            let packed = super::compress(bytes, mask);
+            let restored = super::expand(packed, mask);
+            let mut count = 0;
+            for i in 0..16 {
+                if mask & (1 << i) != 0 {
+                    assert_eq!(packed[count], bytes[i]);
+                    assert_eq!(restored[i], bytes[i]);
+                    count += 1;
+                } else {
+                    assert_eq!(restored[i], 0);
+                }
+            }
+            assert!(packed[count..].iter().all(|&x| x == 0));
+        }
+    }
+
+    #[test]
+    fn boundaries() {
+        assert_eq!(super::widen([0, 127, 128, 255]), [0, 127, 128, 255]);
+        assert_eq!(super::sum_abs_diff([0; 16], [255; 16]), [2040, 2040]);
+        assert_eq!(super::carryless_mul(3, 3), 5);
+        assert_eq!(super::carryless_mul(1 << 63, 1 << 63), 1 << 126);
+        for x in [0, 1, u64::MAX - 1, u64::MAX] {
+            for y in [0, 1, u64::MAX - 1, u64::MAX] {
+                for bit in [false, true] {
+                    let full = u128::from(x) + u128::from(y) + u128::from(bit);
+                    let (sum, carry) = super::add_carry(x, y, bit);
+                    assert_eq!(u128::from(sum) | (u128::from(carry) << 64), full);
+                }
+            }
+        }
+    }
+}
