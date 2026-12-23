@@ -120,16 +120,8 @@ fn chain(func: *const Function, use_count: []const u32, i: u32, end: u32) ?Chain
 const mir = @import("../mfunc.zig");
 const reg = mir.VReg.of;
 
-fn alu(op: Op) ?mir.Op {
-    return switch (op) {
-        .add => .add,
-        .sub => .sub,
-        .bit_and => .and_,
-        .bit_or => .orr,
-        .bit_xor => .eor,
-        else => null,
-    };
-}
+const alu = @import("../selection.zig").alu;
+pub const float = @import("../selection.zig").float;
 
 // Only pure producers move. Never cross a block edge or extend an
 // allocated interval through a possible overwrite.
@@ -177,25 +169,6 @@ fn schedule(m: *mir.MFunc, f: *const Function, a: regalloc.Allocation, i: u32, e
     return true;
 }
 
-pub fn float(f: *const Function, i: u32) ?mir.Inst {
-    const fp: mir.Float = .{
-        .op = switch (f.insts.items(.op)[i]) {
-            .fadd => .add,
-            .fsub => .sub,
-            .fmul => .mul,
-            .fdiv => .div,
-            .fneg => .neg,
-            .fsqrt => .sqrt,
-            else => return null,
-        },
-        .bank = if (f.insts.items(.ty)[i] == .f32) .s else .d,
-    };
-    return .{ .op = .fp, .fp = fp, .lhs = reg(f.insts.items(.lhs)[i]), .rhs = switch (fp.op) {
-        .neg, .sqrt => .zero,
-        .add, .sub, .mul, .div => reg(f.insts.items(.rhs)[i]),
-    } };
-}
-
 fn vector(f: *const Function, i: u32, op: ssa.VectorOp, slots: []const u5) mir.Vector {
     var v = mir.Vector{ .op = op };
     if (slots.len == 0 or op == .cas128) return v;
@@ -235,7 +208,7 @@ pub fn prepare(m: *mir.MFunc, f: *const Function) void {
                 continue;
             }
             previous = null;
-            if (ops[i] == .syscall) {
+            if (ops[i] == .vector or ops[i] == .syscall) {
                 if (ssa.VectorOp.decode(f.insts.items(.aux)[i])) |op|
                     m.set(i, .{ .op = .neon, .vector = .{ .op = op } });
             }
@@ -318,7 +291,10 @@ pub fn block(m: *mir.MFunc, f: *const Function, a: regalloc.Allocation, scalars:
         if (m.op(i) != .expand and (a.locs[lhs[i]].tag != .reg or a.locs[rhs[i]].tag != .reg))
             m.rows.items(.op)[i] = .expand;
     }
-    if (has_fp) forward(m, a, scalars, first, end);
+    if (has_fp) {
+        forward(m, a, scalars, first, end);
+        @import("../regalloc.zig").floatSlots(m, f, a, first, end);
+    }
 }
 
 test "native MFunc keeps v0 over independent integer arithmetic without reordering" {
@@ -400,5 +376,56 @@ test "native MFunc retains both blocks and refuses shared or interrupted FP chai
         for (f.blocks.items) |body|
             block(&m, &f, allocation, &.{}, &.{}, body.inst_start + 1, body.inst_end);
         try t.expect(m.get(first).fp.op == .sub and !m.get(mul).fp.forward);
+        if (!shared) {
+            const loc = allocation.locs[mul];
+            try t.expect(loc.tag != .reg or loc.val < @import("../regalloc_check.zig").FP);
+        }
+    }
+}
+
+test "native MFunc FP bank reuses two simultaneous shared results without transfers" {
+    const std = @import("std");
+    const t = std.testing;
+    const builtin = @import("builtin");
+    const enc = @import("enc.zig");
+    const a = t.allocator;
+    inline for (.{ f32, f64 }) |T| {
+        const ty: ssa.IrType = if (T == f32) .f32 else .f64;
+        var module: ssa.Module = .{};
+        defer module.deinit(a);
+        var b = try ssa.SsaBuilder.init(a, "shared", &.{ ty, ty }, ty);
+        defer b.deinit();
+        b.switchToBlock(try b.createBlock());
+        const x = try b.param(0);
+        const y = try b.param(1);
+        const product = try b.fmul(x, y);
+        const sum = try b.fadd(x, y);
+        const difference = try b.fsub(product, sum);
+        const ratio = try b.fdiv(product, sum);
+        try b.ret(try b.fadd(difference, ratio));
+        _ = try module.addFunction(a, try b.finish());
+
+        var image = try @import("../aarch64.zig").compileModule(a, &module, .native, .{});
+        defer image.deinit(a);
+        const words = image.words.items[0..image.code_words];
+        // Both operations read the same two live registers in the same order.
+        const op_mask = ~@as(u32, 0x001f_03ff);
+        const sub = enc.precision(enc.fsubD(0, 0, 0), T == f32);
+        const div = enc.precision(enc.fdivD(0, 0, 0), T == f32);
+        for (words[0 .. words.len - 1], words[1..]) |one, two| {
+            if (one & op_mask != sub or two & op_mask != div) continue;
+            const left: u5 = @truncate(one >> 5);
+            const right: u5 = @truncate(one >> 16);
+            try t.expect(left >= 2 and left <= 7 and right >= 2 and right <= 7 and left != right);
+            try t.expectEqual(one & 0x001f_03e0, two & 0x001f_03e0);
+            break;
+        } else return error.MissingSharedOperands;
+        if (builtin.cpu.arch == .aarch64 and builtin.os.tag.isDarwin()) {
+            var arena = try @import("../jit.zig").JitArena.load(a, &image);
+            defer arena.deinit();
+            const run = try arena.getFn(*const fn (T, T) callconv(.c) T, 0);
+            try t.expectEqual(@as(T, 8.875), run(3, 5));
+            try t.expectEqual(@as(T, -14), run(-2, 4));
+        }
     }
 }

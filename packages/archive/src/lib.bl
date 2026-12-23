@@ -1,4 +1,4 @@
-//! Zero-copy verify-once `rkyv`-style binary archives (`bstd::archive`).
+//! Zero-copy verify-once `rkyv`-style binary archives (`blaze_archive`).
 //!
 //! Pure `#![no_std]`, `#![forbid(unsafe_code)]`, `#![blaze::sans_io]` relative-pointer wire
 //! format with deterministic zeroed padding and zero proc macros:
@@ -62,7 +62,7 @@ pub const MAX_ARCHIVE_DEPTH: usize = 32;
 // Lossless errors
 // ---------------------------------------------------------------------------
 
-/// Typed error returned when writing, verifying, or reading a `bstd::archive` buffer fails.
+/// Typed error returned when writing, verifying, or reading a `blaze_archive` buffer fails.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum ArchiveError {
     /// Leading 6 bytes did not match [`ARCHIVE_MAGIC`] (`BZAR01`).

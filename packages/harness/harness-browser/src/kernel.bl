@@ -4,7 +4,7 @@
 //! the UI thread ever blocks on a socket). The UI thread owns every view and answers there (host.bl).
 //!
 //! A thin driver: framing is harness-proto's sans-IO `frame::split` over a buffer this file fills, decoding its
-//! `cbor::decode`. The socket, the threads and the channel are std's: bstd has no Unix socket and no detached thread
+//! `cbor::decode`. The socket, the threads and the channel are std's: the runtime has no Unix socket and no detached thread
 //! (the gaps in the report).
 use core::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::io::{Read, Write};

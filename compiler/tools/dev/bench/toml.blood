@@ -1,0 +1,11 @@
+namespace app
+
+pub fn main() needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let inputs: [str; 8] = ["version", "some.thing", "max-worker_threads", "has space", "2026", "", "_", "a/b"]
+    let sum = 0u64
+    for i in 0u64..4000000u64 {
+        let k = i & 7u64
+        if toml.is_valid_bare_key(inputs[k]) { sum += 1u64 << k }
+    }
+    std.sys.Stdio.write_out("$sum\n")?
+}

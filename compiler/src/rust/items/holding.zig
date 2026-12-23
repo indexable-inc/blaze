@@ -24,6 +24,7 @@ pub const Bits = packed struct(u8) {
         return @bitCast(@as(u8, @bitCast(a)) | @as(u8, @bitCast(b)));
     }
 };
+pub const Field = struct { owner: Def, variant: u32, index: u32 };
 pub const Part = struct { variant: u32 = 0, field: u32 = whole, node: u32 };
 /// Elements of a sequence and the owner behind `PhantomData` have no field path.
 pub const whole = std.math.maxInt(u32);
@@ -54,6 +55,8 @@ pub const Holding = struct {
     ids: IdMap(Ty, u32) = .empty,
     nodes: std.ArrayList(Node) = .empty,
     list: std.ArrayList(Part) = .empty,
+    /// Fields that answer for what is put in them, so nobody owes it any more: `#[blaze::consumes]` on the field.
+    takers: IdMap(Field, void) = .empty,
     /// Safe functions without a body. A value given to one never comes back.
     sinks: IdMap(Def, bool) = .empty,
     sinks_from: reads.Origins(Def) = .{},
@@ -128,9 +131,11 @@ pub const Holding = struct {
                 if (info.flags.phantom_data or consumes) {
                     for (ts.items(v.args)) |arg| if (arg.sort == .ty) try h.part(solver, arg.term(), 0, whole);
                 }
-                if (!info.flags.phantom_data and info.kind != .union_ and !info.flags.manually_drop) {
+                if (!info.flags.phantom_data) {
                     for (info.variants, 0..) |variant, i| for (variant.fields, 0..) |field, j|
-                        try h.part(solver, try fold.subst(ts, try q.typeOf(field), v.args), @intCast(i), @intCast(j));
+                        if ((try q.marks(field)).contains(.consumes)) {
+                            try h.takers.put(q.a, .{ .owner = v.def, .variant = @intCast(i), .index = @intCast(j) }, {});
+                        } else if (info.kind != .union_) try h.part(solver, try fold.subst(ts, try q.typeOf(field), v.args), @intCast(i), @intCast(j));
                 }
             },
             else => {},

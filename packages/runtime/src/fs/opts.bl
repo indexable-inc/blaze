@@ -1,4 +1,4 @@
-//! Filesystem-aware optimization capabilities and typed sans-IO planners (`bstd::fs::opts`).
+//! Filesystem-aware optimization capabilities and typed sans-IO planners (`blaze_runtime::fs::opts`).
 //!
 //! Strictly `#![no_std]`, `#![forbid(unsafe_code)]`, `#![blaze::sans_io]`, zero heap allocations,
 //! zero stored allocators, zero `core::fmt`, and zero `as` casts:
@@ -1030,7 +1030,7 @@ impl FsCaps {
         }
     }
 
-    /// Plans the two durability sync phases for a ping-pong CoW commit (`bstd::storage`).
+    /// Plans the two durability sync phases for a ping-pong CoW commit (`storage`).
     ///
     /// - Phase 1 (new CoW data/metadata pages before superblock flip): uses fast
     ///   [`SyncPlan::BarrierOrdered`] (`F_BARRIERFSYNC`) on APFS, [`SyncPlan::DataOnly`]

@@ -33,7 +33,7 @@ pub struct ModeError {
 
 impl Show for ModeError {
     fn show<P: Put + ?Sized>(&self, out: &mut P) {
-        out.str("bstd::fs FileMode::new: the bits 0o");
+        out.str("blaze_runtime::fs FileMode::new: the bits 0o");
         put_octal(out, self.given);
         out.str(" go above 0o7777 (a file's type, or no bit of a mode)");
     }
@@ -58,7 +58,7 @@ fn put_octal<P: Put + ?Sized>(out: &mut P, value: u32) {
 }
 
 impl FileMode {
-    /// Read and write for the owner, read for the rest: what bstd makes a file with.
+    /// Read and write for the owner, read for the rest: what runtime makes a file with.
     pub const FILE: FileMode = FileMode(0o644);
     /// Read, write and run for the owner, read and run for the rest: an executable's.
     pub const EXECUTABLE: FileMode = FileMode(0o755);

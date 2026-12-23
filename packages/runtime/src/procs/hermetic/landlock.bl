@@ -219,7 +219,7 @@ pub fn feed_nix_runtime_closure(
 
 /// Same as [`feed_nix_runtime_closure`], reusing a caller-owned [`super::RootReader`] (so
 /// cancelled/stalled reads never allocate or leak a fresh async driver per probe) and an optional
-/// caller-owned capability `record_dir` (`bstd::fs::Dir<ReadWrite>`) for immutable write-once
+/// caller-owned capability `record_dir` (`blaze_runtime::fs::Dir<ReadWrite>`) for immutable write-once
 /// on-disk ELF inode records read from the kernel page cache (Rule 51: zero process-memory cache).
 pub fn feed_nix_runtime_closure_with(
     reader: &super::RootReader,
@@ -2093,7 +2093,7 @@ fn read_ld_cache_bounded(
     let mut raw = OwnVec::new_in(SharedAlloc::global());
     let mut overflow = false;
     if let (Some(r), Some(cx)) = (reader, cx) {
-        let _ = r.stream_fd(cx, fd, "bstd::fs read (/etc/ld.so.cache)", |chunk| {
+        let _ = r.stream_fd(cx, fd, "blaze_runtime::fs read (/etc/ld.so.cache)", |chunk| {
             if raw.len().saturating_add(chunk.len()) <= MAX_LD_CACHE_BYTES {
                 raw.extend_from_slice(chunk);
             } else {
@@ -2137,7 +2137,7 @@ fn stream_fd_sha256(
 ) -> Result<(u64, [u8; 32]), Fault> {
     let mut hasher = blaze_sha256::Sha256::new();
     let total_len = if let (Some(r), Some(cx)) = (reader, cx) {
-        r.stream_fd(cx, fd, "bstd::fs read (nix runtime closure hash)", |chunk| {
+        r.stream_fd(cx, fd, "blaze_runtime::fs read (nix runtime closure hash)", |chunk| {
             hasher.update(chunk);
         })?
     } else {

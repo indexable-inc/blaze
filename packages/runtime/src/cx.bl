@@ -12,7 +12,7 @@
 //!   came from ([`crate::Io::trace`]), never into a global one.
 //! - The frame: the task's bump allocator ([`blaze_mem::Frame`]), freed whole when the task
 //!   and every context made from it are gone.
-//! - The one wait ([`Cx::wait`]): every call in bstd that waits (IO, sleeps) waits through it,
+//! - The one wait ([`Cx::wait`]): every call in runtime that waits (IO, sleeps) waits through it,
 //!   until the deadline, ending ready or in [`Stopped::Deadline`] or [`Stopped::Cancelled`].
 //! - Effects: what only reads the context ([`Cx::deadline`], [`Cx::name`],
 //!   [`Cx::cancelled`], [`Cx::check`]) is `#[blaze::noalloc]` and `#[blaze::nonblocking]`,
@@ -166,7 +166,7 @@ enum Placement {
     /// child contexts never atomically clone `Io`'s `Arc`.
     Task(Rc<TaskPlaced>),
     /// The root task of a hosted run: held by the run itself ([`crate::guest::Run`], in
-    /// `bstd_hosted_start`'s frame), reached through the calling thread's run as every hosted
+    /// `blaze_hosted_start`'s frame), reached through the calling thread's run as every hosted
     /// reach is, so it needs no allocation and no atomic (`Io` is `Reach::Hosted`).
     HostedRoot(Io),
 }
@@ -266,7 +266,7 @@ impl Placed {
             Seat::Root(lease) => lease
                 .get_or_init(|| match workers.lease() {
                     Ok(lease) => lease,
-                    Err(error) => panic!("bstd::cx {span}: no worker cell for a thread outside the pool: {error}"),
+                    Err(error) => panic!("blaze_runtime::cx {span}: no worker cell for a thread outside the pool: {error}"),
                 })
                 .id(),
         }
@@ -309,7 +309,7 @@ impl Placed {
     fn frame(&self) -> &Frame {
         self.frame.get_or_init(|| match Frame::with_reserve(self.scratch, blaze_mem::Tag::Frames) {
             Ok(frame) => frame,
-            Err(why) => panic!("bstd::cx: the task's frame of {} bytes could not be made: {why:?}", self.scratch),
+            Err(why) => panic!("runtime::cx: the task's frame of {} bytes could not be made: {why:?}", self.scratch),
         })
     }
 }
@@ -604,7 +604,7 @@ impl Cancel {
 
 /// Public cooperative cancellation authority: creates read-only [`CancelToken`] handles and
 /// triggers cooperative cancellation across all tokens, child sources, [`Cx`] contexts, and
-/// `bstd::actors::ActorScope`s linked beneath it without leaking internal `Scope` handles.
+/// `actors::ActorScope`s linked beneath it without leaking internal `Scope` handles.
 ///
 /// Tree propagation is strictly downward: cancelling a parent [`CancelSource`] cancels every
 /// descendant token and source, while cancelling a child [`CancelSource`] never cancels its
@@ -668,7 +668,7 @@ impl core::fmt::Debug for CancelSource {
 }
 
 /// Read-only cooperative cancellation observer (`Send + Sync + Clone`), composable across
-/// [`Cx::with_cancel_token`], services, and `bstd::actors::ActorScope` without exposing
+/// [`Cx::with_cancel_token`], services, and `actors::ActorScope` without exposing
 /// cancellation write authority or internal `Scope` handles.
 #[derive(Clone)]
 pub struct CancelToken {
@@ -795,16 +795,16 @@ impl core::fmt::Display for TimeoutError {
                 if *parent_tighter {
                     write!(
                         f,
-                        "bstd::cx {span}: timed out at {at:?} (enclosing parent deadline was tighter than requested {requested:?})"
+                        "blaze_runtime::cx {span}: timed out at {at:?} (enclosing parent deadline was tighter than requested {requested:?})"
                     )
                 } else {
                     write!(
                         f,
-                        "bstd::cx {span}: timed out after {requested:?} (deadline {at:?} passed)"
+                        "blaze_runtime::cx {span}: timed out after {requested:?} (deadline {at:?} passed)"
                     )
                 }
             }
-            TimeoutError::Stopped(stopped) => write!(f, "bstd::cx timeout stopped: {stopped}"),
+            TimeoutError::Stopped(stopped) => write!(f, "blaze_runtime::cx timeout stopped: {stopped}"),
         }
     }
 }
@@ -875,7 +875,7 @@ impl Cx {
     }
 
     /// The root context of a hosted run, `world` its hosted `Io`: as [`Cx::root`], its
-    /// placement the one the run holds ([`Placement::HostedRoot`]). Only `bstd_hosted_start`
+    /// placement the one the run holds ([`Placement::HostedRoot`]). Only `blaze_hosted_start`
     /// makes it, once per run; a root the program makes itself (`io.cx`) has its own.
     pub(crate) fn hosted_root(deadline: Option<Deadline>, world: Io) -> Cx {
         let plant = world.plant();
@@ -1354,7 +1354,7 @@ impl Cx {
     }
 
     /// `wait` run, and the time it took on the world's clock charged to the worker this task
-    /// is on as it returns, under `on` (`id`): every wait of bstd accounts itself this way
+    /// is on as it returns, under `on` (`id`): every wait of runtime accounts itself this way
     /// (D171), whatever it ends in.
     pub(crate) fn charged<R>(&self, io: &Io, on: &'static str, id: Option<u64>, wait: impl FnOnce() -> R) -> R {
         let began = ns_of(io.now());
@@ -1415,7 +1415,7 @@ impl Cx {
         }
     }
 
-    /// The one wait, for a condition bstd keeps itself rather than a completion of the
+    /// The one wait, for a condition runtime keeps itself rather than a completion of the
     /// driver's (bytes in an in-memory pipe, a key the simulated terminal will send): until
     /// `ready` gives a value, or this context's deadline or cancellation, with the same typed
     /// stops as [`Cx::wait`]. `ready` is asked before each poll of the driver.
@@ -1488,7 +1488,7 @@ impl Cx {
         #[cfg(all(debug_assertions, not(blaze)))]
         if Some(crate::rt::thread_mark()) != self.placed().thread.get() {
             panic!(
-                "bstd::cx task {}: resumed from a wait on another thread than it started on \
+                "blaze_runtime::cx task {}: resumed from a wait on another thread than it started on \
                  (std.md, \"Layouts\": a started task never changes its thread)",
                 self.span
             );
@@ -1651,7 +1651,7 @@ impl Cx {
     fn cancellation(&self) -> &Arc<Cancel> {
         match &self.cancel {
             Some(cancel) => cancel.arc(),
-            None => panic!("bstd::cx {}: cancelled outside a scope (a root is never cancelled; std.md, \"Cancellation\")", self.span),
+            None => panic!("blaze_runtime::cx {}: cancelled outside a scope (a root is never cancelled; std.md, \"Cancellation\")", self.span),
         }
     }
 
@@ -1772,7 +1772,7 @@ impl<H: core::fmt::Display> core::fmt::Display for RunError<H> {
 
 impl<H: core::fmt::Debug + core::fmt::Display> core::error::Error for RunError<H> {}
 
-/// Translates a bstd [`Stopped`] into a [`blaze_machine::Stopped`] under `grace`.
+/// Translates a runtime [`Stopped`] into a [`blaze_machine::Stopped`] under `grace`.
 #[inline]
 const fn stopped_to_machine(
     stopped: Stopped,

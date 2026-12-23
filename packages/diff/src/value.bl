@@ -38,18 +38,18 @@ impl fmt::Display for ValuePatchError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match *self {
             ValuePatchError::InvalidPointer { op_index } => {
-                write!(f, "bstd::diff: patch op #{op_index} has an invalid RFC 6901 JSON pointer")
+                write!(f, "diff: patch op #{op_index} has an invalid RFC 6901 JSON pointer")
             }
             ValuePatchError::MissingParent { op_index } => {
-                write!(f, "bstd::diff: patch op #{op_index} references a missing parent container")
+                write!(f, "diff: patch op #{op_index} references a missing parent container")
             }
             ValuePatchError::InvalidIndex { op_index } => {
-                write!(f, "bstd::diff: patch op #{op_index} has an invalid list index")
+                write!(f, "diff: patch op #{op_index} has an invalid list index")
             }
             ValuePatchError::TargetNotFound { op_index } => {
-                write!(f, "bstd::diff: patch op #{op_index} target does not exist")
+                write!(f, "diff: patch op #{op_index} target does not exist")
             }
-            ValuePatchError::Alloc(err) => write!(f, "bstd::diff: allocation failed ({err})"),
+            ValuePatchError::Alloc(err) => write!(f, "diff: allocation failed ({err})"),
         }
     }
 }

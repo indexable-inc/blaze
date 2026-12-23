@@ -54,12 +54,14 @@ struct World {
 }
 
 impl Drop for Conn {
+    #[blaze::consumes]
     fn drop(&mut self) {
         replace_linear(&mut self.inbox, cap::VecDeque::new()).drop_with(heap().alloc());
     }
 }
 
 impl Drop for World {
+    #[blaze::consumes]
     fn drop(&mut self) {
         replace_linear(&mut self.ui, cap::VecDeque::new()).drop_with(heap().alloc());
     }

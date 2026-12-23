@@ -314,7 +314,7 @@ const common =
     \\use blaze_session::report::Report as __BlazeReport;
     \\use blaze_session::{Ask, Describe, Step};
     \\fn __blaze_show<T: Describe>(report: *mut __BlazeReport, value: &T) {
-    \\    let out = unsafe { &mut *report };
+    \\    let out = unsafe(ptr) { &mut *report };
     \\    out.show(value, __blaze_ask());
     \\}
     \\fn __blaze_begin() {}
@@ -324,7 +324,7 @@ const prelude = common ++ "\n" ++
     \\    Ask { path: Vec::new(), skip: 0, items: 10, text: 64, depth: 3 }
     \\}
     \\fn __blaze_end() {}
-    \\pub unsafe extern "C" fn cell(slots: *const *mut u8, report: *mut __BlazeReport) -> u32 {
+    \\pub unsafe(ptr) extern "C" fn cell(slots: *const *mut u8, report: *mut __BlazeReport) -> u32 {
     \\    match std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || __blaze_body(slots, report))) {
     \\        Ok(code) => code,
     \\        Err(_) => 1,
@@ -340,10 +340,10 @@ const cli_prelude = common ++ "\n" ++
     \\    complete = true;
     \\    Ok(())
     \\}
-    \\pub unsafe extern "C" fn cell(slots: *const *mut u8, report: *mut __BlazeReport) -> u32 {
+    \\pub unsafe(ptr) extern "C" fn cell(slots: *const *mut u8, report: *mut __BlazeReport) -> u32 {
     \\    let mut complete = false;
     \\    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| __blaze_body(slots, report, mut complete)));
-    \\    let out = unsafe { &mut *report };
+    \\    let out = unsafe(ptr) { &mut *report };
     \\    let code = out.finish(move result, complete, __blaze_success());
     \\    out.effects(&std::__blaze_effects::take());
     \\    code

@@ -585,6 +585,7 @@ test "rust.builtin every derive keeps Rust method and pattern syntax on holders 
         /// The macros and what they name, then the items. Blaze 2027 has no macros of its own, so there they are two crates.
         fn read(a: std.mem.Allocator, file: Str) !Str {
             var out: Bytes = .empty;
+            if (std.mem.eql(u8, file, "macros.rs")) try out.appendSlice(a, "pub mod pre { pub mod rust_2024 {} } #[prelude_import] use crate::pre::rust_2024::*;");
             if (!std.mem.eql(u8, file, "items.rs")) try out.appendSlice(a,
                 \\#[lang="sized"] pub trait Size {}
                 \\#[lang="unsize"] pub trait Widen<T:?Size> {}
@@ -643,7 +644,7 @@ test "rust.builtin every derive keeps Rust method and pattern syntax on holders 
         const build = @import("../crate.zig").build;
         const apart = edition == .blaze2027;
         const macros = try build(a, .{ .symbols = syms, .id = @fromBackingInt(0), .name = "core", .file = "macros.rs", .read = fixture.read, .edition = .rust2024 });
-        const c = try build(a, .{ .symbols = syms, .id = @fromBackingInt(1), .name = "sample", .file = if (apart) "items.rs" else "lib.rs", .read = fixture.read, .edition = edition, .libraries = if (apart) &.{&macros} else &.{} });
+        const c = try build(a, .{ .symbols = syms, .id = @fromBackingInt(1), .name = "sample", .file = if (apart) "items.rs" else "lib.rs", .read = fixture.read, .edition = edition, .deps = if (apart) &.{.{ .name = "core", .crate = &macros }} else &.{}, .libraries = if (apart) &.{&macros} else &.{} });
         for (c.faults()) |f| std.debug.print("{s} {s}\n", .{ @tagName(f.code), f.text });
         try t.expectEqual(0, c.faults().len);
         const expected = if (edition == .blaze2027) ids.Edition.blaze else edition;

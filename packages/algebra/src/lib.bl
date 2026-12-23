@@ -1,4 +1,4 @@
-//! `blaze-algebra` (`bstd::algebra`): zero-dependency, `#![no_std]`, `#![blaze::sans_io]`
+//! `blaze-algebra` (`blaze_algebra`): zero-dependency, `#![no_std]`, `#![blaze::sans_io]`
 //! symbolic algebra, memoized DAG symbolic differentiation, bounded e-graph equality saturation,
 //! symbolic equation solving, and `const fn` compile-time expression graphs.
 //!
@@ -298,6 +298,7 @@ pub struct ExprGraph<A: Allocator + Copy> {
 }
 
 impl<A: Allocator + Copy> Drop for ExprGraph<A> {
+    #[blaze::consumes]
     fn drop(&mut self) {
         replace_linear(&mut self.nodes, cap::Vec::new()).drop_with_fn(&self.alloc, drop);
     }

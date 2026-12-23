@@ -166,6 +166,7 @@ fn typeOrConst(p: *P) E!t.Index {
     // A captured expression or type keeps its group; its first token tells them apart.
     var i: u32 = 0;
     while (p.peek(i) == .open_none) i += 1;
+    if (p.peek(i) == .l_brace and p.tokens.editionAt(p.pos + i).isBlaze() and p.identAt(i + 1) and p.peek(i + 2) == .colon) return types.ty(p);
     return switch (p.peek(i)) {
         .minus, .l_brace => constArgument(p),
         else => |tag| if (P.isLiteral(tag)) constArgument(p) else types.ty(p),

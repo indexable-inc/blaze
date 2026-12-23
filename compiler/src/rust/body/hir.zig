@@ -28,6 +28,7 @@ pub fn Range(comptime T: type) type {
     return struct {
         start: u32 = 0,
         len: u32 = 0,
+        labels: ids.Symbol = .empty,
         pub const Item = T;
     };
 }

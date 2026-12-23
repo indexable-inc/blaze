@@ -46,7 +46,7 @@ mod tests {
             );
 
             let filled = match cx.run(
-                "bstd.rng.fill",
+                "runtime.rng.fill",
                 &mut handler,
                 FillRandom::new(FillRandomOpts { buf }),
             ) {

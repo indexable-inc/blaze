@@ -67,7 +67,7 @@ pub struct WindowError {
 
 impl fmt::Display for WindowError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "bstd::window {:?} of window {}: {}", self.op, self.window.0, self.kind)
+        write!(f, "blaze_runtime::window {:?} of window {}: {}", self.op, self.window.0, self.kind)
     }
 }
 
@@ -112,7 +112,7 @@ impl Window {
         if !self.allowed.allows(&window) {
             return Err(refuse(Refused::NotAllowed));
         }
-        hosted::wait(&self.io, cx, "bstd::window event", |host| {
+        hosted::wait(&self.io, cx, "blaze_runtime::window event", |host| {
             match host.windows.iter_mut().find(|it| it.id == window) {
                 Some(found) => found.events.pop_front().map(Ok),
                 None => Some(Err(Refused::NotFound)),

@@ -15,7 +15,7 @@ impl Write for Report {
         while !s.is_char_boundary(n) { n -= 1; }
         if n != 0 {
             // The host owns capacity writable bytes disjoint from the guest's strings.
-            unsafe { core::ptr::copy_nonoverlapping(s.as_ptr(), self.ptr.add(self.len), n); }
+            unsafe(contract) { core::ptr::copy_nonoverlapping(s.as_ptr(), self.ptr.add(self.len), n); }
             self.len += n;
         }
         if n == s.len() { Ok(()) } else { Err(fmt::Error) }

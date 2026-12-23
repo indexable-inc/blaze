@@ -1245,7 +1245,14 @@ pub fn make(a: A, io: Io, home: S, lib: ?*Library, o: BuildOptions, workers: *po
         times.native += p.native_ns;
         if (timing()) std.debug.print("us native {d}\n", .{p.native_ns / 1000});
         const start = now();
-        if (p.image) |*image| {
+        if (p.image) |compiled| {
+            var copy = compiled;
+            const image = &copy;
+            var failed: ?@import("../ir/ssa/mod.zig").Machine.Field.Origin = null;
+            switch (image.*) {
+                .x86_64_linux, .x86_64_windows => |*x| x.failed_field = &failed,
+                .aarch64_macos, .aarch64_linux => {},
+            }
             if (o.profile_map) |file| {
                 // Use the bytes just installed. Another build may replace the file.
                 const bytes = try image.install(a, io, out, p.product.entry, name);
@@ -1262,7 +1269,12 @@ pub fn make(a: A, io: Io, home: S, lib: ?*Library, o: BuildOptions, workers: *po
                     try notDone(a, w, "write", file, err);
                     return .{ .status = 2, .library = l.library };
                 };
-            } else try dest.write(a, io, image, p.product.entry);
+            } else dest.write(a, io, image, p.product.entry) catch |err| {
+                const origin = failed orelse return err;
+                try w.print("not built: `{s}`: {t} {s}: {s}\n", .{ name, err, origin.member, origin.relocation });
+                status = 2;
+                continue;
+            };
         }
         if (o.tests) try passed.note(a, io, out, p.tests);
         times.write += now() - start;
@@ -1401,12 +1413,25 @@ fn checkedProgram(a: A, io: Io, home: S, target: Target, db: *session.Database, 
         } else try w.print("not built: `{s}`: the build script of `{s}` asks for the library {s}, which cannot be linked yet\n", .{ root.options.name, x.crate, x.library });
         return null;
     }
+    var q = db.worker(a, 0);
+    if (target == .aarch64_macos) for (linked.crates) |c| try @import("../rust/mono/linked.zig").named(a, &q, @backingInt(c.options.id), target.convention(), linked.libraries);
+    const external = linked.archives.len != 0 or linked.libraries.count() != 0;
     const place = if (shelf) |s| try s.open(a, general, db, root, &product, .{ .pool = workers }) else null;
+    const early = dest != null and place != null and !external and policy == null and root.harness != Def.none;
+    if (early) if (place.?.kept.proof) |proof| {
+        const prepared = now();
+        if (try dest.?.earlier(a, io, home, target, proof)) |tests| {
+            try instances.Shelf.close(place.?, a, false);
+            if (timing()) std.debug.print("us prepare {d} mono 0 save and verify 0 test footprints 0 kept {s}\n", .{ (prepared - start) / 1000, dest.?.name });
+            return .{ .tests = tests, .image = null, .product = product, .lower_ns = prepared - start, .native_ns = now() - prepared, .linked = false };
+        }
+    };
     if (place) |p| product.kept = try p.kept.keeper();
     const prepared = now();
     const refused: ?anyerror = if (mono.fromDatabase(a, db, root, workers, &product, null)) |_| null else |err| err;
     const lowered_code = now();
     product.kept = null;
+    if (early and refused == null) place.?.kept.watch(product.owners);
     // The program is made in any case, so this only costs the next build time.
     if (place) |p| instances.Shelf.close(p, a, refused == null) catch |err| try w.print("the next build makes the functions of `{s}` again, because their file is not written: {t}\n", .{ root.options.name, err });
     if (refused) |err| {
@@ -1432,16 +1457,15 @@ fn checkedProgram(a: A, io: Io, home: S, target: Target, db: *session.Database, 
         try w.print("not built: `{s}`: `{s}` is in the library {s}, which cannot be linked yet\n", .{ root.options.name, import.name, import.library.? });
         return null;
     }
-    var q = db.worker(a, 0);
     const footprint = now();
     const tests: []const mono.footprint.Test = if (!child and root.harness == ids.Def.none) &.{} else try mono.footprint.of(a, &q, root, &product.module, product.owners, product.spans, product.threads, product.begins);
     const lowered = now();
     if (timing()) std.debug.print("us prepare {d} mono {d} save and verify {d} test footprints {d}\n", .{ (prepared - start) / 1000, (lowered_code - prepared) / 1000, (footprint - lowered_code) / 1000, (lowered - footprint) / 1000 });
     const goal = optimization.goal;
     const symbols: []const S = if (goal == .size) &.{} else try @import("../rust/mono/symbols.zig").of(a, &q, product.owners, product.module.functions.items.len);
-    if (target == .aarch64_macos) for (linked.crates) |c| try @import("../rust/mono/linked.zig").named(a, &q, @backingInt(c.options.id), target.convention(), linked.libraries);
-    const external = linked.archives.len != 0 or linked.libraries.count() != 0;
-    if (dest) |d| if (!external and try d.holds(a, io, home, &product.module, symbols, target, product.entry)) {
+    if (if (early) place.?.kept.proof else null) |proof| {
+        try dest.?.remember(a, io, home, target, proof, tests, &product.module);
+    } else if (dest) |d| if (!external and try d.holds(a, io, home, &product.module, symbols, target, product.entry)) {
         if (builtin.os.tag != .macos or target != .aarch64_macos or try TestOutput.available(a, &product.module)) {
             if (timing()) std.debug.print("native hits {0d}/{0d} kept {1s}\n", .{ product.module.functions.items.len, d.name });
             return .{ .tests = tests, .image = null, .product = product, .lower_ns = lowered - start, .native_ns = now() - lowered, .linked = false };

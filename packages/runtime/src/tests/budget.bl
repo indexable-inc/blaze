@@ -1,7 +1,7 @@
 //! A budget is never exceeded, and is spent exactly: a `Net` with a byte limit and a `Dir`
 //! with a quota each let through what fits and refuse, with a typed `Over`, what does not.
 //!
-//! Each oracle looks past bstd's own count. For the limit it is what the peer outside the
+//! Each oracle looks past runtime's own count. For the limit it is what the peer outside the
 //! simulation was sent, and what it sent that was received; for the quota, the lengths of the
 //! files on the simulated disk. A refused send or write must have moved nothing.
 //!
@@ -163,7 +163,7 @@ fn net_run(plan: &NetPlan, plant: Plant) -> Result<(), String> {
 }
 
 /// The invariant: a `Net` with a byte limit never passes it and spends it exactly. What the
-/// peer was sent and what was received from it, counted outside bstd, fit the limit; a send
+/// peer was sent and what was received from it, counted outside runtime, fit the limit; a send
 /// that does not fit is a typed `Over` and moves nothing.
 #[test]
 fn a_net_never_passes_its_byte_limit() {

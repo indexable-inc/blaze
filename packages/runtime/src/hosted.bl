@@ -134,7 +134,7 @@ pub struct SimHost {
     pub position: Position,
     /// What a name resolves to: the simulation's name service ([`crate::resolver`]).
     pub names: Vec<(String, IpAddr)>,
-    /// The requests the host makes for the program ([`Io::http`]). Behind bstd's `net`.
+    /// The requests the host makes for the program ([`Io::http`]). Behind runtime's `requests`.
     #[cfg(feature = "requests")]
     pub http: crate::requests::SimHttp,
     /// The streams the host carries for the program ([`Io::streams`]).

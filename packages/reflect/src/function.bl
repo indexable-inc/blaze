@@ -21,7 +21,7 @@ impl CodeDigest {
     /// Hash a canonical encoding supplied by the caller. Include callee identities
     /// in `body_bytes` when the function calls other pure functions.
     pub fn derive_domain(domain: &[u8], body_bytes: &[u8]) -> Self {
-        let mut hasher = Blake3::new_derive_key("bstd::reflect::code_digest::v1");
+        let mut hasher = Blake3::new_derive_key("blaze_reflect::code_digest::v1");
         for part in [domain, body_bytes] {
             let len = Cast::<usize, u64>::widen(part.len());
             hasher.update(&len.to_le_bytes()).update(part);

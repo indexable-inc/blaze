@@ -20,13 +20,13 @@ blaze-int.workspace = true
 blaze-own.workspace = true
 
 [dev-dependencies]
+blaze-runtime.workspace = true
 # `blaze_own::testing::arena()` for the single tests.
 blaze-own = { workspace = true, features = ["std", "testing"] }
 # A frame per simulated case (`Frame::arena`), dropped at the case's end: an arena never frees.
 blaze-mem.workspace = true
 blaze-sim.workspace = true
 # The cost example is a bstd program: output, clock, arguments, folder and heap are grants.
-blaze-std.workspace = true
 
 [lints]
 workspace = true

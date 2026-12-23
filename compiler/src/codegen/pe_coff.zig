@@ -124,7 +124,8 @@ fn headers(b: []u8, l: Layout, entry: u32) void {
     @memcpy(b[PE_HEADER_OFFSET..][0..4], PE_SIGNATURE);
     const c = b[PE_HEADER_OFFSET + 4 ..];
     put(u16, c, 0, IMAGE_FILE_MACHINE_AMD64);
-    put(u16, c, 2, if (l.idata_vsize == 0) 2 else if (l.reloc_vsize == 0) 3 else 4);
+    const count: u16 = if (l.idata_vsize == 0) 2 else 3;
+    put(u16, c, 2, count + @as(u16, @intFromBool(l.reloc_vsize != 0)));
     put(u16, c, 16, 240);
     put(u16, c, 18, IMAGE_FILE_EXECUTABLE_IMAGE | IMAGE_FILE_LARGE_ADDRESS_AWARE);
     const o = b[optional..];
@@ -160,7 +161,7 @@ fn headers(b: []u8, l: Layout, entry: u32) void {
     section(b[sections..], ".text", l.text_vsize, l.text_rva, l.text_raw_size, l.text_offset, CNT_CODE | MEM_READ | MEM_EXECUTE);
     section(b[sections + 40 ..], ".rdata", l.rdata_vsize, l.rdata_rva, l.rdata_raw_size, l.rdata_offset, CNT_INITIALIZED_DATA | MEM_READ);
     if (l.idata_vsize != 0) section(b[sections + 80 ..], if (l.linked) ".data" else ".idata", l.idata_vsize, l.idata_rva, l.idata_raw_size, l.idata_offset, CNT_INITIALIZED_DATA | MEM_READ | MEM_WRITE);
-    if (l.reloc_vsize != 0) section(b[sections + 120 ..], ".reloc", l.reloc_vsize, l.reloc_rva, reloc_raw, l.reloc_offset, CNT_INITIALIZED_DATA | MEM_READ | MEM_DISCARDABLE);
+    if (l.reloc_vsize != 0) section(b[sections + 40 * count ..], ".reloc", l.reloc_vsize, l.reloc_rva, reloc_raw, l.reloc_offset, CNT_INITIALIZED_DATA | MEM_READ | MEM_DISCARDABLE);
 }
 
 fn imports(b: []u8, l: Layout) void {
@@ -331,18 +332,18 @@ fn linkedLayout(text: usize, rdata: usize, data: usize, raw: usize, directory: u
 
 const DIR64 = 10 << 12;
 /// One block a page of data, each a whole number of words. Returns the size, and writes to `out` when it has one.
-fn relocations(out: ?[]u8, data_rva: u32, pointers: []const DataPointer) usize {
+fn relocations(out: ?[]u8, pointers: []const u32) usize {
     var at: usize = 0;
     var i: usize = 0;
     while (i < pointers.len) {
-        const page = pointers[i].at / SECTION_ALIGNMENT;
+        const page = pointers[i] / SECTION_ALIGNMENT;
         const first = i;
-        while (i < pointers.len and pointers[i].at / SECTION_ALIGNMENT == page) i += 1;
+        while (i < pointers.len and pointers[i] / SECTION_ALIGNMENT == page) i += 1;
         const size = std.mem.alignForward(usize, 8 + 2 * (i - first), 4);
         if (out) |b| {
-            put(u32, b, at, data_rva + page * SECTION_ALIGNMENT);
+            put(u32, b, at, page * SECTION_ALIGNMENT);
             put(u32, b, at + 4, @intCast(size));
-            for (pointers[first..i], 0..) |p, k| put(u16, b, at + 8 + 2 * k, @intCast(DIR64 | p.at % SECTION_ALIGNMENT));
+            for (pointers[first..i], 0..) |p, k| put(u16, b, at + 8 + 2 * k, @intCast(DIR64 | p % SECTION_ALIGNMENT));
         }
         at += size;
     }
@@ -419,7 +420,22 @@ pub fn emitLinkedPe(allocator: Allocator, input: LinkInput) ![]u8 {
     }
     const raw = input.globals.len + moved;
     const extent = if (tls) |t| @as(usize, t.at) + t.moved + t.size else raw;
-    var l = try linkedLayout(input.code.len, size, extent, raw, directory, groups, thunks, relocations(null, 0, data_pointers));
+    // DIR64 covers embedded addresses in instructions as well as data.
+    var l = try linkedLayout(input.code.len, size, extent, raw, directory, groups, thunks, 0);
+    var sites: std.ArrayList(u32) = .empty;
+    defer sites.deinit(allocator);
+    for (data_pointers) |p| try sites.append(allocator, l.idata_rva + p.at);
+    for (input.fields) |f| if (f.kind == .pointer and f.target != .absolute) {
+        if (f.at >= if (f.data) input.globals.len else input.code.len) return error.InvalidPatch;
+        try sites.append(allocator, (if (f.data) l.idata_rva else l.text_rva) + f.at);
+    };
+    if (sites.items.len != 0) {
+        if (sites.items.len != data_pointers.len) {
+            std.mem.sortUnstable(u32, sites.items, {}, std.sort.asc(u32));
+            for (sites.items[1..], sites.items[0 .. sites.items.len - 1]) |next, prev| if (next < prev + 8) return error.InvalidPatch;
+        }
+        l = try linkedLayout(input.code.len, size, extent, raw, directory, groups, thunks, relocations(null, sites.items));
+    }
     if (tls) |t| l.tls_dir_rva = l.idata_rva + t.at;
     const slots = try allocator.alloc(u32, input.extern_syms.len);
     defer allocator.free(slots);
@@ -484,7 +500,19 @@ pub fn emitLinkedPe(allocator: Allocator, input: LinkInput) ![]u8 {
         };
         put(u64, data, p.at, DEFAULT_IMAGE_BASE + rva);
     }
-    if (l.reloc_vsize != 0) _ = relocations(b[l.reloc_offset..][0..l.reloc_vsize], l.idata_rva, data_pointers);
+    const layout: @import("x86_64/fields.zig").Layout = .{
+        .failed = input.failed_field,
+        .base = DEFAULT_IMAGE_BASE,
+        .code = DEFAULT_IMAGE_BASE + l.text_rva,
+        .data = DEFAULT_IMAGE_BASE + l.idata_rva,
+        .got = DEFAULT_IMAGE_BASE,
+        .slots = slots,
+        .rdata_rva = l.rdata_rva,
+        .threads = input.threads,
+        .tls_index = if (tls != null) DEFAULT_IMAGE_BASE + l.tls_dir_rva + tls_dir_size else null,
+    };
+    try layout.apply(input.fields, text, data[0..shared]);
+    if (l.reloc_vsize != 0) _ = relocations(b[l.reloc_offset..][0..l.reloc_vsize], sites.items);
     put(u32, b, optional + 64, checksum(b));
     return b;
 }
@@ -556,6 +584,8 @@ pub fn emitExecutable(a: Allocator, c: *const x86_64.CompiledModule, entry: ssa.
     try externs.append(scratch, exit);
     return emitLinkedPe(a, .{
         .code = code.items,
+        .fields = c.fields.items,
+        .failed_field = c.failed_field,
         .globals = c.globals,
         .globals_alignment = c.globals_alignment,
         .sections = c.sections,
@@ -619,16 +649,17 @@ fn verifyRelocations(b: []const u8, l: Layout) PeVerifyError!void {
     var floor: u64 = 0;
     while (at < r.len) {
         if (r.len - at < 12) return error.InvalidRelocations;
-        const page = get(r, at) -% l.idata_rva;
+        const page = get(r, at);
         const size = get(r, at + 4);
-        if (page % SECTION_ALIGNMENT != 0 or page >= l.idata_vsize or (at != 0 and page < std.mem.alignBackward(u64, floor - 8, SECTION_ALIGNMENT) + SECTION_ALIGNMENT) or
+        if (page % SECTION_ALIGNMENT != 0 or page >= l.reloc_rva or (at != 0 and page < std.mem.alignBackward(u64, floor - 8, SECTION_ALIGNMENT) + SECTION_ALIGNMENT) or
             size < 12 or size % 4 != 0 or size > r.len - at) return error.InvalidRelocations;
         for (0..(size - 8) / 2) |k| {
             const entry = std.mem.readInt(u16, r[at + 8 + 2 * k ..][0..2], .little);
             if (entry == 0 and k != 0 and 8 + 2 * (k + 1) == size) break; // padding
             const slot = @as(u64, page) + entry % SECTION_ALIGNMENT;
-            if (entry & 0xf000 != DIR64 or slot < floor or slot + 8 > @min(l.idata_vsize, l.idata_raw_size)) return error.InvalidRelocations;
-            const address = std.mem.readInt(u64, b[@intCast(l.idata_offset + slot)..][0..8], .little);
+            if (entry & 0xf000 != DIR64 or slot < floor) return error.InvalidRelocations;
+            const file = if (slot >= l.idata_rva and slot + 8 <= l.idata_rva + @min(l.idata_vsize, l.idata_raw_size)) l.idata_offset + (slot - l.idata_rva) else if (slot >= l.text_rva and slot + 8 <= l.text_rva + l.text_vsize) l.text_offset + (slot - l.text_rva) else return error.InvalidRelocations;
+            const address = std.mem.readInt(u64, b[@intCast(file)..][0..8], .little);
             if (address < DEFAULT_IMAGE_BASE + l.text_rva or address > DEFAULT_IMAGE_BASE + l.reloc_rva) return error.InvalidRelocations;
             floor = slot + 8;
         }

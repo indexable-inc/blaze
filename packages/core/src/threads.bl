@@ -798,7 +798,7 @@ impl Threads {
         since: Option<crate::Cursor>,
         tag: Tag,
     ) -> io::Result<()> {
-        // The inotify walk names each folder under a named one; bstd asks no journal on Linux
+        // The inotify walk names each folder under a named one; the runtime asks no journal on Linux
         // (it keeps none), so the root is refused by name ([`crate::journal::root_not_journaled`]'s rule).
         let crate::DirName::Named(dir) = dir else {
             return Err(io::Error::new(

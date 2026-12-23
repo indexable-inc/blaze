@@ -356,6 +356,7 @@ pub struct TileManager<'a> {
 }
 
 impl Drop for TileManager<'_> {
+    #[blaze::consumes]
     fn drop(&mut self) {
         replace_linear(&mut self.tabs, Vec::new()).drop_with_alloc_elems(self.alloc);
     }

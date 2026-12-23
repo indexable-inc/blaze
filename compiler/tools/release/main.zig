@@ -170,14 +170,14 @@ fn library(a: A, io: Io, patch_file: S, out: S) !void {
 }
 
 /// The checksum of the archive that `library` makes, from a patched library on this disk, without a download.
-fn librarySum(a: A, io: Io, from: S) !void {
+fn librarySum(a: A, io: Io, from: S, expected: S) ![64]u8 {
     // The archive says which files are executable, and Windows keeps no such bit.
     if (@import("builtin").os.tag == .windows) return error.NoExecutableBit;
     var files: Files = .empty;
     var dir = try cwd().openDir(io, from, .{ .iterate = true });
     defer dir.close(io);
     const digest = std.mem.trim(u8, try dir.readFileAlloc(io, "DIGEST", a, .limited(256)), " \n");
-    if (!std.mem.eql(u8, digest, pins.library_digest)) return error.WrongLibrary;
+    if (!std.mem.eql(u8, digest, expected)) return error.WrongLibrary;
     var it = try dir.walk(a);
     defer it.deinit();
     while (try it.next(io)) |e| switch (e.kind) {
@@ -188,7 +188,7 @@ fn librarySum(a: A, io: Io, from: S) !void {
         },
         else => return error.LinkInLibrary,
     };
-    print("{s}\n", .{sha256(try pack(a, &files, "library"))});
+    return sha256(try pack(a, &files, "library"));
 }
 
 fn archive(a: A, io: Io, version: S, triple: S, bin: S, out: S) !void {
@@ -407,10 +407,14 @@ pub fn main(init: std.process.Init) !u8 {
     const args = try init.minimal.args.toSlice(a);
     const command = if (args.len > 1) args[1] else "";
     const rest = args[@min(2, args.len)..];
+    if ((std.mem.eql(u8, command, "merge-library") and rest.len == 0) or (std.mem.eql(u8, command, "write-library") and rest.len == 1)) {
+        try LibraryEdit.run(a, io, ".", init.environ_map.get("HOME") orelse return error.NoHome, if (rest.len == 1) rest[0] else null);
+        return 0;
+    }
     if (std.mem.eql(u8, command, "library") and rest.len == 2) {
         try library(a, io, rest[0], rest[1]);
     } else if (std.mem.eql(u8, command, "sum") and rest.len == 1) {
-        try librarySum(a, io, rest[0]);
+        print("{s}\n", .{try librarySum(a, io, rest[0], pins.library_digest)});
     } else if (std.mem.eql(u8, command, "zig") and rest.len == 1) {
         inline for (pins.zigs) |zig| try write(a, io, rest[0], comptime zig.input.file(), try get(a, io, zig.source, zig.input.sha256));
     } else if (std.mem.eql(u8, command, "archive") and rest.len == 4) {
@@ -418,7 +422,7 @@ pub fn main(init: std.process.Init) !u8 {
     } else if (std.mem.eql(u8, command, "installed") and rest.len == 3) {
         return installed(a, io, rest[0], rest[1], rest[2]);
     } else {
-        print("usage: release library PATCH OUT | sum LIBRARY | zig OUT | archive VERSION TRIPLE BIN OUT | installed BLAZE VERSION DIR\n", .{});
+        print("usage: release merge-library | write-library DIR | library PATCH OUT | sum LIBRARY | zig OUT | archive VERSION TRIPLE BIN OUT | installed BLAZE VERSION DIR\n", .{});
         return 2;
     }
     return 0;
@@ -488,4 +492,210 @@ test "release: what is packed unpacks to the same, and twice to the same bytes" 
     try t.expectEqual(2, got.count());
     try t.expect(got.get("blaze").?.executable and !got.get("src/one").?.executable);
     try t.expectEqualStrings("1", got.get("src/one").?.bytes);
+}
+
+const LibraryEdit = struct {
+    a: A,
+    io: Io,
+    root: S,
+
+    fn git(self: LibraryEdit, args: []const S) !S {
+        const argv = try std.mem.concat(self.a, S, &.{ &.{ "git", "-c", "user.name=release", "-c", "user.email=release@localhost", "-c", "commit.gpgsign=false", "-c", "core.hooksPath=/dev/null", "-c", "rerere.enabled=false" }, args });
+        const r = try execute(self.a, self.io, argv, self.root);
+        if (!passes(r)) {
+            if (!builtin.is_test) print("{s}{s}", .{ r.stdout, r.stderr });
+            return error.GitFailed;
+        }
+        return std.mem.cutSuffix(u8, r.stdout, "\n") orelse r.stdout;
+    }
+
+    fn snapshot(self: LibraryEdit, up: S, parent: S, p: S) !S {
+        try put(self.a, self.io, self.root, ".git/change", p);
+        _ = try self.git(&.{ "read-tree", up });
+        _ = try self.git(&.{ "apply", "--cached", ".git/change" });
+        _ = try self.git(&.{ "update-index", "--force-remove", "DIGEST" });
+        return self.git(&.{ "commit-tree", try self.git(&.{"write-tree"}), "-p", parent, "-m", "source" });
+    }
+
+    fn diff(self: LibraryEdit, up: S) !S {
+        return std.mem.concat(self.a, u8, &.{ try self.git(&.{ "diff", "--cached", "--no-renames", "--no-ext-diff", "--full-index", "--src-prefix=a/", "--dst-prefix=b/", up }), "\n" });
+    }
+
+    fn run(a: A, io: Io, at: S, home: S, edit: ?S) !void {
+        const here: LibraryEdit = .{ .a = a, .io = io, .root = at };
+        const ours = try here.git(&.{ "rev-parse", "HEAD" });
+        const theirs = if (edit == null) try here.git(&.{ "rev-parse", "MERGE_HEAD" }) else "";
+        const base = if (edit == null) try here.git(&.{ "merge-base", ours, theirs }) else ours;
+        var changes: [3]S = undefined;
+        var cached: ?struct { path: S, change: S } = null;
+        for ([_]S{ base, ours, theirs }, 0..) |rev, i| {
+            if (edit != null and i != 0) break;
+            changes[i] = if (edit != null) try cwd().readFileAlloc(io, try std.fs.path.join(a, &.{ at, "library.patch" }), a, .unlimited) else try std.mem.concat(a, u8, &.{ try here.git(&.{ "show", try std.mem.concat(a, u8, &.{ rev, ":compiler/library.patch" }) }), "\n" });
+            const dir = try std.fs.path.join(a, &.{ home, ".blaze/library", &try libraryDigest(changes[i]), "library" });
+            cwd().access(io, dir, .{}) catch |err| switch (err) {
+                error.FileNotFound => continue,
+                else => return err,
+            };
+            cached = .{ .path = dir, .change = changes[i] };
+        }
+        var random: [8]u8 = undefined;
+        io.random(&random);
+        const root = try std.fmt.allocPrint(a, "{s}/.zig-cache/library-{s}-{s}", .{ at, ours, if (edit == null) theirs else &std.fmt.bytesToHex(random, .lower) });
+        const work: LibraryEdit = .{ .a = a, .io = io, .root = root };
+        const continuing = edit == null and if (cwd().access(io, try std.fs.path.join(a, &.{ root, ".git/MERGE_HEAD" }), .{})) true else |err| switch (err) {
+            error.FileNotFound => false,
+            else => return err,
+        };
+        if (!continuing) {
+            const source = cached orelse return error.NeedInstalledLibrary;
+            try cwd().createDir(io, root, .default_dir);
+            try copy(a, io, source.path, root);
+            _ = try work.git(&.{ "init", "-q" });
+            _ = try work.git(&.{ "add", "-Af" });
+            try put(a, io, root, ".git/change", source.change);
+            _ = try work.git(&.{ "apply", "--cached", "-R", ".git/change" });
+            const up = try work.git(&.{"write-tree"});
+            _ = try work.git(&.{ "update-ref", "refs/tags/up", up });
+            if (edit) |dir| {
+                _ = try work.git(&.{ "read-tree", "--empty" });
+                const abs = try cwd().realPathFileAlloc(io, dir, a);
+                _ = try work.git(&.{ try std.mem.concat(a, u8, &.{ "--work-tree=", abs }), "add", "-Af", "." });
+            } else {
+                const ancestor = try work.snapshot(up, try work.git(&.{ "commit-tree", up, "-m", "upstream" }), changes[0]);
+                const left = try work.snapshot(up, ancestor, changes[1]);
+                const right = try work.snapshot(up, ancestor, changes[2]);
+                _ = try work.git(&.{ "reset", "--hard", left });
+                _ = try work.git(&.{ "clean", "-fdx" });
+                _ = work.git(&.{ "merge", "--no-commit", "--no-ff", right }) catch |err| {
+                    if ((try work.git(&.{ "ls-files", "-u" })).len == 0) return err;
+                };
+            }
+        }
+        const conflicts = try work.git(&.{ "diff", "--name-only", "--diff-filter=U" });
+        if (conflicts.len != 0) {
+            if (!builtin.is_test) print("Resolve in {s}, git add and repeat:\n{s}\n", .{ root, conflicts });
+            return error.SourceConflict;
+        }
+        if (continuing) {
+            if ((try work.git(&.{ "diff", "--name-only" })).len != 0 or (try work.git(&.{ "ls-files", "--others" })).len != 0) return error.UnstagedResolution;
+        }
+        _ = try work.git(&.{ "update-index", "--force-remove", "DIGEST" });
+        const digest = sha256(try work.diff("up"));
+        try put(a, io, root, "DIGEST", try std.mem.concat(a, u8, &.{ &digest, "\n" }));
+        _ = try work.git(&.{ "add", "-f", "DIGEST" });
+        const text = try work.diff("up");
+        if (!std.mem.eql(u8, &try libraryDigest(text), &digest)) return error.WrongLibrary;
+        var lines = std.mem.splitScalar(u8, text, '\n');
+        while (lines.next()) |line| {
+            if ((std.mem.startsWith(u8, line, "-") and !std.mem.startsWith(u8, line, "--- ")) or std.mem.startsWith(u8, line, "\\") or std.mem.startsWith(u8, line, "Binary files") or std.mem.startsWith(u8, line, "+<<<<<<<")) return error.UnsupportedLibraryPatch;
+        }
+        const out = try std.fmt.allocPrint(a, ".zig-cache/out-{s}", .{std.fmt.bytesToHex(random, .lower)});
+        try cwd().createDir(io, out, .default_dir);
+        defer cwd().deleteTree(io, out) catch |err| print("cleanup {s}: {s}\n", .{ out, @errorName(err) });
+        _ = try work.git(&.{ "checkout-index", "-a", try std.mem.concat(a, u8, &.{ "--prefix=", try cwd().realPathFileAlloc(io, out, a), "/" }) });
+        const sum = try librarySum(a, io, out, &digest);
+        const path = try std.fs.path.join(a, &.{ at, "src/store/pins.zig" });
+        const updated = try repin(a, try cwd().readFileAlloc(io, path, a, .unlimited), &digest, &sum);
+        const dest = try std.fs.path.join(a, &.{ home, ".blaze/library", &digest });
+        if (cwd().createDir(io, dest, .default_dir)) {
+            try copy(a, io, out, try std.fs.path.join(a, &.{ dest, "library" }));
+        } else |err| if (err != error.PathAlreadyExists) return err;
+        try put(a, io, at, "library.patch", text);
+        try put(a, io, at, "src/store/pins.zig", updated);
+        if (!builtin.is_test) print("library {s}\n", .{digest});
+        try cwd().deleteTree(io, root);
+    }
+
+    fn copy(a: A, io: Io, source: S, dest: S) !void {
+        const r = try execute(a, io, &.{ "cp", "-R", try std.fs.path.join(a, &.{ source, "." }), dest }, ".");
+        if (!passes(r)) {
+            print("{s}", .{r.stderr});
+            return error.CopyFailed;
+        }
+    }
+};
+
+fn repin(a: A, text: S, digest: S, sum: S) !S {
+    var out: std.ArrayList(u8) = .empty;
+    var conflict = false;
+    var library_block = false;
+    var found = false;
+    var done = false;
+    var lines = std.mem.tokenizeScalar(u8, text, '\n');
+    var offset: usize = 0;
+    while (lines.next()) |line| {
+        const at = @intFromPtr(line.ptr) - @intFromPtr(text.ptr);
+        if (!conflict) try out.appendSlice(a, text[offset..at]);
+        offset = at + line.len;
+        if (std.mem.startsWith(u8, line, "<<<<<<< ")) {
+            conflict = true;
+            continue;
+        }
+        if (conflict and std.mem.startsWith(u8, line, ">>>>>>> ")) {
+            conflict = false;
+            continue;
+        }
+        if (conflict and (std.mem.eql(u8, line, "=======") or std.mem.startsWith(u8, line, "||||||| "))) continue;
+        if (std.mem.startsWith(u8, line, "pub const library: Input")) library_block = true;
+        const is_digest = std.mem.startsWith(u8, line, "pub const library_digest = ");
+        if (is_digest or (library_block and std.mem.startsWith(u8, line, "    .sha256 = "))) {
+            if (is_digest and !found) try out.print(a, "pub const library_digest = \"{s}\";", .{digest});
+            if (!is_digest and !done) try out.print(a, "    .sha256 = \"{s}\",", .{sum});
+            if (is_digest) found = true else done = true;
+        } else if (conflict) return error.ResolveOtherPins else try out.appendSlice(a, line);
+        if (std.mem.eql(u8, line, "};")) library_block = false;
+    }
+    if (!found or !done or conflict) return error.BadPins;
+    try out.appendSlice(a, text[offset..]);
+    return out.items;
+}
+
+test "release: merge source conflicts once and resume from the resolved index" {
+    if (builtin.os.tag == .windows) return;
+    const t = std.testing;
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const io = t.io;
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    const home = try tmp.dir.realPathFileAlloc(io, ".", a);
+    const at = try std.fs.path.join(a, &.{ home, "compiler" });
+    try tmp.dir.createDirPath(io, "compiler/.zig-cache");
+    try tmp.dir.createDirPath(io, "compiler/src/store");
+    const repo: LibraryEdit = .{ .a = a, .io = io, .root = at };
+    _ = try repo.git(&.{ "init", "-q", ".." });
+    const source = "diff --git a/src b/src\nnew file mode 100644\n--- /dev/null\n+++ b/src\n@@ -0,0 +1 @@\n+";
+    var base: S = undefined;
+    var left: S = undefined;
+    for ([_]S{ "base", "left", "right" }, 0..) |name, i| {
+        if (i == 2) _ = try repo.git(&.{ "checkout", "-q", "--detach", base });
+        const body = try std.mem.concat(a, u8, &.{ source, name, "\n" });
+        const digest = sha256(body);
+        const text = try std.mem.concat(a, u8, &.{ "diff --git a/DIGEST b/DIGEST\nnew file mode 100644\n--- /dev/null\n+++ b/DIGEST\n@@ -0,0 +1 @@\n+", &digest, "\n", body });
+        try put(a, io, at, "library.patch", text);
+        try put(a, io, at, "src/store/pins.zig", try std.fmt.allocPrint(a, "pub const library_digest = \"{s}\";\npub const library: Input = .{{\n    .name = \"library\",\n    .sha256 = \"{s}\",\n}};\n", .{ digest, digest }));
+        if (i == 1) {
+            const lib = try std.fs.path.join(a, &.{ home, ".blaze/library", &digest, "library" });
+            try cwd().createDirPath(io, lib);
+            try put(a, io, lib, "DIGEST", try std.mem.concat(a, u8, &.{ &digest, "\n" }));
+            try put(a, io, lib, "src", "left\n");
+        }
+        _ = try repo.git(&.{ "add", "library.patch", "src/store/pins.zig" });
+        _ = try repo.git(&.{ "commit", "-qm", name });
+        if (i == 0) base = try repo.git(&.{ "rev-parse", "HEAD" });
+        if (i == 1) left = try repo.git(&.{ "rev-parse", "HEAD" });
+    }
+    const right = try repo.git(&.{ "rev-parse", "HEAD" });
+    try t.expectError(error.GitFailed, repo.git(&.{ "merge", "--no-commit", left }));
+    try t.expectError(error.SourceConflict, LibraryEdit.run(a, io, at, home, null));
+    const work: LibraryEdit = .{ .a = a, .io = io, .root = try std.fmt.allocPrint(a, "{s}/.zig-cache/library-{s}-{s}", .{ at, right, left }) };
+    try put(a, io, work.root, "src", "both\n");
+    _ = try work.git(&.{ "add", "src" });
+    try LibraryEdit.run(a, io, at, home, null);
+    const merged = try tmp.dir.readFileAlloc(io, "compiler/library.patch", a, .unlimited);
+    const lib = try std.fs.path.join(a, &.{ home, ".blaze/library", &try libraryDigest(merged), "library" });
+    try t.expectEqualStrings("both\n", try cwd().readFileAlloc(io, try std.fs.path.join(a, &.{ lib, "src" }), a, .unlimited));
+    try LibraryEdit.run(a, io, at, home, lib);
+    try t.expectEqualStrings(merged, try tmp.dir.readFileAlloc(io, "compiler/library.patch", a, .unlimited));
 }

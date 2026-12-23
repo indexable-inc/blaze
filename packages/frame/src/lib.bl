@@ -1,4 +1,4 @@
-//! Query-planned columnar DataFrame engine (`bstd::frame`).
+//! Query-planned columnar DataFrame engine (`blaze_frame`).
 //!
 //! Pure `#![no_std]`, zero `unsafe`, zero external crates, zero stored allocators:
 //! - Flat SoA columnar storage ([`DataFrame`], [`Column`], [`ColumnData`]: `Int64`, `Float64`,

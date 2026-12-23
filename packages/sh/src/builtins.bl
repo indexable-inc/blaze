@@ -1,4 +1,4 @@
-//! Built-in commands for `blaze-sh` (`bstd::sh`).
+//! Built-in commands for `blaze-sh` (`blaze_sh`).
 //!
 //! Every builtin is pure sans-IO: filesystem, clock, process, system, and session effects go
 //! through [`crate::protocol::Request`] via [`Evaluator::request`], and every allocation lives

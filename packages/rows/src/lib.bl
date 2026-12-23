@@ -118,6 +118,14 @@ impl ListingRow for File {
     }
 }
 
+impl Render for File {
+    fn render(self, out: &mut dyn Write) -> Result<(), Error> {
+        out.write_all(self.measure().as_bytes())?;
+        out.write_all(b"  ")?;
+        self.label(out)
+    }
+}
+
 impl<S: Source, P: query::Checks<S>> Render for Query<S, P> where S::Row: ListingRow {
     fn render(move self, out: &mut dyn Write) -> Result<(), Error> {
         let rows = self.run()?;

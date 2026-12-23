@@ -3,7 +3,7 @@
 //! one with a byte limit never passes it and spends it exactly, its sends and receives
 //! counted together.
 //!
-//! The oracle looks past bstd's count: at what arrived at the two peer sockets, which belong
+//! The oracle looks past runtime's count: at what arrived at the two peer sockets, which belong
 //! to an unlimited `Net` of the same simulated world. Each datagram the limited socket sends
 //! starts with its send's index, so a peer can say which sends reached it, duplicates aside.
 //! A send refused (over the limit, or to a peer not reached) must have moved nothing: no
@@ -349,7 +349,7 @@ fn one_datagram_crosses_the_simulation() {
 
 /// The invariant: a `Net` narrowed to one bind address and one peer, with a byte limit,
 /// gives a UDP socket that binds and sends nowhere else and never passes the limit, its
-/// sends and receives spending it exactly, counted at the peers outside bstd's count.
+/// sends and receives spending it exactly, counted at the peers outside runtime's count.
 /// Prints "datagrams: narrowing and the byte limit held over 150 plans".
 #[test]
 fn a_udp_socket_keeps_its_nets_reach_and_limit() {

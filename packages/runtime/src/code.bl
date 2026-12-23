@@ -35,8 +35,8 @@ pub struct CodeError {
 impl fmt::Display for CodeError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match &self.module {
-            Some(module) => write!(f, "bstd::code {:?} of module {module}: {}", self.op, self.kind),
-            None => write!(f, "bstd::code {:?} of a region of memory: {}", self.op, self.kind),
+            Some(module) => write!(f, "blaze_runtime::code {:?} of module {module}: {}", self.op, self.kind),
+            None => write!(f, "blaze_runtime::code {:?} of a region of memory: {}", self.op, self.kind),
         }
     }
 }

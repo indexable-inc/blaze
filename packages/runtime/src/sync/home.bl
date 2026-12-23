@@ -1,7 +1,7 @@
 //! In debug builds, each thread-bound value checks that it ends on the thread that made it.
 //!
 //! Why: rustc checks `Send` across an `.await` and not across a fiber's wait, so a one-thread
-//! value held by a task that resumed on another thread would be a race rustc accepts. bstd's
+//! value held by a task that resumed on another thread would be a race rustc accepts. runtime's
 //! answer as rustc builds it is that a started task never changes its thread
 //! ([`crate::task`]); this mark is that rule's check on the values it protects. A value that
 //! moved threads by plain Rust (a `RefCell` is `Send`) trips it too, which is the point: these
@@ -9,7 +9,7 @@
 //! that is not `Send` live across one), so the mark checks nothing there.
 //!
 //! The wrappers dereference to the `core::cell` type they hold, so every call of it is theirs.
-//! bstd has no thread-local storage: what would be one is a value passed down
+//! runtime has no thread-local storage: what would be one is a value passed down
 //! (std.md, "What replaces a thread-local").
 
 use core::{
@@ -42,7 +42,7 @@ impl Drop for OneThread {
         #[cfg(all(debug_assertions, not(blaze)))]
         if !crate::rt::panicking() && crate::rt::thread_mark() != self.made_on {
             panic!(
-                "bstd::sync a one-thread value ended on another thread than the one that made it \
+                "blaze_runtime::sync a one-thread value ended on another thread than the one that made it \
                  (a started task never changes its thread)"
             );
         }
