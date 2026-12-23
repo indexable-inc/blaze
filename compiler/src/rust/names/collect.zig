@@ -56,6 +56,7 @@ pub fn run(c: *Crate, p: Place, items: tree.List) !void {
 /// define or import what they name. A chain of calls ends at the recursion limit.
 fn settle(w: *Walk) anyerror!void {
     const c = w.c;
+    var discovered: List(Pending) = .empty;
     while (true) {
         try solve(w);
         if (w.calls.items.len == 0 and try w.release()) continue;
@@ -69,12 +70,20 @@ fn settle(w: *Walk) anyerror!void {
             for (items) |x| try replaced.run(c, w, x);
         }
         if (w.calls.items.len == 0) {
+            if (c.options.edition == .blaze and try discover(w, &discovered)) continue;
             if (!w.harness) break;
             w.harness = false;
             try @import("builtin/harness.zig").main(c, w);
             continue;
         }
         try w.batch();
+    }
+    // Expansion can expose another definition of the very name that made it run.
+    for (discovered.items) |call| {
+        if (try c.foundMacro(call.ctx.scope, call.segments, call.place, .call)) |r| {
+            if (r == .err or r.def == call.target.?) continue;
+        }
+        try c.fault(call.place, .unresolved_macro, c.text(call.segments[call.segments.len - 1]));
     }
     for (w.guarded.items) |slot| if (slot) |g| try g.gate.reject(c, g.place);
     try @import("builtin/attributes.zig").finish(c);
@@ -93,6 +102,30 @@ fn settle(w: *Walk) anyerror!void {
         try c.record(.{ .buffer = call.place.buffer, .node = x.path }, .{ .res = .err });
         try c.fault(call.place, .unresolved_macro, c.text(call.segments[call.segments.len - 1]));
     };
+}
+
+/// Wait for ordinary imports and expansions. Decide the whole batch before
+/// expanding any call so that siblings see the same set of definitions.
+fn discover(w: *Walk, discovered: *List(Pending)) !bool {
+    const c = w.c;
+    const before = discovered.items.len;
+    for (w.pending.items) |*slot| {
+        const call = slot.* orelse continue;
+        if (call.target != null or call.start != .scope) continue;
+        const path = bang(c, call.place).path;
+        if (isOpaque(c, call.place, path)) continue;
+        const r = try c.foundMacro(call.ctx.scope, call.segments, call.place, .call) orelse continue;
+        if (r == .err) {
+            try c.record(.{ .buffer = call.place.buffer, .node = path }, .{ .res = .err });
+            slot.* = null;
+            continue;
+        }
+        slot.*.?.target = r.def;
+        try discovered.append(c.work, slot.*.?);
+    }
+    if (before == discovered.items.len) return false;
+    if (w.boundary == .none) c.invalidateFound();
+    return true;
 }
 
 fn solve(w: *Walk) anyerror!void {
@@ -819,6 +852,11 @@ pub fn expandBody(c: *Crate, owner: Def, local: ?Def, p: Place, n: tree.Index, a
         if (target == null) {
             if (macroPath(c, c.scope(owner), p, n, seg, c.start(path))) |r| {
                 if (r.unresolved == 0) target = r.res.def;
+            } else if (c.options.edition == .blaze and c.start(path) == .scope and !isOpaque(c, p, n)) {
+                if (try c.foundMacro(c.scope(owner), seg, p, .call)) |r| {
+                    if (r == .err) return c.record(path, .{ .res = .err });
+                    target = r.def;
+                }
             }
         }
         const d = target orelse {
