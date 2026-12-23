@@ -3,13 +3,14 @@
 //! The stream covers only calls through this wrapper. A returned error from
 //! the provider is an answer too. A mismatch poisons the rest of the run.
 
-use core::{any::Any, fmt::Debug};
+use core::{any::Any, cell::{Cell, RefCell}, fmt::Debug, panic::AssertUnwindSafe};
+use blaze_machine::StepCopy;
 use blaze_own::{Box, SharedAlloc, Vec};
 use crate::own::{AnyCapability, AnySecret, none};
 
 type Heap = SharedAlloc<'static>;
 
-/// A call to a method returning Result<R, E>. Inspect with Event::values.
+/// A complete call. Inspect with Event::values.
 struct Answer<Q, R> {
     question: Q,
     result: R,
@@ -44,6 +45,8 @@ impl Event {
 pub enum Stop {
     Different { at: usize },
     Storage { at: usize },
+    Reentered { at: usize },
+    Unanswered { at: usize },
 }
 
 /// Both questions at the first difference. None denotes the end of a run.
@@ -82,7 +85,7 @@ impl Recording {
             self.failed = None;
             self.asked = None;
         }
-        Boundary { provider: None, recording: self, next: 0 }.run(body)
+        Stream { provider: None, recording: self, next: 0 }.run(body)
     }
 }
 
@@ -91,10 +94,14 @@ pub struct Run<V> {
     pub recording: Recording,
 }
 
-/// Use #[blaze::intercept(Boundary)] on the provider trait. Each method
-/// returns Result<R, E> where E can report Stop. Owned Copy values keep
-/// subsequent provider mutations from changing earlier answers.
+/// Use #[blaze::intercept(Boundary)] on the provider trait. A single
+/// cursor orders shared and mutable calls on this task.
 pub struct Boundary<T> {
+    stream: RefCell<Stream<T>>,
+    reentered: Cell<bool>,
+}
+
+struct Stream<T> {
     provider: Option<T>,
     recording: Recording,
     next: usize,
@@ -107,31 +114,60 @@ pub fn record<T, V>(alloc: Heap, provider: T, body: impl FnOnce(&mut Boundary<T>
         asked: None,
         incomplete: false,
     };
-    Boundary { provider: Some(provider), recording, next: 0 }.run(body)
+    Stream { provider: Some(provider), recording, next: 0 }.run(body)
 }
 
-impl<T> Boundary<T> {
-    fn run<V>(mut self, body: impl FnOnce(&mut Self) -> V) -> Run<V> {
-        let value = body(&mut self);
-        let mut recording = self.recording;
-        if recording.failed.is_none() && self.next != recording.events.len() {
-            recording.failed = Some(Stop::Different { at: self.next });
-        }
-        Run { value: recording.failed.map_or(Ok(value), Err), recording }
-    }
+// A zero-sized signal carries no program data. The actual error stays in
+// the stream, even if a callback catches the unwind.
+struct Interrupted;
 
-    pub fn intercept<Q, R, E>(
-        &mut self,
+impl<T> Boundary<T> {
+    /// An infallible method has no value to return on divergence. Leave
+    /// the body at that call and deliver the typed stop at the run boundary.
+    pub fn intercept<Q, R>(
+        &self,
         method: &'static str,
         question: Q,
-        ask: impl FnOnce(&mut T, Q) -> Result<R, E>,
-    ) -> Result<R, E>
+        ask: impl FnOnce(&mut T, Q) -> R,
+    ) -> R
     where
-        Q: Copy + Eq + Debug + Send + Sync + 'static,
-        R: Copy + Send + Sync + 'static,
-        E: Copy + Send + Sync + From<Stop> + 'static,
+        Q: StepCopy + Eq + Debug + Send + Sync + 'static,
+        R: StepCopy + Send + Sync + 'static,
     {
-        self.answer(method, question, ask).map_err(E::from)?
+        match self.stream.try_borrow_mut() {
+            Ok(mut stream) => {
+                if let Ok(value) = stream.answer(method, question, ask) {
+                    return value;
+                }
+            }
+            Err(_) => self.reentered.set(true),
+        }
+        crate::rt::resume_unwind(alloc::boxed::Box::new(Interrupted))
+    }
+}
+
+impl<T> Stream<T> {
+    fn run<V>(self, body: impl FnOnce(&mut Boundary<T>) -> V) -> Run<V> {
+        if let Some(stop) = self.recording.failed {
+            return Run { value: Err(stop), recording: self.recording };
+        }
+        let mut boundary = Boundary { stream: RefCell::new(self), reentered: Cell::new(false) };
+        let ran = crate::rt::catch_unwind(AssertUnwindSafe(|| body(&mut boundary)));
+        let stream = boundary.stream.into_inner();
+        let mut recording = stream.recording;
+        if boundary.reentered.get() {
+            recording.failed = Some(Stop::Reentered { at: stream.next });
+            recording.incomplete = stream.provider.is_some();
+        } else if recording.failed.is_none() && stream.next != recording.events.len() {
+            recording.failed = Some(Stop::Different { at: stream.next });
+        }
+        let value = match (ran, recording.failed) {
+            (Ok(value), None) => Ok(value),
+            (Ok(_), Some(stop)) => Err(stop),
+            (Err(payload), Some(stop)) if payload.is::<Interrupted>() => Err(stop),
+            (Err(payload), _) => crate::rt::resume_unwind(payload),
+        };
+        Run { value, recording }
     }
 
     fn answer<Q, R>(
@@ -141,8 +177,8 @@ impl<T> Boundary<T> {
         ask: impl FnOnce(&mut T, Q) -> R,
     ) -> Result<R, Stop>
     where
-        Q: Copy + Eq + Debug + Send + Sync + 'static,
-        R: Copy + Send + Sync + 'static,
+        Q: StepCopy + Eq + Debug + Send + Sync + 'static,
+        R: StepCopy + Send + Sync + 'static,
     {
         let () = const { assert!(none::<Q, AnySecret>()) };
         let () = const { assert!(none::<R, AnySecret>()) };
@@ -153,14 +189,20 @@ impl<T> Boundary<T> {
         let alloc = *log.events.allocator();
         let at = self.next;
         if let Some(provider) = self.provider.as_mut() {
+            // A caller may catch an unwind inside the body. Such a call
+            // cannot disappear and leave a usable recording of its suffix.
+            log.failed = Some(Stop::Unanswered { at });
+            log.incomplete = true;
+            let saved = question.copy_step();
             let result = ask(provider, question);
-            if let Ok(row) = Box::try_new_in(Answer { question, result }, alloc) {
+            if let Ok(row) = Box::try_new_in(Answer { question: saved, result: result.copy_step() }, alloc) {
                 if log.events.try_push(Event { method, data: row }).is_ok() {
+                    log.failed = None;
+                    log.incomplete = false;
                     self.next += 1;
                     return Ok(result);
                 }
             }
-            log.incomplete = true;
             log.failed = Some(Stop::Storage { at });
             return Err(Stop::Storage { at });
         }
@@ -169,7 +211,7 @@ impl<T> Boundary<T> {
                 if let Some((expected, answer)) = event.values::<Q, R>() {
                     if *expected == question {
                         self.next += 1;
-                        return Ok(*answer);
+                        return Ok(answer.copy_step());
                     }
                 }
             }
@@ -191,14 +233,14 @@ impl<T> Boundary<T> {
 /// changes the question. The tape is only consulted during capture.
 #[cfg(any(test, feature = "sim-draws"))]
 impl Boundary<blaze_sim::Tape> {
-    pub fn turn(&mut self, ready: u64) -> Result<Option<u32>, Stop> {
+    pub fn turn(&self, ready: u64) -> Option<u32> {
         self.intercept("scheduler::turn", (ready,), |tape, (mut tasks,)| {
-            if tasks == 0 { return Ok(None) }
+            if tasks == 0 { return None }
             let index = tape.below(u64::from(tasks.count_ones()), "runnable task");
             for _ in 0..index {
                 tasks &= tasks - 1;
             }
-            Ok(Some(tasks.trailing_zeros()))
+            Some(tasks.trailing_zeros())
         })
     }
 }
@@ -211,11 +253,11 @@ mod tests {
 
     #[test]
     fn interleaved_reads_lose_an_update_on_every_play() {
-        fn increment(s: &mut Boundary<blaze_sim::Tape>) -> Result<u32, Stop> {
+        fn increment(s: &mut Boundary<blaze_sim::Tape>) -> u32 {
             let mut ready = 3;
             let mut saved = [None, None];
             let mut counter = 0;
-            while let Some(task) = s.turn(ready)? {
+            while let Some(task) = s.turn(ready) {
                 let slot = &mut saved[usize::try_from(task).unwrap()];
                 if let Some(before) = *slot {
                     counter = before + 1;
@@ -224,13 +266,13 @@ mod tests {
                     *slot = Some(counter);
                 }
             }
-            Ok(counter)
+            counter
         }
         let alloc = blaze_own::testing::heap().shared();
         let serial = record(alloc, blaze_sim::Tape::calm(), increment);
-        assert_eq!(serial.value, Ok(Ok(2)));
+        assert_eq!(serial.value, Ok(2));
         let race = record(alloc, blaze_sim::Tape::replay(&[0, 1, 0, 0]), increment);
-        assert_eq!(race.value, Ok(Ok(1)));
+        assert_eq!(race.value, Ok(1));
         let again = race.recording.play(increment);
         assert_eq!(again.value, race.value);
         // The same number of alternatives, with a different runnable task.
@@ -253,8 +295,8 @@ mod tests {
         assert_eq!(run.value, Ok((Ok(6), Ok(7))));
         let changed = run.recording.play(|s| {
             assert_eq!(draw(s, 9), Ok(6));
-            assert_eq!(draw(s, 8), Err(Stop::Different { at: 1 }));
-            assert_eq!(draw(s, 9), Err(Stop::Different { at: 1 }));
+            let _ = draw(s, 8);
+            panic!("continued after divergence");
         });
         let diff = changed.recording.difference().unwrap();
         assert_eq!(diff.at, 1);
