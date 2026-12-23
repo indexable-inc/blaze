@@ -11,6 +11,8 @@ pub const Code = enum(u16) {
     lifetime = 1,
     /// What a coroutine holds while it is suspended lacks an auto trait.
     bound = 277,
+    /// Two types that differ in what a binder within them ties together.
+    mismatched = 308,
     uninitialized = 381,
     moved = 382,
     /// A destructor that evaluation cannot run.

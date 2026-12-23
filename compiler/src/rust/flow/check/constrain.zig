@@ -14,6 +14,7 @@
 const std = @import("std");
 const IdMap = @import("../../map.zig").Map;
 const g = @import("../graph.zig");
+const Code = @import("../fault.zig").Code;
 const ids = @import("../../ids.zig");
 const ty = @import("../../types/ty.zig");
 const fold = @import("../../types/fold.zig");
@@ -35,12 +36,11 @@ pub const unknown: Node = 1;
 /// `guess`: stricter than the language, so a failure through it proves nothing.
 pub const Edge = struct { from: Node, to: Node, guess: bool = false, at: @FieldType(g.BlockInfo, "origin") };
 /// A node with an identity of its own. A placeholder stands for every
-/// lifetime at once, so nothing made before it can depend on it. A `thread`
-/// one is the address of a thread-local: it outlives nothing but this body.
+/// lifetime at once, so nothing made before it can depend on it.
 /// A projection also outlives what everything with an edge into `args` outlives.
 /// `subject`: the generic type that the node stands for.
-/// `strict`: a placeholder of which all promises are known, so a failure through it is a fault.
-pub const Rigid = struct { node: Node, placeholder: bool = false, strict: bool = false, thread: bool = false, args: ?Node = null, subject: ?T = null };
+/// `fault`: what a failure through it is. Null for a placeholder of which some promise may be unknown.
+pub const Rigid = struct { node: Node, placeholder: bool = false, fault: ?Code = .lifetime, args: ?Node = null, subject: ?T = null };
 /// The records of `typed.Outlives` whose edges exist.
 pub const Debt = struct { def: Def, need: outlives.Need, args: T };
 pub const Paid = std.HashMapUnmanaged(Debt, void, struct {
@@ -214,15 +214,10 @@ pub fn Constraints(comptime Q: type) type {
             try s.rigid.append(s.a, .{ .node = n });
             return n;
         }
-        fn placeholder(s: *S) !Node {
+        /// `.lifetime` for a signature that is written out, promises included.
+        fn placeholder(s: *S, fault: ?Code) !Node {
             const n = try s.node();
-            try s.rigid.append(s.a, .{ .node = n, .placeholder = true });
-            return n;
-        }
-        /// One for a signature that is written out, promises included.
-        fn strict(s: *S) !Node {
-            const n = try s.node();
-            try s.rigid.append(s.a, .{ .node = n, .placeholder = true, .strict = true });
+            try s.rigid.append(s.a, .{ .node = n, .placeholder = true, .fault = fault });
             return n;
         }
         fn edge(s: *S, from: Node, to: Node) !void {
@@ -354,7 +349,7 @@ pub fn Constraints(comptime Q: type) type {
             const def = moved orelse it.def;
             const info = try s.q.coroutine(def);
             const late = try s.a.alloc(Arg, c.signature.regions);
-            for (late) |*arg| arg.* = .of(.region, try s.term(if (how == .some) try s.node() else try s.strict()));
+            for (late) |*arg| arg.* = .of(.region, try s.term(if (how == .some) try s.node() else try s.placeholder(.lifetime)));
             const terms = s.ts.items(try s.land(try s.signed(t, try s.ts.list(late)), if (how == .some) .fresh else .every));
             const inputs = terms[0 .. terms.len - 1];
             const awaited = terms[terms.len - 1].term();
@@ -476,7 +471,7 @@ pub fn Constraints(comptime Q: type) type {
                         .fresh => s.fresh(),
                         .unknown => s.term(unknown),
                         .universal => s.term(try s.universal()),
-                        .every => s.term(try s.strict()),
+                        .every => s.term(try s.placeholder(.lifetime)),
                         .eternal => s.term(static),
                     },
                     .re_static => return s.term(static),
@@ -493,7 +488,7 @@ pub fn Constraints(comptime Q: type) type {
                             const args = try s.a.alloc(Arg, try s.hiddenCount(s.ts.get(out)));
                             for (args) |*arg| arg.* = .of(.region, switch (w.erased) {
                                 .universal => try s.term(try s.universal()),
-                                .every => try s.term(try s.strict()),
+                                .every => try s.term(try s.placeholder(.lifetime)),
                                 .fresh, .unknown, .eternal => try s.fresh(),
                             });
                             v.args = try solve.concat(s.ts, s.ts.items(v.args), args);
@@ -890,15 +885,17 @@ pub fn Constraints(comptime Q: type) type {
         }
 
         /// What stands for a bound lifetime: one to choose, any at all, or the longest, which is
-        /// the strongest reading of a bound that names it on the right only.
-        const Opening = enum { fresh, every, static };
+        /// the strongest reading of a bound that names it on the right only. `typed` is any at all in
+        /// the binder of a type, which promises nothing about it, not even that the type is well formed.
+        const Opening = enum { fresh, every, typed, static };
         fn open(s: *S, t: T, regions: u32, how: Opening) !T {
             if (regions == 0) return t;
             const args = try s.a.alloc(Arg, regions);
             for (args) |*arg| {
                 arg.* = .of(.region, try s.term(switch (how) {
                     .fresh => try s.node(),
-                    .every => try s.placeholder(),
+                    .every => try s.placeholder(null),
+                    .typed => try s.placeholder(.mismatched),
                     .static => static,
                 }));
             }
@@ -914,7 +911,7 @@ pub fn Constraints(comptime Q: type) type {
         fn called(s: *S, to: @FieldType(ty.Kind, "fn_ptr"), from: T) ![]const Arg {
             const shared = to.regions != 0 and s.closed(to.sig) and s.closed(from);
             const known = if (shared) s.openings.get(to.sig) else null;
-            const opened = known orelse try s.unbind(to.sig, to.regions, .every);
+            const opened = known orelse try s.unbind(to.sig, to.regions, .typed);
             if (shared and known == null) try s.openings.put(s.a, to.sig, opened);
             return s.ts.items(s.ts.get(opened).sig.tys);
         }
@@ -933,7 +930,7 @@ pub fn Constraints(comptime Q: type) type {
             for (given, wanted, 1..) |a, b, i| try s.relate(a.term(), b.term(), if (exact) .exact else if (i == given.len) .co else .contra, depth);
         }
         fn object(s: *S, from: @FieldType(ty.Kind, "dynamic"), to: @FieldType(ty.Kind, "dynamic"), x: T, y: T, depth: usize) !void {
-            const wanted = try s.unbind(to.preds, to.regions, .every);
+            const wanted = try s.unbind(to.preds, to.regions, .typed);
             const given = try s.unbind(from.preds, from.regions, .fresh);
             try s.lists(given, wanted, .exact, x, y, depth);
         }
@@ -1820,7 +1817,7 @@ pub fn Constraints(comptime Q: type) type {
             const starts = .{ s.nodes, s.rigid.items.len, s.hard.items.len, s.returned.items.len };
             const sig = try s.callable(try s.operand(op), .called, .some, 0) orelse return error.GapRegionCallee;
             if (!std.meta.eql(mark, s.marked())) return sig;
-            for (s.rigid.items[starts[1]..]) |r| if (r.thread or r.args != null or r.subject != null) return sig;
+            for (s.rigid.items[starts[1]..]) |r| if (r.fault == .thread_borrow or r.args != null or r.subject != null) return sig;
             if (known == null and s.rigid.items.len != starts[1]) {
                 try s.records.put(s.a, key, null);
                 return sig;
@@ -2257,7 +2254,7 @@ pub fn Constraints(comptime Q: type) type {
             s.guess = before;
             // Its own body only makes the future, which one call for any lifetimes checks.
             if (s.ts.tag(into) == .coroutine_closure) {
-                _ = try s.future(into, .{ .during = try s.strict() }, .every);
+                _ = try s.future(into, .{ .during = try s.placeholder(.lifetime) }, .every);
                 return;
             }
             try s.owes(def, mine);
@@ -2334,7 +2331,7 @@ pub fn Constraints(comptime Q: type) type {
                     const k = s.ts.get(into);
                     if (k != .ref) return;
                     const n = try s.node();
-                    try s.rigid.append(s.a, .{ .node = n, .thread = true });
+                    try s.rigid.append(s.a, .{ .node = n, .fault = .thread_borrow });
                     try s.edge(n, try s.free(k.ref.region));
                 },
                 .cast => |v| try s.cast(v.kind, try s.operand(v.value), into),
