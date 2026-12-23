@@ -558,6 +558,24 @@ test "rust.reuse a body with items of its own is edited in the image of a progra
     });
 }
 
+test "rust.reuse an edit of a method that hides its type leaves the callers of its trait alone" {
+    if (@import("builtin").os.tag == .windows) return error.SkipZigTest;
+    const callers = comptime out: {
+        var out: S = "";
+        for (0..10) |i| out = out ++ std.fmt.comptimePrint(" pub fn call{d}<T:Op>(t:&T)->i32 {{let f=|v:i32| v; let r=t.op(); f(r.of())}}", .{i});
+        break :out out;
+    };
+    const part = "pub trait Of { fn of(&self)->i32; } impl Of for i32 { fn of(&self)->i32 {1} } pub trait Op { fn op(&self)->impl Of; }" ++ callers;
+    const head = "mod part; use part::{Op,Of}; pub struct One;\nimpl Op for One {fn op(&self)->impl Of {";
+    try compareSteps(4, &.{
+        .{ .lib = head ++ "1}}", .part = part, .edited = null, .faults = false },
+        .{ .lib = head ++ "2}}", .part = part, .edited = null, .faults = false },
+        .{ .lib = head ++ "let n=3; n}}", .part = part, .edited = 1, .faults = false },
+        .{ .lib = head ++ "let f=|x:i32| x; f(4)}}", .part = part, .edited = 1, .faults = false },
+        .{ .lib = head ++ "true}}", .part = part, .edited = 1, .faults = true },
+    });
+}
+
 test "rust.reuse permanent: a fault is told while a file that is not plain source changed too" {
     if (@import("builtin").os.tag == .windows) return error.SkipZigTest;
     const t = std.testing;

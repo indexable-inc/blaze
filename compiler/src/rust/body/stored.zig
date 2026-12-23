@@ -532,6 +532,14 @@ pub fn closures(q: *Worker, owner: Def) query.Error![]const Closure {
     return out.items;
 }
 
+/// `Kept.hides` of the body of `d`. One that is refused is refused where it stands, and names none.
+pub fn opaques(q: *Worker, d: Def) query.Error![]const Def {
+    return switch ((try checked(q, d)).*) {
+        .body => |*kept| kept.hides,
+        .fault, .refused => &.{},
+    };
+}
+
 /// The type that a body gives the opaque type `def`, in the parameters that name `def`.
 pub fn revealed(q: *Worker, def: Def) query.Error!ty.Ty {
     return reveal(q, def) catch |err| switch (err) {

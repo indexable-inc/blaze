@@ -226,6 +226,7 @@ pub fn Database(comptime Names: type) type {
             graph: *const fn (q: *Worker, d: Def, in_const: bool) Error!query.Stored,
             closures: *const fn (*Worker, Def) Error![]const @import("signature.zig").Closure,
             held: *const fn (*Worker, Def) Error![]const query.Held,
+            opaques: *const fn (*Worker, Def) Error![]const Def,
             revealed: *const fn (*Worker, Def) Error!ty.Ty,
             /// The value of a constant that a type names, for arguments without regions and inference variables.
             constant: *const fn (*Worker, Def, ty.Term) A.Error!query.Answer,
@@ -443,6 +444,11 @@ pub fn Database(comptime Names: type) type {
             pub fn closures(q: *Q, d: Def) Error![]const @import("signature.zig").Closure {
                 if (!q.db.indexed) return q.fail(d, "closure requires impl index");
                 return (try cache.ask(q, d, .closures, @import("signature.zig").closures)).*;
+            }
+            /// The opaque types that the expressions of a body name: all that `flow/endless.zig` asks about other
+            /// bodies. An answer of its own, so that an edit that leaves it as it was does not reach who asked.
+            pub fn opaques(q: *Q, d: Def) Error![]const Def {
+                return (try cache.ask(q, d, .opaques, @import("signature.zig").opaques)).*;
             }
             /// `body/stored.zig` gives it its type.
             pub fn checked(q: *Q, d: Def) Error!*const anyopaque {

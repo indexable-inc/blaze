@@ -56,11 +56,7 @@ fn Circles(comptime Q: type) type {
             if (s.depth == 512) return true;
             s.depth += 1;
             defer s.depth -= 1;
-            switch ((try @import("../body/stored.zig").checked(s.q, d)).*) {
-                .body => |*kept| for (kept.hides) |x| if (try s.called(x)) return true,
-                // It is refused where it stands.
-                .fault, .refused => {},
-            }
+            for (try s.q.opaques(d)) |x| if (try s.called(x)) return true;
             try s.inside.put(s.a, d, false);
             return false;
         }
