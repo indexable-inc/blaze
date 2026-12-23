@@ -13,6 +13,21 @@ or by `{ .. }`. Thus `{ a }` stays a block, `{ a, }` is a record, and `{ ..base 
 stays a range in a block. A required block always wins. In a generic argument,
 require the name and colon. Use the edition of the opening brace, including in macros.
 
+## The place gives the type
+
+Where a struct is expected, `{ name: "blaze" }` is that struct. Omitted fields take their defaults and the first
+missing one without a default is an error that names it. The type is expected from an annotation, a parameter, a field,
+a return type or an element of a list. Without an expected type the value is a plain record.
+
+```
+let p: Project = { name: "blaze", uses: { cef: "156.3.0" } }
+serve({ port: 443 })
+```
+
+A file can be such a value. `project.bl` is one expression whose expected type is `Project`, and any package can read
+its own settings in the same way with a type of its own. A file read like this holds literals only, so reading it runs
+nothing. Private fields and fields with a stated check cannot be set in this way outside their package.
+
 ## Identity
 
 Sort names by byte for type identity and tuple layout. Match the field types in
