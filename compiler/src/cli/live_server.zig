@@ -11,6 +11,40 @@ const wire = @import("../project/live_wire.zig");
 const hash = @import("../store/file_hash.zig");
 const supported = builtin.os.tag == .macos and builtin.cpu.arch == .aarch64;
 
+const events = @import("../project/events.zig");
+// Use the same event lines across the persistent daemon boundary. In
+// particular, stdout may not be UTF-8, even when the next chunk completes it.
+const Answer = struct {
+    status: u8,
+    snapshot: ?S,
+    did: []const @import("behavior.zig").Did,
+    say: bool,
+    output: S,
+    diagnostics_text: S,
+
+    fn encode(a: A, r: engine.Result) !S {
+        var out: Io.Writer.Allocating = .init(a);
+        const meta: Answer = .{ .status = r.status, .snapshot = r.snapshot, .did = r.did, .say = r.say, .output = r.output, .diagnostics_text = r.diagnostics_text };
+        try std.json.Stringify.value(meta, .{}, &out.writer);
+        try out.writer.writeByte('\n');
+        for (r.events) |event| {
+            const line = try events.line(std.heap.page_allocator, event);
+            defer std.heap.page_allocator.free(line);
+            try out.writer.writeAll(line);
+        }
+        return out.written();
+    }
+
+    fn decode(a: A, data: S) !engine.Result {
+        if (!std.mem.endsWith(u8, data, "\n")) return error.HostFrame;
+        var lines = std.mem.splitScalar(u8, data[0 .. data.len - 1], '\n');
+        const meta = try std.json.parseFromSliceLeaky(Answer, a, lines.next() orelse return error.HostFrame, .{});
+        var items: std.ArrayList(events.Event) = .empty;
+        while (lines.next()) |line| try items.append(a, try events.event(a, line));
+        return .{ .status = meta.status, .snapshot = meta.snapshot, .did = meta.did, .say = meta.say, .output = meta.output, .diagnostics_text = meta.diagnostics_text, .events = items.items };
+    }
+};
+
 const Grants = struct {
     net: bool,
     read: []const S,
@@ -172,7 +206,7 @@ pub fn submit(a: A, io: Io, dir: Io.Dir, cell: engine.Cell) !engine.Result {
     defer _ = c.close(fd);
     // No retry after this point. Even a lost reply can mean a committed cell.
     try send(fd, data);
-    return std.json.parseFromSliceLeaky(engine.Result, a, try receive(a, fd), .{});
+    return Answer.decode(a, try receive(a, fd));
 }
 
 pub fn stop(a: A, io: Io, dir: Io.Dir) !void {
@@ -234,7 +268,7 @@ pub fn serve(_: A, io: Io, args: []const S) !u8 {
                 try engine.refuse(&log.writer, err);
                 break :blk engine.Result{ .status = 2, .diagnostics_text = log.written(), .snapshot = try engine.forget(a, req.snapshot) };
             };
-            send(fd, try std.json.Stringify.valueAlloc(a, result, .{})) catch |err| {
+            send(fd, try Answer.encode(a, result)) catch |err| {
                 if (err != error.HostPipe) return err;
             };
         }

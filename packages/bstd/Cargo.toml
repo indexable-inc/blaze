@@ -157,10 +157,7 @@ blaze-pbr = { workspace = true, optional = true }
 blaze-sys.workspace = true
 
 [target.'cfg(target_os = "macos")'.dependencies]
-objc2-core-foundation = { workspace = true, optional = true }
-objc2-core-media = { workspace = true, optional = true }
-objc2-core-video = { workspace = true, optional = true }
-objc2-video-toolbox = { workspace = true, optional = true }
+blaze-video-toolbox = { path = "../video-toolbox", optional = true }
 
 [features]
 # Keep the full facade for applications and implicit bstd. Compiler hosts use
@@ -215,14 +212,8 @@ testing = ["blaze-runtime/testing", "blaze-core/testing", "blaze-own/testing", "
 # `edition = "blaze-2026.11"` crates.
 std-bridge = ["blaze-own/std"]
 # `bstd::video`: the MP4 muxer, and the HEVC encoder on VideoToolbox on macOS, which links
-# VideoToolbox, CoreMedia, CoreVideo, CoreFoundation, IOSurface, libobjc and Foundation.
-video = [
-    "dep:blaze-video",
-    "dep:objc2-core-foundation",
-    "dep:objc2-core-media",
-    "dep:objc2-core-video",
-    "dep:objc2-video-toolbox",
-]
+# VideoToolbox, CoreMedia, CoreVideo, CoreFoundation.
+video = ["dep:blaze-video", "dep:blaze-video-toolbox"]
 
 [dev-dependencies]
 blaze-runtime = { workspace = true, features = ["testing", "sim-draws"] }

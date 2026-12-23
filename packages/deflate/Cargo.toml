@@ -22,10 +22,8 @@ blaze-own.workspace = true
 blaze-own = { workspace = true, features = ["testing"] }
 # Property tests and planted-bug controls.
 blaze-sim.workspace = true
-# The reference the tests compare against (both directions); a dev-dependency only, so it is in
-# no normal graph. `with-alloc` turns on its Vec helpers for the tests alone (resolver 2 keeps
-# dev features out of normal builds).
-miniz_oxide = { workspace = true, features = ["with-alloc"] }
+# Independent encoder and decoder for the differential tests and cost example.
+blaze-miniz = { path = "../miniz" }
 
 [lints]
 workspace = true

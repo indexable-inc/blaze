@@ -77,6 +77,11 @@ pub const ScriptFacts = struct {
                 .{ .input = "CARGO_CFG_TARGET_HAS_RELIABLE_F128", .cfg = "f128_enabled" },
             },
         },
+        // test. The script asks `rustc -vV` for a nightly, which `probe.zig` answers. Without it libtest refuses `--format json`.
+        .{
+            .digest = "c56938a38c5edcd4c4e5e2e5eb64276341cab040d66de43042e57099bc44999d".*,
+            .cfgs = &.{"enable_unstable_features"},
+        },
     };
 
     fn matches(source: Str, digest: [64]u8) bool {

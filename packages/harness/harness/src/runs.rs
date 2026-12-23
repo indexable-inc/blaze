@@ -396,7 +396,7 @@ fn signal_group(live: &Live, sig: i32) -> std::io::Result<bool> {
     let Some(group) = *pid else { return Ok(false) };
     match crate::daemon::SignalTarget::Group(group).send(sig) {
         Ok(()) => Ok(true),
-        Err(e) if e.raw_os_error() == Some(libc::ESRCH) => Ok(false),
+        Err(e) if e.raw_os_error() == Some(i32::from(blaze_sys::Errno::Srch.raw())) => Ok(false),
         Err(e) => Err(e),
     }
 }
@@ -477,7 +477,7 @@ fn start(
         "pipelines": pipelines, "stages": stages,
     });
     if let Err(e) = write_meta(&d, &meta, a) {
-        if let Err(kill) = crate::daemon::SignalTarget::Group(pid).send(libc::SIGKILL) {
+        if let Err(kill) = crate::daemon::SignalTarget::Group(pid).send(blaze_sys::posix::signal::SIGKILL) {
             eprintln!("stop unregistered run {id}: {kill}");
         }
         return Err(e);
@@ -579,7 +579,7 @@ fn start(
         let id3 = id2.clone();
         if let Err(e) = tokio::task::spawn_blocking(move || {
             index(&id3, a);
-            archive::compact_bg(id3);
+            archive::compact_bg(id3, a);
         })
         .await
         {
@@ -708,14 +708,19 @@ fn status_at(id: &str, d: &Path, with_procs: bool, a: H) -> Result<Option<Value>
     Ok(Some(m))
 }
 
-/// Live processes under `root` (inclusive), from ps.
-fn descendants(root: u32, a: H) -> Vec<Value> {
-    let ps = {
+/// Serialize only the spawn with PTY setup. A slow command must not block new sessions.
+pub(crate) fn capture(program: &str, args: &[&str]) -> std::io::Result<std::process::Output> {
+    let child = {
         let _exec = crate::daemon::PTY_EXEC.lock();
-        std::process::Command::new("ps").args(["-axo", "pid=,ppid=,stat=,etime=,command="])
+        std::process::Command::new(program).args(args)
             .stdin(std::process::Stdio::null()).stdout(std::process::Stdio::piped()).stderr(std::process::Stdio::piped()).spawn()
     };
-    let Ok(o) = ps.and_then(std::process::Child::wait_with_output) else { return vec![] };
+    child.and_then(std::process::Child::wait_with_output)
+}
+
+/// Live processes under `root` (inclusive), from ps.
+fn descendants(root: u32, a: H) -> Vec<Value> {
+    let Ok(o) = capture("ps", &["-axo", "pid=,ppid=,stat=,etime=,command="]) else { return vec![] };
     let text = String::from_utf8_lossy(&o.stdout);
     let mut rows = vec![];
     for line in text.lines() {
@@ -996,7 +1001,7 @@ fn read(id: &str, stage: Option<usize>, stream: &str, offset: u64, max: usize, w
 fn kill(id: &str, a: H) -> Result<Value> {
     run_dir(id)?;
     let Some(l) = store().live.lock().get(id).cloned() else { return Ok(value!(in a; { "ok": true, "running": false })) };
-    if !signal_group(&l, libc::SIGTERM).with_context(|| format!("terminate run {id}"))? {
+    if !signal_group(&l, blaze_sys::posix::signal::SIGTERM).with_context(|| format!("terminate run {id}"))? {
         return Ok(value!(in a; { "ok": true, "running": false }));
     }
     let mut done = l.done.clone();
@@ -1004,7 +1009,7 @@ fn kill(id: &str, a: H) -> Result<Value> {
     tokio::spawn(async move {
         if tokio::time::timeout(Duration::from_secs(3), done.wait_for(|d| *d)).await.is_err() {
             let Some(l) = live.upgrade() else { return };
-            if let Err(e) = signal_group(&l, libc::SIGKILL) {
+            if let Err(e) = signal_group(&l, blaze_sys::posix::signal::SIGKILL) {
                 eprintln!("kill run group: {e}");
             }
         }

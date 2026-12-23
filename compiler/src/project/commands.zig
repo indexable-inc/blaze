@@ -28,7 +28,7 @@ const ids = @import("../rust/ids.zig");
 const Def = ids.Def;
 const archives = @import("archives.zig");
 const mono = @import("../rust/mono/mod.zig");
-const native = @import("../rust/mono/native.zig");
+const native = @import("../codegen/native.zig");
 const confined = @import("confined.zig");
 const TestOutput = @import("test_image.zig").Output;
 const passed = @import("passed.zig");
@@ -335,7 +335,7 @@ fn openQueries(a: A, io: Io, shared: ?*Library, given: S, target: Target, worker
             try witness.note(try std.fs.path.join(a, &.{ root, "blaze.lock" }));
         }
         // Macros read it.
-        for (ready.plan.units) |u| if (file == null) try witness.note(try std.fs.path.join(a, &.{ u.package.dir, "Cargo.toml" }));
+        for (ready.plan.units) |u| if (file == null) for ([_]S{ "Cargo.toml", "package.bl" }) |of_package| try witness.note(try std.fs.path.join(a, &.{ u.package.dir, of_package }));
         settling = .{ .record = record, .compared = compared, .witness = witness };
     };
     var own: Own = .{};
@@ -881,8 +881,7 @@ fn memberDir(a: A, io: Io, dir: S, name: S, w: *Io.Writer) !?S {
     var cache: graph.Cache = .{ .a = a, .io = io, .index_dir = "", .src_dir = "", .until = null };
     if (try graph.locateProject(a, &cache, dir)) |location| {
         errdefer if (cache.clash.len != 0) w.print("{s}\n", .{cache.clash}) catch {};
-        const members = try @import("../rust/package/discover.zig").members(a, io, location.root, &cache.clash);
-        for (members) |member| if (std.mem.eql(u8, member.name, name)) return member.dir;
+        if ((try graph.Project.open(a, &cache, location.root)).find(name)) |member| return member.dir;
         try w.print("no package named `{s}` in this project\n", .{name});
         return null;
     }
@@ -2124,6 +2123,21 @@ test "rust.check a program that uses std runs" {
             try t.expectEqual(expected, std.meta.activeTag(answer));
         }
     }
+}
+
+test "project.world a crate that does no input or output can be tested" {
+    const t = std.testing;
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    var trial: Trial = undefined;
+    try trial.open(arena.allocator());
+    defer trial.close();
+    var out = Io.Writer.Allocating.init(arena.allocator());
+    errdefer std.debug.print("{s}", .{out.written()});
+    const head = "#![feature(register_tool, custom_inner_attributes)] #![register_tool(blaze)] #![blaze::sans_io] ";
+    const made = try trial.build(head ++ "pub fn twice(n: u32) -> u32 { n.wrapping_mul(2) } #[test] fn doubles() { assert!(twice(2) == 4); }", &out.writer);
+    try t.expectEqual(1, made.programs.len);
+    try t.expectEqual(0, try runMade(arena.allocator(), t.io, made, .{ .quiet = true }, &.{}, &out.writer));
 }
 
 /// A package whose tests are built and run here, with the library open for all its builds.

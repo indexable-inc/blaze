@@ -162,13 +162,18 @@ fn buildBlood(d: *Dev, c: Package, work: S, fixture: S, pkg: S, blood: S) !Progr
     const exe = try d.path(&.{ work, "blood-run" });
     const app = try d.makeDir(try d.path(&.{ work, "app", "src" }));
     const deps = try d.makeDir(try d.path(&.{ work, "pkg" }));
-    try d.run(.{ .argv = &.{ "/bin/cp", "-R", try d.path(&.{ pkg, @tagName(c) }), deps } });
     if (c == .vt) {
-        const ui = try d.makeDir(try d.path(&.{ deps, "ui" }));
-        try d.run(.{ .argv = &.{ "/bin/cp", "-R", try d.path(&.{ pkg, "ui", "tokens" }), ui } });
+        // The full terminal depends on a newer zstd interface than Blood 0.0.19.
+        // Extract both sides' predicates verbatim from their package sources.
+        const vt = try d.makeDir(try d.path(&.{ deps, "vt" }));
+        const glyph = try d.read(try d.path(&.{ pkg, "vt", "protocol", "glyph.blood" }));
+        const predicate = try section(glyph, "pub fn glyph_is_pua(", "\n}\n", .through);
+        try d.write(try d.path(&.{ vt, "package.blood" }), "Package { name: \"vt\", src: \".\" }\n");
+        try d.write(try d.path(&.{ vt, "glyph.blood" }), try std.mem.concat(d.a, u8, &.{ "namespace vt\n", predicate }));
+    } else {
+        try d.run(.{ .argv = &.{ "/bin/cp", "-R", try d.path(&.{ pkg, @tagName(c) }), deps } });
     }
-    const members: S = if (c == .vt) "\"pkg/vt\", \"pkg/ui/tokens\"" else "\"pkg/*\"";
-    try d.write(try d.path(&.{ work, "workspace.blood" }), try d.fmt("Workspace {{ members: [\"app\", {s}] }}\n", .{members}));
+    try d.write(try d.path(&.{ work, "workspace.blood" }), "Workspace { members: [\"app\", \"pkg/*\"] }\n");
     // The time package declares filesystem access for its zone loader, even for UTC.
     const caps: S = if (c == .time) "caps: [.Fs, .Stdio], " else "";
     const dep: S = if (c == .time) ", caps: [.Fs]" else "";

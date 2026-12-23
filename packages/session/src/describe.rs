@@ -1,13 +1,5 @@
 //! Path selection precedes paging. Only the selected value sees skip.
-//! A failed step returns the empty record PathError::InvalidStep.
 use crate::{Ask, Describe, Field, Sample, Step};
-
-fn invalid() -> Sample {
-    Sample::Record {
-        name: "PathError".to_string(), variant: Some("InvalidStep".to_string()),
-        fields: Vec::new(), private: 0,
-    }
-}
 
 impl Ask {
     fn tail(self) -> Ask {
@@ -27,7 +19,7 @@ impl Ask {
 }
 
 fn opaque(ask: Ask, ty: &str) -> Sample {
-    if !ask.path.is_empty() { return invalid(); }
+    if !ask.path.is_empty() { return Sample::InvalidStep; }
     Sample::Opaque { ty: ty.to_string() }
 }
 
@@ -35,7 +27,7 @@ macro_rules! scalar {
     ($($ty:ty),*) => {$(
         impl Describe for $ty {
             fn describe(self, ask: Ask) -> Sample {
-                if !ask.path.is_empty() { return invalid(); }
+                if !ask.path.is_empty() { return Sample::InvalidStep; }
                 Sample::Number(self.to_string())
             }
         }
@@ -45,13 +37,13 @@ scalar!(u8, u16, u32, u64, u128, usize, i8, i16, i32, i64, i128, isize, f32, f64
 
 impl Describe for () {
     fn describe(self, ask: Ask) -> Sample {
-        if ask.path.is_empty() { Sample::Unit } else { invalid() }
+        if ask.path.is_empty() { Sample::Unit } else { Sample::InvalidStep }
     }
 }
 
 impl Describe for bool {
     fn describe(self, ask: Ask) -> Sample {
-        if ask.path.is_empty() { Sample::Bool(self) } else { invalid() }
+        if ask.path.is_empty() { Sample::Bool(self) } else { Sample::InvalidStep }
     }
 }
 
@@ -71,7 +63,7 @@ fn offset(skip: u64, len: usize) -> usize {
 
 impl Describe for str {
     fn describe(self, ask: Ask) -> Sample {
-        if !ask.path.is_empty() { return invalid(); }
+        if !ask.path.is_empty() { return Sample::InvalidStep; }
         let begin = self.ceil_char_boundary(offset(ask.skip, self.len()));
         let end = self.floor_char_boundary(begin.saturating_add(ask.text as usize).min(self.len()));
         Sample::Text { start: self[begin..end].to_string(), len: self.len() as u64 }
@@ -92,9 +84,9 @@ impl Describe for [u8] {
 pub fn sample_list(ask: Ask, ty: &str, move len: Option<u64>,
     move mut at: impl FnMut(u64, &Ask) -> Option<Sample>) -> Sample {
     if let Some(step) = ask.path.first() {
-        let Step::Item(index) = step else { return invalid(); };
-        if len.is_some_and(|n| index >= n) { return invalid(); }
-        return at(index, &ask.tail()).unwrap_or_else(invalid);
+        let Step::Item(index) = step else { return Sample::InvalidStep; };
+        if len.is_some_and(|n| index >= n) { return Sample::InvalidStep; }
+        return at(index, &ask.tail()).unwrap_or(Sample::InvalidStep);
     }
     if let Some(stop) = ask.stop(ty) { return stop; }
     let child = ask.child();
@@ -138,18 +130,6 @@ impl<T: Describe + ?Sized> Describe for Box<T> {
     fn describe(self, ask: Ask) -> Sample { (*self).describe(ask) }
 }
 
-impl<T: Describe + ?Sized, A: core::alloc::Allocator> Describe for blaze_own::Rc<T, A> {
-    fn describe(self, ask: Ask) -> Sample { (*self).describe(ask) }
-}
-
-impl<T: Describe + ?Sized, A: core::alloc::Allocator> Describe for blaze_own::Box<T, A> {
-    fn describe(self, ask: Ask) -> Sample { (*self).describe(ask) }
-}
-
-impl<T: Describe, A: core::alloc::Allocator> Describe for blaze_own::Vec<T, A> {
-    fn describe(self, ask: Ask) -> Sample { self.as_slice().describe(ask) }
-}
-
 // Keep specialization on one axis at a time. An explicit Describe always wins.
 impl<T: core::marker::PointeeSized> Describe for T {
     default fn describe(self, ask: Ask) -> Sample { opaque(ask, "opaque") }
@@ -182,7 +162,7 @@ impl<T> Enumeration for T {
             } else { None }
         };
         if let Some(count) = hidden {
-            if !ask.path.is_empty() { return invalid(); }
+            if !ask.path.is_empty() { return Sample::InvalidStep; }
             if let Some(stop) = ask.stop(name) { return stop; }
             return Sample::Record {
                 name: name.to_string(), variant: None, fields: Vec::new(),
@@ -213,7 +193,7 @@ impl<T: core::reflect::Struct> Structure for T {
             let item = &self.[f];
             if let Some(value) = member(mut out, ask, f.name, item) { return value; }
         }
-        if !ask.path.is_empty() { return invalid(); }
+        if !ask.path.is_empty() { return Sample::InvalidStep; }
         Sample::Record { name: name.to_string(), variant: None, fields: out, private: 0 }
     }
 }
@@ -228,21 +208,17 @@ impl<T: core::reflect::Enum> Enumeration for T {
             inline for f in payload {
                 if let Some(value) = member(mut out, ask, f.name, f) { return value; }
             }
-            if !ask.path.is_empty() { return invalid(); }
+            if !ask.path.is_empty() { return Sample::InvalidStep; }
             return Sample::Record {
                 name: name.to_string(), variant: Some(v.name.to_string()), fields: out, private: 0,
             };
         }
-        invalid()
+        Sample::InvalidStep
     }
 }
 
 impl<T: Describe + ?Sized> Describe for alloc::rc::Rc<T> {
     fn describe(self, ask: Ask) -> Sample { (*self).describe(ask) }
-}
-
-impl<A: core::alloc::Allocator> Describe for blaze_own::String<A> {
-    fn describe(self, ask: Ask) -> Sample { self.as_str().describe(ask) }
 }
 
 // A busy cell, like a lock or channel with hidden fields, needs no wait.
@@ -264,11 +240,11 @@ fn entry<K: Describe, V: Describe>(key: &K, value: &V, ask: Ask) -> Sample {
     let mut fields = Vec::new();
     if let Some(hit) = member(mut fields, ask, "key", key) { return hit; }
     if let Some(hit) = member(mut fields, ask, "value", value) { return hit; }
-    if !ask.path.is_empty() { return invalid(); }
+    if !ask.path.is_empty() { return Sample::InvalidStep; }
     Sample::Record { name: "Entry".to_string(), variant: None, fields, private: 0 }
 }
 
-fn entries<'a, K: Describe + 'a, V: Describe + 'a>(
+pub(crate) fn entries<'a, K: Describe + 'a, V: Describe + 'a>(
     ask: Ask, name: &str, len: usize, move mut pairs: impl Iterator<Item = (&'a K, &'a V)>,
 ) -> Sample {
     // Map iterators can seek only forward. Skip once, without describing skipped entries.
@@ -280,47 +256,7 @@ fn entries<'a, K: Describe + 'a, V: Describe + 'a>(
     })
 }
 
-impl<K: Describe, V: Describe, A: core::alloc::Allocator> Describe for blaze_own::BTreeMap<K, V, A> {
-    fn describe(self, ask: Ask) -> Sample {
-        entries(ask, core::any::type_name::<Self>(), self.len(), self.iter())
-    }
-}
-
-impl<K: Describe, V: Describe, S, A: core::alloc::Allocator> Describe for blaze_hash::Map<K, V, S, A> {
-    fn describe(self, ask: Ask) -> Sample {
-        entries(ask, core::any::type_name::<Self>(), self.len(), self.iter())
-    }
-}
-
 impl<K: Describe, V: Describe> Describe for alloc::collections::BTreeMap<K, V> {
-    fn describe(self, ask: Ask) -> Sample {
-        entries(ask, core::any::type_name::<Self>(), self.len(), self.iter())
-    }
-}
-
-impl<T: Describe> Describe for blaze_own::cap::Rc<T> {
-    fn describe(self, ask: Ask) -> Sample { (*self).describe(ask) }
-}
-
-impl<T: Describe> Describe for blaze_own::cap::Box<T> {
-    fn describe(self, ask: Ask) -> Sample { (*self).describe(ask) }
-}
-
-impl<T: Describe> Describe for blaze_own::cap::Vec<T> {
-    fn describe(self, ask: Ask) -> Sample { self.as_slice().describe(ask) }
-}
-
-impl Describe for blaze_own::cap::String {
-    fn describe(self, ask: Ask) -> Sample { self.as_str().describe(ask) }
-}
-
-impl<K: Describe, V: Describe> Describe for blaze_own::cap::BTreeMap<K, V> {
-    fn describe(self, ask: Ask) -> Sample {
-        entries(ask, core::any::type_name::<Self>(), self.len(), self.iter())
-    }
-}
-
-impl<K: Describe, V: Describe, S> Describe for blaze_hash::cap::Map<K, V, S> {
     fn describe(self, ask: Ask) -> Sample {
         entries(ask, core::any::type_name::<Self>(), self.len(), self.iter())
     }

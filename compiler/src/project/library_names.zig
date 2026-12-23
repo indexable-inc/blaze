@@ -80,11 +80,15 @@ pub fn read(a: A, backing: A, io: Io, dir: S, o: graph.Options, home: ?S, pool: 
 
 /// The library that `units` describes. The outputs of its scripts are below `roots`, as its sources are.
 pub fn build(a: A, backing: A, io: Io, given: front.Plan, roots: []const S, pool: ?*WorkPool) !Read {
+    return fromReader(a, backing, given, .{ .io = io, .roots = roots }, pool);
+}
+
+pub fn fromReader(a: A, backing: A, given: front.Plan, reader: files.Reader, pool: ?*WorkPool) !Read {
     var units = given;
     var made = try front.Names.init(a, &.{});
     made.lane = .init(backing);
     errdefer made.lane.deinit();
-    const spent = try files.build(&units, &made, .{ .io = io, .roots = roots }, pool);
+    const spent = try files.build(&units, &made, reader, pool);
     return .{ .front = made, .plan = units, .instructions = spent };
 }
 

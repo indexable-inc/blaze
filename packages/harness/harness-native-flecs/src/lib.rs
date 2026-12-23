@@ -38,10 +38,10 @@ use hyperion_layout::layout::Layout as LayoutTrait;
 #[doc(hidden)]
 pub mod __private {
     pub use bstd::int::Cast;
-    pub use crate::migrate::{Golden, GoldenField};
+    pub use crate::migrate::{GOLDENS, Golden, GoldenField};
     pub use hyperion_api_layouts::ApiComponent;
     pub use hyperion_layout::layout::{EnumKind, Field, Form, Layout, Prim, Proof, Recipe, Variant, raw_name, serialize};
-    pub use inventory;
+    pub use blaze_registry::register;
 
     /// Read the compiler's numeric tag in const recipes, even for padded enums.
     pub const fn discriminant<T: core::marker::DiscriminantKind>(value: &T) -> T::Discriminant {

@@ -3,8 +3,8 @@ const std = @import("std");
 const c = std.c;
 pub const Slot = struct { id: u32, size: usize, alignment: usize };
 pub const Limits = struct { cpu_ms: u32 = 1000, wall_ms: u32 = 0, memory: u64 = 1024 * 1024 * 1024, output: u32 = 1 << 20 };
-pub const Op = enum(u8) { run, undo, state, quit, trial, commit, cancel };
-pub const Status = enum(u8) { ok, panic_cell, crash, cpu, output_limit, empty, module, slots, memory, threads, system, broken_frame, prepared, cancelled };
+pub const Op = enum(u8) { run, undo, state, quit, trial, commit, cancel, watch };
+pub const Status = enum(u8) { ok, panic_cell, crash, cpu, output_limit, empty, module, slots, memory, threads, system, broken_frame, prepared, cancelled, piece };
 pub const max_slots = 4096;
 // The report and captured streams share one budget.
 pub const max_output = 64 << 20;
@@ -13,6 +13,10 @@ pub const Reply = struct {
     status: Status,
     shown: []const u8 = "",
     output: []const u8 = "",
+    stderr: []const u8 = "",
+    code: u32 = 0,
+    signal: ?u32 = null,
+    exit_status: ?u8 = null,
     depth: u32 = 0,
     memory: u64 = 0,
     slots: []const Slot = &.{},
@@ -105,22 +109,27 @@ pub const Frame = struct {
         }
     }
     pub fn reply(f: *Frame, r: Reply) !void {
-        if (r.shown.len > max_output or r.output.len > max_output - r.shown.len) return error.HostFrame;
+        if (r.shown.len > max_output or r.output.len > max_output - r.shown.len or r.stderr.len > max_output - r.shown.len - r.output.len) return error.HostFrame;
         f.len = 0;
         try f.put(u8, @backingInt(r.status));
         try f.put(u32, r.depth);
         try f.put(u64, r.memory);
         try f.putSlots(r.slots);
+        try f.put(u32, r.code);
+        try f.put(u32, r.signal orelse 0);
+        try f.put(u16, if (r.exit_status) |n| n else 256);
         // Reusing the request buffer for large replies would dirty those
         // pages in every fork, retaining a second copy in each undo state.
         try f.put(u32, @intCast(r.shown.len));
         var prefix: [4]u8 = undefined;
-        std.mem.writeInt(u32, &prefix, @intCast(f.len + r.shown.len + 4 + r.output.len), .little);
+        std.mem.writeInt(u32, &prefix, @intCast(f.len + r.shown.len + 8 + r.output.len + r.stderr.len), .little);
         try write(1, &prefix);
         try write(1, f.bytes[0..f.len]);
         try write(1, r.shown);
-        std.mem.writeInt(u32, &prefix, @intCast(r.output.len), .little);
-        try write(1, &prefix);
-        try write(1, r.output);
+        for ([_][]const u8{ r.output, r.stderr }) |stream| {
+            std.mem.writeInt(u32, &prefix, @intCast(stream.len), .little);
+            try write(1, &prefix);
+            try write(1, stream);
+        }
     }
 };

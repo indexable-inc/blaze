@@ -340,6 +340,8 @@ pub mod avif_dav1d;
 #[cfg(target_os = "macos")]
 pub mod font;
 #[cfg(target_os = "macos")]
+mod graphics;
+#[cfg(target_os = "macos")]
 pub mod keys;
 #[cfg(target_os = "macos")]
 pub mod pty;

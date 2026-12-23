@@ -16,6 +16,7 @@
 //!               info, wait {timeout_ms?}, read {stage?, stream?, offset?, max_bytes?, wait_ms?}
 //!     stages:   info, read {stream?, offset?, ...}
 //! The old ops (send, screen, resize, kill, run_kill, run_read, ...) stay as aliases.
+use blaze_sys::posix::signal;
 use crate::daemon::Daemon;
 use crate::err::{Context, Error, Result};
 use crate::json::{self, J};
@@ -221,16 +222,16 @@ fn sig_num(v: Option<&Value>) -> Result<i32> {
     }
     let s = v.and_then(Value::as_str).unwrap_or("TERM").to_ascii_uppercase();
     Ok(match s.trim_start_matches("SIG") {
-        "HUP" => libc::SIGHUP,
-        "INT" => libc::SIGINT,
-        "QUIT" => libc::SIGQUIT,
-        "KILL" => libc::SIGKILL,
-        "USR1" => libc::SIGUSR1,
-        "USR2" => libc::SIGUSR2,
-        "TERM" => libc::SIGTERM,
-        "STOP" => libc::SIGSTOP,
-        "CONT" => libc::SIGCONT,
-        "WINCH" => libc::SIGWINCH,
+        "HUP" => signal::SIGHUP,
+        "INT" => signal::SIGINT,
+        "QUIT" => signal::SIGQUIT,
+        "KILL" => signal::SIGKILL,
+        "USR1" => signal::SIGUSR1,
+        "USR2" => signal::SIGUSR2,
+        "TERM" => signal::SIGTERM,
+        "STOP" => signal::SIGSTOP,
+        "CONT" => signal::SIGCONT,
+        "WINCH" => signal::SIGWINCH,
         other => other.parse().with_context(|| format!("unknown signal {s:?}"))?,
     })
 }
@@ -302,10 +303,10 @@ pub fn rpc(d: &Daemon, id: &str, method: &str, args: &Value, handle: impl Fn(Req
                 "stdin" => rec(runs::run_stdin(&r, ja.k("data").str(), ja.k("close").bool().unwrap_or(false), a)?),
                 "close_stdin" => rec(runs::run_stdin(&r, None, true, a)?),
                 "kill" => rec(runs::run_kill(&r, a)?),
-                "interrupt" => rec(runs::signal(&r, libc::SIGINT, a)?),
+                "interrupt" => rec(runs::signal(&r, signal::SIGINT, a)?),
                 "signal" => {
                     let sig = sig_num(args.get("sig"))?;
-                    if sig == libc::SIGTERM && ja.k("sig").is_null() { rec(runs::run_kill(&r, a)?) } else { rec(runs::signal(&r, sig, a)?) }
+                    if sig == signal::SIGTERM && ja.k("sig").is_null() { rec(runs::run_kill(&r, a)?) } else { rec(runs::signal(&r, sig, a)?) }
                 }
                 "info" | "status" => info(d, &id, a).map(Reply::Record),
                 "wait" => {
