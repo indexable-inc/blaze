@@ -324,7 +324,7 @@ test "rust.ext_effects drop_with leaves ordinary fields to the consumer" {
 }
 
 test "rust.ext_effects a linear value taken apart may not leave a field that needs drop" {
-    const taken = contexts ++ "struct Field(i32); impl Drop for Field { fn drop(&mut self) {} } #[blaze::linear] struct Value(i32, Field); " ++
+    const taken = contexts ++ "struct Field(i32); impl Dispose for Field { fn drop(&mut self) {} } #[blaze::linear] struct Value(i32, Field); " ++
         "impl With<&mut Heap> for Value { fn end(self, h: &mut Heap) { let Value(n, f) = self; h.0 = n; } } ";
     try run(&.{
         .{ "GapTeardownPart", taken, "let mut h=Heap(0); let v=Value(1,Field(2)); let Value(n,_)=v; n" },
