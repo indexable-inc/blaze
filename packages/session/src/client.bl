@@ -252,7 +252,7 @@ mod tests {
         let mut session = connect(b"", 7, 4096);
         assert!(matches!(session.compile(|| {}, "target"), Err(super::ClientError::ExpectedFunctionItem)));
         assert!(session.stream.output.is_empty());
-        assert!(matches!(session.compile(example, "target"), Err(super::ClientError::UnexpectedReply)));
+        assert!(matches!(session.compile(example, for: "target"), Err(super::ClientError::UnexpectedReply)));
         let sent = session.stream.output.strip_suffix(b"\n").unwrap();
         let function = crate::FunctionRef::of(example).unwrap();
         assert!(function.path.ends_with("::example"));
