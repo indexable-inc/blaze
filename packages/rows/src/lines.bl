@@ -39,7 +39,8 @@ where
                 return Ok(true);
             }
             let path = Path::new(&file.path);
-            let bytes = match disk.load(path) {
+            let loaded = disk.load(path);
+            let bytes = match move loaded {
                 Ok(bytes) => bytes,
                 Err(error) if error.kind() == ErrorKind::InvalidInput => return Ok(true),
                 Err(error) => return Err(at(path, move error)),

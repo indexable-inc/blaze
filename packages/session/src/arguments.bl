@@ -37,11 +37,11 @@ impl fmt::Display for Error {
             }
             Self::Unknown(name) => {
                 f.write_str("unknown argument ")?;
-                fmt::Debug::fmt(name, f)
+                fmt::Debug::fmt(name, mut f)
             }
             Self::Ambiguous(name) => {
                 f.write_str("ambiguous argument ")?;
-                fmt::Debug::fmt(name, f)?;
+                fmt::Debug::fmt(name, mut f)?;
                 f.write_str(". Use --parameter.field")
             }
             Self::Duplicate(name) => {

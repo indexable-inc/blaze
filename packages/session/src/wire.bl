@@ -138,7 +138,7 @@ pub(crate) fn payload<'a>(name: &str, move mut map: blaze_data::Map<Alloc<'a>>, 
     tagged(name, Value::Map(map), alloc)
 }
 
-fn record<'a, T: core::reflect::Struct>(item: &T, move alloc: Alloc<'a>) -> Json<'a> {
+fn record<'a, T: core::reflect::Struct>(item: &T, move alloc: Alloc<'a>) -> Json<'a> where each T: Wire {
     let mut map = blaze_data::Map::new_in(alloc);
     inline for f in fields::<T>() {
         map.insert(blaze_own::String::from_str_in(f.name, alloc), Wire::json(&item.[f], alloc));
@@ -160,7 +160,8 @@ fn enumeration<'a, T: core::reflect::Enum>(item: &T, move alloc: Alloc<'a>) -> J
 }
 
 fn single<T: Wire>(body: Option<&Json<'_>>) -> Result<T, WireError> {
-    T::parse(body.ok_or(WireError::Expected("payload"))?)
+    let value = body.ok_or(WireError::Expected("payload"))?;
+    T::parse(value)
 }
 
 fn unit(body: Option<&Json<'_>>) -> Result<(), WireError> {

@@ -39,7 +39,8 @@ impl Storage for Disk {
 
     fn get(self, key: &str) -> Result<Option<Vec<u8>>> {
         check(key)?;
-        match fs::read(self.root.join(key)) {
+        let read = fs::read(self.root.join(key));
+        match move read {
             Ok(bytes) => Ok(Some(bytes)),
             Err(e) if e.kind() == ErrorKind::NotFound => Ok(None),
             Err(e) => Err(e),
@@ -84,7 +85,8 @@ pub(crate) fn name(s: &str) -> Result<String> {
 
 impl Disk {
     pub(crate) fn schemas(self) -> Result<Vec<(String, String)>> {
-        let entries = match fs::read_dir(&self.root) {
+        let listing = fs::read_dir(&self.root);
+        let entries = match move listing {
             Ok(entries) => entries,
             Err(e) if e.kind() == ErrorKind::NotFound => return Ok(Vec::new()),
             Err(e) => return Err(e),

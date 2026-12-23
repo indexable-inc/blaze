@@ -210,7 +210,7 @@ fn publish_batch(disk: &impl Storage, changes: &[&Change]) -> Result<(), Error> 
             cleanup = Err(at(temp, move e));
         }
     }
-    cleanup.and(result)
+    cleanup.and(move result)
 }
 
 impl<D: Storage> Render for Edit<D> {

@@ -37,7 +37,7 @@ impl Storage for RealDisk {
         }
         let mut file = options.open(path)?;
         if let Err(error) = file.write_all(bytes).and_then(|_| file.sync_all()) {
-            drop(file);
+            drop(move file);
             self.remove(path)?;
             return Err(error);
         }
@@ -45,7 +45,8 @@ impl Storage for RealDisk {
     }
 
     fn rename(self, from: &Path, to: &Path) -> Result<(), Error> {
-        match regular(to) {
+        let present = regular(to);
+        match move present {
             Ok(info) => {
                 #[cfg(unix)]
                 {
@@ -125,10 +126,11 @@ pub(crate) fn stage(disk: &impl Storage, path: &Path, text: &str) -> Result<Path
     let prefix = if name.as_encoded_bytes().starts_with(b".") { "blaze-" } else { ".blaze-" };
     for index in 0..128 {
         let temp = path.with_file_name(String::from(prefix) + &index.to_string() + ".tmp");
-        match disk.create(&temp, text.as_bytes()) {
+        let created = disk.create(&temp, text.as_bytes());
+        match move created {
             Err(error) if error.kind() == ErrorKind::AlreadyExists => continue,
             Err(error) => return Err(write_error(path, move error)),
-            Ok(()) => return Ok(temp),
+            Ok(()) => return Ok(move temp),
         }
     }
     Err(at(path, Error::new(ErrorKind::AlreadyExists, "no free temporary file name")))

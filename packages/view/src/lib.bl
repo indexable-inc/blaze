@@ -198,7 +198,7 @@ impl Parts {
 
 impl View {
     pub fn new(budget: usize, count: fn(&str) -> usize) -> Self {
-        Self { budget, count, told: Vec::new() }
+        Self { budget, count: move count, told: Vec::new() }
     }
 
     /// A complete cell reports a fresh set of diagnostics, possibly empty.

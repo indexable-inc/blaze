@@ -88,7 +88,8 @@ impl<T: Codec, S: Storage> Channel<T, S> {
     }
 
     pub fn read(self, number: u64) -> Result<Option<T>> {
-        let Some(bytes) = self.store.get(&self.key(number))? else { return Ok(None) };
+        let found = self.store.get(&self.key(number))?;
+        let Some(bytes) = move found else { return Ok(None) };
         let (n, mut payload) = parse(&bytes)?.ok_or_else(invalid)?;
         let row = T::decode(&mut payload).ok_or_else(invalid)?;
         if n != number || !payload.is_empty() {
@@ -141,7 +142,8 @@ pub fn channel_shape(store: &impl Storage, name: &str) -> Result<Option<String>>
 }
 
 fn shape_at(store: &impl Storage, key: &str) -> Result<Option<String>> {
-    let Some(bytes) = store.get(key)? else { return Ok(None) };
+    let found = store.get(key)?;
+    let Some(bytes) = move found else { return Ok(None) };
     Ok(Some(schema_text(&bytes)?.to_string()))
 }
 

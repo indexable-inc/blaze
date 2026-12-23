@@ -119,10 +119,10 @@ impl ListingRow for File {
 }
 
 impl Render for File {
-    fn render(self, out: &mut dyn Write) -> Result<(), Error> {
+    fn render(move self, out: &mut dyn Write) -> Result<(), Error> {
         out.write_all(self.measure().as_bytes())?;
         out.write_all(b"  ")?;
-        self.label(out)
+        self.label(mut out)
     }
 }
 
