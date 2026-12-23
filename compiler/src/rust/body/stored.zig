@@ -266,14 +266,14 @@ pub fn dismiss(db: *CrateDatabase) void {
 }
 
 /// A check of the body of one definition in the room of a worker.
-const Stay = struct {
+pub const Stay = struct {
     room: *Room,
     ts: ty.Types,
     /// An outer check may have lent the worker its own interner.
     crate: ids.Crate,
     lender: ty.Types,
 
-    fn begin(q: *Worker, d: Def) A.Error!Stay {
+    pub fn begin(q: *Worker, d: Def) A.Error!Stay {
         const room = try Room.enter(q);
         defer {
             q.current = d.owner();
@@ -281,7 +281,7 @@ const Stay = struct {
         }
         return .{ .room = room, .ts = .{ .global = q.db.types.global, .local = &room.local }, .crate = q.current, .lender = q.types };
     }
-    fn end(s: Stay, q: *Worker) void {
+    pub fn end(s: Stay, q: *Worker) void {
         q.current = s.crate;
         q.types = s.lender;
         s.room.depth -= 1;
