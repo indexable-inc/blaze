@@ -242,7 +242,7 @@ fn load(a: A, io: Io, shared: ?*Library, given: S, target: Target, workers: *poo
     const all = opened.library orelse shared;
     const settling = opened.settling;
     var p = opened.package;
-    defer p.release();
+    errdefer p.release();
     const at: ?verdicts.At = if (how.from == .fresh) null else placed(all);
     var relief = if (all) |l| if (l.dependencies) |*d| try d.relief(a, backing) else null else null;
     const also = if (how.records) |x| try x.choose(a, &p, w) else null;
