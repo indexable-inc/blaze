@@ -24,6 +24,7 @@ const ids = @import("../rust/ids.zig");
 const archives = @import("archives.zig");
 const mono = @import("../rust/mono/mod.zig");
 const confined = @import("confined.zig");
+const passed = @import("passed.zig");
 const remote = @import("../rust/package/gh_fetch.zig");
 const executable = @import("../codegen/executable.zig");
 const graph = @import("../rust/package/mod.zig");
@@ -585,11 +586,12 @@ pub fn run(io: Io, given: RunOptions, args: []const S, w: *Io.Writer) !u8 {
 }
 
 /// Builds the package's tests and runs them, one program after the other. The status is the first that is not 0.
-pub fn runTests(io: Io, given: BuildOptions, args: []const S, w: *Io.Writer) !u8 {
+/// Those that passed before and that nothing has changed since stay out: see `passed.zig`.
+pub fn runTests(io: Io, asked: TestOptions, args: []const S, w: *Io.Writer) !u8 {
     var arena = std.heap.ArenaAllocator.init(general);
     defer arena.deinit();
     const a = arena.allocator();
-    var o = given;
+    var o = asked.build;
     o.tests = true;
     if (Target.host == null or (o.target orelse Target.host) != Target.host) return error.GapConfinedRunner;
     try confined.supported();
@@ -605,13 +607,49 @@ pub fn runTests(io: Io, given: BuildOptions, args: []const S, w: *Io.Writer) !u8
         status = 2;
     };
     for (made.programs) |file| {
+        const env = try confined.environment(a);
+        const p = try passed.plan(a, io, file, args, &env, asked.rerun);
+        if (asked.why) if (p) |x| for (x.record.tests) |t| if (t.outside) |why| try w.print("{s} runs every time: {s}\n", .{ t.path, why });
+        if (p) |x| if (x.left != 0) {
+            try w.print("{d} {s} not run in {s}: passed before, and nothing they use has changed (--rerun runs them)\n", .{ x.left, if (x.left == 1) "test" else "tests", std.fs.path.basename(file) });
+            if (x.rest == 0) continue;
+        };
         try w.print("running {s}\n", .{file});
         try w.flush();
-        const said = try confined.run(a, io, .{ .package = if (made.alone) null else made.dir, .test_of = made.started }, file, args);
+        const folder: ?S = if (p != null) try confined.scratch(a, io, &env) else null;
+        defer if (folder) |f| Io.Dir.cwd().deleteTree(io, f) catch |err| std.debug.print("not removed: {s}: {t}\n", .{ f, err });
+        if (p) |*x| try passed.tell(a, io, x, folder.?);
+        const said = try confined.run(a, io, .{ .package = if (made.alone) null else made.dir, .test_of = made.started, .told = folder }, file, args);
+        if (p) |*x| passed.learn(a, io, file, x, folder.?) catch |err| try w.print("the next run runs all of these again, because what passed is not written: {t}\n", .{err});
         if (status == 0) status = said;
     }
     return status;
 }
+
+/// `blaze test`'s words before `--`: those of a build, and which tests run.
+pub const TestOptions = struct {
+    build: BuildOptions = .{},
+    /// Also those that passed and did not change.
+    rerun: bool = false,
+    /// Says why a test runs every time.
+    why: bool = false,
+
+    /// Null when the words do not fit.
+    pub fn parse(a: A, args: []const S) !?TestOptions {
+        var o: TestOptions = .{};
+        var rest: std.ArrayList(S) = .empty;
+        for (args) |arg| {
+            const flag = if (std.mem.eql(u8, arg, "--rerun")) &o.rerun else if (std.mem.eql(u8, arg, "--why")) &o.why else {
+                try rest.append(a, arg);
+                continue;
+            };
+            if (flag.*) return null;
+            flag.* = true;
+        }
+        o.build = BuildOptions.parse(rest.items) orelse return null;
+        return o;
+    }
+};
 
 pub const Made = struct {
     status: u8,
@@ -705,6 +743,7 @@ pub fn make(a: A, io: Io, home: S, lib: ?*Library, o: BuildOptions, workers: *po
             break :blk file;
         };
         try p.image.write(a, io, out, p.product.entry, name);
+        if (at < asked and o.tests) try passed.note(a, io, out, p.tests);
         times.write += now() - start;
         try (if (at < asked) &made else &started).append(a, out);
     }
@@ -751,7 +790,8 @@ pub fn userHome() !S {
     return std.mem.span(@import("../fast/os_fast.zig").getenv("HOME") orelse return error.MissingHome);
 }
 
-pub const Program = struct { image: executable.Image, product: mono.Product, lower_ns: u64, native_ns: u64, linked: bool };
+/// `tests`: those of a harness.
+pub const Program = struct { tests: []const mono.footprint.Test = &.{}, image: executable.Image, product: mono.Product, lower_ns: u64, native_ns: u64, linked: bool };
 
 /// Machine code of everything that `main` reaches, or null after naming each function that has none, also in `stopped`.
 /// The commands and the ladder's run rung both end here.
@@ -785,10 +825,11 @@ pub fn program(a: A, io: Io, home: S, target: Target, db: *session.Database, roo
         try w.print("not built: `{s}`: `{s}` is in the library {s}, which cannot be linked yet\n", .{ root.options.name, import.name, import.library.? });
         return null;
     }
+    var q = db.worker(a, 0);
+    const tests: []const mono.footprint.Test = if (root.harness == ids.Def.none) &.{} else try mono.footprint.of(a, &q, root, &product.module, product.owners, product.spans, product.threads);
     const lowered = now();
     var hits: usize = 0;
     var image = try @import("../rust/mono/native.zig").compile(a, io, home, target, &product.module, &hits);
-    var q = db.worker(a, 0);
     switch (image) {
         inline else => |*machine| machine.names = try @import("../rust/mono/symbols.zig").of(a, &q, product.owners, machine.fn_byte_offsets.items.len),
     }
@@ -803,7 +844,7 @@ pub fn program(a: A, io: Io, home: S, target: Target, db: *session.Database, roo
             return null;
         };
     }
-    return .{ .image = image, .product = product, .lower_ns = lowered - start, .native_ns = now() - lowered, .linked = linked.archives.len != 0 or linked.libraries.count() != 0 };
+    return .{ .tests = tests, .image = image, .product = product, .lower_ns = lowered - start, .native_ns = now() - lowered, .linked = linked.archives.len != 0 or linked.libraries.count() != 0 };
 }
 
 /// One line for each cause, the one that stops most functions first.

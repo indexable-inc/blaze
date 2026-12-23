@@ -16,6 +16,7 @@ const memory = @import("memory.zig");
 const dispatch = @import("dispatch.zig");
 const virtual = @import("virtual.zig");
 const A = std.mem.Allocator;
+const Span = @import("../mono/footprint.zig").Span;
 const Literal = @FieldType(@FieldType(g.Constant, "value"), "bytes");
 const Item = @FieldType(@FieldType(g.Constant, "value"), "item");
 const Contents = memory.Memory.Contents;
@@ -369,6 +370,40 @@ pub const Pool = struct {
             }
         }
         pool.linked.clearRetainingCapacity();
+    }
+    /// Where everything lies, after `finish`: the data, then the thread-locals by number.
+    pub fn spans(pool: *const Pool, a: A) !struct { []const Span, []const Span } {
+        var defs: IdMap(ImageId, ids.Def) = .empty;
+        defer defs.deinit(a);
+        var it = pool.statics.iterator();
+        while (it.next()) |e| try defs.put(a, e.value_ptr.*, e.key_ptr.*);
+        var sites: IdMap(ImageId, void) = .empty;
+        defer sites.deinit(a);
+        var known = pool.locations.valueIterator();
+        while (known.next()) |id| try sites.put(a, id.*, {});
+        const threads = try a.alloc(Span, pool.thread_images.items.len);
+        var own: IdMap(ImageId, void) = .empty;
+        defer own.deinit(a);
+        for (threads, pool.thread_images.items) |*to, id| {
+            const x = pool.image(id);
+            to.* = .{ .at = x.state.placed.offset, .len = @intCast(x.bytes.len), .global = true, .kind = .thread };
+            try own.put(a, id, {});
+        }
+        var out: std.ArrayList(Span) = .empty;
+        for (pool.images.items, 0..) |x, i| {
+            const id: ImageId = @fromBackingInt(@as(u32, @intCast(i)));
+            if (x.state != .placed or own.contains(id)) continue;
+            const home = x.state.placed;
+            switch (x.is) {
+                .function, .external => {},
+                .vtable => {
+                    const all = pool.view(x).?.span();
+                    try out.append(a, .{ .at = all.offset, .len = all.len, .global = false, .kind = .data });
+                },
+                .data => try out.append(a, .{ .at = home.offset, .len = @intCast(x.bytes.len), .global = home.global, .kind = if (x.writable) .shared else if (sites.contains(id)) .location else .data, .def = defs.get(id) orelse ids.Def.none }),
+            }
+        }
+        return .{ out.items, threads };
     }
     fn placeThreads(pool: *Pool) !void {
         const all = pool.thread_images.items;
