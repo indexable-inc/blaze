@@ -29,7 +29,7 @@ jobs:
     runs-on: ${{ matrix.os }}
     timeout-minutes: 40
     env:
-      VERSION: ${{ inputs.version || '0.20261222.0' }}
+      VERSION: ${{ inputs.version || '0.20261222.2' }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - name: Install
@@ -48,7 +48,7 @@ jobs:
     runs-on: ${{ matrix.os }}
     timeout-minutes: 20
     env:
-      VERSION: ${{ inputs.version || '0.20261222.0' }}
+      VERSION: ${{ inputs.version || '0.20261222.2' }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - id: blaze

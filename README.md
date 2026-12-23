@@ -37,7 +37,7 @@
 curl -fsSL https://blaze-releases.ix.dev/install.sh | sh
 ```
 
-This installs `0.20261222.0`, for macOS on Apple silicon and for Linux on ARM64 and x86-64. There is no build for Windows yet. [More about installing](docs/install.md).
+This installs `0.20261222.2`, for macOS on Apple silicon and for Linux on ARM64 and x86-64. There is no build for Windows yet. [More about installing](docs/install.md).
 
 ## <img src="docs/brand/fire/edit.svg" width="24" height="24" alt=""> The edit loop
 
@@ -53,7 +53,7 @@ Blaze caches work for each Rust item, such as a function or a type. After an edi
 
 `blaze build -o app` writes a runnable JIT executable.
 
-**What to expect from `0.20261222.0`.** It checks, runs, builds and tests small programs on macOS and on Linux. On macOS it also checks and runs ripgrep 14.1.1. On Linux it cannot yet check or run ripgrep, or any project with a build script that it must run as a native program. [What works today](docs/install.md#what-works-today) has the table.
+**What to expect from `0.20261222.2`.** On macOS and on Linux it checks, runs, builds and tests small programs, and [ripgrep](https://github.com/BurntSushi/ripgrep) with all of its own tests. `blaze run github:BurntSushi/ripgrep -- PATTERN` runs a program straight from GitHub. [What works today](docs/install.md#what-works-today) has the table.
 
 ## <img src="docs/brand/fire/speed.svg" width="24" height="24" alt=""> Rebuild times
 
@@ -91,8 +91,8 @@ Agents now write most code, so the whole stack should be built for them. Rust yo
 | Platform | Status | Target |
 | :--- | :--- | :--- |
 | macOS (Apple Silicon) | Released | `aarch64-apple-darwin` |
-| Linux ARM64 | Released, for programs without native build scripts; `blaze test` fails | `aarch64-unknown-linux-gnu` |
-| Linux x86-64 | No release yet | `x86_64-unknown-linux-gnu` |
+| Linux ARM64 | Released | `aarch64-unknown-linux-gnu` |
+| Linux x86-64 | Released | `x86_64-unknown-linux-gnu` |
 | Windows x86-64 | [No release yet](https://github.com/indexable-inc/blaze/issues/1389) | `x86_64-pc-windows-msvc` |
 
 <details>
