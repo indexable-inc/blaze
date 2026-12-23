@@ -579,15 +579,18 @@ fn Pass(comptime Q: type) type {
                 op.* = .{ .constant = .{ .ty = .bool, .value = .{ .term = v } } };
             }
         }
-        fn ask(s: *S, id: u32) !void {
+        fn flag(s: *S, id: u32) !g.Local {
             const node = &s.nodes.items[id];
+            if (node.flag) |f| return f;
+            const l = std.math.cast(u32, s.locals.items.len) orelse return error.TooManyDropFlags;
+            try s.locals.append(s.a, .{ .ty = .bool, .mutable = true, .origin = s.b.locals[@backingInt(node.place.local)].origin });
+            node.flag = @fromBackingInt(l);
+            s.flags += 1;
+            return node.flag.?;
+        }
+        fn ask(s: *S, id: u32) !void {
             if (!try s.owes(id)) return;
-            if (node.flag == null and s.dynamic(id)) {
-                const l = std.math.cast(u32, s.locals.items.len) orelse return error.TooManyDropFlags;
-                try s.locals.append(s.a, .{ .ty = .bool, .mutable = true, .origin = s.b.locals[@backingInt(node.place.local)].origin });
-                node.flag = @fromBackingInt(l);
-                s.flags += 1;
-            }
+            if (s.dynamic(id)) _ = try s.flag(id);
             if (s.divided(id)) try s.askParts(id);
         }
         fn askParts(s: *S, id: u32) anyerror!void {
