@@ -3,6 +3,7 @@ const general = @import("../../fast/general.zig").general;
 const Allocator = std.mem.Allocator;
 const ssa = @import("../../ir/ssa/mod.zig");
 const common = @import("../common.zig");
+const saved = @import("../native_store.zig");
 const tables = @import("../unwind_tables.zig");
 const work_pool = @import("../../fast/work_pool.zig");
 const x86 = @import("../x86_64.zig");
@@ -75,6 +76,22 @@ pub const FunctionCode = struct {
     landings: std.ArrayListUnmanaged(common.Landing) = .empty,
     frame: CodegenError!u32 = undefined,
     unwinding: ?tables.Frame = null,
+
+    pub const Saved = struct {
+        bytes: []u8,
+        refs: []Relocation,
+        landings: []common.Landing,
+        frame: u32,
+        unwinding: ?saved.Frame,
+    };
+
+    pub fn save(r: *const FunctionCode, size: u32) Saved {
+        return .{ .bytes = r.bytes.items, .refs = r.refs.items, .landings = r.landings.items, .frame = size, .unwinding = saved.Frame.of(&r.unwinding) };
+    }
+
+    pub fn restore(r: *FunctionCode, x: Saved) void {
+        r.* = .{ .bytes = .fromOwnedSlice(x.bytes), .refs = .fromOwnedSlice(x.refs), .landings = .fromOwnedSlice(x.landings), .frame = x.frame, .unwinding = if (x.unwinding) |u| u.unpack() else null };
+    }
 };
 
 const CompileFn = *const fn (Allocator, *const ssa.Function, CodegenMode, *FunctionCode) CodegenError!u32;
@@ -84,6 +101,7 @@ const Batch = struct {
     results: []FunctionCode,
     order: []usize,
     lower: CompileFn,
+    store: ?*saved.Store,
 
     fn heavier(m: *const ssa.Module, i: usize, j: usize) bool {
         return m.functions.items[i].insts.len > m.functions.items[j].insts.len;
@@ -93,6 +111,13 @@ const Batch = struct {
     }
     fn emit(self: *const Batch, a: Allocator, i: usize) void {
         const result = &self.results[i];
+        if (self.store) |store| {
+            const found = store.take(a, i, &self.module.functions.items[i], null, result) catch |err| {
+                result.frame = err;
+                return;
+            };
+            if (found) return;
+        }
         result.frame = self.lower(a, &self.module.functions.items[i], self.mode, result);
         // Windows raises structured exceptions, for which nothing writes tables yet.
         if (result.landings.items.len != 0 and (self.module.personality == null or self.mode != .native)) result.frame = if (result.frame) |_| error.NoUnwindTables else |err| err;
@@ -128,7 +153,7 @@ fn settle(out: *CompiledModule, a: Allocator, settled: common.Settled) CodegenEr
     out.extern_patches.items.len = kept;
 }
 
-pub fn compile(a: Allocator, m: *const ssa.Module, mode: CodegenMode, lower: CompileFn) CodegenError!CompiledModule {
+pub fn compile(a: Allocator, m: *const ssa.Module, mode: CodegenMode, lower: CompileFn, store: ?*saved.Store) CodegenError!CompiledModule {
     var out: CompiledModule = .{};
     errdefer out.deinit(a);
     out.owned_globals = try a.dupe(u8, m.globals.items);
@@ -154,7 +179,7 @@ pub fn compile(a: Allocator, m: *const ssa.Module, mode: CodegenMode, lower: Com
     };
     const order = try a.alloc(usize, if (parallel) count else 0);
     defer a.free(order);
-    const batch: Batch = .{ .module = m, .mode = mode, .results = results, .order = order, .lower = lower };
+    const batch: Batch = .{ .store = store, .module = m, .mode = mode, .results = results, .order = order, .lower = lower };
     if (parallel) {
         for (order, 0..) |*idx, i| idx.* = i;
         std.mem.sortUnstable(usize, order, m, Batch.heavier);
@@ -176,6 +201,7 @@ pub fn compile(a: Allocator, m: *const ssa.Module, mode: CodegenMode, lower: Com
         total = std.math.add(u32, total, len) catch return error.BranchOutOfRange;
         out.fn_byte_lens.appendAssumeCapacity(len);
     }
+    if (store) |s| try s.capture(results);
     try out.bytes.ensureTotalCapacity(a, total);
     for (results, out.fn_byte_offsets.items) |result, base| {
         while (out.bytes.items.len < base) out.bytes.appendAssumeCapacity(0x90);

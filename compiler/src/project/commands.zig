@@ -1140,7 +1140,7 @@ fn checkedProgram(a: A, io: Io, home: S, target: Target, db: *session.Database, 
         }
     };
     var hits: usize = 0;
-    var image = try @import("../rust/mono/native.zig").compile(a, io, home, target, &product.module, &hits);
+    var image = try @import("../rust/mono/native.zig").build(a, io, home, target, &product.module, &hits, .{ .name = if (dest) |d| d.file else root.options.name });
     if (timing()) std.debug.print("native hits {d}/{d}\n", .{ hits, product.module.functions.items.len });
     switch (image) {
         inline else => |*machine| machine.names = symbols,

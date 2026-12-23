@@ -2,39 +2,34 @@
 const std = @import("std");
 const A = std.mem.Allocator;
 const ssa = @import("../../ir/ssa/mod.zig");
-const dep = @import("../../codegen/dep_fn_cache.zig");
-const summary = @import("../../codegen/fn_summary.zig");
+const saved = @import("../../codegen/native_store.zig");
 const arm = @import("../../codegen/aarch64/module.zig");
-const types = @import("../../codegen/aarch64/types.zig");
 const executable = @import("../../codegen/executable.zig");
 const Image = executable.Image;
 const inlineSingle = @import("../../ir/opt/inliner.zig").inlineSingle;
 
-// Build.consider hashes the physical signature and every SSA column. Include
-// the remaining function metadata in the shard key. Bucket by code shape so
-// a small edit doesn't republish a single pack containing every cached leaf.
-fn shard(f: *const ssa.Function) summary.FnValId {
-    var key: summary.FnValId = @splat(0);
-    key[0] = @bitCast(f.attrs);
-    std.mem.writeInt(u32, key[1..5], f.param_noalias_mask, .little);
-    key[5] = @backingInt(f.ret_type);
-    key[6] = f.param_count;
-    key[7] = @truncate(f.insts.len);
-    return key;
+/// The ladder and single-module clients have one slot. A project names each
+/// output separately so that its test programs do not evict one another.
+pub fn compile(a: A, io: std.Io, home: []const u8, target: executable.Target, input: *const ssa.Module, hits: *usize) !Image {
+    return build(a, io, home, target, input, hits, .{ .name = "module" });
 }
 
-/// `hits` counts functions that an earlier build left in the store. Only arm64 has one.
-pub fn compile(a: A, io: std.Io, home: []const u8, target: executable.Target, input: *const ssa.Module, hits: *usize) !Image {
+pub fn build(a: A, io: std.Io, home: ?[]const u8, target: executable.Target, input: *const ssa.Module, hits: *usize, options: saved.Options) !Image {
     defer @import("../../codegen/regalloc_check.zig").reportTime();
     var arena = std.heap.ArenaAllocator.init(a);
     defer arena.deinit();
-    var view = try prepare(arena.allocator(), a, input);
-    const module = &view;
+    const scratch = arena.allocator();
+    const module = try prepare(scratch, a, input);
+    const cpu = target.features();
+    var cache: ?saved.Store = if (home) |dir| try .open(scratch, io, dir, options, target, cpu, &module) else null;
+    const store = if (cache) |*s| s else null;
+    defer hits.* = if (store) |s| s.hits else 0;
+    const x86 = @import("../../codegen/x86_64.zig");
     return switch (target) {
-        .aarch64_macos => .{ .aarch64_macos = try leaves(a, io, home, .native, target.features(), module, hits) },
-        .aarch64_linux => .{ .aarch64_linux = try leaves(a, io, home, .linux, target.features(), module, hits) },
-        .x86_64_linux => .{ .x86_64_linux = try @import("../../codegen/x86_64.zig").compileModule(a, module, .native) },
-        .x86_64_windows => .{ .x86_64_windows = try @import("../../codegen/x86_64.zig").compileModule(a, module, .native_windows) },
+        .aarch64_macos => .{ .aarch64_macos = try arm.compileStored(a, &module, .native, cpu, store) },
+        .aarch64_linux => .{ .aarch64_linux = try arm.compileStored(a, &module, .linux, cpu, store) },
+        .x86_64_linux => .{ .x86_64_linux = try x86.compileStored(a, &module, .native, store) },
+        .x86_64_windows => .{ .x86_64_windows = try x86.compileStored(a, &module, .native_windows, store) },
     };
 }
 
@@ -61,34 +56,7 @@ pub fn prepare(a: A, temp: A, input: *const ssa.Module) !ssa.Module {
     return view;
 }
 
-fn leaves(a: A, io: std.Io, home: []const u8, mode: types.CodegenMode, cpu: types.CpuFeatures, module: *ssa.Module, hits: *usize) !types.CompiledModule {
-    const compiler = summary.depKey(@import("sources").arm64, "rust.mono.aarch64.v2 " ++ @import("builtin").zig_version_string, @splat(0), "", 0);
-    var arena = std.heap.ArenaAllocator.init(a);
-    defer arena.deinit();
-    const scratch = arena.allocator();
-    var cache: dep.Build = .{
-        .store = .{ .io = io, .dir = try dep.openDir(io, home) },
-        .compiler = compiler,
-        .mode = mode,
-        .cpu = cpu,
-        .arena = scratch,
-        .tier = 0,
-    };
-    defer cache.deinit();
-
-    // BZFN uses a nonempty path for lookup and capture. Spelling and dense
-    // definition numbers are not inputs to emission of relocation-free code.
-    try cache.prepare(module.functions.items.len);
-    for (module.functions.items, 0..) |*f, i| {
-        f.name = "rust.mono";
-        try cache.consider(shard(f), module, i);
-    }
-    const image = try arm.compileWithDeps(a, module, &cache);
-    hits.* = cache.count;
-    return image;
-}
-
-test "rust.mono native leaves survive renaming and reordering but invalidate on body or metadata changes" {
+test "rust.mono native functions survive renaming and reordering but invalidate on body or metadata changes" {
     const t = std.testing;
     var dir = t.tmpDir(.{});
     defer dir.cleanup();
@@ -108,7 +76,7 @@ test "rust.mono native leaves survive renaming and reordering but invalidate on 
         .{ .hits = 0 },
         .{ .hits = 1, .first = false, .name = "other" },
         .{ .hits = 0, .value = 8 },
-        .{ .hits = 0, .cold = true },
+        .{ .hits = 1, .cold = true },
         .{ .hits = 1 },
         // Once the caller itself is a leaf, changing just its callee
         // must invalidate both entries.
@@ -140,5 +108,47 @@ test "rust.mono native leaves survive renaming and reordering but invalidate on 
         try t.expectEqualStrings(case.name, m.functions.items[id].name);
         try t.expectEqualSlices(u32, expected.words.items, actual.words.items);
         try t.expectEqualSlices(u32, expected.fn_frame_sizes.items, actual.fn_frame_sizes.items);
+    }
+}
+
+test "rust.mono native files reject damage and other targets and keep only the edits outside the base" {
+    const t = std.testing;
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const home = try tmp.dir.realPathFileAlloc(t.io, ".", a);
+    var m: ssa.Module = .{};
+    for (0..20) |i| {
+        var b = try ssa.SsaBuilder.init(a, "", &.{}, .u64);
+        defer b.deinit();
+        b.switchToBlock(try b.createBlock());
+        try b.ret(if (i == 0) try b.call(1, .u64, &.{}) else try b.constU64(i));
+        _ = try m.addFunction(a, try b.finish());
+    }
+    var hits: usize = 0;
+    const options: saved.Options = .{ .name = "module" };
+    for (std.enums.values(executable.Target)) |target| {
+        const first = try compile(a, t.io, home, target, &m, &hits);
+        try t.expectEqual(0, hits);
+        const second = try compile(a, t.io, home, target, &m, &hits);
+        try t.expectEqual(20, hits);
+        try t.expectEqualSlices(u8, try first.link(a, 0, "m"), try second.link(a, 0, "m"));
+        const store = try saved.Store.open(a, t.io, home, options, target, target.features(), &m);
+        const file = store.paths[0];
+        const dir = std.Io.Dir.cwd();
+        const base = try dir.readFileAlloc(t.io, file, a, .limited(1 << 20));
+        m.functions.items[2].attrs.cold = !m.functions.items[2].attrs.cold;
+        _ = try compile(a, t.io, home, target, &m, &hits);
+        try t.expectEqual(19, hits);
+        try t.expectEqualSlices(u8, base, try dir.readFileAlloc(t.io, file, a, .limited(1 << 20)));
+        _ = try compile(a, t.io, home, target, &m, &hits);
+        try t.expectEqual(20, hits);
+        base[base.len - 1] ^= 1;
+        try dir.writeFile(t.io, .{ .sub_path = file, .data = base });
+        try dir.writeFile(t.io, .{ .sub_path = store.paths[1], .data = base[0..16] });
+        _ = try compile(a, t.io, home, target, &m, &hits);
+        try t.expectEqual(0, hits);
     }
 }
