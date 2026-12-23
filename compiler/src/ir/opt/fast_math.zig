@@ -53,8 +53,6 @@ const Edit = struct { at: Id, first: usize, replacement: Inst };
 const Plan = struct {
     scratch: A,
     base: usize,
-    arg_base: usize,
-    args: std.ArrayListUnmanaged(Id) = .empty,
     extra: std.ArrayListUnmanaged(Inst) = .empty,
 
     fn emit(p: *Plan, inst: Inst) !Id {
@@ -89,10 +87,7 @@ const Plan = struct {
             return if (negative) binary(.sub, try p.imm(0), try p.emit(q)) else q;
         }
         const m = Magic(T).init(d, true);
-        const start: Id = @intCast(p.arg_base + p.args.items.len);
-        const multiplier = try p.imm(m.multiplier);
-        try p.args.appendSlice(p.scratch, &.{ x, multiplier });
-        var high = try p.emit(.{ .op = .syscall, .ty = .u64, .lhs = start, .rhs = 2, .aux = ssa.SMULH });
+        var high = try p.emit(binary(.smulh, x, try p.imm(m.multiplier)));
         // SMULH interpreted M >= 2^(w-1) as M - 2^w.
         if (m.add) high = try p.emit(binary(.add, high, x));
         const q = if (m.shift == 0) high else try p.emit(binary(.asr, high, try p.imm(m.shift)));
@@ -162,7 +157,7 @@ const Plan = struct {
 };
 
 pub fn run(a: A, f: *ssa.Function, scratch: A) !u32 {
-    var plan = Plan{ .scratch = scratch, .base = f.insts.len, .arg_base = f.call_args.items.len };
+    var plan = Plan{ .scratch = scratch, .base = f.insts.len };
     var edits: std.ArrayListUnmanaged(Edit) = .empty;
     for (f.insts.items(.op), 0..) |op, i| {
         switch (op) {
@@ -183,9 +178,7 @@ pub fn run(a: A, f: *ssa.Function, scratch: A) !u32 {
         return @intCast(edits.items.len);
     }
     const map = try scratch.alloc(Id, plan.base + plan.extra.items.len);
-    try f.call_args.ensureUnusedCapacity(a, plan.args.items.len);
     try f.insts.resize(a, map.len);
-    f.call_args.appendSliceAssumeCapacity(plan.args.items);
     var cursor = edits.items.len;
     var end = plan.extra.items.len;
     var i = plan.base;
@@ -222,7 +215,7 @@ test "fast_math integer reductions hold for every 8-bit operand and constant" {
     var reduced: [4]u32 = @splat(0);
     inline for (.{ Op.udiv, .urem, .sdiv, .mul }, &reduced) |op, *count| {
         for (0..256) |c| {
-            var plan = Plan{ .scratch = arena.allocator(), .base = 2, .arg_base = 0 };
+            var plan = Plan{ .scratch = arena.allocator(), .base = 2 };
             const y: V = @splat(@intCast(c));
             const last = try plan.integer(u8, op, 0, 1, @intCast(c)) orelse continue;
             count.* += 1;
@@ -231,15 +224,7 @@ test "fast_math integer reductions hold for every 8-bit operand and constant" {
             at[0..2].* = .{ x, y };
             for (plan.extra.items, at[2..]) |inst, *out| out.* = switch (inst.op) {
                 .const_u64 => @splat(@intCast(inst.constVal())),
-                .syscall => blk: {
-                    try std.testing.expectEqual(ssa.SMULH, inst.aux);
-                    const S = @Vector(256, i16);
-                    const l: @Vector(256, i8) = @bitCast(at[plan.args.items[inst.lhs]]);
-                    const r: @Vector(256, i8) = @bitCast(at[plan.args.items[inst.lhs + 1]]);
-                    const high: @Vector(256, i8) = @truncate((@as(S, l) * @as(S, r)) >> @splat(8));
-                    break :blk @bitCast(high);
-                },
-                inline .add, .sub, .mul, .umulh, .bit_and, .shl, .lsr, .asr => |o| value(u8, 256, o, at[inst.lhs], at[inst.rhs]),
+                inline .add, .sub, .mul, .umulh, .smulh, .bit_and, .shl, .lsr, .asr => |o| value(u8, 256, o, at[inst.lhs], at[inst.rhs]),
                 else => return error.UnexpectedOp,
             };
             errdefer std.debug.print("{t} by {d}\n", .{ op, c });
@@ -264,7 +249,7 @@ fn differential(op: Op, c: u64, inputs: []const u64) !void {
     try std.testing.expect(std.mem.findScalar(Op, f.insts.items(.op), op) == null);
     const magnitude = if (op == .sdiv and c >> 63 != 0) 0 -% c else c;
     if ((op == .sdiv or op == .udiv or op == .urem) and !std.math.isPowerOfTwo(magnitude)) {
-        try std.testing.expect(std.mem.findScalar(Op, f.insts.items(.op), if (op == .sdiv) .syscall else .umulh) != null);
+        try std.testing.expect(std.mem.findScalar(Op, f.insts.items(.op), if (op == .sdiv) .smulh else .umulh) != null);
     }
 
     // Execute the actual replacement graph, including remapped IDs.
@@ -277,14 +262,6 @@ fn differential(op: Op, c: u64, inputs: []const u64) !void {
                 .block => continue,
                 .param => x,
                 .const_u64 => inst.constVal(),
-                .syscall => blk: {
-                    try std.testing.expectEqual(ssa.SMULH, inst.aux);
-                    const args = f.callArgsOf(@intCast(i));
-                    try std.testing.expectEqual(2, args.len);
-                    const lhs: i64 = @bitCast(values[args[0]]);
-                    const rhs: i64 = @bitCast(values[args[1]]);
-                    break :blk @bitCast(@as(i64, @intCast((@as(i128, lhs) * rhs) >> 64)));
-                },
                 .ret => {
                     try std.testing.expectEqual(fold(op, x, c).?, values[inst.lhs]);
                     break;
