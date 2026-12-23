@@ -1,6 +1,6 @@
 ---
 status: plan
-summary: Ownership properties derived by compile-time reflection. One const walk over what a type owns answers reachability questions (`Acyclic`, no capability, no secret, no cell); `where const { COND }` makes a blanket impl of its answer; generic const expressions put arithmetic in types; `Shared` over an acyclic type and `Shares<T, K, N, D>` hold linear values. The library is written in packages/bstd/src/own; on the new layer `where const` is checked and generic const expressions and the linear checks are not.
+summary: Ownership properties derived by compile-time reflection. One const walk over what a type owns answers reachability questions (`Acyclic`, no capability, no secret, no cell); `where const { COND }` makes a blanket impl of its answer; generic const expressions put arithmetic in types; `Shared` over an acyclic type and `Shares<T, K, N, D>` hold linear values. The library is written in packages/reach and packages/bstd/src/own; on the new layer `where const` is checked and generic const expressions and the linear checks are not.
 date: 2026-11-10
 ---
 # Ownership by reflection: `Acyclic`, `Shared`, `Shares`
@@ -11,8 +11,8 @@ count at run time. The cost is one walk at compile time for each type, and a ref
 cannot see into.
 
 A property of a type's shape is const Rust over reflection, stated as a trait with a blanket
-impl (rule `reflection-first`). The library parts are in `packages/bstd/src/own/`
-(`reach.rs`, `extended.rs`, `shared.rs`, `shares.rs`). What the compiler must do for them is
+impl (rule `reflection-first`). The walk and fixed shares live in `packages/reach/src/`.
+Counted handles live in `packages/bstd/src/own/shared.rs`. What the compiler must do for them is
 tracked per extension in [extensions](extensions.md): `where const` is checked on the new layer,
 generic const expressions are not yet checked, and
 `#[blaze::linear]` and `holds` reach the catch-all refusal.

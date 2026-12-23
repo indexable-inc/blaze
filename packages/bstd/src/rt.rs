@@ -15,7 +15,6 @@
 //! | [`LazyLock`], [`OnceLock`] | `bstd::sync`'s `Lazy` and `Once` | the same two on bstd's one wait |
 //! | [`run`], [`Exit`] | the entry of a program of the blaze edition (`bstd::entry`): the native world made from the process's arguments, environment and start directory, and the status handed to Rust std's `lang_start` | bstd's own entry on `blaze-sys`: the start block read directly, no `lang_start` |
 //! | [`write_out`] | `Out` on a native `Io`, both streams | an effect of blaze-core's drivers that writes to a handle the process was started with |
-//! | `Owns` for `HashMap`, `HashSet`, `Mutex`, `RwLock`, `OnceLock`, `LazyLock` | `bstd::own`'s reachability walk, for code that still holds one of Rust std's | nothing: gone with the last use of those types |
 
 extern crate std;
 
@@ -3552,46 +3551,6 @@ impl Drop for TempFileGuard<'_> {
             crate::error::ignored(error, RtIgnore::UnwindUnlink);
         }
     }
-}
-
-// How the containers only Rust's `std` has hold their type arguments, for `bstd::own`'s walk
-// (`own.rs` states core's and alloc's, with the rule): the maps behind a pointer they alone
-// own, the locks and the once-cells in place, changeable through a shared reference.
-#[expect(
-    clippy::disallowed_types,
-    reason = "how each of std's containers holds its contents is stated once, for the names \
-              bstd replaces too: code that still holds one is walked the same way"
-)]
-#[expect(unsafe_code, reason = "the trusted `Owns` assertions for std's own containers, with their SAFETY")]
-mod owns {
-    // `super::std`: bstd is `#![no_std]`, so `std` is a name only where `rt` declares it.
-    use super::std::{
-        collections::{HashMap, HashSet},
-        sync::{LazyLock, Mutex, OnceLock, RwLock},
-    };
-
-    use crate::own::{Mutably, Owns, Solely};
-
-    // As `own.rs` says of the others: each keeps a value of each type argument alive the way
-    // its impl says, and keeps alive nothing else that owns.
-
-    // SAFETY: a `HashMap` keeps each key and value in a table behind a pointer it alone
-    // owns, and its hasher `S` in place (walked as solely owned too, which only refuses more).
-    unsafe impl<K, V, S> Owns<Solely> for HashMap<K, V, S> {}
-    // SAFETY: a `HashSet` is a `HashMap<T, (), S>`: its values behind a pointer it alone owns.
-    unsafe impl<T, S> Owns<Solely> for HashSet<T, S> {}
-    // SAFETY: a `Mutex` holds its value in place in an `UnsafeCell`; `lock` through a shared
-    // reference gives `&mut T`, so the value is changeable after it exists.
-    unsafe impl<T: ?Sized> Owns<Mutably> for Mutex<T> {}
-    // SAFETY: as `Mutex`: the value in place in an `UnsafeCell`, `write` through a shared
-    // reference gives `&mut T`.
-    unsafe impl<T: ?Sized> Owns<Mutably> for RwLock<T> {}
-    // SAFETY: a `OnceLock` holds its value in place and `set` writes it through a shared
-    // reference, once, after the cell exists.
-    unsafe impl<T> Owns<Mutably> for OnceLock<T> {}
-    // SAFETY: a `LazyLock` holds its initializer `F` and then its value `T` in place, the
-    // one replaced by the other through a shared reference on first use.
-    unsafe impl<T, F> Owns<Mutably> for LazyLock<T, F> {}
 }
 
 #[cfg(all(test, target_os = "macos"))]

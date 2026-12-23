@@ -525,21 +525,21 @@ By level: 238 tested, 96 simulated, 1 model-checked, 16 proved.
 
 ### blaze-std
 
-- **`property_strip_inverts_styled_and_preserves_width`** *tested* (`packages/bstd/src/ansi.rs`): stripping ANSI styling recovers the original text and preserves visible width.
+- **`property_strip_inverts_styled_and_preserves_width`** *tested* (`packages/terminal/src/ansi.rs`): stripping ANSI styling recovers the original text and preserves visible width.
   Controls: `unstripped_osc`.
 - **`storage_engine_survives_torn_512b_power_cuts`** *tested* (`packages/bstd/src/block/storage_tests.rs`): under arbitrary sequences of WAL appends, slab writes, compactions, alternating superblock flips, and mid-operation 512-byte-torn power cuts, recovery always opens a valid superblock, never loses an acknowledged commit or synced WAL record, and never exposes torn or corrupted slab/WAL bytes.
   Controls: `all_four_storage_plants`.
 - **`property_prefix_map_longest_match_matches_oracle`** *tested* (`packages/cidr/src/lib.rs`): PrefixMap longest-prefix lookup always matches a linear brute-force scan over all inserted IPv4 and IPv6 prefixes.
   Controls: `short_prefix_override`.
-- **`property_random_argv_never_panics_and_double_dash_preserves_tail`** *tested* (`packages/bstd/src/cli/mod.rs`): random argv never panics and every token after `--` is preserved verbatim as a positional argument.
+- **`property_random_argv_never_panics_and_double_dash_preserves_tail`** *tested* (`packages/cli/src/lib.rs`): random argv never panics and every token after `--` is preserved verbatim as a positional argument.
   Controls: `broken_double_dash_separator`.
 - **`property_next_after_is_strictly_minimal_match`** *tested* (`packages/cron/src/lib.rs`): `next_after` returns the strictly earliest future timestamp matching the schedule under Vixie DOM/DOW semantics.
   Controls: `skipped_dom_dow_or_rule`.
-- **`property_aead_round_trip_and_single_bit_tamper_rejection`** *tested* (`packages/bstd/src/crypto.rs`): AEAD seal/open round-trips arbitrary plaintext and rejects any single-bit tamper in ciphertext or AAD.
+- **`property_aead_round_trip_and_single_bit_tamper_rejection`** *tested* (`packages/crypto/src/lib.rs`): AEAD seal/open round-trips arbitrary plaintext and rejects any single-bit tamper in ciphertext or AAD.
   Controls: `unauthenticated_aad`.
 - **`property_csv_round_trip`** *tested* (`packages/csv/src/lib.rs`): CSV formatting and parsing round-trip arbitrary cell values without loss.
   Controls: `unescaped_quotes`.
-- **`property_patch_and_text_diffs_round_trip`** *tested* (`packages/bstd/src/diff/tests.rs`): unified diff patches and text diffs reconstruct the exact original and target texts.
+- **`property_patch_and_text_diffs_round_trip`** *tested* (`packages/diff/src/tests.rs`): unified diff patches and text diffs reconstruct the exact original and target texts.
   Controls: `skipped_no_newline_marker`, `off_by_one_hunk_count`.
 - **`property_dns_round_trip_and_fuzz`** *tested* (`packages/dns/src/lib.rs`): Every valid DNS message round-trips losslessly through wire encoding and decoding, and hostile or cyclic-pointer packets are refused without panicking.
   Controls: `pointer_loop_miss`.
@@ -547,19 +547,19 @@ By level: 238 tested, 96 simulated, 1 model-checked, 16 proved.
   Controls: `skipped_escapes`.
 - **`multi_fs_256_seed_property_invariants`** *tested* (`packages/bstd/src/fs/opts.rs`): across 256 deterministic seeds of random filesystems, block sizes, offsets, and lengths, every planner upholds exact alignment, bounded chunk sizes, Rule-51 read selection, Phase-2 full durability, and zero silent fallbacks.
   Controls: `silent_reflink_fallback`, `partial_sector_trim`, `weak_superblock_sync`, `silent_direct_io_fallback`.
-- **`property_escape_round_trip_and_sanitizer_never_leaks_xss`** *tested* (`packages/bstd/src/html.rs`): HTML entity escaping round-trips arbitrary UTF-8 and `sanitize_html_in` never emits `<script`, `onerror=`, or `javascript:`.
+- **`property_escape_round_trip_and_sanitizer_never_leaks_xss`** *tested* (`packages/markup/src/html.rs`): HTML entity escaping round-trips arbitrary UTF-8 and `sanitize_html_in` never emits `<script`, `onerror=`, or `javascript:`.
   Controls: `bypassed_javascript_url_check`.
-- **`hw_floor_256_seed_planner_and_rdma_batch_dst`** *tested* (`packages/bstd/src/hw.rs`): across 256 deterministic seeds of random workloads, message sizes, block sizes, and hardware profiles: 1. ConnectX-7 selects `RdmaVerbs`, routes `<= rdma_inline_max` to `SendInline` and larger messages to DMA, amortizes `IBV_SEND_SIGNALED` to 1 per doorbell batch, and sets `gpudirect = true` iff both NIC & GPU support GPUDirect RDMA; 2. `BypassPolicy::RequireKernelBypass` never falls back on a non-bypass NIC (Rule 3); 3. `RWF_ATOMIC` strictly enforces `[min, max]`, power-of-2 length, and natural alignment; 4. `NumaPinPlan` matches `nic.numa_node == block.numa_node` with zero cross-socket traffic when colocated and assigns a physical core inside that NUMA socket; 5. Pure-Rust 64 B `NvmeSqe` & 16 B `NvmeCqe` batching round-trips bit-for-bit behind 1 MMIO doorbell write.
+- **`hw_floor_256_seed_planner_and_rdma_batch_dst`** *tested* (`packages/hw/src/lib.rs`): across 256 deterministic seeds of random workloads, message sizes, block sizes, and hardware profiles: 1. ConnectX-7 selects `RdmaVerbs`, routes `<= rdma_inline_max` to `SendInline` and larger messages to DMA, amortizes `IBV_SEND_SIGNALED` to 1 per doorbell batch, and sets `gpudirect = true` iff both NIC & GPU support GPUDirect RDMA; 2. `BypassPolicy::RequireKernelBypass` never falls back on a non-bypass NIC (Rule 3); 3. `RWF_ATOMIC` strictly enforces `[min, max]`, power-of-2 length, and natural alignment; 4. `NumaPinPlan` matches `nic.numa_node == block.numa_node` with zero cross-socket traffic when colocated and assigns a physical core inside that NUMA socket; 5. Pure-Rust 64 B `NvmeSqe` & 16 B `NvmeCqe` batching round-trips bit-for-bit behind 1 MMIO doorbell write.
   Controls: `rdma_double_signal_and_mmio_split`.
-- **`property_lz4_round_trip_and_hostile_bytes_never_panic`** *tested* (`packages/bstd/src/lz4.rs`): LZ4 raw blocks and v1.6.4 frames round-trip with verified XXH32 checksums and hostile bytes never panic.
+- **`property_lz4_round_trip_and_hostile_bytes_never_panic`** *tested* (`packages/lz4/src/lib.rs`): LZ4 raw blocks and v1.6.4 frames round-trip with verified XXH32 checksums and hostile bytes never panic.
   Controls: `skipped_frame_checksum`.
-- **`property_hostile_markdown_obeys_limits_escapes_script_and_strips_ansi`** *tested* (`packages/bstd/src/markdown/tests.rs`): hostile markdown respects depth/size limits, escapes HTML script tags, and strips ANSI escapes.
+- **`property_hostile_markdown_obeys_limits_escapes_script_and_strips_ansi`** *tested* (`packages/markdown/src/tests.rs`): hostile markdown respects depth/size limits, escapes HTML script tags, and strips ANSI escapes.
   Controls: `unescaped_html_script_tag`.
-- **`property_base32_round_trip`** *tested* (`packages/bstd/src/otp.rs`): RFC 4648 and Crockford Base32 encoding and decoding round-trip arbitrary byte slices.
+- **`property_base32_round_trip`** *tested* (`packages/otp/src/lib.rs`): RFC 4648 and Crockford Base32 encoding and decoding round-trip arbitrary byte slices.
   Controls: `missing_msb_mask`.
-- **`property_pem_round_trip`** *tested* (`packages/bstd/src/otp.rs`): RFC 7468 PEM armor encoding and parsing round-trip arbitrary DER payloads and valid labels.
+- **`property_pem_round_trip`** *tested* (`packages/otp/src/lib.rs`): RFC 7468 PEM armor encoding and parsing round-trip arbitrary DER payloads and valid labels.
   Controls: `missing_msb_mask`.
-- **`property_totp_generate_and_verify`** *tested* (`packages/bstd/src/otp.rs`): TOTP codes generated by `totp` verify within any covering skew window and respect RFC 4226 dynamic truncation.
+- **`property_totp_generate_and_verify`** *tested* (`packages/otp/src/lib.rs`): TOTP codes generated by `totp` verify within any covering skew window and respect RFC 4226 dynamic truncation.
   Controls: `missing_msb_mask`.
 - **`property_query_round_trip`** *tested* (`packages/query/src/lib.rs`): `format_query_in` and `parse_query_in` round-trip arbitrary key/value pairs including spaces encoded as `+`.
   Controls: `missing_plus_to_space`, `skipped_boundary_collision_check`.
@@ -567,15 +567,15 @@ By level: 238 tested, 96 simulated, 1 model-checked, 16 proved.
   Controls: `gcra_burst_overflow`.
 - **`property_router_matches_linear_oracle`** *tested* (`packages/router/src/lib.rs`): iterative trie routing matches the linear brute-force static-over-param-over-wildcard precedence oracle on every route table and request path.
   Controls: `wrong_precedence`.
-- **`property_snappy_round_trip_and_hostile_bytes_never_panic`** *tested* (`packages/bstd/src/snappy.rs`): Snappy raw blocks and framed streams round-trip with verified masked CRC-32C and hostile bytes never panic.
+- **`property_snappy_round_trip_and_hostile_bytes_never_panic`** *tested* (`packages/snappy/src/lib.rs`): Snappy raw blocks and framed streams round-trip with verified masked CRC-32C and hostile bytes never panic.
   Controls: `skipped_crc32c`.
 - **`property_sse_chunked_round_trip`** *tested* (`packages/sse/src/lib.rs`): chunked SSE parsing matches whole-buffer parsing and strips leading event field spaces.
   Controls: `missing_space_strip`.
-- **`property_natural_cmp_strict_total_order`** *tested* (`packages/bstd/src/strx.rs`): `natural_cmp` is a strict total order (reflexive, antisymmetric, transitive) and orders embedded decimal integers numerically.
+- **`property_natural_cmp_strict_total_order`** *tested* (`packages/strx/src/lib.rs`): `natural_cmp` is a strict total order (reflexive, antisymmetric, transitive) and orders embedded decimal integers numerically.
   Controls: `lexicographic_digit_bug`.
-- **`property_truncate_width_respects_bound`** *tested* (`packages/bstd/src/strx.rs`): `truncate_width_in` always produces a string with `visible_width <= max_width` and closes any ANSI style emitted before truncating.
+- **`property_truncate_width_respects_bound`** *tested* (`packages/strx/src/lib.rs`): `truncate_width_in` always produces a string with `visible_width <= max_width` and closes any ANSI style emitted before truncating.
   Controls: `lexicographic_digit_bug`.
-- **`property_wrap_ansi_matches_plain_and_respects_width`** *tested* (`packages/bstd/src/table.rs`): ANSI-styled line wrapping matches plain wrapping and respects visible column width.
+- **`property_wrap_ansi_matches_plain_and_respects_width`** *tested* (`packages/terminal/src/table.rs`): ANSI-styled line wrapping matches plain wrapping and respects visible column width.
   Controls: `byte_len_table_misalignment_and_lost_wrap_style`.
 - **`model_lazy_pool_runs_every_task_and_stops_after_every_start`** *model-checked* (`packages/bstd/src/task/idle.rs`): the lazy pool idle protocol starts each worker thread at most once, counts starts before threads exit, loses no wake-up including for unstarted workers, and runs every spawned task.
   Controls: `a_wake_that_skips_an_unstarted_worker`, `a_start_counted_after_its_thread`.
@@ -585,7 +585,7 @@ By level: 238 tested, 96 simulated, 1 model-checked, 16 proved.
   Controls: `an_unbounded_top`.
 - **`an_arena_never_hands_out_more_than_its_limit`** *tested* (`packages/bstd/src/tests/arena.rs`): an arena never hands out more than its limit. Whatever appends are made to bytes in a named arena, its use stays within its limit, an append past it is `Stopped::OutOfMemory` naming the arena and changes nothing, and the bytes are exactly the appends that were taken.
   Controls: `an_arena_with_no_limit`.
-- **`the_named_atomics_mean_what_they_say`** *tested* (`packages/bstd/src/tests/atomics.rs`): each named atomic means what its doc says.
+- **`the_named_atomics_mean_what_they_say`** *tested* (`packages/atomics/src/tests.rs`): each named atomic means what its doc says.
   Controls: `a_publish_once_that_overwrites`.
 - **`a_net_never_passes_its_byte_limit`** *tested* (`packages/bstd/src/tests/budget.rs`): a `Net` with a byte limit never passes it and spends it exactly. What the peer was sent and what was received from it, counted outside bstd, fit the limit; a send that does not fit is a typed `Over` and moves nothing.
   Controls: `a_limit_checked_after_the_send`, `a_quota_checked_after_the_write`.
@@ -619,7 +619,7 @@ By level: 238 tested, 96 simulated, 1 model-checked, 16 proved.
   Controls: `a_stale_flushed_cloned`.
 - **`a_flight_computes_a_key_once_at_a_time`** *simulated* (`packages/bstd/src/tests/flight.rs`): a key is computed at most once at a time, and the table stays in its bound.
   Controls: `a_flight_that_computes_twice`.
-- **`a_frozen_value_is_shared_and_dropped_once`** *tested* (`packages/bstd/src/tests/freeze.rs`): one value, read the same through every handle, dropped once with the last.
+- **`a_frozen_value_is_shared_and_dropped_once`** *tested* (`packages/freeze/src/tests.rs`): one value, read the same through every handle, dropped once with the last.
   Controls: `a_freeze_that_leaks`.
 - **`a_hostile_programs_calls_are_each_refused_with_a_typed_answer`** *tested* (`packages/bstd/src/tests/guest.rs`): the hosted world refuses every hostile guest call (including unknown streams, out-of-bounds ranges, and invalid escapes) with a typed error without corrupting host state.
   Controls: `a_host_that_takes_an_unknown_stream`.
@@ -659,11 +659,11 @@ By level: 238 tested, 96 simulated, 1 model-checked, 16 proved.
   Controls: `a_temporary_shared_across_processes`, `a_publish_that_replaces`.
 - **`property_datetime_epoch_and_rfc3339_round_trip`** *tested* (`packages/time/src/lib.rs`): datetime epoch and RFC3339 conversions round-trip accurately including century leap-year rules.
   Controls: `missing_century_leap_rule`.
-- **`property_uuid_v7_round_trip_and_monotonic_time`** *tested* (`packages/bstd/src/uuid.rs`): UUID v7 encoding, parsing, and version/variant bits round-trip and preserve timestamp ordering.
+- **`property_uuid_v7_round_trip_and_monotonic_time`** *tested* (`packages/uuid/src/lib.rs`): UUID v7 encoding, parsing, and version/variant bits round-trip and preserve timestamp ordering.
   Controls: `bad_v7_version`.
 - **`property_ws_chunked_round_trip`** *tested* (`packages/ws/src/lib.rs`): chunked WebSocket frame encode/decode round-trips masked and unmasked frames accurately.
   Controls: `unmasked_decode_bug`.
-- **`property_xml_round_trip_and_hostile_fuzz`** *tested* (`packages/bstd/src/xml.rs`): Valid XML trees round-trip losslessly through XmlWriter and XmlReader with strict nesting validation, and hostile XML inputs never panic.
+- **`property_xml_round_trip_and_hostile_fuzz`** *tested* (`packages/markup/src/xml.rs`): Valid XML trees round-trip losslessly through XmlWriter and XmlReader with strict nesting validation, and hostile XML inputs never panic.
   Controls: `mismatched_end_tag`.
 - **`property_yaml_round_trip`** *tested* (`packages/yaml/src/lib.rs`): YAML serialization and parsing round-trip structured values including quoted keyword strings.
   Controls: `unquoted_keyword_strings`.
@@ -1170,9 +1170,9 @@ A checked attribute and an obligation are counted, not listed.
 - **`blaze-std::guest::current#1`** *unverified* trusted (`packages/bstd/src/guest.rs:187`): `current` is nopanic Unverified: hosted Cx is only valid inside its bstd_hosted_start run.
 - **`blaze-std::guest::current#2`** *unverified* trusted (`packages/bstd/src/guest.rs:187`): `current` is noalloc Unverified: reads the thread-local current run pointer without allocating.
 - **`blaze-std::guest::current#3`** *unverified* trusted (`packages/bstd/src/guest.rs:187`): `current` is nonblocking Unverified: reads the thread-local current run pointer without blocking.
-- **`blaze-std::image::png::decode#1`** *unverified* trusted (`packages/bstd/src/image/png.rs:172`): `decode` is pure Unverified: blaze_deflate::ZlibInto::feed is deterministic pure inflation; only Huffman::build's Iterator::sum lacks an expect row.
-- **`blaze-std::image::png::encode#1`** *unverified* trusted (`packages/bstd/src/image/png.rs:347`): `encode` is pure Unverified: Allocator::clone copies an allocator handle without side effects.
-- **`blaze-std::image::png::encode#2`** *unverified* trusted (`packages/bstd/src/image/png.rs:347`): `encode` is nonblocking Unverified: Allocator::clone copies an allocator handle without blocking.
+- **`blaze-image::png::decode#1`** *unverified* trusted (`packages/image/src/png.rs:173`): `decode` is pure Unverified: blaze_deflate::ZlibInto::feed is deterministic pure inflation; only Huffman::build's Iterator::sum lacks an expect row.
+- **`blaze-image::png::encode#1`** *unverified* trusted (`packages/image/src/png.rs:349`): `encode` is pure Unverified: Allocator::clone copies an allocator handle without side effects.
+- **`blaze-image::png::encode#2`** *unverified* trusted (`packages/image/src/png.rs:349`): `encode` is nonblocking Unverified: Allocator::clone copies an allocator handle without blocking.
 - **`blaze-std::io::clone#1`** *unverified* trusted (`packages/bstd/src/io.rs:375`): `clone` is nopanic Unverified: Arc::clone only aborts on isize::MAX refcount overflow.
 - **`blaze-std::kv::of#2`** *unverified* trusted (`packages/bstd/src/kv.rs:68`): `of` is nopanic Unverified: str::get(..cut) returns Option and core::str::is_char_boundary's internal check never panics.
 - **`blaze-std::mem::alloc_slice_copy#1`** *unverified* trusted (`packages/bstd/src/mem.rs:440`): `alloc_slice_copy` is nonblocking Unverified: Frame bump allocation only takes Region's short internal mutex (and one-time Mutex::init), never performs blocking I/O.
@@ -1193,8 +1193,8 @@ A checked attribute and an obligation are counted, not listed.
 - **`blaze-std::narrow::nothing#2`** *unverified* trusted (`packages/bstd/src/narrow.rs:20`): `nothing` is nonblocking Unverified: empty Arc<[T]> allocation never blocks.
 - **`blaze-std::narrow::only#1`** *unverified* trusted (`packages/bstd/src/narrow.rs:46`): `only` is nonblocking Unverified: capability key Clone impls and Arc<[T]> allocation never block.
 - **`blaze-std::net::datagrams::reaches#1`** *unverified* trusted (`packages/bstd/src/net/datagrams.rs:46`): `reaches` is nopanic Unverified: HostPort::socket_addr only calls str::strip_prefix(char) whose char::encode_utf8 into [u8; 4] never panics.
-- **`blaze-std::own::raw::text#1`** *unverified* trusted (`packages/bstd/src/own/raw.rs:211`): `text` is pure Unverified: from_raw_parts constructs a read-only subslice of bytes without mutating ambient state.
-- **`blaze-std::own::shares::plain::new#1`** *unverified* trusted (`packages/bstd/src/own/shares/plain.rs:35`): `new` is pure Unverified: Box::new allocates a fresh heap slot owned by Shares and never mutates ambient state.
+- **`blaze-reach::raw::text#1`** *unverified* trusted (`packages/reach/src/raw.rs:216`): `text` is pure Unverified: from_raw_parts constructs a read-only subslice of bytes without mutating ambient state.
+- **`blaze-reach::shares::plain::new#1`** *unverified* trusted (`packages/reach/src/shares/plain.rs:33`): `new` is pure Unverified: Box::new allocates a fresh heap slot owned by Shares and never mutates ambient state.
 - **`blaze-std::path::extension#1`** *unverified* trusted (`packages/bstd/src/path.rs:190`): `extension` is nopanic Unverified: str::get returns Option and core::str::is_char_boundary's internal check never panics.
 - **`blaze-std::path::file_name#1`** *unverified* trusted (`packages/bstd/src/path.rs:165`): `file_name` is nopanic Unverified: str::get returns Option and core::str::is_char_boundary's internal check never panics.
 - **`blaze-std::path::file_stem#1`** *unverified* trusted (`packages/bstd/src/path.rs:202`): `file_stem` is nopanic Unverified: str::get returns Option and core::str::is_char_boundary's internal check never panics.

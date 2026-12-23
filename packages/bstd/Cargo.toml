@@ -19,29 +19,67 @@ name = "git_prompt"
 required-features = ["git"]
 
 [dependencies]
+blaze-alloc_stacks.workspace = true
 blaze-archive.workspace = true
+blaze-assert.workspace = true
+blaze-atomics.workspace = true
+blaze-autodiff.workspace = true
 blaze-automaton.workspace = true
+blaze-budget.workspace = true
 blaze-cell.workspace = true
 blaze-cidr.workspace = true
+blaze-cli.workspace = true
+blaze-cookie.workspace = true
+blaze-cpu.workspace = true
 blaze-cron.workspace = true
+blaze-crypto.workspace = true
 blaze-csv.workspace = true
+blaze-diff.workspace = true
+blaze-digest.workspace = true
 blaze-dns.workspace = true
 blaze-dotenv.workspace = true
 blaze-enum_int.workspace = true
+blaze-error.workspace = true
+blaze-flat.workspace = true
 blaze-frame.workspace = true
+blaze-freeze.workspace = true
+blaze-graphql.workspace = true
+blaze-hw.workspace = true
+blaze-image = { workspace = true, optional = true }
 blaze-iter.workspace = true
+blaze-jwt.workspace = true
 blaze-keyof.workspace = true
 blaze-locale.workspace = true
+blaze-logical_table.workspace = true
+blaze-lz4.workspace = true
+blaze-markdown.workspace = true
+blaze-markup.workspace = true
+blaze-memo.workspace = true
+blaze-module_region.workspace = true
 blaze-name.workspace = true
 blaze-newtype.workspace = true
 blaze-order.workspace = true
+blaze-otp.workspace = true
 blaze-ownership.workspace = true
+blaze-pattern_domain.workspace = true
 blaze-query.workspace = true
 blaze-rate.workspace = true
+blaze-reach.workspace = true
+blaze-reflect.workspace = true
+blaze-replay_trace.workspace = true
 blaze-router.workspace = true
+blaze-safety.workspace = true
+blaze-secret.workspace = true
+blaze-snappy.workspace = true
+blaze-soa_reflect.workspace = true
 blaze-sse.workspace = true
+blaze-strx.workspace = true
 blaze-template.workspace = true
+blaze-terminal.workspace = true
+blaze-test_kit = { workspace = true, optional = true }
 blaze-time.workspace = true
+blaze-uuid.workspace = true
+blaze-video = { workspace = true, optional = true }
 blaze-watch.workspace = true
 blaze-wire.workspace = true
 blaze-ws.workspace = true
@@ -59,8 +97,6 @@ blaze-rng.workspace = true
 # D177's hermetic run (procs/hermetic): its roots, mounts and checked read list. blaze-roots sits
 # on blaze-own and blaze-blake3 alone, neither of which depends on bstd.
 blaze-roots.workspace = true
-# Typed comptime structural type construction (`Type::struct_from`) and `comptime for` impl expansion.
-blaze-comptime.workspace = true
 # The facade (lib.rs, "Batteries"): each re-exported under bstd's names, none depending on bstd.
 blaze-algebra = { workspace = true, optional = true }
 blaze-alloc-count = { workspace = true, optional = true }
@@ -90,8 +126,6 @@ blaze-pool.workspace = true
 # `id::Table`, `bits::ChunkedBitSet`, `vec::InlineVec` and the rest of the forms (D120). blaze-kit
 # sits on blaze-own, blaze-hash, blaze-int and blaze-leb128 alone, none of which depends on bstd.
 blaze-kit.workspace = true
-# `snappy`'s preamble length: LEB128's one home, on blaze-own alone.
-blaze-leb128.workspace = true
 # `out::Held` is a `blaze_text::Put`: `Out::line_with` takes a chain of typed writers.
 blaze-text.workspace = true
 blaze-phf.workspace = true
@@ -100,8 +134,6 @@ blaze-reclaim.workspace = true
 blaze-regex.workspace = true
 blaze-report.workspace = true
 blaze-sha256.workspace = true
-# `ws::accept_key` and `otp`'s HMAC-SHA-1: SHA-1's one home.
-blaze-sha1.workspace = true
 blaze-spin.workspace = true
 # Pure `#![no_std]` leaf battery crates re-exported under `bstd::*` (zero third-party deps):
 # `bstd::base64`, `bstd::toml`, `bstd::semver`, `bstd::tar`, `bstd::search`, `bstd::bitflags`,
@@ -118,8 +150,6 @@ blaze-bitflags.workspace = true
 blaze-columns.workspace = true
 blaze-deflate.workspace = true
 blaze-ecs = { workspace = true, optional = true }
-blaze-ed25519.workspace = true
-blaze-pqc.workspace = true
 blaze-glob.workspace = true
 blaze-h2 = { workspace = true, optional = true }
 blaze-int.workspace = true
@@ -131,8 +161,6 @@ blaze-sort.workspace = true
 blaze-tab.workspace = true
 blaze-tar.workspace = true
 blaze-toml.workspace = true
-# `error::ignored` records each ignored error (why, file, line) on the profile ring.
-blaze-trace.workspace = true
 blaze-unicode.workspace = true
 blaze-units = { workspace = true, optional = true }
 # bstd::git: sans-IO Starship-class Git prompt and status core driven over bstd::fs.
@@ -185,7 +213,7 @@ requests = ["dep:blaze-h1"]
 # from a tape by blaze-sim, shrunk and replayed. Turn it on in [dev-dependencies] only.
 sim-draws = ["dep:blaze-sim"]
 # `bstd::image`: PNG decode and encode (zlib/deflate is always available via `bstd::compress`).
-image = []
+image = ["dep:blaze-image"]
 # `bstd::git`: fast sans-IO Starship-class Git prompt and status driven over `bstd::fs`.
 git = ["dep:blaze-git"]
 # `bstd::cad`: implicit SDF/CSG CAD, verified meshing, PBR baking/rendering, GLB/STL/SVG/PNG export.
@@ -203,7 +231,7 @@ cad-print = ["cad", "dep:blaze-cad-print"]
 cad-cloth = ["cad", "dep:blaze-cad-cloth"]
 # `bstd::test::native`: a test's native world, from a test's root of real-OS authority
 # (`blaze_core::testing::os()`); a crate's dev-dependencies turn it on, never its build.
-testing = ["blaze-core/testing", "blaze-own/testing"]
+testing = ["blaze-core/testing", "blaze-own/testing", "dep:blaze-test_kit"]
 # Explicit Bun-mode bridge for ordinary `std` Rust crates (`edition = "2021"`/`"2024"`):
 # exposes `bstd::bridge::StdHeap` (`impl core::alloc::Allocator` over `std::alloc::Global`)
 # and slice/buffer adapters so `std` projects can adopt audited `bstd::*` batteries
@@ -213,6 +241,7 @@ std-bridge = ["blaze-own/std"]
 # `bstd::video`: the MP4 muxer, and the HEVC encoder on VideoToolbox on macOS, which links
 # VideoToolbox, CoreMedia, CoreVideo, CoreFoundation, IOSurface, libobjc and Foundation.
 video = [
+    "dep:blaze-video",
     "dep:objc2-core-foundation",
     "dep:objc2-core-media",
     "dep:objc2-core-video",
@@ -220,6 +249,7 @@ video = [
 ]
 
 [dev-dependencies]
+blaze-test_kit.workspace = true
 # newtype.rs and tests/forms.rs exercise these even with defaults disabled.
 blaze-algebra.workspace = true
 blaze-units.workspace = true

@@ -43,7 +43,7 @@ Rules 21 (keys-cover-every-input), 55 (own-the-language) and 75 (nothing-ambient
     `let x = x..`. Test code is read.
 - **`blaze::core_assert_eq`** (`rules/core_assert_eq.rs`) reports a bare, `core::` or
   `std::` `assert_eq!` / `assert_ne!`, test code included.
-  - `bstd::test::assert_eq!` / `assert_ne!` (`packages/bstd/src/test_asserts.rs`) print
+  - `bstd::test::assert_eq!` / `assert_ne!` (`packages/assert/src/test_asserts.rs`) print
     both sides by reflection with no `Debug` bound. `expect_err` / `expect_ok` replace
     `unwrap_err` / `unwrap`.
   - `packages/harness/harness-learn` is ported, and its test-only `Debug` derives are gone.

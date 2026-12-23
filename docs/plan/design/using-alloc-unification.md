@@ -40,13 +40,13 @@ below come from [`bstd::safety`](../../../packages/bstd/src/safety.rs).
 | Decoding | `Depth<MAX>::descend` bounds recursion. Before reserving, `WireSlice::checked_reserve_count(count, min_elem_wire_bytes)` checks the minimum encoding fits unread bytes without overflow. A nonzero count needs a positive minimum. |
 | Source identity | `FileOffset` is an absolute source byte position without `Hash`. Use the item-relative half-open `RelSpan` in keys. Filesystem offsets live in `bstd::fs`. |
 | Slices and casts | `SliceSafeExt` makes splits, ranges and copies fallible. `IntNarrowExt` makes the treatment of discarded bits explicit. |
-| Paths and links | `SafeRelPath::parse` checks portable relative names lexically. Enforce filesystem confinement separately. [`SafeUrl::parse`](../../../packages/bstd/src/safety/url.rs) checks site links before HTML escaping. |
-| Secrets | [`bstd::secret::Secret<T>`](../../../packages/bstd/src/secret.rs) wipes inline storage on drop. `bstd::secret::SecretBytes<N>` wraps `Secret<[u8; N]>` and redacts debug output. Its reexport is `bstd::safety::Secret<N>`. Compare with `ct_eq`. |
-| Publication | [`PublishedBool`, `PublishedU64` and `PublishedUsize`](../../../packages/bstd/src/sync/publication.rs) publish replaceable scalars with release/acquire ordering. `MonotonicCounter` saturates and uses relaxed ordering for statistics. |
+| Paths and links | `SafeRelPath::parse` checks portable relative names lexically. Enforce filesystem confinement separately. [`SafeUrl::parse`](../../../packages/safety/src/url.rs) checks site links before HTML escaping. |
+| Secrets | [`bstd::secret::Secret<T>`](../../../packages/secret/src/lib.rs) wipes inline storage on drop. `bstd::secret::SecretBytes<N>` wraps `Secret<[u8; N]>` and redacts debug output. Its reexport is `bstd::safety::Secret<N>`. Compare with `ct_eq`. |
+| Publication | [`PublishedBool`, `PublishedU64` and `PublishedUsize`](../../../packages/atomics/src/publication.rs) publish replaceable scalars with release/acquire ordering. `MonotonicCounter` saturates and uses relaxed ordering for statistics. |
 | Terminal output | `truncate_utf8` preserves character boundaries within a byte budget. `sanitize_term_str` strips controls and escape sequences on display. |
 | File replacement | [`bstd::fs::write_atomic(cx, dir, path, data)`](../../../packages/bstd/src/fs.rs) replaces a whole file beneath a writable directory. The new name may already be visible if parent sync fails. |
-| Cleanup and retries | [`ScopeGuard`](../../../packages/bstd/src/safety/control.rs) runs cleanup on drop unless defused. `eintr_retry` counts the first call and makes at least one attempt. Never retry `close`. |
-| Variable-length integers | [`CheckedLeb128`](../../../packages/bstd/src/safety/leb.rs) bounds signed and unsigned 64-bit operations to ten bytes. Decoding returns `None` on truncation or overflow. |
+| Cleanup and retries | [`ScopeGuard`](../../../packages/safety/src/control.rs) runs cleanup on drop unless defused. `eintr_retry` counts the first call and makes at least one attempt. Never retry `close`. |
+| Variable-length integers | [`CheckedLeb128`](../../../packages/safety/src/leb.rs) bounds signed and unsigned 64-bit operations to ten bytes. Decoding returns `None` on truncation or overflow. |
 | Ordering and grouping | `sorted_entries(map, scratch)` borrows entries from a `bstd::map::Map` in ascending key order. `key_runs(slice, key)` groups adjacent equal keys. Sort first for one run per distinct key. |
 
 ## Container families

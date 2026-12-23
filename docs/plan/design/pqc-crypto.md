@@ -1,7 +1,7 @@
 ---
 status: plan
 phase: partial
-built: [packages/pqc, packages/bstd/src/crypto.rs, packages/bstd/src/digest.rs, packages/http/src/roots.rs, packages/http/src/h3/config.rs, packages/bgit/src/remote_transport.rs]
+built: [packages/pqc, packages/crypto/src/lib.rs, packages/digest/src/lib.rs, packages/http/src/roots.rs, packages/http/src/h3/config.rs, packages/bgit/src/remote_transport.rs]
 summary: "Post-quantum and hybrid cryptography architecture for blaze: pure #![no_std], zero-unsafe packages/pqc implementing FIPS 202 (SHA-3/SHAKE), RFC 7748 (X25519), FIPS 203 (ML-KEM-768/1024), FIPS 205 (SLH-DSA-SHAKE-128s), X-Wing hybrid KEM, PSK defense-in-depth, hybrid Ed25519 + SLH-DSA verification, bstd::crypto::recommended defaults, and TLS 1.3 X25519MLKEM768 + 256-bit cipher suite policy across blaze-http and bgit."
 date: 2026-12-03
 ---
@@ -9,7 +9,7 @@ date: 2026-12-03
 
 ## Where it stands
 
-Built: `packages/pqc` (SHA-3/SHAKE, X25519, ML-KEM-768/1024, FrodoKEM-976, HQC-128, SLH-DSA-SHAKE-128s, X-Wing, Quad-Hybrid KEM, PSK mixing, hybrid Ed25519+SLH-DSA verification, and the rustls PQ provider), re-exports in `packages/bstd/src/crypto.rs` and `packages/bstd/src/digest.rs`, and PQ-default TLS 1.3 wiring in `packages/http/src/roots.rs`, `packages/http/src/h3/config.rs`, and `packages/bgit/src/remote_transport.rs`.
+Built: `packages/pqc` (SHA-3/SHAKE, X25519, ML-KEM-768/1024, FrodoKEM-976, HQC-128, SLH-DSA-SHAKE-128s, X-Wing, Quad-Hybrid KEM, PSK mixing, hybrid Ed25519+SLH-DSA verification, and the rustls PQ provider), re-exports in `packages/crypto/src/lib.rs` and `packages/digest/src/lib.rs`, and PQ-default TLS 1.3 wiring in `packages/http/src/roots.rs`, `packages/http/src/h3/config.rs`, and `packages/bgit/src/remote_transport.rs`.
 
 ## 1. Threat model & why we wrap classical + lattice + hash-based + PSK
 

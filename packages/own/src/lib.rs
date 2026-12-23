@@ -229,7 +229,7 @@ pub use lz77::{
 pub use cow::ToOwnedIn;
 pub use deque::VecDeque;
 pub use disjoint_ranges::DisjointRanges;
-pub use error::AllocFailure;
+pub use error::{AllocFailure, allocation_bytes};
 pub use fixed::{FixedString, FixedVec, Full, Inline, Overflow, TextHead};
 pub use ghost::{GhostCell, GhostToken};
 pub use heap4::{Heap4, Heap4Plant};

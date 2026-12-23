@@ -50,13 +50,11 @@
               one home, and the ban stays on every use of them"
 )]
 
-#[expect(unsafe_code, reason = "`PublishOnce`'s one slot, written once before it is published, with its SAFETY")]
-mod atomics;
 // `parties` tasks wait for each other, each under its own `Cx`.
 mod barrier;
 pub mod chan;
 pub mod flight;
-pub mod freeze;
+pub use blaze_freeze as freeze;
 pub mod home;
 pub mod ranks;
 pub mod sharded_flight;
@@ -69,13 +67,14 @@ mod once_tests;
 // A value one owner fills once while readers read it in place or wait through their `Cx`
 // (D179's PUBLISHED).
 mod published;
-mod publication;
 // A value per key computed by a pure function outside every lock, the first publish kept,
 // read lock-free in place (D179's CLAIMED, each value PUBLISHED; shared-memo.md).
 #[expect(unsafe_code, reason = "`Memo`'s published entry and table pointers and its `Send`/`Sync`/`Immutable` impls, with their SAFETY")]
 mod memo;
 
-pub use atomics::{Counter, Flag, PublishOnce, Seq};
+pub use blaze_atomics::{
+    Counter, Flag, MonotonicCounter, PublishOnce, PublishedBool, PublishedU64, PublishedUsize, Seq,
+};
 pub use memo::{Agree, AssumedPure, Immutable, MEMO_SHARDS, Memo, MemoError, MemoOpts, MemoTryError};
 pub use barrier::{Arrived, Barrier, BarrierError, BarrierOpts};
 pub use chan::{Chan, Closed, RecvError, SendError};
@@ -85,7 +84,6 @@ pub use home::{LocalLazy, LocalLock, LocalOnce};
 pub use ranks::{Order, Rank, RankedGuard, RankedLock, Unranked};
 pub use once::{Once, OnceError};
 pub use published::{Published, PublishedError, Publisher};
-pub use publication::{MonotonicCounter, PublishedBool, PublishedU64, PublishedUsize};
 pub use sharded_flight::{ClaimResult, FlightGuard, ShardedFlight};
 pub use swap::Swap;
 

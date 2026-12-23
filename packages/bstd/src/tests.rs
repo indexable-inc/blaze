@@ -55,7 +55,6 @@
 //! - [`par`]: `reduce`, `map_into` and `for_each` give the sequential result in every order
 //!   their halves ran, and ragged columns are refused.
 //! - [`placement`]: a started task resumes from every wait on the worker it started on.
-//! - [`freeze`]: a frozen value is read the same through every handle and dropped once.
 //! - [`swap`]: a `Swap`'s reader sees the last publish, and a replaced value outlives every task
 //!   that was in when it was replaced.
 //! - [`flight`]: a key is computed at most once at a time, failures are retried, the table
@@ -63,7 +62,6 @@
 //! - [`chan`]: a channel is bounded, in order, each value once, drained before closed; its
 //!   waits end at their deadline; flat messages from many producers come out once each, in
 //!   order, through the ring (plant: the ring's back index forgets its front).
-//! - [`atomics`]: the named atomics mean what their docs say (their orderings are untested).
 //! - [`ranks`]: one lock-order token a task, back when dropped.
 //! - [`writers`]: processes publishing into one folder at once never fail one another, and a
 //!   reader sees each file absent or whole (plants: a temporary shared across processes, a
@@ -74,10 +72,6 @@
 //! The compile-time half, that dropping a `Scope`, `Task`, `Pending` or `File<ReadWrite>`
 //! unfinished is an error, is in crates/hir-ty-linear's fixtures (`bstd_*`): that harness
 //! builds small crates over minicore and cannot reach this one, so they mirror its types.
-//! - [`image`]: PNG decode of encode is the image for every colour type and depth, and decode
-//!   of any bytes never panics nor asks its allocator past its limit; fixed vectors.
-//! - [`mp4`]: the muxer's boxes parse back to the packets, in both layouts, the same packets
-//!   give the same bytes, and out-of-order packets are refused by name.
 //! - [`simtest`]: `#[bstd::test]` itself, on a counter kept in two files: its planted bugs
 //!   are caught within the default seeds, the printed seed replays to the same trace, and the
 //!   correct counter passes them all.
@@ -87,7 +81,6 @@
 
 mod ancestors;
 mod arena;
-mod atomics;
 mod budget;
 mod cancel;
 mod cell;
@@ -113,7 +106,6 @@ mod explicit;
 mod flat;
 mod flight;
 mod forms;
-mod freeze;
 mod fast_tests;
 mod gpu_tests;
 mod hosted;
@@ -125,10 +117,6 @@ mod local;
 mod looks;
 mod read_sized;
 mod missing;
-#[cfg(feature = "image")]
-mod image;
-#[cfg(feature = "video")]
-mod mp4;
 mod names;
 mod narrowing;
 mod narrows;

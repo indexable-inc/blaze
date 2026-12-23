@@ -137,7 +137,7 @@ every file under `crates/` that names SipHash, `DefaultHasher`, `RandomState`, `
 | `packages/lir/src/simplify/devirt.rs` | FNV-1a, 64 bits | probe | in-memory CHA signature structural fingerprint (`sig_fingerprint`) inside LIR devirtualization |
 | `packages/silicon/src/abi.rs` | FNV-1a, 64 bits | probe | `const fn` in-memory GPU thin pipeline key hash (`PipelineKey`) |
 | `packages/silicon/src/metal.rs` | FNV-1a, 128 bits | probe | in-memory `MTLBinaryArchive` pipeline key hash (`PipelineKeyHasher`) |
-| `packages/bstd/src/comptime.rs` | FNV-1a, 64 bits | probe | in-memory enum discriminant hash helper |
+| `packages/reflect/src/comptime.rs` | FNV-1a, 64 bits | probe | in-memory enum discriminant hash helper |
 | `crates/blaze-ty/src/pat_ty.rs` | FNV-1a, 128 bits | probe | `const fn` 128-bit digest of `ConstMember` bytes for in-memory `ConstSetPatTy` interning |
 | `packages/gpu/src/emit_abi.rs` | FNV-1a, 64 bits | probe | in-memory GPU ABI shader identifier hash |
 | `packages/harness/` | `DefaultHasher`, FNV-1a | unaudited | the harness app, not the compiler |

@@ -4,19 +4,13 @@
 //! (`crates/hir-ty-mir/src/tests/consteval/reach.rs`), which evaluate the same text.
 
 use crate::{
-    cell::Token,
-    own::{Acyclic, AnyCell, AnySecret, NoCapability, Released, Shared, Shares, none},
+    own::{Acyclic, AnySecret, NoCapability, Released, Shared, none},
     sync::{LocalLock, LocalShared},
 };
 
 struct List {
     head: u32,
     tail: Option<Box<List>>,
-}
-
-struct Tree {
-    kids: Vec<Tree>,
-    name: String,
 }
 
 #[expect(dead_code, reason = "a shape for the walk to decide, never built")]
@@ -27,7 +21,6 @@ struct Counted {
 
 // Decided as the crate compiles: each is the walk's answer for one instance.
 const _: () = assert!(none::<List, AnySecret>());
-const _: () = assert!(none::<Tree, AnyCell>());
 
 fn acyclic<T: ?Sized + Acyclic>() {}
 fn no_capability<T: ?Sized + NoCapability>() {}
@@ -37,11 +30,9 @@ fn no_capability<T: ?Sized + NoCapability>() {}
 #[test]
 fn derived_properties_hold_of_plain_types() {
     acyclic::<List>();
-    acyclic::<Tree>();
     acyclic::<Counted>();
     acyclic::<Shared<Vec<u8>>>();
     no_capability::<List>();
-    no_capability::<(u8, Tree)>();
 }
 
 /// An ordinary value in a handle is what it was in an `Arc`: cloned, compared, counted.
@@ -66,21 +57,4 @@ fn the_last_release_gives_the_value_back() {
         Released::Last(list) => assert_eq!((list.head, list.tail.is_none()), (7, true)),
         Released::NotLast => panic!("the last handle gives the value back"),
     }
-}
-
-/// Parts are split, read and joined with the arithmetic in their types, and the handle that
-/// holds every part gives the value back.
-#[test]
-fn shares_split_join_and_give_the_whole_back() {
-    let total = Token::scope(|token| {
-        let all: Shares<Tree, _, 4, 4> = Shares::new(token, Tree { kids: Vec::new(), name: "root".to_owned() });
-        let (one, three) = all.split::<1, 3>();
-        let (two, last) = three.split::<2, 1>();
-        assert_eq!((one.name.as_str(), two.name.as_str(), last.kids.len()), ("root", "root", 0));
-        let three: Shares<Tree, _, 3, 4> = one.join(two);
-        let mut all: Shares<Tree, _, 4, 4> = three.join(last);
-        all.get_mut().name.push('!');
-        all.whole().name
-    });
-    assert_eq!(total, "root!");
 }

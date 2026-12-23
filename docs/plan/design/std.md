@@ -1436,7 +1436,7 @@ is equivalent when equal elements are identical. `blaze_sort::RadixKey` covers i
 - For known bounds branch in `const { .. }` on `size_of`, `align_of`, `needs_drop` or an
   associated constant to eliminate the dead kernel.
 - Reserve `core::mem::type_info` for shape properties. Shape cannot tell whether `Ord`
-  was derived. Tuple reflection panics the pinned compiler (packages/bstd/src/own/raw.rs).
+  was derived. Tuple reflection panics the pinned compiler (packages/reach/src/raw.rs).
 
 Test random equivalence to the general path and time both in the owner’s (“who”) cost example.
 

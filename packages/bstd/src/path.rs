@@ -7,7 +7,105 @@ use core::fmt;
 
 use blaze_core::FileName;
 
-pub use crate::safety::{RelPath, RelPathError};
+/// A borrowed, slash-separated extraction name. Every segment is nonempty and
+/// normal. Drive names, alternate streams, device stems and ambiguous Windows
+/// suffixes are refused even on Unix. Validation is lexical and does no I/O.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct RelPath<'a>(&'a str);
+
+/// The reason a borrowed name cannot be used beneath a directory.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RelPathError {
+    Empty,
+    Rooted,
+    Backslash,
+    Nul,
+    Control,
+    /// Includes drive-relative paths and alternate data streams.
+    Colon,
+    EmptySegment,
+    CurrentDir,
+    ParentDir,
+    /// Windows may strip these characters during name resolution.
+    TrailingDotOrSpace,
+    /// Reserved even with an extension or spaces before the extension.
+    Device,
+}
+
+impl fmt::Display for RelPathError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            Self::Empty => "path is empty",
+            Self::Rooted => "path starts with a slash",
+            Self::Backslash => "path contains a backslash",
+            Self::Nul => "path contains NUL",
+            Self::Control => "path contains a control character",
+            Self::Colon => "path contains a drive prefix or colon",
+            Self::EmptySegment => "path contains an empty segment",
+            Self::CurrentDir => "path contains a current directory segment",
+            Self::ParentDir => "path contains a parent directory segment",
+            Self::TrailingDotOrSpace => "path segment ends in a dot or space",
+            Self::Device => "path segment names a reserved Windows device",
+        })
+    }
+}
+
+impl core::error::Error for RelPathError {}
+
+impl<'a> RelPath<'a> {
+    /// Validate in one pass without allocating or normalizing the input.
+    #[blaze::pure]
+    pub const fn parse(input: &'a str) -> Result<Self, RelPathError> {
+        match validate_relative(input, true, false) {
+            Ok(()) => Ok(Self(input)),
+            Err(error) => Err(error),
+        }
+    }
+
+    #[blaze::pure]
+    pub const fn as_str(&self) -> &'a str {
+        self.0
+    }
+
+    pub fn segments(&self) -> core::str::Split<'a, char> {
+        self.0.split('/')
+    }
+}
+
+impl RelPath<'static> {
+    /// Validates a path literal. Invalid paths panic, so use a constant for compile-time
+    /// checking and [`RelPath::parse`] for runtime input.
+    #[blaze::pure]
+    #[track_caller]
+    pub const fn new(input: &'static str) -> Self {
+        match Self::parse(input) {
+            Ok(path) => path,
+            Err(_) => panic!("invalid RelPath literal"),
+        }
+    }
+}
+
+impl<'a> TryFrom<&'a str> for RelPath<'a> {
+    type Error = RelPathError;
+
+    #[blaze::pure]
+    fn try_from(input: &'a str) -> Result<Self, Self::Error> {
+        Self::parse(input)
+    }
+}
+
+impl AsRef<str> for RelPath<'_> {
+    fn as_ref(&self) -> &str {
+        self.as_str()
+    }
+}
+
+impl fmt::Display for RelPath<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.0)
+    }
+}
+
 
 /// A relative path: `/`-separated parts, each non-empty and none `.` or `..`, with no root, no
 /// `\` and no NUL.
@@ -80,7 +178,7 @@ const fn device_stem(part: &[u8], len: usize) -> bool {
 
 /// Shared lexical scan for native paths and portable extraction names.
 #[blaze::pure]
-pub(crate) const fn validate_relative(raw: &str, portable: bool, parent: bool) -> Result<(), RelPathError> {
+const fn validate_relative(raw: &str, portable: bool, parent: bool) -> Result<(), RelPathError> {
     let mut rest = raw.as_bytes();
     if rest.is_empty() {
         return Err(RelPathError::Empty);
@@ -446,7 +544,97 @@ impl TryFrom<&str> for Path {
 
 #[cfg(test)]
 mod tests {
-    use super::Path;
+    use super::{Path, RelPath, RelPathError};
+
+    #[test]
+    fn portable_paths_borrow_segments_and_join_beneath_a_path() -> Result<(), RelPathError> {
+        for raw in [
+            "a", "a/b/c.txt", "foo.bar/baz_1-2", "con_file", "my.con", "com0",
+            "com10", "lpt0", "lpt10", ".profile", "a..b", "résumé/日本語",
+        ] {
+            let path = crate::RelPath::try_from(raw)?;
+            assert_eq!(path.as_str(), raw);
+            assert_eq!(path.as_ref(), raw);
+            assert_eq!(format!("{path}"), raw);
+            assert_eq!(path.join_under(&crate::path!("cache/tree")).as_str(), format!("cache/tree/{raw}"));
+        }
+        let mut parts = crate::path::RelPath::parse("a/b/c.txt")?.segments();
+        assert_eq!(parts.next(), Some("a"));
+        assert_eq!(parts.next_back(), Some("c.txt"));
+        assert_eq!(parts.next(), Some("b"));
+        assert_eq!(parts.next(), None);
+        Ok(())
+    }
+
+    #[test]
+    fn portable_paths_reject_ambiguous_or_escaping_names() {
+        use RelPathError::{
+            Backslash, Colon, Control, CurrentDir, Empty, EmptySegment, Nul, ParentDir, Rooted,
+            TrailingDotOrSpace,
+        };
+        for (raw, why) in [
+            ("", Empty), ("/a", Rooted), ("//server/share", Rooted),
+            (r"\a", Backslash), (r"\\server\share", Backslash), (r"a\b", Backslash),
+            (r"\\?\C:\file", Backslash), (r"\\.\C:\file", Backslash),
+            ("a/", EmptySegment), ("a//b", EmptySegment),
+            (".", CurrentDir), ("./a", CurrentDir), ("a/./b", CurrentDir), ("a/.", CurrentDir),
+            ("..", ParentDir), ("../a", ParentDir), ("a/../b", ParentDir), ("a/..", ParentDir),
+            ("C:foo", Colon), ("c:/foo", Colon), ("Z:", Colon), ("dir/a:stream", Colon),
+            ("a\0b", Nul), ("a\x7fb", Control), ("a./b", TrailingDotOrSpace),
+            ("a/b ", TrailingDotOrSpace), (".. /x", TrailingDotOrSpace),
+        ] {
+            assert_eq!(RelPath::parse(raw), Err(why), "{raw:?}");
+        }
+        for byte in (1u8..=31).chain(0x80..=0x9f) {
+            let raw = format!("a{}b", char::from(byte));
+            assert_eq!(RelPath::parse(&raw), Err(Control), "{raw:?}");
+        }
+    }
+
+    #[test]
+    fn lexical_join_requires_a_root_and_a_checked_suffix() {
+        assert!(crate::path::Path::new("").is_err());
+        let root = crate::path!("tree");
+        for suffix in ["", "/abs", "../outside", "a/..", "a\\b", "a\0b", "C:/file"] {
+            assert!(RelPath::parse(suffix).map(|path| path.join_under(&root)).is_err());
+        }
+        let suffix = RelPath::new("link/a\u{a0}b");
+        assert_eq!(suffix.join_under(&root).as_str(), "tree/link/a\u{a0}b");
+    }
+
+    #[test]
+    fn device_stems_are_reserved_in_every_segment() {
+        for raw in [
+            "CON", "PRN", "AUX", "NUL", "con", "PrN", "con.txt", "CON .txt",
+            "nul.tar.gz", "dir/aux.rs", "dir/NuL  .ext/file", "Com¹", "lpt².txt", "COM³",
+            "CONIN$", "dir/cOnOuT$.txt", "ConIn$ .txt", "conout$",
+        ] {
+            assert_eq!(RelPath::parse(raw), Err(RelPathError::Device), "{raw}");
+        }
+        for digit in 1..=9 {
+            for prefix in ["COM", "LPT", "cOm", "lPt"] {
+                let name = format!("{prefix}{digit}");
+                let nested = format!("dir/{name}.txt/sub");
+                for raw in [name.as_str(), nested.as_str()] {
+                    assert_eq!(RelPath::parse(raw), Err(RelPathError::Device), "{raw}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn rel_path_new_validates_at_compile_time() {
+        const REL: RelPath<'static> = RelPath::new("src/lib.rs");
+        const ERR_PARENT: Result<RelPath<'static>, RelPathError> = RelPath::parse("../escape");
+        const ERR_WIN: Result<RelPath<'static>, RelPathError> = RelPath::parse("CON.txt");
+        assert_eq!(REL.as_str(), "src/lib.rs");
+        assert_eq!(ERR_PARENT, Err(RelPathError::ParentDir));
+        assert_eq!(ERR_WIN, Err(RelPathError::Device));
+        assert_eq!(crate::path::Path::from_rel(REL).as_str(), "src/lib.rs");
+        assert_eq!("src/lib.rs".parse::<crate::path::Path>(), Ok(REL.into()));
+        assert_eq!(RelPath::try_from("../escape"), ERR_PARENT);
+        assert_eq!("../escape".parse::<crate::path::Path>(), crate::path::Path::new("../escape"));
+    }
 
     fn path(raw: &str) -> Path {
         crate::test::expect_ok(Path::new(raw))

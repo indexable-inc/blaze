@@ -3,7 +3,7 @@ status: plan
 summary: "No macro is needed, not even println!: text with holes is a typed value, an argument can be code, a literal becomes the type that is wanted, and the rest is comptime. What replaces each standard macro, and what is no longer written: to_string on a literal, vec!, Ok(()), iter()."
 date: 2026-12-23
 phase: partial
-built: [compiler/src/rust/names/interpolation.zig, compiler/src/rust/flow/code_param.zig, packages/text/src/interpolation.rs, packages/bstd/src/assert.rs]
+built: [compiler/src/rust/names/interpolation.zig, compiler/src/rust/flow/code_param.zig, packages/text/src/interpolation.rs, packages/assert/src/lib.rs]
 ---
 # Without macros, also the standard ones
 
@@ -174,4 +174,4 @@ uses plain `#[test]`. It calls none of these macros. Rust callers keep their spe
 | [var](../../../packages/bstd/src/env.rs) | Validate the name with `const KEY: EnvVar<'static> = EnvVar::new("MODE");` and call `KEY.to_var_name()`. Reading the value also needs an `Env` capability. |
 | [id](../../../packages/kit/src/id.rs), [newtype](../../../packages/kit/src/newtype.rs) | Use `blaze_kit::TypedId<Tag>` and `blaze_kit::Newtype<T, Tag>`. Declare a distinct tag type for each meaning. |
 | [format_in](../../../packages/own/src/macros.rs) | Use `blaze_own::text::format(alloc, core::format_args!("{x}"))`. Step 2 lets the formatter borrow the holes and allocate only in the supplied allocator. |
-| [`__bstd_test_assert_eq` and `__bstd_test_assert_ne`](../../../packages/bstd/src/test_asserts.rs) | For values with `Debug`, use `core::assert_eq!(a, b)` or `core::assert_ne!(a, b)`. Step 3 lets `assert(a == b)` and `assert(a != b)` show both sides by reflection through a `code` parameter. |
+| [`__bstd_test_assert_eq` and `__bstd_test_assert_ne`](../../../packages/assert/src/test_asserts.rs) | For values with `Debug`, use `core::assert_eq!(a, b)` or `core::assert_ne!(a, b)`. Step 3 lets `assert(a == b)` and `assert(a != b)` show both sides by reflection through a `code` parameter. |
