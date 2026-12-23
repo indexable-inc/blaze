@@ -16,6 +16,11 @@ const Writer = std.Io.Writer;
 const A = std.mem.Allocator;
 const S = []const u8;
 
+pub const machine = @import("machine.zig");
+pub const Decision = @import("keep.zig").Decision;
+pub const hasBody = bodies.hasBody;
+pub const fact = @import("fact.zig");
+
 pub const version = 1;
 pub const Claim = bodies.Claim;
 
@@ -57,10 +62,11 @@ pub const Asked = struct {
     c: *const Crate,
     dir: S,
     read: Read,
+    request: ?fact.Request = null,
     made: anyerror!World = error.NotAsked,
 
     pub fn run(x: *Asked, db: *Database, keeping: ?reuse.Keeping) A.Error!void {
-        x.made = World.of(x.a, x.backing, db, x.c, x.dir, x.read, keeping);
+        x.made = World.query(x.a, x.backing, db, x.c, x.dir, x.read, keeping, x.request);
         _ = x.made catch |err| if (err == error.OutOfMemory) return error.OutOfMemory;
     }
 };
@@ -72,6 +78,7 @@ pub const World = struct {
     digests: []const digest.Pair,
     /// By definition, then by place.
     facts: []const bodies.Fact,
+    table: []const fact.Row = &.{},
     claims: []const std.ArrayList(Claim),
     unsafe_count: usize,
     /// By `keep.What`, how many bodies and functions were read, and not taken from an earlier run. Null where nothing is kept.
@@ -79,19 +86,24 @@ pub const World = struct {
 
     /// `a` keeps all of it, and `backing` has what one body needs. Files are shown from `dir`.
     pub fn of(a: A, backing: A, db: *Database, c: *const Crate, dir: S, read: Read, keeping: ?reuse.Keeping) !World {
+        return query(a, backing, db, c, dir, read, keeping, null);
+    }
+
+    pub fn query(a: A, backing: A, db: *Database, c: *const Crate, dir: S, read: Read, keeping: ?reuse.Keeping, request: ?fact.Request) !World {
         const o = try a.create(outline.Outline);
         o.* = try .of(a, c, dir, read);
         var uses: Uses = try .of(a, o);
         var kept: ?Keep = if (keeping) |x| try .of(a, undefined, db.symbols, x, &uses) else null;
+        var table: std.ArrayList(fact.Row) = .empty;
         const claims = try a.alloc(std.ArrayList(Claim), o.definitions.len);
         @memset(claims, .empty);
-        const facts = try bodies.Bodies.of(a, backing, db, &uses, if (kept) |*k| k else null, claims);
+        const facts = try bodies.Bodies.of(a, backing, db, &uses, if (kept) |*k| k else null, claims, request, &table);
         var unsafe_count: usize = 0;
         for (facts) |f| {
             if (f.name == .unsafe) unsafe_count += 1;
         }
         const used = try grouped(a, o, &uses);
-        return .{ .outline = o, .uses = uses, .used = used, .digests = try digest.all(a, o, used), .facts = facts, .claims = claims, .unsafe_count = unsafe_count, .made = if (kept) |*k| k.made else null };
+        return .{ .outline = o, .uses = uses, .used = used, .digests = try digest.all(a, o, used), .facts = facts, .table = table.items, .claims = claims, .unsafe_count = unsafe_count, .made = if (kept) |*k| k.made else null };
     }
 
     pub const Rename = union(enum) { edits: []const @import("../check.zig").Edit, refusal: S };
@@ -223,6 +235,17 @@ pub const World = struct {
         }
         if (calls == 0 or calls != refs) return null;
         return .{ .kind = .choice, .name = "name the arguments at all calls", .edits = edits.items };
+    }
+
+    pub fn writeFacts(w: *const World, to: *Writer) !void {
+        for (w.table) |row| {
+            try std.json.Stringify.value(row, .{}, to);
+            try to.writeByte('\n');
+        }
+        for (w.outline.unread.items) |x| {
+            try std.json.Stringify.value(.{ .unread = x }, .{}, to);
+            try to.writeByte('\n');
+        }
     }
 
     pub fn write(w: *const World, a: A, header: Header, to: *Writer) !void {
