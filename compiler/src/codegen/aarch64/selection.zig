@@ -52,7 +52,7 @@ fn canDelay(func: *const Function, a: regalloc.Allocation, i: u32, u: u32) bool 
         if (loc.tag == .remat or loc.tag == .stack_obj or a.iv_end[v] >= u) continue;
         if (loc.tag != .reg and loc.tag != .spill) return false;
         if (loc.tag == .reg and loc.val >= 31) return false;
-        for (i + 1 .. u) |g| {
+        for (i + 1..u) |g| {
             const gap = a.locs[g];
             if (gap.tag == loc.tag and gap.val == loc.val) return false;
             if (loc.tag == .reg) switch (ops[g]) {

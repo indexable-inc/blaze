@@ -1569,7 +1569,7 @@ fn rewriteBoundedEuclid(plan: *Plan, f: *const F, scope: Scope, block: u32, id: 
     const is_quot = sel.aux == q_id and t_inst.op == .sub and t_inst.ty == .u64 and t_inst.lhs == q_id and (constOf(f, t_inst.rhs) orelse 0) == 1;
     const is_rem = sel.aux == rem_id and t_inst.op == .add and t_inst.ty == .u64 and
         ((t_inst.lhs == rem_id and (constOf(f, t_inst.rhs) orelse 0) == d) or
-        (t_inst.rhs == rem_id and (constOf(f, t_inst.lhs) orelse 0) == d));
+            (t_inst.rhs == rem_id and (constOf(f, t_inst.lhs) orelse 0) == d));
     if (!is_quot and !is_rem) return false;
 
     const shift_c = try plan.emit(ssa.Inst.makeConst(.u64, @intCast(shift_u128)));
