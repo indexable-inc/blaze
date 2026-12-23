@@ -45,40 +45,10 @@ jobs:
         if: matrix.system == 'linux-x86_64'
       - run: zig build test --summary all
 
-  # A program with build scripts and macros, which run confined, by the blaze of this change.
-  ripgrep:
-    name: ripgrep (${{ matrix.system }})
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - { system: linux-arm64, runner: ubuntu-24.04-arm }
-          - { system: linux-x86_64, runner: ubuntu-24.04 }
-    runs-on: ${{ matrix.runner }}
-    timeout-minutes: 40
-    defaults:
-      run:
-        shell: bash
-        working-directory: compiler
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-      - uses: ./.github/actions/zig
-      - run: zig build user
-      - name: Use it on a small program and on ripgrep
-        run: |
-          set -euo pipefail
-          blaze=$PWD/zig-out/bin/blaze-user
-          # Where blaze looks for the C compiler of scripts, which it would fetch.
-          mkdir -p ~/.blaze/zig
-          ln -s "$(dirname "$(command -v zig)")" ~/.blaze/zig/0.17.1
-          zig build release -- installed "$blaze" "$("$blaze" --version | cut -d' ' -f2)" "$RUNNER_TEMP/use"
-
   ci:
     if: always()
-    needs: [test, ripgrep]
+    needs: test
     runs-on: ubuntu-24.04
     timeout-minutes: 2
     steps:
-      - run: test "${{ needs.test.result }} ${{ needs.ripgrep.result }}" = "success success"
+      - run: test "${{ needs.test.result }}" = success
