@@ -88,7 +88,10 @@ pub fn recordFix(a: A, tokens: *const @import("syntax/tokens.zig").Tokens, file:
         };
     }
     const fixes = try a.alloc(Fix, 1);
-    fixes[0] = .{ .name = "write records with parentheses", .kind = if (typed) .choice else .sure, .edits = edits };
+    const name: S = for (edits) |edit| {
+        if (std.mem.eql(u8, edit.text, "type")) break "declare data with `type`";
+    } else "write records with parentheses";
+    fixes[0] = .{ .name = name, .kind = if (typed) .choice else .sure, .edits = edits };
     return fixes;
 }
 
@@ -688,7 +691,7 @@ fn either(a: A, backing: A, db: *Database, roots: []const Root, team: Team, past
             if (state.lost and (f.code != .syntax or !c.lost)) continue;
             try out.append(a, .{
                 .cause = .{ .names = f.code },
-                .fixes = if (f.code == .syntax and std.mem.startsWith(u8, f.text, "write record")) blk: {
+                .fixes = if (f.code == .syntax and (std.mem.startsWith(u8, f.text, "write record") or std.mem.startsWith(u8, f.text, "write `type "))) blk: {
                     const src = &c.sources()[@backingInt(f.place.buffer)];
                     if (src.from != .file) break :blk &.{};
                     break :blk try recordFix(a, &src.tokens, src.from.file, false);

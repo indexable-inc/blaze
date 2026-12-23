@@ -65,6 +65,7 @@ const ops = blk: {
 };
 const range_prec = ops[@backingInt(Tag.dot_dot)].prec;
 const default_prec = range_prec + 1;
+pub const bit_or_prec = ops[@backingInt(Tag.pipe)].prec;
 pub const comparison_prec = ops[@backingInt(Tag.eq_eq)].prec;
 const cast_prec = ops[@backingInt(Tag.kw_as)].prec;
 
@@ -163,7 +164,8 @@ fn prefix(p: *P, r: bool) E!I {
         .l_brace => {
             if (p.tokens.editionAt(p.pos).isBlaze() and
                 ((p.identAt(1) and (p.peek(2) == .colon or p.peek(2) == .comma)) or
-                    (p.peek(1) == .dot_dot and p.peek(2) == .r_brace))) {
+                    (p.peek(1) == .dot_dot and p.peek(2) == .r_brace)))
+            {
                 if (p.changes != null) return record(p, at, .none);
                 return p.fail("write records with parentheses, as in (a: 1, b:)");
             }

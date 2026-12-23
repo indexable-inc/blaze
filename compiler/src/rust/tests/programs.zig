@@ -786,8 +786,8 @@ test "rust.ext_named record update inherits fields from a single base" {
 
 test "rust.ext_named a place supplies nested struct types and defaults" {
     try expectSourceIn(.blaze2027,
-        \\struct Point { x: i32, y: i32 = 2 }
-        \\struct Line { start: Point, end: Point }
+        \\type Point(x: i32, y: i32 = 2)
+        \\type Line(start: Point, end: Point)
         \\fn origin() -> Point { (x: 0) }
         \\fn sum(line: Line) -> i32 { line.start.y + line.end.x }
         \\fn f() -> i32 {
@@ -800,7 +800,7 @@ test "rust.ext_named a place supplies nested struct types and defaults" {
 
 test "rust.ext_named typed constructors and empty records use field defaults" {
     try expectSourceIn(.blaze2027,
-        \\struct Setting { value: i32 = 9 }
+        \\type Setting(value: i32 = 9)
         \\fn f() -> i32 {
         \\    let initial: Setting = ();
         \\    let Setting(value: n) = Setting(value: 4);
@@ -818,4 +818,22 @@ test "rust.ext_named evaluate arguments in source order and fill omitted paramet
         \\    read(a: first)
         \\}
     , 4);
+}
+
+test "rust.ext_named macros build products and choices in Blaze 2027" {
+    try expectSourceIn(.blaze2027,
+        \\macro_rules! make {
+        \\    ($p:ident, $e:ident, $t:ty) => {
+        \\        pub type $p(pub value: $t)
+        \\        pub type $e { Empty | Full($p) }
+        \\    }
+        \\}
+        \\make!(Number, State, i32);
+        \\fn f() -> i32 {
+        \\    match State::Full(Number(value: 37)) {
+        \\        State::Empty => 0,
+        \\        State::Full(n) => n.value,
+        \\    }
+        \\}
+    , 37);
 }

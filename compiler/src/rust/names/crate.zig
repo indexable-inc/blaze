@@ -434,6 +434,9 @@ pub const Crate = struct {
     pub fn ast(c: *const Crate, b: ids.Buffer) *const tree.Tree {
         return &c.sources()[@backingInt(b)].tree;
     }
+    pub fn itemEnd(c: *const Crate, scratch: A, p: Place) !u32 {
+        return (try @import("extent.zig").of(scratch, c.ast(p.buffer), c.view(p.buffer), p.node)).end;
+    }
     pub fn symbol(c: *const Crate, p: Place, t: tree.Token) Symbol {
         return c.view(p.buffer).tokens.text.at(@backingInt(t));
     }
