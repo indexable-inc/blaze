@@ -10,7 +10,7 @@ zero Bun/Node, zero hand-written `.css`/`.html`/`.flecs` files.
   - Declares every page, RFC, nav group, citation (`RefEntry`), and film chapter in
     `packages/ecs` (`World`, non-fragmenting `Parent` hierarchy, `Page`/`Rfc` prefabs,
     and typed `Status`/`Cites`/`DependsOn`/`InGroup` relations).
-  - Reads [guides](guides/) through [the guide registry](/packages/site-gen/src/world/guides.bl).
+  - Reads [guides](guides/) through [the guide registry](lib.bl).
     Register each guide there for navigation, search and the sitemap. Separate blocks with blank lines.
     Use fenced examples, flat lists, pipe tables and level two or three headings.
   - Generates every HTML5 page (`index.html`, `charter.html`, `install.html`, `rfcs.html`,

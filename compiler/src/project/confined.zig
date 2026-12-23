@@ -704,7 +704,7 @@ const answers = @import("../rust/host/linux_answers.zig");
 /// a mount, a trace or a ring of requests, which would go around this filter. What opens a file or changes
 /// its mode, owner, times or attributes is in `rules.descriptors`.
 const calls =
-    \\read write readv writev pread64 pwrite64 preadv pwritev preadv2 pwritev2 openat2 close
+    \\read write readv writev pread64 pwrite64 preadv pwritev preadv2 pwritev2 close
     \\close_range lseek stat fstat lstat newfstatat statx statfs fstatfs access faccessat faccessat2 readlink
     \\readlinkat getcwd chdir fchdir getdents getdents64 rmdir unlink unlinkat rename renameat
     \\renameat2 link linkat symlink symlinkat truncate ftruncate fallocate fsync fdatasync sync_file_range fadvise64
@@ -741,8 +741,7 @@ fn filter(a: A, pid: u32, net: bool, starts: Starts) ![]const Filter {
         try out.appendSlice(a, &.{ Filter.call(.socket, 5), .argument(0), .{ .code = Filter.equal, .yes = 1, .value = linux.AF.INET }, .{ .code = Filter.equal, .no = 1, .value = linux.AF.INET6 }, .allow, .deny });
         try rules.each(a, &out, "connect accept accept4 bind listen getsockname getpeername getsockopt setsockopt sendto recvfrom sendmsg recvmsg sendmmsg recvmmsg shutdown socketpair", .allow);
     }
-    // `clone3` hides its flags in memory, and libc knows how to do without it.
-    try rules.each(a, &out, "clone3", Filter.refuse(.NOSYS));
+    try rules.each(a, &out, rules.hidden, Filter.refuse(.NOSYS));
     if (starts == .host) {
         // libc fork can use clone. No shared address space, threads or reparenting.
         try out.appendSlice(a, &.{ Filter.call(.clone, 4), .argument(0), .{ .code = Filter.any, .yes = 1, .value = rules.namespaces | linux.CLONE.VM | linux.CLONE.THREAD | linux.CLONE.PARENT }, .allow, .deny });
@@ -982,6 +981,7 @@ test "rust.check the filter of a confined program answers each call" {
         .{ .clone, .{ linux.CLONE.THREAD | linux.CLONE.VM, 0, 0, 0 }, allow },
         .{ .clone, .{ linux.CLONE.VM, 0, 0, 0 }, refused },
         .{ .clone3, .{ 0, 0, 0, 0 }, linux.SECCOMP.RET.ERRNO | 38 },
+        .{ .openat2, .{ 0, 0, 0, 24 }, linux.SECCOMP.RET.ERRNO | 38 },
         .{ .ioctl, .{ 0, 0x5401, 0, 0 }, allow },
         .{ .ioctl, .{ 0, 0x40049409, 0, 0 }, allow }, // FICLONE
         .{ .ioctl, .{ 0, 0x5412, 0, 0 }, unknown }, // TIOCSTI
