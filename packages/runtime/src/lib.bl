@@ -154,6 +154,7 @@ pub mod guest;
     reason = "the C table's entries, its pointer back to its host and views of the exchange, each with its SAFETY"
 )]
 pub mod hosting;
+pub mod replay;
 // The `dry` and `ask` layers and the `fake` providers, at the host's seam.
 pub mod layers;
 /// The native backend's reads of its host's facts.

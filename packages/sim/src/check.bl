@@ -44,6 +44,24 @@ mod board_tests;
 #[cfg(test)]
 mod tests;
 
+// Use the test driver's unwind boundary so an infallible draw can stop the
+// case before running any code that would observe a fabricated answer.
+struct Changed(crate::tape::Difference);
+
+pub(crate) fn changed(diff: crate::tape::Difference) -> ! {
+    panic::resume_unwind(Box::new(Changed(diff)))
+}
+
+pub(crate) fn playing<V>(body: impl FnOnce() -> V) -> Result<V, crate::tape::Difference> {
+    match panic::catch_unwind(AssertUnwindSafe(body)) {
+        Ok(value) => Ok(value),
+        Err(payload) => match payload.downcast::<Changed>() {
+            Ok(changed) => Err(changed.0),
+            Err(other) => panic::resume_unwind(other),
+        },
+    }
+}
+
 /// What a case's body returns.
 pub trait Outcome {
     fn ended(self) -> Ended;
@@ -1176,6 +1194,7 @@ fn report_failed(failed: &Failed, place: &str, at: &Location<'_>) -> String {
     failed_tape(&mut out, failed, tape);
     failed_not_calm(&mut out, &failed.least);
     failed_notes(&mut out, &failed.least);
+    out.push_str("With the Failed value, call failed.least.play(body)\n");
     failed_replay(&mut out, tape, failed.seed);
     tape_text.drop_with(alloc);
     if let Err(error) = crate::kept::keep_lines(&mut out, failed, &values, place, at) {
