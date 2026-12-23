@@ -296,6 +296,7 @@ pub fn singleBound(p: *P) E!t.Index {
     } else flags.is_const = p.eat(.kw_const);
     flags.maybe = p.eat(.question);
     flags.negative = p.eat(.bang);
+    if (p.tag() == .kw_async) try p.rustWaiting("use an ordinary closure for work that may wait");
     flags.is_async = p.eat(.kw_async);
     if (bind.len == 0 and p.tag() == .kw_for) bind = try binder(p);
     const trait = try path(p, .ty);
