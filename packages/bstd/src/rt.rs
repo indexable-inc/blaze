@@ -46,7 +46,7 @@ pub(crate) mod image;
 pub(crate) mod tty;
 // The launcher of `#[bstd::main]`: the run spec read from file descriptor 3 (crate::grant).
 mod launch;
-pub use launch::{SPEC_MARK, SPEC_MARK_VALUE, launch, launch_with};
+pub use launch::{SPEC_MARK, SPEC_MARK_VALUE, launch, launch_call, launch_with};
 // A test's native world, from a test's root of real-OS authority (`bstd::test::native`).
 #[cfg(any(test, feature = "testing"))]
 pub(crate) mod testing_native;
