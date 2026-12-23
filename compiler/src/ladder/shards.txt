@@ -1,0 +1,6 @@
+# --score --crates=src/ladder/shards.txt --ledger=OUT
+# #3635 cfg-disabled files
+linux-raw-sys-0.12.1
+# #3634 parallel output on Linux
+castaway-0.2.4
+compact_str-0.10.0
