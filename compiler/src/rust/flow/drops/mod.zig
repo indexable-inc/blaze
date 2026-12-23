@@ -971,8 +971,9 @@ fn Pass(comptime Q: type) type {
                 const t = try g.placeType(s.ts, s.locals.items, s.projections.items, d.place);
                 if (!s.facts.end_parts.derived(t)) continue;
                 // Nested arrays can have a small type and an enormous product.
-                if (s.expanded >= 4096) return error.GapArrayDropLadder;
-                s.expanded += 1;
+                const size = paths.count(s.ts, t) orelse 1;
+                if (size > 4096 - s.expanded) return error.GapArrayDropLadder;
+                s.expanded += size;
                 s.origin = block.origin;
                 s.cleanup = block.cleanup;
                 const exit: Exit = .{ .target = d.target, .unwind = d.unwind };
