@@ -30,7 +30,10 @@ fn offset(x: *ssa.Inst) *u32 {
     return if (x.op.isStore()) &x.aux else &x.rhs;
 }
 
+const Buffer = @import("sroa.zig").Buffer;
+
 const Storage = struct {
+    buffer: ?Buffer = null,
     slot: u32,
     size: u32,
     width: u32 = 0,
@@ -61,14 +64,26 @@ const Storage = struct {
         return @intCast(n);
     }
 
-    // Closed set of uses. A call, returned address, phi, pointer comparison,
-    // atomic or even storing the address as data leaves the entire slot alone.
-    fn private(s: *Storage, f: *const F) bool {
-        for (f.call_args.items) |v| if (s.address(f, v)) return false;
+    // Only the original heap base may reach a matching free or null test. A
+    // call, phi, atomic or storing the address as data leaves the entire slot alone.
+    fn private(s: *Storage, f: *F, funcs: []const F) bool {
         for (f.phi_incomings.items) |p| if (s.address(f, p.value)) return false;
         var end: u32 = 0;
         for (0..f.insts.len) |i| {
             var x = f.insts.get(i);
+            // Inlining can leave unused argument slices in the side table.
+            const kind = x.op.operands();
+            if (kind == .arguments or kind == .indirect) {
+                for (f.callArgsOf(i)) |arg| {
+                    if (!s.address(f, arg)) continue;
+                    const buffer = s.buffer orelse return false;
+                    if (!buffer.releases(f, funcs, i, s.slot)) return false;
+                }
+            }
+            if (s.buffer != null and (x.op == .cmp_eq or x.op == .cmp_ne) and (x.lhs == s.slot or x.rhs == s.slot)) {
+                const other = f.insts.get(if (x.lhs == s.slot) x.rhs else x.lhs);
+                if (other.op == .const_u64 and other.constVal() == 0) continue;
+            }
             for (remap.inputs(&x)) |input| {
                 const id = input orelse continue;
                 if (!s.address(f, id.*)) continue;
@@ -158,18 +173,40 @@ const Storage = struct {
 };
 
 pub fn run(a: A, f: *F, scratch: A) !bool {
+    return choose(a, f, scratch, null);
+}
+
+/// Run once after inlining, outside the function-local cache. Only here
+/// can the proof rely on the resolved targets of allocation and release.
+pub fn heap(a: A, f: *F, scratch: A, funcs: []const F) !bool {
+    return choose(a, f, scratch, funcs);
+}
+
+fn choose(a: A, f: *F, scratch: A, program: ?[]const F) !bool {
     // A zero sample count marks the function cold. Function samples
     // cannot distinguish two loops in the same function.
     if (f.attrs.cold or f.blocks.items.len < 2) return false;
     var budget: u32 = 4;
     for (f.insts.items(.op), 0..) |op, i| {
-        if (op != .stack_alloc) continue;
-        const slot = f.insts.get(i);
-        if (slot.aux != none or slot.lhs < 64) continue;
+        var s: Storage = .{ .slot = @intCast(i), .size = 0 };
+        if (program) |funcs| {
+            if (op != .call) continue;
+            const buffer = Buffer.fromCall(f, funcs, i) orelse continue;
+            s.buffer = buffer;
+            s.size = buffer.size;
+        } else {
+            if (op != .stack_alloc) continue;
+            const slot = f.insts.get(i);
+            if (slot.aux != none) continue;
+            s.size = slot.lhs;
+        }
+        if (s.size < 64) continue;
         if (budget == 0) break;
         budget -= 1;
-        var s: Storage = .{ .slot = @intCast(i), .size = slot.lhs };
-        if (!s.private(f)) continue;
+        if (!s.private(f, program orelse &.{})) continue;
+        if (s.buffer) |buffer| {
+            if (buffer.alignment < s.width or s.size == s.stride) continue;
+        }
         var d = try @import("dom.zig").computeDominators(scratch, f);
         defer d.deinit(scratch);
         const tree = try Tree.build(scratch, f, &d);
