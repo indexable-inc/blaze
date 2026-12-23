@@ -19,18 +19,23 @@ fn exact(f: *const F, b: u32, ids: []const u32) bool {
     return i == ids.len;
 }
 
+/// Cheap enough to check before cloning the function for target-specific lowering.
+pub fn searchCandidate(f: *const F) bool {
+    return f.blocks.items.len == 6 and f.insts.len <= 128;
+}
+
 pub fn run(f: *F) bool {
-    return search(f, false);
+    return search(f, .bounded);
 }
 /// For backends that never speculate across the next page boundary.
 pub fn runPageSafe(f: *F) bool {
-    return search(f, true);
+    return search(f, .page_safe);
 }
 
-fn search(f: *F, page_safe: bool) bool {
+fn search(f: *F, access: enum { bounded, page_safe }) bool {
     const b = f.blocks.items;
     const s = &f.insts;
-    if (b.len != 6 or s.len > 128 or f.ret_type != .u64) return false;
+    if (!searchCandidate(f) or f.ret_type != .u64) return false;
     const start = b[0].inst_end - 1;
     const jump = s.get(start);
     if (jump.op != .jump or jump.aux == 0) return false;
@@ -73,7 +78,7 @@ fn search(f: *F, page_safe: bool) bool {
     if (!(addr.op == .gep and addr.aux == 1 or addr.op == .add)) return false;
     const ptr = if (addr.rhs == idx) addr.lhs else if (addr.op == .add and addr.lhs == idx) addr.rhs else return false;
     if (ptr >= start) return false;
-    if (!page_safe) {
+    if (access == .bounded) {
         const base = s.get(ptr);
         const size = if (base.op == .str_ptr) base.rhs else if (base.op == .stack_alloc) base.lhs else return false;
         const length = s.get(bound.rhs);

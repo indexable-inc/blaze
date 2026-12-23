@@ -82,9 +82,10 @@ pub fn compileFunction(
     var page_safe = false;
     if (mode == .native) {
         lowered = try reductions.lower(scratch, original, &sum);
-        if (original.blocks.items.len == 6 and original.insts.len <= 128) {
+        const autovec = @import("../../ir/opt/autovec.zig");
+        if (autovec.searchCandidate(original)) {
             var copy = try @import("../../ir/verify_packet.zig").cloneFunction(scratch, original);
-            page_safe = @import("../../ir/opt/autovec.zig").runPageSafe(&copy);
+            page_safe = autovec.runPageSafe(&copy);
             if (page_safe) lowered = copy else copy.deinit(scratch);
         }
     }
