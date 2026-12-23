@@ -51,6 +51,10 @@ applicable stages work and link the exact Zig test name to its file.
 | Row shorthand | `f(.a > .b)` means `f(\|row\| row.a > row.b)` in every edition; not as a macro's `$e:expr` | syntax, body, flow, code | [rust.ext_row argument closures and omitted types run natively](tests/row.zig) |
 | Scaled literals | `10k`, `2MB`, `4KiB`, `1.5k` are untyped integers in every edition | syntax, names, items, body, code | [rust.ext_types scaled literals run natively](tests/body/integers.zig) |
 | Code of a closure | `blaze_code_of::<F>()` gives the typed body of this instance as a `&'static str` | code | [rust.code blaze_code_of names typed expressions and trait calls](tests/quote.zig) |
+| Borrowed text | `f"{x}"` for a text parameter in `blaze-2027` | pending verification | [rust.ownership text keeps typed holes and a constant template without allocation](tests/ownership.zig) |
+| Code parameters | `fn once(code check: fn() -> bool)` | pending verification | [rust.ownership a code argument runs once and exposes its expression](tests/ownership.zig) |
+| Code evaluation | Direct calls, once per path before effects | pending verification | [rust.flow code must run once on both arms and before a loop or effect](tests/flow.zig) |
+| Closure source and template | `blaze_source_of::<F>()` and `blaze_text_template::<F>()` | pending verification | [rust.code source tokens and decoded text belong to the closure type](tests/quote.zig) |
 | Effect checking | `#![blaze::effects]` | pending | — |
 | Effect rows | `fn f() -> T / {io}` in the blaze edition; `fn() expect(...)` and `#[blaze::expect(...)]` are pending | syntax, instance check | [rust.ext_effects instances and witnesses][effects] |
 | Legacy effect declaration | `#[blaze::may(...)]` | pending | — |
