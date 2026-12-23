@@ -1,7 +1,7 @@
 features: (
     batteries: [],
     requests: [],
-    "sim-draws": [],
+    "sim-draws": ["runtime/testing"],
     testing: ["runtime/testing"],
 ),
 test: ["testing"],

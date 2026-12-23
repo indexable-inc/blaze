@@ -146,6 +146,7 @@ pub const Job = struct {
     /// From `prepare` until the job is done: see `Queue.works`.
     pub const Work = struct {
         body: ?*const Body = null,
+        frozen_inputs: u32 = 0,
         assertions: ?*const adapters.Assertions = null,
         failure: ?anyerror = null,
         linked: ?*const Linked = null,
@@ -1462,6 +1463,7 @@ pub const Queue = struct {
     fn options(self: *Queue, i: usize) calls.Options {
         return .{
             .assertions = self.workOf(i).assertions,
+            .frozen_inputs = self.workOf(i).frozen_inputs,
             .instances = &self.ids,
             .vtables = &self.dispatch.vtables,
             .intrinsics = &self.dispatch.intrinsics,
@@ -1607,6 +1609,20 @@ pub const Queue = struct {
         const body = try self.scratch.create(Body);
         body.* = g;
         self.workOf(i).body = body;
+        // Record trait dependencies before parallel lowering. An ambiguous
+        // Freeze goal gives the optimizer no permission to move loads.
+        for (g.locals[1..][0..@min(g.args, ssa.MAX_PARAMS)], 0..) |arg, index| {
+            if (self.ts.tag(arg.ty) != .ref) continue;
+            const ref = self.ts.get(arg.ty).ref;
+            if (ref.mutability != .not) continue;
+            const tag = self.ts.tag(ref.ty);
+            if (tag != .adt and tag != .tuple) continue;
+            const stable = self.frozen(ref.ty) catch |err| switch (err) {
+                error.GapFreezeTrait => false,
+                else => return err,
+            };
+            if (stable) self.workOf(i).frozen_inputs |= @as(u32, 1) << @intCast(index);
+        }
         try self.locations.body(self, &g, self.options(i));
     }
 
@@ -2081,6 +2097,9 @@ pub const Queue = struct {
         for (self.out.module.functions.items, owners, 0..) |*f, d, index| {
             try @import("range_iteration.zig").lower(self, @intCast(index), f);
             try @import("slice_iteration.zig").lower(self, f);
+            const key = self.jobs.items[index].key;
+            if (self.dispatch.default_alloc == key) f.heap = .allocate;
+            if (self.dispatch.default_free == key) f.heap = .release;
             if (f.attrs.inlining == .auto and !d.isMade() and @import("../items/data.zig").inlined(self.q, d)) f.attrs.inlining = .hint;
         }
         timer.report("mono slices");

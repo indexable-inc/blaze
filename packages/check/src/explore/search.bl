@@ -38,7 +38,8 @@
 //!   execution <n> (<mode> search)`, each thread with its last operation and where, `seed <s>,
 //!   schedule <trail>` and `replay it with CHECK_REPLAY=<trail>`. The trail (`path.bl`
 //!   `Path::trail`): a digit per thread branch (the thread run; `.` none), a letter per load
-//!   (`a` the newest candidate; `{n}` past `z`), `+`/`-` per spurious wake choice, and a final `!`
+//!   (`a` the newest candidate; `{n}` past `z`), `+`/`-` per spurious wake choice, then
+//!   `:` and the runnable sets and candidate counts, and a final `!`
 //!   if the next branch exceeded the recorded limit. It replays exactly
 //!   (`path.bl` `Path::replay`, `Mode::Replay`: one execution). The trail has no version word,
 //!   and a search that finds nothing prints nothing and returns no count of its executions.
@@ -66,7 +67,7 @@
 //!   that the bound holds for step order too is to verify by a test (`priority_schedules_find_
 //!   a_depth_three_bug`).
 //!
-//! THE SCHEDULE OF A FAILURE AS ONE LINE: `blaze-check schedule v1 <trail>`, the trail in
+//! THE SCHEDULE OF A FAILURE AS ONE LINE: `blaze-check schedule v2 <trail>`, the trail in
 //! `Path::trail`'s form (no spaces). [`Found::schedule`] holds it, the report ends with
 //! `keep: <line>`, and [`Builder::replay_line`] runs exactly that execution. Another version
 //! word is refused by name ([`Refused::ScheduleVersion`]); so is a line of another form.
@@ -94,7 +95,7 @@ mod tests;
 /// The first words of a kept schedule line.
 pub const SCHEDULE_LINE: &str = "blaze-check schedule";
 /// The version word of the schedule line this checker writes and reads.
-pub const SCHEDULE_VERSION: &str = "v1";
+pub const SCHEDULE_VERSION: &str = "v2";
 
 /// How [`Builder::search`] explores a model.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -148,7 +149,7 @@ pub struct Found {
     pub execution: u64,
     /// What it found: a panic, a race, a deadlock, an execution that never ends.
     pub what: String,
-    /// `blaze-check schedule v1 <trail>`: [`Builder::replay_line`] runs exactly this execution.
+    /// `blaze-check schedule v2 <trail>`: [`Builder::replay_line`] runs exactly this execution.
     pub schedule: String,
     /// The full report, as `Builder::check` would panic with it, then `keep: <schedule>`.
     pub report: String,
@@ -289,10 +290,13 @@ impl Builder {
         self.search_planted(strategy, Plant::None, f)
     }
 
-    /// Runs the one execution a schedule line names (`blaze-check schedule v1 <trail>`).
+    /// Runs the one execution a schedule line names (`blaze-check schedule v2 <trail>`).
     #[track_caller]
     pub fn replay_line<F: Fn() + 'static>(&self, line: &str, f: F) -> Result<Searched, Refused> {
         let trail = parse_line(line)?;
+        if !trail.contains(':') {
+            return Err(Refused::BadSchedule { why: String::from("missing schedule questions") });
+        }
         let path =
             Path::replay(trail, self.max_branches).map_err(|why| Refused::BadSchedule { why })?;
         drive(self, None, Plan::Replay, path, f)

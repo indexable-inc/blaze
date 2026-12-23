@@ -73,6 +73,8 @@ pub const Client = struct {
         if (signal != 0) r.signal = signal;
         const exit = try f.get(u16);
         if (exit != 256) r.exit_status = std.math.cast(u8, exit) orelse return error.HostFrame;
+        r.samples = try f.string();
+        if (r.samples.len > wire.max_samples * 4 or r.samples.len % 4 != 0) return error.HostFrame;
         r.shown = try f.string();
         r.output = try f.string();
         r.stderr = try f.string();

@@ -210,7 +210,7 @@ fn Search(comptime S: type) type {
             }
             for (steps) |step| switch (step.kind) {
                 .reify_fn, .unsafe_fn, .closure_fn, .unsize, .mut_to_const_ptr => {},
-                .union_widen, .witness, .never_to_any, .deref, .borrow, .borrow_raw => return false,
+                .convert, .witness, .never_to_any, .deref, .borrow, .borrow_raw => return false,
             };
             return true;
         }
