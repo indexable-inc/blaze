@@ -61,10 +61,14 @@ for pair in aarch64-unknown-linux-gnu:aarch64 x86_64-unknown-linux-gnu:x86 i686-
     rustc +nightly-2026-11-15 --print target-features --target "${pair%:*}" | cmp - "src/rust/host/target_features/${pair#*:}.txt"
 done
 # Recorded from the Mac's own programs: see base/record.py.
-for case in shell files make patch m4 bash; do
+for case in shell scope files make patch m4 bash; do
     mkdir "$root/base_$case"
     (cd "$root/base_$case" && env -i HOME=/ PATH="$root/shims" "$root/shims/$([ $case = bash ] && echo bash || echo sh)" "$OLDPWD/src/base/cases/$case.sh" 2>/dev/null) | cmp - "src/base/cases/$case.out"
 done
+# The shell keeps nothing of a command that ended: 2000 turns once held 100 MB, and each fork copied them.
+printf 'i=0\nwhile test $i -lt 2000; do x=`echo a$i | sed s/a/b/`; i=`expr $i + 1`; done\n' >"$root/turns.sh"
+held=$(/usr/bin/time -l "$root/shims/sh" "$root/turns.sh" 2>&1 | awk '/maximum resident/ { print $1 }')
+[ "$held" -lt 20000000 ] || { echo "the shell held $held bytes after 2000 commands"; exit 1; }
 export BLAZE_HOST_FIXTURE=$root
 # Not the wrapper that `zig` is in tools/bin: a tool runs confined, and may open only this directory.
 export BLAZE_HOST_ZIG="$HOME/.local/zig/zig"
