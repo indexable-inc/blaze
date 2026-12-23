@@ -201,7 +201,7 @@ test "rust.world the checked bodies: one line each, with the types that they nam
     const a = arena.allocator();
     var s = try @import("../session.zig").Session.init(a, &.{});
     var out: rust.mono.Product = .{};
-    const c = try rust.compile.add(&s, header ++ "#[lang = \"copy\"] trait Copy {} mod m { pub enum E { A = 3, B } } fn big(e: m::E) -> u128 { 340282366920938463463374607431768211455 } fn run() -> i32 { 1 }", &out, .rust2024, &.{});
+    const c = try rust.compile.add(&s, header ++ "#[lang = \"copy\"] trait Copy {} #[lang = \"drop\"] trait Drop { fn drop(&mut self); } mod m { pub enum E { A = 3, B } } fn big(e: m::E) -> u128 { 340282366920938463463374607431768211455 } fn run() -> i32 { 1 }", &out, .rust2024, &.{});
     var db = try s.queries(1);
     var to: std.Io.Writer.Allocating = .init(a);
     try @import("../world/graphs.zig").Graphs.write(a, c, &db, &to.writer);
