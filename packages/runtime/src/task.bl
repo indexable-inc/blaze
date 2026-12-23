@@ -63,7 +63,7 @@
 //!   [`Scope::may_overlap`] runs its task to completion before it returns, in spawn order, so
 //!   nothing else runs while a task waits, and [`Scope::must_overlap`] always returns
 //!   [`NoParallelism`] `{ needed: 2, have: 1 }`.
-//! - `Threads` (task/threads.bl), the root `crate::entry::run` gives `main`: a thread-per-core
+//! - `Threads` (task/threads.bl), the root `crate::rt::run_with` gives `main`: a thread-per-core
 //!   pool. A `may_overlap` task is queued on the spawner's worker (or an injection queue from
 //!   outside the pool) and taken by whichever worker starts it, which keeps it to its end; a
 //!   full queue, or a scope narrowed to one worker, runs it inline as under `Inline`. Its
@@ -89,8 +89,9 @@ mod per_worker;
 mod ring;
 #[expect(unsafe_code, reason = "a running task's name read back from its pointer and length: the `unsafe` states why")]
 mod seat;
+/// The worker pool used to run a program on its chosen topology.
 #[expect(unsafe_code, reason = "type-erased tasks shared with the pool's workers: each `unsafe` states its invariant")]
-pub(crate) mod threads;
+pub mod threads;
 #[cfg(all(test, not(blaze_check)))]
 pub(crate) mod tests;
 /// Which worker a task runs on, and its thread's name.

@@ -2248,14 +2248,14 @@ impl<D: BlockDriver> BlockFs<D> {
             }
             Err(err) => {
                 self.poisoned = true;
-                return Err(map_storage_err(err));
+                return Err(err.into());
             }
         }
 
         // Phase 4: Post-superblock durability barrier (`sync()`).
         if let Err(err) = self.driver.execute_sync(vol.sync()) {
             self.poisoned = true;
-            return Err(map_storage_err(err));
+            return Err(err.into());
         }
 
         // Commit point is now durable on platter: promote in-memory committed state.
