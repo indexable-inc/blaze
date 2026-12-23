@@ -5,6 +5,11 @@ date: 2026-11-09
 ---
 # The blaze edition
 
+The edition is the language part of [the goal](../../philosophy.md#the-goal). It drops what a program
+only repeats, and it keeps ownership, effects and ranges as facts that the checker and the optimizer
+can use. The cost is spelling that models have not read: they know Rust, so each change here must save
+more tokens than its wrong guesses cost.
+
 Each package chooses its own edition, including each dependency. See
 [edition selection](std.md#the-blaze-edition-opting-in) for the standard library.
 
@@ -121,8 +126,8 @@ Three tests decide what goes in:
 1. **Write what informs.** A mark stays only if it tells the reader something the checker could
    not tell them more cheaply.
 2. **Infer everywhere, and show it when asked.** Effects, views and contexts may be left out of
-   any function. The editor and one command show the full signature.
-3. **Each addition deletes something**: a pattern, a crate or a tool people use today.
+   any function. One command, `blaze sig PATH`, prints the full signature.
+3. **Each addition deletes something**: a pattern, a crate or a tool in use today.
 
 ## The changes
 

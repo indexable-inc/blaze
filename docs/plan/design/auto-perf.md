@@ -5,6 +5,11 @@ date: 2026-11-22
 ---
 # Automatic Performance, Capability Types & Closed-Loop PGO
 
+This serves the second half of [the goal](../../philosophy.md#the-goal), distance to the best known
+implementation: the library has the fast containers, and profiles from earlier runs steer the optimizer
+with no work by the program's author. The cost is a profile to keep for each program, and code that
+depends on it.
+
 ## Priority Order
 
 When performance tradeoffs compete in Blaze, decisions follow one fixed order across both
@@ -32,7 +37,7 @@ edited item digests rerun.
 | **Capability OS & Comptime IO** | Capsicum, CloudABI, WASI Preview 2 `Dir`, Zig `@embedFile` | **OS in the types** via monotone zero-cost marker axes: `Dir<P: Rights, S: Scope = Subtree>` (`ReadWrite -> ReadOnly`, `Subtree -> Flat` with `Leaf` single-segment names, plus monotone `Budget` quotas). Comptime runs (`blaze-comptime` + `blaze-roots`) bind every read/stat/list—and every `Seen::Absent` lookup—into the incremental `ReadList` automatically. |
 | **Linting** | Clippy, rust-analyzer diagnostics | **Profile-Guided Linting (PGL)** (`crates/blaze-lint/src/pgo.rs`): weights findings by historical runtime `share_ppm`, auto-promotes hot-path perf findings (`Clones`, `Allocs`, `AmbientHeap`, `AmbientHasher`, `SeqCstUnexplained`, `RawSync`, `BlockingOnPool`) to `Error`, optionally suppresses cold perf noise, and suggests `GenMap`/`SmallVec`/`CachePadded`/`interp_search` directly on hot functions. |
 | **Type discipline** | Manual code review, scattered lints | Zero-extra-pass token rules (`126+ MB/s/core` across all 31 rules): `blaze::bool_param`, `blaze::swappable_parameters`, `blaze::primitive_meaning`, and `blaze::anon_tuple_return` (denying anonymous stateful tuple returns like `(Option<T>, bool)` in favor of named structs). |
-| **PGO + LTO + JIT** | V8 Maglev/TurboFan, Graal/Truffle partial eval, AutoFDO/BOLT/Propeller | **Closed-loop content-addressed PGO** (`crates/blaze-lir/src/{pgo.rs, lto.rs}` + `blaze-inproc`): cold-start static estimator (`estimate_static`) seeds run #1; cross-run exponentially decayed `BPG1` records survive reboots and share across worktrees; bottom-up Tarjan SCC LTO runs `scalar_replace -> propagate -> dead` + PGO-guided `inline_guided` + post-inline SROA/const-fold; and **`blaze build` consumes persisted PGO by default**. |
+| **PGO + LTO + JIT** | V8 Maglev/TurboFan, Graal/Truffle partial eval, AutoFDO/BOLT/Propeller | **Closed-loop content-addressed PGO** (`crates/blaze-lir/src/{pgo.rs, lto.rs}`): cold-start static estimator (`estimate_static`) seeds run #1; cross-run exponentially decayed `BPG1` records survive reboots and share across worktrees; bottom-up Tarjan SCC LTO runs `scalar_replace -> propagate -> dead` + PGO-guided `inline_guided` + post-inline SROA/const-fold; and **`blaze build` consumes persisted PGO by default**. |
 
 ## 1. `bstd` Explicit-Allocator Performance Primitives
 
@@ -117,9 +122,9 @@ Located in `crates/blaze-lir/src/{pgo.rs, lto.rs, summary.rs, inline.rs}`:
    runs PGO-guided priority inlining (`inline_guided_with_cache`), and re-runs post-inline SROA +
    constant folding + DCE across inlined boundaries.
 4. **Live JIT tier-up (`advise_jit_tier_up`, `PgoTier`)**: ranks hot looping bodies (`4x` loop
-   boost) for background Tier-1 compilation and atomic trampoline patching
-   (`blaze-inproc::JitPool::retarget`). Built, not wired: nothing outside blaze-lir calls
-   `advise_jit_tier_up`, and `PgoTier` is in no code key.
+   boost) for background Tier-1 compilation. Built, not wired: nothing outside blaze-lir calls
+   `advise_jit_tier_up`, `PgoTier` is in no code key, and `blaze-inproc::JitPool::retarget`, which was to
+   patch the running code, is not in the tree.
 5. **`blaze build` default**: native builds (`--release` too) load the persisted `BPG1` PGO record by
    default (falling back to `estimate_static` when absent), automatically applying real workload
    profiles to ahead-of-time builds with zero manual PGO workflow.
