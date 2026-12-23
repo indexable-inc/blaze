@@ -2436,10 +2436,11 @@ impl<'a> World<'a> {
         if !self.monitors.is_empty() {
             for table in 0..self.tables.len() {
                 let tid = TableId(usize_to_u32(table).ok_or(EcsError::EntityCapacityExceeded)?);
-                let mut row = 0;
-                while let Some(&holder) = self.table(tid)?.entities().get(row) {
+                let limit = self.table(tid)?.len();
+                for row in 0..limit {
+                    let holder = *self.table(tid)?.entities().get(row)
+                        .ok_or(EcsError::TraversalBoundExceeded { limit })?;
                     self.evaluate_monitors_for(holder)?;
-                    row += 1;
                 }
             }
         }

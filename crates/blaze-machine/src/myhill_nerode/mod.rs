@@ -254,6 +254,21 @@ fn to_u16(value: usize) -> Result<u16, MinimizeError> {
     })
 }
 
+fn advance(cursor: &mut usize) -> Result<(), MinimizeError> {
+    *cursor = cursor.checked_add(1).ok_or(INVALID_METADATA)?;
+    Ok(())
+}
+
+#[cfg(test)]
+#[test]
+fn exhausted_cursor_never_reuses_the_first_row() {
+    let mut cursor = usize::MAX - 1;
+    assert_eq!(advance(&mut cursor), Ok(()));
+    assert_eq!(cursor, usize::MAX);
+    assert_eq!(advance(&mut cursor), Err(INVALID_METADATA));
+    assert_eq!(cursor, usize::MAX);
+}
+
 fn validate_graph(graph: &MachineGraph<'_>) -> Result<usize, MinimizeError> {
     let n = graph.states.len();
     if n > MAX_GRAPH_STATES {
@@ -324,7 +339,8 @@ impl<'a> IndexedGraph<'a> {
                 return Err(MinimizeError::TransitionFromTerminalState(e.from));
             }
             *source.get_mut(i).ok_or(INVALID_METADATA)? = u;
-            *index.start.get_mut(u + 1).ok_or(INVALID_METADATA)? += 1;
+            let end = u.checked_add(1).ok_or(INVALID_METADATA)?;
+            advance(index.start.get_mut(end).ok_or(INVALID_METADATA)?)?;
             *index.target.get_mut(i).ok_or(INVALID_METADATA)? = match e.kind {
                 EdgeKind::Ask { to } | EdgeKind::CancelCleanup { to } => Some(
                     find_state_idx(graph.states, to)
@@ -333,16 +349,16 @@ impl<'a> IndexedGraph<'a> {
                 EdgeKind::Done | EdgeKind::Fail | EdgeKind::Abandon => None,
             };
         }
-        let mut total = 0;
+        let mut total = 0usize;
         for end in index.start.iter_mut().skip(1).take(graph.states.len()) {
-            total += *end;
+            total = total.checked_add(*end).ok_or(INVALID_METADATA)?;
             *end = total;
         }
         let mut cursor = index.start;
         for (i, &u) in source.iter().take(graph.edges.len()).enumerate() {
             let slot = cursor.get_mut(u).ok_or(INVALID_METADATA)?;
             *index.rows.get_mut(*slot).ok_or(INVALID_METADATA)? = to_u16(i)?;
-            *slot += 1;
+            advance(slot)?;
         }
 
         // Every reachable state has a unique incoming mask. Merging equal-looking

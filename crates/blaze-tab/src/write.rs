@@ -272,13 +272,6 @@ fn render<'a, A: Allocator>(
 
     loop {
         if let Some(current) = pending.take() {
-            if depth >= options.most_depth && matches!(current, Value::List(_) | Value::Map(_)) {
-                return Err(WriteError {
-                    path: format_write_path(stack.as_slice(), options.keys),
-                    storage: alloc,
-                    what: WriteWhat::TooDeep { most: options.most_depth },
-                });
-            }
             match current {
                 Value::Null => out.push_str("null"),
                 Value::Bool(true) => out.push_str("true"),
@@ -288,16 +281,15 @@ fn render<'a, A: Allocator>(
                 Value::Text(text) => write_text_value(text.as_str(), out),
                 Value::Bytes(bytes) => write_bytes(bytes.as_slice(), out),
                 Value::List(list) => {
+                    if depth >= options.most_depth {
+                        return Err(too_deep(stack.as_slice(), options));
+                    }
                     let items = list.as_slice();
                     if items.is_empty() {
                         out.push_str("[]");
                     } else if let Some(cols) = detect_table(items, options, &mut tables) {
-                        if depth.saturating_add(2) > options.most_depth {
-                            let mut error = WriteError {
-                                path: format_write_path(stack.as_slice(), options.keys),
-                                storage: alloc,
-                                what: WriteWhat::TooDeep { most: options.most_depth },
-                            };
+                        if depth + 1 >= options.most_depth {
+                            let mut error = too_deep(stack.as_slice(), options);
                             error.path.push_str("[0]");
                             return Err(error);
                         }
@@ -320,6 +312,9 @@ fn render<'a, A: Allocator>(
                     }
                 }
                 Value::Map(map) => {
+                    if depth >= options.most_depth {
+                        return Err(too_deep(stack.as_slice(), options));
+                    }
                     if map.is_empty() {
                         out.push_str("{}");
                     } else {
@@ -340,8 +335,8 @@ fn render<'a, A: Allocator>(
         match frame {
             WriteFrame::List { items, next } => {
                 let idx = *next;
-                if let Some(item) = items.get(idx) {
-                    *next += 1;
+                if let Some((item, after)) = items.get(idx).zip(idx.checked_add(1)) {
+                    *next = after;
                     match options.style {
                         Style::Compact => {
                             if idx > 0 {
@@ -366,8 +361,8 @@ fn render<'a, A: Allocator>(
                     KeyOrder::Sorted => map.sorted_at(idx),
                     KeyOrder::Insertion => map.entry_at(idx),
                 };
-                if let Some((key, val)) = entry {
-                    *next += 1;
+                if let Some(((key, val), after)) = entry.zip(idx.checked_add(1)) {
+                    *next = after;
                     match options.style {
                         Style::Compact => {
                             if idx > 0 {
@@ -395,6 +390,9 @@ fn render<'a, A: Allocator>(
                 if !*in_row {
                     let next = rows.next().and_then(|(i, item)| item.as_map().map(|map| (i, map)));
                     if let Some((row_idx, map)) = next {
+                        if depth >= options.most_depth {
+                            return Err(too_deep(stack.as_slice(), options));
+                        }
                         *row = row_idx;
                         // Charge comparisons to present keys. Looking up every absent
                         // header in every row can rescan long common prefixes.
@@ -424,8 +422,8 @@ fn render<'a, A: Allocator>(
                     }
                 } else {
                     let col_idx = usize::from(*col);
-                    if let Some((_, cell)) = cols.cells.get_mut_at(col_idx) {
-                        *col += 1;
+                    if let Some(((_, cell), after)) = cols.cells.get_mut_at(col_idx).zip(col.checked_add(1)) {
+                        *col = after;
                         if col_idx > 0 {
                             out.push(' ');
                         }
@@ -548,6 +546,17 @@ pub(super) fn meets_coverage(total_present: usize, total_cells: usize, min_cover
     (present_hi, present) >= (required_hi, required)
 }
 
+fn too_deep<'v, 'a, A: Allocator>(
+    stack: &[WriteFrame<'v, 'a, A>],
+    options: WriteOptions,
+) -> WriteError<Alloc<'a>> using alloc: Alloc<'a> {
+    WriteError {
+        path: format_write_path(stack, options.keys),
+        storage: alloc,
+        what: WriteWhat::TooDeep { most: options.most_depth },
+    }
+}
+
 fn format_write_path<'v, 'a, A: Allocator>(
     stack: &[WriteFrame<'v, 'a, A>],
     keys: KeyOrder,
@@ -556,14 +565,16 @@ fn format_write_path<'v, 'a, A: Allocator>(
     let mut out = CapOutput { text: &mut path, alloc };
     for frame in stack.iter() {
         match frame {
-            WriteFrame::List { next: 0, .. } | WriteFrame::Map { next: 0, .. } => {}
             WriteFrame::List { next, .. } => {
-                append_path_step(&mut out, Step::Index(*next - 1));
+                if let Some(previous) = next.checked_sub(1) {
+                    append_path_step(&mut out, Step::Index(previous));
+                }
             }
             WriteFrame::Map { map, next } => {
+                let Some(previous) = next.checked_sub(1) else { continue };
                 let entry = match keys {
-                    KeyOrder::Sorted => map.sorted_at(*next - 1),
-                    KeyOrder::Insertion => map.entry_at(*next - 1),
+                    KeyOrder::Sorted => map.sorted_at(previous),
+                    KeyOrder::Insertion => map.entry_at(previous),
                 };
                 if let Some((key, _)) = entry {
                     append_path_step(&mut out, Step::Key(key));

@@ -450,6 +450,7 @@ pub const LangItem = enum {
     global_alloc_ty,
     non_null,
     slice_len_fn,
+    from,
     const_param_ty,
     pin,
     va_list,

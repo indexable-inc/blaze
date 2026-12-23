@@ -946,9 +946,12 @@ where
                         }
                     }
                 }
-                if let Some(slot) = cjk_buf.get_mut(cjk_len) {
-                    *slot = (folded, off, ch_end);
-                    cjk_len += 1;
+                let index = cjk_len;
+                if index < cjk_buf.len() {
+                    if let Some(slot) = cjk_buf.get_mut(index) {
+                        *slot = (folded, off, ch_end);
+                        cjk_len = index + 1;
+                    }
                 }
             }
             None => {

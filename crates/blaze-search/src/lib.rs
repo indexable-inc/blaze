@@ -59,8 +59,9 @@ fn narrow(value: f64) -> f32 {
 #[inline]
 #[blaze::pure]
 fn f64_to_f32(value: f64) -> f32 {
+    use blaze_own::Int;
     let bits = value.to_bits();
-    let high = u32::try_from(bits >> 32).unwrap_or(u32::MAX);
+    let high = (bits >> 32).truncate_to::<u32>();
     let sign = high & 0x8000_0000;
     let exp = (high >> 20) & 0x7ff;
     if value.is_nan() {
@@ -79,7 +80,9 @@ fn f64_to_f32(value: f64) -> f32 {
     let odd = (mantissa >> shift) & 1;
     let rounded = (mantissa + (half - 1) + odd) >> shift;
     let base = if exp >= 897 { (exp - 897) << 23 } else { 0 };
-    f32::from_bits(sign | (base + u32::try_from(rounded).unwrap_or(0)))
+    // A carry into the exponent can reach infinity (0x7f80_0000) at most.
+    let magnitude = u64::from(base) + rounded;
+    f32::from_bits(sign | magnitude.truncate_to::<u32>())
 }
 
 #[cfg(test)]

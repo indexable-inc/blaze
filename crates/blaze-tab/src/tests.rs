@@ -610,6 +610,12 @@ fn depth_limits_enforced_iteratively_without_stack_overflow() {
     let err = failure(write_with(&parse(table), options, a));
     assert_eq!(err.path(), "rows[0]");
 
+    let nested = parse("{z:0 a:[1 [2]]}");
+    for keys in [KeyOrder::Insertion, KeyOrder::Sorted] {
+        let err = failure(write_with(&nested, WriteOptions { keys, ..options }, a));
+        assert_eq!(err.path(), "a[1]");
+    }
+
     // 129 nested lists exceeds shipped MOST_DEPTH (128).
     let mut deep_129 = String::new_in(a);
     for _ in 0..129 {

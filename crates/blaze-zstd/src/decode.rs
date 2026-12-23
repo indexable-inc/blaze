@@ -838,6 +838,9 @@ fn decode_exec_leaf_single<const WINDOW_FULL: bool, A: Allocator>(
     );
 
     let bail: Option<SeqOp> = loop {
+        if rem == 0 {
+            break None;
+        }
         let Some(bits) = bf.reload_window_slack8() else {
             break None;
         };
@@ -915,9 +918,6 @@ fn decode_exec_leaf_single<const WINDOW_FULL: bool, A: Allocator>(
             });
         }
         rem -= 1;
-        if rem == 0 {
-            break None;
-        }
     };
 
     st.lit_pos = ctx.lit_pos();
@@ -966,6 +966,9 @@ fn decode_exec_leaf_wide<const WINDOW_FULL: bool, A: Allocator>(
     );
 
     let stop = loop {
+        if rem == 0 {
+            break LeafStop::Done;
+        }
         let Some(bits) = bf.reload_window_slack16() else {
             break LeafStop::Done;
         };
@@ -1046,9 +1049,6 @@ fn decode_exec_leaf_wide<const WINDOW_FULL: bool, A: Allocator>(
             });
         }
         rem -= 1;
-        if rem == 0 {
-            break LeafStop::Done;
-        }
     };
 
     st.lit_pos = ctx.lit_pos();
@@ -1096,7 +1096,6 @@ fn exec_one_bail_seq<A: Allocator>(
         return Err(ZstdError::OutputTooLarge { limit: budget.limit });
     }
     st.lit_pos = lit_end;
-    st.seq_idx += 1;
     Ok(())
 }
 
@@ -1155,7 +1154,6 @@ fn decode_one_wide_seq<A: Allocator>(
         return Err(ZstdError::OutputTooLarge { limit: budget.limit });
     }
     st.lit_pos = lit_end;
-    st.seq_idx += 1;
     Ok(())
 }
 
@@ -1275,6 +1273,7 @@ fn decode_sequences_fast<'a, A: Allocator>(
                 )?;
             }
         }
+        st.seq_idx = st.seq_idx.checked_add(1).ok_or(ZstdError::CorruptSequences)?;
     }
 
     let [r0_out, r1_out, r2_out] = st.rep;
@@ -1393,6 +1392,13 @@ fn decode_compressed_block<O: Allocator>(
     let of_log = u32::from(state.seqs.of_log());
     let ml_log = u32::from(state.seqs.ml_log());
 
+    // read_bits returns exactly the requested width, including zero for RLE.
+    if ll_log > u32::from(LL_MAX_LOG)
+        || of_log > u32::from(OF_MAX_LOG)
+        || ml_log > u32::from(ML_MAX_LOG)
+    {
+        return Err(ZstdError::CorruptSequences);
+    }
     let Some(ll_bits) = br.read_bits(ll_log) else {
         return Err(ZstdError::CorruptSequences);
     };
@@ -1402,19 +1408,11 @@ fn decode_compressed_block<O: Allocator>(
     let Some(ml_bits) = br.read_bits(ml_log) else {
         return Err(ZstdError::CorruptSequences);
     };
-    let ll_raw = ll_bits.widen_to::<usize>();
-    let of_raw = of_bits.widen_to::<usize>();
-    let ml_raw = ml_bits.widen_to::<usize>();
-
-    if ll_raw >= (1usize << ll_log)
-        || of_raw >= (1usize << of_log)
-        || ml_raw >= (1usize << ml_log)
-    {
-        return Err(ZstdError::CorruptSequences);
-    }
-    let ll_state = ll_raw;
-    let of_state = SEQ_OF_OFFSET + of_raw;
-    let ml_state = SEQ_ML_OFFSET + ml_raw;
+    let ll_state = ll_bits.widen_to::<usize>();
+    let of_state = SEQ_OF_OFFSET.checked_add(of_bits.widen_to::<usize>())
+        .ok_or(ZstdError::CorruptSequences)?;
+    let ml_state = SEQ_ML_OFFSET.checked_add(ml_bits.widen_to::<usize>())
+        .ok_or(ZstdError::CorruptSequences)?;
 
     // Reserve room for up to one full block (+ 64B wildcopy slack) once, with ZERO zeroing.
     let block_reserve = budget.end()
