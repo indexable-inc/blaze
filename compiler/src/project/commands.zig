@@ -1094,7 +1094,7 @@ pub fn buildWith(io: Io, given: BuildOptions, w: *Io.Writer, requested: ?*Rows, 
 }
 
 const grants = @import("grants.zig");
-const loaded = @import("loaded.zig");
+const machine_files = @import("loaded.zig");
 
 const Permissions = struct {
     read: std.ArrayList(S) = .empty,
@@ -1294,7 +1294,7 @@ fn compile(io: Io, given: RunOptions, launch: ?[]const S, w: *Io.Writer, request
     try w.flush();
     var run_options = given;
     run_options.build.sample_run = o.sample_run;
-    if (try loaded.refused(a, io, made.programs[0], w)) return 1;
+    if (try machine_files.refused(a, io, made.programs[0], w)) return 1;
     return runFile(a, io, run_options, if (made.alone) null else made.dir, isolated, made.programs[0], args);
 }
 
@@ -1430,7 +1430,7 @@ pub fn runSuites(a: A, io: Io, made: Made, asked: TestOptions, args: []const S, 
                 continue;
             }
         };
-        if (try loaded.refused(a, io, file, w)) return 1;
+        if (try machine_files.refused(a, io, file, w)) return 1;
         try w.print("running {s}\n", .{file});
         try w.flush();
         var retries: passed.Retries = .{};

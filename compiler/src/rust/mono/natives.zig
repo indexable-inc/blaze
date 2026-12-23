@@ -330,16 +330,16 @@ pub const Natives = struct {
     }
 
     /// The number of a new thread-local that starts as this part of the section.
-    fn thread(n: *Natives, queue: anytype, x: Loaded, s: object.Section, from: u64, size: u64) !u32 {
+    fn thread(n: *Natives, queue: anytype, x: Loaded, s: object.Section, begin: u64, size: u64) !u32 {
         if (size > ssa.NONE - 8) return n.refuse(queue, error.GapObjectSection, n.members.items[x.member].name, s.name);
         const pool = &queue.pool;
         const bytes = if (s.kind == .zero) blk: {
             const all = try n.a.alloc(u8, @intCast(size));
             @memset(all, 0);
             break :blk all;
-        } else s.bytes[@intCast(from)..][0..@intCast(size)];
+        } else s.bytes[@intCast(begin)..][0..@intCast(size)];
         // An address in the section has no more than what divides its distance from the start.
-        const alignment: u32 = if (from == 0) s.alignment else @intCast(@min(s.alignment, @as(u64, 1) << @intCast(@ctz(from))));
+        const alignment: u32 = if (begin == 0) s.alignment else @intCast(@min(s.alignment, @as(u64, 1) << @intCast(@ctz(begin))));
         const number: u32 = @intCast(pool.thread_images.items.len + pool.native_threads.items.len);
         try pool.native_threads.append(pool.allocator, .{ .bytes = bytes, .alignment = alignment });
         return number;

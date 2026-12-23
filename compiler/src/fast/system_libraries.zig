@@ -137,7 +137,7 @@ pub fn owner(files: []const S, symbol: S) ?*const Library {
     return best;
 }
 
-test "ir.system libraries a name belongs to one of those that a program asked for" {
+test "fast.system libraries a name belongs to one of those that a program asked for" {
     const t = std.testing;
     var all: [table.len]S = undefined;
     for (&all, table) |*file, l| file.* = l.file;
@@ -165,14 +165,14 @@ test "ir.system libraries a name belongs to one of those that a program asked fo
     try t.expectEqualStrings("x11", owner(&.{"libX11.so.6"}, "XOpenDevice").?.name);
 }
 
-test "ir.system libraries a header names its library" {
+test "fast.system libraries a header names its library" {
     const t = std.testing;
     try t.expectEqualStrings("alsa", ofHeader("alsa/asoundlib.h").?.name);
     try t.expectEqualStrings("xi", ofHeader("X11/extensions/XInput2.h").?.name);
     for ([_]S{ "X11/extensions/shape.h", "xkbcommon/xkbcommon-x11.h", "xcb/randr.h", "stdio.h", "alsa" }) |path| try t.expectEqual(null, ofHeader(path));
 }
 
-test "ir.system libraries every row is whole and has names of its own" {
+test "fast.system libraries every row is whole and has names of its own" {
     const t = std.testing;
     for (&table, 0..) |*l, i| {
         try t.expect(l.starts.len != 0 or l.names.len != 0);

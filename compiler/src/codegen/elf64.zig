@@ -731,7 +731,7 @@ pub fn emitLinkedElf(a: Allocator, machine: Machine, input: LinkInput) ![]u8 {
             // The first symbol that is not local.
             @as(u32, switch (s) {
                 .dynsym => 1,
-                .verneed => @intCast(versions),
+                .verneed => @intCast(versions.items.len),
                 .symtab => @intCast(input.functions.len + 1),
                 else => 0,
             }),
