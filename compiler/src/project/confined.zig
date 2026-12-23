@@ -647,12 +647,12 @@ const Filter = rules.Filter;
 const answers = @import("../rust/host/linux_answers.zig");
 
 /// Every call that a program may make. No list names a socket, a new process, another process, a key,
-/// a mount, a trace or a ring of requests, which would go around this filter. Landlock does not see a
-/// change of a file's mode, owner, times or attributes: see `rules.descriptors`.
+/// a mount, a trace or a ring of requests, which would go around this filter. What opens a file or changes
+/// its mode, owner, times or attributes is in `rules.descriptors`.
 const calls =
-    \\read write readv writev pread64 pwrite64 preadv pwritev preadv2 pwritev2 open openat openat2 creat close
+    \\read write readv writev pread64 pwrite64 preadv pwritev preadv2 pwritev2 openat2 close
     \\close_range lseek stat fstat lstat newfstatat statx statfs fstatfs access faccessat faccessat2 readlink
-    \\readlinkat getcwd chdir fchdir getdents getdents64 mkdir mkdirat rmdir unlink unlinkat rename renameat
+    \\readlinkat getcwd chdir fchdir getdents getdents64 rmdir unlink unlinkat rename renameat
     \\renameat2 link linkat symlink symlinkat truncate ftruncate fallocate fsync fdatasync sync_file_range fadvise64
     \\readahead copy_file_range sendfile splice tee flock dup dup2 dup3 pipe pipe2 umask
     \\fgetxattr getxattr listxattr flistxattr
@@ -705,13 +705,6 @@ fn filter(a: A, pid: u32, net: bool, starts: Starts) ![]const Filter {
     if (starts == .scoped or starts == .host) try rules.each(a, &out, "kill tgkill", .allow) else inline for (.{ .kill, .tgkill }) |number| {
         try out.appendSlice(a, &.{ Filter.call(number, 4), .argument(0), .{ .code = Filter.equal, .no = 1, .value = pid }, .allow, .deny });
     }
-    // Without a path it changes an open file.
-    try out.appendSlice(a, &.{
-        Filter.call(.utimensat, 6),                     .argument(1),
-        .{ .code = Filter.equal, .no = 3, .value = 0 }, .{ .code = Filter.load, .value = 16 + 8 * 1 + 4 },
-        .{ .code = Filter.equal, .no = 1, .value = 0 }, .ask,
-        .deny,
-    });
     try out.append(a, .deny);
     return out.items;
 }
@@ -901,39 +894,53 @@ test "rust.check the filter of a confined program answers each call" {
     const unknown = Filter.refuse(.NOTTY).value;
     const asks = try rules.asking(arena.allocator(), program);
     const rest = try rules.refusing(arena.allocator(), program);
-    for ([_]struct { linux.SYS, [2]u64, u32 }{
-        .{ .read, .{ 0, 0 }, allow },
-        .{ .socket, .{ 2, 1 }, refused },
-        .{ .ptrace, .{ 0, 0 }, refused },
-        .{ .io_uring_setup, .{ 0, 0 }, refused },
-        .{ .fchmodat, .{ 0, 0 }, refused },
-        .{ .clone, .{ linux.CLONE.THREAD | linux.CLONE.VM, 0 }, allow },
-        .{ .clone, .{ linux.CLONE.VM, 0 }, refused },
-        .{ .clone3, .{ 0, 0 }, linux.SECCOMP.RET.ERRNO | 38 },
-        .{ .ioctl, .{ 0, 0x5401 }, allow },
-        .{ .ioctl, .{ 0, 0x40049409 }, allow }, // FICLONE
-        .{ .ioctl, .{ 0, 0x5412 }, unknown }, // TIOCSTI
-        .{ .ioctl, .{ 0, 0x541C }, unknown }, // TIOCLINUX
-        .{ .ioctl, .{ 0, (1 << 32) | 0x5412 }, unknown },
-        .{ .ioctl, .{ 0, 0x40086602 }, unknown }, // FS_IOC_SETFLAGS
-        .{ .ioctl, .{ 0, 0x401C5820 }, unknown }, // FS_IOC_FSSETXATTR
-        .{ .ioctl, .{ 0, 0x40806685 }, unknown }, // FS_IOC_ENABLE_VERITY
-        .{ .fcntl, .{ 0, 2 }, allow },
-        .{ .fcntl, .{ 0, 8 }, refused }, // F_SETOWN
-        .{ .fcntl, .{ 0, 10 }, refused }, // F_SETSIG
-        .{ .fcntl, .{ 0, 15 }, refused }, // F_SETOWN_EX
-        .{ .fchmod, .{ 3, 0o600 }, ask },
-        .{ .fchown, .{ 3, 0 }, ask },
-        .{ .fsetxattr, .{ 3, 0 }, ask },
-        .{ .kill, .{ 77, 9 }, allow },
-        .{ .kill, .{ 78, 9 }, refused },
-        .{ .tgkill, .{ 77, 78 }, allow },
-        .{ .kill, .{ 0, 9 }, refused },
-        .{ .prlimit64, .{ 0, 0 }, allow },
-        .{ .prlimit64, .{ 78, 0 }, refused },
-        .{ .utimensat, .{ 3, 0 }, ask },
-        .{ .utimensat, .{ 3, 4096 }, refused },
-        .{ .utimensat, .{ 3, 1 << 32 }, refused },
+    for ([_]struct { linux.SYS, [4]u64, u32 }{
+        .{ .read, .{ 0, 0, 0, 0 }, allow },
+        .{ .socket, .{ 2, 1, 0, 0 }, refused },
+        .{ .ptrace, .{ 0, 0, 0, 0 }, refused },
+        .{ .io_uring_setup, .{ 0, 0, 0, 0 }, refused },
+        .{ .fchmodat, .{ 0, 0, 0o600, 0 }, ask },
+        .{ .fchmodat2, .{ 0, 0, 0o600, 0 }, ask },
+        .{ .fchownat, .{ 0, 0, 0, 0 }, ask },
+        .{ .setxattr, .{ 0, 0, 0, 0 }, ask },
+        .{ .lremovexattr, .{ 0, 0, 0, 0 }, ask },
+        .{ .mknodat, .{ 0, 0, 0, 0 }, refused },
+        .{ .openat, .{ 0, 0, 0, 0o6755 }, allow }, // Creates nothing, so the last is no mode.
+        .{ .openat, .{ 0, 0, 0x41, 0o755 }, allow },
+        .{ .openat, .{ 0, 0, 0x41, 0o4755 }, refused },
+        .{ .openat, .{ 0, 0, 0x41, 0o2755 }, refused },
+        .{ .openat, .{ 0, 0, 0x410001, 0o4755 }, refused }, // O_TMPFILE
+        .{ .openat, .{ 0, 0, 0x200000, 0o4755 }, allow }, // O_PATH
+        .{ .openat, .{ 0, 0, 0x41, 0o1755 }, refused },
+        .{ .mkdirat, .{ 0, 0, 0o777, 0 }, allow },
+        .{ .mkdirat, .{ 0, 0, 0o1777, 0 }, refused },
+        .{ .mkdirat, .{ 0, 0, 0o2755, 0 }, refused },
+        .{ .clone, .{ linux.CLONE.THREAD | linux.CLONE.VM, 0, 0, 0 }, allow },
+        .{ .clone, .{ linux.CLONE.VM, 0, 0, 0 }, refused },
+        .{ .clone3, .{ 0, 0, 0, 0 }, linux.SECCOMP.RET.ERRNO | 38 },
+        .{ .ioctl, .{ 0, 0x5401, 0, 0 }, allow },
+        .{ .ioctl, .{ 0, 0x40049409, 0, 0 }, allow }, // FICLONE
+        .{ .ioctl, .{ 0, 0x5412, 0, 0 }, unknown }, // TIOCSTI
+        .{ .ioctl, .{ 0, 0x541C, 0, 0 }, unknown }, // TIOCLINUX
+        .{ .ioctl, .{ 0, (1 << 32) | 0x5412, 0, 0 }, unknown },
+        .{ .ioctl, .{ 0, 0x40086602, 0, 0 }, unknown }, // FS_IOC_SETFLAGS
+        .{ .ioctl, .{ 0, 0x401C5820, 0, 0 }, unknown }, // FS_IOC_FSSETXATTR
+        .{ .ioctl, .{ 0, 0x40806685, 0, 0 }, unknown }, // FS_IOC_ENABLE_VERITY
+        .{ .fcntl, .{ 0, 2, 0, 0 }, allow },
+        .{ .fcntl, .{ 0, 8, 0, 0 }, refused }, // F_SETOWN
+        .{ .fcntl, .{ 0, 10, 0, 0 }, refused }, // F_SETSIG
+        .{ .fcntl, .{ 0, 15, 0, 0 }, refused }, // F_SETOWN_EX
+        .{ .fchmod, .{ 3, 0o600, 0, 0 }, ask },
+        .{ .fchown, .{ 3, 0, 0, 0 }, ask },
+        .{ .fsetxattr, .{ 3, 0, 0, 0 }, ask },
+        .{ .kill, .{ 77, 9, 0, 0 }, allow },
+        .{ .kill, .{ 78, 9, 0, 0 }, refused },
+        .{ .tgkill, .{ 77, 78, 0, 0 }, allow },
+        .{ .kill, .{ 0, 9, 0, 0 }, refused },
+        .{ .prlimit64, .{ 0, 0, 0, 0 }, allow },
+        .{ .prlimit64, .{ 78, 0, 0, 0 }, refused },
+        .{ .utimensat, .{ 3, 0, 0, 0 }, ask },
+        .{ .utimensat, .{ 3, 4096, 0, 0 }, ask },
     }) |row| {
         var data: [16]u32 = @splat(0);
         data[0] = @intCast(@backingInt(row[0]));
