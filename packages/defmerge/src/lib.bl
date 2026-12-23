@@ -91,7 +91,7 @@ fn split<'a, 'm>(source: &'a str, root: &Node) -> Result<Scope<'a, 'm>, Error>
             text
         };
         let item = Definition { kind: node.kind(), name, gap, text, source, members };
-        items.try_push(item).map_err(|_| Error::Scratch)?;
+        items.try_push(move item).map_err(|_| Error::Scratch)?;
         at = usize::from(range.end());
     }
     let tail = source.get(at..usize::from(root.text_range().end())).ok_or(Error::Range)?;
@@ -134,7 +134,7 @@ pub fn compare(old: &[Definition<'_>], new: &[Definition<'_>], mut emit: impl Fn
         let after = locate(new, item)?;
         let edited = match after {
             None => true,
-            Some(j) => item.text != new[j].text || item.gap != new[j].gap,
+            Some(j) => new.get(j).is_none_or(|next| item.text != next.text || item.gap != next.gap),
         };
         if edited || after != Some(i) {
             emit(Change { before: Some(i), after, edited });

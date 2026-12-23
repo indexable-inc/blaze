@@ -27,7 +27,7 @@ pub type Summary(
 )
 
 pub fn edit(path: &str) -> Edit<RealDisk> {
-    Edit::new(RealDisk, path)
+    Edit::new(RealDisk(), path)
 }
 
 fn invalid(path: &str, reason: &str) -> Error {
@@ -277,7 +277,7 @@ mod tests {
     #[test]
     fn preview_shows_the_final_result_and_omits_unchanged_files() {
         let plan = Edit {
-            disk: RealDisk,
+            disk: RealDisk(),
             skipped: 0,
             changes: Ok(Vec::from([
                 Change {

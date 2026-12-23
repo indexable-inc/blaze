@@ -151,7 +151,7 @@ impl Merge for Present {
 pub type Grow<'a,T> = Map<'a,T, Present>;
 
 impl<'a,T: Copy + Ord> Map<'a,T, Present> {
-    pub fn insert(mut self, value: T) -> Result<(), own::AllocFailure> { self.put(value, Present) }
+    pub fn insert(mut self, value: T) -> Result<(), own::AllocFailure> { self.put(value, Present()) }
 
     pub fn contains(self, value: T) -> bool { self.get(value).is_some() }
 }

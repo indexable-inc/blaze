@@ -133,11 +133,11 @@ pub(crate) fn at(path: &Path, move error: Error) -> Error {
 }
 
 pub fn ls(move path: impl AsRef<Path>) -> Query<Files<RealDisk>> {
-    Query::new(Files::new(RealDisk, move path, false))
+    Query::new(Files::new(RealDisk(), move path, false))
 }
 
 pub fn walk(move path: impl AsRef<Path>) -> Query<Files<RealDisk>> {
-    Query::new(Files::new(RealDisk, move path, true))
+    Query::new(Files::new(RealDisk(), move path, true))
 }
 
 pub type Files<D>(

@@ -69,12 +69,12 @@ fn append(cx: &Cx, store: &Store<'_>, request: &super::Append<'_>) -> Result<Dig
     let marker = store.tree(&[])?;
     let mut root = index(cx, store, p.parent)?.root;
     let changes = table(cx, store, p.delta.len(), |i: usize| {
-        let row: &super::Row = &p.delta[i];
+        let row: &super::Row = p.delta.get(i).ok_or(Error::Corrupt)?;
         let item = (row.id, value(store, row)?);
         root = Some(insert(cx, store, root, item, 0)?.1);
         Ok(item)
     })?;
-    let checks = table(cx, store, p.check.len(), |i: usize| Ok((p.check[i], marker)))?;
+    let checks = table(cx, store, p.check.len(), |i: usize| Ok((*p.check.get(i).ok_or(Error::Corrupt)?, marker)))?;
     let mut entries = [
         Entry { name: "author", child: tx.author },
         Entry { name: "changes", child: changes },
@@ -274,7 +274,7 @@ fn page(cx: &Cx, store: &Store<'_>, root: Digest) -> Result<(Link, Option<Link>)
 
 fn pair(cx: &Cx, store: &Store<'_>, a: Link, b: Link) -> Result<Link, Error> {
     let children = if a.0 < b.0 { [a, b] } else { [b, a] };
-    Ok((children[0].0, table(cx, store, 2, |i: usize| Ok(children[i]))?))
+    Ok((children[0].0, table(cx, store, 2, |i: usize| children.get(i).copied().ok_or(Error::Corrupt))?))
 }
 
 fn insert(cx: &Cx, store: &Store<'_>, root: Root, item: Link, depth: usize) -> Result<Link, Error> {
@@ -358,7 +358,7 @@ pub fn open<'a>(
     let mut len = 1;
     while len > 0 {
         len -= 1;
-        let Some(at) = stack[len] else { continue };
+        let Some(at) = stack.get(len).copied().flatten() else { continue };
         let (a, right) = page(cx, store, at)?;
         if let Some(b) = right {
             if len >= 128 { return Err(Error::Corrupt); }

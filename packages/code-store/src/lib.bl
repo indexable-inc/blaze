@@ -102,7 +102,7 @@ impl Snapshot<'_> {
                 scratch[..n].iter().position(|r| r.id == id)
             };
             if let Some(index) = previous {
-                let row = &mut scratch[index];
+                let row = scratch.get_mut(index).ok_or(Error::Scratch)?;
                 row.value = apply(id, row.value, change.edit)?;
             } else {
                 let old = match change.edit {
@@ -194,9 +194,9 @@ impl Snapshot<'_> {
             let a = reach(delta, edges, mut ours)?;
             let b = reach(&self.rows[..self.concurrent], edges, mut theirs)?;
             for i in 0..a {
-                let id = ours[i];
+                let id = *ours.get(i).ok_or(Error::Scratch)?;
                 if theirs[..b].contains(&id) {
-                    ours[count] = id;
+                    *ours.get_mut(count).ok_or(Error::Scratch)? = id;
                     count += 1;
                 }
             }

@@ -399,7 +399,7 @@ fn plan<'a>(
         c.after.replace_range(edit.start..edit.end, edit.text);
         c.replacements += 1;
     }
-    Ok(Plan { edit: Edit::batch(RealDisk, move changes, 0), left, overlaps: skipped, next })
+    Ok(Plan { edit: Edit::batch(RealDisk(), move changes, 0), left, overlaps: skipped, next })
 }
 
 #[cfg(test)]

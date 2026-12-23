@@ -294,7 +294,7 @@ mod tests {
     #[test]
     fn file_scan_does_not_emit_losing_rows_or_late_ties() {
         let mut emitted = Vec::new();
-        Files::new(Listing, "src", false)
+        Files::new(Listing(), "src", false)
             .scan(&All(None), &Cell::new(Some(Size(4))), |row| {
                 emitted.push(move row.name);
                 true

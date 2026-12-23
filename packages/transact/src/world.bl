@@ -25,7 +25,7 @@ impl<'a> World<'a> {
 
     pub fn name<S: Copy>(self, label: &'a str, state: S) -> Result<Named<'a,S>,own::AllocFailure> {
         let identity = self.arena.try_put(label).map_err(|e| e.why)?;
-        Ok(Named { identity, head: state, history: crate::List::new(self.arena), claims: NoClaims })
+        Ok(Named { identity, head: state, history: crate::List::new(self.arena), claims: NoClaims() })
     }
 }
 
