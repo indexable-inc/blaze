@@ -505,6 +505,13 @@ test "MAP_JIT OOD scalar loops and optimized loops agree across vector boundarie
         for (optimized.words.items) |word| {
             if (word & 0xffc00000 == 0x3dc00000) break;
         } else return error.MissingVectorLoad;
+        if (kind == .count) {
+            var packed_adds: usize = 0;
+            for (optimized.words.items) |word| {
+                if (word & 0xffe0fc00 == 0x4e208400) packed_adds += 1;
+            }
+            try testing.expect(packed_adds >= 3);
+        }
         var after = try jit.JitArena.load(a, &optimized);
         defer after.deinit();
         const loops = [_]Loop{ try before.getFn(Loop, 0), try after.getFn(Loop, 0) };
@@ -611,7 +618,7 @@ test "MAP_JIT OOD byte fill preserves canaries and paired loads count equal lane
     var dst: [1027]u8 = undefined;
     var other: [1025]u8 = undefined;
     for (&other, 0..) |*v, i| v.* = if (i % 3 == 0) 1 else 0xab;
-    for ([_]usize{ 0, 1, 15, 16, 17, 31, 32, 1025 }) |n| {
+    for ([_]usize{ 0, 1, 15, 16, 17, 31, 32, 63, 64, 65, 127, 128, 129, 255, 256, 257, 1025 }) |n| {
         @memset(&dst, 0x55);
         const p = dst[1..].ptr;
         try testing.expectEqual(n, paint(p, 0x1ab, n));

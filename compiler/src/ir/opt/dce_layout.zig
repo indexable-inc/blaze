@@ -40,6 +40,67 @@ const BlockOrder = struct {
     }
 };
 
+fn coldBlocks(scratch: Allocator, func: *const Function, module_opt: ?*const Module, rpo: []const BlockId, queue: []BlockId) !l1.DenseBitset {
+    const edges = @import("cfg.zig").edges;
+    const blocks = func.blocks.items;
+    const cold = try l1.DenseBitset.init(scratch, blocks.len);
+    var seeded = false;
+    for (rpo) |b| {
+        if (blocks[b].inst_end <= blocks[b].inst_start) continue;
+        const term = func.terminator(b);
+        if (term.op == .unwind and term.rhs != 0) {
+            cold.set(term.rhs);
+            seeded = true;
+        }
+        if (b != 0 and (term.op == .trap or func.isColdBlock(b, module_opt))) {
+            cold.set(b);
+            seeded = true;
+        }
+    }
+    if (!seeded) return cold;
+
+    // Walk from entry with the cold seeds blocked. Keep shared joins hot,
+    // but move entire loops reached only through a cold edge to the tail.
+    queue[0] = 0;
+    cold.set(0);
+    var count: usize = 1;
+    var i: usize = 0;
+    while (i < count) : (i += 1) {
+        const b = queue[i];
+        if (blocks[b].inst_end <= blocks[b].inst_start) continue;
+        for (edges(func.terminator(b))) |next| {
+            if (next >= blocks.len or cold.testAndSet(next)) continue;
+            queue[count] = next;
+            count += 1;
+        }
+    }
+    // Reuse the visited bits and the permutation buffer for both walks.
+    @memset(cold.words, std.math.maxInt(u64));
+    for (queue[0..count]) |b| cold.clear(b);
+
+    // Pull in guards whose every successor is cold. Each block enters once.
+    count = 0;
+    for (rpo) |b| {
+        if (!cold.get(b)) continue;
+        queue[count] = b;
+        count += 1;
+    }
+    i = 0;
+    while (i < count) : (i += 1) {
+        for (func.predsOf(queue[i])) |p| {
+            if (p == 0 or cold.get(p)) continue;
+            for (edges(func.terminator(p))) |next| {
+                if (next != NONE and !cold.get(next)) break;
+            } else {
+                cold.set(p);
+                queue[count] = p;
+                count += 1;
+            }
+        }
+    }
+    return cold;
+}
+
 fn computeHotColdBlockOrder(scratch: Allocator, func: *const Function, module_opt: ?*const Module, dom_opt: ?DomInfo) !BlockOrder {
     const n = func.blocks.items.len;
     if (n < 2) return .{};
@@ -51,45 +112,7 @@ fn computeHotColdBlockOrder(scratch: Allocator, func: *const Function, module_op
         const len = try computeRpo(scratch, func, ids, nums);
         break :blk ids[0..len];
     };
-    const cold = try l1.DenseBitset.init(scratch, n);
-    for (nums, 0..) |num, b| {
-        if (num == NONE) cold.set(b);
-    }
-    // Grow a successor-closed set. Entry is never cold, even on a back-edge.
-    const ops = func.insts.items(.op);
-    const rhs = func.insts.items(.rhs);
-    const aux = func.insts.items(.aux);
-    // Unwinding is rare: landing pads go last, with all that only they reach.
-    var pads = false;
-    for (func.blocks.items) |block| {
-        if (block.inst_end <= block.inst_start or ops[block.inst_end - 1] != .unwind) continue;
-        cold.set(rhs[block.inst_end - 1]);
-        pads = true;
-    }
-    if (pads) for (rpo[1..]) |b| {
-        for (func.predsOf(b)) |p| {
-            if (!cold.get(p)) break;
-        } else cold.set(b);
-    };
-    for (0..2) |_| {
-        var i = rpo.len;
-        while (i > 1) {
-            i -= 1;
-            const b = rpo[i];
-            const block = func.blocks.items[b];
-            if (cold.get(b) or block.inst_end <= block.inst_start) continue;
-            const end = block.inst_end - 1;
-            const f = aux[end];
-            const t = rhs[end];
-            if (switch (ops[end].terminator() orelse continue) {
-                .ret => func.isColdBlock(b, module_opt),
-                .jump => f < n and f != 0 and cold.get(f),
-                .branch => t < n and f < n and t != 0 and f != 0 and cold.get(t) and cold.get(f),
-                .unwind => f < n and f != 0 and cold.get(f),
-                .trap => false,
-            }) cold.set(b);
-        }
-    }
+    const cold = try coldBlocks(scratch, func, module_opt, rpo, order);
     var cursor: usize = 0;
     for ([_]bool{ false, true }) |tail| {
         for (rpo) |b| {
