@@ -21,7 +21,6 @@ blaze-json.workspace = true
 # A pasted picture's bytes in a Claude message (chat/claude.rs).
 blaze-base64.workspace = true
 harness-ghostty-config.workspace = true
-crossterm.workspace = true
 blaze-sys.workspace = true
 parquet = { workspace = true, features = ["zstd"] }
 portable-pty.workspace = true
