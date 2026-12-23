@@ -114,7 +114,6 @@ fn match(f: *const ssa.Function) ?Kernel {
 
 pub const Sum = enum { wrapping, bytes, words, bits };
 
-const dom = @import("dom.zig");
 const cfg = @import("cfg.zig");
 
 const EmbeddedKernel = struct {
@@ -153,125 +152,32 @@ fn hasNeonSum(f: *const ssa.Function) bool {
 fn indexedBase(
     f: *const ssa.Function,
     addr: Id,
-    index: Id,
     scale: u32,
-    header: u32,
-    body: u32,
-    pre: u32,
-    d: *const dom.DomInfo,
-    def_block: []const u32,
+    loop: loops.Counted,
 ) ?Id {
+    const index = loop.iv;
     if (addr >= f.insts.len) return null;
     const ptr = f.insts.get(addr);
     const autovec = @import("autovec.zig");
     if (ptr.op == .gep) {
-        if (ptr.aux == scale and ptr.rhs == index and loops.isInvariant(f, ptr.lhs, header, body, pre, d, def_block)) return ptr.lhs;
-        if (ptr.aux == 1 and loops.isInvariant(f, ptr.lhs, header, body, pre, d, def_block) and autovec.scaledIndex(f, ptr.rhs, index, @intCast(scale))) return ptr.lhs;
+        if (ptr.aux == scale and ptr.rhs == index and loop.invariant(ptr.lhs)) return ptr.lhs;
+        if (ptr.aux == 1 and loop.invariant(ptr.lhs) and autovec.scaledIndex(f, ptr.rhs, index, @intCast(scale))) return ptr.lhs;
         return null;
     }
     if (ptr.op == .add and (ptr.ty == .u64 or ptr.ty == .ptr)) {
-        if (loops.isInvariant(f, ptr.lhs, header, body, pre, d, def_block) and autovec.scaledIndex(f, ptr.rhs, index, @intCast(scale))) return ptr.lhs;
-        if (loops.isInvariant(f, ptr.rhs, header, body, pre, d, def_block) and autovec.scaledIndex(f, ptr.lhs, index, @intCast(scale))) return ptr.rhs;
+        if (loop.invariant(ptr.lhs) and autovec.scaledIndex(f, ptr.rhs, index, @intCast(scale))) return ptr.lhs;
+        if (loop.invariant(ptr.rhs) and autovec.scaledIndex(f, ptr.lhs, index, @intCast(scale))) return ptr.rhs;
     }
     return null;
 }
 
-fn addStep(f: *const ssa.Function, phi_id: Id, pre: u32, body: u32, require_zero_init: bool) ?struct { init: Id, item: Id } {
-    if (phi_id >= f.insts.len) return null;
-    const phi = f.insts.get(phi_id);
-    if (phi.op != .phi or phi.rhs != 2 or phi.ty != .u64) return null;
-    const args = f.phiArgsOf(phi_id);
-    const init_idx: usize = @intFromBool(args[0].block != pre);
-    if (args[init_idx].block != pre or args[1 - init_idx].block != body) return null;
-    const init_val = args[init_idx].value;
-    if (require_zero_init and !constant(f, init_val, 0)) return null;
-    const next_id = args[1 - init_idx].value;
-    const bounds = f.blocks.items[body];
-    if (next_id <= bounds.inst_start or next_id >= bounds.inst_end - 1) return null;
-    const next = f.insts.get(next_id);
-    if (next.op != .add or next.ty != .u64) return null;
-    if (next.lhs == phi_id and next.rhs != phi_id) return .{ .init = init_val, .item = next.rhs };
-    if (next.rhs == phi_id and next.lhs != phi_id) return .{ .init = init_val, .item = next.lhs };
-    return null;
-}
-
-fn matchEmbeddedAt(f: *const ssa.Function, header: u32, d: *const dom.DomInfo, def_block: []const u32) ?EmbeddedKernel {
-    if (header == 0 or header >= f.blocks.items.len or d.rpo_num[header] == none) return null;
-    const h_blk = f.blocks.items[header];
-    if (h_blk.preds_len != 2) return null;
-    const branch = term(f, header);
-    if (branch.op != .branch or branch.rhs == 0 or branch.aux == 0 or branch.rhs == branch.aux) return null;
-
-    const cond = f.insts.get(branch.lhs);
+fn matchEmbeddedAt(f: *const ssa.Function, loop: loops.Counted) ?EmbeddedKernel {
+    if (loop.acc_ty != .u64) return null;
+    const next = f.insts.get(loop.update);
+    if (next.op != .add or next.ty != .u64 or (next.lhs == loop.acc) == (next.rhs == loop.acc)) return null;
     const ops = f.insts.items(.op);
-    var body = branch.rhs;
-    var exit = branch.aux;
-    var index: Id = none;
-    var len: Id = none;
-    switch (cond.op) {
-        .cmp_ult => {
-            index = cond.lhs;
-            len = cond.rhs;
-        },
-        .cmp_ne => {
-            if (cond.lhs < ops.len and ops[cond.lhs] == .phi and def_block[cond.lhs] == header) {
-                index = cond.lhs;
-                len = cond.rhs;
-            } else {
-                index = cond.rhs;
-                len = cond.lhs;
-            }
-        },
-        .cmp_ule => {
-            // !(len <= index) is equivalent to index < len.
-            body = branch.aux;
-            exit = branch.rhs;
-            index = cond.rhs;
-            len = cond.lhs;
-        },
-        else => return null,
-    }
-    if (body == header or exit == header or exit == body) return null;
-    const b_blk = f.blocks.items[body];
-    if (b_blk.preds_len != 1 or f.predsOf(body)[0] != header) return null;
-    const back = term(f, body);
-    if (back.op != .jump or back.aux != header) return null;
-
-    const preds = f.predsOf(header);
-    const pre = if (preds[0] == body) preds[1] else if (preds[1] == body) preds[0] else return null;
-    if (pre == header or pre == body or d.rpo_num[pre] == none or !d.dominates(pre, header)) return null;
-    const pre_term = term(f, pre);
-    if (pre_term.op == .jump) {
-        if (pre_term.aux != header) return null;
-    } else if (pre_term.op == .branch) {
-        if ((pre_term.rhs == header) == (pre_term.aux == header)) return null;
-    } else return null;
-
-    if (len >= ops.len or f.insts.items(.ty)[len] != .u64) return null;
-    const len_const: ?u64 = if (ops[len] == .const_u64) f.constValueAt(len) else null;
-    if (len_const == null and !loops.isInvariant(f, len, header, body, pre, d, def_block)) return null;
-
-    // Header may contain only index phi, one accumulator phi, the guard, and literals.
-    var acc: Id = none;
-    var found_index = false;
-    for (h_blk.inst_start + 1..h_blk.inst_end - 1) |id| {
-        if (id == index) {
-            found_index = true;
-        } else if (ops[id] == .phi) {
-            if (acc != none) return null;
-            acc = @intCast(id);
-        } else if (id != branch.lhs and ops[id] != .const_u64) {
-            return null;
-        }
-    }
-    if (!found_index or acc == none) return null;
-
-    const idx_step = addStep(f, index, pre, body, true) orelse return null;
-    if (!constant(f, idx_step.item, 1)) return null;
-    const acc_step = addStep(f, acc, pre, body, false) orelse return null;
-    if (!loops.isInvariant(f, acc_step.init, header, body, pre, d, def_block)) return null;
-
-    var item = acc_step.item;
+    const b_blk = f.blocks.items[loop.body];
+    var item = if (next.lhs == loop.acc) next.rhs else next.lhs;
     if (item <= b_blk.inst_start or item >= b_blk.inst_end - 1) return null;
     var needle: Id = none;
     var needle_const: ?u64 = null;
@@ -288,12 +194,12 @@ fn matchEmbeddedAt(f: *const ssa.Function, header: u32, d: *const dom.DomInfo, d
         if (peer_id > b_blk.inst_start and peer_id < b_blk.inst_end - 1 and ops[peer_id] == .load8) {
             const peer = f.insts.get(peer_id);
             if (peer.rhs != 0 or !peer.ty.isInt()) return null;
-            second = indexedBase(f, peer.lhs, index, 1, header, body, pre, d, def_block) orelse return null;
+            second = indexedBase(f, peer.lhs, 1, loop) orelse return null;
             other_load = peer_id;
         } else if (peer_id < ops.len and ops[peer_id] == .const_u64) {
             needle = peer_id;
             needle_const = f.constValueAt(peer_id);
-        } else if (loops.isInvariant(f, peer_id, header, body, pre, d, def_block) and f.insts.items(.ty)[peer_id].isInt()) {
+        } else if (loop.invariant(peer_id) and f.insts.items(.ty)[peer_id].isInt()) {
             needle = peer_id;
         } else return null;
     }
@@ -313,7 +219,7 @@ fn matchEmbeddedAt(f: *const ssa.Function, header: u32, d: *const dom.DomInfo, d
     const load = f.insts.get(item);
     const scale: u32 = if (population) 8 else if (load.op == .load8) 1 else if (load.op == .load32 and needle == none and second == none) 4 else return null;
     if (load.rhs != 0 or !load.ty.isInt()) return null;
-    const base = indexedBase(f, load.lhs, index, scale, header, body, pre, d, def_block) orelse return null;
+    const base = indexedBase(f, load.lhs, scale, loop) orelse return null;
 
     // Body must contain no side effects and no memory accesses beyond the matched load(s).
     const tys = f.insts.items(.ty);
@@ -326,19 +232,19 @@ fn matchEmbeddedAt(f: *const ssa.Function, header: u32, d: *const dom.DomInfo, d
         }
     }
 
-    if (loops.hasBadExternalUse(f, header, body, index, acc, def_block)) return null;
+    if (loop.hasExternalUse(f)) return null;
 
     return .{
-        .pre = pre,
-        .header = header,
-        .body = body,
-        .exit = exit,
-        .index = index,
-        .acc = acc,
-        .init_acc = acc_step.init,
+        .pre = loop.pre,
+        .header = loop.header,
+        .body = loop.body,
+        .exit = loop.exit,
+        .index = loop.iv,
+        .acc = loop.acc,
+        .init_acc = loop.init_acc,
         .base = base,
-        .len = len,
-        .len_const = len_const,
+        .len = loop.bound,
+        .len_const = loop.bound_const,
         .needle = needle,
         .needle_const = needle_const,
         .second = second,
@@ -365,23 +271,15 @@ fn hasCandidateLoop(f: *const ssa.Function) bool {
 }
 
 /// Read-only predicate for `autovec.zig` to defer loops that native AArch64 lowers to NEON.
-pub fn matchesEmbeddedLoop(f: *const ssa.Function, header: u32, d: *const dom.DomInfo, def_block: []const u32) bool {
+pub fn matchesEmbeddedLoop(f: *const ssa.Function, loop: loops.Counted) bool {
     if (hasNeonSum(f)) return false;
-    return matchEmbeddedAt(f, header, d, def_block) != null;
+    return matchEmbeddedAt(f, loop) != null;
 }
 
 pub fn matches(scratch: Allocator, f: *const ssa.Function) Allocator.Error!bool {
     if (match(f) != null) return true;
     if (!hasCandidateLoop(f)) return false;
-    const def_block = try scratch.alloc(u32, f.insts.len);
-    defer scratch.free(def_block);
-    loops.fillDefBlock(f, def_block);
-    var d = try dom.computeDominators(scratch, f);
-    defer d.deinit(scratch);
-    for (d.rpo_order) |h| {
-        if (matchEmbeddedAt(f, h, &d, def_block) != null) return true;
-    }
-    return false;
+    return try findEmbedded(scratch, f, null) != null;
 }
 
 fn spliceEmbedded(a: Allocator, out: *ssa.Function, k: EmbeddedKernel) Allocator.Error!void {
@@ -493,13 +391,11 @@ fn spliceEmbedded(a: Allocator, out: *ssa.Function, k: EmbeddedKernel) Allocator
 }
 
 fn findEmbedded(a: Allocator, f: *const ssa.Function, required_mode: ?Sum) Allocator.Error!?EmbeddedKernel {
-    const def_block = try a.alloc(u32, f.insts.len);
-    defer a.free(def_block);
-    loops.fillDefBlock(f, def_block);
-    var d = try dom.computeDominators(a, f);
-    defer d.deinit(a);
-    for (d.rpo_order) |h| {
-        const k = matchEmbeddedAt(f, h, &d, def_block) orelse continue;
+    var facts = try loops.Facts.init(a, f);
+    defer facts.deinit(a);
+    for (facts.doms.rpo_order) |h| {
+        const loop = loops.counted(f, h, &facts.doms, facts.defs) orelse continue;
+        const k = matchEmbeddedAt(f, loop) orelse continue;
         if (required_mode) |m| if (k.mode() != m) continue;
         return k;
     }

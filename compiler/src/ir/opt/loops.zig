@@ -6,57 +6,132 @@ const Id = ssa.ValueId;
 const none = ssa.NONE;
 const Allocator = std.mem.Allocator;
 
-pub fn fillDefBlock(f: *const ssa.Function, def_block: []u32) void {
-    @memset(def_block, none);
-    for (f.blocks.items, 0..) |blk, b_idx| {
-        @memset(def_block[blk.inst_start..blk.inst_end], @intCast(b_idx));
+pub const Facts = struct {
+    defs: []u32,
+    doms: dom.DomInfo,
+
+    pub fn init(a: Allocator, f: *const ssa.Function) !Facts {
+        const defs = try a.alloc(u32, f.insts.len);
+        errdefer a.free(defs);
+        @memset(defs, none);
+        for (f.blocks.items, 0..) |blk, b| @memset(defs[blk.inst_start..blk.inst_end], @intCast(b));
+        return .{ .defs = defs, .doms = try dom.computeDominators(a, f) };
     }
-}
 
-pub fn isInvariant(f: *const ssa.Function, id: Id, header: u32, body: u32, pre: u32, d: *const dom.DomInfo, def_block: []const u32) bool {
-    if (id >= f.insts.len) return false;
-    const blk = def_block[id];
-    return blk != none and blk != header and blk != body and d.dominates(blk, pre);
-}
+    pub fn deinit(self: *Facts, a: Allocator) void {
+        self.doms.deinit(a);
+        a.free(self.defs);
+    }
+};
 
-fn isBadExternal(v: Id, header: u32, body: u32, index: Id, acc: Id, def_block: []const u32) bool {
-    if (v == none or v == acc or v == index) return false;
-    const blk = def_block[v];
-    return blk == header or blk == body;
-}
+pub const Counted = struct {
+    pre: u32,
+    header: u32,
+    body: u32,
+    exit: u32,
+    iv: Id,
+    bound: Id,
+    bound_const: ?u64,
+    acc: Id,
+    init_acc: Id,
+    update: Id,
+    acc_ty: ssa.IrType,
+    doms: *const dom.DomInfo,
+    defs: []const Id,
 
-pub fn hasBadExternalUse(f: *const ssa.Function, header: u32, body: u32, index: Id, acc: Id, def_block: []const u32) bool {
-    for (f.blocks.items, 0..) |blk, b_idx| {
-        if (b_idx == header or b_idx == body) continue;
-        for (blk.inst_start + 1..blk.inst_end) |id| {
-            const inst = f.insts.get(id);
-            if (inst.op == .phi) {
-                for (f.phiArgsOf(id)) |inc| {
-                    if (isBadExternal(inc.value, header, body, index, acc, def_block)) return true;
+    pub fn invariant(self: Counted, id: Id) bool {
+        if (id >= self.defs.len) return false;
+        const blk = self.defs[id];
+        return blk != none and blk != self.header and blk != self.body and self.doms.dominates(blk, self.pre);
+    }
+
+    pub fn hasExternalUse(self: Counted, f: *const ssa.Function) bool {
+        for (f.blocks.items, 0..) |blk, b| {
+            if (b == self.header or b == self.body) continue;
+            for (blk.inst_start + 1..blk.inst_end) |id| {
+                var inputs = f.operands(id);
+                while (inputs.next()) |use| {
+                    if (use.value == self.acc or use.value == self.iv or use.value == none) continue;
+                    const def = self.defs[use.value];
+                    if (def == self.header or def == self.body) return true;
                 }
-                continue;
-            }
-            switch (inst.op.operands()) {
-                .none => {},
-                .lhs => if (isBadExternal(inst.lhs, header, body, index, acc, def_block)) return true,
-                .pair => if (isBadExternal(inst.lhs, header, body, index, acc, def_block) or
-                    isBadExternal(inst.rhs, header, body, index, acc, def_block)) return true,
-                .triple => if (isBadExternal(inst.lhs, header, body, index, acc, def_block) or
-                    isBadExternal(inst.rhs, header, body, index, acc, def_block) or
-                    isBadExternal(inst.aux, header, body, index, acc, def_block)) return true,
-                .arguments => for (f.callArgsOf(id)) |arg| {
-                    if (isBadExternal(arg, header, body, index, acc, def_block)) return true;
-                },
-                .indirect => {
-                    if (isBadExternal(inst.aux, header, body, index, acc, def_block)) return true;
-                    for (f.callArgsOf(id)) |arg| {
-                        if (isBadExternal(arg, header, body, index, acc, def_block)) return true;
-                    }
-                },
             }
         }
+        return false;
     }
-    return false;
+};
+
+const Range = struct { body: u32, exit: u32, iv: Id, bound: Id };
+
+fn range(f: *const ssa.Function, header: u32, def_block: []const u32) ?Range {
+    const branch = f.terminator(header);
+    if (branch.op != .branch or branch.rhs == 0 or branch.aux == 0 or branch.rhs == branch.aux) return null;
+    const cond = f.insts.get(branch.lhs);
+    if (cond.op != .cmp_ult and cond.op != .cmp_ne and cond.op != .cmp_ule) return null;
+    // !(bound <= index) and index != bound both count up from zero by one.
+    const reverse = cond.op == .cmp_ule;
+    const swapped = reverse or (cond.op == .cmp_ne and (f.insts.items(.op)[cond.lhs] != .phi or def_block[cond.lhs] != header));
+    return .{ .body = if (reverse) branch.aux else branch.rhs, .exit = if (reverse) branch.rhs else branch.aux, .iv = if (swapped) cond.rhs else cond.lhs, .bound = if (swapped) cond.lhs else cond.rhs };
+}
+
+/// Two header phis, a unique entry and backedge, one exit and an invariant bound.
+pub fn counted(f: *const ssa.Function, header: u32, d: *const dom.DomInfo, def_block: []const Id) ?Counted {
+    if (header == 0 or header >= f.blocks.items.len or d.rpo_num[header] == none) return null;
+    const h_blk = f.blocks.items[header];
+    if (h_blk.preds_len != 2) return null;
+    const branch = f.terminator(header);
+    const ops = f.insts.items(.op);
+    const span = range(f, header, def_block) orelse return null;
+    const body = span.body;
+    const exit = span.exit;
+    const index = span.iv;
+    const len = span.bound;
+    if (body == header or exit == header or exit == body) return null;
+    const b_blk = f.blocks.items[body];
+    if (b_blk.preds_len != 1 or f.predsOf(body)[0] != header) return null;
+    const back = f.terminator(body);
+    if (back.op != .jump or back.aux != header) return null;
+
+    const preds = f.predsOf(header);
+    const pre = if (preds[0] == body) preds[1] else if (preds[1] == body) preds[0] else return null;
+    if (pre == header or pre == body or d.rpo_num[pre] == none or !d.dominates(pre, header)) return null;
+    const pre_term = f.terminator(pre);
+    if (pre_term.op == .jump) {
+        if (pre_term.aux != header) return null;
+    } else if (pre_term.op == .branch) {
+        if ((pre_term.rhs == header) == (pre_term.aux == header)) return null;
+    } else return null;
+
+    if (len >= ops.len or f.insts.items(.ty)[len] != .u64) return null;
+    const len_const: ?u64 = if (ops[len] == .const_u64) f.constValueAt(len) else null;
+
+    // Header may contain only index phi, one accumulator phi, the guard, and literals.
+    var acc: Id = none;
+    var found_index = false;
+    for (h_blk.inst_start + 1..h_blk.inst_end - 1) |id| {
+        if (id == index) {
+            found_index = true;
+        } else if (ops[id] == .phi) {
+            if (acc != none) return null;
+            acc = @intCast(id);
+        } else if (id != branch.lhs and ops[id] != .const_u64) {
+            return null;
+        }
+    }
+    if (!found_index or acc == none) return null;
+
+    const iv = @import("scev.zig").recurrence(f, index, header, body) orelse return null;
+    if (iv.stride != 1 or iv.pre != pre or ops[iv.init] != .const_u64 or f.constValueAt(iv.init) != 0 or def_block[iv.next] != body) return null;
+    const p = f.insts.get(acc);
+    if (p.rhs != 2 or (p.ty != .u64 and p.ty != .f64)) return null;
+    const args = f.phiArgsOf(acc);
+    const initial: usize = @intFromBool(args[0].block != pre);
+    const update = args[1 - initial];
+    if (args[initial].block != pre or update.block != body or update.value <= b_blk.inst_start or update.value >= b_blk.inst_end - 1) return null;
+    const loop = Counted{ .pre = pre, .header = header, .body = body, .exit = exit, .iv = index, .bound = len, .bound_const = len_const, .acc = acc, .acc_ty = p.ty, .init_acc = args[initial].value, .update = update.value, .doms = d, .defs = def_block };
+    if (len_const == null and !loop.invariant(len)) return null;
+    if (!loop.invariant(loop.init_acc)) return null;
+    return loop;
 }
 
 pub const Emitter = struct {
@@ -129,14 +204,6 @@ pub const Emitter = struct {
     }
 };
 
-fn remapId(v: *Id, old_acc: Id, new_acc: Id, old_idx: Id, new_idx: Id) void {
-    if (v.* == old_acc) {
-        v.* = new_acc;
-    } else if (v.* == old_idx) {
-        v.* = new_idx;
-    }
-}
-
 pub const Outputs = struct {
     pre: u32,
     header: u32,
@@ -159,37 +226,11 @@ pub fn redirect(out: *ssa.Function, k: Outputs, setup: u32, cur_block: u32, acc:
     for (out.blocks.items[0..setup], 0..) |blk, b_idx| {
         if (b_idx == k.header or b_idx == k.body) continue;
         for (blk.inst_start + 1..blk.inst_end) |id| {
-            var inst = out.insts.get(id);
-            if (inst.op == .phi) {
-                for (out.phi_incomings.items[inst.lhs..][0..inst.rhs]) |*inc| {
-                    if (b_idx == k.exit and inc.block == k.header) inc.block = cur_block;
-                    remapId(&inc.value, k.acc, acc, k.index, index);
-                }
-                continue;
+            var inputs = out.operands(id);
+            while (inputs.next()) |use| {
+                if (b_idx == k.exit and use.block == k.header) out.phi_incomings.items[use.index].block = cur_block;
+                if (use.value == k.acc) use.set(out, id, acc) else if (use.value == k.index) use.set(out, id, index);
             }
-            switch (inst.op.operands()) {
-                .none => {},
-                .lhs => remapId(&inst.lhs, k.acc, acc, k.index, index),
-                .pair => {
-                    remapId(&inst.lhs, k.acc, acc, k.index, index);
-                    remapId(&inst.rhs, k.acc, acc, k.index, index);
-                },
-                .triple => {
-                    remapId(&inst.lhs, k.acc, acc, k.index, index);
-                    remapId(&inst.rhs, k.acc, acc, k.index, index);
-                    remapId(&inst.aux, k.acc, acc, k.index, index);
-                },
-                .arguments => for (out.call_args.items[inst.lhs..][0..inst.rhs]) |*arg| {
-                    remapId(arg, k.acc, acc, k.index, index);
-                },
-                .indirect => {
-                    remapId(&inst.aux, k.acc, acc, k.index, index);
-                    for (out.call_args.items[inst.lhs..][0..inst.rhs]) |*arg| {
-                        remapId(arg, k.acc, acc, k.index, index);
-                    }
-                },
-            }
-            out.insts.set(id, inst);
         }
     }
 }

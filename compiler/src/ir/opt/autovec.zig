@@ -185,13 +185,10 @@ const Kernel = struct {
 };
 
 fn uses(x: ssa.Inst, id: u32) usize {
-    return switch (x.op.operands()) {
-        .none, .arguments => 0,
-        .lhs => @intFromBool(x.lhs == id),
-        .indirect => @intFromBool(x.aux == id),
-        .pair => @as(usize, @intFromBool(x.lhs == id)) + @intFromBool(x.rhs == id),
-        .triple => @as(usize, @intFromBool(x.lhs == id)) + @intFromBool(x.rhs == id) + @intFromBool(x.aux == id),
-    };
+    var inputs = x.directOperands();
+    var count: usize = 0;
+    while (inputs.next()) |use| count += @intFromBool(use.value == id);
+    return count;
 }
 
 // Only split a dependency when the complete use chain is a monoid over
@@ -901,63 +898,17 @@ const EmbeddedUnroll = struct {
     }
 };
 
-fn isAllowedBodyOperand(f: *const F, id: u32, cur_id: usize, header: u32, body: u32, pre: u32, iv: u32, acc: u32, d: *const @import("dom.zig").DomInfo, def_block: []const u32) bool {
-    if (id == iv or id == acc) return true;
-    const b_blk = f.blocks.items[body];
-    if (id > b_blk.inst_start and id < cur_id) return true;
-    if (loops.isInvariant(f, id, header, body, pre, d, def_block)) return true;
-    return id < f.insts.len and def_block[id] == header and f.insts.items(.op)[id] == .const_u64;
-}
-
-fn matchEmbeddedUnroll(f: *const F, h: u32, loop: scev.Loop, d: *const @import("dom.zig").DomInfo, def_block: []const u32) ?EmbeddedUnroll {
-    const blocks = f.blocks.items;
-    if (loop.body != loop.latch or loop.stride != 1 or !constant(f, loop.init, 0)) return null;
-    if (loop.predicate != .cmp_ult and loop.predicate != .cmp_ne) return null;
-    if (loop.body == h or loop.exit == h or loop.exit == loop.body) return null;
-    if (loop.pre == h or loop.pre == loop.body or d.rpo_num[loop.pre] == none or !d.dominates(loop.pre, h)) return null;
-    const body = blocks[loop.body];
-    if (body.preds_len != 1 or f.predsOf(loop.body)[0] != h) return null;
+fn matchEmbeddedUnroll(f: *const F, loop: loops.Counted) ?EmbeddedUnroll {
+    const body = f.blocks.items[loop.body];
     if (body.inst_end - body.inst_start > max_embedded_body + 2) return null;
-    const pre_term = f.terminator(loop.pre);
-    if (pre_term.op == .jump) {
-        if (pre_term.aux != h) return null;
-    } else if (pre_term.op == .branch) {
-        if ((pre_term.rhs == h) == (pre_term.aux == h)) return null;
-    } else return null;
-
-    if (f.insts.items(.ty)[loop.bound] != .u64) return null;
-    const bound_const: ?u64 = if (f.insts.items(.op)[loop.bound] == .const_u64) f.constValueAt(loop.bound) else null;
-    if (bound_const) |n| {
-        if (n < 4) return null;
-    } else if (!loops.isInvariant(f, loop.bound, h, loop.body, loop.pre, d, def_block)) return null;
-
-    // Defer to NEON reductions so AArch64 native codegen gets 4x16B vector loops.
-    if (@import("reductions.zig").matchesEmbeddedLoop(f, h, d, def_block)) return null;
-
-    const header = blocks[h];
-    const br = f.insts.get(header.inst_end - 1);
-    if (br.rhs != loop.body or br.aux != loop.exit) return null;
-
-    var acc: u32 = none;
-    var acc_ty: ssa.IrType = .u64;
-    var init_acc: u32 = none;
-    var update: u32 = none;
-    for (header.inst_start + 1..header.inst_end - 1) |id| {
-        if (id == loop.iv or id == br.lhs) continue;
-        const x = f.insts.get(id);
-        if (x.op == .const_u64) continue;
-        if (x.op != .phi or acc != none or x.rhs != 2 or (x.ty != .u64 and x.ty != .f64)) return null;
-        acc = @intCast(id);
-        acc_ty = x.ty;
-        for (f.phiArgsOf(id)) |arg| {
-            if (arg.block == loop.pre) init_acc = arg.value;
-            if (arg.block == loop.body) update = arg.value;
-        }
-        if (init_acc == none or update <= body.inst_start or update >= body.inst_end - 1) return null;
-        if (!loops.isInvariant(f, init_acc, h, loop.body, loop.pre, d, def_block)) return null;
-    }
-    if (acc == none) return null;
-
+    if (loop.bound_const) |n| if (n < 4) return null;
+    if (@import("reductions.zig").matchesEmbeddedLoop(f, loop)) return null;
+    const h = loop.header;
+    const acc = loop.acc;
+    const acc_ty = loop.acc_ty;
+    const init_acc = loop.init_acc;
+    const update = loop.update;
+    const bound_const = loop.bound_const;
     var refs: usize = 0;
     for (body.inst_start + 1..body.inst_end - 1) |id| {
         const x = f.insts.get(id);
@@ -971,20 +922,17 @@ fn matchEmbeddedUnroll(f: *const F, h: u32, loop: scev.Loop, d: *const @import("
             },
             else => if (!x.op.isBinary()) return null,
         }
-        switch (x.op.operands()) {
-            .none => {},
-            .lhs => if (!isAllowedBodyOperand(f, x.lhs, id, h, loop.body, loop.pre, loop.iv, acc, d, def_block)) return null,
-            .pair => if (!isAllowedBodyOperand(f, x.lhs, id, h, loop.body, loop.pre, loop.iv, acc, d, def_block) or
-                !isAllowedBodyOperand(f, x.rhs, id, h, loop.body, loop.pre, loop.iv, acc, d, def_block)) return null,
-            .triple => if (!isAllowedBodyOperand(f, x.lhs, id, h, loop.body, loop.pre, loop.iv, acc, d, def_block) or
-                !isAllowedBodyOperand(f, x.rhs, id, h, loop.body, loop.pre, loop.iv, acc, d, def_block) or
-                !isAllowedBodyOperand(f, x.aux, id, h, loop.body, loop.pre, loop.iv, acc, d, def_block)) return null,
-            .arguments, .indirect => return null,
+        var inputs = x.directOperands();
+        while (inputs.next()) |use| {
+            const value = use.value;
+            if (value == acc) refs += 1;
+            if (value == acc or value == loop.iv or (value > body.inst_start and value < id)) continue;
+            if (loop.invariant(value)) continue;
+            if (value >= f.insts.len or loop.defs[value] != h or f.insts.items(.op)[value] != .const_u64) return null;
         }
-        refs += uses(x, acc);
     }
 
-    if (loops.hasBadExternalUse(f, h, loop.body, loop.iv, acc, def_block)) return null;
+    if (loop.hasExternalUse(f)) return null;
 
     const k_view: Kernel = .{
         .pre = loop.pre,
@@ -1049,20 +997,8 @@ fn cloneBody(e: *loops.Emitter, k: EmbeddedUnroll, cur_iv: u32, cur_acc: u32) Al
     var local: [max_embedded_body + 2]u32 = @splat(none);
     for (body.inst_start + 1..body.inst_end - 1) |id| {
         var x = e.f.insts.get(id);
-        switch (x.op.operands()) {
-            .none => {},
-            .lhs => x.lhs = try mapOperand(e, x.lhs, body.inst_start, body.inst_end, header.inst_start, header.inst_end, k.iv, cur_iv, k.acc, cur_acc, &local),
-            .pair => {
-                x.lhs = try mapOperand(e, x.lhs, body.inst_start, body.inst_end, header.inst_start, header.inst_end, k.iv, cur_iv, k.acc, cur_acc, &local);
-                x.rhs = try mapOperand(e, x.rhs, body.inst_start, body.inst_end, header.inst_start, header.inst_end, k.iv, cur_iv, k.acc, cur_acc, &local);
-            },
-            .triple => {
-                x.lhs = try mapOperand(e, x.lhs, body.inst_start, body.inst_end, header.inst_start, header.inst_end, k.iv, cur_iv, k.acc, cur_acc, &local);
-                x.rhs = try mapOperand(e, x.rhs, body.inst_start, body.inst_end, header.inst_start, header.inst_end, k.iv, cur_iv, k.acc, cur_acc, &local);
-                x.aux = try mapOperand(e, x.aux, body.inst_start, body.inst_end, header.inst_start, header.inst_end, k.iv, cur_iv, k.acc, cur_acc, &local);
-            },
-            .arguments, .indirect => unreachable,
-        }
+        var inputs = x.directOperands();
+        while (inputs.next()) |use| use.setDirect(&x, try mapOperand(e, use.value, body.inst_start, body.inst_end, header.inst_start, header.inst_end, k.iv, cur_iv, k.acc, cur_acc, &local));
         local[id - body.inst_start] = try e.append(x);
     }
     const updated = local[k.update - body.inst_start];
@@ -1173,13 +1109,10 @@ fn unrollOneEmbedded(a: Allocator, f: *F, scratch: Allocator) Allocator.Error!bo
             constant(f, loop.init, 0)) break;
     } else return false;
 
-    const def_block = try scratch.alloc(u32, f.insts.len);
-    defer scratch.free(def_block);
-    loops.fillDefBlock(f, def_block);
-
-    var d = try @import("dom.zig").computeDominators(scratch, f);
-    defer d.deinit(scratch);
-    const tree = try @import("loop_tree.zig").build(scratch, f, &d);
+    var facts = try loops.Facts.init(scratch, f);
+    defer facts.deinit(scratch);
+    const d = &facts.doms;
+    const tree = try @import("loop_tree.zig").build(scratch, f, d);
     defer scratch.free(tree);
 
     var pos = d.rpo_order.len;
@@ -1187,9 +1120,9 @@ fn unrollOneEmbedded(a: Allocator, f: *F, scratch: Allocator) Allocator.Error!bo
         pos -= 1;
         const h = d.rpo_order[pos];
         if (!tree[h].header) continue;
-        const loop = scev.analyze(f, h) orelse continue;
-        if (tree[loop.latch].parent != h) continue;
-        const k = matchEmbeddedUnroll(f, h, loop, &d, def_block) orelse continue;
+        const loop = loops.counted(f, h, d, facts.defs) orelse continue;
+        if (tree[loop.body].parent != h) continue;
+        const k = matchEmbeddedUnroll(f, loop) orelse continue;
         try spliceEmbeddedUnroll(a, f, scratch, k);
         return true;
     }
