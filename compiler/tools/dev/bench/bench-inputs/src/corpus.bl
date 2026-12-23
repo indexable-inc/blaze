@@ -1,0 +1,36 @@
+//! Text to compress: a server's log with prose between its lines. Words follow Zipf's law, so matches have every length and distance.
+fn text(seed: u64, least: usize) -> Vec<u8> {
+    let mut rng = rng::SplitMix64::new(seed);
+    let words = (0..4096).map(|_| word(&mut rng)).collect::<Vec<String>>();
+    let mut out = String::with_capacity(least + 1024);
+    let mut clock = 1_767_225_600_000;
+    while out.len() < least {
+        clock += rng.below(900);
+        if rng.one_in(3) {
+            for _ in 0..12 + rng.below(40) {
+                out.push_str(common(&mut rng, &words));
+                out.push_str(if rng.one_in(9) { ", " } else { " " });
+            }
+            out.push_str("\n");
+        } else {
+            let (level, status) = if rng.one_in(12) { ("WARN", 503) } else { ("INFO", 200) };
+            out.push_str(&format!(
+                "{clock} {level} {}::{} request={:016x} path=/{}/{}/{} status={status} bytes={} took={}us\n",
+                common(&mut rng, &words), common(&mut rng, &words), rng.next_u64(),
+                common(&mut rng, &words), common(&mut rng, &words), rng.below(100_000), rng.below(1 << 20), rng.below(50_000),
+            ));
+        }
+    }
+    out.into_bytes()
+}
+
+fn word(rng: &mut rng::SplitMix64) -> String {
+    let parts = ["an", "ter", "re", "con", "ti", "o", "ver", "st", "al", "i", "per", "ment", "e", "ding", "s", "lo", "ma", "que", "th", "un"];
+    (0..1 + rng.below(4)).filter_map(|_| rng.pick(&parts).copied()).collect()
+}
+
+/// The word of rank `r` about as often as `1 / r`.
+fn common<'a>(rng: &mut rng::SplitMix64, words: &'a [String]) -> &'a str {
+    let most = 1 << rng.below(13);
+    rng.pick(&words[..most]).map_or("", |word| word.as_str())
+}

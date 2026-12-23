@@ -1,0 +1,52 @@
+//! An ordered map from i64 to u64. `insert` builds maps from runs of N keys, `get` looks keys up in one, `remove` builds
+//! maps and takes the keys of a second run out again, `walk` goes over one in order. The file: N and the number of runs
+//! after the first, then the keys, all 8 bytes long.
+type Failure = Box<dyn std::error::Error>;
+
+fn main() -> Result<(), Failure> {
+    let usage = "usage: ordered insert|get|remove|walk FILE";
+    let mut args = std::env::args().skip(1);
+    let job = args.next().ok_or(usage)?;
+    let input = std::fs::read(args.next().ok_or(usage)?)?;
+    let (words, _) = input.as_chunks::<8>();
+    let (&[size, runs], keys) = words.split_first_chunk().ok_or("no size or no number of runs")?;
+    let size = usize::try_from(u64::from_le_bytes(size))?;
+    let runs = u64::from_le_bytes(runs);
+    let (first, rest) = keys.split_at_checked(size).ok_or("too few keys")?;
+    let mut sum = 0u64;
+    let map = filled(first, mut sum);
+    match job.as_str() {
+        "insert" => for run in rest.chunks(size) {
+            let made = filled(run, mut sum);
+            sum = sum.wrapping_add(made.len() as u64);
+        },
+        "get" => for key in rest {
+            sum = sum.rotate_left(1) ^ map.get(&i64::from_le_bytes(*key)).copied().unwrap_or(7);
+        },
+        "remove" => for run in rest.chunks(size + size / 2) {
+            let (keys, gone) = run.split_at_checked(size).ok_or("a run is cut off")?;
+            let mut map = filled(keys, mut sum);
+            for key in gone {
+                sum = sum.rotate_left(1) ^ map.remove(&i64::from_le_bytes(*key)).unwrap_or(7);
+            }
+            sum = sum.wrapping_add(map.len() as u64);
+        },
+        "walk" => for _ in 0..runs {
+            map.iter().for_each(|(key, value)| sum = sum.rotate_left(1) ^ key.cast_unsigned() ^ value);
+        },
+        _ => return Err(usage.into()),
+    }
+    println!("{sum}");
+    Ok(())
+}
+
+/// A key's value is its place in the run. One that comes twice keeps the later place.
+fn filled(keys: [[u8; 8]], mut sum: u64) -> own::BTreeMap<i64, u64, own::SharedAlloc<'static>> {
+    let mut map = own::BTreeMap::new_in(own::Heap::process().shared());
+    for (at, key) in keys.iter().enumerate() {
+        if let Some(before) = map.insert(i64::from_le_bytes(*key), at as u64) {
+            sum = sum.rotate_left(1) ^ before;
+        }
+    }
+    map
+}

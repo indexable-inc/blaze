@@ -302,9 +302,27 @@ pub fn emitMemchr(allocator: Allocator, code: *std.ArrayListUnmanaged(u32), page
 
 pub const Scalar = union(enum) { ordinary, dead, cnt, ctz, clz, cnt32, ctz32, clz32, rbit, rbit32, abs, ror32: u5 };
 
-pub fn emitScalar(a: Allocator, code: *std.ArrayListUnmanaged(u32), func: *const Function, src: Loc, dst: Loc, kind: Scalar) !void {
+pub fn emitScalar(a: Allocator, code: *std.ArrayListUnmanaged(u32), func: *const Function, src: Loc, dst: Loc, kind: Scalar, cssc: bool) !void {
     const rn = try emitLoadFromLoc(a, code, func, .native, src, SCR0);
     const rd = dstRegOr(dst, SCR0);
+    if (!cssc) switch (kind) {
+        // The zeros after the last one are those before the first one of the reversed word.
+        .ctz, .ctz32 => {
+            try code.appendSlice(a, if (kind == .ctz) &.{ enc.rbit(rd, rn), enc.clz(rd, rd) } else &.{ enc.rbitW(rd, rn), enc.clzW(rd, rd) });
+            return emitStoreToLoc(a, code, dst, rd);
+        },
+        // Only NEON counts ones here. No value lives in v0 between instructions.
+        .cnt, .cnt32 => {
+            try code.appendSlice(a, &.{
+                enc.precision(enc.fmovGprToD(0, rn), kind == .cnt32),
+                0x0e205800, // cnt v0.8b, v0.8b
+                0x0e31b800, // addv b0, v0.8b
+                enc.umovW_B0(rd, 0),
+            });
+            return emitStoreToLoc(a, code, dst, rd);
+        },
+        else => {},
+    };
     try code.append(a, switch (kind) {
         .cnt => enc.cnt(rd, rn),
         .ctz => enc.ctz(rd, rn),

@@ -2,8 +2,8 @@
 
 These are benchmark inputs. No timings or compilation results yet. Each pair uses
 the same read-only byte slice. The assembly takes its address in x0 and byte count
-in x1 and returns the answer in x0. The [standalone driver](/compiler/tools/dev/bench/lastcall.rs) contains all nine kernels.
-Build the file with Blaze at speed optimization on Apple silicon. Its default
+in x1 and returns the answer in x0. The [standalone driver](/compiler/tools/dev/bench/lastcall/src/main.bl) contains all nine kernels.
+Build the folder `compiler/tools/dev/bench/lastcall` with Blaze at speed optimization on Apple silicon. Its default
 run checks the short inputs. After inspecting recursion, pass `--long` for
 full inputs and timing. Each TSV row gives machine, input, variant, median
 nanoseconds, total bytes per sample and checksum. Use external profiling

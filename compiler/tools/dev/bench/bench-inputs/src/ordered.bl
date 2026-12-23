@@ -1,0 +1,63 @@
+//! Keys for an ordered map: N, the number of runs, then the keys, 8 bytes each. A run is what one map gets.
+const SIZE: u64 = 200_000;
+
+/// Maps of 200,000 random keys. One key in a hundred comes a second time.
+fn insert(scale: u64) -> Vec<u8> {
+    let size = if scale == 0 { 1 } else { SIZE };
+    let mut rng = rng::SplitMix64::new(11);
+    let mut keys = Vec::new();
+    for _ in 0..=scale * 10 { fresh(mut rng, size, mut keys); }
+    file(size, scale * 10, keys)
+}
+
+/// One map, then twenty times as many keys to look up. One in five is not there.
+fn get(scale: u64) -> Vec<u8> {
+    let size = if scale == 0 { 1 } else { SIZE };
+    let mut rng = rng::SplitMix64::new(12);
+    let mut keys = Vec::new();
+    fresh(mut rng, size, mut keys);
+    for _ in 0..scale * 20 * size {
+        let key = if rng.below(5) == 0 { rng.next_u64() } else { keys[rng.below(size) as usize] };
+        keys.push(key);
+    }
+    file(size, scale * 20, keys)
+}
+
+/// A run is 200,000 keys to insert and then half of them, in another order, to remove.
+fn remove(scale: u64) -> Vec<u8> {
+    let size = if scale == 0 { 2 } else { SIZE };
+    let mut rng = rng::SplitMix64::new(13);
+    let mut keys = Vec::new();
+    fresh(mut rng, size, mut keys);
+    for _ in 0..scale * 8 {
+        let start = keys.len();
+        fresh(mut rng, size, mut keys);
+        let mut gone = keys[start..].to_vec();
+        for at in 0..size / 2 {
+            gone.swap(at as usize, (at + rng.below(size - at)) as usize);
+            keys.push(gone[at as usize]);
+        }
+    }
+    file(size, scale * 8, keys)
+}
+
+/// One map, walked 400 times.
+fn walk(scale: u64) -> Vec<u8> {
+    let size = if scale == 0 { 1 } else { SIZE };
+    let mut keys = Vec::new();
+    fresh(mut rng::SplitMix64::new(14), size, mut keys);
+    file(size, scale * 400, keys)
+}
+
+fn fresh(mut rng: rng::SplitMix64, size: u64, mut keys: Vec<u64>) {
+    let start = keys.len();
+    for _ in 0..size {
+        let made = (keys.len() - start) as u64;
+        let key = if made != 0 && rng.below(100) == 0 { keys[start + rng.below(made) as usize] } else { rng.next_u64() };
+        keys.push(key);
+    }
+}
+
+fn file(size: u64, runs: u64, keys: [u64]) -> Vec<u8> {
+    [size, runs].iter().chain(&keys).flat_map(|word| word.to_le_bytes()).collect()
+}

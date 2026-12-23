@@ -1,0 +1,12 @@
+//! The content of a Zstandard file: every block decoded, the checksum of the content checked.
+type Failure = Box<dyn std::error::Error>;
+
+fn main() -> Result<(), Failure> {
+    let name = std::env::args().nth(1).ok_or("usage: zstd FILE")?;
+    let input = std::fs::read(move name)?;
+    let heap = own::Heap::process().shared();
+    let limits = zstd::ZstdLimits { most_output_bytes: 1 << 30, ..zstd::ZstdLimits::SHIPPED };
+    let output = zstd::decompress_in(&input, limits, heap)?;
+    std::io::Write::write_all(mut std::io::stdout(), output.as_slice())?;
+    Ok(())
+}
