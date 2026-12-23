@@ -85,7 +85,13 @@ fn segments(p: *P, mode: Mode) E!void {
             const fish = p.tag() == .colon_colon and (lt(p.peek(1)) or (mode == .ty and p.peek(1) == .l_paren));
             if (fish) _ = p.bump();
             if (fish or mode == .ty or captured(p, 0)) {
-                if (lt(p.tag())) args = try angles(p) else if (p.tag() == .l_paren) args = try parens(p);
+                if (lt(p.tag())) {
+                    args = try angles(p);
+                } else if (p.tag() == .l_paren) {
+                    // `Name(field: T)` ends the path before the group. A later macro
+                    // arm can match the two separately. `Fn(m::T)` stays one path.
+                    if (fish or !p.identAt(1) or p.peek(2) != .colon) args = try parens(p);
+                }
             }
         }
         try p.push(try p.add(name, .{ .segment = .{ .args = args } }));
