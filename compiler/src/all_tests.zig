@@ -164,6 +164,7 @@ comptime {
     _ = @import("project/library_names.zig");
     _ = @import("project/live.zig");
     _ = @import("project/live_session_test.zig");
+    _ = @import("project/package.zig");
     _ = @import("project/passed.zig");
     _ = @import("project/program_image.zig");
     _ = @import("project/recheck.zig");
