@@ -5,6 +5,10 @@ date: 2026-11-09
 ---
 # Compile-time reflection (`comptime`)
 
+This serves [the goal](../../philosophy.md#the-goal) twice. One generic body replaces a derive or an impl
+written for each type, so there is less to write and to get wrong. It is unrolled into plain field code,
+so the optimizer sees no reflection. The cost is new syntax, and code made again for each type.
+
 From `blaze-2026.11` onward, [`BlazeEdition::denies_macros()`](edition.md#safe-by-default)
 bans `macro_rules!` and procedural macros. `blaze::no_macros_in_blaze_edition` flags
 `macro_rules!` and proc-macro definitions. [Expansion](proc-macros.md) rejects user
