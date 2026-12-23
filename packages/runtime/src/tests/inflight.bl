@@ -9,15 +9,15 @@
 
 use std::time::Duration;
 
-use blaze_core::{sim::Faults, wait::Deadline};
-use blaze_sim::{Config, Tape};
+use blaze_core::wait::Deadline;
+use blaze_sim::{Broke, Config, Tape};
 
-use super::{check, control, path, root};
+use super::{control_case, path, root};
 use blaze_int::Int;
 use crate::{
     Cx, Plant,
     fs::{File, ReadWrite},
-    io::{Io, Limits, SimWorld},
+    io::{Io, Limits},
 };
 
 #[derive(Clone, Copy, Debug)]
@@ -49,23 +49,16 @@ fn plan(tape: &Tape) -> Plan {
     Plan { seed, latency_us, ops }
 }
 
-fn run(plan: &Plan, plant: Plant) -> Result<(), String> {
-    let mut world = SimWorld::new(plan.seed, Limits::USUAL);
-    world.faults = Faults { max_latency: Duration::from_micros(plan.latency_us), ..Faults::default() };
-    let io = Io::planted(world, plant);
+fn run(plan: &Plan, plant: Plant) -> Result<(), Broke> {
+    let (io, fs) = crate::simtest::planted_disk(plan.seed, Some(plan.latency_us), plant);
     let cx = root(&io);
-    let dir = crate::fs::Fs::need(&io).map_err(|e| format!("harness: {e}"))?.open_dir(&cx, &path("data")).map_err(|e| format!("harness: {e}"))?;
-    let file = match dir.create(&cx, &path("f")) {
-        Ok(file) => file,
-        Err(error) => return Err(format!("harness: {error}")),
-    };
+    let dir = fs.open_dir(&cx, &path("data"))?;
+    let file = dir.create(&cx, &path("f"))?;
     let checked = ops(plan, &io, &cx, &file);
     let closed = file.close_synced(&cx).map(|_| ());
-    match (checked, closed) {
-        (Err(why), _) => Err(why),
-        (Ok(()), Ok(())) => Ok(()),
-        (Ok(()), Err(error)) => Err(format!("harness: close: {error}")),
-    }
+    checked?;
+    closed?;
+    Ok(())
 }
 
 /// How long a cancel waits for its op's end: the later of the context's deadline and
@@ -79,7 +72,7 @@ fn contents(io: &Io, file: &File<ReadWrite>) -> Vec<u8> {
     io.with_sim(|sim| sim.contents(file.name())).unwrap_or_default()
 }
 
-fn ops(plan: &Plan, io: &Io, cx: &Cx, file: &File<ReadWrite>) -> Result<(), String> {
+fn ops(plan: &Plan, io: &Io, cx: &Cx, file: &File<ReadWrite>) -> Result<(), Broke> {
     let mut model: Vec<u8> = Vec::new();
     for (at, &op) in plan.ops.iter().enumerate() {
         let start = usize::try_from(op.at).expect("offset at most 48");
@@ -100,24 +93,24 @@ fn ops(plan: &Plan, io: &Io, cx: &Cx, file: &File<ReadWrite>) -> Result<(), Stri
             if let Ok(read) = ended {
                 let want = model.get(start..).map_or(&[][..], |rest| &rest[..rest.len().min(op.len)]);
                 if buf[..read] != *want {
-                    return Err(format!("op {at} ({op:?}): read {:?}, but the file holds {want:?} there", &buf[..read]));
+                    return Err(Broke::Oracle(format!("op {at} ({op:?}): read {:?}, but the file holds {want:?} there", &buf[..read])));
                 }
             }
         }
         let in_flight = io.in_flight();
         if in_flight != 0 {
-            return Err(format!("op {at} ({op:?}) returned with {in_flight} effects still in the driver"));
+            return Err(Broke::Oracle(format!("op {at} ({op:?}) returned with {in_flight} effects still in the driver")));
         }
         let now = contents(io, file);
         if now != model {
-            return Err(format!("op {at} ({op:?}): the file holds {now:?}, not {model:?}"));
+            return Err(Broke::Oracle(format!("op {at} ({op:?}): the file holds {now:?}, not {model:?}")));
         }
         // The world moves on: whatever was still in flight would land now.
         io.with_sim(|sim| sim.advance(Duration::from_secs(1)));
         io.poll(Deadline::PASSED);
         let later = contents(io, file);
         if later != now {
-            return Err(format!("op {at} ({op:?}): after it returned the file went from {now:?} to {later:?}"));
+            return Err(Broke::Oracle(format!("op {at} ({op:?}): after it returned the file went from {now:?} to {later:?}")));
         }
     }
     Ok(())
@@ -128,10 +121,10 @@ fn ops(plan: &Plan, io: &Io, cx: &Cx, file: &File<ReadWrite>) -> Result<(), Stri
 /// what the model says then and once the world has moved on.
 #[test]
 fn a_finished_op_never_lands_later() {
-    blaze_sim::check(Config::cases(150), |tape| check(plan(tape), run));
+    blaze_sim::check(Config::cases(150), |tape| blaze_sim::case(plan(tape), Plant::None, run));
 }
 
 #[test]
 fn the_oracle_catches_a_cancel_that_skips_its_wait() {
-    control(Plant::CancelSkipsWait, plan, run);
+    control_case(Plant::CancelSkipsWait, plan, run);
 }
