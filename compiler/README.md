@@ -19,6 +19,7 @@ Use Zig 0.17.1. The build refuses other versions and says where to look.
 | Try it on a project | `zig build run -- check <dir>` |
 | Compile one file to a program | `zig build run -- mono <file.rs> -o <out>` |
 | Score the front end over real crates | `zig build ladder -- <dir> --rung=<rung>` |
+| Time a [one-function edit](#one-edit-through-changed-output) | `BLAZE_JOBS=1 zig build ladder -- --edit-output BLAZE NEW_DIR` |
 | Files no program or suite imports | `dev reach` |
 | Files only the suites import | `dev reach main.zig ladder_main.zig` |
 
@@ -73,6 +74,30 @@ the key causes a mismatch.
 A filter that names no test fails the run. The count includes about 30 unnamed import tests. A new file
 with tests needs its line in `src/all_tests.zig` (the test there prints the missing line) or
 `src/bench_tests.zig`, and the namespace list in `build.zig` must select it.
+
+## One edit through changed output
+
+From `compiler/`, build a trusted compiler and run the fixed fixture in a new directory.
+
+```sh
+git rev-parse HEAD
+zig build user ladder-dev
+work=$(mktemp -d)
+BLAZE_JOBS=1 zig-out/bin/blaze-ladder-dev --edit-output "$PWD/zig-out/bin/blaze-user" "$work/project"
+```
+
+The [benchmark](src/ladder/commands.zig) writes a two-function Rust program that prints
+`answer()`. After checking the initial result of 1000, it runs 11 pairs. Each pair runs
+the same source, then changes only the number in `answer` and requires the next number
+on stdout. A failed process or stale output invalidates the run. No corpus code runs.
+
+Each sample includes starting `blaze run`, compilation or lookup, running the program
+and collecting output through process exit. Edit samples also include rewriting the
+file. The directory starts empty. The normal compiler store and OS file cache persist.
+The first invocation is reported separately. These are single-user wall times. They
+do not measure cache hit rates or predict savings across agents.
+
+[The benchmark guide](/packages/site-web/guides/benchmarks.md) has a dated measurement and the commands that repeat it.
 
 ## How source becomes a program
 

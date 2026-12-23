@@ -52,7 +52,10 @@ const Job = struct {
     }
 
     fn download(job: Job, a: A, io: Io, dir: Io.Dir, src: S, client: *fetch.Client, path: S, checksum: S) !void {
-        const uri = try fmt(a, "https://static.crates.io/crates/{s}/{s}", .{ job.name, path });
+        const uri = if (client.mirror) |m|
+            try m.archive(a, job.name, job.key[job.name.len + 1 ..], checksum)
+        else
+            try fmt(a, "https://static.crates.io/crates/{s}/{s}", .{ job.name, path });
         const bytes = try client.get(a, uri);
         try verify(bytes, checksum);
         var part = try dir.createFileAtomic(io, path, .{ .replace = true });
@@ -64,6 +67,7 @@ const Job = struct {
 };
 
 const Batch = struct {
+    mirror: ?fetch.Mirror = null,
     jobs: []Job,
     dir: Io.Dir,
     src: S,
@@ -72,6 +76,7 @@ const Batch = struct {
 
     fn work(b: *Batch) Io.Cancelable!void {
         var client = fetch.Client.init(std.heap.smp_allocator, b.io);
+        client.mirror = b.mirror;
         defer client.deinit();
         var scratch = std.heap.ArenaAllocator.init(std.heap.smp_allocator);
         defer scratch.deinit();
@@ -104,12 +109,25 @@ pub fn install(a: A, io: Io, base: S, src: S, cache: *Cache, keys: []const S, w:
         };
     }
     var batch: Batch = .{ .jobs = jobs, .io = io, .src = src, .dir = dir };
+    var scratch = std.heap.ArenaAllocator.init(a);
+    defer scratch.deinit();
+    if (cache.mirror) |mirror| {
+        const arena = scratch.allocator();
+        var client = fetch.Client.init(a, io);
+        defer client.deinit();
+        client.mirror = mirror;
+        const data = try client.get(arena, try fmt(arena, "{s}config.json", .{mirror.base}));
+        const config = try std.json.parseFromSliceLeaky(struct { dl: S }, arena, data, .{ .ignore_unknown_fields = true });
+        batch.mirror = mirror;
+        batch.mirror.?.dl = config.dl;
+    }
     var group: Io.Group = .init;
     defer group.cancel(io);
     for (0..@min(12, jobs.len)) |_| group.async(io, Batch.work, .{&batch});
     try group.await(io);
     var failed: usize = 0;
     for (jobs) |job| if (job.failure) |err| {
+        if (err == error.RegistryUnauthorized or err == error.RegistryForbidden) return err;
         failed += 1;
         if (failed <= 20) try w.print("fetch {s} {s}\n", .{ job.key, @errorName(err) });
     };

@@ -1,6 +1,6 @@
 # Native host
 
-Run `dev host` on an AC-powered Mac. This builds the
+Run `dev host` on an AC-powered Mac. The `host-fixture` build step supplies the same command shim and macro library that ship with Blaze. The test builds the
 supervisor and two private Rust libraries, runs the filtered tests with
 `BLAZE_HOST_FIXTURE`, measures first-byte latency and wire throughput, and cross-compiles the Linux
 worker. The supervised fixture skips without the temporary tree.
@@ -15,10 +15,14 @@ fresh private output directory. The supervisor spawns itself with a clean
 environment. The child confines itself before loading the library, including
 its initializers. Commands and arbitrary executables have no grant.
 
-`Image.program` marks an image that is an executable with `main` instead of a
-library. The worker applies the same rules, then replaces itself
-with exactly that image. `Program.library` is the one library it may open. `Program.tools` lets it start
-our shims, which only ask the driver, and what it compiled itself: see "Programs that a script starts". Memory,
+The trusted runtime selects one executable profile before launching a worker. A build script uses
+ordinary `Command::new` and file APIs. Its source cannot select the backend or grant access.
+`Program.script` with no tools denies child commands. With pinned tools it permits the shims
+and programs built below OUT_DIR. `Program.macro_library` opens one library and grants no commands.
+The workers reject combined profiles. The OS enforces the sandbox even when a shim answers locally.
+See "Programs that a script starts" for the command implementations.
+
+Memory,
 processes and processor time count the script with every process it started, and all of them end with it. The
 supervisor knows them by a name in their profile, which nothing can leave (`ours` in `worker.c`); a process group can
 be left. It samples, so processor time misses a process that lives under 2 ms. The driver gives every limit (`Limits`), and
