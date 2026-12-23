@@ -131,6 +131,7 @@ pub const Active = struct {
         if (reply.status == .ok) {
             self.compiler.heat.record(proposal.layout, reply.samples);
             self.compiler.commit();
+            if (reply.samples.len != 0) self.compiler.heat.save(self.compiler.io, Io.Dir.cwd()) catch {};
         }
         if (reply.depth != self.compiler.depth) return error.HostFrame;
         return reply;

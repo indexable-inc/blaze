@@ -1177,6 +1177,12 @@ pub fn make(a: A, io: Io, home: S, lib: ?*Library, o: BuildOptions, workers: *po
                 return .{ .status = 2 };
             },
         };
+        const live_file = try std.fs.path.join(a, &.{ o.dir, ".blaze", "live-samples" });
+        const live: ?S = Io.Dir.cwd().readFileAlloc(io, live_file, a, .limited(8192)) catch null;
+        if (live) |window| optimization.counts = if (optimization.counts) |manual|
+            try std.mem.concat(a, u8, &.{ manual, "\n", window })
+        else
+            window;
         optimization.project_samples = optimization.counts != null;
     }
     var built: Built = .{ .what = try optimization.identity(a, try o.identity(a, target)) };

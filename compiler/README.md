@@ -35,6 +35,11 @@ The converter checks the image UUID. The rows carry the sample count, body diges
 You can concatenate converted reports. Matching counts add with saturation.
 
 Directory builds with `--opt speed` read that file once and include its digest in the build key.
+On Apple silicon, a live session in a package directory also saves its latest 256 samples in
+`.blaze/live-samples`. A successful cell contributes at most 256 samples, taken every 10 ms
+of user CPU time. Three hits on a body select speed optimization for the next cell containing
+that body. Old pointers continue to refer to the images that created them.
+Speed builds combine the latest session window with imported reports.
 Unmatched bodies and zero counts leave the compiler's estimates intact. Use `--profile none`
 to ignore project samples or `--profile FILE` to require an exact program match, including
 zero counts as cold. Generating a map also ignores project samples.
