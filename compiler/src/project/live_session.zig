@@ -327,7 +327,7 @@ const cli_prelude = common ++ "\n" ++
     \\    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| __blaze_body(slots, report, mut complete)));
     \\    let out = unsafe { &mut *report };
     \\    let code = out.finish(move result, complete, __blaze_success());
-    \\    if out.complete() && std::__blaze_effects::finish(out).is_err() { out.failed(); }
+    \\    out.effects(&std::__blaze_effects::take());
     \\    code
     \\}
 ;

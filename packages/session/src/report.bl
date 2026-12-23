@@ -22,7 +22,46 @@ impl Write for Report {
     }
 }
 
+fn length(mut out: impl Write, n: u32) -> fmt::Result {
+    for shift in (0..8).rev() {
+        let digit = ((n >> (4 * shift)) & 15) as usize;
+        out.write_char(b"0123456789abcdef"[digit] as char)?;
+    }
+    Ok(())
+}
+
+// Each record counts forwards in UTF-8 bytes. The trailer counts backwards
+// from the end of the report so a sample never needs a sentinel.
+fn trailer(mut out: impl Write, log: &[(char, String, Option<String>)]) -> fmt::Result {
+    let mut bytes = 0u32;
+    for (tag, target, grant) in log {
+        let tag = if grant.is_some() { tag.to_ascii_uppercase() } else { *tag };
+        let grant = grant.as_deref().unwrap_or("");
+        let n = u32::try_from(target.len()).map_err(|_| fmt::Error)?;
+        let m = u32::try_from(grant.len()).map_err(|_| fmt::Error)?;
+        bytes = bytes.checked_add(17).and_then(|k| k.checked_add(n))
+            .and_then(|k| k.checked_add(m)).ok_or(fmt::Error)?;
+        out.write_char(tag)?;
+        length(mut out, n)?;
+        length(mut out, m)?;
+        out.write_str(target)?;
+        out.write_str(grant)?;
+    }
+    length(mut out, bytes)
+}
+
+#[test]
+fn effect_counts_are_bytes() {
+    let mut out = String::new();
+    trailer(mut out, &[('r', String::from("é"), None)]).unwrap();
+    assert_eq!(out, "r0000000200000000é00000013");
+}
+
 impl Report {
+    pub fn effects(mut self, log: &[(char, String, Option<String>)]) {
+        if self.complete() && trailer(mut self, log).is_err() { self.failed(); }
+    }
+
     pub fn failed(mut self) {
         self.len = self.capacity.saturating_add(1);
     }

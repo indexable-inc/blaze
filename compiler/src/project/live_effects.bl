@@ -2,7 +2,7 @@
 // image. Never send this channel to either of the program's streams.
 #[doc(hidden)]
 pub mod __blaze_effects {
-    use crate::{fmt, io, path::Path, string::String, sync::Mutex, vec::Vec};
+    use crate::{io, path::Path, string::String, sync::Mutex, vec::Vec};
 
     pub(crate) enum Act { Read, Write, Create, Remove, Connect, Listen, Env, Start }
     struct Effect { act: Act, target: String, grant: Option<String> }
@@ -48,36 +48,17 @@ pub mod __blaze_effects {
         String::from(host) + ":" + crate::string::ToString::to_string(&port).as_str()
     }
 
-    fn length(out: &mut impl fmt::Write, n: u32) -> fmt::Result {
-        for shift in (0..8).rev() {
-            let digit = ((n >> (4 * shift)) & 15) as usize;
-            out.write_char(b"0123456789abcdef"[digit] as char)?;
-        }
-        Ok(())
-    }
-
-    // Count forwards by UTF-8 byte length. The last field gives the number
-    // of bytes to step back from the end of the report to the first effect.
-    pub fn finish(out: &mut impl fmt::Write) -> fmt::Result {
+    // std cannot depend on the session. Return owned records and let the
+    // 2027 package choose the representation sent to the host.
+    pub fn take() -> Vec<(char, String, Option<String>)> {
         let log = crate::mem::take(&mut *LOG.lock().unwrap_or_else(|p| p.into_inner()));
-        let mut bytes = 0usize;
-        for item in log {
+        log.into_iter().map(|item| {
             let tag = match item.act {
                 Act::Read => 'r', Act::Write => 'w', Act::Create => 'c', Act::Remove => 'd',
                 Act::Connect => 'n', Act::Listen => 'l', Act::Env => 'e',
                 Act::Start => 's',
             };
-            let tag = if item.grant.is_some() { tag.to_ascii_uppercase() } else { tag };
-            let grant = item.grant.as_deref().unwrap_or("");
-            let size = item.target.len().saturating_add(grant.len()).saturating_add(17);
-            bytes = bytes.saturating_add(size);
-            if bytes > u32::MAX as usize { return Err(fmt::Error); }
-            out.write_char(tag)?;
-            length(out, item.target.len() as u32)?;
-            length(out, grant.len() as u32)?;
-            out.write_str(&item.target)?;
-            out.write_str(grant)?;
-        }
-        length(out, bytes as u32)
+            (tag, item.target, item.grant)
+        }).collect()
     }
 }
