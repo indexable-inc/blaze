@@ -37,7 +37,7 @@ pub fn metadata(c: anytype, e: E, x: @FieldType(hir.Node, "field"), base: T) !?T
     // A payload loop binds the field borrow directly, without a separate key.
     const l = c.table.loops.find(base) orelse blk: {
         if (c.ts.tag(base) != .ref) return null;
-        const subject = c.ts.field(base, .ref, .ty);
+        const subject = c.table.shallow(c.ts.field(base, .ref, .ty));
         for (c.table.loops.items.items) |*candidate| {
             if (candidate.payload and candidate.value == subject) break :blk candidate;
         }
