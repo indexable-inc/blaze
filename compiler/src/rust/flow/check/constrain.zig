@@ -1966,6 +1966,8 @@ pub fn Constraints(comptime Q: type) type {
                     if (index >= items.len) return error.GapRegionField;
                     break :blk items[index].term();
                 },
+                // An `x.[f]` of a type parameter. Its type depends on the loop, and has no region that the parameter hides.
+                .param => return if (erased) |known| try s.land(known, .unknown) else error.GapRegionField,
                 else => return error.GapRegionField,
             };
             try s.fields.put(s.a, key, out);
