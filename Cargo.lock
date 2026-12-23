@@ -1220,7 +1220,6 @@ dependencies = [
 name = "blaze-kv"
 version = "0.0.0"
 dependencies = [
- "blaze-core",
  "blaze-hex",
  "blaze-ids",
  "blaze-mem",

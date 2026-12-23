@@ -22,7 +22,6 @@ blaze-reflect.workspace = true
 blaze-runtime.workspace = true
 
 [dev-dependencies]
-blaze-core = { workspace = true, features = ["testing"] }
 blaze-own = { workspace = true, features = ["testing"] }
 blaze-runtime = { workspace = true, features = ["testing"] }
 blaze-sim.workspace = true
