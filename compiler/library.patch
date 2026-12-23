@@ -1,10 +1,10 @@
 diff --git a/DIGEST b/DIGEST
 new file mode 100644
-index 0000000000000000000000000000000000000000..c651a65f0d44507675a6b1745751639a298c6758
+index 0000000000000000000000000000000000000000..9c6044abc860b8b4353e3e19bfa63667ed6554c2
 --- /dev/null
 +++ b/DIGEST
 @@ -0,0 +1 @@
-+e08ffa1140d4f1d1ae3f982e6ec16e5b864cd2693056958600f3b3b710e2391f
++2f535483a9fede76876cf0cf290979d8f2790d4b0911168ffb239a8f8715f885
 diff --git a/UPSTREAM b/UPSTREAM
 new file mode 100644
 index 0000000000000000000000000000000000000000..bf322db7f5e41dd9c56e4f63bce001c58027e184
@@ -3649,7 +3649,7 @@ index d8e018bde7471326c44ce8481d524f42500e377c..cc75e1ed41d67b9c7992045a0703cb64
          }
      }
 diff --git a/test/src/lib.rs b/test/src/lib.rs
-index eea136c450121d8a95f595ba52496129a796e6ba..888e3a3e4401df2f79257eed896ded1f269653ed 100644
+index eea136c450121d8a95f595ba52496129a796e6ba..a90ff51428fd41ab0320b5d38a2691fd8726ea87 100644
 --- a/test/src/lib.rs
 +++ b/test/src/lib.rs
 @@ -25,6 +25,7 @@
@@ -3687,7 +3687,37 @@ index eea136c450121d8a95f595ba52496129a796e6ba..888e3a3e4401df2f79257eed896ded1f
      let tests = TestList::new(tests, TestListOrder::Sorted);
      test_main_inner(&args, tests, None)
  }
-@@ -723,7 +730,9 @@ fn run_test_in_process(
+@@ -376,6 +383,9 @@ where
+         RunStrategy::InProcess
+     };
+ 
++    // Keep tests sharing mutable memory in harness order. A world cannot
++    // see another world's pending notification.
++    let mut active_groups: Vec<(TestId, u32)> = Vec::new();
+     let mut running_tests: TestMap = HashMap::default();
+     let mut timeout_queue: VecDeque<TimeoutEntry> = VecDeque::new();
+ 
+@@ -429,6 +439,11 @@ where
+     } else {
+         while pending > 0 || !remaining.is_empty() {
+             while pending < concurrency && !remaining.is_empty() {
++                let (next, test) = remaining.front().unwrap();
++                if let Some(group) = unchanged::group(test.desc.name.as_slice()) {
++                    if active_groups.iter().any(|entry| entry.1 == group) { break; }
++                    active_groups.push((*next, group));
++                }
+                 let (id, test) = remaining.pop_front().unwrap();
+                 let timeout = time::get_default_test_timeout();
+                 let desc = test.desc.clone();
+@@ -469,6 +484,7 @@ where
+             let mut completed_test = res.unwrap();
+             let running_test = running_tests.remove(&completed_test.id).unwrap();
+             running_test.join(&mut completed_test);
++            active_groups.retain(|entry| entry.0 != completed_test.id);
+ 
+             let fail_fast = match completed_test.result {
+                 TrIgnored | TrOk | TrBench(_) => false,
+@@ -723,7 +739,9 @@ fn run_test_in_process(
      }
  
      let start = report_time.then(Instant::now);
@@ -3699,10 +3729,10 @@ index eea136c450121d8a95f595ba52496129a796e6ba..888e3a3e4401df2f79257eed896ded1f
          TestExecTime(duration)
 diff --git a/test/src/unchanged.rs b/test/src/unchanged.rs
 new file mode 100644
-index 0000000000000000000000000000000000000000..c39b7a06e4c40aea6492ec72fe8a060d7c641189
+index 0000000000000000000000000000000000000000..7a995c46987e2a6cef696badcfd445e3410d1419
 --- /dev/null
 +++ b/test/src/unchanged.rs
-@@ -0,0 +1,62 @@
+@@ -0,0 +1,76 @@
 +//! `blaze test` runs only the tests that can do something else than when they last passed. It names a folder in
 +//! `BLAZE_TESTS`: `leave` has a line for each test that needs no run, and `log` gets a line for each that ran.
 +
@@ -3714,6 +3744,13 @@ index 0000000000000000000000000000000000000000..c39b7a06e4c40aea6492ec72fe8a060d
 +
 +const VARIABLE: &str = "BLAZE_TESTS";
 +static FOLDER: OnceLock<PathBuf> = OnceLock::new();
++static GROUPS: OnceLock<Vec<(String, u32)>> = OnceLock::new();
++
++pub(crate) fn group(name: &str) -> Option<u32> {
++    let groups = GROUPS.get()?;
++    let index = groups.binary_search_by(|entry| entry.0.as_str().cmp(name)).ok()?;
++    Some(groups[index].1)
++}
 +
 +/// Those of `tests`, sorted by name, that have to run, or none where nobody asked. No test sees the variable.
 +pub(crate) fn rest<'a>(tests: &[&'a TestDescAndFn]) -> Option<Vec<&'a TestDescAndFn>> {
@@ -3725,6 +3762,13 @@ index 0000000000000000000000000000000000000000..c39b7a06e4c40aea6492ec72fe8a060d
 +        process::exit(super::ERROR_EXIT_CODE.into())
 +    });
 +    let fixed = fs::read_to_string(folder.join("fixed")).expect("cannot read fixed test names");
++    let groups = fs::read_to_string(folder.join("groups")).expect("cannot read test groups");
++    let mut shared = Vec::new();
++    for line in groups.lines() {
++        let (group, name) = line.split_once(' ').unwrap();
++        shared.push((name.to_owned(), group.parse::<u32>().unwrap()));
++    }
++    GROUPS.set(shared).expect("called once");
 +    let mut vars: Vec<_> = env::vars_os()
 +        .filter(|(k, _)| k.as_encoded_bytes().starts_with(b"CARGO_"))
 +        .collect();

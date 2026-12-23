@@ -206,6 +206,15 @@ pub fn tell(a: A, io: Io, program: S, selection: ?Plan, folder: S, retries: *con
     for (r.tests) |t| if (t.fixed) try out.print(a, "{s}\n", .{t.path});
     try Io.Dir.cwd().writeFile(io, .{ .sub_path = try std.fs.path.join(a, &.{ folder, "fixed" }), .data = out.items });
     out.clearRetainingCapacity();
+    // A wait on shared memory (e.g. a static OnceLock) can otherwise need
+    // a wake from a different world. Include real tests in the same group.
+    var groups: std.AutoHashMapUnmanaged(u32, void) = .empty;
+    for (r.tests) |t| if (t.fixed) if (t.group) |g| try groups.put(a, g, {});
+    for (r.tests) |t| if (t.group) |g| {
+        if (groups.contains(g)) try out.print(a, "{d} {s}\n", .{ g, t.path });
+    };
+    try Io.Dir.cwd().writeFile(io, .{ .sub_path = try std.fs.path.join(a, &.{ folder, "groups" }), .data = out.items });
+    out.clearRetainingCapacity();
     if (selection) |p| for (r.tests, p.leave) |t, leave| if (leave) try out.print(a, "{s}\n", .{t.path});
     if (retries.done.count() != 0) for (r.tests) |t| {
         if (retries.done.contains(t.path)) try out.print(a, "{s}\n", .{t.path});
