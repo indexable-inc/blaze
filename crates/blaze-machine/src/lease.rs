@@ -278,7 +278,8 @@ impl<'io, const WORDS: usize> BufferRing<'io, WORDS> {
     /// Number of Rx buffer slots currently free in the ring.
     #[inline]
     pub const fn available(&self) -> u16 {
-        self.count - self.outstanding
+        // Only acquisition increases outstanding, and it stops at count.
+        self.count.abs_diff(self.outstanding)
     }
 
     /// Reports whether `buf_id` is currently leased out.
@@ -295,34 +296,34 @@ impl<'io, const WORDS: usize> BufferRing<'io, WORDS> {
 
     /// Acquires one free Rx buffer slot from the ring for a completion of `len` bytes.
     pub fn acquire_for_rx(&mut self, len: u32) -> Result<LeasedBuf<'io>, LeaseError> {
-        if self.outstanding >= self.count {
+        let outstanding = self.outstanding;
+        if outstanding >= self.count {
             return Err(LeaseError::RingEmpty);
         }
-        let total = usize::from(self.count);
-        // A nonempty ring has 1..=1024 active words, bounded by with_words.
-        let words = total.div_ceil(64);
-        let start = usize::from(self.next_word) % words;
-        for offset in 0..words {
-            let w = (start + offset) % words;
-            let base = w * 64;
-            let valid_mask = if total - base >= 64 {
-                u64::MAX
+        let next_count = outstanding + 1;
+        let words = self.count.div_ceil(64);
+        let start = self.next_word;
+        if start >= words {
+            return Err(LeaseError::InconsistentSlots);
+        }
+        for w in (start..words).chain(0..start) {
+            let valid_mask = if w == self.count / 64 {
+                !(u64::MAX << (self.count % 64))
             } else {
-                let rem = total - base;
-                (1u64 << rem) - 1
+                u64::MAX
             };
-            let slot = self.in_flight_bits.get_mut(w).ok_or(LeaseError::InconsistentSlots)?;
+            let slot = self.in_flight_bits.get_mut(usize::from(w))
+                .ok_or(LeaseError::InconsistentSlots)?;
             let free_mask = valid_mask & !*slot;
             if free_mask != 0 {
-                let Ok(bit) = usize::try_from(free_mask.trailing_zeros()) else {
+                let Ok(bit) = u16::try_from(free_mask.trailing_zeros()) else {
                     return Err(LeaseError::InconsistentSlots);
                 };
-                let Ok(id) = u16::try_from(base + bit) else {
-                    return Err(LeaseError::InconsistentSlots);
-                };
-                *slot |= 1u64 << bit;
-                self.outstanding += 1;
-                self.next_word = id / 64;
+                // At most 1024 words. The word and bit occupy disjoint parts of the id.
+                let id = (w << 6) | bit;
+                *slot |= 1u64 << (id % 64);
+                self.outstanding = next_count;
+                self.next_word = w;
                 return Ok(LeasedBuf {
                     ring_id: self.ring_id,
                     group: self.group,
@@ -427,4 +428,23 @@ impl<'io, const WORDS: usize> Handler<ReturnBuf<'io>> for BufferRing<'io, WORDS>
         let res = self.release(request);
         Ok(deliver(Perform::Answered(res)))
     }
+}
+
+#[cfg(test)]
+#[test]
+fn partial_word_wraps_to_an_earlier_free_slot() {
+    use crate::must_ok;
+
+    with_brand(|brand| {
+        let mut ring = must_ok(BufferRing::<2>::with_words(RingGroupId(1), 65, brand));
+        ring.next_word = 1;
+        let last = must_ok(ring.acquire_for_rx(1));
+        let first = must_ok(ring.acquire_for_rx(1));
+        assert_eq!(last.buf_id(), RingBufId(64));
+        assert_eq!(first.buf_id(), RingBufId(0));
+        assert_eq!(ring.available(), 63);
+        must_ok(ring.release(first.into_return()));
+        must_ok(ring.release(last.into_return()));
+        assert_eq!(ring.available(), 65);
+    });
 }

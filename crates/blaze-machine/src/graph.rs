@@ -507,11 +507,11 @@ pub fn verify_graph_with_terminals_planted<P: Planted<GraphPlant>>(
     // Pass 4: Bounded `CancelCleanup` chain termination check.
     // Peel sinks in reverse topological order. A state left with successors
     // can reach a cycle, independently of the numeric grace bound. Each peeled
-    // state has exact longest depth at most n - 1, including ordinary Ask
-    // continuations after the cancellation request.
+    // state counts the step entering it plus its longest continuation, including
+    // ordinary Ask edges after the cancellation request.
     if !plant.has(GraphPlant::SkipCancelBoundCheck) {
         let mut remaining = [0u32; MAX_GRAPH_STATES];
-        let mut depth = [0u32; MAX_GRAPH_STATES];
+        let mut depth = [1u32; MAX_GRAPH_STATES];
         for (u, (count, row)) in remaining.iter_mut().zip(&successors).take(n).enumerate() {
             *count = row.iter().map(|word| word.count_ones()).sum();
             if *count == 0 {
@@ -519,11 +519,11 @@ pub fn verify_graph_with_terminals_planted<P: Planted<GraphPlant>>(
             }
         }
         while let Some(v) = worklist.pop() {
-            let next_depth = *depth.get(v).ok_or(overflow)? + 1;
+            let next_depth = depth.get(v).ok_or(overflow)?.checked_add(1).ok_or(overflow)?;
             for (u, (count, longest)) in remaining.iter_mut().zip(&mut depth).take(n).enumerate() {
                 if adjacent(u, v)? {
                     *longest = (*longest).max(next_depth);
-                    *count -= 1;
+                    *count = count.checked_sub(1).ok_or(overflow)?;
                     if *count == 0 {
                         worklist.push(u).map_err(worklist_full)?;
                     }
@@ -537,7 +537,7 @@ pub fn verify_graph_with_terminals_planted<P: Planted<GraphPlant>>(
                 };
                 let max_steps = graph.grace_max_steps;
                 let cyclic = *remaining.get(v).ok_or(overflow)? != 0;
-                let steps = *depth.get(v).ok_or(overflow)? + 1;
+                let steps = *depth.get(v).ok_or(overflow)?;
                 if cyclic || steps > max_steps {
                     let steps = if cyclic {
                         max_steps.saturating_add(1)

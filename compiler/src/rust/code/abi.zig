@@ -150,7 +150,8 @@ pub const Options = struct {
     routines: ?*const soft.Routines = null,
     intrinsics: ?*const @import("intrinsics.zig").Table = null,
     unwinding: @import("unwind.zig").Runtime = .{},
-    variadic_definition: bool = false,
+    /// Rust bodies bind the cursor as their last argument. Raw graphs can consume it directly.
+    variadic_definition: enum { none, frame, parameter } = .none,
     /// The body itself is `Instance.location`.
     location: bool = false,
     /// What the body follows, null for Rust's own convention.
@@ -409,6 +410,7 @@ pub const Cursor = struct {
 };
 
 pub const Plan = struct {
+    fixed: u32 = 0,
     count: u32 = 0,
     location: bool = false,
     result: u2,
@@ -543,7 +545,8 @@ comptime {
 
 pub fn definition(ts: ty.Types, body: *const g.Body, opts: Options) !Plan {
     var plan = try Plan.init(ts, body.locals[0].ty, opts.export_c, opts);
-    for (body.locals[1..][0..body.args]) |arg| try plan.add(ts, arg.ty);
+    plan.fixed = std.math.sub(u32, body.args, @intFromBool(opts.variadic_definition == .parameter)) catch return error.GapVariadicDefinition;
+    for (body.locals[1..][0..plan.fixed]) |arg| try plan.add(ts, arg.ty);
     if (opts.location) try plan.addLocation();
     return plan;
 }

@@ -237,6 +237,7 @@ impl Left {
 }
 
 impl Drop for Left {
+    #[blaze::consumes]
     fn drop(&mut self) {
         with alloc = SIM_ALLOC.handle() { self.bytes.clear_and_free() }
     }
@@ -251,6 +252,7 @@ pub struct AfterCrash {
 }
 
 impl Drop for AfterCrash {
+    #[blaze::consumes]
     fn drop(&mut self) {
         with alloc = SIM_ALLOC.handle() {
             self.files.clear_and_free();
@@ -312,6 +314,7 @@ impl Tear {
 }
 
 impl Drop for Tear {
+    #[blaze::consumes]
     fn drop(&mut self) {
         with alloc = SIM_ALLOC.handle() { self.landed.clear_and_free() }
     }
@@ -353,6 +356,7 @@ impl CrashPoint {
 }
 
 impl Drop for CrashPoint {
+    #[blaze::consumes]
     fn drop(&mut self) {
         with alloc = SIM_ALLOC.handle() {
             self.files.clear_and_free();
@@ -659,6 +663,7 @@ impl<E> Swept<E> {
 }
 
 impl<E> Drop for Swept<E> {
+    #[blaze::consumes]
     fn drop(&mut self) {
         with alloc = SIM_ALLOC.handle() { self.failures.clear_and_free() }
     }

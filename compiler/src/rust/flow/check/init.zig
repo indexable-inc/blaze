@@ -465,9 +465,10 @@ const Analysis = struct {
                 // Before elaboration a drop of an uninitialized place is conditional.
                 const owed = self.plan.discard(self.states, v.place);
                 if (v.with) |with| if (owed != null) switch (with) {
-                    .ambiguous => self.owe(.linear_context),
-                    .brand => return error.GapTeardownBrand,
-                    .glue => return error.GapTeardownGlue,
+                    // Also where it unwinds: with no context chosen, the value would silently leak there.
+                    .ambiguous => if (self.fault == null) {
+                        self.fault = .{ .origin = self.origin, .code = .linear_context };
+                    },
                     .call => |c| {
                         self.plan.reached[@backingInt(id)] = true;
                         if (self.divided(v.place)) self.moveFault(v.place, .moved, null);
@@ -476,8 +477,8 @@ const Analysis = struct {
                 } else {} else self.owe(owed);
                 // What a place behind a reference or an index loses, the assignment after it puts back.
                 if (self.part(v.place) != null) try self.consume(v.place);
-                // An end of what is owed nowhere runs nothing, so nothing unwinds.
-                if (v.with == null or v.with.? == .glue or owed != null) try self.unwind(v.unwind);
+                // Ordinary glue can unwind even where no contextual call runs.
+                if (v.with == null or owed != null or self.plan.glue[@backingInt(id)]) try self.unwind(v.unwind);
                 try self.follow(v.target);
             },
             .assert => |v| {

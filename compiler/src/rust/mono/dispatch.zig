@@ -242,9 +242,11 @@ pub const Dispatch = struct {
         const impl = try queue.concrete((try q.signature(d)).sig, T.no_args);
         const a = queue.ts.get(decl).sig;
         const b = queue.ts.get(impl).sig;
-        if (a.flags.variadic or b.flags.variadic) return error.GapInternalSymbolAbi;
+        if (a.flags.variadic != b.flags.variadic) return error.GapInternalSymbolAbi;
         const result = try queue.ts.make(.{ .fn_def = .{ .def = d, .args = T.no_args } });
         if (a.tys != b.tys or a.abi != b.abi) {
+            // A forwarding thunk cannot replay an unknown tail.
+            if (a.flags.variadic) return error.GapInternalSymbolAbi;
             // A symbol joins the two sides by registers alone.
             try self.forwards.put(queue.a, key, result);
             return key;

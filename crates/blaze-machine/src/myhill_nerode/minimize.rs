@@ -3,7 +3,7 @@
 use super::{
     INVALID_METADATA, IndexedGraph, MAX_MINIMIZE_EDGES, MinimizeError, MinimizePlant, MinimizedMachine,
     MinimizedMachineGraph, NONE_U16, StateEquivalenceMap, StateMappingEntry,
-    UnverifiedMinimization, to_u16, verify_minimality_with_terminals,
+    UnverifiedMinimization, advance, to_u16, verify_minimality_with_terminals,
 };
 use crate::fixed::FixedVec;
 use crate::graph::{EdgeKind, GraphEdge, HandleOp, MAX_GRAPH_STATES, MachineGraph, StateId, StateNode};
@@ -137,7 +137,7 @@ pub fn minimize_graph_with_terminals_unverified_with<P: Planted<MinimizePlant>>(
             }
         };
         *class = to_u16(b)?;
-        *block_counts.get_mut(b).ok_or(INVALID_METADATA)? += 1;
+        advance(block_counts.get_mut(b).ok_or(INVALID_METADATA)?)?;
     }
 
     // Each block occupies one half-open range in the permutation of reachable states.
@@ -148,8 +148,8 @@ pub fn minimize_graph_with_terminals_unverified_with<P: Planted<MinimizePlant>>(
     let blocks = bounds.iter_mut().zip(&mut cursor).zip(block_counts);
     for ((range, next), count) in blocks.take(num_blocks) {
         *next = offset;
-        *range = (offset, offset + count);
-        offset += count;
+        offset = offset.checked_add(count).ok_or(INVALID_METADATA)?;
+        *range = (*next, offset);
     }
 
     let mut elem = [0u16; MAX_GRAPH_STATES];
@@ -158,7 +158,7 @@ pub fn minimize_graph_with_terminals_unverified_with<P: Planted<MinimizePlant>>(
         let next = cursor.get_mut(usize::from(block)).ok_or(INVALID_METADATA)?;
         *elem.get_mut(*next).ok_or(INVALID_METADATA)? = to_u16(u)?;
         *location = *next;
-        *next += 1;
+        advance(next)?;
     }
 
     // -----------------------------------------------------------------------
@@ -166,11 +166,11 @@ pub fn minimize_graph_with_terminals_unverified_with<P: Planted<MinimizePlant>>(
     // -----------------------------------------------------------------------
     let mut rev_start = [0usize; MAX_GRAPH_STATES + 1];
     for e in dense_edges.as_slice() {
-        *rev_start.get_mut(usize::from(e.to) + 1).ok_or(INVALID_METADATA)? += 1;
+        advance(rev_start.get_mut(usize::from(e.to) + 1).ok_or(INVALID_METADATA)?)?;
     }
-    let mut total = 0;
+    let mut total = 0usize;
     for end in rev_start.iter_mut().skip(1).take(r_count) {
-        total += *end;
+        total = total.checked_add(*end).ok_or(INVALID_METADATA)?;
         *end = total;
     }
     let mut rev_fill = rev_start;
@@ -178,7 +178,7 @@ pub fn minimize_graph_with_terminals_unverified_with<P: Planted<MinimizePlant>>(
     for e in dense_edges.as_slice() {
         let next = rev_fill.get_mut(usize::from(e.to)).ok_or(INVALID_METADATA)?;
         *incoming.get_mut(*next).ok_or(INVALID_METADATA)? = (e.from, e.sym);
-        *next += 1;
+        advance(next)?;
     }
 
     // -----------------------------------------------------------------------
@@ -273,7 +273,7 @@ pub fn minimize_graph_with_terminals_unverified_with<P: Planted<MinimizePlant>>(
                         *loc.get_mut(u).ok_or(INVALID_METADATA)? = *target;
                         *loc.get_mut(usize::from(swapped)).ok_or(INVALID_METADATA)? = pos;
                     }
-                    *target += 1;
+                    advance(target)?;
                 }
 
                 // Commit strict splits only.
@@ -291,7 +291,7 @@ pub fn minimize_graph_with_terminals_unverified_with<P: Planted<MinimizePlant>>(
                     }
                     let new_b = num_blocks;
                     let new_id = to_u16(new_b)?;
-                    num_blocks += 1;
+                    num_blocks = num_blocks.checked_add(1).ok_or(INVALID_METADATA)?;
                     refinement_splits = refinement_splits.checked_add(1).ok_or(INVALID_METADATA)?;
 
                     // Assign the smaller half to new_b so block_of updates touch O(n log n)

@@ -1,6 +1,6 @@
 //! Recursive trees in preorder, with one-byte tags and branch-only skip records.
 
-use core::{marker::PhantomData, mem::size_of, reflect::{Variant, variants_of}};
+use core::{marker::PhantomData, mem::size_of};
 
 use blaze_int::idx;
 use blaze_own::{Alloc, AllocFailure, DropWith, LinearGuard, cap::{Box, Vec}, replace_linear};
@@ -102,7 +102,7 @@ pub struct FactoredTree<E, C, const N: usize> {
 /// Number of declared variants, including variants absent from an encoded tree.
 pub fn variant_count<E: core::reflect::Enum>() -> usize {
     let mut count = 0;
-    inline for _ in variants_of::<E>() {
+    inline for _ in variants::<E>() {
         count += 1;
     }
     count
@@ -110,9 +110,9 @@ pub fn variant_count<E: core::reflect::Enum>() -> usize {
 
 /// Name of a declaration-order tag.
 pub fn variant_name<E: core::reflect::Enum>(tag: u8) -> Option<&'static str> {
-    inline for variant in variants_of::<E>() {
-        if variant.index() == usize::from(tag) {
-            return Some(variant.name());
+    inline for variant in variants::<E>() {
+        if variant.index == usize::from(tag) {
+            return Some(variant.name);
         }
     }
     None
@@ -122,17 +122,17 @@ fn encode<E: core::reflect::Enum, C: FactoredColumns<N>, const N: usize>(
     value: &E,
     tree: &mut FactoredTree<E, C, N>,
 ) -> Result<(), TreeError> using alloc: Alloc<'_> {
-    inline for arm in variants_of::<E>() {
-        let Some(payload) = arm.of(value) else { continue };
+    inline for arm in value {
         // Construction checks the variant count before the first append.
-        let Ok(tag) = u8::try_from(arm.index()) else { return Err(TreeError::Variants) };
+        let Ok(tag) = u8::try_from(arm.index) else { return Err(TreeError::Variants) };
+        let payload = arm.payload;
         let node = tree.tags.len();
         let branch = tree.skips.len();
         let positions = tree.positions;
         let mut shape = Shape::EMPTY;
-        tree.tags.try_push(tag).map_err(|err| err.why)?;
-        inline for field in arm.fields() {
-            payload.[field].encode_scalar(tree, &mut shape)?;
+        if let Err(err) = tree.tags.try_push(tag) { return Err(TreeError::Alloc(err.why)) }
+        inline for field in payload {
+            field.encode_scalar(tree, &mut shape)?;
         }
         // Every u8 tag has a slot in the 256-entry table.
         let entry = tree.shapes.get_mut(usize::from(tag)).ok_or(TreeError::Variants)?;
@@ -141,9 +141,9 @@ fn encode<E: core::reflect::Enum, C: FactoredColumns<N>, const N: usize>(
             for (total, count) in tree.branch_scalars.iter_mut().zip(shape.scalars) {
                 *total = total.saturating_add(count);
             }
-            tree.skips.try_push(Skip { nodes: 0, branches: 0, scalars: [0; N] }).map_err(|err| err.why)?;
-            inline for field in arm.fields() {
-                payload.[field].encode_child(tree)?;
+            if let Err(err) = tree.skips.try_push(Skip { nodes: 0, branches: 0, scalars: [0; N] }) { return Err(TreeError::Alloc(err.why)) }
+            inline for field in payload {
+                field.encode_child(tree)?;
             }
             let mut deltas = tree.positions;
             for (delta, start) in deltas.iter_mut().zip(positions) {
@@ -215,7 +215,10 @@ impl<E, C: FactoredColumns<N>, const N: usize> FactoredTree<E, C, N> {
 
     /// Append a root, consuming the old tree so a partial subtree cannot escape on error.
     #[blaze::consumes]
-    pub fn encode_reflected(self, value: &E) -> Result<Self, TreeError> using alloc: Alloc<'_> where E: core::reflect::Enum {
+    pub fn encode_reflected(self, value: &E) -> Result<Self, TreeError> using alloc: Alloc<'_>
+    where
+        E: core::reflect::Enum,
+    {
         let mut tree = LinearGuard::new(self, move |t| t.drop_with(alloc));
         let start = tree.wide_skips.len();
         encode(value, &mut *tree)?;

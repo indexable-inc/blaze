@@ -488,14 +488,14 @@ pub const Render = struct {
         try r.vis(x.vis);
         try r.flags(x.flags, &.{ .{ "is_default", "default" }, .{ "is_final", "final" }, .{ "is_const", "const" }, .{ "is_async", "async" }, .{ "is_gen", "gen" }, .{ "is_unsafe", "unsafe" }, .{ "is_safe", "safe" }, .{ "is_extern", "extern" } });
         try r.optWord(x.abi, " ");
+        if (x.flags.pure) try r.w("pure ");
         try r.w("fn ");
         try r.name(n, x.name);
         try r.generics(x.generics);
         try r.w("(");
-        const modern = r.modes(@backingInt(r.tree.token(n)));
-        const hidden = if (modern) r.tree.hidden(x, r.tree.list(x.params)) else 0;
-        const ordinary = x.params.len - hidden;
-        try r.list(.{ .start = x.params.start, .len = ordinary }, ", ");
+        const hidden = r.tree.hidden(x, r.tree.list(x.params));
+        const visible = x.params.len - hidden;
+        try r.list(.{ .start = x.params.start, .len = visible }, ", ");
         try r.w(")");
         try r.opt(" -> ", x.ret);
         if (!r.gone(x.ret) and r.count(x.from) != 0) {
@@ -503,12 +503,12 @@ pub const Render = struct {
             try r.list(x.from, ", ");
         }
         try r.where(x.generics);
-        const using: t.List = .{ .start = x.params.start + ordinary, .len = hidden };
+        const using: t.List = .{ .start = x.params.start + visible, .len = hidden };
         if (r.count(using) != 0) {
             try r.w(" using ");
             try r.list(using, ", ");
         }
-        if (modern and x.effects.start != x.effects.end) {
+        if (x.effects.start != x.effects.end) {
             try r.w(" ");
             try r.range(x.effects);
         }
@@ -756,6 +756,7 @@ pub const Render = struct {
                 try r.wrapped("", x.ty, ": ");
                 try r.list(x.bounds, " + ");
             },
+            .where_const => |x| try r.wrapped("const ", x.value, ""),
             .where_outlives => |x| {
                 try r.word(x.lifetime);
                 try r.w(": ");
@@ -885,6 +886,7 @@ pub const Render = struct {
                 try r.binder(x.binder);
                 try r.flags(x.flags, &.{ .{ "is_unsafe", "unsafe" }, .{ "is_extern", "extern" } });
                 try r.optWord(x.abi, " ");
+                if (x.flags.pure) try r.w("pure ");
                 try r.w("fn(");
                 try r.list(x.params, ", ");
                 try r.w(")");
@@ -1206,6 +1208,7 @@ pub const Render = struct {
 };
 
 test "reduce.printed source parses back to the same tree" {
+    try roundTrip(.blaze, .both, &.{"unsafe impl<T: ?Sized> Flat for T where const { is_flat::<T>() } {}"});
     try roundTrip(.rust2024, .outline, &.{
         "#![no_std] use a::{self, b as _, c::*}; pub(in a::b) mod m { extern \"C\" { fn f(x: u8, ...); static mut S: u8; } } extern crate alloc as x;",
         "struct U; pub struct T<'a: 'b, X: ?Sized + 'a = u8, const N: usize = 3>(pub &'a X, [u8; N]) where X: Fn(u8) -> u8; #[repr(u8)] enum E { A = 1, B(u8), C { x: u8 } } union V { a: u8 }",
@@ -1266,5 +1269,33 @@ fn roundTrip(ed: ids.Edition, check: enum { outline, both }, sources: []const S)
             try T.expectEqualSlices(Tag, first.tokens.tags, printed.tokens.tags);
             for (0..first.tokens.tags.len) |k| try T.expectEqual(first.tokens.text.at(k), printed.tokens.text.at(k));
         }
+    }
+}
+
+test "reduce.print using, where and effects in one order without losing hidden parameters" {
+    const T = std.testing;
+    const parse = @import("../rust/syntax/parse.zig");
+    var arena = std.heap.ArenaAllocator.init(T.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const syms = try a.create(@import("../rust/symbols.zig").Symbols);
+    try syms.init(a);
+    defer syms.deinit();
+    const prefix = "pure fn g(x: pure fn(T)) {} ";
+    for ([_]S{
+        prefix ++ "fn f<T>(x: T) -> T where T: X using alloc: A / {io} {}",
+        prefix ++ "fn f<T>(x: T) -> T using alloc: A, where T: X, / {io} {}",
+        prefix ++ "fn f<T>(x: T) -> T using alloc: A / {io} where T: X, {}",
+    }) |src| {
+        const first = try tt.lex(a, syms, src, .blaze);
+        const one = try parse.parse(a, &first.tokens, .file, 0);
+        try T.expectEqual(0, one.tree.faults().len);
+        var r: Render = .init(a, &one.tree, first);
+        try r.root();
+        try T.expect(std.mem.indexOf(u8, r.out.items, "pure fn g(x: pure fn(T))") != null);
+        try T.expect(std.mem.indexOf(u8, r.out.items, "fn f<T>(x: T) -> T where T: X using alloc: A / { io }") != null);
+        const again = try tt.lex(a, syms, r.out.items, .blaze);
+        const two = try parse.parse(a, &again.tokens, .file, 0);
+        try T.expectEqual(0, two.tree.faults().len);
     }
 }

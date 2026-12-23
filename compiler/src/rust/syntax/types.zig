@@ -110,6 +110,7 @@ fn primary(p: *P, plus: bool) E!t.Index {
     }
     const has_binder = p.tag() == .kw_for;
     const binder = if (has_binder) try paths.binder(p) else t.List{};
+    if (atPureFn(p)) return function(p, at, binder);
     switch (p.tag()) {
         .kw_unsafe, .kw_extern, .kw_fn => return function(p, at, binder),
         else => {},
@@ -165,8 +166,16 @@ fn objectBounds(p: *P, plus: bool) E!t.List {
     return p.tree.addList(p.a, &.{first});
 }
 
+pub fn atPureFn(p: *const P) bool {
+    return p.tokens.extensions and p.word("pure") and p.peek(1) == .kw_fn;
+}
+
 fn function(p: *P, at: t.Token, binder: t.List) E!t.Index {
     var flags: t.FnFlags = .{};
+    if (atPureFn(p)) {
+        _ = p.bump();
+        flags.pure = true;
+    }
     flags.is_unsafe = p.eat(.kw_unsafe);
     flags.is_extern = p.eat(.kw_extern);
     const abi: t.OptToken = if (flags.is_extern and (p.tag() == .str_lit or p.tag() == .raw_str_lit)) p.opt(p.bump()) else .none;
@@ -227,7 +236,7 @@ pub fn usingParameters(p: *P, params: t.List) E!t.List {
         const pat = try p.add(name, .{ .pat_bind = .{ .name = name, .flags = .{ .is_mut = mutable }, .sub = .none } });
         _ = try p.expect(.colon);
         try p.push(try p.add(at, .{ .param = .{ .attrs = .{}, .pat = pat, .ty = try ty(p) } }));
-        if (!p.eat(.comma) or p.tag() == .l_brace or p.tag() == .semi or p.tag() == .kw_where) break;
+        if (!p.eat(.comma) or p.tag() == .l_brace or p.tag() == .semi or p.tag() == .kw_where or p.tag() == .slash) break;
     }
     return p.finish(mark);
 }
@@ -401,6 +410,9 @@ test "rust.ext_types union boundaries" {
     defer syms.deinit();
     const Case = struct { []const u8, @import("entry.zig").Entry, bool, ?t.Tag };
     for ([_]Case{
+        .{ "pure fn(&In) -> Out", .whole_ty, true, .ty_fn },
+        .{ "pure", .whole_ty, true, .ty_path },
+        .{ "pure fn()", .whole_ty, false, null },
         .{ "A | B | C", .whole_ty, true, .ty_union },
         .{ "X<A | B>", .whole_ty, true, .ty_path },
         .{ "A |", .whole_ty, true, null },

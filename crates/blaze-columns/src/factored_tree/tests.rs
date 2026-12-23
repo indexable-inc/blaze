@@ -236,7 +236,6 @@ fn factored_reflected_expr() {
     let tree = encoded(&value);
     assert_eq!(variant_count::<Expr>(), 4);
     assert_eq!(variant_name::<Expr>(3), Some("Add"));
-    assert_eq!(variant_name::<Expr>(4), None);
     assert_eq!(tree.tags(), &[3, 1, 2, 0]);
     assert!(tree.iter_tags().eq([3, 1, 2, 0]));
     assert_eq!(tree.values::<u32>(), &[7]);

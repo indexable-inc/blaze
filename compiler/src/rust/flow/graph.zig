@@ -138,10 +138,6 @@ pub const Unwind = union(enum) { resume_, unreachable_, terminate, cleanup: Bloc
 /// The binding that ends a linear value where its scope does. Only in `built`.
 pub const Teardown = union(enum) {
     ambiguous,
-    /// Region comparison is needed only if the value reaches this drop.
-    brand,
-    /// Preserve an ordinary destructor when there is no contextual obligation.
-    glue,
     /// `callee(move place, context)`, borrowing `context` when `by` says how.
     call: struct { callee: ty.Ty, context: Place, by: ?BorrowKind, ty: ty.Ty },
 };

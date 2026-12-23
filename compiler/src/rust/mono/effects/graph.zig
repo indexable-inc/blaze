@@ -8,10 +8,10 @@ const unseen = std.math.maxInt(u32);
 // idempotent, so a component settles in one pass without requeuing callers.
 // `cycle`: what each member of a cycle has by that alone.
 pub fn settle(Bits: type, a: A, starts: []const usize, edges: []const u32, local: []Bits, cycle: Bits) ![]Bits {
-    return masked(Bits, a, starts, edges, local, cycle, null);
+    return settleMasked(Bits, a, starts, edges, local, cycle, null);
 }
 
-pub fn masked(Bits: type, a: A, starts: []const usize, edges: []const u32, local: []Bits, cycle: Bits, trusted: ?[]const Bits) ![]Bits {
+pub fn settleMasked(Bits: type, a: A, starts: []const usize, edges: []const u32, local: []Bits, cycle: Bits, trusted: ?[]const Bits) ![]Bits {
     const n = local.len;
     const rev = try a.alloc(usize, n + 1);
     @memset(rev, 0);
@@ -59,10 +59,10 @@ pub fn masked(Bits: type, a: A, starts: []const usize, edges: []const u32, local
         var i: usize = 0;
         var summary: Bits = 0;
         var recursive = false;
-        var barriers: Bits = 0;
+        var masked = false;
         while (i < count) : (i += 1) {
             const v = stack[i];
-            if (trusted) |mask| barriers |= mask[v];
+            if (trusted) |m| masked = masked or m[v] != 0;
             summary |= local[v];
             for (edges[starts[v]..starts[v + 1]]) |next| {
                 if (next == v) recursive = true;
@@ -77,25 +77,29 @@ pub fn masked(Bits: type, a: A, starts: []const usize, edges: []const u32, local
         }
         for (stack[0..count]) |v| {
             if (recursive or count > 1) local[v] |= cycle;
-            if (barriers == 0) {
-                rows[v] = summary | local[v];
-            } else {
-                local[v] &= ~trusted.?[v];
-                rows[v] = local[v];
-            }
+            if (!masked) rows[v] = summary | local[v];
         }
-        // A trusted promise stops just its bits at this vertex, even inside a cycle.
-        if (barriers != 0) {
-            var changed = true;
-            while (changed) {
-                changed = false;
-                for (stack[0..count]) |v| {
-                    var next = local[v];
-                    for (edges[starts[v]..starts[v + 1]]) |to| next |= rows[to];
-                    next &= ~trusted.?[v];
-                    if (rows[v] != next) changed = count > 1;
-                    rows[v] = next;
-                }
+        if (!masked) continue;
+
+        // Trust cuts only selected effects at one vertex. Members of this
+        // component can disagree, so propagate changes to their callers.
+        const masks = trusted.?;
+        for (stack[0..count]) |v| cursor[v] = 1;
+        while (count != 0) {
+            count -= 1;
+            const v = stack[count];
+            cursor[v] = 0;
+            var bits = local[v];
+            for (edges[starts[v]..starts[v + 1]]) |next| bits |= rows[next];
+            bits &= ~masks[v];
+            if (bits == rows[v]) continue;
+            rows[v] = bits;
+            // Callers outside this component have yet to be visited.
+            for (callers[rev[v]..rev[v + 1]]) |caller| {
+                if (seen[caller] or cursor[caller] != 0) continue;
+                stack[count] = caller;
+                count += 1;
+                cursor[caller] = 1;
             }
         }
     }

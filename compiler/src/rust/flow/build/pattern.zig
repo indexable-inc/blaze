@@ -1050,6 +1050,14 @@ fn condition(s: anytype, e: hir.Expr, yes: g.Block, no: g.Block, legacy: ?*usize
     const i = @backingInt(e);
     const o = s.h.expr_origins[i];
     const mark = s.active.items.len;
+    // Branch before the boolean join so the false edge keeps both comparisons.
+    if (s.h.exprs[i] == .binary and s.h.exprs[i].binary.op == .or_ and legacy == null) {
+        const pair = s.h.exprs[i].binary;
+        const more = try s.block();
+        try condition(s, pair.lhs, yes, more, null, depth + 1);
+        s.start(more);
+        return condition(s, pair.rhs, yes, no, null, depth + 1);
+    }
     if (s.h.exprs[i] == .binary and s.h.exprs[i].binary.op == .and_ and legacy == null) {
         const pair = s.h.exprs[i].binary;
         const more = try s.block();

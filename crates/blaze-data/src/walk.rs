@@ -68,6 +68,7 @@ pub struct Walk<'v, A: Allocator, S: Allocator + Clone> {
 }
 
 impl<A: Allocator, S: Allocator + Clone> Drop for Walk<'_, A, S> {
+    #[blaze::consumes]
     fn drop(&mut self) {
         replace_linear(&mut self.stack, cap::Vec::new()).drop_with_fn(&self.scratch, drop);
         replace_linear(&mut self.indices, cap::Vec::new()).drop_with_fn(&self.scratch, drop);
@@ -235,6 +236,7 @@ pub struct Build<A: Allocator + Clone, S: Allocator> {
 }
 
 impl<A: Allocator + Clone, S: Allocator> Drop for Build<A, S> {
+    #[blaze::consumes]
     fn drop(&mut self) {
         replace_linear(&mut self.open, cap::Vec::new()).drop_with_fn(&self.scratch, drop);
     }

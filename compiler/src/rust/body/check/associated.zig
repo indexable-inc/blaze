@@ -90,7 +90,7 @@ pub fn attempt(c: anytype, s: anytype, at: Expr, target: T, cand: Candidate, dot
         const pred = c.pending.items[goal].pred;
         if (c.ts.tag(self) == .infer and c.ts.field(self, .infer, .kind) != .general) {
             if (!try numericCandidate(c, s, cand.parent, self, pred)) return null;
-        } else if (!try s.mayApply(pred, &c.method_goals)) return null;
+        } else if (!calls.payloadGoal(c, c.pending.items[goal]) and !try s.mayApply(pred, &c.method_goals)) return null;
     } else for (c.pending.items[n..]) |g| {
         // A `[const]` bound does not choose the impl: the call reports it once the impl is chosen.
         var k = c.ts.get(g.pred);

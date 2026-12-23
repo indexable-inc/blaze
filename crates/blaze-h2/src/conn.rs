@@ -231,6 +231,7 @@ pub struct Connection<'a> {
 }
 
 impl Drop for Connection<'_> {
+    #[blaze::consumes]
     fn drop(&mut self) {
         // Pair teardown guards the remaining queues while dropping unread events.
         let events = replace_linear(&mut self.events, VecDeque::new());
@@ -306,6 +307,7 @@ impl<'a> Connection<'a> {
 
     fn new(role: Role, limits: Limits, now: Instant, alloc: Alloc<'a>) -> Result<Connection<'a>, H2Error> {
         limits.check().map_err(Refusal::Limits)?;
+        let reset_window = limits.reset_window_nanos().map_err(Refusal::Limits)?;
         let mut conn = Connection {
             plant: Control::default(),
             role,
@@ -344,7 +346,7 @@ impl<'a> Connection<'a> {
             acks_pending: VecDeque::new(),
             resets_pending: VecDeque::new(),
             pings_out: Buffer::new_in(alloc),
-            resets: FrameBudget::new(now, limits.peer_resets, limits.reset_window_nanos().map_err(Refusal::Limits)?),
+            resets: FrameBudget::new(now, limits.peer_resets, reset_window),
             controls: FrameBudget::new(now, CONTROL_BURST, SECOND_NS),
             events: VecDeque::new(),
             settings_told: false,

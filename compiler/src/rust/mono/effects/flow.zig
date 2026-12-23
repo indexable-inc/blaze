@@ -31,14 +31,15 @@ fn state(b: *const g.Body, st: g.Statement) bool {
 
 fn visit(b: *const g.Body, block: g.BlockInfo, sink: anytype) !void {
     const r = block.statements;
-    for (b.statements[r.start..][0..r.len]) |st| if (state(b, st)) {
-        sink.seed(.state);
-        break;
-    };
+    for (b.statements[r.start..][0..r.len]) |st| {
+        if (state(b, st)) sink.seed(.state);
+        if (st == .assign and st.assign.value == .cast and st.assign.value.cast.kind == .reify_fn)
+            try sink.reify(b, st.assign.value.cast);
+    }
     switch (block.terminator) {
         inline .call, .tail_call => |c| {
             if (globals(b, c.args)) sink.seed(.state);
-            try sink.call(c.callee);
+            try sink.invoke(b, c.callee);
         },
         .assert => |c| {
             if (global(c.cond)) sink.seed(.state);
