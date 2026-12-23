@@ -63,16 +63,20 @@ pub const Record = struct {
         }
         return false;
     }
-    pub fn show(self: *Record, a: A, text: S) !?S {
+    fn select(self: *Record, text: S) !?[]const Spec {
         var only: ?usize = null;
         if (std.mem.cutPrefix(u8, text, "behavior.")) |spec| {
             const end = std.mem.indexOfScalar(u8, spec, '=') orelse spec.len;
             only = index(std.mem.trim(u8, spec[0..end], " \t")) orelse return error.InvalidBehavior;
             if (end != spec.len and !self.set(spec)) return error.InvalidBehavior;
         } else if (!eq(text, "behavior")) return null;
+        return if (only) |i| table[i..][0..1] else &table;
+    }
+    pub fn show(self: *Record, a: A, text: S) !?S {
+        const entries = try self.select(text) orelse return null;
         var out = std.Io.Writer.Allocating.init(a);
-        for (table, 0..) |entry, i| {
-            if (only != null and i != only.?) continue;
+        for (entries) |entry| {
+            const i = index(entry.name).?;
             try out.writer.print("{s} = {s}  {s}\n", .{ entry.name, @tagName(self.modes[i]), entry.help });
         }
         return out.written();
