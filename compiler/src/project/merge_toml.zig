@@ -7,6 +7,20 @@ const Piece = @import("../merge/mod.zig").Piece;
 const A = std.mem.Allocator;
 const S = []const u8;
 
+// Quoting and spaces around dots do not change a key. Keep a literal
+// dot inside a quoted component distinct from a path separator.
+fn identity(a: A, span: toml.Span) !S {
+    var key: std.ArrayList(u8) = .empty;
+    for (span.key.parts, 0..) |part, i| {
+        if (i != 0) try key.append(a, '.');
+        for (part) |c| {
+            if (c == '.' or c == '\\') try key.append(a, '\\');
+            try key.append(a, c);
+        }
+    }
+    return key.items;
+}
+
 fn pins(a: A, text: S) !Piece {
     var rows: std.ArrayList(Piece) = .empty;
     var lines = std.mem.tokenizeScalar(u8, text, '\n');
@@ -49,10 +63,10 @@ pub fn read(a: A, path: S, text: S) !?Piece {
                 // Ordinary arrays of tables have positional semantics.
                 if (!std.mem.eql(u8, file, "Cargo.lock")) return null;
                 const row = tables[h.table orelse return null];
-                group.key = try std.mem.join(a, "\x00", &.{ h.key, row.get("name") orelse return null, row.get("version") orelse return null, row.get("source") orelse "" });
+                group.key = try std.mem.join(a, " ", &.{ try identity(a, h), row.get("name") orelse return null, row.get("version") orelse return null, row.get("source") orelse "" });
             } else {
-                group.key = h.key;
-                group.name = h.key;
+                group.key = try identity(a, h);
+                group.name = h.key.raw;
             }
             pos = h.end;
             i += 1;
@@ -62,7 +76,7 @@ pub fn read(a: A, path: S, text: S) !?Piece {
         while (i < spans.items.len and spans.items[i].table == null) : (i += 1) {
             const f = spans.items[i];
             if (pos > f.start) return null;
-            try fields.append(a, .{ .kind = "entry", .key = f.key, .name = f.key, .docs = text[pos..f.start], .text = text[pos..f.end] });
+            try fields.append(a, .{ .kind = "entry", .key = try identity(a, f), .name = f.key.raw, .docs = text[pos..f.start], .text = text[pos..f.end] });
             pos = f.end;
         }
         group.children = fields.items;
@@ -88,6 +102,8 @@ test "merge TOML entries, headers, multiline values and attached comments" {
     const first = "# a\na = [\n 'v'\n]\n";
     const second = "b = 2\n";
     try expect(path, head, head ++ first, head ++ second, head ++ first ++ second);
+    try expect(path, head, head ++ second, head ++ "'b' = 3\n", null);
+    try expect(path, "", "x.z = 1\n", "x . 'z' = 2\n", null);
     try expect(path, "", head, "[y]\n", head ++ "[y]\n");
     try expect(path, head, head ++ first, head ++ first, head ++ first);
     try expect(path, head ++ first, head ++ first, head ++ second, head ++ second);

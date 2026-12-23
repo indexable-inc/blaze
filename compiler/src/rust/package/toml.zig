@@ -115,12 +115,15 @@ const Parser = struct {
             if (!p.eat(',')) return error.ManifestArray;
         }
     }
-    fn assign(p: *Parser, idx: usize, key: ?*S) anyerror!void {
+    fn assign(p: *Parser, idx: usize, key: ?*Key) anyerror!void {
         const base = p.rows.items[idx].path;
         const start_key = p.c.pos;
         var buf: [48]S = undefined;
         const parts = try p.pathParts(base, &buf);
-        if (key) |k| k.* = std.mem.trimEnd(u8, p.c.src[start_key..p.c.pos], " \t");
+        if (key) |k| k.* = .{
+            .raw = std.mem.trimEnd(u8, p.c.src[start_key..p.c.pos], " \t"),
+            .parts = try p.a.dupe(S, parts[base.len..]),
+        };
         if (!p.eat('=')) return error.ManifestAssignment;
         p.c.skipHorizWs();
         if (p.eat('{')) {
@@ -164,11 +167,13 @@ pub fn parse(a: A, src: S) ![]const Table {
     return parseWithSpans(a, src, null);
 }
 
+const Key = struct { raw: S, parts: []const S };
+
 /// Top-level statements in source order, before projecting dotted keys.
 pub const Span = struct {
     start: usize,
     end: usize,
-    key: S,
+    key: Key,
     table: ?usize,
     multiple: bool,
 };
@@ -181,14 +186,17 @@ pub fn parseWithSpans(a: A, src: S, spans: ?*std.ArrayList(Span)) ![]const Table
         p.c.skipWsAndComments();
         if (p.c.eof()) break;
         const start = p.c.pos;
-        var key: S = undefined;
+        var key: Key = undefined;
         const header = p.eat('[');
         const multiple = header and p.eat('[');
         if (header) {
             const key_start = p.c.pos;
             var buf: [48]S = undefined;
             current = try p.table(try p.pathParts(&.{}, &buf), multiple);
-            key = std.mem.trim(u8, src[key_start..p.c.pos], " \t");
+            key = .{
+                .raw = std.mem.trim(u8, src[key_start..p.c.pos], " \t"),
+                .parts = p.rows.items[current].path,
+            };
             if (!p.eat(']') or (multiple and !p.eat(']'))) return error.ManifestHeader;
         } else try p.assign(current, if (spans != null) &key else null);
         p.c.skipHorizWs();
