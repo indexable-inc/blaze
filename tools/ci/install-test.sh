@@ -17,6 +17,7 @@ case "\$1" in --version) echo "blaze $v" ;; esac
 P
     head -c 300000 /dev/urandom > "$top/blaze-host-tool"
     chmod +x "$top/blaze" "$top/blaze-host-tool"
+    if [ "$v" = 1.0 ]; then mkdir "$top/data"; echo input > "$top/data/one"; fi
     for t in aarch64-apple-darwin aarch64-unknown-linux-gnu x86_64-unknown-linux-gnu; do
         tar -C "$work" -czf "$dir/blaze-v$v-$t.tar.gz" "blaze-$v"
     done
@@ -50,6 +51,7 @@ refused() { if install "$@"; then echo "FAIL: accepted $*"; exit 1; fi; }
 
 install
 check "installs the latest" '[ "$($blaze --version)" = "blaze 1.0" ] && [ -x ~/.blaze/bin/blaze-host-tool ]'
+check "keeps data from earlier releases" '[ -f ~/.blaze/data/one ]'
 check "adds PATH once" 'install && [ "$(grep -c blaze/bin ~/.zshrc)" = 1 ]'
 check "asks the network three times" ': > "$LOG"; install && [ "$(wc -l < "$LOG")" -eq 3 ]'
 sh tools/ci/stamp-install.sh 1.0 "$www/v1.0/SHA256SUMS" > "$work/stamped.sh"; plain=$script; script=$work/stamped.sh

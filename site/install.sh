@@ -153,8 +153,17 @@ install_files() {
     for old in "$bin"/blaze-[0-9]*; do
         [ "$old" = "$bin/blaze-$version" ] || rm -f "$old"
     done
-    for file in "$from"/*; do
-        [ ! -f "$file" ] || mv -f "$file" "$bin/"
+    # A pinned historical release can also have folders of content-addressed data.
+    for entry in "$from"/*; do
+        if [ -f "$entry" ]; then
+            mv -f "$entry" "$bin/"
+        elif [ -d "$entry" ]; then
+            into=$home/${entry##*/}
+            mkdir -p "$into"
+            for file in "$entry"/*; do
+                [ -e "$into/${file##*/}" ] || mv "$file" "$into/"
+            done
+        fi
     done
     "$bin/blaze" --version > "$tmp/version" 2>"$tmp/error" ||
         fail "blaze is installed, but does not run on this machine." "$(cat "$tmp/error")"
