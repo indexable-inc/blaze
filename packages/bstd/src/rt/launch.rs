@@ -62,6 +62,16 @@ pub fn launch_with<R: crate::entry::Outcome>(
             return Exit(Status::REFUSED);
         }
     };
+    launch_process(os, manifest, delivered.as_deref(), None, body)
+}
+
+fn launch_process<R: crate::entry::Outcome>(
+    os: &'static blaze_core::Os,
+    manifest: &'static Manifest,
+    delivered: Option<&[u8]>,
+    separate_args: Option<&[&str]>,
+    body: impl FnOnce(&mut Given<'_>) -> Result<R, Refused>,
+) -> Exit {
     let block = match process_start() {
         Ok(block) => block,
         Err(why) => {
@@ -78,7 +88,7 @@ pub fn launch_with<R: crate::entry::Outcome>(
     let defaults = || -> RunSpec<LaunchAlloc> {
         RunSpec::defaults(blaze_own::Vec::new_in(alloc), blaze_own::Vec::new_in(alloc), blaze_own::String::from_str_in(".", alloc), alloc)
     };
-    match prepare(manifest, delivered.as_deref(), defaults, &block.args, alloc) {
+    match prepare(manifest, delivered, defaults, separate_args.unwrap_or(&block.args), alloc) {
         Prepared::Manifest(text) => match write_out(Stream::Out, &[text.as_bytes(), b"\n"]) {
             Ok(()) => Exit(Status::OK),
             Err(why) => {
@@ -95,6 +105,7 @@ pub fn launch_with<R: crate::entry::Outcome>(
                 // A command reads every folder above the one it was started in; its command line
                 // is the process's, less the `--grant`s the launcher took.
                 Started::Ordinary => {
+                    let taken = if separate_args.is_some() { 0 } else { taken };
                     open_native_heap(os, ArgList::process_after(block, taken), Vars::process(block), start_dir(), u8::MAX, heap)
                 }
                 // A spec-made world is the spec's alone: its command line, environment and
