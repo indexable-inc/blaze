@@ -2794,7 +2794,7 @@ mod tests {
     /// acceptance AND 100% bit-exact `blaze_lir::eval` agreement between `before` and `after`!
     #[test]
     fn pre_128_seed_dst_eval_equivalence_and_idempotence() {
-        use blaze_sim::{Broke, Config, broke};
+        use blaze_sim::{Broke, Config};
 
         let pure_ops = [Op::Add, Op::Sub, Op::Mul, Op::And, Op::Or, Op::Xor, Op::Umin, Op::Umax];
 
@@ -2875,10 +2875,10 @@ mod tests {
             b.ret(&[out]);
 
             let Ok(orig) = b.finish_checked() else {
-                return Err(broke!(oracle: "builder failed"));
+                return Err(Broke::oracle("builder failed"));
             };
             let Ok((opt, _stats)) = eliminate_partial_redundancies(orig.view(), alloc) else {
-                return Err(broke!(oracle: "PRE pass returned error"));
+                return Err(Broke::oracle("PRE pass returned error"));
             };
 
             // Differential eval equivalence over all 4 branch combinations and sampled inputs!
@@ -2888,13 +2888,13 @@ mod tests {
                 for b2 in [0u128, 1] {
                     let args = [Val::Int(b1), Val::Int(b2), Val::Int(xv), Val::Int(yv)];
                     let Ok(before) = eval::run_in(orig.view(), &args, FUEL, alloc) else {
-                        return Err(broke!(oracle: "eval orig failed"));
+                        return Err(Broke::oracle("eval orig failed"));
                     };
                     let Ok(after) = eval::run_in(opt.view(), &args, FUEL, alloc) else {
-                        return Err(broke!(oracle: "eval opt failed"));
+                        return Err(Broke::oracle("eval opt failed"));
                     };
                     if before != after {
-                        return Err(broke!(oracle: "PRE changed function semantics"));
+                        return Err(Broke::oracle("PRE changed function semantics"));
                     }
                 }
             }

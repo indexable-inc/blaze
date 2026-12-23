@@ -1,5 +1,4 @@
-//! `broke!`: a broken case's text from parts through blaze-text, with no `format!`, byte-equal
-//! to the `format!` it replaces; and `Broke`'s `Show`, which its `Display` now bridges.
+//! Message writers preserve the bytes and evaluation order of each part.
 
 use blaze_text::{Dbg, Show};
 
@@ -19,14 +18,23 @@ fn shown(broke: &Broke) -> String {
 }
 
 /// Each form against the `format!` it replaces. The control is the last pair: a part left out
-/// of the macro gives other bytes, so the comparison sees the parts.
+/// of the message gives other bytes, so the comparison sees the parts.
 #[test]
 fn broke_writes_its_parts_as_format_did() {
     let (len, model) = (3usize, 4usize);
     let pair = (1u8, "a");
-    assert_eq!(broke!(oracle: "len ", len, " against ", model), Broke::Oracle(format!("len {len} against {model}")));
-    assert_eq!(broke!(harness: "the pair ", Dbg(&pair), " named two"), Broke::Harness(format!("the pair {pair:?} named two")));
-    assert_eq!(broke!(oracle: "plain words"), Broke::Oracle(String::from("plain words")));
+    assert_eq!(Broke::oracle_parts(&[
+        &|out| "len ".show(out),
+        &|out| len.show(out),
+        &|out| " against ".show(out),
+        &|out| model.show(out),
+    ]), Broke::Oracle(format!("len {len} against {model}")));
+    assert_eq!(Broke::harness_parts(&[
+        &|out| "the pair ".show(out),
+        &|out| Dbg(&pair).show(out),
+        &|out| " named two".show(out),
+    ]), Broke::Harness(format!("the pair {pair:?} named two")));
+    assert_eq!(Broke::oracle("plain words"), Broke::Oracle(String::from("plain words")));
     assert_eq!(
         Broke::oracle_parts(&[&|out| out.put_str("len "), &|out| len.show(out)]),
         Broke::oracle("len 3")
@@ -35,7 +43,11 @@ fn broke_writes_its_parts_as_format_did() {
         Broke::harness_parts(&[&|out| out.put_str("bad model")]),
         Broke::Harness(String::from("bad model"))
     );
-    assert_ne!(broke!(oracle: "len ", len, " against "), Broke::Oracle(format!("len {len} against {model}")));
+    assert_ne!(Broke::oracle_parts(&[
+        &|out| "len ".show(out),
+        &|out| len.show(out),
+        &|out| " against ".show(out),
+    ]), Broke::Oracle(format!("len {len} against {model}")));
 }
 
 /// `Show` and the `Display` bridge say the same, each variant named; `Display` before this
@@ -58,6 +70,10 @@ fn broke_evaluates_each_part_once_in_order() {
         calls.set(calls.get() + 1);
         calls.get()
     };
-    assert_eq!(broke!(oracle: next(), ",", next()), Broke::Oracle(String::from("1,2")));
+    assert_eq!(Broke::oracle_parts(&[
+        &|out| next().show(out),
+        &|out| ",".show(out),
+        &|out| next().show(out),
+    ]), Broke::Oracle(String::from("1,2")));
     assert_eq!(calls.get(), 2);
 }

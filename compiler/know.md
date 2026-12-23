@@ -105,7 +105,7 @@ about: compiler/src/rust/names compiler/src/rust/items
 holds: compiler/src/rust/items/mod.zig has `.nothing = &.{`
 The build stops with "outlives a question: name it once in `keeps`". `.nothing` is for a field that no answer depends on.
 
-## Native Blaze refuses user macros only in blaze-2027 because blaze-2026.11 tests still use broke! and plants!
+## Native Blaze refuses user macros only in blaze-2027 because blaze-2026.11 tests still use plants!
 about: compiler/src/rust/names, compiler/src/rust/edition.zig, macros
 holds: compiler/src/rust/edition.zig has `.no_user_macros => ed == .blaze2027`
 
