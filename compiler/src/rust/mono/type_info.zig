@@ -81,23 +81,14 @@ pub fn write(queue: anytype, frame: *Frame, dst: Slot, t: ty.Term) !void {
     }
     const slice = try field(frame, payload, 0, 1);
     const ts = queue.ts;
-    const reference = ts.get(slice.t);
-    if (reference != .ref or reference.ref.mutability != .not) return error.GapTypeInfo;
-    const sequence = ts.get(reference.ref.ty);
-    if (sequence != .slice) return error.GapTypeInfo;
-    const elem = sequence.slice.elem;
-    try records.remember(&queue.records, queue.a, &queue.layout, elem);
-    const shape = try frame.shape(elem);
     const object = ts.get(t).dynamic;
     const preds = ts.items(object.preds);
-    const bytes = try std.math.mul(u64, preds.len, shape.size);
-    try frame.charge(bytes);
-    const data = try frame.mem.alloc(frame.a, bytes, shape.alignment);
+    const list = try Sequence.init(queue, frame, slice, preds.len);
     for (preds, 0..) |pred, i| {
         const auto = ts.tag(pred.term()) == .exists_auto;
         if (!auto and ts.tag(pred.term()) != .exists_trait) return error.GapTypeInfo;
         const singleton = try ts.make(.{ .dynamic = .{ .region = .re_erased, .regions = if (auto) 0 else object.regions, .preds = try ts.list(&.{pred}) } });
-        const entry: Slot = .{ .address = try frame.mem.offset(data, @intCast(i * shape.size)), .t = elem };
+        const entry = try list.at(frame, i);
         const tr = try field(frame, entry, 0, 1);
         const id = try field(frame, tr, 0, 2);
         const flag = try field(frame, tr, 1, 2);
@@ -106,7 +97,35 @@ pub fn write(queue: anytype, frame: *Frame, dst: Slot, t: ty.Term) !void {
         try frame.mem.write(id.address, 16, layout.alignment, try queue.typeId(singleton));
         try frame.write(flag, @intFromBool(auto));
     }
-    try frame.mem.freeze(data);
-    try frame.mem.writePointer(slice.address, slice.by(8), data);
-    try frame.mem.write(try frame.mem.offset(slice.address, 8), 8, slice.by(8), preds.len);
+    try list.finish(frame, slice);
 }
+
+const Sequence = struct {
+    data: @import("../code/memory.zig").Pointer,
+    elem: ty.Term,
+    stride: u64,
+    len: usize,
+
+    fn init(queue: anytype, frame: *Frame, slice: Slot, len: usize) !Sequence {
+        const ts = queue.ts;
+        const reference = ts.get(slice.t);
+        if (reference != .ref or reference.ref.mutability != .not) return error.GapTypeInfo;
+        const sequence = ts.get(reference.ref.ty);
+        if (sequence != .slice) return error.GapTypeInfo;
+        const elem = sequence.slice.elem;
+        try records.remember(&queue.records, queue.a, &queue.layout, elem);
+        const shape = try frame.shape(elem);
+        const bytes = try std.math.mul(u64, len, shape.size);
+        try frame.charge(bytes);
+        const data = try frame.mem.alloc(frame.a, bytes, shape.alignment);
+        return .{ .data = data, .elem = elem, .stride = shape.size, .len = len };
+    }
+    fn at(list: Sequence, frame: *Frame, i: usize) !Slot {
+        return .{ .address = try frame.mem.offset(list.data, @intCast(i * list.stride)), .t = list.elem };
+    }
+    fn finish(list: Sequence, frame: *Frame, slice: Slot) !void {
+        try frame.mem.freeze(list.data);
+        try frame.mem.writePointer(slice.address, slice.by(8), list.data);
+        try frame.mem.write(try frame.mem.offset(slice.address, 8), 8, slice.by(8), list.len);
+    }
+};
