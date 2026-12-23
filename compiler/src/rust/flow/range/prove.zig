@@ -194,7 +194,7 @@ fn Walk(comptime Q: type) type {
             for (0..params.len + 1) |i| {
                 const result = i == params.len;
                 const ty_node = if (result) f.ret else if (tr.tag(params[i]) == .param) tr.as(.param, params[i]).ty else continue;
-                const path = tr.lengthPath(ty_node) orelse continue;
+                const path = (if (result) tr.resultLength(ty_node) else tr.lengthPath(ty_node)) orelse continue;
                 const r = w.q.path(d, path) orelse continue;
                 if (r.res != .local or r.res.local.node == path) continue;
                 for (params, 0..) |n, j| {
@@ -264,7 +264,8 @@ fn Walk(comptime Q: type) type {
             };
             for (b.blocks) |block| if (block.terminator == .call) {
                 const c = block.terminator.call;
-                if (!w.stepCall(c.callee) or c.args.len != 1) continue;
+                // The range bound remains valid after next, its original count does not.
+                if (w.zip_blocks.count() != 0 or !w.stepCall(c.callee) or c.args.len != 1) continue;
                 const arg = b.operands[c.args.start];
                 if (arg == .constant) continue;
                 const p = if (arg == .copy) arg.copy else arg.move;
@@ -705,7 +706,11 @@ fn Walk(comptime Q: type) type {
             const src = try w.node(of, false);
             if (whole and src.whole) if (w.child(to, .{ .parent = 0, .kind = .deref })) |n| try w.gather(n, src.id, copies, true);
             // `&*p` is `p`.
-            if (of.path.len == 0) return null;
+            if (of.path.len == 0) {
+                if (src.whole and w.ts.tag(w.nodes.items[src.id].ty) == .adt and
+                    !w.nodes.items[src.id].loose and w.t.get(w.get(src.id)).kind == .fat) return w.get(src.id);
+                return null;
+            }
             const steps = w.b.projection(of);
             if (steps[steps.len - 1] != .deref) return null;
             var base = of;
@@ -842,11 +847,15 @@ fn Walk(comptime Q: type) type {
                     }
                 } else if (w.langIs(f.def, .into_iter) and args.len == 1 and w.rangeOver(try w.typeOf(args[0]))) {
                     result = try w.value(args[0]);
-                } else if (w.langIs(f.def, .into_iter) and args.len == 1 and w.zip_blocks.count() != 0) {
-                    if (try w.countOf(args[0])) |len| {
-                        const r = w.typeRange(try w.typeOf(.{ .copy = c.dest }));
-                        result = try w.t.make(.{ .kind = .fat, .a = @backingInt(len), .lo = r.lo, .hi = r.hi });
-                    }
+                } else if (w.langIs(f.def, .blaze_counted) and args.len >= 2 and try w.typeOf(args[1]) == T.usize) {
+                    w.returned_length = try w.value(args[1]);
+                } else if (w.langIs(f.def, .blaze_preserves_count) and args.len != 0) {
+                    w.returned_length = try w.countOf(args[0]);
+                } else if (w.langIs(f.def, .into_iter) and args.len == 1) {
+                    const input = try w.typeOf(args[0]);
+                    const base = if (w.deref(input)) |r| r.ty else input;
+                    if (w.ts.tag(base) == .slice or w.ts.tag(base) == .array or input == try w.typeOf(.{ .copy = c.dest }))
+                        w.returned_length = try w.countOf(args[0]);
                 } else if (w.langIs(f.def, .range_inclusive_new) and args.len == 2 and w.integer(try w.typeOf(args[0]))) {
                     result = try w.t.truth(.closed, try w.value(args[0]), try w.value(args[1]));
                 } else if (w.langIs(f.def, .from) and args.len == 1) {
@@ -892,9 +901,11 @@ fn Walk(comptime Q: type) type {
             const id = result orelse {
                 if (output_limit) |len| if (w.nodes.items[to].ty == T.usize) try w.t.apart(&w.now.facts, w.get(to), len, -1);
                 if (w.returned_length) |len| {
-                    const eq = try w.t.truth(.eq, try w.length(w.get(to)), len);
-                    w.t.ask();
-                    _ = try w.t.assume(&w.now.facts, eq, 1, true);
+                    const target = w.nodes.items[to].ty;
+                    if (w.ts.tag(target) == .adt or w.ts.tag(target) == .ref) {
+                        const r = w.typeRange(target);
+                        w.set(to, try w.t.make(.{ .kind = .fat, .a = @backingInt(len), .lo = r.lo, .hi = r.hi }));
+                    }
                 }
                 if (bounds.len != 0) try w.returned(bounds, &inputs, to);
                 return;

@@ -720,7 +720,7 @@ test "rust.ext_safe named lengths use the slice proof" {
 
 test "rust.ext_safe iterator zip checks remaining counts" {
     const iter =
-        \\#[lang="iterator"] trait Walk { fn zip(move self, move other: Self) {} }
+        \\#[lang="iterator"] trait Walk: Sized { fn zip(move self, move other: Self) {} }
         \\#[lang="Range"] type Span<T>(start: T, end: T)
         \\impl Walk for Span<usize> {}
     ;
@@ -729,5 +729,18 @@ test "rust.ext_safe iterator zip checks remaining counts" {
         .{ iter ++ "fn f(n: usize, m: usize) { (0usize..n).zip(0usize..m); }", "length_mismatch" },
         .{ iter ++ "fn f(n: usize, m: usize) { (0usize..n).zip_shortest(0usize..m); }", null },
         .{ "type Own() impl Own { fn zip(self, other: Own) {} } fn f(a: Own, b: Own) { a.zip(b); }", null },
+    });
+}
+
+test "rust.ext_safe a collection result proves its count" {
+    const library =
+        \\type Batch<T>(item: T, count: usize)
+        \\#[lang="blaze_counted"] fn fill(move item: u8, count: usize) -> Batch<u8> { Batch(item: item, count: count) }
+        \\#[lang="blaze_preserves_count"] fn project(move xs: Batch<u8>) -> Batch<u8> { xs }
+    ;
+    try each(.blaze2027, &.{
+        .{ library ++ "fn f(xs: [u8; n]) -> Batch<u8; n> { fill(0, n) }", null },
+        .{ library ++ "fn f(xs: [u8; n]) -> Batch<u8; n> { project(fill(0, n)) }", null },
+        .{ library ++ "fn f(xs: [u8; n]) -> Batch<u8; n> { fill(0, 4) }", "length_mismatch" },
     });
 }

@@ -233,7 +233,7 @@ pub const Walk = struct {
                 if (t.tag(n) != .param or !w.c.active(.{ .node = n, .buffer = w.at.buffer })) continue;
                 break :blk t.as(.param, n).ty;
             };
-            const path_id = t.lengthPath(ty) orelse continue;
+            const path_id = (if (result) t.resultLength(ty) else t.lengthPath(ty)) orelse continue;
             const key_ = w.key(t.token(path_id), .local);
             if (w.c.candidate(w.owner, key_.name, .values) != null) continue;
             const here: Place = .{ .buffer = w.at.buffer, .node = path_id };
@@ -903,7 +903,15 @@ pub const Walk = struct {
             },
             .path => try w.path(n, .types),
             .segment => |p| try w.visit(p.args),
-            .angle_args => |p| for (t.list(p.args)) |arg| try w.argument(arg),
+            .angle_args => |p| {
+                if (p.length.unwrap()) |length| {
+                    const here: Place = .{ .buffer = w.at.buffer, .node = length };
+                    const r = w.c.path(here);
+                    if (r == null or r.?.res != .local)
+                        try w.c.fault(here, .syntax, "a result length must name the length of an input slice");
+                }
+                for (t.list(p.args)) |arg| try w.argument(arg);
+            },
             .bound_use => |p| for (t.list(p.args)) |arg| {
                 if (t.tag(arg) != .path) {
                     try w.visit(arg);

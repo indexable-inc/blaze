@@ -511,6 +511,10 @@ pub const LangItem = enum {
     end_error,
     end_fn,
     abandon,
+    /// Trusted count contracts for constructors and one-to-one projections.
+    /// The second operand is the count, or the first owns that count.
+    blaze_counted,
+    blaze_preserves_count,
 };
 
 /// What evaluating a constant in a type gives.
