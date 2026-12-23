@@ -529,7 +529,7 @@ test "rust.reuse a body is edited too when a line that it names moves" {
 
 test "rust.reuse a body with items of its own is edited in the image of a program" {
     if (@import("builtin").os.tag == .windows) return error.SkipZigTest;
-    const head = "#![feature(rustc_attrs)] #[rustc_builtin_macro(line)] macro_rules! at {()=>{}} macro_rules! say {($n:expr)=>{{use crate::part::Of as _; static HERE:[i32;3]=[$n;at!() as usize]; const N:i32=$n; fn own<T:crate::part::Of>(t:&T)->i32 {t.of()} own(&N); N.of()}}} mod part; pub struct One;\n";
+    const head = "#![feature(rustc_attrs)] #[rustc_builtin_macro(line)] macro_rules! at {()=>{}} macro_rules! say {($n:expr)=>{{use crate::part::Of as _; static HERE:[i32;3]=[$n;at!() as usize]; const N:i32=$n; fn own<T:crate::part::Of>(t:&T)->i32 {t.of()} own(&N); (|v:i32| v)(N.of())}}} mod part; pub struct One;\n";
     const part = "pub trait Of { fn of(&self)->i32; } impl Of for i32 { fn of(&self)->i32 {1} } pub mod deep { pub trait More { fn more(&self)->i32; } impl More for i32 { fn more(&self)->i32 {2} } pub fn seven()->i32 {7} }";
     const own = "pub fn before()->i32 {1}\npub fn said()->i32 {say!(1)}\npub fn after()->i32 {2}";
     const same = head ++ own;
