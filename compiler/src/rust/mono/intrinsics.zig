@@ -724,13 +724,7 @@ pub const Rewrite = struct {
         // The compiler writes these calls, with the numbers in place.
         const variant = try argument(r.ts, args[0]);
         const field = try argument(r.ts, args[1]);
-        const whole = try queue.layout.get(t);
-        const kind = if (r.ts.tag(t) == .adt) (try queue.q.adt(r.ts.get(t).adt.def)).kind else .struct_;
-        if (kind == .union_) return 0;
-        const offsets = if (kind == .enum_) (if (variant < whole.variants.len) whole.variants[variant].offsets else return error.InvalidIntrinsic) else whole.offsets;
-        // A vector lists no places: its only field starts at zero.
-        if (offsets.len == 0 and field == 0) return 0;
-        return if (field < offsets.len) offsets[field] else error.InvalidIntrinsic;
+        return fieldStart(r.ts, queue, t, variant, field);
     }
 
     fn fact(r: *Rewrite, queue: anytype, kind: @FieldType(Rule, "fact"), t: T, dest: T) !g.Rvalue {
@@ -776,3 +770,13 @@ pub const Rewrite = struct {
         return if (queue.program == null) 2 else 1;
     }
 };
+
+pub fn fieldStart(ts: ty.Types, queue: anytype, t: T, variant: u32, field: u32) !u64 {
+    const whole = try queue.layout.get(t);
+    const kind = if (ts.tag(t) == .adt) (try queue.q.adt(ts.get(t).adt.def)).kind else .struct_;
+    if (kind == .union_) return 0;
+    const offsets = if (kind == .enum_) (if (variant < whole.variants.len) whole.variants[variant].offsets else return error.InvalidIntrinsic) else whole.offsets;
+    // A vector lists no places: its only field starts at zero.
+    if (offsets.len == 0 and field == 0) return 0;
+    return if (field < offsets.len) offsets[field] else error.InvalidIntrinsic;
+}

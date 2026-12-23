@@ -158,10 +158,8 @@ pub const Members = struct {
                 .value = try ts.make(.{ .adt = .{ .def = q.lang(.blaze_variant_of) orelse return error.MissingVariantView, .args = args } }),
             };
         }
-        const def = q.lang(.field_representing_type) orelse return error.MissingFieldType;
-        const zero = try number(ts, 0);
         return .{
-            .key = try ts.make(.{ .adt = .{ .def = def, .args = try ts.list(&.{ .of(.ty, f.container), .of(.const_, zero), .of(.const_, try number(ts, i)) }) } }),
+            .key = try fieldKey(ts, q, f.container, 0, i),
             .value = switch (f.kind) {
                 .tuple => |elems| ts.items(elems)[i].term(),
                 .fields => |s| try fold.substErase(ts, try q.typeOf(s.defs[i]), s.args),
@@ -170,6 +168,11 @@ pub const Members = struct {
         };
     }
 };
+pub fn fieldKey(ts: ty.Types, q: anytype, base: T, v: u32, i: u32) !T {
+    const def = q.lang(.field_representing_type) orelse return error.MissingFieldType;
+    const args = try ts.list(&.{ .of(.ty, base), .of(.const_, try number(ts, v)), .of(.const_, try number(ts, i)) });
+    return ts.make(.{ .adt = .{ .def = def, .args = args } });
+}
 fn number(ts: ty.Types, n: u32) !T {
     return ts.make(.{ .ct_int = .{ .ty = .prim(.u32), .w0 = n, .w1 = 0, .w2 = 0, .w3 = 0 } });
 }
