@@ -41,22 +41,29 @@ fn overlay(a: A, c: *const Crate, edits: []const check.Edit) !Sources {
         const file = sorted[i].file;
         const slot = sources.getPtr(file) orelse return error.FileNotFound;
         const old = slot.*;
-        var out: std.ArrayList(u8) = .empty;
-        var at: usize = 0;
         const first = i;
-        while (i < sorted.len and std.mem.eql(u8, file, sorted[i].file)) : (i += 1) {
-            const e = sorted[i];
-            if (!std.mem.eql(u8, e.original, old)) return error.SourceChanged;
-            if (e.start < at or e.end < e.start or e.end > old.len or
-                (i != first and sorted[i - 1].start == e.start)) return error.InvalidSourceEdit;
-            try out.appendSlice(a, old[at..e.start]);
-            try out.appendSlice(a, e.text);
-            at = e.end;
-        }
-        try out.appendSlice(a, old[at..]);
-        slot.* = out.items;
+        while (i < sorted.len and std.mem.eql(u8, file, sorted[i].file)) : (i += 1) {}
+        slot.* = try apply(a, old, sorted[first..i]);
     }
     return sources;
+}
+
+pub fn apply(a: A, old: S, edits: []const check.Edit) !S {
+    const sorted = try a.dupe(check.Edit, edits);
+    std.mem.sortUnstable(check.Edit, sorted, {}, before);
+    var out: std.ArrayList(u8) = .empty;
+    var at: usize = 0;
+    for (sorted, 0..) |e, i| {
+        if (!std.mem.eql(u8, e.original, old)) return error.SourceChanged;
+        if (e.start < at or e.end < e.start or e.end > old.len or
+            (i != 0 and sorted[i - 1].start == e.start)) return error.InvalidSourceEdit;
+        try out.appendSlice(a, old[at..e.start]);
+        try out.appendSlice(a, e.text);
+        at = e.end;
+    }
+    try out.appendSlice(a, old[at..]);
+
+    return out.items;
 }
 
 /// Only the affected crate is a root. Keep dependencies at their original numbers and discard all
