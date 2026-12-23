@@ -96,6 +96,33 @@ impl Debug for Recording {
 }
 
 impl Recording {
+    fn empty(alloc: Heap) -> Self {
+        Self { events: Vec::new_in(alloc), failed: None, asked: None, incomplete: false }
+    }
+
+    fn append<Q, R>(&mut self, source: &'static str, method: &'static str, question: Q, result: R) -> Result<(), Stop>
+    where
+        Q: StepCopy + Eq + Debug + Send + Sync + 'static,
+        R: StepCopy + Send + Sync + 'static,
+    {
+        let () = const { assert!(none::<Q, AnySecret>()) };
+        let () = const { assert!(none::<R, AnySecret>()) };
+        let () = const { assert!(none::<Q, AnyCapability>()) };
+        let () = const { assert!(none::<R, AnyCapability>()) };
+        let at = self.events.len();
+        if let Ok(row) = Box::try_new_in(Answer { question, result }, *self.events.allocator()) {
+            if self.events.try_push(Event { source, method, data: row }).is_ok() {
+                self.failed = None;
+                self.incomplete = false;
+                return Ok(());
+            }
+        }
+        let stop = Stop::Storage { at };
+        self.failed = Some(stop);
+        self.incomplete = true;
+        Err(stop)
+    }
+
     /// Direct storage in bytes, including unused event capacity. Excludes
     /// allocator overhead and allocations owned by the values themselves.
     pub fn storage_bytes(&self) -> usize {
@@ -188,12 +215,7 @@ impl Recorder {
 }
 
 pub fn record<V>(body: impl FnOnce() -> V) -> Run<V> using recorder: &Recorder {
-    let recording = Recording {
-        events: Vec::new_in(*Rc::allocator(&recorder.channel)),
-        failed: None,
-        asked: None,
-        incomplete: false,
-    };
+    let recording = Recording::empty(*Rc::allocator(&recorder.channel));
     Stream { recording, next: 0, limit: usize::MAX }.run(recorder, Mode::Capture, body)
 }
 
@@ -287,10 +309,6 @@ impl Stream {
         Q: StepCopy + Eq + Debug + Send + Sync + 'static,
         R: StepCopy + Send + Sync + 'static,
     {
-        let () = const { assert!(none::<Q, AnySecret>()) };
-        let () = const { assert!(none::<R, AnySecret>()) };
-        let () = const { assert!(none::<Q, AnyCapability>()) };
-        let () = const { assert!(none::<R, AnyCapability>()) };
         let log = &mut self.recording;
         if let Some(stop) = log.failed { return Err(stop) }
         let alloc = *log.events.allocator();
@@ -303,16 +321,9 @@ impl Stream {
             let saved = question.copy_step();
             let result = ask(provider, question);
             if reentered.get() { return Err(Stop::Reentered { at }) }
-            if let Ok(row) = Box::try_new_in(Answer { question: saved, result: result.copy_step() }, alloc) {
-                if log.events.try_push(Event { source, method, data: row }).is_ok() {
-                    log.failed = None;
-                    log.incomplete = false;
-                    self.next += 1;
-                    return Ok(result);
-                }
-            }
-            log.failed = Some(Stop::Storage { at });
-            return Err(Stop::Storage { at });
+            log.append(source, method, saved, result.copy_step())?;
+            self.next += 1;
+            return Ok(result);
         }
         if let Some(event) = log.at(at) {
             if event.source == source && event.method == method {
