@@ -25,9 +25,24 @@ pub const Goal = struct {
     owes: bool = true,
     /// The goal in `Waits.slots` whose proof needs this one.
     of: ?u32 = null,
+    implied_by: Def = .none,
 
     fn fault(g: Goal, c: anytype, code: typed.Code, left: T, right: T) anyerror {
+        if (comptime @hasDecl(@TypeOf(c.*), "add")) {
+            if (g.implied_by != .none) return c.add(.{
+                .origin = c.b.expr_origins[@backingInt(g.at)],
+                .code = code,
+                .a = try c.table.resolve(left),
+                .b = try c.table.resolve(right),
+                .implied_by = g.implied_by,
+            });
+        }
         return c.fault(g.at, code, left, right);
+    }
+
+    fn source(c: anytype, def: Def, pred: T) query.Error!Def {
+        if (comptime !@hasDecl(@TypeOf(c.q.*), "predicateOrigin")) return .none;
+        return (try c.q.predicateOrigin(def, pred)) orelse .none;
     }
 };
 
@@ -533,6 +548,7 @@ fn settle(c: anytype, s: anytype, i: u32) !void {
     const new = c.pending.items.len;
     defer for (c.pending.items[new..]) |*p| {
         p.of = i;
+        if (p.implied_by == .none) p.implied_by = g.implied_by;
     };
     // What a proof owes belongs to this goal, however often it is proved.
     const mark = c.table.owed.items.len;
@@ -628,6 +644,7 @@ fn expand(c: anytype, s: anytype) !void {
         const new = c.pending.items.len;
         defer for (c.pending.items[new..]) |*p| {
             p.of = i;
+            if (p.implied_by == .none) p.implied_by = g.implied_by;
         };
         goals.clearRetainingCapacity();
         const mark = c.table.owed.items.len;
@@ -676,7 +693,7 @@ fn calledConst(c: anytype, at: Expr, def: Def, args: T) anyerror!void {
         var k = c.ts.get(pred);
         if (k != .is_trait or k.is_trait.constness != .maybe) continue;
         k.is_trait.constness = c.const_context;
-        try c.pending.append(c.a, .{ .at = at, .pred = try fold.substEraseFree(c.ts, try c.ts.make(k), args) });
+        try c.pending.append(c.a, .{ .at = at, .pred = try fold.substEraseFree(c.ts, try c.ts.make(k), args), .implied_by = try Goal.source(c, def, pred) });
     }
 }
 
@@ -695,7 +712,7 @@ pub fn demands(c: anytype, at: Expr, def: Def, args: T, called: bool) !void {
                 goal = try c.ts.make(k);
             }
         }
-        try c.pending.append(c.a, .{ .at = at, .pred = goal });
+        try c.pending.append(c.a, .{ .at = at, .pred = goal, .implied_by = try Goal.source(c, def, pred) });
     }
     if (comptime @hasDecl(@TypeOf(c.q.*), "resultOutlives")) switch (c.q.kind(def)) {
         .fn_, .assoc_fn => if ((try c.q.resultOutlives(def)).len != 0)

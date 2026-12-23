@@ -48,6 +48,7 @@ pub const Fault = struct {
     codes: []const u16 = &.{},
     reason: S,
     at: ?Site,
+    implied_by: ?Site = null,
     /// The types that `typed` is about, or why a script has no output.
     left: S = "",
     right: S = "",
@@ -276,6 +277,10 @@ const Lane = struct {
                     .codes = try typedCodes(l.keep, f.code),
                     .reason = if (f.code == .literal_panic) l.q.text(f.name) else @tagName(f.code),
                     .at = .{ .crate = c, .place = f.origin.place, .token = @backingInt(f.origin.token) },
+                    .implied_by = if (f.implied_by == .none) null else .{
+                        .crate = l.q.db.crates[f.implied_by.crate],
+                        .place = l.q.db.crates[f.implied_by.crate].column(f.implied_by, .place),
+                    },
                     .left = f.left,
                     .right = f.right,
                 });

@@ -146,7 +146,7 @@ pub const Checked = union(enum) {
         }
     };
     /// `typed.Fault` with its types as text, because they can name variables of the check.
-    pub const Fault = struct { origin: hir.Origin, code: typed.Code, left: Str, right: Str, name: ids.Symbol, member: bool };
+    pub const Fault = struct { origin: hir.Origin, code: typed.Code, left: Str, right: Str, name: ids.Symbol, member: bool, implied_by: Def = .none };
     pub const Refused = struct {
         err: anyerror,
         /// The first fault that a query reported during the check.
@@ -300,7 +300,7 @@ pub fn compute(q: *Worker, d: Def) query.Error!query.Stored {
             } else out.* = .{ .refused = .{ .err = error.GapUnsettledBody, .cause = null } };
         } else {
             const faults = try q.a.alloc(Checked.Fault, b.t.faults.len);
-            for (faults, b.t.faults) |*to, f| to.* = .{ .origin = f.origin, .code = f.code, .left = try text(q, ts, f.a), .right = try text(q, ts, f.b), .name = f.name, .member = f.member };
+            for (faults, b.t.faults) |*to, f| to.* = .{ .origin = f.origin, .code = f.code, .left = try text(q, ts, f.a), .right = try text(q, ts, f.b), .name = f.name, .member = f.member, .implied_by = f.implied_by };
             out.* = .{ .faults = faults };
             final = q.cycles == cycles;
         }
