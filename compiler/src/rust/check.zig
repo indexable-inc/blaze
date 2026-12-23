@@ -232,6 +232,8 @@ const Lane = struct {
     local: ty.Types.Local = undefined,
     ts: ty.Types = undefined,
     cache: flows.Cache = .{},
+    /// The large ones of `cache`.
+    tables: std.heap.ArenaAllocator,
     depth: Depth,
     faults: std.ArrayList(Fault) = .empty,
     /// Bodies whose own faults are in `faults`. Who asks for such a body leaves its first reason at the item too.
@@ -485,12 +487,13 @@ fn either(a: A, backing: A, db: *Database, roots: []const Root, team: Team, past
         bodies.stored.release(&l.q);
         l.local.deinit();
         l.scratch.deinit();
+        l.tables.deinit();
     };
     for (lanes, 0..) |*l, i| {
         // Lanes allocate at the same time, so each has an arena of its own in the session's.
-        const keep = try a.create(std.heap.ArenaAllocator);
+        const keep = try a.create(@import("../fast/arena.zig"));
         keep.* = .init(a);
-        l.* = .{ .q = db.worker(keep.allocator(), @intCast(i)), .keep = keep.allocator(), .scratch = .init(backing), .depth = depth };
+        l.* = .{ .q = db.worker(keep.allocator(), @intCast(i)), .keep = keep.allocator(), .scratch = .init(backing), .tables = .init(backing), .depth = depth };
         l.q.query_scratch = backing;
         if (keeping) {
             l.reads = .{ .a = l.keep, .offsets = db.offsets, .below = if (db.base) |b| b.definitions.len else 0, .width = reuse.width };
@@ -552,8 +555,8 @@ fn either(a: A, backing: A, db: *Database, roots: []const Root, team: Team, past
         // Only bodies ask a lane's solver. Filling its large tables costs more than an edit's few bodies.
         if (ask == .body) for (lanes) |*l| {
             const wide = shared.defs.len > 64 * lanes.len;
-            if (wide) l.cache.wide = try .create(a);
-            if (keeping) l.cache.sources = try .create(a, if (wide) .wide else .small);
+            if (wide) l.cache.wide = try .create(l.tables.allocator());
+            if (keeping) l.cache.sources = try .create(l.tables.allocator(), if (wide) .wide else .small);
         };
         const whole = shared.defs;
         defer shared.defs = whole;

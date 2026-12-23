@@ -272,7 +272,7 @@ pub fn Database(comptime Names: type) type {
             const keeps_worker: Keeps = .{
                 // `Queue` in `mono/mod.zig` names those of `evaluator`.
                 .recorded = &.{ "memo", "checker", "evaluator", "sans_io", "lent", "holding" },
-                .nothing = &.{ "db", "a", "types", "lane", "current", "program_limit", "deepest", "query_scratch", "faults", "stack", "expansion", "projection", "evaluator_scratch", "cycles", "reads", "trail", "heard", "why" },
+                .nothing = &.{ "db", "a", "types", "lane", "current", "program_limit", "deepest", "query_scratch", "faults", "stack", "expansion", "projection", "evaluator_memory", "cycles", "reads", "trail", "heard", "why" },
             };
             comptime {
                 keeps_worker.names(Q);
@@ -293,8 +293,8 @@ pub fn Database(comptime Names: type) type {
             projection: ?*const @import("paths.zig").Projection = null,
             /// Kept by `Above.constant` between constants.
             evaluator: ?*anyopaque = null,
-            /// Scratch of an evaluator that a type created. `body/stored.zig` frees it with `checker`.
-            evaluator_scratch: ?*std.heap.ArenaAllocator = null,
+            /// All that an evaluator which a type created keeps, and its scratch. `body/stored.zig` frees them with `checker`.
+            evaluator_memory: ?*[2]std.heap.ArenaAllocator = null,
             /// Kept by `Above.checked` between bodies.
             checker: ?*anyopaque = null,
             /// Cycles met so far. A failure that met one is not final.
@@ -330,7 +330,7 @@ pub fn Database(comptime Names: type) type {
                 q.lent = w;
                 return w;
             }
-            /// Hands the library's worker to the next program, with what it remembers.
+            /// Hands the library's worker to the next one that asks. `release` in `body/stored.zig` empties it before.
             pub fn giveBack(q: *Q) void {
                 const w = q.lent orelse return;
                 const base = q.db.base.?;
