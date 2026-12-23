@@ -89,6 +89,58 @@ jobs:
           if (@($path -split ';' | Where-Object { $_ -eq "$HOME\.blaze\bin" }).Count -ne 1) { throw "PATH: $path" }
           if (Get-ChildItem -Force "$HOME\.blaze" -Filter '.install.*') { throw 'temporary files stay' }
           Stop-Process $server
+          # The server is down. A local archive and trusted manifest must suffice.
+          $env:BLAZE_VERSION = $env:VERSION
+          $env:BLAZE_MINIMAL = '1'
+          $env:BLAZE_HOME = "$env:RUNNER_TEMP\offline install"
+          $env:BLAZE_ARCHIVE = "$env:RUNNER_TEMP\out\$file"
+          $env:BLAZE_SHA256SUMS = "$www\v$env:VERSION\SHA256SUMS"
+          $installer = Join-Path $env:GITHUB_WORKSPACE 'packages\site-web\install.ps1'
+          $bin = "$env:BLAZE_HOME\bin"
+          function Expect-Failure($pattern) {
+            $message = try { & $installer; 'installed' } catch { "$_" }
+            if ($message -notmatch $pattern) { throw "Expected $pattern, got $message" }
+            if (Test-Path "$bin\blaze.exe") { throw 'Activated a failed installation' }
+          }
+          $row = "$sum  $file"
+          Set-Content $env:BLAZE_SHA256SUMS @($row, $row)
+          Expect-Failure 'Duplicate checksum'
+          Set-Content $env:BLAZE_SHA256SUMS "$row.extra"
+          Expect-Failure 'No Windows checksum'
+          Set-Content $env:BLAZE_SHA256SUMS "$row extra"
+          Expect-Failure 'Invalid checksum'
+          Set-Content $env:BLAZE_SHA256SUMS $row
+          $env:BLAZE_VERSION = ''
+          Expect-Failure 'Offline installation needs'
+          # The correct checksum cannot turn one release into another.
+          $env:BLAZE_VERSION = '9.9.9'
+          $other = "blaze-v9.9.9-$env:TRIPLE.tar.gz"
+          Set-Content $env:BLAZE_SHA256SUMS "$sum  $other"
+          Expect-Failure 'Unexpected archive layout'
+          zig build release -- archive 9.9.9 $env:TRIPLE "$env:RUNNER_TEMP\built\bin" $www
+          if ($LASTEXITCODE -ne 0) { throw 'Could not prepare wrong-version archive' }
+          $env:BLAZE_ARCHIVE = "$www\$other"
+          Set-Content $env:BLAZE_SHA256SUMS "$((Get-FileHash $env:BLAZE_ARCHIVE).Hash)  $other"
+          Expect-Failure 'Expected blaze 9.9.9'
+          Set-Content $env:BLAZE_SHA256SUMS $row
+          $env:BLAZE_ARCHIVE = "$env:RUNNER_TEMP\out\$file"
+          $env:BLAZE_VERSION = $env:VERSION
+          & $installer
+          $old = (Get-FileHash "$bin\blaze.exe").Hash
+          Set-Content "$bin\LICENSE-MIT" 'previous release'
+          # A sharing violation after both licences moved must restore them.
+          $held = [IO.File]::Open("$bin\README.md", 'Open', 'Read', 'None')
+          try {
+            $failed = $false
+            try { & $installer } catch { $failed = $true }
+            if (-not $failed) { throw 'Replaced a locked file' }
+          } finally { $held.Dispose() }
+          if ((Get-Content "$bin\LICENSE-MIT") -ne 'previous release' -or (Get-FileHash "$bin\blaze.exe").Hash -ne $old) {
+            throw 'Failed update changed the previous install'
+          }
+          pwsh -NoProfile -NonInteractive -File $installer
+          if ($LASTEXITCODE -ne 0 -or (Get-Content "$bin\LICENSE-MIT" -Raw).Trim() -eq 'previous release') { throw 'Offline replacement failed' }
+          if (Get-ChildItem -Force $env:BLAZE_HOME -Filter '.install.*') { throw 'Offline staging files remain' }
       - name: Install it
         id: unix_install
         if: runner.os != 'Windows'
