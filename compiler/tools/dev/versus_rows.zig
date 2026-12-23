@@ -55,6 +55,12 @@ fn pair(comptime name: S, comptime scale: u64) Row {
     return .{ .suite = "packages", .name = name, .ours = .{ .job = name }, .rival = .{ .blood_job = name }, .args = &.{name}, .inputs = &.{name}, .scale = scale };
 }
 
+/// A job that languages are compared by: many words at once, a hash over many keys, an ordered map. Blood's side is
+/// written with its own library where that has the thing, and with the same algorithm where it has not.
+fn substrate(comptime name: S, comptime job: S, comptime args: []const S, comptime input: S, comptime scale: u64) Row {
+    return .{ .suite = "substrate", .name = name, .ours = .{ .job = job }, .rival = .{ .blood_job = job }, .args = args, .inputs = &.{input}, .scale = scale };
+}
+
 fn missing(comptime suite: S, comptime name: S, comptime note: S) Row {
     return .{ .suite = suite, .name = name, .note = note };
 }
@@ -124,6 +130,14 @@ pub const rows = [_]Row{
     pair("toml", 2),
     pair("vt", 1),
     pair("zstd", 2),
+    substrate("words build", "words", &.{"words-build"}, "words-build", 5),
+    substrate("words scan", "words", &.{"words-scan"}, "words-scan", 2),
+    substrate("aHash", "keys", &.{ "ahash", "keys" }, "keys", 3),
+    substrate("FxHash", "keys", &.{ "fx", "keys" }, "keys", 3),
+    substrate("ordered map insert", "ordered", &.{ "insert", "ordered-insert" }, "ordered-insert", 1),
+    substrate("ordered map get", "ordered", &.{ "get", "ordered-get" }, "ordered-get", 1),
+    substrate("ordered map remove", "ordered", &.{ "remove", "ordered-remove" }, "ordered-remove", 1),
+    substrate("ordered map walk", "ordered", &.{ "walk", "ordered-walk" }, "ordered-walk", 1),
     missing("packages", "binfmt", "nearest: packages/machine and link; no reader with a public function of the same job"),
     missing("packages", "bitmap", "driver not written; ours: own::BitCol"),
     missing("packages", "cbor", "driver not written; ours: packages/cbor"),

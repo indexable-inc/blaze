@@ -28,6 +28,9 @@ a file at run time and writes its result.
   Where Blaze has no such program the row says `missing`. A row is never left out.
 - **Packages.** `NAME-job` holds `src/main.bl` and `main.blood`: the same whole file through the public function of our
   package and of theirs, such as every value of a TOML file as JSON or every block of an LZ4 file decoded.
+- **Substrate.** Jobs that languages are compared by in public: 500 words looked for at once, two hashes over a million
+  keys, an ordered map of 200,000 integers. Blood's side is `std.BTreeMap` for the map. Its library has no search for
+  many words and neither of the two hashes, so those three programs are ours, in Blood, with the same algorithm.
 
 Blood is 0.0.20, its programs unchanged, built with `--release --opt 3 --lto full`. The checksums are in
 [versus.zig](/compiler/tools/dev/versus.zig). Ours are built with `--opt speed`. Ours are safe Blaze without copies of a
