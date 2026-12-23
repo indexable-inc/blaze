@@ -1,4 +1,5 @@
 //! Reflect a library signature into an ordinary confined start.
+const Rows = @import("../project/rows.zig").Rows;
 const sources = @import("sources");
 const modes = @import("../rust/names/modes.zig");
 const generated = @import("../rust/live_source.zig");
@@ -315,7 +316,7 @@ fn generate(w: *W, name: S, params: []const Param, grants: bool, count: usize, r
     if (grants) try w.writeAll("Ok(runtime::entry::Status(code)) }); Ok(exit.0.0) }\n") else try w.writeAll("Ok(code) }\n");
 }
 
-fn prepare(a: A, io: Io, target: Target, count: usize, report: bool, err: *W) !?S {
+fn prepare(a: A, io: Io, target: Target, count: usize, report: bool, rows: *Rows, err: *W) !?S {
     const here = Io.Dir.cwd();
     const dir = here.realPathFileAlloc(io, target.package, a) catch |e| blk: {
         if (e != error.FileNotFound or std.mem.findScalar(u8, target.package, '/') != null) return e;
@@ -330,6 +331,7 @@ fn prepare(a: A, io: Io, target: Target, count: usize, report: bool, err: *W) !?
     const request: Request = .{ .io = io, .function = target.function, .cargo = &cargo.writer, .source = &source.writer, .grant_count = count, .report = report };
     if (try commands.inspect(a, io, dir, null, err, request) != 0) return null;
     const files = try package(a, cargo.written(), source.written());
+    rows.replay = .{ .expr = "", .earlier = 0, .generated = try cell.generatedFiles(a, &files) };
     var parts: [files.len * 2]S = undefined;
     for (files, 0..) |file, i| {
         parts[2 * i] = file.path;
@@ -369,12 +371,12 @@ fn invoke(a: A, io: Io, request: cell.Cell, target: Target, explicit: []const S,
     for (options.write) |path| try words.append(a, try std.mem.concat(a, u8, &.{ "fs=rw:", path }));
     for (options.env) |key| try words.append(a, try std.mem.concat(a, u8, &.{ "env=", key }));
     var err: W.Allocating = .init(a);
-    options.build.dir = prepare(a, io, target, words.items.len, request.batch != null, &err.writer) catch |e| {
+    var rows: Rows = .{ .a = a, .count_only = true };
+    options.build.dir = prepare(a, io, target, words.items.len, request.batch != null, &rows, &err.writer) catch |e| {
         try err.writer.print("Cannot call {s}.{s} ({t}). Use a local library package.\n", .{ target.package, target.function, e });
         return refused(err.written());
     } orelse return refused(err.written());
     try words.appendSlice(a, data);
-    var rows: @import("../project/rows.zig").Rows = .{ .a = a, .count_only = true, .replay = .{ .expr = "", .earlier = 0, .call = true } };
     options.build.rows = &rows;
     const report = if (request.batch != null) try cell.capture(a, io, options.build.dir) else null;
     defer if (report) |file| file.close(io);

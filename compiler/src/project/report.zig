@@ -202,7 +202,7 @@ pub fn tryFixes(a: A, dir: S, wrong: []Line, budget: *Rows, db: ?*const Database
     var previous: ?Line = null;
     for (wrong) |*line| {
         const spot = line.spot orelse continue;
-        if (spot.expanded) continue;
+        if (spot.expanded or position(line.file, spot.line(), budget.replay).generated) continue;
         if (previous) |p| {
             if (!std.mem.eql(u8, p.file, line.file) or p.spot.?.line() != spot.line()) label = 0;
         }
@@ -243,23 +243,39 @@ pub fn diagnose(a: A, w: *Io.Writer, dir: S, name: S, r: check.Report, rows: ?*R
     const open = lines.open;
     const cut = lines.cut;
     try tryFixes(a, dir, wrong, budget, db);
+    // A failed obligation can be attached to the wrapper that requested
+    // it, with the argument as its related site. Never try an edit there.
+    if (budget.replay) |replay| {
+        for ([_][]Line{ wrong, open }) |group| for (group) |*line| {
+            const other = line.fault.related orelse continue;
+            const primary = line.spot orelse continue;
+            if (!position(line.file, primary.line(), replay).generated) continue;
+            const spot = try other.crate.find(other.place, other.token) orelse continue;
+            const file = try paths.shown(a, dir, spot.file);
+            if (position(file, spot.line(), replay).generated) continue;
+            line.spot = spot;
+            line.file = file;
+        };
+    }
     if (rows) |result| {
         for ([_][]Line{ wrong, open }) |group| for (group) |line| {
             const f = line.fault.*;
             var buf: [5]u8 = undefined;
             const code = if (diagnosticCode(f)) |n| try std.fmt.bufPrint(&buf, "E{d:0>4}", .{n}) else if (f.certain) "error" else "incomplete";
+            const mapped = position(line.file, if (line.spot) |spot| spot.line() else 1, budget.replay);
             var message = Io.Writer.Allocating.init(a);
             if (!result.count_only) {
+                if (mapped.generated) try message.writer.writeAll("Compiler fault in generated source: ");
                 try describe(&message.writer, f);
                 try requiredAt(a, &message.writer, dir, f);
             }
             try result.add(.{
                 .crate = if (f.at) |at| at.crate.options.name else name,
-                .file = line.file,
-                .line = if (line.spot) |spot| spot.line() else 1,
-                .code = code,
+                .file = mapped.file,
+                .line = mapped.line,
+                .code = if (mapped.generated) "CompilerFault" else code,
                 .message = message.written(),
-                .fixes = f.fixes,
+                .fixes = if (mapped.generated) &.{} else f.fixes,
             });
         };
     }
@@ -384,20 +400,20 @@ fn position(file: S, number: usize, replay: ?Rows.Replay) Position {
     const raw: Position = .{ .file = file, .line = number };
     const source = replay orelse return raw;
     const generated: Position = .{ .file = file, .line = number, .generated = true };
-    if (std.mem.startsWith(u8, file, "blaze-rows/src/") or std.mem.startsWith(u8, file, "blaze-channel/src/") or std.mem.startsWith(u8, file, "blaze-session/src/")) return generated;
-    if (source.call and (std.mem.eql(u8, file, "src/arguments.bl") or std.mem.eql(u8, file, "src/view.bl"))) return generated;
+    for (source.generated) |path| if (std.mem.eql(u8, file, path)) return generated;
     if (!std.mem.eql(u8, file, "src/main.bl")) return raw;
-    if (source.call or number <= 1) return generated;
+    if (number <= 1) return generated;
     const n = number - 1;
     if (n <= source.earlier) return .{ .file = "session", .line = n };
     if (n > 1 + std.mem.countScalar(u8, source.expr, '\n')) return generated;
     return .{ .file = "cell", .line = n - source.earlier };
 }
 
-test "replay positions ignore the wrappers and preserve dependency locations" {
+test "replay positions identify wrappers and preserve dependency locations" {
     const t = std.testing;
     const src: Rows.Replay = .{ .expr = "fn f() {}\n1 +\n é", .earlier = 1 };
     const file = "src/main.bl";
+    try t.expect(position("helper.bl", 7, .{ .expr = "", .earlier = 0, .generated = &.{"helper.bl"} }).generated);
     try t.expectEqualDeep(Position{ .file = file, .line = 1, .generated = true }, position(file, 1, src));
     try t.expectEqualDeep(Position{ .file = "session", .line = 1 }, position(file, 2, src));
     try t.expectEqualDeep(Position{ .file = "cell", .line = 1 }, position(file, 3, src));
@@ -406,7 +422,10 @@ test "replay positions ignore the wrappers and preserve dependency locations" {
 }
 
 fn show(a: A, w: *Io.Writer, line: Line, label: ?check.Fault, replay: ?Rows.Replay) !void {
-    const spot = line.spot orelse return w.print(" --> {s}\n\n", .{line.file});
+    const spot = line.spot orelse {
+        if (position(line.file, 1, replay).generated) try w.writeAll("Compiler fault in generated source\n");
+        return w.print(" --> {s}\n\n", .{line.file});
+    };
     const original = spot.line();
     const mapped = position(line.file, original, replay);
     const number = mapped.line;

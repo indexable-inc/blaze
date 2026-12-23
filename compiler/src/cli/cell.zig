@@ -33,7 +33,7 @@ fn package(a: A, expr: S, query: bool) !Files {
     const head = if (query) query_prefix else prefix;
     var files: Files = undefined;
     files[0] = .{ .path = "Cargo.toml", .text = comptime manifest("cell") ++ "[dependencies]\nblaze-rows = { path = \"blaze-rows\" }\n" };
-    files[1] = .{ .path = "src/main.bl", .text = try std.mem.concat(a, u8, &.{ head, expr, suffix }) };
+    files[1] = .{ .path = generated_source.main_file, .text = try std.mem.concat(a, u8, &.{ head, expr, suffix }) };
     files[2] = .{ .path = "blaze-rows/Cargo.toml", .text = comptime manifest("blaze-rows") ++ "[dependencies]\nblaze-channel = { path = \"../blaze-channel\" }\n" };
     for (sources.rows, files[3..channel_manifest]) |row, *file| {
         file.* = .{ .path = try std.mem.concat(a, u8, &.{ "blaze-rows/src/", row.name }), .text = row.text };
@@ -55,9 +55,16 @@ fn key(files: *const Files, version: S) [32]u8 {
     return @import("../store/bundle.zig").keyedDomainHash("blaze eval", &parts);
 }
 
-fn prepare(a: A, io: Io, expr: S, query: bool) !S {
+pub fn generatedFiles(a: A, files: []const File) ![]const S {
+    const paths = try a.alloc(S, files.len);
+    for (files, paths) |file, *path| path.* = file.path;
+    return paths;
+}
+
+fn prepare(a: A, io: Io, expr: S, query: bool, rows: *Rows) !S {
     const files = try package(a, expr, query);
     if (files[1].text.len > 64 << 20) return error.SessionTooLarge;
+    if (rows.replay) |*replay| replay.generated = try generatedFiles(a, files[2..]);
     return publish(a, io, &files, key(&files, sources.version));
 }
 
@@ -207,7 +214,7 @@ const Native = struct {
     active: ?*Active = null,
     fn check(self: Native, a: A, io: Io, options: *commands.RunOptions, expr: S, query: bool, w: *Io.Writer, rows: *Rows) !u8 {
         if (self.active) |live| return live.check(self.id, expr, rows);
-        options.build.dir = try prepare(a, io, expr, query);
+        options.build.dir = try prepare(a, io, expr, query, rows);
         return commands.checkRows(io, options.build.dir, .kept, w, rows, true);
     }
     fn run(self: Native, a: A, io: Io, cell: Cell, options: commands.RunOptions, _: S, project_status: u8, _: usize) !Result {
