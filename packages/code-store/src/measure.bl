@@ -7,7 +7,7 @@ type Path = blaze_path::Path;
 type Error = blaze_store::Error;
 type Duration = core::time::Duration;
 
-pub struct Report {
+pub type Report(
     pub files: usize,
     pub source_bytes: u64,
     pub copies_693: u64,
@@ -16,7 +16,7 @@ pub struct Report {
     pub branch: Duration,
     pub transactions: u32,
     pub elapsed: Duration,
-}
+)
 
 fn size(cx: &blaze_runtime::Cx, dir: &Dir) -> Result<u64, Error> {
     let mut bytes = 0u64;
@@ -119,10 +119,10 @@ pub fn run(
 /// exactly one new split above it. Rewrites reuse the same split points.
 /// Counts exclude decoding the row and its numeric fields.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct Reads {
+pub type Reads(
     pub changes: u64,
     pub index_pages: u32,
-}
+)
 
 pub fn simulate(changes: u64, capacity: core::num::NonZeroU64) -> Reads {
     let mut pages = 0u32;
