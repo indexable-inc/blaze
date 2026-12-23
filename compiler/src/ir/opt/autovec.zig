@@ -275,9 +275,9 @@ fn iteration(b: *Builder, f: *const F, k: Kernel, ids: *Values) !void {
     }
 }
 
-// A packet covers two adjacent u64s or four low words of u64 expressions
-// consumed by a truncating store. The latter permits only operations which
-// commute with truncation. Never contract or reassociate scalar FP.
+// A packet covers two words, four low u32s or sixteen low bytes.
+// Narrow stores permit only operations that commute with truncation.
+// Never contract or reassociate scalar FP.
 const Packet = struct {
     size: u32 = 8,
     used: [96]bool = @splat(false),
@@ -299,11 +299,11 @@ const Packet = struct {
                 .gep => {
                     if (x.rhs != k.iv or f.insts.items(.op)[x.lhs] != .param) return null;
                 },
-                .load64, .load32, .store64, .store32 => {
-                    const store = x.op == .store64 or x.op == .store32;
+                .load64, .load32, .load8, .store64, .store32, .store8 => {
+                    const store = x.op.isStore();
                     if ((if (store) x.aux else x.rhs) != 0) return null;
                     const ptr = f.insts.get(x.lhs);
-                    if (ptr.op != .gep or ptr.aux != @as(u32, if (x.op == .store32 or x.op == .load32) 4 else 8)) return null;
+                    if (ptr.op != .gep or ptr.aux != x.op.accessWidth()) return null;
                     if (reads != 0 or target != none) {
                         if (p.size != ptr.aux) return null;
                     }
@@ -315,7 +315,7 @@ const Packet = struct {
                         p.used[x.rhs] = true;
                     } else reads |= @as(u32, 1) << @intCast(param);
                 },
-                .add, .mul, .bit_xor, .bit_and, .fadd => {},
+                .add, .sub, .mul, .bit_xor, .bit_and, .bit_or, .fadd => {},
                 else => return null,
             }
         }
@@ -334,16 +334,18 @@ const Packet = struct {
             if (!p.used[id]) continue;
             const x = f.insts.get(id);
             switch (x.op) {
-                .load64, .load32, .const_u64 => {},
-                .add, .mul, .bit_xor, .bit_and, .fadd => {
+                .load64, .load32, .load8, .const_u64 => {},
+                .add, .sub, .mul, .bit_xor, .bit_and, .bit_or, .fadd => {
                     if (x.op == .fadd and p.size != 8) return null;
+                    if (x.op == .mul and p.size == 1) return null;
                     p.used[x.lhs] = true;
                     p.used[x.rhs] = true;
                 },
                 else => return null,
             }
         }
-        if (p.size == 4 and p.used[k.iv]) return null;
+        if (p.size != 8 and p.used[k.iv]) return null;
+        if (p.size == 1 and f.insts.items(.op)[k.bound] == .const_u64 and f.constValueAt(k.bound) < 16) return null;
         return p;
     }
 
@@ -355,7 +357,9 @@ const Packet = struct {
             const x = f.insts.get(id);
             if (x.op == .const_u64 or x.op == .param) {
                 const value = if (x.op == .param) ids[id] else try b.constTyped(x.ty, x.constVal());
-                _ = try b.vector(if (p.size == 8) .vsplat64 else .vsplat32, value, none, slot);
+                // Both backends support word splats. Replicate the low byte once outside the loop.
+                const lane = if (p.size == 1) try b.mul(try b.bitAnd(value, try b.constU64(255)), try b.constU64(0x01010101)) else value;
+                _ = try b.vector(if (p.size == 8) .vsplat64 else .vsplat32, lane, none, slot);
             }
         }
         if (p.used[k.iv]) {
@@ -378,15 +382,17 @@ const Packet = struct {
             const x = f.insts.get(id);
             switch (x.op) {
                 .gep => ids[id] = try b.gep(ids[x.lhs], ids[k.iv], x.aux),
-                .store64, .store32 => _ = try b.vector(.vstore128, v[x.rhs], ids[x.lhs], none),
-                .load64, .load32 => if (p.used[id]) {
+                .store64, .store32, .store8 => _ = try b.vector(.vstore128, v[x.rhs], ids[x.lhs], none),
+                .load64, .load32, .load8 => if (p.used[id]) {
                     _ = try b.vector(.vload128, ids[x.lhs], none, v[id]);
                 },
                 .const_u64 => {},
                 else => {
                     if (!p.used[id]) continue;
                     const op: ssa.VectorOp = switch (x.op) {
-                        .add => if (p.size == 8) .vadd_u64x2 else .vadd_u32x4,
+                        .add => if (p.size == 1) .vadd_u8x16 else if (p.size == 8) .vadd_u64x2 else .vadd_u32x4,
+                        .sub => if (p.size == 1) .vsub_u8x16 else if (p.size == 8) .vsub_u64x2 else .vsub_u32x4,
+                        .bit_or => .vor128,
                         .mul => if (p.size == 8) .vmul_u64x2 else .vmla_u32x4,
                         .fadd => .vadd_f64x2,
                         .bit_xor => .vxor128,
@@ -502,7 +508,7 @@ fn build(a: Allocator, f: *const F, k: Kernel) !F {
     var packet = if (product == null) Packet.match(f, k) else null;
     if (packet) |*p| try p.prepare(&b, f, k, &ids, zero);
     var index = zero;
-    const batch: u64 = if (product != null) Product.width else 4;
+    const batch: u64 = if (product != null) Product.width else if (packet != null and packet.?.size == 1) 16 else 4;
     const limit = try b.bitAnd(ids[k.bound], try b.constU64(~(batch - 1)));
     const step = try b.constU64(batch);
     var steps: [4]u32 = undefined;
@@ -597,6 +603,7 @@ pub fn executeLoop(f: *const F, n: usize, dst: usize, mem: *[64]u64) !u64 {
     var vals: [256]u64 = undefined;
     var vec: [256][2]u64 = undefined;
     const words: *[128]u32 = @ptrCast(mem);
+    const bytes = std.mem.asBytes(mem);
     var block: u32 = 0;
     var pred: u32 = none;
     const args = [_]u64{ 0, dst * 8, n };
@@ -614,21 +621,28 @@ pub fn executeLoop(f: *const F, n: usize, dst: usize, mem: *[64]u64) !u64 {
                     switch (op) {
                         .viota64 => vec[d] = .{ vals[a[0]], vals[a[0]] + 1 },
                         .vsplat32 => vec[d] = @bitCast(@as([4]u32, @splat(@truncate(vals[a[0]])))),
-                        .vmla_u32x4, .vadd_u32x4 => {
+                        .vadd_u8x16, .vsub_u8x16 => {
+                            const l: @Vector(16, u8) = @bitCast(vec[a[0]]);
+                            const r: @Vector(16, u8) = @bitCast(vec[a[1]]);
+                            vec[d] = @bitCast(if (op == .vadd_u8x16) l +% r else l -% r);
+                        },
+                        .vmla_u32x4, .vadd_u32x4, .vsub_u32x4 => {
                             const l: @Vector(4, u32) = @bitCast(vec[a[0]]);
                             const r: @Vector(4, u32) = @bitCast(vec[a[1]]);
-                            vec[d] = @bitCast(if (op == .vmla_u32x4) l *% r +% @as(@Vector(4, u32), @bitCast(vec[d])) else l +% r);
+                            vec[d] = @bitCast(if (op == .vmla_u32x4) l *% r +% @as(@Vector(4, u32), @bitCast(vec[d])) else if (op == .vsub_u32x4) l -% r else l +% r);
                         },
                         .vsplat64 => vec[d] = @splat(vals[a[0]]),
                         .vload128 => vec[d] = mem[vals[a[0]] / 8 ..][0..2].*,
                         .vstore128 => mem[vals[d] / 8 ..][0..2].* = vec[a[0]],
                         .vsum_u64x2 => break :blk vec[a[0]][0] +% vec[a[0]][1],
-                        .vadd_u64x2, .vmul_u64x2, .vxor128, .vand128 => {
+                        .vadd_u64x2, .vsub_u64x2, .vmul_u64x2, .vxor128, .vand128, .vor128 => {
                             for (0..2) |i| {
                                 const l = vec[a[0]][i];
                                 const r = vec[a[1]][i];
                                 vec[d][i] = switch (op) {
                                     .vadd_u64x2 => l +% r,
+                                    .vsub_u64x2 => l -% r,
+                                    .vor128 => l | r,
                                     .vmul_u64x2 => l *% r,
                                     .vxor128 => l ^ r,
                                     .vand128 => l & r,
@@ -655,10 +669,16 @@ pub fn executeLoop(f: *const F, n: usize, dst: usize, mem: *[64]u64) !u64 {
                 .mul => vals[x.lhs] *% vals[x.rhs],
                 .bit_xor => vals[x.lhs] ^ vals[x.rhs],
                 .bit_and => vals[x.lhs] & vals[x.rhs],
+                .bit_or => vals[x.lhs] | vals[x.rhs],
                 .cmp_ule => @intFromBool(vals[x.lhs] <= vals[x.rhs]),
                 .cmp_ult => @intFromBool(vals[x.lhs] < vals[x.rhs]),
                 .select => if (vals[x.lhs] != 0) vals[x.rhs] else vals[x.aux],
                 .gep => vals[x.lhs] + vals[x.rhs] * x.aux,
+                .load8 => bytes[vals[x.lhs] + x.rhs],
+                .store8 => {
+                    bytes[vals[x.lhs] + x.aux] = @truncate(vals[x.rhs]);
+                    continue;
+                },
                 .load32 => words[(vals[x.lhs] + x.rhs) / 4],
                 .store32 => {
                     words[(vals[x.lhs] + x.aux) / 4] = @truncate(vals[x.rhs]);
