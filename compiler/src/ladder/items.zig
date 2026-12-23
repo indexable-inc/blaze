@@ -7,6 +7,7 @@ const path = std.fs.path;
 const now = @import("../accel/platform.zig").now;
 const rust = @import("../rust/mod.zig");
 const Options = @import("mod.zig").Options;
+const carry = @import("carry.zig");
 const ladder = @import("names.zig");
 const Keys = @import("keys.zig").Keys;
 
@@ -63,7 +64,7 @@ pub fn firstOf(targets: []const ?*ladder.Result, i: usize) ?*ladder.Result {
 }
 
 /// By crate: where its rows go. The programs of one package share a result.
-pub fn score(s: *rust.session.Session, db: *Database, keep: A, backing: A, targets: []const ?*ladder.Result, stage: ladder.Stage, triple: []const u8, team: Team, known: []const ?[]const u64) !void {
+pub fn score(s: *rust.session.Session, db: *Database, keep: A, backing: A, targets: []const ?*ladder.Result, stage: ladder.Stage, triple: []const u8, team: Team, known: []const ?[]const u64, watch: ?*carry.Watch) !void {
     const start = now();
     const meter = Meter.start(if (team.pool == null) .thread else .process);
     const lanes = try s.a.alloc(Lane, team.size());
@@ -133,7 +134,17 @@ pub fn score(s: *rust.session.Session, db: *Database, keep: A, backing: A, targe
         r.item_faults = r.counts.count();
     };
     if (ladder.depthOf(stage)) |depth| try @import("bodies.zig").score(s, db, keep, backing, targets, depth, team, &keys);
-    if (ladder.covers(stage, .code)) try @import("code.zig").score(db, keep, backing, targets, stage, triple, team.pool, &keys);
+    if (!ladder.covers(stage, .code)) return;
+    const left = try s.a.dupe(?*ladder.Result, targets);
+    if (watch) |w| for (targets, 0..) |target, i| {
+        const r = target orelse continue;
+        if (firstOf(targets, i) == null or !try w.carry(&lanes[0].q, keep, r, &keys)) continue;
+        r.carried = true;
+        for (left) |*x| if (x.* == r) {
+            x.* = null;
+        };
+    };
+    try @import("code.zig").score(db, keep, backing, left, stage, triple, team.pool, &keys);
 }
 
 pub fn run(comptime _: type, a: A, io: Io, roots: []const Str, opts: Options, w: *Io.Writer) !u8 {

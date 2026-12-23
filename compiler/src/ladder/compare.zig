@@ -256,6 +256,92 @@ pub fn run(a: A, io: Io, before: S, after: S, part: bool, w: *Io.Writer) !u8 {
     return @intFromBool(try print(a, w, &old, &new, part));
 }
 
+/// Every field of the two scores but what a run costs, so also what is the same in number and not in name.
+/// Exit 1 with the first differences.
+pub fn identical(a: A, io: Io, before: S, after: S, w: *Io.Writer) !u8 {
+    if (!std.mem.eql(u8, &try ledger.buildsOf(io, before), &try ledger.buildsOf(io, after))) return error.OtherBuilds;
+    return @intFromBool(!try equal(w, &try ledger.load(a, io, before), &try ledger.load(a, io, after)));
+}
+
+fn equal(w: *Io.Writer, old: *const ledger.Table, new: *const ledger.Table) !bool {
+    var n: usize = 0;
+    var differ: usize = 0;
+    for (std.enums.values(ledger.Group)) |group| {
+        for (new.getPtrConst(group).keys()) |name| if (!old.getPtrConst(group).contains(name)) {
+            differ += 1;
+            try w.print("differs {s}: only in the second\n", .{name});
+        };
+        for (old.getPtrConst(group).keys(), old.getPtrConst(group).values()) |name, *root| {
+            n += 1;
+            const why = if (new.getPtrConst(group).getPtr(name)) |other| difference(root, other) orelse continue else "only in the first";
+            differ += 1;
+            if (differ <= 40) try w.print("differs {s}: {s}\n", .{ name, why });
+        }
+    }
+    try w.print("same: {d} of {d} crates differ\n", .{ differ, n });
+    return differ == 0;
+}
+
+fn difference(x: *const ledger.Root, y: *const ledger.Root) ?S {
+    inline for (@typeInfo(ledger.Root).@"struct".field_names) |f| {
+        const field = @field(std.meta.FieldEnum(ledger.Root), f);
+        const l = &@field(x, f);
+        const r = &@field(y, f);
+        const is = switch (field) {
+            // `waits` follows from the rest.
+            .costs, .peak, .waits => true,
+            .cells => for (l.values, r.values) |p, q| {
+                if (p.measured != q.measured or p.done != q.done or p.total != q.total) break false;
+            } else true,
+            .rows => sameRows(l, r),
+            .needs => for (l.values, r.values) |p, q| {
+                if (p.len != q.len) break false;
+                const other = for (p, q) |one, two| {
+                    if (!std.mem.eql(u8, one, two)) break true;
+                } else false;
+                if (other) break false;
+            } else true,
+            .dir, .without, .system => std.mem.eql(u8, l.*, r.*),
+            .age, .inputs, .built, .class => l.* == r.*,
+        };
+        if (!is) return f;
+    }
+    return null;
+}
+
+fn sameRows(x: *const ledger.Rows, y: *const ledger.Rows) bool {
+    for (x.ok.values, y.ok.values) |p, q| if (!std.mem.eql(u64, p.items, q.items)) return false;
+    if (x.bad.items.len != y.bad.items.len) return false;
+    for (x.bad.items, y.bad.items) |p, q| {
+        if (p.key != q.key or p.rung != q.rung or p.mark != q.mark or p.line != q.line or p.n != q.n) return false;
+        inline for (.{ "path", "reason", "file", "detail" }) |text| if (!std.mem.eql(u8, @field(p, text), @field(q, text))) return false;
+    }
+    return true;
+}
+
+test "rust.session two scores are the same only when every row is" {
+    const t = std.testing;
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const Case = enum { nothing, cost, key, reason, count, missing };
+    for (std.enums.values(Case)) |case| {
+        errdefer std.debug.print("{t}\n", .{case});
+        var tables: [2]ledger.Table = @splat(.initFill(.empty));
+        for (&tables, 0..) |*table, i| {
+            const is: Case = if (i == 0) .nothing else case;
+            if (is == .missing) continue;
+            var root: ledger.Root = .{ .dir = "/x", .peak = if (is == .cost) 1 else 2 };
+            root.cells.getPtr(.code).* = .{ .measured = true, .done = if (is == .count) 0 else 1, .total = 2, .ns = root.peak };
+            try root.rows.ok.getPtr(.code).append(a, if (is == .key) 4 else 3);
+            try root.rows.bad.append(a, .{ .key = 5, .rung = .code, .mark = .gap, .reason = if (is == .reason) "x" else "y" });
+            try table.getPtr(.corpus).put(a, "c", root);
+        }
+        var discard: Io.Writer.Discarding = .init(&.{});
+        try t.expectEqual(case == .nothing or case == .cost, try equal(&discard.writer, &tables[0], &tables[1]));
+    }
+}
+
 test "rust.session compare names each lost function once and by its cause" {
     const t = std.testing;
     var arena = std.heap.ArenaAllocator.init(t.allocator);

@@ -16,6 +16,10 @@ const Entry = struct {
     apart: []const S,
     /// Files that count without what they import.
     also: []const S = &.{},
+    /// Files that count, but not what they import: the writer gets the answers of these stages, and its key has them.
+    leaves: []const S = &.{},
+    /// Files that do not count, nor what they import. The entry says why no change there changes what it names.
+    unseen: []const S = &.{},
 };
 const entries = [_]Entry{
     .{ .name = "names", .writer = "project/library_names.zig", .apart = &.{ "rust/types/", "rust/items/", "rust/body/", "rust/flow/", "rust/code/", "rust/mono/", "rust/layout/", "codegen/", "ir/", "deploy/", "ladder/", "know/", "cli/", "main.zig" } },
@@ -24,6 +28,10 @@ const entries = [_]Entry{
     // What these ask of the stages above them goes through `DB.Above`, and `types/asked.zig` keeps the answers.
     .{ .name = "checked", .writer = "rust/body/stored.zig", .apart = &(above_bodies ++ .{"rust/flow/"}), .also = &.{"project/bodies.zig"} },
     .{ .name = "graphs", .writer = "rust/flow/stored.zig", .apart = &above_bodies, .also = &.{"project/bodies.zig"} },
+    // Which instances a crate needs and what becomes of each. Bodies and graphs reach these stages through `DB.Above`, and
+    // `ladder/carry.zig` compares what came through it. The unseen files give them that, and `flow.family` for the bodies
+    // with an `inline for` or linear types, whose crates carry.zig never carries.
+    .{ .name = "code", .writer = "rust/mono/mod.zig", .apart = &.{ "rust/body/check/", "rust/body/lower/", "rust/flow/check/", "rust/flow/build/", "deploy/", "ladder/", "know/", "cli/", "main.zig" }, .leaves = &.{ "rust/flow/stored.zig", "rust/body/stored.zig" }, .unseen = &.{ "rust/flow/mod.zig", "rust/body/mod.zig", "rust/flow/held.zig" }, .also = &.{ "rust/body/written.zig", "ladder/carry.zig", "ladder/code.zig", "ladder/keys.zig", "ladder/items.zig", "ladder/names.zig", "project/shared.zig", "project/verdicts.zig", "project/package.zig", "rust/session.zig", "rust/front.zig" } },
     .{ .name = "arm64", .writer = "rust/mono/native.zig", .apart = &.{ "rust/mono/mod.zig", "rust/types/", "rust/items/", "project/", "deploy/", "ladder/", "know/", "cli/", "main.zig" } },
 };
 
@@ -53,13 +61,15 @@ const Tree = struct {
     }
 
     /// Every file from `writer` on, by path, each with the one that first led to it.
-    fn reach(t: *Tree, writer: S) !std.array_hash_map.String(S) {
+    fn reach(t: *Tree, writer: S, leaves: []const S, unseen: []const S) !std.array_hash_map.String(S) {
         var found: std.array_hash_map.String(S) = .empty;
         try found.put(t.a, writer, "");
         var i: usize = 0;
         while (i < found.count()) : (i += 1) {
             const from = found.keys()[i];
+            if (among(leaves, from)) continue;
             for ((try t.file(from)).imports) |to| {
+                if (among(unseen, to)) continue;
                 const slot = try found.getOrPut(t.a, to);
                 if (!slot.found_existing) slot.value_ptr.* = from;
             }
@@ -67,6 +77,11 @@ const Tree = struct {
         return found;
     }
 };
+
+fn among(list: []const S, path: S) bool {
+    for (list) |x| if (std.mem.eql(u8, x, path)) return true;
+    return false;
+}
 
 fn less(_: void, x: S, y: S) bool {
     return std.mem.lessThan(u8, x, y);
@@ -142,7 +157,7 @@ fn read(a: std.mem.Allocator, path: S, text: [:0]const u8) !File {
 
 /// Of all files that `writer` reaches. Null when one of them is in `apart`, after saying how it got there.
 fn digest(t: *Tree, e: Entry) !?[32]u8 {
-    const found = try t.reach(e.writer);
+    const found = try t.reach(e.writer, e.leaves, e.unseen);
     var bad = false;
     for (found.keys()) |path| for (e.apart) |x| if (std.mem.startsWith(u8, path, x)) {
         std.debug.print("sources: \"{s}\" would change with src/{s}, because its writer reaches it: src/{s}", .{ e.name, path, path });
@@ -178,7 +193,7 @@ pub fn main(init: std.process.Init) !u8 {
     defer tree.dir.close(init.io);
     if (std.mem.eql(u8, args[2], "--list")) {
         for (entries) |e| if (args.len > 3 and std.mem.eql(u8, e.name, args[3])) {
-            const found = try tree.reach(e.writer);
+            const found = try tree.reach(e.writer, e.leaves, e.unseen);
             for (found.keys(), found.values()) |path, from| std.debug.print("{s} < {s}\n", .{ path, from });
             return 0;
         };
@@ -193,7 +208,7 @@ pub fn main(init: std.process.Init) !u8 {
             continue;
         };
         try text.print(a, "/// Every error that these files name. Each program numbers its errors in its own way.\npub const {s}_errors = error{{", .{e.name});
-        const found = try tree.reach(e.writer);
+        const found = try tree.reach(e.writer, e.leaves, e.unseen);
         var names: std.array_hash_map.String(void) = .empty;
         for (found.keys()) |path| for ((try tree.file(path)).errors) |name| try names.put(a, name, {});
         std.mem.sortUnstable(S, names.keys(), {}, less);
@@ -208,6 +223,21 @@ pub fn main(init: std.process.Init) !u8 {
     // Two builds of one checkout can run at a time.
     try out.replace(init.io);
     return 0;
+}
+
+test "sources: a leaf counts and what it imports does not" {
+    const t = std.testing;
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    for ([_][2]S{ .{ "a.zig", "const b = @import(\"b.zig\");" }, .{ "b.zig", "const c = @import(\"c.zig\");" }, .{ "c.zig", "" } }) |f| try tmp.dir.writeFile(t.io, .{ .sub_path = f[0], .data = f[1] });
+    var tree: Tree = .{ .a = arena.allocator(), .io = t.io, .dir = tmp.dir };
+    try t.expectEqual(3, (try tree.reach("a.zig", &.{}, &.{})).count());
+    const cut = try tree.reach("a.zig", &.{"b.zig"}, &.{});
+    try t.expectEqual(2, cut.count());
+    try t.expect(cut.contains("b.zig"));
+    try t.expectEqual(1, (try tree.reach("a.zig", &.{}, &.{"b.zig"})).count());
 }
 
 test "sources: comments, layout and tests are not part of a digest; everything else and every import is" {

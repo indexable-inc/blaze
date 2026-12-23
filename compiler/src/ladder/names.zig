@@ -118,7 +118,11 @@ pub const Result = struct {
     rows: ledger.Rows = .{},
     costs: std.ArrayList(ledger.Cost) = .empty,
     inputs: u64 = 0,
+    /// Its row in the score that this one takes code rows over from.
+    before: ?*const ledger.Root = null,
     /// See `ledger.Root`.
+    built: u64 = 0,
+    carried: bool = false,
     without: S = "",
     needs: ledger.Needs = .initFill(&.{}),
     peak: u64 = 0,
@@ -288,6 +292,8 @@ const Lane = struct {
     part: ?*parts.Part = null,
     store: ?*stored.Store = null,
     kept: ?*stored.Kept = null,
+    answers: ?*carry.Answers = null,
+    before: ?*const ledger.Table = null,
 
     /// After a crate that got no memory, which can have stopped halfway in any of these.
     fn empty(l: *Lane) void {
@@ -461,6 +467,12 @@ const Lane = struct {
             for (roots) |c| try stored.compare(s, a, l.scratch.child_allocator, &p, path.basename(pkg.root), l.library.?.front.crates.items.len, c, l.target, l.team);
             return;
         }
+        const watch = if (l.answers) |s| try s.watch(a, &p.plan, p.keys, p.front.crates.items, l.library.?.front.crates.items.len) else null;
+        if (watch) |x| {
+            p.front.above = &x.above;
+            r.built = x.token(targets, r);
+            if (l.before) |all| r.before = all.getPtrConst(.corpus).getPtr(path.basename(pkg.root));
+        }
         var db = try p.front.queries(l.team.size());
         const judged = try a.alloc(bool, targets.len);
         const opens = if (depthOf(l.stage)) |depth| depth.opens() else false;
@@ -473,13 +485,14 @@ const Lane = struct {
         const backing = l.scratch.child_allocator;
         var bodies: ?@import("../project/bodies.zig").Bodies = if (l.kept == null or depthOf(l.stage) == null) null else try l.kept.?.open(a, backing, &p, &db, l.library.?.front.crates.items.len, l.team);
         defer if (bodies) |*b| b.close();
-        try items.score(&p.front, &db, keep, backing, targets, l.stage, l.target, l.team, l.keys);
+        try items.score(&p.front, &db, keep, backing, targets, l.stage, l.target, l.team, l.keys, watch);
         if (bodies) |*b| try l.kept.?.keep(backing, b, l.team);
         r.made = db.memo.bodies.load(.monotonic);
         r.read = db.memo.read.load(.monotonic);
         if (r.slot) |slot| {
             slot.made += r.made;
             slot.read += r.read;
+            if (r.carried) slot.carried += r.code.total else slot.instances += r.code.total;
         }
     }
 };
@@ -693,6 +706,7 @@ const Batch = struct {
 const parts = @import("parts.zig");
 const together_mod = @import("together.zig");
 const stored = @import("stored.zig");
+const carry = @import("carry.zig");
 const Budget = @import("../fast/budget.zig").Budget;
 const Shared = @import("../project/shared.zig").Shared;
 const session_mod = @import("../rust/session.zig");
@@ -721,7 +735,7 @@ pub fn work(a: A, io: Io, corpus: S, dir: S, jobs: u32, stage: Stage, opts: Opti
     }
     var buffer: [512]u8 = undefined;
     var discard = Io.Writer.Discarding.init(&buffer);
-    _ = try execute(io, &.{corpus}, .{ .top = 0, .jobs = jobs, .unlocked = true, .target = opts.target, .bodies = opts.bodies, .together = opts.together }, stage, &discard.writer, &part);
+    _ = try execute(io, &.{corpus}, .{ .top = 0, .jobs = jobs, .unlocked = true, .target = opts.target, .bodies = opts.bodies, .together = opts.together, .from = opts.from }, stage, &discard.writer, &part);
     if (part.failed) |err| return err;
     return 0;
 }
@@ -769,7 +783,7 @@ pub fn ranked(a: A, io: Io, dir: S, limit: usize, packages: *std.ArrayList(Packa
 
 fn record(a: A, part: *parts.Part, group: ledger.Group, pkg: Package, r: *Result) !void {
     if (r.failed) |err| try r.whole(a, if (r.graph_ns == 0) .graph else .names, .of(.of(err)), @errorName(err));
-    var root: ledger.Root = .{ .dir = pkg.root, .rows = r.rows, .costs = r.costs, .peak = r.peak, .inputs = r.inputs, .without = r.without, .needs = r.needs, .class = r.class };
+    var root: ledger.Root = .{ .dir = pkg.root, .rows = r.rows, .costs = r.costs, .peak = r.peak, .inputs = r.inputs, .built = if (r.failed != null or r.code.offered != 0 or r.code.panicking != 0) 0 else r.built, .without = r.without, .needs = r.needs, .class = r.class };
     if (r.refuses) {
         // A gap can be why the source got there.
         root.class = for (r.rows.bad.items) |row| {
@@ -802,6 +816,7 @@ fn record(a: A, part: *parts.Part, group: ledger.Group, pkg: Package, r: *Result
     const shown = @import("../rust/paths.zig").shown;
     for (root.rows.bad.items) |*row| row.file = try shown(a, pkg.root, row.file);
     for (root.costs.items) |*cost| cost.file = try shown(a, pkg.root, cost.file);
+    if (part.answers) |s| try s.flush();
     try part.record(group, &root);
 }
 
@@ -838,6 +853,8 @@ fn execute(io: Io, roots: []const S, opts: Options, stage: Stage, w: *Io.Writer,
     const home: ?S = corpus orelse opts.corpus orelse if (@import("builtin").is_test) null else try files.corpus(a);
     var base_library: ?*Library = null;
     var known: []const ?[]const u64 = &.{};
+    var before: ?*ledger.Table = null;
+    defer if (part) |p| if (p.answers) |s| s.close();
     const lease = try pool.acquirePool(io, opts.jobs);
     defer lease.release();
     const whole: Team = .{ .pool = lease.pool };
@@ -920,11 +937,29 @@ fn execute(io: Io, roots: []const S, opts: Options, stage: Stage, w: *Io.Writer,
             known = keys.made;
         }
         if (stage != .names) {
+            var watch: ?*carry.Watch = null;
+            if (part) |p| if (p.answers_at) |at| {
+                const old: ?ledger.All = if (opts.from) |file| try ledger.loadAll(a, io, file) else null;
+                const answers = try a.create(carry.Answers);
+                const taken: ?carry.Old = if (old) |x| try .open(a, x.answers) else null;
+                answers.* = try .init(std.heap.smp_allocator, io, at, libraries, target, if (taken) |x| x else null);
+                p.answers = answers;
+                watch = try answers.watchLibrary(a, libraries.len);
+                library.front.above = &watch.?.above;
+                if (old) |x| {
+                    before = try a.create(ledger.Table);
+                    before.?.* = x.table;
+                }
+                for (pkgs.items, sys) |pkg, *r| {
+                    r.built = watch.?.token(targets[0..libraries.len], r);
+                    if (before) |table| r.before = table.getPtrConst(.sysroot).getPtr(path.basename(pkg.root));
+                }
+            };
             if (score_library or (vendored and corpus == null)) {
                 const db = try a.create(Database);
                 db.* = try library.front.queries(whole.size());
                 library.db = db;
-                try items.score(&library.front, db, a, backing, targets[0..libraries.len], stage, target, whole, known);
+                try items.score(&library.front, db, a, backing, targets[0..libraries.len], stage, target, whole, known, watch);
             } else {
                 const q = try library.index(a, backing, whole.size());
                 if (corpus != null) try w.print("sysroot index: {d} faults, {d} unplaced impls outside root counts\n", .{ q.faults.items.len, library.db.?.index.unplaced.items.len });
@@ -973,6 +1008,8 @@ fn execute(io: Io, roots: []const S, opts: Options, stage: Stage, w: *Io.Writer,
     const together: ?together_mod.Together = if (opts.together) |file| try together_mod.load(a, io, file) else null;
     for (lanes, 0..) |*lane, i| {
         lane.kept = if (kept) |*x| x else null;
+        lane.answers = if (part) |p| p.answers else null;
+        lane.before = before;
         lane.store = if (files_of) |*x| x else null;
         lane.unlocked = opts.unlocked or opts.stored != null;
         // One package runs on the calling thread, so it may use the pool itself.

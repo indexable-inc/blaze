@@ -141,6 +141,8 @@ pub fn Front(comptime Above: type) type {
         global: ?*Above.Global = null,
         common: ?Above.Shared = null,
         base: ?*Above.Database = null,
+        /// Null: what asks about bodies goes to `mono.above`.
+        above: ?*const Above.Above = null,
         lane: Lane,
 
         pub fn init(a: A, libraries: []const *const Crate) !Self {
@@ -236,6 +238,7 @@ pub const Names = Front(struct {
     pub const Database = void;
     pub const Global = void;
     pub const Shared = void;
+    pub const Above = void;
     pub const queries = {};
 });
 

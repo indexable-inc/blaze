@@ -351,7 +351,7 @@ fn once(q: *Worker, d: Def) !bool {
 }
 
 /// Whether a constant may be able to call the function `d`, as `constItem` has it, for some arguments.
-fn constant(q: *Worker, d: Def) !bool {
+pub fn constant(q: *Worker, d: Def) !bool {
     if ((try q.signature(d)).constness == .const_) return true;
     if (q.kind(d) != .assoc_fn) return false;
     const owner = q.parent(d) orelse return false;

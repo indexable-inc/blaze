@@ -18,11 +18,14 @@
 //! Saved to --ledger=FILE, or ~/.blaze/ladder-{300,5000}.ledger beside the one it replaces.
 //! A score starts only when the store has the outputs of 99% of the build scripts and macros it asks for, or with
 //! --without-outputs.
+//! --from=LEDGER takes the code rows of LEDGER over where only `body/` or `flow/` changed and gave the code rung the same.
 //! --since=LEDGER scores only the crates that LEDGER has something against and a tenth of the others, in turn.
 //! The rest is skipped: it keeps an age in the new ledger and counts as nothing.
 //! --limit=300: a crate that needs more G instructions is `gap time`. One that crashes the scorer is `wrong crash`.
 //! zig build ladder -- --compare OLD NEW   (--compare-part: NEW was asked about some of OLD's crates only)
 //! What was ok in ledger OLD and is not in NEW, by cause, with places. Exit 1 when there is any.
+//! zig build ladder -- --same OLD NEW
+//! Whether both have the same rows and counts, cost apart: for a change that must change nothing, and for --from.
 //! zig build ladder -- --plan LEDGER [--top=12]
 //! Which causes to fix together, best first, for the most crates that then compile whole. See plan.zig.
 //! zig build ladder -- --blockers LEDGER --rung=R [--top=3]
@@ -140,7 +143,7 @@ const Cluster = struct { kind: []const u8, files: u32 = 0, crates: u32 = 0, sole
 /// The system that crates are scored for when nothing else is said.
 pub const here = (@import("../rust/package/mod.zig").Options{}).target;
 
-pub const Options = struct { rung: Rung = .syntax, top: usize = 25, failures: bool = false, all_files: bool = false, jobs: u32 = 0, oracle: bool = false, unlocked: bool = false, twice: bool = false, stored: ?[]const u8 = null, bodies: ?[]const u8 = null, together: ?[]const u8 = null, corpus: ?[]const u8 = null, names_root: ?[]const u8 = null, target: []const u8 = here, only: ?[]const u8 = null };
+pub const Options = struct { rung: Rung = .syntax, top: usize = 25, failures: bool = false, all_files: bool = false, jobs: u32 = 0, oracle: bool = false, unlocked: bool = false, twice: bool = false, stored: ?[]const u8 = null, bodies: ?[]const u8 = null, together: ?[]const u8 = null, from: ?[]const u8 = null, corpus: ?[]const u8 = null, names_root: ?[]const u8 = null, target: []const u8 = here, only: ?[]const u8 = null };
 
 pub fn command(a: Allocator, io: Io, args: []const []const u8, w: *Io.Writer) !u8 {
     if (args.len != 0 and std.mem.eql(u8, args[0], "--reduce")) return @import("reduce.zig").command(a, io, args[1..], w);
@@ -164,6 +167,7 @@ pub fn command(a: Allocator, io: Io, args: []const []const u8, w: *Io.Writer) !u
     var programs: @import("scripts.zig").Programs = .all;
     var compare = false;
     var compare_part = false;
+    var same = false;
     var plan = false;
     var slow = false;
     var blockers = false;
@@ -188,6 +192,8 @@ pub fn command(a: Allocator, io: Io, args: []const []const u8, w: *Io.Writer) !u
         } else if (std.mem.eql(u8, arg, "--compare-part")) {
             compare = true;
             compare_part = true;
+        } else if (std.mem.eql(u8, arg, "--same")) {
+            same = true;
         } else if (std.mem.eql(u8, arg, "--compare")) {
             compare = true;
         } else if (std.mem.eql(u8, arg, "--plan")) {
@@ -198,6 +204,8 @@ pub fn command(a: Allocator, io: Io, args: []const []const u8, w: *Io.Writer) !u
             slow = true;
         } else if (std.mem.startsWith(u8, arg, "--since=")) {
             since = arg["--since=".len..];
+        } else if (std.mem.startsWith(u8, arg, "--from=")) {
+            opts.from = arg["--from=".len..];
         } else if (std.mem.startsWith(u8, arg, "--limit=")) {
             limit = try std.fmt.parseInt(u32, arg["--limit=".len..], 10);
         } else if (std.mem.startsWith(u8, arg, "--part=")) {
@@ -286,7 +294,12 @@ pub fn command(a: Allocator, io: Io, args: []const []const u8, w: *Io.Writer) !u
     if (ranks != null and ((!score and opts.rung != .tests) or all)) return error.RanksRequireScore;
     // A ledger that is named after ranks says that it has all of them.
     if (crates != null and (!score or output == null)) return error.CratesRequireScoreAndLedger;
+    if (opts.from != null and (!score or since != null or opts.rung != .code)) return error.FromRequiresCodeScore;
     if ((limit != null or (since != null and opts.rung != .tests)) and !score) return error.PartialRequiresScore;
+    if (same) {
+        if (score or compare or roots.items.len != 2) return error.ExpectedTwoLedgers;
+        return @import("compare.zig").identical(a, io, roots.items[0], roots.items[1], w);
+    }
     if (compare) {
         if (score or roots.items.len != 2) return error.ExpectedTwoLedgers;
         return @import("compare.zig").run(a, io, roots.items[0], roots.items[1], compare_part, w);
@@ -313,7 +326,7 @@ pub fn command(a: Allocator, io: Io, args: []const []const u8, w: *Io.Writer) !u
             .code => .code,
             .lex, .syntax, .graph, .run, .reject, .tests => return error.RungHasNoScore,
         };
-        return @import("score.zig").run(a, io, .{ .corpus = corpus, .ranks = ranks orelse .{ .last = if (all or crates != null) 5000 else 300 }, .crates = crates, .jobs = if (opts.jobs == 0) 4 else opts.jobs, .stage = stage, .target = opts.target, .output = output, .since = since, .limit = limit orelse 300, .without_outputs = without_outputs, .bodies = opts.bodies, .together = opts.together }, w);
+        return @import("score.zig").run(a, io, .{ .corpus = corpus, .ranks = ranks orelse .{ .last = if (all or crates != null) 5000 else 300 }, .crates = crates, .jobs = if (opts.jobs == 0) 4 else opts.jobs, .stage = stage, .target = opts.target, .output = output, .since = since, .from = opts.from, .limit = limit orelse 300, .without_outputs = without_outputs, .bodies = opts.bodies, .together = opts.together }, w);
     }
     if (systems != null and !build_scripts) return error.SystemsRequireScripts;
     if (ready) {

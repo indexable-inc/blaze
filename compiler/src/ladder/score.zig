@@ -8,6 +8,7 @@ const ledger = @import("ledger.zig");
 const Rung = @import("mod.zig").Rung;
 const names = @import("names.zig");
 const united = @import("together.zig");
+const carry_mod = @import("carry.zig");
 const parts = @import("parts.zig");
 const system = @import("system.zig");
 const now = @import("../accel/platform.zig").now;
@@ -303,6 +304,8 @@ pub fn carry(table: *ledger.Table, since: *const ledger.Table, all: []const S, w
         if (root.age == 0) continue;
         root.* = since.getPtrConst(.corpus).get(name) orelse return error.IncompleteScore;
         root.age += 1;
+        // What its rows rest on is not among the answers of this score.
+        root.built = 0;
         if (n == 0) try w.writeAll("skipped:");
         if (n < 300) try w.print(" {s}", .{name});
         n += 1;
@@ -391,6 +394,9 @@ pub const Options = struct {
     output: ?S = null,
     /// The ledger that a partial score goes on from.
     since: ?S = null,
+    /// A ledger whose code rows are taken over where the code rung would get the same input. Every crate is scored up to
+    /// that rung. See `carry.zig`.
+    from: ?S = null,
     /// G instructions for one crate on all rungs.
     limit: u32 = 300,
     /// Scores also the crates whose build scripts and macros have not run, which then fail for that.
@@ -411,7 +417,7 @@ pub fn run(a: A, io: Io, opts: Options, w: *Io.Writer) !u8 {
     const file = opts.output orelse try std.fmt.allocPrint(a, "{s}/ladder-{s}{s}{s}{s}{s}{s}.ledger", .{ home, try opts.ranks.name(a), if (stage == .code) "" else ".", if (stage == .code) "" else @tagName(stage), if (own) "" else ".", if (own) "" else opts.target, if (opts.together == null) "" else ".together" });
     const together: ?united.Together = if (opts.together) |from| try united.load(a, io, from) else null;
     const builds: ledger.Builds = if (together) |x| x.id else ledger.own_builds;
-    if (opts.since) |from| if (!std.mem.eql(u8, &builds, &try ledger.buildsOf(io, from))) return error.OtherBuilds;
+    for ([_]?S{ opts.since, opts.from }) |other| if (other) |from| if (!std.mem.eql(u8, &builds, &try ledger.buildsOf(io, from))) return error.OtherBuilds;
     const old = try std.fmt.allocPrint(a, "{s}.before", .{file});
     const since: ?ledger.Table = if (opts.since) |from| try ledger.load(a, io, from) else null;
     var packages: std.ArrayList(names.Package) = .empty;
@@ -439,6 +445,8 @@ pub fn run(a: A, io: Io, opts: Options, w: *Io.Writer) !u8 {
     workers.target = opts.target;
     workers.bodies = opts.bodies;
     workers.together = opts.together;
+    workers.answers = stage == .code;
+    workers.from = opts.from;
     if (since) |*s| workers.unless = try choose(a, s, all, covered(stage));
     try parts.score(a, &workers, chosen[0].base, all, opts.jobs, opts.limit, w, &report.table);
     const wall = now() - start;
@@ -457,14 +465,17 @@ pub fn run(a: A, io: Io, opts: Options, w: *Io.Writer) !u8 {
     ledger.settle(&report.table);
     const cwd = Io.Dir.cwd();
     const replaced = try files.hasFile(io, file);
-    const previous: ?ledger.Table = since orelse if (replaced and std.mem.eql(u8, &builds, &try ledger.buildsOf(io, file))) try ledger.load(a, io, file) else null;
+    const taken: ?ledger.All = if (opts.from) |from| try ledger.loadAll(a, io, from) else null;
+    const kept = try workers.kept();
+    if (taken) |x| if (!carry_mod.Old.serves(x.answers, kept)) try w.writeAll("nothing was taken over: that score is by a compiler with another code rung, or kept no answers\n");
+    const previous: ?ledger.Table = since orelse if (taken) |x| x.table else if (replaced and std.mem.eql(u8, &builds, &try ledger.buildsOf(io, file))) try ledger.load(a, io, file) else null;
     if (replaced) try cwd.rename(file, cwd, old, io);
     if (together) |x| try w.print("One build per package, with features {x}: compare it with no score that has other builds.\n", .{x.id[0..4]});
     try report.summarize(w, if (previous) |*p| p else null);
-    try ledger.save(a, io, file, &report.table, builds);
+    try ledger.save(a, io, file, &report.table, builds, try carry_mod.Old.pack(a, kept));
     if (previous) |*p| {
         _ = try @import("compare.zig").print(a, w, p, &report.table, false);
-        try w.print("saved {s}; the previous score is {s}\n", .{ file, opts.since orelse old });
+        try w.print("saved {s}; the previous score is {s}\n", .{ file, opts.since orelse opts.from orelse old });
     } else try w.print("saved {s}\n", .{file});
     try whole(a, w, &report.table, stage);
     workers.remove();
