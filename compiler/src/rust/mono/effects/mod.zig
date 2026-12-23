@@ -18,9 +18,9 @@ const Sink = struct {
     fn of(queue: anytype) Sink {
         return .{ .a = queue.scratch, .ids = &queue.ids, .intrinsics = &queue.dispatch.intrinsics, .ts = queue.ts, .drops = &queue.drops, .jobs = @intCast(queue.jobs.items.len) };
     }
-    fn body(self: *Sink, job: anytype) !void {
-        try @import("flow.zig").scan(self.a, job.work.body.?, self);
-        const hooks = job.work.assertions orelse return;
+    fn body(self: *Sink, work: anytype) !void {
+        try @import("flow.zig").scan(self.a, work.body.?, self);
+        const hooks = work.assertions orelse return;
         var it = hooks.valueIterator();
         while (it.next()) |key| {
             const target = self.ids.get(key.*) orelse return error.GapAssertInstance;
@@ -74,7 +74,7 @@ pub fn declaration(q: anytype, d: Def, foreign: bool) !Declaration {
 /// What the prepared body of job `i` calls and does by itself. An edge past the jobs is a foreign function.
 pub fn own(queue: anytype, i: usize) !struct { edges: []const u32, bits: row.Row } {
     var sink = Sink.of(queue);
-    try sink.body(queue.jobs.items[i]);
+    try sink.body(queue.workOf(i));
     return .{ .edges = sink.edges.items, .bits = sink.bits };
 }
 
@@ -93,9 +93,9 @@ pub fn check(queue: anytype) !void {
         starts[i] = sink.edges.items.len;
         sink.bits = 0;
         const d = queue.ts.get(job.key).fn_def.def;
-        const made = job.how();
+        const made = queue.howOf(job);
         queue.out.at = d;
-        if (made.bounds != null or made.machine != null or made.shim != null or (if (job.work.linked) |l| l.code.?.made else queue.made.contains(job.key))) {
+        if (made.bounds != null or made.machine != null or made.shim != null or (if (queue.workOf(i).linked) |l| l.code.?.made else queue.made.contains(job.key))) {
             names[i] = if (made.bounds != null) "<bounds>" else if (made.machine != null) "<assembly>" else if (made.shim != null) "<fn pointer>" else "<closure>";
             allowed[i] = row.all;
         } else {
@@ -117,13 +117,13 @@ pub fn check(queue: anytype) !void {
         } else if (made.shim) |target| {
             try sink.edges.append(a, target);
         } else {
-            if (job.work.linked) |linked| {
+            if (queue.workOf(i).linked) |linked| {
                 sink.bits |= linked.code.?.effects;
                 for (linked.code.?.calls) |need| {
                     const p = linked.numbers[need];
                     try sink.edges.append(a, if (p.foreign) sink.jobs + p.number else p.number);
                 }
-            } else try sink.body(job);
+            } else try sink.body(queue.workOf(i));
         }
         local[i] = sink.bits;
     }

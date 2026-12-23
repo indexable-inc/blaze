@@ -357,9 +357,7 @@ pub fn register(queue: anytype, m: *const ssa.Machine, sig: ty.FnShape, depth: u
     const def = try ids.Def.init(.made, n + 1);
     const key = try queue.ts.make(.{ .fn_def = .{ .def = def, .args = T.no_args } });
     try queue.ids.put(queue.a, key, .{ .id = n, .signature = sig });
-    const made = try queue.a.create(@import("mod.zig").Job.Made);
-    made.* = .{ .machine = m };
-    try queue.append(.{ .key = key, .depth = depth + 1, .made = made });
+    try queue.append(.{ .key = key, .depth = depth + 1, .made = try queue.ownOf(.{ .machine = m }) });
     return key;
 }
 

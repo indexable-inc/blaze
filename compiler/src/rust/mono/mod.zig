@@ -93,10 +93,13 @@ pub const Job = struct {
     depth: u32,
     /// The job that was prepared when this one was first asked for. Its own number for what the program starts with.
     parent: u32 = undefined,
-    /// Null where the key alone says everything about the job.
-    made: ?*const Made = null,
-    /// From `prepare` until the job is done.
-    work: *Work = undefined,
+    made: Own = .source,
+
+    comptime {
+        std.debug.assert(@sizeOf(Job) == 16);
+    }
+    /// `source` where the key alone says everything about the job. Else one more than a place in `Queue.mades`.
+    pub const Own = enum(u32) { source, _ };
 
     /// What code the compiler makes for the job, if not that of a source body.
     pub const Made = struct {
@@ -110,7 +113,7 @@ pub const Job = struct {
 
         const source: Made = .{};
     };
-    /// In scratch.
+    /// From `prepare` until the job is done: see `Queue.works`.
     pub const Work = struct {
         body: ?*const Body = null,
         assertions: ?*const adapters.Assertions = null,
@@ -119,10 +122,6 @@ pub const Job = struct {
         /// Of its code, where `Coverage.digests` asks.
         digest: u64 = 0,
     };
-
-    pub fn how(job: *const Job) *const Made {
-        return job.made orelse &Made.source;
-    }
 };
 /// A record of the library in this program.
 const Linked = struct {
@@ -267,9 +266,9 @@ pub const Queue = struct {
     const keeps: reads.Keeps = .{
         .recorded = &.{ "answers", "bodies", "called", "dispatch", "drops", "hidden", "ids", "lately", "layout", "made", "narrow", "pool", "proof_cache", "quieted", "records", "solve_cache", "validity" },
         // Each touches `faulty`: their answers depend on every crate or on the lines of the source.
-        .unkept = &.{ "assembled", "foreign", "globals", "jobs", "locations", "routines", "sections", "type_names", "unwinding" },
+        .unkept = &.{ "assembled", "foreign", "globals", "jobs", "locations", "mades", "routines", "sections", "type_names", "unwinding" },
         // `known` decodes what is in `called`.
-        .nothing = &.{ "a", "arena", "asks", "c", "compare", "digests", "edges", "evaluating", "known", "open", "opened", "origins", "out", "outside", "pages", "panic", "preparing", "program", "q", "root", "scratch", "shared", "ts", "tupled" },
+        .nothing = &.{ "a", "arena", "asks", "c", "compare", "digests", "edges", "evaluating", "known", "open", "opened", "origins", "out", "outside", "pages", "panic", "preparing", "program", "q", "root", "scratch", "shared", "ts", "tupled", "works" },
     };
     comptime {
         keeps.names(Queue);
@@ -283,6 +282,9 @@ pub const Queue = struct {
     /// `extern "rust-call"`. Its last parameter is one tuple here, so it is Rust's own convention.
     tupled: ids.Symbol,
     jobs: std.ArrayList(Job) = .empty,
+    mades: std.ArrayList(*const Job.Made) = .empty,
+    /// Of the jobs from `from` on. A program that is only measured has those of one batch.
+    works: struct { from: usize = 0, list: std.ArrayList(*Job.Work) = .empty } = .{},
     preparing: ?u32 = null,
     /// The graph that the job being prepared made its instance of, here or in a lane.
     opened: ?*const Stored = null,
@@ -860,6 +862,29 @@ pub const Queue = struct {
         return result;
     }
 
+    pub fn howOf(self: *const Queue, job: Job) *const Job.Made {
+        return if (job.made == .source) &Job.Made.source else self.mades.items[@backingInt(job.made) - 1];
+    }
+
+    /// For `Job.made`.
+    pub fn ownOf(self: *Queue, made: Job.Made) !Job.Own {
+        const kept = try self.a.create(Job.Made);
+        kept.* = made;
+        try self.mades.append(self.a, kept);
+        return @fromBackingInt(std.math.cast(u32, self.mades.items.len) orelse return error.TooManyInstances);
+    }
+
+    /// Of a prepared job.
+    pub fn workOf(self: *const Queue, i: usize) *Job.Work {
+        return self.works.list.items[i - self.works.from];
+    }
+
+    /// The jobs before `i` are done.
+    pub fn done(self: *Queue, i: usize) void {
+        self.works.from = i;
+        self.works.list.clearRetainingCapacity();
+    }
+
     /// The one way into the queue. Jobs are prepared one after another, so whoever asks first is the same in each run.
     pub fn append(self: *Queue, job: Job) !void {
         const id = std.math.cast(u32, self.jobs.items.len) orelse return error.TooManyInstances;
@@ -965,9 +990,7 @@ pub const Queue = struct {
         try self.ids.put(self.a, key, .{ .id = id, .signature = sig, .how = .located(try self.dispatch.tracks(self, f.def)) });
         var job: Job = .{ .key = key, .depth = depth };
         if (symbol != null or foreign_abi != null or forward != null) {
-            const made = try self.a.create(Job.Made);
-            made.* = .{ .external = symbol, .external_signature = c_sig, .foreign = foreign_abi, .forward = forward };
-            job.made = made;
+            job.made = try self.ownOf(.{ .external = symbol, .external_signature = c_sig, .foreign = foreign_abi, .forward = forward });
         }
         try self.append(job);
         if (forward) |to| if (to) |provider| try self.demand(provider, depth + 1);
@@ -1000,9 +1023,7 @@ pub const Queue = struct {
         const instance = self.ids.getPtr(key) orelse return;
         if (instance.how.kind != .located) return;
         const id = std.math.cast(u32, self.jobs.items.len) orelse return error.TooManyInstances;
-        const made = try self.a.create(Job.Made);
-        made.* = .{ .shim = instance.id };
-        try self.append(.{ .key = key, .depth = depth, .made = made });
+        try self.append(.{ .key = key, .depth = depth, .made = try self.ownOf(.{ .shim = instance.id }) });
         instance.how = try .shimmed(id);
     }
 
@@ -1252,9 +1273,9 @@ pub const Queue = struct {
         return .{ .constant = k };
     }
 
-    fn options(self: *Queue, job: Job) calls.Options {
+    fn options(self: *Queue, i: usize) calls.Options {
         return .{
-            .assertions = job.work.assertions,
+            .assertions = self.workOf(i).assertions,
             .instances = &self.ids,
             .vtables = &self.dispatch.vtables,
             .intrinsics = &self.dispatch.intrinsics,
@@ -1264,8 +1285,8 @@ pub const Queue = struct {
             .c_abi = self.c,
             .routines = &self.routines,
             .unwinding = self.unwinding,
-            .location = if (self.ids.get(job.key)) |instance| instance.location() else false,
-            .export_c = job.how().foreign,
+            .location = if (self.ids.get(self.jobs.items[i].key)) |instance| instance.location() else false,
+            .export_c = self.howOf(self.jobs.items[i]).foreign,
             .target = self.out.target,
         };
     }
@@ -1277,20 +1298,21 @@ pub const Queue = struct {
 
     pub fn lower(self: *Queue, i: usize, a: A) !ssa.Function {
         const job = self.jobs.items[i];
-        const made = job.how();
-        if (job.work.linked) |l| return record.link(a, l.code.?, l.sites);
+        const made = self.howOf(job);
+        const mine = self.workOf(i);
+        if (mine.linked) |l| return record.link(a, l.code.?, l.sites);
         if (made.machine) |m| return assembly.lower(a, self.ts, m, if (self.sourced(job.key)) null else self.ids.get(job.key).?.signature);
         if (made.bounds) |target| return adapters.bounds(a, target, self.ids.get(job.key).?.location());
-        const opts = self.options(job);
+        const opts = self.options(i);
         if (made.forward) |to| return adapters.forward(a, self.ts, self.ids.get(job.key).?.signature, if (to) |target| self.ids.get(target).? else null, opts);
         if (made.shim != null) return calls.shim(a, self.ts, self.ids.get(job.key).?, adapters.definitionSite(self.q, self.ts.get(job.key).fn_def.def), opts);
-        return if (made.external) |symbol| try adapters.thunk(a, self.ts, made.external_signature.?, symbol, opts) else try code.lowerWith(a, self.ts, job.work.body.?, opts);
+        return if (made.external) |symbol| try adapters.thunk(a, self.ts, made.external_signature.?, symbol, opts) else try code.lowerWith(a, self.ts, mine.body.?, opts);
     }
 
     /// Makes the code of a job and drops it.
     fn tryLower(self: *Queue, i: usize, a: A) !void {
         const f = try self.lower(i, a);
-        if (self.digests) |all| self.jobs.items[i].work.digest = try all.of(a, &f);
+        if (self.digests) |all| self.workOf(i).digest = try all.of(a, &f);
     }
 
     fn seedConcrete(self: *Queue, d: Def) !void {
@@ -1308,9 +1330,10 @@ pub const Queue = struct {
         defer if (self.asks == null) if (self.opened) |kept| kept.leave(self.q.db.passing);
         const fresh = try self.scratch.create(Job.Work);
         fresh.* = .{};
-        self.jobs.items[i].work = fresh;
+        std.debug.assert(i == self.works.from + self.works.list.items.len);
+        try self.works.list.append(self.a, fresh);
         const job = self.jobs.items[i];
-        const how = job.how();
+        const how = self.howOf(job);
         if (how.external == null and how.machine == null and how.bounds == null and how.shim == null and how.forward == null) {
             const f = self.ts.get(job.key).fn_def;
             self.out.at = f.def;
@@ -1320,10 +1343,10 @@ pub const Queue = struct {
             if ((try self.dispatch.marksOf(self, f.def)).naked) {
                 if (self.asks != null) self.outside = true;
                 const machine = try assembly.naked(self, &(try self.named(job.key)).head, f.args, job.depth);
-                const made = try self.a.create(Job.Made);
-                made.* = how.*;
+                var made = how.*;
                 made.machine = machine;
-                self.jobs.items[i].made = made;
+                const own = try self.ownOf(made);
+                self.jobs.items[i].made = own;
                 return;
             }
             if (try self.adopt(i)) return if (self.compare) self.confirm(i);
@@ -1350,17 +1373,17 @@ pub const Queue = struct {
         };
         if (self.edges != .none) try self.landings(g, job.depth);
         const assertions = try adapters.assertions(self, g, job.depth);
-        job.work.assertions = assertions;
+        self.workOf(i).assertions = assertions;
         const body = try self.scratch.create(Body);
         body.* = g;
-        job.work.body = body;
-        try self.locations.body(self, &g, self.options(self.jobs.items[i]));
+        self.workOf(i).body = body;
+        try self.locations.body(self, &g, self.options(i));
     }
 
     /// Links the record of job `i`. False: this program makes the instance.
     fn adopt(self: *Queue, i: usize) !bool {
         const job = self.jobs.items[i];
-        if (job.made != null) return false;
+        if (job.made != .source) return false;
         const source = if (self.shared[tys.layerOf(job.key)]) |*s| s else return false;
         const known = try source.find(self, job.key);
         if (known.result == .private) return false;
@@ -1386,7 +1409,7 @@ pub const Queue = struct {
             },
         }
         try self.placed(job.depth + 1);
-        job.work.linked = linked;
+        self.workOf(i).linked = linked;
         return true;
     }
 
@@ -1493,12 +1516,12 @@ pub const Queue = struct {
 
     /// Makes the adopted instance `i` here as well. Its code must be the record's.
     fn confirm(self: *Queue, i: usize) !void {
-        const linked = self.jobs.items[i].work.linked.?;
+        const linked = self.workOf(i).linked.?;
         const theirs = try record.link(self.scratch, linked.code orelse return error.RecordWithoutCode, linked.sites);
-        self.jobs.items[i].work.linked = null;
+        self.workOf(i).linked = null;
         try self.instantiate(i);
         const ours = try self.lower(i, self.scratch);
-        self.jobs.items[i].work.linked = linked;
+        self.workOf(i).linked = linked;
         if (record.deep(theirs, ours)) return;
         self.out.fault = try std.fmt.allocPrint(self.a, "RecordDiffers {s}", .{self.q.text(self.q.name(self.ts.get(self.jobs.items[i].key).fn_def.def))});
         return error.RecordDiffers;
@@ -1603,7 +1626,7 @@ pub const Queue = struct {
 
         fn emitOne(p: *const Batch, i: usize, worker: *work.WorkerCtx) void {
             p.queue.out.module.functions.items[i] = p.queue.lower(i, p.arenas[worker.worker_id].allocator()) catch |err| {
-                p.queue.jobs.items[i].work.failure = err;
+                p.queue.workOf(i).failure = err;
                 return;
             };
         }
@@ -1615,7 +1638,7 @@ pub const Queue = struct {
             defer self.prices[n] += meter.spent();
             defer _ = arena.reset(.{ .retain_with_limit = @import("../../fast/arena.zig").scratch_kept });
             self.queue.tryLower(i, arena.allocator()) catch |err| {
-                self.queue.jobs.items[i].work.failure = err;
+                self.queue.workOf(i).failure = err;
             };
         }
     };
@@ -1641,10 +1664,10 @@ pub const Queue = struct {
         }
     }
 
-    /// Why code for `job` met a type without a layout.
-    fn refusal(self: *Queue, job: Job, a: A) A.Error!@FieldType(DB.Worker, "why") {
+    /// Why code for job `i` met a type without a layout.
+    fn refusal(self: *Queue, i: usize, a: A) A.Error!@FieldType(DB.Worker, "why") {
         // Only a job for a source body has one.
-        const body = job.work.body orelse return null;
+        const body = self.workOf(i).body orelse return null;
         var seen: IdMap(T, void) = .empty;
         for (body.locals) |local| if (try code.records_api.refusal(&self.records, self.ts, local.ty, &seen, a)) |why| return why;
         return null;
@@ -1677,6 +1700,7 @@ pub const Queue = struct {
                 continue;
             }
             _ = arena.reset(.{ .retain_with_limit = @import("../../fast/arena.zig").scratch_kept });
+            self.done(i);
             var count: usize = 0;
             const limit = @min(i + ready.len, self.jobs.items.len);
             while (i < limit) : (i += 1) {
@@ -1684,14 +1708,14 @@ pub const Queue = struct {
                 self.out.step = null;
                 const prepared = self.prepare(i);
                 // One that is lowered next on this thread takes one reading, after that.
-                prices[count] = if (ready.len == 1 and self.jobs.items[i].work.linked == null and !std.meta.isError(prepared)) 0 else meter.lap();
+                prices[count] = if (ready.len == 1 and self.workOf(i).linked == null and !std.meta.isError(prepared)) 0 else meter.lap();
                 prepared catch |err| {
                     const d = self.ts.get(self.jobs.items[i].key).fn_def.def;
                     try coverage.spend(self.a, d, prices[count]);
                     try coverage.failed(self, d, err);
                     continue;
                 };
-                if (self.jobs.items[i].work.linked != null) {
+                if (self.workOf(i).linked != null) {
                     const d = self.ts.get(self.jobs.items[i].key).fn_def.def;
                     try coverage.spend(self.a, d, prices[count]);
                     try coverage.done.append(self.a, d);
@@ -1707,17 +1731,17 @@ pub const Queue = struct {
             } else if (count == 1) {
                 defer prices[0] += meter.lap();
                 self.tryLower(ready[0], self.scratch) catch |err| {
-                    self.jobs.items[ready[0]].work.failure = err;
+                    self.workOf(ready[0]).failure = err;
                 };
             }
             self.out.step = null;
             for (batch.ids, prices[0..count]) |idx, price| {
                 const job = self.jobs.items[idx];
-                if (coverage.digests) |all| try all.code.append(all.a, job.work.digest);
+                if (coverage.digests) |all| try all.code.append(all.a, self.workOf(idx).digest);
                 try coverage.spend(self.a, self.ts.get(job.key).fn_def.def, price);
-                if (job.work.failure) |err| {
-                    const d = self.ts.get(self.jobs.items[job.how().bounds orelse idx].key).fn_def.def;
-                    self.q.why = if (err == error.Reported) try self.refusal(job, arena.allocator()) else null;
+                if (self.workOf(idx).failure) |err| {
+                    const d = self.ts.get(self.jobs.items[self.howOf(job).bounds orelse idx].key).fn_def.def;
+                    self.q.why = if (err == error.Reported) try self.refusal(idx, arena.allocator()) else null;
                     try coverage.failed(self, d, err);
                 } else if (self.sourced(job.key)) try coverage.done.append(self.a, self.ts.get(job.key).fn_def.def);
             }
@@ -1754,9 +1778,9 @@ pub const Queue = struct {
             defer for (arenas) |*arena| arena.deinit();
             const batch: Batch = .{ .queue = self, .arenas = arenas };
             workers.?.parallelFor(n, &batch, Batch.emitOne);
-            for (self.jobs.items, self.out.module.functions.items) |job, *func| {
+            for (self.jobs.items, self.works.list.items, self.out.module.functions.items) |job, mine, *func| {
                 self.out.at = self.ts.get(job.key).fn_def.def;
-                if (job.work.failure) |err| return err;
+                if (mine.failure) |err| return err;
                 try retain(self.a, func);
             }
         } else for (self.jobs.items, 0..) |job, j| {
