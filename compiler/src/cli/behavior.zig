@@ -38,7 +38,8 @@ pub const Record = struct {
     declarations: S = "",
     modes: Settings = defaults,
     pending: []const Choice = &.{},
-    last: ?Choice = null,
+    // An audit of edits, never replayed as input.
+    repaired: []const Choice = &.{},
 
     pub fn load(a: A, bytes: S) !Record {
         if (!std.mem.startsWith(u8, bytes, "{")) return .{ .declarations = bytes };

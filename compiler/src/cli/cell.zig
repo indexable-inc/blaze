@@ -162,7 +162,7 @@ pub fn evaluate(a: A, io: Io, cell: Cell) !Result {
         if (err != error.InvalidBehavior) return err;
         return .{ .status = 2, .diagnostics_text = behavior.usage ++ "\n", .snapshot = if (cell.snapshot != null) try record.save(a) else null };
     };
-    if (cell.snapshot != null) result.snapshot = try record.save(a);
+    if (cell.snapshot != null and result.snapshot == null) result.snapshot = try record.save(a);
     return result;
 }
 
@@ -248,8 +248,10 @@ fn respond(driver: anytype, a: A, io: Io, cell: Cell, record: *behavior.Record, 
         _ = try session.declaration(a, plan.body) orelse return error.InvalidSession;
         record.declarations = try session.append(a, record.declarations, plan.body);
     }
-    record.last = .{ .text = plan.body, .did = plan.did.items };
+    if (plan.did.items.len != 0) record.repaired = try std.mem.concat(a, behavior.Choice, &.{ record.repaired, &.{.{ .text = plan.body, .did = plan.did.items }} });
     if (decl != null) return .{ .status = 0, .output = answer.written(), .diagnostics_text = "", .did = plan.did.items };
+    // Enforce the record size limit before a guest can have effects.
+    const snapshot = if (cell.snapshot != null) try record.save(a) else null;
     var project_status: u8 = 0;
     if (request) |req| {
         var log = Io.Writer.Allocating.init(a);
@@ -263,6 +265,7 @@ fn respond(driver: anytype, a: A, io: Io, cell: Cell, record: *behavior.Record, 
     }
     var result = try driver.run(a, io, cell, run, expr, project_status);
     if (answer.written().len != 0) result.output = try std.mem.concat(a, u8, &.{ answer.written(), result.output });
+    result.snapshot = snapshot;
     result.did = plan.did.items;
     return result;
 }
@@ -378,7 +381,7 @@ test "eval tries two imports together, never runs trials and keeps the original 
     try t.expectEqual(2, driver.executions);
     try t.expectEqual(3, driver.checks);
     try t.expect(std.mem.startsWith(u8, result.output, "did: ") and std.mem.endsWith(u8, result.output, "\n42\n"));
-    try t.expect(std.mem.indexOf(u8, state.last.?.text, "crate::m::x") != null);
+    try t.expect(std.mem.indexOf(u8, state.repaired[0].text, "crate::m::x") != null);
     const failed = try driver.submit(a, &state, lib ++ "fn f() -> u8 { x() }");
     try t.expect(failed.status != 0);
     try t.expect(std.mem.indexOf(u8, failed.diagnostics_text, "tried: use crate::m::x  then") != null);

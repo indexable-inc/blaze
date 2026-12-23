@@ -43,6 +43,7 @@ pub const Session = struct {
 
     pub fn accept(self: *Session, result: engine.Result) !void {
         const snapshot = result.snapshot orelse return;
+        if (common.eq(self.snapshot, snapshot)) return;
         try self.memory.ensureTotalCapacity(std.heap.page_allocator, snapshot.len);
         if (self.disk) |*d| try d.save(snapshot);
         self.memory.clearRetainingCapacity();
