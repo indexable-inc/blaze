@@ -288,6 +288,8 @@ pub fn wellFormed(q: anytype, d: Def) Error!void {
             try sized;
         },
         .type_alias => try unused.alias(q, d),
+        // A block without functions names a convention as well.
+        .foreign_mod => _ = try @import("signature.zig").convention(q, d, true, q.node(d).item_foreign_mod.abi),
         .module => if (d.index == 0) try @import("entry.zig").check(q, d),
         else => {},
     }

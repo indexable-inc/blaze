@@ -654,3 +654,16 @@ test "rust.items the types that an item writes have the lifetimes that their par
     }
     try std.testing.expectEqual(0, wrong);
 }
+
+test "rust.items a convention has a name that Rust knows and a system that has it" {
+    try table(&.{
+        .{ "extern \"C\"{fn f();} extern \"system-unwind\"{} struct S{f:extern \"efiapi\" fn()}", null },
+        .{ "extern \"\"{}", "E0703" },
+        .{ "extern \"'\"{}", "E0703" },
+        .{ "extern \"systen\"{fn f();}", "E0703" },
+        .{ "extern \"rust-intrinsic\" fn f(){}", "E0703" },
+        .{ "struct S{f:extern \"c\" fn()}", "E0703" },
+        .{ "extern \"rust-invalid\" fn f(){}", "E0570" },
+        .{ "trait T{extern \"riscv-interrupt-m\" fn f();}", "E0570" },
+    });
+}
