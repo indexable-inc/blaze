@@ -575,6 +575,56 @@ pub fn inspect(a: A, io: Io, dir: S, member: ?S, w: *Io.Writer, request: anytype
     };
 }
 
+pub const Rename = struct { id: S, label: S };
+
+/// One selected crate, one checked fix. The rows writer still owns the
+/// stale-source check, the grant and the transaction across files.
+pub fn renameRows(io: Io, request: Rename, w: *Io.Writer, rows: *Rows) !u8 {
+    var arena = std.heap.ArenaAllocator.init(scratchBacking());
+    defer arena.deinit();
+    const a = arena.allocator();
+    const lease = try acquire(io);
+    defer lease.release();
+    const options: WorldOptions = .{ .dir = "." };
+    var asking: Records = .{ .o = &options };
+    const l = try load(a, io, null, ".", checked, lease.pool, w, .{ .from = .verdicts, .depth = .flow, .goal = .main, .records = &asking });
+    defer if (l.library) |lib| done(lib, w, false);
+    if (l.report.status() != 0) {
+        try report.flat(a, w, l.dir, l.report);
+        return l.report.status();
+    }
+    if (asking.asked.len != 1) {
+        try w.writeAll("rename needs one package. Run it in the package directory.\n");
+        return 2;
+    }
+    const records = try asking.asked[0].made;
+    if (try records.outline.broken()) |why| {
+        try w.print("cannot rename with incomplete records: {s}\n", .{why});
+        return 2;
+    }
+    const edits = switch (try records.rename(a, request.id, request.label)) {
+        .refusal => |why| {
+            try w.print("cannot rename {s}: {s}\n", .{ request.id, why });
+            return 1;
+        },
+        .edits => |edits| edits,
+    };
+    const result = try @import("recheck.zig").trial(a, records.outline.c, edits, l.db);
+    if (result.status() != 0) {
+        try w.writeAll("the renamed crate did not pass its check\n");
+        try report.flat(a, w, l.dir, result);
+        return result.status();
+    }
+    try rows.add(.{ .code = "rename", .message = request.id, .fixes = &.{.{
+        .name = request.label,
+        .edits = edits,
+        .kind = .sure,
+        .outcome = .checks,
+        .scope = "current crate",
+    }} });
+    return 0;
+}
+
 pub const WorldOptions = struct {
     dir: S,
     bin: ?S = null,

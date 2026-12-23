@@ -85,6 +85,72 @@ pub const World = struct {
         return .{ .outline = o, .uses = uses, .used = used, .digests = try digest.all(a, o, used), .facts = facts, .made = if (kept) |*k| k.made else null };
     }
 
+    pub const Rename = union(enum) { edits: []const @import("../check.zig").Edit, refusal: S };
+
+    /// A private free function in one checked crate. An unused spelling in
+    /// every source scope rules out capture even when the types would agree.
+    pub fn rename(w: *const World, a: A, id: S, label: S) !Rename {
+        const o = w.outline;
+        const x = for (o.definitions) |item| {
+            if (std.mem.eql(u8, item.id, id)) break item;
+        } else return .{ .refusal = "no such definition in this crate" };
+        if (x.def == Def.none or !o.isSource(x.place.buffer) or o.c.column(x.def, .kind) != .fn_)
+            return .{ .refusal = "select a free function written in source" };
+        const tr = o.c.ast(x.place.buffer);
+        if (tr.tag(x.place.node) != .item_fn) return .{ .refusal = "expected a function declaration" };
+        const f = tr.as(.item_fn, x.place.node);
+        if (f.vis != .none or f.flags.is_extern or std.mem.eql(u8, x.name, "main"))
+            return .{ .refusal = "cannot establish all external uses of this function" };
+        var lex = try @import("../syntax/lexer.zig").lex(a, label);
+        defer lex.deinit(a);
+        if (lex.invalid_count != 0 or lex.tokens.len != 2 or lex.tokens.items(.tag)[0] != .ident or
+            lex.slice(label, 0).len != label.len or std.mem.eql(u8, label, "_"))
+            return .{ .refusal = "choose one non-keyword identifier" };
+        var edits: std.ArrayList(@import("../check.zig").Edit) = .empty;
+        const link = try std.fmt.allocPrint(a, "[`{s}`]", .{id});
+        const short = try std.fmt.allocPrint(a, "[`{s}`]", .{x.name});
+        var declaration = false;
+        for (o.files, 0..) |file, index| {
+            const b = file.buffer;
+            const path = o.c.texts.get(b).?.file;
+            const v = o.c.view(b);
+            for (v.tokens.tags, 0..) |tag, i| {
+                const token: u32 = @intCast(i);
+                if (tag == .doc_outer or tag == .doc_inner) {
+                    const doc = o.spelling(b, token);
+                    const owner = o.definitions[o.owner(b, token)];
+                    const local = tag == .doc_outer and owner.parent == x.parent;
+                    for ([_]S{ link, short }, 0..) |needle, k| {
+                        if (k == 1 and !local) continue;
+                        var it = std.mem.splitSequence(u8, doc, needle);
+                        while (it.next()) |_| {
+                            const end = it.index orelse break;
+                            const pos = o.start(b, token) + end - 2 - x.name.len;
+                            try edits.append(a, .{ .file = path, .original = file.bytes, .start = pos, .end = pos + x.name.len, .text = label });
+                        }
+                    }
+                    continue;
+                }
+                if (tag != .ident and tag != .raw_ident) continue;
+                const word = v.word(token);
+                if (std.mem.eql(u8, word, label)) return .{ .refusal = try std.fmt.allocPrint(a, "{s} is already used in {s} at byte {d}", .{ label, path, o.start(b, token) }) };
+                if (!std.mem.eql(u8, word, x.name)) continue;
+                switch (w.uses.meaning(@intCast(index), token)) {
+                    .item => |d| if (d != x.def) continue,
+                    .nothing => continue,
+                    .off, .dead, .typed, .several, .unknown => return .{ .refusal = "an occurrence is inactive or unresolved" },
+                }
+                if (w.uses.shorthand.contains(.{ .buffer = b, .token = token }))
+                    return .{ .refusal = "a shorthand field needs an explicit binding" };
+                if (b == x.place.buffer and token == @backingInt(f.name)) declaration = true;
+                const pos = o.start(b, token);
+                try edits.append(a, .{ .file = path, .original = file.bytes, .start = pos, .end = pos + o.spelling(b, token).len, .text = label });
+            }
+        }
+        if (!declaration) return .{ .refusal = "the declaration has no unique source location" };
+        return .{ .edits = edits.items };
+    }
+
     /// One proposal covering every direct call in this
     /// configuration. Decline a public API, a generated use or a function value.
     pub fn nameArguments(w: *const World, a: A, owner: u32) !?@import("../check.zig").Fix {

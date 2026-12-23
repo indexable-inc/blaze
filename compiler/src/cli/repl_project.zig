@@ -16,6 +16,7 @@ pub const Request = struct {
     call: Call,
     chain: S,
     argument: S,
+    rename: ?commands.Rename = null,
     result: enum { rows, preview, write } = .rows,
 
     fn target(self: Request) S {
@@ -58,7 +59,7 @@ pub const Request = struct {
         var rows: Rows = .{ .a = a };
         const status = switch (self.call) {
             .commands => try @import("call.zig").collect(a, io, w, &rows, try commandFilter(a, self.chain)),
-            .check => try commands.checkRows(io, ".", .kept, w, &rows, true),
+            .check => if (self.rename) |r| try commands.renameRows(io, r, w, &rows) else try commands.checkRows(io, ".", .kept, w, &rows, true),
             .build => |bin| try commands.buildRows(io, .{ .bin = bin, .stays = true }, w, &rows),
             // This process's own stdout is not for test programs: `blaze mcp` reads the session there.
             .@"test" => |filter| try commands.runTestsRows(io, .{ .capture = w, .build = .{ .stays = true } }, if (filter) |f| &.{f} else &.{}, w, &rows),
@@ -92,7 +93,8 @@ fn parseProject(a: A, text: S) !?Request {
     if (lexed.invalid_count != 0 or tags.len < 6 or tags[3] != .l_paren) return error.InvalidProjectCall;
     const name = lexed.slice(text, 2);
     // Both plans receive only a check answer. The guest still needs its own write grant.
-    const choice = eq(name, "fix");
+    const rename = eq(name, "rename");
+    const choice = rename or eq(name, "fix");
     if (choice or (eq(name, "check") and tags.len >= 8 and tags[4] == .r_paren and tags[5] == .dot and eq(lexed.slice(text, 6), "fix"))) {
         const next: usize = if (choice) 8 else 9;
         if (tags.len <= next or tags[next - 1] != .r_paren) return error.InvalidProjectArgument;
@@ -101,6 +103,13 @@ fn parseProject(a: A, text: S) !?Request {
         } else if (tags[7] != .l_paren) return error.InvalidProjectArgument;
         const write = tags[next] != .eof;
         if (write and (tags.len != next + 5 or tags[next] != .dot or !eq(lexed.slice(text, next + 1), "write") or tags[next + 2] != .l_paren or tags[next + 3] != .r_paren)) return error.UnsupportedProjectQuery;
+        if (rename) return .{
+            .call = .check,
+            .argument = "",
+            .chain = ".fix()?",
+            .result = if (write) .write else .preview,
+            .rename = .{ .id = try lexer.unescapeStringLit(a, lexed.slice(text, 4), tags[4]), .label = try lexer.unescapeStringLit(a, lexed.slice(text, 6), tags[6]) },
+        };
         const plan: S = if (choice) try std.fmt.allocPrint(a, ".choice({s}, {s})?", .{ lexed.slice(text, 4), lexed.slice(text, 6) }) else ".fix()?";
         return .{ .call = .check, .argument = "", .result = if (write) .write else .preview, .chain = plan };
     }
@@ -209,6 +218,11 @@ test "repl fix previews and writes consume only a check answer" {
     defer arena.deinit();
     const a = arena.allocator();
     const preview = (try parse(a, "project.check().fix()")).?;
+    const rename = (try parse(a, "project.rename(\"crate::old\", \"new\").write()")).?;
+    try t.expect(rename.result == .write);
+    try t.expectEqualStrings("crate::old", rename.rename.?.id);
+    try t.expectEqualStrings("new", rename.rename.?.label);
+    try t.expectError(error.InvalidProjectArgument, parse(a, "project.rename(id(), \"new\")"));
     try t.expect(std.mem.endsWith(u8, try preview.expression(a), "project.check()?.fix()?"));
     const write = (try parse(a, "project.fix(\"job.rs:12\", \"a\").write()")).?;
     try t.expect(std.mem.endsWith(u8, try write.expression(a), "project.check()?.choice(\"job.rs:12\", \"a\")?.write()?"));

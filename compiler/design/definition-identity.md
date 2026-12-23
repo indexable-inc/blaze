@@ -81,3 +81,10 @@ and body tokens and used names, skipping declaration labels and doc comments.
 It excludes generated items without source, modules, imports and bodyless
 functions. Local spelling still matters. Matching rows can differ in inferred
 types or context. Check the command status for incomplete coverage.
+
+From one package, preview with `blaze eval 'project.rename("crate::old", "fresh")'`
+or enter the same expression in the REPL. Append `.write()` with an existing
+write grant to apply the checked plan. This first cut accepts private free
+functions, edits resolved words and bracketed code links (full item path or
+same-parent name), and conservatively refuses a spelling used in any source
+scope. Coverage is the active crate. It does not search external prose.
