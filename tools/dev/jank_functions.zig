@@ -56,6 +56,10 @@ pub const Score = struct {
     }
 };
 
+pub fn fixed(text: S) u64 {
+    return std.hash.Wyhash.hash(0, text) | (1 << 63);
+}
+
 pub const Builder = struct {
     hashes: std.ArrayList(u64) = .empty,
     lines: std.ArrayList(u32) = .empty,
@@ -72,7 +76,7 @@ pub const Builder = struct {
             const id = try b.ids.getOrPut(tmp, text);
             if (!id.found_existing) id.value_ptr.* = b.ids.count();
             break :id id.value_ptr.*;
-        } else std.hash.Wyhash.hash(0, text) | (1 << 63);
+        } else fixed(text);
         try b.hashes.append(tmp, hash);
         try b.lines.append(tmp, line);
     }
