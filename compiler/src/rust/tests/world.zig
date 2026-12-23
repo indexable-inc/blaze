@@ -37,9 +37,12 @@ const Run = struct {
     }
 
     fn query(a: std.mem.Allocator, src: S, before: ?[]align(16) const u8, edition: rust.ids.Edition, request: ?world.fact.Request) !Run {
-        return inspect(a, src, before, edition, null);
+        return visitQuery(a, src, before, edition, request, null);
     }
     fn inspect(a: std.mem.Allocator, src: S, before: ?[]align(16) const u8, edition: rust.ids.Edition, comptime visitor: anytype) !Run {
+        return visitQuery(a, src, before, edition, null, visitor);
+    }
+    fn visitQuery(a: std.mem.Allocator, src: S, before: ?[]align(16) const u8, edition: rust.ids.Edition, request: ?world.fact.Request, comptime visitor: anytype) !Run {
         var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
         defer arena.deinit();
         const mem = arena.allocator();
@@ -93,6 +96,8 @@ test "rust.world typed facts survive moving a definition and invalidate on type 
     try std.testing.expectEqualStrings(fresh.text, moved.text);
     const changed = try Run.query(a, header ++ "fn f(x: u64) -> u64 { x }", moved.left, .rust2024, r);
     try std.testing.expect(std.mem.indexOf(u8, changed.text, "u64") != null);
+}
+
 test "rust.world private rename covers calls and doc links and refuses capture" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
@@ -1130,6 +1135,8 @@ test "rust.world typed facts retain numeric ranges and a separate reason at each
     try t.expectEqual(2, std.mem.count(u8, again.text, "\"target\":{"));
     try t.expectEqual(4, std.mem.count(u8, again.text, "\"argument\":{"));
     try t.expectEqual(2, std.mem.count(u8, again.text, "\"because\":[{"));
+}
+
 test "rust.world claims name the premise and leave each unsafe site open" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
