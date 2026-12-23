@@ -12,7 +12,7 @@ show up as a row naming it, its waiter and its holder.
 
 ## What
 
-1. **One lock home**, `crates/blaze-lock/src/lib.rs`, re-exported as `blaze_core::lock`: `Lock<T>` (mutex), `ReadLock<T>`
+1. **One lock home**, `packages/lock/src/lib.rs`, re-exported as `blaze_core::lock`: `Lock<T>` (mutex), `ReadLock<T>`
    (reader-writer) and `Signal` (condition), built on blaze's own word locks (`lock::raw`: a futex
    word on Linux, the wait on an address on macOS). Each takes a `&'static str` name where it is
    made (`Lock::new("store.packs", v)`). `new` is `const`, so statics work. There is no `Default`.
@@ -41,7 +41,7 @@ show up as a row naming it, its waiter and its holder.
    locks and their guards, each naming its `blaze_core::lock` replacement. The crates below
    blaze-core in the graph carry their own `clippy.toml`.
 5. **DST.** `Sim::stall_holders` stalls a lock holder mid critical section on the virtual clock.
-   `crates/blaze-core/src/lock_tests.rs` draws workers, turns, schedules and stalls, and checks
+   `packages/core/src/lock_tests.rs` draws workers, turns, schedules and stalls, and checks
    that each recorded `LockWait` names the lock, the waiter and the stalled holder with the
    virtual wait. A planted hot lock is the control.
 

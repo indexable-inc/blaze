@@ -9,11 +9,11 @@ Extends D183 (`docs/plan/design/end-state.md`) so CAD models export directly int
 workflows (CC0 PBR packs + SDF-driven wear/AO/cavity smart materials + analytic normal maps) and
 Flecs v4.2 ECS worlds without leaving `#![no_std]` sans-IO deterministic Rust. All renderer-agnostic
 PBR math, environments, texture sampling, smart materials, procedural CC0 synthesis, and HDR optical
-bloom live in the standalone reusable library crate `crates/blaze-pbr`.
+bloom live in the standalone reusable library crate `packages/pbr`.
 
 ## Implemented architecture (and what it beats)
 
-1. **Standalone reusable PBR library (`crates/blaze-pbr`).**
+1. **Standalone reusable PBR library (`packages/pbr`).**
    - `#![no_std]`, `#![blaze::sans_io]`, `#![forbid(unsafe_code)]`, zero third-party deps, usable
      directly by CAD previewers, game engines, and Flecs worlds alike.
    - Modules: `brdf` (Cook-Torrance GGX, Heitz 2018 VNDF rough GGX importance sampling `sample_ggx_vndf`,
@@ -80,7 +80,7 @@ bloom live in the standalone reusable library crate `crates/blaze-pbr`.
    - `Part::uv_mode` / `Model::set_uv_mode`, `Model::assembly_tape`, `PartSocket`, `PbrMeshOpts`,
      `GameAsset::prepare_pbr_scene`, `GameAsset::export_flecs_prefab`, and `GameAsset::preview_pbr` wire
      the whole pipeline together.
-   - `crates/blaze-cad/examples/pbr_hero.rs` builds and renders three complete multi-part photoreal hero
+   - `packages/cad/examples/pbr_hero.rs` builds and renders three complete multi-part photoreal hero
      assets at 960×640 9-SPP (8 threads) to `.glb`, `.flecs`, and denoised HDR PNGs:
      1. **Alpine Cedar & Slate Mountain Cabin** (20 parts, furnished 3D Edison-lit interior behind
         reflective glass, aged copper gutter/ridge, wrought-iron hardware, mossy `WeatheredRock` outcrops,

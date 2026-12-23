@@ -2,7 +2,7 @@
 ;; third-party crates, plus lint-only guidance for batteries whose API differs slightly
 ;; (docs/plan/design/std-bstd-bridge.md).
 ;;
-;; Mechanical rewrites (exact signature-compatible exports verified in `crates/blaze-std`):
+;; Mechanical rewrites (exact signature-compatible exports verified in `packages/bstd`):
 ;;   - `memchr::{memchr, memchr2, memchr3, memrchr, memrchr2, memrchr3, memchr_iter, Memchr}`
 ;;     and `memchr::memmem::{find, find_iter, FindIter, Finder}` -> `bstd::search::...`
 ;;   - `unicode_ident::{is_xid_start, is_xid_continue, UNICODE_VERSION}` -> `bstd::unicode::...`
@@ -61,7 +61,7 @@
   (match rust "(extern_crate_declaration name: (identifier) @root)"))
 
 ;; ---------------------------------------------------------------------------
-;; 1. Mechanical drop-in: `memchr` -> `bstd::search` (`crates/blaze-memchr`)
+;; 1. Mechanical drop-in: `memchr` -> `bstd::search` (`packages/memchr`)
 ;; ---------------------------------------------------------------------------
 
 (rule (memchr-use-list-elem list elem)
@@ -147,7 +147,7 @@
   (replace root "bstd::search"))
 
 ;; ---------------------------------------------------------------------------
-;; 2. Mechanical drop-in: `unicode_ident` -> `bstd::unicode` (`crates/blaze-unicode`)
+;; 2. Mechanical drop-in: `unicode_ident` -> `bstd::unicode` (`packages/unicode`)
 ;; ---------------------------------------------------------------------------
 
 (rule (unicode-ident-use-list-elem list elem)
@@ -185,7 +185,7 @@
   (replace root "bstd::unicode"))
 
 ;; ---------------------------------------------------------------------------
-;; 3. Mechanical drop-in: `crc32c` -> `bstd::digest` (`crates/blaze-ids/src/crc32c.rs`)
+;; 3. Mechanical drop-in: `crc32c` -> `bstd::digest` (`packages/ids/src/crc32c.rs`)
 ;; ---------------------------------------------------------------------------
 
 (rule (crc32c-use-list-elem list elem)

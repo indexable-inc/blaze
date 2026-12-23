@@ -16,7 +16,7 @@ Loop `invariant`, `spec fn`, `forall` and `==>` are verus.md's too; nothing here
 syntax. Parts 1 to 3 read the native clauses' clause groups.
 
 **Where it stands.** On the item layer the profile table lives in
-`crates/blaze-manifest/src/layout/profile.rs` (where `contract_checks` is planned beside
+`packages/manifest/src/layout/profile.rs` (where `contract_checks` is planned beside
 `overflow-checks`); the syntax has nodes. A
 contract test is a mode of `blaze test`, not an attribute (part 2); the `contract_test` tool
 attribute still registered in `crates/blaze-surface/src/tool_attrs.rs` goes.
@@ -203,7 +203,7 @@ How they are made:
   `<Ret as Debug>::fmt` when the trait solver proves `Ret: Debug`, and prints the type's name
   otherwise.
 - **Profile home:** `contract_checks` belongs beside `overflow-checks` in
-  `crates/blaze-manifest/src/layout/profile.rs`, read from the raw manifest and applied along the
+  `packages/manifest/src/layout/profile.rs`, read from the raw manifest and applied along the
   `inherits` chain. A non-bool value, or the
   key under `build-override` or `package.<spec>`, is refused naming the profile.
 - **Refused, not skipped:** an `ensures` check in a function with a `mut` parameter (the clause

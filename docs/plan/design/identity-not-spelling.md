@@ -43,10 +43,10 @@ Rules 21 (keys-cover-every-input), 55 (own-the-language) and 75 (nothing-ambient
     `let x = x..`. Test code is read.
 - **`blaze::core_assert_eq`** (`rules/core_assert_eq.rs`) reports a bare, `core::` or
   `std::` `assert_eq!` / `assert_ne!`, test code included.
-  - `bstd::test::assert_eq!` / `assert_ne!` (`crates/blaze-std/src/test_asserts.rs`) print
+  - `bstd::test::assert_eq!` / `assert_ne!` (`packages/bstd/src/test_asserts.rs`) print
     both sides by reflection with no `Debug` bound. `expect_err` / `expect_ok` replace
     `unwrap_err` / `unwrap`.
-  - `crates/harness/harness-learn` is ported, and its test-only `Debug` derives are gone.
+  - `packages/harness/harness-learn` is ported, and its test-only `Debug` derives are gone.
 - **std-not-bstd** (`crates/blaze-cli/src/units.rs`). A Rust-edition library in bstd's own
   dependency closure meets `std = "bstd"` without `std-allow-rust` when its root has
   `#![no_std]` and denies `blaze::std_use`. The lint stage then refuses any std or alloc path

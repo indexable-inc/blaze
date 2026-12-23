@@ -7,19 +7,19 @@ date: 2026-12-06
 
 ## Today
 
-- `crates/blaze-gpu-emit/src/gpu.rs` stores nested `If`, `Switch`, `For` and `While` regions and
+- `packages/gpu-emit/src/gpu.rs` stores nested `If`, `Switch`, `For` and `While` regions and
   combinators such as `Map`, `Filter`, `Scan` and `Reduce`. The struct-of-arrays tables keep
   values, nodes and regions separately.
-- `crates/blaze-gpu-emit/src/verify.rs` checks region structure, scopes, operand types, linear state
+- `packages/gpu-emit/src/verify.rs` checks region structure, scopes, operand types, linear state
   tokens and uniformity. `verify_safe_gpu_air` also checks shared-memory limits and loop bounds
   to produce a `VerifiedSafeGpuAir` proof.
-- `crates/blaze-gpu-emit/src/fuse.rs` combines eligible pipelines into a single
+- `packages/gpu-emit/src/fuse.rs` combines eligible pipelines into a single
   `FusedPipeline` loop to cut memory traffic.
-- `crates/blaze-gpu-emit` lowers structured regions to CPU LIR or emits MSL, WGSL, SPIR-V and
+- `packages/gpu-emit` lowers structured regions to CPU LIR or emits MSL, WGSL, SPIR-V and
   PTX directly. The GPU backends retain the region tree through emission.
-- `crates/blaze-tts/src/gpu_vocoder.rs` uses the verifier and the WGSL and MSL emitters to
+- `packages/tts/src/gpu_vocoder.rs` uses the verifier and the WGSL and MSL emitters to
   seal kernels as `bstd::gpu::SafeKernelRef`. Shader hot reload uses
-  `crates/blaze-gpu-emit/src/hot_gpu.rs`.
+  `packages/gpu-emit/src/hot_gpu.rs`.
 
 ## Representation: Regionalized Value State Dependence Graph (RVSDG)
 
@@ -41,4 +41,4 @@ GPU AIR → region verification → combinator fusion
 ```
 
 Routing the typed shader front end directly into GPU AIR remains planned. The shader attribute
-macros still use the token parser in `crates/gpu-macros/src/ir.rs`.
+macros still use the token parser in `packages/gpu-macros/src/ir.rs`.

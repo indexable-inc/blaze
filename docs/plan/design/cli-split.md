@@ -3,7 +3,7 @@ status: plan
 summary: "The blaze-cli split: its module dependency picture (one 88-module knot, 15 leaves), the target crates each group joins or becomes, the seams (a typed error per crate, a request value and a per-driver context for the 12-argument signature), the waves with disjoint files, what stays in blaze-cli, and the risks."
 date: 2026-11-27
 phase: unstarted
-unbuilt: [crates/blaze-peer, crates/blaze-home, crates/blaze-sweep, crates/blaze-wasm64-make, crates/blaze-kinds, crates/blaze-run-parent, crates/blaze-test-drive, crates/blaze-export-drive, crates/blaze-request, crates/blaze-native-c, crates/blaze-rungs, crates/blaze-rungs/rungs]
+unbuilt: [packages/peer, packages/home, packages/sweep, packages/wasm64-make, packages/kinds, packages/run-parent, packages/test-drive, packages/export-drive, packages/request, packages/native-c, packages/rungs, packages/rungs/rungs]
 ---
 # The blaze-cli split: targets, seams, waves
 

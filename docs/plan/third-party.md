@@ -89,7 +89,7 @@ cache when one is chosen (off unless chosen), so something has to speak TLS. Opt
 
 Option 3 removes the need for reads of public records; fetching sources still needs TLS.
 
-**zstd**. `crates/blaze-zstd` now provides both the RFC 8878 encoder and decoder in Rust.
+**zstd**. `packages/zstd` now provides both the RFC 8878 encoder and decoder in Rust.
 The alternative for the store is lz4 at a worse compression ratio.
 
 Measure first. The page cache is the only cache (rule 51), and uncompressed records mapped in

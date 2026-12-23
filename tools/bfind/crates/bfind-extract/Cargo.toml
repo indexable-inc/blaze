@@ -13,10 +13,10 @@ path = "src/lib.rs"
 doctest = false
 
 [dependencies]
-blaze-deflate = { path = "../../../../crates/blaze-deflate" }
-blaze-int = { path = "../../../../crates/blaze-int" }
-blaze-memchr = { path = "../../../../crates/blaze-memchr" }
-blaze-own = { path = "../../../../crates/blaze-own" }
+blaze-deflate = { path = "../../../../packages/deflate" }
+blaze-int = { path = "../../../../packages/int" }
+blaze-memchr = { path = "../../../../packages/memchr" }
+blaze-own = { path = "../../../../packages/own" }
 
 [dev-dependencies]
-blaze-own = { path = "../../../../crates/blaze-own", features = ["std", "testing"] }
+blaze-own = { path = "../../../../packages/own", features = ["std", "testing"] }

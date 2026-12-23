@@ -3,7 +3,7 @@
 
 Machine-checked functional-equivalence proofs for branch-free constant-time masking,
 selection, equality, unsigned less-than, and conditional swap primitives matching
-Blaze's `#![no_std]` `crates/blaze-pqc/src/ct.rs` and `crates/blaze-pqc/src/x25519.rs`:
+Blaze's `#![no_std]` `packages/pqc/src/ct.rs` and `packages/pqc/src/x25519.rs`:
 
 - `ct_select_eq_ite`: `(a &&& ~~~mask) ||| (b &&& mask) = if cond then b else a`
   (width-polymorphic `BitVec w`, plus `BitVec 64`, `BitVec 32`, `BitVec 8`, and `UInt8`)
@@ -117,7 +117,7 @@ theorem ct_select_u8_bv_eq_ite (cond : Bool) (a b : BitVec 8) :
     ctSelect cond a b = if cond then b else a :=
   ct_select_eq_ite cond a b
 
-/-- `UInt8` constant-time byte selection (`crates/blaze-pqc/src/ct.rs::select_u8`). -/
+/-- `UInt8` constant-time byte selection (`packages/pqc/src/ct.rs::select_u8`). -/
 def ctSelectUInt8 (cond : Bool) (a b : UInt8) : UInt8 :=
   let mask : UInt8 := if cond then 0xFF else 0x00
   (a &&& ~~~mask) ||| (b &&& mask)
@@ -132,7 +132,7 @@ theorem ct_select_uint8_eq_ite (cond : Bool) (a b : UInt8) :
 
 /-! ### Branchless Nonzero & Constant-Time Equality (`ct.rs::from_u64_nz`, `from_u64_eq`) -/
 
-/-- Branchless nonzero detector (`crates/blaze-pqc/src/ct.rs::from_u64_nz`):
+/-- Branchless nonzero detector (`packages/pqc/src/ct.rs::from_u64_nz`):
 `((x ||| (0 - x)) >>> (w - 1))` equals `1` iff `x ≠ 0`, else `0`. -/
 def ctNzBit {w : Nat} (x : BitVec w) : BitVec w :=
   (x ||| (0 - x)) >>> (w - 1)
@@ -171,15 +171,15 @@ theorem ctNzBit_correct {w : Nat} (hw : 0 < w) (x : BitVec w) :
     · simp only [hx0, decide_eq_true h1, Bool.true_or, ↓reduceIte]
     · simp only [hx0, decide_eq_true h2, Bool.or_true, ↓reduceIte]
 
-/-- Branchless 64-bit constant-time equality (`crates/blaze-pqc/src/ct.rs::from_u64_eq`). -/
+/-- Branchless 64-bit constant-time equality (`packages/pqc/src/ct.rs::from_u64_eq`). -/
 def ctEq64 (x y : BitVec 64) : Bool :=
   (ctNzBit (x ^^^ y) ^^^ 1) == 1
 
-/-- Branchless 32-bit constant-time equality (`crates/blaze-pqc/src/ct.rs::from_u32_eq`). -/
+/-- Branchless 32-bit constant-time equality (`packages/pqc/src/ct.rs::from_u32_eq`). -/
 def ctEq32 (x y : BitVec 32) : Bool :=
   (ctNzBit (x ^^^ y) ^^^ 1) == 1
 
-/-- Branchless 8-bit constant-time equality (`crates/blaze-pqc/src/ct.rs::from_u8_eq`). -/
+/-- Branchless 8-bit constant-time equality (`packages/pqc/src/ct.rs::from_u8_eq`). -/
 def ctEq8 (x y : BitVec 8) : Bool :=
   (ctNzBit (x ^^^ y) ^^^ 1) == 1
 
@@ -304,7 +304,7 @@ theorem ct_lt_u32_correct (x y : BitVec 32) :
   rw [ct_lt_bit_correct (by decide)]
   by_cases h : x < y <;> simp [h]
 
-/-- Exact model of Blaze's `crates/blaze-pqc/src/ct.rs::from_u64_lt`:
+/-- Exact model of Blaze's `packages/pqc/src/ct.rs::from_u64_lt`:
 128-bit zero-extended subtraction followed by MSB shift `>> 127`. -/
 def ctLt64Widen (x y : BitVec 64) : Bool :=
   ((BitVec.zeroExtend 128 x - BitVec.zeroExtend 128 y) >>> 127) == 1
@@ -346,8 +346,8 @@ theorem ct_lt_u64_widen_correct (x y : BitVec 64) :
 
 /-! ### Branchless Conditional Swap (X25519 Montgomery Ladder `cswap`) -/
 
-/-- Branchless XOR conditional swap (`crates/blaze-pqc/src/ct.rs::cswap_u64` &
-`crates/blaze-pqc/src/x25519.rs::cswap`). -/
+/-- Branchless XOR conditional swap (`packages/pqc/src/ct.rs::cswap_u64` &
+`packages/pqc/src/x25519.rs::cswap`). -/
 def ctCswap {w : Nat} (swap : Bool) (a b : BitVec w) : BitVec w × BitVec w :=
   let mask := ctMask swap
   let diff := mask &&& (a ^^^ b)
@@ -385,7 +385,7 @@ structure Fe64 where
   l4 : BitVec 64
   deriving DecidableEq, Repr
 
-/-- Exact model of `crates/blaze-pqc/src/x25519.rs::cswap` over 5×64-bit limbs. -/
+/-- Exact model of `packages/pqc/src/x25519.rs::cswap` over 5×64-bit limbs. -/
 def ctCswapFe (swap : Bool) (a b : Fe64) : Fe64 × Fe64 :=
   let m := ctMaskFromBit (if swap then (1 : BitVec 64) else 0)
   let x0 := m &&& (a.l0 ^^^ b.l0)

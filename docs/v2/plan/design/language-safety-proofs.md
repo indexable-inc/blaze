@@ -1,11 +1,11 @@
 ---
 status: current
-summary: "Blaze's machine-checked language safety suite (crates/blaze-cert/src/lang_safety.rs): six formal language metatheorems across coinductive LRAT, bitvector LRAT, and zero-axiom CIC, paired with three causal planted-soundness-hole controls and the BLAZE-PCC-V1 VerifiedArtifact gate."
+summary: "Blaze's machine-checked language safety suite (packages/cert/src/lang_safety.rs): six formal language metatheorems across coinductive LRAT, bitvector LRAT, and zero-axiom CIC, paired with three causal planted-soundness-hole controls and the BLAZE-PCC-V1 VerifiedArtifact gate."
 date: 2026-12-03
 ---
 # Machine-Checked Language Safety Proofs
 
-`crates/blaze-cert/src/lang_safety.rs` establishes six core language safety metatheorems and three
+`packages/cert/src/lang_safety.rs` establishes six core language safety metatheorems and three
 causal planted-soundness-hole controls directly inside Blaze's `#![no_std]`, `#![forbid(unsafe_code)]`
 verification core. Every positive proof is independently re-checked and sealed into a portable
 `BLAZE-PCC-V1` envelope that mints a Rule-74 `VerifiedArtifact` proof token.

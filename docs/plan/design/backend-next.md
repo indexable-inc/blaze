@@ -3,7 +3,7 @@ status: plan
 summary: Code generation on the item layer (D97, amended by D98 and D100, built straight at the end state by D99; the fast tier as the real lowest tier by D195) and the one lowering (D119). One `Tier` seam with three tiers tested equal; the fast tier as a template composer with registers; the optimizing tier as LLVM over an offer set blaze chooses; heat by sampling; loops tier up above their frame; one typed body that the check, the evaluator and the builder all read. What is built, what is built but not wired, and what is not built.
 date: 2026-11-15
 phase: partial
-built: [crates/blaze-lir/src/eval.rs, crates/blaze-lir/src/loop_entry.rs]
+built: [packages/lir/src/eval.rs, packages/lir/src/loop_entry.rs]
 ---
 # Backend: code generation and the one lowering
 
@@ -21,10 +21,10 @@ tiers that must be kept equal by test.
   code today (`blaze-ladder` code_records.rs `EMITTING`, `blaze-cli` run_parent.rs). It is not the
   template composer of point 2: that experimental copy-and-patch tier and its rung-tier harness were
   deleted unused in Wave 1A.
-- Built: the LIR evaluator that the tiers are compared with (`crates/blaze-lir/src/eval.rs`, `eval/`).
+- Built: the LIR evaluator that the tiers are compared with (`packages/lir/src/eval.rs`, `eval/`).
 - Built: the offer set (`crates/blaze-run/src/offer.rs`), the sampler
   (`crates/blaze-launch-rt/src/sample.rs`, macOS and Linux halves), the loop-entry form
-  (`crates/blaze-lir/src/loop_entry.rs`).
+  (`packages/lir/src/loop_entry.rs`).
 - Not built: the LLVM optimizing tier's helper (LIR to LLVM IR, the named pipeline, the object
   read back into a record). An experimental non-LLVM optimizing tier, `TierName::Optimizer`, lives in
   `crates/blaze-emit/src/opt/` ([opt-a64-architecture.md](opt-a64-architecture.md)).

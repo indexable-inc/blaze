@@ -26,7 +26,7 @@ churn, and lets Blaze re-verify any cached or remote artifact independently agai
 ## 2. Three-Tier Verification Core
 
 No single logic fits both machine-word arithmetic and unbounded structural induction. Blaze splits
-proof generation and checking across three complementary tiers inside `crates/blaze-cert`:
+proof generation and checking across three complementary tiers inside `packages/cert`:
 
 1. **Tier 1 — Native Bitvector CDCL + LRAT TCB (`bv_lrat.rs`).**
    Machine integers (`u8..u128`, `i8..i128`, arbitrary `u1..u128`) are bit-blasted directly in exact
@@ -39,7 +39,7 @@ proof generation and checking across three complementary tiers inside `crates/bl
    (`Inv(s) ∧ Step(s, s') → Inv(s')`). Counterexample-Guided Inductive Synthesis (CEGIS) turns a
    specification directly into a candidate implementation plus its paired initiation/consecution
    certificates, so specs synthesize verified code rather than only checking hand-written code.
-3. **Tier 3 — Dependent CIC Glue Kernel (`crates/blaze-cert/src/lean_kernel.rs` + `crates/blaze-cert/src/cic_prelude.rs`).**
+3. **Tier 3 — Dependent CIC Glue Kernel (`packages/cert/src/lean_kernel.rs` + `packages/cert/src/cic_prelude.rs`).**
    Unbounded structural induction, higher-order composition, and cross-module theorem glue live in
    a standalone `#![no_std]` Calculus of Inductive Constructions kernel checking Lean 4 `.export`
    streams against `DEFAULT_ALLOWED_AXIOMS` (rejecting `sorryAx` and rogue axioms).
@@ -47,7 +47,7 @@ proof generation and checking across three complementary tiers inside `crates/bl
 ## 3. Canonical Wire Envelope & Load-Time Gate
 
 Every tier seals its output into one portable, content-addressed `PccEnvelope`
-(`crates/blaze-cert/src/pcc.rs`), serialized in the deterministic `BLAZE-PCC-V1` text wire format
+(`packages/cert/src/pcc.rs`), serialized in the deterministic `BLAZE-PCC-V1` text wire format
 with exact byte-length prefixes so arbitrary newlines and symbols round-trip losslessly:
 
 - **Cryptographic binding:** `spec_blake3` hashes canonical spec IR/text; `impl_blake3` hashes
@@ -83,12 +83,12 @@ making unverified code paths unrepresentable by type.
 |---|---|---|
 | AI code generator / CEGIS synthesizer | No | Produces candidate impl + hints |
 | Bitvector CDCL solver / CIC tactic engine | No | Searches for LRAT or `.export` proofs |
-| `blaze-blake3` + `crates/blaze-cert/src/pcc.rs` | Yes | Integrity binding, effect policy, token minting |
+| `blaze-blake3` + `packages/cert/src/pcc.rs` | Yes | Integrity binding, effect policy, token minting |
 | LRAT checker (`bv_lrat.rs`) | Yes | ~250-LOC linear unit-propagation refutation check |
-| CIC kernel (`crates/blaze-cert/src/lean_kernel.rs`) | Yes | Dependent type checking & axiom allowlist audit |
+| CIC kernel (`packages/cert/src/lean_kernel.rs`) | Yes | Dependent type checking & axiom allowlist audit |
 | Borrow/Move TCB verifier (`crates/blaze-flow/src/cert.rs`) | Yes | ~200-LOC zero-search CFG invariant verifier gating `record::Checked` |
 | `blaze-flow` analyzer (`moves.rs`, `loans.rs`) | **No** | Untrusted analyzer; every accepted body is audited by `cert::verify_safety_witness` |
-| LIR optimizer (`crates/blaze-lir/src/simplify/`) | **No** | Untrusted rewriter; every pass validated by BitVec LRAT (`certified_opt.rs`, `cert_validate.rs`) |
+| LIR optimizer (`packages/lir/src/simplify/`) | **No** | Untrusted rewriter; every pass validated by BitVec LRAT (`certified_opt.rs`, `cert_validate.rs`) |
 
 ## 5. Proof-Carrying Borrow Checker & Unknown-Unknown Defense (`crates/blaze-flow`)
 
@@ -113,7 +113,7 @@ models. Blaze enforces defense-in-depth directly on the real compiler IR (`blaze
    flows, the hunter uncovered a real unknown-unknown soundness hole: `StmtKind::Activate(l)` did
    not mark `loan.at`'s destination reference local live, permitting conflicting `&mut` invalidation
    between two-phase reservation and activation.
-3. **Zero-Drift Projection Verification + Formal LRAT Proofs (`crates/blaze-cert/src/flow_soundness_proofs.rs`):**
+3. **Zero-Drift Projection Verification + Formal LRAT Proofs (`packages/cert/src/flow_soundness_proofs.rs`):**
    `crates/blaze-flow/src/tests.rs` exhaustively checks the real `pub fn loans::constant_disjoint`
    directly against concrete array cell sets (`> 5,000` pairs, zero transcription drift), paired
    with machine-checked LRAT and coinductive proofs over all five `constant_disjoint` arms,

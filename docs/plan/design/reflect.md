@@ -30,7 +30,7 @@ deterministic (fields in declaration order; build twice, compare bytes).
 | 9 | **Tree operations with no visitors.** Visit every `X` inside any tree, deep size, deep copy into an allocator, and a structural diff that names the field path where two values differ (used for test failures) | phase 2 | `bstd::reflect` |
 | 10 | **Memory by type and field.** Deep size from item 9, reported through the memory profile, so bytes are attributed to what they are and not only to who allocated them | item 9 | `bstd::mem` |
 | 11 | **One schema for everything outward.** The agent API's CBOR schema, the CLI's arguments and their docs come from the same types, with a compile-time compatibility check against the previous version's committed schema | phase 2, `bstd::data` | `blaze-api` |
-| 12 | **Flecs components and inspector panels from types.** Components registered with their field metadata; an editing panel generated for any struct | phase 2 | the agent app (`crates/harness`), not bstd |
+| 12 | **Flecs components and inspector panels from types.** Components registered with their field metadata; an editing panel generated for any struct | phase 2 | the agent app (`packages/harness`), not bstd |
 
 Items 4, 5 and 6 touch durable, cached or concurrent state and are proved by a deterministic
 simulation test with an oracle and a planted bug. Items 1 and 5 change cache keys: each states

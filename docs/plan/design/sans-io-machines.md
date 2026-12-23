@@ -3,7 +3,7 @@ status: plan
 summary: "Unified PL end state for sans-IO and effects in blaze: one-shot lexical algebraic effects and linear typestate at the surface, compiling to one zero-alloc, zero-Pin sans-IO Machine ABI (`Waiting` + `Ask<R, W>`, `Race`, `Batch`, `Call`, `TaskFrame`, `Handler`/`Script`), generational branded handles (`#[blaze::handle]` vs `#[blaze::capability]`), owned zero-copy DMA buffers, and staged waves across compiler, blaze-machine, blaze-core, and bstd."
 date: 2026-11-27
 phase: partial
-built: [crates/blaze-machine, crates/blaze-core/src/handle.rs, crates/blaze-core/src/request.rs, crates/blaze-lir/src/coroutine.rs, crates/blaze-lir/src/coroutine_machine.rs]
+built: [packages/machine, packages/core/src/handle.rs, packages/core/src/request.rs, packages/lir/src/coroutine.rs, packages/lir/src/coroutine_machine.rs]
 ---
 # One-shot lexical algebraic effects and the sans-IO machine ABI
 
@@ -32,7 +32,7 @@ compilation target (the runtime ABI) of one-shot lexical algebraic effects**:
 - **Workflows & orchestration** (`bgit`'s 207 IO sites, `blaze-cli`, `dir walk`, `tree copy`,
   `blaze-fetch`, `scripts`) use **direct-style one-shot lexical algebraic effects** with explicit
   suspension markers at every yield site, effect rows reusing `A | B` unions (`EffectSet::SUSPEND`),
-  and the no-local-borrow rule—compiled by `crates/blaze-lir/src/coroutine.rs` into the **exact same
+  and the no-local-borrow rule—compiled by `packages/lir/src/coroutine.rs` into the **exact same
   zero-`Pin` sans-IO Machine ABI**.
 
 Every tradeoff below is weighed for a model writing and reading the code, hardware-floor execution
@@ -41,15 +41,15 @@ formal verification (Lean Interaction Trees + transition-system refinement).
 
 ## Today
 
-- **Built:** the `#![no_std]` sans-IO machine ABI crate (`crates/blaze-machine`), generational
-  branded handles and zero-alloc typed requests (`crates/blaze-core/src/handle.rs`,
-  `crates/blaze-core/src/request.rs`), and the LIR coroutine/machine lowering
-  (`crates/blaze-lir/src/coroutine.rs`, `crates/blaze-lir/src/coroutine_machine.rs`).
+- **Built:** the `#![no_std]` sans-IO machine ABI crate (`packages/machine`), generational
+  branded handles and zero-alloc typed requests (`packages/core/src/handle.rs`,
+  `packages/core/src/request.rs`), and the LIR coroutine/machine lowering
+  (`packages/lir/src/coroutine.rs`, `packages/lir/src/coroutine_machine.rs`).
 - **Not built:** full migration of blocking `bstd` IO callers (`blaze-cli`, `bgit`, `blaze-fetch`,
   `scripts`) onto the machine ABI and end-to-end surface lexical effect checking across workspace
   crates.
 
-## 1. The machine ABI (`crates/blaze-machine`, `#![no_std]`, zero global heap)
+## 1. The machine ABI (`packages/machine`, `#![no_std]`, zero global heap)
 
 Every transition **consumes** the current state (or starting inputs) and returns an anonymous union
 (`A | B`, or `Step<R, W, T, E>` in Rust-edition crates) of:
@@ -227,10 +227,10 @@ Groups: `file` (`Open`, `Close`, `Read`, `ReadInto`, `ReadMany`, `WriteFrom`, `F
 
 | Wave | What | Effort |
 |---|---|---|
-| 1 | **ABI & compiler foundation (landed in #2850):** `EffectSet::SUSPEND` (`FnHeader` bit 16); `#[blaze::handle]` two-tier firewall (`blaze-surface`, `blaze-typeck`, `blaze-ladder`); `crates/blaze-machine` (`Request`, `Waiting`, `Ask`, `Race`, `Batch`, `Call`, `Machine`, `TaskFrame`, `Handler`, `Script`); `crates/blaze-core/src/handle.rs` and `crates/blaze-core/src/request.rs` (`Handle<'io, K>`, `HandleTable`, typestate `File`, `DmaBuf`, `SimHandler` + DSTs) | `[████░░░░░░]` |
+| 1 | **ABI & compiler foundation (landed in #2850):** `EffectSet::SUSPEND` (`FnHeader` bit 16); `#[blaze::handle]` two-tier firewall (`blaze-surface`, `blaze-typeck`, `blaze-ladder`); `packages/machine` (`Request`, `Waiting`, `Ask`, `Race`, `Batch`, `Call`, `Machine`, `TaskFrame`, `Handler`, `Script`); `packages/core/src/handle.rs` and `packages/core/src/request.rs` (`Handle<'io, K>`, `HandleTable`, typestate `File`, `DmaBuf`, `SimHandler` + DSTs) | `[████░░░░░░]` |
 | 2 | **Compiler `.do` + `defer`, effect polymorphism, LIR Machine pass & generic `DriverHandler` (landed):** postfix `.do` (`DO_EXPR`/`Expr::Do`) + `local-borrow-across-do`; context-sensitive lexical `defer { ... }` (`DEFER_EXPR`/`Expr::Defer`); `EffectRowSet` + `LoweringMode::{PlainFn, MachineCoroutine}` + `SuspendBehindDyn`; `blaze-lir::coroutine_machine` zero-`Pin` splitter; `Chain<A, B>` + `blaze-machine::graph` verifier & Lean 4 emitter; non-monomorphized `DriverHandler<D>` + `FixedBufIndex`/`FixedFileSlot`; `bstd::machine`, `Cx::drive_machine`, `HttpExchangeMachine` | `[███████░░░]` |
 | 3 | **Syscall Effects, live `.do`/`defer` codegen, `Join`/`LeasedBuf`/`RecordHandler` & first real ports (landed):** 8-domain `SyscallSet` (`blaze-ty`) + 0-dep `blaze-sys::effects` Seatbelt SBPL / Linux seccomp policy synthesizer + sound `blaze-typeck`/`blaze-lint` sans-IO checks; `Join<A, B>` + `ScopeBudget`, linear `LeasedBuf<'io>`/`BufferRing`, `RecordHandler<H>` -> `Script` reproducer; `MachineBudget::max_bytes` state-size bound (`blaze-lir`); `Chain`/`Batch` + zero-`Effect`-bridge `DirectFsHandler` + `UringSqePlan` (`blaze-core`); `Cx::run`/`run_with`, `bstd::fs::req` + `AtomicPublishMachine`, `bstd::net::req`; `FetchUnitMachine` (`blaze-fetch`) + `CasRecordPublishMachine` (`blaze-cas`); `blaze-build` LIFO `defer` + `.do` -> `split_machine` codegen | `[████████░░]` |
-| 4 | **Rust `.do`/`defer`, Seccomp BPF compiler, Sim Rule-16 fix & `bstd`/crate ports (landed):** `.do` and `defer` parser and type-checker coverage (`crates/parser/src/tests/do_expr.rs`, `crates/blaze-typeck/src/suite/do_expr.rs`); `#[blaze::max_state_bytes]` & `#[blaze::syscalls]` in `blaze-surface`; cross-platform classic-BPF seccomp compiler + `#![no_std]` BPF VM oracle in `blaze-sys::effects` wired into `linux/confine.rs::build_domain_filter`; Rule-16 decomposition of `Sim::submit` & `Sim::complete` + direct `DirectFsBackend for Sim` (zero `Effect`/`Done` bridge); `bstd::time::req`, `bstd::rng::req`, `procs/hermetic.rs` `DomainMask`->SBPL bridge, `HttpExchangeMachine` `RecordHandler` replay; `blaze-remote` `RemoteCacheMachine` + `bgit` dual-linear-handle `AtomicRefUpdateMachine`; `core::contracts::{requires, ensures}` fix in `blaze-scope` | `[████████░░]` |
+| 4 | **Rust `.do`/`defer`, Seccomp BPF compiler, Sim Rule-16 fix & `bstd`/crate ports (landed):** `.do` and `defer` parser and type-checker coverage (`packages/parser/src/tests/do_expr.rs`, `crates/blaze-typeck/src/suite/do_expr.rs`); `#[blaze::max_state_bytes]` & `#[blaze::syscalls]` in `blaze-surface`; cross-platform classic-BPF seccomp compiler + `#![no_std]` BPF VM oracle in `blaze-sys::effects` wired into `linux/confine.rs::build_domain_filter`; Rule-16 decomposition of `Sim::submit` & `Sim::complete` + direct `DirectFsBackend for Sim` (zero `Effect`/`Done` bridge); `bstd::time::req`, `bstd::rng::req`, `procs/hermetic.rs` `DomainMask`->SBPL bridge, `HttpExchangeMachine` `RecordHandler` replay; `blaze-remote` `RemoteCacheMachine` + `bgit` dual-linear-handle `AtomicRefUpdateMachine`; `core::contracts::{requires, ensures}` fix in `blaze-scope` | `[████████░░]` |
 | 5 | **Native `DirectFsBackend`, full `bstd` request facades, Rule-16 hotspot splits & full E2E `.do`/effect-polymorphism proofs (landed):** `NativeDirectFs` zero-`Effect`-bridge OS backend + byte-for-byte conformance test against `Sim` + `UringSqePlan` flush/rename-sync chains (`blaze-core`); `bstd::procs::req`, `bstd::io::req`, `bstd::watch::req`, `HermeticSpec::seccomp_bpf`, and `NetHttpHandler` driving `HttpExchangeMachine` over `bstd::net::Conn`; `blaze-build::{has_do_exprs, split_do_machine_body_bounded}` + 4 additional real-Rust E2E tests in `blaze-ladder` (`#[blaze::max_state_bytes]`, `EffectRowSet`/`LoweringMode`, `#![blaze::sans_io]`/`#[blaze::syscalls]`, nested `defer` + `MachineGraph` cancel-bound proof); Rule-16 P0 decompositions of `Threads::run_kept` (35.9k blocks), `blaze-cas` `Plain::complete_with_par` (37.6k blocks, 608->61 lines), and `blaze-typeck` `Machine::writeback` (41.6k blocks / 3.64 MB frame) | `[████████░░]` |
 | 6 | **Live `suspend-in-sans-io`, real `bstd::requests::Http` & `DirectNetHandler` wiring, `blaze-world`/`blaze-proc-macro` machines & `blaze-ladder` Rule-16 splits (landed):** live `suspend-in-sans-io` compiler error across `blaze-typeck` -> `blaze-lint` -> `blaze-lint-defs` -> `blaze-ladder` (propagating `TypeAttrs::SANS_IO` onto `Fn` items); real `bstd::requests::Http::over` (`read_answer`) wired onto `HttpExchangeMachine` + `BorrowedConnHttpHandler` (plus `blaze-h1` `BodyOver` head-state fix, 13/13 `bstd::requests` tests green) and `bstd::fs::publish_atomic_direct` wired onto `AtomicPublishMachine` + `DirectFsHandler`; Linux `uring::sqe_from_plan` lowering `UringSqePlan` into kernel `Sqe` + zero-`Effect`-bridge `DirectNetBackend`/`DirectNetHandler` (`InMemoryDirectNet` + real OS `NativeDirectNet` loopback conformance); `BuildScriptExecMachine` (`blaze-proc-macro`) & `StoredFileFetchMachine` (`blaze-world`); all 7 `warning[sans-io-core]` warnings in `blaze-fetch`/`blaze-engine`/`blaze-run` eliminated; Rule-16 decompositions of `blaze-ladder` `Front2Program::make_from` (-83%), `build_from` (-78%), and `Store::file_heads` (-98%) | `[█████████░]` |
 | 7 | **Long-term multi-day migration (after self-hosting removes nightly `rustc` bootstrap):** native Linux `io_uring` & macOS `kqueue` direct `Handler<R>` drivers over `UringSqePlan`, deleting the 63-variant `Effect`/`Done` enum; migrating the 232 legacy blocking `bstd` methods and porting `blaze-cli`, `blaze-launch-rt`, and `scripts` onto direct-style `.do` + `defer` | `[██████████]` |

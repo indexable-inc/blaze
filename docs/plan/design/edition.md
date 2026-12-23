@@ -41,7 +41,7 @@ A feature that cannot change valid Rust may work in every edition too. See the
 
 ## Safe by default
 
-[`BlazeEdition`](../../../crates/edition/src/lib.rs) defines the policy for `blaze-2026.11`.
+[`BlazeEdition`](../../../packages/edition/src/lib.rs) defines the policy for `blaze-2026.11`.
 Crates default to `#![forbid(unsafe_code)]`. Production code denies `unwrap`, `expect`,
 `panic!`, `todo!`, `unimplemented!`, `unreachable!`, unchecked indexing and narrowing `as`.
 Name every finite enum variant, order observable and hashed collections deterministically,
@@ -84,7 +84,7 @@ The design gives one content-addressed semantic graph two deterministic exports.
   Import must reconstruct the graph and reproduce every semantic `ItemId` bit for bit.
   Reject a mismatched identity. Re-export must reproduce the snapshot bytes.
 
-This is a format contract. The checkout has [content keys](../../../crates/blaze-ids/src/lib.rs)
+This is a format contract. The checkout has [content keys](../../../packages/ids/src/lib.rs)
 and [local demand indices](../../../crates/blaze-lazy-demand/src/lib.rs). A local `ItemId(u32)`
 cannot serve as the persistent identity. The snapshot codec and round-trip proof remain open.
 
@@ -98,7 +98,7 @@ older compiler still refuses it.
 
 ## Pipes and postfix match
 
-The [parser](../../../crates/parser/src/grammar/expressions.rs) and
+The [parser](../../../packages/parser/src/grammar/expressions.rs) and
 [ZIR](../../../crates/blaze-zir/src/body/desugar.rs) support left-associative pipes
 and postfix match in `blaze-2026.11`.
 
@@ -113,9 +113,9 @@ and postfix match in `blaze-2026.11`.
 The input evaluates once, before the stage. ZIR binds it to a hygienic temporary
 when substitution could reorder effects or change a local read.
 
-The [formatter](../../../crates/blaze-fmt/src/parse/lower/mod.rs) rejects `PIPE_GT`.
-Its [printer](../../../crates/blaze-fmt/src/matches.rs) supports postfix match, but
-[AST lowering](../../../crates/blaze-fmt/src/parse/lower/expr.rs) selects prefix form.
+The [formatter](../../../packages/fmt/src/parse/lower/mod.rs) rejects `PIPE_GT`.
+Its [printer](../../../packages/fmt/src/matches.rs) supports postfix match, but
+[AST lowering](../../../packages/fmt/src/parse/lower/expr.rs) selects prefix form.
 
 ## Row shorthand and scaled literals
 

@@ -13,8 +13,8 @@ architecture carries a large, fragile seam: two source trees, an external prover
 text emitter, and optimizer passes that remain uncertified or only sampled.
 
 Blaze already owns a `#![no_std]`, `#![forbid(unsafe_code)]`, explicit-allocator Lean 4 Calculus
-of Inductive Constructions (CIC) kernel (`crates/blaze-cert/src/lean_kernel.rs`) and a
-deterministic, fuel- and seed-controlled LCF auto-prover (`crates/blaze-cert/src/lean_auto.rs`).
+of Inductive Constructions (CIC) kernel (`packages/cert/src/lean_kernel.rs`) and a
+deterministic, fuel- and seed-controlled LCF auto-prover (`packages/cert/src/lean_auto.rs`).
 The 2040 end state collapses the entire verification stack into one in-process, proof-carrying
 pipeline with **zero external prover binaries** and **zero `.lean` glue files**:
 

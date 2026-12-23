@@ -3,8 +3,8 @@ status: plan
 summary: "Force the good way in blaze-2026.11+ by construction across 8 tracks: automatic DropWith, one Vec prelude, comptime fn -> type, native main/test and macro burn, blaze-cli split, sysroot dedup, explicit effects, and first-principles LLM edition rules & reversals."
 date: 2026-12-17
 phase: partial
-built: [crates/edition/src/lib.rs]
-unbuilt: [crates/blaze-cli-store, crates/blaze-cli-plan, crates/blaze-cli-engine, crates/blaze-cli-exec, crates/blaze-cli-test]
+built: [packages/edition/src/lib.rs]
+unbuilt: [packages/cli-store, packages/cli-plan, packages/cli-engine, packages/cli-exec, packages/cli-test]
 ---
 
 # Force the good way in `blaze-2026.11`+
@@ -13,7 +13,7 @@ Make the shortest valid program select the safe implementation. Defaults define 
 
 ## Today
 
-The working tree adds 11 `const fn` capability predicates in `crates/edition/src/lib.rs`. Each exhaustively matches `Edition` (false for Rust 2015, 2018, 2021 and 2024) and `BlazeEdition` (true for `blaze-2026.11` and `blaze-2027`). `PackageEdition` dispatches through `blaze` when present and otherwise through `syntax`.
+The working tree adds 11 `const fn` capability predicates in `packages/edition/src/lib.rs`. Each exhaustively matches `Edition` (false for Rust 2015, 2018, 2021 and 2024) and `BlazeEdition` (true for `blaze-2026.11` and `blaze-2027`). `PackageEdition` dispatches through `blaze` when present and otherwise through `syntax`.
 
 - `forces_cap_prelude` and `forces_auto_drop_with` select capability containers and lexical teardown.
 - `forces_native_entry_and_test` and `forces_comptime_type_position` select native lowering.
@@ -41,7 +41,7 @@ Wait for `HC13` (live, pinned Stage-3 compiler) before changing Stage-1 semantic
 
 ### Track 1 — Insert `DropWith<Alloc<'_>>` at lexical scope exit
 
-`crates/blaze-own/src/brand.rs` (L223) defines the sole `LinearGuard`. Seven `GuardedVec` definitions live under `crates/`. Stage-1 owns four in `blaze-expand`, `blaze-lir`, `blaze-scope` and `blaze-ty`. The other three live in `blaze-build-script`, `blaze-run` and `blaze-spawn`. An eighth lives in `tools/bfind/crates/bfind-expr/src/guarded.rs`.
+`packages/own/src/brand.rs` (L223) defines the sole `LinearGuard`. Seven `GuardedVec` definitions live under `crates/`. Stage-1 owns four in `blaze-expand`, `blaze-lir`, `blaze-scope` and `blaze-ty`. The other three live in `blaze-build-script`, `blaze-run` and `blaze-spawn`. An eighth lives in `tools/bfind/crates/bfind-expr/src/guarded.rs`.
 
 | Name | Occurrences | Direct calls | Files | Packages | Stage-1 occurrences |
 |---|---:|---:|---:|---:|---:|
@@ -57,11 +57,11 @@ The combined inventory rises from 14,106 to 14,433 repo-wide. `crates/blaze-borr
 3. Handle partial contextual drops in `crates/blaze-build/src/drop_lower.rs` (L529). Pass real linear locals at `crates/blaze-build/src/body_layout.rs` (L790) in place of `&[]`. Drop only initialized, unmoved fields.
 4. Tear down the old assignment target before overwriting it in `crates/blaze-build/src/body_lower/expr.rs` (L2153–2179).
 
-**1B.** After Track 2, remove both guard inventories, the seven crate wrappers and the tool wrapper. Require exactly one teardown per live value on fallthrough, early return, `?` and unwind. Preserve protection for the second tuple element if the first panics (`crates/blaze-own/src/brand.rs`, L211–213).
+**1B.** After Track 2, remove both guard inventories, the seven crate wrappers and the tool wrapper. Require exactly one teardown per live value on fallthrough, early return, `?` and unwind. Preserve protection for the second tuple element if the first panics (`packages/own/src/brand.rs`, L211–213).
 
 ### Track 2 — Make `Vec<T>` use `using alloc`
 
-`crates/blaze-std/src/lib.rs` (L1098–1112) exports `vec::Vec` at L1111 from `prelude::blaze_2026_11`. That selects `blaze_own::Vec<T, A>`. The target `blaze_own::cap::Vec<T>` stores zero allocator bytes and takes the capability for growth and teardown.
+`packages/bstd/src/lib.rs` (L1098–1112) exports `vec::Vec` at L1111 from `prelude::blaze_2026_11`. That selects `blaze_own::Vec<T, A>`. The target `blaze_own::cap::Vec<T>` stores zero allocator bytes and takes the capability for growth and teardown.
 
 | Search | Matches | Files / packages | Largest contributors |
 |---|---:|---:|---|
@@ -73,7 +73,7 @@ The combined inventory rises from 14,106 to 14,433 repo-wide. `crates/blaze-borr
 
 Existing qualified uses include 1,307 `blaze_own::cap::Vec` and 66 `bstd::cap::Vec`. Resolve candidates before editing. The explicit search overlaps the broader inventory.
 
-Thread `PackageEdition.blaze` from `crates/edition/src/lib.rs` through `crates/blaze-unit-graph/src/implicit.rs` (L97–152), then `crates/blaze-scope/src/graph.rs` (L399–465), `crates/blaze-scope/src/resolve.rs` (L3558–4240) and `crates/blaze-scope/src/task/lower.rs` (L3834–4313). Under `forces_cap_prelude()`, switch L1111 to `cap::Vec`. Supply `cap::String`, `Map`, `Set`, `Box` and `Soa` with zero allocator storage plus macro-free `fmt` and `out::println`. Once 1A supplies teardown and 5B assigns CLI owners, port Stage-1 and workspace callers together and delete `blaze_own::Vec<T, A>`.
+Thread `PackageEdition.blaze` from `packages/edition/src/lib.rs` through `crates/blaze-unit-graph/src/implicit.rs` (L97–152), then `crates/blaze-scope/src/graph.rs` (L399–465), `crates/blaze-scope/src/resolve.rs` (L3558–4240) and `crates/blaze-scope/src/task/lower.rs` (L3834–4313). Under `forces_cap_prelude()`, switch L1111 to `cap::Vec`. Supply `cap::String`, `Map`, `Set`, `Box` and `Soa` with zero allocator storage plus macro-free `fmt` and `out::println`. Once 1A supplies teardown and 5B assigns CLI owners, port Stage-1 and workspace callers together and delete `blaze_own::Vec<T, A>`.
 
 ### Track 3 — Evaluate `comptime fn(...) -> type` in type position
 
@@ -104,11 +104,11 @@ Normal dependencies are acyclic. `crates/blaze-consteval/Cargo.toml` depends on 
 
 ### Track 4 — Lower entry and tests natively, retire all 16 exports
 
-**4A.** `crates/blaze-scope/src/task/lower.rs` (L2549, L3580–3620) injects a whole-item `::std::main` macro call. `main!` in `crates/blaze-std/src/entry.rs` accepts positional arguments only and cannot consume a trailing `using` clause. `prelude_attr` (L1388 in the scope file) does not normalize `#[blaze::test]`. HEAD has two lint strings and zero compiler lowering for it.
+**4A.** `crates/blaze-scope/src/task/lower.rs` (L2549, L3580–3620) injects a whole-item `::std::main` macro call. `main!` in `packages/bstd/src/entry.rs` accepts positional arguments only and cannot consume a trailing `using` clause. `prelude_attr` (L1388 in the scope file) does not normalize `#[blaze::test]`. HEAD has two lint strings and zero compiler lowering for it.
 
 Under `forces_native_entry_and_test()`, lower `fn main() using ...` and `#[blaze::test]` directly. Reuse `blaze-zir`, `crates/blaze-typeck/src/rules/using_regions.rs`, `crates/blaze-build/src/body_lower/expr.rs` and `crates/blaze-build/src/lower_lir.rs` for capability passing. Preserve the hosted and guest ABI in `crates/blaze-ladder/src/front2/program/run_entry.rs` and test discovery records in `crates/blaze-scope/src/tests_record.rs`.
 
-**4B.** Replace each `#[macro_export]` in `crates/blaze-std/src/` and delete its definition. Counts are calls / files / packages. Locations are relative to that directory.
+**4B.** Replace each `#[macro_export]` in `packages/bstd/src/` and delete its definition. Counts are calls / files / packages. Locations are relative to that directory.
 
 | Family | Export | Inventory | Location |
 |---|---|---:|---|
@@ -131,9 +131,9 @@ Under `forces_native_entry_and_test()`, lower `fn main() using ...` and `#[blaze
 
 Use native records for test setup, typed functions for assertions, grants, environment and paths, and 3A for packed flags. Require 16 → 0 exports.
 
-**Formatting is separate.** `format_in!` lives in `crates/blaze-own/src/macros.rs` (L170), re-exported through `blaze-mem` and `bstd::mem`. Its 1,464 explicit calls span 176 files / 29 packages (692 non-test, 772 test). Leaders are `blaze-cli` 684, `blaze-std` 242, `blaze-remote` 92, `blaze-unit-graph` 62, `blaze-http` 49, `blaze-toml` 41, `blaze-ecs` 36, `blaze-semver` 30 and `blaze-ladder` 26.
+**Formatting is separate.** `format_in!` lives in `packages/own/src/macros.rs` (L170), re-exported through `blaze-mem` and `bstd::mem`. Its 1,464 explicit calls span 176 files / 29 packages (692 non-test, 772 test). Leaders are `blaze-cli` 684, `blaze-std` 242, `blaze-remote` 92, `blaze-unit-graph` 62, `blaze-http` 49, `blaze-toml` 41, `blaze-ecs` 36, `blaze-semver` 30 and `blaze-ladder` 26.
 
-Migrate to `bstd::fmt::format<A: FmtArgs, F: FmtInput<A>>(fmt: F, args: A) -> Result<cap::String, FmtError> using alloc: Alloc<'_>` in `crates/blaze-std/src/fmt.rs` (L541–554). Keep Stage-1 and lower layers free of an upward dependency. Share capability formatting in `blaze-own` or decouple test-only callers (`blaze-own` 2, `blaze-mem` 3). Rewrite all six generated-source sites in `crates/blaze-bstd-convert/src/sm_compiler/emit.rs` (L598, L601, L612, L614, L783) and `crates/blaze-bstd-convert/src/rewrite/rules.rs` (L1037) before deleting `format_in!` and its re-exports.
+Migrate to `bstd::fmt::format<A: FmtArgs, F: FmtInput<A>>(fmt: F, args: A) -> Result<cap::String, FmtError> using alloc: Alloc<'_>` in `packages/bstd/src/fmt.rs` (L541–554). Keep Stage-1 and lower layers free of an upward dependency. Share capability formatting in `blaze-own` or decouple test-only callers (`blaze-own` 2, `blaze-mem` 3). Rewrite all six generated-source sites in `packages/bstd-convert/src/sm_compiler/emit.rs` (L598, L601, L612, L614, L783) and `packages/bstd-convert/src/rewrite/rules.rs` (L1037) before deleting `format_in!` and its re-exports.
 
 ### Track 5 — Split `blaze-cli` along dependency boundaries
 
@@ -165,11 +165,11 @@ Prepare independent modules in parallel and integrate each layer after its depen
 
 ### Track 6 — Give compatible sysroot providers one world identity
 
-`LangTwice { name: "blaze_drop_with" }` detects two identities. The only production `#[blaze::drop_with]` declaration is in `crates/blaze-own/src/brand.rs` (L183–184). `crates/blaze-scope/src/task/lower.rs` (L3699–3701) emits `LangSrc { name: "blaze_drop_with", .. }`.
+`LangTwice { name: "blaze_drop_with" }` detects two identities. The only production `#[blaze::drop_with]` declaration is in `packages/own/src/brand.rs` (L183–184). `crates/blaze-scope/src/task/lower.rs` (L3699–3701) emits `LangSrc { name: "blaze_drop_with", .. }`.
 
 `crates/blaze-ladder/src/front2/index.rs` defines `LangTwice` (L35) and raises it in `collect_source_langs` (L76–93) and `Index::new` (L361, L385–386). It surfaces in `crates/blaze-cli/src/engine_head_consts.rs` (L154–155), `crates/blaze-cli/src/engine_heads.rs` (L6191) and `crates/blaze-cli/src/engine_bodies.rs` (L11383).
 
-The sysroot loads `blaze-own` transitively through `Role::Bstd` in `crates/blaze-cli-source/src/toolchain/cut.rs` (L1004–1187) → `crates/blaze-std/Cargo.toml` (L58) → `crates/blaze-scope/src/units.rs` (L409–627). An external workspace depending on a public `blaze-*` package can also bring the same provider into scope as a non-member.
+The sysroot loads `blaze-own` transitively through `Role::Bstd` in `crates/blaze-cli-source/src/toolchain/cut.rs` (L1004–1187) → `packages/bstd/Cargo.toml` (L58) → `crates/blaze-scope/src/units.rs` (L409–627). An external workspace depending on a public `blaze-*` package can also bring the same provider into scope as a non-member.
 
 `lang_places_of` in `crates/blaze-cli/src/front_load.rs` (L274–315) shadows pinned `blaze-own`, `blaze-machine` and `blaze-std` only when `list.member_package(at) == Some(*package)`. The lookup in `crates/blaze-world/src/crate_list.rs` (L1108–1109) returns `None` for non-member `Place::Path` and `Place::Pack` entries (`crates/blaze-world/src/list.rs`, L765–767). When both reach the index, a single declaration appears twice.
 
@@ -191,12 +191,12 @@ Rows form a join-semilattice under union. Widen freely when `e1 ⊆ e2` and abst
 
 **7A. Hold every written row, and infer the rest.** An omitted row is never read as `/ {}`: steps 2 and 4 below, which say so, are superseded. `crates/blaze-effects` has 8 files / 6,223 LOC including its manifest. It scans AIR (`scan.rs`, 2,064 LOC), solves an interprocedural fixpoint (`solve.rs`, 518 LOC) and judges bounds (`check.rs`, 239 LOC). It references neither `BlazeEdition` nor `closed_effects_by_default`. Today `#[blaze::pure]` admits `PURE_BOUND = PANIC | ALLOC | DIVERGE` while `pure fn` and `! {}` require `PURE = ∅`. Of 11 `closed_effects_by_default` matches under `crates/`, only `crates/blaze-typeck/src/rules/compute_contracts.rs` invokes it in production.
 
-1. Parse `/ {..}` in `crates/parser/src/grammar/items.rs` (L626–838) and `crates/parser/src/grammar/types.rs` (L84, L537). Carry rows through `crates/blaze-zir/src/body/machine.rs` (L1020–5331).
+1. Parse `/ {..}` in `packages/parser/src/grammar/items.rs` (L626–838) and `packages/parser/src/grammar/types.rs` (L84, L537). Carry rows through `crates/blaze-zir/src/body/machine.rs` (L1020–5331).
 2. Under `forces_explicit_effects()`, replace the unmarked `FnHeader` default `HOST_ALL` in `crates/blaze-ty/src/tys.rs` (L289–304) with the empty row. Wire subset checks into function-pointer coercion. `fn_ptr_coerces` in `effect_ty.rs` (L737–751) has zero external callers.
 3. Align `blaze-effects` marks, facts and judgment with the same bound. Carry it through ladder heads and cached head records. Close both fast paths that skip unmarked bodies when generic bounds require no check in `crates/blaze-ladder/src/front2/project.rs` (L3147–3181) and `crates/blaze-ladder/src/front2/effects_driver.rs` (L1418–1438).
 4. Unify contract computation, purity and capability checking in `blaze-typeck`. `check_blaze_pure` in `crates/blaze-typeck/src/rules/pure_inline.rs` (L210–299) has no live production caller. Require identical judgments for explicit empty and omitted rows, including indirect calls and cached bodies.
 
-**7B. Close ambient authority in `crates/blaze-std/src/`.** Mint authority at native entry and pass narrowed handles to the following consumers.
+**7B. Close ambient authority in `packages/bstd/src/`.** Mint authority at native entry and pass narrowed handles to the following consumers.
 
 | Allocation escape | Inventory |
 |---|---|
@@ -207,7 +207,7 @@ Rows form a join-semilattice under union. Widen freely when `e1 ⊆ e2` and abst
 
 The 12 public OS entry points are `Io::native`, `rt::run`, `rt::launch`, `start_block`, `run_io` (with internal `run_io_with`), `probe_dir_caps`, `MappedFileIo::open_or_create`, `DirectIo::open_file`, `DirectIo::open_block_device`, `probe_fast_datapath`, `HostLdCaps::detect` and `sampler::linux::install`.
 
-Prevent authority widening through `RootReader::new`, `Io::beside`, Landlock `open_input` (12 calls) and `link_target` (3 calls). Trace the nine re-exported filesystem APIs from `crates/blaze-sys/src/bulk_io/` to driver sinks in `rt.rs`, `native.rs`, `rt/launch.rs`, `rt/block.rs`, `rt/image.rs` and `rt/tty.rs`. Verify that a caller missing a handle cannot acquire it through any of these paths.
+Prevent authority widening through `RootReader::new`, `Io::beside`, Landlock `open_input` (12 calls) and `link_target` (3 calls). Trace the nine re-exported filesystem APIs from `packages/sys/src/bulk_io/` to driver sinks in `rt.rs`, `native.rs`, `rt/launch.rs`, `rt/block.rs`, `rt/image.rs` and `rt/tty.rs`. Verify that a caller missing a handle cannot acquire it through any of these paths.
 
 ### Track 8 — First-Principles LLM Edition Rules & Reversals
 
@@ -285,8 +285,8 @@ Each row has one writer per file. Paths within a named crate are relative to its
 | 4A | `blaze-scope` — `task/lower.rs`, `tests_record.rs`. `blaze-ladder` — `front2/program/run_entry.rs` | Reuse 1A and 7A interfaces. Release `task/lower.rs` to 2 before prelude edits |
 | 7A | `parser` — `grammar/items.rs`, `grammar/types.rs`. `blaze-ty` — `effect_ty.rs`, `tys.rs`. `blaze-effects` — `marks.rs`, `check.rs`, `facts.rs`, `scan.rs`, `solve.rs`. Ladder `front2` — `heads.rs`, `head_record.rs`, `project.rs`, `effects_driver.rs`. `blaze-typeck` rules — `compute_contracts.rs`, `pure_inline.rs`, `using_regions.rs` | Sole writer of `crates/blaze-typeck/src/world.rs` and `crates/blaze-zir/src/body/machine.rs` for 1A, 3A, 4A and 7A |
 | 5B | All files under `crates/blaze-cli/src` after 5A and 6, plus the seven remaining destination crates in Track 5 | Assign each source file to one destination before moves. Destination owners integrate 2, 1B and 4B |
-| 2 | `blaze-unit-graph` — `implicit.rs`, `blaze-scope` — `graph.rs`, `resolve.rs`, `task/lower.rs` after 4A, `blaze-std` — `lib.rs`, `crates/blaze-own/src/vec.rs` | Own prelude and re-export edits for 4B. Finish `lib.rs` before 7B. Release converted callers to 1B |
-| 1B | `blaze-own` — `brand.rs`, `crates/blaze-lir/src/lib.rs`, `guarded.rs` in the six other wrapper crates and bfind from Track 1 | Remove definitions after callers no longer need them |
+| 2 | `blaze-unit-graph` — `implicit.rs`, `blaze-scope` — `graph.rs`, `resolve.rs`, `task/lower.rs` after 4A, `blaze-std` — `lib.rs`, `packages/own/src/vec.rs` | Own prelude and re-export edits for 4B. Finish `lib.rs` before 7B. Release converted callers to 1B |
+| 1B | `blaze-own` — `brand.rs`, `packages/lir/src/lib.rs`, `guarded.rs` in the six other wrapper crates and bfind from Track 1 | Remove definitions after callers no longer need them |
 | 4B | `blaze-std` — `entry.rs`, `simtest/granted.rs`, other Track 4 export files and `fmt.rs`, `blaze-own` — `macros.rs`, `blaze-mem` re-exports and both converter files | Before 7B, update the heap root in `entry.rs` and both `process_heap()` calls in `simtest/granted.rs` (L678, L776). Release `view.rs` after packed flags |
 | 7B | `blaze-std` allocation and OS files in Track 7 except `entry.rs`, `simtest/granted.rs` and `lib.rs`, plus `blaze-sys` bulk I/O | Wait for 4B to finish the entry and simulation changes and for 2 to finish the prelude changes |
 | 8A | Expression grammar, import checks, argument checks, checked arithmetic and diagnostic fixes outside files assigned above | Route shared lowering through 1A and 7A, prelude resolution through 2 and formatting through 4B |

@@ -1,9 +1,9 @@
 ---
 status: plan
-summary: "Closures whose code a library can read: `.field` in an argument is a closure over the row, `10k` is a literal, `blaze_code_of::<F>()` gives a closure's typed body as text, and `crates/blaze-rows` plans `ls(\"src\").where(.size > 10k).sort(-.size)` from it. `blaze eval` runs one such cell."
+summary: "Closures whose code a library can read: `.field` in an argument is a closure over the row, `10k` is a literal, `blaze_code_of::<F>()` gives a closure's typed body as text, and `packages/rows` plans `ls(\"src\").where(.size > 10k).sort(-.size)` from it. `blaze eval` runs one such cell."
 date: 2026-12-23
 phase: partial
-built: [crates/blaze-rows, compiler/src/rust/mono/quote.zig, compiler/src/rust/syntax/scale.zig, compiler/src/cli/eval_cmd.zig]
+built: [packages/rows, compiler/src/rust/mono/quote.zig, compiler/src/rust/syntax/scale.zig, compiler/src/cli/eval_cmd.zig]
 ---
 # Code that a library can read
 
@@ -103,7 +103,7 @@ within `{alloc}` and a's within `{alloc panic diverge unbounded}`. Then b may ru
 rows, so it must not panic, loop or touch anything. The library may run a on fewer rows,
 so its panic may never happen. `positions`, `state`, `io`, `block` and `suspend` forbid both.
 
-## 4. `crates/blaze-rows`
+## 4. `packages/rows`
 
 `code.rs` indexes version 2 text from `blaze_code_of` in fixed storage. `plan.rs`
 splits conjunctions at compile time and emits one `blaze_code_run` program per

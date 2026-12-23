@@ -3,7 +3,7 @@ status: plan
 summary: "A project as a database that agents query and change through the REPL: items, uses, errors and fixes are rows; a change is a transaction that is checked before it is written; an error offers fixes that the compiler has already tried."
 date: 2026-12-23
 phase: partial
-built: [compiler/src/project/report.zig, compiler/src/project/recheck.zig, compiler/src/rust/names/candidates.zig, compiler/src/project/wrappers.zig, crates/blaze-rows/src/project.rs]
+built: [compiler/src/project/report.zig, compiler/src/project/recheck.zig, compiler/src/rust/names/candidates.zig, compiler/src/project/wrappers.zig, packages/rows/src/project.rs]
 ---
 # A project is a database
 

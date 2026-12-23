@@ -354,8 +354,8 @@ storage for every field. Choose by how long the dependency lives.
   Test early return after the first allocation.
 - **Across moves.** Keep validated byte ranges into immutable text and borrow through the owner.
   For graphs use [typed indices](https://matklad.github.io/2018/06/04/newtype-index-pattern.html).
-  [ArenaBase](../../../crates/blaze-own/src/arena_ptr.rs) brands handles per slab.
-  [ECS](../../../crates/blaze-ecs/src/world.rs) checks generations because slots are reused.
+  [ArenaBase](../../../packages/own/src/arena_ptr.rs) brands handles per slab.
+  [ECS](../../../packages/ecs/src/world.rs) checks generations because slots are reused.
   Test a handle after deletion and reinsertion.
 - **Fixed address.** [Coroutines](coroutines.md) can retain a borrow across suspension.
   General [self-borrowing types](https://blog.yoshuawuyts.com/self-referential-types/) would
@@ -481,7 +481,7 @@ records, one `BorrowAdt` read per reached ADT with detail 18, findings filed as 
     the pointee ADT's type arguments (what a collection holds); the ADT's own mark and its other
     fields (an allocator, a length, a linear index type) are not dropped by the method, so
     `UnmanagedVecIdx::<'_, u64, u32>::truncate` is clean though `UnmanagedVecIdx` is linear
-    (`crates/blaze-own/src/indexed_vec.rs`). The same rule applies to an unknown inherent
+    (`packages/own/src/indexed_vec.rs`). The same rule applies to an unknown inherent
     `truncate` or `clear` because all observed receivers collect their type arguments.
     For a slice or array, the checker considers the whole pointee type.
   - Everything else (an unknown library callee, a trait method, a callee of this crate) is

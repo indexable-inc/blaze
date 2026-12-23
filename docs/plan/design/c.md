@@ -188,7 +188,7 @@ The two C4 designs:
 
 ## Order
 1. Built: the declaration model, its record and rendering, the import's key and read list, the
-   `CFrontEnd` seam and the macro's grammar, sans-IO, in `crates/blaze-c`.
+   `CFrontEnd` seam and the macro's grammar, sans-IO, in `packages/c`.
 2. Implement and wire the toolchain helper and its driver.
 3. The built-in macro wired into expansion; the first real import (tempo's rocksdb `c.h`),
    compared with what bindgen writes for the same header.
@@ -260,7 +260,7 @@ crate that links a newer symbol until the workspace raises it; the macOS SDK sta
 keyed by digest, so two Xcode versions build different bytes.
 
 ### Hermetic by construction
-- **Roots** (crates/blaze-roots): `Roots::new` over the
+- **Roots** (packages/roots): `Roots::new` over the
   clang tree (resource headers, libc++ headers) and the sysroot tree (`Tree` roots), the package
   with its declared globs (`Package`), one output (`Output`, never read). `Mounts` spells each as
   a guest path, `/<mount>/<relative path>`; `resolve` drops `.`, takes `..` by the text alone
@@ -348,7 +348,7 @@ null, its own group and the strongest parent-death signal. Planted bugs (forgets
 
 ### The declaration dump: `cfront-decls 2`
 Not clang's JSON AST: a line format of blaze's, one line per
-call of blaze-c's `DeclsBuilder`, so the model (crates/blaze-c/src/model.rs) is the one
+call of blaze-c's `DeclsBuilder`, so the model (packages/c/src/model.rs) is the one
 statement of what a front end gives and the format is its spelling; ids are positional. Its
 lines and the model's columns:
 

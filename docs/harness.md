@@ -15,13 +15,13 @@ rustc or cargo. A rule of rustc's is proven ported by a crate whose own tests ex
 | real crates, stage by stage | `zig build ladder -- DIR --rung=R` in `compiler/` ([AGENTS.md](../AGENTS.md)) |
 | a project's own tests | `blaze test` in the project |
 | open-source projects with the released blaze | `dev ecosystem NAME` |
-| a crate of `crates/` | `blaze test DIR` |
+| a crate of `packages/` | `blaze test DIR` |
 
 ## What each one checks
 
 - `dev docs check` checks front matter and the docs index.
 - `dev homes` checks the lists of homes and replacement switches.
-- `crates/blaze-manifest/tests/fixtures` holds workspaces (inheritance, members and targets discovered, a package
+- `packages/manifest/tests/fixtures` holds workspaces (inheritance, members and targets discovered, a package
   outside its workspace's members, config and manifest errors) with their expected output beside them, so the crate's
   tests need no network. The files were first written from what cargo printed. A change to one is a change to what blaze
   expects.

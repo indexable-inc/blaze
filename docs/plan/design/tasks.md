@@ -5,7 +5,7 @@ date: 2026-11-09
 ---
 # Tasks in the agent app
 
-The app in `crates/harness/` lists agents: a tree of sessions named after processes. A person
+The app in `packages/harness/` lists agents: a tree of sessions named after processes. A person
 running twenty agents wants to know what is being done, what is stuck and what needs them. None of
 that is on screen today: there is no task, no "waiting on you" state, no step, no cost and no
 branch. This is the design that puts them there.
@@ -68,7 +68,7 @@ Nothing moves: rows appear and change in place, with no animation.
 
 | piece | place |
 |---|---|
-| the task object, its table rows and the three calls | `crates/harness/harness/src/daemon.rs`, `crates/harness/harness/src/object.rs`, `crates/harness/harness-proto/src/msg.rs` |
+| the task object, its table rows and the three calls | `packages/harness/harness/src/daemon.rs`, `packages/harness/harness/src/object.rs`, `packages/harness/harness-proto/src/msg.rs` |
 | `task` on spawn, inherited from the parent | `Daemon::spawn_full`, `mcp/src/obj.ts` |
 | `Task` entities, `(InTask, task)` on each session, the ordering | `harness-native-model/src/lib.rs` (`rows()`) |
 | the row template, in its own script (Flecs allows 64 reactive inputs per script) | `harness-native/scene/widgets/task_row.flecs` |

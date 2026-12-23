@@ -1,6 +1,6 @@
 ---
 status: plan
-summary: "`crates/blaze-vt`: a terminal emulator core in Rust, sans-IO, `no_std`, on bstd's owning types, that accepts every sequence, mode and protocol ghostty's terminal core does (vt-inventory.md, 433 rows) and encodes keys, mouse, focus and paste as ghostty does. Bytes in; a screen, replies and effects out as data. For the native shell app's full-screen programs (vim, htop, less) and anything else that hosts a PTY. Built: every module below, used by blaze-shell; not built: the `bstd::vt` re-export, the per-row coverage test, the fuzz-corpus replay and the floor benchmark."
+summary: "`packages/vt`: a terminal emulator core in Rust, sans-IO, `no_std`, on bstd's owning types, that accepts every sequence, mode and protocol ghostty's terminal core does (vt-inventory.md, 433 rows) and encodes keys, mouse, focus and paste as ghostty does. Bytes in; a screen, replies and effects out as data. For the native shell app's full-screen programs (vim, htop, less) and anything else that hosts a PTY. Built: every module below, used by blaze-shell; not built: the `bstd::vt` re-export, the per-row coverage test, the fuzz-corpus replay and the floor benchmark."
 date: 2026-11-24
 ---
 # vt: a terminal core in Rust, on bstd

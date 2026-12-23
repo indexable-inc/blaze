@@ -1,6 +1,6 @@
 ---
 status: plan
-summary: The grants and typed protocol every compile-time run is answered through (crates/blaze-roots, crates/blaze-comptime) and the native run's zero-`unsafe` instrumented `std` system layer (crates/blaze-comptime-sys), built for direct native host proc macros and build scripts plus allowlisted `unsafe` / OS confinement / micro-VM. Left to build - routing every native host sandbox through the same host machine.
+summary: The grants and typed protocol every compile-time run is answered through (packages/roots, packages/comptime) and the native run's zero-`unsafe` instrumented `std` system layer (crates/blaze-comptime-sys), built for direct native host proc macros and build scripts plus allowlisted `unsafe` / OS confinement / micro-VM. Left to build - routing every native host sandbox through the same host machine.
 date: 2026-11-20
 ---
 # Compile-time code: grants and protocol
@@ -17,11 +17,11 @@ Paths below are under the tree root; `pm/` is `crates/blaze-proc-macro/src`.
 
 ## Built
 
-- `crates/blaze-roots`: `Roots` (a digest-keyed tree, a package directory with globs, one output
+- `packages/roots`: `Roots` (a digest-keyed tree, a package directory with globs, one output
   directory), `RelPath` (checked UTF-8, cannot escape its root), `Mounts`, and `ReadList` with
   its one check, `ReadList::under(&Roots) -> Result<Checked, Refused>`. Shared with the C
   compiler's driver (D174) and `cx.hermetic` (D177).
-- `crates/blaze-comptime`: `Grants` (`grant.rs`), the typed `Call` and `Answer` (`call.rs`), the
+- `packages/comptime`: `Grants` (`grant.rs`), the typed `Call` and `Answer` (`call.rs`), the
   capped CBOR wire (`wire.rs`), the host's and the guest's sans-IO machines (`host.rs`,
   `guest.rs`), and the equality harness's `first_difference` (`equal.rs`). `PROTOCOL` is 2.
 - `crates/blaze-comptime-sys`: the native run's system layer, a table of the C names std reaches

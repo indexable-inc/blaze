@@ -20,8 +20,8 @@ description: Docs, scripts, agent instructions, tool output, diagnostics, progre
 ## Terminal output
 
 - Keep tool output short, stable and complete. End it with the next command.
-- Let [diagnostic frames](../../../crates/blaze-report/src/frame/) group downstream failures under the primary span and count what they skip. Parse `frame::fix_box` remedies with the real parser. Test `styled_rows` on narrow terminals. Never wrap machine lines or put escapes in them.
-- Decide `live` and `alt_screen` at the command boundary with [caps.rs](../../../crates/blaze-screen/src/caps.rs). Show transient status only after [RUN_QUIET_MS](../../../crates/blaze-screen/src/run_line.rs). Erase it before a diagnostic or a child process. Test pipes, cache hits and wide graphemes.
+- Let [diagnostic frames](../../../packages/report/src/frame/) group downstream failures under the primary span and count what they skip. Parse `frame::fix_box` remedies with the real parser. Test `styled_rows` on narrow terminals. Never wrap machine lines or put escapes in them.
+- Decide `live` and `alt_screen` at the command boundary. Show transient status only when a run takes noticeably long. Erase it before a diagnostic or a child process. Test pipes, cache hits and wide graphemes.
 
 ## Standalone reports
 

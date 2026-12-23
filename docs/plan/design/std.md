@@ -11,7 +11,7 @@ say: its allocator, its authority, how durable a write is. Those change the answ
 limit on resources, so bstd never leaves them out.
 
 bstd targets every blaze crate and eventually the blaze edition’s `std`.
-`crates/blaze-core` implements drivers and `crates/blaze-std` the S1 interface.
+`packages/core` implements drivers and `packages/bstd` the S1 interface.
 [std-bstd-bridge.md](std-bstd-bridge.md) covers incremental Rust-edition adoption via a shared
 `#![no_std]` core.
 
@@ -63,7 +63,7 @@ held across blocking poll, ~1 effect in flight) and two macOS thread hops. Backe
   reboot and UUID change on history loss. Linux uses one `STATX` batch unless an expiring helper
   keeps inotify history across processes. Missing history or `IN_Q_OVERFLOW` requires a full sweep.
 - Write records once. `pread` small records into the task frame. Map plain arrays above ~64 KiB
-  read-only via `Dir::map_read` (`crates/blaze-std/src/fs/map_read.rs`). Keep mapped through exit
+  read-only via `Dir::map_read` (`packages/bstd/src/fs/map_read.rs`). Keep mapped through exit
   to avoid TLB shootdown across 128 cores. Page cache only (D117).
 
 **(b) Memory.** [Frame scratch](memory.md), [cap growth](using-alloc-unification.md), checked
@@ -103,19 +103,19 @@ of 100 ms (D188).
 
 Built:
 1. The pool's join: a joiner that is not a worker runs injected tasks of its class, and a batch
-   join merges by index (`crates/blaze-std/src/task/help.rs`, `Pool::lend`).
-2. The frame's growing table (`crates/blaze-mem/src/frame/table.rs`, `crates/blaze-mem/src/frame/grow.rs`).
+   join merges by index (`packages/bstd/src/task/help.rs`, `Pool::lend`).
+2. The frame's growing table (`packages/mem/src/frame/table.rs`, `packages/mem/src/frame/grow.rs`).
 3. Puts in O(1): the plain store's lanes (e).
-4. `Dir::looks`: a read list stamped in one `Effect::Stamp` (`crates/blaze-std/src/fs/looks.rs`); the
+4. `Dir::looks`: a read list stamped in one `Effect::Stamp` (`packages/bstd/src/fs/looks.rs`); the
    sweep proves by looks (`crates/blaze-cli/src/sweep.rs`).
 5. `Dir::read_sized`: one `Read` of len+1, a file that grew refused by name
-   (`crates/blaze-std/src/fs/read_sized.rs`).
+   (`packages/bstd/src/fs/read_sized.rs`).
 6. `Io::now` reads the native clock beside the world's lock (bstd io.rs).
-7. Inline blocking file calls: `perform_now` (`crates/blaze-core/src/threads/inline.rs`).
+7. Inline blocking file calls: `perform_now` (`packages/core/src/threads/inline.rs`).
 8. Records read in place and the index searched in place: the plain store (e).
 11. Writes that borrow: the `Pending` form (`File::write_from`).
 15. The pool as one batch: a joiner outside the pool takes a seat and steals; a ring per scope
-    replaces the count's sweep (`crates/blaze-std/src/task/seat.rs`, `crates/blaze-std/src/task/ring.rs`).
+    replaces the count's sweep (`packages/bstd/src/task/seat.rs`, `packages/bstd/src/task/ring.rs`).
 
 To build:
 9. **`Dir::list` gone**: blobs.rs (through kv.rs `list`) and the other callers move to `entries`
@@ -165,7 +165,7 @@ Each layer uses only the ones below it.
 | 4 | `bstd::{fs, net, env, clock, rng, task, process, out}` | the capability types a program is handed |
 | 3 | `bstd::io` | `Io`: one handle to the process's driver; turns a call into an effect and parks the caller until its completion |
 | 2 | `bstd::driver` | `Effect`, `Completion`, `Driver`, and the drivers: `Uring`, `Kqueue`, `Sim` (today's `blaze-core`); Windows's later |
-| 1 | `bstd::sys` | raw system calls per target, the only home of `unsafe`; Linux by syscall number with no libc, macOS through libSystem, Windows through ntdll and kernel32 ([sys](sys.md); today the crate `crates/blaze-sys`) |
+| 1 | `bstd::sys` | raw system calls per target, the only home of `unsafe`; Linux by syscall number with no libc, macOS through libSystem, Windows through ntdll and kernel32 ([sys](sys.md); today the crate `packages/sys`) |
 | 0 | `core` | the language's own library, unchanged; no `alloc` (D173) |
 
 ## Two builders
@@ -482,7 +482,7 @@ is a root value, so one binary tests both. `Io::cx` gives simulation/tests an `I
 ### `Threads`: the runtime of every bstd program
 
 `Threads` runs bstd programs including the compiler driver. Size one implementation for
-128-core EPYC/Graviton first, mixed-core Macs second. See `crates/blaze-std/src/task/threads.rs`,
+128-core EPYC/Graviton first, mixed-core Macs second. See `packages/bstd/src/task/threads.rs`,
 `task/deque.rs`, `task/idle.rs` and `rt.rs`.
 
 1. **Thread per core (built).** Steal only unstarted tasks. The spawner reserves the frame,
@@ -496,7 +496,7 @@ is a root value, so one binary tests both. `Io::cx` gives simulation/tests an `I
    - Owner writes slot then publishes `bottom` Release. A thief loads `top` Acquire, fences
      SeqCst, loads `bottom` Acquire, reads the published slot and claims `top` via SeqCst CAS.
    - Owner pops by storing `bottom - 1`, fencing SeqCst and loading `top` (Dekker pair with
-     thief’s bottom load). Only the last task needs the competing CAS. `crates/blaze-check`
+     thief’s bottom load). Only the last task needs the competing CAS. `packages/check`
      under `cfg(blaze_check)` catches a steal omitting the top recheck.
 3. **Topology (built).** `rt.rs` supplies `Topology` by last-level cache, level (performance,
    efficiency, uniform) and pinnable CPUs (rule nothing-ambient). Linux reads
@@ -529,7 +529,7 @@ is a root value, so one binary tests both. `Io::cx` gives simulation/tests an `I
    Instead run serially and offer half the remainder when the deque empties or heartbeat H
    expires (100 µs, sampled every few thousand items). Creation cost c ≈1 µs for frame reserve
    and push. Target overhead ≤ `c / H` = 1%, splitting paced by idle workers.
-7. **Worker I/O (designed).** Today `World` in `crates/blaze-std/src/io.rs` serializes polls
+7. **Worker I/O (designed).** Today `World` in `packages/bstd/src/io.rs` serializes polls
    under one lock. Give each worker an io_uring or kqueue, its own request slots and wheel.
    Share read-only file table and root directory handle. Submit effects at the turn’s next
    wait. `Cx::wait` polls only its ring without cross-worker locking. Tag completions with
@@ -629,18 +629,18 @@ The table tracks current blaze-core refusals and gaps.
 | a read that does not copy | `Done::Read` hands back a buffer the driver made, copied into the caller's `Bytes` | a small read `pread` into the caller's frame; a large plain array is mapped instead (`Dir::map_read`) |
 | a write that does not copy | each write's bytes are copied once into the effect, which owns them | registered buffers (`WriteFrom`), with S4 |
 
-- **Ancestors (built).** `fs.ancestors(cx)` in `crates/blaze-std/src/fs/ancestors.rs`
+- **Ancestors (built).** `fs.ancestors(cx)` in `packages/bstd/src/fs/ancestors.rs`
   (blaze-core `Above`) yields read-only `Dir`s nearest first to granted top. Commands reach
   filesystem root. Launched programs require explicit extra levels. Name ancestors with
   leading `..` only. Reject descent back into start. Keys stay relative.
 - **Listings (built).** All drivers use `ListingBuilder` for `Effect::Entries`.
-  `Listing` in `crates/blaze-core/src/listing.rs` stores byte-sorted names in one buffer
+  `Listing` in `packages/core/src/listing.rs` stores byte-sorted names in one buffer
   with u32 ends, `Stamp` and `Kind` columns. Invalid, non-UTF-8 or duplicate names and
   limits (2^20 entries, 64 MiB names) yield typed errors naming the folder.
   `Dir::entries` and `Dir::own_entries` consume it. On APFS 10,000 entries cost 1.13× one
-  getattrlistbulk pass (`crates/blaze-core/src/fs/bulk.rs`, `listing_cost`).
+  getattrlistbulk pass (`packages/core/src/fs/bulk.rs`, `listing_cost`).
   Recursive `Effect::List` remains.
-- **Confinement (built).** `crates/blaze-core/src/fs/beneath.rs` resolves from root descriptor.
+- **Confinement (built).** `packages/core/src/fs/beneath.rs` resolves from root descriptor.
   Linux uses `openat2` with `RESOLVE_BENEATH`, others per-component `openat` with `O_NOFOLLOW`.
   Resolve in-root links only.
 - **Durability.** Sync file for bytes and directory for create/rename/unlink
@@ -980,7 +980,7 @@ simulation of exactly-once in-order delivery per worker or counted loss.
 
 ## What each API makes explicit
 
-The audit of `crates/blaze-std` against the second rule (2026-11-10). One row a place bstd was
+The audit of `packages/bstd` against the second rule (2026-11-10). One row a place bstd was
 deciding for its caller, or already was not. "Record" marks a signature that becomes a record
 parameter when records land; its cost and guarantee fields stay required.
 
@@ -1107,7 +1107,7 @@ The measurements below use historical collection names.
   Plain iteration order varies by key. Obtain transient `Option<SipKey>` via `Io::sip_key`
   or derive persisted keys via `blaze_ids::index_key` on image contents.
 
-Tests in `crates/blaze-hash/src/order_tests.rs` and `crates/blaze-hashcons/src/content_map.rs` cover these cases.
+Tests in `packages/hash/src/order_tests.rs` and `packages/hashcons/src/content_map.rs` cover these cases.
 
 - Ordered map matches `Vec` pairs over inserts, both removals by key/index, `pop`, `retain`
   (blaze-sim, 300 cases). Order survives fixed/random keys, three capacities and two other
@@ -1223,7 +1223,7 @@ Decided 2026-11-12 (S5, slice 1 built). A package opts in; nothing else changes 
 edition = "blaze-2026.11"
 ```
 
-From `blaze-2026.11` onward, the [edition policy](../../../crates/edition/src/lib.rs)
+From `blaze-2026.11` onward, the [edition policy](../../../packages/edition/src/lib.rs)
 bans `macro_rules!` and procedural macros. Use `#[blaze::reflect]` and `inline for`
 to inspect fields and variants, and Zig-style `comptime fn(...) -> type` to synthesize
 structs and enums. Rust 2015–2024 keep their macro semantics. The [confinement plan](proc-macros.md)
@@ -1295,7 +1295,7 @@ Interface first, bottom last, so nothing waits on the runtime and every step lan
 
 | step | what | done when |
 |---|---|---|
-| S1 | The crate `crates/blaze-std` (`bstd`): `Cx`, `Io`, every capability above, the allocators, the scopes and deadlines, the errors, over `blaze-core`'s drivers and its simulation; the second rule applied to all of it ("What each API makes explicit"), with the Files design | its simulation tests pass; one planted bug per invariant is caught (for files: a publish that reports done before its rename, a `Durable::Yes` that skipped the directory sync, a `Flushed` handed out before its flush) |
+| S1 | The crate `packages/bstd` (`bstd`): `Cx`, `Io`, every capability above, the allocators, the scopes and deadlines, the errors, over `blaze-core`'s drivers and its simulation; the second rule applied to all of it ("What each API makes explicit"), with the Files design | its simulation tests pass; one planted bug per invariant is caught (for files: a publish that reports done before its rename, a `Durable::Yes` that skipped the directory sync, a `Flushed` handed out before its flush) |
 | S2 | The `ambient` and `unsafe` effects, `#![blaze::capabilities]`, `blaze explain trusted` | a crate with the attribute that calls `std::fs` is refused, naming the call path |
 | S3 | blaze's crates move, leaves first: a sans-IO core takes nothing, a driver takes the piece it needs, `blaze`'s `main` names the grants it uses (D104). Each move is a `.clippy.toml` ban and `blaze check --fix` (rule `fix-through-blaze-lints`) | every crate in `crates/` has `#![blaze::capabilities]` |
 | S1b | `bstd::{sync, cell}`: the table of "Shared mutation", token cells, `Freeze` as a bound, typed names (`HostPort`, `VarName`) in place of strings, and bans on the removed names | misuse tests: two live `get_mut` on one token do not compile; a static that is not `Freeze` is refused |
@@ -1305,14 +1305,14 @@ Interface first, bottom last, so nothing waits on the runtime and every step lan
 | S1f | Records read in place: small by `pread` into the task's frame, large plain arrays mapped read-only (`Dir::map_read`); no buffer pool in bstd (D117) | a store get copies nothing beyond its one `pread`; the store builds on it |
 | S1g | `bstd::audio`: `AudioOut`, `AudioIn`, PCM buffers, the mixer and resampler as cores, the simulation's provider and one native one; the audio track in the muxer; the types of the device capabilities | a simulated run's samples equal a model's; the callback's effects are refused when it waits or allocates |
 | S3b | The `Frames` layout: the calling convention, the slab, unwinding, and the profiler and backtraces walking the frame chain | the differential test against `Threads` passes |
-| S4 | The bottom ([sys](sys.md)): `bstd::sys` and `bstd::rt`, `blaze-core`'s drivers move in as `bstd::driver`, and bstd is `#![no_std]`. Slice 1 is written: `crates/blaze-sys` for Linux, the first file effects on it, bstd `#![no_std]` with one std module (`rt.rs`) | the ban list (`tools/harness/nostd.json`) is empty and no blaze crate links Rust's `std`; C1 still passes |
+| S4 | The bottom ([sys](sys.md)): `bstd::sys` and `bstd::rt`, `blaze-core`'s drivers move in as `bstd::driver`, and bstd is `#![no_std]`. Slice 1 is written: `packages/sys` for Linux, the first file effects on it, bstd `#![no_std]` with one std module (`rt.rs`) | the ban list (`tools/harness/nostd.json`) is empty and no blaze crate links Rust's `std`; C1 still passes |
 | S5 | The edition, slice 1 ("The blaze edition: opting in"): `edition = "blaze-2026.11"` makes `std` name bstd and its prelude the crate's, `main` takes the roots the runtime makes (`entry-takes-roots`), `bstd::entry::run` makes them, `Out` is standard output, `blaze new` writes it where bstd is named, and `blaze::not_latest_edition` | built: a new-edition hello world builds, prints its line through `Out` and exits 0, and one returning `Err` prints the error and exits 1; the same program on Rust 2024 is unchanged; each direction of the boundary links; a bad `main` gets the named error (`crates/blaze-unit-graph/src/implicit.rs`, `the_blaze_edition_names_bstd_std_and_rust_std_nothing`, for the naming) |
 | S5b | Tests of the edition: a `#[test]` takes the roots `main` may, handed `Io::sim(seed)`; `#[test(native)]` the real one; a harness that names no Rust `std` | `blaze test` of an edition package runs its tests on the simulation and prints the seed of a failure; today it stops naming this row |
 | S5c | The OS sandbox of a program derived from what `main` hands out | a program of the edition that never opens the network cannot, checked by the sandbox |
 | S5d | bstd ships with blaze and is given to every crate of the edition as `std` is given (`attach_std`), so the manifest's `bstd` line goes; `blaze_new::BSTD_SHIPS` and `ready::EDITION_SHIPS` turn on | `blaze new` then `blaze run` prints its line on a machine with no checkout of blaze; the release's install check uses it |
 | S5e | `Out` (and standard input) as effects of the drivers, with the context's deadline | `rt::write_out` is gone from S4's ban list |
 | S5g | No global heap in the edition, at build time: the `global_alloc` effect (S2) is an error in a crate of the edition over what it reaches, old-edition dependencies proved or trusted with their heap as one named arena | diagnose the call path reaching the global allocator and accept capability-backed growth |
-| S5f | Reject declared or discovered build scripts and proc-macro targets in Blaze edition manifests | The [manifest loader](../../../crates/blaze-manifest/src/layout/mod.rs) reports the package and declaration. |
+| S5f | Reject declared or discovered build scripts and proc-macro targets in Blaze edition manifests | The [manifest loader](../../../packages/manifest/src/layout/mod.rs) reports the package and declaration. |
 | S6 | C dependencies as wasm, the registry, the migration (`blaze fix --edition`, which rewrites `main`, `std::` paths the table of `blaze::std_use` covers, and the manifest) | each has its own row when S5c is met |
 
 S1 and S2 do not depend on each other. S3 is the long one: about 270 files name `std::fs`, 280
@@ -1395,7 +1395,7 @@ for NEON, SSE2, AVX2, AVX-512 and scalar targets. Use `Simd<u8, N>`, masks,
 4. Test each routine against its scalar twin on random inputs at every alignment.
 5. Quote measured cost-example speedups on the target.
 
-Users include crates/blaze-memchr (search), blaze-swiss (group probes), blaze-lex
+Users include packages/memchr (search), blaze-swiss (group probes), blaze-lex
 (lexing, body skipping, UTF-8), blaze-solve (candidate fingerprints), blaze-text (digits),
 blaze-columns (bit unpacking) and blaze-blake3 (rule 2 intrinsics).
 
@@ -1436,14 +1436,14 @@ is equivalent when equal elements are identical. `blaze_sort::RadixKey` covers i
 - For known bounds branch in `const { .. }` on `size_of`, `align_of`, `needs_drop` or an
   associated constant to eliminate the dead kernel.
 - Reserve `core::mem::type_info` for shape properties. Shape cannot tell whether `Ord`
-  was derived. Tuple reflection panics the pinned compiler (crates/blaze-std/src/own/raw.rs).
+  was derived. Tuple reflection panics the pinned compiler (packages/bstd/src/own/raw.rs).
 
 Test random equivalence to the general path and time both in the owner’s (“who”) cost example.
 
 | operation | where | there now | missing | unobservable because | who |
 |---|---|---|---|---|---|
-| sort, sort by key, search, `==`, `cmp`, `is_sorted`, `dedup`, `min` | crates/blaze-sort | radix sorts for `RadixKey`, a stable radix sort by key for any `T`, branch-free search, vector `position`/`==`/`cmp` for `PlainKey`; measured in its crate notes | `RadixKey` for blaze-kit's `NonMax` and `id!` types | equal keys are one value; `==` is byte equality | blaze-sort (done) |
-| radix sort, twice | crates/blaze-radix and crates/blaze-sort | two LSD sorts: blaze-radix on std, parallel past 100,000 keys, used by blaze-core and blaze-graph; blaze-sort `no_std`, serial, with the in-place sort and the specialized front doors | one home (rule 30): blaze-sort's kernels with blaze-radix's parallel passes and CSR; then ban the other name | same algorithm, same output | blaze-sort and blaze-radix lanes |
+| sort, sort by key, search, `==`, `cmp`, `is_sorted`, `dedup`, `min` | packages/sort | radix sorts for `RadixKey`, a stable radix sort by key for any `T`, branch-free search, vector `position`/`==`/`cmp` for `PlainKey`; measured in its crate notes | `RadixKey` for blaze-kit's `NonMax` and `id!` types | equal keys are one value; `==` is byte equality | blaze-sort (done) |
+| radix sort, twice | packages/radix and packages/sort | two LSD sorts: blaze-radix on std, parallel past 100,000 keys, used by blaze-core and blaze-graph; blaze-sort `no_std`, serial, with the in-place sort and the specialized front doors | one home (rule 30): blaze-sort's kernels with blaze-radix's parallel passes and CSR; then ban the other name | same algorithm, same output | blaze-sort and blaze-radix lanes |
 | `RawTable::clone` (every hash map and set) | blaze-hash/src/raw.rs:506 | each live slot cloned and its control word set one by one | control words and slots as two block copies when `T: TrivialClone` | `TrivialClone`; same slots, so same iteration order | blaze-hash |
 | fill: `resize`, `vec_in![x; n]` | blaze-own/src/vec.rs:463, :85 | a clone and a write each | a fill with no per-value count for `TrivialClone`; `allocate_zeroed` when the value's bytes are all zero and the vector is new | the bytes written are the same | blaze-own |
 | zeroed tables | blaze-kit/src/sparse.rs:94; blaze-swiss/src/lib.rs:286; blaze-own/src/lists.rs:84; blaze-kit/src/table.rs:509 | `resize(n, 0)`, `resize_with(n, empty)` | the fill row's `allocate_zeroed`: fresh pages are zero already | 0 (or `None` of a niche id, or an empty control word) is all-zero bytes | blaze-kit, blaze-swiss, blaze-own |
@@ -1606,7 +1606,7 @@ What it says:
 - `target-cpu`: `apple-m1` is already the target's default; `native` saves 0.2%. Neither is worth it,
   and `native` would refuse older Macs.
 - `panic=abort` saves 0.9% of the work and 14% of the size. blaze-std's task runner catches each
-  task's panic (crates/blaze-std/src/task.rs, `catch_unwind` at lines 506 and 576) so one job
+  task's panic (packages/bstd/src/task.rs, `catch_unwind` at lines 506 and 576) so one job
   fails and the build goes on (rule 20): abort breaks that. Never. `immediate-abort` and
   `optimize_for_size` take the binary to 2.52 MB (48% of the release profile's) but need abort too.
 - `-Zlocation-detail=none` and `-Zfmt-debug=none` take 7% more off the size and nothing off the
