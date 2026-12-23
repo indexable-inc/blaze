@@ -73,7 +73,7 @@ pub trait Why: Copy {
 #[blaze::consumes]
 pub fn ignored<E, W: Why>(err: E, why: W) {
     let at = Location::caller();
-    blaze_trace::info!(target: TARGET, why = why.id(), file = at.file(), line = at.line(), "an error was ignored");
+    blaze_trace::event!(target: TARGET, blaze_trace::Level::INFO, why = why.id(), file = at.file(), line = at.line(), "an error was ignored");
     drop(err);
 }
 

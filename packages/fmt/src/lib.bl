@@ -623,7 +623,7 @@ impl<'b, T: Write + 'b> Drop for Session<'b, T> {
         }
         if let Err(error) = self.finish_output() {
             if let Err(report) = writeln!(io::stderr(), "Error finishing formatter output: {error}") {
-                blaze_trace::warn!("formatter output failed: {error}, stderr failed: {report}");
+                blaze_trace::event!(blaze_trace::Level::WARN, "formatter output failed: {error}, stderr failed: {report}");
             }
         }
     }

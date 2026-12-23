@@ -1,4 +1,4 @@
-//! Inspect types at compile time. Use soa_reflect to store struct fields in columns.
+//! Inspect types at compile time.
 //!
 //! Compile-time reflection for functions, enums and structural values.
 //!

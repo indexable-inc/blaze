@@ -260,10 +260,10 @@ impl Setup {
     }
 
     /// The network parameter `grant` connects to (`listen: false`) or listens on `at`, a
-    /// `host:port` checked here ([`crate::net::check_literal`]).
+    /// `host:port` checked here ([`blaze_net::check_literal`]).
     #[must_use]
     pub const fn net(mut self, grant: &'static str, at: &'static str, listen: bool) -> Setup {
-        crate::net::check_literal(at);
+        blaze_net::check_literal(at);
         let mut i = 0;
         while i < self.nets_len {
             if same(self.nets[i].grant, grant) {

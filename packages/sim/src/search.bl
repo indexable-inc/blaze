@@ -312,14 +312,7 @@ impl core::fmt::Display for Broke {
 /// Each closure writes to the same output, once, in slice order.
 pub type SaidPart<'a> = &'a dyn Fn(&mut dyn blaze_text::Put);
 
-#[doc(hidden)]
-pub use blaze_text::{Put as __Put, Show as __Show};
-
-/// The text of a [`broke!`](crate::broke): every part in order, through blaze-text, into the
-/// failure's own `String` (the one copy the old `Broke::Oracle(format!(..))` made too, with no
-/// `core::fmt` in between).
-#[doc(hidden)]
-pub fn said(parts: &[SaidPart<'_>]) -> String {
+fn said(parts: &[SaidPart<'_>]) -> String {
     /// The failure's `String` as a [`blaze_text::Put`] for the length of one message.
     struct Into<'s>(&'s mut String);
     impl blaze_text::Put for Into<'_> {
@@ -335,28 +328,12 @@ pub fn said(parts: &[SaidPart<'_>]) -> String {
     text
 }
 
-/// A [`Broke`] from parts, each a [`blaze_text::Show`], written one after another with no
-/// format string: `broke!(oracle: "len ", table.len(), " against ", model.len())` is
-/// `Broke::Oracle(format!("len {} against {}", table.len(), model.len()))`, and
-/// `broke!(harness: ..)` is `Broke::Harness(..)`. `{:?}` of a part is `blaze_text::Dbg(&x)`;
-/// a type with only `Display` is `blaze_text::Shown`'s other side, `blaze_runtime::test::Disp(&x)`.
-/// The parts are evaluated in order, once, when the macro runs (a `Broke` is built only on a
-/// failure, so this is the failure's cost alone).
-#[macro_export]
-macro_rules! broke {
-    (oracle: $($part:expr),+ $(,)?) => {
-        $crate::Broke::oracle_parts(&[
-            $(&|o: &mut dyn $crate::search::__Put| $crate::search::__Show::show(&$part, o)),+
-        ])
-    };
-    (harness: $($part:expr),+ $(,)?) => {
-        $crate::Broke::harness_parts(&[
-            $(&|o: &mut dyn $crate::search::__Put| $crate::search::__Show::show(&$part, o)),+
-        ])
-    };
-}
-
 impl Broke {
+    /// Write a displayable finding directly into the oracle's message.
+    pub fn oracle_shown(why: impl blaze_text::Show) -> Self {
+        Self::oracle_parts(&[&|out| blaze_text::Show::show(&why, out)])
+    }
+
     /// Build a finding from writers, e.g. `Broke::oracle_parts(&[&|out| out.put_str("lost row")])`.
     pub fn oracle_parts(parts: &[SaidPart<'_>]) -> Self {
         Self::Oracle(said(parts))

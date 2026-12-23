@@ -151,7 +151,12 @@ impl Outcome {
     /// `dataclasses.asdict(outcome)`.
     pub fn to_value(&self) -> Value {
         let numbers = json::object(self.numbers.iter().map(|(k, v)| (k, v.to_value())));
-        crate::json!({"name": self.name, "verdict": self.verdict.name(), "detail": self.detail, "numbers": numbers})
+        json::object([
+            ("name", json::of(&self.name)),
+            ("verdict", json::of(&self.verdict.name())),
+            ("detail", json::of(&self.detail)),
+            ("numbers", numbers),
+        ])
     }
 
     /// The line `Report.add` prints: `PASS       name  k=v  first line of the detail`.
@@ -167,7 +172,9 @@ impl Outcome {
 /// never an empty string, a `null` or a number that reads as a value (rule 61: a measurement
 /// rests on the facts its report states).
 pub fn unreadable(cause: String) -> Value {
-    crate::json!({"unreadable": cause})
+    json::object([
+        ("unreadable", json::of(&cause)),
+    ])
 }
 
 /// A fact read, or [`unreadable`] with why.

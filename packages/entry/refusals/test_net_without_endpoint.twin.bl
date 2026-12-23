@@ -1,6 +1,6 @@
 // The twin: the same test with its endpoint named in the attribute.
 use blaze_runtime::Cx;
-use blaze_entry::net::Net;
+use blaze_net::Net;
 
 #[blaze_entry::test(api = connect("10.0.0.2:443"))]
 fn reaches_an_api(_cx: &Cx, api: Net) {

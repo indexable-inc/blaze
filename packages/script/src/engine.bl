@@ -202,7 +202,12 @@ impl Input for EngineSpec {
 impl EngineSpec {
     /// `dataclasses.asdict(spec)`.
     pub fn to_value(&self) -> Value {
-        crate::json!({"kind": self.kind, "blaze": self.blaze, "backend": self.backend, "dev_backend": self.dev_backend})
+        json::object([
+            ("kind", json::of(&self.kind)),
+            ("blaze", json::of(&self.blaze)),
+            ("backend", json::of(&self.backend)),
+            ("dev_backend", json::of(&self.dev_backend)),
+        ])
     }
 }
 
@@ -286,7 +291,10 @@ fn proof_answer(step: &str, proof: &Path, cwd: &Path, given: &Value) -> Result<(
 /// (`blaze_v2_proof::tree`); the directories named in `skip` at the top are left out.
 pub fn tree_digest(root: &Path, skip: &[String], proof: &Path) -> Result<String, Fault> {
     let tree = absolute_argument(root)?;
-    let given = crate::json!({"tree": tree, "skip": skip});
+    let given = json::object([
+        ("tree", json::of(&tree)),
+        ("skip", json::of(&skip)),
+    ]);
     let step = format!("tree digest of {}", shown(root));
     let (status, said) = proof_answer(&step, proof, root, &given)?;
     if status != 0 {
@@ -307,7 +315,10 @@ pub fn first_difference_by(proof: &Path, a: &Path, b: &Path) -> Result<String, F
     let step = format!("where {} and {} first differ", shown(a), shown(b));
     let first = absolute_argument(a)?;
     let second = absolute_argument(b)?;
-    let given = crate::json!({"first": first, "second": second});
+    let given = json::object([
+        ("first", json::of(&first)),
+        ("second", json::of(&second)),
+    ]);
     let cwd = Path::new(&first).parent().ok_or_else(|| Fault::Failed(format!("{step}: missing parent directory")))?;
     let (status, said) = proof_answer(&step, proof, cwd, &given)?;
     let Some(difference) = said.get("differs_at") else {

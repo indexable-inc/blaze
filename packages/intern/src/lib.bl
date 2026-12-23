@@ -28,9 +28,9 @@ static ALLOC: blaze_alloc_count::Counting = blaze_alloc_count::Counting;
 
 pub use blaze_mem::swiss;
 
-pub use self::intern::{InternStorage, Internable, Interned, InternedRef, impl_internable};
+pub use self::intern::{InternStorage, Internable, Interned, InternedRef};
 pub use self::intern_slice::{
     HeaderSlice, HeaderWithLength, InternSliceStorage, InternedSlice, InternedSliceRef,
-    SliceInternable, impl_slice_internable,
+    SliceInternable,
 };
 pub use self::symbol::{KnownNames, Symbol, order_key, symbols as sym};

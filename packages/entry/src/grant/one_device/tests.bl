@@ -6,8 +6,8 @@ use blaze_name::DeviceName;
 use blaze_gpu_device::Gpu;
 use blaze_runtime::{test::expect_ok, cx::Cx, hosted::Refused, io::{Io, Offers}};
 use blaze_audio::{AudioIn, AudioOut, Pcm};
+use blaze_device::{Camera, Notify};
 use crate::{
-    device::{Camera, Notify},
     entry::{Status, launch_in},
     grant::{LaunchAlloc, Manifest, Param},
     spec::{GrantArgError, GrantName, Granted, RunSpec, Scope, delivery, grant_arg},

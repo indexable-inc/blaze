@@ -224,22 +224,5 @@ pub mod prelude {
     pub use crate::worklist::{AddF32, AddU32, MaxF32, MinF32, Monoid, Worklist, WorklistStats};
 }
 
-/// The crate's entry points, in one static at the crate root, `GPU_ENTRIES`: what a device build
-/// of the crate compiles, found there by its path. Name each `#[gpu::vertex]`,
-/// `#[gpu::fragment]` or `#[gpu::kernel]` function by its path from the crate root:
-///
-/// ```ignore
-/// gpu::entries![mascot::mascot_vs, mascot::mascot_fs];
-/// ```
-#[macro_export]
-macro_rules! entries {
-    ($($($seg:ident)::+),* $(,)?) => {
-        /// This crate's GPU entry points (`gpu::entries!`).
-        pub static GPU_ENTRIES: $crate::Entries = $crate::Entries(&[
-            $($crate::Entry { desc: &$($seg)::+::ENTRY, code: $crate::Code($($seg)::+ as *const ()) }),*
-        ]);
-    };
-}
-
 #[cfg(test)]
 mod tests;

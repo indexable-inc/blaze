@@ -129,13 +129,16 @@ const Subject = struct {
                     if (!mode.tested) return error.GapUntestedLetPattern;
                     return discharge(self, s, alts, o, depth + 1);
                 }
-                if (s.binding != .all) return self.bind(s, s.chosen.get(p).?, mode, depth + 1);
+                if (s.chosen.get(p)) |alt| return self.bind(s, alt, mode, depth + 1);
+                if (s.binding != .all) return error.GapOrPatternGuard;
                 if (!mode.declared) try declare(s, alts[0], 0);
-                // The test before did not keep which alternative matched. It
-                // was one of them, so the last needs no second test.
+                // The test before did not keep which alternative matched. It was one of them, so the last needs a second
+                // test only to say what the others would still owe.
                 const join = try s.block();
+                const owes = s.facts.linear.holds(self.t);
                 for (alts, 1..) |alt, n| {
-                    const next = if (n == alts.len) null else try s.block();
+                    const last = n == alts.len;
+                    const next = if (last and !owes) null else try s.block();
                     if (next) |miss| {
                         const enter = try s.block();
                         try self.decide(s, alt, enter, miss, depth + 1);
@@ -143,8 +146,10 @@ const Subject = struct {
                     }
                     try self.bind(s, alt, .{ .tested = true, .declared = true }, depth + 1);
                     s.finish(.{ .goto = join }, o);
-                    s.start(next orelse join);
+                    if (next) |miss| s.start(miss);
                 }
+                if (owes) s.finish(.unreachable_, o);
+                s.start(join);
             },
             .path, .tuple_struct, .struct_, .slice => {
                 // A constant binds nothing.
@@ -768,6 +773,8 @@ const Ways = struct {
     count: usize = 0,
     /// Whether some `|` stays in one piece.
     whole: bool = false,
+    /// Without a guard, only a `|` that binds needs a way for each alternative.
+    guard: bool = true,
 
     /// Writes the current way to `s.chosen`. Says whether there is a `|` at all.
     fn choose(w: *Ways, s: anytype, p: hir.Pat) anyerror!bool {
@@ -782,7 +789,7 @@ const Ways = struct {
         const node = s.h.pats[@backingInt(p)];
         if (node == .or_) {
             const alts = s.h.list(node.or_);
-            if (!binds(s, p) and try separate(s, alts)) {
+            if (!binds(s, p) and (!w.guard or try separate(s, alts))) {
                 w.whole = true;
                 return;
             }
@@ -803,6 +810,79 @@ const Ways = struct {
             w.digits.items.len -= 1;
         }
         return false;
+    }
+};
+
+/// The blocks in which a pattern without a guard has matched: one for each way, so that a binding knows which alternative it was.
+/// Tested once, and what the other variants hold is known to be gone.
+const Matched = struct {
+    /// More ways than this are tested again where they bind: their number is a product.
+    const most = 8;
+    entries: []const g.Block,
+
+    /// Tests `p` in the current block.
+    fn decide(s: anytype, subject: Subject, p: hir.Pat, no: g.Block) anyerror!Matched {
+        var entries: @import("std").ArrayList(g.Block) = .empty;
+        try entries.append(s.a, try s.block());
+        if (binds(s, p)) {
+            var ways: Ways = .{ .guard = false };
+            _ = try ways.choose(s, p);
+            while (ways.next()) {
+                _ = try ways.choose(s, p);
+                try entries.append(s.a, try s.block());
+                if (ways.count > most) break;
+            }
+            forget(s, p);
+            if (ways.count > most) entries.shrinkRetainingCapacity(1);
+        }
+        if (entries.items.len == 1) {
+            try subject.decide(s, p, entries.items[0], no, 0);
+            return .{ .entries = entries.items };
+        }
+        var ways: Ways = .{ .guard = false };
+        for (entries.items, 1..) |enter, n| {
+            _ = try ways.choose(s, p);
+            const miss = if (ways.next()) try s.block() else no;
+            try subject.decide(s, p, enter, miss, 0);
+            if (n != entries.items.len) s.start(miss);
+        }
+        forget(s, p);
+        return .{ .entries = entries.items };
+    }
+
+    /// Goes on where `p` has matched, with what it binds.
+    fn bind(m: Matched, s: anytype, subject: Subject, p: hir.Pat) anyerror!void {
+        if (m.entries.len == 1) {
+            s.start(m.entries[0]);
+            return subject.bind(s, p, .{ .tested = true }, 0);
+        }
+        const o = s.h.pat_origins[@backingInt(p)];
+        const mark = s.active.items.len;
+        const join = try s.block();
+        var own: []const g.Local = &.{};
+        var ways: Ways = .{ .guard = false };
+        for (m.entries, 0..) |enter, n| {
+            _ = try ways.choose(s, p);
+            s.start(enter);
+            if (n == 0) {
+                try declare(s, p, 0);
+                own = try s.a.dupe(g.Local, s.active.items[mark..]);
+            } else {
+                s.active.shrinkRetainingCapacity(mark);
+                for (own) |l| try s.live(l, o);
+            }
+            try subject.bind(s, p, .{ .tested = true, .declared = true }, 0);
+            s.finish(.{ .goto = join }, o);
+            _ = ways.next();
+        }
+        forget(s, p);
+        s.start(join);
+    }
+
+    fn forget(s: anytype, p: hir.Pat) void {
+        _ = s.chosen.remove(p);
+        var i: usize = 0;
+        while (s.h.part(p, i)) |child| : (i += 1) forget(s, child);
     }
 };
 
@@ -1134,10 +1214,7 @@ pub fn match(s: anytype, e: hir.Expr, d: g.Place) anyerror!void {
             try s.branch(.{ .copy = flags[0] }, .bool, 1, enter, next, o);
             s.start(enter);
         } else {
-            const enter = try s.block();
-            try subject.decide(s, arm.pat, enter, next, 0);
-            s.start(enter);
-            try subject.bind(s, arm.pat, .{ .tested = true }, 0);
+            try (try Matched.decide(s, subject, arm.pat, next)).bind(s, subject, arm.pat);
         }
         if (head.pending != 0) try s.endBelow(arm_mark, arm_mark - head.pending, o);
         try s.into(arm.body, d);
@@ -1211,17 +1288,15 @@ fn condition(s: anytype, e: hir.Expr, yes: g.Block, no: g.Block, legacy: ?*usize
         const l = s.h.exprs[i].let_;
         const head = try Head.evaluate(s, l.value, s.h.editionAt(o) == .blaze2027, mark, null, .{ .one = l.pat });
         const subject = head.subject;
-        const enter = try s.block();
         const failure = try s.block();
-        try subject.decide(s, l.pat, enter, failure, 0);
+        const matched = try Matched.decide(s, subject, l.pat, failure);
         s.start(failure);
         if (legacy) |keep| {
             keep.* = s.active.items.len;
         } else try s.deaths(mark, o);
         s.finish(.{ .goto = no }, o);
-        s.start(enter);
         const before = s.active.items.len;
-        try subject.bind(s, l.pat, .{ .tested = true }, 0);
+        try matched.bind(s, subject, l.pat);
         if (head.pending != 0) try s.endBelow(before, before - head.pending, o);
         s.finish(.{ .goto = yes }, o);
     } else {
@@ -1254,9 +1329,8 @@ pub fn letElse(s: anytype, p: hir.Pat, value: hir.Expr, other: hir.Expr, o: hir.
     var base = s.active.items.len;
     const subject = (try Head.evaluate(s, value, short, mark, &base, .{ .one = p })).subject;
     try s.given(p, subject.value, subject.t, o);
-    const enter = try s.block();
     const failure = try s.block();
-    try subject.decide(s, p, enter, failure, 0);
+    const matched = try Matched.decide(s, subject, p, failure);
     s.start(failure);
     const saved = try s.a.dupe(@TypeOf(s.active.items[0]), s.active.items[mark..]);
     try s.end(mark, o);
@@ -1264,9 +1338,8 @@ pub fn letElse(s: anytype, p: hir.Pat, value: hir.Expr, other: hir.Expr, o: hir.
     try s.end(mark, o);
     try s.active.appendSlice(s.a, saved);
     s.finish(.unreachable_, o);
-    s.start(enter);
     const before = s.active.items.len;
-    try subject.bind(s, p, .{ .tested = true }, 0);
+    try matched.bind(s, subject, p);
     try s.tied(p, o);
     // The other temporaries end with the statement, before what comes after it.
     try s.endBelow(before, base, o);
