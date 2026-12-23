@@ -92,14 +92,15 @@ fn rename_only_bound_words() {
     let binding = Binding { start: 0, spelling: b"f", target: 7, shorthand: false };
     let mut result = [0u8; 14];
     let mut n = 0;
-    print(input, &[binding], |id| {
+    let rendered = print(input, &[binding], |id| {
         assert_eq!(id, 7);
         Ok(b"longer")
     }, |bytes| {
         result[n..n + bytes.len()].copy_from_slice(bytes);
         n += bytes.len();
         Ok(())
-    }).unwrap();
+    });
+    assert!(rendered.is_ok());
     assert_eq!(&result, b"longer(); // f");
     assert!(print(b"g()", &[binding], |_| Ok(b"x"), |_| Ok(())).is_err());
     assert!(print(input, &[binding,binding], |_| Ok(b"x"), |_| Ok(())).is_err());
