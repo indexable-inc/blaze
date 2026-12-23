@@ -405,7 +405,8 @@ const Packet = struct {
                 else => return null,
             }
         }
-        if (p.size != 8 and p.find(k.iv) != null) return null;
+        // All integer data operations above commute with truncation to
+        // the store width. Addresses and loop control keep the full index.
         if (f.insts.items(.op)[k.bound] == .const_u64 and f.constValueAt(k.bound) < p.batch()) return null;
         return p;
     }
@@ -435,6 +436,16 @@ const Packet = struct {
         }
     };
 
+    fn laneAdd(p: *const Packet) ssa.VectorOp {
+        return switch (p.size) {
+            1 => .vadd_u8x16,
+            2 => .vadd_u16x8,
+            4 => .vadd_u32x4,
+            8 => .vadd_u64x2,
+            else => unreachable,
+        };
+    }
+
     fn prepare(p: *Packet, b: *Builder, src: Source, k: Kernel, zero: u32) !void {
         for (p.live[0..p.count], 0..) |id, i| {
             if (id == none or id == k.acc or id == k.update) continue;
@@ -454,8 +465,25 @@ const Packet = struct {
             }
         }
         if (p.find(k.iv) != null) {
-            _ = try b.vector(.viota64, zero, none, p.slot(k.iv).*);
-            p.step = try b.vector(.vsplat64, try b.constU64(2), none, try b.stackAlloc(16, 16));
+            const dest = p.slot(k.iv).*;
+            var stride: u64 = 2;
+            if (p.size == 8) {
+                _ = try b.vector(.viota64, zero, none, dest);
+            } else {
+                const half: u32 = 8 / p.size;
+                var low: u64 = 0;
+                var high: u64 = 0;
+                stride = 0;
+                for (0..half) |i| {
+                    const shift: u6 = @intCast(8 * i * p.size);
+                    low |= @as(u64, i) << shift;
+                    high |= @as(u64, i + half) << shift;
+                    stride |= @as(u64, 2 * half) << shift;
+                }
+                try b.store64(dest, try b.constU64(low), 0);
+                try b.store64(dest, try b.constU64(high), 8);
+            }
+            p.step = try b.vector(.vsplat64, try b.constU64(stride), none, try b.stackAlloc(16, 16));
         }
         if (k.acc != none) {
             for (&p.sums) |*s| s.* = try b.vector(.vsplat64, zero, none, try b.stackAlloc(16, 16));
@@ -484,13 +512,7 @@ const Packet = struct {
                 else => {
                     if (p.live[offset] == none) continue;
                     const op: ssa.VectorOp = switch (x.op) {
-                        .add => switch (p.size) {
-                            1 => .vadd_u8x16,
-                            2 => .vadd_u16x8,
-                            4 => .vadd_u32x4,
-                            8 => .vadd_u64x2,
-                            else => unreachable,
-                        },
+                        .add => p.laneAdd(),
                         .sub => switch (p.size) {
                             1 => .vsub_u8x16,
                             2 => .vsub_u16x8,
@@ -515,7 +537,7 @@ const Packet = struct {
                 },
             }
         }
-        if (p.find(k.iv) != null) _ = try b.vector(.vadd_u64x2, p.slot(k.iv).*, p.step, p.slot(k.iv).*);
+        if (p.find(k.iv) != null) _ = try b.vector(p.laneAdd(), p.slot(k.iv).*, p.step, p.slot(k.iv).*);
     }
 };
 
@@ -984,7 +1006,9 @@ pub fn executeLoop(f: *const F, n: usize, dst: usize, mem: *[64]u64) !u64 {
                 },
                 .load64 => mem[(vals[x.lhs] + x.rhs) / 8],
                 .store64 => {
-                    mem[(vals[x.lhs] + x.aux) / 8] = vals[x.rhs];
+                    if (f.insts.items(.op)[x.lhs] == .stack_alloc) {
+                        vec[x.lhs][x.aux / 8] = vals[x.rhs];
+                    } else mem[(vals[x.lhs] + x.aux) / 8] = vals[x.rhs];
                     continue;
                 },
                 .jump => {
@@ -1037,7 +1061,7 @@ test "autovec vectorizes an inner map inside a large function and preserves the 
     try b.branch(try b.cmp(.cmp_ult, i, len), body, row);
     b.switchToBlock(body);
     const x = try b.load8(try b.add(i, src), 0);
-    try b.store8(try b.gep(dst, i, 1), try b.bitXor(x, j), 0);
+    try b.store8(try b.gep(dst, i, 1), try b.bitXor(try b.bitXor(x, j), i), 0);
     try b.writeVar(1, body, try b.add(i, one));
     try b.jump(inner);
     b.switchToBlock(row);
@@ -1069,7 +1093,7 @@ test "autovec vectorizes an inner map inside a large function and preserves the 
         if (op == .vector and ssa.VectorOp.decode(aux) == .vstore128) stores += 1;
     }
     try std.testing.expectEqual(1, stores);
-    for (0..25) |n| {
+    for (0..41) |n| {
         var expected: [64]u64 = @splat(0xaabbccddeeff7654);
         var actual = expected;
         try std.testing.expectEqual(try executeLoop(&scalar, n, 16, &expected), try executeLoop(&vector, n, 16, &actual));
