@@ -6,6 +6,7 @@ const g = @import("../flow/graph.zig");
 const layout = @import("../layout/mod.zig");
 const lower = @import("lower.zig");
 const native = @import("native_test.zig");
+const calling = @import("../../codegen/tests/calling.zig");
 const ssa = @import("../../ir/ssa/mod.zig");
 const ids = @import("../ids.zig");
 const Origin = @import("../body/hir.zig").Origin;
@@ -99,9 +100,9 @@ pub fn check(comptime abi: lower.calls.Target, ts: ty.Types, address: usize, n: 
     const caller = try Fixture.init(a, ts, &table, n, fields, c_symbol);
     var module: ssa.Module = .{};
     const entry = try module.addFunction(a, try lower.lowerWith(a, ts, &caller.body, .{ .records = &table, .c_abi = .only(c_symbol, "C"), .target = abi }));
-    var code = try native.publishAbi(a, &module, abi);
+    var code = try calling.publishAbi(a, &module, abi);
     defer code.deinit();
-    const cc = comptime native.callerConvention(abi);
+    const cc = comptime calling.callerConvention(abi);
     const run = try code.getFn(*const fn (usize, u64, u64) callconv(cc) u64, entry);
     var random = std.Random.DefaultPrng.init((@as(u64, fields) << 32) | n);
     const rng = random.random();
@@ -150,7 +151,7 @@ test "rust.code large records pass by value and return through memory" {
         var instances: lower.calls.Instances = .{};
         try instances.put(a, item, .{ .id = id, .signature = try .ofSig(ts, caller.signature) });
         const entry = try module.addFunction(a, try lower.lowerWith(a, ts, &caller.body, .{ .records = &table, .instances = &instances }));
-        var code = try native.publish(a, &module);
+        var code = try calling.publish(a, &module);
         defer code.deinit();
         const run = try code.getFn(*const fn (u64, u64, u64) callconv(.c) u64, entry);
         var bodies: lower.evaluator.Bodies = .{};

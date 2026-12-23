@@ -329,6 +329,7 @@ const Database = struct {
 
 test "rust.code implicit discriminants and niche variants round trip through projections" {
     const native = @import("native_test.zig");
+    const calling = @import("../../codegen/tests/calling.zig");
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
@@ -371,7 +372,7 @@ test "rust.code implicit discriminants and niche variants round trip through pro
             } else stmts[2].assign.value = .{ .discriminant = .of(@fromBackingInt(3)) };
             var module: ssa.Module = .{};
             const id = try module.addFunction(a, try lower.lowerWith(a, ts, &body, .{ .records = &table }));
-            var code = try native.publish(a, &module);
+            var code = try calling.publish(a, &module);
             defer code.deinit();
             const run = try code.getFn(*const fn (u64) callconv(.c) u64, id);
             for (0..2048) |_| {

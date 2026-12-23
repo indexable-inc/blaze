@@ -117,6 +117,7 @@ pub const Functions = struct {
 
 test "rust.code drop glue observes fields and mutates the original pointee" {
     const native = @import("native_test.zig");
+    const calling = @import("../../codegen/tests/calling.zig");
     const layout = @import("../layout/mod.zig");
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
@@ -167,7 +168,7 @@ test "rust.code drop glue observes fields and mutates the original pointee" {
     try std.testing.expectError(error.GapDropGlue, lower.lowerWith(a, ts, &caller, .{ .records = &records, .drops = &table }));
     try table.put(a, .{ .t = record }, .{ .item = item });
     const entry = try module.addFunction(a, try lower.lowerWith(a, ts, &caller, .{ .instances = &instances, .records = &records, .drops = &table }));
-    var code = try native.publish(a, &module);
+    var code = try calling.publish(a, &module);
     defer code.deinit();
     const run = try code.getFn(*const fn (u64, u64) callconv(.c) u64, entry);
     var bodies: eval.Bodies = .{};
@@ -226,6 +227,7 @@ pub fn assertion(c: *lower.Context, block: g.Block, check: @FieldType(g.Terminat
 
 test "rust.code assert shims and diverging calls have no return edge" {
     const native = @import("native_test.zig");
+    const calling = @import("../../codegen/tests/calling.zig");
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
@@ -266,7 +268,7 @@ test "rust.code assert shims and diverging calls have no return edge" {
     try std.testing.expectError(error.GapAssert, lower.lower(a, ts, &caller));
     try std.testing.expectError(error.AssertionFailed, eval.eval(a, ts, &caller, &.{ 2, 1 }));
     const entry = try module.addFunction(a, try lower.lowerWith(a, ts, &caller, opts));
-    var code = try native.publish(a, &module);
+    var code = try calling.publish(a, &module);
     defer code.deinit();
     const run = try code.getFn(*const fn (u64, u64) callconv(.c) u64, entry);
     var rand = std.Random.DefaultPrng.init(173);
