@@ -108,7 +108,7 @@ test "rust.reuse Blaze checks a found name again when a second item appears and 
     defer arena.deinit();
     const a = arena.allocator();
     const callers = prelude ++
-        \\#[lang="copy"] trait Copy {} #[lang="drop"] trait Drop { fn drop(&mut self); }
+        \\#[lang="copy"] trait Copy {} #[lang="drop"] trait Drop { fn drop(mut self); }
         \\fn call() -> i32 { pick() }
         \\fn apart() -> i32 { 3 }
         \\
