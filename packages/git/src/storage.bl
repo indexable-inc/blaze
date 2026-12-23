@@ -336,13 +336,14 @@ fn write_tree(entries: &[TreeBuildEntry<'_>], valid: impl Fn(&[u8], u32) -> bool
         }
         // Six mode digits (five for directories), space, name, NUL, raw OID.
         let overhead = if entry.mode == 0o040000 { 27 } else { 28 };
-        remaining = remaining.checked_sub(entry.name.len() + overhead).ok_or(GitError {
+        remaining = remaining.checked_sub(overhead).and_then(|n| n.checked_sub(entry.name.len())).ok_or(GitError {
             file: GitFile::Worktree, at: crate::offset(i), kind: ErrorKind::BudgetExceeded,
         })?;
         order.push((i, entry));
     }
     // A file and a directory of the same name need not be adjacent in Git tree order.
-    order.sort_unstable_by(|a, b| a.1.name.cmp(b.1.name));
+    let allocation = |why| GitError::allocation(GitFile::Worktree, entries.len(), why);
+    blaze_sort::sort_stable_by_in(alloc, &mut order, |a, b| a.1.name < b.1.name).map_err(allocation)?;
     for pair in order.windows(2) {
         if let [a, b] = pair {
             if a.1.name == b.1.name {
@@ -350,9 +351,9 @@ fn write_tree(entries: &[TreeBuildEntry<'_>], valid: impl Fn(&[u8], u32) -> bool
             }
         }
     }
-    order.sort_unstable_by(|&(_, ea), &(_, eb)| {
-        git_tree_name_cmp(ea.name, ea.mode == 0o040000, eb.name, eb.mode == 0o040000)
-    });
+    blaze_sort::sort_stable_by_in(alloc, &mut order, |&(_, ea), &(_, eb)| {
+        git_tree_name_cmp(ea.name, ea.mode == 0o040000, eb.name, eb.mode == 0o040000).is_lt()
+    }).map_err(allocation)?;
     for &(idx, e) in order.iter() {
         write(match e.mode {
             0o040000 => b"40000",
