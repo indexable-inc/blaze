@@ -1,8 +1,8 @@
 //! Change private storage only. The canonical layout remains the answer for
 //! constants, ABI, pointer arithmetic and every other observer of a type.
 const std = @import("std");
+const ssa = @import("../ssa/mod.zig");
 const remap = ssa.remap;
-const ssa = remap.ssa;
 const Tree = @import("loop_tree.zig");
 const A = std.mem.Allocator;
 const F = ssa.Function;

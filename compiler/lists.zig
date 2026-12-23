@@ -84,6 +84,14 @@ fn named(text: []const u8) bool {
     return false;
 }
 
+test named {
+    const t = std.testing;
+    try t.expect(named("test \"on the first line\" {}"));
+    try t.expect(named("const x = 1;\ntest x {}"));
+    try t.expect(!named("test {\n    _ = 1;\n}"));
+    try t.expect(!named("    test \"in a string or a body\""));
+}
+
 fn line(a: std.mem.Allocator, path: []const u8) ![]const u8 {
     return std.fmt.allocPrint(a, "    _ = @import(\"{s}\");\n", .{path});
 }

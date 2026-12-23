@@ -19,7 +19,7 @@ pub const OptStats = struct {
     blocks_reordered: u32 = 0,
 
     pub fn merge(total: *OptStats, s: OptStats) void {
-        inline for (std.meta.fieldNames(OptStats)) |name| @field(total, name) += @field(s, name);
+        inline for (comptime std.meta.fieldNames(OptStats)) |name| @field(total, name) += @field(s, name);
     }
 };
 

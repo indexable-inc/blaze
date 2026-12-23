@@ -106,7 +106,6 @@ const FnCompiled = struct {
 };
 
 const opt = @import("../../ir/opt.zig");
-const jobs = ssa.jobs;
 const CompileBatch = struct {
     module: *const Module,
     mode: CodegenMode,
@@ -117,14 +116,14 @@ const CompileBatch = struct {
     arenas: []std.heap.ArenaAllocator,
     results: []FnCompiled,
     pending: ?[]bool,
-    output: jobs.Output,
+    output: ssa.jobs.Output,
     failures: []?anyerror,
 
     fn leaf(f: *const ssa.Function) bool {
         for (f.insts.items(.op)) |op| if (op == .call or op == .call_indirect) return false;
         return true;
     }
-    fn compile(batch: *CompileBatch, idx: usize, id: usize, core: *jobs.Scratch) void {
+    fn compile(batch: *CompileBatch, idx: usize, id: usize, core: *ssa.jobs.Scratch) void {
         if (batch.failures[id] != null) return;
         const f = &batch.module.functions.items[idx];
         const trace = @import("../../ir/explain.zig").Trace.get(batch.module, idx);
@@ -222,7 +221,7 @@ const CompileBatch = struct {
     }
 
     fn dispatch(batch: *CompileBatch, team: ?*work_pool.WorkPool, order: []usize) CodegenError!void {
-        if (order.len != 0) try jobs.each(team, batch.module, order, batch, compile);
+        if (order.len != 0) try ssa.jobs.each(team, batch.module, order, batch, compile);
     }
 };
 

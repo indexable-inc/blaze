@@ -1,6 +1,6 @@
 //! Value renumbering for SSA rewrites. Block IDs and side-table offsets are
 //! deliberately separate namespaces, even when they occupy operand fields.
-pub const ssa = @import("mod.zig");
+const ssa = @import("mod.zig");
 
 inline fn value(map: []const ssa.ValueId, id: ssa.ValueId) ssa.ValueId {
     return if (id == ssa.NONE) ssa.NONE else map[id];

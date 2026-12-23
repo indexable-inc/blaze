@@ -142,7 +142,7 @@ test "rust.mono native functions survive renaming and reordering but invalidate 
         if (case.first) _ = try m.addFunction(a, f);
         _ = try m.addFunction(a, try caller.finish());
         if (!case.first) _ = try m.addFunction(a, f);
-        const view = try inlineSingle(a, &m);
+        const view = try opt.inlineSingle(a, &m);
         const expected = try arm.compileModule(a, &view, .native, executable.Target.aarch64_macos.features());
         var hits: usize = 0;
         var inv: Inventory = .{ .a = a };
