@@ -836,7 +836,7 @@ fn build_huffman_weights(counts: &[u32; 256], weights: &mut [u8; 256]) -> Option
             let sym_u8 = u8::try_from(sym).ok()?;
             let slot = nodes.get_mut(num_leaves)?;
             *slot = HuffNode { count: c, parent: 0, sym: sym_u8 };
-            num_leaves += 1;
+            num_leaves = num_leaves.checked_add(1)?;
             max_sym = sym;
         }
     }
@@ -918,7 +918,7 @@ fn build_huffman_weights(counts: &[u32; 256], weights: &mut [u8; 256]) -> Option
         if let Some(p) = nodes.get_mut(int_write) {
             *p = HuffNode { count: sum, parent: 0, sym: 0 };
         }
-        int_write += 1;
+        int_write = int_write.checked_add(1)?;
     }
 
     // Compute depths top-down from root (`int_write - 1` down to `0`), zero recursion.
@@ -1264,10 +1264,10 @@ fn emit_compressed_literals(
 }
 
 #[inline]
-fn count_literal(lane: &mut [u32; 256], byte: u8) {
-    if let Some(s) = lane.get_mut(usize::from(byte)) {
-        *s += 1;
-    }
+fn count_literal(lane: &mut [u32; 256], byte: u8) -> Result<(), ZstdError> {
+    let count = lane.get_mut(usize::from(byte)).ok_or(ZstdError::CorruptHuffman)?;
+    *count = count.checked_add(1).ok_or(ZstdError::CorruptHuffman)?;
+    Ok(())
 }
 
 /// Write a `Compressed_Literals_Block` (`lit_type = 2`), `Treeless_Literals_Block` (`lit_type = 3`,
@@ -1329,45 +1329,45 @@ pub(crate) fn encode_huffman_literals_into<A: Allocator + Copy>(
         let &[b0, b1, b2, b3] = chunk else {
             return Err(ZstdError::CorruptHuffman);
         };
-        count_literal(&mut c0, b0);
-        count_literal(&mut c1, b1);
-        count_literal(&mut c2, b2);
-        count_literal(&mut c3, b3);
+        count_literal(&mut c0, b0)?;
+        count_literal(&mut c1, b1)?;
+        count_literal(&mut c2, b2)?;
+        count_literal(&mut c3, b3)?;
     }
     for &b in chunks.remainder() {
-        count_literal(&mut c0, b);
+        count_literal(&mut c0, b)?;
     }
 
     let mut counts = [0u32; 256];
-    let mut distinct: usize = 0;
-    let mut only_byte: u8 = 0;
+    let mut repeated = None;
     let mut can_reuse = cache.valid && !fast_mode;
     let mut reuse_bits: u64 = 0;
 
     for i in 0..256 {
-        let total = c0.get(i).copied().unwrap_or(0)
-            + c1.get(i).copied().unwrap_or(0)
-            + c2.get(i).copied().unwrap_or(0)
-            + c3.get(i).copied().unwrap_or(0);
+        let a = *c0.get(i).ok_or(ZstdError::CorruptHuffman)?;
+        let b = *c1.get(i).ok_or(ZstdError::CorruptHuffman)?;
+        let c = *c2.get(i).ok_or(ZstdError::CorruptHuffman)?;
+        let d = *c3.get(i).ok_or(ZstdError::CorruptHuffman)?;
+        let sum = u64::from(a) + u64::from(b) + u64::from(c) + u64::from(d);
+        let total = u32::try_from(sum).map_err(|_| ZstdError::CorruptHuffman)?;
         if total > 0 {
-            if let Some(s) = counts.get_mut(i) {
-                *s = total;
+            *counts.get_mut(i).ok_or(ZstdError::CorruptHuffman)? = total;
+            if total.widen_to::<usize>() == lit_len {
+                repeated = Some(i.truncate_to::<u8>());
             }
-            distinct += 1;
-            only_byte = i.truncate_to::<u8>();
             if can_reuse {
                 let nb = cache.packed_codes.get(i).copied().unwrap_or(0) >> 16;
                 if nb == 0 {
                     can_reuse = false;
                 } else {
-                    reuse_bits += u64::from(total) * u64::from(nb);
+                    reuse_bits = reuse_bits.saturating_add(u64::from(total) * u64::from(nb));
                 }
             }
         }
     }
 
     // RLE_Literals_Block (lit_type = 1) when every literal byte is identical (`lit_len >= 32`).
-    if distinct == 1 {
+    if let Some(only_byte) = repeated {
         if lit_len < 4_096 {
             let v = (lit_len.truncate_to::<u16>() << 4) | 0b0101;
             write(&v.to_le_bytes())?;
@@ -1408,6 +1408,9 @@ pub(crate) fn encode_huffman_literals_into<A: Allocator + Copy>(
         return Ok(false);
     };
 
+    if max_bits > MAX_HUFF_BITS {
+        return Err(ZstdError::CorruptHuffman);
+    }
     let mut est_bits: u64 = 0;
     for sym in 0..=max_sym {
         let w = weights.get(sym).copied().unwrap_or(0);
@@ -1513,6 +1516,13 @@ pub(crate) fn encode_huffman_literals_into<A: Allocator + Copy>(
 #[cfg(test)]
 mod tests {
     use super::{HuffTable, ZstdError, write_jump_table};
+
+    #[test]
+    fn histogram_rejects_overflow_without_losing_the_count() {
+        let mut lane = [u32::MAX; 256];
+        assert!(matches!(super::count_literal(&mut lane, 255), Err(ZstdError::CorruptHuffman)));
+        assert_eq!(lane.last(), Some(&u32::MAX));
+    }
 
     #[test]
     fn full_alphabet_reserves_the_last_weight_for_the_implicit_symbol() {
