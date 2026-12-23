@@ -176,3 +176,21 @@ test "rust.world what only a build with checks does is not counted in callees" {
     try std.testing.expectEqualStrings("", try r.facts(a, "crate::run"));
     try std.testing.expectEqualStrings("panics @split: call, crate::split\n", try r.facts(a, "crate::over"));
 }
+
+test "rust.world associated types have refs, and the end of a type parameter is unknown" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const r: Records = try .of(a,
+        \\trait Has { type Item; }
+        \\fn one<T: Has>(x: &T::Item) -> &T::Item { x }
+        \\fn two<T: Has<Item = i32>>(x: T) {}
+        \\fn run() -> i32 { 1 }
+    );
+    for ([_]S{ "crate::one", "crate::two" }, [_]usize{ 2, 1 }) |id, times| {
+        var n: usize = 0;
+        for ((try r.item(id)).get("refs").?.array.items) |x| n += @intFromBool(std.mem.eql(u8, x.array.items[2].string, "crate::Has::Item"));
+        try std.testing.expectEqual(times, n);
+    }
+    try std.testing.expect(std.mem.indexOf(u8, try r.facts(a, "crate::two"), "? panics @}: call, the end of T") != null);
+}
