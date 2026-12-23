@@ -72,7 +72,7 @@ pub type Input = (usize, usize, u16);
 
 /// Set bank on the initial table. Each debit and credit updates the
 /// materialized sum. The claim sees both at once.
-pub pure fn transfer(tx: &mut Work<'_>, move (from, to, amount): Input) -> Result<(), Failure> {
+pub fn transfer(tx: &mut Work<'_>, move (from, to, amount): Input) -> Result<(), Failure> {
     let balance = tx.get(from)?.ok_or(Failure::Rejected(Problem::Missing))?;
     let debit = balance.checked_sub(amount).ok_or(Failure::Rejected(Problem::Funds))?;
     tx.put(from, Some(debit))?;
@@ -84,14 +84,14 @@ pub pure fn transfer(tx: &mut Work<'_>, move (from, to, amount): Input) -> Resul
 
 /// An absent owner means the task is available. Concurrent claimants
 /// rerun and learn that somebody has already taken it.
-pub pure fn take(tx: &mut Work<'_>, move (task, _, agent): Input) -> Result<(), Failure> {
+pub fn take(tx: &mut Work<'_>, move (task, _, agent): Input) -> Result<(), Failure> {
     if tx.get(task)?.is_some() { return Err(Failure::Rejected(Problem::Taken)); }
     tx.put(task, Some(agent))
 }
 
 /// First four rows are package assignments. The remaining rows are the
 /// import targets of callers. An absent caller may appear during preview.
-pub pure fn move_function(tx: &mut Work<'_>, move (id, _, package): Input) -> Result<(), Failure> {
+pub fn move_function(tx: &mut Work<'_>, move (id, _, package): Input) -> Result<(), Failure> {
     tx.get(id)?.ok_or(Failure::Rejected(Problem::Missing))?;
     tx.put(id, Some(package))?;
     let callers = tx.query(Question::Callers(id))?;

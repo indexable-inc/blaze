@@ -4,7 +4,6 @@
 #![no_std]
 #![feature(register_tool, custom_inner_attributes)]
 #![register_tool(blaze)]
-#![blaze::sans_io]
 
 pub trait State: Copy {
     type Key: Copy + Ord;
@@ -30,7 +29,7 @@ pub enum Error<S: State> {
     WrongName, Exhausted, Delivery, Allocation(own::AllocFailure),
 }
 
-pub type Body<'a,S> = pure fn(&mut Tx<'a,S>, <S as State>::Input) -> Result<(), Error<S>>;
+pub type Body<'a,S> = fn(&mut Tx<'a,S>, <S as State>::Input) -> Result<(), Error<S>>;
 
 #[derive(Clone, Copy)]
 pub enum Read<S: State> {
@@ -221,9 +220,9 @@ impl<'a, S: State + 'a> Trace<'a,S> {
     }
 }
 
-type Combine<V> = pure fn(Option<V>, V) -> Result<V, own::AllocFailure>;
+type Combine<V> = fn(Option<V>, V) -> Result<V, own::AllocFailure>;
 
-pure fn join<V: Copy + converge::Merge>(move old: Option<V>, move delta: V) -> Result<V, own::AllocFailure> {
+fn join<V: Copy + converge::Merge>(move old: Option<V>, move delta: V) -> Result<V, own::AllocFailure> {
     match old {
         Some(value) => converge::Merge::joined(&value, &delta),
         None => Ok(delta),
@@ -504,5 +503,16 @@ pub mod rows;
 mod ordinary;
 mod tree;
 pub use tree::{Tree as Map, Change, List, Set};
+#[blaze::sans_io]
 mod world;
-pub use world::{World, Named, Preview, LandError, part};
+pub use world::{World, Named, Preview, part};
+
+#[derive(Debug)]
+pub enum LandError<E> {
+    Body(E),
+    WrongName,
+    Missing(usize),
+    Dependent(usize),
+    Broken(&'static str),
+    Allocation(own::AllocFailure),
+}

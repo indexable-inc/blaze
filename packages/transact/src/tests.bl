@@ -8,11 +8,11 @@ type Name<'a> = crate::Name<'a,Table>;
 
 fn empty() -> Table { Table::new([None; 8]) }
 
-pure fn set(tx: &mut Work<'_>, move (k, _, v): Input) -> Result<(), Error> {
+fn set(tx: &mut Work<'_>, move (k, _, v): Input) -> Result<(), Error> {
     tx.put(k, Some(v))
 }
 
-pure fn reserve(tx: &mut Work<'_>, move (k, _, v): Input) -> Result<(), Error> {
+fn reserve(tx: &mut Work<'_>, move (k, _, v): Input) -> Result<(), Error> {
     if tx.query(Question::Equal(v))?.iter().any(Option::is_some) {
         return Err(Error::Rejected(Problem::Taken));
     }
@@ -47,7 +47,7 @@ fn no_caller_is_an_answer() {
     assert_eq!(main.read().rows()[5], Some(7));
 }
 
-pure fn sort(tx: &mut Work<'_>, move _: Input) -> Result<(), Error> {
+fn sort(tx: &mut Work<'_>, move _: Input) -> Result<(), Error> {
     let mut rows = tx.range(Question::Interval(0, 4))?;
     rows[..4].sort_unstable();
     for (i, v) in rows[..4].iter().enumerate() { tx.put(i, *v)?; }
@@ -65,7 +65,7 @@ fn a_list_sorted_while_the_other_adds() {
     assert_eq!(main.read().rows()[..4], [None, None, Some(2), Some(3)]);
 }
 
-pure fn move_folder(tx: &mut Work<'_>, move (child, parent, _): Input) -> Result<(), Error> {
+fn move_folder(tx: &mut Work<'_>, move (child, parent, _): Input) -> Result<(), Error> {
     let mut at = parent;
     for _ in 0..=8 {
         if at == child { return Err(Error::Rejected(Problem::Cycle)); }
@@ -101,13 +101,13 @@ fn moving_a_folder_into_itself_from_two_sides() {
     assert_eq!(branch.read().rows()[6], None);
 }
 
-pure fn attempt(tx: &mut Work<'_>, move input: Input) -> Result<(), Error> {
+fn attempt(tx: &mut Work<'_>, move input: Input) -> Result<(), Error> {
     tx.send((0, 1))?;
     set(mut tx, input)?;
     crate::examples::take(mut tx, (1, 0, 5))
 }
 
-pure fn fallback(tx: &mut Work<'_>, move input: Input) -> Result<(), Error> {
+fn fallback(tx: &mut Work<'_>, move input: Input) -> Result<(), Error> {
     match tx.part(attempt, input) {
         Err(Error::Rejected(Problem::Taken)) => tx.put(2, Some(9)),
         Ok(()) => Ok(()),
@@ -140,15 +140,15 @@ fn bank() -> Table {
 #[test]
 fn each_concurrent_history_has_a_serial_witness() {
     for seed in 0..128 {
-        let tape = sim::Tape::seeded(seed);
+        let mut tape = rng::SplitMix64::new(seed);
         let arena = own::testing::TestArena::new(own::testing::TestArenaOpts { .. });
         let mut main = Name::new(1, bank(), arena.arena());
         let mut model = [10u16; 8];
         let mut pending = [None; 4];
         for round in 0..4 {
             for slot in &mut pending {
-                let from = tape.index(3, "from");
-                let to = tape.index(3, "to");
+                let from = tape.index(3);
+                let to = tape.index(3);
                 let attempt = main.preview(crate::examples::transfer, (from, to, 1));
                 if model[from] == 0 {
                     assert!(matches!(attempt, Err(Error::Rejected(Problem::Funds))));
@@ -158,7 +158,7 @@ fn each_concurrent_history_has_a_serial_witness() {
                 }
             }
             for left in (1..=4).rev() {
-                let i = tape.index(left, "next writer");
+                let i = tape.index(left);
                 pending.swap(i, left - 1);
                 let Some(p) = pending[left - 1].take() else { continue };
                 let (from, to, _) = p.input();
@@ -260,7 +260,7 @@ impl crate::State for Register {
     fn query(self, move _: ()) {}
 }
 
-pure fn publish(tx: &mut crate::Tx<'_,Register>, move value: u8) -> Result<(), crate::Error<Register>> {
+fn publish(tx: &mut crate::Tx<'_,Register>, move value: u8) -> Result<(), crate::Error<Register>> {
     let stamp = converge::Stamp { tick: u64::from(value), replica: 1 };
     tx.merge((), converge::Latest { stamp, value })
 }
@@ -305,9 +305,9 @@ struct Item { id: u64, package: Option<u16> }
 
 type Snapshot<'a> = crate::rows::Rows<'a, Item, u64, u16, (u64,u16), bool>;
 
-pure fn item(row: &Item) -> (u64, Option<u16>) { (row.id, row.package) }
+fn item(row: &Item) -> (u64, Option<u16>) { (row.id, row.package) }
 
-pure fn rename<'a>(tx: &mut crate::Tx<'_,Snapshot<'a>>, move (id, owner): (u64,u16))
+fn rename<'a>(tx: &mut crate::Tx<'_,Snapshot<'a>>, move (id, owner): (u64,u16))
     -> Result<(), crate::Error<Snapshot<'a>>>
 {
     tx.put(id, None)?;
@@ -325,7 +325,7 @@ fn overlay_exposes_a_single_final_row_to_the_store() {
     assert!(base.visible().eq([(2, 4)]));
 }
 
-pure fn repeat_write(tx: &mut Work<'_>, move (key, count, value): Input) -> Result<(), Error> {
+fn repeat_write(tx: &mut Work<'_>, move (key, count, value): Input) -> Result<(), Error> {
     for _ in 0..count { tx.put(key, Some(value))?; }
     Ok(())
 }

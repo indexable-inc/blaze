@@ -4,7 +4,7 @@
 #[derive(Clone, Copy)]
 struct Bank<'a> { accounts: transact::Map<'a, Id, Money> }
 
-pure fn total(bank: &Bank<'_>) -> bool {
+fn total(bank: &Bank<'_>) -> bool {
     bank.accounts.values().map(u128::from).sum::<u128>() == TOTAL
 }
 
@@ -22,8 +22,8 @@ fn transfer(bank: &mut Bank<'_>, from: Id, to: Id, amount: Money) -> Result<(), 
 }
 
 let mut local = Bank { accounts };
-let mut bank = world.name("bank", local)?;
-bank.always("total", total)?;
+let bank = world.name("bank", local)?;
+let mut bank = bank.always("total", total)?;
 transfer(&mut local, a, b, 3)?;
 bank.land(|b0| transfer(mut b0, a, b, 3))?;
 let p = bank.preview(|b0| transfer(mut b0, a, b, 3))?;
